@@ -18,6 +18,7 @@ import triton.language as tl
 import triton.language.extra.cann.extension as al
 
 from flaggems_vllm.runtime.backend._ascend.ops.attention import PIPE
+from flaggems_vllm.runtime.backend._ascend.ops.cube_raw_ops import ensure_cube_mix_mode
 from flaggems_vllm.runtime.backend._ascend.ops.mla_sparse_w8a8_common import (  # noqa: F401
     DEQ_INV_SCALE_FP16,
     FAST_L_SUM_THRESHOLD,
@@ -152,17 +153,27 @@ def _interleaved_fast_tile(
     beta_t = tl.exp(m_local - m_now)
     l_prev_scaled = l_prev_t * alpha_t
 
+    row_p_off = (t_off + offs_r)[:, None] * 128
     wh0 = tl.exp((s0 - m_local).to(tl.float16))
     t_sum_h = wh0
-    p0 = _quantize_s8_rint_f16(wh0 * ks_s0)
+    tl.store(
+        P + p_hi_base + row_p_off + offs_128[None, :],
+        _quantize_s8_rint_f16(wh0 * ks_s0),
+    )
     if NCHUNKS >= 2:
         wh1 = tl.exp((s1 - m_local).to(tl.float16))
         t_sum_h = t_sum_h + wh1
-        p1 = _quantize_s8_rint_f16(wh1 * ks_s1)
+        tl.store(
+            P + p_hi_base + row_p_off + (M * 128 + offs_128)[None, :],
+            _quantize_s8_rint_f16(wh1 * ks_s1),
+        )
     if NCHUNKS >= 3:
         wh2 = tl.exp((s2 - m_local).to(tl.float16))
         t_sum_h = t_sum_h + wh2
-        p2 = _quantize_s8_rint_f16(wh2 * ks_s2)
+        tl.store(
+            P + p_hi_base + row_p_off + (2 * M * 128 + offs_128)[None, :],
+            _quantize_s8_rint_f16(wh2 * ks_s2),
+        )
 
     local_sum = tl.sum(t_sum_h.to(tl.float32), axis=1, keep_dims=True)
     l_now = l_prev_scaled + local_sum * beta_t
@@ -183,13 +194,6 @@ def _interleaved_fast_tile(
             KR_ws + krn2_base + (ws_off_g + offs_64)[:, None] * 64 + offs_64[None, :],
             kr_g,
         )
-
-    row_p_off = (t_off + offs_r)[:, None] * 128
-    tl.store(P + p_hi_base + row_p_off + offs_128[None, :], p0)
-    if NCHUNKS >= 2:
-        tl.store(P + p_hi_base + row_p_off + (M * 128 + offs_128)[None, :], p1)
-    if NCHUNKS >= 3:
-        tl.store(P + p_hi_base + row_p_off + (2 * M * 128 + offs_128)[None, :], p2)
 
     lo_hit = tl.full((), 0, dtype=tl.int32)
     if tl.min(l_now) < FAST_L_SUM_THRESHOLD:
@@ -322,9 +326,9 @@ def sparse_window_pipeline(
     G_TOKENS: tl.constexpr = NCHUNKS * 128
     HEAD_GROUPS: tl.constexpr = H // M
     SUB_M: tl.constexpr = M // 2
-    ROW_TILE: tl.constexpr = 16 if SUB_M >= 16 else 8
+    ROW_TILE: tl.constexpr = 16 if (SUB_M >= 16 and SUB_M < 64 and NCHUNKS < 3) else 8
     NUM_TILES: tl.constexpr = SUB_M // ROW_TILE
-    INTERLEAVE: tl.constexpr = M == 64
+    INTERLEAVE: tl.constexpr = (M == 64) and (ROW_TILE == 16)
 
     core = tl.program_id(0)
     base_tasks = ROWS * HEAD_GROUPS
@@ -332,13 +336,13 @@ def sparse_window_pipeline(
     flag_core_base = core.to(tl.int64) * MAX_STEPS_PER_CORE.to(tl.int64)
 
     with al.scope(core_mode="cube"):
-        k0_l1 = tle.dsa.alloc([NCHUNKS * 16, 8, 16, 32], tl.int8, tle.dsa.ascend.L1)
-        k1_l1 = tle.dsa.alloc([NCHUNKS * 16, 8, 16, 32], tl.int8, tle.dsa.ascend.L1)
-        q_l1 = tle.dsa.alloc([16, M // 16, 16, 32], tl.int8, tle.dsa.ascend.L1)
-        if HAS_ROPE:
-            qr_l1 = tle.dsa.alloc([4, M // 16, 16, 16], tl.bfloat16, tle.dsa.ascend.L1)
-        else:
-            qr_l1 = q_l1
+        ensure_cube_mix_mode(Q, C)
+        k_bank_bytes: tl.constexpr = NCHUNKS * 65536
+        k0_l1_off: tl.constexpr = 0
+        k1_l1_off: tl.constexpr = k_bank_bytes
+        q_l1_off: tl.constexpr = 2 * k_bank_bytes
+        qr_l1_off: tl.constexpr = q_l1_off + 512 * M
+        tmp_l1_off: tl.constexpr = qr_l1_off + (128 * M if HAS_ROPE else 0)
 
         c_step = tl.full((), 0, dtype=tl.int64)
         for c_task in tl.range(core, total_tasks, CORES, disable_licm=True):
@@ -371,16 +375,17 @@ def sparse_window_pipeline(
             c_groups = tl.cdiv(c_tokens, G_TOKENS)
             if c_groups > 0:
                 q_row_off = c_row.to(tl.int64) * H + c_head
-                _cube_load_q(Q, QR, q_l1, qr_l1, q_row_off, M, HAS_ROPE)
+                _cube_load_q(Q, QR, q_l1_off, qr_l1_off, q_row_off, M, HAS_ROPE)
 
                 _sync_vc_g3(0, True)
                 c_k0 = (core * 3).to(tl.int64)
                 c_slot0 = (core * 2).to(tl.int64)
                 active0 = tl.minimum(NCHUNKS, tl.cdiv(c_tokens, 128))
                 _cube_qk_dispatch(
-                    q_l1,
-                    qr_l1,
-                    k0_l1,
+                    q_l1_off,
+                    qr_l1_off,
+                    k0_l1_off,
+                    tmp_l1_off,
                     K_ws,
                     KR_ws,
                     C,
@@ -406,40 +411,24 @@ def sparse_window_pipeline(
                         active_n = tl.minimum(
                             NCHUNKS, tl.cdiv(c_tokens - (cg + 1) * G_TOKENS, 128)
                         )
-                        if c_slot == 0:
-                            _cube_qk_dispatch(
-                                q_l1,
-                                qr_l1,
-                                k1_l1,
-                                K_ws,
-                                KR_ws,
-                                C,
-                                R,
-                                c_kn * (G_TOKENS * 512),
-                                c_kn * (G_TOKENS * 64),
-                                c_slot_n * (M * G_TOKENS),
-                                active_n,
-                                M,
-                                HAS_ROPE,
-                                NCHUNKS,
-                            )
-                        else:
-                            _cube_qk_dispatch(
-                                q_l1,
-                                qr_l1,
-                                k0_l1,
-                                K_ws,
-                                KR_ws,
-                                C,
-                                R,
-                                c_kn * (G_TOKENS * 512),
-                                c_kn * (G_TOKENS * 64),
-                                c_slot_n * (M * G_TOKENS),
-                                active_n,
-                                M,
-                                HAS_ROPE,
-                                NCHUNKS,
-                            )
+                        k_nxt_off = tl.where(c_slot == 0, k1_l1_off, k0_l1_off)
+                        _cube_qk_dispatch(
+                            q_l1_off,
+                            qr_l1_off,
+                            k_nxt_off,
+                            tmp_l1_off,
+                            K_ws,
+                            KR_ws,
+                            C,
+                            R,
+                            c_kn * (G_TOKENS * 512),
+                            c_kn * (G_TOKENS * 64),
+                            c_slot_n * (M * G_TOKENS),
+                            active_n,
+                            M,
+                            HAS_ROPE,
+                            NCHUNKS,
+                        )
                         _sync_cv(c_nxt, 0, False)
                         c_k3_n = tl.where(c_k3_n == 2, 0, c_k3_n + 1)
 
@@ -457,23 +446,21 @@ def sparse_window_pipeline(
                     p_lo_ptr = p_hi_ptr + M * G_TOKENS
                     pv_hi_ptr = PV_h + c_slot_idx * (2 * M * 512)
                     pv_lo_ptr = pv_hi_ptr + M * 512
+                    k_cur_off = tl.where(c_slot == 0, k0_l1_off, k1_l1_off)
 
-                    if c_slot == 0:
+                    _cube_pv_dispatch(
+                        p_hi_ptr, pv_hi_ptr, k_cur_off, tmp_l1_off, active_c, M, NCHUNKS
+                    )
+                    if need_lo:
                         _cube_pv_dispatch(
-                            p_hi_ptr, pv_hi_ptr, k0_l1, active_c, M, NCHUNKS
+                            p_lo_ptr,
+                            pv_lo_ptr,
+                            k_cur_off,
+                            tmp_l1_off,
+                            active_c,
+                            M,
+                            NCHUNKS,
                         )
-                        if need_lo:
-                            _cube_pv_dispatch(
-                                p_lo_ptr, pv_lo_ptr, k0_l1, active_c, M, NCHUNKS
-                            )
-                    else:
-                        _cube_pv_dispatch(
-                            p_hi_ptr, pv_hi_ptr, k1_l1, active_c, M, NCHUNKS
-                        )
-                        if need_lo:
-                            _cube_pv_dispatch(
-                                p_lo_ptr, pv_lo_ptr, k1_l1, active_c, M, NCHUNKS
-                            )
                     _sync_cv(c_slot, 2, False)
 
                 al.sync_block_wait("vector", "cube", 6, PIPE.PIPE_MTE3, PIPE.PIPE_MTE2)

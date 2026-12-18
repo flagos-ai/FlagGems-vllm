@@ -14,15 +14,30 @@
 
 """Device Triton kernels and Cube/Vector primitives for Ascend SharedKV FP8 decode."""
 
+from pathlib import Path
+
 import triton
 import triton.language as tl
 
+from flaggems_vllm import runtime
 from flaggems_vllm.runtime.backend._ascend.ops.attention import PIPE
+from flaggems_vllm.runtime.backend._ascend.ops.cube_raw_ops import (
+    TILE_PIPE_FIX,
+    TILE_PIPE_M,
+    TILE_PIPE_MTE1,
+    TILE_PIPE_MTE2,
+    _i64,
+    cube_fixpipe_f32_noquant,
+    cube_fixpipe_f32_to_bf16,
+    cube_load_l12l0a_bf16,
+    cube_load_l12l0b_bf16,
+    cube_mmad_bf16,
+    cube_nd2nz_bf16,
+    ensure_cube_mix_mode,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_common import (
     QUANT_MODE_F322BF16,
     QUANT_MODE_NO_QUANT,
-    TILE_PIPE_M,
-    TILE_PIPE_MTE1,
     tle,
     tle_raw,
 )
@@ -31,6 +46,29 @@ try:
     import triton.language.extra.cann.extension as al
 except (ImportError, RuntimeError):
     al = None
+
+try:
+    from triton.experimental.tle.raw import dialect as _tle_dialect
+except (AttributeError, ImportError, RuntimeError):
+    _tle_dialect = None
+
+_DEQUANT_CPP = str(Path(__file__).with_name("dequant_e4m3_ue8m0_rows.cpp"))
+
+if _tle_dialect is not None and runtime.device.vendor_name == "ascend":
+    try:
+
+        @_tle_dialect(
+            name="cann",
+            file=_DEQUANT_CPP,
+            extern_func_name="dequant_e4m3_ue8m0_rows_bf16",
+            pipeline={"core": "vector", "pipe": "PIPE_MTE2"},
+        )
+        def _raw_dequant_e4m3_ue8m0_rows(*args, **kwargs): ...
+
+    except (AttributeError, ImportError, RuntimeError, ValueError):
+        _raw_dequant_e4m3_ue8m0_rows = None
+else:
+    _raw_dequant_e4m3_ue8m0_rows = None
 
 HEADS = 64
 SUB_HEADS = HEADS // 2
@@ -51,111 +89,51 @@ _TOKEN_RECORD = tl.constexpr(TOKEN_RECORD)
 _SCALE_BLOCK = tl.constexpr(SCALE_BLOCK)
 
 
-# --- shared BF16 Cube primitives (FlagTree #1920 SSA ops) ---
+# --- shared BF16 Cube primitives (FlagTree TLE @dialect(name="cann")) ---
 
 
 @triton.jit
-def _cube_nd2nz_bf16(src_ptr, dst_l1, ROWS: tl.constexpr, COLS: tl.constexpr):
-    tle.dsa.ascend.nd2nz(src_ptr, dst_l1, ROWS, COLS)
-
-
-@triton.jit
-def _load_l12l0a(l0_off, src_r, start_idx, stride, repeat):
-    tle_raw.call(
-        "ascend_load_data_l12l0a",
-        l0_off,
-        src_r,
-        start_idx,
-        0,
-        stride,
-        False,
-        repeat,
-        0,
-        0,
-    )
-
-
-@triton.jit
-def _load_l12l0b(l0_off, src_r, start_idx, stride, transpose: tl.constexpr, repeat):
-    tle_raw.call(
-        "ascend_load_data_l12l0b",
-        l0_off,
-        src_r,
-        start_idx,
-        0,
-        stride,
-        transpose,
-        repeat,
-        0,
-        0,
-    )
-
-
-@triton.jit
-def _mmad_bf16(
-    l0a_off,
-    l0b_off,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    init_zero,
-    acc_l0,
+def _cube_nd2nz_bf16(
+    src_ptr,
+    dst_l1_off,
+    ROWS: tl.constexpr,
+    COLS: tl.constexpr,
+    SRC_STRIDE: tl.constexpr = 0,
 ):
-    out_t = tle_raw.call(
-        "ascend_mmad",
-        l0a_off,
-        l0b_off,
-        M,
-        N,
-        K,
-        False,
-        0,
-        False,
-        False,
-        False,
-        0,
-        False,
-        False,
-        init_zero,
-        in_dtype=tl.bfloat16,
-        out=tle.dsa.to_tensor(acc_l0, writable=True),
+    cube_nd2nz_bf16(
+        src_ptr,
+        dst_l1_off,
+        ROWS,
+        COLS,
+        COLS if SRC_STRIDE == 0 else SRC_STRIDE,
+        ROWS,
     )
-    tle.dsa.to_buffer(out_t, bind_buffer=acc_l0)
 
 
 @triton.jit
 def _fixpipe_l0c2gm(
     dst_ptr,
-    src_l0,
+    src_l0_off,
     N: tl.constexpr,
     M: tl.constexpr,
     DST_STRIDE: tl.constexpr,
     QUANT_MODE: tl.constexpr,
 ):
-    tle_raw.call(
-        "ascend_fixpipe_l0c2gm",
-        dst_ptr,
-        tle.dsa.to_tensor(src_l0, writable=False),
-        N,
-        M,
-        M,
-        DST_STRIDE,
-        QUANT_MODE,
-        0,
-        1,
-        0,
-        0,
-        False,
-        0,
-        False,
-    )
+    tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_FIX, 0)
+    tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_FIX, 0)
+    if QUANT_MODE == QUANT_MODE_F322BF16:
+        cube_fixpipe_f32_to_bf16(dst_ptr, src_l0_off, N, M, M, DST_STRIDE)
+    else:
+        cube_fixpipe_f32_noquant(dst_ptr, src_l0_off, N, M, M, DST_STRIDE)
+    tle.dsa.tile_set_flag(TILE_PIPE_FIX, TILE_PIPE_M, 0)
+    tle.dsa.tile_wait_flag(TILE_PIPE_FIX, TILE_PIPE_M, 0)
 
 
 @triton.jit
 def _cube_qk_bf16(
-    q_l1,
-    kv_l1,
-    s_l0,
+    q_l1_off,
+    kv_l1_off,
+    s_l0_off,
     scores_ptr,
     TILE_N: tl.constexpr,
     DST_STRIDE: tl.constexpr = 0,
@@ -165,35 +143,41 @@ def _cube_qk_bf16(
     K_STEPS: tl.constexpr = 32 // K_BLOCKS_PER_STEP
     PART_K: tl.constexpr = K_BLOCKS_PER_STEP * 16
     OUT_STRIDE: tl.constexpr = TILE_N if DST_STRIDE == 0 else DST_STRIDE
-    q_r = tle.dsa.to_tensor(q_l1, writable=False)
-    kv_r = tle.dsa.to_tensor(kv_l1, writable=False)
+    tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
+    tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
     for ks in tl.static_range(0, K_STEPS):
         if ks >= 2:
             tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, ks & 1)
         l0_off = (ks & 1) * 32768
-        for m_blk in tl.static_range(0, 4):
-            _load_l12l0a(
-                l0_off + m_blk * K_BLOCKS_PER_STEP * 512,
-                q_r,
-                ks * (K_BLOCKS_PER_STEP * 4) + m_blk,
-                4,
-                K_BLOCKS_PER_STEP,
-            )
-        _load_l12l0b(l0_off, kv_r, ks * 64, 1, False, 64)
+        cube_load_l12l0a_bf16(
+            l0_off,
+            q_l1_off,
+            ks * (K_BLOCKS_PER_STEP * 4),
+            0,
+            4,
+            0,
+            K_BLOCKS_PER_STEP,
+            4,
+        )
+        cube_load_l12l0b_bf16(l0_off, kv_l1_off, ks * 64, 0, 1, 0, 64)
         tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, ks & 1)
         tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, ks & 1)
-        _mmad_bf16(l0_off, l0_off, 64, TILE_N, PART_K, ks == 0, s_l0)
+        cube_mmad_bf16(
+            s_l0_off, l0_off, l0_off, 64, TILE_N, PART_K, 1 if ks == 0 else 0
+        )
         tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, ks & 1)
     tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 0)
     tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 1)
-    _fixpipe_l0c2gm(scores_ptr, s_l0, TILE_N, 64, OUT_STRIDE, QUANT_MODE_NO_QUANT)
+    tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 0)
+    tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 0)
+    _fixpipe_l0c2gm(scores_ptr, s_l0_off, TILE_N, 64, OUT_STRIDE, QUANT_MODE_NO_QUANT)
 
 
 @triton.jit
 def _cube_pv_bf16_steps(
-    p_l1,
-    v_l1,
-    o_l0,
+    p_l1_off,
+    v_l1_off,
+    o_l0_off,
     out_ptr,
     V_ROW_BLOCKS: tl.constexpr,
     K_STEPS: tl.constexpr,
@@ -202,64 +186,99 @@ def _cube_pv_bf16_steps(
     DO_FIXPIPE: tl.constexpr = True,
 ):
     """BF16 PV with compile-time K_STEPS (32 tokens/step) in one L0C tile."""
-    p_r = tle.dsa.to_tensor(p_l1, writable=False)
-    v_r = tle.dsa.to_tensor(v_l1, writable=False)
+    tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
+    tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
     for ks in tl.static_range(0, K_STEPS):
         if ks >= 2:
             tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, ks & 1)
         l0_off = (ks & 1) * 32768
-        for m_blk in tl.static_range(0, 4):
-            _load_l12l0a(l0_off + m_blk * 1024, p_r, ks * 8 + m_blk, 4, 2)
-        for k_sub in tl.static_range(0, 2):
-            _load_l12l0b(
-                l0_off + k_sub * 16384, v_r, ks * 2 + k_sub, V_ROW_BLOCKS, True, 32
-            )
+        cube_load_l12l0a_bf16(l0_off, p_l1_off, ks * 8, 0, 4, 0, 2, 4)
+        cube_load_l12l0b_bf16(l0_off, v_l1_off, ks * 2, 0, V_ROW_BLOCKS, 1, 32, 2)
         tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, ks & 1)
         tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, ks & 1)
-        _mmad_bf16(l0_off, l0_off, 64, 512, 32, INIT_ZERO and (ks == 0), o_l0)
+        cube_mmad_bf16(
+            o_l0_off,
+            l0_off,
+            l0_off,
+            64,
+            512,
+            32,
+            1 if (INIT_ZERO and ks == 0) else 0,
+        )
         tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, ks & 1)
     tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 0)
     if K_STEPS >= 2:
         tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 1)
+    tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 0)
+    tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 0)
     if DO_FIXPIPE:
         QUANT_MODE: tl.constexpr = (
             QUANT_MODE_F322BF16 if DIRECT_BF16 else QUANT_MODE_NO_QUANT
         )
-        _fixpipe_l0c2gm(out_ptr, o_l0, 512, 64, 512, QUANT_MODE)
+        _fixpipe_l0c2gm(out_ptr, o_l0_off, 512, 64, 512, QUANT_MODE)
 
 
 @triton.jit
 def _cube_pv_bf16(
-    p_l1, v_l1, o_l0, out_ptr, TILE_N: tl.constexpr, DIRECT_BF16: tl.constexpr
+    p_l1_off,
+    v_l1_off,
+    o_l0_off,
+    out_ptr,
+    TILE_N: tl.constexpr,
+    DIRECT_BF16: tl.constexpr,
 ):
     """BF16 PV: [64, TILE_N] x [TILE_N, 512] -> [64, 512] in one L0C tile (part_k=32)."""
     _cube_pv_bf16_steps(
-        p_l1, v_l1, o_l0, out_ptr, TILE_N // 16, TILE_N // 32, DIRECT_BF16
+        p_l1_off, v_l1_off, o_l0_off, out_ptr, TILE_N // 16, TILE_N // 32, DIRECT_BF16
     )
 
 
 @triton.jit
 def _cube_pv_bf16_bounded(
-    p_l1, v_l1, o_l0, out_ptr, count, TILE_N: tl.constexpr, DIRECT_BF16: tl.constexpr
+    p_l1_off,
+    v_l1_off,
+    o_l0_off,
+    out_ptr,
+    count,
+    TILE_N: tl.constexpr,
+    DIRECT_BF16: tl.constexpr,
 ):
     """BF16 PV that skips trailing zero K-steps for partial single-tile/256-col tiles."""
     if TILE_N == 256:
         if count <= 128:
-            _cube_pv_bf16_steps(p_l1, v_l1, o_l0, out_ptr, 16, 4, DIRECT_BF16)
+            _cube_pv_bf16_steps(
+                p_l1_off, v_l1_off, o_l0_off, out_ptr, 16, 4, DIRECT_BF16
+            )
         elif count <= 192:
-            _cube_pv_bf16_steps(p_l1, v_l1, o_l0, out_ptr, 16, 6, DIRECT_BF16)
+            _cube_pv_bf16_steps(
+                p_l1_off, v_l1_off, o_l0_off, out_ptr, 16, 6, DIRECT_BF16
+            )
         else:
-            _cube_pv_bf16_steps(p_l1, v_l1, o_l0, out_ptr, 16, 8, DIRECT_BF16)
+            _cube_pv_bf16_steps(
+                p_l1_off, v_l1_off, o_l0_off, out_ptr, 16, 8, DIRECT_BF16
+            )
     elif TILE_N == 128:
         if count <= 64:
-            _cube_pv_bf16_steps(p_l1, v_l1, o_l0, out_ptr, 8, 2, DIRECT_BF16)
+            _cube_pv_bf16_steps(
+                p_l1_off, v_l1_off, o_l0_off, out_ptr, 8, 2, DIRECT_BF16
+            )
         elif count <= 96:
-            _cube_pv_bf16_steps(p_l1, v_l1, o_l0, out_ptr, 8, 3, DIRECT_BF16)
+            _cube_pv_bf16_steps(
+                p_l1_off, v_l1_off, o_l0_off, out_ptr, 8, 3, DIRECT_BF16
+            )
         else:
-            _cube_pv_bf16_steps(p_l1, v_l1, o_l0, out_ptr, 8, 4, DIRECT_BF16)
+            _cube_pv_bf16_steps(
+                p_l1_off, v_l1_off, o_l0_off, out_ptr, 8, 4, DIRECT_BF16
+            )
     else:
         _cube_pv_bf16_steps(
-            p_l1, v_l1, o_l0, out_ptr, TILE_N // 16, TILE_N // 32, DIRECT_BF16
+            p_l1_off,
+            v_l1_off,
+            o_l0_off,
+            out_ptr,
+            TILE_N // 16,
+            TILE_N // 32,
+            DIRECT_BF16,
         )
 
 
@@ -270,8 +289,8 @@ def _cube_single_tile_split_half(
     Scores,
     Weights,
     Out,
-    q_l1,
-    cc_l0,
+    q_l1_off,
+    cc_l0_off,
     req,
     slot,
     out_slot,
@@ -282,40 +301,41 @@ def _cube_single_tile_split_half(
     HALF_N: tl.constexpr = TILE_N // 2
     HALF_ROW_BLKS: tl.constexpr = HALF_N // 16
     HALF_PV_STEPS: tl.constexpr = HALF_N // 32
-    kv_l1_0 = tle.dsa.alloc([32, HALF_N, 16], tl.bfloat16, tle.dsa.ascend.L1)
-    kv_l1_1 = tle.dsa.alloc([32, HALF_N, 16], tl.bfloat16, tle.dsa.ascend.L1)
-    p_l1_0 = tle.dsa.alloc([HALF_ROW_BLKS, 64, 16], tl.bfloat16, tle.dsa.ascend.L1)
-    p_l1_1 = tle.dsa.alloc([HALF_ROW_BLKS, 64, 16], tl.bfloat16, tle.dsa.ascend.L1)
+    kv_bytes: tl.constexpr = HALF_N * 1024
+    p_bytes: tl.constexpr = HALF_N * 128
+    kv_l1_0: tl.constexpr = 65536
+    kv_l1_1: tl.constexpr = kv_l1_0 + kv_bytes
+    p_l1_0: tl.constexpr = kv_l1_1 + kv_bytes
+    p_l1_1: tl.constexpr = p_l1_0 + p_bytes
+    tl.static_assert(p_l1_1 + p_bytes <= 512 * 1024)
 
     tile_base = slot.to(tl.int64) * TILE_N * 512
     score_base = slot.to(tl.int64) * 64 * TILE_N
     out_ptr = Out + out_slot.to(tl.int64) * 64 * 512
 
-    _cube_nd2nz_bf16(Q + req.to(tl.int64) * 64 * 512, q_l1, 64, 512)
+    _cube_nd2nz_bf16(Q + req.to(tl.int64) * 64 * 512, q_l1_off, 64, 512)
     _sync_vc(0, 0, True)
     _cube_nd2nz_bf16(Tile + tile_base, kv_l1_0, HALF_N, 512)
-    _cube_qk_bf16(q_l1, kv_l1_0, cc_l0, Scores + score_base, HALF_N, TILE_N)
+    _cube_qk_bf16(q_l1_off, kv_l1_0, cc_l0_off, Scores + score_base, HALF_N, TILE_N)
     if tile_rem > HALF_N:
         _sync_vc(1, 0, True)
         _cube_nd2nz_bf16(Tile + tile_base + HALF_N * 512, kv_l1_1, HALF_N, 512)
         _cube_qk_bf16(
-            q_l1, kv_l1_1, cc_l0, Scores + score_base + HALF_N, HALF_N, TILE_N
+            q_l1_off, kv_l1_1, cc_l0_off, Scores + score_base + HALF_N, HALF_N, TILE_N
         )
     _sync_cv(0, 2, False, False)
     _sync_vc(0, 4, True)
-    tle.dsa.ascend.nd2nz(Weights + score_base, p_l1_0, 64, HALF_N, src_stride=TILE_N)
+    _cube_nd2nz_bf16(Weights + score_base, p_l1_0, 64, HALF_N, TILE_N)
     if tile_rem <= HALF_N:
         _cube_pv_bf16_steps(
-            p_l1_0, kv_l1_0, cc_l0, out_ptr, HALF_ROW_BLKS, HALF_PV_STEPS, True
+            p_l1_0, kv_l1_0, cc_l0_off, out_ptr, HALF_ROW_BLKS, HALF_PV_STEPS, True
         )
     else:
-        tle.dsa.ascend.nd2nz(
-            Weights + score_base + HALF_N, p_l1_1, 64, HALF_N, src_stride=TILE_N
-        )
+        _cube_nd2nz_bf16(Weights + score_base + HALF_N, p_l1_1, 64, HALF_N, TILE_N)
         _cube_pv_bf16_steps(
             p_l1_0,
             kv_l1_0,
-            cc_l0,
+            cc_l0_off,
             out_ptr,
             HALF_ROW_BLKS,
             HALF_PV_STEPS,
@@ -327,24 +347,24 @@ def _cube_single_tile_split_half(
         if HALF_N == 64:
             if rem_hi <= 32:
                 _cube_pv_bf16_steps(
-                    p_l1_1, kv_l1_1, cc_l0, out_ptr, 4, 1, True, False, True
+                    p_l1_1, kv_l1_1, cc_l0_off, out_ptr, 4, 1, True, False, True
                 )
             else:
                 _cube_pv_bf16_steps(
-                    p_l1_1, kv_l1_1, cc_l0, out_ptr, 4, 2, True, False, True
+                    p_l1_1, kv_l1_1, cc_l0_off, out_ptr, 4, 2, True, False, True
                 )
         else:
             if rem_hi <= 64:
                 _cube_pv_bf16_steps(
-                    p_l1_1, kv_l1_1, cc_l0, out_ptr, 8, 2, True, False, True
+                    p_l1_1, kv_l1_1, cc_l0_off, out_ptr, 8, 2, True, False, True
                 )
             elif rem_hi <= 96:
                 _cube_pv_bf16_steps(
-                    p_l1_1, kv_l1_1, cc_l0, out_ptr, 8, 3, True, False, True
+                    p_l1_1, kv_l1_1, cc_l0_off, out_ptr, 8, 3, True, False, True
                 )
             else:
                 _cube_pv_bf16_steps(
-                    p_l1_1, kv_l1_1, cc_l0, out_ptr, 8, 4, True, False, True
+                    p_l1_1, kv_l1_1, cc_l0_off, out_ptr, 8, 4, True, False, True
                 )
 
 
@@ -484,26 +504,29 @@ def _dequant_kv_tile(
                 (1, 0),
             )
             tle_raw.call(
-                "ascend_dequant_e4m3_ue8m0_rows",
-                pool_w,
-                pool_c,
-                ori_tbl,
-                cmp_tbl,
-                cmp_idx,
-                first,
-                win_start,
-                win_count,
-                count,
-                ori_cols,
-                cmp_cols,
-                max_cmp,
-                has_idx_i64,
-                _PAGE_STRIDE,
-                _TOKEN_RECORD,
-                _SCALE_BLOCK,
-                _PAGE,
-                dst,
-                scratch,
+                _raw_dequant_e4m3_ue8m0_rows,
+                [
+                    pool_w,
+                    pool_c,
+                    ori_tbl,
+                    cmp_tbl,
+                    cmp_idx,
+                    _i64(first),
+                    _i64(win_start),
+                    _i64(win_count),
+                    _i64(count),
+                    _i64(ori_cols),
+                    _i64(cmp_cols),
+                    _i64(max_cmp),
+                    _i64(has_idx_i64),
+                    _i64(_PAGE_STRIDE),
+                    _i64(_TOKEN_RECORD),
+                    _i64(_SCALE_BLOCK),
+                    _i64(_PAGE),
+                    dst,
+                    scratch,
+                ],
+                output_indices=[],
             )
 
 
@@ -725,12 +748,9 @@ def _window_cube_step_db(
         _sync_vc(nbank, 0, True)
         ntile_ptr = Tile + (pid * 2 + nbank).to(tl.int64) * TILE_N * 512
         nscore_ptr = Scores + (pid * 2 + nbank).to(tl.int64) * 64 * TILE_N
-        if nbank == 0:
-            _cube_nd2nz_bf16(ntile_ptr, kv_l1_0, TILE_N, 512)
-            _cube_qk_bf16(q_l1, kv_l1_0, cc_l0, nscore_ptr, TILE_N)
-        else:
-            _cube_nd2nz_bf16(ntile_ptr, kv_l1_1, TILE_N, 512)
-            _cube_qk_bf16(q_l1, kv_l1_1, cc_l0, nscore_ptr, TILE_N)
+        kv_n_off = tl.where(nbank == 0, kv_l1_0, kv_l1_1)
+        _cube_nd2nz_bf16(ntile_ptr, kv_n_off, TILE_N, 512)
+        _cube_qk_bf16(q_l1, kv_n_off, cc_l0, nscore_ptr, TILE_N)
         _sync_cv(nbank, 2, False, False)
 
     _sync_vc(bank, 4, True)
@@ -740,10 +760,8 @@ def _window_cube_step_db(
     if step + 2 < steps:
         _sync_cv(bank, 6, False, True)
     out_ptr = Out + req.to(tl.int64) * 64 * 512
-    if bank == 0:
-        _cube_pv_bf16(p_l1, kv_l1_0, cc_l0, out_ptr, TILE_N, True)
-    else:
-        _cube_pv_bf16(p_l1, kv_l1_1, cc_l0, out_ptr, TILE_N, True)
+    kv_c_off = tl.where(bank == 0, kv_l1_0, kv_l1_1)
+    _cube_pv_bf16(p_l1, kv_c_off, cc_l0, out_ptr, TILE_N, True)
 
 
 @triton.jit
@@ -868,8 +886,14 @@ def _sharedkv_fp8_window_kernel(
     pid = tl.program_id(0)
 
     with al.scope(core_mode="cube"):
-        q_l1 = tle.dsa.alloc([32, 64, 16], tl.bfloat16, tle.dsa.ascend.L1)
-        cc_l0 = tle.dsa.alloc([64, 512], tl.float32, tle.dsa.ascend.L0C)
+        ensure_cube_mix_mode(Q, Scores)
+        q_l1: tl.constexpr = 0
+        cc_l0: tl.constexpr = 0
+        kv_bytes: tl.constexpr = TILE_N * 1024
+        kv_l1_0: tl.constexpr = 65536
+        kv_l1_1: tl.constexpr = kv_l1_0 + kv_bytes
+        p_l1_single: tl.constexpr = kv_l1_0 + kv_bytes
+        p_l1_db: tl.constexpr = kv_l1_1 + kv_bytes
 
         if CONST_STEPS == 1 and TILE_N == 256:
             count0 = tl.load(Count + pid)
@@ -888,8 +912,6 @@ def _sharedkv_fp8_window_kernel(
                 TILE_N,
             )
         elif CONST_STEPS == 1:
-            kv_l1_0 = tle.dsa.alloc([32, TILE_N, 16], tl.bfloat16, tle.dsa.ascend.L1)
-            p_l1 = tle.dsa.alloc([TILE_N // 16, 64, 16], tl.bfloat16, tle.dsa.ascend.L1)
             count0 = tl.load(Count + pid)
             _cube_nd2nz_bf16(Q + pid.to(tl.int64) * 64 * 512, q_l1, 64, 512)
             _sync_vc(0, 0, True)
@@ -901,9 +923,11 @@ def _sharedkv_fp8_window_kernel(
             )
             _sync_cv(0, 2, False, False)
             _sync_vc(0, 4, True)
-            _cube_nd2nz_bf16(Weights + pid.to(tl.int64) * 64 * TILE_N, p_l1, 64, TILE_N)
+            _cube_nd2nz_bf16(
+                Weights + pid.to(tl.int64) * 64 * TILE_N, p_l1_single, 64, TILE_N
+            )
             _cube_pv_bf16_bounded(
-                p_l1,
+                p_l1_single,
                 kv_l1_0,
                 cc_l0,
                 Out + pid.to(tl.int64) * 64 * 512,
@@ -912,9 +936,6 @@ def _sharedkv_fp8_window_kernel(
                 True,
             )
         elif TILE_N <= 128:
-            kv_l1_0 = tle.dsa.alloc([32, TILE_N, 16], tl.bfloat16, tle.dsa.ascend.L1)
-            kv_l1_1 = tle.dsa.alloc([32, TILE_N, 16], tl.bfloat16, tle.dsa.ascend.L1)
-            p_l1 = tle.dsa.alloc([TILE_N // 16, 64, 16], tl.bfloat16, tle.dsa.ascend.L1)
             _cube_nd2nz_bf16(Q + pid.to(tl.int64) * 64 * 512, q_l1, 64, 512)
             _sync_vc(0, 0, True)
             _cube_nd2nz_bf16(
@@ -939,7 +960,7 @@ def _sharedkv_fp8_window_kernel(
                         q_l1,
                         kv_l1_0,
                         kv_l1_1,
-                        p_l1,
+                        p_l1_db,
                         cc_l0,
                         pid,
                         programs,
@@ -959,7 +980,7 @@ def _sharedkv_fp8_window_kernel(
                         q_l1,
                         kv_l1_0,
                         kv_l1_1,
-                        p_l1,
+                        p_l1_db,
                         cc_l0,
                         pid,
                         programs,
@@ -968,8 +989,6 @@ def _sharedkv_fp8_window_kernel(
                         TILE_N,
                     )
         else:
-            kv_l1_0 = tle.dsa.alloc([32, TILE_N, 16], tl.bfloat16, tle.dsa.ascend.L1)
-            p_l1 = tle.dsa.alloc([TILE_N // 16, 64, 16], tl.bfloat16, tle.dsa.ascend.L1)
             steps = (
                 CONST_STEPS
                 if CONST_STEPS > 1
@@ -997,10 +1016,10 @@ def _sharedkv_fp8_window_kernel(
                 _sync_cv(bank, 2, False, False)
                 _sync_vc(bank, 4, True)
                 _cube_nd2nz_bf16(
-                    Weights + slot.to(tl.int64) * 64 * TILE_N, p_l1, 64, TILE_N
+                    Weights + slot.to(tl.int64) * 64 * TILE_N, p_l1_single, 64, TILE_N
                 )
                 _cube_pv_bf16_bounded(
-                    p_l1,
+                    p_l1_single,
                     kv_l1_0,
                     cc_l0,
                     Out + req.to(tl.int64) * 64 * 512,
@@ -1474,12 +1493,9 @@ def _requests_cube_step(
         _sync_vc(nbank, 0, True)
         ntile_ptr = Staged + (pid * 2 + nbank).to(tl.int64) * TILE_N * 512
         nscore_ptr = Scores + (pid * 2 + nbank).to(tl.int64) * 64 * TILE_N
-        if nbank == 0:
-            _cube_nd2nz_bf16(ntile_ptr, kv_l1_0, TILE_N, 512)
-            _cube_qk_bf16(q_l1, kv_l1_0, cc_l0, nscore_ptr, TILE_N)
-        else:
-            _cube_nd2nz_bf16(ntile_ptr, kv_l1_1, TILE_N, 512)
-            _cube_qk_bf16(q_l1, kv_l1_1, cc_l0, nscore_ptr, TILE_N)
+        kv_n_off = tl.where(nbank == 0, kv_l1_0, kv_l1_1)
+        _cube_nd2nz_bf16(ntile_ptr, kv_n_off, TILE_N, 512)
+        _cube_qk_bf16(q_l1, kv_n_off, cc_l0, nscore_ptr, TILE_N)
         _sync_cv(nbank, 2, False, False)
 
     _sync_vc(bank, 4, True)
@@ -1496,10 +1512,8 @@ def _requests_cube_step(
         pv_dst = Out + part_id.to(tl.int64) * 64 * 512
     else:
         pv_dst = Partial + (pid * 2 + bank).to(tl.int64) * 64 * 512
-    if bank == 0:
-        _cube_pv_bf16(p_l1, kv_l1_0, cc_l0, pv_dst, TILE_N, True)
-    else:
-        _cube_pv_bf16(p_l1, kv_l1_1, cc_l0, pv_dst, TILE_N, True)
+    kv_c_off = tl.where(bank == 0, kv_l1_0, kv_l1_1)
+    _cube_pv_bf16(p_l1, kv_c_off, cc_l0, pv_dst, TILE_N, True)
     if not IS_SPLIT:
         _sync_cv(bank, 6, False, False)
     return last_q_req
@@ -1591,10 +1605,16 @@ def _sharedkv_fp8_requests_kernel(
     pid = tl.program_id(0)
 
     with al.scope(core_mode="cube"):
+        ensure_cube_mix_mode(Q, Scores)
         tasks = tl.load(TaskCounts + pid)
         if tasks > 0:
-            q_l1 = tle.dsa.alloc([32, 64, 16], tl.bfloat16, tle.dsa.ascend.L1)
-            cc_l0 = tle.dsa.alloc([64, 512], tl.float32, tle.dsa.ascend.L0C)
+            q_l1: tl.constexpr = 0
+            cc_l0: tl.constexpr = 0
+            kv_bytes: tl.constexpr = TILE_N * 1024
+            kv_l1_0: tl.constexpr = 65536
+            kv_l1_1: tl.constexpr = kv_l1_0 + kv_bytes
+            p_l1_single: tl.constexpr = kv_l1_0 + kv_bytes
+            p_l1_db: tl.constexpr = kv_l1_1 + kv_bytes
             req0 = tl.load(TaskRequests + pid * task_stride)
 
             if SINGLE_TASK and TILE_N == 256:
@@ -1616,12 +1636,6 @@ def _sharedkv_fp8_requests_kernel(
                     TILE_N,
                 )
             elif SINGLE_TASK:
-                kv_l1_0 = tle.dsa.alloc(
-                    [32, TILE_N, 16], tl.bfloat16, tle.dsa.ascend.L1
-                )
-                p_l1 = tle.dsa.alloc(
-                    [TILE_N // 16, 64, 16], tl.bfloat16, tle.dsa.ascend.L1
-                )
                 _cube_nd2nz_bf16(Q + req0.to(tl.int64) * 64 * 512, q_l1, 64, 512)
                 _sync_vc(0, 0, True)
                 _cube_nd2nz_bf16(
@@ -1637,13 +1651,13 @@ def _sharedkv_fp8_requests_kernel(
                 _sync_cv(0, 2, False, False)
                 _sync_vc(0, 4, True)
                 _cube_nd2nz_bf16(
-                    Weights + pid.to(tl.int64) * 64 * TILE_N, p_l1, 64, TILE_N
+                    Weights + pid.to(tl.int64) * 64 * TILE_N, p_l1_single, 64, TILE_N
                 )
                 part_id = tl.load(TaskPartitions + pid * task_stride)
                 tile0 = tl.load(TaskTiles + pid * task_stride)
                 tile_rem0 = tl.load(Count + req0) - tile0 * TILE_N
                 _cube_pv_bf16_bounded(
-                    p_l1,
+                    p_l1_single,
                     kv_l1_0,
                     cc_l0,
                     Out + part_id.to(tl.int64) * 64 * 512,
@@ -1652,15 +1666,6 @@ def _sharedkv_fp8_requests_kernel(
                     True,
                 )
             else:
-                kv_l1_0 = tle.dsa.alloc(
-                    [32, TILE_N, 16], tl.bfloat16, tle.dsa.ascend.L1
-                )
-                kv_l1_1 = tle.dsa.alloc(
-                    [32, TILE_N, 16], tl.bfloat16, tle.dsa.ascend.L1
-                )
-                p_l1 = tle.dsa.alloc(
-                    [TILE_N // 16, 64, 16], tl.bfloat16, tle.dsa.ascend.L1
-                )
                 slot0 = pid * 2
                 _cube_nd2nz_bf16(Q + req0.to(tl.int64) * 64 * 512, q_l1, 64, 512)
                 _sync_vc(0, 0, True)
@@ -1689,7 +1694,7 @@ def _sharedkv_fp8_requests_kernel(
                         q_l1,
                         kv_l1_0,
                         kv_l1_1,
-                        p_l1,
+                        p_l1_db,
                         cc_l0,
                         pid,
                         task_stride,

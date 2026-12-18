@@ -263,6 +263,23 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_ascend/ops/attention.py": [
         "tests/test_flash_attn_varlen_func_w8a8_int8.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.cpp": [
+        "tests/test_flash_mla_with_kvcache_w8a8.py",
+        "tests/test_flash_mla_sparse_fwd_w8a8.py",
+        "tests/test_sparse_attn_sharedkv_fp8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.py": [
+        "tests/test_flash_mla_with_kvcache_w8a8.py",
+        "tests/test_flash_mla_sparse_fwd_w8a8.py",
+        "tests/test_sparse_attn_sharedkv_fp8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/dequant_e4m3_ue8m0_rows.cpp": [
+        "tests/test_sparse_attn_sharedkv_fp8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/mla_vec_raw_ops.cpp": [
+        "tests/test_flash_mla_with_kvcache_w8a8.py",
+        "tests/test_flash_mla_sparse_fwd_w8a8.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/mla_w8a8_common.py": [
         "tests/test_flash_mla_with_kvcache_w8a8.py",
         "tests/test_flash_mla_sparse_fwd_w8a8.py",
@@ -612,6 +629,23 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/attention.py": [
         "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.cpp": [
+        "benchmark/test_flash_mla_with_kvcache_w8a8.py",
+        "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
+        "benchmark/test_sparse_attn_sharedkv_fp8_perf.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.py": [
+        "benchmark/test_flash_mla_with_kvcache_w8a8.py",
+        "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
+        "benchmark/test_sparse_attn_sharedkv_fp8_perf.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/dequant_e4m3_ue8m0_rows.cpp": [
+        "benchmark/test_sparse_attn_sharedkv_fp8_perf.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/mla_vec_raw_ops.cpp": [
+        "benchmark/test_flash_mla_with_kvcache_w8a8.py",
+        "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
     ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/mla_w8a8_common.py": [
         "benchmark/test_flash_mla_with_kvcache_w8a8.py",

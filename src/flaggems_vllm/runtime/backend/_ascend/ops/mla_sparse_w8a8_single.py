@@ -18,6 +18,7 @@ import triton.language as tl
 import triton.language.extra.cann.extension as al
 
 from flaggems_vllm.runtime.backend._ascend.ops.attention import PIPE
+from flaggems_vllm.runtime.backend._ascend.ops.cube_raw_ops import ensure_cube_mix_mode
 from flaggems_vllm.runtime.backend._ascend.ops.mla_sparse_w8a8_common import (
     DEQ_INV_SCALE_FP16,
     FAST_L_SUM_THRESHOLD,
@@ -770,13 +771,12 @@ def sparse_single_chunk_pipeline(
     flag_core_base = core.to(tl.int64) * MAX_STEPS_PER_CORE.to(tl.int64)
 
     with al.scope(core_mode="cube"):
-        k0_l1 = tle.dsa.alloc([16, 8, 16, 32], tl.int8, tle.dsa.ascend.L1)
-        k1_l1 = tle.dsa.alloc([16, 8, 16, 32], tl.int8, tle.dsa.ascend.L1)
-        q_l1 = tle.dsa.alloc([16, M // 16, 16, 32], tl.int8, tle.dsa.ascend.L1)
-        if HAS_ROPE:
-            qr_l1 = tle.dsa.alloc([4, M // 16, 16, 16], tl.bfloat16, tle.dsa.ascend.L1)
-        else:
-            qr_l1 = q_l1
+        ensure_cube_mix_mode(Q, C)
+        k0_l1_off: tl.constexpr = 0
+        k1_l1_off: tl.constexpr = 65536
+        q_l1_off: tl.constexpr = 2 * 65536
+        qr_l1_off: tl.constexpr = q_l1_off + 512 * M
+        tmp_l1_off: tl.constexpr = qr_l1_off + (128 * M if HAS_ROPE else 0)
 
         if n_my > 0:
             ct0 = core
@@ -784,8 +784,8 @@ def sparse_single_chunk_pipeline(
             _cube_load_q(
                 Q,
                 QR,
-                q_l1,
-                qr_l1,
+                q_l1_off,
+                qr_l1_off,
                 (cbt0 // HEAD_GROUPS).to(tl.int64) * H + (cbt0 % HEAD_GROUPS) * M,
                 M,
                 HAS_ROPE,
@@ -794,9 +794,10 @@ def sparse_single_chunk_pipeline(
             ck0 = (core * 3).to(tl.int64)
             cs0 = (core * 2).to(tl.int64)
             _cube_qk_window_n(
-                q_l1,
-                qr_l1,
-                k0_l1,
+                q_l1_off,
+                qr_l1_off,
+                k0_l1_off,
+                tmp_l1_off,
                 K_ws,
                 KR_ws,
                 C,
@@ -820,8 +821,8 @@ def sparse_single_chunk_pipeline(
                     _cube_load_q(
                         Q,
                         QR,
-                        q_l1,
-                        qr_l1,
+                        q_l1_off,
+                        qr_l1_off,
                         (cbtn // HEAD_GROUPS).to(tl.int64) * H
                         + (cbtn % HEAD_GROUPS) * M,
                         M,
@@ -830,38 +831,23 @@ def sparse_single_chunk_pipeline(
                     _sync_vc_g3(c_k3_n, True)
                     ckn = (core * 3 + c_k3_n).to(tl.int64)
                     csn = (core * 2 + c_nxt).to(tl.int64)
-                    if c_slot == 0:
-                        _cube_qk_window_n(
-                            q_l1,
-                            qr_l1,
-                            k1_l1,
-                            K_ws,
-                            KR_ws,
-                            C,
-                            R,
-                            ckn * (128 * 512),
-                            ckn * (128 * 64),
-                            csn * (M * 128),
-                            M,
-                            HAS_ROPE,
-                            1,
-                        )
-                    else:
-                        _cube_qk_window_n(
-                            q_l1,
-                            qr_l1,
-                            k0_l1,
-                            K_ws,
-                            KR_ws,
-                            C,
-                            R,
-                            ckn * (128 * 512),
-                            ckn * (128 * 64),
-                            csn * (M * 128),
-                            M,
-                            HAS_ROPE,
-                            1,
-                        )
+                    k_nxt_off = tl.where(c_slot == 0, k1_l1_off, k0_l1_off)
+                    _cube_qk_window_n(
+                        q_l1_off,
+                        qr_l1_off,
+                        k_nxt_off,
+                        tmp_l1_off,
+                        K_ws,
+                        KR_ws,
+                        C,
+                        R,
+                        ckn * (128 * 512),
+                        ckn * (128 * 64),
+                        csn * (M * 128),
+                        M,
+                        HAS_ROPE,
+                        1,
+                    )
                     _sync_cv(c_nxt, 0, False)
                     c_k3_n = tl.where(c_k3_n == 2, 0, c_k3_n + 1)
 
@@ -875,14 +861,10 @@ def sparse_single_chunk_pipeline(
                 p_lo_ptr = p_hi_ptr + M * 128
                 pv_hi_ptr = PV_h + csi * (2 * M * 512)
                 pv_lo_ptr = pv_hi_ptr + M * 512
-                if c_slot == 0:
-                    _cube_pv_single_n(p_hi_ptr, pv_hi_ptr, k0_l1, M, 1)
-                    if need_lo:
-                        _cube_pv_single_n(p_lo_ptr, pv_lo_ptr, k0_l1, M, 1)
-                else:
-                    _cube_pv_single_n(p_hi_ptr, pv_hi_ptr, k1_l1, M, 1)
-                    if need_lo:
-                        _cube_pv_single_n(p_lo_ptr, pv_lo_ptr, k1_l1, M, 1)
+                k_cur_off = tl.where(c_slot == 0, k0_l1_off, k1_l1_off)
+                _cube_pv_single_n(p_hi_ptr, pv_hi_ptr, k_cur_off, tmp_l1_off, M, 1)
+                if need_lo:
+                    _cube_pv_single_n(p_lo_ptr, pv_lo_ptr, k_cur_off, tmp_l1_off, M, 1)
                 _sync_cv(c_slot, 2, False)
 
             al.sync_block_wait("vector", "cube", 6, PIPE.PIPE_MTE3, PIPE.PIPE_MTE2)

@@ -221,8 +221,8 @@ def flash_mla_sparse_fwd_w8a8(
 
     if not has_sparse_mla_ops():
         raise NotImplementedError(
-            "Ascend sparse W8A8 MLA requires FlagTree TLE nd2nz, rint, "
-            "and Ascend Cube custom ops"
+            "Ascend sparse W8A8 MLA requires FlagTree TLE @dialect(name='cann') "
+            "raw Cube ops"
         )
     fused = _get_fused_module()
 

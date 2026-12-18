@@ -18,6 +18,7 @@ import triton.language as tl
 import triton.language.extra.cann.extension as al
 
 from flaggems_vllm.runtime.backend._ascend.ops.attention import PIPE, stage_sync
+from flaggems_vllm.runtime.backend._ascend.ops.cube_raw_ops import ensure_cube_mix_mode
 from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_cube import (  # noqa: F401
     DEQ_BITS_FP16,
     DEQ_INV_SCALE_FP16,
@@ -88,8 +89,16 @@ def window_pipeline(
     USE_KSS2D: tl.constexpr = (S == 1) and (M == 64)
 
     with al.scope(core_mode="cube"):
+        ensure_cube_mix_mode(Q, C)
         al.sync_block_wait("vector", "cube", 7, PIPE.PIPE_MTE3, PIPE.PIPE_MTE2)
         al.sync_block_set("cube", "vector", 7, PIPE.PIPE_FIX, PIPE.PIPE_MTE2)
+
+        k0_l1_base: tl.constexpr = 0
+        k1_l1_base: tl.constexpr = 3 * 65536
+        q_l1_off: tl.constexpr = 6 * 65536
+        qr_l1_off: tl.constexpr = q_l1_off + 512 * M
+        tmp_l1_base: tl.constexpr = qr_l1_off + 128 * M
+        tl.static_assert(tmp_l1_base + 48 * 1024 <= 512 * 1024)
 
         for index in tl.range(core, TASKS, CORES, disable_licm=True):
             task = index
@@ -101,15 +110,7 @@ def window_pipeline(
             pages = tl.cdiv(n, 64)
             groups = tl.cdiv(n, G_TOKENS)
             if groups > 0:
-                k0_l1_0 = tle.dsa.alloc([16, 128, 32], tl.int8, tle.dsa.ascend.L1)
-                k0_l1_1 = tle.dsa.alloc([16, 128, 32], tl.int8, tle.dsa.ascend.L1)
-                k0_l1_2 = tle.dsa.alloc([16, 128, 32], tl.int8, tle.dsa.ascend.L1)
-                k1_l1_0 = tle.dsa.alloc([16, 128, 32], tl.int8, tle.dsa.ascend.L1)
-                k1_l1_1 = tle.dsa.alloc([16, 128, 32], tl.int8, tle.dsa.ascend.L1)
-                k1_l1_2 = tle.dsa.alloc([16, 128, 32], tl.int8, tle.dsa.ascend.L1)
-                q_l1 = tle.dsa.alloc([16, M, 32], tl.int8, tle.dsa.ascend.L1)
-                qr_l1 = tle.dsa.alloc([4, M, 16], tl.bfloat16, tle.dsa.ascend.L1)
-                _cube_load_q_to_l1(Q, QR, q_l1, qr_l1, b, head, H, S, M, band)
+                _cube_load_q_to_l1(Q, QR, q_l1_off, qr_l1_off, b, head, H, S, M, band)
 
                 tab_base = b.to(tl.int64) * WIDTH
                 slot_idx_0 = (core * 2).to(tl.int64)
@@ -125,14 +126,11 @@ def window_pipeline(
                 pv_hi_base_1 = slot_idx_1 * (2 * M * 512)
                 pv_lo_base_1 = pv_hi_base_1 + M * 512
                 _cube_qk_rope_window(
-                    q_l1,
-                    qr_l1,
-                    k0_l1_0,
-                    k0_l1_1,
-                    k0_l1_2,
-                    k1_l1_0,
-                    k1_l1_1,
-                    k1_l1_2,
+                    q_l1_off,
+                    qr_l1_off,
+                    k0_l1_base,
+                    k1_l1_base,
+                    tmp_l1_base,
                     K,
                     KR,
                     Table,
@@ -153,14 +151,11 @@ def window_pipeline(
                     # Even phase (slot 0): QK on k1 (group+1), PV on k0 (group) with refill to k0 (group+2).
                     if group + 1 < groups:
                         _cube_qk_rope_window(
-                            q_l1,
-                            qr_l1,
-                            k1_l1_0,
-                            k1_l1_1,
-                            k1_l1_2,
-                            k0_l1_0,
-                            k0_l1_1,
-                            k0_l1_2,
+                            q_l1_off,
+                            qr_l1_off,
+                            k1_l1_base,
+                            k0_l1_base,
+                            tmp_l1_base,
                             K,
                             KR,
                             Table,
@@ -189,9 +184,8 @@ def window_pipeline(
                     _cube_pv_single(
                         P + p_hi_base_0,
                         PV_h + pv_hi_base_0,
-                        k0_l1_0,
-                        k0_l1_1,
-                        k0_l1_2,
+                        k0_l1_base,
+                        tmp_l1_base,
                         K,
                         Table,
                         tab_base,
@@ -205,9 +199,8 @@ def window_pipeline(
                         _cube_pv_single(
                             P + p_lo_base_0,
                             PV_h + pv_lo_base_0,
-                            k0_l1_0,
-                            k0_l1_1,
-                            k0_l1_2,
+                            k0_l1_base,
+                            tmp_l1_base,
                             K,
                             Table,
                             tab_base,
@@ -224,14 +217,11 @@ def window_pipeline(
                         group1 = group + 1
                         if group + 2 < groups:
                             _cube_qk_rope_window(
-                                q_l1,
-                                qr_l1,
-                                k0_l1_0,
-                                k0_l1_1,
-                                k0_l1_2,
-                                k1_l1_0,
-                                k1_l1_1,
-                                k1_l1_2,
+                                q_l1_off,
+                                qr_l1_off,
+                                k0_l1_base,
+                                k1_l1_base,
+                                tmp_l1_base,
                                 K,
                                 KR,
                                 Table,
@@ -260,9 +250,8 @@ def window_pipeline(
                         _cube_pv_single(
                             P + p_hi_base_1,
                             PV_h + pv_hi_base_1,
-                            k1_l1_0,
-                            k1_l1_1,
-                            k1_l1_2,
+                            k1_l1_base,
+                            tmp_l1_base,
                             K,
                             Table,
                             tab_base,
@@ -276,9 +265,8 @@ def window_pipeline(
                             _cube_pv_single(
                                 P + p_lo_base_1,
                                 PV_h + pv_lo_base_1,
-                                k1_l1_0,
-                                k1_l1_1,
-                                k1_l1_2,
+                                k1_l1_base,
+                                tmp_l1_base,
                                 K,
                                 Table,
                                 tab_base,

@@ -18,13 +18,21 @@ from threading import RLock
 import torch
 import triton
 import triton.experimental.tle as tle
-import triton.experimental.tle.language.raw as tle_raw
 import triton.language as tl
 import triton.language.extra.cann.extension as al
 from flagtree import _flagprism
 from triton import knobs
 
 from flaggems_vllm.runtime.backend._ascend.ops.attention import PIPE
+from flaggems_vllm.runtime.backend._ascend.ops.cube_raw_ops import (
+    cube_fixpipe_f32_noquant,
+    cube_fixpipe_s32_deqf16,
+    cube_fixpipe_s32_noquant,
+    cube_mmad_l1_bf16,
+    cube_mmad_l1_s8,
+    cube_nd2nz_bf16,
+    cube_nd2nz_s8,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_common import (  # noqa: F401
     ALIGN_I32,
     DEQ_BITS_FP16,
@@ -332,158 +340,79 @@ def _sync_cv(slot2, base_id: tl.constexpr, WAIT: tl.constexpr):
 
 
 @triton.jit
-def _cube_load_q(Q, QR, q_l1, qr_l1, q_row, M: tl.constexpr, HAS_ROPE: tl.constexpr):
-    tle.dsa.ascend.nd2nz(Q + q_row * 512, q_l1, M, 512)
+def _cube_load_q(
+    Q, QR, q_l1_off, qr_l1_off, q_row, M: tl.constexpr, HAS_ROPE: tl.constexpr
+):
+    cube_nd2nz_s8(Q + q_row * 512, q_l1_off, M, 512, 512, M)
     if HAS_ROPE:
-        tle.dsa.ascend.nd2nz(QR + q_row * 64, qr_l1, M, 64)
+        cube_nd2nz_bf16(QR + q_row * 64, qr_l1_off, M, 64, 64, M)
+    tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 3)
+    tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 3)
 
 
 @triton.jit
-def _cube_copy_k_ws_chunk(K_ws, k_l1, k_ws_base, ch: tl.constexpr):
-    k_sub = tle.dsa.subview(k_l1, [ch * 16, 0, 0, 0], [16, 8, 16, 32], [1, 1, 1, 1])
-    tle.dsa.ascend.nd2nz(K_ws + k_ws_base + ch * (128 * 512), k_sub, 128, 512)
+def _cube_copy_k_ws_chunk(K_ws, k_l1_off, k_ws_base, ch: tl.constexpr):
+    cube_nd2nz_s8(
+        K_ws + k_ws_base + ch * (128 * 512), k_l1_off + ch * 65536, 128, 512, 512, 128
+    )
 
 
 @triton.jit
-def _cube_copy_kr_ws_chunk(KR_ws, kr_l1, kr_ws_base, ch: tl.constexpr):
-    kr_sub = tle.dsa.subview(kr_l1, [ch * 4, 0, 0, 0], [4, 8, 16, 16], [1, 1, 1, 1])
-    tle.dsa.ascend.nd2nz(KR_ws + kr_ws_base + ch * (128 * 64), kr_sub, 128, 64)
+def _cube_copy_kr_ws_chunk(KR_ws, kr_l1_off, kr_ws_base, ch: tl.constexpr):
+    cube_nd2nz_bf16(
+        KR_ws + kr_ws_base + ch * (128 * 64), kr_l1_off + ch * 16384, 128, 64, 64, 128
+    )
 
 
 @triton.jit
 def _window_mmad_l1(
-    a_l1,
-    b_l1,
-    accumulator,
+    a_l1_off,
+    b_l1_off,
+    c_l0_off,
     M: tl.constexpr,
     K: tl.constexpr,
     N: tl.constexpr,
     IS_INT8: tl.constexpr,
     TRANSPOSE_B: tl.constexpr,
     INIT: tl.constexpr,
+    START_STEP: tl.constexpr = 0,
+    DRAIN_END: tl.constexpr = 1,
 ):
-    """Packed 4D NZ L1 matmul via LoadData + merged ascend_mmad with L0 ping-pong."""
-    C0: tl.constexpr = 32 if IS_INT8 else 16
-    M_BLOCKS: tl.constexpr = M // 16
-    N_BLOCKS: tl.constexpr = N // 16
-    K_BLOCKS: tl.constexpr = K // C0
-    MAX_MN: tl.constexpr = M_BLOCKS if M_BLOCKS >= N_BLOCKS else N_BLOCKS
-    HALF_CHUNK: tl.constexpr = 64 // MAX_MN
-    CHUNK: tl.constexpr = K_BLOCKS if K_BLOCKS < HALF_CHUNK else HALF_CHUNK
-    STEPS: tl.constexpr = K_BLOCKS // CHUNK
-    BASE_EV: tl.constexpr = 4
-
-    a_r = tle.dsa.to_tensor(a_l1, writable=False)
-    b_r = tle.dsa.to_tensor(b_l1, writable=False)
-
-    tle.dsa.tile_set_flag(TILE_PIPE_FIX, TILE_PIPE_M, BASE_EV)
-    tle.dsa.tile_wait_flag(TILE_PIPE_FIX, TILE_PIPE_M, BASE_EV)
-    tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, BASE_EV)
-    tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, BASE_EV)
-
-    for step in tl.static_range(0, STEPS):
-        if step >= 2:
-            tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, BASE_EV + (step & 1))
-        for row in tl.static_range(0, M_BLOCKS):
-            tle_raw.call(
-                "ascend_load_data_l12l0a",
-                (step & 1) * 32768 + row * CHUNK * 512,
-                a_r,
-                step * CHUNK * M_BLOCKS + row,
-                0,
-                M_BLOCKS,
-                False,
-                CHUNK,
-                0,
-                0,
-            )
-        if TRANSPOSE_B:
-            tle_raw.call(
-                "ascend_load_data_l12l0b",
-                (step & 1) * 32768,
-                b_r,
-                step * CHUNK * N_BLOCKS,
-                0,
-                1,
-                False,
-                N_BLOCKS * CHUNK,
-                0,
-                0,
-            )
-        else:
-            for col in tl.static_range(0, CHUNK):
-                tle_raw.call(
-                    "ascend_load_data_l12l0b_transpose",
-                    (step & 1) * 32768 + col * N_BLOCKS * 512,
-                    b_r,
-                    step * CHUNK + col,
-                    N // 32,
-                    K_BLOCKS,
-                    1,
-                    0,
-                    0,
-                )
-        tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, BASE_EV + (step & 1))
-        tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, BASE_EV + (step & 1))
-        if IS_INT8:
-            acc_t = tle_raw.call(
-                "ascend_mmad",
-                (step & 1) * 32768,
-                (step & 1) * 32768,
-                M,
-                N,
-                CHUNK * C0,
-                False,
-                0,
-                False,
-                False,
-                False,
-                0,
-                False,
-                False,
-                INIT and (step == 0),
-                in_dtype=tl.int8,
-                out=tle.dsa.to_tensor(accumulator, writable=True),
-            )
-        else:
-            acc_t = tle_raw.call(
-                "ascend_mmad",
-                (step & 1) * 32768,
-                (step & 1) * 32768,
-                M,
-                N,
-                CHUNK * C0,
-                False,
-                0,
-                False,
-                False,
-                False,
-                0,
-                False,
-                False,
-                INIT and (step == 0),
-                in_dtype=tl.bfloat16,
-                out=tle.dsa.to_tensor(accumulator, writable=True),
-            )
-        tle.dsa.to_buffer(acc_t, bind_buffer=accumulator)
-        if STEPS >= 2:
-            tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, BASE_EV + (step & 1))
-
-    if STEPS >= 2:
-        tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, BASE_EV)
-        tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, BASE_EV + 1)
+    """Packed 4D NZ L1 matmul via fused LoadData + MMAD with L0A/L0B ping-pong."""
+    if IS_INT8:
+        cube_mmad_l1_s8(
+            c_l0_off,
+            a_l1_off,
+            b_l1_off,
+            M,
+            K,
+            N,
+            1 if TRANSPOSE_B else 0,
+            1 if INIT else 0,
+            START_STEP,
+            1 if DRAIN_END else 0,
+        )
     else:
-        tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, BASE_EV)
-        tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, BASE_EV)
-    tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_FIX, BASE_EV)
-    tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_FIX, BASE_EV)
+        cube_mmad_l1_bf16(
+            c_l0_off,
+            a_l1_off,
+            b_l1_off,
+            M,
+            K,
+            N,
+            1 if TRANSPOSE_B else 0,
+            1 if INIT else 0,
+            START_STEP,
+            1 if DRAIN_END else 0,
+        )
 
 
 @triton.jit
 def _cube_qk_window_n(
-    q_l1,
-    qr_l1,
-    k_l1,
+    q_l1_off,
+    qr_l1_off,
+    k_l1_off,
+    tmp_l1_off,
     K_ws,
     KR_ws,
     C,
@@ -496,105 +425,166 @@ def _cube_qk_window_n(
     ACTIVE: tl.constexpr,
 ):
     DB_L0C: tl.constexpr = (M <= 64) or (not HAS_ROPE)
-
+    TILE_L0C_BYTES: tl.constexpr = 512 * M
     if HAS_ROPE:
-        kr_l1 = tle.dsa.alloc([ACTIVE * 4, 8, 16, 16], tl.bfloat16, tle.dsa.ascend.L1)
+        tl.static_assert(tmp_l1_off + ACTIVE * 16384 <= 512 * 1024)
 
-    if DB_L0C:
-        c_l0_0 = tle.dsa.alloc([8, M // 16, 16, 16], tl.int32, tle.dsa.ascend.L0C)
-        c_l0_1 = tle.dsa.alloc([8, M // 16, 16, 16], tl.int32, tle.dsa.ascend.L0C)
-        if HAS_ROPE:
-            r_l0_0 = tle.dsa.alloc([8, M // 16, 16, 16], tl.float32, tle.dsa.ascend.L0C)
-            r_l0_1 = tle.dsa.alloc([8, M // 16, 16, 16], tl.float32, tle.dsa.ascend.L0C)
-    else:
-        c_l0 = tle.dsa.alloc([8, M // 16, 16, 16], tl.int32, tle.dsa.ascend.L0C)
-        if HAS_ROPE:
-            r_l0 = tle.dsa.alloc([8, M // 16, 16, 16], tl.float32, tle.dsa.ascend.L0C)
-
-    _cube_copy_k_ws_chunk(K_ws, k_l1, k_ws_base, 0)
+    _cube_copy_k_ws_chunk(K_ws, k_l1_off, k_ws_base, 0)
     if HAS_ROPE:
-        _cube_copy_kr_ws_chunk(KR_ws, kr_l1, kr_ws_base, 0)
+        _cube_copy_kr_ws_chunk(KR_ws, tmp_l1_off, kr_ws_base, 0)
     tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
 
     for ch in tl.static_range(0, ACTIVE):
         if ch + 1 < ACTIVE:
-            _cube_copy_k_ws_chunk(K_ws, k_l1, k_ws_base, ch + 1)
+            _cube_copy_k_ws_chunk(K_ws, k_l1_off, k_ws_base, ch + 1)
             if HAS_ROPE:
-                _cube_copy_kr_ws_chunk(KR_ws, kr_l1, kr_ws_base, ch + 1)
-            tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, (ch + 1) & 1)
+                _cube_copy_kr_ws_chunk(KR_ws, tmp_l1_off, kr_ws_base, ch + 1)
+            tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, ch + 1)
 
-        tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, ch & 1)
-        k_tile = tle.dsa.subview(
-            k_l1, [ch * 16, 0, 0, 0], [16, 8, 16, 32], [1, 1, 1, 1]
-        )
-        if DB_L0C and (ch & 1) == 0:
-            _window_mmad_l1(q_l1, k_tile, c_l0_0, M, 512, 128, True, True, True)
-            c_fix = tle.dsa.to_tensor(c_l0_0, writable=False)
-        elif DB_L0C:
-            _window_mmad_l1(q_l1, k_tile, c_l0_1, M, 512, 128, True, True, True)
-            c_fix = tle.dsa.to_tensor(c_l0_1, writable=False)
-        else:
-            _window_mmad_l1(q_l1, k_tile, c_l0, M, 512, 128, True, True, True)
-            c_fix = tle.dsa.to_tensor(c_l0, writable=False)
-
-        tle_raw.call(
-            "ascend_fixpipe_l0c2gm",
-            C + c_base + ch * (M * 128),
-            c_fix,
-            128,
+        tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, ch)
+        c_l0_off = ((ch & 1) if DB_L0C else 0) * TILE_L0C_BYTES
+        if (DB_L0C and ch >= 2) or ((not DB_L0C) and ch >= 1):
+            tle.dsa.tile_wait_flag(
+                TILE_PIPE_FIX, TILE_PIPE_M, (ch & 1) if DB_L0C else 0
+            )
+        _window_mmad_l1(
+            q_l1_off,
+            k_l1_off + ch * 65536,
+            c_l0_off,
             M,
-            M,
+            512,
             128,
-            QUANT_MODE_NO_QUANT,
-            0,
-            1,
-            0,
-            0,
-            False,
-            0,
-            False,
+            True,
+            True,
+            True,
+            ch * (3 if HAS_ROPE else 2),
+            (not HAS_ROPE) and (ch == ACTIVE - 1),
         )
+        tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_FIX, (ch & 1) if DB_L0C else 0)
+        tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_FIX, (ch & 1) if DB_L0C else 0)
+        cube_fixpipe_s32_noquant(C + c_base + ch * (M * 128), c_l0_off, 128, M, M, 128)
+        tle.dsa.tile_set_flag(TILE_PIPE_FIX, TILE_PIPE_M, (ch & 1) if DB_L0C else 0)
 
         if HAS_ROPE:
-            kr_tile = tle.dsa.subview(
-                kr_l1, [ch * 4, 0, 0, 0], [4, 8, 16, 16], [1, 1, 1, 1]
+            r_l0_off = ((2 + (ch & 1)) if DB_L0C else 1) * TILE_L0C_BYTES
+            if (DB_L0C and ch >= 2) or ((not DB_L0C) and ch >= 1):
+                tle.dsa.tile_wait_flag(
+                    TILE_PIPE_FIX, TILE_PIPE_M, (2 + (ch & 1)) if DB_L0C else 2
+                )
+            _window_mmad_l1(
+                qr_l1_off,
+                tmp_l1_off + ch * 16384,
+                r_l0_off,
+                M,
+                64,
+                128,
+                False,
+                True,
+                True,
+                ch * 3 + 2,
+                ch == ACTIVE - 1,
             )
-            if DB_L0C and (ch & 1) == 0:
-                _window_mmad_l1(qr_l1, kr_tile, r_l0_0, M, 64, 128, False, True, True)
-                r_fix = tle.dsa.to_tensor(r_l0_0, writable=False)
-            elif DB_L0C:
-                _window_mmad_l1(qr_l1, kr_tile, r_l0_1, M, 64, 128, False, True, True)
-                r_fix = tle.dsa.to_tensor(r_l0_1, writable=False)
-            else:
-                _window_mmad_l1(qr_l1, kr_tile, r_l0, M, 64, 128, False, True, True)
-                r_fix = tle.dsa.to_tensor(r_l0, writable=False)
-            tle_raw.call(
-                "ascend_fixpipe_l0c2gm",
-                R + c_base + ch * (M * 128),
-                r_fix,
-                128,
-                M,
-                M,
-                128,
-                QUANT_MODE_NO_QUANT,
-                0,
-                1,
-                0,
-                0,
-                False,
-                0,
-                False,
+            tle.dsa.tile_set_flag(
+                TILE_PIPE_M, TILE_PIPE_FIX, (2 + (ch & 1)) if DB_L0C else 2
+            )
+            tle.dsa.tile_wait_flag(
+                TILE_PIPE_M, TILE_PIPE_FIX, (2 + (ch & 1)) if DB_L0C else 2
+            )
+            cube_fixpipe_f32_noquant(
+                R + c_base + ch * (M * 128), r_l0_off, 128, M, M, 128
+            )
+            tle.dsa.tile_set_flag(
+                TILE_PIPE_FIX, TILE_PIPE_M, (2 + (ch & 1)) if DB_L0C else 2
             )
 
-    tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 0)
-    tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 0)
+    tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 3)
+    tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 3)
+    tle.dsa.tile_wait_flag(TILE_PIPE_FIX, TILE_PIPE_M, 0)
+    if DB_L0C and ACTIVE >= 2:
+        tle.dsa.tile_wait_flag(TILE_PIPE_FIX, TILE_PIPE_M, 1)
+    if HAS_ROPE:
+        tle.dsa.tile_wait_flag(TILE_PIPE_FIX, TILE_PIPE_M, 2)
+        if DB_L0C and ACTIVE >= 2:
+            tle.dsa.tile_wait_flag(TILE_PIPE_FIX, TILE_PIPE_M, 3)
+
+
+@triton.jit
+def _cube_qk_window_tail(
+    q_l1_off,
+    qr_l1_off,
+    k_l1_off,
+    tmp_l1_off,
+    K_ws,
+    KR_ws,
+    C,
+    R,
+    k_ws_base,
+    kr_ws_base,
+    c_base,
+    active_chunks,
+    M: tl.constexpr,
+    HAS_ROPE: tl.constexpr,
+):
+    TILE_L0C_BYTES: tl.constexpr = 512 * M
+    for ch in range(active_chunks):
+        cube_nd2nz_s8(
+            K_ws + k_ws_base + ch * (128 * 512),
+            k_l1_off + ch * 65536,
+            128,
+            512,
+            512,
+            128,
+        )
+        if HAS_ROPE:
+            cube_nd2nz_bf16(
+                KR_ws + kr_ws_base + ch * (128 * 64),
+                tmp_l1_off + ch * 16384,
+                128,
+                64,
+                64,
+                128,
+            )
+        tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
+        tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
+        _window_mmad_l1(
+            q_l1_off, k_l1_off + ch * 65536, 0, M, 512, 128, True, True, True, 0, True
+        )
+        tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_FIX, 0)
+        tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_FIX, 0)
+        cube_fixpipe_s32_noquant(C + c_base + ch * (M * 128), 0, 128, M, M, 128)
+        tle.dsa.tile_set_flag(TILE_PIPE_FIX, TILE_PIPE_M, 0)
+        tle.dsa.tile_wait_flag(TILE_PIPE_FIX, TILE_PIPE_M, 0)
+        if HAS_ROPE:
+            _window_mmad_l1(
+                qr_l1_off,
+                tmp_l1_off + ch * 16384,
+                TILE_L0C_BYTES,
+                M,
+                64,
+                128,
+                False,
+                True,
+                True,
+                0,
+                True,
+            )
+            tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_FIX, 2)
+            tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_FIX, 2)
+            cube_fixpipe_f32_noquant(
+                R + c_base + ch * (M * 128), TILE_L0C_BYTES, 128, M, M, 128
+            )
+            tle.dsa.tile_set_flag(TILE_PIPE_FIX, TILE_PIPE_M, 2)
+            tle.dsa.tile_wait_flag(TILE_PIPE_FIX, TILE_PIPE_M, 2)
+    tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 3)
+    tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 3)
 
 
 @triton.jit
 def _cube_qk_dispatch(
-    q_l1,
-    qr_l1,
-    k_l1,
+    q_l1_off,
+    qr_l1_off,
+    k_l1_off,
+    tmp_l1_off,
     K_ws,
     KR_ws,
     C,
@@ -609,9 +599,10 @@ def _cube_qk_dispatch(
 ):
     if NCHUNKS == 1:
         _cube_qk_window_n(
-            q_l1,
-            qr_l1,
-            k_l1,
+            q_l1_off,
+            qr_l1_off,
+            k_l1_off,
+            tmp_l1_off,
             K_ws,
             KR_ws,
             C,
@@ -623,44 +614,12 @@ def _cube_qk_dispatch(
             HAS_ROPE,
             1,
         )
-    elif NCHUNKS == 2:
-        if active_chunks == 2:
-            _cube_qk_window_n(
-                q_l1,
-                qr_l1,
-                k_l1,
-                K_ws,
-                KR_ws,
-                C,
-                R,
-                k_ws_base,
-                kr_ws_base,
-                c_base,
-                M,
-                HAS_ROPE,
-                2,
-            )
-        else:
-            _cube_qk_window_n(
-                q_l1,
-                qr_l1,
-                k_l1,
-                K_ws,
-                KR_ws,
-                C,
-                R,
-                k_ws_base,
-                kr_ws_base,
-                c_base,
-                M,
-                HAS_ROPE,
-                1,
-            )
-    elif active_chunks == 3:
+    elif active_chunks == NCHUNKS:
         _cube_qk_window_n(
-            q_l1,
-            qr_l1,
-            k_l1,
+            q_l1_off,
+            qr_l1_off,
+            k_l1_off,
+            tmp_l1_off,
             K_ws,
             KR_ws,
             C,
@@ -670,29 +629,14 @@ def _cube_qk_dispatch(
             c_base,
             M,
             HAS_ROPE,
-            3,
-        )
-    elif active_chunks == 2:
-        _cube_qk_window_n(
-            q_l1,
-            qr_l1,
-            k_l1,
-            K_ws,
-            KR_ws,
-            C,
-            R,
-            k_ws_base,
-            kr_ws_base,
-            c_base,
-            M,
-            HAS_ROPE,
-            2,
+            NCHUNKS,
         )
     else:
-        _cube_qk_window_n(
-            q_l1,
-            qr_l1,
-            k_l1,
+        _cube_qk_window_tail(
+            q_l1_off,
+            qr_l1_off,
+            k_l1_off,
+            tmp_l1_off,
             K_ws,
             KR_ws,
             C,
@@ -700,9 +644,9 @@ def _cube_qk_dispatch(
             k_ws_base,
             kr_ws_base,
             c_base,
+            active_chunks,
             M,
             HAS_ROPE,
-            1,
         )
 
 
@@ -710,82 +654,141 @@ def _cube_qk_dispatch(
 def _cube_pv_single_n(
     p_gm_ptr,
     pv_gm_ptr,
-    v_l1,
+    v_l1_off,
+    tmp_l1_off,
     M: tl.constexpr,
     ACTIVE: tl.constexpr,
 ):
     PV_N: tl.constexpr = 256 if M <= 64 else 128
     PV_NT: tl.constexpr = 512 // PV_N
-
-    p_l1 = tle.dsa.alloc([ACTIVE * 4, M // 16, 16, 32], tl.int8, tle.dsa.ascend.L1)
-    c_l0_0 = tle.dsa.alloc([PV_N // 16, M // 16, 16, 16], tl.int32, tle.dsa.ascend.L0C)
-    c_l0_1 = tle.dsa.alloc([PV_N // 16, M // 16, 16, 16], tl.int32, tle.dsa.ascend.L0C)
+    P_CHUNK_BYTES: tl.constexpr = 128 * M
+    tl.static_assert(tmp_l1_off + ACTIVE * P_CHUNK_BYTES <= 512 * 1024)
 
     for ch in tl.static_range(0, ACTIVE):
-        p_sub = tle.dsa.subview(
-            p_l1, [ch * 4, 0, 0, 0], [4, M // 16, 16, 32], [1, 1, 1, 1]
+        cube_nd2nz_s8(
+            p_gm_ptr + ch * (M * 128),
+            tmp_l1_off + ch * P_CHUNK_BYTES,
+            M,
+            128,
+            128,
+            M,
         )
-        tle.dsa.ascend.nd2nz(p_gm_ptr + ch * (M * 128), p_sub, M, 128)
-    tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
-    tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
+        tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, ch)
 
     for nt in tl.static_range(0, PV_NT):
-        acc_buf = c_l0_0 if nt % 2 == 0 else c_l0_1
+        c_l0_off = (nt & 1) * 65536
+        if nt >= 2:
+            tle.dsa.tile_wait_flag(TILE_PIPE_FIX, TILE_PIPE_M, nt & 1)
         for kt in tl.static_range(0, ACTIVE):
-            p_tile = tle.dsa.subview(
-                p_l1, [kt * 4, 0, 0, 0], [4, M // 16, 16, 32], [1, 1, 1, 1]
+            if nt == 0:
+                tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, kt)
+            _window_mmad_l1(
+                tmp_l1_off + kt * P_CHUNK_BYTES,
+                v_l1_off + (kt * 16 + nt * (PV_N // 32)) * 4096,
+                c_l0_off,
+                M,
+                128,
+                PV_N,
+                True,
+                False,
+                kt == 0,
+                nt * ACTIVE + kt,
+                (nt * ACTIVE + kt) == PV_NT * ACTIVE - 1,
             )
-            v_tile = tle.dsa.subview(
-                v_l1,
-                [kt * 16 + nt * (PV_N // 32), 0, 0, 0],
-                [PV_N // 32, 8, 16, 32],
-                [1, 1, 1, 1],
-            )
-            _window_mmad_l1(p_tile, v_tile, acc_buf, M, 128, PV_N, True, False, kt == 0)
-        tle_raw.call(
-            "ascend_fixpipe_l0c2gm",
+        tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_FIX, nt & 1)
+        tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_FIX, nt & 1)
+        cube_fixpipe_s32_deqf16(
             pv_gm_ptr + nt * PV_N,
-            tle.dsa.to_tensor(acc_buf, writable=False),
+            c_l0_off,
             PV_N,
             M,
             M,
             512,
-            QUANT_MODE_DEQF16,
             DEQ_BITS_FP16,
-            1,
-            0,
-            0,
-            False,
-            0,
-            False,
         )
+        tle.dsa.tile_set_flag(TILE_PIPE_FIX, TILE_PIPE_M, nt & 1)
 
-    tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 0)
-    tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 0)
+    tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 3)
+    tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 3)
+    tle.dsa.tile_wait_flag(TILE_PIPE_FIX, TILE_PIPE_M, 0)
+    tle.dsa.tile_wait_flag(TILE_PIPE_FIX, TILE_PIPE_M, 1)
+
+
+@triton.jit
+def _cube_pv_single_tail(
+    p_gm_ptr,
+    pv_gm_ptr,
+    v_l1_off,
+    tmp_l1_off,
+    active_chunks,
+    M: tl.constexpr,
+):
+    PV_N: tl.constexpr = 256 if M <= 64 else 128
+    PV_NT: tl.constexpr = 512 // PV_N
+    P_CHUNK_BYTES: tl.constexpr = 128 * M
+
+    for ch in range(active_chunks):
+        cube_nd2nz_s8(
+            p_gm_ptr + ch * (M * 128),
+            tmp_l1_off + ch * P_CHUNK_BYTES,
+            M,
+            128,
+            128,
+            M,
+        )
+    tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
+    tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
+
+    for nt in range(PV_NT):
+        for kt in range(active_chunks):
+            cube_mmad_l1_s8(
+                0,
+                tmp_l1_off + kt * P_CHUNK_BYTES,
+                v_l1_off + (kt * 16 + nt * (PV_N // 32)) * 4096,
+                M,
+                128,
+                PV_N,
+                0,
+                tl.where(kt == 0, 1, 0),
+                0,
+                1,
+            )
+        tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_FIX, 0)
+        tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_FIX, 0)
+        cube_fixpipe_s32_deqf16(
+            pv_gm_ptr + nt * PV_N,
+            0,
+            PV_N,
+            M,
+            M,
+            512,
+            DEQ_BITS_FP16,
+        )
+        tle.dsa.tile_set_flag(TILE_PIPE_FIX, TILE_PIPE_M, 0)
+        tle.dsa.tile_wait_flag(TILE_PIPE_FIX, TILE_PIPE_M, 0)
+
+    tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 3)
+    tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 3)
 
 
 @triton.jit
 def _cube_pv_dispatch(
     p_gm_ptr,
     pv_gm_ptr,
-    v_l1,
+    v_l1_off,
+    tmp_l1_off,
     active_chunks,
     M: tl.constexpr,
     NCHUNKS: tl.constexpr,
 ):
     if NCHUNKS == 1:
-        _cube_pv_single_n(p_gm_ptr, pv_gm_ptr, v_l1, M, 1)
-    elif NCHUNKS == 2:
-        if active_chunks == 2:
-            _cube_pv_single_n(p_gm_ptr, pv_gm_ptr, v_l1, M, 2)
-        else:
-            _cube_pv_single_n(p_gm_ptr, pv_gm_ptr, v_l1, M, 1)
-    elif active_chunks == 3:
-        _cube_pv_single_n(p_gm_ptr, pv_gm_ptr, v_l1, M, 3)
-    elif active_chunks == 2:
-        _cube_pv_single_n(p_gm_ptr, pv_gm_ptr, v_l1, M, 2)
+        _cube_pv_single_n(p_gm_ptr, pv_gm_ptr, v_l1_off, tmp_l1_off, M, 1)
+    elif active_chunks == NCHUNKS:
+        _cube_pv_single_n(p_gm_ptr, pv_gm_ptr, v_l1_off, tmp_l1_off, M, NCHUNKS)
     else:
-        _cube_pv_single_n(p_gm_ptr, pv_gm_ptr, v_l1, M, 1)
+        _cube_pv_single_tail(
+            p_gm_ptr, pv_gm_ptr, v_l1_off, tmp_l1_off, active_chunks, M
+        )
 
 
 @triton.jit
