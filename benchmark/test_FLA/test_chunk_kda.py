@@ -455,18 +455,6 @@ class ChunkKDABenchmark(Benchmark):
     def set_shapes(self, shape_file_path=None):
         _ = shape_file_path
         self.shapes = self.DEFAULT_SHAPES
-        # vLLM-Ascend 0.24 exposes no usable cumulative-g baseline and every
-        # (shape, dtype) pair costs a several-minute cold Triton build, so the
-        # CI matrix only keeps the fixed 8192-token case unless the full sweep
-        # is requested explicitly.
-        if VENDOR == "ascend" and os.environ.get(
-            "FG_KDA_ASCEND_BENCH_FULL", ""
-        ).strip().lower() not in (
-            "1",
-            "true",
-            "yes",
-        ):
-            self.shapes = self.DEFAULT_SHAPES[:1]
 
     def get_input_iter(self, cur_dtype):
         for shape in self.shapes:

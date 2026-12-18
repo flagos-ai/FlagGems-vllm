@@ -75,6 +75,7 @@ def _load_upstream_kernel() -> bool:
         _upstream_slot_kernel = _compute_slot_mapping_kernel
         return True
     except Exception:
+        _upstream_slot_kernel = None
         return False
 
 

@@ -1,0 +1,1269 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""MODEL1 sparse decode for Hygon HCU on BW1100/BW1101 (gfx938).
+
+Each packed KV page contains 576 bytes per token (448 E4M3 NoPE values and
+64 BF16 RoPE values), then eight scale bytes per token (seven UE8M0 scales
+and one padding byte). The fused attention kernels dequantize inside QK,
+online softmax and PV, using BF16 operands with FP32 accumulators.
+Packed addresses use explicit two-dimensional TLE blocked layouts. Query
+staging uses TLE shared buffers; matrix products use regular Triton dot.
+Main and extra indices each address their own paged cache. An index outside
+that cache's token capacity is masked in the KV loads and the softmax.
+
+On gfx938, 128 main and up to 512 extra indices use 64-token tiles and a
+native 64-partition schedule. Live lengths select direct, analytic or
+cached GPU scheduling. B32 extra partitions expand into independent
+request segments, longest first, retaining the original partial slots
+and combine order. Single-partition requests write the final result
+directly. LSE excludes the attention sink, which scales the final output.
+
+The host allocates tensors, takes zero-copy views and reads metadata.
+"""
+
+import torch
+import triton
+import triton.language as tl
+
+from flaggems_vllm.ops.flash_mla_with_kvcache_common import (
+    LOG2E,
+    combine,
+    schedule_model1,
+)
+
+from .flash_mla_with_kvcache import _aligned_pages, _attention_model1
+
+try:
+    import triton.experimental.tle as tle_api
+    import triton.experimental.tle.language as tle
+except ImportError:
+    tle_api = tle = None
+
+_BW1101_TLE_PRIMITIVES = ("gpu.set_layout", "gpu.alloc", "gpu.local_ptr")
+
+
+def _cache_token_capacity(cache):
+    # Indices are signed int32. One unsigned comparison also rejects negatives.
+    return min(cache.shape[0] * cache.shape[1], 1 << 31)
+
+
+@triton.jit
+def schedule_max_shape(
+    metadata,
+    prefix,
+    batch,
+    PARTS: tl.constexpr,
+    TOPK: tl.constexpr,
+    EXTRA_TOPK: tl.constexpr,
+    HAS_EXTRA: tl.constexpr,
+    OVERHEAD: tl.constexpr,
+    BK: tl.constexpr,
+):
+    tiles: tl.constexpr = triton.cdiv(max(TOPK, 1), BK) + (
+        triton.cdiv(EXTRA_TOPK, BK) if HAS_EXTRA else 0
+    )
+    payload = tl.cdiv(batch * (tiles + OVERHEAD), PARTS) + OVERHEAD
+    tl.store(prefix, 0)
+    now_idx = 0
+    now_block = 0
+    now_split = 0
+    splits = 0
+    for part in range(PARTS):
+        base = metadata + part * 8
+        tl.store(base, now_idx)
+        tl.store(base + 1, now_block)
+        tl.store(base + 4, now_split)
+        remain = payload
+        going = now_idx < batch
+        while going:
+            rest = tiles - now_block
+            if remain >= rest + OVERHEAD:
+                splits += now_split + 1
+                tl.store(prefix + now_idx + 1, splits)
+                remain -= rest + OVERHEAD
+                now_idx += 1
+                now_block = 0
+                now_split = 0
+                going = now_idx < batch
+            else:
+                if remain > OVERHEAD:
+                    now_block += remain - OVERHEAD
+                    now_split += 1
+                going = False
+        if now_block > 0:
+            tl.store(base + 2, now_idx)
+            tl.store(base + 3, now_block)
+        else:
+            tl.store(base + 2, now_idx - 1)
+            tl.store(base + 3, tiles)
+
+
+@triton.jit
+def _order_segments(
+    lengths,
+    extra_lengths,
+    metadata,
+    scratch,
+    batch,
+    PARTS: tl.constexpr,
+    BK: tl.constexpr,
+):
+    """Expand native partitions into independent request segments, longest first."""
+    # At most one extra split per partition boundary. 96 slots fit the
+    # single-wave sort below on this B32 / 64-partition dispatch.
+    tl.static_assert(PARTS == 64)
+    part = tl.arange(0, PARTS)
+    start_request = tl.load(metadata + part * 8)
+    start_tile = tl.load(metadata + part * 8 + 1)
+    last_request = tl.load(metadata + part * 8 + 2)
+    end_tile = tl.load(metadata + part * 8 + 3)
+    count = tl.maximum(last_request - start_request + 1, 0)
+    first_slot = tl.cumsum(count, 0) - count
+    total = tl.sum(count, 0)
+    slots = batch + PARTS
+    queue = scratch + slots * 3
+    for offset in range(tl.max(count, 0)):
+        valid = offset < count
+        request = start_request + offset
+        main_length = tl.load(lengths + request, valid, other=0)
+        extra_length = tl.load(extra_lengths + request, valid, other=0)
+        tiles = tl.cdiv(tl.maximum(main_length, 1), BK) + tl.cdiv(
+            tl.maximum(extra_length, 0), BK
+        )
+        begin = tl.where(offset == 0, start_tile, 0)
+        end = tl.where(request == last_request, end_tile, tiles)
+        record = scratch + (first_slot + offset) * 3
+        tl.store(record, request, valid)
+        tl.store(record + 1, begin, valid)
+        tl.store(record + 2, end, valid)
+    tl.debug_barrier()
+    slot = tl.arange(0, 128)
+    requests = tl.load(scratch + slot * 3, slot < total, other=0)
+    starts = tl.load(scratch + slot * 3 + 1, slot < total, other=0)
+    ends = tl.load(scratch + slot * 3 + 2, slot < total, other=0)
+    # The low seven bits break ties by original slot. Combine still reads
+    # those original slots in the native order, independent of CTA order.
+    keys = tl.where(slot < total, (ends - starts) * 128 + 127 - slot, -1)
+    order = 127 - (tl.sort(keys, descending=True) & 127)
+    record = queue + slot * 4
+    tl.store(
+        record,
+        tl.where(slot < total, tl.gather(requests, order, axis=0), batch),
+        slot < slots,
+    )
+    tl.store(record + 1, tl.gather(starts, order, axis=0), slot < total)
+    tl.store(record + 2, tl.gather(ends, order, axis=0), slot < total)
+    tl.store(record + 3, order, slot < total)
+
+
+@triton.jit
+def schedule_if_changed(
+    lengths,
+    extra_lengths,
+    metadata,
+    prefix,
+    previous,
+    batch,
+    PARTS: tl.constexpr,
+    HAS_EXTRA: tl.constexpr,
+    OVERHEAD: tl.constexpr,
+    BK: tl.constexpr,
+    BLOCK_B: tl.constexpr,
+    SORT_SEGMENTS: tl.constexpr = False,
+):
+    b = tl.arange(0, BLOCK_B)
+    current = tl.load(lengths + b, b < batch, other=0)
+    old = tl.load(previous + 1 + b, b < batch, other=0)
+    changed = tl.sum((current != old).to(tl.int32), 0) != 0
+    if HAS_EXTRA:
+        extra = tl.load(extra_lengths + b, b < batch, other=0)
+        old_extra = tl.load(previous + 1 + batch + b, b < batch, other=0)
+        changed |= tl.sum((extra != old_extra).to(tl.int32), 0) != 0
+    initialized = tl.load(previous)
+    if (initialized == 0) | changed:
+        schedule_model1(
+            lengths,
+            extra_lengths,
+            metadata,
+            prefix,
+            batch,
+            PARTS,
+            HAS_EXTRA,
+            OVERHEAD,
+            BK,
+        )
+        if SORT_SEGMENTS:
+            _order_segments(
+                lengths,
+                extra_lengths,
+                metadata,
+                previous + 1 + 2 * batch,
+                batch,
+                PARTS,
+                BK,
+            )
+        tl.store(previous + 1 + b, current, b < batch)
+        if HAS_EXTRA:
+            tl.store(previous + 1 + batch + b, extra, b < batch)
+        tl.store(previous, 1)
+
+
+@triton.jit
+def packed_scaled_pair(raw, factor, HIGH: tl.constexpr = False):
+    convert: tl.constexpr = (
+        "v_cvt_pk_f32_fp8_sdwa $0, $1 src0_sel:WORD_1"
+        if HIGH
+        else "v_cvt_pk_f32_fp8 $0, $1"
+    )
+    pair = tl.inline_asm_elementwise(
+        convert, constraints="=v,v", args=[raw], dtype=tl.uint64, is_pure=True, pack=1
+    )
+    bf16 = tl.inline_asm_elementwise(
+        "v_perm_b32 $0, $1, $2, $3",
+        constraints="=v,v,v,s",
+        args=[(pair >> 32).to(tl.uint32), pair.to(tl.uint32), 117834498],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+    return tl.inline_asm_elementwise(
+        "v_pk_mul_bf16 $0, $1, $2",
+        constraints="=v,v,v",
+        args=[bf16, factor],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def dequant_matrix_pairs(raw, rope0, rope1, scales, dw, START: tl.constexpr):
+    e0 = (scales >> 8 * (START // 64) & 255).to(tl.uint32)
+    e1 = (scales >> 8 * (START // 64 + 1) & 255).to(tl.uint32)
+    e = tl.where(dw < 16, e0, e1)
+    # Both BF16 lanes have the same exponent. Only the zero encoding is
+    # below the packed representation of 2**-127.
+    factor = tl.maximum((e << 23) | (e << 7), 0x00400040)
+    p0 = packed_scaled_pair(raw, factor)
+    p1 = packed_scaled_pair(raw, factor, True)
+    if START == 384:
+        # Insert RoPE while each word still contains two adjacent BF16 values.
+        p0 = tl.where(dw < 16, p0, rope0)
+        p1 = tl.where(dw < 16, p1, rope1)
+    return (p0, p1)
+
+
+@triton.jit
+def fetch_packed_qk_tensor4(data, scale_bytes, valid, dw):
+    ptr = data.to(tl.pointer_type(tl.uint32))
+    r0 = tl.load(ptr + dw, valid, other=0)
+    r1 = tl.load(ptr + 32 + dw, valid, other=0)
+    r2 = tl.load(ptr + 64 + dw, valid, other=0)
+    tail = tl.max_constancy(valid & (dw < 16), [1, 1, 4, 4])
+    r3 = tl.load(ptr + 96 + dw, tail, other=0)
+    rp = (data + 448).to(tl.pointer_type(tl.uint64)) + dw % 16
+    rope = tl.load(rp, valid, other=0)
+    rope0 = rope.to(tl.uint32)
+    rope1 = (rope >> 32).to(tl.uint32)
+    scales = tl.load(
+        scale_bytes.to(tl.pointer_type(tl.int64)), valid, other=578721382704613384
+    )
+    return r0, r1, r2, r3, rope0, rope1, scales
+
+
+@triton.jit
+def permute_qk_tensor4(x):
+    return tl.reshape(tl.permute(x, (0, 1, 3, 2)), (64, 32), can_reorder=False)
+
+
+@triton.jit
+def pv_pair_offset(f, k):
+    return (
+        (f & 1)
+        | (k & 6)
+        | ((f & 2) << 2)
+        | ((((f >> 2) ^ (f >> 3) ^ (f >> 5)) & 1) << 4)
+        | ((k & 1) << 5)
+        | ((f & 16) << 2)
+        | ((f & 8) << 4)
+        | ((f & 32) << 3)
+        | ((k & 24) << 6)
+        | ((f & 64) << 5)
+    )
+
+
+@triton.jit
+def vector_pair_address(offset):
+    # Move the low token-pair bit down beside the token bit. The two
+    # 64-bit words held by each read lane then have consecutive addresses.
+    pair_bit = (offset & 32) >> 4
+    high_bit = (offset & 2) << 4
+    bank_bit = (offset & 16) ^ ((offset & 2) << 3)
+    address = (offset & ~(2 | 16 | 32)) | pair_bit | high_bit | bank_bit
+    return address ^ (((address >> 7) & 1) * 20)
+
+
+@triton.jit
+def write_value_fragment(buffer, p0, p1, dw, store_n, WM: tl.constexpr):
+    layout: tl.constexpr = tle.gpu.BlockEncoding(
+        [1, 1, 1, 4], [16, 1, 4, 1], [4 * WM, 1, 1, 1], [3, 0, 2, 1]
+    )
+    p0 = tle.gpu.set_layout(p0, layout)
+    p1 = tle.gpu.set_layout(p1, layout)
+    # Each pair of tokens contributes two adjacent 32-bit words. Load
+    # them together, then select the required feature halfword.
+    offset = vector_pair_address(pv_pair_offset(4 * dw, store_n // 2)) + (store_n & 1)
+    ptr = tle.gpu.local_ptr(buffer, (offset,), [64, 2, 4, 4])
+    tl.store(tl.join(ptr, ptr + 8), tl.join(p0, p1))
+
+
+@triton.jit
+def read_value_fragment(buffer, read_n, read_f):
+    pair_words = tle.gpu.alloc(
+        [2048],
+        dtype=tl.uint64,
+        layout=tle.gpu.swizzled_shared_layout(1, 1, 1, [0], [1], [1], [1], [0]),
+        scope=tle.gpu.smem,
+        alias=buffer,
+        nv_mma_shared_layout=False,
+    )
+    offset = vector_pair_address(pv_pair_offset(read_f & -2, read_n & -2))
+    aligned = tl.multiple_of(offset // 2, [1, 2])
+    ptr = tle.gpu.local_ptr(pair_words, (aligned,), [128, 32])
+    ptr = tl.multiple_of(ptr, [1, 16])
+    index = tl.max_contiguous(ptr + (read_n & 1), [1, 2])
+    bits = tl.load(index)
+    selector = tl.where((read_f & 1) == 0, 0x05040100, 0x07060302)
+    words = tl.inline_asm_elementwise(
+        "v_perm_b32 $0, $1, $2, $3",
+        constraints="=v,v,v,v",
+        args=[(bits >> 32).to(tl.uint32), bits.to(tl.uint32), selector],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+    low = words.to(tl.uint16).to(tl.bfloat16, bitcast=True)
+    high = (words >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True)
+    value = tl.reshape(tl.join(low, high), (128, 64), can_reorder=False)
+    return value
+
+
+@triton.jit
+def stage_pv_pairs(
+    buffer,
+    p0,
+    p1,
+    dw,
+    store_n,
+    read_n,
+    read_f,
+    WM: tl.constexpr,
+):
+    write_value_fragment(buffer, p0, p1, dw, store_n, WM)
+    tl.debug_barrier()
+    value = read_value_fragment(buffer, read_n, read_f)
+    tl.debug_barrier()
+    return value
+
+
+@triton.jit
+def read_query_pairs(
+    query, h, d, BH: tl.constexpr, START: tl.constexpr, GLOBAL_Q: tl.constexpr
+):
+    if GLOBAL_Q:
+        ptr = query + h * 128 + d + START
+    else:
+        aligned = tl.multiple_of(d + START - (d & 1), [1, 1, 1, 1, 2])
+        ptr = tle.gpu.local_ptr(query, (h, aligned), [4, BH, 2, 4, 4])
+        ptr = tl.multiple_of(ptr, [1, 1, 1, 1, 16])
+        ptr = tl.max_contiguous(ptr + (d & 1), [1, 1, 1, 1, 2])
+    # Read four adjacent BF16 values together, then arrange them in the
+    # same lane order as the packed keys before the matrix product.
+    packed = tl.load(ptr)
+    words = tl.join(packed.to(tl.uint32), (packed >> 32).to(tl.uint32))
+    words = tl.reshape(
+        tl.permute(words, (0, 1, 2, 4, 3, 5)), (4, BH, 64), can_reorder=False
+    )
+    lo = words.to(tl.uint16).to(tl.bfloat16, bitcast=True)
+    hi = (words >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True)
+    return tl.reshape(tl.join(lo, hi), (4, BH, 128), can_reorder=False)
+
+
+@triton.jit
+def qk_from_packed_pairs(query, p0, p1, score):
+    p0, p1 = permute_qk_tensor4(p0), permute_qk_tensor4(p1)
+    pairs = tl.join(p0, p1)
+    lo = pairs.to(tl.uint16).to(tl.bfloat16, bitcast=True)
+    hi = (pairs >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True)
+    value = tl.reshape(tl.join(lo, hi), (64, 128), can_reorder=False)
+    key = tl.permute(tl.reshape(value, (4, 16, 128), can_reorder=False), (0, 2, 1))
+    return tl.dot(query, key, score, input_precision="ieee")
+
+
+@triton.jit
+def _add_i32(a, b):
+    return a + b
+
+
+@triton.jit
+def store_fragment_resident(value, pointer, BF16: tl.constexpr):
+    # Keep the per-lane accumulator layout through the global write.
+    address = pointer.to(tl.uint64)
+    if BF16:
+        bits = value.to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.uint32)
+        store: tl.constexpr = "global_store_short $2, $1, off"
+    else:
+        bits = value.to(tl.uint32, bitcast=True)
+        store: tl.constexpr = "global_store_dword $2, $1, off"
+    tl.inline_asm_elementwise(
+        store,
+        "=v,v,v,~{memory}",
+        [bits, address],
+        tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def attention_raw_resident(
+    q,
+    cache,
+    stride,
+    indices,
+    lengths,
+    extra_cache,
+    extra_stride,
+    extra_indices,
+    extra_lengths,
+    meta,
+    prefix,
+    partial,
+    partial_lse,
+    out,
+    lse,
+    sink,
+    scale_log2,
+    batch,
+    CACHE_CAPACITY: tl.constexpr,
+    EXTRA_CACHE_CAPACITY: tl.constexpr,
+    TOPK: tl.constexpr,
+    PAGE: tl.constexpr,
+    HAS_EXTRA: tl.constexpr,
+    EXTRA_TOPK: tl.constexpr,
+    EXTRA_PAGE: tl.constexpr,
+    HAS_SINK: tl.constexpr,
+    BK: tl.constexpr,
+    BH: tl.constexpr,
+    MAX_SHAPE: tl.constexpr = False,
+    FIXED_TILES: tl.constexpr = 0,
+    FIXED_SPLITS: tl.constexpr = 0,
+    SHORT_LIMIT: tl.constexpr = 0,
+    ANALYTIC_B: tl.constexpr = 0,
+    NATIVE_LANES: tl.constexpr = False,
+    ORDERED_SEGMENTS: tl.constexpr = False,
+    GLOBAL_Q: tl.constexpr = False,
+    B16_MAIN: tl.constexpr = False,
+    DEN_STAGE: tl.constexpr = 0,
+    EARLY_INDICES: tl.constexpr = False,
+):
+    tl.static_assert(BK == 64 and (BH == 16) | (BH == 32) | (BH == 64))
+    wm: tl.constexpr = BH // 16
+    qh = tl.arange(0, BH)
+    ng = tl.arange(0, 64)
+    qk_load_words: tl.constexpr = tle.gpu.BlockEncoding(
+        [1, 1, 1, 4], [16, 1, 4, 1], [4 * wm, 1, 1, 1], [3, 0, 2, 1]
+    )
+    packed_grid = tle.gpu.set_layout(
+        tl.reshape(tl.arange(0, 2048), (64, 2, 4, 4), can_reorder=False), qk_load_words
+    )
+    word_n = tl.max_constancy(packed_grid // 32, [1, 2, 4, 4])
+    word_d = tl.max_contiguous(
+        tl.multiple_of(packed_grid % 32, [1, 1, 1, 4]), [1, 1, 1, 4]
+    )
+    pv_words: tl.constexpr = tle.gpu.BlockEncoding([1, 2], [16, 4], [4 * wm, 1], [0, 1])
+    pv_grid = tle.gpu.set_layout(
+        tl.reshape(tl.arange(0, 4096), (128, 32), can_reorder=False), pv_words
+    )
+    pv_feature = pv_grid // 32
+    pv_n = pv_grid % 32
+    h = tl.arange(0, BH)
+    vd = tl.arange(0, 128)
+    hv = tl.arange(0, BH)
+    part = tl.program_id(1)
+    if ORDERED_SEGMENTS:
+        first = tl.load(meta + part * 4)
+        if first >= batch:
+            return
+        begin = tl.load(meta + part * 4 + 1)
+        end = tl.load(meta + part * 4 + 2)
+        partial_slot = tl.load(meta + part * 4 + 3)
+        request_count = 1
+        split0 = 0
+    elif ANALYTIC_B:
+        bi = tl.arange(0, ANALYTIC_B)
+        # The partial allocation is bounded by the two index widths.
+        lens = tl.minimum(tl.load(lengths + bi, bi < batch, other=0), TOPK)
+        if HAS_EXTRA:
+            extra_lens = tl.minimum(
+                tl.load(extra_lengths + bi, bi < batch, other=0), EXTRA_TOPK
+            )
+        if ANALYTIC_B == 32 and HAS_EXTRA and TOPK == 128 and EXTRA_TOPK == 512:
+            incomplete = (lens != TOPK) | (extra_lens != EXTRA_TOPK)
+            uniform_full = (batch == 24) & (
+                tl.max((incomplete & (bi < batch)).to(tl.int32), 0) == 0
+            )
+        else:
+            uniform_full: tl.constexpr = False
+        if uniform_full:
+            # A full B24 row has ten tiles under the native schedule.
+            # Dispatch the six-tile partitions first, keeping their original
+            # slots for the numerical combine.
+            part = tl.where(
+                part < 48, (part % 24) * 2 + (part >= 24).to(tl.int32), part
+            )
+            first = tl.minimum(part // 2, batch)
+            before = first * 2
+            total = batch * 2
+            split0 = part - before
+            begin = split0 * 6
+            last_tile = 10
+            end = tl.minimum(begin + 6, last_tile)
+        else:
+            counts = tl.cdiv(tl.maximum(lens, 1), BK)
+            if HAS_EXTRA:
+                counts += tl.cdiv(tl.maximum(extra_lens, 0), BK)
+            cost_sum = tl.sum(tl.where(bi < batch, counts + 5, 0), 0)
+            capacity = tl.cdiv(cost_sum, 64)
+            splits = tl.where(bi < batch, tl.cdiv(counts, capacity), 0)
+            ends = tl.associative_scan(splits, 0, _add_i32)
+            first = tl.sum(((bi < batch) & (ends <= part)).to(tl.int32), 0)
+            before = tl.max(tl.where(ends <= part, ends, 0), 0)
+            total = tl.max(ends, 0)
+            split0 = part - before
+            begin = split0 * capacity
+            last_tile = tl.sum(
+                tl.where(bi == tl.minimum(first, batch - 1), counts, 0), 0
+            )
+            end = tl.minimum(begin + capacity, last_tile)
+        if tl.program_id(0) == 0:
+            active = first < batch
+            tl.store(meta + part * 8, first)
+            tl.store(meta + part * 8 + 1, tl.where(active, begin, 0))
+            tl.store(meta + part * 8 + 2, tl.minimum(first, batch - 1))
+            tl.store(meta + part * 8 + 3, tl.where(active, end, last_tile))
+            tl.store(meta + part * 8 + 4, tl.where(active, split0, 0))
+            if active and split0 == 0:
+                tl.store(prefix + first, before)
+            if part == 0:
+                tl.store(prefix + batch, total)
+        if first >= batch:
+            return
+        request_count = 1
+    elif FIXED_TILES:
+        tl.static_assert(MAX_SHAPE and FIXED_SPLITS > 0)
+        first = part // FIXED_SPLITS
+        request_count = 1
+        split0 = part % FIXED_SPLITS
+        begin = split0 * FIXED_TILES
+        end = begin + FIXED_TILES
+    else:
+        first = tl.load(meta + part * 8)
+        if first >= batch:
+            return
+        begin = tl.load(meta + part * 8 + 1)
+        last = tl.load(meta + part * 8 + 2)
+        end = tl.load(meta + part * 8 + 3)
+        split0 = tl.load(meta + part * 8 + 4)
+        request_count = 1 if SHORT_LIMIT else last - first + 1
+    base_h = tl.program_id(0) * BH
+    if HAS_SINK and B16_MAIN:
+        early_sink = tl.load(sink + base_h + h)
+    for request in range(request_count):
+        b = first + request
+        length = tl.load(lengths + b)
+        if ANALYTIC_B:
+            length = tl.minimum(length, TOPK)
+        if FIXED_SPLITS == 1 and not B16_MAIN:
+            if tl.program_id(0) == 0:
+                tl.store(meta + part * 8 + 3, tl.cdiv(tl.maximum(length, 1), BK))
+        if MAX_SHAPE:
+            main_tiles = tl.cdiv(TOPK, BK)
+        else:
+            main_tiles = tl.cdiv(tl.maximum(length, 1), BK)
+        extra_length = 0
+        if HAS_EXTRA:
+            extra_length = tl.load(extra_lengths + b)
+            if ANALYTIC_B:
+                extra_length = tl.minimum(extra_length, EXTRA_TOPK)
+        if MAX_SHAPE:
+            tiles = main_tiles + (tl.cdiv(EXTRA_TOPK, BK) if HAS_EXTRA else 0)
+        else:
+            tiles = main_tiles + tl.cdiv(tl.maximum(extra_length, 0), BK)
+        if FIXED_TILES:
+            lo = begin
+            hi = end
+        else:
+            lo = tl.where(request == 0, begin, 0)
+            hi = tl.where(request == request_count - 1, end, tiles)
+        ids = indices + b * TOPK
+        extra_ids = extra_indices + b * EXTRA_TOPK
+        if EARLY_INDICES:
+            indices0 = tl.load(ids + ng)
+            indices1 = tl.load(ids + 64 + ng)
+            packed0 = tl.load(ids + word_n)
+            packed1 = tl.load(ids + 64 + word_n)
+        m = tl.full((BH,), float("-inf"), tl.float32)
+        den = tl.full((BH,), 0.0, tl.float32)
+        a0 = tl.full((128, BH), 0.0, tl.float32)
+        a1 = tl.full((128, BH), 0.0, tl.float32)
+        a2 = tl.full((128, BH), 0.0, tl.float32)
+        a3 = tl.full((128, BH), 0.0, tl.float32)
+        if GLOBAL_Q:
+            query_source = q.to(tl.pointer_type(tl.uint64)) + (b * 64 + base_h) * 128
+        else:
+            q_words = tl.arange(0, 128)
+            query = tl.load(
+                q.to(tl.pointer_type(tl.uint64))
+                + b * 64 * 128
+                + (base_h + qh[:, None]) * 128
+                + q_words[None, :]
+            )
+            query_source = tle.gpu.alloc(
+                [BH, 128],
+                dtype=tl.uint64,
+                layout=tle.gpu.swizzled_shared_layout(
+                    2, 1, 4, [1, 0], [1, 1], [1, 1], [1, 1], [1, 0]
+                ),
+                scope=tle.gpu.smem,
+                nv_mma_shared_layout=False,
+                alignment_bytes=16,
+            )
+            query_ptrs = tle.gpu.local_ptr(
+                query_source, (qh[:, None], q_words[None, :]), [BH, 128]
+            )
+            tl.store(query_ptrs, query)
+            tl.debug_barrier()
+        q_layout: tl.constexpr = tle.gpu.BlockEncoding(
+            [1, 1, 1, 1, 4],
+            [1, 16, 1, 4, 1],
+            [4, wm, 1, 1, 1],
+            [4, 1, 3, 0, 2],
+        )
+        q_grid = tle.gpu.set_layout(
+            tl.broadcast_to(
+                tl.reshape(tl.arange(0, BH * 32), (1, BH, 2, 4, 4)),
+                (4, BH, 2, 4, 4),
+            ),
+            q_layout,
+        )
+        q_read_h = tl.max_constancy(q_grid // 32, [1, 1, 2, 4, 4])
+        q_read_d = tl.max_contiguous(
+            tl.multiple_of(q_grid % 32, [1, 1, 1, 1, 4]), [1, 1, 1, 1, 4]
+        )
+        q0 = read_query_pairs(query_source, q_read_h, q_read_d, BH, 0, GLOBAL_Q)
+        q1 = read_query_pairs(query_source, q_read_h, q_read_d, BH, 32, GLOBAL_Q)
+        q2 = read_query_pairs(query_source, q_read_h, q_read_d, BH, 64, GLOBAL_Q)
+        q3 = read_query_pairs(query_source, q_read_h, q_read_d, BH, 96, GLOBAL_Q)
+        pv_layout: tl.constexpr = tle.gpu.swizzled_shared_layout(
+            1, 1, 1, [0], [1], [1], [1], [0]
+        )
+        if GLOBAL_Q:
+            pv_buffer = tle.gpu.alloc(
+                [4096],
+                dtype=tl.uint32,
+                layout=pv_layout,
+                scope=tle.gpu.smem,
+                nv_mma_shared_layout=False,
+                alignment_bytes=16,
+            )
+        else:
+            tl.debug_barrier()
+            pv_buffer = tle.gpu.alloc(
+                [4096],
+                dtype=tl.uint32,
+                layout=pv_layout,
+                scope=tle.gpu.smem,
+                alias=query_source,
+                nv_mma_shared_layout=False,
+            )
+        if B16_MAIN:
+            pv_second = tle.gpu.alloc(
+                [4096],
+                dtype=tl.uint32,
+                layout=pv_layout,
+                scope=tle.gpu.smem,
+                nv_mma_shared_layout=False,
+                alignment_bytes=16,
+            )
+        for tile in (tl.static_range if SHORT_LIMIT else range)(
+            0 if FIXED_TILES or SHORT_LIMIT else lo,
+            SHORT_LIMIT if SHORT_LIMIT else FIXED_TILES if FIXED_TILES else hi,
+        ):
+            t = lo + tile if FIXED_SPLITS > 1 or SHORT_LIMIT else tile
+            if not SHORT_LIMIT or tile == 0 or t < hi:
+                main = True if B16_MAIN else t < main_tiles
+                token_limit = tl.where(main, CACHE_CAPACITY, EXTRA_CACHE_CAPACITY).to(
+                    tl.uint32
+                )
+                active_length = tl.where(main, length, extra_length)
+                pos = tl.where(main, t, t - main_tiles) * 64 + ng
+                if EARLY_INDICES:
+                    token = tl.where(tile == 0, indices0, indices1)
+                else:
+                    token = tl.load(
+                        tl.where(main, ids, extra_ids) + pos,
+                        pos < tl.where(main, TOPK, EXTRA_TOPK),
+                        other=-1,
+                    )
+                valid = (token.to(tl.uint32) < token_limit) & (pos < active_length)
+                pos_m = tl.where(main, t, t - main_tiles) * 64 + word_n
+                if EARLY_INDICES:
+                    token_m = tl.where(tile == 0, packed0, packed1)
+                else:
+                    token_m = tl.load(
+                        tl.where(main, ids, extra_ids) + pos_m,
+                        pos_m < tl.where(main, TOPK, EXTRA_TOPK),
+                        other=-1,
+                    )
+                token_m = tl.max_constancy(token_m, [1, 2, 4, 4])
+                valid_m = tl.max_constancy(
+                    (token_m.to(tl.uint32) < token_limit) & (pos_m < active_length),
+                    [1, 2, 4, 4],
+                )
+                token_m = tl.where(valid_m, token_m, 0)
+                page_size = tl.where(main, 1 << PAGE, 1 << EXTRA_PAGE)
+                page_m = (token_m >> tl.where(main, PAGE, EXTRA_PAGE)).to(tl.int64)
+                slot_m = token_m & page_size - 1
+                row_m = tl.where(main, cache, extra_cache) + page_m * tl.where(
+                    main, stride, extra_stride
+                )
+                data_m = row_m + slot_m * 576
+                scales_m = row_m + page_size * 576 + slot_m * 8
+                (r0, r1, r2, r3, rope0, rope1, scales) = fetch_packed_qk_tensor4(
+                    data_m, scales_m, valid_m, word_d
+                )
+                (raw0, raw1, raw2, raw3) = (r0, r1, r2, r3)
+                (raw_rope0, raw_rope1, raw_scales) = (rope0, rope1, scales)
+                score = tl.full((4, BH, 16), 0.0, tl.float32)
+                p20, p21 = dequant_matrix_pairs(
+                    raw2, raw_rope0, raw_rope1, raw_scales, word_d, 256
+                )
+                score = qk_from_packed_pairs(q2, p20, p21, score)
+                p30, p31 = dequant_matrix_pairs(
+                    raw3, raw_rope0, raw_rope1, raw_scales, word_d, 384
+                )
+                score = qk_from_packed_pairs(q3, p30, p31, score)
+                p00, p01 = dequant_matrix_pairs(
+                    raw0, raw_rope0, raw_rope1, raw_scales, word_d, 0
+                )
+                score = qk_from_packed_pairs(q0, p00, p01, score)
+                p10, p11 = dequant_matrix_pairs(
+                    raw1, raw_rope0, raw_rope1, raw_scales, word_d, 128
+                )
+                score = qk_from_packed_pairs(q1, p10, p11, score)
+                score = tl.reshape(
+                    tl.permute(score, (1, 0, 2)), (BH, 64), can_reorder=False
+                )
+                valid_q = valid
+                score = tl.where(valid_q[None, :], score, float("-inf"))
+                new_m = tl.maximum(m, tl.max(score, 1))
+                safe = tl.where(new_m == float("-inf"), 0.0, new_m)
+                p = tl.exp2(tl.fma(score, scale_log2, -(safe * scale_log2)[:, None]))
+                alpha = tl.exp2((m - safe) * scale_log2)
+                if DEN_STAGE == 0:
+                    den = den * alpha + tl.sum(p, 1)
+                prob = tl.permute(p.to(tl.bfloat16), (1, 0))
+                av = alpha
+                if B16_MAIN:
+                    # The next fragment may be written while the current buffer is read.
+                    write_value_fragment(pv_buffer, p20, p21, word_d, word_n, wm)
+                    tl.debug_barrier()
+                    write_value_fragment(pv_second, p10, p11, word_d, word_n, wm)
+                    a2 = tl.dot(
+                        read_value_fragment(pv_buffer, pv_n, pv_feature),
+                        prob,
+                        a2 * av[None, :],
+                        input_precision="ieee",
+                    )
+                    tl.debug_barrier()
+                    write_value_fragment(pv_buffer, p00, p01, word_d, word_n, wm)
+                    a1 = tl.dot(
+                        read_value_fragment(pv_second, pv_n, pv_feature),
+                        prob,
+                        a1 * av[None, :],
+                        input_precision="ieee",
+                    )
+                    tl.debug_barrier()
+                    write_value_fragment(pv_second, p30, p31, word_d, word_n, wm)
+                    a0 = tl.dot(
+                        read_value_fragment(pv_buffer, pv_n, pv_feature),
+                        prob,
+                        a0 * av[None, :],
+                        input_precision="ieee",
+                    )
+                    tl.debug_barrier()
+                    a3 = tl.dot(
+                        read_value_fragment(pv_second, pv_n, pv_feature),
+                        prob,
+                        a3 * av[None, :],
+                        input_precision="ieee",
+                    )
+                else:
+                    # Reuse the BF16 third quarter from QK before staging the other values.
+                    a2 = tl.dot(
+                        stage_pv_pairs(
+                            pv_buffer,
+                            p20,
+                            p21,
+                            word_d,
+                            word_n,
+                            pv_n,
+                            pv_feature,
+                            wm,
+                        ),
+                        prob,
+                        a2 * av[None, :],
+                        input_precision="ieee",
+                    )
+                    if DEN_STAGE == 1:
+                        den = den * alpha + tl.sum(p, 1)
+                    if NATIVE_LANES:
+                        a1 = tl.dot(
+                            stage_pv_pairs(
+                                pv_buffer,
+                                p10,
+                                p11,
+                                word_d,
+                                word_n,
+                                pv_n,
+                                pv_feature,
+                                wm,
+                            ),
+                            prob,
+                            a1 * av[None, :],
+                            input_precision="ieee",
+                        )
+                        a0 = tl.dot(
+                            stage_pv_pairs(
+                                pv_buffer,
+                                p00,
+                                p01,
+                                word_d,
+                                word_n,
+                                pv_n,
+                                pv_feature,
+                                wm,
+                            ),
+                            prob,
+                            a0 * av[None, :],
+                            input_precision="ieee",
+                        )
+                        a3 = tl.dot(
+                            stage_pv_pairs(
+                                pv_buffer,
+                                p30,
+                                p31,
+                                word_d,
+                                word_n,
+                                pv_n,
+                                pv_feature,
+                                wm,
+                            ),
+                            prob,
+                            a3 * av[None, :],
+                            input_precision="ieee",
+                        )
+                    else:
+                        a0 = tl.dot(
+                            stage_pv_pairs(
+                                pv_buffer,
+                                p00,
+                                p01,
+                                word_d,
+                                word_n,
+                                pv_n,
+                                pv_feature,
+                                wm,
+                            ),
+                            prob,
+                            a0 * av[None, :],
+                            input_precision="ieee",
+                        )
+                        a1 = tl.dot(
+                            stage_pv_pairs(
+                                pv_buffer,
+                                p10,
+                                p11,
+                                word_d,
+                                word_n,
+                                pv_n,
+                                pv_feature,
+                                wm,
+                            ),
+                            prob,
+                            a1 * av[None, :],
+                            input_precision="ieee",
+                        )
+                        a3 = tl.dot(
+                            stage_pv_pairs(
+                                pv_buffer,
+                                p30,
+                                p31,
+                                word_d,
+                                word_n,
+                                pv_n,
+                                pv_feature,
+                                wm,
+                            ),
+                            prob,
+                            a3 * av[None, :],
+                            input_precision="ieee",
+                        )
+                if DEN_STAGE == 2:
+                    den = den * alpha + tl.sum(p, 1)
+                if not SHORT_LIMIT:
+                    tl.debug_barrier()
+                m = new_m
+        factor = tl.where(den != 0, 1.0 / den, 0.0)
+        logs = tl.where(den != 0, tl.fma(m, scale_log2, tl.log2(den)), float("-inf"))
+        natural = tl.where(den > 0, logs * 0.6931471805599453, float("inf"))
+        if FIXED_TILES:
+            whole: tl.constexpr = FIXED_SPLITS == 1
+        elif MAX_SHAPE:
+            whole = tl.load(prefix + b + 1) - tl.load(prefix + b) == 1
+        else:
+            whole = (lo == 0) & (hi == tiles)
+        if HAS_SINK and (ANALYTIC_B != 16 or not HAS_EXTRA or whole):
+            s = early_sink if B16_MAIN else tl.load(sink + base_h + h)
+            gain = tl.where(s == float("inf"), 0.0, 1.0 / (1.0 + tl.exp(s - natural)))
+            factor = tl.where(whole, factor * gain, factor)
+        fv = factor
+        offset = (base_h + hv[None, :]) * 512 + vd[:, None]
+        if whole:
+            target_out = out + b * 64 * 512
+            store_fragment_resident(a0 * fv[None, :], target_out + offset, True)
+            store_fragment_resident(a1 * fv[None, :], target_out + offset + 128, True)
+            store_fragment_resident(a2 * fv[None, :], target_out + offset + 256, True)
+            store_fragment_resident(a3 * fv[None, :], target_out + offset + 384, True)
+            tl.store(lse + b * 64 + base_h + h, natural)
+            if B16_MAIN:
+                if tl.program_id(0) == 0:
+                    tl.store(meta + part * 8 + 3, tl.cdiv(tl.maximum(length, 1), BK))
+        else:
+            if ORDERED_SEGMENTS:
+                split = partial_slot
+            elif FIXED_SPLITS or ANALYTIC_B:
+                split = part
+            else:
+                split = tl.load(prefix + b) + tl.where(b == first, split0, 0)
+            target_partial = partial + split * 64 * 512
+            store_fragment_resident(a0 * fv[None, :], target_partial + offset, False)
+            store_fragment_resident(
+                a1 * fv[None, :], target_partial + offset + 128, False
+            )
+            store_fragment_resident(
+                a2 * fv[None, :], target_partial + offset + 256, False
+            )
+            store_fragment_resident(
+                a3 * fv[None, :], target_partial + offset + 384, False
+            )
+            tl.store(partial_lse + split * 64 + base_h + h, logs)
+
+
+def _analytic_partial_slots(batch, parts, max_tiles):
+    """Bound all live lengths without reading GPU data or synchronizing.
+
+    For a tile budget c, a request uses ceil(tiles / c) slots. Its first
+    slot costs at least one tile plus 5 overhead; each additional slot
+    needs c more tiles. Total cost cannot exceed c * parts.
+    """
+    return max(
+        min(batch * ((max_tiles + c - 1) // c), batch + (parts * c - 6 * batch) // c)
+        for c in range(
+            (6 * batch + parts - 1) // parts,
+            ((max_tiles + 5) * batch + parts - 1) // parts + 1,
+        )
+    )
+
+
+def sparse_decode_native_flow(
+    q,
+    kv,
+    indices,
+    *,
+    attn_sink,
+    topk_length,
+    extra_kv,
+    extra_indices,
+    extra_topk_length,
+    out,
+    lse,
+    sm_scale,
+    sched_meta=None,
+):
+    """Fuse packed KV decode, online attention, and FP32 split normalization."""
+    batch = q.shape[0]
+    extra = extra_kv is not None
+    cache = kv.view(torch.uint8)
+    extra_cache = extra_kv.view(torch.uint8) if extra else cache
+    # Check the view addresses on every call. model1_inputs_supported requires
+    # contiguous BF16 Q [B, 1, 64, 512], so each head advances 1024 bytes.
+    # A slice can still start between uint64 words in either TLE query path.
+    packed_kv = _aligned_pages(cache) and (not extra or _aligned_pages(extra_cache))
+    supported = getattr(tle_api, "is_tle_supported", None)
+    use_tle = (
+        not (extra and batch > 32)
+        and packed_kv
+        and q.data_ptr() % 8 == 0
+        and supported is not None
+        and supported(_BW1101_TLE_PRIMITIVES)
+    )
+    extra_ids = extra_indices if extra else indices
+    extra_lengths = extra_topk_length if extra else topk_length
+    topk = indices.shape[-1]
+    extra_topk = extra_ids.shape[-1]
+    bk = 64
+    # The installed BW1101 native kernel allocates one scheduler partition per
+    # compute unit (measured as64), independently of the BW1000 PR policy.
+    parts = torch.cuda.get_device_properties(q.device).multi_processor_count
+    # Only the TLE kernel understands implicit partitions and ordered segments.
+    max_shape = (
+        use_tle
+        and not extra
+        and parts == 64
+        and batch in (16, 24, 32)
+        and topk == 2 * bk
+    )
+    # For these unsplit main requests, the native payload covers both tiles,
+    # and its remaining budget is too small to start the next request.
+    unsplit = max_shape
+    analytic = (
+        use_tle
+        and parts == 64
+        and topk == 128
+        and (
+            (extra and extra_topk == 512 and batch in (8, 16, 24))
+            or (not extra and batch == 8)
+        )
+    )
+    ordered_segments = (
+        use_tle
+        and batch == 32
+        and extra
+        and parts == 64
+        and topk == 128
+        and extra_topk == 512
+    )
+    length_state_size = 1 + 2 * batch
+    segment_slots = batch + parts
+    # Three temporary words (request, begin, end) and four queue words
+    # (request, begin, end, original split slot) per possible segment.
+    state_size = length_state_size + (7 * segment_slots if ordered_segments else 0)
+    key = (
+        batch,
+        parts,
+        bk,
+        topk,
+        extra_topk,
+        extra,
+        q.device,
+        max_shape,
+        ordered_segments,
+        use_tle,
+    )
+    # Same-shape views can switch paths. Keep both schedules alive for graphs
+    # captured on a previously used layout.
+    schedules = getattr(sched_meta, "_gfx938_schedules", None)
+    cached = schedules.get(key) if schedules is not None else None
+    if cached is None:
+        cached = (
+            torch.empty((parts, 8), dtype=torch.int32, device=q.device),
+            torch.empty(batch + 1, dtype=torch.int32, device=q.device),
+            (
+                None
+                if max_shape or analytic
+                else torch.zeros(state_size, dtype=torch.int32, device=q.device)
+            ),
+        )
+        if max_shape:
+            schedule_max_shape[(1,)](
+                cached[0],
+                cached[1],
+                batch,
+                parts,
+                topk,
+                extra_topk,
+                extra,
+                5,
+                bk,
+                num_warps=1,
+            )
+        if sched_meta is not None:
+            if schedules is None:
+                schedules = sched_meta._gfx938_schedules = {}
+            schedules[key] = cached
+    if sched_meta is not None:
+        sched_meta._bw1101_pipeline = "native_flow"
+        sched_meta.tile_scheduler_metadata = cached[0]
+        sched_meta.num_splits = cached[1]
+        sched_meta._bw1101_schedule = (
+            "direct_lengths"
+            if max_shape
+            else ("analytic_lengths" if analytic else "dynamic_lengths")
+        )
+    schedule, prefix, previous_lengths = cached
+
+    # Scratch belongs to this call (or the graph pool during capture).
+    # Rounding normalized splits to BF16 before combine loses accuracy.
+    partial = partial_lse = None
+    if not unsplit:
+        slots = (
+            _analytic_partial_slots(
+                batch, parts, (topk + (extra_topk if extra else 0)) // bk
+            )
+            if analytic
+            else segment_slots
+        )
+        partial = torch.empty((slots, 64, 512), dtype=torch.float32, device=q.device)
+        partial_lse = torch.empty((slots, 64), dtype=torch.float32, device=q.device)
+
+    if not max_shape and not analytic:
+        schedule_if_changed[(1,)](
+            topk_length,
+            extra_lengths,
+            schedule,
+            prefix,
+            previous_lengths,
+            batch,
+            parts,
+            extra,
+            5,
+            bk,
+            1 << (batch - 1).bit_length(),
+            ordered_segments,
+            num_warps=1,
+        )
+    # All maximum-capacity tiles are scheduled. Kernels read live lengths and
+    # mask invalid entries, including when lengths change during graph replay.
+    sink = attn_sink if attn_sink is not None else lse
+    fixed_tiles = 2 if unsplit else 0
+    fixed_splits = 1 if unsplit else 0
+    if not use_tle:
+        kernel = _attention_model1
+        grid = (parts,)
+        tail = (packed_kv, not packed_kv)
+        warps = 8
+        options = {"mmac_layout_force": 1}
+        geometry = (64, 512, bk, warps)
+    else:
+        heads = 16
+        # Match the fixed two-tile main schedule and the small analytic
+        # main schedule with a query tile loaded once into shared memory.
+        global_q = (
+            not extra and batch in (8, 16, 24, 32) and not (max_shape or analytic)
+        ) or (extra and batch == 24)
+        kernel = attention_raw_resident
+        grid = (64 // heads, batch * fixed_splits if fixed_tiles else parts)
+        if ordered_segments:
+            grid = (64 // heads, batch + parts)
+        short_limit = (2 if extra else 1) if batch == 8 and parts == 64 else 0
+        tail = (
+            heads,
+            max_shape,
+            fixed_tiles,
+            fixed_splits,
+            short_limit,
+            (1 << (batch - 1).bit_length()) if analytic else 0,
+            heads == 16,
+            ordered_segments,
+            global_q,
+            max_shape and batch == 16,
+            (
+                1
+                if batch == 8 and not extra
+                else 2 if batch == 8 or (max_shape and batch == 24) else 0
+            ),
+            max_shape and batch in (16, 24),
+        )
+        warps = 4 * (heads // 16)
+        options = {"matrix_instr_nonkdim": 16, "kpack": 1, "mmac_layout_force": 1}
+        geometry = (heads, 512, bk, warps)
+    if sched_meta is not None:
+        sched_meta._bw1101_attention_grid = grid
+        sched_meta._bw1101_config = geometry
+        sched_meta._bw1101_cta_order = "head_then_partition" if use_tle else "partition"
+    if ordered_segments:
+        schedule = previous_lengths[length_state_size + 3 * segment_slots :].view(
+            segment_slots, 4
+        )
+        if sched_meta is not None:
+            sched_meta._bw1101_segment_queue = schedule
+            sched_meta._bw1101_cta_order = "head_then_longest_segment"
+    kernel[grid](
+        q,
+        cache,
+        cache.stride(0),
+        indices,
+        topk_length,
+        extra_cache,
+        extra_cache.stride(0),
+        extra_ids,
+        extra_lengths,
+        schedule,
+        prefix,
+        partial,
+        partial_lse,
+        out,
+        lse,
+        sink,
+        sm_scale * LOG2E,
+        batch,
+        _cache_token_capacity(cache),
+        _cache_token_capacity(extra_cache),
+        topk,
+        cache.shape[1].bit_length() - 1,
+        extra,
+        extra_topk,
+        extra_cache.shape[1].bit_length() - 1,
+        attn_sink is not None,
+        bk,
+        *tail,
+        num_warps=warps,
+        num_stages=1,
+        **options,
+    )
+    if sched_meta is not None:
+        sched_meta._bw1101_combine = "single_partition" if unsplit else "launched"
+    if not unsplit:
+        # With only eight requests the shared merge benefits from one
+        # wave per head. Longer extra-cache merges use two waves per tile.
+        if batch == 8:
+            merge_heads, merge_warps = 8, 8
+        elif extra and batch >= 24:
+            merge_heads, merge_warps = 8, 2
+        else:
+            merge_heads, merge_warps = 4, 4
+        combine[(batch, 64 // merge_heads)](
+            partial,
+            partial_lse,
+            prefix,
+            sink,
+            out,
+            lse,
+            attn_sink is not None,
+            merge_heads,
+            num_warps=merge_warps,
+        )
