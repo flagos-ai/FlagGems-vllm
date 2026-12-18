@@ -29,8 +29,8 @@ else:
         QK_RECOMPUTE_THRESHOLD,
         sparse_fp8_publish_output,
         sparse_named_barriers,
+        tle_subslice,
     )
-    from flaggems_vllm.ops.flash_mla_with_kvcache_model1 import tle_subslice
     from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import (
         fence_proxy_async_shared,
         publish_p_fp8_sw64_coupled_stmatrix,
