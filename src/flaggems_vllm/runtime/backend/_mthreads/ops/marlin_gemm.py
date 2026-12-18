@@ -918,13 +918,7 @@ def _marlin_gemm(
     )
 
     with torch_device_fn.device(device):
-        if (
-            use_tle
-            and fast_group
-            and not act_order
-            and size_m == 1
-            and size_k <= 4096
-        ):
+        if use_tle and fast_group and not act_order and size_m == 1 and size_k <= 4096:
             splits, groups_per_split, num_warps, rblock, rwarps = (
                 _select_mthreads_gemv_tle_policy(size_n, num_groups)
             )
@@ -1017,9 +1011,7 @@ def _marlin_gemm(
                 )
                 reduce_runner = rcompiled[rgrid]
 
-            _store_launch_cache(
-                cache_key, (runner, tail, reduce_runner, reduce_tail)
-            )
+            _store_launch_cache(cache_key, (runner, tail, reduce_runner, reduce_tail))
             return c
 
         if fast_group:
@@ -1076,9 +1068,7 @@ def _marlin_gemm(
                     *const_tail,
                 )
                 if reduce_runner is not None:
-                    reduce_runner(
-                        partial_ptr, bias_ptr, c, total_elems, *reduce_tail
-                    )
+                    reduce_runner(partial_ptr, bias_ptr, c, total_elems, *reduce_tail)
                 return c
 
             even_m = size_m % block_m == 0
