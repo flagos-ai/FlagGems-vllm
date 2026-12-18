@@ -26,9 +26,7 @@ import pytest
 import torch
 
 import flaggems_vllm
-from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megagate import (
-    MegaGateContext,
-)
+from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megagate import MegaGateContext
 from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megagate import (
     api as megagate_api,
 )

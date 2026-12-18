@@ -537,6 +537,8 @@ class MHCPreBenchmark(base.Benchmark):
         ]
         if VENDOR == "mthreads":
             self.shapes.extend((n, 3584) for n in (1, 4, 10, 16, 20, 30, 40, 48, 64))
+        elif VENDOR == "metax":
+            self.shapes.extend((n, 3584) for n in (1, 4, 8, 16, 32, 64, 65, 128))
 
     def get_input_iter(self, dtype):
         for n, hidden_size in self.shapes:
