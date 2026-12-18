@@ -30,8 +30,8 @@ Run the Hygon path with ``torchrun --module``::
       --warmup 20 --iterations 100 --output /tmp/megamoe-np8-t512.json
 
 The canonical Qwen3.6 bundle is the same ``INT8 A1 + FP32 scale + TopK``
-contract used by the migrated kernel. Correctness uses a deliberately small
-CPU integer reference before the performance loop; it is never timed.
+contract used by the migrated kernel. This module measures performance only;
+numerical accuracy is verified separately in ``tests/test_megamoe.py``.
 
 Add ``--compare-vllm-eager --repeats 5`` to measure the operator and the
 included vLLM 0.18.1 native-EP eager baseline in the same ``torchrun``. That
@@ -102,6 +102,7 @@ from flaggems_vllm.testing.megamoe import (  # noqa: E402
 
 import flaggems_vllm  # noqa: E402
 from baseline import megamoe_fp8 as _fp8_baseline  # noqa: E402
+from baseline import megamoe_int8 as _int8_baseline  # noqa: E402
 
 from . import base  # noqa: E402
 from .conftest import Config  # noqa: E402
@@ -544,506 +545,20 @@ def _parse_worker_config() -> _BenchmarkConfig:
 
 
 TIMING_PROTOCOL = "hygon-single-launch-max-rank-event-v1"
-DEFAULT_DATA_DIR = Path(
-    os.environ.get(
-        "FLAGGEMS_MEGAMOE_DATA_DIR",
-        "/workspace/data/qwen36_int8/canonical",
-    )
-)
-HOST_SOURCE = (
-    Path(__file__).resolve().parents[1]
-    / "src/flaggems_vllm/testing/megamoe_hygon_host.hip"
-)
-DEFAULT_HOST_LIBRARY = Path("/tmp/flaggems-vllm-megamoe-hygon-host.so")
-SUPPORTED_WORLD_SIZES = (2, 4, 8)
-MODEL_HIDDEN = 2048
-MODEL_INTERMEDIATE = 512
-MODEL_EXPERTS = 256
-MODEL_TOP_K = 8
-_ALIGNMENT = 256
-_NUM_LOCAL_PHASES = 9
-_NUM_RANK_PHASES = 2
-
-
-def _align(value: int, alignment: int = _ALIGNMENT) -> int:
-    return (value + alignment - 1) // alignment * alignment
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(8 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _torch_load(path: Path):
-    kwargs = {"map_location": "cpu", "weights_only": True}
-    try:
-        return torch.load(path, mmap=True, **kwargs)
-    except TypeError:
-        return torch.load(path, **kwargs)
-
-
-def _compile_host_library(output: Path, *, force: bool = False) -> Path:
-    if (
-        not force
-        and output.is_file()
-        and output.stat().st_mtime_ns >= HOST_SOURCE.stat().st_mtime_ns
-    ):
-        return output
-    output.parent.mkdir(parents=True, exist_ok=True)
-    command = [
-        "/opt/dtk/bin/hipcc",
-        "-shared",
-        "-fPIC",
-        "-fgpu-rdc",
-        "--offload-arch=gfx936",
-        "-O3",
-        "-DHIP_ENABLE_WARP_SYNC_BUILTINS",
-        "-mcode-object-version=4",
-        "-I/opt/dtk/include",
-        "-I/opt/dtk/include/dushmem",
-        "-L/opt/dtk/lib/dushmem",
-        "-Wl,-rpath,/opt/dtk/lib/dushmem",
-        str(HOST_SOURCE),
-        "-o",
-        str(output),
-        "-ldushmem_host",
-        "-ldushmem_device",
-    ]
-    build = subprocess.run(command, capture_output=True, text=True)
-    if build.returncode:
-        raise RuntimeError(
-            "failed to build the benchmark DUSHMEM shim:\n"
-            f"command: {' '.join(command)}\n"
-            f"stdout:\n{build.stdout}\nstderr:\n{build.stderr}"
-        )
-    return output
-
-
-class _DushmemRuntime:
-    """Benchmark-owned DUSHMEM process state and one symmetric allocation."""
-
-    def __init__(
-        self,
-        library: ctypes.CDLL,
-        rank: int,
-        world_size: int,
-        local_rank: int,
-        group=None,
-    ):
-        self.library = library
-        self.rank = rank
-        self.world_size = world_size
-        self.local_rank = local_rank
-        self.group = group
-        self.allocation = ctypes.c_void_p()
-        self.initialized = False
-        self._configure_signatures()
-
-    def _configure_signatures(self) -> None:
-        lib = self.library
-        lib.flaggems_megamoe_unique_id_nbytes.argtypes = []
-        lib.flaggems_megamoe_unique_id_nbytes.restype = ctypes.c_size_t
-        lib.flaggems_megamoe_get_unique_id.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-        lib.flaggems_megamoe_get_unique_id.restype = ctypes.c_int
-        lib.flaggems_megamoe_init.argtypes = [
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_void_p,
-            ctypes.c_size_t,
-        ]
-        lib.flaggems_megamoe_init.restype = ctypes.c_int
-        lib.flaggems_megamoe_rank_info.argtypes = [
-            ctypes.POINTER(ctypes.c_int),
-            ctypes.POINTER(ctypes.c_int),
-            ctypes.POINTER(ctypes.c_int),
-        ]
-        lib.flaggems_megamoe_rank_info.restype = ctypes.c_int
-        lib.flaggems_megamoe_is_single_node.argtypes = []
-        lib.flaggems_megamoe_is_single_node.restype = ctypes.c_int
-        lib.flaggems_megamoe_symmetric_alloc.argtypes = [
-            ctypes.c_size_t,
-            ctypes.POINTER(ctypes.c_void_p),
-        ]
-        lib.flaggems_megamoe_symmetric_alloc.restype = ctypes.c_int
-        lib.flaggems_megamoe_peer_pointer.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        lib.flaggems_megamoe_peer_pointer.restype = ctypes.c_void_p
-        lib.flaggems_megamoe_symmetric_free.argtypes = [ctypes.c_void_p]
-        lib.flaggems_megamoe_symmetric_free.restype = ctypes.c_int
-        lib.flaggems_megamoe_finalize.argtypes = []
-        lib.flaggems_megamoe_finalize.restype = ctypes.c_int
-
-    def initialize(self) -> None:
-        if os.environ.get("DUSHMEM_REMOTE_TRANSPORT") != "none":
-            raise RuntimeError(
-                "single-node benchmark requires DUSHMEM_REMOTE_TRANSPORT=none"
-            )
-        nbytes = int(self.library.flaggems_megamoe_unique_id_nbytes())
-        if not 0 < nbytes <= 4096:
-            raise RuntimeError(f"unexpected DUSHMEM unique-id size: {nbytes}")
-        payload: bytes | None = None
-        if self.rank == 0:
-            buffer = ctypes.create_string_buffer(nbytes)
-            status = self.library.flaggems_megamoe_get_unique_id(buffer, nbytes)
-            if status:
-                raise RuntimeError(f"dushmemx_get_uniqueid failed: {status}")
-            payload = bytes(buffer.raw)
-        objects = [payload]
-        dist.broadcast_object_list(objects, src=0, group=self.group)
-        payload = objects[0]
-        if not isinstance(payload, bytes) or len(payload) != nbytes:
-            raise RuntimeError("broadcast DUSHMEM unique ID is invalid")
-        buffer = ctypes.create_string_buffer(payload, nbytes)
-        status = self.library.flaggems_megamoe_init(
-            self.rank,
-            self.world_size,
-            self.local_rank,
-            buffer,
-            nbytes,
-        )
-        if status:
-            raise RuntimeError(f"DUSHMEM initialization failed: {status}")
-
-        rank = ctypes.c_int()
-        world = ctypes.c_int()
-        local = ctypes.c_int()
-        status = self.library.flaggems_megamoe_rank_info(
-            ctypes.byref(rank), ctypes.byref(world), ctypes.byref(local)
-        )
-        observed = (rank.value, world.value, local.value)
-        expected = (self.rank, self.world_size, self.local_rank)
-        if status or observed != expected:
-            raise RuntimeError(
-                f"Torch/DUSHMEM identity mismatch: expected={expected}, observed={observed}"
-            )
-        if self.library.flaggems_megamoe_is_single_node() != 1:
-            raise RuntimeError("all MegaMoE ranks must be in one DUSHMEM node team")
-        self.initialized = True
-
-    def allocate(self, nbytes: int) -> int:
-        status = self.library.flaggems_megamoe_symmetric_alloc(
-            nbytes, ctypes.byref(self.allocation)
-        )
-        if status or not self.allocation.value:
-            raise RuntimeError(f"DUSHMEM symmetric allocation failed: {status}")
-        return int(self.allocation.value)
-
-    def peer_bases(self) -> list[int]:
-        bases = []
-        for peer in range(self.world_size):
-            pointer = self.library.flaggems_megamoe_peer_pointer(self.allocation, peer)
-            if not pointer:
-                raise RuntimeError(f"rank {peer} is not directly peer-addressable")
-            bases.append(int(pointer))
-        return bases
-
-    def close(self) -> None:
-        if self.allocation.value:
-            status = self.library.flaggems_megamoe_symmetric_free(self.allocation)
-            if status:
-                raise RuntimeError(f"DUSHMEM symmetric free failed: {status}")
-            self.allocation = ctypes.c_void_p()
-        if self.initialized:
-            status = self.library.flaggems_megamoe_finalize()
-            if status:
-                raise RuntimeError(f"DUSHMEM finalize failed: {status}")
-            self.initialized = False
-
-
-def _tensor_from_pointer(pointer: int, shape: tuple[int, ...], dtype, device):
-    elements = math.prod(shape)
-    storage = torch._C._construct_storage_from_data_pointer(
-        pointer, device, elements * dtype.itemsize
-    )
-    return torch.empty(0, dtype=dtype, device=device).set_(storage).view(shape)
-
-
-def _load_canonical(
-    data_dir: Path, rank: int, world_size: int, tokens: int, verify: bool
-):
-    manifest_path = data_dir / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    shape = manifest["shape"]
-    expected = {
-        "hidden_size": MODEL_HIDDEN,
-        "moe_intermediate_size": MODEL_INTERMEDIATE,
-        "num_experts": MODEL_EXPERTS,
-        "num_experts_per_tok": MODEL_TOP_K,
-    }
-    mismatches = {
-        key: (shape.get(key), value)
-        for key, value in expected.items()
-        if int(shape.get(key, -1)) != value
-    }
-    if mismatches:
-        raise ValueError(f"canonical model shape mismatch: {mismatches}")
-    capacity = int(shape["tokens_per_rank_capacity"])
-    if not 0 < tokens <= capacity:
-        raise ValueError(f"tokens must be in [1,{capacity}], got {tokens}")
-
-    files = manifest["files"]
-    shared_path = data_dir / files["shared"]["name"]
-    experts_path = data_dir / files["experts"]["name"]
-    if verify:
-        for key, path in (("shared", shared_path), ("experts", experts_path)):
-            expected_hash = files[key].get("sha256")
-            if expected_hash and _sha256(path) != expected_hash:
-                raise ValueError(f"SHA256 mismatch for {path}")
-    shared = _torch_load(shared_path)
-    experts = _torch_load(experts_path)
-    experts_per_rank = MODEL_EXPERTS // world_size
-    begin = rank * experts_per_rank
-    end = begin + experts_per_rank
-    local = {name: tensor[begin:end] for name, tensor in experts.items()}
-    return manifest, shared, local
-
-
-def _make_weights(local: dict[str, torch.Tensor], device, block_k=128):
-    from flaggems_vllm.runtime.backend._hygon.mega.megamoe.api import MegaMoEWeights
-
-    def pack(w):
-        # One conversion per weight at model load, outside the forward timer.
-        e, n, k = w.shape
-        return (
-            w.reshape(e, n, k // block_k, block_k)
-            .transpose(1, 2)
-            .contiguous()
-            .to(device)
-        )
-
-    w13 = local["l1_weight_int8"]
-    w13_scale = local["l1_weight_scale"].reshape(w13.shape[0], 2 * MODEL_INTERMEDIATE)
-    return MegaMoEWeights(
-        w1_gate_t=pack(w13[:, :MODEL_INTERMEDIATE]),
-        w1_up_t=pack(w13[:, MODEL_INTERMEDIATE:]),
-        w2_t=pack(local["l2_weight_int8"]),
-        w1_gate_scale=w13_scale[:, :MODEL_INTERMEDIATE].contiguous().to(device),
-        w1_up_scale=w13_scale[:, MODEL_INTERMEDIATE:].contiguous().to(device),
-        w2_scale=local["l2_weight_scale"]
-        .reshape(w13.shape[0], MODEL_HIDDEN)
-        .contiguous()
-        .to(device),
-    )
-
-
-def _symmetric_workspace(runtime: _DushmemRuntime, tokens: int, device):
-    definitions = (
-        ("q_local", (tokens, MODEL_HIDDEN), torch.int8, "q_table"),
-        ("qscale_local", (tokens,), torch.float32, "qscale_table"),
-        ("ids_local", (tokens, MODEL_TOP_K), torch.int32, "ids_table"),
-        (
-            "route_weights_local",
-            (tokens, MODEL_TOP_K),
-            torch.float32,
-            "route_weights_table",
-        ),
-        (
-            "partials_local",
-            (tokens, MODEL_TOP_K, MODEL_HIDDEN),
-            torch.bfloat16,
-            "partials_table",
-        ),
-        (
-            "flags_local",
-            (_NUM_RANK_PHASES, runtime.world_size),
-            torch.int32,
-            "flag_table",
-        ),
-    )
-    offsets = {}
-    cursor = 0
-    for local_name, shape, dtype, table_name in definitions:
-        cursor = _align(cursor)
-        offsets[local_name] = (cursor, shape, dtype, table_name)
-        cursor += math.prod(shape) * dtype.itemsize
-    base = runtime.allocate(_align(cursor))
-    peer_bases = runtime.peer_bases()
-    values = {}
-    for local_name, (offset, shape, dtype, table_name) in offsets.items():
-        values[local_name] = _tensor_from_pointer(base + offset, shape, dtype, device)
-        values[table_name] = torch.tensor(
-            [peer_base + offset for peer_base in peer_bases],
-            dtype=torch.int64,
-            device=device,
-        )
-    return values
-
-
-def _make_context(runtime: _DushmemRuntime, tokens: int, device, ncta: int, spins: int):
-    from flaggems_vllm.runtime.backend._hygon.mega.megamoe.api import (
-        MegaMoEContext,
-        default_tile_config,
-    )
-
-    tile = default_tile_config(tokens)
-    symmetric = _symmetric_workspace(runtime, tokens, device)
-    experts_per_rank = MODEL_EXPERTS // runtime.world_size
-    total_tokens = runtime.world_size * tokens
-    total_routes = total_tokens * MODEL_TOP_K
-    ni = MODEL_INTERMEDIATE // tile.block_n
-    empty = lambda shape, dtype: torch.empty(shape, dtype=dtype, device=device)
-    zeros = lambda shape, dtype: torch.zeros(shape, dtype=dtype, device=device)
-    properties = torch.cuda.get_device_properties(device)
-    architecture = getattr(properties, "gcnArchName", "gfx936")
-    return MegaMoEContext(
-        rank=runtime.rank,
-        world_size=runtime.world_size,
-        tokens_per_rank=tokens,
-        hidden_size=MODEL_HIDDEN,
-        intermediate_size=MODEL_INTERMEDIATE,
-        num_experts=MODEL_EXPERTS,
-        top_k=MODEL_TOP_K,
-        architecture=architecture,
-        ncta=ncta,
-        sync_max_spins=spins,
-        tile=tile,
-        **symmetric,
-        expert_counts=zeros((experts_per_rank,), torch.int32),
-        expert_offsets=zeros((experts_per_rank + 1,), torch.int32),
-        expert_write=zeros((experts_per_rank,), torch.int32),
-        expert_block_offsets=zeros((experts_per_rank + 1,), torch.int32),
-        route_queue=empty((total_routes,), torch.int32),
-        gathered_q=empty((total_tokens, MODEL_HIDDEN), torch.int8),
-        block_to_expert=empty((total_routes,), torch.int32),
-        gathered_qscale=empty((total_tokens,), torch.float32),
-        queue_route_weight=empty((total_routes,), torch.float32),
-        activation_tmp=empty((total_routes, MODEL_INTERMEDIATE), torch.bfloat16),
-        activation_amax=empty((total_routes, ni), torch.float32),
-        q2=empty((total_routes, MODEL_INTERMEDIATE), torch.int8),
-        q2_scale=empty((total_routes,), torch.float32),
-        owner_accum=empty((1,), torch.float32),
-        phase_done=zeros((_NUM_LOCAL_PHASES, ncta), torch.int32),
-        phase_released=zeros((_NUM_LOCAL_PHASES,), torch.int32),
-        rank_released=zeros((_NUM_RANK_PHASES,), torch.int32),
-        sync_status=zeros((1,), torch.int32),
-        output=empty((tokens, MODEL_HIDDEN), torch.bfloat16),
-    )
-
-
-@torch.no_grad()
-def _cpu_reference(
-    shared: dict[str, torch.Tensor],
-    local: dict[str, torch.Tensor],
-    rank: int,
-    world_size: int,
-    tokens: int,
-):
-    """Compute a small exact integer reference and sum owner contributions."""
-
-    experts_per_rank = MODEL_EXPERTS // world_size
-    expert_begin = rank * experts_per_rank
-    expert_end = expert_begin + experts_per_rank
-    result = torch.zeros(
-        (world_size, tokens, MODEL_HIDDEN), dtype=torch.float32, device="cpu"
-    )
-    w13 = local["l1_weight_int8"]
-    s13 = local["l1_weight_scale"].reshape(experts_per_rank, 2 * MODEL_INTERMEDIATE)
-    w2 = local["l2_weight_int8"]
-    s2 = local["l2_weight_scale"].reshape(experts_per_rank, MODEL_HIDDEN)
-
-    for source_rank in range(world_size):
-        for token in range(tokens):
-            q1 = shared["input_int8"][source_rank, token].to(torch.int32)
-            q1_scale = shared["input_scales"][source_rank, token].float()
-            for slot in range(MODEL_TOP_K):
-                expert = int(shared["topk_idx"][source_rank, token, slot])
-                if not expert_begin <= expert < expert_end:
-                    continue
-                local_expert = expert - expert_begin
-                gu = torch.mv(w13[local_expert].to(torch.int32), q1).float()
-                gu = (gu * q1_scale * s13[local_expert]).bfloat16()
-                gate = gu[:MODEL_INTERMEDIATE].float()
-                up = gu[MODEL_INTERMEDIATE:].float()
-                activation = (
-                    torch.nn.functional.silu(gate).bfloat16().float() * up
-                ).bfloat16()
-                absolute_max = activation.float().abs().max()
-                scale = absolute_max / 127.0 if absolute_max > 0 else torch.tensor(1.0)
-                q2 = (
-                    torch.round(activation.float() / scale)
-                    .clamp(-127, 127)
-                    .to(torch.int32)
-                )
-                partial = torch.mv(w2[local_expert].to(torch.int32), q2).float()
-                route_weight = shared["topk_weights"][source_rank, token, slot]
-                partial = (partial * scale * s2[local_expert] * route_weight).bfloat16()
-                result[source_rank, token].add_(partial.float())
-    dist.all_reduce(result, op=dist.ReduceOp.SUM)
-    return result[rank].bfloat16()
-
-
-# gfx936, canonical W8A8, two ranks x 16384 tokens x 2048 channels. Against
-# native vLLM EP, |error| was 2^-14 at p99, 2^-13 at p99.9 and 2^-11 max.
-# Allow one BF16 epsilon at scale. The maximum of |error| - rtol * |reference|
-# was 3.6931e-4 near zero. Round up to the next power of two for atol.
-_W8A8_RTOL = 2**-7
-_VLLM_ATOL = 2**-11
-
-_FP8_NATIVE_RTOL = _fp8_baseline.FP8_NATIVE_RTOL
-_FP8_NATIVE_ATOL = _fp8_baseline.FP8_NATIVE_ATOL
-_FP8_NATIVE_REL_L2_LIMIT = _fp8_baseline.FP8_NATIVE_REL_L2_LIMIT
-
-
-def _correctness(
-    actual: torch.Tensor,
-    expected: torch.Tensor,
-    *,
-    atol: float = _VLLM_ATOL,
-    rtol: float = _W8A8_RTOL,
-    rel_l2_limit: float = 0.005,
-    cosine_min: float = 0.999,
-) -> dict[str, Any]:
-    # Return failures for the caller to gather before any rank raises.
-    if actual.shape != expected.shape:
-        return {
-            "passed": False,
-            "actual_shape": list(actual.shape),
-            "expected_shape": list(expected.shape),
-        }
-    # Long FP32 reductions can produce a cosine above one. The oracle runs
-    # outside the timer, so use CPU FP64 for both norms and the dot product.
-    actual = actual.cpu().double()
-    expected = expected.cpu().double()
-    delta = (actual - expected).abs_()
-    expected_norm = float(torch.linalg.vector_norm(expected))
-    actual_norm = float(torch.linalg.vector_norm(actual))
-    relative_l2 = float(torch.linalg.vector_norm(delta)) / max(expected_norm, 1.0e-12)
-    if actual_norm == 0.0 or expected_norm == 0.0:
-        cosine = float(actual_norm == expected_norm)
-    else:
-        cosine = float(torch.sum(actual * expected)) / (actual_norm * expected_norm)
-
-    finite = torch.isfinite(actual) & torch.isfinite(expected)
-    limit = expected.abs().mul_(rtol).add_(atol)
-    mismatches = ~finite | (delta > limit)
-    count = int(torch.count_nonzero(mismatches))
-    report = {
-        "finite": bool(finite.all()),
-        "relative_l2": relative_l2,
-        "cosine_similarity": cosine,
-        "max_absolute_error": float(delta.max()),
-        "atol": atol,
-        "rtol": rtol,
-        "total_elements": actual.numel(),
-        "mismatched_elements": count,
-        "mismatched_tokens": int(torch.count_nonzero(mismatches.any(dim=1))),
-        "passed": count == 0 and relative_l2 <= rel_l2_limit and cosine >= cosine_min,
-    }
-    if count:
-        # Prioritize nonfinite entries, then the largest tolerance violation.
-        excess = delta.sub_(limit).masked_fill_(~finite, float("inf"))
-        token, channel = divmod(int(excess.argmax()), actual.shape[1])
-        report["worst_mismatch"] = {
-            "token": token,
-            "channel": channel,
-            "actual": float(actual[token, channel]),
-            "expected": float(expected[token, channel]),
-            "limit": float(limit[token, channel]),
-        }
-    return report
+DEFAULT_DATA_DIR = _int8_baseline.DEFAULT_DATA_DIR
+HOST_SOURCE = _int8_baseline.HOST_SOURCE
+DEFAULT_HOST_LIBRARY = _int8_baseline.DEFAULT_HOST_LIBRARY
+SUPPORTED_WORLD_SIZES = _int8_baseline.SUPPORTED_WORLD_SIZES
+MODEL_HIDDEN = _int8_baseline.MODEL_HIDDEN
+MODEL_INTERMEDIATE = _int8_baseline.MODEL_INTERMEDIATE
+MODEL_EXPERTS = _int8_baseline.MODEL_EXPERTS
+MODEL_TOP_K = _int8_baseline.MODEL_TOP_K
+_sha256 = _int8_baseline.sha256
+_compile_host_library = _int8_baseline.compile_host_library
+_DushmemRuntime = _int8_baseline.DushmemRuntime
+_load_canonical = _int8_baseline.load_canonical
+_make_weights = _int8_baseline.make_weights
+_make_context = _int8_baseline.make_context
 
 
 def _parse_args(argv=None):
@@ -1069,7 +584,6 @@ def _parse_args(argv=None):
             "baseline in one torchrun"
         ),
     )
-    parser.add_argument("--correctness-tokens", type=int, default=1)
     parser.add_argument("--ncta", type=int, choices=range(1, 81), default=80)
     parser.add_argument("--sync-max-spins", type=int, default=100_000_000)
     parser.add_argument("--host-library", type=Path, default=DEFAULT_HOST_LIBRARY)
@@ -1083,8 +597,6 @@ def _parse_args(argv=None):
         parser.error("--warmup and --iterations must be positive")
     if args.repeats < 1:
         parser.error("--repeats must be positive")
-    if not 0 < args.correctness_tokens <= args.tokens:
-        parser.error("--correctness-tokens must be in [1,--tokens]")
     if args.sync_max_spins <= 0:
         parser.error("--sync-max-spins must be positive")
     return args
@@ -1142,33 +654,7 @@ def _run_candidate(args) -> None:
 
         from flaggems_vllm.runtime.backend._hygon.mega.megamoe.api import megamoe_int8
 
-        expected = _cpu_reference(
-            shared_cpu,
-            local_cpu,
-            rank,
-            world_size,
-            args.correctness_tokens,
-        )
         dist.barrier()
-        output = megamoe_int8(
-            input_int8,
-            input_scales,
-            topk_ids,
-            topk_weights,
-            weights,
-            context,
-        )
-        context.raise_if_sync_failed()
-        # The integer CPU reference matched all 8,388,608 BF16 outputs at
-        # two ranks x 2048 tokens, so it needs no absolute error floor.
-        correctness = _correctness(
-            output[: args.correctness_tokens], expected, atol=0.0
-        )
-        gathered_correctness = [None] * world_size
-        dist.all_gather_object(gathered_correctness, correctness)
-        if not all(item["passed"] for item in gathered_correctness):
-            raise AssertionError(f"MegaMoE correctness failed: {gathered_correctness}")
-
         for _ in range(args.warmup):
             megamoe_int8(
                 input_int8,
@@ -1232,11 +718,6 @@ def _run_candidate(args) -> None:
                 "minimum": min(latencies_us),
                 "maximum": max(latencies_us),
                 "samples": latencies_us,
-            },
-            "correctness": {
-                "tokens_per_rank": args.correctness_tokens,
-                "per_rank": gathered_correctness,
-                "all_ranks_passed": True,
             },
             "canonical_data": {
                 "root": str(args.data_dir.resolve()),
@@ -1489,8 +970,6 @@ def _run_paired(args) -> None:
             candidate_reports = []
             baseline_reports = []
             trial_order = []
-            latest_candidate = None
-            latest_baseline = None
             with set_forward_context(
                 attn_metadata=None,
                 vllm_config=vllm_config,
@@ -1500,40 +979,6 @@ def _run_paired(args) -> None:
                 if dp_metadata is None:
                     raise RuntimeError("vLLM did not create native-EP DP metadata")
                 with dp_metadata.sp_local_sizes(1):
-                    latest_candidate = megamoe_int8(
-                        input_int8,
-                        input_scales,
-                        topk_ids,
-                        topk_weights,
-                        candidate_weights,
-                        candidate_context,
-                    ).clone()
-                    candidate_context.raise_if_sync_failed()
-                    dist.barrier(group=control_group)
-                    latest_baseline = baseline(
-                        input_int8,
-                        input_scales,
-                        topk_weights,
-                        topk_ids,
-                    ).clone()
-                    torch.cuda.synchronize(device)
-                    dist.barrier(group=control_group)
-
-                    initial_local = _correctness(
-                        latest_candidate,
-                        latest_baseline,
-                    )
-                    initial_by_rank = _gather_objects(
-                        initial_local,
-                        group=control_group,
-                        world_size=world_size,
-                    )
-                    if not all(item["passed"] for item in initial_by_rank):
-                        raise RuntimeError(
-                            "candidate/vLLM correctness failed before timing: "
-                            f"{initial_by_rank}"
-                        )
-
                     functions = {
                         "candidate": lambda: megamoe_int8(
                             input_int8,
@@ -1567,7 +1012,7 @@ def _run_paired(args) -> None:
                         )
                         trial_order.append(order)
                         for order_index, name in enumerate(order):
-                            output, report = _measure_paired_repeat(
+                            _, report = _measure_paired_repeat(
                                 functions[name],
                                 device=device,
                                 group=control_group,
@@ -1579,23 +1024,9 @@ def _run_paired(args) -> None:
                             )
                             if name == "candidate":
                                 candidate_context.raise_if_sync_failed()
-                                latest_candidate = output
                                 candidate_reports.append(report)
                             else:
-                                latest_baseline = output
                                 baseline_reports.append(report)
-
-            final_local = _correctness(latest_candidate, latest_baseline)
-            final_by_rank = _gather_objects(
-                final_local,
-                group=control_group,
-                world_size=world_size,
-            )
-            if not all(item["passed"] for item in final_by_rank):
-                raise RuntimeError(
-                    "candidate/vLLM correctness failed after timing: "
-                    f"{final_by_rank}"
-                )
 
             candidate_performance = _summarize_paired(
                 candidate_reports,
@@ -1639,13 +1070,6 @@ def _run_paired(args) -> None:
                     "candidate_graph_capture_supported": False,
                 },
                 "input_audit_rank0": input_audit,
-                "correctness": {
-                    "relative_l2_max": 0.005,
-                    "cosine_min": 0.999,
-                    "pre_measurement_by_rank": initial_by_rank,
-                    "post_measurement_by_rank": final_by_rank,
-                    "passed_all_ranks": True,
-                },
                 "candidate": {
                     "performance": candidate_performance,
                     "primary_latency_us": candidate_performance["primary_latency_us"],
@@ -1738,8 +1162,6 @@ def test_megamoe_benchmark_cli_contract():
             "8",
             "--tokens",
             "512",
-            "--correctness-tokens",
-            "1",
         ]
     )
     assert args.world_size == 8
@@ -1914,45 +1336,20 @@ def _hygon_fp8_pair_timing(candidate, incumbent, mode, pairs, repeats):
     return _hygon_fp8_summarize_timing(cand_max, ref_max)
 
 
-def _check_hygon_fp8_rank_correctness(
-    actual: torch.Tensor,
-    expected: torch.Tensor,
-    workspace,
-    *,
-    case_id: str,
-    stage: str,
-) -> list[dict[str, Any]]:
-    """Verify sync_status and full-tensor element-wise correctness on all 8 ranks.
-
-    Gathers per-rank sync_status and correctness reports across all ranks before
-    raising so a single-rank failure never diverges collective cleanup.
-    """
+def _check_hygon_fp8_rank_sync(workspace, *, case_id: str) -> None:
+    """Gather sync_status across all ranks before raising on a sync failure."""
     if workspace._slab is None or workspace.sync_status is None:
         local_sync_status = -1
     else:
         torch.cuda.synchronize(workspace.device)
         local_sync_status = int(workspace.sync_status.item())
-    local_report = _correctness(
-        actual,
-        expected,
-        atol=_FP8_NATIVE_ATOL,
-        rtol=_FP8_NATIVE_RTOL,
-        rel_l2_limit=_FP8_NATIVE_REL_L2_LIMIT,
-    )
-    local_report["sync_status"] = local_sync_status
-    local_report["passed"] = bool(local_report["passed"] and local_sync_status == 0)
     by_rank = _gather_objects(
-        local_report, group=dist.group.WORLD, world_size=NUM_RANKS
+        local_sync_status, group=dist.group.WORLD, world_size=NUM_RANKS
     )
-    if any(item["sync_status"] != 0 for item in by_rank):
+    if any(status != 0 for status in by_rank):
         raise RuntimeError(
-            f"FP8 MegaMoE sync failed {stage} timing on {case_id}: {by_rank}"
+            f"FP8 MegaMoE sync failed during timing on {case_id}: {by_rank}"
         )
-    if not all(item["passed"] for item in by_rank):
-        raise RuntimeError(
-            f"FP8 MegaMoE correctness failed {stage} timing on {case_id}: {by_rank}"
-        )
-    return by_rank
 
 
 def _run_hygon_fp8_bench_worker(args):
@@ -2009,26 +1406,10 @@ def _run_hygon_fp8_bench_worker(args):
                     def candidate():
                         return flaggems_vllm.megamoe_fp8(*inputs, packed, workspace)
 
-                    # Full-tensor correctness check before paired timing.
-                    cand_pre = candidate().clone()
-                    ref_pre = incumbent().clone()
-                    pre_by_rank = _check_hygon_fp8_rank_correctness(
-                        cand_pre, ref_pre, workspace, case_id=case_id, stage="before"
-                    )
-
                     timing = _hygon_fp8_pair_timing(
                         candidate, incumbent, mode, args.pairs, args.repeats
                     )
-
-                    # Full-tensor correctness check after paired timing on the
-                    # exact final outputs produced by the timed loop.
-                    post_by_rank = _check_hygon_fp8_rank_correctness(
-                        workspace._output,
-                        native_out,
-                        workspace,
-                        case_id=case_id,
-                        stage="after",
-                    )
+                    _check_hygon_fp8_rank_sync(workspace, case_id=case_id)
 
                     if rank == 0:
                         results[case_id] = {
@@ -2036,26 +1417,6 @@ def _run_hygon_fp8_bench_worker(args):
                             "tokens": tokens,
                             "active_rows": active_rows,
                             "mode": mode,
-                            "pre_max_rel_l2": max(
-                                r["relative_l2"] for r in pre_by_rank
-                            ),
-                            "post_max_rel_l2": max(
-                                r["relative_l2"] for r in post_by_rank
-                            ),
-                            "pre_min_cos": min(
-                                r["cosine_similarity"] for r in pre_by_rank
-                            ),
-                            "post_min_cos": min(
-                                r["cosine_similarity"] for r in post_by_rank
-                            ),
-                            "pre_mismatched_elements": sum(
-                                r["mismatched_elements"] for r in pre_by_rank
-                            ),
-                            "post_mismatched_elements": sum(
-                                r["mismatched_elements"] for r in post_by_rank
-                            ),
-                            "atol": _FP8_NATIVE_ATOL,
-                            "rtol": _FP8_NATIVE_RTOL,
                             **timing,
                         }
                     torch.cuda.synchronize()
@@ -2207,12 +1568,11 @@ def test_megamoe_fp8_speedup_matches_base_benchmark_ratio_of_medians():
 
 @pytest.mark.megamoe
 @pytest.mark.megamoe_fp8_hygon
-def test_megamoe_fp8_rank_correctness_gathers_before_raising(monkeypatch):
+def test_megamoe_fp8_rank_sync_gathers_before_raising(monkeypatch):
     """A single-rank sync failure must still gather across all ranks before raising."""
     from types import SimpleNamespace
 
     gathered = []
-    tensor = torch.ones((4, 8), dtype=torch.bfloat16)
     fake_ws = SimpleNamespace(
         _slab=object(),
         device=torch.device("cpu"),
@@ -2221,22 +1581,44 @@ def test_megamoe_fp8_rank_correctness_gathers_before_raising(monkeypatch):
     monkeypatch.setattr(torch.cuda, "synchronize", lambda _dev=None: None)
     monkeypatch.setattr(dist, "group", SimpleNamespace(WORLD="world"), raising=False)
 
-    def fake_gather(local_report, *, group, world_size):
-        gathered.append((local_report, group, world_size))
-        ok_peer = dict(local_report, sync_status=0, passed=True)
-        return [local_report] + [ok_peer] * (world_size - 1)
+    def fake_gather(local_status, *, group, world_size):
+        gathered.append((local_status, group, world_size))
+        return [local_status] + [0] * (world_size - 1)
 
-    monkeypatch.setattr(
-        sys.modules[__name__], "_gather_objects", fake_gather
-    )
+    monkeypatch.setattr(sys.modules[__name__], "_gather_objects", fake_gather)
 
     with pytest.raises(RuntimeError, match="sync failed"):
-        _check_hygon_fp8_rank_correctness(
-            tensor, tensor, fake_ws, case_id="decode8", stage="post"
-        )
+        _check_hygon_fp8_rank_sync(fake_ws, case_id="decode8")
     assert len(gathered) == 1
-    assert gathered[0][0]["sync_status"] == 1
-    assert gathered[0][0]["passed"] is False
+    assert gathered[0][0] == 1
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_hygon_benchmark_arch_isolation(monkeypatch):
+    """Verify gfx936 selects HygonMegaMoEBenchmark and gfx938 selects HygonFP8MegaMoEBenchmark."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(flaggems_vllm, "vendor_name", "hygon")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda idx=0: SimpleNamespace(
+            gcnArchName="gfx936:sramecc+:xnack-", major=9, minor=0
+        ),
+    )
+    assert isinstance(_active_benchmark(), HygonMegaMoEBenchmark)
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda idx=0: SimpleNamespace(
+            gcnArchName="gfx938:sramecc+:xnack-", major=9, minor=0
+        ),
+    )
+    assert isinstance(_active_benchmark(), HygonFP8MegaMoEBenchmark)
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import faulthandler
 import inspect
 import json
@@ -28,10 +29,12 @@ from contextlib import ExitStack
 from dataclasses import FrozenInstanceError, dataclass, fields
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 _IS_ACCURACY_WORKER = "--accuracy-worker" in sys.argv
+_IS_INT8_HYGON_ACCURACY_WORKER = "--int8-hygon-accuracy-worker" in sys.argv
 _IS_FP8_HYGON_WORKER = "--ep8-worker" in sys.argv
-if _IS_ACCURACY_WORKER:
+if _IS_ACCURACY_WORKER or _IS_INT8_HYGON_ACCURACY_WORKER:
     _local_rank = os.environ.get("LOCAL_RANK", "0")
     _cache_root = Path(
         os.environ.get("TRITON_CACHE_DIR", Path.home() / ".triton" / "cache")
@@ -47,13 +50,14 @@ import triton  # noqa: E402
 import triton.language as tl  # noqa: E402
 from triton import knobs  # noqa: E402
 
-if _IS_ACCURACY_WORKER:
+if _IS_ACCURACY_WORKER or _IS_INT8_HYGON_ACCURACY_WORKER:
     torch.cuda.set_device(int(_local_rank))
 
 # The worker cache and CUDA device must be selected before these imports.
 # isort: off
 import flaggems_vllm  # noqa: E402
 from baseline import megamoe_fp8 as _fp8_baseline  # noqa: E402
+from baseline import megamoe_int8 as _int8_baseline  # noqa: E402
 
 if flaggems_vllm.vendor_name == "nvidia":
     from flaggems_vllm.runtime.backend._nvidia.hopper.ops import (  # noqa: E402
@@ -73,12 +77,68 @@ from flaggems_vllm.utils.triton_version_utils import has_triton_tle  # noqa: E40
 # isort: on
 
 pytestmark = pytest.mark.megamoe
-HYGON_CANONICAL_DATA = Path(
-    os.environ.get(
-        "FLAGGEMS_MEGAMOE_DATA_DIR",
-        "/workspace/data/qwen36_int8/canonical",
-    )
-)
+HYGON_CANONICAL_DATA = _int8_baseline.DEFAULT_DATA_DIR
+_W8A8_RTOL = _int8_baseline.W8A8_RTOL
+_VLLM_ATOL = _int8_baseline.VLLM_ATOL
+
+
+def _correctness(
+    actual: torch.Tensor,
+    expected: torch.Tensor,
+    *,
+    atol: float = _VLLM_ATOL,
+    rtol: float = _W8A8_RTOL,
+    rel_l2_limit: float = 0.005,
+    cosine_min: float = 0.999,
+) -> dict[str, Any]:
+    # Return failures for the caller to gather before any rank raises.
+    if actual.shape != expected.shape:
+        return {
+            "passed": False,
+            "actual_shape": list(actual.shape),
+            "expected_shape": list(expected.shape),
+        }
+    # Long FP32 reductions can produce a cosine above one; use CPU FP64 for
+    # norms and inner products so the accuracy check stays exact.
+    actual = actual.cpu().double()
+    expected = expected.cpu().double()
+    delta = (actual - expected).abs_()
+    expected_norm = float(torch.linalg.vector_norm(expected))
+    actual_norm = float(torch.linalg.vector_norm(actual))
+    relative_l2 = float(torch.linalg.vector_norm(delta)) / max(expected_norm, 1.0e-12)
+    if actual_norm == 0.0 or expected_norm == 0.0:
+        cosine = float(actual_norm == expected_norm)
+    else:
+        cosine = float(torch.sum(actual * expected)) / (actual_norm * expected_norm)
+
+    finite = torch.isfinite(actual) & torch.isfinite(expected)
+    limit = expected.abs().mul_(rtol).add_(atol)
+    mismatches = ~finite | (delta > limit)
+    count = int(torch.count_nonzero(mismatches))
+    report = {
+        "finite": bool(finite.all()),
+        "relative_l2": relative_l2,
+        "cosine_similarity": cosine,
+        "max_absolute_error": float(delta.max()),
+        "atol": atol,
+        "rtol": rtol,
+        "total_elements": actual.numel(),
+        "mismatched_elements": count,
+        "mismatched_tokens": int(torch.count_nonzero(mismatches.any(dim=1))),
+        "passed": count == 0 and relative_l2 <= rel_l2_limit and cosine >= cosine_min,
+    }
+    if count:
+        # Prioritize nonfinite entries, then the largest tolerance violation.
+        excess = delta.sub_(limit).masked_fill_(~finite, float("inf"))
+        token, channel = divmod(int(excess.argmax()), actual.shape[1])
+        report["worst_mismatch"] = {
+            "token": token,
+            "channel": channel,
+            "actual": float(actual[token, channel]),
+            "expected": float(expected[token, channel]),
+            "limit": float(limit[token, channel]),
+        }
+    return report
 
 
 def _is_hopper():
@@ -378,10 +438,93 @@ def test_megamoe_fp8_accuracy(monkeypatch):
     )
 
 
+def _run_int8_hygon_accuracy_worker(args) -> None:
+    required = ("RANK", "LOCAL_RANK", "WORLD_SIZE")
+    missing = [name for name in required if name not in os.environ]
+    if missing:
+        raise RuntimeError(
+            f"run with torchrun; missing environment variables: {missing}"
+        )
+    rank = int(os.environ["RANK"])
+    local_rank = int(os.environ["LOCAL_RANK"])
+    world_size = int(os.environ["WORLD_SIZE"])
+    if world_size != args.world_size:
+        raise ValueError(
+            f"torchrun WORLD_SIZE={world_size} does not match --world-size={args.world_size}"
+        )
+
+    torch.cuda.set_device(local_rank)
+    device = torch.device("cuda", local_rank)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    runtime = None
+    try:
+        if rank == 0:
+            _int8_baseline.compile_host_library(args.host_library)
+        dist.barrier()
+        runtime = _int8_baseline.DushmemRuntime(
+            ctypes.CDLL(str(args.host_library)), rank, world_size, local_rank
+        )
+        runtime.initialize()
+
+        _, shared_cpu, local_cpu = _int8_baseline.load_canonical(
+            args.data_dir,
+            rank,
+            world_size,
+            args.tokens,
+            verify=False,
+        )
+        weights = _int8_baseline.make_weights(local_cpu, device)
+        context = _int8_baseline.make_context(
+            runtime, args.tokens, device, args.ncta, args.sync_max_spins
+        )
+        input_int8 = (
+            shared_cpu["input_int8"][rank, : args.tokens].contiguous().to(device)
+        )
+        input_scales = (
+            shared_cpu["input_scales"][rank, : args.tokens].contiguous().to(device)
+        )
+        topk_ids = shared_cpu["topk_idx"][rank, : args.tokens].contiguous().to(device)
+        topk_weights = (
+            shared_cpu["topk_weights"][rank, : args.tokens].contiguous().to(device)
+        )
+
+        expected = _int8_baseline.cpu_reference(
+            shared_cpu,
+            local_cpu,
+            rank,
+            world_size,
+            args.tokens,
+        )
+        dist.barrier()
+        output = megamoe_int8(
+            input_int8,
+            input_scales,
+            topk_ids,
+            topk_weights,
+            weights,
+            context,
+        )
+        context.raise_if_sync_failed()
+        # The integer CPU reference matched all 8,388,608 BF16 outputs at
+        # two ranks x 2048 tokens, so it needs no absolute error floor.
+        correctness = _correctness(output, expected, atol=0.0)
+        gathered_correctness = [None] * world_size
+        dist.all_gather_object(gathered_correctness, correctness)
+        if not all(item["passed"] for item in gathered_correctness):
+            raise AssertionError(
+                f"MegaMoE INT8 correctness failed: {gathered_correctness}"
+            )
+    finally:
+        if runtime is not None:
+            torch.cuda.synchronize(device)
+            dist.barrier()
+            runtime.close()
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
 @pytest.mark.megamoe_int8
 def test_megamoe_int8_rejects_isolated_error():
-    from benchmark.test_megamoe import _correctness
-
     expected = torch.ones((2, 2048), dtype=torch.bfloat16)
     actual = expected.clone()
     actual[1, 17] = 1.0625
@@ -396,8 +539,6 @@ def test_megamoe_int8_rejects_isolated_error():
 
 @pytest.mark.megamoe_int8
 def test_megamoe_int8_rejects_global_drift():
-    from benchmark.test_megamoe import _correctness
-
     expected = torch.ones((2, 2048), dtype=torch.bfloat16)
     report = _correctness(expected + 2**-7, expected)
     assert report["mismatched_elements"] == 0
@@ -407,8 +548,6 @@ def test_megamoe_int8_rejects_global_drift():
 
 @pytest.mark.megamoe_int8
 def test_megamoe_int8_elementwise_tolerances():
-    from benchmark.test_megamoe import _VLLM_ATOL, _W8A8_RTOL, _correctness
-
     expected = torch.ones((2, 2048), dtype=torch.float64)
     expected[0, :2] = torch.tensor([0.0, -1.0])
     actual = expected.clone()
@@ -425,8 +564,6 @@ def test_megamoe_int8_elementwise_tolerances():
 
 @pytest.mark.megamoe_int8
 def test_megamoe_int8_finite_and_shape_checks():
-    from benchmark.test_megamoe import _correctness
-
     zeros = torch.zeros((2, 16))
     assert _correctness(zeros, zeros)["passed"]
     tiny = torch.full_like(zeros, 1e-8)
@@ -449,29 +586,24 @@ def test_megamoe_int8_finite_and_shape_checks():
 
 @pytest.mark.megamoe_int8
 @pytest.mark.skipif(not _is_hygon_gfx936(), reason="requires Hygon gfx936")
-def test_megamoe_int8_accuracy():
-    """Reuse the shared distributed-test launcher with the W8A8 reference."""
+def test_megamoe_int8_accuracy(monkeypatch):
+    """Verify multi-rank W8A8 MegaMoE accuracy against the exact integer CPU reference."""
 
     if torch.cuda.device_count() < 2:
         pytest.skip("requires two visible Hygon GPUs")
     if not (HYGON_CANONICAL_DATA / "manifest.json").is_file():
         pytest.skip(f"canonical W8A8 data not found at {HYGON_CANONICAL_DATA}")
+    monkeypatch.setenv("DUSHMEM_REMOTE_TRANSPORT", "none")
     _run_torchrun(
         [
-            "--module",
-            "benchmark.test_megamoe",
+            str(Path(__file__).resolve()),
+            "--int8-hygon-accuracy-worker",
             "--world-size",
             "2",
             "--tokens",
             "2",
             "--data-dir",
             str(HYGON_CANONICAL_DATA),
-            "--warmup",
-            "1",
-            "--iterations",
-            "1",
-            "--correctness-tokens",
-            "2",
             "--ncta",
             "8",
         ],
@@ -857,9 +989,7 @@ def test_hygon_megamoe_input_tile_width():
 
 @pytest.mark.megamoe_int8
 def test_hygon_megamoe_prepack_axes():
-    from benchmark.test_megamoe import MODEL_HIDDEN, MODEL_INTERMEDIATE, _make_weights
-
-    h, i = MODEL_HIDDEN, MODEL_INTERMEDIATE
+    h, i = _int8_baseline.MODEL_HIDDEN, _int8_baseline.MODEL_INTERMEDIATE
     gu = torch.randint(-127, 128, (2, 2 * i, h), dtype=torch.int8)
     down = torch.randint(-127, 128, (2, h, i), dtype=torch.int8)
     buffers = dict(
@@ -868,7 +998,7 @@ def test_hygon_megamoe_prepack_axes():
         l1_weight_scale=torch.ones(2, 2 * i),
         l2_weight_scale=torch.ones(2, h),
     )
-    packed = _make_weights(buffers, "cpu")
+    packed = _int8_baseline.make_weights(buffers, "cpu")
     for w, original in zip(
         (packed.w1_gate_t, packed.w1_up_t, packed.w2_t), (gu[:, :i], gu[:, i:], down)
     ):
@@ -1037,12 +1167,10 @@ def _fp8_hygon_measure_error(
     rtol=_RTOL,
     max_abs=_MAX_ABS,
 ):
-    from benchmark.test_megamoe import _correctness
-
     assert actual.shape == expected.shape and actual.ndim == 2
     assert actual.shape[1] == 5120
     magnitude = abs(output_scale)
-    # Reuse mainline CPU FP64 whole-tensor norm/cosine/finite/atol+rtol check.
+    # Reuse CPU FP64 whole-tensor norm/cosine/finite/atol+rtol check.
     base_report = _correctness(
         actual.detach(),
         expected,
@@ -1810,9 +1938,7 @@ def test_megamoe_fp8_hygon_error_detection():
     bad_cosine = dict(zero_check, cosine=_COSINE_MIN - 1.0e-4)
     with pytest.raises(AssertionError):
         _fp8_hygon_assert_error(bad_cosine, 8, 1.0)
-    # Also verify shared benchmark._correctness with FP8 native tolerances.
-    from benchmark.test_megamoe import _correctness
-
+    # Also verify _correctness with FP8 native tolerances.
     _FP8_NATIVE_ATOL = _fp8_baseline.FP8_NATIVE_ATOL
     _FP8_NATIVE_RTOL = _fp8_baseline.FP8_NATIVE_RTOL
     _FP8_NATIVE_REL_L2_LIMIT = _fp8_baseline.FP8_NATIVE_REL_L2_LIMIT
@@ -2480,10 +2606,9 @@ def test_megamoe_fp8_hygon_gfx938_capability_guard(monkeypatch):
 @pytest.mark.megamoe
 @pytest.mark.megamoe_fp8_hygon
 def test_megamoe_hygon_arch_isolation(monkeypatch):
-    """Verify gfx936 routes to INT8 MegaMoE and rejects FP8 MegaMoE entry calls."""
+    """Verify gfx936/gfx938 arch detection and FP8 MegaMoE entry guard isolation."""
     from types import SimpleNamespace
 
-    import benchmark.test_megamoe as bench_megamoe
     from flaggems_vllm.runtime.backend._hygon import ops as hygon_ops
     from flaggems_vllm.runtime.backend._hygon.mega import megamoe as hygon_mega
     from flaggems_vllm.runtime.backend._hygon.ops import megamoe as hygon_ops_megamoe
@@ -2495,7 +2620,7 @@ def test_megamoe_hygon_arch_isolation(monkeypatch):
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.version, "hip", "6.0")
 
-    # Simulate gfx936: INT8 MegaMoE benchmark selected; FP8 entry raises NotImplementedError.
+    # Simulate gfx936: FP8 entry raises NotImplementedError.
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
@@ -2504,13 +2629,10 @@ def test_megamoe_hygon_arch_isolation(monkeypatch):
         ),
     )
     assert _is_hygon_gfx936() and not _is_hygon_gfx938()
-    assert isinstance(
-        bench_megamoe._active_benchmark(), bench_megamoe.HygonMegaMoEBenchmark
-    )
     with pytest.raises(NotImplementedError, match="gfx938"):
         hygon_mega.megamoe_fp8(None, None, None, None, None)
 
-    # Simulate gfx938: FP8 MegaMoE benchmark selected.
+    # Simulate gfx938: architecture helper classifies as gfx938, not gfx936.
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
@@ -2519,9 +2641,6 @@ def test_megamoe_hygon_arch_isolation(monkeypatch):
         ),
     )
     assert _is_hygon_gfx938() and not _is_hygon_gfx936()
-    assert isinstance(
-        bench_megamoe._active_benchmark(), bench_megamoe.HygonFP8MegaMoEBenchmark
-    )
 
 
 @pytest.mark.megamoe
@@ -2618,6 +2737,29 @@ def test_megamoe_fp8_hygon_raise_if_sync_failed(monkeypatch):
 if __name__ == "__main__":
     if _IS_ACCURACY_WORKER:
         _run_accuracy_worker()
+    elif _IS_INT8_HYGON_ACCURACY_WORKER:
+        cli = argparse.ArgumentParser(description=__doc__)
+        cli.add_argument(
+            "--int8-hygon-accuracy-worker", action="store_true", required=True
+        )
+        cli.add_argument(
+            "--world-size",
+            type=int,
+            choices=_int8_baseline.SUPPORTED_WORLD_SIZES,
+            required=True,
+        )
+        cli.add_argument("--tokens", type=int, required=True)
+        cli.add_argument(
+            "--data-dir", type=Path, default=_int8_baseline.DEFAULT_DATA_DIR
+        )
+        cli.add_argument("--ncta", type=int, choices=range(1, 81), default=80)
+        cli.add_argument("--sync-max-spins", type=int, default=100_000_000)
+        cli.add_argument(
+            "--host-library",
+            type=Path,
+            default=_int8_baseline.DEFAULT_HOST_LIBRARY,
+        )
+        _run_int8_hygon_accuracy_worker(cli.parse_args())
     elif _IS_FP8_HYGON_WORKER:
         cli = argparse.ArgumentParser(description=__doc__)
         cli.add_argument("--ep8-worker", action="store_true", required=True)
