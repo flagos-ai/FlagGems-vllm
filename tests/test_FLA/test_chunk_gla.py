@@ -1118,3 +1118,23 @@ def test_chunk_varlen(H, D, cu_seqlens, dtype):
     _assert_close("dv", ref_dv, tri_dv, 0.005)
     _assert_close("dg", ref_dg, tri_dg, 0.005)
     _assert_close("dh0", ref_dh0, tri_dh0, 0.005)
+
+
+@pytest.mark.chunk_gla
+def test_chunk_fwd_h_configs_small_smem():
+    """Small-LDS GPUs (64 KB) expose 64x64 at num_stages=2 without 3-4 stage OOMs."""
+    from flaggems_vllm.ops.FLA.chunk_h import _chunk_fwd_h_configs
+
+    small = _chunk_fwd_h_configs(False)
+    large = _chunk_fwd_h_configs(True)
+
+    small_64 = [c for c in small if c.kwargs["BK"] == 64 and c.kwargs["BV"] == 64]
+    assert sorted((c.num_warps, c.num_stages) for c in small_64) == [
+        (2, 2),
+        (4, 2),
+        (8, 2),
+    ]
+    assert all(c.num_stages == 2 for c in small_64)
+
+    large_64 = [c for c in large if c.kwargs["BK"] == 64 and c.kwargs["BV"] == 64]
+    assert len(large_64) == 12

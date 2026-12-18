@@ -846,3 +846,38 @@ def test_flash_attn_varlen_func_fa3_paged_capacity(query_length, capacity, kv_le
         ref = torch.einsum("hqk,khd->qhd", probs, unpack(v))
         torch.testing.assert_close(got[rows].float(), ref, atol=2e-2, rtol=1e-2)
         torch.testing.assert_close(lse[:, rows], ref_lse, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.flash_attn_varlen_func
+def test_paged_kv_num_stages_hygon_cap():
+    """Hygon mha_block_* heuristics cap paged_kv_num_stages at 3 (64 KB LDS)."""
+    from flaggems_vllm.ops.flash_api import paged_kv_num_stages
+    from flaggems_vllm.runtime.backend._hygon.heuristics_config_utils import (
+        HEURISTICS_CONFIGS as HYGON_HEURISTICS,
+    )
+
+    for name, block_m, num_ctas, kv_iters in [
+        ("mha_block_16", 16, 16, 64),
+        ("mha_block_32", 32, 16, 64),
+        ("mha_block_64", 64, 32, 32),
+        ("mha_block_128", 128, 64, 64),
+    ]:
+        cfg = HYGON_HEURISTICS[name]
+        base_stages = cfg["num_stages"]({})
+        assert base_stages == 3
+        assert (
+            paged_kv_num_stages(base_stages, block_m, 128, num_ctas, 80, kv_iters) == 5
+        )
+        assert (
+            paged_kv_num_stages(
+                base_stages,
+                block_m,
+                128,
+                num_ctas,
+                80,
+                kv_iters,
+                max_stages=cfg["paged_kv_max_stages"]({}),
+            )
+            == 3
+        )
+    assert HYGON_HEURISTICS["mha_block_128"]["pipeline_merge_loads"]({}) == "off"

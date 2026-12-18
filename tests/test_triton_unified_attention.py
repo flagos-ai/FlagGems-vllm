@@ -285,3 +285,75 @@ def test_triton_unified_attention(config, dtype):
 
     atol = 2e-2 if dtype == torch.bfloat16 else 1e-2
     torch.testing.assert_close(test_out, ref_out_tensor, atol=atol, rtol=1e-2)
+
+
+def test_triton_unified_attention_decode_num_stages_lds_guard(monkeypatch):
+    """64 KB LDS GPUs (e.g. Hygon BW1000) keep 2 decode stages and never bump to 5."""
+    import importlib
+    from types import SimpleNamespace
+
+    mod = importlib.import_module("flaggems_vllm.ops.triton_unified_attention")
+
+    monkeypatch.setattr(
+        mod.torch_device_fn,
+        "get_device_properties",
+        lambda dev: SimpleNamespace(multi_processor_count=80),
+    )
+
+    monkeypatch.setattr(mod, "_device_max_shared_memory", lambda dev: 65536)
+    assert mod._decode_num_stages(2, 64, 4096, "cuda") == 2
+    assert mod._decode_num_stages(3, 2, 8192, "cuda") == 3
+
+    monkeypatch.setattr(mod, "_device_max_shared_memory", lambda dev: 232448)
+    assert mod._decode_num_stages(3, 64, 4096, "cuda") == 5
+    assert mod._decode_num_stages(3, 2, 8192, "cuda") == 5
+    assert mod._decode_num_stages(3, 256, 4096, "cuda") == 3
+
+    captured = {}
+
+    class CaptureKernel:
+        def __getitem__(self, grid):
+            captured["grid"] = grid
+
+            def launch(*args, **kwargs):
+                captured["kwargs"] = kwargs
+
+            return launch
+
+    monkeypatch.setattr(mod, "_device_max_shared_memory", lambda dev: 65536)
+    monkeypatch.setattr(mod, "_paged_attn_fwd", CaptureKernel())
+    monkeypatch.setattr(
+        mod,
+        "pipeline_options",
+        lambda **opts: dict(opts),
+    )
+
+    q = torch.empty((8, 16, 128), dtype=torch.bfloat16)
+    k = torch.empty((64, 16, 2, 128), dtype=torch.bfloat16)
+    v = torch.empty_like(k)
+    out = torch.empty_like(q)
+    cu_q = torch.arange(9, dtype=torch.int32)
+    seq_k = torch.full((8,), 4096, dtype=torch.int32)
+    bt = torch.zeros((8, 256), dtype=torch.int32)
+
+    mod.triton_unified_attention(
+        q,
+        k,
+        v,
+        out,
+        cu_q,
+        1,
+        seq_k,
+        4096,
+        128**-0.5,
+        False,
+        (-1, -1),
+        bt,
+        0.0,
+        None,
+        None,
+        None,
+    )
+    assert captured["kwargs"]["num_stages"] == 2
+    assert captured["kwargs"]["num_warps"] == 4
+    assert captured["kwargs"]["TILE_KV"] == 64

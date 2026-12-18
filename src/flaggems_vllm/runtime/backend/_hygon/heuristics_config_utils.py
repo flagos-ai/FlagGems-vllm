@@ -82,4 +82,36 @@ HEURISTICS_CONFIGS = {
         "LAUNCH_CONFIG": fused_save_compress_norm_launch_config_heur,
         "USE_GROUP_STATE": fused_save_compress_norm_use_group_state_heur,
     },
+    # Hygon BW1000 has 64 KB LDS/CU: capping paged_kv_num_stages at 3 avoids
+    # the 5-stage 67.6 KB LDS OOM on decode/chunked-prefill and the 0.77x
+    # prefill regression while keeping the 3-stage heuristic default.
+    "mha_block_128": {
+        "BLOCK_M": lambda args: 128,
+        "BLOCK_N": lambda args: 32,
+        "num_warps": lambda args: 4,
+        "num_stages": lambda args: 3,
+        "paged_kv_max_stages": lambda args: 3,
+        "pipeline_merge_loads": lambda args: "off",
+    },
+    "mha_block_64": {
+        "BLOCK_M": lambda args: 64,
+        "BLOCK_N": lambda args: 64,
+        "num_warps": lambda args: 4,
+        "num_stages": lambda args: 3,
+        "paged_kv_max_stages": lambda args: 3,
+    },
+    "mha_block_32": {
+        "BLOCK_M": lambda args: 32,
+        "BLOCK_N": lambda args: 64,
+        "num_warps": lambda args: 4,
+        "num_stages": lambda args: 3,
+        "paged_kv_max_stages": lambda args: 3,
+    },
+    "mha_block_16": {
+        "BLOCK_M": lambda args: 16,
+        "BLOCK_N": lambda args: 64,
+        "num_warps": lambda args: 4,
+        "num_stages": lambda args: 3,
+        "paged_kv_max_stages": lambda args: 3,
+    },
 }

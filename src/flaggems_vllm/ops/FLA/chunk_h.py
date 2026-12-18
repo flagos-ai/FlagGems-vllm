@@ -16,6 +16,27 @@ from flaggems_vllm.utils.triton_version_utils import pipeline_options
 BKV_LIST = [32, 64] if check_shared_mem() else [16, 32]
 
 
+def _chunk_fwd_h_configs(has_large_smem: bool):
+    bkv_list = [32, 64] if has_large_smem else [16, 32]
+    configs = [
+        triton.Config({"BK": BK, "BV": BV}, num_warps=num_warps, num_stages=num_stages)
+        for BK in bkv_list
+        for BV in bkv_list
+        for num_warps in [1, 2, 4, 8]
+        for num_stages in [2, 3, 4]
+    ]
+    if not has_large_smem:
+        # 64 KB LDS GPUs (e.g. Hygon BW1000) cannot fit 64x64 with 3-4 stages
+        # (73.7 KB / 106.5 KB), but 64x64 at num_stages=2 fits in 40.9 KB,
+        # avoids the 32x32 VGPR occupancy cliff under pipeline_merge_loads="any",
+        # and delivers the full duplicate-load merge speedup.
+        configs.extend(
+            triton.Config({"BK": 64, "BV": 64}, num_warps=num_warps, num_stages=2)
+            for num_warps in [2, 4, 8]
+        )
+    return configs
+
+
 @triton.jit
 def exp2(x):
     return tl.math.exp2(x.to(tl.float32))
@@ -29,13 +50,7 @@ def exp2(x):
     }
 )
 @triton.autotune(
-    configs=[
-        triton.Config({"BK": BK, "BV": BV}, num_warps=num_warps, num_stages=num_stages)
-        for BK in BKV_LIST
-        for BV in BKV_LIST
-        for num_warps in [1, 2, 4, 8]
-        for num_stages in [2, 3, 4]
-    ],
+    configs=_chunk_fwd_h_configs(check_shared_mem()),
     key=["BT", "USE_G", "USE_GK", "USE_GV", "STATE_V_FIRST"],
 )
 @triton.jit(do_not_specialize=["T"])

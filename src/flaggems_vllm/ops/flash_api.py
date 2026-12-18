@@ -40,7 +40,9 @@ def CHECK_DEVICE(x):
     assert x.device.type == flaggems_vllm.device
 
 
-def paged_kv_num_stages(num_stages, block_m, block_k, num_ctas, num_sms, kv_iters):
+def paged_kv_num_stages(
+    num_stages, block_m, block_k, num_ctas, num_sms, kv_iters, max_stages=None
+):
     """Prefetch depth of the paged K/V loop of flash_varlen_fwd_kernel.
 
     Few resident CTAs per SM leave the loop latency-bound, so a deeper prefetch
@@ -55,16 +57,22 @@ def paged_kv_num_stages(num_stages, block_m, block_k, num_ctas, num_sms, kv_iter
     tiles (``kv_iters``, of the longest sequence) five stages are 3-16% behind
     two, and with a head_dim above 128 they leave one CTA per SM, so past
     ``load`` 2 the launch takes another wave (0.6-0.8x).
+
+    When ``max_stages`` is provided by a backend heuristic config (e.g. 3 on
+    64 KB LDS backends such as Hygon BW1000), the returned stage count is
+    capped accordingly.
     """
     load = num_ctas * max(block_k, 64) / 128 / max(num_sms, 1)
     if block_m <= 32:
         deep = kv_iters >= 16 and load <= (2.0 if block_k > 128 else 2.5)
-        return 5 if deep else 2
-    if block_k > 128:
-        return num_stages
-    if block_m == 64 or load <= 2.5:
-        return 5
-    return num_stages
+        stages = 5 if deep else 2
+    elif block_k > 128:
+        stages = num_stages
+    elif block_m == 64 or load <= 2.5:
+        stages = 5
+    else:
+        stages = num_stages
+    return min(stages, max_stages) if max_stages is not None else stages
 
 
 def heuristic_pipeline_options(cfg, args):
@@ -719,6 +727,11 @@ def mha_varlan_fwd(
                 "num_stages": 1 if not is_paged else cfg["num_stages"](args),
             }
             if is_paged and pipeline_options(pipeline_merge_loads="all"):
+                max_stages = (
+                    cfg["paged_kv_max_stages"](args)
+                    if "paged_kv_max_stages" in cfg
+                    else None
+                )
                 cfg_params["num_stages"] = paged_kv_num_stages(
                     cfg_params["num_stages"],
                     cfg_params["BLOCK_M"],
@@ -728,6 +741,7 @@ def mha_varlan_fwd(
                     * num_heads,
                     num_sms,
                     triton.cdiv(max_seqlen_k, cfg_params["BLOCK_N"]),
+                    max_stages=max_stages,
                 )
             cfg_params.update(heuristic_pipeline_options(cfg, args))
 
@@ -1106,6 +1120,11 @@ def mha_varlan_fwd_opt(
             "num_stages": 1 if not is_paged else cfg["num_stages"](args),
         }
         if is_paged and pipeline_options(pipeline_merge_loads="all"):
+            max_stages = (
+                cfg["paged_kv_max_stages"](args)
+                if "paged_kv_max_stages" in cfg
+                else None
+            )
             cfg_params["num_stages"] = paged_kv_num_stages(
                 cfg_params["num_stages"],
                 cfg_params["BLOCK_M"],
@@ -1115,6 +1134,7 @@ def mha_varlan_fwd_opt(
                 * num_heads,
                 num_sms,
                 triton.cdiv(max_seqlen_k, cfg_params["BLOCK_N"]),
+                max_stages=max_stages,
             )
 
         # D192 also pads to 256. A 64-row tile exceeds the 910B unified buffer.

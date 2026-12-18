@@ -25,12 +25,36 @@ Key optimizations over vLLM baseline:
 6. Early causal exit to skip fully-masked KV tiles
 """
 
+import functools
+
 import torch  # noqa: F401
 import triton
 import triton.language as tl
 
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils.triton_version_utils import pipeline_options
+
+
+@functools.lru_cache(maxsize=None)
+def _max_shared_memory_bytes(device_index: int):
+    try:
+        from triton.runtime.driver import driver
+
+        return int(
+            driver.active.utils.get_device_properties(device_index)["max_shared_mem"]
+        )
+    except (RuntimeError, KeyError, AttributeError):
+        return None
+
+
+def _device_max_shared_memory(device):
+    index = torch.device(device).index
+    if index is None:
+        index = torch_device_fn.current_device()
+    return _max_shared_memory_bytes(index)
+
+
+_HYGON_LDS_LIMIT_BYTES = 65536
 
 
 @triton.jit
@@ -233,8 +257,13 @@ def _decode_num_stages(num_stages, num_ctas, max_seqlen_k, device):
     With few CTAs per SM the loop is latency-bound and 5 stages win once the
     duplicate page-id loads are merged; from about 2 CTAs per SM on, the deeper
     prefetch costs occupancy and the fixed configuration is kept. Thresholds
-    measured on H20 (decode, 1-128 requests).
+    measured on H20 (decode, 1-128 requests). On 64 KB shared-memory GPUs
+    (e.g. Hygon BW1000), bumping to 5 stages overflows LDS (67.6 KB), so the
+    caller's safe depth is kept.
     """
+    max_smem = _device_max_shared_memory(device)
+    if max_smem is not None and max_smem <= _HYGON_LDS_LIMIT_BYTES:
+        return num_stages
     num_sms = torch_device_fn.get_device_properties(device).multi_processor_count
     if num_ctas > 1.7 * num_sms:
         return num_stages
@@ -284,7 +313,13 @@ def triton_unified_attention(
         if HEAD_SIZE_PADDED <= 128:
             TILE_KV = 64
             num_warps = 4
-            num_stages = 3
+            # On 64 KB LDS GPUs (Hygon BW1000, 256 VGPRs/thread), 3 stages
+            # spills VGPRs to scratch whereas 2 stages stays spill-free and
+            # runs 7-12% faster.
+            max_smem = _device_max_shared_memory(q.device)
+            num_stages = (
+                2 if max_smem is not None and max_smem <= _HYGON_LDS_LIMIT_BYTES else 3
+            )
             if pipeline_options(pipeline_merge_loads="all"):
                 num_stages = _decode_num_stages(
                     num_stages, num_kv_heads * num_seqs, max_seqlen_k, q.device
