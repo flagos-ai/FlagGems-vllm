@@ -1377,6 +1377,17 @@ ops:
   - Distributed
   stages:
   - alpha: '5.4'
+- id: fused_minimax_m3_qknorm_rope_kv_insert
+  description: Fuse MiniMax M3 QK RMSNorm, NeoX RoPE and paged KV and index cache insertion.
+  for:
+  - _C.fused_minimax_m3_qknorm_rope_kv_insert
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '0.4.0'
 - id: fused_mla_kv_concat
   description: |
     Fused MLA KV concat: rotate the q/k pe parts (NeoX or interleaved) and
@@ -1668,11 +1679,15 @@ ops:
     markers in a single kernel.
     Targeted at vllm-ascend versions earlier than 0.30.0. When it is later
     than 0.30.0, the upstream has implemented its own Triton kernel.
+    Also served on Hygon by flaggems_vllm.gather_conv_state, as plain Triton
+    (v0, default) or through TLE shared memory (v1), selected by
+    GET_FLAGGEMS_VERSION.
   for:
     - torch chain (index_select -> contiguous -> arange -> masked_fill)
   labels:
     - fused
     - FLA
+    - TLE
   kind:
     - Attention
   stages:
@@ -1903,6 +1918,17 @@ ops:
     - Sampling
   stages:
     - alpha: '5.4'
+- id: hc_collapse
+  description: BF16 hyperconnection streams reduced with FP32 pre-mix weights.
+  for:
+  - vllm.model_executor.kernels.mhc.triton.hc_collapse_triton
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '0.4.0'
 - id: hc_combine
   description: Pure hyperconnection combine with optional FP32 sigmoid injection gating.
   for:
@@ -2123,7 +2149,11 @@ ops:
 
     in-chunk cumulative sums with one program per (chunk, head) tile
 
-    instead of one serial block per sequence.
+    instead of one serial block per sequence. Also served on Hygon by
+
+    flaggems_vllm.kda_gate_cumsum_triton, as plain Triton (v0) or through
+
+    TLE explicit layout encoding (v1), selected by GET_FLAGGEMS_VERSION.
 
     '
   for:
@@ -2131,6 +2161,7 @@ ops:
   labels:
   - fused
   - FLA
+  - TLE
   kind:
   - Attention
   stages:
@@ -2509,6 +2540,16 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: minimax_qknorm_rope_cache
+  description: MiniMax M3 Gemma RMSNorm, NeoX RoPE and separate paged cache insertion.
+  for:
+  - _C.fused_minimax_m3_qknorm_rope_kv_insert
+  labels:
+  - fused
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '0.4.0'
 - id: moe_align_block_size
   description: Aligns token distribution across experts to the requested block size.
   for:
@@ -3234,11 +3275,15 @@ ops:
     pass, skipping PAD entries inside the kernel.
     Targeted at vllm-ascend versions earlier than 0.30.0. When it is later
     than 0.30.0, the upstream has implemented its own Triton kernel.
+    Also served on Hygon by flaggems_vllm.scatter_conv_state, as plain Triton
+    (v0, default) or through TLE shared memory (v1), selected by
+    GET_FLAGGEMS_VERSION.
   for:
     - torch chain (arange/masked_fill -> where/zeros_like/sum -> index_copy_)
   labels:
     - fused
     - FLA
+    - TLE
   kind:
     - Attention
   stages:
@@ -3703,8 +3748,19 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: v2_apply_grammar_bitmask
+  description: Apply packed vLLM V2 structured-output masks to logits in place.
+  for:
+  - vllm.v1.worker.gpu.structured_outputs._apply_grammar_bitmask_kernel
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: v2_apply_penalties
-  description: Apply vLLM V2 repetition, frequency and presence penalties to Ascend logits in place.
+  description: Apply vLLM V2 sampling penalties to logits in place.
   for:
   - vllm.v1.worker.gpu.sample.penalties.apply_penalties
   labels:
@@ -3731,6 +3787,16 @@ ops:
   - vllm.v1.worker.gpu.sample.gumbel.murmur3_hash32
   - vllm.v1.worker.gpu.sample.gumbel.murmur3_uniform32
   - vllm.v1.worker.gpu.sample.gumbel.murmur3_uniform64
+  labels:
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
+- id: v2_penalty_bincount
+  description: Rebuild packed prompt bits and output counts for vLLM V2.
+  for:
+  - vllm.v1.worker.gpu.sample.penalties.bincount
   labels:
   - vLLM
   kind:
