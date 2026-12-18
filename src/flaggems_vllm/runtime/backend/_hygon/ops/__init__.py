@@ -120,6 +120,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._hygon.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._hygon.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._hygon.ops.matmul_persistent import matmul_persistent
+from flaggems_vllm.runtime.backend._hygon.ops.megagate import megagate
 from flaggems_vllm.runtime.backend._hygon.ops.megamoe import (
     megamoe_int8,
     prepare_megamoe_int8,
@@ -222,6 +223,7 @@ __all__ = [
     "mamba_mixer",
     "marlin_gemm",
     "matmul_persistent",
+    "megagate",
     "megamoe_int8",
     "mhc_pre_broadcast",
     "moe_permute",

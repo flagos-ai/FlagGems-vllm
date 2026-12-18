@@ -2382,6 +2382,20 @@ ops:
     - NeuralNetwork
   stages:
     - alpha: '5.4'
+- id: megagate
+  description: >-
+    Fused BF16 gate projection, expert selection and weight normalization
+    for DeepSeek and Qwen MoE routers on Hygon gfx936.
+  for:
+  - megagate
+  labels:
+  - fused
+  - vLLM
+  - MoE
+  kind:
+  - MoE
+  stages:
+  - alpha: '5.5'
 - id: megamhc
   description: |
     Single-kernel Hopper TLE implementation of the fused mHC post,
