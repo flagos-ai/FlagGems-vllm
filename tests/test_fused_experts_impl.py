@@ -164,10 +164,26 @@ FUSED_MOE_QUANT_CONFIGS = [
 
 if RUN_LARGE_MOE_TESTS:
     FUSED_MOE_QUANT_CONFIGS += [
-        # Mixtral-like shapes
+        # benchmark/test_fused_moe_fp8.py Mixtral-like shapes
         (1, 8, 4096, 14336, 2),
+        (4, 8, 4096, 14336, 2),
         (16, 8, 4096, 14336, 2),
         (64, 8, 4096, 14336, 2),
+        (128, 8, 4096, 14336, 2),
+        (256, 8, 4096, 14336, 2),
+        (512, 8, 4096, 14336, 2),
+        # benchmark/test_fused_moe_fp8*.py Qwen3.6-35B-A3B production shapes
+        (1, 256, 2048, 128, 8),
+        (16, 256, 2048, 128, 8),
+        (64, 256, 2048, 128, 8),
+        (512, 256, 2048, 128, 8),
+        (1035, 256, 2048, 128, 8),
+        # MTT S5000 deployed target shape (O/P guard shape; not in benchmark list)
+        (1036, 256, 2048, 128, 8),
+        # DeepSeek-V3/285B benchmark shapes are intentionally omitted here: the
+        # pure-PyTorch reference needs >80 GiB once fp32 weights, both transposed
+        # copies and outputs are live. Their performance coverage stays in
+        # benchmark/test_fused_moe_fp8*.py.
     ]
 
 FUSED_MOE_FP8_BLOCKWISE_CONFIGS = list(FUSED_MOE_QUANT_CONFIGS)
