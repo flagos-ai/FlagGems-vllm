@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 def _checked_fma(x, a, c):
     # The prefill helper expects its caller to check the operand range.
     outside = _outside(x) | _outside(a) | _outside(c)
-    if tl.max(outside, 0) != 0:
+    if tl.max(outside.to(tl.float32), 0) != 0:
         result = _ascend_fma(x, a, c)
     else:
         result = _bounded_fma(x, a, c)
@@ -59,19 +59,12 @@ def _rotate_heads(values, pos, table, TILE: tl.constexpr, CACHE: tl.constexpr):
     # prefill. In particular the two odd lanes fuse different products.
     mask: tl.constexpr = 0xFF if values.dtype == tl.bfloat16 else 0x7FF
     low = (cs.to(tl.int32, bitcast=True) | sn.to(tl.int32, bitcast=True)) & mask
-    phase_bad = (low != 0) | _outside(cs) | _outside(sn)
-    if tl.max(phase_bad.to(tl.int32), 0) != 0:
-        compensate = tl.full((), 1, tl.int32)
-    else:
-        # Inspect both lanes before widening. All finite FP16 magnitudes
-        # fit the interval. For BF16 the two endpoints are 0x2f80 and 0x4f80.
-        raw = tl.reshape(values, (TILE * 64,)).to(tl.int16, bitcast=True) & 0x7FFF
-        if values.dtype == tl.bfloat16:
-            data_bad = ((raw > 0) & (raw < 0x2F80)) | (raw >= 0x4F80)
-        else:
-            data_bad = raw >= 0x7C00
-        compensate = tl.max(data_bad.to(tl.int32), 0)
-    if compensate != 0:
+    # Combine the phase and operand checks in a single vector reduction.
+    # _outside returns 0..7, so every mask fits exactly in FP32 (at most 11 bits).
+    phase_bad = low | _outside(cs) | _outside(sn)
+    data_bad = tl.reshape(_outside(x) | _outside(y), (TILE, 32))
+    flags = tl.reshape(data_bad | phase_bad[None, :], (TILE * 32,))
+    if tl.max(flags.to(tl.float32), 0) != 0:
         first = _checked_fma(x, cos, neg)
         if CACHE:
             second = _checked_fma(y, cos, x * sin)
@@ -310,7 +303,7 @@ struct Layout {
         std::copy_n(t.strides().data(), rank, strides);
     }
 
-    bool matches(const at::Tensor& t, int n) const {
+    inline __attribute__((always_inline)) bool matches(const at::Tensor& t, int n) const {
         if (t.unsafeGetTensorImpl()->has_symbolic_sizes_strides() ||
             t.dim() != n || t.scalar_type() != dtype || t.layout() != c10::kStrided) return false;
         auto* a = t.sizes().data();
@@ -344,7 +337,7 @@ struct Plan {
             auto* obj = args[i + (i >= 7)];
             if (reinterpret_cast<PyObject*>(Py_TYPE(obj)) != THPVariableClass) return false;
             const auto& t = THPVariable_Unpack(obj);
-            if (t.device() != target || !inputs[i].matches(t, rank[i])) return false;
+            if (C10_UNLIKELY(t.device() != target || !inputs[i].matches(t, rank[i]))) return false;
             p.ptr[i] = t.const_data_ptr();
         }
         if constexpr (N == 7) {
@@ -359,9 +352,6 @@ struct Plan {
         // Copy the packet into the queue, never the plan or its Python objects.
         at_npu::native::OpCommand::RunOpApiV3(
             name, [p, func = function, stream]() mutable -> int {
-                uint32_t size = 0;
-                auto status = rtGetC2cCtrlAddr(&p.control, &size);
-                if (status != RT_ERROR_NONE) return status;
                 return rtKernelLaunch(func, p.gx * p.gy, &p, sizeof(p), nullptr, stream);
             }, false, &queue);
         return true;
@@ -390,13 +380,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "run", reinterpret_cast<PyCFunction>(execute), METH_FASTCALL, nullptr
     };
     m.def("bind", [](py::object owner, uintptr_t stub, std::array<uint32_t, 2> grid, int device,
-                     py::tuple scalars, py::tuple tensors) {
+                     py::tuple scalars, py::tuple tensors) -> py::object {
         TORCH_CHECK(stub && grid[0] && grid[1] && (tensors.size() == 7 || tensors.size() == 9));
         auto* plan = new Plan{};
         py::capsule keep(plan, "fg.kimi_decode", [](void* p) { delete static_cast<Plan*>(p); });
         plan->function = reinterpret_cast<const void*>(stub);
         plan->target = c10::Device(c10::DeviceType::PrivateUse1, device);
         plan->count = tensors.size();
+        // FFTS control belongs to the device. Only reuse it on a matching
+        // current device, with the stream and tensor pointers resolved anew.
+        uint32_t size = 0;
+        if (c10_npu::getCurrentNPUStream().device_index() != device ||
+            rtGetC2cCtrlAddr(&plan->base.control, &size) != RT_ERROR_NONE ||
+            !size || !plan->base.control) return py::none();
         plan->base.gx = grid[0];
         plan->base.gy = grid[1];
         TORCH_CHECK(scalars.size() == 13);
@@ -434,7 +430,13 @@ def _get_binder():
         return load_inline(
             name="_fg_ascend_kimi_ds_mla_decode",
             cpp_sources=_HOST_SOURCE,
-            extra_cflags=["-O3", "-fvisibility=hidden"],
+            extra_cflags=[
+                "-O3",
+                "-fvisibility=hidden",
+                "-fvisibility-inlines-hidden",
+                "-fno-semantic-interposition",
+                "-fno-plt",
+            ],
             extra_include_paths=[
                 str(cann / "include"),
                 str(cann / "pkg_inc"),
@@ -457,18 +459,20 @@ def _get_binder():
 
 def _dispatch(tensors, pointers, metadata):
     global _last_plan
-    heads = metadata[9]
+    heads, _, rope = metadata[9:]
     batch = tensors[0].shape[0]
     device = tensors[0].device.index
-    # One 32-head tile covers a short row as well as a partial final tile.
-    # The grid and the within-tile offsets must fit the NPU launch ABI.
-    tile = 32
+    # A short RoPE row can use a single smaller tile, reducing the
+    # number of masked lanes in the rotation and its range checks.
+    max_tile = 32
+    tile = 8 if rope and heads <= 8 else max_tile
     groups = (heads + tile - 1) // tile
     # On small grids, independent cache programs use otherwise idle cores.
     separate = groups <= 1 or batch * groups < 128
     width = groups + int(separate)
     total = batch * width
-    if total > 65535 or max(metadata[1], metadata[3]) * tile >= 2**31:
+    # Keep the same launch and stride limits for both tile widths.
+    if total > 65535 or max(metadata[1], metadata[3]) * max_tile >= 2**31:
         return _launch_decode(tensors, pointers, metadata)
     scalars = (*metadata, tile)
     # _bounded_fma requires separate RN32 operations.
@@ -501,7 +505,8 @@ def fused_kimi_k3_mla_decode_q_concat_ds_mla_insert(
     Nonnegative slots must be unique and in range. Positions index the
     provided RoPE table. The two outputs must not overlap any other tensor.
     """
-    logger.debug("GEMS_ASCEND FUSED_KIMI_K3_MLA_DECODE_Q_CONCAT_DS_MLA_INSERT")
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug("GEMS_ASCEND FUSED_KIMI_K3_MLA_DECODE_Q_CONCAT_DS_MLA_INSERT")
     # The immutable plan owns its binary. Keep a strong local reference
     # even if a concurrent call replaces the cached layout.
     plan = _last_plan
