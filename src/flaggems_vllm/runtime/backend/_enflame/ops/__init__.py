@@ -31,6 +31,26 @@ import torch
 
 from flaggems_vllm.runtime import device as _runtime_device
 
+
+# GCU Triton externs live in triton.language.extra.gcu.libdevice; CUDA
+# libdevice symbols used by vLLM Triton references must resolve to them.
+def _patch_triton_cuda_libdevice():
+    try:
+        from triton.language.extra import cuda as _cuda_extra
+        from triton.language.extra.gcu import libdevice as _gcu_libdevice
+    except Exception:
+        return
+    _cuda_libdevice = getattr(_cuda_extra, "libdevice", None)
+    if _cuda_libdevice is None:
+        return
+    for _name in ("round",):
+        _fn = getattr(_gcu_libdevice, _name, None)
+        if _fn is not None and hasattr(_cuda_libdevice, _name):
+            setattr(_cuda_libdevice, _name, _fn)
+
+
+_patch_triton_cuda_libdevice()
+
 # isort: off
 from flaggems_vllm.runtime.backend._enflame.ops.act_quant import (  # noqa: E402
     act_quant_triton,
@@ -409,6 +429,9 @@ from flaggems_vllm.runtime.backend._enflame.ops.FLA import (  # noqa: E402
 from flaggems_vllm.runtime.backend._enflame.ops.per_token_group_quant_fp8 import (  # noqa: E402
     SUPPORTED_FP8_DTYPE,
     per_token_group_quant_fp8,
+)
+from flaggems_vllm.runtime.backend._enflame.ops.per_token_quant_int8 import (  # noqa: E402
+    per_token_quant_int8,
 )
 from flaggems_vllm.runtime.backend._enflame.ops.permute_copy import (  # noqa: E402
     permute_copy,
@@ -865,6 +888,7 @@ __all__ = [
     "parallel_nsa",
     "parallel_nsa_compression",
     "per_token_group_quant_fp8",
+    "per_token_quant_int8",
     "permute_copy",
     "persistent_topk",
     "ple_conv",
