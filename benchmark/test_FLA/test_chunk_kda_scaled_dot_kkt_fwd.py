@@ -7,8 +7,6 @@ import functools
 import importlib.util
 import inspect
 import math
-import sys
-from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -54,58 +52,30 @@ def _adapt_native_op(op):
     return wrapper
 
 
-# Only these measured bindings use the bounded native search. Custom and
-# comprehensive-only shapes retain the provider's original configuration list.
-_NATIVE_PROFILE_SHAPES = {
-    (1, 65, 4, 128, 64),
-    (1, 513, 4, 128, 64, 17, 0, 64, 432),
-}
+_QUALIFY_NATIVE = ("ascend", "hygon", "metax", "mthreads", "thead")
 
 
 def _native_slot(*args, **kwargs):
     raise RuntimeError("native slot must be resolved by get_latency")
 
 
-@contextmanager
-def _native_tuning_scope(native, enabled=False):
-    """Limit Ascend cold search to measured provider configurations locally."""
-    if not enabled or native is None or gems.vendor_name != "ascend":
-        yield
-        return
-    from triton.runtime.autotuner import Autotuner
-
-    module = sys.modules.get(native.__module__)
-    profiles = {
-        "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter": "kda_kkt_native_inter",
-        "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra": "kda_kkt_native_intra",
+def _check_call(op, args, kwargs, expected):
+    # Isolate the probe so a rejected provider cannot corrupt the timed inputs.
+    probe = tuple(x.clone() for x in args)
+    options = {
+        key: value.clone() if isinstance(value, torch.Tensor) else value
+        for key, value in kwargs.items()
     }
-    with pytest.MonkeyPatch.context() as patch:
-        for name, profile in profiles.items():
-            tuner = getattr(module, name, None)
-            while not isinstance(tuner, Autotuner) and hasattr(tuner, "fn"):
-                tuner = tuner.fn
-            if not isinstance(tuner, Autotuner):
-                continue
-            allowed = {
-                (repr(sorted(c.kwargs.items())), c.num_warps, c.num_stages)
-                for c in gems.runtime.get_tuned_config(profile)
-            }
-            selected = [
-                c
-                for c in tuner.configs
-                if (repr(sorted(c.kwargs.items())), c.num_warps, c.num_stages)
-                in allowed
-            ]
-            # An unrecognized provider retains its original search unchanged.
-            if not selected:
-                continue
-            patch.setattr(tuner, "configs", selected)
-            for attr in ("cache", "configs_timings", "seen_tuned_metas"):
-                if hasattr(tuner, attr):
-                    patch.setattr(tuner, attr, {})
-            for attr in ("best_config", "bench_time"):
-                patch.setattr(tuner, attr, getattr(tuner, attr, None), raising=False)
-        yield
+    actual = op(*probe, **options)
+    torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-5)
+    left, right = actual
+    if left.untyped_storage().data_ptr() == right.untyped_storage().data_ptr():
+        raise AssertionError("KKT outputs must be independent")
+    torch.testing.assert_close(probe, args, rtol=0, atol=0)
+    for key, value in kwargs.items():
+        if isinstance(value, torch.Tensor):
+            torch.testing.assert_close(options[key], value, rtol=0, atol=0)
+    return actual
 
 
 class ChunkKDAScaledDotKKTFwdBenchmark(Benchmark):
@@ -140,7 +110,7 @@ class ChunkKDAScaledDotKKTFwdBenchmark(Benchmark):
         self.native_reason = (
             "native timing disabled by --metrics" if gems_only else None
         )
-        if not gems_only:
+        if not gems_only and not Config.query:
             try:
                 self.native_op = workload.native(gems.vendor_name)
                 self.native_reason = workload.NATIVE_UNAVAILABLE_REASON
@@ -159,7 +129,15 @@ class ChunkKDAScaledDotKKTFwdBenchmark(Benchmark):
         for b, t, h, k, bt, *lengths in self.shapes:
             binding = dict(B=b, T=t, H=h, K=k, BT=bt, lengths=lengths or None)
             args, kwargs = workload.build_inputs(binding, dtype, self.device)
-            if gems.vendor_name == "nvidia":
+            if gems.vendor_name in _QUALIFY_NATIVE:
+                self.row_reference = tuple(
+                    x.float().to(args[0].device)
+                    for x in reference(*args, kwargs["scale"], bt, lengths or None)
+                )
+                self.row_gems = _check_call(
+                    self.gems_op, args, kwargs, self.row_reference
+                )
+            elif gems.vendor_name == "nvidia":
                 # Qualify both implementations against the same CPU FP64 oracle.
                 # Candidate failures must propagate even when both baselines miss.
                 self.row_reference = tuple(
@@ -171,14 +149,6 @@ class ChunkKDAScaledDotKKTFwdBenchmark(Benchmark):
                     actual, self.row_reference, rtol=2e-5, atol=2e-5
                 )
             self.row_native_reason = self.native_reason
-            self.row_native_tuning = (
-                b,
-                t,
-                h,
-                k,
-                bt,
-                *lengths,
-            ) in _NATIVE_PROFILE_SHAPES and dtype in workload.DTYPES
             yield (*args, kwargs)
             if self.row_native_reason:
                 misses.append(
@@ -207,17 +177,20 @@ class ChunkKDAScaledDotKKTFwdBenchmark(Benchmark):
 
         expected = (
             self.row_reference
-            if gems.vendor_name == "nvidia"
+            if gems.vendor_name == "nvidia" or gems.vendor_name in _QUALIFY_NATIVE
             else self.gems_op(*args, **kwargs)
         )
         try:
-            with _native_tuning_scope(self.native_op, self.row_native_tuning):
+            if gems.vendor_name in _QUALIFY_NATIVE:
+                actual = _check_call(self.native_op, args, kwargs, expected)
+                torch.testing.assert_close(actual, self.row_gems, rtol=2e-5, atol=2e-5)
+            else:
                 actual = self.native_op(*args, **kwargs)
                 for got, want in zip(actual, expected, strict=True):
                     torch.testing.assert_close(got, want, rtol=2e-5, atol=2e-5)
-                latency = super().get_latency(self.native_op, *args, **kwargs)
-                if not math.isfinite(latency) or latency <= 0:
-                    raise ValueError(f"invalid native latency: {latency}")
+            latency = super().get_latency(self.native_op, *args, **kwargs)
+            if not math.isfinite(latency) or latency <= 0:
+                raise ValueError(f"invalid native latency: {latency}")
         except Exception as error:
             self.row_native_reason = f"native validation or timing: {error!r}"
             return None
@@ -240,7 +213,7 @@ def test_chunk_kda_scaled_dot_kkt_fwd_perf():
             torch_op = None
         if torch_op is not None:
             torch_op = _adapt_native_op(torch_op)
-    elif gems.vendor_name in ("thead", "nvidia"):
+    elif gems.vendor_name == "nvidia" or gems.vendor_name in _QUALIFY_NATIVE:
         # get_latency qualifies native per row and keeps Gems timing on a miss.
         torch_op = _native_slot
     else:

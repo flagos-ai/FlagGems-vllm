@@ -164,6 +164,29 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_gather_draft_sampled.py",
         "tests/test_rejection_sampler.py",
     ],
+    "src/flaggems_vllm/ops/flash_mla_sparse_fwd_w8a8_model1.py": [
+        "tests/test_flash_mla_sparse_fwd_w8a8.py",
+    ],
+    "src/flaggems_vllm/ops/flash_mla_sparse_fwd_w8a8_model1_pair.py": [
+        "tests/test_flash_mla_sparse_fwd_w8a8.py",
+    ],
+    "src/flaggems_vllm/ops/flash_mla_sparse_fwd_w8a8_v32.py": [
+        "tests/test_flash_mla_sparse_fwd_w8a8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/_flash_mla_dense_tle_kernels.py": [
+        "tests/test_flash_mla_with_kvcache_w8a8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/_flash_mla_int8_common.py": [
+        "tests/test_flash_mla_sparse_fwd_w8a8.py",
+        "tests/test_flash_mla_with_kvcache_w8a8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/flash_mla_int8_tle_kernels.py": [
+        "tests/test_flash_mla_sparse_fwd_w8a8.py",
+        "tests/test_flash_mla_with_kvcache_w8a8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/_flash_mla_sparse_tle_kernels.py": [
+        "tests/test_flash_mla_sparse_fwd_w8a8.py",
+    ],
     "conftest.py": ["tests/test_fused_matmul_reduce_scatter.py"],
     "src/flaggems_vllm/testing/fused_matmul_reduce_scatter.py": [
         "tests/test_fused_matmul_reduce_scatter.py"
@@ -214,6 +237,9 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_flash_mla_with_kvcache.py",
     ],
     "src/flaggems_vllm/ops/flash_mla_with_kvcache_v32.py": [
+        "tests/test_flash_mla_with_kvcache.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/flash_mla_with_kvcache_model1.py": [
         "tests/test_flash_mla_with_kvcache.py",
     ],
     "src/flaggems_vllm/runtime/backend/_metax/ops/_flash_mla_fp8_common.py": [
@@ -359,6 +385,12 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_metax/ops/w8a8_block_int8_bmm.py": [
         "tests/test_int8_einsum.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/flash_mla_dense_int8_kernels.py": [
+        "tests/test_flash_mla_with_kvcache_w8a8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/flash_mla_sparse_fwd_w8a8_int8.py": [
+        "tests/test_flash_mla_sparse_fwd_w8a8.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_hygon/ops/attention.py": [
         "tests/test_flash_attn_varlen_func_w8a8_int8.py",
     ],
@@ -470,6 +502,29 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_gather_draft_sampled.py",
         "benchmark/test_rejection_sampler.py",
     ],
+    "src/flaggems_vllm/ops/flash_mla_sparse_fwd_w8a8_model1.py": [
+        "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
+    ],
+    "src/flaggems_vllm/ops/flash_mla_sparse_fwd_w8a8_model1_pair.py": [
+        "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
+    ],
+    "src/flaggems_vllm/ops/flash_mla_sparse_fwd_w8a8_v32.py": [
+        "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/_flash_mla_dense_tle_kernels.py": [
+        "benchmark/test_flash_mla_with_kvcache_w8a8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/_flash_mla_int8_common.py": [
+        "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
+        "benchmark/test_flash_mla_with_kvcache_w8a8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/flash_mla_int8_tle_kernels.py": [
+        "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
+        "benchmark/test_flash_mla_with_kvcache_w8a8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/_flash_mla_sparse_tle_kernels.py": [
+        "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
+    ],
     "conftest.py": ["benchmark/test_fused_matmul_reduce_scatter.py"],
     "src/flaggems_vllm/testing/fused_matmul_reduce_scatter.py": [
         "benchmark/test_fused_matmul_reduce_scatter.py"
@@ -503,6 +558,9 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_flash_mla_with_kvcache.py",
     ],
     "src/flaggems_vllm/ops/flash_mla_with_kvcache_v32.py": [
+        "benchmark/test_flash_mla_with_kvcache.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/flash_mla_with_kvcache_model1.py": [
         "benchmark/test_flash_mla_with_kvcache.py",
     ],
     "src/flaggems_vllm/runtime/backend/_metax/ops/_flash_mla_fp8_common.py": [
@@ -607,6 +665,12 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/ops/attention.py": [
         "benchmark/test_flash_attn_varlen_func.py",
         "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/flash_mla_dense_int8_kernels.py": [
+        "benchmark/test_flash_mla_with_kvcache_w8a8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/flash_mla_sparse_fwd_w8a8_int8.py": [
+        "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
     ],
     "src/flaggems_vllm/runtime/backend/_hygon/ops/attention.py": [
         "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
@@ -781,6 +845,11 @@ def tests_for_source(path: str, tests: set[str]) -> list[str]:
     if path in EXPLICIT_SOURCE_TO_TESTS:
         return [test for test in EXPLICIT_SOURCE_TO_TESTS[path] if test in tests]
 
+    if path.startswith(
+        "src/flaggems_vllm/runtime/backend/_nvidia/hopper/mega/megagate/"
+    ):
+        return ["tests/test_megagate.py"] if "tests/test_megagate.py" in tests else []
+
     if path.startswith("src/flaggems_vllm/ops/mhc/"):
         return ["tests/test_mhc_ops.py"] if "tests/test_mhc_ops.py" in tests else []
 
@@ -808,6 +877,15 @@ def benchmarks_for_source(path: str, benchmarks: set[str]) -> list[str]:
             for benchmark in EXPLICIT_SOURCE_TO_BENCHMARKS[path]
             if benchmark in benchmarks
         ]
+
+    if path.startswith(
+        "src/flaggems_vllm/runtime/backend/_nvidia/hopper/mega/megagate/"
+    ):
+        return (
+            ["benchmark/test_megagate.py"]
+            if "benchmark/test_megagate.py" in benchmarks
+            else []
+        )
 
     if path.startswith("src/flaggems_vllm/ops/DSA/"):
         return []
