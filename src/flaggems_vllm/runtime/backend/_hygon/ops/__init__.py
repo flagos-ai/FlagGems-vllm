@@ -116,6 +116,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.ihc_pre import ihc_pre, triton_ihc_pre
+from flaggems_vllm.runtime.backend._hygon.ops.indexer_epilogue import indexer_epilogue
 from flaggems_vllm.runtime.backend._hygon.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._hygon.ops.kda_gate_cumsum_triton import (
     kda_gate_cumsum_triton,
@@ -226,6 +227,7 @@ __all__ = [
     "hc_gate_mix",
     "hc_silu",
     "ihc_pre",
+    "indexer_epilogue",
     "int8_einsum",
     "kda_gate_cumsum_triton",
     "lightning_indexer",
