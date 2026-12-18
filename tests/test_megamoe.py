@@ -2448,29 +2448,24 @@ def test_megamoe_fp8_hygon_ep8_determinism_pathological_and_lifecycle(tmp_path):
 @pytest.mark.megamoe_fp8_hygon
 @pytest.mark.skipif(not _is_hygon_gfx938(), reason="requires one gfx938 device")
 def test_megamoe_fp8_hygon_gfx938_capability_guard(monkeypatch):
-    """Only register megamoe_fp8 via _hygon/gfx938; block non-gfx938 targets."""
+    """Export only megamoe_fp8 via _hygon/ops and reject non-gfx938 calls."""
     from types import SimpleNamespace
 
     from flaggems_vllm.runtime.backend import _hygon
     from flaggems_vllm.runtime.backend._hygon import ops as hygon_ops
-    from flaggems_vllm.runtime.backend._hygon.gfx938 import ops as hygon_gfx938_ops
     from flaggems_vllm.runtime.backend._hygon.mega import megamoe as hygon_fp8_pkg
-
-    assert _hygon.ARCH_MAP == {"gfx938": "gfx938"}
-    assert _hygon.get_arch_key(torch.cuda, 0) == "gfx938"
-    assert flaggems_vllm.megamoe_fp8 is hygon_gfx938_ops.megamoe_fp8
-    assert not hasattr(flaggems_vllm, "HygonFP8MegaMoEWorkspace")
-    assert not hasattr(flaggems_vllm, "HygonFP8MegaMoELocalScratchPool")
-    assert "megamoe_fp8" in hygon_gfx938_ops.__all__
-    assert "megamoe_fp8" not in hygon_ops.__all__
-    assert "HygonFP8MegaMoEWorkspace" not in hygon_ops.__all__
-    assert "HygonFP8MegaMoELocalScratchPool" not in hygon_ops.__all__
     from flaggems_vllm.runtime.backend._hygon.ops import megamoe as hygon_ops_megamoe
 
+    assert not hasattr(_hygon, "ARCH_MAP")
+    assert flaggems_vllm.megamoe_fp8 is hygon_ops.megamoe_fp8
+    assert not hasattr(flaggems_vllm, "HygonFP8MegaMoEWorkspace")
+    assert not hasattr(flaggems_vllm, "HygonFP8MegaMoELocalScratchPool")
+    assert "megamoe_fp8" in hygon_ops.__all__
+    assert "HygonFP8MegaMoEWorkspace" not in hygon_ops.__all__
+    assert "HygonFP8MegaMoELocalScratchPool" not in hygon_ops.__all__
     assert not hasattr(hygon_ops_megamoe, "megamoe_fp8")
     assert hasattr(hygon_fp8_pkg.HygonFP8MegaMoEWorkspace, "raise_if_sync_failed")
 
-    monkeypatch.delenv("ARCH", raising=False)
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
@@ -2478,30 +2473,29 @@ def test_megamoe_fp8_hygon_gfx938_capability_guard(monkeypatch):
             gcnArchName="gfx936:sramecc+:xnack-", major=9, minor=0
         ),
     )
-    assert _hygon.get_arch_key(torch.cuda, 0) is None
     with pytest.raises(NotImplementedError, match="gfx938"):
-        hygon_fp8_pkg.megamoe_fp8(None, None, None, None, None)
+        flaggems_vllm.megamoe_fp8(None, None, None, None, None)
 
 
 @pytest.mark.megamoe
 @pytest.mark.megamoe_fp8_hygon
 def test_megamoe_hygon_arch_isolation(monkeypatch):
-    """Verify gfx936 routes to INT8 MegaMoE and gfx938 routes to FP8 MegaMoE."""
+    """Verify gfx936 routes to INT8 MegaMoE and rejects FP8 MegaMoE entry calls."""
     from types import SimpleNamespace
 
     import benchmark.test_megamoe as bench_megamoe
-    from flaggems_vllm.runtime.backend import _hygon
+    from flaggems_vllm.runtime.backend._hygon import ops as hygon_ops
     from flaggems_vllm.runtime.backend._hygon.mega import megamoe as hygon_mega
     from flaggems_vllm.runtime.backend._hygon.ops import megamoe as hygon_ops_megamoe
 
+    assert "megamoe_fp8" in hygon_ops.__all__
     assert not hasattr(hygon_ops_megamoe, "megamoe_fp8")
-    monkeypatch.delenv("ARCH", raising=False)
     monkeypatch.setattr(flaggems_vllm, "vendor_name", "hygon")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.version, "hip", "6.0")
 
-    # Simulate gfx936: INT8 MegaMoE path only; FP8 registration & dispatch blocked.
+    # Simulate gfx936: INT8 MegaMoE benchmark selected; FP8 entry raises NotImplementedError.
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
@@ -2509,7 +2503,6 @@ def test_megamoe_hygon_arch_isolation(monkeypatch):
             gcnArchName="gfx936:sramecc+:xnack-", major=9, minor=0
         ),
     )
-    assert _hygon.get_arch_key(torch.cuda, 0) is None
     assert _is_hygon_gfx936() and not _is_hygon_gfx938()
     assert isinstance(
         bench_megamoe._active_benchmark(), bench_megamoe.HygonMegaMoEBenchmark
@@ -2517,7 +2510,7 @@ def test_megamoe_hygon_arch_isolation(monkeypatch):
     with pytest.raises(NotImplementedError, match="gfx938"):
         hygon_mega.megamoe_fp8(None, None, None, None, None)
 
-    # Simulate gfx938: FP8 MegaMoE path only.
+    # Simulate gfx938: FP8 MegaMoE benchmark selected.
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
@@ -2525,7 +2518,6 @@ def test_megamoe_hygon_arch_isolation(monkeypatch):
             gcnArchName="gfx938:sramecc+:xnack-", major=9, minor=0
         ),
     )
-    assert _hygon.get_arch_key(torch.cuda, 0) == "gfx938"
     assert _is_hygon_gfx938() and not _is_hygon_gfx936()
     assert isinstance(
         bench_megamoe._active_benchmark(), bench_megamoe.HygonFP8MegaMoEBenchmark

@@ -12,30 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
-
 from flaggems_vllm.runtime.backend.backend_utils import VendorDescriptor
-
-ARCH_MAP = {"gfx938": "gfx938"}
-
-
-def get_arch_key(torch_device_object, device=0):
-    """Identify Hygon gfx938 (BW1101) without classifying gfx936 as gfx938."""
-    arch = os.environ.get("ARCH", "").lower()
-    if arch in {"gfx938", "bw1101"}:
-        return "gfx938"
-    try:
-        if not torch_device_object.is_available():
-            return None
-        gcn_arch = str(
-            getattr(
-                torch_device_object.get_device_properties(device), "gcnArchName", ""
-            )
-        ).split(":", 1)[0]
-    except Exception:
-        return None
-    return "gfx938" if gcn_arch == "gfx938" else None
-
 
 vendor_info = VendorDescriptor(
     vendor_name="hygon",
