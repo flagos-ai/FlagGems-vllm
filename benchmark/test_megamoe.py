@@ -12,7 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared multi-rank MegaMoE benchmark for NVIDIA and Hygon backends.
+"""Shared multi-rank MegaMoE benchmark for NVIDIA, Hygon and PPU backends.
+
+On PPU, the worker allocates sailSHMEM buffers and packs INT8 weights once.
+It prepares INT8 tokens, scales and routes before every start event. The timed
+kernel receives INT8 activations and FP32 scales and returns BF16 output.
 
 The NVIDIA worker owns distributed/NVSHMEM setup and input prepacking.  The
 Hygon worker owns the corresponding DUSHMEM lifecycle and may also compare the
@@ -45,11 +49,13 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import faulthandler
 import hashlib
 import json
 import math
 import os
 import re
+import shutil
 import signal
 import socket
 import statistics
@@ -62,14 +68,18 @@ from typing import Any, Callable
 # FlagTree's raw CUDA cache must be private to each worker process. Establish
 # this before importing Triton through the benchmark harness or MegaMoE module.
 _IS_WORKER = "--worker" in sys.argv
+_IS_PPU_WORKER = _IS_WORKER and "--ppu" in sys.argv
 if _IS_WORKER:
-    _local_rank = os.environ.get("LOCAL_RANK", "0")
-    _cache_root = Path(
-        os.environ.get("TRITON_CACHE_DIR", Path.home() / ".triton" / "cache")
+    _local_rank = os.environ.get(
+        "OMPI_COMM_WORLD_LOCAL_RANK" if _IS_PPU_WORKER else "LOCAL_RANK", "0"
     )
-    os.environ["TRITON_CACHE_DIR"] = str(
-        _cache_root.parent / f"{_cache_root.name}-megamoe-rank-{_local_rank}"
-    )
+    if not _IS_PPU_WORKER:
+        _cache_root = Path(
+            os.environ.get("TRITON_CACHE_DIR", Path.home() / ".triton" / "cache")
+        )
+        os.environ["TRITON_CACHE_DIR"] = str(
+            _cache_root.parent / f"{_cache_root.name}-megamoe-rank-{_local_rank}"
+        )
 elif "LOCAL_RANK" in os.environ:
     _cache_root = os.environ.get(
         "FLAGGEMS_MEGAMOE_CACHE_ROOT",
@@ -95,6 +105,15 @@ from flaggems_vllm.testing.megamoe import (  # noqa: E402
     interleave_l1_gate_up_rows,
     make_context,
     pool_tokens,
+)
+from flaggems_vllm.testing.megamoe_ppu import (  # noqa: E402
+    StandaloneSailshmem as _StandaloneSailshmem,
+    assert_relative_l2 as _assert_relative_l2,
+    make_ppu_context as _make_ppu_context,
+    make_ppu_cpu_inputs as _make_ppu_cpu_inputs,
+    ppu_input_views as _ppu_input_views,
+    pre_dispatch as _ppu_pre_dispatch,
+    reference_int8_moe as _reference_int8_moe,
 )
 
 from . import base  # noqa: E402
@@ -139,6 +158,7 @@ class _BenchmarkConfig:
     iterations: int
     timeout: int = DEFAULT_TIMEOUT_S
     max_recv: int = DEFAULT_MAX_RECV
+    validate: bool = False
 
 
 def _make_inputs(config: _BenchmarkConfig, runtime: StandaloneNvshmem):
@@ -259,7 +279,7 @@ def _run_worker(config: _BenchmarkConfig) -> None:
         )
 
 
-def _worker_arguments(config: _BenchmarkConfig) -> list[str]:
+def _worker_arguments(config: _BenchmarkConfig, *, ppu=False) -> list[str]:
     arguments = [
         "--worker",
         "--num-ranks",
@@ -283,6 +303,10 @@ def _worker_arguments(config: _BenchmarkConfig) -> list[str]:
         "--max-recv",
         str(config.max_recv),
     ]
+    if ppu:
+        arguments.extend(("--ppu", "--timeout", str(config.timeout)))
+        if config.validate:
+            arguments.append("--validate")
     return arguments
 
 
@@ -469,6 +493,8 @@ class HygonMegaMoEBenchmark(MegaMoEBenchmark):
 
 
 def _active_benchmark():
+    if flaggems_vllm.vendor_name == "thead":
+        return PPUMegaMoEBenchmark()
     if flaggems_vllm.vendor_name == "hygon":
         return HygonMegaMoEBenchmark()
     return MegaMoEBenchmark()
@@ -481,6 +507,17 @@ def test_megamoe():
         return
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
+    if flaggems_vllm.vendor_name == "thead":
+        if not torch.cuda.get_device_name().startswith("PPU"):
+            pytest.skip("requires PPU")
+        if Config.mode is not BenchMode.KERNEL:
+            raise ValueError("MegaMoE requires --mode kernel")
+        benchmark = PPUMegaMoEBenchmark()
+        benchmark.set_shapes(Config.shape_file)
+        if torch.cuda.device_count() < max(shape[-1] for shape in benchmark.shapes):
+            pytest.skip("not enough visible PPUs for the requested EP shapes")
+        benchmark.run()
+        return
     if flaggems_vllm.vendor_name == "hygon":
         architecture = str(
             getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
@@ -494,7 +531,7 @@ def test_megamoe():
         HygonMegaMoEBenchmark().run()
         return
     if flaggems_vllm.vendor_name != "nvidia":
-        pytest.skip("MegaMoE benchmark is available on NVIDIA and Hygon only")
+        pytest.skip("MegaMoE benchmark is available on NVIDIA, Hygon, and PPU only")
     major, _ = torch.cuda.get_device_capability()
     if major != 9:
         pytest.skip(f"requires SM90, got SM{major}0")
@@ -503,7 +540,7 @@ def test_megamoe():
     MegaMoEBenchmark().run()
 
 
-def _parse_worker_config() -> _BenchmarkConfig:
+def _parse_worker_config(*, ppu=False) -> _BenchmarkConfig:
     parser = argparse.ArgumentParser()
     parser.add_argument("--worker", action="store_true", required=True)
     parser.add_argument("--num-ranks", type=int, required=True)
@@ -516,8 +553,13 @@ def _parse_worker_config() -> _BenchmarkConfig:
     parser.add_argument("--warmup", type=int, required=True)
     parser.add_argument("--iterations", type=int, required=True)
     parser.add_argument("--max-recv", type=int, required=True)
+    if ppu:
+        parser.add_argument("--ppu", action="store_true", required=True)
+        parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_S)
+        parser.add_argument("--validate", action="store_true")
     arguments = vars(parser.parse_args())
     arguments.pop("worker")
+    arguments.pop("ppu", None)
     return _BenchmarkConfig(**arguments)
 
 
@@ -1732,8 +1774,199 @@ def test_megamoe_rank_sample_aggregation_rejects_invalid_input(rank_samples):
         _aggregate_rank_samples(rank_samples)
 
 
+def _run_ppu_worker(config: _BenchmarkConfig):
+    from flaggems_vllm.runtime.backend._thead.ops.megamoe import (
+        MegaMoEConfig,
+        megamoe,
+        pack_gate_up_rows,
+    )
+
+    if config.warmup < 0 or config.iterations < 1:
+        raise ValueError("Expected nonnegative warmup and positive iterations")
+    with _StandaloneSailshmem(config) as runtime:
+        rank, device = runtime.rank, runtime.device
+        shape = MegaMoEConfig(
+            config.tokens,
+            config.hidden,
+            config.intermediate,
+            config.num_experts,
+            config.topk,
+            config.num_ranks,
+            rank,
+        )
+        context = _make_ppu_context(shape, runtime)
+        cpu = _make_ppu_cpu_inputs(config)
+        epr = config.num_experts // config.num_ranks
+        local = slice(rank * epr, (rank + 1) * epr)
+        x, ids, router = [cpu[name][rank].to(device) for name in ("x", "ids", "router")]
+        w1, w2 = context.pack_weights(
+            pack_gate_up_rows(cpu["w1"][local].to(device)), cpu["w2"][local].to(device)
+        )
+        s1 = pack_gate_up_rows(cpu["s1"][local].to(device))
+        s2 = cpu["s2"][local].to(device)
+        quantized, scales, routes = _ppu_input_views(context)
+        operands = (quantized, scales, w1, s1, w2, s2, router, routes)
+
+        if config.validate:
+            _ppu_pre_dispatch(context, x, ids, quantized)
+            actual = megamoe(*operands, context=context)
+            runtime.synchronize()
+            reference = _reference_int8_moe(
+                quantized.cpu(),
+                scales[rank].cpu(),
+                cpu["w1"],
+                cpu["s1"],
+                cpu["w2"],
+                cpu["s2"],
+                cpu["router"][rank],
+                cpu["ids"][rank],
+            )
+            _assert_relative_l2(actual.cpu(), reference)
+
+        # Compile both launches and initialize external events before capture.
+        start = torch.cuda.Event(enable_timing=True, external=True)
+        end = torch.cuda.Event(enable_timing=True, external=True)
+        _ppu_pre_dispatch(context, x, ids, quantized)
+        start.record()
+        megamoe(*operands, context=context)
+        end.record()
+        runtime.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=torch.cuda.Stream()):
+            _ppu_pre_dispatch(context, x, ids, quantized)
+            start.record()
+            output = megamoe(*operands, context=context)
+            end.record()
+        # Ensure validation reads a new result even with zero warmup replays.
+        output.fill_(float("nan"))
+        runtime.synchronize()
+        samples = []
+        for i in range(config.warmup + config.iterations):
+            graph.replay()
+            runtime.synchronize()
+            if i >= config.warmup:
+                elapsed = start.elapsed_time(end) * 1000
+                if not math.isfinite(elapsed) or elapsed <= 0:
+                    raise RuntimeError(f"Invalid PPU MegaMoE kernel time {elapsed} us")
+                samples.append(elapsed)
+        graph.reset()
+        assert output.shape == (config.tokens, config.hidden)
+        assert output.dtype == torch.bfloat16
+        if config.validate:
+            _assert_relative_l2(output.cpu(), reference)
+            print(
+                f"MEGAMOE_ACCURACY_PASS rank={rank} world={runtime.world_size}",
+                flush=True,
+            )
+        print(
+            f"MEGAMOE_RESULT scope=kernel rank={rank} world={runtime.world_size} "
+            f"latency_us={sum(samples) / len(samples):.3f}",
+            flush=True,
+        )
+
+
+def _run_ppu_benchmark_worker(config):
+    faulthandler.dump_traceback_later(max(1, config.timeout - 10))
+    try:
+        _run_ppu_worker(config)
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+
+
+def _parse_rank_latencies(stdout, num_ranks):
+    results = _RESULT.findall(stdout)
+    if len(results) != num_ranks or any(
+        int(world) != num_ranks for _, world, _ in results
+    ):
+        raise RuntimeError(f"expected results for every rank:\n{stdout}")
+    latencies = {int(rank): float(latency) / 1000 for rank, _, latency in results}
+    if set(latencies) != set(range(num_ranks)):
+        raise RuntimeError(f"expected unique results for every rank:\n{stdout}")
+    return tuple(latencies[rank] for rank in range(num_ranks))
+
+
+def _launch_ppu_megamoe(config: _BenchmarkConfig) -> float:
+    worker = [
+        sys.executable,
+        "-m",
+        "benchmark.test_megamoe",
+        *_worker_arguments(config, ppu=True),
+    ]
+    if config.num_ranks > 1:
+        mpirun = shutil.which("mpirun")
+        if mpirun is None:
+            raise RuntimeError("PPU EP requires mpirun on PATH")
+        command = [mpirun, "--bind-to", "none", "-np", str(config.num_ranks)]
+        if os.geteuid() == 0:
+            command.append("--allow-run-as-root")
+        # Select MPI bootstrap explicitly; paths and SDK configuration belong to
+        # the installed environment, not this benchmark or the operator.
+        command += ["-x", "NVSHMEM_BOOTSTRAP=MPI", *worker]
+    else:
+        command = worker
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, _ = process.communicate(timeout=config.timeout)
+    except BaseException as error:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+        stdout, _ = process.communicate()
+        if isinstance(error, subprocess.TimeoutExpired):
+            raise TimeoutError(
+                f"MegaMoE workers timed out after {config.timeout}s:\n{stdout}"
+            ) from error
+        raise
+    if process.returncode:
+        raise RuntimeError(
+            f"MegaMoE workers exited with status {process.returncode}:\n{stdout}"
+        )
+    return max(_parse_rank_latencies(stdout, config.num_ranks))
+
+
+class PPUMegaMoEBenchmark(MegaMoEBenchmark):
+    DEFAULT_DTYPES = [torch.int8]
+
+    def __init__(self):
+        base.Benchmark.__init__(
+            self,
+            op_name=OP_NAME,
+            torch_op=None,
+            gems_op=_launch_ppu_megamoe,
+            dtypes=self.DEFAULT_DTYPES,
+        )
+
+    def set_shapes(self, shape_file_path=None):
+        # The generic Benchmark entry in core_shapes.yaml contains ordinary
+        # tensor shapes. Its last dimension is not an expert-parallel size.
+        defaults = Path(__file__).with_name("core_shapes.yaml").resolve()
+        if shape_file_path and Path(shape_file_path).resolve() != defaults:
+            base.Benchmark.set_shapes(self, shape_file_path)
+            if not self.shapes or any(
+                len(shape) != 6 or shape[-1] not in SUPPORTED_WORLD_SIZES
+                for shape in self.shapes
+            ):
+                raise ValueError(f"Expected MegaMoE shapes: {self.DEFAULT_SHAPE_DESC}")
+            return
+
+        super().set_shapes()
+        visible = torch.cuda.device_count()
+        ranks = max(
+            (n for n in SUPPORTED_WORLD_SIZES if n <= visible), default=NUM_RANKS
+        )
+        self.shapes = [(*shape[:-1], ranks) for shape in self.shapes]
+
+
 if __name__ == "__main__":
-    if _IS_WORKER:
+    if _IS_PPU_WORKER:
+        _run_ppu_benchmark_worker(_parse_worker_config(ppu=True))
+    elif _IS_WORKER:
         _run_worker(_parse_worker_config())
     else:
         _main(sys.argv[1:])
