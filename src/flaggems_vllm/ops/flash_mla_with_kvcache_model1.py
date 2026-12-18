@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.experimental.tle.language as tle
 import triton.language as tl
+import triton.language.core as tlc
 
 from flaggems_vllm.utils.device_info import get_device_capability
 
@@ -51,6 +52,13 @@ _SCRATCH_POOL: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 _COMPILED_CACHE: dict[tuple, object] = {}
 _RUNNER_CACHE: dict[tuple, object] = {}
 _IS_HOPPER_CACHE: bool | None = None
+
+
+@tlc.builtin
+def tle_subslice(buf, offsets, shape, _semantic=None):
+    """Preserve the sparse MLA 2-D view ABI using TLE's native shared views."""
+    rows = buf.subslice(offsets[0], shape[0], dim=0, _semantic=_semantic)
+    return rows.subslice(offsets[1], shape[1], dim=1, _semantic=_semantic)
 
 
 def _is_hopper() -> bool:

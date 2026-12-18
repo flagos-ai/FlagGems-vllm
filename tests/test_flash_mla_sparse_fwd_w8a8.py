@@ -402,6 +402,43 @@ def assert_mthreads_sparse_accuracy(actual, expected):
         gems_assert_close(logsum, reference_logsum, torch.float32, atol=2e-4)
 
 
+if HAS_CUDA_FP8_MLA:
+    import triton
+    import triton.experimental.tle.language as tle
+    import triton.language as tl
+
+    from flaggems_vllm.ops.flash_mla_with_kvcache_model1 import tle_subslice
+
+    @triton.jit
+    def _read_sparse_mla_tile(src, dst, ROWS: tl.constexpr, COLS: tl.constexpr):
+        offsets = tl.arange(0, 64)[:, None] * 128 + tl.arange(0, 128)[None, :]
+        smem = tle.gpu.alloc([2, 64, 128], tl.float16, scope=tle.gpu.smem)
+        buf = smem.slot(1)
+        buf.store(tl.load(src + offsets))
+        tl.debug_barrier()
+        tile = tle_subslice(buf, [64 - ROWS, 128 - COLS], [ROWS, COLS])
+        out = tl.arange(0, ROWS)[:, None] * COLS + tl.arange(0, COLS)[None, :]
+        tl.store(dst + out, tile.load(writable=False))
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(
+    not HAS_CUDA_FP8_MLA, reason="FP8 MLA requires NVIDIA Hopper and TLE"
+)
+@pytest.mark.parametrize("rows, cols", [(32, 128), (64, 64), (32, 64)])
+def test_sparse_mla_tle_subslice(rows, cols):
+    for suffix in ("v32", "model1_pair", "model1"):
+        module = importlib.import_module(
+            f"flaggems_vllm.ops.flash_mla_sparse_fwd_w8a8_{suffix}"
+        )
+        assert module.tle_subslice is tle_subslice
+
+    src = torch.randn((64, 128), dtype=torch.float16, device="cuda")
+    dst = torch.empty((rows, cols), dtype=src.dtype, device=src.device)
+    _read_sparse_mla_tile[(1,)](src, dst, rows, cols)
+    gems_assert_equal(dst, to_reference(src[-rows:, -cols:]))
+
+
 @pytest.mark.flash_mla_sparse_fwd_w8a8
 @pytest.mark.skipif(
     not (HAS_FP8_MLA or sparse_int8_registered),
