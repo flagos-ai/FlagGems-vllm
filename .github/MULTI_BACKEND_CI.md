@@ -135,11 +135,10 @@ runs that vendor's platform (`_hygon`, `_thead`, `_ascend`, `_iluvatar`,
 `_metax`, `_mthreads`). To run a platform without touching its directory, add its
 `vendor/*` label by hand (the `label` field in `ci-backends.yaml`:
 `vendor/Hygon`, `vendor/THead`, `vendor/Ascend`, `vendor/Iluvatar`, `vendor/MetaX`,
-`vendor/MooreThreads`, `vendor/NVIDIA`). `ci/all-vendors` and the
-`run_non_nvidia` dispatch input select every platform except NVIDIA. A
-platform with `run_by_default: true` (the A100 `nvidia` platform) also runs
-whenever the change selects any test, without a label. NVIDIA is never chosen by
-path, so `_nvidia/` changes alone do not trigger it. A label also runs the
+`vendor/MooreThreads`). `ci/all-vendors` and the
+`run_non_nvidia` dispatch input select every non-NVIDIA platform. A
+platform with `run_by_default: true` also runs
+whenever the change selects any test, without a label. A label also runs the
 platform on a docs-only change. No tests are selected then, so the job only
 installs the package and checks the accelerator, which validates the runner and
 image. Only users with triage access can add labels.
@@ -160,7 +159,7 @@ Three config sets now coexist, and they are deliberately not merged:
 | File | Drives | Runners / images |
 | --- | --- | --- |
 | `.github/backends.json` | `backend-tests` | bare runners, env built by `tools/setup.sh`; only backends without a container platform |
-| `.github/configs/ci-backends.yaml` | `vendor-container-tests` | specific runners, vendor and NGC vLLM images |
+| `.github/configs/ci-backends.yaml` | `vendor-container-tests` | specific runners, vendor vLLM images |
 | `.github/configs/backends/*.yaml` | `ops-test.yaml` (periodic full suite) | `*-flaggems-weekly` runners, internal harbor images |
 
 A backend that has a platform in `ci-backends.yaml` (hygon, thead, ascend-cann900,
@@ -536,24 +535,26 @@ reserve every non-NVIDIA runner.
 - Repository Actions policy and fork approvals:
   https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository
 
-## NVIDIA A100 / NGC vLLM image
+## NVIDIA A100 / NGC vLLM image (`triton-test`)
 
-The `nvidia` platform in `.github/configs/ci-backends.yaml` runs through the
-normal `vendor-container-tests` job on the `nvidia-a100-1` runner, inside
-`nvcr.io/nvidia/vllm`. It checks the code against the torch, Triton and vLLM
-builds that ship with that image.
+The A100 upstream-Triton check runs in the dedicated `triton-test` job in
+`.github/workflows/unittest.yaml` (named to match `FlagGems`, separate from
+`vendor-container-tests` and from H20 `python-op`) on the `nvidia-a100-1`
+runner inside `nvcr.io/nvidia/vllm`. It checks the code against the torch,
+stock Triton (no FlagTree/TLE) and vLLM builds that ship with that image.
 
-The NGC image does not ship flag-gems, so the platform sets
-`install_with_setup_sh: true`: the job runs `tools/setup.sh --no-venv
-nvidia-cuda133`, which keeps the image's torch, Triton and vLLM and adds only
-flag-gems, this repository and the test dependencies. Other vendor images
-can leave the flag unset and install the project directly. Both paths use the
-same installer for the pinned flag-gems wheel from the FlagOS daily index,
-even when the image ships a preinstalled version.
+The NGC image does not ship flag-gems, so `triton-test` runs `tools/setup.sh
+--no-venv nvidia-cuda133` with `COMPILER=triton`, keeping the image's torch,
+Triton and vLLM while adding flag-gems, this repository and the test
+dependencies. Other vendor images in `vendor-container-tests` can leave
+`install_with_setup_sh` unset and install the project directly. Both lanes
+share `.github/actions/run-container-smoke-test` and use the same installer for
+the pinned flag-gems wheel from the FlagOS daily index, even when the image
+ships a preinstalled version.
 
-The runner is an ARC pod on a K8s node (`k8s-novolume` hook), so the platform
-declares no container volumes and GPU access comes from the pod. It follows the
-rest of the container lane: it runs by default whenever tests are selected
-(`run_by_default: true`; `vendor/NVIDIA` is only needed to force a run), observation
-period, not part of `unittest-required`, and no `ci/nvidia` fork gate. This config stays
-separate from `.github/configs/backends/*.yaml`, which drives `ops-test.yaml`.
+The runner is an ARC pod on a K8s node (`k8s-novolume` hook), so the job
+declares no container volumes and GPU access comes from the pod. It runs
+whenever tests are selected (or on PRs with the `triton-test` label), stays in
+observation (`continue-on-error: true`, not part of `unittest-required`), and
+has no `ci/nvidia` fork gate. This config stays separate from
+`.github/configs/backends/*.yaml`, which drives `ops-test.yaml`.
