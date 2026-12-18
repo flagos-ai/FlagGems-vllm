@@ -31,6 +31,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+try:
+    import torch_musa  # noqa: F401  # registers torch.musa before vendor detection
+except ImportError:
+    pass
+
 import flaggems_vllm
 from flaggems_vllm.runtime import torch_device_fn
 
@@ -228,7 +233,7 @@ def build_vllm_mamba_layer(
     )
 
     prefix = "benchmark.mamba_mixer"
-    if device.type == "npu":
+    if _use_standalone_torch_reference(device):
         layer = SimpleNamespace(
             kv_cache=(torch.empty(0, device=device), torch.empty(0, device=device))
         )
@@ -703,8 +708,12 @@ def _has_vllm_selective_scan() -> bool:
     return _HAS_VLLM_SELECTIVE_SCAN
 
 
+def _use_standalone_torch_reference(device: torch.device) -> bool:
+    return device.type == "npu" or flaggems_vllm.vendor_name != "nvidia"
+
+
 def _torch_reference_forward(workload: _Workload) -> None:
-    """Validate Ascend on CPU and cover vLLM builds without native prefill scan."""
+    """Validate standalone backends and cover vLLM builds without prefill scan."""
     from tests.test_mamba_mixer import _vllm_decode_reference, _vllm_prefill_reference
 
     w = dict(workload.layer.weights)
@@ -740,7 +749,7 @@ def _validate_once(workload: _Workload) -> None:
     workload.baseline_cache.reset()
     workload.gems_cache.reset()
     with torch.inference_mode():
-        if workload.device.type == "npu" or (
+        if _use_standalone_torch_reference(workload.device) or (
             workload.mode == "prefill" and not _has_vllm_selective_scan()
         ):
             _torch_reference_forward(workload)
@@ -767,7 +776,7 @@ def _validate_once(workload: _Workload) -> None:
 def _make_workload(
     shape: tuple[int, int, int, int], dtype: torch.dtype, device: torch.device
 ) -> _Workload:
-    if device.type == "npu":
+    if _use_standalone_torch_reference(device):
         conv_layout = os.getenv("VLLM_SSM_CONV_STATE_LAYOUT", "SD").upper() == "DS"
         null_block_id = 0
     else:
@@ -806,7 +815,7 @@ def _make_workload(
     )
     cache_indices = torch.arange(1, batch + 1, device=device, dtype=torch.int32)
     metadata = None
-    if device.type != "npu":
+    if not _use_standalone_torch_reference(device):
         metadata = make_vllm_metadata(
             mode=mode,
             batch_size=batch,
@@ -943,13 +952,15 @@ class MambaMixerBenchmark(base.Benchmark):
 
     def record_shapes(self, *args, **kwargs):
         # Put the actual operator shape in the standard Size Detail column.
-        return tuple(kwargs["workload"].shape)
+        # benchmark/consts.py::_first_tensor_shape requires torch.Size to match
+        # [B, S, H, I] baseline keys in op_vllm_perf_baseline.json.
+        return torch.Size(kwargs["workload"].shape)
 
     def get_latency(self, op, *args, **kwargs):
         # Override the default timer because both implementations mutate caches.
         workload = kwargs["workload"]
         if op is _baseline_forward and (
-            workload.device.type == "npu"
+            _use_standalone_torch_reference(workload.device)
             or (workload.mode == "prefill" and not _has_vllm_selective_scan())
         ):
             return None
@@ -985,6 +996,13 @@ class MambaMixerBenchmark(base.Benchmark):
                     reason = (
                         "vLLM native MambaMixer baseline is unavailable on Ascend NPU"
                     )
+                elif flaggems_vllm.vendor_name == "mthreads":
+                    reason = "vLLM native MambaMixer baseline is unavailable on MThreads MUSA"
+                elif flaggems_vllm.vendor_name != "nvidia":
+                    reason = (
+                        "vLLM native MambaMixer baseline is unavailable on "
+                        f"{flaggems_vllm.vendor_name}"
+                    )
                 else:
                     reason = "vLLM native selective_scan_fwd CUDA kernel is unavailable"
                 detail["native_baseline_skip_reason"] = reason
@@ -1002,7 +1020,10 @@ def test_mamba_mixer_perf():
     torch_device_fn.set_device(int(os.getenv("MAMBA_BENCH_GPU", "0")))
     # The vLLM/PyTorch FP32 F.linear baseline uses IEEE FP32, not TF32.
     # This avoids comparing reduced-precision Torch vs tf32x3 Triton GEMM.
-    if flaggems_vllm.device == "cuda":
-        torch.backends.cuda.matmul.allow_tf32 = False
+    for name in ("cuda", "musa"):
+        backend = getattr(torch.backends, name, None)
+        matmul = getattr(backend, "matmul", None)
+        if matmul is not None and hasattr(matmul, "allow_tf32"):
+            matmul.allow_tf32 = False
     bench = MambaMixerBenchmark()
     bench.run()

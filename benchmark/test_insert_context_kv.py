@@ -1,159 +1,270 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Measure KV-only insertion with a private, restored cache for each replay."""
+"""Time the complete four-argument V4 composition with restored cache state."""
 
-import hashlib
+from __future__ import annotations
+
+import json
 import math
+import os
+import re
 import statistics
-from dataclasses import asdict
-from importlib.metadata import version
-from pathlib import Path
+from dataclasses import asdict, dataclass
 
 import pytest
 import torch
 
 import flaggems_vllm
-from tests.test_insert_context_kv import cpu_insert_context_kv, make_case
+from baseline import insert_context_kv as workload
 
 from . import base, consts
 from .conftest import Config, emit_record_logger, update_result
 
 OP_NAME = "insert_context_kv"
-FORMATS = ("bf16", "fp8", "v4", "v41")
-TOKENS = (1, 17, 255, 1024)
-BLOCK_SIZES = (64, 256)
-WARMUP = 10
-SAMPLES = 25
 torch_device_fn = flaggems_vllm.runtime.torch_device_fn
 
 
-_NATIVE_SYMBOL = "_C::fused_deepseek_v4_kv_rope_insert"
+def canonical_chip(name):
+    """Normalize spelling, preserving capacity, interface and model suffixes."""
+    if not isinstance(name, str):
+        return ""
+    name = name.lower().strip()
+    name = re.sub(r"^(?:nvidia|huawei|metax|iluvatar|moore\s+threads|ppu)\s+", "", name)
+    return re.sub(r"[\s_-]+", "", name)
 
 
-def _sha256(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+def _positive(value):
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
 
 
-def _device_registration(dispatch):
-    key = flaggems_vllm.runtime.device.dispatch_key
-    return next(
-        (line for line in dispatch.splitlines() if line.startswith(key + ":")), ""
+def _mapping(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _chip_model(vendor, chip):
+    if not isinstance(chip, str):
+        return ""
+    if vendor == "hygon":
+        chip = re.sub(r"\s+\d+\s*Gi?B?$", "", chip.strip(), flags=re.IGNORECASE)
+    if vendor == "iluvatar" and chip.casefold() == "iluvatar bi-v150 oam":
+        chip = "BI-V150"
+    model = canonical_chip(chip)
+    if vendor == "ascend" and re.fullmatch(r"9\d\d[a-z]?\d*", model):
+        return "ascend" + model
+    return model
+
+
+def _target_chip(vendor, chip):
+    model = _chip_model(vendor, chip)
+    generic = {"", "n/a", "unknown", "gpu", "npu", "xpu", "bw", "ascend910b"}
+    if model not in generic:
+        return model
+    # ops-test exports the vendor and device model from flagos-gpu-check.
+    probe_vendor = os.environ.get("FLAGOS_GPU_VENDOR", "").strip().lower()
+    if probe_vendor and probe_vendor != vendor:
+        return ""
+    detected = os.environ.get("FLAGOS_GPU_DEVICE", "") if probe_vendor else ""
+    if not detected.strip() and vendor == "hygon":
+        detected = os.environ.get("HYGON_CHIP_MODEL", "")
+    target = _chip_model(vendor, detected)
+    if model == "ascend910b" and not re.fullmatch(r"ascend910b\d+", target):
+        return ""
+    return "" if target in generic else target
+
+
+def compare_nvidia(base_data, binding, dtype, candidate_ms, vendor, chip, source):
+    """Keep the raw ratio separate when the H800 comparison cannot be scaled."""
+    key = workload.key_shape(binding)
+    comparison = {
+        "compared_speedup": None,
+        "base_data_source": source,
+        "base_shape_key": key,
+        "base_miss_reason": None,
+    }
+
+    def missing(reason):
+        comparison["base_miss_reason"] = reason
+        return comparison
+
+    if not _positive(candidate_ms):
+        return missing("candidate did not produce a qualified latency")
+    if not isinstance(base_data, dict):
+        return missing("NVIDIA baseline not supplied or unreadable")
+    record, reason = consts.lookup_base_record_ex(
+        base_data, workload.OP_NAME, dtype, {"baseline_key": key}
     )
+    if not isinstance(record, dict):
+        return missing(reason or "invalid NVIDIA case")
+    if record.get("status") not in (None, "passed", "ok"):
+        return missing(record.get("reason") or "NVIDIA case has no valid measurement")
+    entry = base_data[workload.OP_NAME]
+    if entry.get("native_api") != workload.NATIVE_SYMBOL:
+        return missing("unknown NVIDIA four-argument composition reference")
+    if record.get("config") != workload.config(binding, dtype):
+        return missing("NVIDIA case config differs from this workload")
+    if record.get("timing_protocol") != workload.TIMING_PROTOCOL:
+        return missing("NVIDIA timing protocol differs from candidate")
+    environment = _mapping(base_data.get("_environment"))
+    hardware = _mapping(environment.get("hardware"))
+    gpu = _mapping(hardware.get("gpu"))
+    if canonical_chip(gpu.get("name")) != "h800":
+        return missing("NVIDIA latency was not measured on the H800 reference chip")
+    base_ms = record.get("latency_ms")
+    if not _positive(base_ms):
+        return missing("invalid H800 latency")
+    raw = base_ms / candidate_ms
+    if not _positive(raw):
+        return missing("invalid raw cross-device ratio")
+    comparison.update(base_latency_ms=base_ms, base_raw_speedup=raw)
 
-
-def _native():
-    identity = {"kind": "installed vllm"}
+    factors = _mapping(base_data.get("_scaling_factors"))
+    if canonical_chip(factors.get("reference_chip")) != "h800":
+        return missing("hardware scaling factors are not relative to H800")
+    target = _target_chip(vendor, chip)
+    chips = factors.get("chips")
+    if not isinstance(chips, list):
+        return missing("missing hardware scaling factor chip list")
+    matches = [
+        row
+        for row in chips
+        if isinstance(row, dict)
+        and target
+        and row.get("vendor") == vendor
+        and canonical_chip(row.get("chip")) == target
+    ]
+    if len(matches) != 1:
+        return missing(f"no unique measured factor for {vendor}/{chip!r}")
+    unit = record.get("bottle_neck_unit")
+    if unit not in ("mem", "cuda"):
+        return missing(f"unqualified H800 bottleneck for KV insertion: {unit!r}")
+    resource = "bandwidth_gbps" if unit == "mem" else "vector.fp32"
+    # Use the shared resource/dtype lookup, restricted to this board's measured
+    # factors. RoPE and scale calculation use FP32 even for BF16 input.
+    target_chip = matches[0]
     try:
-        identity["backend"] = flaggems_vllm.runtime.device.vendor_name
-        import vllm._C as extension
-        import vllm._custom_ops as custom_ops
-
-        binary = Path(extension.__file__).resolve()
-        identity.update(
-            version=version("vllm"),
-            module=custom_ops.__file__,
-            binary=str(binary),
-            binary_sha256=_sha256(binary),
+        factor = consts.chip_scaling_factor(
+            {"measured": target_chip.get("measured")}, unit, torch.float32
         )
-        op = torch.ops._C.fused_deepseek_v4_kv_rope_insert.default
-        dispatch = torch._C._dispatch_dump_table(_NATIVE_SYMBOL)
-        identity.update(schema=str(op._schema), dispatch=dispatch)
-        registration = _device_registration(dispatch)
-        if "[kernel]" not in registration or "fallback" in registration.lower():
-            raise ValueError(
-                "target operator has no native kernel for the active device"
-            )
-        if any(
-            marker in registration.lower()
-            for marker in ("flaggems", "flag_gems", "vllm-plugin-fl")
-        ):
-            raise ValueError(
-                "native registration points to a candidate/plugin implementation"
-            )
-        if (
-            "registered at /dev/null" in registration
-            or "registered at [python]" in registration.lower()
-        ):
-            raise ValueError(
-                "Python operator registration is not an audited binary reference"
-            )
-    except Exception as exc:
-        # Missing native support does not prevent candidate measurements.
-        return None, identity, f"{type(exc).__name__}: {exc}"
-    return op, identity, None
+    except AttributeError:
+        factor = None  # Malformed resource block in the supplied JSON.
+    if not _positive(factor):
+        return missing(f"no valid measured {resource} factor for {target_chip['chip']}")
+    normalized = raw / factor
+    if not _positive(normalized):
+        return missing("invalid normalized speedup")
+    comparison.update(
+        compared_speedup=normalized,
+        base_scaling_factor=factor,
+        base_reference_chip="H800",
+        base_target_chip=target_chip["chip"],
+        base_bottleneck=unit,
+        base_factor_resource=resource,
+    )
+    return comparison
+
+
+@dataclass
+class InsertMetrics(consts.BenchmarkMetrics):
+    candidate_status: str = "NOT_RUN"
+    native_status: str = "NOT_RUN"
+    native_reason: str | None = None
+    candidate_timing: dict | None = None
+    native_timing: dict | None = None
+
+
+def _candidate(attn, kv, positions, slot_mapping, *, cache_backing):
+    # Expose storage for replay while preserving the production four-argument API.
+    return flaggems_vllm.insert_context_kv(attn, kv, positions, slot_mapping)
+
+
+def _readonly_tensors(args, backing):
+    """Snapshot the small synthetic layer object without importing device tests."""
+    tensors, seen = [], set()
+    cache_ptr = backing.untyped_storage().data_ptr()
+
+    def visit(value, path):
+        if id(value) in seen:
+            return
+        seen.add(id(value))
+        if isinstance(value, torch.Tensor):
+            if value.untyped_storage().data_ptr() != cache_ptr:
+                snapshot = value.detach().cpu().contiguous().view(torch.uint8).clone()
+                tensors.append((path, value, snapshot))
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                visit(item, f"{path}.{key}")
+        elif isinstance(value, (list, tuple)):
+            for key, item in enumerate(value):
+                visit(item, f"{path}.{key}")
+        elif hasattr(value, "__dict__"):
+            visit(vars(value), path)
+
+    visit(args, "inputs")
+    return tensors
 
 
 class InsertContextKVBenchmark(base.Benchmark):
     def set_shapes(self, shape_file_path=None):
         self.shape_desc = "format,tokens,block_size"
-        self.shapes = [
-            (fmt, tokens, block)
-            for fmt in FORMATS
-            for tokens in TOKENS
-            for block in BLOCK_SIZES
-        ]
+        self.shapes = workload.grid()
 
     def get_input_iter(self, dtype):
-        for fmt, tokens, block in self.shapes:
-            # The native implementation uses vector stores. The 16-byte pad
-            # preserves alignment while making unintended writes observable.
-            yield make_case(fmt, tokens=tokens, block_size=block)
+        for binding in self.shapes:
+            yield (
+                binding,
+                workload.build_inputs(
+                    binding, dtype, self.device, qualify_native=False
+                ),
+            )
 
-    def get_latency(self, op, case, expected):
-        actual = case.to(self.device)
-        args = actual.arguments()
-        initial = actual.backing.clone()
+    def get_latency(self, op, args, kwargs, expected):
+        backing = kwargs["cache_backing"]
+        initial = backing.clone()
+        cache = args[0].swa_cache_layer.kv_cache
+        cache_identity = (cache.data_ptr(), cache.shape, cache.stride())
+        storage_ptr = backing.untyped_storage().data_ptr()
+        assert cache.untyped_storage().data_ptr() == storage_ptr
+        readonly = _readonly_tensors(args, backing)
 
         def reset():
-            actual.backing.copy_(initial)
+            backing.copy_(initial)
             torch_device_fn.synchronize()
 
         def check(result):
             torch_device_fn.synchronize()
-            assert result is None
-            torch.testing.assert_close(actual.backing.cpu(), expected, atol=0, rtol=0)
-            for name in (
-                "kv",
-                "slot_mapping",
-                "position_ids",
-                "cos_sin_cache",
-                "fp8_scale",
-            ):
-                observed = getattr(actual, name)
-                original = getattr(case, name)
-                if observed is not None:
-                    torch.testing.assert_close(
-                        observed.cpu().reshape(-1).view(torch.uint8),
-                        original.reshape(-1).view(torch.uint8),
-                        atol=0,
-                        rtol=0,
-                        msg=f"read-only input changed: {name}",
-                    )
+            assert result is None, "four-argument composition must return None"
+            cache = args[0].swa_cache_layer.kv_cache
+            assert (cache.data_ptr(), cache.shape, cache.stride()) == cache_identity
+            assert cache.untyped_storage().data_ptr() == storage_ptr
+            workload.assert_cache_matches(args[0], args[3], backing, expected)
+            for name, observed, original in readonly:
+                torch.testing.assert_close(
+                    observed.detach().cpu().contiguous().view(torch.uint8),
+                    original,
+                    atol=0,
+                    rtol=0,
+                    msg=f"read-only input changed: {name}",
+                )
 
         reset()
-        check(op(*args))
-        for _ in range(WARMUP):
+        check(op(*args, **kwargs))
+        for _ in range(workload.WARMUP):
             reset()
-            op(*args)
+            op(*args, **kwargs)
         begin = torch_device_fn.Event(enable_timing=True)
         end = torch_device_fn.Event(enable_timing=True)
         samples = []
-        for _ in range(SAMPLES):
+        for _ in range(workload.SAMPLES):
             reset()
             begin.record()
-            result = op(*args)
+            result = op(*args, **kwargs)
             end.record()
             end.synchronize()
             samples.append(begin.elapsed_time(end))
-        # Check the final timed invocation itself, without another write that
-        # could hide a bad final cache state.
+        # Check the final timed invocation without hiding its state with a replay.
         check(result)
         latency = statistics.median(samples)
-        if not math.isfinite(latency) or latency <= 0:
-            raise ValueError(f"invalid device-event latency {latency}")
+        if not _positive(latency) or not all(_positive(s) for s in samples):
+            raise ValueError(f"invalid device-event samples {samples}")
         self._last_timing = {
             "samples_ms": samples,
             "median_ms": latency,
@@ -162,69 +273,129 @@ class InsertContextKVBenchmark(base.Benchmark):
         }
         return latency
 
-    def run(self):
+    def run(self, base_data_source=None):
         if Config.query:
             return super().run()
         self.init_user_config()
         if self.mode != consts.BenchMode.KERNEL:
             raise ValueError("insert_context_kv requires --mode kernel")
-
-        missing_reason = None
         dtype = torch.bfloat16
-        if dtype not in self.to_bench_dtypes:
+        if self.to_bench_dtypes != [dtype]:
             raise ValueError("insert_context_kv requires bfloat16 input")
-        metrics = []
-        pending_native = []
-        candidate_errors = []
+        metrics, pending_native, candidate_errors = [], [], []
         candidate_runtime_failure = None
-        for case in self.get_input_iter(dtype):
-            metric = consts.BenchmarkMetrics()
-            metric.shape_detail = {
-                "format": case.cache_format,
-                "tokens": case.kv.shape[0],
-                "block_size": case.cache_block_size,
-                "cache_stride": list(case.k_cache.stride()),
-                "candidate_status": "NOT_RUN",
-                "native_status": "NOT_RUN",
-                "timing": {
-                    "timer": "device_event",
-                    "graph": False,
-                    "warmup_calls": WARMUP,
-                    "samples": SAMPLES,
-                    "aggregate": "median",
-                    "unit": "ms",
-                    "reset": "restore full backing outside event interval",
-                },
-            }
-            metric.base_miss_reason = missing_reason
+        for binding in self.shapes:
+            key = workload.key_shape(binding)
+            metric = InsertMetrics(shape_detail={**binding, "baseline_key": key})
             metrics.append(metric)
             if candidate_runtime_failure:
                 metric.error_msg = candidate_runtime_failure
-                metric.base_miss_reason = missing_reason or "candidate not executed"
+                metric.candidate_status = "NOT_RUN_AFTER_CANDIDATE_FAILURE"
                 continue
-            expected = cpu_insert_context_kv(case)
             try:
-                metric.latency = self.get_latency(self.gems_op, case, expected)
-            except (AssertionError, ValueError, RuntimeError) as exc:
-                key = (case.cache_format, case.kv.shape[0], case.cache_block_size)
+                args, kwargs = workload.build_inputs(
+                    binding, dtype, self.device, qualify_native=False
+                )
+                expected = workload.cpu_insert_context_kv(*args, **kwargs)
+                metric.latency = self.get_latency(self.gems_op, args, kwargs, expected)
+            except (
+                Exception
+            ) as exc:  # noqa: BLE001 - record every candidate failure, then fail pytest
                 metric.error_msg = str(exc).strip() or type(exc).__name__
-                metric.base_miss_reason = missing_reason or "candidate did not qualify"
                 candidate_errors.append(f"{key}: {metric.error_msg}")
+                metric.candidate_status = (
+                    "FAILED_QUALIFICATION"
+                    if isinstance(exc, AssertionError)
+                    else "FAILED_EXECUTION"
+                )
                 if isinstance(exc, RuntimeError):
                     candidate_runtime_failure = (
                         f"candidate runtime failed on {key}: {metric.error_msg}"
                     )
-                    metric.shape_detail["candidate_status"] = "FAILED_EXECUTION"
-                else:
-                    metric.shape_detail["candidate_status"] = (
-                        "FAILED_QUALIFICATION"
-                        if isinstance(exc, AssertionError)
-                        else "FAILED_TIMING"
-                    )
             else:
-                metric.shape_detail["candidate_status"] = "PASS"
-                metric.shape_detail["candidate_timing"] = self._last_timing
-                pending_native.append((case, expected, metric))
+                metric.candidate_status = "PASS"
+                metric.candidate_timing = self._last_timing
+                pending_native.append((binding, expected, metric))
+
+        # Finish candidate timing before resolving/importing device extensions.
+        native = None
+        native_reason = candidate_runtime_failure
+        if not candidate_runtime_failure:
+            try:
+                native = workload.native(self.device)
+            except (
+                Exception
+            ) as exc:  # noqa: BLE001 - native is optional, preserve its failure reason
+                native_reason = f"native resolution failed: {type(exc).__name__}: {exc}"
+        if native is None and not native_reason:
+            native_reason = (
+                workload.NATIVE_UNAVAILABLE_REASON
+                or "independent native composition unavailable"
+            )
+        for binding, metric in zip(self.shapes, metrics):
+            if metric.candidate_status != "PASS":
+                metric.native_status = "NOT_RUN_CANDIDATE_FAILED"
+                metric.native_reason = metric.error_msg
+            elif native is None:
+                metric.native_status = "UNAVAILABLE"
+                metric.native_reason = (
+                    workload.NATIVE_REASONS.get(binding["format"]) or native_reason
+                )
+
+        launch_failure = None
+        for binding, expected, metric in pending_native if native is not None else ():
+            if launch_failure:
+                metric.native_status = "NOT_RUN_AFTER_NATIVE_FAILURE"
+                metric.native_reason = launch_failure
+                continue
+            try:
+                # Rebuild independent deterministic state rather than reusing candidate state.
+                args, kwargs = workload.build_inputs(
+                    binding, dtype, self.device, qualify_native=False
+                )
+                reason = workload.qualify_native(
+                    binding, dtype, self.device, args=args, kwargs=kwargs
+                )
+                if reason:
+                    metric.native_status = "UNAVAILABLE"
+                    metric.native_reason = reason
+                    if "qualification failed: RuntimeError" in reason:
+                        launch_failure = reason
+                    continue
+                metric.latency_base = self.get_latency(native, args, kwargs, expected)
+            except (AssertionError, ValueError) as exc:
+                metric.native_reason = str(exc).strip() or type(exc).__name__
+                metric.native_status = "FAILED_QUALIFICATION"
+            except (
+                Exception
+            ) as exc:  # noqa: BLE001 - stop native replay after launch failure
+                launch_failure = (
+                    f"native launch/sync failed: {type(exc).__name__}: {exc}"
+                )
+                metric.native_reason = launch_failure
+                metric.native_status = "FAILED_EXECUTION"
+            else:
+                metric.speedup = metric.latency_base / metric.latency
+                metric.native_status = "PASS"
+                metric.native_timing = self._last_timing
+
+        try:
+            chip = torch_device_fn.get_device_name()
+        except Exception:  # noqa: BLE001 - unknown chip must leave scaling unavailable
+            chip = None
+        comparisons = []
+        for binding, metric in zip(self.shapes, metrics):
+            comparison = compare_nvidia(
+                Config.base_data,
+                binding,
+                dtype,
+                metric.latency,
+                flaggems_vllm.vendor_name,
+                chip,
+                base_data_source,
+            )
+            metric.compared_speedup = comparison["compared_speedup"]
+            comparisons.append(comparison)
 
         result = consts.BenchmarkResult(
             level=Config.bench_level.value,
@@ -233,65 +404,52 @@ class InsertContextKVBenchmark(base.Benchmark):
             mode=Config.mode.value,
             result=metrics,
         )
-        # Resolve/import references only after every candidate row: a vendor
-        # extension must not prevent independent candidate measurements.
-        if candidate_runtime_failure:
-            native, native_identity, missing_reason = (
-                None,
-                None,
-                candidate_runtime_failure,
+        detail = asdict(result)
+        detail.update(
+            native_identity=workload.NATIVE_PROVENANCE,
+            timing_protocol=workload.TIMING_PROTOCOL,
+            metric_unit="ms",
+            aggregation="median",
+            speedup_direction="higher_is_better",
+        )
+        for binding, row, comparison in zip(self.shapes, detail["result"], comparisons):
+            row.update(comparison)
+            row["config"] = workload.config(binding, dtype)
+        reasons = dict.fromkeys(m.native_reason for m in metrics if m.native_reason)
+        if reasons:
+            # optest uses the dtype-group reason to retain latency-only rows and
+            # aggregate available origin/normalized ratios instead of nulls.
+            detail["native_baseline_skip_reason"] = "; ".join(reasons)
+        detail["format_coverage"] = {}
+        for binding, metric in zip(self.shapes, metrics):
+            counts = detail["format_coverage"].setdefault(
+                binding["format"],
+                {
+                    "candidate_pass": 0,
+                    "native_pass": 0,
+                    "normalized": 0,
+                    "without_reference": 0,
+                },
             )
-        else:
-            native, native_identity, missing_reason = _native()
-        for metric in metrics:
-            metric.shape_detail["native_identity"] = native_identity
-            if not native:
-                metric.shape_detail["native_status"] = "UNAVAILABLE"
-                metric.base_miss_reason = missing_reason
-            elif metric.shape_detail["candidate_status"] != "PASS":
-                metric.shape_detail["native_status"] = "NOT_RUN_CANDIDATE_FAILED"
-                metric.base_miss_reason = "candidate did not qualify"
-        native_launch_failure = None
-        for case, expected, metric in pending_native if native else ():
-            if native_launch_failure:
-                metric.base_miss_reason = native_launch_failure
-                metric.shape_detail["native_status"] = "NOT_RUN_AFTER_NATIVE_FAILURE"
-                continue
-            try:
-                metric.latency_base = self.get_latency(native, case, expected)
-            except (AssertionError, ValueError) as exc:
-                metric.base_miss_reason = str(exc).strip() or type(exc).__name__
-                metric.shape_detail["native_status"] = (
-                    "FAILED_QUALIFICATION"
-                    if isinstance(exc, AssertionError)
-                    else "FAILED_TIMING"
-                )
-            except Exception as exc:
-                # Unexpected compiler/runtime failures may invalidate context;
-                # stop native calls while retaining all candidate results.
-                native_launch_failure = (
-                    f"native launch/sync failed: {type(exc).__name__}: {exc}"
-                )
-                metric.base_miss_reason = native_launch_failure
-                metric.shape_detail["native_status"] = "FAILED_EXECUTION"
-            else:
-                metric.speedup = metric.latency_base / metric.latency
-                metric.shape_detail["native_status"] = "PASS"
-                metric.shape_detail["native_timing"] = self._last_timing
-
+            counts["candidate_pass"] += metric.candidate_status == "PASS"
+            counts["native_pass"] += metric.native_status == "PASS"
+            counts["normalized"] += metric.compared_speedup is not None
+            counts["without_reference"] += (
+                metric.speedup is None and metric.compared_speedup is None
+            )
         print(result)
-        update_result(self.op_name, asdict(result))
-        emit_record_logger(result.to_json())
+        update_result(self.op_name, detail)
+        emit_record_logger(json.dumps(detail))
         if candidate_errors:
             pytest.fail("\n".join(candidate_errors))
 
 
 @pytest.mark.insert_context_kv
-def test_insert_context_kv():
+def test_insert_context_kv(request):
     InsertContextKVBenchmark(
         op_name=OP_NAME,
         torch_op=None,
-        gems_op=flaggems_vllm.insert_context_kv,
+        gems_op=_candidate,
         dtypes=[torch.bfloat16],
         is_inplace=True,
-    ).run()
+    ).run(base_data_source=request.config.getoption("--base-data"))

@@ -2,7 +2,9 @@
 # Copyright 2026 FlagOS Contributors
 """Perf coverage for FlagGems PLE short-conv APIs.
 
-Formal NV baseline is ``ple_conv`` via ``baseline.ple_conv.native()``.
+Formal NV baseline is ``ple_conv`` via ``baseline.ple_conv.native()``, and it
+is only used on NVIDIA. Other vendors ship no native ple_conv, so they report
+FlagGems latency alone and are compared against the NV baseline JSON.
 Legacy ``ple_short_conv_`` has no matching installed-vLLM entrypoint, so its
 benchmark measures FlagGems latency only (no torch reference baseline).
 """
@@ -11,7 +13,7 @@ import pytest
 import torch
 
 from baseline import ple_conv as native_workload
-from flaggems_vllm import ple_conv, ple_short_conv_
+from flaggems_vllm import ple_conv, ple_short_conv_, vendor_name
 
 from . import base
 
@@ -139,7 +141,11 @@ def test_ple_short_conv_perf():
 
 @pytest.mark.ple_conv
 def test_ple_conv_perf():
-    baseline_op = native_workload.native()
+    # Only NVIDIA has a vendor-native ple_conv. Elsewhere the installed vLLM
+    # is the same generic implementation this operator replaces, so timing
+    # against it would report a self-comparison instead of the NV baseline
+    # ratio. Those platforms pass None and compare through --base-data.
+    baseline_op = native_workload.native() if vendor_name == "nvidia" else None
     PLEConvNativeBenchmark(
         op_name="ple_conv",
         torch_op=baseline_op,

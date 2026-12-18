@@ -23,13 +23,26 @@ if triton.__version__ >= "3.4":
     from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_norm_rope import (  # noqa: F401
         fused_norm_rope,
     )
+    from flaggems_vllm.runtime.backend._nvidia.hopper.ops.try_low_latency_gemm import (  # noqa: E501
+        try_low_latency_gemm,
+    )
     from flaggems_vllm.runtime.backend._nvidia.hopper.ops.w8a8_block_matmul import (  # noqa: F401
         w8a8_block_matmul,
     )
 
+from flaggems_vllm.runtime.backend._nvidia.hopper.ops.hc_combine_norm import (
+    hc_combine_norm,
+)
+from flaggems_vllm.runtime.backend._nvidia.hopper.ops.hc_gate_mix import hc_gate_mix
+from flaggems_vllm.runtime.backend._nvidia.hopper.ops.hc_silu import hc_silu
+
 __all__ = [
     "deep_gemm_fp8_o_proj",
     "fused_norm_rope",
+    "hc_combine_norm",
+    "hc_gate_mix",
+    "hc_silu",
+    "try_low_latency_gemm",
     "w8a8_block_matmul",
 ]
 
@@ -42,8 +55,20 @@ if triton.__version__.startswith("3.6."):
     __all__.append(fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert.__name__)
 
 if _triton_version_utils.has_triton_tle(3, 6, 0):
+    from flaggems_vllm.runtime.backend._nvidia.hopper.ops.flash_attn_varlen_func_w8a8_fp8 import (  # noqa: F401
+        flash_attn_varlen_func_w8a8_fp8,
+    )
+    from flaggems_vllm.runtime.backend._nvidia.hopper.ops.megamhc import (  # noqa: F401
+        create_mega_mhc_context,
+        mega_mhc,
+    )
     from flaggems_vllm.runtime.backend._nvidia.hopper.ops.megamoe import (  # noqa: F401
         megamoe_fp8,
     )
 
-    __all__.append("megamoe_fp8")
+    __all__ += [
+        "create_mega_mhc_context",
+        "flash_attn_varlen_func_w8a8_fp8",
+        "mega_mhc",
+        "megamoe_fp8",
+    ]

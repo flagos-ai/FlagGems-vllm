@@ -1,305 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 FlagOS Contributors
-"""PPU KDA projections: fused BF16 decode, PPU BLAS and general Triton paths.
+"""PPU KDA projections implemented with Python dispatch and Triton kernels.
 
-Aligned inference uses two Triton kernels for M<=14, a fused BLAS host entry
-for 15<=M<128, and a packed BLASLt projection plus Triton F_B/output finishing
-for M>=128. F_A remains BF16. PPU-only fixed Triton schedules are measured on
-the shared TP8 suite; Lt selects from 32 compatible heuristics by device,
-shape, alignment and stream mode. No input values or outputs are cached.
-PPU's BLAS _64 stubs and NVIDIA-only kernels must never be called here.
+The aligned BF16 path fuses QKVG/F_A and rounds F_A before F_B. General
+projections retain strided, complex, sparse and differentiable dispatch through
+the shared Python wrappers. No native projection library or extension is used.
 """
 
-import ctypes
 from contextlib import nullcontext
-from functools import lru_cache
 
 import torch
 import triton
 import triton.language as tl
 from torch.autograd import forward_ad
 from torch.sparse import SparseSemiStructuredTensor
+from triton.language.extra import libdevice
 
-from flaggems_vllm.utils import libentry
+from flaggems_vllm.utils import has_triton_tle_attrs, libentry
 
-
-@lru_cache(maxsize=1)
-def _decode_host():
-    """One metadata/allocator/PPU-BLAS entry; no ATen tensor computation."""
-    from pathlib import Path
-
-    from torch.utils.cpp_extension import CUDA_HOME, load_inline
-
-    return load_inline(
-        name="_fg_kda_ppu_decode",
-        cpp_sources=r"""
-#include <ATen/core/Tensor.h>
-#include <ATen/core/grad_mode.h>
-#include <ATen/ops/empty.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <ATen/cuda/EmptyTensor.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <torch/csrc/utils/pybind.h>
-#include <torch/csrc/cuda/Event.h>
-#include <pybind11/stl.h>
-#include <cublas_v2.h>
-#include <cublasLt.h>
-#include <array>
-#include <limits>
-#include <cstring>
-#include <map>
-#include <memory>
-
-static PyTypeObject* event_type = nullptr;
-static void check(cublasStatus_t status) {
-    TORCH_CHECK(status == CUBLAS_STATUS_SUCCESS, "PPU KDA BLAS status ", status);
-}
-
-struct DecodePlan {
-    cublasLtHandle_t handle{};
-    cublasLtMatmulDesc_t op{};
-    cublasLtMatrixLayout_t a{}, b{}, c{};
-    std::vector<cublasLtMatmulHeuristicResult_t> candidates;
-    int best = -1;
-    int device;
-
-    DecodePlan(int device_, int m, const std::array<uint32_t, 3>& alignment) : device(device_) {
-        check(cublasLtCreate(&handle));
-        check(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
-        auto ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
-        check(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)));
-        check(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)));
-        check(cublasLtMatrixLayoutCreate(&a, CUDA_R_16BF, 7168, 6288, 7168));
-        check(cublasLtMatrixLayoutCreate(&b, CUDA_R_16BF, 7168, m, 7168));
-        check(cublasLtMatrixLayoutCreate(&c, CUDA_R_16BF, 6288, m, 6400));
-        cublasLtMatmulPreference_t preference{};
-        check(cublasLtMatmulPreferenceCreate(&preference));
-        size_t budget = 1024 * 1024;
-        check(cublasLtMatmulPreferenceSetAttribute(preference,
-            CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &budget, sizeof(budget)));
-        for (int j = 0; j < 3; ++j) {
-            auto attr = static_cast<cublasLtMatmulPreferenceAttributes_t>(5 + j);
-            check(cublasLtMatmulPreferenceSetAttribute(preference, attr, &alignment[j], sizeof(uint32_t)));
-        }
-        candidates.resize(32);
-        int count = 0;
-        auto status = cublasLtMatmulAlgoGetHeuristic(handle, op, a, b, c, c, preference,
-            candidates.size(), candidates.data(), &count);
-        cublasLtMatmulPreferenceDestroy(preference);
-        check(status);
-        candidates.resize(count);
-        TORCH_CHECK(count, "PPU has no compatible BF16 Lt algorithm");
-    }
-    ~DecodePlan() {
-        try {
-            const c10::cuda::CUDAGuard guard(device);
-            if (a) cublasLtMatrixLayoutDestroy(a);
-            if (b) cublasLtMatrixLayoutDestroy(b);
-            if (c) cublasLtMatrixLayoutDestroy(c);
-            if (op) cublasLtMatmulDescDestroy(op);
-            if (handle) cublasLtDestroy(handle);
-        } catch (...) {}
-    }
-};
-
-using PlanKey = std::tuple<int, int, uint32_t, uint32_t, uint32_t, bool>;
-static auto& decode_plans() {
-    static std::map<PlanKey, std::unique_ptr<DecodePlan>> plans;
-    return plans;
-}
-
-using Result = pybind11::tuple;
-static std::optional<Result> decode(const at::Tensor& x, const at::Tensor& w,
-    const at::Tensor& fb, pybind11::object aux_object, pybind11::sequence events) {
-    if (!x.is_cuda() || x.dim() != 2 || w.dim() != 2 || fb.dim() != 2 ||
-        x.device() != w.device() || x.device() != fb.device() || x.size(0) < 15 ||
-        x.size(1) != 7168 || w.size(0) != 6288 || w.size(1) != 7168 ||
-        fb.size(0) != 1536 || fb.size(1) != 128) return std::nullopt;
-    for (const auto* t : {&x, &w, &fb}) {
-        if (t->scalar_type() != at::kBFloat16 || t->layout() != c10::kStrided ||
-            !t->is_contiguous() || t->is_neg() ||
-            reinterpret_cast<uintptr_t>(t->const_data_ptr()) % 32 ||
-            (at::GradMode::is_enabled() && t->requires_grad())) return std::nullopt;
-    }
-    TORCH_CHECK(events.size() == 2, "KDA expects two events");
-    const c10::cuda::CUDAGuard device_guard(x.device());
-    const int m = x.size(0);
-    at::Tensor q(at::detail::empty_cuda({m, 6144}, at::kBFloat16, x.device(), c10::MemoryFormat::Contiguous));
-    at::Tensor fa(at::detail::empty_cuda({m, 144}, at::kBFloat16, x.device(), c10::MemoryFormat::Contiguous));
-    at::Tensor g(at::detail::empty_cuda({m, 1536}, at::kBFloat16, x.device(), c10::MemoryFormat::Contiguous));
-    at::Tensor packed;
-    if (m >= 128)
-        packed = at::Tensor(at::detail::empty_cuda({m, 6400}, at::kBFloat16,
-            x.device(), c10::MemoryFormat::Contiguous));
-    const auto caller = c10::cuda::getCurrentCUDAStream();
-    std::optional<c10::cuda::CUDAStream> aux;
-    at::cuda::CUDAEvent* fork = nullptr;
-    at::cuda::CUDAEvent* finished = nullptr;
-    if (!aux_object.is_none()) {
-        const auto pointer = aux_object.attr("cuda_stream").cast<uintptr_t>();
-        aux = c10::cuda::getStreamFromExternal(reinterpret_cast<cudaStream_t>(pointer), x.get_device());
-        auto start = events[0], done = events[1];
-        TORCH_CHECK(PyObject_TypeCheck(start.ptr(), event_type) &&
-                    PyObject_TypeCheck(done.ptr(), event_type), "KDA overlap expects CUDA Events");
-        fork = &reinterpret_cast<THCPEvent*>(start.ptr())->cuda_event;
-        finished = &reinterpret_cast<THCPEvent*>(done.ptr())->cuda_event;
-    }
-    DecodePlan* plan = nullptr;
-    if (m >= 128) {
-        const auto align = [](const at::Tensor& t) {
-            auto p = reinterpret_cast<uintptr_t>(t.const_data_ptr());
-            return static_cast<uint32_t>(std::min<uintptr_t>(256, p & -p));
-        };
-        std::array<uint32_t, 3> alignment{align(w), align(x), align(packed)};
-        // The GIL protects the host descriptor cache. No tensors or computed
-        // values are retained, and each invocation owns its workspace.
-        auto key = PlanKey{x.get_device(), m, alignment[0], alignment[1], alignment[2], aux.has_value()};
-        auto& slot = decode_plans()[key];
-        if (!slot) slot = std::make_unique<DecodePlan>(x.get_device(), m, alignment);
-        plan = slot.get();
-    }
-    const float one = 1.f, zero = 0.f;
-    const auto gemm = [&](cublasHandle_t handle, int n, int k, const void* a,
-                          const void* b, int ldb, void* out) {
-        // PPU _64 entry points are stubs. Keep FP32 accumulation and BF16 output.
-        check(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &one,
-            a, CUDA_R_16BF, k, b, CUDA_R_16BF, ldb, &zero, out, CUDA_R_16BF,
-            n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    };
-    const auto launch = [&](const cublasLtMatmulHeuristicResult_t* candidate) {
-        if (aux) {
-            fork->record(caller);
-            if (!plan) fork->block(*aux);
-        }
-        if (candidate) {
-            at::Tensor workspace;
-            void* workspace_ptr = nullptr;
-            if (candidate->workspaceSize) {
-                workspace = at::empty({static_cast<int64_t>(candidate->workspaceSize)},
-                    x.options().dtype(at::kByte));
-                workspace_ptr = workspace.mutable_data_ptr();
-            }
-            check(cublasLtMatmul(plan->handle, plan->op, &one, w.const_data_ptr(), plan->a,
-                x.const_data_ptr(), plan->b, &zero, packed.mutable_data_ptr(), plan->c,
-                packed.mutable_data_ptr(), plan->c, &candidate->algo, workspace_ptr,
-                candidate->workspaceSize, caller.stream()));
-            return;
-        } else {
-            gemm(at::cuda::getCurrentCUDABlasHandle(), 6144, 7168,
-                w.const_data_ptr(), x.const_data_ptr(), 7168, q.mutable_data_ptr());
-        }
-        const auto gates = [&]() {
-            auto handle = at::cuda::getCurrentCUDABlasHandle();
-            const auto* gate = static_cast<const char*>(w.const_data_ptr()) + 6144LL * 7168 * 2;
-            gemm(handle, 144, 7168, gate, x.const_data_ptr(), 7168, fa.mutable_data_ptr());
-            gemm(handle, 1536, 128, fb.const_data_ptr(), fa.const_data_ptr(), 144, g.mutable_data_ptr());
-        };
-        if (aux) {
-            const c10::cuda::CUDAStreamGuard guard(*aux);
-            try {
-                gates();
-            } catch (...) {
-                finished->record(*aux);
-                finished->block(caller);
-                throw;
-            }
-            finished->record(*aux);
-            finished->block(caller);
-        } else gates();
-    };
-    if (plan && plan->best < 0) {
-        at::cuda::CUDAEvent begin(cudaEventDefault), end(cudaEventDefault);
-        float best_time = std::numeric_limits<float>::infinity();
-        for (size_t j = 0; j < plan->candidates.size(); ++j) {
-            const auto& candidate = plan->candidates[j];
-            if (candidate.state != CUBLAS_STATUS_SUCCESS) continue;
-            launch(&candidate);
-            launch(&candidate);
-            end.record(caller);
-            end.synchronize();
-            float elapsed = 0.f;
-            for (int sample = 0; sample < 5; ++sample) {
-                // Match the benchmark's device-idle boundary outside timing.
-                C10_CUDA_CHECK(cudaDeviceSynchronize());
-                begin.record(caller);
-                launch(&candidate);
-                end.record(caller);
-                end.synchronize();
-                elapsed += begin.elapsed_time(end);
-            }
-            if (elapsed < best_time) {
-                best_time = elapsed;
-                plan->best = j;
-            }
-        }
-        TORCH_CHECK(plan->best >= 0, "No usable PPU BF16 Lt algorithm");
-    }
-    launch(plan ? &plan->candidates[plan->best] : nullptr);
-    auto beta = fa.as_strided({m, 12}, {144, 1}, 128);
-    if (plan) return pybind11::make_tuple(q, g, beta, packed);
-    return pybind11::make_tuple(q, g, beta);
-}
-
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    auto event_class = pybind11::module_::import("torch").attr("cuda").attr("Event");
-    event_type = reinterpret_cast<PyTypeObject*>(event_class.ptr());
-    m.attr("_event_type") = event_class;
-    m.def("decode", &decode);
-    m.def("configurations", []() {
-        pybind11::list result;
-        for (const auto& [key, plan] : decode_plans()) {
-            if (plan->best < 0) continue;
-            const auto& chosen = plan->candidates[plan->best];
-            std::array<uint64_t, 8> algorithm{};
-            static_assert(sizeof(algorithm) == sizeof(chosen.algo));
-            std::memcpy(algorithm.data(), &chosen.algo, sizeof(algorithm));
-            pybind11::dict row;
-            row["device"] = std::get<0>(key);
-            row["tokens"] = std::get<1>(key);
-            row["aux_stream"] = std::get<5>(key);
-            row["candidate_count"] = plan->candidates.size();
-            row["chosen_index"] = plan->best;
-            row["workspace_bytes"] = chosen.workspaceSize;
-            row["projection_width"] = 6288;
-            row["packed_row_stride"] = 6400;
-            row["algorithm"] = algorithm;
-            result.append(row);
-        }
-        return result;
-    });
-}
-""",
-        no_implicit_headers=True,
-        with_cuda=True,
-        extra_cflags=["-O3"],
-        extra_ldflags=[f"-L{Path(CUDA_HOME) / 'lib64'}", "-lcublas", "-lcublasLt"],
-    )
-
-
-@libentry()
-@triton.jit
-def _packed_finish(P, FB, Q, BETA, G, M: tl.constexpr):
-    # Packed contains a BF16 F_A intermediate. Copy the complete F_A allocation
-    # through the beta view's storage, preserving its stride and offset.
-    pid = tl.program_id(0)
-    NC: tl.constexpr = tl.cdiv(M * 6288, 1024)
-    if pid < NC:
-        i = pid.to(tl.int64) * 1024 + tl.arange(0, 1024)
-        row, col = i // 6288, i % 6288
-        value = tl.load(P + row * 6400 + col, i < M * 6288, 0)
-        tl.store(Q + row * 6144 + col, value, (i < M * 6288) & (col < 6144))
-        tl.store(
-            BETA - 128 + row * 144 + col - 6144, value, (i < M * 6288) & (col >= 6144)
-        )
-    else:
-        gate = pid - NC
-        rows = (gate // 24) * 32 + tl.arange(0, 32)
-        cols = (gate % 24) * 64 + tl.arange(0, 64)
-        k = tl.arange(0, 128)
-        a = tl.load(P + rows[:, None] * 6400 + 6144 + k[None, :], rows[:, None] < M, 0)
-        b = tl.load(FB + cols[None, :] * 128 + k[:, None])
-        acc = tl.dot(a, b)
-        tl.store(G + rows[:, None] * 1536 + cols[None, :], acc, rows[:, None] < M)
+if has_triton_tle_attrs(("load",), 3, 6, 0):
+    import triton.experimental.tle.language as tle
+else:
+    tle = None
 
 
 @libentry()
@@ -347,8 +69,9 @@ def _decode_input(
         # Preserve a vector FP32 reduction for the narrow gate projection;
         # tensor MMA loses the small terms in the native cancellation cases.
         gate = pid - NQ
-        gate_rows = (gate // 35) * GM + tl.arange(0, GM)
-        gate_cols = (gate % 35) * 4 + tl.arange(0, 4)
+        NG: tl.constexpr = 35
+        gate_rows = (gate // NG) * GM + tl.arange(0, GM)
+        gate_cols = (gate % NG) * 4 + tl.arange(0, 4)
         GK: tl.constexpr = 512 if M == 1 else 256
         gate_kk = tl.arange(0, GK)
         gate_acc = tl.full((GM, 4, GK), 0, tl.float32)
@@ -371,6 +94,90 @@ def _decode_input(
 
 
 @libentry()
+@triton.jit(do_not_specialize=["k_tiles"])
+def _decode_input_large(
+    X,
+    W,
+    Q,
+    FA,
+    k_tiles,
+    M: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    GBM: tl.constexpr,
+    GBN: tl.constexpr,
+    LOAD_MODE: tl.constexpr,
+    RUNTIME_LOOP: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    NQ: tl.constexpr = tl.cdiv(M, BM) * (6144 // BN)
+    if pid < NQ:
+        # Keep different row blocks adjacent to reuse the same weight tile.
+        pm = pid % tl.cdiv(M, BM)
+        pn = pid // tl.cdiv(M, BM)
+        ap = tl.make_block_ptr(
+            X,
+            shape=(M, 7168),
+            strides=(7168, 1),
+            offsets=(pm * BM, 0),
+            block_shape=(BM, BK),
+            order=(1, 0),
+        )
+        bp = tl.make_block_ptr(
+            W,
+            shape=(7168, 6144),
+            strides=(1, 7168),
+            offsets=(0, pn * BN),
+            block_shape=(BK, BN),
+            order=(0, 1),
+        )
+        acc = tl.full((BM, BN), 0, tl.float32)
+        tiles = k_tiles if RUNTIME_LOOP else 7168 // BK
+        for _ in tl.range(tiles, loop_unroll_factor=1):
+            if LOAD_MODE & 1:
+                if M % BM == 0:
+                    a = tle.load(ap, is_async=True)
+                else:
+                    a = tle.load(
+                        ap, is_async=True, boundary_check=(0,), padding_option="zero"
+                    )
+            else:
+                if M % BM == 0:
+                    a = tl.load(ap)
+                else:
+                    a = tl.load(ap, boundary_check=(0,), padding_option="zero")
+            if LOAD_MODE & 2:
+                b = tle.load(bp, is_async=True)
+            else:
+                b = tl.load(bp)
+            acc = tl.dot(a, b, acc)
+            ap = tl.advance(ap, (0, BK))
+            bp = tl.advance(bp, (BK, 0))
+        rows = pm * BM + tl.arange(0, BM)
+        cols = pn * BN + tl.arange(0, BN)
+        tl.store(Q + rows[:, None] * 6144 + cols[None, :], acc, rows[:, None] < M)
+    else:
+        gate = pid - NQ
+        part = gate % 56
+        tile = gate // 56
+        NG: tl.constexpr = (144 + GBN - 1) // GBN
+        gr = (tile // NG) * GBM + tl.arange(0, GBM)
+        gc = (tile % NG) * GBN + tl.arange(0, GBN)
+        gk = part * 128 + tl.arange(0, 128)
+        ga = tl.load(X + gr[:, None] * 7168 + gk[None, :], gr[:, None] < M, 0)
+        gb = tl.load(
+            W + (6144 + gc[None, :]) * 7168 + gk[:, None], gc[None, :] < 144, 0
+        )
+        gate_acc = tl.dot(ga, gb)
+        tl.store(
+            FA + (part * M + gr[:, None]) * 144 + gc[None, :],
+            gate_acc,
+            (gr[:, None] < M) & (gc[None, :] < 144),
+        )
+
+
+@libentry()
 @triton.jit
 def _decode_output(
     FA, FB, G, M: tl.constexpr, FS: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr
@@ -388,6 +195,23 @@ def _decode_output(
     )
 
 
+_decode_launchers = {}
+
+
+def _launch_decode(kernel, grid, tensors, *meta, num_stages=3):
+    # Cache executable/launch metadata only. Every call supplies its own tensors
+    # and obtains Triton's current stream; allocations and values are never kept.
+    key = (kernel, tensors[0].device.index, grid, meta, num_stages)
+    launcher = _decode_launchers.get(key)
+    if launcher is None:
+        compiled, _ = kernel[grid](*tensors, *meta, num_warps=4, num_stages=num_stages)
+        if len(_decode_launchers) >= 256:
+            _decode_launchers.pop(next(iter(_decode_launchers)))
+        _decode_launchers[key] = compiled[grid]
+    else:
+        launcher(*tensors, *meta)
+
+
 def _decode_small(x, weight, fb):
     # Fixed PPU-only schedules measured on all TP8 M=1..14 points. NVIDIA's
     # autotune configuration is unaffected. F_A keeps its vector FP32 order.
@@ -396,32 +220,92 @@ def _decode_small(x, weight, fb):
     q = torch.empty((m, 6144), device=x.device, dtype=x.dtype)
     fa = torch.empty((m, fs), device=x.device, dtype=x.dtype)
     g = torch.empty((m, 1536), device=x.device, dtype=x.dtype)
-    bm = 16 if m <= 8 else 32
-    gm = min(triton.next_power_of_2(m), 8)
+    bm = 16
+    gm = min(triton.next_power_of_2(m), 8) if m <= 8 else 4
     bk = 64 if m <= 8 else 128
     nq = 1536 if m == 1 else triton.cdiv(m, bm) * 96
-    _decode_input[(nq + triton.cdiv(m, gm) * 35,)](
-        x,
-        weight,
-        q,
-        fa,
+    _launch_decode(
+        _decode_input,
+        (nq + triton.cdiv(m, gm) * 35, 1, 1),
+        (x, weight, q, fa),
         m,
         bm,
         64,
         bk,
         fs,
         gm,
-        num_warps=4,
     )
-    _decode_output[(triton.cdiv(m, bm), triton.cdiv(1536, 64))](
-        fa,
-        fb,
-        g,
+    _launch_decode(
+        _decode_output,
+        (triton.cdiv(m, bm), 24, 1),
+        (fa, fb, g),
         m,
         fs,
         bm,
         64,
-        num_warps=4,
+    )
+    return q, g, fa[:, 128:140]
+
+
+def _decode_schedule(m):
+    # Fixed schedules measured on PPU-ZW810E. Small matrices benefit from
+    # ordinary loads; larger ones overlap input loads with tensor MMA.
+    if m <= 32:
+        bm, bn, bk = (16 if m <= 16 else 32), 64, 128
+        gm, gn, mode, runtime, stages = 16, 64, 0, False, 3
+    elif m <= 64:
+        bm, bn, bk = 64, 128, 64
+        gm, gn, mode, runtime, stages = 32, 32, 1, True, 4
+    else:
+        bm, bn, bk = 64, 128, 64
+        gm, gn, mode, runtime, stages = 128, 32, 3, False, 3
+    if tle is None:
+        mode = 0
+    return bm, bn, bk, gm, gn, mode, runtime, stages
+
+
+def _decode_large(x, weight, fb):
+    m = x.size(0)
+    q = torch.empty((m, 6144), device=x.device, dtype=x.dtype)
+    fa = torch.empty((m, 144), device=x.device, dtype=x.dtype)
+    g = torch.empty((m, 1536), device=x.device, dtype=x.dtype)
+    bm, bn, bk, gm, gn, mode, runtime, stages = _decode_schedule(m)
+    splits = 56
+    partial = torch.empty((splits, m, 144), device=x.device, dtype=torch.float32)
+    nq = triton.cdiv(m, bm) * (6144 // bn)
+    _launch_decode(
+        _decode_input_large,
+        (nq + triton.cdiv(m, gm) * triton.cdiv(144, gn) * splits, 1, 1),
+        (x, weight, q, partial),
+        7168 // bk,
+        m,
+        bm,
+        bn,
+        bk,
+        gm,
+        gn,
+        mode,
+        runtime,
+        num_stages=stages,
+    )
+    # Reduce F_A once. Repeating all 56 partitions in every F_B tile spills
+    # registers and multiplies the workspace traffic for larger batches.
+    _launch_decode(
+        _split_reduce,
+        (triton.cdiv(m * 144, 256), 1, 1),
+        (partial, fa),
+        m * 144,
+        splits,
+        256,
+    )
+    _launch_decode(
+        _decode_output,
+        (triton.cdiv(m, 32), 24, 1),
+        (fa, fb, g),
+        m,
+        144,
+        32,
+        64,
     )
     return q, g, fa[:, 128:140]
 
@@ -506,6 +390,55 @@ def _triton_projection(x, weight, *, physical=False):
 
 @libentry()
 @triton.jit
+def _vector_projection(
+    X,
+    W,
+    OUT,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    XS: tl.constexpr,
+    XK: tl.constexpr,
+    WS: tl.constexpr,
+    WK: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    RTZ: tl.constexpr = False,
+    TF32: tl.constexpr = False,
+    ORDER: tl.constexpr = 1,
+):
+    row = tl.program_id(0)
+    cols = tl.program_id(1) * BN + tl.arange(0, BN)
+    kk = tl.arange(0, BK)
+    acc = tl.full((BN, BK), 0, tl.float32)
+    for base in range(tl.cdiv(K, BK)):
+        k = (base // ORDER) * (BK * ORDER) + kk * ORDER + base % ORDER
+        a = tl.load(X + row * XS + k * XK, k < K, 0).to(tl.float32)
+        b = tl.load(
+            W + cols[:, None] * WS + k[None, :] * WK,
+            (cols[:, None] < N) & (k[None, :] < K),
+            0,
+        ).to(tl.float32)
+        if TF32:
+            a = ((a.to(tl.int32, bitcast=True) + 4096) & -8192).to(
+                tl.float32, bitcast=True
+            )
+            b = ((b.to(tl.int32, bitcast=True) + 4096) & -8192).to(
+                tl.float32, bitcast=True
+            )
+        if RTZ == 1:
+            acc = libdevice.fma_rz(a[None, :], b, acc)
+        elif RTZ == 2:
+            acc = libdevice.add_rz(libdevice.mul_rn(a[None, :], b), acc)
+        elif RTZ == 3:
+            acc = libdevice.add_rz(libdevice.mul_rz(a[None, :], b), acc)
+        else:
+            acc = tl.fma(a[None, :], b, acc)
+    tl.store(OUT + row * N + cols, tl.sum(acc, 1), cols < N)
+
+
+@libentry()
+@triton.jit
 def _float_copy(
     X,
     OUT,
@@ -521,195 +454,310 @@ def _float_copy(
 
 
 def _fp32_projection(x, weight, *, physical=True):
-    operands = []
-    for tensor in (x, weight):
-        if not physical and (tensor.is_neg() or tensor.is_conj()):
-            tensor = tensor.clone()
-        value = torch.empty(tensor.shape, device=tensor.device, dtype=torch.float32)
-        _float_copy[(triton.cdiv(tensor.numel(), 256),)](
-            tensor,
-            value,
-            *tensor.shape,
-            *tensor.stride(),
-            256,
-        )
-        operands.append(value)
-    result = _real_projection(*operands)
-    return torch.empty(result.shape, device=x.device, dtype=x.dtype).copy_(result)
-
-
-@lru_cache(None)
-def _gemm(dtype):
-    library = ctypes.CDLL(f"libcublas.so.{torch.version.cuda.split('.')[0]}")
-    ptr, integer = ctypes.c_void_p, ctypes.c_int
-    if dtype in (torch.float16, torch.bfloat16):
-        fn = library.cublasGemmEx
-        fn.argtypes = (
-            ptr,
-            integer,
-            integer,
-            integer,
-            integer,
-            integer,
-            ptr,
-            ptr,
-            integer,
-            integer,
-            ptr,
-            integer,
-            integer,
-            ptr,
-            ptr,
-            integer,
-            integer,
-            integer,
-            integer,
-        )
-    else:
-        fn = getattr(
-            library, "cublasSgemm_v2" if dtype == torch.float32 else "cublasDgemm_v2"
-        )
-        fn.argtypes = (
-            ptr,
-            integer,
-            integer,
-            integer,
-            integer,
-            integer,
-            ptr,
-            ptr,
-            integer,
-            ptr,
-            integer,
-            ptr,
-            ptr,
-            integer,
-        )
-    fn.restype = integer
-    return fn
-
-
-@lru_cache(None)
-def _batched_gemm(dtype):
-    lib = ctypes.CDLL(f"libcublas.so.{torch.version.cuda.split('.')[0]}")
-    fn = getattr(
-        lib,
-        (
-            "cublasSgemmStridedBatched"
-            if dtype == torch.float32
-            else "cublasDgemmStridedBatched"
-        ),
+    if not physical:
+        x = x.clone() if x.is_neg() or x.is_conj() else x
+        weight = weight.clone() if weight.is_neg() or weight.is_conj() else weight
+    m, k = x.shape
+    n = weight.size(0)
+    out = torch.empty((m, n), device=x.device, dtype=x.dtype)
+    _vector_projection[(m, triton.cdiv(n, 4))](
+        x,
+        weight,
+        out,
+        m,
+        n,
+        k,
+        *x.stride(),
+        *weight.stride(),
+        4,
+        256,
+        num_warps=4,
     )
-    p, i, s = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64
-    fn.argtypes = (p, i, i, i, i, i, p, p, i, s, p, i, s, p, p, i, s, i)
-    fn.restype = i
-    return fn
+    return out
 
 
-@lru_cache(None)
-def autocast_cache():
-    # A zero-element token tracks the native cache lifetime. Only copies and
-    # allocations are involved; no target input is computed by PyTorch.
-    from torch.utils.cpp_extension import load_inline
+@libentry()
+@triton.jit
+def _matmul_kernel(
+    X,
+    W,
+    OUT,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    XS: tl.constexpr,
+    XK: tl.constexpr,
+    WS: tl.constexpr,
+    WK: tl.constexpr,
+    XB: tl.constexpr,
+    WB: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    PRECISION: tl.constexpr = "ieee",
+    REVERSE: tl.constexpr = False,
+    SPLITS: tl.constexpr = 1,
+    ACC16: tl.constexpr = False,
+):
+    rows = tl.program_id(0) * BM + tl.arange(0, BM)
+    cols = tl.program_id(1) * BN + tl.arange(0, BN)
+    kk = tl.arange(0, BK)
+    batch = tl.program_id(2) // SPLITS
+    part = tl.program_id(2) % SPLITS
+    CHUNK: tl.constexpr = ((K + SPLITS * BK - 1) // (SPLITS * BK)) * BK
+    acc = tl.full(
+        (BN, BM) if REVERSE else (BM, BN), 0, tl.float16 if ACC16 else tl.float32
+    )
+    for base in range(CHUNK // BK):
+        k = part * CHUNK + base * BK + kk
+        a = tl.load(
+            X + batch * XB + rows[:, None] * XS + k[None, :] * XK,
+            (rows[:, None] < M) & (k[None, :] < K),
+            0,
+        )
+        b = tl.load(
+            W + batch * WB + cols[None, :] * WS + k[:, None] * WK,
+            (cols[None, :] < N) & (k[:, None] < K),
+            0,
+        )
+        if PRECISION == "tf32" and X.dtype.element_ty == tl.float32:
+            a = ((a.to(tl.int32, bitcast=True) + 4096) & -8192).to(
+                tl.float32, bitcast=True
+            )
+            b = ((b.to(tl.int32, bitcast=True) + 4096) & -8192).to(
+                tl.float32, bitcast=True
+            )
+        if REVERSE:
+            acc = tl.dot(
+                tl.trans(b),
+                tl.trans(a),
+                acc,
+                input_precision=PRECISION,
+                out_dtype=tl.float16 if ACC16 else tl.float32,
+            )
+        else:
+            acc = tl.dot(
+                a,
+                b,
+                acc,
+                input_precision=PRECISION,
+                out_dtype=tl.float16 if ACC16 else tl.float32,
+            )
+    if REVERSE:
+        acc = tl.trans(acc)
+    tl.store(
+        OUT + ((batch * SPLITS + part) * M + rows[:, None]) * N + cols[None, :],
+        acc,
+        (rows[:, None] < M) & (cols[None, :] < N),
+    )
 
-    return load_inline(
-        name="_fg_kda_ppu_cache",
-        cpp_sources=r"""
-#include <ATen/autocast_mode.h>
-#include <ATen/core/Tensor.h>
-#include <torch/csrc/utils/pybind.h>
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("cache_token", [](const at::Tensor& t) {
-        TORCH_CHECK(t.numel() == 0 && t.is_cuda());
-        return at::autocast::cached_cast(at::autocast::get_autocast_dtype(at::kCUDA), t);
-    });
-}
-""",
-        no_implicit_headers=True,
-        extra_cflags=["-O0"],
+
+@libentry()
+@triton.jit
+def _split_reduce(
+    P, OUT, SIZE: tl.constexpr, SPLITS: tl.constexpr, BLOCK: tl.constexpr
+):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    # PPU's FP16 accumulation mode also rounds each split-K reduction step
+    # to FP16. Widening those partial sums changes the following F_B result.
+    value = tl.full((BLOCK,), 0, P.dtype.element_ty)
+    for part in tl.static_range(SPLITS):
+        value = (
+            value.to(tl.float32)
+            + tl.load(P + part * SIZE + i, i < SIZE, 0).to(tl.float32)
+        ).to(P.dtype.element_ty)
+    tl.store(OUT + i, value, i < SIZE)
+
+
+@libentry()
+@triton.jit
+def _fp32_mma_projection(
+    X,
+    W,
+    OUT,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    XS: tl.constexpr,
+    XK: tl.constexpr,
+    WS: tl.constexpr,
+    WK: tl.constexpr,
+    XB: tl.constexpr,
+    WB: tl.constexpr,
+    SPLITS: tl.constexpr = 1,
+    TF32: tl.constexpr = False,
+):
+    lane = tl.arange(0, 128)
+    r = tl.program_id(0) * 16 + (lane % 32) // 4
+    c = tl.program_id(1) * 64 + (lane // 32) * 16 + (lane % 32) // 4
+    batch = tl.program_id(2) // SPLITS
+    part = tl.program_id(2) % SPLITS
+    CHUNK: tl.constexpr = ((K + SPLITS * 4 - 1) // (SPLITS * 4)) * 4
+    c0 = tl.full((128,), 0, tl.float32)
+    c1 = tl.full((128,), 0, tl.float32)
+    c2 = tl.full((128,), 0, tl.float32)
+    c3 = tl.full((128,), 0, tl.float32)
+    c4 = tl.full((128,), 0, tl.float32)
+    c5 = tl.full((128,), 0, tl.float32)
+    c6 = tl.full((128,), 0, tl.float32)
+    c7 = tl.full((128,), 0, tl.float32)
+    for base in range(CHUNK // 4):
+        k = part * CHUNK + base * 4 + lane % 4
+        a0 = tl.load(X + batch * XB + r * XS + k * XK, (r < M) & (k < K), 0)
+        a1 = tl.load(X + batch * XB + (r + 8) * XS + k * XK, (r + 8 < M) & (k < K), 0)
+        b0 = tl.load(W + batch * WB + c * WS + k * WK, (c < N) & (k < K), 0)
+        b1 = tl.load(W + batch * WB + (c + 8) * WS + k * WK, (c + 8 < N) & (k < K), 0)
+        if TF32:
+            a0 = ((a0.to(tl.int32, bitcast=True) + 4096) & -8192).to(
+                tl.float32, bitcast=True
+            )
+            a1 = ((a1.to(tl.int32, bitcast=True) + 4096) & -8192).to(
+                tl.float32, bitcast=True
+            )
+            b0 = ((b0.to(tl.int32, bitcast=True) + 4096) & -8192).to(
+                tl.float32, bitcast=True
+            )
+            b1 = ((b1.to(tl.int32, bitcast=True) + 4096) & -8192).to(
+                tl.float32, bitcast=True
+            )
+        c0, c1, c2, c3, c4, c5, c6, c7 = tl.inline_asm_elementwise(
+            "ppu.mma.sync.aligned.m16n16k4.row.col.f32.f32.f32.f32 "
+            "{ $0, $1, $2, $3, $4, $5, $6, $7 }, "
+            "{ $8, $9 }, { $10, $11 }, "
+            "{ $12, $13, $14, $15, $16, $17, $18, $19 };",
+            constraints="=f,=f,=f,=f,=f,=f,=f,=f,r,r,r,r,0,1,2,3,4,5,6,7",
+            args=(
+                a0.to(tl.int32, bitcast=True),
+                a1.to(tl.int32, bitcast=True),
+                b0.to(tl.int32, bitcast=True),
+                b1.to(tl.int32, bitcast=True),
+                c0,
+                c1,
+                c2,
+                c3,
+                c4,
+                c5,
+                c6,
+                c7,
+            ),
+            dtype=(
+                tl.float32,
+                tl.float32,
+                tl.float32,
+                tl.float32,
+                tl.float32,
+                tl.float32,
+                tl.float32,
+                tl.float32,
+            ),
+            is_pure=True,
+            pack=1,
+        )
+    out_col = tl.program_id(1) * 64 + (lane // 32) * 16 + lane % 4
+    base_out = OUT + (batch * SPLITS + part) * M * N
+    tl.store(base_out + r * N + (out_col + 0), c0, (r < M) & ((out_col + 0) < N))
+    tl.store(base_out + r * N + (out_col + 4), c1, (r < M) & ((out_col + 4) < N))
+    tl.store(base_out + r * N + (out_col + 8), c2, (r < M) & ((out_col + 8) < N))
+    tl.store(base_out + r * N + (out_col + 12), c3, (r < M) & ((out_col + 12) < N))
+    tl.store(
+        base_out + (r + 8) * N + (out_col + 0), c4, ((r + 8) < M) & ((out_col + 0) < N)
+    )
+    tl.store(
+        base_out + (r + 8) * N + (out_col + 4), c5, ((r + 8) < M) & ((out_col + 4) < N)
+    )
+    tl.store(
+        base_out + (r + 8) * N + (out_col + 8), c6, ((r + 8) < M) & ((out_col + 8) < N)
+    )
+    tl.store(
+        base_out + (r + 8) * N + (out_col + 12),
+        c7,
+        ((r + 8) < M) & ((out_col + 12) < N),
     )
 
 
 def _real_projection(x, weight):
-    from flaggems_vllm.ops.run_kda_projection_overlap import (
-        _blas_operand,
-        _lt_projection,
-    )
-
     x = x.clone() if x.is_neg() or x.is_conj() else x
     weight = weight.clone() if weight.is_neg() or weight.is_conj() else weight
+    if x.dtype == torch.float64:
+        if x.ndim == 3:
+            out = torch.empty(
+                (*x.shape[:-1], weight.size(-2)), device=x.device, dtype=x.dtype
+            )
+            for batch in range(x.size(0)):
+                out[batch].copy_(_triton_projection(x[batch], weight[batch]))
+            return out
+        return _triton_projection(x, weight)
     m, k = x.shape[-2:]
     n = weight.size(-2)
     out = torch.empty((*x.shape[:-1], n), device=x.device, dtype=x.dtype)
-    a, ta, lda = _blas_operand(weight, transpose=False)
-    b, tb, ldb = _blas_operand(x, transpose=True)
-    # Query backend state only; no tensor computation.
-    preferred = torch.backends.cuda.preferred_blas_library()  # allow-torch-compute
-    if (
-        x.dtype in (torch.float32, torch.float64)
-        and preferred == torch._C._BlasBackend.Cublaslt
-    ):
-        if _lt_projection(a, b, out, ta, tb, lda, ldb, k, workspace_size=1024 * 1024):
-            return out
-    header = (torch.cuda.current_blas_handle(), ta, tb, n, m, k)
-    if x.ndim == 3:
-        scalar = ctypes.c_double if x.dtype == torch.float64 else ctypes.c_float
-        alpha, beta = scalar(1), scalar(0)
-        rc = _batched_gemm(x.dtype)(
-            *header,
-            ctypes.byref(alpha),
-            a.data_ptr(),
-            lda,
-            a.stride(0),
-            b.data_ptr(),
-            ldb,
-            b.stride(0),
-            ctypes.byref(beta),
-            out.data_ptr(),
-            n,
-            out.stride(0),
-            x.size(0),
+    narrow = n <= 256 and x.ndim == 2
+    # Lt uses 128-value K partitions for FP32 F_A, while the legacy path and
+    # narrower output projections use 64. Short F_A reductions stay unsplit.
+    # Preserve those orders for cancellation and sparse/dense composition.
+    chunk = 128
+    if x.dtype == torch.float32:
+        chunk = 64
+        if narrow and n > 64:
+            # Runtime policy metadata only; this does not invoke BLAS compute.
+            blas = torch.backends.cuda.preferred_blas_library()  # allow-torch-compute
+            if k <= 128 or blas.name == "Cublaslt":
+                chunk = 128
+    splits = triton.cdiv(k, chunk) if narrow and k >= 2 * chunk else 1
+    acc16 = (
+        x.dtype == torch.float16 and torch.backends.cuda.matmul.allow_fp16_accumulation
+    )
+    partial = (
+        torch.empty(
+            (splits, m, n),
+            device=x.device,
+            dtype=torch.float16 if acc16 else torch.float32,
         )
-    elif x.dtype in (torch.float16, torch.bfloat16):
-        reduced = (
-            x.dtype == torch.float16
-            and torch.backends.cuda.matmul.allow_fp16_accumulation
-        )
-        alpha = ctypes.c_uint16(0x3C00) if reduced else ctypes.c_float(1)
-        beta = ctypes.c_uint16(0) if reduced else ctypes.c_float(0)
-        dtype = 2 if x.dtype == torch.float16 else 14
-        rc = _gemm(x.dtype)(
-            *header,
-            ctypes.byref(alpha),
-            a.data_ptr(),
-            dtype,
-            lda,
-            b.data_ptr(),
-            dtype,
-            ldb,
-            ctypes.byref(beta),
-            out.data_ptr(),
-            dtype,
+        if splits > 1
+        else out
+    )
+    grid = (
+        triton.cdiv(m, 16),
+        triton.cdiv(n, 64),
+        (x.size(0) if x.ndim == 3 else 1) * splits,
+    )
+    if x.dtype == torch.float32 and not torch.backends.cuda.matmul.allow_tf32:
+        _fp32_mma_projection[grid](
+            x,
+            weight,
+            partial,
+            m,
             n,
-            64 if reduced else 68,
-            99,
+            k,
+            *x.stride()[-2:],
+            *weight.stride()[-2:],
+            x.stride(0) if x.ndim == 3 else 0,
+            weight.stride(0) if weight.ndim == 3 else 0,
+            splits,
+            False,
+            num_warps=4,
         )
     else:
-        scalar = ctypes.c_double if x.dtype == torch.float64 else ctypes.c_float
-        alpha, beta = scalar(1), scalar(0)
-        rc = _gemm(x.dtype)(
-            *header,
-            ctypes.byref(alpha),
-            a.data_ptr(),
-            lda,
-            b.data_ptr(),
-            ldb,
-            ctypes.byref(beta),
-            out.data_ptr(),
+        _matmul_kernel[grid](
+            x,
+            weight,
+            partial,
+            m,
             n,
+            k,
+            *x.stride()[-2:],
+            *weight.stride()[-2:],
+            x.stride(0) if x.ndim == 3 else 0,
+            weight.stride(0) if weight.ndim == 3 else 0,
+            16,
+            64,
+            32,
+            PRECISION="tf32" if x.dtype == torch.float32 else "ieee",
+            SPLITS=splits,
+            ACC16=acc16,
+            num_warps=4,
         )
-    if rc:
-        raise RuntimeError(f"PPU BLAS projection failed with status {rc}")
+    if splits > 1:
+        _split_reduce[(triton.cdiv(m * n, 256),)](partial, out, m * n, splits, 256)
     return out
 
 
@@ -1046,48 +1094,6 @@ def run_kda_projection_overlap(
     hidden_states, packed_weight, f_b_weight, aux_stream, events
 ):
     x, weight, fb = hidden_states, packed_weight, f_b_weight
-    if (
-        type(x) is torch.Tensor
-        and type(weight) is torch.Tensor
-        and type(fb) is torch.Tensor
-        and x.dtype == torch.bfloat16
-        and x.ndim == 2
-        and x.size(0) >= 15
-        and x.device.type == "cuda"
-        and not torch.compiler.is_compiling()
-        and not torch.jit.is_tracing()
-        and not torch._C._are_functorch_transforms_active()
-        and not torch._C._len_torch_dispatch_stack()
-        and forward_ad._current_level < 0
-        and not torch.is_autocast_enabled("cuda")  # allow-torch-compute
-    ):
-        if aux_stream is not None and aux_stream.device != x.device:
-            raise ValueError("aux_stream must belong to the input device")
-        result = _decode_host().decode(x, weight, fb, aux_stream, events)
-        if result is not None:
-            if len(result) == 4:
-                q, g, beta, packed = result
-                m = x.size(0)
-                with (
-                    torch.cuda.device(x.device)
-                    if torch.cuda.current_device() != x.device.index
-                    else nullcontext()
-                ):
-                    _packed_finish[
-                        (triton.cdiv(m * 6288, 1024) + triton.cdiv(m, 32) * 24,)
-                    ](
-                        packed,
-                        fb,
-                        q,
-                        beta,
-                        g,
-                        m,
-                        num_warps=4,
-                    )
-                    if aux_stream is not None:
-                        events[1].record()
-                return q, g, beta
-            return result
     if x.device.type != "cuda":
         raise NotImplementedError("KDA projection requires a PPU device")
     if x.ndim != 2 or weight.ndim != 2 or fb.ndim != 2:
@@ -1112,8 +1118,7 @@ def run_kda_projection_overlap(
         raise ValueError("Small-M KDA kernels require dense BF16 storage")
 
     if (
-        m <= 14
-        and x.dtype == weight.dtype == fb.dtype == torch.bfloat16
+        x.dtype == weight.dtype == fb.dtype == torch.bfloat16
         and x.size(1) == 7168
         and weight.shape == (6288, 7168)
         and fb.shape == (1536, 128)
@@ -1139,7 +1144,11 @@ def run_kda_projection_overlap(
             if torch.cuda.current_device() != x.device.index
             else nullcontext()
         ):
-            return _decode_small(x, weight, fb)
+            return (
+                _decode_small(x, weight, fb)
+                if m <= 14
+                else _decode_large(x, weight, fb)
+            )
 
     from flaggems_vllm.ops.run_kda_projection_overlap import (
         _autocast_operand,
