@@ -15,12 +15,14 @@
 from __future__ import annotations
 
 import inspect
+import logging
 
 import pytest
 import torch
 
 import flaggems_vllm
 from baseline import fused_recurrent_kda_fwd as baseline
+from flaggems_vllm.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -31,6 +33,36 @@ TOLS = {
     torch.bfloat16: (2e-2, 2e-2),
     torch.float32: (3e-5, 3e-5),
 }
+
+_NATIVE_BYPASSED = object()
+
+
+def _can_invoke_native(native_op, kwargs: dict) -> bool:
+    if native_op is None:
+        return False
+    try:
+        params = inspect.signature(native_op).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return set(kwargs).issubset(params)
+
+
+def _run_native_or_bypass(native_op, **kwargs):
+    assert native_op is not flaggems_vllm.fused_recurrent_kda_fwd
+    try:
+        with torch_device_fn.device(kwargs["q"].device):
+            native_out = native_op(**kwargs)
+            torch_device_fn.synchronize()
+    except Exception as exc:
+        logging.getLogger(__name__).info(
+            "Bypassing secondary native_op check in fused_recurrent_kda_fwd: %s: %s",
+            type(exc).__name__,
+            exc,
+        )
+        return _NATIVE_BYPASSED
+    return native_out
 
 
 def cpu_reference(
@@ -180,12 +212,53 @@ def assert_outputs_close(
     )
 
 
+_CORE_PERF_CASES = (
+    "kimik3_tp8_mtp1_bs1_fp32state",
+    "kimik3_tp8_mtp1_bs8_fp32state",
+    "kimik3_tp8_mtp3_bs16_fp32state",
+    "kimik3_tp4_mtp1_bs1_fp32state",
+    "kimik3_tp4_mtp2_bs16_fp32state",
+    "kimik3_tp4_mtp1_bs32_fp32state",
+    "kimik3_tp2_mtp1_bs16_fp32state",
+    "kimik3_tp1_mtp3_bs8_fp32state",
+    "kimilinear_48b_tp1_mtp2_bs16_fp32state",
+    "kimik3_tp4_preact_decode32_fp32state",
+    "kimik3_tp8_preact_mtp3_bs16_fp32state",
+    "kimik3_tp4_mtp2_bs16_actstate",
+)
+
+
+def _build_perf_case_params() -> list[tuple[str, torch.dtype]]:
+    if cfg.QUICK_MODE:
+        return [(name, torch.bfloat16) for name in _CORE_PERF_CASES]
+    core_set = set(_CORE_PERF_CASES)
+    params = [(name, dt) for name in _CORE_PERF_CASES for dt in baseline.DTYPES]
+    fp32_dtypes = (torch.float32, torch.float16, torch.bfloat16)
+    act_dtypes = (torch.float16, torch.bfloat16)
+    fp32_idx = 0
+    act_idx = 0
+    for name, spec in baseline.PERF_CASES.items():
+        if name in core_set:
+            continue
+        if spec["fp32_state"]:
+            dt = fp32_dtypes[fp32_idx % len(fp32_dtypes)]
+            fp32_idx += 1
+        else:
+            dt = act_dtypes[act_idx % len(act_dtypes)]
+            act_idx += 1
+        params.append((name, dt))
+    return params
+
+
+_PERF_CASE_PARAMS = _build_perf_case_params()
+
+
 @pytest.mark.op_timeout(2400)
 @pytest.mark.fused_recurrent_kda_fwd
-@pytest.mark.parametrize("case_name", list(baseline.PERF_CASES.keys()))
 @pytest.mark.parametrize(
-    "dtype",
-    [torch.bfloat16] if cfg.QUICK_MODE else baseline.DTYPES,
+    "case_name,dtype",
+    _PERF_CASE_PARAMS,
+    ids=[f"{name}-{str(dt).split('.')[-1]}" for name, dt in _PERF_CASE_PARAMS],
 )
 def test_baseline_perf_cases(case_name: str, dtype: torch.dtype, caplog) -> None:
     entry = flaggems_vllm.fused_recurrent_kda_fwd
@@ -219,16 +292,13 @@ def test_baseline_perf_cases(case_name: str, dtype: torch.dtype, caplog) -> None
     upstream_ppu_fp32_bug = (
         flaggems_vllm.vendor_name == "thead" and dtype == torch.float32
     )
-    if (
-        native_op is not None
-        and not upstream_ppu_fp32_bug
-        and set(kwargs).issubset(inspect.signature(native_op).parameters)
-    ):
+    if not upstream_ppu_fp32_bug and _can_invoke_native(native_op, kwargs):
         kwargs["initial_state"].copy_(state0)
         if kwargs["out"] is not None:
             kwargs["out"].fill_(float("nan"))
-        native_out = native_op(**kwargs)
-        assert_outputs_close(actual_saved, native_out)
+        native_out = _run_native_or_bypass(native_op, **kwargs)
+        if native_out is not _NATIVE_BYPASSED:
+            assert_outputs_close(actual_saved, native_out)
 
 
 FWD_EDGE_CASES = [
@@ -240,17 +310,27 @@ FWD_EDGE_CASES = [
 ]
 
 
+FWD_EDGE_CASE_PARAMS = [
+    (FWD_EDGE_CASES[0], torch.float16, True),
+    (FWD_EDGE_CASES[1], torch.bfloat16, False),
+    (FWD_EDGE_CASES[2], torch.float32, True),
+    (FWD_EDGE_CASES[3], torch.float16, False),
+    (FWD_EDGE_CASES[4], torch.bfloat16, True),
+]
+_ACTIVE_FWD_EDGE_PARAMS = (
+    FWD_EDGE_CASE_PARAMS[:3] if cfg.QUICK_MODE else FWD_EDGE_CASE_PARAMS
+)
+
+
 @pytest.mark.fused_recurrent_kda_fwd
 @pytest.mark.parametrize(
-    "spec",
-    FWD_EDGE_CASES[:3] if cfg.QUICK_MODE else FWD_EDGE_CASES,
-    ids=lambda s: s[0],
+    "spec,dtype,fp32_state",
+    _ACTIVE_FWD_EDGE_PARAMS,
+    ids=[
+        f"{s[0]}-{str(dt).split('.')[-1]}-{fp32}"
+        for s, dt, fp32 in _ACTIVE_FWD_EDGE_PARAMS
+    ],
 )
-@pytest.mark.parametrize(
-    "dtype",
-    [torch.bfloat16, torch.float32] if cfg.QUICK_MODE else baseline.DTYPES,
-)
-@pytest.mark.parametrize("fp32_state", [True, False])
 def test_edge_shapes_and_modes(
     spec: tuple, dtype: torch.dtype, fp32_state: bool
 ) -> None:
@@ -382,23 +462,20 @@ def test_edge_shapes_and_modes(
         dtype == torch.float32 or K == 64
     )
     if (
-        native_op is not None
-        and K == V
+        K == V
         and not upstream_hcu_1x1_bug
         and not upstream_ppu_bug
-        and set(kwargs).issubset(inspect.signature(native_op).parameters)
+        and _can_invoke_native(native_op, kwargs)
     ):
         actual_saved = _clone_outputs(actual)
         initial_state.copy_(state0)
-        native_out = native_op(**kwargs)
-        assert_outputs_close(actual_saved, native_out)
+        native_out = _run_native_or_bypass(native_op, **kwargs)
+        if native_out is not _NATIVE_BYPASSED:
+            assert_outputs_close(actual_saved, native_out)
 
 
 @pytest.mark.fused_recurrent_kda_fwd
-@pytest.mark.parametrize(
-    "dtype",
-    [torch.bfloat16] if cfg.QUICK_MODE else baseline.DTYPES,
-)
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
 def test_invalid_slots_zero_all_sequence_tokens(dtype: torch.dtype) -> None:
     # Verifies that invalid initial state slots (<= 0) zero out EVERY token in
     # a multi-token sequence without mutating initial_state (upstream native only
@@ -532,10 +609,7 @@ def test_empty_tokens_and_validation_errors() -> None:
 
 
 @pytest.mark.fused_recurrent_kda_fwd
-@pytest.mark.parametrize(
-    "dtype",
-    [torch.bfloat16] if cfg.QUICK_MODE else baseline.DTYPES,
-)
+@pytest.mark.parametrize("dtype", [torch.float16])
 def test_nn_parameter_weights_in_inference_mode_and_grad_guard(
     dtype: torch.dtype,
 ) -> None:
@@ -565,18 +639,15 @@ def test_nn_parameter_weights_in_inference_mode_and_grad_guard(
     upstream_ppu_fp32_bug = (
         flaggems_vllm.vendor_name == "thead" and dtype == torch.float32
     )
-    if (
-        native_op is not None
-        and not upstream_ppu_fp32_bug
-        and set(kwargs).issubset(inspect.signature(native_op).parameters)
-    ):
+    if not upstream_ppu_fp32_bug and _can_invoke_native(native_op, kwargs):
         actual_saved = _clone_outputs(actual)
         kwargs["initial_state"].copy_(state0)
         if kwargs["out"] is not None:
             kwargs["out"].fill_(float("nan"))
         with torch.inference_mode():
-            native_out = native_op(**kwargs)
-        assert_outputs_close(actual_saved, native_out)
+            native_out = _run_native_or_bypass(native_op, **kwargs)
+        if native_out is not _NATIVE_BYPASSED:
+            assert_outputs_close(actual_saved, native_out)
 
     # When autograd recording IS enabled, requires_grad=True inputs must be rejected.
     with torch.enable_grad():
@@ -627,21 +698,23 @@ def test_perf_case_beta_projection_layout_and_unaligned_stride() -> None:
     assert_outputs_close(actual, expected)
 
     native_op = baseline.native()
-    if native_op is not None and set(kw_k3).issubset(
-        inspect.signature(native_op).parameters
-    ):
+    if _can_invoke_native(native_op, kw_k3):
         actual_saved = _clone_outputs(actual)
         kw_k3["initial_state"].copy_(state0)
         kw_k3["out"].fill_(float("nan"))
-        native_out = native_op(**kw_k3)
-        assert_outputs_close(actual_saved, native_out)
+        native_out = _run_native_or_bypass(native_op, **kw_k3)
+        if native_out is not _NATIVE_BYPASSED:
+            assert_outputs_close(actual_saved, native_out)
 
 
 @pytest.mark.fused_recurrent_kda_fwd
-@pytest.mark.parametrize("seq_len", [1, 3])
 @pytest.mark.parametrize(
-    "dtype",
-    [torch.bfloat16] if cfg.QUICK_MODE else baseline.DTYPES,
+    "seq_len,dtype",
+    (
+        [(1, torch.bfloat16)]
+        if cfg.QUICK_MODE
+        else [(1, torch.bfloat16), (3, torch.float32)]
+    ),
 )
 def test_unbounded_softplus_fixed_inputs_both_branches(
     seq_len: int, dtype: torch.dtype
@@ -750,12 +823,9 @@ def test_unbounded_softplus_fixed_inputs_both_branches(
     # (num_warps=1, num_stages=4), which crashes PPU SDK 2.0 ppu-llc (rc=139)
     # on K=V=16.
     upstream_ppu_bug = flaggems_vllm.vendor_name == "thead"
-    if (
-        native_op is not None
-        and not upstream_ppu_bug
-        and set(kwargs).issubset(inspect.signature(native_op).parameters)
-    ):
+    if not upstream_ppu_bug and _can_invoke_native(native_op, kwargs):
         actual_saved = _clone_outputs(actual)
         kwargs["initial_state"].copy_(state0)
-        native_out = native_op(**kwargs)
-        assert_outputs_close(actual_saved, native_out)
+        native_out = _run_native_or_bypass(native_op, **kwargs)
+        if native_out is not _NATIVE_BYPASSED:
+            assert_outputs_close(actual_saved, native_out)

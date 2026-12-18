@@ -56,9 +56,6 @@ from flaggems_vllm.ops.FLA.chunk_kda import (
     fused_kda_gate_beta as _generic_fused_kda_gate_beta,
 )
 from flaggems_vllm.ops.FLA.index import prepare_chunk_indices
-from flaggems_vllm.runtime.backend._metax.FLA.gate_utils import (
-    _raw_log2_gate_from_cumsum,
-)
 from flaggems_vllm.runtime.backend._metax.FLA.kda_ho_seg import (
     _kda_fwd_h_o_triton_metax,
 )
@@ -275,17 +272,17 @@ def chunk_kda_fwd_with_cumulative_g(
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
         )
         return o, final_state
-    # Recover the per-token gate from the quantised chunk-local cumsum in fp32
-    # and run the plain forward.  That is the same arithmetic the reference does
-    # and it reuses the forward tuning the row-by-row benchmark already validated
-    # on C550: the CUMULATIVE_G intra key picks a different MACA config that
-    # leaves 3-4% error in the bf16 rows.
-    raw_g = _raw_log2_gate_from_cumsum(g, cu_seqlens, _METAX_BT)
+    # Feed the chunk-local cumulative log2 gate straight to the intra pass.
+    # With the pinned single-cell intra space on C550 all 13 cumulative-g
+    # accuracy cases (fp16/bf16, dense/varlen/GQA/state layouts) match the
+    # reference, and skipping the raw-gate recovery kernel removes an extra
+    # pass over [B, T, H, K] on every call (0.822x -> 0.847x on the smallest
+    # T=1024 bf16 row).
     o, final_state = _metax_fwd(
         q,
         k,
         v,
-        raw_g,
+        g,
         beta,
         scale,
         initial_state,
@@ -293,7 +290,7 @@ def chunk_kda_fwd_with_cumulative_g(
         cu_seqlens,
         None,
         use_qk_l2norm_in_kernel,
-        False,
+        True,
         state_v_first,
     )
     if out is not None:
