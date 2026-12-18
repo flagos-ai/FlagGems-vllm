@@ -225,7 +225,7 @@ def test_matmul_persistent_benchmark():
         assert torch.npu.is_available(), "Ascend NPU is unavailable"
     elif gems.vendor_name == "mthreads":
         assert torch.musa.is_available(), "MUSA GPU is unavailable"
-    elif gems.vendor_name in ("nvidia", "hygon", "metax", "enflame"):
+    elif gems.vendor_name in ("nvidia", "hygon", "metax", "enflame", "thead"):
         assert torch.cuda.is_available(), gems.vendor_name + " GPU is unavailable"
     else:
         pytest.skip("Unsupported matmul_persistent benchmark backend")

@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from flaggems_vllm.runtime.backend._hygon.FLA.chunk_kda_intra_token_parallel import (
+    chunk_kda_fwd_intra_token_parallel,
+)
 from flaggems_vllm.runtime.backend._hygon.FLA.fused_recurrent_kda_fwd import (
     fused_recurrent_kda_fwd,
 )
@@ -21,6 +24,7 @@ from flaggems_vllm.runtime.backend._hygon.FLA.fused_recurrent_kda_packed_decode 
 from flaggems_vllm.runtime.backend._hygon.FLA.fused_sigmoid_gating_delta_rule_update import (
     fused_sigmoid_gating_delta_rule_update,
 )
+from flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8 import megamoe_fp8
 from flaggems_vllm.runtime.backend._hygon.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
 )
@@ -180,6 +184,7 @@ __all__ = [
     "build_flashinfer_mixed_sparse_indices",
     "chunk_gated_delta_rule_w8a16",
     "chunk_gated_delta_rule_w8a16_int8",
+    "chunk_kda_fwd_intra_token_parallel",
     "compute_topk_scores",
     "cooperative_topk",
     "deep_gemm_fp8_o_proj",
@@ -222,6 +227,7 @@ __all__ = [
     "mamba_mixer",
     "marlin_gemm",
     "matmul_persistent",
+    "megamoe_fp8",
     "megamoe_int8",
     "mhc_pre_broadcast",
     "moe_permute",

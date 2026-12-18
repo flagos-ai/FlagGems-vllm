@@ -278,7 +278,10 @@ class _KdaBenchmark(base.Benchmark):
 
     def _prepare_row_source(self):
         """Pick the reference row for this backend before any timing happens."""
-        if base.vendor_name == "enflame" and self.op_name == "chunk_kda_fwd":
+        if base.vendor_name == "enflame" and self.op_name in (
+            "chunk_kda_fwd",
+            "fused_kda_gate_beta",
+        ):
             return
         if base.vendor_name not in _PERF_TRACKED_VENDORS:
             pytest.skip(
@@ -413,7 +416,8 @@ def test_chunk_kda_fwd():
 
     bench = _ForwardBenchmark(
         op_name="chunk_kda_fwd",
-        torch_op=_reference(_official),
+        # vLLM's Triton KDA baseline never finishes cold-compiling on GCU.
+        torch_op=None if base.vendor_name == "enflame" else _reference(_official),
         gems_op=_gems,
         dtypes=[torch.float16, torch.bfloat16],
     )

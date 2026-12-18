@@ -432,6 +432,27 @@ def mha_varlan_fwd(
             if window_size_right < 0:
                 window_size_right = max_seqlen_q
 
+    if (
+        is_metax
+        and is_paged
+        and max_seqlen_q == max_seqlen_k == 1
+        and num_splits == 0
+        and seqused_k is not None
+        and alibi_slopes is None
+        and leftpad_k is None
+        and not is_local
+        and softcap <= 0
+    ):
+        from flaggems_vllm.runtime.backend._metax.ops.flash_attention.splitkv import (
+            try_page32_single_kv_decode,
+        )
+
+        result = try_page32_single_kv_decode(
+            q, k, v, out, seqused_k, page_table, batch_size, softmax_scale
+        )
+        if result is not None:
+            return result
+
     # Optimize all single-query sequences by swapping the query-group and sequence dimensions
     seqlenq_ngroups_swapped = (
         max_seqlen_q == 1
