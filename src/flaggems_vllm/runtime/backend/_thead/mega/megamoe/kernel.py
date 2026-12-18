@@ -31,7 +31,6 @@ import torch
 import triton
 import triton.experimental.tle.language as tle
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
@@ -77,9 +76,10 @@ def init_mailbox(Sig, Pe):
     tl.store(s + tl.arange(0, 16), 0)
 
 
-@triton.jit(do_not_specialize=["pe", "t"])
-def _publish(
+@triton.jit
+def _dispatch_inputs(
     X,
+    XScale,
     Ids,
     TokTab,
     SfTab,
@@ -92,23 +92,31 @@ def _publish(
     Weights,
     MIRROR: tl.constexpr,
     RELAY: tl.constexpr,
-    QB: tl.constexpr,
-    PRE_DISPATCHED: tl.constexpr,
     CTAS: tl.constexpr,
+    ALL_RANKS: tl.constexpr,
 ):
+    # Input quantization is caller-owned. Only exchange per-rank data
+    # here, before the grid fence makes this invocation visible to peers.
     pid = tl.program_id(0)
-    # Use the static cooperative grid for the remaining peer transfers.
-    grid = CTAS if PRE_DISPATCHED else tl.num_programs(0)
     tok = tl.load(TokTab + pe).to(tl.pointer_type(tl.int8))
-    if not PRE_DISPATCHED or PARTIAL:
-        for task in range(pid, EP * tl.cdiv(t * 8, 256), grid):
-            d = task // EP * 256 + tl.arange(0, 256)
-            if not PRE_DISPATCHED:
+    if not ALL_RANKS or PARTIAL:
+        for task in range(pid, EP * tl.cdiv(t, 32), CTAS):
+            start = task // EP * 32
+            dst = task % EP
+            d = start * 8 + tl.arange(0, 256)
+            if not ALL_RANKS:
                 ids = tl.load(Ids + d, mask=d < t * 8, other=-1).to(tl.int32)
-                route = tl.load(IdTab + task % EP).to(tl.pointer_type(tl.int32))
+                route = tl.load(IdTab + dst).to(tl.pointer_type(tl.int32))
                 tl.store(route + pe * t * 8 + d, ids, mask=d < t * 8)
+                r = start + tl.arange(0, 32)
+                sf = tl.load(SfTab + dst).to(tl.pointer_type(tl.float32))
+                tl.store(
+                    sf + pe * t + r,
+                    tl.load(XScale + r, mask=r < t, other=0.0),
+                    mask=r < t,
+                )
             if PARTIAL:
-                weights = tl.load(WtTab + task % EP).to(tl.pointer_type(tl.float32))
+                weights = tl.load(WtTab + dst).to(tl.pointer_type(tl.float32))
                 tl.store(
                     weights + pe * t * 8 + d,
                     tl.load(Weights + d, mask=d < t * 8, other=0),
@@ -116,57 +124,29 @@ def _publish(
                 )
     if RELAY:
         out = tl.load(WtTab + (pe ^ (EP // 2))).to(tl.pointer_type(tl.float32))
-        for o in range(pid * 256, t * 8, grid * 256):
+        for o in range(pid * 256, t * 8, CTAS * 256):
             ix = o + tl.arange(0, 256)
             tl.store(
                 out + ix,
                 tl.load(Weights + ix, mask=ix < t * 8, other=0),
                 mask=ix < t * 8,
             )
-    if PRE_DISPATCHED:
-        if MIRROR:
-            mirror = tl.load(TokTab + (pe ^ (EP // 2))).to(tl.pointer_type(tl.int8))
-            for i in range(pid, t, grid):
-                off = i * 2048 + tl.arange(0, 2048)
-                tl.store(
-                    tl.multiple_of(mirror, 16) + t * 2048 + off,
-                    tl.load(tl.multiple_of(tok, 16) + off),
-                )
-    elif QB > 1:
-        # One CTA quantizes several rows to coalesce the peer scale stores.
-        for base in range(pid * QB, t, grid * QB):
-            i = base + tl.arange(0, QB)
-            off = i[:, None] * 2048 + tl.arange(0, 2048)[None, :]
-            v = tl.load(X + off, mask=i[:, None] < t, other=0).to(tl.float32)
-            mx = tl.maximum(tl.max(tl.abs(v), 1), 1e-6)
-            inv = tl.div_rn(1.0, mx) * 127.0
-            q = libdevice.rint(v * inv[:, None]).to(tl.int8)
-            tl.store(tl.multiple_of(tok, 16) + off, q, mask=i[:, None] < t)
-            sf = tl.load(SfTab + tl.arange(0, EP)).to(tl.pointer_type(tl.float32))
-            tl.store(
-                sf[:, None] + pe * t + i[None, :],
-                mx[None, :] * (1.0 / 127.0),
-                mask=i[None, :] < t,
-            )
-    else:
-        for i in range(pid, t, grid):
+    # A caller can quantize directly into the symmetric INT8 allocation.
+    # For ordinary input tensors copy only the rank-local rows needed by peers.
+    if X.to(tl.int64) != tok.to(tl.int64):
+        for i in range(pid, t, CTAS):
             off = i * 2048 + tl.arange(0, 2048)
-            v = tl.load(X + off).to(tl.float32)
-            mx = tl.maximum(tl.max(tl.abs(v), 0), 1e-6)
-            # Reciprocal before scaling reproduces the input quantizer at ties.
-            inv = tl.div_rn(1.0, mx) * 127.0
-            q = libdevice.rint(v * inv).to(tl.int8)
-            tl.store(tl.multiple_of(tok, 16) + off, q)
-            if MIRROR:
-                mirror = tl.load(TokTab + (pe ^ (EP // 2))).to(tl.pointer_type(tl.int8))
-                tl.store(tl.multiple_of(mirror, 16) + t * 2048 + off, q)
-            sf = tl.load(SfTab + tl.arange(0, EP)).to(tl.pointer_type(tl.float32))
-            tl.store(sf + pe * t + i, mx * (1.0 / 127.0))
+            tl.store(tl.multiple_of(tok, 16) + off, tl.load(X + off))
+    if MIRROR:
+        mirror = tl.load(TokTab + (pe ^ (EP // 2))).to(tl.pointer_type(tl.int8))
+        for i in range(pid, t, CTAS):
+            off = i * 2048 + tl.arange(0, 2048)
+            tl.store(tl.multiple_of(mirror, 16) + t * 2048 + off, tl.load(X + off))
 
 
 @triton.jit
 def _route(
-    IdTab,
+    ids,
     Counts,
     Routes,
     Desc,
@@ -186,7 +166,6 @@ def _route(
     pid = tl.program_id(0)
     grid = tl.num_programs(0)
     length = t * EP * 8
-    ids = tl.load(IdTab + pe).to(tl.pointer_type(tl.int32))
     # Interleave sources so concurrent copies use different links. For
     # striped returns also mix early (direct) and late (partial) tokens.
     band = tl.cdiv(t * 8, MIX * BANDS) * MIX
@@ -201,7 +180,7 @@ def _route(
         else:
             ix = rr
             valid = ix < length
-        ex = tl.load(ids + ix, mask=valid, other=-1) - pe * E
+        ex = tl.load(ids + ix, mask=valid, other=-1).to(tl.int32) - pe * E
         ok = (ex >= 0) & (ex < E)
         loc = tl.atomic_add(
             Counts + (ex & (E - 1)) * STEP,
@@ -260,7 +239,7 @@ def _slot(b, CAP: tl.constexpr):
 @triton.jit
 def _copy(
     TokTab,
-    SfTab,
+    my_sf,
     CbTab,
     Counts,
     Routes,
@@ -284,7 +263,6 @@ def _copy(
     PARTIAL: tl.constexpr,
     SMALL: tl.constexpr,
 ):
-    my_sf = tl.load(SfTab + pe).to(tl.pointer_type(tl.float32))
     for b in range(tl.program_id(0), blocks, NC):
         ring = _slot(b, CAP)
         if CAP:
@@ -546,9 +524,8 @@ def _second(
 
 
 @triton.jit
-def _reduce(Tmp, IdTab, WtTab, CbTab, pe, t, cut, stripe, EP: tl.constexpr, workers):
+def _reduce(Tmp, ids, WtTab, CbTab, pe, t, cut, stripe, EP: tl.constexpr, workers):
     C: tl.constexpr = 1024
-    ids = tl.load(IdTab + pe).to(tl.pointer_type(tl.int32))
     weights = tl.load(WtTab + pe).to(tl.pointer_type(tl.float32))
     for token in range(tl.program_id(0) + EP * cut, EP * t, workers):
         dst = token % EP
@@ -589,7 +566,7 @@ def _merge(CbTab, pe, Y, t, cut, EP: tl.constexpr, first, stride):
 @triton.jit
 def _relay(
     CbTab,
-    IdTab,
+    all_ids,
     WtTab,
     Weights,
     In,
@@ -615,7 +592,7 @@ def _relay(
         + t * 16 * 2048
     )
     own = In.to(tl.pointer_type(tl.float32))
-    ids = tl.load(IdTab + pe).to(tl.pointer_type(tl.int32)) + source * t * 8
+    ids = all_ids + source * t * 8
     weights = tl.where(
         local, Weights, tl.load(WtTab + pe).to(tl.pointer_type(tl.float32))
     )
@@ -679,6 +656,7 @@ def _combine(CbTab, pe, Ids, Weights, Y, t, first, stride):
 @triton.jit(do_not_specialize=["pe", "t"])
 def stream_moe(
     X,
+    XScale,
     Ids,
     Weights,
     W1,
@@ -718,7 +696,7 @@ def stream_moe(
     CAP: tl.constexpr,
     DIRECT: tl.constexpr,
     STEP: tl.constexpr,
-    PRE_DISPATCHED: tl.constexpr,
+    ALL_RANKS: tl.constexpr,
 ):
     F1: tl.constexpr = 128
     F2: tl.constexpr = 256 if M == 16 else 128
@@ -746,10 +724,10 @@ def stream_moe(
     tl.static_assert(not RELAY or (SEND % 2 == 0 and CTAS - 2 > SEND))
     pid = tl.program_id(0)
 
-    QB: tl.constexpr = 8 if PARTIAL else (4 if RELAY else 1)
     cut = t * DIRECT // 8
-    _publish(
+    _dispatch_inputs(
         X,
+        XScale,
         Ids,
         TokTab,
         SfTab,
@@ -762,12 +740,19 @@ def stream_moe(
         Weights,
         MIRROR,
         RELAY,
-        QB,
-        PRE_DISPATCHED,
         CTAS,
+        ALL_RANKS,
     )
     _fence(Sig, pe, 0, EP, Flags, CTAS)
-    _route(IdTab, Counts, Routes, Desc, Flags, pe, t, EP, M, SMALL, STEP)
+    if ALL_RANKS:
+        all_ids = Ids
+        all_sf = XScale
+        local_ids = Ids + pe * t * 8
+    else:
+        all_ids = tl.load(IdTab + pe).to(tl.pointer_type(tl.int32))
+        all_sf = tl.load(SfTab + pe).to(tl.pointer_type(tl.float32))
+        local_ids = Ids
+    _route(all_ids, Counts, Routes, Desc, Flags, pe, t, EP, M, SMALL, STEP)
     blocks = tl.minimum(
         tl.load(Flags + 3, cache_modifier=".cg"), 256 // EP + tl.cdiv(t * EP * 8, M)
     )
@@ -777,7 +762,7 @@ def stream_moe(
     if pid < NC:
         _copy(
             TokTab,
-            SfTab,
+            all_sf,
             CbTab,
             Counts,
             Routes,
@@ -864,7 +849,7 @@ def stream_moe(
                     ST,
                 )
             _sync(Flags + 16 + part, workers)
-            _reduce(scratch, IdTab, WtTab, CbTab, pe, t, cut, part, EP, workers)
+            _reduce(scratch, all_ids, WtTab, CbTab, pe, t, cut, part, EP, workers)
             if part == 0:
                 _sync(Flags + 18, CTAS)
         stripe = second.to(tl.int32)
@@ -917,14 +902,16 @@ def stream_moe(
     if RELAY:
         # Every block has finished GEMM1 before either stripe can reach
         # this point. The other stripe's GEMM2 reads Q, never In.
-        _relay(CbTab, IdTab, WtTab, Weights, In, Y, cut, pe, t, EP, first, stride, SEND)
+        _relay(
+            CbTab, all_ids, WtTab, Weights, In, Y, cut, pe, t, EP, first, stride, SEND
+        )
         _fence(Sig, pe, 3 + stripe, EP, Flags + 20 + 2 * stripe, count)
         _finish(CbTab, pe, In, Y, t, cut, first, stride)
     elif PARTIAL:
-        _combine(CbTab, pe, Ids, Weights, Y, cut, first, stride)
+        _combine(CbTab, pe, local_ids, Weights, Y, cut, first, stride)
         _merge(CbTab, pe, Y, t, cut, EP, first, stride)
     else:
-        _combine(CbTab, pe, Ids, Weights, Y, t, first, stride)
+        _combine(CbTab, pe, local_ids, Weights, Y, t, first, stride)
 
     # The other stripe may still need Ready after our own peer fence.
     # Reclaim shared progress counters only at the last local departure.
@@ -1107,56 +1094,30 @@ def tile_weights(context, w1: torch.Tensor, w2: torch.Tensor):
     return tuple(packed)
 
 
-def _check_inputs(context, x, weights, ids):
+def _check_inputs(context, x, scales, weights, ids):
     t = context.config.tokens
     if not isinstance(ids, torch.Tensor) or ids.dtype not in (
         torch.int32,
         torch.int64,
     ):
         raise TypeError("topk_ids must be INT32 or INT64")
+    # Scale and ID layouts are a pair. Rank-major inputs include every
+    # source and need no metadata exchange in the kernel.
+    prefix = (context.config.num_ranks,) if ids.ndim == 3 else ()
     for name, tensor, shape, dtype in (
-        ("hidden_states", x, (t, 2048), torch.bfloat16),
+        ("hidden_states", x, (t, 2048), torch.int8),
+        ("input_scales", scales, (*prefix, t, 1), torch.float32),
         ("topk_weights", weights, (t, 8), torch.float32),
-        ("topk_ids", ids, (t, 8), ids.dtype),
+        ("topk_ids", ids, (*prefix, t, 8), ids.dtype),
     ):
         check_tensor(name, tensor, shape, dtype, context.device)
 
 
-def launch_pre_dispatch(context, x, weights, ids):
-    _check_inputs(context, x, weights, ids)
-    plan = context.schedule
-    tok, sf, routes, _, _, wt = context.tables
-    rows = 8 if plan.rank_reduce else (4 if plan.relay else 1)
-    with torch.cuda.device(context.device):
-        # Only input publication moves outside the main kernel. Mirror and
-        # combine-weight transfers remain part of dispatch on every path.
-        _publish[(plan.grid,)](
-            x,
-            ids,
-            tok,
-            sf,
-            routes,
-            context.config.rank,
-            context.config.tokens,
-            EP=context.config.num_ranks,
-            PARTIAL=False,
-            WtTab=wt,
-            Weights=weights,
-            MIRROR=False,
-            RELAY=False,
-            QB=rows,
-            PRE_DISPATCHED=False,
-            CTAS=plan.grid,
-            num_warps=4,
-            num_stages=1,
-        )
-
-
-def launch_megamoe(context, x, w1, s1, w2, s2, weights, ids, pre_dispatched):
+def launch_megamoe(context, x, scales, w1, s1, w2, s2, weights, ids):
     plan = context.schedule
     t, ep = context.config.tokens, context.config.num_ranks
     e = 256 // ep
-    _check_inputs(context, x, weights, ids)
+    _check_inputs(context, x, scales, weights, ids)
     for name, tensor, shape, dtype in (
         ("W1", w1, _weight_shape(e, 1024, 2048, context.weight_tiles[0]), torch.int8),
         ("S1", s1, (e, 1024, 1), torch.float32),
@@ -1167,6 +1128,7 @@ def launch_megamoe(context, x, w1, s1, w2, s2, weights, ids, pre_dispatched):
     with torch.cuda.device(context.device):
         stream_moe[(plan.grid,)](
             x,
+            scales,
             ids,
             weights,
             w1,
@@ -1191,7 +1153,7 @@ def launch_megamoe(context, x, w1, s1, w2, s2, weights, ids, pre_dispatched):
             CAP=plan.ring_blocks,
             DIRECT=plan.direct_eighths,
             STEP=plan.count_stride,
-            PRE_DISPATCHED=pre_dispatched,
+            ALL_RANKS=ids.ndim == 3,
             num_warps=4,
             num_stages=1,
             launch_cooperative_grid=True,

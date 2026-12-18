@@ -905,14 +905,7 @@ def test_megamoe_w1_layout(dtype, shape):
         .reshape(shape)
         .to(dtype)
     )
-    half = shape[1] // 2
-    expected = torch.stack(
-        (
-            source[:, :half].reshape(shape[0], half // 8, 8, shape[2]),
-            source[:, half:].reshape(shape[0], half // 8, 8, shape[2]),
-        ),
-        dim=2,
-    ).reshape(shape)
+    expected = interleave_l1_gate_up_rows(source)
     actual = api.pack_gate_up_rows(source.cuda())
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
@@ -997,9 +990,9 @@ def test_megamoe_expert_parallel(num_ranks):
     _require_ppu_device()
     if torch.cuda.device_count() < num_ranks:
         pytest.skip(f"requires {num_ranks} visible PPU devices")
-    from benchmark.test_megamoe import _PPUBenchmarkConfig, _launch_ppu_megamoe
+    from benchmark.test_megamoe import _BenchmarkConfig, _launch_ppu_megamoe
 
-    config = _PPUBenchmarkConfig(
+    config = _BenchmarkConfig(
         num_ranks=num_ranks,
         tokens=17,
         hidden=2048,
@@ -1010,7 +1003,6 @@ def test_megamoe_expert_parallel(num_ranks):
         warmup=0,
         iterations=1,
         timeout=120,
-        ppu=True,
         validate=True,
     )
     assert _launch_ppu_megamoe(config) > 0
@@ -1021,9 +1013,9 @@ def test_megamoe_ep4_repeated_combine(tokens):
     _require_ppu_device()
     if torch.cuda.device_count() < 4:
         pytest.skip("requires four visible PPU devices")
-    from benchmark.test_megamoe import _PPUBenchmarkConfig, _launch_ppu_megamoe
+    from benchmark.test_megamoe import _BenchmarkConfig, _launch_ppu_megamoe
 
-    config = _PPUBenchmarkConfig(
+    config = _BenchmarkConfig(
         num_ranks=4,
         tokens=tokens,
         hidden=2048,
@@ -1034,7 +1026,6 @@ def test_megamoe_ep4_repeated_combine(tokens):
         warmup=10,
         iterations=500,
         timeout=120,
-        ppu=True,
         validate=True,
     )
     assert _launch_ppu_megamoe(config) > 0
@@ -1079,14 +1070,16 @@ def test_megamoe_launcher_parses_every_rank():
         _parse_rank_latencies("\n".join([stdout.splitlines()[0]] * 2), 2)
 
 
-def test_megamoe_worker_cli_preserves_test_config(monkeypatch):
+@pytest.mark.parametrize("ppu", [False, True])
+def test_megamoe_worker_cli_preserves_test_config(monkeypatch, ppu):
     from benchmark.test_megamoe import (
-        _PPUBenchmarkConfig,
-        _parse_ppu_worker_config,
-        _ppu_worker_arguments,
+        DEFAULT_TIMEOUT_S,
+        _BenchmarkConfig,
+        _parse_worker_config,
+        _worker_arguments,
     )
 
-    config = _PPUBenchmarkConfig(
+    config = _BenchmarkConfig(
         num_ranks=2,
         tokens=17,
         hidden=2048,
@@ -1096,12 +1089,11 @@ def test_megamoe_worker_cli_preserves_test_config(monkeypatch):
         stages=4,
         warmup=2,
         iterations=3,
-        timeout=90,
-        ppu=True,
-        validate=True,
+        timeout=90 if ppu else DEFAULT_TIMEOUT_S,
+        validate=ppu,
     )
-    monkeypatch.setattr("sys.argv", ["worker", *_ppu_worker_arguments(config)])
-    assert _parse_ppu_worker_config() == config
+    monkeypatch.setattr("sys.argv", ["worker", *_worker_arguments(config, ppu=ppu)])
+    assert _parse_worker_config(ppu=ppu) == config
 
 
 @pytest.mark.megamoe
@@ -1188,13 +1180,14 @@ def _run_ppu_fused_worker(ep, sizes):
                 layouts[ctx.weight_tiles] = ctx.pack_weights(w1, w2)
             w1p, w2p = layouts[ctx.weight_tiles]
             t = config.tokens
-            x = torch.ones((t, 2048), device=dev, dtype=torch.bfloat16)
+            x = torch.ones((t, 2048), device=dev, dtype=torch.int8)
+            input_scales = torch.ones((t, 1), device=dev, dtype=torch.float32)
             router = torch.ones((t, 8), device=dev, dtype=torch.float32)
             ids = torch.zeros(
                 (t, 8), device=dev, dtype=torch.int32 if t % 2 else torch.int64
             )
 
-            def run(hidden=x, scales=None, first=w1p, context=ctx, prepared=False):
+            def run(hidden=x, scales=input_scales, first=w1p, context=ctx, routes=ids):
                 return megamoe(
                     hidden,
                     scales,
@@ -1203,15 +1196,22 @@ def _run_ppu_fused_worker(ep, sizes):
                     w2p,
                     s2,
                     router,
-                    ids,
+                    routes,
                     context=context,
-                    pre_dispatched=prepared,
                 )
 
             with pytest.raises(TypeError, match="MegaMoEContext"):
                 run(context=None)
             with pytest.raises(ValueError, match="hidden_states"):
                 run(hidden=x.float())
+            with pytest.raises(ValueError, match="hidden_states"):
+                run(hidden=x.bfloat16())
+            with pytest.raises(ValueError, match="input_scales"):
+                run(scales=None)
+            with pytest.raises(ValueError, match="input_scales"):
+                run(scales=input_scales.bfloat16())
+            with pytest.raises(ValueError, match="input_scales"):
+                run(scales=input_scales.flatten())
             with pytest.raises(ValueError, match="input_scales"):
                 run(scales=s1)
             with pytest.raises(ValueError, match="W1"):
@@ -1232,13 +1232,9 @@ def _run_ppu_fused_worker(ep, sizes):
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
                     out = run()
-                runtime.synchronize()
-                ctx.pre_dispatch(x, router, ids)
-                measured = run(prepared=True)
             finally:
                 triton.knobs.runtime.launch_enter_hook.remove(record)
-            assert calls == ["stream_moe"] * 2 + ["_publish", "stream_moe"], calls
-            assert measured is out
+            assert calls == ["stream_moe"] * 2, calls
             assert out.dtype == torch.bfloat16 and out.shape == (t, 2048)
             assert out is ctx.output
             runtime.synchronize()
@@ -1276,7 +1272,8 @@ def _run_ppu_fused_worker(ep, sizes):
                     rid[::5, ::3] = -1
                 value = (torch.arange(t) + i + rank) % 3
                 weight = torch.randint(1, 3, (t, 8), generator=rng).float() / 8
-                x.copy_(value[:, None].expand(-1, 2048).to(torch.bfloat16).contiguous())
+                x.copy_(value[:, None].expand(-1, 2048).to(torch.int8).contiguous())
+                input_scales.fill_(1.0)
                 ids.copy_(rid.to(ids.dtype))
                 router.copy_(weight)
                 out.fill_(float("nan"))
@@ -1287,20 +1284,44 @@ def _run_ppu_fused_worker(ep, sizes):
                 expected[:, 1024:].neg_()
                 torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
 
-                # Exercise the measured dispatch-through-combine entry with a
-                # different input. It must consume the newly published payload.
-                x.mul_(0.5)
-                ctx.pre_dispatch(x, router, ids)
+                # Change only the token scales on the same captured inputs.
+                # With the gate saturated, scaling both projections by 1/2
+                # divides the output by four on the selected rows.
+                row_scale = torch.ones((t, 1), dtype=torch.float32)
+                row_scale[(i + rank) % 2 :: 2] = 0.5
+                input_scales.copy_(row_scale)
                 out.fill_(float("nan"))
-                measured = run(prepared=True)
-                torch.testing.assert_close(measured.cpu(), expected / 4, rtol=0, atol=0)
+                graph.replay()
+                scaled = (expected.float() * row_scale.square()).bfloat16()
+                torch.testing.assert_close(out.cpu(), scaled, rtol=0, atol=0)
+                out.fill_(float("nan"))
+                torch.testing.assert_close(run().cpu(), scaled, rtol=0, atol=0)
 
             if t == 17:
+                # Already-exchanged metadata must come from the supplied
+                # tensors, even when none of them aliases a symmetric buffer.
+                x.fill_(1)
+                router.fill_(1 / 8)
+                routes = torch.arange(ep)[:, None, None] * epr
+                routes = routes.expand(ep, t, 8).contiguous().to(dev)
+                scales = torch.ones((ep, t, 1), dtype=torch.float32)
+                scales[:, ::2] = 0.5
+                scales = scales.to(dev)
+                with pytest.raises(ValueError, match="input_scales"):
+                    run(routes=routes)
+                with pytest.raises(ValueError, match="input_scales"):
+                    run(scales=scales)
+                y = run(scales=scales, routes=routes)
+                want = scales[rank].cpu().square() * code[rank * epr]
+                want = want.expand(t, 2048).bfloat16().contiguous()
+                want[:, 1024:].neg_()
+                torch.testing.assert_close(y.cpu(), want, rtol=0, atol=0)
                 # Non-saturated SiLU across negative and positive gates. A single
                 # expert and equal hidden columns give a scalar CPU reference.
                 gate = torch.arange(-8, 9).float()
                 value = gate / 64
-                x.copy_(value[:, None].expand(-1, 2048).bfloat16())
+                x.copy_(gate[:, None].expand(-1, 2048).to(torch.int8).contiguous())
+                input_scales.fill_(1.0 / 64)
                 ids.zero_()
                 router.fill_(1 / 8)
                 graph.replay()

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""BF16-input, INT8 expert-parallel MegaMoE for the PPU-ZW810E."""
+"""INT8 expert-parallel MegaMoE for the PPU-ZW810E."""
 
 from __future__ import annotations
 
@@ -26,7 +26,6 @@ from .kernel import (
     check_tensor,
     init_mailbox,
     launch_megamoe,
-    launch_pre_dispatch,
     pack_gate_up_rows,
     schedule,
     tile_weights,
@@ -101,7 +100,7 @@ class MegaMoEContext:
     stream barrier is needed only during setup, outside graph capture.
 
     Pack static weights once per weight_tiles layout. Pass the packed weights,
-    BF16 hidden states and input_scales=None to megamoe.
+    INT8 hidden states and one FP32 input scale per token to megamoe.
     Output aliases this context and is overwritten on reuse. Use independent
     contexts and allocations for concurrent collectives.
     """
@@ -186,22 +185,13 @@ class MegaMoEContext:
         """Tile weights once per layout. Interleave W1 and its scales first."""
         return tile_weights(self, w1, w2)
 
-    def pre_dispatch(self, hidden_states, topk_weights, topk_ids):
-        """Publish BF16 inputs for a separate Dispatch-to-Combine measurement.
 
-        Follow immediately with megamoe(..., pre_dispatched=True) using the
-        same stream, context and inputs on every rank. No host barrier is needed.
-        """
-        launch_pre_dispatch(self, hidden_states, topk_weights, topk_ids)
-
-
-# Existing BF16 callers can keep their context import.
 FusedMegaMoEContext = MegaMoEContext
 
 
 def megamoe(
     hidden_states: torch.Tensor,
-    input_scales: torch.Tensor | None,
+    input_scales: torch.Tensor,
     w1: torch.Tensor,
     w1_scales: torch.Tensor,
     w2: torch.Tensor,
@@ -210,30 +200,31 @@ def megamoe(
     topk_ids: torch.Tensor,
     *,
     context: MegaMoEContext,
-    vendor_numerics: bool = True,
-    pre_dispatched: bool = False,
 ) -> torch.Tensor:
-    """Run one cooperative kernel and return the context's BF16 output.
+    """Dispatch INT8 tokens, run the experts and combine into a BF16 output.
 
-    All ranks must use the same mode and call order. Input is BF16 [T, 2048]
-    with INT32/INT64 IDs and FP32 weights [T, 8]. Expert weights are tiled INT8,
-    scales are FP32 per output channel. By default the kernel also publishes
-    the quantized inputs. Set pre_dispatched only after context.pre_dispatch.
+    Pass hidden_states [T, 2048] and FP32 input_scales [T, 1]. The real
+    activation is hidden_states * input_scales. Expert weights are tiled
+    INT8 with FP32 scales per output channel. IDs are INT32/INT64 and
+    routing weights are FP32, both [T, 8]. No input quantizer runs here.
+
+    Callers that already exchanged metadata may provide both scales and
+    IDs in source-rank order as [EP, T, 1] and [EP, T, 8]. Pass the local
+    INT8 rows in either case. Using the local tok_tab buffer as the input
+    avoids a copy. All ranks must use the same layout and stream ordering.
     """
     if not isinstance(context, MegaMoEContext):
         raise TypeError("context must be a MegaMoEContext")
-    if input_scales is not None or not vendor_numerics:
-        raise ValueError("MegaMoE requires input_scales=None and vendor_numerics=True")
     return launch_megamoe(
         context,
         hidden_states,
+        input_scales,
         w1,
         w1_scales,
         w2,
         w2_scales,
         topk_weights,
         topk_ids,
-        pre_dispatched,
     )
 
 
