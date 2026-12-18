@@ -2384,11 +2384,12 @@ ops:
     - alpha: '5.4'
 - id: megamhc
   description: |
-    Single-kernel Hopper TLE implementation of the fused mHC post,
-    projection, pre-mix, Sinkhorn, and RMSNorm path for the exact
-    DeepSeek-V4-Flash Normal BF16 profile.
+    Single-kernel MegaMHC for DeepSeek-V4-Flash Normal BF16 on NVIDIA
+    Hopper (TLE) and Hygon gfx936 (FlagTree Triton). Fuses mHC post,
+    projection, pre-mix, Sinkhorn, and weighted RMSNorm.
   for:
     - vllm.model_executor.kernels.mhc.mhc_fused_post_pre_tilelang
+    - vllm.model_executor.layers.mhc.MHCFusedPostPreOp
   labels:
     - fused
     - TLE
