@@ -18,10 +18,17 @@ import logging
 
 import torch
 import triton
-import triton.experimental.tle.language as tle
 import triton.language as tl
 
 from flaggems_vllm.ops.data_movement import contiguous_copy
+from flaggems_vllm.utils.triton_version_utils import has_tle_range_loop_vectorize
+
+_HAS_TLE_RANGE_LOOP_VECTORIZE = has_tle_range_loop_vectorize()
+
+if _HAS_TLE_RANGE_LOOP_VECTORIZE:
+    import triton.experimental.tle.language as tle
+else:
+    tle = None
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +55,7 @@ def _unpack_seq_triton_kernel(
     BLOCK_B: tl.constexpr,
     BLOCK_T: tl.constexpr,  # timesteps per program
     BLOCK_D: tl.constexpr,  # features per program
+    USE_TLE_RANGE: tl.constexpr,
 ):
     pid_b = tl.program_id(0)  # batch id
     pid_t = tl.program_id(1)  # block over time dimension
@@ -56,9 +64,14 @@ def _unpack_seq_triton_kernel(
     off_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)  # [BLOCK_D]
 
     # bounds: compute start from cumulative lengths
-    in_start = 0
-    for i in tle.range(0, BLOCK_B, loop_vectorize_factor=BLOCK_B):
-        in_start += tl.load(lengths_ptr + i, mask=i < pid_b, other=0)
+    if USE_TLE_RANGE:
+        in_start = 0
+        for i in tle.range(0, BLOCK_B, loop_vectorize_factor=BLOCK_B):
+            in_start += tl.load(lengths_ptr + i, mask=i < pid_b, other=0)
+    else:
+        off_b = tl.arange(0, BLOCK_B)
+        prev_lengths = tl.load(lengths_ptr + off_b, mask=off_b < pid_b, other=0)
+        in_start = tl.sum(prev_lengths, axis=0)
     seq_len = tl.load(lengths_ptr + pid_b)
 
     # valid time positions for this block
@@ -120,6 +133,7 @@ def unpack_seq_triton(
         BLOCK_B=triton.next_power_of_2(B),
         BLOCK_T=block_t,
         BLOCK_D=block_d,
+        USE_TLE_RANGE=_HAS_TLE_RANGE_LOOP_VECTORIZE,
         num_warps=num_warps,
         num_stages=num_stages,
     )

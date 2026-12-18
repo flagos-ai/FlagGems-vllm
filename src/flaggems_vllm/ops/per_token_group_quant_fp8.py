@@ -17,10 +17,17 @@ from typing import Optional, Tuple
 
 import torch
 import triton
-import triton.experimental.tle.language as tle
 import triton.language as tl
 
 from flaggems_vllm.utils.device_info import kernel_supports_fp8_e4m3
+from flaggems_vllm.utils.triton_version_utils import has_tle_range_loop_vectorize
+
+_HAS_TLE_RANGE_LOOP_VECTORIZE = has_tle_range_loop_vectorize()
+
+if _HAS_TLE_RANGE_LOOP_VECTORIZE:
+    import triton.experimental.tle.language as tle
+else:
+    tle = None
 
 if kernel_supports_fp8_e4m3():
     SUPPORTED_FP8_DTYPE = torch.float8_e4m3fn
@@ -126,6 +133,7 @@ def _per_token_group_quant_fp8_vec(
     scale_ue8m0,
     BLOCK: tl.constexpr,
     NGROUPS: tl.constexpr,
+    USE_TLE_RANGE: tl.constexpr,
 ):
     groups_per_row = y_num_columns // group_size
     programs_per_row = groups_per_row // NGROUPS
@@ -137,8 +145,38 @@ def _per_token_group_quant_fp8_vec(
     start_group = program_id * NGROUPS
     start_gid = row * groups_per_row + start_group
 
-    for group_id in tle.range(0, NGROUPS, loop_vectorize_factor=NGROUPS):
-        group_ids = group_id + tl.arange(0, 1)
+    if USE_TLE_RANGE:
+        for group_id in tle.range(0, NGROUPS, loop_vectorize_factor=NGROUPS):
+            group_ids = group_id + tl.arange(0, 1)
+            cols = tl.arange(0, BLOCK)
+            offsets = (
+                row * y_row_stride
+                + start_group * group_size
+                + group_ids[:, None] * group_size
+                + cols[None, :]
+            )
+            mask = cols[None, :] < group_size
+
+            y = tl.load(y_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+            _absmax = tl.maximum(tl.max(tl.abs(y), axis=1), eps)
+            y_s = _absmax * (1.0 / fp8_max)
+
+            if scale_ue8m0:
+                y_s = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.abs(y_s), 1e-10))))
+
+            y_q = tl.clamp(y / y_s[:, None], fp8_min, fp8_max).to(
+                y_q_ptr.dtype.element_ty
+            )
+            output_offsets = (
+                start_gid * group_size
+                + group_ids[:, None] * group_size
+                + cols[None, :]
+            )
+
+            tl.store(y_q_ptr + output_offsets, y_q, mask=mask)
+            tl.store(y_s_ptr + start_gid + group_ids, y_s)
+    else:
+        group_ids = tl.arange(0, NGROUPS)
         cols = tl.arange(0, BLOCK)
         offsets = (
             row * y_row_stride
@@ -155,7 +193,9 @@ def _per_token_group_quant_fp8_vec(
         if scale_ue8m0:
             y_s = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.abs(y_s), 1e-10))))
 
-        y_q = tl.clamp(y / y_s[:, None], fp8_min, fp8_max).to(y_q_ptr.dtype.element_ty)
+        y_q = tl.clamp(y / y_s[:, None], fp8_min, fp8_max).to(
+            y_q_ptr.dtype.element_ty
+        )
         output_offsets = (
             start_gid * group_size + group_ids[:, None] * group_size + cols[None, :]
         )
@@ -179,6 +219,7 @@ def _per_token_group_quant_fp8_colmajor_vec(
     scale_ue8m0,
     BLOCK: tl.constexpr,
     NGROUPS: tl.constexpr,
+    USE_TLE_RANGE: tl.constexpr,
 ):
     groups_per_row = y_num_columns // group_size
     programs_per_row = groups_per_row // NGROUPS
@@ -190,8 +231,39 @@ def _per_token_group_quant_fp8_colmajor_vec(
     start_group = program_id * NGROUPS
     start_gid = row * groups_per_row + start_group
 
-    for group_id in tle.range(0, NGROUPS, loop_vectorize_factor=NGROUPS):
-        group_ids = group_id + tl.arange(0, 1)
+    if USE_TLE_RANGE:
+        for group_id in tle.range(0, NGROUPS, loop_vectorize_factor=NGROUPS):
+            group_ids = group_id + tl.arange(0, 1)
+            cols = tl.arange(0, BLOCK)
+            offsets = (
+                row * y_row_stride
+                + start_group * group_size
+                + group_ids[:, None] * group_size
+                + cols[None, :]
+            )
+            mask = cols[None, :] < group_size
+
+            y = tl.load(y_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+            _absmax = tl.maximum(tl.max(tl.abs(y), axis=1), eps)
+            y_s = _absmax * (1.0 / fp8_max)
+
+            if scale_ue8m0:
+                y_s = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.abs(y_s), 1e-10))))
+
+            y_q = tl.clamp(y / y_s[:, None], fp8_min, fp8_max).to(
+                y_q_ptr.dtype.element_ty
+            )
+            output_offsets = (
+                start_gid * group_size
+                + group_ids[:, None] * group_size
+                + cols[None, :]
+            )
+            scale_offsets = (start_group + group_ids) * y_s_col_stride + row
+
+            tl.store(y_q_ptr + output_offsets, y_q, mask=mask)
+            tl.store(y_s_ptr + scale_offsets, y_s)
+    else:
+        group_ids = tl.arange(0, NGROUPS)
         cols = tl.arange(0, BLOCK)
         offsets = (
             row * y_row_stride
@@ -208,7 +280,9 @@ def _per_token_group_quant_fp8_colmajor_vec(
         if scale_ue8m0:
             y_s = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.abs(y_s), 1e-10))))
 
-        y_q = tl.clamp(y / y_s[:, None], fp8_min, fp8_max).to(y_q_ptr.dtype.element_ty)
+        y_q = tl.clamp(y / y_s[:, None], fp8_min, fp8_max).to(
+            y_q_ptr.dtype.element_ty
+        )
         output_offsets = (
             start_gid * group_size + group_ids[:, None] * group_size + cols[None, :]
         )
@@ -278,6 +352,7 @@ def per_token_group_quant_fp8(
                 scale_ue8m0=scale_ue8m0,
                 BLOCK=block,
                 NGROUPS=groups_per_program,
+                USE_TLE_RANGE=_HAS_TLE_RANGE_LOOP_VECTORIZE,
                 num_warps=num_warps,
                 num_stages=1,
             )
@@ -314,6 +389,7 @@ def per_token_group_quant_fp8(
             scale_ue8m0=scale_ue8m0,
             BLOCK=block,
             NGROUPS=groups_per_program,
+            USE_TLE_RANGE=_HAS_TLE_RANGE_LOOP_VECTORIZE,
             num_warps=num_warps,
             num_stages=1,
         )
