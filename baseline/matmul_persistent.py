@@ -1634,7 +1634,7 @@ def matmul_persistent(
     configs = {
         torch.bfloat16: {
             "BLOCK_SIZE_M": 128,
-            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_N": _bf16_block_size_n,
             "BLOCK_SIZE_K": 64,
             "GROUP_SIZE_M": 8,
             "num_stages": 3,
@@ -2190,7 +2190,7 @@ def bmm_batch_invariant(a, b, *, out=None):
     configs = {
         torch.bfloat16: {
             "BLOCK_SIZE_M": 128,
-            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_N": _bf16_block_size_n,
             "BLOCK_SIZE_K": 64,
             "num_stages": 3,
             "num_warps": 8,
@@ -2204,7 +2204,9 @@ def bmm_batch_invariant(a, b, *, out=None):
         },
         torch.float32: {
             "BLOCK_SIZE_M": 128,
-            "BLOCK_SIZE_N": _fp32_block_size_n if N == 1 else 128,
+            "BLOCK_SIZE_N": (
+                _fp32_block_size_n if (N == 1 or _SMALL_SHARED_MEMORY) else 128
+            ),
             "BLOCK_SIZE_K": 32,
             "num_stages": _fp32_num_stages if N == 1 else 3,
             "num_warps": 8,
@@ -2354,8 +2356,11 @@ _fp32_block_size_n = 128
 _fp32_num_stages = 3
 
 
-# True when the device cannot hold the wide fp32 tile (Hygon DCU reports
-# 64 KiB per workgroup). Set by _resolve_block_sizes().
+_bf16_block_size_n = 128
+
+
+# True when the device cannot hold the wide tile (Hygon DCU and MetaX C550
+# report 64 KiB per workgroup). Set by _resolve_block_sizes().
 _SMALL_SHARED_MEMORY = False
 
 
@@ -2371,7 +2376,8 @@ def _resolve_block_sizes():
     Runs when the mode is enabled, or on first use by a caller that never
     enables it, such as a kernel unit test.
     """
-    global _fp16_block_size_n, _fp32_block_size_n, _fp32_num_stages
+    global _fp16_block_size_n, _bf16_block_size_n, _fp32_block_size_n
+    global _fp32_num_stages
     global _BLOCK_SIZES_RESOLVED
     global _SMALL_SHARED_MEMORY
     _BLOCK_SIZES_RESOLVED = True
@@ -2383,6 +2389,13 @@ def _resolve_block_sizes():
         _fp16_block_size_n = 256
         _fp32_block_size_n = 128
         _fp32_num_stages = 3
+    elif _SMALL_SHARED_MEMORY:
+        # A 128-wide N tile with 3 stages needs 96 KiB here, which does not
+        # fit; narrow it and keep the pipelining depth at 2.
+        _fp16_block_size_n = 64
+        _bf16_block_size_n = 64
+        _fp32_block_size_n = 32
+        _fp32_num_stages = 2
     else:
         _fp16_block_size_n = 128
         # SM89 N=1 fp32 128/stages=3 compiles to 131072B (>101376).

@@ -23,6 +23,10 @@ from . import accuracy_utils as utils
 
 device = flaggems_vllm.device
 vendor_name = flaggems_vllm.vendor_name
+PAGED_BLOCK_SIZE = 64 if vendor_name == "hygon" else 32
+SMALL_PAGED_NUM_BLOCKS = 2048 * 32 // PAGED_BLOCK_SIZE
+LARGE_PAGED_NUM_BLOCKS = 32768 * 32 // PAGED_BLOCK_SIZE
+OPTIMIZE_INIT_CASES = [False] if vendor_name == "hygon" else [False, True]
 IS_HOPPER = (
     vendor_name == "nvidia"
     and torch.cuda.is_available()
@@ -153,19 +157,18 @@ def make_paged_kv_cache(
 @pytest.mark.op_timeout(5400)
 @pytest.mark.flash_attn_varlen_func
 @pytest.mark.skipif(vendor_name == "kunlunxin", reason="Issue #2815: Not supported")
-@pytest.mark.skipif(vendor_name == "hygon", reason="Issue #2816: Not working")
 @pytest.mark.parametrize("seq_lens", [[(1, 1328), (5, 18), (129, 463)]])
 @pytest.mark.parametrize("num_heads", [(4, 4), (8, 2), (16, 2)])
 @pytest.mark.parametrize("head_size", [128, 192, 256])
-@pytest.mark.parametrize("block_size", [32])
+@pytest.mark.parametrize("block_size", [PAGED_BLOCK_SIZE])
 @pytest.mark.parametrize("sliding_window", [None])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("alibi", [False, True])
 @pytest.mark.parametrize("soft_cap", [None, 10.0, 50.0])
-@pytest.mark.parametrize("num_blocks", [32768, 2048])
+@pytest.mark.parametrize("num_blocks", [LARGE_PAGED_NUM_BLOCKS, SMALL_PAGED_NUM_BLOCKS])
 # Hopper runs FA3 for optimize_init=False and the FA2 flash_attn_varlen_opt_func
 # for optimize_init=True, so both implementations stay covered.
-@pytest.mark.parametrize("optimize_init", [False, True])
+@pytest.mark.parametrize("optimize_init", OPTIMIZE_INIT_CASES)
 @torch.inference_mode()
 def test_flash_attn_varlen_func(
     monkeypatch,
@@ -313,12 +316,12 @@ def test_flash_attn_varlen_func(
 
 @pytest.mark.flash_attn_varlen_func
 @pytest.mark.skipif(vendor_name == "kunlunxin", reason="Issue #2815: Not supported")
-@pytest.mark.skipif(vendor_name == "hygon", reason="Issue #2816: Not working")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 # flash_attn_varlen_opt_func only supports fa_version=2.
 @pytest.mark.parametrize(
     "optimize_init, fa_version",
-    [(False, 2), (True, 2)] + ([(False, 3)] if IS_HOPPER else []),
+    [(optimize_init, 2) for optimize_init in OPTIMIZE_INIT_CASES]
+    + ([(False, 3)] if IS_HOPPER else []),
 )
 @pytest.mark.parametrize("layout", ["interleaved", "padded"])
 @torch.inference_mode()
@@ -338,8 +341,8 @@ def test_flash_attn_varlen_func_noncontiguous_kv_cache(
         num_query_heads = 8
         num_kv_heads = 2
         head_size = 128
-        block_size = 32
-        num_blocks = 2048
+        block_size = PAGED_BLOCK_SIZE
+        num_blocks = SMALL_PAGED_NUM_BLOCKS
         max_query_len = max(query_lens)
         max_kv_len = max(kv_lens)
         window_size = (-1, -1)
@@ -414,16 +417,15 @@ def test_flash_attn_varlen_func_noncontiguous_kv_cache(
 
 
 @pytest.mark.skipif(vendor_name == "kunlunxin", reason="Issue #2815: Not working")
-@pytest.mark.skipif(vendor_name == "hygon", reason="Issue #2816: Not working")
 @pytest.mark.flash_attn_varlen_func
 @pytest.mark.parametrize("seq_lens", [[(1, 1328), (1, 18), (1, 463)]])
 @pytest.mark.parametrize("num_heads", [(8, 2)])
 @pytest.mark.parametrize("head_size", [128])
-@pytest.mark.parametrize("block_size", [32])
+@pytest.mark.parametrize("block_size", [PAGED_BLOCK_SIZE])
 @pytest.mark.parametrize("sliding_window", [None])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("soft_cap", [None, 10.0])
-@pytest.mark.parametrize("num_blocks", [2048])
+@pytest.mark.parametrize("num_blocks", [SMALL_PAGED_NUM_BLOCKS])
 @torch.inference_mode()
 def test_flash_attn_varlen_func_swap_qg(
     monkeypatch,
@@ -517,6 +519,54 @@ def test_flash_attn_varlen_func_swap_qg(
         torch.testing.assert_close(
             output, ref_output, atol=2e-2, rtol=1e-2
         ), f"{torch.max(torch.abs(output - ref_output))}"
+
+
+@pytest.mark.flash_attn_varlen_func
+@pytest.mark.skipif(vendor_name != "ascend", reason="Ascend paged attention")
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("softcap", [0.0, 1.5])
+@torch.inference_mode()
+def test_ascend_paged_alibi_softcap(causal, softcap):
+    # Different slopes per query head and per batch catch GQA indexing errors.
+    utils.init_seed(1234567890)
+    slopes = torch.tensor([[0.0, 0.1], [0.2, 0.3]], device=device)
+    q = torch.randn(6, 2, 256, dtype=torch.float16, device=device)
+    k = torch.randn(4, 16, 1, 256, dtype=q.dtype, device=device)
+    v = torch.randn_like(k)
+    pages = torch.tensor([[2, 0], [3, 1]], device=device, dtype=torch.int32)
+    out, lse = flaggems_vllm.flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        cu_seqlens_q=torch.tensor([0, 3, 6], device=device, dtype=torch.int32),
+        seqused_k=torch.tensor([19, 19], device=device, dtype=torch.int32),
+        max_seqlen_q=3,
+        max_seqlen_k=19,
+        block_table=pages,
+        softcap=softcap,
+        alibi_slopes=slopes,
+        causal=causal,
+        return_softmax_lse=True,
+    )
+    keys, values = [
+        t.cpu()[pages.cpu().long()].reshape(2, 32, 256)[:, :19].float() for t in (k, v)
+    ]
+    scores = torch.einsum("bqhd,bkd->bhqk", q.cpu().float().view(2, 3, 2, 256), keys)
+    scores *= q.shape[-1] ** -0.5
+    if softcap:
+        scores = softcap * torch.tanh(scores / softcap)
+    if causal:
+        # FA2 starts the causal bias at zero, which matters for the returned LSE.
+        scores += slopes.cpu()[:, :, None, None] * torch.arange(19)
+        scores.masked_fill_(torch.ones(3, 19, dtype=torch.bool).triu(17), -torch.inf)
+    else:
+        scores += attn_bias_from_alibi_slopes(slopes.cpu(), 3, 19, causal=False)
+    ref = torch.einsum("bhqk,bkd->bqhd", scores.softmax(-1), values)
+    ref_lse = scores.logsumexp(-1).transpose(0, 1).reshape(2, 6)
+    torch.testing.assert_close(
+        out.cpu().float(), ref.flatten(0, 1), atol=2e-2, rtol=1e-2
+    )
+    torch.testing.assert_close(lse.cpu(), ref_lse, atol=1e-4, rtol=1e-4)
 
 
 @pytest.mark.flash_attn_varlen_func
