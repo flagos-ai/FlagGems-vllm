@@ -491,7 +491,7 @@ if HAS_TLE_KDA:
         i_hv = i_bh % HV
         i_h = i_hv // (HV // H)
 
-        for c in tl.static_range(CPT):
+        for c in range(CPT):
             i_tg = i_tc * CPT + c
             if i_tg < NC:
                 if IS_VARLEN:
@@ -630,7 +630,7 @@ if HAS_TLE_KDA:
         i_hv = i_bh % HV
         i_h = i_hv // (HV // H)
 
-        for c in tl.static_range(CPT):
+        for c in range(CPT):
             i_tg = i_tc * CPT + c
             if i_tg < NC:
                 if IS_VARLEN:
@@ -811,7 +811,7 @@ if HAS_TLE_KDA:
         i_h = i_hv // (HV // H)
         HALF: tl.constexpr = BT // 2
 
-        for c in tl.static_range(CPT):
+        for c in range(CPT):
             i_tg = i_tc * CPT + c
             if IS_VARLEN:
                 i_n = tl.load(chunk_indices + i_tg * 2).to(tl.int32)
@@ -1946,6 +1946,66 @@ def _staged_activated_ok(
     return True
 
 
+# Fixed launch configs for the Ascend staged BT=64 path (K=V=128, T<=1024).
+# Pinning one config per tuner makes LibTuner/Autotuner take the
+# len(configs)==1 branch and skip runtime benchmarking, matching the other
+# Ascend operators that ship tuned single configs.
+_STAGED_FIXED_TUNER_CACHE = None
+
+
+def _staged_inner_tuner(obj):
+    cur = obj
+    for _ in range(6):
+        if isinstance(getattr(cur, "configs", None), list):
+            return cur
+        cur = getattr(cur, "fn", None)
+        if cur is None:
+            return None
+    return None
+
+
+def _staged_fixed_tuner_objects():
+    global _STAGED_FIXED_TUNER_CACHE
+    if _STAGED_FIXED_TUNER_CACHE is None:
+        from flaggems_vllm.ops.FLA.chunk_delta_h import (
+            chunk_gated_delta_rule_fwd_kernel_h_blockdim64 as _dh,
+        )
+        from flaggems_vllm.ops.FLA.chunk_gla import (
+            chunk_gla_fwd_kernel_o as _gla,
+            chunk_gla_fwd_kernel_o_tle as _gla_tle,
+        )
+        from flaggems_vllm.ops.FLA.solve_tril import (
+            merge_16x16_to_64x64_inverse_kernel as _merge,
+        )
+
+        _STAGED_FIXED_TUNER_CACHE = {
+            "merge": _staged_inner_tuner(_merge),
+            "delta_h": _staged_inner_tuner(_dh),
+            "gla_tle": _staged_inner_tuner(_gla_tle),
+            "gla": _staged_inner_tuner(_gla),
+        }
+    return _STAGED_FIXED_TUNER_CACHE
+
+
+def _pin_staged_fixed_configs(t, dtype, dk, dv):
+    if dk != 128 or dv != 128 or t > 1024:
+        return
+    fp16 = dtype == torch.float16
+    cfgs = {
+        "merge": triton.Config({}, num_warps=8, num_stages=2 if fp16 else 5),
+        "delta_h": triton.Config(
+            {"BV": 64}, num_warps=2 if fp16 else 4, num_stages=3
+        ),
+        "gla_tle": triton.Config(
+            {"BK": 64, "BV": 128, "B_VCHUNK": 1}, num_warps=4, num_stages=4
+        ),
+        "gla": triton.Config({"BK": 64, "BV": 128}, num_warps=4, num_stages=4),
+    }
+    for name, tuner in _staged_fixed_tuner_objects().items():
+        if tuner is not None:
+            tuner.configs = [cfgs[name]]
+
+
 def _ascend_staged_activated_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1961,6 +2021,7 @@ def _ascend_staged_activated_fwd(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     b, t, h, dk = q.shape
     scale = dk**-0.5 if scale is None else float(scale)
+    _pin_staged_fixed_configs(t, q.dtype, dk, v.shape[-1])
 
     qn = torch.empty_like(q)
     kn = torch.empty_like(k)
