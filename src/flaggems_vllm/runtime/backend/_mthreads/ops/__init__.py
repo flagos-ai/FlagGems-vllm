@@ -89,6 +89,12 @@ from flaggems_vllm.runtime.backend._mthreads.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.ihc_pre import ihc_pre, triton_ihc_pre
+from flaggems_vllm.runtime.backend._mthreads.ops.lightning_attention_decode import (
+    lightning_attention_decode,
+)
+from flaggems_vllm.runtime.backend._mthreads.ops.lightning_attention_prefill import (
+    lightning_attention,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._mthreads.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._mthreads.ops.matmul_persistent import (
@@ -211,6 +217,8 @@ __all__ = [
     "hc_gate_mix",
     "hc_silu",
     "ihc_pre",
+    "lightning_attention",
+    "lightning_attention_decode",
     "mamba_mixer",
     "matmul_persistent",
     "mhc_pre_broadcast",
