@@ -1898,6 +1898,26 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '0.3'
+- id: grouped_matmul
+  description: |
+    Ascend Triton grouped GEMM along M for vLLM MoE: X=[M,K], Weight=[G,K,N]
+    (or [G,N,K] with trans_weight=True), Output=[M,N]. group_list is int32 or
+    int64 and holds cumulative row ends (group_list_type=0) or per-group row
+    counts (group_list_type=1). FP16/BF16 inputs with FP32 accumulation. Output
+    tiles are dealt across all Cube cores and the K-block order is rotated per
+    M tile; a Weight-major panel schedule (PANEL_M=8) is used when the average
+    rows per group is at least 128, (K,N)=(1024,4096) and trans_weight=False.
+    The benchmark compares against torch_npu.npu_grouped_matmul.
+  for:
+  - None
+  labels:
+  - fused
+  - vLLM
+  - MoE
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.5'
 - id: grouped_topk
   description: 'A specialized routing mechanism used in Mixture-of-Experts (MoE) models
     (like DeepSeek-V3/R1)

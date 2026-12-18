@@ -267,6 +267,8 @@ def _validate_common(
         raise ValueError("group_list must be a 1D tensor with one value per group")
     if group_list.dtype not in (torch.int32, torch.int64):
         raise TypeError("group_list must have dtype int32 or int64")
+    if not group_list.is_contiguous():
+        raise ValueError("group_list must be contiguous")
     if group_list.device != x.device:
         raise ValueError("x and group_list must be on the same device")
     if groups <= 0:
