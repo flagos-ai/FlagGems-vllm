@@ -41,12 +41,9 @@ else:
         sparse_fp8_publish_output,
         sparse_fp8_transpose_values,
         sparse_named_barriers,
+        tle_subslice,
         v32_sparse_attention,
     )
-    from flaggems_vllm.ops.flash_mla_with_kvcache_model1 import (
-        _cache_views as cache_views,
-    )
-    from flaggems_vllm.ops.flash_mla_with_kvcache_model1 import tle_subslice
     from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import (
         fence_proxy_async_shared,
         publish_p_fp8_sw64_coupled_stmatrix,
@@ -294,6 +291,7 @@ else:
         S: tl.constexpr,
         BK: tl.constexpr,
         BUFS: tl.constexpr,
+        RING: tl.constexpr,
         PREFIX: tl.constexpr,
         TAIL: tl.constexpr,
         TAIL_SPLITS: tl.constexpr,
@@ -362,8 +360,8 @@ else:
                 K,
                 Idx,
                 sk.slot(buf),
-                skr.slot(step % 4),
-                ks.slot(buf),
+                skr.slot(step % RING),
+                ks.slot(step % RING),
                 b,
                 (first + step) * BK,
                 N,
@@ -374,7 +372,11 @@ else:
                 exponent_address,
                 PREFETCHED,
             )
-            repair |= tl.max(flag, 0).to(tl.int32)
+            if not PREFETCHED:
+                # When PREFETCHED is true, repair is already reduced up front and
+                # gather_tile always returns 0; skipping avoids redundant barriers
+                # and prevents reduction scratch from aliasing saved_words.
+                repair |= tl.max(flag, 0).to(tl.int32)
             fence_proxy_async_shared(tl.arange(0, 256))
             tl.debug_barrier()
             tle.gpu.barrier_arrive(kfull[buf], phaseIdx=cycle)
@@ -464,7 +466,7 @@ else:
             )
             logits = tle.gpu.wgmma_wait(0, logits)
             rope = tle.gpu.wgmma_wait(0, rope)
-            sc = tl.load(tle.gpu.local_ptr(ks.slot(buf)))
+            sc = tl.load(tle.gpu.local_ptr(ks.slot(step % RING)))
             tle.gpu.barrier_arrive(kfree[buf], phaseIdx=cycle)
             key_repair |= (
                 amplification * tl.max(tl.maximum(sc, 0.0), 0) > QK_RECOMPUTE_THRESHOLD
@@ -715,8 +717,10 @@ else:
         sk = tle.gpu.alloc([BUFS, BK, 512], tl.float8e4nv, scope=tle.gpu.smem)
         RING: tl.constexpr = 4 if BUFS == 2 else BUFS
         skr = tle.gpu.alloc([RING, BK, 64], tl.bfloat16, scope=tle.gpu.smem)
+        # Keep RING scale slots (matching skr) because LLVM/Triton can
+        # rematerialize ks loads in leader after kfree[buf] is released.
         ks = tle.gpu.alloc(
-            [BUFS, BK], tl.float32, scope=tle.gpu.smem, nv_mma_shared_layout=False
+            [RING, BK], tl.float32, scope=tle.gpu.smem, nv_mma_shared_layout=False
         )
         sv = tle.gpu.alloc(
             [BUFS * (BK // 64), 256, 64], tl.float8e4nv, scope=tle.gpu.smem
@@ -797,6 +801,7 @@ else:
                         S,
                         BK,
                         BUFS,
+                        RING,
                         PREFIX,
                         TAIL,
                         TAIL_SPLITS,
@@ -1143,9 +1148,9 @@ else:
 
         work = batch * (heads // 64)
         q, q_rope, q_scale = q[:, 0], q_rope[:, 0], q_scale[:, 0]
-        fp8_keys, exponent_words, bf16_keys, page_stride, _, _ = cache_views(
-            packed_cache
-        )
+        page_stride = packed_cache.stride(0)
+        fp8_keys = packed_cache.view(torch.float8_e4m3fn)
+        bf16_keys = packed_cache.view(torch.bfloat16)
         if topk >= 512 and tokens == pages * 64 and batch * topk >= 8 * tokens:
             # Amortize the conversion over repeated cache visits in this call.
             query = q.new_empty((batch, 1, heads, 512))
@@ -1259,7 +1264,6 @@ else:
             stats = lse if splits == 1 else lse.new_empty((batch, splits, heads))
         repair_flags = torch.zeros(batch + 1, dtype=torch.int32, device=q.device)
         flags, repair_state = repair_flags[1:], repair_flags[:1]
-        exponent_bytes = exponent_words.view(torch.uint8)
         if splits > 1 and topk > 640:
             query = torch.empty_like(q)
             query_magnitude = q_scale.new_empty((batch, heads))
@@ -1272,7 +1276,7 @@ else:
             query,
             q_rope,
             query_magnitude,
-            exponent_bytes,
+            packed_cache,
             indices,
             part,
             stats,
@@ -1321,7 +1325,7 @@ else:
             q_rope,
             q_scale,
             fp8_keys,
-            exponent_bytes,
+            packed_cache,
             bf16_keys,
             indices,
             out,

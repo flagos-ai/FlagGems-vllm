@@ -15,6 +15,14 @@
 lora_shrink:
   shape_desc: "tokens, hidden, rank, slices, adapter slots"
 
+from_logits:
+  shape_desc: "logits, cu_num_logits, num_sampled_tokens, max_num_kept, rows_per_request"
+  shapes:
+    - [small_json_decode]
+    - [small_spec4_decode]
+    - [small_json_batch8]
+    - [small_decode_128k]
+
 apply_grammar_bitmask:
   shape_desc: "logits, grammar_req_indices, cu_num_logits, grammar_bitmask, mask_stride, logits_indices, bitmask"
   shapes:
@@ -31,6 +39,26 @@ apply_grammar_bitmask:
     - [large_json_256_dsv3]
     - [large_spec4_128]
     - [large_spec8_wide_32]
+
+gather_block_tables:
+  shape_desc: "idx_mapping, src_block_table_ptrs, dst_block_table_ptrs, block_table_strides, num_blocks, num_reqs_padded, sliding_window_reach, block_sizes, num_computed_tokens, max_num_blocks_hint, keepalive"
+  shapes:
+    - [small_decode_single]
+    - [small_decode_batch8]
+    - [small_hybrid_batch8]
+    - [small_swa_single]
+    - [medium_decode_32]
+    - [medium_decode_64]
+    - [medium_hybrid_32]
+    - [medium_hybrid_3g_64]
+    - [medium_padded_32_96]
+    - [medium_swa_64_long]
+    - [large_decode_256]
+    - [large_decode_512]
+    - [large_hybrid_512]
+    - [large_hybrid_3g_256]
+    - [large_padded_128_512]
+    - [large_swa_512_long]
 
 cooperative_topk: &cooperative_topk_shapes
   shapes:
@@ -1392,3 +1420,45 @@ fused_deepseek_v4_kv_rope_insert:
     - [8192, 8192, 32]
     - [16384, 16384, 32]
   shape_desc: "num_tokens, num_tokens_insert, cache_block_size"
+
+fused_kda_gate_chunk_cumsum:
+  shape_desc: "tokens, heads, head_dim, sequence_lengths..."
+  shapes:
+    - [1, 32, 128, 1]
+    - [2, 32, 128, 2]
+    - [4, 32, 128, 4]
+    - [63, 32, 128, 63]
+    - [64, 32, 128, 64]
+    - [65, 32, 128, 65]
+    - [67, 32, 128, 67]
+    - [127, 32, 128, 127]
+    - [128, 32, 128, 128]
+    - [129, 32, 128, 64, 65]
+    - [129, 32, 128, 129]
+    - [130, 32, 128, 65, 65]
+    - [133, 32, 128, 133]
+    - [192, 32, 128, 64, 64, 64]
+    - [195, 32, 128, 65, 65, 65]
+    - [255, 32, 128, 255]
+    - [256, 32, 128, 1, 65, 190]
+    - [256, 32, 128, 1, 255]
+    - [256, 32, 128, 2, 254]
+    - [256, 32, 128, 3, 253]
+    - [256, 32, 128, 64, 64, 64, 64]
+    - [256, 32, 128, 127, 129]
+    - [256, 32, 128, 128, 128]
+    - [256, 32, 128, 256]
+    - [257, 32, 128, 257]
+    - [386, 32, 128, 129, 257]
+    - [511, 32, 128, 511]
+    - [512, 32, 128, 512]
+    - [513, 32, 128, 513]
+    - [514, 32, 128, 128, 129, 257]
+    - [1023, 32, 128, 1023]
+    - [1024, 32, 128, 1024]
+    - [1025, 32, 128, 1025]
+    - [1026, 32, 128, 1, 1025]
+    - [1026, 32, 128, 513, 513]
+    - [2049, 32, 128, 2049]
+    - [3139, 32, 128, 65, 1025, 2049]
+    - [4096, 32, 128, 4096]

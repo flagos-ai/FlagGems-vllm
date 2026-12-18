@@ -55,6 +55,9 @@ if triton.__version__.startswith("3.6."):
     __all__.append(fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert.__name__)
 
 if _triton_version_utils.has_triton_tle(3, 6, 0):
+    from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megagate import (
+        capabilities as _megagate_capabilities,
+    )
     from flaggems_vllm.runtime.backend._nvidia.hopper.ops.flash_attn_varlen_func_w8a8_fp8 import (  # noqa: F401
         flash_attn_varlen_func_w8a8_fp8,
     )
@@ -72,3 +75,11 @@ if _triton_version_utils.has_triton_tle(3, 6, 0):
         "mega_mhc",
         "megamoe_fp8",
     ]
+
+    if _megagate_capabilities.is_megagate_available():
+        from flaggems_vllm.runtime.backend._nvidia.hopper.ops.megagate import (  # noqa: F401
+            create_megagate_context,
+            megagate,
+        )
+
+        __all__.extend(["create_megagate_context", "megagate"])
