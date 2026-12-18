@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from flaggems_vllm.runtime.backend._mthreads.FLA.chunk_kda_intra_token_parallel import (
+    chunk_kda_fwd_intra_token_parallel,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
 )
@@ -80,6 +83,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.gdn_w8a16 import (
     gdn_w8a16,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.gemma_rms_norm import gemma_rms_norm
+from flaggems_vllm.runtime.backend._mthreads.ops.grouped_gemma_rmsnorm import (
+    grouped_gemma_rmsnorm,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.grouped_topk import grouped_topk
 from flaggems_vllm.runtime.backend._mthreads.ops.hc_combine import hc_combine
 from flaggems_vllm.runtime.backend._mthreads.ops.hc_combine_norm import hc_combine_norm
@@ -91,6 +97,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.hyperconnection import (
 from flaggems_vllm.runtime.backend._mthreads.ops.ihc_pre import ihc_pre, triton_ihc_pre
 from flaggems_vllm.runtime.backend._mthreads.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._mthreads.ops.mamba_mixer import mamba_mixer
+from flaggems_vllm.runtime.backend._mthreads.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._mthreads.ops.matmul_persistent import (
     matmul_persistent,
 )
@@ -109,8 +116,14 @@ from flaggems_vllm.runtime.backend._mthreads.ops.ple_state import ple_state_scat
 from flaggems_vllm.runtime.backend._mthreads.ops.qsa import qwen4_store_qsa_kv_rows
 from flaggems_vllm.runtime.backend._mthreads.ops.qsa_mqa import qwen4_qsa_mqa_paged_dot
 from flaggems_vllm.runtime.backend._mthreads.ops.qsa_prepare import qsa_prepare
+from flaggems_vllm.runtime.backend._mthreads.ops.qsa_sparse_paged_attention import (
+    qsa_sparse_paged_attention_vllm as qsa_sparse_paged_attention,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.quantize_and_insert_k_cache import (
     quantize_and_insert_k_cache,
+)
+from flaggems_vllm.runtime.backend._mthreads.ops.rotary_embedding import (
+    apply_rotary_pos_emb,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.run_kda_projection_overlap import (
     run_kda_projection_overlap,
@@ -171,8 +184,10 @@ else:
     from flaggems_vllm.ops.flash_mla_with_kvcache import flash_mla_with_kvcache
 
 __all__ = [
+    "apply_rotary_pos_emb",
     "build_flashinfer_mixed_sparse_indices",
     "chunk_gated_delta_rule_w8a16_fp8",
+    "chunk_kda_fwd_intra_token_parallel",
     "compute_topk_scores",
     "cooperative_topk",
     "deep_gemm_fp8_o_proj",
@@ -201,6 +216,7 @@ __all__ = [
     "gated_delta_rule_decode_w8a16_fp8",
     "gdn_w8a16",
     "gemma_rms_norm",
+    "grouped_gemma_rmsnorm",
     "grouped_topk",
     "hc_combine",
     "hc_combine_norm",
@@ -208,6 +224,7 @@ __all__ = [
     "hc_silu",
     "ihc_pre",
     "mamba_mixer",
+    "marlin_gemm",
     "matmul_persistent",
     "mhc_pre_broadcast",
     "moe_permute",
@@ -217,6 +234,7 @@ __all__ = [
     "ple_conv",
     "ple_state_scatter_",
     "qsa_prepare",
+    "qsa_sparse_paged_attention",
     "quantize_and_insert_k_cache",
     "qwen4_compress_norm_mrope_store_groups",
     "qwen4_hc_inject_combine",
