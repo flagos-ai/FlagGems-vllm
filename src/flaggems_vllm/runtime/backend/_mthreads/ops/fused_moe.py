@@ -4207,6 +4207,134 @@ def _fp8_gemm_ptr_kernel(
     )
 
 
+@triton.jit
+def _fp8_gemm_prod_observed(
+    writer,
+    observer,
+    A,
+    B,
+    MI,
+    N,
+    K,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    TK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    nn = tl.cdiv(N, BN)
+    pm = pid // nn
+    pn = pid % nn
+    expert = tl.load(MI + pm * BM)
+    brow = expert * N + pn * BN
+    for it in tl.range(0, tl.cdiv(K, TK), num_stages=1):
+        slot = writer.acquire(it)
+        tle.gpu.copy(A, slot.a, (BM, TK), (pm * BM, it * TK))
+        tle.gpu.copy(B, slot.b, (BN, TK), (brow, it * TK))
+        writer.commit(it)
+        observer.wait(it)
+        observer.release(it)
+
+
+@triton.jit
+def _fp8_gemm_observed_kernel(
+    A,
+    B,
+    MI,
+    As,
+    Bs,
+    C,
+    M,
+    N,
+    K,
+    SAK,
+    BSN,
+    BSK,
+    BSE,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    TK: tl.constexpr,
+    STAGES: tl.constexpr,
+):
+    a = tle.gpu.alloc(
+        (STAGES, BM, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
+    )
+    b = tle.gpu.alloc(
+        (STAGES, BN, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
+    )
+    pipe = tle.pipe(capacity=STAGES, scope="cta", name="fp8moed", a=a, b=b)
+    tle.gpu.warp_specialize(
+        [
+            (
+                _fp8_gemm_cons,
+                (pipe.reader(), As, Bs, C, MI, M, N, K, SAK, BSN, BSK, BSE, BM, BN, TK),
+            ),
+            (_fp8_gemm_prod_observed, (pipe.writer(), pipe.reader(), A, B, MI, N, K, BM, BN, TK)),
+        ],
+        worker_num_warps=[4],
+        worker_num_regs=[24],
+    )
+
+
+@triton.jit
+def _fp8_gemm_prod_desc_twon_watch(
+    writer,
+    observer,
+    A,
+    B,
+    MI,
+    N,
+    K,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    TK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    nn = tl.cdiv(N, 2 * BN)
+    pm = pid // nn
+    pn = pid % nn
+    expert = tl.load(MI + pm * BM)
+    brow = expert * N + pn * 2 * BN
+    for it in tl.range(0, tl.cdiv(K, TK), num_stages=1):
+        slot = writer.acquire(it)
+        tle.gpu.copy(A, slot.a, (BM, TK), (pm * BM, it * TK))
+        tle.gpu.copy(B, slot.b0, (BN, TK), (brow, it * TK))
+        tle.gpu.copy(B, slot.b1, (BN, TK), (brow + BN, it * TK))
+        writer.commit(it)
+        observer.wait(it)
+        observer.release(it)
+
+
+@triton.jit
+def _fp8_gemm_twon_desc_kernel_spmc_watch(
+    A, B, MI, As, Bs, C, M, N, K, SAK, BSN, BSK, BSE,
+    BM: tl.constexpr, BN: tl.constexpr, TK: tl.constexpr, STAGES: tl.constexpr,
+):
+    a = tle.gpu.alloc(
+        (STAGES, BM, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
+    )
+    b0 = tle.gpu.alloc(
+        (STAGES, BN, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
+    )
+    b1 = tle.gpu.alloc(
+        (STAGES, BN, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
+    )
+    pipe = tle.pipe(
+        capacity=STAGES, scope="cta", name="fp8moes", readers=("ca", "cb", "watch"),
+        a=a, b0=b0, b1=b1,
+    )
+    tle.gpu.warp_specialize(
+        [
+            (_fp8_gemm_cons_twon_a, (pipe.reader("ca"), As, Bs, C, MI, M, N, K,
+                                     SAK, BSN, BSK, BSE, BM, BN, TK)),
+            (_fp8_gemm_cons_twon_b, (pipe.reader("cb"), As, Bs, C, MI, M, N, K,
+                                     SAK, BSN, BSK, BSE, BM, BN, TK)),
+            (_fp8_gemm_prod_desc_twon_watch, (pipe.writer(), pipe.reader("watch"), A, B, MI, N, K, BM, BN, TK)),
+        ],
+        worker_num_warps=[8, 4],
+        worker_num_regs=[24, 24],
+    )
+
+
 def _fp8_gemm(a_buf, w, out, m_indices, a_scale, b_scale, total, N, K, BSE, BSN, STAGES, BM=None,
               llc_opt0=False):
     """Launch one grouped blockwise-FP8 GEMM over the padded rows."""
@@ -4243,7 +4371,25 @@ def _fp8_gemm(a_buf, w, out, m_indices, a_scale, b_scale, total, N, K, BSE, BSN,
     if llc_opt0:
         llc_kw["llc_options"] = "-mtgpu-opt-level=0"
     sak = a_scale.stride(0)
+    # A persistent CTA reuses slots across tiles, even for short K. Bound the
+    # protocol to one tile per CTA; wait only if this tile itself reuses a slot.
+    policy = "off"
+    persistent = num_tiles >= _FP8_PERSIST_MIN
     if rows <= (1 << 20):
+        if persistent or K > STAGES * _FP8_TK:
+            policy = os.environ.get("GEMS_FP8_DESC_PIPE", "observe")
+        if policy not in ("observe", "ptr", "off"):
+            raise ValueError("GEMS_FP8_DESC_PIPE must be observe, ptr or off")
+        if policy == "ptr":
+            _fp8_gemm_ptr_kernel[(num_tiles,)](
+                a_buf, b2, m_indices, a_scale, b_scale, out, total, rows,
+                N, K, sak, BSN, 1, BSE, BM=BM, BN=bn, TK=_FP8_TK,
+                STAGES=STAGES, num_warps=4, **llc_kw,
+            )
+            return
+    if rows <= (1 << 20):
+        observe = policy == "observe" and K > STAGES * _FP8_TK
+        persistent = persistent and policy == "off"
         A = _tle_desc(a_buf, (BM, 128))
         B = _tle_desc(b2, (bn, 128))
         # Persistent launch for very large tile counts: each resident CTA
@@ -4254,7 +4400,7 @@ def _fp8_gemm(a_buf, w, out, m_indices, a_scale, b_scale, total, N, K, BSE, BSN,
         # strided order and the uneven per-CTA tile counts, so only grids well
         # past 8k tiles switch.
         if twon:
-            if num_tiles >= _FP8_PERSIST_MIN:
+            if persistent:
                 _fp8_gemm_twon_desc_persist_kernel_spmc[(_FP8_TWON_PERSIST_TILES,)](
                     A,
                     B,
@@ -4280,7 +4426,11 @@ def _fp8_gemm(a_buf, w, out, m_indices, a_scale, b_scale, total, N, K, BSE, BSN,
                     **llc_kw,
                 )
                 return
-            _fp8_gemm_twon_desc_kernel_spmc[(num_tiles // 2,)](
+            launch = (
+                _fp8_gemm_twon_desc_kernel_spmc_watch if observe
+                else _fp8_gemm_twon_desc_kernel_spmc
+            )
+            launch[(num_tiles // 2,)](
                 A,
                 B,
                 m_indices,
@@ -4304,7 +4454,7 @@ def _fp8_gemm(a_buf, w, out, m_indices, a_scale, b_scale, total, N, K, BSE, BSN,
                 **llc_kw,
             )
             return
-        if num_tiles >= _FP8_PERSIST_MIN:
+        if persistent:
             # llc's opt-level=1 trips an out-of-bounds launch on the persistent
             # variant, so that path keeps the default schedule.
             _fp8_gemm_desc_persist_kernel[(_FP8_PERSIST_TILES,)](
@@ -4331,7 +4481,8 @@ def _fp8_gemm(a_buf, w, out, m_indices, a_scale, b_scale, total, N, K, BSE, BSN,
                 enable_llc_opt=False,
             )
         else:
-            _fp8_gemm_desc_kernel[(num_tiles,)](
+            launch = _fp8_gemm_observed_kernel if observe else _fp8_gemm_desc_kernel
+            launch[(num_tiles,)](
                 A,
                 B,
                 m_indices,
