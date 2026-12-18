@@ -12,7 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared multi-rank MegaMoE benchmark for NVIDIA, Hygon and Ascend backends.
+"""Shared multi-rank MegaMoE benchmark for NVIDIA, Hygon, Ascend and PPU backends.
+
+On PPU, the worker allocates sailSHMEM buffers and packs INT8 weights once.
+It publishes BF16 inputs and routing data on every replay before timing
+the single kernel from dispatch through the BF16 combine.
 
 The NVIDIA worker owns distributed/NVSHMEM setup and input prepacking.  The
 Hygon worker owns the corresponding DUSHMEM lifecycle and may also compare the
@@ -1786,13 +1790,6 @@ def test_megamoe_hygon_benchmark_arch_isolation(monkeypatch):
     assert isinstance(_active_benchmark(), HygonFP8MegaMoEBenchmark)
 
 
-DEFAULT_SHAPES = [
-    (512, 2048, 512, 256, 8, NUM_RANKS),
-    (1024, 2048, 512, 256, 8, NUM_RANKS),
-    (2048, 2048, 512, 256, 8, NUM_RANKS),
-]
-
-
 @dataclass(frozen=True)
 class _PPUBenchmarkConfig:
     num_ranks: int
@@ -1816,67 +1813,40 @@ def _run_ppu_worker(config):
         MegaMoEConfig,
         megamoe,
         pack_gate_up_rows,
-        peer_buffer_sizes,
     )
 
     if config.data_dir is not None:
         raise ValueError("PPU CI inputs are seeded synthetic tensors; omit --data-dir")
-    cpu = _make_ppu_cpu_inputs(config)
+    if config.warmup < 0 or config.iterations < 1:
+        raise ValueError("Expected nonnegative warmup and positive iterations")
     with _StandaloneSailshmem(config) as runtime:
         rank, device = runtime.rank, runtime.device
+        shape = MegaMoEConfig(
+            config.tokens,
+            config.hidden,
+            config.intermediate,
+            config.num_experts,
+            config.topk,
+            config.num_ranks,
+            rank,
+        )
+        context = _make_ppu_context(shape, runtime)
+        cpu = _make_ppu_cpu_inputs(config)
         epr = config.num_experts // config.num_ranks
         local = slice(rank * epr, (rank + 1) * epr)
-        x, scales, ids, router = [
-            cpu[name][rank].to(device) for name in ("x", "scales", "ids", "router")
-        ]
-        w1 = pack_gate_up_rows(cpu["w1"][local].to(device))
+        x, ids, router = [cpu[name][rank].to(device) for name in ("x", "ids", "router")]
+        w1, w2 = context.pack_weights(
+            pack_gate_up_rows(cpu["w1"][local].to(device)), cpu["w2"][local].to(device)
+        )
         s1 = pack_gate_up_rows(cpu["s1"][local].to(device))
-        w2, s2 = [cpu[name][local].to(device) for name in ("w2", "s2")]
-        tables = runtime.allocate(
-            peer_buffer_sizes(
-                config.tokens,
-                config.hidden,
-                config.intermediate,
-                config.num_experts,
-                config.topk,
-                config.num_ranks,
-            )
-        )
-
-        context = _make_ppu_context(
-            MegaMoEConfig(
-                config.tokens,
-                config.hidden,
-                config.intermediate,
-                config.num_experts,
-                config.topk,
-                config.num_ranks,
-                rank,
-            ),
-            device,
-            tables,
-            runtime.barrier,
-        )
-
-        def invoke():
-            return megamoe(
-                x,
-                scales,
-                w1,
-                s1,
-                w2,
-                s2,
-                router,
-                ids,
-                context=context,
-            )
+        s2 = cpu["s2"][local].to(device)
+        operands = (x, None, w1, s1, w2, s2, router, ids)
 
         if config.validate:
-            actual = invoke()
+            actual = megamoe(*operands, context=context)
             runtime.synchronize()
             reference = _reference_int8_moe(
                 cpu["x"][rank],
-                cpu["scales"][rank],
                 cpu["w1"],
                 cpu["s1"],
                 cpu["w2"],
@@ -1885,30 +1855,43 @@ def _run_ppu_worker(config):
                 cpu["ids"][rank],
             )
             _assert_relative_l2(actual.cpu(), reference)
+
+        # Compile both launches and initialize external events before capture.
+        start = torch.cuda.Event(enable_timing=True, external=True)
+        end = torch.cuda.Event(enable_timing=True, external=True)
+        context.pre_dispatch(x, router, ids)
+        start.record()
+        megamoe(*operands, context=context, pre_dispatched=True)
+        end.record()
+        runtime.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=torch.cuda.Stream()):
+            context.pre_dispatch(x, router, ids)
+            start.record()
+            output = megamoe(*operands, context=context, pre_dispatched=True)
+            end.record()
+        # Ensure validation reads a new result even with zero warmup replays.
+        output.fill_(float("nan"))
+        runtime.synchronize()
+        samples = []
+        for i in range(config.warmup + config.iterations):
+            graph.replay()
+            runtime.synchronize()
+            if i >= config.warmup:
+                elapsed = start.elapsed_time(end) * 1000
+                if not math.isfinite(elapsed) or elapsed <= 0:
+                    raise RuntimeError(f"Invalid PPU MegaMoE kernel time {elapsed} us")
+                samples.append(elapsed)
+        graph.reset()
+        assert output.shape == (config.tokens, config.hidden)
+        assert output.dtype == torch.bfloat16
+        if config.validate:
+            _assert_relative_l2(output.cpu(), reference)
             print(
                 f"MEGAMOE_ACCURACY_PASS rank={rank} world={runtime.world_size}",
                 flush=True,
             )
-        for _ in range(config.warmup):
-            invoke()
-            runtime.synchronize()
-        samples = []
-        for _ in range(config.iterations):
-            runtime.synchronize()
-            start = torch.cuda.Event(enable_timing=True)
-            end = torch.cuda.Event(enable_timing=True)
-            # The API barrier follows all setup kernels and immediately precedes
-            # the persistent kernel. Only that kernel is bracketed by the events.
-            runtime.start_event = start
-            output = invoke()
-            end.record()
-            end.synchronize()
-            runtime.start_event = None
-            samples.append(start.elapsed_time(end) * 1000)
-        assert output.shape == (config.tokens, config.hidden)
-        if config.validate:
-            runtime.synchronize()
-            _assert_relative_l2(output.cpu(), reference)
         print(
             f"MEGAMOE_RESULT scope=kernel rank={rank} world={runtime.world_size} "
             f"latency_us={sum(samples) / len(samples):.3f}",
@@ -2020,14 +2003,12 @@ def _launch_ppu_megamoe(config: _PPUBenchmarkConfig) -> float:
     return max(_parse_rank_latencies(stdout, config.num_ranks))
 
 
-class PPUMegaMoEBenchmark(base.Benchmark):
-    DEFAULT_METRICS = ["latency"]
+class PPUMegaMoEBenchmark(MegaMoEBenchmark):
     DEFAULT_DTYPES = [torch.int8]
-    DEFAULT_SHAPES = DEFAULT_SHAPES
-    DEFAULT_SHAPE_DESC = "tokens, hidden, intermediate, num_experts, topk, num_ranks"
 
     def __init__(self):
-        super().__init__(
+        base.Benchmark.__init__(
+            self,
             op_name=OP_NAME,
             torch_op=None,
             gems_op=_launch_ppu_megamoe,
@@ -2035,10 +2016,24 @@ class PPUMegaMoEBenchmark(base.Benchmark):
         )
 
     def set_shapes(self, shape_file_path=None):
-        super().set_shapes(shape_file_path)
+        # The generic Benchmark entry in core_shapes.yaml contains ordinary
+        # tensor shapes. Its last dimension is not an expert-parallel size.
+        defaults = Path(__file__).with_name("core_shapes.yaml").resolve()
+        if shape_file_path and Path(shape_file_path).resolve() != defaults:
+            base.Benchmark.set_shapes(self, shape_file_path)
+            if not self.shapes or any(
+                len(shape) != 6 or shape[-1] not in SUPPORTED_WORLD_SIZES
+                for shape in self.shapes
+            ):
+                raise ValueError(f"Expected MegaMoE shapes: {self.DEFAULT_SHAPE_DESC}")
+            return
 
-    def get_input_iter(self, dtype):
-        yield from self.shapes
+        super().set_shapes()
+        visible = torch.cuda.device_count()
+        ranks = max(
+            (n for n in SUPPORTED_WORLD_SIZES if n <= visible), default=NUM_RANKS
+        )
+        self.shapes = [(*shape[:-1], ranks) for shape in self.shapes]
 
     def get_latency(
         self,

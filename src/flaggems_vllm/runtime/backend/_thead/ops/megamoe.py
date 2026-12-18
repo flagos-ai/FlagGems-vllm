@@ -15,6 +15,7 @@
 """Public PPU exports for the INT8 expert-parallel MegaMoE kernel."""
 
 from flaggems_vllm.runtime.backend._thead.mega.megamoe.api import (
+    FusedMegaMoEContext,
     MegaMoEConfig,
     MegaMoEContext,
     megamoe,
@@ -23,6 +24,7 @@ from flaggems_vllm.runtime.backend._thead.mega.megamoe.api import (
 )
 
 __all__ = [
+    "FusedMegaMoEContext",
     "MegaMoEConfig",
     "MegaMoEContext",
     "megamoe",
