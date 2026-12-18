@@ -3052,18 +3052,23 @@ ops:
   stages:
   - alpha: '5.5'
 - id: quant_lightning_indexer
-  description: 'Ascend paged C4 logical top-k indexer with explicit request positions
+  description: 'Triton/TLE quantized INT8 TND Lightning Indexer for Ascend and Hygon,
 
-    and key lengths. Supports floating or INT8 queries/keys, per-query-head
+    aligned with torch.ops._C_ascend.npu_vllm_quant_lightning_indexer across PA_BSND
 
-    scales and per-cache-row key scales without materializing gathered KV.
+    compressed-4 paged INT8 K cache, H=32/64, sparse_count 1..2048, sparse_mode 3,
+
+    and optional fused GLM KPool token expansion (expand_tokens).
 
     '
   for:
-  - None
+  - npu_vllm_quant_lightning_indexer
   labels:
   - fused
+  - TLE
+  - DSA
   - vLLM
+  - NoCPU
   kind:
   - Attention
   stages:
