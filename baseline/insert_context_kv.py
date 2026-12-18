@@ -51,6 +51,29 @@ LEAF_NAMES = {
     "v4": "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert",
 }
 
+# The composition benchmark intentionally measures the complete four-argument
+# wrapper.  These counts are kept here so every performance record states the
+# coverage boundary instead of implying that the leaf grids are reused.
+LEAF_CASE_COUNTS = {"bf16": 10, "fp8": 22, "v4": 22}
+
+
+def coverage_summary():
+    """Return the workload coverage contract recorded by the benchmark."""
+    composition = grid()
+    return {
+        "composition_cases": len(composition),
+        "composition_by_format": {
+            fmt: sum(row["format"] == fmt for row in composition) for fmt in FORMATS
+        },
+        "leaf_case_counts": dict(LEAF_CASE_COUNTS),
+        "shared_token_counts": {fmt: [1, 1024] for fmt in FORMATS},
+        "exact_shape_matches": 0,
+        "comparison_rule": (
+            "token intersection is coverage-only; latency comparison requires "
+            "matching block, heads, slot/position mapping and cache layout"
+        ),
+    }
+
 
 def grid():
     # The collector probes the first row before consulting unsupported_reason.
