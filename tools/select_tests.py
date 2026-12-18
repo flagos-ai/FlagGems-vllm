@@ -89,6 +89,13 @@ FULL_BENCHMARK_TRIGGER_FILES = {
     "benchmark/performance_utils.py",
 }
 
+THEAD_MEGAMHC_SOURCES = (
+    "megamhc.py",
+    "megamhc_kernel.py",
+    "megamhc_tle.py",
+    "megamhc_device.cu",
+)
+
 THEAD_MEGAPREATTENTION_SOURCES = (
     "megapreattention.py",
     "megapreattention_kernel.py",
@@ -136,6 +143,12 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_deep_gemm_fp8_o_proj.py",
         "tests/test_dsv41_o_proj.py",
     ],
+    **{
+        f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
+            "tests/test_megamhc.py"
+        ]
+        for name in THEAD_MEGAMHC_SOURCES
+    },
     **{
         f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
             "tests/test_megapreattention.py"
@@ -468,6 +481,12 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_deep_gemm_fp8_o_proj.py",
         "benchmark/test_dsv41_o_proj.py",
     ],
+    **{
+        f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
+            "benchmark/test_megamhc.py"
+        ]
+        for name in THEAD_MEGAMHC_SOURCES
+    },
     **{
         f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
             "benchmark/test_megapreattention.py"

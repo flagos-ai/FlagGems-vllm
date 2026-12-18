@@ -89,6 +89,10 @@ from flaggems_vllm.runtime.backend._thead.ops.mamba_mixer2 import (
     mamba_mixer2_forward,
 )
 from flaggems_vllm.runtime.backend._thead.ops.marlin_gemm import marlin_gemm
+from flaggems_vllm.runtime.backend._thead.ops.megamhc import (
+    mega_mhc,
+    pack_mega_mhc_weights,
+)
 from flaggems_vllm.runtime.backend._thead.ops.megapreattention import megapreattention
 from flaggems_vllm.runtime.backend._thead.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._thead.ops.moe_permute import moe_permute
@@ -158,10 +162,12 @@ __all__ = [
     "mamba_mixer2",
     "mamba_mixer2_forward",
     "marlin_gemm",
+    "mega_mhc",
     "megapreattention",
     "mhc_pre_broadcast",
     "moe_permute",
     "moe_unpermute",
+    "pack_mega_mhc_weights",
     "per_token_group_quant_fp8",
     "persistent_topk",
     "ple_conv",
