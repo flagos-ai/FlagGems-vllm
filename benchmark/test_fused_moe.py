@@ -66,11 +66,6 @@ _SHAPES = [
     (1, 256, 4096, 4096, 8),
 ]
 
-if VENDOR != "metax":
-    # Keep the existing Qwen-only benchmark scope on other backends.
-    _SHAPES = _SHAPES[13:23]
-
-
 def _get_supported_dtypes():
     if VENDOR in ("thead", "metax"):
         # The PPU DeepGEMM path and the validated MetaX Triton/TLE path use BF16.
