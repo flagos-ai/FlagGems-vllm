@@ -1238,6 +1238,17 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
+- id: fused_kda_gate_chunk_cumsum
+  description: KDA gate activation followed by chunk-local inclusive prefix sums in log2 space.
+  for:
+  - fused_kda_gate_chunk_cumsum
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '0.4'
 - id: fused_kimi_k3_mla_decode_q_concat_ds_mla_insert
   description: Concatenate Kimi-K3 decode queries and store scaled E4M3FN latent
     groups, four FP32 scales and the positional key in a 656-byte paged cache row.
@@ -1377,6 +1388,17 @@ ops:
   - Distributed
   stages:
   - alpha: '5.4'
+- id: fused_minimax_m3_qknorm_rope_kv_insert
+  description: Fuse MiniMax M3 QK RMSNorm, NeoX RoPE and paged KV and index cache insertion.
+  for:
+  - _C.fused_minimax_m3_qknorm_rope_kv_insert
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '0.4.0'
 - id: fused_mla_kv_concat
   description: |
     Fused MLA KV concat: rotate the q/k pe parts (NeoX or interleaved) and
@@ -1907,6 +1929,17 @@ ops:
     - Sampling
   stages:
     - alpha: '5.4'
+- id: hc_collapse
+  description: BF16 hyperconnection streams reduced with FP32 pre-mix weights.
+  for:
+  - vllm.model_executor.kernels.mhc.triton.hc_collapse_triton
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '0.4.0'
 - id: hc_combine
   description: Pure hyperconnection combine with optional FP32 sigmoid injection gating.
   for:
@@ -2127,7 +2160,11 @@ ops:
 
     in-chunk cumulative sums with one program per (chunk, head) tile
 
-    instead of one serial block per sequence.
+    instead of one serial block per sequence. Also served on Hygon by
+
+    flaggems_vllm.kda_gate_cumsum_triton, as plain Triton (v0) or through
+
+    TLE explicit layout encoding (v1), selected by GET_FLAGGEMS_VERSION.
 
     '
   for:
@@ -2135,6 +2172,7 @@ ops:
   labels:
   - fused
   - FLA
+  - TLE
   kind:
   - Attention
   stages:
@@ -2513,6 +2551,16 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: minimax_qknorm_rope_cache
+  description: MiniMax M3 Gemma RMSNorm, NeoX RoPE and separate paged cache insertion.
+  for:
+  - _C.fused_minimax_m3_qknorm_rope_kv_insert
+  labels:
+  - fused
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '0.4.0'
 - id: moe_align_block_size
   description: Aligns token distribution across experts to the requested block size.
   for:

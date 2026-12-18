@@ -12,18 +12,29 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Performance of kda_gate_cumsum_triton on Ascend and Hygon.
+
+The operator's id in conf/operators.yaml is kda_gate_cumsum_triton, so that is
+the marker and the record name on Hygon. The shapes live in this file once for
+both vendors.
+"""
+
 import math
+import os
 from typing import Generator
 
 import pytest
 import torch
 
 import flaggems_vllm
-from tests.test_kda_gate_cumsum import HAS_ASCENDC, _ascendc
+from tests.test_kda_gate_cumsum_triton import HAS_ASCENDC, _ascendc
 
 from . import base
 
-if flaggems_vllm.vendor_name != "enflame":
+ON_ASCEND = flaggems_vllm.vendor_name == "ascend"
+ON_HYGON = flaggems_vllm.vendor_name == "hygon"
+ON_ENFLAME = flaggems_vllm.vendor_name == "enflame"
+if ON_ASCEND:
     torch_npu = pytest.importorskip("torch_npu")
 
 CHUNK = 64
@@ -90,12 +101,16 @@ class KdaGateCumsumBenchmark(base.Benchmark):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.shape_desc = "lens"
+        self._cu_host_cache = {}
+        self._lens_by_ptr = {}
 
     def set_shapes(self, shape_file_path=None):
         self.shapes = GATE_CUMSUM_SHAPES
 
     def get_input_iter(self, dtype) -> Generator:
         for i, lens in enumerate(self.shapes):
+            self._cu_host_cache.clear()
+            self._lens_by_ptr.clear()
             torch.manual_seed(1000 + i)
             T = sum(lens)
             cu_host = [0]
@@ -110,16 +125,42 @@ class KdaGateCumsumBenchmark(base.Benchmark):
             dt_bias = (
                 torch.rand(H * D, dtype=torch.float32, device=self.device) * 0.4 - 0.2
             )
+            self._cu_host_cache[(cu_dev.data_ptr(), cu_dev.numel())] = cu_host
+            self._lens_by_ptr[cu_dev.data_ptr()] = tuple(lens)
             yield g, A_log, dt_bias, cu_dev, chunk_indices, LOWER_BOUND, CHUNK
+
+    def record_shapes(
+        self, g, A_log, dt_bias, cu_dev, chunk_indices, lower_bound, chunk
+    ):
+        if ON_ASCEND:
+            return super().record_shapes(
+                g, A_log, dt_bias, cu_dev, chunk_indices, lower_bound, chunk
+            )
+        lens = self._lens_by_ptr.get(cu_dev.data_ptr())
+        if lens is not None:
+            return (H, D, chunk, *lens)
+        return (g.shape[2], g.shape[3], chunk, g.shape[1])
 
 
 @pytest.mark.kda_gate_cumsum_triton
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend" and flaggems_vllm.vendor_name != "enflame",
-    reason="the optimized KDA gate cumsum targets Ascend",
+    not (ON_ASCEND or ON_HYGON or ON_ENFLAME),
+    reason="the optimized KDA gate cumsum targets Ascend, Hygon and Enflame",
 )
 def test_kda_gate_cumsum_perf():
-    if HAS_ASCENDC:
+    bench_ref = []
+
+    if ON_HYGON:
+
+        def torch_op(g, A_log, dt_bias, cu_dev, chunk_indices, lower_bound, chunk):
+            cu_host = bench_ref[0]._cu_host_cache.get(
+                (cu_dev.data_ptr(), cu_dev.numel())
+            )
+            if cu_host is None:
+                cu_host = cu_dev.tolist()
+            return _official(g, A_log, dt_bias, cu_host, lower_bound, chunk)
+
+    elif HAS_ASCENDC:
         # the exact replaced operator: 9909 vs 319us at the 8192-token
         # production shape (31.1x); the E2E aggregate vs AscendC is ~96x
         # (84.6s -> 0.87s over the 16-rank serving run).
@@ -144,4 +185,10 @@ def test_kda_gate_cumsum_perf():
         gems_op=gems_op,
         dtypes=[torch.bfloat16],
     )
+    bench_ref.append(benchmark)
+    if ON_HYGON:
+        benchmark.shape_desc = (
+            f"H,D,chunk,lens at GET_FLAGGEMS_VERSION="
+            f"{os.environ.get('GET_FLAGGEMS_VERSION', 'v1')}"
+        )
     benchmark.run()

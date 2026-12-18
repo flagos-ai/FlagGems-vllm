@@ -394,3 +394,27 @@ def test_apply_rotary_pos_emb__ascend_tv_mixed_dtype_sequence():
         backend._tensorview = original
 
     assert taken, "the TensorView path was never taken; the sequence proves nothing"
+
+
+@pytest.mark.apply_rotary_pos_emb
+@pytest.mark.parametrize("tokens", [1, 8, 33, 256, 257, 2048])
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_apply_rotary_pos_emb_interleaved_views(tokens, index_dtype):
+    device = flaggems_vllm.device
+    dtype = torch.bfloat16
+    q = torch.randn((tokens, 16, 192), device=device, dtype=dtype)[..., 128:]
+    k = torch.randn((tokens, 1344), device=device, dtype=dtype)[:, -64:].unsqueeze(1)
+    cache = torch.rand((257, 64), device=device, dtype=dtype)
+    cos, sin = cache.chunk(2, dim=1)
+    positions = torch.arange(tokens, device=device, dtype=index_dtype).flip(0) % 257
+    before = q.clone(), k.clone()
+    expected = _torch_apply_rotary_pos_emb(
+        *(utils.to_reference(t, True) for t in (q, k, cos, sin)),
+        utils.to_reference(positions),
+        True,
+    )
+    actual = flaggems_vllm.apply_rotary_pos_emb(q, k, cos, sin, positions, True)
+    for x, y, original, saved in zip(actual, expected, (q, k), before):
+        assert x.shape == original.shape and x.dtype == dtype
+        assert torch.equal(original, saved)
+        utils.gems_assert_close(x, y, dtype)
