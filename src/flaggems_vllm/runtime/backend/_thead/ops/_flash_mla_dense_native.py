@@ -107,8 +107,6 @@ extern "C" void sync() asm("llvm.nvvm.barrier0");
 extern "C" float ex2(float) asm("llvm.nvvm.ex2.approx.ftz.f");
 extern "C" float lg2(float) asm("llvm.nvvm.lg2.approx.ftz.f");
 extern "C" float sqrtf_approx(float) asm("llvm.nvvm.sqrt.approx.ftz.f");
-extern "C" __attribute__((const)) u32 trans8(u32)
-    asm("__flagtree_ppu_intrinsic__mat.trans.b8");
 extern "C" void commit() asm("llvm.nvvm.cp.async.commit.group");
 extern "C" void wait0(int) asm("llvm.nvvm.cp.async.wait.group");
 extern "C" int shfl(int, int, int, int) asm("llvm.nvvm.shfl.sync.idx.i32");
@@ -286,7 +284,6 @@ extern "C" u32 ppu_dense_mla(
   const int pv_feature = value_warp % pv_feature_warps;
   C value_acc[head_tiles][feature_tiles] = {};
   float den[2] = {0.f, 0.f}, err[2] = {0.f, 0.f};
-  u32 z_sum[2] = {0, 0};
   float m_shift[2] = {0.f, 0.f};
 
   constexpr int PER = BN / W;
@@ -469,60 +466,91 @@ extern "C" u32 ppu_dense_mla(
       wait0(0);
       sync();
     }
-    S<i8> *sv = tiles + slot * BN * 512;
     u32 smbase = shared + slot * BN * 512;
     S<float> *scales = allscales + slot * BN;
     if (src + BN < src_end) copy_tile(src + BN, 1 - slot);
 
     C scores[NT] = {};
-    UNROLL for (int k = 0; k < 16; ++k) {
+    {
+      F bs[NT];
       UNROLL for (int j = 0; j < NT; ++j) {
         int t = (wn + j * WN) * 16 + (lane & 7) + (lane & 16) / 2;
-        int col = k * 32 + (lane & 8) * 2;
-        u32 addr = smbase + sw(t, col);
-        F b;
+        u32 addr = smbase + sw(t, (lane & 8) * 2);
         asm("ppu.ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-            : "=r"(b.f[0]), "=r"(b.f[1]), "=r"(b.f[2]), "=r"(b.f[3])
-            : "r"(addr) : "memory");
-        mma(scores[j], qfrag[k], b);
+            : "=r"(bs[j].f[0]), "=r"(bs[j].f[1]), "=r"(bs[j].f[2]),
+              "=r"(bs[j].f[3])
+            : "r"(addr)
+            : "memory");
+      }
+      UNROLL for (int k = 0; k < 16; ++k) {
+        F bn[NT];
+        if (k + 1 < 16) {
+          UNROLL for (int j = 0; j < NT; ++j) {
+            int t = (wn + j * WN) * 16 + (lane & 7) + (lane & 16) / 2;
+            int col = (k + 1) * 32 + (lane & 8) * 2;
+            u32 addr = smbase + sw(t, col);
+            asm("ppu.ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, "
+                "[%4];"
+                : "=r"(bn[j].f[0]), "=r"(bn[j].f[1]), "=r"(bn[j].f[2]),
+                  "=r"(bn[j].f[3])
+                : "r"(addr)
+                : "memory");
+          }
+        }
+        UNROLL for (int j = 0; j < NT; ++j)
+          mma(scores[j], qfrag[k], bs[j]);
+        if (k + 1 < 16) {
+          UNROLL for (int j = 0; j < NT; ++j) bs[j] = bn[j];
+        }
       }
     }
-    UNROLL for (int j = 0; j < NT; ++j) {
-      int nt = wn + j * WN;
-      FC rrscore = {};
-      UNROLL for (int k = 0; k < 4; ++k) {
-        int tt = nt * 16 + (lane & 7) + (lane & 16) / 2;
+    FC rrscore[NT];
+    UNROLL for (int j = 0; j < NT; ++j)
+      UNROLL for (int e = 0; e < 8; ++e) rrscore[j].c[e] = (float)scores[j].c[e];
+    UNROLL for (int k = 0; k < 4; ++k) {
+      F fs[NT];
+      UNROLL for (int j = 0; j < NT; ++j) {
+        int tt = (wn + j * WN) * 16 + (lane & 7) + (lane & 16) / 2;
         int col = k * 32 + (lane & 8) * 2;
         u32 addr = shared + 2 * BN * 512 + slot * BN * 128 + tt * 128 +
                    (col ^ ((tt & 7) * 16));
-        F f;
         asm("ppu.ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-            : "=r"(f.f[0]), "=r"(f.f[1]), "=r"(f.f[2]), "=r"(f.f[3])
-            : "r"(addr) : "memory");
-        fmma(rrscore, qrfrag[k], f);
+            : "=r"(fs[j].f[0]), "=r"(fs[j].f[1]), "=r"(fs[j].f[2]),
+              "=r"(fs[j].f[3])
+            : "r"(addr)
+            : "memory");
+      }
+      UNROLL for (int j = 0; j < NT; ++j)
+        fmma(rrscore[j], qrfrag[k], fs[j]);
+    }
+    UNROLL for (int j = 0; j < NT; ++j) {
+      int nt = wn + j * WN;
+      float kscs[4];
+      bool valids[4];
+      UNROLL for (int i = 0; i < 4; ++i) {
+        int t = nt * 16 + quad + i * 4;
+        kscs[i] = scales[t];
+        valids[i] = (src + t) < eff_end;
       }
       UNROLL for (int rr = 0; rr < 2; ++rr) {
         u32 z[4];
         UNROLL for (int i = 0; i < 4; ++i) {
-          int t = nt * 16 + quad + i * 4;
-          float ksc = scales[t];
-          bool valid = (src + t) < eff_end;
-          float score = (float)scores[j].c[rr * 4 + i] + rrscore.c[rr * 4 + i];
-          float p = valid ? ex2(score * qs[rr] * ksc - m_shift[rr]) : 0.f;
+          float ksc = kscs[i];
+          bool valid = valids[i];
+          float p = valid ? ex2(rrscore[j].c[rr * 4 + i] * (qs[rr] * ksc) -
+                                m_shift[rr])
+                          : 0.f;
           den[rr] += p;
           float norm = p * (ksc * factor);
           u32 qv = (u32)round_nearest(norm < 255.f ? norm : 255.f);
           z[i] = qv;
-          z_sum[rr] += qv;
           float res = __builtin_fabsf(norm - (float)qv);
           bool unsafe = valid && !(p < 1e16f);
           err[rr] += unsafe ? __builtin_inff() : res;
         }
-        u32 high_word = pack_probabilities(z);
-        int peer = (lane & 16) | (quad << 2) | (lr & 3);
         int offset =
-            (hm * (BN / 32) + nt / 2) * 128 + (rr * 2 + (nt & 1)) * 32 + peer;
-        packed[offset] = trans8(shfl(-1, high_word, peer, 31));
+            (hm * (BN / 32) + nt / 2) * 128 + (rr * 2 + (nt & 1)) * 32 + lane;
+        packed[offset] = pack_probabilities(z);
       }
     }
     sync();
@@ -534,13 +562,36 @@ extern "C" u32 ppu_dense_mla(
               ((pv_head + m * pv_head_warps) * (BN / 32) + k) * 128 + i * 32 + lane;
           ah[m].f[i] = packed[off];
         }
-      UNROLL for (int j = 0; j < feature_tiles; ++j) {
-        int t = k * 32 + quad * 4 + (lr & 3);
-        int col = 16 * (pv_feature + j * pv_feature_warps) + (lane >> 4) * 4;
-        F b = {{trans8(word(sv, t, col)), trans8(word(sv, t + 16, col)),
-                trans8(word(sv, t, col + 8)), trans8(word(sv, t + 16, col + 8))}};
-        UNROLL for (int m = 0; m < head_tiles; ++m)
-          umma(value_acc[m][j], ah[m], b);
+      {
+        int r8 = lane & 7;
+        int t = k * 32 + (lane & 24) + (r8 >> 1) + ((r8 & 1) << 2);
+        u32 r0, r1, r2, r3;
+        u32 a0 = smbase + sw(t, 16 * pv_feature);
+        asm("ppu.ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, "
+            "[%4];"
+            : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+            : "r"(a0)
+            : "memory");
+        UNROLL for (int j = 0; j < feature_tiles; ++j) {
+          u32 n0 = 0, n1 = 0, n2 = 0, n3 = 0;
+          if (j + 1 < feature_tiles) {
+            u32 an =
+                smbase + sw(t, 16 * (pv_feature + (j + 1) * pv_feature_warps));
+            asm("ppu.ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 "
+                "{%0,%1,%2,%3}, [%4];"
+                : "=r"(n0), "=r"(n1), "=r"(n2), "=r"(n3)
+                : "r"(an)
+                : "memory");
+          }
+          F b = {{perm(r0, r1, 0x6420), perm(r2, r3, 0x6420),
+                  perm(r0, r1, 0x7531), perm(r2, r3, 0x7531)}};
+          UNROLL for (int m = 0; m < head_tiles; ++m)
+            umma(value_acc[m][j], ah[m], b);
+          r0 = n0;
+          r1 = n1;
+          r2 = n2;
+          r3 = n3;
+        }
       }
     }
   }
@@ -548,13 +599,9 @@ extern "C" u32 ppu_dense_mla(
   UNROLL for (int r = 0; r < 2; ++r) {
     float z = den[r]; z += fshfl_xor(z, 1); z += fshfl_xor(z, 2);
     float a = err[r]; a += fshfl_xor(a, 1); a += fshfl_xor(a, 2);
-    u32 zs = z_sum[r];
-    zs += (u32)shfl(-1, (int)zs, lane ^ 1, 31);
-    zs += (u32)shfl(-1, (int)zs, lane ^ 2, 31);
     if (quad == 0) {
       sums[wn * BH + head + 8 * r] = z;
       sums[WN * BH + wn * BH + head + 8 * r] = a;
-      sums[2 * WN * BH + wn * BH + head + 8 * r] = (float)zs;
     }
   }
   sync();
@@ -562,11 +609,10 @@ extern "C" u32 ppu_dense_mla(
   UNROLL for (int m = 0; m < head_tiles; ++m)
     UNROLL for (int r = 0; r < 2; ++r) {
       int hr = (pv_head + m * pv_head_warps) * 16 + lr + 8 * r;
-      float total = 0.f, delta = 0.f, ztot = 0.f;
+      float total = 0.f, delta = 0.f;
       UNROLL for (int n = 0; n < WN; ++n) {
         total += sums[n * BH + hr];
         delta += sums[(n + WN) * BH + hr];
-        ztot += sums[(n + 2 * WN) * BH + hr];
       }
       float ms_fin = sums[3 * WN * BH + hr];
       float inv_tot = total > 0.f ? (1.f / total) : 0.f;
@@ -592,8 +638,9 @@ extern "C" u32 ppu_dense_mla(
                 : src_end;
         bool empty_h = (eff_end_hr <= src_begin);
         float bound = delta * unit * 128.f;
+        // 62000 * 255 * 128 = 2.02e9 < INT32_MAX guarantees zero INT32 overflow.
         if (!(anchor <= 1e16f && total > 0.f && total < 1e30f &&
-              ztot < 16000000.f)) {
+              split_len <= 62000)) {
           bound = empty_h ? 0.f : __builtin_inff();
         }
         ((G<float> *)errp)[ix] = bound;
@@ -622,8 +669,9 @@ extern "C" u32 ppu_dense_mla(
       UNROLL for (int j = 0; j < feature_tiles; ++j)
         UNROLL for (int a = 0; a < 4; ++a) {
           float outv = (float)value_acc[m][j].c[r * 4 + a] * unit;
+          int c16 = ((a & 1) * 4 + quad) * 2 + (a >> 1);
           u64 dest =
-              ix * 512 + (pv_feature + j * pv_feature_warps) * 16 + quad + a * 4;
+              ix * 512 + (pv_feature + j * pv_feature_warps) * 16 + c16;
           if constexpr (SPLITS == 1)
             ((G<u16> *)outp)[dest] = bf(outv);
           else
@@ -766,39 +814,52 @@ extern "C" u32 ppu_repair_splitk(
       int tok_cnt = eff_len - tok_start;
       if (tok_cnt > 64) tok_cnt = 64;
       u64 pg_tok0 = (u64)pg * 64;
-      for (int t = 0; t < tok_cnt; ++t) {
-        u64 tok = pg_tok0 + t;
-        U32x4 kw = ld128(vp + tok * 512 + lane * 16);
-        int dot = dp4a(qw.x, kw.x, 0);
-        dot = dp4a(qw.y, kw.y, dot);
-        dot = dp4a(qw.z, kw.z, dot);
-        dot = dp4a(qw.w, kw.w, dot);
-        u32 krw = kr[tok * 32 + lane];
-        float rdot =
-            qr0 * bf2f((u16)(krw & 0xffff)) + qr1 * bf2f((u16)(krw >> 16));
-        float sum_l = (float)dot + rdot;
-        UNROLL for (int m = 16; m >= 1; m >>= 1) sum_l += fshfl_xor(sum_l, m);
-        float ksc = ks[tok];
-        float lg = sum_l * qs_val * ksc;
-        float pr;
-        if (lg > m_i) {
-          float al = d_i > 0.f ? ex2(m_i - lg) : 0.f;
-          d_i = d_i * al + 1.f;
-          m_i = lg;
-          pr = 1.f;
-          UNROLL for (int i = 0; i < 16; ++i) acc[i] *= al;
-        } else {
-          pr = ex2(lg - m_i);
-          d_i += pr;
-        }
-        float wv = pr * ksc;
-        u32 kws[4] = {kw.x, kw.y, kw.z, kw.w};
-        UNROLL for (int wi4 = 0; wi4 < 4; ++wi4) {
-          u32 w = kws[wi4];
-          acc[wi4 * 4 + 0] += wv * (float)(i8)(w & 0xff);
-          acc[wi4 * 4 + 1] += wv * (float)(i8)((w >> 8) & 0xff);
-          acc[wi4 * 4 + 2] += wv * (float)(i8)((w >> 16) & 0xff);
-          acc[wi4 * 4 + 3] += wv * (float)(i8)((w >> 24) & 0xff);
+      if (tok_cnt > 0) {
+        U32x4 kw = ld128(vp + pg_tok0 * 512 + lane * 16);
+        u32 krw = kr[pg_tok0 * 32 + lane];
+        float ksc = ks[pg_tok0];
+        for (int t = 0; t < tok_cnt; ++t) {
+          U32x4 kw_n = kw;
+          u32 krw_n = krw;
+          float ksc_n = ksc;
+          if (t + 1 < tok_cnt) {
+            u64 tn = pg_tok0 + t + 1;
+            kw_n = ld128(vp + tn * 512 + lane * 16);
+            krw_n = kr[tn * 32 + lane];
+            ksc_n = ks[tn];
+          }
+          int dot = dp4a(qw.x, kw.x, 0);
+          dot = dp4a(qw.y, kw.y, dot);
+          dot = dp4a(qw.z, kw.z, dot);
+          dot = dp4a(qw.w, kw.w, dot);
+          float rdot =
+              qr0 * bf2f((u16)(krw & 0xffff)) + qr1 * bf2f((u16)(krw >> 16));
+          float sum_l = (float)dot + rdot;
+          UNROLL for (int m = 16; m >= 1; m >>= 1) sum_l += fshfl_xor(sum_l, m);
+          float lg = sum_l * qs_val * ksc;
+          float pr;
+          if (lg > m_i) {
+            float al = d_i > 0.f ? ex2(m_i - lg) : 0.f;
+            d_i = d_i * al + 1.f;
+            m_i = lg;
+            pr = 1.f;
+            UNROLL for (int i = 0; i < 16; ++i) acc[i] *= al;
+          } else {
+            pr = ex2(lg - m_i);
+            d_i += pr;
+          }
+          float wv = pr * ksc;
+          u32 kws[4] = {kw.x, kw.y, kw.z, kw.w};
+          UNROLL for (int wi4 = 0; wi4 < 4; ++wi4) {
+            u32 w = kws[wi4];
+            acc[wi4 * 4 + 0] += wv * (float)(i8)(w & 0xff);
+            acc[wi4 * 4 + 1] += wv * (float)(i8)((w >> 8) & 0xff);
+            acc[wi4 * 4 + 2] += wv * (float)(i8)((w >> 16) & 0xff);
+            acc[wi4 * 4 + 3] += wv * (float)(i8)((w >> 24) & 0xff);
+          }
+          kw = kw_n;
+          krw = krw_n;
+          ksc = ksc_n;
         }
       }
     }

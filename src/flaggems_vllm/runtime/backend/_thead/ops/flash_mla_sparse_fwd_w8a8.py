@@ -630,6 +630,8 @@ def _launch_native(q, qr, kv, kr, qs, ks, ids, scale, out, tokens):
     splits = 1
     if batch <= 16 and topk == 8320:
         splits = 2 if 9 <= batch <= 10 else 5
+    elif batch <= 4 and topk == 640 and rope == 0:
+        splits = 5
     lse = torch.empty((batch, 64, 1), device=q.device, dtype=torch.float32)
     error = torch.empty_like(lse)
     short_local = splits == 1 and batch <= 16 and topk == 640
@@ -845,7 +847,7 @@ def flash_mla_sparse_fwd_w8a8(
         and q_rope.dtype == torch.bfloat16
         and (
             (0 < batch <= 16 and topk == 8320)
-            or (7 <= batch <= 16 and topk == 640 and (rope == 0 or batch >= 9))
+            or (0 < batch <= 16 and topk == 640 and (rope == 0 or batch >= 9))
             or (
                 64 <= batch <= 16384
                 and (topk in (2048, 8320) or (rope == 0 and topk == 640))
@@ -1045,8 +1047,6 @@ extern "C" u32 cta_count() asm("llvm.nvvm.read.ptx.sreg.nctaid.y");
 extern "C" void sync() asm("llvm.nvvm.barrier0");
 extern "C" float ex2(float) asm("llvm.nvvm.ex2.approx.ftz.f");
 extern "C" float lg2(float) asm("llvm.nvvm.lg2.approx.ftz.f");
-extern "C" __attribute__((const)) u32 trans8(u32)
-    asm("__flagtree_ppu_intrinsic__mat.trans.b8");
 extern "C" void commit() asm("llvm.nvvm.cp.async.commit.group");
 extern "C" void wait0(int) asm("llvm.nvvm.cp.async.wait.group");
 extern "C" int shfl(int, int, int, int) asm("llvm.nvvm.shfl.sync.idx.i32");
@@ -1118,8 +1118,17 @@ INLINE u32 sw(int t, int col) {
   return ((col / CUBE) * BN + t) * CUBE +
          ((col % (CUBE)) ^ ((t & ((CUBE / 16) - 1)) * 16));
 }
-INLINE u32 word(S<i8> *s, int t, int col) {
-  return *(S<u32> *)(s + sw(t, col));
+INLINE F load_v_frag(u32 smbase, int k, int col_base, unsigned lane) {
+  int r8 = lane & 7;
+  int t = k * 32 + (lane & 24) + (r8 >> 1) + ((r8 & 1) << 2);
+  u32 addr = smbase + sw(t, col_base);
+  u32 r0, r1, r2, r3;
+  asm("ppu.ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+      : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+      : "r"(addr)
+      : "memory");
+  return {{perm(r0, r1, 0x6420), perm(r2, r3, 0x6420), perm(r0, r1, 0x7531),
+           perm(r2, r3, 0x7531)}};
 }
 extern "C" u32 ppu_sparse_mla(u64 qp, u64 qrp, u64 vp, u64 krp, u64 qsp,
                               u64 ksp, u64 idp, u64 outp, u64 lsep, u64 errp,
@@ -1305,7 +1314,6 @@ extern "C" u32 ppu_sparse_mla(u64 qp, u64 qrp, u64 vp, u64 krp, u64 qsp,
       int slot = (src / BN) % 2;
       wait0(0);
       sync();
-      S<i8> *sv = tiles + slot * BN * 512;
       u32 smbase = shared + slot * BN * 512;
       S<float> *scales = allscales + slot * BN;
       copy(src + BN, 1 - slot, ahead);
@@ -1342,10 +1350,9 @@ extern "C" u32 ppu_sparse_mla(u64 qp, u64 qrp, u64 vp, u64 krp, u64 qsp,
             err[rr][i % lanes_per_sum] += unsafe ? __builtin_inff() : residual;
           }
           u32 high_word = pack_probabilities(z);
-          int peer = (lane & 16) | (quad << 2) | (lr & 3);
           int offset =
-              (hm * (BN / 32) + nt / 2) * 128 + (rr * 2 + (nt & 1)) * 32 + peer;
-          packed[offset] = trans8(shfl(-1, high_word, peer, 31));
+              (hm * (BN / 32) + nt / 2) * 128 + (rr * 2 + (nt & 1)) * 32 + lane;
+          packed[offset] = high_word;
         }
       }
       sync();
@@ -1358,11 +1365,8 @@ extern "C" u32 ppu_sparse_mla(u64 qp, u64 qrp, u64 vp, u64 krp, u64 qsp,
           ah[m].f[i] = packed[off];
         }
         UNROLL for (int j = 0; j < feature_tiles; ++j) {
-          int t = k * 32 + quad * 4 + (lr & 3);
-          int col = 16 * (pv_feature + j * pv_feature_warps) + (lane >> 4) * 4;
-          F b = {{trans8(word(sv, t, col)), trans8(word(sv, t + 16, col)),
-                  trans8(word(sv, t, col + 8)),
-                  trans8(word(sv, t + 16, col + 8))}};
+          F b = load_v_frag(smbase, k, 16 * (pv_feature + j * pv_feature_warps),
+                            lane);
           UNROLL for (int m = 0; m < head_tiles; ++m)
             umma(value_acc[m][j], ah[m], b);
         }
@@ -1372,7 +1376,6 @@ extern "C" u32 ppu_sparse_mla(u64 qp, u64 qrp, u64 vp, u64 krp, u64 qsp,
       int slot = (last_src / BN) % 2;
       wait0(0);
       sync();
-      S<i8> *sv = tiles + slot * BN * 512;
       u32 smbase = shared + slot * BN * 512;
       S<float> *scales = allscales + slot * BN;
       UNROLL for (int base_tile = 0; base_tile < NT; base_tile += 1) {
@@ -1415,12 +1418,10 @@ extern "C" u32 ppu_sparse_mla(u64 qp, u64 qrp, u64 vp, u64 krp, u64 qsp,
             err[rr][i % lanes_per_sum] += unsafe ? __builtin_inff() : residual;
           }
           u32 high_word = pack_probabilities(z);
-          int peer = (lane & 16) | (quad << 2) | (lr & 3);
           int offset =
-              (hm * (BN / 32) + nt / 2) * 128 + (rr * 2 + (nt & 1)) * 32 + peer;
-          packed[offset] = trans8(shfl(-1, high_word, peer, 31));
-          low_packed[offset] =
-              trans8(shfl(-1, pack_probabilities(low), peer, 31));
+              (hm * (BN / 32) + nt / 2) * 128 + (rr * 2 + (nt & 1)) * 32 + lane;
+          packed[offset] = high_word;
+          low_packed[offset] = pack_probabilities(low);
         }
       }
       sync();
@@ -1433,11 +1434,8 @@ extern "C" u32 ppu_sparse_mla(u64 qp, u64 qrp, u64 vp, u64 krp, u64 qsp,
           ah[m].f[i] = packed[off];
         }
         UNROLL for (int j = 0; j < feature_tiles; ++j) {
-          int t = k * 32 + quad * 4 + (lr & 3);
-          int col = 16 * (pv_feature + j * pv_feature_warps) + (lane >> 4) * 4;
-          F b = {{trans8(word(sv, t, col)), trans8(word(sv, t + 16, col)),
-                  trans8(word(sv, t, col + 8)),
-                  trans8(word(sv, t + 16, col + 8))}};
+          F b = load_v_frag(smbase, k, 16 * (pv_feature + j * pv_feature_warps),
+                            lane);
           UNROLL for (int m = 0; m < head_tiles; ++m)
             umma(value_acc[m][j], ah[m], b);
         }
@@ -1455,11 +1453,8 @@ extern "C" u32 ppu_sparse_mla(u64 qp, u64 qrp, u64 vp, u64 krp, u64 qsp,
           ah[m].f[i] = low_packed[off];
         }
         UNROLL for (int j = 0; j < feature_tiles; ++j) {
-          int t = k * 32 + quad * 4 + (lr & 3);
-          int col = 16 * (pv_feature + j * pv_feature_warps) + (lane >> 4) * 4;
-          F b = {{trans8(word(sv, t, col)), trans8(word(sv, t + 16, col)),
-                  trans8(word(sv, t, col + 8)),
-                  trans8(word(sv, t + 16, col + 8))}};
+          F b = load_v_frag(smbase, k, 16 * (pv_feature + j * pv_feature_warps),
+                            lane);
           UNROLL for (int m = 0; m < head_tiles; ++m)
             mma(value_acc[m][j], ah[m], b);
         }
@@ -1470,7 +1465,6 @@ extern "C" u32 ppu_sparse_mla(u64 qp, u64 qrp, u64 vp, u64 krp, u64 qsp,
       int slot = (src / BN) % 2;
       wait0(0);
       sync();
-      S<i8> *sv = tiles + slot * BN * 512;
       u32 smbase = shared + slot * BN * 512;
       S<float> *scales = allscales + slot * BN;
       if (src + BN < K)
@@ -1531,10 +1525,9 @@ extern "C" u32 ppu_sparse_mla(u64 qp, u64 qrp, u64 vp, u64 krp, u64 qsp,
                   unsafe ? __builtin_inff() : residual;
             }
             u32 high_word = pack_probabilities(z);
-            int peer = (lane & 16) | (quad << 2) | (lr & 3);
             int offset = (hm * (BN / 32) + nt / 2) * 128 +
-                         (rr * 2 + (nt & 1)) * 32 + peer;
-            packed[offset] = trans8(shfl(-1, high_word, peer, 31));
+                         (rr * 2 + (nt & 1)) * 32 + lane;
+            packed[offset] = high_word;
           }
         }
       }
@@ -1548,11 +1541,8 @@ extern "C" u32 ppu_sparse_mla(u64 qp, u64 qrp, u64 vp, u64 krp, u64 qsp,
           ah[m].f[i] = packed[off];
         }
         UNROLL for (int j = 0; j < feature_tiles; ++j) {
-          int t = k * 32 + quad * 4 + (lr & 3);
-          int col = 16 * (pv_feature + j * pv_feature_warps) + (lane >> 4) * 4;
-          F b = {{trans8(word(sv, t, col)), trans8(word(sv, t + 16, col)),
-                  trans8(word(sv, t, col + 8)),
-                  trans8(word(sv, t + 16, col + 8))}};
+          F b = load_v_frag(smbase, k, 16 * (pv_feature + j * pv_feature_warps),
+                            lane);
           UNROLL for (int m = 0; m < head_tiles; ++m)
             umma(value_acc[m][j], ah[m], b);
         }
@@ -1608,8 +1598,9 @@ extern "C" u32 ppu_sparse_mla(u64 qp, u64 qrp, u64 vp, u64 krp, u64 qsp,
       int e = r * 4 + a;
       float out = ((float)value_acc[m][j].c[e]) *
                   (REFINE_LAST ? unit / residual_radix : unit);
+      int c16 = ((a & 1) * 4 + quad) * 2 + (a >> 1);
       auto dest = (u64)ix * 512 + (pv_feature + j * pv_feature_warps) * 16 +
-                  quad + a * 4;
+                  c16;
       if constexpr (PARTS == 1)
         ((G<u16> *)outp)[dest] = bf(out);
       else
