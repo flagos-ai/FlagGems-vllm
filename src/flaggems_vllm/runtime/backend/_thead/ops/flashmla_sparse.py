@@ -55,7 +55,7 @@ from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import libentry
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
-if has_triton_tle():
+if has_triton_tle(3, 6, 0):
     try:
         import triton.experimental.tle as _tle_api
         import triton.experimental.tle.language as tle
@@ -143,7 +143,6 @@ _TLE_PRIMITIVES_BY_RING["pipe"] = _TLE_PRIMITIVES_BY_RING["async"] + (
     "pipe.reader",
     "pipe.reader.wait",
     "pipe.reader.release",
-    "gpu.copy",
 )
 
 
@@ -1963,10 +1962,16 @@ def _flash_mla_sparse_ring() -> str:
 
 @functools.lru_cache(maxsize=None)
 def _tle_ring_supported(ring: str) -> bool:
-    """Whether the compiler accepts the primitives the ring needs."""
-    return _tle_api is not None and _tle_api.is_tle_supported(
-        _TLE_PRIMITIVES_BY_RING[ring]
-    )
+    """Whether the compiler accepts the primitives the ring needs. A compiler
+    without the probe, or a registry that rejects a primitive name, falls back
+    to the plain Triton kernel like a missing primitive."""
+    is_tle_supported = getattr(_tle_api, "is_tle_supported", None)
+    if not callable(is_tle_supported):
+        return False
+    try:
+        return bool(is_tle_supported(_TLE_PRIMITIVES_BY_RING[ring]))
+    except ValueError:
+        return False
 
 
 def _flash_mla_sparse_tle_enabled(ring: str) -> bool:
