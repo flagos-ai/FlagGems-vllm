@@ -15,7 +15,25 @@ import flaggems_vllm as gems
 from baseline import hc_combine as workload
 from benchmark.base import Benchmark
 from benchmark.conftest import Config, update_result
+from benchmark.consts import BenchLevel
 from tests.test_hc_combine import assert_result, reference
+
+# Ascend profiles native and Gems separately for every row. Keep both layouts
+# at each size and cover each layout/injection pair twice per dtype in core.
+_ASCEND_CORE_SHAPES = {
+    (1, 4, 4096, "dense", "none"),
+    (1, 4, 4096, "packed", "fp32"),
+    (7, 3, 513, "dense", "same"),
+    (7, 3, 513, "packed", "fp32"),
+    (16, 4, 4096, "dense", "fp32"),
+    (16, 4, 4096, "packed", "same"),
+    (127, 4, 1024, "dense", "none"),
+    (127, 4, 1024, "packed", "same"),
+    (1024, 4, 4096, "dense", "same"),
+    (1024, 4, 4096, "packed", "none"),
+    (4096, 4, 1024, "dense", "fp32"),
+    (4096, 4, 1024, "packed", "none"),
+}
 
 
 def _local_native(device):
@@ -49,8 +67,7 @@ def _native_slot(*args, **kwargs):
 
 class HCCombineBenchmark(Benchmark):
     def set_shapes(self, shape_file):
-        # The workload module is the sole default matrix. Explicit shape files
-        # retain the base loader and must contain [N, HC, D, layout, injection].
+        # Explicit shape files take precedence over the default workload.
         if shape_file and Path(shape_file).resolve() not in (
             Path(self.DEFAULT_SHAPE_FILES).resolve(),
             Path(__file__).with_name("core_shapes.yaml").resolve(),
@@ -58,6 +75,8 @@ class HCCombineBenchmark(Benchmark):
             super().set_shapes(shape_file)
         else:
             self.shapes = [tuple(workload.key_shape(b)) for b in workload.grid()]
+            if gems.vendor_name == "ascend" and Config.bench_level == BenchLevel.CORE:
+                self.shapes = [s for s in self.shapes if s in _ASCEND_CORE_SHAPES]
         self.shape_desc = "N, HC, D, layout, injection (none/same/fp32)"
 
     def run(self):
