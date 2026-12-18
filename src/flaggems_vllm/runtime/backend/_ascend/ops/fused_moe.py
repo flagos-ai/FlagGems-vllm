@@ -1596,6 +1596,27 @@ def _moe_unsort_sum_kernel(
     )
 
 
+@triton.jit
+def _moe_scatter_routes_kernel(
+    hidden,
+    weights,
+    inverse,
+    sorted_hidden,
+    sorted_weights,
+    K: tl.constexpr,
+    TOP_K: tl.constexpr,
+):
+    # Each route owns a unique destination; read the input token only once.
+    token = tl.program_id(0)
+    cols = tl.arange(0, K)
+    x = tl.load(hidden + token * K + cols)
+    for j in tl.static_range(TOP_K):
+        route = token * TOP_K + j
+        dst = tl.load(inverse + route)
+        tl.store(sorted_hidden + dst * K + cols, x)
+        tl.store(sorted_weights + dst, tl.load(weights + route))
+
+
 def _fused_experts_fast(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -1635,46 +1656,63 @@ def _fused_experts_fast(
         curr_topk_weights = topk_weights[begin_chunk_idx:end_chunk_idx]
         num_valid = tokens_in_chunk * top_k_num
 
-        (
-            sorted_token_ids,
-            expert_ids,
-        ) = _moe_align_parallel(
-            curr_topk_ids,
-            E,
-        )
-        EM = sorted_token_ids.numel()
+        EM = num_valid
         w_sorted = torch.empty(EM, device=device, dtype=topk_weights.dtype)
         inv_perm = torch.empty(num_valid, device=device, dtype=torch.int32)
+        a1_sorted = torch.empty(EM, K1, device=device, dtype=dtype)
         per_core_rows = (EM + vector_core_num - 1) // vector_core_num
         need_core_num = (EM + per_core_rows - 1) // per_core_rows
         last_core_rows = (
             per_core_rows if EM % per_core_rows == 0 else EM % per_core_rows
         )
-        _moe_side_tables_kernel[(need_core_num,)](
-            sorted_token_ids,
-            curr_topk_weights,
-            w_sorted,
-            inv_perm,
-            EM,
-            num_valid,
-            PER_CORE_ROWS=per_core_rows,
-            LAST_CORE_ROWS=last_core_rows,
+        # Packed inverse routing avoids a separate inverse and weight gather.
+        scatter = (
+            E == 256
+            and top_k_num == 8
+            and K1 == 2048
+            and num_valid >= 2048
+            and not apply_router_weight_on_input
+            and curr_hidden_states.is_contiguous()
+            and curr_topk_ids.is_contiguous()
+            and curr_topk_weights.is_contiguous()
         )
-        a1_sorted = torch.empty(EM, K1, device=device, dtype=dtype)
-        _moe_gather_a_kernel[(need_core_num,)](
-            curr_hidden_states,
-            curr_topk_weights,
-            a1_sorted,
-            sorted_token_ids,
-            curr_hidden_states.stride(0),
-            curr_hidden_states.stride(1),
-            K1,
-            top_k=top_k_num,
-            APPLY_WEIGHT=apply_router_weight_on_input,
-            BLOCK_N=triton.next_power_of_2(K1),
-            PER_CORE_ROWS=per_core_rows,
-            LAST_CORE_ROWS=last_core_rows,
-        )
+        if scatter:
+            expert_ids = _align_experts_inverse(curr_topk_ids, E, inv_perm)
+            _moe_scatter_routes_kernel[(tokens_in_chunk,)](
+                curr_hidden_states,
+                curr_topk_weights,
+                inv_perm,
+                a1_sorted,
+                w_sorted,
+                K=K1,
+                TOP_K=top_k_num,
+            )
+        else:
+            sorted_token_ids, expert_ids = _moe_align_parallel(curr_topk_ids, E)
+            _moe_side_tables_kernel[(need_core_num,)](
+                sorted_token_ids,
+                curr_topk_weights,
+                w_sorted,
+                inv_perm,
+                EM,
+                num_valid,
+                PER_CORE_ROWS=per_core_rows,
+                LAST_CORE_ROWS=last_core_rows,
+            )
+            _moe_gather_a_kernel[(need_core_num,)](
+                curr_hidden_states,
+                curr_topk_weights,
+                a1_sorted,
+                sorted_token_ids,
+                curr_hidden_states.stride(0),
+                curr_hidden_states.stride(1),
+                K1,
+                top_k=top_k_num,
+                APPLY_WEIGHT=apply_router_weight_on_input,
+                BLOCK_N=triton.next_power_of_2(K1),
+                PER_CORE_ROWS=per_core_rows,
+                LAST_CORE_ROWS=last_core_rows,
+            )
         act_dim = MoEActivation.adjust_N_for_activation(N, activation_enum)
         # GEMM1: (EM, K1) x w1 -> (EM, act_dim)
         cache1 = grouped_matmul(
@@ -1703,7 +1741,7 @@ def _fused_experts_fast(
         )
         # unsort + sum over topk
         out_chunk = out_hidden_states[begin_chunk_idx:end_chunk_idx]
-        BLOCK_OUT = 1024
+        BLOCK_OUT = 2048 if scatter and K2 == 2048 else 1024
         grid = (tokens_in_chunk * triton.cdiv(K2, BLOCK_OUT),)
         _moe_unsort_sum_kernel[grid](
             cache3,
