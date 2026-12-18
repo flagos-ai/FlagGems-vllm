@@ -257,9 +257,14 @@ _BASELINE_SHAPE_SUBSTITUTES = {
     },
     # Ascend 910B: the 64-token row is non-finite in the vLLM 0.24 baseline
     # (measured on 910B4-1 for fp16 and bf16 with a zeroed initial state); the
-    # 256-token row runs.
+    # 256-token row runs.  vLLM 0.32's intra token-parallel kernel also launches
+    # a ``B*T x cdiv(HV, BH)`` grid with ``BH`` down to 1, so any row with
+    # ``B*T*HV > 65535`` exceeds the 65535 coreDim limit (the 32-head row is
+    # 8192*32 = 262144 and fails to launch); move it to the 1024-token tile
+    # (1024*32 = 32768), which the baseline runs.
     "ascend": {
         (1, 64, 8, 64, 64): (1, 256, 8, 64, 64),
+        (1, 8192, 32, 64, 64): (1, 1024, 32, 64, 64),
     },
 }
 
