@@ -38,6 +38,9 @@ from flaggems_vllm.runtime.backend._enflame.ops.act_quant import (  # noqa: E402
 from flaggems_vllm.runtime.backend._enflame.ops.add_rms_norm import (  # noqa: E402
     add_rms_norm,
 )
+from flaggems_vllm.runtime.backend._enflame.ops.apply_grammar_bitmask import (  # noqa: E402
+    apply_grammar_bitmask,
+)
 from flaggems_vllm.runtime.backend._enflame.ops.logit_bias import (  # noqa: E402
     apply_logit_bias,
 )
@@ -124,11 +127,13 @@ from flaggems_vllm.runtime.backend._enflame.ops.FLA import (  # noqa: E402
     chunk_gated_delta_rule_fwd,
     chunk_gla,
     chunk_kda,
+    chunk_kda_fwd,
     chunk_kda_fwd_intra_token_parallel,
     chunk_kda_fwd_with_cumulative_g,
     chunk_kda_with_fused_gate,
     chunk_kda_with_fused_gate_fwd,
     fused_kda_gate,
+    fused_kda_gate_beta,
     fused_recurrent_gated_delta_rule_fwd,
     fused_recurrent_gated_delta_rule_packed_decode,
     fused_recurrent_kda,
@@ -183,6 +188,9 @@ from flaggems_vllm.runtime.backend._enflame.ops.fp8_fp4_paged_mqa_logits import 
 )
 from flaggems_vllm.runtime.backend._enflame.ops.fp8_fp4_paged_mqa_logits_graph import (  # noqa: E402
     fp8_fp4_paged_mqa_logits_graph,
+)
+from flaggems_vllm.runtime.backend._enflame.ops.from_logits import (  # noqa: E402
+    from_logits,
 )
 
 # Backend-local E4M3FN codecs; importing the module installs the GCU
@@ -264,6 +272,9 @@ from flaggems_vllm.runtime.backend._enflame.ops.fused_q import fused_q  # noqa: 
 from flaggems_vllm.runtime.backend._enflame.ops.geglu import dgeglu, geglu  # noqa: E402
 from flaggems_vllm.runtime.backend._enflame.ops.gelu_and_mul import (  # noqa: E402
     gelu_and_mul,
+)
+from flaggems_vllm.runtime.backend._enflame.ops.gather_block_tables import (  # noqa: E402
+    gather_block_tables,
 )
 from flaggems_vllm.runtime.backend._enflame.ops.gather_conv_state import (  # noqa: E402
     gather_conv_state,
@@ -653,6 +664,7 @@ __all__ = [
     "act_quant_triton",
     "add_rms_norm",
     "apply_bad_words",
+    "apply_grammar_bitmask",
     "apply_logit_bias",
     "apply_repetition_penalties",
     "apply_rotary_pos_emb",
@@ -674,6 +686,7 @@ __all__ = [
     "chunk_gated_delta_rule_fwd",
     "chunk_gla",
     "chunk_kda",
+    "chunk_kda_fwd",
     "chunk_kda_fwd_h",
     "chunk_kda_fwd_intra_token_parallel",
     "chunk_kda_fwd_with_cumulative_g",
@@ -720,6 +733,7 @@ __all__ = [
     "fp8_fp4_mqa_logits",
     "fp8_fp4_paged_mqa_logits",
     "fp8_fp4_paged_mqa_logits_graph",
+    "from_logits",
     "fused_add_rms_norm",
     "fused_allreduce_rms_norm",
     "fused_deepseek_v4_kv_rope_insert",
@@ -733,6 +747,7 @@ __all__ = [
     "fused_indexer_weight_scale",
     "fused_inv_rope_fp8_quant",
     "fused_kda_gate",
+    "fused_kda_gate_beta",
     "fused_kimi_k3_mla_decode_q_concat_ds_mla_insert",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
@@ -754,6 +769,7 @@ __all__ = [
     "fused_sigmoid_gating_delta_rule_update",
     "fwht128_quant_fp8",
     "gate_sigmoid_mul",
+    "gather_block_tables",
     "gather_conv_state",
     "gather_kda_state",
     "gather_rows",

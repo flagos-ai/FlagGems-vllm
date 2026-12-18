@@ -411,6 +411,12 @@ def test_fused_moe_vs_ref(config, dtype):
 @pytest.mark.parametrize("dtype", _VLLM_REF_DTYPES)
 def test_fused_moe_vs_vllm(config, dtype):
     """Test FlagGems fused_moe against the vLLM reference implementation."""
+    if flaggems_vllm.vendor_name == "enflame":
+        pytest.skip(
+            "enflame: vLLM fused_experts_impl reference requires vllm._C ops "
+            "(_moe_C.moe_align_block_size) and platform get_device_name(), both "
+            "unavailable in the enflame image"
+        )
     num_tokens, num_experts, hidden_size, intermediate_size, topk = config
     device = flaggems_vllm.device
 

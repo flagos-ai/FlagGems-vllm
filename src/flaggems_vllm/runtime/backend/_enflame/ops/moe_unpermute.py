@@ -130,6 +130,7 @@ def _unpermute(
     EP: tl.constexpr,
     ROWS: tl.constexpr,
     CAST_MODE: tl.constexpr,
+    NEG_OUT: tl.constexpr,
     B: tl.constexpr,
 ):
     # Portable backends pass False. Ampere uses byte storage for E4M3
@@ -182,17 +183,18 @@ def _unpermute(
             updated = tl.where(any_nan_i + acc_nan_i != 0, nan_value, updated)
         # Native skips the whole FMA on remote routes, including signed zeros.
         acc = tl.where(valid, updated, acc)
+    if NEG_OUT and OUT.dtype.element_ty != tl.uint8:
+        acc = -acc
     if SOFT_FP8:
         # CUDA FMA canonicalizes NaNs regardless of the incoming FP8 sign.
         bits = tl.where(acc != acc, 0x7F, _encode_fp8(acc, E4M3))
         result = bits.to(tl.uint8).to(OUT.dtype.element_ty, bitcast=True)
         tl.store(OUT + token * H + h, result, h < width)
     else:
-        tl.store(
-            OUT + token * H + h,
-            _native_cast(acc, OUT.dtype.element_ty, USE_PTX),
-            h < width,
-        )
+        result = _native_cast(acc, OUT.dtype.element_ty, USE_PTX)
+        if NEG_OUT and OUT.dtype.element_ty == tl.uint8:
+            result = tl.where(result == 0, 0, 256 - result.to(tl.int32)).to(tl.uint8)
+        tl.store(OUT + token * H + h, result, h < width)
 
 
 def _materialize_lazy_view(tensor):
@@ -402,7 +404,7 @@ def _prepare_nvidia_launcher(
                     if out.dtype == torch.float8_e4m3fn:
                         y = triton.reinterpret(y, tl.uint8)
                         out = triton.reinterpret(out, tl.uint8)
-                constants = (n, h, k, local, ep, rows, cast_mode)
+                constants = (n, h, k, local, ep, rows, cast_mode, False)
                 grid_fn = lambda meta: (n, triton.cdiv(h, meta["B"]), 1)
                 compiled, meta = _unpermute.run(
                     y,
@@ -586,8 +588,10 @@ def _moe_unpermute(
     # view bits before calling CUDA, using preserve-format copies. clone/copy_
     # are permitted memory operations, and match that dispatch normalization.
     original_out = out
+    # GCU copy_ ignores lazy neg on the destination, so negate in the kernel.
+    neg_out = vendor == "enflame" and original_out.is_neg()
     # Activation/output dtypes are real; only metadata may be conjugated.
-    if out.is_neg():
+    if out.is_neg() and not neg_out:
         out = _materialize_lazy_view(out)
     if y.is_neg():
         y = _materialize_lazy_view(y)
@@ -672,6 +676,7 @@ def _moe_unpermute(
                 off is not None,
                 rows,
                 vendor == "nvidia",
+                neg_out,
                 grid=lambda meta: (n, triton.cdiv(h, meta["B"])),
                 enable_fp_fusion=True,
                 warmup=False,

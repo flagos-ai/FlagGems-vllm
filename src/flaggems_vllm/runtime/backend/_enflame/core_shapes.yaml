@@ -15,6 +15,31 @@
 lora_shrink:
   shape_desc: "tokens, hidden, rank, slices, adapter slots"
 
+from_logits:
+  shape_desc: "logits, cu_num_logits, num_sampled_tokens, max_num_kept, rows_per_request"
+  shapes:
+    - [small_json_decode]
+    - [small_spec4_decode]
+    - [small_json_batch8]
+    - [small_decode_128k]
+
+apply_grammar_bitmask:
+  shape_desc: "logits, grammar_req_indices, cu_num_logits, grammar_bitmask, mask_stride, logits_indices, bitmask"
+  shapes:
+    - [small_json_decode]
+    - [small_spec4_decode]
+    - [small_json_batch8]
+    - [medium_json_32]
+    - [medium_mixed_64]
+    - [medium_spec4_32]
+    - [medium_spec4_trimmed_32]
+    - [medium_json_128]
+    - [large_mixed_512]
+    - [large_json_512_32k]
+    - [large_json_256_dsv3]
+    - [large_spec4_128]
+    - [large_spec8_wide_32]
+
 concat_mla_q:
   shapes:
     - [1, 64, 512, 64]
@@ -906,6 +931,30 @@ fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl:
     - [64, 48, 40, 16, 4, 8, 32, "full_fp8", 0.375, 576, 8]
   shape_desc: "tokens, state_slots, destination_slots, active_boundaries, block_size, kv_block_size, page_padding, store, scale, token_stride, scale_dim"
 
+flash_mla_with_kvcache_w8a8:
+  shape_desc: "batch, queries, length, heads, varlen"
+  shapes:
+    - [128, 1, 4096, 16, false]
+    - [128, 1, 4096, 16, true]
+    - [128, 1, 4096, 128, false]
+    - [128, 1, 4096, 128, true]
+    - [128, 2, 4096, 128, false]
+    - [128, 2, 4096, 128, true]
+    - [128, 1, 8192, 64, false]
+    - [128, 1, 8192, 64, true]
+    - [128, 2, 8192, 64, false]
+    - [128, 2, 8192, 64, true]
+    - [128, 1, 8192, 128, false]
+    - [128, 1, 8192, 128, true]
+    - [128, 2, 8192, 128, false]
+    - [128, 2, 8192, 128, true]
+    - [128, 2, 16384, 32, false]
+    - [128, 2, 16384, 32, true]
+    - [128, 1, 16384, 128, false]
+    - [128, 1, 16384, 128, true]
+    - [128, 2, 16384, 128, false]
+    - [128, 2, 16384, 128, true]
+
 flash_mla_sparse_fwd_w8a8:
   shape_desc: "SQ, HQ, DQK, SKV, HKV, TOPK, DV, sink, topk_length, seed"
   shapes:
@@ -1368,3 +1417,27 @@ qsa_sparse_paged_attention:
     - [16384, 6, 1, 784, true, 57, true, 88, 2712]
     - [16384, 6, 1, 784, true, 2048, true, 88, 2712]
   shape_desc: "T, Hq, Hkv, page_size, prefill_config, requests, fp8, pages_per_req, pool_blocks"
+
+fused_marlin_moe_w8a16:
+  shape_desc: "M, E, K, N, topk"
+  shapes:
+    - [1, 8, 4096, 14336, 2]
+    - [16, 8, 4096, 14336, 2]
+    - [64, 8, 4096, 14336, 2]
+    - [256, 8, 4096, 14336, 2]
+    - [1024, 8, 4096, 14336, 2]
+    - [1, 256, 7168, 2048, 8]
+    - [16, 256, 7168, 2048, 8]
+    - [64, 256, 7168, 2048, 8]
+    - [256, 256, 7168, 2048, 8]
+    - [1024, 256, 7168, 2048, 8]
+    - [1, 512, 4096, 1024, 10]
+    - [16, 512, 4096, 1024, 10]
+    - [64, 512, 4096, 1024, 10]
+    - [256, 512, 4096, 1024, 10]
+    - [1024, 512, 4096, 1024, 10]
+    - [1, 256, 4096, 2048, 6]
+    - [16, 256, 4096, 2048, 6]
+    - [64, 256, 4096, 2048, 6]
+    - [256, 256, 4096, 2048, 6]
+    - [1024, 256, 4096, 2048, 6]

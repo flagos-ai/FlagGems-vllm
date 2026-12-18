@@ -12,6 +12,7 @@ from flaggems_vllm.runtime.backend._enflame.ops.FLA.chunk_gdn2 import chunk_gdn2
 from flaggems_vllm.runtime.backend._enflame.ops.FLA.chunk_gla import chunk_gla
 from flaggems_vllm.runtime.backend._enflame.ops.FLA.chunk_kda import (
     chunk_kda,
+    chunk_kda_fwd,
     chunk_kda_fwd_with_cumulative_g,
     chunk_kda_with_fused_gate_fwd,
 )
@@ -41,7 +42,10 @@ from flaggems_vllm.runtime.backend._enflame.ops.FLA.index import (
     prepare_chunk_offsets,
     prepare_token_indices,
 )
-from flaggems_vllm.runtime.backend._enflame.ops.FLA.kda_gate import fused_kda_gate
+from flaggems_vllm.runtime.backend._enflame.ops.FLA.kda_gate import (
+    fused_kda_gate,
+    fused_kda_gate_beta,
+)
 from flaggems_vllm.runtime.backend._enflame.ops.FLA.parallel_nsa import parallel_nsa
 from flaggems_vllm.runtime.backend._enflame.ops.FLA.parallel_nsa_compression import (
     parallel_nsa_compression,
@@ -59,12 +63,14 @@ __all__ = [
     "chunk_gdn2",
     "chunk_gla",
     "chunk_kda",
+    "chunk_kda_fwd",
     "chunk_kda_fwd_intra_token_parallel",
     "chunk_kda_fwd_with_cumulative_g",
     "chunk_kda_scaled_dot_kkt_fwd",
     "chunk_kda_with_fused_gate",
     "chunk_kda_with_fused_gate_fwd",
     "fused_kda_gate",
+    "fused_kda_gate_beta",
     "fused_recurrent_gated_delta_rule_fwd",
     "fused_recurrent_gated_delta_rule_packed_decode",
     "fused_recurrent_kda",

@@ -18,6 +18,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.runtime import device as _runtime_device
+
 _GATE_BT = int(os.environ.get("FG_KDA_GATE_BT", "16"))
 _GATE_WARPS = int(os.environ.get("FG_KDA_GATE_WARPS", "4"))
 _GATE_ROW_BLOCK = int(os.environ.get("FG_KDA_GATE_ROW_BLOCK", "2048"))
@@ -325,4 +327,38 @@ def fused_kda_gate(
     return gate
 
 
-__all__ = ["fused_kda_gate"]
+def fused_kda_gate_beta(
+    raw_g: torch.Tensor,
+    raw_beta: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor | None = None,
+    lower_bound: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """vLLM ``_fused_kda_gate_beta``: gate and ``sigmoid(beta)`` in one launch."""
+    B, T, H, D = raw_g.shape
+    assert raw_beta is not None
+    assert raw_beta.shape == (B, T, H)
+    assert raw_g.stride()[2:] == (D, 1)
+    assert raw_beta.stride(2) == 1
+    assert A_log.numel() == H
+    gate = torch.empty((B, T, H, D), dtype=torch.float32, device=raw_g.device)
+    beta_out = torch.empty((B, T, H), dtype=torch.float32, device=raw_beta.device)
+    if T > 0:
+        _launch_gate_kernel(
+            raw_g, raw_beta, A_log, dt_bias, gate, beta_out, lower_bound, 1.0, 20.0
+        )
+    return gate, beta_out
+
+
+if _runtime_device.vendor_name == "enflame":
+    # Tests fall back to ops.FLA when the vendor FLA package path is absent.
+    import flaggems_vllm.ops as _generic_ops_pkg
+    import flaggems_vllm.ops.FLA as _generic_fla_pkg
+
+    _generic_ops_pkg.fused_kda_gate = fused_kda_gate
+    _generic_fla_pkg.fused_kda_gate = fused_kda_gate
+    _generic_ops_pkg.fused_kda_gate_beta = fused_kda_gate_beta
+    _generic_fla_pkg.fused_kda_gate_beta = fused_kda_gate_beta
+
+
+__all__ = ["fused_kda_gate", "fused_kda_gate_beta"]

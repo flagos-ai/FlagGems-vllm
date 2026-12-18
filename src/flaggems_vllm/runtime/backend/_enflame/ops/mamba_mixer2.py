@@ -1102,10 +1102,10 @@ def _bmm_chunk_fwd_kernel(
     chunk_size: tl.constexpr,
     K: tl.constexpr,
     ngroups: tl.constexpr,
-    stride_a_seqlen: tl.int64,
+    stride_a_seqlen: tl.int32,
     stride_a_head: tl.int64,
     stride_ak: tl.constexpr,
-    stride_b_seqlen: tl.int64,
+    stride_b_seqlen: tl.int32,
     stride_b_head: tl.int64,
     stride_bk: tl.constexpr,
     stride_out_chunk: tl.int64,
@@ -1148,18 +1148,17 @@ def _bmm_chunk_fwd_kernel(
 
     # compute a * b.T
     for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
-        a = tl.load(
-            a_ptrs,
-            mask=(offs_m[:, None] < chunk_size_limit)
-            & (offs_k[None, :] < K - k * BLOCK_SIZE_K),
-            other=0.0,
-        ).to(dot_dtype)
-        b = tl.load(
-            b_ptrs,
-            mask=(offs_k[:, None] < K - k * BLOCK_SIZE_K)
-            & (offs_n[None, :] < chunk_size_limit),
-            other=0.0,
-        ).to(dot_dtype)
+        a_mask = (offs_m[:, None] < chunk_size_limit) & (
+            offs_k[None, :] < K - k * BLOCK_SIZE_K
+        )
+        b_mask = (offs_k[:, None] < K - k * BLOCK_SIZE_K) & (
+            offs_n[None, :] < chunk_size_limit
+        )
+        a = tl.load(a_ptrs, mask=a_mask, other=0.0).to(dot_dtype)
+        b = tl.load(b_ptrs, mask=b_mask, other=0.0).to(dot_dtype)
+        # GCU masked loads can leave masked-off lanes as uninitialized memory.
+        a = tl.where(a_mask, a, 0.0)
+        b = tl.where(b_mask, b, 0.0)
         acc += tl.dot(a, b)
         a_ptrs += BLOCK_SIZE_K * stride_ak
         b_ptrs += BLOCK_SIZE_K * stride_bk
@@ -1367,10 +1366,10 @@ def _chunk_state_fwd_kernel(
     chunk_size: tl.constexpr,
     nheads_ngroups_ratio: tl.constexpr,
     # Strides
-    stride_x_seqlen: tl.int64,
+    stride_x_seqlen: tl.int32,
     stride_x_head: tl.int64,
     stride_x_hdim: tl.constexpr,
-    stride_b_seqlen: tl.int64,
+    stride_b_seqlen: tl.int32,
     stride_b_head: tl.int64,
     stride_b_dstate: tl.constexpr,
     stride_states_chunk: tl.int64,
@@ -1589,14 +1588,14 @@ def _state_passing_fwd_kernel(
     dim: tl.constexpr,
     chunk_size: tl.constexpr,
     # Strides
-    stride_states_chunk: tl.int64,
+    stride_states_chunk: tl.int32,
     stride_states_head: tl.int64,
     stride_states_dim: tl.constexpr,
-    stride_out_chunk: tl.int64,
+    stride_out_chunk: tl.int32,
     stride_out_head: tl.int64,
     stride_out_dim: tl.constexpr,
     stride_dA_cs_head: tl.int64,
-    stride_dA_cs_chunk: tl.int64,
+    stride_dA_cs_chunk: tl.int32,
     stride_dA_cs_csize: tl.constexpr,
     stride_initstates_batch: tl.int64,
     stride_initstates_head: tl.int64,
@@ -1733,36 +1732,36 @@ def _chunk_scan_fwd_kernel(
     dstate: tl.constexpr,
     nheads_ngroups_ratio: tl.constexpr,
     # Strides
-    stride_cb_chunk: tl.int64,
-    stride_cb_head: tl.int64,
-    stride_cb_csize_m: tl.int64,
+    stride_cb_chunk: tl.int32,
+    stride_cb_head: tl.int32,
+    stride_cb_csize_m: tl.int32,
     stride_cb_csize_k: tl.constexpr,
-    stride_x_seqlen: tl.int64,
-    stride_x_head: tl.int64,
+    stride_x_seqlen: tl.int32,
+    stride_x_head: tl.int32,
     stride_x_hdim: tl.constexpr,
-    stride_z_seqlen: tl.int64,
-    stride_z_head: tl.int64,
+    stride_z_seqlen: tl.int32,
+    stride_z_head: tl.int32,
     stride_z_hdim: tl.constexpr,
-    stride_out_seqlen: tl.int64,
-    stride_out_head: tl.int64,
+    stride_out_seqlen: tl.int32,
+    stride_out_head: tl.int32,
     stride_out_hdim: tl.constexpr,
-    stride_dt_chunk: tl.int64,
-    stride_dt_head: tl.int64,
+    stride_dt_chunk: tl.int32,
+    stride_dt_head: tl.int32,
     stride_dt_csize: tl.constexpr,
-    stride_dA_cs_chunk: tl.int64,
-    stride_dA_cs_head: tl.int64,
+    stride_dA_cs_chunk: tl.int32,
+    stride_dA_cs_head: tl.int32,
     stride_dA_cs_csize: tl.constexpr,
     stride_seq_idx_chunk: tl.constexpr,
-    stride_C_seqlen: tl.int64,
-    stride_C_head: tl.int64,
+    stride_C_seqlen: tl.int32,
+    stride_C_head: tl.int32,
     stride_C_dstate: tl.constexpr,
-    stride_states_chunk: tl.int64,
-    stride_states_head: tl.int64,
-    stride_states_hdim: tl.int64,
+    stride_states_chunk: tl.int32,
+    stride_states_head: tl.int32,
+    stride_states_hdim: tl.int32,
     stride_states_dstate: tl.constexpr,
-    stride_init_states_batch: tl.int64,
-    stride_init_states_head: tl.int64,
-    stride_init_states_hdim: tl.int64,
+    stride_init_states_batch: tl.int32,
+    stride_init_states_head: tl.int32,
+    stride_init_states_hdim: tl.int32,
     stride_init_states_dstate: tl.constexpr,
     stride_D_head: tl.constexpr,
     # Meta-parameters

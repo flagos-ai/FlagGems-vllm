@@ -451,5 +451,9 @@ def test_run_kda_projection_overlap(m, request):
         if gems.vendor_name in EQUIVALENT_VENDORS
         else None
     )
+    if gems.vendor_name == "enflame" and Config.base_data is None:
+        from benchmark.conftest import read_baseline
+
+        Config.base_data = read_baseline(baseline_file)
     bench = ProjectionBenchmark(m, baseline_file)
     bench.run()

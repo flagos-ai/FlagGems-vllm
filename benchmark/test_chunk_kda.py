@@ -273,6 +273,8 @@ class _KdaBenchmark(base.Benchmark):
 
     def _prepare_row_source(self):
         """Pick the reference row for this backend before any timing happens."""
+        if base.vendor_name == "enflame" and self.op_name == "chunk_kda_fwd":
+            return
         if base.vendor_name not in _PERF_TRACKED_VENDORS:
             pytest.skip(
                 f"{base.vendor_name} runs the generic Triton KDA implementation;"

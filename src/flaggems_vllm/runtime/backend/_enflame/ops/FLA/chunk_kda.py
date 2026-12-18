@@ -207,6 +207,7 @@ if _runtime_device.vendor_name == "enflame":
 
 __all__ = [
     "chunk_kda",
+    "chunk_kda_fwd",
     "chunk_kda_fwd_with_cumulative_g",
     "chunk_kda_with_fused_gate_fwd",
 ]
@@ -2272,6 +2273,36 @@ def _softplus(x):
     return tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
 
 
+def _kda_tuned_configs(op_name, fallback):
+    from flaggems_vllm import runtime as _runtime
+
+    try:
+        configs = _runtime.get_tuned_config(op_name)
+    except Exception:  # noqa: BLE001
+        configs = None
+    return configs or fallback
+
+
+_INTRA_TRITON_CONFIGS = _kda_tuned_configs(
+    "chunk_kda_intra",
+    [
+        triton.Config({"BK": BK, "BV": BV}, num_warps=num_warps, num_stages=num_stages)
+        for BK in [16, 32, 64]
+        for BV in [16, 32, 64]
+        for num_warps in [1, 2, 4]
+        for num_stages in [1, 2, 4]
+    ],
+)
+_HO_TRITON_CONFIGS = _kda_tuned_configs(
+    "chunk_kda_ho",
+    [
+        triton.Config({"BV": BV}, num_warps=num_warps)
+        for BV in [32, 64]
+        for num_warps in [2, 4]
+    ],
+)
+
+
 @triton.heuristics(
     {
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
@@ -2285,13 +2316,7 @@ def _softplus(x):
     }
 )
 @triton.autotune(
-    configs=[
-        triton.Config({"BK": BK, "BV": BV}, num_warps=num_warps, num_stages=num_stages)
-        for BK in [16, 32, 64]
-        for BV in [16, 32, 64]
-        for num_warps in [1, 2, 4]
-        for num_stages in [1, 2, 4]
-    ],
+    configs=_INTRA_TRITON_CONFIGS,
     key=["H", "HV", "K", "V", "BT"],
 )
 @triton.jit(do_not_specialize=["T"])
@@ -2606,11 +2631,7 @@ def _kda_fwd_intra_triton(
     }
 )
 @triton.autotune(
-    configs=[
-        triton.Config({"BV": BV}, num_warps=num_warps)
-        for BV in [32, 64]
-        for num_warps in [2, 4]
-    ],
+    configs=_HO_TRITON_CONFIGS,
     key=["HV", "K", "V", "BT"],
 )
 @triton.jit(do_not_specialize=["T", "NH_TOTAL"])
@@ -3074,6 +3095,43 @@ def chunk_kda_fwd_infer_triton(
     )
 
 
+def chunk_kda_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None = None,
+    use_qk_l2norm_in_kernel: bool = True,
+):
+    """FLA-compatible forward (same signature as ``chunk_kda_fwd``).
+
+    q/k: L2-normalised inside the kernel (normalising twice is equivalent).
+    g: a **per-token** natural-log gate (the kernel cumsums it, then applies RCP_LN2).
+    beta: already sigmoid-activated.
+    initial_state / ht: V-first, i.e. ``[N, H, V, K]``.
+    """
+    return chunk_kda_fwd_infer_triton(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=scale,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        use_gate_in_kernel=False,
+        use_beta_sigmoid_in_kernel=False,
+        state_v_first=True,
+        cu_seqlens=cu_seqlens,
+        chunk_size=16,
+    )
+
+
 def chunk_kda_with_fused_gate_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -3505,6 +3563,8 @@ if _runtime_device.vendor_name == "enflame":
 
     _generic_ops_pkg.chunk_kda = chunk_kda
     _generic_fla_pkg.chunk_kda = chunk_kda
+    _generic_ops_pkg.chunk_kda_fwd = chunk_kda_fwd
+    _generic_fla_pkg.chunk_kda_fwd = chunk_kda_fwd
     _generic_ops_pkg.chunk_kda_fwd_with_cumulative_g = chunk_kda_fwd_with_cumulative_g
     _generic_fla_pkg.chunk_kda_fwd_with_cumulative_g = chunk_kda_fwd_with_cumulative_g
     _generic_ops_pkg.chunk_kda_with_fused_gate_fwd = chunk_kda_with_fused_gate_fwd

@@ -97,6 +97,9 @@ def _reference(x, gate, hc_count):
 
 @pytest.fixture(scope="module")
 def workload_native():
+    if gems.vendor_name == "enflame":
+        # vLLM registers qwen4_exp_hc_* on the CPU dispatch key on GCU.
+        return None
     return baseline.native()
 
 
@@ -357,6 +360,8 @@ def test_native_rejected_metadata(kind, implementation, native):
 def test_other_native_dtypes(dtype_name, implementation, native):
     if not hasattr(torch, dtype_name):
         pytest.skip("dtype is absent from this PyTorch build")
+    if gems.vendor_name == "enflame" and dtype_name == "float8_e8m0fnu":
+        pytest.skip("enflame GCU torch_gcu maps float8_e8m0fnu tensors to uint8")
     args, _ = baseline.build_inputs(
         baseline.binding(2, 17, dtype_name, hc=3), device=gems.device
     )
