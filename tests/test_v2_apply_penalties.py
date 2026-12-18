@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 FlagOS Contributors
-"""Ascend sampling penalty semantics against an independent CPU reference."""
+"""V2 sampling penalty semantics against an independent CPU reference."""
 
 import pytest
 import torch
 
 
 def _penalty_fixture(vocab_size):
-    rows = 9
+    rows = 10
     generator = torch.Generator().manual_seed(873)
     logits_storage = torch.full((rows, vocab_size + 7), 1234.0)
     logits = logits_storage[:, :vocab_size]
@@ -20,11 +20,12 @@ def _penalty_fixture(vocab_size):
     logits[2, 7] = -2
     logits[0, -1] = -4
     logits[-1, 0] = float("-inf")
+    logits[-1, 1] = -0.0
 
-    mapping = torch.tensor([2, 2, 2, 2, 0, 0, 0, 1, 3], dtype=torch.int32)
-    local_pos = torch.tensor([0, 1, 2, 3, 0, 1, 2, 0, 0], dtype=torch.int32)
+    mapping = torch.tensor([2, 2, 2, 2, 0, 0, 0, 1, 3, 3], dtype=torch.int32)
+    local_pos = torch.tensor([0, 1, 2, 3, 0, 1, 2, 0, 0, 1], dtype=torch.int32)
     token_ids = torch.tensor(
-        [31, 31, 7, 31, 32, 31, vocab_size - 1, 33, 1024], dtype=torch.int32
+        [31, 31, 7, 31, 32, 31, vocab_size - 1, 33, 1024, 7], dtype=torch.int32
     )
     repetition = torch.tensor([1.2, 0.7, 1.7, 1.0], dtype=torch.float32)
     frequency = torch.tensor([0.4, -0.25, 0.5, 0.0], dtype=torch.float32)
@@ -80,6 +81,12 @@ def _penalty_fixture(vocab_size):
 def _penalty_cpu_reference(case):
     result = case["logits"].clone()
     for row, request in enumerate(case["mapping"].tolist()):
+        if (
+            case["repetition"][request] == 1
+            and case["frequency"][request] == 0
+            and case["presence"][request] == 0
+        ):
+            continue
         counts = case["counts"][request].clone()
         position = int(case["local_pos"][row])
         start = row - position
@@ -117,22 +124,31 @@ def _verify_penalty_oracle(case, expected):
     assert int(case["packed"][2, 0]) < 0, "Packed bit 31 was not exercised"
 
 
-def _ascend():
-    pytest.importorskip("torch_npu")
-    if not torch.npu.is_available():
-        pytest.skip("Ascend NPU is unavailable")
+def _sampling_device():
     import flaggems_vllm
 
-    return flaggems_vllm, torch.device("npu", torch.npu.current_device())
+    if flaggems_vllm.vendor_name == "ascend":
+        pytest.importorskip("torch_npu")
+        if not torch.npu.is_available():
+            pytest.skip("Ascend NPU is unavailable")
+        return flaggems_vllm, torch.device("npu", torch.npu.current_device())
+    if flaggems_vllm.vendor_name == "kunlunxin":
+        return flaggems_vllm, torch.device("cuda", torch.cuda.current_device())
+    pytest.skip("Ascend or Kunlunxin required")
 
 
 @pytest.mark.v2_apply_penalties
 @pytest.mark.parametrize(
     "vocab_size,dtype",
-    [(1031, torch.bfloat16), (2057, torch.float16), (151939, torch.float32)],
+    [
+        (1031, torch.bfloat16),
+        (2057, torch.float16),
+        (151939, torch.float32),
+        (248320, torch.float16),
+    ],
 )
 def test_v2_apply_penalties(vocab_size, dtype):
-    library, device = _ascend()
+    library, device = _sampling_device()
     case = _penalty_fixture(vocab_size)
     case["logits_storage"] = case["logits_storage"].to(dtype)
     case["logits"] = case["logits_storage"][:, :vocab_size]
@@ -163,6 +179,7 @@ def test_v2_apply_penalties(vocab_size, dtype):
     torch.testing.assert_close(
         logits.cpu(), expected.to(dtype), rtol=tolerance, atol=tolerance
     )
+    assert torch.signbit(logits[-1, 1].cpu())
     for actual, reference in (
         (logits_storage[:, vocab_size:], case["logits_storage"][:, vocab_size:]),
         (packed_storage, case["packed_storage"]),
@@ -173,7 +190,7 @@ def test_v2_apply_penalties(vocab_size, dtype):
 
 @pytest.mark.v2_apply_penalties
 def test_empty_penalties_preserve_logits_shape():
-    library, device = _ascend()
+    library, device = _sampling_device()
     logits = torch.empty((0, 1031), device=device)
     index = torch.empty((0,), device=device, dtype=torch.int32)
     coeff = torch.empty((0,), device=device)

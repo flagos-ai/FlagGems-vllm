@@ -81,6 +81,7 @@ from flaggems_vllm import runtime as _runtime
 if _runtime.device.vendor_name == "ascend":
     from flaggems_vllm.runtime.backend import BackendArchEvent
     from flaggems_vllm.runtime.backend._ascend.FLA import (  # noqa: F811
+        chunk_kda_scaled_dot_kkt_fwd,
         chunk_kda_with_fused_gate,
         fused_recurrent_gated_delta_rule_fwd,
         fused_recurrent_gated_delta_rule_packed_decode,
@@ -163,6 +164,7 @@ elif _runtime.device.vendor_name == "thead":
         fused_sigmoid_gating_delta_rule_update,
     )
     from flaggems_vllm.runtime.backend._thead.FLA.chunk_kda import (  # noqa: F811
+        chunk_kda,
         chunk_kda_fwd,
         chunk_kda_fwd_with_cumulative_g,
         chunk_kda_with_fused_gate_fwd,

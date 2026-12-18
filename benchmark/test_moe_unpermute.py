@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 FlagOS Contributors
-"""CUDA/MUSA/PPU/MetaX/Hygon/Ascend Event timing: 10 warmups, mean of 50 calls.
+"""MoE unpermute timing with recorded NVIDIA Event baselines.
 
-Fixed call counts apply to both Gems and native vLLM; --warmup/--iter duration
-budgets do not apply to these four benchmarks. State resets are outside events.
-Historical baselines must be recollected with the matching Event mean protocol.
+Ascend uses do_bench_npu device-kernel means with 5 warmups and 30 active calls.
+Hygon uses triton.testing.do_bench with CLI duration budgets and median latency.
+PPU uses 10 warmups and the median of 50 device Event intervals.
+Other backends use 10 warmups and the mean of 50 device Event intervals.
 """
 
 import hashlib
@@ -32,7 +33,14 @@ from benchmark.consts import (
     collector_relative_scaling_factor,
     lookup_base_record_ex,
 )
-from benchmark.utils import event_samples
+from benchmark.utils import (
+    ASCEND_PROFILER_API,
+    ASCEND_PROFILER_PROTOCOL,
+    ASCEND_TIMED_CALLS,
+    ASCEND_WARMUP_CALLS,
+    ascend_profiler_latency,
+    event_samples,
+)
 from flaggems_vllm import moe_unpermute, vendor_name
 
 device_fn = gems.runtime.torch_device_fn
@@ -46,6 +54,9 @@ PLATFORM_NAMES = {
     "ascend": "Ascend",
 }
 EQUIVALENT_VENDORS = tuple(PLATFORM_NAMES)
+PPU_EVENT_PROTOCOL = "no-graph-device-event-reset-outside-10warmup-50sample-median"
+TRITON_BENCH_API = "triton.testing.do_bench"
+TRITON_BENCH_PROTOCOL = "no-graph-triton-do-bench-median"
 
 pytestmark = [
     pytest.mark.moe_unpermute,
@@ -60,6 +71,25 @@ def _positive_finite(value):
         and math.isfinite(value)
         and value > 0
     )
+
+
+def _compact_ascend_report(details):
+    """Keep the public performance report focused on cases and measurements."""
+    for name in tuple(details):
+        if "timing" in name or name in (
+            "comparison_sampling",
+            "environment",
+            "baseline_collection",
+            "h100_collection",
+            "h100_event_latency_ms",
+            "h100_ncu_kernel_latency_ms",
+            "baseline_ncu_kernel_latency_ms",
+            "gems_samples_ms",
+            "sample_min_ms",
+            "sample_max_ms",
+            "samples_available",
+        ):
+            details.pop(name)
 
 
 def _input_specs(data):
@@ -92,6 +122,14 @@ def _event_api(vendor):
         "torch.musa" if vendor == "mthreads" else "torch.cuda",
     )
     return f"{module}.Event"
+
+
+def _timing_api(vendor):
+    if vendor == "hygon":
+        return TRITON_BENCH_API
+    if vendor == "ascend":
+        return ASCEND_PROFILER_API
+    return _event_api(vendor)
 
 
 @lru_cache(None)
@@ -152,7 +190,8 @@ def _equivalent_environment(vendor):
         torch=torch.__version__,
         triton=triton.__version__,
         backend=vendor,
-        event_api=_event_api(vendor),
+        event_api=None if vendor == "ascend" else _event_api(vendor),
+        benchmark_api=_timing_api(vendor),
         cuda_runtime_version=getattr(torch.version, "cuda", None),
         cuda_visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES"),
         musa_visible_devices=os.environ.get("MUSA_VISIBLE_DEVICES"),
@@ -249,6 +288,26 @@ def _equivalent_baseline(binding, dtype, data, details):
         factors, chip, reference_chip, record.get("bottle_neck_unit"), dtype
     )
     target_platform = PLATFORM_NAMES[vendor_name]
+    baseline_sampling = f"{reference_chip}: mean of 50 Event intervals, 10 warmups"
+    if vendor_name == "thead":
+        comparison_sampling = (
+            f"{baseline_sampling}. PPU uses the median of 50 Event intervals "
+            "after 10 warmups with output reset outside timing."
+        )
+    elif vendor_name == "hygon":
+        comparison_sampling = (
+            f"{baseline_sampling}. Hygon uses the {TRITON_BENCH_API} median."
+        )
+    elif vendor_name == "ascend":
+        comparison_sampling = (
+            f"{baseline_sampling}; {target_platform}: mean device-kernel duration over "
+            f"{ASCEND_TIMED_CALLS} active calls, {ASCEND_WARMUP_CALLS} warmups"
+        )
+    else:
+        comparison_sampling = (
+            f"{reference_chip} and {target_platform}: mean of 50 Event "
+            "intervals, 10 warmups, reset outside timing"
+        )
     details.update(
         performance_reference=f"{reference_chip} baseline",
         comparison_source=f"{reference_chip} hardware-normalized",
@@ -262,11 +321,8 @@ def _equivalent_baseline(binding, dtype, data, details):
         baseline_ncu_kernel_latency_ms=record.get("ncu_kernel_latency_ms"),
         baseline_kernel_count=record.get("num_kernels"),
         baseline_timing_device="CUDA Event",
-        comparison_sampling=(
-            f"{reference_chip} and {target_platform}: mean of 50 Event "
-            "intervals, 10 warmups, reset outside timing"
-        ),
-        comparison_timing_compatible=True,
+        comparison_sampling=comparison_sampling,
+        comparison_timing_compatible=vendor_name not in ("ascend", "hygon", "thead"),
         baseline_bottleneck=record["bottle_neck_unit"],
         baseline_geometry="MATCHED",
         baseline_timing_protocol=record["timing_protocol"],
@@ -285,18 +341,49 @@ def _equivalent_baseline(binding, dtype, data, details):
 
 
 def event_latency(op, args, kwargs, warmup=10, repetitions=50):
-    """Mean of 50 device Event intervals; output reset outside timing."""
+    """Aggregate 50 Event intervals and retain the samples in acquisition order."""
     out = kwargs["out"]
     saved = out.clone()
     with device_fn.device(out.device):
         samples = event_samples(
             lambda: op(*args, **kwargs), device_fn, lambda: out.copy_(saved)
         )
-    return statistics.mean(samples), samples
+    aggregate = statistics.median if vendor_name == "thead" else statistics.mean
+    return aggregate(samples), samples
+
+
+def profiler_latency(op, args, kwargs):
+    """Mean summed kernel duration per call using Ascend's profiler helper."""
+    out = kwargs["out"]
+    with device_fn.device(out.device):
+        saved = out.clone()
+        try:
+            return ascend_profiler_latency(lambda: op(*args, **kwargs))
+        finally:
+            # Restoration runs after the profiler stops collecting device tasks.
+            out.copy_(saved)
+            device_fn.synchronize()
 
 
 def kernel_latency(op, args, kwargs, warmup=10, repetitions=50):
-    """Compatibility entry point for the unified Event protocol."""
+    """Measure a public operator call with the selected backend timer."""
+    if vendor_name == "hygon":
+        out = kwargs["out"]
+        with device_fn.device(out.device):
+            saved = out.clone()
+            try:
+                # Unpermute overwrites out, so repeated calls reuse it directly.
+                return triton.testing.do_bench(
+                    lambda: op(*args, **kwargs),
+                    warmup=Config.warm_up,
+                    rep=Config.repetition,
+                    return_mode="median",
+                )
+            finally:
+                out.copy_(saved)
+                device_fn.synchronize()
+    if vendor_name == "ascend":
+        return profiler_latency(op, args, kwargs)
     return event_latency(op, args, kwargs)[0]
 
 
@@ -372,6 +459,8 @@ class MoEUnpermuteBenchmark(Benchmark):
         except (Exception, pytest.fail.Exception) as exc:
             details = dict(getattr(self, "current_details", {}))
             details.update(performance_status="ERROR", error_msg=str(exc))
+            if vendor_name == "ascend":
+                _compact_ascend_report(details)
             update_result("moe_unpermute", details)
             raise
         finally:
@@ -436,16 +525,14 @@ class MoEUnpermuteBenchmark(Benchmark):
             return self._equivalent_latency(op, args, kwargs)
         return event_latency(op, args, kwargs)[0]
 
-    def get_baseline_scaling_factor(self, record, dtype):
+    def get_baseline_scaling_factor(self, record, dtype, *args, **kwargs):
         if vendor_name in EQUIVALENT_VENDORS:
             return self.current_details["hardware_factor"]
-        return super().get_baseline_scaling_factor(record, dtype)
+        return super().get_baseline_scaling_factor(record, dtype, *args, **kwargs)
 
     def _equivalent_latency(self, op, args, kwargs):
         if Config.mode != BenchMode.KERNEL:
-            raise ValueError(
-                "Unpermute requires --mode kernel (fixed 10 warmups, 50 samples)"
-            )
+            raise ValueError("Unpermute equivalent performance requires --mode kernel")
         details = self.current_details
         dtype = kwargs["out"].dtype
         base_ms, factor = _equivalent_baseline(
@@ -459,26 +546,46 @@ class MoEUnpermuteBenchmark(Benchmark):
             baseline_content_sha256=self.baseline_sha256,
             environment=_equivalent_environment(vendor_name),
         )
-        latency, samples = event_latency(op, args, kwargs, 10, 50)
+        if vendor_name in ("ascend", "hygon"):
+            latency = kernel_latency(op, args, kwargs)
+            sampling = dict(
+                timing_scope=details["timing"]["scope"],
+                gems_samples_ms=None,
+                sample_count=details["timed_calls"],
+                sample_min_ms=None,
+                sample_max_ms=None,
+                samples_available=False,
+            )
+        else:
+            latency, samples = event_latency(op, args, kwargs, 10, 50)
+            sampling = dict(
+                timing_scope="device Event interval around each public operator call",
+                gems_samples_ms=samples,
+                sample_count=len(samples),
+                sample_min_ms=min(samples),
+                sample_max_ms=max(samples),
+            )
         normalized = base_ms / latency / factor
         threshold = REPORT_ONLY_THRESHOLDS.get(vendor_name, MIN_NORMALIZED_SPEEDUP)
         details.update(
-            timing_scope="device Event interval around each public operator call",
+            **sampling,
             gems_latency_ms=latency,
-            gems_samples_ms=samples,
-            sample_count=len(samples),
-            sample_min_ms=min(samples),
-            sample_max_ms=max(samples),
             raw_speedup=base_ms / latency,
             normalized_speedup=normalized,
             performance_threshold=threshold,
             performance_status="PASS" if normalized >= threshold else "BELOW_TARGET",
         )
+        if vendor_name == "ascend":
+            _compact_ascend_report(details)
         self.measurements.append(details)
+        timer_suffix = "" if vendor_name == "ascend" else "-event"
+        target_suffix = "-do_bench" if vendor_name == "hygon" else timer_suffix
+        if vendor_name == "thead":
+            timer_suffix, target_suffix = "-event-mean", "-event-median"
         print(
             f"[equivalent] {details['baseline_key']} {dtype}: "
-            f"{details['reference_chip']}-event={base_ms:.6f}ms "
-            f"{vendor_name}-event={latency:.6f}ms factor={factor:.6f} "
+            f"{details['reference_chip']}{timer_suffix}={base_ms:.6f}ms "
+            f"{vendor_name}{target_suffix}={latency:.6f}ms factor={factor:.6f} "
             f"speedup={normalized:.3f}"
         )
         return latency
@@ -488,19 +595,27 @@ class MoEUnpermuteBenchmark(Benchmark):
             self.current_details = workload.config(
                 self.current_binding, kwargs["out"].dtype
             )
+            is_ppu = vendor_name == "thead"
+            event_protocol = (
+                PPU_EVENT_PROTOCOL if is_ppu else workload.NO_GRAPH_PROTOCOL
+            )
             self.current_details.update(
                 backend=vendor_name,
                 gpu=device_fn.get_device_name(),
                 graph=False,
-                timing_device=_event_name(vendor_name),
-                timing_api=_event_api(vendor_name),
-                timing_protocol=workload.NO_GRAPH_PROTOCOL,
+                timing_device=(
+                    "Ascend NPU profiler"
+                    if vendor_name == "ascend"
+                    else _event_name(vendor_name)
+                ),
+                timing_api=_timing_api(vendor_name),
+                timing_protocol=event_protocol,
                 timing=dict(
-                    protocol=workload.NO_GRAPH_PROTOCOL,
+                    protocol=event_protocol,
                     cuda_graph=False,
                     warmup_calls=10,
                     timed_calls=50,
-                    aggregation="mean",
+                    aggregation="median" if is_ppu else "mean",
                     unit="ms",
                     reset="outside Event interval",
                     scope="device Event interval around each public operator call",
@@ -517,6 +632,39 @@ class MoEUnpermuteBenchmark(Benchmark):
                 ),
                 baseline_input_content="not recorded; geometry and routing profile matched",
             )
+            if vendor_name == "hygon":
+                self.current_details.update(
+                    timing_protocol=TRITON_BENCH_PROTOCOL,
+                    timing=dict(
+                        protocol=TRITON_BENCH_PROTOCOL,
+                        cuda_graph=False,
+                        warmup_ms=Config.warm_up,
+                        rep_ms=Config.repetition,
+                        aggregation="median",
+                        unit="ms",
+                        reset="restore output once after do_bench",
+                        scope="device Event interval around each public operator call",
+                    ),
+                    warmup_calls=None,
+                    timed_calls=None,
+                )
+            elif vendor_name == "ascend":
+                self.current_details.update(
+                    timing_protocol=ASCEND_PROFILER_PROTOCOL,
+                    timing=dict(
+                        protocol=ASCEND_PROFILER_PROTOCOL,
+                        cuda_graph=False,
+                        warmup_calls=ASCEND_WARMUP_CALLS,
+                        timed_calls=ASCEND_TIMED_CALLS,
+                        aggregation="mean",
+                        unit="ms",
+                        clear_l2_cache=False,
+                        reset="restore output once after profiling",
+                        scope="sum of device-kernel durations per public operator call",
+                    ),
+                    warmup_calls=ASCEND_WARMUP_CALLS,
+                    timed_calls=ASCEND_TIMED_CALLS,
+                )
             return self.current_details
         result = kernel_config(self.current_binding, kwargs["out"].dtype)
         return result
@@ -565,27 +713,20 @@ def vllm032_latency(op, data):
     return event_latency(op, (), data)[0]
 
 
-class VLLM032MoEUnpermuteBenchmark(MoEUnpermuteBenchmark):
-    """Model profiles for no-Graph acceptance or upstream Graph comparison."""
+class MoEUnpermuteSweepBenchmark(MoEUnpermuteBenchmark):
+    """Run one dtype over explicit core or model input bindings."""
 
-    def __init__(self, profile, config_path=None):
-        self.profile = profile
-        self.bindings = workload.upstream_bindings(profile, config_path)
-        self.suite_dtype = getattr(torch, self.bindings[0]["dtype"])
+    def __init__(self, bindings, dtype):
+        self.bindings = bindings
+        self.suite_dtype = dtype
         super().__init__()
 
     def set_dtypes(self, user_desired_dtypes):
         if user_desired_dtypes and self.suite_dtype not in user_desired_dtypes:
-            raise ValueError(
-                f"model output dtype {self.suite_dtype} excluded by --dtypes"
-            )
+            raise ValueError(f"output dtype {self.suite_dtype} excluded by --dtypes")
         self.to_bench_dtypes = [self.suite_dtype]
 
     def set_shapes(self, shape_file_path=None):
-        if Config.bench_level == BenchLevel.CORE:
-            raise ValueError("vLLM 0.32 sweeps require --level comprehensive")
-        if Config.mode not in (BenchMode.KERNEL, BenchMode.CUDAGRAPH):
-            raise ValueError("vLLM 0.32 sweeps require --mode kernel or cudagraph")
         self.shapes = self.bindings
 
     def get_input_iter(self, dtype):
@@ -593,6 +734,22 @@ class VLLM032MoEUnpermuteBenchmark(MoEUnpermuteBenchmark):
             self.current_binding = binding
             data = self._prepare(dtype, binding)
             yield (data,)
+
+
+class VLLM032MoEUnpermuteBenchmark(MoEUnpermuteSweepBenchmark):
+    """Model profiles for no-Graph acceptance or upstream Graph comparison."""
+
+    def __init__(self, profile, config_path=None):
+        self.profile = profile
+        bindings = workload.upstream_bindings(profile, config_path)
+        super().__init__(bindings, getattr(torch, bindings[0]["dtype"]))
+
+    def set_shapes(self, shape_file_path=None):
+        if Config.bench_level == BenchLevel.CORE:
+            raise ValueError("vLLM 0.32 sweeps require --level comprehensive")
+        if Config.mode not in (BenchMode.KERNEL, BenchMode.CUDAGRAPH):
+            raise ValueError("vLLM 0.32 sweeps require --mode kernel or cudagraph")
+        super().set_shapes(shape_file_path)
 
     def get_latency(self, op, *args, **kwargs):
         if args:
