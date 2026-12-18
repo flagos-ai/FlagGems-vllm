@@ -2589,6 +2589,32 @@ def test_megamoe_fp8_hygon_scopes_use_buffer_ops():
         assert hcu_knobs.use_buffer_ops is True
 
 
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_raise_if_sync_failed(monkeypatch):
+    """raise_if_sync_failed must report self._epoch and raise RuntimeError, not AttributeError."""
+    from flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8 import (
+        HygonFP8MegaMoEWorkspace,
+    )
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _dev=None: None)
+    ws = object.__new__(HygonFP8MegaMoEWorkspace)
+    ws.device = torch.device("cpu")
+    ws._slab = object()
+    ws._epoch = torch.tensor([7], dtype=torch.int32)
+    ws.sync_status = torch.tensor([0], dtype=torch.int32)
+
+    ws.raise_if_sync_failed()
+
+    ws.sync_status.fill_(1)
+    with pytest.raises(RuntimeError, match=r"status=1, epoch=7"):
+        ws.raise_if_sync_failed()
+
+    ws._slab = None
+    with pytest.raises(RuntimeError, match="closed"):
+        ws.raise_if_sync_failed()
+
+
 if __name__ == "__main__":
     if _IS_ACCURACY_WORKER:
         _run_accuracy_worker()

@@ -217,7 +217,8 @@ class HygonFP8MegaMoELocalScratchPool:
     buckets in ``1..max_tokens`` and allocated once at a fixed device address
     before Graph capture, so captured HIP Graphs retain valid pointers for their
     lifetime. Only non-IPC local scratch belongs here; IPC slabs and epoch/sync
-    state remain per-workspace.
+    state remain per-workspace. Workspaces attached to the same pool must not
+    execute concurrently across streams.
     """
 
     def __init__(self, max_tokens, *, device):
@@ -414,6 +415,13 @@ class HygonFP8MegaMoEWorkspace:
     order. Warm up outside Graph capture and keep the workspace and weights
     alive until all captured graphs are destroyed. The returned BF16 tensor
     aliases reusable workspace output storage.
+
+    Stream-concurrency contract: execution is safe alongside unrelated GPU
+    streams (e.g., shared-expert GEMM or HiCache transfers), but a single
+    workspace instance is non-reentrant across concurrent streams and must not
+    have overlapping launches; workspaces sharing one
+    ``HygonFP8MegaMoELocalScratchPool`` must likewise execute mutually
+    exclusively.
     """
 
     _prepared_weights_class = HygonFP8MegaMoEWeights
@@ -1041,9 +1049,7 @@ class HygonFP8MegaMoEWorkspace:
         torch.cuda.synchronize(self.device)
         status = int(self.sync_status.item())
         if status != 0:
-            epoch = (
-                int(self._device_epoch.item()) if self._device_epoch is not None else -1
-            )
+            epoch = int(self._epoch.item()) if self._epoch is not None else -1
             raise RuntimeError(
                 "Hygon FP8 MegaMoE reported an internal synchronization timeout; "
                 f"discard the output and workspace (status={status}, epoch={epoch})"
@@ -1128,7 +1134,10 @@ def megamoe_fp8(
 
     INT32 or INT64 IDs index 384 experts, with -1 denoting a masked route. Ranks own 48
     consecutive experts in physical placement order. Check the sticky
-    ``workspace.sync_status`` after synchronizing the stream.
+    ``workspace.sync_status`` after synchronizing the stream. Safe alongside
+    unrelated concurrent streams, but a single ``workspace`` (or multiple
+    workspaces sharing one ``HygonFP8MegaMoELocalScratchPool``) must not be
+    invoked concurrently across streams.
 
     Numerical contract for ``output_scale``:
         ``megamoe_fp8(..., output_scale=s)`` fuses post-combine scaling to avoid an

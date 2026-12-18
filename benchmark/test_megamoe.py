@@ -1922,8 +1922,16 @@ def _check_hygon_fp8_rank_correctness(
     case_id: str,
     stage: str,
 ) -> list[dict[str, Any]]:
-    """Verify sync_status and full-tensor element-wise correctness on all 8 ranks."""
-    workspace.raise_if_sync_failed()
+    """Verify sync_status and full-tensor element-wise correctness on all 8 ranks.
+
+    Gathers per-rank sync_status and correctness reports across all ranks before
+    raising so a single-rank failure never diverges collective cleanup.
+    """
+    if workspace._slab is None or workspace.sync_status is None:
+        local_sync_status = -1
+    else:
+        torch.cuda.synchronize(workspace.device)
+        local_sync_status = int(workspace.sync_status.item())
     local_report = _correctness(
         actual,
         expected,
@@ -1931,9 +1939,15 @@ def _check_hygon_fp8_rank_correctness(
         rtol=_FP8_NATIVE_RTOL,
         rel_l2_limit=_FP8_NATIVE_REL_L2_LIMIT,
     )
+    local_report["sync_status"] = local_sync_status
+    local_report["passed"] = bool(local_report["passed"] and local_sync_status == 0)
     by_rank = _gather_objects(
         local_report, group=dist.group.WORLD, world_size=NUM_RANKS
     )
+    if any(item["sync_status"] != 0 for item in by_rank):
+        raise RuntimeError(
+            f"FP8 MegaMoE sync failed {stage} timing on {case_id}: {by_rank}"
+        )
     if not all(item["passed"] for item in by_rank):
         raise RuntimeError(
             f"FP8 MegaMoE correctness failed {stage} timing on {case_id}: {by_rank}"
@@ -2189,6 +2203,40 @@ def test_megamoe_fp8_speedup_matches_base_benchmark_ratio_of_medians():
     assert summary["speedup"] == pytest.approx(
         summary["deepgemm_ms"] / summary["candidate_ms"]
     )
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_rank_correctness_gathers_before_raising(monkeypatch):
+    """A single-rank sync failure must still gather across all ranks before raising."""
+    from types import SimpleNamespace
+
+    gathered = []
+    tensor = torch.ones((4, 8), dtype=torch.bfloat16)
+    fake_ws = SimpleNamespace(
+        _slab=object(),
+        device=torch.device("cpu"),
+        sync_status=torch.tensor([1], dtype=torch.int32),
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _dev=None: None)
+    monkeypatch.setattr(dist, "group", SimpleNamespace(WORLD="world"), raising=False)
+
+    def fake_gather(local_report, *, group, world_size):
+        gathered.append((local_report, group, world_size))
+        ok_peer = dict(local_report, sync_status=0, passed=True)
+        return [local_report] + [ok_peer] * (world_size - 1)
+
+    monkeypatch.setattr(
+        sys.modules[__name__], "_gather_objects", fake_gather
+    )
+
+    with pytest.raises(RuntimeError, match="sync failed"):
+        _check_hygon_fp8_rank_correctness(
+            tensor, tensor, fake_ws, case_id="decode8", stage="post"
+        )
+    assert len(gathered) == 1
+    assert gathered[0][0]["sync_status"] == 1
+    assert gathered[0][0]["passed"] is False
 
 
 if __name__ == "__main__":
