@@ -145,6 +145,11 @@ def _reference_fn(q_fp8, kv_fp8, weights, context_lens, block_table):
     """Reference: call vLLM DeepGEMM CUDA kernel (FP8 only)."""
     assert _HAS_VLLM, "vLLM is required for reference implementation"
     num_sms = torch.cuda.get_device_properties(0).multi_processor_count
+    if flaggems_vllm.vendor_name == "enflame":
+        # deep_gemm metadata API on GCU requires num_sms == deep_gemm.get_num_sms()
+        from vllm.utils.deep_gemm import get_num_sms
+
+        num_sms = get_num_sms()
     schedule_meta = _vllm_get_metadata(context_lens, BLOCK_KV, num_sms)
     q_input = (q_fp8, None)
     return _vllm_fp8_fp4_paged_mqa_logits(
@@ -175,6 +180,11 @@ def test_fp8_fp4_paged_mqa_logits(batch_size, next_n, avg_kv, use_fp4):
 
     # Run Triton kernel
     num_sms = torch.cuda.get_device_properties(0).multi_processor_count
+    if flaggems_vllm.vendor_name == "enflame":
+        # deep_gemm metadata API on GCU requires num_sms == deep_gemm.get_num_sms()
+        from vllm.utils.deep_gemm import get_num_sms
+
+        num_sms = get_num_sms()
     schedule_meta = _vllm_get_metadata(context_lens, BLOCK_KV, num_sms)
     q_input = (q_packed, q_scale)
     triton_out = fp8_fp4_paged_mqa_logits(

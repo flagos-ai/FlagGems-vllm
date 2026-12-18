@@ -1156,9 +1156,6 @@ def _bmm_chunk_fwd_kernel(
         )
         a = tl.load(a_ptrs, mask=a_mask, other=0.0).to(dot_dtype)
         b = tl.load(b_ptrs, mask=b_mask, other=0.0).to(dot_dtype)
-        # GCU masked loads can leave masked-off lanes as uninitialized memory.
-        a = tl.where(a_mask, a, 0.0)
-        b = tl.where(b_mask, b, 0.0)
         acc += tl.dot(a, b)
         a_ptrs += BLOCK_SIZE_K * stride_ak
         b_ptrs += BLOCK_SIZE_K * stride_bk

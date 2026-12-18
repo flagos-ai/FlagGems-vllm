@@ -43,8 +43,11 @@ class HCCollapseBenchmark(base.Benchmark):
 
 @pytest.mark.hc_collapse
 @pytest.mark.skipif(
-    flaggems_vllm.device not in ("cuda", "npu")
-    or flaggems_vllm.vendor_name not in ("nvidia", "ascend", "metax"),
+    (
+        flaggems_vllm.device not in ("cuda", "npu")
+        or flaggems_vllm.vendor_name not in ("nvidia", "ascend", "metax")
+    )
+    and flaggems_vllm.vendor_name != "enflame",
     reason="Requires NVIDIA, Ascend or MetaX",
 )
 def test_hc_collapse():

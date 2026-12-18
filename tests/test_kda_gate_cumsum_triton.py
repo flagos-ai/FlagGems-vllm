@@ -411,7 +411,7 @@ def run_case(op, case):
 
 
 @pytest.mark.kda_gate_cumsum_triton
-@pytest.mark.skipif(not ON_HYGON, reason="Hygon backend accuracy suite")
+@pytest.mark.skipif(not (ON_HYGON or ON_ENFLAME), reason="Hygon backend accuracy suite")
 @pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize("case", HYGON_CASES, ids=[c["id"] for c in HYGON_CASES])
 def test_kda_gate_cumsum_triton_hygon(monkeypatch, version, case):
@@ -529,7 +529,8 @@ UNSUPPORTED = [
 
 @pytest.mark.kda_gate_cumsum_triton
 @pytest.mark.skipif(
-    not ON_HYGON, reason="only the Hygon backend reads GET_FLAGGEMS_VERSION"
+    not (ON_HYGON or ON_ENFLAME),
+    reason="only the Hygon backend reads GET_FLAGGEMS_VERSION",
 )
 @pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize(

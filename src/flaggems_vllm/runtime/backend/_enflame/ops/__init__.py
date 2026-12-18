@@ -297,6 +297,9 @@ from flaggems_vllm.runtime.backend._enflame.ops.grouped_topk import (  # noqa: E
 from flaggems_vllm.runtime.backend._enflame.ops.gumbel_sample import (  # noqa: E402
     gumbel_sample,
 )
+from flaggems_vllm.runtime.backend._enflame.ops.hc_collapse import (  # noqa: E402
+    hc_collapse,
+)
 from flaggems_vllm.runtime.backend._enflame.ops.hc_combine_norm import (  # noqa: E402
     hc_combine_norm,
 )
@@ -374,6 +377,9 @@ from flaggems_vllm.runtime.backend._enflame.ops.qwen4 import (  # noqa: E402
 from flaggems_vllm.runtime.backend._enflame.ops.minimax_m3_sparse_attn import (  # noqa: E402
     minimax_m3_sparse_attn,
     minimax_m3_sparse_attn_decode,
+)
+from flaggems_vllm.runtime.backend._enflame.ops.minimax_qknorm_rope_cache import (  # noqa: E402
+    minimax_qknorm_rope_cache,
 )
 from flaggems_vllm.runtime.backend._enflame.ops.moe_align_block_size import (  # noqa: E402
     moe_align_block_size,
@@ -514,11 +520,17 @@ from flaggems_vllm.runtime.backend._enflame.ops.try_low_latency_gemm import (  #
 from flaggems_vllm.runtime.backend._enflame.ops.unpack_seq import (  # noqa: E402
     unpack_seq_triton,
 )
+from flaggems_vllm.runtime.backend._enflame.ops.v2_apply_grammar_bitmask import (  # noqa: E402
+    v2_apply_grammar_bitmask,
+)
 from flaggems_vllm.runtime.backend._enflame.ops.v2_apply_penalties import (  # noqa: E402
     v2_apply_penalties,
 )
 from flaggems_vllm.runtime.backend._enflame.ops.v2_apply_temperature import (  # noqa: E402
     v2_apply_temperature,
+)
+from flaggems_vllm.runtime.backend._enflame.ops.v2_penalty_bincount import (  # noqa: E402
+    v2_penalty_bincount,
 )
 from flaggems_vllm.runtime.backend._enflame.ops.weightnorm import (  # noqa: E402
     weight_norm_interface,
@@ -584,6 +596,9 @@ from flaggems_vllm.runtime.backend._enflame.ops.lightning_indexer import (  # no
 )
 from flaggems_vllm.runtime.backend._enflame.ops.logprob import (  # noqa: E402
     compute_topk_scores,
+)
+from flaggems_vllm.runtime.backend._enflame.ops.lora_shrink import (  # noqa: E402
+    lora_shrink,
 )
 from flaggems_vllm.runtime.backend._enflame.ops.marlin_gemm import (  # noqa: E402
     marlin_gemm,
@@ -785,6 +800,7 @@ __all__ = [
     "grouped_topk",
     "gumbel_sample",
     "hadamard128",
+    "hc_collapse",
     "hc_combine_norm",
     "hc_down_silu",
     "hc_expand",
@@ -810,6 +826,7 @@ __all__ = [
     "kpool_state_compress",
     "kv_rmsnorm_rope_cache",
     "lightning_indexer",
+    "lora_shrink",
     "mamba_mixer2",
     "mamba_mixer2_forward",
     "marlin_gemm",
@@ -826,6 +843,7 @@ __all__ = [
     "mhc_shifted_post_pre",
     "minimax_m3_sparse_attn",
     "minimax_m3_sparse_attn_decode",
+    "minimax_qknorm_rope_cache",
     "MixLayout",
     "moe_align_block_size",
     "moe_align_block_size_no_tle",
@@ -924,8 +942,10 @@ __all__ = [
     "triton_unified_attention",
     "try_low_latency_gemm",
     "unpack_seq_triton",
+    "v2_apply_grammar_bitmask",
     "v2_apply_penalties",
     "v2_apply_temperature",
+    "v2_penalty_bincount",
     "vision_flash_attn_varlen",
     "vit_flash_attn_wrapper",
     "w8a8_block_fp8_matmul",

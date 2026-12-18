@@ -67,16 +67,22 @@ def gather_conv_state(
     ``local_indices[i]`` is ``i`` or ``PAD_SLOT_ID``.
     """
     logger.debug("GEMS_ENFLAME GATHER_CONV_STATE")
-    flat_indices = cache_indices.reshape(-1)
+    flat_indices = cache_indices.reshape(-1).contiguous()
     n = flat_indices.shape[0]
-    slot_numel = conv_state[0].numel()
     staged = torch.empty(
         (n, *conv_state.shape[1:]), dtype=conv_state.dtype, device=conv_state.device
     )
     local_indices = torch.empty_like(flat_indices)
+    if n == 0:
+        return staged, local_indices.view_as(cache_indices)
+    if conv_state.shape[0] == 0:
+        raise ValueError(
+            "conv_state must have at least one slot when cache_indices is non-empty"
+        )
+    slot_numel = conv_state[0].numel()
 
     BLOCK = max(2048, triton.next_power_of_2(triton.cdiv(slot_numel, 4)))
-    _gather_conv_state_kernel[(n, triton.cdiv(slot_numel, BLOCK))](
+    _gather_conv_state_kernel[(n, max(1, triton.cdiv(slot_numel, BLOCK)))](
         conv_state,
         flat_indices,
         staged,
