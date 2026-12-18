@@ -1970,8 +1970,8 @@ def _staged_fixed_tuner_objects():
         from flaggems_vllm.ops.FLA.chunk_delta_h import (
             chunk_gated_delta_rule_fwd_kernel_h_blockdim64 as _dh,
         )
+        from flaggems_vllm.ops.FLA.chunk_gla import chunk_gla_fwd_kernel_o as _gla
         from flaggems_vllm.ops.FLA.chunk_gla import (
-            chunk_gla_fwd_kernel_o as _gla,
             chunk_gla_fwd_kernel_o_tle as _gla_tle,
         )
         from flaggems_vllm.ops.FLA.solve_tril import (
@@ -1993,9 +1993,7 @@ def _pin_staged_fixed_configs(t, dtype, dk, dv):
     fp16 = dtype == torch.float16
     cfgs = {
         "merge": triton.Config({}, num_warps=8, num_stages=2 if fp16 else 5),
-        "delta_h": triton.Config(
-            {"BV": 64}, num_warps=2 if fp16 else 4, num_stages=3
-        ),
+        "delta_h": triton.Config({"BV": 64}, num_warps=2 if fp16 else 4, num_stages=3),
         "gla_tle": triton.Config(
             {"BK": 64, "BV": 128, "B_VCHUNK": 1}, num_warps=4, num_stages=4
         ),

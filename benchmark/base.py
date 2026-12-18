@@ -307,10 +307,7 @@ def do_bench_npu_per_call(fn, warmup=5, active=30):
                 raise KeyError("Duration(us)")
             has_type = "Type" in fields
             for row in reader:
-                if (
-                    has_type
-                    and (row.get("Type") or "").strip().lower() == "reducesum"
-                ):
+                if has_type and (row.get("Type") or "").strip().lower() == "reducesum":
                     # L2-clearing ReduceSum rows only appear with clear_l2_cache=True.
                     continue
                 try:
