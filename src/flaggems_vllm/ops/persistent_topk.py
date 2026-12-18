@@ -1992,6 +1992,7 @@ def _per_row_cta_process_histogram_step(
             threshold_found = found_round
             last_value = total_sum
 
+    tl.debug_barrier()
     threshold_bin_idx = tl.load(s_threshold_bin_idx_ptr)
     final_bin_size = tl.load(s_final_bin_size_ptr)
 
@@ -2802,6 +2803,9 @@ def _per_row_cta_topk_wrapper(
     TOPKP: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     USE_RADIX_FINAL: tl.constexpr,
+    HAS_TLE: tl.constexpr,
+    g_buf,
+    g_buf_stride,
 ):
     HIST_SIZE: tl.constexpr = 4096
     RADIX_BITS_FINAL: tl.constexpr = 8
@@ -2818,73 +2822,88 @@ def _per_row_cta_topk_wrapper(
     x_ptr += pid * stride_xm
     out_ptr += pid * TOPK
 
-    s_histogram = tle.gpu.alloc(
-        [HIST_SIZE],
-        dtype=tl.int32,
-        layout=None,
-        scope=tle.gpu.smem,
-        nv_mma_shared_layout=False,
-    )
-    s_out_indices = tle.gpu.alloc(
-        [TOPKP],
-        dtype=tl.int32,
-        layout=None,
-        scope=tle.gpu.smem,
-        nv_mma_shared_layout=False,
-    )
-    s_final_cnt = tle.gpu.alloc(
-        [1],
-        dtype=tl.int32,
-        layout=None,
-        scope=tle.gpu.smem,
-        nv_mma_shared_layout=False,
-    )
-    s_threshold_bin_idx = tle.gpu.alloc(
-        [1],
-        dtype=tl.int32,
-        layout=None,
-        scope=tle.gpu.smem,
-        nv_mma_shared_layout=False,
-    )
-    s_final_bin_size = tle.gpu.alloc(
-        [1],
-        dtype=tl.int32,
-        layout=None,
-        scope=tle.gpu.smem,
-        nv_mma_shared_layout=False,
-    )
-    s_found_topk_values = tle.gpu.alloc(
-        [1],
-        dtype=tl.int32,
-        layout=None,
-        scope=tle.gpu.smem,
-        nv_mma_shared_layout=False,
-    )
-    s_step_thresholds = tle.gpu.alloc(
-        [1],
-        dtype=tl.int32,
-        layout=None,
-        scope=tle.gpu.smem,
-        nv_mma_shared_layout=False,
-    )
-    hist_base_ptr = tle.gpu.local_ptr(s_histogram, (0,))
-    s_final_cnt_ptr = tle.gpu.local_ptr(s_final_cnt, (0,))
-    s_threshold_bin_idx_ptr = tle.gpu.local_ptr(s_threshold_bin_idx, (0,))
-    s_final_bin_size_ptr = tle.gpu.local_ptr(s_final_bin_size, (0,))
-    s_found_topk_values_ptr = tle.gpu.local_ptr(s_found_topk_values, (0,))
-    s_step_thresholds_ptr = tle.gpu.local_ptr(s_step_thresholds, (0,))
-    s_out_indices_ptr = tle.gpu.local_ptr(s_out_indices, (0,))
-    if USE_RADIX_FINAL:
-        s_radix_counts = tle.gpu.alloc(
-            [RADIX_SIZE_FINAL],
+    if HAS_TLE:
+        s_histogram = tle.gpu.alloc(
+            [HIST_SIZE],
             dtype=tl.int32,
             layout=None,
             scope=tle.gpu.smem,
             nv_mma_shared_layout=False,
         )
-        s_radix_count_ptr = tle.gpu.local_ptr(s_radix_counts, (0,))
+        s_out_indices = tle.gpu.alloc(
+            [TOPKP],
+            dtype=tl.int32,
+            layout=None,
+            scope=tle.gpu.smem,
+            nv_mma_shared_layout=False,
+        )
+        s_final_cnt = tle.gpu.alloc(
+            [1],
+            dtype=tl.int32,
+            layout=None,
+            scope=tle.gpu.smem,
+            nv_mma_shared_layout=False,
+        )
+        s_threshold_bin_idx = tle.gpu.alloc(
+            [1],
+            dtype=tl.int32,
+            layout=None,
+            scope=tle.gpu.smem,
+            nv_mma_shared_layout=False,
+        )
+        s_final_bin_size = tle.gpu.alloc(
+            [1],
+            dtype=tl.int32,
+            layout=None,
+            scope=tle.gpu.smem,
+            nv_mma_shared_layout=False,
+        )
+        s_found_topk_values = tle.gpu.alloc(
+            [1],
+            dtype=tl.int32,
+            layout=None,
+            scope=tle.gpu.smem,
+            nv_mma_shared_layout=False,
+        )
+        s_step_thresholds = tle.gpu.alloc(
+            [1],
+            dtype=tl.int32,
+            layout=None,
+            scope=tle.gpu.smem,
+            nv_mma_shared_layout=False,
+        )
+        hist_base_ptr = tle.gpu.local_ptr(s_histogram, (0,))
+        s_final_cnt_ptr = tle.gpu.local_ptr(s_final_cnt, (0,))
+        s_threshold_bin_idx_ptr = tle.gpu.local_ptr(s_threshold_bin_idx, (0,))
+        s_final_bin_size_ptr = tle.gpu.local_ptr(s_final_bin_size, (0,))
+        s_found_topk_values_ptr = tle.gpu.local_ptr(s_found_topk_values, (0,))
+        s_step_thresholds_ptr = tle.gpu.local_ptr(s_step_thresholds, (0,))
+        s_out_indices_ptr = tle.gpu.local_ptr(s_out_indices, (0,))
+        if USE_RADIX_FINAL:
+            s_radix_counts = tle.gpu.alloc(
+                [RADIX_SIZE_FINAL],
+                dtype=tl.int32,
+                layout=None,
+                scope=tle.gpu.smem,
+                nv_mma_shared_layout=False,
+            )
+            s_radix_count_ptr = tle.gpu.local_ptr(s_radix_counts, (0,))
+        else:
+            s_radix_count_ptr = None
     else:
-        s_radix_count_ptr = None
+        g_buf += pid * g_buf_stride
+        hist_base_ptr = g_buf
+        if USE_RADIX_FINAL:
+            s_radix_count_ptr = hist_base_ptr + HIST_SIZE
+            s_out_indices_ptr = s_radix_count_ptr + RADIX_SIZE_FINAL
+        else:
+            s_radix_count_ptr = None
+            s_out_indices_ptr = hist_base_ptr + HIST_SIZE
+        s_final_cnt_ptr = s_out_indices_ptr + TOPKP
+        s_threshold_bin_idx_ptr = s_final_cnt_ptr + 1
+        s_final_bin_size_ptr = s_threshold_bin_idx_ptr + 1
+        s_found_topk_values_ptr = s_final_bin_size_ptr + 1
+        s_step_thresholds_ptr = s_found_topk_values_ptr + 1
 
     _per_row_cta_topk_selector(
         x_ptr,
@@ -2904,7 +2923,7 @@ def _per_row_cta_topk_wrapper(
         TOPK=TOPK,
         BLOCK_SIZE=BLOCK_SIZE,
         USE_RADIX_FINAL=USE_RADIX_FINAL,
-        HAS_TLE=True,
+        HAS_TLE=HAS_TLE,
     )
 
 
@@ -3432,6 +3451,9 @@ def _histogram_4096_topk_wrapper(
             TOPKP=TOPK,
             BLOCK_SIZE=BLOCK_SIZE,
             USE_RADIX_FINAL=True,
+            HAS_TLE=True,
+            g_buf=None,
+            g_buf_stride=0,
         )
 
 
@@ -3475,6 +3497,11 @@ def launch_per_row_cta_topk(
 ):
     num_rows = logits.size(0)
     stride = logits.stride(0)
+    if HAS_TLE:
+        g_buf = None
+    else:
+        # HIST_SIZE + TOPKP + RADIX_SIZE_FINAL + 5 < 8192
+        g_buf = torch.empty([num_rows, 8192], dtype=torch.int32, device=logits.device)
     _per_row_cta_topk_wrapper[(num_rows,)](
         logits,
         output,
@@ -3487,6 +3514,9 @@ def launch_per_row_cta_topk(
         TOPKP=max(k, 2048),
         BLOCK_SIZE=BLOCK_SIZE,
         USE_RADIX_FINAL=True,
+        HAS_TLE=HAS_TLE,
+        g_buf=g_buf,
+        g_buf_stride=8192,
         num_warps=NUM_WARPS,
     )
 
@@ -3668,6 +3698,17 @@ def persistent_topk(
 
     device = logits.device
     device_props = torch.cuda.get_device_properties(device.index)
+    if not HAS_TLE:
+        launch_per_row_cta_topk(
+            logits,
+            seq_lens,
+            output,
+            k,
+            BLOCK_SIZE=512,
+            NUM_WARPS=512 // device_props.warp_size,
+        )
+        return
+
     max_smem_per_block = device_props.shared_memory_per_block_optin
     sampled_min_len = (
         K_MIN_SAMPLED_LENGTH_K512 if k == 512 else K_MIN_SAMPLED_LENGTH_OTHER
