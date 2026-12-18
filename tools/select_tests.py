@@ -266,6 +266,12 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_ascend/_marlin_int8_cube.py": [
         "tests/test_fused_marlin_moe.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.cpp": [
+        "tests/test_fused_marlin_moe.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.py": [
+        "tests/test_fused_marlin_moe.py",
+    ],
     "benchmark/ascend_marlin_moe.py": [
         "tests/test_fused_marlin_moe.py",
     ],
@@ -591,6 +597,12 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     ],
     "src/flaggems_vllm/runtime/backend/_ascend/_marlin_int8_cube.py": [
         MARLIN_BENCHMARKS["w4a16_int4"],
+        MARLIN_BENCHMARKS["w8a16_int8"],
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.cpp": [
+        MARLIN_BENCHMARKS["w8a16_int8"],
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.py": [
         MARLIN_BENCHMARKS["w8a16_int8"],
     ],
     MARLIN_BACKEND_SOURCES["ascend"]: [
