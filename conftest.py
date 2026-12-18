@@ -6,6 +6,7 @@
 import ast
 import atexit
 import importlib
+import importlib.util
 import os
 import sys
 import traceback
@@ -67,7 +68,20 @@ def pytest_ignore_collect(collection_path, config):
     return None
 
 
+def _bootstrap_ascend_custom_ops():
+    # Child conftests import FlagGems, which can register CANN's built-in
+    # Compressor tiling before vLLM-Ascend's custom OPP is visible.
+    if importlib.util.find_spec("torch_npu") is None:
+        return
+    try:
+        from vllm_ascend.utils import bootstrap_custom_op_env
+    except ImportError:
+        return  # vLLM-Ascend is optional, and older versions lack this helper.
+    bootstrap_custom_op_env()
+
+
 def pytest_addoption(parser, pluginmanager):
+    _bootstrap_ascend_custom_ops()
     parser.addoption(
         "--repro-ascend-report",
         default=None,
