@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from flaggems_vllm.runtime.backend._mthreads.FLA.chunk_kda_intra_token_parallel import (
+    chunk_kda_fwd_intra_token_parallel,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
 )
@@ -177,6 +180,7 @@ __all__ = [
     "apply_rotary_pos_emb",
     "build_flashinfer_mixed_sparse_indices",
     "chunk_gated_delta_rule_w8a16_fp8",
+    "chunk_kda_fwd_intra_token_parallel",
     "compute_topk_scores",
     "cooperative_topk",
     "deep_gemm_fp8_o_proj",
