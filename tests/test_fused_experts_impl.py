@@ -65,6 +65,10 @@ _OFFICIAL_PRECISION = {
 }
 _SUPPORTS_FP8, _SUPPORTS_INT8 = _OFFICIAL_PRECISION.get(vendor_name, (False, False))
 
+# Vendors whose vLLM integration exposes a production INT8 W8A8 FusedMoE layer.
+# Keep in sync with benchmark/test_fused_moe_int8.py::_PRODUCTION_BASELINE_VENDORS.
+_INT8_PRODUCTION_BASELINE_VENDORS = {"nvidia", "hygon", "metax", "thead"}
+
 
 def _is_hopper_class():
     if device != "cuda" or not torch.cuda.is_available():
@@ -198,6 +202,56 @@ if RUN_LARGE_MOE_TESTS:
         (128, 512, 4096, 1024, 10),
         (256, 512, 4096, 1024, 10),
     ]
+
+
+# INT8 W8A8 shapes from benchmark/test_fused_moe_int8.py.  These carry the
+# production-like weight sizes, so they are opt-in with RUN_LARGE_MOE_TESTS.
+INT8_BENCHMARK_CONFIGS = [
+    # Mixtral-like
+    (1, 8, 4096, 14336, 2),
+    (4, 8, 4096, 14336, 2),
+    (16, 8, 4096, 14336, 2),
+    (64, 8, 4096, 14336, 2),
+    (128, 8, 4096, 14336, 2),
+    (256, 8, 4096, 14336, 2),
+    (512, 8, 4096, 14336, 2),
+    # DeepSeek-V3-like (TP=8 shard)
+    (1, 256, 7168, 2048, 8),
+    (4, 256, 7168, 2048, 8),
+    (16, 256, 7168, 2048, 8),
+    (64, 256, 7168, 2048, 8),
+    (128, 256, 7168, 2048, 8),
+    (256, 256, 7168, 2048, 8),
+    # Qwen3.6-35B-A3B, real prefill chunks from p1024/p4096/p32768.
+    (1036, 256, 2048, 128, 8),
+    (4435, 256, 2048, 128, 8),
+    (4108, 256, 2048, 128, 8),
+    (13422, 256, 2048, 128, 8),
+    (16384, 256, 2048, 128, 8),
+    (1036, 256, 2048, 512, 8),
+    (4435, 256, 2048, 512, 8),
+    (4108, 256, 2048, 512, 8),
+    (13422, 256, 2048, 512, 8),
+    (16384, 256, 2048, 512, 8),
+    # 285B profiling shapes
+    (8192, 256, 4096, 4096, 8),
+    (1, 256, 4096, 4096, 8),
+]
+
+INT8_EXTRA_CONFIGS = [
+    (64, 128, 6144, 384, 4),
+    (1024, 128, 6144, 384, 4),
+    (8192, 128, 6144, 384, 4),
+]
+
+if RUN_LARGE_MOE_TESTS:
+    FUSED_MOE_INT8_CONFIGS = list(
+        dict.fromkeys(
+            FUSED_MOE_QUANT_CONFIGS + INT8_EXTRA_CONFIGS + INT8_BENCHMARK_CONFIGS
+        )
+    )
+else:
+    FUSED_MOE_INT8_CONFIGS = list(FUSED_MOE_QUANT_CONFIGS)
 
 
 def make_topk_routing(gating, topk, dtype):
@@ -652,6 +706,112 @@ def torch_fused_moe_quantized_reference(
     return output
 
 
+def _make_int8_benchmark_inputs(config):
+    """Build production-contract INT8 W8A8 inputs for a benchmark shape.
+
+    Uses direct INT8 random weights with realistic per-channel scales and the
+    production int32 expert-id / float32 router-weight contract.  Unlike the
+    historical fp32 weight construction this never materializes fp32 weights,
+    so the largest benchmark shapes fit in device memory.
+    """
+    num_tokens, num_experts, hidden_size, intermediate_size, topk = config
+    device = flaggems_vllm.device
+    dtype = torch.bfloat16
+    torch.manual_seed(0)
+
+    hidden_states = torch.randn(num_tokens, hidden_size, device=device, dtype=dtype)
+    w1_int8 = torch.randint(
+        -127,
+        128,
+        (num_experts, intermediate_size * 2, hidden_size),
+        device=device,
+        dtype=torch.int8,
+    )
+    w2_int8 = torch.randint(
+        -127,
+        128,
+        (num_experts, hidden_size, intermediate_size),
+        device=device,
+        dtype=torch.int8,
+    )
+    w1_scale = (
+        torch.rand(num_experts, intermediate_size * 2, device=device) * 0.5 + 0.5
+    ) / (127.0 * hidden_size**0.5)
+    w2_scale = (torch.rand(num_experts, hidden_size, device=device) * 0.5 + 0.5) / (
+        127.0 * intermediate_size**0.5
+    )
+    gating = torch.randn(num_tokens, num_experts, device=device, dtype=torch.float32)
+    topk_weights, topk_ids = make_topk_routing(gating, topk, dtype)
+    return (
+        hidden_states,
+        w1_int8,
+        w2_int8,
+        topk_weights,
+        topk_ids,
+        w1_scale,
+        w2_scale,
+    )
+
+
+def torch_fused_moe_int8_reference(
+    hidden_states,
+    w1_int8,
+    w2_int8,
+    topk_weights,
+    topk_ids,
+    w1_scale,
+    w2_scale,
+):
+    """Low-memory pure-PyTorch reference for per-channel W8A8 INT8 MoE.
+
+    Mirrors the production quantization contract: per-token dynamic INT8
+    quantization for both activations, per-output-channel INT8 weights, and
+    fp32 accumulation of the routed expert outputs.  It dequantizes one
+    expert at a time so the benchmark-sized shapes fit in GPU memory.
+    """
+    device = hidden_states.device
+    dtype = hidden_states.dtype
+    num_tokens, hidden_size = hidden_states.shape
+    topk = topk_ids.shape[1]
+    intermediate_size = w1_int8.shape[1] // 2
+    eps = 1e-10
+
+    x = hidden_states.to(torch.float32)
+    x_amax = x.abs().amax(dim=-1, keepdim=True).clamp(min=eps)
+    x_scale = x_amax / 127.0
+    h_q = (x / x_scale).round().clamp(-128, 127) * x_scale
+
+    flat_ids = topk_ids.reshape(-1).to(torch.int64)
+    flat_weights = topk_weights.reshape(-1).to(torch.float32)
+    token_ids = torch.arange(num_tokens, device=device).repeat_interleave(topk)
+    out = torch.zeros(num_tokens, hidden_size, device=device, dtype=torch.float32)
+
+    for expert in range(w1_int8.shape[0]):
+        selected = flat_ids == expert
+        if not selected.any():
+            continue
+        rows = token_ids[selected]
+        w1 = (
+            (w1_int8[expert].to(torch.float32) * w1_scale[expert][:, None])
+            .to(dtype)
+            .to(torch.float32)
+        )
+        z = h_q[rows] @ w1.T
+        gate, up = z[:, :intermediate_size], z[:, intermediate_size:]
+        act = (gate * torch.sigmoid(gate)) * up
+        act_amax = act.abs().amax(dim=-1, keepdim=True).clamp(min=eps)
+        act_scale = act_amax / 127.0
+        act_q = (act / act_scale).round().clamp(-128, 127) * act_scale
+        w2 = (
+            (w2_int8[expert].to(torch.float32) * w2_scale[expert][:, None])
+            .to(dtype)
+            .to(torch.float32)
+        )
+        expert_out = act_q @ w2.T
+        out.index_add_(0, rows, expert_out * flat_weights[selected][:, None])
+    return out.to(dtype)
+
+
 def torch_w8a8_block_matmul(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -880,25 +1040,52 @@ def test_fused_moe_fp8_blockwise(config, block_shape):
 
 
 @pytest.mark.fused_experts_impl
-@pytest.mark.parametrize(
-    "config",
-    FUSED_MOE_QUANT_CONFIGS
-    + (
-        [
-            (64, 128, 6144, 384, 4),
-            (1024, 128, 6144, 384, 4),
-            (8192, 128, 6144, 384, 4),
-        ]
-        if RUN_LARGE_MOE_TESTS
-        else []
-    ),
-)
+@pytest.mark.parametrize("config", FUSED_MOE_INT8_CONFIGS)
 @pytest.mark.skipif(
     not _SUPPORTS_INT8,
     reason="no native INT8 support on this vendor (see _OFFICIAL_PRECISION)",
 )
 def test_fused_moe_int8(config):
     """Test FlagGems fused_moe with INT8 W8A8 per-channel quantization."""
+    if config in INT8_BENCHMARK_CONFIGS:
+        # Benchmark shapes carry production-sized weight slabs; use direct INT8
+        # inputs and the per-expert reference to stay memory bounded.
+        (
+            hidden_states,
+            w1_int8,
+            w2_int8,
+            topk_weights,
+            topk_ids,
+            w1_scale,
+            w2_scale,
+        ) = _make_int8_benchmark_inputs(config)
+
+        result = fused_experts_impl(
+            hidden_states,
+            w1_int8,
+            w2_int8,
+            topk_weights,
+            topk_ids,
+            use_int8_w8a8=True,
+            per_channel_quant=True,
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+        )
+
+        ref = torch_fused_moe_int8_reference(
+            hidden_states,
+            w1_int8,
+            w2_int8,
+            topk_weights,
+            topk_ids,
+            w1_scale,
+            w2_scale,
+        )
+
+        torch_device_fn.synchronize()
+        assert_moe_close(result, ref, "int8")
+        return
+
     num_tokens, num_experts, hidden_size, intermediate_size, topk = config
     device = flaggems_vllm.device
     dtype = torch.bfloat16
@@ -970,6 +1157,58 @@ def test_fused_moe_int8(config):
 
     torch_device_fn.synchronize()
 
+    assert_moe_close(result, ref, "int8")
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.parametrize("config", INT8_BENCHMARK_CONFIGS)
+@pytest.mark.skipif(
+    not _SUPPORTS_INT8
+    or vendor_name not in _INT8_PRODUCTION_BASELINE_VENDORS
+    or not RUN_LARGE_MOE_TESTS,
+    reason="needs large INT8 tests and a production vLLM INT8 baseline",
+)
+def test_fused_moe_int8_vs_vllm(config):
+    """Cross-check INT8 W8A8 against the production vLLM FusedMoE baseline."""
+    from benchmark.test_fused_moe_int8 import production_moe_op
+
+    baseline = production_moe_op(vendor_name)
+    if baseline is None:
+        pytest.skip("no production INT8 W8A8 FusedMoE baseline on this vendor")
+
+    (
+        hidden_states,
+        w1_int8,
+        w2_int8,
+        topk_weights,
+        topk_ids,
+        w1_scale,
+        w2_scale,
+    ) = _make_int8_benchmark_inputs(config)
+
+    result = fused_experts_impl(
+        hidden_states,
+        w1_int8,
+        w2_int8,
+        topk_weights,
+        topk_ids,
+        use_int8_w8a8=True,
+        per_channel_quant=True,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+    )
+
+    ref = baseline(
+        hidden_states,
+        w1_int8,
+        w2_int8,
+        topk_weights,
+        topk_ids,
+        w1_scale,
+        w2_scale,
+    )
+
+    torch_device_fn.synchronize()
     assert_moe_close(result, ref, "int8")
 
 
