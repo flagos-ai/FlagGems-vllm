@@ -150,31 +150,37 @@ def _reference(
     q_lens: list[int],
     page_size: int,
 ) -> torch.Tensor:
-    total_q, num_heads, head_size = q.shape
-    num_kv_heads = kv_cache.shape[1]
+    # Build the reference on CPU in FP32 so it is independent of the MUSA
+    # implementation under test.
+    q_cpu = q.detach().to(device="cpu", dtype=torch.float32)
+    kv_cache_cpu = kv_cache.detach().to(device="cpu", dtype=torch.float32)
+    block_table_cpu = block_table.detach().to(device="cpu")
+    seq_lens_cpu = seq_lens.detach().to(device="cpu")
+    total_q, num_heads, head_size = q_cpu.shape
+    num_kv_heads = kv_cache_cpu.shape[1]
     head_ratio = num_heads // num_kv_heads
     outputs: list[torch.Tensor] = []
     offset = 0
     for row, q_len in enumerate(q_lens):
-        seq_len = int(seq_lens[row].item())
+        seq_len = int(seq_lens_cpu[row].item())
         if seq_len == 0:
             outputs.append(
                 torch.zeros(
-                    q_len, num_heads, head_size, dtype=torch.float32, device=DEVICE
+                    q_len, num_heads, head_size, dtype=torch.float32
                 )
             )
             offset += q_len
             continue
-        pages = kv_cache[block_table[row].long()]
+        pages = kv_cache_cpu[block_table_cpu[row].long()]
         kv = pages.permute(0, 2, 1, 3).reshape(-1, num_kv_heads, 2 * head_size)[
             :seq_len
         ]
-        key = kv[..., :head_size].float().transpose(0, 1)
-        value = kv[..., head_size:].float().transpose(0, 1)
+        key = kv[..., :head_size].transpose(0, 1)
+        value = kv[..., head_size:].transpose(0, 1)
         if head_ratio > 1:
             key = key.repeat_interleave(head_ratio, dim=0)
             value = value.repeat_interleave(head_ratio, dim=0)
-        query = q[offset : offset + q_len].float().transpose(0, 1).unsqueeze(0)
+        query = q_cpu[offset : offset + q_len].transpose(0, 1).unsqueeze(0)
         result = F.scaled_dot_product_attention(
             query, key.unsqueeze(0), value.unsqueeze(0), is_causal=False
         )
@@ -188,7 +194,12 @@ def _assert_close(actual: torch.Tensor, expected: torch.Tensor, dtype: torch.dty
         atol, rtol = 2e-4, 2e-4
     else:
         atol, rtol = 2e-3, 2e-3
-    torch.testing.assert_close(actual.float(), expected.float(), atol=atol, rtol=rtol)
+    torch.testing.assert_close(
+        actual.detach().to(device="cpu", dtype=torch.float32),
+        expected.detach().to(device="cpu", dtype=torch.float32),
+        atol=atol,
+        rtol=rtol,
+    )
 
 
 @pytest.mark.paged_cross_attention
@@ -215,6 +226,8 @@ def test_paged_cross_attention_matches_reference(dtype, layout, q_lens):
         case["q_lens"],
         64,
     )
+    assert expected.device.type == "cpu"
+    assert expected.dtype == torch.float32
     actual = flaggems_vllm.paged_cross_attention(
         case["q"],
         case["kv_cache"],
