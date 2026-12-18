@@ -374,6 +374,7 @@ from flaggems_vllm.ops.mhc_with_norm import (
     mhc_rms_norm,
 )
 from flaggems_vllm.ops.pad_indexer_heads import pad_indexer_heads
+from flaggems_vllm.ops.paged_cross_attention import paged_cross_attention
 from flaggems_vllm.ops.paged_mqa import paged_mqa_logits
 from flaggems_vllm.ops.topk_sigmoid import topk_sigmoid
 from flaggems_vllm.ops.vit_attention import (
@@ -567,6 +568,7 @@ __all__ = [
     "pad_attention_heads",
     "pad_indexer_heads",
     "pad_trailing_draft_slots",
+    "paged_cross_attention",
     "paged_kv_block_gather",
     "paged_mqa_logits",
     "parallel_nsa",
