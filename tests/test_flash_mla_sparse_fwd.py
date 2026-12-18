@@ -143,6 +143,10 @@ class FlashmlaSparseTestKit:
 
         orig_lse = torch.logsumexp(P, dim=-1)
         max_logits = P.max(dim=-1).values
+        # Some torch backends (e.g. KunlunXin P800) reduce an all -inf row to the
+        # most negative finite float instead of -inf, while FlashMLA and the
+        # generic kernel report -inf for a query that attends to no valid key.
+        max_logits = torch.where(orig_lse == float("-inf"), float("-inf"), max_logits)
 
         lse_for_o = FlashmlaSparseTestKit._merge_two_lse(orig_lse, attn_sink, s_q, h_q)
         if not torch.is_inference_mode_enabled():
