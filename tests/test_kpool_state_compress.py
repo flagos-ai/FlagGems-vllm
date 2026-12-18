@@ -22,7 +22,9 @@ if flaggems_vllm.vendor_name != "enflame":
 
 HEAD_DIM = 128
 DEVICE = "gcu" if flaggems_vllm.vendor_name == "enflame" else "npu"
-_SYNC_MOD = torch.gcu if flaggems_vllm.vendor_name == "enflame" else torch.npu
+_SYNC_MOD = getattr(torch, "npu", None)
+if flaggems_vllm.vendor_name == "enflame":
+    _SYNC_MOD = torch.gcu
 
 # Production: lens = recorded per-step token mixes ([8192] full block,
 # [8184] spec boundary, [4096,4090] two-request block, [56] chunk tail) over

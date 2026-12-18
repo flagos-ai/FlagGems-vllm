@@ -23,7 +23,9 @@ if flaggems_vllm.vendor_name != "enflame":
     torch_npu = pytest.importorskip("torch_npu")
 
 DEVICE = "gcu" if flaggems_vllm.vendor_name == "enflame" else "npu"
-_SYNC_MOD = torch.gcu if flaggems_vllm.vendor_name == "enflame" else torch.npu
+_SYNC_MOD = getattr(torch, "npu", None)
+if flaggems_vllm.vendor_name == "enflame":
+    _SYNC_MOD = torch.gcu
 
 # Production context: GLM-5.3-Flash-W8A8 serving profile (random 16k-in /
 # 1k-out @ 4-way concurrency, TP16 + EP16, MTP spec=3).  Shape source:

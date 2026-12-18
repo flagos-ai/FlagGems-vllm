@@ -39,7 +39,7 @@ ON_ENFLAME = flaggems_vllm.vendor_name == "enflame"
 if ON_ASCEND:
     torch_npu = pytest.importorskip("torch_npu")
 _DEVICE = "gcu" if ON_ENFLAME else "npu"
-_SYNC_MOD = torch.gcu if ON_ENFLAME else torch.npu
+_SYNC_MOD = torch.gcu if ON_ENFLAME else getattr(torch, "npu", None)
 
 pytestmark = pytest.mark.skipif(
     not (ON_ASCEND or ON_HYGON or ON_ENFLAME),

@@ -39,7 +39,7 @@ if ON_ASCEND:
     torch_npu = pytest.importorskip("torch_npu")
 
 _DEVICE = "gcu" if ON_ENFLAME else "npu"
-_SYNC_MOD = torch.gcu if ON_ENFLAME else torch.npu
+_SYNC_MOD = torch.gcu if ON_ENFLAME else getattr(torch, "npu", None)
 
 CHUNK = 64
 # H=4 is the production per-rank head count ([1,T,4,128] with A_log[4] /
