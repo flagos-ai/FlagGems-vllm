@@ -2518,7 +2518,7 @@ ops:
 - id: minimax_m3_sparse_attn
   description: >-
     MiniMax M3 block-sparse GQA prefill over 128-token pages. Supports CUDA
-    packed KV via FlagAttention and Ascend BF16 separate strided K/V views.
+    packed KV and Ascend BF16 separate strided K/V views via FlagAttention.
   for:
   - vllm.models.minimax_m3.common.ops.sparse_attn
   labels:
@@ -2532,7 +2532,7 @@ ops:
 - id: minimax_m3_sparse_attn_decode
   description: >-
     MiniMax M3 block-sparse GQA decode over 128-token pages. Supports CUDA
-    packed KV via FlagAttention and Ascend BF16 separate strided K/V views.
+    packed KV and Ascend BF16 separate strided K/V views via FlagAttention.
   for:
   - vllm.models.minimax_m3.common.ops.sparse_attn
   labels:

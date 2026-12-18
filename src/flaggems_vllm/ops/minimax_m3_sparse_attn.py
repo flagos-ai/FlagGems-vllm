@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """MiniMax M3 block-sparse GQA attention over a paged KV cache.
 
-The CUDA path is a thin dispatch layer over FlagAttention's
+CUDA packed KV and Ascend separate BF16 K/V dispatch to FlagAttention's
 ``flag_attn.minimax_sparse_attention`` implementation, which owns the Triton
 kernels (TMA/TLE prefill, kv-outer CSR reuse, split-K decode plus LSE merge).
 Keeping a single implementation there avoids a second copy of the kernels
@@ -39,14 +39,20 @@ SPARSE_BLOCK_SIZE = 128
 _SUPPORTED_KV_DTYPES = (torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2)
 
 
-@functools.lru_cache(maxsize=1)
-def _backend():
+@functools.lru_cache(maxsize=2)
+def _backend(separate_kv=False):
     """Import the FlagAttention MSA entry points once, on first real call.
 
     Deferred so that importing this module (and therefore ``flaggems_vllm``)
     has no hard dependency on FlagAttention and triggers no CUDA access.
     """
     try:
+        import flag_attn.minimax_sparse_attention as msa
+
+        if separate_kv and not getattr(msa, "SUPPORTS_SEPARATE_KV", False):
+            raise NotImplementedError(
+                "Ascend requires FlagAttention with MiniMax M3 separate K/V support"
+            )
         from flag_attn.minimax_sparse_attention import minimax_m3_sparse_attn as prefill
         from flag_attn.minimax_sparse_attention import (
             minimax_m3_sparse_attn_decode as decode,
@@ -63,10 +69,21 @@ def is_available() -> bool:
     provoking ``NotImplementedError``.
     """
     try:
-        _backend()
+        from flaggems_vllm import vendor_name
+
+        _backend(separate_kv=vendor_name == "ascend")
     except NotImplementedError:
         return False
     return True
+
+
+def _check_ascend_cache(kv_cache, k_scale, v_scale):
+    if not isinstance(kv_cache, (tuple, list)) or len(kv_cache) != 2:
+        raise ValueError("Expected separate K and V views")
+    if k_scale is not None or v_scale is not None:
+        raise NotImplementedError(
+            "Ascend MiniMax sparse attention supports BF16 KV only"
+        )
 
 
 def _check_common(q, kv_cache, topk_idx, block_table, output, num_kv_heads, sm_scale):
@@ -167,7 +184,8 @@ def minimax_m3_sparse_attn(
     """Block-sparse GQA prefill attention over the selected blocks.
 
     Ascend accepts a BF16 pair of K/V views [pages, 128, KV heads, head dim],
-    writes into output and returns None. CUDA writes into output and returns it. ``block_size_q == 1``: every query
+    writes into output and returns None. CUDA writes into output and returns it.
+    ``block_size_q == 1``: every query
     token carries its own selected-block list. FlagAttention picks the kernel
     (q-outer TMA/TLE, or the kv-outer CSR path on long BF16 prompts).
 
@@ -190,15 +208,9 @@ def minimax_m3_sparse_attn(
             is not installed. There is no torch compute fallback.
     """
     if q.device.type == "npu":
-        from flaggems_vllm.runtime.backend._ascend.ops.minimax_m3_sparse_attn import (
-            separate_kv_attention,
-        )
-
-        if k_scale is not None or v_scale is not None:
-            raise NotImplementedError(
-                "Ascend MiniMax sparse attention supports BF16 KV only"
-            )
-        return separate_kv_attention(
+        _check_ascend_cache(kv_cache, k_scale, v_scale)
+        prefill, _ = _backend(separate_kv=True)
+        return prefill(
             q,
             kv_cache,
             topk_idx,
@@ -210,7 +222,6 @@ def minimax_m3_sparse_attn(
             num_kv_heads,
             sm_scale,
             output,
-            decode=False,
         )
     _check_common(q, kv_cache, topk_idx, block_table, output, num_kv_heads, sm_scale)
     _check_scales(q, k_scale, v_scale)
@@ -274,7 +285,8 @@ def minimax_m3_sparse_attn_decode(
     """Block-sparse GQA decode attention (split-K over the selected blocks).
 
     Ascend accepts a BF16 pair of K/V views [pages, 128, KV heads, head dim],
-    writes into output and returns None. CUDA writes into output and returns it. Decode parallelizes over the
+    writes into output and returns None. CUDA writes into output and returns it.
+    Decode parallelizes over the
     selected-block dimension instead of the query dimension, since one query
     token per request leaves the prefill kernels idle. FlagAttention chooses
     the chunk count and whether the LSE merge is needed.
@@ -297,27 +309,18 @@ def minimax_m3_sparse_attn_decode(
             is not installed. There is no torch compute fallback.
     """
     if q.device.type == "npu":
-        from flaggems_vllm.runtime.backend._ascend.ops.minimax_m3_sparse_attn import (
-            separate_kv_attention,
-        )
-
-        if k_scale is not None or v_scale is not None:
-            raise NotImplementedError(
-                "Ascend MiniMax sparse attention supports BF16 KV only"
-            )
-        return separate_kv_attention(
+        _check_ascend_cache(kv_cache, k_scale, v_scale)
+        _, decode = _backend(separate_kv=True)
+        return decode(
             q,
             kv_cache,
             topk_idx,
             block_table,
             seq_lens,
-            seq_lens,
-            seq_lens,
-            decode_query_len,
             num_kv_heads,
             sm_scale,
             output,
-            decode=True,
+            decode_query_len,
         )
     _check_common(q, kv_cache, topk_idx, block_table, output, num_kv_heads, sm_scale)
     _check_scales(q, k_scale, v_scale)
