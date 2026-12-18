@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import importlib
+import inspect
 import math
 
 import pytest
@@ -21,6 +22,7 @@ import triton
 
 import flaggems_vllm
 from flaggems_vllm import flash_attn_varlen_func_w8a8_fp8 as w8a8_varlen
+from flaggems_vllm.ops.attention import flash_attn_varlen_func as fa2_varlen
 from flaggems_vllm.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
@@ -253,7 +255,14 @@ def _fa2_varlen_reference(
     )
     fa_version = 2
     if vendor_name == "mthreads":
-        flash_attn_varlen_func = flaggems_vllm.flash_attn_varlen_func
+
+        def flash_attn_varlen_func(**kwargs):
+            # Use the default BF16 reference plan instead of benchmarking
+            # multiple tiles for every head size. Leave the FP8 path untouched.
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setenv("MTHREADS_FA_AUTOTUNE", "0")
+                return flaggems_vllm.flash_attn_varlen_func(**kwargs)
+
     else:
         from vllm.vllm_flash_attn.flash_attn_interface import (
             flash_attn_varlen_func,
@@ -436,6 +445,12 @@ def test_flash_attn_varlen_func_w8a8_fp8_mp31_half_pv(
         assert (config["BLOCK_M"], config["BLOCK_N"]) == tile
         assert config["BLOCK_D"] == triton.next_power_of_2(head_size)
         assert not config["SPLIT_D"]
+
+
+@pytest.mark.flash_attn_varlen_func_w8a8
+def test_flash_attn_varlen_func_w8a8_fp8_signature():
+    assert inspect.signature(w8a8_varlen) == inspect.signature(fa2_varlen)
+    assert flaggems_vllm.flash_attn_varlen_func_w8a8_fp8 is w8a8_varlen
 
 
 @pytest.mark.flash_attn_varlen_func_w8a8
