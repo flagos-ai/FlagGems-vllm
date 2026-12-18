@@ -122,19 +122,22 @@ def build_commands(targets: dict[str, list[str]]) -> list[list[str]]:
             [sys.executable, "-m", "pytest", "-q", "--quick", *targets["tests"]]
         )
     if targets["benchmarks"]:
+        # Pass benchmark target paths before custom conftest options so pytest
+        # discovers benchmark/conftest.py on initial arg parsing (older pytest
+        # stops collecting file_or_dir at the first unknown option value).
         commands.append(
             [
                 sys.executable,
                 "-m",
                 "pytest",
                 "-q",
+                *targets["benchmarks"],
                 "--level",
                 "core",
                 "--warmup",
                 "1",
                 "--iter",
                 "1",
-                *targets["benchmarks"],
             ]
         )
     return commands
