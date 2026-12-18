@@ -92,6 +92,10 @@ elif _IS_FP8_HYGON_WORKER:
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
 
 import pytest  # noqa: E402
+
+import flaggems_vllm  # noqa: E402
+from baseline import megamoe_fp8 as _fp8_baseline  # noqa: E402
+from baseline import megamoe_int8 as _int8_baseline  # noqa: E402
 from flaggems_vllm.testing.megamoe import StandaloneNvshmem  # noqa: E402
 from flaggems_vllm.testing.megamoe import (  # noqa: E402
     configure_descriptor_allocator,
@@ -99,10 +103,6 @@ from flaggems_vllm.testing.megamoe import (  # noqa: E402
     make_context,
     pool_tokens,
 )
-
-import flaggems_vllm  # noqa: E402
-from baseline import megamoe_fp8 as _fp8_baseline  # noqa: E402
-from baseline import megamoe_int8 as _int8_baseline  # noqa: E402
 
 from . import base  # noqa: E402
 from .conftest import Config  # noqa: E402
@@ -834,10 +834,6 @@ def _summarize_paired(reports, *, warmup: int, iterations: int):
 
 
 def _run_paired(args) -> None:
-    from flaggems_vllm.testing.megamoe_hygon_baseline import (
-        HcuNativeEpInt8Baseline,
-        NativeEpContract,
-    )
     from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
     from vllm.distributed.parallel_state import (
         destroy_distributed_environment,
@@ -849,6 +845,10 @@ def _run_paired(args) -> None:
     from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
 
     from flaggems_vllm.runtime.backend._hygon.mega.megamoe.api import megamoe_int8
+    from flaggems_vllm.testing.megamoe_hygon_baseline import (
+        HcuNativeEpInt8Baseline,
+        NativeEpContract,
+    )
 
     required = ("RANK", "LOCAL_RANK", "WORLD_SIZE")
     missing = [name for name in required if name not in os.environ]
