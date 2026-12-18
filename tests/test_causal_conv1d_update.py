@@ -23,24 +23,34 @@ its vendor-port torch compute calls (dtype cast / contiguous) and is
 exercised as-is.
 """
 
+from itertools import accumulate
+
 import pytest
 
 torch = pytest.importorskip("torch")
 pytest.importorskip("triton")
-pytest.importorskip("torch_npu")
 import torch.nn.functional as F  # noqa: E402
 
 import flaggems_vllm  # noqa: E402
 from baseline import native_api  # noqa: E402
 
+try:
+    from vllm.model_executor.layers.mamba.ops.causal_conv1d import (  # noqa: E402
+        causal_conv1d_update as _vllm_causal_conv1d_update,
+    )
+except ImportError:
+    _vllm_causal_conv1d_update = None
+
 from .conftest import QUICK_MODE  # noqa: E402
 
-pytestmark = pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend" or not torch.npu.is_available(),
-    reason="causal_conv1d_update requires an Ascend NPU",
+_IS_ASCEND = (
+    flaggems_vllm.vendor_name == "ascend"
+    and hasattr(torch, "npu")
+    and torch.npu.is_available()
 )
+_IS_HYGON = flaggems_vllm.vendor_name == "hygon" and torch.cuda.is_available()
 
-device = "npu"
+device = "npu" if _IS_ASCEND else flaggems_vllm.device
 PAD_SLOT_ID = -1
 
 if QUICK_MODE:
@@ -127,11 +137,16 @@ def _load_vllm_ascend_ref():
 
 VLLM_ASCEND_UPDATE = _load_vllm_ascend_ref()
 # Platform-isolated: AscendC/vllm-ascend on Ascend, vLLM's own op elsewhere.
-NATIVE_UPDATE, NATIVE_UPDATE_SOURCE = native_api.causal_conv1d_update()
+NATIVE_UPDATE, NATIVE_UPDATE_SOURCE = (
+    native_api.causal_conv1d_update() if _IS_ASCEND else (None, None)
+)
 REF_SOURCES = ["torch"] + (["native"] if NATIVE_UPDATE is not None else [])
 
 
 @pytest.mark.causal_conv1d_update
+@pytest.mark.skipif(
+    not _IS_ASCEND, reason="causal_conv1d_update Ascend test requires an Ascend NPU"
+)
 @pytest.mark.parametrize("ref_source", REF_SOURCES)
 @pytest.mark.parametrize("itype", ITYPES)
 @pytest.mark.parametrize("silu_activation", SILU)
@@ -254,3 +269,188 @@ def test_causal_conv1d_update_with_batch_gather(
         rtol=rtol,
         atol=atol,
     )
+
+
+# ---------------------------------------------------------------------------
+# Hygon DCU torch reference, workload matrix, and accuracy tests
+# ---------------------------------------------------------------------------
+
+# Case ID, requests, tokens/request (tuple for varlen), channels, width, dtype,
+# channels_last layout.
+UPDATE_CASES = (
+    ("U01", 3, 1, 2064, 4, torch.bfloat16, True),
+    ("U02", 64, 1, 4096, 4, torch.bfloat16, True),
+    ("U03", 64, 3, 4096, 4, torch.bfloat16, True),
+    ("U04", 1, 1, 1024, 3, torch.bfloat16, True),
+    ("U05", 16, 1, 2048, 3, torch.bfloat16, True),
+    ("U06", 128, 1, 10240, 4, torch.bfloat16, True),
+    ("U07", 32, 1, 3072, 4, torch.float16, False),
+    ("U08", 1, 1, 63, 2, torch.float32, False),
+    ("U09", 5, 7, 257, 4, torch.float16, False),
+    ("U10", 4, (1, 0, 1, 1), 1025, 3, torch.bfloat16, True),
+    ("U11", 16, 2, 4096, 4, torch.bfloat16, True),
+    ("U12", 16, 1, 4096, 4, torch.bfloat16, False),
+    ("U13", 4, 1, 1024, 3, torch.bfloat16, True),
+    ("U14", 64, 1, 8192, 4, torch.bfloat16, True),
+)
+
+_UPDATE_NO_BIAS = frozenset({"U13", "U14"})
+_UPDATE_NO_ACTIVATION = frozenset({"U13"})
+
+BENCHMARK_UPDATE_CASE_IDS = frozenset({"U02", "U03", "U06", "U07", "U11", "U12", "U14"})
+BENCHMARK_UPDATE_CASES = tuple(
+    case for case in UPDATE_CASES if case[0] in BENCHMARK_UPDATE_CASE_IDS
+)
+
+
+def make_update_case(case, target_device, *, accuracy=False):
+    """Construct reproducible decode inputs and metadata for one case."""
+    case_id, batch, step, dim, width, dtype, channels_last = case
+    lengths = step if isinstance(step, tuple) else (step,) * batch
+    generator = torch.Generator(device=target_device).manual_seed(42)
+
+    def rand(*shape):
+        return torch.randn(
+            *shape, device=target_device, dtype=dtype, generator=generator
+        )
+
+    if isinstance(step, tuple):
+        x = rand(sum(lengths), dim)
+    else:
+        x = (
+            rand(batch, step, dim).transpose(1, 2)
+            if channels_last
+            else rand(batch, dim, step)
+        )
+        if step == 1:
+            x = x.squeeze(-1)
+
+    history = width + 1
+    if channels_last:
+        conv_state = rand(batch + 2, history, dim).transpose(1, 2)
+    else:
+        conv_state = rand(batch + 2, dim, history)
+    weight = rand(dim, width)
+    if not accuracy:
+        weight = weight * 0.25
+    bias = None if case_id in _UPDATE_NO_BIAS else rand(dim)
+    activation = None if case_id in _UPDATE_NO_ACTIVATION else "silu"
+
+    slots = list(range(batch, 0, -1))
+    if accuracy and batch > 2:
+        slots[-1] = -1
+
+    conv_state_indices = torch.tensor(slots, device=target_device, dtype=torch.int32)
+    starts = torch.tensor(
+        [0, *accumulate(lengths)], device=target_device, dtype=torch.int32
+    )
+    kwargs = {
+        "conv_state_indices": conv_state_indices,
+        "activation": activation,
+    }
+    if isinstance(step, tuple):
+        kwargs["query_start_loc"] = starts
+    return (x, conv_state, weight, bias), kwargs, lengths, slots
+
+
+def causal_conv1d_update_hygon_golden(
+    x,
+    conv_state,
+    weight,
+    bias=None,
+    activation=None,
+    conv_state_indices=None,
+    query_start_loc=None,
+    max_query_len=-1,
+    null_block_id=-1,
+):
+    """Unified vLLM upstream Triton golden for Hygon causal_conv1d_update."""
+    if _vllm_causal_conv1d_update is None:
+        raise RuntimeError(
+            "vllm.model_executor.layers.mamba.ops.causal_conv1d.causal_conv1d_update "
+            "is required as the Hygon golden baseline"
+        )
+    return _vllm_causal_conv1d_update(
+        x,
+        conv_state,
+        weight,
+        bias=bias,
+        activation=activation,
+        conv_state_indices=conv_state_indices,
+        query_start_loc=query_start_loc,
+        max_query_len=max_query_len,
+        null_block_id=null_block_id,
+    )
+
+
+@pytest.mark.causal_conv1d_update
+@pytest.mark.skipif(
+    not _IS_HYGON, reason="causal_conv1d_update Hygon test requires Hygon DCU"
+)
+@pytest.mark.parametrize("version", ("v0", "v1", "v2"))
+@pytest.mark.parametrize("case", UPDATE_CASES, ids=[case[0] for case in UPDATE_CASES])
+def test_causal_conv1d_update_hygon_accuracy(case, version, monkeypatch):
+    monkeypatch.setenv("GET_FLAGGEMS_VERSION", version)
+    args, kwargs, lengths, slots = make_update_case(
+        case, flaggems_vllm.device, accuracy=True
+    )
+    x, conv_state, weight, bias = args
+    ref_state = conv_state.clone()
+    golden_kwargs = {
+        "activation": kwargs["activation"],
+        "conv_state_indices": kwargs.get("conv_state_indices"),
+        "query_start_loc": kwargs.get("query_start_loc"),
+        "max_query_len": max(lengths) if "query_start_loc" in kwargs else -1,
+    }
+    expected = causal_conv1d_update_hygon_golden(
+        x.clone(),
+        ref_state,
+        weight,
+        bias,
+        **golden_kwargs,
+    )
+    actual = flaggems_vllm.causal_conv1d_update(*args, **kwargs)
+    if actual.dtype == torch.float32:
+        atol, rtol = 1e-3, 3e-4
+    else:
+        atol, rtol = 5e-2, 1e-2
+
+    if "query_start_loc" in kwargs:
+        pos = 0
+        for length, slot in zip(lengths, slots):
+            if length == 0:
+                continue
+            seg_actual = actual[pos : pos + length]
+            if slot < 0:
+                torch.testing.assert_close(
+                    seg_actual.cpu(),
+                    torch.zeros_like(seg_actual, device="cpu"),
+                    atol=0,
+                    rtol=0,
+                )
+            else:
+                torch.testing.assert_close(
+                    seg_actual.cpu(),
+                    expected[pos : pos + length].cpu(),
+                    atol=atol,
+                    rtol=rtol,
+                )
+            pos += length
+    else:
+        for req_idx, slot in enumerate(slots):
+            seg_actual = actual[req_idx]
+            if slot < 0:
+                torch.testing.assert_close(
+                    seg_actual.cpu(),
+                    torch.zeros_like(seg_actual, device="cpu"),
+                    atol=0,
+                    rtol=0,
+                )
+            else:
+                torch.testing.assert_close(
+                    seg_actual.cpu(),
+                    expected[req_idx].cpu(),
+                    atol=atol,
+                    rtol=rtol,
+                )
+    torch.testing.assert_close(conv_state.cpu(), ref_state.cpu(), atol=0, rtol=0)
