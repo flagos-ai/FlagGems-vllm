@@ -20,6 +20,7 @@ import flaggems_vllm
 from .compressor_cases import (
     ALL_CASES,
     ascendc_norm_rope_dtype,
+    ascendc_th_inputs,
     clone_inputs,
     compressor_torch,
     make_inputs,
@@ -118,7 +119,7 @@ def test_compressor_matches_ascendc(case_name):
         seed=42,
         norm_rope_dtype=ascendc_norm_rope_dtype(),
     )
-    official_inputs = clone_inputs(inputs)
+    official_inputs = ascendc_th_inputs(clone_inputs(inputs))
     tensor_inputs, config = split_operator_inputs(clone_inputs(inputs))
 
     with torch.no_grad():

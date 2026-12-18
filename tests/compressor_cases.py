@@ -204,6 +204,31 @@ def make_inputs(case_name, device="npu", seed=42, norm_rope_dtype=None):
     }
 
 
+def ascendc_th_inputs(inputs):
+    """Use the TH-only AscendC binary for the full, aligned BSH test cases."""
+    x = inputs["x"]
+    if x.ndim != 3:
+        return inputs
+    batch, length, hidden = x.shape
+    ratio = inputs["cmp_ratio"]
+    if length % ratio or inputs["seqused"] is not None:
+        raise ValueError("TH comparison requires full, group-aligned sequences")
+
+    # Keep request boundaries and the same state_cache. TH reserves up to
+    # one extra output row per request at the end of the packed buffer.
+    tokens = batch * length
+    rows = min(tokens, tokens // ratio + batch)
+    packed = dict(inputs)
+    packed["x"] = x.view(tokens, hidden)
+    packed["cu_seqlens"] = torch.tensor(
+        [i * length for i in range(batch + 1)], dtype=torch.int32, device=x.device
+    )
+    for key in ("rope_sin", "rope_cos"):
+        rope = inputs[key].flatten(0, 1)
+        packed[key] = torch.nn.functional.pad(rope, (0, 0, 0, rows - rope.shape[0]))
+    return packed
+
+
 def split_operator_inputs(inputs):
     tensors = dict(inputs)
     config = {key: tensors.pop(key) for key in SCALAR_KEYS}

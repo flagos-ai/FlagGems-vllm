@@ -19,6 +19,7 @@ import flaggems_vllm
 from tests.compressor_cases import (
     PRODUCTION_CASES,
     ascendc_norm_rope_dtype,
+    ascendc_th_inputs,
     make_inputs,
 )
 
@@ -44,6 +45,18 @@ def _input_fn(case_name, dtype, device):
 
 
 class CompressorBenchmark(base.GenericBenchmark):
+    def get_latency(self, op, *args, **kwargs):
+        # Prepare the TH reference outside the timed region. Keep Gems in BSH.
+        if op is self.torch_op:
+            kwargs = ascendc_th_inputs(kwargs)
+        return super().get_latency(op, *args, **kwargs)
+
+    def record_shapes(self, *args, **kwargs):
+        shapes = super().record_shapes(*args, **kwargs)
+        if kwargs["x"].ndim == 3:
+            shapes["layout"] = "AscendC TH vs FlagGems BSH"
+        return shapes
+
     def set_shapes(self, shape_file_path=None):
         # Each "shape" is a production case name; the concrete layout comes
         # from the shared case registry (see tests/compressor_cases.py).
