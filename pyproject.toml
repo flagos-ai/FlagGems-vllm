@@ -115,7 +115,7 @@ thead = [
 [tool.uv]
 exclude-dependencies = [
     # Image-provided runtimes that must not be replaced.
-    "numpy", "triton", "triton-ascend", "flagtree", "torch-npu",
+    "numpy", "triton", "triton-ascend", "flagtree", "torch-npu", "torch-lpu",
     # CUDA runtime pulled by the upstream vLLM wheel (nvidia extra).
     "cuda-bindings", "cuda-core", "cuda-python", "cuda-tile", "cuda-toolkit",
     "nvidia-cuda-cccl", "nvidia-cuda-crt", "nvidia-cuda-nvcc", "nvidia-cuda-nvrtc",
