@@ -115,6 +115,10 @@ from flaggems_vllm.runtime.backend._hygon.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._hygon.ops.kda_gate_cumsum_triton import (
     kda_gate_cumsum_triton,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.lightning_attention import (
+    lightning_attention,
+    lightning_attention_decode,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.lightning_indexer import lightning_indexer
 from flaggems_vllm.runtime.backend._hygon.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._hygon.ops.mamba_mixer import mamba_mixer
@@ -218,6 +222,8 @@ __all__ = [
     "ihc_pre",
     "int8_einsum",
     "kda_gate_cumsum_triton",
+    "lightning_attention",
+    "lightning_attention_decode",
     "lightning_indexer",
     "mamba_mixer",
     "marlin_gemm",

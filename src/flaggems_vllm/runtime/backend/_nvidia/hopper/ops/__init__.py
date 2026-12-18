@@ -72,3 +72,22 @@ if _triton_version_utils.has_triton_tle(3, 6, 0):
         "mega_mhc",
         "megamoe_fp8",
     ]
+
+if _triton_version_utils.has_triton_tle_attrs(
+    (
+        "gpu.BlockEncoding",
+        "gpu.alloc",
+        "gpu.smem",
+        "gpu.wgmma",
+        "gpu.wgmma_wait",
+        "gpu.set_layout",
+    ),
+    major=3,
+    minor=6,
+):
+    from flaggems_vllm.runtime.backend._nvidia.hopper.ops.lightning_attention import (
+        lightning_attention,
+        lightning_attention_decode,
+    )
+
+    __all__ += ["lightning_attention", "lightning_attention_decode"]
