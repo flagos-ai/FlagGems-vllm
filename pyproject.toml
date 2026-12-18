@@ -61,6 +61,7 @@ nvidia = [
     "flash-mla-fp8",  # Native per-token FP8 decode reference on Hopper.
 ]
 ascend = [
+    "flash-linear-attention-npu-a2==26.9.1",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
@@ -142,10 +143,16 @@ flash-mla = { index = "mthreads", extra = "mthreads" }
 mate = { index = "mthreads", extra = "mthreads" }
 mate-mubin = { index = "mthreads", extra = "mthreads" }
 tilelang-musa = { index = "mthreads", extra = "mthreads" }
+flash-linear-attention-npu-a2 = { index = "ascend-hw", extra = "ascend" }
 
 [[tool.uv.index]]
 name = "mthreads"
 url = "https://dl.mthreads.com/repo/api/pypi/pypi/simple"
+explicit = true
+
+[[tool.uv.index]]
+name = "ascend-hw"
+url = "https://mirrors.huaweicloud.com/ascend/repos/pypi/"
 explicit = true
 
 [project.urls]
