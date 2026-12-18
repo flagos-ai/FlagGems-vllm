@@ -4626,9 +4626,7 @@ def _kda_ho_seg_scan_kernel(
                         mask=m_k,
                         other=0.0,
                     )
-                    b_decay = tl.math.exp2(
-                        tl.maximum(b_g.to(tl.float32), -120.0)
-                    )
+                    b_decay = tl.math.exp2(tl.maximum(b_g.to(tl.float32), -120.0))
                     b_h = b_h * b_decay[None, :] + tl.load(
                         p_bs, boundary_check=(0, 1)
                     ).to(tl.float32)
@@ -4668,9 +4666,7 @@ def _kda_ho_seg_scan_kernel(
                         mask=m_k,
                         other=0.0,
                     )
-                    b_decay = tl.math.exp2(
-                        tl.maximum(b_g.to(tl.float32), -120.0)
-                    )
+                    b_decay = tl.math.exp2(tl.maximum(b_g.to(tl.float32), -120.0))
                     b_h = b_h * b_decay[:, None] + tl.load(
                         p_bs, boundary_check=(0, 1)
                     ).to(tl.float32)
@@ -4700,7 +4696,9 @@ def _sm_count() -> int:
     return _SM_COUNT
 
 
-def _ho_seg_count(T, BT, HV, V, N, cu_seqlens, chunk_size, K=None, seg_hint=None) -> int:
+def _ho_seg_count(
+    T, BT, HV, V, N, cu_seqlens, chunk_size, K=None, seg_hint=None
+) -> int:
     """How many segments the h/o scan should be split into (1 = plain serial scan).
 
     On the C550 the pass costs 2.3 us per 16-token chunk of the serial chain and
@@ -4834,7 +4832,9 @@ def _kda_fwd_h_o_triton(
     # 1.60x -> 0.83x, hence the ``NT >= 128`` floor and the ``N * HV <= 16``
     # grid condition.
     n_chunks = T // BT if cu_seqlens is None else 0
-    n_seg = _ho_seg_count(T, BT, HV, V, N, cu_seqlens, chunk_size, K=K, seg_hint=seg_hint)
+    n_seg = _ho_seg_count(
+        T, BT, HV, V, N, cu_seqlens, chunk_size, K=K, seg_hint=seg_hint
+    )
     _unroll_env = os.environ.get("FG_KDA_HO_UNROLL", "").strip()
     if _unroll_env:
         unroll = int(_unroll_env)

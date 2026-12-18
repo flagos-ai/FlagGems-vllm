@@ -1411,6 +1411,7 @@ def chunk_kda_with_fused_gate_fwd(
         use_qk_l2norm_in_kernel,
     )
 
+
 # Both gate entries are a single elementwise launch with no chunking, layout or
 # measurement decision to make, so there is nothing for a platform to
 # specialise; keep the tree implementation behind the T-Head name so callers see

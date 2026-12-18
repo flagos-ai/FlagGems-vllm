@@ -327,6 +327,7 @@ def chunk_kda_fwd_with_cumulative_g(
 # resolving to a callable on this backend.
 chunk_kda = _generic_chunk_kda
 
+
 def chunk_kda_with_fused_gate_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -423,6 +424,7 @@ def chunk_kda_with_fused_gate_fwd(
         return_h,
         use_qk_l2norm_in_kernel,
     )
+
 
 # Both gate entries are a single elementwise launch with no chunking, layout or
 # measurement decision to make, and the tree kernel is already the NVIDIA one:
