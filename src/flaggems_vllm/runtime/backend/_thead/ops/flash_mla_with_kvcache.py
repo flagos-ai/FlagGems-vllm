@@ -25,6 +25,7 @@ not say which one it has, so this picks by ``head_dim_k``:
 ``flash_mla_with_kvcache_model1`` for 512 (584 bytes per token) and
 ``flash_mla_with_kvcache_v32`` for 576 (656 bytes per token, the V3.2 layout).
 """
+
 import functools
 
 import torch
@@ -38,6 +39,12 @@ from flaggems_vllm.ops.flash_mla_with_kvcache import (
     flash_mla_with_kvcache as flash_mla_with_kvcache_generic,
 )
 from flaggems_vllm.ops.flash_mla_with_kvcache import prepare_call, validate_sparse_args
+from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache_common import (
+    can_use_model1_inline_thead,
+    can_use_v32_inline_thead,
+    sparse_decode_model1_inline_thead,
+    sparse_decode_v32_inline_thead,
+)
 from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache_model1 import (
     can_use_model1_thead,
     sparse_decode_model1_thead,
@@ -374,6 +381,33 @@ def flash_mla_with_kvcache(
     )
 
     head_dim_k = q.shape[3]
+    if head_dim_k == 512 and can_use_model1_inline_thead(
+        q,
+        k_cache,
+        indices,
+        out,
+        lse,
+        attn_sink=attn_sink,
+        extra_kv=extra_k_cache,
+        extra_indices=extra_indices_in_kvcache,
+        topk_length=topk_length,
+        extra_topk_length=extra_topk_length,
+    ):
+        sparse_decode_model1_inline_thead(
+            q,
+            k_cache,
+            indices,
+            attn_sink=attn_sink,
+            topk_length=topk_length,
+            extra_kv=extra_k_cache,
+            extra_indices=extra_indices_in_kvcache,
+            extra_topk_length=extra_topk_length,
+            out=out,
+            lse=lse,
+            sm_scale=softmax_scale,
+            sched_meta=sched_meta,
+        )
+        return out, lse
     if head_dim_k == 512 and can_use_model1_thead(
         q,
         k_cache,
@@ -395,6 +429,20 @@ def flash_mla_with_kvcache(
             extra_kv=extra_k_cache,
             extra_indices=extra_indices_in_kvcache,
             extra_topk_length=extra_topk_length,
+            out=out,
+            lse=lse,
+            sm_scale=softmax_scale,
+            sched_meta=sched_meta,
+        )
+        return out, lse
+    if head_dim_k == 576 and can_use_v32_inline_thead(
+        q, k_cache, indices, out, lse, attn_sink=attn_sink, topk_length=topk_length
+    ):
+        sparse_decode_v32_inline_thead(
+            q,
+            k_cache,
+            indices,
+            attn_sink=attn_sink,
             out=out,
             lse=lse,
             sm_scale=softmax_scale,
