@@ -2383,12 +2383,14 @@ ops:
   stages:
     - alpha: '5.4'
 - id: megamhc
-  description: |
-    Single-kernel Hopper TLE implementation of the fused mHC post,
-    projection, pre-mix, Sinkhorn, and RMSNorm path for the exact
-    DeepSeek-V4-Flash Normal BF16 profile.
+  description: >-
+    Single-kernel MegaMHC forward for the DeepSeek-V4-Flash Normal BF16 profile,
+    combining the residual update, coefficient projection, pre-aggregation,
+    Sinkhorn mixing, and RMS normalization. Provides MetaX C550 FlagTree Triton
+    and NVIDIA Hopper TLE implementations.
   for:
     - vllm.model_executor.kernels.mhc.mhc_fused_post_pre_tilelang
+    - vllm.model_executor.layers.mhc.MHCFusedPostPreOp
   labels:
     - fused
     - TLE
@@ -2397,6 +2399,7 @@ ops:
     - NeuralNetwork
   stages:
     - alpha: '5.4'
+    - alpha: '5.5'
 - id: megamoe_int8
   description: 'Fused multi-rank expert-parallel W8A8 MegaMoE for Hygon accelerators,
 
