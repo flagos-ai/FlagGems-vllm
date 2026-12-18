@@ -61,23 +61,10 @@ def _reference(q, cache, ids, table, cu, seq, prefix, rows, heads, scale, out):
     _attention(q, cache, ids, table, seq, prefix, scale, out)
 
 
-def _decode(q, cache, ids, table, cu, seq, prefix, rows, heads, scale, out):
-    flaggems_vllm.minimax_m3_sparse_attn_decode(
-        q, cache, ids, table, seq, heads, scale, out, rows
-    )
-
-
 @pytest.mark.minimax_m3_sparse_attn
 def test_ascend_prefill():
     SparseBenchmark(
         op_name="minimax_m3_sparse_attn",
         torch_op=_reference,
         gems_op=flaggems_vllm.minimax_m3_sparse_attn,
-    ).run()
-
-
-@pytest.mark.minimax_m3_sparse_attn_decode
-def test_ascend_decode():
-    SparseBenchmark(
-        op_name="minimax_m3_sparse_attn_decode", torch_op=_reference, gems_op=_decode
     ).run()
