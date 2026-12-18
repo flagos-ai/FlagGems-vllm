@@ -65,15 +65,14 @@ is_sourced() { [ "${BASH_SOURCE[0]}" != "${0}" ]; }
 # of relying on that probe. These exports make uv installs deterministic.
 export UV_LINK_MODE="${UV_LINK_MODE:-copy}"
 export UV_HTTP_TIMEOUT="${UV_HTTP_TIMEOUT:-120}"
+export PIP_HTTP_TIMEOUT="${PIP_HTTP_TIMEOUT:-120}"
+export PIP_RETRIES="${PIP_RETRIES:-5}"
 
 # ── Defaults (all overridable through the environment) ──────────────────────
 PYTHON_BIN="${PYTHON:-python3}"
 PYTHON_VERSION="${PYTHON_VERSION:-}"
 VENV_DIR="${VENV_DIR:-.venv}"
 PIP_INDEX_URL="${PIP_INDEX_URL:-}"
-FLAG_GEMS_VERSION="${FLAG_GEMS_VERSION:-}"
-FLAG_GEMS_INDEX="${FLAG_GEMS_INDEX:-}"
-FLAG_GEMS_FALLBACK_INDEX="${FLAG_GEMS_FALLBACK_INDEX:-}"
 # Extra pip flags for --no-venv, filled in by detect_pip_system_flags.
 PIP_INSTALL_FLAGS=()
 PIP_UNINSTALL_FLAGS=()
@@ -89,6 +88,7 @@ SKIP_VLLM="${SKIP_VLLM:-0}"
 SKIP_COMPILER="${SKIP_COMPILER:-0}"
 SKIP_SMOKE="${SKIP_SMOKE:-0}"
 SKIP_BACKEND_DEPS="${SKIP_BACKEND_DEPS:-}"
+SKIP_BACKEND_TEST_DEPS="${SKIP_BACKEND_TEST_DEPS:-0}"
 SKIP_FLAGGEMS="${SKIP_FLAGGEMS:-0}"
 SKIP_PROJECT="${SKIP_PROJECT:-0}"
 STRICT_TRITON_IMPORT="${STRICT_TRITON_IMPORT:-0}"
@@ -143,6 +143,7 @@ Backends:
     mthreads     -> mthreads-musa520
     cambricon    -> cambricon-neuware472
     enflame      -> enflame-tops1106
+    evas         -> evas-epoch100
     kunlunxin    -> kunlunxin-xre5371
     thead        -> thead-ppu210
     tsingmicro   -> tsingmicro-tsm260610
@@ -170,10 +171,6 @@ Environment:
                         Primary package index.
   FLAG_GEMS_VERSION=${FLAG_GEMS_VERSION:-<from registry>}
                         Pin flag-gems; empty uses the registry default.
-  FLAG_GEMS_INDEX=${FLAG_GEMS_INDEX:-<from registry>}
-                        Index that publishes flag-gems.
-  FLAG_GEMS_FALLBACK_INDEX=${FLAG_GEMS_FALLBACK_INDEX:-<from registry>}
-                        Searched when FLAG_GEMS_INDEX lacks the pinned release.
   VLLM_VERSION=${VLLM_VERSION:-<from backend>}
                         Override the backend's 'vllm==...' pin.
   VLLM_PACKAGE=${VLLM_PACKAGE:-<from backend>}
@@ -390,7 +387,7 @@ create_venv() {
 #
 # `--index-mode=flagos` prefers the per-vendor FlagOS index and falls back to
 # the mirror. It is used for the vendor torch stack and the compiler. All other
-# installs (build tools, flag-gems, vLLM, this repository) use the mirror only:
+# calls to install_packages use the mirror for build tools, vLLM and this repo:
 # the FlagOS nvidia index publishes vLLM variants that can shadow the plain
 # PyPI release and make the request unsatisfiable.
 install_packages() {
@@ -400,7 +397,6 @@ install_packages() {
     case "${arg}" in
       --reinstall) force=1 ;;
       --index-mode=flagos) index_mode="flagos" ;;
-      --index-mode=flag-gems) index_mode="flag-gems" ;;
       --index-mode=mirror) index_mode="mirror" ;;
       *) args+=("${arg}") ;;
     esac
@@ -419,21 +415,45 @@ install_packages() {
     if [ "${force}" = "1" ]; then
       extra+=(--force-reinstall)
     fi
-    local -a index_args=(--index-url "${MIRROR}")
+    local -a pip_base=(
+      --disable-pip-version-check
+      --timeout "${PIP_HTTP_TIMEOUT}"
+      --retries "${PIP_RETRIES}"
+      "${PIP_INSTALL_FLAGS[@]+"${PIP_INSTALL_FLAGS[@]}"}"
+    )
     if [ "${index_mode}" = "flagos" ]; then
-      index_args=(--index-url "${FLAGOS_PYPI}" --extra-index-url "${MIRROR}")
-    elif [ "${index_mode}" = "flag-gems" ]; then
-      index_args=(--index-url "${FLAG_GEMS_INDEX}")
-      if [ -n "${FLAG_GEMS_FALLBACK_INDEX}" ]; then
-        index_args+=(--extra-index-url "${FLAG_GEMS_FALLBACK_INDEX}")
-      fi
-      index_args+=(--extra-index-url "${MIRROR}")
+      "${PYTHON_BIN}" -m pip install "${pip_base[@]}" \
+        --index-url "${FLAGOS_PYPI}" --extra-index-url "${MIRROR}" \
+        "${extra[@]+"${extra[@]}"}" \
+        "${args[@]}"
+    else
+      local -a mirror_candidates=("${MIRROR}")
+      local candidate existing seen
+      for candidate in "https://mirrors.aliyun.com/pypi/simple/" "https://pypi.org/simple"; do
+        seen=0
+        for existing in "${mirror_candidates[@]}"; do
+          if [ "${existing%/}" = "${candidate%/}" ]; then
+            seen=1
+            break
+          fi
+        done
+        [ "${seen}" = "1" ] || mirror_candidates+=("${candidate}")
+      done
+      local idx rc=1
+      for idx in "${!mirror_candidates[@]}"; do
+        if "${PYTHON_BIN}" -m pip install "${pip_base[@]}" \
+            --index-url "${mirror_candidates[$idx]}" \
+            "${extra[@]+"${extra[@]}"}" \
+            "${args[@]}"; then
+          rc=0
+          break
+        fi
+        if [ "$((idx + 1))" -lt "${#mirror_candidates[@]}" ]; then
+          warn "pip install from ${mirror_candidates[$idx]} failed; retrying with ${mirror_candidates[$((idx + 1))]}"
+        fi
+      done
+      return "${rc}"
     fi
-    "${PYTHON_BIN}" -m pip install --disable-pip-version-check \
-      "${PIP_INSTALL_FLAGS[@]+"${PIP_INSTALL_FLAGS[@]}"}" \
-      "${index_args[@]}" \
-      "${extra[@]+"${extra[@]}"}" \
-      "${args[@]}"
   else
     local -a extra=("${UV_REFRESH_FLAG[@]+"${UV_REFRESH_FLAG[@]}"}")
     if [ "${force}" = "1" ]; then
@@ -449,12 +469,6 @@ install_packages() {
         --index "${FLAGOS_PYPI}"
         --default-index "${MIRROR}"
       )
-    elif [ "${index_mode}" = "flag-gems" ]; then
-      index_args=(--index "${FLAG_GEMS_INDEX}")
-      if [ -n "${FLAG_GEMS_FALLBACK_INDEX}" ]; then
-        index_args+=(--index "${FLAG_GEMS_FALLBACK_INDEX}")
-      fi
-      index_args+=(--default-index "${MIRROR}")
     fi
     uv pip install --python "${PYTHON_BIN}" --no-config \
       "${index_args[@]}" \
@@ -522,38 +536,6 @@ PY
   fi
 }
 
-# Report whether the installed flag_gems satisfies the pinned FLAG_GEMS_VERSION.
-# Prints "ok|<version>" (installed, and not older than the pin), "old|<version>"
-# or "none|".
-flag_gems_state() {
-  "${PYTHON_BIN}" - "${FLAG_GEMS_VERSION}" <<'PY' 2>/dev/null || echo "none|"
-import importlib.metadata as md
-import re
-import sys
-
-pin = sys.argv[1] if len(sys.argv) > 1 else ""
-
-
-def parse(version):
-    return tuple(int(n) for n in re.findall(r"\d+", version.split("+")[0])[:4])
-
-
-installed = ""
-for name in ("flag-gems", "flag_gems"):
-    try:
-        installed = md.version(name)
-        break
-    except md.PackageNotFoundError:
-        continue
-if not installed:
-    print("none|")
-elif pin and parse(installed) < parse(pin):
-    print(f"old|{installed}")
-else:
-    print(f"ok|{installed}")
-PY
-}
-
 # Report whether the installed flagtree satisfies the pinned BACKEND_FLAGTREE.
 # Prints "ok|<version>" (installed, and not older than the pin), "old|<version>"
 # or "none|".
@@ -591,6 +573,126 @@ else:
     else:
         print(f"ok|{installed}")
 PY
+}
+
+# Verify reachability of a FlagOS PyPI index before uninstalling or waiting on
+# pip retries, printing DNS/proxy diagnostics on failure.
+probe_flagos_index() {
+  local probe_url="$1"
+  if [ "${DRY_RUN}" = "1" ] || [ "${NO_VENV}" != "1" ] || [ -z "${probe_url}" ]; then
+    return 0
+  fi
+  local probe_out=""
+  probe_out="$("${PYTHON_BIN}" - "${probe_url}" <<'PY'
+import os
+import socket
+import sys
+import urllib.parse
+import urllib.request
+
+url = sys.argv[1]
+parsed = urllib.parse.urlparse(url)
+host = parsed.hostname or ""
+port = parsed.port or (443 if parsed.scheme == "https" else 80)
+
+ips = []
+if host:
+    try:
+        ips = sorted({info[4][0] for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)})
+    except Exception as exc:
+        ips = [f"DNS_ERROR:{exc}"]
+
+active_proxies = [
+    k for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")
+    if os.environ.get(k)
+]
+
+last_error = None
+for _attempt in range(2):
+    try:
+        with urllib.request.urlopen(url, timeout=10) as resp:
+            _ = resp.status
+        sys.exit(0)
+    except Exception as exc:
+        last_error = exc
+
+direct_error = None
+if active_proxies and host:
+    direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with direct_opener.open(url, timeout=10) as resp:
+            _ = resp.status
+        print(f"BYPASS_PROXY:{host}")
+        sys.exit(0)
+    except Exception as exc:
+        direct_error = exc
+
+print(
+    f"FlagOS index probe failed for {url} "
+    f"(resolved={ips}, active_proxy_vars={active_proxies}, error={last_error}"
+    + (f", direct_error={direct_error}" if direct_error is not None else "")
+    + ")",
+    file=sys.stderr,
+)
+sys.exit(1)
+PY
+)" || die "cannot reach FlagOS package index: ${probe_url}"
+  if [[ "${probe_out}" == BYPASS_PROXY:* ]]; then
+    local bypass_host="${probe_out#BYPASS_PROXY:}"
+    warn "${bypass_host} is unreachable via HTTP(S) proxy; bypassing proxy via no_proxy/NO_PROXY"
+    export no_proxy="${no_proxy:+${no_proxy},}${bypass_host}"
+    export NO_PROXY="${NO_PROXY:+${NO_PROXY},}${bypass_host}"
+  fi
+}
+
+# In --no-venv mode inside vendor images, keep preinstalled packages (for
+# example scipy) and install only missing lightweight helper packages.
+filter_missing_no_venv_deps() {
+  "${PYTHON_BIN}" - "$@" <<'PY'
+import importlib.util
+import re
+import sys
+
+MODULE_BY_PKG = {
+    "packaging": "packaging",
+    "pybind11": "pybind11",
+    "pyyaml": "yaml",
+    "sqlalchemy": "sqlalchemy",
+    "pytest": "pytest",
+    "scipy": "scipy",
+    "einops": "einops",
+    "distro": "distro",
+}
+
+for spec in sys.argv[1:]:
+    pkg = re.split(r"[<>=!~;\[\s]", spec, maxsplit=1)[0].strip().lower().replace("_", "-")
+    mod = MODULE_BY_PKG.get(pkg, pkg.replace("-", "_"))
+    if importlib.util.find_spec(mod) is None:
+        print(spec)
+PY
+}
+
+install_dep_group() {
+  local label="$1"
+  shift
+  [ "$#" -gt 0 ] || return 0
+  if [ "${NO_VENV}" = "1" ] && [ "${DRY_RUN}" != "1" ]; then
+    local -a missing=()
+    local dep
+    while IFS= read -r dep; do
+      [ -z "${dep}" ] || missing+=("${dep}")
+    done < <(filter_missing_no_venv_deps "$@")
+    if [ "${#missing[@]}" -gt 0 ]; then
+      printf "Installing missing %s ..." "${label}"
+      install_packages "${missing[@]}"
+    else
+      printf "%s already present" "${label}"
+    fi
+  else
+    printf "Installing %s ..." "${label}"
+    install_packages "$@" --constraint "${CONSTRAINTS_FILE}"
+  fi
+  ok
 }
 
 # True when FlagTree is already installed in the target Python environment.
@@ -700,33 +802,64 @@ PY
 # uv's exit code only says the dist-info was written; it does not catch a
 # truncated install whose RECORD files never landed on disk. That leaves
 # `import triton` degraded to an empty namespace package (no triton.Config).
+# When COMPILER=flagtree, also ensure the `flagtree` distribution itself is
+# installed and provides `triton/`.
 verify_triton_install() {
   if [ "${DRY_RUN}" = "1" ]; then
     return 0
   fi
-  "${PYTHON_BIN}" - <<'PY'
+  "${PYTHON_BIN}" - "${COMPILER:-}" <<'PY'
+import csv
 import importlib.metadata as md
 import site
 import sys
+
+compiler = sys.argv[1] if len(sys.argv) > 1 else ""
 
 # Restrict the search to this interpreter's own site-packages. A global
 # compiler side dir added through PYTHONPATH must not shadow the venv install.
 venv_site_packages = site.getsitepackages()[0]
 
+
+def recorded_paths(dist):
+    # Python 3.12's Distribution.files filters out missing files silently;
+    # reading RECORD directly catches truncated wheel installs on all Pythons.
+    record = dist.read_text("RECORD")
+    if record is not None:
+        return [row[0] for row in csv.reader(record.splitlines()) if row]
+    return [str(f) for f in dist.files or []]
+
+
 # Vendor compiler distributions use different names (triton, flagtree,
 # triton-ascend, triton-gcu, ...), so identify the provider by its files rather
-# than by a hard-coded distribution name.
+# than by a hard-coded distribution name. When COMPILER=flagtree, require the
+# provider to be the `flagtree` distribution itself.
 provider = None
-for dist in md.distributions(path=[venv_site_packages]):
-    for recorded in dist.files or []:
-        if str(recorded).startswith("triton/"):
+if compiler == "flagtree":
+    for dist in md.distributions(path=[venv_site_packages]):
+        if (dist.metadata.get("Name") or "").lower() == "flagtree":
             provider = dist
             break
-    if provider is not None:
-        break
+    if provider is None:
+        print(f"flagtree distribution not found in {venv_site_packages}")
+        sys.exit(1)
+    if not any(path.startswith("triton/") for path in recorded_paths(provider)):
+        print(
+            f"flagtree distribution in {venv_site_packages} does not provide triton/"
+        )
+        sys.exit(1)
+else:
+    for dist in md.distributions(path=[venv_site_packages]):
+        if any(path.startswith("triton/") for path in recorded_paths(dist)):
+            provider = dist
+            break
 
 if provider is not None:
-    missing = [str(f) for f in provider.files or [] if not f.locate().exists()]
+    missing = [
+        path
+        for path in recorded_paths(provider)
+        if not provider.locate_file(path).exists()
+    ]
     if missing:
         print(f"{provider.metadata['Name']}: {len(missing)} recorded file(s) "
               f"missing, e.g. {missing[:5]}")
@@ -747,7 +880,15 @@ if triton.__file__ is None or not hasattr(triton, "Config"):
     print(f"triton import incomplete (__file__={triton.__file__})")
     sys.exit(1)
 
-print("triton install verified OK")
+if compiler == "flagtree":
+    import flagtree
+
+    if flagtree.__file__ is None:
+        print(f"flagtree import incomplete (__file__={flagtree.__file__})")
+        sys.exit(1)
+    print("flagtree install verified OK")
+else:
+    print("triton install verified OK")
 PY
 }
 
@@ -761,6 +902,7 @@ parse_backend() {
   fi
 
   BACKEND_DEPS=()
+  BACKEND_RUNTIME_DEPS=()
   BACKEND_VLLM=()
   BACKEND_TRITON_POST=()
   BACKEND_ENV_SOURCE=()
@@ -803,6 +945,7 @@ emit_value("BACKEND_TRITON", entry.get("triton", ""))
 emit_value("BACKEND_FLAGTREE", entry.get("flagtree", ""))
 emit_value("BACKEND_VLLM_NOTE", entry.get("vllm_note", ""))
 emit_array("BACKEND_DEPS", entry.get("deps"))
+emit_array("BACKEND_RUNTIME_DEPS", entry.get("runtime_deps"))
 emit_array("BACKEND_VLLM", entry.get("vllm"))
 emit_array("BACKEND_TRITON_POST", entry.get("triton_post_install"))
 
@@ -818,7 +961,7 @@ emit_array("BACKEND_ENV_VALS", list(env.values()))
 # Vendor torch/accelerator pins become constraints so that installing vLLM,
 # FlagGems or this repository cannot silently replace the vendor stack.
 constraints = ["setuptools>=64,<82", "cmake>=3.20,<4"]
-for dep in entry.get("deps") or []:
+for dep in [*(entry.get("deps") or []), *(entry.get("runtime_deps") or [])]:
     dep = str(dep).strip()
     # Skip editable paths, local files and options; registry deps are PEP 508
     # requirement strings or direct URLs.
@@ -1110,17 +1253,6 @@ main() {
     [ -n "${PYTHON_VERSION}" ] || PYTHON_VERSION="$(global_value python)"
     [ -n "${PYTHON_VERSION}" ] || PYTHON_VERSION="3.12"
   fi
-  if [ -z "${FLAG_GEMS_VERSION}" ]; then
-    FLAG_GEMS_VERSION="$(global_value flag_gems_version)"
-  fi
-  if [ -z "${FLAG_GEMS_INDEX}" ]; then
-    FLAG_GEMS_INDEX="$(global_value flag_gems_index)"
-  fi
-  [ -n "${FLAG_GEMS_INDEX}" ] || FLAG_GEMS_INDEX="${FLAGOS_PYPI}"
-  if [ -z "${FLAG_GEMS_FALLBACK_INDEX}" ]; then
-    FLAG_GEMS_FALLBACK_INDEX="$(global_value flag_gems_fallback_index)"
-  fi
-
   printf "Backend: ${CYAN}%s${NC} (vendor: %s, python: %s)" \
     "${BACKEND}" "${BACKEND_VENDOR}" "${PYTHON_VERSION}"
   ok
@@ -1187,36 +1319,41 @@ main() {
     ok
   fi
 
-  local fg_state="none|"
-  if [ "${NO_VENV}" = "1" ] && [ "${SKIP_FLAGGEMS}" != "1" ]; then
-    fg_state="$(flag_gems_state)"
-  fi
-  if [ "${SKIP_FLAGGEMS}" = "1" ]; then
-    warn "skipping flag-gems installation (SKIP_FLAGGEMS=1)"
-  elif [ "${fg_state%%|*}" = "ok" ]; then
-    printf "flag_gems %s already installed" "${fg_state#*|}"
-    ok
-  else
-    if [ "${fg_state%%|*}" = "old" ]; then
-      printf "flag_gems %s is older than the required %s; upgrading\n" \
-        "${fg_state#*|}" "${FLAG_GEMS_VERSION}"
+  # Compiler runtime helpers must also be installed in vendor images, where
+  # the torch stack is preserved and FlagTree is installed with --no-deps.
+  if [ "${#BACKEND_RUNTIME_DEPS[@]}" -gt 0 ]; then
+    printf "Installing backend runtime dependencies ...\n"
+    probe_flagos_index "${FLAGOS_PYPI%/}/"
+    local -a backend_runtime_args=(--index-mode=flagos)
+    if [ "${NO_VENV}" = "1" ]; then
+      backend_runtime_args+=(--no-deps)
     fi
-    printf "Installing FlagGems%s ..." \
-      "${FLAG_GEMS_VERSION:+==${FLAG_GEMS_VERSION}}"
-    # --no-deps keeps flag-gems' strict transitive pins (numpy, packaging,
-    # sqlalchemy) from replacing the vendor stack. The runtime dependencies we
-    # actually need are installed explicitly below.
-    install_packages --index-mode=flag-gems --no-deps \
-      "flag-gems${FLAG_GEMS_VERSION:+==${FLAG_GEMS_VERSION}}" \
+    install_packages "${backend_runtime_args[@]}" "${BACKEND_RUNTIME_DEPS[@]}" \
       --constraint "${CONSTRAINTS_FILE}"
     ok
   fi
 
-  if [ "${#PROJECT_RUNTIME_DEPS[@]}" -gt 0 ]; then
-    printf "Installing pure-Python runtime dependencies ..."
-    install_packages "${PROJECT_RUNTIME_DEPS[@]}" \
-      --constraint "${CONSTRAINTS_FILE}"
+  if [ "${SKIP_FLAGGEMS}" = "1" ]; then
+    warn "skipping flag-gems installation (SKIP_FLAGGEMS=1)"
+  else
+    printf "Installing FlagGems from the FlagOS daily index ...\n"
+    if [ "${NO_VENV}" = "1" ]; then
+      local fg_index
+      fg_index="$(global_value flag_gems_index)"
+      [ -z "${fg_index}" ] || probe_flagos_index "${fg_index%/}/flag-gems/"
+      uninstall_packages flag-gems
+      DRY_RUN="${DRY_RUN}" bash "${SCRIPT_DIR}/install_flag_gems.sh" pip "${PYTHON_BIN}" \
+        "${PIP_INSTALL_FLAGS[@]+"${PIP_INSTALL_FLAGS[@]}"}"
+    else
+      DRY_RUN="${DRY_RUN}" bash "${SCRIPT_DIR}/install_flag_gems.sh" uv "${PYTHON_BIN}" \
+        "${UV_REFRESH_FLAG[@]+"${UV_REFRESH_FLAG[@]}"}" \
+        --constraint "${CONSTRAINTS_FILE}"
+    fi
     ok
+  fi
+
+  if [ "${#PROJECT_RUNTIME_DEPS[@]}" -gt 0 ]; then
+    install_dep_group "pure-Python runtime dependencies" "${PROJECT_RUNTIME_DEPS[@]}"
   fi
 
   if [ "${SKIP_VLLM}" = "1" ] || { [ "${NO_VENV}" = "1" ] && [ -z "${VLLM_PACKAGE}" ]; }; then
@@ -1252,6 +1389,12 @@ main() {
   if [ "${SKIP_PROJECT}" = "1" ]; then
     warn "skipping FlagGems-vllm installation (SKIP_PROJECT=1)"
   else
+    if [ "${NO_VENV}" = "1" ] \
+        && ! "${PYTHON_BIN}" -c 'import setuptools.build_meta as m; assert hasattr(m, "build_editable")' >/dev/null 2>&1; then
+      printf "Upgrading setuptools for PEP 660 editable install ..."
+      install_packages "setuptools>=64,<82" wheel packaging
+      ok
+    fi
     printf "Installing FlagGems-vllm editable (--no-deps) ..."
     # Install the project without resolving its dependencies: flag-gems is
     # already installed, and its metadata pins conflict with several vendor
@@ -1260,13 +1403,12 @@ main() {
       --constraint "${CONSTRAINTS_FILE}"
     ok
 
-    if [ "${#PROJECT_TEST_DEPS[@]}" -gt 0 ] || [ "${#BACKEND_TEST_DEPS[@]}" -gt 0 ]; then
-      printf "Installing test dependencies ..."
-      install_packages \
-        "${PROJECT_TEST_DEPS[@]+"${PROJECT_TEST_DEPS[@]}"}" \
-        "${BACKEND_TEST_DEPS[@]+"${BACKEND_TEST_DEPS[@]}"}" \
-        --constraint "${CONSTRAINTS_FILE}"
-      ok
+    local -a test_deps=("${PROJECT_TEST_DEPS[@]+"${PROJECT_TEST_DEPS[@]}"}")
+    if [ "${SKIP_BACKEND_TEST_DEPS}" != "1" ]; then
+      test_deps+=("${BACKEND_TEST_DEPS[@]+"${BACKEND_TEST_DEPS[@]}"}")
+    fi
+    if [ "${#test_deps[@]}" -gt 0 ]; then
+      install_dep_group "test dependencies" "${test_deps[@]}"
     fi
   fi
 
@@ -1318,10 +1460,16 @@ main() {
       [ -n "${flagtree_pkgs}" ] \
         || die "COMPILER=flagtree but ${BACKEND} has no flagtree package"
       printf "Installing FlagTree (%s) ...\n" "${flagtree_pkgs}"
-      uninstall_packages triton
+      probe_flagos_index "${FLAGOS_PYPI%/}/flagtree/"
+      uninstall_packages flagtree triton triton-ascend triton-gcu
+      local -a flagtree_install_args=(--index-mode=flagos --reinstall)
+      if [ "${NO_VENV}" = "1" ]; then
+        flagtree_install_args+=(--no-deps --only-binary=:all: "${flagtree_pkgs}")
+      else
+        flagtree_install_args+=("${flagtree_pkgs}" --constraint "${CONSTRAINTS_FILE}")
+      fi
       for attempt in 1 2 3; do
-        if install_packages --index-mode=flagos --reinstall "${flagtree_pkgs}" \
-             --constraint "${CONSTRAINTS_FILE}" \
+        if install_packages "${flagtree_install_args[@]}" \
            && verify_triton_install; then
           ok
           break
@@ -1330,7 +1478,7 @@ main() {
         uninstall_packages flagtree
         [ "${NO_VENV}" = "1" ] || uv cache clean flagtree >/dev/null 2>&1 || true
         if [ -n "${site_packages}" ]; then
-          rm -rf "${site_packages}/triton"
+          rm -rf "${site_packages}/triton" "${site_packages}/flagtree"
         fi
         if [ "${attempt}" -eq 3 ]; then
           die "FlagTree installation failed"
@@ -1341,19 +1489,24 @@ main() {
       [ -n "${triton_pkgs}" ] \
         || die "COMPILER=triton but ${BACKEND} has no triton package"
       printf "Installing Triton (%s) ...\n" "${triton_pkgs}"
-      uninstall_packages flagtree
+      uninstall_packages flagtree triton triton-ascend triton-gcu
+      local -a triton_install_args=(--index-mode=flagos --reinstall)
+      if [ "${NO_VENV}" = "1" ]; then
+        triton_install_args+=(--no-deps --only-binary=:all: "${triton_pkgs}")
+      else
+        triton_install_args+=("${triton_pkgs}" --constraint "${CONSTRAINTS_FILE}")
+      fi
       for attempt in 1 2 3; do
-        if install_packages --index-mode=flagos --reinstall "${triton_pkgs}" \
-             --constraint "${CONSTRAINTS_FILE}" \
+        if install_packages "${triton_install_args[@]}" \
            && verify_triton_install; then
           ok
           break
         fi
         printf " ${RED}[incomplete]${NC}, cleaning cache and retrying ...\n"
-        uninstall_packages triton
+        uninstall_packages triton triton-ascend triton-gcu
         [ "${NO_VENV}" = "1" ] || uv cache clean triton >/dev/null 2>&1 || true
         if [ -n "${site_packages}" ]; then
-          rm -rf "${site_packages}/triton"
+          rm -rf "${site_packages}/triton" "${site_packages}/flagtree"
         fi
         if [ "${attempt}" -eq 3 ]; then
           die "Triton installation failed"

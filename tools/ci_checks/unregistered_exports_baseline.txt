@@ -15,7 +15,6 @@ fp32_router_gemm
 fp8_fp4_paged_mqa_logits_graph
 fused_allreduce_rms_norm
 fused_marlin_moe
-fused_minimax_m3_qknorm_rope_kv_insert
 fused_recurrent_gated_delta_rule_fwd
 fwht128_quant_fp8
 gather_rows
@@ -33,7 +32,6 @@ mhc_fused_post_pre_with_norm
 mhc_pre_with_norm
 mhc_rms_norm
 MixLayout
-moe_align_block_size
 moe_align_block_size_no_tle
 NULL_BLOCK_ID
 pad_attention_heads
@@ -47,7 +45,6 @@ ple_prefill_short_conv_
 ple_short_conv_
 ple_state_gather
 ple_state_scatter_
-qsa_compress_groups_with_ratio
 qsa_compress_norm_mrope_store_groups
 qsa_mqa_paged
 qsa_store_cache_rows

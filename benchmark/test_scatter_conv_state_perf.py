@@ -12,6 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Performance of scatter_conv_state on Ascend and Hygon.
+
+The operator's id in conf/operators.yaml is scatter_conv_state, so that is the
+marker and the name the record is stored under. The shapes live in this file,
+once, for both vendors. On Hygon the benchmark measures the version
+GET_FLAGGEMS_VERSION selects, v0 by default, as the operator does.
+"""
+
+import os
 from typing import Generator
 
 import pytest
@@ -21,7 +30,9 @@ import flaggems_vllm
 
 from . import base
 
-torch_npu = pytest.importorskip("torch_npu")
+ON_ASCEND = flaggems_vllm.vendor_name == "ascend"
+if ON_ASCEND:
+    torch_npu = pytest.importorskip("torch_npu")
 
 # Production context: GLM-5.3-Flash-W8A8 serving profile (random 16k-in /
 # 1k-out @ 4-way concurrency, TP16 + EP16, MTP spec=3).  Shape source:
@@ -67,6 +78,11 @@ class KdaConvScatterBenchmark(base.Benchmark):
             flat[torch.randperm(N, device="cpu")[: N // 4].to(self.device)] = -1
             yield cstate, flat, staged
 
+    def record_shapes(self, cstate, flat, staged):
+        if ON_ASCEND:
+            return super().record_shapes(cstate, flat, staged)
+        return (cstate.shape[0], flat.numel(), *staged.shape[1:])
+
 
 def _torch_scatter(cstate, flat, staged):
     """The full replaced sentinel chain (not a bare index_copy_): arange +
@@ -90,11 +106,19 @@ def _gems_scatter(cstate, flat, staged):
 
 
 @pytest.mark.scatter_conv_state
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="targets Ascend")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in {"ascend", "hygon"},
+    reason="scatter_conv_state targets Ascend and Hygon",
+)
 def test_scatter_conv_state_perf():
-    KdaConvScatterBenchmark(
+    benchmark = KdaConvScatterBenchmark(
         op_name="scatter_conv_state",
         torch_op=_torch_scatter,
         gems_op=_gems_scatter,
         dtypes=[torch.bfloat16],
-    ).run()
+    )
+    if flaggems_vllm.vendor_name == "hygon":
+        benchmark.shape_desc += (
+            f" at GET_FLAGGEMS_VERSION={os.environ.get('GET_FLAGGEMS_VERSION', 'v0')}"
+        )
+    benchmark.run()

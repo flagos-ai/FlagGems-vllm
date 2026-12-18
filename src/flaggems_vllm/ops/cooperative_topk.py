@@ -388,6 +388,8 @@ def _cooperative_topk_impl(
                 raise ValueError(f"{name} must not overlap {other}")
     if rows == 0:
         return
+    if logits.device.type == "npu" and width > 1048577:
+        raise NotImplementedError("Ascend cooperative_topk supports width <= 1048577")
 
     with runtime.torch_device_fn.device(logits.device):
         # Keep the default tile bound at 8192; vendor limits can extend the
