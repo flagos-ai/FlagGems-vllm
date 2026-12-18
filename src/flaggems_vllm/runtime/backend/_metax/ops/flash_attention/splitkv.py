@@ -1254,7 +1254,11 @@ def _residual_worklist(
     UPPER: tl.constexpr,
     RATIO: tl.constexpr,
     BM: tl.constexpr,
+    prefill_desc=None,
+    MIXED_RESIDUAL: tl.constexpr = False,
 ):
+    if MIXED_RESIDUAL and tl.load(prefill_desc) < 0:
+        return
     bid = tl.program_id(0)
     b = tl.arange(0, R)
     start = tl.load(CU + b, b <= B, other=0)
@@ -1285,6 +1289,8 @@ def launch_d256_tn_compact_splitkv(
     num_splits,
     block_m=32,
     block_n=128,
+    short_cu=None,
+    prefill_desc=None,
 ):
     """Run packed partials and FP32 merge with a validated private tile."""
     assert (
@@ -1358,6 +1364,8 @@ def launch_d256_tn_compact_splitkv(
     head_programs = num_heads // params.h_hk_ratio
     original_out = params.o_ptr
     original_lse = params.softmax_lse_ptr
+    mixed_residual = prefill_desc is not None
+    cu_q = short_cu if mixed_residual else params.cu_seqlens_q_ptr
     out_splits = torch.empty(
         (num_splits, total_q, num_heads, 256),
         dtype=torch.float32,
@@ -1425,13 +1433,15 @@ def launch_d256_tn_compact_splitkv(
         )
         work = torch.empty((upper, 2), dtype=torch.int32, device=params.q_ptr.device)
         _residual_worklist[batch_size,](
-            params.cu_seqlens_q_ptr,
+            cu_q,
             work,
             batch_size,
             triton.next_power_of_2(batch_size + 1),
             upper,
             params.h_hk_ratio,
             cfg["BLOCK_M"],
+            prefill_desc=prefill_desc,
+            MIXED_RESIDUAL=mixed_residual,
             num_warps=1,
         )
         cfg["COMPACT_WORKLIST"] = True
@@ -1453,7 +1463,7 @@ def launch_d256_tn_compact_splitkv(
             out_splits.stride(2),
             params.scale_softmax,
             params.scale_softmax_log2,
-            params.cu_seqlens_q_ptr,
+            cu_q,
             params.cu_seqlens_k_ptr,
             params.seqused_k_ptr,
             params.is_cu_seqlens_k,
@@ -1466,6 +1476,9 @@ def launch_d256_tn_compact_splitkv(
             params.k_page_stride,
             params.v_ptr.stride(0),
             work,
+            mixed_prefill_desc=prefill_desc,
+            source_cu_q=params.cu_seqlens_q_ptr if mixed_residual else None,
+            MIXED_RESIDUAL=mixed_residual,
             **cfg,
         )
     merge = _d256_tn_compact_splitkv_merge_kernel[total_q, num_heads]
@@ -1482,6 +1495,10 @@ def launch_d256_tn_compact_splitkv(
         num_splits,
         triton.next_power_of_2(num_splits),
         256,
+        prefill_desc=prefill_desc,
+        prefill_q=params.seqlen_q if mixed_residual else 0,
+        output_total_q=params.total_q,
+        MIXED_RESIDUAL=mixed_residual,
         num_warps=4 if num_splits > 32 else 1,
         num_stages=1,
     )
@@ -1489,7 +1506,7 @@ def launch_d256_tn_compact_splitkv(
 
 
 @libentry()
-@triton.jit(do_not_specialize=["total_q"])
+@triton.jit(do_not_specialize=["total_q", "prefill_q", "output_total_q"])
 def _d256_tn_compact_splitkv_merge_kernel(
     out_ptr,
     lse_ptr,
@@ -1503,8 +1520,20 @@ def _d256_tn_compact_splitkv_merge_kernel(
     NUM_SPLITS: tl.constexpr,
     MAX_N_SPLITS: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    prefill_desc=None,
+    prefill_q=0,
+    output_total_q=0,
+    MIXED_RESIDUAL: tl.constexpr = False,
 ):
     q_idx = tl.program_id(0)
+    output_row = q_idx
+    if MIXED_RESIDUAL:
+        prefill_start = tl.load(prefill_desc + 1)
+        if prefill_start < 0:
+            return
+        output_row += tl.where(q_idx >= prefill_start, prefill_q, 0)
+    else:
+        output_total_q = total_q
     head_idx = tl.program_id(1)
     split_idx = tl.arange(0, MAX_N_SPLITS)
     split_mask = split_idx < NUM_SPLITS
@@ -1528,9 +1557,9 @@ def _d256_tn_compact_splitkv_merge_kernel(
         other=0.0,
     )
     out = tl.sum(weights[:, None] * split_out, axis=0)
-    out_offsets = q_idx * o_row_stride + head_idx * o_head_stride + col
+    out_offsets = output_row * o_row_stride + head_idx * o_head_stride + col
     tl.store(out_ptr + out_offsets, out, mask=col < d)
     merged_lse = tl.where(
         has_valid_lse, tl.log(safe_scale_sum) + safe_max_lse, float("-inf")
     )
-    tl.store(lse_ptr + head_idx * total_q + q_idx, merged_lse)
+    tl.store(lse_ptr + head_idx * output_total_q + output_row, merged_lse)

@@ -73,19 +73,26 @@ def _single_prefill_gather(
     K_HEAD_STRIDE: tl.constexpr = 0,
     V_HEAD_STRIDE: tl.constexpr = 0,
     BATCHED_HEADS: tl.constexpr = 0,
+    batch_start=0,
+    head_start=0,
 ):
     if BATCHED_HEADS:
-        bid = tl.program_id(2)
-        KC += bid * BATCHED_HEADS * PAD * 256
-        VC += bid * BATCHED_HEADS * PAD * 256
+        slot = tl.program_id(2)
+        bid = batch_start + slot
+        KC += slot * BATCHED_HEADS * PAD * 256
+        VC += slot * BATCHED_HEADS * PAD * 256
     else:
         bid = tl.load(DESC)
         if bid < 0:
             return
     length = tl.load(USED + bid)
+    if BATCHED_HEADS:
+        staged_length = tl.cdiv(length, 128) * 128
+        if tl.program_id(0) * (BLOCK // 256) >= staged_length:
+            return
     kv_head = tl.program_id(1)
-    K += kv_head * K_HEAD_STRIDE
-    V += kv_head * V_HEAD_STRIDE
+    K += (head_start + kv_head) * K_HEAD_STRIDE
+    V += (head_start + kv_head) * V_HEAD_STRIDE
     KC += kv_head * PAD * 256
     VC += kv_head * PAD * 256
     x = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -268,6 +275,11 @@ def flash_varlen_fwd_d256_tn_single_prefill_kernel(
     PAD_Q: tl.constexpr = 0,
     RAW_Q: tl.constexpr = False,
     STAGED_SINGLE: tl.constexpr = False,
+    batch_start=0,
+    batch_end=0,
+    CHUNKED: tl.constexpr = False,
+    head_start=0,
+    STAGED_KV_HEADS: tl.constexpr = 0,
 ):
     tl.static_assert(
         BLOCK_K == 128 and QK_BLOCK_K == 64 and (BLOCK_N == 128),
@@ -284,7 +296,8 @@ def flash_varlen_fwd_d256_tn_single_prefill_kernel(
             task_pid = tl.num_programs(2) - 1 - task_pid
         else:
             task_pid = tl.num_programs(0) - 1 - task_pid
-    hid = head_pid
+    groups_per_kv: tl.constexpr = HEAD_RATIO // PACK_GROUP
+    hid = head_pid + head_start * groups_per_kv
     if STAGED_SINGLE:
         bid = 0
         m_block = task_pid
@@ -292,6 +305,8 @@ def flash_varlen_fwd_d256_tn_single_prefill_kernel(
         descriptor_offset = task_pid * 2
         bid = tl.load(worklist_ptr + descriptor_offset).to(tl.int32)
         if bid < 0:
+            return
+        if CHUNKED and (bid < batch_start or bid >= batch_end):
             return
         m_block = tl.load(worklist_ptr + descriptor_offset + 1).to(tl.int32)
     else:
@@ -311,7 +326,7 @@ def flash_varlen_fwd_d256_tn_single_prefill_kernel(
     clamp_q: tl.constexpr = RAW_Q and PAGE_SIZE == 16
     q_row = tl.minimum(row_idx, q_len - 1) if clamp_q else row_idx
     query_head = hid * PACK_GROUP + packed_row % PACK_GROUP
-    kv_head = hid // (HEAD_RATIO // PACK_GROUP)
+    kv_head = hid // groups_per_kv
     q_block_end = tl.cdiv((m_block + 1) * BLOCK_M, PACK_GROUP)
     n_block_min = 0
     n_block_max = min(
@@ -325,12 +340,13 @@ def flash_varlen_fwd_d256_tn_single_prefill_kernel(
     q_base = q_ptr
     if COMPACT_WORKLIST:
         q_base += q_bos * (q_row_stride if RAW_Q else NUM_HEADS * QK_BLOCK_K)
-        kv_batch_offset = bid * (NUM_HEADS // HEAD_RATIO) * PAD_K * 256
+        kv_slot = bid - batch_start if CHUNKED else bid
+        kv_batch_offset = kv_slot * STAGED_KV_HEADS * PAD_K * 256
         k_ptr += kv_batch_offset
         v_ptr += kv_batch_offset
     o_base = o_ptr + q_bos * o_row_stride
-    k_base = k_ptr + kv_head * k_head_stride
-    v_base = v_ptr + kv_head * v_head_stride
+    k_base = k_ptr + (kv_head - head_start) * k_head_stride
+    v_base = v_ptr + (kv_head - head_start) * v_head_stride
     page_table_ptr += bid * page_table_batch_stride
     d_idx = tl.arange(0, BLOCK_K)
     output_d_offset = 0
@@ -1104,13 +1120,9 @@ def _launch_tp2_mixed_query_group(params, *, num_splits, fallback):
     tp14 = heads in (4, 16)
     pad = triton.cdiv(min(max_k, max_q + 2048), 128) * 128 if tp14 else 67584
     group = min(head_ratio, 4) if tp14 else head_ratio
-    desc = torch.empty((1,), dtype=torch.int32, device=q.device)
+    desc = torch.empty((2,), dtype=torch.int32, device=q.device)
     dcu = torch.empty((b + 1,), dtype=torch.int32, device=q.device)
     fcu = torch.empty_like(dcu)
-    du = torch.empty((b,), dtype=torch.int32, device=q.device)
-    dq = torch.empty((short_total, heads, 256), dtype=q.dtype, device=q.device)
-    do = torch.empty_like(dq)
-    row_map = torch.empty((short_total,), dtype=torch.int32, device=q.device)
     kc = torch.empty((kv_heads, pad, 256), dtype=k.dtype, device=k.device)
     vc = torch.empty_like(kc)
     pad_q = 16384
@@ -1121,7 +1133,6 @@ def _launch_tp2_mixed_query_group(params, *, num_splits, fallback):
         used,
         desc,
         dcu,
-        du,
         fcu,
         b,
         triton.next_power_of_2(b + 1),
@@ -1165,62 +1176,19 @@ def _launch_tp2_mixed_query_group(params, *, num_splits, fallback):
         num_stages=1,
         HEADS=heads,
     )
-    _build_short_row_map[b,](cu, dcu, desc, row_map, short_total, num_warps=1)
-    _mapped_short_q[triton.cdiv(short_total * heads * 256, 1024),](
-        q,
-        dq,
-        desc,
-        row_map,
-        q.stride(0),
-        q.stride(1),
-        short_total,
-        heads,
-        1024,
-        num_warps=4,
-    )
     from flaggems_vllm.runtime.backend._metax.ops.flash_attention.splitkv import (
-        launch_d256_tn_compact_splitkv as launch_d256_tn_splitkv,
+        launch_d256_tn_compact_splitkv,
     )
 
-    dl = torch.empty((heads, short_total), dtype=torch.float32, device=q.device)
-    residual = copy.copy(params)
-    residual.q_ptr = dq
-    residual.o_ptr = do
-    residual.softmax_lse_ptr = dl
-    residual.cu_seqlens_q_ptr = dcu
-    residual.seqused_k_ptr = du
-    residual.cu_seqlens_k_ptr = None
-    residual.is_cu_seqlens_k = False
-    residual.total_q = short_total
-    residual.seqlen_q = short_total
-    residual.q_row_stride = dq.stride(0)
-    residual.q_head_stride = dq.stride(1)
-    residual.o_row_stride = do.stride(0)
-    residual.o_head_stride = do.stride(1)
-    launch_d256_tn_splitkv(
-        residual,
+    launch_d256_tn_compact_splitkv(
+        params,
         max_seqlen_q=short_total,
         batch_size=b,
         num_heads=heads,
         total_q=short_total,
         num_splits=8,
-    )
-    _mapped_short_scatter[triton.cdiv(short_total * heads * 256, 1024),](
-        out,
-        lse,
-        do,
-        dl,
-        desc,
-        row_map,
-        out.stride(0),
-        out.stride(1),
-        total,
-        dl.stride(0),
-        dl.stride(1),
-        short_total,
-        heads,
-        1024,
-        num_warps=4,
+        short_cu=dcu,
+        prefill_desc=desc,
     )
     scenario = tn_compile_scenario(q, kc, vc, out, lse, cu, used, table, desc)
     kernel = flash_varlen_fwd_d256_tn_single_prefill_kernel
@@ -1284,86 +1252,12 @@ def _launch_tp2_mixed_query_group(params, *, num_splits, fallback):
     return result
 
 
-@triton.jit(do_not_specialize=["HOST_SHORT"])
-def _build_short_row_map(CU, DCU, DESC, MAP, HOST_SHORT):
-    if tl.load(DESC) < 0:
-        return
-    b = tl.program_id(0)
-    start = tl.load(CU + b)
-    length = tl.load(CU + b + 1) - start
-    if length <= 0 or length > HOST_SHORT:
-        return
-    dst = tl.load(DCU + b)
-    if length == 1:
-        tl.store(MAP + dst, start)
-    else:
-        r = tl.arange(0, 128)
-        for offset in tl.range(0, length, 128):
-            tl.store(MAP + dst + offset + r, start + offset + r, offset + r < length)
-
-
-@triton.jit(do_not_specialize=["ROWS"])
-def _mapped_short_q(
-    Q,
-    DQ,
-    DESC,
-    MAP,
-    QR: tl.constexpr,
-    QH: tl.constexpr,
-    ROWS,
-    HEADS: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    if tl.load(DESC) < 0:
-        return
-    x = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    row = x // (HEADS * 256)
-    hd = x % (HEADS * 256)
-    original = tl.load(MAP + row, row < ROWS, other=0).to(tl.int64)
-    value = tl.load(
-        Q + original * QR + hd // 256 * QH + hd % 256, row < ROWS, other=0.0
-    )
-    tl.store(DQ + x, value, row < ROWS)
-
-
-@triton.jit(do_not_specialize=["ROWS", "DH", "TOTAL"])
-def _mapped_short_scatter(
-    O,
-    L,
-    DO,
-    DL,
-    DESC,
-    MAP,
-    OR: tl.constexpr,
-    OH: tl.constexpr,
-    TOTAL,
-    DH,
-    DR: tl.constexpr,
-    ROWS,
-    HEADS: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    if tl.load(DESC) < 0:
-        return
-    x = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    row = x // (HEADS * 256)
-    hd = x % (HEADS * 256)
-    head = hd // 256
-    original = tl.load(MAP + row, row < ROWS, other=0).to(tl.int64)
-    value = tl.load(DO + x, row < ROWS, other=0.0)
-    tl.store(O + original * OR + head * OH + hd % 256, value, row < ROWS)
-    mask = (row < ROWS) & (hd % 256 == 0)
-    value_l = tl.load(DL + head * DH + row * DR, mask, other=0.0)
-    tl.store(L + head * TOTAL + original, value_l, mask)
-
-
 @triton.jit(do_not_specialize=["B", "HOST_SHORT", "HOST_Q"])
 def _select_mixed_prefill(
     CU,
     USED,
     DESC,
     DCU,
-    DU,
     FCU,
     B,
     R: tl.constexpr,
@@ -1391,8 +1285,9 @@ def _select_mixed_prefill(
         big_k = tl.max(tl.where(large, used, 0), 0)
         valid = valid & (big_k <= PREFILL_K_CAP)
     tl.store(DESC, tl.where(valid, bid, -1))
-    tl.store(DU + b, tl.where(short & valid, used, 0), b < B)
-    length = tl.where(valid, tl.where(short, q, 0), tl.where(b == 0, HOST_SHORT, 0))
+    prefill_start = tl.sum(tl.where(large, start, 0), 0)
+    tl.store(DESC + 1, tl.where(valid, prefill_start, -1))
+    length = tl.where(valid & short, q, 0)
     prefix = tl.cumsum(length, 0) - length
     tl.store(DCU + b, prefix, b <= B)
     tl.store(FCU + b, tl.where(valid, 0, start), b <= B)
@@ -1420,13 +1315,19 @@ def launch_staged_worklist(params, *, block_m=64, pack_group=None):
     pad_q = triton.cdiv(total + block_m // group - 1, 128) * 128
     tile_q = block_m // group
     tiles = triton.cdiv(total, tile_q) + batch - 1
-    q_elements = 0 if raw_q else heads * pad_q
-    staged_elements = (2 * batch * kv_heads * pad_k + q_elements) * params.d
-    medium_bf16 = q.dtype == torch.bfloat16 and 4096 <= params.seqlen_q <= 4608
-    workspace_mib = 272 * kv_heads if medium_bf16 else 256
-    if staged_elements * q.element_size() + tiles * 8 > workspace_mib * 1024 * 1024:
+    q_bytes = 0 if raw_q else heads * pad_q * params.d * q.element_size()
+    worklist_bytes = tiles * 8 if batch > 1 else 0
+    workspace_bytes = 288 * 1024 * 1024 - q_bytes - worklist_bytes
+    kv_head_bytes = 2 * pad_k * params.d * k.element_size()
+    slots = workspace_bytes // kv_head_bytes
+    staged_heads = max(1, min(kv_heads, slots // batch))
+    chunk_size = min(batch, slots // staged_heads)
+    if chunk_size <= 0 or triton.cdiv(batch, chunk_size) > 3:
         return None
-    kc = torch.empty((batch, kv_heads, pad_k, 256), dtype=k.dtype, device=q.device)
+    medium_bf16 = q.dtype == torch.bfloat16 and 4096 <= params.seqlen_q <= 4608
+    kc = torch.empty(
+        (chunk_size, staged_heads, pad_k, 256), dtype=k.dtype, device=q.device
+    )
     vc = torch.empty_like(kc)
     qc = (
         q
@@ -1455,28 +1356,6 @@ def launch_staged_worklist(params, *, block_m=64, pack_group=None):
     if params.block_size == 16 and medium_bf16:
         kv_gather_tile = 8192
     q_gather_tile = 1024
-    _single_prefill_gather[(triton.cdiv(pad_k * 256, kv_gather_tile), kv_heads, batch)](
-        k,
-        v,
-        kc,
-        vc,
-        table,
-        used,
-        table,
-        k.stride(0),
-        v.stride(0),
-        k.stride(1),
-        v.stride(1),
-        table.stride(0),
-        pad_k,
-        kv_gather_tile,
-        num_warps=4,
-        num_stages=1,
-        PAGE_SIZE=params.block_size,
-        K_HEAD_STRIDE=k.stride(2),
-        V_HEAD_STRIDE=v.stride(2),
-        BATCHED_HEADS=kv_heads,
-    )
     if not raw_q:
         _single_prefill_gather_q[(triton.cdiv(pad_q * heads * 256, q_gather_tile),)](
             q,
@@ -1493,57 +1372,100 @@ def launch_staged_worklist(params, *, block_m=64, pack_group=None):
             TOTAL_Q=total,
         )
     lse = params.softmax_lse_ptr
-    return flash_varlen_fwd_d256_tn_single_prefill_kernel[(tiles, 1, heads // group)](
-        table,
-        qc,
-        kc,
-        vc,
-        out,
-        lse,
-        q.stride(0),
-        256,
-        256,
-        q.stride(1),
-        pad_k * 256,
-        pad_k * 256,
-        out.stride(0),
-        out.stride(1),
-        params.scale_softmax,
-        params.scale_softmax_log2,
-        cu,
-        None,
-        used,
-        False,
-        True,
-        heads,
-        params.h_hk_ratio,
-        total,
-        params.seqlen_q,
-        params.seqlen_k,
-        table,
-        table.stride(0),
-        0,
-        0,
-        worklist,
-        COMPACT_WORKLIST=True,
-        GRID_ORDER=0,
-        REVERSE_Q_TILES=True,
-        BLOCK_M=block_m,
-        BLOCK_N=128,
-        BLOCK_K=128,
-        QK_BLOCK_K=64,
-        num_warps=4,
-        num_stages=4,
-        PACK_GROUP=group,
-        TN_SCENARIO=scenario,
-        PAGE_SIZE=params.block_size,
-        MASK_K_TAIL=False,
-        RAW_Q=raw_q,
-        STAGED_SINGLE=batch == 1,
-        PAD_K=pad_k,
-        PAD_Q=pad_q,
-        pipeline="cpasync",
-        scenario=scenario,
-        inner_stages=(0, 0),
-        pipeline_load_num=-1,
-    )
+    groups_per_kv = params.h_hk_ratio // group
+    for head_start in range(0, kv_heads, staged_heads):
+        heads_in_chunk = min(staged_heads, kv_heads - head_start)
+        for batch_end in range(batch, 0, -chunk_size):
+            batch_start = max(batch_end - chunk_size, 0)
+            _single_prefill_gather[
+                (
+                    triton.cdiv(pad_k * 256, kv_gather_tile),
+                    heads_in_chunk,
+                    batch_end - batch_start,
+                )
+            ](
+                k,
+                v,
+                kc,
+                vc,
+                table,
+                used,
+                table,
+                k.stride(0),
+                v.stride(0),
+                k.stride(1),
+                v.stride(1),
+                table.stride(0),
+                pad_k,
+                kv_gather_tile,
+                num_warps=4,
+                num_stages=1,
+                PAGE_SIZE=params.block_size,
+                K_HEAD_STRIDE=k.stride(2),
+                V_HEAD_STRIDE=v.stride(2),
+                BATCHED_HEADS=staged_heads,
+                batch_start=batch_start,
+                head_start=head_start,
+            )
+            result = flash_varlen_fwd_d256_tn_single_prefill_kernel[
+                (tiles, 1, heads_in_chunk * groups_per_kv)
+            ](
+                table,
+                qc,
+                kc,
+                vc,
+                out,
+                lse,
+                q.stride(0),
+                256,
+                256,
+                q.stride(1),
+                pad_k * 256,
+                pad_k * 256,
+                out.stride(0),
+                out.stride(1),
+                params.scale_softmax,
+                params.scale_softmax_log2,
+                cu,
+                None,
+                used,
+                False,
+                True,
+                heads,
+                params.h_hk_ratio,
+                total,
+                params.seqlen_q,
+                params.seqlen_k,
+                table,
+                table.stride(0),
+                0,
+                0,
+                worklist,
+                COMPACT_WORKLIST=True,
+                GRID_ORDER=0,
+                REVERSE_Q_TILES=True,
+                BLOCK_M=block_m,
+                BLOCK_N=128,
+                BLOCK_K=128,
+                QK_BLOCK_K=64,
+                num_warps=4,
+                num_stages=4,
+                PACK_GROUP=group,
+                TN_SCENARIO=scenario,
+                PAGE_SIZE=params.block_size,
+                MASK_K_TAIL=False,
+                RAW_Q=raw_q,
+                STAGED_SINGLE=batch == 1,
+                batch_start=batch_start,
+                batch_end=batch_end,
+                CHUNKED=chunk_size < batch,
+                head_start=head_start,
+                STAGED_KV_HEADS=staged_heads,
+                PAD_K=pad_k,
+                PAD_Q=pad_q,
+                pipeline="cpasync",
+                scenario=scenario,
+                inner_stages=(0, 0),
+                pipeline_load_num=-1,
+            )
+    return result
