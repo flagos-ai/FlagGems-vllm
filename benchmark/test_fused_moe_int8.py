@@ -47,9 +47,9 @@ _INT8_UNSUPPORTED = {
 
 VENDOR = flaggems_vllm.vendor_name
 
-# The production INT8 W8A8 layer is shared by these vendors. Ascend is
-# intentionally left out because it uses a different vLLM API.
-_PRODUCTION_BASELINE_VENDORS = {"nvidia", "hygon", "metax", "thead"}
+# The production INT8 W8A8 layer is shared by these vendors. Ascend has a
+# dedicated adapter below; MetaX uses MacaCompressedTensorsConfig.
+_PRODUCTION_BASELINE_VENDORS = {"nvidia", "hygon", "metax", "thead", "ascend"}
 
 _CACHE = {
     "key": None,
@@ -164,10 +164,10 @@ def _hygon_production_available():
     return _HYGON_PRODUCTION_AVAILABLE
 
 
-def _hygon_make_vllm_config():
-    """Build a synthetic config for the HCU production FusedMoE layer."""
-    if "hygon_vllm_config" in _CACHE:
-        return _CACHE["hygon_vllm_config"]
+def _make_synthetic_vllm_config():
+    """Build a synthetic config for standalone production FusedMoE layers."""
+    if "vllm_config" in _CACHE:
+        return _CACHE["vllm_config"]
 
     from vllm.config import ModelConfig, VllmConfig
 
@@ -197,9 +197,9 @@ def _hygon_make_vllm_config():
         max_model_len=128,
         trust_remote_code=True,
     )
-    _CACHE["hygon_model_dir"] = model_dir
-    _CACHE["hygon_vllm_config"] = VllmConfig(model_config=model_config)
-    return _CACHE["hygon_vllm_config"]
+    _CACHE["model_dir"] = model_dir
+    _CACHE["vllm_config"] = VllmConfig(model_config=model_config)
+    return _CACHE["vllm_config"]
 
 
 def _release_hygon_layer():
@@ -234,7 +234,7 @@ def _build_int8_layer(
     _init_workspace()
     _register_vendor_plugins()
     if vendor == "hygon":
-        ctx = _hygon_make_vllm_config()
+        ctx = _make_synthetic_vllm_config()
         if hasattr(ctx, "kernel_config"):
             try:
                 ctx.kernel_config.moe_backend = "aiter"
@@ -441,11 +441,206 @@ def metax_int8_moe_op(
     )
 
 
+_ASCEND_FUSED_GMM_MAX_N = 10240
+_ASCEND_CACHE = {
+    "key": None,
+    "layer": None,
+    "method": None,
+    "comm": None,
+    "ctx": None,
+}
+
+
+def _release_ascend_int8_layer():
+    _ASCEND_CACHE.update(layer=None, method=None, comm=None)
+    gc.collect()
+    torch.npu.empty_cache()
+
+
+def _build_ascend_int8_layer(
+    hidden_states, w1, w2, topk_ids, w1_scale, w2_scale
+):
+    """Prepare the single-rank W8A8_DYNAMIC AllGather production path."""
+    import torch_npu  # noqa: F401
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+    )
+    from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
+    from vllm_ascend.ops.fused_moe.moe_comm_method import AllGatherCommImpl
+    from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import (
+        AscendW8A8DynamicFusedMoEMethod,
+    )
+    from vllm_ascend.utils import enable_custom_op
+
+    torch.npu.config.allow_internal_format = True
+    if not enable_custom_op():
+        raise RuntimeError("vllm-ascend runtime custom ops are unavailable")
+
+    ctx = _ASCEND_CACHE["ctx"]
+    if ctx is None:
+        ctx = _make_synthetic_vllm_config()
+        init_ascend_config(ctx)
+        _ASCEND_CACHE["ctx"] = ctx
+    ascend_config = get_ascend_config()
+    if ascend_config.enable_fused_mc2 != 0:
+        raise RuntimeError("The standalone INT8 baseline requires enable_fused_mc2=0")
+    if not ascend_config.ascend_fusion_config.fusion_ops_gmmswigluquant:
+        raise RuntimeError("The INT8 baseline requires fused GMM+SwiGLU+quant")
+
+    num_experts = w1.shape[0]
+    hidden_size = w2.shape[1]
+    intermediate_size = w2.shape[2]
+    topk = topk_ids.shape[1]
+    dtype = hidden_states.dtype
+    parallel_config = FusedMoEParallelConfig(
+        tp_size=1,
+        pcp_size=1,
+        dp_size=1,
+        ep_size=1,
+        tp_rank=0,
+        pcp_rank=0,
+        dp_rank=0,
+        ep_rank=0,
+        sp_size=1,
+        use_ep=False,
+        all2all_backend="",
+        enable_eplb=False,
+    )
+    moe_config = FusedMoEConfig(
+        num_experts=num_experts,
+        experts_per_token=topk,
+        hidden_dim=hidden_size,
+        intermediate_size=intermediate_size,
+        num_local_experts=num_experts,
+        num_logical_experts=num_experts,
+        activation=MoEActivation.SILU,
+        device=hidden_states.device,
+        routing_method=RoutingMethodType.Default,
+        moe_parallel_config=parallel_config,
+        in_dtype=dtype,
+    )
+
+    class AscendW8A8DynamicMethod(AscendW8A8DynamicFusedMoEMethod):
+        def supports_fused_activation(self, activation):
+            return self.use_fusion and super().supports_fused_activation(activation)
+
+    # __init__ requires an initialized MC2 process group, which a standalone
+    # single-rank benchmark does not have. Initialize only the attributes used
+    # by this AllGather adapter.
+    method = AscendW8A8DynamicMethod.__new__(AscendW8A8DynamicMethod)
+    # Observed with CANN 9.2.1 and torch_npu 2.10.0.post7 on Ascend 910B4;
+    # this is a software-stack limit, not a universal Ascend hardware limit.
+    method.use_fusion = w1.shape[1] <= _ASCEND_FUSED_GMM_MAX_N
+    method.dynamic_eplb = False
+    method.use_expert_weight_list = False
+    method.in_dtype = dtype
+    method.moe_all_to_all_group_name = ""
+    print(
+        "[INT8 baseline] Ascend W8A8_DYNAMIC path:",
+        "fused GMM+SwiGLU+quant" if method.use_fusion else "unfused GMM+SwiGLU+quant",
+    )
+
+    layer = torch.nn.Module()
+    layer.moe_config = moe_config
+    for name, value in method.get_weight(
+        num_experts, intermediate_size, hidden_size, dtype
+    ).items():
+        parameter = torch.nn.Parameter(
+            value.to(hidden_states.device), requires_grad=False
+        )
+        layer.register_parameter(name, parameter)
+    for name, value in method.get_dynamic_quant_param(
+        num_experts, intermediate_size, hidden_size, dtype
+    ).items():
+        if name.endswith("_offset"):
+            value.zero_()
+        parameter = torch.nn.Parameter(
+            value.to(hidden_states.device), requires_grad=False
+        )
+        layer.register_parameter(name, parameter)
+    layer.activation = "silu"
+    layer.apply_router_weight_on_input = False
+    layer.ascend_expert_map = None
+    layer.global_redundant_expert_num = 0
+    layer.ascend_mc2_mask = None
+    layer.ascend_pertoken_scale = None
+
+    with set_current_vllm_config(ctx):
+        layer.w13_weight.data.copy_(w1)
+        layer.w2_weight.data.copy_(w2)
+        layer.w13_weight_scale.data.copy_(w1_scale.unsqueeze(-1))
+        layer.w2_weight_scale.data.copy_(w2_scale.unsqueeze(-1))
+        method.process_weights_after_loading(layer)
+
+    _ASCEND_CACHE.update(
+        layer=layer,
+        method=method,
+        comm=AllGatherCommImpl(moe_config),
+    )
+
+
+def ascend_int8_moe_op(
+    hidden_states, w1, w2, topk_weights, topk_ids, w1_scale, w2_scale
+):
+    """Run vllm-ascend's production W8A8_DYNAMIC FusedMoE path."""
+    from vllm.config import set_current_vllm_config
+    from vllm.forward_context import set_forward_context
+    from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+
+    key = (
+        hidden_states.shape[0],
+        w1.shape,
+        w2.shape,
+        topk_ids.shape[1],
+        hidden_states.dtype,
+        w1.data_ptr(),
+        w2.data_ptr(),
+        w1_scale.data_ptr(),
+        w2_scale.data_ptr(),
+    )
+    if key != _ASCEND_CACHE["key"]:
+        _release_ascend_int8_layer()
+        _build_ascend_int8_layer(
+            hidden_states, w1, w2, topk_ids, w1_scale, w2_scale
+        )
+        _ASCEND_CACHE["key"] = key
+
+    experts = _ASCEND_CACHE["layer"]
+    method = _ASCEND_CACHE["method"]
+    ctx = _ASCEND_CACHE["ctx"]
+    with torch.no_grad(), set_current_vllm_config(ctx), set_forward_context(None, ctx):
+        old_comm_type = _EXTRA_CTX.moe_comm_type
+        old_comm_method = _EXTRA_CTX.moe_comm_method
+        old_use_mega_moe = _EXTRA_CTX.use_mega_moe
+        try:
+            _EXTRA_CTX.moe_comm_type = MoECommType.ALLGATHER
+            _EXTRA_CTX.moe_comm_method = _ASCEND_CACHE["comm"]
+            _EXTRA_CTX.use_mega_moe = False
+            result = method.apply(
+                layer=experts,
+                x=hidden_states,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                shared_experts=None,
+                shared_experts_input=None,
+            )
+        finally:
+            _EXTRA_CTX.moe_comm_type = old_comm_type
+            _EXTRA_CTX.moe_comm_method = old_comm_method
+            _EXTRA_CTX.use_mega_moe = old_use_mega_moe
+    return getattr(result, "routed_out", result)
+
+
 PRODUCTION_MOE_VENDORS = {
     "nvidia": nvidia_int8_moe_op,
     "hygon": hygon_int8_moe_op,
     "metax": metax_int8_moe_op,
     "thead": thead_int8_moe_op,
+    "ascend": ascend_int8_moe_op,
 }
 
 
@@ -582,6 +777,11 @@ class FusedMoEINT8Benchmark(base.Benchmark):
             * 0.01
             + 0.001
         )
+        if VENDOR == "ascend":
+            # The production layer stores scales in the model dtype. Give both
+            # implementations the same values after that rounding.
+            w1_scale = w1_scale.to(dtype).to(torch.float32)
+            w2_scale = w2_scale.to(dtype).to(torch.float32)
 
         # Routing
         gating = torch.randn(
@@ -589,10 +789,8 @@ class FusedMoEINT8Benchmark(base.Benchmark):
         )
         topk_weights, topk_ids = torch.topk(torch.softmax(gating, dim=-1), topk, dim=-1)
         topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
-        if VENDOR == "metax":
-            topk_ids = topk_ids.to(torch.int32)
-        else:
-            topk_weights = topk_weights.to(dtype)
+        topk_weights = topk_weights.to(dtype)
+        topk_ids = topk_ids.to(torch.int32)
 
         yield (
             hidden_states,
