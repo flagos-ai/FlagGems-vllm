@@ -28,6 +28,7 @@ import torch
 
 import flaggems_vllm
 from benchmark.test_qsa_sparse_paged_attention import VENDOR_FP8_DTYPES, build_inputs
+from flaggems_vllm.utils.device_info import get_device_capability
 
 from . import conftest as cfg
 
@@ -36,6 +37,11 @@ _generic_qsa_only = pytest.mark.skipif(
     VENDOR in VENDOR_FP8_DTYPES,
     reason="Generic shape coverage; vendor QSA is exercised below on its model layout",
 )
+
+
+def _skip_unsupported_nvidia_fp8(fp8: bool) -> None:
+    if fp8 and VENDOR == "nvidia" and get_device_capability() < (8, 9):
+        pytest.skip("QSA FP8 E4M3 KV cache requires NVIDIA SM89 or newer")
 
 
 def _qsa_sparse_paged_attention_reference(
@@ -331,6 +337,7 @@ def test_qsa_sparse_paged_attention(
     """Compare FlagGems with the vLLM op and its PyTorch reference."""
     if cfg.QUICK_MODE and num_rows not in (1, 32):
         pytest.skip("outside the quick shape set")
+    _skip_unsupported_nvidia_fp8(fp8)
     qsa = pytest.importorskip("vllm.models.qwen4_exp.nvidia.ops.qsa")
     torch.manual_seed(2)
     head_dim = 256
@@ -470,6 +477,7 @@ def test_qsa_sparse_paged_attention_edge_indices(
     a Cartesian product over lengths. Keep both index distributions, cache
     layouts and dtypes because they change indexing or numerical behavior.
     """
+    _skip_unsupported_nvidia_fp8(fp8)
     qsa = pytest.importorskip("vllm.models.qwen4_exp.nvidia.ops.qsa")
     torch.manual_seed(3)
     num_rows, num_query_heads, num_kv_heads = 32, 6, 1
@@ -675,6 +683,7 @@ def test_qsa_sparse_paged_attention_masking_gates_and_strides(
     exercises Q/K/V/output strides; widths cover short and multi-tile rows.
     This test requires no vLLM installation.
     """
+    _skip_unsupported_nvidia_fp8(fp8)
     torch.manual_seed(19)
     device = flaggems_vllm.device
     num_rows, num_kv_heads, page_size = 12, 2, 16
