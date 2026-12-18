@@ -39,6 +39,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.deepseek_v4_attention_fused_q_kv_r
     fused_q_kv_rmsnorm,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.dsv41_o_proj import dsv41_o_proj
+from flaggems_vllm.runtime.backend._hygon.ops.flash_mla import flash_mla
 from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_sparse_fwd_w8a8_int8 import (
     flash_mla_sparse_fwd_w8a8_int8,
 )
@@ -143,6 +144,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.ple_state import ple_state_scatter
 from flaggems_vllm.runtime.backend._hygon.ops.qsa import qwen4_store_qsa_kv_rows
 from flaggems_vllm.runtime.backend._hygon.ops.qsa_mqa import qwen4_qsa_mqa_paged_dot
 from flaggems_vllm.runtime.backend._hygon.ops.qsa_prepare import qsa_prepare
+from flaggems_vllm.runtime.backend._hygon.ops.qsa_sparse_paged_attention import (
+    qsa_sparse_paged_attention_vllm as qsa_sparse_paged_attention,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.quantize_and_insert_k_cache import (
     quantize_and_insert_k_cache,
 )
@@ -189,6 +193,7 @@ __all__ = [
     "cooperative_topk",
     "deep_gemm_fp8_o_proj",
     "dsv41_o_proj",
+    "flash_mla",
     "flash_mla_sparse_fwd_w8a8",
     "flash_mla_sparse_fwd_w8a8_int8",
     "flash_mla_with_kvcache",
@@ -238,6 +243,7 @@ __all__ = [
     "ple_state_scatter_",
     "prepare_megamoe_int8",
     "qsa_prepare",
+    "qsa_sparse_paged_attention",
     "quantize_and_insert_k_cache",
     "quantize_gdn_state_int8",
     "qwen4_compress_norm_mrope_store_groups",

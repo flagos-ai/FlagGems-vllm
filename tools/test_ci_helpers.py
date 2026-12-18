@@ -699,6 +699,20 @@ class RunCiTargetsTest(TemporaryRepositoryTestCase):
         self.assertIn("--iter", commands[0])
         self.assertEqual(commands[0][commands[0].index("--iter") + 1], "1")
 
+    def test_benchmark_command_places_targets_before_conftest_options(self):
+        commands = run_ci_targets.build_commands(
+            {
+                "tests": [],
+                "benchmarks": [
+                    "benchmark/test_a.py",
+                    "benchmark/test_b.py",
+                ],
+            }
+        )
+        cmd = commands[0]
+        self.assertLess(cmd.index("benchmark/test_a.py"), cmd.index("--level"))
+        self.assertLess(cmd.index("benchmark/test_b.py"), cmd.index("--level"))
+
     def test_rejects_unsafe_or_malformed_targets(self):
         with self.assertRaises(ValueError):
             run_ci_targets.load_targets(
