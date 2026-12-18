@@ -30,6 +30,7 @@ from flaggems_vllm.ops.top_k_per_row_prefill import (
     FINAL_SELECT_RADIX,
     _final_select_rank,
 )
+from flaggems_vllm.utils.topk import normalize_decode_seq_lens
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
 _LAUNCH_GEOMETRY = None
@@ -1304,15 +1305,17 @@ def top_k_per_row_decode(
 ):
     """Top-K per row for decode phase of DeepSeek V4.
 
-    Selects top_k indices from a single row of logits using radix-based
-    selection. Only valid elements within [0, seq_lens[0]) are considered.
+    Selects top_k indices from each row's valid prefix using radix selection.
 
     Args:
         logits: [num_rows, vocab_size] float32 tensor.
-        next_n: number of next tokens (unused, kept for API compatibility).
-        seq_lens: [B,] int32 — valid range [0, seq_lens[0]).
+        next_n: number of consecutive query rows per request.
+        seq_lens: int32 lengths, either one exclusive end per query row
+            ([num_rows] or [B, next_n]), or one last-query end per request
+            ([B] or [B, 1]). The latter derives row i's end as
+            seq_lens[i // next_n] - next_n + i % next_n + 1.
         indices: [num_rows, top_k] int32 — output buffer, filled with selected indices.
-        num_rows: must be 1 (decode processes one row at a time).
+        num_rows: number of query rows, equal to logits.shape[0].
         stride0: logits.stride(0).
         stride1: logits.stride(1).
         top_k: number of top elements to select.
@@ -1320,6 +1323,9 @@ def top_k_per_row_decode(
     logger.debug("GEMS TOP_K_PER_ROW_DECODE")
 
     assert num_rows == logits.shape[0]
+    seq_lens, next_n = normalize_decode_seq_lens(seq_lens, next_n, num_rows)
+    if num_rows == 0:
+        return
     vocab_size = logits.shape[1]
     block_size = NUM_THREADS_PER_BLOCK if block_size is None else block_size
     merge_block_size = (

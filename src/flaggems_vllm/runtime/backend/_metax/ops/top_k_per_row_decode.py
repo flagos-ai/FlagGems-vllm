@@ -21,6 +21,7 @@ from importlib import import_module
 import triton
 import triton.language as tl
 
+from flaggems_vllm.utils.topk import normalize_decode_seq_lens
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
 logger = logging.getLogger(__name__)
@@ -219,6 +220,9 @@ def top_k_per_row_decode(
     num_stages_merge = None
     if ensure_tle():
         if _use_sample_path(logits, num_rows, stride1, top_k):
+            # This route bypasses the generic decode entry and its length check.
+            assert num_rows == logits.shape[0]
+            seq_lens, next_n = normalize_decode_seq_lens(seq_lens, next_n, num_rows)
             _prefill_generic.top_k_per_row_sampled(
                 logits,
                 indices,

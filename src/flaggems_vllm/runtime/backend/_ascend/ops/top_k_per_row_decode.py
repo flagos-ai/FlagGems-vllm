@@ -14,7 +14,8 @@
 
 """Ascend-specialized top_k_per_row_decode (DeepSeek V4 sparse attention).
 
-Decode row i selects from the prefix [0, seq_len[i//next_n] - next_n +
+After normalizing per-row ends to next_n=1, row i selects from
+the prefix [0, seq_len[i//next_n] - next_n +
 i%next_n + 1) — exactly the prefill op with row_starts == 0 and per-row
 ends derived from seq_lens.  This module therefore only materializes those
 ranges (one tiny kernel) and forwards to the prefill pipeline, whose
@@ -35,6 +36,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.top_k_per_row_prefill import (
 from flaggems_vllm.runtime.backend._ascend.ops.top_k_per_row_prefill import (
     _top_k_per_row_prefill as _prefill_impl,
 )
+from flaggems_vllm.utils.topk import normalize_decode_seq_lens
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +72,9 @@ def top_k_per_row_decode(
             "ascend top_k_per_row_decode requires TLE custom ops "
             "(triton.experimental.tle)"
         )
+    seq_lens, next_n = normalize_decode_seq_lens(seq_lens, next_n, num_rows)
+    if num_rows == 0:
+        return
     device = logits.device
     row_starts = torch.empty(num_rows, dtype=torch.int32, device=device)
     row_ends = torch.empty(num_rows, dtype=torch.int32, device=device)

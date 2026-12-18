@@ -821,6 +821,7 @@ def _final_select_radix(
     BLOCK_SIZE: tl.constexpr,
     MULTIPLE_BLOCKS_PER_ROW: tl.constexpr,
     NUM_FINAL_ITEMS: tl.constexpr,
+    radix_scratch=None,
 ):
     RADIX_BITS_FINAL: tl.constexpr = 8
     RADIX_SIZE_FINAL: tl.constexpr = 1 << RADIX_BITS_FINAL
@@ -832,14 +833,17 @@ def _final_select_radix(
     zeros = tl.zeros([BLOCK_SIZE], dtype=tl.int32)
     bins = tl.arange(0, RADIX_SIZE_FINAL)
 
-    s_radix_counts = tle.gpu.alloc(
-        [RADIX_SIZE_FINAL],
-        dtype=tl.int32,
-        layout=None,
-        scope=tle.gpu.smem,
-        nv_mma_shared_layout=False,
-    )
-    s_radix_count_ptr = tle.gpu.local_ptr(s_radix_counts, (0,))
+    if radix_scratch is None:
+        s_radix_counts = tle.gpu.alloc(
+            [RADIX_SIZE_FINAL],
+            dtype=tl.int32,
+            layout=None,
+            scope=tle.gpu.smem,
+            nv_mma_shared_layout=False,
+        )
+        s_radix_count_ptr = tle.gpu.local_ptr(s_radix_counts, (0,))
+    else:
+        s_radix_count_ptr = radix_scratch
     radix_count_vec_ptr = s_radix_count_ptr + bins
     base_idx = tl.load(s_found_topk_values_ptr)
     final_cnt = tl.minimum(tl.load(s_final_cnt_ptr), NUM_FINAL_ITEMS)
@@ -1687,6 +1691,19 @@ def _sampled_top_k_per_row_kernel(
                 tl.store(cand_val_ptr + pos, collect_x, mask=collect_keep)
             tl.debug_barrier()
 
+    # On MetaX an outlined radix helper can reuse the caller's live candidate
+    # indices for its histogram. Allocate both in the same scope for decode.
+    if DECODE:
+        radix_counts = tle.gpu.alloc(
+            [1 << 8],
+            dtype=tl.int32,
+            layout=None,
+            scope=tle.gpu.smem,
+            nv_mma_shared_layout=False,
+        )
+        radix_scratch = tle.gpu.local_ptr(radix_counts, (0,))
+    else:
+        radix_scratch = None
     _final_select_radix(
         cand_idx_ptr,
         cand_val_ptr,
@@ -1698,6 +1715,7 @@ def _sampled_top_k_per_row_kernel(
         BLOCK_SIZE=BLOCK,
         MULTIPLE_BLOCKS_PER_ROW=False,
         NUM_FINAL_ITEMS=CAP,
+        radix_scratch=radix_scratch,
     )
     tl.debug_barrier()
 

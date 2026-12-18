@@ -27,6 +27,7 @@ from flag_gems.runtime.backend._evas.utils.entry import libentry
 from triton.language.extra import evas as tl_evas
 
 from flaggems_vllm.runtime import torch_device_fn
+from flaggems_vllm.utils.topk import normalize_decode_seq_lens
 
 from .._cast import cast_tensor
 
@@ -265,10 +266,7 @@ def top_k_per_row_decode(
     logger.debug("GEMS_EVAS TOP_K_PER_ROW_DECODE")
     if num_rows == 0 or top_k == 0:
         return
-    rows_per_request = max(next_n, 1) if seq_lens.ndim == 1 else 1
-    row_ends = seq_lens.reshape(-1)
-    if row_ends.numel() < triton.cdiv(num_rows, rows_per_request):
-        raise ValueError("seq_lens does not cover the requested decode rows")
+    row_ends, rows_per_request = normalize_decode_seq_lens(seq_lens, next_n, num_rows)
     if row_ends.device != logits.device:
         if row_ends.dtype != torch.int32:
             row_ends = torch.tensor(row_ends.tolist(), dtype=torch.int32)
