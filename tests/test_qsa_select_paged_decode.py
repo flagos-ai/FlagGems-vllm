@@ -114,24 +114,16 @@ PRODUCTION_SCENARIOS = QSA_DECODE_SCENARIOS
 if cfg.QUICK_MODE:
     PRODUCTION_SCENARIOS = PRODUCTION_SCENARIOS[:1]
 
-GENERAL_CASES = [
-    (shape, 2048, torch.bfloat16) for shape in VLLM_DECODE_SHAPES
-]
-GENERAL_FP8_CASES = [
-    (shape, 2048, torch.float8_e4m3fn) for shape in VLLM_DECODE_SHAPES
-]
+GENERAL_CASES = [(shape, 2048, torch.bfloat16) for shape in VLLM_DECODE_SHAPES]
+GENERAL_FP8_CASES = [(shape, 2048, torch.float8_e4m3fn) for shape in VLLM_DECODE_SHAPES]
 if not cfg.QUICK_MODE:
     GENERAL_CASES += [
-        ((4, 1, 4, 128), token_topk, torch.bfloat16)
-        for token_topk in (4096, 8192)
+        ((4, 1, 4, 128), token_topk, torch.bfloat16) for token_topk in (4096, 8192)
     ]
     GENERAL_FP8_CASES += [
-        ((4, 1, 4, 128), token_topk, torch.float8_e4m3fn)
-        for token_topk in (4096, 8192)
+        ((4, 1, 4, 128), token_topk, torch.float8_e4m3fn) for token_topk in (4096, 8192)
     ]
-PRODUCTION_CASES = [
-    (scenario, torch.bfloat16) for scenario in PRODUCTION_SCENARIOS
-]
+PRODUCTION_CASES = [(scenario, torch.bfloat16) for scenario in PRODUCTION_SCENARIOS]
 PRODUCTION_FP8_CASES = [
     (scenario, torch.float8_e4m3fn) for scenario in PRODUCTION_SCENARIOS
 ]
