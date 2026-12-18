@@ -40,7 +40,6 @@ from flaggems_vllm.ops.flash_mla_with_kvcache_common import (
     combine_uniform,
     combine_uniform_many,
     dispatch_vendor_sparse,
-    uniform_part_range,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops._flash_mla_musa_common import (
     _BF16_VEC_OPTS,
@@ -692,6 +691,26 @@ def _attention_m1_ws(
 
 
 @triton.jit
+def v32_request_range(
+    part, tiles_per_part, extra_parts, TILES: tl.constexpr, SPLITS: tl.constexpr
+):
+    """Map one nonempty partition to its first and last request and tile offsets."""
+    if SPLITS:
+        first = part // SPLITS
+        first_block = (part % SPLITS) * (TILES // SPLITS)
+        last = first
+        last_block = first_block + (TILES // SPLITS)
+    else:
+        begin_g = part * tiles_per_part + tl.minimum(part, extra_parts)
+        end_g = begin_g + tiles_per_part + (part < extra_parts).to(tl.int32)
+        first = begin_g // TILES
+        first_block = begin_g - first * TILES
+        last = (end_g - 1) // TILES
+        last_block = end_g - last * TILES
+    return first, first_block, last, last_block
+
+
+@triton.jit
 def _produce_v32(
     cache,
     indices,
@@ -703,8 +722,9 @@ def _produce_v32(
     raw_empty,
     rope_empty,
     raw_full,
-    batch,
-    parts,
+    tiles_per_part,
+    extra_parts,
+    EVEN_SPLITS: tl.constexpr,
     stride_i64,
     pages,
     TOPK: tl.constexpr,
@@ -714,12 +734,9 @@ def _produce_v32(
     IS_CONTIG: tl.constexpr,
 ):
     part = tl.program_id(0)
-    begin_g, end_g = _inline(uniform_part_range, (part, batch * TILES, parts))
-    has_work = begin_g < end_g
-    first = tl.where(has_work, begin_g // TILES, 0)
-    first_block = begin_g - first * TILES
-    last = tl.where(has_work, (end_g - 1) // TILES, -1)
-    last_block = end_g - last * TILES
+    first, first_block, last, last_block = _inline(
+        v32_request_range, (part, tiles_per_part, extra_parts, TILES, EVEN_SPLITS)
+    )
     row = tle.gpu.set_layout(tl.arange(0, TOKEN_TILE), tle.gpu.SlicedEncoding(1, _PC))
     source_row = row % 8 * 8 + row // 8
     rr = tle.gpu.set_layout(
@@ -838,8 +855,9 @@ def _consume_v32(
     pempty,
     final,
     done,
-    batch,
-    parts,
+    tiles_per_part,
+    extra_parts,
+    EVEN_SPLITS: tl.constexpr,
     slots,
     score_to_log2,
     TILES: tl.constexpr,
@@ -853,12 +871,9 @@ def _consume_v32(
 ):
     part = tl.program_id(0)
     hg = tl.program_id(1) if HEAD_GROUPS > 1 else 0
-    begin_g, end_g = _inline(uniform_part_range, (part, batch * TILES, parts))
-    has_work = begin_g < end_g
-    first = tl.where(has_work, begin_g // TILES, 0)
-    first_block = begin_g - first * TILES
-    last = tl.where(has_work, (end_g - 1) // TILES, -1)
-    last_block = end_g - last * TILES
+    first, first_block, last, last_block = _inline(
+        v32_request_range, (part, tiles_per_part, extra_parts, TILES, EVEN_SPLITS)
+    )
     h = tl.arange(0, HEADS)
     vcol = tl.arange(0, PV_TILE)
     sink_base = sink + hg * HEADS
@@ -993,8 +1008,9 @@ def _attention_v32_ws(
     out,
     lse,
     sink,
-    batch,
-    parts,
+    tiles_per_part,
+    extra_parts,
+    EVEN_SPLITS: tl.constexpr,
     slots,
     stride_i64,
     pages,
@@ -1072,8 +1088,9 @@ def _attention_v32_ws(
         pempty,
         final,
         done,
-        batch,
-        parts,
+        tiles_per_part,
+        extra_parts,
+        EVEN_SPLITS,
         slots,
         score_to_log2,
         TILES,
@@ -1089,8 +1106,9 @@ def _attention_v32_ws(
         raw_empty,
         rope_empty,
         raw_full,
-        batch,
-        parts,
+        tiles_per_part,
+        extra_parts,
+        EVEN_SPLITS,
         stride_i64,
         pages,
         TOPK,
@@ -1425,6 +1443,11 @@ def sparse_decode_v32(q, kv, indices, *, attn_sink, out, lse, sm_scale, scale_fm
             (head_groups * slots, 64), dtype=torch.float32, device=q.device
         )
     grid = (parts,) if head_groups == 1 else (parts, head_groups)
+    # _choose_v32_parts never returns more partitions than tiles. Specialize
+    # only when each request spans the same number of whole partitions.
+    tiles_per_part, extra_parts = divmod(batch * tiles, parts)
+    splits = parts // batch if parts % batch == 0 and not extra_parts else 0
+    # Keep the V32 gather and constant-offset optimizations local to this path.
     _attention_v32_ws[grid](
         q,
         kv_u8,
@@ -1434,8 +1457,9 @@ def sparse_decode_v32(q, kv, indices, *, attn_sink, out, lse, sm_scale, scale_fm
         out,
         lse,
         sink,
-        batch,
-        parts,
+        tiles_per_part,
+        extra_parts,
+        splits,
         slots,
         page_stride,
         kv_u8.shape[0],
@@ -1449,6 +1473,12 @@ def sparse_decode_v32(q, kv, indices, *, attn_sink, out, lse, sm_scale, scale_fm
         is_contig,
         head_groups,
         extern_libs=_extern_libs(),
+        enable_backend_opt=False,
+        enable_llc_opt=False,
+        llc_options=(
+            _V32_FP8_OPTS["llc_options"]
+            + " -mtgpu-tiny-offset-hint=1 -mtgpu-enable-const-calc=1"
+        ),
         **_BF16_VEC_OPTS,
     )
     if whole_only:
