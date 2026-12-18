@@ -652,8 +652,9 @@ def test_dsv41_o_proj_ascend_graph_replays_current_weights():
 
 
 @pytest.mark.skipif(not ASCEND, reason="requires Ascend NPU")
-def test_dsv41_o_proj_ascend_reuses_weight_across_streams():
-    groups, hpg, rank = 2, 1, 128
+@pytest.mark.parametrize("groups,hpg,rank", [(2, 1, 128), (1, 8, 1024)])
+def test_dsv41_o_proj_ascend_reuses_weight_across_streams(groups, hpg, rank):
+    # At 33 tokens only the single-group case still uses fused projection.
     x, pos, table, w, ws = make_inputs(33, groups, hpg, rank)
     w = w.view(groups, rank, -1)
     ws = ws.view(groups, rank // QUANT_BLOCK, -1)
