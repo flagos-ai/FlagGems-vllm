@@ -283,6 +283,27 @@ def test_mthreads_small_batch_bf16_tiles(tokens, down):
 
 
 @pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "mthreads", reason="MUSA dense MoE graph padding")
+@pytest.mark.parametrize("first", [0, 253, 260])
+def test_mthreads_dense_moe_tail_expert_ids(first):
+    from flaggems_vllm.runtime.backend._mthreads.ops.fused_moe import (
+        _fill_m_indices_tail_kernel,
+    )
+
+    # Cross a launch boundary and poison unused IDs to catch missed writes.
+    bm, nblocks = 128, 260
+    ids = torch.full((nblocks * bm,), -1, dtype=torch.int32, device=device)
+    ids[: first * bm] = 7
+    total = torch.tensor([first * bm], dtype=torch.int32, device=device)
+    _fill_m_indices_tail_kernel[(2,)](ids, total, nblocks, BM=bm, BLOCK=256)
+
+    # Both grouped GEMMs read only the first row of each block.
+    expected = torch.zeros(nblocks, dtype=torch.int32)
+    expected[:first] = 7
+    torch.testing.assert_close(ids[::bm].cpu(), expected)
+
+
+@pytest.mark.fused_experts_impl
 @pytest.mark.skipif(vendor_name != "mthreads", reason="MUSA launch selection")
 @pytest.mark.parametrize("tokens", [1, 3, 4, 30, 31, 32, 33, 64, 65])
 @pytest.mark.parametrize("down", [False, True])
