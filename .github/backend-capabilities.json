@@ -11,6 +11,7 @@
   "backends": {
     "ascend-cann900": {
       "tests_allow": [
+        "tests/test_linear_attention.py",
         "tests/test_fused_qk_rmsnorm_rope_gate.py",
         "tests/test_fused_qk_norm_rope.py",
         "tests/test_fused_mla_kv_concat.py",
@@ -18,6 +19,7 @@
       ],
       "benchmarks_enabled": true,
       "benchmarks_allow": [
+        "benchmark/test_linear_attention.py",
         "benchmark/test_fused_qk_rmsnorm_rope_gate.py",
         "benchmark/test_fused_qk_norm_rope.py",
         "benchmark/test_fused_mla_kv_concat.py",
@@ -26,6 +28,7 @@
     },
     "hygon": {
       "tests_allow": [
+        "tests/test_linear_attention.py",
         "tests/test_fused_qk_rmsnorm_rope_gate.py",
         "tests/test_fused_qk_norm_rope.py",
         "tests/test_fused_mla_kv_concat.py",
@@ -33,6 +36,7 @@
       ],
       "benchmarks_enabled": true,
       "benchmarks_allow": [
+        "benchmark/test_linear_attention.py",
         "benchmark/test_fused_qk_rmsnorm_rope_gate.py",
         "benchmark/test_fused_qk_norm_rope.py",
         "benchmark/test_fused_mla_kv_concat.py",
@@ -50,6 +54,7 @@
     },
     "metax-maca3810": {
       "tests_allow": [
+        "tests/test_linear_attention.py",
         "tests/test_cooperative_topk.py",
         "tests/test_fused_qk_rmsnorm_rope_gate.py",
         "tests/test_fused_qk_norm_rope.py",
@@ -58,6 +63,7 @@
       ],
       "benchmarks_enabled": true,
       "benchmarks_allow": [
+        "benchmark/test_linear_attention.py",
         "benchmark/test_cooperative_topk.py",
         "benchmark/test_fused_qk_rmsnorm_rope_gate.py",
         "benchmark/test_fused_qk_norm_rope.py",
@@ -67,6 +73,7 @@
     },
     "mthreads-musa520": {
       "tests_allow": [
+        "tests/test_linear_attention.py",
         "tests/test_fused_inv_rope_fp8_quant.py",
         "tests/test_scaled_int8_quant.py",
         "tests/test_add_rms_norm.py",
@@ -81,6 +88,7 @@
       ],
       "benchmarks_enabled": true,
       "benchmarks_allow": [
+        "benchmark/test_linear_attention.py",
         "benchmark/test_scaled_int8_quant.py",
         "benchmark/test_add_rms_norm.py",
         "benchmark/test_silu_and_mul.py",
@@ -100,6 +108,7 @@
     },
     "thead": {
       "tests_allow": [
+        "tests/test_linear_attention.py",
         "tests/test_fused_indexer_weight_scale.py",
         "tests/test_megapreattention.py",
         "tests/test_fused_qk_rmsnorm_rope_gate.py",
@@ -109,6 +118,7 @@
       ],
       "benchmarks_enabled": true,
       "benchmarks_allow": [
+        "benchmark/test_linear_attention.py",
         "benchmark/test_fused_qk_rmsnorm_rope_gate.py",
         "benchmark/test_fused_qk_norm_rope.py",
         "benchmark/test_fused_mla_kv_concat.py",
