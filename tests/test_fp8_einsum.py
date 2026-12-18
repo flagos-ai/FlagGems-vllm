@@ -20,6 +20,7 @@ import torch
 import flaggems_vllm
 from flaggems_vllm import fp8_einsum
 
+from . import accuracy_utils as utils
 from . import conftest as cfg
 
 DEFAULT_BLOCK_SHAPE = [128, 128]
@@ -250,6 +251,31 @@ def test_fp8_einsum_splitk_repeated(dtype):
         torch.testing.assert_close(out, ref.to(dtype), rtol=2e-1, atol=2.0)
 
 
+def _s5000_einsum():
+    import importlib
+
+    einsum = importlib.import_module(
+        "flaggems_vllm.runtime.backend._mthreads.ops.fp8_einsum"
+    )
+    device = torch.musa.current_device()
+    if einsum._num_sms(device) != 60 or einsum._device_capability(device) != (3, 1):
+        pytest.skip("requires S5000 with TLE")
+    return einsum
+
+
+@pytest.mark.fp8_einsum
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA dispatch")
+@pytest.mark.parametrize("tokens", [1, 144, 1028, 1537])
+def test_fp8_einsum_s5000_single_head(tokens):
+    """Check decode, a partial M tile and prefill against the FP32 oracle."""
+    _s5000_einsum()
+    inputs = _make_fp8_einsum_inputs(tokens, 1, 7168, 1024, DEFAULT_BLOCK_SHAPE, "musa")
+    result = fp8_einsum("bhr,hdr->bhd", *inputs)
+    ref_inputs = tuple(utils.to_reference(t) for t in inputs)
+    ref = torch_fp8_block_einsum_reference(*ref_inputs, DEFAULT_BLOCK_SHAPE)
+    utils.gems_assert_close(result, ref, result.dtype, rtol=2e-2, atol=0.25)
+
+
 @pytest.mark.fp8_einsum
 @pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA dispatch")
 @pytest.mark.parametrize(
@@ -258,18 +284,11 @@ def test_fp8_einsum_splitk_repeated(dtype):
 )
 def test_fp8_einsum_s5000_dispatch(monkeypatch, tokens, heads, k):
     """Inspect the actual launch and verify that a second call uses fresh buffers."""
-    import importlib
-
-    einsum = importlib.import_module(
-        "flaggems_vllm.runtime.backend._mthreads.ops.fp8_einsum"
-    )
     from flaggems_vllm.runtime.backend._mthreads.ops._dsv41_o_proj_prefill import (
         _prefill_kernel,
     )
 
-    device = torch.musa.current_device()
-    if einsum._num_sms(device) != 60 or einsum._device_capability(device) != (3, 1):
-        pytest.skip("requires S5000 with TLE")
+    einsum = _s5000_einsum()
     launches = []
     tails = []
     launch = einsum._launch_einsum
@@ -336,6 +355,24 @@ def test_fp8_einsum_s5000_dispatch(monkeypatch, tokens, heads, k):
 @pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA prefill")
 @pytest.mark.parametrize("b,h,r", [(1537, 1, 4096), (1537, 8, 4096), (4096, 16, 7168)])
 def test_fp8_einsum_zero_scale_blocks(b, h, r):
+    _check_zero_scale_blocks(b, h, r)
+
+
+@pytest.mark.fp8_einsum
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA block BMM")
+@pytest.mark.parametrize("heads", [1, 8])
+def test_fp8_einsum_fallback_zero_scale_blocks(monkeypatch, heads):
+    import importlib
+
+    einsum = importlib.import_module(
+        "flaggems_vllm.runtime.backend._mthreads.ops.fp8_einsum"
+    )
+    # Exercise the fallback even on the 60-SM S5000 with a dedicated prefill.
+    monkeypatch.setattr(einsum, "_einsum_record", lambda *args: None)
+    _check_zero_scale_blocks(1537, heads, 4096)
+
+
+def _check_zero_scale_blocks(b, h, r):
     # A zero scale must discard a block even if its stored FP8 values are
     # nonzero. Exercise both the partial last tile and the separate tail.
     x = torch.ones((b, h, r), device="musa", dtype=torch.bfloat16).to(
