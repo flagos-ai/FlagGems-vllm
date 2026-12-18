@@ -2382,6 +2382,17 @@ ops:
     - NeuralNetwork
   stages:
     - alpha: '5.4'
+- id: megagate
+  description: Fuses the MoE gate projection with expert selection and routing weights.
+  for:
+    - vllm.utils.deep_gemm.bf16_mega_gate
+  labels:
+    - fused
+    - vLLM
+  kind:
+    - MoE
+  stages:
+    - alpha: '5.4'
 - id: megamhc
   description: |
     Single-kernel Hopper TLE implementation of the fused mHC post,

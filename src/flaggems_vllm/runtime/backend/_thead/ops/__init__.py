@@ -84,6 +84,7 @@ from flaggems_vllm.runtime.backend._thead.ops.input_batch import (
 )
 from flaggems_vllm.runtime.backend._thead.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._thead.ops.mamba_mixer import mamba_mixer
+from flaggems_vllm.runtime.backend._thead.ops.megagate import megagate
 from flaggems_vllm.runtime.backend._thead.ops.mamba_mixer2 import (
     mamba_mixer2,
     mamba_mixer2_forward,
@@ -158,6 +159,7 @@ __all__ = [
     "mamba_mixer2",
     "mamba_mixer2_forward",
     "marlin_gemm",
+    "megagate",
     "megapreattention",
     "mhc_pre_broadcast",
     "moe_permute",
