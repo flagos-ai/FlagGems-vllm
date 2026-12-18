@@ -1881,6 +1881,17 @@ hc_down_silu_gemm:
     num_warps: 4
     num_stages: 2
 
+hc_collapse:
+  - META: {BLOCK_H: 128}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_H: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_H: 1024}
+    num_warps: 4
+    num_stages: 1
+
 hc_combine:
   - META: {BLOCK_D: 128, LOOP: false}
     num_warps: 4
@@ -2930,4 +2941,25 @@ from_logits:
     num_stages: 1
   - META: {BLOCK_SIZE: 16384}
     num_warps: 16
+    num_stages: 1
+
+gather_block_tables:
+  # One program copies one (kv-cache group, batch row) block-table row.
+  - META: {BLOCK_SIZE: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 4096}
+    num_warps: 8
     num_stages: 1
