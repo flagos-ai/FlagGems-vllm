@@ -2852,6 +2852,20 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: paged_cross_attention
+  description: Compute non-causal encoder-decoder cross-attention directly over
+    a paged KV cache with MHA/GQA, FP16/BF16, variable sequence lengths, and
+    NHD/HND vLLM cache strides.
+  for:
+  - vllm cross-attention paged KV block tables
+  labels:
+  - fused
+  - vLLM
+  - Attention
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.4'
 - id: paged_kv_block_gather
   description: Gather paged KV blocks into contiguous sequence-major storage.
   for:
