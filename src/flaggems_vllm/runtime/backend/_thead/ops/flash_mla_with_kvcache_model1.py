@@ -40,6 +40,8 @@ from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache_common impo
     LOG2E,
     PARTS,
     combine,
+    get_or_build_schedule,
+    get_partial_scratch,
     sink_factor,
 )
 
@@ -49,97 +51,6 @@ SCALE_BYTES = tl.constexpr(8)
 # Cost of starting a request, in tiles, when balancing partitions: a partition
 # that also starts a request (Q load, first tile, final write) gets fewer tiles.
 SCHEDULE_OVERHEAD = 5
-
-
-@triton.jit
-def _request_tiles(lengths, extra_lengths, b, HAS_EXTRA: tl.constexpr):
-    """64-token tiles of request b: its main tiles (at least one), then its extra tiles."""
-    tiles = (tl.maximum(tl.load(lengths + b), 1) + BLOCK_N - 1) // BLOCK_N
-    if HAS_EXTRA:
-        tiles += (tl.maximum(tl.load(extra_lengths + b), 0) + BLOCK_N - 1) // BLOCK_N
-    return tiles
-
-
-@triton.jit
-def _schedule(
-    lengths,
-    extra_lengths,
-    metadata,
-    split_table,
-    batch,
-    PARTS: tl.constexpr,
-    HAS_EXTRA: tl.constexpr,
-    OVERHEAD: tl.constexpr,
-):
-    """One program fills the partitions greedily: each request costs its tiles
-    plus OVERHEAD, and each partition takes up to an even share of the total.
-    Per partition it records first request, first tile, last request, end tile
-    (exclusive), and compact partial slot ids for split boundary requests;
-    split_table records only requests actually split across partitions."""
-    total = 0
-    for b in range(batch):
-        total += _request_tiles(lengths, extra_lengths, b, HAS_EXTRA) + OVERHEAD
-    payload = (total + PARTS - 1) // PARTS + OVERHEAD
-    for s in range(PARTS):
-        tl.store(split_table + s * 3, -1)
-    now_idx = 0
-    now_block = 0
-    now_split = 0
-    req_slot_start = 0
-    next_slot = 0
-    num_split_reqs = 0
-    for part in range(PARTS):
-        base = metadata + part * 8
-        tl.store(base, now_idx)
-        tl.store(base + 1, now_block)
-        first_idx = now_idx
-        first_slot = -1
-        last_slot = -1
-        remain = payload
-        going = now_idx < batch
-        while going:
-            rest = (
-                _request_tiles(lengths, extra_lengths, now_idx, HAS_EXTRA) - now_block
-            )
-            if remain >= rest + OVERHEAD:
-                if now_split > 0:
-                    first_slot = next_slot
-                    next_slot += 1
-                    st = split_table + num_split_reqs * 3
-                    tl.store(st, now_idx)
-                    tl.store(st + 1, req_slot_start)
-                    tl.store(st + 2, next_slot)
-                    num_split_reqs += 1
-                remain -= rest + OVERHEAD
-                now_idx += 1
-                now_block = 0
-                now_split = 0
-                going = now_idx < batch
-            else:
-                if remain > OVERHEAD:
-                    if now_split == 0:
-                        req_slot_start = next_slot
-                    if now_idx == first_idx:
-                        first_slot = next_slot
-                    else:
-                        last_slot = next_slot
-                    next_slot += 1
-                    now_block += remain - OVERHEAD
-                    now_split += 1
-                going = False
-        if now_block > 0:
-            tl.store(base + 2, now_idx)
-            tl.store(base + 3, now_block)
-        else:
-            tl.store(base + 2, now_idx - 1)
-            tl.store(
-                base + 3,
-                _request_tiles(
-                    lengths, extra_lengths, tl.maximum(now_idx - 1, 0), HAS_EXTRA
-                ),
-            )
-        tl.store(base + 4, first_slot)
-        tl.store(base + 5, last_slot)
 
 
 @triton.jit
@@ -341,12 +252,12 @@ def _attention(
         tle.gpu.alloc([HEADS, BLOCK_N], dtype=tl.bfloat16, scope=tle.gpu.smem)
     )
     for b in range(first, last + 1):
-        length = tl.load(lengths + b)
+        length = tl.minimum(tl.load(lengths + b), TOPK)
         main_tiles = (tl.maximum(length, 1) + BLOCK_N - 1) // BLOCK_N
         tiles = main_tiles
         extra_length = 0
         if HAS_EXTRA:
-            extra_length = tl.load(extra_lengths + b)
+            extra_length = tl.minimum(tl.load(extra_lengths + b), EXTRA_TOPK)
             tiles += (tl.maximum(extra_length, 0) + BLOCK_N - 1) // BLOCK_N
         lo = tl.where(b == first, first_tile, 0)
         hi = tl.where(b == last, last_tile, tiles)
@@ -549,37 +460,23 @@ def sparse_decode_model1_thead(
     # sched_meta across steps whose lengths changed is a caller error here as
     # it is there -- a single-program scan over the batch, it costs 6 us at
     # batch 1 and 87 us at batch 512 to redo, so it is not redone defensively.
-    if sched_meta is not None and sched_meta.tile_scheduler_metadata is not None:
-        metadata, split_table = (
-            sched_meta.tile_scheduler_metadata,
-            sched_meta.num_splits,
-        )
-    else:
-        metadata = torch.empty((PARTS, 8), dtype=torch.int32, device=q.device)
-        split_table = torch.empty((PARTS, 3), dtype=torch.int32, device=q.device)
-        _schedule[(1,)](
-            topk_length,
-            extra_lengths,
-            metadata,
-            split_table,
-            batch,
-            PARTS,
-            has_extra,
-            SCHEDULE_OVERHEAD,
-            num_warps=1,
-        )
-        if sched_meta is not None:
-            sched_meta.tile_scheduler_metadata, sched_meta.num_splits = (
-                metadata,
-                split_table,
-            )
+    metadata, split_table = get_or_build_schedule(
+        sched_meta,
+        q.device,
+        PARTS,
+        batch,
+        indices.shape[-1],
+        extra_indices.shape[-1],
+        topk_length,
+        extra_lengths,
+        mode_m1=True,
+        has_extra=has_extra,
+        bn=BLOCK_N.value,
+        overhead=SCHEDULE_OVERHEAD,
+        metadata_shape=(PARTS, 8),
+    )
     # Each partition writes at most two split boundary requests (first/last).
-    partial = torch.empty(
-        (2 * PARTS, total_heads, 512), dtype=torch.float32, device=q.device
-    )
-    partial_lse = torch.empty(
-        (2 * PARTS, total_heads), dtype=torch.float32, device=q.device
-    )
+    partial, partial_lse = get_partial_scratch(q.device, 2 * PARTS, total_heads)
     sink = attn_sink if attn_sink is not None else lse
     _attention[(PARTS * head_groups,)](
         q,

@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import logging
-import math
 from collections.abc import Sequence
 from typing import Optional
 
@@ -28,20 +27,23 @@ try:
 except ImportError:
     tle = None
 
+from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import (
+    validate_dense_int8_inputs,
+    validate_dense_outputs,
+)
 from flaggems_vllm.runtime.backend._thead.ops._flash_mla_dense_native import (
     NativeDenseMLAState,
     select_native_dense_config,
 )
 from flaggems_vllm.runtime.backend._thead.ops._flash_mla_w8a8_common import (
     HEAD_DIM_NOPE,
-    HEAD_DIM_ROPE,
-    HEAD_DIM_TOTAL,
     LN_2,
     LOG2_E,
     MIN_PROBABILITY_SCALE,
     PAGE_BLOCK_SIZE,
     PPU_W8A8_DENSE_TLE_PRIMITIVES,
     is_ppu_tle_supported,
+    merge_dense_splits_kernel,
     prep_flat_q2_kernel,
     sort_requests_kernel,
     sum_and_max,
@@ -1287,57 +1289,6 @@ def dense_int8_mla_triton_kernel(
         tl.store(lse_ptrs, lse, mask=head_mask_1d)
 
 
-@triton.jit
-def merge_splits_kernel(
-    PartOut,
-    PartLse,
-    PartErr,
-    Out,
-    Lse,
-    ErrBuf,
-    lse_stride0,
-    lse_stride1,
-    lse_stride2,
-    total_heads,
-    heads_per_query,
-    NUM_SPLITS: tl.constexpr,
-    OUT_DTYPE: tl.constexpr,
-    TRACK_ERR: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    batch = pid // total_heads
-    flat_h = pid % total_heads
-    q_idx = flat_h // heads_per_query
-    h_idx = flat_h % heads_per_query
-    d = tl.arange(0, 512)
-    m = -float("inf")
-    for s in tl.static_range(NUM_SPLITS):
-        ls = tl.load(PartLse + (batch * NUM_SPLITS + s) * total_heads + flat_h)
-        m = tl.maximum(m, ls)
-    safe_m = tl.where(m == -float("inf"), 0.0, m)
-    acc = tl.zeros([512], dtype=tl.float32)
-    denom = 0.0
-    err_sum = 0.0
-    for s in tl.static_range(NUM_SPLITS):
-        pos = (batch * NUM_SPLITS + s) * total_heads + flat_h
-        ls = tl.load(PartLse + pos)
-        w = tl.where(ls == -float("inf"), 0.0, tl.exp(ls - safe_m))
-        po = tl.load(PartOut + pos * 512 + d)
-        acc += po * w
-        denom += w
-        if TRACK_ERR:
-            pe = tl.load(PartErr + pos)
-            err_sum += tl.where(ls == -float("inf"), 0.0, pe * w)
-    inv_d = tl.where(denom > 0.0, 1.0 / denom, 0.0)
-    lse = tl.where(denom > 0.0, safe_m + tl.log(denom), float("inf"))
-    tl.store(
-        Out + (batch * total_heads + flat_h) * 512 + d, (acc * inv_d).to(OUT_DTYPE)
-    )
-    tl.store(Lse + batch * lse_stride0 + h_idx * lse_stride1 + q_idx * lse_stride2, lse)
-    if TRACK_ERR:
-        tl.store(ErrBuf + batch * total_heads + flat_h, err_sum * inv_d)
-
-
 def select_launch_config(
     batch: int,
     total_heads: int,
@@ -1405,26 +1356,6 @@ def select_launch_config(
     while num_splits > 1 and table_pages < num_splits * min_pages_per_split:
         num_splits //= 2
     return bh, num_splits
-
-
-def validate_dense_outputs(
-    out: Optional[torch.Tensor],
-    lse: Optional[torch.Tensor],
-    query: torch.Tensor,
-    output_dtype: torch.dtype,
-    head_dim_v: int,
-) -> None:
-    batch, queries, heads, _ = query.shape
-    for tensor, shape, dtype, label in (
-        (out, (batch, queries, heads, head_dim_v), output_dtype, "out"),
-        (lse, (batch, heads, queries), torch.float32, "lse"),
-    ):
-        if tensor is None:
-            continue
-        if tuple(tensor.shape) != shape or tensor.dtype != dtype:
-            raise ValueError(f"{label} must have shape {shape} and dtype {dtype}")
-        if tensor.device != query.device or not tensor.is_contiguous():
-            raise ValueError(f"{label} must be contiguous on the query device")
 
 
 def parse_host_lengths(
@@ -1728,7 +1659,7 @@ class FlashMLAInt8PreparedHandle:
                     num_stages=1,
                 )
             if self.splits > 1:
-                merge_splits_kernel[(self.batch * self.total_heads,)](
+                merge_dense_splits_kernel[(self.batch * self.total_heads,)](
                     self.part_out,
                     self.part_lse,
                     self.part_err if self.use_tle else self.part_lse,
@@ -1741,6 +1672,7 @@ class FlashMLAInt8PreparedHandle:
                     self.total_heads,
                     self.heads,
                     self.splits,
+                    triton.next_power_of_2(self.splits),
                     self.out_dtype_tl,
                     self.use_tle,
                     num_warps=4,
@@ -1793,62 +1725,7 @@ def prepare_flash_mla_with_kvcache_w8a8(
     slots may contain NaNs. Queries correspond to the final one or two cache
     tokens, and causal masks preserve their order.
     """
-    if k_cache_lora.ndim == 4 and k_cache_lora.shape[2] == 1:
-        k_cache_lora = k_cache_lora.squeeze(2)
-        k_cache_rope = k_cache_rope.squeeze(2)
-        k_scale = k_scale.squeeze(2)
-    if (
-        q_nope.ndim != 4
-        or q_nope.shape[1] not in (1, 2)
-        or q_nope.shape[-1] != HEAD_DIM_NOPE
-    ):
-        raise NotImplementedError("requires Q [batch, 1 or 2, heads, 512]")
-    batch, queries, heads, _ = q_nope.shape
-    pages = k_cache_lora.shape[0]
-    if (
-        k_cache_lora.ndim != 3
-        or k_cache_lora.shape[1:] != (PAGE_BLOCK_SIZE, HEAD_DIM_NOPE)
-        or head_dim_v != HEAD_DIM_NOPE
-    ):
-        raise NotImplementedError("requires KV [pages, 64, 512] and head_dim_v=512")
-    for tensor, shape in (
-        (q_rope, (batch, queries, heads, HEAD_DIM_ROPE)),
-        (k_cache_rope, (pages, PAGE_BLOCK_SIZE, HEAD_DIM_ROPE)),
-        (q_scale, (batch, queries, heads, 1)),
-        (k_scale, (pages, PAGE_BLOCK_SIZE, 1)),
-        (cache_seqlens, (batch,)),
-    ):
-        if tensor.shape != shape:
-            raise ValueError(f"expected shape {shape}, got {tuple(tensor.shape)}")
-    if (
-        block_table.ndim != 2
-        or block_table.shape[0] != batch
-        or block_table.shape[1] == 0
-    ):
-        raise ValueError("block_table must have shape [batch, positive page capacity]")
-    for bad, msg in (
-        (
-            q_nope.dtype != torch.int8 or k_cache_lora.dtype != torch.int8,
-            "Q and KV content must be INT8",
-        ),
-        (
-            q_rope.dtype not in (torch.float16, torch.bfloat16)
-            or k_cache_rope.dtype != q_rope.dtype,
-            "RoPE tensors must have the same FP16 or BF16 dtype",
-        ),
-        (
-            q_scale.dtype != torch.float32 or k_scale.dtype != torch.float32,
-            "scales must be FP32",
-        ),
-        (
-            block_table.dtype != torch.int32 or cache_seqlens.dtype != torch.int32,
-            "block_table and cache_seqlens must be INT32",
-        ),
-        (not isinstance(causal, bool), "causal must be a bool"),
-    ):
-        if bad:
-            raise TypeError(msg)
-    tensors = (
+    batch, queries, heads, tensors, scale = validate_dense_int8_inputs(
         q_nope,
         q_rope,
         k_cache_lora,
@@ -1857,21 +1734,25 @@ def prepare_flash_mla_with_kvcache_w8a8(
         k_scale,
         block_table,
         cache_seqlens,
+        head_dim_v,
+        softmax_scale=softmax_scale,
+        causal=causal,
+        device_label="PPU",
     )
-    for tensor in tensors:
-        if tensor.device != q_nope.device or (
-            tensor.numel() != 0 and tensor.stride(-1) != 1
-        ):
-            raise ValueError(
-                "all tensors must share a device and contiguous last dimension"
-            )
-    if softmax_scale is not None and (
-        isinstance(softmax_scale, bool) or not isinstance(softmax_scale, (int, float))
-    ):
-        raise TypeError("softmax_scale must be a finite positive number")
-    scale = HEAD_DIM_TOTAL**-0.5 if softmax_scale is None else float(softmax_scale)
-    if not math.isfinite(scale) or scale <= 0:
-        raise ValueError("softmax_scale must be finite and positive")
+    if k_cache_lora.ndim == 4:
+        k_cache_lora = k_cache_lora.squeeze(2)
+        k_cache_rope = k_cache_rope.squeeze(2)
+        k_scale = k_scale.squeeze(2)
+        tensors = (
+            q_nope,
+            q_rope,
+            k_cache_lora,
+            k_cache_rope,
+            q_scale,
+            k_scale,
+            block_table,
+            cache_seqlens,
+        )
     if isinstance(num_splits, torch.Tensor):
         # Avoid per-step D2H sync; derive splits from shape on PPU.
         num_splits_int: Optional[int] = None

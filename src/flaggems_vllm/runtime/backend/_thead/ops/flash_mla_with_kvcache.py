@@ -26,19 +26,24 @@ not say which one it has, so this picks by ``head_dim_k``:
 ``flash_mla_with_kvcache_v32`` for 576 (656 bytes per token, the V3.2 layout).
 """
 
-import functools
-
 import torch
 import triton
-import triton.experimental.tle as tle_api
-import triton.experimental.tle.language as tle
 import triton.language as tl
 
-from flaggems_vllm.ops.flash_mla_with_kvcache import _sparse_decode_dispatch
 from flaggems_vllm.ops.flash_mla_with_kvcache import (
-    flash_mla_with_kvcache as flash_mla_with_kvcache_generic,
+    _sparse_decode_dispatch,
+    prepare_call,
 )
-from flaggems_vllm.ops.flash_mla_with_kvcache import prepare_call, validate_sparse_args
+from flaggems_vllm.ops.flash_mla_with_kvcache_common import (
+    LN2,
+    LOG2E,
+    dispatch_vendor_sparse,
+)
+from flaggems_vllm.runtime.backend._thead.ops._flash_mla_w8a8_common import (
+    PPU_W8A8_SPARSE_TLE_PRIMITIVES,
+    is_ppu_tle_supported,
+    is_thead_vendor,
+)
 from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache_common import (
     can_use_model1_inline_thead,
     can_use_v32_inline_thead,
@@ -54,34 +59,10 @@ from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache_v32 import 
     sparse_decode_v32_thead,
 )
 
-_PRIMITIVES = (tle.gpu.alloc, tle.gpu.local_ptr)
-_LOG2_E = 1.4426950408889634
-_LN_2 = tl.constexpr(0.6931471805599453)
 
-
-@functools.lru_cache(maxsize=1)
-def _is_thead():
-    try:
-        from flaggems_vllm import runtime
-
-        return runtime.device.vendor_name == "thead"
-    except Exception:
-        return False
-
-
-@functools.lru_cache(maxsize=1)
-def _usable():
-    """A T-Head device whose backend has the TLE primitives both kernels need.
-
-    The rest of what they build shared memory out of -- smem, the swizzled
-    layouts -- is plain tle.language, which TLE does not gate per backend.
-    """
-    try:
-        if not _is_thead():
-            return False
-        return tle_api.is_tle_supported(_PRIMITIVES)
-    except Exception:
-        return False
+def _usable() -> bool:
+    """A T-Head device whose backend has the TLE primitives both kernels need."""
+    return is_ppu_tle_supported(PPU_W8A8_SPARSE_TLE_PRIMITIVES)
 
 
 @triton.jit
@@ -169,7 +150,7 @@ def _dense_bf16_4x128_kernel(
         m_i = m_new
 
     inv = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
-    natural = tl.where(l_i > 0.0, (m_i + tl.math.log2(l_i)) * _LN_2, float("inf"))
+    natural = tl.where(l_i > 0.0, (m_i + tl.math.log2(l_i)) * LN2, float("inf"))
     o_base = Out + b.to(tl.int64) * o_s0 + h[:, None].to(tl.int64) * o_s2
     tl.store(o_base + d0[None, :], (acc0 * inv[:, None]).to(tl.bfloat16))
     tl.store(o_base + d1[None, :], (acc1 * inv[:, None]).to(tl.bfloat16))
@@ -192,7 +173,7 @@ def _can_use_dense_bf16_thead(
     extra_topk_length,
 ):
     return (
-        _is_thead()
+        is_thead_vendor()
         and not is_fp8_kvcache
         and attn_sink is None
         and extra_k_cache is None
@@ -254,238 +235,210 @@ def flash_mla_with_kvcache(
     reads the scales as written. MODEL1 does not look at it: its scales are
     ue8m0 exponent bytes by layout and never anything else.
     """
-    if indices is None:
-        if _can_use_dense_bf16_thead(
-            q,
-            k_cache,
-            block_table,
-            cache_seqlens,
-            head_dim_v,
-            is_fp8_kvcache,
-            attn_sink,
-            extra_k_cache,
-            extra_indices_in_kvcache,
-            topk_length,
-            extra_topk_length,
-        ):
-            out, lse, resolved_scale, _ = prepare_call(
-                q,
-                k_cache,
-                head_dim_v,
-                tile_scheduler_metadata,
-                num_splits,
-                softmax_scale,
-                causal,
-                is_fp8_kvcache,
-                indices,
-                extra_k_cache,
-                extra_indices_in_kvcache,
-                out,
-            )
-            batch, _, h_q, _ = q.shape
-            with torch.cuda.device(q.device):
-                _dense_bf16_4x128_kernel[(h_q // 64, batch)](
-                    q,
-                    k_cache,
-                    block_table,
-                    cache_seqlens,
-                    out,
-                    lse,
-                    q.stride(0),
-                    q.stride(2),
-                    k_cache.stride(0),
-                    k_cache.stride(1),
-                    block_table.stride(0),
-                    out.stride(0),
-                    out.stride(2),
-                    lse.stride(0),
-                    lse.stride(1),
-                    float(resolved_scale * _LOG2_E),
-                    BH=64,
-                    BK=128,
-                    num_warps=8,
-                    num_stages=2,
-                )
-            return out, lse
-        return flash_mla_with_kvcache_generic(
-            q,
-            k_cache,
-            block_table,
-            cache_seqlens,
-            head_dim_v,
-            tile_scheduler_metadata,
-            num_splits,
-            softmax_scale,
-            causal,
-            is_fp8_kvcache,
-            indices,
-            attn_sink,
-            extra_k_cache,
-            extra_indices_in_kvcache,
-            topk_length,
-            extra_topk_length,
-            out,
-            scale_fmt,
-        )
-
-    if not _usable():
-        return flash_mla_with_kvcache_generic(
-            q,
-            k_cache,
-            block_table,
-            cache_seqlens,
-            head_dim_v,
-            tile_scheduler_metadata,
-            num_splits,
-            softmax_scale,
-            causal,
-            is_fp8_kvcache,
-            indices,
-            attn_sink,
-            extra_k_cache,
-            extra_indices_in_kvcache,
-            topk_length,
-            extra_topk_length,
-            out,
-            scale_fmt,
-        )
-
-    sched_meta = tile_scheduler_metadata
-    out, lse, softmax_scale, topk = prepare_call(
+    if indices is None and _can_use_dense_bf16_thead(
         q,
         k_cache,
+        block_table,
+        cache_seqlens,
         head_dim_v,
+        is_fp8_kvcache,
+        attn_sink,
+        extra_k_cache,
+        extra_indices_in_kvcache,
+        topk_length,
+        extra_topk_length,
+    ):
+        out, lse, resolved_scale, _ = prepare_call(
+            q,
+            k_cache,
+            head_dim_v,
+            tile_scheduler_metadata,
+            num_splits,
+            softmax_scale,
+            causal,
+            is_fp8_kvcache,
+            indices,
+            extra_k_cache,
+            extra_indices_in_kvcache,
+            out,
+        )
+        batch, _, h_q, _ = q.shape
+        with torch.cuda.device(q.device):
+            _dense_bf16_4x128_kernel[(h_q // 64, batch)](
+                q,
+                k_cache,
+                block_table,
+                cache_seqlens,
+                out,
+                lse,
+                q.stride(0),
+                q.stride(2),
+                k_cache.stride(0),
+                k_cache.stride(1),
+                block_table.stride(0),
+                out.stride(0),
+                out.stride(2),
+                lse.stride(0),
+                lse.stride(1),
+                float(resolved_scale * LOG2E),
+                BH=64,
+                BK=128,
+                num_warps=8,
+                num_stages=2,
+            )
+        return out, lse
+
+    def _can_use_model1(
+        q_, kv_, idx_, o_, lse_, extra_kv_, extra_idx_, topk_len_, extra_topk_len_
+    ):
+        return can_use_model1_inline_thead(
+            q_,
+            kv_,
+            idx_,
+            o_,
+            lse_,
+            extra_kv=extra_kv_,
+            extra_indices=extra_idx_,
+            topk_length=topk_len_,
+            extra_topk_length=extra_topk_len_,
+        ) or can_use_model1_thead(
+            q_, kv_, idx_, o_, lse_, extra_kv_, extra_idx_, topk_len_, extra_topk_len_
+        )
+
+    def _run_model1(
+        q_,
+        kv_,
+        idx_,
+        *,
+        attn_sink,
+        topk_length,
+        extra_kv,
+        extra_indices,
+        extra_topk_length,
+        out,
+        lse,
+        sm_scale,
         sched_meta,
+    ):
+        if can_use_model1_inline_thead(
+            q_,
+            kv_,
+            idx_,
+            out,
+            lse,
+            attn_sink=attn_sink,
+            extra_kv=extra_kv,
+            extra_indices=extra_indices,
+            topk_length=topk_length,
+            extra_topk_length=extra_topk_length,
+        ):
+            sparse_decode_model1_inline_thead(
+                q_,
+                kv_,
+                idx_,
+                attn_sink=attn_sink,
+                topk_length=topk_length,
+                extra_kv=extra_kv,
+                extra_indices=extra_indices,
+                extra_topk_length=extra_topk_length,
+                out=out,
+                lse=lse,
+                sm_scale=sm_scale,
+                sched_meta=sched_meta,
+            )
+        else:
+            sparse_decode_model1_thead(
+                q_,
+                kv_,
+                idx_,
+                attn_sink=attn_sink,
+                topk_length=topk_length,
+                extra_kv=extra_kv,
+                extra_indices=extra_indices,
+                extra_topk_length=extra_topk_length,
+                out=out,
+                lse=lse,
+                sm_scale=sm_scale,
+                sched_meta=sched_meta,
+            )
+
+    def _can_use_v32(q_, kv_, idx_, o_, lse_, topk_len_):
+        return can_use_v32_inline_thead(
+            q_, kv_, idx_, o_, lse_, topk_length=topk_len_
+        ) or can_use_v32_thead(q_, kv_, idx_, o_, lse_, topk_len_)
+
+    def _run_v32(q_, kv_, idx_, *, attn_sink, out, lse, sm_scale, scale_fmt):
+        if can_use_v32_inline_thead(
+            q_, kv_, idx_, out, lse, attn_sink=attn_sink, topk_length=None
+        ):
+            sparse_decode_v32_inline_thead(
+                q_,
+                kv_,
+                idx_,
+                attn_sink=attn_sink,
+                out=out,
+                lse=lse,
+                sm_scale=sm_scale,
+                sched_meta=tile_scheduler_metadata,
+            )
+        elif can_use_v32_thead(q_, kv_, idx_, out, lse, None):
+            sparse_decode_v32_thead(
+                q_,
+                kv_,
+                idx_,
+                attn_sink=attn_sink,
+                out=out,
+                lse=lse,
+                sm_scale=sm_scale,
+                sched_meta=tile_scheduler_metadata,
+                pow2_kv_scales=scale_fmt == "ue8m0",
+            )
+        else:
+            _sparse_decode_dispatch(
+                q_,
+                kv_,
+                idx_,
+                out,
+                lse,
+                attn_sink,
+                None,
+                None,
+                None,
+                None,
+                q_.shape[0],
+                q_.shape[1],
+                q_.shape[2],
+                q_.shape[3],
+                head_dim_v,
+                idx_.shape[-1],
+                kv_.shape[1],
+                sm_scale,
+                is_fp8_kvcache,
+                tile_scheduler_metadata,
+            )
+
+    return dispatch_vendor_sparse(
+        q,
+        k_cache,
+        block_table,
+        cache_seqlens,
+        head_dim_v,
+        tile_scheduler_metadata,
         num_splits,
         softmax_scale,
         causal,
         is_fp8_kvcache,
         indices,
-        extra_k_cache,
-        extra_indices_in_kvcache,
-        out,
-    )
-    validate_sparse_args(
-        q,
-        k_cache,
-        indices,
         attn_sink,
-        topk_length,
         extra_k_cache,
         extra_indices_in_kvcache,
+        topk_length,
         extra_topk_length,
-        head_dim_v,
-        topk,
-        causal,
-        is_fp8_kvcache,
+        out,
+        scale_fmt,
+        usable=_usable(),
+        can_use_model1=_can_use_model1,
+        run_model1=_run_model1,
+        can_use_v32=_can_use_v32,
+        run_v32=_run_v32,
     )
-
-    head_dim_k = q.shape[3]
-    if head_dim_k == 512 and can_use_model1_inline_thead(
-        q,
-        k_cache,
-        indices,
-        out,
-        lse,
-        attn_sink=attn_sink,
-        extra_kv=extra_k_cache,
-        extra_indices=extra_indices_in_kvcache,
-        topk_length=topk_length,
-        extra_topk_length=extra_topk_length,
-    ):
-        sparse_decode_model1_inline_thead(
-            q,
-            k_cache,
-            indices,
-            attn_sink=attn_sink,
-            topk_length=topk_length,
-            extra_kv=extra_k_cache,
-            extra_indices=extra_indices_in_kvcache,
-            extra_topk_length=extra_topk_length,
-            out=out,
-            lse=lse,
-            sm_scale=softmax_scale,
-            sched_meta=sched_meta,
-        )
-        return out, lse
-    if head_dim_k == 512 and can_use_model1_thead(
-        q,
-        k_cache,
-        indices,
-        out,
-        lse,
-        extra_k_cache,
-        extra_indices_in_kvcache,
-        topk_length,
-        extra_topk_length,
-    ):
-        # The tile schedule is kept in sched_meta and reused on later calls.
-        sparse_decode_model1_thead(
-            q,
-            k_cache,
-            indices,
-            attn_sink=attn_sink,
-            topk_length=topk_length,
-            extra_kv=extra_k_cache,
-            extra_indices=extra_indices_in_kvcache,
-            extra_topk_length=extra_topk_length,
-            out=out,
-            lse=lse,
-            sm_scale=softmax_scale,
-            sched_meta=sched_meta,
-        )
-        return out, lse
-    if head_dim_k == 576 and can_use_v32_inline_thead(
-        q, k_cache, indices, out, lse, attn_sink=attn_sink, topk_length=topk_length
-    ):
-        sparse_decode_v32_inline_thead(
-            q,
-            k_cache,
-            indices,
-            attn_sink=attn_sink,
-            out=out,
-            lse=lse,
-            sm_scale=softmax_scale,
-            sched_meta=sched_meta,
-        )
-        return out, lse
-    if head_dim_k == 576 and can_use_v32_thead(
-        q, k_cache, indices, out, lse, topk_length
-    ):
-        sparse_decode_v32_thead(
-            q,
-            k_cache,
-            indices,
-            attn_sink=attn_sink,
-            out=out,
-            lse=lse,
-            sm_scale=softmax_scale,
-            sched_meta=sched_meta,
-            pow2_kv_scales=scale_fmt == "ue8m0",
-        )
-        return out, lse
-
-    # A sparse layout neither kernel handles; the portable one reads it.
-    _sparse_decode_dispatch(
-        q,
-        k_cache,
-        indices,
-        out,
-        lse,
-        attn_sink,
-        topk_length,
-        extra_k_cache,
-        extra_indices_in_kvcache,
-        extra_topk_length,
-        q.shape[0],
-        q.shape[1],
-        q.shape[2],
-        head_dim_k,
-        head_dim_v,
-        topk,
-        k_cache.shape[1],
-        softmax_scale,
-        is_fp8_kvcache,
-        sched_meta,
-    )
-    return out, lse

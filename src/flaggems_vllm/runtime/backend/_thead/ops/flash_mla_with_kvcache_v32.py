@@ -44,6 +44,8 @@ from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache_common impo
     LOG2E,
     PARTS,
     combine,
+    get_or_build_schedule,
+    get_partial_scratch,
     sink_factor,
 )
 
@@ -61,76 +63,6 @@ ROPE_OFFSET = tl.constexpr(528)
 # correct. It has to stay at least 1 for the no-split argument in
 # sparse_decode_v32_thead to hold.
 SCHEDULE_OVERHEAD = 1
-
-
-@triton.jit
-def _schedule(
-    metadata,
-    split_table,
-    batch,
-    PARTS: tl.constexpr,
-    TILES: tl.constexpr,
-    OVERHEAD: tl.constexpr,
-):
-    """One program fills the partitions greedily: each request costs its tiles
-    plus OVERHEAD, and each partition takes up to an even share of the total.
-    Per partition it records first request, first tile, last request, end tile
-    (exclusive), and compact partial slot ids for split boundary requests;
-    split_table records only requests actually split across partitions."""
-    payload = (batch * (TILES + OVERHEAD) + PARTS - 1) // PARTS + OVERHEAD
-    for s in range(PARTS):
-        tl.store(split_table + s * 3, -1)
-    now_idx = 0
-    now_block = 0
-    now_split = 0
-    req_slot_start = 0
-    next_slot = 0
-    num_split_reqs = 0
-    for part in range(PARTS):
-        base = metadata + part * 8
-        tl.store(base, now_idx)
-        tl.store(base + 1, now_block)
-        first_idx = now_idx
-        first_slot = -1
-        last_slot = -1
-        remain = payload
-        going = now_idx < batch
-        while going:
-            rest = TILES - now_block
-            if remain >= rest + OVERHEAD:
-                if now_split > 0:
-                    first_slot = next_slot
-                    next_slot += 1
-                    st = split_table + num_split_reqs * 3
-                    tl.store(st, now_idx)
-                    tl.store(st + 1, req_slot_start)
-                    tl.store(st + 2, next_slot)
-                    num_split_reqs += 1
-                remain -= rest + OVERHEAD
-                now_idx += 1
-                now_block = 0
-                now_split = 0
-                going = now_idx < batch
-            else:
-                if remain > OVERHEAD:
-                    if now_split == 0:
-                        req_slot_start = next_slot
-                    if now_idx == first_idx:
-                        first_slot = next_slot
-                    else:
-                        last_slot = next_slot
-                    next_slot += 1
-                    now_block += remain - OVERHEAD
-                    now_split += 1
-                going = False
-        if now_block > 0:
-            tl.store(base + 2, now_idx)
-            tl.store(base + 3, now_block)
-        else:
-            tl.store(base + 2, now_idx - 1)
-            tl.store(base + 3, TILES)
-        tl.store(base + 4, first_slot)
-        tl.store(base + 5, last_slot)
 
 
 @triton.jit
@@ -544,30 +476,23 @@ def sparse_decode_v32_thead(
     topk = indices.shape[-1]
     tiles = topk // BLOCK_N.value
     kv = kv.view(torch.uint8)
-    if sched_meta is not None and sched_meta.tile_scheduler_metadata is not None:
-        metadata, split_table = (
-            sched_meta.tile_scheduler_metadata,
-            sched_meta.num_splits,
-        )
-    else:
-        metadata = torch.empty((PARTS, 8), dtype=torch.int32, device=q.device)
-        split_table = torch.empty((PARTS, 3), dtype=torch.int32, device=q.device)
-        _schedule[(1,)](
-            metadata,
-            split_table,
-            batch,
-            PARTS,
-            tiles,
-            SCHEDULE_OVERHEAD,
-            num_warps=1,
-        )
-        if sched_meta is not None:
-            sched_meta.tile_scheduler_metadata, sched_meta.num_splits = (
-                metadata,
-                split_table,
-            )
-    # Every request is the same number of tiles here, so _schedule charges each
-    # one the same tiles + OVERHEAD units and hands each partition
+    metadata, split_table = get_or_build_schedule(
+        sched_meta,
+        q.device,
+        PARTS,
+        batch,
+        topk,
+        topk,
+        indices,
+        indices,
+        mode_m1=False,
+        has_extra=False,
+        bn=BLOCK_N.value,
+        overhead=SCHEDULE_OVERHEAD,
+        metadata_shape=(PARTS, 8),
+    )
+    # Every request is the same number of tiles here, so the scheduler charges
+    # each one the same tiles + OVERHEAD units and hands each partition
     # ceil(batch * (tiles + OVERHEAD) / PARTS) + OVERHEAD of them. If PARTS
     # divides batch that is exactly batch / PARTS whole requests with OVERHEAD
     # units to spare, and starting one more needs OVERHEAD + 1, so no request
@@ -581,12 +506,7 @@ def sparse_decode_v32_thead(
         partial = partial_lse = lse
     else:
         # Each partition writes at most two split boundary requests (first/last).
-        partial = torch.empty(
-            (2 * PARTS, total_heads, 512), dtype=torch.float32, device=q.device
-        )
-        partial_lse = torch.empty(
-            (2 * PARTS, total_heads), dtype=torch.float32, device=q.device
-        )
+        partial, partial_lse = get_partial_scratch(q.device, 2 * PARTS, total_heads)
     sink = attn_sink if attn_sink is not None else lse
     _attention[(PARTS * head_groups,)](
         q,

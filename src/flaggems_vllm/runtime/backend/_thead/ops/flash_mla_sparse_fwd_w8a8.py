@@ -1,20 +1,14 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-import hashlib
 import math
-import os
-import subprocess
-import tempfile
 from functools import lru_cache
-from pathlib import Path
 from typing import Optional
 
 import torch
 import triton
 import triton.language as tl
 from triton.language import core
-from triton.runtime.cache import get_cache_manager
 
 try:
     import triton.experimental.tle.language as tle
@@ -28,7 +22,10 @@ from flaggems_vllm.runtime.backend._thead.ops._flash_mla_w8a8_common import (
     LOG2_E,
     MIN_PROBABILITY_SCALE,
     PAGE_BLOCK_SIZE,
+    PPU_W8A8_NATIVE_PRELUDE,
+    compile_ppu_bitcode,
     has_ppu_sparse_fast_path_hw,
+    sdk_clang,
     sum_and_max,
 )
 
@@ -346,17 +343,8 @@ def _fixed_decode(
         tl.store(Error + qrow, tl.where(bad_head, float("inf"), 0.0))
 
 
-@lru_cache(maxsize=1)
-def _sdk_clang():
-    path = Path(os.environ.get("PPU_SDK", "/usr/local/PPU_SDK")) / "bin" / "clang++"
-    if not path.is_file():
-        return None
-    return path, subprocess.check_output([str(path), "--version"])
-
-
 @lru_cache(maxsize=None)
 def _native_library(rope, splits, refine_last=False, short_local=False):
-    compiler, version = _sdk_clang()
     flags = (
         "-target",
         "nvptx64-nvidia-cuda",
@@ -373,22 +361,14 @@ def _native_library(rope, splits, refine_last=False, short_local=False):
         f"-DREFINE_LAST={int(refine_last)}",
         f"-DSHORT_LOCAL={int(short_local)}",
     )
-    digest = hashlib.sha256(
-        NATIVE_SPARSE_SOURCE + version + str(compiler).encode() + repr(flags).encode()
-    ).hexdigest()
-    cache = get_cache_manager(digest)
-    name = "ppu_sparse_mla.ll"
-    path = cache.get_file(name)
-    if path is None:
-        with tempfile.TemporaryDirectory(prefix="ppu-sparse-mla-") as temp:
-            source = Path(temp) / "flash_mla_sparse_fwd_w8a8.cpp"
-            source.write_bytes(NATIVE_SPARSE_SOURCE)
-            output = Path(temp) / name
-            subprocess.run(
-                [str(compiler), *flags, str(source), "-o", str(output)], check=True
-            )
-            path = cache.put(output.read_bytes(), name)
-    return {"sparse_mla": path}
+    return compile_ppu_bitcode(
+        NATIVE_SPARSE_SOURCE,
+        source_name="flash_mla_sparse_fwd_w8a8.cpp",
+        ll_name="ppu_sparse_mla.ll",
+        lib_key="sparse_mla",
+        flags=flags,
+        temp_prefix="ppu-sparse-mla-",
+    )
 
 
 @core.extern
@@ -858,7 +838,7 @@ def flash_mla_sparse_fwd_w8a8(
         )
         and all(t.data_ptr() % 4 == 0 for t in (q_scale, k_scale, indices))
         and has_ppu_sparse_fast_path_hw(device_index)
-        and _sdk_clang() is not None
+        and sdk_clang() is not None
     ):
         with torch.cuda.device(q_nope.device):
             return _launch_native(
@@ -1024,7 +1004,7 @@ def flash_mla_sparse_fwd_w8a8(
     return out, lse
 
 
-NATIVE_SPARSE_SOURCE = rb"""// Copyright 2026 FlagOS Contributors
+_NATIVE_SPARSE_CONFIG = rb"""// Copyright 2026 FlagOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
 // Each warp computes 16x16 score fragments. Queries stay in registers while
@@ -1036,87 +1016,12 @@ constexpr float FACTOR = 224.0f;
 // Used for one 640-token selection. Even 640 * 255 * 128 * 16 fits in INT32.
 constexpr int residual_radix = 16;
 static_assert(!REFINE_LAST || ROPE == 0, "last-tile refinement");
-using u32 = unsigned;
-using u16 = unsigned short;
-using u64 = unsigned long long;
-using i8 = signed char;
-template <class T> using G = T __attribute__((address_space(1)));
-template <class T> using S = T __attribute__((address_space(3)));
-extern "C" u32 tid_x() asm("llvm.nvvm.read.ptx.sreg.tid.x");
-extern "C" u32 cta_count() asm("llvm.nvvm.read.ptx.sreg.nctaid.y");
-extern "C" void sync() asm("llvm.nvvm.barrier0");
-extern "C" float ex2(float) asm("llvm.nvvm.ex2.approx.ftz.f");
-extern "C" float lg2(float) asm("llvm.nvvm.lg2.approx.ftz.f");
-extern "C" void commit() asm("llvm.nvvm.cp.async.commit.group");
-extern "C" void wait0(int) asm("llvm.nvvm.cp.async.wait.group");
-extern "C" int shfl(int, int, int, int) asm("llvm.nvvm.shfl.sync.idx.i32");
-#define INLINE inline __attribute__((always_inline))
-#define UNROLL _Pragma("clang loop unroll(full)")
-struct F {
-  u32 f[4];
-};
-struct C {
-  int c[8];
-};
-struct FC {
-  float c[8];
-};
-INLINE void mma(C &c, F a, F b) {
-  asm("ppu.mma.sync.aligned.m16n16k32.row.col.satfinite.s32.s8.s8.s32 "
-      "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, {%12,%13,%14,%15}, "
-      "{%0,%1,%2,%3,%4,%5,%6,%7};"
-      : "+r"(c.c[0]), "+r"(c.c[1]), "+r"(c.c[2]), "+r"(c.c[3]), "+r"(c.c[4]),
-        "+r"(c.c[5]), "+r"(c.c[6]), "+r"(c.c[7])
-      : "r"(a.f[0]), "r"(a.f[1]), "r"(a.f[2]), "r"(a.f[3]), "r"(b.f[0]),
-        "r"(b.f[1]), "r"(b.f[2]), "r"(b.f[3]));
-}
-INLINE void umma(C &c, F a, F b) {
-  asm("ppu.tc01.mma.sync.aligned.m16n16k32.row.col.s32.u8.s8.s32 "
-      "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, {%12,%13,%14,%15}, "
-      "{%0,%1,%2,%3,%4,%5,%6,%7};"
-      : "+r"(c.c[0]), "+r"(c.c[1]), "+r"(c.c[2]), "+r"(c.c[3]), "+r"(c.c[4]),
-        "+r"(c.c[5]), "+r"(c.c[6]), "+r"(c.c[7])
-      : "r"(a.f[0]), "r"(a.f[1]), "r"(a.f[2]), "r"(a.f[3]), "r"(b.f[0]),
-        "r"(b.f[1]), "r"(b.f[2]), "r"(b.f[3]));
-}
+"""
 
-INLINE void fmma(FC &c, F a, F b) {
-  asm("ppu.mma.sync.aligned.m16n16k16.row.col.f32.bf16.bf16.f32 "
-      "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, {%12,%13,%14,%15}, "
-      "{%0,%1,%2,%3,%4,%5,%6,%7};"
-      : "+f"(c.c[0]), "+f"(c.c[1]), "+f"(c.c[2]), "+f"(c.c[3]), "+f"(c.c[4]),
-        "+f"(c.c[5]), "+f"(c.c[6]), "+f"(c.c[7])
-      : "r"(a.f[0]), "r"(a.f[1]), "r"(a.f[2]), "r"(a.f[3]), "r"(b.f[0]),
-        "r"(b.f[1]), "r"(b.f[2]), "r"(b.f[3]));
-}
-INLINE u32 perm(u32 x, u32 y, u32 code) {
-  u32 z;
-  asm("ppu.prmt.b32 %0,%1,%2,%3;" : "=r"(z) : "r"(x), "r"(y), "r"(code));
-  return z;
-}
+_NATIVE_SPARSE_BODY = rb"""
+extern "C" u32 cta_count() asm("llvm.nvvm.read.ptx.sreg.nctaid.y");
 INLINE int sum_bytes(u32 bytes) {
-  int sum;
-  asm("ppu.dp4a.s32.s32 %0, %1, %2, %3;"
-      : "=r"(sum)
-      : "r"(bytes), "r"(0x01010101), "r"(0));
-  return sum;
-}
-INLINE int round_nearest(float x) {
-  int v;
-  asm("ppu.cvt.rni.s32.f32 %0,%1;" : "=r"(v) : "f"(x));
-  return v;
-}
-INLINE u32 pack_probabilities(const u32 (&z)[4]) {
-  u32 ab = perm(z[0], z[1], 0x5410), cd = perm(z[2], z[3], 0x5410);
-  return perm(ab, cd, 0x6420);
-}
-INLINE u16 bf(float x) {
-  u32 a = __builtin_bit_cast(u32, x);
-  return (a + 0x7fff + ((a >> 16) & 1)) >> 16;
-}
-INLINE u32 sw(int t, int col) {
-  return ((col / CUBE) * BN + t) * CUBE +
-         ((col % (CUBE)) ^ ((t & ((CUBE / 16) - 1)) * 16));
+  return dp4a(bytes, 0x01010101, 0);
 }
 INLINE F load_v_frag(u32 smbase, int k, int col_base, unsigned lane) {
   int r8 = lane & 7;
@@ -1610,3 +1515,7 @@ extern "C" u32 ppu_sparse_mla(u64 qp, u64 qrp, u64 vp, u64 krp, u64 qsp,
   return tid;
 }
 """
+
+NATIVE_SPARSE_SOURCE = (
+    _NATIVE_SPARSE_CONFIG + PPU_W8A8_NATIVE_PRELUDE + _NATIVE_SPARSE_BODY
+)

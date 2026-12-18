@@ -23,6 +23,8 @@ optional extra KV cache). Layout-specific pure-TLE BN=64 fallbacks remain in
 non-16B-aligned caches (e.g., MODEL1 ``page_size=1``).
 """
 
+from __future__ import annotations
+
 from functools import lru_cache
 
 import torch
@@ -30,16 +32,19 @@ import triton
 import triton.experimental.tle.language as tle
 import triton.language as tl
 
+from flaggems_vllm.ops.flash_mla_with_kvcache_common import (
+    HEAD_DIM,
+    HEADS,
+    LN2,
+    LOG2E,
+    sink_factor,
+)
 from flaggems_vllm.runtime.backend._thead.ops._flash_mla_w8a8_common import (
     has_ppu_sparse_fast_path_hw,
 )
 
-HEADS = tl.constexpr(64)
-HEAD_DIM = tl.constexpr(512)
 # KV tokens per tile for the pure-TLE fallback kernels.
 BLOCK_N = tl.constexpr(64)
-LN2 = tl.constexpr(0.6931471805599453)
-LOG2E = 1.4426950408889634
 # Partitions (one program each) matching the 20 MMA-capable SMs on PPU-ZW810E.
 PARTS = 20
 # combine: heads per program and warps; one head per program parallelizes best
@@ -60,15 +65,6 @@ _MAX_UINT32 = 0xFFFFFFFF
 # Per-device reusable scratch buffers for split-request partial outputs/LSE.
 # Bypassed during CUDA graph capture so each captured graph owns private buffers.
 _SCRATCH_POOL: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-
-
-@triton.jit
-def sink_factor(sink, h, lse):
-    """exp(lse) / (exp(lse) + exp(sink)), including sink = +-inf and lse = +inf."""
-    sink_value = tl.load(sink + h)
-    return tl.where(
-        sink_value == float("inf"), 0.0, 1.0 / (1.0 + tl.exp(sink_value - lse))
-    )
 
 
 @triton.jit
@@ -1205,7 +1201,7 @@ def has_ppu_fp8_inline(device: torch.device) -> bool:
     return has_ppu_sparse_fast_path_hw(dev_idx, min_smem_bytes=INLINE_SMEM_I32 * 4)
 
 
-def _get_partial_scratch(
+def get_partial_scratch(
     device: torch.device, slots: int, total_heads: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return reusable (partial, partial_lse) buffers (fresh during graph capture)."""
@@ -1352,7 +1348,7 @@ def can_use_model1_inline_thead(
     return True
 
 
-def _get_or_build_schedule(
+def get_or_build_schedule(
     sched_meta,
     device: torch.device,
     parts: int,
@@ -1364,12 +1360,16 @@ def _get_or_build_schedule(
     *,
     mode_m1: bool,
     has_extra: bool,
+    bn: int = INLINE_BLOCK_N,
+    overhead: int = INLINE_SCHEDULE_OVERHEAD,
+    metadata_shape: tuple[int, ...] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    meta_shape = (parts, 1, 8) if metadata_shape is None else metadata_shape
     if (
         sched_meta is not None
         and sched_meta.tile_scheduler_metadata is not None
         and sched_meta.num_splits is not None
-        and sched_meta.tile_scheduler_metadata.shape == (parts, 1, 8)
+        and sched_meta.tile_scheduler_metadata.shape == meta_shape
         and sched_meta.tile_scheduler_metadata.dtype == torch.int32
         and sched_meta.num_splits.shape == (parts, 3)
         and sched_meta.num_splits.dtype == torch.int32
@@ -1377,7 +1377,7 @@ def _get_or_build_schedule(
         and sched_meta.num_splits.device == device
     ):
         return sched_meta.tile_scheduler_metadata, sched_meta.num_splits
-    metadata = torch.empty((parts, 1, 8), dtype=torch.int32, device=device)
+    metadata = torch.empty(meta_shape, dtype=torch.int32, device=device)
     split_table = torch.empty((parts, 3), dtype=torch.int32, device=device)
     _schedule_fp8_inline[(1,)](
         lengths,
@@ -1388,10 +1388,10 @@ def _get_or_build_schedule(
         topk,
         etopk,
         parts,
-        INLINE_BLOCK_N,
+        bn,
         mode_m1,
         has_extra,
-        INLINE_SCHEDULE_OVERHEAD,
+        overhead,
         num_warps=1,
     )
     if sched_meta is not None:
@@ -1420,7 +1420,7 @@ def sparse_decode_v32_inline_thead(
     kv_u8 = kv.view(torch.uint8)
     page_shift = kv_u8.shape[1].bit_length() - 1
     max_tokens = min(kv_u8.shape[0] * kv_u8.shape[1], _MAX_INT32)
-    metadata, split_table = _get_or_build_schedule(
+    metadata, split_table = get_or_build_schedule(
         sched_meta,
         q.device,
         parts,
@@ -1436,7 +1436,7 @@ def sparse_decode_v32_inline_thead(
     if whole_requests:
         partial = partial_lse = lse
     else:
-        partial, partial_lse = _get_partial_scratch(q.device, 2 * parts, total_heads)
+        partial, partial_lse = get_partial_scratch(q.device, 2 * parts, total_heads)
     has_sink = attn_sink is not None
     sink = attn_sink if has_sink else lse
 
@@ -1521,7 +1521,7 @@ def sparse_decode_model1_inline_thead(
     max_tokens = min(kv_u8.shape[0] * kv_u8.shape[1], _MAX_INT32)
     emax_tokens = min(extra_cache.shape[0] * extra_cache.shape[1], _MAX_INT32)
 
-    metadata, split_table = _get_or_build_schedule(
+    metadata, split_table = get_or_build_schedule(
         sched_meta,
         q.device,
         parts,
@@ -1533,7 +1533,7 @@ def sparse_decode_model1_inline_thead(
         mode_m1=True,
         has_extra=has_extra,
     )
-    partial, partial_lse = _get_partial_scratch(q.device, 2 * parts, total_heads)
+    partial, partial_lse = get_partial_scratch(q.device, 2 * parts, total_heads)
     has_sink = attn_sink is not None
     sink = attn_sink if has_sink else lse
 
