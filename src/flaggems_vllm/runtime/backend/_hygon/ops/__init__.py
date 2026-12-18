@@ -28,6 +28,9 @@ from flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8 import megamo
 from flaggems_vllm.runtime.backend._hygon.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.causal_conv1d_fn import (  # noqa: F401
+    causal_conv1d_fn,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.compress_norm_mrope import (  # noqa: F401
     qwen4_compress_norm_mrope_store_groups,
 )
@@ -186,6 +189,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.w8a8_block_matmul import w8a8_bloc
 __all__ = [
     "apply_thinking_budget",
     "build_flashinfer_mixed_sparse_indices",
+    "causal_conv1d_fn",
     "chunk_gated_delta_rule_w8a16",
     "chunk_gated_delta_rule_w8a16_int8",
     "chunk_kda_fwd_intra_token_parallel",

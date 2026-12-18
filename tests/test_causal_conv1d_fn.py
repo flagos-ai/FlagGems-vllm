@@ -24,26 +24,35 @@ exercised as-is.
 """
 
 import random
+from itertools import accumulate
 
 import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
 pytest.importorskip("triton")
-pytest.importorskip("torch_npu")
 import torch.nn.functional as F  # noqa: E402
 
 import flaggems_vllm  # noqa: E402
 from baseline import native_api  # noqa: E402
 
+try:
+    from vllm.model_executor.layers.mamba.ops.causal_conv1d import (  # noqa: E402
+        causal_conv1d_fn as _vllm_causal_conv1d_fn,
+    )
+except ImportError:
+    _vllm_causal_conv1d_fn = None
+
 from .conftest import QUICK_MODE  # noqa: E402
 
-pytestmark = pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend" or not torch.npu.is_available(),
-    reason="causal_conv1d_fn requires an Ascend NPU",
+_IS_ASCEND = (
+    flaggems_vllm.vendor_name == "ascend"
+    and hasattr(torch, "npu")
+    and torch.npu.is_available()
 )
+_IS_HYGON = flaggems_vllm.vendor_name == "hygon" and torch.cuda.is_available()
 
-device = "npu"
+device = "npu" if _IS_ASCEND else flaggems_vllm.device
 PAD_SLOT_ID = -1
 
 if QUICK_MODE:
@@ -120,13 +129,14 @@ def _load_vllm_ascend_ref():
 
 VLLM_ASCEND_FN = _load_vllm_ascend_ref()
 # Platform-isolated: AscendC/vllm-ascend on Ascend, vLLM's own op elsewhere.
-NATIVE_FN, NATIVE_SOURCE = native_api.causal_conv1d_fn()
+NATIVE_FN, NATIVE_SOURCE = native_api.causal_conv1d_fn() if _IS_ASCEND else (None, None)
 # "torch" is the local per-sequence reference; "vllm_ascend" is the vendor API
 # and is only collected when that API exists in the environment.
 REF_SOURCES = ["torch"] + (["native"] if NATIVE_FN is not None else [])
 
 
 @pytest.mark.causal_conv1d_fn
+@pytest.mark.skipif(not _IS_ASCEND, reason="causal_conv1d_fn requires an Ascend NPU")
 @pytest.mark.parametrize("ref_source", REF_SOURCES)
 @pytest.mark.parametrize("itype", ITYPES)
 @pytest.mark.parametrize("silu_activation", SILU)
@@ -321,3 +331,155 @@ def test_causal_conv1d_varlen(
         # Fused-transpose path: the result stays in the caller's [dim, tokens]
         # layout, with no separate transpose copy.
         assert out.is_contiguous()
+
+
+# ---------------------------------------------------------------------------
+# Hygon DCU torch reference, workload matrix, and accuracy tests
+# ---------------------------------------------------------------------------
+
+# Case ID, request lengths, channels, kernel width, dtype, channel-contiguous x.
+PREFILL_CASES = (
+    ("P01", (2, 2, 2, 2), 64, 4, torch.bfloat16, True),
+    ("P02", (72, 35, 35, 35, 35, 35, 2), 4096, 4, torch.bfloat16, True),
+    ("P03", (316,) * 12 + (304,), 4096, 4, torch.bfloat16, True),
+    ("P04", (512,), 1024, 3, torch.bfloat16, True),
+    ("P05", (2048,), 2048, 3, torch.bfloat16, True),
+    ("P06", (4096,), 10240, 4, torch.bfloat16, True),
+    ("P07", (1, 0, 17, 129), 65, 4, torch.float32, False),
+    ("P08", (1, 3, 33, 257), 1536, 2, torch.float16, False),
+    ("P09", (65, 513, 1025), 4096, 4, torch.float16, True),
+    ("P10", (2048,), 4096, 4, torch.bfloat16, False),
+    ("P11", (1024,) * 4, 1024, 3, torch.bfloat16, True),
+    ("P12", (2048,), 8192, 4, torch.bfloat16, True),
+)
+
+_PREFILL_NO_BIAS = frozenset({"P11", "P12"})
+_PREFILL_NO_ACTIVATION = frozenset({"P11"})
+
+BENCHMARK_PREFILL_CASE_IDS = frozenset(
+    {"P02", "P03", "P05", "P06", "P09", "P10", "P11", "P12"}
+)
+BENCHMARK_PREFILL_CASES = tuple(
+    case for case in PREFILL_CASES if case[0] in BENCHMARK_PREFILL_CASE_IDS
+)
+
+
+def make_prefill_case(case, target_device, *, accuracy=False):
+    """Construct reproducible prefill inputs and metadata for one case."""
+    case_id, lengths, dim, width, dtype, channels_last = case
+    batch = len(lengths)
+    generator = torch.Generator(device=target_device).manual_seed(42)
+
+    def rand(*shape):
+        return torch.randn(
+            *shape, device=target_device, dtype=dtype, generator=generator
+        )
+
+    x = rand(sum(lengths), dim).T if channels_last else rand(dim, sum(lengths))
+    history = width + 1
+    if channels_last:
+        conv_states = rand(batch + 2, history, dim).transpose(1, 2)
+    else:
+        conv_states = rand(batch + 2, dim, history)
+    weight = rand(dim, width)
+    bias = None if case_id in _PREFILL_NO_BIAS else rand(dim)
+    activation = None if case_id in _PREFILL_NO_ACTIVATION else "silu"
+
+    slots = list(range(batch, 0, -1))
+    if accuracy and batch > 2:
+        slots[-1] = -1
+    initial = [accuracy and (i % 2 == 0) for i in range(batch)]
+
+    starts = torch.tensor(
+        [0, *accumulate(lengths)], device=target_device, dtype=torch.int32
+    )
+    cache_indices = torch.tensor(slots, device=target_device, dtype=torch.int32)
+    has_initial_state = torch.tensor(initial, device=target_device, dtype=torch.bool)
+    kwargs = {
+        "cache_indices": cache_indices,
+        "has_initial_state": has_initial_state,
+        "activation": activation,
+    }
+    return (x, weight, bias, conv_states, starts), kwargs, lengths, slots, initial
+
+
+def causal_conv1d_fn_hygon_golden(
+    x,
+    weight,
+    bias,
+    conv_states,
+    query_start_loc,
+    cache_indices=None,
+    has_initial_state=None,
+    activation="silu",
+    pad_slot_id=-1,
+    null_block_id=-1,
+):
+    """Unified vLLM upstream Triton golden for Hygon causal_conv1d_fn accuracy & perf."""
+    if _vllm_causal_conv1d_fn is None:
+        raise RuntimeError(
+            "vllm.model_executor.layers.mamba.ops.causal_conv1d.causal_conv1d_fn "
+            "is required as the Hygon golden baseline"
+        )
+    return _vllm_causal_conv1d_fn(
+        x,
+        weight,
+        bias,
+        conv_states,
+        query_start_loc,
+        cache_indices=cache_indices,
+        has_initial_state=has_initial_state,
+        activation=activation,
+        pad_slot_id=pad_slot_id,
+        null_block_id=null_block_id,
+    )
+
+
+@pytest.mark.causal_conv1d_fn
+@pytest.mark.skipif(
+    not _IS_HYGON, reason="causal_conv1d_fn Hygon test requires Hygon DCU"
+)
+@pytest.mark.parametrize("version", ("v0", "v1", "v2"))
+@pytest.mark.parametrize("case", PREFILL_CASES, ids=[case[0] for case in PREFILL_CASES])
+def test_causal_conv1d_fn_hygon_accuracy(case, version, monkeypatch):
+    monkeypatch.setenv("GET_FLAGGEMS_VERSION", version)
+    args, kwargs, lengths, slots, _initial = make_prefill_case(
+        case, flaggems_vllm.device, accuracy=True
+    )
+    x, weight, bias, conv_states, starts = args
+    ref_states = conv_states.clone()
+
+    expected = causal_conv1d_fn_hygon_golden(
+        x.clone(),
+        weight,
+        bias,
+        ref_states,
+        starts,
+        **kwargs,
+    )
+    actual = flaggems_vllm.causal_conv1d_fn(*args, **kwargs)
+    if actual.dtype == torch.float32:
+        atol, rtol = 1e-3, 3e-4
+    else:
+        atol, rtol = 5e-2, 1e-2
+    pos = 0
+    for length, slot in zip(lengths, slots):
+        if length == 0:
+            continue
+        seg_actual = actual[:, pos : pos + length]
+        if slot < 0:
+            torch.testing.assert_close(
+                seg_actual.cpu(),
+                torch.zeros_like(seg_actual, device="cpu"),
+                atol=0,
+                rtol=0,
+            )
+        else:
+            torch.testing.assert_close(
+                seg_actual.cpu(),
+                expected[:, pos : pos + length].cpu(),
+                atol=atol,
+                rtol=rtol,
+            )
+        pos += length
+    torch.testing.assert_close(conv_states.cpu(), ref_states.cpu(), atol=0, rtol=0)
