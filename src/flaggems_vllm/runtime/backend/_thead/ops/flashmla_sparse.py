@@ -25,8 +25,8 @@ split into two eight-warp groups:
 
 A combine kernel merges the TOPK splits when query parallelism is low.
 
-The KV ring is filled either by explicit TLE asynchronous copies (the default)
-or by compiler-managed tle.pipe stages (FLAGGEMS_FLASHMLA_SPARSE_PIPE=1); each
+The KV ring is filled by compiler-managed tle.pipe stages (the default) or by
+explicit TLE asynchronous copies (FLAGGEMS_FLASHMLA_SPARSE_PIPE=0); each
 ready/free barrier generation is consumed exactly once. Without PPU TLE warp
 specialization, or with FLAGGEMS_FLASHMLA_SPARSE_TLE=0, dispatch uses the plain
 Triton implementation. Both switches are read at every call.
@@ -573,6 +573,20 @@ if tle is not None:
             s = tl.dot(q0, tl.trans(k0))
         s = tl.dot(q1, tl.trans(k1), s)
         return tl.where(_valid_ids(ids, SKV)[None, :], s * sm_scale_log2, float("-inf"))
+
+    @triton.jit
+    def _scores_dot(q0, q1, sQT, sk0, sk1, skt, TD: tl.constexpr):
+        """Scores before the invalid-key mask of the key block in the KV slot
+        views sk0 / sk1 and, with a K tail, skt."""
+        k0 = tl.load(tle.gpu.local_ptr(sk0))
+        k1 = tl.load(tle.gpu.local_ptr(sk1))
+        if TD > 0:
+            kt = tl.load(tle.gpu.local_ptr(skt))
+            s = tl.dot(tl.load(tle.gpu.local_ptr(sQT)), tl.trans(kt))
+            s = tl.dot(q0, tl.trans(k0), s)
+        else:
+            s = tl.dot(q0, tl.trans(k0))
+        return tl.dot(q1, tl.trans(k1), s)
 
     @triton.jit
     def _qk_group(
@@ -1126,9 +1140,11 @@ if tle is not None:
                 NS,
             )
 
-    # tle.pipe variant. The KV ring is one pipe: the QK group writes a position
-    # with tle.gpu.copy and is its own reader ("qk"), the PV group is the second
-    # reader ("pv"). The index ring is replaced by register-held indices.
+    # tle.pipe variant. The KV ring is a single-group pipe: the QK group writes a
+    # position with tle.gpu.copy and is its own reader ("qk"); the PV group reads
+    # the KV slots directly, ordered by the ready / free barriers. The indices of
+    # a block live in a shared-memory ring: blocks 0 .. 3 synchronously, later
+    # blocks by async copies committed with their step's KV block.
 
     @triton.jit
     def _pipe_write_q(
@@ -1171,9 +1187,14 @@ if tle is not None:
         BD: tl.constexpr,
         TD: tl.constexpr,
         KV_I64: tl.constexpr,
+        idx_dst,
+        idx_src,
+        idx_mask,
+        COPY_IDS: tl.constexpr,
     ):
         """Write the key block with indices `ids` to position p of the KV pipe; invalid
-        keys are zero-filled."""
+        keys are zero-filled. With COPY_IDS, also issues the async copy of a future
+        block's indices into `idx_dst`, committed by the same commit."""
         valid = _valid_ids(ids, SKV)
         row_ids = tl.where(valid, ids, 0)
         if KV_I64:
@@ -1183,6 +1204,8 @@ if tle is not None:
         cols = tl.arange(0, BD)[None, :]
         mask = tl.broadcast_to(valid[:, None], (BK, BD))
         slot = writer.acquire(p)
+        if COPY_IDS:
+            tle.gpu.copy(idx_src, idx_dst, [BK], is_async=True, mask=idx_mask, other=0)
         tle.gpu.copy(rows[:, None] + cols, slot.k0, [BK, BD], mask=mask)
         tle.gpu.copy(rows[:, None] + BD + cols, slot.k1, [BK, BD], mask=mask)
         if TD > 0:
@@ -1203,6 +1226,9 @@ if tle is not None:
         topk_length,
         writer,
         qk_reader,
+        free,
+        qkbar,
+        sIdx,
         sQT,
         sS,
         ready,
@@ -1211,7 +1237,7 @@ if tle is not None:
         grid,
         n_my,
         TOPK,
-        nsplit,
+        nsplit: tl.constexpr,
         chunk,
         SKV,
         sm_scale_log2,
@@ -1226,16 +1252,15 @@ if tle is not None:
         BD: tl.constexpr,
         TD: tl.constexpr,
         NS: tl.constexpr,
+        NIDX: tl.constexpr,
         KV_I64: tl.constexpr,
     ):
-        """The schedule of _qk_group with the KV ring as a pipe: position p holds the Q
-        rows of an item or one of its key blocks; step p reads position p (and releases
-        it: a reader in the writer's group costs nothing), computes the scores and
-        writes position p + 2 (acquiring it waits until the PV group has released
-        position p - 1, which bounds the lead over the PV group). The two steps before
-        the final block write nothing, so with two S slots the final block waits on
-        SFREE instead. The indices of the block written at a step are loaded two steps
-        ahead."""
+        """The schedule of _qk_group with the KV ring as a pipe. Positions p hold
+        the Q rows of an item or its key blocks; step p reads position p and writes
+        p + 2. The index ring holds block d in slot d % NIDX: blocks 0..3 of an item
+        are written into slots 0..3 at the end of the previous item (or the
+        prologue), and block d >= 4 is copied asynchronously at step d - 5 and
+        committed together with that step's KV copy."""
         tok, h0, _, lo, ln, nblk = _item_of(
             0,
             pid,
@@ -1252,13 +1277,36 @@ if tle is not None:
         )
         t_row = indices + tok * stride_tm + lo
         a0 = _load_ids(t_row, 0, ln, BK)
+        a1 = _load_ids(t_row, 1, ln, BK)
+        a2 = _load_ids(t_row, 2, ln, BK)
+        a3 = _load_ids(t_row, 3, ln, BK)
+        tl.store(tle.gpu.local_ptr(sIdx.slot(0)), a0)
+        tl.store(tle.gpu.local_ptr(sIdx.slot(1)), a1)
+        tl.store(tle.gpu.local_ptr(sIdx.slot(2)), a2)
+        tl.store(tle.gpu.local_ptr(sIdx.slot(3)), a3)
         _pipe_write_q(writer, q, tok, h0, 0, stride_qm, stride_qh, BH, BK, BD, TD)
-        _pipe_write_kv(writer, kv, a0, SKV, 1, stride_kvn, BK, BD, TD, KV_I64)
+        _pipe_write_kv(
+            writer,
+            kv,
+            a0,
+            SKV,
+            1,
+            stride_kvn,
+            BK,
+            BD,
+            TD,
+            KV_I64,
+            sIdx.slot(0),
+            t_row,
+            tl.arange(0, BK) < 0,
+            False,
+        )
         # loop-carried Q registers: placeholders until the first Q position
         q0 = tl.zeros([BH, BD], dtype=tl.bfloat16)
         q1 = tl.zeros([BH, BD], dtype=tl.bfloat16)
         p = 0
         r = 0
+        prev_blk = False
         for k in range(n_my):
             n_tok, n_h0, _, n_lo, n_ln, n_nblk = _item_of(
                 k + 1,
@@ -1276,23 +1324,40 @@ if tle is not None:
             )
             has_next = k + 1 < n_my
             n_row = indices + n_tok * stride_tm + n_lo
-            n_a0 = _load_ids(n_row, 0, tl.where(has_next, n_ln, 0), BK)
-            a1 = _load_ids(t_row, 1, ln, BK)
+            n_len = tl.where(has_next, n_ln, 0)
             # the Q position
             qs = qk_reader.wait(p).slot
             q0 = tl.load(tle.gpu.local_ptr(_first_rows(qs.k0, BH, BK)))
             q1 = tl.load(tle.gpu.local_ptr(_first_rows(qs.k1, BH, BK)))
             if TD > 0:
-                # the Q tail stays in shared memory (held in registers it costs the
-                # dots their loads in flight)
                 tl.store(
                     tle.gpu.local_ptr(sQT),
                     tl.load(tle.gpu.local_ptr(_first_rows(qs.kt, BH, BK))),
                 )
             qk_reader.release(p)
+            if prev_blk:
+                _wait_bar_slot(free, (r - 1) % 2)
+            else:
+                _wait_first_bar(qkbar)
+            prev_blk = False
             if nblk > 1:
+                ids1 = _load_ring_ids(sIdx, 1, ln, BK, NIDX)
+                t_offs4 = 4 * BK + tl.arange(0, BK)
                 _pipe_write_kv(
-                    writer, kv, a1, SKV, p + 2, stride_kvn, BK, BD, TD, KV_I64
+                    writer,
+                    kv,
+                    ids1,
+                    SKV,
+                    p + 2,
+                    stride_kvn,
+                    BK,
+                    BD,
+                    TD,
+                    KV_I64,
+                    sIdx.slot(4 % NIDX),
+                    t_row + t_offs4,
+                    t_offs4 < ln,
+                    True,
                 )
             elif has_next:
                 _pipe_write_q(
@@ -1309,37 +1374,47 @@ if tle is not None:
                     TD,
                 )
             p += 1
-            cur = a0
-            nx1 = a1
-            nx2 = _load_ids(t_row, 2, ln, BK)
             for g in range(nblk):
                 ks = qk_reader.wait(p).slot
+                ids_s = _load_ring_ids(sIdx, g, ln, BK, NIDX)
+                ids_g = _load_ring_ids(sIdx, g + 2, ln, BK, NIDX)
                 if TD > 0:
-                    s = _scores(
-                        q0, q1, sQT, cur, ks.k0, ks.k1, ks.kt, sm_scale_log2, SKV, TD
-                    )
+                    s = _scores_dot(q0, q1, sQT, ks.k0, ks.k1, ks.kt, TD)
                 else:
-                    # no K tail: the tail view is a placeholder that is not read
-                    s = _scores(
-                        q0, q1, sQT, cur, ks.k0, ks.k1, ks.k1, sm_scale_log2, SKV, TD
-                    )
+                    s = _scores_dot(q0, q1, sQT, ks.k0, ks.k1, ks.k1, TD)
+                s = tl.where(
+                    _valid_ids(ids_s, SKV)[None, :], s * sm_scale_log2, float("-inf")
+                )
                 qk_reader.release(p)
                 if NS == 1:
                     if r >= 1:
-                        _wait_first_bar(sfree)  # the PV group read S(r - 1)
-                else:
-                    # the final S write of a 3+-block last item: the two steps before
-                    # it write no position, so no acquire has waited for the PV group;
-                    # S(r - 2) is taken back once the PV group has read it
-                    if (k + 1 == n_my) & (g + 1 == nblk) & (nblk >= 3):
                         _wait_first_bar(sfree)
                 tl.store(tle.gpu.local_ptr(sS.slot(r % NS)), s)
                 _arrive_bar_slot(ready, r % 2)
+                if prev_blk:
+                    _wait_bar_slot(free, (r - 1) % 2)
+                else:
+                    _wait_first_bar(qkbar)
+                prev_blk = True
                 r += 1
                 d = g + 2
                 if d < nblk:
+                    t_offs = (g + 5) * BK + tl.arange(0, BK)
                     _pipe_write_kv(
-                        writer, kv, nx2, SKV, p + 2, stride_kvn, BK, BD, TD, KV_I64
+                        writer,
+                        kv,
+                        ids_g,
+                        SKV,
+                        p + 2,
+                        stride_kvn,
+                        BK,
+                        BD,
+                        TD,
+                        KV_I64,
+                        sIdx.slot((g + 5) % NIDX),
+                        t_row + t_offs,
+                        t_offs < ln,
+                        True,
                     )
                 elif has_next:
                     if d == nblk:
@@ -1356,7 +1431,16 @@ if tle is not None:
                             BD,
                             TD,
                         )
-                    else:
+                if g + 1 == nblk:
+                    n_a0 = _load_ids(n_row, 0, n_len, BK)
+                    n_a1 = _load_ids(n_row, 1, n_len, BK)
+                    n_a2 = _load_ids(n_row, 2, n_len, BK)
+                    n_a3 = _load_ids(n_row, 3, n_len, BK)
+                    tl.store(tle.gpu.local_ptr(sIdx.slot(0)), n_a0)
+                    tl.store(tle.gpu.local_ptr(sIdx.slot(1)), n_a1)
+                    tl.store(tle.gpu.local_ptr(sIdx.slot(2)), n_a2)
+                    tl.store(tle.gpu.local_ptr(sIdx.slot(3)), n_a3)
+                    if has_next:
                         _pipe_write_kv(
                             writer,
                             kv,
@@ -1368,18 +1452,20 @@ if tle is not None:
                             BD,
                             TD,
                             KV_I64,
+                            sIdx.slot(0),
+                            t_row,
+                            tl.arange(0, BK) < 0,
+                            False,
                         )
                 p += 1
-                cur = nx1
-                nx1 = nx2
-                nx2 = _load_ids(t_row, g + 3, ln, BK)
             tok, h0, lo, ln, nblk = n_tok, n_h0, n_lo, n_ln, n_nblk
             t_row = n_row
-            a0 = n_a0
 
     @triton.jit
     def _pipe_pv_group(
-        pv_reader,
+        sK0,
+        sK1,
+        free,
         sS,
         ready,
         sfree,
@@ -1394,7 +1480,7 @@ if tle is not None:
         grid,
         n_my,
         TOPK,
-        nsplit,
+        nsplit: tl.constexpr,
         chunk,
         stride_om,
         stride_oh,
@@ -1409,13 +1495,14 @@ if tle is not None:
         BK: tl.constexpr,
         BD: tl.constexpr,
         NS: tl.constexpr,
+        NKV: tl.constexpr,
         M_FLOOR: tl.constexpr,
         RESCALE_THR: tl.constexpr,
     ):
-        """_pv_group with the KV ring as a pipe: the V of position pos + j is read
-        from the slot that wait(pos + j) returns and released after the last dot.
-        With two S slots the QK group's final write waits on SFREE for the read of
-        the block two before it (see _pipe_qk_group)."""
+        """_pv_group with the KV ring as a single-group pipe: the V of position
+        pos + j is read from KV slot (pos + j) % NKV, handed over by the READY /
+        FREE barriers; with one S slot (NS == 1) the QK group's next S write waits
+        on SFREE for the read of the previous block."""
         HB: tl.constexpr = BD // 2
         offs_h = tl.arange(0, BH)
         r = 0
@@ -1436,8 +1523,6 @@ if tle is not None:
                 HAVE_TOPK_LENGTH,
             )
             # the Q position is read by the QK group only: skip it
-            pv_reader.wait(pos)
-            pv_reader.release(pos)
             pos += 1
             m_i = tl.full([BH], M_FLOOR, dtype=tl.float32)  # reference max of P
             # true max (max_logits) per row and key residue mod 4, reduced per item
@@ -1450,24 +1535,20 @@ if tle is not None:
             acc3 = tl.zeros([BH, HB], dtype=tl.float32)
             for j in range(nblk):
                 rr = r + j
+                slot = (pos + j) % NKV
                 _wait_bar_slot(ready, rr % 2)
                 s = tl.load(tle.gpu.local_ptr(sS.slot(rr % NS)))
                 if NS == 1:
                     if (k + 1 < n_my) | (j + 1 < nblk):
                         tle.gpu.barrier_arrive(sfree[0])
-                else:
-                    # the block two before the final one of the last item
-                    if (k + 1 == n_my) & (j + 3 == nblk):
-                        tle.gpu.barrier_arrive(sfree[0])
                 pb, m_i, m_max, l_i, acc0, acc1, acc2, acc3 = _softmax_step(
                     s, m_i, m_max, l_i, acc0, acc1, acc2, acc3, BH, BK, NS, RESCALE_THR
                 )
-                vs = pv_reader.wait(pos + j).slot
-                acc0 = _pv_dot(pb, vs.k0, 0, acc0, BD)
-                acc1 = _pv_dot(pb, vs.k0, HB, acc1, BD)
-                acc2 = _pv_dot(pb, vs.k1, 0, acc2, BD)
-                acc3 = _pv_dot(pb, vs.k1, HB, acc3, BD)
-                pv_reader.release(pos + j)
+                acc0 = _pv_dot(pb, sK0.slot(slot), 0, acc0, BD)
+                acc1 = _pv_dot(pb, sK0.slot(slot), HB, acc1, BD)
+                acc2 = _pv_dot(pb, sK1.slot(slot), 0, acc2, BD)
+                acc3 = _pv_dot(pb, sK1.slot(slot), HB, acc3, BD)
+                _arrive_bar_slot(free, rr % 2)
             pos += nblk
             r += nblk
             _store_item(
@@ -1524,7 +1605,7 @@ if tle is not None:
         SKV,
         TOPK,
         n_items,
-        nsplit,
+        nsplit: tl.constexpr,
         chunk,
         HQ: tl.constexpr,
         DQK: tl.constexpr,
@@ -1542,6 +1623,7 @@ if tle is not None:
         """_mla_kernel with the KV ring as a tle.pipe (see _pipe_qk_group)."""
         BD: tl.constexpr = 256
         NKV: tl.constexpr = 3  # KV ring
+        NIDX: tl.constexpr = 8  # index ring
         TD: tl.constexpr = DQK - 2 * BD
         NS: tl.constexpr = 1 if TD > 0 else 2
         TDA: tl.constexpr = TD if TD > 0 else 16  # placeholders without a tail
@@ -1579,21 +1661,24 @@ if tle is not None:
             layout=_tile_layout(8, 8),
             scope=tle.gpu.smem,
         )
+        sIdx = tle.gpu.alloc(
+            [NIDX, BK], dtype=tl.int32, layout=_tile_layout(1, 1), scope=tle.gpu.smem
+        )
         if TD > 0:
             kv_pipe = tle.pipe(
                 capacity=NKV,
                 name="kv",
-                readers=("qk", "pv"),
+                readers=("qk",),
                 k0=sK0,
                 k1=sK1,
                 kt=sKT,
             )
         else:
-            kv_pipe = tle.pipe(
-                capacity=NKV, name="kv", readers=("qk", "pv"), k0=sK0, k1=sK1
-            )
+            kv_pipe = tle.pipe(capacity=NKV, name="kv", readers=("qk",), k0=sK0, k1=sK1)
         NTHR: tl.constexpr = (QK_WARPS + PV_WARPS) * 32
         ready = tle.gpu.alloc_barriers(2, arrive_count=NTHR)
+        free = tle.gpu.alloc_barriers(2, arrive_count=NTHR)
+        qkbar = tle.gpu.alloc_barriers(1, arrive_count=QK_WARPS * 32)
         sfree = tle.gpu.alloc_barriers(1, arrive_count=NTHR)
         tle.gpu.warp_specialize(
             [
@@ -1606,6 +1691,9 @@ if tle is not None:
                         topk_length,
                         kv_pipe.writer(),
                         kv_pipe.reader("qk"),
+                        free,
+                        qkbar,
+                        sIdx,
                         sQT,
                         sS,
                         ready,
@@ -1629,13 +1717,16 @@ if tle is not None:
                         BD,
                         TD,
                         NS,
+                        NIDX,
                         KV_I64,
                     ),
                 ),
                 (
                     _pipe_pv_group,
                     (
-                        kv_pipe.reader("pv"),
+                        sK0,
+                        sK1,
+                        free,
                         sS,
                         ready,
                         sfree,
@@ -1665,6 +1756,7 @@ if tle is not None:
                         BK,
                         BD,
                         NS,
+                        NKV,
                         M_FLOOR,
                         RESCALE_THR,
                     ),
@@ -1863,10 +1955,10 @@ def _env_flag(name: str, default: bool) -> bool:
 
 
 def _flash_mla_sparse_ring() -> str:
-    """The KV ring of the TLE kernel, read at every call: "async" (explicit TLE
-    async copies, the faster one on the measured PPU workloads) or "pipe"
-    (tle.pipe stages, FLAGGEMS_FLASHMLA_SPARSE_PIPE=1)."""
-    return "pipe" if _env_flag("FLAGGEMS_FLASHMLA_SPARSE_PIPE", False) else "async"
+    """The KV ring of the TLE kernel, read at every call: "pipe" (tle.pipe stages,
+    the default) or "async" (explicit TLE async copies,
+    FLAGGEMS_FLASHMLA_SPARSE_PIPE=0)."""
+    return "pipe" if _env_flag("FLAGGEMS_FLASHMLA_SPARSE_PIPE", True) else "async"
 
 
 @functools.lru_cache(maxsize=None)
