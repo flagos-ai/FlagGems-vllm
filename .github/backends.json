@@ -4,7 +4,7 @@
     "runner_label": "cann850",
     "label": "vendor/Ascend",
     "gpu_check": "tools/gpu_check_ascend.sh",
-    "enabled": true
+    "enabled": false
   },
   {
     "backend": "cambricon-neuware472",
@@ -19,6 +19,13 @@
     "label": "vendor/Enflame",
     "gpu_check": "",
     "enabled": true
+  },
+  {
+    "backend": "evas-epoch100",
+    "runner_label": "evas",
+    "label": "vendor/EVAS",
+    "gpu_check": "tools/gpu_check_evas.sh",
+    "enabled": false
   },
   {
     "backend": "kunlunxin",
@@ -60,13 +67,6 @@
     "runner_label": "sunrise",
     "label": "vendor/Sunrise",
     "gpu_check": "",
-    "enabled": true
-  },
-  {
-    "backend": "thead",
-    "runner_label": "thead",
-    "label": "vendor/THead",
-    "gpu_check": "tools/gpu_check_thead.sh",
     "enabled": true
   },
   {

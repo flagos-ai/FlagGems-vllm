@@ -2,9 +2,11 @@
 
 import argparse
 import csv
+import hashlib
 import importlib
 import io
 import json
+import math
 import os
 import statistics
 import subprocess
@@ -13,7 +15,6 @@ import tempfile
 from pathlib import Path
 
 import torch
-import triton
 
 try:
     from .collection_process import run_with_cleanup
@@ -66,6 +67,20 @@ _BYTE_UNIT_MULT = {
     "Tbyte": 1e12,
 }
 
+# Nsight versions use both long and abbreviated time-unit names in raw CSV.
+_TIME_UNIT_US = {
+    "second": 1e6,
+    "s": 1e6,
+    "msecond": 1e3,
+    "ms": 1e3,
+    "usecond": 1.0,
+    "us": 1.0,
+    "µs": 1.0,
+    "μs": 1.0,
+    "nsecond": 1e-3,
+    "ns": 1e-3,
+}
+
 # One Python module per operator exposing native()/grid()/build_inputs()/
 # key_shape() (contract in baseline/__init__.py). Operators live in baseline/.
 OPS_DIR = Path(__file__).resolve().parent.parent / "baseline"
@@ -82,6 +97,10 @@ _VECTOR_DTYPES = ("bf16", "fp16", "fp32", "int8", "fp64", "fp8")
 
 def _empty_result():
     return {
+        "ncu_time_us": 0.0,
+        "bandwidth_gbps": 0.0,
+        "cuda_tflops": 0.0,
+        "tensor_tflops": 0.0,
         "F_cuda": 0.0,
         "F_tensor": 0.0,
         "B_mem": 0.0,
@@ -100,12 +119,13 @@ def _build_profile_script_ops(ops_dir, op_module, binding, dtype_str, warmup):
 
     It imports the operator module from ops_dir, rebuilds inputs via build_inputs,
     warms up, then wraps the single target call in the "kiro_target" NVTX range so
-    NCU can pin exactly its kernels. Inputs are rebuilt before the sampled call so
-    in-place operators are not polluted by warmup accumulation.
+    NCU can pin exactly its kernels. In-place inputs are rebuilt between calls;
+    non-inplace inputs retain their warmed scratch state for the sampled call.
     """
     return f"""import sys
 import torch
 
+sys.path.insert(0, {str(Path(ops_dir).parent)!r})
 sys.path.insert(0, {str(ops_dir)!r})
 import {op_module} as opmod
 
@@ -123,9 +143,11 @@ def _make_args():
 args, kwargs = _make_args()
 for _ in range({warmup}):
     op(*args, **kwargs)
-    args, kwargs = _make_args()
+    if opmod.IS_INPLACE:
+        args, kwargs = _make_args()
 torch.cuda.synchronize()
-args, kwargs = _make_args()
+if opmod.IS_INPLACE:
+    args, kwargs = _make_args()
 torch.cuda.synchronize()
 torch.cuda.nvtx.range_push("kiro_target")
 op(*args, **kwargs)
@@ -150,10 +172,27 @@ def _parse_ncu_csv(csv_text, wanted):
         if not unit_name:
             for m, idx in col.items():
                 unit = unit_row[idx].strip() if idx < len(unit_row) else ""
-                mult[m] = _BYTE_UNIT_MULT.get(unit, 1.0)
+                mult[m] = (
+                    _TIME_UNIT_US.get(unit, 1.0)
+                    if m == DURATION
+                    else _BYTE_UNIT_MULT.get(unit, 1.0)
+                )
             data_start = 2
 
     out = {m: [] for m in col}
+    context_columns = {"grid_size": "Grid Size"}
+    nvtx_column = next(
+        (h for h in header if h.startswith("thread Domain:Push/Pop_Range")), None
+    )
+    if nvtx_column:
+        context_columns["nvtx_range"] = nvtx_column
+    context_indices = {
+        name: header.index(column)
+        for name, column in context_columns.items()
+        if column in header
+    }
+    for name in context_indices:
+        out[name] = []
     names = []
     for row in rows[data_start:]:
         # Skip non-kernel rows with an empty Kernel Name.
@@ -173,6 +212,8 @@ def _parse_ncu_csv(csv_text, wanted):
                 except ValueError:
                     val = 0.0
             out[m].append(val)
+        for field, index in context_indices.items():
+            out[field].append(row[index] if index < len(row) else "")
         names.append(name)
     out[KERNEL_NAME_COL] = names
     return out
@@ -203,6 +244,12 @@ def _build_per_kernel(agg, tensor_metric):
         per_kernel.append(
             {
                 "name": names[i],
+                **{
+                    field: agg[field][i]
+                    for field in ("grid_size", "nvtx_range")
+                    if field in agg
+                },
+                "ncu_time_us": dur[i],
                 "F_cuda": f_cuda,
                 "F_tensor": tensor_col[i],
                 "B_mem": mem_col[i],
@@ -213,6 +260,17 @@ def _build_per_kernel(agg, tensor_metric):
             }
         )
     return per_kernel
+
+
+def _ncu_rates(agg, flops_cuda, flops_tensor, mem_bytes):
+    """Measured GPU duration/rates, separate from wrapper CUDA Event latency."""
+    gpu_us = sum(agg.get(DURATION, []))
+    return {
+        "ncu_time_us": gpu_us,
+        "bandwidth_gbps": mem_bytes / (gpu_us * 1e3) if gpu_us else 0.0,
+        "cuda_tflops": flops_cuda / (gpu_us * 1e6) if gpu_us else 0.0,
+        "tensor_tflops": flops_tensor / (gpu_us * 1e6) if gpu_us else 0.0,
+    }
 
 
 def profile_with_ncu(op_name, profile_script, shape, dtype_str, report_dir=None):
@@ -310,6 +368,7 @@ def profile_with_ncu(op_name, profile_script, shape, dtype_str, report_dir=None)
         per_kernel = _build_per_kernel(agg, tensor_metric)
 
         return {
+            **_ncu_rates(agg, flops_cuda, flops_tensor, mem_bytes),
             "F_cuda": flops_cuda,
             "F_tensor": flops_tensor,
             "B_mem": mem_bytes,
@@ -450,6 +509,8 @@ def _discover_ops(ops_dir=OPS_DIR):
     if not ops_dir.is_dir():
         return []
     # Let `import <op>` find modules under ops_dir (subprocess scripts use it too).
+    if str(ops_dir.parent) not in sys.path:
+        sys.path.insert(0, str(ops_dir.parent))
     if str(ops_dir) not in sys.path:
         sys.path.insert(0, str(ops_dir))
     required = (
@@ -509,29 +570,52 @@ def _select_ops(discovered, only=None):
 
 
 def _measure_latency(
-    op_module, op, args, kwargs, warmup=5, repetitions=25, raw_samples=None
+    op_module, op, args, kwargs, warmup=10, repetitions=50, raw_samples=None
 ):
-    """No-Graph latency; state restoration is outside each CUDA event pair."""
-    if not op_module.IS_INPLACE:
-        return triton.testing.do_bench(
-            lambda: op(*args, **kwargs), warmup=25, rep=100, return_mode="median"
-        )
-    locations = getattr(op_module, "MUTATED_INPUTS", None)
-    if locations is None:
-        tensors = [
-            value
-            for value in (*args, *kwargs.values())
-            if isinstance(value, torch.Tensor)
-        ]
-    else:
-        tensors = [
-            args[key] if isinstance(key, int) else kwargs[key] for key in locations
-        ]
-    saved = [(tensor, tensor.clone()) for tensor in tensors]
+    """CUDA Events: 10 warmup calls, mean of 50 samples, resets outside timing."""
+    if not op_module.IS_INPLACE or getattr(op_module, "IDEMPOTENT_MUTATION", False):
+        samples = []
+        for _ in range(10):
+            op(*args, **kwargs)
+        torch.cuda.synchronize()
+        for _ in range(50):
+            start = torch.cuda.Event(enable_timing=True)
+            end = torch.cuda.Event(enable_timing=True)
+            start.record()
+            op(*args, **kwargs)
+            end.record()
+            end.synchronize()
+            samples.append(start.elapsed_time(end))
+        if raw_samples is not None:
+            raw_samples.extend(samples)
+        return statistics.mean(samples)
+    snapshot_inputs = getattr(op_module, "snapshot_inputs", None)
+    restore_inputs = getattr(op_module, "restore_inputs", None)
+    if callable(snapshot_inputs) != callable(restore_inputs):
+        raise ValueError("snapshot_inputs and restore_inputs must be provided together")
+    if callable(snapshot_inputs):
+        saved = snapshot_inputs(args, kwargs)
 
-    def restore():
-        for tensor, initial in saved:
-            tensor.copy_(initial)
+        def restore():
+            restore_inputs(args, kwargs, saved)
+
+    else:
+        locations = getattr(op_module, "MUTATED_INPUTS", None)
+        if locations is None:
+            tensors = [
+                value
+                for value in (*args, *kwargs.values())
+                if isinstance(value, torch.Tensor)
+            ]
+        else:
+            tensors = [
+                args[key] if isinstance(key, int) else kwargs[key] for key in locations
+            ]
+        saved = [(tensor, tensor.clone()) for tensor in tensors]
+
+        def restore():
+            for tensor, initial in saved:
+                tensor.copy_(initial)
 
     try:
         for _ in range(warmup):
@@ -551,10 +635,200 @@ def _measure_latency(
             samples.append(start.elapsed_time(end))
         if raw_samples is not None:
             raw_samples.extend(samples)
-        return statistics.median(samples)
+        return statistics.mean(samples)
     finally:
         restore()
         torch.cuda.synchronize()
+
+
+def _binding_dtypes(op_module, binding):
+    """Optional per-binding dtype profiles; keep other operators unchanged."""
+    selector = getattr(op_module, "dtypes_for", None)
+    dtypes = list(selector(binding) if callable(selector) else op_module.DTYPES)
+    if not dtypes:
+        raise ValueError(f"{op_module.OP_NAME}: empty dtype profile for {binding}")
+    return dtypes
+
+
+def _build_batch_profile_script(ops_dir, mod_name, bindings, dtype_str):
+    """One target NVTX range per binding, in manifest order; warmups excluded."""
+    return f"""import sys
+import torch
+sys.path.insert(0, {str(Path(ops_dir).parent)!r})
+sys.path.insert(0, {str(ops_dir)!r})
+import {mod_name} as opmod
+op = opmod.native()
+if op is None:
+    raise RuntimeError("native resolution failed")
+for case_index, binding in enumerate({bindings!r}):
+    for _ in range(3):
+        args, kwargs = opmod.build_inputs(binding, {dtype_str}, "cuda")
+        op(*args, **kwargs)
+    args, kwargs = opmod.build_inputs(binding, {dtype_str}, "cuda")
+    torch.cuda.synchronize()
+    torch.cuda.nvtx.range_push("case_%04d" % case_index)
+    torch.cuda.nvtx.range_push("kiro_target")
+    op(*args, **kwargs)
+    torch.cuda.nvtx.range_pop()
+    torch.cuda.nvtx.range_pop()
+    torch.cuda.synchronize()
+"""
+
+
+def _split_single_kernel_batch(profile, expected_count):
+    """Validate the opt-in one-kernel contract before assigning any shape."""
+    kernels = profile.get("per_kernel", [])
+    if len(kernels) != expected_count or profile.get("num_kernels") != expected_count:
+        raise ValueError(
+            f"NCU batch expected {expected_count} kernels, got {len(kernels)}"
+        )
+    results = []
+    for kernel in kernels:
+        for field in (
+            "ncu_time_us",
+            "F_cuda",
+            "F_tensor",
+            "B_mem",
+            "U_cuda",
+            "U_tensor",
+            "U_mem",
+        ):
+            value = kernel[field]
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"NCU batch has invalid {field}: {value}")
+        if any(kernel[field] > 100 for field in ("U_cuda", "U_tensor", "U_mem")):
+            raise ValueError("NCU batch utilization exceeds 100 percent")
+        if kernel["ncu_time_us"] <= 0 or not kernel["name"]:
+            raise ValueError("NCU batch has an invalid kernel duration/name")
+        utils = {
+            "cuda": kernel["U_cuda"],
+            "tensor": kernel["U_tensor"],
+            "mem": kernel["U_mem"],
+        }
+        bottleneck = max(utils, key=utils.get)
+        if utils[bottleneck] <= 0:
+            raise ValueError("NCU batch has no valid utilization measurements")
+        results.append(
+            {
+                **_ncu_rates(
+                    {DURATION: [kernel["ncu_time_us"]]},
+                    kernel["F_cuda"],
+                    kernel["F_tensor"],
+                    kernel["B_mem"],
+                ),
+                **{
+                    k: kernel[k]
+                    for k in (
+                        "F_cuda",
+                        "F_tensor",
+                        "B_mem",
+                        "U_cuda",
+                        "U_tensor",
+                        "U_mem",
+                    )
+                },
+                "U_bottle_neck": utils[bottleneck],
+                "bottle_neck_unit": bottleneck,
+                "num_kernels": 1,
+                "per_kernel": [dict(kernel, dur_frac=1.0)],
+            }
+        )
+    return results
+
+
+def _collect_single_kernel_batch(
+    op_module, op, report_dir, results, output_path, ops_dir
+):
+    """Opt-in batch profiling: each shape still has its own native invocation."""
+    bindings = op_module.grid()
+    shapes = {}
+    entry = {"native_api": _describe_callable(op), "shapes": shapes}
+    if results is not None:
+        results[op_module.OP_NAME] = entry
+    pending = []
+    for binding in bindings:
+        for dtype in _binding_dtypes(op_module, binding):
+            key, dtype_str = str(op_module.key_shape(binding)), str(dtype)
+            if dtype_str in shapes.setdefault(key, {}):
+                raise ValueError(f"duplicate baseline binding: {key}, {dtype_str}")
+            args, kwargs = op_module.build_inputs(binding, dtype, "cuda")
+            latency = _measure_latency(op_module, op, args, kwargs)
+            record = {
+                "status": "pending_ncu",
+                "latency_ms": latency,
+                "config": op_module.config(binding, dtype),
+                "graph": False,
+                "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+            }
+            shapes[key][dtype_str] = record
+            pending.append((binding, dtype_str, record))
+            del args, kwargs
+            print(f"  latency {key} {dtype_str}: {latency:.6f} ms", flush=True)
+        _flush_results(results, output_path)
+    # One profile session per dtype; report row order equals the manifest order.
+    for dtype_str in dict.fromkeys(item[1] for item in pending):
+        rows = [item for item in pending if item[1] == dtype_str]
+        script = _build_batch_profile_script(
+            ops_dir, op_module.__name__, [item[0] for item in rows], dtype_str
+        )
+        print(f"  NCU profiling {len(rows)} bindings ({dtype_str})", flush=True)
+        profile = profile_with_ncu(
+            op_module.OP_NAME, script, "batch", dtype_str, report_dir
+        )
+        profiles = _split_single_kernel_batch(profile, len(rows))
+        for index, ((binding, _, record), measured) in enumerate(zip(rows, profiles)):
+            kernel = measured["per_kernel"][0]
+            expected_name = getattr(op_module, "NCU_KERNEL_NAME", None)
+            if expected_name and kernel["name"] != expected_name:
+                raise ValueError(f"Unexpected NCU kernel: {kernel['name']}")
+            if f"case_{index:04d}" not in kernel.get("nvtx_range", ""):
+                raise ValueError(f"NCU case NVTX tag mismatch at index {index}")
+            expected_grid = f"({binding['n']},1,1)"
+            if kernel.get("grid_size", "").replace(" ", "") != expected_grid:
+                raise ValueError(
+                    f"NCU grid mismatch for case {index}: {kernel.get('grid_size')}"
+                )
+            record.update(
+                _finalize_record(
+                    record["latency_ms"], measured, config=record["config"]
+                )
+            )
+            record.update(
+                status="success",
+                ncu_case_index=index,
+                bottleneck_category={
+                    "cuda": "vector",
+                    "tensor": "tensor",
+                    "mem": "mem",
+                }[measured["bottle_neck_unit"]],
+            )
+            print(
+                f"  NCU {op_module.key_shape(binding)}: {record['bottle_neck_unit']} "
+                f"({record['U_bottle_neck']:.4f}%)",
+                flush=True,
+            )
+        _flush_results(results, output_path)
+    entry["_collection"] = {
+        "native_api": _describe_callable(op),
+        "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+        "environment": collect_environment(torch, {}),
+        "graph": False,
+        "reference_chip": (
+            "H100"
+            if "H100" in torch.cuda.get_device_name()
+            else torch.cuda.get_device_name()
+        ),
+        "ncu_batch": "one target kernel per binding; manifest/CSV row order checked",
+        "ncu_case_manifest": [
+            {"index": i, "key": str(op_module.key_shape(b)), "dtype": dt}
+            for i, (b, dt, _) in enumerate(pending)
+        ],
+        "source_sha256": hashlib.sha256(
+            Path(op_module.__file__).read_bytes()
+        ).hexdigest(),
+    }
+    _flush_results(results, output_path)
+    return entry
 
 
 def _collect_one_op_ops(
@@ -570,15 +844,15 @@ def _collect_one_op_ops(
         print(f"\nskipping {op_name}: native() resolved no callable ({reason})")
         return None
 
-    dtypes = op_module.DTYPES
     bindings = op_module.grid()
 
     try:
         probe_args, probe_kwargs = op_module.build_inputs(
-            bindings[0], dtypes[0], "cuda"
+            bindings[0], _binding_dtypes(op_module, bindings[0])[0], "cuda"
         )
         op(*probe_args, **probe_kwargs)
         torch.cuda.synchronize()
+        del probe_args, probe_kwargs
     except (
         Exception
     ) as e:  # noqa: BLE001 - any failure means this host cannot collect it
@@ -588,16 +862,41 @@ def _collect_one_op_ops(
         )
         return None
 
+    if getattr(op_module, "NCU_BATCH_SINGLE_KERNEL", False):
+        return _collect_single_kernel_batch(
+            op_module, op, report_dir, results, output_path, ops_dir
+        )
+
     shapes = {}
-    entry = {"native_api": f"ops.{mod_name}", "shapes": shapes}
+    entry = {
+        "native_api": f"ops.{mod_name}",
+        "shapes": shapes,
+        "_collection": {
+            "graph": False,
+            "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+            "warmup_calls": 10,
+            "timed_calls": 50,
+            "aggregation": "mean",
+            "reference_chip": (
+                "H100"
+                if "H100" in torch.cuda.get_device_name()
+                else torch.cuda.get_device_name()
+            ),
+            "environment": collect_environment(torch, {}),
+        },
+    }
     if results is not None:
         results[op_name] = entry
     print(f"\ncollecting {op_name}  (module {mod_name})")
     for binding in bindings:
         shape = op_module.key_shape(binding)
         per_dtype = shapes.setdefault(str(shape), {})
-        for dtype in dtypes:
+        for dtype in _binding_dtypes(op_module, binding):
             dtype_str = str(dtype)
+            if dtype_str in per_dtype:
+                raise ValueError(
+                    f"{op_name}: duplicate baseline key/dtype: {shape!r}, {dtype_str}"
+                )
             cfg = (
                 op_module.config(binding, dtype)
                 if hasattr(op_module, "config")
@@ -630,11 +929,9 @@ def _collect_one_op_ops(
             )
             # Optional config(binding, dtype) describing real input/output shapes.
             per_dtype[dtype_str] = _finalize_record(latency_ms, ncu, config=cfg)
-            per_dtype[dtype_str]["timing_protocol"] = (
-                "no-graph-device-event-reset-outside-5warmup-25sample-median"
-                if op_module.IS_INPLACE
-                else "triton-do-bench-no-graph-25ms-warmup-100ms-median"
-            )
+            per_dtype[dtype_str][
+                "timing_protocol"
+            ] = "no-graph-device-event-reset-outside-10warmup-50sample-mean"
             if samples:
                 per_dtype[dtype_str]["samples_ms"] = samples
 
@@ -731,7 +1028,7 @@ def _check_one_op(op_module, device=None):
 
     try:
         binding = op_module.grid()[0]
-        dtype = op_module.DTYPES[0]
+        dtype = _binding_dtypes(op_module, binding)[0]
         result["shape"] = op_module.key_shape(binding)
         result["dtype"] = str(dtype)
         args, kwargs = op_module.build_inputs(binding, dtype, "cuda")
@@ -843,8 +1140,8 @@ def collect_baseline(
             "op_timeout_seconds": op_timeout,
             "reference_chip": reference_chip,
             "only": sorted(only) if only is not None else None,
-            "latency_warmup_ms": 25,
-            "latency_rep_ms": 100,
+            "latency_warmup_calls": 10,
+            "latency_timed_calls": 50,
             "ncu_warmup_calls": 3,
         },
     )
@@ -922,6 +1219,12 @@ if __name__ == "__main__":
         "moe_sum,grouped_topk), default is all",
     )
     parser.add_argument(
+        "--moe-model-config",
+        default=None,
+        help="local model config.json for MoE permute/unpermute, matching the benchmark's "
+        "option of the same name; default: Mixtral-8x7B",
+    )
+    parser.add_argument(
         "--op-timeout",
         type=float,
         default=1800,
@@ -944,6 +1247,11 @@ if __name__ == "__main__":
         "write no JSON. Works with --ops/--device",
     )
     args = parser.parse_args()
+    if args.moe_model_config:
+        # Environment propagation also covers isolated workers and NCU scripts.
+        os.environ["FLAGGEMS_MOE_MODEL_CONFIG"] = str(
+            Path(args.moe_model_config).resolve()
+        )
     worker = os.environ.get("BASELINE_WORKER") == "1"
     task_exit_status = os.environ.get("BASELINE_TASK_EXIT") == "1"
 
