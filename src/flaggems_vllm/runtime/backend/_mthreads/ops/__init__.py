@@ -37,6 +37,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.flash_attn_varlen_func_w8a8_fp8
 from flaggems_vllm.runtime.backend._mthreads.ops.flash_mla_sparse_fwd_w8a8 import (
     flash_mla_sparse_fwd_w8a8,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.flash_mla_with_kvcache_w8a8 import (
+    flash_mla_with_kvcache_w8a8,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_deepseek_v4_kv_rope_insert import (
     fused_deepseek_v4_kv_rope_insert,
 )
@@ -49,8 +52,14 @@ from flaggems_vllm.runtime.backend._mthreads.ops.fused_inv_rope_fp8_quant import
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_kimi_k3_mla_decode_q_concat_kv_cache_insert import (
     fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.fused_kimi_k3_mla_key_concat_ds_mla_insert import (
+    fused_kimi_k3_mla_key_concat_ds_mla_insert,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_kimi_k3_mla_key_concat_kv_cache_insert import (
     fused_kimi_k3_mla_key_concat_kv_cache_insert,
+)
+from flaggems_vllm.runtime.backend._mthreads.ops.fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
+    fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_mla_kv_concat import (
     fused_mla_kv_concat,
@@ -82,6 +91,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.hyperconnection import (
 from flaggems_vllm.runtime.backend._mthreads.ops.ihc_pre import ihc_pre, triton_ihc_pre
 from flaggems_vllm.runtime.backend._mthreads.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._mthreads.ops.mamba_mixer import mamba_mixer
+from flaggems_vllm.runtime.backend._mthreads.ops.matmul_persistent import (
+    matmul_persistent,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.mhc_pre_broadcast import (
     mhc_pre_broadcast,
 )
@@ -100,6 +112,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.qsa_prepare import qsa_prepare
 from flaggems_vllm.runtime.backend._mthreads.ops.quantize_and_insert_k_cache import (
     quantize_and_insert_k_cache,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.rotary_embedding import (
+    apply_rotary_pos_emb,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.run_kda_projection_overlap import (
     run_kda_projection_overlap,
 )
@@ -112,6 +127,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.split_kv_compress_norm_rope_ins
 from flaggems_vllm.runtime.backend._mthreads.ops.topk_softplus_sqrt import (
     topk_softplus_sqrt,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.try_low_latency_gemm import (
+    try_low_latency_gemm,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.w8a8_block_matmul import (
     w8a8_block_matmul,
 )
@@ -119,7 +137,44 @@ from flaggems_vllm.runtime.backend._mthreads.ops.watermark import (
     draft_watermarking_mask,
 )
 
+try:
+    import triton.experimental.tle as tle_api
+    from triton.experimental.tle.language.gpu import (
+        BlockEncoding as _tle_block_encoding,
+    )
+    from triton.experimental.tle.language.gpu import (
+        SlicedEncoding as _tle_sliced_encoding,
+    )
+
+    _ = (_tle_block_encoding, _tle_sliced_encoding)
+    _HAS_MTHREADS_MLA_TLE = tle_api.is_tle_supported(
+        (
+            "extract_tile",
+            "load",
+            "gpu.alloc",
+            "gpu.alloc_barrier",
+            "gpu.alloc_barriers",
+            "gpu.barrier_arrive",
+            "gpu.barrier_wait",
+            "gpu.local_ptr",
+            "gpu.set_layout",
+            "gpu.warp_specialize",
+            "gpu.wgmma",
+            "gpu.wgmma_wait",
+        )
+    )
+except (ImportError, AttributeError, OSError, RuntimeError, TypeError):
+    _HAS_MTHREADS_MLA_TLE = False
+
+if _HAS_MTHREADS_MLA_TLE:
+    from flaggems_vllm.runtime.backend._mthreads.ops.flash_mla_with_kvcache import (
+        flash_mla_with_kvcache,
+    )
+else:
+    from flaggems_vllm.ops.flash_mla_with_kvcache import flash_mla_with_kvcache
+
 __all__ = [
+    "apply_rotary_pos_emb",
     "build_flashinfer_mixed_sparse_indices",
     "chunk_gated_delta_rule_w8a16_fp8",
     "compute_topk_scores",
@@ -130,12 +185,16 @@ __all__ = [
     "dsv41_o_proj",
     "flash_attn_varlen_func_w8a8_fp8",
     "flash_mla_sparse_fwd_w8a8",
+    "flash_mla_with_kvcache",
+    "flash_mla_with_kvcache_w8a8",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_inv_rope_fp8_quant",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
+    "fused_kimi_k3_mla_key_concat_ds_mla_insert",
     "fused_kimi_k3_mla_key_concat_kv_cache_insert",
+    "fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "fused_mla_kv_concat",
     "fused_norm_rope",
     "fused_q",
@@ -153,6 +212,7 @@ __all__ = [
     "hc_silu",
     "ihc_pre",
     "mamba_mixer",
+    "matmul_persistent",
     "mhc_pre_broadcast",
     "moe_permute",
     "moe_unpermute",
@@ -172,6 +232,7 @@ __all__ = [
     "SUPPORTED_FP8_DTYPE",
     "topk_softplus_sqrt",
     "triton_ihc_pre",
+    "try_low_latency_gemm",
     "w8a8_block_matmul",
 ]
 

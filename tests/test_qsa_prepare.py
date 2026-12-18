@@ -297,10 +297,10 @@ def _main_inputs(case: "QsaPrepareCase", fp8_cache: bool) -> dict:
     qkv_width = 2 * (MAIN_QUERY_HEADS + MAIN_KV_HEADS) * MAIN_HEAD_DIM
     qkv = torch.randn(
         num_tokens,
-        qkv_width + (QUERY_HEADS + 1) * HEAD_DIM,
+        qkv_width,
         dtype=torch.bfloat16,
         device=case.device,
-    )[:, :qkv_width]
+    )
     return dict(
         main_qkv=qkv,
         main_q_norm_weight=norm_weights[0],
