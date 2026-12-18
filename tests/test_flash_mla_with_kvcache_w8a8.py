@@ -13,12 +13,12 @@
 # limitations under the License.
 
 import math
+from importlib import import_module
 
 import pytest
 import torch
 
 import flaggems_vllm
-from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import HAS_TLE
 
 from .accuracy_utils import gems_assert_close, to_reference
 
@@ -34,10 +34,41 @@ try:
 except ImportError:
     VLLM_AVAILABLE = False
 
-OUTPUT_ATOL = 2e-3
-SUPPORTED = (
-    HAS_TLE and torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
-)
+IS_HCU = flaggems_vllm.vendor_name == "hygon"
+IS_METAX = flaggems_vllm.vendor_name == "metax"
+IS_MTHREADS = flaggems_vllm.vendor_name == "mthreads"
+if IS_HCU:
+    from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache_w8a8 import (
+        HAS_TLE,
+    )
+
+    SUPPORTED = HAS_TLE and torch.cuda.is_available()
+elif IS_METAX:
+    from flaggems_vllm.runtime.backend._metax.ops.flash_mla_with_kvcache_w8a8 import (
+        FlashMLAInt8PreparedHandle,
+        prepare_flash_mla_with_kvcache_fwd_w8a8_int8,
+    )
+
+    SUPPORTED = (
+        "flash_mla_with_kvcache_w8a8"
+        in dict(flaggems_vllm.runtime.backend.get_customized_ops())
+        and flaggems_vllm.runtime.torch_device_fn.is_available()
+    )
+elif IS_MTHREADS:
+    from flaggems_vllm.runtime.backend._mthreads.ops.flash_mla_with_kvcache_w8a8 import (
+        HAS_TLE,
+    )
+
+    SUPPORTED = HAS_TLE and flaggems_vllm.runtime.torch_device_fn.is_available()
+else:
+    from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import HAS_TLE
+
+    SUPPORTED = (
+        flaggems_vllm.vendor_name == "nvidia"
+        and HAS_TLE
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability()[0] == 9
+    )
 
 
 def quantize_dense_fp8(x, *, dequantize=True, power_of_two=False):
@@ -45,14 +76,89 @@ def quantize_dense_fp8(x, *, dequantize=True, power_of_two=False):
     if power_of_two:
         scale = torch.exp2(torch.ceil(torch.log2(scale)))
     nope = (x[..., :512].float() / scale).to(torch.float8_e4m3fn)
-    rope = (x[..., 512:].float() / scale).to(torch.bfloat16)
+    rope = (x[..., 512:].float() / scale).to(x.dtype)
     if dequantize:
-        native = (torch.cat((nope.float(), rope.float()), -1) * scale).to(
-            torch.bfloat16
-        )
+        native = (torch.cat((nope.float(), rope.float()), -1) * scale).to(x.dtype)
     else:
         native = None
     return nope, rope, scale, native
+
+
+def _quantize_dense_int8_chunk(x, *, dequantize=True):
+    scale = x[..., :512].float().abs().amax(-1, keepdim=True).clamp_min(1e-12) / 127.0
+    scale = torch.exp2(torch.ceil(torch.log2(scale)))
+    nope = (x[..., :512].float() / scale).round().to(torch.int8)
+    rope = (x[..., 512:].float() / scale).to(x.dtype)
+    if dequantize:
+        native = (torch.cat((nope.float(), rope.float()), -1) * scale).to(x.dtype)
+    else:
+        native = None
+    return nope, rope, scale, native
+
+
+def quantize_dense_int8(x, *, dequantize=True):
+    """Per-row INT8 quantization using power-of-two scales for exp2 requant."""
+    # Chunk >512 MiB caches to bound peak memory and avoid 32-bit gather limits.
+    if x.nbytes <= (512 << 20):
+        return _quantize_dense_int8_chunk(x, dequantize=dequantize)
+    chunks = x.split(1024)
+    first = _quantize_dense_int8_chunk(chunks[0], dequantize=dequantize)
+    result = tuple(
+        None if tensor is None else tensor.new_empty((len(x), *tensor.shape[1:]))
+        for tensor in first
+    )
+    for index, chunk in enumerate(chunks):
+        pieces = (
+            first
+            if index == 0
+            else _quantize_dense_int8_chunk(chunk, dequantize=dequantize)
+        )
+        for dest, data in zip(result, pieces):
+            if dest is not None:
+                dest.narrow(0, index * 1024, len(chunk)).copy_(data)
+    return result
+
+
+quantize_dense = quantize_dense_int8 if IS_HCU or IS_METAX else quantize_dense_fp8
+
+
+def dequantize_dense_fp32(nope, rope, scale):
+    """Reconstruct quantized dense MLA tensors directly in FP32 without BF16 rounding."""
+    return torch.cat((nope.float(), rope.float()), -1) * scale.float()
+
+
+def _torch_mla_attention_fp32(
+    q_fp32,
+    k_fp32,
+    cache_seqlens,
+    head_dim_v,
+    out_dtype,
+    *,
+    softmax_scale=None,
+    causal=False,
+):
+    _, queries, _, dim = q_fp32.shape
+    scale = dim**-0.5 if softmax_scale is None else softmax_scale
+    tokens = torch.arange(k_fp32.shape[1], device=q_fp32.device)
+    valid = tokens[None, :] < cache_seqlens[:, None]
+    k_fp32 = k_fp32.masked_fill(~valid[:, :, None], 0)
+    scores = torch.einsum("bqhd,bnd->bqhn", q_fp32, k_fp32) * scale
+    allowed = valid[:, None, :]
+    if causal:
+        query_positions = (
+            cache_seqlens[:, None]
+            - queries
+            + torch.arange(queries, device=q_fp32.device)[None, :]
+        )
+        allowed = allowed & (tokens[None, None, :] <= query_positions[:, :, None])
+    else:
+        pass
+    scores = scores.masked_fill(~allowed[:, :, None, :], -torch.inf)
+    probabilities = torch.where(allowed[:, :, None, :], scores.softmax(-1), 0)
+    output = torch.einsum("bqhn,bnd->bqhd", probabilities, k_fp32[..., :head_dim_v]).to(
+        out_dtype
+    )
+    return output, torch.logsumexp(scores, -1).transpose(1, 2)
 
 
 def torch_reference(
@@ -65,29 +171,50 @@ def torch_reference(
     softmax_scale=None,
     causal=False,
 ):
-    batch, queries, _, dim = q.shape
-    scale = dim**-0.5 if softmax_scale is None else softmax_scale
+    batch, _, _, dim = q.shape
     cache = k_cache[block_table.long()].reshape(batch, -1, dim).float()
-    tokens = torch.arange(cache.shape[1], device=q.device)
-    valid = tokens[None, :] < cache_seqlens[:, None]
-    cache = cache.masked_fill(~valid[:, :, None], 0)
-    scores = torch.einsum("bqhd,bnd->bqhn", q.float(), cache) * scale
-    allowed = valid[:, None, :]
-    if causal:
-        query_positions = (
-            cache_seqlens[:, None]
-            - queries
-            + torch.arange(queries, device=q.device)[None, :]
-        )
-        allowed = allowed & (tokens[None, None, :] <= query_positions[:, :, None])
-    else:
-        pass
-    scores = scores.masked_fill(~allowed[:, :, None, :], -torch.inf)
-    probabilities = torch.where(allowed[:, :, None, :], scores.softmax(-1), 0)
-    output = torch.einsum("bqhn,bnd->bqhd", probabilities, cache[..., :head_dim_v]).to(
-        q.dtype
+    return _torch_mla_attention_fp32(
+        q.float(),
+        cache,
+        cache_seqlens,
+        head_dim_v,
+        q.dtype,
+        softmax_scale=softmax_scale,
+        causal=causal,
     )
-    return output, torch.logsumexp(scores, -1).transpose(1, 2)
+
+
+def torch_w8a8_reference(
+    q_nope,
+    q_rope,
+    k_nope,
+    k_rope,
+    q_scale,
+    k_scale,
+    block_table,
+    cache_seqlens,
+    head_dim_v,
+    *,
+    softmax_scale=None,
+    causal=False,
+):
+    """Exact FP32 W8A8 reference dequantized directly from quantized inputs."""
+    batch, _, _, dim_nope = q_nope.shape
+    dim = dim_nope + q_rope.shape[-1]
+    q_fp32 = dequantize_dense_fp32(q_nope, q_rope, q_scale)
+    idx = block_table.long()
+    k_fp32 = dequantize_dense_fp32(k_nope[idx], k_rope[idx], k_scale[idx]).reshape(
+        batch, -1, dim
+    )
+    return _torch_mla_attention_fp32(
+        q_fp32,
+        k_fp32,
+        cache_seqlens,
+        head_dim_v,
+        q_rope.dtype,
+        softmax_scale=softmax_scale,
+        causal=causal,
+    )
 
 
 def vllm_reference(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
@@ -97,22 +224,146 @@ def vllm_reference(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs)
     )
 
 
-def assert_dense_fp8_close(actual, reference):
+def assert_w8a8_output_close(output, reference):
+    # vLLM tests/v1/attention/test_mla_backends.py uses this tolerance for
+    # FP8 attention output. Apply it to W8A8 outputs only, never to LSE.
+    assert torch.isfinite(output).all(), "Non-finite W8A8 output"
+    assert torch.isfinite(reference).all(), "Non-finite W8A8 reference"
+    gems_assert_close(output, reference, output.dtype, atol=0.15, rtol=0.01)
+
+
+def assert_dense_w8a8_close(actual, reference):
     reference = tuple(to_reference(tensor) for tensor in reference)
     if reference[0].device.type == "cpu":
         actual = tuple(tensor.cpu() for tensor in actual)
     else:
         pass
-    gems_assert_close(actual[0], reference[0], torch.bfloat16, atol=OUTPUT_ATOL)
+    assert_w8a8_output_close(actual[0], reference[0])
     gems_assert_close(actual[1], reference[1], torch.float32, atol=2e-4)
 
 
-REFERENCES = (torch_reference, vllm_reference) if VLLM_AVAILABLE else (torch_reference,)
+def metax_native_reference(
+    q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs
+):
+    native = import_module("flash_mla")
+    metadata, splits = native.get_mla_metadata(
+        cache_seqlens, q.shape[1] * q.shape[2], 1
+    )
+    return native.flash_mla_with_kvcache(
+        q, k_cache, block_table, cache_seqlens, head_dim_v, metadata, splits, **kwargs
+    )
+
+
+def prepare_metax_benchmark(args: tuple, kwargs: dict) -> tuple[tuple, tuple]:
+    native = import_module("flash_mla")
+    q_nope, q_rope, k_nope, k_rope, q_scale, k_scale, table, lengths, value_dim = args
+    query = (torch.cat((q_nope.float(), q_rope.float()), -1) * q_scale).to(
+        torch.bfloat16
+    )
+    cache = (torch.cat((k_nope.float(), k_rope.float()), -1) * k_scale).to(
+        torch.bfloat16
+    )
+    metadata, splits = native.get_mla_metadata(
+        lengths, q_nope.shape[1] * q_nope.shape[2], 1
+    )
+    handle, _ = prepare_flash_mla_with_kvcache_fwd_w8a8_int8(*args, **kwargs)
+    baseline = query, cache, table, lengths, value_dim, metadata, splits, kwargs
+    return baseline, (handle,)
+
+
+def run_metax_prepared(
+    handle: "FlashMLAInt8PreparedHandle",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return handle()
+
+
+def metax_benchmark_reference(inputs: tuple) -> tuple[torch.Tensor, torch.Tensor]:
+    from tests.test_flash_mla import _scaled_dot_product_attention
+
+    query, cache, table, lengths, _, _, _, _ = inputs
+    batch, queries, heads, _ = query.shape
+    output = torch.empty(
+        (batch, queries, heads, 512), dtype=query.dtype, device=query.device
+    )
+    lse = torch.empty((batch, heads, queries), dtype=torch.float32, device=query.device)
+    cache_rows = cache.view(batch, -1, 1, 576)
+    previous_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        for row, length in enumerate(lengths.tolist()):
+            for query_index in range(queries):
+                bound = length - queries + query_index + 1
+                keys = cache_rows[row, :bound].transpose(0, 1)
+                result, logsum = _scaled_dot_product_attention(
+                    query[row, query_index].unsqueeze(0),
+                    keys,
+                    keys[..., :512],
+                    1,
+                    1,
+                    False,
+                )
+                output[row, query_index] = result[0]
+                lse[row, :, query_index] = logsum[0]
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous_tf32
+    return output, lse
+
+
+def mthreads_native_reference(
+    q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs
+):
+    mate_flashmla = import_module("mate.flashmla")
+    metadata, splits = mate_flashmla.get_mla_metadata(
+        cache_seqlens,
+        q.shape[1] * q.shape[2],
+        1,
+        num_heads_q=q.shape[2],
+        q=q,
+    )
+    output, lse = mate_flashmla.flash_mla_with_kvcache(
+        q,
+        k_cache,
+        block_table,
+        cache_seqlens,
+        head_dim_v,
+        metadata,
+        splits,
+        **kwargs,
+    )
+    return output, lse.transpose(1, 2)
+
+
+if IS_METAX:
+    REFERENCES = (torch_reference, metax_native_reference)
+elif IS_MTHREADS:
+    try:
+        import_module("mate.flashmla")
+        REFERENCES = (torch_reference, mthreads_native_reference)
+    except ImportError:
+        REFERENCES = (torch_reference,)
+else:
+    REFERENCES = (
+        (torch_reference, vllm_reference)
+        if VLLM_AVAILABLE and not IS_HCU
+        else (torch_reference,)
+    )
+
+
+REFERENCE_CASES = [
+    pytest.param(torch.bfloat16, reference, id=reference.__name__)
+    for reference in REFERENCES
+]
+if IS_METAX or IS_MTHREADS:
+    REFERENCE_CASES.append(
+        pytest.param(torch.float16, torch_reference, id="fp16-torch_reference")
+    )
 
 
 @pytest.mark.flash_mla_with_kvcache_w8a8
-@pytest.mark.skipif(not SUPPORTED, reason="FP8 MLA requires NVIDIA Hopper and TLE")
-@pytest.mark.parametrize("reference", REFERENCES)
+@pytest.mark.skipif(
+    not SUPPORTED, reason="No supported quantized dense MLA implementation"
+)
+@pytest.mark.parametrize("dtype,reference", REFERENCE_CASES)
 @pytest.mark.parametrize(
     "batch,seqlen,varlen",
     [
@@ -125,12 +376,10 @@ REFERENCES = (torch_reference, vllm_reference) if VLLM_AVAILABLE else (torch_ref
 )
 @pytest.mark.parametrize("seq_q", (1, 2))
 @pytest.mark.parametrize("h_q", (16, 32, 64, 128))
-def test_dense_decode(reference, seq_q, h_q, batch, seqlen, varlen):
+def test_dense_decode(dtype, reference, seq_q, h_q, batch, seqlen, varlen):
     head_dim_v, page_block_size = 512, 64
     torch.manual_seed(45)
-    q = torch.randn(
-        batch, seq_q, h_q, 576, dtype=torch.bfloat16, device=flaggems_vllm.device
-    )
+    q = torch.randn(batch, seq_q, h_q, 576, dtype=dtype, device=flaggems_vllm.device)
     max_pages_per_seq = math.ceil(seqlen / page_block_size) + 4
     total_pages = batch * max_pages_per_seq
     cache = (
@@ -139,7 +388,7 @@ def test_dense_decode(reference, seq_q, h_q, batch, seqlen, varlen):
             page_block_size,
             1,
             576,
-            dtype=torch.bfloat16,
+            dtype=dtype,
             device=flaggems_vllm.device,
         )
         * 0.1
@@ -154,8 +403,11 @@ def test_dense_decode(reference, seq_q, h_q, batch, seqlen, varlen):
     else:
         pass
     lengths = torch.tensor(host_lengths, dtype=torch.int32, device=flaggems_vllm.device)
-    q_nope, q_rope, q_scale, native_q = quantize_dense_fp8(q)
-    k_nope, k_rope, k_scale, native_cache = quantize_dense_fp8(cache)
+    need_native = reference is not torch_reference
+    q_nope, q_rope, q_scale, native_q = quantize_dense(q, dequantize=need_native)
+    k_nope, k_rope, k_scale, native_cache = quantize_dense(
+        cache, dequantize=need_native
+    )
     actual = flaggems_vllm.flash_mla_with_kvcache_w8a8(
         q_nope,
         q_rope,
@@ -168,7 +420,521 @@ def test_dense_decode(reference, seq_q, h_q, batch, seqlen, varlen):
         head_dim_v,
         causal=True,
     )
-    expected = reference(
-        native_q, native_cache, table, lengths, head_dim_v, causal=True
+    if reference is torch_reference:
+        expected = torch_w8a8_reference(
+            q_nope,
+            q_rope,
+            k_nope,
+            k_rope,
+            q_scale,
+            k_scale,
+            table,
+            lengths,
+            head_dim_v,
+            causal=True,
+        )
+    else:
+        expected = reference(
+            native_q, native_cache, table, lengths, head_dim_v, causal=True
+        )
+    assert_dense_w8a8_close(actual, expected)
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(not (IS_HCU and SUPPORTED), reason="Requires HCU dense INT8 MLA")
+def test_hcu_staged_decode_partial_pages():
+    from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache_w8a8 import (
+        prepare_flash_mla_with_kvcache_w8a8,
     )
-    assert_dense_fp8_close(actual, expected)
+
+    torch.manual_seed(1707)
+    device = flaggems_vllm.device
+    q = torch.randn((4, 1, 64, 576), device=device, dtype=torch.bfloat16)
+    cache = torch.randn((256, 64, 1, 576), device=device, dtype=q.dtype) * 0.1
+    table = torch.randperm(256, device=device, dtype=torch.int32).view(4, 64)
+    lengths = torch.tensor([1, 63, 65, 127], device=device, dtype=torch.int32)
+    q8, qr, qs, query = quantize_dense_int8(q)
+    k8, kr, ks, kv = quantize_dense_int8(cache)
+    # Force the staged fallback with a small CTA grid; pad the last page with NaNs.
+    for row, length in enumerate(lengths.tolist()):
+        page = table[row, (length - 1) // 64]
+        kr[page, length % 64 :].fill_(float("nan"))
+        ks[page, length % 64 :].fill_(float("nan"))
+    handle, actual = prepare_flash_mla_with_kvcache_w8a8(
+        q8, qr, k8, kr, qs, ks, table, lengths, num_splits=1
+    )
+    assert handle.staged and not handle.has_native_pv
+    assert_dense_w8a8_close(actual, torch_reference(query, kv, table, lengths, 512))
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(not (IS_HCU and SUPPORTED), reason="Requires HCU dense INT8 MLA")
+def test_hcu_small_head_replay_updates_lengths():
+    from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache_w8a8 import (
+        prepare_flash_mla_with_kvcache_w8a8,
+    )
+
+    torch.manual_seed(1707)
+    device = flaggems_vllm.device
+    q = torch.randn((128, 1, 16, 576), device=device, dtype=torch.bfloat16)
+    cache = torch.randn((8, 64, 1, 576), device=device, dtype=q.dtype) * 0.1
+    table = torch.arange(8, device=device, dtype=torch.int32).repeat(128, 1)
+    lengths = torch.full((128,), 65, device=device, dtype=torch.int32)
+    q8, qr, qs, query = quantize_dense_int8(q)
+    k8, kr, ks, kv = quantize_dense_int8(cache)
+    handle, _ = prepare_flash_mla_with_kvcache_w8a8(
+        q8, qr, k8, kr, qs, ks, table, lengths, initial_cache_seqlens=[65] * 128
+    )
+    lengths[::2] = 511
+    assert_dense_w8a8_close(handle(), torch_reference(query, kv, table, lengths, 512))
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(not (IS_HCU and SUPPORTED), reason="Requires HCU dense INT8 MLA")
+def test_hcu_plan_cache_and_workspace_pool_reuse(monkeypatch):
+    from importlib import import_module
+
+    hygon_mla = import_module(
+        "flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache_w8a8"
+    )
+
+    hygon_mla._clear_prepared_handles()
+    device = flaggems_vllm.device
+    for batch, pages_per_seq, seed in ((8, 64, 1708), (4, 64, 1709)):
+        torch.manual_seed(seed)
+        q = torch.randn((batch, 1, 64, 576), device=device, dtype=torch.bfloat16)
+        cache = (
+            torch.randn(
+                (batch * pages_per_seq, 64, 1, 576), device=device, dtype=q.dtype
+            )
+            * 0.1
+        )
+        table = torch.arange(
+            batch * pages_per_seq, device=device, dtype=torch.int32
+        ).view(batch, pages_per_seq)
+        lengths = torch.full((batch,), 512, device=device, dtype=torch.int32)
+        lengths[0] = 64
+        lengths[-1] = 127
+        q8, qr, qs, query = quantize_dense_int8(q)
+        k8, kr, ks, kv = quantize_dense_int8(cache)
+        out = torch.empty((batch, 1, 64, 512), device=device, dtype=q.dtype)
+        lse = torch.empty((batch, 64, 1), device=device, dtype=torch.float32)
+        actual = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+            q8,
+            qr,
+            k_cache_lora=k8,
+            k_cache_rope=kr,
+            q_scale=qs,
+            k_scale=ks,
+            block_table=table,
+            cache_seqlens=lengths,
+            head_dim_v=512,
+            causal=True,
+            out=out,
+            lse=lse,
+        )
+        assert actual[0] is out and actual[1] is lse
+        assert_dense_w8a8_close(
+            actual, torch_reference(query, kv, table, lengths, 512, causal=True)
+        )
+    # Two distinct shapes cached two lightweight plans, but share one stream buffer.
+    assert len(hygon_mla._LAUNCH_PLANS) == 2
+    assert hygon_mla._WORKSPACE_POOL.cached_count == 1
+    first_plan = next(iter(hygon_mla._LAUNCH_PLANS.values()))
+    assert hygon_mla._WORKSPACE_POOL.total_bytes == first_plan.workspace_bytes
+
+    # Exercise batch-chunked staged decode by tightening the chunk workspace cap.
+    hygon_mla._clear_prepared_handles()
+    torch.manual_seed(1716)
+    batch, pages_per_seq = 64, 64
+    q = torch.randn((batch, 1, 64, 576), device=device, dtype=torch.bfloat16)
+    cache = torch.randn((pages_per_seq, 64, 1, 576), device=device, dtype=q.dtype) * 0.1
+    table = torch.arange(pages_per_seq, device=device, dtype=torch.int32).repeat(
+        batch, 1
+    )
+    lengths = torch.linspace(65, 4096, batch, device=device).to(torch.int32)
+    q8, qr, qs, query = quantize_dense_int8(q)
+    k8, kr, ks, kv = quantize_dense_int8(cache)
+    monkeypatch.setattr(hygon_mla, "_STAGED_CHUNK_WORKSPACE_BYTES", 20 * 1024**2)
+    actual = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        q8,
+        qr,
+        k_cache_lora=k8,
+        k_cache_rope=kr,
+        q_scale=qs,
+        k_scale=ks,
+        block_table=table,
+        cache_seqlens=lengths,
+        head_dim_v=512,
+        num_splits=1,
+    )
+    plan = next(iter(hygon_mla._LAUNCH_PLANS.values()))
+    assert plan.staged and plan.chunk_batch < batch
+    assert plan.workspace_bytes <= 24 * 1024**2
+    assert_dense_w8a8_close(actual, torch_reference(query, kv, table, lengths, 512))
+    hygon_mla._clear_prepared_handles()
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(
+    not (IS_METAX and SUPPORTED), reason="Requires MetaX dense INT8 MLA"
+)
+@pytest.mark.parametrize("batch", [4, 8, 16])
+def test_metax_compact_schedule_and_public_api(batch):
+    torch.manual_seed(1710 + batch)
+    device = flaggems_vllm.device
+    pages_per_seq = 64  # capacity = 4096 hits C550_COMPACT_SCHEDULE + folded PV
+    total_pages = batch * pages_per_seq
+    q = torch.randn((batch, 1, 64, 576), device=device, dtype=torch.bfloat16)
+    cache = torch.randn((total_pages, 64, 1, 576), device=device, dtype=q.dtype) * 0.1
+    table = torch.arange(total_pages, device=device, dtype=torch.int32).view(
+        batch, pages_per_seq
+    )
+    lengths = torch.full((batch,), 4096, device=device, dtype=torch.int32)
+    lengths[0] = 2049
+    q8, qr, qs, query = quantize_dense_int8(q)
+    k8, kr, ks, kv = quantize_dense_int8(cache)
+    out = torch.empty((batch, 1, 64, 512), device=device, dtype=q.dtype)
+    lse = torch.empty((batch, 64, 1), device=device, dtype=torch.float32)
+    actual = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        q_nope=q8,
+        q_rope=qr,
+        k_cache_lora=k8,
+        k_cache_rope=kr,
+        q_scale=qs,
+        k_scale=ks,
+        block_table=table,
+        cache_seqlens=lengths,
+        head_dim_v=512,
+        tile_scheduler_metadata=None,
+        num_splits=torch.tensor([1], device=device, dtype=torch.int32),
+        causal=True,
+        out=out,
+        lse=lse,
+    )
+    assert actual[0] is out and actual[1] is lse
+    assert_dense_w8a8_close(
+        actual, torch_reference(query, kv, table, lengths, 512, causal=True)
+    )
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(
+    not (IS_METAX and SUPPORTED), reason="Requires MetaX dense INT8 MLA"
+)
+def test_metax_dense_cuda_graph():
+    torch.manual_seed(1715)
+    device = flaggems_vllm.device
+    batch, pages_per_seq = 8, 64
+    total_pages = batch * pages_per_seq
+    q = torch.randn((batch, 1, 64, 576), device=device, dtype=torch.bfloat16)
+    cache = torch.randn((total_pages, 64, 1, 576), device=device, dtype=q.dtype) * 0.1
+    table = torch.arange(total_pages, device=device, dtype=torch.int32).view(
+        batch, pages_per_seq
+    )
+    lengths = torch.full((batch,), 4096, device=device, dtype=torch.int32)
+    q8, qr, qs, query = quantize_dense_int8(q)
+    k8, kr, ks, kv = quantize_dense_int8(cache)
+    out = torch.empty((batch, 1, 64, 512), device=device, dtype=q.dtype)
+    lse = torch.empty((batch, 64, 1), device=device, dtype=torch.float32)
+    # Warm up native bitcode cache before capture.
+    flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=True, out=out, lse=lse
+    )
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        flaggems_vllm.flash_mla_with_kvcache_w8a8(
+            q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=True, out=out, lse=lse
+        )
+    lengths[0] = 1025
+    graph.replay()
+    torch.cuda.synchronize()
+    assert_dense_w8a8_close(
+        (out, lse), torch_reference(query, kv, table, lengths, 512, causal=True)
+    )
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(
+    not (IS_METAX and SUPPORTED), reason="Requires MetaX dense INT8 MLA"
+)
+@pytest.mark.parametrize("pages_per_seq", [64, 128])
+def test_metax_dense_batch_chunked_staged(monkeypatch, pages_per_seq):
+    from importlib import import_module
+
+    metax_mla = import_module(
+        "flaggems_vllm.runtime.backend._metax.ops.flash_mla_with_kvcache_w8a8"
+    )
+
+    if not metax_mla.has_metax_commonir_tle():
+        pytest.skip("Requires FlagTree MetaX CommonIR TLE staged path")
+    torch.manual_seed(1717 + pages_per_seq)
+    device = flaggems_vllm.device
+    batch = 64
+    q = torch.randn((batch, 1, 128, 576), device=device, dtype=torch.bfloat16)
+    cache = torch.randn((pages_per_seq, 64, 1, 576), device=device, dtype=q.dtype) * 0.1
+    table = torch.arange(pages_per_seq, device=device, dtype=torch.int32).repeat(
+        batch, 1
+    )
+    lengths = torch.linspace(65, pages_per_seq * 64, batch, device=device).to(
+        torch.int32
+    )
+    q8, qr, qs, query = quantize_dense_int8(q)
+    k8, kr, ks, kv = quantize_dense_int8(cache)
+    # Force batch chunking with BatchOrder + score_splits (+ value_splits at 128 pages).
+    monkeypatch.setattr(metax_mla, "STAGED_CHUNK_WORKSPACE_BYTES", 32 * 1024**2)
+    handle, actual = metax_mla.prepare_flash_mla_with_kvcache_fwd_w8a8_int8(
+        q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=False
+    )
+    assert isinstance(handle, metax_mla.TLEStagedDenseHandle)
+    assert handle.b_chunk < batch
+    assert_dense_w8a8_close(actual, torch_reference(query, kv, table, lengths, 512))
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(
+    not (IS_MTHREADS and SUPPORTED), reason="Requires MThreads dense FP8 MLA"
+)
+@pytest.mark.parametrize("seq_q", (1, 2))
+@pytest.mark.parametrize("causal", (False, True))
+def test_mthreads_dense_partial_pages_nan_and_zero_len(seq_q, causal):
+    torch.manual_seed(1707 + seq_q * 10 + int(causal))
+    device = flaggems_vllm.device
+    batch, heads, pages_per_seq = 6, 64, 4
+    total_pages = batch * pages_per_seq
+    q = torch.randn((batch, seq_q, heads, 576), device=device, dtype=torch.bfloat16)
+    cache = torch.randn((total_pages, 64, 1, 576), device=device, dtype=q.dtype) * 0.1
+    table = torch.randperm(total_pages, device=device, dtype=torch.int32).view(
+        batch, pages_per_seq
+    )
+    host_lengths = [0, 1, 63, 64, 65, 127]
+    lengths = torch.tensor(host_lengths, device=device, dtype=torch.int32)
+    q8, qr, qs, _ = quantize_dense_fp8(q, dequantize=False, power_of_two=True)
+    k8, kr, ks, _ = quantize_dense_fp8(cache, dequantize=False, power_of_two=True)
+    # Pad inactive tail tokens on partial pages with NaNs to verify zeroing in SMEM.
+    for row, length in enumerate(host_lengths):
+        if length > 0 and length % 64 != 0:
+            page = table[row, (length - 1) // 64]
+            k8[page, length % 64 :].fill_(float("nan"))
+            kr[page, length % 64 :].fill_(float("nan"))
+            ks[page, length % 64 :].fill_(float("nan"))
+    out = torch.empty((batch, seq_q, heads, 512), device=device, dtype=q.dtype)
+    lse = torch.empty((batch, heads, seq_q), device=device, dtype=torch.float32)
+    actual = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        q8,
+        qr,
+        k8,
+        kr,
+        qs,
+        ks,
+        table,
+        lengths,
+        512,
+        num_splits=torch.tensor([1], device=device, dtype=torch.int32),
+        causal=causal,
+        out=out,
+        lse=lse,
+    )
+    assert actual[0] is out and actual[1] is lse
+    expected = torch_w8a8_reference(
+        q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=causal
+    )
+    assert_dense_w8a8_close(actual, expected)
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(
+    not (IS_MTHREADS and SUPPORTED), reason="Requires MThreads dense FP8 MLA"
+)
+def test_mthreads_dense_prepared_handle_and_mutation():
+    from flaggems_vllm.runtime.backend._mthreads.ops.flash_mla_with_kvcache_w8a8 import (
+        prepare_flash_mla_with_kvcache_w8a8,
+    )
+
+    torch.manual_seed(1712)
+    device = flaggems_vllm.device
+    batch, seq_q, heads, pages_per_seq = 8, 2, 128, 16
+    total_pages = batch * pages_per_seq
+    q = torch.randn((batch, seq_q, heads, 576), device=device, dtype=torch.bfloat16)
+    cache = torch.randn((total_pages, 64, 1, 576), device=device, dtype=q.dtype) * 0.1
+    table = torch.arange(total_pages, device=device, dtype=torch.int32).view(
+        batch, pages_per_seq
+    )
+    host_lengths = [512] * batch
+    lengths = torch.tensor(host_lengths, device=device, dtype=torch.int32)
+    q8, qr, qs, _ = quantize_dense_fp8(q, dequantize=False, power_of_two=True)
+    k8, kr, ks, _ = quantize_dense_fp8(cache, dequantize=False, power_of_two=True)
+    handle, actual = prepare_flash_mla_with_kvcache_w8a8(
+        q8,
+        qr,
+        k8,
+        kr,
+        qs,
+        ks,
+        table,
+        lengths,
+        512,
+        causal=True,
+        initial_cache_seqlens=host_lengths,
+        max_cache_seqlens=host_lengths,
+    )
+    assert handle.has_static_plan
+    assert_dense_w8a8_close(
+        actual,
+        torch_w8a8_reference(q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=True),
+    )
+    # Replay steady-state static plan, mutate lengths in-place, then unbind.
+    replayed = handle()
+    assert_dense_w8a8_close(
+        replayed,
+        torch_w8a8_reference(q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=True),
+    )
+    lengths[0] = 129
+    lengths[-1] = 1023
+    mutated = handle()
+    assert not handle.has_static_plan
+    assert_dense_w8a8_close(
+        mutated,
+        torch_w8a8_reference(q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=True),
+    )
+    handle.unbind()
+    with pytest.raises(RuntimeError, match="unbound"):
+        handle()
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(
+    not (IS_MTHREADS and SUPPORTED), reason="Requires MThreads dense FP8 MLA"
+)
+def test_mthreads_dense_workspace_pool_budget():
+    from flaggems_vllm.runtime.backend._mthreads.ops.flash_mla_with_kvcache_w8a8 import (
+        _StreamWorkspacePool,
+    )
+
+    device = torch.device(flaggems_vllm.device)
+    pool = _StreamWorkspacePool(max_bytes=2048)
+    s1, s2 = torch.musa.Stream(device), torch.musa.Stream(device)
+    with torch.musa.stream(s1):
+        with pool.acquire(device, 1024) as buf1:
+            ptr1 = buf1.data_ptr()
+            assert pool.total_bytes == 1024
+        with pool.acquire(device, 512) as buf1_reused:
+            assert buf1_reused.data_ptr() == ptr1
+    with torch.musa.stream(s2):
+        with pool.acquire(device, 1024):
+            assert pool.cached_count == 2 and pool.total_bytes == 2048
+        # Growing s2 past remaining budget evicts idle s1 before allocation.
+        with pool.acquire(device, 1536):
+            assert pool.total_bytes == 1536 and pool.cached_count == 1
+        # Oversized request bypasses caching instead of exceeding max_bytes.
+        with pool.acquire(device, 4096) as oversized:
+            assert oversized.numel() == 4096
+            assert pool.total_bytes <= pool.max_bytes
+    pool.clear()
+    assert pool.total_bytes == 0 and pool.cached_count == 0
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(
+    not (IS_MTHREADS and SUPPORTED), reason="Requires MThreads dense FP8 MLA"
+)
+def test_mthreads_dense_musa_graph():
+    from flaggems_vllm.runtime.backend._mthreads.ops.flash_mla_with_kvcache_w8a8 import (
+        _WORKSPACE_POOL,
+    )
+
+    torch.manual_seed(1715)
+    device = flaggems_vllm.device
+    batch, seq_q, heads, pages_per_seq = 8, 1, 64, 32
+    total_pages = batch * pages_per_seq
+    q = torch.randn((batch, seq_q, heads, 576), device=device, dtype=torch.bfloat16)
+    cache = torch.randn((total_pages, 64, 1, 576), device=device, dtype=q.dtype) * 0.1
+    table = torch.arange(total_pages, device=device, dtype=torch.int32).view(
+        batch, pages_per_seq
+    )
+    lengths = torch.full((batch,), 1024, device=device, dtype=torch.int32)
+    q8, qr, qs, _ = quantize_dense_fp8(q, dequantize=False, power_of_two=True)
+    k8, kr, ks, _ = quantize_dense_fp8(cache, dequantize=False, power_of_two=True)
+    out = torch.empty((batch, seq_q, heads, 512), device=device, dtype=q.dtype)
+    lse = torch.empty((batch, heads, seq_q), device=device, dtype=torch.float32)
+    # Warm up Triton compilation before graph capture.
+    flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=True, out=out, lse=lse
+    )
+    torch.musa.synchronize()
+    graph = torch.musa.MUSAGraph()
+    with torch.musa.graph(graph):
+        flaggems_vllm.flash_mla_with_kvcache_w8a8(
+            q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=True, out=out, lse=lse
+        )
+    # Clearing the shared pool verifies captured graph memory is isolated from pool evictions.
+    _WORKSPACE_POOL.clear()
+    lengths[0] = 321
+    lengths[3] = 2048
+    graph.replay()
+    torch.musa.synchronize()
+    assert_dense_w8a8_close(
+        (out, lse),
+        torch_w8a8_reference(q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=True),
+    )
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(
+    not (IS_MTHREADS and SUPPORTED), reason="Requires MThreads dense FP8 MLA"
+)
+def test_mthreads_dense_fallback_path():
+    torch.manual_seed(1716)
+    device = flaggems_vllm.device
+    batch, seq_q, heads, pages_per_seq = 4, 2, 8, 4
+    total_pages = batch * pages_per_seq
+    q = torch.randn((batch, seq_q, heads, 576), device=device, dtype=torch.bfloat16)
+    cache = torch.randn((total_pages, 64, 1, 576), device=device, dtype=q.dtype) * 0.1
+    table = torch.arange(total_pages, device=device, dtype=torch.int32).view(
+        batch, pages_per_seq
+    )
+    lengths = torch.tensor([0, 17, 128, 200], device=device, dtype=torch.int32)
+    q8, qr, qs, _ = quantize_dense_fp8(q, dequantize=False, power_of_two=True)
+    k8, kr, ks, _ = quantize_dense_fp8(cache, dequantize=False, power_of_two=True)
+    actual = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=True
+    )
+    assert_dense_w8a8_close(
+        actual,
+        torch_w8a8_reference(q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=True),
+    )
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(
+    not (IS_MTHREADS and SUPPORTED), reason="Requires MThreads dense FP8 MLA"
+)
+@pytest.mark.parametrize("varlen", (False, True))
+def test_mthreads_dense_fp32_dequant_benchmark_distribution(varlen):
+    """Verify benchmark-like unscaled KV and non-power-of-two FP8 scales against FP32 reference."""
+    torch.manual_seed(1720 + int(varlen))
+    device = flaggems_vllm.device
+    batch, seq_q, heads, pages_per_seq = 8, 2, 16, 64
+    total_pages = batch * pages_per_seq
+    q = torch.randn((batch, seq_q, heads, 576), device=device, dtype=torch.bfloat16)
+    cache = torch.randn((total_pages, 64, 1, 576), device=device, dtype=q.dtype)
+    table = torch.arange(total_pages, device=device, dtype=torch.int32).view(
+        batch, pages_per_seq
+    )
+    if varlen:
+        host_lengths = [65, 191, 513, 1023, 2047, 2500, 3585, 4095]
+    else:
+        host_lengths = [4096] * batch
+    lengths = torch.tensor(host_lengths, device=device, dtype=torch.int32)
+    for row, length in enumerate(host_lengths):
+        cache.view(batch, pages_per_seq * 64, 1, 576)[row, length:] = float("nan")
+    q8, qr, qs, _ = quantize_dense_fp8(q, dequantize=False, power_of_two=False)
+    k8, kr, ks, _ = quantize_dense_fp8(cache, dequantize=False, power_of_two=False)
+    actual = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=True
+    )
+    expected = torch_w8a8_reference(
+        q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=True
+    )
+    assert_dense_w8a8_close(actual, expected)

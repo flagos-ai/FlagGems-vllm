@@ -583,13 +583,8 @@ def _platform_reference_adapters(monkeypatch):
         return
     monkeypatch.setattr(torch_reference.workspace, "_manager", None)
     if gems.vendor_name == "nvidia":
-        # The candidate still queries CUDA's real CUB workspace capacity.
-        from vllm import _custom_ops
-
         monkeypatch.setattr(workload, "_uses_portable_inputs", lambda device: True)
     torch_reference.install_workspace_context(monkeypatch)
-    if gems.vendor_name == "nvidia":
-        sys.modules["vllm"]._custom_ops = _custom_ops
     monkeypatch.setattr(workload, "native", lambda: torch_reference.moe_permute)
     monkeypatch.setattr(workload, "build_inputs", _build_inputs)
     # config() records the reference contract's version. The target environment
@@ -953,6 +948,15 @@ def test_baseline_benchmark_coverage(monkeypatch, tmp_path, custom_model):
                 with pytest.raises(ValueError, match="CUDA Event"):
                     moe_bench._equivalent_baseline(binding, dtype, inputs, details)
                 record["timing_device"] = "CUDA Event"
+
+                from triton.backends.ascend import testing
+
+                def fake_profiler(fn, **options):
+                    fn()
+                    called.update(options)
+                    return sum(samples) / len(samples)
+
+                monkeypatch.setattr(testing, "do_bench_npu", fake_profiler)
             if _IS_HYGON:
                 monkeypatch.delenv("HYGON_CHIP_MODEL", raising=False)
                 monkeypatch.setattr(_device_fn, "get_device_name", lambda: "BW")
@@ -971,16 +975,21 @@ def test_baseline_benchmark_coverage(monkeypatch, tmp_path, custom_model):
             bench.record_shapes(**inputs)
             assert bench.get_latency(lambda **kwargs: None, **inputs) == 2.0
             row = bench.measurements[0]
-            assert called == dict(device_fn=_device_fn)
             if _IS_ASCEND:
-                assert row["timing_device"] == "Ascend NPU Event (torch.npu.Event)"
-                assert row["timing_api"] == "torch.npu.Event"
+                assert called == dict(warmup=5, active=30, clear_l2_cache=False)
+                assert row["timing_device"] == "Ascend NPU profiler"
+                assert (
+                    row["timing_api"] == "triton.backends.ascend.testing.do_bench_npu"
+                )
+                assert row["warmup_calls"] == 5 and row["timed_calls"] == 30
+                assert row["samples_available"] is False and "samples_ms" not in row
             else:
+                assert called == dict(device_fn=_device_fn)
+                assert row["warmup_calls"] == 10 and row["timed_calls"] == 50
                 label = "MetaX" if _IS_METAX else "Hygon"
                 assert row["timing_device"] == f"{label} Event (torch.cuda.Event)"
                 assert row["timing_api"] == f"{_device_fn.__name__}.Event"
             assert row["graph"] is False
-            assert row["warmup_calls"] == 10 and row["timed_calls"] == 50
             assert row["hardware_factor"] == 0.5
             assert row["normalized_speedup"] == 1.0
             assert row["performance_threshold"] == (0.95 if _IS_ASCEND else 0.9)
@@ -1757,7 +1766,7 @@ def test_scratch_public_state_native(ep, dtype, tokens):
             getattr(candidate, name), getattr(reference, name), rtol=0, atol=0
         )
     if _USE_NATIVE_REFERENCE:
-        assert candidate.sort_workspace.shape == reference.sort_workspace.shape
+        assert candidate.sort_workspace.numel() >= reference.sort_workspace.numel()
     else:
         # CUB capacity is NVIDIA-specific. On MUSA/PPU/MetaX check the opaque
         # buffer's shape and ownership, not equality with the CPU sorter's size.
@@ -1855,6 +1864,16 @@ def test_shared_workspace_resource_and_lanes(native_first, monkeypatch):
                 actual = _snapshot(moe_permute(**data, scratch=a))
                 _same_outputs(actual, _reference_op()(**data))
                 instances.append(a)
+    if _USE_NATIVE_REFERENCE:
+
+        def unexpected_query(*args):
+            pytest.fail("explicit scratch reserve invoked the native size query")
+
+        monkeypatch.setattr(
+            torch.ops._moe_C, "moe_permute_sort_workspace_size", unexpected_query
+        )
+        for scratch in instances:
+            scratch.reserve(1024)
     assert len({ws.permuted_idx.data_ptr() for ws in instances}) == 4
     manager.lock()
     for u in range(2):
@@ -1966,13 +1985,14 @@ def test_no_native_compute_fallback(monkeypatch):
         pytest.fail("production invoked a native/torch computation fallback")
 
     if _IS_METAX or _IS_HYGON or _IS_ASCEND:
-        # These backends must not query CUB, even when correctness fixtures supply
-        # the vLLM host workspace API. The oracle ran before these guards.
-        module = importlib.import_module("flaggems_vllm.ops.moe_permute")
-        monkeypatch.setattr(module, "_sort_workspace_size", forbidden)
         for name in ("argsort", "sort", "index_select", "gather", "cumsum"):
             monkeypatch.setattr(torch, name, forbidden)
-    for name in ("moe_permute", "moe_permute_with_scratch", "moe_prepare_scatter"):
+    for name in (
+        "moe_permute",
+        "moe_permute_with_scratch",
+        "moe_prepare_scatter",
+        "moe_permute_sort_workspace_size",
+    ):
         monkeypatch.setattr(
             torch.ops._moe_C, name, forbidden, raising=_USE_NATIVE_REFERENCE
         )

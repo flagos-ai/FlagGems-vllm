@@ -38,6 +38,16 @@ from flaggems_vllm.runtime.backend._metax.ops.deep_gemm_fp8_o_proj import (
     deep_gemm_fp8_o_proj,
 )
 from flaggems_vllm.runtime.backend._metax.ops.dsv41_o_proj import dsv41_o_proj
+from flaggems_vllm.runtime.backend._metax.ops.flash_mla_sparse_fwd_w8a8 import (
+    flash_mla_sparse_fwd_w8a8,
+)
+from flaggems_vllm.runtime.backend._metax.ops.flash_mla_with_kvcache import (
+    flash_mla_with_kvcache,
+)
+from flaggems_vllm.runtime.backend._metax.ops.flash_mla_with_kvcache_w8a8 import (
+    flash_mla_with_kvcache_fwd_w8a8_int8,
+    flash_mla_with_kvcache_w8a8,
+)
 from flaggems_vllm.runtime.backend._metax.ops.fused_deepseek_v4_kv_rope_insert import (
     fused_deepseek_v4_kv_rope_insert,
 )
@@ -74,6 +84,7 @@ from flaggems_vllm.runtime.backend._metax.ops.fused_recurrent import (
     fused_recurrent_gated_delta_rule_packed_decode,
 )
 from flaggems_vllm.runtime.backend._metax.ops.gdn_w8a16 import gdn_w8a16
+from flaggems_vllm.runtime.backend._metax.ops.hc_collapse import hc_collapse
 from flaggems_vllm.runtime.backend._metax.ops.hc_combine import hc_combine
 from flaggems_vllm.runtime.backend._metax.ops.hc_down_silu import hc_down_silu
 from flaggems_vllm.runtime.backend._metax.ops.hc_split_sinkhorn import hc_split_sinkhorn
@@ -124,6 +135,9 @@ if triton_version_utils.has_triton_tle():
 else:
     from flaggems_vllm.ops.persistent_topk import persistent_topk
 
+from flaggems_vllm.runtime.backend._metax.ops.fused_kda_gate_chunk_cumsum import (
+    fused_kda_gate_chunk_cumsum,
+)
 from flaggems_vllm.runtime.backend._metax.ops.hc_combine_norm import hc_combine_norm
 from flaggems_vllm.runtime.backend._metax.ops.hc_gate_mix import hc_gate_mix
 from flaggems_vllm.runtime.backend._metax.ops.hc_silu import hc_silu
@@ -138,9 +152,14 @@ __all__ = [
     "cp_gather_indexer_k_quant_cache",
     "deep_gemm_fp8_o_proj",
     "dsv41_o_proj",
+    "flash_mla_sparse_fwd_w8a8",
+    "flash_mla_with_kvcache",
+    "flash_mla_with_kvcache_fwd_w8a8_int8",
+    "flash_mla_with_kvcache_w8a8",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
+    "fused_kda_gate_chunk_cumsum",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
     "fused_kimi_k3_mla_key_concat_kv_cache_insert",
@@ -158,6 +177,7 @@ __all__ = [
     "fused_recurrent_kda_packed_decode",
     "fused_sigmoid_gating_delta_rule_update",
     "gdn_w8a16",
+    "hc_collapse",
     "hc_combine",
     "hc_combine_norm",
     "hc_down_silu",

@@ -1949,6 +1949,10 @@ def invoke_fused_moe_triton_kernel(
             A, B, C, top_k, mul_routed_weight, config, _get_device_name(A.device.index)
         ):
             config.update(BLOCK_SIZE_K=64, num_stages=1)
+            # Down has four routed rows per token. Keep the original operand
+            # order for gate/up below four tokens.
+            if mul_routed_weight or C.shape[0] >= 4:
+                config["SWAP_AB"] = True
 
     config["SPLIT_K"] = 1
     BLOCK_SIZE_K = config.pop("BLOCK_SIZE_K")

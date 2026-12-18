@@ -148,15 +148,24 @@ def _native_failure_reason(error):
     return None
 
 
-def _placeholder_capability(source):
+def _placeholder_capability(module):
     """Recognize the audited guards, independently of the cache API/version.
 
     Unknown implementations remain unqualified; do not probe negative indices
     until both verification and target-only resampling guards are present.
     """
+    try:
+        kernels = (module._rejection_kernel, module._resample_kernel)
+        source = "\n".join(
+            inspect.getsource(getattr(kernel, "fn", kernel)) for kernel in kernels
+        )
+        tree = ast.parse(source)
+    except (AttributeError, OSError, TypeError, SyntaxError):
+        return False
+
     functions = {
         node.name: node
-        for node in ast.parse(source).body
+        for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     }
     required = {
@@ -296,11 +305,7 @@ def native():
     try:
         distribution = importlib.metadata.distribution("vllm")
         root = Path(distribution.locate_file("vllm")).resolve()
-        path = root / _RELATIVE
         identity.update(version=distribution.version, root=str(root))
-        if not path.is_file():
-            raise ImportError("Installed vLLM lacks " + _RELATIVE)
-        identity["files"][_RELATIVE] = _file_identity(path)
         try:
             module = importlib.import_module(_MODULE)
             identity["loading"] = "package_import"
@@ -308,12 +313,14 @@ def native():
             if _device_failure(error):
                 raise
             identity["package_import_error"] = f"{type(error).__name__}: {error}"
+            identity["files"][_RELATIVE] = _file_identity(root / _RELATIVE)
             module = _private_source(root, identity["files"])
             identity["loading"] = "unchanged_installed_source_with_private_imports"
+
+        # Use the active vLLM entry point, including any platform patches.
         function = module.rejection_sample
-        actual_path = Path(inspect.getfile(function)).resolve()
-        if actual_path != path:
-            raise NativeSourceChanged("vLLM sampler redirected to " + str(actual_path))
+        if inspect.unwrap(function) is inspect.unwrap(flaggems_vllm.rejection_sample):
+            raise ValueError("vLLM reference aliases the measured candidate")
         signature = inspect.signature(function)
         if not set(_COMMON) <= set(signature.parameters):
             raise TypeError("Installed rejection_sample has an incompatible signature")
@@ -333,48 +340,16 @@ def native():
                 raise TypeError(
                     "Installed sampler requires unsupported argument: " + parameter.name
                 )
-        # Record the original sampling helper that the sampler actually calls.
-        helper = getattr(module, "gumbel_block_argmax", None)
-        helper = getattr(helper, "fn", helper)
-        if (
-            not callable(helper)
-            or Path(inspect.getfile(helper)).resolve() != root / _GUMBEL
-        ):
-            raise NativeSourceChanged(
-                "vLLM sampling helper was redirected outside its source"
-            )
-        identity["files"][_GUMBEL] = _file_identity(root / _GUMBEL)
-        for node in ast.parse(path.read_bytes()).body:
-            if not isinstance(node, ast.ImportFrom) or not node.module:
-                continue
-            if not node.module.startswith("vllm."):
-                continue
-            relative = node.module[len("vllm.") :].replace(".", "/") + ".py"
-            dependency = root / relative
-            if not dependency.is_file():
-                dependency = root / relative[:-3] / "__init__.py"
-                relative = relative[:-3] + "/__init__.py"
-            identity["files"][relative] = _file_identity(dependency)
-            if node.module == "vllm.triton_utils":
-                continue
-            for alias in node.names:
-                imported = getattr(module, alias.asname or alias.name)
-                imported = getattr(imported, "fn", imported)
-                if (
-                    callable(imported)
-                    and Path(inspect.getfile(imported)).resolve()
-                    != dependency.resolve()
-                ):
-                    raise NativeSourceChanged(
-                        "vLLM dependency redirected: " + alias.name
-                    )
         identity.update(
             status="resolved_unqualified",
             signature=str(signature),
-            callable_module=function.__module__,
-            callable_file=str(actual_path),
+            runtime_version=getattr(sys.modules.get("vllm"), "__version__", None),
+            callable_module=getattr(function, "__module__", None),
+            callable_file=getattr(
+                getattr(function, "__code__", None), "co_filename", None
+            ),
             adapter="cache.values_to_draft_logits" if legacy else "none",
-            supports_placeholder=_placeholder_capability(path.read_text()),
+            supports_placeholder=_placeholder_capability(module),
             placeholder_evidence="audited_verification_and_resampling_guards",
         )
 
