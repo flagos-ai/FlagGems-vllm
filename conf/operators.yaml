@@ -2213,13 +2213,12 @@ ops:
   stages:
   - beta: '0.4'
 - id: kpool_state_compress
-  description: 'Fused fast path for the GLM5 Next A3 indexer pre-compress sequence:
-
-    writes each token''s full-resolution k/gate_score row into the paged
-
-    compressor state cache and compresses completed pools with
-
-    softmax(gate_score + ape) weighting, all in one launch per sparse layer.
+  description: 'Dual-platform (Ascend/Hygon) v0/v1/v2 fused fast path for the GLM5
+    Next A3 indexer pre-compress sequence: writes each active token''s full-resolution
+    k/gate_score row into the paged compressor state cache and compresses completed
+    pools with softmax(gate_score + ape) weighting in one launch per sparse layer
+    (Ascend 2D TLE async load + extract_slice UB reuse and AIV strided scatter;
+    Hygon compact kernarg specialization + TLE extract_tile register-tile reuse).
 
     '
   for:
