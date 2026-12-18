@@ -143,6 +143,7 @@ def _qsa_prefill_fp8_store_score_kernel(
     NUM_HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     IS_FP8: tl.constexpr,
+    CAST_FP8_TO_FP16: tl.constexpr,
     TILE_R: tl.constexpr,
     BLOCK_N: tl.constexpr,
     K_TILES: tl.constexpr,
@@ -209,6 +210,9 @@ def _qsa_prefill_fp8_store_score_kernel(
             & (dims[:, None] < HEAD_DIM),
             other=0.0,
         )
+        if CAST_FP8_TO_FP16:
+            query_left = query_left.to(tl.float16)
+            query_right = query_right.to(tl.float16)
         visible_left, visible_right = tl.split(
             tl.trans(tl.reshape(visible, (2, HALF_R)))
         )
@@ -224,6 +228,8 @@ def _qsa_prefill_fp8_store_score_kernel(
             & (dims[:, None] < HEAD_DIM),
             other=0.0,
         )
+        if CAST_FP8_TO_FP16:
+            query = query.to(tl.float16)
     column_lanes = tl.arange(0, BLOCK_N)
     for tile in range(first_tile, last_tile):
         columns = tile * BLOCK_N + column_lanes
@@ -267,6 +273,8 @@ def _qsa_prefill_fp8_store_score_kernel(
             mask=live[:, None] & (dims[None, :] < HEAD_DIM),
             other=0.0,
         )
+        if CAST_FP8_TO_FP16:
+            keys = keys.to(tl.float16)
         if SPLIT_QUERY:
             scores_left = tl.dot(keys, query_left, out_dtype=tl.float32)
             if PAIR_DOT:
@@ -652,6 +660,7 @@ def _qsa_prefill_score_kernel(
     NUM_HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     IS_FP8: tl.constexpr,
+    CAST_FP8_TO_FP16: tl.constexpr,
     TILE_R: tl.constexpr,
     BLOCK_N: tl.constexpr,
     K_TILES: tl.constexpr,
@@ -707,6 +716,8 @@ def _qsa_prefill_score_kernel(
         & (dims[:, None] < HEAD_DIM),
         other=0.0,
     )
+    if CAST_FP8_TO_FP16:
+        query = query.to(tl.float16)
     if GROUP_HEADS:
         query_high = tl.load(
             q_ptr
@@ -739,6 +750,8 @@ def _qsa_prefill_score_kernel(
             mask=live[:, None] & (dims[None, :] < HEAD_DIM),
             other=0.0,
         )
+        if CAST_FP8_TO_FP16:
+            keys = keys.to(tl.float16)
         if GROUP_HEADS:
             low = tl.dot(keys, query, out_dtype=tl.float32)
             low = tl.sum(
@@ -812,6 +825,7 @@ def _qsa_prefill_compact_score_kernel(
     NUM_HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     IS_FP8: tl.constexpr,
+    CAST_FP8_TO_FP16: tl.constexpr,
     TILE_R: tl.constexpr,
     BLOCK_N: tl.constexpr,
     K_TILES: tl.constexpr,
@@ -876,6 +890,8 @@ def _qsa_prefill_compact_score_kernel(
         & (dims[None, :] < HEAD_DIM),
         other=0.0,
     )
+    if CAST_FP8_TO_FP16:
+        query = query.to(tl.float16)
     column_lanes = tl.arange(0, BLOCK_N)
     for tile in range(first_tile, last_tile):
         columns = tile * BLOCK_N + column_lanes
@@ -896,6 +912,8 @@ def _qsa_prefill_compact_score_kernel(
             mask=live[None, :] & (dims[:, None] < HEAD_DIM),
             other=0.0,
         )
+        if CAST_FP8_TO_FP16:
+            keys = keys.to(tl.float16)
         scores = tl.dot(query, keys, out_dtype=tl.float32)
         scores = tl.reshape(scores, (BLOCK_R, HEADS_PADDED, BLOCK_N))
         real_heads = tl.arange(0, HEADS_PADDED) < NUM_HEADS
@@ -992,10 +1010,6 @@ def _validate_inputs(
         )
     if any(t.device != q.device for t in tensors):
         raise ValueError("QSA prefill tensors must be on the same device")
-    if runtime.device.vendor_name == "nvidia" and torch.cuda.get_device_capability(
-        q.device
-    ) != (9, 0):
-        raise NotImplementedError("QSA prefill currently supports SM90 (H800/H100)")
     if q.dtype != k_cache.dtype:
         raise ValueError("Q and the compressed K cache must match dtype")
     if q.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
@@ -1076,6 +1090,11 @@ def _prefill_score_metadata(q, k_cache, page_table):
             NUM_HEADS=q.shape[1],
             HEAD_DIM=q.shape[2],
             IS_FP8=q.dtype == torch.float8_e4m3fn,
+            CAST_FP8_TO_FP16=(
+                q.dtype == torch.float8_e4m3fn
+                and runtime.device.vendor_name == "nvidia"
+                and torch.cuda.get_device_capability(q.device) < (9, 0)
+            ),
         ),
     )
 

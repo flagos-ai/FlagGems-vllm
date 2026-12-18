@@ -777,8 +777,15 @@ DTYPES = [
         id="fp8",
         marks=pytest.mark.skipif(
             flaggems_vllm.vendor_name
-            not in ("nvidia", "mthreads", "metax", "thead", "hygon"),
-            reason="FP8 selection is currently validated on NVIDIA, MThreads, and MetaX",
+            not in ("nvidia", "mthreads", "metax", "thead", "hygon")
+            or (
+                flaggems_vllm.vendor_name == "nvidia"
+                and (
+                    not torch.cuda.is_available()
+                    or torch.cuda.get_device_capability() < (9, 0)
+                )
+            ),
+            reason="FP8 selection requires NVIDIA SM90+ fp8 dot or a validated vendor",
         ),
     ),
 ]
@@ -829,8 +836,7 @@ def test_qsa_select_paged_prefill_matches_torch_reference(
     or (
         flaggems_vllm.vendor_name == "nvidia"
         and (
-            not torch.cuda.is_available()
-            or torch.cuda.get_device_capability() != (9, 0)
+            not torch.cuda.is_available() or torch.cuda.get_device_capability() < (9, 0)
         )
     ),
     reason="Native vLLM QSA comparison requires NVIDIA, MThreads, or MetaX",
