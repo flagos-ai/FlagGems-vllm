@@ -53,6 +53,7 @@ if _IS_ACCURACY_WORKER:
 # The worker cache and CUDA device must be selected before these imports.
 # isort: off
 import flaggems_vllm  # noqa: E402
+from baseline import megamoe_fp8 as _fp8_baseline  # noqa: E402
 
 if flaggems_vllm.vendor_name == "nvidia":
     from flaggems_vllm.runtime.backend._nvidia.hopper.ops import (  # noqa: E402
@@ -884,58 +885,10 @@ def test_hygon_megamoe_prepack_axes():
 # Real-inference EP8 shape coverage on BW1101 (gfx938):
 # 6 Decode Graph buckets (including C=1/C=4/C=8 active-row densities inside
 # the T=8 capture bucket) + 38 Prefill Eager token counts = 44 shapes total.
-_HYGON_FP8_DECODE_SHAPES = (
-    ("decode8", 8, 1, False),
-    ("decode8c4", 8, 4, False),
-    ("decode8c8", 8, 8, False),
-    ("decode16", 16, 16, False),
-    ("decode24", 24, 24, False),
-    ("decode32", 32, 32, False),
+_HYGON_FP8_INFERENCE_SHAPES = tuple(
+    (case_id, tokens, active_rows, mode != "graph")
+    for case_id, tokens, active_rows, mode in _fp8_baseline.INFERENCE_SHAPES
 )
-_HYGON_FP8_PREFILL_TOKENS = (
-    16,
-    32,
-    120,
-    128,
-    232,
-    240,
-    248,
-    256,
-    296,
-    304,
-    312,
-    344,
-    352,
-    376,
-    384,
-    432,
-    488,
-    496,
-    504,
-    512,
-    560,
-    632,
-    640,
-    664,
-    672,
-    680,
-    688,
-    696,
-    744,
-    752,
-    760,
-    768,
-    888,
-    896,
-    1000,
-    1008,
-    1016,
-    1024,
-)
-_HYGON_FP8_PREFILL_SHAPES = tuple(
-    (f"prefill{tokens}", tokens, tokens, True) for tokens in _HYGON_FP8_PREFILL_TOKENS
-)
-_HYGON_FP8_INFERENCE_SHAPES = _HYGON_FP8_DECODE_SHAPES + _HYGON_FP8_PREFILL_SHAPES
 
 
 def _fp8_hygon_inputs(
@@ -988,29 +941,6 @@ def _gather_cpu(tensor):
     buffers = [torch.empty_like(local) for _ in range(8)]
     dist.all_gather(buffers, local)
     return torch.cat(buffers)
-
-
-def _run_hygon_native_baseline(
-    native, symm, native_w1, native_w2, inputs, *, output_scale=1.0
-):
-    """Run installed Hygon native deepgemm.mega.mega_moe as ground-truth baseline."""
-    hidden, topk_ids, topk_weights = inputs
-    tokens = hidden.shape[0]
-    output = torch.empty_like(hidden)
-    native.mega_moe_preprocess(hidden, topk_ids, topk_weights, symm, tokens)
-    native.fp8_mega_moe(
-        output,
-        native_w1,
-        native_w2,
-        symm,
-        activation_clamp=10.0,
-        tokens_all_ranks=8 * tokens,
-    )
-    if output_scale != 1.0:
-        output.mul_(float(output_scale))
-    torch.cuda.synchronize()
-    dist.barrier()
-    return output.float()
 
 
 def _fp8_hygon_reference(inputs, weights, rank, *, output_scale=1.0):
@@ -1086,19 +1016,16 @@ _RTOL = 1.0 / 64
 _ATOL = 3.0 / 256
 _MAX_ABS = 1.0 / 64
 
-# Native DeepGEMM bounds live in benchmark.test_megamoe as a single source of
-# truth; import them lazily inside helpers to match the INT8 tests above.
+# Native DeepGEMM bounds live in baseline.megamoe_fp8 as a single source of truth.
 _NATIVE_ROW_L2_LIMIT = 0.05
 
 
 def _fp8_native_bounds():
-    from benchmark.test_megamoe import (
-        _FP8_NATIVE_ATOL,
-        _FP8_NATIVE_REL_L2_LIMIT,
-        _FP8_NATIVE_RTOL,
+    return (
+        _fp8_baseline.FP8_NATIVE_ATOL,
+        _fp8_baseline.FP8_NATIVE_RTOL,
+        _fp8_baseline.FP8_NATIVE_REL_L2_LIMIT,
     )
-
-    return _FP8_NATIVE_ATOL, _FP8_NATIVE_RTOL, _FP8_NATIVE_REL_L2_LIMIT
 
 
 def _fp8_hygon_measure_error(
@@ -1359,27 +1286,15 @@ def _run_hygon_fp8_worker(args):
             # Eager). Prefer installed Hygon native deepgemm.mega.mega_moe as
             # ground-truth baseline, falling back to pure PyTorch FP32 when
             # the vendor library is unavailable.
-            native_baseline = None
-            try:
-                from deepgemm.mega import mega_moe as native
-
-                w1, s1, w2, s2 = weights
-                native_w1, native_w2 = native.transform_weights_for_mega_moe(
-                    (w1, s1), (w2, s2)
-                )
-                native_symm = native.get_symm_buffer_for_mega_moe(
-                    dist.group.WORLD,
-                    384,
-                    1024,
-                    6,
-                    5120,
-                    2304,
-                    cuda_graph_max_tokens_per_rank=1024,
-                )
-                native_baseline = (native, native_symm, native_w1, native_w2)
-                baseline_name = "deepgemm_native"
-            except ImportError:
-                baseline_name = "torch_fp32"
+            native_baseline = _fp8_baseline.HygonFP8NativeMegaMoEBaseline.try_create(
+                weights,
+                max_tokens=1024,
+                group=dist.group.WORLD,
+                cuda_graph_max_tokens_per_rank=1024,
+            )
+            baseline_name = (
+                "deepgemm_native" if native_baseline is not None else "torch_fp32"
+            )
             try:
                 local_pool = _hygon_fp8_backend.HygonFP8MegaMoELocalScratchPool(
                     1024, device=device
@@ -1436,11 +1351,7 @@ def _run_hygon_fp8_worker(args):
                     )
                     if native_baseline is not None:
                         references = tuple(
-                            _run_hygon_native_baseline(
-                                *native_baseline,
-                                batch,
-                                output_scale=1.0,
-                            )
+                            native_baseline.run(batch, output_scale=1.0)
                             for batch in (original, alternate)
                         )
                     else:
@@ -1486,9 +1397,7 @@ def _run_hygon_fp8_worker(args):
                     path.write_text(json.dumps(record, indent=2) + "\n")
             finally:
                 if native_baseline is not None:
-                    torch.cuda.synchronize()
-                    dist.barrier()
-                    native_baseline[1].destroy()
+                    native_baseline.close()
             return
 
         suite = _HYGON_FP8_EP8_SUITES[args.mode]
@@ -1500,29 +1409,19 @@ def _run_hygon_fp8_worker(args):
         check_output_scale_bitwise = suite["check_output_scale_bitwise"]
 
         frozen = {}
-        native_baseline = None
-        baseline_name = "torch_fp32"
-        if not route_edges:
-            try:
-                from deepgemm.mega import mega_moe as native
-
-                w1, s1, w2, s2 = weights
-                native_w1, native_w2 = native.transform_weights_for_mega_moe(
-                    (w1, s1), (w2, s2)
-                )
-                native_symm = native.get_symm_buffer_for_mega_moe(
-                    dist.group.WORLD,
-                    384,
-                    max(suite_tokens),
-                    6,
-                    5120,
-                    2304,
-                    cuda_graph_max_tokens_per_rank=max(suite_tokens),
-                )
-                native_baseline = (native, native_symm, native_w1, native_w2)
-                baseline_name = "deepgemm_native"
-            except ImportError:
-                native_baseline = None
+        native_baseline = (
+            None
+            if route_edges
+            else _fp8_baseline.HygonFP8NativeMegaMoEBaseline.try_create(
+                weights,
+                max_tokens=max(suite_tokens),
+                group=dist.group.WORLD,
+                cuda_graph_max_tokens_per_rank=max(suite_tokens),
+            )
+        )
+        baseline_name = (
+            "deepgemm_native" if native_baseline is not None else "torch_fp32"
+        )
         # Compute baseline references before allocating candidate IPC
         # workspaces; retain both inputs for exact reuse.
         pool = torch.randperm(384, generator=torch.Generator().manual_seed(4201))[:12]
@@ -1544,11 +1443,7 @@ def _run_hygon_fp8_worker(args):
                 )
                 if native_baseline is not None:
                     references = tuple(
-                        _run_hygon_native_baseline(
-                            *native_baseline,
-                            batch,
-                            output_scale=output_scale,
-                        )
+                        native_baseline.run(batch, output_scale=output_scale)
                         for batch in (original, alternate)
                     )
                 else:
@@ -1561,9 +1456,7 @@ def _run_hygon_fp8_worker(args):
                 frozen[tokens] = (original, alternate, references)
         finally:
             if native_baseline is not None:
-                torch.cuda.synchronize()
-                dist.barrier()
-                native_baseline[1].destroy()
+                native_baseline.close()
                 native_baseline = None
 
         with ExitStack() as workspaces:
@@ -1719,8 +1612,6 @@ def _launch_hygon_fp8_ep8(output, mode, *, timeout=900):
         pytest.skip("requires one gfx938 device")
     if torch.cuda.device_count() < 8:
         pytest.skip("requires eight gfx938 devices")
-    if knobs.hcu.use_buffer_ops:
-        pytest.skip("requires AMDGCN_USE_BUFFER_OPS=0")
     worker_args = [
         str(Path(__file__).resolve()),
         "--ep8-worker",
@@ -1920,12 +1811,11 @@ def test_megamoe_fp8_hygon_error_detection():
     with pytest.raises(AssertionError):
         _fp8_hygon_assert_error(bad_cosine, 8, 1.0)
     # Also verify shared benchmark._correctness with FP8 native tolerances.
-    from benchmark.test_megamoe import (
-        _FP8_NATIVE_ATOL,
-        _FP8_NATIVE_REL_L2_LIMIT,
-        _FP8_NATIVE_RTOL,
-        _correctness,
-    )
+    from benchmark.test_megamoe import _correctness
+
+    _FP8_NATIVE_ATOL = _fp8_baseline.FP8_NATIVE_ATOL
+    _FP8_NATIVE_RTOL = _fp8_baseline.FP8_NATIVE_RTOL
+    _FP8_NATIVE_REL_L2_LIMIT = _fp8_baseline.FP8_NATIVE_REL_L2_LIMIT
 
     fp8_ref = torch.ones((8, 5120), dtype=torch.bfloat16)
     fp8_bad = fp8_ref.clone()
@@ -2678,6 +2568,33 @@ def test_megamoe_fp8_hygon_weights_descriptor_is_frozen():
     weights = HygonFP8MegaMoEWeights(_storage=())
     with pytest.raises(FrozenInstanceError):
         weights._storage = ()
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_scopes_use_buffer_ops():
+    import importlib
+
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8"
+    )
+
+    hcu_knobs = getattr(knobs, "hcu", None)
+    if hcu_knobs is None or not hasattr(hcu_knobs, "use_buffer_ops"):
+        pytest.skip("requires FlagTree HCU knobs.hcu.use_buffer_ops")
+
+    with hcu_knobs.scope():
+        hcu_knobs.use_buffer_ops = True
+        assert hcu_knobs.use_buffer_ops is True
+        with mod._disable_hcu_buffer_ops():
+            assert hcu_knobs.use_buffer_ops is False
+        assert hcu_knobs.use_buffer_ops is True
+
+        with pytest.raises(RuntimeError, match="sentinel"):
+            with mod._disable_hcu_buffer_ops():
+                assert hcu_knobs.use_buffer_ops is False
+                raise RuntimeError("sentinel")
+        assert hcu_knobs.use_buffer_ops is True
 
 
 if __name__ == "__main__":

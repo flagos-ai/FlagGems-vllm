@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ctypes as ct
 import functools
+from contextlib import contextmanager
 from dataclasses import dataclass
 from math import isfinite, prod
 
@@ -377,6 +378,28 @@ class _PersistentSyncState:
             self.flags = self.flag_peers = None
             self.token_arrived = self.token_arrived_peers = None
             self.released = self.rank_released = None
+
+
+@contextmanager
+def _disable_hcu_buffer_ops():
+    """Disable AMDGCN buffer-ops lowering only for this operator's compilation.
+
+    With ``knobs.hcu.use_buffer_ops=True`` (the default), FlagTree's HCU
+    buffer-ops pass emits invalid ``@llvm.amdgcn.make.buffer.rsrc.p8.p1``
+    intrinsics for the persistent MegaMoE kernel, aborting ``clang-18`` IR
+    verification ("Intrinsic has incorrect argument type! -> Broken module
+    found"). Scoping the knob locally avoids requiring ``AMDGCN_USE_BUFFER_OPS=0``
+    in inference environments and leaves other operators unaffected.
+    """
+    from triton import knobs
+
+    hcu_knobs = getattr(knobs, "hcu", None)
+    if hcu_knobs is None or not hasattr(hcu_knobs, "use_buffer_ops"):
+        yield
+        return
+    with hcu_knobs.scope():
+        hcu_knobs.use_buffer_ops = False
+        yield
 
 
 class HygonFP8MegaMoEWorkspace:
@@ -968,23 +991,24 @@ class HygonFP8MegaMoEWorkspace:
                 OUTPUT_SCALE=key[2],
                 RING_SLOTS=self._ring_slots,
             )
-            prep = prep_kernel.warmup(
-                *args_prep, grid=prep_grid, num_warps=4, **prep_constants
-            )
-            main = _persistent_fp8_megamoe.warmup(
-                *args_main,
-                grid=main_grid,
-                num_warps=4,
-                num_stages=1,
-                launch_cooperative_grid=False,
-                kpack=2,
-                sched_latency="mmac5-ds10",
-                **main_constants,
-            )
-            if hasattr(prep, "result"):
-                prep = prep.result()
-            if hasattr(main, "result"):
-                main = main.result()
+            with _disable_hcu_buffer_ops():
+                prep = prep_kernel.warmup(
+                    *args_prep, grid=prep_grid, num_warps=4, **prep_constants
+                )
+                main = _persistent_fp8_megamoe.warmup(
+                    *args_main,
+                    grid=main_grid,
+                    num_warps=4,
+                    num_stages=1,
+                    launch_cooperative_grid=False,
+                    kpack=2,
+                    sched_latency="mmac5-ds10",
+                    **main_constants,
+                )
+                if hasattr(prep, "result"):
+                    prep = prep.result()
+                if hasattr(main, "result"):
+                    main = main.result()
             launchers = (
                 prep[prep_grid],
                 main[main_grid],
@@ -1515,9 +1539,10 @@ def prepare_hidden(
         ADVANCE_EPOCH=device_epoch is not None,
         num_warps=4,
     )
-    if _compile_only:
-        return _prepare_hidden.warmup(*args, grid=(rows,), **options)
-    _prepare_hidden[(rows,)](*args, **options)
+    with _disable_hcu_buffer_ops():
+        if _compile_only:
+            return _prepare_hidden.warmup(*args, grid=(rows,), **options)
+        _prepare_hidden[(rows,)](*args, **options)
 
 
 @triton.jit

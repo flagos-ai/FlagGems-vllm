@@ -59,7 +59,6 @@ import tempfile
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Callable
 
 # FlagTree's raw CUDA cache must be private to each worker process. Establish
@@ -102,6 +101,7 @@ from flaggems_vllm.testing.megamoe import (  # noqa: E402
 )
 
 import flaggems_vllm  # noqa: E402
+from baseline import megamoe_fp8 as _fp8_baseline  # noqa: E402
 
 from . import base  # noqa: E402
 from .conftest import Config  # noqa: E402
@@ -501,13 +501,10 @@ def test_megamoe():
     if flaggems_vllm.vendor_name == "hygon":
         architecture = _hygon_arch()
         if architecture == "gfx938":
-            from triton import knobs
-
             if torch.cuda.device_count() < NUM_RANKS:
                 pytest.skip("requires 8 visible gfx938 GPUs")
-            if knobs.hcu.use_buffer_ops:
-                pytest.skip("requires AMDGCN_USE_BUFFER_OPS=0")
-            pytest.importorskip("deepgemm.mega.mega_moe")
+            if _fp8_baseline.load_native_megamoe() is None:
+                pytest.skip("requires installed deepgemm.mega.mega_moe baseline")
             HygonFP8MegaMoEBenchmark().run()
             return
         if architecture != "gfx936":
@@ -985,14 +982,9 @@ def _cpu_reference(
 _W8A8_RTOL = 2**-7
 _VLLM_ATOL = 2**-11
 
-# gfx938, 8 ranks x 44 real-inference shapes (1,663,303,680 BF16 elements).
-# Against installed Hygon native deepgemm.mega.mega_moe (per-token 2304-wide
-# qA2 vs FlagTree per-group 128/384-wide qA2), measured max_rel_l2 = 0.025999,
-# worst_row_rel_l2 = 0.039362, min_cos = 0.999662, max_abs = 0.047852, and
-# 0 elements outside atol = rtol = 2^-4 (0.0625).
-_FP8_NATIVE_RTOL = 2**-4
-_FP8_NATIVE_ATOL = 2**-4
-_FP8_NATIVE_REL_L2_LIMIT = 0.035
+_FP8_NATIVE_RTOL = _fp8_baseline.FP8_NATIVE_RTOL
+_FP8_NATIVE_ATOL = _fp8_baseline.FP8_NATIVE_ATOL
+_FP8_NATIVE_REL_L2_LIMIT = _fp8_baseline.FP8_NATIVE_REL_L2_LIMIT
 
 
 def _correctness(
@@ -1821,92 +1813,13 @@ class HygonFP8InputPreparationBenchmark(base.Benchmark):
 def test_megamoe_fp8_hygon_preprocess():
     if _hygon_arch() != "gfx938":
         pytest.skip("requires gfx938")
-    native = pytest.importorskip("deepgemm.mega.mega_moe")
-
-    def native_preprocess(
-        hidden, ids, weights, quantized, scales, remapped_ids, active_ids, route_weights
-    ):
-        buffer = SimpleNamespace(
-            x=quantized,
-            x_sf=scales,
-            topk_idx=remapped_ids,
-            topk_weights=route_weights,
-        )
-        # The candidate also writes active_ids. Both paths omit remapping and epoch.
-        native.mega_moe_preprocess(hidden, ids, weights, buffer, hidden.shape[0])
-
-    HygonFP8InputPreparationBenchmark(native_preprocess).run()
+    if _fp8_baseline.load_native_megamoe() is None:
+        pytest.skip("requires installed deepgemm.mega.mega_moe baseline")
+    HygonFP8InputPreparationBenchmark(_fp8_baseline.native_preprocess).run()
 
 
-# Real-inference EP8 shape suite on BW1101 (gfx938):
-# 6 Decode Graph buckets + 38 Prefill Eager buckets = 44 shapes total.
-_HYGON_FP8_DECODE_SHAPES = (
-    ("decode8", 8, 1, "graph"),
-    ("decode8c4", 8, 4, "graph"),
-    ("decode8c8", 8, 8, "graph"),
-    ("decode16", 16, 16, "graph"),
-    ("decode24", 24, 24, "graph"),
-    ("decode32", 32, 32, "graph"),
-)
-_HYGON_FP8_PREFILL_TOKENS = (
-    16,
-    32,
-    120,
-    128,
-    232,
-    240,
-    248,
-    256,
-    296,
-    304,
-    312,
-    344,
-    352,
-    376,
-    384,
-    432,
-    488,
-    496,
-    504,
-    512,
-    560,
-    632,
-    640,
-    664,
-    672,
-    680,
-    688,
-    696,
-    744,
-    752,
-    760,
-    768,
-    888,
-    896,
-    1000,
-    1008,
-    1016,
-    1024,
-)
-_HYGON_FP8_PREFILL_SHAPES = tuple(
-    (f"prefill{tokens}", tokens, tokens, "eager")
-    for tokens in _HYGON_FP8_PREFILL_TOKENS
-)
-_HYGON_FP8_INFERENCE_SHAPES = _HYGON_FP8_DECODE_SHAPES + _HYGON_FP8_PREFILL_SHAPES
-_HYGON_FP8_CORE_CASE_IDS = frozenset(
-    {
-        "decode8",
-        "decode16",
-        "decode24",
-        "decode32",
-        "prefill120",
-        "prefill256",
-        "prefill304",
-        "prefill512",
-        "prefill768",
-        "prefill1024",
-    }
-)
+_HYGON_FP8_INFERENCE_SHAPES = _fp8_baseline.INFERENCE_SHAPES
+_HYGON_FP8_CORE_CASE_IDS = _fp8_baseline.CORE_CASE_IDS
 
 
 def _hygon_fp8_bench_inputs(rows, seed, active_rows):
@@ -1938,52 +1851,57 @@ def _hygon_fp8_bench_weights(device, seed):
     return tuple(out)
 
 
+def _hygon_fp8_summarize_timing(
+    cand_max: list[float], ref_max: list[float]
+) -> dict[str, float]:
+    """Summarize slowest-rank latency using ``base.Benchmark`` ratio-of-medians."""
+    candidate_ms = statistics.median(cand_max)
+    deepgemm_ms = statistics.median(ref_max)
+    return {
+        "candidate_ms": candidate_ms,
+        "deepgemm_ms": deepgemm_ms,
+        "speedup": deepgemm_ms / candidate_ms,
+    }
+
+
 def _hygon_fp8_pair_timing(candidate, incumbent, mode, pairs, repeats):
     """Run alternating AB/BA paired timing and aggregate slowest-rank latency."""
+    cand_local_ms = []
+    ref_local_ms = []
     if mode == "graph":
-        runners = []
-        for call in (candidate, incumbent):
-            torch.cuda.synchronize()
-            dist.barrier()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                for _ in range(repeats):
-                    call()
-            graph.replay()
-            torch.cuda.synchronize()
-            runners.append(graph)
+        for pair in range(pairs):
+            elapsed = [0.0, 0.0]
+            for index in (0, 1) if pair % 2 == 0 else (1, 0):
+                fn = candidate if index == 0 else incumbent
+                elapsed[index] = base.do_bench_cudagraph(
+                    fn,
+                    replay_count=repeats,
+                    warmup_replay_count=1,
+                    return_mode="mean",
+                    rank_barrier=dist.barrier,
+                )
+            cand_local_ms.append(elapsed[0])
+            ref_local_ms.append(elapsed[1])
     else:
         for call in (candidate, incumbent):
             for _ in range(2):
                 call()
             torch.cuda.synchronize()
             dist.barrier()
-        runners = None
-
-    events = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
-    cand_local_ms = []
-    ref_local_ms = []
-    try:
+        events = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
         for pair in range(pairs):
             elapsed = [0.0, 0.0]
             for index in (0, 1) if pair % 2 == 0 else (1, 0):
                 dist.barrier()
                 events[0].record()
-                if runners is not None:
-                    runners[index].replay()
-                else:
-                    fn = candidate if index == 0 else incumbent
-                    for _ in range(repeats):
-                        fn()
+                fn = candidate if index == 0 else incumbent
+                for _ in range(repeats):
+                    fn()
                 events[1].record()
                 events[1].synchronize()
                 elapsed[index] = events[0].elapsed_time(events[1]) / repeats
             cand_local_ms.append(elapsed[0])
             ref_local_ms.append(elapsed[1])
-    finally:
-        if runners is not None:
-            for graph in runners:
-                graph.reset()
 
     cand_by_rank = _gather_objects(
         cand_local_ms, group=dist.group.WORLD, world_size=NUM_RANKS
@@ -1993,13 +1911,7 @@ def _hygon_fp8_pair_timing(candidate, incumbent, mode, pairs, repeats):
     )
     _, cand_max = _aggregate_rank_samples(cand_by_rank)
     _, ref_max = _aggregate_rank_samples(ref_by_rank)
-    return {
-        "candidate_ms": statistics.median(cand_max),
-        "deepgemm_ms": statistics.median(ref_max),
-        "speedup": statistics.median(
-            ref / cand for cand, ref in zip(cand_max, ref_max)
-        ),
-    }
+    return _hygon_fp8_summarize_timing(cand_max, ref_max)
 
 
 def _check_hygon_fp8_rank_correctness(
@@ -2035,8 +1947,6 @@ def _run_hygon_fp8_bench_worker(args):
     torch.backends.cuda.matmul.allow_tf32 = False
     dist.init_process_group("gloo", timeout=timedelta(seconds=300))
     try:
-        from deepgemm.mega import mega_moe as native
-
         from flaggems_vllm.runtime.backend._hygon.mega import (
             megamoe as _hygon_fp8_backend,
         )
@@ -2044,17 +1954,12 @@ def _run_hygon_fp8_bench_worker(args):
         device = torch.device("cuda", rank)
         weights = _hygon_fp8_bench_weights(device, 387223 + rank)
         w1, s1, w2, s2 = weights
-        native_w1, native_w2 = native.transform_weights_for_mega_moe((w1, s1), (w2, s2))
-        symm = native.get_symm_buffer_for_mega_moe(
-            dist.group.WORLD,
-            384,
-            1024,
-            6,
-            5120,
-            2304,
+        with _fp8_baseline.HygonFP8NativeMegaMoEBaseline(
+            weights,
+            max_tokens=1024,
+            group=dist.group.WORLD,
             cuda_graph_max_tokens_per_rank=1024,
-        )
-        try:
+        ) as native_baseline:
             local_pool = _hygon_fp8_backend.HygonFP8MegaMoELocalScratchPool(
                 1024, device=device
             )
@@ -2080,18 +1985,7 @@ def _run_hygon_fp8_bench_worker(args):
                     tokens, 10037 + idx * 97 + rank, active_rows
                 )
                 native_out = torch.empty_like(inputs[0])
-
-                def incumbent():
-                    native.mega_moe_preprocess(*inputs, symm, tokens)
-                    native.fp8_mega_moe(
-                        native_out,
-                        native_w1,
-                        native_w2,
-                        symm,
-                        activation_clamp=10.0,
-                        tokens_all_ranks=8 * tokens,
-                    )
-                    return native_out
+                incumbent = native_baseline.make_runner(inputs, native_out)
 
                 with _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(
                     tokens, local_scratch_pool=local_pool
@@ -2156,10 +2050,6 @@ def _run_hygon_fp8_bench_worker(args):
                 (args.output / "results.json").write_text(
                     json.dumps(results, indent=2) + "\n"
                 )
-        finally:
-            torch.cuda.synchronize()
-            dist.barrier()
-            symm.destroy()
     finally:
         dist.destroy_process_group()
 
@@ -2286,6 +2176,19 @@ class HygonFP8MegaMoEBenchmark(base.Benchmark):
         mode,
     ):
         return op(case_id)
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_speedup_matches_base_benchmark_ratio_of_medians():
+    cand = [1.0, 2.0, 10.0]
+    ref = [4.0, 3.0, 5.0]
+    summary = _hygon_fp8_summarize_timing(cand, ref)
+    assert summary["candidate_ms"] == pytest.approx(2.0)
+    assert summary["deepgemm_ms"] == pytest.approx(4.0)
+    assert summary["speedup"] == pytest.approx(
+        summary["deepgemm_ms"] / summary["candidate_ms"]
+    )
 
 
 if __name__ == "__main__":
