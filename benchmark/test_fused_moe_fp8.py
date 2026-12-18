@@ -149,8 +149,10 @@ class FusedMoEFP8Benchmark(base.Benchmark):
             num_tokens, num_experts, device=device, dtype=torch.float32
         )
         topk_weights, topk_ids = torch.topk(torch.softmax(gating, dim=-1), topk, dim=-1)
+        topk_ids = topk_ids.to(torch.int32)
         topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
         topk_weights = topk_weights.to(dtype)
+        assert topk_ids.dtype == torch.int32
 
         yield (
             hidden_states,

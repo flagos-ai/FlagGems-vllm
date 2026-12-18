@@ -26,6 +26,21 @@ import torch
 
 _CACHE = {"layer": None, "experts": None, "ctx": None, "struct": None, "weights": None, "workspace": False}
 _TP_READY = False
+_GENERAL_PLUGINS_READY = False
+
+
+def _load_production_plugins():
+    # Load vLLM general plugins exactly as engine startup does. The MUSA
+    # out-of-tree adapters (including the fused_experts_impl dispatch with
+    # the MUSA DeepGEMM MoE prefill path) are general plugins; importing
+    # vllm_musa alone does not install them.
+    global _GENERAL_PLUGINS_READY
+    if _GENERAL_PLUGINS_READY:
+        return
+    from vllm.plugins import load_general_plugins
+
+    load_general_plugins()
+    _GENERAL_PLUGINS_READY = True
 
 
 def _init_workspace():
@@ -101,6 +116,7 @@ def _build_layer(num_experts, hidden_size, intermediate_size, topk, dtype, block
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 
+    _load_production_plugins()
     _init_workspace()
     _init_tp()
     quant_config = Fp8Config(
