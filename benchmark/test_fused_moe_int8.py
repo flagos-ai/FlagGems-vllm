@@ -305,12 +305,18 @@ def _int8_layer_op(
     from vllm.config import set_current_vllm_config
     from vllm.forward_context import set_forward_context
 
+    num_tokens = hidden_states.shape[0]
     num_experts = w1.shape[0]
     hidden_size = w2.shape[1]
     intermediate_size = w2.shape[2]
     topk = topk_ids.shape[1]
+    # The routing token count must be part of the layer/weight cache key: a
+    # new shape can reuse the same weight data_ptr after the caching allocator
+    # frees the previous inputs, and a stale copied weight would silently
+    # compare Gems against the wrong baseline weights.
     key = (
         vendor,
+        num_tokens,
         num_experts,
         hidden_size,
         intermediate_size,
@@ -318,6 +324,8 @@ def _int8_layer_op(
         hidden_states.dtype,
         w1.data_ptr(),
         w2.data_ptr(),
+        w1_scale.data_ptr(),
+        w2_scale.data_ptr(),
     )
     if key != _CACHE["key"]:
         _release_int8_layer(vendor)

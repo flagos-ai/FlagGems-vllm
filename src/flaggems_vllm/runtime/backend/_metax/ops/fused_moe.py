@@ -4473,6 +4473,7 @@ def dispatch_fused_moe_kernel(
     block_shape: Optional[list[int]] = None,
     B_bias: Optional[torch.Tensor] = None,
     FUSE_SILU: bool = False,
+    direct_sum: bool = False,
 ) -> None:
     """Dispatch to the appropriate fused MoE kernel based on quantization flags."""
     assert topk_weights is not None or not mul_routed_weight
