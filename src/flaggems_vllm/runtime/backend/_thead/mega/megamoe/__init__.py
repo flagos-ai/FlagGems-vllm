@@ -15,6 +15,7 @@
 """PPU INT8 MegaMoE with caller-owned workspace and dynamic routing."""
 
 from .api import (
+    FusedMegaMoEContext,
     MegaMoEConfig,
     MegaMoEContext,
     megamoe,
@@ -23,6 +24,7 @@ from .api import (
 )
 
 __all__ = [
+    "FusedMegaMoEContext",
     "MegaMoEConfig",
     "MegaMoEContext",
     "megamoe",
