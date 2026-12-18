@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from functools import lru_cache
-
 import torch
 import triton
 import triton.language as tl
@@ -21,48 +19,13 @@ import triton.language.extra.cann.extension as al
 
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.runtime.backend._ascend.device import get_device_core_counts
-from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
-
-_REQUIRED_TLE_FEATURES = (
-    "dsa.alloc",
-    "dsa.subview",
-    "dsa.to_tensor",
-    "dsa.tile_set_flag",
-    "dsa.tile_wait_flag",
-    "dsa.ascend.mmad_l1",
-    "raw.call",
-)
-_REQUIRED_TLE_ATTRS = (
-    *_REQUIRED_TLE_FEATURES,
-    "dsa.ascend.L1",
-    "dsa.ascend.L0C",
-    "dsa.ascend.nd2nz",
+from flaggems_vllm.runtime.backend._ascend.ops.cube_raw_ops import (
+    cube_raw_ops_available,
 )
 
 
-@lru_cache(maxsize=1)
 def _native_cube_ops_available() -> bool:
-    try:
-        import triton.experimental.tle as tle_api
-    except (ImportError, AttributeError, RuntimeError):
-        return False
-    try:
-        if not tle_api.is_tle_supported(_REQUIRED_TLE_FEATURES):
-            return False
-    except AttributeError:
-        pass
-    if not has_triton_tle_attrs(_REQUIRED_TLE_ATTRS):
-        return False
-    try:
-        from triton.experimental.tle.language.dsa.ascend import custom_ops as ascend_ops
-
-        required = (
-            ascend_ops.QUANT_MODE_NO_QUANT,
-            ascend_ops.fixpipe_l0c2gm,
-        )
-    except (ImportError, AttributeError, RuntimeError):
-        return False
-    return all(op is not None for op in required)
+    return cube_raw_ops_available()
 
 
 @triton.jit

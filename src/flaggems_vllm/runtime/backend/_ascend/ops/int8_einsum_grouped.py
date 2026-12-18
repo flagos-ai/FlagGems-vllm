@@ -15,21 +15,26 @@
 import torch
 import triton
 import triton.experimental.tle as tle
-import triton.experimental.tle.language.raw as tle_raw
 import triton.language as tl
 import triton.language.extra.cann.extension as al
-from triton.experimental.tle.language.dsa.ascend.custom_ops import QUANT_MODE_NO_QUANT
 
 from flaggems_vllm.runtime.backend._ascend.device import get_device_core_counts
-
-# CommonIR tile.Pipe IDs for L1 reads and GM-to-L1 transfers.
-TILE_PIPE_MTE1 = tl.constexpr(2)
-TILE_PIPE_MTE2 = tl.constexpr(3)
+from flaggems_vllm.runtime.backend._ascend.ops.cube_raw_ops import (
+    TILE_PIPE_FIX,
+    TILE_PIPE_M,
+    TILE_PIPE_MTE1,
+    TILE_PIPE_MTE2,
+    cube_fixpipe_s32_noquant,
+    cube_load_l12l0a_s8,
+    cube_load_l12l0b_s8,
+    cube_mmad_s8,
+    cube_nd2nz_s8,
+    ensure_cube_mix_mode,
+)
 
 _SCALE_GROUP = tl.constexpr(128)
 _L1_CHUNK_K = tl.constexpr(512)
 _GROUPS_PER_CHUNK = tl.constexpr(4)
-_K_BLOCKS = tl.constexpr(16)
 
 _HOST_GROUPS_PER_CHUNK = 4
 _L0C_DB_MAX_ELEMS = 16384
@@ -94,8 +99,8 @@ def _pack_x_for_nd2nz(x: torch.Tensor) -> torch.Tensor:
 def _copy_chunk_to_l1(
     X,
     Y,
-    a_l1,
-    b_l1,
+    a_l1_off,
+    b_l1_off,
     x_head_off,
     y_head_off,
     row,
@@ -113,57 +118,69 @@ def _copy_chunk_to_l1(
     if TRANSPOSED:
         # Computing Y @ X^T puts the N tile on L0A and the M tile on L0B so
         # each sub-vector consumes one weight scale block along its inner axis.
-        tle.dsa.ascend.nd2nz(ya, a_l1, BN, _L1_CHUNK_K, src_stride=K_DIM)
-        tle.dsa.ascend.nd2nz(xa, b_l1, actual_rows, _L1_CHUNK_K, src_stride=X_STRIDE_B)
+        cube_nd2nz_s8(ya, a_l1_off, BN, _L1_CHUNK_K, K_DIM, BN)
+        cube_nd2nz_s8(xa, b_l1_off, actual_rows, _L1_CHUNK_K, X_STRIDE_B, BM)
     else:
-        tle.dsa.ascend.nd2nz(xa, a_l1, actual_rows, _L1_CHUNK_K, src_stride=X_STRIDE_B)
-        tle.dsa.ascend.nd2nz(ya, b_l1, BN, _L1_CHUNK_K, src_stride=K_DIM)
+        cube_nd2nz_s8(xa, a_l1_off, actual_rows, _L1_CHUNK_K, X_STRIDE_B, BM)
+        cube_nd2nz_s8(ya, b_l1_off, BN, _L1_CHUNK_K, K_DIM, BN)
 
 
 @triton.jit
 def _cube_mmad_chunk4(
-    a_l1,
-    b_l1,
-    c_l0_0,
-    c_l0_1,
+    a_l1_off,
+    b_l1_off,
     p_ptr,
     M: tl.constexpr,
     N: tl.constexpr,
     DB_L0C: tl.constexpr,
 ):
     tile_elems: tl.constexpr = M * N
+    m_blocks: tl.constexpr = M // 16
+    n_blocks: tl.constexpr = N // 16
+    tl.static_assert(M * 128 <= 32768 and N * 128 <= 32768)
+    # Two 32 KiB L0A/L0B banks overlap LoadData with MMAD; two 64 KiB L0C banks
+    # overlap MMAD with Fixpipe when M * N <= 16384.
     for ks in tl.static_range(0, _GROUPS_PER_CHUNK):
-        a = tle.dsa.subview(a_l1, [ks * 4, 0, 0, 0], [4, M // 16, 16, 32], [1, 1, 1, 1])
-        b = tle.dsa.subview(b_l1, [ks * 4, 0, 0, 0], [4, N // 16, 16, 32], [1, 1, 1, 1])
-        if DB_L0C and ks % 2:
-            acc = c_l0_1
-        else:
-            acc = c_l0_0
-        result = tle.dsa.ascend.mmad_l1(
-            tle.dsa.to_tensor(a, writable=False),
-            tle.dsa.to_tensor(b, writable=False),
-            tle.dsa.to_tensor(acc, writable=True),
-            init=True,
-            transpose_b=True,
-            keep_l0c=True,
+        l0_off = (ks & 1) * 32768
+        c_off = ((ks & 1) if DB_L0C else 0) * 65536
+        if ks >= 2:
+            tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, ks & 1)
+        cube_load_l12l0a_s8(
+            l0_off,
+            a_l1_off,
+            ks * 4 * m_blocks,
+            0,
+            m_blocks,
+            0,
+            4,
+            m_blocks,
         )
-        tle_raw.call(
-            "ascend_fixpipe_l0c2gm",
-            p_ptr + ks * tile_elems,
-            result,
-            N,
-            M,
-            M,
-            N,
-            QUANT_MODE_NO_QUANT,
+        cube_load_l12l0b_s8(
+            l0_off,
+            b_l1_off,
+            ks * 4 * n_blocks,
             0,
             1,
             0,
-            0,
-            False,
-            0,
-            False,
+            4 * n_blocks,
         )
+        tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, ks & 1)
+        tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, ks & 1)
+        if (DB_L0C and ks >= 2) or ((not DB_L0C) and ks >= 1):
+            tle.dsa.tile_wait_flag(
+                TILE_PIPE_FIX, TILE_PIPE_M, (ks & 1) if DB_L0C else 0
+            )
+        cube_mmad_s8(c_off, l0_off, l0_off, M, N, 128, 1)
+        tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, ks & 1)
+        tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_FIX, (ks & 1) if DB_L0C else 0)
+        tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_FIX, (ks & 1) if DB_L0C else 0)
+        cube_fixpipe_s32_noquant(p_ptr + ks * tile_elems, c_off, N, M, M, N)
+        tle.dsa.tile_set_flag(TILE_PIPE_FIX, TILE_PIPE_M, (ks & 1) if DB_L0C else 0)
+    tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 0)
+    tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 1)
+    tle.dsa.tile_wait_flag(TILE_PIPE_FIX, TILE_PIPE_M, 0)
+    if DB_L0C:
+        tle.dsa.tile_wait_flag(TILE_PIPE_FIX, TILE_PIPE_M, 1)
 
 
 @triton.jit
@@ -184,25 +201,14 @@ def _split_cube_kernel(
     tile_elems: tl.constexpr = BN * BM
     k_groups: tl.constexpr = K_DIM // _SCALE_GROUP
     l1_chunks: tl.constexpr = K_DIM // _L1_CHUNK_K
+    a_bytes: tl.constexpr = BN * _L1_CHUNK_K
+    b_bytes: tl.constexpr = BM * _L1_CHUNK_K
+    bank_bytes: tl.constexpr = a_bytes + b_bytes
+    tl.static_assert(2 * bank_bytes <= 512 * 1024)
+    a_l1_0: tl.constexpr = 0
+    b_l1_0: tl.constexpr = a_bytes
     with al.scope(core_mode="cube"):
-        a_l1_0 = tle.dsa.alloc(
-            [_K_BLOCKS, BN // 16, 16, 32], tl.int8, tle.dsa.ascend.L1
-        )
-        a_l1_1 = tle.dsa.alloc(
-            [_K_BLOCKS, BN // 16, 16, 32], tl.int8, tle.dsa.ascend.L1
-        )
-        b_l1_0 = tle.dsa.alloc(
-            [_K_BLOCKS, BM // 16, 16, 32], tl.int8, tle.dsa.ascend.L1
-        )
-        b_l1_1 = tle.dsa.alloc(
-            [_K_BLOCKS, BM // 16, 16, 32], tl.int8, tle.dsa.ascend.L1
-        )
-        c_l0_0 = tle.dsa.alloc(
-            [BM // 16, BN // 16, 16, 16], tl.int32, tle.dsa.ascend.L0C
-        )
-        c_l0_1 = tle.dsa.alloc(
-            [BM // 16, BN // 16, 16, 16], tl.int32, tle.dsa.ascend.L0C
-        )
+        ensure_cube_mix_mode(X, P_all)
         for tile in range(pid, tiles, CORES):
             row = (tile // ntiles_n) * BM
             col = (tile % ntiles_n) * BN
@@ -234,67 +240,34 @@ def _split_cube_kernel(
                             tle.dsa.tile_wait_flag(
                                 TILE_PIPE_MTE1, TILE_PIPE_MTE2, 1 - bank
                             )
-                        if 1 - bank == 0:
-                            _copy_chunk_to_l1(
-                                X,
-                                Y,
-                                a_l1_0,
-                                b_l1_0,
-                                0,
-                                0,
-                                row,
-                                col,
-                                actual_rows,
-                                ch + 1,
-                                K_DIM,
-                                K_DIM,
-                                BM,
-                                BN,
-                                True,
-                            )
-                        else:
-                            _copy_chunk_to_l1(
-                                X,
-                                Y,
-                                a_l1_1,
-                                b_l1_1,
-                                0,
-                                0,
-                                row,
-                                col,
-                                actual_rows,
-                                ch + 1,
-                                K_DIM,
-                                K_DIM,
-                                BM,
-                                BN,
-                                True,
-                            )
+                        _copy_chunk_to_l1(
+                            X,
+                            Y,
+                            (1 - bank) * bank_bytes,
+                            (1 - bank) * bank_bytes + a_bytes,
+                            0,
+                            0,
+                            row,
+                            col,
+                            actual_rows,
+                            ch + 1,
+                            K_DIM,
+                            K_DIM,
+                            BM,
+                            BN,
+                            True,
+                        )
                         tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 1 - bank)
                     tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, bank)
                     p_chunk = p_tile + ch * _GROUPS_PER_CHUNK * tile_elems
-                    if bank == 0:
-                        _cube_mmad_chunk4(
-                            a_l1_0,
-                            b_l1_0,
-                            c_l0_0,
-                            c_l0_1,
-                            p_chunk,
-                            BN,
-                            BM,
-                            True,
-                        )
-                    else:
-                        _cube_mmad_chunk4(
-                            a_l1_1,
-                            b_l1_1,
-                            c_l0_0,
-                            c_l0_1,
-                            p_chunk,
-                            BN,
-                            BM,
-                            True,
-                        )
+                    _cube_mmad_chunk4(
+                        bank * bank_bytes,
+                        bank * bank_bytes + a_bytes,
+                        p_chunk,
+                        BN,
+                        BM,
+                        True,
+                    )
                     tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, bank)
             tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 0)
             tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 1)
@@ -381,19 +354,12 @@ def _mix_cube_stage(
     y_stride_h: tl.constexpr = N_DIM * K_DIM
     a_dim: tl.constexpr = BN if TRANSPOSED else BM
     b_dim: tl.constexpr = BM if TRANSPOSED else BN
-    a_l1_0 = tle.dsa.alloc([_K_BLOCKS, a_dim // 16, 16, 32], tl.int8, tle.dsa.ascend.L1)
-    a_l1_1 = tle.dsa.alloc([_K_BLOCKS, a_dim // 16, 16, 32], tl.int8, tle.dsa.ascend.L1)
-    b_l1_0 = tle.dsa.alloc([_K_BLOCKS, b_dim // 16, 16, 32], tl.int8, tle.dsa.ascend.L1)
-    b_l1_1 = tle.dsa.alloc([_K_BLOCKS, b_dim // 16, 16, 32], tl.int8, tle.dsa.ascend.L1)
-    c_l0_0 = tle.dsa.alloc(
-        [b_dim // 16, a_dim // 16, 16, 16], tl.int32, tle.dsa.ascend.L0C
-    )
-    if DB_L0C:
-        c_l0_1 = tle.dsa.alloc(
-            [b_dim // 16, a_dim // 16, 16, 16], tl.int32, tle.dsa.ascend.L0C
-        )
-    else:
-        c_l0_1 = c_l0_0
+    a_bytes: tl.constexpr = a_dim * _L1_CHUNK_K
+    b_bytes: tl.constexpr = b_dim * _L1_CHUNK_K
+    bank_bytes: tl.constexpr = a_bytes + b_bytes
+    tl.static_assert(2 * bank_bytes <= 512 * 1024)
+    a_l1_0: tl.constexpr = 0
+    b_l1_0: tl.constexpr = a_bytes
     p_core = P + pid.to(tl.int64) * 2 * bank_elems
     for tile in range(pid, tiles, CORES):
         h = (tile // tiles_per_h).to(tl.int64)
@@ -427,70 +393,37 @@ def _mix_cube_stage(
                 if ch + 1 < l1_chunks:
                     if ch >= 1:
                         tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 1 - bank)
-                    if 1 - bank == 0:
-                        _copy_chunk_to_l1(
-                            X,
-                            Y,
-                            a_l1_0,
-                            b_l1_0,
-                            x_head_off,
-                            y_head_off,
-                            row,
-                            col,
-                            actual_rows,
-                            ch + 1,
-                            X_STRIDE_B,
-                            K_DIM,
-                            BM,
-                            BN,
-                            TRANSPOSED,
-                        )
-                    else:
-                        _copy_chunk_to_l1(
-                            X,
-                            Y,
-                            a_l1_1,
-                            b_l1_1,
-                            x_head_off,
-                            y_head_off,
-                            row,
-                            col,
-                            actual_rows,
-                            ch + 1,
-                            X_STRIDE_B,
-                            K_DIM,
-                            BM,
-                            BN,
-                            TRANSPOSED,
-                        )
+                    _copy_chunk_to_l1(
+                        X,
+                        Y,
+                        (1 - bank) * bank_bytes,
+                        (1 - bank) * bank_bytes + a_bytes,
+                        x_head_off,
+                        y_head_off,
+                        row,
+                        col,
+                        actual_rows,
+                        ch + 1,
+                        X_STRIDE_B,
+                        K_DIM,
+                        BM,
+                        BN,
+                        TRANSPOSED,
+                    )
                     tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 1 - bank)
                 tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, bank)
                 al.sync_block_wait(
                     "vector", "cube", 2 + bank, al.PIPE.PIPE_MTE2, al.PIPE.PIPE_FIX
                 )
                 p_bank = p_core + bank * bank_elems
-                if bank == 0:
-                    _cube_mmad_chunk4(
-                        a_l1_0,
-                        b_l1_0,
-                        c_l0_0,
-                        c_l0_1,
-                        p_bank,
-                        a_dim,
-                        b_dim,
-                        DB_L0C,
-                    )
-                else:
-                    _cube_mmad_chunk4(
-                        a_l1_1,
-                        b_l1_1,
-                        c_l0_0,
-                        c_l0_1,
-                        p_bank,
-                        a_dim,
-                        b_dim,
-                        DB_L0C,
-                    )
+                _cube_mmad_chunk4(
+                    bank * bank_bytes,
+                    bank * bank_bytes + a_bytes,
+                    p_bank,
+                    a_dim,
+                    b_dim,
+                    DB_L0C,
+                )
                 tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, bank)
                 al.sync_block_set(
                     "cube", "vector", bank, al.PIPE.PIPE_FIX, al.PIPE.PIPE_MTE2
@@ -501,8 +434,6 @@ def _mix_cube_stage(
             _cube_mmad_chunk4(
                 a_l1_0,
                 b_l1_0,
-                c_l0_0,
-                c_l0_1,
                 p_core,
                 a_dim,
                 b_dim,
@@ -804,6 +735,7 @@ def _mix_cv_kernel(
     CORES: tl.constexpr,
 ):
     with al.scope(core_mode="cube"):
+        ensure_cube_mix_mode(X, P)
         _mix_cube_stage(
             X,
             Y,
