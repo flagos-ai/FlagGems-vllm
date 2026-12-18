@@ -284,23 +284,37 @@ def test_mthreads_small_batch_bf16_tiles(tokens, down):
 
 @pytest.mark.fused_experts_impl
 @pytest.mark.skipif(vendor_name != "mthreads", reason="MUSA dense MoE graph padding")
-@pytest.mark.parametrize("first", [0, 253, 260])
-def test_mthreads_dense_moe_tail_expert_ids(first):
-    from flaggems_vllm.runtime.backend._mthreads.ops.fused_moe import (
-        _fill_m_indices_tail_kernel,
-    )
+def test_mthreads_dense_moe_graph_replay():
+    from flaggems_vllm.runtime.backend._mthreads.ops.fused_moe import _DENSE_CACHE
 
-    # Cross a launch boundary and poison unused IDs to catch missed writes.
-    bm, nblocks = 128, 260
-    ids = torch.full((nblocks * bm,), -1, dtype=torch.int32, device=device)
-    ids[: first * bm] = 7
-    total = torch.tensor([first * bm], dtype=torch.int32, device=device)
-    _fill_m_indices_tail_kernel[(2,)](ids, total, nblocks, BM=bm, BLOCK=256)
+    # 4096 tokens select dense MoE. Keep the expert weights small for CI.
+    tokens, experts, dim = 4096, 8, 256
+    torch.manual_seed(0)
+    kw = {"device": device, "dtype": torch.bfloat16}
+    x = torch.randn(tokens, dim, **kw)
+    w1 = torch.randn(experts, 2 * dim, dim, **kw) / dim**0.5
+    w2 = torch.randn(experts, dim, dim, **kw) / dim**0.5
+    weights = torch.full((tokens, 2), 0.5, device=device, dtype=torch.float32)
+    ids = torch.tensor([2, 3], device=device, dtype=torch.int32).repeat(tokens, 1)
 
-    # Both grouped GEMMs read only the first row of each block.
-    expected = torch.zeros(nblocks, dtype=torch.int32)
-    expected[:first] = 7
-    torch.testing.assert_close(ids[::bm].cpu(), expected)
+    fused_experts_impl(x, w1, w2, weights, ids)
+    # Padded rows are discarded, so stale but valid IDs can escape output checks.
+    # Seed the cached ID buffer with a safe nonzero expert before each replay.
+    (buffers,) = _DENSE_CACHE.values()
+    block_ids = buffers[3][::128]  # First row of each 128-row GEMM block.
+    graph = torch.musa.MUSAGraph()
+    with torch.musa.graph(graph):
+        out = fused_experts_impl(x, w1, w2, weights, ids)
+
+    # Moving one token to two new experts adds two partially filled blocks.
+    for first_pair, active_blocks in [([4, 5], 66), ([2, 3], 64)]:
+        ids[0] = torch.tensor(first_pair, device=device, dtype=ids.dtype)
+        block_ids.fill_(experts - 1)
+        graph.replay()
+        torch_device_fn.synchronize()
+        tail = block_ids[active_blocks:]
+        assert tail.numel() > 0 and torch.count_nonzero(tail).item() == 0
+        assert_moe_close(out, torch_fused_moe_reference(x, w1, w2, weights, ids))
 
 
 @pytest.mark.fused_experts_impl
