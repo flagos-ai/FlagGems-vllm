@@ -12,14 +12,14 @@ import torch
 
 from benchmark.test_batch_shard import (
     KERNEL_NAMES,
+    REFERENCE_KERNELS,
     check_case,
+    check_reference,
     make_case,
     run_candidate,
-    run_reference,
 )
 from flaggems_vllm import device as DEVICE
-from flaggems_vllm import runtime
-from flaggems_vllm.ops import batch_shard as impl
+from flaggems_vllm import gather_sampler_output, runtime
 
 pytestmark = [
     pytest.mark.gather_sampler_output,
@@ -28,6 +28,13 @@ pytestmark = [
         reason=f"requires an available {DEVICE} accelerator",
     ),
 ]
+
+
+def _check_reference(case):
+    if REFERENCE_KERNELS:
+        reason = check_reference(case)
+        if reason:
+            print(f"Checked against CPU only: {reason}")
 
 
 @pytest.mark.gather_sampler_output
@@ -48,10 +55,9 @@ pytestmark = [
 )
 def test_pack_unpack(name, n, k, c, scenario):
     case = make_case(name, n, k, c, scenario)
-    run_reference(case)
-    check_case(case)
     run_candidate(case)
     check_case(case)
+    _check_reference(case)
     run_candidate(case)
     check_case(case)
 
@@ -79,10 +85,9 @@ def test_integer_and_float_types(name, id_dtype, index_dtype, dtype):
         id_dtype=id_dtype,
         index_dtype=index_dtype,
     )
-    run_reference(case)
-    check_case(case)
     run_candidate(case)
     check_case(case)
+    _check_reference(case)
 
 
 @pytest.mark.parametrize("name", KERNEL_NAMES[:2])
@@ -115,10 +120,9 @@ def test_all_tuning_tiles(name):
 @pytest.mark.parametrize("name", [KERNEL_NAMES[0], KERNEL_NAMES[2]])
 def test_zero_source_columns(name):
     case = make_case(name, 9, 3, 7, source_cols=0)
-    run_reference(case)
-    check_case(case)
     run_candidate(case)
     check_case(case)
+    _check_reference(case)
 
 
 def test_logprob_special_values():
@@ -129,13 +133,18 @@ def test_logprob_special_values():
     case.args[6].copy_(values[None, :])
     # The second output is a guarded, contiguous float32 row.
     case.expected[1][:6] = values.cpu()
-    run_reference(case)
-    check_case(case)
     run_candidate(case)
     check_case(case)
+    signed_zeros = case.outputs[1][3:5]
+    if signed_zeros.device.type == "npu":
+        # NPU signbit reports False for a stored IEEE-754 negative zero.
+        signed_zeros = signed_zeros.cpu()
     assert torch.equal(
-        torch.signbit(case.outputs[1][3:5]), torch.tensor([False, True], device=DEVICE)
+        torch.signbit(signed_zeros),
+        torch.tensor([False, True], device=signed_zeros.device),
     )
+
+    _check_reference(case)
 
 
 @dataclass
@@ -153,25 +162,40 @@ class SamplerOutput:
 @pytest.mark.parametrize("name", KERNEL_NAMES)
 def test_large_integers_and_repeated_sources(name):
     case = make_case(name, 5, 3, 6, id_dtype=torch.int64, index_dtype=torch.int64)
+    large = 2**40 + 19
+    rows = case.n * case.k
+    # Update the CPU oracle together with each input mutation.
     if name == KERNEL_NAMES[0]:
         for index in (2, 4, 5, 6):
-            case.args[index].fill_(2**40 + 19)
+            case.args[index].fill_(large)
+        width = case.k + 3
+        expected = case.expected[0][: case.n * width].view(case.n, width)
+        expected[:, : case.k + 2] = large
+        expected[:, case.k + 2] = case.k * large
     elif name == KERNEL_NAMES[1]:
-        case.args[0].fill_(2**40 + 19)
+        case.args[0].fill_(large)
         case.args[2].fill_(0)
+        case.expected[0][:rows] = large
+        metadata = torch.tensor(large, dtype=torch.int64).to(torch.int32).item()
+        for expected in case.expected[1:]:
+            expected[: case.n] = metadata
     elif name == KERNEL_NAMES[2]:
         case.args[4].fill_(-(2**40) - 17)
-        case.args[8].fill_(2**40 + 19)
+        case.args[8].fill_(large)
+        expected = case.expected[0][: rows * (case.c + 1)].view(rows, case.c + 1)
+        expected[:, : case.c] = -(2**40) - 17
+        expected[:, case.c] = large
     else:
-        case.args[0].fill_(2**40 + 19)
+        case.args[0].fill_(large)
         case.args[4].fill_(0)
-    run_reference(case)
-    expected = [value.clone() for value in case.outputs]
-    for value in case.outputs:
-        value.fill_(-123)
+        case.expected[0][: rows * case.c] = large
+        case.expected[1][: rows * case.c] = (
+            case.args[2][: case.k].cpu().repeat(case.n, 1).reshape(-1)
+        )
+        case.expected[2][:rows] = large
     run_candidate(case)
-    for actual, ref in zip(case.outputs, expected):
-        torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+    check_case(case)
+    _check_reference(case)
 
 
 @pytest.mark.parametrize(
@@ -266,7 +290,10 @@ def test_gather_sampler_output_dataflow(monkeypatch, with_nans, with_logprobs, d
         locals_.append(
             (
                 local_output,
-                SimpleNamespace(cu_num_logits=torch.tensor(local_cu, device=DEVICE)),
+                SimpleNamespace(
+                    cu_num_logits=torch.tensor(local_cu, device=DEVICE),
+                    cu_num_logits_np=local_cu,
+                ),
             )
         )
 
@@ -317,7 +344,7 @@ def test_gather_sampler_output_dataflow(monkeypatch, with_nans, with_logprobs, d
                 src_indices, device=DEVICE, dtype=torch.int64
             ),
         )
-        result = impl.gather_sampler_output(
+        result = gather_sampler_output(
             local_output,
             metadata,
             torch.device(DEVICE),

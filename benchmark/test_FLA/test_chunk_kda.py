@@ -24,15 +24,20 @@ import torch.nn.functional as F
 
 import flaggems_vllm
 from benchmark.base import Benchmark
+from benchmark.conftest import Config
+from benchmark.consts import lookup_base_record_ex
 
 try:
     chunk_kda = import_module(
         f"flaggems_vllm.runtime.backend._{flaggems_vllm.vendor_name}.FLA"
     ).chunk_kda
-except ModuleNotFoundError:
+except (ModuleNotFoundError, AttributeError):
+    # A vendor package may implement only part of the FLA surface (MetaX ships
+    # the fused-gate entry alone), so fall back to the portable ops binding.
     from flaggems_vllm.ops.FLA import chunk_kda
 
 VENDOR = flaggems_vllm.vendor_name
+
 
 chunk_kda_vllm_fused_gate = None
 supports_lower_bound = False
@@ -43,6 +48,7 @@ _VLLM_KDA_MODULES = [
     "vllm.third_party.flash_linear_attention.ops.kda",  # 0.26+
     "vllm.model_executor.layers.fla.ops.kda",  # 0.25
 ]
+
 
 if VENDOR == "nvidia":
     for _module_name in _VLLM_KDA_MODULES:
@@ -397,11 +403,54 @@ class ChunkKDABenchmark(Benchmark):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # Ascend keeps the upstream dtype matrix (bf16).  An older vLLM-Ascend
+        # build that has no bf16 cumulative-g baseline reports the FlagGems
+        # latency only -- handled by the ``torch_op is None`` branch below.
         if self.torch_op is None:
             self.metrics = [
                 metric for metric in self.metrics if metric not in self.BASELINE_METRICS
             ]
             self.to_bench_metrics = self.metrics
+            # base.py consults Config.base_data for the NV ruler whenever
+            # torch_op is None, and fails the case when a row has no matching
+            # record.  Keep the file when it covers our shapes so base.py
+            # reports the scaled 'vs Base' speedup; only drop it when no row
+            # matches at all so uncovered dev shapes still time latency-only.
+            if not self._has_nv_baseline():
+                Config.base_data = None
+
+    def _baseline_shape_detail(self, seq_lens, H, D):
+        """Tensor shapes of ``_build_inputs`` without allocating device tensors."""
+        t_total = sum(seq_lens)
+        n = len(seq_lens)
+        args = [torch.Size((1, t_total, H, D))] * 4 + [torch.Size((1, t_total, H))]
+        kwargs = {
+            "scale": 1.0 / math.sqrt(D),
+            "initial_state": torch.Size((n, H, D, D)),
+            "lower_bound": LOWER_BOUND,
+            "A_log": torch.Size((H,)),
+            "dt_bias": torch.Size((H, D)),
+            "cu_seqlens": None if n == 1 else torch.Size((n + 1,)),
+            "chunk_size": 32 if VENDOR == "mthreads" else 16,
+        }
+        return args, kwargs
+
+    def _has_nv_baseline(self):
+        if Config.base_data is None:
+            return False
+        for dtype in self.to_bench_dtypes:
+            for shape in self.shapes:
+                *seq_lens, h, d = shape
+                rec, _ = lookup_base_record_ex(
+                    Config.base_data,
+                    self.op_name,
+                    dtype,
+                    self._baseline_shape_detail(seq_lens, h, d),
+                    self.base_variant,
+                )
+                if rec is not None and rec.get("latency_ms") is not None:
+                    return True
+        return False
 
     def set_shapes(self, shape_file_path=None):
         _ = shape_file_path
