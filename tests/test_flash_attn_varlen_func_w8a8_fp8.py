@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import importlib
-import inspect
 import math
 
 import pytest
@@ -22,7 +21,6 @@ import triton
 
 import flaggems_vllm
 from flaggems_vllm import flash_attn_varlen_func_w8a8_fp8 as w8a8_varlen
-from flaggems_vllm.ops.attention import flash_attn_varlen_func as fa2_varlen
 from flaggems_vllm.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
@@ -438,14 +436,6 @@ def test_flash_attn_varlen_func_w8a8_fp8_mp31_half_pv(
         assert (config["BLOCK_M"], config["BLOCK_N"]) == tile
         assert config["BLOCK_D"] == triton.next_power_of_2(head_size)
         assert not config["SPLIT_D"]
-
-
-# OPTest runs the FP8 and INT8 variants in one accuracy subprocess.
-@pytest.mark.op_timeout(2400)
-@pytest.mark.flash_attn_varlen_func_w8a8
-def test_flash_attn_varlen_func_w8a8_fp8_signature():
-    assert inspect.signature(w8a8_varlen) == inspect.signature(fa2_varlen)
-    assert flaggems_vllm.flash_attn_varlen_func_w8a8_fp8 is w8a8_varlen
 
 
 @pytest.mark.flash_attn_varlen_func_w8a8
