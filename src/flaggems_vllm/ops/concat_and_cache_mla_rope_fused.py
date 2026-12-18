@@ -191,10 +191,15 @@ def concat_and_cache_mla_rope_fused(
         raise ValueError(
             "MLA rope cache expects q_pe[T,H,R], k_pe[T,R], KV[T,D], paged [B,P,D+R]"
         )
-    if q_pe.shape[0] != num_tokens or k_pe.shape[0] != num_tokens:
-        raise ValueError("MLA rope inputs need one entry per token")
-    if kv_c.shape[0] != num_tokens or positions.shape != (num_tokens,):
-        raise ValueError("MLA rope inputs need one slot/position per token")
+    # vLLM V1 may pad q/k/positions for CUDA graphs. slot_mapping
+    # determines the actual token count; padded tail entries stay untouched.
+    num_padded_tokens = q_pe.shape[0]
+    if num_padded_tokens < num_tokens:
+        raise ValueError("q_pe cannot contain fewer tokens than slot_mapping")
+    if k_pe.shape[0] != num_padded_tokens:
+        raise ValueError("k_pe must have the same padded token count as q_pe")
+    if kv_c.shape[0] != num_padded_tokens or positions.shape != (num_padded_tokens,):
+        raise ValueError("kv_c/positions must match q_pe's padded token count")
 
     num_q_heads, rot_dim = q_pe.shape[1], q_pe.shape[2]
     kv_lora_rank = kv_c.size(1)
@@ -206,14 +211,16 @@ def concat_and_cache_mla_rope_fused(
         raise ValueError("kv_cache's last dim must be kv_lora_rank + rot_dim")
     if q_pe.dtype != k_pe.dtype or k_pe.dtype != kv_c.dtype:
         raise ValueError("q_pe/k_pe/kv_c dtype mismatch")
-    if slot_mapping.dtype not in (torch.int32, torch.int64):
-        raise ValueError("slot_mapping must be int32/int64")
+    if positions.dtype != torch.long or slot_mapping.dtype != torch.long:
+        raise ValueError("positions and slot_mapping must be int64")
     if any(t.stride(-1) != 1 for t in (q_pe, k_pe, kv_c, kv_cache)):
         raise ValueError("MLA rope cache requires contiguous feature dimensions")
+    if cos_sin_cache.ndim != 2 or cos_sin_cache.shape[1] != rot_dim:
+        raise ValueError("cos_sin_cache must be [max_position, rot_dim]")
+    if cos_sin_cache.dtype != q_pe.dtype:
+        raise ValueError("cos_sin_cache must have the same dtype as q_pe")
     if not cos_sin_cache.is_contiguous():
         raise ValueError("cos_sin_cache must be contiguous")
-    if cos_sin_cache.numel() % rot_dim != 0:
-        raise ValueError("cos_sin_cache row size must equal rot_dim")
 
     kv_dtype_map = {
         "auto": FP8_KV_CACHE_DATA_TYPE_AUTO,
@@ -231,6 +238,8 @@ def concat_and_cache_mla_rope_fused(
         raise ValueError("For auto mode kv_cache must match input dtype")
     if kv_cache_scale.numel() != 1:
         raise ValueError("kv_cache_scale must be scalar")
+    if kv_cache_scale.dtype != torch.float32:
+        raise ValueError("kv_cache_scale must be float32")
 
     device = kv_c.device
     for t in (

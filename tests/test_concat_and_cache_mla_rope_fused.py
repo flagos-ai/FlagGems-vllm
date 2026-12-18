@@ -273,3 +273,65 @@ def test_zero_tokens_noop():
         "auto",
         torch.ones((), device=device),
     )
+
+
+@pytest.mark.concat_and_cache_mla_rope_fused
+@torch.inference_mode()
+def test_cuda_graph_padded_inputs():
+    if not _HAS_VLLM_FUSED:
+        pytest.skip("The native vLLM fused operator is required")
+
+    dtype = torch.bfloat16
+    actual_tokens, padded_tokens = 3, 5
+    heads, rot_dim, rank = 4, 64, 512
+
+    torch.manual_seed(0)
+    positions = torch.arange(padded_tokens, dtype=torch.long, device=device)
+    q_pe = torch.randn(padded_tokens, heads, rot_dim, dtype=dtype, device=device)
+    k_pe = torch.randn(padded_tokens, rot_dim, dtype=dtype, device=device)
+    kv_c = torch.randn(padded_tokens, rank, dtype=dtype, device=device)
+    cos_sin_cache = torch.randn(128, rot_dim, dtype=dtype, device=device)
+    slots = torch.tensor([2, 0, 7], dtype=torch.long, device=device)
+    cache = torch.zeros(4, 4, rank + rot_dim, dtype=dtype, device=device)
+    scale = torch.ones((), dtype=torch.float32, device=device)
+
+    ref_q = q_pe.clone()
+    ref_k = k_pe.clone()
+    ref_cache = cache.clone()
+
+    torch.ops._C_cache_ops.concat_and_cache_mla_rope_fused(
+        positions,
+        ref_q,
+        ref_k,
+        kv_c,
+        cos_sin_cache,
+        True,
+        slots,
+        ref_cache,
+        "auto",
+        scale,
+    )
+    flaggems_vllm.concat_and_cache_mla_rope_fused(
+        positions,
+        q_pe,
+        k_pe,
+        kv_c,
+        cos_sin_cache,
+        True,
+        slots,
+        cache,
+        "auto",
+        scale,
+    )
+
+    torch.testing.assert_close(q_pe, ref_q, atol=0.02, rtol=0.02)
+    torch.testing.assert_close(k_pe, ref_k, atol=0.02, rtol=0.02)
+    torch.testing.assert_close(cache, ref_cache, atol=0.02, rtol=0.02)
+
+    # Tokens beyond slot_mapping.numel() are CUDA Graph padding.
+    torch.testing.assert_close(
+        q_pe[actual_tokens:], ref_q[actual_tokens:], atol=0, rtol=0
+    )
+    torch.testing.assert_close(
+        k_pe[actual_tokens:], ref_k[actual_tokens:], atol=0, rtol=0
+    )
