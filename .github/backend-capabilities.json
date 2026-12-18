@@ -67,10 +67,12 @@
     },
     "mthreads-musa520": {
       "tests_allow": [
+        "tests/test_fused_experts_impl.py",
         "tests/test_fused_inv_rope_fp8_quant.py",
         "tests/test_scaled_int8_quant.py",
         "tests/test_add_rms_norm.py",
         "tests/test_silu_and_mul.py",
+        "tests/test_silu_and_mul_quant.py",
         "tests/test_silu_and_mul_with_clamp.py",
         "tests/test_swiglu.py",
         "tests/test_reglu.py",

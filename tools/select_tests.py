@@ -421,6 +421,12 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_hygon/ops/fused_moe.py": [
         "tests/test_fused_experts_impl.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_mthreads/moe_tuning.py": [
+        "tests/test_fused_experts_impl.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_mthreads/silu_quant_tuning.py": [
+        "tests/test_silu_and_mul_quant.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/fused_moe.py": [
         "tests/test_fused_experts_impl.py",
     ],
@@ -714,6 +720,12 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/runtime/backend/_hygon/ops/fused_moe.py": [
         "benchmark/test_fused_moe.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_mthreads/moe_tuning.py": [
+        "benchmark/test_fused_moe.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_mthreads/silu_quant_tuning.py": [
+        "benchmark/test_silu_and_mul_quant.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/fused_moe.py": [
         "benchmark/test_fused_moe.py",
     ],
@@ -897,13 +909,20 @@ def triggers_env_smoke_tests(path: str) -> bool:
     )
 
 
+VENDOR_INFRASTRUCTURE_FILENAMES = {
+    "__init__.py",
+    "heuristics_config_utils.py",
+    "device.py",
+}
+
+
 def _is_operator_implementation(path: str) -> bool:
     """Return True if *path* looks like an operator implementation file.
 
-    Only operator files (under ops/ or vendor fused/ops directories) should
-    trigger the fail-closed full-test-suite behaviour when they lack a test
-    mapping.  Infrastructure files — __init__.py, utils/, runtime plumbing,
-    testing helpers — are covered by the smoke lane and should not escalate.
+    Only operator and vendor-specific tuning/kernel files should trigger the
+    fail-closed full-test-suite behaviour when they lack a test mapping.
+    Infrastructure files — __init__.py, utils/, runtime plumbing, testing
+    helpers — are covered by the smoke lane and should not escalate.
     """
     # __init__.py files are package markers, never standalone operators.
     if path.endswith("/__init__.py"):
@@ -913,11 +932,9 @@ def _is_operator_implementation(path: str) -> bool:
     if path.startswith("src/flaggems_vllm/ops/"):
         return True
 
-    # Vendor-specific operator / fused-kernel implementations.
-    if path.startswith("src/flaggems_vllm/runtime/backend/_") and (
-        "/ops/" in path or "/fused/" in path or "/FLA/" in path
-    ):
-        return True
+    # Vendor-specific operator, fused-kernel, or launch-tuning implementations.
+    if path.startswith("src/flaggems_vllm/runtime/backend/_") and path.endswith(".py"):
+        return Path(path).name not in VENDOR_INFRASTRUCTURE_FILENAMES
 
     return False
 

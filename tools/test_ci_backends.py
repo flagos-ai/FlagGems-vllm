@@ -226,6 +226,24 @@ class SelectCiBackendsTest(unittest.TestCase):
         self.assertEqual(run(False, all_enabled=True), ["hygon"])
         self.assertEqual(run(True, all_enabled=True), ["a100", "hygon"])
 
+    def test_require_tests_is_set_only_for_path_or_label_selection(self):
+        platforms = select_ci_backends.load_platforms(self.labelled_config())
+
+        by_path = select_ci_backends.select_platforms(
+            platforms,
+            set(),
+            changed_files={"src/flaggems_vllm/runtime/backend/_hygon/ops/x.py"},
+        )
+        self.assertTrue(by_path[0]["require_tests"])
+
+        by_label = select_ci_backends.select_platforms(
+            platforms, set(), labels={"vendor/MetaX"}
+        )
+        self.assertTrue(by_label[0]["require_tests"])
+
+        by_all = select_ci_backends.select_platforms(platforms, set(), all_enabled=True)
+        self.assertFalse(any(entry["require_tests"] for entry in by_all))
+
     def test_non_boolean_run_by_default_is_rejected(self):
         path = self.write_config(
             """
