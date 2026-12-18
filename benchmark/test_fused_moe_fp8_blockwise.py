@@ -21,6 +21,7 @@ import torch
 import flaggems_vllm
 
 from . import base
+from .fp8_production_moe import production_fp8_moe_op
 
 # Per-vendor native compute precision: (fp8, int8), per vendor documentation.
 # A device that reports CUDA capability in the Hopper range is not enough: some
@@ -216,7 +217,10 @@ def test_fused_moe_fp8_blockwise():
     """
     bench = FusedMoEFP8BlockwiseBenchmark(
         op_name="fused_experts_impl",
-        torch_op=_vllm_fused_moe_fp8_blockwise_wrapper,
+        torch_op=(
+            production_fp8_moe_op(flaggems_vllm.vendor_name, blockwise=True)
+            or _vllm_fused_moe_fp8_blockwise_wrapper
+        ),
         dtypes=[torch.bfloat16],
     )
     bench.set_gems(_gems_fused_moe_fp8_blockwise_wrapper)
