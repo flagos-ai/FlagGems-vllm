@@ -56,6 +56,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.fused_deepseek_v4_kv_rope_insert i
 from flaggems_vllm.runtime.backend._hygon.ops.fused_indexer_weight_scale import (
     fused_indexer_weight_scale,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.fused_kda_gate_chunk_cumsum import (
+    fused_kda_gate_chunk_cumsum,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.fused_kimi_k3_mla_decode_q_concat_ds_mla_insert import (
     fused_kimi_k3_mla_decode_q_concat_ds_mla_insert,
 )
@@ -89,6 +92,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.fused_qk_rmsnorm_rope_gate import 
     fused_qk_rmsnorm_rope_gate,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.gate_sigmoid_mul import gate_sigmoid_mul
+from flaggems_vllm.runtime.backend._hygon.ops.gather_conv_state import gather_conv_state
 from flaggems_vllm.runtime.backend._hygon.ops.gdn_w8a16 import (
     chunk_gated_delta_rule_w8a16,
 )
@@ -111,6 +115,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.hyperconnection import (
 )
 from flaggems_vllm.runtime.backend._hygon.ops.ihc_pre import ihc_pre, triton_ihc_pre
 from flaggems_vllm.runtime.backend._hygon.ops.int8_einsum import int8_einsum
+from flaggems_vllm.runtime.backend._hygon.ops.kda_gate_cumsum_triton import (
+    kda_gate_cumsum_triton,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.lightning_indexer import lightning_indexer
 from flaggems_vllm.runtime.backend._hygon.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._hygon.ops.mamba_mixer import mamba_mixer
@@ -142,6 +149,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.run_kda_projection_overlap import 
     run_kda_projection_overlap,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.scaled_int8_quant import scaled_int8_quant
+from flaggems_vllm.runtime.backend._hygon.ops.scatter_conv_state import (
+    scatter_conv_state,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.silu_and_mul_quant import (
     silu_and_mul_quant,
     silu_and_mul_quant_out,
@@ -185,6 +195,7 @@ __all__ = [
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
+    "fused_kda_gate_chunk_cumsum",
     "fused_kimi_k3_mla_decode_q_concat_ds_mla_insert",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
@@ -201,6 +212,7 @@ __all__ = [
     "fused_recurrent_kda_packed_decode",
     "fused_sigmoid_gating_delta_rule_update",
     "gate_sigmoid_mul",
+    "gather_conv_state",
     "gdn_w8a16",
     "gdn_w8a16_int8",
     "gemma_rms_norm",
@@ -209,6 +221,7 @@ __all__ = [
     "hc_silu",
     "ihc_pre",
     "int8_einsum",
+    "kda_gate_cumsum_triton",
     "lightning_indexer",
     "mamba_mixer",
     "marlin_gemm",
@@ -231,6 +244,7 @@ __all__ = [
     "qwen4_store_qsa_kv_rows",
     "run_kda_projection_overlap",
     "scaled_int8_quant",
+    "scatter_conv_state",
     "silu_and_mul_quant",
     "silu_and_mul_quant_out",
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
