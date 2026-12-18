@@ -60,6 +60,24 @@ gather_block_tables:
     - [large_padded_128_512]
     - [large_swa_512_long]
 
+apply_repetition_penalties_:
+  shape_desc: "logits, prompt_mask, output_mask, repetition_penalties"
+  shapes:
+    - [small_decode_1]
+    - [small_decode_8]
+    - [small_decode_1_32k]
+    - [small_stress_1025x17]
+    - [medium_decode_32]
+    - [medium_decode_64]
+    - [medium_decode_128]
+    - [medium_wide_16]
+    - [medium_dense_32]
+    - [large_decode_256]
+    - [large_decode_512]
+    - [large_decode_512_32k]
+    - [large_dense_128]
+    - [large_dense_512_32k]
+
 cooperative_topk: &cooperative_topk_shapes
   shapes:
     - [1, 127, 512]

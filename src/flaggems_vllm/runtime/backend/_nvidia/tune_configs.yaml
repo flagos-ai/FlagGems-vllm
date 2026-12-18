@@ -1589,6 +1589,29 @@ apply_bad_words:
     num_warps: 4
     num_stages: 1
 
+apply_repetition_penalties_:
+  # One program handles one (sequence, vocabulary tile). Small tiles win for
+  # tiny vocabularies, while 512-wide tiles with four warps saturate memory
+  # bandwidth for larger batches.
+  - META: {BLOCK_SIZE: 32}
+    num_warps: 1
+    num_stages: 1
+  - META: {BLOCK_SIZE: 128}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_SIZE: 256}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_SIZE: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 8
+    num_stages: 1
+
 triton_reshape_and_cache_flash:
   - META: {TILE: 256}
     num_warps: 4
