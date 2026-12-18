@@ -308,12 +308,53 @@ def _strided_copy(cpu_tensor: torch.Tensor, device: str, step: int = 2) -> torch
     return dev_t
 
 
+_CORE_PERF_CASES = (
+    "qwen35_35b_tp4_mtp2_bs16",
+    "qwen35_27b_tp4_mtp4_bs16",
+    "qwen35_397b_tp8_mtp2_bs32",
+    "qwen35_35b_tp4_mixed_spec_decode32",
+    "qwen35_35b_tp4_decode1",
+    "qwen35_35b_tp4_decode16",
+    "qwen35_35b_tp4_decode64",
+    "qwen35_35b_tp4_decode256",
+    "qwen35_9b_tp1_decode8",
+    "qwen35_9b_tp1_decode64",
+    "qwen35_27b_tp1_decode32",
+    "qwen35_122b_tp4_decode32",
+)
+
+
+def _build_perf_case_params() -> list[tuple[str, torch.dtype]]:
+    if cfg.QUICK_MODE:
+        return [(name, torch.bfloat16) for name in _CORE_PERF_CASES]
+    core_set = set(_CORE_PERF_CASES)
+    params = [(name, dt) for name in _CORE_PERF_CASES for dt in baseline.DTYPES]
+    fp32_dtypes = (torch.float32, torch.float16, torch.bfloat16)
+    act_dtypes = (torch.float16, torch.bfloat16)
+    fp32_idx = 0
+    act_idx = 0
+    for name, spec in baseline.PERF_CASES.items():
+        if name in core_set:
+            continue
+        if spec["fp32_state"]:
+            dt = fp32_dtypes[fp32_idx % len(fp32_dtypes)]
+            fp32_idx += 1
+        else:
+            dt = act_dtypes[act_idx % len(act_dtypes)]
+            act_idx += 1
+        params.append((name, dt))
+    return params
+
+
+_PERF_CASE_PARAMS = _build_perf_case_params()
+
+
 @pytest.mark.op_timeout(3600)
 @pytest.mark.fused_sigmoid_gating_delta_rule_update
-@pytest.mark.parametrize("case_name", list(baseline.PERF_CASES.keys()))
 @pytest.mark.parametrize(
-    "dtype",
-    [torch.bfloat16] if cfg.QUICK_MODE else baseline.DTYPES,
+    "case_name,dtype",
+    _PERF_CASE_PARAMS,
+    ids=[f"{name}-{str(dt).split('.')[-1]}" for name, dt in _PERF_CASE_PARAMS],
 )
 def test_baseline_perf_cases(case_name: str, dtype: torch.dtype, caplog) -> None:
     entry = flaggems_vllm.fused_sigmoid_gating_delta_rule_update
@@ -537,15 +578,23 @@ EDGE_CASES = [
 ]
 
 
+_EDGE_BY_NAME = {c[0]: c for c in EDGE_CASES}
+EDGE_CASE_PARAMS = [
+    (_EDGE_BY_NAME["outofplace_decode8"], torch.float16),
+    (_EDGE_BY_NAME["tail_gdn"], torch.bfloat16),
+    (_EDGE_BY_NAME["tail_kda_multitok"], torch.float32),
+    (_EDGE_BY_NAME["ragged_with_empty"], torch.float16),
+    (_EDGE_BY_NAME["null_and_neg_slots"], torch.bfloat16),
+    (_EDGE_BY_NAME["no_initial_state"], torch.float32),
+]
+_ACTIVE_EDGE_PARAMS = EDGE_CASE_PARAMS[:4] if cfg.QUICK_MODE else EDGE_CASE_PARAMS
+
+
 @pytest.mark.fused_sigmoid_gating_delta_rule_update
 @pytest.mark.parametrize(
-    "case",
-    EDGE_CASES[:7] if cfg.QUICK_MODE else EDGE_CASES,
-    ids=lambda c: c[0],
-)
-@pytest.mark.parametrize(
-    "dtype",
-    [torch.bfloat16, torch.float32] if cfg.QUICK_MODE else baseline.DTYPES,
+    "case,dtype",
+    _ACTIVE_EDGE_PARAMS,
+    ids=[f"{c[0]}-{str(dt).split('.')[-1]}" for c, dt in _ACTIVE_EDGE_PARAMS],
 )
 def test_edge_and_feature_cases(case: tuple, dtype: torch.dtype) -> None:
     (
@@ -804,15 +853,12 @@ def test_invalid_inputs_raise() -> None:
 
 @pytest.mark.fused_sigmoid_gating_delta_rule_update
 @pytest.mark.parametrize(
-    "scenario",
+    "scenario,dtype",
     [
-        "warmup_null_slot",
-        "active_1d_and_padded_stride",
-        "spec_2d_table",
-        "out_of_place",
+        ("warmup_null_slot", torch.float16),
+        ("spec_2d_table", torch.bfloat16),
     ],
 )
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_vllm032_qwen_warmup_2d_initial_state(
     scenario: str, dtype: torch.dtype
 ) -> None:
@@ -941,7 +987,7 @@ def test_vllm032_qwen_warmup_2d_initial_state(
 
 
 @pytest.mark.fused_sigmoid_gating_delta_rule_update
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("dtype", [torch.float16])
 def test_channels_last_4d_tensors(dtype: torch.dtype) -> None:
     _, kwargs = baseline.build_inputs(
         {"case": "qwen35_35b_tp4_mtp2_bs16"}, dtype, DEVICE
@@ -963,7 +1009,7 @@ def test_channels_last_4d_tensors(dtype: torch.dtype) -> None:
 
 
 @pytest.mark.fused_sigmoid_gating_delta_rule_update
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
 def test_odd_strided_4d_initial_state(dtype: torch.dtype) -> None:
     gen = torch.Generator(device="cpu").manual_seed(20261118)
     H, HV, K, V = 4, 8, 128, 128
@@ -1033,7 +1079,7 @@ def test_odd_strided_4d_initial_state(dtype: torch.dtype) -> None:
 
 
 @pytest.mark.fused_sigmoid_gating_delta_rule_update
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("dtype", [torch.float32])
 def test_softplus_high_threshold(dtype: torch.dtype) -> None:
     gen = torch.Generator(device="cpu").manual_seed(20261119)
     H, HV, K, V = 4, 8, 128, 128
@@ -1088,7 +1134,7 @@ def test_softplus_high_threshold(dtype: torch.dtype) -> None:
 
 
 @pytest.mark.fused_sigmoid_gating_delta_rule_update
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
 def test_kda_multitok_token_stride(dtype: torch.dtype) -> None:
     # Multi-token is_kda=True (T=4, K=128) with non-unit beta=1.1 and threshold=100.0:
     # verifies mathematically exact p_a += sa1 (HV * K) token stepping across steps

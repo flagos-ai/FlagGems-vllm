@@ -3,12 +3,11 @@
 # Copyright 2026 FlagOS Contributors
 """Shared NVIDIA, MUSA, PPU, MetaX, Hygon and Ascend K-cache correctness cases.
 
-Non-NVIDIA backends default to an independent CPU PyTorch composition.
-MUSA can also run the same cases against the vLLM-MUSA 0.32 writer.
+MThreads, T-Head, Hygon and supported NVIDIA devices compare against the installed
+vLLM V4 writer. Other devices use an independent CPU PyTorch composition.
 """
 
 import math
-import os
 
 import pytest
 import torch
@@ -17,12 +16,12 @@ import flaggems_vllm as gems
 from baseline import quantize_and_insert_k_cache as workload
 
 # The vLLM Triton writer and reader use native FP8 casts unavailable on SM80.
-_USE_NATIVE_REFERENCE = (
+_USE_NATIVE_REFERENCE = gems.vendor_name in workload.SAME_DEVICE_VENDORS or (
     gems.vendor_name == "nvidia"
     and torch.cuda.is_available()
     and torch.cuda.get_device_capability() >= (8, 9)
 )
-_VLLM_MUSA_REFERENCE = os.getenv(workload.MUSA_REFERENCE_ENV) == "vllm-musa"
+# Only for the supplementary mathematical checks, not the insertion baseline.
 _CPU_FP8_REFERENCE = gems.vendor_name in ("metax", "hygon", "ascend")
 _TEST_DEVICE = gems.device
 _device_fn = gems.runtime.torch_device_fn
@@ -229,13 +228,6 @@ def _reference_threads():
 
 @pytest.fixture(scope="module")
 def native():
-    if _VLLM_MUSA_REFERENCE:
-        if (gems.vendor_name, _TEST_DEVICE) != ("mthreads", "musa"):
-            pytest.fail("The vLLM-MUSA reference requires the mthreads backend")
-        with workload.musa_accuracy_reference() as reference:
-            yield reference
-        return
-
     op = (
         workload.native()
         if _USE_NATIVE_REFERENCE
@@ -243,13 +235,12 @@ def native():
     )
     if op is None:
         pytest.fail(
-            f"vLLM 0.32 reference unavailable: {workload.NATIVE_UNAVAILABLE_REASON}"
+            f"Native vLLM reference unavailable: {workload.NATIVE_UNAVAILABLE_REASON}"
         )
-
-    def reference(*args, cache_pages=None, **kwargs):
-        return op(*args, **kwargs)
-
-    yield reference
+    if gems.vendor_name in workload.SAME_DEVICE_VENDORS:
+        assert op.__module__ == "vllm.models.deepseek_v4.common.ops.cache_utils"
+        assert op is not gems.quantize_and_insert_k_cache
+    return op
 
 
 @pytest.mark.op_timeout(12600)
@@ -320,7 +311,7 @@ def test_reject(bad, request):
     elif bad == "fnuz":
         data["use_fnuz"] = True
     error = AssertionError if bad in ("dtype", "ue8m0") else ValueError
-    if _VLLM_MUSA_REFERENCE:
+    if gems.vendor_name in workload.SAME_DEVICE_VENDORS:
         native = request.getfixturevalue("native")
         with pytest.raises(error):
             native(**data)
@@ -329,11 +320,9 @@ def test_reject(bad, request):
 
 
 @pytest.mark.quantize_and_insert_k_cache
-def test_export(request):
+def test_export():
     assert "quantize_and_insert_k_cache" in gems.__all__
     assert callable(gems.quantize_and_insert_k_cache)
-    if _VLLM_MUSA_REFERENCE:
-        assert callable(request.getfixturevalue("native"))
     if gems.vendor_name in ("mthreads", "thead", "hygon", "ascend"):
         assert gems.quantize_and_insert_k_cache.__module__ == (
             f"flaggems_vllm.runtime.backend._{gems.vendor_name}.ops.quantize_and_insert_k_cache"
@@ -341,10 +330,12 @@ def test_export(request):
 
 
 def test_mathematical_reference_and_roundtrip(request):
-    _, data = workload.build_inputs(
-        dict(n=65, block_size=64, random=False), torch.bfloat16, _TEST_DEVICE
-    )
+    binding = dict(n=65, block_size=64, random=False)
+    _, data = workload.build_inputs(binding, torch.bfloat16, _TEST_DEVICE)
     data["slot_mapping"] = torch.arange(65, device=_TEST_DEVICE, dtype=torch.int64)
+    if gems.vendor_name == "mthreads":
+        _check_cache_roundtrip(binding, data, request.getfixturevalue("native"))
+        return
     k = data["k"][:65]
     if _CPU_FP8_REFERENCE:
         k = k.cpu()
@@ -352,13 +343,14 @@ def test_mathematical_reference_and_roundtrip(request):
     exponent = torch.ceil(torch.log2(x.abs().amax(-1).clamp_min(1e-4) / 448.0))
     scales = torch.exp2(exponent)
     quant = (x / scales[..., None]).clamp(-448, 448).to(torch.float8_e4m3fn)
-    if _VLLM_MUSA_REFERENCE:
-        reference_cache = data["k_cache"].clone()
-        request.getfixturevalue("native")(**dict(data, k_cache=reference_cache))
+    if gems.vendor_name in ("hygon", "thead"):
+        native = request.getfixturevalue("native")
+        expected_cache = data["k_cache"].clone()
+        native(**dict(data, k_cache=expected_cache))
     gems.quantize_and_insert_k_cache(**data)
     cache = data["k_cache"]
-    if _VLLM_MUSA_REFERENCE:
-        torch.testing.assert_close(cache, reference_cache, rtol=0, atol=0)
+    if gems.vendor_name in ("hygon", "thead"):
+        torch.testing.assert_close(cache, expected_cache, rtol=0, atol=0)
     for t in range(65):
         block, pos = divmod(t, 64)
         row = cache[block]
@@ -551,6 +543,10 @@ def test_native_without_extra_checks(case, native):
 def test_vllm032_input_matrix(binding, native):
     """Upstream V4 roundtrip, magnitude, gather and fused-reference K inputs."""
     _, data = workload.build_inputs(binding, torch.bfloat16, _TEST_DEVICE)
+    _check_cache_roundtrip(binding, data, native)
+
+
+def _check_cache_roundtrip(binding, data, native):
     expected = data["k_cache"].clone()
     native(**dict(data, k_cache=expected))
     gems.quantize_and_insert_k_cache(**data)
@@ -558,7 +554,11 @@ def test_vllm032_input_matrix(binding, native):
     n, b = binding["n"], binding["block_size"]
     # Execute the original upstream mathematical assertions as well as the
     # stronger byte checks for the standalone V4 cache tests.
-    if binding["suite"] in ("roundtrip", "paged_gather", "magnitude"):
+    if gems.vendor_name != "mthreads" and binding["suite"] in (
+        "roundtrip",
+        "paged_gather",
+        "magnitude",
+    ):
         if binding["suite"] == "roundtrip":
             _upstream_quant_cache_roundtrip(n, b)
         elif binding["suite"] == "paged_gather":
@@ -588,9 +588,7 @@ def test_vllm032_input_matrix(binding, native):
         dtype=torch.bfloat16,
         device=_TEST_DEVICE,
     )
-    _upstream_gather(
-        out,
-        data["k_cache"].view(-1, b, 584),
+    gather_args = (
         torch.tensor(seqs, dtype=torch.int32, device=_TEST_DEVICE),
         (
             torch.tensor(gathers, dtype=torch.int32, device=_TEST_DEVICE)
@@ -601,6 +599,15 @@ def test_vllm032_input_matrix(binding, native):
         b,
         offset,
     )
+    pages = data["k_cache"][:, : b * 584].view(-1, b, 584)
+    _upstream_gather(out, pages, *gather_args)
+    if gems.vendor_name == "mthreads":
+        # Decode both pages with vLLM, including gather offsets and untouched rows.
+        expected_out = torch.full_like(out, -123)
+        expected_pages = expected[:, : b * 584].view(-1, b, 584)
+        _upstream_gather(expected_out, expected_pages, *gather_args)
+        torch.testing.assert_close(out, expected_out, rtol=0, atol=0)
+        return
     start = 0
     for i, (length, count) in enumerate(zip(seqs, gathers)):
         original = data["k"][start + length - count : start + length]
@@ -646,8 +653,7 @@ def test_large_cache_offset(native):
     # touched rows as reference. The 2 GiB hole is never copied or initialized.
     stride = 2**31 + 576
     width = 64 * 584
-    allocations = 2 if _VLLM_MUSA_REFERENCE else 1
-    if _device_fn.mem_get_info()[0] < allocations * (stride + width) + 512 * 1024**2:
+    if _device_fn.mem_get_info()[0] < stride + width + 512 * 1024**2:
         pytest.fail("Insufficient GPU memory for int64 cache-offset validation")
     backing = torch.empty(stride + width, dtype=torch.uint8, device=_TEST_DEVICE)
     cache = backing.as_strided((2, width), (stride, 1))
@@ -661,7 +667,7 @@ def test_large_cache_offset(native):
     torch.testing.assert_close(cache, ref, rtol=0, atol=0)
     # Also run the native writer at the same >2 GiB addresses.
     cache[1].fill_(165)
-    native(k, cache, slots, cache_pages=(0, 1))
+    native(k, cache, slots)
     torch.testing.assert_close(cache, ref, rtol=0, atol=0)
 
 
@@ -757,7 +763,9 @@ VLLM032_REFERENCE_CASES = {
 
 
 def _upstream_gather(*args, **kwargs):
-    if not _USE_NATIVE_REFERENCE:
+    # vLLM 0.33 selects an NVIDIA-only CuTe DSL reader on PPU. Decode the
+    # bytes independently after comparing both writers on the device.
+    if gems.vendor_name == "thead" or not _USE_NATIVE_REFERENCE:
         return _torch_reference_dequantize_and_gather_k_cache(*args, **kwargs)
     # Keep vLLM imports lazy so accelerator availability can be checked first.
     from vllm.models.deepseek_v4.common.ops import dequantize_and_gather_k_cache

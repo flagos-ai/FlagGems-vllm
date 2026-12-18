@@ -129,14 +129,28 @@ def _torch_moe_unpermute_reference(
             result[selected].double()
             + y[indices[selected]].double() * weights[selected, route, None].double()
         ).float()
-    raw = _torch_reference_normalized_bytes(out)[: n * h * size].reshape(n, h * size)
+    if out.is_neg() or out.is_conj():
+        normalized = _torch_reference_cpu_view(out).clone(
+            memory_format=torch.preserve_format
+        )
+        raw = _torch_reference_storage_bytes(normalized)
+    else:
+        raw = _torch_reference_normalized_bytes(out)
+    raw = raw[: n * h * size].reshape(n, h * size)
     raw[:, : width * size] = _torch_reference_output_cast(result, out.dtype).view(
         torch.uint8
     )
     if out.is_neg() or out.is_conj():
-        logical = raw.flatten().view(out.dtype).as_strided(out.shape, out.stride())
+        # Apply the inverse view transform on CPU. The device only copies plain
+        # values back to the original strides, including holes in a sliced out.
+        if out.is_neg():
+            out = out._neg_view()
+            normalized = normalized._neg_view().resolve_neg()
+        if out.is_conj():
+            out = out.conj()
+            normalized = normalized.conj().resolve_conj()
         with torch.no_grad():
-            out.copy_(logical.to(out.device))
+            out.copy_(normalized.to(out.device))
     else:
         _torch_reference_storage_bytes(out)[: n * h * size].copy_(raw.flatten())
 
@@ -588,10 +602,7 @@ def _platform_reference_adapters(monkeypatch):
         yield
         return
     if _IS_NVIDIA:
-        # Keep the installed CUDA unpermute oracle and CUB size query. Only
-        # fixture construction depends on the incompatible 0.32 scratch API.
-        from vllm import _custom_ops
-
+        # Keep the installed CUDA unpermute oracle while adapting input fixtures.
         from baseline import moe_permute as permute_workload
 
         assert workload.native() is not None, workload.NATIVE_UNAVAILABLE_REASON
@@ -599,8 +610,6 @@ def _platform_reference_adapters(monkeypatch):
             permute_workload, "_uses_portable_inputs", lambda device: True
         )
     _torch_reference_install_input_fixtures(monkeypatch)
-    if _IS_NVIDIA:
-        sys.modules["vllm"]._custom_ops = _custom_ops
     if gems.vendor_name in ("metax", "hygon"):
         # Use CPU permutation to build expert-output fixtures independently
         # of the accelerator permute kernel. The unpermute candidate stays live.
@@ -1176,6 +1185,46 @@ def test_native_negative_output_dispatch():
         native_base.copy_(-workload.reference(data))
     moe_unpermute(**{**data, "out": gems_base._neg_view()})
     _assert_reference_close(gems_base, native_base)
+
+
+@pytest.mark.parametrize("kind", ["slice", "transpose", "output"])
+def test_negative_view_after_cache_warmup(kind, monkeypatch):
+    n, h, k = 7, 32, 3
+    rows = n * k
+    # Only the first route contributes. Its physical row is known without
+    # relying on the reference adapter or on negative-view device copies.
+    values = torch.arange(1, rows * h * 2 + 1, dtype=torch.float32).view(rows, 2 * h)
+    if kind == "slice":
+        y = values.to(_TEST_DEVICE)[:, ::2]
+        physical = values[:, ::2]
+    else:
+        physical = values[:, :h].contiguous()
+        y = physical.to(_TEST_DEVICE)
+        if kind == "transpose":
+            y = y.view(h, rows).t()
+
+    weights = torch.zeros(n, k, dtype=torch.float32)
+    weights[:, 0] = 1
+    inv = torch.arange(rows, dtype=torch.int32, device=_TEST_DEVICE)
+    out = torch.empty(n, h, dtype=torch.float32, device=_TEST_DEVICE)
+    weights = weights.to(_TEST_DEVICE)
+    moe_unpermute(out, y, weights, inv)
+
+    if gems.vendor_name == "metax":
+        # The MetaX raw-pointer shortcut must never see unresolved views,
+        # even when a previously cached metadata check accepts the shape.
+        backend = sys.modules[moe_unpermute.__module__]
+
+        def reject_raw_launch(*args):
+            pytest.fail("negative view reached the MetaX raw-pointer cache")
+
+        monkeypatch.setattr(backend, "_try_guarded_launch", reject_raw_launch)
+
+    if kind == "output":
+        moe_unpermute(out._neg_view(), y, weights, inv)
+    else:
+        moe_unpermute(out, y._neg_view(), weights, inv)
+    torch.testing.assert_close(out.cpu(), -physical[::k], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("profile", workload.UPSTREAM_MODES)
@@ -1945,24 +1994,44 @@ def test_mixed_operator_baseline_selection(monkeypatch, tmp_path, vendor, overri
             custom["moe_permute"] = {"shapes": {"override": {}}}
         path.write_text(json.dumps(custom))
     config = SimpleNamespace(getoption=lambda option: path)
-    for op in (*bench_config.H100_OPERATORS, "other", "moe_unpermute"):
+
+    def check_selection(op):
         item_path = Path(bench.__file__).with_name(f"test_{op}.py")
         bench_config._configure_baseline(config, item_path)
-        if op == "other":
+        # Live vLLM comparisons must clear any previous operator's baseline.
+        if (vendor, op) in (
+            ("hygon", "quantize_and_insert_k_cache"),
+            ("mthreads", "mamba_mixer2"),
+            ("mthreads", "quantize_and_insert_k_cache"),
+            ("thead", "mamba_mixer2"),
+            ("thead", "quantize_and_insert_k_cache"),
+        ):
+            assert state.base_data is None
+        elif op == "other":
             assert state.base_data == (custom if path else None)
         elif op == "moe_permute" and override == "partial":
             assert state.base_data == custom
         else:
             assert state.base_data["_scaling_factors"]["reference_chip"] == "H100"
             assert state.base_data[op]["shapes"]
-            # The SiLU baseline bundles both allocating and out variants.
-            expected = {op}
-            if op == "silu_and_mul_quant":
-                expected.add("silu_and_mul_quant_out")
-                assert state.base_data["silu_and_mul_quant_out"]["shapes"]
-            assert {
-                key for key in state.base_data if not key.startswith("_")
-            } == expected
+            bundled = bench_config.baseline_path(op)
+            assert state.base_data == bench_config.read_baseline(bundled)
+
+    for op in (*bench_config.H100_OPERATORS, "other", "moe_unpermute"):
+        check_selection(op)
+
+    # The allocating and out variants can share a bundled H100 file.
+    shared_op = "silu_and_mul_quant"
+    shared = {
+        "_scaling_factors": {"reference_chip": "H100"},
+        shared_op: {"shapes": {"allocating": {}}},
+        f"{shared_op}_out": {"shapes": {"out": {}}},
+    }
+    (tmp_path / f"{shared_op}_h100.json").write_text(json.dumps(shared))
+    monkeypatch.setattr(bench_config, "H100_DATA_DIR", tmp_path)
+    monkeypatch.setattr(bench_config, "H100_OPERATORS", (shared_op,))
+    check_selection(shared_op)
+    assert state.base_data == shared
 
 
 def test_event_timing_restores_output_after_timed_error():
@@ -2070,6 +2139,8 @@ class TestEquivalentPerformanceContract:
         config = SimpleNamespace(
             base_data=json.loads(baseline_path.read_text()),
             mode=BenchMode.KERNEL,
+            warm_up=7,
+            repetition=23,
             query=False,
             performance_summaries={},
         )
@@ -2123,23 +2194,29 @@ class TestEquivalentPerformanceContract:
             ("n5000_h7168_k8_ep1", "torch.float8_e4m3fn"),
             ("n5000_h7168_k8_ep1", "torch.float8_e5m2"),
         }
+        cases = [
+            (binding, dtype)
+            for binding in workload.grid()
+            for dtype in workload.dtypes_for(binding)
+        ]
+        assert len(cases) == 18
         observed = set()
-        for binding in workload.grid():
-            for dtype in workload.dtypes_for(binding):
-                details = {**workload.config(binding, dtype), "gpu": gpu}
-                latency, factor = bench._equivalent_baseline(
-                    binding, dtype, self._meta_inputs(details), details
-                )
-                key = (details["baseline_key"], str(dtype))
-                assert key not in observed
-                observed.add(key)
-                assert latency == shapes[key[0]][key[1]]["latency_ms"]
-                assert factor == pytest.approx(expected_factor)
-                assert details["baseline_geometry"] == "MATCHED"
-                assert details["h100_latency_field"] == "latency_ms"
-                assert details["comparison_timing_compatible"]
+        for binding, dtype in cases:
+            details = {**workload.config(binding, dtype), "gpu": gpu}
+            latency, factor = bench._equivalent_baseline(
+                binding, dtype, self._meta_inputs(details), details
+            )
+            key = (details["baseline_key"], str(dtype))
+            assert key not in observed
+            observed.add(key)
+            assert latency == shapes[key[0]][key[1]]["latency_ms"]
+            assert factor == pytest.approx(expected_factor)
+            assert details["baseline_geometry"] == "MATCHED"
+            assert details["h100_latency_field"] == "latency_ms"
+            assert details["comparison_timing_compatible"] is (
+                vendor not in ("ascend", "hygon", "thead")
+            )
         assert observed == expected
-        assert len(observed) == 18
 
     @pytest.mark.parametrize(
         "vendor", ["nvidia", "mthreads", "thead", "metax", "hygon", "ascend"]
@@ -2262,7 +2339,6 @@ class TestEquivalentPerformanceContract:
             ("thead", "torch.cuda.Event"),
             ("mthreads", "torch.musa.Event"),
             ("metax", "torch.cuda.Event"),
-            ("hygon", "torch.cuda.Event"),
         ],
     )
     def test_event_metadata_accepts_simulated_device(
@@ -2273,6 +2349,15 @@ class TestEquivalentPerformanceContract:
         benchmark.current_binding = dict(shape=workload.CASES[0])
         details = benchmark.record_shapes(out=SimpleNamespace(dtype=torch.float16))
         assert details["timing_api"] == api
+        assert details["timing"]["aggregation"] == (
+            "median" if vendor == "thead" else "mean"
+        )
+        assert details["timing_protocol"] == details["timing"]["protocol"]
+        assert details["timing_protocol"] == (
+            bench.PPU_EVENT_PROTOCOL
+            if vendor == "thead"
+            else workload.NO_GRAPH_PROTOCOL
+        )
         assert details["timed_calls"] == 50
         assert details["warmup_calls"] == 10
         assert details["graph"] is False
@@ -2281,9 +2366,11 @@ class TestEquivalentPerformanceContract:
         "vendor,gpu,factor",
         [("thead", "PPU-ZW810E", 0.66226), ("ascend", "Ascend910B4-1", 0.389412)],
     )
-    def test_report_only_event_mean_and_summary(
+    def test_report_only_timing_and_summary(
         self, ppu_config, monkeypatch, vendor, gpu, factor
     ):
+        from contextlib import nullcontext
+
         monkeypatch.setattr(bench, "vendor_name", vendor)
         if vendor == "ascend":
             npu = SimpleNamespace(Event=object(), get_device_name=lambda: gpu)
@@ -2305,28 +2392,49 @@ class TestEquivalentPerformanceContract:
         benchmark.current_details = benchmark.record_shapes(
             out=SimpleNamespace(dtype=torch.float16)
         )
+        if vendor == "ascend":
+            assert benchmark.current_details["timing_api"] == bench.ASCEND_PROFILER_API
+            assert benchmark.current_details["warmup_calls"] == 5
+            assert benchmark.current_details["timed_calls"] == 30
         data = self._meta_inputs(benchmark.current_details)
         record = ppu_config.base_data["moe_unpermute"]["shapes"][
             workload.key_shape(binding)
         ][str(torch.float16)]
         record.update(latency_ms=1.0, ncu_kernel_latency_ms=99.0)
-        samples = [1.0] * 49 + [100.0]
         monkeypatch.setattr(bench, "_equivalent_environment", lambda vendor: {})
-        monkeypatch.setattr(bench, "event_latency", lambda *args: (2.98, samples))
+        if vendor == "ascend":
+            monkeypatch.setattr(bench, "profiler_latency", lambda *args: 3.0)
+        else:
+            # Sorted samples 25 and 26 are 2 and 4. The outlier must be retained.
+            samples = [100.0] + [2.0] * 25 + [4.0] * 24
+            monkeypatch.setattr(bench.device_fn, "device", nullcontext, raising=False)
+            monkeypatch.setattr(bench, "event_samples", lambda *args: samples.copy())
 
         def simulate(benchmark):
-            assert benchmark.get_latency(benchmark.gems_op, **data) == 2.98
+            assert benchmark.get_latency(benchmark.gems_op, **data) == 3.0
 
         monkeypatch.setattr(bench.Benchmark, "run", simulate)
         benchmark.run()
         details = benchmark.current_details
-        assert details["sample_count"] == 50
-        assert details["raw_speedup"] == pytest.approx(1 / 2.98)
-        assert details["normalized_speedup"] == pytest.approx(1 / 2.98 / factor)
+        assert details["sample_count"] == (30 if vendor == "ascend" else 50)
+        assert details["gems_latency_ms"] == 3.0
+        assert details["raw_speedup"] == pytest.approx(1 / 3.0)
+        assert details["normalized_speedup"] == pytest.approx(1 / 3.0 / factor)
         if vendor == "ascend":
-            assert details["timing_api"] == "torch.npu.Event"
+            assert details["warmup_calls"] == 5
+            assert details["timed_calls"] == 30
+            assert not any("timing" in name for name in details)
+            assert "comparison_sampling" not in details
+            assert "environment" not in details
+            assert "gems_samples_ms" not in details
             assert details["performance_threshold"] == 0.95
             assert details["target_chip"] == "Ascend910B4"
+        else:
+            assert details["gems_samples_ms"] == samples
+            assert details["sample_max_ms"] == 100.0
+            assert details["baseline_timing_protocol"] == workload.NO_GRAPH_PROTOCOL
+            assert details["comparison_timing_compatible"] is False
+            assert "median" in details["comparison_sampling"]
         assert details["performance_status"] == "BELOW_TARGET"
         summary = ppu_config.performance_summaries["moe_unpermute"]
         assert summary["threshold"] == 0.95
@@ -2344,7 +2452,11 @@ class TestEquivalentPerformanceContract:
         )
         return ppu_config
 
-    def test_event_mean_normalization_and_summary(self, cuda_event_config, monkeypatch):
+    def test_backend_timer_normalization_and_summary(
+        self, cuda_event_config, monkeypatch
+    ):
+        from contextlib import nullcontext
+
         from benchmark import conftest as bench_config
 
         label, factor = {"hygon": ("Hygon", 0.473529), "metax": ("MetaX", 0.472539)}[
@@ -2358,7 +2470,6 @@ class TestEquivalentPerformanceContract:
         monkeypatch.setattr(workload, "native", forbidden)
         monkeypatch.setattr(torch.profiler, "profile", forbidden)
         monkeypatch.setattr(torch.cuda, "CUDAGraph", forbidden)
-        monkeypatch.setattr(bench, "_equivalent_environment", lambda vendor: {})
         benchmark = bench.MoEUnpermuteBenchmark()
         assert benchmark.torch_op is None
         binding = dict(shape=(5000, 7168, 8, 1))
@@ -2371,8 +2482,23 @@ class TestEquivalentPerformanceContract:
             workload.key_shape(binding)
         ][str(torch.float16)]
         record.update(latency_ms=1.0, ncu_kernel_latency_ms=99.0)
-        samples = [1.0] * 49 + [100.0]
-        monkeypatch.setattr(bench, "event_latency", lambda *args: (2.98, samples))
+        if bench.vendor_name == "hygon":
+            monkeypatch.setattr(bench.device_fn, "device", nullcontext, raising=False)
+            monkeypatch.setattr(
+                bench.device_fn, "synchronize", lambda: None, raising=False
+            )
+            monkeypatch.setattr(bench, "event_latency", forbidden)
+
+            def fake_do_bench(fn, *, warmup, rep, return_mode):
+                assert (warmup, rep, return_mode) == (7, 23, "median")
+                assert fn() is data["out"]
+                return 2.98
+
+            benchmark.gems_op = lambda **kwargs: kwargs["out"]
+            monkeypatch.setattr(bench.triton.testing, "do_bench", fake_do_bench)
+        else:
+            samples = [1.0] * 49 + [100.0]
+            monkeypatch.setattr(bench, "event_latency", lambda *args: (2.98, samples))
 
         def simulate(benchmark):
             assert benchmark.get_latency(benchmark.gems_op, **data) == 2.98
@@ -2382,9 +2508,18 @@ class TestEquivalentPerformanceContract:
         benchmark.run()
         assert cuda_event_config.base_data == baseline_before
         details = benchmark.current_details
-        assert details["timing_api"] == "torch.cuda.Event"
+        if bench.vendor_name == "hygon":
+            assert details["timing_api"] == "triton.testing.do_bench"
+            assert details["timing"]["aggregation"] == "median"
+            assert details["timing"]["warmup_ms"] == 7
+            assert details["timing"]["rep_ms"] == 23
+            assert details["sample_count"] is None
+            assert details["baseline_timing_protocol"] == workload.NO_GRAPH_PROTOCOL
+        else:
+            assert details["timing_api"] == "torch.cuda.Event"
+            assert details["sample_count"] == 50
+        assert details["environment"]["benchmark_api"] == details["timing_api"]
         assert details["timing_device"] == f"{label} Event (torch.cuda.Event)"
-        assert details["sample_count"] == 50
         assert details["h100_latency_ms"] == 1.0
         assert details["h100_ncu_kernel_latency_ms"] == 99.0
         assert details["raw_speedup"] == pytest.approx(1 / 2.98)
