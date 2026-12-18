@@ -1890,8 +1890,9 @@ def torch_fused_moe_weight_only_reference(
 @pytest.mark.fused_experts_impl
 @pytest.mark.parametrize("config", FUSED_MOE_QUANT_CONFIGS)
 @pytest.mark.skipif(
-    not _SUPPORTS_INT8,
-    reason="no native INT8 support on this vendor (see _OFFICIAL_PRECISION)",
+    not _SUPPORTS_INT8 or vendor_name == "ascend",
+    reason="no native INT8 support on this vendor (see _OFFICIAL_PRECISION); "
+    "W8A16 is not covered on Ascend (INT8 W8A8 is the Ascend scope)",
 )
 def test_fused_moe_int8_w8a16(config):
     """Test FlagGems fused_moe with INT8 W8A16 (weight-only) quantization."""
