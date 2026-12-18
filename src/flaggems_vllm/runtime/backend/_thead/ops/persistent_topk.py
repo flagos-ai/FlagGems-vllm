@@ -20,12 +20,18 @@ import triton.language as tl
 
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
+USED_TLE_PRIMITIVES = ("cumsum", "gpu.alloc", "gpu.local_ptr")
+
 if has_triton_tle(3, 6, 0):
     try:
-        import triton.experimental.tle.language as tle
+        import triton.experimental.tle as tle_api
 
-        HAS_TLE = True
-    except ImportError:
+        HAS_TLE = bool(tle_api.is_tle_supported(USED_TLE_PRIMITIVES))
+        if HAS_TLE:
+            import triton.experimental.tle.language as tle
+        else:
+            tle = None
+    except (ImportError, AttributeError):
         tle = None
         HAS_TLE = False
 else:

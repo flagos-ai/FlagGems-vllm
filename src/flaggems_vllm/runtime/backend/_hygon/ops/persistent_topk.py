@@ -20,12 +20,18 @@ import triton.language as tl
 
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
+USED_TLE_PRIMITIVES = ("cumsum", "gpu.alloc", "gpu.local_ptr")
+
 if has_triton_tle(3, 6, 0):
     try:
-        import triton.experimental.tle.language as tle
+        import triton.experimental.tle as tle_api
 
-        HAS_TLE = True
-    except ImportError:
+        HAS_TLE = bool(tle_api.is_tle_supported(USED_TLE_PRIMITIVES))
+        if HAS_TLE:
+            import triton.experimental.tle.language as tle
+        else:
+            tle = None
+    except (ImportError, AttributeError):
         tle = None
         HAS_TLE = False
 else:
@@ -3244,6 +3250,12 @@ def _histogram_4096_topk_wrapper(
 ):
     row_id = tl.program_id(0).to(tl.int64)
     length = tl.load(seq_lens + row_id)
+    if length <= TOPK:
+        row_output = output + row_id * TOPK
+        ids = tl.arange(0, TOPK)
+        tl.store(row_output + ids, tl.where(ids < length, ids, -1))
+        return
+
     if length > VEC_SIZE * VECS_PER_THREAD * BLOCK_SIZE:
         # TODO: replace with non-short-path of filtered_topk_row in
         # https://github.com/vllm-project/vllm/blob/v0.34.0/csrc/persistent_topk.cuh#L804
@@ -3272,6 +3284,7 @@ def _histogram_4096_topk_wrapper(
     # `llvm.amdgcn.raw.ptr.buffer.atomic.add.i32`
     HIST_BITS: tl.constexpr = 12
     HIST_BINS: tl.constexpr = 1 << HIST_BITS  # 4096
+    BINS_PER_THREAD: tl.constexpr = HIST_BINS // BLOCK_SIZE  # 4
     LOAD_SIZE: tl.constexpr = BLOCK_SIZE * VEC_SIZE  # 4096
     ELEMS_PER_THREAD: tl.constexpr = VECS_PER_THREAD * VEC_SIZE  # 32
     WARP_SIZE: tl.constexpr = 32
@@ -3360,10 +3373,10 @@ def _histogram_4096_topk_wrapper(
         )
     tl.debug_barrier()
 
-    orig0 = tl.load(s_histogram_ptr + tl.arange(0, BLOCK_SIZE) * VEC_SIZE)
-    orig1 = tl.load(s_histogram_ptr + tl.arange(0, BLOCK_SIZE) * VEC_SIZE + 1)
-    orig2 = tl.load(s_histogram_ptr + tl.arange(0, BLOCK_SIZE) * VEC_SIZE + 2)
-    orig3 = tl.load(s_histogram_ptr + tl.arange(0, BLOCK_SIZE) * VEC_SIZE + 3)
+    orig0 = tl.load(s_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD)
+    orig1 = tl.load(s_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 1)
+    orig2 = tl.load(s_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 2)
+    orig3 = tl.load(s_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 3)
     local_sum = orig0 + orig1 + orig2 + orig3
     warp_sum = tl.sum(local_sum.reshape(NUM_WARPS, WARP_SIZE), axis=-1)
     warp_inc = tl.cumsum(
@@ -3378,25 +3391,25 @@ def _histogram_4096_topk_wrapper(
     prefix += orig0
     above = length - prefix
     mask = (above < TOPK) & (above + orig0 >= TOPK)
-    tl.store(s_bin_ptr + zeros, tl.arange(0, BLOCK_SIZE) * VEC_SIZE, mask)
+    tl.store(s_bin_ptr + zeros, tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD, mask)
     tl.store(s_above_count_ptr + zeros, above, mask)
     tl.store(s_equal_count_ptr + zeros, orig0, mask)
     prefix += orig1
     above = length - prefix
     mask = (above < TOPK) & (above + orig1 >= TOPK)
-    tl.store(s_bin_ptr + zeros, tl.arange(0, BLOCK_SIZE) * VEC_SIZE + 1, mask)
+    tl.store(s_bin_ptr + zeros, tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 1, mask)
     tl.store(s_above_count_ptr + zeros, above, mask)
     tl.store(s_equal_count_ptr + zeros, orig1, mask)
     prefix += orig2
     above = length - prefix
     mask = (above < TOPK) & (above + orig2 >= TOPK)
-    tl.store(s_bin_ptr + zeros, tl.arange(0, BLOCK_SIZE) * VEC_SIZE + 2, mask)
+    tl.store(s_bin_ptr + zeros, tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 2, mask)
     tl.store(s_above_count_ptr + zeros, above, mask)
     tl.store(s_equal_count_ptr + zeros, orig2, mask)
     prefix += orig3
     above = length - prefix
     mask = (above < TOPK) & (above + orig3 >= TOPK)
-    tl.store(s_bin_ptr + zeros, tl.arange(0, BLOCK_SIZE) * VEC_SIZE + 3, mask)
+    tl.store(s_bin_ptr + zeros, tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 3, mask)
     tl.store(s_above_count_ptr + zeros, above, mask)
     tl.store(s_equal_count_ptr + zeros, orig3, mask)
     tl.debug_barrier()
@@ -3477,7 +3490,7 @@ def _histogram_4096_topk_wrapper(
         tie_id = tl.load(
             s_tie_idx_ptr + tl.arange(0, WARP_SIZE),
             mask=tl.arange(0, WARP_SIZE) < num_ties,
-            other=BLOCK_SIZE * ELEMS_PER_THREAD,
+            other=0,
         )
         tie_score = tl.load(
             s_tie_score_ptr + tl.arange(0, WARP_SIZE),
@@ -3487,18 +3500,18 @@ def _histogram_4096_topk_wrapper(
         target_id = tl.load(
             s_tie_idx_ptr + tl.arange(0, WARP_SIZE),
             mask=tl.arange(0, WARP_SIZE) < num_ties,
-            other=0,
+            other=BLOCK_SIZE * ELEMS_PER_THREAD,
         )
         target_score = tl.load(
             s_tie_score_ptr + tl.arange(0, WARP_SIZE),
             mask=tl.arange(0, WARP_SIZE) < num_ties,
-            other=float("inf"),
+            other=float("-inf"),
         )
-        pred = (tie_score[None, :] > target_score[:, None]) | (
-            (tie_score[None, :] == target_score[:, None])
-            & (tie_id[None, :] < target_id[:, None])
+        pred = (tie_score[:, None] > target_score[None, :]) | (
+            (tie_score[:, None] == target_score[None, :])
+            & (tie_id[:, None] < target_id[None, :])
         )
-        gt_cnt = tl.sum(pred.to(tl.int32), axis=-1)
+        gt_cnt = tl.sum(pred.to(tl.int32), axis=0)
         tl.store(
             row_output + num_above + gt_cnt,
             target_id,
@@ -3508,7 +3521,7 @@ def _histogram_4096_topk_wrapper(
         tie_id0 = tl.load(
             s_tie_idx_ptr + tl.arange(0, WARP_SIZE),
             mask=tl.arange(0, WARP_SIZE) < num_ties,
-            other=BLOCK_SIZE * ELEMS_PER_THREAD,
+            other=0,
         )
         tie_score0 = tl.load(
             s_tie_score_ptr + tl.arange(0, WARP_SIZE),
@@ -3518,7 +3531,7 @@ def _histogram_4096_topk_wrapper(
         tie_id1 = tl.load(
             s_tie_idx_ptr + WARP_SIZE + tl.arange(0, WARP_SIZE),
             mask=(WARP_SIZE + tl.arange(0, WARP_SIZE)) < num_ties,
-            other=BLOCK_SIZE * ELEMS_PER_THREAD,
+            other=0,
         )
         tie_score1 = tl.load(
             s_tie_score_ptr + WARP_SIZE + tl.arange(0, WARP_SIZE),
@@ -3528,51 +3541,51 @@ def _histogram_4096_topk_wrapper(
         target_id0 = tl.load(
             s_tie_idx_ptr + tl.arange(0, WARP_SIZE),
             mask=tl.arange(0, WARP_SIZE) < num_ties,
-            other=0,
+            other=BLOCK_SIZE * ELEMS_PER_THREAD,
         )
         target_score0 = tl.load(
             s_tie_score_ptr + tl.arange(0, WARP_SIZE),
             mask=tl.arange(0, WARP_SIZE) < num_ties,
-            other=float("inf"),
+            other=float("-inf"),
+        )
+        target_id1 = tl.load(
+            s_tie_idx_ptr + WARP_SIZE + tl.arange(0, WARP_SIZE),
+            mask=(WARP_SIZE + tl.arange(0, WARP_SIZE)) < num_ties,
+            other=BLOCK_SIZE * ELEMS_PER_THREAD,
+        )
+        target_score1 = tl.load(
+            s_tie_score_ptr + tl.arange(0, WARP_SIZE),
+            mask=(tl.arange(0, WARP_SIZE) + WARP_SIZE) < num_ties,
+            other=float("-inf"),
         )
         pred00 = (tie_score0[:, None] > target_score0[None, :]) | (
             (tie_score0[:, None] == target_score0[None, :])
             & (tie_id0[:, None] < target_id0[None, :])
         )
-        r00 = tl.sum(pred00.to(tl.int32), axis=-1)
+        r00 = tl.sum(pred00.to(tl.int32), axis=0)
         pred10 = (tie_score1[:, None] > target_score0[None, :]) | (
             (tie_score1[:, None] == target_score0[None, :])
             & (tie_id1[:, None] < target_id0[None, :])
         )
-        r10 = tl.sum(pred10.to(tl.int32), axis=-1)
+        r10 = tl.sum(pred10.to(tl.int32), axis=0)
         tl.store(
             row_output + num_above + (r00 + r10),
             target_id0,
             mask=((r00 + r10) < topk_remain) & (tl.arange(0, WARP_SIZE) < num_ties),
         )
-        target_id1 = tl.load(
-            s_tie_idx_ptr + WARP_SIZE + tl.arange(0, WARP_SIZE),
-            mask=(WARP_SIZE + tl.arange(0, WARP_SIZE)) < num_ties,
-            other=0,
-        )
-        target_score1 = tl.load(
-            s_tie_score_ptr + tl.arange(0, WARP_SIZE),
-            mask=(tl.arange(0, WARP_SIZE) + WARP_SIZE) < num_ties,
-            other=float("inf"),
-        )
         pred01 = (tie_score0[:, None] > target_score1[None, :]) | (
             (tie_score0[:, None] == target_score1[None, :])
             & (tie_id0[:, None] < target_id1[None, :])
         )
-        r01 = tl.sum(pred01.to(tl.int32), axis=-1)
+        r01 = tl.sum(pred01.to(tl.int32), axis=0)
         pred11 = (tie_score1[:, None] > target_score1[None, :]) | (
             (tie_score1[:, None] == target_score1[None, :])
             & (tie_id1[:, None] < target_id1[None, :])
         )
-        r11 = tl.sum(pred11.to(tl.int32), axis=-1)
+        r11 = tl.sum(pred11.to(tl.int32), axis=0)
         tl.store(
             row_output + num_above + (r01 + r11),
-            target_id0,
+            target_id1,
             mask=((r01 + r11) < topk_remain) & (tl.arange(0, WARP_SIZE) < num_ties),
         )
     else:
@@ -3584,7 +3597,7 @@ def _histogram_4096_topk_wrapper(
         tl.store(s_cache_ptr + tl.arange(0, TIE_CAPACITY), tie_ids, mask=mask)
         tie_scores = tl.load(s_tie_score_ptr + tl.arange(0, TIE_CAPACITY), mask=mask)
         tl.store(
-            s_histogram_ptr + TIE_CAPACITY + tl.arange(0, TIE_CAPACITY),
+            s_cache_ptr + TIE_CAPACITY + tl.arange(0, TIE_CAPACITY),
             tie_scores.to(tl.uint32, bitcast=True),
             mask=mask,
         )

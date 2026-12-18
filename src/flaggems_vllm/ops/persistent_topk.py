@@ -28,6 +28,7 @@ SMEM_MASK_LOAD_ISSUE = tl.constexpr(False)
 CROSS_CTA_SYNC_ISSUE = tl.constexpr(False)
 BARRIER_SPIN_LIMIT = tl.constexpr(1 << 30)
 TUNE_FOR_METAX = tl.constexpr(False)
+USED_TLE_PRIMITIVES = ("cumsum", "gpu.alloc", "gpu.local_ptr")
 
 if runtime.device.vendor_name == "metax":
     SUPPORT_TLE_CUMSUM = tl.constexpr(False)
@@ -40,19 +41,25 @@ if runtime.device.vendor_name == "metax":
     # refer to https://github.com/flagos-ai/FlagTree/issues/1051
     CROSS_CTA_SYNC_ISSUE = tl.constexpr(True)
     TUNE_FOR_METAX = tl.constexpr(True)
+    USED_TLE_PRIMITIVES = ("gpu.alloc", "gpu.local_ptr")
 
 
 if has_triton_tle(3, 6, 0):
     try:
-        import triton.experimental.tle.language as tle
+        import triton.experimental.tle as tle_api
 
-        HAS_TLE = True
-    except ImportError:
+        HAS_TLE = bool(tle_api.is_tle_supported(USED_TLE_PRIMITIVES))
+        if HAS_TLE:
+            import triton.experimental.tle.language as tle
+        else:
+            tle = None
+    except (ImportError, AttributeError):
         tle = None
         HAS_TLE = False
 else:
     tle = None
     HAS_TLE = False
+
 
 THREADS_PER_BLOCK = 1024
 RADIX = 256
@@ -3423,7 +3430,11 @@ def _histogram_4096_topk_wrapper(
 ):
     row_id = tl.program_id(0).to(tl.int64)
     length = tl.load(seq_lens + row_id)
-    if length <= VEC_SIZE * VECS_PER_THREAD * BLOCK_SIZE:
+    if length <= TOPK:
+        row_output = output + row_id * TOPK
+        ids = tl.arange(0, TOPK)
+        tl.store(row_output + ids, tl.where(ids < length, ids, -1))
+    elif length <= VEC_SIZE * VECS_PER_THREAD * BLOCK_SIZE:
         # Short path
         row_input = tl.multiple_of(logits + row_id * stride, VEC_SIZE * 4)  # float-n
         row_output = output + row_id * TOPK
