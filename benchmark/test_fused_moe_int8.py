@@ -789,7 +789,8 @@ class FusedMoEINT8Benchmark(base.Benchmark):
         )
         topk_weights, topk_ids = torch.topk(torch.softmax(gating, dim=-1), topk, dim=-1)
         topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
-        topk_weights = topk_weights.to(dtype)
+        # Production routing weights stay float32 (mctlass stage2 requires
+        # float32); only expert ids use the INT8 int32 contract.
         topk_ids = topk_ids.to(torch.int32)
 
         yield (
