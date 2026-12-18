@@ -102,6 +102,7 @@ from flaggems_vllm.ops.moe_align_block_size import (
 )
 from flaggems_vllm.ops.moe_sum import moe_sum
 from flaggems_vllm.ops.silu_and_mul import silu_and_mul_out
+from flaggems_vllm.runtime.backend import BackendArchEvent
 from flaggems_vllm.utils import libentry, libtuner
 from flaggems_vllm.utils.triton_version_utils import pipeline_options
 
@@ -3008,9 +3009,40 @@ def _with_hoist_off(configs):
     ]
 
 
+_W8A16_HOPPER_SINGLE_STAGE = frozenset(
+    f"fused_marlin_moe_w8a16_{name}"
+    for name in (
+        "int8_gateup_silu",
+        "int8_unified",
+        "fp8_gateup_silu",
+        "fp8_down",
+        "fp8_unified",
+    )
+)
+
+
+def _w8a16_compatible_configs(configs, is_hopper, config_name):
+    """Exclude unsafe Hopper pipelines without changing other kernel tables."""
+    if not is_hopper or config_name not in _W8A16_HOPPER_SINGLE_STAGE:
+        return configs
+    compatible = [config for config in configs if config.num_stages == 1]
+    if not compatible:
+        raise NotImplementedError(
+            "Hopper W8A16 requires single-stage tuning candidates"
+        )
+    return compatible
+
+
 def _w8a16_tuned_kernel(kernel, config_name, key, hoist_dimension=False, **kwargs):
     """Share JIT bodies while keeping each precision's library tuning cache."""
-    configs = runtime.get_tuned_config(config_name)
+    is_hopper = (
+        runtime.device.vendor_name == "nvidia" and BackendArchEvent().arch == "hopper"
+    )
+    configs = _w8a16_compatible_configs(
+        runtime.get_tuned_config(config_name), is_hopper, config_name
+    )
+    # Filter before hoist expansion and LibTuner construction: configs_hash then
+    # prevents reuse of a persisted winner from the unsafe candidate set.
     if hoist_dimension:
         configs = _with_hoist_off(configs)
     return libentry()(libtuner(configs=configs, key=key, **kwargs)(kernel))
