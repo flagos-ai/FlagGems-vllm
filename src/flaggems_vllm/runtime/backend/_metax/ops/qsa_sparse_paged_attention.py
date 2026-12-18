@@ -1938,6 +1938,9 @@ def _resource(name, compiled, grid, kwargs):
     )
 
 
+_FP8_WORKSPACE_BYTES = 128 * 1024**2
+
+
 def _fp8_attention(
     q,
     k_cache,
@@ -2074,7 +2077,6 @@ def _fp8_attention(
     if rows == 0:
         return out
     topk = logical_indices.shape[1] - 1
-    precomputed = None
     if use_offsets:
         block_stride, token_stride = k_cache.stride(0), k_cache.stride(1)
         max_offset = (
@@ -2088,36 +2090,33 @@ def _fp8_attention(
             or max(block_stride, token_stride, max_offset) > 2147483647
         ):
             raise ValueError("K/V element offsets do not fit in signed int32")
-        precomputed = torch.empty((rows, topk), dtype=torch.int32, device=q.device)
-        grid = (rows, triton.cdiv(topk, pre_block))
-        launch = dict(
-            TOPK=topk,
-            PAGE=k_cache.shape[1],
-            TABLE_WIDTH=block_table.shape[1],
-            PRE_BLOCK=pre_block,
-            num_warps=4,
-            num_stages=1,
-        )
-        compiled = _prepare_offsets[grid](
-            logical_indices,
-            block_table,
-            token_to_req,
-            precomputed,
-            logical_indices.stride(0),
-            block_table.stride(0),
-            k_cache.stride(0),
-            k_cache.stride(1),
-            block_table.shape[0],
-            k_cache.shape[0],
-            **launch,
-        )
-        if RESOURCE_SINK is not None:
-            _resource("prepare_offsets", compiled, grid, launch)
-    scores = torch.empty((rows, heads, topk), dtype=torch.float32, device=q.device)
+    # Reuse one workspace across query chunks on the same stream, including
+    # during graph replay. Each query still sees its entire sparse selection.
+    bytes_per_row = heads * topk * (4 + 2)  # FP32 scores, FP16/BF16 probabilities
+    if use_offsets:
+        bytes_per_row += topk * 4  # int32 cache offsets
+    if pv_splits > 1:
+        bytes_per_row += pv_splits * heads * dim * 4  # FP32 PV partials
+    chunk_rows = min(rows, max(1, _FP8_WORKSPACE_BYTES // bytes_per_row))
+    scores = torch.empty(
+        (chunk_rows, heads, topk), dtype=torch.float32, device=q.device
+    )
     probabilities = torch.empty(
-        (rows, heads, topk),
+        (chunk_rows, heads, topk),
         dtype=torch.float16 if fp8 else torch.bfloat16,
         device=q.device,
+    )
+    precomputed = (
+        torch.empty((chunk_rows, topk), dtype=torch.int32, device=q.device)
+        if use_offsets
+        else None
+    )
+    partial = (
+        torch.empty(
+            (pv_splits, chunk_rows, heads, dim), dtype=torch.float32, device=q.device
+        )
+        if pv_splits > 1
+        else None
     )
     meta = dict(
         TOPK=topk,
@@ -2126,192 +2125,231 @@ def _fp8_attention(
         HEADS=heads,
         DIM=dim,
     )
-    grid = (rows, triton.cdiv(topk, qk_n))
-    if qk_mode == "dot":
-        qk_kernel = _qk
-        launch = dict(N=qk_n, K_DN=k_dn, num_warps=qk_warps, num_stages=1)
-    elif qk_mode == "reduce":
-        qk_kernel = _qk_reduce
-        launch = dict(N=qk_n, num_warps=qk_warps, num_stages=1)
-    else:
-        qk_kernel = _qk_chunked
-        launch = dict(N=qk_n, K_CHUNK=qk_chunk, num_warps=qk_warps, num_stages=1)
-    if use_offsets and offset_mode != "pv":
-        qk_kernel = _qk_offsets
-    qk_args = (q, k_cache, logical_indices, block_table, token_to_req)
-    if use_offsets and offset_mode != "pv":
-        qk_args += (precomputed,)
-    compiled = qk_kernel[grid](
-        *qk_args,
-        scores,
-        q.stride(0),
-        q.stride(1),
-        k_cache.stride(0),
-        k_cache.stride(1),
-        logical_indices.stride(0),
-        block_table.stride(0),
-        block_table.shape[0],
-        k_cache.shape[0],
-        score_scale,
-        **meta,
-        **launch,
+    total_rows = rows
+    full_q, full_indices, full_mapping, result = q, logical_indices, token_to_req, out
+    full_gate = (
+        output_gate.view(total_rows, heads, dim)
+        if chunk_rows != total_rows
+        else output_gate
     )
-    if RESOURCE_SINK is not None:
-        _resource("qk_" + qk_mode, compiled, grid, launch)
-    grid = (rows * heads,)
-    launch = dict(WIDTH=triton.next_power_of_2(topk), num_warps=4, num_stages=1)
-    compiled = _softmax[grid](scores, probabilities, TOPK=topk, **launch)
-    if RESOURCE_SINK is not None:
-        _resource("softmax", compiled, grid, launch)
-    if use_offsets and offset_mode != "qk" and pv_splits == 1:
-        grid = (rows, triton.cdiv(dim, out_dim))
-        launch = dict(
-            N=pv_n, OUT_DIM=out_dim, IS_FP8=fp8, num_warps=pv_warps, num_stages=1
-        )
-        compiled = _pv_offsets[grid](
-            v_cache,
-            logical_indices,
-            block_table,
-            token_to_req,
-            precomputed,
-            probabilities,
-            out,
-            output_gate,
-            v_cache.stride(0),
-            v_cache.stride(1),
+    for start in range(0, total_rows, chunk_rows):
+        if chunk_rows != total_rows:
+            stop = min(start + chunk_rows, total_rows)
+            rows = stop - start
+            q = full_q[start:stop]
+            logical_indices = full_indices[start:stop]
+            token_to_req = full_mapping[start:stop]
+            out = result[start:stop]
+            output_gate = full_gate[start:stop]
+        if use_offsets:
+            grid = (rows, triton.cdiv(topk, pre_block))
+            launch = dict(
+                TOPK=topk,
+                PAGE=k_cache.shape[1],
+                TABLE_WIDTH=block_table.shape[1],
+                PRE_BLOCK=pre_block,
+                num_warps=4,
+                num_stages=1,
+            )
+            compiled = _prepare_offsets[grid](
+                logical_indices,
+                block_table,
+                token_to_req,
+                precomputed,
+                logical_indices.stride(0),
+                block_table.stride(0),
+                k_cache.stride(0),
+                k_cache.stride(1),
+                block_table.shape[0],
+                k_cache.shape[0],
+                **launch,
+            )
+            if RESOURCE_SINK is not None:
+                _resource("prepare_offsets", compiled, grid, launch)
+        grid = (rows, triton.cdiv(topk, qk_n))
+        if qk_mode == "dot":
+            qk_kernel = _qk
+            launch = dict(N=qk_n, K_DN=k_dn, num_warps=qk_warps, num_stages=1)
+        elif qk_mode == "reduce":
+            qk_kernel = _qk_reduce
+            launch = dict(N=qk_n, num_warps=qk_warps, num_stages=1)
+        else:
+            qk_kernel = _qk_chunked
+            launch = dict(N=qk_n, K_CHUNK=qk_chunk, num_warps=qk_warps, num_stages=1)
+        if use_offsets and offset_mode != "pv":
+            qk_kernel = _qk_offsets
+        qk_args = (q, k_cache, logical_indices, block_table, token_to_req)
+        if use_offsets and offset_mode != "pv":
+            qk_args += (precomputed,)
+        compiled = qk_kernel[grid](
+            *qk_args,
+            scores,
+            q.stride(0),
+            q.stride(1),
+            k_cache.stride(0),
+            k_cache.stride(1),
             logical_indices.stride(0),
             block_table.stride(0),
-            out.stride(0),
-            out.stride(1),
             block_table.shape[0],
             k_cache.shape[0],
-            value_scale,
+            score_scale,
             **meta,
             **launch,
         )
         if RESOURCE_SINK is not None:
-            _resource("pv_offsets", compiled, grid, launch)
-    elif use_offsets and offset_mode != "qk":
-        partial = torch.empty(
-            (pv_splits, rows, heads, dim), dtype=torch.float32, device=q.device
-        )
-        grid = (rows, triton.cdiv(dim, out_dim), pv_splits)
-        launch = dict(
-            N=pv_n,
-            OUT_DIM=out_dim,
-            IS_FP8=fp8,
-            SPLITS=pv_splits,
-            num_warps=pv_warps,
-            num_stages=1,
-        )
-        compiled = _pv_split_offsets[grid](
-            v_cache,
-            logical_indices,
-            block_table,
-            token_to_req,
-            precomputed,
-            probabilities,
-            partial,
-            v_cache.stride(0),
-            v_cache.stride(1),
-            logical_indices.stride(0),
-            block_table.stride(0),
-            rows,
-            block_table.shape[0],
-            k_cache.shape[0],
-            **meta,
-            **launch,
-        )
+            _resource("qk_" + qk_mode, compiled, grid, launch)
+        grid = (rows * heads,)
+        launch = dict(WIDTH=triton.next_power_of_2(topk), num_warps=4, num_stages=1)
+        compiled = _softmax[grid](scores, probabilities, TOPK=topk, **launch)
         if RESOURCE_SINK is not None:
-            _resource("pv_split_offsets", compiled, grid, launch)
-        grid = (rows, heads)
-        launch = dict(HEADS=heads, DIM=dim, SPLITS=pv_splits, num_warps=4, num_stages=1)
-        compiled = _pv_merge[grid](
-            partial,
-            out,
-            output_gate,
-            rows,
-            out.stride(0),
-            out.stride(1),
-            value_scale,
-            **launch,
-        )
-        if RESOURCE_SINK is not None:
-            _resource("pv_merge", compiled, grid, launch)
-    elif pv_splits == 1:
-        grid = (rows, triton.cdiv(dim, out_dim))
-        launch = dict(
-            N=pv_n, OUT_DIM=out_dim, IS_FP8=fp8, num_warps=pv_warps, num_stages=1
-        )
-        compiled = _pv[grid](
-            v_cache,
-            logical_indices,
-            block_table,
-            token_to_req,
-            probabilities,
-            out,
-            output_gate,
-            v_cache.stride(0),
-            v_cache.stride(1),
-            logical_indices.stride(0),
-            block_table.stride(0),
-            out.stride(0),
-            out.stride(1),
-            block_table.shape[0],
-            k_cache.shape[0],
-            value_scale,
-            **meta,
-            **launch,
-        )
-        if RESOURCE_SINK is not None:
-            _resource("pv", compiled, grid, launch)
-    else:
-        partial = torch.empty(
-            (pv_splits, rows, heads, dim), dtype=torch.float32, device=q.device
-        )
-        grid = (rows, triton.cdiv(dim, out_dim), pv_splits)
-        launch = dict(
-            N=pv_n,
-            OUT_DIM=out_dim,
-            IS_FP8=fp8,
-            SPLITS=pv_splits,
-            num_warps=pv_warps,
-            num_stages=1,
-        )
-        compiled = _pv_split[grid](
-            v_cache,
-            logical_indices,
-            block_table,
-            token_to_req,
-            probabilities,
-            partial,
-            v_cache.stride(0),
-            v_cache.stride(1),
-            logical_indices.stride(0),
-            block_table.stride(0),
-            rows,
-            block_table.shape[0],
-            k_cache.shape[0],
-            **meta,
-            **launch,
-        )
-        if RESOURCE_SINK is not None:
-            _resource("pv_split", compiled, grid, launch)
-        grid = (rows, heads)
-        launch = dict(HEADS=heads, DIM=dim, SPLITS=pv_splits, num_warps=4, num_stages=1)
-        compiled = _pv_merge[grid](
-            partial,
-            out,
-            output_gate,
-            rows,
-            out.stride(0),
-            out.stride(1),
-            value_scale,
-            **launch,
-        )
-        if RESOURCE_SINK is not None:
-            _resource("pv_merge", compiled, grid, launch)
-    return out
+            _resource("softmax", compiled, grid, launch)
+        if use_offsets and offset_mode != "qk" and pv_splits == 1:
+            grid = (rows, triton.cdiv(dim, out_dim))
+            launch = dict(
+                N=pv_n, OUT_DIM=out_dim, IS_FP8=fp8, num_warps=pv_warps, num_stages=1
+            )
+            compiled = _pv_offsets[grid](
+                v_cache,
+                logical_indices,
+                block_table,
+                token_to_req,
+                precomputed,
+                probabilities,
+                out,
+                output_gate,
+                v_cache.stride(0),
+                v_cache.stride(1),
+                logical_indices.stride(0),
+                block_table.stride(0),
+                out.stride(0),
+                out.stride(1),
+                block_table.shape[0],
+                k_cache.shape[0],
+                value_scale,
+                **meta,
+                **launch,
+            )
+            if RESOURCE_SINK is not None:
+                _resource("pv_offsets", compiled, grid, launch)
+        elif use_offsets and offset_mode != "qk":
+            grid = (rows, triton.cdiv(dim, out_dim), pv_splits)
+            launch = dict(
+                N=pv_n,
+                OUT_DIM=out_dim,
+                IS_FP8=fp8,
+                SPLITS=pv_splits,
+                num_warps=pv_warps,
+                num_stages=1,
+            )
+            compiled = _pv_split_offsets[grid](
+                v_cache,
+                logical_indices,
+                block_table,
+                token_to_req,
+                precomputed,
+                probabilities,
+                partial,
+                v_cache.stride(0),
+                v_cache.stride(1),
+                logical_indices.stride(0),
+                block_table.stride(0),
+                rows,
+                block_table.shape[0],
+                k_cache.shape[0],
+                **meta,
+                **launch,
+            )
+            if RESOURCE_SINK is not None:
+                _resource("pv_split_offsets", compiled, grid, launch)
+            grid = (rows, heads)
+            launch = dict(
+                HEADS=heads, DIM=dim, SPLITS=pv_splits, num_warps=4, num_stages=1
+            )
+            compiled = _pv_merge[grid](
+                partial,
+                out,
+                output_gate,
+                rows,
+                out.stride(0),
+                out.stride(1),
+                value_scale,
+                **launch,
+            )
+            if RESOURCE_SINK is not None:
+                _resource("pv_merge", compiled, grid, launch)
+        elif pv_splits == 1:
+            grid = (rows, triton.cdiv(dim, out_dim))
+            launch = dict(
+                N=pv_n, OUT_DIM=out_dim, IS_FP8=fp8, num_warps=pv_warps, num_stages=1
+            )
+            compiled = _pv[grid](
+                v_cache,
+                logical_indices,
+                block_table,
+                token_to_req,
+                probabilities,
+                out,
+                output_gate,
+                v_cache.stride(0),
+                v_cache.stride(1),
+                logical_indices.stride(0),
+                block_table.stride(0),
+                out.stride(0),
+                out.stride(1),
+                block_table.shape[0],
+                k_cache.shape[0],
+                value_scale,
+                **meta,
+                **launch,
+            )
+            if RESOURCE_SINK is not None:
+                _resource("pv", compiled, grid, launch)
+        else:
+            grid = (rows, triton.cdiv(dim, out_dim), pv_splits)
+            launch = dict(
+                N=pv_n,
+                OUT_DIM=out_dim,
+                IS_FP8=fp8,
+                SPLITS=pv_splits,
+                num_warps=pv_warps,
+                num_stages=1,
+            )
+            compiled = _pv_split[grid](
+                v_cache,
+                logical_indices,
+                block_table,
+                token_to_req,
+                probabilities,
+                partial,
+                v_cache.stride(0),
+                v_cache.stride(1),
+                logical_indices.stride(0),
+                block_table.stride(0),
+                rows,
+                block_table.shape[0],
+                k_cache.shape[0],
+                **meta,
+                **launch,
+            )
+            if RESOURCE_SINK is not None:
+                _resource("pv_split", compiled, grid, launch)
+            grid = (rows, heads)
+            launch = dict(
+                HEADS=heads, DIM=dim, SPLITS=pv_splits, num_warps=4, num_stages=1
+            )
+            compiled = _pv_merge[grid](
+                partial,
+                out,
+                output_gate,
+                rows,
+                out.stride(0),
+                out.stride(1),
+                value_scale,
+                **launch,
+            )
+            if RESOURCE_SINK is not None:
+                _resource("pv_merge", compiled, grid, launch)
+    return result
 
 
 # SPDX-License-Identifier: Apache-2.0

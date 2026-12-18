@@ -199,6 +199,30 @@ def test_qsa_mthreads_prefill_chunks(monkeypatch):
 
 
 @pytest.mark.qsa_sparse_paged_attention
+@pytest.mark.skipif(VENDOR != "metax", reason="Requires the MetaX backend")
+@pytest.mark.parametrize("rows", [33, 257])
+@torch.inference_mode()
+def test_qsa_metax_fp8_workspace_chunks(rows, monkeypatch):
+    op = flaggems_vllm.qsa_sparse_paged_attention
+    args, kwargs = build_inputs(
+        (rows, 8, 3, 0), torch.float8_e4m3fn, flaggems_vllm.device, prefill=True
+    )
+    q, _, _, indices, _, _ = args
+    indices[1::3, -1] = 11
+    indices[2::3, -1] = 0
+    kwargs["output_gate"] = kwargs["output_gate"].view(-1)
+    expected = op(*args, **kwargs)
+    # Force sub-batches for both the split and single-pass PV schedules.
+    bytes_per_row = q.shape[1] * (indices.shape[1] - 1) * 6
+    monkeypatch.setattr(
+        import_module(op.__module__), "_FP8_WORKSPACE_BYTES", 19 * bytes_per_row
+    )
+    out = q.new_empty((*q.shape[:2], q.shape[2] + 8))[..., : q.shape[2]]
+    assert op(*args, out=out, **kwargs) is out
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
+@pytest.mark.qsa_sparse_paged_attention
 @pytest.mark.skipif(VENDOR != "thead", reason="Requires the T-Head backend")
 @torch.inference_mode()
 def test_qsa_thead_fp8_byte_decode():
