@@ -103,6 +103,7 @@ from flaggems_vllm.ops.FLA import (
 from flaggems_vllm.ops.dsv41_o_proj import dsv41_o_proj
 from flaggems_vllm.ops.gate_sigmoid_mul import gate_sigmoid_mul
 from flaggems_vllm.ops.gdn_w8a16 import gdn_w8a16
+from flaggems_vllm.ops.mega_gdr import mega_gdr
 from flaggems_vllm.ops.gumbel_sample import gumbel_sample
 from flaggems_vllm.ops.attention import (
     flash_attention_forward,
@@ -537,6 +538,7 @@ __all__ = [
     "mamba_mixer2_forward",
     "marlin_gemm",
     "matmul_persistent",
+    "mega_gdr",
     "mhc_bwd",
     "mhc_fused_post_pre_with_norm",
     "mhc_post",

@@ -2382,6 +2382,23 @@ ops:
     - NeuralNetwork
   stages:
     - alpha: '5.4'
+- id: mega_gdr
+  description: |
+    Fused Ascend 910B FlagTree TLE implementation of the multi-rank GDN
+    state scan for vllm-ascend prefill context parallelism (PCP): chunk
+    state pass, cross-rank transition-matrix exchange and the final-state
+    correction in one kernel.
+  for:
+    - mega_gdr
+  labels:
+    - fused
+    - TLE
+    - GDN
+    - vLLM
+  kind:
+    - Attention
+  stages:
+    - alpha: '5.5'
 - id: megagate
   description: |
     Hopper TLE fusion of the BF16 router projection and model-specific

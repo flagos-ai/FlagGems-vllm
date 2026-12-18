@@ -130,6 +130,23 @@ def pytest_addoption(parser):
     except ValueError:
         pass
 
+    try:
+        parser.addoption(
+            "--nproc",
+            action="store",
+            type=int,
+            default=None,
+            required=False,
+            help=(
+                "Number of NPUs for multi-rank tests that spawn their own "
+                "torchrun workers (e.g. mega_gdr). Default: all devices, capped at 8."
+            ),
+        )
+    except ValueError:
+        # Mixed test+benchmark pytest runs may already register --nproc in
+        # benchmark/conftest.py. Reuse the existing option in that case.
+        pass
+
 
 def pytest_configure(config):
     global RECORD_LOG
