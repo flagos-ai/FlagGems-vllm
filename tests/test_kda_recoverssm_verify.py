@@ -222,6 +222,45 @@ def test_gems_matches_native(case, dtype, state_dtype):
 
 
 @pytest.mark.kda_recoverssm_verify
+@pytest.mark.parametrize(
+    "case", PRODUCTION_CASES, ids=[c.name for c in PRODUCTION_CASES]
+)
+def test_benchmark_preallocated_out_reference(case):
+    """Match the old benchmark accuracy path on production workloads."""
+    dtype = torch.bfloat16
+    inputs = build(case, dtype, gems.device, for_native=True)
+    expected, ref_corr, written = reference(case, inputs)
+
+    native_kwargs = bench_module._native_inputs(inputs)
+    native_kwargs["out"] = torch.empty_like(native_kwargs["v"])
+    native_out = _native_op_or_skip()(**native_kwargs)
+    torch_device_fn.synchronize()
+    torch.testing.assert_close(
+        native_out.to(expected.device).to(expected.dtype),
+        expected,
+        rtol=OUT_TOL[dtype],
+        atol=OUT_TOL[dtype],
+    )
+    assert_records_match(
+        case, native_kwargs, records_by_request(native_kwargs), ref_corr, written
+    )
+
+    gems_kwargs = dict(inputs)
+    gems_kwargs["out"] = torch.empty_like(gems_kwargs["v"])
+    gems_out = gems.kda_recoverssm_verify(**gems_kwargs)
+    torch_device_fn.synchronize()
+    torch.testing.assert_close(
+        gems_out.to(expected.device).to(expected.dtype),
+        expected,
+        rtol=OUT_TOL[dtype],
+        atol=OUT_TOL[dtype],
+    )
+    assert_records_match(
+        case, gems_kwargs, records_by_request(gems_kwargs), ref_corr, written
+    )
+
+
+@pytest.mark.kda_recoverssm_verify
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_out_argument_and_duck_typed_records(dtype):
     case = Case("k3_tp8_mtp1_bs32", [2] * 32, window=2, heads=12)
