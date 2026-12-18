@@ -189,6 +189,60 @@ def launch_metax_attention(
             maybe_repack,
         )
 
+        bf16 = params.q_ptr.dtype == torch.bfloat16
+        min_page32_q = 1024 if bf16 else 2048
+        max_page16_k = 8192 if bf16 else 2048
+        dense_page32 = (
+            params.block_size == 32
+            and (num_heads, num_heads_k) == (16, 2)
+            and min_page32_q <= max_seqlen_q <= max_seqlen_k <= 8192
+        )
+        short_page16 = (
+            params.block_size == 16
+            and (num_heads, num_heads_k) == (4, 1)
+            and 1024 <= max_seqlen_q <= max_seqlen_k <= max_page16_k
+        )
+        short_single = (
+            batch_size == 1
+            and total_q == max_seqlen_q
+            and 1024 <= max_seqlen_q <= max_seqlen_k <= 2048
+            and (
+                (params.block_size, num_heads, num_heads_k) in ((32, 16, 2), (16, 4, 1))
+            )
+        )
+        if (
+            plan.allow_split_kv
+            and params.is_seqused_k
+            and math.isfinite(params.scale_softmax)
+            and params.scale_softmax > 0
+            and (
+                short_single
+                or (
+                    batch_size > 1
+                    and (
+                        total_q >= 8192
+                        or (
+                            bf16
+                            and dense_page32
+                            and max_seqlen_k <= 2048
+                            and total_q >= 4096
+                        )
+                    )
+                    and (dense_page32 or short_page16)
+                )
+            )
+        ):
+            from flaggems_vllm.runtime.backend._metax.ops.flash_attention.single_prefill import (
+                launch_staged_worklist,
+            )
+
+            staged = launch_staged_worklist(
+                params,
+                block_m=32 if short_single and short_page16 else 64,
+                pack_group=4 if short_single else None,
+            )
+            if staged is not None:
+                return staged
         if max_seqlen_k < 32768 or batch_size == 1:
             params = maybe_repack(
                 params,
@@ -287,7 +341,7 @@ def launch_attention(
         and not params.is_cu_seqlens_q
         and params.seqlen_q == 8
         and params.total_q == params.b * 8
-        and params.b >= 48
+        and (params.b >= 48 or (params.b >= 32 and params.seqlen_k >= 32768))
         and params.q_ptr.dtype == torch.bfloat16
         and not (
             params.is_causal
@@ -322,6 +376,35 @@ def launch_attention(
         seqlenq_ngroups_swapped=params.seqlenq_ngroups_swapped,
         num_splits=num_splits,
     )
+    if (
+        num_splits == 0
+        and not _skip_single_prefill
+        and plan.family is MetaXKernelFamily.SPLIT_KV
+        and params.q_ptr.dtype == torch.bfloat16
+        and (params.block_size, params.h, params.hk) in ((32, 16, 2), (16, 4, 1))
+        and 4 < params.seqlen_q <= 132
+        and params.seqlen_k >= D256_TN_SPLITKV_MIN_K
+        and 2 <= params.b <= 8
+        and params.seqlen_q < params.total_q <= params.seqlen_q + params.b - 1
+        and params.is_cu_seqlens_q
+        and params.is_seqused_k
+        and params.is_causal
+        and not (
+            params.is_local or params.is_dropout or params.is_alibi or params.is_softcap
+        )
+    ):
+        from flaggems_vllm.runtime.backend._metax.ops.flash_attention.splitkv import (
+            launch_d256_tn_compact_splitkv,
+        )
+
+        return launch_d256_tn_compact_splitkv(
+            params,
+            max_seqlen_q=params.seqlen_q,
+            batch_size=params.b,
+            num_heads=params.h,
+            total_q=params.total_q,
+            num_splits=8,
+        )
     if packed_short_decode and plan.family is not MetaXKernelFamily.SPLIT_KV:
         return launch_page32_gqa8_decode(params)
     return launch_metax_attention(

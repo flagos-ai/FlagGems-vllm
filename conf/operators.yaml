@@ -2372,12 +2372,29 @@ ops:
   stages:
   - alpha: '5.5'
 - id: matmul_persistent
-  description: vLLM batch-invariant matmul for NVIDIA, Ascend, Hygon and Moore Threads accelerators.
+  description: vLLM batch-invariant matmul for NVIDIA, Ascend, Hygon, Moore Threads and T-Head PPU accelerators.
   for:
     - vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant
   labels:
     - vLLM
     - KernelGen
+  kind:
+    - NeuralNetwork
+  stages:
+    - alpha: '5.4'
+- id: megagate
+  description: |
+    Hopper TLE fusion of the BF16 router projection and model-specific
+    DeepSeek/Qwen top-k routing in one eager kernel launch.
+  for:
+    - None
+  labels:
+    - fused
+    - TLE
+    - vLLM
+    - MoE
+    - DeepSeek
+    - Qwen
   kind:
     - NeuralNetwork
   stages:
@@ -2397,6 +2414,20 @@ ops:
     - NeuralNetwork
   stages:
     - alpha: '5.4'
+- id: megamoe_fp8_hygon
+  description: >-
+    BW1101 FP8 W8A8 expert-parallel MegaMoE with persistent CTA dispatch,
+    fused expert projections and SwiGLU, HIP IPC, and ordered top-k combine.
+  for:
+  - megamoe_fp8
+  labels:
+  - fused
+  - vLLM
+  - MoE
+  kind:
+  - MoE
+  stages:
+  - alpha: '5.5'
 - id: megamoe_int8
   description: 'Fused multi-rank expert-parallel W8A8 MegaMoE for Hygon accelerators,
 
@@ -2901,6 +2932,18 @@ ops:
   stages:
   - alpha: '4.2'
   - beta: '5.3'
+- id: per_token_quant_int8
+  description: 'Quantize each input token to signed INT8 with a per-token FP32 scale,
+    matching vLLM symmetric quantization and halfway-away-from-zero rounding.'
+  for:
+  - per_token_quant_int8
+  labels:
+  - NoCPU
+  - vLLM
+  kind:
+  - Quantization
+  stages:
+  - alpha: '5.4'
 - id: persistent_topk
   description: 'vLLM-compatible persistent topk decode. Triton implementation supporting
 
