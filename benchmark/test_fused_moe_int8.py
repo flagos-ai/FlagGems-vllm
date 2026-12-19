@@ -25,11 +25,11 @@ import flaggems_vllm
 
 from . import base
 
-# Per-vendor native compute precision: (fp8, int8), per vendor documentation.
-# Vendors left unlisted are skipped rather than assumed to work.
+# Per-vendor fused_moe precision coverage: (fp8, int8). Vendors left unlisted
+# are skipped rather than assumed to work.
 _OFFICIAL_PRECISION = {
     "nvidia": (True, True),
-    "mthreads": (True, True),
+    "mthreads": (True, False),
     "hygon": (False, True),
     "metax": (False, True),
     "thead": (False, True),
@@ -55,15 +55,9 @@ def _is_hopper_class():
 
 
 # Coverage policy: NVIDIA Hopper (H800 class) and MThreads run plain, FP8,
-# and block-wise FP8; every other platform runs plain and INT8 W8A8.
-RUN_INT8_MODES = not (flaggems_vllm.vendor_name == "mthreads" or _is_hopper_class())
-
-
-# Vendor has native INT8, but the kernels this benchmark reaches do not run
-# there yet (a kernel-side gap, not a hardware limitation).
-_INT8_UNSUPPORTED = {
-    "mthreads",  # MUSA Triton has no tl.extra.cuda namespace
-}
+# and block-wise FP8; the remaining platforms gate INT8 W8A8 through
+# _OFFICIAL_PRECISION.
+RUN_INT8_MODES = not _is_hopper_class()
 
 VENDOR = flaggems_vllm.vendor_name
 
@@ -850,11 +844,8 @@ def _gems_fused_moe_int8_wrapper(
 
 @pytest.mark.fused_experts_impl
 @pytest.mark.skipif(
-    not _SUPPORTS_INT8
-    or flaggems_vllm.vendor_name in _INT8_UNSUPPORTED
-    or not RUN_INT8_MODES,
-    reason="no native INT8 support / known unsupported on this vendor "
-    "(per vendor documentation)",
+    not _SUPPORTS_INT8 or not RUN_INT8_MODES,
+    reason="INT8 W8A8 is not covered on this vendor (see _OFFICIAL_PRECISION)",
 )
 def test_fused_experts_impl_int8():
     """

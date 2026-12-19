@@ -53,12 +53,12 @@ else:
     _vllm_moe_reference = vllm_fused_experts_impl
     _VLLM_REF_DTYPES = [torch.bfloat16, torch.float16]
 
-# Per-vendor native precision, per vendor documentation. Kept in sync with
+# Per-vendor fused_moe precision coverage: (fp8, int8). Kept in sync with
 # benchmark/test_fused_moe_int8.py::_OFFICIAL_PRECISION; vendors that are not
-# listed are treated as unsupported and their quantized cases are skipped.
+# listed are treated as uncovered and their quantized cases are skipped.
 _OFFICIAL_PRECISION = {
     "nvidia": (True, True),
-    "mthreads": (True, True),
+    "mthreads": (True, False),
     "hygon": (False, True),
     "metax": (False, True),
     "thead": (False, True),
@@ -91,7 +91,7 @@ FP8_AVAILABLE = _SUPPORTS_FP8 and (vendor_name != "nvidia" or _is_hopper_class()
 RUN_FP8_MODES = vendor_name == "mthreads" or (
     vendor_name == "nvidia" and _is_hopper_class()
 )
-RUN_INT8_MODES = not RUN_FP8_MODES
+RUN_INT8_MODES = not (vendor_name == "nvidia" and _is_hopper_class())
 
 # Tolerance per quantization mode: (rtol, atol floor, ratio of |ref|max).
 TOLERANCE = {
@@ -1176,7 +1176,7 @@ def test_fused_moe_fp8_blockwise_vs_vllm(config, block_shape):
 @pytest.mark.parametrize("config", FUSED_MOE_INT8_CONFIGS)
 @pytest.mark.skipif(
     not _SUPPORTS_INT8 or not RUN_INT8_MODES,
-    reason="no native INT8 support on this vendor (see _OFFICIAL_PRECISION)",
+    reason="INT8 W8A8 is not covered on this vendor (see _OFFICIAL_PRECISION)",
 )
 def test_fused_moe_int8(config):
     """Test FlagGems fused_moe with INT8 W8A8 per-channel quantization."""
