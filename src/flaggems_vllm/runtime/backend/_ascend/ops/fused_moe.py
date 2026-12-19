@@ -1617,6 +1617,27 @@ def _moe_scatter_routes_kernel(
         tl.store(sorted_weights + dst, tl.load(weights + route))
 
 
+def _persistent_route_block(tokens, experts, top_k, width, vector_cores):
+    """Return a BF16 route tile width, or zero for the ordinary route path."""
+    # The generic sort key is expert * 4096 + lane (lane < 256). Keep
+    # histograms within 512 bins and keys exact in FP32. Packed E=256
+    # routes use at most 11 lane bits, 8 expert bits and 11 rank bits.
+    if not (1 <= top_k <= min(8, experts) and experts <= 512 and width > 0):
+        return 0
+    # Keep FP32 inverse indices and signed int32 row offsets (including
+    # masked tail lanes) representable.
+    routes = tokens * top_k
+    block = min(2048, triton.next_power_of_2(width))
+    tiles = triton.cdiv(width, block)
+    if routes >= (1 << 24) or (routes - 1) * width + tiles * block > (1 << 31):
+        return 0
+    # Avoid persistent scheduling when there are fewer than four tiles
+    # per vector core. Wide rows contribute multiple independent tiles.
+    if vector_cores <= 0 or tokens * tiles < 4 * vector_cores:
+        return 0
+    return block
+
+
 @triton.jit
 def _moe_scatter_persistent_kernel(
     hidden,
@@ -1627,30 +1648,63 @@ def _moe_scatter_persistent_kernel(
     tokens,
     K: tl.constexpr,
     TOP_K: tl.constexpr,
+    BLOCK: tl.constexpr,
+    APPLY_WEIGHT: tl.constexpr,
 ):
-    # Interleave tokens across vector cores. Each route has a unique destination.
-    cols = tl.arange(0, K)
-    for token in range(tl.program_id(0), tokens, tl.num_programs(0)):
-        x = tl.load(hidden + token * K + cols)
+    tiles: tl.constexpr = tl.cdiv(K, BLOCK)
+    for task in range(tl.program_id(0), tokens * tiles, tl.num_programs(0)):
+        token = task // tiles
+        tile = task % tiles
+        cols = tile * BLOCK + tl.arange(0, BLOCK)
+        if K % BLOCK:
+            x = tl.load(hidden + token * K + cols, mask=cols < K, other=0.0)
+        else:
+            x = tl.load(hidden + token * K + cols)
         for j in tl.static_range(TOP_K):
             route = token * TOP_K + j
             dst = tl.load(inverse + route)
-            tl.store(sorted_weights + dst, tl.load(weights + route))
-            tl.store(sorted_hidden + dst * K + cols, x)
+            if APPLY_WEIGHT:
+                w = tl.load(weights + route).to(tl.float32)
+                value = (x.to(tl.float32) * w).to(x.dtype)
+            else:
+                # Only the first tile owns the scalar weight for this route.
+                if tile == 0:
+                    tl.store(sorted_weights + dst, tl.load(weights + route))
+                value = x
+            if K % BLOCK:
+                tl.store(sorted_hidden + dst * K + cols, value, mask=cols < K)
+            else:
+                tl.store(sorted_hidden + dst * K + cols, value)
 
 
 @triton.jit
 def _moe_restore_persistent_kernel(
-    cache, inverse, out, tokens, K: tl.constexpr, TOP_K: tl.constexpr
+    cache,
+    inverse,
+    out,
+    tokens,
+    K: tl.constexpr,
+    TOP_K: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
-    # One full row per iteration. Preserve the original FP32 top-k sum order.
-    cols = tl.arange(0, K)
-    for token in range(tl.program_id(0), tokens, tl.num_programs(0)):
-        acc = tl.zeros((K,), tl.float32)
+    tiles: tl.constexpr = tl.cdiv(K, BLOCK)
+    for task in range(tl.program_id(0), tokens * tiles, tl.num_programs(0)):
+        token = task // tiles
+        cols = (task % tiles) * BLOCK + tl.arange(0, BLOCK)
+        acc = tl.zeros((BLOCK,), tl.float32)
         for j in tl.static_range(TOP_K):
             pos = tl.load(inverse + token * TOP_K + j)
-            acc += tl.load(cache + pos * K + cols).to(tl.float32)
-        tl.store(out + token * K + cols, acc.to(out.dtype.element_ty))
+            if K % BLOCK:
+                v = tl.load(cache + pos * K + cols, mask=cols < K, other=0.0)
+            else:
+                v = tl.load(cache + pos * K + cols)
+            acc += v.to(tl.float32)
+        if K % BLOCK:
+            tl.store(
+                out + token * K + cols, acc.to(out.dtype.element_ty), mask=cols < K
+            )
+        else:
+            tl.store(out + token * K + cols, acc.to(out.dtype.element_ty))
 
 
 def _fused_experts_fast(
@@ -1701,28 +1755,29 @@ def _fused_experts_fast(
         last_core_rows = (
             per_core_rows if EM % per_core_rows == 0 else EM % per_core_rows
         )
-        # Packed inverse routing avoids a separate inverse and weight gather.
+        contiguous = (
+            curr_hidden_states.is_contiguous()
+            and curr_topk_ids.is_contiguous()
+            and curr_topk_weights.is_contiguous()
+        )
+        route_block = 0
+        if dtype == torch.bfloat16 and contiguous and K1 == K2:
+            route_block = _persistent_route_block(
+                tokens_in_chunk, E, top_k_num, K1, vector_core_num
+            )
+        # Preserve the previous single-row dispatch outside the BF16 path.
         scatter = (
-            E == 256
+            dtype != torch.bfloat16
+            and E == 256
             and top_k_num == 8
             and K1 == 2048
             and num_valid >= 2048
             and not apply_router_weight_on_input
-            and curr_hidden_states.is_contiguous()
-            and curr_topk_ids.is_contiguous()
-            and curr_topk_weights.is_contiguous()
+            and contiguous
         )
-        # For 16K-token chunks the largest route offset fits in int32.
-        persistent = (
-            scatter
-            and dtype == torch.bfloat16
-            and K2 == 2048
-            and N in (256, 1024)
-            and tokens_in_chunk >= 1024
-        )
-        if scatter:
+        if route_block or scatter:
             expert_ids = _align_experts_inverse(curr_topk_ids, E, inv_perm)
-        if persistent:
+        if route_block:
             _moe_scatter_persistent_kernel[(vector_core_num,)](
                 curr_hidden_states,
                 curr_topk_weights,
@@ -1732,6 +1787,8 @@ def _fused_experts_fast(
                 tokens_in_chunk,
                 K=K1,
                 TOP_K=top_k_num,
+                BLOCK=route_block,
+                APPLY_WEIGHT=apply_router_weight_on_input,
             )
         elif scatter:
             _moe_scatter_routes_kernel[(tokens_in_chunk,)](
@@ -1797,9 +1854,15 @@ def _fused_experts_fast(
         )
         # unsort + sum over topk
         out_chunk = out_hidden_states[begin_chunk_idx:end_chunk_idx]
-        if persistent:
+        if route_block:
             _moe_restore_persistent_kernel[(vector_core_num,)](
-                cache3, inv_perm, out_chunk, tokens_in_chunk, K=K2, TOP_K=top_k_num
+                cache3,
+                inv_perm,
+                out_chunk,
+                tokens_in_chunk,
+                K=K2,
+                TOP_K=top_k_num,
+                BLOCK=route_block,
             )
             continue
         BLOCK_OUT = 2048 if scatter and K2 == 2048 else 1024
