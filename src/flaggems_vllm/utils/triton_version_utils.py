@@ -143,3 +143,33 @@ def pipeline_options(**options) -> dict:
     """
     names = _pipeline_option_names()
     return {name: value for name, value in options.items() if name in names}
+
+
+@functools.lru_cache(maxsize=None)
+def _metax_flagtree_pipeline_supported() -> bool:
+    try:
+        from triton.compiler.compiler import make_backend
+        from triton.runtime import driver
+
+        target = driver.active.get_current_target()
+        if target.backend != "maca":
+            return False
+        options = make_backend(target).parse_options({})
+    except Exception:
+        return False
+    return "pipeline_merge_loads" in type(options).__dataclass_fields__
+
+
+def metax_flagtree_pipeline() -> dict:
+    """Launch keywords that put a kernel on the MetaX FlagTree pipeline.
+
+    Empty on every other backend, and on a MetaX build without FlagTree #1811
+    whose option class has no pipeline_merge_loads field, so a backend that
+    would reject an unknown launch keyword keeps its own configuration.
+
+    The pipeline is the shared assign-latencies -> schedule-loops -> pipeline
+    sequence with the loop expanded through register prefetch, instead of
+    MACA's own pipeline_maca. Pass it at the launch site: it is a compiler
+    option, not a kernel argument.
+    """
+    return {"pipeline": "flagtree"} if _metax_flagtree_pipeline_supported() else {}
