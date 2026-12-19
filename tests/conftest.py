@@ -248,6 +248,8 @@ def pytest_runtest_teardown(item, nextitem):
             "device context poisoned after %s, remaining tests cannot execute",
             item.nodeid,
         )
+        # An asynchronous fault may surface only after the test call passed.
+        pytest.fail(f"device context poisoned after {item.nodeid}")
 
     if not RECORD_LOG:
         return
@@ -311,8 +313,11 @@ def pytest_runtest_logreport(report):
         report.nodeid, {"params": None, "result": None, "opname": None}
     )
     if report.failed:
-        result["result"] = "failed"
-        result["reason"] = get_reason(report)
+        # Keep the first failure: a teardown fault after a failed call must not
+        # replace the original kernel error in the recorded reason.
+        if result["result"] != "failed":
+            result["result"] = "failed"
+            result["reason"] = get_reason(report)
     elif report.when == "call" or (report.when == "setup" and report.skipped):
         result["result"] = report.outcome
         result["reason"] = get_reason(report) if report.skipped else None
