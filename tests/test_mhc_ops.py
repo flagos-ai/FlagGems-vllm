@@ -903,3 +903,65 @@ def test_hc_head_fused_kernel_vs_vllm(n, hidden_size, hc_mult):
     out_triton = hc_head_fused_kernel(**data)
     out_ref = _hc_head_fused_kernel_ref(**data_ref)
     torch.testing.assert_close(out_triton, out_ref, rtol=2e-2, atol=2e-2)
+
+
+class _MhcKernelSpy:
+    def __init__(self, kernel):
+        self.kernel = kernel
+        self.calls = []
+
+    def __getitem__(self, grid):
+        def launch(*args, **kwargs):
+            self.calls.append((grid, args, kwargs))
+            return self.kernel[grid](*args, **kwargs)
+
+        return launch
+
+
+@pytest.mark.mhc_pre
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "metax", reason="MetaX H=3584 masked packed reader"
+)
+@pytest.mark.parametrize("n", [1, 4, 8, 65, 127])
+def test_mhc_pre_metax_masked_packed_reader_vs_ref(n):
+    mod = import_module("flaggems_vllm.ops.mhc.mhc_pre")
+    data = generate_mhc_pre_data(n, 4, 3584, hc_post_mult_value=2.0, sinkhorn_repeat=20)
+    mod._MHC_PRE_VARIANT_CACHE.clear()
+    actual = mhc_pre(**data)
+    assert (
+        mod._MHC_PRE_VARIANT_CACHE[(n, 3584, 4 * 3584)] == mod._MhcVariant.PACKED_READER
+    )
+    data_cpu = {
+        k: v.cpu() if isinstance(v, torch.Tensor) else v for k, v in data.items()
+    }
+    expected = mhc_pre_ref(**data_cpu)
+    for a, e in zip(actual, expected):
+        torch.testing.assert_close(a.cpu(), e, rtol=1e-2, atol=1e-2)
+    mod._MHC_PRE_VARIANT_CACHE.clear()
+
+
+@pytest.mark.mhc_pre
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "metax", reason="MetaX H=3584 masked packed reader"
+)
+def test_mhc_pre_metax_masked_packed_reader_dispatch(monkeypatch):
+    mod = import_module("flaggems_vllm.ops.mhc.mhc_pre")
+    spy = _MhcKernelSpy(mod.mhc_pre_packed_reader_kernel)
+    monkeypatch.setattr(mod, "mhc_pre_packed_reader_kernel", spy)
+    data = generate_mhc_pre_data(8, 4, 3584, hc_post_mult_value=2.0, sinkhorn_repeat=20)
+
+    monkeypatch.setattr(mod, "_MHC_PRE_METAX_READER", True)
+    mod._MHC_PRE_VARIANT_CACHE.clear()
+    mhc_pre(**data)
+    assert len(spy.calls) == 1
+    assert spy.calls[0][2].get("MASK_M") is True
+    assert (
+        mod._MHC_PRE_VARIANT_CACHE[(8, 3584, 4 * 3584)] == mod._MhcVariant.PACKED_READER
+    )
+
+    monkeypatch.setattr(mod, "_MHC_PRE_METAX_READER", False)
+    mod._MHC_PRE_VARIANT_CACHE.clear()
+    mhc_pre(**data)
+    assert len(spy.calls) == 1
+    assert mod._MHC_PRE_VARIANT_CACHE[(8, 3584, 4 * 3584)] == mod._MhcVariant.MM_FUSE
+    mod._MHC_PRE_VARIANT_CACHE.clear()
