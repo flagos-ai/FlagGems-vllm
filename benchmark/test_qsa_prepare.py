@@ -14,8 +14,10 @@
 
 """Performance of the QSA fused prepare operator.
 
-On NVIDIA, MThreads and T-Head the baseline is the upstream vLLM operator, driven
-with identical inputs. Ascend has no equivalent fused operator, so its baseline
+On NVIDIA, MThreads, T-Head and MetaX the baseline is the upstream vLLM operator,
+driven with identical inputs; Hygon uses the ROCm copy of that operator
+(``vllm.models.qwen4_exp.amd.ops.qsa_prepare``). Ascend has no equivalent fused
+operator, so its baseline
 composes the vllm-ascend operators covering the same work: the main
 split/norm/rope kernel, the fused indexer norm+RoPE
 (``triton_qsa_rmsnorm_mrope``), the group compressor and
@@ -45,6 +47,7 @@ from flaggems_vllm import qsa_prepare
 from tests.qsa_prepare_reference import (
     ascend_vllm_baseline_available,
     build_ascend_baseline,
+    vllm_qsa_prepare_module_name,
 )
 from tests.test_qsa_prepare import (
     COMPRESS_RATIO,
@@ -56,7 +59,7 @@ from tests.test_qsa_prepare import (
 from . import base
 
 VENDOR = flaggems_vllm.vendor_name
-VLLM_NATIVE_VENDORS = {"nvidia", "mthreads", "thead"}
+VLLM_NATIVE_VENDORS = {"nvidia", "mthreads", "thead", "metax", "hygon"}
 
 _BASELINE_IO = os.environ.get("QSA_ASCEND_BASELINE_IO", "vendor").strip().lower()
 
@@ -80,9 +83,7 @@ def _get_baseline_op():
             return None
         return build_ascend_baseline(_BASELINE_IO != "torch")
     if VENDOR in VLLM_NATIVE_VENDORS:
-        module = base.import_vllm_benchmark_baseline(
-            "vllm.models.qwen4_exp.nvidia.ops.qsa_prepare"
-        )
+        module = base.import_vllm_benchmark_baseline(vllm_qsa_prepare_module_name())
         return module.qsa_prepare
     return None
 

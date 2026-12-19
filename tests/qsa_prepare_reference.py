@@ -28,6 +28,7 @@ reference and the performance denominator stay identical.
 
 from __future__ import annotations
 
+import importlib
 import os
 
 import torch
@@ -356,6 +357,23 @@ def build_ascend_baseline(vendor_io: bool = True):
     return qsa_prepare_ascend_composed
 
 
+# vLLM ships one copy of the fused kernel per compute backend: ROCm (Hygon)
+# builds carry theirs under ``qwen4_exp.amd``; every other build (NVIDIA,
+# MetaX, MThreads, T-Head) dispatches to the ``qwen4_exp.nvidia`` one.
+_VLLM_QSA_PREPARE_MODULES = {
+    "hygon": "vllm.models.qwen4_exp.amd.ops.qsa_prepare",
+}
+_VLLM_QSA_PREPARE_MODULE = "vllm.models.qwen4_exp.nvidia.ops.qsa_prepare"
+
+
+def vllm_qsa_prepare_module_name() -> str:
+    """The vLLM module that ships this backend's fused qsa_prepare kernel."""
+
+    return _VLLM_QSA_PREPARE_MODULES.get(
+        flaggems_vllm.vendor_name, _VLLM_QSA_PREPARE_MODULE
+    )
+
+
 # Ascend 910B and older cannot run the vLLM-side baseline: the composed
 # pipeline calls vllm-ascend's ``qsa_compress_groups_with_ratio``, which aborts
 # the process on the 16384-token case. Ascend 910C (``Ascend910_93xx``) and
@@ -376,8 +394,10 @@ def ascend_vllm_baseline_available() -> bool:
 def vendor_reference():
     """Platform-appropriate vendor reference, or ``None`` when unavailable.
 
-    CUDA builds compare against vLLM's native fused operator. Ascend builds
-    compare against the composed vendor pipeline on 910C and newer; on Ascend
+    CUDA builds compare against vLLM's native fused operator -- the ``nvidia``
+    module elsewhere, the ``amd`` one on Hygon, matching the module vLLM
+    dispatches to on each backend. Ascend builds compare against the composed
+    vendor pipeline on 910C and newer; on Ascend
     910B and older that pipeline cannot run (its
     ``qsa_compress_groups_with_ratio`` kernel aborts the process on the
     16384-token case), so the vLLM-side baseline counts as unavailable and the
@@ -391,9 +411,7 @@ def vendor_reference():
         io = os.environ.get("QSA_ASCEND_BASELINE_IO", "vendor").strip().lower()
         return build_ascend_baseline(io != "torch")
     try:
-        from vllm.models.qwen4_exp.nvidia.ops.qsa_prepare import (
-            qsa_prepare as vllm_qsa_prepare,
-        )
+        module = importlib.import_module(vllm_qsa_prepare_module_name())
     except Exception:  # noqa: BLE001 - any import failure means "not available"
         return None
-    return vllm_qsa_prepare
+    return getattr(module, "qsa_prepare", None)
