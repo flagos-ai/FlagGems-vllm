@@ -79,9 +79,32 @@ def fused_moe_tle_available() -> bool:
     return bool(
         tle is not None
         and ENABLED
-        and hasattr(tle.gpu.metax, "async_copy_global_to_local")
-        and hasattr(tle.gpu.metax, "gvm_arrive")
+        and hasattr(tle.gpu, "copy")
+        and hasattr(tle.gpu, "async_commit_group")
+        and hasattr(tle.gpu, "async_wait_group")
+        and hasattr(tle.gpu.metax, "barrier")
         and hasattr(tle.gpu.metax, "barrier_shared")
+        and hasattr(tle.gpu.metax, "iglp")
+        and hasattr(tle.gpu.metax, "sched_bound")
+    )
+
+
+@triton.jit
+def _metax_tle_dot(a, b, acc):
+    return tl.dot(a, b, acc, input_precision="tf32")
+
+
+@triton.jit
+def _metax_tle_join_columns(left, right):
+    return tl.permute(tl.join(left, right), (0, 2, 1)).reshape(
+        left.shape[0], 2 * left.shape[1]
+    )
+
+
+@triton.jit
+def _metax_tle_join_rows(top, bottom):
+    return tl.permute(tl.join(top, bottom), (2, 0, 1)).reshape(
+        2 * top.shape[0], top.shape[1]
     )
 
 
@@ -143,224 +166,233 @@ def _metax_tle_gemm2(
             mask=token_mask[:, None],
         )
         return
+
     offs_n = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
     offs_k = tl.arange(0, BLOCK_K)
+    offs_32 = tl.arange(0, 32)
 
-    a_offsets = (load_token[:, None] * stride_am) + offs_k[None, :]
-    b_offsets = off_expert * stride_be + offs_k[:, None] + offs_n[None, :] * stride_bn
-    a_ptrs = a_ptr + a_offsets
-    b_ptrs = b_ptr + b_offsets
+    tok0 = tl.load(sorted_token_ids_ptr + pid_m * BLOCK_M + offs_32).to(tl.int64)
+    tok1 = tl.load(sorted_token_ids_ptr + pid_m * BLOCK_M + 32 + offs_32).to(tl.int64)
+    tok2 = tl.load(sorted_token_ids_ptr + pid_m * BLOCK_M + 64 + offs_32).to(tl.int64)
+    tok3 = tl.load(sorted_token_ids_ptr + pid_m * BLOCK_M + 96 + offs_32).to(tl.int64)
+    load0 = tl.minimum(tok0, num_valid_tokens - 1)
+    load1 = tl.minimum(tok1, num_valid_tokens - 1)
+    load2 = tl.minimum(tok2, num_valid_tokens - 1)
+    load3 = tl.minimum(tok3, num_valid_tokens - 1)
+    a_ptrs0 = a_ptr + load0[:, None] * stride_am + offs_k[None, :]
+    a_ptrs1 = a_ptr + load1[:, None] * stride_am + offs_k[None, :]
+    a_ptrs2 = a_ptr + load2[:, None] * stride_am + offs_k[None, :]
+    a_ptrs3 = a_ptr + load3[:, None] * stride_am + offs_k[None, :]
+
+    b_cols0 = pid_n * BLOCK_N + offs_32
+    b_base = b_ptr + off_expert * stride_be + offs_k[:, None]
+    b_ptrs0 = b_base + b_cols0[None, :] * stride_bn
+    b_ptrs1 = b_base + (b_cols0 + 32)[None, :] * stride_bn
+    b_ptrs2 = b_base + (b_cols0 + 64)[None, :] * stride_bn
+    b_ptrs3 = b_base + (b_cols0 + 96)[None, :] * stride_bn
+
     a_smem = tle.gpu.alloc((4, 32, BLOCK_K), a_ptr.dtype.element_ty)
     b_smem = tle.gpu.alloc((4, BLOCK_K, 32), b_ptr.dtype.element_ty)
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
-    a_ptrs0 = tle.extract_tile(a_ptrs, (0, 0), [32, BLOCK_K])
-    tle.gpu.metax.async_copy_global_to_local(a_ptrs0, a_smem.slot(0))
-    b_ptrs0 = tle.extract_tile(b_ptrs, (0, 0), [BLOCK_K, 32])
-    tle.gpu.metax.async_copy_global_to_local(b_ptrs0, b_smem.slot(0))
-    a_ptrs1 = tle.extract_tile(a_ptrs, (1, 0), [32, BLOCK_K])
-    tle.gpu.metax.async_copy_global_to_local(a_ptrs1, a_smem.slot(1))
-    b_ptrs1 = tle.extract_tile(b_ptrs, (0, 1), [BLOCK_K, 32])
-    tle.gpu.metax.async_copy_global_to_local(b_ptrs1, b_smem.slot(1))
-    a_ptrs2 = tle.extract_tile(a_ptrs, (2, 0), [32, BLOCK_K])
-    tle.gpu.metax.async_copy_global_to_local(a_ptrs2, a_smem.slot(2))
-    b_ptrs2 = tle.extract_tile(b_ptrs, (0, 2), [BLOCK_K, 32])
-    tle.gpu.metax.async_copy_global_to_local(b_ptrs2, b_smem.slot(2))
-    a_ptrs3 = tle.extract_tile(a_ptrs, (3, 0), [32, BLOCK_K])
-    tle.gpu.metax.async_copy_global_to_local(a_ptrs3, a_smem.slot(3))
-    b_ptrs3 = tle.extract_tile(b_ptrs, (0, 3), [BLOCK_K, 32])
-    tle.gpu.metax.async_copy_global_to_local(b_ptrs3, b_smem.slot(3))
-    tle.gpu.metax.gvm_arrive(12)
+    num_k_tiles = tl.cdiv(K, BLOCK_K)
+    has_first = num_k_tiles > 0
+    a_load_mask = tl.full((32, BLOCK_K), has_first, tl.int1)
+    b_load_mask = tl.full((BLOCK_K, 32), has_first, tl.int1)
+    tle.gpu.copy(
+        a_ptrs0, a_smem.slot(0), [32, BLOCK_K], mask=a_load_mask, is_async=True
+    )
+    tle.gpu.copy(
+        b_ptrs0, b_smem.slot(0), [BLOCK_K, 32], mask=b_load_mask, is_async=True
+    )
+    tle.gpu.async_commit_group()
+    tle.gpu.copy(
+        a_ptrs1, a_smem.slot(1), [32, BLOCK_K], mask=a_load_mask, is_async=True
+    )
+    tle.gpu.copy(
+        b_ptrs1, b_smem.slot(1), [BLOCK_K, 32], mask=b_load_mask, is_async=True
+    )
+    tle.gpu.async_commit_group()
+    tle.gpu.copy(
+        a_ptrs2, a_smem.slot(2), [32, BLOCK_K], mask=a_load_mask, is_async=True
+    )
+    tle.gpu.copy(
+        b_ptrs2, b_smem.slot(2), [BLOCK_K, 32], mask=b_load_mask, is_async=True
+    )
+    tle.gpu.async_commit_group()
+    tle.gpu.copy(
+        a_ptrs3, a_smem.slot(3), [32, BLOCK_K], mask=a_load_mask, is_async=True
+    )
+    tle.gpu.copy(
+        b_ptrs3, b_smem.slot(3), [BLOCK_K, 32], mask=b_load_mask, is_async=True
+    )
+    tle.gpu.async_commit_group()
+    tle.gpu.async_wait_group(3)
     tle.gpu.metax.barrier()
-
-    a_step = tl.full((BLOCK_M, BLOCK_K), BLOCK_K, tl.int32)
-    b_step = tl.full((BLOCK_K, BLOCK_N), BLOCK_K, tl.int32)
     a0 = a_smem.slot(0).load()
     b0 = b_smem.slot(0).load()
-    tle.gpu.metax.gvm_arrive(8 if BLOCK_M == 128 else 0)
+    tle.gpu.async_wait_group(2)
     tle.gpu.metax.barrier_shared()
     a1 = a_smem.slot(1).load()
     b1 = b_smem.slot(1).load()
 
-    num_k_tiles = tl.cdiv(K, BLOCK_K)
-    a_next_offsets = a_offsets + a_step
-    b_next_offsets = b_offsets + b_step
+    a_next0 = a_ptrs0 + BLOCK_K
+    a_next1 = a_ptrs1 + BLOCK_K
+    a_next2 = a_ptrs2 + BLOCK_K
+    a_next3 = a_ptrs3 + BLOCK_K
+    b_next0 = b_ptrs0 + BLOCK_K
+    b_next1 = b_ptrs1 + BLOCK_K
+    b_next2 = b_ptrs2 + BLOCK_K
+    b_next3 = b_ptrs3 + BLOCK_K
     has_second = 1 < num_k_tiles
-    first_next_a_mask = tl.full((BLOCK_M, BLOCK_K), has_second, tl.int1)
-    a_next_ptrs0 = tle.extract_tile(a_ptr + a_next_offsets, (0, 0), [32, BLOCK_K])
-    a_next_mask0 = tle.extract_tile(first_next_a_mask, (0, 0), [32, BLOCK_K])
-    tle.gpu.metax.async_copy_global_to_local(
-        a_next_ptrs0, a_smem.slot(0), mask=a_next_mask0
+    first_next_a_mask = tl.full((32, BLOCK_K), has_second, tl.int1)
+    tle.gpu.copy(
+        a_next0, a_smem.slot(0), [32, BLOCK_K], mask=first_next_a_mask, is_async=True
     )
 
-    loop_acc = acc
+    c00 = tl.full((32, 32), 0, tl.float32)
+    c01 = tl.full((32, 32), 0, tl.float32)
+    c02 = tl.full((32, 32), 0, tl.float32)
+    c03 = tl.full((32, 32), 0, tl.float32)
+    c10 = tl.full((32, 32), 0, tl.float32)
+    c11 = tl.full((32, 32), 0, tl.float32)
+    c12 = tl.full((32, 32), 0, tl.float32)
+    c13 = tl.full((32, 32), 0, tl.float32)
+    c20 = tl.full((32, 32), 0, tl.float32)
+    c21 = tl.full((32, 32), 0, tl.float32)
+    c22 = tl.full((32, 32), 0, tl.float32)
+    c23 = tl.full((32, 32), 0, tl.float32)
+    c30 = tl.full((32, 32), 0, tl.float32)
+    c31 = tl.full((32, 32), 0, tl.float32)
+    c32 = tl.full((32, 32), 0, tl.float32)
+    c33 = tl.full((32, 32), 0, tl.float32)
+
     loop_a0 = a0
     loop_b0 = b0
     loop_a1 = a1
     loop_b1 = b1
-    loop_a_next_offsets = a_next_offsets
-    loop_b_next_offsets = b_next_offsets
     loop_counter = 0
     for _ in range(0, num_k_tiles):
         next_k = loop_counter + 1
         has_next = next_k < num_k_tiles
-        c00 = tle.extract_tile(loop_acc, (0, 0), [32, 32])
-        c01 = tle.extract_tile(loop_acc, (0, 1), [32, 32])
-        c02 = tle.extract_tile(loop_acc, (0, 2), [32, 32])
-        c03 = tle.extract_tile(loop_acc, (0, 3), [32, 32])
-        c10 = tle.extract_tile(loop_acc, (1, 0), [32, 32])
-        c11 = tle.extract_tile(loop_acc, (1, 1), [32, 32])
-        c12 = tle.extract_tile(loop_acc, (1, 2), [32, 32])
-        c13 = tle.extract_tile(loop_acc, (1, 3), [32, 32])
-        if BLOCK_M == 128:
-            c20 = tle.extract_tile(loop_acc, (2, 0), [32, 32])
-            c21 = tle.extract_tile(loop_acc, (2, 1), [32, 32])
-            c22 = tle.extract_tile(loop_acc, (2, 2), [32, 32])
-            c23 = tle.extract_tile(loop_acc, (2, 3), [32, 32])
-            c30 = tle.extract_tile(loop_acc, (3, 0), [32, 32])
-            c31 = tle.extract_tile(loop_acc, (3, 1), [32, 32])
-            c32 = tle.extract_tile(loop_acc, (3, 2), [32, 32])
-            c33 = tle.extract_tile(loop_acc, (3, 3), [32, 32])
+        next_a_mask = tl.full((32, BLOCK_K), has_next, tl.int1)
+        next_b_mask = tl.full((BLOCK_K, 32), has_next, tl.int1)
 
-        a_next_ptrs = a_ptr + loop_a_next_offsets
-        b_next_ptrs = b_ptr + loop_b_next_offsets
-        a_next_next_offsets = loop_a_next_offsets + a_step
-        b_next_next_offsets = loop_b_next_offsets + b_step
-        next_a_mask = tl.full((BLOCK_M, BLOCK_K), has_next, tl.int1)
-        next_b_mask = tl.full((BLOCK_K, BLOCK_N), has_next, tl.int1)
-        b_next_ptrs0 = tle.extract_tile(b_next_ptrs, (0, 0), [BLOCK_K, 32])
-        b_next_mask0 = tle.extract_tile(next_b_mask, (0, 0), [BLOCK_K, 32])
-        tle.gpu.metax.async_copy_global_to_local(
-            b_next_ptrs0, b_smem.slot(0), mask=b_next_mask0
+        tle.gpu.copy(
+            b_next0, b_smem.slot(0), [BLOCK_K, 32], mask=next_b_mask, is_async=True
         )
+        tle.gpu.async_commit_group()
 
-        c00 = tl.dot(loop_a0, loop_b0, c00, input_precision="tf32")
+        c00 = _metax_tle_dot(loop_a0, loop_b0, c00)
         tle.gpu.metax.iglp(config_2=2, config_5=1, config_6=2)
-        tle.gpu.metax.gvm_arrive(8 if BLOCK_M == 128 else 0)
+        tle.gpu.async_wait_group(2)
         tle.gpu.metax.barrier_shared()
         b2 = b_smem.slot(2).load()
-        if BLOCK_M == 128:
-            a2 = a_smem.slot(2).load()
+        a2 = a_smem.slot(2).load()
 
-        a_next_ptrs1 = tle.extract_tile(a_next_ptrs, (1, 0), [32, BLOCK_K])
-        a_next_mask1 = tle.extract_tile(next_a_mask, (1, 0), [32, BLOCK_K])
-        tle.gpu.metax.async_copy_global_to_local(
-            a_next_ptrs1, a_smem.slot(1), mask=a_next_mask1
+        tle.gpu.copy(
+            a_next1, a_smem.slot(1), [32, BLOCK_K], mask=next_a_mask, is_async=True
         )
-        b_next_ptrs1 = tle.extract_tile(b_next_ptrs, (0, 1), [BLOCK_K, 32])
-        b_next_mask1 = tle.extract_tile(next_b_mask, (0, 1), [BLOCK_K, 32])
-        tle.gpu.metax.async_copy_global_to_local(
-            b_next_ptrs1, b_smem.slot(1), mask=b_next_mask1
+        tle.gpu.copy(
+            b_next1, b_smem.slot(1), [BLOCK_K, 32], mask=next_b_mask, is_async=True
         )
+        tle.gpu.async_commit_group()
 
-        c10 = tl.dot(loop_a1, loop_b0, c10, input_precision="tf32")
-        c01 = tl.dot(loop_a0, loop_b1, c01, input_precision="tf32")
-        c11 = tl.dot(loop_a1, loop_b1, c11, input_precision="tf32")
+        c10 = _metax_tle_dot(loop_a1, loop_b0, c10)
+        c01 = _metax_tle_dot(loop_a0, loop_b1, c01)
+        c11 = _metax_tle_dot(loop_a1, loop_b1, c11)
         tle.gpu.metax.iglp(config_0=2, config_2=2, config_5=1, config_6=7, config_7=8)
-        tle.gpu.metax.gvm_arrive(8 if BLOCK_M == 128 else 0)
+        tle.gpu.async_wait_group(2)
         tle.gpu.metax.barrier_shared()
-        if BLOCK_M == 128:
-            a3 = a_smem.slot(3).load()
+        a3 = a_smem.slot(3).load()
         b3 = b_smem.slot(3).load()
 
-        if BLOCK_M == 128:
-            a_next_ptrs2 = tle.extract_tile(a_next_ptrs, (2, 0), [32, BLOCK_K])
-            a_next_mask2 = tle.extract_tile(next_a_mask, (2, 0), [32, BLOCK_K])
-            tle.gpu.metax.async_copy_global_to_local(
-                a_next_ptrs2, a_smem.slot(2), mask=a_next_mask2
-            )
-        b_next_ptrs2 = tle.extract_tile(b_next_ptrs, (0, 2), [BLOCK_K, 32])
-        b_next_mask2 = tle.extract_tile(next_b_mask, (0, 2), [BLOCK_K, 32])
-        tle.gpu.metax.async_copy_global_to_local(
-            b_next_ptrs2, b_smem.slot(2), mask=b_next_mask2
+        tle.gpu.copy(
+            a_next2, a_smem.slot(2), [32, BLOCK_K], mask=next_a_mask, is_async=True
         )
+        tle.gpu.copy(
+            b_next2, b_smem.slot(2), [BLOCK_K, 32], mask=next_b_mask, is_async=True
+        )
+        tle.gpu.async_commit_group()
 
-        if BLOCK_M == 128:
-            c20 = tl.dot(a2, loop_b0, c20, input_precision="tf32")
-            c21 = tl.dot(a2, loop_b1, c21, input_precision="tf32")
-        c02 = tl.dot(loop_a0, b2, c02, input_precision="tf32")
-        c12 = tl.dot(loop_a1, b2, c12, input_precision="tf32")
-        if BLOCK_M == 128:
-            c22 = tl.dot(a2, b2, c22, input_precision="tf32")
+        c20 = _metax_tle_dot(a2, loop_b0, c20)
+        c21 = _metax_tle_dot(a2, loop_b1, c21)
+        c02 = _metax_tle_dot(loop_a0, b2, c02)
+        c12 = _metax_tle_dot(loop_a1, b2, c12)
+        c22 = _metax_tle_dot(a2, b2, c22)
         tle.gpu.metax.iglp(config_2=2, config_5=1, config_6=5)
-        tle.gpu.metax.gvm_arrive(8 if BLOCK_M == 128 else 0)
+        tle.gpu.async_wait_group(2)
         tle.gpu.metax.barrier_shared()
         tle.gpu.metax.iglp(config_2=2, config_5=1, config_6=5)
 
-        if BLOCK_M == 128:
-            a_next_ptrs3 = tle.extract_tile(a_next_ptrs, (3, 0), [32, BLOCK_K])
-            a_next_mask3 = tle.extract_tile(next_a_mask, (3, 0), [32, BLOCK_K])
-            tle.gpu.metax.async_copy_global_to_local(
-                a_next_ptrs3, a_smem.slot(3), mask=a_next_mask3
-            )
-        b_next_ptrs3 = tle.extract_tile(b_next_ptrs, (0, 3), [BLOCK_K, 32])
-
-        if BLOCK_M == 128:
-            c30 = tl.dot(a3, loop_b0, c30, input_precision="tf32")
-        c03 = tl.dot(loop_a0, b3, c03, input_precision="tf32")
+        tle.gpu.copy(
+            a_next3, a_smem.slot(3), [32, BLOCK_K], mask=next_a_mask, is_async=True
+        )
+        c30 = _metax_tle_dot(a3, loop_b0, c30)
+        c03 = _metax_tle_dot(loop_a0, b3, c03)
         tle.gpu.metax.sched_bound()
         a0_next = a_smem.slot(0).load()
         b0_next = b_smem.slot(0).load()
-        if BLOCK_M == 128:
-            c31 = tl.dot(a3, loop_b1, c31, input_precision="tf32")
-        c13 = tl.dot(loop_a1, b3, c13, input_precision="tf32")
+        c31 = _metax_tle_dot(a3, loop_b1, c31)
+        c13 = _metax_tle_dot(loop_a1, b3, c13)
         tle.gpu.metax.iglp(config_2=2, config_5=1, config_6=5)
-        b_next_mask3 = tle.extract_tile(next_b_mask, (0, 3), [BLOCK_K, 32])
-        tle.gpu.metax.async_copy_global_to_local(
-            b_next_ptrs3, b_smem.slot(3), mask=b_next_mask3
+        tle.gpu.copy(
+            b_next3, b_smem.slot(3), [BLOCK_K, 32], mask=next_b_mask, is_async=True
         )
+        tle.gpu.async_commit_group()
 
-        if BLOCK_M == 128:
-            c32 = tl.dot(a3, b2, c32, input_precision="tf32")
-        tle.gpu.metax.gvm_arrive(8 if BLOCK_M == 128 else 0)
+        c32 = _metax_tle_dot(a3, b2, c32)
+        tle.gpu.async_wait_group(2)
         tle.gpu.metax.barrier_shared()
         a1_next = a_smem.slot(1).load()
         b1_next = b_smem.slot(1).load()
 
         next_next_k = loop_counter + 2
         has_next_next = next_next_k < num_k_tiles
-        next_next_a_mask = tl.full((BLOCK_M, BLOCK_K), has_next_next, tl.int1)
-        a_next_next_ptrs0 = tle.extract_tile(
-            a_ptr + a_next_next_offsets, (0, 0), [32, BLOCK_K]
-        )
-        a_next_next_mask0 = tle.extract_tile(next_next_a_mask, (0, 0), [32, BLOCK_K])
-        tle.gpu.metax.async_copy_global_to_local(
-            a_next_next_ptrs0, a_smem.slot(0), mask=a_next_next_mask0
+        next_next_a_mask = tl.full((32, BLOCK_K), has_next_next, tl.int1)
+        tle.gpu.copy(
+            a_next0 + BLOCK_K,
+            a_smem.slot(0),
+            [32, BLOCK_K],
+            mask=next_next_a_mask,
+            is_async=True,
         )
 
-        if BLOCK_M == 128:
-            c23 = tl.dot(a2, b3, c23, input_precision="tf32")
+        c23 = _metax_tle_dot(a2, b3, c23)
         tle.gpu.metax.iglp(config_0=2, config_2=2, config_5=1, config_6=5, config_7=0)
-        if BLOCK_M == 128:
-            c33 = tl.dot(a3, b3, c33, input_precision="tf32")
+        c33 = _metax_tle_dot(a3, b3, c33)
 
-        loop_acc = tle.insert_tile(loop_acc, c00, (0, 0))
-        loop_acc = tle.insert_tile(loop_acc, c01, (0, 1))
-        loop_acc = tle.insert_tile(loop_acc, c02, (0, 2))
-        loop_acc = tle.insert_tile(loop_acc, c03, (0, 3))
-        loop_acc = tle.insert_tile(loop_acc, c10, (1, 0))
-        loop_acc = tle.insert_tile(loop_acc, c11, (1, 1))
-        loop_acc = tle.insert_tile(loop_acc, c12, (1, 2))
-        loop_acc = tle.insert_tile(loop_acc, c13, (1, 3))
-        if BLOCK_M == 128:
-            loop_acc = tle.insert_tile(loop_acc, c20, (2, 0))
-            loop_acc = tle.insert_tile(loop_acc, c21, (2, 1))
-            loop_acc = tle.insert_tile(loop_acc, c22, (2, 2))
-            loop_acc = tle.insert_tile(loop_acc, c23, (2, 3))
-            loop_acc = tle.insert_tile(loop_acc, c30, (3, 0))
-            loop_acc = tle.insert_tile(loop_acc, c31, (3, 1))
-            loop_acc = tle.insert_tile(loop_acc, c32, (3, 2))
-            loop_acc = tle.insert_tile(loop_acc, c33, (3, 3))
         loop_a0 = a0_next
         loop_b0 = b0_next
         loop_a1 = a1_next
         loop_b1 = b1_next
-        loop_a_next_offsets = a_next_next_offsets
-        loop_b_next_offsets = b_next_next_offsets
+        a_next0 = a_next0 + BLOCK_K
+        a_next1 = a_next1 + BLOCK_K
+        a_next2 = a_next2 + BLOCK_K
+        a_next3 = a_next3 + BLOCK_K
+        b_next0 = b_next0 + BLOCK_K
+        b_next1 = b_next1 + BLOCK_K
+        b_next2 = b_next2 + BLOCK_K
+        b_next3 = b_next3 + BLOCK_K
         loop_counter = next_k
-    acc = loop_acc
-    tle.gpu.metax.gvm_arrive(0)
+
+    tle.gpu.async_commit_group()
+    tle.gpu.async_wait_group(0)
     tle.gpu.metax.barrier_shared()
+    row0 = _metax_tle_join_columns(
+        _metax_tle_join_columns(c00, c01), _metax_tle_join_columns(c02, c03)
+    )
+    row1 = _metax_tle_join_columns(
+        _metax_tle_join_columns(c10, c11), _metax_tle_join_columns(c12, c13)
+    )
+    row2 = _metax_tle_join_columns(
+        _metax_tle_join_columns(c20, c21), _metax_tle_join_columns(c22, c23)
+    )
+    row3 = _metax_tle_join_columns(
+        _metax_tle_join_columns(c30, c31), _metax_tle_join_columns(c32, c33)
+    )
+    acc = _metax_tle_join_rows(
+        _metax_tle_join_rows(row0, row1), _metax_tle_join_rows(row2, row3)
+    )
 
     if MUL_ROUTED_WEIGHT:
         moe_weight = tl.load(topk_weights_ptr + offs_token, mask=token_mask, other=0.0)
@@ -482,7 +514,6 @@ def _metax_tle_gemm1(
     offs_m = tl.arange(0, BLOCK_M).to(tl.int64)
     offs_token = tl.load(sorted_token_ids_ptr + pid_m * BLOCK_M + offs_m).to(tl.int64)
     token_mask = offs_token < num_valid_tokens
-    load_token = tl.minimum(offs_token, num_valid_tokens - 1)
     off_expert = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
     if FILTER_EXPERTS:
         if off_expert >= 0:
@@ -499,232 +530,277 @@ def _metax_tle_gemm1(
         )
         return
 
-    offs_pair = tl.arange(0, BLOCK_N * 2).to(tl.int64)
-    offs_pair_bn = tl.where(
-        offs_pair < BLOCK_N,
-        pid_n * BLOCK_N + offs_pair,
-        N_out + pid_n * BLOCK_N + offs_pair - BLOCK_N,
-    )
     offs_k = tl.arange(0, BLOCK_K)
-    a_offsets = (load_token[:, None] // top_k * stride_am) + offs_k[None, :]
-    b_offsets = (
-        off_expert * stride_be + offs_k[:, None] + offs_pair_bn[None, :] * stride_bn
-    )
-    a_ptrs = a_ptr + a_offsets
-    b_ptrs = b_ptr + b_offsets
+    offs_32 = tl.arange(0, 32)
+    tok0 = tl.load(sorted_token_ids_ptr + pid_m * BLOCK_M + offs_32).to(tl.int64)
+    tok1 = tl.load(sorted_token_ids_ptr + pid_m * BLOCK_M + 32 + offs_32).to(tl.int64)
+    load0 = tl.minimum(tok0, num_valid_tokens - 1)
+    load1 = tl.minimum(tok1, num_valid_tokens - 1)
+    a_ptrs0 = a_ptr + (load0[:, None] // top_k * stride_am) + offs_k[None, :]
+    a_ptrs1 = a_ptr + (load1[:, None] // top_k * stride_am) + offs_k[None, :]
+    a_ptrs2 = a_ptrs0
+    a_ptrs3 = a_ptrs0
+    if BLOCK_M == 128:
+        tok2 = tl.load(sorted_token_ids_ptr + pid_m * BLOCK_M + 64 + offs_32).to(
+            tl.int64
+        )
+        tok3 = tl.load(sorted_token_ids_ptr + pid_m * BLOCK_M + 96 + offs_32).to(
+            tl.int64
+        )
+        load2 = tl.minimum(tok2, num_valid_tokens - 1)
+        load3 = tl.minimum(tok3, num_valid_tokens - 1)
+        a_ptrs2 = a_ptr + (load2[:, None] // top_k * stride_am) + offs_k[None, :]
+        a_ptrs3 = a_ptr + (load3[:, None] // top_k * stride_am) + offs_k[None, :]
+
+    b_base = b_ptr + off_expert * stride_be + offs_k[:, None]
+    b_ptrs0 = b_base + (pid_n * BLOCK_N + offs_32)[None, :] * stride_bn
+    b_ptrs1 = b_base + (pid_n * BLOCK_N + 32 + offs_32)[None, :] * stride_bn
+    b_ptrs2 = b_base + (N_out + pid_n * BLOCK_N + offs_32)[None, :] * stride_bn
+    b_ptrs3 = b_base + (N_out + pid_n * BLOCK_N + 32 + offs_32)[None, :] * stride_bn
+
     a_smem = tle.gpu.alloc((BLOCK_M // 32, 32, BLOCK_K), a_ptr.dtype.element_ty)
     b_smem = tle.gpu.alloc((4, BLOCK_K, 32), b_ptr.dtype.element_ty)
-    acc = tl.zeros((BLOCK_M, BLOCK_N * 2), dtype=tl.float32)
 
-    a_ptrs0 = tle.extract_tile(a_ptrs, (0, 0), [32, BLOCK_K])
-    tle.gpu.metax.async_copy_global_to_local(a_ptrs0, a_smem.slot(0))
-    b_ptrs0 = tle.extract_tile(b_ptrs, (0, 0), [BLOCK_K, 32])
-    tle.gpu.metax.async_copy_global_to_local(b_ptrs0, b_smem.slot(0))
-    a_ptrs1 = tle.extract_tile(a_ptrs, (1, 0), [32, BLOCK_K])
-    tle.gpu.metax.async_copy_global_to_local(a_ptrs1, a_smem.slot(1))
-    b_ptrs1 = tle.extract_tile(b_ptrs, (0, 1), [BLOCK_K, 32])
-    tle.gpu.metax.async_copy_global_to_local(b_ptrs1, b_smem.slot(1))
+    num_k_tiles = tl.cdiv(K, BLOCK_K)
+    has_first = num_k_tiles > 0
+    a_load_mask = tl.full((32, BLOCK_K), has_first, tl.int1)
+    b_load_mask = tl.full((BLOCK_K, 32), has_first, tl.int1)
+    tle.gpu.copy(
+        a_ptrs0, a_smem.slot(0), [32, BLOCK_K], mask=a_load_mask, is_async=True
+    )
+    tle.gpu.copy(
+        b_ptrs0, b_smem.slot(0), [BLOCK_K, 32], mask=b_load_mask, is_async=True
+    )
+    tle.gpu.async_commit_group()
+    tle.gpu.copy(
+        a_ptrs1, a_smem.slot(1), [32, BLOCK_K], mask=a_load_mask, is_async=True
+    )
+    tle.gpu.copy(
+        b_ptrs1, b_smem.slot(1), [BLOCK_K, 32], mask=b_load_mask, is_async=True
+    )
+    tle.gpu.async_commit_group()
     if BLOCK_M == 128:
-        a_ptrs2 = tle.extract_tile(a_ptrs, (2, 0), [32, BLOCK_K])
-        tle.gpu.metax.async_copy_global_to_local(a_ptrs2, a_smem.slot(2))
-    b_ptrs2 = tle.extract_tile(b_ptrs, (0, 2), [BLOCK_K, 32])
-    tle.gpu.metax.async_copy_global_to_local(b_ptrs2, b_smem.slot(2))
-    if BLOCK_M == 128:
-        a_ptrs3 = tle.extract_tile(a_ptrs, (3, 0), [32, BLOCK_K])
-        tle.gpu.metax.async_copy_global_to_local(a_ptrs3, a_smem.slot(3))
-    b_ptrs3 = tle.extract_tile(b_ptrs, (0, 3), [BLOCK_K, 32])
-    tle.gpu.metax.async_copy_global_to_local(b_ptrs3, b_smem.slot(3))
-    tle.gpu.metax.gvm_arrive(12 if BLOCK_M == 128 else 0)
-    tle.gpu.metax.barrier()
-
-    a_step = tl.full((BLOCK_M, BLOCK_K), BLOCK_K, tl.int32)
-    b_step = tl.full((BLOCK_K, BLOCK_N * 2), BLOCK_K, tl.int32)
+        tle.gpu.copy(
+            a_ptrs2, a_smem.slot(2), [32, BLOCK_K], mask=a_load_mask, is_async=True
+        )
+        tle.gpu.copy(
+            b_ptrs2, b_smem.slot(2), [BLOCK_K, 32], mask=b_load_mask, is_async=True
+        )
+        tle.gpu.async_commit_group()
+        tle.gpu.copy(
+            a_ptrs3, a_smem.slot(3), [32, BLOCK_K], mask=a_load_mask, is_async=True
+        )
+        tle.gpu.copy(
+            b_ptrs3, b_smem.slot(3), [BLOCK_K, 32], mask=b_load_mask, is_async=True
+        )
+        tle.gpu.async_commit_group()
+        tle.gpu.async_wait_group(3)
+        tle.gpu.metax.barrier()
+    else:
+        tle.gpu.copy(
+            b_ptrs2, b_smem.slot(2), [BLOCK_K, 32], mask=b_load_mask, is_async=True
+        )
+        tle.gpu.async_commit_group()
+        tle.gpu.copy(
+            b_ptrs3, b_smem.slot(3), [BLOCK_K, 32], mask=b_load_mask, is_async=True
+        )
+        tle.gpu.async_commit_group()
+        tle.gpu.async_wait_group(0)
+        tle.gpu.metax.barrier()
     a0 = a_smem.slot(0).load()
     b0 = b_smem.slot(0).load()
-    tle.gpu.metax.gvm_arrive(8 if BLOCK_M == 128 else 0)
+    if BLOCK_M == 128:
+        tle.gpu.async_wait_group(2)
+    else:
+        tle.gpu.async_wait_group(0)
     tle.gpu.metax.barrier_shared()
     a1 = a_smem.slot(1).load()
     b1 = b_smem.slot(1).load()
 
-    num_k_tiles = tl.cdiv(K, BLOCK_K)
-    a_next_offsets = a_offsets + a_step
-    b_next_offsets = b_offsets + b_step
+    a_next0 = a_ptrs0 + BLOCK_K
+    a_next1 = a_ptrs1 + BLOCK_K
+    a_next2 = a_ptrs2 + BLOCK_K
+    a_next3 = a_ptrs3 + BLOCK_K
+    b_next0 = b_ptrs0 + BLOCK_K
+    b_next1 = b_ptrs1 + BLOCK_K
+    b_next2 = b_ptrs2 + BLOCK_K
+    b_next3 = b_ptrs3 + BLOCK_K
     has_second = 1 < num_k_tiles
-    first_next_a_mask = tl.full((BLOCK_M, BLOCK_K), has_second, tl.int1)
-    a_next_ptrs0 = tle.extract_tile(a_ptr + a_next_offsets, (0, 0), [32, BLOCK_K])
-    a_next_mask0 = tle.extract_tile(first_next_a_mask, (0, 0), [32, BLOCK_K])
-    tle.gpu.metax.async_copy_global_to_local(
-        a_next_ptrs0, a_smem.slot(0), mask=a_next_mask0
+    first_next_a_mask = tl.full((32, BLOCK_K), has_second, tl.int1)
+    tle.gpu.copy(
+        a_next0, a_smem.slot(0), [32, BLOCK_K], mask=first_next_a_mask, is_async=True
     )
 
-    loop_acc = acc
+    c00 = tl.full((32, 32), 0, tl.float32)
+    c01 = tl.full((32, 32), 0, tl.float32)
+    c02 = tl.full((32, 32), 0, tl.float32)
+    c03 = tl.full((32, 32), 0, tl.float32)
+    c10 = tl.full((32, 32), 0, tl.float32)
+    c11 = tl.full((32, 32), 0, tl.float32)
+    c12 = tl.full((32, 32), 0, tl.float32)
+    c13 = tl.full((32, 32), 0, tl.float32)
+    if BLOCK_M == 128:
+        c20 = tl.full((32, 32), 0, tl.float32)
+        c21 = tl.full((32, 32), 0, tl.float32)
+        c22 = tl.full((32, 32), 0, tl.float32)
+        c23 = tl.full((32, 32), 0, tl.float32)
+        c30 = tl.full((32, 32), 0, tl.float32)
+        c31 = tl.full((32, 32), 0, tl.float32)
+        c32 = tl.full((32, 32), 0, tl.float32)
+        c33 = tl.full((32, 32), 0, tl.float32)
+
     loop_a0 = a0
     loop_b0 = b0
     loop_a1 = a1
     loop_b1 = b1
-    loop_a_next_offsets = a_next_offsets
-    loop_b_next_offsets = b_next_offsets
     loop_counter = 0
     for _ in range(0, num_k_tiles):
         next_k = loop_counter + 1
         has_next = next_k < num_k_tiles
-        c00 = tle.extract_tile(loop_acc, (0, 0), [32, 32])
-        c01 = tle.extract_tile(loop_acc, (0, 1), [32, 32])
-        c02 = tle.extract_tile(loop_acc, (0, 2), [32, 32])
-        c03 = tle.extract_tile(loop_acc, (0, 3), [32, 32])
-        c10 = tle.extract_tile(loop_acc, (1, 0), [32, 32])
-        c11 = tle.extract_tile(loop_acc, (1, 1), [32, 32])
-        c12 = tle.extract_tile(loop_acc, (1, 2), [32, 32])
-        c13 = tle.extract_tile(loop_acc, (1, 3), [32, 32])
-        if BLOCK_M == 128:
-            c20 = tle.extract_tile(loop_acc, (2, 0), [32, 32])
-            c21 = tle.extract_tile(loop_acc, (2, 1), [32, 32])
-            c22 = tle.extract_tile(loop_acc, (2, 2), [32, 32])
-            c23 = tle.extract_tile(loop_acc, (2, 3), [32, 32])
-            c30 = tle.extract_tile(loop_acc, (3, 0), [32, 32])
-            c31 = tle.extract_tile(loop_acc, (3, 1), [32, 32])
-            c32 = tle.extract_tile(loop_acc, (3, 2), [32, 32])
-            c33 = tle.extract_tile(loop_acc, (3, 3), [32, 32])
+        next_a_mask = tl.full((32, BLOCK_K), has_next, tl.int1)
+        next_b_mask = tl.full((BLOCK_K, 32), has_next, tl.int1)
 
-        a_next_ptrs = a_ptr + loop_a_next_offsets
-        b_next_ptrs = b_ptr + loop_b_next_offsets
-        a_next_next_offsets = loop_a_next_offsets + a_step
-        b_next_next_offsets = loop_b_next_offsets + b_step
-        next_a_mask = tl.full((BLOCK_M, BLOCK_K), has_next, tl.int1)
-        next_b_mask = tl.full((BLOCK_K, BLOCK_N * 2), has_next, tl.int1)
-        b_next_ptrs0 = tle.extract_tile(b_next_ptrs, (0, 0), [BLOCK_K, 32])
-        b_next_mask0 = tle.extract_tile(next_b_mask, (0, 0), [BLOCK_K, 32])
-        tle.gpu.metax.async_copy_global_to_local(
-            b_next_ptrs0, b_smem.slot(0), mask=b_next_mask0
+        tle.gpu.copy(
+            b_next0, b_smem.slot(0), [BLOCK_K, 32], mask=next_b_mask, is_async=True
         )
+        tle.gpu.async_commit_group()
 
-        c00 = tl.dot(loop_a0, loop_b0, c00, input_precision="tf32")
+        c00 = _metax_tle_dot(loop_a0, loop_b0, c00)
         tle.gpu.metax.iglp(config_2=2, config_5=1, config_6=2)
-        tle.gpu.metax.gvm_arrive(8 if BLOCK_M == 128 else 0)
+        if BLOCK_M == 128:
+            tle.gpu.async_wait_group(2)
+        else:
+            tle.gpu.async_wait_group(0)
         tle.gpu.metax.barrier_shared()
         b2 = b_smem.slot(2).load()
         if BLOCK_M == 128:
             a2 = a_smem.slot(2).load()
 
-        a_next_ptrs1 = tle.extract_tile(a_next_ptrs, (1, 0), [32, BLOCK_K])
-        a_next_mask1 = tle.extract_tile(next_a_mask, (1, 0), [32, BLOCK_K])
-        tle.gpu.metax.async_copy_global_to_local(
-            a_next_ptrs1, a_smem.slot(1), mask=a_next_mask1
+        tle.gpu.copy(
+            a_next1, a_smem.slot(1), [32, BLOCK_K], mask=next_a_mask, is_async=True
         )
-        b_next_ptrs1 = tle.extract_tile(b_next_ptrs, (0, 1), [BLOCK_K, 32])
-        b_next_mask1 = tle.extract_tile(next_b_mask, (0, 1), [BLOCK_K, 32])
-        tle.gpu.metax.async_copy_global_to_local(
-            b_next_ptrs1, b_smem.slot(1), mask=b_next_mask1
+        tle.gpu.copy(
+            b_next1, b_smem.slot(1), [BLOCK_K, 32], mask=next_b_mask, is_async=True
         )
+        tle.gpu.async_commit_group()
 
-        c10 = tl.dot(loop_a1, loop_b0, c10, input_precision="tf32")
-        c01 = tl.dot(loop_a0, loop_b1, c01, input_precision="tf32")
-        c11 = tl.dot(loop_a1, loop_b1, c11, input_precision="tf32")
+        c10 = _metax_tle_dot(loop_a1, loop_b0, c10)
+        c01 = _metax_tle_dot(loop_a0, loop_b1, c01)
+        c11 = _metax_tle_dot(loop_a1, loop_b1, c11)
         tle.gpu.metax.iglp(config_0=2, config_2=2, config_5=1, config_6=7, config_7=8)
-        tle.gpu.metax.gvm_arrive(8 if BLOCK_M == 128 else 0)
+        if BLOCK_M == 128:
+            tle.gpu.async_wait_group(2)
+        else:
+            tle.gpu.async_wait_group(0)
         tle.gpu.metax.barrier_shared()
         if BLOCK_M == 128:
             a3 = a_smem.slot(3).load()
         b3 = b_smem.slot(3).load()
 
         if BLOCK_M == 128:
-            a_next_ptrs2 = tle.extract_tile(a_next_ptrs, (2, 0), [32, BLOCK_K])
-            a_next_mask2 = tle.extract_tile(next_a_mask, (2, 0), [32, BLOCK_K])
-            tle.gpu.metax.async_copy_global_to_local(
-                a_next_ptrs2, a_smem.slot(2), mask=a_next_mask2
+            tle.gpu.copy(
+                a_next2, a_smem.slot(2), [32, BLOCK_K], mask=next_a_mask, is_async=True
             )
-        b_next_ptrs2 = tle.extract_tile(b_next_ptrs, (0, 2), [BLOCK_K, 32])
-        b_next_mask2 = tle.extract_tile(next_b_mask, (0, 2), [BLOCK_K, 32])
-        tle.gpu.metax.async_copy_global_to_local(
-            b_next_ptrs2, b_smem.slot(2), mask=b_next_mask2
+        tle.gpu.copy(
+            b_next2, b_smem.slot(2), [BLOCK_K, 32], mask=next_b_mask, is_async=True
         )
+        tle.gpu.async_commit_group()
 
         if BLOCK_M == 128:
-            c20 = tl.dot(a2, loop_b0, c20, input_precision="tf32")
-            c21 = tl.dot(a2, loop_b1, c21, input_precision="tf32")
-        c02 = tl.dot(loop_a0, b2, c02, input_precision="tf32")
-        c12 = tl.dot(loop_a1, b2, c12, input_precision="tf32")
+            c20 = _metax_tle_dot(a2, loop_b0, c20)
+            c21 = _metax_tle_dot(a2, loop_b1, c21)
+        c02 = _metax_tle_dot(loop_a0, b2, c02)
+        c12 = _metax_tle_dot(loop_a1, b2, c12)
         if BLOCK_M == 128:
-            c22 = tl.dot(a2, b2, c22, input_precision="tf32")
+            c22 = _metax_tle_dot(a2, b2, c22)
         tle.gpu.metax.iglp(config_2=2, config_5=1, config_6=5)
-        tle.gpu.metax.gvm_arrive(8 if BLOCK_M == 128 else 0)
+        if BLOCK_M == 128:
+            tle.gpu.async_wait_group(2)
+        else:
+            tle.gpu.async_wait_group(0)
         tle.gpu.metax.barrier_shared()
         tle.gpu.metax.iglp(config_2=2, config_5=1, config_6=5)
 
         if BLOCK_M == 128:
-            a_next_ptrs3 = tle.extract_tile(a_next_ptrs, (3, 0), [32, BLOCK_K])
-            a_next_mask3 = tle.extract_tile(next_a_mask, (3, 0), [32, BLOCK_K])
-            tle.gpu.metax.async_copy_global_to_local(
-                a_next_ptrs3, a_smem.slot(3), mask=a_next_mask3
+            tle.gpu.copy(
+                a_next3, a_smem.slot(3), [32, BLOCK_K], mask=next_a_mask, is_async=True
             )
-        b_next_ptrs3 = tle.extract_tile(b_next_ptrs, (0, 3), [BLOCK_K, 32])
-
-        if BLOCK_M == 128:
-            c30 = tl.dot(a3, loop_b0, c30, input_precision="tf32")
-        c03 = tl.dot(loop_a0, b3, c03, input_precision="tf32")
+            c30 = _metax_tle_dot(a3, loop_b0, c30)
+        c03 = _metax_tle_dot(loop_a0, b3, c03)
         tle.gpu.metax.sched_bound()
         a0_next = a_smem.slot(0).load()
         b0_next = b_smem.slot(0).load()
         if BLOCK_M == 128:
-            c31 = tl.dot(a3, loop_b1, c31, input_precision="tf32")
-        c13 = tl.dot(loop_a1, b3, c13, input_precision="tf32")
+            c31 = _metax_tle_dot(a3, loop_b1, c31)
+        c13 = _metax_tle_dot(loop_a1, b3, c13)
         tle.gpu.metax.iglp(config_2=2, config_5=1, config_6=5)
-        b_next_mask3 = tle.extract_tile(next_b_mask, (0, 3), [BLOCK_K, 32])
-        tle.gpu.metax.async_copy_global_to_local(
-            b_next_ptrs3, b_smem.slot(3), mask=b_next_mask3
+        tle.gpu.copy(
+            b_next3, b_smem.slot(3), [BLOCK_K, 32], mask=next_b_mask, is_async=True
         )
+        tle.gpu.async_commit_group()
 
         if BLOCK_M == 128:
-            c32 = tl.dot(a3, b2, c32, input_precision="tf32")
-        tle.gpu.metax.gvm_arrive(8 if BLOCK_M == 128 else 0)
+            c32 = _metax_tle_dot(a3, b2, c32)
+        if BLOCK_M == 128:
+            tle.gpu.async_wait_group(2)
+        else:
+            tle.gpu.async_wait_group(0)
         tle.gpu.metax.barrier_shared()
         a1_next = a_smem.slot(1).load()
         b1_next = b_smem.slot(1).load()
 
         next_next_k = loop_counter + 2
         has_next_next = next_next_k < num_k_tiles
-        next_next_a_mask = tl.full((BLOCK_M, BLOCK_K), has_next_next, tl.int1)
-        a_next_next_ptrs0 = tle.extract_tile(
-            a_ptr + a_next_next_offsets, (0, 0), [32, BLOCK_K]
-        )
-        a_next_next_mask0 = tle.extract_tile(next_next_a_mask, (0, 0), [32, BLOCK_K])
-        tle.gpu.metax.async_copy_global_to_local(
-            a_next_next_ptrs0, a_smem.slot(0), mask=a_next_next_mask0
+        next_next_a_mask = tl.full((32, BLOCK_K), has_next_next, tl.int1)
+        tle.gpu.copy(
+            a_next0 + BLOCK_K,
+            a_smem.slot(0),
+            [32, BLOCK_K],
+            mask=next_next_a_mask,
+            is_async=True,
         )
 
         if BLOCK_M == 128:
-            c23 = tl.dot(a2, b3, c23, input_precision="tf32")
+            c23 = _metax_tle_dot(a2, b3, c23)
         tle.gpu.metax.iglp(config_0=2, config_2=2, config_5=1, config_6=5, config_7=0)
         if BLOCK_M == 128:
-            c33 = tl.dot(a3, b3, c33, input_precision="tf32")
+            c33 = _metax_tle_dot(a3, b3, c33)
 
-        loop_acc = tle.insert_tile(loop_acc, c00, (0, 0))
-        loop_acc = tle.insert_tile(loop_acc, c01, (0, 1))
-        loop_acc = tle.insert_tile(loop_acc, c02, (0, 2))
-        loop_acc = tle.insert_tile(loop_acc, c03, (0, 3))
-        loop_acc = tle.insert_tile(loop_acc, c10, (1, 0))
-        loop_acc = tle.insert_tile(loop_acc, c11, (1, 1))
-        loop_acc = tle.insert_tile(loop_acc, c12, (1, 2))
-        loop_acc = tle.insert_tile(loop_acc, c13, (1, 3))
-        if BLOCK_M == 128:
-            loop_acc = tle.insert_tile(loop_acc, c20, (2, 0))
-            loop_acc = tle.insert_tile(loop_acc, c21, (2, 1))
-            loop_acc = tle.insert_tile(loop_acc, c22, (2, 2))
-            loop_acc = tle.insert_tile(loop_acc, c23, (2, 3))
-            loop_acc = tle.insert_tile(loop_acc, c30, (3, 0))
-            loop_acc = tle.insert_tile(loop_acc, c31, (3, 1))
-            loop_acc = tle.insert_tile(loop_acc, c32, (3, 2))
-            loop_acc = tle.insert_tile(loop_acc, c33, (3, 3))
         loop_a0 = a0_next
         loop_b0 = b0_next
         loop_a1 = a1_next
         loop_b1 = b1_next
-        loop_a_next_offsets = a_next_next_offsets
-        loop_b_next_offsets = b_next_next_offsets
+        a_next0 = a_next0 + BLOCK_K
+        a_next1 = a_next1 + BLOCK_K
+        a_next2 = a_next2 + BLOCK_K
+        a_next3 = a_next3 + BLOCK_K
+        b_next0 = b_next0 + BLOCK_K
+        b_next1 = b_next1 + BLOCK_K
+        b_next2 = b_next2 + BLOCK_K
+        b_next3 = b_next3 + BLOCK_K
         loop_counter = next_k
-    acc = loop_acc
-    tle.gpu.metax.gvm_arrive(0)
+
+    tle.gpu.async_commit_group()
+    tle.gpu.async_wait_group(0)
     tle.gpu.metax.barrier_shared()
+    row0 = _metax_tle_join_columns(
+        _metax_tle_join_columns(c00, c01), _metax_tle_join_columns(c02, c03)
+    )
+    row1 = _metax_tle_join_columns(
+        _metax_tle_join_columns(c10, c11), _metax_tle_join_columns(c12, c13)
+    )
+    if BLOCK_M == 128:
+        row2 = _metax_tle_join_columns(
+            _metax_tle_join_columns(c20, c21), _metax_tle_join_columns(c22, c23)
+        )
+        row3 = _metax_tle_join_columns(
+            _metax_tle_join_columns(c30, c31), _metax_tle_join_columns(c32, c33)
+        )
+        acc = _metax_tle_join_rows(
+            _metax_tle_join_rows(row0, row1), _metax_tle_join_rows(row2, row3)
+        )
+    else:
+        acc = _metax_tle_join_rows(row0, row1)
 
     gate_up = tl.trans(tl.reshape(acc, (BLOCK_M, 2, BLOCK_N)), 0, 2, 1)
     gate, up = tl.split(gate_up)
@@ -1281,28 +1357,6 @@ def _apply_metax_measured_config(
     topk: int,
     dtype: str | None,
 ) -> dict[str, Any]:
-    if (
-        dtype == "bf16"
-        and (E, N, K, topk) == (256, 2048, 128, 8)
-        and M in (1036, 4108, 4435, 13422, 16384)
-        and _get_device_name() == "MetaX_C550"
-        and fused_moe_tle_available()
-    ):
-        # Match the GEMM1 route tile height. For K=128, a fixed transposed
-        # layout with four async stages beats the layout-tuned basic pipeline.
-        config.pop("pipeline_load_num", None)
-        config.update(
-            BLOCK_SIZE_M=64 if M == 1036 else 128,
-            BLOCK_SIZE_N=128,
-            BLOCK_SIZE_K=64,
-            GROUP_SIZE_M=4,
-            num_warps=4,
-            num_stages=4,
-            pipeline="cpasync",
-            SWAP_AB=True,
-        )
-        return config
-
     # Pure-Triton stage configs measured on MC550 in November 2026.
     selection = None
     if dtype == "bf16":
@@ -1436,7 +1490,7 @@ def _apply_metax_measured_config(
                     PAIR_GATE_UP_DOT=True,
                     METAX_TLE_GEMM1=True,
                 )
-            if (N, K) == (2048, 512) and M != 1036:
+            if (N, K) == (2048, 512):
                 config["BLOCK_SIZE_M"] = 128
                 config["METAX_TLE_GEMM2"] = True
             if (N, K) == (256, 2048) and M == 13422:
