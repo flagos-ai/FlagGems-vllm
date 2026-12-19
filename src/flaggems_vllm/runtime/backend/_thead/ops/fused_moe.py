@@ -1756,7 +1756,7 @@ def _run_grouped_int8(
         top_k,
         out,
         cfg,
-        True,
+        _HAS_TLE,
         align_bm=align_bm,
     )
 
@@ -2406,13 +2406,20 @@ def _use_gemm2_int32(
 # INT8 grouped MoE pipeline (inlined; previously fused_moe_int8_grouped.py)
 
 
-try:
-    import triton.experimental.tle.language as _tle
+# TLE primitive actually used by the THead INT8 grouped GEMMs.
+_THEAD_TLE_FEATURES = ("load",)
 
-    _HAS_TLE = True
-except Exception:  # pragma: no cover
+try:
+    import triton.experimental.tle as tle_api
+    import triton.experimental.tle.language as _tle
+except Exception:  # pragma: no cover - older FlagTree builds
+    tle_api = None
     _tle = None
     _HAS_TLE = False
+else:
+    _HAS_TLE = bool(tle_api.is_tle_supported(_THEAD_TLE_FEATURES))
+    if not _HAS_TLE:
+        _tle = None
 
 
 @triton.jit

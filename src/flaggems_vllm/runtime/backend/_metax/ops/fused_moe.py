@@ -34,8 +34,10 @@ import triton
 import triton.language as tl
 
 try:
+    import triton.experimental.tle as tle_api
     import triton.experimental.tle.language as tle
 except ImportError:
+    tle_api = None
     tle = None
 import yaml
 from triton.language.extra import libdevice
@@ -68,25 +70,28 @@ def _metax_layout_tuned_kernel(kernel):
     return triton.layout_tune()(kernel)
 
 
+# TLE primitives actually used by the MetaX TLE GEMM kernels.
+_METAX_TLE_FEATURES = (
+    "gpu.alloc",
+    "gpu.buffered_tensor.slot",
+    "gpu.buffered_tensor.load",
+    "gpu.copy",
+    "gpu.async_commit_group",
+    "gpu.async_wait_group",
+    "gpu.metax.barrier",
+    "gpu.metax.barrier_shared",
+    "gpu.metax.iglp",
+    "gpu.metax.sched_bound",
+)
+
+
 @functools.lru_cache(maxsize=1)
 def fused_moe_tle_available() -> bool:
-    if not hasattr(triton, "layout_tune"):
+    if not _metax_layout_tune_available():
         return False
-    try:
-        from triton._common_ir import ENABLED
-    except ImportError:
+    if tle_api is None or not hasattr(tle_api, "is_tle_supported"):
         return False
-    return bool(
-        tle is not None
-        and ENABLED
-        and hasattr(tle.gpu, "copy")
-        and hasattr(tle.gpu, "async_commit_group")
-        and hasattr(tle.gpu, "async_wait_group")
-        and hasattr(tle.gpu.metax, "barrier")
-        and hasattr(tle.gpu.metax, "barrier_shared")
-        and hasattr(tle.gpu.metax, "iglp")
-        and hasattr(tle.gpu.metax, "sched_bound")
-    )
+    return bool(tle_api.is_tle_supported(_METAX_TLE_FEATURES))
 
 
 @triton.jit
