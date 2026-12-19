@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared tests for the public NVIDIA and Hygon MegaMoE entry points."""
+"""Shared tests for the public NVIDIA, Hygon and Ascend MegaMoE entry points."""
 
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ from dataclasses import FrozenInstanceError, dataclass, fields
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
+from unittest import TestCase
 
 _IS_ACCURACY_WORKER = "--accuracy-worker" in sys.argv
 _IS_INT8_HYGON_ACCURACY_WORKER = "--int8-hygon-accuracy-worker" in sys.argv
@@ -59,6 +60,7 @@ import flaggems_vllm  # noqa: E402
 from baseline import megamoe_fp8 as _fp8_baseline  # noqa: E402
 from baseline import megamoe_int8 as _int8_baseline  # noqa: E402
 
+_IS_ASCEND = flaggems_vllm.vendor_name == "ascend"
 if flaggems_vllm.vendor_name == "nvidia":
     from flaggems_vllm.runtime.backend._nvidia.hopper.ops import (  # noqa: E402
         megamoe as hopper_megamoe,
@@ -67,10 +69,16 @@ else:
     hopper_megamoe = None
 from flaggems_vllm.testing.megamoe import StandaloneNvshmem  # noqa: E402
 from flaggems_vllm.testing.megamoe import (  # noqa: E402
+    ascend_reference,
+    check_ascend_output,
     configure_descriptor_allocator,
     interleave_l1_gate_up_rows,
+    make_ascend_inputs,
     make_context,
     pool_tokens,
+    require_ascend,
+    run_ascend_workers,
+    shmem_rendezvous,
 )
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle  # noqa: E402
 
@@ -1005,6 +1013,233 @@ def test_hygon_megamoe_prepack_axes():
         assert w.is_contiguous()
         assert w.shape == (2, original.shape[-1] // 128, original.shape[1], 128)
         assert torch.equal(w.transpose(1, 2).reshape_as(original), original)
+
+
+@pytest.mark.skipif(not _IS_ASCEND, reason="requires Ascend")
+def test_megamoe_is_exported():
+    require_ascend(1)
+    import flaggems_vllm as fg
+    from flaggems_vllm.runtime.backend._ascend.ops.megamoe import (
+        megamoe,
+        prepare_megamoe,
+    )
+
+    assert fg.megamoe is megamoe
+    assert fg.prepare_megamoe is prepare_megamoe
+    assert {"megamoe", "prepare_megamoe"}.isdisjoint(fg.ops.__all__)
+
+
+@pytest.mark.skipif(not _IS_ASCEND, reason="requires Ascend")
+@pytest.mark.parametrize("ep", [2, 4], ids=["ep2", "ep4"])
+def test_megamoe_accuracy(tmp_path, ep):
+    require_ascend(ep)
+    run_ascend_workers(ep, __name__, tmp_path)
+    expected = sorted(
+        (name, f"torch.{dtype}", graph)
+        for name, tokens, _, _, _, _, strided, _ in _ASCEND_CASES
+        for dtype in ("float32", "bfloat16", "float16")
+        if name == "strided" or dtype == "float32"
+        for graph in ((False, True) if strided and tokens else (False,))
+    )
+    for rank in range(ep):
+        report = json.loads((tmp_path / f"rank{rank}.json").read_text())
+        assert sorted((r["case"], r["dtype"], r["graph"]) for r in report) == expected
+
+
+# name, tokens, hidden, intermediate, local experts, topk, strided, ragged
+_ASCEND_CASES = [
+    ("aligned", 7, 256, 128, 2, 2, False, False),
+    ("strided", 7, 257, 129, 2, 2, True, False),
+    ("tiny", 1, 1, 1, 2, 1, True, False),
+    ("empty", 0, 257, 129, 2, 2, True, False),
+    ("ragged", 7, 257, 129, 2, 2, True, True),
+    ("wide_topk", 1, 256, 128, 20, 33, True, False),
+    ("large_tokens", 16385, 256, 128, 1, 1, False, False),
+    ("balanced", 7, 256, 128, 2, 2, False, False),
+    ("remote", 7, 256, 128, 2, 2, False, False),
+    ("hotspot", 7, 256, 128, 2, 2, False, False),
+    ("atomic", 128, 256, 128, 2, 2, False, False),
+]
+
+
+def _strided(value):
+    import torch
+
+    backing = torch.empty(
+        (value.shape[1] * 2, value.shape[0] * 2), dtype=value.dtype, device=value.device
+    )
+    view = backing[::2, ::2].t()
+    view.copy_(value)
+    return view
+
+
+def _check_ascend_layers(fg, group, rank, ep):
+    """The worker owns SHMEM, each layer owns weights, one workspace runs both."""
+    from contextlib import closing
+    from unittest.mock import patch
+
+    import shmem
+
+    shape = (64 if ep == 2 else 7, 512, 512, 2 * ep, 2, ep)
+    x, ids, probs, w1, w2 = make_ascend_inputs(shape, 0, rank)
+    attr = shmem.InitAttr()
+    attr.my_rank, attr.n_ranks = rank, ep
+    attr.local_mem_size = 128 << 20
+    attr.ip_port = shmem_rendezvous()
+    attr.option_attr.data_op_engine_type = shmem.OpEngineType.MTE
+    shmem.set_conf_store_tls(False, "")
+    status = shmem.aclshmem_init(attr)
+    assert status == 0
+    try:
+        opts = dict(group=group, capacity_tokens=4096, topk=shape[4], rendezvous=None)
+        # One wrong PE must reject the borrowed heap on every rank.
+        with patch.object(shmem, "my_pe", return_value=1 if rank == 0 else rank):
+            with pytest.raises(ValueError, match="SHMEM rank"):
+                fg.prepare_megamoe(w1, w2, **opts)
+        with closing(fg.prepare_megamoe(w1, w2, **opts)) as ws:
+            # Another arena on the same worker must not finalize our heap.
+            with closing(fg.prepare_megamoe(w1, w2, **opts)) as other:
+                assert other.returned.data_ptr() != ws.returned.data_ptr()
+            small = x[:1], ids[:1], probs[:1]
+            ws.compile(*small)
+            assert ws.local_slots.numel() == ep * shape[4] * shape[1]
+            assert ws.merged_packed.shape == (64, shape[1])
+            assert ws.merged_headers.shape == (64, 8)
+
+            def scratch_ptrs():
+                return (
+                    ws.merged_packed.data_ptr(),
+                    ws.merged_headers.data_ptr(),
+                    ws.local_slots.data_ptr(),
+                )
+
+            inputs = (*small, w1[::-1], w2[::-1])
+            layer = ws.pack_weights(*inputs[3:])
+            graph = torch.npu.NPUGraph()
+            try:
+                with torch.npu.graph(graph):
+                    captured = fg.megamoe(*small, ws, weights=layer)
+                # Grow past the atomic threshold and route every token to rank 0.
+                ws.compile(x, ids, probs)
+                assert ws.local_slots.numel() == ep * opts["capacity_tokens"] * shape[1]
+                assert ws.merged_packed.shape[0] == ws._max_pool_rows > ws.pool_rows
+                assert ws.merged_headers.shape == (ws._max_pool_rows, 8)
+                grown = scratch_ptrs()
+                ws.compile(x, ids, probs)
+                assert scratch_ptrs() == grown
+                ids.copy_(torch.arange(shape[4], device=ids.device, dtype=ids.dtype))
+                reference = (x, ids, probs, w1, w2)
+                check_ascend_output(
+                    fg.megamoe(x, ids, probs, ws),
+                    ascend_reference(reference, shape, rank),
+                    reference,
+                )
+                x.mul_(0.5)
+                ids.add_(shape[4])
+                graph.replay()
+                torch.npu.synchronize()
+                check_ascend_output(
+                    captured, ascend_reference(inputs, (1, *shape[1:]), rank), inputs
+                )
+            finally:
+                graph.reset()
+        assert shmem.aclshmemx_init_status() == shmem.InitStatus.INITIALIZED
+    finally:
+        shmem.aclshmem_finalize()
+
+
+def _run_ascend_accuracy_worker(directory):
+    import torch.distributed as dist
+    import torch_npu  # noqa: F401
+
+    rank = int(os.environ["LOCAL_RANK"])
+    torch.npu.set_device(rank)
+    dist.init_process_group("hccl")
+    import flaggems_vllm as fg
+    from tests.accuracy_utils import gems_log_logger, gems_log_prefix
+
+    ep = dist.get_world_size()
+    entry = fg.megamoe
+    dispatch_log = f"{gems_log_prefix(entry)} MEGAMOE"
+    records = []
+    try:
+        for name, tokens, h, i, e, k, layout, ragged in _ASCEND_CASES:
+            t = 0 if ragged and rank == 0 else tokens
+            shape = (t, h, i, e * ep, k, ep)
+            x, ids, probabilities, w1, w2 = make_ascend_inputs(
+                shape,
+                0,
+                rank,
+                name if name in ("balanced", "remote", "hotspot") else "random",
+            )
+            if layout:
+                x, ids = _strided(x), _strided(ids.long())
+                w1, w2 = ([_strided(w) for w in values] for values in (w1, w2))
+            if name == "aligned":
+                with pytest.raises(ValueError, match="capacity_tokens"):
+                    fg.prepare_megamoe(
+                        w1, w2, group=dist.group.WORLD, capacity_tokens=0, topk=shape[4]
+                    )
+            ws = fg.prepare_megamoe(
+                w1,
+                w2,
+                group=dist.group.WORLD,
+                capacity_tokens=max(1, tokens),
+                topk=shape[4],
+                rendezvous=shmem_rendezvous(),
+            )
+            try:
+                if name == "aligned":
+                    with pytest.raises(RuntimeError, match="compile collectively"):
+                        entry(x, ids, probabilities, ws)
+                dtypes = (
+                    (torch.float32, torch.bfloat16, torch.float16)
+                    if name == "strided"
+                    else (torch.float32,)
+                )
+                for dtype in dtypes:
+                    probs = probabilities.to(dtype)
+                    if layout:
+                        probs = _strided(probs)
+                    inputs = (x, ids, probs, w1, w2)
+                    ws.compile(x, ids, probs)
+                    with TestCase().assertLogs(gems_log_logger(entry), "DEBUG") as logs:
+                        result = entry(x, ids, probs, ws)
+                    assert dispatch_log in [
+                        record.getMessage() for record in logs.records
+                    ]
+                    torch.npu.synchronize()
+                    check = check_ascend_output(
+                        result, ascend_reference(inputs, shape, rank), inputs
+                    )
+                    records.append(
+                        dict(case=name, dtype=str(dtype), graph=False, **check)
+                    )
+                    if layout and tokens:
+                        graph = torch.npu.NPUGraph()
+                        with torch.npu.graph(graph):
+                            result = entry(x, ids, probs, ws)
+                        x.mul_(0.5)
+                        ids.add_(1).remainder_(e * ep)
+                        probs.mul_(0.75)
+                        expected = ascend_reference(inputs, shape, rank)
+                        graph.replay()
+                        torch.npu.synchronize()
+                        check = check_ascend_output(result, expected, inputs)
+                        records.append(
+                            dict(case=name, dtype=str(dtype), graph=True, **check)
+                        )
+                        del result, graph
+                    assert not bool(ws.errors.any())
+                with pytest.raises(NotImplementedError, match="rank-two strided"):
+                    entry(x.flatten(), ids, probs, ws)
+            finally:
+                ws.close()
+        _check_ascend_layers(fg, dist.group.WORLD, rank, ep)
+        Path(directory).mkdir(parents=True, exist_ok=True)
+        (Path(directory) / f"rank{rank}.json").write_text(json.dumps(records, indent=2))
+    finally:
+        dist.destroy_process_group()
 
 
 # ===========================================================================
@@ -2766,3 +3001,5 @@ if __name__ == "__main__":
         cli.add_argument("--mode", required=True)
         cli.add_argument("--output", type=Path, required=True)
         _run_hygon_fp8_worker(cli.parse_args())
+    elif "--ascend-worker" in sys.argv:
+        _run_ascend_accuracy_worker(sys.argv[-1])
