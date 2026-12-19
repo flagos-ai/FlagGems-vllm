@@ -220,4 +220,5 @@ def top_k_per_row_prefill(
         num_warps=_num_warps(block),
         outline_long_path=True,
         enable_llc_opt=HAS_LLC_OPT,
+        read_back_candidate_values=True,
     )

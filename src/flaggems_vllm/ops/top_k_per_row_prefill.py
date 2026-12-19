@@ -1417,6 +1417,7 @@ def _sampled_top_k_long(
     LOW_WATERMARK_DEN: tl.constexpr,
     TARGET_RANK: tl.constexpr,
     TILED_SAMPLE: tl.constexpr,
+    READ_BACK_CANDIDATE_VALUES: tl.constexpr,
 ):
     """Long-row body of the shared sampled-threshold Top-K route.
 
@@ -1557,7 +1558,8 @@ def _sampled_top_k_long(
         )
         keep = take & (pos < CAP)
         tl.store(cand_idx_ptr + pos, offs.to(tl.int32), mask=keep)
-        tl.store(cand_val_ptr + pos, x, mask=keep)
+        if not READ_BACK_CANDIDATE_VALUES:
+            tl.store(cand_val_ptr + pos, x, mask=keep)
 
     tail = n_vec * BLOCK * VEC
     for tile in tl.range(0, tl.cdiv(row_len - tail, BLOCK)):
@@ -1579,7 +1581,8 @@ def _sampled_top_k_long(
         )
         tail_keep = tail_take & (pos < CAP)
         tl.store(cand_idx_ptr + pos, pos_in_row.to(tl.int32), mask=tail_keep)
-        tl.store(cand_val_ptr + pos, tail_x, mask=tail_keep)
+        if not READ_BACK_CANDIDATE_VALUES:
+            tl.store(cand_val_ptr + pos, tail_x, mask=tail_keep)
     tl.debug_barrier()
 
     raw_count = tl.load(count_ptr)
@@ -1663,8 +1666,29 @@ def _sampled_top_k_long(
                     pos_in_row.to(tl.int32),
                     mask=collect_keep,
                 )
-                tl.store(cand_val_ptr + pos, collect_x, mask=collect_keep)
+                if not READ_BACK_CANDIDATE_VALUES:
+                    tl.store(cand_val_ptr + pos, collect_x, mask=collect_keep)
             tl.debug_barrier()
+
+    if READ_BACK_CANDIDATE_VALUES:
+        # On MThreads, one sequential read-back pass is cheaper than a second
+        # scattered shared-memory store during candidate collection.
+        c_have = tl.minimum(tl.load(count_ptr), CAP)
+        for tile in tl.range(0, tl.cdiv(CAP, BLOCK)):
+            pos = tile * BLOCK + lane
+            valid = pos < c_have
+            candidate_idx = tl.load(
+                cand_idx_ptr + pos,
+                mask=valid,
+                other=0,
+            )
+            candidate_val = tl.load(
+                base_ptr + candidate_idx * stride1,
+                mask=valid,
+                other=0.0,
+            )
+            tl.store(cand_val_ptr + pos, candidate_val, mask=valid)
+        tl.debug_barrier()
 
     _final_select_radix(
         cand_idx_ptr,
@@ -1722,6 +1746,7 @@ def _sampled_top_k_per_row_kernel(
     DECODE: tl.constexpr,
     TILED_SAMPLE: tl.constexpr,
     OUTLINE_LONG: tl.constexpr,
+    READ_BACK_CANDIDATE_VALUES: tl.constexpr,
 ):
     row_id = tl.program_id(0)
     if DECODE:
@@ -1766,6 +1791,7 @@ def _sampled_top_k_per_row_kernel(
             LOW_WATERMARK_DEN=LOW_WATERMARK_DEN,
             TARGET_RANK=TARGET_RANK,
             TILED_SAMPLE=TILED_SAMPLE,
+            READ_BACK_CANDIDATE_VALUES=READ_BACK_CANDIDATE_VALUES,
         )
     else:
         _sampled_top_k_long(
@@ -1789,6 +1815,7 @@ def _sampled_top_k_per_row_kernel(
             LOW_WATERMARK_DEN=LOW_WATERMARK_DEN,
             TARGET_RANK=TARGET_RANK,
             TILED_SAMPLE=TILED_SAMPLE,
+            READ_BACK_CANDIDATE_VALUES=READ_BACK_CANDIDATE_VALUES,
         )
 
 
@@ -1807,6 +1834,7 @@ def top_k_per_row_sampled(
     num_warps=None,
     outline_long_path=False,
     enable_llc_opt=False,
+    read_back_candidate_values=False,
 ):
     """Launch the shared sampled-threshold Top-K route."""
     if not HAS_TLE:
@@ -1854,6 +1882,7 @@ def top_k_per_row_sampled(
         DECODE=decode,
         TILED_SAMPLE=policy.tiled_sample,
         OUTLINE_LONG=outline_long_path,
+        READ_BACK_CANDIDATE_VALUES=read_back_candidate_values,
         num_warps=warps,
         **llc_options,
     )

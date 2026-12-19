@@ -253,6 +253,41 @@ def test_top_k_per_row_prefill_large_vocab_partial_nonzero_range():
 
 
 @pytest.mark.top_k_per_row_prefill
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "mthreads",
+    reason="MThreads sampled prefill fast path",
+)
+def test_top_k_per_row_prefill_sampled_route_mixed_row_lengths():
+    if not _tle_prefill_available():
+        pytest.skip("TLE top_k_per_row_prefill path is unavailable")
+    torch.manual_seed(321)
+    num_rows = 4
+    vocab_size = 16410
+    top_k = 512
+
+    logits = torch.randn(num_rows, vocab_size, device=device, dtype=torch.float32)
+    row_starts = torch.tensor(
+        [0, 200, 800, 0], dtype=torch.int32, device=device
+    )
+    row_ends = torch.tensor(
+        [100, 712, 1313, 16385], dtype=torch.int32, device=device
+    )
+    stride0 = logits.stride(0)
+    stride1 = logits.stride(1)
+
+    indices_ref = reference_top_k_per_row(logits.clone(), row_starts, row_ends, top_k)
+
+    indices_test = torch.empty((num_rows, top_k), dtype=torch.int32, device=device)
+    flaggems_vllm.top_k_per_row_prefill(
+        logits, row_starts, row_ends, indices_test, num_rows, stride0, stride1, top_k
+    )
+
+    assert check_topk_values_match(
+        logits, indices_test, indices_ref, row_starts, top_k
+    ), "FAIL: sampled route mixed short and long rows"
+
+
+@pytest.mark.top_k_per_row_prefill
 @pytest.mark.parametrize("num_rows", NUM_ROWS_VARIABLE)
 @pytest.mark.parametrize("vocab_size", [4095, 8193])
 @pytest.mark.parametrize("top_k", [512])
