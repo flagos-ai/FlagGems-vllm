@@ -380,6 +380,7 @@ from flaggems_vllm.ops.vit_attention import (
     vision_flash_attn_varlen,
     vit_flash_attn_wrapper,
 )
+from flaggems_vllm.ops.zero_block_ids import zero_block_ids
 
 __all__ = [
     "act_quant_triton",
@@ -655,6 +656,7 @@ __all__ = [
     "weight_norm",
     "weight_norm_interface",
     "weight_norm_interface_backward",
+    "zero_block_ids",
     "zero_state_rows",
 ]
 
