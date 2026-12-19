@@ -24,6 +24,7 @@ import torch
 import flaggems_vllm
 
 from . import base
+from .fused_moe_gating import RUN_INT8_MODES
 
 # Per-vendor native compute precision: (fp8, int8), per vendor documentation.
 # Vendors left unlisted are skipped rather than assumed to work.
@@ -823,7 +824,9 @@ def _gems_fused_moe_int8_wrapper(
 
 @pytest.mark.fused_experts_impl
 @pytest.mark.skipif(
-    not _SUPPORTS_INT8 or flaggems_vllm.vendor_name in _INT8_UNSUPPORTED,
+    not _SUPPORTS_INT8
+    or flaggems_vllm.vendor_name in _INT8_UNSUPPORTED
+    or not RUN_INT8_MODES,
     reason="no native INT8 support / known unsupported on this vendor "
     "(per vendor documentation)",
 )

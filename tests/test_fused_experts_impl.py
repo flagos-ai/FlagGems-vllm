@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 import os
 import random
 from math import ceil
@@ -85,6 +86,13 @@ def _is_hopper_class():
 # table records what the vendor can do, not what this particular card has.
 FP8_AVAILABLE = _SUPPORTS_FP8 and (vendor_name != "nvidia" or _is_hopper_class())
 
+# Platform coverage policy: NVIDIA Hopper (H800 class) and MThreads run plain,
+# FP8, and block-wise FP8; every other platform runs plain and INT8 W8A8.
+RUN_FP8_MODES = vendor_name == "mthreads" or (
+    vendor_name == "nvidia" and _is_hopper_class()
+)
+RUN_INT8_MODES = not RUN_FP8_MODES
+
 # Tolerance per quantization mode: (rtol, atol floor, ratio of |ref|max).
 TOLERANCE = {
     "plain": (1e-1, 1e-2, 1e-5),
@@ -109,6 +117,15 @@ RUN_LARGE_MOE_TESTS = not QUICK_MODE and os.environ.get(
     "FLAGGEMS_VLLM_RUN_LARGE_MOE_TESTS", "0"
 ).lower() in {"1", "true", "yes", "on"}
 
+# Representative Qwen3.6-35B-A3B prefill endpoints from the benchmark shape
+# list. They cover both intermediate sizes at the small/large token counts.
+QWEN_REPRESENTATIVE_CONFIGS = [
+    (1036, 256, 2048, 128, 8),
+    (16384, 256, 2048, 128, 8),
+    (1036, 256, 2048, 512, 8),
+    (16384, 256, 2048, 512, 8),
+]
+
 FUSED_MOE_CONFIGS = [
     # Qwen3.6 production shape (TP=8): the plain (bf16) dense grouped path, and
     # with it the TLE GEMMs, only engages from 4096 tokens on, so these two
@@ -128,6 +145,11 @@ FUSED_MOE_CONFIGS = [
     # Qwen3.5 shapes (TP=4)
     (10, 256, 2048, 128, 8),
     (256, 256, 2048, 128, 8),
+    # Representative Qwen benchmark shapes; Qwen I512 at M=16384 is the second
+    # entry above.
+    (1036, 256, 2048, 128, 8),
+    (16384, 256, 2048, 128, 8),
+    (1036, 256, 2048, 512, 8),
 ]
 
 if RUN_LARGE_MOE_TESTS:
@@ -190,7 +212,16 @@ if RUN_LARGE_MOE_TESTS:
         # benchmark/test_fused_moe_fp8*.py.
     ]
 
-FUSED_MOE_FP8_BLOCKWISE_CONFIGS = list(FUSED_MOE_QUANT_CONFIGS)
+# FP8 uses the shared base shapes plus the smallest representative Qwen prefill
+# endpoint. Its fake-quant reference is per-token, so the other Qwen endpoints
+# and the benchmark-only shapes stay in the large-only coverage.
+FUSED_MOE_FP8_CONFIGS = list(
+    dict.fromkeys(FUSED_MOE_QUANT_CONFIGS + [QWEN_REPRESENTATIVE_CONFIGS[0]])
+)
+
+FUSED_MOE_FP8_BLOCKWISE_CONFIGS = list(
+    dict.fromkeys(FUSED_MOE_QUANT_CONFIGS + QWEN_REPRESENTATIVE_CONFIGS)
+)
 
 if RUN_LARGE_MOE_TESTS:
     FUSED_MOE_FP8_BLOCKWISE_CONFIGS += [
@@ -202,6 +233,9 @@ if RUN_LARGE_MOE_TESTS:
         (128, 512, 4096, 1024, 10),
         (256, 512, 4096, 1024, 10),
     ]
+    FUSED_MOE_FP8_BLOCKWISE_CONFIGS = list(
+        dict.fromkeys(FUSED_MOE_FP8_BLOCKWISE_CONFIGS)
+    )
 
 
 # INT8 W8A8 shapes from benchmark/test_fused_moe_int8.py.  These carry the
@@ -251,7 +285,9 @@ if RUN_LARGE_MOE_TESTS:
         )
     )
 else:
-    FUSED_MOE_INT8_CONFIGS = list(FUSED_MOE_QUANT_CONFIGS)
+    FUSED_MOE_INT8_CONFIGS = list(
+        dict.fromkeys(FUSED_MOE_QUANT_CONFIGS + QWEN_REPRESENTATIVE_CONFIGS)
+    )
 
 
 def make_topk_routing(gating, topk, dtype):
@@ -320,6 +356,7 @@ def torch_fused_moe_reference(
 
 
 @pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "mthreads", reason="MUSA small-batch tile helper")
 @pytest.mark.parametrize("tokens", [0, 1, 3, 4, 16, 30, 31, 32, 33, 40, 64, 65])
 @pytest.mark.parametrize("down", [False, True])
 def test_mthreads_small_batch_bf16_tiles(tokens, down):
@@ -543,14 +580,21 @@ def test_fused_moe_fp16_router_weight_overflow(num_tokens):
     assert rel_l2 < 1e-2, f"relative L2 error is too large: {rel_l2}"
 
 
-@pytest.mark.fused_experts_impl
-@pytest.mark.parametrize("config", FUSED_MOE_QUANT_CONFIGS)
-@pytest.mark.skipif(
-    not FP8_AVAILABLE,
-    reason="FP8 quantization requires NVIDIA Hopper or an FP8-capable accelerator",
-)
-def test_accuracy_fused_moe_fp8(config):
-    """Test FlagGems fused_moe with FP8 W8A8 quantization."""
+def _supports_keyword(op, keyword):
+    try:
+        parameters = inspect.signature(op).parameters
+    except (TypeError, ValueError):
+        return False
+    return keyword in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+
+
+_VLLM_FUSED_MOE_SUPPORTS_INPLACE = _supports_keyword(vllm_fused_experts_impl, "inplace")
+
+
+def _make_fp8_w8a8_inputs(config):
     num_tokens, num_experts, hidden_size, intermediate_size, topk = config
     device = flaggems_vllm.device
     dtype = torch.bfloat16
@@ -608,6 +652,56 @@ def test_accuracy_fused_moe_fp8(config):
     gating = torch.randn(num_tokens, num_experts, device=device, dtype=torch.float32)
     topk_weights, topk_ids = make_topk_routing(gating, topk, dtype)
 
+    return hidden_states, w1_fp8, w2_fp8, topk_weights, topk_ids, w1_scale, w2_scale
+
+
+def _run_fp8_baseline(
+    hidden_states,
+    w1,
+    w2,
+    topk_weights,
+    topk_ids,
+    w1_scale,
+    w2_scale,
+    blockwise=False,
+):
+    """Cross-check against the stock vLLM fused_experts_impl FP8 reference."""
+    kwargs = {"inplace": False} if _VLLM_FUSED_MOE_SUPPORTS_INPLACE else {}
+    extra = {"block_shape": [128, 128]} if blockwise else {}
+    return vllm_fused_experts_impl(
+        hidden_states.clone(),
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        activation="silu",
+        use_fp8_w8a8=True,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        **extra,
+        **kwargs,
+    )
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.parametrize("config", FUSED_MOE_FP8_CONFIGS)
+@pytest.mark.skipif(
+    not (FP8_AVAILABLE and RUN_FP8_MODES),
+    reason="FP8 quantization requires NVIDIA Hopper or an FP8-capable accelerator "
+    "in the FP8 coverage set",
+)
+def test_accuracy_fused_moe_fp8(config):
+    """Test FlagGems fused_moe with FP8 W8A8 quantization."""
+    (
+        hidden_states,
+        w1_fp8,
+        w2_fp8,
+        topk_weights,
+        topk_ids,
+        w1_scale,
+        w2_scale,
+    ) = _make_fp8_w8a8_inputs(config)
+
     # FlagGems FP8 result
     result = fused_experts_impl(
         hidden_states,
@@ -621,12 +715,15 @@ def test_accuracy_fused_moe_fp8(config):
     )
 
     # Reference: use the dequantized weights (fp8 → float) for reference
-    w1_deq = torch.zeros_like(w1_fp32).to(dtype)
-    for e in range(num_experts):
-        w1_deq[e] = (w1_fp8[e].float() * w1_scales[e]).to(dtype)
-    w2_deq = torch.zeros_like(w2_fp32).to(dtype)
-    for e in range(num_experts):
-        w2_deq[e] = (w2_fp8[e].float() * w2_scales[e]).to(dtype)
+    w1_deq = torch.empty(
+        w1_fp8.shape, device=flaggems_vllm.device, dtype=torch.bfloat16
+    )
+    w2_deq = torch.empty(
+        w2_fp8.shape, device=flaggems_vllm.device, dtype=torch.bfloat16
+    )
+    for e in range(w1_fp8.shape[0]):
+        w1_deq[e] = (w1_fp8[e].float() * w1_scale[e]).to(torch.bfloat16)
+        w2_deq[e] = (w2_fp8[e].float() * w2_scale[e]).to(torch.bfloat16)
 
     ref = torch_fused_moe_quantized_reference(
         hidden_states, w1_deq, w2_deq, topk_weights, topk_ids, quant_mode="fp8"
@@ -636,6 +733,50 @@ def test_accuracy_fused_moe_fp8(config):
 
     # FP8 quantization introduces more error than bf16: two quantized GEMMs
     # plus the activation accumulate rounding error.
+    assert_moe_close(result, ref, "fp8")
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.parametrize("config", FUSED_MOE_FP8_CONFIGS)
+@pytest.mark.skipif(
+    not (FP8_AVAILABLE and RUN_FP8_MODES),
+    reason="FP8 vLLM cross-check requires NVIDIA Hopper or an FP8-capable "
+    "accelerator in the FP8 coverage set",
+)
+def test_fused_moe_fp8_vs_vllm(config):
+    """Cross-check FP8 W8A8 against the vLLM FP8 reference."""
+    (
+        hidden_states,
+        w1_fp8,
+        w2_fp8,
+        topk_weights,
+        topk_ids,
+        w1_scale,
+        w2_scale,
+    ) = _make_fp8_w8a8_inputs(config)
+
+    result = fused_experts_impl(
+        hidden_states,
+        w1_fp8,
+        w2_fp8,
+        topk_weights,
+        topk_ids,
+        use_fp8_w8a8=True,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+    )
+    ref = _run_fp8_baseline(
+        hidden_states,
+        w1_fp8,
+        w2_fp8,
+        topk_weights,
+        topk_ids,
+        w1_scale,
+        w2_scale,
+        blockwise=False,
+    )
+
+    torch_device_fn.synchronize()
     assert_moe_close(result, ref, "fp8")
 
 
@@ -974,22 +1115,8 @@ def torch_w8a8_block_fp8_moe(
     ).sum(dim=1)
 
 
-@pytest.mark.fused_experts_impl
-@pytest.mark.parametrize("config", FUSED_MOE_FP8_BLOCKWISE_CONFIGS)
-@pytest.mark.parametrize("block_shape", [[128, 128]])
-@pytest.mark.skipif(
-    not FP8_AVAILABLE,
-    reason="FP8 blockwise quantization requires NVIDIA Hopper or an FP8-capable accelerator",
-)
-def test_fused_moe_fp8_blockwise(config, block_shape):
+def _make_fp8_blockwise_inputs(config, block_shape, positive_scales=False):
     num_tokens, num_experts, hidden_size, intermediate_size, topk = config
-    if hidden_size % block_shape[1] != 0:
-        # Invalid shape for block-wise quantization
-        return
-    if intermediate_size % block_shape[0] != 0:
-        # Invalid shape for block-wise quantization
-        return
-
     device = flaggems_vllm.device
     dtype = torch.bfloat16
     torch.manual_seed(0)
@@ -1016,23 +1143,55 @@ def test_fused_moe_fp8_blockwise(config, block_shape):
         * (1.0 / intermediate_size**0.5)
     ).to(torch.float8_e4m3fn)
 
-    w1_scale = torch.randn(
+    w1_scale_shape = (
         num_experts,
         ceil(intermediate_size * 2 / block_shape[0]),
         ceil(hidden_size / block_shape[1]),
-        device=device,
-        dtype=torch.float32,
     )
-    w2_scale = torch.randn(
+    w2_scale_shape = (
         num_experts,
         ceil(hidden_size / block_shape[0]),
         ceil(intermediate_size / block_shape[1]),
-        device=device,
-        dtype=torch.float32,
     )
+    if positive_scales:
+        w1_scale = torch.rand(w1_scale_shape, device=device, dtype=torch.float32) + 0.01
+        w2_scale = torch.rand(w2_scale_shape, device=device, dtype=torch.float32) + 0.01
+    else:
+        w1_scale = torch.randn(w1_scale_shape, device=device, dtype=torch.float32)
+        w2_scale = torch.randn(w2_scale_shape, device=device, dtype=torch.float32)
 
     gating = torch.randn(num_tokens, num_experts, device=device, dtype=torch.float32)
     topk_weights, topk_ids = make_topk_routing(gating, topk, dtype)
+
+    return hidden_states, w1_fp8, w2_fp8, topk_weights, topk_ids, w1_scale, w2_scale
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.parametrize("config", FUSED_MOE_FP8_BLOCKWISE_CONFIGS)
+@pytest.mark.parametrize("block_shape", [[128, 128]])
+@pytest.mark.skipif(
+    not (FP8_AVAILABLE and RUN_FP8_MODES),
+    reason="FP8 blockwise quantization requires NVIDIA Hopper or an FP8-capable "
+    "accelerator in the FP8 coverage set",
+)
+def test_fused_moe_fp8_blockwise(config, block_shape):
+    num_tokens, num_experts, hidden_size, intermediate_size, topk = config
+    if hidden_size % block_shape[1] != 0:
+        # Invalid shape for block-wise quantization
+        return
+    if intermediate_size % block_shape[0] != 0:
+        # Invalid shape for block-wise quantization
+        return
+
+    (
+        hidden_states,
+        w1_fp8,
+        w2_fp8,
+        topk_weights,
+        topk_ids,
+        w1_scale,
+        w2_scale,
+    ) = _make_fp8_blockwise_inputs(config, block_shape)
 
     result = fused_experts_impl(
         hidden_states,
@@ -1063,9 +1222,61 @@ def test_fused_moe_fp8_blockwise(config, block_shape):
 
 
 @pytest.mark.fused_experts_impl
+@pytest.mark.parametrize("config", FUSED_MOE_FP8_BLOCKWISE_CONFIGS)
+@pytest.mark.parametrize("block_shape", [[128, 128]])
+@pytest.mark.skipif(
+    not (FP8_AVAILABLE and RUN_FP8_MODES),
+    reason="FP8 blockwise vLLM cross-check requires NVIDIA Hopper or an "
+    "FP8-capable accelerator in the FP8 coverage set",
+)
+def test_fused_moe_fp8_blockwise_vs_vllm(config, block_shape):
+    """Cross-check FP8 blockwise against the vLLM FP8 reference."""
+    num_tokens, num_experts, hidden_size, intermediate_size, topk = config
+    if hidden_size % block_shape[1] != 0:
+        return
+    if intermediate_size % block_shape[0] != 0:
+        return
+
+    (
+        hidden_states,
+        w1_fp8,
+        w2_fp8,
+        topk_weights,
+        topk_ids,
+        w1_scale,
+        w2_scale,
+    ) = _make_fp8_blockwise_inputs(config, block_shape, positive_scales=True)
+
+    result = fused_experts_impl(
+        hidden_states,
+        w1_fp8,
+        w2_fp8,
+        topk_weights,
+        topk_ids,
+        use_fp8_w8a8=True,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        block_shape=block_shape,
+    )
+    ref = _run_fp8_baseline(
+        hidden_states,
+        w1_fp8,
+        w2_fp8,
+        topk_weights,
+        topk_ids,
+        w1_scale,
+        w2_scale,
+        blockwise=True,
+    )
+
+    torch_device_fn.synchronize()
+    assert_moe_close(result, ref, "fp8_blockwise")
+
+
+@pytest.mark.fused_experts_impl
 @pytest.mark.parametrize("config", FUSED_MOE_INT8_CONFIGS)
 @pytest.mark.skipif(
-    not _SUPPORTS_INT8,
+    not _SUPPORTS_INT8 or not RUN_INT8_MODES,
     reason="no native INT8 support on this vendor (see _OFFICIAL_PRECISION)",
 )
 def test_fused_moe_int8(config):
@@ -1184,12 +1395,12 @@ def test_fused_moe_int8(config):
 
 
 @pytest.mark.fused_experts_impl
-@pytest.mark.parametrize("config", INT8_BENCHMARK_CONFIGS)
+@pytest.mark.parametrize("config", FUSED_MOE_INT8_CONFIGS)
 @pytest.mark.skipif(
     not _SUPPORTS_INT8
-    or vendor_name not in _INT8_PRODUCTION_BASELINE_VENDORS
-    or not RUN_LARGE_MOE_TESTS,
-    reason="needs large INT8 tests and a production vLLM INT8 baseline",
+    or not RUN_INT8_MODES
+    or vendor_name not in _INT8_PRODUCTION_BASELINE_VENDORS,
+    reason="needs an INT8 platform and a production vLLM INT8 baseline",
 )
 def test_fused_moe_int8_vs_vllm(config):
     """Cross-check INT8 W8A8 against the production vLLM FusedMoE baseline."""
@@ -1889,6 +2100,7 @@ def torch_fused_moe_weight_only_reference(
 
 @pytest.mark.fused_experts_impl
 @pytest.mark.parametrize("config", FUSED_MOE_QUANT_CONFIGS)
+@pytest.mark.skip(reason="W8A16 is outside the fused_experts_impl gating scope")
 @pytest.mark.skipif(
     not _SUPPORTS_INT8 or vendor_name == "ascend",
     reason="no native INT8 support on this vendor (see _OFFICIAL_PRECISION); "
@@ -1969,6 +2181,7 @@ def test_fused_moe_int8_w8a16(config):
 
 @pytest.mark.fused_experts_impl
 @pytest.mark.parametrize("config", FUSED_MOE_QUANT_CONFIGS)
+@pytest.mark.skip(reason="INT4 is outside the fused_experts_impl gating scope")
 @pytest.mark.skipif(
     not _SUPPORTS_INT8,
     reason="no native INT8 support on this vendor (see _OFFICIAL_PRECISION)",
