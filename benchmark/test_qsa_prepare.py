@@ -28,11 +28,12 @@ those stores with torch indexing instead (the older, slower form). The reported
 speedup uses that composition as the denominator and is labelled
 ``baseline=composed``.
 
-Ascend 910B cannot run that composition: vllm-ascend's
-``qsa_compress_groups_with_ratio`` aborts the process on the 16384-token case.
-There the vLLM-side baseline counts as unavailable (the accuracy cross-check
-skips as well), and the run is scored against the collected NVIDIA baseline with
-this chip's scaling factor instead.
+Ascend 910B cannot run that composition: at 16384 tokens vllm-ascend's fused
+indexer norm+RoPE (``triton_qsa_rmsnorm_mrope``) launches a (16384, 4) grid
+that exceeds the 65535 ``coreDim`` limit of the Ascend runtime. There the
+vLLM-side baseline counts as unavailable (the accuracy cross-check skips as
+well), and the run is scored against the collected NVIDIA baseline with this
+chip's scaling factor instead.
 """
 
 from __future__ import annotations
@@ -73,13 +74,14 @@ def _get_baseline_op():
         # cover the same work. A vendor build missing any piece yields None, and
         # the run then reports absolute latency instead of a ratio.
         #
-        # Ascend 910B cannot run that composition: vllm-ascend's
-        # ``qsa_compress_groups_with_ratio`` aborts the process on the
-        # 16384-token case. Treat the vLLM-side baseline as unavailable there
-        # (the accuracy cross-check skips for the same reason) so the harness
-        # falls back to the collected NVIDIA baseline scaled by this chip's
-        # bottleneck factor -- the scaling form the other backends without an
-        # on-device reference already use.
+        # Ascend 910B cannot run that composition: at 16384 tokens vllm-ascend's
+        # fused indexer norm+RoPE (``triton_qsa_rmsnorm_mrope``) launches a
+        # (16384, 4) grid that exceeds the 65535 ``coreDim`` limit of the Ascend
+        # runtime. Treat the vLLM-side baseline as unavailable there (the
+        # accuracy cross-check skips for the same reason) so the harness falls
+        # back to the collected NVIDIA baseline scaled by this chip's bottleneck
+        # factor -- the scaling form the other backends without an on-device
+        # reference already use.
         if not ascend_vllm_baseline_available():
             return None
         return build_ascend_baseline(_BASELINE_IO != "torch")

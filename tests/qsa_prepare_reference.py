@@ -396,10 +396,13 @@ def native_fp8_supported() -> bool:
     return bool(current_platform.supports_fp8())
 
 
-# Ascend 910B and older cannot run the vLLM-side baseline: the composed
-# pipeline calls vllm-ascend's ``qsa_compress_groups_with_ratio``, which aborts
-# the process on the 16384-token case. Ascend 910C (``Ascend910_93xx``) and
-# newer (``Ascend950``) run it, so only those keep the composed reference.
+# Ascend 910B and older cannot run the vLLM-side baseline: at 16384 tokens the
+# composed pipeline's fused indexer norm+RoPE (``triton_qsa_rmsnorm_mrope``)
+# launches a 2-D grid (num_tokens, num_heads) = (16384, 4) = 65536, above the
+# 65535 ``coreDim`` limit of the Ascend runtime (Invalid_Argument EE1003). The
+# rest of the composition runs on the 910B once that call is replaced. Ascend
+# 910C (``Ascend910_93xx``) and newer (``Ascend950``) run the composition, so
+# only those keep the composed reference.
 _ASCEND_VLLM_BASELINE_PREFIXES = ("Ascend910_93", "Ascend910C", "Ascend950")
 
 
@@ -419,12 +422,11 @@ def vendor_reference():
     CUDA builds compare against vLLM's native fused operator -- the ``nvidia``
     module elsewhere, the ``amd`` one on Hygon, matching the module vLLM
     dispatches to on each backend. Ascend builds compare against the composed
-    vendor pipeline on 910C and newer; on Ascend
-    910B and older that pipeline cannot run (its
-    ``qsa_compress_groups_with_ratio`` kernel aborts the process on the
-    16384-token case), so the vLLM-side baseline counts as unavailable and the
-    cross-check test skips. Other backends return ``None`` so the cross-check
-    test can skip.
+    vendor pipeline on 910C and newer; on Ascend 910B and older that pipeline
+    cannot run (``triton_qsa_rmsnorm_mrope`` launches a (16384, 4) grid that
+    exceeds the 65535 ``coreDim`` limit on the 16384-token case), so the
+    vLLM-side baseline counts as unavailable and the cross-check test skips.
+    Other backends return ``None`` so the cross-check test can skip.
     """
 
     if flaggems_vllm.vendor_name == "ascend":
