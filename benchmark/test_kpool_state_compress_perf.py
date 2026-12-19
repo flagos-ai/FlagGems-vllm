@@ -12,78 +12,93 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Dual-platform performance benchmark for kpool_state_compress."""
+
+from __future__ import annotations
+
+import os
 from typing import Generator
 
 import pytest
 import torch
 
 import flaggems_vllm
-from tests.test_kpool_state_compress import _make_case, _reference
+from tests.test_kpool_state_compress import (
+    ALL_CASES,
+    clone_args,
+    flagos_baseline,
+    make_case,
+    performance_cases_for_vendor,
+)
 
 from . import base
 
-torch_npu = pytest.importorskip("torch_npu")
+try:
+    import torch_npu  # noqa: F401
 
-# Production context: GLM-5.3-Flash-W8A8 serving profile (random 16k-in /
-# 1k-out @ 4-way concurrency, TP16 + EP16, MTP spec=3).  Shape source:
-# kernel_details.csv of the per-rank baseline profiles (aggregated in
-# analysis/op_catalog.csv).
-# Production: lens = recorded per-step token mixes over the [6220,4,256]
-# compressor cache ([8192] full block, [8184] spec boundary,
-# [4096,4090] two-request block, [56] chunk tail).
-# Stress: doubled block, four-way split, ragged pairs, small blocks,
-# T=1 boundary.
-SHAPES = (
-    # lens: per-sequence token counts
-    # ---- production shapes (kernel_details) ----
-    [8192],  # full block
-    [8184],  # spec boundary
-    [4096, 4090],  # 2-request ragged
-    [56],  # chunk tail
-    # ---- stress shapes ----
-    [16384],  # stress: 2x block
-    [2048, 2048, 2048, 2048],  # stress: 4-way split
-    [100, 37],  # stress: ragged pair
-    [64],  # stress: small
-    [1],  # stress: T=1
-    [8188],  # spec boundary
+    _NPU_AVAILABLE = torch.npu.is_available()
+except (ImportError, AttributeError):
+    _NPU_AVAILABLE = False
+
+_IS_DUAL_VENDOR = (flaggems_vllm.vendor_name == "ascend" and _NPU_AVAILABLE) or (
+    flaggems_vllm.vendor_name == "hygon" and torch.cuda.is_available()
 )
+
+pytestmark = pytest.mark.skipif(
+    not _IS_DUAL_VENDOR,
+    reason="kpool_state_compress benchmark requires Ascend or Hygon",
+)
+
+_PERF_CASES = performance_cases_for_vendor(flaggems_vllm.vendor_name)
+_PERF_CASE_NAMES = [case["name"] for case in _PERF_CASES]
+
+
+def _baseline_call(index, *args):
+    del index
+    return flagos_baseline(*args)
+
+
+def _candidate_call(index, *args):
+    del index
+    return flaggems_vllm.kpool_state_compress(*args)
 
 
 class KpoolStateCompressBenchmark(base.Benchmark):
-    def __init__(self, *a, **k):
-        super().__init__(*a, **k)
-        self.shape_desc = "lens"
+    def __init__(self, *args, **kwargs):
+        super().__init__(
+            op_name="kpool_state_compress",
+            torch_op=_baseline_call,
+            gems_op=_candidate_call,
+            dtypes=[torch.float32],
+            *args,
+            **kwargs,
+        )
+        self.shape_desc = "case, lens, pool, dim"
 
     def set_shapes(self, shape_file_path=None):
-        self.shapes = SHAPES
+        del shape_file_path
+        self.shapes = list(_PERF_CASE_NAMES)
 
     def get_input_iter(self, dtype) -> Generator:
-        for lens in self.shapes:
-            yield _make_case(lens)
+        del dtype
+        os.environ["GET_FLAGGEMS_VERSION"] = "v1"
+        for index, name in enumerate(self.shapes):
+            case = ALL_CASES[name]
+            dev_args = clone_args(make_case(case), self.device)
+            yield (index, *dev_args)
 
-
-# torch_op is the vectorised torch chain (bucketize + two-source gather +
-# softmax + weighted-sum small-op flood) -- the class of implementation the
-# triton kernel replaces.  Measured 3044 vs 935us at the 8192-token
-# production shape (3.26x); the in-service kernel-to-kernel delta (vs the
-# Round-1 triton version) is 952 -> ~900us (3-5%, the batching change).
-def _run_ref(*args):
-    sc, ic = args[0].clone(), args[1].clone()
-    _reference(sc, ic, *args[2:])
-
-
-def _run_gems(*args):
-    sc, ic = args[0].clone(), args[1].clone()
-    flaggems_vllm.kpool_state_compress(sc, ic, *args[2:])
+    def record_shapes(self, index, *args):
+        del args
+        name = self.shapes[index]
+        case = ALL_CASES[name]
+        return dict(
+            case=name,
+            lens=case["lens"],
+            pool=case.get("pool", 4),
+            dim=case.get("dim", 128),
+        )
 
 
 @pytest.mark.kpool_state_compress
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="targets Ascend")
 def test_kpool_state_compress_perf():
-    KpoolStateCompressBenchmark(
-        op_name="kpool_state_compress",
-        torch_op=_run_ref,
-        gems_op=_run_gems,
-        dtypes=[torch.float32],
-    ).run()
+    KpoolStateCompressBenchmark().run()
