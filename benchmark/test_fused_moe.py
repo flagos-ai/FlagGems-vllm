@@ -67,11 +67,14 @@ _SHAPES = [
 ]
 
 
+# Plain-precision dtype policy: THead's PPU DeepGEMM path, MetaX's validated
+# Triton/TLE path and MThreads' production MoE path are BF16-only; other
+# platforms cover both BF16 and FP16.
+_BF16_ONLY_VENDORS = {"thead", "metax", "mthreads"}
+
+
 def _get_supported_dtypes():
-    if VENDOR in ("thead", "metax"):
-        # The PPU DeepGEMM path and the validated MetaX Triton/TLE path use BF16.
-        return [torch.bfloat16]
-    if VENDOR == "mthreads":
+    if VENDOR in _BF16_ONLY_VENDORS:
         return [torch.bfloat16]
     return [torch.bfloat16, torch.float16]
 
