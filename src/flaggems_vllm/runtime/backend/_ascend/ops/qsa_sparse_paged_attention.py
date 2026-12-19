@@ -1910,6 +1910,17 @@ def _qsa_decode_e4m3fn(byte):
     return tl.where((bits & 128) != 0, -value, value)
 
 
+@dataclass(frozen=True)
+class QSAFullPageDecodeMetadata:
+    """Six-head BF16 Decode with 16 complete 128-token pages per query.
+
+    logical_pages contains the logical page IDs in selection order, one row
+    per query. It must represent the same selection as the packed indices.
+    """
+
+    logical_pages: torch.Tensor
+
+
 @triton.jit(do_not_specialize=["num_rows", "num_requests", "num_cache_blocks"])
 def _qsa_sparse_paged_gqa_splitk_kernel(
     q_ptr,
@@ -1952,6 +1963,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     IS_FP8: tl.constexpr,
     FP8_BYTES: tl.constexpr,
     DEFER_V_LOAD: tl.constexpr,
+    FULL_PAGE_SELECTION: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
@@ -1961,8 +1973,11 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     # (column TOPK of a TOPK+1-wide buffer): the row's valid-entry count,
     # written by the expand kernel. It is never a token index — the tile loop
     # and the index load below only ever cover columns [0, TOPK).
-    valid_count = tl.load(indices_ptr + row * stride_indices_row + TOPK)
-    tile_end = tl.cdiv(tl.minimum(valid_count, TOPK), BLOCK_N)
+    if FULL_PAGE_SELECTION:
+        tile_end = TOPK // BLOCK_N
+    else:
+        valid_count = tl.load(indices_ptr + row * stride_indices_row + TOPK)
+        tile_end = tl.cdiv(tl.minimum(valid_count, TOPK), BLOCK_N)
     # Splits without work exit before touching Q; split 0 always stays so
     # rows with zero or one tile still get their (zero or gated) final output.
     if split_id > 0 and split_id >= tile_end:
@@ -2007,19 +2022,29 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     score_scale = softmax_scale * 1.4426950408889634
 
     for tile in range(split_id, tile_end, NUM_SPLITS):
-        columns = tile * BLOCK_N + column_offsets
-        logical_token = tl.load(
-            indices_ptr + row * stride_indices_row + columns,
-            mask=(columns < TOPK) & (columns < valid_count),
-            other=-1,
-        )
-        safe_token = tl.maximum(logical_token, 0)
-        logical_page = safe_token // PAGE_SIZE
-        page_offset = safe_token % PAGE_SIZE
+        if FULL_PAGE_SELECTION:
+            tiles_per_page: tl.constexpr = PAGE_SIZE // BLOCK_N
+            logical_page = tl.load(
+                indices_ptr + row * stride_indices_row + tile // tiles_per_page
+            )
+            page_offset = tile % tiles_per_page * BLOCK_N + column_offsets
+            selected = logical_page >= 0
+            logical_page = tl.maximum(logical_page, 0)
+        else:
+            columns = tile * BLOCK_N + column_offsets
+            logical_token = tl.load(
+                indices_ptr + row * stride_indices_row + columns,
+                mask=(columns < TOPK) & (columns < valid_count),
+                other=-1,
+            )
+            safe_token = tl.maximum(logical_token, 0)
+            logical_page = safe_token // PAGE_SIZE
+            page_offset = safe_token % PAGE_SIZE
+            selected = logical_token >= 0
         valid = (
             (request >= 0)
             & (request < num_requests)
-            & (logical_token >= 0)
+            & selected
             & (logical_page < PAGE_TABLE_WIDTH)
         )
         physical_page = tl.load(
@@ -2031,12 +2056,23 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         )
         valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
         safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+        if FULL_PAGE_SELECTION:
+            k_page = safe_page * (PAGE_SIZE * HEAD_DIM)
+            v_page = k_page
+            k_token_offset = page_offset[:, None] * HEAD_DIM
+            v_token_offset = k_token_offset
+            valid = tl.full((BLOCK_N,), True, tl.int1) & valid
+        else:
+            k_page = safe_page[:, None] * stride_k_block
+            v_page = safe_page[:, None] * stride_v_block
+            k_token_offset = (
+                page_offset[:, None] * stride_k_token + kv_head * stride_k_head
+            )
+            v_token_offset = (
+                page_offset[:, None] * stride_v_token + kv_head * stride_v_head
+            )
         keys = tl.load(
-            k_cache_ptr
-            + safe_page[:, None] * stride_k_block
-            + page_offset[:, None] * stride_k_token
-            + kv_head * stride_k_head
-            + dim_offsets[None, :],
+            k_cache_ptr + k_page + k_token_offset + dim_offsets[None, :],
             mask=valid[:, None],
             other=0.0,
         )
@@ -2045,11 +2081,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         keys = tl.permute(keys, (1, 0))
         if not DEFER_V_LOAD:
             values = tl.load(
-                v_cache_ptr
-                + safe_page[:, None] * stride_v_block
-                + page_offset[:, None] * stride_v_token
-                + kv_head * stride_v_head
-                + dim_offsets[None, :],
+                v_cache_ptr + v_page + v_token_offset + dim_offsets[None, :],
                 mask=valid[:, None],
                 other=0.0,
             )
@@ -2069,11 +2101,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         )
         if DEFER_V_LOAD:
             values = tl.load(
-                v_cache_ptr
-                + safe_page[:, None] * stride_v_block
-                + page_offset[:, None] * stride_v_token
-                + kv_head * stride_v_head
-                + dim_offsets[None, :],
+                v_cache_ptr + v_page + v_token_offset + dim_offsets[None, :],
                 mask=valid[:, None],
                 other=0.0,
             )
@@ -2147,6 +2175,346 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             partial_lse,
             mask=head_offsets < GROUP_SIZE,
         )
+
+
+@triton.jit(do_not_specialize=["cache_pages"])
+def _qsa_single_row_full_page(
+    Q,
+    K,
+    V,
+    Pages,
+    Table,
+    Request,
+    Partial,
+    Lse,
+    Count,
+    stride_q_head,
+    cache_pages,
+    TABLE_WIDTH: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    split = tl.program_id(0)
+    head = tl.program_id(1)
+    tiles_per_page: tl.constexpr = 128 // TILE
+    split_count: tl.constexpr = 2048 // TILE
+    logical = tl.load(Pages + split // tiles_per_page)
+    request = tl.load(Request)
+    physical = tl.load(
+        Table + logical,
+        (request == 0) & (logical >= 0) & (logical < TABLE_WIDTH),
+        -1,
+    )
+    valid = (physical >= 0) & (physical < cache_pages)
+    page = tl.maximum(physical, 0).to(tl.int64)
+    dims = tl.arange(0, 128)
+    token = split % tiles_per_page * TILE + tl.arange(0, TILE)
+    offsets = (page * 128 + token[:, None]) * 128 + dims[None, :]
+    query = tl.load(Q + head * stride_q_head + dims).to(tl.float32)
+    key = tl.load(K + offsets, valid, 0).to(tl.float32)
+    scores = tl.sum(key * query[None, :], 1) * (128**-0.5 * 1.4426950408889634)
+    maximum = tl.max(scores, 0)
+    weight = tl.where(valid, tl.math.exp2(scores - maximum), 0.0)
+    norm = tl.sum(weight, 0)
+    safe_norm = tl.maximum(norm, 1.0e-20)
+    values = tl.load(V + offsets, valid, 0).to(tl.float32)
+    partial = tl.sum(values * (weight / safe_norm)[:, None], 0)
+    index = split * 6 + head
+    tl.store(Partial + index * 128 + dims, partial)
+    tl.store(
+        Lse + index, tl.where(valid, maximum + tl.math.log2(safe_norm), -float("inf"))
+    )
+    if split == 0 and head == 0:
+        tl.store(Count, split_count)
+
+
+def _run_single_row_full_pages(q, k, v, pages, table, request, gate, out):
+    tile = 128
+    splits = 2048 // tile
+    partial = torch.empty((splits, 6, 128), device=q.device, dtype=torch.float32)
+    lse = torch.empty((splits, 6), device=q.device, dtype=torch.float32)
+    count = torch.empty((1,), device=q.device, dtype=torch.int32)
+    _qsa_single_row_full_page[(splits, 6)](
+        q,
+        k,
+        v,
+        pages,
+        table,
+        request,
+        partial,
+        lse,
+        count,
+        q.stride(1),
+        k.shape[0],
+        TABLE_WIDTH=table.shape[1],
+        TILE=tile,
+        num_warps=2,
+        num_stages=1,
+    )
+    _qsa_merge_splitk_kernel[(1, 6)](
+        partial,
+        lse,
+        count,
+        out,
+        gate,
+        *out.stride()[:2],
+        1,
+        HEAD_DIM=128,
+        NUM_QUERY_HEADS=6,
+        NUM_SPLITS=splits,
+        BLOCK_SPLITS=splits,
+        num_warps=2,
+        num_stages=1,
+    )
+    return out
+
+
+@triton.jit(do_not_specialize=["rows", "cache_pages"])
+def _qsa_prepare_full_pages(
+    Q,
+    Pages,
+    Table,
+    Requests,
+    PaddedQ,
+    PhysicalPages,
+    stride_q_row,
+    stride_q_head,
+    stride_pages,
+    stride_table,
+    rows,
+    cache_pages,
+    TABLE_WIDTH: tl.constexpr,
+):
+    row = tl.program_id(0)
+    page_id = tl.arange(0, 16)
+    logical = tl.load(Pages + row * stride_pages + page_id)
+    request = tl.load(Requests + row)
+    selected = (
+        (request >= 0) & (request < rows) & (logical >= 0) & (logical < TABLE_WIDTH)
+    )
+    physical = tl.load(Table + request * stride_table + logical, selected, -1)
+    tl.store(
+        PhysicalPages + row * 16 + page_id,
+        tl.where((physical >= 0) & (physical < cache_pages), physical, -1),
+    )
+    heads = tl.arange(0, 8)
+    dims = tl.arange(0, 128)
+    query = tl.load(
+        Q + row * stride_q_row + heads[:, None] * stride_q_head + dims[None, :],
+        heads[:, None] < 6,
+        0,
+    )
+    tl.store(PaddedQ + (row * 8 + heads[:, None]) * 128 + dims[None, :], query)
+
+
+@triton.jit(do_not_specialize=["rows"])
+def _qsa_full_pages_cube_vector(
+    Q,
+    K,
+    V,
+    Pages,
+    Scores,
+    Probability,
+    Partial,
+    Lse,
+    rows,
+    PAGES_PER_SPLIT: tl.constexpr,
+):
+    WIDTH: tl.constexpr = 128 * PAGES_PER_SPLIT
+    query_buf = tle.dsa.alloc([8, 128], tl.bfloat16, tle.dsa.ascend.L1)
+    key_buf0 = tle.dsa.alloc([128, 128], tl.bfloat16, tle.dsa.ascend.L1)
+    key_buf1 = tle.dsa.alloc([128, 128], tl.bfloat16, tle.dsa.ascend.L1)
+    value_buf = tle.dsa.alloc([128, 128], tl.bfloat16, tle.dsa.ascend.L1)
+    probability_buf = tle.dsa.alloc([8, 128], tl.bfloat16, tle.dsa.ascend.L1)
+    with tle.scope(core_mode="cube"):
+        row = tl.program_id(0)
+        split = tl.program_id(1)
+        partial_row = (split * rows + row).to(tl.int64)
+        page_ids = Pages + row * 16 + split * PAGES_PER_SPLIT
+        score = Scores + partial_row * 8 * WIDTH
+        probability = Probability + partial_row * 8 * WIDTH
+        query_ptr = tl.make_block_ptr(
+            Q + row * 8 * 128, (8, 128), (128, 1), (0, 0), (8, 128), (1, 0)
+        )
+        tle.dsa.copy(query_ptr, query_buf, [8, 128])
+        query = tle.dsa.to_tensor(query_buf, writable=False)
+        heads = tl.arange(0, 8)
+        columns = tl.arange(0, 128)
+        for slot in range(0, PAGES_PER_SPLIT, 2):
+            page0 = tl.maximum(tl.load(page_ids + slot), 0).to(tl.int64)
+            page1 = tl.maximum(tl.load(page_ids + slot + 1), 0).to(tl.int64)
+            key_ptr0 = tl.make_block_ptr(
+                K + page0 * 16384, (128, 128), (128, 1), (0, 0), (128, 128), (1, 0)
+            )
+            key_ptr1 = tl.make_block_ptr(
+                K + page1 * 16384, (128, 128), (128, 1), (0, 0), (128, 128), (1, 0)
+            )
+            tle.dsa.copy(key_ptr0, key_buf0, [128, 128])
+            tle.dsa.copy(key_ptr1, key_buf1, [128, 128])
+            key0 = tle.dsa.to_tensor(key_buf0, writable=False)
+            key1 = tle.dsa.to_tensor(key_buf1, writable=False)
+            logits0 = tl.dot(query, tl.trans(key0))
+            logits1 = tl.dot(query, tl.trans(key1))
+            offsets0 = heads[:, None] * WIDTH + slot * 128 + columns[None, :]
+            tl.store(score + offsets0, logits0)
+            tl.store(score + offsets0 + 128, logits1)
+
+        sync_block_set("cube", "vector", 0, PIPE.PIPE_FIX, PIPE.PIPE_S)
+        first_page = tl.load(page_ids)
+        if first_page >= 0:
+            first_value = tl.make_block_ptr(
+                V + first_page.to(tl.int64) * 16384,
+                (128, 128),
+                (128, 1),
+                (0, 0),
+                (128, 128),
+                (1, 0),
+            )
+            tle.dsa.copy(first_value, value_buf, [128, 128])
+        sync_block_wait("vector", "cube", 1, PIPE.PIPE_MTE3, PIPE.PIPE_S)
+
+        output = tl.zeros((8, 128), tl.float32)
+        for slot in range(PAGES_PER_SPLIT):
+            page = tl.load(page_ids + slot)
+            if page >= 0:
+                if slot > 0:
+                    value_ptr = tl.make_block_ptr(
+                        V + page.to(tl.int64) * 16384,
+                        (128, 128),
+                        (128, 1),
+                        (0, 0),
+                        (128, 128),
+                        (1, 0),
+                    )
+                    tle.dsa.copy(value_ptr, value_buf, [128, 128])
+                probability_ptr = tl.make_block_ptr(
+                    probability + slot * 128,
+                    (8, WIDTH),
+                    (WIDTH, 1),
+                    (0, 0),
+                    (8, 128),
+                    (1, 0),
+                )
+                tle.dsa.copy(probability_ptr, probability_buf, [8, 128])
+                value = tle.dsa.to_tensor(value_buf, writable=False)
+                weights = tle.dsa.to_tensor(probability_buf, writable=False)
+                output = tl.dot(weights, value, output)
+        tl.store(
+            Partial + (partial_row * 8 + heads[:, None]) * 128 + columns[None, :],
+            output,
+        )
+
+    with tle.scope(core_mode="vector"):
+        vector_row = tl.program_id(0)
+        vector_split = tl.program_id(1)
+        vector_partial_row = (vector_split * rows + vector_row).to(tl.int64)
+        vector_heads = sub_vec_id().to(tl.int32) * 4 + tl.arange(0, 4)
+        vector_columns = tl.arange(0, WIDTH)
+        page_slots = tl.arange(0, PAGES_PER_SPLIT)
+        vector_page_ids = tl.load(
+            Pages + vector_row * 16 + vector_split * PAGES_PER_SPLIT + page_slots
+        )
+        offsets = (
+            vector_partial_row * 8 + vector_heads[:, None]
+        ) * WIDTH + vector_columns[None, :]
+        sync_block_wait("cube", "vector", 0, PIPE.PIPE_FIX, PIPE.PIPE_S)
+        scores = tl.load(Scores + offsets, volatile=True) * (
+            128**-0.5 * 1.4426950408889634
+        )
+        valid_page = vector_page_ids >= 0
+        valid = tl.reshape(
+            tl.broadcast_to(valid_page[:, None], (PAGES_PER_SPLIT, 128)), (WIDTH,)
+        )
+        scores = tl.where(valid[None, :], scores, -1.0e20)
+        maximum = tl.max(scores, 1)
+        vector_weights = tl.where(
+            valid[None, :], tl.math.exp2(scores - maximum[:, None]), 0.0
+        )
+        denom = tl.sum(vector_weights, 1)
+        safe_denom = tl.maximum(denom, 1.0e-20)
+        tl.store(Probability + offsets, vector_weights / safe_denom[:, None])
+        lse = tl.where(denom > 0, maximum + tl.math.log2(safe_denom), -float("inf"))
+        tl.store(Lse + vector_partial_row * 8 + vector_heads, lse)
+        sync_block_set("vector", "cube", 1, PIPE.PIPE_MTE3, PIPE.PIPE_S)
+
+
+@triton.jit(do_not_specialize=["rows"])
+def _qsa_merge_full_pages(
+    Partial, Lse, Gate, Out, stride_row, stride_head, rows, SPLITS: tl.constexpr
+):
+    row = tl.program_id(0)
+    head = tl.program_id(1)
+    dim = tl.arange(0, 128)
+    partial_head = (tl.arange(0, SPLITS) * rows + row).to(tl.int64) * 8 + head
+    lse = tl.load(Lse + partial_head)
+    maximum = tl.max(lse, 0)
+    shifted = tl.where(maximum > -float("inf"), lse - maximum, -float("inf"))
+    weights = tl.math.exp2(shifted)
+    partial = tl.load(Partial + partial_head[:, None] * 128 + dim[None, :])
+    norm = tl.sum(weights, 0)
+    value = tl.sum(partial * weights[:, None], 0) / tl.maximum(norm, 1.0e-20)
+    value = value.to(Out.dtype.element_ty).to(tl.float32)
+    gate = tl.load(Gate + (row * 6 + head) * 128 + dim).to(tl.float32)
+    tl.store(
+        Out + row * stride_row + head * stride_head + dim, value * tl.sigmoid(gate)
+    )
+
+
+def _run_full_pages_cube_vector(q, k, v, pages, table, requests, gate, out):
+    rows = len(q)
+    pages_per_split = 16 if rows >= 64 else 4
+    splits = 16 // pages_per_split
+    width = pages_per_split * 128
+    device = q.device
+    padded_q = torch.empty((rows, 8, 128), device=device, dtype=q.dtype)
+    physical = torch.empty((rows, 16), device=device, dtype=torch.int32)
+    scores = torch.empty((splits, rows, 8, width), device=device, dtype=torch.float32)
+    probability = torch.empty_like(scores, dtype=q.dtype)
+    partial = torch.empty((splits, rows, 8, 128), device=device, dtype=torch.float32)
+    lse = torch.empty((splits, rows, 8), device=device, dtype=torch.float32)
+    kernels = _load_fia_kernels()
+    kernels._qsa_prepare_full_pages[(rows,)](
+        q,
+        pages,
+        table,
+        requests,
+        padded_q,
+        physical,
+        *q.stride()[:2],
+        pages.stride(0),
+        table.stride(0),
+        rows,
+        k.shape[0],
+        TABLE_WIDTH=table.shape[1],
+        num_warps=2,
+        num_stages=1,
+    )
+    kernels._qsa_full_pages_cube_vector[(rows, splits)](
+        padded_q,
+        k,
+        v,
+        physical,
+        scores,
+        probability,
+        partial,
+        lse,
+        rows,
+        PAGES_PER_SPLIT=pages_per_split,
+        num_warps=2,
+        num_stages=1,
+        **_LAUNCH_OPTIONS,
+    )
+    kernels._qsa_merge_full_pages[(rows, 6)](
+        partial,
+        lse,
+        gate,
+        out,
+        *out.stride()[:2],
+        rows,
+        SPLITS=splits,
+        num_warps=2,
+        num_stages=1,
+    )
+    return out
 
 
 def _run_packed_qsa(
@@ -2271,7 +2639,56 @@ def _run_packed_qsa(
                     "QSA sparse attention out must not share storage with an input"
                 )
 
-    if ascend_metadata is not None and q.device.type == "npu" and not is_fp8:
+    full_page_selection = isinstance(ascend_metadata, QSAFullPageDecodeMetadata)
+    indices = logical_indices
+    if full_page_selection:
+        indices = ascend_metadata.logical_pages
+        if (
+            device.type != "npu"
+            or is_fp8
+            or use_prefill_config
+            or q_shape[1:] != (6, 128)
+            or k_shape[1:3] != (128, 1)
+            or not k_cache.is_contiguous()
+            or not v_cache.is_contiguous()
+            or block_table.shape[0] != num_rows
+            or logical_indices.shape[1] != 2049
+            or indices.shape != (num_rows, 16)
+            or indices.device != device
+            or indices.dtype != torch.int32
+            or indices.stride(1) != 1
+        ):
+            raise ValueError("QSA full-page metadata requires D128/G128 BF16 Decode")
+        if (
+            out_is_caller_provided
+            and out.untyped_storage().data_ptr() == indices.untyped_storage().data_ptr()
+        ):
+            raise ValueError(
+                "QSA sparse attention out must not share storage with page IDs"
+            )
+        if num_rows == 1:
+            return _run_single_row_full_pages(
+                q,
+                k_cache,
+                v_cache,
+                indices,
+                block_table,
+                token_to_req,
+                output_gate_view,
+                out,
+            )
+        if num_rows >= 8:
+            return _run_full_pages_cube_vector(
+                q,
+                k_cache,
+                v_cache,
+                indices,
+                block_table,
+                token_to_req,
+                output_gate_view,
+                out,
+            )
+    elif ascend_metadata is not None and device.type == "npu" and not is_fp8:
         output_gate_view = output_gate_view.contiguous()
         dispatched = run_compact_qsa(
             q,
@@ -2311,6 +2728,12 @@ def _run_packed_qsa(
         num_rows, num_splits, group_size, is_fp8
     )
 
+    if full_page_selection:
+        # Distribute short batches across the cores. Larger batches already
+        # expose one independent attention program per query row.
+        num_splits = min(16, triton.next_power_of_2(triton.cdiv(40, num_rows)))
+        block_n, num_warps, num_stages = 128, 2, 1
+
     # Byte decoding uses integer and FP32 Vector scratch in addition to
     # attention tiles. Use a smaller tile and load V after QK on Ascend.
     fp8_bytes = is_fp8 and device.type == "npu"
@@ -2349,7 +2772,7 @@ def _run_packed_qsa(
         q,
         k_input,
         v_input,
-        logical_indices,
+        indices,
         block_table,
         token_to_req,
         partial_output,
@@ -2367,7 +2790,7 @@ def _run_packed_qsa(
         v_stride[0],
         v_stride[1],
         v_stride[2],
-        logical_indices.stride(0),
+        indices.stride(0),
         block_table.stride(0),
         out_stride[0],
         out_stride[1],
@@ -2385,7 +2808,10 @@ def _run_packed_qsa(
         BLOCK_N=block_n,
         IS_FP8=is_fp8,
         FP8_BYTES=fp8_bytes,
-        DEFER_V_LOAD=fp8_bytes or num_splits > 1 or num_rows >= 4096,
+        DEFER_V_LOAD=(
+            full_page_selection or fp8_bytes or num_splits > 1 or num_rows >= 4096
+        ),
+        FULL_PAGE_SELECTION=full_page_selection,
         num_warps=num_warps,
         num_stages=num_stages,
     )
@@ -2424,7 +2850,13 @@ def qsa_sparse_paged_attention_vllm(
     v_scale: float | None = None,
     *,
     output_gate: torch.Tensor,
-    ascend_metadata: QSAFIAMetadata | QSAGBSAMetadata | QSAModelMetadata | None = None,
+    ascend_metadata: (
+        QSAFIAMetadata
+        | QSAGBSAMetadata
+        | QSAModelMetadata
+        | QSAFullPageDecodeMetadata
+        | None
+    ) = None,
 ) -> torch.Tensor:
     """Ascend packed QSA using the vLLM v0.32 interface."""
     return _run_packed_qsa(
