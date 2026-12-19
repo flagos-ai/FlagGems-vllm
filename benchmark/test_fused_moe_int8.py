@@ -151,7 +151,7 @@ def _register_vendor_plugins():
 
 
 def _hygon_production_available():
-    """Return whether the vLLM-HCU production plugin can be imported."""
+    """Return whether a vLLM-HCU production INT8 stack can be constructed."""
     global _HYGON_PRODUCTION_AVAILABLE
     if _HYGON_PRODUCTION_AVAILABLE is None:
         os.environ.setdefault("VLLM_ROCM_USE_AITER", "1")
@@ -161,7 +161,18 @@ def _hygon_production_available():
 
             _HYGON_PRODUCTION_AVAILABLE = True
         except Exception:
-            _HYGON_PRODUCTION_AVAILABLE = False
+            # vLLM 0.33 Hygon integrations use the hcu_adapter general
+            # plugin instead of the legacy vllm_hcu package.  Load its
+            # runtime so FusedMoE can resolve the production INT8 backend;
+            # the layer is built with moe_backend="auto" below.
+            try:
+                import hcu_adapter  # noqa: F401
+                from vllm.plugins import load_general_plugins
+
+                load_general_plugins()
+                _HYGON_PRODUCTION_AVAILABLE = True
+            except Exception:
+                _HYGON_PRODUCTION_AVAILABLE = False
     return _HYGON_PRODUCTION_AVAILABLE
 
 
@@ -238,7 +249,7 @@ def _build_int8_layer(
         ctx = _make_synthetic_vllm_config()
         if hasattr(ctx, "kernel_config"):
             try:
-                ctx.kernel_config.moe_backend = "aiter"
+                ctx.kernel_config.moe_backend = "auto"
             except Exception:
                 pass
         prefix = f"hygon_int8_moe_{_CACHE.get('hygon_layer_id', 0)}"
