@@ -187,6 +187,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.per_token_group_quant_fp8 import 
     SUPPORTED_FP8_DTYPE,
     per_token_group_quant_fp8,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.per_token_quant_int8 import (
+    per_token_quant_int8,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.persistent_topk import persistent_topk
 from flaggems_vllm.runtime.backend._ascend.ops.ple_conv import ple_conv
 from flaggems_vllm.runtime.backend._ascend.ops.ple_state import ple_state_scatter_
@@ -370,6 +373,7 @@ __all__ = [
     "paged_kv_block_gather",
     "paged_scatter_triton",
     "per_token_group_quant_fp8",
+    "per_token_quant_int8",
     "persistent_topk",
     "ple_conv",
     "ple_state_scatter_",
