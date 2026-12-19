@@ -18,7 +18,6 @@ import pytest
 import torch
 
 import flaggems_vllm
-from flaggems_vllm.runtime.backend._metax.ops.moe_sum import moe_sum as metax_moe_sum
 
 from . import accuracy_utils as utils
 
@@ -93,6 +92,10 @@ def test_moe_sum_excludes_invalid_routes(mapped, index_dtype):
 def test_metax_moe_sum_masks_invalid_routes(use_weights):
     if flaggems_vllm.vendor_name != "metax":
         pytest.skip("MetaX routed reduction test")
+    from flaggems_vllm.runtime.backend._metax.ops.moe_sum import (
+        moe_sum as metax_moe_sum,
+    )
+
     device = flaggems_vllm.device
     m, topk, hidden = 4, 8, 2048
     values = torch.full(
@@ -142,6 +145,10 @@ def test_metax_moe_sum_masks_invalid_routes(use_weights):
 def test_metax_moe_sum_masks_invalid_routes_generic_shape():
     if flaggems_vllm.vendor_name != "metax":
         pytest.skip("MetaX routed reduction test")
+    from flaggems_vllm.runtime.backend._metax.ops.moe_sum import (
+        moe_sum as metax_moe_sum,
+    )
+
     device = flaggems_vllm.device
     m, topk, hidden = 2, 4, 64
     values = torch.full(
