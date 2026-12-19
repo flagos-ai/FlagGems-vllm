@@ -542,7 +542,7 @@ def _process_histogram_step(
             offs = t * BLOCK_SIZE + lane
             in_range = offs < row_len
             x = tl.load(
-                logits_ptr + row_start + offs * stride1,
+                logits_ptr + (row_start + offs) * stride1,
                 mask=in_range,
                 other=float("-inf"),
             )
@@ -778,7 +778,7 @@ def _process_histogram_step(
             offs = t * BLOCK_SIZE + lane
             in_range = offs < row_len
             x = tl.load(
-                logits_ptr + row_start + offs * stride1,
+                logits_ptr + (row_start + offs) * stride1,
                 mask=in_range,
                 other=float("-inf"),
             )
@@ -1338,6 +1338,7 @@ def non_tle_top_k_per_row_prefill(
     ROW_OFFSET: tl.constexpr,
     VEC: tl.constexpr,
     FINAL_SELECT_MODE: tl.constexpr = FINAL_SELECT_RADIX,
+    MASK_NEGATIVE_INFINITY: tl.constexpr = False,
 ):
     NUM_BINS: tl.constexpr = 2048
     row_id = tl.program_id(0) + ROW_OFFSET
@@ -1384,6 +1385,24 @@ def non_tle_top_k_per_row_prefill(
         VEC=VEC,
         FINAL_SELECT_MODE=FINAL_SELECT_MODE,
     )
+
+    if MASK_NEGATIVE_INFINITY:
+        # The selector writes one row per CTA, including short and empty rows.
+        tl.debug_barrier()
+        lanes = tl.arange(0, BLOCK_SIZE)
+        for begin in tl.range(0, TOPK, BLOCK_SIZE):
+            positions = begin + lanes
+            index = tl.load(
+                out_indices_ptr + positions, mask=positions < TOPK, other=-1
+            )
+            valid = (index >= 0) & (index < row_end - row_start)
+            absolute = row_start.to(tl.int64) + index
+            score = tl.load(logits_ptr + absolute * stride1, mask=valid, other=0.0)
+            tl.store(
+                out_indices_ptr + positions,
+                -1,
+                mask=valid & (score == -float("inf")),
+            )
 
 
 @triton.jit
@@ -1902,6 +1921,7 @@ def top_k_per_row_prefill(
     many_rows_block_size=None,
     num_final_items=None,
     final_select_mode=None,
+    mask_negative_infinity=False,
 ):
     """Top-K per row for prefill phase of DeepSeek V4 sparse attention.
 
@@ -1918,6 +1938,8 @@ def top_k_per_row_prefill(
         stride0: logits.stride(0), typically == vocab_size for contiguous tensor.
         stride1: logits.stride(1), typically == 1 for contiguous tensor.
         top_k: number of top elements per row.
+        mask_negative_infinity: On the generic and MetaX paths, use the non-TLE
+            selector and replace selected -inf indices with -1 for sparse attention.
     """
     logger.debug("GEMS TOP_K_PER_ROW_PREFILL")
 
@@ -1927,7 +1949,7 @@ def top_k_per_row_prefill(
     final_select_mode = (
         FINAL_SELECT_RADIX if final_select_mode is None else final_select_mode
     )
-    if HAS_TLE:
+    if HAS_TLE and not mask_negative_infinity:
         topkp = triton.next_power_of_2(top_k)
         vec = _prefill_vec()
         block_size, num_warps = _prefill_launch_config(
@@ -2019,5 +2041,6 @@ def top_k_per_row_prefill(
             ROW_OFFSET=0,
             VEC=vec,
             FINAL_SELECT_MODE=final_select_mode,
+            MASK_NEGATIVE_INFINITY=mask_negative_infinity,
             num_warps=_num_warps(block_size),
         )

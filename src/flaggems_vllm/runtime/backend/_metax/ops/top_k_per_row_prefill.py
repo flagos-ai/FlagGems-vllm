@@ -27,11 +27,20 @@ METAX_FINAL_ITEMS = 256
 
 
 def top_k_per_row_prefill(
-    logits, row_starts, row_ends, indices, num_rows, stride0, stride1, top_k
+    logits,
+    row_starts,
+    row_ends,
+    indices,
+    num_rows,
+    stride0,
+    stride1,
+    top_k,
+    *,
+    mask_negative_infinity=False,
 ):
     block_size = None
     num_final_items = None
-    if ensure_tle():
+    if not mask_negative_infinity and ensure_tle():
         vocab_size = logits.shape[1]
         if vocab_size >= WIDE_TILE_VOCAB:
             block_size = 1024
@@ -49,6 +58,7 @@ def top_k_per_row_prefill(
         stride0,
         stride1,
         top_k,
+        mask_negative_infinity=mask_negative_infinity,
         block_size=block_size,
         num_final_items=num_final_items,
         final_select_mode=_generic.FINAL_SELECT_RANK,
