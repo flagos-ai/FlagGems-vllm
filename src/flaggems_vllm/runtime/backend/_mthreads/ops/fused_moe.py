@@ -3368,7 +3368,8 @@ def _fill_m_indices_tail_kernel(
     total = tl.load(total_ptr)
     first = total // BM
     idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    tl.store(mi_ptr + idx, 0, mask=(idx >= first) & (idx < nblocks))
+    # Both grouped GEMMs read the expert ID at the first row of each block.
+    tl.store(mi_ptr + idx * BM, 0, mask=(idx >= first) & (idx < nblocks))
 
 
 def _dense_fused_moe(hidden_states, w1, w2, topk_weights, topk_ids):
