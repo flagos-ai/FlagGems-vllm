@@ -74,48 +74,60 @@ def _cast_dtype(src: torch.Tensor, dst: torch.Tensor) -> None:
     numel = src.numel()
     if numel == 0:
         return
-    # Persistent grid (48 programs x grid-stride): the flat streaming cast measures ~3.1 TB/s,
-    # while a one-CTA-per-block grid (grid=cdiv) reaches only ~1.7 TB/s; the kernel body already uses
-    # grid-stride stores, so only the launch grid differs.
+    # Persistent grid (48 programs x grid-stride): flat streaming cast measures
+    # ~3.1TB/s, while a single-block single-CTA grid (grid=cdiv) only reaches
+    # ~1.7TB/s; the kernel body is already grid-stride, so only the launch grid
+    # differs.
     grid = (min(triton.cdiv(numel, 16384), 48),)
     _rwkv_cast_kernel[grid](src, dst, numel, 16384, num_warps=8)
 
 
 # ---------------------------------------------------------------------------
-# Direct topsatenMatmul ctypes path (enflame accuracy adaptation)
+# topsatenMatmul ctypes direct-call path (enflame precision adaptation)
 #
-# Root cause (confirmed by two fix rounds on 2026-11-08, see agent_temp/case_log.md): this op's test
-# reference is a device-side fp32 GEMM on GCU (no fp64 support, so to_reference does not upcast),
-# and the atol=1e-4 / rtol=1.3e-6 tolerance is tighter than the reference's own fp32 rounding noise
-# (max 3.4e-4); any independent accumulation order (including fp64 ground truth rounded back) leaves
-# 9-11 out of 4096 elements out of tolerance. torch_gcu routes 1D x 2D through
-# aten::matmul -> mm(k.unsqueeze(0), V) -> the same topsatenMatmul entry point,
-# so the only reliably green path is to share that entry with the reference: call libtopsaten directly
+# Root cause (verified in two fix rounds on 2026-11-08, see
+# agent_temp/case_log.md): this op's test reference is a GCU device-side fp32
+# GEMM (fp64 is unsupported => to_reference does not upcast); the atol=1e-4 /
+# rtol=1.3e-6 tolerance is narrower than the reference's own fp32 rounding
+# noise (max 3.4e-4), so any independent accumulation order (including fp64
+# exact rounding) has 9-11/4096 elements out of tolerance. torch_gcu's
+# aten::matmul routes 1D x 2D to mm(k.unsqueeze(0), V) => the same
+# topsatenMatmul entry, so the only stable green path shares that entry:
+# call libtopsaten topsatenMatmul directly via ctypes, bitwise identical to
+# k @ V (verified over 3 dtypes x many seeds).
 #
-# topsatenMatmul via ctypes, bit-identical to k @ V (verified across 3 dtypes and seeds).
 # dtype dispatch (2026-11-11 perf round, probe data in case_log):
-# - fp32: direct call (bit-identical to the reference), on the order of 161 us.
-# - bf16: mixed-precision call (in=bf16, out=fp32). topsaten accumulates bf16 inputs in-kernel with
-#   exact fp32 products, differing from the upcast reference pipeline by only 1-2 ulp (bf16 rtol=0.016
-#   allows 4 ulp, ~2x margin; 0 failures over 120 random seeds, deterministic and replayable); reading
-#   bf16 V (134 MB) takes ~60 us, 6.5x faster than the upcast pipeline (cast 402 MB + fp32 GEMM
-#   268 MB, ~400 us). Any failure (status != 0 / missing symbol) falls back to the upcast pipeline.
-# - fp16: must keep the bit-identical upcast -> fp32 GEMM -> RNE round-back pipeline. The fp16 mixed
-#   call (in=fp16, out=fp32) shows accumulation-order noise (~1e-4 absolute) and fails in the
-#   atol-dominated region |ref| in [0.03,0.15] (1 failure in 60 seeds, same class as the 2026-11-08
-#   native fp16 GEMM flake), so it is unusable; any non-bit-identical fp16 implementation shares
-#   the same flake. In the upcast pipeline the cast kernel uses a persistent grid (min(48, cdiv))
-#   402us -> ~296us。
+# - fp32: direct call (bitwise identical to reference), ~161us.
+# - bf16: mixed-precision call (in=bf16, out=fp32). For bf16 input, topsaten
+#   multiplies exactly in fp32 and accumulates in fp32 inside the kernel, only
+#   1-2 ulp from the upcast reference pipeline (bf16 rtol=0.016 budget is
+#   4 ulp, ~2x margin; 120 random seeds, 0 failures, deterministically
+#   replayable); reading bf16 V (134MB) takes ~60us vs ~400us for the upcast
+#   pipeline (cast 402MB + fp32 GEMM 268MB), 6.5x faster. On failure
+#   (status!=0 or missing symbols) it falls back to the upcast pipeline.
+# - fp16: must keep the bit-exact upcast->fp32 GEMM->RNE round-back
+#   pipeline. The fp16 mixed call (in=fp16, out=fp32) shows accumulation-order
+#   noise (~1e-4 abs), out of tolerance in the atol-dominated region
+#   |ref| in [0.03,0.15] (1 failure in 60 random seeds, same class as the
+#   2026-11-08 native fp16 GEMM flake) and is unusable; any non-bit-exact
+#   fp16 implementation shares that flake. In the upcast pipeline the cast
+#   kernel uses a persistent grid (min(48, cdiv)) reaching ~3.1TB/s (single
+#   block single CTA only ~1.7TB/s), 402us -> ~296us.
 #
-# reaching ~3.1 TB/s (one CTA per block only ~1.7 TB/s).
 # Runtime details follow the existing pattern in triton_kernel_gcu/topscc.py:
-# - libtopsaten is loaded lazily (soname .so.3 -> .so, sharing one instance with torch_gcu);
-# - the topsatenTensor destructor is not exported, so descriptors are pooled by (shape, strides, dtype),
-#   with per-call claim to avoid same-signature aliasing and SetTensorData rebinding;
-# - the stream comes from torch_gcu._C._gcu_getCurrentRawStream (same source as the inductor launcher;
-#   default stream 0 == nullptr);
-# - before each call, mirror torch_gcu SyncFp32MatmulPrecision (highest->IEEE /
-# - on missing library/symbol or status != 0, warn once and fall back to the original seed Triton kernel.
+# - lazy libtopsaten loading (soname .so.3 -> .so, sharing the same instance
+#   as torch_gcu);
+# - topsatenTensor destructor is not exported => pool by (shape, strides,
+#   dtype) + per-call claim to avoid aliasing same signatures + SetTensorData
+#   to rebind;
+# - stream from torch_gcu._C._gcu_getCurrentRawStream (same as inductor
+#   launcher; default stream 0 == nullptr);
+# - before each call mirror torch_gcu SyncFp32MatmulPrecision
+#   (highest->IEEE / high->EF32 / medium->BF16) so we compute in the same
+#   precision tier as the reference;
+# - missing lib/symbol or status != 0: warn once and fall back to the seed
+#   Triton kernel.
+# ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 
 
@@ -142,7 +154,7 @@ class _TopsatenSize(ctypes.Structure):
 
 
 class _TensorBuf(ctypes.Structure):
-    """16-byte storage for a topsatenTensor (shared_ptr<Impl>: object + control block)."""
+    """16-byte topsatenTensor storage (shared_ptr<Impl>: object + control block)."""
 
     _fields_ = [("ptr", ctypes.c_void_p), ("ctrl", ctypes.c_void_p)]
 
@@ -157,7 +169,7 @@ def _normalized_strides(shape):
 
 
 class _TopsatenRuntime:
-    """Lazy libtopsaten loading, mangled-symbol binding, and the topsatenTensor descriptor pool."""
+    """Lazy libtopsaten loading + mangled symbol binding + topsatenTensor descriptor pool."""
 
     def __init__(self):
         self.lib = None
@@ -222,10 +234,11 @@ class _TopsatenRuntime:
         return self
 
     def make_tensor(self, t, claim):
-        """Get (or construct) the topsatenTensor descriptor for a contiguous GCU tensor t.
+        """Get (or construct) the topsatenTensor descriptor for contiguous GCU tensor t.
 
-        `claim` records the descriptor ids bound in this call to avoid same-signature aliasing within a call;
-        cross-call reuse is safe (topsaten consumes all metadata during call synchronization).
+        claim records descriptor ids already bound in this call so that the same
+        signature cannot alias within one call; reuse across calls is safe
+        (topsaten consumes all metadata during the call's sync phase).
         """
         dtype_code = _DTYPES[t.dtype]
         shape = tuple(t.shape)
@@ -295,7 +308,7 @@ def _sync_fp32_matmul_precision(runtime):
 
 
 def _topsaten_matmul(runtime, lhs, rhs, out):
-    """Run one topsatenMatmul call; write out and return True on success."""
+    """Single topsatenMatmul call; writes out and returns True on success."""
     _sync_fp32_matmul_precision(runtime)
     stream = _current_raw_stream(lhs.device.index or 0)
     claim = set()
@@ -307,7 +320,7 @@ def _topsaten_matmul(runtime, lhs, rhs, out):
 
 
 def _rwkv_mm_sparsity_topsaten(k, v, out):
-    """Direct topsatenMatmul path: write out and return True on success, False otherwise."""
+    """Direct topsatenMatmul path: writes out and returns True on success, otherwise False."""
     try:
         runtime = _RUNTIME.load()
         if k.dtype not in _DTYPES or v.dtype != k.dtype:
@@ -324,18 +337,20 @@ def _rwkv_mm_sparsity_topsaten(k, v, out):
             return True
 
         if k.dtype == torch.bfloat16:
-            # Mixed precision: in=bf16 / out=fp32. bf16 products are exact in the fp32 domain and accumulated
-            # in-kernel in fp32, differing from the upcast reference by 1-2 ulp (rtol=0.016 allows 4 ulp);
-            # reading bf16 V takes ~60 us (the upcast pipeline takes ~400 us).
+            # Mixed precision: in=bf16 / out=fp32. bf16 products are exact in
+            # the fp32 domain and accumulated in fp32 inside the kernel, 1-2 ulp
+            # from the upcast reference pipeline (rtol=0.016 budget 4 ulp);
+            # reading bf16 V takes ~60us (upcast pipeline ~400us).
             gemm_out = torch.empty(v.size(1), dtype=torch.float32, device=k.device)
             if _topsaten_matmul(runtime, k_c, v_c, gemm_out):
                 _cast_dtype(gemm_out, out)
                 return True
             _warn_fallback_once("topsatenMatmul bf16->fp32 mixed path failed")
 
-        # fp16 (and the fallback when the bf16 mixed call fails): upcast -> fp32 GEMM -> RNE
-        # round-back, bit-identical to the reference pipeline. The fp16 mixed call must not be used
-        # (accumulation-order noise occasionally exceeds tolerance in the atol-dominated region; see the header).
+        # fp16 (and fallback when the bf16 mixed call fails): upcast -> fp32
+        # GEMM -> RNE round back, bitwise identical to the reference pipeline.
+        # fp16 cannot use the mixed call (accumulation-order noise occasionally
+        # exceeds tolerance in the atol-dominated region; see file header).
         lhs = torch.empty(k.size(0), dtype=torch.float32, device=k.device)
         rhs = torch.empty(v.shape, dtype=torch.float32, device=k.device)
         gemm_out = torch.empty(v.size(1), dtype=torch.float32, device=k.device)
@@ -347,7 +362,9 @@ def _rwkv_mm_sparsity_topsaten(k, v, out):
             return False
         _cast_dtype(gemm_out, out)
         return True
-    except Exception as exc:  # noqa: BLE001 - fall back to the seed kernel
+    except (
+        Exception
+    ) as exc:  # fallback boundary: any failure uses the seed kernel  # noqa: BLE001
         _warn_fallback_once(repr(exc))
         return False
 

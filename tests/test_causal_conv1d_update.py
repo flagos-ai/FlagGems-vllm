@@ -27,20 +27,23 @@ import pytest
 
 torch = pytest.importorskip("torch")
 pytest.importorskip("triton")
-pytest.importorskip("torch_npu")
+import flaggems_vllm  # noqa: E402
+
+if flaggems_vllm.vendor_name != "enflame":
+    pytest.importorskip("torch_npu")
 import torch.nn.functional as F  # noqa: E402
 
-import flaggems_vllm  # noqa: E402
 from baseline import native_api  # noqa: E402
 
 from .conftest import QUICK_MODE  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend" or not torch.npu.is_available(),
+    flaggems_vllm.vendor_name != "enflame"
+    and (flaggems_vllm.vendor_name != "ascend" or not torch.npu.is_available()),
     reason="causal_conv1d_update requires an Ascend NPU",
 )
 
-device = "npu"
+device = "npu" if flaggems_vllm.vendor_name != "enflame" else flaggems_vllm.device
 PAD_SLOT_ID = -1
 
 if QUICK_MODE:
@@ -226,6 +229,18 @@ def test_causal_conv1d_update_with_batch_gather(
             except RuntimeError as exc:
                 pytest.skip(f"vendor causal_conv1d rejects this case: {exc}")
             native_state = native_states.transpose(1, 2)
+        elif flaggems_vllm.vendor_name == "enflame":
+            # vLLM's Triton update expects x as (batch, dim, seqlen) and skips
+            # padded entries equal to null_block_id.
+            out_ref = NATIVE_UPDATE(
+                native_x.transpose(1, 2),
+                native_state,
+                weight,
+                bias,
+                activation=activation,
+                conv_state_indices=padded_state_indices,
+                null_block_id=PAD_SLOT_ID,
+            )[:batch_size]
         else:
             out_ref = NATIVE_UPDATE(
                 native_x,

@@ -361,7 +361,8 @@ if IS_METAX or IS_MTHREADS:
 
 @pytest.mark.flash_mla_with_kvcache_w8a8
 @pytest.mark.skipif(
-    not SUPPORTED, reason="No supported quantized dense MLA implementation"
+    not SUPPORTED and flaggems_vllm.vendor_name != "enflame",
+    reason="No supported quantized dense MLA implementation",
 )
 @pytest.mark.parametrize("dtype,reference", REFERENCE_CASES)
 @pytest.mark.parametrize(

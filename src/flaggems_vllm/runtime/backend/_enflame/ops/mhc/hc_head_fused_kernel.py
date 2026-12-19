@@ -230,10 +230,8 @@ def hc_head_fused_kernel(
     assert out.shape == (num_tokens, hidden_size)
     assert out.dtype == hs_flat.dtype
 
-    if hs_flat.device.type != "cuda":
-        return hc_head_fused_kernel_ref(
-            hs_flat, fn, hc_scale, hc_base, out, hidden_size, rms_eps, hc_eps, hc_mult
-        )
+    if hs_flat.device.type in ("cpu", "meta"):
+        raise NotImplementedError("hc_head_fused_kernel requires accelerator inputs")
 
     H = hidden_size
 

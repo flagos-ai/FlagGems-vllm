@@ -26,7 +26,7 @@ try:
 except (ImportError, AttributeError):
     _NPU_AVAILABLE = False
 
-DEVICE = "npu"
+DEVICE = "npu" if flaggems_vllm.vendor_name != "enflame" else flaggems_vllm.device
 HEAD_DIM = 128
 POOL_BLOCK = 96  # production cache layout [max_pools, 96, 1, 128]
 TRITON_POOL_CHUNK_SIZE = 2048
@@ -58,7 +58,8 @@ FULL_CASES = (
 CASES = (FULL_CASES[0], FULL_CASES[2], FULL_CASES[6]) if QUICK_MODE else FULL_CASES
 
 pytestmark = pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend" or not _NPU_AVAILABLE,
+    (flaggems_vllm.vendor_name != "ascend" or not _NPU_AVAILABLE)
+    and flaggems_vllm.vendor_name != "enflame",
     reason="the optimized indexer GEMM scorer targets Ascend",
 )
 
@@ -112,9 +113,29 @@ def _matvec_reference(qbar, cache, cum_q, seq_lens, bt, positions, kpool=4):
     reference is infeasible at the production shape (8192 x 6220)."""
     import importlib
 
-    m = importlib.import_module(
-        "flaggems_vllm.runtime.backend._ascend.ops.indexer_gemm_score"
-    )
+    if flaggems_vllm.vendor_name == "enflame":
+        import importlib.util
+        from pathlib import Path
+
+        # The shared reference kernel issues scalar int64 loads, which are
+        # unreliable on GCU; narrow its metadata (the op under test accepts the
+        # original int64 tensors and does the same internally).
+        cum_q = cum_q.to(torch.int32)
+        seq_lens = seq_lens.to(torch.int32)
+        positions = positions.to(torch.int32)
+        _ref_path = (
+            Path(__file__).resolve().parents[1]
+            / "src/flaggems_vllm/runtime/backend/_ascend/ops/indexer_gemm_score.py"
+        )
+        _spec = importlib.util.spec_from_file_location(
+            "_enflame_ref_indexer_gemm_score", _ref_path
+        )
+        m = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(m)
+    else:
+        m = importlib.import_module(
+            "flaggems_vllm.runtime.backend._ascend.ops.indexer_gemm_score"
+        )
 
     num_tokens, head_dim = qbar.shape
     max_pool = int(seq_lens.max().item())
@@ -159,7 +180,10 @@ def _assert_single(tokens_per_req, n_req, max_pool, pos_base):
     actual = flaggems_vllm.indexer_gemm_score(
         qbar, cache, cum_q, seq_lens, bt, positions
     )
-    torch.npu.synchronize()
+    if flaggems_vllm.vendor_name == "enflame":
+        torch.gcu.synchronize()
+    else:
+        torch.npu.synchronize()
     # -inf mask must match exactly (visibility window)
     assert torch.equal(actual == float("-inf"), expected == float("-inf"))
     m = expected != float("-inf")

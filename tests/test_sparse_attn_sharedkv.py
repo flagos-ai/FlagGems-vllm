@@ -29,8 +29,16 @@ from tests.sparse_attn_sharedkv_utils import (
 )
 
 _IS_ASCEND = flaggems_vllm.vendor_name == "ascend" and hasattr(torch, "npu")
-pytestmark = [pytest.mark.skipif(not _IS_ASCEND, reason="requires an Ascend NPU")]
-npu_only = pytest.mark.skipif(not _IS_ASCEND, reason="requires an Ascend NPU")
+pytestmark = [
+    pytest.mark.skipif(
+        not _IS_ASCEND and flaggems_vllm.vendor_name != "enflame",
+        reason="requires an Ascend NPU",
+    )
+]
+npu_only = pytest.mark.skipif(
+    not _IS_ASCEND and flaggems_vllm.vendor_name != "enflame",
+    reason="requires an Ascend NPU",
+)
 
 
 @npu_only
@@ -48,7 +56,10 @@ def test_sparse_attn_sharedkv_accuracy(case):
         host_q_lens=(case.q_len,),
         host_kv_lens=(case.kv_len,),
     )
-    torch.npu.synchronize()
+    if flaggems_vllm.vendor_name == "enflame":
+        torch.gcu.synchronize()
+    else:
+        torch.npu.synchronize()
     torch.testing.assert_close(
         actual.float().cpu(), expected.float().cpu(), atol=ATOL, rtol=RTOL
     )
@@ -58,10 +69,71 @@ def test_sparse_attn_sharedkv_accuracy(case):
 
 @pytest.mark.sparse_attn_sharedkv
 def test_sparse_attn_sharedkv_rejects_cpu():
-    module = __import__(
-        "flaggems_vllm.runtime.backend._ascend.ops.sparse_attn_sharedkv",
-        fromlist=["sparse_attn_sharedkv"],
-    )
+    if flaggems_vllm.vendor_name == "enflame":
+        import importlib.machinery
+        import importlib.util
+        import sys
+        import types
+        from pathlib import Path
+
+        class _Stub(types.ModuleType):
+            def __getattr__(self, name):
+                if name.startswith("__"):
+                    raise AttributeError(name)
+                child = _Stub(f"{self.__name__}.{name}")
+                setattr(self, name, child)
+                return child
+
+            def __call__(self, *args, **kwargs):
+                return self
+
+        stubbed = []
+        for name in (
+            "triton.extension.buffer",
+            "triton.extension.buffer.language",
+            "triton.language.extra.cann",
+            "triton.language.extra.cann.extension",
+            "triton.language.extra.cann.libdevice",
+        ):
+            try:
+                exists = importlib.util.find_spec(name) is not None
+            except (ImportError, ValueError):
+                exists = False
+            if not exists and name not in sys.modules:
+                mod = _Stub(name)
+                mod.__path__ = []
+                mod.__spec__ = importlib.machinery.ModuleSpec(name, None)
+                sys.modules[name] = mod
+                stubbed.append(name)
+        if "triton.runtime.libentry" not in sys.modules:
+            try:
+                missing_libentry = (
+                    importlib.util.find_spec("triton.runtime.libentry") is None
+                )
+            except (ImportError, ValueError):
+                missing_libentry = True
+            if missing_libentry:
+                passthrough = types.ModuleType("triton.runtime.libentry")
+                passthrough.libentry = lambda *args, **kwargs: lambda fn: fn
+                sys.modules["triton.runtime.libentry"] = passthrough
+                stubbed.append("triton.runtime.libentry")
+        try:
+            module_path = Path(flaggems_vllm.__file__).parent / (
+                "runtime/backend/_ascend/ops/sparse_attn_sharedkv.py"
+            )
+            spec = importlib.util.spec_from_file_location(
+                "_ascend_sparse_attn_sharedkv_under_test", module_path
+            )
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        finally:
+            for name in stubbed:
+                sys.modules.pop(name, None)
+    else:
+        module = __import__(
+            "flaggems_vllm.runtime.backend._ascend.ops.sparse_attn_sharedkv",
+            fromlist=["sparse_attn_sharedkv"],
+        )
     with pytest.raises(NotImplementedError, match="Ascend NPU"):
         module.sparse_attn_sharedkv(torch.empty((1, 64, 512)))
 
@@ -129,19 +201,30 @@ def _legacy_small_oracle(cpu):
 @npu_only
 def test_sparse_attn_sharedkv_legacy_small_oracle_graph():
     cpu = _legacy_small_case()
+    target_device = (
+        flaggems_vllm.device if flaggems_vllm.vendor_name == "enflame" else "npu"
+    )
     args = {
-        key: value.to("npu") if isinstance(value, torch.Tensor) else value
+        key: value.to(target_device) if isinstance(value, torch.Tensor) else value
         for key, value in cpu.items()
     }
     for _ in range(2):
         actual, lse = flaggems_vllm.sparse_attn_sharedkv(**args)
-    torch.npu.synchronize()
+    if flaggems_vllm.vendor_name == "enflame":
+        torch.gcu.synchronize()
+    else:
+        torch.npu.synchronize()
     torch.testing.assert_close(
         actual.cpu().double(), _legacy_small_oracle(cpu), rtol=2e-2, atol=2e-3
     )
     assert lse.numel() == 0
-    graph = torch.npu.NPUGraph()
-    with torch.npu.graph(graph):
+    if flaggems_vllm.vendor_name == "enflame":
+        graph = torch.gcu.GCUGraph()
+        graph_context = torch.gcu.graph(graph)
+    else:
+        graph = torch.npu.NPUGraph()
+        graph_context = torch.npu.graph(graph)
+    with graph_context:
         actual, lse = flaggems_vllm.sparse_attn_sharedkv(**args)
     for length in (133, 29):
         cpu["q"] *= 0.8
@@ -153,7 +236,10 @@ def test_sparse_attn_sharedkv_legacy_small_oracle_graph():
             args[key].copy_(cpu[key])
         actual.fill_(float("nan"))
         graph.replay()
-        torch.npu.synchronize()
+        if flaggems_vllm.vendor_name == "enflame":
+            torch.gcu.synchronize()
+        else:
+            torch.npu.synchronize()
         torch.testing.assert_close(
             actual.cpu().double(), _legacy_small_oracle(cpu), rtol=2e-2, atol=2e-3
         )
@@ -199,8 +285,11 @@ def test_sparse_attn_sharedkv_legacy_invalid_host_metadata(invalid, message):
         cpu["cmp_ratio"] = 4
         cpu["cmp_kv"] = torch.zeros((1, 128, 1, 512), dtype=torch.bfloat16)
         cpu["cmp_block_table"] = torch.zeros((1, 1), dtype=torch.int32)
+    target_device = (
+        flaggems_vllm.device if flaggems_vllm.vendor_name == "enflame" else "npu"
+    )
     args = {
-        key: value.to("npu") if isinstance(value, torch.Tensor) else value
+        key: value.to(target_device) if isinstance(value, torch.Tensor) else value
         for key, value in cpu.items()
     }
     before = args["ori_kv"].clone()

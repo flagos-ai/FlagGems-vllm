@@ -32,7 +32,7 @@ from tests.lightning_indexer_utils import (
 )
 
 _requires_hygon = pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "hygon", reason="requires Hygon"
+    flaggems_vllm.vendor_name not in {"hygon", "enflame"}, reason="requires Hygon"
 )
 _IS_ASCEND = (
     flaggems_vllm.vendor_name == "ascend"
@@ -51,7 +51,10 @@ except ImportError:
 
 
 @pytest.mark.lightning_indexer
-@pytest.mark.skipif(not _IS_ASCEND, reason="requires an Ascend NPU")
+@pytest.mark.skipif(
+    not _IS_ASCEND and flaggems_vllm.vendor_name != "enflame",
+    reason="requires an Ascend NPU",
+)
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.case_id)
 @torch.inference_mode()
 def test_lightning_indexer_matches_reference(case):
@@ -65,12 +68,18 @@ def test_lightning_indexer_matches_reference(case):
     reference, _ = get_reference()
     expected = reference(**inputs)
     actual = _LIGHTNING_INDEXER(**inputs)
-    torch.npu.synchronize()
+    if flaggems_vllm.vendor_name == "enflame":
+        flaggems_vllm.runtime.torch_device_fn.synchronize()
+    else:
+        torch.npu.synchronize()
     assert_index_multisets_equal(actual, expected)
 
 
 @pytest.mark.lightning_indexer
-@pytest.mark.skipif(not _IS_ASCEND, reason="requires an Ascend NPU")
+@pytest.mark.skipif(
+    not _IS_ASCEND and flaggems_vllm.vendor_name != "enflame",
+    reason="requires an Ascend NPU",
+)
 @torch.inference_mode()
 def test_lightning_indexer_rejects_unsupported_layout():
     assert callable(_LIGHTNING_INDEXER)
@@ -344,6 +353,8 @@ def test_lightning_indexer_rejects_invalid_length_contents(
 @pytest.mark.lightning_indexer
 @_requires_hygon
 def test_lightning_indexer_v0_does_not_initialize_operator_extensions(monkeypatch):
+    if flaggems_vllm.vendor_name == "enflame":
+        pytest.skip("Hygon backend module check; enflame implements its own backend")
     backend = importlib.import_module(
         "flaggems_vllm.runtime.backend._hygon.ops.lightning_indexer"
     )

@@ -761,9 +761,11 @@ def test_synchronous_launch_failure_poisons_workspace():
 
 
 def test_workspace_rejects_different_current_cuda_device(monkeypatch):
-    workspace = MegaMHCWorkspace(
-        device=torch.device("cuda", 2), stream_handle=0xABC, state={}
-    )
+    device = torch.device("cuda", 2)
+    if flaggems_vllm.vendor_name == "enflame":
+        # torch_gcu remaps torch.device("cuda") to gcu; host contract needs a CUDA-typed device
+        device = SimpleNamespace(type="cuda", index=2)
+    workspace = MegaMHCWorkspace(device=device, stream_handle=0xABC, state={})
     context = SimpleNamespace(
         workspace=workspace,
         owner_thread_id=threading.get_ident(),
@@ -1011,7 +1013,11 @@ def test_factory_reports_insufficient_cooperative_residency_as_unsupported(
         is_current_stream_capturing=lambda: False,
         get_device_capability=lambda device: (9, 0),
     )
-    tensor = SimpleNamespace(device=torch.device("cuda:0"))
+    device = torch.device("cuda:0")
+    if flaggems_vllm.vendor_name == "enflame":
+        # torch_gcu remaps torch.device("cuda") to gcu; host contract needs a CUDA-typed device
+        device = SimpleNamespace(type="cuda", index=0)
+    tensor = SimpleNamespace(device=device)
     monkeypatch.setattr(
         megamhc_factory,
         "torch",

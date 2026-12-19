@@ -118,9 +118,9 @@ def _install_gcuir_text_compat():
     toolkit.gcu_compiler_opt = gcu_compiler_opt_compat
 
 
-# _install_gcuir_text_compat()  # DISABLED 2026-11-09: private GCUIR shim regressed (downgrade-retry path
-# broke a valid kernel, same as the conftest shim incident); see commits b333be6/e1acdf6 and
-# compiler_issues/vllm_memref_slice_pad_start.md. Revisit after the compiler is fixed.
+# _install_gcuir_text_compat()  # DISABLED 2026-11-09: private GCUIR shim regressed in testing (downgrade retry path
+# breaks valid kernels, same as the conftest shim incident); see commits b333be6/e1acdf6 and
+# compiler_issues/vllm_memref_slice_pad_start.md. Revisit after the compiler fix.
 
 
 @triton.jit

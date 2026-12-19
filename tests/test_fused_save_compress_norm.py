@@ -40,7 +40,12 @@ SHAPE_IDS = [
 DEVICE = flaggems_vllm.device
 GRAPH_TYPE = getattr(
     torch_device_fn,
-    {"cuda": "CUDAGraph", "musa": "MUSAGraph", "npu": "NPUGraph"}.get(DEVICE),
+    {
+        "cuda": "CUDAGraph",
+        "musa": "MUSAGraph",
+        "npu": "NPUGraph",
+        "gcu": "GCUGraph",
+    }.get(DEVICE),
     None,
 )
 GRAPH_SUPPORTED = (

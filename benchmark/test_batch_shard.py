@@ -337,6 +337,17 @@ def check_reference(case):
     try:
         run_reference(case)
     except Exception as exc:
+        if (
+            runtime.device.vendor_name == "enflame"
+            and "logprobs" in case.name
+            and case.k > 255
+            and isinstance(exc, triton.runtime.errors.OutOfResources)
+            and "grid.y" in str(exc)
+        ):
+            return (
+                "enflame GCU grid.y hardware limit 255 rejects "
+                "the vLLM logprob reference launch"
+            )
         # Some Ascend compilers cannot lower vLLM's fp64 -> fp32 conversion.
         # Never suppress a candidate error or a reference value mismatch.
         if not (
@@ -362,6 +373,12 @@ def run_candidate(case, config=None, use_layout=None):
 
     def grid(meta):
         dims = (triton.cdiv(case.n, meta["BLOCK_ROWS"]),)
+        if (
+            runtime.device.vendor_name == "enflame"
+            and "logprobs" in case.name
+            and case.k > 255
+        ):
+            return (dims[0] * case.k,)
         return dims + ((case.k,) if "logprobs" in case.name else ())
 
     extra = (
@@ -521,6 +538,10 @@ def test_gather_sampler_output_perf(kernel_name):
         ],
         "_unpack_logprobs_kernel": [torch.float32],
     }
+    if runtime.device.vendor_name == "enflame":
+        dtypes["_pack_logprobs_kernel"] = [
+            dtype for dtype in dtypes["_pack_logprobs_kernel"] if dtype != torch.float64
+        ]
     bench = BatchShardBenchmark(
         op_name=kernel_name,
         torch_op=run_reference if REFERENCE_KERNELS else None,

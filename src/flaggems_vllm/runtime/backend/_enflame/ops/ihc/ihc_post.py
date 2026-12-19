@@ -36,12 +36,11 @@ Adaptations forced by the GCU backend (2026-11-07 toolchain):
   A program per tile (98304 at N=8192) is dominated by the ~52ns/CTA dispatch
   floor, and the original layout also put num_tokens on grid.y, whose
   hardware limit is 255.
-* `(gate * x + 0.0) + residual`: the GCU backend fuses mul+add into a
-  single-rounding FMA at the MLIR level (`enable_fp_fusion` is not honored),
-  which breaks this op's zero-tolerance bitwise contract vs the torch
-  reference. The +0.0 add breaks the fusion so the fp32 product rounds
-  exactly like the reference; a -0.0 product becomes +0.0, which still
-  compares equal at atol=0.
+* `libdevice.add_rn(libdevice.mul_rn(gate, x), residual)`: the GCU backend
+  fuses mul+add into a single-rounding FMA at the MLIR level
+  (`enable_fp_fusion` is not honored), which breaks this op's zero-tolerance
+  bitwise contract vs the torch reference. The explicit rn intrinsics keep
+  both fp32 roundings separate and preserve IEEE signed-zero results.
 """
 
 import logging
@@ -49,6 +48,9 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import triton.language.extra.libdevice as libdevice
+
+from flaggems_vllm import runtime
 
 logger = logging.getLogger(__name__)
 
@@ -105,10 +107,7 @@ def _ihc_post_kernel(
                 mask=hidden_mask,
                 other=0.0,
             ).to(tl.float32)
-            # +0.0 keeps the fp32 mul and add unfused: the GCU backend
-            # otherwise contracts this into a single-rounding FMA and the
-            # zero-tolerance test fails with 1-ULP output diffs.
-            output = (gate * x + 0.0) + residual
+            output = libdevice.add_rn(libdevice.mul_rn(gate, x), residual)
             tl.store(
                 output_ptr + (token * HC_MULT + channel) * HIDDEN_SIZE + hidden_offsets,
                 output.to(output_ptr.dtype.element_ty),
@@ -143,25 +142,63 @@ def ihc_post(
     assert residual.shape == (num_tokens, hc_mult, hidden_size)
     assert post.shape == (num_tokens, hc_mult)
 
+    return _launch_ihc_post(x, residual, post)
+
+
+def triton_ihc_post(
+    x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor
+) -> torch.Tensor:
+    """Return post[:, :, None] * x[:, None, :] + residual with unfused FP32 arithmetic.
+
+    FP16/BF16 inputs may be noncontiguous or alias each other. No input is
+    mutated; the result always owns fresh storage. HC and D must be positive.
+    """
+    if not all(isinstance(t, torch.Tensor) for t in (x, residual, post)):
+        raise TypeError("x, residual and post must be tensors")
+    if x.ndim != 2 or residual.ndim != 3 or post.ndim != 2:
+        raise ValueError("expected x[N,D], residual[N,HC,D], post[N,HC]")
+    n, d = x.shape
+    hc = post.shape[1]
+    if d <= 0 or hc <= 0:
+        raise ValueError("D and HC must be positive")
+    if post.shape != (n, hc) or residual.shape != (n, hc, d):
+        raise ValueError("incompatible x, residual and post shapes")
+    if x.dtype not in (torch.float16, torch.bfloat16):
+        raise TypeError("x must have dtype float16 or bfloat16")
+    if residual.dtype != x.dtype or post.dtype != torch.float32:
+        raise TypeError("residual must match x dtype and post must be float32")
+    if x.device != residual.device or x.device != post.device:
+        raise ValueError("all inputs must be on the same device")
+    if x.device.type != runtime.device.name or x.device.type == "cpu":
+        raise ValueError("inputs must be on the active accelerator device")
+    x = x.contiguous()
+    residual = residual.contiguous()
+    post = post.contiguous()
+    return _launch_ihc_post(x, residual, post)
+
+
+def _launch_ihc_post(x, residual, post):
+    num_tokens, hidden_size = x.shape
+    hc_mult = post.shape[-1]
     if num_tokens == 0:
         return torch.empty((0, hc_mult, hidden_size), dtype=x.dtype, device=x.device)
-
     output = torch.empty(
         (num_tokens, hc_mult, hidden_size), dtype=x.dtype, device=x.device
     )
     block_d = _post_block_d(hidden_size)
     total = num_tokens * triton.cdiv(hidden_size, block_d)
-    _ihc_post_kernel[(min(total, _GRID_TARGET),)](
-        x,
-        residual,
-        post,
-        output,
-        num_tokens,
-        HIDDEN_SIZE=hidden_size,
-        HC_MULT=hc_mult,
-        BLOCK_D=block_d,
-        num_warps=_NUM_WARPS,
-    )
+    with runtime.torch_device_fn.device(x.device):
+        _ihc_post_kernel[(min(total, _GRID_TARGET),)](
+            x,
+            residual,
+            post,
+            output,
+            num_tokens,
+            HIDDEN_SIZE=hidden_size,
+            HC_MULT=hc_mult,
+            BLOCK_D=block_d,
+            num_warps=_NUM_WARPS,
+        )
     return output
 
 

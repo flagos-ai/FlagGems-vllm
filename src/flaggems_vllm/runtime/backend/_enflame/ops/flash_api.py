@@ -737,7 +737,7 @@ def mha_varlan_fwd_opt(
 
     is_paged = page_table is not None
     if not is_paged:
-        page_table = torch.emtpty((0, 0), device=q_device, dtype=torch.int32)
+        page_table = torch.empty((0, 0), device=q_device, dtype=torch.int32)
 
     # q shape: [total_q_tokens, num_heads, head_size]
     # k shape:
@@ -903,8 +903,7 @@ def mha_varlan_fwd_opt(
             )
         else:
             is_dropout = False
-            # philox_args = torch.empty((2,), dtype=torch.int64, device=q_device)
-            philox_args = None
+            philox_args = torch.empty((2,), dtype=torch.int64, device=q_device)
 
         p_dropout = 1 - p_dropout
         p_dropout_in_uint8_t = math.floor(p_dropout * 255.0)
@@ -917,8 +916,7 @@ def mha_varlan_fwd_opt(
                 device=q_device,
             )
         else:
-            # p = torch.empty((), device=q_device)
-            p = None
+            p = torch.empty((), device=q_device)
         if zero_tensors:
             out.zero_()
             lse.fill_(float("-inf"))
@@ -944,7 +942,7 @@ def mha_varlan_fwd_opt(
             o_batch_stride,  # o_batch_stride,
             cu_seqlens_q is not None,  # is_cu_seqlens_q,
             cu_seqlens_q,  # cu_seqlens_q_ptr,
-            cu_seqlens_k is not None,  # is_cu_seqlens_k,
+            seqused_k is None,  # is_cu_seqlens_k,
             cu_seqlens_k,  # cu_seqlens_k_ptr,
             seqused_k is not None,  # is_seqused_k,
             seqused_k,  # seqused_k_ptr,
