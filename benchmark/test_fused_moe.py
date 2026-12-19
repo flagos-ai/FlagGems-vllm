@@ -882,6 +882,45 @@ def _get_baseline_op():
     return None
 
 
+def _empty_device_cache():
+    torch_device_fn = getattr(flaggems_vllm.runtime, "torch_device_fn", None)
+    if torch_device_fn is not None and hasattr(torch_device_fn, "empty_cache"):
+        torch_device_fn.empty_cache()
+    else:
+        torch.cuda.empty_cache()
+
+
+def _release_generic_layer():
+    _CACHE.update(layer=None, experts=None, ctx=None, key=None, nvidia_key=None)
+    gc.collect()
+    _empty_device_cache()
+
+
+def _release_mthreads_layer():
+    _CACHE.update(
+        layer=None,
+        experts=None,
+        ctx=None,
+        mthreads_struct=None,
+        mthreads_weight_key=None,
+    )
+    gc.collect()
+    _empty_device_cache()
+
+
+def _release_vendor_layer():
+    if VENDOR == "metax":
+        _release_metax_layer()
+    elif VENDOR == "ascend":
+        _release_ascend_layer()
+    elif VENDOR == "hygon":
+        _release_hygon_layer()
+    elif VENDOR == "mthreads":
+        _release_mthreads_layer()
+    else:
+        _release_generic_layer()
+
+
 class FusedMoEBenchmark(base.GenericBenchmarkExcluse1D):
     DEFAULT_SHAPE_DESC = "num_tokens, num_experts, hidden_size, intermediate_size, topk"
 
@@ -899,13 +938,9 @@ class FusedMoEBenchmark(base.GenericBenchmarkExcluse1D):
             # Release the previous production layer before the next (possibly
             # much larger) input pair is materialized; otherwise the old layer
             # and both input pairs overlap on 64 GiB cards.
-            if VENDOR == "metax":
-                _release_metax_layer()
-            elif VENDOR == "ascend":
-                _release_ascend_layer()
-            elif VENDOR == "hygon":
-                _release_hygon_layer()
+            _release_vendor_layer()
             yield from self.input_fn(shape, dtype, self.device)
+            _release_vendor_layer()
 
     def set_shapes(self, shape_file_path=None):
         _ = shape_file_path
@@ -921,4 +956,7 @@ def test_fused_moe():
         gems_op=flaggems_vllm.fused_experts_impl,
         dtypes=_get_supported_dtypes(),
     )
-    bench.run()
+    try:
+        bench.run()
+    finally:
+        _release_vendor_layer()

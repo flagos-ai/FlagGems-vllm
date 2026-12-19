@@ -217,6 +217,14 @@ def _build_layer(num_experts, hidden_size, intermediate_size, topk, dtype, block
     return layer, getattr(layer, "routed_experts", layer), ctx
 
 
+def _empty_device_cache():
+    torch_device_fn = getattr(flaggems_vllm.runtime, "torch_device_fn", None)
+    if torch_device_fn is not None and hasattr(torch_device_fn, "empty_cache"):
+        torch_device_fn.empty_cache()
+    else:
+        torch.cuda.empty_cache()
+
+
 def _release_layer():
     _CACHE["layer"] = None
     _CACHE["experts"] = None
@@ -224,7 +232,7 @@ def _release_layer():
     _CACHE["struct"] = None
     _CACHE["weights"] = None
     gc.collect()
-    torch.musa.empty_cache()
+    _empty_device_cache()
 
 
 def _run_layer(
@@ -349,7 +357,9 @@ class FusedMoEFP8Benchmark(base.Benchmark):
 
     def get_input_iter(self, cur_dtype):
         for config in self.shapes:
+            _release_layer()
             yield from self._fp8_input_fn(config, cur_dtype)
+            _release_layer()
 
     def _fp8_input_fn(self, config, dtype):
         num_tokens, num_experts, hidden_size, intermediate_size, topk = config
@@ -473,4 +483,7 @@ def test_fused_moe_fp8():
         dtypes=[torch.bfloat16],
     )
     bench.set_gems(_gems_fused_moe_fp8_wrapper)
-    bench.run()
+    try:
+        bench.run()
+    finally:
+        _release_layer()
