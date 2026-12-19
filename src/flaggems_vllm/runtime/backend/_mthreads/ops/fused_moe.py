@@ -3164,18 +3164,30 @@ def _grouped_gemm_kernel(
     tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty))
 
 
+# TLE primitives actually used by the MThreads BF16/FP8 dense grouped GEMMs.
+_MTHREADS_TLE_FEATURES = (
+    "gpu.alloc",
+    "gpu.copy",
+    "gpu.wgmma",
+    "gpu.wgmma_wait",
+    "gpu.warp_specialize",
+    "pipe",
+    "pipe.reader",
+    "pipe.writer",
+    "pipe.reader.wait",
+    "pipe.reader.release",
+    "pipe.writer.acquire",
+    "pipe.writer.commit",
+)
+
 try:
+    import triton.experimental.tle as tle_api
     import triton.experimental.tle.language as tle
-    from triton.experimental.tle import is_tle_supported
     from triton.tools.tensor_descriptor import TensorDescriptor
 
-    # Importing TLE only proves the Python package is installed: the dense
-    # grouped GEMM also needs the backend to lower the pipe and warp-specialize
-    # primitives, so gate on the backend whitelist as well.
-    _HAS_TLE = is_tle_supported(
-        ("gpu.alloc", "gpu.copy", "gpu.wgmma", "gpu.warp_specialize", "pipe")
-    )
-except ImportError:  # pragma: no cover - older FlagTree builds
+    _HAS_TLE = bool(tle_api.is_tle_supported(_MTHREADS_TLE_FEATURES))
+except (ImportError, AttributeError, OSError, RuntimeError, TypeError, ValueError):
+    tle_api = None
     tle = None
     TensorDescriptor = None
     _HAS_TLE = False
