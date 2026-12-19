@@ -1468,6 +1468,39 @@ def _overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
     return a_begin < b_end and b_begin < a_end
 
 
+@triton.jit
+def _normalize_expert_ids_kernel(
+    ids_ptr,
+    out_ptr,
+    numel,
+    num_experts,
+    BLOCK: tl.constexpr,
+):
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < numel
+    ids = tl.load(ids_ptr + offsets, mask=mask, other=-1).to(tl.int64)
+    valid = (ids >= 0) & (ids < num_experts)
+    tl.store(
+        out_ptr + offsets,
+        tl.where(valid, ids, -1).to(out_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+def _normalize_expert_ids(ids: torch.Tensor, num_experts: int) -> torch.Tensor:
+    """Map out-of-range expert ids to -1 for the naive GEMM path."""
+    out = torch.empty_like(ids)
+    numel = ids.numel()
+    if numel == 0:
+        return out
+    grid = (triton.cdiv(numel, 256),)
+    with torch_device_fn.device(ids.device):
+        _normalize_expert_ids_kernel[grid](
+            ids, out, numel, num_experts, BLOCK=256, num_warps=4
+        )
+    return out
+
+
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def _silu_and_mul_kernel(x, y):
@@ -2771,11 +2804,8 @@ def _fused_experts_impl(
             max_num_tokens_padded = topk_ids.numel() * base_config["BLOCK_SIZE_M"]
             # The naive GEMM path treats -1 as a skipped route; normalize any
             # out-of-range expert id without mutating the router's tensor.
-            expert_ids = curr_topk_ids.view(-1)
-            expert_ids = torch.where(
-                (expert_ids >= 0) & (expert_ids < global_num_experts),
-                expert_ids,
-                -1,
+            expert_ids = _normalize_expert_ids(
+                curr_topk_ids.view(-1), global_num_experts
             )
             num_tokens_post_padded = torch.empty(
                 (1), dtype=torch.int32, device=topk_ids.device
