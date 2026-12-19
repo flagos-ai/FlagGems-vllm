@@ -1617,6 +1617,42 @@ def _moe_scatter_routes_kernel(
         tl.store(sorted_weights + dst, tl.load(weights + route))
 
 
+@triton.jit
+def _moe_scatter_persistent_kernel(
+    hidden,
+    weights,
+    inverse,
+    sorted_hidden,
+    sorted_weights,
+    tokens,
+    K: tl.constexpr,
+    TOP_K: tl.constexpr,
+):
+    # Interleave tokens across vector cores. Each route has a unique destination.
+    cols = tl.arange(0, K)
+    for token in range(tl.program_id(0), tokens, tl.num_programs(0)):
+        x = tl.load(hidden + token * K + cols)
+        for j in tl.static_range(TOP_K):
+            route = token * TOP_K + j
+            dst = tl.load(inverse + route)
+            tl.store(sorted_weights + dst, tl.load(weights + route))
+            tl.store(sorted_hidden + dst * K + cols, x)
+
+
+@triton.jit
+def _moe_restore_persistent_kernel(
+    cache, inverse, out, tokens, K: tl.constexpr, TOP_K: tl.constexpr
+):
+    # One full row per iteration. Preserve the original FP32 top-k sum order.
+    cols = tl.arange(0, K)
+    for token in range(tl.program_id(0), tokens, tl.num_programs(0)):
+        acc = tl.zeros((K,), tl.float32)
+        for j in tl.static_range(TOP_K):
+            pos = tl.load(inverse + token * TOP_K + j)
+            acc += tl.load(cache + pos * K + cols).to(tl.float32)
+        tl.store(out + token * K + cols, acc.to(out.dtype.element_ty))
+
+
 def _fused_experts_fast(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -1676,8 +1712,28 @@ def _fused_experts_fast(
             and curr_topk_ids.is_contiguous()
             and curr_topk_weights.is_contiguous()
         )
+        # For 16K-token chunks the largest route offset fits in int32.
+        persistent = (
+            scatter
+            and dtype == torch.bfloat16
+            and K2 == 2048
+            and N in (256, 1024)
+            and tokens_in_chunk >= 1024
+        )
         if scatter:
             expert_ids = _align_experts_inverse(curr_topk_ids, E, inv_perm)
+        if persistent:
+            _moe_scatter_persistent_kernel[(vector_core_num,)](
+                curr_hidden_states,
+                curr_topk_weights,
+                inv_perm,
+                a1_sorted,
+                w_sorted,
+                tokens_in_chunk,
+                K=K1,
+                TOP_K=top_k_num,
+            )
+        elif scatter:
             _moe_scatter_routes_kernel[(tokens_in_chunk,)](
                 curr_hidden_states,
                 curr_topk_weights,
@@ -1741,6 +1797,11 @@ def _fused_experts_fast(
         )
         # unsort + sum over topk
         out_chunk = out_hidden_states[begin_chunk_idx:end_chunk_idx]
+        if persistent:
+            _moe_restore_persistent_kernel[(vector_core_num,)](
+                cache3, inv_perm, out_chunk, tokens_in_chunk, K=K2, TOP_K=top_k_num
+            )
+            continue
         BLOCK_OUT = 2048 if scatter and K2 == 2048 else 1024
         grid = (tokens_in_chunk * triton.cdiv(K2, BLOCK_OUT),)
         _moe_unsort_sum_kernel[grid](
