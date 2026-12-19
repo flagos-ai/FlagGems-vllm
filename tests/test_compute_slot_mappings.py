@@ -65,6 +65,9 @@ def _ref_slot_mapping(
     return out
 
 
+_upstream_slot_kernel = None
+
+
 def _load_upstream_kernel() -> bool:
     """Load the exact replaced per-request kernel from the vllm package when
     present; extension-free environments fall back to the torch reference."""

@@ -77,6 +77,8 @@ def load_policy(path: Path, backend: str) -> dict[str, Any]:
     policy["benchmarks_allow"] = _string_list(
         policy.get("benchmarks_allow"), "benchmarks_allow"
     )
+    for field in ("tests_exclude", "benchmarks_exclude"):
+        policy[field] = _string_list(policy.get(field, []), field)
     for field in (
         "allow_all_tests",
         "benchmarks_enabled",
@@ -109,9 +111,13 @@ def apply_policy(
                 if target in allowed_benchmarks
             ]
         )
+    excluded_tests = set(policy.get("tests_exclude", []))
+    excluded_benchmarks = set(policy.get("benchmarks_exclude", []))
     return {
-        "tests": list(dict.fromkeys(tests)),
-        "benchmarks": list(dict.fromkeys(benchmarks)),
+        "tests": list(dict.fromkeys(t for t in tests if t not in excluded_tests)),
+        "benchmarks": list(
+            dict.fromkeys(t for t in benchmarks if t not in excluded_benchmarks)
+        ),
     }
 
 

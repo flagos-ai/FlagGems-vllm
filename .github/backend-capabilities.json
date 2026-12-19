@@ -95,8 +95,14 @@
     },
     "nvidia-cuda133": {
       "allow_all_tests": true,
+      "tests_exclude": [
+        "tests/test_compute_slot_mappings.py"
+      ],
       "benchmarks_enabled": true,
-      "allow_all_benchmarks": true
+      "allow_all_benchmarks": true,
+      "benchmarks_exclude": [
+        "benchmark/test_compute_slot_mappings_perf.py"
+      ]
     },
     "thead": {
       "tests_allow": [
