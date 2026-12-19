@@ -696,9 +696,7 @@ def _build_ascend_layer(hidden_states, w1, w2, topk_ids):
     )
     from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
     from vllm_ascend.ops.fused_moe.moe_comm_method import AllGatherCommImpl
-    from vllm_ascend.ops.fused_moe.routed_experts import (
-        AscendUnquantizedFusedMoEMethod,
-    )
+    from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod
 
     torch.npu.config.allow_internal_format = True
     ctx = _ASCEND_CACHE.get("ctx")

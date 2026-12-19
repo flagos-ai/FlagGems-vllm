@@ -155,7 +155,6 @@ def _metax_tle_gemm2(
     offs_m = tl.arange(0, BLOCK_M).to(tl.int64)
     offs_token = tl.load(sorted_token_ids_ptr + pid_m * BLOCK_M + offs_m).to(tl.int64)
     token_mask = offs_token < num_valid_tokens
-    load_token = tl.minimum(offs_token, num_valid_tokens - 1)
     off_expert = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
     if FILTER_EXPERTS:
         if off_expert >= 0:

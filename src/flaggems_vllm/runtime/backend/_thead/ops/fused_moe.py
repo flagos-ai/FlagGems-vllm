@@ -1690,21 +1690,28 @@ def _grouped_int8_precheck(
         return False
     if tokens * top_k < 4096:
         return False
-    I = N // 2
-    if I <= 0 or (I & (I - 1)) != 0:  # fused silu kernel needs a power-of-two row
+    intermediate_size = N // 2
+    if (
+        intermediate_size <= 0 or (intermediate_size & (intermediate_size - 1)) != 0
+    ):  # fused silu kernel needs a power-of-two row
         return False
     if N % _GROUPED_INT8_CFG["BLOCK_SIZE_N1"]:
         return False
-    if I % _GROUPED_INT8_CFG["BLOCK_SIZE_K2"] or K % _GROUPED_INT8_CFG["BLOCK_SIZE_N2"]:
+    if (
+        intermediate_size % _GROUPED_INT8_CFG["BLOCK_SIZE_K2"]
+        or K % _GROUPED_INT8_CFG["BLOCK_SIZE_N2"]
+    ):
         return False
     if K % _GROUPED_INT8_CFG["BLOCK_SIZE_K1"]:
         return False
     return True
 
 
-def _grouped_tile_bm(tokens, top_k, I):
+def _grouped_tile_bm(tokens, top_k, intermediate_size):
     """Half-height tiles for narrow experts and tiny batches (measured on Qwen)."""
-    if I <= 128 or (tokens * top_k <= 16384 and I <= 512):
+    if intermediate_size <= 128 or (
+        tokens * top_k <= 16384 and intermediate_size <= 512
+    ):
         return 64
     return 128
 
@@ -1732,12 +1739,12 @@ def _run_grouped_int8(
     align_bm=128,
 ):
     cfg = dict(_GROUPED_INT8_CFG)
-    I = w1.size(1) // 2
-    bm = _grouped_tile_bm(tokens, top_k, I)
+    intermediate_size = w1.size(1) // 2
+    bm = _grouped_tile_bm(tokens, top_k, intermediate_size)
     cfg["BLOCK_SIZE_M"] = bm
     if bm == 64:
         cfg.update(WARPS1=4, STAGES1=4)
-    if I <= 128:
+    if intermediate_size <= 128:
         # Narrow experts: reading A through the routed ids beats materializing
         # the gathered copy (measured 2.19 ms vs 2.44 ms on Qwen I=128).
         cfg["DIRECT_A"] = True
@@ -2498,15 +2505,17 @@ def group_gemm_i8_kernel(
 
 
 @triton.jit
-def silu_mul_quant_i8_kernel(x, out, scale, I: tl.constexpr):
+def silu_mul_quant_i8_kernel(x, out, scale, INTERMEDIATE_SIZE: tl.constexpr):
     row = tl.program_id(0)
-    offs = tl.arange(0, I)
-    g = tl.load(x + row * 2 * I + offs).to(tl.float32)
-    u = tl.load(x + row * 2 * I + I + offs).to(tl.float32)
+    offs = tl.arange(0, INTERMEDIATE_SIZE)
+    g = tl.load(x + row * 2 * INTERMEDIATE_SIZE + offs).to(tl.float32)
+    u = tl.load(x + row * 2 * INTERMEDIATE_SIZE + INTERMEDIATE_SIZE + offs).to(
+        tl.float32
+    )
     act = (g / (1.0 + tl.exp(-g))) * u
     s = tl.maximum(tl.max(tl.abs(act)) / 127.0, 1e-8)
     q = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint(act / s), -127.0), 127.0)
-    tl.store(out + row * I + offs, q.to(tl.int8))
+    tl.store(out + row * INTERMEDIATE_SIZE + offs, q.to(tl.int8))
     tl.store(scale + row, s)
 
 
@@ -2669,7 +2678,7 @@ def run_int8_grouped(
     num_tokens, K = a_q.shape
     E, N1, _ = w1.shape
     H = w2.shape[1]
-    I = N1 // 2
+    intermediate_size = N1 // 2
     BM = cfg["BLOCK_SIZE_M"]
     padded = int(num_tokens_post_padded.item())
     padded = ((padded + BM - 1) // BM) * BM
@@ -2744,10 +2753,10 @@ def run_int8_grouped(
             num_stages=cfg.get("STAGES1", 4),
         )
 
-    act_q = torch.empty((padded, I), dtype=torch.int8, device=dev)
+    act_q = torch.empty((padded, intermediate_size), dtype=torch.int8, device=dev)
     act_s = torch.empty((padded,), dtype=torch.float32, device=dev)
     silu_mul_quant_i8_kernel[(padded,)](
-        gate_up, act_q, act_s, I, num_warps=4, num_stages=2
+        gate_up, act_q, act_s, intermediate_size, num_warps=4, num_stages=2
     )
     group_gemm2_i8_kernel[((padded // BM) * (H // bn2),)](
         act_q,
@@ -2760,7 +2769,7 @@ def run_int8_grouped(
         expert_ids,
         padded,
         num_valid,
-        I,
+        intermediate_size,
         H,
         BM,
         bn2,
