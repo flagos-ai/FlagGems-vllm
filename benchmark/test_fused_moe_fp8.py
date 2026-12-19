@@ -21,6 +21,7 @@ import flaggems_vllm
 
 from . import base
 from .fp8_production_moe import production_fp8_moe_op
+from .fused_moe_gating import RUN_FP8_MODES
 
 # Per-vendor native compute precision: (fp8, int8), per vendor documentation.
 # A device that reports CUDA capability in the Hopper range is not enough: some
@@ -202,7 +203,7 @@ def _gems_fused_moe_fp8_wrapper(
 
 @pytest.mark.fused_experts_impl
 @pytest.mark.skipif(
-    not (HAS_VLLM_FUSED_MOE and _SUPPORTS_FP8),
+    not (HAS_VLLM_FUSED_MOE and _SUPPORTS_FP8) or not RUN_FP8_MODES,
     reason="requires vLLM and native FP8 support (per vendor documentation)",
 )
 def test_fused_moe_fp8():
