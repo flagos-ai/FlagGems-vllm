@@ -17,6 +17,7 @@
 import ast
 import inspect
 import sys
+import warnings
 from base64 import urlsafe_b64encode
 from contextlib import contextmanager
 from functools import lru_cache, partial
@@ -350,11 +351,6 @@ def metax_vendor_entry():
     return getattr(module, qsa_baseline.OP_NAME, None)
 
 
-def metax_uses_small_interface(op):
-    parameters = inspect.signature(op).parameters
-    return {"compress_ratio", "selection_count_hint"} <= parameters.keys()
-
-
 def _vendor_native(vendor):
     """Resolve the installed QSA baseline for the selected backend."""
     if vendor == "thead":
@@ -419,6 +415,10 @@ class _RecordedQSABenchmark(base.Benchmark):
     DEFAULT_SHAPE_FILES = str(Path(__file__).with_name("core_shapes.yaml"))
     DEFAULT_SHAPES = ()
     DEFAULT_SHAPE_DESC = "query rows, physical KV pages, requests, recorded call count"
+
+    def record_result(self, data):
+        # optest reads details from the pytest mark and expects one group per dtype.
+        base.update_result(qsa_baseline.OP_NAME, data, merge_by_dtype=True)
 
     def set_shapes(self, shape_file_path=None):
         super().set_shapes(shape_file_path or self.DEFAULT_SHAPE_FILES)
@@ -502,27 +502,33 @@ def _check_metax_compiler():
 
 
 class MetaXQSABenchmark(_RecordedQSABenchmark):
-    def __init__(self, vendor, candidate, prefill):
+    def __init__(self, vendor, candidate, prefill, *, packed):
         self.prefill = prefill
+        self.packed = packed
+        dtypes = [torch.bfloat16]
+        if packed:
+            dtypes.append(torch.float8_e4m3fn)
+        interface = "packed" if packed else "small"
         super().__init__(
-            f"{qsa_baseline.OP_NAME}_metax_small",
+            f"{qsa_baseline.OP_NAME}_metax_{interface}",
             vendor,
-            [torch.bfloat16],
+            dtypes,
             gems_op=candidate,
         )
 
     def get_input_iter(self, dtype):
         for record in self.shapes:
             args, kwargs = build_inputs(
-                record, dtype, self.device, prefill=self.prefill, grouped=True
+                record,
+                dtype,
+                self.device,
+                prefill=self.prefill,
+                grouped=not self.packed,
             )
-            # The synthetic workload uses four-token groups. The v0.29 model
-            # supplies a compression ratio and leaves the count hint unset.
-            kwargs = dict(
-                use_prefill_config=kwargs["use_prefill_config"],
-                compress_ratio=4,
-                out=torch.empty_like(args[0]),
-            )
+            if not self.packed:
+                # The v0.29 model supplies a compression ratio and leaves the hint unset.
+                kwargs = dict(use_prefill_config=self.prefill, compress_ratio=4)
+            kwargs["out"] = torch.empty_like(args[0])
             baseline_kwargs = dict(kwargs, out=torch.empty_like(args[0]))
             expected = self.torch_op(*args, **baseline_kwargs)
             actual = self.gems_op(*args, **kwargs)
@@ -536,17 +542,27 @@ class MetaXQSABenchmark(_RecordedQSABenchmark):
 @torch.inference_mode()
 def test_qsa_metax_small_benchmark(prefill):
     vendor = metax_vendor_entry()
-    if not callable(vendor) or not metax_uses_small_interface(vendor):
-        pytest.skip("Install the MetaX v0.29/v0.30 BF16 QSA baseline")
+    if not callable(vendor):
+        pytest.skip("Install the vLLM-MetaX QSA baseline")
+    parameters = inspect.signature(vendor).parameters.keys()
+    packed = {"k_scale", "v_scale", "output_gate"} <= parameters
+    if not packed and not {"compress_ratio", "selection_count_hint"} <= parameters:
+        pytest.skip("Unsupported vLLM-MetaX QSA baseline signature")
     if not base.Config.query:
         _check_metax_compiler()
-        assert (
-            base.Config.mode == base.consts.BenchMode.CUDAGRAPH
-        ), "Use --mode cudagraph"
+        if not packed:
+            assert (
+                base.Config.mode == base.consts.BenchMode.CUDAGRAPH
+            ), "Use --mode cudagraph for the legacy MetaX QSA baseline"
     backend = import_module(
         "flaggems_vllm.runtime.backend._metax.ops.qsa_sparse_paged_attention"
     )
-    MetaXQSABenchmark(vendor, backend.qsa_sparse_paged_attention, prefill).run()
+    candidate = (
+        backend.qsa_sparse_paged_attention_vllm
+        if packed
+        else backend.qsa_sparse_paged_attention
+    )
+    MetaXQSABenchmark(vendor, candidate, prefill, packed=packed).run()
 
 
 @pytest.mark.qsa_sparse_paged_attention
@@ -669,12 +685,18 @@ def _ascend_vendor_dispatch(dispatch, inputs, starts, phases, kv_lengths):
 class AscendQSAAutoBenchmark(_RecordedQSABenchmark):
     def __init__(self, dispatch):
         self.dispatch = dispatch
+        self.skipped_cases = []
         super().__init__(
             f"{qsa_baseline.OP_NAME}_ascend_auto",
             lambda out, **ops: ops["vendor"](out),
             [torch.bfloat16],
             gems_op=lambda out, **ops: ops["candidate"](out),
         )
+
+    def record_result(self, data):
+        if self.skipped_cases:
+            data["skipped_cases"] = self.skipped_cases
+        super().record_result(data)
 
     def record_shapes(self, *args, **kwargs):
         return self.current_case
@@ -716,7 +738,31 @@ class AscendQSAAutoBenchmark(_RecordedQSABenchmark):
 
             reference = torch.full_like(q, float("nan"))
             output = torch.full_like(q, float("nan"))
-            vendor(reference)
+            try:
+                vendor(reference)
+            except RuntimeError as exc:
+                # On 910B4 with the optest CANN 9.2.1 image, vendor GBSA metadata
+                # accepts D128/G128 Decode and can reject the D256/G4 inputs here.
+                message = str(exc)
+                known_gbsa_limit = (
+                    "aclnnGenericBlockSparseAttentionMetadata" in message
+                    and (
+                        "headDim currently only supports 128, but got 256" in message
+                        or "blockShapeY currently only supports 128, but got 4"
+                        in message
+                    )
+                )
+                if any(phases) or not known_gbsa_limit:
+                    raise
+                self.skipped_cases.append(
+                    dict(case=case_id, T=rows, requests=requests, reason=message)
+                )
+                warnings.warn(
+                    f"Skip Ascend QSA Decode case {case_id} (T={rows}): {message}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                continue
             assert candidate(output) == rows
             torch.testing.assert_close(output, reference, atol=0.02, rtol=0.016)
             indices = sorted({0, rows // 2, rows - 1})
@@ -739,6 +785,11 @@ class AscendQSAAutoBenchmark(_RecordedQSABenchmark):
                 "timing_boundary": "device_preparation_attention_and_merge",
             }
             yield output, {"vendor": vendor, "candidate": candidate}
+
+        if len(self.skipped_cases) == len(self.shapes):
+            pytest.skip(
+                "The installed vendor GBSA rejects all selected D256/G4 Decode shapes"
+            )
 
 
 @pytest.mark.qsa_sparse_paged_attention
