@@ -110,3 +110,18 @@ def test_hc_collapse_wave64(strided):
         atol=0.016,
         rtol=0.01,
     )
+
+
+@pytest.mark.hc_collapse
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend required")
+@pytest.mark.parametrize("shape", [(3, 3, 17), (33, 4, 5137)])
+def test_hc_collapse_without_tensorview(shape, monkeypatch):
+    from flaggems_vllm.runtime.backend._ascend import tensorview
+
+    monkeypatch.setattr(tensorview, "HAS_TENSORVIEW", False)
+    (x, p), _ = build_inputs(
+        {"shape": shape, "strided": False}, torch.bfloat16, flaggems_vllm.device
+    )
+    torch.testing.assert_close(
+        flaggems_vllm.hc_collapse(x, p), source_reference(x, p), atol=0.016, rtol=0.01
+    )
