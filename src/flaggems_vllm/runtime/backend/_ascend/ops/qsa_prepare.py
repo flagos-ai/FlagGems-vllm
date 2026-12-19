@@ -93,19 +93,17 @@ def _rope_table_kernel(
     stride_out_token,
     num_tokens,
     PAIR: tl.constexpr,
-    ROTARY: tl.constexpr,
     IS_MROPE: tl.constexpr,
     COS_ROWS: tl.constexpr,
     SEC_H: tl.constexpr,
     SEC_W: tl.constexpr,
     TOKENS_PER_PROG: tl.constexpr,
 ):
-    """Expand the per-token cos|sin row so the hot kernels read it contiguously."""
+    """Gather one contiguous row of cos|sin pairs per token for both consumers."""
 
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
     lane = tl.arange(0, PAIR)
-    dims = tl.arange(0, ROTARY)
     rows = lane[None, :]
     block = tl.arange(0, TOKENS_PER_PROG)
 
@@ -155,24 +153,26 @@ def _rope_table_kernel(
         else:
             cos_half = cos_t
             sin_half = sin_t
-        cos = tl.reshape(
-            tl.broadcast_to(
-                tl.reshape(cos_half, (TOKENS_PER_PROG, 1, PAIR)),
-                (TOKENS_PER_PROG, 2, PAIR),
-            ),
-            (TOKENS_PER_PROG, ROTARY),
-        )
-        sin = tl.reshape(
-            tl.broadcast_to(
-                tl.reshape(sin_half, (TOKENS_PER_PROG, 1, PAIR)),
-                (TOKENS_PER_PROG, 2, PAIR),
-            ),
-            (TOKENS_PER_PROG, ROTARY),
-        )
         base = out_ptr + safe_token[:, None] * stride_out_token
-        store_ok = token_ok[:, None]
-        tl.store(base + dims[None, :], cos, mask=store_ok)
-        tl.store(base + ROTARY + dims[None, :], sin, mask=store_ok)
+        tl.store(base + rows, cos_half, mask=token_ok[:, None])
+        tl.store(base + PAIR + rows, sin_half, mask=token_ok[:, None])
+
+
+@triton.jit
+def _rotate_pairs(
+    y, cos, sin, HEADS: tl.constexpr, PAIR: tl.constexpr, ROUND: tl.constexpr
+):
+    """Rotate the NeoX halves with one copy of each coefficient per pair."""
+    lo = extract_slice(y, (0, 0), (HEADS, PAIR), (1, 1))
+    hi = extract_slice(y, (0, PAIR), (HEADS, PAIR), (1, 1))
+    if ROUND:
+        # Main attention rounds before RoPE. Indexer Q rounds at the store.
+        lo = lo.to(tl.bfloat16).to(tl.float32)
+        hi = hi.to(tl.bfloat16).to(tl.float32)
+    out_lo = lo * cos[None, :] - hi * sin[None, :]
+    out_hi = hi * cos[None, :] + lo * sin[None, :]
+    y = insert_slice(y, out_lo, (0, 0), (HEADS, PAIR), (1, 1))
+    return insert_slice(y, out_hi, (0, PAIR), (HEADS, PAIR), (1, 1))
 
 
 @triton.jit
@@ -190,7 +190,6 @@ def _indexer_q_kernel(
     NUM_HEADS: tl.constexpr,
     D: tl.constexpr,
     PAIR: tl.constexpr,
-    ROTARY: tl.constexpr,
 ):
     """One program per vector core; each iteration handles a whole token row."""
 
@@ -206,32 +205,10 @@ def _indexer_q_kernel(
         rstd = tl.rsqrt(ss / D + eps)
         y = x * rstd[:, None] * weight[None, :]
 
-        cos = tl.load(rope_ptr + token * stride_rope_token + tl.arange(0, ROTARY))
-        sin = tl.load(
-            rope_ptr + token * stride_rope_token + ROTARY + tl.arange(0, ROTARY)
-        )
-
-        lo = extract_slice(y, offsets=(0, 0), sizes=(NUM_HEADS, PAIR), strides=(1, 1))
-        hi = extract_slice(
-            y, offsets=(0, PAIR), sizes=(NUM_HEADS, PAIR), strides=(1, 1)
-        )
-        cat = tl.zeros((NUM_HEADS, ROTARY), dtype=tl.float32)
-        cat = insert_slice(
-            cat, -hi, offsets=(0, 0), sizes=(NUM_HEADS, PAIR), strides=(1, 1)
-        )
-        cat = insert_slice(
-            cat, lo, offsets=(0, PAIR), sizes=(NUM_HEADS, PAIR), strides=(1, 1)
-        )
-        orig = extract_slice(
-            y, offsets=(0, 0), sizes=(NUM_HEADS, ROTARY), strides=(1, 1)
-        )
-        y = insert_slice(
-            y,
-            cat * sin[None, :] + orig * cos[None, :],
-            offsets=(0, 0),
-            sizes=(NUM_HEADS, ROTARY),
-            strides=(1, 1),
-        )
+        rope = rope_ptr + token * stride_rope_token + tl.arange(0, PAIR)
+        cos = tl.load(rope)
+        sin = tl.load(rope + PAIR)
+        y = _rotate_pairs(y, cos, sin, NUM_HEADS, PAIR, False)
         tl.store(
             out_ptr + token * stride_out_token + row,
             y.reshape(NUM_HEADS * D).to(tl.bfloat16),
@@ -518,7 +495,6 @@ def _main_kernel(
     PAGE_SIZE: tl.constexpr,
     D: tl.constexpr,
     PAIR: tl.constexpr,
-    ROTARY: tl.constexpr,
 ):
     """One program per vector core; each iteration handles a whole token row.
 
@@ -538,10 +514,9 @@ def _main_kernel(
 
     for token in tl.range(pid, num_tokens, nprog):
         base = qkv_ptr + token * stride_qkv_token
-        cos = tl.load(rope_ptr + token * stride_rope_token + tl.arange(0, ROTARY))
-        sin = tl.load(
-            rope_ptr + token * stride_rope_token + ROTARY + tl.arange(0, ROTARY)
-        )
+        rope = rope_ptr + token * stride_rope_token + tl.arange(0, PAIR)
+        cos = tl.load(rope)
+        sin = tl.load(rope + PAIR)
 
         q = tl.load(
             base
@@ -551,33 +526,7 @@ def _main_kernel(
         ss = tl.sum(q * q, axis=1)
         rstd = tl.rsqrt(ss / D + eps)
         q = q * rstd[:, None] * q_weight[None, :]
-        q_head = (
-            extract_slice(
-                q, offsets=(0, 0), sizes=(NUM_Q_HEADS, ROTARY), strides=(1, 1)
-            )
-            .to(tl.bfloat16)
-            .to(tl.float32)
-        )
-        q_lo = extract_slice(
-            q_head, offsets=(0, 0), sizes=(NUM_Q_HEADS, PAIR), strides=(1, 1)
-        )
-        q_hi = extract_slice(
-            q_head, offsets=(0, PAIR), sizes=(NUM_Q_HEADS, PAIR), strides=(1, 1)
-        )
-        q_cat = tl.zeros((NUM_Q_HEADS, ROTARY), dtype=tl.float32)
-        q_cat = insert_slice(
-            q_cat, -q_hi, offsets=(0, 0), sizes=(NUM_Q_HEADS, PAIR), strides=(1, 1)
-        )
-        q_cat = insert_slice(
-            q_cat, q_lo, offsets=(0, PAIR), sizes=(NUM_Q_HEADS, PAIR), strides=(1, 1)
-        )
-        q = insert_slice(
-            q,
-            q_cat * sin[None, :] + q_head * cos[None, :],
-            offsets=(0, 0),
-            sizes=(NUM_Q_HEADS, ROTARY),
-            strides=(1, 1),
-        )
+        q = _rotate_pairs(q, cos, sin, NUM_Q_HEADS, PAIR, True)
         tl.store(
             q_out_ptr + token * stride_out_token + q_dims,
             q.reshape(q_size).to(tl.bfloat16),
@@ -589,33 +538,7 @@ def _main_kernel(
         ss = tl.sum(k * k, axis=1)
         rstd = tl.rsqrt(ss / D + eps)
         k = k * rstd[:, None] * k_weight[None, :]
-        k_head = (
-            extract_slice(
-                k, offsets=(0, 0), sizes=(NUM_KV_HEADS, ROTARY), strides=(1, 1)
-            )
-            .to(tl.bfloat16)
-            .to(tl.float32)
-        )
-        k_lo = extract_slice(
-            k_head, offsets=(0, 0), sizes=(NUM_KV_HEADS, PAIR), strides=(1, 1)
-        )
-        k_hi = extract_slice(
-            k_head, offsets=(0, PAIR), sizes=(NUM_KV_HEADS, PAIR), strides=(1, 1)
-        )
-        k_cat = tl.zeros((NUM_KV_HEADS, ROTARY), dtype=tl.float32)
-        k_cat = insert_slice(
-            k_cat, -k_hi, offsets=(0, 0), sizes=(NUM_KV_HEADS, PAIR), strides=(1, 1)
-        )
-        k_cat = insert_slice(
-            k_cat, k_lo, offsets=(0, PAIR), sizes=(NUM_KV_HEADS, PAIR), strides=(1, 1)
-        )
-        k = insert_slice(
-            k,
-            k_cat * sin[None, :] + k_head * cos[None, :],
-            offsets=(0, 0),
-            sizes=(NUM_KV_HEADS, ROTARY),
-            strides=(1, 1),
-        )
+        k = _rotate_pairs(k, cos, sin, NUM_KV_HEADS, PAIR, True)
         v = tl.load(k_off + kv_size * stride_qkv_dim + kv_dims * stride_qkv_dim)
         v = v.reshape(NUM_KV_HEADS, D)
 
@@ -767,9 +690,7 @@ def qsa_prepare(
             "Ascend qsa_prepare needs the Triton CANN vector ops extension"
         )
     cores = _vector_core_count()
-    rope_table = torch.empty(
-        (num_tokens, 2 * rotary), dtype=torch.float32, device=q.device
-    )
+    rope_table = torch.empty((num_tokens, rotary), dtype=torch.float32, device=q.device)
     stride_rope_token = rope_table.stride(0)
     # Blocking amortises the kernel's scalar work, but a small batch pays for the
     # masks instead, so only wide steps use a block.
@@ -784,7 +705,6 @@ def qsa_prepare(
         stride_rope_token,
         num_tokens,
         PAIR=pair,
-        ROTARY=rotary,
         IS_MROPE=is_mrope,
         COS_ROWS=cos_sin_cache.shape[0],
         SEC_H=sec_h,
@@ -806,7 +726,6 @@ def qsa_prepare(
         NUM_HEADS=num_heads,
         D=head_dim,
         PAIR=pair,
-        ROTARY=rotary,
         num_warps=1,
     )
 
@@ -905,7 +824,6 @@ def qsa_prepare(
         PAGE_SIZE=main_kv_cache.shape[1],
         D=main_dim,
         PAIR=main_pair,
-        ROTARY=main_rotary,
         num_warps=1,
     )
     return main_q_out, main_gate_out
