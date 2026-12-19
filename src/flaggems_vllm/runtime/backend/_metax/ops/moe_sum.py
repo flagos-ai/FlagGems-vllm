@@ -24,10 +24,15 @@ def _qwen_moe_sum_kernel(
     router_weights_ptr,
     router_weights_stride_token,
     router_weights_stride_topk,
+    router_ids_ptr,
+    router_ids_stride_token,
+    router_ids_stride_topk,
+    num_experts,
     num_tokens,
     hidden_size: tl.constexpr,
     TOPK: tl.constexpr,
     APPLY_ROUTER_WEIGHT: tl.constexpr,
+    MASKED: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     token_idx = tl.program_id(0)
@@ -37,6 +42,14 @@ def _qwen_moe_sum_kernel(
     input_base = input_ptr + token_idx * TOPK * hidden_size + hidden_offsets
     acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
     for expert_idx in tl.static_range(0, TOPK):
+        valid = True
+        if MASKED:
+            route = tl.load(
+                router_ids_ptr
+                + token_idx * router_ids_stride_token
+                + expert_idx * router_ids_stride_topk
+            ).to(tl.int64)
+            valid = (route >= 0) & (route < num_experts)
         values = tl.load(
             input_base + expert_idx * hidden_size,
             mask=hidden_mask,
@@ -49,7 +62,11 @@ def _qwen_moe_sum_kernel(
                 + expert_idx * router_weights_stride_topk
             )
             values = values.to(tl.float32) * router_weight.to(tl.float32)
-        acc += values.to(tl.float32)
+        else:
+            values = values.to(tl.float32)
+        if MASKED:
+            values = tl.where(valid, values, 0.0)
+        acc += values
 
     output_offsets = token_idx * hidden_size + hidden_offsets
     tl.store(
@@ -71,9 +88,25 @@ def moe_sum(
     input: torch.Tensor,
     output: torch.Tensor,
     router_weights: torch.Tensor | None = None,
+    topk_ids: torch.Tensor | None = None,
+    num_experts: int | None = None,
 ):
-    """Use a statically-unrolled reduction for contiguous Qwen MoE outputs."""
+    """Use a statically-unrolled reduction for contiguous Qwen MoE outputs.
+
+    ``topk_ids`` optionally masks padded/invalid routes (``route < 0`` or
+    ``route >= num_experts``) so uninitialized GEMM2 slots for skipped routes
+    never enter the reduction, even when they contain NaN.
+    """
     num_tokens, topk, hidden_size = input.shape
+    if topk_ids is not None:
+        if topk_ids.shape != input.shape[:2]:
+            raise ValueError("moe_sum requires one expert ID per routed slot")
+        if topk_ids.dtype not in (torch.int32, torch.int64):
+            raise ValueError("moe_sum expert IDs must be int32 or int64")
+        if topk_ids.device != input.device:
+            raise ValueError("moe_sum expert IDs must match the input device")
+        if num_experts is None or num_experts <= 0:
+            raise ValueError("moe_sum requires a positive num_experts with topk_ids")
     if (
         topk not in _QWEN_TOPKS
         or hidden_size not in _QWEN_HIDDEN_SIZES
@@ -81,12 +114,23 @@ def moe_sum(
         or not output.is_contiguous()
     ):
         assert router_weights is None
-        return generic_moe_sum(input, output)
+        if topk_ids is None:
+            return generic_moe_sum(input, output)
+        # The generic kernel masks route < 0 only; an identity map also
+        # rejects out-of-range positive ids.
+        expert_map = torch.arange(
+            num_experts, dtype=torch.int32, device=input.device
+        )
+        return generic_moe_sum(input, output, topk_ids, expert_map)
     if router_weights is not None:
         assert router_weights.shape == input.shape[:2]
         router_weights_strides = router_weights.stride()
     else:
         router_weights_strides = (0, 0)
+    if topk_ids is not None:
+        topk_ids_strides = topk_ids.stride()
+    else:
+        topk_ids_strides = (0, 0)
 
     logger.debug("GEMS_METAX QWEN MOE SUM")
     use_qwen3_5_launch = topk == 10
@@ -101,10 +145,15 @@ def moe_sum(
         input if router_weights is None else router_weights,
         router_weights_strides[0],
         router_weights_strides[1],
+        input if topk_ids is None else topk_ids,
+        topk_ids_strides[0],
+        topk_ids_strides[1],
+        0 if num_experts is None else num_experts,
         num_tokens,
         hidden_size,
         TOPK=topk,
         APPLY_ROUTER_WEIGHT=router_weights is not None,
+        MASKED=topk_ids is not None,
         BLOCK_SIZE=block_size,
         **launch_kwargs,
     )

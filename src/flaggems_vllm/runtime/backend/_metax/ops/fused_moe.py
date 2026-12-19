@@ -2769,7 +2769,14 @@ def _fused_experts_impl(
             )
         else:
             max_num_tokens_padded = topk_ids.numel() * base_config["BLOCK_SIZE_M"]
+            # The naive GEMM path treats -1 as a skipped route; normalize any
+            # out-of-range expert id without mutating the router's tensor.
             expert_ids = curr_topk_ids.view(-1)
+            expert_ids = torch.where(
+                (expert_ids >= 0) & (expert_ids < global_num_experts),
+                expert_ids,
+                -1,
+            )
             num_tokens_post_padded = torch.empty(
                 (1), dtype=torch.int32, device=topk_ids.device
             )
@@ -2919,6 +2926,8 @@ def _fused_experts_impl(
                 intermediate_cache3.view(*intermediate_cache3.size()),
                 out_hidden_states[begin_chunk_idx:end_chunk_idx],
                 curr_topk_weights if defer_router_weight else None,
+                curr_topk_ids,
+                global_num_experts,
             )
 
     return out_hidden_states
