@@ -68,6 +68,7 @@ def _fused_minimax_m3_kernel(
     HAS_Q_OUT: tl.constexpr,
     HAS_IQ_OUT: tl.constexpr,
     FP8_KV: tl.constexpr,
+    NATIVE_WARP_REDUCTION: tl.constexpr = True,
 ):
     token = tl.program_id(0)
     head = tl.program_id(1)
@@ -80,16 +81,22 @@ def _fused_minimax_m3_kernel(
     if is_v:
         result = x
     else:
+        # Load within each branch: Ascend's lowering cannot merge pointers
+        # with different base allocations across this control flow.
         if head < NQ:
-            weight_ptr = q_weight
+            weights = tl.load(q_weight + d)
         elif head < NQ + NKV:
-            weight_ptr = k_weight
+            weights = tl.load(k_weight + d)
         elif HAS_INDEX and head < NQ + 2 * NKV + NIQ:
-            weight_ptr = iq_weight
+            weights = tl.load(iq_weight + d)
         else:
-            weight_ptr = ik_weight
-        weights = tl.load(weight_ptr + d).to(tl.float32)
-        rms = tl.rsqrt(_native_warp_sumsq(x) / 128.0 + EPS)
+            weights = tl.load(ik_weight + d)
+        weights = weights.to(tl.float32)
+        if NATIVE_WARP_REDUCTION:
+            sumsq = _native_warp_sumsq(x)
+        else:
+            sumsq = tl.sum(x * x, axis=0)
+        rms = tl.rsqrt(sumsq / 128.0 + EPS)
         normalized = (x * rms) * (1.0 + weights)
 
         # NeoX pairs the two halves of the rotary prefix. The remaining
@@ -169,8 +176,8 @@ def _fused_minimax_m3_op(
     kv_cache_dtype: str,
 ) -> None:
     """Same mutation/gather contract as vLLM's MiniMax M3 fused wrapper."""
-    if qkv.device.type != "cuda" or qkv.dtype != torch.bfloat16:
-        raise NotImplementedError("M3 cache writer requires CUDA BF16 QKV")
+    if qkv.device.type not in ("cuda", "npu") or qkv.dtype != torch.bfloat16:
+        raise NotImplementedError("M3 cache writer requires CUDA or Ascend BF16 QKV")
     assert num_heads > 0 and num_kv_heads > 0 and num_index_heads >= 0
     assert eps >= 0
     assert qkv.is_contiguous()
@@ -207,6 +214,8 @@ def _fused_minimax_m3_op(
         raise NotImplementedError(
             "MiniMax M3 FlagGems supports BF16 or FP8 E4M3 main KV only"
         )
+    if qkv.device.type == "npu" and fp8_kv:
+        raise NotImplementedError("Ascend MiniMax supports BF16 KV cache only")
     if insert_kv:
         assert block_size > 0
         assert has_index and slot_mapping is not None and index_cache is not None
@@ -263,6 +272,11 @@ def _fused_minimax_m3_op(
         kernel = metax_kernel
         head_programs -= num_heads // 2 if group_q else 0
         extra_meta = (group_q,)
+    elif qkv.device.type == "npu":
+        logger.debug("GEMS_ASCEND FUSED_MINIMAX_M3_QKNORM_ROPE_KV_INSERT")
+        # Ascend has no CUDA warp; use a vector reduction while preserving the
+        # packed ABI's FP32 norm/RoPE and final BF16 store.
+        extra_meta = (False,)
     else:
         logger.debug("GEMS FUSED_MINIMAX_M3_QKNORM_ROPE_KV_INSERT")
     with torch_device_fn.device(qkv.device):

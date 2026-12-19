@@ -7,7 +7,10 @@ import flaggems_vllm
 
 pytestmark = [
     pytest.mark.fused_minimax_m3_qknorm_rope_kv_insert,
-    pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"),
+    pytest.mark.skipif(
+        flaggems_vllm.device != "npu" and not torch.cuda.is_available(),
+        reason="CUDA or Ascend NPU required",
+    ),
 ]
 
 
@@ -26,16 +29,19 @@ def literal_norm_rope(x, weight, cs, positions, rotary):
 @pytest.mark.parametrize("fp8", [False, True])
 @pytest.mark.parametrize("gather", [False, True])
 def test_fused_minimax_m3_cache(tokens, rotary, fp8, gather):
+    device = flaggems_vllm.device
+    if device == "npu" and fp8:
+        pytest.skip("Ascend MiniMax supports BF16 KV cache only")
     torch.manual_seed(37)
     nq, nkv, niq = 4, 2, 2
     heads = nq + 2 * nkv + niq + 1
-    qkv = torch.randn((tokens, heads * 128), device="cuda", dtype=torch.bfloat16)
+    qkv = torch.randn((tokens, heads * 128), device=device, dtype=torch.bfloat16)
     original = qkv.view(tokens, heads, 128).clone()
     weights = [
-        torch.randn((128,), device="cuda", dtype=torch.bfloat16) * 0.1 for _ in range(4)
+        torch.randn((128,), device=device, dtype=torch.bfloat16) * 0.1 for _ in range(4)
     ]
-    cs = torch.randn((128, rotary), device="cuda", dtype=torch.bfloat16) * 0.25
-    pos = torch.arange(tokens, device="cuda", dtype=torch.int64)
+    cs = torch.randn((128, rotary), device=device, dtype=torch.bfloat16) * 0.25
+    pos = torch.arange(tokens, device=device, dtype=torch.int64)
     slots = pos.clone()
     index_slots = pos.flip(0).contiguous()
     if tokens > 1:
@@ -44,17 +50,17 @@ def test_fused_minimax_m3_cache(tokens, rotary, fp8, gather):
     cache = torch.full(
         (4, 2, 16, nkv, 128),
         11,
-        device="cuda",
+        device=device,
         dtype=torch.uint8 if fp8 else torch.bfloat16,
     )
-    index = torch.full((64, 128), 11, device="cuda", dtype=torch.bfloat16)
+    index = torch.full((64, 128), 11, device=device, dtype=torch.bfloat16)
     qout = (
-        torch.empty((tokens, nq, 128), device="cuda", dtype=torch.bfloat16)
+        torch.empty((tokens, nq, 128), device=device, dtype=torch.bfloat16)
         if gather
         else None
     )
     iqout = (
-        torch.empty((tokens, niq, 128), device="cuda", dtype=torch.bfloat16)
+        torch.empty((tokens, niq, 128), device=device, dtype=torch.bfloat16)
         if gather
         else None
     )
@@ -97,6 +103,15 @@ def test_fused_minimax_m3_cache(tokens, rotary, fp8, gather):
         )
         assert torch.equal(actual[:, :nq], original[:, :nq])
         assert torch.equal(actual[:, nq + 2 * nkv : -1], original[:, nq + 2 * nkv : -1])
+        torch.testing.assert_close(
+            actual[:, nq : nq + 2 * nkv],
+            rounded[:, nq : nq + 2 * nkv],
+            atol=0.016,
+            rtol=0.008,
+        )
+        torch.testing.assert_close(
+            actual[:, -1], rounded[:, -1], atol=0.016, rtol=0.008
+        )
     else:
         torch.testing.assert_close(actual, rounded, atol=0.016, rtol=0.008)
     for t, slot in enumerate(slots.cpu().tolist()):
@@ -120,6 +135,7 @@ def test_fused_minimax_m3_cache(tokens, rotary, fp8, gather):
     assert bool((cache[3] == 11).all()) and bool((index[63] == 11).all())
 
 
+@pytest.mark.skipif(flaggems_vllm.device != "cuda", reason="CUDA graph required")
 def test_fused_minimax_m3_norm_only_graph():
     x = torch.randn((3, 8 * 128), device="cuda", dtype=torch.bfloat16)
     original = x.clone()
@@ -151,8 +167,8 @@ def test_fused_minimax_m3_norm_only_graph():
 
 
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name == "metax",
-    reason="MetaX uses a wave64 reduction and has tolerance-based checks",
+    flaggems_vllm.vendor_name == "metax" or flaggems_vllm.device != "cuda",
+    reason="Native CUDA bitwise comparison requires the CUDA reduction order",
 )
 @pytest.mark.parametrize("tokens", [1, 7, 64])
 @pytest.mark.parametrize("rotary", [32, 64, 128])
@@ -280,3 +296,30 @@ def test_metax_dual_q_norm_only(nq, gather):
     ).bfloat16()
     torch.testing.assert_close(x[:, nq : nq + nkv], expected_k, atol=0.016, rtol=0.008)
     assert torch.equal(x[:, nq + nkv :], original[:, nq + nkv :])
+
+
+@pytest.mark.skipif(flaggems_vllm.device != "npu", reason="Ascend NPU required")
+@pytest.mark.parametrize("gather", [False, True])
+def test_ascend_minimax_m3_norm_only(gather):
+    device = flaggems_vllm.device
+    x = torch.randn((3, 8, 128), device=device, dtype=torch.bfloat16)
+    original = x.clone()
+    w = torch.randn(128, device=device, dtype=torch.bfloat16) * 0.1
+    cs = torch.randn((16, 64), device=device, dtype=torch.bfloat16)
+    pos = torch.arange(3, device=device, dtype=torch.int64)
+    out = torch.empty_like(x[:, :4].contiguous()) if gather else None
+    flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert(
+        x.flatten(1), w, w, cs, pos, 4, 2, 64, 1e-6, q_out=out
+    )
+    expected = literal_norm_rope(original[:, :6], w, cs, pos, 64).bfloat16()
+    torch.testing.assert_close(
+        out if gather else x[:, :4], expected[:, :4], atol=0.016, rtol=0.008
+    )
+    torch.testing.assert_close(x[:, 4:6], expected[:, 4:6], atol=0.016, rtol=0.008)
+    assert torch.equal(x[:, 6:], original[:, 6:])
+    if gather:
+        assert torch.equal(x[:, :4], original[:, :4])
+    with pytest.raises(NotImplementedError, match="BF16 KV cache only"):
+        flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert(
+            x.flatten(1), w, w, cs, pos, 4, 2, 64, 1e-6, kv_cache_dtype="fp8_e4m3"
+        )

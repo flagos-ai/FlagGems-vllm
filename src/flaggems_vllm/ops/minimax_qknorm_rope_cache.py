@@ -46,26 +46,26 @@ def _minimax_bf16_kernel(
     head = tl.program_id(1)
     d = tl.arange(0, 128)
     is_index = head >= NQ + 2
+    # Keep distinct base pointers in their own branches for Ascend lowering.
     if is_index:
-        source = (
-            index_packed + token * INDEX_STRIDE + INDEX_OFFSET + (head - NQ - 2) * 128
+        x = tl.load(
+            index_packed + token * INDEX_STRIDE + INDEX_OFFSET + (head - NQ - 2) * 128 + d
         )
     else:
-        source = packed + token * PACKED_STRIDE + head * 128
-    x = tl.load(source + d)
+        x = tl.load(packed + token * PACKED_STRIDE + head * 128 + d)
     if head == NQ + 1:
         result = x
     else:
         if head < NQ:
-            weight = qw
+            weight = tl.load(qw + d).to(tl.float32)
         elif head == NQ:
-            weight = kw
+            weight = tl.load(kw + d).to(tl.float32)
         elif head == NQ + 2:
-            weight = iqw
+            weight = tl.load(iqw + d).to(tl.float32)
         else:
-            weight = ikw
+            weight = tl.load(ikw + d).to(tl.float32)
         z = x.to(tl.float32)
-        scale = 1.0 + tl.load(weight + d).to(tl.float32)
+        scale = 1.0 + weight
         norm = z * tl.rsqrt(tl.sum(z * z, 0) * (1.0 / 128) + EPS) * scale
         norm = norm.to(tl.bfloat16).to(tl.float32)
         partner = tl.gather(norm, d ^ 32, axis=0)
@@ -91,10 +91,11 @@ def _minimax_bf16_kernel(
             )
         else:
             slot = tl.load(slots + token)
-            target = key if head == NQ else value
-            tl.store(
-                target + slot * 128 + d, result, (slot >= 0) & (slot < key_capacity)
-            )
+            if (slot >= 0) & (slot < key_capacity):
+                if head == NQ:
+                    tl.store(key + slot * 128 + d, result)
+                else:
+                    tl.store(value + slot * 128 + d, result)
 
 
 def _validate_minimax_inputs(
