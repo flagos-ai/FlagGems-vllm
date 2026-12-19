@@ -823,7 +823,23 @@ def test_qsa_prepare_matches_torch_reference(
     mrope, is_2d_positions, cache_rope_positions, state_size, batch, dtype
 ) -> None:
     case = _case(mrope, is_2d_positions, cache_rope_positions, state_size, batch, dtype)
-    _assert_matches(case.run_kernel(), case.run_reference())
+    # The kernel updates the KV cache in place. Build the reference from the
+    # original cache, not from a potentially corrupted post-launch snapshot.
+    cache = case.main["main_kv_cache"]
+    sentinel = 0x42  # finite, nonzero bytes in both bf16 and e4m3
+    cache.view(torch.uint8).fill_(sentinel)
+    expected = case.run_reference()
+    actual = case.run_kernel()
+    _assert_matches(actual, expected)
+
+    # Slots without a writer must preserve every bit, even within the numerical
+    # tolerance used for the rotated keys. Exclude the negative padding slot.
+    slots = case.main["main_slot_mapping"]
+    untouched = torch.ones(cache.shape[:2], dtype=torch.bool, device=cache.device)
+    untouched.view(-1)[slots[slots >= 0]] = False
+    assert (
+        cache.view(torch.uint8)[untouched] == sentinel
+    ).all(), "unmapped main KV slot overwritten"
 
 
 @pytest.mark.qsa_prepare
