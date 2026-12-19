@@ -2603,6 +2603,17 @@ ops:
   - MoE
   stages:
   - beta: '0.4'
+- id: moe_align_block_size_compact
+  description: Align MetaX top16 routes into compact caller-owned or allocated block16 buffers.
+  for:
+  - moe_align_block_size_compact
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Sorting
+  stages:
+  - alpha: "0.4.0"
 - id: moe_align_block_size_triton
   description: 'Aligns the token distribution across experts to be compatible with
     block size
