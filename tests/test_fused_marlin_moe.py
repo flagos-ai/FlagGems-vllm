@@ -1819,6 +1819,47 @@ def test_fused_marlin_moe_w8a16_inference_updates(
 
 
 @pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "mthreads" or not _runs_quantized_moe(),
+    reason="MUSA workspace accounting",
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "make_inputs,quant",
+    [
+        pytest.param(
+            _make_inputs_w4a16_int4,
+            QUANT_TYPE_UINT4B8,
+            marks=pytest.mark.fused_marlin_moe_w4a16,
+        ),
+        pytest.param(
+            _make_inputs_fp8_weight,
+            QUANT_TYPE_FP8_E4M3,
+            marks=pytest.mark.fused_marlin_moe_w8a16,
+        ),
+    ],
+)
+def test_fused_marlin_moe_workspace_bound(monkeypatch, dtype, make_inputs, quant):
+    torch.manual_seed(42)
+    hs, w1, w2, _, _, tw, ti, s1, s2 = make_inputs(
+        1031, 4, 128, 256, 2, dtype, flaggems_vllm.device
+    )
+    backend = importlib.import_module(flaggems_vllm.fused_marlin_moe.__module__)
+    # Force multiple chunks and a tail. Exclude the caller-owned output.
+    budget = 396 * 1024
+    monkeypatch.setattr(backend, "_MAX_WORKSPACE_BYTES", budget)
+    output = torch.empty_like(hs)
+    args = (hs, w1, w2, None, None, s1, s2, tw, ti, quant)
+    flaggems_vllm.fused_marlin_moe(*args, output=output)
+    torch_device_fn.synchronize()
+    initial = torch_device_fn.memory_allocated()
+    torch_device_fn.reset_peak_memory_stats()
+    result = flaggems_vllm.fused_marlin_moe(*args, output=output)
+    torch_device_fn.synchronize()
+    assert result is output
+    assert torch_device_fn.max_memory_allocated() - initial <= budget
+
+
+@pytest.mark.skipif(
     flaggems_vllm.vendor_name not in ("hygon", "metax", "mthreads"),
     reason="requires a backend that supports shifted output across token batches",
 )

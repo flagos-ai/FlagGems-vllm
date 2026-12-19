@@ -1204,13 +1204,31 @@ def _run_chunked(
     topk_weights,
     topk_ids,
     out,
+    num_experts,
     bytes_per_token,
     chunk_fn,
 ):
     m = hidden_states.shape[0]
+    topk = topk_ids.shape[1]
+
+    def workspace_bytes(tokens: int) -> int:
+        routes = tokens * topk
+        # Bound the sorted IDs and expert IDs for any tile up to BM=128.
+        # One int32 per padded route and one per block, plus the padded count.
+        words = 2 * routes + 128 * num_experts + 1
+        if (
+            routes <= _ATOMIC_ALIGN_MAX_ROUTES
+            and num_experts <= _ATOMIC_ALIGN_MAX_EXPERTS
+        ):
+            words += num_experts
+        else:
+            words += (num_experts + 1) ** 2
+        # Allow one 512-byte allocator rounding per temporary (including output).
+        return tokens * bytes_per_token + 4 * words + 8 * 512
+
     chunk_m = plan_marlin_token_batch(
         m,
-        lambda tokens: tokens * bytes_per_token,
+        workspace_bytes,
         _MAX_WORKSPACE_BYTES,
         backend_name="MUSA",
     )
@@ -1290,6 +1308,7 @@ def _fused_marlin_moe_impl(
                 topk_weights,
                 topk_ids,
                 out,
+                e,
                 topk * (n + k) * out.element_size(),
                 lambda hs_c, tw_c, ids_c, out_c: _run_int4_chunk(
                     hs_c,
@@ -1320,6 +1339,7 @@ def _fused_marlin_moe_impl(
                 topk_weights,
                 topk_ids,
                 out,
+                e,
                 topk * (3 * n + k) * out.element_size(),
                 lambda hs_c, tw_c, ids_c, out_c: _run_fp8_chunk(
                     hs_c,
@@ -1346,6 +1366,7 @@ def _fused_marlin_moe_impl(
             topk_weights,
             topk_ids,
             out,
+            e,
             topk * (n + k) * out.element_size(),
             lambda hs_c, tw_c, ids_c, out_c: _run_fallback_chunk(
                 hs_c,
