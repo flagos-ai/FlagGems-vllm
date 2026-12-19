@@ -1646,7 +1646,6 @@ def dispatch_fused_moe_kernel(
 _GEMV_CFG = None  # optional gemv tuning override: {"BLOCK_N":..,"BLOCK_K":..}
 
 
-
 _GROUPED_INT8_CFG = {
     "BLOCK_SIZE_M": 128,
     "BLOCK_K_GATHER": 512,
@@ -2417,8 +2416,17 @@ except Exception:  # pragma: no cover
 
 
 @triton.jit
-def gather_i8_kernel(src, dst, src_scale, dst_scale, sorted_ids, num_valid,
-                     K: tl.constexpr, BLOCK_K: tl.constexpr, TOPK: tl.constexpr):
+def gather_i8_kernel(
+    src,
+    dst,
+    src_scale,
+    dst_scale,
+    sorted_ids,
+    num_valid,
+    K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    TOPK: tl.constexpr,
+):
     row = tl.program_id(0)
     tid = tl.load(sorted_ids + row)
     valid = tid < num_valid
@@ -2435,17 +2443,34 @@ def gather_i8_kernel(src, dst, src_scale, dst_scale, sorted_ids, num_valid,
 
 
 @triton.jit
-def group_gemm_i8_kernel(a_q, w, w_scale, a_scale, out, expert_ids, num_padded,
-                         K: tl.constexpr, N: tl.constexpr, BM: tl.constexpr,
-                         BN: tl.constexpr, BK: tl.constexpr, USE_TLE: tl.constexpr,
-                         EXPERT_RATIO: tl.constexpr, SWIZZLE_M: tl.constexpr):
+def group_gemm_i8_kernel(
+    a_q,
+    w,
+    w_scale,
+    a_scale,
+    out,
+    expert_ids,
+    num_padded,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    USE_TLE: tl.constexpr,
+    EXPERT_RATIO: tl.constexpr,
+    SWIZZLE_M: tl.constexpr,
+):
     pid = tl.program_id(0)
     pid_m, pid_n = _swizzle_block_idx(pid, tl.cdiv(num_padded, BM), N // BN, SWIZZLE_M)
     if pid_m * BM >= num_padded:
         return
     e = tl.load(expert_ids + pid_m // EXPERT_RATIO).to(tl.int64)
-    a_bp = tl.make_block_ptr(a_q + pid_m * BM * K, (BM, K), (K, 1), (0, 0), (BM, BK), (1, 0))
-    b_bp = tl.make_block_ptr(w + e * N * K, (K, N), (1, K), (0, pid_n * BN), (BK, BN), (0, 1))
+    a_bp = tl.make_block_ptr(
+        a_q + pid_m * BM * K, (BM, K), (K, 1), (0, 0), (BM, BK), (1, 0)
+    )
+    b_bp = tl.make_block_ptr(
+        w + e * N * K, (K, N), (1, K), (0, pid_n * BN), (BK, BN), (0, 1)
+    )
     acc = tl.zeros((BM, BN), dtype=tl.int32)
     for _ in range(0, K, BK):
         if USE_TLE:
@@ -2492,19 +2517,38 @@ def quant_per_token_i8_kernel(x, out, scale, N: tl.constexpr):
 
 
 @triton.jit
-def group_gemm2_i8_kernel(a_q, w2, w2_scale, a_scale, topk_weights, sorted_ids, out,
-                          expert_ids, num_padded, num_valid,
-                          K: tl.constexpr, H: tl.constexpr, BM: tl.constexpr,
-                          BN: tl.constexpr, BK: tl.constexpr, TOPK: tl.constexpr,
-                          USE_TLE: tl.constexpr, EXPERT_RATIO: tl.constexpr,
-                          SWIZZLE_M: tl.constexpr):
+def group_gemm2_i8_kernel(
+    a_q,
+    w2,
+    w2_scale,
+    a_scale,
+    topk_weights,
+    sorted_ids,
+    out,
+    expert_ids,
+    num_padded,
+    num_valid,
+    K: tl.constexpr,
+    H: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    TOPK: tl.constexpr,
+    USE_TLE: tl.constexpr,
+    EXPERT_RATIO: tl.constexpr,
+    SWIZZLE_M: tl.constexpr,
+):
     pid = tl.program_id(0)
     pid_m, pid_n = _swizzle_block_idx(pid, tl.cdiv(num_padded, BM), H // BN, SWIZZLE_M)
     if pid_m * BM >= num_padded:
         return
     e = tl.load(expert_ids + pid_m // EXPERT_RATIO).to(tl.int64)
-    a_bp = tl.make_block_ptr(a_q + pid_m * BM * K, (BM, K), (K, 1), (0, 0), (BM, BK), (1, 0))
-    b_bp = tl.make_block_ptr(w2 + e * H * K, (K, H), (1, K), (0, pid_n * BN), (BK, BN), (0, 1))
+    a_bp = tl.make_block_ptr(
+        a_q + pid_m * BM * K, (BM, K), (K, 1), (0, 0), (BM, BK), (1, 0)
+    )
+    b_bp = tl.make_block_ptr(
+        w2 + e * H * K, (K, H), (1, K), (0, pid_n * BN), (BK, BN), (0, 1)
+    )
     acc = tl.zeros((BM, BN), dtype=tl.int32)
     for _ in range(0, K, BK):
         if USE_TLE:
@@ -2530,14 +2574,27 @@ def group_gemm2_i8_kernel(a_q, w2, w2_scale, a_scale, topk_weights, sorted_ids, 
     tl.store(out + base + cols[None, :], y.to(tl.bfloat16), mask=valid[:, None])
 
 
-
-
 @triton.jit
-def group_gemm_i8_direct_kernel(a_q, w, w_scale, a_scale, sorted_ids, out, expert_ids,
-                                num_padded, num_valid, K: tl.constexpr, N: tl.constexpr,
-                                BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
-                                TOPK: tl.constexpr, USE_TLE: tl.constexpr,
-                                EXPERT_RATIO: tl.constexpr, SWIZZLE_M: tl.constexpr):
+def group_gemm_i8_direct_kernel(
+    a_q,
+    w,
+    w_scale,
+    a_scale,
+    sorted_ids,
+    out,
+    expert_ids,
+    num_padded,
+    num_valid,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    TOPK: tl.constexpr,
+    USE_TLE: tl.constexpr,
+    EXPERT_RATIO: tl.constexpr,
+    SWIZZLE_M: tl.constexpr,
+):
     """First MoE GEMM reading A rows through the routed ids (no gather buffer)."""
     pid = tl.program_id(0)
     pid_m, pid_n = _swizzle_block_idx(pid, tl.cdiv(num_padded, BM), N // BN, SWIZZLE_M)
@@ -2548,11 +2605,16 @@ def group_gemm_i8_direct_kernel(a_q, w, w_scale, a_scale, sorted_ids, out, exper
     tid = tl.load(sorted_ids + rows)
     valid = tid < num_valid
     tok = tl.where(valid, tid // TOPK, 0)
-    b_bp = tl.make_block_ptr(w + e * N * K, (K, N), (1, K), (0, pid_n * BN), (BK, BN), (0, 1))
+    b_bp = tl.make_block_ptr(
+        w + e * N * K, (K, N), (1, K), (0, pid_n * BN), (BK, BN), (0, 1)
+    )
     acc = tl.zeros((BM, BN), dtype=tl.int32)
     for k in range(0, K, BK):
-        a = tl.load(a_q + tok[:, None] * K + (k + tl.arange(0, BK))[None, :],
-                    mask=valid[:, None], other=0)
+        a = tl.load(
+            a_q + tok[:, None] * K + (k + tl.arange(0, BK))[None, :],
+            mask=valid[:, None],
+            other=0,
+        )
         if USE_TLE:
             b = _tle.load(b_bp, is_async=True)
         else:
@@ -2564,7 +2626,6 @@ def group_gemm_i8_direct_kernel(a_q, w, w_scale, a_scale, sorted_ids, out, exper
     sc = tl.load(w_scale + e * N + cols)
     y = acc.to(tl.float32) * as_row[:, None] * sc[None, :]
     tl.store(out + rows[:, None] * N + cols[None, :], y.to(tl.bfloat16))
-
 
 
 @triton.jit
@@ -2579,9 +2640,25 @@ def _swizzle_block_idx(pid, num_m_blocks, num_n_blocks, GROUP_M: tl.constexpr):
     n_block = in_group // m_in_group
     return m_block, n_block
 
-def run_int8_grouped(a_q, a_scale, w1, w1_scale, w2, w2_scale, topk_weights,
-                     sorted_token_ids, expert_ids, num_tokens_post_padded,
-                     num_valid_tokens, top_k, out, cfg, use_tle, align_bm=128):
+
+def run_int8_grouped(
+    a_q,
+    a_scale,
+    w1,
+    w1_scale,
+    w2,
+    w2_scale,
+    topk_weights,
+    sorted_token_ids,
+    expert_ids,
+    num_tokens_post_padded,
+    num_valid_tokens,
+    top_k,
+    out,
+    cfg,
+    use_tle,
+    align_bm=128,
+):
     num_tokens, K = a_q.shape
     E, N1, _ = w1.shape
     H = w2.shape[1]
@@ -2603,26 +2680,91 @@ def run_int8_grouped(a_q, a_scale, w1, w1_scale, w2, w2_scale, topk_weights,
         # Narrow experts: read A through the routed ids instead of materializing
         # the gathered copy (saves a padded x K round trip).
         group_gemm_i8_direct_kernel[((padded // BM) * (N1 // bn1),)](
-            a_q, w1, w1_scale, a_scale, sorted_token_ids, gate_up, expert_ids,
-            padded, num_valid, K, N1, BM, bn1, bk1, top_k, use_tle, expert_ratio,
-            swizzle, num_warps=cfg["WARPS1"], num_stages=cfg.get("STAGES1", 4))
+            a_q,
+            w1,
+            w1_scale,
+            a_scale,
+            sorted_token_ids,
+            gate_up,
+            expert_ids,
+            padded,
+            num_valid,
+            K,
+            N1,
+            BM,
+            bn1,
+            bk1,
+            top_k,
+            use_tle,
+            expert_ratio,
+            swizzle,
+            num_warps=cfg["WARPS1"],
+            num_stages=cfg.get("STAGES1", 4),
+        )
     else:
         a_g = torch.empty((padded, K), dtype=torch.int8, device=dev)
         as_g = torch.empty((padded,), dtype=torch.float32, device=dev)
-        gather_i8_kernel[(padded,)](a_q, a_g, a_scale, as_g, sorted_token_ids, num_valid,
-                                    K, cfg["BLOCK_K_GATHER"], top_k, num_warps=4, num_stages=2)
+        gather_i8_kernel[(padded,)](
+            a_q,
+            a_g,
+            a_scale,
+            as_g,
+            sorted_token_ids,
+            num_valid,
+            K,
+            cfg["BLOCK_K_GATHER"],
+            top_k,
+            num_warps=4,
+            num_stages=2,
+        )
         group_gemm_i8_kernel[((padded // BM) * (N1 // bn1),)](
-            a_g, w1, w1_scale, as_g, gate_up, expert_ids, padded, K, N1, BM,
-            bn1, bk1, use_tle, expert_ratio, swizzle,
-            num_warps=cfg["WARPS1"], num_stages=cfg.get("STAGES1", 4))
+            a_g,
+            w1,
+            w1_scale,
+            as_g,
+            gate_up,
+            expert_ids,
+            padded,
+            K,
+            N1,
+            BM,
+            bn1,
+            bk1,
+            use_tle,
+            expert_ratio,
+            swizzle,
+            num_warps=cfg["WARPS1"],
+            num_stages=cfg.get("STAGES1", 4),
+        )
 
     act_q = torch.empty((padded, I), dtype=torch.int8, device=dev)
     act_s = torch.empty((padded,), dtype=torch.float32, device=dev)
-    silu_mul_quant_i8_kernel[(padded,)](gate_up, act_q, act_s, I, num_warps=4, num_stages=2)
+    silu_mul_quant_i8_kernel[(padded,)](
+        gate_up, act_q, act_s, I, num_warps=4, num_stages=2
+    )
     group_gemm2_i8_kernel[((padded // BM) * (H // bn2),)](
-        act_q, w2, w2_scale, act_s, topk_weights, sorted_token_ids, out, expert_ids,
-        padded, num_valid, I, H, BM, bn2, bk2, top_k, use_tle, expert_ratio, swizzle,
-        num_warps=cfg["WARPS2"], num_stages=cfg.get("STAGES2", 4))
+        act_q,
+        w2,
+        w2_scale,
+        act_s,
+        topk_weights,
+        sorted_token_ids,
+        out,
+        expert_ids,
+        padded,
+        num_valid,
+        I,
+        H,
+        BM,
+        bn2,
+        bk2,
+        top_k,
+        use_tle,
+        expert_ratio,
+        swizzle,
+        num_warps=cfg["WARPS2"],
+        num_stages=cfg.get("STAGES2", 4),
+    )
     return out
 
 
@@ -2651,9 +2793,15 @@ def _row_scale(x, valid, storage_dtype: tl.constexpr):
 
 
 @triton.jit
-def _per_token_quant_i8_kernel(input_ptr, output_ptr, scale_ptr, K: tl.constexpr,
-                               stride_im: tl.constexpr, stride_ik: tl.constexpr,
-                               BLOCK_K: tl.constexpr):
+def _per_token_quant_i8_kernel(
+    input_ptr,
+    output_ptr,
+    scale_ptr,
+    K: tl.constexpr,
+    stride_im: tl.constexpr,
+    stride_ik: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_K).to(tl.int64)
     valid = cols < K
@@ -2666,8 +2814,9 @@ def _per_token_quant_i8_kernel(input_ptr, output_ptr, scale_ptr, K: tl.constexpr
 
 
 @triton.jit
-def _per_token_quant_i8_wide_kernel(input_ptr, output_ptr, scale_ptr, K,
-                                    stride_im, stride_ik, BLOCK_K: tl.constexpr):
+def _per_token_quant_i8_wide_kernel(
+    input_ptr, output_ptr, scale_ptr, K, stride_im, stride_ik, BLOCK_K: tl.constexpr
+):
     row = tl.program_id(0).to(tl.int64)
     base = input_ptr + row * stride_im
     storage_dtype: tl.constexpr = input_ptr.dtype.element_ty
@@ -2690,12 +2839,15 @@ def _per_token_quant_i8_wide_kernel(input_ptr, output_ptr, scale_ptr, K,
         cols = start + tl.arange(0, BLOCK_K).to(tl.int64)
         valid = cols < K
         x = tl.load(base + cols * stride_ik, valid, other=0).to(tl.float32)
-        tl.store(output_ptr + row * K + cols, _round_int8_rne(tl.div_rn(x, scale)), valid)
+        tl.store(
+            output_ptr + row * K + cols, _round_int8_rne(tl.div_rn(x, scale)), valid
+        )
 
 
 @triton.jit
-def _per_tensor_quant_i8_kernel(input_ptr, output_ptr, scale_ptr, numel,
-                                BLOCK: tl.constexpr):
+def _per_tensor_quant_i8_kernel(
+    input_ptr, output_ptr, scale_ptr, numel, BLOCK: tl.constexpr
+):
     scale = tl.load(scale_ptr).to(tl.float32)
     for off in range(0, numel, BLOCK):
         offs = off + tl.arange(0, BLOCK)
@@ -2705,8 +2857,9 @@ def _per_tensor_quant_i8_kernel(input_ptr, output_ptr, scale_ptr, numel,
 
 
 @triton.jit
-def _blockwise_quant_i8_kernel(input_ptr, output_ptr, scale_ptr, K: tl.constexpr,
-                               BK: tl.constexpr):
+def _blockwise_quant_i8_kernel(
+    input_ptr, output_ptr, scale_ptr, K: tl.constexpr, BK: tl.constexpr
+):
     pid = tl.program_id(0).to(tl.int64)
     ngroups = K // BK
     row = pid // ngroups
@@ -2722,7 +2875,11 @@ def _blockwise_quant_i8_kernel(input_ptr, output_ptr, scale_ptr, K: tl.constexpr
 def int8_quantize_per_token(A: torch.Tensor):
     """Dynamic per-token INT8 quantization; returns (int8 values, [M, 1] scale)."""
     assert A.ndim == 2, "per-token INT8 quant expects a 2D input"
-    assert A.dtype in (torch.float32, torch.bfloat16, torch.float16), "unsupported dtype"
+    assert A.dtype in (
+        torch.float32,
+        torch.bfloat16,
+        torch.float16,
+    ), "unsupported dtype"
     M, K = A.shape
     assert K > 0, "per-token INT8 quant needs a non-empty row"
     A_q = torch.empty((M, K), device=A.device, dtype=torch.int8)
@@ -2730,13 +2887,25 @@ def int8_quantize_per_token(A: torch.Tensor):
     if M:
         if K <= _MAX_SINGLE_PASS_K:
             _per_token_quant_i8_kernel[(M,)](
-                A, A_q, scale, K, A.stride(0), A.stride(1),
-                BLOCK_K=triton.next_power_of_2(K), num_warps=4,
+                A,
+                A_q,
+                scale,
+                K,
+                A.stride(0),
+                A.stride(1),
+                BLOCK_K=triton.next_power_of_2(K),
+                num_warps=4,
             )
         else:
             _per_token_quant_i8_wide_kernel[(M,)](
-                A, A_q, scale, K, A.stride(0), A.stride(1),
-                BLOCK_K=_MAX_SINGLE_PASS_K, num_warps=8,
+                A,
+                A_q,
+                scale,
+                K,
+                A.stride(0),
+                A.stride(1),
+                BLOCK_K=_MAX_SINGLE_PASS_K,
+                num_warps=8,
             )
     return A_q, scale
 
@@ -2747,7 +2916,12 @@ def int8_quantize_per_tensor(A: torch.Tensor, A_scale: torch.Tensor):
     s = A_scale if A_scale.numel() == 1 else A_scale.reshape(1)
     if A.numel():
         _per_tensor_quant_i8_kernel[(1,)](
-            A.reshape(-1), A_q.reshape(-1), s, A.numel(), BLOCK=1024, num_warps=4,
+            A.reshape(-1),
+            A_q.reshape(-1),
+            s,
+            A.numel(),
+            BLOCK=1024,
+            num_warps=4,
         )
     return A_q, A_scale
 
@@ -2760,6 +2934,7 @@ def int8_quantize_blockwise(A: torch.Tensor, block_k: int):
     M, K = A_flat.shape
     A_q = torch.empty(A_flat.shape, device=A.device, dtype=torch.int8)
     scale = torch.empty((M * (K // block_k),), device=A.device, dtype=torch.float32)
-    _blockwise_quant_i8_kernel[(M * (K // block_k),)](A_flat, A_q, scale, K, block_k,
-                                                      num_warps=4)
+    _blockwise_quant_i8_kernel[(M * (K // block_k),)](
+        A_flat, A_q, scale, K, block_k, num_warps=4
+    )
     return A_q.reshape(orig_shape), scale.reshape(M, K // block_k)

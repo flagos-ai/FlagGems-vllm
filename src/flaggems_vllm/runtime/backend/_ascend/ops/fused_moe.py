@@ -14,7 +14,6 @@
 
 """Fused MoE kernel for Ascend"""
 
-
 import functools
 import logging
 import os
