@@ -24,7 +24,6 @@ import torch
 import flaggems_vllm
 
 from . import base
-from .fused_moe_gating import RUN_INT8_MODES
 
 # Per-vendor native compute precision: (fp8, int8), per vendor documentation.
 # Vendors left unlisted are skipped rather than assumed to work.
@@ -39,6 +38,26 @@ _OFFICIAL_PRECISION = {
 _SUPPORTS_FP8, _SUPPORTS_INT8 = _OFFICIAL_PRECISION.get(
     flaggems_vllm.vendor_name, (False, False)
 )
+
+
+def _is_hopper_class():
+    """Return True on NVIDIA Hopper (H800/H20/H100) CUDA devices."""
+    if flaggems_vllm.vendor_name != "nvidia":
+        return False
+    if not torch.cuda.is_available():
+        return False
+    try:
+        major, minor = torch.cuda.get_device_capability()
+    except Exception:
+        return False
+    sm = major * 10 + minor
+    return 90 <= sm < 100
+
+
+# Coverage policy: NVIDIA Hopper (H800 class) and MThreads run plain, FP8,
+# and block-wise FP8; every other platform runs plain and INT8 W8A8.
+RUN_INT8_MODES = not (flaggems_vllm.vendor_name == "mthreads" or _is_hopper_class())
+
 
 # Vendor has native INT8, but the kernels this benchmark reaches do not run
 # there yet (a kernel-side gap, not a hardware limitation).
@@ -131,23 +150,23 @@ def _init_workspace():
 
 
 def _register_vendor_plugins():
-    '''Load the vendor out-of-tree registry before building the layer.
+    """Load the vendor out-of-tree registry before building the layer.
 
     A bare FusedMoE build never triggers vLLM general-plugin loading, so
     without this the oracle stays upstream.  On PPU that means the
     benchmark would time the generic Triton backend instead of the
     production PPU DeepGEMM experts.
-    '''
-    if _CACHE.get('vendor_plugins_ready'):
+    """
+    if _CACHE.get("vendor_plugins_ready"):
         return
-    if VENDOR == 'thead':
+    if VENDOR == "thead":
         try:
             import vllm_sail.registry as sail_registry
 
             sail_registry.register()
         except Exception as exc:  # vendor package is optional
-            print(f'[int8 baseline] vllm-sail registry unavailable: {exc}')
-    _CACHE['vendor_plugins_ready'] = True
+            print(f"[int8 baseline] vllm-sail registry unavailable: {exc}")
+    _CACHE["vendor_plugins_ready"] = True
 
 
 def _hygon_production_available():
@@ -469,9 +488,7 @@ def _release_ascend_int8_layer():
     torch.npu.empty_cache()
 
 
-def _build_ascend_int8_layer(
-    hidden_states, w1, w2, topk_ids, w1_scale, w2_scale
-):
+def _build_ascend_int8_layer(hidden_states, w1, w2, topk_ids, w1_scale, w2_scale):
     """Prepare the single-rank W8A8_DYNAMIC AllGather production path."""
     import torch_npu  # noqa: F401
     from vllm.config import set_current_vllm_config
@@ -616,9 +633,7 @@ def ascend_int8_moe_op(
     )
     if key != _ASCEND_CACHE["key"]:
         _release_ascend_int8_layer()
-        _build_ascend_int8_layer(
-            hidden_states, w1, w2, topk_ids, w1_scale, w2_scale
-        )
+        _build_ascend_int8_layer(hidden_states, w1, w2, topk_ids, w1_scale, w2_scale)
         _ASCEND_CACHE["key"] = key
 
     experts = _ASCEND_CACHE["layer"]
