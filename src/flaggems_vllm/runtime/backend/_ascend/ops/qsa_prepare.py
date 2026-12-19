@@ -218,6 +218,7 @@ def _indexer_q_kernel(
 @triton.jit
 def _compress_kernel(
     k_ptr,
+    rope_ptr,
     positions_ptr,
     state_ptr,
     state_tail_ptr,
@@ -230,6 +231,7 @@ def _compress_kernel(
     logical_ptr,
     compressed_slots_ptr,
     stride_k_token,
+    stride_rope_token,
     stride_pos_token,
     stride_pos_axis,
     stride_state_block,
@@ -247,6 +249,7 @@ def _compress_kernel(
     num_state_blocks,
     num_tokens,
     num_requests,
+    FAST_GROUP: tl.constexpr,
     STATE_SIZE: tl.constexpr,
     COMP_PAGE: tl.constexpr,
     RATIO: tl.constexpr,
@@ -271,6 +274,10 @@ def _compress_kernel(
 
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
+    dims = tl.arange(0, D)
+    lane = tl.arange(0, PAIR)
+    mid_off = ROTARY + tl.arange(0, MID)
+    weight = tl.load(weight_ptr + dims).to(tl.float32) + 1.0
     for work in tl.range(pid, num_work, nprog):
         ref = tl.load(work_ptr + tl.minimum(work, num_work - 1) * 2)
         sub = tl.load(work_ptr + tl.minimum(work, num_work - 1) * 2 + 1)
@@ -294,99 +301,107 @@ def _compress_kernel(
         active = valid_boundary & (slot >= 0)
         safe_slot = tl.maximum(slot, 0)
 
-        state_block = tl.load(table_ptr + request * stride_table_req)
-        valid_state = active & (state_block >= 0) & (state_block < num_state_blocks)
-        safe_block = tl.maximum(state_block, 0)
-        ring_base_req = state_ptr + safe_block * stride_state_block
-
-        lane = tl.arange(0, PAIR)
-        mid_lane = tl.arange(0, MID)
-        mid_off = ROTARY + mid_lane
-        dims = tl.arange(0, D)
-
         first_position = end_position - (RATIO - 1)
-        row_offset = row_start - chunk_start
-        acc = tl.zeros((D,), dtype=tl.float32)
-        for off in tl.static_range(0, RATIO):
-            position = first_position + off
-            in_chunk = position >= chunk_start
-            raw_row = row_offset + position
-            # ``raw_row >= row_start`` is the same test as ``in_chunk``.
-            raw_ok = active & in_chunk & (raw_row < row_end)
-            ring_row = tl.minimum(tl.maximum(position % STATE_SIZE, 0), STATE_SIZE - 1)
-            ring_ok = active & (not in_chunk) & valid_state
-            safe_raw = tl.minimum(tl.maximum(raw_row, 0), num_tokens - 1)
+        first_token = boundary - (RATIO - 1)
+        # Only the first complete group can straddle the old ring. For a
+        # full current group load all four rows and reuse its first RoPE row.
+        # Without cached positions compression uses logical positions instead.
+        if active & (first_token >= row_start) & FAST_GROUP:
+            rows = first_token + tl.arange(0, 4)
+            block = tl.load(k_ptr + rows[:, None] * stride_k_token + dims[None, :])
+            acc = tl.sum(block.to(tl.float32), axis=0)
+            coeff = rope_ptr + first_token * stride_rope_token + lane
+            cos = tl.load(coeff)
+            sin = tl.load(coeff + PAIR)
+        else:
+            state_block = tl.load(table_ptr + request * stride_table_req)
+            valid_state = active & (state_block >= 0) & (state_block < num_state_blocks)
+            safe_block = tl.minimum(tl.maximum(state_block, 0), num_state_blocks - 1)
+            ring_base_req = state_ptr + safe_block * stride_state_block
+            row_offset = row_start - chunk_start
+            acc = tl.zeros((D,), dtype=tl.float32)
+            for off in tl.static_range(0, RATIO):
+                position = first_position + off
+                in_chunk = position >= chunk_start
+                raw_row = row_offset + position
+                # ``raw_row >= row_start`` is the same test as ``in_chunk``.
+                raw_ok = active & in_chunk & (raw_row < row_end)
+                ring_row = tl.minimum(
+                    tl.maximum(position % STATE_SIZE, 0), STATE_SIZE - 1
+                )
+                ring_ok = active & (not in_chunk) & valid_state
+                safe_raw = tl.minimum(tl.maximum(raw_row, 0), num_tokens - 1)
 
-            raw_base = k_ptr + safe_raw * stride_k_token
-            ring_base = ring_base_req + ring_row * stride_state_row
-            acc += tl.load(raw_base + dims, mask=raw_ok, other=0.0).to(tl.float32)
-            acc += tl.load(
-                ring_base + dims * stride_state_dim, mask=ring_ok, other=0.0
-            ).to(tl.float32)
+                raw_base = k_ptr + safe_raw * stride_k_token
+                ring_base = ring_base_req + ring_row * stride_state_row
+                acc += tl.load(raw_base + dims, mask=raw_ok, other=0.0).to(tl.float32)
+                acc += tl.load(
+                    ring_base + dims * stride_state_dim, mask=ring_ok, other=0.0
+                ).to(tl.float32)
+
+            first_in_chunk = first_position >= chunk_start
+            safe_first = tl.minimum(tl.maximum(first_token, 0), num_tokens - 1)
+
+            base_first = positions_ptr + safe_first * stride_pos_token
+            chunk_t = tl.load(base_first).to(tl.int64)
+            if HAS_ROPE_POS:
+                ring_first = tl.minimum(
+                    tl.maximum(first_position % STATE_SIZE, 0), STATE_SIZE - 1
+                )
+                tail_base = (
+                    state_tail_ptr
+                    + safe_block * stride_tail_block
+                    + ring_first * stride_tail_row
+                )
+                ring_t = tl.load(tail_base)
+                pos_t = tl.where(first_in_chunk, chunk_t, ring_t)
+                if IS_MROPE:
+                    chunk_h = tl.load(base_first + stride_pos_axis).to(tl.int64)
+                    chunk_w = tl.load(base_first + 2 * stride_pos_axis).to(tl.int64)
+                    ring_h = tl.load(tail_base + stride_tail_dim)
+                    ring_w = tl.load(tail_base + 2 * stride_tail_dim)
+                    pos_h = tl.where(first_in_chunk, chunk_h, ring_h)
+                    pos_w = tl.where(first_in_chunk, chunk_w, ring_w)
+                else:
+                    pos_h = pos_t
+                    pos_w = pos_t
+            else:
+                pos_t = first_position.to(tl.int64)
+                pos_h = pos_t
+                pos_w = pos_t
+            pos_t = tl.minimum(tl.maximum(pos_t, 0), COS_ROWS - 1)
+            pos_h = tl.minimum(tl.maximum(pos_h, 0), COS_ROWS - 1)
+            pos_w = tl.minimum(tl.maximum(pos_w, 0), COS_ROWS - 1)
+
+            cos_t = tl.load(cos_ptr + pos_t * stride_cos_row + lane).to(tl.float32)
+            sin_t = tl.load(cos_ptr + pos_t * stride_cos_row + PAIR + lane).to(
+                tl.float32
+            )
+            if IS_MROPE:
+                axis = lane % 3
+                is_h = (axis == 1) & (lane < 3 * SEC_H)
+                is_w = (axis == 2) & (lane < 3 * SEC_W)
+                cos_h = tl.load(cos_ptr + pos_h * stride_cos_row + lane).to(tl.float32)
+                cos_w = tl.load(cos_ptr + pos_w * stride_cos_row + lane).to(tl.float32)
+                sin_h = tl.load(cos_ptr + pos_h * stride_cos_row + PAIR + lane).to(
+                    tl.float32
+                )
+                sin_w = tl.load(cos_ptr + pos_w * stride_cos_row + PAIR + lane).to(
+                    tl.float32
+                )
+                cos = tl.where(is_h, cos_h, tl.where(is_w, cos_w, cos_t))
+                sin = tl.where(is_h, sin_h, tl.where(is_w, sin_w, sin_t))
+            else:
+                cos = cos_t
+                sin = sin_t
 
         pooled = (acc / RATIO).to(tl.bfloat16).to(tl.float32)
         ss = tl.sum(pooled * pooled, axis=0)
         rms = tl.rsqrt(ss / D + eps)
-        weight = tl.load(weight_ptr + dims).to(tl.float32) + 1.0
         y = (pooled * rms * weight).reshape(1, D)
         y_lo = extract_slice(y, (0, 0), (1, PAIR), (1, 1)).reshape(PAIR)
         y_hi = extract_slice(y, (0, PAIR), (1, PAIR), (1, 1)).reshape(PAIR)
         y_mid = extract_slice(y, (0, ROTARY), (1, MID), (1, 1)).reshape(MID)
-
-        first_in_chunk = first_position >= chunk_start
-        first_token = row_start + first_position - chunk_start
-        safe_first = tl.minimum(tl.maximum(first_token, 0), num_tokens - 1)
-
-        base_first = positions_ptr + safe_first * stride_pos_token
-        chunk_t = tl.load(base_first).to(tl.int64)
-        if HAS_ROPE_POS:
-            ring_first = tl.minimum(
-                tl.maximum(first_position % STATE_SIZE, 0), STATE_SIZE - 1
-            )
-            tail_base = (
-                state_tail_ptr
-                + safe_block * stride_tail_block
-                + ring_first * stride_tail_row
-            )
-            ring_t = tl.load(tail_base)
-            pos_t = tl.where(first_in_chunk, chunk_t, ring_t)
-            if IS_MROPE:
-                chunk_h = tl.load(base_first + stride_pos_axis).to(tl.int64)
-                chunk_w = tl.load(base_first + 2 * stride_pos_axis).to(tl.int64)
-                ring_h = tl.load(tail_base + stride_tail_dim)
-                ring_w = tl.load(tail_base + 2 * stride_tail_dim)
-                pos_h = tl.where(first_in_chunk, chunk_h, ring_h)
-                pos_w = tl.where(first_in_chunk, chunk_w, ring_w)
-            else:
-                pos_h = pos_t
-                pos_w = pos_t
-        else:
-            pos_t = first_position.to(tl.int64)
-            pos_h = pos_t
-            pos_w = pos_t
-        pos_t = tl.minimum(tl.maximum(pos_t, 0), COS_ROWS - 1)
-        pos_h = tl.minimum(tl.maximum(pos_h, 0), COS_ROWS - 1)
-        pos_w = tl.minimum(tl.maximum(pos_w, 0), COS_ROWS - 1)
-
-        cos_t = tl.load(cos_ptr + pos_t * stride_cos_row + lane).to(tl.float32)
-        sin_t = tl.load(cos_ptr + pos_t * stride_cos_row + PAIR + lane).to(tl.float32)
-        if IS_MROPE:
-            axis = lane % 3
-            is_h = (axis == 1) & (lane < 3 * SEC_H)
-            is_w = (axis == 2) & (lane < 3 * SEC_W)
-            cos_h = tl.load(cos_ptr + pos_h * stride_cos_row + lane).to(tl.float32)
-            cos_w = tl.load(cos_ptr + pos_w * stride_cos_row + lane).to(tl.float32)
-            sin_h = tl.load(cos_ptr + pos_h * stride_cos_row + PAIR + lane).to(
-                tl.float32
-            )
-            sin_w = tl.load(cos_ptr + pos_w * stride_cos_row + PAIR + lane).to(
-                tl.float32
-            )
-            cos = tl.where(is_h, cos_h, tl.where(is_w, cos_w, cos_t))
-            sin = tl.where(is_h, sin_h, tl.where(is_w, sin_w, sin_t))
-        else:
-            cos = cos_t
-            sin = sin_t
 
         dst = (
             compressed_ptr
@@ -732,6 +747,7 @@ def qsa_prepare(
     num_work = k_work_metadata.shape[0]
     _compress_kernel[(min(num_work, cores),)](
         k,
+        rope_table,
         positions,
         state_keys,
         state_tail,
@@ -744,6 +760,7 @@ def qsa_prepare(
         logical_positions,
         compressed_slots,
         k.stride(0),
+        stride_rope_token,
         stride_pos_token,
         stride_pos_axis,
         state_cache.stride(0),
@@ -761,6 +778,12 @@ def qsa_prepare(
         state_cache.shape[0],
         num_tokens,
         num_requests,
+        FAST_GROUP=(
+            compress_ratio == 4
+            and num_tokens > num_requests
+            and has_rope_pos
+            and (not is_mrope or (sec_h > 0 and sec_w > 0))
+        ),
         STATE_SIZE=state_size,
         COMP_PAGE=compressed_cache.shape[1],
         RATIO=int(compress_ratio),
