@@ -119,7 +119,11 @@ def _probe_tensorview():
     return module, None
 
 
-tle, _unavailable_reason = _probe_tensorview()
+try:
+    tle, _unavailable_reason = _probe_tensorview()
+except RuntimeError as exc:
+    # Some FlagTree backends report missing primitives during lazy attribute resolution.
+    tle, _unavailable_reason = None, str(exc)
 HAS_TENSORVIEW = tle is not None
 
 if not HAS_TENSORVIEW and device.vendor_name == "ascend":

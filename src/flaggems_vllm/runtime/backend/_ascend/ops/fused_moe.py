@@ -601,6 +601,11 @@ def _ensure_block_size_k_divisible(
     return size_k
 
 
+@triton.jit
+def silu_mul(gate, up):
+    return tl.sigmoid(gate) * gate * up
+
+
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def _silu_and_mul_kernel(x, y):
