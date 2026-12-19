@@ -32,6 +32,17 @@ from flaggems_vllm.ops.top_k_per_row_prefill import (
 )
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
+HAS_LLC_OPT = False
+try:
+    from triton.backends.mthreads.compiler import MUSAOptions
+
+    HAS_LLC_OPT = "enable_llc_opt" in MUSAOptions.__dataclass_fields__
+except (ImportError, AttributeError):
+    pass
+
+LLC_OPTIONS = {"enable_llc_opt": True} if HAS_LLC_OPT else {}
+
+
 _common_prefill = import_module("flaggems_vllm.ops.top_k_per_row_prefill")
 _generic_prefill = _common_prefill.top_k_per_row_prefill
 
@@ -126,6 +137,7 @@ def _generic_at_block(
             ROW_OFFSET=0,
             VEC=1,
             num_warps=nw,
+            **LLC_OPTIONS,
         )
     if num_rows > n_insert:
         tle_top_k_per_row_prefill[(num_rows - n_insert,)](
@@ -143,6 +155,7 @@ def _generic_at_block(
             ROW_OFFSET=n_insert,
             VEC=1,
             num_warps=nw,
+            **LLC_OPTIONS,
         )
 
 
@@ -205,4 +218,6 @@ def top_k_per_row_prefill(
         capacity=n_final,
         block_size=block,
         num_warps=_num_warps(block),
+        outline_long_path=True,
+        enable_llc_opt=HAS_LLC_OPT,
     )
