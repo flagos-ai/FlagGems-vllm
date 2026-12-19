@@ -849,12 +849,10 @@ def _prewarm_large_tensor_layout(
         if has_topk_weights
         else None
     )
-    sorted_token_ids = torch.empty(128, dtype=torch.int32, device=device)
-    sorted_token_ids.fill_(1024)
-    sorted_token_ids[0] = 0
+    sorted_token_ids = torch.full((128,), 1024, dtype=torch.int32, device=device)
+    flag_gems.zero_(sorted_token_ids[:1])
     expert_ids = torch.zeros(1, dtype=torch.int32, device=device)
-    num_tokens_post_padded = torch.empty(1, dtype=torch.int32, device=device)
-    num_tokens_post_padded.fill_(128)
+    num_tokens_post_padded = torch.full((1,), 128, dtype=torch.int32, device=device)
     common = (
         num_tokens_post_padded,
         128,
