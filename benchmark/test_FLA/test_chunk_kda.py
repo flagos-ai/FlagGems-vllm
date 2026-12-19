@@ -91,11 +91,7 @@ elif VENDOR == "ascend":
         except ImportError:
             l2norm_fwd = None
 
-    # The AscendC KDA prefill kernel: this is the operator vllm-ascend itself
-    # calls (``vllm_ascend.ops.kda.run_chunk_kda`` -> ``fla_npu.ops.ascendc``),
-    # so it is the true native baseline. Importing it is not enough -- the
-    # aclnn entry behind it only exists on A5-class parts -- so availability is
-    # probed with one live 64-token call (see _fla_npu_kda_available).
+    # Some older AscendC builds import successfully but reject the launch.
     try:
         from fla_npu.ops.ascendc import chunk_kda_fwd as fla_npu_chunk_kda
     except ImportError as exc:
@@ -219,14 +215,39 @@ def _chunk_kda_ascendc_inference_op(*args, **kwargs):
         return result[0], result[1]
 
 
+@torch.inference_mode()
+def _chunk_kda_fla_npu_fused(q, k, v, g, beta, **kwargs):
+    """flashserve 26.9.1 forward for the BF16, K=V=128 benchmark rows."""
+    out = fla_npu_chunk_kda(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        kwargs["scale"],
+        CHUNK_SIZE,
+        layout="BSND",
+        initial_state=kwargs["initial_state"],
+        output_final_state=kwargs["output_final_state"],
+        cu_seqlens=kwargs["cu_seqlens"],
+        state_v_first=kwargs["state_v_first"],
+        safe_gate=kwargs["safe_gate"],
+        lower_bound=kwargs["lower_bound"],
+        use_gate_in_kernel=True,
+        use_qk_l2norm_in_kernel=True,
+        use_beta_sigmoid_in_kernel=True,
+        A_log=kwargs["A_log"].view(-1),
+        dt_bias=kwargs["dt_bias"].view(-1),
+    )
+    return out[0], out[1]
+
+
 def _chunk_kda_fla_npu_inference_op(*args, **kwargs):
     """AscendC chunk_kda baseline (the operator vllm-ascend ships in production).
 
     ``chunk_kda_fwd`` applies the bounded gate in-kernel from the raw gate plus
-    ``A_log``/``dt_bias``. Its in-kernel L2-norm/beta-sigmoid variant
-    (``aclnnChunkKdaFwdV2``) is not available here, so -- exactly like
-    vllm-ascend's own ``run_chunk_kda`` -- q/k normalisation and beta's sigmoid
-    are done at this layer and only the gate is fused. ``dt_bias`` must be
+    ``A_log``/``dt_bias``. This compatibility path normalizes Q/K and activates
+    beta outside the kernel for builds without V2. ``dt_bias`` must be
     flattened to ``[H*K]`` fp32; a 2-D tensor is rejected with 161002.
     """
     q, k, v, g, beta = args
@@ -366,6 +387,12 @@ def _get_baseline_op():
         return _chunk_kda_vllm_inference_op
 
     if VENDOR == "ascend":
+        if os.environ.get("FG_KDA_ASCEND_BASELINE") == "fla_npu":
+            if fla_npu_chunk_kda is None:
+                pytest.fail(
+                    f"Requested flashserve baseline unavailable: {fla_npu_chunk_kda_error}"
+                )
+            return _chunk_kda_fla_npu_fused
         if _ascendc_available():
             return _chunk_kda_ascendc_inference_op
         if _fla_npu_kda_available()[0]:
@@ -384,7 +411,8 @@ class ChunkKDABenchmark(Benchmark):
         vLLM native chunk_kda_with_fused_gate
 
     Ascend:
-        vllm-ascend AscendC (kda_gate_cumsum + chunk_kda_fwd)
+        FG_KDA_ASCEND_BASELINE=fla_npu selects the fused flashserve V2
+        forward. By default, probe the available vllm-ascend and FLA ops.
 
     Other vendors:
         no native baseline: only FlagGems latency is measured, and when
@@ -455,6 +483,21 @@ class ChunkKDABenchmark(Benchmark):
     def set_shapes(self, shape_file_path=None):
         _ = shape_file_path
         self.shapes = self.DEFAULT_SHAPES
+
+    def get_latency(self, op, *args, **kwargs):
+        if op is _chunk_kda_fla_npu_fused:
+            # Prepare host offsets and isolate the native state outside timing.
+            if kwargs["cu_seqlens"] is not None:
+                kwargs["cu_seqlens"] = kwargs["cu_seqlens"].tolist()
+            if kwargs["initial_state"] is not None:
+                kwargs["initial_state"] = kwargs["initial_state"].clone()
+            try:
+                return super().get_latency(op, *args, **kwargs)
+            except Exception as exc:
+                # Benchmark.run can drop an unavailable native reference.
+                # A requested V2 comparison needs a real latency on every row.
+                pytest.fail(f"flashserve chunk_kda_fwd failed: {exc!r}")
+        return super().get_latency(op, *args, **kwargs)
 
     def get_input_iter(self, cur_dtype):
         for shape in self.shapes:
@@ -551,6 +594,7 @@ def test_chunk_kda():
                 )
         chosen = {
             _chunk_kda_ascendc_inference_op: "torch.ops._C_ascend KDA ops",
+            _chunk_kda_fla_npu_fused: "fla_npu.ops.ascendc.chunk_kda_fwd (fused)",
             _chunk_kda_fla_npu_inference_op: "fla_npu AscendC chunk_kda_fwd",
             _chunk_kda_vllm_ascend_inference_op: "vllm-ascend Triton chunk_kda",
         }.get(baseline_op, "unknown")
@@ -560,5 +604,8 @@ def test_chunk_kda():
         op_name="chunk_kda",
         torch_op=baseline_op,
     )
-    bench.set_gems(_chunk_kda_inference_op)
+    if baseline_op is _chunk_kda_fla_npu_fused:
+        bench.set_gems(torch.inference_mode()(flaggems_vllm.chunk_kda))
+    else:
+        bench.set_gems(_chunk_kda_inference_op)
     bench.run()
