@@ -138,11 +138,6 @@ def _fused_recurrent_kda_fwd_kernel(
             p_out += so1
         return
 
-    state_sub = i_h * (V * K) + o_v[:, None] * K + o_k[None, :]
-    b_state = tl.load(state + state_idx * ss0 + state_sub, mask=m_state, other=0.0).to(
-        tl.float32
-    )
-
     if USE_GATE_IN_KERNEL:
         b_a = tl.exp(tl.load(A_log + i_h).to(tl.float32))
         if HAS_DT_BIAS:
@@ -161,54 +156,12 @@ def _fused_recurrent_kda_fwd_kernel(
     p_g = g + bos * sg1 + i_h * K + o_k
     p_beta = beta + bos * stride_beta_token + i_h
 
-    if seq_len == 1:
-        b_q = tl.load(p_q, mask=m_k, other=0.0).to(tl.float32)
-        b_k = tl.load(p_k, mask=m_k, other=0.0).to(tl.float32)
-        b_v = tl.load(p_v, mask=m_v, other=0.0).to(tl.float32)
-        if USE_QK_L2NORM_IN_KERNEL:
-            b_q = (b_q * tl.rsqrt(tl.sum(b_q * b_q, 0) + 1e-6)) * scale
-            b_k = b_k * tl.rsqrt(tl.sum(b_k * b_k, 0) + 1e-6)
-        else:
-            b_q = b_q * scale
-
-        b_gate = tl.load(p_g, mask=m_k, other=0.0).to(tl.float32)
-        if USE_GATE_IN_KERNEL:
-            x = b_gate + b_bias
-            if USE_LOWER_BOUND:
-                b_gate = lower_bound * tl.sigmoid(b_a * x)
-            else:
-                xc = tl.minimum(x, 20.0)
-                m_sp = tl.maximum(xc, 0.0)
-                sp_val = m_sp + tl.log(tl.exp(-m_sp) + tl.exp(xc - m_sp))
-                b_softplus = tl.where(x > 20.0, x, sp_val)
-                b_gate = -b_a * b_softplus
-
-        b_state *= tl.exp(b_gate)[None, :]
-        b_v -= tl.sum(b_state * b_k[None, :], 1)
-        b_beta = tl.load(p_beta).to(tl.float32)
-        if APPLY_BETA_SIGMOID:
-            b_beta = tl.sigmoid(b_beta)
-        b_v *= b_beta
-        b_state += b_v[:, None] * b_k[None, :]
-        b_out = tl.sum(b_state * b_q[None, :], 1)
-        tl.store(p_out, b_out.to(out.dtype.element_ty), mask=m_v)
-
-        if IS_STATE_TABLE & IS_SPEC_DECODING:
-            dest_idx = tl.load(state_indices + i_n * stride_indices_seq).to(tl.int64)
-            if (dest_idx > 0) & (dest_idx < pool):
-                tl.store(
-                    state + dest_idx * ss0 + state_sub,
-                    b_state.to(state.dtype.element_ty),
-                    mask=m_state,
-                )
-        else:
-            tl.store(
-                state + state_idx * ss0 + state_sub,
-                b_state.to(state.dtype.element_ty),
-                mask=m_state,
-            )
-    else:
-        for i_t in range(0, seq_len):
+    if state.dtype.element_ty == tl.float32:
+        state_sub = i_h * (V * K) + o_v[:, None] * K + o_k[None, :]
+        b_state = tl.load(
+            state + state_idx * ss0 + state_sub, mask=m_state, other=0.0
+        ).to(tl.float32)
+        if seq_len == 1:
             b_q = tl.load(p_q, mask=m_k, other=0.0).to(tl.float32)
             b_k = tl.load(p_k, mask=m_k, other=0.0).to(tl.float32)
             b_v = tl.load(p_v, mask=m_v, other=0.0).to(tl.float32)
@@ -240,32 +193,231 @@ def _fused_recurrent_kda_fwd_kernel(
             b_out = tl.sum(b_state * b_q[None, :], 1)
             tl.store(p_out, b_out.to(out.dtype.element_ty), mask=m_v)
 
-            if IS_STATE_TABLE:
-                col_ok = i_t < indices_width
-                dest_idx = tl.load(
-                    state_indices + i_n * stride_indices_seq + i_t * stride_indices_tok,
-                    mask=col_ok,
-                    other=0,
-                ).to(tl.int64)
-                if col_ok & (dest_idx > 0) & (dest_idx < pool):
+            if IS_STATE_TABLE & IS_SPEC_DECODING:
+                dest_idx = tl.load(state_indices + i_n * stride_indices_seq).to(
+                    tl.int64
+                )
+                if (dest_idx > 0) & (dest_idx < pool):
                     tl.store(
                         state + dest_idx * ss0 + state_sub,
                         b_state.to(state.dtype.element_ty),
                         mask=m_state,
                     )
-            elif i_t == seq_len - 1:
+            else:
                 tl.store(
                     state + state_idx * ss0 + state_sub,
                     b_state.to(state.dtype.element_ty),
                     mask=m_state,
                 )
+        else:
+            for i_t in range(0, seq_len):
+                b_q = tl.load(p_q, mask=m_k, other=0.0).to(tl.float32)
+                b_k = tl.load(p_k, mask=m_k, other=0.0).to(tl.float32)
+                b_v = tl.load(p_v, mask=m_v, other=0.0).to(tl.float32)
+                if USE_QK_L2NORM_IN_KERNEL:
+                    b_q = (b_q * tl.rsqrt(tl.sum(b_q * b_q, 0) + 1e-6)) * scale
+                    b_k = b_k * tl.rsqrt(tl.sum(b_k * b_k, 0) + 1e-6)
+                else:
+                    b_q = b_q * scale
 
-            p_q += sq1
-            p_k += sk1
-            p_v += sv1
-            p_g += sg1
-            p_beta += stride_beta_token
-            p_out += so1
+                b_gate = tl.load(p_g, mask=m_k, other=0.0).to(tl.float32)
+                if USE_GATE_IN_KERNEL:
+                    x = b_gate + b_bias
+                    if USE_LOWER_BOUND:
+                        b_gate = lower_bound * tl.sigmoid(b_a * x)
+                    else:
+                        xc = tl.minimum(x, 20.0)
+                        m_sp = tl.maximum(xc, 0.0)
+                        sp_val = m_sp + tl.log(tl.exp(-m_sp) + tl.exp(xc - m_sp))
+                        b_softplus = tl.where(x > 20.0, x, sp_val)
+                        b_gate = -b_a * b_softplus
+
+                b_state *= tl.exp(b_gate)[None, :]
+                b_v -= tl.sum(b_state * b_k[None, :], 1)
+                b_beta = tl.load(p_beta).to(tl.float32)
+                if APPLY_BETA_SIGMOID:
+                    b_beta = tl.sigmoid(b_beta)
+                b_v *= b_beta
+                b_state += b_v[:, None] * b_k[None, :]
+                b_out = tl.sum(b_state * b_q[None, :], 1)
+                tl.store(p_out, b_out.to(out.dtype.element_ty), mask=m_v)
+
+                if IS_STATE_TABLE:
+                    col_ok = i_t < indices_width
+                    dest_idx = tl.load(
+                        state_indices
+                        + i_n * stride_indices_seq
+                        + i_t * stride_indices_tok,
+                        mask=col_ok,
+                        other=0,
+                    ).to(tl.int64)
+                    if col_ok & (dest_idx > 0) & (dest_idx < pool):
+                        tl.store(
+                            state + dest_idx * ss0 + state_sub,
+                            b_state.to(state.dtype.element_ty),
+                            mask=m_state,
+                        )
+                elif i_t == seq_len - 1:
+                    tl.store(
+                        state + state_idx * ss0 + state_sub,
+                        b_state.to(state.dtype.element_ty),
+                        mask=m_state,
+                    )
+
+                p_q += sq1
+                p_k += sk1
+                p_v += sv1
+                p_g += sg1
+                p_beta += stride_beta_token
+                p_out += so1
+    else:
+        # Row-wise 1D state accesses: recurring 2D fp16/bf16 tile stores corrupt
+        # loop-carried state on this backend.
+        if seq_len == 1:
+            for r in tl.static_range(0, BV):
+                v_idx = i_v * BV + r
+                v_ok = v_idx < V
+                row_mask = m_k & v_ok
+                row_off = i_h * (V * K) + v_idx * K + o_k
+                b_state_r = tl.load(
+                    state + state_idx * ss0 + row_off, mask=row_mask, other=0.0
+                ).to(tl.float32)
+                b_q = tl.load(q + bos * sq1 + i_h * K + o_k, mask=m_k, other=0.0).to(
+                    tl.float32
+                )
+                b_k = tl.load(k + bos * sk1 + i_h * K + o_k, mask=m_k, other=0.0).to(
+                    tl.float32
+                )
+                b_vr = tl.load(
+                    v + bos * sv1 + i_h * V + v_idx, mask=v_ok, other=0.0
+                ).to(tl.float32)
+                if USE_QK_L2NORM_IN_KERNEL:
+                    b_q = (b_q * tl.rsqrt(tl.sum(b_q * b_q, 0) + 1e-6)) * scale
+                    b_k = b_k * tl.rsqrt(tl.sum(b_k * b_k, 0) + 1e-6)
+                else:
+                    b_q = b_q * scale
+
+                b_gate = tl.load(g + bos * sg1 + i_h * K + o_k, mask=m_k, other=0.0).to(
+                    tl.float32
+                )
+                if USE_GATE_IN_KERNEL:
+                    x = b_gate + b_bias
+                    if USE_LOWER_BOUND:
+                        b_gate = lower_bound * tl.sigmoid(b_a * x)
+                    else:
+                        xc = tl.minimum(x, 20.0)
+                        m_sp = tl.maximum(xc, 0.0)
+                        sp_val = m_sp + tl.log(tl.exp(-m_sp) + tl.exp(xc - m_sp))
+                        b_softplus = tl.where(x > 20.0, x, sp_val)
+                        b_gate = -b_a * b_softplus
+
+                b_state_r *= tl.exp(b_gate)
+                b_vr -= tl.sum(b_state_r * b_k, 0)
+                b_beta = tl.load(beta + bos * stride_beta_token + i_h).to(tl.float32)
+                if APPLY_BETA_SIGMOID:
+                    b_beta = tl.sigmoid(b_beta)
+                b_vr *= b_beta
+                b_state_r += b_vr * b_k
+                b_out_r = tl.sum(b_state_r * b_q, 0)
+                tl.store(
+                    out + bos * so1 + i_h * V + v_idx,
+                    b_out_r.to(out.dtype.element_ty),
+                    mask=v_ok,
+                )
+
+                if IS_STATE_TABLE & IS_SPEC_DECODING:
+                    dest_idx = tl.load(state_indices + i_n * stride_indices_seq).to(
+                        tl.int64
+                    )
+                    if (dest_idx > 0) & (dest_idx < pool) & v_ok:
+                        tl.store(
+                            state + dest_idx * ss0 + row_off,
+                            b_state_r.to(state.dtype.element_ty),
+                            mask=m_k,
+                        )
+                else:
+                    tl.store(
+                        state + state_idx * ss0 + row_off,
+                        b_state_r.to(state.dtype.element_ty),
+                        mask=row_mask,
+                    )
+        else:
+            for r in tl.static_range(0, BV):
+                v_idx = i_v * BV + r
+                v_ok = v_idx < V
+                row_mask = m_k & v_ok
+                row_off = i_h * (V * K) + v_idx * K + o_k
+                b_state_r = tl.load(
+                    state + state_idx * ss0 + row_off, mask=row_mask, other=0.0
+                ).to(tl.float32)
+                for i_t in range(0, seq_len):
+                    tok = bos + i_t
+                    b_q = tl.load(
+                        q + tok * sq1 + i_h * K + o_k, mask=m_k, other=0.0
+                    ).to(tl.float32)
+                    b_k = tl.load(
+                        k + tok * sk1 + i_h * K + o_k, mask=m_k, other=0.0
+                    ).to(tl.float32)
+                    b_vr = tl.load(
+                        v + tok * sv1 + i_h * V + v_idx, mask=v_ok, other=0.0
+                    ).to(tl.float32)
+                    if USE_QK_L2NORM_IN_KERNEL:
+                        b_q = (b_q * tl.rsqrt(tl.sum(b_q * b_q, 0) + 1e-6)) * scale
+                        b_k = b_k * tl.rsqrt(tl.sum(b_k * b_k, 0) + 1e-6)
+                    else:
+                        b_q = b_q * scale
+
+                    b_gate = tl.load(
+                        g + tok * sg1 + i_h * K + o_k, mask=m_k, other=0.0
+                    ).to(tl.float32)
+                    if USE_GATE_IN_KERNEL:
+                        x = b_gate + b_bias
+                        if USE_LOWER_BOUND:
+                            b_gate = lower_bound * tl.sigmoid(b_a * x)
+                        else:
+                            xc = tl.minimum(x, 20.0)
+                            m_sp = tl.maximum(xc, 0.0)
+                            sp_val = m_sp + tl.log(tl.exp(-m_sp) + tl.exp(xc - m_sp))
+                            b_softplus = tl.where(x > 20.0, x, sp_val)
+                            b_gate = -b_a * b_softplus
+
+                    b_state_r *= tl.exp(b_gate)
+                    b_vr -= tl.sum(b_state_r * b_k, 0)
+                    b_beta = tl.load(beta + tok * stride_beta_token + i_h).to(
+                        tl.float32
+                    )
+                    if APPLY_BETA_SIGMOID:
+                        b_beta = tl.sigmoid(b_beta)
+                    b_vr *= b_beta
+                    b_state_r += b_vr * b_k
+                    b_out_r = tl.sum(b_state_r * b_q, 0)
+                    tl.store(
+                        out + tok * so1 + i_h * V + v_idx,
+                        b_out_r.to(out.dtype.element_ty),
+                        mask=v_ok,
+                    )
+
+                    if IS_STATE_TABLE:
+                        col_ok = i_t < indices_width
+                        dest_idx = tl.load(
+                            state_indices
+                            + i_n * stride_indices_seq
+                            + i_t * stride_indices_tok,
+                            mask=col_ok,
+                            other=0,
+                        ).to(tl.int64)
+                        if col_ok & (dest_idx > 0) & (dest_idx < pool) & v_ok:
+                            tl.store(
+                                state + dest_idx * ss0 + row_off,
+                                b_state_r.to(state.dtype.element_ty),
+                                mask=m_k,
+                            )
+                    elif i_t == seq_len - 1:
+                        tl.store(
+                            state + state_idx * ss0 + row_off,
+                            b_state_r.to(state.dtype.element_ty),
+                            mask=row_mask,
+                        )
 
 
 @lru_cache(maxsize=1)

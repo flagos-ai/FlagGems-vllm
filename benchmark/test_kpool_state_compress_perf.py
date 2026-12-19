@@ -85,6 +85,11 @@ def _run_gems(*args):
     reason="targets Ascend",
 )
 def test_kpool_state_compress_perf():
+    if flaggems_vllm.vendor_name == "enflame":
+        pytest.skip(
+            "enflame: torch reference baseline aborts in topsaten aten::index "
+            "on its 2D advanced indexing; benchmark cannot be timed"
+        )
     KpoolStateCompressBenchmark(
         op_name="kpool_state_compress",
         torch_op=_run_ref,

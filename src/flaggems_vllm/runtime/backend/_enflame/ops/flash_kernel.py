@@ -203,7 +203,7 @@ def softmax_rescale(
     S,
     row_max,
     row_sum,
-    softmax_scale_log2e: tl.constexpr,
+    softmax_scale_log2e,
     is_border: tl.constexpr,
     # is_init: tl.constexpr
 ):
@@ -1386,7 +1386,7 @@ def load_from_kvcache(
     k_ptr_base,
     v_ptr_base,
     block_size,
-    d: tl.constexpr,
+    d,
     k_row_stride,
     BLOCK_K: tl.constexpr,
     k_page_stride=0,
@@ -1403,37 +1403,47 @@ def load_from_kvcache(
     )
     k_offset = tl.arange(0, BLOCK_K)[:, None] + cache_offset[None, :]
     v_offset = tl.arange(0, BLOCK_K)[None, :] + cache_offset[:, None]
-    if d == BLOCK_K:
-        bK_mask = virtual_index[None, :] < max_virtual_index[None, :]
-        bV_mask = virtual_index[:, None] < max_virtual_index[:, None]
-        bK = tl.load(k_ptr_base + k_offset, mask=bK_mask, other=0.0)
-        bV = tl.load(v_ptr_base + v_offset, mask=bV_mask, other=0.0)
-    else:
-        bK_mask = (tl.arange(0, BLOCK_K)[:, None] < d) & (
-            virtual_index[None, :] < max_virtual_index[None, :]
-        )
-        bV_mask = (tl.arange(0, BLOCK_K)[None, :] < d) & (
-            virtual_index[:, None] < max_virtual_index[:, None]
-        )
-        bK = tl.load(k_ptr_base + k_offset, mask=bK_mask, other=0.0)
-        bV = tl.load(v_ptr_base + v_offset, mask=bV_mask, other=0.0)
+    bK_mask = (tl.arange(0, BLOCK_K)[:, None] < d) & (
+        virtual_index[None, :] < max_virtual_index[None, :]
+    )
+    bV_mask = (tl.arange(0, BLOCK_K)[None, :] < d) & (
+        virtual_index[:, None] < max_virtual_index[:, None]
+    )
+    bK = tl.load(k_ptr_base + k_offset, mask=bK_mask, other=0.0)
+    bV = tl.load(v_ptr_base + v_offset, mask=bV_mask, other=0.0)
     return bK, bV
 
 
 @libentry()
 @triton.jit(
     do_not_specialize=[
+        "q_row_stride",
+        "k_row_stride",
+        "v_row_stride",
+        "q_head_stride",
+        "k_head_stride",
+        "v_head_stride",
+        "o_row_stride",
+        "o_head_stride",
         "q_batch_stride",
         "k_batch_stride",
         "v_batch_stride",
         "o_batch_stride",
         "b",
         "bk",
+        "h",
+        "hk",
+        "h_hk_ratio",
         "seqlen_q",
         "seqlen_k",
         "seqlen_q_rounded",
         "seqlen_k_rounded",
+        "d",
+        "d_rounded",
+        "softcap",
         "total_q",
+        "page_table_batch_stride",
+        "k_page_stride",
     ]
 )
 def flash_varlen_fwd_kernel(
@@ -1464,20 +1474,20 @@ def flash_varlen_fwd_kernel(
     # sizes
     b,
     bk,
-    h: tl.constexpr,
-    hk: tl.constexpr,
-    h_hk_ratio: tl.constexpr,
+    h,
+    hk,
+    h_hk_ratio,
     seqlen_q,
     seqlen_k,
     seqlen_q_rounded,
     seqlen_k_rounded,
-    d: tl.constexpr,
-    d_rounded: tl.constexpr,
+    d,
+    d_rounded,
     # scaling factors
     is_softcap: tl.constexpr,
-    softcap: tl.constexpr,
-    scale_softmax: tl.constexpr,
-    scale_softmax_log2: tl.constexpr,
+    softcap,
+    scale_softmax,
+    scale_softmax_log2,
     qk_scale,  # only the varlen softcap path consumes this (Q pre-scale)
     # dropout
     is_dropout: tl.constexpr,
@@ -1500,7 +1510,7 @@ def flash_varlen_fwd_kernel(
     # block table
     total_q,
     page_table_ptr,
-    page_table_batch_stride: tl.constexpr,
+    page_table_batch_stride,
     block_size: tl.constexpr,
     k_page_stride,
     # kernel params

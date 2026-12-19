@@ -200,7 +200,20 @@ def _rounding_options(rounding, replay, state, device, writable):
     warmup=2,
     rep=5,
 )
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "DIM",
+        "CHUNK_SIZE",
+        "SX",
+        "SW0",
+        "SW1",
+        "SS0",
+        "SS1",
+        "SS2",
+        "SLOT_STRIDE",
+        "CACHE_LEN",
+    ]
+)
 def _conv(
     X,
     W,
@@ -212,21 +225,21 @@ def _conv(
     CHUNKS,
     SEQ_IDS,
     Y,
-    DIM: tl.constexpr,
+    DIM,
     WIDTH: tl.constexpr,
-    CHUNK_SIZE: tl.constexpr,
-    SX: tl.constexpr,
-    SW0: tl.constexpr,
-    SW1: tl.constexpr,
-    SS0: tl.constexpr,
-    SS1: tl.constexpr,
-    SS2: tl.constexpr,
-    SLOT_STRIDE: tl.constexpr,
+    CHUNK_SIZE,
+    SX,
+    SW0,
+    SW1,
+    SS0,
+    SS1,
+    SS2,
+    SLOT_STRIDE,
     PREFILL: tl.constexpr,
     HAS_INITIAL: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     SILU: tl.constexpr,
-    CACHE_LEN: tl.constexpr,
+    CACHE_LEN,
     WRITE_CACHE: tl.constexpr,
     LOCAL_HISTORY: tl.constexpr,
     BLOCK_T: tl.constexpr,
@@ -380,7 +393,21 @@ def convolution(
     warmup=2,
     rep=5,
 )
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "H",
+        "P",
+        "N",
+        "G",
+        "BATCH",
+        "SX",
+        "SDT",
+        "SO",
+        "CACHE_STRIDE",
+        "SLOT_STRIDE",
+        "SPLITS",
+    ]
+)
 def _decode(
     XBC,
     DT,
@@ -395,18 +422,18 @@ def _decode(
     SR: tl.constexpr,
     ROUNDS: tl.constexpr,
     HW: tl.constexpr,
-    H: tl.constexpr,
-    P: tl.constexpr,
-    N: tl.constexpr,
-    G: tl.constexpr,
-    BATCH: tl.constexpr,
-    SX: tl.constexpr,
-    SDT: tl.constexpr,
-    SO: tl.constexpr,
-    CACHE_STRIDE: tl.constexpr,
-    SLOT_STRIDE: tl.constexpr,
+    H,
+    P,
+    N,
+    G,
+    BATCH,
+    SX,
+    SDT,
+    SO,
+    CACHE_STRIDE,
+    SLOT_STRIDE,
     BLOCK_N: tl.constexpr,
-    SPLITS: tl.constexpr,
+    SPLITS,
     BLOCK_P: tl.constexpr,
 ):
     req = (tl.program_id(0) // SPLITS).to(tl.int64)
@@ -509,16 +536,16 @@ def decode(
 @libtuner(
     configs=runtime.get_tuned_config("mamba2_state_copy"), key=["SIZE"], warmup=2, rep=5
 )
-@triton.jit
+@triton.jit(do_not_specialize=["SIZE", "STATE_STRIDE", "SLOT_STRIDE"])
 def _gather(
     STATE,
     SLOTS,
     INITIAL,
     OUT,
-    SIZE: tl.constexpr,
-    STATE_STRIDE: tl.constexpr,
+    SIZE,
+    STATE_STRIDE,
     HAS_INITIAL: tl.constexpr,
-    SLOT_STRIDE: tl.constexpr,
+    SLOT_STRIDE,
     BLOCK: tl.constexpr,
 ):
     req = tl.program_id(1).to(tl.int64)
@@ -552,16 +579,16 @@ def gather_initial(state, slots, initial):
 @libtuner(
     configs=runtime.get_tuned_config("mamba2_state_copy"), key=["SIZE"], warmup=2, rep=5
 )
-@triton.jit
+@triton.jit(do_not_specialize=["SIZE", "CACHE_STRIDE", "SLOT_STRIDE"])
 def _scatter(
     STATES,
     LAST,
     SLOTS,
     CU,
     CACHE,
-    SIZE: tl.constexpr,
-    CACHE_STRIDE: tl.constexpr,
-    SLOT_STRIDE: tl.constexpr,
+    SIZE,
+    CACHE_STRIDE,
+    SLOT_STRIDE,
     BLOCK: tl.constexpr,
 ):
     req = tl.program_id(1).to(tl.int64)
@@ -592,14 +619,14 @@ def scatter_final(states, last, slots, cu, cache):
 @libtuner(
     configs=runtime.get_tuned_config("mamba2_state_copy"), key=["SIZE"], warmup=2, rep=5
 )
-@triton.jit
+@triton.jit(do_not_specialize=["STRIDE", "COL_STRIDE", "SIZE"])
 def _select_slots(
     TABLE,
     INDEX,
     OUT,
-    STRIDE: tl.constexpr,
-    COL_STRIDE: tl.constexpr,
-    SIZE: tl.constexpr,
+    STRIDE,
+    COL_STRIDE,
+    SIZE,
     BLOCK: tl.constexpr,
 ):
     r = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
@@ -620,17 +647,17 @@ def select_slots(table, indices):
 @libtuner(
     configs=runtime.get_tuned_config("mamba2_state_copy"), key=["SIZE"], warmup=2, rep=5
 )
-@triton.jit
+@triton.jit(do_not_specialize=["SIZE", "S0", "S1", "S2", "SLOT_STRIDE"])
 def _gather_conv_history(
     STATE,
     SLOTS,
     OUT,
-    SIZE: tl.constexpr,
+    SIZE,
     LENGTH: tl.constexpr,
-    S0: tl.constexpr,
-    S1: tl.constexpr,
-    S2: tl.constexpr,
-    SLOT_STRIDE: tl.constexpr,
+    S0,
+    S1,
+    S2,
+    SLOT_STRIDE,
     BLOCK: tl.constexpr,
 ):
     req = tl.program_id(1).to(tl.int64)
@@ -659,7 +686,20 @@ def gather_conv_history(state, slots):
 @libtuner(
     configs=runtime.get_tuned_config("mamba2_state_copy"), key=["SIZE"], warmup=2, rep=5
 )
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "SIZE",
+        "HISTORY_LENGTH",
+        "INIT_STRIDE",
+        "SX",
+        "TS0",
+        "TS1",
+        "S0",
+        "S1",
+        "S2",
+        "BLOCK_SIZE",
+    ]
+)
 def _store_conv_prefill(
     X,
     HISTORY,
@@ -671,17 +711,17 @@ def _store_conv_prefill(
     LAST,
     COMPUTED,
     CACHE,
-    SIZE: tl.constexpr,
+    SIZE,
     LENGTH: tl.constexpr,
-    HISTORY_LENGTH: tl.constexpr,
-    INIT_STRIDE: tl.constexpr,
-    SX: tl.constexpr,
-    TS0: tl.constexpr,
-    TS1: tl.constexpr,
-    S0: tl.constexpr,
-    S1: tl.constexpr,
-    S2: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
+    HISTORY_LENGTH,
+    INIT_STRIDE,
+    SX,
+    TS0,
+    TS1,
+    S0,
+    S1,
+    S2,
+    BLOCK_SIZE,
     APC: tl.constexpr,
     HAS_INITIAL: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -734,7 +774,16 @@ def _store_conv_prefill(
 @libtuner(
     configs=runtime.get_tuned_config("mamba2_state_copy"), key=["SIZE"], warmup=2, rep=5
 )
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "SIZE",
+        "CACHE_STRIDE",
+        "TS0",
+        "TS1",
+        "BLOCK_SIZE",
+        "CHUNK_SIZE",
+    ]
+)
 def _scatter_apc(
     STATES,
     LAST_CHUNK,
@@ -744,12 +793,12 @@ def _scatter_apc(
     LAST,
     COMPUTED,
     CACHE,
-    SIZE: tl.constexpr,
-    CACHE_STRIDE: tl.constexpr,
-    TS0: tl.constexpr,
-    TS1: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-    CHUNK_SIZE: tl.constexpr,
+    SIZE,
+    CACHE_STRIDE,
+    TS0,
+    TS1,
+    BLOCK_SIZE,
+    CHUNK_SIZE,
     BLOCK: tl.constexpr,
 ):
     req, col = tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
@@ -781,7 +830,19 @@ def _scatter_apc(
     warmup=2,
     rep=5,
 )
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "DIM",
+        "QUERY_BOUND",
+        "SX",
+        "SW0",
+        "SW1",
+        "S0",
+        "S1",
+        "TS0",
+        "TS1",
+    ]
+)
 def _conv_update_extended(
     X,
     W,
@@ -793,26 +854,26 @@ def _conv_update_extended(
     INIT_IDX,
     LAST_IDX,
     Y,
-    DIM: tl.constexpr,
+    DIM,
     WIDTH: tl.constexpr,
     MAX_QUERY: tl.constexpr,
-    QUERY_BOUND: tl.constexpr,
+    QUERY_BOUND,
     CACHE_LEN: tl.constexpr,
-    SX: tl.constexpr,
-    SW0: tl.constexpr,
-    SW1: tl.constexpr,
-    S0: tl.constexpr,
-    S1: tl.constexpr,
+    SX,
+    SW0,
+    SW1,
+    S0,
+    S1,
     S2: tl.constexpr,
-    TS0: tl.constexpr,
-    TS1: tl.constexpr,
+    TS0,
+    TS1,
     APC: tl.constexpr,
     SPEC: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     SILU: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    req = tl.program_id(0).to(tl.int64)
+    req = tl.program_id(1).to(tl.int64)
     begin = tl.load(CU + req).to(tl.int64)
     end = tl.load(CU + req + 1).to(tl.int64)
     if end <= begin:
@@ -824,7 +885,7 @@ def _conv_update_extended(
         return
     dst = tl.load(TABLE + req * TS0 + final * TS1).to(tl.int64)
     accepted_offset = tl.load(ACCEPTED + req) - 1 if SPEC else 0
-    d = tl.program_id(1).to(tl.int64) * BLOCK_D + tl.arange(0, BLOCK_D)
+    d = tl.program_id(0).to(tl.int64) * BLOCK_D + tl.arange(0, BLOCK_D)
     t = tl.arange(0, triton.next_power_of_2(MAX_QUERY))
     acc = tl.full((triton.next_power_of_2(MAX_QUERY), BLOCK_D), 0, tl.float32)
     for k in tl.static_range(WIDTH):
@@ -916,7 +977,23 @@ def _conv_update_extended(
     warmup=2,
     rep=5,
 )
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "H",
+        "P",
+        "N",
+        "G",
+        "BATCH",
+        "MAX_QUERY",
+        "SX",
+        "SDT",
+        "SO",
+        "CACHE_STRIDE",
+        "TS0",
+        "TS1",
+        "SPLITS",
+    ]
+)
 def _decode_scan(
     XBC,
     DT,
@@ -935,22 +1012,22 @@ def _decode_scan(
     SR: tl.constexpr,
     ROUNDS: tl.constexpr,
     HW: tl.constexpr,
-    H: tl.constexpr,
-    P: tl.constexpr,
-    N: tl.constexpr,
-    G: tl.constexpr,
-    BATCH: tl.constexpr,
-    MAX_QUERY: tl.constexpr,
-    SX: tl.constexpr,
-    SDT: tl.constexpr,
-    SO: tl.constexpr,
-    CACHE_STRIDE: tl.constexpr,
-    TS0: tl.constexpr,
-    TS1: tl.constexpr,
+    H,
+    P,
+    N,
+    G,
+    BATCH,
+    MAX_QUERY,
+    SX,
+    SDT,
+    SO,
+    CACHE_STRIDE,
+    TS0,
+    TS1,
     APC: tl.constexpr,
     SPEC: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    SPLITS: tl.constexpr,
+    SPLITS,
     BLOCK_P: tl.constexpr,
 ):
     req = (tl.program_id(0) // SPLITS).to(tl.int64)
@@ -1032,16 +1109,16 @@ def _decode_scan(
     warmup=2,
     rep=5,
 )
-@triton.jit
+@triton.jit(do_not_specialize=["FEATURES", "SO", "SLOT_STRIDE"])
 def _reduce_decode(
     PARTIAL,
     OUT,
     CU,
     SLOTS,
-    FEATURES: tl.constexpr,
+    FEATURES,
     SPLITS: tl.constexpr,
-    SO: tl.constexpr,
-    SLOT_STRIDE: tl.constexpr,
+    SO,
+    SLOT_STRIDE,
     SKIP_NULL: tl.constexpr,
     BLOCK: tl.constexpr,
     BLOCK_SPLITS: tl.constexpr,
@@ -1091,7 +1168,24 @@ def reduce_decode(partial, out, cu, slots, batch, skip_null=False):
     warmup=2,
     rep=5,
 )
-@triton.jit(do_not_specialize=["num_chunks"])
+@triton.jit(
+    do_not_specialize=[
+        "num_chunks",
+        "chunk_size",
+        "K",
+        "ngroups",
+        "stride_ak",
+        "stride_bk",
+        "stride_outn",
+        "stride_a_seqlen",
+        "stride_a_head",
+        "stride_b_seqlen",
+        "stride_b_head",
+        "stride_out_chunk",
+        "stride_out_head",
+        "stride_outm",
+    ]
+)
 def _bmm_chunk_fwd_kernel(
     # Pointers to matrices
     a_ptr,
@@ -1099,19 +1193,19 @@ def _bmm_chunk_fwd_kernel(
     out_ptr,
     cu_chunk_seqlens_ptr,
     # Matrix dimensions
-    chunk_size: tl.constexpr,
-    K: tl.constexpr,
-    ngroups: tl.constexpr,
+    chunk_size,
+    K,
+    ngroups,
     stride_a_seqlen: tl.int32,
     stride_a_head: tl.int64,
-    stride_ak: tl.constexpr,
+    stride_ak,
     stride_b_seqlen: tl.int32,
     stride_b_head: tl.int64,
-    stride_bk: tl.constexpr,
+    stride_bk,
     stride_out_chunk: tl.int64,
     stride_out_head: tl.int64,
     stride_outm: tl.int64,
-    stride_outn: tl.constexpr,
+    stride_outn,
     num_chunks,
     # Meta-parameters
     IS_CAUSAL: tl.constexpr,
@@ -1252,7 +1346,22 @@ def _bmm_chunk_fwd(a, b, chunk_size, cu_chunk_seqlens, causal=False, output_dtyp
     warmup=2,
     rep=5,
 )
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "nheads",
+        "chunk_size",
+        "stride_dt_head",
+        "stride_A_head",
+        "stride_dt_bias_head",
+        "stride_dt_out_csize",
+        "stride_dA_cs_csize",
+        "stride_dt_seqlen",
+        "stride_dt_out_head",
+        "stride_dt_out_chunk",
+        "stride_dA_cs_head",
+        "stride_dA_cs_chunk",
+    ]
+)
 def _chunk_cumsum_fwd_kernel(
     # Pointers to matrices
     dt_ptr,
@@ -1262,21 +1371,21 @@ def _chunk_cumsum_fwd_kernel(
     dA_cumsum_ptr,
     cu_chunk_seqlens_ptr,
     # Matrix dimension
-    nheads: tl.constexpr,
-    chunk_size: tl.constexpr,
+    nheads,
+    chunk_size,
     dt_min: tl.constexpr,
     dt_max: tl.constexpr,
     # Strides
     stride_dt_seqlen: tl.int64,
-    stride_dt_head: tl.constexpr,
-    stride_A_head: tl.constexpr,
-    stride_dt_bias_head: tl.constexpr,
+    stride_dt_head,
+    stride_A_head,
+    stride_dt_bias_head,
     stride_dt_out_head: tl.int64,
     stride_dt_out_chunk: tl.int64,
-    stride_dt_out_csize: tl.constexpr,
+    stride_dt_out_csize,
     stride_dA_cs_head: tl.int64,
     stride_dA_cs_chunk: tl.int64,
-    stride_dA_cs_csize: tl.constexpr,
+    stride_dA_cs_csize,
     # Meta-parameters
     DT_SOFTPLUS: tl.constexpr,
     HAS_DT_BIAS: tl.constexpr,
@@ -1348,7 +1457,30 @@ def _chunk_cumsum_fwd_kernel(
     warmup=2,
     rep=5,
 )
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "hdim",
+        "dstate",
+        "chunk_size",
+        "nheads_ngroups_ratio",
+        "stride_x_hdim",
+        "stride_b_dstate",
+        "stride_states_dstate",
+        "stride_dt_csize",
+        "stride_dA_cs_csize",
+        "stride_x_seqlen",
+        "stride_x_head",
+        "stride_b_seqlen",
+        "stride_b_head",
+        "stride_states_chunk",
+        "stride_states_head",
+        "stride_states_hdim",
+        "stride_dt_head",
+        "stride_dt_chunk",
+        "stride_dA_cs_head",
+        "stride_dA_cs_chunk",
+    ]
+)
 def _chunk_state_fwd_kernel(
     # Pointers to matrices
     x_ptr,
@@ -1358,27 +1490,27 @@ def _chunk_state_fwd_kernel(
     dA_cumsum_ptr,
     cu_chunk_seqlens_ptr,
     # Matrix dimensions
-    hdim: tl.constexpr,
-    dstate: tl.constexpr,
-    chunk_size: tl.constexpr,
-    nheads_ngroups_ratio: tl.constexpr,
+    hdim,
+    dstate,
+    chunk_size,
+    nheads_ngroups_ratio,
     # Strides
     stride_x_seqlen: tl.int32,
     stride_x_head: tl.int64,
-    stride_x_hdim: tl.constexpr,
+    stride_x_hdim,
     stride_b_seqlen: tl.int32,
     stride_b_head: tl.int64,
-    stride_b_dstate: tl.constexpr,
+    stride_b_dstate,
     stride_states_chunk: tl.int64,
     stride_states_head: tl.int64,
     stride_states_hdim: tl.int64,
-    stride_states_dstate: tl.constexpr,
+    stride_states_dstate,
     stride_dt_head: tl.int64,
     stride_dt_chunk: tl.int64,
-    stride_dt_csize: tl.constexpr,
+    stride_dt_csize,
     stride_dA_cs_head: tl.int64,
     stride_dA_cs_chunk: tl.int64,
-    stride_dA_cs_csize: tl.constexpr,
+    stride_dA_cs_csize,
     # Meta-parameters
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
@@ -1573,7 +1705,23 @@ def _chunk_state_fwd(
     warmup=2,
     rep=5,
 )
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "dim",
+        "chunk_size",
+        "stride_states_dim",
+        "stride_out_dim",
+        "stride_initstates_dim",
+        "stride_states_chunk",
+        "stride_states_head",
+        "stride_out_chunk",
+        "stride_out_head",
+        "stride_dA_cs_head",
+        "stride_dA_cs_chunk",
+        "stride_initstates_batch",
+        "stride_initstates_head",
+    ]
+)
 def _state_passing_fwd_kernel(
     # Pointers to matrices
     states_ptr,
@@ -1582,21 +1730,21 @@ def _state_passing_fwd_kernel(
     initstates_ptr,
     last_chunk_indices_ptr,
     # Matrix dimensions
-    dim: tl.constexpr,
-    chunk_size: tl.constexpr,
+    dim,
+    chunk_size,
     # Strides
     stride_states_chunk: tl.int32,
     stride_states_head: tl.int64,
-    stride_states_dim: tl.constexpr,
+    stride_states_dim,
     stride_out_chunk: tl.int32,
     stride_out_head: tl.int64,
-    stride_out_dim: tl.constexpr,
+    stride_out_dim,
     stride_dA_cs_head: tl.int64,
     stride_dA_cs_chunk: tl.int32,
     stride_dA_cs_csize: tl.constexpr,
     stride_initstates_batch: tl.int64,
     stride_initstates_head: tl.int64,
-    stride_initstates_dim: tl.constexpr,
+    stride_initstates_dim,
     # Meta-parameters
     HAS_INITSTATES: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
@@ -1708,7 +1856,46 @@ TRITON_22 = version.parse(triton.__version__) >= version.parse("2.2.0")
     warmup=2,
     rep=5,
 )
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "chunk_size",
+        "hdim",
+        "dstate",
+        "nheads_ngroups_ratio",
+        "stride_cb_csize_k",
+        "stride_x_hdim",
+        "stride_z_hdim",
+        "stride_out_hdim",
+        "stride_dt_csize",
+        "stride_dA_cs_csize",
+        "stride_seq_idx_chunk",
+        "stride_C_dstate",
+        "stride_states_dstate",
+        "stride_init_states_dstate",
+        "stride_D_head",
+        "stride_cb_chunk",
+        "stride_cb_head",
+        "stride_cb_csize_m",
+        "stride_x_seqlen",
+        "stride_x_head",
+        "stride_z_seqlen",
+        "stride_z_head",
+        "stride_out_seqlen",
+        "stride_out_head",
+        "stride_dt_chunk",
+        "stride_dt_head",
+        "stride_dA_cs_chunk",
+        "stride_dA_cs_head",
+        "stride_C_seqlen",
+        "stride_C_head",
+        "stride_states_chunk",
+        "stride_states_head",
+        "stride_states_hdim",
+        "stride_init_states_batch",
+        "stride_init_states_head",
+        "stride_init_states_hdim",
+    ]
+)
 def _chunk_scan_fwd_kernel(
     # Pointers to matrices
     cb_ptr,
@@ -1724,43 +1911,43 @@ def _chunk_scan_fwd_kernel(
     initstates_ptr,
     cu_chunk_seqlens_ptr,
     # Matrix dimensions
-    chunk_size: tl.constexpr,
-    hdim: tl.constexpr,
-    dstate: tl.constexpr,
-    nheads_ngroups_ratio: tl.constexpr,
+    chunk_size,
+    hdim,
+    dstate,
+    nheads_ngroups_ratio,
     # Strides
     stride_cb_chunk: tl.int32,
     stride_cb_head: tl.int32,
     stride_cb_csize_m: tl.int32,
-    stride_cb_csize_k: tl.constexpr,
+    stride_cb_csize_k,
     stride_x_seqlen: tl.int32,
     stride_x_head: tl.int32,
-    stride_x_hdim: tl.constexpr,
+    stride_x_hdim,
     stride_z_seqlen: tl.int32,
     stride_z_head: tl.int32,
-    stride_z_hdim: tl.constexpr,
+    stride_z_hdim,
     stride_out_seqlen: tl.int32,
     stride_out_head: tl.int32,
-    stride_out_hdim: tl.constexpr,
+    stride_out_hdim,
     stride_dt_chunk: tl.int32,
     stride_dt_head: tl.int32,
-    stride_dt_csize: tl.constexpr,
+    stride_dt_csize,
     stride_dA_cs_chunk: tl.int32,
     stride_dA_cs_head: tl.int32,
-    stride_dA_cs_csize: tl.constexpr,
-    stride_seq_idx_chunk: tl.constexpr,
+    stride_dA_cs_csize,
+    stride_seq_idx_chunk,
     stride_C_seqlen: tl.int32,
     stride_C_head: tl.int32,
-    stride_C_dstate: tl.constexpr,
+    stride_C_dstate,
     stride_states_chunk: tl.int32,
     stride_states_head: tl.int32,
     stride_states_hdim: tl.int32,
-    stride_states_dstate: tl.constexpr,
+    stride_states_dstate,
     stride_init_states_batch: tl.int32,
     stride_init_states_head: tl.int32,
     stride_init_states_hdim: tl.int32,
-    stride_init_states_dstate: tl.constexpr,
-    stride_D_head: tl.constexpr,
+    stride_init_states_dstate,
+    stride_D_head,
     # Meta-parameters
     IS_CAUSAL: tl.constexpr,
     HAS_D: tl.constexpr,
@@ -2301,7 +2488,18 @@ def _tiled_chunk_scan(
     warmup=2,
     rep=5,
 )
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "DIM",
+        "SSM_SIZE",
+        "SX",
+        "CS0",
+        "CS1",
+        "CS2",
+        "SS",
+        "TS",
+    ]
+)
 def _checkpoint(
     X,
     CONV,
@@ -2311,15 +2509,15 @@ def _checkpoint(
     OFFSETS,
     SLOTS,
     CHUNKS,
-    DIM: tl.constexpr,
+    DIM,
     STATE_LEN: tl.constexpr,
-    SSM_SIZE: tl.constexpr,
-    SX: tl.constexpr,
-    CS0: tl.constexpr,
-    CS1: tl.constexpr,
-    CS2: tl.constexpr,
-    SS: tl.constexpr,
-    TS: tl.constexpr,
+    SSM_SIZE,
+    SX,
+    CS0,
+    CS1,
+    CS2,
+    SS,
+    TS,
     BLOCK: tl.constexpr,
 ):
     req = tl.program_id(1)
@@ -2400,7 +2598,24 @@ def _ring_trackers(
     warmup=2,
     rep=5,
 )
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "H",
+        "P",
+        "N",
+        "G",
+        "SX",
+        "SDT",
+        "TS",
+        "XS0",
+        "XS1",
+        "XS2",
+        "DS0",
+        "DS1",
+        "BS0",
+        "BS1",
+    ]
+)
 def _replay_append(
     X,
     DT,
@@ -2414,22 +2629,22 @@ def _replay_append(
     FLUSH,
     START,
     PREV,
-    H: tl.constexpr,
-    P: tl.constexpr,
-    N: tl.constexpr,
-    G: tl.constexpr,
+    H,
+    P,
+    N,
+    G,
     L: tl.constexpr,
     FI: tl.constexpr,
-    SX: tl.constexpr,
-    SDT: tl.constexpr,
-    TS: tl.constexpr,
-    XS0: tl.constexpr,
-    XS1: tl.constexpr,
-    XS2: tl.constexpr,
-    DS0: tl.constexpr,
-    DS1: tl.constexpr,
-    BS0: tl.constexpr,
-    BS1: tl.constexpr,
+    SX,
+    SDT,
+    TS,
+    XS0,
+    XS1,
+    XS2,
+    DS0,
+    DS1,
+    BS0,
+    BS1,
     BLOCK: tl.constexpr,
 ):
     req = tl.program_id(0)
@@ -2465,7 +2680,20 @@ def _replay_append(
     warmup=2,
     rep=5,
 )
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "H",
+        "P",
+        "N",
+        "G",
+        "SX",
+        "TS",
+        "BS0",
+        "BS1",
+        "QS0",
+        "QS1",
+    ]
+)
 def _replay_bc(
     X,
     BC,
@@ -2474,17 +2702,17 @@ def _replay_bc(
     CU,
     POS,
     FLUSH,
-    H: tl.constexpr,
-    P: tl.constexpr,
-    N: tl.constexpr,
-    G: tl.constexpr,
+    H,
+    P,
+    N,
+    G,
     L: tl.constexpr,
-    SX: tl.constexpr,
-    TS: tl.constexpr,
-    BS0: tl.constexpr,
-    BS1: tl.constexpr,
-    QS0: tl.constexpr,
-    QS1: tl.constexpr,
+    SX,
+    TS,
+    BS0,
+    BS1,
+    QS0,
+    QS1,
     BLOCK: tl.constexpr,
 ):
     req, group = tl.program_id(0), tl.program_id(1)
@@ -3597,7 +3825,7 @@ def mamba_mixer2_forward(
             conv_out = torch.empty((td, dim), device=xbc.device, dtype=xbc.dtype)
             conv_out.copy_(xbc[:td])
             _conv_update_extended[
-                lambda m: (metadata.num_decodes, triton.cdiv(dim, m["BLOCK_D"]))
+                lambda m: (triton.cdiv(dim, m["BLOCK_D"]), metadata.num_decodes)
             ](
                 xbc,
                 conv_weight,
@@ -3654,7 +3882,7 @@ def mamba_mixer2_forward(
             conv_out = torch.empty((td, dim), device=xbc.device, dtype=xbc.dtype)
             conv_out.copy_(xbc[:td])
             _conv_update_extended[
-                lambda m: (metadata.num_decodes, triton.cdiv(dim, m["BLOCK_D"]))
+                lambda m: (triton.cdiv(dim, m["BLOCK_D"]), metadata.num_decodes)
             ](
                 xbc,
                 conv_weight,

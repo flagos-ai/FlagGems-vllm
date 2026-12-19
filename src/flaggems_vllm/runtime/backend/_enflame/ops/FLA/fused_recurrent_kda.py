@@ -222,13 +222,7 @@ def _recurrent_kda_kernel(
                 beta = tl.load(bp).to(tl.float32)
             delta = (value - tl.sum(acc * k, 0)) * beta
             acc += delta * k
-            output = tl.sum(acc * q, 0)
             token = batch * T + t
-            tl.store(
-                Out + ((token * H + h) * V + rv) + lane,
-                tl.where(valid, output + zero, zero),
-                rvm,
-            )
             if INPLACE:
                 dest, store = slot, valid
                 if TABLE:
@@ -242,12 +236,32 @@ def _recurrent_kda_kernel(
                     acc,
                     rkm & rv_in & store,
                 )
+                if BK >= 128:
+                    # GCU: the BK >= 128 loop carry is miscompiled when two
+                    # stores consume it, so reload the stored row.
+                    acc = tl.load(
+                        Final + (dest * SS[0] + h * SS[1] + rv * SS[2]) + rk * SS[3],
+                        rkm & rv_in & store,
+                        acc,
+                    )
             else:
                 tl.store(
                     Final + ((token * H + h) * V + rv) * K + rk,
                     tl.where(valid, acc, 0.0),
                     rkm & rv_in,
                 )
+                if BK >= 128:
+                    acc = tl.load(
+                        Final + ((token * H + h) * V + rv) * K + rk,
+                        rkm & rv_in,
+                        acc,
+                    )
+            output = tl.sum(acc * q, 0)
+            tl.store(
+                Out + ((token * H + h) * V + rv) + lane,
+                tl.where(valid, output + zero, zero),
+                rvm,
+            )
     tl.store(
         Out + ((batch * T + start) * H + h) * V + o_v,
         b_o.to(Out.dtype.element_ty),

@@ -144,13 +144,9 @@ def _nv_gdn_update_kernel(
     o_v = i_v * BV + tl.arange(0, BV)
     mask_k = o_k < K
     mask_v = o_v < V
-    if K == BK:
-        mask_h = mask_v[:, None] & mask_k[None, :]
-    else:
-        # Non-power-of-two K trips a GCU linker failure on the broadcast 2D mask.
-        mask_h = (mask_v[:, None].to(tl.int32) * mask_k[None, :].to(tl.int32)) != 0
+    mask_h = mask_v[:, None] & mask_k[None, :]
 
-    p_o = o + (global_tok0 * HV + i_hv) * V + o_v
+    base_o = o + (global_tok0 * HV + i_hv) * V
     final_state_stride: tl.constexpr = HV * V * K
     state_sub_offsets = i_hv * ss1 + o_v[:, None] * ss2 + o_k[None, :] * ss3
 
@@ -181,7 +177,7 @@ def _nv_gdn_update_kernel(
     if not valid:
         zero_o = tl.zeros([BV], dtype=o.dtype.element_ty)
         for i_t in range(0, seq_len):
-            tl.store(p_o, zero_o, mask=mask_v)
+            tl.store(base_o + o_v, zero_o, mask=mask_v)
             if not INPLACE_FINAL_STATE:
                 zero_h = tl.zeros([BV, BK], dtype=ht.dtype.element_ty)
                 p_ht_zero = (
@@ -192,7 +188,7 @@ def _nv_gdn_update_kernel(
                     + o_k[None, :]
                 )
                 tl.store(p_ht_zero, zero_h, mask=mask_h)
-            p_o += HV * V
+            base_o += HV * V
         return
 
     if USE_INITIAL_STATE:
@@ -209,24 +205,25 @@ def _nv_gdn_update_kernel(
             dt_bias + i_hv * sdt0 + o_k * sdt1, mask=mask_k, other=0.0
         ).to(tl.float32)
 
-    p_q = q + batch * sq0 + tok0 * sq1 + i_h * sq2 + o_k * sq3
-    p_k = k + batch * sk0 + tok0 * sk1 + i_h * sk2 + o_k * sk3
-    p_v = v + batch * sv0 + tok0 * sv1 + i_hv * sv2 + o_v * sv3
+    base_q = q + batch * sq0 + tok0 * sq1 + i_h * sq2
+    base_k = k + batch * sk0 + tok0 * sk1 + i_h * sk2
+    base_v = v + batch * sv0 + tok0 * sv1 + i_hv * sv2
     p_b = b + batch * sb0 + tok0 * sb1 + i_hv * sb2
-    if not IS_KDA:
-        p_a = a + batch * sa0 + tok0 * sa1 + i_hv * sa2
-    else:
-        p_a = a + batch * sa0 + tok0 * sa1 + i_hv * sa2 + o_k * sa3
+    base_a = a + batch * sa0 + tok0 * sa1 + i_hv * sa2
 
     if seq_len == 1:
-        b_q = tl.load(p_q, mask=mask_k, other=0.0).to(tl.float32)
-        b_k = tl.load(p_k, mask=mask_k, other=0.0).to(tl.float32)
-        b_v = tl.load(p_v, mask=mask_v, other=0.0).to(tl.float32)
+        q_off = o_k if sq3 == 1 else o_k.to(tl.int64) * sq3
+        k_off = o_k if sk3 == 1 else o_k.to(tl.int64) * sk3
+        v_off = o_v if sv3 == 1 else o_v.to(tl.int64) * sv3
+        b_q = tl.load(base_q + q_off, mask=mask_k, other=0.0).to(tl.float32)
+        b_k = tl.load(base_k + k_off, mask=mask_k, other=0.0).to(tl.float32)
+        b_v = tl.load(base_v + v_off, mask=mask_v, other=0.0).to(tl.float32)
         b_b = tl.load(p_b).to(tl.float32)
         if not IS_KDA:
-            a_val = tl.load(p_a).to(tl.float32)
+            a_val = tl.load(base_a).to(tl.float32)
         else:
-            a_val = tl.load(p_a, mask=mask_k, other=0.0).to(tl.float32)
+            a_off = o_k if sa3 == 1 else o_k.to(tl.int64) * sa3
+            a_val = tl.load(base_a + a_off, mask=mask_k, other=0.0).to(tl.float32)
 
         x = a_val + dt_bias_val
         if UNIT_BETA:
@@ -257,7 +254,7 @@ def _nv_gdn_update_kernel(
         b_v *= b_beta
         b_h += b_v[:, None] * b_k[None, :]
         b_o = tl.sum(b_h * b_q[None, :], 1)
-        tl.store(p_o, b_o.to(o.dtype.element_ty), mask=mask_v)
+        tl.store(base_o + o_v, b_o.to(o.dtype.element_ty), mask=mask_v)
 
         if INPLACE_FINAL_STATE:
             if IS_STATE_TABLE:
@@ -281,15 +278,26 @@ def _nv_gdn_update_kernel(
             tl.store(p_ht, b_h.to(ht.dtype.element_ty), mask=mask_h)
     else:
         for i_t in range(0, seq_len):
-            b_q = tl.load(p_q, mask=mask_k, other=0.0).to(tl.float32)
-            b_k = tl.load(p_k, mask=mask_k, other=0.0).to(tl.float32)
-            b_v = tl.load(p_v, mask=mask_v, other=0.0).to(tl.float32)
-            b_b = tl.load(p_b).to(tl.float32)
+            t_idx = tok0 + i_t
+            q_off = o_k if sq3 == 1 else o_k.to(tl.int64) * sq3
+            k_off = o_k if sk3 == 1 else o_k.to(tl.int64) * sk3
+            v_off = o_v if sv3 == 1 else o_v.to(tl.int64) * sv3
+            cur_q = q + batch * sq0 + t_idx * sq1 + i_h * sq2
+            cur_k = k + batch * sk0 + t_idx * sk1 + i_h * sk2
+            cur_v = v + batch * sv0 + t_idx * sv1 + i_hv * sv2
+            cur_b = b + batch * sb0 + t_idx * sb1 + i_hv * sb2
+            cur_a = a + batch * sa0 + t_idx * sa1 + i_hv * sa2
+            cur_o = o + ((global_tok0 + i_t) * HV + i_hv) * V
+            b_q = tl.load(cur_q + q_off, mask=mask_k, other=0.0).to(tl.float32)
+            b_k = tl.load(cur_k + k_off, mask=mask_k, other=0.0).to(tl.float32)
+            b_v = tl.load(cur_v + v_off, mask=mask_v, other=0.0).to(tl.float32)
+            b_b = tl.load(cur_b).to(tl.float32)
 
             if not IS_KDA:
-                a_val = tl.load(p_a).to(tl.float32)
+                a_val = tl.load(cur_a).to(tl.float32)
             else:
-                a_val = tl.load(p_a, mask=mask_k, other=0.0).to(tl.float32)
+                a_off = o_k if sa3 == 1 else o_k.to(tl.int64) * sa3
+                a_val = tl.load(cur_a + a_off, mask=mask_k, other=0.0).to(tl.float32)
 
             x = a_val + dt_bias_val
             if UNIT_BETA:
@@ -320,7 +328,7 @@ def _nv_gdn_update_kernel(
             b_v *= b_beta
             b_h += b_v[:, None] * b_k[None, :]
             b_o = tl.sum(b_h * b_q[None, :], 1)
-            tl.store(p_o, b_o.to(o.dtype.element_ty), mask=mask_v)
+            tl.store(cur_o + o_v, b_o.to(o.dtype.element_ty), mask=mask_v)
 
             if INPLACE_FINAL_STATE:
                 if IS_STATE_TABLE:
@@ -332,10 +340,17 @@ def _nv_gdn_update_kernel(
                         mask=col_in_bounds,
                         other=0,
                     ).to(tl.int64)
-                    if col_in_bounds & (final_state_idx > 0) & (final_state_idx < pool):
-                        p_ht = ht + final_state_idx * ss0 + state_sub_offsets
-                        tl.store(p_ht, b_h.to(ht.dtype.element_ty), mask=mask_h)
-                elif i_t == seq_len - 1:
+                    idx_valid = (
+                        col_in_bounds & (final_state_idx > 0) & (final_state_idx < pool)
+                    )
+                    safe_idx = tl.where(idx_valid, final_state_idx, 0)
+                    p_ht = ht + safe_idx * ss0 + state_sub_offsets
+                    tl.store(
+                        p_ht,
+                        b_h.to(ht.dtype.element_ty),
+                        mask=mask_h & idx_valid,
+                    )
+                else:
                     p_ht = ht + state_idx * ss0 + state_sub_offsets
                     tl.store(p_ht, b_h.to(ht.dtype.element_ty), mask=mask_h)
             else:
@@ -347,13 +362,6 @@ def _nv_gdn_update_kernel(
                     + o_k[None, :]
                 )
                 tl.store(p_ht, b_h.to(ht.dtype.element_ty), mask=mask_h)
-
-            p_q += sq1
-            p_k += sk1
-            p_v += sv1
-            p_a += sa1
-            p_b += sb1
-            p_o += HV * V
 
 
 def _select_launch_params(N: int, HV: int, V: int) -> tuple[int, int, int]:

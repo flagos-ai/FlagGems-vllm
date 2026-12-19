@@ -23,6 +23,11 @@ import triton.language as tl
 from flaggems_vllm.runtime.backend._enflame.ops.qwen4.qsa import _is_triton_device
 from flaggems_vllm.runtime.backend._enflame.ops.qwen4.qsa_attention import (
     _QSA_MIN_BLOCK_M,
+)
+from flaggems_vllm.runtime.backend._enflame.ops.qwen4.qsa_attention import (
+    qsa_sparse_paged_attention as _qsa_sparse_paged_attention_legacy,
+)
+from flaggems_vllm.runtime.backend._enflame.ops.qwen4.qsa_attention import (
     qsa_sparse_triton_launch_config,
 )
 
@@ -202,7 +207,7 @@ def _qsa_sparse_paged_gqa_kernel(
     )
 
 
-def qsa_sparse_paged_attention(
+def _qsa_sparse_paged_attention_packed(
     q: torch.Tensor,
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
@@ -354,6 +359,13 @@ def qsa_sparse_paged_attention(
         num_stages=num_stages,
     )
     return out
+
+
+def qsa_sparse_paged_attention(*args, **kwargs):
+    """Dispatch the packed-count ABI and the legacy gate/split ABI."""
+    if "output_gate" in kwargs:
+        return _qsa_sparse_paged_attention_packed(*args, **kwargs)
+    return _qsa_sparse_paged_attention_legacy(*args, **kwargs)
 
 
 __all__ = ["qsa_sparse_paged_attention"]
