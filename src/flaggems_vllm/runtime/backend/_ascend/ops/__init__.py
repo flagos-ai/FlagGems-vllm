@@ -167,6 +167,10 @@ from flaggems_vllm.runtime.backend._ascend.ops.matmul_persistent import (
     matmul_persistent,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.mega_gate import mega_gate
+from flaggems_vllm.runtime.backend._ascend.ops.mega_mhc import (
+    create_mega_mhc_context,
+    mega_mhc,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.mhc_post import mhc_post
 from flaggems_vllm.runtime.backend._ascend.ops.mhc_pre import npu_mhc_pre_clamp_sinkhorn
 from flaggems_vllm.runtime.backend._ascend.ops.mhc_pre_broadcast import (
@@ -306,6 +310,7 @@ __all__ = [
     "concat_and_cache_mla",
     "cooperative_topk",
     "cp_gather_indexer_k_quant_cache",
+    "create_mega_mhc_context",
     "deep_gemm_fp8_o_proj",
     "dequantize_and_gather_k_cache",
     "dispatch_fused_moe_kernel",
@@ -361,6 +366,7 @@ __all__ = [
     "marlin_gemm",
     "matmul_persistent",
     "mega_gate",
+    "mega_mhc",
     "mhc_post",
     "mhc_pre_broadcast",
     "minimax_qknorm_rope_cache",
