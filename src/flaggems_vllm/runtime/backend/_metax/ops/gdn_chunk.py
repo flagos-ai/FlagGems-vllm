@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+from numbers import Integral
 
 import torch
 import triton
@@ -377,6 +378,88 @@ def chunk_gated_delta_rule_fused_cumsum_kkt_solve_tril(
     return g_out, A_inv
 
 
+@triton.jit
+def _valid_chunk_metadata(cu, offsets, indices, n, nt, capacity, BT: tl.constexpr):
+    i = tl.program_id(0) * 128 + tl.arange(0, 128)
+    start = tl.load(cu + i, i <= n, 0).to(tl.int64)
+    end = tl.load(cu + i + 1, i < n, 0).to(tl.int64)
+    lo = tl.load(offsets + i, i <= n, 0).to(tl.int64)
+    hi = tl.load(offsets + i + 1, i < n, 0).to(tl.int64)
+    # The differences telescope: offsets[n] == sum(ceil(length / BT)).
+    valid = (i != 0) | ((start == 0) & (lo == 0))
+    valid &= (i != n) | ((lo == nt) & (start <= capacity))
+    valid &= (i >= n) | ((end >= start) & (hi - lo == tl.cdiv(end - start, BT)))
+
+    seq = tl.load(indices + 2 * i, i < nt, 0).to(tl.int64)
+    chunk = tl.load(indices + 2 * i + 1, i < nt, 0).to(tl.int64)
+    in_range = (seq >= 0) & (seq < n) & (i < nt)
+    first = tl.load(offsets + seq, in_range, 0).to(tl.int64)
+    last = tl.load(offsets + seq + 1, in_range, 0).to(tl.int64)
+    return valid & (
+        (i >= nt) | (in_range & (first <= i) & (i < last) & (chunk == i - first))
+    )
+
+
+@triton.jit(debug=True, do_not_specialize=["n", "nt", "capacity"])
+def _check_chunk_metadata(cu, offsets, indices, n, nt, capacity, BT: tl.constexpr):
+    valid = _valid_chunk_metadata(cu, offsets, indices, n, nt, capacity, BT)
+    tl.device_assert(
+        valid, "GDN chunk metadata does not match cu_seqlens and chunk size"
+    )
+
+
+def _validate_chunks(k, cu, indices, offsets, cu_cpu=None):
+    if cu is None or cu.ndim != 1 or cu.numel() < 2:
+        raise ValueError("chunk_indices require a packed cu_seqlens vector")
+    if indices.ndim != 2 or indices.shape[1] != 2:
+        raise ValueError("chunk_indices must have shape [num_chunks, 2]")
+    if offsets is not None and offsets.shape != cu.shape:
+        raise ValueError("chunk_offsets must match cu_seqlens.shape")
+    for tensor in (cu, indices, offsets):
+        if tensor is not None and (
+            tensor.device != k.device
+            or tensor.dtype not in (torch.int32, torch.int64)
+            or not tensor.is_contiguous()
+        ):
+            raise ValueError(
+                "chunk metadata must be contiguous int32 or int64 on the input device"
+            )
+    n, nt = cu.numel() - 1, indices.shape[0]
+    capacity = k.shape[0] * k.shape[1]
+    if nt > min(capacity, triton.cdiv(capacity, FLA_CHUNK_SIZE) + n - 1):
+        raise ValueError("chunk_indices exceed the maximum packed chunk count")
+    if cu_cpu is not None:
+        # Check a scheduler's existing host mirror before issuing device work.
+        # Never materialize a mirror by copying cu back from the device.
+        if (
+            cu_cpu.device.type != "cpu"
+            or cu_cpu.shape != cu.shape
+            or cu_cpu.dtype not in (torch.int32, torch.int64)
+        ):
+            raise ValueError("cu_seqlens_cpu must be a matching CPU integer vector")
+        ends = cu_cpu.tolist()
+        lengths = [b - a for a, b in zip(ends, ends[1:])]
+        if ends[0] != 0 or ends[-1] > capacity or min(lengths) < 0:
+            raise ValueError("invalid packed CPU sequence boundaries")
+        if nt != sum(triton.cdiv(length, FLA_CHUNK_SIZE) for length in lengths):
+            raise ValueError(
+                "chunk_indices count does not match cu_seqlens and chunk size"
+            )
+    if offsets is None:
+        offsets = prepare_chunk_offsets(cu, FLA_CHUNK_SIZE)
+    _check_chunk_metadata[(triton.cdiv(max(n + 1, nt), 128),)](
+        cu, offsets, indices, n, nt, capacity, FLA_CHUNK_SIZE
+    )
+    return offsets
+
+
+def _validate_skew_hint(hint):
+    if hint is not None and (
+        isinstance(hint, bool) or not isinstance(hint, Integral) or not 0 <= hint <= 3
+    ):
+        raise ValueError("chunk_skew_bucket must be an integer from 0 through 3")
+
+
 def _n_bucket(N: int) -> int:
     """Map request count to autotune tiers: 1, 2-8, 9-24, and 25+."""
     if N <= 1:
@@ -394,9 +477,10 @@ def _skew_bucket_cached(chunk_offsets: torch.Tensor) -> int:
     N = chunk_offsets.numel() - 1
     if N <= 1:
         return 0
-    nt = chunk_offsets[1:] - chunk_offsets[:-1]
-    stats = torch.stack([nt.max(), nt.sum()])
-    max_nt, sum_nt = stats.tolist()  # One sync per chunk_offsets identity.
+    # Legacy callers without a host hint already need one readback.
+    offsets = chunk_offsets.tolist()
+    max_nt = max(b - a for a, b in zip(offsets, offsets[1:]))
+    sum_nt = offsets[-1] - offsets[0]
     if sum_nt <= 0:
         return 0
     avg_nt = sum_nt / N
@@ -913,7 +997,9 @@ def chunk_gated_delta_rule_fwd_h_vmajor(
     cu_seqlens: torch.Tensor | None = None,
     chunk_indices: torch.Tensor | None = None,
     chunk_offsets: torch.Tensor | None = None,
+    chunk_skew_bucket: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    _validate_skew_hint(chunk_skew_bucket)
     B, T, Hg, K, V = *k.shape, u.shape[-1]
     H = u.shape[-2]
     BT = chunk_size
@@ -935,7 +1021,11 @@ def chunk_gated_delta_rule_fwd_h_vmajor(
     v_new = torch.empty_like(u) if save_new_value else None
 
     N_BUCKET = _n_bucket(N)
-    SKEW_BUCKET = _skew_bucket(chunk_offsets if cu_seqlens is not None else None, N)
+    SKEW_BUCKET = (
+        _skew_bucket(chunk_offsets if cu_seqlens is not None else None, N)
+        if chunk_skew_bucket is None
+        else int(chunk_skew_bucket)
+    )
 
     def grid(meta):
         return (triton.cdiv(V, meta["BV"]), N * H)
@@ -1149,8 +1239,21 @@ def chunk_gated_delta_rule_fwd(
     cu_seqlens: torch.Tensor | None = None,
     chunk_indices: torch.Tensor | None = None,
     chunk_offsets: torch.Tensor | None = None,
+    chunk_skew_bucket: int | None = None,
+    *,
+    cu_seqlens_cpu: torch.Tensor | None = None,
     **kwargs,
 ):
+    """Use packed (sequence, local chunk) pairs in sequence order for BT=64.
+
+    Their count must equal sum(ceil(sequence_length / 64)). Optional offsets
+    are the exclusive prefix sum of these counts. An optional existing CPU
+    mirror allows a bad count to raise ValueError on the host. Missing offsets are built
+    on device. Tensor contents are checked on the current stream; violations
+    raise a device assertion asynchronously. Pass a host skew bucket to avoid
+    the legacy tuning readback.
+    """
+    _validate_skew_hint(chunk_skew_bucket)
     logger.debug("METAX GDN CHUNK FWD (V-major, fused cumsum+kkt+solve_tril)")
     # Ensure contiguity.
     if not q.is_contiguous():
@@ -1167,6 +1270,11 @@ def chunk_gated_delta_rule_fwd(
         initial_state = initial_state.contiguous()
     if cu_seqlens is not None and not cu_seqlens.is_contiguous():
         cu_seqlens = cu_seqlens.contiguous()
+
+    if chunk_indices is not None:
+        chunk_offsets = _validate_chunks(
+            k, cu_seqlens, chunk_indices, chunk_offsets, cu_seqlens_cpu
+        )
 
     g, A = chunk_gated_delta_rule_fused_cumsum_kkt_solve_tril(
         g=g,
@@ -1185,6 +1293,7 @@ def chunk_gated_delta_rule_fwd(
         A=A,
         g_cumsum=g,
         cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
     )
 
     h, v_new, final_state = chunk_gated_delta_rule_fwd_h_vmajor(
@@ -1197,6 +1306,7 @@ def chunk_gated_delta_rule_fwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         chunk_offsets=chunk_offsets,
+        chunk_skew_bucket=chunk_skew_bucket,
     )
     o = chunk_fwd_o(
         q=q,
