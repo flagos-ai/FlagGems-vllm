@@ -201,6 +201,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_decode import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_prefill import (
     qsa_select_paged_prefill,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.qsa_sparse_paged_attention import (
     qsa_sparse_paged_attention_vllm as qsa_sparse_paged_attention,
 )
