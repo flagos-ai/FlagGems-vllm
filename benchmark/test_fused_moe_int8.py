@@ -310,11 +310,13 @@ def _build_int8_layer(
 def _release_int8_layer(vendor):
     if vendor == "hygon":
         _release_hygon_layer()
-        return
-    _CACHE["layer"] = None
-    _CACHE["experts"] = None
-    gc.collect()
-    torch.cuda.empty_cache()
+    else:
+        _CACHE["layer"] = None
+        _CACHE["experts"] = None
+        gc.collect()
+        torch.cuda.empty_cache()
+    _CACHE["ctx"] = None
+    _CACHE["key"] = None
 
 
 def _int8_layer_op(
@@ -477,9 +479,16 @@ _ASCEND_CACHE = {
 
 
 def _release_ascend_int8_layer():
-    _ASCEND_CACHE.update(layer=None, method=None, comm=None)
+    _ASCEND_CACHE.update(layer=None, method=None, comm=None, key=None)
     gc.collect()
     torch.npu.empty_cache()
+
+
+def _release_baseline_layer():
+    if VENDOR == "ascend":
+        _release_ascend_int8_layer()
+    else:
+        _release_int8_layer(VENDOR)
 
 
 def _build_ascend_int8_layer(hidden_states, w1, w2, topk_ids, w1_scale, w2_scale):
@@ -739,7 +748,9 @@ class FusedMoEINT8Benchmark(base.Benchmark):
 
     def get_input_iter(self, cur_dtype):
         for config in self.shapes:
+            _release_baseline_layer()
             yield from self._int8_input_fn(config, cur_dtype)
+            _release_baseline_layer()
 
     def _int8_input_fn(self, config, dtype):
         num_tokens, num_experts, hidden_size, intermediate_size, topk = config
@@ -857,4 +868,7 @@ def test_fused_experts_impl_int8():
         dtypes=[torch.bfloat16],
     )
     bench.set_gems(_gems_fused_moe_int8_wrapper)
-    bench.run()
+    try:
+        bench.run()
+    finally:
+        _release_baseline_layer()
