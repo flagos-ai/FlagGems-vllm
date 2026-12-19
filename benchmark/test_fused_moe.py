@@ -67,11 +67,14 @@ _SHAPES = [
 ]
 
 
+# Plain-precision dtype policy: THead's PPU DeepGEMM path, MetaX's validated
+# Triton/TLE path and MThreads' production MoE path are BF16-only; other
+# platforms cover both BF16 and FP16.
+_BF16_ONLY_VENDORS = {"thead", "metax", "mthreads"}
+
+
 def _get_supported_dtypes():
-    if VENDOR == "thead":
-        # The PPU DeepGEMM expert path only accepts bfloat16 weights.
-        return [torch.bfloat16]
-    if VENDOR == "mthreads":
+    if VENDOR in _BF16_ONLY_VENDORS:
         return [torch.bfloat16]
     return [torch.bfloat16, torch.float16]
 
@@ -139,12 +142,25 @@ def _input_fn(shape, dtype, device):
     assert topk_weights.dtype == torch.float32
     assert topk_ids.dtype == torch.int32
     yield hidden_states, w1, w2, topk_weights, topk_ids
+    del hidden_states, w1, w2, gating, topk_weights, topk_ids
 
 
 # Production baseline used by this benchmark and by the accuracy tests.
 # Kept in the benchmark module so the vLLM entry point being measured is
 # visible here instead of hidden in a library testing helper.
 _CACHE = {"key": None, "layer": None, "workspace_ready": False}
+
+
+def _release_metax_layer():
+    _CACHE.update(
+        layer=None,
+        experts=None,
+        ctx=None,
+        metax_struct=None,
+        metax_weight_key=None,
+    )
+    gc.collect()
+    torch.cuda.empty_cache()
 
 
 def _build_layer(num_experts, hidden_size, intermediate_size, topk, dtype):
@@ -238,7 +254,10 @@ def _build_metax_layer(num_experts, hidden_size, intermediate_size, topk, dtype)
         init_workspace_manager(torch.device("cuda"))
         _CACHE["workspace_ready"] = True
     ctx = VllmConfig()
-    with torch.device("cuda"):
+    previous = torch.get_default_device()
+    use_meta = hidden_size == 4096 and intermediate_size == 4096
+    torch.set_default_device("meta" if use_meta else "cuda")
+    try:
         with set_current_vllm_config(ctx):
             runner = FusedMoEFactory(
                 num_experts,
@@ -251,6 +270,8 @@ def _build_metax_layer(num_experts, hidden_size, intermediate_size, topk, dtype)
                 dp_size=1,
                 pcp_size=1,
             )
+    finally:
+        torch.set_default_device(previous)
     _CACHE.update(layer=runner, experts=runner.routed_experts, ctx=ctx)
 
 
@@ -343,24 +364,29 @@ def metax_fused_moe_op(hidden_states, w1, w2, topk_weights, topk_ids):
         topk,
         hidden_states.dtype,
     )
-    # Reuse the layer for every token count sharing the same expert geometry;
-    # rebuilding it per shape retains too much vLLM workspace on 64 GiB C550s.
+    # Reuse the layer while measuring the current shape. The benchmark releases
+    # it before allocating the next shape's weights to bound peak memory.
     if struct_key != _CACHE.get("metax_struct"):
-        _CACHE["layer"] = None
-        torch.cuda.empty_cache()
+        _release_metax_layer()
         _build_metax_layer(
             num_experts, hidden_size, intermediate_size, topk, hidden_states.dtype
         )
         _CACHE["metax_struct"] = struct_key
-        _CACHE["metax_weight_key"] = None
 
     experts = _CACHE["experts"]
     weight_key = (w1.data_ptr(), w2.data_ptr(), hidden_states.dtype)
     if weight_key != _CACHE.get("metax_weight_key"):
         with torch.device(hidden_states.device):
             with set_current_vllm_config(_CACHE["ctx"]):
-                experts.w13_weight.data = w1
-                experts.w2_weight.data = w2
+                for name, weight in (("w13_weight", w1), ("w2_weight", w2)):
+                    parameter = getattr(experts, name)
+                    if parameter.is_meta:
+                        attrs = parameter.__dict__.copy()
+                        parameter = torch.nn.Parameter(weight, requires_grad=False)
+                        parameter.__dict__.update(attrs)
+                        setattr(experts, name, parameter)
+                    else:
+                        parameter.data = weight
                 experts.quant_method.process_weights_after_loading(experts)
                 experts._ensure_moe_quant_config_init()
         _CACHE["metax_weight_key"] = weight_key
@@ -450,7 +476,7 @@ _HYGON_PRODUCTION_AVAILABLE = None
 
 
 def _hygon_production_available():
-    """Return whether the vLLM-HCU production plugin can be imported."""
+    """Return whether a vLLM-HCU production MoE stack can be constructed."""
     global _HYGON_PRODUCTION_AVAILABLE
     if _HYGON_PRODUCTION_AVAILABLE is None:
         # The HCU production recipe selects AITER explicitly. Set the flags
@@ -462,23 +488,29 @@ def _hygon_production_available():
 
             _HYGON_PRODUCTION_AVAILABLE = True
         except Exception:
-            _HYGON_PRODUCTION_AVAILABLE = False
+            # vLLM 0.33 Hygon integrations use the hcu_adapter general
+            # plugin instead of the legacy vllm_hcu package. Load its
+            # runtime so FusedMoE can resolve the production backend; the
+            # layer is built with moe_backend="auto" below.
+            try:
+                import hcu_adapter  # noqa: F401
+                from vllm.plugins import load_general_plugins
+
+                load_general_plugins()
+                _HYGON_PRODUCTION_AVAILABLE = True
+            except Exception:
+                _HYGON_PRODUCTION_AVAILABLE = False
     return _HYGON_PRODUCTION_AVAILABLE
 
 
-def _hygon_make_vllm_config():
-    """Build a synthetic vLLM config for the Hygon production layer.
-
-    vLLM-HCU validates ``VllmConfig.model_config`` during construction even
-    when only the FusedMoE layer is needed. A tiny synthetic Llama config
-    satisfies that contract without downloading or loading real weights.
-    """
-    if "hygon_vllm_config" in _CACHE:
-        return _CACHE["hygon_vllm_config"]
+def _make_synthetic_vllm_config():
+    """Build a synthetic vLLM config for standalone production MoE layers."""
+    if "vllm_config" in _CACHE:
+        return _CACHE["vllm_config"]
 
     from vllm.config import ModelConfig, VllmConfig
 
-    model_dir = tempfile.mkdtemp(prefix="flaggems-vllm-hygon-")
+    model_dir = tempfile.mkdtemp(prefix="flaggems-vllm-moe-")
     with open(os.path.join(model_dir, "config.json"), "w") as config_file:
         json.dump(
             {
@@ -504,9 +536,9 @@ def _hygon_make_vllm_config():
         max_model_len=128,
         trust_remote_code=True,
     )
-    _CACHE["hygon_model_dir"] = model_dir
-    _CACHE["hygon_vllm_config"] = VllmConfig(model_config=model_config)
-    return _CACHE["hygon_vllm_config"]
+    _CACHE["model_dir"] = model_dir
+    _CACHE["vllm_config"] = VllmConfig(model_config=model_config)
+    return _CACHE["vllm_config"]
 
 
 def _release_hygon_layer():
@@ -524,6 +556,8 @@ def _release_hygon_layer():
                 pass
     _CACHE["layer"] = None
     _CACHE["experts"] = None
+    _CACHE["hygon_struct"] = None
+    _CACHE["hygon_weight_key"] = None
     gc.collect()
     torch.cuda.empty_cache()
 
@@ -546,12 +580,13 @@ def _build_hygon_layer(num_experts, hidden_size, intermediate_size, topk, dtype)
         init_workspace_manager(torch.device("cuda"))
         _CACHE["workspace_ready"] = True
 
-    ctx = _hygon_make_vllm_config()
-    # vLLM 0.29 exposes the backend on KernelConfig; older releases use the
-    # AITER environment flags set by _hygon_production_available().
+    ctx = _make_synthetic_vllm_config()
+    # vLLM 0.33 + hcu_adapter resolves the production backend with auto;
+    # legacy vllm_hcu setups rely on the AITER flags set by
+    # _hygon_production_available().
     if hasattr(ctx, "kernel_config"):
         try:
-            ctx.kernel_config.moe_backend = "aiter"
+            ctx.kernel_config.moe_backend = "auto"
         except Exception:
             pass
 
@@ -594,9 +629,9 @@ def _build_hygon_layer(num_experts, hidden_size, intermediate_size, topk, dtype)
 
 
 def hygon_fused_moe_op(hidden_states, w1, w2, topk_weights, topk_ids):
-    """Run vLLM-HCU's production AITER MoE method."""
+    """Run vLLM-HCU's production MoE method."""
     if not _hygon_production_available():
-        raise RuntimeError("vLLM-HCU production plugin is not available")
+        raise RuntimeError("vLLM-HCU production stack is not available")
 
     from vllm.config import set_current_vllm_config
     from vllm.forward_context import set_forward_context
@@ -623,7 +658,12 @@ def hygon_fused_moe_op(hidden_states, w1, w2, topk_weights, topk_ids):
         _CACHE["hygon_weight_key"] = None
 
     experts = _CACHE["experts"]
-    weight_key = (w1.data_ptr(), w2.data_ptr(), hidden_states.dtype)
+    weight_key = (
+        hidden_states.shape[0],
+        w1.data_ptr(),
+        w2.data_ptr(),
+        hidden_states.dtype,
+    )
     if weight_key != _CACHE.get("hygon_weight_key"):
         with torch.device(hidden_states.device):
             with set_current_vllm_config(_CACHE["ctx"]):
@@ -654,43 +694,158 @@ def hygon_fused_moe_op(hidden_states, w1, w2, topk_weights, topk_ids):
             return qm.apply(**kwargs)
 
 
+_ASCEND_CACHE = {"key": None, "layer": None, "method": None, "comm": None, "ctx": None}
+
+
+def _release_ascend_layer():
+    _ASCEND_CACHE.update(key=None, layer=None, method=None, comm=None)
+    gc.collect()
+    torch.npu.empty_cache()
+
+
+def _build_ascend_layer(hidden_states, w1, w2, topk_ids):
+    """Prepare the single-rank unquantized AllGather production path."""
+    import torch_npu  # noqa: F401
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+    )
+    from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
+    from vllm_ascend.ops.fused_moe.moe_comm_method import AllGatherCommImpl
+    from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod
+
+    torch.npu.config.allow_internal_format = True
+    ctx = _ASCEND_CACHE.get("ctx")
+    if ctx is None:
+        ctx = _make_synthetic_vllm_config()
+        init_ascend_config(ctx)
+        _ASCEND_CACHE["ctx"] = ctx
+    ascend_config = get_ascend_config()
+    if ascend_config.enable_fused_mc2 != 0:
+        raise RuntimeError(
+            "The standalone unquantized baseline requires enable_fused_mc2=0"
+        )
+
+    num_tokens, hidden_size = hidden_states.shape
+    num_experts = w1.shape[0]
+    intermediate_size = w2.shape[2]
+    topk = topk_ids.shape[1]
+    dtype = hidden_states.dtype
+    parallel_config = FusedMoEParallelConfig(
+        tp_size=1,
+        pcp_size=1,
+        dp_size=1,
+        ep_size=1,
+        tp_rank=0,
+        pcp_rank=0,
+        dp_rank=0,
+        ep_rank=0,
+        sp_size=1,
+        use_ep=False,
+        all2all_backend="",
+        enable_eplb=False,
+    )
+    moe_config = FusedMoEConfig(
+        num_experts=num_experts,
+        experts_per_token=topk,
+        hidden_dim=hidden_size,
+        intermediate_size=intermediate_size,
+        num_local_experts=num_experts,
+        num_logical_experts=num_experts,
+        activation=MoEActivation.SILU,
+        device=hidden_states.device,
+        routing_method=RoutingMethodType.Default,
+        moe_parallel_config=parallel_config,
+        in_dtype=dtype,
+        hidden_dim_unpadded=hidden_size,
+        intermediate_size_per_partition_unpadded=intermediate_size,
+    )
+
+    layer = torch.nn.Module()
+    layer.moe_config = moe_config
+    # Share the benchmark tensors until process_weights_after_loading replaces
+    # them with the layout expected by the production kernels.
+    layer.register_parameter(
+        "w13_weight", torch.nn.Parameter(w1.detach(), requires_grad=False)
+    )
+    layer.register_parameter(
+        "w2_weight", torch.nn.Parameter(w2.detach(), requires_grad=False)
+    )
+    layer.activation = "silu"
+    layer.apply_router_weight_on_input = False
+    layer.ascend_expert_map = None
+    layer.global_redundant_expert_num = 0
+    layer.ascend_mc2_mask = None
+    layer.ascend_pertoken_scale = None
+    layer.swigluoai_uninterleave = False
+    layer._ascend_moe_lora_context = None
+
+    with set_current_vllm_config(ctx):
+        method = AscendUnquantizedFusedMoEMethod(moe_config)
+        method.process_weights_after_loading(layer)
+    comm = AllGatherCommImpl(moe_config)
+    _ASCEND_CACHE.update(layer=layer, method=method, comm=comm, ctx=ctx)
+
+
 def ascend_fused_moe_op(hidden_states, w1, w2, topk_weights, topk_ids):
-    # adapted from
-    # https://github.com/vllm-project/vllm-ascend/blob/v0.24.0rc1/vllm_ascend/ops/fused_moe/moe_comm_method.py#L124
-    import torch_npu
-    from vllm_ascend.ops.fused_moe.moe_mlp import unquant_apply_mlp
+    """Run vllm-ascend's production unquantized AllGather MoE path."""
+    from vllm.config import set_current_vllm_config
+    from vllm.forward_context import set_forward_context
+    from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 
     num_tokens, hidden_size = hidden_states.shape
     topk = topk_ids.shape[1]
     num_experts = w1.shape[0]
-    (expanded_x, expanded_row_idx, expert_token_cumsum_or_count, _) = (
-        torch_npu.npu_moe_init_routing_v2(
-            hidden_states,
-            topk_ids.int(),
-            scale=None,
-            offset=None,
-            active_num=num_tokens * topk,
-            expert_num=num_experts,
-            expert_tokens_num_type=1,
-            expert_tokens_num_flag=True,
-            quant_mode=-1,
-            active_expert_range=[0, num_experts],
-            row_idx_type=0,
+    intermediate_size = w2.shape[2]
+    topk_ids = topk_ids.to(torch.int32)
+    topk_weights = topk_weights.to(torch.float32)
+    key = (
+        num_tokens,
+        num_experts,
+        hidden_size,
+        intermediate_size,
+        topk,
+        hidden_states.dtype,
+        w1.data_ptr(),
+        w2.data_ptr(),
+    )
+    if key != _ASCEND_CACHE["key"]:
+        _release_ascend_layer()
+        _build_ascend_layer(hidden_states, w1, w2, topk_ids)
+        _ASCEND_CACHE["key"] = key
+
+    layer = _ASCEND_CACHE["layer"]
+    method = _ASCEND_CACHE["method"]
+    comm = _ASCEND_CACHE["comm"]
+    ctx = _ASCEND_CACHE["ctx"]
+    with torch.no_grad(), set_current_vllm_config(ctx), set_forward_context(None, ctx):
+        old = (
+            _EXTRA_CTX.moe_comm_type,
+            _EXTRA_CTX.moe_comm_method,
+            _EXTRA_CTX.use_mega_moe,
         )
-    )
-    b = torch.empty_like(topk_weights.reshape(-1))
-    b[expanded_row_idx] = topk_weights.reshape(-1)
-    out_sorted = unquant_apply_mlp(
-        expanded_x,
-        w1,
-        w2,
-        expert_token_cumsum_or_count,
-        activation="silu",
-        topk_scales=b.unsqueeze(-1).to(expanded_x.dtype),
-        need_trans=True,
-    )
-    out = out_sorted[expanded_row_idx]
-    return out.view(num_tokens, topk, hidden_size).sum(dim=1)
+        try:
+            _EXTRA_CTX.moe_comm_type = MoECommType.ALLGATHER
+            _EXTRA_CTX.moe_comm_method = comm
+            _EXTRA_CTX.use_mega_moe = False
+            result = method.apply(
+                layer=layer,
+                x=hidden_states,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                shared_experts=None,
+                shared_experts_input=None,
+            )
+        finally:
+            (
+                _EXTRA_CTX.moe_comm_type,
+                _EXTRA_CTX.moe_comm_method,
+                _EXTRA_CTX.use_mega_moe,
+            ) = old
+    return getattr(result, "routed_out", result)
 
 
 # Vendors whose production MoE is not the stock vLLM fused_experts_impl.
@@ -727,6 +882,45 @@ def _get_baseline_op():
     return None
 
 
+def _empty_device_cache():
+    torch_device_fn = getattr(flaggems_vllm.runtime, "torch_device_fn", None)
+    if torch_device_fn is not None and hasattr(torch_device_fn, "empty_cache"):
+        torch_device_fn.empty_cache()
+    else:
+        torch.cuda.empty_cache()
+
+
+def _release_generic_layer():
+    _CACHE.update(layer=None, experts=None, ctx=None, key=None, nvidia_key=None)
+    gc.collect()
+    _empty_device_cache()
+
+
+def _release_mthreads_layer():
+    _CACHE.update(
+        layer=None,
+        experts=None,
+        ctx=None,
+        mthreads_struct=None,
+        mthreads_weight_key=None,
+    )
+    gc.collect()
+    _empty_device_cache()
+
+
+def _release_vendor_layer():
+    if VENDOR == "metax":
+        _release_metax_layer()
+    elif VENDOR == "ascend":
+        _release_ascend_layer()
+    elif VENDOR == "hygon":
+        _release_hygon_layer()
+    elif VENDOR == "mthreads":
+        _release_mthreads_layer()
+    else:
+        _release_generic_layer()
+
+
 class FusedMoEBenchmark(base.GenericBenchmarkExcluse1D):
     DEFAULT_SHAPE_DESC = "num_tokens, num_experts, hidden_size, intermediate_size, topk"
 
@@ -738,6 +932,15 @@ class FusedMoEBenchmark(base.GenericBenchmarkExcluse1D):
                 for metric in self.to_bench_metrics
                 if metric not in ("latency_base", "speedup")
             ]
+
+    def get_input_iter(self, dtype):
+        for shape in self.shapes:
+            # Release the previous production layer before the next (possibly
+            # much larger) input pair is materialized; otherwise the old layer
+            # and both input pairs overlap on 64 GiB cards.
+            _release_vendor_layer()
+            yield from self.input_fn(shape, dtype, self.device)
+            _release_vendor_layer()
 
     def set_shapes(self, shape_file_path=None):
         _ = shape_file_path
@@ -753,4 +956,7 @@ def test_fused_moe():
         gems_op=flaggems_vllm.fused_experts_impl,
         dtypes=_get_supported_dtypes(),
     )
-    bench.run()
+    try:
+        bench.run()
+    finally:
+        _release_vendor_layer()
