@@ -50,6 +50,18 @@ KDA_SHAPES = (
     (1, 512, 8, 128, 128),
 )
 
+# Ascend 910B rows for the plain and cumulative-gated forward benchmarks.
+# Besides the production K=V=64 tiles, keep one K=V=128 tile so both head
+# dimensions are covered.  The other KDA rows stay available to platforms whose
+# vLLM baseline can benchmark them reliably.
+_ASCEND_FWD_CUMG_SHAPES = (
+    (1, 8192, 8, 64, 64),
+    (1, 4096, 8, 64, 64),
+    (1, 2048, 8, 64, 64),
+    (1, 256, 8, 64, 64),
+    (1, 512, 8, 128, 128),
+)
+
 
 # KDA entry points live in a different module on every vLLM release; resolve
 # whichever one this environment ships.
@@ -243,7 +255,14 @@ def _reference(fn):
     the reference up front for devices whose vLLM baseline cannot run at all.
     """
 
-    return None if GEMS_ONLY else fn
+    if GEMS_ONLY or base.vendor_name == "ascend":
+        # On Ascend 910B the vLLM 0.32 reference fails in its Triton
+        # autotuner (torch_npu Event error 507000) and leaves the profiler
+        # unable to emit kernel_details.csv for FlagGems.  Time FlagGems
+        # directly and use the existing cross-vendor baseline ruler instead;
+        # a contaminated profiler otherwise records a false zero latency.
+        return None
+    return fn
 
 
 def _chunk_cumsum(x, chunk):
@@ -301,6 +320,8 @@ _BASELINE_SHAPE_SUBSTITUTES = {
 class KdaBenchmark(base.Benchmark):
     """Rows come from the ``chunk_kda`` block of ``benchmark/core_shapes.yaml``."""
 
+    _ascend_shapes = None
+
     def run(self):
         self._prepare_row_source()
         return super().run()
@@ -332,6 +353,9 @@ class KdaBenchmark(base.Benchmark):
         ``FG_KDA_BENCH_SKIP_SHAPES`` (``B,T,H,K,V`` items, comma separated) still
         drops rows outright for a one-off rerun.
         """
+        if base.vendor_name == "ascend" and self._ascend_shapes is not None:
+            shapes = self._ascend_shapes
+            print(f"chunk_kda benchmark: using Ascend 910B rows {list(shapes)}")
         substitutes = _BASELINE_SHAPE_SUBSTITUTES.get(base.vendor_name, {})
         if _HAS_VLLM_KDA is False:
             # No vendor baseline exists to substitute for; the H100 ruler
@@ -377,6 +401,8 @@ class KdaBenchmark(base.Benchmark):
 
 
 class ForwardBenchmark(KdaBenchmark):
+    _ascend_shapes = _ASCEND_FWD_CUMG_SHAPES
+
     def get_input_iter(self, dtype):
         for shape in self.shapes:
             q, k, v, g, beta = _chunk_inputs(shape, dtype, self.device)
@@ -388,6 +414,8 @@ class ForwardBenchmark(KdaBenchmark):
 
 
 class CumulativeBenchmark(KdaBenchmark):
+    _ascend_shapes = _ASCEND_FWD_CUMG_SHAPES
+
     def get_input_iter(self, dtype):
         for shape in self.shapes:
             q, k, v, gate, beta = _chunk_inputs(shape, dtype, self.device)
