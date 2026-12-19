@@ -54,6 +54,7 @@ TLE_COMMON_FEATURES = (
 TLE_CLUSTER_FEATURES = (*TLE_COMMON_FEATURES, "remote", "shard_id")
 TLE_SMALL_ALIGN_FEATURES = ("cumsum",)
 TLE_SMALL_ALIGN_MAX_ROUTES = 128
+TLE_SMALL_ALIGN_MAX_EXPERTS = 64
 _TRITON_ALLOCATOR_INSTALLED = False
 TLE_ATOMIC_WARPS_CONFIGS = [
     triton.Config(kwargs={}, num_warps=4),
@@ -948,6 +949,11 @@ def moe_align_block_size_tle_small_grouped(
     if not HAS_TLE or not hasattr(tle_api, "is_tle_supported"):
         return None
     if not tle_api.is_tle_supported(TLE_SMALL_ALIGN_FEATURES):
+        return None
+    # The TLE exclusive-cumsum path only maps the first 64 expert lanes
+    # correctly; larger expert counts leave expert_ids unset for later
+    # experts and must use the no-TLE align path.
+    if num_experts > TLE_SMALL_ALIGN_MAX_EXPERTS:
         return None
     num_routes = topk_ids.numel()
     if num_routes > TLE_SMALL_ALIGN_MAX_ROUTES:
