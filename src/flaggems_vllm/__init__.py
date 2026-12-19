@@ -69,6 +69,7 @@ __all__ = [
     "moe_permute",
     "moe_unpermute",
     "MoEPermuteScratch",
+    "paged_kv_block_gather_packed",
     "ple_gate",
     "quantize_and_insert_k_cache",
     "run_kda_projection_overlap",
