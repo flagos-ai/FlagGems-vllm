@@ -3333,7 +3333,9 @@ _FP8_TWON_NW = int(os.environ.get("GEMS_FP8_DENSE_TWON_NW", "8"))
 _FP8_LLC = int(os.environ.get("GEMS_FP8_DENSE_LLC", "1"))
 _FP8_TK = int(os.environ.get("GEMS_FP8_DENSE_TK", "128"))
 _FP8_TWON_PERSIST_NW = int(os.environ.get("GEMS_FP8_DENSE_TWON_PERSIST_NW", "8"))
-_FP8_TWON_PERSIST_TILES = int(os.environ.get("GEMS_FP8_DENSE_TWON_PERSIST_TILES", "288"))
+_FP8_TWON_PERSIST_TILES = int(
+    os.environ.get("GEMS_FP8_DENSE_TWON_PERSIST_TILES", "288")
+)
 _FP8_TWON_PERSIST_ST = int(os.environ.get("GEMS_FP8_DENSE_TWON_PERSIST_ST", "3"))
 # Skip the redundant store mask when the launch guarantees divisibility. Measured
 # +5.5% (gate_up) / +10.3% (down) on the isolated SPMC kernel.
@@ -3386,7 +3388,9 @@ def _fp8_dense_silu_quant(
     cols = pid_c * BH + tl.arange(0, BH)
     mask = cols < I
     gate = tl.load(src_ptr + row * (2 * I) + cols, mask=mask, other=0.0).to(tl.float32)
-    up = tl.load(src_ptr + row * (2 * I) + I + cols, mask=mask, other=0.0).to(tl.float32)
+    up = tl.load(src_ptr + row * (2 * I) + I + cols, mask=mask, other=0.0).to(
+        tl.float32
+    )
     y = gate * tl.sigmoid(gate) * up
     yg = tl.reshape(y, (G, 128))
     amax = tl.max(tl.abs(yg), axis=1)
@@ -3578,11 +3582,30 @@ def _fp8_gemm_desc_persist_kernel(
         [
             (
                 _fp8_gemm_cons_persist,
-                (pipe.reader(), As, Bs, C, MI, M, N, K, SAK, BSN, BSK, BSE,
-                 NUM_TILES, NUM_SMS, BM, BN, TK),
+                (
+                    pipe.reader(),
+                    As,
+                    Bs,
+                    C,
+                    MI,
+                    M,
+                    N,
+                    K,
+                    SAK,
+                    BSN,
+                    BSK,
+                    BSE,
+                    NUM_TILES,
+                    NUM_SMS,
+                    BM,
+                    BN,
+                    TK,
+                ),
             ),
-            (_fp8_gemm_prod_desc_persist, (pipe.writer(), A, B, MI, N, K, NUM_TILES,
-                                           NUM_SMS, BM, BN, TK)),
+            (
+                _fp8_gemm_prod_desc_persist,
+                (pipe.writer(), A, B, MI, N, K, NUM_TILES, NUM_SMS, BM, BN, TK),
+            ),
         ],
         worker_num_warps=[4],
         worker_num_regs=[24],
@@ -3817,9 +3840,7 @@ def _fp8_gemm_twon_desc_kernel(
     b1 = tle.gpu.alloc(
         (STAGES, BN, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
     )
-    pipe = tle.pipe(
-        capacity=STAGES, scope="cta", name="fp8moet", a=a, b0=b0, b1=b1
-    )
+    pipe = tle.pipe(capacity=STAGES, scope="cta", name="fp8moet", a=a, b0=b0, b1=b1)
     tle.gpu.warp_specialize(
         [
             (
@@ -3835,8 +3856,21 @@ def _fp8_gemm_twon_desc_kernel(
 
 @triton.jit
 def _fp8_gemm_cons_twon_a(
-    reader, As, Bs, C, MI, M, N, K, SAK, BSN, BSK, BSE,
-    BM: tl.constexpr, BN: tl.constexpr, TK: tl.constexpr,
+    reader,
+    As,
+    Bs,
+    C,
+    MI,
+    M,
+    N,
+    K,
+    SAK,
+    BSN,
+    BSK,
+    BSE,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    TK: tl.constexpr,
 ):
     pid = tl.program_id(0)
     nn = tl.cdiv(N, 2 * BN)
@@ -3855,14 +3889,30 @@ def _fp8_gemm_cons_twon_a(
         acc = tl.extra.libdevice.fma(p, (sa * sb)[:, None], acc)
         reader.release(it)
     rn = (pn * 2) * BN + tl.arange(0, BN)
-    tl.store(C + rm[:, None] * N + rn[None, :], acc.to(tl.bfloat16),
-             mask=((rm[:, None] < M) & (rn[None, :] < N)) if not _FP8_NOMASK_C else None)
+    tl.store(
+        C + rm[:, None] * N + rn[None, :],
+        acc.to(tl.bfloat16),
+        mask=((rm[:, None] < M) & (rn[None, :] < N)) if not _FP8_NOMASK_C else None,
+    )
 
 
 @triton.jit
 def _fp8_gemm_cons_twon_b(
-    reader, As, Bs, C, MI, M, N, K, SAK, BSN, BSK, BSE,
-    BM: tl.constexpr, BN: tl.constexpr, TK: tl.constexpr,
+    reader,
+    As,
+    Bs,
+    C,
+    MI,
+    M,
+    N,
+    K,
+    SAK,
+    BSN,
+    BSK,
+    BSE,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    TK: tl.constexpr,
 ):
     pid = tl.program_id(0)
     nn = tl.cdiv(N, 2 * BN)
@@ -3881,14 +3931,32 @@ def _fp8_gemm_cons_twon_b(
         acc = tl.extra.libdevice.fma(p, (sa * sb)[:, None], acc)
         reader.release(it)
     rn = (pn * 2 + 1) * BN + tl.arange(0, BN)
-    tl.store(C + rm[:, None] * N + rn[None, :], acc.to(tl.bfloat16),
-             mask=((rm[:, None] < M) & (rn[None, :] < N)) if not _FP8_NOMASK_C else None)
+    tl.store(
+        C + rm[:, None] * N + rn[None, :],
+        acc.to(tl.bfloat16),
+        mask=((rm[:, None] < M) & (rn[None, :] < N)) if not _FP8_NOMASK_C else None,
+    )
 
 
 @triton.jit
 def _fp8_gemm_twon_desc_kernel_spmc(
-    A, B, MI, As, Bs, C, M, N, K, SAK, BSN, BSK, BSE,
-    BM: tl.constexpr, BN: tl.constexpr, TK: tl.constexpr, STAGES: tl.constexpr,
+    A,
+    B,
+    MI,
+    As,
+    Bs,
+    C,
+    M,
+    N,
+    K,
+    SAK,
+    BSN,
+    BSK,
+    BSE,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    TK: tl.constexpr,
+    STAGES: tl.constexpr,
 ):
     a = tle.gpu.alloc(
         (STAGES, BM, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
@@ -3900,15 +3968,56 @@ def _fp8_gemm_twon_desc_kernel_spmc(
         (STAGES, BN, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
     )
     pipe = tle.pipe(
-        capacity=STAGES, scope="cta", name="fp8moes", readers=("ca", "cb"),
-        a=a, b0=b0, b1=b1,
+        capacity=STAGES,
+        scope="cta",
+        name="fp8moes",
+        readers=("ca", "cb"),
+        a=a,
+        b0=b0,
+        b1=b1,
     )
     tle.gpu.warp_specialize(
         [
-            (_fp8_gemm_cons_twon_a, (pipe.reader("ca"), As, Bs, C, MI, M, N, K,
-                                     SAK, BSN, BSK, BSE, BM, BN, TK)),
-            (_fp8_gemm_cons_twon_b, (pipe.reader("cb"), As, Bs, C, MI, M, N, K,
-                                     SAK, BSN, BSK, BSE, BM, BN, TK)),
+            (
+                _fp8_gemm_cons_twon_a,
+                (
+                    pipe.reader("ca"),
+                    As,
+                    Bs,
+                    C,
+                    MI,
+                    M,
+                    N,
+                    K,
+                    SAK,
+                    BSN,
+                    BSK,
+                    BSE,
+                    BM,
+                    BN,
+                    TK,
+                ),
+            ),
+            (
+                _fp8_gemm_cons_twon_b,
+                (
+                    pipe.reader("cb"),
+                    As,
+                    Bs,
+                    C,
+                    MI,
+                    M,
+                    N,
+                    K,
+                    SAK,
+                    BSN,
+                    BSK,
+                    BSE,
+                    BM,
+                    BN,
+                    TK,
+                ),
+            ),
             (_fp8_gemm_prod_desc_twon, (pipe.writer(), A, B, MI, N, K, BM, BN, TK)),
         ],
         worker_num_warps=[8, 4],
@@ -4041,30 +4150,62 @@ def _fp8_gemm_twon_desc_persist_kernel(
     b1 = tle.gpu.alloc(
         (STAGES, BN, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
     )
-    pipe = tle.pipe(
-        capacity=STAGES, scope="cta", name="fp8moetp", a=a, b0=b0, b1=b1
-    )
+    pipe = tle.pipe(capacity=STAGES, scope="cta", name="fp8moetp", a=a, b0=b0, b1=b1)
     tle.gpu.warp_specialize(
         [
             (
                 _fp8_gemm_cons_twon_persist,
-                (pipe.reader(), As, Bs, C, MI, M, N, K, SAK, BSN, BSK, BSE,
-                 NUM_TILES, NUM_SMS, BM, BN, TK),
+                (
+                    pipe.reader(),
+                    As,
+                    Bs,
+                    C,
+                    MI,
+                    M,
+                    N,
+                    K,
+                    SAK,
+                    BSN,
+                    BSK,
+                    BSE,
+                    NUM_TILES,
+                    NUM_SMS,
+                    BM,
+                    BN,
+                    TK,
+                ),
             ),
-            (_fp8_gemm_prod_desc_twon_persist, (pipe.writer(), A, B, MI, N, K,
-                                                NUM_TILES, pid, NUM_SMS, BM, BN, TK)),
+            (
+                _fp8_gemm_prod_desc_twon_persist,
+                (pipe.writer(), A, B, MI, N, K, NUM_TILES, pid, NUM_SMS, BM, BN, TK),
+            ),
         ],
         worker_num_warps=[4],
         worker_num_regs=[24],
     )
 
 
-
 @triton.jit
 def _fp8_gemm_cons_twon_persist_a(
-    reader, As, Bs, C, MI, M, N, K, SAK, BSN, BSK, BSE, NUM_TILES, PID,
-    NUM_SMS: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
-    TK: tl.constexpr, MASKED: tl.constexpr,
+    reader,
+    As,
+    Bs,
+    C,
+    MI,
+    M,
+    N,
+    K,
+    SAK,
+    BSN,
+    BSK,
+    BSE,
+    NUM_TILES,
+    PID,
+    NUM_SMS: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    TK: tl.constexpr,
+    MASKED: tl.constexpr,
 ):
     # PID is captured once in the kernel body: the persistent named-reader
     # rendezvous requires every consumer's epoch-loop bound to be the same
@@ -4089,17 +4230,36 @@ def _fp8_gemm_cons_twon_persist_a(
             g_it += 1
         rn = (pn * 2) * BN + tl.arange(0, BN)
         if MASKED:
-            tl.store(C + rm[:, None] * N + rn[None, :], acc.to(tl.bfloat16),
-                     mask=(rm[:, None] < M) & (rn[None, :] < N))
+            tl.store(
+                C + rm[:, None] * N + rn[None, :],
+                acc.to(tl.bfloat16),
+                mask=(rm[:, None] < M) & (rn[None, :] < N),
+            )
         else:
             tl.store(C + rm[:, None] * N + rn[None, :], acc.to(tl.bfloat16))
 
 
 @triton.jit
 def _fp8_gemm_cons_twon_persist_b(
-    reader, As, Bs, C, MI, M, N, K, SAK, BSN, BSK, BSE, NUM_TILES, PID,
-    NUM_SMS: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
-    TK: tl.constexpr, MASKED: tl.constexpr,
+    reader,
+    As,
+    Bs,
+    C,
+    MI,
+    M,
+    N,
+    K,
+    SAK,
+    BSN,
+    BSK,
+    BSE,
+    NUM_TILES,
+    PID,
+    NUM_SMS: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    TK: tl.constexpr,
+    MASKED: tl.constexpr,
 ):
     # PID is captured once in the kernel body: the persistent named-reader
     # rendezvous requires every consumer's epoch-loop bound to be the same
@@ -4124,17 +4284,37 @@ def _fp8_gemm_cons_twon_persist_b(
             g_it += 1
         rn = (pn * 2 + 1) * BN + tl.arange(0, BN)
         if MASKED:
-            tl.store(C + rm[:, None] * N + rn[None, :], acc.to(tl.bfloat16),
-                     mask=(rm[:, None] < M) & (rn[None, :] < N))
+            tl.store(
+                C + rm[:, None] * N + rn[None, :],
+                acc.to(tl.bfloat16),
+                mask=(rm[:, None] < M) & (rn[None, :] < N),
+            )
         else:
             tl.store(C + rm[:, None] * N + rn[None, :], acc.to(tl.bfloat16))
 
 
 @triton.jit
 def _fp8_gemm_twon_desc_persist_kernel_spmc(
-    A, B, MI, As, Bs, C, M, N, K, SAK, BSN, BSK, BSE, NUM_TILES,
-    NUM_SMS: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
-    TK: tl.constexpr, STAGES: tl.constexpr, MASKED: tl.constexpr,
+    A,
+    B,
+    MI,
+    As,
+    Bs,
+    C,
+    M,
+    N,
+    K,
+    SAK,
+    BSN,
+    BSK,
+    BSE,
+    NUM_TILES,
+    NUM_SMS: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    TK: tl.constexpr,
+    STAGES: tl.constexpr,
+    MASKED: tl.constexpr,
 ):
     pid = tl.program_id(0)
     a = tle.gpu.alloc(
@@ -4147,19 +4327,68 @@ def _fp8_gemm_twon_desc_persist_kernel_spmc(
         (STAGES, BN, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
     )
     pipe = tle.pipe(
-        capacity=STAGES, scope="cta", name="fp8moesp", readers=("ca", "cb"),
-        a=a, b0=b0, b1=b1,
+        capacity=STAGES,
+        scope="cta",
+        name="fp8moesp",
+        readers=("ca", "cb"),
+        a=a,
+        b0=b0,
+        b1=b1,
     )
     tle.gpu.warp_specialize(
         [
-            (_fp8_gemm_cons_twon_persist_a,
-             (pipe.reader("ca"), As, Bs, C, MI, M, N, K, SAK, BSN, BSK, BSE,
-              NUM_TILES, pid, NUM_SMS, BM, BN, TK, MASKED)),
-            (_fp8_gemm_cons_twon_persist_b,
-             (pipe.reader("cb"), As, Bs, C, MI, M, N, K, SAK, BSN, BSK, BSE,
-              NUM_TILES, pid, NUM_SMS, BM, BN, TK, MASKED)),
-            (_fp8_gemm_prod_desc_twon_persist,
-             (pipe.writer(), A, B, MI, N, K, NUM_TILES, pid, NUM_SMS, BM, BN, TK)),
+            (
+                _fp8_gemm_cons_twon_persist_a,
+                (
+                    pipe.reader("ca"),
+                    As,
+                    Bs,
+                    C,
+                    MI,
+                    M,
+                    N,
+                    K,
+                    SAK,
+                    BSN,
+                    BSK,
+                    BSE,
+                    NUM_TILES,
+                    pid,
+                    NUM_SMS,
+                    BM,
+                    BN,
+                    TK,
+                    MASKED,
+                ),
+            ),
+            (
+                _fp8_gemm_cons_twon_persist_b,
+                (
+                    pipe.reader("cb"),
+                    As,
+                    Bs,
+                    C,
+                    MI,
+                    M,
+                    N,
+                    K,
+                    SAK,
+                    BSN,
+                    BSK,
+                    BSE,
+                    NUM_TILES,
+                    pid,
+                    NUM_SMS,
+                    BM,
+                    BN,
+                    TK,
+                    MASKED,
+                ),
+            ),
+            (
+                _fp8_gemm_prod_desc_twon_persist,
+                (pipe.writer(), A, B, MI, N, K, NUM_TILES, pid, NUM_SMS, BM, BN, TK),
+            ),
         ],
         worker_num_warps=[8, 4],
         worker_num_regs=[24, 24],
@@ -4268,7 +4497,10 @@ def _fp8_gemm_observed_kernel(
                 _fp8_gemm_cons,
                 (pipe.reader(), As, Bs, C, MI, M, N, K, SAK, BSN, BSK, BSE, BM, BN, TK),
             ),
-            (_fp8_gemm_prod_observed, (pipe.writer(), pipe.reader(), A, B, MI, N, K, BM, BN, TK)),
+            (
+                _fp8_gemm_prod_observed,
+                (pipe.writer(), pipe.reader(), A, B, MI, N, K, BM, BN, TK),
+            ),
         ],
         worker_num_warps=[4],
         worker_num_regs=[24],
@@ -4306,8 +4538,23 @@ def _fp8_gemm_prod_desc_twon_watch(
 
 @triton.jit
 def _fp8_gemm_twon_desc_kernel_spmc_watch(
-    A, B, MI, As, Bs, C, M, N, K, SAK, BSN, BSK, BSE,
-    BM: tl.constexpr, BN: tl.constexpr, TK: tl.constexpr, STAGES: tl.constexpr,
+    A,
+    B,
+    MI,
+    As,
+    Bs,
+    C,
+    M,
+    N,
+    K,
+    SAK,
+    BSN,
+    BSK,
+    BSE,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    TK: tl.constexpr,
+    STAGES: tl.constexpr,
 ):
     a = tle.gpu.alloc(
         (STAGES, BM, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
@@ -4319,24 +4566,82 @@ def _fp8_gemm_twon_desc_kernel_spmc_watch(
         (STAGES, BN, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
     )
     pipe = tle.pipe(
-        capacity=STAGES, scope="cta", name="fp8moes", readers=("ca", "cb", "watch"),
-        a=a, b0=b0, b1=b1,
+        capacity=STAGES,
+        scope="cta",
+        name="fp8moes",
+        readers=("ca", "cb", "watch"),
+        a=a,
+        b0=b0,
+        b1=b1,
     )
     tle.gpu.warp_specialize(
         [
-            (_fp8_gemm_cons_twon_a, (pipe.reader("ca"), As, Bs, C, MI, M, N, K,
-                                     SAK, BSN, BSK, BSE, BM, BN, TK)),
-            (_fp8_gemm_cons_twon_b, (pipe.reader("cb"), As, Bs, C, MI, M, N, K,
-                                     SAK, BSN, BSK, BSE, BM, BN, TK)),
-            (_fp8_gemm_prod_desc_twon_watch, (pipe.writer(), pipe.reader("watch"), A, B, MI, N, K, BM, BN, TK)),
+            (
+                _fp8_gemm_cons_twon_a,
+                (
+                    pipe.reader("ca"),
+                    As,
+                    Bs,
+                    C,
+                    MI,
+                    M,
+                    N,
+                    K,
+                    SAK,
+                    BSN,
+                    BSK,
+                    BSE,
+                    BM,
+                    BN,
+                    TK,
+                ),
+            ),
+            (
+                _fp8_gemm_cons_twon_b,
+                (
+                    pipe.reader("cb"),
+                    As,
+                    Bs,
+                    C,
+                    MI,
+                    M,
+                    N,
+                    K,
+                    SAK,
+                    BSN,
+                    BSK,
+                    BSE,
+                    BM,
+                    BN,
+                    TK,
+                ),
+            ),
+            (
+                _fp8_gemm_prod_desc_twon_watch,
+                (pipe.writer(), pipe.reader("watch"), A, B, MI, N, K, BM, BN, TK),
+            ),
         ],
         worker_num_warps=[8, 4],
         worker_num_regs=[24, 24],
     )
 
 
-def _fp8_gemm(a_buf, w, out, m_indices, a_scale, b_scale, total, N, K, BSE, BSN, STAGES, BM=None,
-              llc_opt0=False):
+def _fp8_gemm(
+    a_buf,
+    w,
+    out,
+    m_indices,
+    a_scale,
+    b_scale,
+    total,
+    N,
+    K,
+    BSE,
+    BSN,
+    STAGES,
+    BM=None,
+    llc_opt0=False,
+):
     """Launch one grouped blockwise-FP8 GEMM over the padded rows."""
     if BM is None:
         BM = _FP8_BM
@@ -4382,9 +4687,26 @@ def _fp8_gemm(a_buf, w, out, m_indices, a_scale, b_scale, total, N, K, BSE, BSN,
             raise ValueError("GEMS_FP8_DESC_PIPE must be observe, ptr or off")
         if policy == "ptr":
             _fp8_gemm_ptr_kernel[(num_tiles,)](
-                a_buf, b2, m_indices, a_scale, b_scale, out, total, rows,
-                N, K, sak, BSN, 1, BSE, BM=BM, BN=bn, TK=_FP8_TK,
-                STAGES=STAGES, num_warps=4, **llc_kw,
+                a_buf,
+                b2,
+                m_indices,
+                a_scale,
+                b_scale,
+                out,
+                total,
+                rows,
+                N,
+                K,
+                sak,
+                BSN,
+                1,
+                BSE,
+                BM=BM,
+                BN=bn,
+                TK=_FP8_TK,
+                STAGES=STAGES,
+                num_warps=4,
+                **llc_kw,
             )
             return
     if rows <= (1 << 20):
@@ -4427,7 +4749,8 @@ def _fp8_gemm(a_buf, w, out, m_indices, a_scale, b_scale, total, N, K, BSE, BSN,
                 )
                 return
             launch = (
-                _fp8_gemm_twon_desc_kernel_spmc_watch if observe
+                _fp8_gemm_twon_desc_kernel_spmc_watch
+                if observe
                 else _fp8_gemm_twon_desc_kernel_spmc
             )
             launch[(num_tiles // 2,)](
@@ -4448,9 +4771,7 @@ def _fp8_gemm(a_buf, w, out, m_indices, a_scale, b_scale, total, N, K, BSE, BSN,
                 BN=bn,
                 TK=_FP8_TK,
                 STAGES=STAGES,
-                num_warps=(
-                    _FP8_TWON_NW if num_tiles < _FP8_PERSIST_MIN else 8
-                ),
+                num_warps=(_FP8_TWON_NW if num_tiles < _FP8_PERSIST_MIN else 8),
                 **llc_kw,
             )
             return
@@ -4552,7 +4873,9 @@ def _dense_fp8_get_buffers(M, E, H, n_inter, topk, device, max_tokens):
     a_scale = torch.zeros(max_tokens, H // 128, dtype=torch.float32, device=device)
     gate_up = torch.empty(max_tokens, 2 * n_inter, dtype=torch.bfloat16, device=device)
     act = torch.zeros(max_tokens, n_inter, dtype=torch.float8_e4m3fn, device=device)
-    act_scale = torch.zeros(max_tokens, n_inter // 128, dtype=torch.float32, device=device)
+    act_scale = torch.zeros(
+        max_tokens, n_inter // 128, dtype=torch.float32, device=device
+    )
     mm2 = torch.empty(max_tokens, H, dtype=torch.bfloat16, device=device)
     entry = (
         meta,
@@ -4653,7 +4976,9 @@ def _dense_fused_moe_fp8(
         NBINS=triton.next_power_of_2(E),
         BLOCK=2048,
     )
-    _padded_offsets_kernel[(1,)](counts, offsets, E=E, BM=BM, BLOCK=triton.next_power_of_2(E))
+    _padded_offsets_kernel[(1,)](
+        counts, offsets, E=E, BM=BM, BLOCK=triton.next_power_of_2(E)
+    )
     total = int(offsets[E].item())
     if not _FP8_MINDICES_FUSED:
         _fill_m_indices_kernel[(E,)](offsets, counts, m_indices, E=E, BM=BM, BLOCK=256)
