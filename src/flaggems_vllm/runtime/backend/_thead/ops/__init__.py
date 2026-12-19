@@ -45,6 +45,7 @@ from flaggems_vllm.runtime.backend._thead.ops.fused_deepseek_v4_kv_rope_insert i
 from flaggems_vllm.runtime.backend._thead.ops.fused_indexer_weight_scale import (
     fused_indexer_weight_scale,
 )
+from flaggems_vllm.runtime.backend._thead.ops.fused_kda_gate import fused_kda_gate
 from flaggems_vllm.runtime.backend._thead.ops.fused_kimi_k3_mla_decode_q_concat_kv_cache_insert import (
     fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
 )
@@ -132,6 +133,7 @@ __all__ = [
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
+    "fused_kda_gate",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
     "fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
