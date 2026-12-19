@@ -1866,15 +1866,24 @@ def _fused_experts_fast(
             )
             continue
         BLOCK_OUT = 2048 if scatter and K2 == 2048 else 1024
-        grid = (tokens_in_chunk * triton.cdiv(K2, BLOCK_OUT),)
-        _moe_unsort_sum_kernel[grid](
-            cache3,
-            inv_perm,
-            out_chunk,
-            K2,
-            top_k=top_k_num,
-            BLOCK_N=BLOCK_OUT,
-        )
+        blocks_per_token = triton.cdiv(K2, BLOCK_OUT)
+        # Legacy wide-row fallback can exceed the CANN grid limit. Split
+        # only the output rows: inverse entries still index the full cache.
+        rows_per_launch = tokens_in_chunk
+        if dtype == torch.bfloat16 and tokens_in_chunk * blocks_per_token > 65535:
+            if blocks_per_token > 65535:
+                raise NotImplementedError("MoE output row exceeds the NPU grid limit")
+            rows_per_launch = 65535 // blocks_per_token
+        for start in range(0, tokens_in_chunk, rows_per_launch):
+            rows = min(rows_per_launch, tokens_in_chunk - start)
+            _moe_unsort_sum_kernel[(rows * blocks_per_token,)](
+                cache3,
+                inv_perm[start * top_k_num :] if start else inv_perm,
+                out_chunk[start:] if start else out_chunk,
+                K2,
+                top_k=top_k_num,
+                BLOCK_N=BLOCK_OUT,
+            )
     return out_hidden_states
 
 
