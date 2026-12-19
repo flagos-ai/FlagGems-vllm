@@ -169,8 +169,8 @@ def _rotate_pairs(
         # Main attention rounds before RoPE. Indexer Q rounds at the store.
         lo = lo.to(tl.bfloat16).to(tl.float32)
         hi = hi.to(tl.bfloat16).to(tl.float32)
-    out_lo = lo * cos[None, :] - hi * sin[None, :]
-    out_hi = hi * cos[None, :] + lo * sin[None, :]
+    out_lo = lo * cos - hi * sin
+    out_hi = hi * cos + lo * sin
     y = insert_slice(y, out_lo, (0, 0), (HEADS, PAIR), (1, 1))
     return insert_slice(y, out_hi, (0, PAIR), (HEADS, PAIR), (1, 1))
 
@@ -190,28 +190,42 @@ def _indexer_q_kernel(
     NUM_HEADS: tl.constexpr,
     D: tl.constexpr,
     PAIR: tl.constexpr,
+    TOKENS_PER_PROG: tl.constexpr,
 ):
-    """One program per vector core; each iteration handles a whole token row."""
+    """Tile complete contiguous token rows and normalize each head separately."""
 
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
-    row = tl.arange(0, NUM_HEADS * D)
+    heads: tl.constexpr = TOKENS_PER_PROG * NUM_HEADS
+    row = tl.arange(0, heads * D)
     weight = tl.load(weight_ptr + tl.arange(0, D)).to(tl.float32) + 1.0
 
-    for token in tl.range(pid, num_tokens, nprog):
+    for token in tl.range(pid * TOKENS_PER_PROG, num_tokens, nprog * TOKENS_PER_PROG):
         x = tl.load(q_ptr + token * stride_q_token + row * stride_q_dim).to(tl.float32)
-        x = x.reshape(NUM_HEADS, D)
+        x = x.reshape(heads, D)
         ss = tl.sum(x * x, axis=1)
         rstd = tl.rsqrt(ss / D + eps)
         y = x * rstd[:, None] * weight[None, :]
 
-        rope = rope_ptr + token * stride_rope_token + tl.arange(0, PAIR)
-        cos = tl.load(rope)
-        sin = tl.load(rope + PAIR)
-        y = _rotate_pairs(y, cos, sin, NUM_HEADS, PAIR, False)
+        rope = rope_ptr + token * stride_rope_token
+        if TOKENS_PER_PROG == 1:
+            cos = tl.load(rope + tl.arange(0, PAIR))
+            sin = tl.load(rope + PAIR + tl.arange(0, PAIR))
+        else:
+            coeff = tl.load(rope + tl.arange(0, TOKENS_PER_PROG * 2 * PAIR))
+            coeff = coeff.reshape(TOKENS_PER_PROG, 2 * PAIR)
+            cos_rows = extract_slice(coeff, (0, 0), (TOKENS_PER_PROG, PAIR), (1, 1))
+            sin_rows = extract_slice(coeff, (0, PAIR), (TOKENS_PER_PROG, PAIR), (1, 1))
+            cos = tl.broadcast_to(
+                cos_rows[:, None, :], (TOKENS_PER_PROG, NUM_HEADS, PAIR)
+            ).reshape(heads, PAIR)
+            sin = tl.broadcast_to(
+                sin_rows[:, None, :], (TOKENS_PER_PROG, NUM_HEADS, PAIR)
+            ).reshape(heads, PAIR)
+        y = _rotate_pairs(y, cos, sin, heads, PAIR, False)
         tl.store(
             out_ptr + token * stride_out_token + row,
-            y.reshape(NUM_HEADS * D).to(tl.bfloat16),
+            y.reshape(heads * D).to(tl.bfloat16),
         )
 
 
@@ -727,7 +741,16 @@ def qsa_prepare(
         TOKENS_PER_PROG=rope_block,
         num_warps=1,
     )
-    _indexer_q_kernel[(min(num_tokens, cores),)](
+    # Flatten only whole adjacent rows: projection slices may have padding.
+    indexer_block = (
+        4
+        if num_tokens >= 1024
+        and num_tokens % 4 == 0
+        and q.is_contiguous()
+        and q_out.is_contiguous()
+        else 1
+    )
+    _indexer_q_kernel[(min(num_tokens // indexer_block, cores),)](
         q,
         rope_table,
         q_norm_weight,
@@ -741,6 +764,7 @@ def qsa_prepare(
         NUM_HEADS=num_heads,
         D=head_dim,
         PAIR=pair,
+        TOKENS_PER_PROG=indexer_block,
         num_warps=1,
     )
 
