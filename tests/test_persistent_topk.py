@@ -474,3 +474,59 @@ def test_persistent_topk_ascend_exact(rows, cols, k):
             f"rows={rows} cols={cols} k={k}: row {r} selection differs from "
             f"torch.topk"
         )
+
+
+@pytest.mark.persistent_topk
+@pytest.mark.skipif(
+    vendor_name != "ascend",
+    reason="Ascend radix batching regression (imports the Ascend implementation)",
+)
+@pytest.mark.parametrize("next_n", [1, 3, 4])
+@torch.inference_mode()
+def test_persistent_topk_mtp_batches_keep_row_phase(monkeypatch, next_n):
+    """Radix batching must keep the MTP phase of the *global* row.
+
+    ``next_n > 1`` derives a row's effective length as
+    ``raw - next_n + (row % next_n) + 1``.  The radix route walks the rows
+    ``Bmax`` at a time, so a batch that uses its local row id as ``row`` shifts
+    the window by 1..next_n-1 for every batch after the first.  The workspace
+    here holds three rows and each row carries its peak just inside its own
+    window plus a larger decoy just outside it, so a shifted window either
+    drops the peak or picks the decoy.
+    """
+    import importlib
+
+    ptk = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.persistent_topk"
+    )
+    monkeypatch.setenv("FLAGGEMS_ASCEND_PTK_PATH", "radix")
+
+    groups = 8 if next_n == 1 else 2
+    rows = groups * next_n
+    raw = 40000
+    width = raw + next_n
+    logits = torch.full((rows, width), -10.0, dtype=torch.float32, device=device)
+    for r in range(rows):
+        eff = raw - next_n + (r % next_n) + 1
+        logits[r, eff - 1] = 100.0
+        logits[r, eff] = 200.0
+    lengths = torch.full((groups, next_n), raw, dtype=torch.int32, device=device)
+    if next_n == 1:
+        lengths = lengths.view(-1)
+    indices = torch.empty((rows, K), dtype=torch.int32, device=device)
+    per_row = ptk._HIST_SLOTS + 6 + 4 * ptk._G + 2  # int32 slots per batch row
+    # Rows per radix batch.  It must not be a multiple of next_n, otherwise
+    # every batch starts on a phase-0 row and the bug stays hidden (that is
+    # why next_n=3 uses four rows per batch).
+    batch_rows = 4 if next_n == 3 else 3
+    ws = torch.empty(batch_rows * per_row * 4, dtype=torch.uint8, device=device)
+
+    persistent_topk(logits, lengths, indices, ws, k=K, max_seq_len=raw)
+
+    for r in range(rows):
+        eff = raw - next_n + (r % next_n) + 1
+        want = torch.topk(logits[r, :eff], K).values.sort().values
+        got_idx = indices[r][indices[r] >= 0].long()
+        assert got_idx.numel() == K, f"row {r}: {got_idx.numel()} != {K}"
+        got = logits[r][got_idx].sort().values
+        assert torch.equal(got, want), f"row {r}: window shifted (eff={eff})"
