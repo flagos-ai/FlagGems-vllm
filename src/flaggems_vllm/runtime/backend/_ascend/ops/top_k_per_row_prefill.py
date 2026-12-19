@@ -142,6 +142,7 @@ FUSED_CHUNK = 4096
 FUSED_CHUNK_CAP = 128
 FUSED_CHUNK_NUM_WARPS = 16
 FUSED_CHUNK_NUM_STAGES = 2
+FUSED_CHUNK_MAX_PROGRAMS = 65535
 FUSED_SORT_NUM_WARPS = 16
 FUSED_SORT_NUM_STAGES = 3
 SORT_FINAL_NUM_WARPS = 32
@@ -697,13 +698,14 @@ def _ascend_topk_fused_chunk_kernel(
     chunk_idx_ptr,
     chunk_count_ptr,
     totals_ptr,
+    pid_offset,
     TOPK: tl.constexpr,
     PB: tl.constexpr,
     CHUNK_CAP: tl.constexpr,
     SUB: tl.constexpr,
     C: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0) + pid_offset
     row_id = pid // C
     cid = pid % C
     row_start = tl.load(row_starts + row_id)
@@ -2727,23 +2729,27 @@ def _run_threshold_pipeline(
             (num_rows * chunks, chunk_cap), device=device, dtype=torch.int32
         )
         chunk_counts = torch.empty((num_rows, chunks), device=device, dtype=torch.int32)
-        _ascend_topk_fused_chunk_kernel[(num_rows * chunks,)](
-            logits,
-            row_starts,
-            row_ends,
-            stride0,
-            chunk_vals,
-            chunk_idx,
-            chunk_counts,
-            totals,
-            TOPK=top_k,
-            PB=fused_chunk,
-            CHUNK_CAP=chunk_cap,
-            SUB=SUB,
-            C=chunks,
-            num_warps=FUSED_CHUNK_NUM_WARPS,
-            num_stages=FUSED_CHUNK_NUM_STAGES,
-        )
+        total_chunks = num_rows * chunks
+        for pid_offset in range(0, total_chunks, FUSED_CHUNK_MAX_PROGRAMS):
+            programs = min(FUSED_CHUNK_MAX_PROGRAMS, total_chunks - pid_offset)
+            _ascend_topk_fused_chunk_kernel[(programs,)](
+                logits,
+                row_starts,
+                row_ends,
+                stride0,
+                chunk_vals,
+                chunk_idx,
+                chunk_counts,
+                totals,
+                pid_offset,
+                TOPK=top_k,
+                PB=fused_chunk,
+                CHUNK_CAP=chunk_cap,
+                SUB=SUB,
+                C=chunks,
+                num_warps=FUSED_CHUNK_NUM_WARPS,
+                num_stages=FUSED_CHUNK_NUM_STAGES,
+            )
         _ascend_topk_fused_chunk_sort_kernel[grid_rows](
             chunk_vals,
             chunk_idx,
