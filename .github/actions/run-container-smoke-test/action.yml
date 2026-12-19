@@ -1,0 +1,201 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: "Run container smoke test"
+description: "Prepare vendor image environment, check GPU availability, and run selected CI targets"
+
+inputs:
+  platform:
+    description: "Container platform identifier (e.g. hygon, ascend, nvidia)"
+    required: true
+  backend:
+    description: "Capability/setup backend profile (e.g. hygon, nvidia-cuda133)"
+    required: true
+  compiler:
+    description: "Compiler selection for setup.sh (flagtree, triton, or keep)"
+    required: true
+  install_with_setup_sh:
+    description: "Whether to install via tools/setup.sh --no-venv"
+    required: false
+    default: "false"
+  gpu_check_script:
+    description: "Path to GPU availability check script"
+    required: true
+  test_env:
+    description: "JSON object of extra environment variables for pytest"
+    required: false
+    default: "{}"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Copy root profile to GitHub Actions home
+      shell: bash --noprofile --norc -e -o pipefail {0}
+      run: |
+        for f in /root/.bash_profile /root/.profile /root/.bashrc; do
+          [ -f "$f" ] && cp -f "$f" "$HOME/" || true
+        done
+        # Preserve .profile/.bashrc sourcing if no /root/.bash_profile existed
+        # before appending extracted init lines below.
+        if [ ! -f "$HOME/.bash_profile" ]; then
+          if [ -f "$HOME/.profile" ]; then
+            printf '[ -f "$HOME/.profile" ] && . "$HOME/.profile"\n' > "$HOME/.bash_profile"
+          elif [ -f "$HOME/.bashrc" ]; then
+            printf '[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"\n' > "$HOME/.bash_profile"
+          fi
+        fi
+        # .bashrc may have interactive guards ([ -z "$PS1" ] or case $-) that
+        # skip conda/venv/vendor env setup in non-interactive CI shells.
+        if [ -f /root/.bashrc ]; then
+          grep -E '(conda\.sh|conda activate|set_env\.sh|\.local/bin/env)' /root/.bashrc \
+            | sed 's#\$HOME\/\.local#/root\/\.local#g' >> "$HOME/.bash_profile" || true
+        fi
+        if [ -d /flagos/bin ]; then
+          echo 'case ":$PATH:" in *":/flagos/bin:"*) ;; *) export PATH="/flagos/bin:$PATH";; esac' >> "$HOME/.bash_profile"
+        fi
+        if [ "${{ inputs.platform }}" = "ascend" ]; then
+          ASCEND_WORK_PATH="${ASCEND_WORK_PATH:-/tmp/ascend_work/${GITHUB_RUN_ID:-manual}}"
+          mkdir -p "$ASCEND_WORK_PATH"
+          echo "ASCEND_WORK_PATH=$ASCEND_WORK_PATH" >> "$GITHUB_ENV"
+          {
+            echo 'export ASCEND_WORK_PATH="${ASCEND_WORK_PATH:-/tmp/ascend_work/${GITHUB_RUN_ID:-manual}}"'
+            echo 'mkdir -p "$ASCEND_WORK_PATH"'
+            for env_script in /usr/local/Ascend/ascend-toolkit/set_env.sh /usr/local/Ascend/nnal/atb/set_env.sh; do
+              [ -f "$env_script" ] && echo "source \"$env_script\" || true"
+            done
+            [ -f "$HOME/.bash_profile" ] && cat "$HOME/.bash_profile"
+          } > "$HOME/.bash_profile.tmp"
+          mv "$HOME/.bash_profile.tmp" "$HOME/.bash_profile"
+        fi
+
+    - name: Fix git safe directory
+      shell: bash --login -e -o pipefail {0}
+      run: |
+        if command -v git >/dev/null 2>&1; then
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+        fi
+
+    - name: install FlagGems-vllm into the vendor image
+      shell: bash --login -e -o pipefail {0}
+      env:
+        INSTALL_WITH_SETUP_SH: ${{ inputs.install_with_setup_sh }}
+        COMPILER: ${{ inputs.compiler }}
+        BACKEND: ${{ inputs.backend }}
+        SKIP_BACKEND_TEST_DEPS: "1"
+      run: |
+        python3 --version
+        command -v python3
+        if [[ -n "${https_proxy:-}${HTTPS_PROXY:-}${http_proxy:-}${HTTP_PROXY:-}" ]]; then
+          if ! python3 -c 'import urllib.request; urllib.request.urlopen("https://pypi.tuna.tsinghua.edu.cn/simple", timeout=3).close()' >/dev/null 2>&1 \
+              && env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
+                 python3 -c 'import urllib.request; urllib.request.urlopen("https://pypi.tuna.tsinghua.edu.cn/simple", timeout=3).close()' >/dev/null 2>&1; then
+            echo "[WARN] Configured HTTP(S) proxy is unreachable; unsetting proxy env for package install"
+            unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+          fi
+        fi
+        best_index="$(python3 - <<'PY'
+        import urllib.request
+
+        for url in (
+            "https://pypi.tuna.tsinghua.edu.cn/simple",
+            "https://mirrors.aliyun.com/pypi/simple/",
+            "https://pypi.org/simple",
+        ):
+            try:
+                urllib.request.urlopen(url, timeout=3).close()
+                print(url)
+                break
+            except Exception:
+                pass
+        PY
+        )"
+        if [[ -n "${best_index}" ]]; then
+          export PIP_INDEX_URL="${best_index}"
+        fi
+        if [[ "${INSTALL_WITH_SETUP_SH}" == "true" ]]; then
+          # --no-venv keeps the image's torch and vLLM, uninstalls any old
+          # compiler/flag-gems first, installs only flag-gems, FlagTree (or
+          # Triton for triton-test), this repo, and missing lightweight helpers.
+          bash tools/setup.sh --no-venv --skip-smoke "${BACKEND}"
+        else
+          # The image already ships a vendor-patched torch/triton/vLLM stack
+          # (and normally flag-gems). Install the pinned wheel, this repo,
+          # and only missing pure-Python runtime/test deps without touching
+          # torch or vLLM, so
+          # we do not spend minutes upgrading preinstalled wheels like scipy.
+          pip_flags=(--disable-pip-version-check --no-build-isolation)
+          if [[ -n "${best_index}" ]]; then
+            pip_flags+=(--extra-index-url "${best_index}")
+          fi
+          system_pip_flags=()
+          if [ "$(python3 -c 'import os, sys, sysconfig; print(int(sys.prefix == getattr(sys, "base_prefix", sys.prefix) and os.path.exists(os.path.join(sysconfig.get_path("stdlib"), "EXTERNALLY-MANAGED"))))')" = "1" ]; then
+            system_pip_flags=(--break-system-packages)
+          fi
+          pip_flags+=("${system_pip_flags[@]}")
+          if ! python3 -c 'import setuptools.build_meta as m; assert hasattr(m, "build_editable")' >/dev/null 2>&1; then
+            python3 -m pip install "${pip_flags[@]}" "setuptools>=64,<82" wheel packaging
+          fi
+          bash tools/install_flag_gems.sh pip python3 "${system_pip_flags[@]}"
+          python3 -m pip install "${pip_flags[@]}" --no-deps -e .
+          missing_deps=()
+          while IFS= read -r pkg; do
+            [ -n "$pkg" ] && missing_deps+=("$pkg")
+          done < <(python3 - <<'PY'
+        import importlib.util
+
+        checks = [
+            ("packaging", "packaging"),
+            ("pybind11", "pybind11"),
+            ("yaml", "PyYAML>=6.0"),
+            ("sqlalchemy", "sqlalchemy>=1.4.31,<2.1"),
+            ("pytest", "pytest>=7.1.0"),
+            ("scipy", "scipy>=1.14,<1.18.0"),
+            ("einops", "einops>=0.6"),
+            ("distro", "distro>=1.9.0"),
+        ]
+        for mod, spec in checks:
+            if importlib.util.find_spec(mod) is None:
+                print(spec)
+        PY
+          )
+          if [ "${#missing_deps[@]}" -gt 0 ]; then
+            python3 -m pip install "${pip_flags[@]}" "${missing_deps[@]}"
+          fi
+        fi
+
+    - name: check gpu availability
+      shell: bash --login -e -o pipefail {0}
+      env:
+        GPU_CHECK_SCRIPT: ${{ inputs.gpu_check_script }}
+      run: bash "${GPU_CHECK_SCRIPT}"
+
+    - name: run selected tests
+      shell: bash --login -e -o pipefail {0}
+      env:
+        TEST_ENV_JSON: ${{ inputs.test_env }}
+        BACKEND: ${{ inputs.backend }}
+      run: |
+        if [[ -n "${TEST_ENV_JSON:-}" && "${TEST_ENV_JSON}" != "{}" ]]; then
+          eval "$(python3 - <<'PY'
+        import json, os, re, shlex
+        for key, value in json.loads(os.environ["TEST_ENV_JSON"]).items():
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+                raise ValueError(f"invalid test_env key: {key!r}")
+            print(f"export {key}={shlex.quote(str(value))}")
+        PY
+        )"
+        fi
+        python3 tools/run_ci_targets.py \
+          --backend "${BACKEND}" \
+          --capabilities .github/backend-capabilities.json

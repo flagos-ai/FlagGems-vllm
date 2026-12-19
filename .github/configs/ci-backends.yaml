@@ -46,9 +46,9 @@
 #
 # The H20 host is intentionally absent: the `python-op` job runs on it
 # through `backend-test.yaml` (`tools/setup.sh`) and must not be forced into a
-# container. The `nvidia` platform below is a different machine (A100) that
-# runs the stock NGC vLLM image, to test against the torch/Triton/vLLM builds
-# shipped there.
+# container. The A100 upstream-Triton check (`nvcr.io/nvidia/vllm`,
+# `COMPILER=triton`) runs in the separate `triton-test` job in `unittest.yaml`
+# (matching FlagGems) rather than under `vendor-container-tests`.
 #
 # `install_with_setup_sh: true` runs `tools/setup.sh --no-venv <backend>` in the
 # image instead of only `pip install --no-deps -e .`. Use it for images that do
@@ -236,23 +236,3 @@ platforms:
     test_env:
       FLAGTREE_BACKEND: mthreads
     gpu_check_script: tools/gpu_check_mthreads.sh
-
-  nvidia:
-    description: "NVIDIA A100 on the NGC vLLM image"
-    # PR label that schedules this platform by hand.
-    label: vendor/NVIDIA
-    backend: nvidia-cuda133
-    runner_labels: nvidia-a100-1
-    container_image: nvcr.io/nvidia/vllm:26.10-py3
-    # Device access comes from the K8s pod; `--gpus` only matters if the runner
-    # is switched to plain Docker.
-    container_options: >-
-      --gpus all
-      --shm-size=256g
-      --ulimit memlock=-1
-      --ulimit stack=67108864
-    container_volumes: []
-    # The NGC image ships torch, Triton and vLLM but not flag-gems.
-    install_with_setup_sh: true
-    run_by_default: true
-    gpu_check_script: tools/gpu_check_nvidia.sh

@@ -1196,6 +1196,33 @@ class CiWorkflowPolicyTest(unittest.TestCase):
         )
         self.assertNotIn("github.event.pull_request.labels.*.name, '", workflow)
 
+    def test_a100_upstream_triton_lane_is_named_triton_test(self):
+        import yaml
+
+        repo_root = Path(__file__).resolve().parents[1]
+        workflow = yaml.safe_load(
+            (repo_root / ".github/workflows/unittest.yaml").read_text(encoding="utf-8")
+        )
+        jobs = workflow["jobs"]
+        self.assertIn("triton-test", jobs)
+        triton_job = jobs["triton-test"]
+        self.assertEqual(triton_job["name"], "triton-test")
+        self.assertEqual(triton_job["runs-on"], "nvidia-a100-1")
+        self.assertTrue(triton_job["continue-on-error"])
+        self.assertEqual(
+            triton_job["container"]["image"], "nvcr.io/nvidia/vllm:26.10-py3"
+        )
+        action_step = triton_job["steps"][-1]
+        self.assertEqual(
+            action_step["uses"], "./.github/actions/run-container-smoke-test"
+        )
+        self.assertEqual(action_step["with"]["compiler"], "triton")
+        vendor_step = jobs["vendor-container-tests"]["steps"][-1]
+        self.assertEqual(
+            vendor_step["uses"], "./.github/actions/run-container-smoke-test"
+        )
+        self.assertNotIn("triton", vendor_step["with"]["compiler"])
+
 
 class CiSummaryTest(unittest.TestCase):
     @classmethod

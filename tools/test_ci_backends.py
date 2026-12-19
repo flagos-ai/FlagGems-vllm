@@ -337,7 +337,7 @@ class RepositoryCiBackendsConfigTest(unittest.TestCase):
     def test_config_loads_and_selects_the_enabled_platforms(self):
         self.assertEqual(
             [entry["platform"] for entry in self.selected],
-            ["hygon", "thead", "ascend", "iluvatar", "metax", "mthreads", "nvidia"],
+            ["hygon", "thead", "ascend", "iluvatar", "metax", "mthreads"],
         )
 
     def test_test_env_round_trips_as_json(self):
@@ -363,20 +363,19 @@ class RepositoryCiBackendsConfigTest(unittest.TestCase):
         # Path routing keys on the vendor prefix of `backend`; a typo would
         # make the platform unreachable by path.
         for name, entry in self.platforms.items():
-            if entry["backend"].startswith("nvidia"):
-                continue
             vendor = entry["backend"].split("-", maxsplit=1)[0]
             directory = REPO_ROOT / "src/flaggems_vllm/runtime/backend" / f"_{vendor}"
             with self.subTest(platform=name):
                 self.assertTrue(directory.is_dir(), directory)
 
-    def test_only_the_a100_platform_runs_by_default(self):
+    def test_nvidia_runs_in_triton_test_instead_of_vendor_container_config(self):
+        self.assertNotIn("nvidia", self.platforms)
         defaults = [
             name
             for name, entry in self.platforms.items()
             if entry.get("run_by_default")
         ]
-        self.assertEqual(defaults, ["nvidia"])
+        self.assertEqual(defaults, [])
 
     def test_container_images_have_no_embedded_whitespace(self):
         for entry in self.selected:
@@ -407,14 +406,11 @@ class RepositoryCiBackendsConfigTest(unittest.TestCase):
             with self.subTest(platform=name):
                 self.assertIn(entry["backend"], capabilities["backends"])
 
-    def test_nvidia_platform_installs_through_setup_sh(self):
+    def test_vendor_platforms_install_through_setup_sh(self):
         by_platform = {entry["platform"]: entry for entry in self.selected}
-        nvidia = by_platform["nvidia"]
-        self.assertEqual(nvidia["runner_labels"], "nvidia-a100-1")
-        self.assertEqual(nvidia["container_image"], "nvcr.io/nvidia/vllm:26.10-py3")
-        # Platforms that install through setup.sh --no-venv (FlagTree or Triton);
+        # Platforms that install through setup.sh --no-venv (FlagTree);
         # iluvatar keeps the image's compiler and only gets an editable install.
-        expected_setup_sh = {"nvidia", "hygon", "thead", "ascend", "metax", "mthreads"}
+        expected_setup_sh = {"hygon", "thead", "ascend", "metax", "mthreads"}
         for name, entry in by_platform.items():
             with self.subTest(platform=name):
                 if name in expected_setup_sh:
