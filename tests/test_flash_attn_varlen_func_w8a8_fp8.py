@@ -255,7 +255,14 @@ def _fa2_varlen_reference(
     )
     fa_version = 2
     if vendor_name == "mthreads":
-        flash_attn_varlen_func = flaggems_vllm.flash_attn_varlen_func
+
+        def flash_attn_varlen_func(**kwargs):
+            # Use the default BF16 reference plan instead of benchmarking
+            # multiple tiles for every head size. Leave the FP8 path untouched.
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setenv("MTHREADS_FA_AUTOTUNE", "0")
+                return flaggems_vllm.flash_attn_varlen_func(**kwargs)
+
     else:
         from vllm.vllm_flash_attn.flash_attn_interface import (
             flash_attn_varlen_func,
