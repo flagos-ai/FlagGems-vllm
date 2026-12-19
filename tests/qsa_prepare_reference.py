@@ -356,15 +356,38 @@ def build_ascend_baseline(vendor_io: bool = True):
     return qsa_prepare_ascend_composed
 
 
+# Ascend 910B and older cannot run the vLLM-side baseline: the composed
+# pipeline calls vllm-ascend's ``qsa_compress_groups_with_ratio``, which aborts
+# the process on the 16384-token case. Ascend 910C (``Ascend910_93xx``) and
+# newer (``Ascend950``) run it, so only those keep the composed reference.
+_ASCEND_VLLM_BASELINE_PREFIXES = ("Ascend910_93", "Ascend910C", "Ascend950")
+
+
+def ascend_vllm_baseline_available() -> bool:
+    """Whether the Ascend vLLM-side composed baseline can run on this chip."""
+
+    try:
+        name = flaggems_vllm.runtime.torch_device_fn.get_device_name()
+    except Exception:  # noqa: BLE001 - unknown device: treat as unavailable
+        return False
+    return str(name or "").startswith(_ASCEND_VLLM_BASELINE_PREFIXES)
+
+
 def vendor_reference():
     """Platform-appropriate vendor reference, or ``None`` when unavailable.
 
     CUDA builds compare against vLLM's native fused operator. Ascend builds
-    compare against the composed vendor pipeline. Other backends return ``None``
-    so the cross-check test can skip.
+    compare against the composed vendor pipeline on 910C and newer; on Ascend
+    910B and older that pipeline cannot run (its
+    ``qsa_compress_groups_with_ratio`` kernel aborts the process on the
+    16384-token case), so the vLLM-side baseline counts as unavailable and the
+    cross-check test skips. Other backends return ``None`` so the cross-check
+    test can skip.
     """
 
     if flaggems_vllm.vendor_name == "ascend":
+        if not ascend_vllm_baseline_available():
+            return None
         io = os.environ.get("QSA_ASCEND_BASELINE_IO", "vendor").strip().lower()
         return build_ascend_baseline(io != "torch")
     try:

@@ -840,6 +840,10 @@ def test_qsa_prepare_matches_vllm(
 
     CUDA builds use vLLM's native fused operator; Ascend builds use the
     vllm-ascend operator composition, because the native kernel is CUDA-only.
+    Ascend 910B has no usable vendor baseline (vllm-ascend's
+    ``qsa_compress_groups_with_ratio`` kernel aborts the process on the
+    16384-token case), so ``vendor_reference()`` returns ``None`` there and the
+    case skips.
     """
 
     reference = vendor_reference()
