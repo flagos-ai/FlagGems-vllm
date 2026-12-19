@@ -50,7 +50,7 @@ def _fa3_direct_configs():
     return configs or direct_configs()
 
 
-@libentry()
+@libentry(cache_binding=True)
 @libtuner(
     configs=_fa3_direct_configs(),
     prune_configs_by={"early_config_prune": prune_direct_configs},

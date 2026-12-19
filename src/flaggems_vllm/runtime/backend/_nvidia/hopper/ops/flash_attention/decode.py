@@ -310,7 +310,7 @@ def _combine_decode_splits(
         )
 
 
-@libentry()
+@libentry(cache_binding=True)
 @libtuner(
     configs=runtime.get_tuned_config("flash_attn_varlen_fa3_direct")
     or direct_configs(),

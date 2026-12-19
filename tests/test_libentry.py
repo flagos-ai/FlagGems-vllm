@@ -50,9 +50,10 @@ def _entries(entry):
     return entry.kernel_cache[torch_device_fn.current_device()]
 
 
-def test_compile_options_get_separate_entries():
+@pytest.mark.parametrize("cache_binding", [False, True])
+def test_compile_options_get_separate_entries(cache_binding):
     """A launch must run a kernel built with the options it asked for."""
-    entry = libentry()(_scale_kernel)
+    entry = libentry(cache_binding=cache_binding)(_scale_kernel)
 
     for num_stages in (2, 5):
         _launch(entry, num_stages=num_stages)
@@ -72,8 +73,9 @@ def test_repeated_launch_reuses_its_entry():
     assert len(_entries(entry)) == 1
 
 
-def test_cached_launch_binds_positional_and_keyword_arguments():
-    entry = libentry()(_scale_kernel)
+@pytest.mark.parametrize("cache_binding", [False, True])
+def test_cached_launch_binds_positional_and_keyword_arguments(cache_binding):
+    entry = libentry(cache_binding=cache_binding)(_scale_kernel)
     _launch(entry)
     x = torch.arange(256, dtype=torch.float32, device=flaggems_vllm.device)
     y = torch.empty_like(x)
@@ -87,8 +89,9 @@ def test_cached_launch_binds_positional_and_keyword_arguments():
         assert len(_entries(entry)) == 1
 
 
-def test_cached_launch_distinguishes_dtype_and_alignment():
-    entry = libentry()(_scale_kernel)
+@pytest.mark.parametrize("cache_binding", [False, True])
+def test_cached_launch_distinguishes_dtype_and_alignment(cache_binding):
+    entry = libentry(cache_binding=cache_binding)(_scale_kernel)
     for index, (dtype, offset) in enumerate(
         [(torch.float32, 0), (torch.float16, 0), (torch.float16, 1)], start=1
     ):
@@ -116,7 +119,10 @@ def test_hcu_tensor_specialization_is_evaluated_per_argument(monkeypatch):
     assert entry.key([x], [], []) != entry.key([y], [], [])
 
 
-def test_failed_model_identity_is_rechecked_only_on_entry_miss(monkeypatch):
+@pytest.mark.parametrize("cache_binding", [False, True])
+def test_failed_model_identity_is_rechecked_only_on_entry_miss(
+    monkeypatch, cache_binding
+):
     from flaggems_vllm.flagtune.inference import cost_model
 
     # This exercises the AUTO fuse without downloading a model.
@@ -130,7 +136,7 @@ def test_failed_model_identity_is_rechecked_only_on_entry_miss(monkeypatch):
         flagtune_op_id="tests/scale",
         flagtune_variant="general",
     )(_scale_kernel)
-    entry = libentry()(tuner)
+    entry = libentry(cache_binding=cache_binding)(tuner)
     x = torch.randn(256, device=flaggems_vllm.device)
     y = torch.empty_like(x)
     key = cost_model.failure_key(tuner, {"x_ptr": x, "y_ptr": y, "n": 256})
@@ -190,6 +196,38 @@ def test_key_with_options_rebuilds_an_entry():
     entry_key = entry.key([x, y, 256], [], [256])
     assert entry_key not in _entries(entry)
     assert entry_key + entry._launch_options_key(options) in _entries(entry)
+
+
+@triton.jit
+def _copy_descriptor_tile(src, dst, bucket):
+    tile = src.load([0, 0])
+    offsets = tl.arange(0, 16)[:, None] * 16 + tl.arange(0, 16)[None, :]
+    tl.store(dst + offsets, tile + bucket[0])
+
+
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "nvidia", reason="NVIDIA TMA")
+def test_cached_binding_rebinds_descriptor_and_tuple():
+    if torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("TMA requires SM90 or newer")
+    descriptor = pytest.importorskip("triton.tools.tensor_descriptor").TensorDescriptor
+    entry = libentry(cache_binding=True)(_copy_descriptor_tile)
+    if entry._binding_plans is None:
+        pytest.skip("Requires the full-argument Triton launch ABI")
+    results = []
+    for value, (width, bucket, count) in enumerate(
+        [(16, (1, 0), 1), (16, (1, 0), 1), (32, (1, 0), 2), (32, (2, 0), 3)]
+    ):
+        x = torch.full(
+            (16, width), value, device=flaggems_vllm.device, dtype=torch.bfloat16
+        )
+        y = torch.empty_like(x[:, :16], memory_format=torch.contiguous_format)
+        src = descriptor(x, list(x.shape), list(x.stride()), [16, 16])
+        entry[(1,)](src, y, bucket=bucket)
+        results.append((y, x[:, :16] + bucket[0]))
+        assert len(_entries(entry)) == count
+    assert len(entry._binding_plans) == 1
+    for output, expected in results:
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
 def _tuner(cache_version=None):

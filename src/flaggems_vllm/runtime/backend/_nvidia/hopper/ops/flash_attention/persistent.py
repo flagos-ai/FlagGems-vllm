@@ -1698,7 +1698,7 @@ def _flash_varlen_fwd_v3_tle_persistent_consumer(
             work_valid = tile_idx < total_tiles
 
 
-@libentry()
+@libentry(cache_binding=True)
 @libtuner(
     configs=_persistent_configs(),
     prune_configs_by={"early_config_prune": prune_persistent_configs},
