@@ -20,13 +20,13 @@ from triton.runtime.cache import get_cache_manager
 
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.runtime.backend._ascend.ops.chunk_gated_delta_rule_fwd import (
-    SINGLE_KERNEL_MAX_TOTAL_CHUNKS,
     _chunk_gated_delta_rule_fwd_stage5_6_with_intermediates,
     _get_aic_num,
     _map_flattened_varlen_block,
     _transpose_gate_beta_kernel,
     chunk_gated_delta_rule_fwd_stage0_4,
     chunk_local_cumsum,
+    chunk_scaled_dot_kkt_fwd_kernel,
     merge_pair_16x16_to_64x64_inverse_kernel,
     safe_exp,
     solve_tril_16x16_kernel,
@@ -765,17 +765,15 @@ def _int8_prefill_kkt_kernel(
 def _int8_prefill_stage0_4(k, v, g, beta, cu_seqlens):
     _, tokens, query_heads, reduction = k.shape
     heads = v.shape[2]
-    sequences = 1 if cu_seqlens is None else cu_seqlens.numel() - 1
-    chunks = triton.cdiv(tokens, 64) + sequences - 1
-    if (
-        cu_seqlens is None
-        or heads != 2 * query_heads
-        or _get_aic_num() != 20
-        or chunks <= SINGLE_KERNEL_MAX_TOTAL_CHUNKS
-    ):
+    if cu_seqlens is None:
         return chunk_gated_delta_rule_fwd_stage0_4(
-            k, v, g, beta, cu_seqlens=cu_seqlens, chunk_size=64
+            k, v, g, beta, cu_seqlens=None, chunk_size=64
         )
+    # Always use the staged pipeline for packed varlen prefill on CANN 9.2.1 /
+    # FlagTree 0.7.2+ instead of falling into chunk_gated_delta_rule_fwd's fused
+    # single MIX kernel (which corrupts short-sequence prefill rows >= 24).
+    sequences = cu_seqlens.numel() - 1
+    chunks = triton.cdiv(tokens, 64) + sequences - 1
     g_cumsum = chunk_local_cumsum(
         g, chunk_size=64, cu_seqlens=cu_seqlens, output_dtype=torch.float32
     )
@@ -794,7 +792,12 @@ def _int8_prefill_stage0_4(k, v, g, beta, cu_seqlens):
         num_stages=1,
     )
     a = torch.empty((1, tokens, heads, 64), device=k.device, dtype=torch.float32)
-    _int8_prefill_kkt_kernel[(chunks, 1)](
+    kkt_kernel = (
+        _int8_prefill_kkt_kernel
+        if heads == 2 * query_heads and _get_aic_num() == 20
+        else chunk_scaled_dot_kkt_fwd_kernel
+    )
+    kkt_kernel[(chunks, 1)](
         k,
         beta_perm,
         g_perm,
