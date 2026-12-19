@@ -501,7 +501,6 @@ def _main_kernel(
     q_weight_ptr,
     k_weight_ptr,
     q_out_ptr,
-    gate_out_ptr,
     kv_cache_ptr,
     slot_mapping_ptr,
     stride_qkv_token,
@@ -523,9 +522,8 @@ def _main_kernel(
 ):
     """One program per vector core; each iteration handles a whole token row.
 
-    The q|gate blocks are read as one contiguous span and split with DSA
-    slices, so a token costs a few wide transfers instead of one transfer per
-    head.
+    Only read the query half of each interleaved Q/gate head. The gate is
+    returned as a strided view of the projection.
     """
 
     pid = tl.program_id(0)
@@ -545,10 +543,11 @@ def _main_kernel(
             rope_ptr + token * stride_rope_token + ROTARY + tl.arange(0, ROTARY)
         )
 
-        qg = tl.load(base + tl.arange(0, 2 * q_size) * stride_qkv_dim).to(tl.float32)
-        qg = qg.reshape(NUM_Q_HEADS, 2 * D)
-        q = extract_slice(qg, offsets=(0, 0), sizes=(NUM_Q_HEADS, D), strides=(1, 1))
-        gate = extract_slice(qg, offsets=(0, D), sizes=(NUM_Q_HEADS, D), strides=(1, 1))
+        q = tl.load(
+            base
+            + (tl.arange(0, NUM_Q_HEADS)[:, None] * (2 * D) + d_dims[None, :])
+            * stride_qkv_dim
+        ).to(tl.float32)
         ss = tl.sum(q * q, axis=1)
         rstd = tl.rsqrt(ss / D + eps)
         q = q * rstd[:, None] * q_weight[None, :]
@@ -582,10 +581,6 @@ def _main_kernel(
         tl.store(
             q_out_ptr + token * stride_out_token + q_dims,
             q.reshape(q_size).to(tl.bfloat16),
-        )
-        tl.store(
-            gate_out_ptr + token * stride_out_token + q_dims,
-            gate.reshape(q_size).to(tl.bfloat16),
         )
 
         k_off = base + 2 * q_size * stride_qkv_dim
@@ -753,7 +748,14 @@ def qsa_prepare(
     main_q_out = torch.empty(
         (num_tokens, num_q_heads, main_dim), dtype=torch.bfloat16, device=q.device
     )
-    main_gate_out = torch.empty_like(main_q_out)
+    # Q and gate alternate per head. Preserve projection strides and storage
+    # offset for sliced inputs, as in the generic backend.
+    dim_stride = main_qkv.stride(1)
+    main_gate_out = main_qkv.as_strided(
+        (num_tokens, num_q_heads, main_dim),
+        (main_qkv.stride(0), 2 * main_dim * dim_stride, dim_stride),
+        main_qkv.storage_offset() + main_dim * dim_stride,
+    )
     if num_tokens == 0:
         return main_q_out, main_gate_out
 
@@ -886,7 +888,6 @@ def qsa_prepare(
         main_q_norm_weight,
         main_k_norm_weight,
         main_q_out,
-        main_gate_out,
         main_kv_cache,
         main_slot_mapping,
         main_qkv.stride(0),
