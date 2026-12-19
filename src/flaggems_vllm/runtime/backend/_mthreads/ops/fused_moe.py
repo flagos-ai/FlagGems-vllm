@@ -4643,7 +4643,7 @@ def _dense_fused_moe_fp8(
     counts = meta[:E]
     offsets = meta[E : 2 * E + 1]
     counters = meta[2 * E + 1 :]
-    meta.zero_()
+    flag_gems.zero_(meta)
 
     _histogram_kernel[(triton.cdiv(numel, 2048),)](
         topk_ids.reshape(-1),
@@ -4858,7 +4858,7 @@ def _dense_fused_moe(hidden_states, w1, w2, topk_weights, topk_ids):
     counts = meta[:E]
     offsets = meta[E : 2 * E + 1]
     counters = meta[2 * E + 1 :]
-    meta.zero_()
+    flag_gems.zero_(meta)
 
     _histogram_kernel[(triton.cdiv(numel, 2048),)](
         topk_ids.reshape(-1),
