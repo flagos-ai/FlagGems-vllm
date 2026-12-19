@@ -37,6 +37,7 @@ except ImportError:
 IS_HCU = flaggems_vllm.vendor_name == "hygon"
 IS_METAX = flaggems_vllm.vendor_name == "metax"
 IS_MTHREADS = flaggems_vllm.vendor_name == "mthreads"
+IS_PPU = flaggems_vllm.vendor_name == "thead"
 if IS_HCU:
     from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache_w8a8 import (
         HAS_TLE,
@@ -60,6 +61,16 @@ elif IS_MTHREADS:
     )
 
     SUPPORTED = HAS_TLE and flaggems_vllm.runtime.torch_device_fn.is_available()
+elif IS_PPU:
+    PPU_MLA_MODULE = (
+        "flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache_w8a8"
+    )
+    CUSTOMIZED_OPS = dict(flaggems_vllm.runtime.backend.get_customized_ops())
+    SUPPORTED = (
+        "flash_mla_with_kvcache_w8a8" in CUSTOMIZED_OPS
+        and CUSTOMIZED_OPS["flash_mla_with_kvcache_w8a8"].__module__ == PPU_MLA_MODULE
+        and flaggems_vllm.runtime.torch_device_fn.is_available()
+    )
 else:
     from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import HAS_TLE
 
@@ -84,10 +95,11 @@ def quantize_dense_fp8(x, *, dequantize=True, power_of_two=False):
     return nope, rope, scale, native
 
 
-def _quantize_dense_int8_chunk(x, *, dequantize=True):
+def _quantize_dense_int8_chunk(x, *, dequantize=True, power_of_two=True):
     scale = x[..., :512].float().abs().amax(-1, keepdim=True).clamp_min(1e-12) / 127.0
-    scale = torch.exp2(torch.ceil(torch.log2(scale)))
-    nope = (x[..., :512].float() / scale).round().to(torch.int8)
+    if power_of_two:
+        scale = torch.exp2(torch.ceil(torch.log2(scale)))
+    nope = (x[..., :512].float() / scale).round().clamp(-127, 127).to(torch.int8)
     rope = (x[..., 512:].float() / scale).to(x.dtype)
     if dequantize:
         native = (torch.cat((nope.float(), rope.float()), -1) * scale).to(x.dtype)
@@ -96,13 +108,17 @@ def _quantize_dense_int8_chunk(x, *, dequantize=True):
     return nope, rope, scale, native
 
 
-def quantize_dense_int8(x, *, dequantize=True):
-    """Per-row INT8 quantization using power-of-two scales for exp2 requant."""
+def quantize_dense_int8(x, *, dequantize=True, power_of_two=True):
+    """Per-row INT8 quantization (power-of-two scales by default for exp2 requant)."""
     # Chunk >512 MiB caches to bound peak memory and avoid 32-bit gather limits.
     if x.nbytes <= (512 << 20):
-        return _quantize_dense_int8_chunk(x, dequantize=dequantize)
+        return _quantize_dense_int8_chunk(
+            x, dequantize=dequantize, power_of_two=power_of_two
+        )
     chunks = x.split(1024)
-    first = _quantize_dense_int8_chunk(chunks[0], dequantize=dequantize)
+    first = _quantize_dense_int8_chunk(
+        chunks[0], dequantize=dequantize, power_of_two=power_of_two
+    )
     result = tuple(
         None if tensor is None else tensor.new_empty((len(x), *tensor.shape[1:]))
         for tensor in first
@@ -111,7 +127,9 @@ def quantize_dense_int8(x, *, dequantize=True):
         pieces = (
             first
             if index == 0
-            else _quantize_dense_int8_chunk(chunk, dequantize=dequantize)
+            else _quantize_dense_int8_chunk(
+                chunk, dequantize=dequantize, power_of_two=power_of_two
+            )
         )
         for dest, data in zip(result, pieces):
             if dest is not None:
@@ -119,7 +137,9 @@ def quantize_dense_int8(x, *, dequantize=True):
     return result
 
 
-quantize_dense = quantize_dense_int8 if IS_HCU or IS_METAX else quantize_dense_fp8
+quantize_dense = (
+    quantize_dense_int8 if IS_HCU or IS_METAX or IS_PPU else quantize_dense_fp8
+)
 
 
 def dequantize_dense_fp32(nope, rope, scale):
@@ -170,8 +190,41 @@ def torch_reference(
     *,
     softmax_scale=None,
     causal=False,
+    return_fp32=False,
 ):
-    batch, _, _, dim = q.shape
+    batch, queries, heads, dim = q.shape
+    if return_fp32:
+        scale = dim**-0.5 if softmax_scale is None else softmax_scale
+        page_size = k_cache.shape[1]
+        output = torch.zeros(
+            (batch, queries, heads, head_dim_v), dtype=torch.float32, device=q.device
+        )
+        lse = torch.full(
+            (batch, heads, queries), -torch.inf, dtype=torch.float32, device=q.device
+        )
+        q_queries = torch.arange(queries, device=q.device)
+        # Process one request at a time to bound FP32 workspace on long-cache shapes.
+        for row in range(batch):
+            length = int(cache_seqlens[row].item())
+            if length == 0:
+                continue
+            pages = math.ceil(length / page_size)
+            cache = k_cache[block_table[row, :pages].long()].reshape(-1, dim).float()
+            tokens = torch.arange(cache.shape[0], device=q.device)
+            valid = tokens < length
+            cache = cache.masked_fill(~valid[:, None], 0)
+            scores = torch.einsum("qhd,nd->qhn", q[row].float(), cache) * scale
+            allowed = valid[None, :]
+            if causal:
+                query_positions = length - queries + q_queries
+                allowed = allowed & (tokens[None, :] <= query_positions[:, None])
+            scores = scores.masked_fill(~allowed[:, None, :], -torch.inf)
+            probabilities = torch.where(allowed[:, None, :], scores.softmax(-1), 0)
+            output[row] = torch.einsum(
+                "qhn,nd->qhd", probabilities, cache[:, :head_dim_v]
+            )
+            lse[row] = torch.logsumexp(scores, -1).transpose(0, 1)
+        return output, lse
     cache = k_cache[block_table.long()].reshape(batch, -1, dim).float()
     return _torch_mla_attention_fp32(
         q.float(),
@@ -197,6 +250,7 @@ def torch_w8a8_reference(
     *,
     softmax_scale=None,
     causal=False,
+    return_fp32=False,
 ):
     """Exact FP32 W8A8 reference dequantized directly from quantized inputs."""
     batch, _, _, dim_nope = q_nope.shape
@@ -206,12 +260,13 @@ def torch_w8a8_reference(
     k_fp32 = dequantize_dense_fp32(k_nope[idx], k_rope[idx], k_scale[idx]).reshape(
         batch, -1, dim
     )
+    out_dtype = torch.float32 if return_fp32 else q_rope.dtype
     return _torch_mla_attention_fp32(
         q_fp32,
         k_fp32,
         cache_seqlens,
         head_dim_v,
-        q_rope.dtype,
+        out_dtype,
         softmax_scale=softmax_scale,
         causal=causal,
     )
@@ -229,7 +284,12 @@ def assert_w8a8_output_close(output, reference):
     # FP8 attention output. Apply it to W8A8 outputs only, never to LSE.
     assert torch.isfinite(output).all(), "Non-finite W8A8 output"
     assert torch.isfinite(reference).all(), "Non-finite W8A8 reference"
-    gems_assert_close(output, reference, output.dtype, atol=0.15, rtol=0.01)
+    if reference.dtype == torch.float32:
+        gems_assert_close(
+            output.float(), reference, torch.float32, atol=0.15, rtol=0.01
+        )
+    else:
+        gems_assert_close(output, reference, output.dtype, atol=0.15, rtol=0.01)
 
 
 def assert_dense_w8a8_close(actual, reference):
@@ -344,7 +404,7 @@ elif IS_MTHREADS:
 else:
     REFERENCES = (
         (torch_reference, vllm_reference)
-        if VLLM_AVAILABLE and not IS_HCU
+        if VLLM_AVAILABLE and not (IS_HCU or IS_PPU)
         else (torch_reference,)
     )
 
@@ -404,10 +464,18 @@ def test_dense_decode(dtype, reference, seq_q, h_q, batch, seqlen, varlen):
         pass
     lengths = torch.tensor(host_lengths, dtype=torch.int32, device=flaggems_vllm.device)
     need_native = reference is not torch_reference
-    q_nope, q_rope, q_scale, native_q = quantize_dense(q, dequantize=need_native)
-    k_nope, k_rope, k_scale, native_cache = quantize_dense(
-        cache, dequantize=need_native
-    )
+    if IS_PPU:
+        q_nope, q_rope, q_scale, native_q = quantize_dense_int8(
+            q, dequantize=need_native, power_of_two=False
+        )
+        k_nope, k_rope, k_scale, native_cache = quantize_dense_int8(
+            cache, dequantize=need_native, power_of_two=False
+        )
+    else:
+        q_nope, q_rope, q_scale, native_q = quantize_dense(q, dequantize=need_native)
+        k_nope, k_rope, k_scale, native_cache = quantize_dense(
+            cache, dequantize=need_native
+        )
     actual = flaggems_vllm.flash_mla_with_kvcache_w8a8(
         q_nope,
         q_rope,
@@ -432,6 +500,7 @@ def test_dense_decode(dtype, reference, seq_q, h_q, batch, seqlen, varlen):
             lengths,
             head_dim_v,
             causal=True,
+            return_fp32=IS_PPU,
         )
     else:
         expected = reference(

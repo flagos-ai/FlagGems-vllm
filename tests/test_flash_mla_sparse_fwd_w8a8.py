@@ -31,6 +31,7 @@ from tests.test_flash_mla_with_kvcache_w8a8 import SUPPORTED as DENSE_SUPPORTED
 from tests.test_flash_mla_with_kvcache_w8a8 import (
     assert_w8a8_output_close,
     quantize_dense_fp8,
+    quantize_dense_int8,
 )
 
 from . import conftest as cfg
@@ -40,6 +41,11 @@ HAS_CUDA_FP8_MLA = flaggems_vllm.vendor_name == "nvidia" and DENSE_SUPPORTED
 MTHREADS_FP8_MLA = flaggems_vllm.vendor_name == "mthreads" and (
     "flash_mla_sparse_fwd_w8a8"
     in dict(flaggems_vllm.runtime.backend.get_customized_ops())
+)
+PPU_SPARSE_SUPPORTED = (
+    "flash_mla_sparse_fwd_w8a8"
+    in dict(flaggems_vllm.runtime.backend.get_customized_ops())
+    and flaggems_vllm.vendor_name == "thead"
 )
 HAS_FP8_MLA = HAS_CUDA_FP8_MLA or MTHREADS_FP8_MLA
 
@@ -241,28 +247,38 @@ def make_sparse_inputs(shape, dtype=torch.bfloat16, *, sm_scale=None):
     return q, kv, indices, sm_scale, d_v, attn_sink, topk_length
 
 
-def _pack_sparse_qkv(q, kv, *, power_of_two=False):
+def _pack_sparse_qkv(q, kv, *, power_of_two=False, int8=False):
     pages = math.ceil(kv.shape[0] / 64)
     if kv.shape[0] % 64:
         cache = kv.new_zeros((pages * 64, *kv.shape[1:]))
         cache[: kv.shape[0]].copy_(kv)
         kv = cache
-    q_nope, q_rope, q_scale, _ = quantize_dense_fp8(
+    quantize = quantize_dense_int8 if int8 else quantize_dense_fp8
+    q_nope, q_rope, q_scale, _ = quantize(
         q[:, None], dequantize=False, power_of_two=power_of_two
     )
-    k_nope, k_rope, k_scale, _ = quantize_dense_fp8(
+    k_nope, k_rope, k_scale, _ = quantize(
         kv.view(pages, 64, *kv.shape[1:]), dequantize=False, power_of_two=power_of_two
     )
     return q_nope, q_rope, k_nope, k_rope, q_scale, k_scale
 
 
 def quantize_sparse_fp8_fixture(
-    q, kv, indices, sm_scale, value_dim, attn_sink=None, topk_length=None
+    q,
+    kv,
+    indices,
+    sm_scale,
+    value_dim,
+    attn_sink=None,
+    topk_length=None,
+    *,
+    int8=False,
+    power_of_two=False,
 ):
     if value_dim != 512:
-        raise ValueError("FP8 sparse MLA requires value_dim=512")
+        raise ValueError("W8A8 sparse MLA requires value_dim=512")
     return (
-        *_pack_sparse_qkv(q, kv[:, 0]),
+        *_pack_sparse_qkv(q, kv[:, 0], power_of_two=power_of_two, int8=int8),
         torch.where((indices >= 0) & (indices < kv.shape[0]), indices, -1),
         sm_scale,
         attn_sink,
@@ -387,7 +403,7 @@ def mthreads_sparse_reference(
     ).transpose(1, 2)
 
 
-def assert_mthreads_sparse_accuracy(actual, expected):
+def assert_mthreads_sparse_accuracy(actual, expected, *, output_atol=None):
     ref_output, ref_lse = expected
     output, lse = actual
     assert output.shape == ref_output.shape and lse.shape == ref_lse.shape
@@ -398,13 +414,18 @@ def assert_mthreads_sparse_accuracy(actual, expected):
         logsum = lse[first:last].to(ref_lse.device)
         reference_value = ref_output[first:last]
         reference_logsum = ref_lse[first:last]
-        assert_w8a8_output_close(value, reference_value)
+        if output_atol is None:
+            assert_w8a8_output_close(value, reference_value)
+        else:
+            assert torch.isfinite(value).all(), "Non-finite W8A8 output"
+            assert torch.isfinite(reference_value).all(), "Non-finite W8A8 reference"
+            gems_assert_close(value, reference_value, value.dtype, atol=output_atol)
         gems_assert_close(logsum, reference_logsum, torch.float32, atol=2e-4)
 
 
 @pytest.mark.flash_mla_sparse_fwd_w8a8
 @pytest.mark.skipif(
-    not (HAS_FP8_MLA or sparse_int8_registered),
+    not (HAS_FP8_MLA or sparse_int8_registered or PPU_SPARSE_SUPPORTED),
     reason="Sparse W8A8 MLA backend is unavailable",
 )
 @pytest.mark.parametrize(
@@ -441,17 +462,23 @@ def test_flash_mla_sparse_flashmla(shape):
         packed, _, _ = pack_metax_fixture(*inputs)
         check_sparse_int8(packed, flaggems_vllm.flash_mla_sparse_fwd_w8a8(*packed))
         return
-    packed = quantize_sparse_fp8_fixture(*inputs)
-    if MTHREADS_FP8_MLA:
+    packed = quantize_sparse_fp8_fixture(*inputs, int8=PPU_SPARSE_SUPPORTED)
+    if MTHREADS_FP8_MLA or PPU_SPARSE_SUPPORTED:
         expected = mthreads_sparse_reference(
             packed[:7],
             softmax_scale=packed[7],
             attn_sink=packed[8],
             topk_length=packed[9],
         )
-        assert_mthreads_sparse_accuracy(
-            flaggems_vllm.flash_mla_sparse_fwd_w8a8(*packed), expected
-        )
+        if PPU_SPARSE_SUPPORTED:
+            actual = flaggems_vllm.flash_mla_sparse_fwd_w8a8(
+                *packed, cache_tokens=inputs[1].shape[0]
+            )
+            assert_mthreads_sparse_accuracy(actual, expected, output_atol=2e-3)
+        else:
+            assert_mthreads_sparse_accuracy(
+                flaggems_vllm.flash_mla_sparse_fwd_w8a8(*packed), expected
+            )
         return
     reference, _, reference_lse = flashmla_reference().flash_mla_sparse_fwd(*inputs)
     output, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(*packed)

@@ -26,12 +26,15 @@ from tests.test_flash_mla_sparse_fwd_w8a8 import (
     HYGON_INT8_MLA,
     METAX_INT8_MLA,
     MTHREADS_FP8_MLA,
+    PPU_SPARSE_SUPPORTED,
     _pack_sparse_int8_fixture,
+    _pack_sparse_qkv,
     assert_mthreads_sparse_accuracy,
     assert_sparse_fixture_close,
     assert_sparse_int8_close,
     check_sparse_int8,
     dequantize_sparse_int8_fixture,
+    dequantize_sparse_rows,
     flashmla_reference,
     make_mthreads_sparse_inputs,
     make_sparse_inputs,
@@ -173,6 +176,48 @@ def prepare_mate_baseline(inputs, query, *, attn_sink=None, topk_length=None):
     return run
 
 
+def prepare_ppu_sparse_baseline(native_q, native_k, ids, scale, dv, sink, lengths):
+    from vllm.plugins import load_general_plugins
+
+    load_general_plugins()
+    from vllm.v1.attention.ops.flashmla import (
+        flash_mla_sparse_fwd,
+        flash_mla_with_kvcache,
+        get_mla_metadata,
+    )
+
+    dim = native_q.shape[-1]
+    if native_q.shape[0] <= 1028:
+        native = partial(
+            flash_mla_with_kvcache,
+            native_q,
+            native_k,
+            None,
+            None,
+            dv,
+            *get_mla_metadata(),
+            indices=ids,
+            softmax_scale=scale,
+            attn_sink=sink,
+            topk_length=lengths,
+        )
+        ref, ref_lse = native()
+    else:
+        native = partial(
+            flash_mla_sparse_fwd,
+            native_q[:, 0],
+            native_k.view(-1, 1, dim),
+            ids,
+            scale,
+            dv,
+            sink,
+            lengths,
+        )
+        ref, _, ref_lse = native()
+        ref, ref_lse = ref[:, None], ref_lse[:, :, None]
+    return native, (ref, ref_lse)
+
+
 class FlashmlaSparseBenchmark(base.Benchmark):
     DEFAULT_SHAPE_FILES = str(Path(__file__).with_name("core_shapes.yaml"))
 
@@ -183,6 +228,8 @@ class FlashmlaSparseBenchmark(base.Benchmark):
             native = flash_mla_sparse_fwd
         elif MTHREADS_FP8_MLA:
             native = prepare_mate_baseline
+        elif PPU_SPARSE_SUPPORTED:
+            native = prepare_ppu_sparse_baseline
         else:
             native = flashmla_reference().flash_mla_sparse_fwd
         super().__init__(
@@ -199,6 +246,9 @@ class FlashmlaSparseBenchmark(base.Benchmark):
     def get_input_iter(self, dtype):
         if MTHREADS_FP8_MLA:
             yield from self._get_mthreads_inputs(dtype)
+            return
+        if PPU_SPARSE_SUPPORTED:
+            yield from self._get_ppu_inputs(dtype)
             return
         for shape in self.shapes:
             native_v4 = shape[-1] == "v4"
@@ -317,6 +367,41 @@ class FlashmlaSparseBenchmark(base.Benchmark):
             del expected
             yield native, gems, shape
 
+    def _get_ppu_inputs(self, dtype):
+        for shape in self.shapes:
+            if len(shape) not in (7, 10):
+                raise ValueError(
+                    "Sparse MLA shapes need SQ,HQ,DQK,SKV,HKV,TOPK,DV, "
+                    "optionally followed by sink,topk_length,seed"
+                )
+            query, cache, ids, _, dv, sink, lengths = make_sparse_inputs(
+                shape, dtype=dtype
+            )
+            dim = query.shape[-1]
+            scale = 0.5 if dim == 512 else dim**-0.5
+            cache_tokens = cache.shape[0]
+            q, qr, kv, kr, qs, ks = _pack_sparse_qkv(
+                query, cache[:, 0], power_of_two=True, int8=True
+            )
+            del query, cache
+            packed = (q, qr, kv, kr, qs, ks, ids, scale, sink, lengths)
+            native_q = dequantize_sparse_rows(q, qr, qs).to(dtype)
+            native_k = dequantize_sparse_rows(kv, kr, ks).to(dtype).unsqueeze(2)
+            expected = mthreads_sparse_reference(
+                packed[:7],
+                softmax_scale=scale,
+                attn_sink=sink,
+                topk_length=lengths,
+            )
+            gems = partial(self.gems_op, *packed, cache_tokens=cache_tokens)
+            assert_mthreads_sparse_accuracy(gems(), expected, output_atol=2e-3)
+            native, ref = self.torch_op(
+                native_q, native_k, ids, scale, dv, sink, lengths
+            )
+            assert_mthreads_sparse_accuracy(ref, expected, output_atol=2e-3)
+            del expected
+            yield native, gems, shape
+
     def prepare_metax_inputs(self, packed, query, cache):
         import flash_mla
 
@@ -379,14 +464,14 @@ class FlashmlaSparseBenchmark(base.Benchmark):
     def get_latency(self, op, *args, **kwargs):
         original, packed, _ = args[0]
         selected = packed if op is self.gems_op else original
-        if MTHREADS_FP8_MLA or METAX_INT8_MLA:
+        if MTHREADS_FP8_MLA or METAX_INT8_MLA or PPU_SPARSE_SUPPORTED:
             return super().get_latency(selected)
         return super().get_latency(op, *selected)
 
 
 @pytest.mark.flash_mla_sparse_fwd_w8a8
 @pytest.mark.skipif(
-    not (HAS_FP8_MLA or sparse_int8_registered),
+    not (HAS_FP8_MLA or sparse_int8_registered or PPU_SPARSE_SUPPORTED),
     reason="Sparse W8A8 MLA backend is unavailable",
 )
 def test_flash_mla_sparse_fwd_w8a8(request):
