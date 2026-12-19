@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from typing import Generator
 
 import pytest
@@ -21,7 +22,10 @@ import flaggems_vllm
 
 from . import base
 
-torch_npu = pytest.importorskip("torch_npu")
+ON_ASCEND = flaggems_vllm.vendor_name == "ascend"
+ON_HYGON = flaggems_vllm.vendor_name == "hygon"
+if ON_ASCEND:
+    torch_npu = pytest.importorskip("torch_npu")
 
 # Production context: GLM-5.3-Flash-W8A8 serving profile (random 16k-in /
 # 1k-out @ 4-way concurrency, TP16 + EP16, MTP spec=3).  Shape source:
@@ -52,7 +56,7 @@ SHAPES = (
 class PagedScatterBenchmark(base.Benchmark):
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
-        self.shape_desc = "cache,n,bs"
+        self.shape_desc = "cache,n,bs" if ON_ASCEND else "B,N,BS,D"
 
     def set_shapes(self, shape_file_path=None):
         self.shapes = SHAPES
@@ -74,6 +78,11 @@ class PagedScatterBenchmark(base.Benchmark):
             slots[torch.randperm(n, device="cpu")[: n // 16].to(self.device)] = -1
             yield cache, slots, values, bs
 
+    def record_shapes(self, cache, slots, values, bs):
+        if ON_ASCEND:
+            return super().record_shapes(cache, slots, values, bs)
+        return (cache.shape[0], slots.numel(), bs, values.shape[-1])
+
 
 def _torch_scatter(cache, slots, values, bs):
     total = cache.shape[0] if bs == 1 else cache.shape[0] * bs
@@ -94,12 +103,59 @@ def _gems_scatter(cache, slots, values, bs):
     return out
 
 
+# On Hygon both sides scatter unique rows in place without cloning the multi-GiB
+# paged cache pool on every iteration.
+def _torch_scatter_hygon(cache, slots, values, bs):
+    if bs == 1:
+        valid = (slots >= 0) & (slots < cache.shape[0])
+        safe = torch.where(valid, slots, torch.zeros_like(slots))
+        row_zero = cache[0].clone()
+        sv = torch.where(valid.view(-1, 1), values, row_zero.unsqueeze(0))
+        rzm = valid & (slots == 0)
+        uz = torch.where(rzm.view(-1, 1), values, torch.zeros_like(values)).sum(dim=0)
+        ez = torch.where(rzm.any(), uz, row_zero)
+        cache[safe] = sv
+        cache[0].copy_(ez)
+        return
+    vals = values.reshape(values.shape[0], *cache.shape[2:])
+    valid = (slots >= 0) & (slots < cache.shape[0] * bs)
+    safe = torch.where(valid, slots, torch.zeros_like(slots))
+    bids = torch.div(safe, bs, rounding_mode="floor")
+    offs = torch.remainder(safe, bs)
+    row_mask = valid.view(-1, *([1] * (vals.ndim - 1)))
+    row_zero = cache[0, 0].clone()
+    sv = torch.where(row_mask, vals, row_zero.unsqueeze(0))
+    rzm = valid & (slots == 0)
+    uz = torch.where(
+        rzm.view(-1, *([1] * (vals.ndim - 1))), vals, torch.zeros_like(vals)
+    ).sum(dim=0)
+    ez = torch.where(rzm.any(), uz, row_zero)
+    cache[bids, offs] = sv
+    cache[0, 0].copy_(ez)
+
+
+def _gems_scatter_hygon(cache, slots, values, bs):
+    assert flaggems_vllm.paged_scatter_triton(cache, slots, values, bs)
+
+
 @pytest.mark.paged_scatter_triton
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="targets Ascend")
+@pytest.mark.skipif(
+    not (ON_ASCEND or ON_HYGON),
+    reason="targets Ascend and Hygon",
+)
 def test_paged_scatter_perf():
-    PagedScatterBenchmark(
+    if ON_ASCEND:
+        torch_op, gems_op = _torch_scatter, _gems_scatter
+    else:
+        torch_op, gems_op = _torch_scatter_hygon, _gems_scatter_hygon
+    bench = PagedScatterBenchmark(
         op_name="paged_scatter_triton",
-        torch_op=_torch_scatter,
-        gems_op=_gems_scatter,
+        torch_op=torch_op,
+        gems_op=gems_op,
         dtypes=[torch.bfloat16],
-    ).run()
+    )
+    if ON_HYGON:
+        bench.shape_desc += (
+            f" at GET_FLAGGEMS_VERSION={os.environ.get('GET_FLAGGEMS_VERSION', 'v0')}"
+        )
+    bench.run()
