@@ -1363,7 +1363,10 @@ def test_metax_int8_decode(topk, monkeypatch):
     w2 = torch.randint(
         -128, 128, (experts, hidden, intermediate), device=device, dtype=torch.int8
     )
-    ids = torch.arange(experts - 1, experts - topk - 1, -1, device=device)[None, :]
+    # Match the production router contract: int32 expert ids.
+    ids = torch.arange(
+        experts - 1, experts - topk - 1, -1, dtype=torch.int32, device=device
+    )[None, :]
     weights = torch.softmax(torch.randn(1, topk, device=device), dim=1)
     scales = torch.rand(experts, 2 * intermediate, 2, device=device) * 0.01
     s2 = torch.rand(experts, hidden, 1, device=device) * 0.01
