@@ -120,6 +120,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.gemma_rms_norm import gemma_rms_n
 from flaggems_vllm.runtime.backend._ascend.ops.group_list_cumsum import (
     group_list_cumsum,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.grouped_gemma_rmsnorm import (
+    grouped_gemma_rmsnorm,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.grouped_topk import grouped_topk
 from flaggems_vllm.runtime.backend._ascend.ops.hc_collapse import hc_collapse
 from flaggems_vllm.runtime.backend._ascend.ops.hc_combine import hc_combine
@@ -198,6 +201,8 @@ from flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_decode import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_prefill import (
     qsa_select_paged_prefill,
+from flaggems_vllm.runtime.backend._ascend.ops.qsa_sparse_paged_attention import (
+    qsa_sparse_paged_attention_vllm as qsa_sparse_paged_attention,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.quant_lightning_indexer import (
     quant_lightning_indexer,
@@ -334,6 +339,7 @@ __all__ = [
     "gdn_w8a16_int8",
     "gemma_rms_norm",
     "group_list_cumsum",
+    "grouped_gemma_rmsnorm",
     "grouped_topk",
     "hc_collapse",
     "hc_combine",
@@ -374,6 +380,7 @@ __all__ = [
     "qsa_prepare",
     "qsa_select_paged_decode",
     "qsa_select_paged_prefill",
+    "qsa_sparse_paged_attention",
     "quant_lightning_indexer",
     "quantize_and_insert_k_cache",
     "quantize_gdn_state_int8",

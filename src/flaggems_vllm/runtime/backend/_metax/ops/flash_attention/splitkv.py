@@ -26,6 +26,7 @@ from flaggems_vllm.ops.flash_kernel import (
     load_from_kvcache,
     softmax_rescale,
 )
+from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.runtime.backend._metax.ops.flash_attention.common import (
     tn_compile_scenario,
 )
@@ -598,7 +599,7 @@ def _packed_single_kv_decode(
     Q,
     K,
     V,
-    O,
+    out_ptr,
     L,
     USED,
     TABLE,
@@ -613,28 +614,41 @@ def _packed_single_kv_decode(
     TS: tl.constexpr,
     TOTAL,
     SCALE: tl.constexpr,
+    RAW_QO: tl.constexpr = False,
 ):
     bid = tl.program_id(0)
     head = tl.program_id(1)
     length = tl.load(USED + bid)
     if length > 1:
         return
+    if RAW_QO:
+        bid = bid.to(tl.int64)
+        Q += bid * QB + head * 8 * QH
+        out_ptr += bid * OB + head * 8 * OH
+        q_head_stride = QH
+        o_head_stride = OH
+    else:
+        Q += bid * QB + head * QH
+        out_ptr += bid * OB + head * OH
+        q_head_stride = QR
+        o_head_stride = OR
     dim = tl.arange(0, 256)
     rows = tl.arange(0, 8)
     value, lse = _single_token_kv_result(
-        Q + bid * QB + head * QH,
+        Q,
         K + head * KH,
         V + head * KH,
         TABLE + bid * TS,
         length,
-        QR,
+        q_head_stride,
         KP,
         SCALE,
     )
-    tl.store(
-        O + bid * OB + head * OH + rows[:, None] * OR + dim[None, :], value[None, :]
-    )
-    tl.store(L + head * TOTAL + bid * 8 + rows, lse)
+    tl.store(out_ptr + rows[:, None] * o_head_stride + dim[None, :], value[None, :])
+    if RAW_QO:
+        tl.store(L + (head * 8 + rows).to(tl.int64) * TOTAL + bid, lse)
+    else:
+        tl.store(L + head * TOTAL + bid * 8 + rows, lse)
 
 
 def launch_splitkv(
@@ -764,6 +778,51 @@ def launch_page16_decode(params, *, batch_size):
     return flash_varlen_splitkv_kernel[(1, batch_size, 1)](*args, **cfg)
 
 
+def try_page32_single_kv_decode(q, k, v, out, used, table, batch, scale):
+    if (
+        q.shape != (batch, 16, 256)
+        or k.ndim != 4
+        or k.shape[1:] != (32, 2, 256)
+        or k.stride() != v.stride()
+        or table.ndim != 2
+        or table.shape[0] != batch
+        or table.shape[1] == 0
+    ):
+        return None
+    device = q.device
+    with torch_device_fn.device(device):
+        if out is None:
+            out = torch.empty_like(q)
+        lse = torch.empty((16, batch), dtype=torch.float32, device=device)
+        if batch > 0:
+            _packed_single_kv_decode[(batch, 2)](
+                q,
+                k,
+                v,
+                out,
+                lse,
+                used,
+                table,
+                q.stride(0),
+                0,
+                q.stride(1),
+                out.stride(0),
+                0,
+                out.stride(1),
+                k.stride(0),
+                k.stride(2),
+                table.stride(0),
+                batch,
+                scale,
+                RAW_QO=True,
+                num_warps=1,
+            )
+        philox_args = torch.empty((2,), dtype=torch.int64, device=device)
+        unused = torch.empty((), dtype=torch.int64, device=device)
+        p = torch.empty((), device=device)
+    return out, q, k, v, lse, philox_args, unused, p
+
+
 def launch_page32_gqa8_decode(params):
     args = tuple(getattr(params, key) for key in params.__slots__)
     return flash_varlen_splitkv_kernel[(1, params.b, params.h)](
@@ -834,7 +893,10 @@ def launch_d256_tn_splitkv(
         raise ValueError("Async-TN Split-KV requires varlen Q prefix sums")
     if params.cu_seqlens_k_ptr is None and params.seqused_k_ptr is None:
         raise ValueError("Async-TN Split-KV requires KV lengths")
-    split_limit = 128 if packed_decode else 32
+    single_short_q = (
+        page16_short_q and batch_size == 1 and total_q == max_seqlen_q <= 32
+    )
+    split_limit = 128 if packed_decode else 96 if single_short_q else 32
     if not 2 <= num_splits <= split_limit:
         raise ValueError(f"Async-TN Split-KV requires 2 to {split_limit} splits")
     if num_heads % params.h_hk_ratio != 0:
@@ -1192,7 +1254,11 @@ def _residual_worklist(
     UPPER: tl.constexpr,
     RATIO: tl.constexpr,
     BM: tl.constexpr,
+    prefill_desc=None,
+    MIXED_RESIDUAL: tl.constexpr = False,
 ):
+    if MIXED_RESIDUAL and tl.load(prefill_desc) < 0:
+        return
     bid = tl.program_id(0)
     b = tl.arange(0, R)
     start = tl.load(CU + b, b <= B, other=0)
@@ -1223,12 +1289,17 @@ def launch_d256_tn_compact_splitkv(
     num_splits,
     block_m=32,
     block_n=128,
+    short_cu=None,
+    prefill_desc=None,
 ):
     """Run packed partials and FP32 merge with a validated private tile."""
     assert (
-        params.block_size == 32
-        and params.h == params.h_hk_ratio == num_heads == 8
-        and (not params.seqlenq_ngroups_swapped)
+        (
+            (params.block_size, params.h, params.hk)
+            in ((32, 8, 1), (32, 16, 2), (16, 4, 1))
+        )
+        and params.h == num_heads
+        and not params.seqlenq_ngroups_swapped
     )
     packed_decode = (
         params.seqlenq_ngroups_swapped
@@ -1293,6 +1364,8 @@ def launch_d256_tn_compact_splitkv(
     head_programs = num_heads // params.h_hk_ratio
     original_out = params.o_ptr
     original_lse = params.softmax_lse_ptr
+    mixed_residual = prefill_desc is not None
+    cu_q = short_cu if mixed_residual else params.cu_seqlens_q_ptr
     out_splits = torch.empty(
         (num_splits, total_q, num_heads, 256),
         dtype=torch.float32,
@@ -1360,13 +1433,15 @@ def launch_d256_tn_compact_splitkv(
         )
         work = torch.empty((upper, 2), dtype=torch.int32, device=params.q_ptr.device)
         _residual_worklist[batch_size,](
-            params.cu_seqlens_q_ptr,
+            cu_q,
             work,
             batch_size,
             triton.next_power_of_2(batch_size + 1),
             upper,
             params.h_hk_ratio,
             cfg["BLOCK_M"],
+            prefill_desc=prefill_desc,
+            MIXED_RESIDUAL=mixed_residual,
             num_warps=1,
         )
         cfg["COMPACT_WORKLIST"] = True
@@ -1388,7 +1463,7 @@ def launch_d256_tn_compact_splitkv(
             out_splits.stride(2),
             params.scale_softmax,
             params.scale_softmax_log2,
-            params.cu_seqlens_q_ptr,
+            cu_q,
             params.cu_seqlens_k_ptr,
             params.seqused_k_ptr,
             params.is_cu_seqlens_k,
@@ -1401,6 +1476,9 @@ def launch_d256_tn_compact_splitkv(
             params.k_page_stride,
             params.v_ptr.stride(0),
             work,
+            mixed_prefill_desc=prefill_desc,
+            source_cu_q=params.cu_seqlens_q_ptr if mixed_residual else None,
+            MIXED_RESIDUAL=mixed_residual,
             **cfg,
         )
     merge = _d256_tn_compact_splitkv_merge_kernel[total_q, num_heads]
@@ -1417,6 +1495,10 @@ def launch_d256_tn_compact_splitkv(
         num_splits,
         triton.next_power_of_2(num_splits),
         256,
+        prefill_desc=prefill_desc,
+        prefill_q=params.seqlen_q if mixed_residual else 0,
+        output_total_q=params.total_q,
+        MIXED_RESIDUAL=mixed_residual,
         num_warps=4 if num_splits > 32 else 1,
         num_stages=1,
     )
@@ -1424,7 +1506,7 @@ def launch_d256_tn_compact_splitkv(
 
 
 @libentry()
-@triton.jit(do_not_specialize=["total_q"])
+@triton.jit(do_not_specialize=["total_q", "prefill_q", "output_total_q"])
 def _d256_tn_compact_splitkv_merge_kernel(
     out_ptr,
     lse_ptr,
@@ -1438,8 +1520,20 @@ def _d256_tn_compact_splitkv_merge_kernel(
     NUM_SPLITS: tl.constexpr,
     MAX_N_SPLITS: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    prefill_desc=None,
+    prefill_q=0,
+    output_total_q=0,
+    MIXED_RESIDUAL: tl.constexpr = False,
 ):
     q_idx = tl.program_id(0)
+    output_row = q_idx
+    if MIXED_RESIDUAL:
+        prefill_start = tl.load(prefill_desc + 1)
+        if prefill_start < 0:
+            return
+        output_row += tl.where(q_idx >= prefill_start, prefill_q, 0)
+    else:
+        output_total_q = total_q
     head_idx = tl.program_id(1)
     split_idx = tl.arange(0, MAX_N_SPLITS)
     split_mask = split_idx < NUM_SPLITS
@@ -1463,9 +1557,9 @@ def _d256_tn_compact_splitkv_merge_kernel(
         other=0.0,
     )
     out = tl.sum(weights[:, None] * split_out, axis=0)
-    out_offsets = q_idx * o_row_stride + head_idx * o_head_stride + col
+    out_offsets = output_row * o_row_stride + head_idx * o_head_stride + col
     tl.store(out_ptr + out_offsets, out, mask=col < d)
     merged_lse = tl.where(
         has_valid_lse, tl.log(safe_scale_sum) + safe_max_lse, float("-inf")
     )
-    tl.store(lse_ptr + head_idx * total_q + q_idx, merged_lse)
+    tl.store(lse_ptr + head_idx * output_total_q + output_row, merged_lse)
