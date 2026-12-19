@@ -476,7 +476,7 @@ _HYGON_PRODUCTION_AVAILABLE = None
 
 
 def _hygon_production_available():
-    """Return whether the vLLM-HCU production plugin can be imported."""
+    """Return whether a vLLM-HCU production MoE stack can be constructed."""
     global _HYGON_PRODUCTION_AVAILABLE
     if _HYGON_PRODUCTION_AVAILABLE is None:
         # The HCU production recipe selects AITER explicitly. Set the flags
@@ -488,7 +488,18 @@ def _hygon_production_available():
 
             _HYGON_PRODUCTION_AVAILABLE = True
         except Exception:
-            _HYGON_PRODUCTION_AVAILABLE = False
+            # vLLM 0.33 Hygon integrations use the hcu_adapter general
+            # plugin instead of the legacy vllm_hcu package. Load its
+            # runtime so FusedMoE can resolve the production backend; the
+            # layer is built with moe_backend="auto" below.
+            try:
+                import hcu_adapter  # noqa: F401
+                from vllm.plugins import load_general_plugins
+
+                load_general_plugins()
+                _HYGON_PRODUCTION_AVAILABLE = True
+            except Exception:
+                _HYGON_PRODUCTION_AVAILABLE = False
     return _HYGON_PRODUCTION_AVAILABLE
 
 
@@ -545,6 +556,8 @@ def _release_hygon_layer():
                 pass
     _CACHE["layer"] = None
     _CACHE["experts"] = None
+    _CACHE["hygon_struct"] = None
+    _CACHE["hygon_weight_key"] = None
     gc.collect()
     torch.cuda.empty_cache()
 
@@ -568,11 +581,12 @@ def _build_hygon_layer(num_experts, hidden_size, intermediate_size, topk, dtype)
         _CACHE["workspace_ready"] = True
 
     ctx = _make_synthetic_vllm_config()
-    # vLLM 0.29 exposes the backend on KernelConfig; older releases use the
-    # AITER environment flags set by _hygon_production_available().
+    # vLLM 0.33 + hcu_adapter resolves the production backend with auto;
+    # legacy vllm_hcu setups rely on the AITER flags set by
+    # _hygon_production_available().
     if hasattr(ctx, "kernel_config"):
         try:
-            ctx.kernel_config.moe_backend = "aiter"
+            ctx.kernel_config.moe_backend = "auto"
         except Exception:
             pass
 
@@ -615,9 +629,9 @@ def _build_hygon_layer(num_experts, hidden_size, intermediate_size, topk, dtype)
 
 
 def hygon_fused_moe_op(hidden_states, w1, w2, topk_weights, topk_ids):
-    """Run vLLM-HCU's production AITER MoE method."""
+    """Run vLLM-HCU's production MoE method."""
     if not _hygon_production_available():
-        raise RuntimeError("vLLM-HCU production plugin is not available")
+        raise RuntimeError("vLLM-HCU production stack is not available")
 
     from vllm.config import set_current_vllm_config
     from vllm.forward_context import set_forward_context
@@ -644,7 +658,12 @@ def hygon_fused_moe_op(hidden_states, w1, w2, topk_weights, topk_ids):
         _CACHE["hygon_weight_key"] = None
 
     experts = _CACHE["experts"]
-    weight_key = (w1.data_ptr(), w2.data_ptr(), hidden_states.dtype)
+    weight_key = (
+        hidden_states.shape[0],
+        w1.data_ptr(),
+        w2.data_ptr(),
+        hidden_states.dtype,
+    )
     if weight_key != _CACHE.get("hygon_weight_key"):
         with torch.device(hidden_states.device):
             with set_current_vllm_config(_CACHE["ctx"]):
@@ -884,6 +903,8 @@ class FusedMoEBenchmark(base.GenericBenchmarkExcluse1D):
                 _release_metax_layer()
             elif VENDOR == "ascend":
                 _release_ascend_layer()
+            elif VENDOR == "hygon":
+                _release_hygon_layer()
             yield from self.input_fn(shape, dtype, self.device)
 
     def set_shapes(self, shape_file_path=None):
