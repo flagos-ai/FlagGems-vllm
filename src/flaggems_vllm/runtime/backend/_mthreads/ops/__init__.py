@@ -101,6 +101,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._mthreads.ops.matmul_persistent import (
     matmul_persistent,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.megapreattention import (
+    megapreattention,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.mhc_pre_broadcast import (
     mhc_pre_broadcast,
 )
@@ -226,6 +229,7 @@ __all__ = [
     "mamba_mixer",
     "marlin_gemm",
     "matmul_persistent",
+    "megapreattention",
     "mhc_pre_broadcast",
     "moe_permute",
     "moe_unpermute",
