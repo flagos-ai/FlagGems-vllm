@@ -7,6 +7,7 @@
 #        bash tools/test_hygon_mamba2_moe_perm_unperm_kcache_quant.sh
 # Results: logs/hygon_four_ops_<Shanghai timestamp>_<pid>/
 # Correctness always uses the full matrix; LEVEL only affects performance.
+# BASE_DATA applies to Mamba and MoE. K-cache uses installed vLLM on this DCU.
 set -uo pipefail
 
 if (( $# != 0 )); then
@@ -23,7 +24,9 @@ cd "$repo_dir" || exit 1
 python_bin="${PYTHON:-python3}"
 level="${LEVEL:-comprehensive}"
 base_data="${BASE_DATA:-}"
-ops=(mamba_mixer2 moe_permute moe_unpermute quantize_and_insert_k_cache)
+equivalent_ops=(mamba_mixer2 moe_permute moe_unpermute)
+cache_op=quantize_and_insert_k_cache
+ops=("${equivalent_ops[@]}" "$cache_op")
 
 if [[ "$level" != comprehensive && "$level" != core ]]; then
     printf 'Invalid LEVEL: %s (expected comprehensive or core)\n' "$level" >&2
@@ -75,11 +78,15 @@ run_step() {
 }
 
 run_all() {
-    local result=0 op
+    local result=0 op baseline_ok=1
+    local -a ref_args baseline_args
     printf 'Repository: %s\nResults: %s\nPerformance level: %s\nNVIDIA baseline: %s\n' \
         "$repo_dir" "$run_dir" "$level" "${base_data:-$repo_dir/benchmark/base_data/}"
-    printf 'Correctness: full shared matrix, CPU reference, real Hygon candidate.\n'
-    printf 'Timing: no Graph; 10 warmup calls; mean of 50 device Event samples.\n'
+    printf 'K-cache: compare bytes and time installed vLLM vs FlagGems on the same Hygon DCU.\n'
+    printf 'K-cache speedup = mean vLLM latency / mean FlagGems latency.\n'
+    printf 'Mamba and MoE: CPU correctness reference and hardware-normalized NVIDIA performance.\n'
+    printf 'moe_unpermute uses triton.testing.do_bench with default ms budgets and median latency.\n'
+    printf 'The other three operators use 10 warmup calls and the mean of 50 device Event samples.\n'
     printf 'Equivalent speedup = baseline latency_ms / Hygon latency_ms / hardware factor.\n'
     printf 'Performance target: >= 0.9 (report only). Slower points are listed as BELOW_TARGET.\n'
 
@@ -126,16 +133,20 @@ PY
 
     # Separate processes isolate correctness reference fixtures and GPU failures.
     for op in "${ops[@]}"; do
+        ref_args=(--ref cpu)
+        if [[ "$op" == "$cache_op" ]]; then
+            ref_args=()
+        fi
         if ! run_step "correctness_$op" "$python_bin" -m pytest \
             -o addopts= -o "cache_dir=$run_dir/.pytest_cache" \
-            -v -s -ra --tb=long --maxfail=0 "tests/test_$op.py" --ref cpu \
+            -v -s -ra --tb=long --maxfail=0 "tests/test_$op.py" "${ref_args[@]}" \
             --record json --output "$run_dir/correctness_$op.json" \
             --junitxml "$run_dir/correctness_$op.xml"; then
             result=1
         fi
     done
 
-    if run_step baseline "$python_bin" - "$base_data" "${ops[@]}" <<'PYBASE'
+    if ! run_step baseline "$python_bin" - "$base_data" "${equivalent_ops[@]}" <<'PYBASE'
 import sys
 from benchmark.conftest import check_h100_baseline
 
@@ -143,24 +154,28 @@ for op in sys.argv[2:]:
     check_h100_baseline("hygon", sys.argv[1], op)
 PYBASE
     then
-        for op in "${ops[@]}"; do
-            if ! run_step "performance_$op" "$python_bin" -m pytest \
-                -o addopts= -o "cache_dir=$run_dir/.pytest_cache" \
-                -v -s -ra --tb=long --maxfail=0 "benchmark/test_$op.py" \
-                --mode kernel --level "$level" --warmup 10 --iter 50 --parallel 0 \
-                --base-data "$base_data" \
-                --record json --output "$run_dir/performance_$op.json" \
-                --junitxml "$run_dir/performance_$op.xml"; then
-                result=1
-            fi
-        done
-    else
+        baseline_ok=0
         result=1
-        printf 'Performance tests NOT RUN: NVIDIA baseline check failed.\n'
-        for op in "${ops[@]}"; do
-            printf 'performance_%s\tNOT_RUN\t0\t%s\n' "$op" "$run_dir/baseline.log" >> "$summary"
-        done
+        printf 'NVIDIA baseline check failed. Only the live K-cache benchmark will run.\n'
     fi
+    for op in "${ops[@]}"; do
+        if [[ "$op" == "$cache_op" ]]; then
+            baseline_args=()
+        elif (( ! baseline_ok )); then
+            printf 'performance_%s\tNOT_RUN\t0\t%s\n' "$op" "$run_dir/baseline.log" >> "$summary"
+            continue
+        else
+            baseline_args=(--base-data "$base_data")
+        fi
+        if ! run_step "performance_$op" "$python_bin" -m pytest \
+            -o addopts= -o "cache_dir=$run_dir/.pytest_cache" \
+            -v -s -ra --tb=long --maxfail=0 "benchmark/test_$op.py" \
+            --mode kernel --level "$level" --parallel 0 "${baseline_args[@]}" \
+            --record json --output "$run_dir/performance_$op.json" \
+            --junitxml "$run_dir/performance_$op.xml"; then
+            result=1
+        fi
+    done
 
     if ! run_step reports "$python_bin" - "$run_dir" "${ops[@]}" <<'PY'
 import csv
@@ -218,9 +233,16 @@ with (directory / "pytest_summary.tsv").open("w", newline="") as counts, (
             writer.writerow(row)
             print("\t".join(map(str, row)))
 
-# Read benchmark records, preserving each case's exact chip factor and timing.
+# Keep same-device vLLM ratios separate from hardware-normalized results.
 # Metrics live in details[].result[].shape_detail; error records can be direct.
-with (directory / "equivalent_speedup.tsv").open("w", newline="") as stream:
+with (directory / "equivalent_speedup.tsv").open("w", newline="") as stream, (
+    directory / "native_speedup.tsv"
+).open("w", newline="") as native_stream:
+    native_writer = csv.writer(native_stream, delimiter="\t")
+    native_writer.writerow((
+        "op", "case", "dtype", "device", "vllm_version", "vllm_latency_ms",
+        "gems_latency_ms", "speedup", "threshold", "status", "error",
+    ))
     writer = csv.writer(stream, delimiter="\t")
     writer.writerow((
         "op", "case", "dtype", "scratch", "h100_latency_ms", "hygon_latency_ms",
@@ -228,6 +250,7 @@ with (directory / "equivalent_speedup.tsv").open("w", newline="") as stream:
         "status", "error", "reference_chip", "baseline_latency_ms",
     ))
     for op in ops:
+        native = op == "quantize_and_insert_k_cache"
         measured = below = 0
         try:
             data = json.loads((directory / f"performance_{op}.json").read_text())
@@ -245,7 +268,7 @@ with (directory / "equivalent_speedup.tsv").open("w", newline="") as stream:
             for record in records:
                 if not isinstance(record, dict):
                     continue
-                speedup = record.get("normalized_speedup")
+                speedup = record.get("raw_speedup" if native else "normalized_speedup")
                 error = record.get("error_msg", "")
                 if speedup is None and not error:
                     continue
@@ -262,6 +285,14 @@ with (directory / "equivalent_speedup.tsv").open("w", newline="") as stream:
                 measured += valid
                 below += valid and speedup < threshold
                 incomplete |= status == "ERROR"
+                if native:
+                    native_writer.writerow((
+                        op, record.get("baseline_key", ""), record.get("dtype", ""),
+                        record.get("gpu", ""), record.get("environment", {}).get("vllm", ""),
+                        record.get("baseline_latency_ms", ""), record.get("gems_latency_ms", ""),
+                        speedup, threshold, status, error,
+                    ))
+                    continue
                 reference = record.get("reference_chip", "H100")
                 base_ms = record.get("baseline_latency_ms", record.get("h100_latency_ms", ""))
                 writer.writerow((
@@ -275,6 +306,7 @@ with (directory / "equivalent_speedup.tsv").open("w", newline="") as stream:
                 ))
         print(f"{op}: {measured} measured points, {below} below target")
         incomplete |= not measured
+print("Same-device vLLM speedups:", directory / "native_speedup.tsv")
 print("Equivalent speedups:", directory / "equivalent_speedup.tsv")
 print("Skip details:", directory / "skip_reasons.tsv")
 sys.exit(1 if incomplete else 0)
@@ -283,7 +315,7 @@ PY
         result=1
     fi
 
-    printf '\n===== Summary (counts: pytest_summary.tsv; ratios: equivalent_speedup.tsv) =====\n'
+    printf '\n===== Summary (pytest_summary.tsv, native_speedup.tsv, equivalent_speedup.tsv) =====\n'
     cat "$summary"
     printf '\nOverall exit code: %s\nResults: %s\n' "$result" "$run_dir"
     return "$result"

@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from flaggems_vllm.runtime.backend._hygon.FLA.chunk_kda_intra_token_parallel import (
+    chunk_kda_fwd_intra_token_parallel,
+)
 from flaggems_vllm.runtime.backend._hygon.FLA.fused_recurrent_kda_fwd import (
     fused_recurrent_kda_fwd,
 )
@@ -21,6 +24,7 @@ from flaggems_vllm.runtime.backend._hygon.FLA.fused_recurrent_kda_packed_decode 
 from flaggems_vllm.runtime.backend._hygon.FLA.fused_sigmoid_gating_delta_rule_update import (
     fused_sigmoid_gating_delta_rule_update,
 )
+from flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8 import megamoe_fp8
 from flaggems_vllm.runtime.backend._hygon.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
 )
@@ -35,6 +39,19 @@ from flaggems_vllm.runtime.backend._hygon.ops.deepseek_v4_attention_fused_q_kv_r
     fused_q_kv_rmsnorm,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.dsv41_o_proj import dsv41_o_proj
+from flaggems_vllm.runtime.backend._hygon.ops.flash_mla import flash_mla
+from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_sparse_fwd_w8a8_int8 import (
+    flash_mla_sparse_fwd_w8a8_int8,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_sparse_fwd_w8a8_int8 import (
+    flash_mla_sparse_fwd_w8a8_int8 as flash_mla_sparse_fwd_w8a8,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache import (
+    flash_mla_with_kvcache,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache_w8a8 import (
+    flash_mla_with_kvcache_w8a8,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.fused_add_rms_norm import (
     fused_add_rms_norm,
 )
@@ -44,11 +61,20 @@ from flaggems_vllm.runtime.backend._hygon.ops.fused_deepseek_v4_kv_rope_insert i
 from flaggems_vllm.runtime.backend._hygon.ops.fused_indexer_weight_scale import (
     fused_indexer_weight_scale,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.fused_kda_gate_chunk_cumsum import (
+    fused_kda_gate_chunk_cumsum,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.fused_kimi_k3_mla_decode_q_concat_kv_cache_insert import (
+    fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.fused_kimi_k3_mla_key_concat_ds_mla_insert import (
     fused_kimi_k3_mla_key_concat_ds_mla_insert,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.fused_kimi_k3_mla_key_concat_kv_cache_insert import (
     fused_kimi_k3_mla_key_concat_kv_cache_insert,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
+    fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.fused_mla_kv_concat import (
     fused_mla_kv_concat,
@@ -68,6 +94,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.fused_qk_rmsnorm_rope_gate import 
     fused_qk_rmsnorm_rope_gate,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.gate_sigmoid_mul import gate_sigmoid_mul
+from flaggems_vllm.runtime.backend._hygon.ops.gather_conv_state import gather_conv_state
 from flaggems_vllm.runtime.backend._hygon.ops.gdn_w8a16 import (
     chunk_gated_delta_rule_w8a16,
 )
@@ -90,12 +117,18 @@ from flaggems_vllm.runtime.backend._hygon.ops.hyperconnection import (
 )
 from flaggems_vllm.runtime.backend._hygon.ops.ihc_pre import ihc_pre, triton_ihc_pre
 from flaggems_vllm.runtime.backend._hygon.ops.int8_einsum import int8_einsum
+from flaggems_vllm.runtime.backend._hygon.ops.kda_gate_cumsum_triton import (
+    kda_gate_cumsum_triton,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.lightning_indexer import lightning_indexer
 from flaggems_vllm.runtime.backend._hygon.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._hygon.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._hygon.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._hygon.ops.matmul_persistent import matmul_persistent
-from flaggems_vllm.runtime.backend._hygon.ops.megamoe import megamoe_int8
+from flaggems_vllm.runtime.backend._hygon.ops.megamoe import (
+    megamoe_int8,
+    prepare_megamoe_int8,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._hygon.ops.moe_permute import moe_permute
 from flaggems_vllm.runtime.backend._hygon.ops.moe_unpermute import moe_unpermute
@@ -111,6 +144,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.ple_state import ple_state_scatter
 from flaggems_vllm.runtime.backend._hygon.ops.qsa import qwen4_store_qsa_kv_rows
 from flaggems_vllm.runtime.backend._hygon.ops.qsa_mqa import qwen4_qsa_mqa_paged_dot
 from flaggems_vllm.runtime.backend._hygon.ops.qsa_prepare import qsa_prepare
+from flaggems_vllm.runtime.backend._hygon.ops.qsa_sparse_paged_attention import (
+    qsa_sparse_paged_attention_vllm as qsa_sparse_paged_attention,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.quantize_and_insert_k_cache import (
     quantize_and_insert_k_cache,
 )
@@ -118,12 +154,19 @@ from flaggems_vllm.runtime.backend._hygon.ops.run_kda_projection_overlap import 
     run_kda_projection_overlap,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.scaled_int8_quant import scaled_int8_quant
+from flaggems_vllm.runtime.backend._hygon.ops.scatter_conv_state import (
+    scatter_conv_state,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.silu_and_mul_quant import (
     silu_and_mul_quant,
     silu_and_mul_quant_out,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
     split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.swiglu import (
+    swiglu,
+    try_swiglu_with_activation_rounding_,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.thinking_budget import (
     apply_thinking_budget,
@@ -132,6 +175,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.topk_softplus_sqrt import (
     topk_softplus_sqrt,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.triton_scaled_mm import triton_scaled_mm
+from flaggems_vllm.runtime.backend._hygon.ops.try_low_latency_gemm import (
+    try_low_latency_gemm,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.w8a8_block_int8_bmm import (
     w8a8_block_int8_bmm,
 )
@@ -142,16 +188,25 @@ __all__ = [
     "build_flashinfer_mixed_sparse_indices",
     "chunk_gated_delta_rule_w8a16",
     "chunk_gated_delta_rule_w8a16_int8",
+    "chunk_kda_fwd_intra_token_parallel",
     "compute_topk_scores",
     "cooperative_topk",
     "deep_gemm_fp8_o_proj",
     "dsv41_o_proj",
+    "flash_mla",
+    "flash_mla_sparse_fwd_w8a8",
+    "flash_mla_sparse_fwd_w8a8_int8",
+    "flash_mla_with_kvcache",
+    "flash_mla_with_kvcache_w8a8",
     "fused_add_rms_norm",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
+    "fused_kda_gate_chunk_cumsum",
+    "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
     "fused_kimi_k3_mla_key_concat_kv_cache_insert",
+    "fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "fused_mla_kv_concat",
     "fused_norm_rope",
     "fused_q",
@@ -163,6 +218,7 @@ __all__ = [
     "fused_recurrent_kda_packed_decode",
     "fused_sigmoid_gating_delta_rule_update",
     "gate_sigmoid_mul",
+    "gather_conv_state",
     "gdn_w8a16",
     "gdn_w8a16_int8",
     "gemma_rms_norm",
@@ -171,10 +227,12 @@ __all__ = [
     "hc_silu",
     "ihc_pre",
     "int8_einsum",
+    "kda_gate_cumsum_triton",
     "lightning_indexer",
     "mamba_mixer",
     "marlin_gemm",
     "matmul_persistent",
+    "megamoe_fp8",
     "megamoe_int8",
     "mhc_pre_broadcast",
     "moe_permute",
@@ -183,7 +241,9 @@ __all__ = [
     "persistent_topk",
     "ple_conv",
     "ple_state_scatter_",
+    "prepare_megamoe_int8",
     "qsa_prepare",
+    "qsa_sparse_paged_attention",
     "quantize_and_insert_k_cache",
     "quantize_gdn_state_int8",
     "qwen4_compress_norm_mrope_store_groups",
@@ -192,13 +252,17 @@ __all__ = [
     "qwen4_store_qsa_kv_rows",
     "run_kda_projection_overlap",
     "scaled_int8_quant",
+    "scatter_conv_state",
     "silu_and_mul_quant",
     "silu_and_mul_quant_out",
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
+    "swiglu",
     "topk_softplus_sqrt",
     "triton_ihc_pre",
     "triton_scaled_mm",
+    "try_low_latency_gemm",
+    "try_swiglu_with_activation_rounding_",
     "w8a8_block_int8_bmm",
     "w8a8_block_matmul",
 ]
@@ -220,10 +284,10 @@ from flaggems_vllm.runtime.backend._hygon.ops.fused_deepseek_v4_qnorm_rope_kv_ro
 from flaggems_vllm.runtime.backend._hygon.ops.fused_inv_rope_fp8_quant import (  # noqa: E402
     fused_inv_rope_fp8_quant,
 )
-from flaggems_vllm.runtime.backend._hygon.ops.fused_marlin_moe import (  # noqa: F401
+from flaggems_vllm.runtime.backend._hygon.ops.fused_marlin_moe import (  # noqa: E402
     fused_marlin_moe,
 )
-from flaggems_vllm.runtime.backend._hygon.ops.moe_sum import moe_sum  # noqa: F401
+from flaggems_vllm.runtime.backend._hygon.ops.moe_sum import moe_sum  # noqa: E402
 from flaggems_vllm.runtime.backend._hygon.ops.top_k_per_row_decode import (  # noqa: E402
     top_k_per_row_decode,
 )

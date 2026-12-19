@@ -1118,6 +1118,9 @@ def lightning_indexer(
             REQ_NUM=req_num,
             TOP_K=sparse_count,
             multibuffer=False,
+            # Keep tl.where elementwise. Slice lowering can retain indices
+            # from the previous row when the valid key count decreases.
+            enable_select_analysis=False,
         )
         return output, values
 

@@ -54,7 +54,18 @@ from flaggems_vllm.ops.qwen4.qsa_sparse_paged_attention import (
     qsa_sparse_paged_attention,
 )
 
-if _runtime.device.vendor_name == "thead":
+if _runtime.device.vendor_name == "ascend":
+    # Load the validation module before binding the public name. A later
+    # first import of the same-named submodule would replace the function.
+    from flaggems_vllm.ops.qwen4.grouped_gemma_rmsnorm import (  # noqa: F401
+        _validate_grouped_gemma_rmsnorm_inputs,
+    )
+    from flaggems_vllm.runtime.backend._ascend.ops.grouped_gemma_rmsnorm import (
+        grouped_gemma_rmsnorm,
+    )
+elif _runtime.device.vendor_name == "mthreads":
+    from flaggems_vllm.runtime.backend._mthreads.ops import grouped_gemma_rmsnorm
+elif _runtime.device.vendor_name == "thead":
     from flaggems_vllm.runtime.backend._thead.ops import grouped_gemma_rmsnorm
 else:
     from flaggems_vllm.ops.qwen4.grouped_gemma_rmsnorm import grouped_gemma_rmsnorm

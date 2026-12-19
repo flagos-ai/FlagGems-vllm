@@ -15,14 +15,22 @@ from ._hc_utils import _load_f32, _store_f32
 def _prune_hc_gate_mix_configs(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
     narrow = any(dtype is not None for dtype in args["DTYPES"])
-    block_m = 1 if narrow else 8
-    return [config for config in configs if config.kwargs["BLOCK_M"] == block_m]
+    n = args["SPEC"][0]
+    small = n <= 2 and args["X"].dtype == args["G"].dtype == torch.bfloat16
+    block_m = 1 if narrow or small else 8
+    block_h = 256 if narrow else 512
+    return [
+        config
+        for config in configs
+        if config.kwargs["BLOCK_M"] == block_m and config.kwargs["BLOCK_H"] == block_h
+    ]
 
 
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("hc_gate_mix_ascend"),
     prune_configs_by={"early_config_prune": _prune_hc_gate_mix_configs},
+    cache_version=1,
     key=["SPEC", "DTYPES"],
     strategy=[repr, repr],
     rep=20,
