@@ -247,15 +247,13 @@ ops:
 - id: causal_conv1d_fn
   description: 'Causal depthwise conv1d prefill for vLLM continuous batching with
 
-    variable-length sequences. The Ascend A5 path reads a [channels, tokens]
+    variable-length sequences across Ascend A5 and Hygon DCU. Reads a
 
-    input in either supported stride layout, [channels, width] weights,
+    [channels, tokens] input, [channels, width] weights, optional bias and
 
-    optional bias and cached history; it returns same-shape activations and
+    cached history; returns same-shape activations and updates the convolution
 
-    updates the convolution state cache. It supports BF16/FP16 input and
-
-    matching state dtypes, with FP32 accumulation in the kernel.
+    state cache in place with FP32 accumulation.
 
     '
   for:
@@ -263,6 +261,7 @@ ops:
   labels:
   - fused
   - vLLM
+  - tle
   kind:
   - NeuralNetwork
   stages:
