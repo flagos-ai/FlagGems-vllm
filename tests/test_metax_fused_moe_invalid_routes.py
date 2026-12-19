@@ -18,9 +18,7 @@ import torch
 import flaggems_vllm as gems
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.runtime.backend._metax.ops.fused_moe import _fused_experts_impl
-from flaggems_vllm.runtime.backend._metax.ops.moe_sum import (
-    moe_sum as metax_moe_sum,
-)
+from flaggems_vllm.runtime.backend._metax.ops.moe_sum import moe_sum as metax_moe_sum
 
 pytestmark = [
     pytest.mark.fused_experts_impl,
@@ -41,9 +39,9 @@ def qwen_weights():
         device=device,
         dtype=torch.bfloat16,
     ) * (QWEN_H**-0.5)
-    w2 = torch.randn(
-        QWEN_E, QWEN_H, QWEN_I, device=device, dtype=torch.bfloat16
-    ) * (QWEN_I**-0.5)
+    w2 = torch.randn(QWEN_E, QWEN_H, QWEN_I, device=device, dtype=torch.bfloat16) * (
+        QWEN_I**-0.5
+    )
     return w1, w2
 
 
@@ -106,9 +104,7 @@ def test_metax_moe_sum_masks_invalid_routes_generic_shape():
         ((0, 1, -1, 10), (-1, -1, -1, -1)), dtype=torch.int32, device=device
     )
     valid = (ids >= 0) & (ids < 8)
-    values.copy_(
-        torch.where(valid[..., None], torch.full_like(values, 2.0), values)
-    )
+    values.copy_(torch.where(valid[..., None], torch.full_like(values, 2.0), values))
     out = torch.full((m, hidden), float("nan"), dtype=values.dtype, device=device)
     metax_moe_sum(values, out, None, ids, 8)
     expected = (valid.sum(dim=1, keepdim=True) * 2.0).expand(m, hidden).to(out.dtype)
@@ -142,12 +138,8 @@ def test_metax_fused_experts_invalid_routes(num_tokens, qwen_weights):
     device = gems.device
     w1, w2 = qwen_weights
     torch.manual_seed(100 + num_tokens)
-    hidden = (
-        torch.randn(num_tokens, QWEN_H, device=device, dtype=torch.bfloat16) * 0.5
-    )
-    logits = torch.randn(
-        num_tokens, QWEN_E, device=device, dtype=torch.bfloat16
-    )
+    hidden = torch.randn(num_tokens, QWEN_H, device=device, dtype=torch.bfloat16) * 0.5
+    logits = torch.randn(num_tokens, QWEN_E, device=device, dtype=torch.bfloat16)
     probs = torch.softmax(logits.float(), dim=-1)
     topk_weights, topk_ids = torch.topk(probs, QWEN_TOPK, dim=-1)
     topk_weights = (topk_weights / topk_weights.sum(dim=-1, keepdim=True)).to(
@@ -201,9 +193,7 @@ def test_metax_fused_experts_invalid_routes(num_tokens, qwen_weights):
     ref = _valid_route_reference(hidden, w1, w2, topk_weights, topk_ids)
     all_invalid = ~(topk_ids >= 0).any(dim=1)
     if all_invalid.any():
-        assert torch.equal(
-            result[all_invalid], torch.zeros_like(result[all_invalid])
-        )
+        assert torch.equal(result[all_invalid], torch.zeros_like(result[all_invalid]))
     valid_rows = ~all_invalid
     atol = max(1e-2, ref[valid_rows].abs().max().item() * 1e-5)
     torch.testing.assert_close(

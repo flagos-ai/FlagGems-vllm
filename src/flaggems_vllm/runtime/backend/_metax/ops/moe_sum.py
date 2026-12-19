@@ -118,9 +118,7 @@ def moe_sum(
             return generic_moe_sum(input, output)
         # The generic kernel masks route < 0 only; an identity map also
         # rejects out-of-range positive ids.
-        expert_map = torch.arange(
-            num_experts, dtype=torch.int32, device=input.device
-        )
+        expert_map = torch.arange(num_experts, dtype=torch.int32, device=input.device)
         return generic_moe_sum(input, output, topk_ids, expert_map)
     if router_weights is not None:
         assert router_weights.shape == input.shape[:2]
