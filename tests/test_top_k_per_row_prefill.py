@@ -266,12 +266,8 @@ def test_top_k_per_row_prefill_sampled_route_mixed_row_lengths():
     top_k = 512
 
     logits = torch.randn(num_rows, vocab_size, device=device, dtype=torch.float32)
-    row_starts = torch.tensor(
-        [0, 200, 800, 0], dtype=torch.int32, device=device
-    )
-    row_ends = torch.tensor(
-        [100, 712, 1313, 16385], dtype=torch.int32, device=device
-    )
+    row_starts = torch.tensor([0, 200, 800, 0], dtype=torch.int32, device=device)
+    row_ends = torch.tensor([100, 712, 1313, 16385], dtype=torch.int32, device=device)
     stride0 = logits.stride(0)
     stride1 = logits.stride(1)
 
