@@ -50,14 +50,14 @@ def _conv_body(
     T,
     WIDTH: tl.constexpr,
     HISTORY: tl.constexpr,
-    SX_REQ: tl.constexpr,
-    SX_D: tl.constexpr,
+    SX_REQ,
+    SX_D,
     SX_T: tl.constexpr,
-    SO_REQ: tl.constexpr,
-    SO_D: tl.constexpr,
+    SO_REQ,
+    SO_D,
     SO_T: tl.constexpr,
-    SS_REQ: tl.constexpr,
-    SS_D: tl.constexpr,
+    SS_REQ,
+    SS_D,
     SS_T: tl.constexpr,
     SW_D: tl.constexpr,
     SW_T: tl.constexpr,
@@ -172,7 +172,9 @@ def _conv_body(
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=["T", "SX_REQ", "SX_D", "SO_REQ", "SO_D", "SS_REQ", "SS_D"]
+)
 def _conv_kernel(
     X,
     W,
@@ -186,14 +188,14 @@ def _conv_kernel(
     T,
     WIDTH: tl.constexpr,
     HISTORY: tl.constexpr,
-    SX_REQ: tl.constexpr,
-    SX_D: tl.constexpr,
+    SX_REQ,
+    SX_D,
     SX_T: tl.constexpr,
-    SO_REQ: tl.constexpr,
-    SO_D: tl.constexpr,
+    SO_REQ,
+    SO_D,
     SO_T: tl.constexpr,
-    SS_REQ: tl.constexpr,
-    SS_D: tl.constexpr,
+    SS_REQ,
+    SS_D,
     SS_T: tl.constexpr,
     SW_D: tl.constexpr,
     SW_T: tl.constexpr,
@@ -243,6 +245,238 @@ def _conv_kernel(
         BLOCK_D,
         BW,
     )
+
+
+@libentry()
+@triton.jit(do_not_specialize=["SX_D", "SO_D", "SS_REQ", "SS_D"])
+def _conv_prefill_tiled_kernel(
+    X,
+    W,
+    BIAS,
+    STATE,
+    CU,
+    SLOTS,
+    INITIAL,
+    OUT,
+    D: tl.constexpr,
+    SX_D,
+    SO_D,
+    SS_REQ,
+    SS_D,
+    SS_T: tl.constexpr,
+    SW_D: tl.constexpr,
+    SW_T: tl.constexpr,
+    HAS_SLOTS: tl.constexpr,
+    HAS_INITIAL: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    SILU: tl.constexpr,
+    PAD: tl.constexpr,
+    NULL: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+):
+    req = tl.program_id(0)
+    tile = tl.program_id(1)
+    ch0 = tile * BLOCK_D
+    ch = ch0 + tl.arange(0, BLOCK_D)
+    ch_mask = ch < D
+    start = tl.load(CU + req).to(tl.int32)
+    end = tl.load(CU + req + 1).to(tl.int32)
+    length = end - start
+    if length > 0:
+        slot = tl.load(SLOTS + req).to(tl.int32) if HAS_SLOTS else req
+        # Multiply i32 predicates rather than combining with `&` before `if`
+        # to avoid evcc -Werror,-Wbitwise-conditional-parentheses.
+        valid_i = (
+            (slot >= 0).to(tl.int32)
+            * (slot != PAD).to(tl.int32)
+            * (slot != NULL).to(tl.int32)
+        )
+        if valid_i != 0:
+            use_state = tl.load(INITIAL + req) if HAS_INITIAL else True
+            st_slot_base = STATE + slot.to(tl.int64) * SS_REQ
+            st_ptrs = st_slot_base + ch * SS_D
+            h0 = tl.where(
+                use_state,
+                tl.load(st_ptrs + 0 * SS_T, mask=ch_mask & use_state, other=0).to(
+                    tl.float32
+                ),
+                0.0,
+            )
+            h1 = tl.where(
+                use_state,
+                tl.load(st_ptrs + 1 * SS_T, mask=ch_mask & use_state, other=0).to(
+                    tl.float32
+                ),
+                0.0,
+            )
+            h2 = tl.where(
+                use_state,
+                tl.load(st_ptrs + 2 * SS_T, mask=ch_mask & use_state, other=0).to(
+                    tl.float32
+                ),
+                0.0,
+            )
+            w0 = tl.load(W + ch * SW_D + 0 * SW_T, mask=ch_mask, other=0).to(tl.float32)
+            w1 = tl.load(W + ch * SW_D + 1 * SW_T, mask=ch_mask, other=0).to(tl.float32)
+            w2 = tl.load(W + ch * SW_D + 2 * SW_T, mask=ch_mask, other=0).to(tl.float32)
+            w3 = tl.load(W + ch * SW_D + 3 * SW_T, mask=ch_mask, other=0).to(tl.float32)
+            if HAS_BIAS:
+                bias_val = tl.load(BIAS + ch, mask=ch_mask, other=0).to(tl.float32)
+
+            x_seq_base = X + start
+            o_seq_base = OUT + start
+
+            # Prologue: first 3 tokens consume initial history (h0, h1, h2) so
+            # every subsequent tiled block_ptr offset (tile_off - 3) is >= 0.
+            x_t0 = (
+                tl.load(x_seq_base + ch * SX_D, mask=ch_mask, other=0)
+                .to(STATE.dtype.element_ty)
+                .to(tl.float32)
+            )
+            r0 = h0 * w0 + h1 * w1 + h2 * w2 + x_t0 * w3
+            if HAS_BIAS:
+                r0 += bias_val
+            if SILU:
+                r0 = r0 / (1.0 + tl.exp(-r0))
+            tl.store(
+                o_seq_base + ch * SO_D,
+                r0.to(STATE.dtype.element_ty).to(OUT.dtype.element_ty),
+                mask=ch_mask,
+            )
+            if length > 1:
+                x_t1 = (
+                    tl.load(x_seq_base + ch * SX_D + 1, mask=ch_mask, other=0)
+                    .to(STATE.dtype.element_ty)
+                    .to(tl.float32)
+                )
+                r1 = h1 * w0 + h2 * w1 + x_t0 * w2 + x_t1 * w3
+                if HAS_BIAS:
+                    r1 += bias_val
+                if SILU:
+                    r1 = r1 / (1.0 + tl.exp(-r1))
+                tl.store(
+                    o_seq_base + ch * SO_D + 1,
+                    r1.to(STATE.dtype.element_ty).to(OUT.dtype.element_ty),
+                    mask=ch_mask,
+                )
+                if length > 2:
+                    x_t2 = (
+                        tl.load(x_seq_base + ch * SX_D + 2, mask=ch_mask, other=0)
+                        .to(STATE.dtype.element_ty)
+                        .to(tl.float32)
+                    )
+                    r2 = h2 * w0 + x_t0 * w1 + x_t1 * w2 + x_t2 * w3
+                    if HAS_BIAS:
+                        r2 += bias_val
+                    if SILU:
+                        r2 = r2 / (1.0 + tl.exp(-r2))
+                    tl.store(
+                        o_seq_base + ch * SO_D + 2,
+                        r2.to(STATE.dtype.element_ty).to(OUT.dtype.element_ty),
+                        mask=ch_mask,
+                    )
+
+            for tile_off in range(3, length, BLOCK_T):
+                p_x0 = tl.make_block_ptr(
+                    base=x_seq_base,
+                    shape=(D, length),
+                    strides=(SX_D, 1),
+                    offsets=(ch0, tile_off),
+                    block_shape=(BLOCK_D, BLOCK_T),
+                    order=(1, 0),
+                )
+                p_xm1 = tl.make_block_ptr(
+                    base=x_seq_base,
+                    shape=(D, length),
+                    strides=(SX_D, 1),
+                    offsets=(ch0, tile_off - 1),
+                    block_shape=(BLOCK_D, BLOCK_T),
+                    order=(1, 0),
+                )
+                p_xm2 = tl.make_block_ptr(
+                    base=x_seq_base,
+                    shape=(D, length),
+                    strides=(SX_D, 1),
+                    offsets=(ch0, tile_off - 2),
+                    block_shape=(BLOCK_D, BLOCK_T),
+                    order=(1, 0),
+                )
+                p_xm3 = tl.make_block_ptr(
+                    base=x_seq_base,
+                    shape=(D, length),
+                    strides=(SX_D, 1),
+                    offsets=(ch0, tile_off - 3),
+                    block_shape=(BLOCK_D, BLOCK_T),
+                    order=(1, 0),
+                )
+                x0 = (
+                    tl.load(p_x0, boundary_check=(0, 1), padding_option="zero")
+                    .to(STATE.dtype.element_ty)
+                    .to(tl.float32)
+                )
+                xm1 = (
+                    tl.load(p_xm1, boundary_check=(0, 1), padding_option="zero")
+                    .to(STATE.dtype.element_ty)
+                    .to(tl.float32)
+                )
+                xm2 = (
+                    tl.load(p_xm2, boundary_check=(0, 1), padding_option="zero")
+                    .to(STATE.dtype.element_ty)
+                    .to(tl.float32)
+                )
+                xm3 = (
+                    tl.load(p_xm3, boundary_check=(0, 1), padding_option="zero")
+                    .to(STATE.dtype.element_ty)
+                    .to(tl.float32)
+                )
+                res = (
+                    xm3 * w0[:, None]
+                    + xm2 * w1[:, None]
+                    + xm1 * w2[:, None]
+                    + x0 * w3[:, None]
+                )
+                if HAS_BIAS:
+                    res += bias_val[:, None]
+                if SILU:
+                    res = res / (1.0 + tl.exp(-res))
+                res_out = res.to(STATE.dtype.element_ty).to(OUT.dtype.element_ty)
+                p_out = tl.make_block_ptr(
+                    base=o_seq_base,
+                    shape=(D, length),
+                    strides=(SO_D, 1),
+                    offsets=(ch0, tile_off),
+                    block_shape=(BLOCK_D, BLOCK_T),
+                    order=(1, 0),
+                )
+                tl.store(p_out, res_out, boundary_check=(0, 1))
+
+            for tap in tl.static_range(3):
+                pos = length - 3 + tap
+                if pos >= 0:
+                    val = tl.load(
+                        x_seq_base + ch * SX_D + pos,
+                        mask=ch_mask,
+                        other=0,
+                    ).to(STATE.dtype.element_ty)
+                elif pos == -1:
+                    val = h2.to(STATE.dtype.element_ty)
+                else:
+                    val = h1.to(STATE.dtype.element_ty)
+                tl.store(st_ptrs + tap * SS_T, val, mask=ch_mask)
+        else:
+            o_seq_base = OUT + start
+            zeros = tl.zeros((BLOCK_D, BLOCK_T), dtype=OUT.dtype.element_ty)
+            for tile_off in range(0, length, BLOCK_T):
+                p_out = tl.make_block_ptr(
+                    base=o_seq_base,
+                    shape=(D, length),
+                    strides=(SO_D, 1),
+                    offsets=(ch0, tile_off),
+                    block_shape=(BLOCK_D, BLOCK_T),
+                    order=(1, 0),
+                )
+                tl.store(p_out, zeros, boundary_check=(0, 1))
 
 
 def _layout_strides(tensor, mode, varlen):
@@ -334,6 +568,45 @@ def _launch(
     sx = _layout_strides(x, mode, varlen)
     so = _layout_strides(out, mode, varlen)
     if requests and dim and x.numel():
+        use_tiled_prefill = (
+            mode == "prefill"
+            and varlen
+            and width == 4
+            and sx[2] == 1
+            and so[2] == 1
+            and x.numel() < (1 << 31)
+            and state.stride(1) * dim < (1 << 31)
+        )
+        if use_tiled_prefill:
+            _conv_prefill_tiled_kernel[(requests, triton.cdiv(dim, 32))](
+                x,
+                weight,
+                bias,
+                state,
+                starts,
+                slots,
+                initial,
+                out,
+                dim,
+                sx[1],
+                so[1],
+                state.stride(0),
+                state.stride(1),
+                state.stride(2),
+                weight.stride(0),
+                weight.stride(1),
+                slots is not None,
+                initial is not None,
+                bias is not None,
+                activation is True or activation in ("silu", "swish"),
+                pad,
+                null,
+                BLOCK_D=32,
+                BLOCK_T=128,
+                num_warps=1,
+                num_stages=1,
+            )
+            return out
         _conv_kernel[(requests, triton.cdiv(dim, 32))](
             x,
             weight,

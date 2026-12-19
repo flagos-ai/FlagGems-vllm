@@ -42,6 +42,7 @@ import triton.language as tl
 from flag_gems.runtime.backend._evas.utils.double_die import (
     copy_to_die,
     is_double_die_enabled,
+    is_stream_capturing,
     replicate_to_dies,
 )
 from flag_gems.runtime.backend._evas.utils.fp8 import float32_to_fp8e4m3_rne
@@ -689,11 +690,11 @@ def _fused_moe_projection_body(
                 acc_up += bias_up[None, :]
 
         if MUL_ROUTED_WEIGHT:
-            if PRESORTED_C:
+            if NAIVE_SINGLE_ROW or (PRESORTED_C and BLOCK_SIZE_M == 1):
+                rw_bcast = tl.load(topk_weights_ptr + pid_m)
+            elif PRESORTED_C:
                 route_weight = tl.load(topk_weights_ptr + offs_token_id)
                 rw_bcast = route_weight[:, None]
-            elif NAIVE_SINGLE_ROW:
-                rw_bcast = tl.load(topk_weights_ptr + pid_m)
             else:
                 route_weight = tl.load(
                     topk_weights_ptr + offs_token,
@@ -1078,6 +1079,7 @@ def get_default_config(
     if gemm_stage not in ("gemm1", "gemm2"):
         raise ValueError(f"Unsupported MoE GEMM stage: {gemm_stage}")
     is_fp8_w8a8 = dtype == "fp8_w8a8"
+    is_half = dtype in ("bf16", "fp16")
     if block_shape is not None and (not is_fp8_w8a8 or list(block_shape) != [128, 128]):
         raise NotImplementedError(
             "EVAS MoE supports only FP8 W8A8 with block_shape=[128, 128]"
@@ -1089,19 +1091,28 @@ def get_default_config(
             f"EVAS simplified MoE requires {gemm_stage} N to have a "
             f"power-of-two divisor of at least 16, got N={N}"
         )
-    max_block_k = 128 if is_fp8_w8a8 else _EVAS_MAX_BLOCK_SIZE_K
+    max_block_k = (
+        128 if is_fp8_w8a8 or (is_half and K % 128 == 0) else _EVAS_MAX_BLOCK_SIZE_K
+    )
     block_k = min(max_block_k, max(16, triton.next_power_of_2(K)))
     block_m = 32 if is_fp8_w8a8 else _EVAS_BLOCK_SIZE_M
-    # Sparse routing otherwise pads each active expert to 32 rows. Keep small
+    # Sparse routing otherwise pads each active expert to 16/32 rows and
+    # disables NAIVE_SINGLE_ROW (falling back to gather/scatter). Keep small
     # decode batches free of excessive padding work, and use BM=64 for large
     # prefill batches (avg >24 routes/expert) to avoid reading expert weights
-    # twice when an expert spills past 32 tokens.
-    if is_fp8_w8a8 and 0 < M * topk <= E:
-        block_m = 1
-    elif is_fp8_w8a8 and 0 < M * topk <= E * 16:
-        block_m = 16
-    elif is_fp8_w8a8 and M * topk > E * 24:
-        block_m = 64
+    # twice when an expert spills past a single M tile.
+    if is_fp8_w8a8:
+        if 0 < M * topk <= E:
+            block_m = 1
+        elif 0 < M * topk <= E * 16:
+            block_m = 16
+        elif M * topk > E * 24:
+            block_m = 64
+    elif is_half:
+        if 0 < M * topk * 2 < E:
+            block_m = 1
+        elif M * topk > E * 24:
+            block_m = 64
     return {
         "BLOCK_SIZE_M": block_m,
         "BLOCK_SIZE_N": block_n,
@@ -1577,6 +1588,55 @@ def _empty_like_placement(ref: torch.Tensor, shape, dtype):
     return torch.empty(shape, dtype=dtype, device=ref.device)
 
 
+@triton.jit(do_not_specialize=["val"])
+def _fill_i32_scalar_kernel(out_ptr, val):
+    tl.store(out_ptr, val.to(tl.int32))
+
+
+_NAIVE_PADDED_CACHE: dict[tuple[str, Optional[int], int], torch.Tensor] = {}
+
+
+def _naive_padded_tensor(
+    value: int,
+    device: torch.device,
+    die: Optional[int] = None,
+) -> torch.Tensor:
+    """Return a capture-safe 1-element int32 tensor holding ``value``.
+
+    ``torch_lpu`` backs scalar ``torch.full`` / ``fill_`` with a shared staging
+    slot that later eager ``torch.zeros`` / ``fill_`` calls overwrite, causing
+    captured ``LPUGraph`` replays to read ``0`` instead of ``value``. Caching an
+    immutable tensor populated outside capture eliminates both the staging bug
+    and per-layer allocations; any capture-time miss uses an immediate Triton
+    scalar store instead of host-staged ``fill_``.
+    """
+    val = int(value)
+    use_die = die if (die is not None and is_double_die_enabled()) else None
+    key = (str(device), use_die, val)
+    cached = _NAIVE_PADDED_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    capturing = is_stream_capturing(device)
+    if use_die is not None:
+        buf = _empty_on_die(device, (1,), torch.int32, use_die)
+    else:
+        buf = torch.empty((1,), dtype=torch.int32, device=device)
+
+    if capturing:
+        if use_die is not None:
+            with die_affinity(use_die):
+                _fill_i32_scalar_kernel[(1,)](buf, val, num_warps=1)
+        else:
+            _fill_i32_scalar_kernel[(1,)](buf, val, num_warps=1)
+        return buf
+
+    buf.fill_(val)
+    if len(_NAIVE_PADDED_CACHE) < 256:
+        _NAIVE_PADDED_CACHE[key] = buf
+    return buf
+
+
 def _moe_gather_sorted_inputs(
     a_t: torch.Tensor,
     a_scale_t: Optional[torch.Tensor],
@@ -1848,16 +1908,43 @@ def invoke_fused_moe_triton_kernel(
         per_channel_quant=per_channel_quant,
         block_shape=block_shape,
     )
+    if sorted_token_ids is not None and sorted_token_ids.dtype != torch.int32:
+        sorted_token_ids = cast_tensor(sorted_token_ids, torch.int32)
+    if expert_ids is not None and expert_ids.dtype != torch.int32:
+        expert_ids = cast_tensor(expert_ids, torch.int32)
+    if (
+        num_tokens_post_padded is not None
+        and num_tokens_post_padded.dtype != torch.int32
+    ):
+        num_tokens_post_padded = cast_tensor(num_tokens_post_padded, torch.int32)
+
     prepare_dual = (
         is_double_die_enabled()
         and die1_tensors is None
         and not filter_expert_range
         and not single_die_dispatch
     )
+    gemm_stage_explicit = gemm_stage is not None
+    standalone_logical_dual = False
     if gemm_stage is None:
         if prepare_dual:
-            raise ValueError("standalone double-die MoE requires explicit gemm_stage")
-        gemm_stage = "gemm2"
+            if (
+                not FUSE_SILU
+                and A.dim() == 2
+                and B.dim() == 3
+                and A.size(1) == B.size(2)
+                and C.dim() == 3
+                and C.size(2) == B.size(1)
+                and C.size(0) * C.size(1) == A.size(0) * top_k
+            ):
+                standalone_logical_dual = True
+                gemm_stage = "gemm2"
+            else:
+                raise ValueError(
+                    "standalone double-die MoE requires explicit gemm_stage"
+                )
+        else:
+            gemm_stage = "gemm2"
     if gemm_stage not in ("gemm1", "gemm2"):
         raise ValueError(f"Unsupported MoE GEMM stage: {gemm_stage}")
     if FUSE_SILU and gemm_stage != "gemm1":
@@ -1920,6 +2007,7 @@ def invoke_fused_moe_triton_kernel(
         raise NotImplementedError("EVAS simplified MoE does not support direct_sum")
 
     launch_config = config.copy()
+    launch_config.pop("INT32_DOWN", None)
     launch_config["SPLIT_K"] = 1
     block_size_k = launch_config.pop("BLOCK_SIZE_K")
     swap_ab = launch_config.pop("SWAP_AB", False)
@@ -1927,12 +2015,24 @@ def invoke_fused_moe_triton_kernel(
         swap_ab = False
     pair_gate_up_dot = launch_config.pop("PAIR_GATE_UP_DOT", FUSE_SILU)
     block_size_n = launch_config["BLOCK_SIZE_N"]
+    if not gemm_stage_explicit and use_fp8_w8a8:
+        if block_size_k > group_k or group_k % block_size_k != 0:
+            block_size_k = _largest_power_of_two_divisor(
+                group_k, min(block_size_k, group_k)
+            )
+        if block_size_n > group_n or group_n % block_size_n != 0:
+            cand_n = _largest_power_of_two_divisor(group_n, min(block_size_n, group_n))
+            if cand_n >= 16:
+                block_size_n = cand_n
+                launch_config["BLOCK_SIZE_N"] = block_size_n
     if use_fp8_w8a8:
         if block_size_k > group_k or group_k % block_size_k != 0:
             raise ValueError("FP8 BLOCK_SIZE_K must divide the 128-element scale block")
         if block_size_n > group_n or group_n % block_size_n != 0:
             raise ValueError("FP8 BLOCK_SIZE_N must divide the 128-element scale block")
 
+    copy_back_dest: Optional[torch.Tensor] = None
+    copy_back_src: Optional[torch.Tensor] = None
     if prepare_dual:
         if A.dim() != 2 or B.dim() != 3 or A.size(1) != B.size(2):
             raise ValueError("MoE requires A=[rows,K] and B=[experts,N,K]")
@@ -1945,6 +2045,100 @@ def invoke_fused_moe_triton_kernel(
             use_fp8_w8a8 and block_shape is not None and (gated or width > group_n)
         )
         alignment = (4 if gated else 2) * (group_n if grouped_n else 1)
+        if standalone_logical_dual:
+            if routes == 0:
+                return
+            dual_local_n = width // 2
+            dual_bn = block_size_n
+            if width > 0 and width % alignment == 0:
+                if dual_local_n % dual_bn != 0 or dual_bn > _EVAS_MAX_BLOCK_SIZE_N:
+                    max_bn = min(
+                        dual_bn, group_n if use_fp8_w8a8 else _EVAS_MAX_BLOCK_SIZE_N
+                    )
+                    dual_bn = _largest_power_of_two_divisor(dual_local_n, max_bn)
+            can_dual_col = (
+                width > 0
+                and width % alignment == 0
+                and dual_bn >= 16
+                and dual_local_n % dual_bn == 0
+                and (
+                    not use_fp8_w8a8 or (dual_bn <= group_n and group_n % dual_bn == 0)
+                )
+            )
+            if not can_dual_col:
+                import torch_lpu
+
+                sd_config = config.copy()
+                sd_config.pop("INT32_DOWN", None)
+                sd_bn = sd_config["BLOCK_SIZE_N"]
+                max_sd_bn = min(
+                    sd_bn, group_n if use_fp8_w8a8 else _EVAS_MAX_BLOCK_SIZE_N
+                )
+                if width % sd_bn != 0 or sd_bn > max_sd_bn:
+                    cand_sd = _largest_power_of_two_divisor(width, max_sd_bn)
+                    if cand_sd >= 16:
+                        sd_config["BLOCK_SIZE_N"] = cand_sd
+                sd_config["BLOCK_SIZE_K"] = block_size_k
+                with torch_lpu.lpu.SingleDieMode(die_affinity=0):
+                    a_d0 = copy_to_die(A, 0)
+                    b_d0 = copy_to_die(B, 0)
+                    c_d0 = _empty_on_die(C.device, tuple(C.shape), C.dtype, 0)
+                    a_scale_d0 = None if A_scale is None else copy_to_die(A_scale, 0)
+                    b_scale_d0 = None if B_scale is None else copy_to_die(B_scale, 0)
+                    b_bias_d0 = None if B_bias is None else copy_to_die(B_bias, 0)
+                    tw_d0 = (
+                        None if topk_weights is None else copy_to_die(topk_weights, 0)
+                    )
+                    sids_d0 = (
+                        None
+                        if sorted_token_ids is None
+                        else copy_to_die(sorted_token_ids, 0)
+                    )
+                    eids_d0 = None if expert_ids is None else copy_to_die(expert_ids, 0)
+                    padded_d0 = (
+                        None
+                        if num_tokens_post_padded is None
+                        else copy_to_die(num_tokens_post_padded, 0)
+                    )
+                    invoke_fused_moe_triton_kernel(
+                        a_d0,
+                        b_d0,
+                        c_d0,
+                        a_scale_d0,
+                        b_scale_d0,
+                        tw_d0,
+                        sids_d0,
+                        eids_d0,
+                        padded_d0,
+                        mul_routed_weight,
+                        top_k,
+                        sd_config,
+                        compute_type,
+                        use_fp8_w8a8=use_fp8_w8a8,
+                        use_int8_w8a8=use_int8_w8a8,
+                        use_int8_w8a16=use_int8_w8a16,
+                        use_int4_w4a16=use_int4_w4a16,
+                        per_channel_quant=per_channel_quant,
+                        block_shape=block_shape,
+                        B_bias=b_bias_d0,
+                        FUSE_SILU=False,
+                        direct_sum=direct_sum,
+                        out_top_k=out_top_k,
+                        gemm_stage="gemm2",
+                        single_die_dispatch=True,
+                    )
+                C.copy_(c_d0)
+                return
+            block_size_n = dual_bn
+            launch_config["BLOCK_SIZE_N"] = block_size_n
+            copy_back_dest = C
+            copy_back_src = torch.ops.lpu.empty_with_format(
+                [C.size(0), C.size(1), width],
+                dtype=C.dtype,
+                device=C.device,
+                split_dim=2,
+            )
+            C = copy_back_src
         if width <= 0 or width % alignment:
             raise ValueError(
                 f"dual-die {gemm_stage} N must be divisible by {alignment}"
@@ -1957,7 +2151,7 @@ def invoke_fused_moe_triton_kernel(
             if tuple(C.shape) != expected:
                 raise ValueError(f"{gemm_stage} C must have shape {expected}")
         elif (
-            top_k != 1
+            (not standalone_logical_dual and top_k != 1)
             or C.dim() != 3
             or C.size(2) != width
             or C.size(0) * C.size(1) != routes
@@ -2042,6 +2236,13 @@ def invoke_fused_moe_triton_kernel(
     if FUSE_SILU and B.size(1) % 2 != 0:
         raise ValueError(f"Gate/Up width must be even, got {B.size(1)}")
     actual_N = B.size(1) // 2 if FUSE_SILU else B.size(1)
+    if not gemm_stage_explicit and not prepare_dual:
+        max_bn = min(block_size_n, group_n if use_fp8_w8a8 else _EVAS_MAX_BLOCK_SIZE_N)
+        if actual_N % block_size_n != 0 or block_size_n > max_bn:
+            cand_n = _largest_power_of_two_divisor(actual_N, max_bn)
+            if cand_n >= 16:
+                block_size_n = cand_n
+                launch_config["BLOCK_SIZE_N"] = block_size_n
     if actual_N % block_size_n != 0:
         raise ValueError(
             f"EVAS simplified MoE requires N={actual_N} divisible by "
@@ -2192,12 +2393,18 @@ def invoke_fused_moe_triton_kernel(
                     _launch_shard(die0_tensors)
                 with die_affinity(1):
                     _launch_shard(die1_tensors)
+            if copy_back_dest is not None and copy_back_src is not None:
+                copy_back_dest.copy_(copy_back_src)
             return
         _launch_shard(die0_tensors)
         _launch_shard(die1_tensors)
+        if copy_back_dest is not None and copy_back_src is not None:
+            copy_back_dest.copy_(copy_back_src)
         return
 
     _launch_shard(die0_tensors)
+    if copy_back_dest is not None and copy_back_src is not None:
+        copy_back_dest.copy_(copy_back_src)
 
 
 def dispatch_fused_moe_kernel(
@@ -2575,11 +2782,10 @@ def _fused_experts_dual_die(
             if expert_map is None and routes * 4 <= num_experts:
                 sorted_ids = None
                 experts = ids.reshape(-1)
-                padded = torch.full(
-                    (1,),
+                padded = _naive_padded_tensor(
                     routes * configs[0]["BLOCK_SIZE_M"],
-                    dtype=torch.int32,
-                    device=ids.device,
+                    ids.device,
+                    die=0,
                 )
             else:
                 local_map = prepared_expert_map
@@ -3103,8 +3309,10 @@ def _fused_experts_dual_die_ep2(
         if naive_block_assignment:
             with torch_lpu.lpu.SingleDieMode(die_affinity=0):
                 naive_expert_ids = curr_topk_ids.reshape(-1)
-                naive_padded = torch.full(
-                    (1,), num_routed_tokens * block_m, dtype=torch.int32, device=device
+                naive_padded = _naive_padded_tensor(
+                    num_routed_tokens * block_m,
+                    device,
+                    die=0,
                 )
             sorted_ids_d = [None, None]
             expert_ids_d = [naive_expert_ids, naive_expert_ids]
@@ -3464,11 +3672,10 @@ def _fused_experts_single_die_body(
         if naive_block_assignment:
             sorted_token_ids = None
             expert_ids = cast_tensor(curr_topk_ids.reshape(-1), torch.int32)
-            gemm1_tokens_post_padded = torch.empty(
-                (1,), dtype=torch.int32, device=topk_ids.device
-            )
-            gemm1_tokens_post_padded.fill_(
-                num_routed_tokens * gemm1_config["BLOCK_SIZE_M"]
+            gemm1_tokens_post_padded = _naive_padded_tensor(
+                num_routed_tokens * gemm1_config["BLOCK_SIZE_M"],
+                topk_ids.device,
+                die=None,
             )
         else:
             (
