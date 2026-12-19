@@ -374,6 +374,28 @@ def vllm_qsa_prepare_module_name() -> str:
     )
 
 
+def native_fp8_supported() -> bool:
+    """Whether this backend has native float8_e4m3fn support for the operator.
+
+    ``flaggems_vllm.SUPPORTED_FP8_DTYPE`` only says the Triton kernels can
+    cast and store the type (the MetaX port can), not that the chip supports
+    FP8 in hardware: MetaX C550 reports capability 8.0 while the MetaX vLLM
+    platform requires 8.9, so ``supports_fp8()`` is False there.  Ask vLLM's
+    platform for the hardware answer and let the float8 cases skip on chips
+    without it.
+    """
+
+    if not hasattr(torch, "float8_e4m3fn"):
+        return False
+    if flaggems_vllm.SUPPORTED_FP8_DTYPE != torch.float8_e4m3fn:
+        return False
+    try:
+        from vllm.platforms import current_platform
+    except Exception:  # noqa: BLE001 - no vLLM: keep the flaggems_vllm answer
+        return True
+    return bool(current_platform.supports_fp8())
+
+
 # Ascend 910B and older cannot run the vLLM-side baseline: the composed
 # pipeline calls vllm-ascend's ``qsa_compress_groups_with_ratio``, which aborts
 # the process on the 16384-token case. Ascend 910C (``Ascend910_93xx``) and

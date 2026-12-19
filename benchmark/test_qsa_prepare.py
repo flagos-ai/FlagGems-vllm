@@ -47,6 +47,7 @@ from flaggems_vllm import qsa_prepare
 from tests.qsa_prepare_reference import (
     ascend_vllm_baseline_available,
     build_ascend_baseline,
+    native_fp8_supported,
     vllm_qsa_prepare_module_name,
 )
 from tests.test_qsa_prepare import (
@@ -110,9 +111,7 @@ VENDOR = flaggems_vllm.vendor_name
 
 # Buffers with a float8 indexer dtype cannot even be zero-initialised on a
 # backend without native float8 support, so those shapes are dropped there.
-HAS_NATIVE_FP8 = hasattr(torch, "float8_e4m3fn") and (
-    flaggems_vllm.SUPPORTED_FP8_DTYPE == torch.float8_e4m3fn
-)
+HAS_NATIVE_FP8 = native_fp8_supported()
 
 
 def _single(tokens, **overrides):

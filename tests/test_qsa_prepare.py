@@ -21,7 +21,7 @@ import torch
 
 import flaggems_vllm
 from flaggems_vllm import qsa_prepare
-from tests.qsa_prepare_reference import vendor_reference
+from tests.qsa_prepare_reference import native_fp8_supported, vendor_reference
 
 # ------------------------------------------------------------------ constants
 HEAD_DIM = 128
@@ -112,9 +112,7 @@ CASES = [
     pytest.param(True, True, True, 4, LONG_BATCH, id="long"),
 ]
 
-HAS_NATIVE_FP8 = hasattr(torch, "float8_e4m3fn") and (
-    flaggems_vllm.SUPPORTED_FP8_DTYPE == torch.float8_e4m3fn
-)
+HAS_NATIVE_FP8 = native_fp8_supported()
 
 DTYPES = [
     pytest.param(torch.bfloat16, id="bf16"),
