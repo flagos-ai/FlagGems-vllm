@@ -802,33 +802,64 @@ PY
 # uv's exit code only says the dist-info was written; it does not catch a
 # truncated install whose RECORD files never landed on disk. That leaves
 # `import triton` degraded to an empty namespace package (no triton.Config).
+# When COMPILER=flagtree, also ensure the `flagtree` distribution itself is
+# installed and provides `triton/`.
 verify_triton_install() {
   if [ "${DRY_RUN}" = "1" ]; then
     return 0
   fi
-  "${PYTHON_BIN}" - <<'PY'
+  "${PYTHON_BIN}" - "${COMPILER:-}" <<'PY'
+import csv
 import importlib.metadata as md
 import site
 import sys
+
+compiler = sys.argv[1] if len(sys.argv) > 1 else ""
 
 # Restrict the search to this interpreter's own site-packages. A global
 # compiler side dir added through PYTHONPATH must not shadow the venv install.
 venv_site_packages = site.getsitepackages()[0]
 
+
+def recorded_paths(dist):
+    # Python 3.12's Distribution.files filters out missing files silently;
+    # reading RECORD directly catches truncated wheel installs on all Pythons.
+    record = dist.read_text("RECORD")
+    if record is not None:
+        return [row[0] for row in csv.reader(record.splitlines()) if row]
+    return [str(f) for f in dist.files or []]
+
+
 # Vendor compiler distributions use different names (triton, flagtree,
 # triton-ascend, triton-gcu, ...), so identify the provider by its files rather
-# than by a hard-coded distribution name.
+# than by a hard-coded distribution name. When COMPILER=flagtree, require the
+# provider to be the `flagtree` distribution itself.
 provider = None
-for dist in md.distributions(path=[venv_site_packages]):
-    for recorded in dist.files or []:
-        if str(recorded).startswith("triton/"):
+if compiler == "flagtree":
+    for dist in md.distributions(path=[venv_site_packages]):
+        if (dist.metadata.get("Name") or "").lower() == "flagtree":
             provider = dist
             break
-    if provider is not None:
-        break
+    if provider is None:
+        print(f"flagtree distribution not found in {venv_site_packages}")
+        sys.exit(1)
+    if not any(path.startswith("triton/") for path in recorded_paths(provider)):
+        print(
+            f"flagtree distribution in {venv_site_packages} does not provide triton/"
+        )
+        sys.exit(1)
+else:
+    for dist in md.distributions(path=[venv_site_packages]):
+        if any(path.startswith("triton/") for path in recorded_paths(dist)):
+            provider = dist
+            break
 
 if provider is not None:
-    missing = [str(f) for f in provider.files or [] if not f.locate().exists()]
+    missing = [
+        path
+        for path in recorded_paths(provider)
+        if not provider.locate_file(path).exists()
+    ]
     if missing:
         print(f"{provider.metadata['Name']}: {len(missing)} recorded file(s) "
               f"missing, e.g. {missing[:5]}")
@@ -849,7 +880,15 @@ if triton.__file__ is None or not hasattr(triton, "Config"):
     print(f"triton import incomplete (__file__={triton.__file__})")
     sys.exit(1)
 
-print("triton install verified OK")
+if compiler == "flagtree":
+    import flagtree
+
+    if flagtree.__file__ is None:
+        print(f"flagtree import incomplete (__file__={flagtree.__file__})")
+        sys.exit(1)
+    print("flagtree install verified OK")
+else:
+    print("triton install verified OK")
 PY
 }
 
@@ -1284,6 +1323,7 @@ main() {
   # the torch stack is preserved and FlagTree is installed with --no-deps.
   if [ "${#BACKEND_RUNTIME_DEPS[@]}" -gt 0 ]; then
     printf "Installing backend runtime dependencies ...\n"
+    probe_flagos_index "${FLAGOS_PYPI%/}/"
     local -a backend_runtime_args=(--index-mode=flagos)
     if [ "${NO_VENV}" = "1" ]; then
       backend_runtime_args+=(--no-deps)
@@ -1438,7 +1478,7 @@ main() {
         uninstall_packages flagtree
         [ "${NO_VENV}" = "1" ] || uv cache clean flagtree >/dev/null 2>&1 || true
         if [ -n "${site_packages}" ]; then
-          rm -rf "${site_packages}/triton"
+          rm -rf "${site_packages}/triton" "${site_packages}/flagtree"
         fi
         if [ "${attempt}" -eq 3 ]; then
           die "FlagTree installation failed"
@@ -1466,7 +1506,7 @@ main() {
         uninstall_packages triton triton-ascend triton-gcu
         [ "${NO_VENV}" = "1" ] || uv cache clean triton >/dev/null 2>&1 || true
         if [ -n "${site_packages}" ]; then
-          rm -rf "${site_packages}/triton"
+          rm -rf "${site_packages}/triton" "${site_packages}/flagtree"
         fi
         if [ "${attempt}" -eq 3 ]; then
           die "Triton installation failed"

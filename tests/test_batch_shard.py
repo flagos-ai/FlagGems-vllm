@@ -14,13 +14,12 @@ from benchmark.test_batch_shard import (
     KERNEL_NAMES,
     REFERENCE_KERNELS,
     check_case,
+    check_reference,
     make_case,
     run_candidate,
-    run_reference,
 )
 from flaggems_vllm import device as DEVICE
-from flaggems_vllm import runtime
-from flaggems_vllm.ops import batch_shard as impl
+from flaggems_vllm import gather_sampler_output, runtime
 
 pytestmark = [
     pytest.mark.gather_sampler_output,
@@ -33,11 +32,9 @@ pytestmark = [
 
 def _check_reference(case):
     if REFERENCE_KERNELS:
-        # A fresh output buffer also detects an incomplete reference write.
-        for output in case.outputs:
-            output.fill_(-123)
-        run_reference(case)
-        check_case(case)
+        reason = check_reference(case)
+        if reason:
+            print(f"Checked against CPU only: {reason}")
 
 
 @pytest.mark.gather_sampler_output
@@ -138,8 +135,13 @@ def test_logprob_special_values():
     case.expected[1][:6] = values.cpu()
     run_candidate(case)
     check_case(case)
+    signed_zeros = case.outputs[1][3:5]
+    if signed_zeros.device.type == "npu":
+        # NPU signbit reports False for a stored IEEE-754 negative zero.
+        signed_zeros = signed_zeros.cpu()
     assert torch.equal(
-        torch.signbit(case.outputs[1][3:5]), torch.tensor([False, True], device=DEVICE)
+        torch.signbit(signed_zeros),
+        torch.tensor([False, True], device=signed_zeros.device),
     )
 
     _check_reference(case)
@@ -288,7 +290,10 @@ def test_gather_sampler_output_dataflow(monkeypatch, with_nans, with_logprobs, d
         locals_.append(
             (
                 local_output,
-                SimpleNamespace(cu_num_logits=torch.tensor(local_cu, device=DEVICE)),
+                SimpleNamespace(
+                    cu_num_logits=torch.tensor(local_cu, device=DEVICE),
+                    cu_num_logits_np=local_cu,
+                ),
             )
         )
 
@@ -339,7 +344,7 @@ def test_gather_sampler_output_dataflow(monkeypatch, with_nans, with_logprobs, d
                 src_indices, device=DEVICE, dtype=torch.int64
             ),
         )
-        result = impl.gather_sampler_output(
+        result = gather_sampler_output(
             local_output,
             metadata,
             torch.device(DEVICE),

@@ -699,6 +699,20 @@ class RunCiTargetsTest(TemporaryRepositoryTestCase):
         self.assertIn("--iter", commands[0])
         self.assertEqual(commands[0][commands[0].index("--iter") + 1], "1")
 
+    def test_benchmark_command_places_targets_before_conftest_options(self):
+        commands = run_ci_targets.build_commands(
+            {
+                "tests": [],
+                "benchmarks": [
+                    "benchmark/test_a.py",
+                    "benchmark/test_b.py",
+                ],
+            }
+        )
+        cmd = commands[0]
+        self.assertLess(cmd.index("benchmark/test_a.py"), cmd.index("--level"))
+        self.assertLess(cmd.index("benchmark/test_b.py"), cmd.index("--level"))
+
     def test_rejects_unsafe_or_malformed_targets(self):
         with self.assertRaises(ValueError):
             run_ci_targets.load_targets(
@@ -1632,6 +1646,141 @@ class VendorContainerSetupContractTest(unittest.TestCase):
             check=True,
         )
         self.assertEqual(proc.stdout.splitlines(), ["definitely-missing-pkg-xyz>=1.0"])
+
+    def test_setup_sh_probes_flagos_index_before_backend_runtime_deps(self):
+        root = Path(__file__).resolve().parents[1]
+        setup_sh = (root / "tools/setup.sh").read_text(encoding="utf-8")
+        probe_idx = setup_sh.index('probe_flagos_index "${FLAGOS_PYPI%/}/"')
+        install_idx = setup_sh.index(
+            'install_packages "${backend_runtime_args[@]}" "${BACKEND_RUNTIME_DEPS[@]}"'
+        )
+        self.assertLess(probe_idx, install_idx)
+
+    def test_ascend_cann850_disabled_in_bare_runner_registry(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        registry = select_backends.load_registry(repo_root / ".github/backends.json")
+        entries = {entry["backend"]: entry for entry in registry}
+        self.assertIn("ascend-cann850", entries)
+        self.assertFalse(entries["ascend-cann850"]["enabled"])
+        selected = select_backends.select_backends(
+            registry,
+            labels={"vendor/Ascend"},
+            all_enabled=True,
+            changed_files={"src/flaggems_vllm/runtime/backend/_ascend/ops/add.py"},
+            auto_selected_backends=select_backends.load_auto_selected_backends(
+                repo_root / ".github/backend-capabilities.json"
+            ),
+        )
+        self.assertNotIn("ascend-cann850", {entry["backend"] for entry in selected})
+
+    def test_verify_triton_install_verifies_flagtree_without_tle(self):
+        import re
+
+        root = Path(__file__).resolve().parents[1]
+        setup_sh = (root / "tools/setup.sh").read_text(encoding="utf-8")
+        match = re.search(
+            r"verify_triton_install\(\)\s*\{.*?<<'PY'\n(.*?)\nPY\n\}",
+            setup_sh,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        py_body = match.group(1)
+        self.assertNotIn("triton.experimental.tle", py_body)
+        self.assertNotIn("verify_ascend_tle_install", setup_sh)
+
+        def _write_dist(
+            site_dir: Path, name: str, version: str, files: dict[str, str | None]
+        ):
+            dist_dir = site_dir / f"{name}-{version}.dist-info"
+            dist_dir.mkdir(parents=True, exist_ok=True)
+            (dist_dir / "METADATA").write_text(
+                f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n",
+                encoding="utf-8",
+            )
+            records = []
+            for rel, content in files.items():
+                records.append(f"{rel},,")
+                if content is not None:
+                    target = site_dir / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(content, encoding="utf-8")
+            (dist_dir / "RECORD").write_text(
+                "\n".join(records) + "\n", encoding="utf-8"
+            )
+
+        def _run_verify(site_dir: Path, compiler: str):
+            runner = textwrap.dedent(
+                """\
+                import site, sys
+                _site_dir = sys.argv[1]
+                site.getsitepackages = lambda: [_site_dir]
+                sys.path.insert(0, _site_dir)
+                sys.argv = ["verify_triton_install", sys.argv[2]]
+                exec(compile(sys.stdin.read(), "verify_triton_install", "exec"))
+                """
+            )
+            return subprocess.run(
+                [sys.executable, "-c", runner, str(site_dir), compiler],
+                input=py_body,
+                text=True,
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            site_dir = Path(tmpdir)
+            (site_dir / "torch.py").write_text("", encoding="utf-8")
+            _write_dist(
+                site_dir,
+                "triton",
+                "3.5.0",
+                {"triton/__init__.py": "class Config: pass\n"},
+            )
+            # COMPILER=triton accepts plain triton distribution.
+            triton_ok = _run_verify(site_dir, "triton")
+            self.assertEqual(
+                triton_ok.returncode, 0, triton_ok.stdout + triton_ok.stderr
+            )
+            self.assertIn("triton install verified OK", triton_ok.stdout)
+
+            # COMPILER=flagtree must fail when only stock triton is present.
+            missing_ft = _run_verify(site_dir, "flagtree")
+            self.assertNotEqual(missing_ft.returncode, 0)
+            self.assertIn("flagtree distribution not found", missing_ft.stdout)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            site_dir = Path(tmpdir)
+            (site_dir / "torch.py").write_text("", encoding="utf-8")
+            _write_dist(
+                site_dir,
+                "flagtree",
+                "0.7.0",
+                {
+                    "flagtree/__init__.py": "__version__ = '0.7.0'\n",
+                    "triton/__init__.py": None,  # recorded but missing on disk
+                },
+            )
+            broken_ft = _run_verify(site_dir, "flagtree")
+            self.assertNotEqual(broken_ft.returncode, 0)
+            self.assertIn("recorded file(s) missing", broken_ft.stdout)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            site_dir = Path(tmpdir)
+            (site_dir / "torch.py").write_text("", encoding="utf-8")
+            _write_dist(
+                site_dir,
+                "flagtree",
+                "0.7.0",
+                {
+                    "flagtree/__init__.py": "__version__ = '0.7.0'\n",
+                    "triton/__init__.py": "class Config: pass\n",
+                },
+            )
+            # COMPILER=flagtree passes with intact flagtree+triton, without tle.
+            ft_ok = _run_verify(site_dir, "flagtree")
+            self.assertEqual(ft_ok.returncode, 0, ft_ok.stdout + ft_ok.stderr)
+            self.assertIn("flagtree install verified OK", ft_ok.stdout)
 
 
 if __name__ == "__main__":
