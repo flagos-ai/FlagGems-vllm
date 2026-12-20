@@ -2441,10 +2441,10 @@ def gather_i8_kernel(
     BLOCK_K: tl.constexpr,
     TOPK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     tid = tl.load(sorted_ids + row)
     valid = tid < num_valid
-    tidx = tl.where(valid, tid // TOPK, 0)
+    tidx = tl.where(valid, tid // TOPK, 0).to(tl.int64)
     src_base = src + tidx * K
     dst_base = dst + row * K
     for k0 in range(0, K, BLOCK_K):
@@ -2480,7 +2480,7 @@ def group_gemm_i8_kernel(
         return
     e = tl.load(expert_ids + pid_m // EXPERT_RATIO).to(tl.int64)
     a_bp = tl.make_block_ptr(
-        a_q + pid_m * BM * K, (BM, K), (K, 1), (0, 0), (BM, BK), (1, 0)
+        a_q + pid_m.to(tl.int64) * BM * K, (BM, K), (K, 1), (0, 0), (BM, BK), (1, 0)
     )
     b_bp = tl.make_block_ptr(
         w + e * N * K, (K, N), (1, K), (0, pid_n * BN), (BK, BN), (0, 1)
@@ -2496,7 +2496,7 @@ def group_gemm_i8_kernel(
         acc += tl.dot(a, b)
         a_bp = tl.advance(a_bp, (0, BK))
         b_bp = tl.advance(b_bp, (BK, 0))
-    rows = pid_m * BM + tl.arange(0, BM)
+    rows = (pid_m * BM + tl.arange(0, BM)).to(tl.int64)
     cols = pid_n * BN + tl.arange(0, BN)
     as_row = tl.load(a_scale + rows)
     sc = tl.load(w_scale + e * N + cols)
@@ -2506,7 +2506,7 @@ def group_gemm_i8_kernel(
 
 @triton.jit
 def silu_mul_quant_i8_kernel(x, out, scale, INTERMEDIATE_SIZE: tl.constexpr):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, INTERMEDIATE_SIZE)
     g = tl.load(x + row * 2 * INTERMEDIATE_SIZE + offs).to(tl.float32)
     u = tl.load(x + row * 2 * INTERMEDIATE_SIZE + INTERMEDIATE_SIZE + offs).to(
@@ -2560,7 +2560,7 @@ def group_gemm2_i8_kernel(
         return
     e = tl.load(expert_ids + pid_m // EXPERT_RATIO).to(tl.int64)
     a_bp = tl.make_block_ptr(
-        a_q + pid_m * BM * K, (BM, K), (K, 1), (0, 0), (BM, BK), (1, 0)
+        a_q + pid_m.to(tl.int64) * BM * K, (BM, K), (K, 1), (0, 0), (BM, BK), (1, 0)
     )
     b_bp = tl.make_block_ptr(
         w2 + e * H * K, (K, H), (1, K), (0, pid_n * BN), (BK, BN), (0, 1)
@@ -2580,7 +2580,7 @@ def group_gemm2_i8_kernel(
     cols = pid_n * BN + tl.arange(0, BN)
     tid = tl.load(sorted_ids + rows)
     valid = tid < num_valid
-    tok = tl.where(valid, tid // TOPK, 0)
+    tok = tl.where(valid, tid // TOPK, 0).to(tl.int64)
     slot = tl.where(valid, tid % TOPK, 0)
     as_row = tl.load(a_scale + rows)
     sc = tl.load(w2_scale + e * H + cols)
@@ -2617,10 +2617,10 @@ def group_gemm_i8_direct_kernel(
     if pid_m * BM >= num_padded:
         return
     e = tl.load(expert_ids + pid_m // EXPERT_RATIO).to(tl.int64)
-    rows = pid_m * BM + tl.arange(0, BM)
+    rows = (pid_m * BM + tl.arange(0, BM)).to(tl.int64)
     tid = tl.load(sorted_ids + rows)
     valid = tid < num_valid
-    tok = tl.where(valid, tid // TOPK, 0)
+    tok = tl.where(valid, tid // TOPK, 0).to(tl.int64)
     b_bp = tl.make_block_ptr(
         w + e * N * K, (K, N), (1, K), (0, pid_n * BN), (BK, BN), (0, 1)
     )

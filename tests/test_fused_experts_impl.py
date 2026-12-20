@@ -2228,3 +2228,41 @@ def test_fused_moe_apply_router_weight_on_input(config, dtype):
     ).all(), "result_on_input has non-finite values"
 
     assert result_on_input.abs().sum() > 0, "result_on_input is all zeros"
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(
+    vendor_name not in ("mthreads", "thead") or not RUN_LARGE_MOE_TESTS,
+    reason="large grouped W8A8 activation boundary (~5 GiB)",
+)
+def test_grouped_moe_wide_padded_activation():
+    # M=32768, topk=8: moving one route between two balanced experts
+    # adds a 128-row tile. The last real rows start beyond INT32_MAX.
+    rows, width = 32768 * 8 + 128, 4096
+    gate_up = torch.zeros((rows, 2 * width), device=device, dtype=torch.bfloat16)
+    gate_up[-1].fill_(1)
+    if vendor_name == "thead":
+        from flaggems_vllm.runtime.backend._thead.ops.fused_moe import (
+            silu_mul_quant_i8_kernel,
+        )
+
+        out = torch.empty((rows, width), device=device, dtype=torch.int8)
+        scale = torch.empty(rows, device=device, dtype=torch.float32)
+        silu_mul_quant_i8_kernel[(rows,)](gate_up, out, scale, width, num_warps=4)
+        qmax = 127
+    else:
+        from flaggems_vllm.runtime.backend._mthreads.ops.fused_moe import (
+            _fp8_dense_silu_quant,
+        )
+
+        out = torch.empty((rows, width), device=device, dtype=torch.float8_e4m3fn)
+        scale = torch.empty((rows, width // 128), device=device, dtype=torch.float32)
+        _fp8_dense_silu_quant[(rows, width // 512)](
+            gate_up, out, scale, width, width // 128, 512, 4
+        )
+        qmax = 448
+    assert (out[-1].float() == qmax).all()
+    assert (out[-2].float() == 0).all()
+    torch.testing.assert_close(
+        scale[-1] * qmax, torch.full_like(scale[-1], 0.73105858), rtol=1e-4, atol=1e-6
+    )

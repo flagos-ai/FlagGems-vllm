@@ -2684,7 +2684,7 @@ def _silu_mul_kernel(
     n_inter: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < total
     row = offs // n_inter
@@ -2710,13 +2710,13 @@ def _unpermute_kernel(
     topk: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    pid_t = tl.program_id(0)
+    pid_t = tl.program_id(0).to(tl.int64)
     pid_h = tl.program_id(1)
     offs_h = pid_h * BLOCK + tl.arange(0, BLOCK)
     mask_h = offs_h < hidden
     acc = tl.zeros((BLOCK,), dtype=tl.float32)
     for j in tl.static_range(topk):
-        row = tl.load(inv_perm_ptr + pid_t * topk + j)
+        row = tl.load(inv_perm_ptr + pid_t * topk + j).to(tl.int64)
         w = tl.load(weights_ptr + pid_t * topk + j)
         vals = tl.load(src_ptr + row * hidden + offs_h, mask=mask_h, other=0)
         acc += vals.to(tl.float32) * w.to(tl.float32)
@@ -3116,13 +3116,13 @@ def _compact_scatter_kernel(
     # TOPK padded rows its routing slots own. Reading each row once halves the
     # traffic of the gather form (which re-reads every row TOPK times from the
     # padded side); the padded rows that no token owns keep their zeros.
-    token = tl.program_id(0)
+    token = tl.program_id(0).to(tl.int64)
     pid_h = tl.program_id(1)
     cols = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
     col_mask = cols < hidden
     x = tl.load(src_ptr + token * hidden + cols, mask=col_mask, other=0.0)
     for j in tl.static_range(TOPK):
-        pos = tl.load(inv_perm_ptr + token * TOPK + j)
+        pos = tl.load(inv_perm_ptr + token * TOPK + j).to(tl.int64)
         tl.store(dst_ptr + pos * hidden + cols, x, mask=col_mask)
 
 
@@ -3145,7 +3145,7 @@ def _grouped_gemm_kernel(
     pn = pid % num_n
     expert = tl.load(m_indices_ptr + pm * BM)
 
-    offs_m = pm * BM + tl.arange(0, BM)
+    offs_m = (pm * BM + tl.arange(0, BM)).to(tl.int64)
     offs_n = pn * BN + tl.arange(0, BN)
     offs_k = tl.arange(0, BK)
     # E*K*N easily passes 2**31 on wide shards (e.g. 256 experts x 7168 x
@@ -3226,7 +3226,7 @@ def _tle_gemm_consumer(
         partial = tle.gpu.wgmma_wait(0, partial)
         reader.release(it)
         acc += partial
-    rm = pm * BM + tl.arange(0, BM)
+    rm = (pm * BM + tl.arange(0, BM)).to(tl.int64)
     rn = pn * BN + tl.arange(0, BN)
     tl.store(C + rm[:, None] * N + rn[None, :], acc.to(C.dtype.element_ty))
 
@@ -3370,7 +3370,7 @@ def _fp8_dense_quant_gather(
     BH: tl.constexpr,
     G: tl.constexpr,
 ):
-    token = tl.program_id(0)
+    token = tl.program_id(0).to(tl.int64)
     pid_h = tl.program_id(1)
     cols = pid_h * BH + tl.arange(0, BH)
     x = tl.load(src_ptr + token * H + cols, mask=cols < H, other=0.0).to(tl.float32)
@@ -3379,7 +3379,7 @@ def _fp8_dense_quant_gather(
     sc = tl.maximum(amax / 448.0, 1e-10)
     q = tl.reshape((xg / sc[:, None]).to(tl.float8e4nv), (BH,))
     for j in tl.static_range(TOPK):
-        pos = tl.load(inv_ptr + token * TOPK + j)
+        pos = tl.load(inv_ptr + token * TOPK + j).to(tl.int64)
         tl.store(dst_ptr + pos * H + cols, q, mask=cols < H)
         g = pid_h * G + tl.arange(0, G)
         tl.store(dsc_ptr + pos * NG + g, sc, mask=g < NG)
@@ -3395,7 +3395,7 @@ def _fp8_dense_silu_quant(
     BH: tl.constexpr,
     G: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     pid_c = tl.program_id(1)
     cols = pid_c * BH + tl.arange(0, BH)
     mask = cols < I
@@ -3492,7 +3492,7 @@ def _fp8_gemm_prod_ptr(
         slot = writer.acquire(it)
         rk = it * TK + rr
         tle.gpu.copy(
-            A + (pm * BM + rm)[:, None] * K + rk[None, :],
+            A + (pm * BM + rm).to(tl.int64)[:, None] * K + rk[None, :],
             slot.a,
             (BM, TK),
         )
@@ -3537,7 +3537,7 @@ def _fp8_gemm_cons_persist(
             partial = tle.gpu.wgmma(wait.slot.a, wait.slot.b, trans_b=True)
             partial = tle.gpu.wgmma_wait(0, partial)
             reader.release(g_it)
-            rm = pm * BM + tl.arange(0, BM)
+            rm = (pm * BM + tl.arange(0, BM)).to(tl.int64)
             rn = pn * BN + tl.arange(0, BN)
             scale_it = it * TK // 128
             sa = tl.load(As + rm * SAK + scale_it)
@@ -3552,7 +3552,7 @@ def _fp8_gemm_cons_persist(
                 sb = tl.load(Bs + expert * BSE + scale_it * BSK + (rn // 128) * BSN)
                 acc = tl.extra.libdevice.fma(partial, (sa[:, None] * sb[None, :]), acc)
             g_it += 1
-        rm = pm * BM + tl.arange(0, BM)
+        rm = (pm * BM + tl.arange(0, BM)).to(tl.int64)
         rn = pn * BN + tl.arange(0, BN)
         tl.store(
             C + rm[:, None] * N + rn[None, :],
@@ -3678,7 +3678,7 @@ def _fp8_gemm_cons(
         partial = tle.gpu.wgmma(wait.slot.a, wait.slot.b, trans_b=True)
         partial = tle.gpu.wgmma_wait(0, partial)
         reader.release(it)
-        rm = pm * BM + tl.arange(0, BM)
+        rm = (pm * BM + tl.arange(0, BM)).to(tl.int64)
         rn = pn * BN + tl.arange(0, BN)
         scale_it = it * TK // 128
         sa = tl.load(As + rm * SAK + scale_it)
@@ -3690,7 +3690,7 @@ def _fp8_gemm_cons(
         else:
             sb = tl.load(Bs + expert * BSE + scale_it * BSK + (rn // 128) * BSN)
             acc += partial * (sa[:, None] * sb[None, :])
-    rm = pm * BM + tl.arange(0, BM)
+    rm = (pm * BM + tl.arange(0, BM)).to(tl.int64)
     rn = pn * BN + tl.arange(0, BN)
     tl.store(
         C + rm[:, None] * N + rn[None, :],
@@ -3795,7 +3795,7 @@ def _fp8_gemm_cons_twon(
     expert = tl.load(MI + pm * BM)
     acc0 = tl.zeros((BM, BN), tl.float32)
     acc1 = tl.zeros((BM, BN), tl.float32)
-    rm = pm * BM + tl.arange(0, BM)
+    rm = (pm * BM + tl.arange(0, BM)).to(tl.int64)
     for it in tl.range(0, tl.cdiv(K, TK), num_stages=1):
         wait = reader.wait(it)
         scale_it = it * TK // 128
@@ -3890,7 +3890,7 @@ def _fp8_gemm_cons_twon_a(
     pn = pid % nn
     expert = tl.load(MI + pm * BM)
     acc = tl.zeros((BM, BN), tl.float32)
-    rm = pm * BM + tl.arange(0, BM)
+    rm = (pm * BM + tl.arange(0, BM)).to(tl.int64)
     for it in tl.range(0, tl.cdiv(K, TK), num_stages=1):
         wait = reader.wait(it)
         si = it * TK // 128
@@ -3932,7 +3932,7 @@ def _fp8_gemm_cons_twon_b(
     pn = pid % nn
     expert = tl.load(MI + pm * BM)
     acc = tl.zeros((BM, BN), tl.float32)
-    rm = pm * BM + tl.arange(0, BM)
+    rm = (pm * BM + tl.arange(0, BM)).to(tl.int64)
     for it in tl.range(0, tl.cdiv(K, TK), num_stages=1):
         wait = reader.wait(it)
         si = it * TK // 128
@@ -4070,7 +4070,7 @@ def _fp8_gemm_cons_twon_persist(
         expert = tl.load(MI + pm * BM)
         acc0 = tl.zeros((BM, BN), tl.float32)
         acc1 = tl.zeros((BM, BN), tl.float32)
-        rm = pm * BM + tl.arange(0, BM)
+        rm = (pm * BM + tl.arange(0, BM)).to(tl.int64)
         for it in tl.range(0, tl.cdiv(K, TK), num_stages=1):
             wait = reader.wait(g_it)
             scale_it = it * TK // 128
@@ -4229,7 +4229,7 @@ def _fp8_gemm_cons_twon_persist_a(
         pn = tile % nn
         expert = tl.load(MI + pm * BM)
         acc = tl.zeros((BM, BN), tl.float32)
-        rm = pm * BM + tl.arange(0, BM)
+        rm = (pm * BM + tl.arange(0, BM)).to(tl.int64)
         for it in tl.range(0, tl.cdiv(K, TK), num_stages=1):
             wait = reader.wait(g_it)
             si = it * TK // 128
@@ -4283,7 +4283,7 @@ def _fp8_gemm_cons_twon_persist_b(
         pn = tile % nn
         expert = tl.load(MI + pm * BM)
         acc = tl.zeros((BM, BN), tl.float32)
-        rm = pm * BM + tl.arange(0, BM)
+        rm = (pm * BM + tl.arange(0, BM)).to(tl.int64)
         for it in tl.range(0, tl.cdiv(K, TK), num_stages=1):
             wait = reader.wait(g_it)
             si = it * TK // 128
