@@ -2284,3 +2284,63 @@ def test_grouped_int8_tle_probe():
     assert _supports_grouped_tle(
         SimpleNamespace(is_tle_supported=lambda f: f == ("load",))
     )
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "mthreads", reason="MUSA per-tensor FP8")
+@pytest.mark.parametrize("static", [False, True])
+def test_moe_fp8_tensor_scale(static):
+    from flaggems_vllm.runtime.backend._mthreads.ops.fused_moe import _fp8_quantize
+
+    # Unequal row peaks, a zero row and a final partial tile. A per-token
+    # implementation would map 1 to 448 instead of 28 in the dynamic case.
+    x = torch.zeros((1025, 1025), dtype=torch.bfloat16, device=device)
+    x[0].fill_(1)
+    x[-1, -1] = -16
+    expected = torch.tensor([1 / 32 if static else 16 / 448], device=device)
+    q, scale = _fp8_quantize(x, expected if static else None, False)
+    torch.testing.assert_close(scale, expected)
+    ref = (x.float() / expected).clamp(-448, 448).to(torch.float8_e4m3fn)
+    torch.testing.assert_close(q.float(), ref.float(), rtol=0, atol=0)
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(
+    vendor_name not in ("mthreads", "thead"), reason="dense W8A8 dispatch"
+)
+def test_grouped_moe_strided_scale(monkeypatch):
+    from importlib import import_module
+
+    moe = import_module(f"flaggems_vllm.runtime.backend._{vendor_name}.ops.fused_moe")
+    shape = (512, 8, 256, 128, 8)
+    if vendor_name == "thead":
+        x, w1, w2, weights, ids, s1, s2 = _make_int8_benchmark_inputs(shape)
+        options = dict(use_int8_w8a8=True, per_channel_quant=True)
+        path = "_run_grouped_int8"
+        monkeypatch.setattr(moe, "_can_read_padded_rows", lambda: False)
+    else:
+        x, w1, w2, weights, ids, s1, s2 = _make_fp8_blockwise_inputs(
+            shape, [128, 128], positive_scales=True
+        )
+        options = dict(use_fp8_w8a8=True, block_shape=[128, 128])
+        path = "_dense_fused_moe_fp8"
+        monkeypatch.setattr(moe, "_stream_is_capturing", lambda: True)
+
+    def run(scale):
+        return fused_experts_impl(
+            x, w1, w2, weights, ids, w1_scale=scale, w2_scale=s2, **options
+        )
+
+    def reject(*args, **kwargs):
+        pytest.fail(
+            "unexpected host-read grouped path during capture or for strided scales"
+        )
+
+    monkeypatch.setattr(moe, path, reject)
+    expected = run(s1)
+    if vendor_name == "thead":
+        monkeypatch.setattr(moe, "_can_read_padded_rows", lambda: True)
+    else:
+        monkeypatch.setattr(moe, "_stream_is_capturing", lambda: False)
+    strided = torch.stack((s1, torch.zeros_like(s1)), dim=-1)[..., 0]
+    torch.testing.assert_close(run(strided), expected, rtol=0.01, atol=0.01)

@@ -65,45 +65,42 @@ def _get_cached_buffer(cache: dict, min_numel: int, device, dtype) -> torch.Tens
 _PLAIN_HALF_CONFIG_DTYPES = ("fp16", "bf16")
 
 
-def _can_use_nopad_fp8_moe(
-    hidden_states: torch.Tensor,
-    w1: torch.Tensor,
-    w2: torch.Tensor,
-    topk_weights: torch.Tensor,
-    topk_ids: torch.Tensor,
-    activation: str,
-    apply_router_weight_on_input: bool,
-    use_fp8_w8a8: bool,
-    use_int8_w8a8: bool,
-    use_int8_w8a16: bool,
-    use_int4_w4a16: bool,
-    w1_bias: Optional[torch.Tensor],
-    w2_bias: Optional[torch.Tensor],
-    expert_map: Optional[torch.Tensor],
-    block_shape: Optional[list[int]],
-) -> bool:
-    """Route large-M blockwise-fp8 MoE to the nopad kernel.
-
-    Triton implementation of the MUSA DeepGemm scheme (permute + grouped fp8
-    GEMM with contiguous rows and per-step fp32 scale fold): fp8 dot is the
-    MUSA fast path (faster than bf16), and the padded kernel's per-step
-    scattered a_scale gather is avoided by the nopad row-contiguous layout.
-    """
-    return (
-        use_fp8_w8a8
-        and block_shape is not None
-        and hidden_states.dtype == torch.bfloat16
-        and hidden_states.size(0) >= 8192
-        and w1.size(1) <= 1024  # 2 * I, I <= 512 (已验证范围)
-        and activation == "silu"
-        and not apply_router_weight_on_input
-        and not use_int8_w8a8
-        and not use_int8_w8a16
-        and not use_int4_w4a16
-        and w1_bias is None
-        and w2_bias is None
-        and expert_map is None
-    )
+def _validate_fp8_inputs(x, w1, w2, weights, ids, s1, s2, block_shape, per_channel):
+    if (
+        x.ndim != 2
+        or w1.ndim != 3
+        or w2.ndim != 3
+        or ids.ndim != 2
+        or ids.shape != weights.shape
+        or ids.size(0) != x.size(0)
+        or ids.size(1) == 0
+        or w1.size(1) % 2
+        or w1.size(2) != x.size(1)
+        or w2.shape != (w1.size(0), x.size(1), w1.size(1) // 2)
+        or w1.dtype != torch.float8_e4m3fn
+        or w2.dtype != w1.dtype
+        or ids.dtype not in (torch.int32, torch.int64)
+        or weights.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+        or not all(t.is_contiguous() for t in (x, ids, weights))
+        or w1.stride(-1) != 1
+        or w2.stride(-1) != 1
+        or s1 is None
+        or s2 is None
+        or any(t.device != x.device for t in (w1, w2, weights, ids, s1, s2))
+    ):
+        raise NotImplementedError(
+            "MUSA FP8 requires compatible projections and dense input/routing"
+        )
+    for w, scale in ((w1, s1), (w2, s2)):
+        e, n, k = w.shape
+        if block_shape is not None:
+            if len(block_shape) != 2 or min(block_shape) <= 0 or per_channel:
+                raise NotImplementedError("Invalid MUSA FP8 quantization groups")
+            bn, bk = block_shape
+            if k % bk or scale.shape != (e, triton.cdiv(n, bn), k // bk):
+                raise NotImplementedError("Expected [expert, N-group, K-group] scales")
+        elif per_channel or scale.numel() != e or not scale.is_contiguous():
+            raise NotImplementedError("Expected one contiguous FP8 scale per expert")
 
 
 def _can_use_nopad_moe(
@@ -901,76 +898,73 @@ def apply_moe_activation(
     return output
 
 
+@triton.jit
+def _fp8_tensor_amax_kernel(x, peaks, n, BLOCK: tl.constexpr):
+    peak = tl.zeros((BLOCK,), tl.float32)
+    for tile in range(tl.program_id(0), tl.cdiv(n, BLOCK), tl.num_programs(0)):
+        offsets = tile.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        values = tl.load(x + offsets, mask=offsets < n, other=0.0).to(tl.float32)
+        peak = tl.maximum(peak, tl.abs(values))
+    tl.store(peaks + tl.program_id(0), tl.max(peak, axis=0))
+
+
+@triton.jit
+def _fp8_tensor_scale_kernel(peaks, scale, count, BLOCK: tl.constexpr):
+    index = tl.arange(0, BLOCK)
+    local = tl.load(peaks + index, mask=index < count, other=0.0)
+    tl.store(scale, tl.maximum(tl.max(local, axis=0), 1e-10) / 448.0)
+
+
+@triton.jit
+def _fp8_tensor_quant_kernel(x, scale, out, n, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    values = tl.load(x + offsets, mask=offsets < n, other=0.0).to(tl.float32)
+    normalized = values / tl.load(scale).to(tl.float32)
+    q = tl.minimum(448.0, tl.maximum(-448.0, normalized))
+    tl.store(out + offsets, q.to(tl.float8e4nv), mask=offsets < n)
+
+
 def _fp8_quantize(
     A: torch.Tensor,
     A_scale: Optional[torch.Tensor],
     per_act_token: bool,
     block_shape: Optional[list[int]] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """FP8 E4M3 quantization: per-tensor, per-token, or block-wise."""
-    fp8_dtype = torch.float8_e4m3fn
-    finfo = torch.finfo(fp8_dtype)
-    fp8_max = finfo.max
-    fp8_min = finfo.min
-    eps = 1e-10
-
+    """One activation scale per tensor (or one per token/K-group)."""
+    if per_act_token or not A.is_contiguous() or A.ndim != 2:
+        raise NotImplementedError("MUSA FP8 expects dense, two-dimensional activations")
     if block_shape is not None:
-        assert not per_act_token
-        assert len(block_shape) == 2
-        block_k = block_shape[1]
-        assert A.size(-1) % block_k == 0
-        if A.ndim == 2 and A.stride(-1) == 1:
-            from flaggems_vllm.ops.per_token_group_quant_fp8 import (
-                per_token_group_quant_fp8,
-            )
-
-            return per_token_group_quant_fp8(
-                A,
-                group_size=block_k,
-                eps=eps,
-                dtype=fp8_dtype,
-                column_major_scales=False,
-                scale_ue8m0=False,
-            )
-        orig_shape = A.shape
-        A_flat = A.reshape(-1, A.size(-1))
-        M, K = A_flat.shape
-        A_groups = A_flat.reshape(M * (K // block_k), block_k)
-        amax = (
-            A_groups.abs().amax(dim=-1, keepdim=True).clamp(min=eps).to(torch.float32)
+        from flaggems_vllm.ops.per_token_group_quant_fp8 import (
+            per_token_group_quant_fp8,
         )
-        scale = amax / fp8_max
-        A_q = (A_groups.float() / scale).clamp(fp8_min, fp8_max).to(fp8_dtype)
-        A_q = A_q.reshape(orig_shape)
-        scale = scale.reshape(M, K // block_k)
-        return A_q, scale
 
-    elif per_act_token:
-        A_flat = A.reshape(-1, A.size(-1))
-        amax = A_flat.abs().amax(dim=-1, keepdim=True).clamp(min=eps).to(torch.float32)
-        scale = amax / fp8_max
-        min_scale = torch.tensor(
-            1.0 / (fp8_max * 512.0), dtype=torch.float32, device=A.device
+        return per_token_group_quant_fp8(
+            A,
+            group_size=block_shape[1],
+            eps=1e-10,
+            dtype=torch.float8_e4m3fn,
+            column_major_scales=False,
+            scale_ue8m0=False,
         )
-        scale = scale.clamp(min=min_scale)
-        A_q = (A_flat.float() / scale).clamp(fp8_min, fp8_max).to(fp8_dtype)
-        A_q = A_q.reshape(A.shape)
-        scale = scale.reshape(A.shape[:-1] + (1,))
-        return A_q, scale
-
-    else:
-        if A_scale is not None:
-            scale = (
-                A_scale.float().view(1, 1) if A_scale.numel() == 1 else A_scale.float()
-            )
-            A_q = (A.float() / scale).clamp(fp8_min, fp8_max).to(fp8_dtype)
-            return A_q, A_scale
-        else:
-            amax = A.abs().amax().clamp(min=eps).to(torch.float32)
-            scale = amax / fp8_max
-            iscale = 1.0 / scale
-            A_q = (A.float() * iscale).clamp(fp8_min, fp8_max).to(fp8_dtype)
-            return A_q, scale.view(1)
+    n = A.numel()
+    block = 1024
+    grid = triton.cdiv(n, block)
+    if A_scale is None:
+        count = max(1, min(grid, 1024))
+        peaks = torch.empty((count,), device=A.device, dtype=torch.float32)
+        A_scale = torch.empty((1,), device=A.device, dtype=torch.float32)
+        _fp8_tensor_amax_kernel[(count,)](A, peaks, n, BLOCK=block)
+        _fp8_tensor_scale_kernel[(1,)](
+            peaks, A_scale, count, BLOCK=triton.next_power_of_2(count)
+        )
+    elif A_scale.numel() != 1 or A_scale.device != A.device:
+        raise NotImplementedError(
+            "Expected a scalar FP8 activation scale on the input device"
+        )
+    out = torch.empty_like(A, dtype=torch.float8_e4m3fn)
+    if n:
+        _fp8_tensor_quant_kernel[(grid,)](A, A_scale, out, n, BLOCK=block)
+    return out, A_scale
 
 
 def _int8_quantize(
@@ -2112,6 +2106,22 @@ def _fused_experts_impl(
     w1_bias: Optional[torch.Tensor] = None,
     w2_bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    if use_fp8_w8a8:
+        _validate_fp8_inputs(
+            hidden_states,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            w1_scale,
+            w2_scale,
+            block_shape,
+            per_channel_quant,
+        )
+        if any(
+            (use_int8_w8a8, use_int4_w4a16, use_int8_w8a16, ocp_mx_scheme is not None)
+        ):
+            raise NotImplementedError("Conflicting MUSA quantization modes")
     if (
         hidden_states.dtype in (torch.bfloat16, torch.float16)
         and hidden_states.size(0) >= 4096
@@ -2148,6 +2158,13 @@ def _fused_experts_impl(
         and w1.dtype == torch.float8_e4m3fn
         and w1.is_contiguous()
         and w2.is_contiguous()
+        and w1_scale.dtype == w2_scale.dtype == torch.float32
+        and w1_scale.is_contiguous()
+        and w2_scale.is_contiguous()
+        and _FP8_BN == 128
+        and _FP8_TK == 128
+        and _FP8_BM in (64, 128)
+        and not _stream_is_capturing()
         and hidden_states.size(0) >= _FP8_M_MIN
         and w1.size(1) % 128 == 0
         and w1.size(2) % 128 == 0
@@ -2162,19 +2179,22 @@ def _fused_experts_impl(
     # the 2026-12-03 blockwise tile retune it is faster than the nopad kernel
     # on Qwen/DeepSeek prefill shapes (M=16384 I=512: 12.5 vs 20.4 ms,
     # I=128: 5.3 vs 7.7 ms).
-    if _can_use_nopad_moe(
-        hidden_states,
-        w1,
-        w2,
-        activation,
-        apply_router_weight_on_input,
-        use_fp8_w8a8,
-        use_int8_w8a8,
-        use_int8_w8a16,
-        use_int4_w4a16,
-        w1_bias,
-        w2_bias,
-        expert_map,
+    if (
+        _can_use_nopad_moe(
+            hidden_states,
+            w1,
+            w2,
+            activation,
+            apply_router_weight_on_input,
+            use_fp8_w8a8,
+            use_int8_w8a8,
+            use_int8_w8a16,
+            use_int4_w4a16,
+            w1_bias,
+            w2_bias,
+            expert_map,
+        )
+        and not _stream_is_capturing()
     ):
         return nopad_fused_moe(hidden_states, w1, w2, topk_weights, topk_ids)
 
@@ -4866,30 +4886,22 @@ def _fp8_gemm(
         )
 
 
-_DENSE_FP8_CACHE = {}
-
-
 def _dense_fp8_get_buffers(M, E, H, n_inter, topk, device, max_tokens):
-    key = (M, E, H, n_inter, topk, str(device))
-    entry = _DENSE_FP8_CACHE.get(key)
-    if entry is not None:
-        return entry
-    if _DENSE_FP8_CACHE:
-        _DENSE_FP8_CACHE.clear()
-    meta = torch.zeros(3 * E + 1, dtype=torch.int32, device=device)
+    # Allocate on the current stream. A process-wide scratch entry races
+    # other streams and cannot be released safely on eviction. Every live
+    # tile has an assigned first row; padding never reaches unpermute.
+    meta = torch.empty(3 * E + 1, dtype=torch.int32, device=device)
     inv_perm = torch.empty(M * topk, dtype=torch.int32, device=device)
-    # Padding rows keep expert 0: they are masked at unpermute, but the GEMM
-    # reads one id per row tile, so they must stay in range.
-    m_indices = torch.zeros(max_tokens, dtype=torch.int32, device=device)
-    hidden_perm = torch.zeros(max_tokens, H, dtype=torch.float8_e4m3fn, device=device)
-    a_scale = torch.zeros(max_tokens, H // 128, dtype=torch.float32, device=device)
+    m_indices = torch.empty(max_tokens, dtype=torch.int32, device=device)
+    hidden_perm = torch.empty(max_tokens, H, dtype=torch.float8_e4m3fn, device=device)
+    a_scale = torch.empty(max_tokens, H // 128, dtype=torch.float32, device=device)
     gate_up = torch.empty(max_tokens, 2 * n_inter, dtype=torch.bfloat16, device=device)
-    act = torch.zeros(max_tokens, n_inter, dtype=torch.float8_e4m3fn, device=device)
-    act_scale = torch.zeros(
+    act = torch.empty(max_tokens, n_inter, dtype=torch.float8_e4m3fn, device=device)
+    act_scale = torch.empty(
         max_tokens, n_inter // 128, dtype=torch.float32, device=device
     )
     mm2 = torch.empty(max_tokens, H, dtype=torch.bfloat16, device=device)
-    entry = (
+    return (
         meta,
         inv_perm,
         m_indices,
@@ -4900,8 +4912,6 @@ def _dense_fp8_get_buffers(M, E, H, n_inter, topk, device, max_tokens):
         act_scale,
         mm2,
     )
-    _DENSE_FP8_CACHE[key] = entry
-    return entry
 
 
 _FP8_PROF = {
@@ -5152,9 +5162,10 @@ def _stream_is_capturing() -> bool:
         if probe is not None:
             try:
                 return bool(probe())
-            except Exception:  # pragma: no cover - backend without capture
-                return False
-    return False
+            except (RuntimeError, AttributeError, NotImplementedError):
+                continue
+    # No reliable probe: do not enter a path that reads a device scalar.
+    return True
 
 
 @triton.jit
