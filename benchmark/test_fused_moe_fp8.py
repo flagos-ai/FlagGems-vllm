@@ -14,7 +14,6 @@
 
 import gc
 import inspect
-import os
 import socket
 
 import pytest
@@ -69,10 +68,6 @@ def _supports_keyword(op, keyword):
 VLLM_FUSED_MOE_SUPPORTS_INPLACE = HAS_VLLM_FUSED_MOE and _supports_keyword(
     vllm_fused_experts_impl, "inplace"
 )
-# Escape hatch for in-place forks that ignore ``inplace=False``.
-VLLM_FP8_BASELINE_CLONES_INPUT = os.environ.get(
-    "FLAGGEMS_VLLM_FP8_BASELINE_CLONE", "0"
-).lower() in {"1", "true", "yes", "on"}
 
 
 def _is_hopper_class():
@@ -447,11 +442,8 @@ def _vllm_fused_moe_fp8_wrapper(
 ):
     """Wrapper to call vllm fused_experts_impl with FP8."""
     kwargs = {"inplace": False} if VLLM_FUSED_MOE_SUPPORTS_INPLACE else {}
-    baseline_input = hidden_states
-    if VLLM_FP8_BASELINE_CLONES_INPUT:
-        baseline_input = hidden_states.clone()
     return vllm_fused_experts_impl(
-        baseline_input,
+        hidden_states,
         w1,
         w2,
         topk_weights,
