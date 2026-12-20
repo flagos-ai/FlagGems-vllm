@@ -406,10 +406,24 @@ def test_fused_moe_vs_ref(config, dtype):
     assert_moe_close(result, ref)
 
 
+@pytest.fixture
+def plain_production_baseline():
+    from benchmark import test_fused_moe as benchmark_plain
+
+    release = getattr(benchmark_plain, "_release_vendor_layer", None)
+    if release is not None:
+        release()
+    try:
+        yield
+    finally:
+        if release is not None:
+            release()
+
+
 @pytest.mark.fused_experts_impl
 @pytest.mark.parametrize("config", FUSED_MOE_CONFIGS)
 @pytest.mark.parametrize("dtype", _VLLM_REF_DTYPES)
-def test_fused_moe_vs_vllm(config, dtype):
+def test_fused_moe_vs_vllm(config, dtype, plain_production_baseline):
     """Test FlagGems fused_moe against the vLLM reference implementation."""
     num_tokens, num_experts, hidden_size, intermediate_size, topk = config
     device = flaggems_vllm.device
@@ -455,7 +469,7 @@ def test_fused_moe_vs_vllm(config, dtype):
 @pytest.mark.fused_experts_impl
 @pytest.mark.parametrize("num_tokens", (4108, 4435))
 @pytest.mark.skipif(vendor_name != "metax", reason="MetaX FP16 overflow regression")
-def test_fused_moe_fp16_router_weight_overflow(num_tokens):
+def test_fused_moe_fp16_router_weight_overflow(num_tokens, plain_production_baseline):
     num_experts, hidden_size, intermediate_size, topk = 256, 2048, 128, 8
     device = flaggems_vllm.device
     dtype = torch.float16
@@ -1307,6 +1321,7 @@ def test_fused_moe_int8(config):
 def int8_production_baseline():
     from benchmark.test_fused_moe_int8 import _release_baseline_layer, production_moe_op
 
+    _release_baseline_layer()
     try:
         yield production_moe_op(vendor_name)
     finally:
@@ -1884,13 +1899,9 @@ def test_fused_moe_int8_ascend_unsort_weighted_sum(config):
     ],
 )
 @pytest.mark.skipif(vendor_name != "ascend", reason="requires vllm-ascend")
-def test_fused_moe_int8_ascend_production_baseline(config):
+def test_fused_moe_int8_ascend_production_baseline(config, int8_production_baseline):
     """Validate the baseline and compare FlagGems directly against it."""
-    from benchmark.test_fused_moe_int8 import (
-        _ASCEND_CACHE,
-        _ASCEND_FUSED_GMM_MAX_N,
-        production_moe_op,
-    )
+    from benchmark.test_fused_moe_int8 import _ASCEND_CACHE, _ASCEND_FUSED_GMM_MAX_N
 
     num_tokens, num_experts, hidden_size, intermediate_size, topk = config
     dtype = torch.bfloat16
@@ -1923,7 +1934,7 @@ def test_fused_moe_int8_ascend_production_baseline(config):
     gating = torch.randn(num_tokens, num_experts, device=device, dtype=torch.float32)
     topk_weights, topk_ids = make_topk_routing(gating, topk, dtype)
 
-    native = production_moe_op("ascend")
+    native = int8_production_baseline
     assert native is not None
     result = native(
         hidden_states,
