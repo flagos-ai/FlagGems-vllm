@@ -2452,3 +2452,86 @@ def test_moe_int8_quantize_grid_tail():
     torch.testing.assert_close(scale[::32768], torch.ones_like(scale[::32768]))
     assert (q[::32768, 0] == 127).all()
     assert (q[1::32768, 0] == 0).all()
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(
+    vendor_name not in ("mthreads", "thead") or not RUN_LARGE_MOE_TESTS,
+    reason="opt-in device graph and stream checks",
+)
+def test_grouped_moe_graph_replay(monkeypatch):
+    from importlib import import_module
+
+    moe = import_module(f"flaggems_vllm.runtime.backend._{vendor_name}.ops.fused_moe")
+    api = torch.musa if vendor_name == "mthreads" else torch.cuda
+    graph_type = getattr(
+        api, "MUSAGraph" if vendor_name == "mthreads" else "CUDAGraph", None
+    )
+    if graph_type is None or not hasattr(api, "graph"):
+        pytest.skip("Device runtime has no graph API")
+    shape = (512, 8, 256, 128, 8)
+    if vendor_name == "thead":
+        x, w1, w2, weights, ids, s1, s2 = _make_int8_benchmark_inputs(shape)
+        options = dict(use_int8_w8a8=True, per_channel_quant=True)
+        probe, capturing = "_can_read_padded_rows", False
+    else:
+        x, w1, w2, weights, ids, s1, s2 = _make_fp8_blockwise_inputs(
+            shape, [128, 128], positive_scales=True
+        )
+        options = dict(use_fp8_w8a8=True, block_shape=[128, 128])
+        probe, capturing = "_stream_is_capturing", True
+
+    def run():
+        return fused_experts_impl(
+            x, w1, w2, weights, ids, w1_scale=s1, w2_scale=s2, **options
+        )
+
+    stream = api.Stream()
+    stream.wait_stream(api.current_stream())
+    with api.stream(stream), monkeypatch.context() as patch:
+        # Warm the fallback only. Capture itself must detect the real graph.
+        patch.setattr(moe, probe, lambda: capturing)
+        expected = run()
+    stream.synchronize()
+    graph = graph_type()
+    with api.graph(graph, stream=stream):
+        actual = run()
+    graph.replay()
+    torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.01)
+    x.zero_()
+    graph.replay()
+    torch.testing.assert_close(actual, torch.zeros_like(actual), rtol=0, atol=0)
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(
+    vendor_name != "mthreads" or not RUN_LARGE_MOE_TESTS,
+    reason="opt-in MUSA grouped workspace concurrency check",
+)
+def test_grouped_moe_fp8_two_streams():
+    from flaggems_vllm.runtime.backend._mthreads.ops.fused_moe import (
+        _HAS_TLE,
+        _dense_fused_moe_fp8,
+    )
+
+    if not _HAS_TLE:
+        pytest.skip("Grouped FP8 needs TLE")
+    args = _make_fp8_blockwise_inputs(
+        (512, 8, 256, 128, 8), [128, 128], positive_scales=True
+    )
+    expected = _dense_fused_moe_fp8(*args)
+    zero = torch.zeros_like(args[0])
+    streams = (torch.musa.Stream(), torch.musa.Stream())
+    for stream in streams:
+        stream.wait_stream(torch.musa.current_stream())
+    results = []
+    for _ in range(4):
+        with torch.musa.stream(streams[0]):
+            results.append(_dense_fused_moe_fp8(*args))
+        with torch.musa.stream(streams[1]):
+            results.append(_dense_fused_moe_fp8(zero, *args[1:]))
+    for stream in streams:
+        stream.synchronize()
+    for idx, result in enumerate(results):
+        ref = expected if idx % 2 == 0 else torch.zeros_like(expected)
+        torch.testing.assert_close(result, ref, rtol=0.01, atol=0.01)
