@@ -92,8 +92,17 @@ def _paged_kv_pipeline_thead(num_stages, block_m, block_k, num_ctas, num_sms):
     2.5 boundary is the one of the rule above, which separates the measured
     groups. The tiles and the head_dim that were not measured keep the stage
     count of their heuristic entry instead of the depth tuned on H20.
+
+    A prefill tile (``block_m > 32``) with a head_dim up to 128 reads the page
+    ids synchronously and leaves the whole prefetch depth to the K/V rows, as
+    the small decode tiles do (measured on PPU-ZW810E, head_dim 128, page 16:
+    q 512 / kv 512 is 10.5-12.8% faster). Larger head_dim prefill tiles keep
+    the heuristic entry: at head_dim 256 the same option slows them down by
+    24-37%.
     """
     if block_m > 32:
+        if block_k <= 128:
+            return pipeline_options(pipeline_index_prefetch=False)
         return {}
     if _paged_kv_load(block_k, num_ctas, num_sms) <= 2.5:
         return {

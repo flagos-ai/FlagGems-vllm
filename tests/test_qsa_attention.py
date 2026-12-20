@@ -411,6 +411,24 @@ def test_qsa_tile_floor(monkeypatch, group, splits, vendor):
     assert len(launches) == (2 if splits > 1 else 1)
 
 
+def test_qsa_ppu_pipeline_merge_limit(monkeypatch):
+    """A T-Head PPU merges the token-id loads, except in long split loops."""
+    monkeypatch.setattr(
+        generic_ops, "pipeline_options", lambda **options: dict(options)
+    )
+    monkeypatch.setattr(generic_ops.runtime_device, "vendor_name", "thead")
+    merged = {"num_stages": 2, "pipeline_merge_loads": "any"}
+    assert generic_ops.qsa_sparse_pipeline_launch(2) == merged
+    assert generic_ops.qsa_sparse_pipeline_launch(2, split_topk=128) == merged
+    assert generic_ops.qsa_sparse_pipeline_launch(2, split_topk=257) == {
+        "num_stages": 2
+    }
+    # Other backends keep the H20 rule: only num_stages == 3 is changed.
+    monkeypatch.setattr(generic_ops.runtime_device, "vendor_name", "nvidia")
+    assert generic_ops.qsa_sparse_pipeline_launch(3) == merged
+    assert generic_ops.qsa_sparse_pipeline_launch(2) == {"num_stages": 2}
+
+
 def test_qsa_vendor_export_and_abi():
     backend = importlib.import_module(
         "flaggems_vllm.runtime.backend._thead.ops.qsa_attention"

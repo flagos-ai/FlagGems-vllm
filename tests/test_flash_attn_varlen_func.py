@@ -757,6 +757,18 @@ def test_paged_kv_pipeline_options_are_not_inherited_across_backends():
         )
 
 
+@pytest.mark.flash_attn_varlen_func
+def test_paged_kv_pipeline_thead_prefill_head_dim_rule(monkeypatch):
+    """A PPU prefill tile up to head_dim 128 reads its page ids synchronously."""
+    from flaggems_vllm.ops import flash_api
+
+    monkeypatch.setattr(flash_api, "pipeline_options", lambda **options: dict(options))
+    assert flash_api._paged_kv_pipeline_thead(3, 128, 128, 1, 64) == {
+        "pipeline_index_prefetch": False
+    }
+    assert flash_api._paged_kv_pipeline_thead(3, 128, 256, 1, 64) == {}
+
+
 @pytest.mark.skipif(not IS_HOPPER, reason="FA3 requires Hopper")
 @pytest.mark.parametrize(
     "query_length,capacity,kv_lengths",

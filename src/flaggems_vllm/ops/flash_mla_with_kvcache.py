@@ -26,7 +26,8 @@ import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm.utils.triton_version_utils import has_triton_tle
+from flaggems_vllm import runtime
+from flaggems_vllm.utils.triton_version_utils import has_triton_tle, pipeline_options
 
 if has_triton_tle(3, 6, 0):
     try:
@@ -1449,6 +1450,15 @@ def _dense_decode_dispatch(
 
     grid = (num_head_blocks, batch_size * seq_q)
 
+    # On a T-Head PPU the page ids of this loop are small and the K/V rows
+    # large, so reading the ids synchronously gives the rows the whole
+    # prefetch depth (measured on PPU-ZW810E: +12.8-16.6% on the dense decode
+    # shapes, unchanged on the rest).
+    launch_options = (
+        pipeline_options(pipeline_index_prefetch=False)
+        if runtime.device.vendor_name == "thead"
+        else {}
+    )
     _dense_decode_kernel[grid](
         q,
         q.stride(0),
@@ -1473,6 +1483,7 @@ def _dense_decode_dispatch(
         head_dim_v,
         page_block_size,
         causal,
+        **launch_options,
     )
 
 
