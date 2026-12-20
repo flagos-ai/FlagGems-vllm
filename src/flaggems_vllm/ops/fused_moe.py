@@ -531,7 +531,13 @@ def get_default_config(
             group_m = 2
             num_stages = 4
 
-        smem_per_stage = (block_m * block_k + block_k * block_n) * 2
+        # PAIR_GATE_UP_DOT loads the gate and up tiles in one pass, so its
+        # B operand is twice as wide as block_n.  Account for both tiles when
+        # fitting num_stages into the device shared-memory budget; otherwise a
+        # 128x256x64 pair tile with 4 stages needs 320 KiB and exceeds the
+        # 227 KiB limit on Hopper (H800/H100), failing at launch.
+        smem_block_n = block_n * 2 if use_gemm1_fast_path else block_n
+        smem_per_stage = (block_m * block_k + block_k * smem_block_n) * 2
         while num_stages > 2 and smem_per_stage * num_stages > 200_000:
             num_stages -= 1
 
