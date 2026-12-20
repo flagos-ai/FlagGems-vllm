@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import gc
-import inspect
 import socket
 from math import ceil
 
@@ -53,27 +52,6 @@ try:
     HAS_VLLM_FUSED_MOE = True
 except ImportError:
     HAS_VLLM_FUSED_MOE = False
-
-
-def _supports_keyword(op, keyword):
-    try:
-        parameters = inspect.signature(op).parameters
-    except (TypeError, ValueError):
-        return False
-    return keyword in parameters or any(
-        parameter.kind is inspect.Parameter.VAR_KEYWORD
-        for parameter in parameters.values()
-    )
-
-
-# vLLM removed the in-place fused-experts mechanism in 0.22/0.23. Older
-# versions accept an ``inplace`` argument (default False), so passing
-# ``inplace=False`` keeps them out-of-place; newer versions (0.32/0.33) no
-# longer expose the keyword and always allocate a new output. Neither path
-# needs a defensive clone inside the timed baseline.
-VLLM_FUSED_MOE_SUPPORTS_INPLACE = HAS_VLLM_FUSED_MOE and _supports_keyword(
-    vllm_fused_experts_impl, "inplace"
-)
 
 
 def _is_hopper_class():
@@ -123,12 +101,9 @@ def _load_production_plugins():
 def _init_workspace():
     if _CACHE["workspace"]:
         return
-    try:
-        from vllm.v1.worker.workspace import init_workspace_manager
-    except ImportError:
-        init_workspace_manager = None
-    if init_workspace_manager is not None:
-        init_workspace_manager(torch.device("cuda"))
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    init_workspace_manager(torch.device("cuda"))
     _CACHE["workspace"] = True
 
 
@@ -176,24 +151,13 @@ def _init_tp():
     _TP_READY = True
 
 
-def _layer_classes():
-    try:
-        from vllm.model_executor.layers.fused_moe import FusedMoEFactory
-    except ImportError:
-        FusedMoEFactory = None
-    if FusedMoEFactory is None:
-        from vllm.model_executor.layers.fused_moe.layer import FusedMoE
-    else:
-        FusedMoE = None
-    return FusedMoE, FusedMoEFactory
-
-
 def _build_layer(num_experts, hidden_size, intermediate_size, topk, dtype, blockwise):
     # Import order keeps the vLLM-MUSA FP8 OOT hooks (Fp8MoEMethod.apply etc.) active.
     import vllm.model_executor.layers.fused_moe.fused_moe  # noqa: F401
     import vllm_musa  # noqa: F401
     import vllm_musa.model_executor  # noqa: F401
     from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.fused_moe import FusedMoEFactory
     from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 
     _load_production_plugins()
@@ -205,7 +169,6 @@ def _build_layer(num_experts, hidden_size, intermediate_size, topk, dtype, block
         weight_block_size=[128, 128] if blockwise else None,
     )
     ctx = VllmConfig()
-    FusedMoE, FusedMoEFactory = _layer_classes()
     kwargs = {
         "params_dtype": dtype,
         "quant_config": quant_config,
@@ -215,15 +178,10 @@ def _build_layer(num_experts, hidden_size, intermediate_size, topk, dtype, block
     }
     with torch.device("cuda"):
         with set_current_vllm_config(ctx):
-            if FusedMoEFactory is not None:
-                layer = FusedMoEFactory(
-                    num_experts, topk, hidden_size, intermediate_size, **kwargs
-                )
-            else:
-                layer = FusedMoE(
-                    num_experts, topk, hidden_size, intermediate_size, **kwargs
-                )
-    return layer, getattr(layer, "routed_experts", layer), ctx
+            layer = FusedMoEFactory(
+                num_experts, topk, hidden_size, intermediate_size, **kwargs
+            )
+    return layer, layer.routed_experts, ctx
 
 
 def _empty_device_cache():
@@ -305,22 +263,18 @@ def _run_layer(
                     experts.ensure_moe_quant_config_init()
         _CACHE["weights"] = weight_key
     qm = experts.quant_method
-    params = inspect.signature(qm.apply).parameters
-    kwargs = {
-        "layer": experts,
-        "x": hidden_states,
-        "topk_weights": topk_weights,
-        "topk_ids": topk_ids,
-    }
-    if "shared_experts" in params:
-        kwargs["shared_experts"] = None
-    if "shared_experts_input" in params:
-        kwargs["shared_experts_input"] = None
     with torch.device(hidden_states.device):
         with torch.no_grad(), set_current_vllm_config(ctx), set_forward_context(
             None, ctx
         ):
-            return qm.apply(**kwargs)
+            return qm.apply(
+                layer=experts,
+                x=hidden_states,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                shared_experts=None,
+                shared_experts_input=None,
+            )
 
 
 def mthreads_fp8_blockwise_moe_op(
@@ -445,7 +399,6 @@ def _vllm_fused_moe_fp8_blockwise_wrapper(
     hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids
 ):
     """Wrapper to call vllm fused_experts_impl with block-wise FP8."""
-    kwargs = {"inplace": False} if VLLM_FUSED_MOE_SUPPORTS_INPLACE else {}
     return vllm_fused_experts_impl(
         hidden_states,
         w1,
@@ -457,7 +410,6 @@ def _vllm_fused_moe_fp8_blockwise_wrapper(
         w1_scale=w1_scale,
         w2_scale=w2_scale,
         block_shape=DEFAULT_BLOCK_SHAPE,
-        **kwargs,
     )
 
 

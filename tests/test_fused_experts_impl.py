@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import inspect
 import os
 import random
 from math import ceil
@@ -498,20 +497,6 @@ def test_fused_moe_fp16_router_weight_overflow(num_tokens, plain_production_base
     assert rel_l2 < 1e-2, f"relative L2 error is too large: {rel_l2}"
 
 
-def _supports_keyword(op, keyword):
-    try:
-        parameters = inspect.signature(op).parameters
-    except (TypeError, ValueError):
-        return False
-    return keyword in parameters or any(
-        parameter.kind is inspect.Parameter.VAR_KEYWORD
-        for parameter in parameters.values()
-    )
-
-
-_VLLM_FUSED_MOE_SUPPORTS_INPLACE = _supports_keyword(vllm_fused_experts_impl, "inplace")
-
-
 def _make_fp8_w8a8_inputs(config):
     num_tokens, num_experts, hidden_size, intermediate_size, topk = config
     device = flaggems_vllm.device
@@ -584,10 +569,9 @@ def _run_fp8_baseline(
     blockwise=False,
 ):
     """Cross-check against the stock vLLM fused_experts_impl FP8 reference."""
-    kwargs = {"inplace": False} if _VLLM_FUSED_MOE_SUPPORTS_INPLACE else {}
     extra = {"block_shape": [128, 128]} if blockwise else {}
     return vllm_fused_experts_impl(
-        hidden_states.clone(),
+        hidden_states,
         w1,
         w2,
         topk_weights,
@@ -597,7 +581,6 @@ def _run_fp8_baseline(
         w1_scale=w1_scale,
         w2_scale=w2_scale,
         **extra,
-        **kwargs,
     )
 
 

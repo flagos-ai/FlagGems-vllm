@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import gc
-import inspect
 import json
 import os
 import tempfile
@@ -121,26 +120,13 @@ def _make_int8_quant_config(vendor=None):
     )
 
 
-def _layer_classes():
-    try:
-        from vllm.model_executor.layers.fused_moe import FusedMoEFactory
-    except ImportError:
-        FusedMoEFactory = None
-    if FusedMoEFactory is None:
-        from vllm.model_executor.layers.fused_moe.layer import FusedMoE
-    else:
-        FusedMoE = None
-    return FusedMoE, FusedMoEFactory
-
-
 def _init_workspace():
-    try:
-        from vllm.v1.worker.workspace import init_workspace_manager
-    except ImportError:
+    if _CACHE["workspace_ready"]:
         return
-    if not _CACHE["workspace_ready"]:
-        init_workspace_manager(torch.device("cuda"))
-        _CACHE["workspace_ready"] = True
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    init_workspace_manager(torch.device("cuda"))
+    _CACHE["workspace_ready"] = True
 
 
 def _strict_baseline():
@@ -268,6 +254,7 @@ def _build_int8_layer(
     vendor,
 ):
     from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.fused_moe import FusedMoEFactory
 
     _init_workspace()
     _register_vendor_plugins()
@@ -285,7 +272,6 @@ def _build_int8_layer(
         prefix = None
 
     quant_config = _make_int8_quant_config(vendor)
-    FusedMoE, FusedMoEFactory = _layer_classes()
     kwargs = {
         "params_dtype": dtype,
         "quant_config": quant_config,
@@ -297,27 +283,14 @@ def _build_int8_layer(
         kwargs["prefix"] = prefix
     with torch.device("cuda"):
         with set_current_vllm_config(ctx):
-            if FusedMoEFactory is not None:
-                layer = FusedMoEFactory(
-                    num_experts,
-                    topk,
-                    hidden_size,
-                    intermediate_size,
-                    **kwargs,
-                )
-            else:
-                layer = FusedMoE(
-                    num_experts,
-                    topk,
-                    hidden_size,
-                    intermediate_size,
-                    **kwargs,
-                )
-    _CACHE.update(
-        layer=layer,
-        experts=getattr(layer, "routed_experts", layer),
-        ctx=ctx,
-    )
+            layer = FusedMoEFactory(
+                num_experts,
+                topk,
+                hidden_size,
+                intermediate_size,
+                **kwargs,
+            )
+    _CACHE.update(layer=layer, experts=layer.routed_experts, ctx=ctx)
 
 
 def _release_int8_layer(vendor):
@@ -393,22 +366,18 @@ def _int8_layer_op(
     experts = _CACHE["experts"]
     ctx = _CACHE["ctx"]
     qm = experts.quant_method
-    params = inspect.signature(qm.apply).parameters
-    kwargs = {
-        "layer": experts,
-        "x": hidden_states,
-        "topk_weights": topk_weights,
-        "topk_ids": topk_ids,
-    }
-    if "shared_experts" in params:
-        kwargs["shared_experts"] = None
-    if "shared_experts_input" in params:
-        kwargs["shared_experts_input"] = None
     with torch.device(hidden_states.device):
         with torch.no_grad(), set_current_vllm_config(ctx), set_forward_context(
             None, ctx
         ):
-            return qm.apply(**kwargs)
+            return qm.apply(
+                layer=experts,
+                x=hidden_states,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                shared_experts=None,
+                shared_experts_input=None,
+            )
 
 
 def nvidia_int8_moe_op(

@@ -19,7 +19,6 @@ execution path as the other platforms instead of the functional reference.
 """
 
 import gc
-import inspect
 import json
 import os
 import tempfile
@@ -165,26 +164,16 @@ def _release_metax_layer():
 
 def _build_layer(num_experts, hidden_size, intermediate_size, topk, dtype):
     from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.fused_moe import FusedMoEFactory
+    from vllm.v1.worker.workspace import init_workspace_manager
 
-    # vLLM 0.32 replaced the FusedMoE constructor with FusedMoEFactory.
-    try:
-        from vllm.model_executor.layers.fused_moe.layer import FusedMoE as _moectl
-    except ImportError:
-        from vllm.model_executor.layers.fused_moe.layer import (
-            FusedMoEFactory as _moectl,
-        )
-    try:
-        from vllm.v1.worker.workspace import init_workspace_manager
-    except ImportError:  # vLLM 0.32 dropped this helper
-        init_workspace_manager = None
-
-    if init_workspace_manager is not None and not _CACHE["workspace_ready"]:
+    if not _CACHE["workspace_ready"]:
         init_workspace_manager(torch.device("cuda"))
         _CACHE["workspace_ready"] = True
     ctx = VllmConfig()
     with torch.device("cuda"):
         with set_current_vllm_config(ctx):
-            layer = _moectl(
+            layer = FusedMoEFactory(
                 num_experts,
                 topk,
                 hidden_size,
@@ -195,8 +184,7 @@ def _build_layer(num_experts, hidden_size, intermediate_size, topk, dtype):
                 dp_size=1,
                 pcp_size=1,
             )
-    # vLLM 0.25 moved the expert weights onto a nested RoutedExperts module.
-    _CACHE.update(layer=layer, experts=getattr(layer, "routed_experts", layer), ctx=ctx)
+    _CACHE.update(layer=layer, experts=layer.routed_experts, ctx=ctx)
 
 
 def thead_fused_moe_op(hidden_states, w1, w2, topk_weights, topk_ids):
@@ -315,23 +303,18 @@ def nvidia_fused_moe_op(hidden_states, w1, w2, topk_weights, topk_ids):
     experts = _CACHE["experts"]
     ctx = _CACHE["ctx"]
     qm = experts.quant_method
-    params = inspect.signature(qm.apply).parameters
-    kwargs = {
-        "layer": experts,
-        "x": hidden_states,
-        "topk_weights": topk_weights,
-        "topk_ids": topk_ids,
-    }
-    if "shared_experts" in params:
-        kwargs["shared_experts"] = None
-    if "shared_experts_input" in params:
-        kwargs["shared_experts_input"] = None
-
     with torch.device(hidden_states.device):
         with torch.no_grad(), set_current_vllm_config(ctx), set_forward_context(
             None, ctx
         ):
-            return qm.apply(**kwargs)
+            return qm.apply(
+                layer=experts,
+                x=hidden_states,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                shared_experts=None,
+                shared_experts_input=None,
+            )
 
 
 def metax_fused_moe_op(hidden_states, w1, w2, topk_weights, topk_ids):
@@ -564,19 +547,10 @@ def _release_hygon_layer():
 
 def _build_hygon_layer(num_experts, hidden_size, intermediate_size, topk, dtype):
     from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.fused_moe import FusedMoEFactory
+    from vllm.v1.worker.workspace import init_workspace_manager
 
-    try:
-        from vllm.model_executor.layers.fused_moe import FusedMoEFactory
-    except ImportError:
-        FusedMoEFactory = None
-    if FusedMoEFactory is None:
-        from vllm.model_executor.layers.fused_moe.layer import FusedMoE
-
-    try:
-        from vllm.v1.worker.workspace import init_workspace_manager
-    except ImportError:
-        init_workspace_manager = None
-    if init_workspace_manager is not None and not _CACHE["workspace_ready"]:
+    if not _CACHE["workspace_ready"]:
         init_workspace_manager(torch.device("cuda"))
         _CACHE["workspace_ready"] = True
 
@@ -595,37 +569,19 @@ def _build_hygon_layer(num_experts, hidden_size, intermediate_size, topk, dtype)
     prefix = f"hygon_moe_{layer_id}"
     with torch.device("cuda"):
         with set_current_vllm_config(ctx):
-            if FusedMoEFactory is not None:
-                layer = FusedMoEFactory(
-                    num_experts,
-                    topk,
-                    hidden_size,
-                    intermediate_size,
-                    params_dtype=dtype,
-                    quant_config=None,
-                    tp_size=1,
-                    dp_size=1,
-                    pcp_size=1,
-                    prefix=prefix,
-                )
-            else:
-                layer = FusedMoE(
-                    num_experts,
-                    topk,
-                    hidden_size,
-                    intermediate_size,
-                    params_dtype=dtype,
-                    quant_config=None,
-                    tp_size=1,
-                    dp_size=1,
-                    pcp_size=1,
-                    prefix=prefix,
-                )
-    _CACHE.update(
-        layer=layer,
-        experts=getattr(layer, "routed_experts", layer),
-        ctx=ctx,
-    )
+            layer = FusedMoEFactory(
+                num_experts,
+                topk,
+                hidden_size,
+                intermediate_size,
+                params_dtype=dtype,
+                quant_config=None,
+                tp_size=1,
+                dp_size=1,
+                pcp_size=1,
+                prefix=prefix,
+            )
+    _CACHE.update(layer=layer, experts=layer.routed_experts, ctx=ctx)
 
 
 def hygon_fused_moe_op(hidden_states, w1, w2, topk_weights, topk_ids):
@@ -676,22 +632,18 @@ def hygon_fused_moe_op(hidden_states, w1, w2, topk_weights, topk_ids):
 
     ctx = _CACHE["ctx"]
     qm = experts.quant_method
-    params = inspect.signature(qm.apply).parameters
-    kwargs = {
-        "layer": experts,
-        "x": hidden_states,
-        "topk_weights": topk_weights,
-        "topk_ids": topk_ids,
-    }
-    if "shared_experts" in params:
-        kwargs["shared_experts"] = None
-    if "shared_experts_input" in params:
-        kwargs["shared_experts_input"] = None
     with torch.device(hidden_states.device):
         with torch.no_grad(), set_current_vllm_config(ctx), set_forward_context(
             None, ctx
         ):
-            return qm.apply(**kwargs)
+            return qm.apply(
+                layer=experts,
+                x=hidden_states,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                shared_experts=None,
+                shared_experts_input=None,
+            )
 
 
 _ASCEND_CACHE = {"key": None, "layer": None, "method": None, "comm": None, "ctx": None}
