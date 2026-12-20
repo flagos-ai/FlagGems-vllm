@@ -2431,3 +2431,16 @@ def test_metax_tle_down_bias(monkeypatch):
         x, w1, w2, weights, ids, w2_bias=torch.ones((e, h), **opts)
     )
     torch.testing.assert_close(result, torch.ones_like(x), rtol=0, atol=0)
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "ascend", reason="Ascend row quantizer grid")
+def test_moe_int8_quantize_grid_tail():
+    from flaggems_vllm.runtime.backend._ascend.ops.fused_moe import _quantize_int8
+
+    x = torch.zeros((65537, 3072), device=device, dtype=torch.bfloat16)
+    x[::32768, 0] = 127
+    q, scale = _quantize_int8(x)
+    torch.testing.assert_close(scale[::32768], torch.ones_like(scale[::32768]))
+    assert (q[::32768, 0] == 127).all()
+    assert (q[1::32768, 0] == 0).all()

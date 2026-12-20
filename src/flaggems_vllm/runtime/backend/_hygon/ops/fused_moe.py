@@ -1094,41 +1094,13 @@ def _int8_quantize(
     per_act_token: bool,
     block_shape: Optional[list[int]] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """INT8 quantization: per-tensor, per-token, or block-wise."""
-    iinfo = torch.iinfo(torch.int8)
-    int8_max = iinfo.max
-    int8_min = iinfo.min
-    eps = 1e-10
-
-    if block_shape is not None:
-        assert not per_act_token
-        assert len(block_shape) == 2
-        block_k = block_shape[1]
-        assert A.size(-1) % block_k == 0
-        orig_shape = A.shape
-        A_flat = A.reshape(-1, A.size(-1))
-        M, K = A_flat.shape
-        A_groups = A_flat.reshape(M * (K // block_k), block_k)
-        amax = (
-            A_groups.abs().amax(dim=-1, keepdim=True).clamp(min=eps).to(torch.float32)
+    if block_shape is not None or not per_act_token or A_scale is not None:
+        raise NotImplementedError(
+            "Only dynamic per-token W8A8 activations are supported"
         )
-        scale = amax / int8_max
-        A_q = (
-            (A_groups.float() / scale).round().clamp(int8_min, int8_max).to(torch.int8)
-        )
-        A_q = A_q.reshape(orig_shape)
-        scale = scale.reshape(M, K // block_k)
-        return A_q, scale
-
-    elif per_act_token:
-        A_q, scale = _int8_quantize_per_token_triton(A.reshape(-1, A.size(-1)))
-        return A_q.reshape(A.shape), scale.reshape(A.shape[:-1] + (1,))
-
-    else:
-        assert A_scale is not None, "int8 per-tensor requires A_scale"
-        scale = A_scale.float().view(1, 1) if A_scale.numel() == 1 else A_scale.float()
-        A_q = (A.float() / scale).round().clamp(int8_min, int8_max).to(torch.int8)
-        return A_q, A_scale
+    if A.ndim != 2 or not A.is_contiguous():
+        raise NotImplementedError("Expected a dense [tokens, hidden] activation")
+    return _int8_quantize_per_token_triton(A)
 
 
 # Widest row the single-pass quantizer keeps resident in registers; wider
