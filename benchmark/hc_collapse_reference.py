@@ -26,6 +26,10 @@ def vendor_native(vendor):
                 return mhc_pre_apply_mix_ref(x, pre_mix.unsqueeze(-1))
 
             return run
+        if vendor == "thead":
+            from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton
+
+            return hc_collapse_triton
         if vendor == "nvidia":
             return nvidia_native()
     except (ImportError, OSError, AttributeError):

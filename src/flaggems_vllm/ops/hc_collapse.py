@@ -92,10 +92,16 @@ def hc_collapse(x, pre_mix):
         )
 
         return metax_hc_collapse(x, pre_mix)
+    if runtime.device.vendor_name == "thead":
+        from flaggems_vllm.runtime.backend._thead.ops.hc_collapse import (
+            hc_collapse as thead_hc_collapse,
+        )
+
+        return thead_hc_collapse(x, pre_mix)
     validate_inputs(x, pre_mix)
     if x.device.type != "cuda" or runtime.device.vendor_name != "nvidia":
         raise NotImplementedError(
-            "hc_collapse requires NVIDIA, Ascend or MetaX tensors"
+            "hc_collapse requires NVIDIA, Ascend, MetaX or T-Head tensors"
         )
     t, hc, h = x.shape
     if not t or not h:

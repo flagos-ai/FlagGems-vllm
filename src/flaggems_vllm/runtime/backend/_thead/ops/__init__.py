@@ -149,6 +149,7 @@ __all__ = [
     "gemma_rms_norm",
     "get_num_sampled_and_rejected",
     "grouped_gemma_rmsnorm",
+    "hc_collapse",
     "hc_combine",
     "hc_combine_norm",
     "hc_gate_mix",
@@ -208,6 +209,7 @@ from flaggems_vllm.runtime.backend._thead.ops.fused_inv_rope_fp8_quant import ( 
 from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe import (  # noqa: E402
     fused_marlin_moe,
 )
+from flaggems_vllm.runtime.backend._thead.ops.hc_collapse import hc_collapse
 from flaggems_vllm.runtime.backend._thead.ops.hc_combine import hc_combine
 from flaggems_vllm.runtime.backend._thead.ops.hc_combine_norm import hc_combine_norm
 from flaggems_vllm.runtime.backend._thead.ops.hc_gate_mix import hc_gate_mix
