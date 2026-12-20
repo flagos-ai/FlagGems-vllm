@@ -27,7 +27,7 @@ def make_inputs(b, t, h, hv, k, dtype, chunk_size, lengths=None, seed=42):
         for begin in range(start, end, chunk_size):
             sl = slice(begin, min(end, begin + chunk_size))
             g[ib, sl] = g[ib, sl].cumsum(0)
-    args = tuple(x.to(gems.device) for x in (q, key, g, beta))
+    args = tuple(x.to(gems.device).contiguous() for x in (q, key, g, beta))
     kwargs = dict(scale=1 / math.sqrt(k), chunk_size=chunk_size)
     if lengths is not None:
         offsets = [0]
@@ -151,3 +151,34 @@ def test_intra_invalid_shape():
         gems.chunk_kda_fwd_intra(args[0], args[1], args[2][:, :, :1], args[3], **kwargs)
     with pytest.raises(NotImplementedError, match="contiguous"):
         gems.chunk_kda_fwd_intra(*(x[..., ::2] for x in args[:3]), args[3], **kwargs)
+
+
+@pytest.mark.chunk_kda_fwd_intra
+@pytest.mark.skipif(gems.vendor_name != "metax", reason="MetaX specialized path")
+@pytest.mark.parametrize(
+    "chunk_size,k,lengths", [(64, 128, [31, 65, 53]), (32, 60, [31, 65, 64])]
+)
+@torch.inference_mode()
+def test_metax_grouped_packed_fast_path(monkeypatch, chunk_size, k, lengths):
+    import importlib
+
+    backend = importlib.import_module(
+        "flaggems_vllm.runtime.backend._metax.FLA.chunk_kda_fwd_intra"
+    )
+    assert gems.chunk_kda_fwd_intra is backend.chunk_kda_fwd_intra
+
+    def unexpected_fallback(*args, **kwargs):
+        pytest.fail("supported MetaX workload reached the portable path")
+
+    monkeypatch.setattr(backend, "_chunk_kda_fwd_intra_reference", unexpected_fallback)
+    args, kwargs = make_inputs(
+        1, sum(lengths), 2, 4, k, torch.bfloat16, chunk_size, lengths
+    )
+    # Exercise automatic packed metadata construction and high-row-norm solve.
+    kwargs.pop("chunk_indices")
+    args[3].fill_(1.0)
+    actual = gems.chunk_kda_fwd_intra(*args, **kwargs)
+    for out in actual:
+        assert out.dtype == torch.bfloat16
+        assert torch.isfinite(out).all()
+    reference_tiles(args, kwargs, actual)

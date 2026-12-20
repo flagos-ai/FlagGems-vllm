@@ -134,6 +134,7 @@ elif _runtime.device.vendor_name == "hygon":
 
 elif _runtime.device.vendor_name == "metax":
     from flaggems_vllm.runtime.backend._metax.FLA import (  # noqa: F811
+        chunk_kda_fwd_intra,
         chunk_kda_with_fused_gate,
         fused_recurrent_kda_fwd,
         fused_recurrent_kda_packed_decode,

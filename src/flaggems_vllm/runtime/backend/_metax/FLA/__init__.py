@@ -8,6 +8,9 @@ from flaggems_vllm.runtime.backend._metax.FLA.chunk_kda import (
     fused_kda_gate,
     fused_kda_gate_beta,
 )
+from flaggems_vllm.runtime.backend._metax.FLA.chunk_kda_fwd_intra import (
+    chunk_kda_fwd_intra,
+)
 from flaggems_vllm.runtime.backend._metax.FLA.chunk_kda_with_fused_gate import (
     chunk_kda_with_fused_gate,
 )
@@ -25,6 +28,7 @@ from flaggems_vllm.runtime.backend._metax.FLA.recompute_w_u_fwd import recompute
 __all__ = [
     "chunk_kda",
     "chunk_kda_fwd",
+    "chunk_kda_fwd_intra",
     "chunk_kda_fwd_with_cumulative_g",
     "chunk_kda_with_fused_gate",
     "fused_kda_gate",

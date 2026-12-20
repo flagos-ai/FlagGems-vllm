@@ -35,6 +35,43 @@ def baseline(q, k, gk, beta, scale, chunk_size=64, cu_seqlens=None, chunk_indice
     )
 
 
+def resolve_metax_native():
+    from vllm.third_party.flash_linear_attention.ops.kda import (
+        chunk_kda_scaled_dot_kkt_fwd,
+    )
+    from vllm.third_party.flash_linear_attention.ops.solve_tril import solve_tril
+
+    def native(
+        q, k, gk, beta, scale, chunk_size=64, cu_seqlens=None, chunk_indices=None
+    ):
+        # The native KKT API takes expanded Q/K heads and returns FP32 scores.
+        hv = gk.shape[2]
+        if hv != q.shape[2]:
+            groups = hv // q.shape[2]
+            q = q.repeat_interleave(groups, dim=2)
+            k = k.repeat_interleave(groups, dim=2)
+        a, aq = chunk_kda_scaled_dot_kkt_fwd(
+            q=q,
+            k=k,
+            gk=gk,
+            beta=beta,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            chunk_size=chunk_size,
+            output_dtype=torch.float32,
+        )
+        inv = solve_tril(
+            A=a,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            output_dtype=q.dtype,
+        )
+        return aq.to(q.dtype), inv
+
+    return native
+
+
 def inputs_for_shape(shape, dtype):
     b, t, h, hv, k, bt, *lengths = shape
     return make_inputs(b, t, h, hv, k, dtype, bt, lengths or None)
@@ -70,6 +107,13 @@ def test_chunk_kda_fwd_intra_perf():
 
         print(f"KDA baseline: FLA Ascend-Triton pre-WY source replay {FLA_COMMIT}")
         ref = resolve_fla_intra(root)
+    elif gems.vendor_name == "metax":
+        try:
+            ref = resolve_metax_native()
+        except ImportError as exc:
+            print(f"Native MetaX KDA unavailable ({exc}); using portable KKT + solve")
+        else:
+            print("KDA baseline: installed vLLM MetaX KKT + solve_tril (public ABI)")
     else:
         print("KDA baseline: portable FlagGems-vllm KKT + solve_tril composition")
     bench = KDAIntraBenchmark(op_name="chunk_kda_fwd_intra", torch_op=ref)
