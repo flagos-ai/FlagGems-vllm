@@ -110,6 +110,8 @@ class BenchmarkMetrics:
     shape_detail: Optional[Tuple[int, ...]] = None
     # Latency base in ms
     latency_base: Optional[float] = None
+    reference_latency: Optional[float] = None
+    baseline_source: Optional[str] = None
     # Latency in ms
     latency: Optional[float] = None
     gbps_base: Optional[float] = None

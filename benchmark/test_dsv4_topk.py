@@ -1,16 +1,57 @@
 # SPDX-License-Identifier: Apache-2.0
 from pathlib import Path
 
-import flaggems_vllm as gems
 import pytest
 import torch
+
+import flaggems_vllm as gems
 from baseline import dsv4_topk as workload
-from benchmark.base import GenericBenchmark
+from benchmark.base import (
+    GenericBenchmark,
+    _vendor_native_unavailable,
+    _vendor_signature_mismatch,
+)
 
 
 class Dsv4TopKBenchmark(GenericBenchmark):
     DEFAULT_SHAPES = workload.SHAPES
     DEFAULT_SHAPE_DESC = "tokens, experts"
+
+    def __init__(self, *, native_baseline, native_name, **kwargs):
+        super().__init__(torch_op=_torch_reference, **kwargs)
+        self.native_baseline = native_baseline
+        self.native_name = native_name
+        self.baseline_source = "torch-reference"
+
+    def get_input_iter(self, dtype):
+        for args in super().get_input_iter(dtype):
+            self.torch_op = _torch_reference
+            self.baseline_source = "torch-reference"
+            if self.native_baseline is not None:
+                try:
+                    self.native_baseline(*args)
+                    gems.runtime.torch_device_fn.synchronize()
+                except (
+                    AttributeError,
+                    NotImplementedError,
+                    RuntimeError,
+                    TypeError,
+                ) as exc:
+                    if not (
+                        _vendor_native_unavailable(exc)
+                        or _vendor_signature_mismatch(exc)
+                    ):
+                        raise
+                    print(
+                        f"dsv4_topk native unavailable for {tuple(args[0].shape)}: {exc}"
+                    )
+                else:
+                    self.torch_op = self.native_baseline
+                    self.baseline_source = self.native_name
+            print(
+                f"dsv4_topk shape={tuple(args[0].shape)} source={self.baseline_source}"
+            )
+            yield args
 
     def set_more_shapes(self):
         return []
@@ -42,7 +83,7 @@ def _baseline():
 
             enable_custom_op()
             op = torch.ops._C_ascend.moe_gating_top_k_hash
-        except (ImportError, AttributeError, RuntimeError):
+        except (ImportError, OSError, AttributeError, RuntimeError):
             pass
         else:
 
@@ -64,11 +105,15 @@ def _baseline():
                 return w, ids
 
             return ascend, "vllm-ascend"
-    elif gems.vendor_name in ("nvidia", "metax", "thead"):
-        op = workload.native()
+    else:
+        # Includes Hygon's ROCm build of _moe_C, when actually registered.
+        try:
+            op = workload.native()
+        except (ImportError, OSError, RuntimeError):
+            op = None
         if op is not None:
             return op, "vllm-native"
-    return _torch_reference, "torch-reference (not vendor-native)"
+    return None, "torch-reference"
 
 
 @pytest.mark.dsv4_topk
@@ -78,7 +123,8 @@ def test_dsv4_topk_perf():
     Dsv4TopKBenchmark(
         input_fn=_inputs,
         op_name="dsv4_topk",
-        torch_op=baseline,
+        native_baseline=baseline,
+        native_name=name,
         gems_op=gems.dsv4_topk,
         dtypes=(torch.float32,),
     ).run()

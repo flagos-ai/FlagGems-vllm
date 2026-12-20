@@ -7,8 +7,9 @@ while existing hashed and grouped routing entry points keep their own APIs.
 
 FP32 contiguous inputs with 256 or 384 experts can use the MetaX and T-Head
 specializations. Other inputs and platforms use the Torch implementation.
-The benchmark reports when it uses a Torch reference because a vendor
-baseline is unavailable.
+The benchmark probes available native vLLM operators per shape, including
+the ROCm build on Hygon. When a vendor operator cannot run a shape, the
+benchmark records the latency as a Torch reference with no vendor speedup.
 
 ## Ascend 910C
 
@@ -36,6 +37,6 @@ operator experiments failed the custom-op IR validation.
 ## Validation
 
 ```bash
-pytest tests/test_dsv4_topk.py
-pytest benchmark/test_dsv4_topk.py
+pytest tests -m dsv4_topk
+pytest benchmark -m dsv4_topk
 ```
