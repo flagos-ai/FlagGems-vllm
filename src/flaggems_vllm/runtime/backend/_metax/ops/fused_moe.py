@@ -5099,6 +5099,7 @@ def _fused_experts_impl(
     # Check if we can safely fuse the activation with the first GEMM pass
     can_use_fused_silu = (
         activation_enum in (MoEActivation.SILU, MoEActivation.SWIGLUOAI)
+        and not apply_router_weight_on_input  # scale both projections before SiLU
         and w1_bias is None
         and expert_map is None  # Fused kernel doesn't handle EP -1 experts
     )
@@ -5238,11 +5239,7 @@ def _fused_experts_impl(
             out_cache = intermediate_cache2.view(
                 tokens_in_chunk, top_k_num, activation_out_dim
             )
-            # Fused kernel weight handling depends on apply_router_weight_on_input
-            if apply_router_weight_on_input:
-                weights_arg = curr_topk_weights
-            else:
-                weights_arg = None
+            weights_arg = None
         else:
             # Standard path outputs to cache 1
             out_cache = intermediate_cache1

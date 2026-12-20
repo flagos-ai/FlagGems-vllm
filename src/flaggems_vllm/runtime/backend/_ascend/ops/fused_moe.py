@@ -3276,8 +3276,9 @@ def _moe_unsort_weighted_sum_kernel(
             ).to(tl.float32)
         else:
             value = tl.load(C + position * K + offsets_n).to(tl.float32)
-        weight = tl.load(topk_weights + token * top_k + index).to(tl.float32)
-        accumulator += value * weight
+        if topk_weights is not None:
+            value *= tl.load(topk_weights + token * top_k + index).to(tl.float32)
+        accumulator += value
     if MASK_N:
         tl.store(
             output + token.to(tl.int64) * K + offsets_n,
@@ -3294,7 +3295,8 @@ def _moe_unsort_weighted_sum_kernel(
 def _unsort_weighted_sum(cache, inverse, topk_weights, output, top_k):
     tokens, hidden_size = output.shape
     if (
-        top_k == 8
+        topk_weights is not None
+        and top_k == 8
         and tokens >= 16
         and hidden_size >= 2048
         and topk_weights.dtype == torch.bfloat16
@@ -3955,6 +3957,22 @@ def _decode_down_int8(
     )
 
 
+@triton.jit
+def _route_input_scales_kernel(
+    scales, inverse, weights, out, routes, BLOCK: tl.constexpr
+):
+    # Scatter per-route weights into the same expert order as GEMM1.
+    route = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = route < routes
+    if inverse is None:
+        row = route
+    else:
+        row = tl.load(inverse + route, mask=valid, other=0)
+    scale = tl.load(scales + row, mask=valid, other=0.0)
+    weight = tl.load(weights + route, mask=valid, other=0.0).to(tl.float32)
+    tl.store(out + row, scale * weight, mask=valid)
+
+
 def fused_experts_int8(
     hidden_states,
     w1,
@@ -3964,6 +3982,7 @@ def fused_experts_int8(
     inplace,
     w1_scale,
     w2_scale,
+    apply_router_weight_on_input=False,
 ):
     num_tokens = hidden_states.shape[0]
     num_experts, n, hidden_size = w1.shape
@@ -3979,7 +3998,12 @@ def fused_experts_int8(
         current_hidden = hidden_states[begin:end]
         current_topk_ids = topk_ids[begin:end]
         current_topk_weights = topk_weights[begin:end]
-        if current_topk_ids.numel() <= 2 and hidden_size <= 512 and n <= 1024:
+        if (
+            not apply_router_weight_on_input
+            and current_topk_ids.numel() <= 2
+            and hidden_size <= 512
+            and n <= 1024
+        ):
             _tiny_decode_moe_int8(
                 current_hidden,
                 w1,
@@ -4049,6 +4073,21 @@ def fused_experts_int8(
                 sorted_token_ids,
                 inverse_permutation,
             )
+        if apply_router_weight_on_input:
+            # Multiplying the activation scale weights both gate and up in
+            # FP32, without another rounding of the quantized activation.
+            routed_scale = torch.empty_like(hidden_scale)
+            routes = current_topk_ids.numel()
+            _route_input_scales_kernel[(triton.cdiv(routes, 256),)](
+                hidden_scale,
+                inverse_permutation,
+                current_topk_weights,
+                routed_scale,
+                routes,
+                BLOCK=256,
+            )
+            hidden_scale = routed_scale
+            current_topk_weights = None
         if n <= 512:
             quantized_cache2, cache2_scale = _grouped_matmul_silu_quant_int8(
                 quantized_hidden,
@@ -4070,7 +4109,12 @@ def fused_experts_int8(
             )
             quantized_cache2, cache2_scale = _quantize_int8(cache2, tile_amax, tile_nan)
         output_chunk = output[begin:end]
-        if current_topk_ids.numel() <= 128 and hidden_size <= 512 and n <= 1024:
+        if (
+            not apply_router_weight_on_input
+            and current_topk_ids.numel() <= 128
+            and hidden_size <= 512
+            and n <= 1024
+        ):
             _decode_down_int8(
                 quantized_cache2,
                 w2,
@@ -4243,6 +4287,7 @@ def _fused_experts_impl(
             inplace,
             w1_scale,
             w2_scale,
+            apply_router_weight_on_input=apply_router_weight_on_input,
         )
 
     num_tokens = hidden_states.size(0)

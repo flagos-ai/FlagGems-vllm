@@ -308,6 +308,7 @@ def torch_fused_moe_reference(
     w2: torch.Tensor,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
+    weight_on_input=False,
 ) -> torch.Tensor:
     """Pure PyTorch reference implementation of fused MoE (no vLLM dependency).
 
@@ -335,6 +336,8 @@ def torch_fused_moe_reference(
     x = hidden_states.to(torch.float32).repeat_interleave(topk, dim=0)
     flat_ids = topk_ids.reshape(-1).to(torch.int64)
     flat_weights = topk_weights.reshape(-1).to(torch.float32)
+    if weight_on_input:
+        x *= flat_weights[:, None]
 
     z = torch.empty(M * topk, 2 * D, device=hidden_states.device, dtype=torch.float32)
     for e in range(num_experts):
@@ -351,7 +354,9 @@ def torch_fused_moe_reference(
         if sel.any():
             r[sel] = act[sel] @ w2[e].to(torch.float32).T
 
-    output = (r * flat_weights[:, None]).view(M, topk, K).sum(dim=1)
+    if not weight_on_input:
+        r *= flat_weights[:, None]
+    output = r.view(M, topk, K).sum(dim=1)
     return output.to(hidden_states.dtype)
 
 
@@ -824,6 +829,7 @@ def torch_fused_moe_int8_reference(
     topk_ids,
     w1_scale,
     w2_scale,
+    weight_on_input=False,
 ):
     """Low-memory pure-PyTorch reference for per-channel W8A8 INT8 MoE.
 
@@ -860,6 +866,8 @@ def torch_fused_moe_int8_reference(
             .to(torch.float32)
         )
         z = h_q[rows] @ w1.T
+        if weight_on_input:
+            z *= flat_weights[selected][:, None]
         gate, up = z[:, :intermediate_size], z[:, intermediate_size:]
         act = (gate * torch.sigmoid(gate)) * up
         act_amax = act.abs().amax(dim=-1, keepdim=True).clamp(min=eps)
@@ -871,7 +879,9 @@ def torch_fused_moe_int8_reference(
             .to(torch.float32)
         )
         expert_out = act_q @ w2.T
-        out.index_add_(0, rows, expert_out * flat_weights[selected][:, None])
+        if not weight_on_input:
+            expert_out *= flat_weights[selected][:, None]
+        out.index_add_(0, rows, expert_out)
     return out.to(dtype)
 
 
@@ -2166,6 +2176,7 @@ def test_fused_moe_int4_w4a16(config):
 @pytest.mark.parametrize(
     "config",
     [
+        (1, 8, 128, 256, 1),
         (4, 8, 128, 256, 2),
         (16, 8, 256, 512, 2),
     ],
@@ -2192,6 +2203,9 @@ def test_fused_moe_apply_router_weight_on_input(config, dtype):
 
     gating = torch.randn(num_tokens, num_experts, device=device, dtype=torch.float32)
     topk_weights, topk_ids = make_topk_routing(gating, topk, dtype)
+    topk_weights[:, 0] = 0.25
+    if topk == 2:
+        topk_weights[:, 1] = 0.75
 
     # Default (weight on GEMM2 output)
     result_default = fused_experts_impl(
@@ -2222,12 +2236,39 @@ def test_fused_moe_apply_router_weight_on_input(config, dtype):
     # The default (weight on output) should match our standard reference.
     assert_moe_close(result_default, ref)
 
-    # The apply_on_input result will differ but should be finite and nonzero
-    assert torch.isfinite(
-        result_on_input
-    ).all(), "result_on_input has non-finite values"
+    ref_on_input = torch_fused_moe_reference(
+        hidden_states, w1, w2, topk_weights, topk_ids, weight_on_input=True
+    )
+    assert_moe_close(result_on_input, ref_on_input)
 
-    assert result_on_input.abs().sum() > 0, "result_on_input is all zeros"
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(
+    not (RUN_INT8_MODES and _SUPPORTS_INT8), reason="INT8 platforms only"
+)
+@pytest.mark.parametrize("tokens,topk", [(1, 1), (1, 2), (4, 2), (64, 2)])
+def test_moe_int8_weight_on_input(tokens, topk):
+    config = (tokens, 8, 128, 256, topk)
+    x, w1, w2, weights, ids, s1, s2 = _make_int8_benchmark_inputs(config)
+    weights[:, 0] = 0.25
+    if topk == 2:
+        weights[:, 1] = 0.75
+    actual = fused_experts_impl(
+        x,
+        w1,
+        w2,
+        weights,
+        ids,
+        apply_router_weight_on_input=True,
+        use_int8_w8a8=True,
+        per_channel_quant=True,
+        w1_scale=s1,
+        w2_scale=s2,
+    )
+    ref = torch_fused_moe_int8_reference(
+        x, w1, w2, weights, ids, s1, s2, weight_on_input=True
+    )
+    assert_moe_close(actual, ref, "int8")
 
 
 @pytest.mark.fused_experts_impl
