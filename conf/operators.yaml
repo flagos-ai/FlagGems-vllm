@@ -796,6 +796,17 @@ ops:
   - Quantization
   stages:
   - alpha: '5.4'
+- id: dsv4_topk
+  description: Selects and normalizes six dynamic experts for DeepSeek-V4 routing.
+  for:
+  - vllm.model_executor.layers.fused_moe.router.dsv4_topk.dsv4_topk
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '0.4.0'
 - id: dswiglu
   description: 'Swish-Gated Linear Unit, a variant of GLU with the Swish activation
     function.

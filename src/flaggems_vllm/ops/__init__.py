@@ -201,6 +201,7 @@ from flaggems_vllm.ops.mhc import (
 )
 from flaggems_vllm.ops.min_p import apply_min_p
 from flaggems_vllm.ops.ple_gate import ple_gate
+from flaggems_vllm.ops.dsv4_topk import dsv4_topk
 from flaggems_vllm.ops.qwen4 import (
     NULL_BLOCK_ID,
     grouped_gemma_rmsnorm,
@@ -577,6 +578,7 @@ __all__ = [
     "persistent_topk",
     "ple_conv",
     "ple_gate",
+    "dsv4_topk",
     "ple_gate_norm",
     "ple_gate_norm_",
     "ple_prefill_short_conv_",
