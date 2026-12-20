@@ -35,6 +35,14 @@ from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 _LAUNCH_GEOMETRY = None
 TLE_TOP_K_PRIMITIVES = ("cumsum", "gpu.alloc", "gpu.local_ptr")
 
+HAS_LLC_OPT = False
+try:
+    from triton.backends.mthreads.compiler import MUSAOptions
+
+    HAS_LLC_OPT = "enable_llc_opt" in MUSAOptions.__dataclass_fields__
+except (ImportError, AttributeError):
+    pass
+
 
 def _launch_geometry():
     """(warp_size, max_threads_per_block) for this device, cached."""
@@ -1336,6 +1344,11 @@ def top_k_per_row_decode(
         FINAL_SELECT_RADIX if final_select_mode is None else final_select_mode
     )
     use_radix_final = vocab_size >= SORTING_ALGORITHM_THRESHOLD
+    llc_options = (
+        {"enable_llc_opt": True}
+        if runtime.device.vendor_name == "mthreads" and HAS_LLC_OPT
+        else {}
+    )
     if HAS_TLE:
         topkp = triton.next_power_of_2(top_k)
         if vocab_size < SPLIT_WORK_THRESHOLD:
@@ -1359,6 +1372,7 @@ def top_k_per_row_decode(
                 FINAL_SELECT_MODE=final_select_mode,
                 num_warps=_num_warps(block_size),
                 **_stage_launch_kwargs(num_stages),
+                **llc_options,
             )
         else:
             device = logits.device
@@ -1397,6 +1411,7 @@ def top_k_per_row_decode(
                 FINAL_SELECT_MODE=final_select_mode,
                 num_warps=_num_warps(block_size),
                 **_stage_launch_kwargs(num_stages),
+                **llc_options,
             )
             tle_top_k_per_row_decode[(num_rows,)](
                 out_logits_aux,
@@ -1418,6 +1433,7 @@ def top_k_per_row_decode(
                 FINAL_SELECT_MODE=final_select_mode,
                 num_warps=_num_warps(merge_block_size),
                 **_stage_launch_kwargs(num_stages_merge),
+                **llc_options,
             )
     else:
         # based on tle version
@@ -1457,4 +1473,5 @@ def top_k_per_row_decode(
             FINAL_SELECT_MODE=final_select_mode,
             num_warps=_num_warps(block_size),
             **_stage_launch_kwargs(num_stages),
+            **llc_options,
         )
