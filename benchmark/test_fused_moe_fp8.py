@@ -253,6 +253,7 @@ def _run_layer(
         intermediate_size,
         topk,
         dtype,
+        hidden_states.device,
         bool(blockwise),
     )
     if struct_key != _CACHE["struct"]:
@@ -264,10 +265,13 @@ def _run_layer(
     experts = _CACHE["experts"]
     ctx = _CACHE["ctx"]
     weight_key = (
-        w1.data_ptr(),
-        w2.data_ptr(),
-        w1_scale.data_ptr(),
-        w2_scale.data_ptr(),
+        # Normal tensors have a mutation counter; inference tensors do
+        # not, so the surrounding per-case release remains mandatory.
+        hidden_states.device,
+        *(
+            (id(t), t.data_ptr(), None if t.is_inference() else t._version)
+            for t in (w1, w2, w1_scale, w2_scale)
+        ),
         dtype,
     )
     if weight_key != _CACHE["weights"]:
@@ -416,7 +420,7 @@ class FusedMoEFP8Benchmark(base.Benchmark):
         topk_weights, topk_ids = torch.topk(torch.softmax(gating, dim=-1), topk, dim=-1)
         topk_ids = topk_ids.to(torch.int32)
         topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
-        topk_weights = topk_weights.to(dtype)
+        assert topk_weights.dtype == torch.float32
         assert topk_ids.dtype == torch.int32
 
         yield (
@@ -436,7 +440,7 @@ def _vllm_fused_moe_fp8_wrapper(
     """Wrapper to call vllm fused_experts_impl with FP8."""
     kwargs = {"inplace": False} if VLLM_FUSED_MOE_SUPPORTS_INPLACE else {}
     return vllm_fused_experts_impl(
-        hidden_states.clone(),
+        hidden_states if VLLM_FUSED_MOE_SUPPORTS_INPLACE else hidden_states.clone(),
         w1,
         w2,
         topk_weights,

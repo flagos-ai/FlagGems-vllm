@@ -1087,10 +1087,10 @@ def test_fused_moe_fp8_blockwise(config, block_shape):
     num_tokens, num_experts, hidden_size, intermediate_size, topk = config
     if hidden_size % block_shape[1] != 0:
         # Invalid shape for block-wise quantization
-        return
+        pytest.skip("FP8 blockwise test requires aligned projection sizes")
     if intermediate_size % block_shape[0] != 0:
         # Invalid shape for block-wise quantization
-        return
+        pytest.skip("FP8 blockwise test requires aligned projection sizes")
 
     (
         hidden_states,
@@ -1142,9 +1142,9 @@ def test_fused_moe_fp8_blockwise_vs_vllm(config, block_shape):
     """Cross-check FP8 blockwise against the vLLM FP8 reference."""
     num_tokens, num_experts, hidden_size, intermediate_size, topk = config
     if hidden_size % block_shape[1] != 0:
-        return
+        pytest.skip("FP8 blockwise test requires aligned projection sizes")
     if intermediate_size % block_shape[0] != 0:
-        return
+        pytest.skip("FP8 blockwise test requires aligned projection sizes")
 
     (
         hidden_states,
@@ -1303,6 +1303,16 @@ def test_fused_moe_int8(config):
     assert_moe_close(result, ref, "int8")
 
 
+@pytest.fixture
+def int8_production_baseline():
+    from benchmark.test_fused_moe_int8 import _release_baseline_layer, production_moe_op
+
+    try:
+        yield production_moe_op(vendor_name)
+    finally:
+        _release_baseline_layer()
+
+
 @pytest.mark.fused_experts_impl
 @pytest.mark.parametrize("config", FUSED_MOE_INT8_CONFIGS)
 @pytest.mark.skipif(
@@ -1311,11 +1321,9 @@ def test_fused_moe_int8(config):
     or vendor_name not in _INT8_PRODUCTION_BASELINE_VENDORS,
     reason="needs an INT8 platform and a production vLLM INT8 baseline",
 )
-def test_fused_moe_int8_vs_vllm(config):
+def test_fused_moe_int8_vs_vllm(config, int8_production_baseline):
     """Cross-check INT8 W8A8 against the production vLLM FusedMoE baseline."""
-    from benchmark.test_fused_moe_int8 import production_moe_op
-
-    baseline = production_moe_op(vendor_name)
+    baseline = int8_production_baseline
     if baseline is None:
         pytest.skip("no production INT8 W8A8 FusedMoE baseline on this vendor")
 

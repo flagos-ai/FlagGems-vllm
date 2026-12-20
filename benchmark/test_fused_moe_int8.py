@@ -143,6 +143,19 @@ def _init_workspace():
         _CACHE["workspace_ready"] = True
 
 
+def _strict_baseline():
+    return os.environ.get("FGV_MOE_STRICT_BASELINE", "0") == "1"
+
+
+def _log_baseline(vendor, layer, method):
+    if _strict_baseline():
+        print(
+            f"[int8 baseline] vendor={vendor} "
+            f"layer={type(layer).__module__}.{type(layer).__name__} "
+            f"method={type(method).__module__}.{type(method).__name__}"
+        )
+
+
 def _register_vendor_plugins():
     """Load the vendor out-of-tree registry before building the layer.
 
@@ -159,6 +172,8 @@ def _register_vendor_plugins():
 
             sail_registry.register()
         except Exception as exc:  # vendor package is optional
+            if _strict_baseline():
+                raise RuntimeError("Failed to register vllm-sail") from exc
             print(f"[int8 baseline] vllm-sail registry unavailable: {exc}")
     _CACHE["vendor_plugins_ready"] = True
 
@@ -242,8 +257,6 @@ def _release_hygon_layer():
                 pass
     _CACHE["layer"] = None
     _CACHE["experts"] = None
-    gc.collect()
-    torch.cuda.empty_cache()
 
 
 def _build_int8_layer(
@@ -310,13 +323,9 @@ def _build_int8_layer(
 def _release_int8_layer(vendor):
     if vendor == "hygon":
         _release_hygon_layer()
-    else:
-        _CACHE["layer"] = None
-        _CACHE["experts"] = None
-        gc.collect()
-        torch.cuda.empty_cache()
-    _CACHE["ctx"] = None
-    _CACHE["key"] = None
+    _CACHE.update(layer=None, experts=None, ctx=None, key=None)
+    gc.collect()
+    torch.cuda.empty_cache()
 
 
 def _int8_layer_op(
@@ -349,10 +358,13 @@ def _int8_layer_op(
         intermediate_size,
         topk,
         hidden_states.dtype,
-        w1.data_ptr(),
-        w2.data_ptr(),
-        w1_scale.data_ptr(),
-        w2_scale.data_ptr(),
+        # Normal tensors have a mutation counter; inference tensors do
+        # not, so the surrounding per-case release remains mandatory.
+        hidden_states.device,
+        *(
+            (id(t), t.data_ptr(), None if t.is_inference() else t._version)
+            for t in (w1, w2, w1_scale, w2_scale)
+        ),
     )
     if key != _CACHE["key"]:
         _release_int8_layer(vendor)
@@ -376,6 +388,7 @@ def _int8_layer_op(
                 if hasattr(experts, "ensure_moe_quant_config_init"):
                     experts.ensure_moe_quant_config_init()
         _CACHE["key"] = key
+        _log_baseline(vendor, experts, experts.quant_method)
 
     experts = _CACHE["experts"]
     ctx = _CACHE["ctx"]
@@ -629,15 +642,19 @@ def ascend_int8_moe_op(
         w2.shape,
         topk_ids.shape[1],
         hidden_states.dtype,
-        w1.data_ptr(),
-        w2.data_ptr(),
-        w1_scale.data_ptr(),
-        w2_scale.data_ptr(),
+        # Normal tensors have a mutation counter; inference tensors do
+        # not, so the surrounding per-case release remains mandatory.
+        hidden_states.device,
+        *(
+            (id(t), t.data_ptr(), None if t.is_inference() else t._version)
+            for t in (w1, w2, w1_scale, w2_scale)
+        ),
     )
     if key != _ASCEND_CACHE["key"]:
         _release_ascend_int8_layer()
         _build_ascend_int8_layer(hidden_states, w1, w2, topk_ids, w1_scale, w2_scale)
         _ASCEND_CACHE["key"] = key
+        _log_baseline("ascend", _ASCEND_CACHE["layer"], _ASCEND_CACHE["method"])
 
     experts = _ASCEND_CACHE["layer"]
     method = _ASCEND_CACHE["method"]
@@ -677,6 +694,8 @@ PRODUCTION_MOE_VENDORS = {
 def production_moe_op(vendor_name):
     """Return the platform production INT8 MoE callable, or None."""
     if vendor_name == "hygon" and not _hygon_production_available():
+        if _strict_baseline():
+            raise RuntimeError("No production Hygon INT8 MoE adapter")
         return None
     return PRODUCTION_MOE_VENDORS.get(vendor_name)
 
@@ -701,6 +720,7 @@ class FusedMoEINT8Benchmark(base.Benchmark):
 
     def __init__(self, op_name, torch_op, dtypes):
         super().__init__(op_name=op_name, torch_op=torch_op, dtypes=dtypes)
+        self.strict_vendor_baseline = _strict_baseline()
 
     def init_user_config(self):
         super().init_user_config()

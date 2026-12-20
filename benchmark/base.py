@@ -831,6 +831,8 @@ class Benchmark:
                                 self.torch_op, *args, **kwargs
                             )
                         except Exception as exc:
+                            if getattr(self, "strict_vendor_baseline", False):
+                                raise
                             # The vendor wrapper can be importable and still be
                             # unusable on this backend: vLLM without ``_C``
                             # (NotImplementedError), a Triton kernel that asks
@@ -990,6 +992,9 @@ class Benchmark:
                     pytest.fail(str(e))  # raise exception again
                 finally:
                     metrics.append(metric)
+                    # Do not retain the preceding case while next() allocates
+                    # its successor (MoE weights alone can exceed 20 GiB).
+                    input = args = kwargs = None
                     gc.collect()
 
             result = BenchmarkResult(
