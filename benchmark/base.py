@@ -840,29 +840,10 @@ class Benchmark:
                             metric.latency = self.get_latency(
                                 self.torch_op, *args, **kwargs
                             )
-                    reference_only = (
-                        getattr(self, "baseline_source", None) == "torch-reference"
-                    )
-                    metric.baseline_source = getattr(self, "baseline_source", None)
-                    if (
-                        reference_only
-                        and metric.latency_base is not None
-                        and metric.latency
-                    ):
-                        print(
-                            f"[vs Reference] {self.op_name} shape={metric.shape_detail} "
-                            f"base={metric.latency_base:.6f}ms gems={metric.latency:.6f}ms "
-                            f"ratio={metric.latency_base / metric.latency:.3f} "
-                            "source=torch-reference"
-                        )
-                    if reference_only:
-                        metric.reference_latency = metric.latency_base
-                        metric.latency_base = None
                     if (
                         "speedup" in self.to_bench_metrics
                         and metric.latency_base is not None
                         and metric.latency
-                        and not reference_only
                     ):
                         metric.speedup = metric.latency_base / metric.latency
                     # Baseline priority (user rule, 2026-11-24): when the
@@ -881,7 +862,6 @@ class Benchmark:
                     ).strip().lower() in ("nvidia", "nv", "h100")
                     _vendor_baseline = (
                         not _force_nv_ruler
-                        and not reference_only
                         and metric.latency_base is not None
                         and metric.latency
                         and vendor_name != "nvidia"
@@ -899,7 +879,6 @@ class Benchmark:
                         )
                     if (
                         not _vendor_baseline
-                        and not reference_only
                         and Config.base_data is not None
                         and metric.latency
                     ):

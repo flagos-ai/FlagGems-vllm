@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 import torch
+
 from flaggems_vllm import runtime
 
 logger = logging.getLogger(__name__)

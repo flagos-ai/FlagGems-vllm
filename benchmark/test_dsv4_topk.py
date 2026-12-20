@@ -6,52 +6,21 @@ import torch
 
 import flaggems_vllm as gems
 from baseline import dsv4_topk as workload
-from benchmark.base import (
-    GenericBenchmark,
-    _vendor_native_unavailable,
-    _vendor_signature_mismatch,
-)
+from benchmark.base import GenericBenchmark
 
 
 class Dsv4TopKBenchmark(GenericBenchmark):
     DEFAULT_SHAPES = workload.SHAPES
     DEFAULT_SHAPE_DESC = "tokens, experts"
 
-    def __init__(self, *, native_baseline, native_name, **kwargs):
-        super().__init__(torch_op=_torch_reference, **kwargs)
-        self.native_baseline = native_baseline
-        self.native_name = native_name
-        self.baseline_source = "torch-reference"
-
-    def get_input_iter(self, dtype):
-        for args in super().get_input_iter(dtype):
-            self.torch_op = _torch_reference
-            self.baseline_source = "torch-reference"
-            if self.native_baseline is not None:
-                try:
-                    self.native_baseline(*args)
-                    gems.runtime.torch_device_fn.synchronize()
-                except (
-                    AttributeError,
-                    NotImplementedError,
-                    RuntimeError,
-                    TypeError,
-                ) as exc:
-                    if not (
-                        _vendor_native_unavailable(exc)
-                        or _vendor_signature_mismatch(exc)
-                    ):
-                        raise
-                    print(
-                        f"dsv4_topk native unavailable for {tuple(args[0].shape)}: {exc}"
-                    )
-                else:
-                    self.torch_op = self.native_baseline
-                    self.baseline_source = self.native_name
-            print(
-                f"dsv4_topk shape={tuple(args[0].shape)} source={self.baseline_source}"
-            )
-            yield args
+    def set_metrics(self, user_desired_metrics):
+        super().set_metrics(user_desired_metrics)
+        if self.torch_op is None:
+            self.to_bench_metrics = [
+                metric
+                for metric in self.to_bench_metrics
+                if metric not in ("latency_base", "speedup")
+            ]
 
     def set_more_shapes(self):
         return []
@@ -67,13 +36,6 @@ class Dsv4TopKBenchmark(GenericBenchmark):
 def _inputs(shape, dtype, device):
     args, _ = workload.build_inputs({"shape": shape}, dtype, device)
     yield args
-
-
-def _torch_reference(x, bias, scale):
-    raw = torch.nn.functional.softplus(x).sqrt()
-    ids = (raw + bias).argsort(dim=-1, descending=True, stable=True)[..., :6]
-    weights = raw.gather(1, ids)
-    return weights * (scale / weights.sum(1, keepdim=True)), ids.to(torch.int32)
 
 
 def _baseline():
@@ -113,7 +75,7 @@ def _baseline():
             op = None
         if op is not None:
             return op, "vllm-native"
-    return None, "torch-reference"
+    return None, "latency only (native vLLM unavailable)"
 
 
 @pytest.mark.dsv4_topk
@@ -123,8 +85,7 @@ def test_dsv4_topk_perf():
     Dsv4TopKBenchmark(
         input_fn=_inputs,
         op_name="dsv4_topk",
-        native_baseline=baseline,
-        native_name=name,
+        torch_op=baseline,
         gems_op=gems.dsv4_topk,
         dtypes=(torch.float32,),
     ).run()

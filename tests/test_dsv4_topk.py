@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-import flaggems_vllm as gems
 import pytest
 import torch
+
+import flaggems_vllm as gems
 
 
 @pytest.mark.dsv4_topk

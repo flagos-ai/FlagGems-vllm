@@ -2,6 +2,7 @@
 """Dynamic DeepSeek-V4 Top-6 benchmark contract."""
 
 import torch
+
 from baseline import topk_softplus_sqrt
 
 OP_NAME = "dsv4_topk"

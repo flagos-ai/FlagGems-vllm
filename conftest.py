@@ -54,7 +54,6 @@ def pytest_ignore_collect(collection_path, config):
             return True
     else:
         for operator in (
-            "dsv4_topk",
             "moe_unpermute",
             "mamba_mixer2",
             "quantize_and_insert_k_cache",
