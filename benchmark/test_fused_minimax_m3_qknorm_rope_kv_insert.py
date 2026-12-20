@@ -47,8 +47,8 @@ class OperatorBenchmark(base.Benchmark):
 
 @pytest.mark.fused_minimax_m3_qknorm_rope_kv_insert
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name in ("nvidia", "metax"),
-    reason="Use the native cache benchmark on NVIDIA and MetaX",
+    flaggems_vllm.vendor_name in ("nvidia", "metax", "thead"),
+    reason="Use the native cache benchmark on NVIDIA, MetaX and T-Head",
 )
 def test_perf_fused_minimax_m3_qknorm_rope_kv_insert():
     bench = OperatorBenchmark(
@@ -65,6 +65,8 @@ class NativeCacheBenchmark(base.Benchmark):
 
     def set_shapes(self, shape_file_path=None):
         self.shapes = [(t, 8, b) for t in (16, 128, 192, 256) for b in (16, 64)]
+        if flaggems_vllm.vendor_name == "thead":
+            self.shapes += [(t, q, 16) for t in (512, 1024) for q in (8, 16)]
         self.shape_desc = "T, Q heads, KV block size (KV1, index-Q1, D128, R64)"
 
     def get_input_iter(self, dtype):
@@ -78,14 +80,14 @@ class NativeCacheBenchmark(base.Benchmark):
             self.gems_op(src, na, ga)
             validate("native vs CPU", no, expected)
             validate("FlagGems vs CPU", go, expected)
-            self.base_variant = f"Q8_B{block}"
+            self.base_variant = f"Q{heads}_B{block}"
             yield src, na, ga
 
 
 @pytest.mark.fused_minimax_m3_qknorm_rope_kv_insert
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name not in ("nvidia", "metax"),
-    reason="NVIDIA or MetaX required",
+    flaggems_vllm.vendor_name not in ("nvidia", "metax", "thead"),
+    reason="NVIDIA, MetaX or T-Head required",
 )
 def test_perf_native_minimax_m3_cache():
     from benchmark.minimax_m3_reference import native

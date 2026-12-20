@@ -212,6 +212,14 @@ def _fused_minimax_m3_op(
         assert has_index and slot_mapping is not None and index_cache is not None
         assert slot_mapping.dtype == torch.int64 and slot_mapping.device == qkv.device
         assert slot_mapping.numel() >= qkv.shape[0] and slot_mapping.is_contiguous()
+        if device.vendor_name == "thead" and kv_cache.ndim == 4:
+            # vLLM-Sail packs K and V along the last dimension. A metadata
+            # view provides the same strides as the logical cache ABI.
+            assert kv_cache.shape[1:] == (num_kv_heads, block_size, 256)
+            assert kv_cache.stride(-1) == 1
+            kv_cache = kv_cache.view(
+                kv_cache.shape[0], num_kv_heads, block_size, 2, 128
+            ).permute(0, 3, 2, 1, 4)
         assert kv_cache.ndim == 5 and kv_cache.shape[1] == 2
         assert (
             kv_cache.shape[2:] == (block_size, num_kv_heads, 128)
@@ -248,7 +256,21 @@ def _fused_minimax_m3_op(
     kernel = _fused_minimax_m3_kernel
     head_programs = packed_heads
     extra_meta = ()
-    if device.vendor_name == "metax":
+    num_warps = 1
+    if device.vendor_name == "thead":
+        from flaggems_vllm.runtime.backend._thead.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E501
+            _fused_minimax_m3_kernel as thead_kernel,
+        )
+        from flaggems_vllm.runtime.backend._thead.ops.fused_minimax_m3_qknorm_rope_kv_insert import (
+            launch_config,
+        )
+
+        block_head, num_warps = launch_config(qkv.shape[0], packed_heads)
+        head_programs = triton.cdiv(packed_heads, block_head)
+        kernel = thead_kernel
+        extra_meta = (block_head,)
+        logger.debug("GEMS_THEAD FUSED_MINIMAX_M3_QKNORM_ROPE_KV_INSERT")
+    elif device.vendor_name == "metax":
         # Reuse the public mutation schema and validation; only the kernel
         # launch is vendor-specific. Avoid registering a second custom op.
         from flaggems_vllm.runtime.backend._metax.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E501
@@ -294,7 +316,7 @@ def _fused_minimax_m3_op(
             fp8_kv,
             *extra_meta,
             # One warp per program (wave64 on MACA).
-            num_warps=1,
+            num_warps=num_warps,
             enable_fp_fusion=False,
         )
 

@@ -151,6 +151,10 @@ def test_fused_minimax_m3_norm_only_graph():
 
 
 @pytest.mark.skipif(
+    flaggems_vllm.vendor_name == "thead",
+    reason="T-Head uses tolerance-based native checks",
+)
+@pytest.mark.skipif(
     flaggems_vllm.vendor_name == "metax",
     reason="MetaX uses a wave64 reduction and has tolerance-based checks",
 )
@@ -280,3 +284,57 @@ def test_metax_dual_q_norm_only(nq, gather):
     ).bfloat16()
     torch.testing.assert_close(x[:, nq : nq + nkv], expected_k, atol=0.016, rtol=0.008)
     assert torch.equal(x[:, nq + nkv :], original[:, nq + nkv :])
+
+
+@pytest.mark.fused_minimax_m3_qknorm_rope_kv_insert
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "thead", reason="T-Head required")
+@pytest.mark.parametrize(
+    "tokens,heads,block", [(1, 8, 16), (16, 8, 16), (128, 8, 64), (512, 16, 16)]
+)
+@pytest.mark.parametrize("packed", [False, True])
+def test_thead_minimax_native_cache(tokens, heads, block, packed):
+    from benchmark.minimax_m3_reference import make_case, native, validate
+
+    _, (na, no), (ga, go), expected = make_case(
+        torch, tokens, block, (heads, 1, 1), flaggems_vllm.device, "head-major"
+    )
+    if packed:
+        ga = list(ga)
+        logical = ga[14]
+        ga[14] = logical.permute(0, 3, 2, 1, 4).view(-1, 1, block, 256)
+    try:
+        original = native()
+    except (ImportError, OSError, NotImplementedError):
+        original = None
+    if original is not None:
+        original(*na)
+        validate("T-Head native vs CPU", no, expected)
+    flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert(*ga)
+    validate("T-Head FlagGems vs CPU", go, expected)
+    if original is not None:
+        validate("T-Head FlagGems vs native", go, tuple(x.cpu() for x in no))
+
+
+@pytest.mark.fused_minimax_m3_qknorm_rope_kv_insert
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "thead", reason="T-Head required")
+@pytest.mark.parametrize("tokens,heads", [(1, 8), (16, 8), (512, 16)])
+def test_thead_minimax_native_fp8_cache(tokens, heads):
+    from benchmark.minimax_m3_reference import make_case, native
+
+    try:
+        original = native()
+    except (ImportError, OSError, NotImplementedError) as exc:
+        pytest.skip(f"Native MiniMax unavailable: {exc}")
+    _, (na, _), (ga, _), _ = make_case(
+        torch, tokens, 16, (heads, 1, 1), flaggems_vllm.device, "head-major"
+    )
+    na, ga = list(na), list(ga)
+    native_cache = torch.full(na[14].shape, 53, dtype=torch.uint8, device="cuda")
+    candidate_cache = native_cache.clone()
+    na[14], ga[14] = native_cache, candidate_cache
+    na[-1] = ga[-1] = "fp8_e4m3"
+    original(*na)
+    flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert(*ga)
+    assert torch.equal(candidate_cache, native_cache)
+    for index in (0, 15, 17, 18):
+        torch.testing.assert_close(ga[index], na[index], atol=0.016, rtol=0.008)
