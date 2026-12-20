@@ -31,7 +31,7 @@ if has_triton_tle(3, 6, 0):
         import triton.experimental.tle.language as tle
 
         _HAS_TLE = True
-    except ImportError:
+    except Exception:  # Optional TLE builds can fail during backend initialization.
         tle_api = None
         tle = None
         _HAS_TLE = False
@@ -107,9 +107,14 @@ def _hygon_moe_align_block_size_tle_small_grouped(
     num_experts: int,
 ) -> "tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None":
     """Small-route TLE align path using the TLE exclusive cumsum primitive."""
-    if not _HAS_TLE or not hasattr(tle_api, "is_tle_supported"):
+    if not _HAS_TLE:
         return None
-    if not tle_api.is_tle_supported(_HYGON_TLE_SMALL_ALIGN_FEATURES):
+    try:
+        if not tle_api.is_tle_supported(_HYGON_TLE_SMALL_ALIGN_FEATURES):
+            return None
+    except (
+        Exception
+    ):  # A broken optional capability query disables only this fast path.
         return None
     # The TLE exclusive-cumsum path only maps the first 64 expert lanes
     # correctly; larger expert counts leave expert_ids unset for later

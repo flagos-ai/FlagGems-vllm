@@ -36,7 +36,7 @@ import triton.language as tl
 try:
     import triton.experimental.tle as tle_api
     import triton.experimental.tle.language as tle
-except ImportError:
+except Exception:  # Optional TLE builds can fail during backend initialization.
     tle_api = None
     tle = None
 import yaml
@@ -87,11 +87,12 @@ _METAX_TLE_FEATURES = (
 
 @functools.lru_cache(maxsize=1)
 def fused_moe_tle_available() -> bool:
-    if not _metax_layout_tune_available():
+    try:
+        return _metax_layout_tune_available() and bool(
+            tle_api.is_tle_supported(_METAX_TLE_FEATURES)
+        )
+    except Exception:  # Optional TLE builds can fail during backend initialization.
         return False
-    if tle_api is None or not hasattr(tle_api, "is_tle_supported"):
-        return False
-    return bool(tle_api.is_tle_supported(_METAX_TLE_FEATURES))
 
 
 @triton.jit
@@ -1422,14 +1423,6 @@ def _apply_metax_measured_config(
                             selection = (128, 128, 64, 8, 1)
                     elif 4097 <= M <= 8191:
                         selection = (64, 64, 64, 4, 2)
-                elif M == 4108:
-                    selection = (
-                        128,
-                        config["BLOCK_SIZE_N"],
-                        config["BLOCK_SIZE_K"],
-                        config["num_warps"],
-                        config["num_stages"],
-                    )
             elif (N, K) in ((8192, 4096), (4096, 4096)):
                 if M == 1:
                     selection = (32, 64, 64, 4, 1)

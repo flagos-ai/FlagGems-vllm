@@ -2467,14 +2467,14 @@ _THEAD_TLE_FEATURES = ("load",)
 def _supports_grouped_tle(tle_api):
     try:
         return bool(tle_api.is_tle_supported(_THEAD_TLE_FEATURES))
-    except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError):
+    except Exception:  # Optional TLE builds can fail during backend initialization.
         return False
 
 
 try:
     import triton.experimental.tle as tle_api
     import triton.experimental.tle.language as _tle
-except (ImportError, AttributeError, OSError, RuntimeError, TypeError, ValueError):
+except Exception:  # Optional TLE builds can fail during backend initialization.
     _tle = None
     _HAS_TLE = False
 else:
@@ -2568,19 +2568,6 @@ def silu_mul_quant_i8_kernel(x, out, scale, INTERMEDIATE_SIZE: tl.constexpr):
     s = tl.maximum(tl.max(tl.abs(act)) / 127.0, 1e-8)
     q = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint(act / s), -127.0), 127.0)
     tl.store(out + row * INTERMEDIATE_SIZE + offs, q.to(tl.int8))
-    tl.store(scale + row, s)
-
-
-@triton.jit
-def quant_per_token_i8_kernel(x, out, scale, N: tl.constexpr):
-    row = tl.program_id(0)
-    offs = tl.arange(0, N)
-    v = tl.load(x + row * N + offs).to(tl.float32)
-    amax = tl.max(tl.abs(v))
-    s = tl.maximum(amax / 127.0, 1e-8)
-    q = tl.extra.cuda.libdevice.rint(v / s)
-    q = tl.minimum(tl.maximum(q, -127.0), 127.0)
-    tl.store(out + row * N + offs, q.to(tl.int8))
     tl.store(scale + row, s)
 
 

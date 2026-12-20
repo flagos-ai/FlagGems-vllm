@@ -2325,7 +2325,7 @@ def test_grouped_int8_tle_probe():
     from flaggems_vllm.runtime.backend._thead.ops.fused_moe import _supports_grouped_tle
 
     def broken(features):
-        raise RuntimeError("unsupported query")
+        raise KeyError("unknown primitive on an older build")
 
     assert not _supports_grouped_tle(SimpleNamespace())
     assert not _supports_grouped_tle(SimpleNamespace(is_tle_supported=broken))

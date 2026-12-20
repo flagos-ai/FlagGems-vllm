@@ -3203,7 +3203,7 @@ try:
     from triton.tools.tensor_descriptor import TensorDescriptor
 
     _HAS_TLE = bool(tle_api.is_tle_supported(_MTHREADS_TLE_FEATURES))
-except (ImportError, AttributeError, OSError, RuntimeError, TypeError, ValueError):
+except Exception:  # Optional TLE builds can fail during backend initialization.
     tle_api = None
     tle = None
     TensorDescriptor = None
@@ -3783,107 +3783,6 @@ def _fp8_gemm_prod_desc_twon(
 
 
 @triton.jit
-def _fp8_gemm_cons_twon(
-    reader,
-    As,
-    Bs,
-    C,
-    MI,
-    M,
-    N,
-    K,
-    SAK,
-    BSN,
-    BSK,
-    BSE,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    TK: tl.constexpr,
-):
-    # One stage feeds two 128-column halves that share the same A tile.  Each
-    # SQMMA result is consumed by its own fused multiply-add before the next dot
-    # is issued: keeping both 64-register dot results live together with the two
-    # row-scale broadcasts overflows the per-thread register budget and the core
-    # raises a hardware MP exception (surfacing as "out of bound").
-    pid = tl.program_id(0)
-    nn = tl.cdiv(N, 2 * BN)
-    pm = pid // nn
-    pn = pid % nn
-    expert = tl.load(MI + pm * BM)
-    acc0 = tl.zeros((BM, BN), tl.float32)
-    acc1 = tl.zeros((BM, BN), tl.float32)
-    rm = (pm * BM + tl.arange(0, BM)).to(tl.int64)
-    for it in tl.range(0, tl.cdiv(K, TK), num_stages=1):
-        wait = reader.wait(it)
-        scale_it = it * TK // 128
-        sa = tl.load(As + rm * SAK + scale_it)
-        sb0 = tl.load(Bs + expert * BSE + scale_it * BSK + (pn * 2) * BSN)
-        sb1 = tl.load(Bs + expert * BSE + scale_it * BSK + (pn * 2 + 1) * BSN)
-        p0 = tle.gpu.wgmma(wait.slot.a, wait.slot.b0, trans_b=True)
-        p0 = tle.gpu.wgmma_wait(0, p0)
-        acc0 = tl.extra.libdevice.fma(p0, (sa * sb0)[:, None], acc0)
-        p1 = tle.gpu.wgmma(wait.slot.a, wait.slot.b1, trans_b=True)
-        p1 = tle.gpu.wgmma_wait(0, p1)
-        acc1 = tl.extra.libdevice.fma(p1, (sa * sb1)[:, None], acc1)
-        reader.release(it)
-    rn0 = (pn * 2) * BN + tl.arange(0, BN)
-    rn1 = (pn * 2 + 1) * BN + tl.arange(0, BN)
-    tl.store(
-        C + rm[:, None] * N + rn0[None, :],
-        acc0.to(tl.bfloat16),
-        mask=(rm[:, None] < M) & (rn0[None, :] < N),
-    )
-    tl.store(
-        C + rm[:, None] * N + rn1[None, :],
-        acc1.to(tl.bfloat16),
-        mask=(rm[:, None] < M) & (rn1[None, :] < N),
-    )
-
-
-@triton.jit
-def _fp8_gemm_twon_desc_kernel(
-    A,
-    B,
-    MI,
-    As,
-    Bs,
-    C,
-    M,
-    N,
-    K,
-    SAK,
-    BSN,
-    BSK,
-    BSE,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    TK: tl.constexpr,
-    STAGES: tl.constexpr,
-):
-    a = tle.gpu.alloc(
-        (STAGES, BM, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
-    )
-    b0 = tle.gpu.alloc(
-        (STAGES, BN, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
-    )
-    b1 = tle.gpu.alloc(
-        (STAGES, BN, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
-    )
-    pipe = tle.pipe(capacity=STAGES, scope="cta", name="fp8moet", a=a, b0=b0, b1=b1)
-    tle.gpu.warp_specialize(
-        [
-            (
-                _fp8_gemm_cons_twon,
-                (pipe.reader(), As, Bs, C, MI, M, N, K, SAK, BSN, BSK, BSE, BM, BN, TK),
-            ),
-            (_fp8_gemm_prod_desc_twon, (pipe.writer(), A, B, MI, N, K, BM, BN, TK)),
-        ],
-        worker_num_warps=[4],
-        worker_num_regs=[24],
-    )
-
-
-@triton.jit
 def _fp8_gemm_cons_twon_a(
     reader,
     As,
@@ -4055,68 +3954,6 @@ def _fp8_gemm_twon_desc_kernel_spmc(
 
 
 @triton.jit
-def _fp8_gemm_cons_twon_persist(
-    reader,
-    As,
-    Bs,
-    C,
-    MI,
-    M,
-    N,
-    K,
-    SAK,
-    BSN,
-    BSK,
-    BSE,
-    NUM_TILES,
-    NUM_SMS: tl.constexpr,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    TK: tl.constexpr,
-):
-    # Persistent 128x256 CTA tile: each resident CTA walks a strided sequence
-    # of two-column tiles so the TMA pipeline and the shared A stage stay warm
-    # across tiles.  The two SQMMA results are consumed one at a time for the
-    # same register-pressure reason as the flat two-N kernel.
-    pid = tl.program_id(0)
-    nn = tl.cdiv(N, 2 * BN)
-    g_it = 0
-    for tile in tl.range(pid, NUM_TILES, NUM_SMS):
-        pm = tile // nn
-        pn = tile % nn
-        expert = tl.load(MI + pm * BM)
-        acc0 = tl.zeros((BM, BN), tl.float32)
-        acc1 = tl.zeros((BM, BN), tl.float32)
-        rm = (pm * BM + tl.arange(0, BM)).to(tl.int64)
-        for it in tl.range(0, tl.cdiv(K, TK), num_stages=1):
-            wait = reader.wait(g_it)
-            scale_it = it * TK // 128
-            sa = tl.load(As + rm * SAK + scale_it)
-            sb0 = tl.load(Bs + expert * BSE + scale_it * BSK + (pn * 2) * BSN)
-            sb1 = tl.load(Bs + expert * BSE + scale_it * BSK + (pn * 2 + 1) * BSN)
-            p0 = tle.gpu.wgmma(wait.slot.a, wait.slot.b0, trans_b=True)
-            p0 = tle.gpu.wgmma_wait(0, p0)
-            acc0 = tl.extra.libdevice.fma(p0, (sa * sb0)[:, None], acc0)
-            p1 = tle.gpu.wgmma(wait.slot.a, wait.slot.b1, trans_b=True)
-            p1 = tle.gpu.wgmma_wait(0, p1)
-            acc1 = tl.extra.libdevice.fma(p1, (sa * sb1)[:, None], acc1)
-            reader.release(g_it)
-            g_it += 1
-        rn0 = (pn * 2) * BN + tl.arange(0, BN)
-        rn1 = (pn * 2 + 1) * BN + tl.arange(0, BN)
-        tl.store(
-            C + rm[:, None] * N + rn0[None, :],
-            acc0.to(tl.bfloat16),
-            mask=(rm[:, None] < M) & (rn0[None, :] < N),
-        )
-        tl.store(
-            C + rm[:, None] * N + rn1[None, :],
-            acc1.to(tl.bfloat16),
-            mask=(rm[:, None] < M) & (rn1[None, :] < N),
-        )
-
-
-@triton.jit
 def _fp8_gemm_prod_desc_twon_persist(
     writer,
     A,
@@ -4145,73 +3982,6 @@ def _fp8_gemm_prod_desc_twon_persist(
             tle.gpu.copy(B, slot.b1, (BN, TK), (brow + BN, it * TK))
             writer.commit(g_it)
             g_it += 1
-
-
-@triton.jit
-def _fp8_gemm_twon_desc_persist_kernel(
-    A,
-    B,
-    MI,
-    As,
-    Bs,
-    C,
-    M,
-    N,
-    K,
-    SAK,
-    BSN,
-    BSK,
-    BSE,
-    NUM_TILES,
-    NUM_SMS: tl.constexpr,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    TK: tl.constexpr,
-    STAGES: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    a = tle.gpu.alloc(
-        (STAGES, BM, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
-    )
-    b0 = tle.gpu.alloc(
-        (STAGES, BN, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
-    )
-    b1 = tle.gpu.alloc(
-        (STAGES, BN, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
-    )
-    pipe = tle.pipe(capacity=STAGES, scope="cta", name="fp8moetp", a=a, b0=b0, b1=b1)
-    tle.gpu.warp_specialize(
-        [
-            (
-                _fp8_gemm_cons_twon_persist,
-                (
-                    pipe.reader(),
-                    As,
-                    Bs,
-                    C,
-                    MI,
-                    M,
-                    N,
-                    K,
-                    SAK,
-                    BSN,
-                    BSK,
-                    BSE,
-                    NUM_TILES,
-                    NUM_SMS,
-                    BM,
-                    BN,
-                    TK,
-                ),
-            ),
-            (
-                _fp8_gemm_prod_desc_twon_persist,
-                (pipe.writer(), A, B, MI, N, K, NUM_TILES, pid, NUM_SMS, BM, BN, TK),
-            ),
-        ],
-        worker_num_warps=[4],
-        worker_num_regs=[24],
-    )
 
 
 @triton.jit
