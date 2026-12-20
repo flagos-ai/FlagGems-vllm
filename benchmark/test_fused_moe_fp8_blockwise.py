@@ -14,6 +14,7 @@
 
 import gc
 import inspect
+import os
 import socket
 from math import ceil
 
@@ -67,10 +68,15 @@ def _supports_keyword(op, keyword):
 
 
 # vLLM versions differ: newer ones require ``inplace`` (no default), older ones
-# do not accept the keyword at all.
+# do not accept the keyword at all. The older 0.32/0.33 implementations allocate
+# a fresh output and do not mutate hidden_states, so the baseline must not be
+# charged a defensive clone; keep an opt-in escape hatch for in-place forks.
 VLLM_FUSED_MOE_SUPPORTS_INPLACE = HAS_VLLM_FUSED_MOE and _supports_keyword(
     vllm_fused_experts_impl, "inplace"
 )
+VLLM_FP8_BASELINE_CLONES_INPUT = os.environ.get(
+    "FLAGGEMS_VLLM_FP8_BASELINE_CLONE", "0"
+).lower() in {"1", "true", "yes", "on"}
 
 
 def _is_hopper_class():
@@ -443,8 +449,11 @@ def _vllm_fused_moe_fp8_blockwise_wrapper(
 ):
     """Wrapper to call vllm fused_experts_impl with block-wise FP8."""
     kwargs = {"inplace": False} if VLLM_FUSED_MOE_SUPPORTS_INPLACE else {}
+    baseline_input = hidden_states
+    if not VLLM_FUSED_MOE_SUPPORTS_INPLACE and VLLM_FP8_BASELINE_CLONES_INPUT:
+        baseline_input = hidden_states.clone()
     return vllm_fused_experts_impl(
-        hidden_states if VLLM_FUSED_MOE_SUPPORTS_INPLACE else hidden_states.clone(),
+        baseline_input,
         w1,
         w2,
         topk_weights,
