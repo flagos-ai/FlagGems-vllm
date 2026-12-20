@@ -2266,3 +2266,21 @@ def test_grouped_moe_wide_padded_activation():
     torch.testing.assert_close(
         scale[-1] * qmax, torch.full_like(scale[-1], 0.73105858), rtol=1e-4, atol=1e-6
     )
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "thead", reason="PPU TLE capability probe")
+def test_grouped_int8_tle_probe():
+    from types import SimpleNamespace
+
+    from flaggems_vllm.runtime.backend._thead.ops.fused_moe import _supports_grouped_tle
+
+    def broken(features):
+        raise RuntimeError("unsupported query")
+
+    assert not _supports_grouped_tle(SimpleNamespace())
+    assert not _supports_grouped_tle(SimpleNamespace(is_tle_supported=broken))
+    assert not _supports_grouped_tle(SimpleNamespace(is_tle_supported=lambda _: False))
+    assert _supports_grouped_tle(
+        SimpleNamespace(is_tle_supported=lambda f: f == ("load",))
+    )

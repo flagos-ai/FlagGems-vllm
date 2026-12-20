@@ -1716,10 +1716,31 @@ def _grouped_tile_bm(tokens, top_k, intermediate_size):
     return 128
 
 
-def _grouped_int8_ok(sorted_token_ids, *args):
-    if sorted_token_ids is None:
+def _grouped_int8_layout_ok(x, w1, w2, w1_scale, w2_scale, weights, ids):
+    """Grouped kernels use dense rows and store the gate and output as BF16."""
+    return (
+        x.dtype == torch.bfloat16
+        and w1.dtype == w2.dtype == torch.int8
+        and w1_scale is not None
+        and w2_scale is not None
+        and w1_scale.dtype == w2_scale.dtype == torch.float32
+        and w1_scale.shape in (w1.shape[:2], (*w1.shape[:2], 1))
+        and w2_scale.shape in (w2.shape[:2], (*w2.shape[:2], 1))
+        and weights.dtype in (torch.float32, torch.bfloat16)
+        and ids.dtype in (torch.int32, torch.int64)
+        and all(
+            t.device == x.device and t.is_contiguous()
+            for t in (x, w1, w2, w1_scale, w2_scale, weights, ids)
+        )
+    )
+
+
+def _can_read_padded_rows():
+    # When capture status is unknown prefer the device-counted fallback.
+    try:
+        return not torch_device_fn.is_current_stream_capturing()
+    except (AttributeError, RuntimeError, NotImplementedError):
         return False
-    return _grouped_int8_precheck(*args)
 
 
 def _run_grouped_int8(
@@ -1820,6 +1841,37 @@ def _fused_experts_impl(
         ), f"Hidden size mismatch {hidden_states.size(1)} != {w1.size(2)}"
 
     assert topk_weights.size() == topk_ids.size(), "topk shape mismatch"
+    if use_int8_w8a8:
+        if (
+            topk_ids.ndim != 2
+            or topk_ids.size(0) != hidden_states.size(0)
+            or topk_ids.size(1) == 0
+            or not topk_ids.is_contiguous()
+            or not topk_weights.is_contiguous()
+            or not hidden_states.is_contiguous()
+            or w1.size(1) % 2
+            or topk_ids.dtype not in (torch.int32, torch.int64)
+            or topk_weights.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+            or w1.dtype != torch.int8
+            or w2.dtype != torch.int8
+            or w1_scale is None
+            or w2_scale is None
+            or any(
+                t.device != hidden_states.device
+                for t in (w1, w2, w1_scale, w2_scale, topk_weights, topk_ids)
+            )
+            or (
+                per_channel_quant
+                and (
+                    w1_scale.shape not in (w1.shape[:2], (*w1.shape[:2], 1))
+                    or w2_scale.shape not in (w2.shape[:2], (*w2.shape[:2], 1))
+                )
+            )
+            or w2.shape != (w1.size(0), hidden_states.size(1), w1.size(1) // 2)
+        ):
+            raise NotImplementedError(
+                "PPU W8A8 requires dense inputs and routing with compatible projections"
+            )
     assert hidden_states.is_contiguous(), "Hidden_states must be contiguous"
     assert w1.stride(-1) == 1, "w1 layout"
     assert w2.stride(-1) == 1, "w2 layout"
@@ -1964,9 +2016,10 @@ def _fused_experts_impl(
             )
         )
 
-        _align_bm = base_config["BLOCK_SIZE_M"]
-        if not naive_block_assignment:
-            if _grouped_int8_precheck(
+        # Decide once: both alignment and GEMM must use the same BLOCK_SIZE_M.
+        grouped = (
+            not naive_block_assignment
+            and _grouped_int8_precheck(
                 use_int8_w8a8,
                 per_channel_quant,
                 use_fp8_w8a8,
@@ -1982,7 +2035,21 @@ def _fused_experts_impl(
                 top_k_num,
                 K,
                 N,
-            ):
+            )
+            and _grouped_int8_layout_ok(
+                curr_hidden_states,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                curr_topk_weights,
+                curr_topk_ids,
+            )
+            and _can_read_padded_rows()
+        )
+        _align_bm = base_config["BLOCK_SIZE_M"]
+        if not naive_block_assignment:
+            if grouped:
                 _align_bm = _grouped_tile_bm(tokens_in_chunk, top_k_num, N // 2)
             sorted_token_ids, expert_ids, num_tokens_post_padded = (
                 moe_align_block_size_no_tle(
@@ -2002,24 +2069,7 @@ def _fused_experts_impl(
             num_tokens_post_padded.fill_(max_num_tokens_padded)
             sorted_token_ids = None
 
-        if _grouped_int8_ok(
-            sorted_token_ids,
-            use_int8_w8a8,
-            per_channel_quant,
-            use_fp8_w8a8,
-            use_int8_w8a16,
-            use_int4_w4a16,
-            block_shape,
-            expert_map,
-            w1_bias,
-            w2_bias,
-            activation_enum,
-            apply_router_weight_on_input,
-            tokens_in_chunk,
-            top_k_num,
-            K,
-            N,
-        ):
+        if grouped:
             _run_grouped_int8(
                 qcurr_hidden_states,
                 a1q_scale,
@@ -2416,17 +2466,22 @@ def _use_gemm2_int32(
 # TLE primitive actually used by the THead INT8 grouped GEMMs.
 _THEAD_TLE_FEATURES = ("load",)
 
+
+def _supports_grouped_tle(tle_api):
+    try:
+        return bool(tle_api.is_tle_supported(_THEAD_TLE_FEATURES))
+    except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
 try:
     import triton.experimental.tle as tle_api
     import triton.experimental.tle.language as _tle
-except Exception:  # pragma: no cover - older FlagTree builds
-    tle_api = None
+except (ImportError, AttributeError, OSError, RuntimeError, TypeError, ValueError):
     _tle = None
     _HAS_TLE = False
 else:
-    _HAS_TLE = bool(tle_api.is_tle_supported(_THEAD_TLE_FEATURES))
-    if not _HAS_TLE:
-        _tle = None
+    _HAS_TLE = _supports_grouped_tle(tle_api)
 
 
 @triton.jit
