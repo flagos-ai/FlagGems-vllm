@@ -1358,7 +1358,31 @@ def _apply_metax_measured_config(
     K: int,
     topk: int,
     dtype: str | None,
+    gemm_stage: str,
+    w1_shape: tuple[int, ...] | None,
+    w2_shape: tuple[int, ...] | None,
 ) -> dict[str, Any]:
+    # A single (N, K) is ambiguous: (2048, 512) can be a gate/up
+    # projection or the measured Qwen down projection. Match both slabs.
+    if not w1_shape or not w2_shape or gemm_stage not in ("gemm1", "gemm2"):
+        return config
+    if gemm_stage == "gemm1":
+        hidden, intermediate = K, N // 2
+    else:
+        hidden, intermediate = N, K
+    if (
+        tuple(w1_shape) != (E, 2 * intermediate, hidden)
+        or tuple(w2_shape) != (E, hidden, intermediate)
+        or (E, topk, hidden, intermediate)
+        not in (
+            (8, 2, 4096, 14336),
+            (256, 8, 7168, 2048),
+            (256, 8, 2048, 128),
+            (256, 8, 2048, 512),
+            (256, 8, 4096, 4096),
+        )
+    ):
+        return config
     # Pure-Triton stage configs measured on MC550 in November 2026.
     selection = None
     if dtype == "bf16":
@@ -1391,12 +1415,7 @@ def _apply_metax_measured_config(
                 if 1025 <= M <= 2048:
                     selection = (64, 64, 64, 4, 2)
                 elif (N, K) in ((256, 2048), (2048, 128)):
-                    if M == 4435:
-                        if (N, K) == (256, 2048):
-                            selection = (128, 64, 64, 4, 2)
-                        else:
-                            selection = (128, 128, 64, 8, 1)
-                    elif M == 4108:
+                    if M in (4108, 4435):
                         if (N, K) == (256, 2048):
                             selection = (128, 64, 64, 4, 2)
                         else:
@@ -1556,6 +1575,8 @@ def get_default_config(
     gemm_stage: str = "gemm1",
     enable_gemm_fast_path: bool = False,
     use_int8_w8a8: bool = False,
+    w1_shape: tuple[int, ...] | None = None,
+    w2_shape: tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
     if _is_qwenvl_tp2_moe_shape(
         E,
@@ -1584,7 +1605,9 @@ def get_default_config(
             gemm_stage,
             enable_gemm_fast_path,
         )
-        return _apply_metax_measured_config(config, M, E, N, K, topk, dtype)
+        return _apply_metax_measured_config(
+            config, M, E, N, K, topk, dtype, gemm_stage, w1_shape, w2_shape
+        )
 
     if M <= 1024:
         block_m, block_n, block_k = 16, 128, 64
@@ -1783,7 +1806,9 @@ def get_default_config(
             config["num_stages"] = 2
             config["SWAP_AB"] = True
 
-    return _apply_metax_measured_config(config, M, E, N, K, topk, dtype)
+    return _apply_metax_measured_config(
+        config, M, E, N, K, topk, dtype, gemm_stage, w1_shape, w2_shape
+    )
 
 
 def _is_qwen_plain_half_shape(hidden_states, w1, w2, topk_ids) -> bool:
@@ -2030,6 +2055,8 @@ def try_get_optimal_moe_config(
             gemm_stage=gemm_stage,
             enable_gemm_fast_path=enable_gemm_fast_path,
             use_int8_w8a8=use_int8_w8a8,
+            w1_shape=w1_shape,
+            w2_shape=w2_shape,
         )
         is_embedded = False
     if return_is_embedded:
@@ -4161,6 +4188,7 @@ def invoke_fused_moe_triton_kernel(
     block_shape: Optional[list[int]] = None,
     B_bias: torch.Tensor | None = None,
     FUSE_SILU: bool = False,
+    gemm_stage: str = "gemm1",
 ) -> None:
     """Launch the fused_moe_kernel Triton kernel."""
     assert topk_weights is not None or not mul_routed_weight
@@ -4205,12 +4233,26 @@ def invoke_fused_moe_triton_kernel(
     config["SPLIT_K"] = 1
     tle_gemm1 = (
         config.pop("METAX_TLE_GEMM1", False)
+        and gemm_stage == "gemm1"
         and FUSE_SILU
         and B_bias is None
         and sorted_token_ids is not None
         and not (use_fp8_w8a8 or use_int8_w8a8 or use_int8_w8a16 or use_int4_w4a16)
     )
-    tle_gemm2 = config.pop("METAX_TLE_GEMM2", False) and sorted_token_ids is not None
+    tle_gemm2 = (
+        config.pop("METAX_TLE_GEMM2", False)
+        and gemm_stage == "gemm2"
+        and not FUSE_SILU
+        and top_k == 1
+        and sorted_token_ids is not None
+        and B_bias is None
+        and A_scale is None
+        and B_scale is None
+        and A.dtype == B.dtype == C.dtype == torch.bfloat16
+        and C.size(-1) == B.size(1)
+        and A.size(1) == B.size(2)
+        and A.size(0) == C.size(0) * C.size(1)
+    )
     decode_gemv = config.pop("METAX_DECODE_GEMV", False)
     expert_chunk_size = config.pop("METAX_EXPERT_CHUNK_SIZE", None)
     BLOCK_SIZE_K = config.pop("BLOCK_SIZE_K")
@@ -4530,6 +4572,7 @@ def dispatch_fused_moe_kernel(
     B_bias: Optional[torch.Tensor] = None,
     FUSE_SILU: bool = False,
     direct_sum: bool = False,
+    gemm_stage: str = "gemm1",
 ) -> None:
     """Dispatch to the appropriate fused MoE kernel based on quantization flags."""
     assert topk_weights is not None or not mul_routed_weight
@@ -4635,6 +4678,7 @@ def dispatch_fused_moe_kernel(
             block_shape,
             B_bias,
             FUSE_SILU=FUSE_SILU,
+            gemm_stage=gemm_stage,
         )
 
 
@@ -5361,6 +5405,7 @@ def _fused_experts_impl(
             block_shape=block_shape,
             B_bias=w2_bias,
             FUSE_SILU=False,
+            gemm_stage="gemm2",
         )
 
         # 8. Reduce GEMM2 top-k outputs

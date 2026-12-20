@@ -2344,3 +2344,49 @@ def test_grouped_moe_strided_scale(monkeypatch):
         monkeypatch.setattr(moe, "_stream_is_capturing", lambda: False)
     strided = torch.stack((s1, torch.zeros_like(s1)), dim=-1)[..., 0]
     torch.testing.assert_close(run(strided), expected, rtol=0.01, atol=0.01)
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "metax", reason="MetaX per-stage MoE tuning")
+@pytest.mark.parametrize("tle_enabled", [False, True])
+def test_metax_tle_stage_collision(monkeypatch, tle_enabled):
+    import flaggems_vllm.runtime.backend._metax.ops.fused_moe as moe
+
+    monkeypatch.setattr(moe, "fused_moe_tle_available", lambda: tle_enabled)
+    monkeypatch.setattr(moe, "get_moe_configs", lambda *args: None)
+
+    def config(hidden, intermediate, stage):
+        return moe.try_get_optimal_moe_config(
+            (256, 2 * intermediate, hidden),
+            (256, hidden, intermediate),
+            8,
+            "bf16",
+            1036,
+            256,
+            gemm_stage=stage,
+        )
+
+    assert not config(512, 1024, "gemm1").get("METAX_TLE_GEMM2")
+    assert bool(config(2048, 512, "gemm2").get("METAX_TLE_GEMM2")) == tle_enabled
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "metax", reason="MetaX down projection bias")
+def test_metax_tle_down_bias(monkeypatch):
+    import flaggems_vllm.runtime.backend._metax.ops.fused_moe as moe
+
+    def reject(*args, **kwargs):
+        pytest.fail("TLE GEMM2 cannot apply bias")
+
+    monkeypatch.setattr(moe, "launch_metax_tle_gemm2", reject)
+    m, e, h, i, k = 1036, 256, 2048, 512, 8
+    opts = dict(device=device, dtype=torch.bfloat16)
+    x = torch.zeros((m, h), **opts)
+    w1 = torch.zeros((e, 2 * i, h), **opts)
+    w2 = torch.zeros((e, h, i), **opts)
+    ids = torch.arange(k, device=device, dtype=torch.int32).repeat(m, 1)
+    weights = torch.full((m, k), 1 / k, device=device, dtype=torch.float32)
+    result = fused_experts_impl(
+        x, w1, w2, weights, ids, w2_bias=torch.ones((e, h), **opts)
+    )
+    torch.testing.assert_close(result, torch.ones_like(x), rtol=0, atol=0)
