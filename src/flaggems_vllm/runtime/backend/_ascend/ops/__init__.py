@@ -154,7 +154,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.matmul_persistent import (
     matmul_persistent,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.mega_gate import mega_gate
-from flaggems_vllm.runtime.backend._ascend.ops.mega_mhc import (
+from flaggems_vllm.runtime.backend._ascend.ops.megamhc import (
     create_mega_mhc_context,
     mega_mhc,
 )
