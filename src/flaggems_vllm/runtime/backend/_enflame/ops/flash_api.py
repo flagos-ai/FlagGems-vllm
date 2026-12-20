@@ -649,6 +649,12 @@ def mha_varlan_fwd(
             if triton.next_power_of_2(head_size) >= 256:
                 cfg_params["BLOCK_M"] = min(cfg_params["BLOCK_M"], 64)
                 cfg_params["BLOCK_N"] = 32
+            if is_paged:
+                block_n = cfg_params["BLOCK_N"]
+                while block_n > 16 and block_size % block_n != 0:
+                    block_n //= 2
+                if block_size % block_n == 0:
+                    cfg_params["BLOCK_N"] = block_n
 
             logger.debug("Running flash_varlen_fwd_kernel with config: %s", cfg_params)
             kernel(*args, **cfg_params)
@@ -1046,6 +1052,12 @@ def mha_varlan_fwd_opt(
         if triton.next_power_of_2(head_size) >= 256:
             cfg_params["BLOCK_M"] = min(cfg_params["BLOCK_M"], 64)
             cfg_params["BLOCK_N"] = 32
+        if is_paged:
+            block_n = cfg_params["BLOCK_N"]
+            while block_n > 16 and block_size % block_n != 0:
+                block_n //= 2
+            if block_size % block_n == 0:
+                cfg_params["BLOCK_N"] = block_n
 
         logger.debug("Running flash_varlen_fwd_kernel with config: %s", cfg_params)
         kernel(*args, **cfg_params)

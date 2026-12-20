@@ -162,6 +162,9 @@ from flaggems_vllm.runtime.backend._enflame.ops.FLA import (  # noqa: E402
 from flaggems_vllm.runtime.backend._enflame.ops.chunk_kda_fwd_h import (  # noqa: E402
     chunk_kda_fwd_h,
 )
+from flaggems_vllm.runtime.backend._enflame.ops.fused_kda_gate_chunk_cumsum import (  # noqa: E402
+    fused_kda_gate_chunk_cumsum,
+)
 from flaggems_vllm.runtime.backend._enflame.ops.dsv41_o_proj import (  # noqa: E402
     dsv41_o_proj,
 )
@@ -638,6 +641,9 @@ from flaggems_vllm.runtime.backend._enflame.ops.mhc_with_norm import (  # noqa: 
     mhc_pre_with_norm,
     mhc_rms_norm,
 )
+from flaggems_vllm.runtime.backend._enflame.ops.paged_kv_block_gather import (  # noqa: E402
+    paged_kv_block_gather,
+)
 from flaggems_vllm.runtime.backend._enflame.ops.paged_mqa import (  # noqa: E402
     paged_mqa_logits,
 )
@@ -786,6 +792,7 @@ __all__ = [
     "fused_inv_rope_fp8_quant",
     "fused_kda_gate",
     "fused_kda_gate_beta",
+    "fused_kda_gate_chunk_cumsum",
     "fused_kimi_k3_mla_decode_q_concat_ds_mla_insert",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
@@ -883,6 +890,7 @@ __all__ = [
     "pack_seq_triton",
     "pad_attention_heads",
     "pad_trailing_draft_slots",
+    "paged_kv_block_gather",
     "paged_mqa_logits",
     "paged_scatter_triton",
     "parallel_nsa",

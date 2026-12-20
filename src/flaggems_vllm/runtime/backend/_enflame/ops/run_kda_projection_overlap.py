@@ -39,6 +39,10 @@ def _projection_kernel(
     BK: tl.constexpr,
     IEEE: tl.constexpr,
     UPCAST: tl.constexpr,
+    EVEN_M: tl.constexpr,
+    EVEN_N: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    MASK_A: tl.constexpr,
 ):
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
@@ -48,16 +52,50 @@ def _projection_kernel(
     acc = tl.zeros((BM, BN), dtype=tl.float32)
     for base in range(tl.cdiv(K, BK)):
         k = base * BK + kk
-        a = tl.load(
-            X + rows[:, None] * XS + k[None, :] * XK,
-            (rows[:, None] < M) & (k[None, :] < K),
-            other=0,
-        )
-        b = tl.load(
-            W + k[:, None] * WK + cols[None, :] * WS,
-            (k[:, None] < K) & (cols[None, :] < N),
-            other=0,
-        )
+        if EVEN_K:
+            if MASK_A:
+                a = tl.load(
+                    X + rows[:, None] * XS + k[None, :] * XK,
+                    rows[:, None] < M,
+                    other=0,
+                )
+            else:
+                a = tl.load(X + rows[:, None] * XS + k[None, :] * XK)
+        else:
+            if MASK_A:
+                a = tl.load(
+                    X + rows[:, None] * XS + k[None, :] * XK,
+                    (rows[:, None] < M) & (k[None, :] < K),
+                    other=0,
+                )
+            else:
+                a = tl.load(
+                    X + rows[:, None] * XS + k[None, :] * XK,
+                    k[None, :] < K,
+                    other=0,
+                )
+        if EVEN_N:
+            if EVEN_K:
+                b = tl.load(W + k[:, None] * WK + cols[None, :] * WS)
+            else:
+                b = tl.load(
+                    W + k[:, None] * WK + cols[None, :] * WS,
+                    k[:, None] < K,
+                    other=0,
+                )
+        else:
+            if EVEN_K:
+                b = tl.load(
+                    W + k[:, None] * WK + cols[None, :] * WS,
+                    cols[None, :] < N,
+                    other=0,
+                )
+            else:
+                b = tl.load(
+                    W + k[:, None] * WK + cols[None, :] * WS,
+                    (k[:, None] < K) & (cols[None, :] < N),
+                    other=0,
+                )
         if UPCAST:
             a = a.to(tl.float32)
             b = b.to(tl.float32)
@@ -65,11 +103,29 @@ def _projection_kernel(
             acc = tl.dot(a, b, acc, input_precision="ieee")
         else:
             acc = tl.dot(a, b, acc)
-    tl.store(
-        OUT + rows[:, None] * OS + cols[None, :] * OK,
-        acc.to(OUT.dtype.element_ty),
-        (rows[:, None] < M) & (cols[None, :] < N),
-    )
+    out = acc.to(OUT.dtype.element_ty)
+    if EVEN_M:
+        if EVEN_N:
+            tl.store(OUT + rows[:, None] * OS + cols[None, :] * OK, out)
+        else:
+            tl.store(
+                OUT + rows[:, None] * OS + cols[None, :] * OK,
+                out,
+                cols[None, :] < N,
+            )
+    else:
+        if EVEN_N:
+            tl.store(
+                OUT + rows[:, None] * OS + cols[None, :] * OK,
+                out,
+                rows[:, None] < M,
+            )
+        else:
+            tl.store(
+                OUT + rows[:, None] * OS + cols[None, :] * OK,
+                out,
+                (rows[:, None] < M) & (cols[None, :] < N),
+            )
 
 
 @libentry()
@@ -363,15 +419,246 @@ def _index_words(tensor):
 
 
 def _materialize(tensor):
-    if not tensor.numel():
-        return tensor
-    if tensor.is_contiguous() and 0 not in tensor.stride():
+    if not tensor.numel() or tensor.is_contiguous():
         return tensor
     if tensor.is_neg():
         tensor = torch._neg_view(tensor)
     out = torch.empty(tensor.shape, device=tensor.device, dtype=tensor.dtype)
     out.copy_(tensor)
     return out
+
+
+def _needs_materialize(tensor, bk):
+    if tensor.is_contiguous():
+        return False
+    if tensor.ndim != 2 or tensor.is_neg():
+        return True
+    xs, xk = tensor.stride()
+    if xk != 1:
+        return True
+    if tensor.size(0) > 1 and (xs <= 0 or xs < bk):
+        return True
+    return False
+
+
+def _projection_tiles(m, n, k, dtype, upcast):
+    if upcast or dtype == torch.float32:
+        if dtype == torch.float32:
+            return 32, 64, 32, 4, 2
+        if n >= 1024:
+            bn = 256
+            if k >= 512 and k % 512 == 0:
+                bk = 512
+            elif k >= 256 and k % 256 == 0:
+                bk = 256
+            elif k >= 128 and k % 128 == 0:
+                bk = 128
+            elif k >= 64 and k % 64 == 0:
+                bk = 64
+            else:
+                bk = 32
+        else:
+            bn = 64
+            if k >= 1024 and k % 1024 == 0:
+                bk = 1024
+            elif k >= 512 and k % 512 == 0:
+                bk = 512
+            elif k >= 256 and k % 256 == 0:
+                bk = 256
+            elif k >= 128 and k % 128 == 0:
+                bk = 128
+            elif k >= 64 and k % 64 == 0:
+                bk = 64
+            else:
+                bk = 32
+        return 32, bn, bk, 2, 2
+    if m <= 14:
+        bm = 16
+    elif m <= 32:
+        bm = 32 if n >= 4096 else 16
+    elif m <= 64:
+        bm = 64 if n >= 4096 else 32
+    else:
+        bm = 128 if n >= 4096 else 64
+    bn = 64 if n <= 2048 else 128
+    if k <= 256 and bm <= 16 and n >= 1024 and m > 16:
+        bn = 128
+    if bm <= 64 and bn <= 64:
+        cap = 1024
+    elif bm <= 64:
+        cap = 512
+    else:
+        cap = 256
+    if cap >= 1024 and k >= 1024 and k % 1024 == 0:
+        bk = 1024
+    elif cap >= 512 and k >= 512 and k % 512 == 0:
+        bk = 512
+    elif k >= 256 and k % 256 == 0:
+        bk = 256
+    elif k >= 128 and k % 128 == 0:
+        bk = 128
+    elif k >= 64 and k % 64 == 0:
+        bk = 64
+    else:
+        bk = 32
+    nw = 4 if k <= 256 else 2
+    ns = 1 if bm >= 128 else 2
+    return bm, bn, bk, nw, ns
+
+
+_launch_cache = {}
+_raw_stream_fn = None
+
+
+def _current_stream(device_index):
+    global _raw_stream_fn
+    if _raw_stream_fn is None:
+        from triton.runtime import driver
+
+        _raw_stream_fn = driver.active.get_current_stream
+    return _raw_stream_fn(device_index)
+
+
+def _launch_projection(
+    x,
+    weight,
+    out,
+    m,
+    n,
+    k,
+    x0,
+    x1,
+    w0,
+    w1,
+    o0,
+    o1,
+    bm,
+    bn,
+    bk,
+    ieee,
+    upcast,
+    even_m,
+    even_n,
+    even_k,
+    mask_a,
+    nw,
+    ns,
+):
+    key = (
+        x.dtype,
+        weight.dtype,
+        out.dtype,
+        x.data_ptr() % 16 == 0,
+        weight.data_ptr() % 16 == 0,
+        out.data_ptr() % 16 == 0,
+        x.device.index,
+        m,
+        n,
+        k,
+        x0,
+        x1,
+        w0,
+        w1,
+        o0,
+        o1,
+        bm,
+        bn,
+        bk,
+        ieee,
+        upcast,
+        even_m,
+        even_n,
+        even_k,
+        mask_a,
+        nw,
+        ns,
+    )
+    grid_x = (m + bm - 1) // bm
+    grid_y = (n + bn - 1) // bn
+    entry = _launch_cache.get(key)
+    if entry is None:
+        kernel, _ = _projection_kernel[(grid_x, grid_y)](
+            x,
+            weight,
+            out,
+            m,
+            n,
+            k,
+            x0,
+            x1,
+            w0,
+            w1,
+            o0,
+            o1,
+            bm,
+            bn,
+            bk,
+            ieee,
+            upcast,
+            even_m,
+            even_n,
+            even_k,
+            mask_a,
+            num_warps=nw,
+            num_stages=ns,
+        )
+        if kernel is None:
+            return
+        launcher = kernel.run
+        make_prebound = getattr(launcher, "make_prebound_launcher", None)
+        prebound = (
+            make_prebound(kernel.function, kernel.packed_metadata)
+            if make_prebound is not None
+            else None
+        )
+        _launch_cache[key] = (
+            prebound,
+            launcher,
+            kernel.function,
+            kernel.packed_metadata,
+        )
+        return
+    prebound, launcher, function, metadata = entry
+    args = (
+        x,
+        weight,
+        out,
+        m,
+        n,
+        k,
+        x0,
+        x1,
+        w0,
+        w1,
+        o0,
+        o1,
+        bm,
+        bn,
+        bk,
+        ieee,
+        upcast,
+        even_m,
+        even_n,
+        even_k,
+        mask_a,
+    )
+    index = x.device.index
+    stream = _current_stream(0 if index is None else index)
+    if prebound is not None:
+        prebound(grid_x, grid_y, 1, stream, *args)
+    else:
+        launcher(
+            grid_x,
+            grid_y,
+            1,
+            stream,
+            function,
+            metadata,
+            None,
+            None,
+            None,
+            *args,
+        )
 
 
 def _densify(tensor):
@@ -420,18 +707,22 @@ def _densify(tensor):
     return out
 
 
-def _float_projection(x, weight, out_dtype=None, *, precise=False, upcast=False):
-    m, k = x.size(0), x.size(1)
+def _float_projection(
+    x, weight, out_dtype=None, *, precise=False, upcast=False, k=None
+):
+    m = x.size(0)
+    if k is None:
+        k = x.size(1)
     n = weight.size(0)
     out_dtype = x.dtype if out_dtype is None else out_dtype
     if not m or not n or not k:
         return torch.zeros((m, n), device=x.device, dtype=out_dtype)
     if x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise NotImplementedError(f"KDA dense mm does not support {x.dtype}")
-    x = _materialize(x)
-    weight = _materialize(weight)
-    out = torch.empty((m, n), device=x.device, dtype=out_dtype)
     if precise:
+        x = _materialize(x)
+        weight = _materialize(weight)
+        out = torch.empty((m, n), device=x.device, dtype=out_dtype)
         _precise_projection_kernel[(triton.cdiv(m, 8), triton.cdiv(n, 32))](
             x,
             weight,
@@ -450,7 +741,14 @@ def _float_projection(x, weight, out_dtype=None, *, precise=False, upcast=False)
             num_warps=4,
         )
         return out
-    _projection_kernel[(triton.cdiv(m, 32), triton.cdiv(n, 64))](
+    bm, bn, bk, nw, ns = _projection_tiles(m, n, k, x.dtype, upcast)
+    mask_a = m % bm != 0
+    if not x.is_contiguous() and _needs_materialize(x, bk):
+        x = _materialize(x)
+    if not weight.is_contiguous():
+        weight = _materialize(weight)
+    out = torch.empty((m, n), device=x.device, dtype=out_dtype)
+    _launch_projection(
         x,
         weight,
         out,
@@ -463,13 +761,17 @@ def _float_projection(x, weight, out_dtype=None, *, precise=False, upcast=False)
         weight.stride(1),
         out.stride(0),
         out.stride(1),
-        32,
-        64,
-        32,
+        bm,
+        bn,
+        bk,
         upcast or x.dtype == torch.float32,
         upcast,
-        num_warps=4,
-        num_stages=2,
+        not mask_a,
+        n % bn == 0,
+        k % bk == 0,
+        mask_a,
+        nw,
+        ns,
     )
     return out
 
@@ -950,10 +1252,19 @@ def _mm_projection(x, weight):
         or (torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad))
     ):
         return _apply_projection_function(_EnflameProjection, x, weight.mT)
+    if (
+        not torch.compiler.is_compiling()
+        and not torch._C._len_torch_dispatch_stack()
+        and not torch.jit.is_tracing()
+        and x.layout == weight.layout == torch.strided
+        and not isinstance(x, SparseSemiStructuredTensor)
+        and not isinstance(weight, SparseSemiStructuredTensor)
+    ):
+        return general_projection(x, weight)
     return _projection(x, weight)
 
 
-def _record_projection_stream(tensor):
+def _record_projection_stream(tensor, stream=None):
     if torch.compiler.is_compiling():
         from flaggems_vllm.ops.run_kda_projection_overlap import (
             _record_projection_stream as record_shared,
@@ -964,23 +1275,27 @@ def _record_projection_stream(tensor):
     while transforms.is_functorch_wrapped_tensor(tensor):
         tensor = transforms.get_unwrapped(tensor)
     if hasattr(tensor, "record_stream"):
-        tensor.record_stream(torch.cuda.current_stream(tensor.device))
+        if stream is None:
+            stream = torch.cuda.current_stream(tensor.device)
+        tensor.record_stream(stream)
 
 
 @contextmanager
-def _gate_stream(aux, start, done):
+def _gate_stream(aux, start, done, caller=None):
     if aux is None:
         yield
         return
+    prev = caller if caller is not None else torch.cuda.current_stream()
+    torch.cuda.set_stream(aux)
     try:
-        with torch.cuda.stream(aux):
-            start.wait()
-            try:
-                yield
-            finally:
-                done.record()
+        start.wait(aux)
+        try:
+            yield
+        finally:
+            done.record(aux)
     finally:
-        done.wait()
+        torch.cuda.set_stream(prev)
+        done.wait(prev)
 
 
 def _skinny(x, weight):
@@ -999,17 +1314,20 @@ def _skinny(x, weight):
     ):
         raise ValueError("Small-M KDA kernels require aligned dense BF16 storage")
     return _float_projection(
-        _physical(x), _physical(weight), out_dtype=torch.bfloat16, upcast=True
+        _physical(x),
+        _physical(weight),
+        out_dtype=torch.bfloat16,
+        upcast=x.size(0) <= 2,
     )
 
 
 def _small_gate(fab, fb, *, logical_fb):
-    a = _physical(fab[:, :128])
+    a = _physical(fab)
     if logical_fb:
         b = _logical_copy(fb)
     else:
         b = _physical(fb)
-    return _float_projection(a, b, out_dtype=torch.bfloat16, upcast=True)
+    return _float_projection(a, b, out_dtype=torch.bfloat16, upcast=False, k=128)
 
 
 def run_kda_projection_overlap(
@@ -1041,18 +1359,36 @@ def run_kda_projection_overlap(
     ):
         raise ValueError("Small-M KDA kernels require dense BF16 storage")
 
+    if torch.is_autocast_enabled(x.device.type):
+        amp_dtype = torch.get_autocast_dtype(x.device.type)
+    else:
+        amp_dtype = None
+    plain = (
+        amp_dtype is None
+        and not torch.compiler.is_compiling()
+        and not torch._C._are_functorch_transforms_active()
+        and not torch._C._len_torch_dispatch_stack()
+        and not torch.jit.is_tracing()
+        and forward_ad._current_level < 0
+        and not (
+            torch.is_grad_enabled()
+            and (x.requires_grad or weight.requires_grad or fb.requires_grad)
+        )
+    )
+
     def project(a, b):
-        if torch.is_autocast_enabled(a.device.type):
-            dtype = torch.get_autocast_dtype(a.device.type)
-            a = _autocast_operand(a, dtype)
-            b = _autocast_operand(b.mT, dtype).mT
+        if amp_dtype is not None:
+            a = _autocast_operand(a, amp_dtype)
+            b = _autocast_operand(b.mT, amp_dtype).mT
         return _mm_projection(a, b)
 
     start, done = events
+    caller = None
     if aux_stream is not None:
-        start.record()
+        caller = torch.cuda.current_stream(x.device)
+        start.record(caller)
     q = _skinny(x, weight[:6144]) if m <= 2 else project(x, weight[:6144])
-    with _gate_stream(aux_stream, start, done):
+    with _gate_stream(aux_stream, start, done, caller):
         if m == 1:
             fab = _skinny(x, weight[6144:6284])
             if fab.size(1) != 140 or fb.shape != (1536, 128):
@@ -1065,8 +1401,23 @@ def run_kda_projection_overlap(
             g = _small_gate(fab, fb, logical_fb=False)
         else:
             fab = project(x, weight[6144:])
-            g = project(fab[:, :128], fb)
+            if (
+                plain
+                and type(fab) is torch.Tensor
+                and type(fb) is torch.Tensor
+                and fab.layout == torch.strided
+                and fb.layout == torch.strided
+                and fab.dtype == torch.bfloat16
+                and fb.dtype == torch.bfloat16
+                and fab.size(1) >= 128
+                and fb.size(1) == 128
+            ):
+                g = _float_projection(
+                    fab, _physical(fb), out_dtype=torch.bfloat16, k=128
+                )
+            else:
+                g = project(fab[:, :128], fb)
     if aux_stream is not None:
         for value in (fab, g):
-            _record_projection_stream(value)
+            _record_projection_stream(value, caller)
     return q, g, fab[:, 128:140]

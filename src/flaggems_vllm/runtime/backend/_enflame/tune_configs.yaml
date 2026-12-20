@@ -116,3 +116,29 @@ mamba2_decode_reduce:
   - META: {BLOCK: 64, BLOCK_SPLITS: 32}
     num_warps: 4
     num_stages: 1
+
+per_token_quant_int8:
+  - META: {BLOCK_M: 1, VEC_SIZE: 8, ROW_TILES: 1, CONTIGUOUS_ROWS: false, REDUCE_GROUP: 0, QUANT_PARTS: 1}
+    num_warps: 1
+    num_stages: 1
+  - META: {BLOCK_M: 1, VEC_SIZE: 8, ROW_TILES: 1, CONTIGUOUS_ROWS: false, REDUCE_GROUP: 0, QUANT_PARTS: 1}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_M: 1, VEC_SIZE: 8, ROW_TILES: 1, CONTIGUOUS_ROWS: false, REDUCE_GROUP: 0, QUANT_PARTS: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 1, VEC_SIZE: 8, ROW_TILES: 1, CONTIGUOUS_ROWS: false, REDUCE_GROUP: 0, QUANT_PARTS: 1}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_M: 2, VEC_SIZE: 8, ROW_TILES: 1, CONTIGUOUS_ROWS: false, REDUCE_GROUP: 0, QUANT_PARTS: 1}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_M: 4, VEC_SIZE: 8, ROW_TILES: 1, CONTIGUOUS_ROWS: false, REDUCE_GROUP: 0, QUANT_PARTS: 1}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_M: 8, VEC_SIZE: 8, ROW_TILES: 1, CONTIGUOUS_ROWS: false, REDUCE_GROUP: 0, QUANT_PARTS: 1}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_M: 16, VEC_SIZE: 8, ROW_TILES: 1, CONTIGUOUS_ROWS: false, REDUCE_GROUP: 0, QUANT_PARTS: 1}
+    num_warps: 2
+    num_stages: 1

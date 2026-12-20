@@ -297,70 +297,249 @@ def _triton_scores_and_ranks_kernel(
     sampled_token_ids_ptr,
     valid_mask_ptr,
     valid_mask_stride,
+    partials_ptr,
     num_scores,
     vocab_size,
+    splits,
     BLOCK_SIZE: tl.constexpr,
     SCORES_BLOCK_SIZE: tl.constexpr,
     COMPUTE_RANK: tl.constexpr,
     COMPUTE_LOGPROBS: tl.constexpr,
     HAS_MASK: tl.constexpr,
+    MODE: tl.constexpr,
 ):
-    req_idx = tl.program_id(0).to(tl.int64)
-    row_ptr = logits_ptr + req_idx * logits_stride
+    if MODE == 0:
+        req_idx = tl.program_id(0).to(tl.int64)
+        split = tl.program_id(1)
+        row_ptr = logits_ptr + req_idx * logits_stride
 
-    if COMPUTE_RANK:
-        sampled_token_id = tl.load(sampled_token_ids_ptr + req_idx)
-        sampled_logit = tl.load(row_ptr + sampled_token_id)
-        rank = 0
-
-    if COMPUTE_LOGPROBS:
-        max_val = float("-inf")
-        se = 0.0
-
-    for i in range(0, vocab_size, BLOCK_SIZE):
-        block = i + tl.arange(0, BLOCK_SIZE)
-        valid = block < vocab_size
-        logits = tl.load(row_ptr + block, mask=valid, other=float("-inf"))
         if COMPUTE_RANK:
-            rank += tl.sum((valid & (logits >= sampled_logit)).to(tl.int32))
-        if COMPUTE_LOGPROBS:
-            logits = logits.to(tl.float32)
-            next_max = tl.maximum(max_val, tl.max(logits))
-            safe_max = tl.where(next_max == float("-inf"), 0.0, next_max)
-            se = se * tl.exp(max_val - safe_max) + tl.sum(
-                tl.where(valid, tl.exp(logits - safe_max), 0.0)
-            )
-            max_val = next_max
+            sampled_token_id = tl.load(sampled_token_ids_ptr + req_idx)
+            sampled_logit = tl.load(row_ptr + sampled_token_id)
+            rank_vec = tl.zeros([BLOCK_SIZE], dtype=tl.int32)
 
-    if COMPUTE_LOGPROBS:
-        lse = tl.log(se)
-
-    for j in range(0, num_scores, SCORES_BLOCK_SIZE):
-        offsets = j + tl.arange(0, SCORES_BLOCK_SIZE)
-        score_mask = offsets < num_scores
-        ids = tl.load(
-            token_ids_ptr + req_idx * token_ids_stride + offsets,
-            mask=score_mask,
-            other=0,
-        )
-        scores = tl.load(row_ptr + ids, mask=score_mask).to(tl.float32)
         if COMPUTE_LOGPROBS:
-            scores = scores - max_val - lse
-        if HAS_MASK:
-            valid = tl.load(
-                valid_mask_ptr + req_idx * valid_mask_stride + offsets,
+            max_vec = tl.full([BLOCK_SIZE], float("-inf"), tl.float32)
+            sum_vec = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+
+        lane = tl.arange(0, BLOCK_SIZE)
+        num_blocks = tl.cdiv(vocab_size, BLOCK_SIZE)
+        num_iters = (num_blocks - split + splits - 1) // splits
+        for it in range(0, num_iters):
+            block_idx = split + it * splits
+            block = block_idx * BLOCK_SIZE + lane
+            valid = block < vocab_size
+            logits = tl.load(row_ptr + block, mask=valid, other=float("-inf"))
+            if COMPUTE_RANK:
+                rank_vec += (valid & (logits >= sampled_logit)).to(tl.int32)
+            if COMPUTE_LOGPROBS:
+                logits = logits.to(tl.float32)
+                next_max = tl.maximum(max_vec, logits)
+                safe_next = tl.where(next_max == float("-inf"), 0.0, next_max)
+                rescale = tl.where(max_vec == next_max, 1.0, tl.exp(max_vec - next_max))
+                sum_vec = sum_vec * rescale + tl.where(
+                    valid, tl.exp(logits - safe_next), 0.0
+                )
+                max_vec = next_max
+
+        if COMPUTE_LOGPROBS:
+            part_max = tl.max(max_vec, axis=0)
+            safe_part = tl.where(part_max == float("-inf"), 0.0, part_max)
+            part_sum = tl.sum(sum_vec * tl.exp(max_vec - safe_part), axis=0)
+        else:
+            part_max = 0.0
+            part_sum = 0.0
+        if COMPUTE_RANK:
+            part_rank = tl.sum(rank_vec, axis=0).to(tl.float32)
+        else:
+            part_rank = 0.0
+        base = partials_ptr + req_idx * 3 * splits
+        tl.store(base + split, part_max)
+        tl.store(base + splits + split, part_sum)
+        tl.store(base + 2 * splits + split, part_rank)
+    elif MODE == 1:
+        req_idx = tl.program_id(0).to(tl.int64)
+        row_ptr = logits_ptr + req_idx * logits_stride
+        base = partials_ptr + req_idx * 3 * splits
+        cols = tl.arange(0, 64)
+        col_mask = cols < splits
+
+        if COMPUTE_LOGPROBS:
+            p_max = tl.load(base + cols, mask=col_mask, other=float("-inf"))
+            p_sum = tl.load(base + splits + cols, mask=col_mask, other=0.0)
+            global_max = tl.max(p_max, axis=0)
+            safe_max = tl.where(global_max == float("-inf"), 0.0, global_max)
+            total = tl.sum(p_sum * tl.exp(p_max - safe_max), axis=0)
+            lse = tl.log(total)
+
+        for j in range(0, num_scores, SCORES_BLOCK_SIZE):
+            offsets = j + tl.arange(0, SCORES_BLOCK_SIZE)
+            score_mask = offsets < num_scores
+            ids = tl.load(
+                token_ids_ptr + req_idx * token_ids_stride + offsets,
                 mask=score_mask,
-                other=False,
+                other=0,
             )
-            scores = tl.where(valid, scores, float("-inf"))
-        tl.store(output_ptr + req_idx * num_scores + offsets, scores, mask=score_mask)
+            scores = tl.load(row_ptr + ids, mask=score_mask).to(tl.float32)
+            if COMPUTE_LOGPROBS:
+                scores = scores - global_max - lse
+            if HAS_MASK:
+                valid = tl.load(
+                    valid_mask_ptr + req_idx * valid_mask_stride + offsets,
+                    mask=score_mask,
+                    other=False,
+                )
+                scores = tl.where(valid, scores, float("-inf"))
+            tl.store(
+                output_ptr + req_idx * num_scores + offsets, scores, mask=score_mask
+            )
 
-    if COMPUTE_RANK:
-        padded_tail = (
-            vocab_size + ORIGINAL_RANK_BLOCK_SIZE - 1
-        ) // ORIGINAL_RANK_BLOCK_SIZE * ORIGINAL_RANK_BLOCK_SIZE - vocab_size
-        rank += tl.where(sampled_logit == float("-inf"), padded_tail, 0)
-        tl.store(ranks_ptr + req_idx, rank)
+        if COMPUTE_RANK:
+            sampled_token_id = tl.load(sampled_token_ids_ptr + req_idx)
+            sampled_logit = tl.load(row_ptr + sampled_token_id)
+            p_rank = tl.load(base + 2 * splits + cols, mask=col_mask, other=0.0)
+            rank = tl.sum(p_rank, axis=0).to(tl.int64)
+            padded_tail = (
+                vocab_size + ORIGINAL_RANK_BLOCK_SIZE - 1
+            ) // ORIGINAL_RANK_BLOCK_SIZE * ORIGINAL_RANK_BLOCK_SIZE - vocab_size
+            rank += tl.where(sampled_logit == float("-inf"), padded_tail, 0)
+            tl.store(ranks_ptr + req_idx, rank)
+    else:
+        req_idx = tl.program_id(0).to(tl.int64)
+        row_ptr = logits_ptr + req_idx * logits_stride
+
+        if COMPUTE_RANK:
+            sampled_token_id = tl.load(sampled_token_ids_ptr + req_idx)
+            sampled_logit = tl.load(row_ptr + sampled_token_id)
+            rank_vec = tl.zeros([BLOCK_SIZE], dtype=tl.int32)
+
+        if COMPUTE_LOGPROBS:
+            max_vec = tl.full([BLOCK_SIZE], float("-inf"), tl.float32)
+            sum_vec = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+
+        lane = tl.arange(0, BLOCK_SIZE)
+        for i in range(0, vocab_size, BLOCK_SIZE):
+            block = i + lane
+            valid = block < vocab_size
+            logits = tl.load(row_ptr + block, mask=valid, other=float("-inf"))
+            if COMPUTE_RANK:
+                rank_vec += (valid & (logits >= sampled_logit)).to(tl.int32)
+            if COMPUTE_LOGPROBS:
+                logits = logits.to(tl.float32)
+                next_max = tl.maximum(max_vec, logits)
+                safe_next = tl.where(next_max == float("-inf"), 0.0, next_max)
+                rescale = tl.where(max_vec == next_max, 1.0, tl.exp(max_vec - next_max))
+                sum_vec = sum_vec * rescale + tl.where(
+                    valid, tl.exp(logits - safe_next), 0.0
+                )
+                max_vec = next_max
+
+        if COMPUTE_LOGPROBS:
+            global_max = tl.max(max_vec, axis=0)
+            safe_max = tl.where(global_max == float("-inf"), 0.0, global_max)
+            total = tl.sum(sum_vec * tl.exp(max_vec - safe_max), axis=0)
+            lse = tl.log(total)
+
+        for j in range(0, num_scores, SCORES_BLOCK_SIZE):
+            offsets = j + tl.arange(0, SCORES_BLOCK_SIZE)
+            score_mask = offsets < num_scores
+            ids = tl.load(
+                token_ids_ptr + req_idx * token_ids_stride + offsets,
+                mask=score_mask,
+                other=0,
+            )
+            scores = tl.load(row_ptr + ids, mask=score_mask).to(tl.float32)
+            if COMPUTE_LOGPROBS:
+                scores = scores - global_max - lse
+            if HAS_MASK:
+                valid = tl.load(
+                    valid_mask_ptr + req_idx * valid_mask_stride + offsets,
+                    mask=score_mask,
+                    other=False,
+                )
+                scores = tl.where(valid, scores, float("-inf"))
+            tl.store(
+                output_ptr + req_idx * num_scores + offsets, scores, mask=score_mask
+            )
+
+        if COMPUTE_RANK:
+            rank = tl.sum(rank_vec, axis=0).to(tl.int64)
+            padded_tail = (
+                vocab_size + ORIGINAL_RANK_BLOCK_SIZE - 1
+            ) // ORIGINAL_RANK_BLOCK_SIZE * ORIGINAL_RANK_BLOCK_SIZE - vocab_size
+            rank += tl.where(sampled_logit == float("-inf"), padded_tail, 0)
+            tl.store(ranks_ptr + req_idx, rank)
+
+
+def _compute_scores_and_ranks(
+    logits,
+    token_ids,
+    sampled_token_ids,
+    token_ranks,
+    valid_mask,
+    logits_mode,
+):
+    batch_size, vocab_size = logits.shape
+    num_scores = token_ids.shape[1]
+    compute_rank = token_ranks is not None
+    scores = logits.new_empty((batch_size, num_scores), dtype=torch.float32)
+    scores_block_size = min(triton.next_power_of_2(num_scores), _MAX_TOPK_BLOCK)
+    block_size = 4096
+    num_blocks = triton.cdiv(vocab_size, block_size)
+    splits = min(num_blocks, max(1, 48 // max(batch_size, 1)))
+    if not logits_mode and batch_size >= 64 and splits == 1 and num_blocks >= 16:
+        splits = 3
+    partials = (
+        logits.new_empty((batch_size, 3, splits), dtype=torch.float32)
+        if splits > 1
+        else scores
+    )
+    args = (
+        scores,
+        token_ranks if compute_rank else scores,
+        logits,
+        logits.stride(0),
+        token_ids,
+        token_ids.stride(0),
+        sampled_token_ids if compute_rank else token_ids,
+        valid_mask if valid_mask is not None else token_ids,
+        valid_mask.stride(0) if valid_mask is not None else 0,
+        partials,
+        num_scores,
+        vocab_size,
+        splits,
+    )
+    common = dict(
+        BLOCK_SIZE=block_size,
+        SCORES_BLOCK_SIZE=scores_block_size,
+        COMPUTE_RANK=compute_rank,
+        COMPUTE_LOGPROBS=not logits_mode,
+        HAS_MASK=valid_mask is not None,
+    )
+    if splits > 1:
+        _triton_scores_and_ranks_kernel[(batch_size, splits)](
+            *args,
+            MODE=0,
+            num_warps=4,
+            num_stages=1,
+            **common,
+        )
+        _triton_scores_and_ranks_kernel[(batch_size,)](
+            *args,
+            MODE=1,
+            num_warps=4,
+            num_stages=1,
+            **common,
+        )
+    else:
+        _triton_scores_and_ranks_kernel[(batch_size,)](
+            *args,
+            MODE=2,
+            num_warps=4,
+            num_stages=1,
+            **common,
+        )
+    return scores
 
 
 def compute_token_logprobs(
@@ -376,55 +555,42 @@ def compute_token_logprobs(
     batch_size, vocab_size = logits.shape
     assert (sampled_token_ids is None) == (token_ranks is None)
     num_logprobs = token_ids.shape[1]
+    if not HAS_TLE:
+        return _compute_scores_and_ranks(
+            logits,
+            token_ids,
+            sampled_token_ids,
+            token_ranks,
+            valid_mask,
+            logits_mode=False,
+        )
     logprobs = logits.new_empty((batch_size, num_logprobs), dtype=torch.float32)
     # Cap the kernel's per-iteration width so very large num_logprobs requests
     # stream the gather in bounded-size chunks, avoiding excessive mem use.
     topk_block_size = min(triton.next_power_of_2(num_logprobs), _MAX_TOPK_BLOCK)
-    if HAS_TLE:
-        if batch_size < _BATCH_CLUSTER_THRESHOLD:
-            cluster_size = _SMALL_BATCH_CLUSTER_SIZE
-            mesh = _SMALL_BATCH_MESH
-        else:
-            cluster_size = _LARGE_BATCH_CLUSTER_SIZE
-            mesh = _LARGE_BATCH_MESH
-        _tuned_logprob_kernel("logprob_tle_log_softmax", topk_block_size)[
-            (batch_size,)
-        ](
-            logprobs,
-            token_ranks if token_ranks is not None else logprobs,
-            logits,
-            logits.stride(0),
-            token_ids,
-            token_ids.stride(0),
-            sampled_token_ids if sampled_token_ids is not None else token_ids,
-            valid_mask if valid_mask is not None else token_ids,
-            valid_mask.stride(0) if valid_mask is not None else 0,
-            num_logprobs,
-            vocab_size,
-            COMPUTE_RANK=token_ranks is not None,
-            HAS_MASK=valid_mask is not None,
-            mesh=mesh,
-            CLUSTER_SIZE=cluster_size,
-        )
+    if batch_size < _BATCH_CLUSTER_THRESHOLD:
+        cluster_size = _SMALL_BATCH_CLUSTER_SIZE
+        mesh = _SMALL_BATCH_MESH
     else:
-        _tuned_logprob_kernel("logprob_triton_scores_ranks", topk_block_size)[
-            (batch_size,)
-        ](
-            logprobs,
-            token_ranks if token_ranks is not None else logprobs,
-            logits,
-            logits.stride(0),
-            token_ids,
-            token_ids.stride(0),
-            sampled_token_ids if sampled_token_ids is not None else token_ids,
-            valid_mask if valid_mask is not None else token_ids,
-            valid_mask.stride(0) if valid_mask is not None else 0,
-            num_logprobs,
-            vocab_size,
-            COMPUTE_RANK=token_ranks is not None,
-            COMPUTE_LOGPROBS=True,
-            HAS_MASK=valid_mask is not None,
-        )
+        cluster_size = _LARGE_BATCH_CLUSTER_SIZE
+        mesh = _LARGE_BATCH_MESH
+    _tuned_logprob_kernel("logprob_tle_log_softmax", topk_block_size)[(batch_size,)](
+        logprobs,
+        token_ranks if token_ranks is not None else logprobs,
+        logits,
+        logits.stride(0),
+        token_ids,
+        token_ids.stride(0),
+        sampled_token_ids if sampled_token_ids is not None else token_ids,
+        valid_mask if valid_mask is not None else token_ids,
+        valid_mask.stride(0) if valid_mask is not None else 0,
+        num_logprobs,
+        vocab_size,
+        COMPUTE_RANK=token_ranks is not None,
+        HAS_MASK=valid_mask is not None,
+        mesh=mesh,
+        CLUSTER_SIZE=cluster_size,
+    )
     return logprobs
 
 
@@ -464,29 +630,55 @@ def _topk_chunk_candidates_kernel(
     candidates_ptr,
     num_chunks,
     vocab_size,
-    TOPK_PAD: tl.constexpr,
+    num_topk,
+    sampled_ptr,
+    partials_ptr,
+    FUSED: tl.constexpr,
+    COMPUTE_LOGPROBS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     row = tl.program_id(0)
     chunk = tl.program_id(1)
-    offsets = chunk * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    lane = tl.arange(0, BLOCK_SIZE)
+    offsets = chunk * BLOCK_SIZE + lane
+    valid = offsets < vocab_size
     values = tl.load(
         logits_ptr + row * logits_stride + offsets,
-        mask=offsets < vocab_size,
+        mask=valid,
         other=float("-inf"),
     ).to(tl.float32)
-    packed = _pack_descending_sort_key(values, offsets)
-    packed = tl.where(offsets < vocab_size, packed, 0)
-    if TOPK_PAD == 1:
-        selected = tl.max(packed)
-        tl.store(candidates_ptr + row * num_chunks + chunk, selected)
-    else:
-        selected = tl.topk(packed, TOPK_PAD)
-        positions = tl.arange(0, TOPK_PAD)
-        tl.store(
-            candidates_ptr + (row * num_chunks + chunk) * TOPK_PAD + positions,
-            selected,
+    if FUSED:
+        row_ptr = logits_ptr + row.to(tl.int64) * logits_stride
+        sampled_id = tl.load(sampled_ptr + row)
+        sampled_logit = tl.load(row_ptr + sampled_id).to(tl.float32)
+        chunk_rank = tl.sum((valid & (values >= sampled_logit)).to(tl.int32), axis=0)
+        base = partials_ptr + row * 3 * num_chunks
+        tl.store(base + 2 * num_chunks + chunk, chunk_rank.to(tl.float32))
+        if COMPUTE_LOGPROBS:
+            chunk_max = tl.max(tl.where(valid, values, float("-inf")), axis=0)
+            safe_max = tl.where(chunk_max == float("-inf"), 0.0, chunk_max)
+            chunk_sum = tl.sum(tl.where(valid, tl.exp(values - safe_max), 0.0), axis=0)
+            tl.store(base + chunk, chunk_max)
+            tl.store(base + num_chunks + chunk, chunk_sum)
+    value_bits: tl.constexpr = 32
+    value_mask = tl.full((), (1 << value_bits) - 1, tl.uint32)
+    sign_bit = tl.full((), 1 << (value_bits - 1), tl.uint32)
+    bits = values.to(tl.uint32, bitcast=True)
+    flip = tl.where(bits & sign_bit != 0, value_mask, sign_bit)
+    value_key = bits ^ flip
+    active = valid
+    out_base = candidates_ptr + (row * num_chunks + chunk) * num_topk
+    for j in range(0, num_topk):
+        active_keys = tl.where(active, value_key, 0)
+        best_key = tl.max(active_keys, axis=0)
+        best_tok = tl.min(
+            tl.where(active & (value_key == best_key), offsets, 2147483647),
+            axis=0,
         )
+        token_key = value_mask - best_tok.to(tl.uint32)
+        packed = (best_key.to(tl.uint64) << value_bits) | token_key.to(tl.uint64)
+        tl.store(out_base + j, packed)
+        active = active & (offsets != best_tok)
 
 
 @triton.jit
@@ -494,11 +686,20 @@ def _topk_merge_candidates_kernel(
     candidates_ptr,
     output_ptr,
     sampled_ptr,
-    num_chunks,
+    logits_ptr,
+    logits_stride,
+    partials_ptr,
+    scores_ptr,
+    ranks_ptr,
+    num_candidates,
     num_topk,
-    TOPK_PAD: tl.constexpr,
+    vocab_size,
+    num_chunks,
     MERGE_SIZE: tl.constexpr,
+    PARTIAL_PAD: tl.constexpr,
     PACK_SAMPLED: tl.constexpr,
+    FUSED: tl.constexpr,
+    COMPUTE_LOGPROBS: tl.constexpr,
 ):
     row = tl.program_id(0)
     if PACK_SAMPLED:
@@ -506,31 +707,50 @@ def _topk_merge_candidates_kernel(
             output_ptr + row * (num_topk + 1),
             tl.load(sampled_ptr + row),
         )
+    if FUSED:
+        row_ptr = logits_ptr + row.to(tl.int64) * logits_stride
+        sampled_id = tl.load(sampled_ptr + row)
+        sampled_logit = tl.load(row_ptr + sampled_id).to(tl.float32)
+        base = partials_ptr + row * 3 * num_chunks
+        cols = tl.arange(0, PARTIAL_PAD)
+        col_mask = cols < num_chunks
+        p_rank = tl.load(base + 2 * num_chunks + cols, mask=col_mask, other=0.0)
+        rank = tl.sum(p_rank, axis=0).to(tl.int64)
+        padded_tail = (
+            vocab_size + ORIGINAL_RANK_BLOCK_SIZE - 1
+        ) // ORIGINAL_RANK_BLOCK_SIZE * ORIGINAL_RANK_BLOCK_SIZE - vocab_size
+        rank += tl.where(sampled_logit == float("-inf"), padded_tail, 0)
+        tl.store(ranks_ptr + row, rank)
+        global_max = 0.0
+        lse = 0.0
+        if COMPUTE_LOGPROBS:
+            p_max = tl.load(base + cols, mask=col_mask, other=float("-inf"))
+            p_sum = tl.load(base + num_chunks + cols, mask=col_mask, other=0.0)
+            global_max = tl.max(p_max, axis=0)
+            safe_max = tl.where(global_max == float("-inf"), 0.0, global_max)
+            total = tl.sum(p_sum * tl.exp(p_max - safe_max), axis=0)
+            lse = tl.log(total)
+            sampled_score = sampled_logit - global_max - lse
+        else:
+            sampled_score = sampled_logit
+        tl.store(scores_ptr + row * (num_topk + 1), sampled_score)
     positions = tl.arange(0, MERGE_SIZE)
     candidates = tl.load(
-        candidates_ptr + row * num_chunks * TOPK_PAD + positions,
-        mask=positions < num_chunks * TOPK_PAD,
+        candidates_ptr + row * num_candidates + positions,
+        mask=positions < num_candidates,
         other=0,
     )
-    if TOPK_PAD == 1:
-        selected = tl.max(candidates)
+    out_base = output_ptr + row * (num_topk + PACK_SAMPLED) + PACK_SAMPLED
+    for j in range(0, num_topk):
+        selected = tl.max(candidates, axis=0)
         token_id = _token_id_from_sort_key(selected)
-        tl.store(
-            output_ptr + row * (num_topk + PACK_SAMPLED) + PACK_SAMPLED,
-            token_id.to(tl.int64),
-        )
-    else:
-        selected = tl.topk(candidates, TOPK_PAD)
-        topk_positions = tl.arange(0, TOPK_PAD)
-        token_ids = _token_id_from_sort_key(selected)
-        tl.store(
-            output_ptr
-            + row * (num_topk + PACK_SAMPLED)
-            + PACK_SAMPLED
-            + topk_positions,
-            token_ids.to(tl.int64),
-            mask=topk_positions < num_topk,
-        )
+        tl.store(out_base + j, token_id)
+        if FUSED:
+            score = _value_from_sort_key(selected)
+            if COMPUTE_LOGPROBS:
+                score = score - global_max - lse
+            tl.store(scores_ptr + row * (num_topk + 1) + 1 + j, score)
+        candidates = tl.where(candidates == selected, 0, candidates)
 
 
 @triton.jit
@@ -800,33 +1020,77 @@ def _sort_selected_topk_indices_kernel(
     num_topk,
     SORT_SIZE: tl.constexpr,
     PACK_SAMPLED: tl.constexpr,
+    TILE: tl.constexpr,
 ):
     row = tl.program_id(0)
-    if PACK_SAMPLED:
-        tl.store(
-            output_ptr + row * (num_topk + 1),
-            tl.load(sampled_ptr + row),
+    tile_id = tl.program_id(1)
+    if SORT_SIZE <= 2048:
+        if PACK_SAMPLED and tile_id == 0:
+            tl.store(
+                output_ptr + row * (num_topk + 1),
+                tl.load(sampled_ptr + row),
+            )
+        positions = tl.arange(0, SORT_SIZE)
+        pos_mask = positions < num_topk
+        ids = tl.load(
+            selected_ptr + row * num_topk + positions,
+            mask=pos_mask,
+            other=0,
         )
-    positions = tl.arange(0, SORT_SIZE)
-    ids = tl.load(
-        selected_ptr + row * num_topk + positions,
-        mask=positions < num_topk,
-        other=0,
-    )
-    values = tl.load(
-        logits_ptr + row * logits_stride + ids,
-        mask=positions < num_topk,
-        other=float("-inf"),
-    ).to(tl.float32)
-    packed = _pack_descending_sort_key(values, ids)
-    packed = tl.where(positions < num_topk, packed, 0)
-    ordered = tl.sort(packed, descending=True)
-    token_ids = _token_id_from_sort_key(ordered)
-    tl.store(
-        output_ptr + row * (num_topk + PACK_SAMPLED) + PACK_SAMPLED + positions,
-        token_ids.to(tl.int64),
-        mask=positions < num_topk,
-    )
+        values = tl.load(
+            logits_ptr + row * logits_stride + ids,
+            mask=pos_mask,
+            other=float("-inf"),
+        ).to(tl.float32)
+        keys = _pack_descending_sort_key(values, ids)
+        keys = tl.where(pos_mask, keys, 0)
+        my_positions = tile_id * TILE + tl.arange(0, TILE)
+        my_mask = my_positions < num_topk
+        my_ids = tl.load(
+            selected_ptr + row * num_topk + my_positions,
+            mask=my_mask,
+            other=0,
+        )
+        my_values = tl.load(
+            logits_ptr + row * logits_stride + my_ids,
+            mask=my_mask,
+            other=float("-inf"),
+        ).to(tl.float32)
+        my_keys = _pack_descending_sort_key(my_values, my_ids)
+        greater = (keys[None, :] > my_keys[:, None]) & pos_mask[None, :]
+        ranks = tl.sum(greater.to(tl.int32), axis=1)
+        token_ids = _token_id_from_sort_key(my_keys)
+        tl.store(
+            output_ptr + row * (num_topk + PACK_SAMPLED) + PACK_SAMPLED + ranks,
+            token_ids,
+            mask=my_mask,
+        )
+    else:
+        if PACK_SAMPLED:
+            tl.store(
+                output_ptr + row * (num_topk + 1),
+                tl.load(sampled_ptr + row),
+            )
+        positions = tl.arange(0, SORT_SIZE)
+        ids = tl.load(
+            selected_ptr + row * num_topk + positions,
+            mask=positions < num_topk,
+            other=0,
+        )
+        values = tl.load(
+            logits_ptr + row * logits_stride + ids,
+            mask=positions < num_topk,
+            other=float("-inf"),
+        ).to(tl.float32)
+        packed = _pack_descending_sort_key(values, ids)
+        packed = tl.where(positions < num_topk, packed, 0)
+        ordered = tl.sort(packed, descending=True)
+        token_ids = _token_id_from_sort_key(ordered)
+        tl.store(
+            output_ptr + row * (num_topk + PACK_SAMPLED) + PACK_SAMPLED + positions,
+            token_ids.to(tl.int64),
+            mask=positions < num_topk,
+        )
 
 
 def _topk_indices(
@@ -843,35 +1107,66 @@ def _topk_indices(
     pack_sampled = sampled_token_ids is not None
     if k <= 32:
         batch_size = logits.shape[0]
-        block_size = 1024
-        topk_pad = triton.next_power_of_2(k)
+        block_size = (
+            4096 if vocab_size > 2048 else max(1024, triton.next_power_of_2(vocab_size))
+        )
         num_chunks = triton.cdiv(vocab_size, block_size)
+        num_candidates = num_chunks * k
+        fused = fused_scores is not None and fused_ranks is not None and pack_sampled
+        compute_logprobs = fused and fused_logprobs
         candidates = torch.empty(
-            (batch_size, num_chunks * topk_pad),
+            (batch_size, num_candidates),
             dtype=torch.uint64,
             device=logits.device,
         )
         indices = torch.empty(
             (batch_size, k + pack_sampled), dtype=torch.int64, device=logits.device
         )
+        sampled_arg = sampled_token_ids if pack_sampled else indices
+        partials = (
+            torch.empty(
+                (batch_size, 3, num_chunks),
+                dtype=torch.float32,
+                device=logits.device,
+            )
+            if fused
+            else candidates
+        )
+        scores_arg = fused_scores if fused else indices
+        ranks_arg = fused_ranks if fused else indices
         _topk_chunk_candidates_kernel[(batch_size, num_chunks)](
             logits,
             logits.stride(0),
             candidates,
             num_chunks,
             vocab_size,
-            TOPK_PAD=topk_pad,
+            k,
+            sampled_arg,
+            partials,
+            FUSED=fused,
+            COMPUTE_LOGPROBS=compute_logprobs,
             BLOCK_SIZE=block_size,
+            num_warps=4,
         )
         _topk_merge_candidates_kernel[(batch_size,)](
             candidates,
             indices,
-            sampled_token_ids if pack_sampled else indices,
-            num_chunks,
+            sampled_arg,
+            logits,
+            logits.stride(0),
+            partials,
+            scores_arg,
+            ranks_arg,
+            num_candidates,
             k,
-            TOPK_PAD=topk_pad,
-            MERGE_SIZE=triton.next_power_of_2(num_chunks * topk_pad),
+            vocab_size,
+            num_chunks,
+            MERGE_SIZE=triton.next_power_of_2(max(2, num_candidates)),
+            PARTIAL_PAD=triton.next_power_of_2(max(2, num_chunks)),
             PACK_SAMPLED=pack_sampled,
+            FUSED=fused,
+            COMPUTE_LOGPROBS=compute_logprobs,
+            num_warps=4,
         )
         return indices
     if k < vocab_size and k <= 16384:
@@ -912,21 +1207,25 @@ def _topk_indices(
             selection_logits.stride(1),
             k,
         )
-        _sort_selected_topk_indices_kernel[(batch_size,)](
+        sort_size = triton.next_power_of_2(k)
+        rank_tile = 32
+        rank_tiles = triton.cdiv(k, rank_tile) if sort_size <= 2048 else 1
+        _sort_selected_topk_indices_kernel[(batch_size, rank_tiles)](
             selection_logits,
             selection_logits.stride(0),
             selected,
             indices,
             sampled_token_ids if pack_sampled else indices,
             k,
-            SORT_SIZE=triton.next_power_of_2(k),
+            SORT_SIZE=sort_size,
             PACK_SAMPLED=pack_sampled,
-            num_warps=8,
+            TILE=rank_tile,
+            num_warps=4 if sort_size <= 2048 else 8,
         )
         return indices
     if k <= vocab_size:
         batch_size = logits.shape[0]
-        sort_chunk = 1024 if batch_size < _BATCH_CLUSTER_THRESHOLD else 512
+        sort_chunk = 512
         num_chunks = triton.cdiv(vocab_size, sort_chunk)
         padded_chunks = triton.next_power_of_2(num_chunks)
         sorted_stride = padded_chunks * sort_chunk
@@ -961,15 +1260,9 @@ def _topk_indices(
             num_warps=8,
         )
         run_size = sort_chunk
-        if sorted_stride >= 8 * sort_chunk:
-            _merge_four_sorted_runs_kernel[
-                (batch_size, sorted_stride // (4 * sort_chunk))
-            ](source, destination, sorted_stride, RUN_SIZE=sort_chunk, num_warps=8)
-            source, destination = destination, source
-            run_size = 4 * sort_chunk
         while run_size < sorted_stride:
             final = run_size * 2 >= sorted_stride
-            _merge_sorted_token_runs_kernel[(batch_size, triton.cdiv(vocab_size, 128))](
+            _merge_sorted_token_runs_kernel[(batch_size, triton.cdiv(vocab_size, 256))](
                 source,
                 destination,
                 indices,
@@ -984,13 +1277,14 @@ def _topk_indices(
                 k,
                 RUN_SIZE=run_size,
                 SEARCH_STEPS=run_size.bit_length() + 1,
-                BLOCK_SIZE=128,
+                BLOCK_SIZE=256,
                 PACK_SAMPLED=pack_sampled,
                 FINAL=final,
                 FUSED_LOGITS=fused_scores is not None and not fused_logprobs,
                 FUSED_LOGPROBS=fused_logprobs,
                 NUM_CHUNKS=num_chunks,
                 LSE_BLOCK=triton.next_power_of_2(num_chunks),
+                num_warps=2,
             )
             if not final:
                 source, destination = destination, source
@@ -1033,22 +1327,31 @@ def compute_topk_scores(
         and num_logprobs == vocab_size
         and vocab_size > (1024 if batch_size < _BATCH_CLUSTER_THRESHOLD else 512)
     )
+    fused_small = (
+        max_per_req_token_ids == 0
+        and not fused_full
+        and 0 < num_logprobs <= 32
+        and batch_size <= 4
+    )
     if fused_full:
         scores = logits.new_empty((batch_size, vocab_size + 1), dtype=torch.float32)
+    elif fused_small:
+        scores = logits.new_empty((batch_size, num_logprobs + 1), dtype=torch.float32)
 
     if max_per_req_token_ids == 0:
         # Fast path: no request asked for custom logprob_token_ids.
         logprob_token_ids = sampled_token_ids.unsqueeze(-1)
         if num_logprobs > 0:
+            fused = fused_full or fused_small
             logprob_token_ids = _topk_indices(
                 logits,
                 num_logprobs,
                 sampled_token_ids,
-                scores if fused_full else None,
-                token_ranks if fused_full else None,
-                fused_logprobs=fused_full and not logits_mode,
+                scores if fused else None,
+                token_ranks if fused else None,
+                fused_logprobs=(not logits_mode) if fused else False,
             )
-        if not logits_mode and not fused_full:
+        if not logits_mode and not fused_full and not fused_small:
             scores = compute_token_logprobs(
                 logits, logprob_token_ids, sampled_token_ids, token_ranks
             )
@@ -1094,11 +1397,20 @@ def compute_topk_scores(
                 token_ranks,
                 valid_mask,
             )
-    if logits_mode and not fused_full:
-        num_scores = logprob_token_ids.shape[1]
-        scores = logits.new_empty((batch_size, num_scores), dtype=torch.float32)
-        scores_block_size = min(triton.next_power_of_2(num_scores), _MAX_TOPK_BLOCK)
-        if HAS_TLE:
+    if logits_mode and not fused_full and not fused_small:
+        if not HAS_TLE:
+            scores = _compute_scores_and_ranks(
+                logits,
+                logprob_token_ids,
+                sampled_token_ids,
+                token_ranks,
+                valid_mask if max_per_req_token_ids else None,
+                logits_mode=True,
+            )
+        else:
+            num_scores = logprob_token_ids.shape[1]
+            scores = logits.new_empty((batch_size, num_scores), dtype=torch.float32)
+            scores_block_size = min(triton.next_power_of_2(num_scores), _MAX_TOPK_BLOCK)
             if batch_size < _BATCH_CLUSTER_THRESHOLD:
                 cluster_size = _SMALL_BATCH_CLUSTER_SIZE
                 mesh = _SMALL_BATCH_MESH
@@ -1122,25 +1434,6 @@ def compute_topk_scores(
                 HAS_MASK=max_per_req_token_ids > 0,
                 mesh=mesh,
                 CLUSTER_SIZE=cluster_size,
-            )
-        else:
-            _tuned_logprob_kernel("logprob_triton_scores_ranks", scores_block_size)[
-                (batch_size,)
-            ](
-                scores,
-                token_ranks,
-                logits,
-                logits.stride(0),
-                logprob_token_ids,
-                logprob_token_ids.stride(0),
-                sampled_token_ids,
-                valid_mask if max_per_req_token_ids else logprob_token_ids,
-                valid_mask.stride(0) if max_per_req_token_ids else 0,
-                num_scores,
-                vocab_size,
-                COMPUTE_RANK=True,
-                COMPUTE_LOGPROBS=False,
-                HAS_MASK=max_per_req_token_ids > 0,
             )
     output_fields = dict(
         logprob_token_ids=logprob_token_ids,

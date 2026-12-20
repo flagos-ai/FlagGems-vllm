@@ -221,23 +221,21 @@ def fp8_fp4_paged_mqa_logits_graph(
     if capacity == 0:
         return logits
     block_kv, num_blocks = _select_block_kv(capacity, page_size)
-    q_u8 = q_values.view(torch.uint8)
+    q_main = q_values.view(torch.uint8) if is_fp4 else q_values
+    kv_fp8 = kv_cache.view(torch.float8_e4m3fn)
     # A no-copy bitcast exposes each page's trailing per-token FP32 scales.
     kv_scales = kv_cache.view(torch.float32)
-    # Same 3D row decomposition + num_warps=1 as the enflame legacy host's
+    num_tiles = triton.cdiv(capacity, block_kv)
+    merge_next = next_n == 2 and block_tables.ndim == 2 and not is_fp4
+    n_units = batch if merge_next else rows
+    # Same row-in-x decomposition + num_warps=1 as the enflame legacy host's
     # zero-copy dispatch, so the graph-vs-legacy comparison stays bit-identical
     # wherever the legacy direct path fires (atol=0 contract in the tests) and
     # rows beyond the 255 grid.y hardware limit stay launchable (TCC-3084).
-    _mqa_logits_kernel[
-        (
-            triton.cdiv(capacity, block_kv),
-            min(rows, 255),
-            triton.cdiv(rows, 255),
-        )
-    ](
-        q_u8,
-        q_scale if is_fp4 else q_u8,
-        kv_cache,
+    _mqa_logits_kernel[(min(n_units * num_tiles, 48),)](
+        q_main,
+        q_scale if is_fp4 else q_main,
+        kv_fp8,
         kv_scales,
         weights,
         block_tables,
@@ -253,7 +251,9 @@ def fp8_fp4_paged_mqa_logits_graph(
         num_phys_blocks=kv_cache.shape[0],
         stride_q_row=heads * q_dim,
         stride_qs_row=heads,
-        stride_kv_flat=head_dim,
+        stride_kv_page=kv_cache.stride(0),
+        scale_page_stride=kv_cache.stride(0) // 4,
+        scale_tok_offset=page_size * head_dim // 4,
         stride_bt_row=block_tables.stride(0),
         stride_out_row=max_model_len,
         stride_w_row=weights.stride(0),
@@ -261,9 +261,9 @@ def fp8_fp4_paged_mqa_logits_graph(
         BLOCK_D=128,
         NUM_BLOCKS=num_blocks,
         IS_MXFP4=is_fp4,
-        PAGED_KV=True,
+        MERGE_NEXT=merge_next,
+        CLEAN_LOGITS=bool(clean_logits),
         NEXT_N=next_n,
-        stride_kv_page=kv_cache.stride(0),
         stride_ctx_batch=context_lens.stride(0),
         stride_ctx_next=context_lens.stride(1) if context_lens.ndim == 2 else 0,
         stride_bt_next=block_tables.stride(1) if block_tables.ndim == 3 else 0,

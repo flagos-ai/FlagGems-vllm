@@ -89,6 +89,7 @@ def test_sparse_attn_sharedkv_rejects_cpu():
 
         stubbed = []
         for name in (
+            "triton.extension",
             "triton.extension.buffer",
             "triton.extension.buffer.language",
             "triton.language.extra.cann",
@@ -105,6 +106,10 @@ def test_sparse_attn_sharedkv_rejects_cpu():
                 mod.__spec__ = importlib.machinery.ModuleSpec(name, None)
                 sys.modules[name] = mod
                 stubbed.append(name)
+                parent_name, _, child_name = name.rpartition(".")
+                parent = sys.modules.get(parent_name)
+                if parent is not None and not hasattr(parent, child_name):
+                    setattr(parent, child_name, mod)
         if "triton.runtime.libentry" not in sys.modules:
             try:
                 missing_libentry = (

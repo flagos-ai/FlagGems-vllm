@@ -26,13 +26,15 @@ logger = logging.getLogger(__name__)
 # grid = (m, b)  — one program per (seq_pos, batch), handles ALL heads
 # Aligned with tilelang version: uses tl.dot (GEMM) instead of vector dot
 # ---------------------------------------------------------------------------
-@triton.jit
+@triton.jit(do_not_specialize=["scale", "topk", "H_ACTUAL"])
 def sparse_attn_triton_kernel(
     Q,  # (b, m, h, d)  bf16
     KV,  # (b, n, d)     bf16
     O,  # (b, m, h, d)  bf16
     attn_sink,  # (h,)          fp32
     topk_idxs,  # (b, m, topk)  int32
+    partial_o,
+    partial_ml,
     stride_qb,
     stride_qm,
     stride_qh,
@@ -50,18 +52,62 @@ def sparse_attn_triton_kernel(
     scale,
     topk,
     H_ACTUAL,
+    M_LEN,
+    ROWS_PER_SPLIT,
     BLOCK: tl.constexpr,
     D: tl.constexpr,
     H: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+    COMBINE: tl.constexpr,
 ):
     pid_m = tl.program_id(0)
     pid_b = tl.program_id(1)
-
-    # ---- load Q matrix: (H, D) — all heads at once ----
-    q_base = Q + pid_b * stride_qb + pid_m * stride_qm
+    pid_s = tl.program_id(2)
     offs_h = tl.arange(0, H)
     offs_d = tl.arange(0, D)
     h_mask = offs_h < H_ACTUAL
+
+    if COMBINE:
+        row = pid_b * M_LEN + pid_m
+        m_all = tl.full([H], float("-inf"), dtype=tl.float32)
+        l_all = tl.zeros([H], dtype=tl.float32)
+        o_all = tl.zeros([H, D], dtype=tl.float32)
+        for s in tl.static_range(NUM_SPLITS):
+            base = s * ROWS_PER_SPLIT + row
+            m_s = tl.load(
+                partial_ml + base * (2 * H_ACTUAL) + offs_h,
+                mask=h_mask,
+                other=0.0,
+            )
+            l_s = tl.load(
+                partial_ml + base * (2 * H_ACTUAL) + H_ACTUAL + offs_h,
+                mask=h_mask,
+                other=0.0,
+            )
+            o_s = tl.load(
+                partial_o
+                + base * (H_ACTUAL * D)
+                + offs_h[:, None] * D
+                + offs_d[None, :],
+                mask=h_mask[:, None],
+                other=0.0,
+            )
+            new_max = tl.maximum(m_all, m_s)
+            corr_all = tl.exp(m_all - new_max)
+            corr_s = tl.exp(m_s - new_max)
+            o_all = o_all * corr_all[:, None] + o_s * corr_s[:, None]
+            l_all = l_all * corr_all + l_s * corr_s
+            m_all = new_max
+        sink_vals = tl.load(attn_sink + offs_h, mask=h_mask, other=0.0)
+        l_all = l_all + tl.exp(sink_vals - m_all)
+        o_all = o_all / l_all[:, None]
+        o_base = O + pid_b * stride_ob + pid_m * stride_om
+        o_ptrs = o_base + offs_h[:, None] * stride_oh + offs_d[None, :] * stride_od
+        tl.store(o_ptrs, o_all.to(tl.bfloat16), mask=h_mask[:, None])
+        return
+
+    # ---- load Q matrix: (H, D) - all heads at once ----
+    q_base = Q + pid_b * stride_qb + pid_m * stride_qm
     q_ptrs = q_base + offs_h[:, None] * stride_qh + offs_d[None, :] * stride_qd
     q_block = tl.load(q_ptrs, mask=h_mask[:, None], other=0.0)  # (H, D) bf16
 
@@ -77,7 +123,7 @@ def sparse_attn_triton_kernel(
     num_blocks = (topk + BLOCK - 1) // BLOCK
     offs_blk = tl.arange(0, BLOCK)
 
-    for t in range(num_blocks):
+    for t in range(pid_s, num_blocks, NUM_SPLITS):
         # -- gather indices --
         raw_offs = t * BLOCK + offs_blk  # (BLOCK,)
         idx_mask = raw_offs < topk
@@ -87,10 +133,11 @@ def sparse_attn_triton_kernel(
         valid_mask = idxs != -1  # (BLOCK,)
 
         # -- gather KV block: (BLOCK, D) --
-        kv_ptrs = kv_base + idxs[:, None] * stride_kvn + offs_d[None, :] * stride_kvd
-        kv_block = tl.load(
-            kv_ptrs, mask=valid_mask[:, None], other=0.0
-        )  # (BLOCK, D) bf16
+        idxs_safe = tl.where(valid_mask, idxs, 0)
+        kv_ptrs = (
+            kv_base + idxs_safe[:, None] * stride_kvn + offs_d[None, :] * stride_kvd
+        )
+        kv_block = tl.load(kv_ptrs)  # (BLOCK, D) bf16
 
         # -- scores: Q @ KV^T -> (H, BLOCK) via GEMM --
         acc_s = tl.dot(q_block, tl.trans(kv_block))  # (H, D) @ (D, BLOCK) = (H, BLOCK)
@@ -107,23 +154,38 @@ def sparse_attn_triton_kernel(
         p = tl.exp(acc_s - scores_max[:, None])  # (H, BLOCK)
 
         # -- accumulate output: acc_o = acc_o * correction + P @ KV --
-        acc_o = acc_o * correction[:, None]
-        acc_o += tl.dot(p.to(tl.bfloat16), kv_block)  # (H, BLOCK) @ (BLOCK, D) = (H, D)
+        acc_o = tl.dot(
+            p.to(tl.bfloat16), kv_block, acc_o * correction[:, None]
+        )  # (H, BLOCK) @ (BLOCK, D) = (H, D)
 
         scores_sum = tl.sum(p, axis=1)  # (H,)
         sum_exp = sum_exp * correction + scores_sum
 
-    # ---- incorporate attn_sink ----
-    sink_vals = tl.load(attn_sink + offs_h, mask=h_mask, other=0.0)  # (H,)
-    sum_exp = sum_exp + tl.exp(sink_vals - scores_max)
+    if NUM_SPLITS == 1:
+        # ---- incorporate attn_sink ----
+        sink_vals = tl.load(attn_sink + offs_h, mask=h_mask, other=0.0)  # (H,)
+        sum_exp = sum_exp + tl.exp(sink_vals - scores_max)
 
-    # ---- normalize ----
-    acc_o = acc_o / sum_exp[:, None]
+        # ---- normalize ----
+        acc_o = acc_o / sum_exp[:, None]
 
-    # ---- store output: (H, D) ----
-    o_base = O + pid_b * stride_ob + pid_m * stride_om
-    o_ptrs = o_base + offs_h[:, None] * stride_oh + offs_d[None, :] * stride_od
-    tl.store(o_ptrs, acc_o.to(tl.bfloat16), mask=h_mask[:, None])
+        # ---- store output: (H, D) ----
+        o_base = O + pid_b * stride_ob + pid_m * stride_om
+        o_ptrs = o_base + offs_h[:, None] * stride_oh + offs_d[None, :] * stride_od
+        tl.store(o_ptrs, acc_o.to(tl.bfloat16), mask=h_mask[:, None])
+    else:
+        row = pid_s * ROWS_PER_SPLIT + pid_b * M_LEN + pid_m
+        tl.store(
+            partial_o + row * (H_ACTUAL * D) + offs_h[:, None] * D + offs_d[None, :],
+            acc_o,
+            mask=h_mask[:, None],
+        )
+        tl.store(partial_ml + row * (2 * H_ACTUAL) + offs_h, scores_max, mask=h_mask)
+        tl.store(
+            partial_ml + row * (2 * H_ACTUAL) + H_ACTUAL + offs_h,
+            sum_exp,
+            mask=h_mask,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -139,36 +201,66 @@ def sparse_attn_triton(
     b, m, h, d = q.shape
     topk = topk_idxs.shape[-1]
     o = torch.empty_like(q)
-    BLOCK = 32
+    BLOCK = 128
     h_padded = max(16, triton.next_power_of_2(h))
+    rows = m * b
+    num_blocks = (topk + BLOCK - 1) // BLOCK
+    if rows <= 16 and num_blocks >= 4:
+        splits = 4
+    elif rows < 48 and num_blocks >= 2:
+        splits = 2
+    else:
+        splits = 1
+    if splits > 1:
+        partial_o = torch.empty(
+            (splits * rows, h, d), dtype=torch.float32, device=q.device
+        )
+        partial_ml = torch.empty(
+            (splits * rows, 2, h), dtype=torch.float32, device=q.device
+        )
+    else:
+        partial_o = o
+        partial_ml = o
 
-    grid = (m, b)  # each program handles ALL h heads
-    sparse_attn_triton_kernel[grid](
-        q,
-        kv,
-        o,
-        attn_sink,
-        topk_idxs,
-        q.stride(0),
-        q.stride(1),
-        q.stride(2),
-        q.stride(3),
-        kv.stride(0),
-        kv.stride(1),
-        kv.stride(2),
-        o.stride(0),
-        o.stride(1),
-        o.stride(2),
-        o.stride(3),
-        topk_idxs.stride(0),
-        topk_idxs.stride(1),
-        topk_idxs.stride(2),
-        softmax_scale,
-        topk,
-        h,
-        BLOCK=BLOCK,
-        D=d,
-        H=h_padded,
-        num_warps=8,  # 256 threads, matching tilelang
-    )
+    def _launch(grid, combine):
+        sparse_attn_triton_kernel[grid](
+            q,
+            kv,
+            o,
+            attn_sink,
+            topk_idxs,
+            partial_o,
+            partial_ml,
+            q.stride(0),
+            q.stride(1),
+            q.stride(2),
+            q.stride(3),
+            kv.stride(0),
+            kv.stride(1),
+            kv.stride(2),
+            o.stride(0),
+            o.stride(1),
+            o.stride(2),
+            o.stride(3),
+            topk_idxs.stride(0),
+            topk_idxs.stride(1),
+            topk_idxs.stride(2),
+            softmax_scale,
+            topk,
+            h,
+            m,
+            rows,
+            BLOCK=BLOCK,
+            D=d,
+            H=h_padded,
+            NUM_SPLITS=splits,
+            COMBINE=combine,
+            num_warps=1,
+        )
+
+    if splits > 1:
+        _launch((m, b, splits), False)
+        _launch((m, b), True)
+    else:
+        _launch((m, b), False)
     return o
