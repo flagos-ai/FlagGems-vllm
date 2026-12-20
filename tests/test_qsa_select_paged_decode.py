@@ -90,7 +90,10 @@ if not _HAS_DEVICE:
 
 PAGE_SIZE = 16
 HEAD_DIM = 128
-DTYPES = (torch.bfloat16, torch.float8_e4m3fn)
+
+_NVIDIA_FP8_UNSUPPORTED = flaggems_vllm.vendor_name == "nvidia" and (
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9)
+)
 
 # vLLM QSA decode coverage: requests, decode query length, heads, max pages.
 VLLM_DECODE_SHAPES = (
@@ -119,17 +122,18 @@ PRODUCTION_SCENARIOS = QSA_DECODE_SCENARIOS
 if cfg.QUICK_MODE:
     PRODUCTION_SCENARIOS = PRODUCTION_SCENARIOS[:1]
 
-GENERAL_CASES = [
-    (shape, 2048, dtype) for shape in VLLM_DECODE_SHAPES for dtype in DTYPES
-]
+GENERAL_CASES = [(shape, 2048, torch.bfloat16) for shape in VLLM_DECODE_SHAPES]
+GENERAL_FP8_CASES = [(shape, 2048, torch.float8_e4m3fn) for shape in VLLM_DECODE_SHAPES]
 if not cfg.QUICK_MODE:
     GENERAL_CASES += [
-        ((4, 1, 4, 128), token_topk, dtype)
-        for token_topk in (4096, 8192)
-        for dtype in DTYPES
+        ((4, 1, 4, 128), token_topk, torch.bfloat16) for token_topk in (4096, 8192)
     ]
-PRODUCTION_CASES = [
-    (scenario, dtype) for scenario in PRODUCTION_SCENARIOS for dtype in DTYPES
+    GENERAL_FP8_CASES += [
+        ((4, 1, 4, 128), token_topk, torch.float8_e4m3fn) for token_topk in (4096, 8192)
+    ]
+PRODUCTION_CASES = [(scenario, torch.bfloat16) for scenario in PRODUCTION_SCENARIOS]
+PRODUCTION_FP8_CASES = [
+    (scenario, torch.float8_e4m3fn) for scenario in PRODUCTION_SCENARIOS
 ]
 
 
@@ -342,14 +346,7 @@ def assert_vendor_agreement(args, scores):
     )
 
 
-@pytest.mark.qsa_select_paged_decode
-@pytest.mark.parametrize("shape, token_topk, dtype", GENERAL_CASES)
-@pytest.mark.skipif(not _HAS_DEVICE, reason="requires an available accelerator")
-@pytest.mark.skipif(
-    flaggems_vllm.device == "npu",
-    reason="CUDA/MUSA/MACA/PPU decode cases; the Ascend suite is below",
-)
-def test_qsa_select_paged_decode_accuracy(shape, token_topk, dtype):
+def _check_qsa_select_paged_decode_accuracy(shape, token_topk, dtype):
     num_requests, decode_query_len, num_heads, max_pages = shape
     args = make_inputs(
         num_requests,
@@ -373,13 +370,33 @@ def test_qsa_select_paged_decode_accuracy(shape, token_topk, dtype):
         assert_vendor_agreement(args, scores)
 
 
-@pytest.mark.parametrize("scenario, dtype", PRODUCTION_CASES)
+@pytest.mark.qsa_select_paged_decode
+@pytest.mark.parametrize("shape, token_topk, dtype", GENERAL_CASES)
 @pytest.mark.skipif(not _HAS_DEVICE, reason="requires an available accelerator")
 @pytest.mark.skipif(
     flaggems_vllm.device == "npu",
     reason="CUDA/MUSA/MACA/PPU decode cases; the Ascend suite is below",
 )
-def test_qsa_select_paged_decode_production_vs_vendor(scenario, dtype):
+def test_qsa_select_paged_decode_accuracy(shape, token_topk, dtype):
+    _check_qsa_select_paged_decode_accuracy(shape, token_topk, dtype)
+
+
+@pytest.mark.qsa_select_paged_decode
+@pytest.mark.parametrize("shape, token_topk, dtype", GENERAL_FP8_CASES)
+@pytest.mark.skipif(not _HAS_DEVICE, reason="requires an available accelerator")
+@pytest.mark.skipif(
+    flaggems_vllm.device == "npu",
+    reason="CUDA/MUSA/MACA/PPU decode cases; the Ascend suite is below",
+)
+@pytest.mark.skipif(
+    _NVIDIA_FP8_UNSUPPORTED,
+    reason="FP8 requires NVIDIA compute capability 8.9+",
+)
+def test_qsa_select_paged_decode_accuracy_fp8(shape, token_topk, dtype):
+    _check_qsa_select_paged_decode_accuracy(shape, token_topk, dtype)
+
+
+def _check_qsa_select_paged_decode_production_vs_vendor(scenario, dtype):
     num_requests, num_blocks = scenario
     args = make_inputs(
         num_requests,
@@ -401,6 +418,30 @@ def test_qsa_select_paged_decode_production_vs_vendor(scenario, dtype):
     assert_structural_full(args[-1], args[3])
     assert_score_capture_full(args[-1], scores, 512, min_ratio)
     assert_vendor_agreement(args, scores)
+
+
+@pytest.mark.parametrize("scenario, dtype", PRODUCTION_CASES)
+@pytest.mark.skipif(not _HAS_DEVICE, reason="requires an available accelerator")
+@pytest.mark.skipif(
+    flaggems_vllm.device == "npu",
+    reason="CUDA/MUSA/MACA/PPU decode cases; the Ascend suite is below",
+)
+def test_qsa_select_paged_decode_production_vs_vendor(scenario, dtype):
+    _check_qsa_select_paged_decode_production_vs_vendor(scenario, dtype)
+
+
+@pytest.mark.parametrize("scenario, dtype", PRODUCTION_FP8_CASES)
+@pytest.mark.skipif(not _HAS_DEVICE, reason="requires an available accelerator")
+@pytest.mark.skipif(
+    flaggems_vllm.device == "npu",
+    reason="CUDA/MUSA/MACA/PPU decode cases; the Ascend suite is below",
+)
+@pytest.mark.skipif(
+    _NVIDIA_FP8_UNSUPPORTED,
+    reason="FP8 requires NVIDIA compute capability 8.9+",
+)
+def test_qsa_select_paged_decode_production_vs_vendor_fp8(scenario, dtype):
+    _check_qsa_select_paged_decode_production_vs_vendor(scenario, dtype)
 
 
 @pytest.mark.skipif(not _HAS_DEVICE, reason="requires an available accelerator")
