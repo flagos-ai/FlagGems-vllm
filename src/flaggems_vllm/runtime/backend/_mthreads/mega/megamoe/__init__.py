@@ -14,6 +14,6 @@
 
 """Export the MUSA MegaMoE contract."""
 
-from .api import MegaMoEContext, megamoe_fp8
+from .api import MegaMoEContext, megamoe_fp8, workspace_plan
 
-__all__ = ["megamoe_fp8", "MegaMoEContext"]
+__all__ = ["megamoe_fp8", "MegaMoEContext", "workspace_plan"]

@@ -17,79 +17,87 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, ClassVar, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import torch
 
 
+@dataclass(frozen=True)
+class WorkspacePlan:
+    """Element counts for one symmetric allocation and reusable local scratch."""
+
+    chunk: int
+    cap: int
+    pool: int
+    input_rows: int
+    quant_rows: int
+    quant_scales: int
+
+
+def workspace_plan(tokens: int, ranks: int, chunk_size: int = 8192, *, pool=None):
+    """Bound every route, including repeated experts, without reading device IDs."""
+    if ranks not in (1, 2, 4, 8) or not 1 <= tokens <= 16384 or chunk_size < 1:
+        raise ValueError("Expected EP1/2/4/8, 1..16384 tokens and positive chunk size")
+    chunk = min(tokens, chunk_size)
+    cap = chunk * 8 * ranks
+    # Split scheduling (<1024 tokens) stages every BM32 tile before any
+    # projection. Each active expert wastes at most 31 rows. A larger
+    # bucket must also accommodate any smaller batch or tail chunk.
+    staged = min(chunk, 1023) * 8 * ranks
+    padded = staged + 31 * min(staged, 256 // ranks)
+    if chunk >= 1024:
+        # Tile scheduling uses one private BM32 slot per math partition.
+        padded = max(padded, 60 * 2 * 32)
+    required = (padded + 127) // 128
+    if pool is None:
+        pool = required
+    if pool < required:
+        raise ValueError("POOL cannot hold the maximum live tiles")
+    rows = pool * 128
+    # EP2/4 stage peer tokens after the padded region. Quant stores FP8
+    # activations followed by optional int32 route IDs, one per row.
+    peer_rows = chunk * ranks if ranks in (2, 4) else 0
+    scales = rows * 8 + pool * 32 + peer_rows * 8
+    if (rows + peer_rows) * 2048 >= 2**31:
+        raise ValueError("Reduce chunk size to keep workspace offsets in int32")
+    return WorkspacePlan(
+        chunk, cap, pool, rows + peer_rows, rows + pool, (scales + 63) // 64 * 64
+    )
+
+
 @dataclass
 class MegaMoEContext:
-    """Hold epoch and prepare caches in this Context, so it is not frozen.
+    """Reusable rank-local state for a serialized stream of MoE layers.
 
-    One persistent context serves a monotonic epoch stream, with every rank
-    calling in the same order.
+    Allocate with workspace_plan(max_tokens, R, chunk_size). All ranks use
+    the same T, chunk size and collective order. Pad unequal batches to a
+    common T with inactive IDs. Independent contexts own disjoint grid and
+    signal storage. Layers may instead share a context on one stream and
+    change packed weights. Keep graph inputs, outputs and weights alive
+    and at fixed addresses for the lifetime of every captured graph.
 
-    Let T be the local token count, H the hidden dimension, I the intermediate
-    dimension, E the local expert count, R the rank count, TOP the route count,
-    CAP the queue capacity per destination expert, and P = 128 * POOL. All ranks
-    use identical shapes, configuration and epoch order. Only H=2048, I=512,
-    E*R=256, TOP=8, R in {1,2,4,8}, CTAS=60 and EPW=16 retain the source's
-    validated configuration; no claim is made for additional shapes.
+    Pointer tables hold R directly accessible int64 addresses in rank order.
+    The caller guarantees the referenced storage sizes (raw pointer extents
+    cannot be queried), and passes the local symmetric input views::
 
-    Each *_ptrs tensor is contiguous device int64 with R entries (8*R bytes).
-    It holds one accessible symmetric address per rank in rank order. The
-    referenced allocations have these minimum byte capacities::
+        input           [max_tokens, 2048] fp8
+        input_scale     [max_tokens, 16] fp32
+        route_weight    [max_tokens, 8] fp32
+        queue           [E, CAP] int32
+        count           [E] int32
+        partial         [plan.chunk, 8, 2048] bf16
+        signal          [3] int32
 
-        input_ptrs          T * H                     fp8
-        input_scale_ptrs    4 * T * (H // 128)         fp32
-        route_weight_ptrs   4 * T * TOP               fp32
-        queue_ptrs          4 * E * CAP               int32
-        count_ptrs          4 * E                     int32
-        partial_ptrs        2 * T * TOP * H           bf16
-        signal_ptrs         12                        int32
+    Allocate local input and scale scratch for plan.input_rows rows,
+    quant scratch for plan.quant_rows rows and plan.quant_scales floats,
+    route weights for 128 * POOL rows and both ready arrays for POOL.
+    Zero grid[10] and signals once and rendezvous before first use.
+    Replay advances device counters. Never reset live buffers. All 60 CTAs
+    must be concurrently resident. Discard state after a failed launch.
 
-    Local contiguous scratch has these minimum byte capacities, where
-    P = 128 * POOL and S = max(2*P, CAP + R*T)::
-
-        grid                    40                            int32
-        input_workspace         S * H                         fp8
-        input_scale_workspace   4 * S * (H // 128)             fp32
-        route_weight_workspace  4 * P                         fp32
-        quant_workspace         2 * P * I                     fp8
-        quant_scale_workspace   4 * max(2*P*(I//64),
-                                P*(I//64)+32*POOL+R*T*TOP)     fp32
-        ready                   4 * POOL                      int32
-        quant_ready             4 * POOL                      int32
-
-    QuantScale also stores float32 task metadata and counters, so integer
-    metadata must remain exactly representable.
-
-    For every (source rank, destination expert), routes <= max_recv, and each
-    destination rank must satisfy sum(ceil(routes_to_expert/128)*128) <=
-    pool_tokens, where pool_tokens=128*POOL and routes_to_expert sums over source
-    ranks. CAP >= R*max_recv, P >= CAP, and the total padded 32-row tasks must
-    fit 8*POOL metadata slots. The caller must prove these bounds before launch;
-    the operator does not inspect device routing data on the host.
-
-    Before the first call, zero grid and all three local symmetric signals.
-    Reuse the same persistent buffers, CTAS and rank group for the entire
-    process epoch stream; do not reset counters between calls. All CTAs must
-    reside concurrently. Calls are serialized on the caller's current stream;
-    barrier is a caller-provided host rendezvous callback shared by all ranks.
-    A failed launch invalidates this context and the distributed epoch stream.
-
-    Public tensors must match the local entries of their symmetric pointer
-    tables. Weights are caller-prepacked gu256: w1 is
-    [E,2,I//128,128,H].permute(0,2,1,3,4).contiguous().reshape(E*2*I,H);
-    w2 is contiguous [E*H,I]. Their FP32 block-128 scales retain the original
-    expert/gate/up order. The caller owns all buffers and tensor lifetimes.
-    The six descriptor fields a_descriptor, as_descriptor, b1_descriptor,
-    b2_descriptor, q_descriptor and qs_descriptor plus the eight local scratch
-    fields above replace the fourteen original workspace operands. Descriptors
-    carry no independent byte allocation; they borrow the corresponding scratch
-    or packed-weight storage. Shape/descriptor allocations must have complete
-    rows (H, I, or 64 elements as applicable). Descriptors and compiled warmups
-    belong to this context, not a global cache.
+    Pack W1 from [E,2,4,128,2048] via permute(0,2,1,3,4).contiguous()
+    and flatten to [E*1024,2048]. W2 is contiguous [E*2048,512].
+    FP32 block-128 scales retain the original expert/gate/up order.
     """
 
     input_ptrs: torch.Tensor
@@ -107,13 +115,8 @@ class MegaMoEContext:
     quant_scale_workspace: torch.Tensor
     ready: torch.Tensor
     quant_ready: torch.Tensor
-    barrier: Callable[[], None]
-    a_descriptor: Any = field(default=None, init=False, repr=False)
-    as_descriptor: Any = field(default=None, init=False, repr=False)
-    b1_descriptor: Any = field(default=None, init=False, repr=False)
-    b2_descriptor: Any = field(default=None, init=False, repr=False)
-    q_descriptor: Any = field(default=None, init=False, repr=False)
-    qs_descriptor: Any = field(default=None, init=False, repr=False)
+    max_tokens: int
+    barrier: Optional[Callable[[], None]] = None  # legacy, never called during launch
     H: int = 2048
     I: int = 512
     E: int = 256
@@ -124,38 +127,19 @@ class MegaMoEContext:
     R: int = 1
     POOL: int = 0
     EPW: int = 16
-    max_recv: int = 0
+    max_recv: int = 0  # legacy hint, never used to bound routing
     pack: str = "gu256"
     a_tile: Tuple[int, int] = (32, 128)
     b1_tile: Tuple[int, int] = (256, 128)
     b2_tile: Tuple[int, int] = (256, 128)
     q_tile: Tuple[int, int] = (64, 64)
     compact_rows: bool = False
-    _prepared: Dict[Tuple[int, ...], Any] = field(
-        default_factory=dict, init=False, repr=False
-    )
-    _last_epoch: int = field(default=0, init=False, repr=False)
-    _epoch: ClassVar[int] = 0
-    _owner: ClassVar[Any] = None
+    chunk_size: int = 8192
+    _prepared: Dict[bool, Any] = field(default_factory=dict, init=False, repr=False)
 
     @property
     def pool_tokens(self) -> int:
-        """Return the padded route capacity of this context."""
         return 128 * self.POOL
-
-    def next_epoch(self) -> int:
-        """Advance the single persistent process epoch stream without resetting it."""
-        cls = MegaMoEContext
-        if cls._owner is not None and cls._owner is not self:
-            raise RuntimeError(
-                "A process epoch stream requires one persistent MegaMoEContext"
-            )
-        if cls._epoch >= (2**31 - 1) // max(self.CTAS, self.R, 1):
-            raise RuntimeError("MegaMoE int32 rendezvous counters would overflow")
-        cls._owner = self
-        cls._epoch += 1
-        self._last_epoch = cls._epoch
-        return cls._epoch
 
 
 def megamoe_fp8(

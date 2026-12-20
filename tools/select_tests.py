@@ -131,6 +131,12 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_flash_mla.py",
         "tests/test_flash_mla_with_kvcache_w8a8.py",
     ],
+    **{
+        f"src/flaggems_vllm/runtime/backend/_mthreads/mega/megamoe/{name}.py": [
+            "tests/test_megamoe.py"
+        ]
+        for name in ("__init__", "api", "kernel")
+    },
     "src/flaggems_vllm/testing/megamoe_hygon_baseline.py": [
         "tests/test_megamoe.py",
     ],
@@ -353,6 +359,12 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_flash_mla.py",
         "benchmark/test_flash_mla_with_kvcache_w8a8.py",
     ],
+    **{
+        f"src/flaggems_vllm/runtime/backend/_mthreads/mega/megamoe/{name}.py": [
+            "benchmark/test_megamoe.py"
+        ]
+        for name in ("__init__", "api", "kernel")
+    },
     "src/flaggems_vllm/testing/megamoe_hygon_baseline.py": [
         "benchmark/test_megamoe.py",
     ],

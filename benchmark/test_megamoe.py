@@ -39,8 +39,8 @@ Add ``--compare-vllm-eager --repeats 5`` to measure the operator and the
 included vLLM 0.18.1 native-EP eager baseline in the same ``torchrun``. That
 paired mode excludes qA1/router from both paths, keeps dynamic qA2 inside both
 timed regions, alternates trial order, and reports ``baseline / candidate``.
-Graph comparison is intentionally unsupported because the caller-owned epoch
-is advanced on the host for every MegaMoE collective launch.
+The Hygon comparison covers eager mode. For MThreads, --verify-replay adds
+untimed graph and context checks before timing eager execution.
 """
 
 from __future__ import annotations
@@ -84,12 +84,10 @@ MTHREADS_FULL_TOKENS = (
     2048,
     16384,
 )
-_MTHREADS_LAB = Path("/data/zhiyuan_megakernel/megamoe/mthreads/optimize")
 _MTHREADS_KERNEL = "abivalidwide"
 _MTHREADS_INPUT_NAMES = {2: "np2-perrank16384", 4: "np4-perrank16384", 8: "np8"}
 _MTHREADS_INPUT_ROOT = Path("/data/qwen36_fp8_inputs")
 _MTHREADS_MODEL = Path("/data/Qwen3.6-35B-A3B-FP8")
-_MTHREADS_NATIVE_RUNTIME = _MTHREADS_LAB / "vllm_musa/baseline/runtime"
 
 
 def _write_mthreads_json(path, obj):
@@ -137,18 +135,28 @@ def _parse_mthreads_args(argv):
     parser.add_argument("--warmup", type=int, default=20)
     parser.add_argument("--iterations", type=int, default=100)
     parser.add_argument("--repeats", type=int, default=1)
-    parser.add_argument("--model-dir", type=Path, default=_MTHREADS_MODEL)
-    parser.add_argument("--input-root", type=Path, default=_MTHREADS_INPUT_ROOT)
+    parser.add_argument("--verify-replay", action="store_true")
+    parser.add_argument("--transport", choices=("ipc", "mtshmem"), default="ipc")
+    parser.add_argument(
+        "--model-dir",
+        type=Path,
+        default=os.getenv("MEGAMOE_MODEL_DIR", _MTHREADS_MODEL),
+    )
+    parser.add_argument(
+        "--input-root",
+        type=Path,
+        default=os.getenv("MEGAMOE_INPUT_ROOT", _MTHREADS_INPUT_ROOT),
+    )
     parser.add_argument(
         "--input-dir",
         type=Path,
         help="override the frozen dataset directory for this EP size",
     )
+    parser.add_argument("--baseline-runtime", type=Path, default=None)
     parser.add_argument(
-        "--baseline-runtime", type=Path, default=_MTHREADS_NATIVE_RUNTIME
-    )
-    parser.add_argument(
-        "--mtshmem-shim", type=Path, default=_MTHREADS_LAB / "libmtshmem_host_shim.so"
+        "--mtshmem-shim",
+        type=Path,
+        default=os.getenv("MEGAMOE_TEST_SHIM", "libmtshmem_host_shim.so"),
     )
     parser.add_argument(
         "--mtshmem-launcher",
@@ -184,6 +192,8 @@ def _parse_mthreads_args(argv):
         or args.timeout <= 0
     ):
         parser.error("warmup, iterations, repeats and timeout must be positive")
+    if args.baseline_runtime is not None:
+        args.baseline_runtime = args.baseline_runtime.resolve()
     args.world = len(args.devices)
     if args.input_dir is None:
         args.input_dir = (
@@ -241,10 +251,18 @@ def _mthreads_candidate_worker(job_path):
     job = json.loads(Path(job_path).read_text())
     if job["candidate"] != _MTHREADS_KERNEL:
         raise ValueError(f"expected {_MTHREADS_KERNEL} for every MThreads rank")
-    rank = int(os.environ.get("PMI_RANK", os.environ.get("OMPI_COMM_WORLD_RANK", "-1")))
-    world = int(os.environ.get("PMI_SIZE", os.environ.get("OMPI_COMM_WORLD_SIZE", "0")))
+    ipc = job["transport"] == "ipc"
+    if ipc:
+        rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
+    else:
+        rank = int(
+            os.environ.get("PMI_RANK", os.environ.get("OMPI_COMM_WORLD_RANK", "-1"))
+        )
+        world = int(
+            os.environ.get("PMI_SIZE", os.environ.get("OMPI_COMM_WORLD_SIZE", "0"))
+        )
     if world != len(job["devices"]) or not 0 <= rank < world:
-        raise RuntimeError("MT-SHMEM rank layout differs from the benchmark request")
+        raise RuntimeError("Rank layout differs from the benchmark request")
     device = job["devices"][rank]
     os.environ.setdefault(
         "TRITON_CACHE_DIR", str(Path(job_path).parent / "triton-cache" / f"rank{rank}")
@@ -252,10 +270,11 @@ def _mthreads_candidate_worker(job_path):
     device_runtime = ctypes.CDLL(job["runtime_library"], mode=ctypes.RTLD_GLOBAL)
     if device_runtime.musaSetDevice(device) != 0:
         raise RuntimeError(f"musaSetDevice failed for physical device {device}")
-    lib = ctypes.CDLL(job["shim"], mode=ctypes.RTLD_GLOBAL)
-    # Match the audited MPI worker: initialize the shim before importing Torch.
-    lib.probe_nvshmem_init.restype = None
-    lib.probe_nvshmem_init()
+    if not ipc:
+        lib = ctypes.CDLL(job["shim"], mode=ctypes.RTLD_GLOBAL)
+        # Match the audited MPI worker: initialize the shim before importing Torch.
+        lib.probe_nvshmem_init.restype = None
+        lib.probe_nvshmem_init()
     sys.path.insert(0, str(_MTHREADS_SOURCE.parent))
     import torch
     import torch_musa
@@ -266,9 +285,16 @@ def _mthreads_candidate_worker(job_path):
 
     torch.set_num_threads(2)
     torch.musa.set_device(device)
-    runtime = support.MtshmemRuntime(lib, rank, world, device)
+    runtime = (
+        support.MusaIpcRuntime(device_runtime, rank, world, device)
+        if ipc
+        else support.MtshmemRuntime(lib, rank, world, device)
+    )
     try:
-        if (lib.probe_nvshmem_my_pe(), lib.probe_nvshmem_n_pes()) != (rank, world):
+        if not ipc and (lib.probe_nvshmem_my_pe(), lib.probe_nvshmem_n_pes()) != (
+            rank,
+            world,
+        ):
             raise RuntimeError("MT-SHMEM initialized an unexpected rank")
         case = support.load_case(
             job["shared"], job["weights"], rank, world, job["tokens"]
@@ -284,6 +310,9 @@ def _mthreads_candidate_worker(job_path):
             torch.musa.synchronize()
             runtime.barrier()
             correctness = support.assert_accuracy(case, fixture, rank, world)
+        if job["verify_replay"]:
+            support.verify_mthreads_replay(runtime, case, fixture)
+            correctness["graph_replays"] = 13
         samples = []
         if job["mode"] != "correctness":
             for _ in range(job["warmup"]):
@@ -333,35 +362,45 @@ def _run_mthreads_candidate(args, directory, tokens, *, checks=1):
             "candidate": _MTHREADS_KERNEL,
             "warmup": args.warmup,
             "iterations": args.iterations,
+            "transport": args.transport,
             "shim": str(args.mtshmem_shim),
             "shared": str(args.shared_path),
             "weights": str(args.weights_path),
             "runtime_library": args.runtime_library,
             "checks": checks,
+            "verify_replay": args.verify_replay,
         },
     )
     env = os.environ.copy()
     env.pop("MUSA_VISIBLE_DEVICES", None)
-    env.update(
-        LD_LIBRARY_PATH="/usr/local/mtshmem/lib:/usr/local/musa/lib:"
-        + env.get("LD_LIBRARY_PATH", ""),
-        NVSHMEM_REMOTE_TRANSPORT="none",
-        TMPDIR="/tmp",
-        PYTHONDONTWRITEBYTECODE="1",
-    )
-    command = [
-        str(args.mtshmem_launcher),
-        "-launcher",
-        "fork",
-        "-np",
-        str(args.world),
-        sys.executable,
-        "-B",
-        "-u",
-        str(Path(__file__).resolve()),
-        "_candidate-worker",
-        str(job),
-    ]
+    env.update(TMPDIR="/tmp", PYTHONDONTWRITEBYTECODE="1")
+    worker = [str(Path(__file__).resolve()), "_candidate-worker", str(job)]
+    if args.transport == "ipc":
+        command = [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            "--standalone",
+            f"--nproc-per-node={args.world}",
+            *worker,
+        ]
+    else:
+        env.update(
+            LD_LIBRARY_PATH="/usr/local/mtshmem/lib:/usr/local/musa/lib:"
+            + env.get("LD_LIBRARY_PATH", ""),
+            NVSHMEM_REMOTE_TRANSPORT="none",
+        )
+        command = [
+            str(args.mtshmem_launcher),
+            "-launcher",
+            "fork",
+            "-np",
+            str(args.world),
+            sys.executable,
+            "-B",
+            "-u",
+            *worker,
+        ]
     _launch_mthreads_processes(command, env, directory / "run.log", args.timeout)
     raw = [directory / f"rank-{rank}.json" for rank in range(args.world)]
     ranks = [json.loads(path.read_text()) for path in raw]
@@ -398,7 +437,10 @@ def _run_mthreads_baseline(args, directory, tokens):
     directory.mkdir()
     raw = directory / "result.json"
     env = os.environ.copy()
-    env.update(json.loads((args.baseline_runtime / "launch-env.json").read_text()))
+    python = sys.executable
+    if args.baseline_runtime is not None:
+        env.update(json.loads((args.baseline_runtime / "launch-env.json").read_text()))
+        python = str(args.baseline_runtime / "venv/bin/python")
     env.update(
         MUSA_VISIBLE_DEVICES=",".join(map(str, args.devices)),
         TMPDIR="/tmp",
@@ -406,7 +448,7 @@ def _run_mthreads_baseline(args, directory, tokens):
     )
     program = _MTHREADS_SOURCE / "testing/megamoe.py"
     command = [
-        str(args.baseline_runtime / "venv/bin/python"),
+        python,
         "-B",
         "-m",
         "torch.distributed.run",
@@ -462,7 +504,6 @@ def _benchmark_mthreads(args):
     for name in (
         "input_dir",
         "model_dir",
-        "baseline_runtime",
         "mtshmem_shim",
         "mtshmem_launcher",
         "shared_path",
@@ -474,6 +515,8 @@ def _benchmark_mthreads(args):
     report = {
         "schema_version": 1,
         "backend": "mthreads",
+        "transport": args.transport,
+        "verify_replay": args.verify_replay,
         "mode": args.mode,
         "np": args.world,
         "physical_devices": args.devices,
@@ -1019,10 +1062,6 @@ def _run_mthreads_benchmark(tmp_path):
         args.shared_path,
         args.weights_path,
         args.model_dir / "config.json",
-        args.mtshmem_shim,
-        args.mtshmem_launcher,
-        args.baseline_runtime / "launch-env.json",
-        args.baseline_runtime / "venv/bin/python",
     )
     for path in required_files:
         if not path.is_file():

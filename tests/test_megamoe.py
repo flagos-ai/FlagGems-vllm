@@ -804,6 +804,8 @@ def test_megamoe_fp8_mthreads_accuracy(tmp_path):
             str(output_dir),
         ]
     )
+    args.verify_replay = True
+    args.transport = os.environ.get("MEGAMOE_TEST_TRANSPORT", "ipc")
     args.mtshmem_shim = Path(
         os.environ.get("MEGAMOE_TEST_SHIM", args.mtshmem_shim)
     ).resolve()
@@ -821,6 +823,7 @@ def test_megamoe_fp8_mthreads_accuracy(tmp_path):
     for record in records:
         assert record["status"] == "PASS"
         assert record["relative_l2"] <= 0.003
+        assert record["graph_replays"] == 13
 
 
 @pytest.mark.skipif(not _is_mthreads(), reason="requires the MThreads backend")
@@ -889,3 +892,76 @@ def test_mthreads_benchmark_cli_contract(tmp_path, world):
     )
     assert (args.mode, args.candidate) == ("compare", "abivalidwide")
     assert (args.world, len(args.tokens)) == (world, 53)
+
+
+@pytest.mark.megamoe_fp8
+@pytest.mark.parametrize("ranks", (1, 2, 4, 8))
+@pytest.mark.parametrize("tokens", (1, 31, 1023, 1024, 2048, 8192, 8193, 16384))
+def test_mthreads_workspace_plan(tokens, ranks):
+    from flaggems_vllm.runtime.backend._mthreads.mega.megamoe import workspace_plan
+
+    plan = workspace_plan(tokens, ranks)
+    routes = min(tokens, 1023) * ranks * 8
+    experts = 256 // ranks
+    # All repeated IDs, and the maximum possible number of singleton tails.
+    active = min(routes, experts)
+    padded = (active - 1) * 32 + ((routes - active + 32) // 32) * 32
+    assert plan.cap == min(tokens, 8192) * ranks * 8
+    assert padded <= plan.pool * 128
+    assert plan.input_rows >= padded + (ranks * plan.chunk if ranks in (2, 4) else 0)
+    assert plan.quant_rows * 512 >= plan.pool * 128 * (512 + 4)
+    assert plan.quant_scales >= plan.pool * (128 * 8 + 32)
+    if tokens > 8192:
+        assert plan == workspace_plan(8192, ranks)
+    with pytest.raises(ValueError, match="POOL"):
+        workspace_plan(tokens, ranks, pool=plan.pool - 1)
+
+
+@pytest.mark.megamoe_fp8
+@pytest.mark.skipif(not _is_mthreads(), reason="requires MUSA FlagTree")
+def test_mthreads_reject_unsupported_tle(monkeypatch):
+    from flaggems_vllm.runtime.backend._mthreads.mega.megamoe import kernel
+
+    monkeypatch.setattr(kernel.tle_api, "is_tle_supported", lambda primitives: False)
+    with pytest.raises(NotImplementedError, match="TLE"):
+        kernel.prepare_megamoe_fp8(*([None] * 10))
+
+
+@pytest.mark.megamoe_fp8
+@pytest.mark.skipif(not _is_mthreads(), reason="requires MUSA FlagTree")
+def test_mthreads_reject_short_queue_before_launch():
+    from types import SimpleNamespace
+
+    from flaggems_vllm.runtime.backend._mthreads.mega.megamoe import (
+        kernel,
+        workspace_plan,
+    )
+
+    plan = workspace_plan(1024, 8)
+    context = SimpleNamespace(
+        H=2048,
+        I=512,
+        E=32,
+        TOP=8,
+        CTAS=60,
+        EPW=16,
+        R=8,
+        MY=0,
+        CAP=plan.cap - 1,
+        POOL=plan.pool,
+        chunk_size=1024,
+        max_tokens=1024,
+    )
+
+    def validate():
+        kernel._validate_call(torch.empty(1024, 1), *([None] * 7), context, None)
+
+    with pytest.raises(ValueError, match="CAP"):
+        validate()
+    context.CAP = plan.cap
+    context.POOL -= 1
+    with pytest.raises(ValueError, match="POOL"):
+        validate()
+    context.max_tokens = 1023
+    with pytest.raises(ValueError, match="capacity"):
+        validate()

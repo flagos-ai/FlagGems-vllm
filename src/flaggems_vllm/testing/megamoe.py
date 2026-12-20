@@ -265,8 +265,77 @@ __all__ = [
     "make_context",
     "pool_tokens",
     "MtshmemRuntime",
+    "MusaIpcRuntime",
     "MtsVllmBaseline",
 ]
+
+
+class _IpcHandle(ctypes.Structure):
+    _fields_ = [("reserved", ctypes.c_byte * 64)]
+
+
+class MusaIpcRuntime:
+    """Single-node benchmark allocator using public MUSA IPC and Gloo."""
+
+    def __init__(self, lib, rank, world, device):
+        import torch.distributed as dist
+
+        self.lib = lib
+        self.rank = rank
+        self.world = world
+        self.device = torch.device("musa", device)
+        self.local = []
+        self.remote = []
+        dist.init_process_group("gloo")
+        self.barrier = dist.barrier
+
+    def _call(self, name, *args):
+        error = getattr(self.lib, name)(*args)
+        if error:
+            raise RuntimeError(f"{name} failed with MUSA status {error}")
+
+    def allocate(self, shape, dtype):
+        from math import prod
+
+        import torch.distributed as dist
+
+        nbytes = prod(shape) * torch.empty((), dtype=dtype).element_size()
+        address = ctypes.c_void_p()
+        self._call("musaMalloc", ctypes.byref(address), ctypes.c_size_t(nbytes))
+        self.local.append(address)
+        handle = _IpcHandle()
+        self._call("musaIpcGetMemHandle", ctypes.byref(handle), address)
+        handles = [None] * self.world
+        dist.all_gather_object(handles, bytes(handle))
+        pointers = []
+        for peer, raw in enumerate(handles):
+            if peer == self.rank:
+                pointers.append(address.value)
+            else:
+                ptr = ctypes.c_void_p()
+                self._call(
+                    "musaIpcOpenMemHandle",
+                    ctypes.byref(ptr),
+                    _IpcHandle.from_buffer_copy(raw),
+                    1,
+                )
+                self.remote.append(ptr)
+                pointers.append(ptr.value)
+        storage = torch._C._construct_storage_from_data_pointer(
+            address.value, self.device, nbytes
+        )
+        tensor = torch.empty(0, dtype=dtype, device=self.device).set_(storage, 0, shape)
+        return tensor, torch.tensor(pointers, dtype=torch.int64, device=self.device)
+
+    def close(self):
+        torch.musa.synchronize()
+        self.barrier()
+        for ptr in self.remote:
+            self._call("musaIpcCloseMemHandle", ptr)
+        self.barrier()
+        for ptr in self.local:
+            self._call("musaFree", ptr)
+        torch.distributed.destroy_process_group()
 
 
 class MtshmemRuntime:
@@ -433,46 +502,19 @@ def fp64_oracle(
 
 
 def make_mthreads_context(
-    runtime: MtshmemRuntime, case: Dict[str, Any]
+    runtime: MtshmemRuntime | MusaIpcRuntime, case: Dict[str, Any]
 ) -> Dict[str, Any]:
-    """Construct the caller-owned context from the source driver's capacity plan.
-
-    SRC benchmark.py uses CAP=T*TOP*R, POOL=ceil(CAP/128)+E, EPW=16,
-    staged/quant rows=POOL*256, scales rounded into 64-element descriptor rows,
-    and gu256 gate/up interleave. No im2col transform is used: inputs are
-    contiguous token-by-hidden matrices, H=2048/I=512/E*R=256/TOP=8 and
-    descriptor tiles A32x128/B1 256x128/B2 256x128/Q64x64 are fixed.
-
-    The actual gathered frozen routes prove max_recv<=T*TOP, each destination
-    expert total<=CAP, padded expert sum<=128*POOL and 32-row metadata task
-    count<=8*POOL. EPW=16 and CTAS=60 preserve the source residency premise.
-    The API's explicit max scratch bounds also reserve NP2/4 remote caches.
-    Borrowed symmetric input tensors share storage with their pointer tables.
-    """
-    import torch
-
-    from flaggems_vllm.runtime.backend._mthreads.mega.megamoe import MegaMoEContext
+    """Allocate worst-case chunk scratch independently of the frozen routing."""
+    from flaggems_vllm.runtime.backend._mthreads.mega.megamoe.api import (
+        MegaMoEContext,
+        workspace_plan,
+    )
 
     t, h = case["x"].shape
     world = runtime.world
     top, intermediate, experts = 8, 512, 256 // world
-    cap = t * top * world
-    pool = (cap + 127) // 128 + experts
-    # NP2/4 remote cache starts at CAP; keep it beyond every padded work tile.
-    if world in (2, 4):
-        cap = max(cap, pool * 128)
-    all_ids = case["all_ids"]
-    max_recv = 0
-    for source in range(world):
-        counts = torch.bincount(all_ids[source].flatten().long(), minlength=256)
-        max_recv = max(max_recv, int(counts.max()))
-    for destination in range(world):
-        counts = torch.bincount(all_ids.flatten().long(), minlength=256)[
-            destination * experts : (destination + 1) * experts
-        ]
-        assert int(counts.max()) <= cap
-        assert int((((counts + 127) // 128) * 128).sum()) <= pool * 128
-        assert int(((counts + 31) // 32).sum()) <= pool * 8
+    plan = workspace_plan(t, world)
+    cap, pool = plan.cap, plan.pool
     tensors = {}
     tables = {}
     for name, shape, dtype in [
@@ -481,7 +523,7 @@ def make_mthreads_context(
         ("route_weight", (t, top), torch.float32),
         ("queue", (experts, cap), torch.int32),
         ("count", (experts,), torch.int32),
-        ("partial", (t, top, h), torch.bfloat16),
+        ("partial", (plan.chunk, top, h), torch.bfloat16),
         ("signal", (3,), torch.int32),
     ]:
         tensors[name], tables[name] = runtime.allocate(shape, dtype)
@@ -499,12 +541,8 @@ def make_mthreads_context(
         .reshape(experts * 2 * intermediate, h)
     )
     p = pool * 128
-    rows = max(2 * p, cap + world * t)
-    quant_scale_size = max(
-        2 * p * (intermediate // 64),
-        p * (intermediate // 64) + 32 * pool + world * t * top,
-    )
-    quant_scale_size = ((quant_scale_size + 63) // 64) * 64
+    rows = plan.input_rows
+    quant_scale_size = plan.quant_scales
     context = MegaMoEContext(
         **{name + "_ptrs": table for name, table in tables.items()},
         grid=torch.zeros(10, dtype=torch.int32, device=runtime.device),
@@ -518,7 +556,10 @@ def make_mthreads_context(
             p, dtype=torch.float32, device=runtime.device
         ),
         quant_workspace=torch.empty(
-            2 * p, intermediate, dtype=torch.float8_e4m3fn, device=runtime.device
+            plan.quant_rows,
+            intermediate,
+            dtype=torch.float8_e4m3fn,
+            device=runtime.device,
         ),
         quant_scale_workspace=torch.empty(
             quant_scale_size, dtype=torch.float32, device=runtime.device
@@ -532,7 +573,8 @@ def make_mthreads_context(
         R=world,
         POOL=pool,
         EPW=16,
-        max_recv=max_recv,
+        max_tokens=t,
+        chunk_size=plan.chunk,
     )
     inputs = (
         tensors["input"],
@@ -550,6 +592,70 @@ def make_mthreads_context(
     return dict(context=context, inputs=inputs, output=output, symmetric=tensors)
 
 
+def verify_mthreads_replay(runtime, case, fixture):
+    """Stress graph replay, layer switches and repeated/inactive expert IDs."""
+    from flaggems_vllm import megamoe_fp8
+
+    context = fixture["context"]
+    inputs = fixture["inputs"]
+    output = fixture["output"]
+    ids = inputs[2]
+    original = ids.clone()
+    expected = output.clone()
+    # Changing the weight address must change the result. A distinct
+    # context may be interleaved without inheriting this one's generation.
+    zero_w2 = torch.zeros_like(inputs[6])
+    megamoe_fp8(*inputs[:6], zero_w2, inputs[7], context, output)
+    assert not output.count_nonzero().item()
+    other = make_mthreads_context(runtime, case)
+    # Start this independent context at the last unsigned generation.
+    # The first launch must wait for the counters to wrap to zero.
+    grid = other["context"].grid
+    grid[:6].fill_(-context.CTAS)
+    grid[6:8].fill_(-2 * context.CTAS)
+    grid[8:].fill_(-1)
+    other["symmetric"]["signal"].fill_(-runtime.world)
+    torch.musa.synchronize()
+    runtime.barrier()
+    megamoe_fp8(*other["inputs"], other["context"], other["output"])
+    assert torch.equal(other["output"], expected)
+    chunks = (ids.shape[0] + context.chunk_size - 1) // context.chunk_size
+    last_routes = (
+        (ids.shape[0] - (chunks - 1) * context.chunk_size) * context.TOP * runtime.world
+    )
+    assert other["context"].grid[8].item() == chunks - 1
+
+    # Switch shape on the same context, including across the schedule cutoff
+    # when testing a prefill bucket.
+    one = tuple(x[:1] for x in inputs[:4]) + inputs[4:]
+    megamoe_fp8(*one, context, output[:1])
+    assert torch.equal(output[:1], expected[:1])
+    megamoe_fp8(*inputs, context, output)
+    assert torch.equal(output, expected)
+    torch.musa.synchronize()
+    runtime.barrier()
+    before = context.grid[8].item()
+    graph = torch.musa.MUSAGraph()
+    with torch.musa.graph(graph):
+        megamoe_fp8(*inputs, context, output)
+    for _ in range(3):
+        ids.fill_(0)
+        graph.replay()
+        count = fixture["symmetric"]["count"]
+        assert count[0].item() == (last_routes if runtime.rank == 0 else 0)
+        assert output.isfinite().all()
+        ids.fill_(-1)
+        graph.replay()
+        assert not output.count_nonzero().item()
+        ids.copy_(original)
+        graph.replay()
+        assert torch.equal(output, expected)
+    for _ in range(4):
+        graph.replay()
+    assert torch.equal(output, expected)
+    assert context.grid[8].item() == before + 13 * chunks
+
+
 def assert_accuracy(
     case: Dict[str, Any], fixture: Dict[str, Any], rank: int, world: int
 ) -> Dict[str, Any]:
@@ -563,8 +669,12 @@ def assert_accuracy(
 
     out = fixture["output"].cpu().double()
     expected = case["reference"].double()
-    partials = fixture["symmetric"]["partial"].cpu()
-    partial_reference = case["reference_parts"].double()
+    # The full output is compared to FP64. Scratch retains the last chunk only.
+    total = out.shape[0]
+    chunk = fixture["context"].chunk_size
+    start = (total - 1) // chunk * chunk
+    partials = fixture["symmetric"]["partial"][: total - start].cpu()
+    partial_reference = case["reference_parts"][start:].double()
     relative = _relative_l2(out, expected)
     partial_relative = _relative_l2(partials.double(), partial_reference)
     assert torch.isfinite(out).all() and torch.isfinite(partials).all()
@@ -573,22 +683,22 @@ def assert_accuracy(
         relative,
         partial_relative,
     )
-    combined = torch.zeros_like(case["reference"], dtype=torch.float32)
+    combined = torch.zeros_like(case["reference"][start:], dtype=torch.float32)
     for slot in range(case["ids"].shape[1]):
         combined += partials[:, slot].float()
     exact = torch.equal(
-        out.bfloat16().view(torch.int16), combined.bfloat16().view(torch.int16)
+        out[start:].bfloat16().view(torch.int16), combined.bfloat16().view(torch.int16)
     )
     assert exact
     count = fixture["symmetric"]["count"].cpu().long()
     queue = fixture["symmetric"]["queue"].cpu()
-    all_ids = case["all_ids"]
+    all_ids = case["all_ids"][:, start:].contiguous()
     experts = 256 // world
     expected_counts = torch.bincount(all_ids.flatten().long(), minlength=256)[
         rank * experts : (rank + 1) * experts
     ]
     assert torch.equal(count, expected_counts)
-    t, top = case["ids"].shape
+    t, top = case["ids"][start:].shape
     for local_expert in range(experts):
         routes = queue[local_expert, : int(count[local_expert])].long()
         assert routes.numel() == torch.unique(routes).numel()
@@ -601,7 +711,7 @@ def assert_accuracy(
                 == rank * experts + local_expert
             ).all()
         )
-    valid = case["ids"] >= 0
+    valid = case["ids"][start:] >= 0
     written = torch.isfinite(partials).all(-1)
     missing = int((valid & ~written).sum())
     assert missing == 0
@@ -609,7 +719,8 @@ def assert_accuracy(
         status="PASS",
         rank=rank,
         world=world,
-        tokens=t,
+        tokens=total,
+        scratch_tokens_checked=t,
         relative_l2=relative,
         partial_relative_l2=partial_relative,
         token_order_exact=exact,
@@ -1393,7 +1504,10 @@ class MtsVllmBaseline:
             )
         os.environ["VLLM_MUSA_FUSED_MOE_DISPATCH"] = "upstream"
         import vllm.model_executor.layers.fused_moe.fused_moe as moe
-        import vllm_musa.model_executor.layers.fused_moe.fused_moe  # noqa: F401
+        import vllm_musa.model_executor.layers.fused_moe.fused_moe as musa_moe
+
+        if hasattr(musa_moe, "install_hooks"):
+            musa_moe.install_hooks()
 
         if moe.fused_experts_impl.__name__ != "_musa_fused_experts_impl_dispatch":
             raise RuntimeError("the vLLM-MUSA expert API patch is not active")
