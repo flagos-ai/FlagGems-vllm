@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Measure candidate selection latency against the official optest baseline."""
+"""Prefer the installed vLLM implementation, falling back to optest data."""
 
 import pytest
 import torch
@@ -24,6 +24,38 @@ from . import base
 
 RADIX_TOPK_WORKSPACE_SIZE = 1024 * 1024
 _GEMS_WS = {}
+
+
+def _vendor_native():
+    try:
+        from vllm.models.deepseek_v41.nvidia.specialized_decode.attention import (
+            candidate_topk,
+        )
+
+        op = getattr(candidate_topk, baseline.OP_NAME, None)
+    except (ImportError, OSError, RuntimeError, AttributeError):
+        op = None
+
+    if flaggems_vllm.vendor_name == "nvidia":
+        # A standalone benchmark may not have a vLLM worker workspace.
+        # The collector can run the same CUDA op with its own workspace.
+        try:
+            from vllm.v1.worker.workspace import current_workspace_manager
+
+            current_workspace_manager()
+        except (ImportError, AssertionError, RuntimeError):
+            op = None
+        if not callable(op):
+            op = baseline.native()
+
+    if not callable(op) or op is flaggems_vllm.select_candidate_blocks_cooperative:
+        return None
+
+    def native(logits, row_ends, block_size, out, seq_len):
+        op(logits, row_ends, block_size, out)
+        return out
+
+    return native
 
 
 def _input_fn(shape, dtype, device):
@@ -64,7 +96,7 @@ def test_select_candidate_blocks_cooperative():
     bench = SelectCandidateBlocksBenchmark(
         input_fn=_input_fn,
         op_name=baseline.OP_NAME,
-        torch_op=None,
+        torch_op=_vendor_native(),
         gems_op=_gems_op,
         dtypes=baseline.DTYPES,
     )
