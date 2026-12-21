@@ -138,9 +138,7 @@ def _indexer_k_quant_and_cache_kernel(
         if USE_UE8M0:
             scale = tl.exp2(tl.ceil(tl.log2(scale)))
 
-        fp8_val = (val.to(tl.float32) / scale[:, None]).to(
-            kv_cache_ptr.type.element_ty
-        )
+        fp8_val = (val.to(tl.float32) / scale[:, None]).to(kv_cache_ptr.type.element_ty)
         tl.store(dst_ptr + offsets, fp8_val, mask=mask)
 
         scale_mask = quant_block_id + quant_block_offsets < num_quant_blocks

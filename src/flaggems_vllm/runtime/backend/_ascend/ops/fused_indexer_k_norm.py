@@ -86,9 +86,7 @@ def _ascend_fused_indexer_k_norm_kernel(
         for r in tle.range(0, valid_rows, loop_vectorize_factor=VF):
             row = row_start + r
             if NO_MASK:
-                values = tl.load(X + row * STRIDE_XM + cols * STRIDE_XD).to(
-                    tl.float32
-                )
+                values = tl.load(X + row * STRIDE_XM + cols * STRIDE_XD).to(tl.float32)
             else:
                 values = tl.load(
                     X + row * STRIDE_XM + cols * STRIDE_XD,

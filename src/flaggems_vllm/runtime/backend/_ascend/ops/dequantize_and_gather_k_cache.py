@@ -135,9 +135,7 @@ def _dequantize_and_gather_k_cache_kernel(
                     tl.store(out_row + qoffs, x.to(tl.bfloat16))
         else:
             if USE_TLE_RANGE:
-                for qblock in tle.range(
-                    0, n_quant_blocks - 1, loop_vectorize_factor=4
-                ):
+                for qblock in tle.range(0, n_quant_blocks - 1, loop_vectorize_factor=4):
                     qoffs = qblock * quant_block + tl.arange(0, quant_block)
                     x_u8 = tl.load(token_data + qoffs)
                     x_fp8 = _e4m3_to_f32(x_u8)

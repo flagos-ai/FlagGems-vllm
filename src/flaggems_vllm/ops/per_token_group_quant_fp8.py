@@ -106,9 +106,7 @@ def _quant_groups(
 @triton.jit
 def _convert_to_fp8(y_q, y_q_ptr, fast_cvt: tl.constexpr):
     if fast_cvt:
-        return _f32_to_fp8_e4m3fn(y_q).to(
-            y_q_ptr.dtype.element_ty, bitcast=True
-        )
+        return _f32_to_fp8_e4m3fn(y_q).to(y_q_ptr.dtype.element_ty, bitcast=True)
     return y_q.to(y_q_ptr.dtype.element_ty)
 
 
@@ -181,9 +179,7 @@ def _process_group_tile(
         )
     else:
         out_offsets = (
-            start_gid * GROUP_SIZE
-            + group_ids[:, None] * GROUP_SIZE
-            + cols[None, :]
+            start_gid * GROUP_SIZE + group_ids[:, None] * GROUP_SIZE + cols[None, :]
         )
     if BLOCK == GROUP_SIZE:
         tl.store(y_q_ptr + out_offsets, y_q)
