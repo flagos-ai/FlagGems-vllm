@@ -14,6 +14,7 @@ from flaggems_vllm.ops.FLA.chunk_kda_fwd_intra import (
     _validate_intra,
 )
 from flaggems_vllm.ops.FLA.index import prepare_chunk_indices
+from flaggems_vllm.ops.FLA.solve_tril import solve_tril
 
 logger = logging.getLogger(__name__)
 
@@ -318,15 +319,22 @@ def chunk_kda_fwd_intra(
             return _chunk_kda_fwd_intra_reference(
                 q, k, gk, beta, scale, cu_seqlens, chunk_size, chunk_indices
             )
+        # A single 64-row head does not amortize the serial FP32 inverse
+        # branch on C550. The portable pipeline has lower worst-case latency.
+        if chunk_size == 64 and b * t * hv <= 64:
+            return _chunk_kda_fwd_intra_reference(
+                q, k, gk, beta, scale, cu_seqlens, chunk_size, chunk_indices
+            )
         if cu_seqlens is not None and chunk_indices is None:
             chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
 
-        # Fixed configurations measured on C550 (MACA 3.7.2).
+        small_packed = (
+            chunk_size == 64 and cu_seqlens is not None and t * hv <= 4096 and dk == 128
+        )
+        # Fixed configurations measured on C550 (MACA 3.7.2/3.8.2).
         if chunk_size == 32:
             m, bk, warps = 32, 64, 8
-        elif b * t * hv <= 64:
-            m, bk, warps = 16, 64, 2
-        elif cu_seqlens is not None and t <= 1024 and dk == 128:
+        elif cu_seqlens is not None and t <= 1024 and dk == 128 and not small_packed:
             m, bk, warps = 32, 64, 8
         else:
             m, bk, warps = 32, 128 if dk == 128 else 64, 4
@@ -334,7 +342,11 @@ def chunk_kda_fwd_intra(
         a, aq = _launch_score(
             q, k, gk, beta, scale, cu_seqlens, chunk_indices, chunk_size, m, bk, warps
         )
-        if chunk_size == 64:
+        if small_packed:
+            # For small packed workloads the existing 16-row solve has a
+            # shorter high-row-norm critical path than the 32-row leaf solve.
+            inv = solve_tril(a, cu_seqlens=cu_seqlens, output_dtype=q.dtype)
+        elif chunk_size == 64:
             inv = _launch_inverse_block(a, cu_seqlens, chunk_indices, 2, q.dtype)
         else:
             inv = _launch_inverse(a, cu_seqlens, chunk_indices, 2, q.dtype)
