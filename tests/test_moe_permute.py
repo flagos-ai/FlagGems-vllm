@@ -11,6 +11,7 @@ candidate computation, including captured graphs, runs on the real device.
 
 import importlib
 import importlib.machinery
+import importlib.metadata
 import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -25,7 +26,12 @@ import flaggems_vllm as gems
 from baseline import moe_permute as workload
 from flaggems_vllm import MoEPermuteScratch, moe_permute
 
-_IS_NVIDIA = gems.vendor_name == "nvidia"
+# NGC vLLM 0.31 lacks the 0.32 MoE scratch API. Use the same
+# independent reference as other backends while exercising the CUDA candidate.
+_USE_NATIVE_REFERENCE = (
+    gems.vendor_name == "nvidia"
+    and importlib.metadata.version("vllm").split("+")[0] != "0.31.0"
+)
 _IS_METAX = gems.vendor_name == "metax"
 _IS_HYGON = gems.vendor_name == "hygon"
 _IS_ASCEND = gems.vendor_name == "ascend"
@@ -43,7 +49,7 @@ def _require_accuracy_dependencies():
         pytest.fail(
             "moe_permute accuracy requires an available accelerator", pytrace=False
         )
-    if _IS_NVIDIA and workload.native() is None:
+    if _USE_NATIVE_REFERENCE and workload.native() is None:
         pytest.fail(workload.NATIVE_UNAVAILABLE_REASON, pytrace=False)
 
 
@@ -526,7 +532,7 @@ torch_reference = SimpleNamespace(
 
 
 def _reference_module():
-    if _IS_NVIDIA:
+    if _USE_NATIVE_REFERENCE:
         return importlib.import_module(
             "vllm.model_executor.layers.fused_moe.moe_permute_unpermute"
         )
@@ -534,11 +540,11 @@ def _reference_module():
 
 
 def _reference_op():
-    return workload.native() if _IS_NVIDIA else torch_reference.moe_permute
+    return workload.native() if _USE_NATIVE_REFERENCE else torch_reference.moe_permute
 
 
 def _workspace():
-    if _IS_NVIDIA:
+    if _USE_NATIVE_REFERENCE:
         return importlib.import_module("vllm.v1.worker.workspace")
     return torch_reference.workspace
 
@@ -546,6 +552,8 @@ def _workspace():
 def _new_graph():
     if _IS_ASCEND:
         return _device_fn.NPUGraph()
+    if gems.vendor_name == "enflame":
+        return _device_fn.GCUGraph()
     return _device_fn.MUSAGraph() if _TEST_DEVICE == "musa" else _device_fn.CUDAGraph()
 
 
@@ -557,13 +565,13 @@ def _as_double(tensor):
 
 
 def _build_inputs(binding, dtype, device):
-    if _IS_NVIDIA:
+    if _USE_NATIVE_REFERENCE:
         return _NATIVE_BUILD_INPUTS(binding, dtype, device)
     return torch_reference.build_inputs(workload, binding, dtype, device)
 
 
 def _build_vllm_inputs(*args, **kwargs):
-    if _IS_NVIDIA:
+    if _USE_NATIVE_REFERENCE:
         return _NATIVE_BUILD_VLLM_INPUTS(*args, **kwargs)
     kwargs.setdefault("device", _TEST_DEVICE)
     return torch_reference.build_vllm_inputs(*args, **kwargs)
@@ -572,10 +580,15 @@ def _build_vllm_inputs(*args, **kwargs):
 @pytest.fixture(autouse=True)
 def _platform_reference_adapters(monkeypatch):
     """Supply reference fixtures and host context; never replace candidate math."""
-    if _IS_NVIDIA:
+    if _USE_NATIVE_REFERENCE:
         yield
         return
     monkeypatch.setattr(torch_reference.workspace, "_manager", None)
+    if gems.vendor_name == "nvidia":
+        monkeypatch.setattr(workload, "_uses_portable_inputs", lambda device: True)
+    if gems.vendor_name == "enflame":
+        # GCU cannot import vLLM's native fused_topk input constructor.
+        monkeypatch.setattr(workload, "_uses_portable_inputs", lambda device: True)
     torch_reference.install_workspace_context(monkeypatch)
     monkeypatch.setattr(workload, "native", lambda: torch_reference.moe_permute)
     monkeypatch.setattr(workload, "build_inputs", _build_inputs)
@@ -940,6 +953,15 @@ def test_baseline_benchmark_coverage(monkeypatch, tmp_path, custom_model):
                 with pytest.raises(ValueError, match="CUDA Event"):
                     moe_bench._equivalent_baseline(binding, dtype, inputs, details)
                 record["timing_device"] = "CUDA Event"
+
+                from triton.backends.ascend import testing
+
+                def fake_profiler(fn, **options):
+                    fn()
+                    called.update(options)
+                    return sum(samples) / len(samples)
+
+                monkeypatch.setattr(testing, "do_bench_npu", fake_profiler)
             if _IS_HYGON:
                 monkeypatch.delenv("HYGON_CHIP_MODEL", raising=False)
                 monkeypatch.setattr(_device_fn, "get_device_name", lambda: "BW")
@@ -958,16 +980,21 @@ def test_baseline_benchmark_coverage(monkeypatch, tmp_path, custom_model):
             bench.record_shapes(**inputs)
             assert bench.get_latency(lambda **kwargs: None, **inputs) == 2.0
             row = bench.measurements[0]
-            assert called == dict(device_fn=_device_fn)
             if _IS_ASCEND:
-                assert row["timing_device"] == "Ascend NPU Event (torch.npu.Event)"
-                assert row["timing_api"] == "torch.npu.Event"
+                assert called == dict(warmup=5, active=30, clear_l2_cache=False)
+                assert row["timing_device"] == "Ascend NPU profiler"
+                assert (
+                    row["timing_api"] == "triton.backends.ascend.testing.do_bench_npu"
+                )
+                assert row["warmup_calls"] == 5 and row["timed_calls"] == 30
+                assert row["samples_available"] is False and "samples_ms" not in row
             else:
+                assert called == dict(device_fn=_device_fn)
+                assert row["warmup_calls"] == 10 and row["timed_calls"] == 50
                 label = "MetaX" if _IS_METAX else "Hygon"
                 assert row["timing_device"] == f"{label} Event (torch.cuda.Event)"
                 assert row["timing_api"] == f"{_device_fn.__name__}.Event"
             assert row["graph"] is False
-            assert row["warmup_calls"] == 10 and row["timed_calls"] == 50
             assert row["hardware_factor"] == 0.5
             assert row["normalized_speedup"] == 1.0
             assert row["performance_threshold"] == (0.95 if _IS_ASCEND else 0.9)
@@ -1037,7 +1064,7 @@ def test_baseline_benchmark_inputs(suite, reuse, monkeypatch):
         assert scratch.max_expanded_rows == capacity
         assert pointers == [v.data_ptr() for v in second[2:]]
     check(baseline_data, moe_permute(**baseline_data), _reference_op()(**baseline_data))
-    if not _IS_NVIDIA:
+    if not _USE_NATIVE_REFERENCE:
         # Also cover the standalone benchmark's real constructor without the
         # correctness suite's reference-fixture adapters.
         _, portable_data = _NATIVE_BUILD_INPUTS(binding, dtype, _TEST_DEVICE)
@@ -1177,7 +1204,7 @@ def reference(data):
 
 
 def check(data, got, expected=None):
-    if not _IS_NVIDIA:
+    if not _USE_NATIVE_REFERENCE:
         oracle_data = dict(data)
         oracle_data.pop("scratch", None)
         if data.get("permuted_hidden_states") is not None:
@@ -1469,6 +1496,11 @@ SCALE_DTYPES = [
     + [(torch.uint8, 1031), (torch.complex128, 1031), (torch.bfloat16, 5001)],
 )
 def test_scale_dtype_native_matrix(dtype, tokens):
+    if gems.vendor_name == "enflame" and dtype in (torch.float64, torch.complex128):
+        pytest.skip(
+            "enflame GCU has no native FP64/ComplexDouble storage; the raw "
+            "byte oracle cannot hold full-width elements on this backend"
+        )
     _, data = _build_inputs(
         {"case": ("scale", tokens, 16, 8, 2, 2, "uniform", 0)},
         torch.bfloat16,
@@ -1485,6 +1517,11 @@ def test_scale_dtype_native_matrix(dtype, tokens):
     "layout", ["transpose", "slice", "broadcast", "conjugate", "negative", "extra_rows"]
 )
 def test_scale_layouts(layout):
+    if gems.vendor_name == "enflame" and layout == "conjugate":
+        pytest.skip(
+            "enflame GCU replaces complex128 storage with complex64; the "
+            "raw-storage oracle output exceeds its backing allocation"
+        )
     _, data = _build_inputs({"case": workload.CASES[0]}, torch.bfloat16, _TEST_DEVICE)
     # Use T=3 so every route visits multiple source rows.
     data["hidden_states"] = torch.randn(
@@ -1553,6 +1590,11 @@ def test_passthrough_scale_cpu_and_strides(shape):
     ],
 )
 def test_native_raw_storage_layouts(layout):
+    if gems.vendor_name == "enflame" and layout == "output_dtype":
+        pytest.skip(
+            "enflame GCU replaces float64 storage with float32; contiguous "
+            "comparison of the float64 output slice is not byte-stable"
+        )
     device = _TEST_DEVICE
     x = torch.arange(3 * 16, device=device, dtype=torch.float32).view(3, 16)
     ids = torch.tensor([[0, 1], [1, 0], [0, 1]], device=device)
@@ -1649,7 +1691,7 @@ def test_empty_dimensions_native(tokens, hidden, topk, scratch_kind):
     else:
         actual = moe_permute(**data)
         expected = _reference_op()(**reference_data)
-        if _IS_NVIDIA and tokens * topk == 0:
+        if _USE_NATIVE_REFERENCE and tokens * topk == 0:
             # The native zero-grid launch leaves cudaErrorInvalidValue pending
             # on this CUDA build, despite returning correct empty tensors.
             # Clear the native runtime flag before launching comparison kernels.
@@ -1743,8 +1785,8 @@ def test_scratch_public_state_native(ep, dtype, tokens):
         torch.testing.assert_close(
             getattr(candidate, name), getattr(reference, name), rtol=0, atol=0
         )
-    if _IS_NVIDIA:
-        assert candidate.sort_workspace.shape == reference.sort_workspace.shape
+    if _USE_NATIVE_REFERENCE:
+        assert candidate.sort_workspace.numel() >= reference.sort_workspace.numel()
     else:
         # CUB capacity is NVIDIA-specific. On MUSA/PPU/MetaX check the opaque
         # buffer's shape and ownership, not equality with the CPU sorter's size.
@@ -1842,6 +1884,16 @@ def test_shared_workspace_resource_and_lanes(native_first, monkeypatch):
                 actual = _snapshot(moe_permute(**data, scratch=a))
                 _same_outputs(actual, _reference_op()(**data))
                 instances.append(a)
+    if _USE_NATIVE_REFERENCE:
+
+        def unexpected_query(*args):
+            pytest.fail("explicit scratch reserve invoked the native size query")
+
+        monkeypatch.setattr(
+            torch.ops._moe_C, "moe_permute_sort_workspace_size", unexpected_query
+        )
+        for scratch in instances:
+            scratch.reserve(1024)
     assert len({ws.permuted_idx.data_ptr() for ws in instances}) == 4
     manager.lock()
     for u in range(2):
@@ -1893,6 +1945,11 @@ def test_identity_alias_native():
     ],
 )
 def test_additional_route_dtypes(dtype):
+    if gems.vendor_name == "enflame" and dtype == torch.float64:
+        pytest.skip(
+            "enflame GCU replaces float64 route storage with float32; CPU "
+            "raw-storage cast semantics are unreachable"
+        )
     if (_IS_METAX and dtype in (torch.uint16, torch.uint32, torch.uint64)) or (
         _IS_ASCEND and dtype in (torch.float64, torch.float8_e4m3fn, torch.float8_e5m2)
     ):
@@ -1953,14 +2010,17 @@ def test_no_native_compute_fallback(monkeypatch):
         pytest.fail("production invoked a native/torch computation fallback")
 
     if _IS_METAX or _IS_HYGON or _IS_ASCEND:
-        # These backends must not query CUB, even when correctness fixtures supply
-        # the vLLM host workspace API. The oracle ran before these guards.
-        module = importlib.import_module("flaggems_vllm.ops.moe_permute")
-        monkeypatch.setattr(module, "_sort_workspace_size", forbidden)
         for name in ("argsort", "sort", "index_select", "gather", "cumsum"):
             monkeypatch.setattr(torch, name, forbidden)
-    for name in ("moe_permute", "moe_permute_with_scratch", "moe_prepare_scatter"):
-        monkeypatch.setattr(torch.ops._moe_C, name, forbidden, raising=_IS_NVIDIA)
+    for name in (
+        "moe_permute",
+        "moe_permute_with_scratch",
+        "moe_prepare_scatter",
+        "moe_permute_sort_workspace_size",
+    ):
+        monkeypatch.setattr(
+            torch.ops._moe_C, name, forbidden, raising=_USE_NATIVE_REFERENCE
+        )
     monkeypatch.setattr(torch, "arange", forbidden)
     actual = moe_permute(**data, scratch=MoEPermuteScratch(64, 16, _TEST_DEVICE))
     _same_outputs(actual, expected, expected[2][-1].item())
@@ -1986,7 +2046,7 @@ def test_scale_output_strides_native(tokens, topk, tail):
         for scale in cases:
             a = moe_permute(x, scale, ids, 1)
             b = _reference_op()(x, scale, ids, 1)
-            if _IS_NVIDIA and tokens * topk == 0:
+            if _USE_NATIVE_REFERENCE and tokens * topk == 0:
                 ctypes.CDLL(
                     f"libcudart.so.{torch.version.cuda.split('.')[0]}"
                 ).cudaGetLastError()

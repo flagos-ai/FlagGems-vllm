@@ -26,6 +26,8 @@ DEVICE = flaggems_vllm.device
 SUPPORTED_VENDORS = frozenset(
     {"nvidia", "mthreads", "hygon", "metax", "thead", "ascend"}
 )
+if flaggems_vllm.vendor_name == "enflame":
+    SUPPORTED_VENDORS = SUPPORTED_VENDORS | frozenset({"enflame"})
 UINT8_CONTAINER_VENDORS = frozenset({"hygon", "metax", "thead", "ascend"})
 FP8_STORE_DTYPE = getattr(torch, "float8_e4m3fn", None)
 HEAD_DIM = 512
@@ -470,3 +472,166 @@ def test_nope_signed_zero_preservation(monkeypatch, dtype, apply_q_norm, split):
     neg_zero_cols = torch.arange(1, NOPE_DIM, 8, device=DEVICE)
     assert (k_cache.view(torch.uint8)[0, 0, neg_zero_cols] == 0x80).all().item()
     assert (q_fp8.view(torch.uint8)[0, 0, neg_zero_cols] == 0x80).all().item()
+
+
+@pytest.mark.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert
+@pytest.mark.parametrize("block_size", [64, 256])
+@pytest.mark.parametrize(
+    "cache_layout", ["page_aligned", "shared_block_blhnc", "strided_tokens"]
+)
+def test_strided_cache_pages_match_reference(block_size, cache_layout):
+    """Page-strided caches only overwrite live token payloads in place."""
+    torch.manual_seed(4)
+    num_tokens, n_heads = 6, 8
+    eps = 1e-6
+    positions = torch.arange(num_tokens, dtype=torch.int64, device=DEVICE)
+    cos_sin_cache = make_cos_sin_cache(4096, ROPE_DIM, torch.float32, DEVICE)
+    q = torch.randn(num_tokens, n_heads, HEAD_DIM, dtype=torch.bfloat16, device=DEVICE)
+    kv = torch.randn(num_tokens, HEAD_DIM, dtype=torch.bfloat16, device=DEVICE)
+
+    slots_list = [
+        0,
+        block_size + 5,
+        2 * block_size + 1,
+        block_size,
+        -1,
+        3 * block_size + block_size - 1,
+    ]
+    slot_mapping = torch.tensor(slots_list, dtype=torch.int64, device=DEVICE)
+    fp8_scale = torch.tensor([0.7], dtype=torch.float32, device=DEVICE)
+    q_fp8_scale_inv = torch.tensor([1.3], dtype=torch.float32, device=DEVICE)
+
+    token_stride = HEAD_DIM * 2 if cache_layout == "strided_tokens" else HEAD_DIM
+    page_bytes = block_size * token_stride
+    if cache_layout == "page_aligned":
+        page_stride = ((page_bytes + 575) // 576) * 576
+    elif cache_layout == "shared_block_blhnc":
+        page_stride = 4 * block_size * HEAD_DIM + 64 * 132
+    else:
+        page_stride = page_bytes + 128
+
+    num_blocks = 5
+    strides = (page_stride, token_stride, 1)
+    backing = torch.full(
+        (num_blocks * page_stride,), 0xA5, dtype=torch.uint8, device=DEVICE
+    )
+    cache_fused = backing.as_strided((num_blocks, block_size, HEAD_DIM), strides).view(
+        FP8_STORE_DTYPE
+    )
+    cache_ref = (
+        backing.clone()
+        .as_strided((num_blocks, block_size, HEAD_DIM), strides)
+        .view(FP8_STORE_DTYPE)
+    )
+    q_fused = torch.empty(
+        num_tokens, n_heads, HEAD_DIM, dtype=FP8_STORE_DTYPE, device=DEVICE
+    )
+    q_ref = torch.empty_like(q_fused)
+
+    _reference(
+        q,
+        kv,
+        q_ref,
+        cache_ref,
+        slot_mapping,
+        positions,
+        cos_sin_cache,
+        fp8_scale,
+        q_fp8_scale_inv,
+        eps,
+        block_size,
+        True,
+    )
+    _call(
+        q,
+        kv,
+        q_fused,
+        cache_fused,
+        slot_mapping,
+        positions,
+        cos_sin_cache,
+        fp8_scale,
+        q_fp8_scale_inv,
+        eps,
+        block_size,
+        True,
+    )
+
+    torch.testing.assert_close(
+        q_fused.view(torch.uint8)[..., :NOPE_DIM],
+        q_ref.view(torch.uint8)[..., :NOPE_DIM],
+        rtol=0,
+        atol=0,
+    )
+    assert _max_fp8_ulp(q_fused.view(torch.uint8), q_ref.view(torch.uint8)) <= 1
+
+    got_u8 = cache_fused.view(torch.uint8)
+    ref_u8 = cache_ref.view(torch.uint8)
+    torch.testing.assert_close(
+        got_u8[..., :NOPE_DIM], ref_u8[..., :NOPE_DIM], rtol=0, atol=0
+    )
+    assert _max_fp8_ulp(got_u8[..., NOPE_DIM:], ref_u8[..., NOPE_DIM:]) <= 1
+
+    written = torch.zeros(num_blocks * page_stride, dtype=torch.bool, device=DEVICE)
+    for slot in slots_list:
+        if slot >= 0:
+            start = (slot // block_size) * page_stride + (
+                slot % block_size
+            ) * token_stride
+            written[start : start + HEAD_DIM] = True
+    assert (backing[~written] == 0xA5).all().item()
+
+
+@pytest.mark.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert
+def test_invalid_cache_strides_and_block_size_rejected():
+    num_tokens, n_heads, block_size = 2, 4, 64
+    q = torch.zeros(num_tokens, n_heads, HEAD_DIM, dtype=torch.bfloat16, device=DEVICE)
+    kv = torch.zeros(num_tokens, HEAD_DIM, dtype=torch.bfloat16, device=DEVICE)
+    q_fp8 = torch.empty(
+        num_tokens, n_heads, HEAD_DIM, dtype=FP8_STORE_DTYPE, device=DEVICE
+    )
+    slots = torch.arange(num_tokens, dtype=torch.int64, device=DEVICE)
+    positions = torch.arange(num_tokens, dtype=torch.int64, device=DEVICE)
+    cos_sin_cache = make_cos_sin_cache(16, ROPE_DIM, torch.float32, DEVICE)
+    scale = torch.ones(1, dtype=torch.float32, device=DEVICE)
+
+    backing = torch.zeros(
+        2 * block_size * HEAD_DIM * 2, dtype=torch.uint8, device=DEVICE
+    )
+    bad_inner_stride = backing.as_strided(
+        (2, block_size, HEAD_DIM), (block_size * HEAD_DIM * 2, HEAD_DIM * 2, 2)
+    ).view(FP8_STORE_DTYPE)
+    with pytest.raises(AssertionError):
+        _call(
+            q,
+            kv,
+            q_fp8,
+            bad_inner_stride,
+            slots,
+            positions,
+            cos_sin_cache,
+            scale,
+            scale,
+            1e-6,
+            block_size,
+            True,
+        )
+
+    valid_cache = torch.zeros(
+        2, block_size, HEAD_DIM, dtype=torch.uint8, device=DEVICE
+    ).view(FP8_STORE_DTYPE)
+    with pytest.raises(AssertionError):
+        _call(
+            q,
+            kv,
+            q_fp8,
+            valid_cache,
+            slots,
+            positions,
+            cos_sin_cache,
+            scale,
+            scale,
+            1e-6,
+            0,
+            True,
+        )

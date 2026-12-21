@@ -43,7 +43,10 @@ from . import base
 _IS_ASCEND = flaggems_vllm.vendor_name == "ascend" and hasattr(torch, "npu")
 pytestmark = [
     pytest.mark.sparse_attn_sharedkv,
-    pytest.mark.skipif(not _IS_ASCEND, reason="requires an Ascend NPU"),
+    pytest.mark.skipif(
+        not _IS_ASCEND and flaggems_vllm.vendor_name != "enflame",
+        reason="requires an Ascend NPU",
+    ),
 ]
 
 
@@ -68,8 +71,10 @@ class SparseAttnSharedKVBenchmark(base.Benchmark):
 @torch.inference_mode()
 def test_sparse_attn_sharedkv_perf():
     official = official_operator()
-    if official is None:
+    if official is None and flaggems_vllm.vendor_name != "enflame":
         pytest.skip("requires the vLLM-Ascend SparseAttnSharedKV reference")
+    if flaggems_vllm.vendor_name == "enflame":
+        official = None
 
     def ascendc_op(**kwargs):
         # host_q_lens / host_kv_lens are host-length hints consumed by this
@@ -83,7 +88,7 @@ def test_sparse_attn_sharedkv_perf():
 
     SparseAttnSharedKVBenchmark(
         op_name="sparse_attn_sharedkv",
-        torch_op=ascendc_op,
+        torch_op=ascendc_op if official is not None else None,
         gems_op=gems_op,
         dtypes=[torch.bfloat16],
     ).run()

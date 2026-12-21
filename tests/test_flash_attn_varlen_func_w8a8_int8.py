@@ -26,8 +26,6 @@ DESCALE_BLOCK = 128
 # Preserve #779's tolerances after migration to the shared comparison helper.
 OUTPUT_RTOL = 0.025 if flaggems_vllm.vendor_name == "thead" else None
 LSE_RTOL = 2e-5 if flaggems_vllm.vendor_name == "thead" else None
-# LSE comparisons need a full FP32 reference matmul.
-torch.backends.cuda.matmul.allow_tf32 = False
 
 pytestmark = [
     pytest.mark.flash_attn_varlen_func_w8a8,
@@ -36,6 +34,17 @@ pytestmark = [
         reason="INT8 attention backend unavailable",
     ),
 ]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _full_precision_reference():
+    # Other test modules can change the matmul mode during pytest collection.
+    previous = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("highest")
+        yield
+    finally:
+        torch.set_float32_matmul_precision(previous)
 
 
 def _inputs(lengths, heads, dim, broadcast_scales=False, scale_length=None):
@@ -223,6 +232,12 @@ def _run_case(
     )
     result, lse = actual if return_lse else (actual, None)
     ref, ref_lse = _reference(qr, kr, vr, qlens, klens, causal, window, cap, alibi)
+    # A single visible key gives V exactly. Its final BF16 store alone can
+    # round by more than the absolute tolerance for large V scales.
+    if dtype == torch.bfloat16 and 1 in klens:
+        for rows, nk in zip(ref.split(qlens), klens):
+            if nk == 1:
+                rows.copy_(rows.to(dtype))
     assert result is out
     gems_assert_close(
         result.float(), ref, dtype=torch.float32, atol=0.025, rtol=OUTPUT_RTOL
@@ -952,6 +967,34 @@ def test_folded_causal_prefill_partial_query_tiles(query_length, dtype):
         paged=True,
         causal=True,
         dtype=dtype,
+    )
+
+
+@pytest.mark.flash_attn_varlen_func_w8a8
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="Hygon D256 paged GQA")
+@pytest.mark.parametrize(
+    "qlens,klens,heads,kvheads,dtype,v_scale_factor",
+    [
+        ([1, 0, 31, 1], [8193, 0, 8204, 8195], 4, 1, torch.bfloat16, 1.0),
+        ([4096], [4225], 4, 1, torch.bfloat16, 1.0),
+        ([4097, 0, 1], [4109, 0, 137], 16, 2, torch.float16, 16.0),
+    ],
+)
+def test_hygon_paged_d256_gqa(qlens, klens, heads, kvheads, dtype, v_scale_factor):
+    # Exercise compact split KV and both packed V precision paths with partial pages.
+    _run_case(
+        qlens,
+        klens,
+        dim=256,
+        heads=heads,
+        kvheads=kvheads,
+        dtype=dtype,
+        paged=True,
+        page_size=64,
+        extra_cache_pages=3,
+        causal=True,
+        broadcast_scales=True,
+        v_scale_factor=v_scale_factor,
     )
 
 

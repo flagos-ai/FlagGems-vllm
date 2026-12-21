@@ -22,7 +22,8 @@ from tests.test_kpool_state_compress import _make_case, _reference
 
 from . import base
 
-torch_npu = pytest.importorskip("torch_npu")
+if flaggems_vllm.vendor_name != "enflame":
+    torch_npu = pytest.importorskip("torch_npu")
 
 # Production context: GLM-5.3-Flash-W8A8 serving profile (random 16k-in /
 # 1k-out @ 4-way concurrency, TP16 + EP16, MTP spec=3).  Shape source:
@@ -79,8 +80,16 @@ def _run_gems(*args):
 
 
 @pytest.mark.kpool_state_compress
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="targets Ascend")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend" and flaggems_vllm.vendor_name != "enflame",
+    reason="targets Ascend",
+)
 def test_kpool_state_compress_perf():
+    if flaggems_vllm.vendor_name == "enflame":
+        pytest.skip(
+            "enflame: torch reference baseline aborts in topsaten aten::index "
+            "on its 2D advanced indexing; benchmark cannot be timed"
+        )
     KpoolStateCompressBenchmark(
         op_name="kpool_state_compress",
         torch_op=_run_ref,

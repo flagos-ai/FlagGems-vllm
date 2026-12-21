@@ -18,6 +18,7 @@ import torch
 import torch.distributed as dist
 import triton
 
+import flaggems_vllm
 from flaggems_vllm.ops.fused_matmul_reduce_scatter import (
     _default_config,
     clear_fused_matmul_reduce_scatter_cache,
@@ -81,6 +82,14 @@ def _candidates(group, device):
     return [config for config, fits in zip(configs, eligible.tolist()) if fits]
 
 
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name == "enflame",
+    reason=(
+        "enflame GCU has no fused_matmul_reduce_scatter kernel path: "
+        "operator is NVIDIA SM90+/FlagTree HCU TLE-only and the benchmark "
+        "requires a multi-rank collective launch"
+    ),
+)
 @pytest.mark.parametrize(
     "rows,n,k", [(256, 256, 256), (384, 512, 256), (256, 4096, 2048)]
 )
