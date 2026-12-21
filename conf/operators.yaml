@@ -576,6 +576,24 @@ ops:
   - Attention
   stages:
   - beta: '3.0'
+- id: convert_fp8
+  description: 'Element-wise conversion between FP16/BF16/FP32 and FP8 E4M3 cache
+    storage with a scalar scale factor, matching vLLM''s _C_cache_ops.convert_fp8.
+    Quantization computes input / scale with satfinite rounding; dequantization
+    computes fp8 * scale. Supports both directions, uint8 and float8_e4m3fn storage,
+    and is bit-exact with CUDA''s satfinite conversion including NaNs and subnormals.
+    Uses native FP8 casts when the backend supports them and bit-level E4M3 helpers otherwise.
+
+    '
+  for:
+  - _C_cache_ops.convert_fp8
+  labels:
+  - vLLM
+  - Quantization
+  kind:
+  - Quantization
+  stages:
+  - alpha: '0.4'
 - id: cooperative_topk
   description: 'Select exact top-k indices from FP32 logits through vLLM''s in-place
 
