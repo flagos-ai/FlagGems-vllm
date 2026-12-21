@@ -71,8 +71,20 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_indexer_weight_scale import
 from flaggems_vllm.runtime.backend._ascend.ops.fused_inv_rope_int8_quant import (
     fused_inv_rope_int8_quant,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.fused_kda_gate_chunk_cumsum import (
+    fused_kda_gate_chunk_cumsum,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.fused_kimi_k3_mla_decode_q_concat_ds_mla_insert import (
+    fused_kimi_k3_mla_decode_q_concat_ds_mla_insert,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.fused_kimi_k3_mla_decode_q_concat_kv_cache_insert import (
+    fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.fused_kimi_k3_mla_key_concat_ds_mla_insert import (
     fused_kimi_k3_mla_key_concat_ds_mla_insert,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.fused_kimi_k3_mla_key_concat_kv_cache_insert import (
+    fused_kimi_k3_mla_key_concat_kv_cache_insert,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
     fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
@@ -111,7 +123,11 @@ from flaggems_vllm.runtime.backend._ascend.ops.gemma_rms_norm import gemma_rms_n
 from flaggems_vllm.runtime.backend._ascend.ops.group_list_cumsum import (
     group_list_cumsum,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.grouped_gemma_rmsnorm import (
+    grouped_gemma_rmsnorm,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.grouped_topk import grouped_topk
+from flaggems_vllm.runtime.backend._ascend.ops.hc_collapse import hc_collapse
 from flaggems_vllm.runtime.backend._ascend.ops.hc_combine import hc_combine
 from flaggems_vllm.runtime.backend._ascend.ops.hc_combine_norm import hc_combine_norm
 from flaggems_vllm.runtime.backend._ascend.ops.hc_down_silu import hc_down_silu
@@ -154,10 +170,17 @@ from flaggems_vllm.runtime.backend._ascend.ops.matmul_persistent import (
     matmul_persistent,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.mega_gate import mega_gate
+from flaggems_vllm.runtime.backend._ascend.ops.megamhc import (
+    create_mega_mhc_context,
+    mega_mhc,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.mhc_post import mhc_post
 from flaggems_vllm.runtime.backend._ascend.ops.mhc_pre import npu_mhc_pre_clamp_sinkhorn
 from flaggems_vllm.runtime.backend._ascend.ops.mhc_pre_broadcast import (
     mhc_pre_broadcast,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.minimax_qknorm_rope_cache import (
+    minimax_qknorm_rope_cache,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.pack_seq import pack_seq_triton
 from flaggems_vllm.runtime.backend._ascend.ops.pad_indexer_heads import (
@@ -171,6 +194,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.per_token_group_quant_fp8 import 
     SUPPORTED_FP8_DTYPE,
     per_token_group_quant_fp8,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.per_token_quant_int8 import (
+    per_token_quant_int8,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.persistent_topk import persistent_topk
 from flaggems_vllm.runtime.backend._ascend.ops.ple_conv import ple_conv
 from flaggems_vllm.runtime.backend._ascend.ops.ple_state import ple_state_scatter_
@@ -182,6 +208,12 @@ from flaggems_vllm.runtime.backend._ascend.ops.qsa_mqa import qwen4_qsa_mqa_page
 from flaggems_vllm.runtime.backend._ascend.ops.qsa_prepare import qsa_prepare
 from flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_decode import (
     qsa_select_paged_decode,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_prefill import (
+    qsa_select_paged_prefill,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.qsa_sparse_paged_attention import (
+    qsa_sparse_paged_attention_vllm as qsa_sparse_paged_attention,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.quant_lightning_indexer import (
     quant_lightning_indexer,
@@ -287,6 +319,7 @@ __all__ = [
     "concat_and_cache_mla",
     "cooperative_topk",
     "cp_gather_indexer_k_quant_cache",
+    "create_mega_mhc_context",
     "deep_gemm_fp8_o_proj",
     "dequantize_and_gather_k_cache",
     "dispatch_fused_moe_kernel",
@@ -298,7 +331,11 @@ __all__ = [
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_inv_rope_int8_quant",
+    "fused_kda_gate_chunk_cumsum",
+    "fused_kimi_k3_mla_decode_q_concat_ds_mla_insert",
+    "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
+    "fused_kimi_k3_mla_key_concat_kv_cache_insert",
     "fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "fused_mla_kv_concat",
     "fused_norm_rope",
@@ -315,7 +352,9 @@ __all__ = [
     "gdn_w8a16_int8",
     "gemma_rms_norm",
     "group_list_cumsum",
+    "grouped_gemma_rmsnorm",
     "grouped_topk",
+    "hc_collapse",
     "hc_combine",
     "hc_combine_norm",
     "hc_down_silu",
@@ -337,14 +376,17 @@ __all__ = [
     "marlin_gemm",
     "matmul_persistent",
     "mega_gate",
+    "mega_mhc",
     "mhc_post",
     "mhc_pre_broadcast",
+    "minimax_qknorm_rope_cache",
     "npu_mhc_pre_clamp_sinkhorn",
     "pack_seq_triton",
     "pad_indexer_heads",
     "paged_kv_block_gather",
     "paged_scatter_triton",
     "per_token_group_quant_fp8",
+    "per_token_quant_int8",
     "persistent_topk",
     "ple_conv",
     "ple_state_scatter_",
@@ -352,6 +394,8 @@ __all__ = [
     "qsa_compress_groups_with_ratio",
     "qsa_prepare",
     "qsa_select_paged_decode",
+    "qsa_select_paged_prefill",
+    "qsa_sparse_paged_attention",
     "quant_lightning_indexer",
     "quantize_and_insert_k_cache",
     "quantize_gdn_state_int8",

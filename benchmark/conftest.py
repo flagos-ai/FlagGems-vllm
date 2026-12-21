@@ -732,6 +732,7 @@ def _configure_baseline(config, item_path):
     # Live same-device comparisons must not load or inherit an NVIDIA file.
     if is_benchmark and (vendor_name, op) in (
         ("nvidia", "moe_unpermute"),
+        ("nvidia", "run_kda_projection_overlap"),
         ("hygon", "quantize_and_insert_k_cache"),
         ("mthreads", "mamba_mixer2"),
         ("mthreads", "quantize_and_insert_k_cache"),

@@ -531,7 +531,13 @@ def get_default_config(
             group_m = 2
             num_stages = 4
 
-        smem_per_stage = (block_m * block_k + block_k * block_n) * 2
+        # PAIR_GATE_UP_DOT loads the gate and up tiles in one pass, so its
+        # B operand is twice as wide as block_n.  Account for both tiles when
+        # fitting num_stages into the device shared-memory budget; otherwise a
+        # 128x256x64 pair tile with 4 stages needs 320 KiB and exceeds the
+        # 227 KiB limit on Hopper (H800/H100), failing at launch.
+        smem_block_n = block_n * 2 if use_gemm1_fast_path else block_n
+        smem_per_stage = (block_m * block_k + block_k * smem_block_n) * 2
         while num_stages > 2 and smem_per_stage * num_stages > 200_000:
             num_stages -= 1
 
@@ -2309,6 +2315,7 @@ def _fused_experts_impl(
     # Check if we can safely fuse the activation with the first GEMM pass
     can_use_fused_silu = (
         activation_enum == MoEActivation.SILU
+        and not apply_router_weight_on_input  # scale both projections before SiLU
         and w1_bias is None
         and expert_map is None  # Fused kernel doesn't handle EP -1 experts
     )
@@ -2390,11 +2397,7 @@ def _fused_experts_impl(
             out_cache = intermediate_cache2.view(
                 tokens_in_chunk, top_k_num, activation_out_dim
             )
-            # Fused kernel weight handling depends on apply_router_weight_on_input
-            if apply_router_weight_on_input:
-                weights_arg = curr_topk_weights
-            else:
-                weights_arg = None
+            weights_arg = None
         else:
             # Standard path outputs to cache 1
             out_cache = intermediate_cache1
