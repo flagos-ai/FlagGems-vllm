@@ -174,6 +174,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.megamhc import (
     create_mega_mhc_context,
     mega_mhc,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.megamoe import megamoe, prepare_megamoe
 from flaggems_vllm.runtime.backend._ascend.ops.mhc_post import mhc_post
 from flaggems_vllm.runtime.backend._ascend.ops.mhc_pre import npu_mhc_pre_clamp_sinkhorn
 from flaggems_vllm.runtime.backend._ascend.ops.mhc_pre_broadcast import (
@@ -377,6 +378,7 @@ __all__ = [
     "matmul_persistent",
     "mega_mhc",
     "megagate",
+    "megamoe",
     "mhc_post",
     "mhc_pre_broadcast",
     "minimax_qknorm_rope_cache",
@@ -391,6 +393,7 @@ __all__ = [
     "ple_conv",
     "ple_state_scatter_",
     "prepare_compressor_workspace",
+    "prepare_megamoe",
     "qsa_compress_groups_with_ratio",
     "qsa_prepare",
     "qsa_select_paged_decode",
