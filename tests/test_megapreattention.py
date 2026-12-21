@@ -19,6 +19,7 @@ import json
 import tempfile
 import time
 import weakref
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from functools import partial
@@ -34,7 +35,7 @@ import triton.language as tl
 import flaggems_vllm
 
 from . import conftest as cfg
-from .accuracy_utils import gems_assert_close
+from .accuracy_utils import gems_assert_close, to_reference
 
 pytestmark = pytest.mark.megapreattention
 
@@ -175,6 +176,59 @@ def run_candidate(inputs, **overrides):
     )
 
 
+def make_ascend_cache(cache):
+    blocks, heads, block_size, width = cache.shape
+    return cache.new_full((2, blocks, block_size, heads, width // 2), 0.375)
+
+
+def logical_ascend_cache(cache):
+    # Convert to the reference layout outside the timing window.
+    return torch.cat((cache[0], cache[1]), dim=-1).transpose(1, 2)
+
+
+class AscendCandidateWindow:
+    """Same inputs and native cache layout as the frozen baseline."""
+
+    def __init__(self, inputs, *, capacity=None, runtime=None):
+        from flaggems_vllm.runtime.backend._ascend.ops.megapreattention import (
+            MegaPreAttentionRuntime,
+            MegaPreAttentionWorkspace,
+        )
+
+        self.runtime = runtime or MegaPreAttentionRuntime(
+            inputs.hidden, inputs.group, capacity=capacity
+        )
+        self.workspace = MegaPreAttentionWorkspace(
+            self.runtime, inputs.weight.shape[0], rotary_dim=inputs.config.rotary_dim
+        )
+        self.cache = make_ascend_cache(inputs.cache)
+
+    def __call__(self, inputs):
+        c = inputs.config
+        return Output(
+            *self.workspace(
+                inputs.hidden,
+                inputs.weight,
+                inputs.positions,
+                inputs.q_norm,
+                inputs.k_norm,
+                inputs.rope,
+                self.cache,
+                inputs.slots,
+                inputs.group,
+                num_heads=c.num_q_heads * inputs.group.size(),
+                num_kv_heads=c.global_kv_heads,
+                head_dim=c.head_dim,
+                rotary_dim=c.rotary_dim,
+                mrope_section=c.mrope_section,
+                eps=c.eps,
+            )
+        )
+
+    def logical_cache(self):
+        return logical_ascend_cache(self.cache)
+
+
 def make_inputs(
     tokens,
     tp,
@@ -187,6 +241,7 @@ def make_inputs(
     mrope_section=(11, 11, 10),
     eps=1e-6,
     mrope_mode="qwen",
+    device="cuda",
     fixture_path=None,
     multimodal=False,
     dtype=torch.bfloat16,
@@ -214,18 +269,18 @@ def make_inputs(
             weights["k_proj.weight"][kv_start : kv_start + config.kv_size],
             weights["v_proj.weight"][kv_start : kv_start + config.kv_size],
         )
-    ).to("cuda")
-    generator = torch.Generator(device="cuda").manual_seed(20261010 + rank + tokens)
+    ).to(device)
+    generator = torch.Generator(device=device).manual_seed(20261010 + rank + tokens)
     hidden = (
         torch.randn(
             (tokens // tp, hidden_size),
             dtype=dtype,
-            device="cuda",
+            device=device,
             generator=generator,
         )
         * 0.05
     )
-    position_base = torch.arange(tokens, device="cuda", dtype=torch.int64)
+    position_base = torch.arange(tokens, device=device, dtype=torch.int64)
     positions = position_base.repeat(3, 1)
     slots = position_base.clone()
     if edge and flaggems_vllm.vendor_name == "thead" and rank == 0:
@@ -237,14 +292,14 @@ def make_inputs(
         positions[1].add_(13)
         positions[2].add_(29)
     if edge:
-        storage = torch.empty((3, tokens + 7), device="cuda", dtype=torch.int64)
+        storage = torch.empty((3, tokens + 7), device=device, dtype=torch.int64)
         positions = storage[:, :tokens]
         positions[0], positions[1], positions[2] = (
             position_base,
             position_base + 13,
             position_base + 29,
         )
-        slot_storage = torch.empty(tokens * 2, device="cuda", dtype=torch.int64)
+        slot_storage = torch.empty(tokens * 2, device=device, dtype=torch.int64)
         slots = slot_storage[::2]
         slots.copy_(position_base * 2 + 15)
         slots[-1] = -1
@@ -255,16 +310,19 @@ def make_inputs(
         if edge
         else (blocks, config.num_kv_heads, 128, 2 * head_dim)
     )
-    cache = torch.full(cache_shape, 0.375, device="cuda", dtype=dtype)
+    cache = torch.full(cache_shape, 0.375, device=device, dtype=dtype)
     if edge:
         cache = cache.permute(2, 1, 0, 3)
-    if flaggems_vllm.vendor_name == "metax":
+    ascend = hidden.device.type == "npu"
+    metax = flaggems_vllm.vendor_name == "metax"
+    if metax or ascend:
         from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
 
+        max_position = 262144 if metax else tokens + (29 if edge else 0)
         rope = MRotaryEmbedding(
             head_dim,
             rotary_dim,
-            262144,
+            max_position,
             1.0e7,
             True,
             dtype,
@@ -283,22 +341,22 @@ def make_inputs(
                 "mrope_section": list(mrope_section),
                 "mrope_interleaved": True,
             },
-            dtype=torch.bfloat16,
+            dtype=dtype,
         )
         # Keep vLLM's native axis selection and match the kernels' FP32
         # intermediates rather than rounding both rotation products to BF16.
         rope.apply_rotary_emb.enable_fp32_compute = True
-    rope.cos_sin_cache = rope.cos_sin_cache.to("cuda", dtype=dtype)
+    rope.cos_sin_cache = rope.cos_sin_cache.to(device, dtype=None if ascend else dtype)
     inputs = Inputs(
         hidden,
         local,
         positions,
-        weights["q_norm.weight"].to("cuda"),
-        weights["k_norm.weight"].to("cuda"),
+        weights["q_norm.weight"].to(device),
+        weights["k_norm.weight"].to(device),
         rope.cos_sin_cache,
         cache,
         slots,
-        torch.ones(1, device="cuda"),
+        torch.ones(1, device=device),
         dist.group.WORLD,
         config,
     )
@@ -319,6 +377,34 @@ def independent_reference(inputs, rope, reference_group=None):
     return _reference_postprocess(inputs, rope, qkv)
 
 
+def _ascend_norm_rope(inputs, query, key):
+    c, t = inputs.config, inputs.positions.shape[1]
+    frequency = torch.arange(c.rotary_dim // 2, device=query.device)
+    axis = torch.zeros_like(frequency)
+    axis[1 : 3 * c.mrope_section[1] : 3] = 1
+    axis[2 : 3 * c.mrope_section[2] : 3] = 2
+    position = inputs.positions[axis].t()
+    cos = inputs.rope[position, frequency].float().unsqueeze(1)
+    sin = inputs.rope[position, frequency + c.rotary_dim // 2].float().unsqueeze(1)
+
+    def norm_rope(x, weight):
+        x = x.float()
+        # A2 rounds gamma to BF16 and keeps norm and MRoPE in FP32.
+        normalized = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + c.eps)
+        normalized = normalized * (weight + 1).float()
+        first, second = normalized[..., : c.rotary_dim].chunk(2, dim=-1)
+        rotated = torch.cat(
+            (first * cos - second * sin, second * cos + first * sin), dim=-1
+        )
+        return torch.cat((rotated, normalized[..., c.rotary_dim :]), dim=-1).to(
+            torch.bfloat16
+        )
+
+    query = norm_rope(query, inputs.q_norm).reshape(t, c.q_size)
+    key = norm_rope(key.view(t, c.num_kv_heads, c.head_dim), inputs.k_norm)
+    return query, key
+
+
 def _reference_postprocess(inputs, rope, qkv):
     c, t = inputs.config, inputs.positions.shape[1]
     qgate, key, value = qkv.split((2 * c.q_size, c.kv_size, c.kv_size), dim=-1)
@@ -329,36 +415,39 @@ def _reference_postprocess(inputs, rope, qkv):
         x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + c.eps)
         return (x * (weight.float() + 1)).to(inputs.hidden.dtype)
 
-    query = normalize(query, inputs.q_norm).reshape(t, c.q_size)
-    key = normalize(key.view(t, c.num_kv_heads, c.head_dim), inputs.k_norm)
-    if flaggems_vllm.vendor_name == "metax":
-        frequency = torch.arange(c.rotary_dim // 2, device=query.device)
-        axis = torch.zeros_like(frequency)
-        axis[1 : 3 * c.mrope_section[1] : 3] = 1
-        axis[2 : 3 * c.mrope_section[2] : 3] = 2
-        position = inputs.positions[axis].t()
-        cosine = inputs.rope[position, frequency].unsqueeze(1)
-        sine = inputs.rope[position, frequency + c.rotary_dim // 2].unsqueeze(1)
-
-        def rotate(x):
-            heads = x.reshape(t, -1, c.head_dim)
-            first, second = heads[..., : c.rotary_dim].chunk(2, dim=-1)
-            return torch.cat(
-                (
-                    first * cosine - second * sine,
-                    second * cosine + first * sine,
-                    heads[..., c.rotary_dim :],
-                ),
-                dim=-1,
-            ).reshape_as(x)
-
-        query, key = rotate(query), rotate(key)
+    if qkv.device.type == "npu":
+        query, key = _ascend_norm_rope(inputs, query, key)
     else:
-        # The OpenPangu subclass overrides forward, while Qwen supplies forward_native.
-        apply_rope = (
-            rope.forward if c.mrope_mode == "interleaved" else rope.forward_native
-        )
-        query, key = apply_rope(inputs.positions, query, key)
+        query = normalize(query, inputs.q_norm).reshape(t, c.q_size)
+        key = normalize(key.view(t, c.num_kv_heads, c.head_dim), inputs.k_norm)
+        if flaggems_vllm.vendor_name == "metax":
+            frequency = torch.arange(c.rotary_dim // 2, device=query.device)
+            axis = torch.zeros_like(frequency)
+            axis[1 : 3 * c.mrope_section[1] : 3] = 1
+            axis[2 : 3 * c.mrope_section[2] : 3] = 2
+            position = inputs.positions[axis].t()
+            cosine = inputs.rope[position, frequency].unsqueeze(1)
+            sine = inputs.rope[position, frequency + c.rotary_dim // 2].unsqueeze(1)
+
+            def rotate(x):
+                heads = x.reshape(t, -1, c.head_dim)
+                first, second = heads[..., : c.rotary_dim].chunk(2, dim=-1)
+                return torch.cat(
+                    (
+                        first * cosine - second * sine,
+                        second * cosine + first * sine,
+                        heads[..., c.rotary_dim :],
+                    ),
+                    dim=-1,
+                ).reshape_as(x)
+
+            query, key = rotate(query), rotate(key)
+        else:
+            # The OpenPangu subclass overrides forward, while Qwen supplies forward_native.
+            apply_rope = (
+                rope.forward if c.mrope_mode == "interleaved" else rope.forward_native
+            )
+            query, key = apply_rope(inputs.positions, query, key)
     valid = inputs.slots >= 0
     slots = inputs.slots[valid]
     block, offset = slots // inputs.cache.shape[2], slots % inputs.cache.shape[2]
@@ -376,10 +465,14 @@ BF16_ATOL = 1e-2
 def check_outputs(actual, expected, actual_cache, expected_cache):
     dtype = expected_cache.dtype
     atol = {torch.bfloat16: BF16_ATOL, torch.float16: 2e-3, torch.float32: 1e-4}[dtype]
+    ascend = actual.query.device.type == "npu"
+    if ascend:
+        atol = 0.03
     for a, b in zip(actual.tensors(), expected.tensors()):
-        gems_assert_close(a, b, dtype, atol=atol)
+        gems_assert_close(a, to_reference(b) if ascend else b, dtype, atol=atol)
         assert torch.isfinite(a).all()
-    gems_assert_close(actual_cache, expected_cache, dtype, atol=atol)
+    cache_reference = to_reference(expected_cache) if ascend else expected_cache
+    gems_assert_close(actual_cache, cache_reference, dtype, atol=atol)
 
 
 METAX_OP_MODULE = "flaggems_vllm.runtime.backend._metax.ops.megapreattention"
@@ -711,6 +804,71 @@ def check_unaligned_inputs(inputs, rope):
             graph.reset()
 
 
+@contextmanager
+def worker_context(rank, tp, directory, tokens, mode, device):
+    from vllm.config import VllmConfig
+    from vllm.config.vllm import set_current_vllm_config
+
+    if device.type == "cuda":
+        torch.cuda.set_device(rank)
+        dist.init_process_group(
+            "nccl",
+            rank=rank,
+            world_size=tp,
+            init_method=f"file://{directory}/rdzv",
+            device_id=device,
+            timeout=timedelta(seconds=180),
+        )
+        try:
+            with set_current_vllm_config(VllmConfig()):
+                yield
+        finally:
+            dist.destroy_process_group()
+        return
+
+    from vllm.config import ParallelConfig
+    from vllm.distributed.parallel_state import (
+        destroy_distributed_environment,
+        destroy_model_parallel,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm.forward_context import set_forward_context
+    from vllm_ascend.ascend_config import init_ascend_config
+    from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+    from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
+
+    torch.npu.set_device(rank)
+    additional_config = {"enable_flashcomm1": True}
+    if mode != "cudagraph":
+        additional_config["ascend_compilation_config"] = {"enable_npugraph_ex": False}
+    config = VllmConfig(
+        parallel_config=ParallelConfig(tensor_parallel_size=tp),
+        additional_config=additional_config,
+    )
+    try:
+        with set_current_vllm_config(config):
+            init_ascend_config(config)
+            init_device_properties_triton()
+            init_distributed_environment(
+                world_size=tp,
+                rank=rank,
+                local_rank=rank,
+                distributed_init_method=f"file://{directory}/rdzv",
+                backend="hccl",
+                timeout=timedelta(seconds=180),
+            )
+            initialize_model_parallel(tensor_model_parallel_size=tp, backend="hccl")
+            with set_forward_context(None, config, num_tokens=tokens):
+                _EXTRA_CTX.flash_comm_v1_enabled = True
+                _EXTRA_CTX.pad_size = 0
+                with torch.npu.stream(torch.npu.Stream()):
+                    yield
+    finally:
+        destroy_model_parallel()
+        destroy_distributed_environment()
+
+
 def _worker(
     rank,
     tp,
@@ -724,43 +882,88 @@ def _worker(
     model_dims,
     kernel_config,
 ):
-    import torch
-    import torch.distributed as dist
+    device_type = "npu" if flaggems_vllm.vendor_name == "ascend" else "cuda"
 
-    torch.cuda.set_device(rank)
-    dist.init_process_group(
-        "nccl",
-        rank=rank,
-        world_size=tp,
-        init_method=f"file://{directory}/rdzv",
-        device_id=torch.device("cuda", rank),
-        timeout=timedelta(seconds=180),
-    )
-    from vllm.config import VllmConfig
-    from vllm.config.vllm import set_current_vllm_config
+    device = torch.device(device_type, rank)
+    with worker_context(rank, tp, directory, tokens, mode, device):
+        _run_worker(
+            rank,
+            tp,
+            tokens,
+            mode,
+            iterations,
+            warmup,
+            edge,
+            check_only,
+            directory,
+            model_dims,
+            kernel_config,
+            device,
+        )
 
-    native_context = set_current_vllm_config(VllmConfig())
-    native_context.__enter__()
+
+def _run_worker(
+    rank,
+    tp,
+    tokens,
+    mode,
+    iterations,
+    warmup,
+    edge,
+    check_only,
+    directory,
+    model_dims,
+    kernel_config,
+    device,
+):
+    ascend = device.type == "npu"
+    device_api = torch.npu if ascend else torch.cuda
+    workspace_capacity = kernel_config.pop("workspace_capacity", None)
     source, rope = make_inputs(
-        tokens, tp, rank, edge=edge, model_dims=model_dims, **kernel_config
+        tokens,
+        tp,
+        rank,
+        edge=edge,
+        model_dims=model_dims,
+        device=device,
+        **kernel_config,
     )
-    from flaggems_vllm.runtime.backend._nvidia.hopper.ops import (
-        megapreattention as impl,
-    )
+    if not ascend:
+        from flaggems_vllm.runtime.backend._nvidia.hopper.ops import (
+            megapreattention as impl,
+        )
 
     names = ["megapreattention"] if check_only else ["native", "megapreattention"]
     inputs = {
         name: replace(source, cache=torch.full_like(source.cache, 0.375))
         for name in names
     }
+    ascend_windows = {}
+    candidate = run_candidate
+    if ascend:
+        candidate = AscendCandidateWindow(
+            inputs["megapreattention"], capacity=workspace_capacity
+        )
+        ascend_windows["megapreattention"] = candidate
+        runtime = candidate.runtime
+        if workspace_capacity is not None:
+            rows = min(workspace_capacity, 2 * runtime.cores * runtime.block_rows) * tp
+            assert runtime.gathered.numel() == rows * source.hidden.shape[1]
+            assert candidate.workspace.projected.shape[0] == rows
+            assert candidate.workspace.prepared.shape[0] == rows
+
+    def logical_cache(name):
+        return ascend_windows[name].logical_cache() if ascend else inputs[name].cache
+
+    def clear_cache(name):
+        cache = ascend_windows[name].cache if ascend else inputs[name].cache
+        cache.fill_(0.375)
 
     def candidate_with_other_current_device(value):
-        # Exercise creation, cached calls and Graph capture with a different
-        # current device. The API must restore the caller's device on return.
         other = (rank + 1) % tp
-        with torch.cuda.device(other):
-            result = run_candidate(value)
-            assert torch.cuda.current_device() == other
+        with device_api.device(other):
+            result = candidate(value)
+            assert device_api.current_device() == other
         assert all(tensor.device == value.hidden.device for tensor in result.tensors())
         assert all(
             w.communication.device == value.hidden.device
@@ -770,35 +973,48 @@ def _worker(
 
     functions = {
         "megapreattention": (
-            candidate_with_other_current_device if check_only else run_candidate
+            candidate_with_other_current_device
+            if check_only and not ascend
+            else candidate
         ),
     }
     if not check_only:
         from benchmark.test_megapreattention import (
+            AscendNativeWindow,
             NativeWindow,
             measure_window,
             summarize_samples,
         )
 
-        native = NativeWindow(inputs["native"], rope, edge=edge)
+        if ascend:
+            native = AscendNativeWindow(inputs["native"])
+            ascend_windows["native"] = native
+        else:
+            native = NativeWindow(inputs["native"], rope, edge=edge)
         functions["native"] = native
     # Original-input oracle is independent of both native and candidate scratch.
     oracle_cache = torch.full_like(source.cache, 0.375)
     oracle = independent_reference(replace(source, cache=oracle_cache), rope)
     for name in names:
         actual = functions[name](inputs[name])
-        torch.cuda.synchronize()
-        check_outputs(actual, oracle, inputs[name].cache, oracle_cache)
+        device_api.synchronize()
+        check_outputs(actual, oracle, logical_cache(name), oracle_cache)
     for _ in range(warmup):
         for name in names:
             functions[name](inputs[name])
-    torch.cuda.synchronize()
+            if ascend:
+                device_api.synchronize()
+    device_api.synchronize()
     graphs, outputs = {}, {}
     if mode == "cudagraph":
         for name in names:
             dist.barrier()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
+            graph = device_api.NPUGraph() if ascend else device_api.CUDAGraph()
+            with device_api.graph(
+                graph,
+                stream=device_api.current_stream() if ascend else None,
+                capture_error_mode="global",
+            ):
                 outputs[name] = functions[name](inputs[name])
             graphs[name] = graph
 
@@ -815,31 +1031,36 @@ def _worker(
         source.hidden.mul_(scale)
         oracle_cache.fill_(0.375)
         oracle = independent_reference(replace(source, cache=oracle_cache), rope)
-        for window in impl._windows.values():
-            window.communication.buffer.fill_(
-                float("nan")
-            )  # test-only, never production
+        if ascend:
+            candidate.runtime.gathered.fill_(float("nan"))
+            # Poison every destination before peers can start writing.
+            device_api.synchronize()
+            dist.barrier()
+        else:
+            for window in impl._windows.values():
+                window.communication.buffer.fill_(float("nan"))
         for name in names:
-            inputs[name].cache.fill_(0.375)
+            clear_cache(name)
             if mode == "cudagraph":
                 graphs[name].replay()
                 actual = outputs[name]
             else:
                 actual = functions[name](inputs[name])
-            torch.cuda.synchronize()
-            check_outputs(actual, oracle, inputs[name].cache, oracle_cache)
+            device_api.synchronize()
+            check_outputs(actual, oracle, logical_cache(name), oracle_cache)
     # Unsupported metadata is rejected before any collective initialization.
     unsupported = {}
-    check_metadata = (
+    check_contract = (
         check_only
         and tp == 2
         and tokens == 1024
         and model_dims == (2048, 16, 2)
         and kernel_config["eps"] == 1e-6
     )
-    if check_metadata:
+    if check_contract and not ascend:
         check_unaligned_inputs(inputs["megapreattention"], rope)
-    for name in ("megapreattention",) if check_metadata else ():
+    if check_contract:
+        name = "megapreattention"
         value = inputs[name]
         bad_cases = {
             "fp32": replace(value, hidden=value.hidden.float()),
@@ -847,7 +1068,7 @@ def _worker(
                 value,
                 hidden=torch.empty(
                     (tokens // tp, value.hidden.shape[1] * 2),
-                    device="cuda",
+                    device=device,
                     dtype=torch.bfloat16,
                 )[:, ::2],
             ),
@@ -866,18 +1087,33 @@ def _worker(
             ),
         }
         unsupported[name] = {}
+        input_errors = (
+            (AssertionError, NotImplementedError) if ascend else AssertionError
+        )
         for label, bad in bad_cases.items():
             try:
-                run_candidate(bad)
-            except AssertionError:
+                candidate(bad)
+            except input_errors:
                 unsupported[name][label] = True
             else:
                 raise AssertionError(f"{name} silently accepted unsupported {label}")
         del bad_cases
 
+    if ascend and graphs:
+        # Exercise reuse across ranks with no host barrier between replays.
+        for _ in range(4):
+            source.hidden.mul_(0.875)
+            for name in names:
+                calls[name]()
+        oracle_cache.fill_(0.375)
+        oracle = independent_reference(replace(source, cache=oracle_cache), rope)
+        device_api.synchronize()
+        for name in names:
+            check_outputs(outputs[name], oracle, logical_cache(name), oracle_cache)
+
     samples = {name: {"wall": [], "device": []} for name in names}
     if not check_only:
-        samples = measure_window(calls, names, iterations)
+        samples = measure_window(calls, names, iterations, device_api=device_api)
     record = {
         "rank": rank,
         "samples": samples,
@@ -888,19 +1124,24 @@ def _worker(
     ranks = [None] * tp
     dist.all_gather_object(ranks, record)
     dist.barrier()
-    torch.cuda.synchronize()
+    device_api.synchronize()
     for graph in graphs.values():
         graph.reset()
     outputs.clear()
     graphs.clear()
     calls.clear()
-    with torch.cuda.device((rank + 1) % tp):
-        impl.clear_megapreattention_cache()
-        assert torch.cuda.current_device() == (rank + 1) % tp
+    if ascend:
+        candidate.workspace.close()
+        candidate.runtime.close()
+    else:
+        with device_api.device((rank + 1) % tp):
+            impl.clear_megapreattention_cache()
+            assert device_api.current_device() == (rank + 1) % tp
     if rank == 0:
         metrics = {} if check_only else summarize_samples(ranks, names, iterations)
         report = {
             "tp": tp,
+            "backend": device.type,
             "tokens": tokens,
             "mode": mode,
             "edge": edge,
@@ -916,8 +1157,6 @@ def _worker(
         (Path(directory) / "report.json").write_text(
             json.dumps(report, indent=2) + "\n"
         )
-    dist.destroy_process_group()
-    native_context.__exit__(None, None, None)
 
 
 def _check_split_rope_output(actual, expected, config):
@@ -1183,6 +1422,23 @@ def _ppu_worker(
         native_context.__exit__(None, None, None)
 
 
+def _join_workers(context):
+    deadline = time.monotonic() + 600
+    try:
+        while not context.join(timeout=1):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("megapreattention worker round exceeded 600s")
+    finally:
+        for process in context.processes:
+            if process.is_alive():
+                process.terminate()
+        for process in context.processes:
+            process.join(timeout=5)
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=5)
+
+
 def run_distributed(
     tp,
     tokens,
@@ -1204,6 +1460,7 @@ def run_distributed(
     larger_tokens=None,
     baseline_only=False,
     dtype=torch.bfloat16,
+    workspace_capacity=None,
 ):
     """Run independent rounds with a shared input and reference implementation."""
     import torch.multiprocessing as mp
@@ -1216,6 +1473,9 @@ def run_distributed(
         eps=eps,
     )
     worker = _worker
+    if flaggems_vllm.vendor_name == "ascend":
+        require_ascend(tp)
+        kernel_config.update(workspace_capacity=workspace_capacity)
     if flaggems_vllm.vendor_name == "thead":
         if mode != "cudagraph":
             raise ValueError("PPU MegaPreAttention measurement requires cudagraph mode")
@@ -1255,25 +1515,8 @@ def run_distributed(
                 nprocs=tp,
                 join=False,
             )
-            deadline = time.monotonic() + 600
-            try:
-                while not context.join(timeout=1):
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(
-                            "megapreattention worker round exceeded 600s"
-                        )
-                reports.append(
-                    json.loads((Path(directory) / "report.json").read_text())
-                )
-            finally:
-                for process in context.processes:
-                    if process.is_alive():
-                        process.terminate()
-                for process in context.processes:
-                    process.join(timeout=5)
-                    if process.is_alive():
-                        process.kill()
-                        process.join(timeout=5)
+            _join_workers(context)
+            reports.append(json.loads((Path(directory) / "report.json").read_text()))
     summary = {}
     if not check_only:
         from benchmark.test_megapreattention import summarize_rounds
@@ -1295,6 +1538,15 @@ def run_distributed(
         "reports": reports,
     }
     return result
+
+
+def require_ascend(tp):
+    if (
+        flaggems_vllm.vendor_name != "ascend"
+        or tp not in (2, 4)
+        or torch.npu.device_count() < tp
+    ):
+        pytest.skip(f"requires {tp} Ascend NPUs and TP2/4")
 
 
 def require_hopper(tp=1):
@@ -1327,7 +1579,8 @@ if not cfg.QUICK_MODE:
 
 @pytest.mark.parametrize("model_dims,tp,tokens,mode,edge", CASES)
 def test_megapreattention(model_dims, tp, tokens, mode, edge):
-    require_hopper(tp)
+    if flaggems_vllm.vendor_name != "ascend":
+        require_hopper(tp)
     result = run_distributed(
         tp,
         tokens,
@@ -1405,7 +1658,8 @@ ROPE_CASES = [
 
 @pytest.mark.parametrize("tp,sections,eps", ROPE_CASES)
 def test_megapreattention_rope_parameters(tp, sections, eps):
-    require_hopper(tp)
+    if flaggems_vllm.vendor_name != "ascend":
+        require_hopper(tp)
     result = run_distributed(
         tp,
         1024,
@@ -1504,3 +1758,84 @@ def test_megapreattention_large_cache_offsets():
     output = torch.empty(4, dtype=torch.int64, device="cuda")
     probe[(4,)](output, (1 << 21) + 7)
     assert output.tolist() == [(1 << 32) + (head << 30) + 7 * 512 for head in range(4)]
+
+
+@pytest.mark.parametrize("tp,tokens", ((2, 518), (4, 10780), (2, 16390)))
+def test_megapreattention_ascend_tail(tp, tokens):
+    require_ascend(tp)
+    result = run_distributed(
+        tp, tokens, "cudagraph", warmup=3, rounds=1, edge=True, check_only=True
+    )
+    assert result["correctness_passed"]
+
+
+def test_megapreattention_ascend_workspace_capacity():
+    tp = 2
+    require_ascend(tp)
+    result = run_distributed(
+        tp,
+        518,
+        "cudagraph",
+        rounds=1,
+        warmup=3,
+        edge=True,
+        check_only=True,
+        workspace_capacity=32768,
+        model_dims=(2080, 14, 2),
+        head_dim=128,
+        rotary_dim=32,
+        mrope_section=(6, 5, 5),
+        eps=0,
+    )
+    assert result["correctness_passed"]
+
+
+def _ascend_subgroup_worker(rank, directory):
+    device = torch.device("npu", rank)
+    with worker_context(rank, 4, directory, 518, "cudagraph", device):
+        groups = [
+            dist.new_group(ranks=pair, backend="hccl") for pair in ([0, 2], [1, 3])
+        ]
+        group = groups[rank % 2]
+        inputs, rope = make_inputs(518, 2, group.rank(), device=device, edge=True)
+        inputs.group = group
+        inputs.hidden.mul_(rank + 1)
+        first = AscendCandidateWindow(inputs)
+        second = AscendCandidateWindow(inputs, runtime=first.runtime)
+        with pytest.raises(RuntimeError, match="workspaces"):
+            first.runtime.close()
+        with torch.npu.stream(torch.npu.Stream()), pytest.raises(
+            RuntimeError, match="stream"
+        ):
+            first(inputs)
+        first(inputs)
+        second(inputs)
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph, stream=first.runtime.stream):
+            outputs = first(inputs), second(inputs)
+        try:
+            inputs.hidden.neg_()
+            expected = independent_reference(inputs, rope)
+            graph.replay()
+            torch.npu.synchronize()
+            for layer, output in zip((first, second), outputs):
+                check_outputs(output, expected, layer.logical_cache(), inputs.cache)
+        finally:
+            graph.reset()
+        first.workspace.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            first(inputs)
+        check_outputs(second(inputs), expected, second.logical_cache(), inputs.cache)
+        second.workspace.close()
+        first.runtime.close()
+        dist.destroy_process_group(group)
+
+
+def test_megapreattention_ascend_tp_subgroups():
+    require_ascend(4)
+    with tempfile.TemporaryDirectory(prefix="megapreattention-tp-") as directory:
+        context = torch.multiprocessing.spawn(
+            _ascend_subgroup_worker, args=(directory,), nprocs=4, join=False
+        )
+        _join_workers(context)
