@@ -71,10 +71,10 @@ def qsa_sparse_pipeline_launch(num_stages: int, split_topk: int | None = None) -
     if runtime_device.vendor_name == "thead":
         if split_topk is not None and split_topk > _QSA_PPU_SPLIT_MERGE_MAX_TOKENS:
             return dict(num_stages=num_stages)
-        options = pipeline_options(pipeline_merge_loads="any")
-        if options:
-            return dict(num_stages=num_stages, **options)
-        return dict(num_stages=num_stages)
+        return dict(
+            num_stages=num_stages,
+            **pipeline_options(pipeline_merge_loads="any"),
+        )
     if num_stages == 3:
         options = pipeline_options(pipeline_merge_loads="any")
         if options:

@@ -52,9 +52,8 @@ def _paged_kv_load(block_k, num_ctas, num_sms):
 def paged_kv_num_stages(num_stages, block_m, block_k, num_ctas, num_sms, kv_iters):
     """Prefetch depth of the paged K/V loop of flash_varlen_fwd_kernel.
 
-    This is the rule for the backends other than a T-Head PPU, which has its
-    own in _paged_kv_pipeline_thead(); call paged_kv_pipeline_config() rather
-    than this function to get the rule of the running backend.
+    This is the rule for backends other than a T-Head PPU; use
+    paged_kv_pipeline_config() to select the rule of the running backend.
 
     Few resident CTAs per SM leave the loop latency-bound, so a deeper prefetch
     (5 stages) wins; many CTAs per SM are better served by occupancy (2 stages).

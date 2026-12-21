@@ -229,7 +229,7 @@ def _paged_attn_fwd(
 
 
 def _is_ppu() -> bool:
-    """On a T-Head PPU the pipelining of this kernel stays as it was before FlagTree.
+    """Whether the active backend is a T-Head PPU.
 
     Merging the duplicate page-id loads slows the latency-bound decode loop
     down there instead of speeding it up, so the merge is switched off; the
@@ -274,6 +274,7 @@ def triton_unified_attention(
     v_descale,  # None
 ):
     """Paged attention with GQA, causal mask, and optional softcap."""
+    is_ppu = _is_ppu()
     num_seqs = len(seqused_k)
     num_query_heads = q.shape[1]
     head_size = q.shape[2]
@@ -297,7 +298,7 @@ def triton_unified_attention(
             TILE_KV = 64
             num_warps = 4
             num_stages = 3
-            if pipeline_options(pipeline_merge_loads="all") and not _is_ppu():
+            if pipeline_options(pipeline_merge_loads="all") and not is_ppu:
                 num_stages = _decode_num_stages(
                     num_stages, num_kv_heads * num_seqs, max_seqlen_k, q.device
                 )
@@ -339,6 +340,7 @@ def triton_unified_attention(
     # Grid: (max_q_blocks_per_seq, num_kv_heads, num_seqs)
     max_q_blocks = (max_seqlen_q + BLOCK_Q_POS - 1) // BLOCK_Q_POS
     grid = (max_q_blocks, num_kv_heads, num_seqs)
+    launch_options = pipeline_options(pipeline_merge_loads="off") if is_ppu else {}
 
     _paged_attn_fwd[grid](
         q,
@@ -380,7 +382,7 @@ def triton_unified_attention(
         HEAD_SIZE_PADDED=HEAD_SIZE_PADDED,
         num_warps=num_warps,
         num_stages=num_stages,
-        **(pipeline_options(pipeline_merge_loads="off") if _is_ppu() else {}),
+        **launch_options,
     )
 
     return out
