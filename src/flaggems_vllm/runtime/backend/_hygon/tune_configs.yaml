@@ -1329,6 +1329,13 @@ lora_shrink_grouped:
     num_warps: 4
     num_stages: 1
 
+# One storage unit per thread. With BLOCK=1024 and four warps, the HIP
+# compiler can miscompile strided byte offsets and read before the input.
+pad_indexer_heads:
+  - META: {BLOCK: 256}
+    num_warps: 4
+    num_stages: 1
+
 per_token_quant_int8:
   - gen: true
     param_map:
