@@ -30,23 +30,29 @@ def native():
     return hc_combine
 
 
-def grid():
-    # N, HC, D, layout; both branches have exactly the same workload denominator.
+def grid(*, comprehensive=False):
+    # N, HC, D, dense injection, packed injection. Core and the NV collector
+    # cover each layout/injection pair twice per dtype, from decode to prefill.
     shapes = [
-        (1, 1, 1),
-        (1, 3, 127),
-        (1, 4, 4096),
-        (7, 3, 513),
-        (16, 4, 4096),
-        (127, 4, 1024),
-        (1024, 4, 4096),
-        (4096, 4, 1024),
+        (1, 4, 4096, "none", "fp32"),
+        (7, 3, 513, "same", "fp32"),
+        (16, 4, 4096, "fp32", "same"),
+        (127, 4, 1024, "none", "same"),
+        (1024, 4, 4096, "same", "none"),
+        (4096, 4, 1024, "fp32", "none"),
     ]
+    if comprehensive:
+        sizes = [(1, 1, 1), (1, 3, 127)] + [shape[:3] for shape in shapes]
+        return [
+            dict(n=n, hc=hc, d=d, layout=layout, injection=injection)
+            for n, hc, d in sizes
+            for layout in ("dense", "packed")
+            for injection in ("none", "same", "fp32")
+        ]
     return [
         dict(n=n, hc=hc, d=d, layout=layout, injection=injection)
-        for n, hc, d in shapes
-        for layout in ("dense", "packed")
-        for injection in ("none", "same", "fp32")
+        for n, hc, d, dense, packed in shapes
+        for layout, injection in (("dense", dense), ("packed", packed))
     ]
 
 

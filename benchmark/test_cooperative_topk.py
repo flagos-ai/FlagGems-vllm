@@ -113,7 +113,10 @@ class CooperativeTopKBenchmark(base.Benchmark):
 
 @pytest.mark.cooperative_topk
 @pytest.mark.skipif(
-    flaggems_vllm.device not in ("cuda", "musa", "npu")
+    (
+        flaggems_vllm.device not in ("cuda", "musa", "npu")
+        and flaggems_vllm.vendor_name != "enflame"
+    )
     or not flaggems_vllm.runtime.torch_device_fn.is_available(),
     reason="CUDA, MUSA or NPU device required",
 )

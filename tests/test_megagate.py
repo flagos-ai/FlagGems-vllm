@@ -12,17 +12,1622 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MegaGate correctness tests."""
+"""MegaGate contract and correctness tests for Hopper, Ascend and Hygon."""
+
+from __future__ import annotations
 
 import ctypes
+import importlib
+import inspect
+import os
+import sys
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
+from itertools import combinations
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 import torch.nn.functional as F
+import yaml
 
 import flaggems_vllm
+from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megagate import MegaGateContext
+from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megagate import (
+    api as megagate_api,
+)
+from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megagate import (
+    capabilities as megagate_capabilities,
+)
+from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megagate import (
+    create_megagate_context,
+    megagate,
+)
+from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megagate import (
+    sqrt_softplus_h4096_e256_k6 as dsv4_module,
+)
+from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megagate.api import (
+    EXPERTS,
+    HIDDEN,
+    PROFILE,
+    PROFILES,
+    ROUTED_SCALING_FACTOR,
+    SUPPORTED_TOKENS,
+    TOPK,
+    MegaGateContextError,
+    UnpreparedShapeError,
+)
+from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megagate.capabilities import (
+    _has_module_wide_named_barrier_support,
+    is_megagate_available,
+    require_megagate_tle,
+    supports_megagate_tle,
+    supports_module_wide_named_barriers,
+)
+from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megagate.registry import (
+    ShapeKey,
+    get_kernel_plan,
+    get_profile,
+)
+
+pytestmark = pytest.mark.megagate
+
+DSV4_EAGER_TOKENS = (
+    1028,
+    2048,
+    3076,
+    3805,
+    4100,
+    4835,
+    7884,
+    8221,
+    13021,
+    16384,
+)
+
+# One representative exact-T case per production schedule family.  The full
+# 50-shape performance matrix lives in the dedicated acceptance harness; this
+# smaller set makes every distinct fused leaf compile and prove its numerical
+# semantics in ordinary Hopper CI.
+SCHEDULE_FAMILY_CASES = (
+    ("dsv32", 1028, "v371"),
+    ("dsv32", 12292, "v372"),
+    ("dsv32", 14305, "v435"),
+    ("qwen_h2048_e256_k8", 1034, "v366"),
+    ("qwen_h2048_e256_k8", 4107, "v365"),
+    ("qwen_h2048_e256_k8", 4434, "v364"),
+    ("qwen_h2048_e256_k8", 9309, "v363"),
+    ("qwen_h2048_e256_k8", 16384, "v367"),
+    ("qwen_h4096_e512_k10", 1035, "v371"),
+    ("qwen_h4096_e512_k10", 2048, "v400"),
+    ("qwen_h4096_e512_k10", 4107, "v412"),
+    ("qwen_h4096_e512_k10", 4434, "v414"),
+    ("qwen_h4096_e512_k10", 5240, "v431"),
+    ("qwen_h4096_e512_k10", 8214, "v394"),
+    ("qwen_h4096_e512_k10", 13421, "v430"),
+    ("qwen_h4096_e512_k10", 16384, "v415"),
+)
+
+
+def _has_hopper_megagate() -> bool:
+    if flaggems_vllm.vendor_name != "nvidia" or not torch.cuda.is_available():
+        return False
+    if tuple(torch.cuda.get_device_capability()) != (9, 0):
+        return False
+    return is_megagate_available()
+
+
+HOPPER_MEGAGATE_AVAILABLE = _has_hopper_megagate()
+
+
+def test_megagate_queries_backend_for_all_tle_primitives(monkeypatch) -> None:
+    query = Mock(return_value=True)
+    tle_api = SimpleNamespace(
+        is_tle_supported=query,
+        language=SimpleNamespace(MeshConfig=object, gpu=SimpleNamespace(smem=object())),
+    )
+    experimental = importlib.import_module("triton.experimental")
+    monkeypatch.setattr(experimental, "tle", tle_api, raising=False)
+    monkeypatch.setitem(sys.modules, "triton.experimental.tle", tle_api)
+    monkeypatch.setattr(
+        megagate_capabilities, "supports_module_wide_named_barriers", lambda: True
+    )
+
+    assert is_megagate_available()
+    query.assert_called_once()
+    assert set(query.call_args.args[0]) == {
+        "device_mesh",
+        "distributed_barrier",
+        "shard_id",
+        "pipe",
+        "pipe.reader",
+        "pipe.reader.wait",
+        "pipe.reader.release",
+        "pipe.writer",
+        "pipe.writer.acquire",
+        "pipe.writer.commit",
+        "gpu.alloc",
+        "gpu.alloc_barrier",
+        "gpu.barrier_wait",
+        "gpu.buffered_tensor.subslice",
+        "gpu.copy",
+        "gpu.local_ptr",
+        "gpu.warp_specialize",
+        "gpu.wgmma",
+        "gpu.wgmma_wait",
+    }
+
+    query.return_value = False
+    assert not is_megagate_available()
+    with pytest.raises(RuntimeError, match="requires TLE"):
+        require_megagate_tle()
+
+    query.side_effect = RuntimeError("backend unavailable")
+    assert not is_megagate_available()
+    del tle_api.is_tle_supported
+    assert not is_megagate_available()
+
+
+def test_megagate_checks_unregistered_tle_language_symbols() -> None:
+    language = SimpleNamespace(MeshConfig=object, gpu=SimpleNamespace(smem=object()))
+    tle_api = SimpleNamespace(is_tle_supported=lambda _: True, language=language)
+    assert supports_megagate_tle(tle_api)
+    language.MeshConfig = None
+    assert not supports_megagate_tle(tle_api)
+    language.MeshConfig = object
+    del language.gpu.smem
+    assert not supports_megagate_tle(tle_api)
+
+
+def test_megagate_handles_missing_tle_shared_library(monkeypatch) -> None:
+    original_import = __import__
+
+    def import_without_cuda_runtime(name, *args, **kwargs):
+        if name.startswith("triton.experimental.tle"):
+            raise OSError("libcudart.so.12: cannot open shared object file")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", import_without_cuda_runtime)
+    assert not is_megagate_available()
+    # Probe without changing the cached result used by the other Hopper tests.
+    assert not supports_module_wide_named_barriers.__wrapped__()
+    with pytest.raises(RuntimeError, match="requires Triton TLE support") as exc:
+        require_megagate_tle()
+    assert isinstance(exc.value.__cause__, OSError)
+
+
+def test_megagate_named_barrier_capability_requires_fixed_contract() -> None:
+    def api(*args, **kwargs):
+        raise AssertionError("capability probe executed a compiler API")
+
+    def reserve(_semantic, count, _generator=None):
+        raise AssertionError("capability probe executed the frontend allocator")
+
+    core = SimpleNamespace(
+        _FIRST_VIRTUAL_NAMED_BARRIER_ID=16,
+        _reserve_named_barrier_ids=reserve,
+    )
+    libtriton = SimpleNamespace(
+        tle=SimpleNamespace(
+            passes=SimpleNamespace(add_allocate_named_barriers=api),
+        )
+    )
+
+    assert _has_module_wide_named_barrier_support(core, libtriton)
+
+    core._FIRST_VIRTUAL_NAMED_BARRIER_ID = 15
+    assert not _has_module_wide_named_barrier_support(core, libtriton)
+    core._FIRST_VIRTUAL_NAMED_BARRIER_ID = 16
+
+    def legacy_reserve(_semantic, count):
+        raise AssertionError("capability probe executed the legacy allocator")
+
+    core._reserve_named_barrier_ids = legacy_reserve
+    assert not _has_module_wide_named_barrier_support(core, libtriton)
+    core._reserve_named_barrier_ids = object()
+    assert not _has_module_wide_named_barrier_support(core, libtriton)
+    core._reserve_named_barrier_ids = reserve
+
+    libtriton.tle.passes.add_allocate_named_barriers = object()
+    assert not _has_module_wide_named_barrier_support(core, libtriton)
+
+
+def test_megagate_named_barrier_capability_is_cached() -> None:
+    first = supports_module_wide_named_barriers()
+    before = supports_module_wide_named_barriers.cache_info()
+    assert supports_module_wide_named_barriers() is first
+    after = supports_module_wide_named_barriers.cache_info()
+    assert after.misses == before.misses
+    assert after.hits == before.hits + 1
+
+
+@pytest.mark.megagate
+def test_megagate_dsv4_public_contract() -> None:
+    assert PROFILE == "dsv4_flash"
+    assert (HIDDEN, EXPERTS, TOPK) == (4096, 256, 6)
+    assert ROUTED_SCALING_FACTOR == 1.5
+    assert SUPPORTED_TOKENS == DSV4_EAGER_TOKENS
+
+    context = MegaGateContext()
+    factory_context = create_megagate_context()
+    assert context.profile == PROFILE
+    assert factory_context.profile == PROFILE
+    assert context.prepared_tokens == ()
+    assert context.kernel_count_per_call == 1
+    assert set(dsv4_module.LEAF_IMPLEMENTATION_BY_TOKENS) == set(SUPPORTED_TOKENS)
+    assert set(dsv4_module.LEAF_IMPLEMENTATION_BY_TOKENS.values()) == {
+        "clusterless",
+        "quadmath",
+    }
+
+
+@pytest.mark.parametrize("profile_name", tuple(PROFILES))
+def test_megagate_profile_shape_plans_match_modules(profile_name: str) -> None:
+    profile = PROFILES[profile_name]
+    actual_leaves = {}
+    implementation_modules = set()
+    for tokens in profile.supported_tokens:
+        plan = get_kernel_plan(profile.shape_key(tokens))
+        module = importlib.import_module(plan.implementation_module)
+        implementation_modules.add(module)
+        assert (module.HIDDEN, module.EXPERTS, module.TOPK) == (
+            profile.hidden,
+            profile.experts,
+            profile.topk,
+        )
+        assert module.ROUTED_SCALING_FACTOR == profile.routed_scaling_factor
+        assert tokens in module.SUPPORTED_TOKENS
+        assert module.TOKEN_TO_LEAF[tokens] == plan.source_leaf
+        assert module.MegaGateContextError is MegaGateContextError
+        assert module.UnpreparedShapeError is UnpreparedShapeError
+        actual_leaves[tokens] = plan.source_leaf
+    assert len(implementation_modules) == 1
+    assert actual_leaves == dict(profile.source_leaf_by_tokens)
+
+    context = create_megagate_context(profile=profile_name)
+    assert context.profile == profile_name
+    assert context.profile_spec is profile
+    assert context.supported_tokens == profile.supported_tokens
+    assert context.source_leaf_by_tokens == dict(profile.source_leaf_by_tokens)
+    context.close()
+
+
+def test_megagate_profile_aliases_are_not_dispatch_key_fields() -> None:
+    assert {"model", "module", "name", "profile"}.isdisjoint(
+        ShapeKey.__dataclass_fields__
+    )
+    assert "module" not in type(PROFILES["dsv4_flash"]).__dataclass_fields__
+    for alias, canonical, tokens in (
+        ("dsv4", "dsv4_flash", 1028),
+        ("deepseek_v4", "dsv4_flash", 1028),
+        ("deepseek_v3_2", "dsv32", 1028),
+        ("qwen_h2048", "qwen_h2048_e256_k8", 1034),
+        ("qwen_h4096", "qwen_h4096_e512_k10", 1035),
+    ):
+        alias_profile = get_profile(alias)
+        canonical_profile = get_profile(canonical)
+        alias_shape = alias_profile.shape_key(tokens)
+        canonical_shape = canonical_profile.shape_key(tokens)
+        assert alias_shape == canonical_shape
+        assert get_kernel_plan(alias_shape) is get_kernel_plan(canonical_shape)
+
+
+def test_megagate_api_signatures_keep_prepare_outside_hot_path() -> None:
+    prepare = inspect.signature(MegaGateContext.prepare).parameters
+    assert list(prepare) == [
+        "self",
+        "x",
+        "gate_weight",
+        "correction_bias",
+        "routed_scaling_factor",
+    ]
+    assert prepare["routed_scaling_factor"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert prepare["routed_scaling_factor"].default is None
+    assert prepare["correction_bias"].default is None
+
+    hot_path = inspect.signature(megagate).parameters
+    assert list(hot_path) == [
+        "x",
+        "gate_weight",
+        "correction_bias",
+        "context",
+        "routed_scaling_factor",
+    ]
+    assert hot_path["context"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert hot_path["context"].default is inspect.Parameter.empty
+    assert hot_path["routed_scaling_factor"].default is None
+
+
+def test_megagate_rejects_unknown_profile() -> None:
+    with pytest.raises(ValueError, match="unsupported MegaGate profile"):
+        create_megagate_context(profile="not-a-profile")
+
+
+def test_megagate_rejects_unknown_context_before_tensor_access() -> None:
+    with pytest.raises(TypeError, match="context must be MegaGateContext"):
+        megagate(None, None, None, context=object())
+
+
+def test_megagate_context_close_releases_host_state() -> None:
+    context = MegaGateContext()
+    context.close()
+    assert context.prepared_tokens == ()
+
+
+def test_megagate_prepares_exact_plans_and_caches_device_capability(
+    monkeypatch,
+) -> None:
+    if flaggems_vllm.vendor_name == "enflame":
+
+        class Device:
+            type = "cuda"
+            index = 0
+
+            def __hash__(self):
+                return hash((self.type, self.index))
+
+            def __eq__(self, other):
+                return isinstance(other, Device) and (self.type, self.index) == (
+                    other.type,
+                    other.index,
+                )
+
+            def __repr__(self):
+                return "device(type='cuda', index=0)"
+
+    class Tensor:
+        def __init__(self, shape):
+            self.shape = shape
+            self.ndim = len(shape)
+            self.dtype = torch.bfloat16
+            self.device = (
+                Device()
+                if flaggems_vllm.vendor_name == "enflame"
+                else torch.device("cuda", 0)
+            )
+
+    capability_queries = []
+    plans = []
+    closed = []
+
+    def get_capability(device):
+        capability_queries.append(device)
+        return (9, 0)
+
+    class HostContext:
+        def prepare(self, x, weight, bias, *, routed_scaling_factor, plan):
+            if not plans:
+                plans.append(None)
+                raise RuntimeError("injected prepare failure")
+            plans.append(plan)
+
+        def run(self, x, weight, bias, *, routed_scaling_factor):
+            return x, weight
+
+        def close(self):
+            closed.append(self)
+
+    monkeypatch.setattr(
+        megagate_api,
+        "torch",
+        SimpleNamespace(
+            Tensor=Tensor,
+            cuda=SimpleNamespace(get_device_capability=get_capability),
+        ),
+    )
+    monkeypatch.setattr(
+        megagate_api,
+        "_load_plan_module",
+        lambda plan: SimpleNamespace(MegaGateContext=HostContext),
+    )
+    context = MegaGateContext()
+    first, second = (Tensor((tokens, HIDDEN)) for tokens in SUPPORTED_TOKENS[:2])
+    weight = Tensor((EXPERTS, HIDDEN))
+
+    with pytest.raises(RuntimeError, match="injected prepare failure"):
+        context.prepare(first, weight)
+    assert context.prepared_tokens == ()
+    with pytest.raises(UnpreparedShapeError):
+        megagate(first, weight, context=context)
+
+    for x in (first, second):
+        context.prepare(x, weight)
+        assert plans[-1] is get_kernel_plan(context.profile_spec.shape_key(x.shape[0]))
+        assert megagate(x, weight, context=context) == (x, weight)
+    assert context.prepared_tokens == SUPPORTED_TOKENS[:2]
+    assert capability_queries == [first.device, first.device]
+
+    context.close()
+    assert context.prepared_tokens == ()
+    assert len(closed) == 1
+    with pytest.raises(UnpreparedShapeError):
+        megagate(first, weight, context=context)
+    assert capability_queries == [first.device, first.device]
+
+
+@pytest.mark.parametrize("tokens", [1, 1024, 4101, 16385])
+def test_megagate_exact_token_dispatch_fails_closed_on_cpu(tokens: int) -> None:
+    # Meta tensors keep this source/API test cheap and prove that an unsupported
+    # exact T is rejected before any CUDA or TLE operation is attempted.
+    x = torch.empty((tokens, HIDDEN), dtype=torch.bfloat16, device="meta")
+    gate_weight = torch.empty((EXPERTS, HIDDEN), dtype=torch.bfloat16, device="meta")
+    correction_bias = torch.empty((EXPERTS,), dtype=torch.float32, device="meta")
+    with pytest.raises(ValueError, match=rf"rejects T={tokens}"):
+        megagate(
+            x,
+            gate_weight,
+            correction_bias,
+            context=MegaGateContext(),
+        )
+
+
+def test_megagate_supported_token_rejects_non_cuda_abi() -> None:
+    tokens = SUPPORTED_TOKENS[0]
+    x = torch.empty((tokens, HIDDEN), dtype=torch.bfloat16, device="meta")
+    gate_weight = torch.empty((EXPERTS, HIDDEN), dtype=torch.bfloat16, device="meta")
+    correction_bias = torch.empty((EXPERTS,), dtype=torch.float32, device="meta")
+    with pytest.raises(ValueError, match="requires CUDA inputs"):
+        megagate(
+            x,
+            gate_weight,
+            correction_bias,
+            context=MegaGateContext(),
+        )
+
+
+@pytest.mark.parametrize("tokens", (1028, 16384))
+@pytest.mark.skipif(
+    not HOPPER_MEGAGATE_AVAILABLE,
+    reason="MegaGate correctness requires NVIDIA SM90 and its TLE APIs",
+)
+def test_megagate_dsv4_hopper_correctness_and_public_export(tokens: int) -> None:
+    generator = torch.Generator(device="cuda").manual_seed(20261112)
+    x = torch.randn(
+        (tokens, HIDDEN),
+        dtype=torch.bfloat16,
+        device="cuda",
+        generator=generator,
+    )
+    gate_weight = torch.randn(
+        (EXPERTS, HIDDEN),
+        dtype=torch.bfloat16,
+        device="cuda",
+        generator=generator,
+    ).mul_(HIDDEN**-0.5)
+    correction_bias = torch.randn(
+        (EXPERTS,),
+        dtype=torch.float32,
+        device="cuda",
+        generator=generator,
+    ).mul_(0.01)
+
+    assert flaggems_vllm.megagate is megagate
+    assert flaggems_vllm.create_megagate_context is create_megagate_context
+
+    context = flaggems_vllm.create_megagate_context(profile=PROFILE)
+    context.prepare(
+        x,
+        gate_weight,
+        correction_bias,
+        routed_scaling_factor=ROUTED_SCALING_FACTOR,
+    )
+    assert context.prepared_tokens == (tokens,)
+
+    weights, indices = flaggems_vllm.megagate(
+        x,
+        gate_weight,
+        correction_bias,
+        context=context,
+        routed_scaling_factor=ROUTED_SCALING_FACTOR,
+    )
+    torch.cuda.synchronize()
+
+    assert tuple(weights.shape) == (tokens, TOPK)
+    assert tuple(indices.shape) == (tokens, TOPK)
+    assert weights.dtype == torch.float32
+    assert indices.dtype == torch.int64
+    assert bool(torch.all((indices >= 0) & (indices < EXPERTS)))
+    sorted_indices = indices.sort(dim=1).values
+    assert bool(torch.all(sorted_indices[:, 1:] != sorted_indices[:, :-1]))
+
+    try:
+        logits = torch.mm(x, gate_weight.T, out_dtype=torch.float32)
+    except TypeError:
+        logits = x.float() @ gate_weight.float().T
+    raw_scores = torch.nn.functional.softplus(logits).sqrt()
+    ranking = raw_scores + correction_bias
+    # vLLM's fused_topk_bias resolves equal ranking scores by preferring the
+    # smaller expert id.  A stable descending sort preserves the original
+    # ascending expert order and therefore models that tie rule exactly;
+    # torch.topk does not define the order of equal elements.
+    expected_indices = torch.argsort(
+        ranking,
+        dim=1,
+        descending=True,
+        stable=True,
+    )[
+        :, :TOPK
+    ].to(torch.int64)
+    torch.testing.assert_close(indices, expected_indices, rtol=0, atol=0)
+
+    expected_weights = raw_scores.gather(1, expected_indices)
+    expected_weights = (
+        expected_weights / expected_weights.sum(dim=1, keepdim=True)
+    ) * ROUTED_SCALING_FACTOR
+    torch.testing.assert_close(weights, expected_weights, rtol=5e-3, atol=5e-4)
+
+    if tokens == DSV4_EAGER_TOKENS[0]:
+        rebound_x = x.clone()
+        rebound_weight = gate_weight.clone()
+        rebound_bias = correction_bias.clone()
+
+        # Clearing address-bound descriptors and preparing an already-compiled
+        # leaf must fully rebind both X and W before the next hot-path call.
+        context.clear_cached_descriptors()
+        context.prepare(rebound_x, rebound_weight, rebound_bias)
+        assert context._weight_descriptor_entries[64] is not None
+        actual_weights, actual_indices = flaggems_vllm.megagate(
+            rebound_x,
+            rebound_weight,
+            rebound_bias,
+            context=context,
+            routed_scaling_factor=ROUTED_SCALING_FACTOR,
+        )
+        torch.cuda.synchronize()
+        torch.testing.assert_close(actual_weights, weights, rtol=0, atol=0)
+        torch.testing.assert_close(actual_indices, indices, rtol=0, atol=0)
+
+        allocated_weights, allocated_indices = flaggems_vllm.megagate(
+            rebound_x,
+            rebound_weight,
+            rebound_bias,
+            context=context,
+            routed_scaling_factor=ROUTED_SCALING_FACTOR,
+        )
+        torch.cuda.synchronize()
+        torch.testing.assert_close(allocated_weights, weights, rtol=0, atol=0)
+        torch.testing.assert_close(allocated_indices, indices, rtol=0, atol=0)
+
+
+def _stable_descending_indices(values: torch.Tensor, topk: int) -> torch.Tensor:
+    """Match the production tie rule: equal scores prefer smaller expert id."""
+
+    return torch.argsort(values, dim=1, descending=True, stable=True)[:, :topk]
+
+
+def _reference_non_dsv4_routing(
+    profile_name: str,
+    x: torch.Tensor,
+    gate_weight: torch.Tensor,
+    correction_bias: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    profile = PROFILES[profile_name]
+    if profile.routing == "grouped_sigmoid_bias":
+        assert correction_bias is not None
+        # DSV3.2 GateLinear keeps its model BF16 producer boundary.  Routing
+        # itself is FP32, including sigmoid, correction bias, and normalization.
+        logits = torch.mm(x, gate_weight.T).float()
+        raw_scores = logits.sigmoid()
+        ranking = raw_scores + correction_bias
+        group_scores = (
+            ranking.view(x.shape[0], 8, 32)
+            .sort(dim=2, descending=True, stable=True)
+            .values[:, :, :2]
+            .sum(dim=2)
+        )
+        group_indices = _stable_descending_indices(group_scores, 4)
+        group_mask = torch.zeros_like(group_scores, dtype=torch.bool)
+        group_mask.scatter_(1, group_indices, True)
+        expert_mask = group_mask.unsqueeze(2).expand(-1, -1, 32).reshape_as(ranking)
+        ranking = ranking.masked_fill(~expert_mask, float("-inf"))
+        indices = _stable_descending_indices(ranking, profile.topk)
+        weights = raw_scores.gather(1, indices)
+    else:
+        assert profile.routing == "softmax"
+        assert correction_bias is None
+        # Qwen's production baseline is BF16 ReplicatedLinear followed by an
+        # FP32 router.  Preserve that producer boundary before selecting and
+        # normalizing experts; an FP32-accumulator-only oracle can disagree at
+        # top-k boundaries and would not validate the chain being replaced.
+        logits = torch.mm(x, gate_weight.T).float()
+        indices = _stable_descending_indices(logits, profile.topk)
+        # Selecting from the full softmax and then renormalizing is exactly a
+        # softmax over the selected logits, while avoiding a large temporary.
+        weights = torch.softmax(logits.gather(1, indices), dim=1)
+
+    weights = weights / weights.sum(dim=1, keepdim=True)
+    weights = weights * profile.routed_scaling_factor
+    return weights.float(), indices.to(torch.int32)
+
+
+@pytest.mark.parametrize(
+    "profile_name,tokens,source_leaf",
+    SCHEDULE_FAMILY_CASES,
+    ids=[
+        f"{profile_name}-{source_leaf}-T{tokens}"
+        for profile_name, tokens, source_leaf in SCHEDULE_FAMILY_CASES
+    ],
+)
+@pytest.mark.skipif(
+    not HOPPER_MEGAGATE_AVAILABLE,
+    reason="MegaGate correctness requires NVIDIA SM90 and its TLE APIs",
+)
+def test_megagate_new_schedule_family_hopper_correctness(
+    profile_name: str,
+    tokens: int,
+    source_leaf: str,
+) -> None:
+    profile = PROFILES[profile_name]
+    assert profile.source_leaf_by_tokens[tokens] == source_leaf
+    generator = torch.Generator(device="cuda").manual_seed(
+        20261112 + tokens + profile.hidden
+    )
+    x = torch.randn(
+        (tokens, profile.hidden),
+        dtype=torch.bfloat16,
+        device="cuda",
+        generator=generator,
+    )
+    gate_weight = torch.randn(
+        (profile.experts, profile.hidden),
+        dtype=torch.bfloat16,
+        device="cuda",
+        generator=generator,
+    ).mul_(profile.hidden**-0.5)
+    correction_bias = None
+    if profile.routing == "grouped_sigmoid_bias":
+        correction_bias = torch.randn(
+            (profile.experts,),
+            dtype=torch.float32,
+            device="cuda",
+            generator=generator,
+        ).mul_(0.01)
+
+    context = create_megagate_context(profile=profile_name)
+    try:
+        context.prepare(
+            x,
+            gate_weight,
+            correction_bias,
+            routed_scaling_factor=profile.routed_scaling_factor,
+        )
+        assert context.prepared_tokens == (tokens,)
+        assert context.source_leaf_by_tokens[tokens] == source_leaf
+
+        actual_weights, actual_indices = megagate(
+            x,
+            gate_weight,
+            correction_bias,
+            context=context,
+            routed_scaling_factor=profile.routed_scaling_factor,
+        )
+        torch.cuda.synchronize()
+        expected_weights, expected_indices = _reference_non_dsv4_routing(
+            profile_name,
+            x,
+            gate_weight,
+            correction_bias,
+        )
+        torch.testing.assert_close(actual_indices, expected_indices, rtol=0, atol=0)
+        torch.testing.assert_close(
+            actual_weights,
+            expected_weights,
+            rtol=2.0e-4,
+            atol=2.0e-4,
+        )
+        torch.testing.assert_close(
+            actual_weights.sum(dim=1),
+            torch.full(
+                (tokens,),
+                profile.routed_scaling_factor,
+                dtype=torch.float32,
+                device="cuda",
+            ),
+            rtol=0,
+            atol=2.0e-3,
+        )
+    finally:
+        context.close()
+
+
+@pytest.mark.skipif(
+    not HOPPER_MEGAGATE_AVAILABLE,
+    reason="MegaGate stream contract requires NVIDIA SM90 and its TLE APIs",
+)
+@pytest.mark.parametrize(
+    "profile_name,tokens",
+    (
+        ("dsv4_flash", 1028),
+        ("dsv32", 1028),
+        ("qwen_h2048_e256_k8", 4434),
+        ("qwen_h4096_e512_k10", 1035),
+    ),
+)
+def test_megagate_requires_prepare_on_each_cuda_stream(
+    profile_name: str, tokens: int
+) -> None:
+    profile = PROFILES[profile_name]
+    x = torch.zeros((tokens, profile.hidden), dtype=torch.bfloat16, device="cuda")
+    gate_weight = torch.zeros(
+        (profile.experts, profile.hidden), dtype=torch.bfloat16, device="cuda"
+    )
+    correction_bias = (
+        torch.zeros((profile.experts,), dtype=torch.float32, device="cuda")
+        if profile.routing.endswith("_bias")
+        else None
+    )
+    context = create_megagate_context(profile=profile_name)
+    context.prepare(
+        x,
+        gate_weight,
+        correction_bias,
+        routed_scaling_factor=profile.routed_scaling_factor,
+    )
+
+    default_stream = torch.cuda.current_stream()
+    other_stream = torch.cuda.Stream()
+    other_stream.wait_stream(default_stream)
+    with torch.cuda.stream(other_stream):
+        with pytest.raises(UnpreparedShapeError, match="current CUDA stream"):
+            megagate(
+                x,
+                gate_weight,
+                correction_bias,
+                context=context,
+                routed_scaling_factor=profile.routed_scaling_factor,
+            )
+        context.prepare(
+            x,
+            gate_weight,
+            correction_bias,
+            routed_scaling_factor=profile.routed_scaling_factor,
+        )
+        weights, indices = megagate(
+            x,
+            gate_weight,
+            correction_bias,
+            context=context,
+            routed_scaling_factor=profile.routed_scaling_factor,
+        )
+    default_stream.wait_stream(other_stream)
+    assert tuple(weights.shape) == (tokens, profile.topk)
+    assert tuple(indices.shape) == (tokens, profile.topk)
+    context.close()
+
+
+@pytest.mark.skipif(
+    not HOPPER_MEGAGATE_AVAILABLE,
+    reason="MegaGate prepare rollback requires NVIDIA SM90 and its TLE APIs",
+)
+def test_megagate_prepare_failure_rolls_back_context(monkeypatch) -> None:
+    tokens = DSV4_EAGER_TOKENS[0]
+    x = torch.zeros((tokens, HIDDEN), dtype=torch.bfloat16, device="cuda")
+    gate_weight = torch.zeros((EXPERTS, HIDDEN), dtype=torch.bfloat16, device="cuda")
+    correction_bias = torch.zeros((EXPERTS,), dtype=torch.float32, device="cuda")
+    clusterless = dsv4_module._load_leaves()["clusterless"]
+
+    def fail_warmup(*args, **kwargs):
+        raise RuntimeError("injected compile failure")
+
+    monkeypatch.setattr(
+        clusterless._b128_clusterless_last_arriver_kernel,
+        "warmup",
+        fail_warmup,
+    )
+    context = create_megagate_context()
+    with pytest.raises(RuntimeError, match="injected compile failure"):
+        context.prepare(x, gate_weight, correction_bias)
+
+    assert context.prepared_tokens == ()
+    assert context._device_index is None
+    assert context._modules is None
+    assert context._workspaces == {}
+    assert context._weight_descriptor_entries == {64: None, 256: None}
+
+
+requires_ascend = pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend", reason="requires Ascend ACL Graph"
+)
+
+
+@dataclass(frozen=True)
+class GateCase:
+    profile: str
+    tokens: int
+    hidden: int
+    experts: int
+    topk: int
+    scoring: str
+    groups: int = 1
+    top_groups: int = 1
+    scale: float = 1.0
+
+    @property
+    def input_dtype(self):
+        if self.profile in ("v32", "kimi-k25", "qwen-35b", "qwen-397b"):
+            return torch.bfloat16
+        return torch.float32
+
+    @property
+    def logits_dtype(self):
+        if self.profile in ("qwen-35b", "qwen-397b"):
+            return torch.bfloat16
+        return torch.float32
+
+    @property
+    def id(self):
+        return f"{self.profile}-t{self.tokens}"
+
+
+GATE_SHAPE_FILE = Path(__file__).resolve().parents[1] / "benchmark/core_shapes.yaml"
+
+
+def load_gate_cases(shape_file=GATE_SHAPE_FILE, *, quick=False):
+    with open(shape_file) as stream:
+        config = (yaml.safe_load(stream) or {}).get("megagate")
+    assert config, f"No megagate configuration in {shape_file}"
+    cases = [GateCase(*shape) for shape in config["shapes"]]
+    if quick:
+        first_by_model = {}
+        for case in cases:
+            first_by_model.setdefault(case.profile, case)
+        cases = list(first_by_model.values())
+    assert cases, f"No matching megagate shapes in {shape_file}"
+    return cases
+
+
+def gate_inputs(case, seed):
+    rng = torch.Generator().manual_seed(seed)
+    x = torch.randn(case.tokens, case.hidden, generator=rng, dtype=case.input_dtype)
+    weight = (
+        torch.randn(case.experts, case.hidden, generator=rng)
+        .mul_(case.hidden**-0.5)
+        .to(case.input_dtype)
+    )
+    bias = None
+    if case.scoring != "softmax":
+        bias = torch.randn(case.experts, generator=rng).mul_(0.02)
+    return x, weight, bias
+
+
+def gate_scores(case, x, weight, bias):
+    logits = F.linear(x.float(), weight.float())
+    if case.scoring == "sqrtsoftplus":
+        scores = F.softplus(logits).sqrt()
+    elif case.scoring == "sigmoid":
+        scores = logits.sigmoid()
+    else:
+        scores = logits.softmax(-1)
+    ranking = scores if bias is None else scores + bias
+    if case.top_groups < case.groups:
+        grouped = ranking.reshape(case.tokens, case.groups, -1)
+        group_scores = grouped.topk(2, dim=-1).values.sum(dim=-1)
+        groups = group_scores.topk(case.top_groups, dim=-1).indices
+        mask = torch.zeros_like(group_scores, dtype=torch.bool).scatter_(
+            1, groups, True
+        )
+        ranking = grouped.masked_fill(~mask.unsqueeze(-1), -torch.inf).flatten(1)
+    return scores, ranking
+
+
+def gate_weights(case, scores, ids):
+    selected = scores.gather(-1, ids)
+    return selected / (selected.sum(-1, keepdim=True) + 1e-20) * case.scale
+
+
+def _valid_group_tie(case, ranking, ids):
+    # The FP32 matmuls can disagree on a near-tie between the last admitted
+    # group and the first excluded group. Require one legal set of whole
+    # groups, then check every returned expert against that set's cutoff.
+    group_tol = 2e-6
+    width = case.experts // case.groups
+    group_scores = ranking.reshape(case.groups, width).topk(2).values.sum(-1)
+    group_cutoff = group_scores.topk(case.top_groups).values[-1]
+    mandatory = set(torch.where(group_scores > group_cutoff + group_tol)[0].tolist())
+    mandatory.update((ids // width).tolist())
+    allowed = set(torch.where(group_scores >= group_cutoff - group_tol)[0].tolist())
+    if len(mandatory) > case.top_groups or not mandatory <= allowed:
+        return False
+    for extra in combinations(
+        sorted(allowed - mandatory), case.top_groups - len(mandatory)
+    ):
+        chosen = sorted(mandatory.union(extra))
+        outside = sorted(set(range(case.groups)) - set(chosen))
+        if group_scores[chosen].min() < group_scores[outside].max() - group_tol:
+            continue
+        omitted = ranking.clone()
+        omitted[ids] = -torch.inf
+        best_omitted = omitted.reshape(case.groups, width)[chosen].max()
+        if ranking[ids].min() >= best_omitted - 2e-5:
+            return True
+    return False
+
+
+def _check_qwen_bf16(case, inputs, ids, weights):
+    x, weight, bias = inputs
+    assert case.scoring == "softmax" and bias is None and case.groups == 1
+    raw = F.linear(x.float(), weight.float())
+    # FP32 reduction orders can land on opposite sides of a BF16 midpoint.
+    # For these unit-variance logits, only bins reachable within 1e-5 of
+    # the independent dot product are admissible.
+    low = (raw - 1e-5).bfloat16().float()
+    high = (raw + 1e-5).bfloat16().float()
+    best_omitted = low.scatter(1, ids, -torch.inf).amax(-1, keepdim=True)
+    low, high = low.gather(1, ids), high.gather(1, ids)
+    assert (high >= best_omitted).all(), "expert outside BF16 cutoff"
+    # Bound each selected probability with its own low (high) logit and
+    # all other selected logits at their high (low) values.
+    shift = high.amax(-1, keepdim=True)
+    lo, hi = (low - shift).exp(), (high - shift).exp()
+    lower = case.scale * lo / (hi.sum(-1, keepdim=True) - hi + lo)
+    upper = case.scale * hi / (lo.sum(-1, keepdim=True) - lo + hi)
+    assert (weights >= (lower - 2e-6).to(weights.dtype)).all()
+    assert (weights <= (upper + 2e-6).to(weights.dtype)).all()
+
+
+def check_gate(case, inputs, outputs, *, native=False):
+    weights, ids = (tensor.cpu() for tensor in outputs)
+    assert ids.shape == weights.shape == (case.tokens, case.topk)
+    expected_ids = (
+        torch.int32 if native or inputs[1].dtype == torch.float32 else torch.int64
+    )
+    assert ids.dtype == expected_ids
+    assert weights.dtype == (case.logits_dtype if native else torch.float32)
+    ids = ids.long()
+    assert ((ids >= 0) & (ids < case.experts)).all()
+    ordered = ids.sort(-1).values
+    assert (ordered[:, 1:] != ordered[:, :-1]).all()
+
+    if case.logits_dtype == torch.bfloat16:
+        _check_qwen_bf16(case, inputs, ids, weights)
+        return
+    scores, ranking = gate_scores(case, *inputs)
+    cutoff = ranking.topk(case.topk, dim=-1).values[:, -1:]
+    # Ties can pick different IDs, but all dynamic experts must make the cut.
+    valid = (ranking.gather(-1, ids) >= cutoff - 2e-5).all(-1)
+    bad_rows = torch.where(~valid)[0].tolist()
+    for row in bad_rows:
+        assert case.top_groups < case.groups, f"expert cutoff mismatch at row {row}"
+        row_scores = scores[row] if inputs[2] is None else scores[row] + inputs[2]
+        assert _valid_group_tie(
+            case, row_scores, ids[row]
+        ), f"group or expert cutoff mismatch at row {row}"
+
+    torch.testing.assert_close(
+        weights, gate_weights(case, scores, ids).to(weights.dtype), rtol=2e-4, atol=2e-5
+    )
+
+
+def gate_baseline(
+    case,
+    x,
+    weight,
+    bias,
+    *,
+    input_ids=None,
+    tid2eid=None,
+    bias_vl=None,
+    image_sentinel_lo=129257,
+):
+    if case.profile in ("v32", "kimi-k25"):
+        # The BF16 fast path in AscendGateLinear.forward.
+        logits = torch.mm(x, weight.t(), out_dtype=torch.float32)
+    elif case.scoring == "sqrtsoftplus":
+        logits = F.linear(x.float(), weight)
+    else:
+        # Qwen's unquantized ReplicatedLinear retains BF16 output rounding.
+        logits = F.linear(x, weight)
+    kwargs = dict(
+        k=case.topk,
+        k_group=case.top_groups,
+        group_count=case.groups,
+        group_select_mode=1,
+        renorm=int(case.scoring != "sqrtsoftplus"),
+        norm_type={"softmax": 0, "sigmoid": 1, "sqrtsoftplus": 2}[case.scoring],
+        out_flag=False,
+        routed_scaling_factor=case.scale,
+        eps=1e-20,
+    )
+    if case.scoring == "sqrtsoftplus":
+        if input_ids is not None:
+            input_ids = torch.where(input_ids == -1, 0, input_ids.long())
+        if bias_vl is not None:
+            from vllm_ascend.device.hardware_profile import (
+                HardwareCapability,
+                get_current_hardware_profile,
+            )
+
+            fused_vision = get_current_hardware_profile().supports(
+                HardwareCapability.MOE_GATING_TOP_K_HASH_VISION
+            )
+        if bias_vl is not None and not fused_vision:
+            from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
+                select_deepseek_v4_vision_experts,
+            )
+
+            weights, ids = select_deepseek_v4_vision_experts(
+                logits,
+                input_ids,
+                tid2eid,
+                bias_vl,
+                bias,
+                case.topk,
+                True,
+                case.scale,
+                image_sentinel_lo,
+            )
+            return weights, ids.int()
+        if bias_vl is not None:
+            kwargs.update(
+                bias_vl=bias_vl,
+                image_sentinel_lo=image_sentinel_lo,
+                image_sentinel_count=5,
+            )
+        weights, ids, _ = torch.ops._C_ascend.moe_gating_top_k_hash(
+            logits, bias=bias, input_ids=input_ids, tid2eid=tid2eid, **kwargs
+        )
+    else:
+        # Initialize the native ops package before its device adaptor.
+        import vllm_ascend.ops  # noqa: F401
+        from vllm_ascend.device.device_op import DeviceOperator
+
+        weights, ids, _ = DeviceOperator.moe_gating_top_k(
+            logits, bias_opt=bias, **kwargs
+        )
+    return weights, ids.int()
+
+
+def gate_kwargs(case):
+    return dict(
+        topk=case.topk,
+        scoring=case.scoring,
+        logits_dtype=case.logits_dtype,
+        groups=case.groups,
+        top_groups=case.top_groups,
+        scale=case.scale,
+    )
+
+
+def capture_graph(fn, cpu_inputs, *, stream=None):
+    inputs = tuple(
+        tensor.npu() if tensor is not None else None for tensor in cpu_inputs
+    )
+    torch.npu.synchronize()
+    with nullcontext() if stream is None else torch.npu.stream(stream):
+        fn(*inputs)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, stream=stream):
+        outputs = fn(*inputs)
+    return graph, inputs, outputs
+
+
+@torch.inference_mode()
+def validate_graph(fn, case, make_inputs, check, *, stream=None):
+    original = make_inputs(case, 2026)
+    graph, inputs, outputs = capture_graph(fn, original, stream=stream)
+    for seed in (2026, 2027, 2028, 2026):
+        cpu_inputs = original if seed == 2026 else make_inputs(case, seed)
+        for dst, src in zip(inputs, cpu_inputs):
+            if dst is not None:
+                dst.copy_(src)
+        graph.replay()
+        torch.npu.synchronize()
+        check(case, cpu_inputs, outputs)
+    graph.reset()
+
+
+def pytest_generate_tests(metafunc):
+    if "ascend_case" in metafunc.fixturenames and flaggems_vllm.vendor_name == "ascend":
+        cases = load_gate_cases(
+            os.environ.get("MEGAGATE_SHAPE_FILE", GATE_SHAPE_FILE),
+            quick=metafunc.config.getoption("--quick"),
+        )
+        metafunc.parametrize("ascend_case", cases, ids=[case.id for case in cases])
+
+
+@requires_ascend
+def test_megagate_graph(ascend_case):
+    from vllm_ascend.utils import enable_custom_op
+
+    assert enable_custom_op()
+    validate_graph(
+        partial(gate_baseline, ascend_case),
+        ascend_case,
+        gate_inputs,
+        partial(check_gate, native=True),
+    )
+    validate_graph(
+        partial(flaggems_vllm.megagate, **gate_kwargs(ascend_case)),
+        ascend_case,
+        gate_inputs,
+        check_gate,
+    )
+
+
+@requires_ascend
+def test_megagate_prepared_streams():
+    from flaggems_vllm.runtime.backend._ascend.ops.megagate import prepare_megagate
+
+    case = GateCase("prepared", 5, 2048, 256, 8, "softmax")
+    kwargs = gate_kwargs(case)
+    first_cpu = gate_inputs(case, 2026)
+    second_cpu = gate_inputs(case, 2027)
+    first = tuple(t.npu() if t is not None else None for t in first_cpu)
+    second = tuple(t.npu() if t is not None else None for t in second_cpu)
+    default = torch.npu.current_stream()
+    other = torch.npu.Stream()
+    prepared = prepare_megagate(*first, **kwargs)
+    other.wait_stream(default)
+    with torch.npu.stream(other):
+        with pytest.raises(AssertionError, match="current stream"):
+            flaggems_vllm.megagate(*second, prepared=prepared, **kwargs)
+        other_prepared = prepare_megagate(*second, **kwargs)
+        other_outputs = flaggems_vllm.megagate(
+            *second, prepared=other_prepared, **kwargs
+        )
+    first_outputs = flaggems_vllm.megagate(*first, prepared=prepared, **kwargs)
+    second_outputs = flaggems_vllm.megagate(*second, prepared=prepared, **kwargs)
+    torch.npu.synchronize()
+    check_gate(case, first_cpu, first_outputs)
+    check_gate(case, second_cpu, second_outputs)
+    check_gate(case, second_cpu, other_outputs)
+    assert all(
+        a.data_ptr() != b.data_ptr() for a, b in zip(first_outputs, second_outputs)
+    )
+    with pytest.raises(AssertionError, match="prepared shape"):
+        flaggems_vllm.megagate(first[0][:-1], *first[1:], prepared=prepared, **kwargs)
+    with pytest.raises(AssertionError, match="routing parameters"):
+        flaggems_vllm.megagate(*first, prepared=prepared, **dict(kwargs, scale=2.0))
+    validate_graph(
+        partial(flaggems_vllm.megagate, prepared=other_prepared, **kwargs),
+        case,
+        gate_inputs,
+        check_gate,
+        stream=other,
+    )
+
+
+@requires_ascend
+def test_megagate_v4_flash_no_bias_graph():
+    case = GateCase("v4-flash", 5, 4096, 256, 6, "sqrtsoftplus", scale=1.5)
+
+    def inputs(case, seed):
+        x, weight, _ = gate_inputs(case, seed)
+        if seed == 2026:
+            x.zero_()
+        return x, weight, None
+
+    def check(case, inputs, outputs):
+        check_gate(case, inputs, outputs)
+        if not inputs[0].count_nonzero():
+            expected = torch.arange(case.topk, dtype=torch.int32).expand(
+                case.tokens, -1
+            )
+            torch.testing.assert_close(outputs[1].cpu(), expected)
+
+    validate_graph(
+        partial(flaggems_vllm.megagate, **gate_kwargs(case)), case, inputs, check
+    )
+
+
+@pytest.mark.parametrize(
+    "geometry",
+    [
+        GateCase("all-groups", 7, 384, 48, 5, "sigmoid", groups=48, top_groups=48),
+        GateCase("small-weights", 2048, 4096, 128, 5, "softmax"),
+    ],
+    ids=["all-groups", "small-weights"],
+)
+@requires_ascend
+def test_megagate_general_shapes_graph(geometry):
+    validate_graph(
+        partial(flaggems_vllm.megagate, **gate_kwargs(geometry)),
+        geometry,
+        gate_inputs,
+        check_gate,
+    )
+
+
+@pytest.fixture
+def empty_gate_inputs():
+    x = torch.empty((0, 4096), dtype=torch.bfloat16, device=flaggems_vllm.device)
+    weight = torch.empty((256, 4096), dtype=torch.bfloat16, device=x.device)
+    return x, weight
+
+
+@requires_ascend
+def test_megagate_empty(empty_gate_inputs):
+    weights, ids = flaggems_vllm.megagate(*empty_gate_inputs)
+    assert ids.shape == weights.shape == (0, 6)
+    assert ids.dtype == torch.int64 and weights.dtype == torch.float32
+
+
+@pytest.mark.parametrize(
+    "kwargs,message",
+    [
+        ({"output_dtypes": (torch.float32, torch.int8)}, "output_dtypes"),
+        ({"logits_dtype": torch.float16}, "logits_dtype"),
+        ({"topk": 6.0}, "must be integers"),
+        ({"topk": True}, "must be integers"),
+        ({"topk": 0}, "topk must be between"),
+        ({"scoring": "invalid"}, "Unsupported MegaGate scoring"),
+        ({"groups": 0}, "groups must divide experts"),
+        ({"groups": 64, "top_groups": 1}, "at least topk experts"),
+        ({"scale": float("inf")}, "scale must be finite"),
+        ({"prepared": object()}, "Invalid prepared MegaGate handle"),
+    ],
+)
+@requires_ascend
+def test_megagate_invalid_parameters(empty_gate_inputs, kwargs, message):
+    with pytest.raises(AssertionError, match=message):
+        flaggems_vllm.megagate(*empty_gate_inputs, **kwargs)
+
+
+def v4_route_inputs(case, mode, device):
+    # Include padding, text, and the endpoints of the five image sentinels.
+    ids = torch.tensor([129257, 1, 2, -1, 129256, 129261, 129262], device=device)
+    ids = ids.repeat((case.tokens + 6) // 7)[: case.tokens]
+    table = None
+    if "hash" in mode:
+        table = (
+            torch.arange(129263, dtype=torch.int32, device=device)[:, None]
+            + torch.arange(case.topk, dtype=torch.int32, device=device)
+        ) % case.experts
+    bias_vl = None
+    if "vision" in mode:
+        bias_vl = torch.linspace(-3, 3, case.experts, device=device)
+    return dict(input_ids=ids, tid2eid=table, bias_vl=bias_vl)
+
+
+@pytest.mark.parametrize("mode", ["hash", "vision", "vision-hash"])
+@torch.inference_mode()
+@requires_ascend
+def test_megagate_v4_routes(mode):
+    from vllm_ascend.utils import enable_custom_op
+
+    from flaggems_vllm.runtime.backend._ascend.ops.megagate import prepare_megagate
+
+    assert enable_custom_op()
+    case = GateCase("v4-flash", 7, 4096, 256, 6, "sqrtsoftplus", scale=1.5)
+    x, weight, bias = (t.npu() for t in gate_inputs(case, 2026))
+    if "hash" in mode:
+        bias = None
+    routing = v4_route_inputs(case, mode, x.device)
+    kwargs = dict(**gate_kwargs(case), **routing)
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        handle = prepare_megagate(x, weight, bias, **kwargs)
+
+    def call():
+        return flaggems_vllm.megagate(x, weight, bias, prepared=handle, **kwargs)
+
+    with torch.npu.stream(stream):
+        call()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, stream=stream):
+        actual = call()
+    for offset in (0, 1):
+        routing["input_ids"][1] = 1 + offset
+        torch.npu.synchronize()
+        with torch.npu.stream(stream):
+            graph.replay()
+        stream.synchronize()
+        ref_weights, ref_ids = gate_baseline(case, x, weight, bias, **routing)
+        eager = flaggems_vllm.megagate(x, weight, bias, **kwargs)
+        for weights, ids in (actual, eager):
+            torch.testing.assert_close(ids, ref_ids)
+            torch.testing.assert_close(weights, ref_weights, rtol=2e-4, atol=2e-5)
+            if routing["tid2eid"] is not None:
+                assert ids[1, 0].item() == 1 + offset
+    graph.reset()
+
+
+@pytest.mark.parametrize("tokens", [2, 65])
+@requires_ascend
+def test_megagate_v4_fp32_cutoff(tokens):
+    from vllm_ascend.utils import enable_custom_op
+
+    assert enable_custom_op()
+    case = GateCase("v4-flash", tokens, 4096, 256, 6, "sqrtsoftplus", scale=1.5)
+    x = torch.zeros((tokens, case.hidden), device="npu")
+    weight = torch.zeros((case.experts, case.hidden), device="npu")
+    # Experts 5 and 6 straddle K. Their activation difference vanishes in BF16.
+    # Place the competing values in opposite halves of a split projection.
+    x[:, 0] = x[:, case.hidden // 2] = 1.0
+    x[1::2, 0] = 1.001
+    x[::2, case.hidden // 2] = 1.001
+    weight[:5, 0] = torch.arange(2, 7, device=x.device)
+    weight[5, 0] = weight[6, case.hidden // 2] = 1
+    weights, ids = flaggems_vllm.megagate(x, weight, **gate_kwargs(case))
+    ref_weights, ref_ids = gate_baseline(case, x, weight, None)
+    assert ref_ids[:, -1].tolist() == ([6, 5] * ((tokens + 1) // 2))[:tokens]
+    torch.testing.assert_close(ids, ref_ids)
+    torch.testing.assert_close(weights, ref_weights, rtol=2e-4, atol=2e-5)
+
+
+@pytest.mark.parametrize("tail", [0, 1])
+@requires_ascend
+def test_megagate_v4_non_power_of_two_rows(tail):
+    from triton.runtime import driver
+    from vllm_ascend.utils import enable_custom_op
+
+    assert enable_custom_op()
+
+    # Both geometries select a 96-row Cube tile; the second masks its final row.
+    tokens = 96 * driver.active.utils.get_aicore_num() - tail
+    case = GateCase("v4-flash", tokens, 4096, 256, 6, "sqrtsoftplus", scale=1.5)
+    cpu_inputs = gate_inputs(case, 2026)
+    graph, inputs, outputs = capture_graph(
+        partial(flaggems_vllm.megagate, **gate_kwargs(case)), cpu_inputs
+    )
+    graph.replay()
+    torch.npu.synchronize()
+    weights, ids = outputs
+    ref_weights, ref_ids = gate_baseline(case, *inputs)
+    ids, order = ids.sort(dim=-1)
+    ref_ids, ref_order = ref_ids.sort(dim=-1)
+    torch.testing.assert_close(ids, ref_ids)
+    torch.testing.assert_close(
+        weights.gather(-1, order),
+        ref_weights.gather(-1, ref_order),
+        rtol=2e-4,
+        atol=2e-5,
+    )
+    graph.reset()
+
+
+@requires_ascend
+def test_megagate_tle_capability_dispatch(monkeypatch):
+    import triton.experimental.tle as tle
+
+    from flaggems_vllm.runtime.backend._ascend.ops.megagate import _gate_launch_args
+
+    # This Qwen shape normally selects the hardware sort. Exercise the registry
+    # even on older wheels that only export the primitive symbols.
+    case = GateCase("qwen-35b", 128, 2048, 256, 8, "softmax")
+    x, weight, _ = gate_inputs(case, 2026)
+    args = (x.npu(), weight.npu(), None, 8, "softmax", 1, 1, (None,) * 3, x.dtype)
+    monkeypatch.setattr(
+        tle, "is_tle_supported", lambda names: "raw.call" not in names, raising=False
+    )
+    _, _, _, options = _gate_launch_args(*args)
+    assert not options["HARDWARE_TOPK"]
+    check_gate(
+        case, (x, weight, None), flaggems_vllm.megagate(*args[:3], **gate_kwargs(case))
+    )
+    monkeypatch.setattr(tle.dsa.ascend, "sync_block_all", None)
+    with pytest.raises(RuntimeError, match="dsa.ascend.sync_block_all"):
+        _gate_launch_args(*args)
+
+
+@pytest.mark.parametrize("weight_dtype", [torch.float32, torch.bfloat16])
+@requires_ascend
+def test_megagate_bf16_activation(weight_dtype):
+    from flaggems_vllm.runtime.backend._ascend.ops.megagate import prepare_megagate
+
+    case = GateCase("v4-flash", 5, 4096, 256, 6, "sqrtsoftplus", scale=1.5)
+    x, weight, bias = gate_inputs(case, 2028)
+    inputs = (x.bfloat16(), weight.to(weight_dtype), bias)
+    tensors = tuple(t.npu() for t in inputs)
+    handle = prepare_megagate(*tensors, **gate_kwargs(case))
+    for prepared in (None, handle):
+        result = flaggems_vllm.megagate(
+            *tensors, prepared=prepared, **gate_kwargs(case)
+        )
+        check_gate(case, inputs, result)
+
+
+@requires_ascend
+def test_megagate_prepared_route_dtype():
+    from flaggems_vllm.runtime.backend._ascend.ops.megagate import prepare_megagate
+
+    case = GateCase("v4-flash", 3, 128, 16, 2, "sqrtsoftplus")
+    x, weight, bias = (t.npu() for t in gate_inputs(case, 2026))
+    routing = v4_route_inputs(case, "hash", x.device)
+    kwargs = dict(**gate_kwargs(case), **routing)
+    handle = prepare_megagate(x, weight, bias, **kwargs)
+    kwargs["input_ids"] = routing["input_ids"].int()
+    with pytest.raises(AssertionError, match="dtypes"):
+        flaggems_vllm.megagate(x, weight, bias, prepared=handle, **kwargs)
+
+
+@requires_ascend
+def test_megagate_group_cutoff_tie():
+    case = GateCase("group-tie", 1, 128, 6, 2, "sigmoid", 3, 1)
+    ranking = torch.tensor([0.9, 0.8, 0.95, 0.750001, 0.6, 0.7])
+    assert _valid_group_tie(case, ranking, torch.tensor([0, 1]))
+    assert _valid_group_tie(case, ranking, torch.tensor([2, 3]))
+    assert not _valid_group_tie(case, ranking, torch.tensor([0, 2]))
+    assert not _valid_group_tie(case, ranking, torch.tensor([4, 5]))
+
+
+@pytest.mark.parametrize(
+    "geometry",
+    [
+        GateCase("qwen-35b", 2, 128, 16, 2, "softmax"),
+        GateCase("qwen-35b", 32, 2048, 256, 8, "softmax"),
+        GateCase("qwen-397b", 432, 4096, 512, 10, "softmax"),
+    ],
+    ids=["minimal", "256-experts", "512-experts"],
+)
+@requires_ascend
+def test_megagate_qwen_logits_rounding(geometry):
+    from vllm_ascend.utils import enable_custom_op
+
+    from flaggems_vllm.runtime.backend._ascend.ops.megagate import prepare_megagate
+
+    assert enable_custom_op()
+    case = geometry
+    x = torch.zeros((case.tokens, case.hidden), dtype=torch.bfloat16, device="npu")
+    weight = torch.zeros((case.experts, case.hidden), dtype=x.dtype, device=x.device)
+    # 1 and 1 + 2**-10 are distinct FP32 dot products but the same BF16 logit.
+    x[:, 0] = 1
+    x[::2, case.hidden // 2] = 2**-10
+    x[1::2, case.hidden // 2] = -(2**-10)
+    weight[: case.topk - 1, 0] = torch.arange(case.topk, 1, -1, device=x.device)
+    weight[case.topk - 1 : case.topk + 1, 0] = 1
+    weight[case.topk, case.hidden // 2] = 1
+    kwargs = gate_kwargs(case)
+    native_weights, native_ids = gate_baseline(case, x, weight, None)
+    handle = prepare_megagate(x, weight, **kwargs)
+    for prepared in (None, handle):
+        weights, ids = flaggems_vllm.megagate(x, weight, prepared=prepared, **kwargs)
+        torch.testing.assert_close(ids.int(), native_ids)
+        torch.testing.assert_close(weights.bfloat16(), native_weights)
+    fp32 = dict(kwargs, logits_dtype=torch.float32)
+    _, ids = flaggems_vllm.megagate(x, weight, **fp32)
+    assert ids[:, -1].tolist() == [case.topk, case.topk - 1] * (case.tokens // 2)
+    assert native_ids[0, -1].item() == native_ids[1, -1].item()
+    with pytest.raises(AssertionError, match="routing parameters"):
+        flaggems_vllm.megagate(x, weight, prepared=handle, **fp32)
+
+
+@pytest.mark.parametrize("weight_out", [torch.float32, torch.bfloat16])
+@requires_ascend
+def test_megagate_direct_outputs(weight_out):
+    from flaggems_vllm.runtime.backend._ascend.ops.megagate import prepare_megagate
+
+    case = GateCase("qwen-35b", 5, 2048, 256, 8, "softmax")
+    args = tuple(t.npu() if t is not None else None for t in gate_inputs(case, 2026))
+    kwargs = gate_kwargs(case)
+    weights, ids = flaggems_vllm.megagate(*args, **kwargs)
+    kwargs["output_dtypes"] = (weight_out, torch.int32)
+    handle = prepare_megagate(*args, **kwargs)
+    for prepared in (None, handle):
+        out_weights, out_ids = flaggems_vllm.megagate(
+            *args, **kwargs, prepared=prepared
+        )
+        torch.testing.assert_close(out_ids, ids.int(), rtol=0, atol=0)
+        torch.testing.assert_close(out_weights, weights.to(weight_out), rtol=0, atol=0)
+    with pytest.raises(AssertionError, match="routing parameters"):
+        flaggems_vllm.megagate(*args, prepared=handle, **gate_kwargs(case))
+
+
+@pytest.mark.parametrize(
+    "geometry",
+    [
+        GateCase("v32", 16385, 4096, 256, 8, "sigmoid", 8, 4, 2.5),
+        GateCase("v4-flash", 8193, 4096, 256, 6, "sqrtsoftplus", scale=1.5),
+    ],
+    ids=["bf16", "fp32"],
+)
+@requires_ascend
+def test_megagate_long_prepared_replay(geometry):
+    from flaggems_vllm.runtime.backend._ascend.ops.megagate import prepare_megagate
+
+    # Exercise flag reuse and a tail tile with different input and weight values.
+    case = geometry
+    kwargs = dict(**gate_kwargs(case), output_dtypes=(torch.float32, torch.int32))
+    tensors = tuple(t.npu() for t in gate_inputs(case, 2026))
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        handle = prepare_megagate(*tensors, **kwargs)
+    validate_graph(
+        partial(flaggems_vllm.megagate, prepared=handle, **kwargs),
+        case,
+        gate_inputs,
+        partial(check_gate, native=True),
+        stream=stream,
+    )
+
+
+@pytest.mark.parametrize(
+    "experts,scoring,topk",
+    [(384, "sigmoid", 8), (256, "softmax", 8), (512, "softmax", 10)],
+)
+@requires_ascend
+def test_megagate_flat_topk_ties(experts, scoring, topk):
+    x = torch.zeros((144, 2048), device="npu", dtype=torch.bfloat16)
+    w = x.new_zeros((experts, x.shape[1]))
+    bias = (
+        x.new_zeros((experts,), dtype=torch.float32) if scoring == "sigmoid" else None
+    )
+    logits_dtype = torch.float32 if bias is not None else torch.bfloat16
+    weights, ids = flaggems_vllm.megagate(
+        x,
+        w,
+        bias,
+        scoring=scoring,
+        topk=topk,
+        scale=1.0,
+        logits_dtype=logits_dtype,
+        output_dtypes=(logits_dtype, torch.int32),
+    )
+    expected_ids = torch.arange(topk, dtype=torch.int32).expand(x.shape[0], -1)
+    torch.testing.assert_close(ids.cpu(), expected_ids, rtol=0, atol=0)
+    torch.testing.assert_close(
+        weights.cpu(), torch.full(weights.shape, 1 / topk, dtype=logits_dtype)
+    )
+
+
+@pytest.mark.parametrize(
+    "experts,tokens", [(256, 129), (256, 1028), (384, 433), (384, 1032)]
+)
+@requires_ascend
+def test_megagate_sigmoid_group_and_expert_ties(experts, tokens):
+    x = torch.zeros((tokens, 7168), dtype=torch.bfloat16, device="npu")
+    weight = x.new_zeros((experts, x.shape[1]))
+    bias = torch.zeros(experts)
+    bias[2::32] = 0.25
+    bias[31::32] = 0.125
+    # The final group's maximum is larger, but its two largest scores
+    # have the same sum as every other group's.
+    bias[-32:] = 0
+    bias[-1] = 0.375
+    grouped = experts == 256
+    weights, ids = flaggems_vllm.megagate(
+        x,
+        weight,
+        bias.npu(),
+        scoring="sigmoid",
+        topk=8,
+        groups=8 if grouped else 1,
+        top_groups=4 if grouped else 1,
+        scale=1.0,
+        output_dtypes=(torch.float32, torch.int32),
+    )
+    if grouped:
+        expected = [2, 34, 66, 98, 31, 63, 95, 127]
+    else:
+        expected = [383, 2, 34, 66, 98, 130, 162, 194]
+    expected_ids = torch.tensor(expected, dtype=torch.int32).expand(tokens, -1)
+    torch.testing.assert_close(ids.cpu(), expected_ids, rtol=0, atol=0)
+    torch.testing.assert_close(weights.cpu(), torch.full((tokens, 8), 0.125))
+
+
+@requires_ascend
+def test_megagate_prepared_fp32_topk():
+    from flaggems_vllm.runtime.backend._ascend.ops.megagate import prepare_megagate
+
+    geometry = GateCase("v4-flash", 64, 4096, 256, 6, "sqrtsoftplus", scale=1.5)
+    x = torch.zeros((64, 4096), device="npu")
+    weight = x.new_zeros((256, 4096))
+    bias = torch.zeros(256)
+    bias[31::32] = 1
+    bias = bias.npu()
+    kw = gate_kwargs(geometry)
+    h = prepare_megagate(x, weight, bias, **kw)
+    fn = partial(flaggems_vllm.megagate, prepared=h, **kw)
+    weights, ids = fn(x, weight, bias)
+    expected = torch.arange(31, 192, 32, dtype=torch.int32).expand(64, -1)
+    torch.testing.assert_close(ids.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(weights.cpu(), torch.full((64, 6), 0.25))
+    second = fn(x, weight, bias)
+    for first, other in zip((weights, ids), second):
+        assert first.is_contiguous() and other.is_contiguous()
+        assert first.data_ptr() != other.data_ptr()
+    with pytest.raises(AssertionError, match="contiguous"):
+        fn(x.new_empty((64, 8192))[:, ::2], weight, bias)
+    with pytest.raises(AssertionError, match="bias"):
+        fn(x, weight, bias[:-1])
+
 
 HYGON_MEGAGATE_AVAILABLE = (
     flaggems_vllm.vendor_name == "hygon"
@@ -272,7 +1877,6 @@ def _check_hygon_megagate(profile, logits, x, weight, bias, result):
                 raise
 
 
-@pytest.mark.megagate
 @pytest.mark.skipif(not HYGON_MEGAGATE_AVAILABLE, reason="Requires Hygon gfx936")
 @pytest.mark.parametrize(
     "profile,tokens",
@@ -296,7 +1900,6 @@ def test_megagate_hygon(profile, tokens):
     )
 
 
-@pytest.mark.megagate
 @pytest.mark.skipif(not HYGON_MEGAGATE_AVAILABLE, reason="Requires Hygon gfx936")
 class TestHygonMegaGateContext:
     @pytest.mark.parametrize("profile", HYGON_PROFILES, ids=lambda p: p.name)
