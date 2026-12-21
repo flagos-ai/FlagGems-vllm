@@ -5,6 +5,7 @@ import pytest
 import torch
 
 import flaggems_vllm
+from tests.accuracy_utils import gems_assert_close, gems_assert_equal
 
 pytestmark = [
     pytest.mark.fused_minimax_m3_qknorm_rope_kv_insert,
@@ -59,21 +60,23 @@ def test_main_qk(rotary_dim, gather):
         is None
     )
     got = packed.cpu().view_as(qkv)
-    torch.testing.assert_close(
+    gems_assert_close(
         out.cpu() if gather else got[:, :4],
         reference(qkv[:, :4], qw, cache[pos], rotary_dim),
+        dtype=torch.bfloat16,
         atol=0.016,
         rtol=0.008,
     )
-    torch.testing.assert_close(
+    gems_assert_close(
         got[:, 4:6],
         reference(qkv[:, 4:6], kw, cache[pos], rotary_dim),
+        dtype=torch.bfloat16,
         atol=0.016,
         rtol=0.008,
     )
-    assert torch.equal(got[:, 6:], qkv[:, 6:])
+    gems_assert_equal(got[:, 6:], qkv[:, 6:])
     if gather:
-        assert torch.equal(got[:, :4], qkv[:, :4])
+        gems_assert_equal(got[:, :4], qkv[:, :4])
         assert (storage[:, 8 * 128 :] == 17).all().item()
 
 
@@ -105,9 +108,33 @@ def test_replay_main_qk():
         expected_q = reference(original[:, :4], qw.cpu(), phase.cpu()[pos], 64)
         expected_k = reference(original[:, 4:5], kw.cpu(), phase.cpu()[pos], 64)
         got = packed.cpu().view_as(original)
-        torch.testing.assert_close(
-            out.cpu().view_as(expected_q), expected_q, atol=0.016, rtol=0.008
+        gems_assert_close(
+            out.cpu().view_as(expected_q),
+            expected_q,
+            dtype=torch.bfloat16,
+            atol=0.016,
+            rtol=0.008,
         )
-        torch.testing.assert_close(got[:, 4:5], expected_k, atol=0.016, rtol=0.008)
-        assert torch.equal(got[:, :4], original[:, :4])
-        assert torch.equal(got[:, 5:], original[:, 5:])
+        gems_assert_close(
+            got[:, 4:5], expected_k, dtype=torch.bfloat16, atol=0.016, rtol=0.008
+        )
+        gems_assert_equal(got[:, :4], original[:, :4])
+        gems_assert_equal(got[:, 5:], original[:, 5:])
+
+
+@pytest.mark.parametrize("tokens", [0, 1])
+def test_main_qk_write_contract(tokens):
+    packed = torch.ones(tokens, 768, dtype=torch.bfloat16, device="npu")
+    weight = torch.zeros(128, dtype=packed.dtype, device=packed.device)
+    phase = torch.ones(1, 64, dtype=packed.dtype, device=packed.device)
+    positions = torch.zeros(tokens, dtype=torch.int64, device=packed.device)
+    args = (packed, weight, weight, phase, positions, 4, 1, 64, 1e-6)
+    op = flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert
+    with pytest.raises(NotImplementedError, match="main BF16"):
+        op(*args, slot_mapping=positions)
+    if tokens:
+        with pytest.raises(ValueError, match="share storage"):
+            op(*args, q_out=packed[:, :512])
+    else:
+        assert op(*args, q_out=packed[:, :512]) is None
+    gems_assert_equal(packed.cpu(), torch.ones(packed.shape, dtype=packed.dtype))

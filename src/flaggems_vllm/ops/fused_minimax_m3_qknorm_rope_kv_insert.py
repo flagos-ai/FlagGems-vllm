@@ -7,12 +7,16 @@ reader. Norm and RoPE remain FP32 until the final BF16/FP8 store. This module
 uses no vLLM compiled extension and does not quantize query tensors.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm.runtime import torch_device_fn
+from flaggems_vllm.runtime import device, torch_device_fn
 from flaggems_vllm.utils import libentry
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -261,10 +265,36 @@ def _fused_minimax_m3_op(
                 output.device == qkv.device
                 and output.numel() == qkv.shape[0] * heads * 128
             )
+    if ascend and q_out is not None and q_out.numel():
+        if any(
+            torch._C._overlaps(q_out, tensor)
+            for tensor in (qkv, q_norm_weight, k_norm_weight, cos_sin_cache, positions)
+        ):
+            raise ValueError("Ascend q_out must not share storage with inputs")
     if index_q_out is not None:
         assert has_index
     if qkv.shape[0] == 0:
         return
+    kernel = _fused_minimax_m3_kernel
+    head_programs = packed_heads
+    extra_meta = ()
+    if device.vendor_name == "metax":
+        # Reuse the public mutation schema and validation; only the kernel
+        # launch is vendor-specific. Avoid registering a second custom op.
+        from flaggems_vllm.runtime.backend._metax.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E501
+            _fused_minimax_m3_kernel as metax_kernel,
+        )
+        from flaggems_vllm.runtime.backend._metax.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E501
+            use_dual_q,
+        )
+
+        group_q = use_dual_q(num_heads, fp8_kv)
+        logger.debug("GEMS_METAX MINIMAX_M3 %s", "DUAL_Q" if group_q else "SINGLE_Q")
+        kernel = metax_kernel
+        head_programs -= num_heads // 2 if group_q else 0
+        extra_meta = (group_q,)
+    else:
+        logger.debug("GEMS FUSED_MINIMAX_M3_QKNORM_ROPE_KV_INSERT")
     with torch_device_fn.device(qkv.device):
         if ascend:
             from flaggems_vllm.runtime.backend._ascend.ops.minimax_m3_qknorm_rope import (
@@ -284,7 +314,7 @@ def _fused_minimax_m3_op(
                 q_out,
             )
             return
-        _fused_minimax_m3_kernel[(qkv.shape[0], packed_heads)](
+        kernel[(qkv.shape[0], head_programs)](
             qkv,
             q_norm_weight,
             k_norm_weight,
@@ -310,7 +340,8 @@ def _fused_minimax_m3_op(
             q_out is not None,
             index_q_out is not None,
             fp8_kv,
-            # One warp owns the native 32-lane, four-values-per-lane reduction.
+            *extra_meta,
+            # One warp per program (wave64 on MACA).
             num_warps=1,
             enable_fp_fusion=False,
         )

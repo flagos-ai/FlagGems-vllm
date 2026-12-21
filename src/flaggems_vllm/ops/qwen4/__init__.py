@@ -34,7 +34,6 @@ from flaggems_vllm.ops.qwen4.ple_fusion import (
 )
 from flaggems_vllm.ops.qwen4.ple_state import ple_state_gather, ple_state_scatter_
 from flaggems_vllm.ops.qwen4.qsa import (
-    qsa_compress_groups_with_ratio,
     qsa_compress_norm_mrope_store_groups,
     qsa_mqa_paged,
     qsa_store_cache_rows,
@@ -46,13 +45,27 @@ from flaggems_vllm.ops.qwen4.qsa import (
     qwen4_vendor_qsa_mqa_paged,
     qwen4_vendor_store_qsa_rows,
 )
+from flaggems_vllm.ops.qwen4.qsa_compress_groups_with_ratio import (
+    qsa_compress_groups_with_ratio,
+)
 from flaggems_vllm.ops.qwen4.qsa_prepare import qsa_prepare
 from flaggems_vllm.ops.qwen4.qsa_select_paged_decode import qsa_select_paged_decode
 from flaggems_vllm.ops.qwen4.qsa_sparse_paged_attention import (
     qsa_sparse_paged_attention,
 )
 
-if _runtime.device.vendor_name == "thead":
+if _runtime.device.vendor_name == "ascend":
+    # Load the validation module before binding the public name. A later
+    # first import of the same-named submodule would replace the function.
+    from flaggems_vllm.ops.qwen4.grouped_gemma_rmsnorm import (  # noqa: F401
+        _validate_grouped_gemma_rmsnorm_inputs,
+    )
+    from flaggems_vllm.runtime.backend._ascend.ops.grouped_gemma_rmsnorm import (
+        grouped_gemma_rmsnorm,
+    )
+elif _runtime.device.vendor_name == "mthreads":
+    from flaggems_vllm.runtime.backend._mthreads.ops import grouped_gemma_rmsnorm
+elif _runtime.device.vendor_name == "thead":
     from flaggems_vllm.runtime.backend._thead.ops import grouped_gemma_rmsnorm
 else:
     from flaggems_vllm.ops.qwen4.grouped_gemma_rmsnorm import grouped_gemma_rmsnorm
