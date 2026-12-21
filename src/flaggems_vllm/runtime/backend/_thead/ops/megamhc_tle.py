@@ -1,7 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""PPU TLE kernels and Raw calls for AIU and SIMD fusion."""
+"""PPU Triton/TLE post, projection and epilogue kernels."""
 
 import triton
 import triton.language as tl
@@ -9,6 +9,7 @@ from triton.experimental.tle import language as tle
 
 from flaggems_vllm.ops.mhc.mhc_pre import _mhc_recip
 from flaggems_vllm.runtime.backend._thead.ops.megamhc_kernel import _pack_weights
+from flaggems_vllm.runtime.backend._thead.ops.megamhc_post_async import post_async
 
 
 @triton.jit
@@ -122,6 +123,7 @@ def _project(
     GROUPED_PARTIALS: tl.constexpr,
     FULL_K: tl.constexpr,
     SPLIT_PACKED: tl.constexpr = False,
+    PACK_SPLIT_FACTOR: tl.constexpr = 1,
 ):
     STEPS: tl.constexpr = triton.cdiv(triton.cdiv(K, BK), SPLITS)
     k0 = part * STEPS * BK
@@ -129,9 +131,9 @@ def _project(
         NewResidual, (PAD_T, K), (K, 1), (group * M, k0), (M, BK), (1, 0)
     )
     if SPLIT_PACKED:
-        B_K: tl.constexpr = K // SPLITS
-        weights = Packed + part * Q * B_K
-        b_start = 0
+        B_K: tl.constexpr = K // (SPLITS // PACK_SPLIT_FACTOR)
+        weights = Packed + (part // PACK_SPLIT_FACTOR) * Q * B_K
+        b_start = (part % PACK_SPLIT_FACTOR) * STEPS * BK
     else:
         B_K: tl.constexpr = K
         weights = Packed
@@ -181,6 +183,56 @@ def _project(
 
 
 @triton.jit
+def _coefficients(
+    logits,
+    HCScale,
+    HCBase,
+    NewPost,
+    NewComb,
+    rows,
+    row_mask,
+    pre_eps,
+    sink_eps,
+    multiplier,
+    repeats,
+    R: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    d = tl.arange(0, R)
+    pairs = tl.arange(0, R * R)
+    pidx = tl.broadcast_to(d[None, :], (ROWS, R))
+    cidx = tl.broadcast_to(pairs[None, :] + 2 * R, (ROWS, R * R))
+    pre = (
+        tl.sigmoid(
+            tl.gather(logits, pidx, 1) * tl.load(HCScale) + tl.load(HCBase + d)[None, :]
+        )
+        + pre_eps
+    )
+    post = tl.sigmoid(
+        tl.gather(logits, pidx + R, 1) * tl.load(HCScale + 1)
+        + tl.load(HCBase + R + d)[None, :]
+    )
+    tl.store(NewPost + rows[:, None] * R + d[None, :], post * multiplier, row_mask)
+    c = (
+        tl.gather(logits, cidx, 1) * tl.load(HCScale + 2)
+        + tl.load(HCBase + 2 * R + pairs)[None, :]
+    ).reshape((ROWS, R, R))
+    c = tl.exp(c - tl.max(c, 2)[:, :, None])
+    c = c * _mhc_recip(tl.sum(c, 2))[:, :, None] + sink_eps
+    c = c * _mhc_recip(tl.sum(c, 1) + sink_eps)[:, None, :]
+    for _ in tl.range(1, repeats, loop_unroll_factor=4):
+        c = c * _mhc_recip(tl.sum(c, 2) + sink_eps)[:, :, None]
+        c = c * _mhc_recip(tl.sum(c, 1) + sink_eps)[:, None, :]
+    tl.store(
+        NewComb + rows[:, None] * R * R + pairs[None, :],
+        c.reshape((ROWS, R * R)),
+        row_mask,
+    )
+
+    return pre
+
+
+@triton.jit
 def _epilogue(
     Partial,
     SumSq,
@@ -210,6 +262,7 @@ def _epilogue(
     HAS_NORM: tl.constexpr,
     ALIGNED_ROWS: tl.constexpr,
     LONG_QUEUE: tl.constexpr,
+    FUSED_NORM: tl.constexpr = False,
 ):
     valid = None if ALIGNED_ROWS else rows < T
     projection = tl.zeros((ROWS, Q), tl.float32)
@@ -226,36 +279,21 @@ def _epilogue(
     sq = tl.load(SumSq + rows, valid, None if ALIGNED_ROWS else 0)
     logits = projection * tl.rsqrt(sq / (R * H) + rms_eps)[:, None]
 
-    d = tl.arange(0, R)
-    pairs = tl.arange(0, R * R)
-    pidx = tl.broadcast_to(d[None, :], (ROWS, R))
-    cidx = tl.broadcast_to(pairs[None, :] + 2 * R, (ROWS, R * R))
-    pre = (
-        tl.sigmoid(
-            tl.gather(logits, pidx, 1) * tl.load(HCScale) + tl.load(HCBase + d)[None, :]
-        )
-        + pre_eps
-    )
-    post = tl.sigmoid(
-        tl.gather(logits, pidx + R, 1) * tl.load(HCScale + 1)
-        + tl.load(HCBase + R + d)[None, :]
-    )
     row_mask = None if ALIGNED_ROWS else valid[:, None]
-    tl.store(NewPost + rows[:, None] * R + d[None, :], post * multiplier, row_mask)
-    c = (
-        tl.gather(logits, cidx, 1) * tl.load(HCScale + 2)
-        + tl.load(HCBase + 2 * R + pairs)[None, :]
-    ).reshape((ROWS, R, R))
-    c = tl.exp(c - tl.max(c, 2)[:, :, None])
-    c = c * _mhc_recip(tl.sum(c, 2))[:, :, None] + sink_eps
-    c = c * _mhc_recip(tl.sum(c, 1) + sink_eps)[:, None, :]
-    for _ in tl.range(1, repeats, loop_unroll_factor=4):
-        c = c * _mhc_recip(tl.sum(c, 2) + sink_eps)[:, :, None]
-        c = c * _mhc_recip(tl.sum(c, 1) + sink_eps)[:, None, :]
-    tl.store(
-        NewComb + rows[:, None] * R * R + pairs[None, :],
-        c.reshape((ROWS, R * R)),
+    pre = _coefficients(
+        logits,
+        HCScale,
+        HCBase,
+        NewPost,
+        NewComb,
+        rows,
         row_mask,
+        pre_eps,
+        sink_eps,
+        multiplier,
+        repeats,
+        R,
+        ROWS,
     )
 
     cols = tl.arange(0, BLOCK_H)
@@ -287,6 +325,10 @@ def _epilogue(
         if HAS_NORM:
             f = rounded.to(tl.float32)
             square = tl.fma(f, f, square)
+        if FUSED_NORM and HAS_NORM:
+            norm = tl.load(Norm + h, h < H, 0).to(tl.bfloat16).to(tl.float32)
+            inv = tl.rsqrt(tl.sum(square, 1) / H + norm_eps)
+            rounded = (f * inv[:, None] * norm[None, :]).to(tl.bfloat16)
         tl.store(
             Y + rows[:, None] * H + h[None, :],
             rounded,
@@ -294,7 +336,7 @@ def _epilogue(
             cache_modifier=".wb",
             eviction_policy="evict_last",
         )
-    if HAS_NORM:
+    if HAS_NORM and not FUSED_NORM:
         tl.debug_barrier()
         inv = tl.rsqrt(tl.sum(square, 1) / H + norm_eps)
         for start in tl.range(0, H, BLOCK_H, num_stages=1):
@@ -452,7 +494,7 @@ def mega_mhc_pipeline(
     COMPACT_WAVES: tl.constexpr,
     PREPACKED: tl.constexpr = False,
     SPLIT_PACKED: tl.constexpr = False,
-    RAW_POST: tl.constexpr = None,
+    ASYNC_POST: tl.constexpr = False,
 ):
     GROUPS: tl.constexpr = triton.cdiv(T, M)
     K: tl.constexpr = R * H
@@ -494,39 +536,28 @@ def mega_mhc_pipeline(
             group = start + slot // POSTS
             if group < GROUPS:
                 row_start = group.to(tl.int64) * M + (slot % POSTS) * ROWS_PER_JOB
-                if RAW_POST is not None and (ALIGN_T or row_start + ROWS_PER_JOB <= T):
-                    # Two copies of X and the residual streams for this row tile.
+                if ASYNC_POST and (ALIGN_T or row_start + ROWS_PER_JOB <= T):
                     shared_buffer = tle.gpu.alloc(
                         [triton.next_power_of_2(2 * POST_ROWS * 256 * (R + 1))],
                         dtype=tl.uint16,
                         scope=tle.gpu.smem,
                         layout=None,
                     )
-                    # Keep the Raw region in the CTA entry function so its
-                    # memory pipeline is visible to the kernel optimizer.
-                    address = (
-                        tle.gpu.local_ptr(shared_buffer, (0,))
-                        .to(tl.uint64)
-                        .to(tl.uint32)
-                    )
-                    tle.raw.call(
-                        RAW_POST.value,
-                        [
-                            X.to(tl.uint64),
-                            Residual.to(tl.uint64),
-                            Post.to(tl.uint64),
-                            Comb.to(tl.uint64),
-                            NewResidual.to(tl.uint64),
-                            SumSq.to(tl.uint64),
-                            row_start.to(tl.uint64),
-                            tl.cast(comb_stride_token, tl.uint64),
-                            tl.cast(comb_stride_src, tl.uint64),
-                            tl.cast(comb_stride_dst, tl.uint64),
-                            address,
-                            tl.full((), H, tl.uint32),
-                            tl.full((), ROWS_PER_JOB, tl.uint32),
-                        ],
-                        output_indices=[],
+                    post_async(
+                        X,
+                        Residual,
+                        Post,
+                        Comb,
+                        NewResidual,
+                        SumSq,
+                        shared_buffer,
+                        row_start,
+                        comb_stride_token,
+                        comb_stride_src,
+                        comb_stride_dst,
+                        H,
+                        R,
+                        ROWS_PER_JOB,
                     )
                 else:
                     for step in tl.range(
@@ -660,104 +691,143 @@ def mega_mhc_pipeline(
 
 
 @triton.jit
-def mega_mhc_simt_kernel(
+def mega_mhc_short_post(
     X,
     Residual,
     Post,
     Comb,
     Fn,
+    NewResidual,
+    SumSq,
+    Packed,
+    stride_t,
+    stride_src,
+    stride_dst,
+    T: tl.constexpr,
+    H: tl.constexpr,
+    R: tl.constexpr,
+    P: tl.constexpr,
+    Q: tl.constexpr,
+    ROWS: tl.constexpr,
+    PADDED: tl.constexpr,
+    PREPACKED: tl.constexpr,
+    BLOCK: tl.constexpr,
+    PACK_BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if PREPACKED or pid < PADDED // ROWS:
+        _post(
+            X,
+            Residual,
+            Post,
+            Comb,
+            NewResidual,
+            SumSq,
+            pid * ROWS,
+            stride_t,
+            stride_src,
+            stride_dst,
+            T,
+            H,
+            R,
+            ROWS,
+            BLOCK,
+            T % ROWS == 0 and T == PADDED,
+            True,
+            False,
+        )
+    else:
+        _pack_weights(Fn, Packed, pid - PADDED // ROWS, R * H, P, Q, PACK_BLOCK)
+
+
+@triton.jit
+def mega_mhc_short_project(
+    NewResidual,
+    Packed,
+    Partial,
+    PADDED: tl.constexpr,
+    K: tl.constexpr,
+    Q: tl.constexpr,
+    M: tl.constexpr,
+    SPLITS: tl.constexpr,
+    PACK_SPLIT_FACTOR: tl.constexpr,
+    SPLIT_PACKED: tl.constexpr,
+):
+    _project(
+        NewResidual,
+        Packed,
+        Partial,
+        tl.program_id(0),
+        tl.program_id(1),
+        PADDED,
+        K,
+        Q,
+        M,
+        64,
+        SPLITS,
+        False,
+        K % (64 * SPLITS) == 0,
+        SPLIT_PACKED,
+        PACK_SPLIT_FACTOR,
+    )
+
+
+@triton.jit
+def mega_mhc_short_epilogue(
+    Partial,
+    SumSq,
     Scale,
     Base,
-    Norm,
     NewResidual,
     NewPost,
     NewComb,
+    Norm,
     Y,
-    comb_stride_t,
-    comb_stride_src,
-    comb_stride_dst,
     rms_eps,
     pre_eps,
-    sinkhorn_eps,
-    post_multiplier,
-    sinkhorn_repeat,
+    sink_eps,
+    multiplier,
+    repeats,
     norm_eps,
     T: tl.constexpr,
     H: tl.constexpr,
     R: tl.constexpr,
-    HAS_NORM: tl.constexpr,
+    Q: tl.constexpr,
+    PADDED: tl.constexpr,
+    M: tl.constexpr,
+    SPLITS: tl.constexpr,
     ROWS: tl.constexpr,
-    WARPS: tl.constexpr,
-    RAW_FULL: tl.constexpr,
-    RAW_HALF: tl.constexpr,
-    RAW_SINGLE: tl.constexpr,
-    LARGE_BLOCKS: tl.constexpr = 0,
+    HAS_NORM: tl.constexpr,
 ):
-    shared = tle.gpu.alloc(
-        [triton.next_power_of_2(2 * ROWS * 32 + ROWS * R + WARPS + ROWS)],
-        dtype=tl.float32,
-        scope=tle.gpu.smem,
-        layout=None,
-    )
-    address = tle.gpu.local_ptr(shared, (0,)).to(tl.uint64).to(tl.uint32)
-    pointers = (
-        X.to(tl.uint64),
-        Residual.to(tl.uint64),
-        Post.to(tl.uint64),
-        Comb.to(tl.uint64),
-        Fn.to(tl.uint64),
-        Scale.to(tl.uint64),
-        Base.to(tl.uint64),
-        Norm.to(tl.uint64),
-        NewResidual.to(tl.uint64),
-        NewPost.to(tl.uint64),
-        NewComb.to(tl.uint64),
-        Y.to(tl.uint64),
-    )
-    scalars = (
-        tl.cast(comb_stride_t, tl.uint64),
-        tl.cast(comb_stride_src, tl.uint64),
-        tl.cast(comb_stride_dst, tl.uint64),
-        tl.full((), H, tl.uint32),
-        address,
-        tl.cast(sinkhorn_repeat, tl.uint32),
+    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    _epilogue(
+        Partial,
+        SumSq,
+        Scale,
+        Base,
+        NewResidual,
+        NewPost,
+        NewComb,
+        Norm,
+        Y,
+        rows,
         rms_eps,
         pre_eps,
-        sinkhorn_eps,
-        post_multiplier,
+        sink_eps,
+        multiplier,
+        repeats,
         norm_eps,
-        tl.full((), int(HAS_NORM), tl.uint32),
+        T,
+        H,
+        R,
+        Q,
+        PADDED,
+        M,
+        SPLITS,
+        ROWS,
+        triton.next_power_of_2(H),
+        HAS_NORM,
+        T % ROWS == 0,
+        False,
+        True,
     )
-    pid = tl.program_id(0).to(tl.uint64)
-    # Keep Raw calls in the kernel. FlagTree leaves Raw calls in a Triton
-    # helper out of line, which raises register pressure in these tiles.
-    if LARGE_BLOCKS and pid >= LARGE_BLOCKS:
-        first = LARGE_BLOCKS * ROWS + (pid - LARGE_BLOCKS) * (ROWS // 2)
-        if T % (ROWS // 2) == 0 or first + ROWS // 2 <= T:
-            tle.raw.call(
-                RAW_HALF.value, pointers + (first,) + scalars, output_indices=[]
-            )
-        else:
-            for row in range(ROWS // 2):
-                token = first + row
-                if token < T:
-                    tle.raw.call(
-                        RAW_SINGLE.value,
-                        pointers + (token,) + scalars,
-                        output_indices=[],
-                    )
-    else:
-        first = pid * ROWS
-        if T % ROWS == 0 or first + ROWS <= T:
-            tle.raw.call(
-                RAW_FULL.value, pointers + (first,) + scalars, output_indices=[]
-            )
-        else:
-            for row in range(ROWS):
-                token = first + row
-                if token < T:
-                    tle.raw.call(
-                        RAW_SINGLE.value,
-                        pointers + (token,) + scalars,
-                        output_indices=[],
-                    )

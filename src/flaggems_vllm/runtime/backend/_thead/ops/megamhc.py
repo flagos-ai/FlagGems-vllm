@@ -12,12 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""PPU MegaMHC host dispatch, validation, and lazy SDK bindings."""
+"""PPU MegaMHC host dispatch and validation."""
 
 import functools
 import math
-import os
-from pathlib import Path
 
 import torch
 import triton
@@ -27,7 +25,7 @@ from flaggems_vllm.runtime.backend._thead.ops.megamhc_kernel import mega_mhc_ker
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
 
 _PIPELINE_TLE_FEATURES = ("load",)
-_RAW_TLE_FEATURES = ("gpu.alloc", "gpu.local_ptr", "raw.call")
+_ASYNC_POST_TLE_FEATURES = ("gpu.alloc", "gpu.local_ptr")
 
 
 @functools.lru_cache(maxsize=3)
@@ -43,52 +41,9 @@ def _supports_tle(features):
         return False
 
 
-@functools.lru_cache(maxsize=1)
-def _raw_sdk():
-    """Return the SDK root only when eager PPU Raw compilation is available."""
-    sdk = Path(os.environ.get("PPU_SDK", "/usr/local/PPU_SDK"))
-    if not all((sdk / "bin" / tool).is_file() for tool in ("clang++", "opt")):
-        return None
-    if not (sdk / "CUDA_SDK" / "include" / "hggc_runtime.h").is_file():
-        return None
-    try:
-        from flaggems_vllm.runtime.backend._thead.ops import megamhc_raw  # noqa: F401
-    except ImportError:
-        return None
-    return sdk
-
-
 _PROJECTION_BLOCK_K = 64
 _PROJECTION_MAX_SPLITS = 8
-# Native finish caches eight BF16x8 vectors per lane in a 32-lane warp.
-_SIMT_CACHED_H_PER_WARP = 8 * 32 * 8
-
-
-def _simt_launch_config(tokens, hidden, mixes, multiprocessors):
-    """Choose complete and half row tiles from occupancy and cache capacity."""
-    block_mix = triton.next_power_of_2(mixes)
-    if tokens <= 2 * multiprocessors:
-        rows, warps = 2, max(8, block_mix)
-    elif tokens <= 4 * multiprocessors:
-        rows, warps = 2, max(8, block_mix // 2)
-    else:
-        rows, warps = 4, max(8, block_mix // 4)
-    blocks = triton.cdiv(tokens, rows)
-    large_blocks = 0
-    # Cached row tiles can fill incomplete waves without increasing
-    # register use. Wider tiles retain their FP32 weight reuse.
-    target_blocks = 2 * multiprocessors
-    cached_hidden = _SIMT_CACHED_H_PER_WARP * (warps // rows)
-    if (
-        rows > 2
-        and warps < mixes
-        and hidden <= cached_hidden
-        and blocks < target_blocks
-    ):
-        half_rows = rows // 2
-        large_blocks = triton.cdiv(tokens - target_blocks * half_rows, rows - half_rows)
-        blocks = target_blocks
-    return rows, warps, blocks, large_blocks
+_SHORT_SPLIT_FACTOR = 2
 
 
 def _projection_splits(k):
@@ -159,7 +114,6 @@ def mega_mhc(
     norm_eps=1e-6,
     *,
     packed_fn=None,
-    implementation="auto",
 ):
     """Fuse the normal mHC post-to-pre boundary for BF16 inference on PPU.
 
@@ -170,15 +124,11 @@ def mega_mhc(
     and the BF16 collapsed layer input with optional RMS normalization.
 
     For fixed weights, pass the result of pack_mega_mhc_weights(fn) as packed_fn
-    to the large-input pipeline. Keep fn and its packed weights consistent and
+    to the AIU paths. Keep fn and its packed weights consistent and
     keep packed_fn alive for the lifetime of any graph that captures it.
-    Small grids read fn directly. The default implementation reuses FP32
-    weights across multiple rows in a SIMD tile. Omit packed_fn when updating fn
-    between graph replays. Use implementation="triton" to run the fused
-    pipeline with Triton postprocessing and CTA synchronization.
+    Small grids read fn directly. Omit packed_fn when updating fn between
+    graph replays.
     """
-    if implementation not in ("auto", "triton"):
-        raise ValueError("MegaMHC implementation must be 'auto' or 'triton'")
     if device.vendor_name != "thead" or residual.device.type != "cuda":
         raise NotImplementedError("MegaMHC requires T-Head PPU")
     if residual.ndim < 2:
@@ -237,7 +187,7 @@ def mega_mhc(
         ):
             raise ValueError("invalid MegaMHC normalization weight")
         # vLLM rounds normalization weights to BF16 before multiplication.
-        # Triton performs the cast while loading; native SIMD needs BF16 input.
+        # Triton performs the cast while loading.
         norm_weight = norm_weight.contiguous()
 
     k = streams * hidden
@@ -261,7 +211,7 @@ def mega_mhc(
         return torch.empty_like(residual), new_post, new_comb, y
 
     block_h = triton.next_power_of_2(hidden)
-    comb_res_mix = comb_res_mix.view(tokens, streams, streams)
+    comb_res_mix = comb_res_mix.reshape(tokens, streams, streams)
     properties = torch.cuda.get_device_properties(x.device)
     multiprocessors = properties.multi_processor_count
     norm = norm_weight if norm_weight is not None else x
@@ -278,89 +228,49 @@ def mega_mhc(
     )
     has_norm = norm_weight is not None
     with torch_device_fn.device(x.device):
-        # Small grids and wide projections favor the per-token path. The
-        # pipeline keeps its projection width within one narrow AIU tile.
         if (
             (properties.major, properties.minor) == (8, 0)
-            and tokens > 8 * multiprocessors
-            and k >= 256
+            and tokens > multiprocessors
             and block_p <= 32
+            and k >= 256
             and _supports_tle(_PIPELINE_TLE_FEATURES)
         ):
-            new_residual = _launch_pipeline(
-                inputs,
-                outputs,
-                scalars,
-                tokens,
-                streams,
-                hidden,
-                mixes,
-                q,
-                has_norm,
-                multiprocessors,
-                packed_fn=packed_fn,
-                use_raw_post=implementation == "auto",
-            )
-            return new_residual.view(residual.shape), *outputs
+            if tokens > 8 * multiprocessors:
+                new_residual = _launch_pipeline(
+                    inputs,
+                    outputs,
+                    scalars,
+                    tokens,
+                    streams,
+                    hidden,
+                    mixes,
+                    q,
+                    has_norm,
+                    multiprocessors,
+                    packed_fn=packed_fn,
+                )
+                return new_residual.view(residual.shape), *outputs
+
+            # Smaller AIU tiles and additional K partitions expose enough
+            # CTAs for mid-size grids. The input stride keeps the AIU
+            # transfers aligned, including when projection needs a K tail.
+            if k * block_p >= 4096 * multiprocessors and hidden % 8 == 0:
+                new_residual = _launch_short_pipeline(
+                    inputs,
+                    outputs,
+                    scalars,
+                    tokens,
+                    streams,
+                    hidden,
+                    mixes,
+                    q,
+                    has_norm,
+                    multiprocessors,
+                    packed_fn,
+                )
+                return new_residual.view(residual.shape), *outputs
 
         new_residual = torch.empty_like(residual)
-        # Reuse large FP32 weight matrices across a few rows. SIMD keeps
-        # small queues on the full compute grid without the MMA mode limit.
-        use_raw_simt = (
-            implementation == "auto"
-            and (properties.major, properties.minor) == (8, 0)
-            and multiprocessors < tokens <= 8 * multiprocessors
-            and block_p <= 32
-            and k * block_p >= 4096 * multiprocessors
-            and hidden % 8 == 0
-            and 2 * tokens * k <= 2**32
-            and sinkhorn_repeat < 2**32
-            and norm.dtype == torch.bfloat16
-            and all(t.data_ptr() % 16 == 0 for t in (x, residual, fn, norm))
-            and _supports_tle(_RAW_TLE_FEATURES)
-        )
-        sdk = _raw_sdk() if use_raw_simt else None
-        if sdk is not None:
-            from flaggems_vllm.runtime.backend._thead.ops.megamhc_raw import raw_simt
-            from flaggems_vllm.runtime.backend._thead.ops.megamhc_tle import (
-                mega_mhc_simt_kernel,
-            )
-
-            rows, warps, blocks, large_blocks = _simt_launch_config(
-                tokens, hidden, mixes, multiprocessors
-            )
-            raw_full = raw_simt(sdk, warps, streams, rows, hidden, has_norm)
-            raw_half = (
-                raw_simt(sdk, warps, streams, rows // 2, hidden, has_norm)
-                if large_blocks
-                else None
-            )
-            raw_single = (
-                raw_simt(sdk, warps, streams, 1, hidden, has_norm)
-                if tokens % rows
-                else None
-            )
-            mega_mhc_simt_kernel[(blocks,)](
-                *inputs,
-                new_residual,
-                *outputs,
-                *scalars,
-                tokens,
-                hidden,
-                streams,
-                has_norm,
-                rows,
-                warps,
-                raw_full,
-                raw_half,
-                raw_single,
-                LARGE_BLOCKS=large_blocks,
-                num_warps=warps,
-                num_stages=1,
-                enable_fp_fusion=False,
-            )
-            return new_residual, *outputs
-
         # With only one CTA per token, use a wider K tile at low occupancy.
         # More waves favor fewer registers per CTA. Bound the accumulator for
         # larger stream counts as its size is proportional to the mix width.
@@ -388,6 +298,115 @@ def mega_mhc(
     return new_residual, *outputs
 
 
+def _launch_short_pipeline(
+    inputs,
+    outputs,
+    scalars,
+    tokens,
+    streams,
+    hidden,
+    mixes,
+    q,
+    has_norm,
+    multiprocessors,
+    packed,
+):
+    from flaggems_vllm.runtime.backend._thead.ops.megamhc_tle import (
+        mega_mhc_short_epilogue,
+        mega_mhc_short_post,
+        mega_mhc_short_project,
+    )
+
+    x, residual, post, comb, fn, scale, base, norm = inputs
+    new_post, new_comb, y = outputs
+    # For up to two token waves a 16-row tile exposes more projection CTAs.
+    m = 16 if tokens <= 2 * multiprocessors else 32
+    rows = 2
+    padded = triton.cdiv(tokens, m) * m
+    k = streams * hidden
+    split_packed = packed is not None and packed.ndim == 4
+    split_factor = _SHORT_SPLIT_FACTOR
+    splits = _PROJECTION_MAX_SPLITS * split_factor
+    if split_packed and k % (splits * _PROJECTION_BLOCK_K):
+        # Keep each AIU tile inside its stored weight partition.
+        split_factor = 1
+        splits = _PROJECTION_MAX_SPLITS
+    partial = torch.empty((splits, padded, q), device=x.device, dtype=torch.float32)
+    sum_sq = torch.empty((padded,), device=x.device, dtype=torch.float32)
+    updated = torch.empty(
+        (padded, streams, hidden), device=x.device, dtype=torch.bfloat16
+    )
+    pack_block = 8192
+    pack_jobs = 0
+    if packed is None:
+        pack_jobs = triton.cdiv(q * k, pack_block)
+        packed = torch.empty((3, q, k), device=x.device, dtype=torch.bfloat16)
+
+    # Pack changing weights alongside Post. The GPU stream orders projection
+    # and the epilogue without polling across CTAs or extra launches for packing.
+    mega_mhc_short_post[(padded // rows + pack_jobs,)](
+        x,
+        residual,
+        post,
+        comb,
+        fn,
+        updated,
+        sum_sq,
+        packed,
+        *scalars[:3],
+        tokens,
+        hidden,
+        streams,
+        mixes,
+        q,
+        rows,
+        padded,
+        pack_jobs == 0,
+        512,
+        pack_block,
+        num_warps=4,
+        enable_fp_fusion=False,
+    )
+    mega_mhc_short_project[(padded // m, splits)](
+        updated,
+        packed,
+        partial,
+        padded,
+        k,
+        q,
+        m,
+        splits,
+        split_factor,
+        split_packed,
+        num_warps=2,
+        enable_fp_fusion=False,
+    )
+    mega_mhc_short_epilogue[(triton.cdiv(tokens, rows),)](
+        partial,
+        sum_sq,
+        scale,
+        base,
+        updated,
+        new_post,
+        new_comb,
+        norm,
+        y,
+        *scalars[3:],
+        tokens,
+        hidden,
+        streams,
+        q,
+        padded,
+        m,
+        splits,
+        rows,
+        has_norm,
+        num_warps=4,
+        enable_fp_fusion=False,
+    )
+    return updated[:tokens]
+
+
 def _launch_pipeline(
     inputs,
     outputs,
@@ -401,7 +420,6 @@ def _launch_pipeline(
     multiprocessors,
     *,
     packed_fn=None,
-    use_raw_post=False,
 ):
     from flaggems_vllm.runtime.backend._thead.ops.megamhc_tle import mega_mhc_pipeline
 
@@ -414,21 +432,13 @@ def _launch_pipeline(
     prepacked = packed_fn is not None
     split_packed = prepacked and packed_fn.ndim == 4
     aligned_prepacked = prepacked and hidden % bk == 0
-    use_raw_post = (
-        use_raw_post
-        and prepacked
-        and streams in (2, 4)
+    async_post = (
+        streams in (2, 4)
         and hidden % 256 == 0
         and inputs[0].data_ptr() % 16 == 0
         and inputs[1].data_ptr() % 16 == 0
-        and _supports_tle(_PIPELINE_TLE_FEATURES + _RAW_TLE_FEATURES)
+        and _supports_tle(_ASYNC_POST_TLE_FEATURES)
     )
-    sdk = _raw_sdk() if use_raw_post else None
-    raw_post_fn = None
-    if sdk is not None:
-        from flaggems_vllm.runtime.backend._thead.ops.megamhc_raw import raw_post
-
-        raw_post_fn = raw_post(sdk, streams)
     # Long queues can amortize the drain between staggered stages.
     wave, lag = (8, 2) if groups >= 4 * multiprocessors else (min(groups, 32), 0)
     short_wave = max(1, multiprocessors // 4)
@@ -495,7 +505,7 @@ def _launch_pipeline(
         compact_waves,
         PREPACKED=prepacked,
         SPLIT_PACKED=split_packed,
-        RAW_POST=raw_post_fn,
+        ASYNC_POST=async_post,
         num_warps=2,
         num_stages=1,
         enable_fp_fusion=False,

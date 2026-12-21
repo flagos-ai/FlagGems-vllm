@@ -400,21 +400,20 @@ def test_mega_mhc(tokens):
     )
 
 
-@pytest.mark.parametrize("implementation", ["auto", "triton"])
 @pytest.mark.parametrize("tokens", PREPACKED_TOKENS)
 @pytest.mark.megamhc
 @requires_ppu
-def test_mega_mhc_prepacked(tokens, implementation):
+def test_mega_mhc_prepacked(tokens):
     args = make_inputs(tokens, 4096, 4)
     # Both operators prepare their weights before capture. Keep the packed
     # tensor alive until all replays have finished.
     packed = flaggems_vllm.pack_mega_mhc_weights(args[4])
 
     def fused_op(inputs):
-        return candidate(inputs, packed_fn=packed, implementation=implementation)
+        return candidate(inputs, packed_fn=packed)
 
     baseline, fused = _paired_graph_medians(args, fused_op)
     print(
-        f"MegaMHC prepacked CUDA Graph T={tokens} implementation={implementation} "
+        f"MegaMHC prepacked CUDA Graph T={tokens} "
         f"split={baseline:.3f} us fused={fused:.3f} us {baseline / fused:.4f}x"
     )
