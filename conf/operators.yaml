@@ -590,6 +590,21 @@ ops:
   - Attention
   stages:
   - beta: '3.0'
+- id: concat_and_cache_mla_rope_fused
+  description: |
+    Apply NeoX or interleaved RoPE to MLA Q/K in place, concatenate the
+    latent KV with the rotated K, and write the result into a paged KV
+    cache in one Triton kernel. Supports FP16, BF16 and FP32 inputs and
+    auto, FP8 E4M3 and FP8 E5M2 cache modes on NVIDIA.
+  for:
+  - _C_cache_ops.concat_and_cache_mla_rope_fused
+  labels:
+  - fused
+  - MLA
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.4'
 - id: cooperative_topk
   description: 'Select exact top-k indices from FP32 logits through vLLM''s in-place
 

@@ -75,11 +75,12 @@ def concat_and_cache_mla_rope_fused_kernel(
     pos = tl.load(positions_ptr + token_idx)
     embed_dim = rot_dim // 2
     cs_base = cos_sin_cache_ptr + pos * rot_dim
+    rope_dtype = q_pe_ptr.dtype.element_ty
 
     pairs = tl.arange(0, EMBED_BLOCK)
     pair_mask = pairs < embed_dim
-    cos = tl.load(cs_base + pairs, mask=pair_mask, other=0.0).to(tl.float32)
-    sin = tl.load(cs_base + embed_dim + pairs, mask=pair_mask, other=0.0).to(tl.float32)
+    cos = tl.load(cs_base + pairs, mask=pair_mask, other=0.0)
+    sin = tl.load(cs_base + embed_dim + pairs, mask=pair_mask, other=0.0)
 
     if IS_NEOX:
         # GPT-NeoX style: pair (i, i + embed_dim)
@@ -100,10 +101,14 @@ def concat_and_cache_mla_rope_fused_kernel(
         q_x_off = heads[:, None] * q_pe_stride_head + x_off[None, :]
         q_y_off = heads[:, None] * q_pe_stride_head + y_off[None, :]
 
-        x = tl.load(q_base + q_x_off, mask=q_mask, other=0.0).to(tl.float32)
-        y = tl.load(q_base + q_y_off, mask=q_mask, other=0.0).to(tl.float32)
-        x_dst = x * cos[None, :] - y * sin[None, :]
-        y_dst = y * cos[None, :] + x * sin[None, :]
+        x = tl.load(q_base + q_x_off, mask=q_mask, other=0.0)
+        y = tl.load(q_base + q_y_off, mask=q_mask, other=0.0)
+        x_dst = (
+            (x * cos[None, :]).to(rope_dtype) - (y * sin[None, :]).to(rope_dtype)
+        ).to(rope_dtype)
+        y_dst = (
+            (y * cos[None, :]).to(rope_dtype) + (x * sin[None, :]).to(rope_dtype)
+        ).to(rope_dtype)
 
         tl.store(
             q_base + q_x_off,
@@ -118,10 +123,10 @@ def concat_and_cache_mla_rope_fused_kernel(
 
     # ---- K RoPE, in place (single head) ----
     k_base = k_pe_ptr + token_idx * k_pe_stride
-    kx = tl.load(k_base + x_off, mask=pair_mask, other=0.0).to(tl.float32)
-    ky = tl.load(k_base + y_off, mask=pair_mask, other=0.0).to(tl.float32)
-    kx_dst = kx * cos - ky * sin
-    ky_dst = ky * cos + kx * sin
+    kx = tl.load(k_base + x_off, mask=pair_mask, other=0.0)
+    ky = tl.load(k_base + y_off, mask=pair_mask, other=0.0)
+    kx_dst = ((kx * cos).to(rope_dtype) - (ky * sin).to(rope_dtype)).to(rope_dtype)
+    ky_dst = ((ky * cos).to(rope_dtype) + (kx * sin).to(rope_dtype)).to(rope_dtype)
     kx_out = kx_dst.to(k_pe_ptr.dtype.element_ty)
     ky_out = ky_dst.to(k_pe_ptr.dtype.element_ty)
     tl.store(k_base + x_off, kx_out, mask=pair_mask)
@@ -226,7 +231,9 @@ def concat_and_cache_mla_rope_fused(
         "auto": FP8_KV_CACHE_DATA_TYPE_AUTO,
         "fp8": FP8_KV_CACHE_DATA_TYPE_FP8E4M3,
         "fp8e4m3": FP8_KV_CACHE_DATA_TYPE_FP8E4M3,
+        "fp8_e4m3": FP8_KV_CACHE_DATA_TYPE_FP8E4M3,
         "fp8e5m2": FP8_KV_CACHE_DATA_TYPE_FP8E5M2,
+        "fp8_e5m2": FP8_KV_CACHE_DATA_TYPE_FP8E5M2,
     }
     kv_dtype = kv_dtype_map.get(kv_cache_dtype)
     if kv_dtype is None:
@@ -286,5 +293,6 @@ def concat_and_cache_mla_rope_fused(
             HEAD_BLOCK=HEAD_BLOCK,
             KV_BLOCK=KV_BLOCK,
             num_warps=num_warps,
+            enable_fp_fusion=(q_pe.dtype == torch.float32),
         )
     return None

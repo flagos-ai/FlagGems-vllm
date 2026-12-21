@@ -195,8 +195,8 @@ def test_concat_and_cache_mla_rope_fused(
     )
 
     if dtype in (torch.half, torch.bfloat16) and _HAS_VLLM_FUSED:
-        # Native vLLM computes RoPE in input precision while the Triton
-        # kernel keeps fp32 intermediates, so allow rounding-level diffs.
+        # Keep dtype-level tolerance in this auto-mode smoke test. Exact
+        # native parity, including FP8 cache bit patterns, is covered below.
         torch.testing.assert_close(q_pe, ref_q, atol=0.02, rtol=0.02)
         torch.testing.assert_close(k_pe, ref_k, atol=0.02, rtol=0.02)
         torch.testing.assert_close(kv_cache, ref_cache, atol=0.02, rtol=0.02)
@@ -335,3 +335,91 @@ def test_cuda_graph_padded_inputs():
     torch.testing.assert_close(
         k_pe[actual_tokens:], ref_k[actual_tokens:], atol=0, rtol=0
     )
+
+
+@pytest.mark.concat_and_cache_mla_rope_fused
+@pytest.mark.parametrize("dtype", [torch.half, torch.bfloat16, torch.float])
+@pytest.mark.parametrize("kv_cache_dtype", ["fp8", "fp8_e4m3", "fp8_e5m2"])
+@pytest.mark.parametrize("scale_value", [0.1, 0.0001])
+@pytest.mark.parametrize("is_neox", [True, False])
+@torch.inference_mode()
+def test_fp8_cache_matches_native(
+    dtype,
+    kv_cache_dtype,
+    scale_value,
+    is_neox,
+):
+    if not _HAS_VLLM_FUSED or not str(device).startswith("cuda"):
+        pytest.skip("The native CUDA vLLM fused operator is required")
+
+    num_tokens = 42
+    num_q_heads = 16
+    rot_dim = 64
+    kv_lora_rank = 512
+    block_size = 16
+    num_blocks = 8
+
+    (
+        positions,
+        q_pe,
+        k_pe,
+        kv_c,
+        cos_sin_cache,
+        slot_mapping,
+        _,
+        scale,
+    ) = _make_inputs(
+        num_tokens,
+        num_q_heads,
+        rot_dim,
+        kv_lora_rank,
+        block_size,
+        num_blocks,
+        dtype,
+        is_neox,
+        0,
+        device,
+    )
+
+    kv_cache = torch.zeros(
+        num_blocks,
+        block_size,
+        kv_lora_rank + rot_dim,
+        dtype=torch.uint8,
+        device=device,
+    )
+    scale.fill_(scale_value)
+
+    ref_q = q_pe.clone()
+    ref_k = k_pe.clone()
+    ref_cache = kv_cache.clone()
+
+    torch.ops._C_cache_ops.concat_and_cache_mla_rope_fused(
+        positions,
+        ref_q,
+        ref_k,
+        kv_c,
+        cos_sin_cache,
+        is_neox,
+        slot_mapping,
+        ref_cache,
+        kv_cache_dtype,
+        scale,
+    )
+    flaggems_vllm.concat_and_cache_mla_rope_fused(
+        positions,
+        q_pe,
+        k_pe,
+        kv_c,
+        cos_sin_cache,
+        is_neox,
+        slot_mapping,
+        kv_cache,
+        kv_cache_dtype,
+        scale,
+    )
+
+    # FP8 cache storage and RoPE outputs must match native CUDA bit for bit.
+    torch.testing.assert_close(q_pe, ref_q, rtol=0, atol=0)
+    torch.testing.assert_close(k_pe, ref_k, rtol=0, atol=0)
+    torch.testing.assert_close(kv_cache, ref_cache, rtol=0, atol=0)
