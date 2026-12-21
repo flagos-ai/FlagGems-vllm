@@ -12,15 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import random
+"""Benchmark using the pinned native-vLLM baseline workload definition."""
 
 import pytest
-import torch
-import vllm._custom_ops  # noqa: F401
 
 import flaggems_vllm
+from baseline import concat_and_cache_mla_rope_fused as baseline
 
-from . import base, consts
+from . import base
 
 
 class ConcatAndCacheMLARopeFusedBenchmark(base.GenericBenchmark):
@@ -30,47 +29,17 @@ class ConcatAndCacheMLARopeFusedBenchmark(base.GenericBenchmark):
 
 @pytest.mark.concat_and_cache_mla_rope_fused
 def test_concat_and_cache_mla_rope_fused():
-    num_q_heads = 16
-    is_neox = True
-
     def input_kwargs(shape, dtype, device):
-        kv_lora_rank, rot_dim, num_tokens, block_size, num_blocks = shape
-        total_slots = num_blocks * block_size
-        slot_mapping = torch.tensor(
-            random.sample(range(total_slots), num_tokens),
-            dtype=torch.long,
-            device=device,
-        )
-        max_position = 4096
-        positions = torch.randint(
-            0, max_position, (num_tokens,), dtype=torch.long, device=device
-        )
-        q_pe = torch.randn(num_tokens, num_q_heads, rot_dim, dtype=dtype, device=device)
-        k_pe = torch.randn(num_tokens, rot_dim, dtype=dtype, device=device)
-        kv_c = torch.randn(num_tokens, kv_lora_rank, dtype=dtype, device=device)
-        cos_sin_cache = torch.randn(max_position, rot_dim, dtype=dtype, device=device)
-        kv_cache = torch.zeros(
-            num_blocks, block_size, kv_lora_rank + rot_dim, dtype=dtype, device=device
-        )
-        scale = torch.tensor(0.1, dtype=torch.float32, device=device)
-        yield (
-            positions,
-            q_pe,
-            k_pe,
-            kv_c,
-            cos_sin_cache,
-            is_neox,
-            slot_mapping,
-            kv_cache,
-            {"kv_cache_dtype": "auto", "kv_cache_scale": scale},
-        )
+        binding = baseline.binding_for_shape(shape)
+        args, kwargs = baseline.build_inputs(binding, dtype, device)
+        yield (*args, kwargs)
 
     bench = ConcatAndCacheMLARopeFusedBenchmark(
-        op_name="concat_and_cache_mla_rope_fused",
+        op_name=baseline.OP_NAME,
         input_fn=input_kwargs,
-        # Native vLLM CUDA baseline, not an eager PyTorch composition.
-        torch_op=(torch.ops._C_cache_ops.concat_and_cache_mla_rope_fused),
+        # Resolve the native vLLM wrapper; never substitute an eager fallback.
+        torch_op=baseline.native(),
         gems_op=flaggems_vllm.concat_and_cache_mla_rope_fused,
-        dtypes=consts.FLOAT_DTYPES,
+        dtypes=baseline.DTYPES,
     )
     bench.run()
