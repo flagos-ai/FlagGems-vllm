@@ -71,15 +71,20 @@ def native_weight_scale():
             )
         except ImportError as exc:
             if (
-                flaggems_vllm.vendor_name == "metax"
-                and exc.name != "vllm.models.glm5next"
+                flaggems_vllm.vendor_name != "metax"
+                or exc.name == "vllm.models.glm5next"
             ):
+                # Legacy QA images, including MetaX vLLM 0.24, lack this model.
+                yield _reference_weight_scale
+                return
+            if exc.name != "vllm.models.glm5next.common":
                 raise
-            # Legacy QA images, including MetaX vLLM 0.24, lack this model.
-            # Use the same arithmetic as the reference for correctness tests.
-            yield _reference_weight_scale
-        else:
-            yield _fused_indexer_weight_scale
+            # vLLM 0.30 shipped the same leaf under nvidia before it moved to common.
+            from vllm.models.glm5next.nvidia.attention import (
+                _fused_indexer_weight_scale,
+            )
+
+        yield _fused_indexer_weight_scale
 
 
 def make_inputs(tokens, heads, device, is_strided=False, dtype=torch.float32):
@@ -157,16 +162,18 @@ def test_fused_indexer_weight_scale_nonfinite(native_weight_scale, scale):
 
 
 @pytest.mark.fused_indexer_weight_scale
-@pytest.mark.parametrize("offset", [1, 8])
-def test_fused_indexer_weight_scale_storage_offset(native_weight_scale, offset):
+@pytest.mark.parametrize(
+    "tokens,offset", [(35, 1), (35, 8), (128, 1), (129, 1), (256, 1), (257, 1)]
+)
+def test_fused_indexer_weight_scale_storage_offset(native_weight_scale, tokens, offset):
     torch.manual_seed(0)
-    total = 35 * 32
+    total = tokens * 32
     weights_base = torch.randn(total + offset, device=flaggems_vllm.device)
     query_base = torch.randn(total + offset, device=flaggems_vllm.device)
     weights_saved = weights_base.clone()
     query_saved = query_base.clone()
-    weights = weights_base[offset:].view(35, 32)
-    query = query_base[offset:].view(35, 32, 1)
+    weights = weights_base[offset:].view(tokens, 32)
+    query = query_base[offset:].view(tokens, 32, 1)
     expected = native_weight_scale(weights, query, 0.015625)
     output = flaggems_vllm.fused_indexer_weight_scale(weights, query, 0.015625)
     gems_assert_close(output, to_reference(expected), torch.float32, atol=1e-6)
@@ -373,7 +380,9 @@ def test_fused_indexer_weight_scale_unsupported(weights_shape, q_scale_shape):
     weights = torch.empty(weights_shape, device=flaggems_vllm.device)
     q_scale = torch.empty(q_scale_shape, device=flaggems_vllm.device)
     expected_error = (
-        ValueError if flaggems_vllm.vendor_name == "metax" else NotImplementedError
+        ValueError
+        if flaggems_vllm.vendor_name in ("hygon", "metax", "mthreads")
+        else NotImplementedError
     )
     with pytest.raises(expected_error):
         flaggems_vllm.fused_indexer_weight_scale(weights, q_scale, 0.125)
@@ -384,7 +393,9 @@ def test_fused_indexer_weight_scale_unsupported_dtype():
     weights = torch.ones((4, 32), dtype=torch.float64, device=flaggems_vllm.device)
     q_scale = torch.ones((4, 32, 1), device=flaggems_vllm.device)
     expected_error = (
-        TypeError if flaggems_vllm.vendor_name == "metax" else NotImplementedError
+        TypeError
+        if flaggems_vllm.vendor_name in ("hygon", "metax", "mthreads")
+        else NotImplementedError
     )
     with pytest.raises(expected_error):
         flaggems_vllm.fused_indexer_weight_scale(weights, q_scale, 0.125)

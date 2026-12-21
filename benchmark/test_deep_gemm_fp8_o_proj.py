@@ -343,6 +343,7 @@ class DeepGemmFP8OProjBenchmark(base.Benchmark):
         or _is_int8_transport_vendor()
         or _is_ascend()
         or _is_mthreads()
+        or flaggems_vllm.vendor_name == "enflame"
     ),
     reason="requires an NVIDIA Hopper or a non-FP8-einsum vendor "
     "(MetaX/Hygon/PPU/Ascend) or MThreads",

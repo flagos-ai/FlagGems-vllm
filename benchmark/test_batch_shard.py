@@ -3,6 +3,7 @@
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
 """Preallocated pack/unpack kernel benchmarks; collective time is excluded."""
 
+import importlib
 from types import SimpleNamespace
 
 import pytest
@@ -12,8 +13,9 @@ import triton
 from benchmark import base, consts
 from benchmark.conftest import TEST_RESULTS, update_result
 from flaggems_vllm import device as DEVICE
-from flaggems_vllm import runtime
-from flaggems_vllm.ops import batch_shard as impl
+from flaggems_vllm import gather_sampler_output, runtime
+
+impl = importlib.import_module(gather_sampler_output.__module__)
 
 pytestmark = [
     pytest.mark.gather_sampler_output,
@@ -322,8 +324,42 @@ def make_case(
 def run_reference(case):
     if not REFERENCE_KERNELS:
         pytest.skip(VLLM_REFERENCE_UNAVAILABLE_REASON)
+    if runtime.device.vendor_name == "ascend" and case.n == 0:
+        return
     grid = (case.n, case.k) if "logprobs" in case.name else (case.n,)
     REFERENCE_KERNELS[case.name][grid](*case.args, BLOCK_SIZE=case.block)
+
+
+def check_reference(case):
+    """Check vLLM independently after the candidate has passed the CPU oracle."""
+    for output in case.outputs:
+        output.fill_(-123)
+    try:
+        run_reference(case)
+    except Exception as exc:
+        if (
+            runtime.device.vendor_name == "enflame"
+            and "logprobs" in case.name
+            and case.k > 255
+            and isinstance(exc, triton.runtime.errors.OutOfResources)
+            and "grid.y" in str(exc)
+        ):
+            return (
+                "enflame GCU grid.y hardware limit 255 rejects "
+                "the vLLM logprob reference launch"
+            )
+        # Some Ascend compilers cannot lower vLLM's fp64 -> fp32 conversion.
+        # Never suppress a candidate error or a reference value mismatch.
+        if not (
+            runtime.device.vendor_name == "ascend"
+            and case.name == "_pack_logprobs_kernel"
+            and case.args[6].dtype == torch.float64
+            and "unsupported datatype for arith::TruncFOp to hfusion" in str(exc)
+        ):
+            raise
+        return "Ascend cannot compile vLLM FP64 logprob packing (TruncFOp)"
+    check_case(case)
+    return None
 
 
 def run_candidate(case, config=None, use_layout=None):
@@ -337,6 +373,12 @@ def run_candidate(case, config=None, use_layout=None):
 
     def grid(meta):
         dims = (triton.cdiv(case.n, meta["BLOCK_ROWS"]),)
+        if (
+            runtime.device.vendor_name == "enflame"
+            and "logprobs" in case.name
+            and case.k > 255
+        ):
+            return (dims[0] * case.k,)
         return dims + ((case.k,) if "logprobs" in case.name else ())
 
     extra = (
@@ -368,6 +410,7 @@ def check_case(case):
 
 class BatchShardBenchmark(base.Benchmark):
     def run(self):
+        self._missing_reference = {}
         previous = len(TEST_RESULTS.get(self.op_name, {}).get("details", []))
         try:
             super().run()
@@ -378,7 +421,11 @@ class BatchShardBenchmark(base.Benchmark):
         # Keep kernel names for baseline lookup; publish one record per dtype
         # under the operator mark so optest does not overwrite sibling kernels.
         for record in TEST_RESULTS.get(self.op_name, {}).get("details", [])[previous:]:
-            if self.torch_op is None:
+            if record["dtype"] in self._missing_reference:
+                record["native_baseline_skip_reason"] = self._missing_reference[
+                    record["dtype"]
+                ]
+            elif self.torch_op is None:
                 record["native_baseline_skip_reason"] = (
                     VLLM_REFERENCE_UNAVAILABLE_REASON
                 )
@@ -436,9 +483,13 @@ class BatchShardBenchmark(base.Benchmark):
         }
 
     def get_input_iter(self, dtype):
-        yield from self._iter_cases(dtype, False, self.shapes)
-        if "logprobs" not in self.kernel_name:
-            yield from self._iter_cases(dtype, True, NAN_SAMPLER_SHAPES)
+        reference = self.torch_op
+        try:
+            yield from self._iter_cases(dtype, False, self.shapes)
+            if "logprobs" not in self.kernel_name:
+                yield from self._iter_cases(dtype, True, NAN_SAMPLER_SHAPES)
+        finally:
+            self.torch_op = reference
 
     def _iter_cases(self, dtype, with_nans, shapes):
         # Check one dense configuration plus each edge scenario per dtype/NaN mode.
@@ -463,9 +514,12 @@ class BatchShardBenchmark(base.Benchmark):
             if validate:
                 run_candidate(self._case)
                 check_case(self._case)
-                if REFERENCE_KERNELS:
-                    run_reference(self._case)
-                    check_case(self._case)
+                if self.torch_op is not None:
+                    reason = check_reference(self._case)
+                    if reason:
+                        print(f"Baseline unavailable: {reason}")
+                        self._missing_reference[str(dtype)] = reason
+                        self.torch_op = None
             yield ({"case": self._case},)
 
 
@@ -484,6 +538,10 @@ def test_gather_sampler_output_perf(kernel_name):
         ],
         "_unpack_logprobs_kernel": [torch.float32],
     }
+    if runtime.device.vendor_name == "enflame":
+        dtypes["_pack_logprobs_kernel"] = [
+            dtype for dtype in dtypes["_pack_logprobs_kernel"] if dtype != torch.float64
+        ]
     bench = BatchShardBenchmark(
         op_name=kernel_name,
         torch_op=run_reference if REFERENCE_KERNELS else None,

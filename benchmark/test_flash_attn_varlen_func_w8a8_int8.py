@@ -15,6 +15,7 @@
 from functools import lru_cache
 from itertools import accumulate
 from pathlib import Path
+from typing import Tuple
 
 import pytest
 import torch
@@ -55,11 +56,23 @@ class FlashAttnVarlenInt8Benchmark(FlashAttnVarlenBenchmark):
         self.captured_shapes = []
         default_path = Path(self.DEFAULT_SHAPE_FILES)
         path = Path(shape_file_path) if shape_file_path else default_path
-        if vendor_name == "thead":
-            if path.resolve() == default_path.resolve():
-                # Reuse the existing Qwen3.6 D256 representative workloads.
-                super().set_shapes(str(path))
+        is_default = path.resolve() == default_path.resolve()
+        self.shapes = []
+        if is_default and vendor_name in ("hygon", "thead"):
+            super().set_shapes(str(path))
+            if vendor_name == "thead":
                 return
+            self.shapes = [
+                (*shape[:5], *self.page_layout(shape[1]), *shape[7:])
+                for shape in self.shapes
+            ]
+            if (
+                benchmark_config.Config.bench_level == BenchLevel.CORE
+                or benchmark_config.Config.query
+            ):
+                return
+
+        if vendor_name == "thead":
             with path.open() as stream:
                 data = yaml.safe_load(stream)
             if isinstance(data, list):
@@ -80,9 +93,8 @@ class FlashAttnVarlenInt8Benchmark(FlashAttnVarlenBenchmark):
             )
             if benchmark_config.Config.bench_level == BenchLevel.CORE:
                 self.captured_shapes = self.captured_shapes[:10]
-            # Explicit capture files define the entire requested workload.
-            self.shapes = []
             return
+
         # vllm/benchmarks/attention_benchmarks/configs/standard_attention.yaml
         # Each group is (request count, query length, total KV length).
         # Preserve historical D128 coverage on the other backends.
@@ -106,13 +118,28 @@ class FlashAttnVarlenInt8Benchmark(FlashAttnVarlenBenchmark):
             ((1, 1024, 2048),),
             ((2, 1024, 4096),),
         ]
-        self.shapes = []
-        for groups in workloads:
+        configs = [(32, 8, 128, groups) for groups in workloads]
+        if vendor_name == "hygon":
+            with path.open() as stream:
+                extra = yaml.safe_load(stream)[self.op_name]["shapes"]
+            # Explicit shape files define the entire requested workload.
+            configs = extra + configs if is_default else extra
+
+        for heads, kv_heads, head_dim, groups in configs:
             qlens = tuple(q for count, q, kv in groups for _ in range(count))
             klens = tuple(kv for count, q, kv in groups for _ in range(count))
             cuq = (0, *accumulate(qlens))
-            num_blocks = len(klens) * ((max(klens) + 15) // 16)
-            self.shapes.append((cuq, klens, 32, 8, 128, 16, num_blocks, False, None))
+            page_size, pages = self.page_layout(klens)
+            self.shapes.append(
+                (cuq, klens, heads, kv_heads, head_dim, page_size, pages, False, None)
+            )
+
+    @staticmethod
+    def page_layout(kv_lengths: Tuple[int, ...]) -> Tuple[int, int]:
+        # Sequential tables need whole pages per row, even for short requests.
+        page_size = 64 if vendor_name == "hygon" else 16
+        width = (max(kv_lengths) + page_size - 1) // page_size
+        return page_size, len(kv_lengths) * width
 
     def flash_attn_varlen_input_fn(self, config, dtype, device):
         args = list(super().flash_attn_varlen_input_fn(config, dtype, device))
@@ -121,13 +148,15 @@ class FlashAttnVarlenInt8Benchmark(FlashAttnVarlenBenchmark):
         # Match vLLM runner._build_common_attn_metadata: distinct sequential
         # cache blocks per request, including unused slots for shorter requests.
         batch = len(config[1])
-        args[17] = torch.arange(config[6], dtype=torch.int32, device=device).reshape(
+        # The parent may repage the KV cache after reading the workload config.
+        num_blocks = args[1].shape[0]
+        args[17] = torch.arange(num_blocks, dtype=torch.int32, device=device).reshape(
             batch, -1
         )
         return tuple(args)
 
     def get_input_iter(self, dtype):
-        if vendor_name in ("metax", "thead"):
+        if vendor_name in ("hygon", "metax", "thead"):
             torch.manual_seed(0)
         for bf16_args in super().get_input_iter(dtype):
             q, k, v = bf16_args[:3]
@@ -364,10 +393,10 @@ def _varlen_bf16_baseline(bf16_args, int8_args):
 
         return flash_attn_varlen_func(
             *bf16_args[:3],
-            bf16_args[4],
-            bf16_args[6],
-            bf16_args[3],
-            bf16_args[5],
+            cu_seqlens_q=bf16_args[4],
+            cu_seqlens_k=bf16_args[6],
+            max_seqlen_q=bf16_args[3],
+            max_seqlen_k=bf16_args[5],
             dropout_p=bf16_args[9],
             softmax_scale=bf16_args[10],
             causal=bf16_args[11],
