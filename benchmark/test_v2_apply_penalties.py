@@ -31,7 +31,10 @@ class V2PenaltiesBenchmark(base.Benchmark):
 
 
 @pytest.mark.v2_apply_penalties
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend required")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("ascend", "enflame"),
+    reason="Ascend or Enflame required",
+)
 def test_v2_apply_penalties():
     benchmark = V2PenaltiesBenchmark(
         op_name="v2_apply_penalties", torch_op=None, dtypes=[torch.float32]

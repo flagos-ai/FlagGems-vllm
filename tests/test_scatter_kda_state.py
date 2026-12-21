@@ -19,7 +19,13 @@ import flaggems_vllm
 
 from .conftest import QUICK_MODE
 
-torch_npu = pytest.importorskip("torch_npu")
+if flaggems_vllm.vendor_name != "enflame":
+    torch_npu = pytest.importorskip("torch_npu")
+
+_DEVICE = "gcu" if flaggems_vllm.vendor_name == "enflame" else "npu"
+_SYNC_MOD = getattr(torch, "npu", None)
+if flaggems_vllm.vendor_name == "enflame":
+    _SYNC_MOD = torch.gcu
 
 # Production context: GLM-5.3-Flash-W8A8 serving profile (random 16k-in /
 # 1k-out @ 4-way concurrency, TP16 + EP16, MTP spec=3).  Shape source:
@@ -49,7 +55,7 @@ FULL_CASES = (
 CASES = (FULL_CASES[0], FULL_CASES[1]) if QUICK_MODE else FULL_CASES
 
 pytestmark = pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend",
+    flaggems_vllm.vendor_name != "ascend" and flaggems_vllm.vendor_name != "enflame",
     reason="the optimized KDA state scatter targets Ascend",
 )
 
@@ -68,14 +74,14 @@ def _ref_scatter(cache, state_indices, values):
 def test_scatter_kda_state_accuracy(case, dtype):
     S, N, H, V, K = case
     torch.manual_seed(1)
-    cache = torch.randn(S, H, V, K, dtype=torch.float32, device="npu").to(dtype)
-    state_indices = torch.randperm(S, device="cpu")[:N].to("npu")
-    values = torch.randn(N, H, K, V, dtype=torch.float32, device="npu").to(dtype)
+    cache = torch.randn(S, H, V, K, dtype=torch.float32, device=_DEVICE).to(dtype)
+    state_indices = torch.randperm(S, device="cpu")[:N].to(_DEVICE)
+    values = torch.randn(N, H, K, V, dtype=torch.float32, device=_DEVICE).to(dtype)
 
     ref_cache = _ref_scatter(cache, state_indices, values)
     new_cache = cache.clone()
     flaggems_vllm.scatter_kda_state(new_cache, state_indices, values)
-    torch.npu.synchronize()
+    _SYNC_MOD.synchronize()
     assert torch.equal(new_cache, ref_cache)
 
 
@@ -89,9 +95,9 @@ def test_kda_state_roundtrip_bitwise():
     """
     S, N, H, V, K = 8256, 16, 4, 128, 128  # production layout
     torch.manual_seed(2)
-    cache = torch.randn(S, H, V, K, dtype=torch.float32, device="npu")
-    idx = torch.randperm(S, device="cpu")[:N].to("npu")
-    has = (torch.rand(N) > 0.3).to(torch.int32).to("npu")
+    cache = torch.randn(S, H, V, K, dtype=torch.float32, device=_DEVICE)
+    idx = torch.randperm(S, device="cpu")[:N].to(_DEVICE)
+    has = (torch.rand(N) > 0.3).to(torch.int32).to(_DEVICE)
 
     gathered = flaggems_vllm.gather_kda_state(cache, idx, has)
     out = cache.clone()
@@ -99,5 +105,5 @@ def test_kda_state_roundtrip_bitwise():
 
     ref_out = cache.clone()
     ref_out[idx] = gathered.transpose(-1, -2).contiguous()
-    torch.npu.synchronize()
+    _SYNC_MOD.synchronize()
     assert torch.equal(out, ref_out)

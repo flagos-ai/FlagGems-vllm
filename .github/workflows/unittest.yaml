@@ -164,10 +164,11 @@ jobs:
           echo "PR_ID=${PR_ID}" >> "${GITHUB_OUTPUT}"
           echo "PR_ID: ${PR_ID:-n/a}"
 
-      # The path labels are applied by triage.yaml (pull_request_target) in
-      # parallel with this run, so the labels in the event payload can be stale.
-      # Wait for the triage run on this commit, then read the labels from the API.
-      # If the wait fails, the run continues with whatever labels are present.
+      # The path labels are applied by triage-collect.yaml -> triage.yaml
+      # (workflow_run) in parallel with this run, so the labels in the event
+      # payload can be stale. Wait for the triage run on this commit, then read
+      # the labels from the API. If the wait fails, the run continues with
+      # whatever labels are present.
       - id: wait-for-triage
         name: wait for triage
         if: github.event_name == 'pull_request'
@@ -206,6 +207,10 @@ jobs:
         name: select tests and benchmarks
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_TARGET_BASE: ${{ steps.pr-range.outputs.target_base }}
+          PR_HEAD_SHA: ${{ steps.pr-range.outputs.head }}
+          BEFORE_SHA: ${{ github.event.before }}
           RUN_ALL: ${{ github.event_name == 'workflow_dispatch' && inputs.run_all == true }}
           FORCE_SMOKE: ${{ github.event_name == 'workflow_dispatch' && inputs.run_non_nvidia == true }}
           RUN_BENCHMARKS: >-
@@ -217,6 +222,11 @@ jobs:
             --changed-files changed_files.bin
             --format github
           )
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            args+=(--diff-range "${PR_TARGET_BASE}...${PR_HEAD_SHA}")
+          elif [[ -n "${BEFORE_SHA}" && "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]]; then
+            args+=(--diff-range "${BEFORE_SHA}..${GITHUB_SHA}")
+          fi
           if [[ "${RUN_ALL}" == "true" ]]; then
             args+=(--all-tests)
           fi

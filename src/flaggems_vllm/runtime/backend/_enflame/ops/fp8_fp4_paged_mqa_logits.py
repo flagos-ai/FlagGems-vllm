@@ -78,14 +78,14 @@ def _tle_enabled() -> bool:
 
 @triton.jit
 def _mqa_logits_kernel(
-    Q_ptr,  # [total_rows, H * D] uint8 (FP8 bitcast) or [total_rows, H * D//2] uint8 (packed E2M1)
-    Q_scale_ptr,  # [total_rows, H] int32 (MXFP4 ue8m0 bytes; unused when not IS_MXFP4)
-    KV_data_ptr,  # [num_phys_blocks * BLOCK_SIZE, D] uint8 (FP8, flat paged)
-    KV_scales_ptr,  # [num_phys_blocks * BLOCK_SIZE] float32
-    Weights_ptr,  # [total_rows, H] float32
-    Block_tables_ptr,  # [total_rows, max_blocks_per_seq] int32
-    Output_ptr,  # [total_rows, max_model_len] float32
-    Ctx_lens_ptr,  # [total_rows] int32
+    Q_ptr,
+    Q_scale_ptr,
+    KV_ptr,
+    KV_scales_ptr,
+    Weights_ptr,
+    Block_tables_ptr,
+    Output_ptr,
+    Ctx_lens_ptr,
     total_rows,
     max_ctx,
     num_heads: tl.constexpr,
@@ -96,7 +96,9 @@ def _mqa_logits_kernel(
     num_phys_blocks,
     stride_q_row,
     stride_qs_row,
-    stride_kv_flat,
+    stride_kv_page,
+    scale_page_stride,
+    scale_tok_offset,
     stride_bt_row,
     stride_out_row,
     stride_w_row,
@@ -104,129 +106,210 @@ def _mqa_logits_kernel(
     BLOCK_D: tl.constexpr,
     NUM_BLOCKS: tl.constexpr,
     IS_MXFP4: tl.constexpr,
-    PAGED_KV: tl.constexpr = False,
+    MERGE_NEXT: tl.constexpr = False,
+    CLEAN_LOGITS: tl.constexpr = False,
     NEXT_N: tl.constexpr = 1,
-    stride_kv_page: tl.constexpr = 0,
     stride_ctx_batch: tl.constexpr = 1,
     stride_ctx_next: tl.constexpr = 0,
     stride_bt_next: tl.constexpr = 0,
+    TAIL_BLOCK: tl.constexpr = 1024,
 ):
     """Per-tile kernel: each program processes one BLOCK_KV tile for one row."""
-    kv_block = tl.program_id(0)
-    # Rows beyond the 255 grid.y hardware limit spill into grid.z.
-    row_idx = tl.program_id(1) + tl.num_programs(1) * tl.program_id(2)
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    num_tiles = (max_ctx + BLOCK_KV - 1) // BLOCK_KV
+    if MERGE_NEXT:
+        n_units = total_rows // NEXT_N
+    else:
+        n_units = total_rows
+    total_work = n_units * num_tiles
+    iters = (total_work - pid + nprog - 1) // nprog
 
-    if row_idx >= total_rows:
-        return
+    p_ids = tl.arange(0, block_size)
+    h_ids = tl.arange(0, num_heads)
+    d_ids = tl.arange(0, BLOCK_D)
+    if CLEAN_LOGITS:
+        pad_tail = tl.full([TAIL_BLOCK], float("-inf"), tl.float32)
+    else:
+        pad_tail = tl.zeros([TAIL_BLOCK], tl.float32)
+    tail_offs = tl.arange(0, TAIL_BLOCK)
 
-    if PAGED_KV:
-        batch_idx = row_idx // NEXT_N
-        next_idx = row_idx % NEXT_N
+    for it in range(0, iters):
+        wid = pid + it * nprog
+        unit = wid // num_tiles
+        kv_block = wid % num_tiles
+        if MERGE_NEXT:
+            batch_idx = unit
+            row_idx = unit * NEXT_N
+            next_idx = 0
+        else:
+            batch_idx = unit // NEXT_N
+            row_idx = unit
+            next_idx = unit % NEXT_N
         ctx_len = tl.load(
             Ctx_lens_ptr + batch_idx * stride_ctx_batch + next_idx * stride_ctx_next
         )
-    else:
-        ctx_len = tl.load(Ctx_lens_ptr + row_idx)
-    kv_start = kv_block * BLOCK_KV
-    if kv_start >= ctx_len:
-        return
+        if MERGE_NEXT:
+            ctx_len1 = tl.load(
+                Ctx_lens_ptr + batch_idx * stride_ctx_batch + stride_ctx_next
+            )
+            ctx_active = tl.maximum(ctx_len, ctx_len1)
+        else:
+            ctx_len1 = ctx_len
+            ctx_active = ctx_len
+        kv_start = kv_block * BLOCK_KV
+        end_pos = tl.minimum(kv_start + BLOCK_KV, ctx_len)
+        end_pos1 = tl.minimum(kv_start + BLOCK_KV, ctx_len1)
+        tile_end = tl.minimum(kv_start + BLOCK_KV, max_model_len)
 
-    q_row_base = Q_ptr + row_idx * stride_q_row
-    w_row_base = Weights_ptr + row_idx * stride_w_row
-    if PAGED_KV:
+        q_row_base = Q_ptr + row_idx * stride_q_row
+        w_row_base = Weights_ptr + row_idx * stride_w_row
         bt_row_base = (
             Block_tables_ptr + batch_idx * stride_bt_row + next_idx * stride_bt_next
         )
-    else:
-        bt_row_base = Block_tables_ptr + row_idx * stride_bt_row
-    out_row_base = Output_ptr + row_idx * stride_out_row
+        out_row_base = Output_ptr + row_idx * stride_out_row
+        if MERGE_NEXT:
+            row1_idx = row_idx + 1
+            q1_row_base = Q_ptr + row1_idx * stride_q_row
+            w1_row_base = Weights_ptr + row1_idx * stride_w_row
+            out1_row_base = Output_ptr + row1_idx * stride_out_row
+        first_lb = kv_start // block_size
 
-    h_ids = tl.arange(0, num_heads)
-    d_ids = tl.arange(0, BLOCK_D)
+        if kv_start < ctx_active:
+            if IS_MXFP4:
+                d2_ids = tl.arange(0, BLOCK_D // 2)
+                q_offsets = h_ids[:, None] * (head_dim // 2) + d2_ids[None, :]
+                q_packed = tl.load(q_row_base + q_offsets)
 
-    # Pre-load Q as FP8 [num_heads, head_dim], or dequantize packed MXFP4 Q.
-    if IS_MXFP4:
-        d2_ids = tl.arange(0, BLOCK_D // 2)
-        q_offsets = h_ids[:, None] * (head_dim // 2) + d2_ids[None, :]
-        q_packed = tl.load(q_row_base + q_offsets)  # [num_heads, head_dim//2] uint8
+                lo = q_packed & 0xF
+                hi = (q_packed >> 4) & 0xF
+                nibble = tl.reshape(tl.join(lo, hi), [num_heads, head_dim])
 
-        lo = q_packed & 0xF
-        hi = (q_packed >> 4) & 0xF
-        nibble = tl.reshape(tl.join(lo, hi), [num_heads, head_dim])
+                q_f32 = _e2m1_to_f32(nibble)
 
-        q_f32 = _e2m1_to_f32(nibble)  # [num_heads, head_dim] fp32
+                block_id = (d_ids // 32)[None, :]
+                q_scale_val = tl.load(Q_scale_ptr + row_idx * stride_qs_row + h_ids)
+                byte = ((q_scale_val[:, None] >> (8 * block_id)) & 0xFF).to(tl.float32)
+                scale = tl.exp2(byte - 127.0)
 
-        block_id = (d_ids // 32)[None, :]  # [1, head_dim]
-        q_scale_val = tl.load(
-            Q_scale_ptr + row_idx * stride_qs_row + h_ids
-        )  # [num_heads] int32
-        byte = ((q_scale_val[:, None] >> (8 * block_id)) & 0xFF).to(tl.float32)
-        scale = tl.exp2(byte - 127.0)  # [num_heads, head_dim]
+                q_f16 = (q_f32 * scale).to(tl.float16)
+            else:
+                q_offsets = h_ids[:, None] * head_dim + d_ids[None, :]
+                q_fp8 = tl.load(q_row_base + q_offsets)
+                if MERGE_NEXT:
+                    q_fp8_1 = tl.load(q1_row_base + q_offsets)
 
-        q_f16 = (q_f32 * scale).to(tl.float16)  # [num_heads, head_dim]
-    else:
-        q_offsets = h_ids[:, None] * head_dim + d_ids[None, :]
-        q_u8 = tl.load(q_row_base + q_offsets)
-        q_fp8 = q_u8.to(tl.float8e4nv, bitcast=True)
+            w_all = tl.load(w_row_base + h_ids)
+            if MERGE_NEXT:
+                w_all_1 = tl.load(w1_row_base + h_ids)
 
-    # Pre-load weights: [num_heads] float32
-    w_all = tl.load(w_row_base + tl.arange(0, num_heads))
+            p0 = tl.maximum(
+                tl.load(bt_row_base + tl.minimum(first_lb, max_blocks_per_seq - 1)), 0
+            )
+            p0 = tl.minimum(p0, num_phys_blocks - 1)
+            p1 = tl.maximum(
+                tl.load(bt_row_base + tl.minimum(first_lb + 1, max_blocks_per_seq - 1)),
+                0,
+            )
+            p1 = tl.minimum(p1, num_phys_blocks - 1)
 
-    end_pos = tl.minimum(kv_start + BLOCK_KV, ctx_len)
-    first_lb = kv_start // block_size
+            for grp in range(0, NUM_BLOCKS, 2):
+                lb0 = first_lb + grp
+                nlb0 = lb0 + 2
+                np0 = tl.maximum(
+                    tl.load(bt_row_base + tl.minimum(nlb0, max_blocks_per_seq - 1)), 0
+                )
+                np0 = tl.minimum(np0, num_phys_blocks - 1)
+                np1 = tl.maximum(
+                    tl.load(bt_row_base + tl.minimum(nlb0 + 1, max_blocks_per_seq - 1)),
+                    0,
+                )
+                np1 = tl.minimum(np1, num_phys_blocks - 1)
 
-    p_ids = tl.arange(0, block_size)
-
-    for blk_idx in range(NUM_BLOCKS):
-        lb = first_lb + blk_idx
-        logical_base = lb * block_size
-        if logical_base < end_pos:
-            # Block-table lookup for physical block index
-            phys_block = tl.load(bt_row_base + lb)
-            phys_block = tl.maximum(phys_block, 0)
-            phys_block = tl.minimum(phys_block, num_phys_blocks - 1)
-            flat_base = phys_block * block_size
-
-            # Coalesced KV load: [block_size, head_dim] as FP8
-            if PAGED_KV:
-                kv_offsets = (
-                    phys_block * stride_kv_page
+                sc0 = tl.load(
+                    KV_scales_ptr + p0 * scale_page_stride + scale_tok_offset + p_ids
+                )
+                sc1 = tl.load(
+                    KV_scales_ptr + p1 * scale_page_stride + scale_tok_offset + p_ids
+                )
+                kv0 = tl.load(
+                    KV_ptr
+                    + p0 * stride_kv_page
                     + p_ids[:, None] * head_dim
                     + d_ids[None, :]
                 )
-            else:
-                kv_offsets = (flat_base + p_ids[:, None]) * stride_kv_flat + d_ids[
-                    None, :
-                ]
-            kv_u8 = tl.load(KV_data_ptr + kv_offsets)
-
-            # Tensor-core MMA: Q[H, D] @ KV[block_size, D]^T -> [H, block_size]
-            if IS_MXFP4:
-                kv_fp16 = kv_u8.to(tl.float8e4nv, bitcast=True).to(tl.float16)
-                dots = tl.dot(q_f16, tl.trans(kv_fp16))
-            else:
-                kv_fp8 = kv_u8.to(tl.float8e4nv, bitcast=True)
-                dots = tl.dot(q_fp8, tl.trans(kv_fp8))
-
-            # Coalesced scale load: [block_size] float32
-            if PAGED_KV:
-                scale_offsets = (
-                    phys_block * (stride_kv_page // 4)
-                    + block_size * head_dim // 4
-                    + p_ids
+                kv1 = tl.load(
+                    KV_ptr
+                    + p1 * stride_kv_page
+                    + p_ids[:, None] * head_dim
+                    + d_ids[None, :]
                 )
-                scale_tile = tl.load(KV_scales_ptr + scale_offsets)
-            else:
-                scale_tile = tl.load(KV_scales_ptr + flat_base + p_ids)
 
-            # Fused scale, relu, weight, reduce over heads
-            scores = tl.maximum(dots * scale_tile[None, :], 0.0)
-            weighted = scores * w_all[:, None]
-            output_tile = tl.sum(weighted, axis=0)
+                if IS_MXFP4:
+                    dots0 = tl.dot(q_f16, tl.trans(kv0.to(tl.float16)))
+                    dots1 = tl.dot(q_f16, tl.trans(kv1.to(tl.float16)))
+                else:
+                    dots0 = tl.dot(q_fp8, tl.trans(kv0))
+                    dots1 = tl.dot(q_fp8, tl.trans(kv1))
+                if MERGE_NEXT:
+                    dots0_1 = tl.dot(q_fp8_1, tl.trans(kv0))
+                    dots1_1 = tl.dot(q_fp8_1, tl.trans(kv1))
+                pos_ids = lb0 * block_size + p_ids
+                output_tile = (
+                    tl.sum(tl.maximum(dots0, 0.0) * w_all[:, None], axis=0) * sc0
+                )
+                tl.store(out_row_base + pos_ids, output_tile, mask=pos_ids < end_pos)
+                if MERGE_NEXT:
+                    output_tile1 = (
+                        tl.sum(tl.maximum(dots0_1, 0.0) * w_all_1[:, None], axis=0)
+                        * sc0
+                    )
+                    tl.store(
+                        out1_row_base + pos_ids,
+                        output_tile1,
+                        mask=pos_ids < end_pos1,
+                    )
+                output_tile = (
+                    tl.sum(tl.maximum(dots1, 0.0) * w_all[:, None], axis=0) * sc1
+                )
+                pos_ids = (lb0 + 1) * block_size + p_ids
+                tl.store(out_row_base + pos_ids, output_tile, mask=pos_ids < end_pos)
+                if MERGE_NEXT:
+                    output_tile1 = (
+                        tl.sum(tl.maximum(dots1_1, 0.0) * w_all_1[:, None], axis=0)
+                        * sc1
+                    )
+                    tl.store(
+                        out1_row_base + pos_ids,
+                        output_tile1,
+                        mask=pos_ids < end_pos1,
+                    )
+                p0 = np0
+                p1 = np1
 
-            pos_ids = logical_base + p_ids
-            valid_mask = pos_ids < end_pos
-            tl.store(out_row_base + pos_ids, output_tile, mask=valid_mask)
+        pad_start = tl.maximum(kv_start, end_pos)
+        if pad_start < tile_end:
+            for base in range(pad_start, tile_end, TAIL_BLOCK):
+                pos = base + tail_offs
+                tl.store(out_row_base + pos, pad_tail, mask=pos < tile_end)
+        if MERGE_NEXT:
+            pad_start1 = tl.maximum(kv_start, end_pos1)
+            if pad_start1 < tile_end:
+                for base in range(pad_start1, tile_end, TAIL_BLOCK):
+                    pos = base + tail_offs
+                    tl.store(out1_row_base + pos, pad_tail, mask=pos < tile_end)
+
+        tail_start = tl.minimum(num_tiles * BLOCK_KV, max_model_len)
+        tail_len = max_model_len - tail_start
+        if tail_len > 0:
+            seg_len = (tail_len + num_tiles - 1) // num_tiles
+            seg_start = tail_start + kv_block * seg_len
+            seg_end = tl.minimum(seg_start + seg_len, max_model_len)
+            for base in range(seg_start, seg_end, TAIL_BLOCK):
+                pos = base + tail_offs
+                tl.store(out_row_base + pos, pad_tail, mask=pos < seg_end)
+                if MERGE_NEXT:
+                    tl.store(out1_row_base + pos, pad_tail, mask=pos < seg_end)
 
 
 def _preprocess_kv_cache(kv_cache, block_tables, context_lens, total_rows, next_n_val):
@@ -275,18 +358,17 @@ def _preprocess_kv_cache(kv_cache, block_tables, context_lens, total_rows, next_
 def _select_block_kv(max_ctx, block_size):
     """Adaptive BLOCK_KV selection based on context length.
 
-    Uses 4 levels to balance SM utilization across production context-length
-    distribution (1k through 64k).
+    Two tiles per row keep the fixed persistent grid balanced across the
+    context-length distribution (1k through 64k).
     """
-    if max_ctx <= 2048:
-        block_kv = 256
-    elif max_ctx <= 4096:
-        block_kv = 512
-    elif max_ctx <= 8192:
-        block_kv = 1024
-    else:
-        block_kv = 2048
+    block_kv = max(512, min(4096, max_ctx // 2))
+    block_kv = max(block_kv, 2 * block_size)
+    if block_kv % block_size:
+        block_kv += block_size - (block_kv % block_size)
     num_blocks = block_kv // block_size
+    if num_blocks % 2:
+        block_kv += block_size
+        num_blocks += 1
     return block_kv, num_blocks
 
 
@@ -568,9 +650,8 @@ def _dispatch_direct_paged(
     head_dim = kv_cache.shape[3] - 4
     page_size = kv_cache.shape[1]
 
-    logits = torch.full(
+    logits = torch.empty(
         (total_rows, max_model_len),
-        float("-inf") if clean_logits else 0.0,
         device=q_values.device,
         dtype=torch.float32,
     )
@@ -578,23 +659,28 @@ def _dispatch_direct_paged(
         return logits
     capacity = min(max_model_len, block_tables.shape[-1] * page_size)
     if capacity == 0:
-        return logits
+        return torch.full(
+            (total_rows, max_model_len),
+            float("-inf") if clean_logits else 0.0,
+            device=q_values.device,
+            dtype=torch.float32,
+        )
     block_kv, num_blocks = _select_block_kv(capacity, page_size)
 
-    q_u8 = q_values.view(torch.uint8)
+    q_ptr = q_values if q_scale is None else q_values.view(torch.uint8)
+    kv_fp8 = kv_cache.view(torch.float8_e4m3fn)
     # A no-copy bitcast exposes each page's trailing per-token FP32 scales.
     kv_scales = kv_cache.view(torch.float32)
-    grid = (
-        triton.cdiv(capacity, block_kv),
-        min(total_rows, 255),
-        triton.cdiv(total_rows, 255),
-    )
+    num_tiles = triton.cdiv(capacity, block_kv)
+    merge_next = next_n == 2 and block_tables.ndim == 2 and q_scale is None
+    n_units = batch if merge_next else total_rows
+    grid = (min(n_units * num_tiles, 48),)
     # Single-warp programs measure 2.0-3.2x faster than the num_warps=4
     # default on GCU (the H-reduction tree is scalar-chain bound there).
     _mqa_logits_kernel[grid](
-        q_u8,
-        q_scale if q_scale is not None else q_u8,
-        kv_cache,
+        q_ptr,
+        q_scale if q_scale is not None else q_ptr,
+        kv_fp8,
         kv_scales,
         weights,
         block_tables,
@@ -610,7 +696,9 @@ def _dispatch_direct_paged(
         num_phys_blocks=kv_cache.shape[0],
         stride_q_row=heads * q_dim,
         stride_qs_row=heads,
-        stride_kv_flat=head_dim,
+        stride_kv_page=kv_cache.stride(0),
+        scale_page_stride=kv_cache.stride(0) // 4,
+        scale_tok_offset=page_size * head_dim // 4,
         stride_bt_row=block_tables.stride(0),
         stride_out_row=max_model_len,
         stride_w_row=weights.stride(0),
@@ -618,9 +706,9 @@ def _dispatch_direct_paged(
         BLOCK_D=128,
         NUM_BLOCKS=num_blocks,
         IS_MXFP4=q_scale is not None,
-        PAGED_KV=True,
+        MERGE_NEXT=merge_next,
+        CLEAN_LOGITS=bool(clean_logits),
         NEXT_N=next_n,
-        stride_kv_page=kv_cache.stride(0),
         stride_ctx_batch=context_lens.stride(0),
         stride_ctx_next=context_lens.stride(1) if context_lens.ndim == 2 else 0,
         stride_bt_next=block_tables.stride(1) if block_tables.ndim == 3 else 0,
@@ -738,11 +826,8 @@ def fp8_fp4_paged_mqa_logits(
     num_phys_blocks = kv_cache.shape[0]
     max_blocks_per_seq = block_tables_expanded.shape[1]
 
-    grid = (
-        triton.cdiv(max_ctx, BLOCK_KV),
-        min(total_rows, 255),
-        triton.cdiv(total_rows, 255),
-    )
+    num_tiles = triton.cdiv(max_ctx, BLOCK_KV)
+    grid = (min(total_rows * num_tiles, 48),)
     use_tle = _can_use_tle(max_ctx, block_size, head_dim)
     if use_tle:
         _launch_tle_kernel(
@@ -765,10 +850,12 @@ def fp8_fp4_paged_mqa_logits(
             NUM_BLOCKS,
         )
     else:
+        q_main = q_flat.view(torch.uint8) if is_fp4 else q_flat
+        kv_data_fp8 = kv_data.view(torch.float8_e4m3fn)
         _mqa_logits_kernel[grid](
-            q_u8,
+            q_main,
             q_scale_flat,
-            kv_data,
+            kv_data_fp8,
             kv_scales,
             weights,
             block_tables_expanded,
@@ -784,7 +871,9 @@ def fp8_fp4_paged_mqa_logits(
             num_phys_blocks=num_phys_blocks,
             stride_q_row=stride_q_row,
             stride_qs_row=H,
-            stride_kv_flat=head_dim,
+            stride_kv_page=block_size * head_dim,
+            scale_page_stride=block_size,
+            scale_tok_offset=0,
             stride_bt_row=max_blocks_per_seq,
             stride_out_row=max_model_len,
             stride_w_row=H,
@@ -792,6 +881,7 @@ def fp8_fp4_paged_mqa_logits(
             BLOCK_D=BLOCK_D,
             NUM_BLOCKS=NUM_BLOCKS,
             IS_MXFP4=is_fp4,
+            CLEAN_LOGITS=bool(clean_logits),
         )
 
     return logits

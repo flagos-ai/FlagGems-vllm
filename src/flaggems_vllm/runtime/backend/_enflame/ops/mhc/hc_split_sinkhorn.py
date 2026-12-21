@@ -458,131 +458,100 @@ def hc_split_sinkhorn(
     assert hc_scale.shape == (3,)
     assert hc_base.shape == (mix_hc,)
 
-    if mixes.device.type in ("cuda", "gcu") and eps == 1e-6 and hc_mult >= 1:
-        outer_shape = mixes.shape[:-1]
-        mixes_flat = mixes.reshape(-1, mix_hc).contiguous()
-        num_tokens = mixes_flat.shape[0]
-
-        pre = torch.empty(num_tokens, hc_mult, dtype=torch.float32, device=mixes.device)
-        post = torch.empty(
-            num_tokens, hc_mult, dtype=torch.float32, device=mixes.device
-        )
-        comb = torch.empty(
-            num_tokens, hc_mult * hc_mult, dtype=torch.float32, device=mixes.device
-        )
-
-        if hc_mult == 4:
-            if num_tokens <= 8192:
-                block_n = 128
-                num_warps = 1
-            else:
-                block_n = 256
-                num_warps = 2
-            grid = (num_tokens + block_n - 1) // block_n
-            mhc_split_sinkhorn_kernel_hcmult_4[(grid,)](
-                mixes_flat,
-                hc_scale,
-                hc_base,
-                pre,
-                post,
-                comb,
-                num_tokens,
-                BLOCK_N=block_n,
-                SINKHORN_ITERS=sinkhorn_iters,
-                num_warps=num_warps,
-                num_stages=1,
+    if mixes.device.type not in ("cuda", "gcu"):
+        raise NotImplementedError(
+            "hc_split_sinkhorn requires accelerator tensors, got device {}".format(
+                mixes.device
             )
-        elif hc_mult == 2:
-            if num_tokens <= 4096:
-                block_n = 128
-                num_warps = 1
-            elif num_tokens <= 16384:
-                block_n = 512
-                num_warps = 4
-            else:
-                block_n = 1024
-                num_warps = 4
-            grid = (num_tokens + block_n - 1) // block_n
-            mhc_split_sinkhorn_kernel_hcmult_2[(grid,)](
-                mixes_flat,
-                hc_scale,
-                hc_base,
-                pre,
-                post,
-                comb,
-                num_tokens,
-                BLOCK_N=block_n,
-                SINKHORN_ITERS=sinkhorn_iters,
-                num_warps=num_warps,
-                num_stages=1,
-            )
+        )
+    if eps != 1e-6 or hc_mult < 1:
+        raise NotImplementedError(
+            "hc_split_sinkhorn requires eps == 1e-6 and hc_mult >= 1, "
+            "got eps={}, hc_mult={}".format(eps, hc_mult)
+        )
+
+    outer_shape = mixes.shape[:-1]
+    mixes_flat = mixes.reshape(-1, mix_hc).contiguous()
+    num_tokens = mixes_flat.shape[0]
+
+    pre = torch.empty(num_tokens, hc_mult, dtype=torch.float32, device=mixes.device)
+    post = torch.empty(num_tokens, hc_mult, dtype=torch.float32, device=mixes.device)
+    comb = torch.empty(
+        num_tokens, hc_mult * hc_mult, dtype=torch.float32, device=mixes.device
+    )
+
+    if hc_mult == 4:
+        if num_tokens <= 8192:
+            block_n = 128
+            num_warps = 1
         else:
-            if hc_mult <= 4:
-                num_warps = 1
-            elif hc_mult <= 8:
-                num_warps = 2
-            else:
-                num_warps = 4
-
-            mhc_split_sinkhorn_kernel_generic[(num_tokens,)](
-                mixes_flat,
-                hc_scale,
-                hc_base,
-                pre,
-                post,
-                comb,
-                num_tokens,
-                SINKHORN_ITERS=sinkhorn_iters,
-                HC_MULT=hc_mult,
-                MIX_HC=mix_hc,
-                num_warps=num_warps,
-                num_stages=1,
-            )
-    else:
-        return mhc_split_sinkhorn_torch_ref(
-            mixes,
+            block_n = 256
+            num_warps = 2
+        grid = (num_tokens + block_n - 1) // block_n
+        mhc_split_sinkhorn_kernel_hcmult_4[(grid,)](
+            mixes_flat,
             hc_scale,
             hc_base,
-            hc_mult=hc_mult,
-            sinkhorn_iters=sinkhorn_iters,
-            eps=eps,
+            pre,
+            post,
+            comb,
+            num_tokens,
+            BLOCK_N=block_n,
+            SINKHORN_ITERS=sinkhorn_iters,
+            num_warps=num_warps,
+            num_stages=1,
         )
+    elif hc_mult == 2:
+        if num_tokens <= 4096:
+            block_n = 128
+            num_warps = 1
+        elif num_tokens <= 16384:
+            block_n = 512
+            num_warps = 4
+        else:
+            block_n = 1024
+            num_warps = 4
+        grid = (num_tokens + block_n - 1) // block_n
+        mhc_split_sinkhorn_kernel_hcmult_2[(grid,)](
+            mixes_flat,
+            hc_scale,
+            hc_base,
+            pre,
+            post,
+            comb,
+            num_tokens,
+            BLOCK_N=block_n,
+            SINKHORN_ITERS=sinkhorn_iters,
+            num_warps=num_warps,
+            num_stages=1,
+        )
+    else:
+        if hc_mult <= 4:
+            num_warps = 1
+        elif hc_mult <= 8:
+            num_warps = 2
+        else:
+            num_warps = 4
 
+        mhc_split_sinkhorn_kernel_generic[(num_tokens,)](
+            mixes_flat,
+            hc_scale,
+            hc_base,
+            pre,
+            post,
+            comb,
+            num_tokens,
+            SINKHORN_ITERS=sinkhorn_iters,
+            HC_MULT=hc_mult,
+            MIX_HC=mix_hc,
+            num_warps=num_warps,
+            num_stages=1,
+        )
     return (
         pre.view(*outer_shape, hc_mult),
         post.view(*outer_shape, hc_mult),
         comb.view(*outer_shape, hc_mult, hc_mult),
     )
-
-
-def mhc_split_sinkhorn_torch_ref(
-    mixes: torch.Tensor,
-    hc_scale: torch.Tensor,
-    hc_base: torch.Tensor,
-    hc_mult: int = 4,
-    sinkhorn_iters: int = 20,
-    eps: float = 1e-6,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    outer_shape = mixes.shape[:-1]
-    mix_hc = (2 + hc_mult) * hc_mult
-    assert mixes.shape[-1] == mix_hc
-
-    pre = torch.sigmoid(mixes[..., :hc_mult] * hc_scale[0] + hc_base[:hc_mult]) + eps
-    post = 2 * torch.sigmoid(
-        mixes[..., hc_mult : 2 * hc_mult] * hc_scale[1] + hc_base[hc_mult : 2 * hc_mult]
-    )
-    comb = mixes[..., 2 * hc_mult :].view(*outer_shape, hc_mult, hc_mult) * hc_scale[
-        2
-    ] + hc_base[2 * hc_mult :].view(hc_mult, hc_mult)
-
-    row_max = torch.amax(comb, dim=-1, keepdim=True)
-    comb = (comb - row_max).exp()
-    comb = comb / comb.sum(dim=-1, keepdim=True) + eps
-    comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
-    for _ in range(sinkhorn_iters - 1):
-        comb = comb / (comb.sum(dim=-1, keepdim=True) + eps)
-        comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
-    return pre, post, comb
 
 
 def _use_general_for_ab():
@@ -601,9 +570,6 @@ def _install():
     the already-imported generic module (loaded during ``import
     flaggems_vllm``), following the mhc_post/mhc_pre precedent.
 
-    The torch reference is kept in ``tests/test_mhc_ops.py`` and uses
-    ``torch.amax`` for the row max; ``Tensor.max(dim=-1)`` emits an int64 index
-    output that topsatenMax rejects on GCU. No test-only ref is swapped here.
     """
     if _use_general_for_ab():
         return

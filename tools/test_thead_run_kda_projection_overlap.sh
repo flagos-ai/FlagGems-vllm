@@ -69,7 +69,7 @@ run_all() {
     local result
     printf 'Repository: %s\nResults: %s\n' "$repo_dir" "$run_dir"
     printf 'Suite: full correctness; %s equivalent performance.\n' "$level"
-    printf 'Timing: no Graph, 10 warmups, mean of 50 device Event samples. Cases below 0.95 are listed.\n'
+    printf 'Timing: no Graph, 10 warmups, median of 50 PPU Event samples, NVIDIA baseline mean. Cases below 0.95 are listed.\n'
 
     if ! run_step environment "$python_bin" - <<'PY'
 import importlib.metadata as metadata
