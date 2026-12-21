@@ -11,16 +11,6 @@ from flaggems_vllm import runtime
 logger = logging.getLogger(__name__)
 
 
-def _torch_dsv4_topk(logits, bias, scale):
-    raw = torch.nn.functional.softplus(logits.float()).sqrt()
-    scores = raw + bias.float()
-    ids = scores.argsort(dim=-1, descending=True, stable=True)[..., :6]
-    weights = raw.gather(-1, ids)
-    total = weights.sum(dim=-1, keepdim=True)
-    weights = weights * (scale / torch.where(total > 0, total, 1.0))
-    return weights, ids.to(torch.int32)
-
-
 def dsv4_topk(logits, bias, scale=1.0):
     """Return FP32 weights and int32 IDs for dynamic DeepSeek-V4 Top-6 routing."""
     logger.debug("GEMS DSV4_TOPK")
@@ -65,8 +55,11 @@ def dsv4_topk(logits, bias, scale=1.0):
         except ImportError:
             logger.debug("Optional dsv4_topk backend unavailable", exc_info=True)
     if launch is None:
-        return _torch_dsv4_topk(logits, bias, scale)
-    weights = logits.new_empty((rows, 6))
+        from flaggems_vllm.ops._dsv4_topk_triton import launch_generic
+
+        launch = launch_generic
+    weights = logits.new_empty((rows, 6), dtype=torch.float32)
     ids = torch.empty((rows, 6), device=logits.device, dtype=torch.int32)
-    launch(logits, bias, weights, ids, scale)
+    if rows:
+        launch(logits, bias, weights, ids, scale)
     return weights, ids

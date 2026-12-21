@@ -6,7 +6,7 @@ sqrt-softplus weights. The standalone API covers dynamic routing with bias,
 while existing hashed and grouped routing entry points keep their own APIs.
 
 FP32 contiguous inputs with 256 or 384 experts can use the MetaX and T-Head
-specializations. Other inputs and platforms use the Torch implementation.
+specializations. Other inputs and platforms use the generic Triton implementation.
 Correctness uses a Torch reference on every backend. The benchmark uses the
 native vLLM operator when available, including the ROCm build on Hygon.
 Without native vLLM, it reports operator latency without a vendor speedup.
@@ -31,7 +31,7 @@ export FLAGGEMS_DSV4_TOPK_ASCEND_BITCODE="$PWD/dsv4_topk_linked.bc"
 `TEMPLATE_INCLUDE` is the BiShengIR Template/include directory, and
 `ASCEND_CUSTOM_OPS` is the FlagTree wheel's Ascend custom_ops directory.
 Set the bitcode path before starting the Python process. The public entry
-uses the Torch path when the bitcode is absent. The CANN 9.0 setup used in the
+uses the generic Triton path when the bitcode is absent. The CANN 9.0 setup used in the
 operator experiments failed the custom-op IR validation.
 
 ## Validation
