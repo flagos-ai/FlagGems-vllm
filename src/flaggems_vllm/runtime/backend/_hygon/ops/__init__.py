@@ -64,6 +64,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.fused_indexer_weight_scale import 
 from flaggems_vllm.runtime.backend._hygon.ops.fused_kda_gate_chunk_cumsum import (
     fused_kda_gate_chunk_cumsum,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.fused_kimi_k3_mla_decode_q_concat_ds_mla_insert import (
+    fused_kimi_k3_mla_decode_q_concat_ds_mla_insert,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.fused_kimi_k3_mla_decode_q_concat_kv_cache_insert import (
     fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
 )
@@ -136,6 +139,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.megamoe import (
 from flaggems_vllm.runtime.backend._hygon.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._hygon.ops.moe_permute import moe_permute
 from flaggems_vllm.runtime.backend._hygon.ops.moe_unpermute import moe_unpermute
+from flaggems_vllm.runtime.backend._hygon.ops.pad_indexer_heads import pad_indexer_heads
 from flaggems_vllm.runtime.backend._hygon.ops.per_token_group_quant_fp8 import (
     SUPPORTED_FP8_DTYPE,
     per_token_group_quant_fp8,
@@ -207,6 +211,7 @@ __all__ = [
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_kda_gate_chunk_cumsum",
+    "fused_kimi_k3_mla_decode_q_concat_ds_mla_insert",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
     "fused_kimi_k3_mla_key_concat_kv_cache_insert",
@@ -243,6 +248,7 @@ __all__ = [
     "mhc_pre_broadcast",
     "moe_permute",
     "moe_unpermute",
+    "pad_indexer_heads",
     "per_token_group_quant_fp8",
     "persistent_topk",
     "ple_conv",

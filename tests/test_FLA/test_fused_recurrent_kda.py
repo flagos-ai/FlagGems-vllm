@@ -48,7 +48,7 @@ CASES = PERF_CASES + [
 
 @pytest.fixture(scope="module", autouse=True)
 def _limit_accuracy_cpu_threads():
-    if gems.vendor_name not in ("thead", "metax"):
+    if gems.vendor_name not in ("thead", "metax", "nvidia"):
         yield
         return
 
