@@ -5,6 +5,7 @@
 import importlib.util
 import inspect
 import json
+import math
 import os
 import statistics
 from pathlib import Path
@@ -62,20 +63,68 @@ class RecurrentGDNBenchmark(base.Benchmark):
         super().init_user_config()
 
     def _native_op(self, **data):
-        # get_latency resolves and validates the actual native per input. Missing
+        # _measure_pair resolves and validates the actual native per input. Missing
         # native remains N/A without making the optional --base-data match fatal.
         if self._native_fn is None:
             raise RuntimeError(self._native_result["reason"])
         return self._native_fn(**data)
 
+    def run(self):
+        # A failure can leave the input generator suspended at yield.
+        self._base_data = Config.base_data
+        try:
+            super().run()
+        finally:
+            Config.base_data = self._base_data
+
+    def _select_baseline(self):
+        # The explicit-key lookup can return (unsupported_record, None).
+        # Benchmark.run expects a string miss reason if latency_ms is absent.
+        # Keep the exact key: strided and decode16 have identical tensor shapes.
+        if self._base_data is None or self.to_bench_metrics == ["latency"]:
+            return None
+        key = workload.key_shape({"case": self._case})
+        record, _ = consts.lookup_base_record_ex(
+            self._base_data,
+            self.op_name,
+            self._dtype,
+            {"baseline_key": key},
+            self.base_variant,
+        )
+        if record is None:
+            return self._base_data
+        reason = consts._unsupported_baseline_reason(record)
+        ms = record.get("latency_ms")
+        if reason:
+            self._nv_misses[key] = f"{base._UNSUPPORTED_ROW_PREFIX} {reason}"
+        elif not isinstance(ms, (int, float)) or not math.isfinite(ms) or ms <= 0:
+            self._nv_misses[key] = "NVIDIA baseline has no valid latency_ms"
+        elif record.get("config") != workload.config({"case": self._case}, self._dtype):
+            self._nv_misses[key] = "NVIDIA baseline config differs from this workload"
+        else:
+            factor = self.get_baseline_scaling_factor(record, self._dtype)
+            if factor and math.isfinite(factor) and factor > 0:
+                return self._base_data
+            self._nv_misses[key] = "No valid NVIDIA scaling factor for this device"
+        return None
+
+    def record_result(self, data):
+        for row in data["result"]:
+            reason = self._nv_misses.get(row["shape_detail"]["baseline_key"])
+            if reason and row["latency_base"] is None:
+                row["base_miss_reason"] = reason
+                if reason.startswith(base._UNSUPPORTED_ROW_PREFIX):
+                    row["unsupported_reason"] = reason
+        super().record_result(data)
+
     def get_input_iter(self, dtype):
-        reasons = []
+        self._nv_misses = {}
+        misses = []
         cases = {case[0]: case for case in workload.PERF_CASES}
         for entry in ("generic", "top"):
             for (name,) in self.shapes:
                 case = cases[name]
                 self._case, self._dtype, self._entry = case, dtype, entry
-                self._latencies = None
                 self._native_fn = None
                 self._native_result = dict(
                     accuracy="NOT_RUN", performance="N/A", reason=None
@@ -86,16 +135,28 @@ class RecurrentGDNBenchmark(base.Benchmark):
                         "fused_recurrent_gated_delta_rule_fwd",
                     )
                 )
-                yield (workload.build(case, dtype, self.device),)
+                data = workload.build(case, dtype, self.device)
+                # Keep candidate failures outside the base class's vendor-only
+                # exception handler. Both latencies come from this single pair.
+                self._latencies = self._measure_pair(data)
+                Config.base_data = self._select_baseline()
+                yield (data,)
+                Config.base_data = self._base_data
                 reason = self._native_result["reason"]
                 if reason:
-                    reasons.append(f"{entry}/{case[0]}: {reason}")
-        if reasons:
+                    misses.append(dict(shape=f"{entry}/{name}", reason=reason))
+        if misses:
             # Benchmark.run owns all metrics and dtype aggregation. This extra
             # metadata lets the weekly parser retain null native speedups.
             update_result(
                 self.op_name,
-                dict(dtype=str(dtype), native_baseline_skip_reason="; ".join(reasons)),
+                dict(
+                    dtype=str(dtype),
+                    native_baseline_skip_reason="; ".join(
+                        f"{m['shape']}: {m['reason']}" for m in misses
+                    ),
+                    native_baseline_misses=misses,
+                ),
             )
 
     def record_shapes(self, *args, **kwargs):
@@ -111,8 +172,6 @@ class RecurrentGDNBenchmark(base.Benchmark):
         # Keep the established 5 warmups / 25 samples and alternating case order.
         # Base.run requests native and Gems separately; measure the pair once so
         # state restores remain outside each event, unlike the generic timer.
-        if self._latencies is None:
-            self._latencies = self._measure_pair(kwargs)
         return self._latencies.get("native" if op == self.torch_op else "gems")
 
     def _measure_pair(self, data):
@@ -176,11 +235,15 @@ class RecurrentGDNBenchmark(base.Benchmark):
             before_accuracy="NOT_RUN",
         )
         functions = {"gems": candidate}
-        try:
-            native = workload.native()
-            if native is None:
-                raise RuntimeError(workload.NATIVE_UNAVAILABLE_REASON)
-            assert native is not candidate
+        compare = "latency_base" in self.to_bench_metrics
+        native = workload.native() if compare else None
+        if not compare:
+            row["native_error"] = "native timing disabled by --metrics"
+        elif native is None:
+            row["native_error"] = workload.NATIVE_UNAVAILABLE_REASON
+        elif native is candidate:
+            row["native_error"] = "native resolves to the Gems candidate"
+        else:
             self._native_fn = native
             row["native_file"] = inspect.getfile(native)
             row["native_module"] = native.__module__
@@ -195,8 +258,6 @@ class RecurrentGDNBenchmark(base.Benchmark):
                 )
             else:
                 functions["native"] = native
-        except Exception as exc:
-            row["native_error"] = repr(exc)
         before = os.environ.get("GDN_BEFORE")
         if (
             before
@@ -218,7 +279,7 @@ class RecurrentGDNBenchmark(base.Benchmark):
             try:
                 validate(fn)
                 row[key] = "PASS"
-            except Exception as exc:
+            except (AssertionError, NotImplementedError, TypeError) as exc:
                 row[key] = "FAIL"
                 row[name + "_error"] = repr(exc)
                 if name == "gems":
@@ -229,11 +290,19 @@ class RecurrentGDNBenchmark(base.Benchmark):
                 # Only implementations passing the oracle are eligible for timing.
                 values = _measure(fn, data, state0)
                 validate(fn)
+                latency = statistics.median(values)
+                if not math.isfinite(latency) or latency <= 0:
+                    if name == "native":
+                        row["native_timing_error"] = (
+                            f"Invalid native latency: {latency}"
+                        )
+                        continue
+                    raise ValueError(f"Invalid {name} event latency: {latency}")
                 row[name + "_samples_ms"] = values
-                row[name + "_ms"] = statistics.median(values)
+                row[name + "_ms"] = latency
                 if name == "native":
                     row["native_performance"] = "PASS"
-            except Exception as exc:
+            except (AssertionError, NotImplementedError, TypeError) as exc:
                 row[name + "_timing_error"] = repr(exc)
                 if isinstance(exc, AssertionError):
                     row[key] = "FAIL"
