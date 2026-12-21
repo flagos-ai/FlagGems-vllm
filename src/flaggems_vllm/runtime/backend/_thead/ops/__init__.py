@@ -92,6 +92,9 @@ from flaggems_vllm.runtime.backend._thead.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._thead.ops.matmul_persistent import matmul_persistent
 from flaggems_vllm.runtime.backend._thead.ops.megapreattention import megapreattention
 from flaggems_vllm.runtime.backend._thead.ops.mhc_pre_broadcast import mhc_pre_broadcast
+from flaggems_vllm.runtime.backend._thead.ops.mhc_shifted_post_pre import (
+    mhc_shifted_post_pre,
+)
 from flaggems_vllm.runtime.backend._thead.ops.moe_permute import moe_permute
 from flaggems_vllm.runtime.backend._thead.ops.moe_unpermute import moe_unpermute
 from flaggems_vllm.runtime.backend._thead.ops.per_token_group_quant_fp8 import (
@@ -106,6 +109,9 @@ from flaggems_vllm.runtime.backend._thead.ops.quantize_and_insert_k_cache import
 )
 from flaggems_vllm.runtime.backend._thead.ops.run_kda_projection_overlap import (
     run_kda_projection_overlap,
+)
+from flaggems_vllm.runtime.backend._thead.ops.select_candidate_blocks_cooperative import (
+    select_candidate_blocks_cooperative,
 )
 from flaggems_vllm.runtime.backend._thead.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
     split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
@@ -162,6 +168,7 @@ __all__ = [
     "matmul_persistent",
     "megapreattention",
     "mhc_pre_broadcast",
+    "mhc_shifted_post_pre",
     "moe_permute",
     "moe_unpermute",
     "per_token_group_quant_fp8",
@@ -172,6 +179,7 @@ __all__ = [
     "quantize_gdn_state_int8",
     "qwen4_hc_inject_combine",
     "run_kda_projection_overlap",
+    "select_candidate_blocks_cooperative",
     "silu_and_mul_quant",
     "silu_and_mul_quant_out",
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",

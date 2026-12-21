@@ -1328,9 +1328,14 @@ def launch_attention(params, *, num_splits=0):
                 residual_merge=None if split_q1_4k else q1_partials,
                 workspace=workspace,
                 shared_body_scratch=shared_body_scratch,
+                # The wide task queue and the residual reduction exceed UB
+                # together. Stream the body tiles when merging a residual wave.
                 body_task_pipeline=(
-                    (params.h // params.hk == 8 and params.seqlen_k <= 2304)
-                    or (params.h // params.hk == 4 and params.seqlen_k <= 1536)
+                    q1_partials is None
+                    and (
+                        (params.h // params.hk == 8 and params.seqlen_k <= 2304)
+                        or (params.h // params.hk == 4 and params.seqlen_k <= 1536)
+                    )
                 ),
             )
             if split_q1_4k:

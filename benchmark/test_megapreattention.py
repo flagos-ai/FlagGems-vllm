@@ -26,6 +26,7 @@ import os
 import statistics
 import sys
 import time
+from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -37,10 +38,15 @@ import triton
 import triton.language as tl
 
 import flaggems_vllm
-from tests.test_megapreattention import Output, run_distributed
+from tests.test_megapreattention import (
+    Output,
+    logical_ascend_cache,
+    make_ascend_cache,
+    run_distributed,
+)
 
 from . import base
-from .conftest import Config
+from .conftest import Config, vendor_name
 
 
 class NativeWindow:
@@ -220,6 +226,194 @@ class SplitWindow:
         return Output(query, key, value, gate, (qkv,))
 
 
+class AscendNativeWindow:
+    def __init__(self, inputs):
+        import torch_npu
+
+        # Initialize the upstream registry before importing its device adaptor.
+        from vllm_ascend import ops  # noqa: F401
+        from vllm_ascend.device.device_op import BaseDeviceAdaptor
+        from vllm_ascend.ops import register_custom_ops  # noqa: F401
+        from vllm_ascend.ops.linear import AscendQKVParallelLinear
+        from vllm_ascend.ops.linear_op import SequenceColumnParallelOp
+        from vllm_ascend.ops.triton.linearnorm.split_qkv_rmsnorm_mrope import (
+            triton_split_qkv_rmsnorm_mrope,
+        )
+
+        c = self.config = inputs.config
+        with torch.device(inputs.hidden.device):
+            self.layer = AscendQKVParallelLinear(
+                hidden_size=inputs.hidden.shape[1],
+                head_size=c.head_dim,
+                total_num_heads=2 * c.num_q_heads * inputs.group.size(),
+                total_num_kv_heads=c.global_kv_heads,
+                bias=False,
+                params_dtype=inputs.hidden.dtype,
+                prefix="model.layers.3.self_attn.qkv_proj",
+            )
+        assert isinstance(self.layer.custom_op, SequenceColumnParallelOp)
+        assert self.layer.weight.shape == inputs.weight.shape
+        with torch.no_grad():
+            self.layer.weight.copy_(inputs.weight)
+        self.layer.quant_method.process_weights_after_loading(self.layer)
+        self.post = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope
+        self.cache_op = BaseDeviceAdaptor.reshape_and_cache
+        self.cache = make_ascend_cache(inputs.cache)
+        self.source_evidence = {
+            "baseline_kind": "vllm_ascend_a2_flashcomm1",
+            "padding": 0,
+            "post_entry": "torch.ops.vllm.triton_split_qkv_rmsnorm_mrope",
+            "weight_format": torch_npu.get_npu_format(self.layer.weight),
+            "functions": {
+                name: {
+                    "file": inspect.getfile(fn),
+                    "sha256": hashlib.sha256(
+                        inspect.getsource(fn).encode()
+                    ).hexdigest(),
+                }
+                for name, fn in {
+                    "projection": self.layer.forward,
+                    "dispatch": self.layer.custom_op.apply_impl,
+                    "weight_loading": self.layer.quant_method.process_weights_after_loading,
+                    "linear": self.layer.quant_method.apply,
+                    "norm_rope": triton_split_qkv_rmsnorm_mrope,
+                    "cache": self.cache_op,
+                }.items()
+            },
+        }
+        from vllm.config import get_current_vllm_config
+        from vllm_ascend.ascend_config import get_ascend_config
+        from vllm_ascend.compilation.compiler_interface import npugraph_ex_compile
+
+        config = get_current_vllm_config()
+        compilation = get_ascend_config().ascend_compilation_config
+        self.source_evidence["enable_npugraph_ex"] = compilation.enable_npugraph_ex
+        self.forward = self._forward
+        if compilation.enable_npugraph_ex:
+
+            def backend(graph, example_inputs):
+                self.source_evidence["fx_graph"] = str(graph.graph)
+                compiled, _ = npugraph_ex_compile(
+                    graph, example_inputs, {}, config, compilation, None
+                )
+                return compiled
+
+            self.forward = torch.compile(
+                self._forward, backend=backend, fullgraph=True, dynamic=False
+            )
+
+    def __call__(self, inputs):
+        return Output(
+            *self.forward(
+                inputs.hidden,
+                inputs.positions,
+                inputs.q_norm,
+                inputs.k_norm,
+                inputs.rope,
+                inputs.slots,
+            )
+        )
+
+    def _forward(self, hidden, positions, q_norm, k_norm, rope, slots):
+        c = self.config
+        qkv, _ = self.layer(hidden)
+        # Match AscendQwen3NextAttention.forward, including these per-call ops.
+        cos_sin = rope[positions]
+        q, k, v, gate = self.post(
+            qkv=qkv,
+            q_weight=1.0 + q_norm,
+            k_weight=1.0 + k_norm,
+            cos_sin=cos_sin,
+            num_q_heads=c.num_q_heads,
+            num_kv_heads=c.num_kv_heads,
+            head_size=c.head_dim,
+            eps=c.eps,
+            mrope_section=list(c.mrope_section),
+            is_interleaved=True,
+            rope_dim=c.rotary_dim,
+            has_gate=True,
+        )
+        self.cache_op(
+            k.view(-1, c.num_kv_heads, c.head_dim),
+            v.view(-1, c.num_kv_heads, c.head_dim),
+            self.cache[0],
+            self.cache[1],
+            slots,
+        )
+        return q, k, v, gate.view(-1, c.num_q_heads, c.head_dim)
+
+    def logical_cache(self):
+        """Convert only for validation; never include in native latency."""
+        return logical_ascend_cache(self.cache)
+
+
+class MetaXNativeWindow:
+    """MCCL and the pinned vLLM-MetaX Qwen/FlashAttention operator window."""
+
+    def __init__(self, inputs, rope):
+        from vllm.model_executor.layers.layernorm import GemmaRMSNorm
+        from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+        from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
+        from vllm_metax.v1.attention.backends.fa_utils import reshape_and_cache_flash
+
+        c = inputs.config
+        with torch.device(inputs.hidden.device):
+            q_norm = GemmaRMSNorm(c.head_dim, eps=c.eps)
+            k_norm = GemmaRMSNorm(c.head_dim, eps=c.eps)
+        q_norm.weight = torch.nn.Parameter(inputs.q_norm, requires_grad=False)
+        k_norm.weight = torch.nn.Parameter(inputs.k_norm, requires_grad=False)
+        self.context = SimpleNamespace(
+            attn_output_gate=True,
+            # The pinned Qwen selector requires current_platform.is_cuda().
+            use_fused_qk_norm_rope_gate=False,
+            q_size=c.q_size,
+            kv_size=c.kv_size,
+            num_heads=c.num_q_heads,
+            num_kv_heads=c.num_kv_heads,
+            head_dim=c.head_dim,
+            q_norm=q_norm,
+            k_norm=k_norm,
+            rotary_emb=rope,
+        )
+        self.linear = UnquantizedLinearMethod()
+        self.layer = SimpleNamespace(weight=inputs.weight)
+        self.project_qkv_gate = Qwen3NextAttention._project_qkv_gate
+        self.cache_op = reshape_and_cache_flash
+        self.source_evidence = {
+            "vllm_metax": version("vllm-metax"),
+            "projection_method_sha256": hashlib.sha256(
+                inspect.getsource(self.project_qkv_gate).encode()
+            ).hexdigest(),
+            "projection_file": inspect.getfile(self.project_qkv_gate),
+            "all_gather": "torch.distributed.all_gather_into_tensor (MCCL)",
+            "linear": "vllm UnquantizedLinearMethod.apply",
+            "cache_op": "vllm_metax FlashAttention reshape_and_cache_flash",
+            "fused_qk_norm_rope_gate": False,
+        }
+
+    def __call__(self, inputs):
+        c = inputs.config
+        tokens = inputs.hidden.shape[0] * inputs.group.size()
+        hidden = inputs.hidden.new_empty((tokens, inputs.hidden.shape[1]))
+        dist.all_gather_into_tensor(hidden, inputs.hidden, group=inputs.group)
+        packed = self.linear.apply(self.layer, hidden)
+        query, key, value, gate = self.project_qkv_gate(
+            self.context, packed, inputs.positions
+        )
+        key_cache, value_cache = inputs.cache.transpose(1, 2).split(c.head_dim, dim=-1)
+        self.cache_op(
+            key.view(tokens, c.num_kv_heads, c.head_dim),
+            value.view(tokens, c.num_kv_heads, c.head_dim),
+            key_cache,
+            value_cache,
+            inputs.slots.contiguous(),
+            "auto",
+            inputs.scale,
+            inputs.scale,
+        )
+        return Output(query, key, value, gate.view(tokens, c.num_q_heads, c.head_dim))
+
+
 def distribution(samples):
     ordered = sorted(samples)
 
@@ -240,7 +434,7 @@ def distribution(samples):
     }
 
 
-def measure_window(calls, names, iterations):
+def measure_window(calls, names, iterations, *, device_api=torch.cuda):
     from torch._dynamo.utils import counters as dynamo_counters
     from triton.runtime.jit import JITFunction
 
@@ -258,16 +452,16 @@ def measure_window(calls, names, iterations):
         for repeat in range(iterations):
             shift = repeat % len(names)
             for name in names[shift:] + names[:shift]:
-                start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(
+                start, end = device_api.Event(enable_timing=True), device_api.Event(
                     enable_timing=True
                 )
                 dist.barrier()
-                torch.cuda.synchronize()
+                device_api.synchronize()
                 begin = time.perf_counter_ns()
                 start.record()
                 calls[name]()
                 end.record()
-                torch.cuda.synchronize()
+                device_api.synchronize()
                 samples[name]["wall"].append((time.perf_counter_ns() - begin) / 1.0e6)
                 samples[name]["device"].append(start.elapsed_time(end))
     finally:
@@ -300,7 +494,7 @@ def summarize_samples(ranks, names, iterations):
 def summarize_rounds(reports, mode):
     summary = {}
     kind = "wall" if mode == "operator" else "device"
-    for name in ("native", "megapreattention"):
+    for name in reports[0]["metrics"]:
         rank_max = [r["metrics"][name][kind]["rank_max_distribution"] for r in reports]
         times = [samples["mean_ms"] for samples in rank_max]
         summary[name] = {
@@ -308,22 +502,37 @@ def summarize_rounds(reports, mode):
             "round_latency_ms": times,
             "stable_all": all(samples["stable"] for samples in rank_max),
         }
-    candidate = summary["megapreattention"]
-    candidate["speedup"] = summary["native"]["latency_ms"] / candidate["latency_ms"]
-    candidate["performance_threshold_passed"] = candidate["speedup"] >= 0.95
-    candidate["validated_stable_ratio"] = (
-        summary["native"]["stable_all"] and candidate["stable_all"]
-    )
+    if "megapreattention" in summary:
+        candidate = summary["megapreattention"]
+        candidate["speedup"] = summary["native"]["latency_ms"] / candidate["latency_ms"]
+        candidate["performance_threshold_passed"] = candidate["speedup"] >= 0.95
+        candidate["validated_stable_ratio"] = (
+            summary["native"]["stable_all"] and candidate["stable_all"]
+        )
     return summary
 
 
 class MegaPreAttentionBenchmark(base.Benchmark):
     DEFAULT_METRICS = ["latency_base", "latency", "speedup"]
-    DEFAULT_DTYPES = [torch.bfloat16]
+    DEFAULT_DTYPES = (
+        [torch.bfloat16, torch.float16, torch.float32]
+        if vendor_name == "metax"
+        else [torch.bfloat16]
+    )
     DEFAULT_SHAPE_FILES = str(Path(__file__).with_name("core_shapes.yaml"))
 
     def __init__(self):
-        super().__init__("megapreattention", self.native, gems_op=self.candidate)
+        self.metax = vendor_name == "metax"
+        self.baseline_only = self.metax and Config.user_desired_metrics == [
+            "latency_base"
+        ]
+        super().__init__(
+            "megapreattention",
+            self.native,
+            gems_op=None if self.baseline_only else self.candidate,
+        )
+        if self.baseline_only:
+            self.metrics = ["latency_base"]
         self.paired_results = {}
 
     @staticmethod
@@ -335,15 +544,49 @@ class MegaPreAttentionBenchmark(base.Benchmark):
         """Candidate label; worker ranks execute megapreattention."""
 
     def get_input_iter(self, dtype):
-        yield from self.shapes
+        if not self.metax:
+            yield from self.shapes
+            return
+        count = torch.cuda.device_count()
+        available = [shape for shape in self.shapes if shape[1] <= count]
+        if not available:
+            pytest.skip(f"no requested MegaPreAttention TP fits {count} MetaX GPUs")
+        if len(available) != len(self.shapes):
+            print(
+                f"MegaPreAttention: omitted {len(self.shapes) - len(available)} "
+                f"shapes requiring more than {count} MetaX GPUs"
+            )
+        for shape in available:
+            yield (*shape, dtype)
 
     def get_latency(
-        self, op, tokens, tp, hidden, q_heads, kv_heads, head_dim, rotary_dim
+        self,
+        op,
+        tokens,
+        tp,
+        hidden,
+        q_heads,
+        kv_heads,
+        head_dim,
+        rotary_dim,
+        dtype=torch.bfloat16,
     ):
-        if not torch.cuda.is_available() or torch.cuda.device_count() < tp:
-            pytest.skip(f"requires {tp} CUDA GPUs")
-        if any(torch.cuda.get_device_capability(i) != (9, 0) for i in range(tp)):
-            pytest.skip("requires SM90 GPUs")
+        if flaggems_vllm.vendor_name in ("nvidia", "metax"):
+            if not torch.cuda.is_available() or torch.cuda.device_count() < tp:
+                pytest.skip(f"requires {tp} CUDA GPUs")
+            if not self.metax and any(
+                torch.cuda.get_device_capability(i) != (9, 0) for i in range(tp)
+            ):
+                pytest.skip("requires SM90 GPUs")
+        if self.metax and (
+            tp < 2
+            or tokens <= 0
+            or tokens % tp != 0
+            or q_heads % tp != 0
+            or kv_heads <= 0
+            or max(kv_heads, tp) % min(kv_heads, tp) != 0
+        ):
+            raise ValueError("MegaPreAttention requires even token and head sharding")
         mode = Config.mode.value
         if mode not in ("kernel", "operator", "cudagraph"):
             raise ValueError(
@@ -360,6 +603,7 @@ class MegaPreAttentionBenchmark(base.Benchmark):
             else 100
         )
         key = (
+            dtype,
             tokens,
             tp,
             hidden,
@@ -382,6 +626,8 @@ class MegaPreAttentionBenchmark(base.Benchmark):
                 model_dims=(hidden, q_heads, kv_heads),
                 head_dim=head_dim,
                 rotary_dim=rotary_dim,
+                baseline_only=self.baseline_only,
+                dtype=dtype,
                 mrope_section=(
                     (11, 11, 10)
                     if rotary_dim == 64
@@ -398,8 +644,8 @@ class MegaPreAttentionBenchmark(base.Benchmark):
 
 @pytest.mark.megapreattention
 def test_megapreattention():
-    if flaggems_vllm.vendor_name != "nvidia":
-        pytest.skip("requires NVIDIA Hopper")
+    if flaggems_vllm.vendor_name not in ("nvidia", "ascend", "metax"):
+        pytest.skip("requires NVIDIA Hopper, Ascend, or MetaX")
     MegaPreAttentionBenchmark().run()
 
 

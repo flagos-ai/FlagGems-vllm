@@ -136,6 +136,20 @@ def test_per_token_group_quant_fp8(
     output_dtype,
     column_major_scales,
 ):
+    if (
+        flaggems_vllm.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and _HAS_VLLM_FP8_REF
+        and not column_major_scales
+        and (_VLLM_FP8_HAS_UE8M0 or not scale_ue8m0)
+        and num_tokens * d // group_size > 65535
+    ):
+        pytest.skip(
+            "enflame GCU rejects the vLLM Triton reference kernel "
+            "_per_token_group_quant_fp8 with grid=(M,) when M > 65535; "
+            "--ref cpu reaches the native torch reference"
+        )
+
     torch.manual_seed(seed)
 
     x = torch.rand(num_tokens, d, dtype=dtype, device=flaggems_vllm.device)

@@ -52,7 +52,10 @@ CASES = ((16384, 1), (3, 1), (64, 256))
 _IS_ASCEND = flaggems_vllm.vendor_name == "ascend" and hasattr(torch, "npu")
 pytestmark = [
     pytest.mark.kv_rmsnorm_rope_cache,
-    pytest.mark.skipif(not _IS_ASCEND, reason="requires an Ascend NPU"),
+    pytest.mark.skipif(
+        not (_IS_ASCEND or flaggems_vllm.vendor_name == "enflame"),
+        reason="requires an Ascend NPU or enflame GCU",
+    ),
 ]
 
 
@@ -80,17 +83,24 @@ class KvRmsnormRopeCacheBenchmark(base.Benchmark):
         self.shapes = CASES
 
     def get_input_iter(self, dtype) -> Generator:
+        device = (
+            "npu" if flaggems_vllm.vendor_name != "enflame" else flaggems_vllm.device
+        )
         for i, (batch_size, seq_len) in enumerate(self.shapes):
             torch.manual_seed(i)
             kv = torch.randn(
                 batch_size, 1, seq_len, RMS_SIZE + ROPE_SIZE, dtype=dtype
-            ).npu()
-            gamma = torch.ones(RMS_SIZE, dtype=dtype).npu()
-            cos = torch.randn(batch_size, 1, seq_len, ROPE_SIZE, dtype=dtype).npu()
-            sin = torch.randn(batch_size, 1, seq_len, ROPE_SIZE, dtype=dtype).npu()
-            k_cache = torch.zeros(PAGE_NUM, PAGE_SIZE, 1, ROPE_SIZE, dtype=dtype).npu()
-            ckv_cache = torch.zeros(PAGE_NUM, PAGE_SIZE, 1, RMS_SIZE, dtype=dtype).npu()
-            index = torch.arange(batch_size * seq_len, dtype=torch.int64).npu()
+            ).to(device)
+            gamma = torch.ones(RMS_SIZE, dtype=dtype).to(device)
+            cos = torch.randn(batch_size, 1, seq_len, ROPE_SIZE, dtype=dtype).to(device)
+            sin = torch.randn(batch_size, 1, seq_len, ROPE_SIZE, dtype=dtype).to(device)
+            k_cache = torch.zeros(PAGE_NUM, PAGE_SIZE, 1, ROPE_SIZE, dtype=dtype).to(
+                device
+            )
+            ckv_cache = torch.zeros(PAGE_NUM, PAGE_SIZE, 1, RMS_SIZE, dtype=dtype).to(
+                device
+            )
+            index = torch.arange(batch_size * seq_len, dtype=torch.int64).to(device)
             yield kv, gamma, cos, sin, index, k_cache, ckv_cache, {
                 "k_rope_scale": None,
                 "c_kv_scale": None,
@@ -111,9 +121,13 @@ def torch_kv_rmsnorm_rope_cache(
 
 
 def test_kv_rmsnorm_rope_cache_perf():
+    # GCU has no torch_npu baseline, so enflame records Gems latency only.
+    torch_op = (
+        None if flaggems_vllm.vendor_name == "enflame" else torch_kv_rmsnorm_rope_cache
+    )
     KvRmsnormRopeCacheBenchmark(
         op_name="kv_rmsnorm_rope_cache",
-        torch_op=torch_kv_rmsnorm_rope_cache,
+        torch_op=torch_op,
         gems_op=flaggems_vllm.kv_rmsnorm_rope_cache,
         dtypes=[torch.float16],
     ).run()
