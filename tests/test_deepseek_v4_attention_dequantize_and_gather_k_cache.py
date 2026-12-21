@@ -21,6 +21,8 @@ import triton
 import flaggems_vllm
 import flaggems_vllm.testing as fg_testing
 
+pytestmark = pytest.mark.dequantize_and_gather_k_cache
+
 try:
     from vllm.models.deepseek_v4.common.ops import (
         dequantize_and_gather_k_cache as vllm_dequantize_and_gather_k_cache,
@@ -198,7 +200,6 @@ def _kernel_tuner():
     not _OP_RUNS,
     reason="requires a backend able to run this operator",
 )
-@pytest.mark.dequantize_and_gather_k_cache
 def test_dequantize_and_gather_k_cache_accuracy(
     batch, seq_len, gather_len, block_size, nope_dim, rope_dim
 ):
@@ -209,7 +210,6 @@ def test_dequantize_and_gather_k_cache_accuracy(
     not _OP_RUNS,
     reason="requires a backend able to run this operator",
 )
-@pytest.mark.dequantize_and_gather_k_cache
 def test_dequantize_and_gather_k_cache_wide_num_workers():
     """Every gathered token must be written for any tuned num_workers.
 
@@ -270,7 +270,6 @@ class _PinnedConfigKernel:
     not _OP_RUNS,
     reason="requires a backend able to run this operator",
 )
-@pytest.mark.dequantize_and_gather_k_cache
 def test_dequantize_and_gather_k_cache_every_tuner_candidate(
     batch, seq_len, gather_len, monkeypatch
 ):
@@ -291,7 +290,6 @@ def test_dequantize_and_gather_k_cache_every_tuner_candidate(
     not _OP_RUNS or not _HAS_VLLM_DEQUANTIZE_AND_GATHER_K_CACHE,
     reason="requires a vllm dequantize_and_gather_k_cache reference to compare against",
 )
-@pytest.mark.dequantize_and_gather_k_cache
 def test_dequantize_and_gather_k_cache_vllm_accuracy():
     device = flaggems_vllm.device
     batch = 2
