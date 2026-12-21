@@ -52,6 +52,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.fused_indexer_weight_scale impo
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_inv_rope_fp8_quant import (
     fused_inv_rope_fp8_quant,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.fused_kimi_k3_mla_decode_q_concat_ds_mla_insert import (
+    fused_kimi_k3_mla_decode_q_concat_ds_mla_insert,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_kimi_k3_mla_decode_q_concat_kv_cache_insert import (
     fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
 )
@@ -119,6 +122,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.ple_state import ple_state_scat
 from flaggems_vllm.runtime.backend._mthreads.ops.qsa import qwen4_store_qsa_kv_rows
 from flaggems_vllm.runtime.backend._mthreads.ops.qsa_mqa import qwen4_qsa_mqa_paged_dot
 from flaggems_vllm.runtime.backend._mthreads.ops.qsa_prepare import qsa_prepare
+from flaggems_vllm.runtime.backend._mthreads.ops.qsa_sparse_paged_attention import (
+    qsa_sparse_paged_attention_vllm as qsa_sparse_paged_attention,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.quantize_and_insert_k_cache import (
     quantize_and_insert_k_cache,
 )
@@ -202,6 +208,7 @@ __all__ = [
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_inv_rope_fp8_quant",
+    "fused_kimi_k3_mla_decode_q_concat_ds_mla_insert",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
     "fused_kimi_k3_mla_key_concat_kv_cache_insert",
@@ -235,6 +242,7 @@ __all__ = [
     "ple_conv",
     "ple_state_scatter_",
     "qsa_prepare",
+    "qsa_sparse_paged_attention",
     "quantize_and_insert_k_cache",
     "qwen4_compress_norm_mrope_store_groups",
     "qwen4_hc_inject_combine",
