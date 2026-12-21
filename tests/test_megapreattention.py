@@ -465,14 +465,12 @@ BF16_ATOL = 1e-2
 def check_outputs(actual, expected, actual_cache, expected_cache):
     dtype = expected_cache.dtype
     atol = {torch.bfloat16: BF16_ATOL, torch.float16: 2e-3, torch.float32: 1e-4}[dtype]
-    ascend = actual.query.device.type == "npu"
-    if ascend:
+    if actual.query.device.type == "npu":
         atol = 0.03
     for a, b in zip(actual.tensors(), expected.tensors()):
-        gems_assert_close(a, to_reference(b) if ascend else b, dtype, atol=atol)
+        gems_assert_close(a, to_reference(b), dtype, atol=atol)
         assert torch.isfinite(a).all()
-    cache_reference = to_reference(expected_cache) if ascend else expected_cache
-    gems_assert_close(actual_cache, cache_reference, dtype, atol=atol)
+    gems_assert_close(actual_cache, to_reference(expected_cache), dtype, atol=atol)
 
 
 METAX_OP_MODULE = "flaggems_vllm.runtime.backend._metax.ops.megapreattention"
