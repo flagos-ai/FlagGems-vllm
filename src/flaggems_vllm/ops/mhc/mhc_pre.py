@@ -1968,6 +1968,9 @@ def mhc_pre(
             d_p = torch.empty(s4, num_tokens, 32, dtype=torch.float32, device=device)
             s_p = torch.empty(s4, num_tokens, dtype=torch.float32, device=device)
             _bt = _mhc_pre_fn_packed_cached(fn)
+            # The packed reader's dot loop is the kernel whose IR the MetaX
+            # flagtree pipeliner changes; the epilogue kernels have no
+            # pipelined loop and keep their MACA configuration.
             mhc_pre_packed_reader_kernel[
                 lambda meta: (triton.cdiv(num_tokens, meta["BLOCK_M"]), 1, s4)
             ](
@@ -1980,9 +1983,6 @@ def mhc_pre(
                 K_SPLIT_LEN=hc_hidden_size // s4,
                 BLOCK_N=32,
                 **_LLC_OPT,
-                # The packed reader's dot loop is the kernel whose IR the
-                # MetaX flagtree pipeliner changes; the epilogue kernels have
-                # no pipelined loop and keep their MACA configuration.
                 **metax_flagtree_pipeline(),
             )
             mhc_pre_sinkhorn_fuse_kernel[(num_tokens,)](

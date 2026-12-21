@@ -148,16 +148,13 @@ def pipeline_options(**options) -> dict:
 @functools.lru_cache(maxsize=None)
 def _metax_flagtree_pipeline_supported() -> bool:
     try:
-        from triton.compiler.compiler import make_backend
-        from triton.runtime import driver
+        from triton.runtime.driver import driver
 
-        target = driver.active.get_current_target()
-        if target.backend != "maca":
+        if driver.active.get_current_target().backend != "maca":
             return False
-        options = make_backend(target).parse_options({})
     except Exception:
         return False
-    return "pipeline_merge_loads" in type(options).__dataclass_fields__
+    return "pipeline_merge_loads" in _pipeline_option_names()
 
 
 def metax_flagtree_pipeline() -> dict:
