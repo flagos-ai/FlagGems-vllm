@@ -70,6 +70,23 @@ UNSUPPORTED_VENDORS = {
 @pytest.mark.skipif(vendor_name in UNSUPPORTED_VENDORS, reason="Vendor not supported")
 @pytest.mark.apply_repetition_penalties
 def test_apply_repetition_penalties():
+    if vendor_name == "enflame":
+        # GCU images lack zmq, so vllm._custom_ops cannot be imported here.
+        def torch_op(logits, prompt_mask, output_mask, repetition_penalties):
+            penalties = repetition_penalties.unsqueeze(dim=1).repeat(1, logits.size(1))
+            penalties = torch.where(prompt_mask | output_mask, penalties, 1.0)
+            scaling = torch.where(logits > 0, 1.0 / penalties, penalties)
+            logits *= scaling
+
+        bench = RepetitionPenaltyBenchmark(
+            op_name="apply_repetition_penalties",
+            torch_op=torch_op,
+            dtypes=consts.FLOAT_DTYPES,
+        )
+        bench.set_gems(flaggems_vllm.apply_repetition_penalties)
+        bench.run()
+        return
+
     vllm_ops = pytest.importorskip("vllm._custom_ops")
 
     bench = RepetitionPenaltyBenchmark(

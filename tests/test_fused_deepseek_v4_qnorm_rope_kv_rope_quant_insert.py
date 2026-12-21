@@ -722,6 +722,101 @@ def test_kv_path_with_dp_padding(num_tokens: int, pad: int, block_size: int):
     torch.testing.assert_close(k_cache, k_cache_ref, rtol=0, atol=0)
 
 
+# ── Test 2c: page-aligned V4 cache (padding between pages) ───────────────────
+
+
+@pytest.mark.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend",
+    reason="Ascend-only regression for page-aligned V4 caches",
+)
+@pytest.mark.parametrize("block_size", [64, 256])
+def test_kv_path_with_page_aligned_cache(block_size: int):
+    """vLLM pads each V4 page stride up to a 576-byte boundary while keeping the
+    logical page width, so pages are not contiguous with one another. Writes must
+    use the actual page stride and leave padding and unwritten slots untouched."""
+    torch.manual_seed(6)
+    device = flaggems_vllm.device
+    dtype = torch.bfloat16
+    eps = 1e-6
+    num_blocks = 2
+    page_bytes = block_size * HEAD_BYTES
+    page_stride = ((page_bytes + 575) // 576) * 576
+    assert page_stride > page_bytes
+    num_tokens = 7
+    n_heads = 8
+    q_head_padded = 64
+    max_pos = max(4096, num_tokens)
+
+    # Seed every byte with a sentinel pattern so padding and unwritten slots are
+    # distinguishable from both written data and zero-initialized memory.
+    backing = torch.randint(
+        0, 256, (num_blocks * page_stride,), dtype=torch.uint8, device=device
+    )
+    initial_backing = backing.clone()
+    k_cache = backing.as_strided((num_blocks, page_bytes), (page_stride, 1))
+    assert k_cache.stride() == (page_stride, 1)
+    assert not k_cache.is_contiguous()
+
+    reference_backing = initial_backing.clone()
+    k_cache_ref = reference_backing.as_strided(
+        (num_blocks, page_bytes), (page_stride, 1)
+    )
+
+    q = torch.randn(num_tokens, n_heads, HEAD_DIM, dtype=dtype, device=device)
+    kv = torch.randn(num_tokens, HEAD_DIM, dtype=dtype, device=device)
+    # Slots span both pages, including the page boundary; -1 is left unwritten.
+    slot_mapping = torch.tensor(
+        [0, 1, block_size - 1, block_size, block_size + 1, 2 * block_size - 1, -1],
+        dtype=torch.int64,
+        device=device,
+    )
+    positions = torch.arange(num_tokens, dtype=torch.int64, device=device)
+    cos_sin_cache = make_cos_sin_cache(max_pos, ROPE_DIM, torch.float32, device)
+
+    q_out_ref = ref_impl(
+        q,
+        kv,
+        k_cache_ref,
+        slot_mapping,
+        positions,
+        cos_sin_cache,
+        q_head_padded,
+        eps,
+        block_size,
+    )
+    q_out_res = fused_impl(
+        q,
+        kv,
+        k_cache,
+        slot_mapping,
+        positions,
+        cos_sin_cache,
+        q_head_padded,
+        eps,
+        block_size,
+    )
+
+    _assert_close_by_token(q_out_res, q_out_ref, rtol=1e-2, atol=1e-2)
+    # Flat comparison covers written pages, unwritten slots and page padding.
+    torch.testing.assert_close(backing, reference_backing, rtol=0, atol=0)
+    for block in range(num_blocks):
+        page_start = block * page_stride
+        pad_start = page_start + page_bytes
+        pad_end = (block + 1) * page_stride
+        torch.testing.assert_close(
+            backing[pad_start:pad_end],
+            initial_backing[pad_start:pad_end],
+            rtol=0,
+            atol=0,
+        )
+        # Cross-page writes must land in the original backing storage.
+        assert torch.any(
+            backing[page_start : page_start + page_bytes]
+            != initial_backing[page_start : page_start + page_bytes]
+        )
+
+
 # ── Test 3: combined single-call Q + KV parity ───────────────────────────────
 
 

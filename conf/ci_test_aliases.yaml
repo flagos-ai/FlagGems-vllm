@@ -56,6 +56,7 @@ flash_attn_varlen_opt_func: test_flash_attn_varlen_func
 lightning_attention: test_linear_attention
 lightning_attention_decode: test_linear_attention
 megamoe_int8: test_megamoe
+megamoe_fp8_hygon: test_megamoe
 moe_align_block_size_triton: test_moe_align_block_size
 pad_indexer_heads: test_pad_indexer_heads
 triton_reshape_and_cache_flash: test_triton_reshape_and_cache_flash

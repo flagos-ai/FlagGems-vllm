@@ -74,17 +74,9 @@ def build_plan(params, num_splits):
         raise NotImplementedError(
             "Ascend attention requires varlen or swapped decode Q"
         )
-    if any(
-        (
-            params.is_dropout,
-            params.return_softmax,
-            params.is_local,
-            params.is_alibi,
-            params.is_softcap,
-        )
-    ):
+    if params.is_dropout or params.return_softmax or params.is_local:
         raise NotImplementedError(
-            "Ascend attention does not support dropout, probabilities, windows, ALiBi or softcap"
+            "Ascend attention does not support dropout, probabilities or windows"
         )
     splits = 1
     if (
