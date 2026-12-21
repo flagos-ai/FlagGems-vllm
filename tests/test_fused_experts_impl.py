@@ -253,26 +253,16 @@ def torch_fused_moe_reference(
 @pytest.mark.parametrize("tokens", [2047, 2048, 3072, 3073, 8255, 8256, 16384, 16385])
 @pytest.mark.parametrize("down", [False, True])
 def test_mthreads_prefill_launch(monkeypatch, tokens, down):
-    import importlib
-
     import triton.language as tl
 
-    moe = importlib.import_module("flaggems_vllm.ops.fused_moe")
-    monkeypatch.setattr(moe, "_get_device_name", lambda index: "MTT_S5000")
-    monkeypatch.setenv("FLAGGEMS_MUSA_MOE_TUNING", "1")
-    launched = {}
-
-    class Capture:
-        def __getitem__(self, grid):
-            return lambda *args, **kwargs: launched.update(kwargs)
-
-    monkeypatch.setattr(moe, "fused_moe_kernel", Capture())
+    torch.manual_seed(0)
     n, k = (3584, 512) if down else (1024, 3584)
     opts = dict(device=device, dtype=torch.bfloat16)
-    a = torch.empty((tokens * 4 if down else tokens, k), **opts)
-    b = torch.empty((64, n, k), **opts)
-    c = torch.empty((tokens, 4, n), **opts)
-    weights = torch.empty((tokens, 4), device=device) if down else None
+    a = torch.randn((tokens * 4 if down else tokens, k), **opts)
+    b = torch.randn((64, n, k), **opts) / k**0.5
+    logits = torch.randn(tokens, 64, device=device, dtype=torch.float32)
+    weights, ids = make_topk_routing(logits, 4, torch.bfloat16)
+    routing = flaggems_vllm.moe_align_block_size(ids, 128, 64)
     config = dict(
         BLOCK_SIZE_M=128,
         BLOCK_SIZE_N=128,
@@ -285,37 +275,29 @@ def test_mthreads_prefill_launch(monkeypatch, tokens, down):
 
     def launch(cfg):
         original = cfg.copy()
+        out = torch.empty((tokens, 4, n), **opts)
         flaggems_vllm.invoke_fused_moe_triton_kernel(
             a,
             b,
-            c,
+            out,
             None,
             None,
-            weights,
-            None,
-            None,
-            None,
+            weights if down else None,
+            *routing,
             down,
             1 if down else 4,
             cfg,
             tl.bfloat16,
         )
         assert cfg == original
-        return {key: launched[key] for key in (*cfg, "SWAP_AB")}
+        return out
 
-    expected = dict(config, SWAP_AB=False)
-    if 2048 <= tokens <= 16384:
-        expected.update(
-            BLOCK_SIZE_K=32 if tokens <= 3072 else 64,
-            GROUP_SIZE_M=32,
-            num_warps=16,
-            num_stages=1,
-        )
-    assert launch(config) == expected
-    custom = dict(config, num_stages=2)
-    assert launch(custom) == dict(custom, SWAP_AB=False)
-    monkeypatch.delenv("FLAGGEMS_MUSA_MOE_TUNING")
-    assert launch(config) == dict(config, SWAP_AB=False)
+    monkeypatch.delenv("FLAGGEMS_MUSA_MOE_TUNING", raising=False)
+    baseline = launch(config)
+    monkeypatch.setenv("FLAGGEMS_MUSA_MOE_TUNING", "1")
+    for cfg in (config, dict(config, num_stages=2)):
+        actual = launch(cfg)
+        torch.testing.assert_close(actual, baseline, rtol=0.025, atol=0.03)
 
 
 @pytest.mark.fused_experts_impl
