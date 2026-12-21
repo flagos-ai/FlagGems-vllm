@@ -1375,6 +1375,7 @@ class _LaunchSpec:
 _GENERIC_SPEC = _LaunchSpec(name="NVIDIA")
 _METAX_SPEC = _LaunchSpec(
     name="MetaX",
+    rows_for_all=True,
     rows_for_fp8=True,
     rows_tuned=True,
     rows_block_n=64,
