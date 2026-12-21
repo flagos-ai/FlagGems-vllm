@@ -271,7 +271,10 @@ def run_case(op, case):
     backing_before = dev_backing.clone()
 
     actual = op(dev_view)
-    torch.cuda.synchronize()
+    if ON_ENFLAME:
+        torch.gcu.synchronize()
+    else:
+        torch.cuda.synchronize()
 
     assert isinstance(actual, torch.Tensor)
     assert actual.device.type == dev_view.device.type
@@ -290,6 +293,20 @@ def run_case(op, case):
 @pytest.mark.parametrize("case", HYGON_CASES, ids=[c["id"] for c in HYGON_CASES])
 def test_group_list_cumsum_hygon(monkeypatch, version, case):
     monkeypatch.setenv("GET_FLAGGEMS_VERSION", version)
+    run_case(flaggems_vllm.group_list_cumsum, case)
+
+
+ENFLAME_LAYOUT_CASES = [c for c in ALL_HYGON_CASES if c["layout"] != "contiguous"]
+
+
+@pytest.mark.group_list_cumsum
+@pytest.mark.skipif(
+    not ON_ENFLAME, reason="Enflame strided and broadcast layout coverage"
+)
+@pytest.mark.parametrize(
+    "case", ENFLAME_LAYOUT_CASES, ids=[c["id"] for c in ENFLAME_LAYOUT_CASES]
+)
+def test_group_list_cumsum_enflame_strided_layouts(case):
     run_case(flaggems_vllm.group_list_cumsum, case)
 
 

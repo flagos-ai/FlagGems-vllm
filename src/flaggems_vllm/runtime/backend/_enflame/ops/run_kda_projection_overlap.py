@@ -984,8 +984,9 @@ def _amp_copy(tensor, dtype):
         and tensor.requires_grad
         and tensor.is_leaf
         and not tensor._is_view()
-        and torch.is_autocast_cache_enabled()
-        and not torch.is_inference_mode_enabled()
+        # read autocast / inference-mode flags only, no kernel launch
+        and torch.is_autocast_cache_enabled()  # allow-torch-compute
+        and not torch.is_inference_mode_enabled()  # allow-torch-compute
         and not torch._C._are_functorch_transforms_active()
         and not torch._C._is_cached_tensor(tensor)
     ):
@@ -1359,8 +1360,8 @@ def run_kda_projection_overlap(
     ):
         raise ValueError("Small-M KDA kernels require dense BF16 storage")
 
-    if torch.is_autocast_enabled(x.device.type):
-        amp_dtype = torch.get_autocast_dtype(x.device.type)
+    if torch.is_autocast_enabled(x.device.type):  # allow-torch-compute
+        amp_dtype = torch.get_autocast_dtype(x.device.type)  # allow-torch-compute
     else:
         amp_dtype = None
     plain = (

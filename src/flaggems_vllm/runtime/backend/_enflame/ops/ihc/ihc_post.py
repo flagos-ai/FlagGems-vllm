@@ -200,14 +200,3 @@ def _launch_ihc_post(x, residual, post):
             num_warps=_NUM_WARPS,
         )
     return output
-
-
-def ihc_post_ref(
-    x: torch.Tensor,
-    residual: torch.Tensor,
-    post: torch.Tensor,
-) -> torch.Tensor:
-    """PyTorch reference (test/benchmark only; never imported by production)."""
-    return (post.float().unsqueeze(-1) * x.float().unsqueeze(-2) + residual.float()).to(
-        x.dtype
-    )

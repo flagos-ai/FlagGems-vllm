@@ -23,11 +23,6 @@ from flaggems_vllm.ops.mhc.hc_split_sinkhorn import (
     hc_split_sinkhorn as _general_hc_split_sinkhorn,
 )
 
-# The generic reference was moved out of src/ in the upstream mhc cleanup;
-# keep a None sentinel so _install() still swaps the GCU reference into the
-# generic module when that attribute is absent.
-_general_mhc_split_sinkhorn_torch_ref = None
-
 LOG2E = tl.constexpr(1.4426950408889634)
 
 
@@ -463,131 +458,100 @@ def hc_split_sinkhorn(
     assert hc_scale.shape == (3,)
     assert hc_base.shape == (mix_hc,)
 
-    if mixes.device.type in ("cuda", "gcu") and eps == 1e-6 and hc_mult >= 1:
-        outer_shape = mixes.shape[:-1]
-        mixes_flat = mixes.reshape(-1, mix_hc).contiguous()
-        num_tokens = mixes_flat.shape[0]
-
-        pre = torch.empty(num_tokens, hc_mult, dtype=torch.float32, device=mixes.device)
-        post = torch.empty(
-            num_tokens, hc_mult, dtype=torch.float32, device=mixes.device
-        )
-        comb = torch.empty(
-            num_tokens, hc_mult * hc_mult, dtype=torch.float32, device=mixes.device
-        )
-
-        if hc_mult == 4:
-            if num_tokens <= 8192:
-                block_n = 128
-                num_warps = 1
-            else:
-                block_n = 256
-                num_warps = 2
-            grid = (num_tokens + block_n - 1) // block_n
-            mhc_split_sinkhorn_kernel_hcmult_4[(grid,)](
-                mixes_flat,
-                hc_scale,
-                hc_base,
-                pre,
-                post,
-                comb,
-                num_tokens,
-                BLOCK_N=block_n,
-                SINKHORN_ITERS=sinkhorn_iters,
-                num_warps=num_warps,
-                num_stages=1,
+    if mixes.device.type not in ("cuda", "gcu"):
+        raise NotImplementedError(
+            "hc_split_sinkhorn requires accelerator tensors, got device {}".format(
+                mixes.device
             )
-        elif hc_mult == 2:
-            if num_tokens <= 4096:
-                block_n = 128
-                num_warps = 1
-            elif num_tokens <= 16384:
-                block_n = 512
-                num_warps = 4
-            else:
-                block_n = 1024
-                num_warps = 4
-            grid = (num_tokens + block_n - 1) // block_n
-            mhc_split_sinkhorn_kernel_hcmult_2[(grid,)](
-                mixes_flat,
-                hc_scale,
-                hc_base,
-                pre,
-                post,
-                comb,
-                num_tokens,
-                BLOCK_N=block_n,
-                SINKHORN_ITERS=sinkhorn_iters,
-                num_warps=num_warps,
-                num_stages=1,
-            )
+        )
+    if eps != 1e-6 or hc_mult < 1:
+        raise NotImplementedError(
+            "hc_split_sinkhorn requires eps == 1e-6 and hc_mult >= 1, "
+            "got eps={}, hc_mult={}".format(eps, hc_mult)
+        )
+
+    outer_shape = mixes.shape[:-1]
+    mixes_flat = mixes.reshape(-1, mix_hc).contiguous()
+    num_tokens = mixes_flat.shape[0]
+
+    pre = torch.empty(num_tokens, hc_mult, dtype=torch.float32, device=mixes.device)
+    post = torch.empty(num_tokens, hc_mult, dtype=torch.float32, device=mixes.device)
+    comb = torch.empty(
+        num_tokens, hc_mult * hc_mult, dtype=torch.float32, device=mixes.device
+    )
+
+    if hc_mult == 4:
+        if num_tokens <= 8192:
+            block_n = 128
+            num_warps = 1
         else:
-            if hc_mult <= 4:
-                num_warps = 1
-            elif hc_mult <= 8:
-                num_warps = 2
-            else:
-                num_warps = 4
-
-            mhc_split_sinkhorn_kernel_generic[(num_tokens,)](
-                mixes_flat,
-                hc_scale,
-                hc_base,
-                pre,
-                post,
-                comb,
-                num_tokens,
-                SINKHORN_ITERS=sinkhorn_iters,
-                HC_MULT=hc_mult,
-                MIX_HC=mix_hc,
-                num_warps=num_warps,
-                num_stages=1,
-            )
-    else:
-        return mhc_split_sinkhorn_torch_ref(
-            mixes,
+            block_n = 256
+            num_warps = 2
+        grid = (num_tokens + block_n - 1) // block_n
+        mhc_split_sinkhorn_kernel_hcmult_4[(grid,)](
+            mixes_flat,
             hc_scale,
             hc_base,
-            hc_mult=hc_mult,
-            sinkhorn_iters=sinkhorn_iters,
-            eps=eps,
+            pre,
+            post,
+            comb,
+            num_tokens,
+            BLOCK_N=block_n,
+            SINKHORN_ITERS=sinkhorn_iters,
+            num_warps=num_warps,
+            num_stages=1,
         )
+    elif hc_mult == 2:
+        if num_tokens <= 4096:
+            block_n = 128
+            num_warps = 1
+        elif num_tokens <= 16384:
+            block_n = 512
+            num_warps = 4
+        else:
+            block_n = 1024
+            num_warps = 4
+        grid = (num_tokens + block_n - 1) // block_n
+        mhc_split_sinkhorn_kernel_hcmult_2[(grid,)](
+            mixes_flat,
+            hc_scale,
+            hc_base,
+            pre,
+            post,
+            comb,
+            num_tokens,
+            BLOCK_N=block_n,
+            SINKHORN_ITERS=sinkhorn_iters,
+            num_warps=num_warps,
+            num_stages=1,
+        )
+    else:
+        if hc_mult <= 4:
+            num_warps = 1
+        elif hc_mult <= 8:
+            num_warps = 2
+        else:
+            num_warps = 4
 
+        mhc_split_sinkhorn_kernel_generic[(num_tokens,)](
+            mixes_flat,
+            hc_scale,
+            hc_base,
+            pre,
+            post,
+            comb,
+            num_tokens,
+            SINKHORN_ITERS=sinkhorn_iters,
+            HC_MULT=hc_mult,
+            MIX_HC=mix_hc,
+            num_warps=num_warps,
+            num_stages=1,
+        )
     return (
         pre.view(*outer_shape, hc_mult),
         post.view(*outer_shape, hc_mult),
         comb.view(*outer_shape, hc_mult, hc_mult),
     )
-
-
-def mhc_split_sinkhorn_torch_ref(
-    mixes: torch.Tensor,
-    hc_scale: torch.Tensor,
-    hc_base: torch.Tensor,
-    hc_mult: int = 4,
-    sinkhorn_iters: int = 20,
-    eps: float = 1e-6,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    outer_shape = mixes.shape[:-1]
-    mix_hc = (2 + hc_mult) * hc_mult
-    assert mixes.shape[-1] == mix_hc
-
-    pre = torch.sigmoid(mixes[..., :hc_mult] * hc_scale[0] + hc_base[:hc_mult]) + eps
-    post = 2 * torch.sigmoid(
-        mixes[..., hc_mult : 2 * hc_mult] * hc_scale[1] + hc_base[hc_mult : 2 * hc_mult]
-    )
-    comb = mixes[..., 2 * hc_mult :].view(*outer_shape, hc_mult, hc_mult) * hc_scale[
-        2
-    ] + hc_base[2 * hc_mult :].view(hc_mult, hc_mult)
-
-    row_max = torch.amax(comb, dim=-1, keepdim=True)
-    comb = (comb - row_max).exp()
-    comb = comb / comb.sum(dim=-1, keepdim=True) + eps
-    comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
-    for _ in range(sinkhorn_iters - 1):
-        comb = comb / (comb.sum(dim=-1, keepdim=True) + eps)
-        comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
-    return pre, post, comb
 
 
 def _use_general_for_ab():
@@ -606,11 +570,6 @@ def _install():
     the already-imported generic module (loaded during ``import
     flaggems_vllm``), following the mhc_post/mhc_pre precedent.
 
-    ``mhc_split_sinkhorn_torch_ref`` is swapped in as well: the generic
-    reference uses ``Tensor.max(dim=-1)`` whose int64 index output is rejected
-    by topsatenMax on GCU (TOPSATEN_STATUS_NOT_SUPPORT abort), so the GCU copy
-    computes the row max with ``torch.amax`` instead, a bit-identical
-    reduction (verified with torch.equal against CPU max().values).
     """
     if _use_general_for_ab():
         return
@@ -625,11 +584,6 @@ def _install():
             continue
         if getattr(mod, "hc_split_sinkhorn", None) is _general_hc_split_sinkhorn:
             mod.hc_split_sinkhorn = hc_split_sinkhorn
-        if (
-            getattr(mod, "mhc_split_sinkhorn_torch_ref", None)
-            is _general_mhc_split_sinkhorn_torch_ref
-        ):
-            mod.mhc_split_sinkhorn_torch_ref = mhc_split_sinkhorn_torch_ref
 
 
 _install()

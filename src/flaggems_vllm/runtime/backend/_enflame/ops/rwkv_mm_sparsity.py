@@ -302,7 +302,7 @@ def _sync_fp32_matmul_precision(runtime):
     if runtime.set_precision is None:
         return
     precision = {"highest": 0, "high": 1, "medium": 2}.get(
-        torch.get_float32_matmul_precision(), 0
+        torch.get_float32_matmul_precision(), 0  # allow-torch-compute
     )
     runtime.set_precision(precision, None)
 

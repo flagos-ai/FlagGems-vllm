@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import argparse
 import ast
-import re
 import sys
 from pathlib import Path
 
@@ -65,12 +64,6 @@ ALLOWED_TORCH_CALLS = {
     "promote_types",
     "is_grad_enabled",
     "set_grad_enabled",
-    # autocast / inference-mode metadata queries (no kernel launch)
-    "is_autocast_enabled",
-    "is_autocast_cache_enabled",
-    "is_inference_mode_enabled",
-    "get_autocast_dtype",
-    "get_float32_matmul_precision",
     # view ops: return aliases of the input storage, no kernel launch
     "adjoint",
     "broadcast_to",
@@ -224,20 +217,9 @@ def check_file(path: Path) -> list[str]:
     file_allowed = next(
         (v for k, v in FILE_ALLOWLIST.items() if posix.endswith(k)), set()
     )
-    # Torch compute is allowed in clearly marked reference implementations
-    # (see docs NO_TORCH_COMPUTE_FALLBACK); skip calls inside *_ref / *_reference
-    # functions so they do not need per-line bypass markers.
-    ref_lines = set()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and re.search(
-            r"(^|_)(ref|reference)($|_)", node.name
-        ):
-            ref_lines.update(range(node.lineno, (node.end_lineno or node.lineno) + 1))
     found = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
-            continue
-        if node.lineno in ref_lines:
             continue
         name = dotted(node.func)
         if not name or not classify(name, aliases):

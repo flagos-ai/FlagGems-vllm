@@ -345,9 +345,7 @@ from flaggems_vllm.runtime.backend._enflame.ops.instance_norm import (  # noqa: 
 )
 from flaggems_vllm.runtime.backend._enflame.ops.ihc import (  # noqa: E402
     ihc_post,
-    ihc_post_ref,
     ihc_pre,
-    ihc_pre_ref,
     triton_ihc_post,
     triton_ihc_pre,
 )
@@ -361,7 +359,6 @@ from flaggems_vllm.runtime.backend._enflame.ops.mamba_mixer2 import (  # noqa: E
 from flaggems_vllm.runtime.backend._enflame.ops.mhc import (  # noqa: E402
     MixLayout,
     hc_head_fused_kernel,
-    hc_head_fused_kernel_ref,
     mhc_bwd,
     mhc_bwd_ref,
     mhc_post,
@@ -836,12 +833,9 @@ __all__ = [
     "hc_expand",
     "hc_gate_mix",
     "hc_head_fused_kernel",
-    "hc_head_fused_kernel_ref",
     "hc_silu",
     "ihc_post",
-    "ihc_post_ref",
     "ihc_pre",
-    "ihc_pre_ref",
     "indexer_epilogue",
     "indexer_gemm_score",
     "indexer_k_quant_and_cache",

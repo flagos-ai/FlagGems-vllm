@@ -66,6 +66,7 @@ def _dense_mla_fwd_w8a8_kernel(
     stride_lb,
     stride_lh,
     stride_lq,
+    stride_ls,
     H_Q,
     QLEN,
     MAX_PAGES,
@@ -83,7 +84,7 @@ def _dense_mla_fwd_w8a8_kernel(
     offs_r = tl.arange(0, 64)
     offs_k = tl.arange(0, BK)
 
-    seqlen = tl.load(Lengths + b)
+    seqlen = tl.load(Lengths + b * stride_ls)
     if CAUSAL:
         limit = seqlen - QLEN + qi + 1
     else:
@@ -326,6 +327,7 @@ def flash_mla_with_kvcache_w8a8(
         lse.stride(0),
         lse.stride(1),
         lse.stride(2),
+        cache_seqlens.stride(0),
         heads,
         queries,
         max_pages,

@@ -502,27 +502,3 @@ def triton_ihc_pre(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compatibility entry for :func:`ihc_pre`."""
     return ihc_pre(x, weight, scale, base, magnitude, hc_eps, norm_eps)
-
-
-def ihc_pre_ref(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    scale: torch.Tensor,
-    base: torch.Tensor,
-    magnitude: float,
-    hc_eps: float,
-    norm_eps: float,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """PyTorch reference (test/benchmark only; never imported by production)."""
-    import torch.nn.functional as F
-
-    num_tokens, hc_mult, hidden_size = x.shape
-    x_flat = x.flatten(1).float()
-    reciprocal_rms = torch.rsqrt(x_flat.square().mean(-1, keepdim=True) + norm_eps)
-    mixes = F.linear(x_flat, weight) * reciprocal_rms
-    pre = torch.sigmoid(mixes[:, :hc_mult] * scale[0] + base[:hc_mult])
-    post = torch.sigmoid(mixes[:, hc_mult:] * scale[1] + base[hc_mult:])
-    pre = pre + hc_eps
-    post = magnitude * post + hc_eps
-    output = torch.sum(pre.unsqueeze(-1) * x.float(), dim=1)
-    return output.to(x.dtype).reshape(num_tokens, hidden_size), post

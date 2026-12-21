@@ -23,16 +23,17 @@ import triton.language as tl
 logger = logging.getLogger(__name__)
 
 
-@triton.jit(do_not_specialize=["num_experts"])
+@triton.jit(do_not_specialize=["num_experts", "stride_in"])
 def _group_list_cumsum_kernel(
     group_list_ptr,
     out_ptr,
     num_experts,
+    stride_in,
     BLOCK: tl.constexpr,
 ):
     offs = tl.arange(0, BLOCK)
     mask = offs < num_experts
-    counts = tl.load(group_list_ptr + offs, mask=mask, other=0)
+    counts = tl.load(group_list_ptr + offs * stride_in, mask=mask, other=0)
     tl.store(out_ptr + offs, tl.cumsum(counts, axis=0), mask=mask)
 
 
@@ -40,12 +41,17 @@ def group_list_cumsum(group_list: torch.Tensor) -> torch.Tensor:
     """Prefix-sum the expert token counts in one program."""
     logger.debug("GEMS_ENFLAME GROUP_LIST_CUMSUM")
     num_experts = group_list.numel()
-    out = torch.empty_like(group_list)
+    out = torch.empty(
+        group_list.shape, dtype=group_list.dtype, device=group_list.device
+    )
     if num_experts == 0:
         return out
     block = triton.next_power_of_2(num_experts)
+    # Strided/broadcast views are read through their element stride; the
+    # result is always contiguous.
+    stride_in = group_list.stride(0)
     # Single warp: wide tl.cumsum with num_warps > 1 miscompiles on this backend.
     _group_list_cumsum_kernel[(1,)](
-        group_list, out, num_experts, BLOCK=block, num_warps=1
+        group_list, out, num_experts, stride_in, BLOCK=block, num_warps=1
     )
     return out
