@@ -157,6 +157,7 @@ from flaggems_vllm.ops.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert import 
 )
 from flaggems_vllm.ops.fused_save_compress_norm import fused_save_compress_norm
 from flaggems_vllm.ops.fused_inv_rope_fp8_quant import fused_inv_rope_fp8_quant
+from flaggems_vllm.ops.fused_kda_gate_chunk_cumsum import fused_kda_gate_chunk_cumsum
 from flaggems_vllm.ops.fused_indexer_k_norm import fused_indexer_k_norm
 from flaggems_vllm.ops.fused_indexer_q_rope_quant import fused_indexer_q_rope_quant
 from flaggems_vllm.ops.fused_indexer_weight_scale import (
@@ -200,6 +201,7 @@ from flaggems_vllm.ops.mhc import (
 )
 from flaggems_vllm.ops.min_p import apply_min_p
 from flaggems_vllm.ops.ple_gate import ple_gate
+from flaggems_vllm.ops.dsv4_topk import dsv4_topk
 from flaggems_vllm.ops.qwen4 import (
     NULL_BLOCK_ID,
     grouped_gemma_rmsnorm,
@@ -230,6 +232,7 @@ from flaggems_vllm.ops.qwen4 import (
     qwen4_vendor_store_qsa_rows,
     qsa_prepare,
     qsa_select_paged_decode,
+    qsa_select_paged_prefill,
 )
 from flaggems_vllm.ops.lora_shrink import lora_shrink
 from flaggems_vllm.ops.minimax_m3_sparse_attn import (
@@ -258,6 +261,7 @@ from flaggems_vllm.ops.per_token_group_quant_fp8 import (
     SUPPORTED_FP8_DTYPE,
     per_token_group_quant_fp8,
 )
+from flaggems_vllm.ops.per_token_quant_int8 import per_token_quant_int8
 from flaggems_vllm.ops.permute_copy import permute_copy
 from flaggems_vllm.ops.persistent_topk import persistent_topk
 from flaggems_vllm.ops.reglu import dreglu, reglu
@@ -432,6 +436,7 @@ __all__ = [
     "draft_watermarking_mask",
     "dreglu",
     "dsv41_o_proj",
+    "dsv4_topk",
     "dswiglu",
     "expand_pools_and_append_tail",
     "flash_attention_forward",
@@ -463,6 +468,7 @@ __all__ = [
     "fused_inv_rope_fp8_quant",
     "fused_kda_gate",
     "fused_kda_gate_beta",
+    "fused_kda_gate_chunk_cumsum",
     "fused_kimi_k3_mla_decode_q_concat_ds_mla_insert",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
@@ -569,6 +575,7 @@ __all__ = [
     "parallel_nsa",
     "parallel_nsa_compression",
     "per_token_group_quant_fp8",
+    "per_token_quant_int8",
     "permute_copy",
     "persistent_topk",
     "ple_conv",
@@ -584,6 +591,7 @@ __all__ = [
     "qsa_mqa_paged",
     "qsa_prepare",
     "qsa_select_paged_decode",
+    "qsa_select_paged_prefill",
     "qsa_sparse_paged_attention",
     "qsa_store_cache_rows",
     "qsa_store_kv_cache_rows",

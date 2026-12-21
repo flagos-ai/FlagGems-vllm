@@ -274,6 +274,11 @@ def test_sparse_decode_v32_fp8(batch, h_q, topk, page_block_size, num_pages, sca
     and scale_fmt is passed along, so a backend that dequantizes a power of two
     differently is checked against the same reference.
     """
+    if flaggems_vllm.vendor_name == "enflame":
+        pytest.skip(
+            "enflame backend cannot run the CUDA FlashMLA reference: "
+            "vllm._flashmla_C is unavailable"
+        )
     print("\n=== test_sparse_decode_v32_fp8 ===")
     seq_q, d_qk = 1, 576
     head_dim_v = 512
@@ -331,6 +336,11 @@ def test_sparse_decode_v32_fp8(batch, h_q, topk, page_block_size, num_pages, sca
 @requires_cuda_reference("sparse")
 def test_sparse_decode_model1(batch, h_q, topk, extra_topk, extra_page_block_size):
     """MODEL1: 584-byte cache, dynamic topk_length, attn_sink, out, extra cache."""
+    if flaggems_vllm.vendor_name == "enflame":
+        pytest.skip(
+            "enflame backend cannot run the CUDA FlashMLA reference: "
+            "vllm._flashmla_C is unavailable"
+        )
     print("\n=== test_sparse_decode_model1 ===")
     seq_q, d_qk = 1, 512
     head_dim_v = 512
@@ -519,6 +529,11 @@ def test_model1_e8m0_zero_exponent():
 @requires_cuda_reference("dense")
 def test_dense_decode_seq_q1():
     """Dense decode is covered only for seq_q=1 in the Triton implementation."""
+    if flaggems_vllm.vendor_name == "enflame":
+        pytest.skip(
+            "enflame backend cannot run the CUDA FlashMLA reference: "
+            "vllm._flashmla_C is unavailable"
+        )
     print("\n=== test_dense_decode_seq_q1 ===")
     batch, seq_q, h_q, d_qk = 4, 1, 128, 576
     h_k = 1
@@ -930,7 +945,7 @@ def _bw1101_prefill_case(batch, empty=False):
     indices[:, :, 1] = -1
     extra_indices[:, :, -1] = -1
     sink = torch.randn((64,), dtype=torch.float32, device="cuda")
-    (sink[0], sink[1]) = (-float("inf"), float("inf"))
+    sink[0], sink[1] = (-float("inf"), float("inf"))
     return dict(
         q=q,
         k_cache=generate_model1_fp8_kv_cache(2, 256, device="cuda"),
@@ -1109,7 +1124,7 @@ def test_bw1101_model1_masks_out_of_range_kv_indices(batch, main_topk, has_extra
         out_of_range[index_key] = ids
         args[index_key] = ids.masked_fill(ids >= capacity, -1)
 
-    (meta, _) = triton_get_mla_metadata()
+    meta, _ = triton_get_mla_metadata()
     expected = triton_flash_mla(**args, tile_scheduler_metadata=meta)
     actual = _check_bw1101_replays(
         lambda: triton_flash_mla(**args, tile_scheduler_metadata=meta),
@@ -1149,7 +1164,7 @@ def test_bw1101_model1_prefill_row_boundaries_match_native(batch):
             [0, 1, 127, 128, 129, 255, 511, 512], device="cuda", dtype=torch.int32
         )[pattern]
     )
-    (cm, _) = triton_get_mla_metadata()
+    cm, _ = triton_get_mla_metadata()
     actual = flaggems_vllm.flash_mla_with_kvcache(**args, tile_scheduler_metadata=cm)
     expected = _run_cuda(**args)
     _bw1101_prefill_compare(actual, expected)
@@ -1167,7 +1182,7 @@ def test_bw1101_model1_prefill_graph_dynamic_lengths_and_poisoned_outputs(
     batch, start_empty
 ):
     args = _bw1101_prefill_case(batch, start_empty)
-    (cm, _) = triton_get_mla_metadata()
+    cm, _ = triton_get_mla_metadata()
     inputs = [args["topk_length"], args["extra_topk_length"]]
     initial = [x.clone() for x in inputs]
     cases = []

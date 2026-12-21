@@ -30,7 +30,6 @@ else:
     import triton.language.core as tlc
 
     from flaggems_vllm.ops.flash_mla import _get_num_sms as get_num_sms
-    from flaggems_vllm.ops.flash_mla_with_kvcache_model1 import tle_subslice
     from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import (
         cp_async_cg_16,
         cp_async_cg_16_pred,
@@ -54,6 +53,18 @@ else:
     ACCUMULATOR_SCALE_FLOOR = tl.constexpr(2.0**-32)
 
     QK_RECOMPUTE_THRESHOLD = tl.constexpr(2.0**-14)
+
+    @tlc.builtin
+    def tle_subslice(buf, offsets, shape, _semantic=None):
+        """Row/column subslice view of a shared buffered_tensor."""
+        out = buf
+        for dim, (off, size) in enumerate(zip(offsets, shape)):
+            off = int(tlc._unwrap_if_constexpr(off))
+            size = int(tlc._unwrap_if_constexpr(size))
+            cur = int(tlc._unwrap_if_constexpr(out.shape[dim]))
+            if off != 0 or size != cur:
+                out = out.subslice(off, size, dim=dim, _semantic=_semantic)
+        return out
 
     @tlc.builtin
     def sparse_named_barriers(count, threads, base, _semantic=None):

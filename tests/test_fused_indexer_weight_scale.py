@@ -162,16 +162,18 @@ def test_fused_indexer_weight_scale_nonfinite(native_weight_scale, scale):
 
 
 @pytest.mark.fused_indexer_weight_scale
-@pytest.mark.parametrize("offset", [1, 8])
-def test_fused_indexer_weight_scale_storage_offset(native_weight_scale, offset):
+@pytest.mark.parametrize(
+    "tokens,offset", [(35, 1), (35, 8), (128, 1), (129, 1), (256, 1), (257, 1)]
+)
+def test_fused_indexer_weight_scale_storage_offset(native_weight_scale, tokens, offset):
     torch.manual_seed(0)
-    total = 35 * 32
+    total = tokens * 32
     weights_base = torch.randn(total + offset, device=flaggems_vllm.device)
     query_base = torch.randn(total + offset, device=flaggems_vllm.device)
     weights_saved = weights_base.clone()
     query_saved = query_base.clone()
-    weights = weights_base[offset:].view(35, 32)
-    query = query_base[offset:].view(35, 32, 1)
+    weights = weights_base[offset:].view(tokens, 32)
+    query = query_base[offset:].view(tokens, 32, 1)
     expected = native_weight_scale(weights, query, 0.015625)
     output = flaggems_vllm.fused_indexer_weight_scale(weights, query, 0.015625)
     gems_assert_close(output, to_reference(expected), torch.float32, atol=1e-6)
