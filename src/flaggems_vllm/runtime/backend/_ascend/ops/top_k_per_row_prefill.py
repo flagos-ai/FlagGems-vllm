@@ -145,6 +145,7 @@ FUSED_CHUNK = 4096
 FUSED_CHUNK_CAP = 128
 FUSED_CHUNK_NUM_WARPS = 16
 FUSED_CHUNK_NUM_STAGES = 2
+FUSED_CHUNK_MAX_PROGRAMS = 65535
 FUSED_SORT_NUM_WARPS = 16
 FUSED_SORT_NUM_STAGES = 3
 SORT_FINAL_NUM_WARPS = 32
@@ -700,80 +701,80 @@ def _ascend_topk_fused_chunk_kernel(
     chunk_idx_ptr,
     chunk_count_ptr,
     totals_ptr,
-    num_rows,
+    pid_offset,
     TOPK: tl.constexpr,
     PB: tl.constexpr,
     CHUNK_CAP: tl.constexpr,
     SUB: tl.constexpr,
     C: tl.constexpr,
 ):
-    for pid in range(tl.program_id(0), num_rows * C, tl.num_programs(0)):
-        row_id = pid // C
-        cid = pid % C
-        row_start = tl.load(row_starts + row_id)
-        row_len = tl.load(row_ends + row_id) - row_start
-        if (row_len <= TOPK) | (cid * PB >= row_len):
-            tl.store(chunk_count_ptr + row_id * C + cid, 0)
-        else:
-            thr = tl.load(totals_ptr + row_id * 8 + 4).to(tl.float32, bitcast=True)
-            base_ptr = logits_ptr + row_id * stride0 + row_start
-            lane = tl.arange(0, PB)
-            offs = cid * PB + lane
-            valid = offs < row_len
-            x = tl.load(base_ptr + offs, mask=valid, other=float("-inf"))
-            selected = (~(x < thr)).to(tl.int32)
-            nsub: tl.constexpr = PB // SUB
-            packed = _tree_pack32(tl.reshape(selected, (nsub * 2, 32)))
-            mask = _pad_mask_blk(tl.reshape(packed, (nsub, 2)))
-            src_buf = tle.dsa.to_buffer(x, space=tle.dsa.ascend.UB)
-            idx_buf = tle.dsa.to_buffer(lane.to(tl.int32), space=tle.dsa.ascend.UB)
-            mask_buf = tle.dsa.to_buffer(
-                mask.to(tl.uint32, bitcast=True), space=tle.dsa.ascend.UB
-            )
-            vals = tl.zeros([PB], dtype=tl.float32)
-            idxs = tl.zeros([PB], dtype=tl.int32)
-            rc1 = tl.zeros([1], dtype=tl.int64)
-            rc2 = tl.zeros([1], dtype=tl.int64)
-            vals, rc1 = tle.dsa.ascend.raw(
-                "gather_mask_custom_pattern",
-                tle.dsa.to_tensor(src_buf),
-                tle.dsa.to_tensor(mask_buf),
-                True,
-                SUB,
-                1,
-                nsub,
-                8,
-                1,
-                out=[vals, rc1],
-            )
-            idxs, rc2 = tle.dsa.ascend.raw(
-                "gather_mask_custom_pattern",
-                tle.dsa.to_tensor(idx_buf),
-                tle.dsa.to_tensor(mask_buf),
-                True,
-                SUB,
-                1,
-                nsub,
-                8,
-                1,
-                out=[idxs, rc2],
-            )
-            count = tl.sum(rc1.to(tl.int32), axis=0)
-            vals_buf = tle.dsa.to_buffer(vals, space=tle.dsa.ascend.UB)
-            idxs_buf = tle.dsa.to_buffer(idxs, space=tle.dsa.ascend.UB)
-            vals = tle.dsa.to_tensor(tle.dsa.subview(vals_buf, [0], [CHUNK_CAP], [1]))
-            idxs = tle.dsa.to_tensor(tle.dsa.subview(idxs_buf, [0], [CHUNK_CAP], [1]))
-            pl = tl.arange(0, CHUNK_CAP)
-            dst = (row_id * C + cid) * CHUNK_CAP
-            m = pl < count
-            out_vals = _nan_as_inf(vals)
-            out_idx = idxs + cid * PB
-            tl.store(chunk_vals_ptr + dst + pl, tl.where(m, out_vals, float("-inf")))
-            tl.store(chunk_idx_ptr + dst + pl, tl.where(m, out_idx, 0))
-            tl.store(
-                chunk_count_ptr + row_id * C + cid,
-                tl.where(count > CHUNK_CAP, CHUNK_CAP + 1, count),
-            )
+    pid = tl.program_id(0) + pid_offset
+    row_id = pid // C
+    cid = pid % C
+    row_start = tl.load(row_starts + row_id)
+    row_len = tl.load(row_ends + row_id) - row_start
+    if (row_len <= TOPK) | (cid * PB >= row_len):
+        tl.store(chunk_count_ptr + row_id * C + cid, 0)
+        return
+    thr = tl.load(totals_ptr + row_id * 8 + 4).to(tl.float32, bitcast=True)
+    base_ptr = logits_ptr + row_id * stride0 + row_start
+    lane = tl.arange(0, PB)
+    offs = cid * PB + lane
+    valid = offs < row_len
+    x = tl.load(base_ptr + offs, mask=valid, other=float("-inf"))
+    selected = (~(x < thr)).to(tl.int32)
+    nsub: tl.constexpr = PB // SUB
+    packed = _tree_pack32(tl.reshape(selected, (nsub * 2, 32)))
+    mask = _pad_mask_blk(tl.reshape(packed, (nsub, 2)))
+    src_buf = tle.dsa.to_buffer(x, space=tle.dsa.ascend.UB)
+    idx_buf = tle.dsa.to_buffer(lane.to(tl.int32), space=tle.dsa.ascend.UB)
+    mask_buf = tle.dsa.to_buffer(
+        mask.to(tl.uint32, bitcast=True), space=tle.dsa.ascend.UB
+    )
+    vals = tl.zeros([PB], dtype=tl.float32)
+    idxs = tl.zeros([PB], dtype=tl.int32)
+    rc1 = tl.zeros([1], dtype=tl.int64)
+    rc2 = tl.zeros([1], dtype=tl.int64)
+    vals, rc1 = tle.dsa.ascend.raw(
+        "gather_mask_custom_pattern",
+        tle.dsa.to_tensor(src_buf),
+        tle.dsa.to_tensor(mask_buf),
+        True,
+        SUB,
+        1,
+        nsub,
+        8,
+        1,
+        out=[vals, rc1],
+    )
+    idxs, rc2 = tle.dsa.ascend.raw(
+        "gather_mask_custom_pattern",
+        tle.dsa.to_tensor(idx_buf),
+        tle.dsa.to_tensor(mask_buf),
+        True,
+        SUB,
+        1,
+        nsub,
+        8,
+        1,
+        out=[idxs, rc2],
+    )
+    count = tl.sum(rc1.to(tl.int32), axis=0)
+    vals_buf = tle.dsa.to_buffer(vals, space=tle.dsa.ascend.UB)
+    idxs_buf = tle.dsa.to_buffer(idxs, space=tle.dsa.ascend.UB)
+    vals = tle.dsa.to_tensor(tle.dsa.subview(vals_buf, [0], [CHUNK_CAP], [1]))
+    idxs = tle.dsa.to_tensor(tle.dsa.subview(idxs_buf, [0], [CHUNK_CAP], [1]))
+    pl = tl.arange(0, CHUNK_CAP)
+    dst = (row_id * C + cid) * CHUNK_CAP
+    m = pl < count
+    out_vals = _nan_as_inf(vals)
+    out_idx = idxs + cid * PB
+    tl.store(chunk_vals_ptr + dst + pl, tl.where(m, out_vals, float("-inf")))
+    tl.store(chunk_idx_ptr + dst + pl, tl.where(m, out_idx, 0))
+    tl.store(
+        chunk_count_ptr + row_id * C + cid,
+        tl.where(count > CHUNK_CAP, CHUNK_CAP + 1, count),
+    )
 
 
 @triton.jit
@@ -2208,9 +2209,10 @@ def _ascend_topk_seg_merge_kernel(
                     if SEGS > 3
                     else 0
                 )
-                # Keep the 4-round merge for SEGS<=4: the single-round all-full fast
-                # path triggered an invalid VEC parameter on 910B when SEGS=4 and all
-                # segments were full (rows=64, columns=8192, visible=8192).
+                # Keep the 4-round merge for SEGS<=4: the single-round all-full
+                # fast path triggered an invalid VEC parameter on 910B when
+                # SEGS=4 and all segments were full (rows=64, columns=8192,
+                # visible=8192).
                 _merge4_exhaust(in_t, base, SEGS, l0, l1, l2, l3, TOPK)
             if SEGS > 4:
                 # Stage A: ways 0..3 -> SA (props slot SEGS).
@@ -2257,9 +2259,10 @@ def _ascend_topk_seg_merge_kernel(
                     else 0
                 )
                 merge_ways = tl.minimum(4, 1 + (SEGS - 4))
-                # The 2-way path (SEGS=5) stays on _merge4_once; it is the hot path for
-                # columns=16896.  The 3/4-way all-full path (SEGS=7) hit the same
-                # invalid-VEC regression as SEGS=4, so keep the 4-round merge there.
+                # The 2-way path (SEGS=5) stays on _merge4_once; it is the hot
+                # path for columns=16896. The 3/4-way all-full path (SEGS=7)
+                # hit the same invalid-VEC regression as SEGS=4, so keep the
+                # 4-round merge there.
                 if (merge_ways == 2) & (got_a >= TOPK):
                     got_b = _merge4_once(
                         in_t,
@@ -2848,24 +2851,27 @@ def _run_threshold_pipeline(
             (num_rows * chunks, chunk_cap), device=device, dtype=torch.int32
         )
         chunk_counts = torch.empty((num_rows, chunks), device=device, dtype=torch.int32)
-        _ascend_topk_fused_chunk_kernel[(min(num_rows * chunks, 65535),)](
-            logits,
-            row_starts,
-            row_ends,
-            stride0,
-            chunk_vals,
-            chunk_idx,
-            chunk_counts,
-            totals,
-            num_rows,
-            TOPK=top_k,
-            PB=fused_chunk,
-            CHUNK_CAP=chunk_cap,
-            SUB=SUB,
-            C=chunks,
-            num_warps=FUSED_CHUNK_NUM_WARPS,
-            num_stages=FUSED_CHUNK_NUM_STAGES,
-        )
+        total_chunks = num_rows * chunks
+        for pid_offset in range(0, total_chunks, FUSED_CHUNK_MAX_PROGRAMS):
+            programs = min(FUSED_CHUNK_MAX_PROGRAMS, total_chunks - pid_offset)
+            _ascend_topk_fused_chunk_kernel[(programs,)](
+                logits,
+                row_starts,
+                row_ends,
+                stride0,
+                chunk_vals,
+                chunk_idx,
+                chunk_counts,
+                totals,
+                pid_offset,
+                TOPK=top_k,
+                PB=fused_chunk,
+                CHUNK_CAP=chunk_cap,
+                SUB=SUB,
+                C=chunks,
+                num_warps=FUSED_CHUNK_NUM_WARPS,
+                num_stages=FUSED_CHUNK_NUM_STAGES,
+            )
         _ascend_topk_fused_chunk_sort_kernel[grid_rows](
             chunk_vals,
             chunk_idx,
