@@ -4803,6 +4803,11 @@ def _metax_int8_decode(x, w1, w2, weights, ids, w1_scale, w2_scale):
     intermediate = w2.size(2)
     routes = ids.numel()
     topk = ids.size(1)
+    num_experts = w1.size(0)
+    # The public M=1 decode path bypasses alignment/normalization. Map padding
+    # and out-of-range routes to -1 before indexing weights, and mask the
+    # reduction with the same ids (same invariant as the standard path).
+    ids = _normalize_expert_ids(ids.reshape(-1), num_experts).view_as(ids)
     # Projections have disjoint lifetimes. Keep the same BF16 rounding
     # boundaries as the unfused single-token path.
     buf = x.new_empty((routes * max(2 * intermediate, hidden),))
@@ -4848,7 +4853,7 @@ def _metax_int8_decode(x, w1, w2, weights, ids, w1_scale, w2_scale):
         num_stages=2,
         pipeline="basic",
     )
-    moe_sum(projected, out)
+    moe_sum(projected, out, None, ids, num_experts)
     return out
 
 

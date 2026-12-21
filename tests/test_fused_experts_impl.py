@@ -2614,3 +2614,67 @@ def test_metax_fused_experts_invalid_routes(num_tokens):
         assert torch.equal(result[all_invalid], torch.zeros_like(result[all_invalid]))
     valid_rows = ~all_invalid
     assert_moe_close(result[valid_rows], ref[valid_rows], "plain")
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "metax", reason="MetaX INT8 decode fast path")
+def test_metax_int8_decode_invalid_routes(monkeypatch):
+    """The M=1 INT8 per-channel decode path must skip invalid expert routes."""
+    from flaggems_vllm.runtime.backend._metax.ops import fused_moe as moe
+
+    num_experts, hidden_size, intermediate_size, topk = 8, 2048, 2048, 2
+    (
+        hidden_states,
+        w1_int8,
+        w2_int8,
+        _,
+        _,
+        w1_scale,
+        w2_scale,
+    ) = _make_int8_benchmark_inputs(
+        (1, num_experts, hidden_size, intermediate_size, topk)
+    )
+
+    calls = {"n": 0}
+    original_decode = moe._metax_int8_decode
+
+    def counting_decode(*args, **kwargs):
+        calls["n"] += 1
+        return original_decode(*args, **kwargs)
+
+    monkeypatch.setattr(moe, "_metax_int8_decode", counting_decode)
+
+    def run_routes(ids, weights):
+        return fused_experts_impl(
+            hidden_states,
+            w1_int8,
+            w2_int8,
+            torch.tensor([weights], device=device, dtype=torch.float32),
+            torch.tensor([ids], device=device, dtype=torch.int32),
+            use_int8_w8a8=True,
+            per_channel_quant=True,
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+        )
+
+    ref = run_routes([0, 0], [0.0, 1.0])  # route 0 with output weight 1
+    torch_device_fn.synchronize()
+    assert calls["n"] >= 1, "expected the M=1 INT8 decode fast path"
+    assert torch.isfinite(ref).all()
+
+    # Padding (-1), other negative ids and out-of-range positive ids must all
+    # be skipped without indexing weights out of bounds.
+    for ids, weights in (
+        ([-1, 0], [0.0, 1.0]),
+        ([-5, 0], [0.0, 1.0]),
+        ([num_experts + 3, 0], [0.0, 1.0]),
+    ):
+        result = run_routes(ids, weights)
+        torch_device_fn.synchronize()
+        assert torch.isfinite(result).all()
+        torch.testing.assert_close(result, ref, rtol=1e-3, atol=1e-4)
+
+    all_invalid = run_routes([num_experts + 3, -1], [0.0, 0.0])
+    torch_device_fn.synchronize()
+    assert torch.isfinite(all_invalid).all()
+    torch.testing.assert_close(all_invalid, torch.zeros_like(all_invalid))
