@@ -1215,3 +1215,83 @@ def test_fused_moe_apply_router_weight_on_input(config, dtype):
     ).all(), "result_on_input has non-finite values"
 
     assert result_on_input.abs().sum() > 0, "result_on_input is all zeros"
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "metax", reason="requires MetaX GPU")
+@pytest.mark.parametrize("num_tokens", [1, 8, 9, 19])
+def test_metax_fused_experts_invalid_routes(num_tokens):
+    from flaggems_vllm.runtime.backend._metax.ops.fused_moe import _fused_experts_impl
+
+    num_experts, hidden_size, intermediate_size, topk = 256, 2048, 128, 8
+    torch.manual_seed(1234)
+    w1 = torch.randn(
+        num_experts,
+        2 * intermediate_size,
+        hidden_size,
+        device=device,
+        dtype=torch.bfloat16,
+    ) * (hidden_size**-0.5)
+    w2 = torch.randn(
+        num_experts, hidden_size, intermediate_size, device=device, dtype=torch.bfloat16
+    ) * (intermediate_size**-0.5)
+    torch.manual_seed(100 + num_tokens)
+    hidden = (
+        torch.randn(num_tokens, hidden_size, device=device, dtype=torch.bfloat16) * 0.5
+    )
+    gating = torch.randn(num_tokens, num_experts, device=device, dtype=torch.float32)
+    topk_weights, topk_ids = make_topk_routing(gating, topk, torch.bfloat16)
+
+    # Row 0: padding (-1) plus an out-of-range positive expert id.
+    topk_ids[0, -2:] = -1
+    topk_weights[0, -2:] = 0.0
+    topk_ids[0, 0] = num_experts + 3
+    topk_weights[0, 0] = 0.0
+    # M=8 is naive + deferred router weight; M>=9 is aligned.
+    if num_tokens >= 8:
+        topk_ids[-1, 0] = num_experts + 3
+        topk_weights[-1, 0] = 0.0
+    if num_tokens >= 9:
+        topk_ids[-1, :] = -1
+        topk_weights[-1, :] = 0.0
+
+    # Poison caller-supplied workspaces with NaN: aligned routes skip invalid
+    # ids during scatter, leaving those GEMM2 cache slots uninitialized.
+    workspace2 = torch.full(
+        (num_tokens * topk * max(2 * intermediate_size, hidden_size),),
+        float("nan"),
+        device=device,
+        dtype=hidden.dtype,
+    )
+    workspace13 = torch.full(
+        (num_tokens * topk * intermediate_size,),
+        float("nan"),
+        device=device,
+        dtype=hidden.dtype,
+    )
+    out = torch.full_like(hidden, float("nan"))
+    result = _fused_experts_impl(
+        hidden,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        activation="silu",
+        global_num_experts=num_experts,
+        out=out,
+        workspace13=workspace13,
+        workspace2=workspace2,
+    )
+    torch_device_fn.synchronize()
+    assert torch.isfinite(result).all()
+
+    # Invalid slots carry zero weight; clamp their ids for the reference so
+    # every reference workspace row is initialized (the reference assumes
+    # valid ids).
+    ref_ids = topk_ids.clamp(min=0, max=num_experts - 1)
+    ref = torch_fused_moe_reference(hidden, w1, w2, topk_weights, ref_ids)
+    all_invalid = ~(topk_ids >= 0).any(dim=1)
+    if all_invalid.any():
+        assert torch.equal(result[all_invalid], torch.zeros_like(result[all_invalid]))
+    valid_rows = ~all_invalid
+    assert_moe_close(result[valid_rows], ref[valid_rows], "plain")
