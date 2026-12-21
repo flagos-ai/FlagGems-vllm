@@ -20,8 +20,7 @@ import torch
 import flaggems_vllm
 from baseline import select_candidate_blocks_cooperative as baseline
 
-from . import base, consts
-from .conftest import Config
+from . import base
 
 RADIX_TOPK_WORKSPACE_SIZE = 1024 * 1024
 _GEMS_WS = {}
@@ -50,17 +49,9 @@ def _gems_op(logits, row_ends, block_size, out, seq_len):
 
 class SelectCandidateBlocksBenchmark(base.GenericBenchmark):
     DEFAULT_SHAPE_DESC = "rows, seq_len, width, block_size, k"
-    DEFAULT_METRICS = ["latency"]
 
     def set_shapes(self, shape_file_path=None):
         self.shapes = [tuple(baseline.key_shape(case)) for case in baseline.grid()]
-        # Single-row 128K has no optest record. Keep it for local latency runs.
-        if (
-            Config.base_data is None
-            and Config.bench_level == consts.BenchLevel.COMPREHENSIVE
-            and not Config.query
-        ):
-            self.shapes.append((1, 131072, 1048576, 8, 2048))
 
     def record_shapes(self, logits, row_ends, block_size, out, seq_len):
         # Equal padded tensor shapes may have very different live lengths.
