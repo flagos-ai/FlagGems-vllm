@@ -26,7 +26,6 @@ import flaggems_vllm
 
 from . import conftest as cfg
 
-op_module = import_module("flaggems_vllm.ops.qwen4.qsa_select_paged_prefill")
 op = flaggems_vllm.qsa_select_paged_prefill
 
 BF16_RTOL = 2e-4
@@ -2013,6 +2012,7 @@ def test_ascend_prefill_two_streams_do_not_share_scratch():
         assert torch.equal(args2[8], expected2)
 
 
+_DEFAULT_PREFILL_MODULE = "flaggems_vllm.ops.qwen4.qsa_select_paged_prefill"
 _VENDOR_PREFILL_MODULES = {
     "ascend": "_ascend.ops.qsa_select_paged_prefill",
 }
@@ -2022,10 +2022,9 @@ _VENDOR_PREFILL_MODULES = {
 def test_top_level_export():
     expected = _VENDOR_PREFILL_MODULES.get(flaggems_vllm.vendor_name)
     if expected:
-        assert op is not op_module.qsa_select_paged_prefill
         assert op.__module__.endswith(expected)
     else:
-        assert op is op_module.qsa_select_paged_prefill
+        assert op.__module__ == _DEFAULT_PREFILL_MODULE
     assert "qsa_select_paged_prefill" not in dict(
         getattr(flaggems_vllm, "_FULL_CONFIG", {})
     )

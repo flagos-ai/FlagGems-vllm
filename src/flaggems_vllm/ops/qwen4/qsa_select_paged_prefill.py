@@ -27,6 +27,7 @@ metadata must satisfy the public API preconditions. Autograd is not supported.
 
 import functools
 import importlib
+import logging
 import os
 from dataclasses import dataclass
 from typing import Callable
@@ -41,6 +42,8 @@ from flaggems_vllm.ops.top_k_per_row_decode import top_k_per_row_decode
 from flaggems_vllm.utils import libentry, libtuner
 
 _VENDOR_NAME = runtime.device.vendor_name
+
+logger = logging.getLogger(__name__)
 
 
 def _score_configs(name):
@@ -1420,6 +1423,7 @@ def _qsa_select_paged_prefill(
     a zero budget selects one row per chunk, as in vLLM. At least one row is
     allocated, and the existing Top-K operator allocates additional scratch.
     """
+    logger.debug("GEMS_%s QSA_SELECT_PAGED_PREFILL", spec.name.upper())
     rows, k = _validate_inputs(
         q,
         k_cache,

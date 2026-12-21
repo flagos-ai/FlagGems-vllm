@@ -3068,7 +3068,7 @@ ops:
   kind:
   - Attention
   stages:
-  - alpha: '5.5'
+  - beta: '0.4'
 - id: qsa_sparse_paged_attention
   description: 'Computes sparse grouped-query attention over paged BF16 or FP8 KV
     caches
