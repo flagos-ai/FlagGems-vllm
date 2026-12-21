@@ -2242,17 +2242,13 @@ ops:
   stages:
   - alpha: '5.4'
 - id: lightning_indexer
-  description: 'TLE implementation of the Ascend paged-attention Lightning Indexer:
+  description: 'Triton/TLE TND Lightning Indexer for Ascend and Hygon, aligned
 
-    builds 512-key topk proposals for short-K, single-token long-K and
+    with torch_npu.npu_lightning_indexer across PA_BSND and TND key layouts,
 
-    multi-token long-K varlen queries and merges them through a Stage2
+    FP16/BF16 Q/K, FP16/BF16/FP32 weights, sparse_count 1..8192, sparse_mode
 
-    merge tree, emitting the final topk indices. The generic Triton implementation
-
-    and Hygon Triton/TLE backend support TND queries with PA_BSND or TND keys,
-
-    sparse modes 0 and 3, and optional output scores for TND keys.
+    0/3, and optional sparse_values return on TND.
 
     '
   for:
