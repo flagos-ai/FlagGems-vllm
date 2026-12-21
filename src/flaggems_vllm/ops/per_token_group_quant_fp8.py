@@ -22,9 +22,9 @@ import triton.language as tl
 from flaggems_vllm.utils.device_info import kernel_supports_fp8_e4m3
 from flaggems_vllm.utils.triton_version_utils import has_tle_range_loop_vectorize
 
-_HAS_TLE_RANGE_LOOP_VECTORIZE = has_tle_range_loop_vectorize()
+HAS_TLE_RANGE_LOOP_VECTORIZE = has_tle_range_loop_vectorize()
 
-if _HAS_TLE_RANGE_LOOP_VECTORIZE:
+if HAS_TLE_RANGE_LOOP_VECTORIZE:
     import triton.experimental.tle.language as tle
 else:
     tle = None
@@ -39,257 +39,269 @@ logger = logging.getLogger(__name__)
 
 
 @triton.jit
-def _per_token_group_quant_fp8(
-    y_ptr,
-    y_q_ptr,
-    y_s_ptr,
-    group_size,
-    y_num_columns,
-    y_row_stride,
-    eps,
-    fp8_min,
-    fp8_max,
-    scale_ue8m0,
-    BLOCK: tl.constexpr,
-):
-    groups_per_row = y_num_columns // group_size
+def _f32_to_fp8_e4m3fn(y):
+    """Bit-exact f32 -> e4m3fn conversion (RNE); `y` must be finite and
+    pre-clamped to [-448, 448] (guaranteed by the clamp in ``_quant_groups``).
 
-    g_id = tl.program_id(0)
-    row = g_id // groups_per_row
-    row_g_id = g_id % groups_per_row
-
-    y_ptr += row * y_row_stride + row_g_id * group_size
-    y_q_ptr += g_id * group_size
-    y_s_ptr += g_id
-
-    cols = tl.arange(0, BLOCK)
-    mask = cols < group_size
-
-    y = tl.load(y_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    _absmax = tl.maximum(tl.max(tl.abs(y)), eps)
-    y_s = _absmax * (1.0 / fp8_max)
-
-    if scale_ue8m0:
-        y_s = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.abs(y_s), 1e-10))))
-
-    y_q = tl.clamp(y / y_s, fp8_min, fp8_max).to(y_q_ptr.dtype.element_ty)
-
-    tl.store(y_q_ptr + cols, y_q, mask=mask)
-    tl.store(y_s_ptr, y_s)
+    Some backends have no native fp8 conversion instruction, so Triton lowers
+    ``.to(float8_e4m3fn)`` to a long emulated sequence that dominates this
+    memory-bound kernel. This branchless sequence needs only a few integer ops:
+      * normals (|y| >= 2^-6): rebias the exponent (127 -> 7) and RNE-round
+        the mantissa from 23 to 3 bits via ``t += 0x7FFFF + lsb_of_result``;
+      * subnormals: ``k = RNE(|y| / 2**-9)`` with the magic-number add
+        ``|y| * 512 + 2**23`` (an f32 add rounds to-nearest-even, leaving k
+        in the low mantissa bits).
+    """
+    b = y.to(tl.uint32, bitcast=True)
+    a = b & 0x7FFFFFFF
+    t = a - 0x3C000000
+    t += 0x0007FFFF + ((t >> 20) & 1)
+    r_norm = t >> 20
+    r_sub = (a.to(tl.float32, bitcast=True) * 512.0 + 8388608.0).to(
+        tl.uint32, bitcast=True
+    ) - 0x4B000000
+    r = tl.where(a >= 0x3C800000, r_norm, r_sub)
+    return (r | ((b >> 24) & 0x80)).to(tl.uint8)
 
 
 @triton.jit
-def _per_token_group_quant_fp8_colmajor(
+def _quant_groups(
+    y,
+    eps,
+    fp8_min: tl.constexpr,
+    fp8_max: tl.constexpr,
+    inv_fp8_max: tl.constexpr,
+    scale_ue8m0: tl.constexpr,
+    subnormal_scale: tl.constexpr,
+    use_inv_scale: tl.constexpr = True,
+):
+    """Compute per-row abs-max scales and clamped FP8 values for a group tile."""
+    _absmax = tl.maximum(tl.max(tl.abs(y), axis=1), eps)
+
+    if use_inv_scale:
+        y_s = _absmax * inv_fp8_max
+        if scale_ue8m0:
+            e = tl.ceil(tl.log2(tl.maximum(tl.abs(y_s), 1e-10)))
+            y_s = tl.exp2(e)
+            # y_s is a power of two, so multiplying by 2^-e is a bit-exact
+            # division and avoids one f32 divide per element.
+            y_q = tl.clamp(y * tl.exp2(-e)[:, None], fp8_min, fp8_max)
+        elif subnormal_scale:
+            # `y_s` is subnormal when `fp8_max` is huge (e.g. fp32), and some
+            # backends flush subnormal fp32 divisors to zero; divide by the
+            # always normal `_absmax` instead and scale at the end.
+            y_q = tl.clamp((y / _absmax[:, None]) * fp8_max, fp8_min, fp8_max)
+        else:
+            # one reciprocal per group instead of one divide per element
+            y_q = tl.clamp(y * (1.0 / y_s)[:, None], fp8_min, fp8_max)
+    else:
+        y_s = _absmax * (1.0 / fp8_max)
+        if scale_ue8m0:
+            y_s = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.abs(y_s), 1e-10))))
+        y_q = tl.clamp(y / y_s[:, None], fp8_min, fp8_max)
+
+    return y_q, y_s
+
+
+@triton.jit
+def _convert_to_fp8(y_q, y_q_ptr, fast_cvt: tl.constexpr):
+    if fast_cvt:
+        return _f32_to_fp8_e4m3fn(y_q).to(
+            y_q_ptr.dtype.element_ty, bitcast=True
+        )
+    return y_q.to(y_q_ptr.dtype.element_ty)
+
+
+@triton.jit
+def _process_group_tile(
     y_ptr,
     y_q_ptr,
     y_s_ptr,
-    group_size,
-    y_num_columns,
     y_row_stride,
     y_s_col_stride,
     eps,
-    fp8_min,
-    fp8_max,
-    scale_ue8m0,
+    row,
+    pg,
+    start_group,
+    start_gid,
+    group_ids,
+    fp8_min: tl.constexpr,
+    fp8_max: tl.constexpr,
+    inv_fp8_max: tl.constexpr,
+    scale_ue8m0: tl.constexpr,
+    subnormal_scale: tl.constexpr,
+    fast_cvt: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
     BLOCK: tl.constexpr,
+    NGROUPS: tl.constexpr,
+    COLUMN_MAJOR: tl.constexpr,
+    USE_INV_SCALE: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr,
 ):
-    groups_per_row = y_num_columns // group_size
-
-    g_id = tl.program_id(0)
-    row = g_id // groups_per_row
-    group_id = g_id % groups_per_row
-
-    y_ptr += row * y_row_stride + group_id * group_size
-    y_q_ptr += g_id * group_size
-    y_s_ptr += group_id * y_s_col_stride + row
-
     cols = tl.arange(0, BLOCK)
-    mask = cols < group_size
+    if USE_INT64_OFFSETS:
+        offsets = (
+            row.to(tl.int64) * y_row_stride
+            + (pg.to(tl.int64) * NGROUPS + group_ids[:, None]) * GROUP_SIZE
+            + cols[None, :]
+        )
+    else:
+        offsets = (
+            row * y_row_stride
+            + start_group * GROUP_SIZE
+            + group_ids[:, None] * GROUP_SIZE
+            + cols[None, :]
+        )
+    if BLOCK == GROUP_SIZE:
+        y = tl.load(y_ptr + offsets).to(tl.float32)
+    else:
+        y = tl.load(
+            y_ptr + offsets,
+            mask=cols[None, :] < GROUP_SIZE,
+            other=0.0,
+        ).to(tl.float32)
 
-    y = tl.load(y_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    _absmax = tl.maximum(tl.max(tl.abs(y)), eps)
-    y_s = _absmax * (1.0 / fp8_max)
+    y_q, y_s = _quant_groups(
+        y,
+        eps,
+        fp8_min,
+        fp8_max,
+        inv_fp8_max,
+        scale_ue8m0,
+        subnormal_scale,
+        use_inv_scale=USE_INV_SCALE,
+    )
+    y_q = _convert_to_fp8(y_q, y_q_ptr, fast_cvt)
 
-    if scale_ue8m0:
-        y_s = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.abs(y_s), 1e-10))))
+    if USE_INT64_OFFSETS:
+        out_offsets = (
+            start_gid.to(tl.int64) * GROUP_SIZE
+            + group_ids[:, None] * GROUP_SIZE
+            + cols[None, :]
+        )
+    else:
+        out_offsets = (
+            start_gid * GROUP_SIZE
+            + group_ids[:, None] * GROUP_SIZE
+            + cols[None, :]
+        )
+    if BLOCK == GROUP_SIZE:
+        tl.store(y_q_ptr + out_offsets, y_q)
+    else:
+        tl.store(
+            y_q_ptr + out_offsets,
+            y_q,
+            mask=cols[None, :] < GROUP_SIZE,
+        )
 
-    y_q = tl.clamp(y / y_s, fp8_min, fp8_max).to(y_q_ptr.dtype.element_ty)
-
-    tl.store(y_q_ptr + cols, y_q, mask=mask)
-    tl.store(y_s_ptr, y_s)
+    if COLUMN_MAJOR:
+        scale_offsets = (pg * NGROUPS + group_ids) * y_s_col_stride + row
+    else:
+        scale_offsets = start_gid + group_ids
+    tl.store(y_s_ptr + scale_offsets, y_s)
 
 
 @triton.jit
-def _per_token_group_quant_fp8_vec(
+def _per_token_group_quant_fp8_kernel(
     y_ptr,
     y_q_ptr,
     y_s_ptr,
-    group_size,
-    y_num_columns,
     y_row_stride,
+    y_s_col_stride,
     eps,
-    fp8_min,
-    fp8_max,
-    scale_ue8m0,
+    fp8_min: tl.constexpr,
+    fp8_max: tl.constexpr,
+    inv_fp8_max: tl.constexpr,
+    scale_ue8m0: tl.constexpr,
+    subnormal_scale: tl.constexpr,
+    fast_cvt: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
     BLOCK: tl.constexpr,
+    GROUPS_PER_ROW: tl.constexpr,
     NGROUPS: tl.constexpr,
+    COLUMN_MAJOR: tl.constexpr,
     USE_TLE_RANGE: tl.constexpr,
+    USE_INV_SCALE: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr,
 ):
-    groups_per_row = y_num_columns // group_size
-    programs_per_row = groups_per_row // NGROUPS
-
     pid = tl.program_id(0)
+    programs_per_row = GROUPS_PER_ROW // NGROUPS
     row = pid // programs_per_row
-    program_id = pid % programs_per_row
+    pg = pid % programs_per_row
 
-    start_group = program_id * NGROUPS
-    start_gid = row * groups_per_row + start_group
+    start_group = pg * NGROUPS
+    start_gid = row * GROUPS_PER_ROW + start_group
 
     if USE_TLE_RANGE:
         for group_id in tle.range(0, NGROUPS, loop_vectorize_factor=NGROUPS):
             group_ids = group_id + tl.arange(0, 1)
-            cols = tl.arange(0, BLOCK)
-            offsets = (
-                row * y_row_stride
-                + start_group * group_size
-                + group_ids[:, None] * group_size
-                + cols[None, :]
+            _process_group_tile(
+                y_ptr,
+                y_q_ptr,
+                y_s_ptr,
+                y_row_stride,
+                y_s_col_stride,
+                eps,
+                row,
+                pg,
+                start_group,
+                start_gid,
+                group_ids,
+                fp8_min,
+                fp8_max,
+                inv_fp8_max,
+                scale_ue8m0,
+                subnormal_scale,
+                fast_cvt,
+                GROUP_SIZE,
+                BLOCK,
+                NGROUPS,
+                COLUMN_MAJOR,
+                USE_INV_SCALE,
+                USE_INT64_OFFSETS,
             )
-            mask = cols[None, :] < group_size
-
-            y = tl.load(y_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-            _absmax = tl.maximum(tl.max(tl.abs(y), axis=1), eps)
-            y_s = _absmax * (1.0 / fp8_max)
-
-            if scale_ue8m0:
-                y_s = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.abs(y_s), 1e-10))))
-
-            y_q = tl.clamp(y / y_s[:, None], fp8_min, fp8_max).to(
-                y_q_ptr.dtype.element_ty
-            )
-            output_offsets = (
-                start_gid * group_size
-                + group_ids[:, None] * group_size
-                + cols[None, :]
-            )
-
-            tl.store(y_q_ptr + output_offsets, y_q, mask=mask)
-            tl.store(y_s_ptr + start_gid + group_ids, y_s)
     else:
         group_ids = tl.arange(0, NGROUPS)
-        cols = tl.arange(0, BLOCK)
-        offsets = (
-            row * y_row_stride
-            + start_group * group_size
-            + group_ids[:, None] * group_size
-            + cols[None, :]
+        _process_group_tile(
+            y_ptr,
+            y_q_ptr,
+            y_s_ptr,
+            y_row_stride,
+            y_s_col_stride,
+            eps,
+            row,
+            pg,
+            start_group,
+            start_gid,
+            group_ids,
+            fp8_min,
+            fp8_max,
+            inv_fp8_max,
+            scale_ue8m0,
+            subnormal_scale,
+            fast_cvt,
+            GROUP_SIZE,
+            BLOCK,
+            NGROUPS,
+            COLUMN_MAJOR,
+            USE_INV_SCALE,
+            USE_INT64_OFFSETS,
         )
-        mask = cols[None, :] < group_size
-
-        y = tl.load(y_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-        _absmax = tl.maximum(tl.max(tl.abs(y), axis=1), eps)
-        y_s = _absmax * (1.0 / fp8_max)
-
-        if scale_ue8m0:
-            y_s = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.abs(y_s), 1e-10))))
-
-        y_q = tl.clamp(y / y_s[:, None], fp8_min, fp8_max).to(
-            y_q_ptr.dtype.element_ty
-        )
-        output_offsets = (
-            start_gid * group_size + group_ids[:, None] * group_size + cols[None, :]
-        )
-
-        tl.store(y_q_ptr + output_offsets, y_q, mask=mask)
-        tl.store(y_s_ptr + start_gid + group_ids, y_s)
 
 
-@triton.jit
-def _per_token_group_quant_fp8_colmajor_vec(
-    y_ptr,
-    y_q_ptr,
-    y_s_ptr,
-    group_size,
-    y_num_columns,
-    y_row_stride,
-    y_s_col_stride,
-    eps,
-    fp8_min,
-    fp8_max,
-    scale_ue8m0,
-    BLOCK: tl.constexpr,
-    NGROUPS: tl.constexpr,
-    USE_TLE_RANGE: tl.constexpr,
-):
-    groups_per_row = y_num_columns // group_size
-    programs_per_row = groups_per_row // NGROUPS
-
-    pid = tl.program_id(0)
-    row = pid // programs_per_row
-    program_id = pid % programs_per_row
-
-    start_group = program_id * NGROUPS
-    start_gid = row * groups_per_row + start_group
-
-    if USE_TLE_RANGE:
-        for group_id in tle.range(0, NGROUPS, loop_vectorize_factor=NGROUPS):
-            group_ids = group_id + tl.arange(0, 1)
-            cols = tl.arange(0, BLOCK)
-            offsets = (
-                row * y_row_stride
-                + start_group * group_size
-                + group_ids[:, None] * group_size
-                + cols[None, :]
-            )
-            mask = cols[None, :] < group_size
-
-            y = tl.load(y_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-            _absmax = tl.maximum(tl.max(tl.abs(y), axis=1), eps)
-            y_s = _absmax * (1.0 / fp8_max)
-
-            if scale_ue8m0:
-                y_s = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.abs(y_s), 1e-10))))
-
-            y_q = tl.clamp(y / y_s[:, None], fp8_min, fp8_max).to(
-                y_q_ptr.dtype.element_ty
-            )
-            output_offsets = (
-                start_gid * group_size
-                + group_ids[:, None] * group_size
-                + cols[None, :]
-            )
-            scale_offsets = (start_group + group_ids) * y_s_col_stride + row
-
-            tl.store(y_q_ptr + output_offsets, y_q, mask=mask)
-            tl.store(y_s_ptr + scale_offsets, y_s)
-    else:
-        group_ids = tl.arange(0, NGROUPS)
-        cols = tl.arange(0, BLOCK)
-        offsets = (
-            row * y_row_stride
-            + start_group * group_size
-            + group_ids[:, None] * group_size
-            + cols[None, :]
-        )
-        mask = cols[None, :] < group_size
-
-        y = tl.load(y_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-        _absmax = tl.maximum(tl.max(tl.abs(y), axis=1), eps)
-        y_s = _absmax * (1.0 / fp8_max)
-
-        if scale_ue8m0:
-            y_s = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.abs(y_s), 1e-10))))
-
-        y_q = tl.clamp(y / y_s[:, None], fp8_min, fp8_max).to(
-            y_q_ptr.dtype.element_ty
-        )
-        output_offsets = (
-            start_gid * group_size + group_ids[:, None] * group_size + cols[None, :]
-        )
-        scale_offsets = (start_group + group_ids) * y_s_col_stride + row
-
-        tl.store(y_q_ptr + output_offsets, y_q, mask=mask)
-        tl.store(y_s_ptr + scale_offsets, y_s)
+def ngroups_per_program(
+    total_groups: int,
+    groups_per_row: int,
+    group_size: int,
+    num_compute_units: int,
+) -> int:
+    cap = max(1, 1024 // group_size)
+    ngroups = 1
+    while ngroups < cap and groups_per_row % (ngroups * 2) == 0:
+        ngroups *= 2
+    while ngroups > 1 and total_groups // ngroups < 4 * num_compute_units:
+        ngroups //= 2
+    return ngroups
 
 
 def _groups_per_program(x: torch.Tensor, group_size: int) -> int:
@@ -319,6 +331,7 @@ def per_token_group_quant_fp8(
     finfo = torch.finfo(fp8_dtype)
     fp8_min = finfo.min
     fp8_max = finfo.max
+    inv_fp8_max = 1.0 / fp8_max
 
     x_q = torch.empty_like(x, device=x.device, dtype=fp8_dtype)
     num_groups = x.numel() // group_size
@@ -334,81 +347,31 @@ def per_token_group_quant_fp8(
     num_warps = min(max(block // 256, 1), 8)
     groups_per_program = _groups_per_program(x, group_size)
     grid = (num_groups // groups_per_program,)
+    y_s_col_stride = x_s.stride(1) if column_major_scales else 0
 
-    if column_major_scales:
-        if groups_per_program > 1:
-            kernel = _per_token_group_quant_fp8_colmajor_vec
-            kernel[grid](
-                x,
-                x_q,
-                x_s,
-                group_size,
-                x.shape[1],
-                x.stride(0),
-                x_s.stride(1),
-                eps,
-                fp8_min=fp8_min,
-                fp8_max=fp8_max,
-                scale_ue8m0=scale_ue8m0,
-                BLOCK=block,
-                NGROUPS=groups_per_program,
-                USE_TLE_RANGE=_HAS_TLE_RANGE_LOOP_VECTORIZE,
-                num_warps=num_warps,
-                num_stages=1,
-            )
-        else:
-            kernel = _per_token_group_quant_fp8_colmajor
-            kernel[grid](
-                x,
-                x_q,
-                x_s,
-                group_size,
-                x.shape[1],
-                x.stride(0),
-                x_s.stride(1),
-                eps,
-                fp8_min=fp8_min,
-                fp8_max=fp8_max,
-                scale_ue8m0=scale_ue8m0,
-                BLOCK=block,
-                num_warps=num_warps,
-                num_stages=1,
-            )
-    elif groups_per_program > 1:
-        kernel = _per_token_group_quant_fp8_vec
-        kernel[grid](
-            x,
-            x_q,
-            x_s,
-            group_size,
-            x.shape[1],
-            x.stride(0),
-            eps,
-            fp8_min=fp8_min,
-            fp8_max=fp8_max,
-            scale_ue8m0=scale_ue8m0,
-            BLOCK=block,
-            NGROUPS=groups_per_program,
-            USE_TLE_RANGE=_HAS_TLE_RANGE_LOOP_VECTORIZE,
-            num_warps=num_warps,
-            num_stages=1,
-        )
-    else:
-        kernel = _per_token_group_quant_fp8
-        kernel[grid](
-            x,
-            x_q,
-            x_s,
-            group_size,
-            x.shape[1],
-            x.stride(0),
-            eps,
-            fp8_min=fp8_min,
-            fp8_max=fp8_max,
-            scale_ue8m0=scale_ue8m0,
-            BLOCK=block,
-            num_warps=num_warps,
-            num_stages=1,
-        )
+    _per_token_group_quant_fp8_kernel[grid](
+        x,
+        x_q,
+        x_s,
+        x.stride(0),
+        y_s_col_stride,
+        eps,
+        fp8_min=fp8_min,
+        fp8_max=fp8_max,
+        inv_fp8_max=inv_fp8_max,
+        scale_ue8m0=scale_ue8m0,
+        subnormal_scale=False,
+        fast_cvt=False,
+        GROUP_SIZE=group_size,
+        BLOCK=block,
+        GROUPS_PER_ROW=x.shape[1] // group_size,
+        NGROUPS=groups_per_program,
+        COLUMN_MAJOR=column_major_scales,
+        USE_TLE_RANGE=HAS_TLE_RANGE_LOOP_VECTORIZE,
+        USE_INV_SCALE=False,
+        USE_INT64_OFFSETS=False,
+        num_warps=num_warps,
+        num_stages=1,
+    )
 
     return x_q, x_s
