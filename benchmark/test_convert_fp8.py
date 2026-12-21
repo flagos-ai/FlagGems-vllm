@@ -21,8 +21,9 @@ The baseline is vLLM's ``vllm._custom_ops.convert_fp8`` (the
 scale and the FP8 cache stored as uint8.  ``gbps`` counts the bytes read plus
 written (float element size + 1 byte per element).
 
-When the installed vLLM has no compiled cache extension, a torch expression
-stands in as the reference so the benchmark still reports a same-device speedup.
+When the installed vLLM has no compiled cache extension, ``torch_op`` is
+``None`` and the speedup comes from the collected NVIDIA baseline
+(``--base-data``); a torch composition is never timed as baseline.
 """
 
 import logging
@@ -37,8 +38,6 @@ from tests.accuracy_utils import gems_assert_equal
 from . import base, conftest, consts
 
 LOGGER = logging.getLogger(__name__)
-
-_NATIVE = workloads.native()
 
 
 # -----------------------------------------------------------------------------
@@ -64,28 +63,12 @@ def _dequant_reference(bits, dtype, scale, device):
     return (values * _scale_tensor(scale, values.device)).to(dtype).to(device)
 
 
-def _torch_reference(output, input, scale=1.0, kv_dtype="fp8"):
-    if input.dtype in workloads.DTYPES:
-        bits = _quant_reference(input, scale)
-        output.view(torch.uint8).copy_(bits)
-    else:
-        value = input.view(torch.float8_e4m3fn).float()
-        scaled = value * _scale_tensor(scale, input.device)
-        output.copy_(scaled.to(output.dtype))
-
-
-def _vllm_native(output, input, scale=1.0, kv_dtype="fp8"):
-    _NATIVE(output, input, scale, kv_dtype)
+def _native_op():
+    return workloads.usable_native(flaggems_vllm.device)
 
 
 def _gems(output, input, scale=1.0, kv_dtype="fp8"):
     flaggems_vllm.convert_fp8(output, input, scale, kv_dtype)
-
-
-def _select_ops():
-    if _NATIVE is None:
-        return _torch_reference, _gems
-    return _vllm_native, _gems
 
 
 # -----------------------------------------------------------------------------
@@ -103,6 +86,15 @@ class ConvertFp8Benchmark(base.Benchmark):
         self.binding = None
         self.current_dtype = None
         self.verified = set()
+        if self.torch_op is None:
+            # No usable in-process vLLM baseline: report FlagGems latency only;
+            # --base-data can still provide the normalized vs-base speedup.
+            self.metrics = [
+                metric
+                for metric in self.metrics
+                if metric not in ("latency_base", "speedup")
+            ]
+            self.to_bench_metrics = self.metrics
 
     def set_shapes(self, shape_file_path=None):
         # Shape files describe plain tensor shapes; direction is part of the
@@ -201,17 +193,10 @@ class ConvertFp8Benchmark(base.Benchmark):
 
 @pytest.mark.convert_fp8
 def test_convert_fp8():
-    baseline_op, gems_op = _select_ops()
-    if baseline_op is _torch_reference:
-        print(
-            "[convert_fp8] vLLM native kernel unavailable "
-            f"({workloads.NATIVE_UNAVAILABLE_REASON}); "
-            "baseline is torch FP8 cast expression"
-        )
     bench = ConvertFp8Benchmark(
         op_name=workloads.OP_NAME,
-        torch_op=baseline_op,
-        gems_op=gems_op,
+        torch_op=_native_op(),
+        gems_op=_gems,
         dtypes=workloads.DTYPES,
         is_inplace=workloads.IS_INPLACE,
     )

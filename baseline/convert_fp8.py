@@ -100,6 +100,42 @@ def native():
     return launch
 
 
+def _device_type(device):
+    try:
+        return torch.device(device).type
+    except (RuntimeError, TypeError, ValueError):
+        return str(device).split(":", 1)[0]
+
+
+def usable_native(device=None):
+    """Return the vLLM native callable when runnable on this CUDA device."""
+    global NATIVE_UNAVAILABLE_REASON
+    target = "cuda" if device is None else device
+    if _device_type(target) != "cuda":
+        if NATIVE_UNAVAILABLE_REASON is None:
+            NATIVE_UNAVAILABLE_REASON = (
+                f"{NATIVE_MODULE}.{NATIVE_NAME}: native requires CUDA device, "
+                f"got {target}"
+            )
+        return None
+    op = native()
+    if op is None:
+        return None
+    try:
+        src = torch.ones((1,), dtype=torch.float16, device=target)
+        dst = torch.empty((1,), dtype=torch.uint8, device=target)
+        op(dst, src)
+        torch.cuda.synchronize()
+    except Exception as exc:
+        NATIVE_UNAVAILABLE_REASON = (
+            f"{NATIVE_MODULE}.{NATIVE_NAME}: native probe failed: "
+            f"{type(exc).__name__}: {exc}"
+        )
+        return None
+    NATIVE_UNAVAILABLE_REASON = None
+    return op
+
+
 def grid():
     """One binding per (direction, shape), fp8 side stored as uint8."""
     return [
@@ -152,7 +188,7 @@ def config(binding, dtype):
     dst = {
         "shape": shape,
         "dtype": dst_dtype,
-        "note": "原地写入的 FP8/浮点目标 tensor",
+        "note": "in-place FP8/float destination tensor",
     }
     return {
         "inputs": {

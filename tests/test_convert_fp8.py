@@ -39,7 +39,18 @@ _SYNC = flaggems_vllm.runtime.torch_device_fn.synchronize
 FLOAT_DTYPES = [dt for dt in workloads.DTYPES if dt in utils.FLOAT_DTYPES]
 FP8_E4M3FN = torch.float8_e4m3fn
 STORAGE_DTYPES = [torch.uint8, FP8_E4M3FN]
-_NATIVE = workloads.native()
+
+_NATIVE_OP = None
+_NATIVE_RESOLVED = False
+
+
+def _native_op():
+    global _NATIVE_OP, _NATIVE_RESOLVED
+    if not _NATIVE_RESOLVED:
+        _NATIVE_OP = workloads.usable_native(DEVICE)
+        _NATIVE_RESOLVED = True
+    return _NATIVE_OP
+
 
 SMALL_SHAPES = ((), (7,), (33, 5), (1, 256))
 MEDIUM_SHAPES = ((17, 129), (128, 256))
@@ -326,7 +337,8 @@ def test_rejects_invalid_tensor_arguments():
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 @pytest.mark.parametrize("scale", [1.0, 2.0, -0.5, 3.5])
 def test_matches_vllm_native_quantize(dtype, scale):
-    if _NATIVE is None:
+    native = _native_op()
+    if native is None:
         pytest.skip(workloads.NATIVE_UNAVAILABLE_REASON or "vLLM native unavailable")
     generator = torch.Generator(device=DEVICE).manual_seed(5)
     values = _random_float((5, 129), dtype, generator)
@@ -339,7 +351,7 @@ def test_matches_vllm_native_quantize(dtype, scale):
         flaggems_vllm.convert_fp8(
             _as_storage(ours_bits, storage_dtype), values, scale, "fp8"
         )
-        _NATIVE(_as_storage(theirs_bits, storage_dtype), values, scale, "fp8")
+        native(_as_storage(theirs_bits, storage_dtype), values, scale, "fp8")
         _SYNC()
         utils.gems_assert_equal(ours_bits, utils.to_reference(theirs_bits))
 
@@ -348,13 +360,14 @@ def test_matches_vllm_native_quantize(dtype, scale):
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 @pytest.mark.parametrize("scale", [1.0, 2.0, -0.5, 3.5])
 def test_matches_vllm_native_dequantize(dtype, scale):
-    if _NATIVE is None:
+    native = _native_op()
+    if native is None:
         pytest.skip(workloads.NATIVE_UNAVAILABLE_REASON or "vLLM native unavailable")
     bits = ALL_BYTES.to(DEVICE)
     for storage_dtype in STORAGE_DTYPES:
         ours = torch.empty(256, dtype=dtype, device=DEVICE)
         theirs = torch.empty(256, dtype=dtype, device=DEVICE)
         flaggems_vllm.convert_fp8(ours, _as_storage(bits, storage_dtype), scale, "fp8")
-        _NATIVE(theirs, _as_storage(bits, storage_dtype), scale, "fp8")
+        native(theirs, _as_storage(bits, storage_dtype), scale, "fp8")
         _SYNC()
         utils.gems_assert_equal(ours, utils.to_reference(theirs), equal_nan=True)
