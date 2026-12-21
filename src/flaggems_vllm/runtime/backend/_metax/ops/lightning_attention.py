@@ -24,11 +24,13 @@ import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm.ops._lightning_attention import (
+from flaggems_vllm.ops.lightning_attention import (
     _chunk_summary,
-    _decode_kernel,
+    _final_snapshot,
+    _launch_decode,
     _prepare_prefix,
     _scan_chunks,
+    _validate_decode,
 )
 
 
@@ -104,6 +106,7 @@ def _chunk_output(
             tl.store(hist, state, e[None, :] < E)
             tail = tl.exp(-slope * tl.maximum(T - 1 - row, 0))
             final = tl.dot(tl.trans(k), v * tail[:, None]) + tl.exp(-slope * T) * state
+            final = _final_snapshot(final, Prefix, HAS_INITIAL)
             tl.store(hist + D * E, final, e[None, :] < E)
         else:
             state = tl.load(
@@ -115,7 +118,7 @@ def _chunk_output(
             cross = tl.dot(q, state, cross)
     age = row[:, None] - row[None, :]
     causal = tl.where(age >= 0, tl.exp(-slope * tl.maximum(age, 0)) * scores, 0.0)
-    y = tl.dot(causal, v) + tl.exp(-slope * row)[:, None] * cross
+    y = tl.dot(causal, v) + tl.exp(-slope * (row + 1))[:, None] * cross
     tl.store(
         Output + (bh * T + t[:, None]) * E + e[None, :],
         y,
@@ -130,7 +133,7 @@ def lightning_attention(q, k, v, ed, block_size=256, kv_history=None):
     has_initial = kv_history is not None
     with torch.cuda.device(q.device):
         y, hist, si, ss = _prepare_prefix(q, k, v, ed, kv_history)
-        if t <= 1:
+        if not b or not h or t <= 1:
             return y, hist
 
         chunk_size = min(64, max(16, triton.next_power_of_2(t)))
@@ -215,8 +218,8 @@ def lightning_attention(q, k, v, ed, block_size=256, kv_history=None):
 
 def lightning_attention_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_SIZE=32):
     """Update active slots in place and return contiguous [B, H * D] output."""
-    b, h, t, d = q.shape
-    assert t == 1 and k.shape == q.shape and v.shape == q.shape
+    _validate_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_SIZE, "cuda")
+    b, h, _, d = q.shape
     if d not in (64, 128):
         raise NotImplementedError(
             f"MetaX Lightning Attention supports head dim 64 or 128, got {d}"
@@ -230,25 +233,5 @@ def lightning_attention_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_S
     else:
         tile = min(BLOCK_SIZE, 16 if b * h * (d // 32) < sms else 32)
         num_warps = 1
-    out = torch.empty((b, h * d), dtype=q.dtype, device=q.device)
     with torch.cuda.device(q.device):
-        _decode_kernel[(triton.cdiv(d, tile), h, b)](
-            q,
-            k,
-            v,
-            slope_rate,
-            slot_idx,
-            kv_caches,
-            out,
-            h,
-            d,
-            q.stride(),
-            k.stride(),
-            v.stride(),
-            kv_caches.stride(),
-            slope_rate.view(-1).stride(0),
-            slot_idx.stride(0),
-            tile,
-            num_warps=num_warps,
-        )
-    return out
+        return _launch_decode(q, k, v, kv_caches, slope_rate, slot_idx, tile, num_warps)

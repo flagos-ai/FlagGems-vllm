@@ -98,15 +98,9 @@ THEAD_MEGAPREATTENTION_SOURCES = (
 )
 
 
-LIGHTNING_ATTENTION_SOURCES = (
-    "src/flaggems_vllm/ops/_lightning_attention.py",
-    "src/flaggems_vllm/runtime/backend/_ascend/ops/lightning_attention.py",
-    "src/flaggems_vllm/runtime/backend/_hygon/ops/lightning_attention.py",
-    "src/flaggems_vllm/runtime/backend/_metax/ops/lightning_attention.py",
+MTHREADS_LIGHTNING_ATTENTION_SOURCES = (
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/lightning_attention_decode.py",
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/lightning_attention_prefill.py",
-    "src/flaggems_vllm/runtime/backend/_nvidia/hopper/ops/lightning_attention.py",
-    "src/flaggems_vllm/runtime/backend/_thead/ops/lightning_attention.py",
 )
 
 MARLIN_BACKEND_SOURCES = {
@@ -133,8 +127,8 @@ MARLIN_BENCHMARKS = {
 # Some existing tests do not follow the source-stem naming convention.
 EXPLICIT_SOURCE_TO_TESTS = {
     **{
-        source: ["tests/test_linear_attention.py"]
-        for source in LIGHTNING_ATTENTION_SOURCES
+        source: ["tests/test_lightning_attention.py"]
+        for source in MTHREADS_LIGHTNING_ATTENTION_SOURCES
     },
     "src/flaggems_vllm/runtime/backend/_ascend/ops/_dsv41_o_proj_prefill.py": [
         "tests/test_dsv41_o_proj.py",
@@ -472,8 +466,8 @@ EXPLICIT_SOURCE_TO_TESTS = {
 # Same for benchmarks: keep explicit entries only for non-standard names that cannot be inferred from the source stem.
 EXPLICIT_SOURCE_TO_BENCHMARKS = {
     **{
-        source: ["benchmark/test_linear_attention.py"]
-        for source in LIGHTNING_ATTENTION_SOURCES
+        source: ["benchmark/test_lightning_attention.py"]
+        for source in MTHREADS_LIGHTNING_ATTENTION_SOURCES
     },
     "src/flaggems_vllm/runtime/backend/_ascend/ops/_dsv41_o_proj_prefill.py": [
         "benchmark/test_dsv41_o_proj.py",

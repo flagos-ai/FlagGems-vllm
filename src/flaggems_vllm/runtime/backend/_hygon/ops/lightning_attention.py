@@ -5,6 +5,12 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.ops.lightning_attention import (
+    _final_snapshot,
+    _prepare_prefix,
+    _validate_decode,
+    _validate_prefix,
+)
 from flaggems_vllm.runtime import torch_device_fn
 
 
@@ -26,7 +32,6 @@ def _block_state(
     BD: tl.constexpr,
     BE: tl.constexpr,
     HAS_INITIAL: tl.constexpr,
-    STATE_TYPE: tl.constexpr,
 ):
     bh = tl.program_id(2).to(tl.int64)
     block = tl.program_id(1)
@@ -58,7 +63,9 @@ def _block_state(
         out = HISTORY + bh * 2 * D * E + offset
         tl.store(out, prev, dv[None, :] < E)
         state += tl.exp(-slope * count) * prev
-        tl.store(out + D * E, state.to(STATE_TYPE).to(tl.float32), dv[None, :] < E)
+        tl.store(
+            out + D * E, _final_snapshot(state, INITIAL, HAS_INITIAL), dv[None, :] < E
+        )
     else:
         tl.store(
             UPDATES + (bh * tl.cdiv(T, CHUNK) + block) * D * E + offset,
@@ -80,7 +87,6 @@ def _prefix_state(
     CHUNK: tl.constexpr,
     B: tl.constexpr,
     HAS_INITIAL: tl.constexpr,
-    STATE_TYPE: tl.constexpr,
 ):
     bh = tl.program_id(1).to(tl.int64)
     col = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
@@ -105,7 +111,7 @@ def _prefix_state(
             )
             add = tl.exp(-slope * tl.maximum(0, tl.minimum(left, CHUNK))) * add + term
         state = tl.exp(-slope * tl.minimum(256, T - block * 256)) * state + add
-    tl.store(out + NB * DE, state.to(STATE_TYPE).to(tl.float32), col < DE)
+    tl.store(out + NB * DE, _final_snapshot(state, INITIAL, HAS_INITIAL), col < DE)
 
 
 @triton.jit
@@ -147,15 +153,15 @@ def _prefill_output(
         0,
     )
     slope = tl.load(S + bh % H).to(tl.float32)
-    # At an internal segment boundary, the last KV update is one token old.
-    # The snapshot at the public 256-token boundary starts at age zero.
+    # Reconstruct the state immediately before this segment. Its first
+    # query decays all previous contributions once (vLLM #61735).
     if CHUNK != 256:
         prev *= tl.exp(-slope * (segment * CHUNK))
         for j in range(segment):
             base = (bh * tl.cdiv(T, CHUNK) + block * (256 // CHUNK) + j) * D * E
             add = tl.load(UPDATES + base + kv_offset, dv[None, :] < E, 0)
-            prev += tl.exp(-slope * ((segment - 1 - j) * CHUNK + 1)) * add
-    total = tl.dot(q, prev) * tl.exp(-slope * pos)[:, None]
+            prev += tl.exp(-slope * ((segment - 1 - j) * CHUNK)) * add
+    total = tl.dot(q, prev) * tl.exp(-slope * (pos + 1))[:, None]
     for j in range(sub + 1):
         other = j * BT + tl.arange(0, BT)
         k = tl.load(
@@ -183,55 +189,26 @@ def lightning_attention(q, k, v, ed, block_size=256, kv_history=None):
 
     Like vLLM v0.24.0, the block_size argument does not change this interval.
     """
-    if q.ndim != 4 or q.shape != k.shape or v.ndim != 4 or q.shape[:3] != v.shape[:3]:
-        raise ValueError("expected q, k, v in [batch, heads, tokens, features] layout")
+    _validate_prefix(q, k, v, ed, kv_history, "cuda")
     b, h, t, d = q.shape
     e = v.shape[-1]
-    if d not in (64, 128):
-        raise NotImplementedError("Hygon prefill requires query width 64 or 128")
-    if e < 1:
-        raise ValueError("Hygon prefill requires positive value width")
-    types = (torch.float32, torch.float16, torch.bfloat16)
-    if q.dtype not in types or k.dtype != q.dtype or v.dtype != q.dtype:
-        raise ValueError("q, k, v must have matching FP16, BF16 or FP32 dtype")
-    if ed.numel() != h or ed.dtype not in types:
-        raise ValueError("expected one floating-point decay rate per head")
-    if kv_history is not None and (
-        kv_history.shape != (b, h, d, e) or kv_history.dtype not in types
-    ):
-        raise ValueError(
-            "expected a floating-point history with shape [batch, heads, d, e]"
-        )
-    tensors = (k, v, ed) if kv_history is None else (k, v, ed, kv_history)
-    if q.device.type != "cuda" or any(x.device != q.device for x in tensors):
-        raise ValueError("all inputs must be on the same Hygon device")
-    nb = triton.cdiv(t, 256)
-    output = torch.empty((b, h, t, e), dtype=q.dtype, device=q.device)
-    history = torch.empty((b, h, nb + 1, d, e), dtype=torch.float32, device=q.device)
-    if not t:
-        if kv_history is None:
-            history.zero_()
-        else:
-            history[:, :, 0].copy_(kv_history)
-    if not (b and h and t):
-        return output, history
-    q, k, v, ed = (x.contiguous() for x in (q, k, v, ed))
-    initial = kv_history.contiguous() if kv_history is not None else history
-    state_type = {
-        torch.float32: tl.float32,
-        torch.float16: tl.float16,
-        torch.bfloat16: tl.bfloat16,
-    }[initial.dtype]
-    # Separate the long-sequence KV updates into half blocks so each query
-    # attends directly to at most 128 tokens, in full FP32 precision.
-    chunk, state_tile, output_tile = (128, 64, 128) if t >= 2048 else (256, 32, 64)
-    segments = triton.cdiv(t, chunk)
-    updates = (
-        torch.empty((b, h, segments, d, e), dtype=torch.float32, device=q.device)
-        if nb > 1
-        else history
-    )
+    ed = ed.contiguous()
     with torch_device_fn.device(q.device):
+        output, history, _, _ = _prepare_prefix(q, k, v, ed, kv_history)
+        if not b or not h or t <= 1:
+            return output, history
+        nb = history.shape[2] - 1
+        q, k, v = (x.contiguous() for x in (q, k, v))
+        initial = kv_history.contiguous() if kv_history is not None else history
+        # Separate the long-sequence KV updates into half blocks so each query
+        # attends directly to at most 128 tokens, in full FP32 precision.
+        chunk, state_tile, output_tile = (128, 64, 128) if t >= 2048 else (256, 32, 64)
+        segments = triton.cdiv(t, chunk)
+        updates = (
+            torch.empty((b, h, segments, d, e), dtype=torch.float32, device=q.device)
+            if nb > 1
+            else history
+        )
         _block_state[
             (triton.cdiv(d, state_tile) * triton.cdiv(e, state_tile), segments, b * h)
         ](
@@ -251,7 +228,6 @@ def lightning_attention(q, k, v, ed, block_size=256, kv_history=None):
             state_tile,
             state_tile,
             kv_history is not None,
-            state_type,
         )
         if nb > 1:
             _prefix_state[(triton.cdiv(d * e, 256), b * h)](
@@ -266,7 +242,6 @@ def lightning_attention(q, k, v, ed, block_size=256, kv_history=None):
                 chunk,
                 256,
                 kv_history is not None,
-                state_type,
             )
         _prefill_output[(triton.cdiv(t, 32), triton.cdiv(e, output_tile), b * h)](
             q,
@@ -316,7 +291,6 @@ def _decode(
     cols = tile * COLS + tl.arange(0, COLS)
     output = Out + (batch * H + head) * D + cols
     slot = tl.load(Slots + batch * IS).to(tl.int64)
-    tl.device_assert(slot < CACHE_ROWS, "slot exceeds KV cache capacity")
     if (slot < 0) | (slot >= CACHE_ROWS):
         tl.store(output, 0, cols < D)
         return
@@ -346,29 +320,11 @@ def _decode(
 def lightning_attention_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_SIZE=32):
     """Update distinct live cache slots in-place and return [batch, heads * dim].
 
-    Negative slot indices denote padding. Live indices must be below the cache
-    capacity. BLOCK_SIZE is accepted for vLLM compatibility.
+    Slots outside the cache range return zeros without updating the cache.
+    BLOCK_SIZE is accepted for vLLM compatibility.
     """
-    batch, heads, tokens, dim = q.shape
-    if tokens != 1 or k.shape != q.shape or v.shape != q.shape:
-        raise ValueError("decode expects matching [batch, heads, 1, dim] q, k and v")
-    if kv_caches.shape[1:] != (heads, dim, dim):
-        raise ValueError("cache must have shape [slots, heads, dim, dim]")
-    if slot_idx.ndim != 1 or slot_idx.numel() != batch or slope_rate.numel() != heads:
-        raise ValueError("decode requires one slot per sequence and one slope per head")
-    if any(x.device != q.device for x in (k, v, kv_caches, slope_rate, slot_idx)):
-        raise ValueError("decode tensors must share a device")
-    if q.device.type != "cuda":
-        raise NotImplementedError("Hygon decode requires an accelerator")
-    supported = (torch.float16, torch.bfloat16, torch.float32)
-    if any(x.dtype not in supported for x in (q, k, v, kv_caches, slope_rate)):
-        raise NotImplementedError("decode supports float16, bfloat16 and float32")
-    if slot_idx.dtype not in (torch.int32, torch.int64):
-        raise TypeError("slot indices must be int32 or int64")
-    if BLOCK_SIZE <= 0:
-        raise ValueError("BLOCK_SIZE must be positive")
-    if dim > 512:
-        raise NotImplementedError("Hygon decode supports head dimensions up to 512")
+    _validate_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_SIZE, "cuda")
+    batch, heads, _, dim = q.shape
     output = torch.empty((batch, heads * dim), device=q.device, dtype=q.dtype)
     if batch == 0 or heads == 0 or dim == 0:
         return output

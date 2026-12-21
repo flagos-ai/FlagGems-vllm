@@ -17,16 +17,16 @@
 import gc
 import json
 import statistics
-import time
 
 import pytest
 import torch
 
 import flaggems_vllm
+from benchmark.base import Benchmark, do_bench_cudagraph
 from benchmark.conftest import update_result
 from flaggems_vllm.runtime import torch_device_fn
-from tests.test_linear_attention import configure_metax_prefill  # noqa: F401
-from tests.test_linear_attention import (
+from tests.test_lightning_attention import configure_metax_prefill  # noqa: F401
+from tests.test_lightning_attention import (
     DECODE_CASES,
     IS_ASCEND,
     IS_MTHREADS,
@@ -36,7 +36,6 @@ from tests.test_linear_attention import (
     assert_relative,
     case_id,
     make_decode_inputs,
-    make_graph,
     make_initial,
     make_qkv,
     make_slope,
@@ -55,61 +54,30 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _measure(fns, reset, repeats, mode, warmup, rounds):
-    graphs = {}
-    for name, fn in fns.items():
-        if reset:
-            reset()
-        for _ in range(warmup):
-            fn()
-        if mode == "cudagraph" and reset:
-            reset()
-        torch_device_fn.synchronize()
-        if mode == "cudagraph":
-            graph = make_graph()
-            with torch_device_fn.graph(graph):
-                for _ in range(repeats[name]):
-                    fn()
-            graphs[name] = graph
-    for graph in graphs.values():
-        if reset:
-            reset()
-        for _ in range(1 if IS_THEAD else 3):
-            graph.replay()
-    torch_device_fn.synchronize()
+class LightningAttentionBenchmark(Benchmark):
+    """Time a provider on a fixed input, with state restoration between replays."""
 
-    samples = {name: [] for name in fns}
-    for round_idx in range(rounds):
-        order = list(fns)
-        shift = round_idx % len(order)
-        order = order[shift:] + order[:shift]
-        if len(order) > 2 and round_idx % 2:
-            order.reverse()
-        for name in order:
-            if reset:
-                reset()
-            fn = fns[name]
-            if mode == "operator":
-                torch_device_fn.synchronize()
-                start = time.perf_counter_ns()
-                for _ in range(repeats[name]):
-                    fn()
-                torch_device_fn.synchronize()
-                elapsed_us = (time.perf_counter_ns() - start) / 1000
-            else:
-                begin = torch_device_fn.Event(enable_timing=True)
-                end = torch_device_fn.Event(enable_timing=True)
-                begin.record()
-                if graphs:
-                    graphs[name].replay()
-                else:
-                    for _ in range(repeats[name]):
-                        fn()
-                end.record()
-                end.synchronize()
-                elapsed_us = begin.elapsed_time(end) * 1000
-            samples[name].append(elapsed_us / repeats[name])
-    return samples
+    def samples_us(self, reset, calls, mode, warmup, rounds):
+        if reset is not None:
+            reset()
+        if mode != "cudagraph":
+            return [self.get_latency(self.torch_op) * 1000]
+
+        # Amortize graph launch overhead. Decode mutates a single cache across
+        # the captured steps, starting each timed replay from the same inputs.
+        def run_steps():
+            for _ in range(calls - 1):
+                self.torch_op()
+            return self.torch_op()
+
+        latencies = do_bench_cudagraph(
+            run_steps,
+            replay_count=rounds,
+            warmup_replay_count=warmup,
+            before_replay=reset,
+            return_mode="all",
+        )
+        return [ms * 1000 / calls for ms in latencies]
 
 
 @torch.inference_mode()
@@ -155,9 +123,7 @@ def benchmark_case(
         for name, (prefix, _) in candidates.items():
             fns[name] = lambda prefix=prefix: prefix(q, k, v, slope, kv_history=initial)
         calls = 12 if case.t < 4096 else 6
-        if IS_ASCEND:
-            calls = 8 if case.t <= 1024 else 3
-        elif IS_THEAD:
+        if IS_THEAD:
             calls = 4 if case.t <= 256 else 1
             expected, expected_states = fns["torch"]()
             for name in candidates:
@@ -179,34 +145,19 @@ def benchmark_case(
         def reset():
             live_cache.copy_(initial)
 
-        if IS_THEAD:
+        if IS_THEAD or include_torch:
+            # All benchmark slots are active and distinct.
             indices = slots.long()
 
             def torch_decode():
                 old = cache.index_select(0, indices).float()
                 state = torch.exp(-slope.reshape(1, -1, 1, 1)) * old
-                state = state + k[:, :, 0, :, None] * v[:, :, 0, None, :]
-                out = (q @ state).reshape(case.b, -1)
+                state = (
+                    state + k[:, :, 0, :, None].float() * v[:, :, 0, None, :].float()
+                )
+                out = (q.float() @ state).reshape(case.b, -1).to(q.dtype)
                 cache.index_copy_(0, indices, state.to(cache.dtype))
                 return out
-
-            fns["torch"] = torch_decode
-        elif include_torch:
-            rows = (slots >= 0).nonzero().flatten()
-            ids = slots.index_select(0, rows).long()
-
-            def torch_decode():
-                state = cache.index_select(0, ids).float()
-                ks = k.index_select(0, rows)[:, :, 0, :, None].float()
-                vs = v.index_select(0, rows)[:, :, 0, None, :].float()
-                state = torch.exp(-slope.reshape(1, -1, 1, 1)) * state + ks * vs
-                cache.index_copy_(0, ids, state.to(cache.dtype))
-                product = q.index_select(0, rows).float() @ state
-                y = q.new_zeros((case.b, case.h * case.d))
-                y.index_copy_(
-                    0, rows, product.reshape(rows.numel(), case.h * case.d).to(q.dtype)
-                )
-                return y
 
             fns["torch"] = torch_decode
         if not IS_THEAD:
@@ -232,7 +183,13 @@ def benchmark_case(
     repeats = dict.fromkeys(fns, calls)
     if "hygon" not in candidates and "torch" in fns and getattr(case, "t", 1) >= 512:
         repeats["torch"] = 1
-    samples = _measure(fns, reset, repeats, mode, warmup, rounds)
+    op = "lightning_attention" if phase == "prefix" else "lightning_attention_decode"
+    samples = {
+        name: LightningAttentionBenchmark(op, fn).samples_us(
+            reset, repeats[name], mode, warmup, rounds
+        )
+        for name, fn in fns.items()
+    }
     times = {name: statistics.median(values) for name, values in samples.items()}
     provider = next(iter(candidates))
     row = dict(
@@ -241,21 +198,21 @@ def benchmark_case(
         shape=list(q.shape),
         dtype=str(case.dtype).split(".")[-1],
         state_dtype=str(case.state_dtype).split(".")[-1],
-        timing="device_event" if mode == "kernel" else mode,
+        timing=mode,
         baseline=baseline,
         latency_base=times[baseline] / 1000,
         latency=times[provider] / 1000,
         speedup=times[baseline] / times[provider],
         phase=phase,
         group=case.group,
-        median_us=times,
     )
     if not IS_THEAD:
         row[f"vllm_over_{provider}"] = row["speedup"]
     row[f"torch_over_{provider}"] = (
         times["torch"] / times[provider] if "torch" in times else None
     )
-    if provider == "hygon" or IS_MTHREADS:
+    row["median_us" if mode == "cudagraph" else "latency_us"] = times
+    if mode == "cudagraph" and (provider == "hygon" or IS_MTHREADS):
         row.update(calls_per_replay=calls, samples_us=samples)
     return row
 
@@ -286,10 +243,7 @@ def test_lightning_attention_benchmark(case, request):
         mode = request.config.getoption("--mode")
         if mode == "wrapper" or (IS_ASCEND and mode == "cudagraph"):
             pytest.skip(f"unsupported timing mode: {mode}")
-        if IS_ASCEND:
-            warmup = 3
-            rounds = 9 if isinstance(case, PrefixCase) else 11
-        else:
+        if mode == "cudagraph":
             warmup = min(int(request.config.getoption("--warmup")), 20)
             rounds = int(request.config.getoption("--iter"))
             assert warmup >= 1 and rounds >= 1

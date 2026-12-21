@@ -9,8 +9,13 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.ops.lightning_attention import (
+    _HISTORY_BLOCK,
+    _allocate_prefix,
+    _final_snapshot,
+)
+
 _HEAD_DIM = 128
-_HISTORY_BLOCK = 256
 _MAX_PREFILL_TOKENS = 16384
 _STATE_DTYPES = (torch.float32, torch.bfloat16)
 
@@ -52,7 +57,7 @@ def _short_summary(
     prev = tl.load(Initial + (bh * D + d[:, None]) * E + e[None, :]).to(tl.float32)
     tl.store(History + offset, prev)
     last = prev * tl.exp(-s * count) + acc
-    tl.store(History + offset + D * E, last.to(Initial.dtype.element_ty).to(tl.float32))
+    tl.store(History + offset + D * E, _final_snapshot(last, Initial, True))
 
 
 @triton.jit
@@ -103,7 +108,7 @@ def _short_output(
         scores = tl.dot(q, tl.trans(k)) * decay
         local += tl.dot(scores, v)
     history = tl.load(History + (bh * D + d[:, None]) * E + e[None, :]).to(tl.float32)
-    cross = tl.dot(q, history) * tl.exp(-s * q_row[:, None])
+    cross = tl.dot(q, history) * tl.exp(-s * (q_row[:, None] + 1))
     out = local.to(Out.dtype.element_ty).to(tl.float32) + cross
     tl.store(Out + q_base[:, None] * E + e[None, :], out, q_pos[:, None] < T)
 
@@ -164,43 +169,27 @@ def _compact_prefix(
     parent = tl.load(Initial + bh * STRIDE + offsets).to(tl.float32)
     s = tl.load(S + bh % H)
     step = tl.exp(-s * BT)
-    corr = tl.exp(-s)
-    block_decay = tl.exp(-s * 256)
-    tl.store(dst, parent)
-
-    # Hoist the block-boundary branch out of the 64/128-token inner scan.
+    # Work holds the incoming FP32 state for each tile. Its first query
+    # applies one decay step, including at a public history boundary.
     for block in range(NB - 1):
-        local = tl.full((WIDTH,), 0, tl.float32)
-        from_parent = parent
+        tl.store(dst + block * STRIDE, parent)
         for j in tl.static_range(256 // BT):
             tile = block * (256 // BT) + j
             ptr = src + tile * STRIDE
             summary = tl.load(ptr)
-            if j == 0:
-                tl.store(ptr, from_parent)
-            else:
-                tl.store(ptr, from_parent + local * corr)
-            local = local * step + summary
-            from_parent = from_parent * step
-        parent = parent * block_decay + local
-        tl.store(dst + (block + 1) * STRIDE, parent)
+            tl.store(ptr, parent)
+            parent = parent * step + summary
 
     # Tail is specialized by length. Round only the externally visible state.
-    local = tl.full((WIDTH,), 0, tl.float32)
-    from_parent = parent
+    tl.store(dst + (NB - 1) * STRIDE, parent)
     for j in tl.static_range(NT - (NB - 1) * (256 // BT)):
         tile = (NB - 1) * (256 // BT) + j
         ptr = src + tile * STRIDE
         summary = tl.load(ptr)
-        if j == 0:
-            tl.store(ptr, from_parent)
-        else:
-            tl.store(ptr, from_parent + local * corr)
+        tl.store(ptr, parent)
         n = tl.minimum(T - tile * BT, BT)
-        local = local * tl.exp(-s * n) + summary
-        from_parent = from_parent * step
-    parent = parent * tl.exp(-s * (T - (NB - 1) * 256)) + local
-    tl.store(dst + NB * STRIDE, parent.to(Initial.dtype.element_ty).to(tl.float32))
+        parent = parent * tl.exp(-s * n) + summary
+    tl.store(dst + NB * STRIDE, _final_snapshot(parent, Initial, True))
 
 
 @triton.jit
@@ -237,7 +226,7 @@ def _tile_output(
     weights = tl.exp(tl.where(delta >= 0, -s * delta, -float("inf")))
     local = tl.dot(tl.dot(q, tl.trans(k)) * weights, v)
     state = tl.load(Work + ((bh * (NT + 1) + tile) * D + d[:, None]) * E + e[None, :])
-    cross = tl.dot(q, state) * tl.exp(-s * r[:, None])
+    cross = tl.dot(q, state) * tl.exp(-s * (r[:, None] + 1))
     tl.store(Out + base * E + e[None, :], local + cross, valid)
 
 
@@ -284,7 +273,7 @@ def _split_q_output(
         weights = tl.exp(tl.where(delta >= 0, -s * delta, -float("inf")))
         local += tl.dot(tl.dot(q, tl.trans(k)) * weights, v)
     state = tl.load(Work + ((bh * (NT + 1) + tile) * D + d[:, None]) * E + e[None, :])
-    cross = tl.dot(q, state) * tl.exp(-s * qrow[:, None])
+    cross = tl.dot(q, state) * tl.exp(-s * (qrow[:, None] + 1))
     tl.store(Out + base * E + e[None, :], local + cross, valid)
 
 
@@ -402,10 +391,7 @@ def lightning_attention(q, k, v, ed, block_size=256, kv_history=None):
         raise NotImplementedError(
             "Ascend Prefill inputs or state exceed 32-bit element indexing"
         )
-    history = torch.empty(
-        (b, h, blocks + 1, d, d), dtype=torch.float32, device=q.device
-    )
-    out = torch.empty_like(q, memory_format=torch.contiguous_format)
+    out, history = _allocate_prefix(q, v)
     if not b:
         return out, history
     with _device_guard(q.device):

@@ -17,7 +17,7 @@
 import gc
 import json
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 from unittest.mock import patch
 
 import pytest
@@ -217,14 +217,13 @@ def prefix_reference(q, k, v, slope, initial=None, dtype=torch.float64):
         weight = torch.exp(-slope * age.clamp_min(0)) * (age >= 0)
         qs, ks, vs = (x[:, :, start:stop] for x in (q, k, v))
         inner = ((qs @ ks.transpose(-1, -2)) * weight) @ vs
-        # THead follows vLLM #61735 (decay before the first read). The other
-        # backends read incoming state at power zero at each block boundary.
-        power = row[:, None] + 1 if IS_THEAD else row[:, None]
+        # The first query decays the incoming state once (vLLM #61735).
+        power = row[:, None] + 1
         output.append(inner + (qs @ state) * torch.exp(-slope * power))
         snapshots.append(state)
         tail = torch.exp(-slope * (len(row) - 1 - row[:, None])) * vs
         state = torch.exp(-slope * len(row)) * state + ks.transpose(-1, -2) @ tail
-    if IS_THEAD and initial is not None:
+    if initial is not None:
         state = state.to(initial.dtype).to(dtype)
     snapshots.append(state)
     y = torch.cat(output, dim=2) if output else q.new_empty((b, h, 0, e))
@@ -243,11 +242,8 @@ def decode_reference(q, k, v, cache, slope, slots, dtype=torch.float32):
     state = torch.exp(-slope.to(dtype).reshape(1, -1, 1, 1)) * old
     keys = k[active, :, 0, :, None]
     values = v[active, :, 0, None, :]
-    if IS_THEAD and keys.dtype == torch.bfloat16:
-        outer = (keys * values).to(dtype)
-    else:
-        outer = keys.to(dtype) * values.to(dtype)
-    state = state + outer
+    # Promote both operands before multiplying, including BF16 inputs.
+    state = state + keys.to(dtype) * values.to(dtype)
     result = torch.zeros(
         (q.shape[0], q.shape[1] * q.shape[-1]), device=q.device, dtype=q.dtype
     )
@@ -371,6 +367,7 @@ def test_lightning_prefix(case, record_property, request):
     native_y, native_s = native_prefix(
         native, q.float(), k.float(), v.float(), slope, kv_history=initial
     )
+    native_y = _align_native_decay(native, native_y, native_s, q, slope)
     metrics = dict(
         output=output_error,
         max_snapshot=snapshot_error,
@@ -594,14 +591,12 @@ def test_unsupported_head_dim_raises():
 
 @pytest.mark.lightning_attention
 @pytest.mark.lightning_attention_decode
-@cuda_or_musa
-def test_vllm_read_at_history_boundary():
-    torch.manual_seed(929)
+def test_single_token_prefill_matches_decode():
     device = flaggems_vllm.device
-    q = torch.zeros(1, 1, 1, 64, device=device)
+    q = torch.zeros(1, 1, 1, 128, device=device)
     q[..., 0] = 1
     zero = torch.zeros_like(q)
-    state = torch.zeros(1, 1, 64, 64, device=device)
+    state = torch.zeros(1, 1, 128, 128, device=device)
     state[0, 0, 0, 0] = 4
     slope = -torch.tensor([0.5], device=device).log()
     y, history = flaggems_vllm.lightning_attention(
@@ -610,7 +605,8 @@ def test_vllm_read_at_history_boundary():
     single = flaggems_vllm.lightning_attention_decode(
         q, zero, zero, state, slope, torch.tensor([0], device=device)
     )
-    assert (y.flatten()[0].item(), single[0, 0].item()) == (4, 2)
+    torch.testing.assert_close(y.flatten()[0].cpu(), torch.tensor(2.0))
+    torch.testing.assert_close(y.reshape_as(single), single)
     torch.testing.assert_close(history[:, :, -1], state)
 
 
@@ -630,6 +626,13 @@ def test_vllm_minimax_prefix_and_decode(monkeypatch, state_dtype):
     initial = torch.randn(h, d, d, device=device, dtype=state_dtype)
     expected, actual = initial.clone(), initial.clone()
     prefix = layer.MiniMaxText01LinearKernel.jit_linear_forward_prefix
+    native = pytest.importorskip("vllm.model_executor.layers.lightning_attn")
+
+    def native_forward(q, k, v, ed, block_size, kv_history):
+        y, history = native.lightning_attention(q, k, v, ed, block_size, kv_history)
+        return _align_native_decay(native, y, history, q, ed), history
+
+    monkeypatch.setattr(layer, "lightning_attention", native_forward)
     y0 = prefix(q, k, v, expected, s, 256)
     monkeypatch.setattr(layer, "lightning_attention", flaggems_vllm.lightning_attention)
     y1 = prefix(q, k, v, actual, s, 256)
@@ -648,23 +651,23 @@ def test_vllm_minimax_prefix_and_decode(monkeypatch, state_dtype):
 
 
 @pytest.mark.lightning_attention
-@cuda_or_musa
 def test_block_boundary_and_chunked_continuation():
     device = flaggems_vllm.device
-    q = torch.zeros(1, 1, 257, 64, device=device)
+    q = torch.zeros(1, 1, 257, 128, device=device)
     k, v = torch.zeros_like(q), torch.zeros_like(q)
     q[..., 0] = 1
     k[0, 0, 255, 0] = 1
     v[0, 0, 255, 0] = 8
+    initial = torch.zeros(1, 1, 128, 128, device=device)
+    initial[..., 0, 0] = 4
     s = -torch.tensor([0.5], device=device).log()
-    y, states = flaggems_vllm.lightning_attention(q, k, v, s)
-    assert (
-        y[0, 0, 256, 0].item(),
-        states[0, 0, 1, 0, 0].item(),
-        states[0, 0, 2, 0, 0].item(),
-    ) == (8, 8, 4)
+    y, states = flaggems_vllm.lightning_attention(q, k, v, s, kv_history=initial)
+    torch.testing.assert_close(y[0, 0, ::256, 0].cpu(), torch.tensor([2.0, 4.0]))
+    torch.testing.assert_close(
+        states[0, 0, :, 0, 0].cpu(), torch.tensor([4.0, 8.0, 4.0])
+    )
     first, h1 = flaggems_vllm.lightning_attention(
-        q[:, :, :256], k[:, :, :256], v[:, :, :256], s
+        q[:, :, :256], k[:, :, :256], v[:, :, :256], s, kv_history=initial
     )
     last, h2 = flaggems_vllm.lightning_attention(
         q[:, :, 256:], k[:, :, 256:], v[:, :, 256:], s, kv_history=h1[:, :, -1]
@@ -881,7 +884,6 @@ def _check_ascend_prefill(qkv, slope, initial):
     )
     assert output.dtype == history.dtype == torch.float32
     if initial is not None:
-        want_history[:, :, -1] = want_history[:, :, -1].to(initial.dtype)
         torch.testing.assert_close(initial.cpu(), before, rtol=0, atol=0)
     torch.testing.assert_close(output.cpu().double(), want_output, rtol=1e-3, atol=1e-3)
     torch.testing.assert_close(
@@ -1020,22 +1022,40 @@ def test_prefill_strides_and_continuation(t, with_history):
         )
 
 
-@thead_only
 @pytest.mark.lightning_attention
-def test_prefill_decays_incoming_state_at_block_start():
+@pytest.mark.parametrize("tokens", [1, 256, 257])
+def test_prefill_rounds_only_final_snapshot(tokens):
     device = flaggems_vllm.device
-    q, k, v = [torch.zeros(1, 1, 257, 64, device=device) for _ in range(3)]
+    q, k, v = [torch.zeros(1, 1, tokens, 128, device=device) for _ in range(3)]
     q[..., 0] = 1
-    k[..., 255, 0] = 1
-    v[..., 255, 0] = 4
-    state = torch.zeros(1, 1, 64, 64, dtype=torch.bfloat16, device=device)
-    state[..., 0, 0] = 4
-    slope = -torch.tensor([0.5], device=device).log()
+    # The update survives FP32 accumulation but disappears on BF16 writeback.
+    k[..., 0, 0] = 1
+    v[..., 0, 0] = 1 / 512
+    state = torch.zeros(1, 1, 128, 128, dtype=torch.bfloat16, device=device)
+    state[..., 0, 0] = 1
+    slope = torch.zeros(1, device=device)
     out, history = flaggems_vllm.lightning_attention(q, k, v, slope, kv_history=state)
-    torch.testing.assert_close(out[0, 0, [0, 256], 0].cpu(), torch.tensor([2.0, 2.0]))
-    torch.testing.assert_close(
-        history[0, 0, :, 0, 0].cpu(), torch.tensor([4.0, 4.0, 2.0])
-    )
+    assert history.dtype == torch.float32
+    assert out[0, 0, -1, 0].item() == 1 + 1 / 512
+    assert history[0, 0, -1, 0, 0].item() == 1
+    if tokens > 256:
+        assert history[0, 0, 1, 0, 0].item() == 1 + 1 / 512
+
+
+@pytest.mark.lightning_attention_decode
+def test_decode_invalid_slots_leave_guard_rows_untouched():
+    device = flaggems_vllm.device
+    q = torch.ones(3, 1, 1, 128, device=device)
+    # Surround the two valid slots with storage so off-by-one writes are visible.
+    pool = torch.zeros(4, 1, 128, 128, device=device)
+    slots = torch.tensor([-1, 2, 1], device=device, dtype=torch.int32)
+    slope = torch.zeros(1, device=device)
+    out = flaggems_vllm.lightning_attention_decode(q, q, q, pool[1:3], slope, slots)
+    expected = torch.zeros_like(pool)
+    expected[2].fill_(1)
+    torch.testing.assert_close(pool, expected, rtol=0, atol=0)
+    assert torch.count_nonzero(out[:2]).item() == 0
+    assert torch.all(out[2] == 128).item()
 
 
 @thead_only
@@ -1103,13 +1123,12 @@ def test_decode_graph_reads_current_slots_and_state():
         assert_relative(cache, expected, 2e-4)
 
 
-@thead_only
 @pytest.mark.lightning_attention_decode
 def test_decode_output_precedes_cache_rounding():
     device = flaggems_vllm.device
-    q, k, v = [torch.zeros(1, 1, 1, 64, device=device) for _ in range(3)]
+    q, k, v = [torch.zeros(1, 1, 1, 128, device=device) for _ in range(3)]
     q[..., 0], k[..., 0], v[..., 0] = 1, 1, 1 / 256
-    cache = torch.zeros(1, 1, 64, 64, device=device, dtype=torch.bfloat16)
+    cache = torch.zeros(1, 1, 128, 128, device=device, dtype=torch.bfloat16)
     cache[..., 0, 0] = 1
     slope = torch.zeros(1, device=device)
     slots = torch.zeros(1, dtype=torch.int32, device=device)
@@ -1167,9 +1186,9 @@ def test_prefill_graph_reads_current_history_and_qkv():
         assert_relative(history, snapshots, 5e-4)
 
 
-@thead_only
+@pytest.mark.skipif(IS_ASCEND, reason="Ascend requires FP32 Q/K/V")
 @pytest.mark.lightning_attention_decode
-def test_decode_bfloat16_outer_product_rounding():
+def test_decode_bfloat16_outer_product_in_fp32():
     device = flaggems_vllm.device
     q, k, v = [
         torch.zeros(1, 1, 1, 64, device=device, dtype=torch.bfloat16) for _ in range(3)
@@ -1180,7 +1199,7 @@ def test_decode_bfloat16_outer_product_rounding():
     slope = torch.zeros(1, device=device)
     slots = torch.zeros(1, dtype=torch.int32, device=device)
     flaggems_vllm.lightning_attention_decode(q, k, v, cache, slope, slots)
-    assert cache[0, 0, 0, 0].item() == 1 + 2 / 128
+    assert cache[0, 0, 0, 0].item() == (129 / 128) ** 2
 
 
 # From vLLM v0.24.0 (Apache-2.0, copyright the vLLM contributors).
@@ -1254,3 +1273,36 @@ def native_prefix(native, q, k, v, slope, kv_history):
         with patch.object(native, "_fwd_kv_reduce", _fwd_kv_reduce):
             return native.lightning_attention(q, k, v, slope, kv_history=kv_history)
     return native.lightning_attention(q, k, v, slope, kv_history=kv_history)
+
+
+@lru_cache(maxsize=None)
+def _native_needs_decay_fix(native, device):
+    """Probe behavior because the vLLM #61735 fix may be backported."""
+    q = torch.zeros(1, 1, 2, 64, device=device)
+    q[..., 0] = 1
+    zero = torch.zeros_like(q)
+    initial = torch.ones(1, 1, 64, 64, device=device)
+    slope = -torch.tensor([0.5], device=device).log()
+    y, _ = native.lightning_attention(q, zero, zero, slope, kv_history=initial)
+    first = y[0, 0, 0, 0].item()
+    if first == pytest.approx(1.0):
+        return True
+    assert first == pytest.approx(0.5)
+    return False
+
+
+def _align_native_decay(native, y, history, q, slope):
+    """Correct only the incoming-state term of older vLLM for accuracy checks."""
+    if not _native_needs_decay_fix(native, q.device):
+        return y
+    # vLLM before #61735 uses decay**row instead of decay**(row + 1).
+    # Use its own unmodified snapshots. Keep this correction out of timing.
+    result = y.cpu().clone()
+    slope = slope.cpu().reshape(1, -1, 1, 1)
+    delta = torch.exp(-slope * torch.arange(256)[:, None]) * torch.expm1(-slope)
+    history = history.cpu()
+    for i, block in enumerate(q.cpu().split(256, dim=2)):
+        length = block.shape[2]
+        correction = (block @ history[:, :, i]) * delta[:, :, :length]
+        result[:, :, i * 256 : i * 256 + length] += correction
+    return result.to(y.device)

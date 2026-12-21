@@ -84,21 +84,13 @@ if _triton_version_utils.has_triton_tle(3, 6, 0):
 
         __all__.extend(["create_megagate_context", "megagate"])
 
-if _triton_version_utils.has_triton_tle_attrs(
-    (
-        "gpu.BlockEncoding",
-        "gpu.alloc",
-        "gpu.smem",
-        "gpu.wgmma",
-        "gpu.wgmma_wait",
-        "gpu.set_layout",
-    ),
-    major=3,
-    minor=6,
-):
-    from flaggems_vllm.runtime.backend._nvidia.hopper.ops.lightning_attention import (
-        lightning_attention,
-        lightning_attention_decode,
-    )
+    if _triton_version_utils.supports_tle_primitives(
+        ("gpu.alloc", "gpu.wgmma", "gpu.wgmma_wait", "gpu.set_layout"),
+        ("gpu.BlockEncoding", "gpu.smem"),
+    ):
+        from flaggems_vllm.runtime.backend._nvidia.hopper.ops.lightning_attention import (
+            lightning_attention,
+            lightning_attention_decode,
+        )
 
-    __all__ += ["lightning_attention", "lightning_attention_decode"]
+        __all__ += ["lightning_attention", "lightning_attention_decode"]

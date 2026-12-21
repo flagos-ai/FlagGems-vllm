@@ -20,7 +20,13 @@ import torch
 import triton
 import triton.language as tl
 
-_HISTORY_BLOCK = 256
+from flaggems_vllm.ops.lightning_attention import (
+    _HISTORY_BLOCK,
+    _final_snapshot,
+    _launch_decode,
+    _prepare_prefix,
+)
+
 _INPUT_DTYPES = (torch.float32, torch.bfloat16)
 _STATE_DTYPES = (torch.float32, torch.bfloat16)
 
@@ -36,47 +42,6 @@ def _initial_state(
             other=0,
         ).to(tl.float32)
     return tl.full((d.shape[0], v.shape[0]), 0, tl.float32)
-
-
-@triton.jit
-def _single_token(
-    Q,
-    K,
-    V,
-    Slope,
-    Initial,
-    Y,
-    History,
-    T: tl.constexpr,
-    H: tl.constexpr,
-    D: tl.constexpr,
-    E: tl.constexpr,
-    SQ: tl.constexpr,
-    SK: tl.constexpr,
-    SV: tl.constexpr,
-    SI: tl.constexpr,
-    SS: tl.constexpr,
-    HAS_INITIAL: tl.constexpr,
-    BV: tl.constexpr,
-):
-    v = tl.program_id(0) * BV + tl.arange(0, BV)
-    h, b = tl.program_id(1), tl.program_id(2).to(tl.int64)
-    d = tl.arange(0, D)
-    history = History + ((b * H + h) * (T + 1) * D + d[:, None]) * E + v[None, :]
-    state = _initial_state(Initial, b, h, d, v, D, E, SI, HAS_INITIAL)
-    tl.store(history, state, v[None, :] < E)
-    if T:
-        q = tl.load(Q + b * SQ[0] + h * SQ[1] + d * SQ[3]).to(tl.float32)
-        k = tl.load(K + b * SK[0] + h * SK[1] + d * SK[3]).to(tl.float32)
-        value = tl.load(V + b * SV[0] + h * SV[1] + v * SV[3], v < E, other=0).to(
-            tl.float32
-        )
-        slope = tl.load(Slope + h * SS)
-        state = tl.exp(-slope) * state + k[:, None] * value[None, :]
-        tl.store(Y + (b * H + h) * E + v, tl.sum(q[:, None] * state, 0), v < E)
-        if HAS_INITIAL:
-            state = state.to(Initial.dtype.element_ty).to(tl.float32)
-        tl.store(history + D * E, state, v[None, :] < E)
 
 
 @triton.jit
@@ -132,8 +97,7 @@ def _chunk_summary(
         state = _initial_state(Initial, b, h, d, v, D, E, SI, HAS_INITIAL)
         tl.store(history, state, mask)
         state = tl.exp(-slope * length) * state + summary
-        if HAS_INITIAL:
-            state = state.to(Initial.dtype.element_ty).to(tl.float32)
+        state = _final_snapshot(state, Initial, HAS_INITIAL)
         tl.store(history + D * E, state, mask)
     else:
         tl.store(Prefix + (bh * NUM_CHUNKS + chunk) * D * E + offset, summary, mask)
@@ -184,8 +148,7 @@ def _scan_chunks(
             tl.store(history + n // (INTERVAL // C) * D * E, state, mask)
         decay = tl.where(n == last, last_decay, chunk_decay)
         state = decay * state + summary
-    if HAS_INITIAL:
-        state = state.to(Initial.dtype.element_ty).to(tl.float32)
+    state = _final_snapshot(state, Initial, HAS_INITIAL)
     tl.store(history + tl.cdiv(T, INTERVAL) * D * E, state, mask)
 
 
@@ -266,48 +229,6 @@ def _chunk_output(
     )
 
 
-@triton.jit
-def _decode(
-    Q,
-    K,
-    V,
-    Cache,
-    Slope,
-    Slots,
-    Y,
-    CACHE_ROWS,
-    H: tl.constexpr,
-    D: tl.constexpr,
-    SQ: tl.constexpr,
-    SK: tl.constexpr,
-    SV: tl.constexpr,
-    SC: tl.constexpr,
-    SS: tl.constexpr,
-    SL: tl.constexpr,
-    BV: tl.constexpr,
-):
-    v = tl.program_id(0) * BV + tl.arange(0, BV)
-    h, b = tl.program_id(1), tl.program_id(2).to(tl.int64)
-    slot = tl.load(Slots + b * SL).to(tl.int64)
-    output = Y + (b * H + h) * D + v
-    if (slot >= 0) & (slot < CACHE_ROWS):
-        d = tl.arange(0, D)
-        q = tl.load(Q + b * SQ[0] + h * SQ[1] + d * SQ[3]).to(tl.float32)
-        k = tl.load(K + b * SK[0] + h * SK[1] + d * SK[3])
-        value = tl.load(V + b * SV[0] + h * SV[1] + v * SV[3], v < D, other=0)
-        slope = tl.load(Slope + h * SS)
-        cache = (
-            Cache + slot * SC[0] + h * SC[1] + d[:, None] * SC[2] + v[None, :] * SC[3]
-        )
-        state = tl.load(cache, v[None, :] < D, other=0).to(tl.float32)
-        # vLLM forms the outer product before promoting it to the state dtype.
-        state = tl.exp(-slope) * state + k[:, None] * value[None, :]
-        tl.store(output, tl.sum(q[:, None] * state, 0), v < D)
-        tl.store(cache, state, v[None, :] < D)
-    else:
-        tl.store(output, 0, v < D)
-
-
 def _check_qkv(q, k, v, slope):
     if q.ndim != 4 or k.shape != q.shape or v.ndim != 4 or v.shape[:3] != q.shape[:3]:
         raise ValueError("expected Q/K [B,H,T,D] and V [B,H,T,E]")
@@ -322,11 +243,8 @@ def _check_qkv(q, k, v, slope):
         raise NotImplementedError("Q, K and V must have the same FP32 or BF16 dtype")
     if not h or slope.dtype != torch.float32:
         raise ValueError("expected one FP32 slope per head")
-    if slope.shape in ((h,), (h, 1, 1)):
-        return slope.stride(0)
-    if slope.shape == (1, h, 1, 1):
-        return slope.stride(1)
-    raise ValueError("expected slope shape [H], [H,1,1] or [1,H,1,1]")
+    if slope.shape not in ((h,), (h, 1, 1), (1, h, 1, 1)):
+        raise ValueError("expected slope shape [H], [H,1,1] or [1,H,1,1]")
 
 
 def _device_guard(device):
@@ -341,7 +259,7 @@ def lightning_attention(q, k, v, ed, block_size=256, kv_history=None):
     Incoming history is read-only. The final snapshot is rounded to the
     incoming state dtype before conversion to FP32, as in vLLM.
     """
-    ss = _check_qkv(q, k, v, ed)
+    _check_qkv(q, k, v, ed)
     b, h, t, d = q.shape
     e = v.shape[-1]
     if block_size != _HISTORY_BLOCK:
@@ -353,43 +271,13 @@ def lightning_attention(q, k, v, ed, block_size=256, kv_history=None):
     ):
         raise ValueError("expected FP32 or BF16 history [B,H,D,E] on the same PPU")
 
-    history = torch.empty(
-        (b, h, triton.cdiv(t, _HISTORY_BLOCK) + 1, d, e),
-        dtype=torch.float32,
-        device=q.device,
-    )
-    out = torch.empty((b, h, t, e), dtype=q.dtype, device=q.device)
-    if not b:
-        return out, history
-
-    has_initial = kv_history is not None
-    si = kv_history.stride() if has_initial else (0, 0, 0, 0)
-    sq, sk, sv = q.stride(), k.stride(), v.stride()
     with _device_guard(q.device):
-        if t <= 1:
-            _single_token[(triton.cdiv(e, 16), h, b)](
-                q,
-                k,
-                v,
-                ed,
-                kv_history,
-                out,
-                history,
-                t,
-                h,
-                d,
-                e,
-                sq,
-                sk,
-                sv,
-                si,
-                ss,
-                has_initial,
-                16,
-                num_warps=4,
-            )
+        out, history, si, ss = _prepare_prefix(q, k, v, ed, kv_history)
+        if not b or t <= 1:
             return out, history
 
+        has_initial = kv_history is not None
+        sq, sk, sv = q.stride(), k.stride(), v.stride()
         # Internal tiling is independent of the public 256-token history interval.
         chunk = min(64, max(16, triton.next_power_of_2(t)))
         single = t <= chunk
@@ -486,7 +374,7 @@ def lightning_attention_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_S
     Slots outside the cache range produce zero output and skip the update.
     The caller must supply a writable cache with non-overlapping elements.
     """
-    ss = _check_qkv(q, k, v, slope_rate)
+    _check_qkv(q, k, v, slope_rate)
     b, h, t, d = q.shape
     if t != 1 or v.shape != q.shape:
         raise ValueError("expected Q, K and V [B,H,1,D] for decode")
@@ -511,28 +399,6 @@ def lightning_attention_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_S
     if BLOCK_SIZE <= 0 or BLOCK_SIZE > d or BLOCK_SIZE & (BLOCK_SIZE - 1):
         raise ValueError("BLOCK_SIZE must be a power of two within the head dimension")
 
-    out = torch.empty((b, h * d), device=q.device, dtype=q.dtype)
-    if b:
-        width = min(BLOCK_SIZE, 16 if b * h < 64 else 32)
-        with _device_guard(q.device):
-            _decode[(triton.cdiv(d, width), h, b)](
-                q,
-                k,
-                v,
-                kv_caches,
-                slope_rate,
-                slot_idx,
-                out,
-                kv_caches.shape[0],
-                h,
-                d,
-                q.stride(),
-                k.stride(),
-                v.stride(),
-                kv_caches.stride(),
-                ss,
-                slot_idx.stride(0),
-                width,
-                num_warps=4,
-            )
-    return out
+    width = min(BLOCK_SIZE, 16 if b * h < 64 else 32)
+    with _device_guard(q.device):
+        return _launch_decode(q, k, v, kv_caches, slope_rate, slot_idx, width, 4)

@@ -24,6 +24,15 @@ _HISTORY_BLOCK = 256
 
 
 @triton.jit
+def _final_snapshot(state, Initial, HAS_INITIAL: tl.constexpr):
+    # vLLM writes the tail to a clone of the input history, then concatenates
+    # it with the FP32 block snapshots. Never round the recurrent carry.
+    if HAS_INITIAL:
+        state = state.to(Initial.dtype.element_ty).to(tl.float32)
+    return state
+
+
+@triton.jit
 def _chunk_summary(
     K,
     V,
@@ -40,7 +49,8 @@ def _chunk_summary(
     BV: tl.constexpr,
     MATMUL: tl.constexpr = None,
 ):
-    part, head, batch = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    part = tl.program_id(0)
+    head, batch = tl.program_id(1), tl.program_id(2).to(tl.int64)
     num_v_tiles: tl.constexpr = (E + BV - 1) // BV
     chunk, tile = part // num_v_tiles, part % num_v_tiles
     row = tl.arange(0, C)
@@ -91,7 +101,8 @@ def _scan_chunks(
     BD: tl.constexpr,
     BV: tl.constexpr,
 ):
-    tile, head, batch = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    tile = tl.program_id(0)
+    head, batch = tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
     num_v_tiles: tl.constexpr = (E + BV - 1) // BV
     d = (tile // num_v_tiles) * BD + tl.arange(0, BD)
     e = (tile % num_v_tiles) * BV + tl.arange(0, BV)
@@ -118,24 +129,14 @@ def _scan_chunks(
         state = tl.zeros((BD, BV), dtype=tl.float32)
 
     slope = tl.load(Slope + head * SS).to(tl.float32)
-    boundary_state = state
-    decay = tl.exp(-slope)
     for i in range(chunks):
         summary = tl.load(prefix + i * D * E, mask=mask, other=0.0)
-        pos = (i % chunks_per_block) * C
-        if pos == 0:
-            boundary_state = state
-            carry = state
+        if i % chunks_per_block == 0:
             tl.store(hist + (i // chunks_per_block) * D * E, state, mask=mask)
-        else:
-            # vLLM's 256-token block contract applies exp(-slope * r) (r=0 at block
-            # start) to the previous block's state, while intra-block prior chunks
-            # carry an extra decay step exp(-slope). Fold both into one carry matrix.
-            carry = (
-                decay * state + ((1.0 - decay) * tl.exp(-slope * pos)) * boundary_state
-            )
-        tl.store(prefix + i * D * E, carry, mask=mask)
+        # Every chunk reads its incoming state with the same row + 1 decay.
+        tl.store(prefix + i * D * E, state, mask=mask)
         state = state * tl.exp(-slope * tl.minimum(C, T - i * C)) + summary
+    state = _final_snapshot(state, Initial, HAS_INITIAL)
     tl.store(hist + (snapshots - 1) * D * E, state, mask=mask)
 
 
@@ -160,7 +161,8 @@ def _prefix_tiny_kernel(
     HAS_INITIAL: tl.constexpr,
     BV: tl.constexpr,
 ):
-    tile, head, batch = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    tile = tl.program_id(0)
+    head, batch = tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
     d = tl.arange(0, D)
     e = tile * BV + tl.arange(0, BV)
     e_mask = e < E
@@ -191,13 +193,11 @@ def _prefix_tiny_kernel(
     v = tl.load(
         V + batch * SV[0] + head * SV[1] + e * SV[3], mask=e_mask, other=0.0
     ).to(tl.float32)
-    kv = k[:, None] * v[None, :]
-    # At block start (r = 0), vLLM's prefix read uses exp(-slope * 0) = 1 on state.
-    tl.store(
-        Output + bh * E + e, tl.sum(q[:, None] * (state + kv), axis=0), mask=e_mask
-    )
     decay = tl.exp(-tl.load(Slope + head * SS).to(tl.float32))
-    tl.store(hist_ptr + D * E, decay * state + kv, mask=e_mask[None, :])
+    state = decay * state + k[:, None] * v[None, :]
+    tl.store(Output + bh * E + e, tl.sum(q[:, None] * state, axis=0), mask=e_mask)
+    final = _final_snapshot(state, Initial, HAS_INITIAL)
+    tl.store(hist_ptr + D * E, final, mask=e_mask[None, :])
 
 
 @triton.jit
@@ -217,11 +217,13 @@ def _decode_kernel(
     SC: tl.constexpr,
     SS: tl.constexpr,
     SLOT_STRIDE: tl.constexpr,
+    CACHE_ROWS: tl.constexpr,
     BV: tl.constexpr,
     LAYOUT: tl.constexpr = None,
     SET_LAYOUT: tl.constexpr = None,
 ):
-    tile, head, batch = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    tile = tl.program_id(0)
+    head, batch = tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
     e = tile * BV + tl.arange(0, BV)
     e_mask = e < D
     out_ptr = Output + (batch * H + head) * D + e
@@ -235,7 +237,7 @@ def _decode_kernel(
     ).to(tl.float32)
     decay = tl.exp(-tl.load(Slope + head * SS).to(tl.float32))
 
-    if slot < 0:
+    if (slot < 0) | (slot >= CACHE_ROWS):
         tl.store(out_ptr, 0.0, mask=e_mask)
         return
 
@@ -250,6 +252,71 @@ def _decode_kernel(
     tl.store(out_ptr, tl.sum(q[:, None] * state, axis=0), mask=e_mask)
 
 
+def _validate_prefix(q, k, v, ed, kv_history, device_type):
+    if q.ndim != 4 or q.shape != k.shape or v.ndim != 4 or q.shape[:3] != v.shape[:3]:
+        raise ValueError("expected q, k, v in [batch, heads, tokens, features] layout")
+    b, h, t, d = q.shape
+    e = v.shape[-1]
+    if d not in (64, 128):
+        raise NotImplementedError(
+            "Lightning Attention prefill requires query width 64 or 128"
+        )
+    if e < 1:
+        raise ValueError("Lightning Attention prefill requires positive value width")
+    types = (torch.float32, torch.float16, torch.bfloat16)
+    if q.dtype not in types or k.dtype != q.dtype or v.dtype != q.dtype:
+        raise ValueError("q, k, v must have matching FP16, BF16 or FP32 dtype")
+    if ed.numel() != h or ed.dtype not in types:
+        raise ValueError("expected one floating-point decay rate per head")
+    if kv_history is not None and (
+        kv_history.shape != (b, h, d, e) or kv_history.dtype not in types
+    ):
+        raise ValueError(
+            "expected a floating-point history with shape [batch, heads, d, e]"
+        )
+    tensors = (k, v, ed) if kv_history is None else (k, v, ed, kv_history)
+    if q.device.type != device_type or any(x.device != q.device for x in tensors):
+        raise ValueError(f"all inputs must be on the same {device_type} device")
+
+
+def _validate_decode(q, k, v, kv_caches, slope_rate, slot_idx, block_size, device_type):
+    if q.ndim != 4 or q.shape[2] != 1 or k.shape != q.shape or v.shape != q.shape:
+        raise ValueError("decode expects matching [batch, heads, 1, dim] q, k and v")
+    batch, heads, _, dim = q.shape
+    if kv_caches.ndim != 4 or kv_caches.shape[1:] != (heads, dim, dim):
+        raise ValueError("cache must have shape [slots, heads, dim, dim]")
+    if slot_idx.ndim != 1 or slot_idx.numel() != batch or slope_rate.numel() != heads:
+        raise ValueError("decode requires one slot per sequence and one slope per head")
+    if any(x.device != q.device for x in (k, v, kv_caches, slope_rate, slot_idx)):
+        raise ValueError("decode tensors must share a device")
+    if q.device.type != device_type:
+        raise NotImplementedError(f"Lightning Attention decode requires {device_type}")
+    supported = (torch.float16, torch.bfloat16, torch.float32)
+    if any(x.dtype not in supported for x in (q, k, v, kv_caches, slope_rate)):
+        raise NotImplementedError("decode supports float16, bfloat16 and float32")
+    if slot_idx.dtype not in (torch.int32, torch.int64):
+        raise TypeError("slot indices must be int32 or int64")
+    if block_size <= 0:
+        raise ValueError("block_size must be positive")
+    if dim > 512:
+        raise NotImplementedError(
+            "Lightning Attention decode supports head dimensions up to 512"
+        )
+
+
+def _allocate_prefix(q, v):
+    """Allocate output and the shared FP32 snapshot layout for all backends."""
+    b, h, t, d = q.shape
+    e = v.shape[-1]
+    y = torch.empty((b, h, t, e), dtype=q.dtype, device=q.device)
+    hist = torch.empty(
+        (b, h, triton.cdiv(t, _HISTORY_BLOCK) + 1, d, e),
+        dtype=torch.float32,
+        device=q.device,
+    )
+    return y, hist
+
+
 def _prepare_prefix(q, k, v, ed, kv_history):
     """Allocate the output and history, completing empty and one-token prefixes."""
     b, h, t, d = q.shape
@@ -260,16 +327,11 @@ def _prepare_prefix(q, k, v, ed, kv_history):
         )
 
     has_initial = kv_history is not None
-    y = torch.empty((b, h, t, e), dtype=q.dtype, device=q.device)
-    hist = torch.empty(
-        (b, h, triton.cdiv(t, _HISTORY_BLOCK) + 1, d, e),
-        dtype=torch.float32,
-        device=q.device,
-    )
+    y, hist = _allocate_prefix(q, v)
     si = kv_history.stride() if has_initial else (0, 0, 0, 0)
     ss = ed.view(-1).stride(0)
 
-    if t <= 1:
+    if t <= 1 and b and h:
         tiny_bv = 16
         _prefix_tiny_kernel[(triton.cdiv(e, tiny_bv), h, b)](
             q,
@@ -293,3 +355,44 @@ def _prepare_prefix(q, k, v, ed, kv_history):
             num_warps=4,
         )
     return y, hist, si, ss
+
+
+def _launch_decode(
+    q,
+    k,
+    v,
+    kv_caches,
+    slope_rate,
+    slot_idx,
+    tile,
+    num_warps,
+    layout=None,
+    set_layout=None,
+):
+    """Launch the strided decode kernel inside the backend's device guard."""
+    b, h, _, d = q.shape
+    out = torch.empty((b, h * d), dtype=q.dtype, device=q.device)
+    if b and h:
+        _decode_kernel[(triton.cdiv(d, tile), h, b)](
+            q,
+            k,
+            v,
+            slope_rate,
+            slot_idx,
+            kv_caches,
+            out,
+            h,
+            d,
+            q.stride(),
+            k.stride(),
+            v.stride(),
+            kv_caches.stride(),
+            slope_rate.view(-1).stride(0),
+            slot_idx.stride(0),
+            kv_caches.shape[0],
+            tile,
+            layout,
+            set_layout,
+            num_warps=num_warps,
+        )
+    return out

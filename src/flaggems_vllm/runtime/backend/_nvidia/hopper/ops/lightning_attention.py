@@ -41,11 +41,13 @@ import triton
 import triton.experimental.tle.language as tle
 import triton.language as tl
 
-from flaggems_vllm.ops._lightning_attention import (
+from flaggems_vllm.ops.lightning_attention import (
     _chunk_summary,
-    _decode_kernel,
+    _final_snapshot,
+    _launch_decode,
     _prepare_prefix,
     _scan_chunks,
+    _validate_decode,
 )
 
 # Hopper Tensor Core instruction row granularity:
@@ -162,12 +164,8 @@ def _scan_parallel(
         base = tl.zeros((WIDTH,), dtype=tl.float32)
 
     slope = tl.load(Slope + head * SS).to(tl.float32)
-    decay = tl.exp(-slope)
     row = tl.arange(0, L)
     prev_idx = tl.broadcast_to(tl.maximum(row - 1, 0)[:, None], (L, WIDTH))
-    boundary_idx = tl.broadcast_to(
-        ((row // chunks_per_block) * chunks_per_block)[:, None], (L, WIDTH)
-    )
     for start in range((chunks + L - 1) // L):
         i = start * L + row
         ptr = prefix + i[:, None] * D * E + col[None, :]
@@ -180,15 +178,11 @@ def _scan_parallel(
         before = tl.where(
             row[:, None] == 0, base[None, :], tl.gather(after, prev_idx, 0)
         )
-        pos = (row % chunks_per_block) * C
-        boundary = tl.gather(before, boundary_idx, 0)
-        carry = (
-            decay * before + ((1.0 - decay) * tl.exp(-slope * pos))[:, None] * boundary
-        )
-        tl.store(ptr, tl.where(pos[:, None] == 0, before, carry), mask=mask)
+        tl.store(ptr, before, mask=mask)
         dest = hist + (i // chunks_per_block)[:, None] * D * E + col[None, :]
-        tl.store(dest, before, mask=mask & (pos[:, None] == 0))
+        tl.store(dest, before, mask=mask & (i[:, None] % chunks_per_block == 0))
         base = tl.sum(tl.where(row[:, None] == L - 1, after, 0.0), 0)
+    base = _final_snapshot(base, Initial, HAS_INITIAL)
     tl.store(hist + (snapshots - 1) * D * E + col, base, mask=col_mask)
 
 
@@ -265,6 +259,7 @@ def _chunk_output(
             _matmul(tl.trans(k), v * tail_weight[:, None], C < 64)
             + tl.exp(-slope * T) * state
         )
+        final = _final_snapshot(final, Prefix, HAS_INITIAL)
         tl.store(hist + D * E, final, mask=e_mask)
     else:
         num_chunks: tl.constexpr = (T + C - 1) // C
@@ -276,7 +271,7 @@ def _chunk_output(
 
     age = row[:, None] - row[None, :]
     causal_decay = tl.exp(-slope * tl.maximum(age, 0))
-    row_decay = tl.exp(-slope * row)[:, None]
+    row_decay = tl.exp(-slope * (row + 1))[:, None]
     if OVERLAP_Q:
         # Issue Q @ K^T and Q @ state back-to-back while keeping both SMEM RHS
         # descriptors live until their respective WGMMA commit groups retire.
@@ -411,7 +406,7 @@ def lightning_attention(q, k, v, ed, block_size=256, kv_history=None):
     has_initial = kv_history is not None
     with torch.cuda.device(q.device):
         y, hist, si, ss = _prepare_prefix(q, k, v, ed, kv_history)
-        if t <= 1:
+        if not b or not h or t <= 1:
             return y, hist
 
         chunk_size, value_tile, num_warps, overlap_q, scan_width = _select_prefix_plan(
@@ -507,8 +502,8 @@ def lightning_attention(q, k, v, ed, block_size=256, kv_history=None):
 
 def lightning_attention_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_SIZE=32):
     """Update active [slots, H, D, D] cache slots in-place and return [B, H * D]."""
-    b, h, t, d = q.shape
-    assert t == 1 and k.shape == q.shape and v.shape == q.shape
+    _validate_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_SIZE, "cuda")
+    b, h, _, d = q.shape
     if d not in (64, 128):
         raise NotImplementedError(
             f"Hopper Lightning Attention supports head dim 64 or 128, got {d}"
@@ -517,27 +512,16 @@ def lightning_attention_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_S
     tile, num_warps, layout = _select_decode_plan(
         b, h, d, kv_caches, BLOCK_SIZE, q.device
     )
-    out = torch.empty((b, h * d), dtype=q.dtype, device=q.device)
     with torch.cuda.device(q.device):
-        _decode_kernel[(triton.cdiv(d, tile), h, b)](
+        return _launch_decode(
             q,
             k,
             v,
+            kv_caches,
             slope_rate,
             slot_idx,
-            kv_caches,
-            out,
-            h,
-            d,
-            q.stride(),
-            k.stride(),
-            v.stride(),
-            kv_caches.stride(),
-            slope_rate.view(-1).stride(0),
-            slot_idx.stride(0),
             tile,
+            num_warps,
             layout,
             tle.gpu.set_layout,
-            num_warps=num_warps,
         )
-    return out

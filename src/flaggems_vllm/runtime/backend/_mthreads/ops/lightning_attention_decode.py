@@ -18,14 +18,15 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.ops.lightning_attention import _validate_decode
 from flaggems_vllm.runtime import torch_device_fn
-from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
+from flaggems_vllm.utils.triton_version_utils import supports_tle_primitives
 
-_HAS_DECODE_LAYOUT = has_triton_tle_attrs(
-    ("gpu.BlockEncoding", "gpu.SlicedEncoding", "gpu.set_layout"), major=3, minor=6
+_HAS_DECODE_LAYOUT = supports_tle_primitives(
+    ("gpu.set_layout",), ("gpu.BlockEncoding", "gpu.SlicedEncoding")
 )
-_HAS_DECODE_SHARED = _HAS_DECODE_LAYOUT and has_triton_tle_attrs(
-    ("gpu.alloc", "gpu.local_ptr", "gpu.smem"), major=3, minor=6
+_HAS_DECODE_SHARED = _HAS_DECODE_LAYOUT and supports_tle_primitives(
+    ("gpu.set_layout", "gpu.alloc", "gpu.local_ptr"), ("gpu.smem",)
 )
 if _HAS_DECODE_LAYOUT:
     import triton.experimental.tle.language as tle
@@ -94,7 +95,6 @@ def _decode_kernel(
     cols = tile * COLS + tl.arange(0, COLS)
     output = Out + sequence_head * DIM + cols
     slot = tl.load(Slots + batch * SLOT_STRIDE)
-    tl.device_assert(slot < CACHE_ROWS, "slot exceeds KV cache capacity")
     live = (slot >= 0) & (slot < CACHE_ROWS)
     if (DIM * V_DIM >= 2**31) | (DIM * CACHE_VALUE >= 2**31):
         cols = cols.to(tl.int64)
@@ -163,7 +163,6 @@ def _decode_narrow_warp_reduction(
     vector_start = (batch * HEADS + head) * 128
     column_start = tl.program_id(2) * 8
     slot = tl.load(Slots + batch)
-    tl.device_assert(slot < CACHE_ROWS, "slot exceeds KV cache capacity")
     live = (slot >= 0) & (slot < CACHE_ROWS)
     state_base = Cache + (slot.to(tl.int64) * HEADS + head) * (128 * 128)
 
@@ -253,7 +252,6 @@ def _decode_warp_reduction(
     COLUMN_GROUPS: tl.constexpr = COLS // 8
     ROWS_PER_WARP: tl.constexpr = 32 // COLUMN_GROUPS
     slot = tl.load(Slots + batch)
-    tl.device_assert(slot < CACHE_ROWS, "slot exceeds KV cache capacity")
     live = (slot >= 0) & (slot < CACHE_ROWS)
     if STAGGER_STATE or ADJACENT_STATE:
         # Keep the bounded slot in a register before widening. MP31 can
@@ -602,7 +600,6 @@ def _decode_head_pair_warp_reduction(
     lane_rows = tl.arange(0, PACKET_ROWS)
     warp_rows = tl.arange(0, 2)
     slot = tl.load(Slots + batch)
-    tl.device_assert(slot < CACHE_ROWS, "slot exceeds KV cache capacity")
     live = (slot >= 0) & (slot < CACHE_ROWS)
 
     # Two warps share each head. Only their FP32 partials cross warps.
@@ -899,7 +896,6 @@ def _decode_head_pair(
     q_base, k_base, v_base = _qkv_row_starts(batch, heads, row_base, QKV_STRIDES)
 
     slot = tl.load(Slots + batch)
-    tl.device_assert(slot < CACHE_ROWS, "slot exceeds KV cache capacity")
     live = (slot >= 0) & (slot < CACHE_ROWS)
     # Consecutive heads share the slot lookup. Each head owns its cache
     # tiles and output elements.
@@ -1031,30 +1027,11 @@ def _decode_tile(sequence_heads, dim, cache_value_stride):
 def lightning_attention_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_SIZE=32):
     """Update distinct valid slots in-place and return a [batch, heads * dim] tensor.
 
-    Negative slots are padding with zero output. ``BLOCK_SIZE`` is accepted
+    Out-of-range slots yield zero output. ``BLOCK_SIZE`` is accepted
     for vLLM compatibility. The launch tiles depend on the workload.
     """
-    if q.ndim != 4 or q.shape[2] != 1 or k.shape != q.shape or v.shape != q.shape:
-        raise ValueError("decode expects matching [batch, heads, 1, dim] q, k and v")
+    _validate_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_SIZE, "musa")
     batch, heads, _, dim = q.shape
-    if kv_caches.ndim != 4 or kv_caches.shape[1:] != (heads, dim, dim):
-        raise ValueError("cache must have shape [slots, heads, dim, dim]")
-    if slot_idx.ndim != 1 or slot_idx.numel() != batch or slope_rate.numel() != heads:
-        raise ValueError("decode requires one slot per sequence and one slope per head")
-    if any(x.device != q.device for x in (k, v, kv_caches, slope_rate, slot_idx)):
-        raise ValueError("decode tensors must share a device")
-    if q.device.type != "musa":
-        raise NotImplementedError("MThreads Lightning Attention decode requires MUSA")
-    supported = (torch.float16, torch.bfloat16, torch.float32)
-    if any(x.dtype not in supported for x in (q, k, v, kv_caches, slope_rate)):
-        raise NotImplementedError("decode supports float16, bfloat16 and float32")
-    if slot_idx.dtype not in (torch.int32, torch.int64):
-        raise TypeError("slot indices must be int32 or int64")
-    if BLOCK_SIZE <= 0:
-        raise ValueError("BLOCK_SIZE must be positive")
-    if dim > 512:
-        raise NotImplementedError("MThreads decode supports head dimensions up to 512")
-
     output = torch.empty((batch, heads * dim), dtype=q.dtype, device=q.device)
     if batch == 0 or heads == 0 or dim == 0:
         return output
