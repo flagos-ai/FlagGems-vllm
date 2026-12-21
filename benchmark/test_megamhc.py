@@ -12,12 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Eager benchmark for the public single-kernel Hopper MegaMHC operator."""
+"""MegaMHC benchmarks for NVIDIA Hopper and Ascend."""
 
 from __future__ import annotations
 
 import importlib
 import warnings
+from dataclasses import asdict
+from functools import partial
+from statistics import mean
 
 import pytest
 import torch
@@ -26,8 +29,8 @@ import flaggems_vllm
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
 from . import base
-from .conftest import Config
-from .consts import BenchLevel, BenchMode
+from .conftest import Config, update_result
+from .consts import BenchLevel, BenchmarkMetrics, BenchmarkResult, BenchMode
 
 CORE_TOKENS = (1, 24, 64, 128, 512, 1028, 2048, 3076, 16384)
 COMPREHENSIVE_TOKENS = (
@@ -177,10 +180,10 @@ class MegaMHCBenchmark(base.Benchmark):
 def test_megamhc():
     global _NATIVE
 
-    if Config.mode is not BenchMode.KERNEL:
-        raise ValueError("MegaMHC benchmark requires --mode kernel")
     if flaggems_vllm.vendor_name != "nvidia":
         pytest.skip("MegaMHC is currently implemented for NVIDIA Hopper")
+    if Config.mode is not BenchMode.KERNEL:
+        raise ValueError("MegaMHC benchmark requires --mode kernel")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
         pytest.skip("requires SM90")
     if not has_triton_tle(3, 6, 0):
@@ -195,3 +198,108 @@ def test_megamhc():
         dtypes=[torch.bfloat16],
     )
     benchmark.run()
+
+
+def pytest_generate_tests(metafunc):
+    if "ascend_case" in metafunc.fixturenames and flaggems_vllm.vendor_name == "ascend":
+        from tests.test_megamhc import load_mhc_cases
+
+        cases = load_mhc_cases(
+            quick=metafunc.config.getoption("--level") == "core",
+            shape_file=metafunc.config.getoption("--shape_file"),
+        )
+        metafunc.parametrize("ascend_case", cases, ids=[case.id for case in cases])
+
+
+@pytest.mark.megamhc
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend", reason="requires Ascend ACL Graph"
+)
+@torch.inference_mode()
+def test_mega_mhc_latency(ascend_case):
+    # Capture prepared launches on the same non-default stream that owns the context.
+    if Config.mode == BenchMode.CUDAGRAPH:
+        with torch.npu.stream(torch.npu.Stream()):
+            _measure_ascend_mhc(ascend_case)
+    else:
+        _measure_ascend_mhc(ascend_case)
+
+
+def _measure_ascend_mhc(case):
+    from tests.test_megamhc import _to_npu, mhc_eps, mhc_inputs, mhc_operations
+
+    mode = Config.mode
+    inputs = _to_npu(mhc_inputs(case, 2026))
+    calls = {name: partial(op, *inputs) for name, op, _ in mhc_operations(case)}
+    baseline = next(iter(calls))
+    candidate = calls["candidate"]
+    if mode == BenchMode.OPERATOR:
+        context = flaggems_vllm.create_mega_mhc_context(*inputs, rms_eps=mhc_eps(case))
+        calls["candidate"] = partial(candidate, context=context)
+    if mode in (BenchMode.OPERATOR, BenchMode.CUDAGRAPH):
+        prepared = flaggems_vllm.create_mega_mhc_context(
+            *inputs, rms_eps=mhc_eps(case), fixed_weights=True
+        )
+        calls["prepacked"] = partial(candidate, context=prepared)
+    if mode == BenchMode.OPERATOR:
+        for call in calls.values():
+            call()  # Exclude initialization and JIT from eager calibration.
+        torch.npu.synchronize()
+
+    benchmark = base.Benchmark("megamhc", calls[baseline])
+    samples = {name: [] for name in calls}
+    names = list(calls)
+    for index in range(3):
+        first = index % len(names)
+        for name in names[first:] + names[:first]:
+            samples[name].append(1000 * benchmark.get_latency(calls[name]))
+
+    us = {name: mean(values) for name, values in samples.items()}
+    mode_name, metric = {
+        BenchMode.CUDAGRAPH: ("acl_graph", "event_us"),
+        BenchMode.OPERATOR: ("eager", "host_us"),
+        BenchMode.KERNEL: ("kernel", "kernel_us"),
+        BenchMode.WRAPPER: ("wrapper", "host_us"),
+    }[mode]
+    result = {
+        "shape": asdict(case),
+        "case_id": case.id,
+        "mode": mode_name,
+        "latencies": {name: {metric: value} for name, value in us.items()},
+        "samples": {
+            name: [{metric: v} for v in values] for name, values in samples.items()
+        },
+    }
+    speedup = us[baseline] / us["candidate"]
+    if mode == BenchMode.CUDAGRAPH:
+        result.update(
+            warmup=Config.warm_up,
+            iterations=Config.repetition,
+            speedup_event=speedup,
+        )
+    elif mode == BenchMode.OPERATOR:
+        result.update(
+            warmup_ms=Config.warm_up,
+            repetition_ms=Config.repetition,
+            speedup_host=speedup,
+        )
+    if "prepacked" in us:
+        result["speedup_prepacked"] = us[baseline] / us["prepacked"]
+        result["raw_over_prepacked"] = us["candidate"] / us["prepacked"]
+    metrics = BenchmarkMetrics(
+        shape_detail=(case.tokens, case.hidden, int(case.shifted)),
+        latency_base=us[baseline] / 1000,
+        latency=us["candidate"] / 1000,
+        speedup=speedup,
+    )
+    report = asdict(
+        BenchmarkResult(
+            op_name="megamhc",
+            dtype=str(inputs[0].dtype),
+            mode=mode.value,
+            level=Config.bench_level.value,
+            result=[metrics],
+        )
+    )
+    report["result"][0].update(result)
+    update_result("megamhc", report, merge_by_dtype=True)
