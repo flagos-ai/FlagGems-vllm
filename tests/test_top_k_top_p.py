@@ -32,17 +32,28 @@ from .conftest import QUICK_MODE
 try:
     import torch_npu
 
-    from flaggems_vllm.runtime.backend._ascend.ops.top_k_top_p import top_k_top_p
+    from flaggems_vllm.runtime.backend._ascend.ops.top_k_top_p import (
+        top_k_top_p as _ascend_top_k_top_p,
+    )
 
     HAS_NPU = True
 except ImportError:  # pragma: no cover - non-NPU environment
     torch_npu = None  # noqa: F841
+    _ascend_top_k_top_p = None
     HAS_NPU = False
+
+if flaggems_vllm.vendor_name == "enflame":
+    from flaggems_vllm.runtime.backend._enflame.ops.top_k_top_p import top_k_top_p
+
+    HAS_NPU = True
+elif HAS_NPU:
+    top_k_top_p = _ascend_top_k_top_p
 
 device = flaggems_vllm.device
 
 pytestmark = pytest.mark.skipif(
-    not HAS_NPU or flaggems_vllm.vendor_name != "ascend",
+    (not HAS_NPU or flaggems_vllm.vendor_name != "ascend")
+    and flaggems_vllm.vendor_name != "enflame",
     reason="the optimized top_k_top_p targets Ascend",
 )
 

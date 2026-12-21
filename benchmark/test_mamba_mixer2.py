@@ -656,6 +656,10 @@ def _run_case(case):
     )
     if reason:
         pytest.fail(f"{case.name}: {reason}", pytrace=False)
+    if gems.vendor_name == "enflame" and Config.base_data is None:
+        from benchmark.conftest import baseline_path, read_baseline
+
+        Config.base_data = read_baseline(baseline_path("mamba_mixer2"))
     bench = MambaMixer2Benchmark(case)
     if (
         gems.vendor_name not in (*EQUIVALENT_VENDORS, *SAME_DEVICE_VENDORS)

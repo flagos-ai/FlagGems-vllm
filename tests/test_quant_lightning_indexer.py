@@ -24,13 +24,28 @@ import flaggems_vllm
 
 pytestmark = [
     pytest.mark.quant_lightning_indexer,
-    pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Requires Ascend"),
+    pytest.mark.skipif(
+        flaggems_vllm.vendor_name not in ("ascend", "enflame"),
+        reason="Requires Ascend",
+    ),
 ]
+
+_DEVICE = "npu"
+_SYNC_MOD = getattr(torch, "npu", None)
+_GRAPH_CLS = getattr(_SYNC_MOD, "NPUGraph", None)
+if flaggems_vllm.vendor_name == "enflame":
+    _DEVICE = "gcu"
+    _SYNC_MOD = torch.gcu
+    _GRAPH_CLS = torch.gcu.GCUGraph
 
 
 def implementation():
     import importlib
 
+    if flaggems_vllm.vendor_name == "enflame":
+        return importlib.import_module(
+            "flaggems_vllm.runtime.backend._enflame.ops.quant_lightning_indexer"
+        )
     return importlib.import_module(
         "flaggems_vllm.runtime.backend._ascend.ops.quant_lightning_indexer"
     )
@@ -119,22 +134,22 @@ def check(args, *, exact_ids=False, mod=None, output=None):
 def data(t=4, h=3, d=33, pages=6, block=8, cols=3, top=7, floating=False):
     gen = torch.Generator().manual_seed(345)
     dtype = torch.float32 if floating else torch.int8
-    q = torch.randint(-7, 8, (t, h, d), generator=gen).to(dtype).npu()
-    k = torch.randint(-7, 8, (pages, block, d), generator=gen).to(dtype).npu()
+    q = torch.randint(-7, 8, (t, h, d), generator=gen).to(dtype).to(_DEVICE)
+    k = torch.randint(-7, 8, (pages, block, d), generator=gen).to(dtype).to(_DEVICE)
     if floating:
-        q = torch.randn((t, h, d), generator=gen).npu()
-        k = torch.randn((pages, block, d), generator=gen).npu()
-    w = torch.rand((t, h), generator=gen).npu()
+        q = torch.randn((t, h, d), generator=gen).to(_DEVICE)
+        k = torch.randn((pages, block, d), generator=gen).to(_DEVICE)
+    w = torch.rand((t, h), generator=gen).to(_DEVICE)
     bt = (
         torch.tensor([[0, 2, 4], [5, 3, 1]], dtype=torch.int64)[:, :cols]
         .contiguous()
-        .npu()
+        .to(_DEVICE)
     )
-    r = torch.tensor([1, 0, 1, 0], dtype=torch.int64)[:t].npu()
-    p = torch.tensor([95, 63, 3, -1], dtype=torch.int64)[:t].npu()
-    le = torch.tensor([24, 17], dtype=torch.int64).npu()
-    qs = None if floating else torch.rand(t, h, 1, generator=gen).npu()
-    ks = None if floating else torch.rand(pages, block, 1, generator=gen).npu()
+    r = torch.tensor([1, 0, 1, 0], dtype=torch.int64)[:t].to(_DEVICE)
+    p = torch.tensor([95, 63, 3, -1], dtype=torch.int64)[:t].to(_DEVICE)
+    le = torch.tensor([24, 17], dtype=torch.int64).to(_DEVICE)
+    qs = None if floating else torch.rand(t, h, 1, generator=gen).to(_DEVICE)
+    ks = None if floating else torch.rand(pages, block, 1, generator=gen).to(_DEVICE)
     return [q, k, w, bt, r, p, le, top, qs, ks]
 
 
@@ -163,21 +178,21 @@ def test_float_and_mixed():
 
 def test_invalid_and_padding():
     a = data(top=39)
-    a[3].copy_(torch.tensor([[0, -1, 2**40], [5, 2**40, -1]], device="npu"))
-    a[4].copy_(torch.tensor([0, 1, -1, 2**40], device="npu"))
-    a[5].copy_(torch.tensor([2**63 - 1, 95, 100, 100], device="npu"))
+    a[3].copy_(torch.tensor([[0, -1, 2**40], [5, 2**40, -1]], device=_DEVICE))
+    a[4].copy_(torch.tensor([0, 1, -1, 2**40], device=_DEVICE))
+    a[5].copy_(torch.tensor([2**63 - 1, 95, 100, 100], device=_DEVICE))
     check(a)
     a[4].fill_(-1)
     check(a)
     a = data()
-    a[5].copy_(torch.tensor([0, 2, 3, 4], device="npu"))
+    a[5].copy_(torch.tensor([0, 2, 3, 4], device=_DEVICE))
     check(a)
 
 
 def test_unique_scores_and_ties():
     a = data(t=1, h=1, d=1, pages=6, block=8, top=9)
     a[0].fill_(1)
-    a[1].copy_(torch.arange(48, dtype=torch.int8).npu().reshape(6, 8, 1))
+    a[1].copy_(torch.arange(48, dtype=torch.int8).to(_DEVICE).reshape(6, 8, 1))
     a[2].fill_(1)
     a[4].zero_()
     a[5].fill_(95)
@@ -208,29 +223,29 @@ def test_empty_and_missing_scales():
 
 def test_model_shape_and_graph_replay():
     a = data(t=4, h=64, d=128, pages=40, block=32, top=512)
-    a[3] = (torch.arange(64, device="npu").reshape(2, 32) % 40).long()
+    a[3] = (torch.arange(64, device=_DEVICE).reshape(2, 32) % 40).long()
     a[5].fill_(4095)
     a[6].fill_(1024)
     check(a)
     mod = flaggems_vllm
     # Warm all kernels and allocations before capture.
     invoke(mod, a)
-    torch.npu.synchronize()
-    graph = torch.npu.NPUGraph()
-    with torch.npu.graph(graph):
+    _SYNC_MOD.synchronize()
+    graph = _GRAPH_CLS()
+    with _SYNC_MOD.graph(graph):
         out = invoke(mod, a)
     old = out.cpu()
-    a[3].copy_((torch.arange(64).reshape(2, 32).flip(1) % 40).long().npu())
-    a[4].copy_(torch.tensor([0, 1, 0, 1], device="npu"))
-    a[5].copy_(torch.tensor([319, 255, 127, 383], device="npu"))
-    a[6].copy_(torch.tensor([72, 88], device="npu"))
+    a[3].copy_((torch.arange(64).reshape(2, 32).flip(1) % 40).long().to(_DEVICE))
+    a[4].copy_(torch.tensor([0, 1, 0, 1], device=_DEVICE))
+    a[5].copy_(torch.tensor([319, 255, 127, 383], device=_DEVICE))
+    a[6].copy_(torch.tensor([72, 88], device=_DEVICE))
     a[0].neg_()
     a[1].neg_()
     a[8].mul_(0.75)
     a[9].mul_(0.5)
     out.fill_(-777)
     graph.replay()
-    torch.npu.synchronize()
+    _SYNC_MOD.synchronize()
     expected = check(a)
     assert torch.equal(out.cpu(), expected)
     assert not torch.equal(old, expected)
@@ -239,7 +254,7 @@ def test_model_shape_and_graph_replay():
         a[idx].neg_()
         out.fill_(-777)
         graph.replay()
-        torch.npu.synchronize()
+        _SYNC_MOD.synchronize()
         expected = check(a)
         assert torch.equal(out.cpu(), expected)
         assert not torch.equal(previous, expected)
@@ -252,24 +267,24 @@ def test_wide_high_pages():
     required = max(
         1409024 + (pages - 1) * 1496384 + 4096, 2 * (747520 + (pages - 1) * 748192 + 32)
     )
-    if torch.npu.mem_get_info()[0] < required + 1024**3:
+    if _SYNC_MOD.mem_get_info()[0] < required + 1024**3:
         pytest.skip("Wide-address gate requires 4.5GB plus 1GB free NPU memory")
-    key_storage = torch.empty(required, dtype=torch.int8, device="npu")
+    key_storage = torch.empty(required, dtype=torch.int8, device=_DEVICE)
     scale = key_storage.view(torch.float16)
     a[1] = key_storage.as_strided((pages, 32, 128), (1496384, 128, 1), 1409024)
     a[9] = scale.as_strided((pages, 32, 1), (748192, 1, 1), 747520)
     # Initialize just selected page views; never copy the large backing store.
     for i, page in enumerate([2997, 2998, 2999]):
         a[1][page].copy_(
-            (torch.arange(4096, device="npu").reshape(32, 128) % 17 - 8 + i).to(
+            (torch.arange(4096, device=_DEVICE).reshape(32, 128) % 17 - 8 + i).to(
                 torch.int8
             )
         )
         a[9][page].fill_(0.1 + i * 0.01)
-    a[3] = torch.tensor([[2999, 2997, 2998]], device="npu")
+    a[3] = torch.tensor([[2999, 2997, 2998]], device=_DEVICE)
     a[4].zero_()
     a[5].fill_(383)
-    a[6] = torch.tensor([96], device="npu")
+    a[6] = torch.tensor([96], device=_DEVICE)
     assert (2999 * a[1].stride(0)) > 2**31 and (2999 * a[9].stride(0)) > 2**31
     check(a)
 
@@ -286,16 +301,16 @@ def test_topk_transport_exact_bits():
             - cap / 2
         )
         cpu[::37] = 0
-        score = cpu[None].npu()
+        score = cpu[None].to(_DEVICE)
         p = triton.next_power_of_2(top)
         ns = triton.cdiv(cap, p)
-        v = torch.empty((1, ns, p), device="npu")
-        i = torch.empty((1, ns, p), dtype=torch.int32, device="npu")
+        v = torch.empty((1, ns, p), device=_DEVICE)
+        i = torch.empty((1, ns, p), dtype=torch.int32, device=_DEVICE)
         mod._sort_segments[(ns,)](score, v, i, cap, p, ns, 0)
         while ns > 1:
             os = triton.cdiv(ns, 2)
-            nv = torch.empty((1, os, p), device="npu")
-            ni = torch.empty((1, os, p), dtype=torch.int32, device="npu")
+            nv = torch.empty((1, os, p), device=_DEVICE)
+            ni = torch.empty((1, os, p), dtype=torch.int32, device=_DEVICE)
             mod._merge[(os,)](v, i, nv, ni, p, ns, os, 0)
             v, i, ns = nv, ni, os
         ids = i.cpu().long()[0, 0, :top]
@@ -328,9 +343,9 @@ def test_negative_weights_and_scales():
 @pytest.mark.parametrize("dim", [33, 128])
 def test_page_tile_fast_metadata_masks(dim):
     a = data(t=4, h=64, d=dim, pages=6, block=32, top=128)
-    a[3].copy_(torch.tensor([[0, -1, 2**40], [5, 2**40, -1]], device="npu"))
-    a[4].copy_(torch.tensor([0, 1, -1, 2**40], device="npu"))
-    a[5].copy_(torch.tensor([2**63 - 1, 383, 383, 383], device="npu"))
+    a[3].copy_(torch.tensor([[0, -1, 2**40], [5, 2**40, -1]], device=_DEVICE))
+    a[4].copy_(torch.tensor([0, 1, -1, 2**40], device=_DEVICE))
+    a[5].copy_(torch.tensor([2**63 - 1, 383, 383, 383], device=_DEVICE))
     a[6].fill_(96)
     out = check(a)
     assert bool((out[0, :32] >= 0).all())  # Physical page zero is valid.
@@ -339,7 +354,7 @@ def test_page_tile_fast_metadata_masks(dim):
     a[5].fill_(2)
     check(a)  # No causal candidates: the whole fast tile is skipped.
     for limit in (31, 33, 63):
-        a[3].copy_(torch.tensor([[0, 2, 4], [5, 3, 1]], device="npu"))
+        a[3].copy_(torch.tensor([[0, 2, 4], [5, 3, 1]], device=_DEVICE))
         a[5].fill_(limit * 4 - 1)
         check(a)  # A valid first row must retain the partial tile vector mask.
     a[5].fill_(383)
@@ -391,10 +406,18 @@ def test_sorted_merge_tuple_order(p):
             [[[pair[1] for pair in seg] for seg in row] for row in expected],
             dtype=torch.int32,
         )
-        out_values = torch.empty((2, os, p), device="npu")
-        out_ids = torch.empty((2, os, p), dtype=torch.int32, device="npu")
+        out_values = torch.empty((2, os, p), device=_DEVICE)
+        out_ids = torch.empty((2, os, p), dtype=torch.int32, device=_DEVICE)
         mod._launch_chunks(
-            mod._merge, 2 * os, values.npu(), ids.npu(), out_values, out_ids, p, ns, os
+            mod._merge,
+            2 * os,
+            values.to(_DEVICE),
+            ids.to(_DEVICE),
+            out_values,
+            out_ids,
+            p,
+            ns,
+            os,
         )
         assert torch.equal(out_values.cpu(), want_values)
         assert torch.equal(out_ids.cpu(), want_ids)
@@ -478,12 +501,12 @@ def test_nonfinite_scores_excluded_across_segments():
     a[0].fill_(1)
     a[1].fill_(1)
     a[2].fill_(1)
-    a[3].copy_(torch.tensor([[0, 1, 2]], device="npu").expand_as(a[3]))
+    a[3].copy_(torch.tensor([[0, 1, 2]], device=_DEVICE).expand_as(a[3]))
     a[4].zero_()
     a[5].fill_(383)
     a[6].fill_(96)
     a[8] = None
-    a[9] = torch.full((3, 32, 1), torch.inf, device="npu")
+    a[9] = torch.full((3, 32, 1), torch.inf, device=_DEVICE)
     a[9][0, 1] = torch.nan
     a[9][0, 2] = 3
     a[9][1, 0] = 8
@@ -554,9 +577,9 @@ def test_strided_quantized_query_graph_reloads_input_and_metadata():
     args[0] = backing[..., 0]
     args[0].copy_(original)
     invoke(flaggems_vllm, args)
-    torch.npu.synchronize()
-    graph = torch.npu.NPUGraph()
-    with torch.npu.graph(graph):
+    _SYNC_MOD.synchronize()
+    graph = _GRAPH_CLS()
+    with _SYNC_MOD.graph(graph):
         output = invoke(flaggems_vllm, args)
     for version in (1, -1):
         args[0].copy_(original * version)
@@ -565,7 +588,7 @@ def test_strided_quantized_query_graph_reloads_input_and_metadata():
             args[4][1] = 1
         output.fill_(-2)
         graph.replay()
-        torch.npu.synchronize()
+        _SYNC_MOD.synchronize()
         check(args, output=output)
 
 
@@ -593,7 +616,11 @@ def make_vllm_ascend_case(tokens, metadata_op):
     q[:, bits, bits] = 1
     weights = torch.zeros((tokens, heads), dtype=torch.float16)
     weights[:, :7] = 2**bits
-    q, keys, weights = q.npu(), keys.reshape(4, 32, dim).npu(), weights.npu()
+    q, keys, weights = (
+        q.to(_DEVICE),
+        keys.reshape(4, 32, dim).to(_DEVICE),
+        weights.to(_DEVICE),
+    )
     query_scale = torch.ones_like(weights)
     key_scale = torch.ones((4, 32, 1), dtype=torch.float16, device=q.device)
     table = torch.arange(4, dtype=torch.int32, device=q.device).reshape(1, 4)
