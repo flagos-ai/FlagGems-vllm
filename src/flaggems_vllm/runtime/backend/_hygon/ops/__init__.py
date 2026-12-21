@@ -116,6 +116,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.gemma_rms_norm import (  # noqa: F
     gemma_rms_norm,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.group_list_cumsum import group_list_cumsum
+from flaggems_vllm.runtime.backend._hygon.ops.hc_collapse import hc_collapse
 from flaggems_vllm.runtime.backend._hygon.ops.hc_combine_norm import hc_combine_norm
 from flaggems_vllm.runtime.backend._hygon.ops.hc_gate_mix import hc_gate_mix
 from flaggems_vllm.runtime.backend._hygon.ops.hc_silu import hc_silu
@@ -239,6 +240,7 @@ __all__ = [
     "gdn_w8a16_int8",
     "gemma_rms_norm",
     "group_list_cumsum",
+    "hc_collapse",
     "hc_combine_norm",
     "hc_gate_mix",
     "hc_silu",

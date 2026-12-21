@@ -23,11 +23,12 @@ from . import accuracy_utils, conftest
 
 pytestmark = pytest.mark.skipif(
     (
-        flaggems_vllm.device not in ("cuda", "npu")
-        or flaggems_vllm.vendor_name not in ("nvidia", "ascend", "metax")
+        flaggems_vllm.device not in ("cuda", "npu", "musa")
+        or flaggems_vllm.vendor_name
+        not in ("nvidia", "ascend", "metax", "thead", "hygon", "mthreads")
     )
     and flaggems_vllm.vendor_name != "enflame",
-    reason="Requires NVIDIA, Ascend or MetaX",
+    reason="Requires NVIDIA, Ascend, MetaX, T-Head, Hygon, Moore Threads or Enflame",
 )
 
 
@@ -88,9 +89,12 @@ def test_hc_collapse_special_values():
     x[0, 0, 0] = float("nan")
     x[0, 0, 1] = float("inf")
     x[0, 0, 2] = -float("inf")
-    expected = (p[..., None] * x.float()).sum(1).to(x.dtype)
+    # Use an independent IEEE reference: MUSA's Torch sum can turn isolated
+    # infinities into NaN, while both the vendor and FlagGems kernels preserve
+    # the expected infinity signs.
+    expected = (p.cpu()[..., None] * x.cpu().float()).sum(1).to(x.dtype)
     torch.testing.assert_close(
-        flaggems_vllm.hc_collapse(x, p), expected, equal_nan=True
+        flaggems_vllm.hc_collapse(x, p).cpu(), expected, equal_nan=True
     )
 
 
@@ -112,4 +116,19 @@ def test_hc_collapse_wave64(strided):
         source_reference(x, p),
         atol=0.016,
         rtol=0.01,
+    )
+
+
+@pytest.mark.hc_collapse
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend required")
+@pytest.mark.parametrize("shape", [(3, 3, 17), (33, 4, 5137)])
+def test_hc_collapse_without_tensorview(shape, monkeypatch):
+    from flaggems_vllm.runtime.backend._ascend import tensorview
+
+    monkeypatch.setattr(tensorview, "HAS_TENSORVIEW", False)
+    (x, p), _ = build_inputs(
+        {"shape": shape, "strided": False}, torch.bfloat16, flaggems_vllm.device
+    )
+    torch.testing.assert_close(
+        flaggems_vllm.hc_collapse(x, p), source_reference(x, p), atol=0.016, rtol=0.01
     )

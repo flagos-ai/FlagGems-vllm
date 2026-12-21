@@ -60,6 +60,55 @@ def _hc_collapse_kernel(X, P, Y, SHAPE: tl.constexpr, BLOCK_H: tl.constexpr):
     tl.store(Y + row * H + col, acc, valid)
 
 
+@triton.jit
+def _hc_collapse_tiled_kernel(
+    X,
+    P,
+    Y,
+    T: tl.constexpr,
+    HC: tl.constexpr,
+    H: tl.constexpr,
+    ST: tl.constexpr,
+    SC: tl.constexpr,
+    SH: tl.constexpr,
+    PT: tl.constexpr,
+    PC: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    rows = tl.program_id(0).to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T)
+    cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    valid = (rows[:, None] < T) & (cols[None, :] < H)
+    acc = tl.full((BLOCK_T, BLOCK_H), 0, tl.float32)
+    for channel in tl.range(HC, loop_unroll_factor=4):
+        w = tl.load(P + rows * PT + channel * PC, rows < T, other=0)
+        x = tl.load(
+            X + rows[:, None] * ST + channel * SC + cols[None, :] * SH,
+            valid,
+            other=0,
+        ).to(tl.float32)
+        acc += w[:, None] * x
+    tl.store(Y + rows[:, None] * H + cols[None, :], acc, valid)
+
+
+def _launch_tiled(x, pre_mix, out, block_t, block_h, warps):
+    t, hc, h = x.shape
+    _hc_collapse_tiled_kernel[(triton.cdiv(t, block_t), triton.cdiv(h, block_h))](
+        x,
+        pre_mix,
+        out,
+        t,
+        hc,
+        h,
+        *x.stride(),
+        *pre_mix.stride(),
+        block_t,
+        block_h,
+        num_warps=warps,
+        enable_fp_fusion=False,
+    )
+
+
 def validate_inputs(x, pre_mix):
     if x.ndim != 3 or pre_mix.ndim != 2:
         raise ValueError("expected X[T,HC,H] and pre_mix[T,HC]")
@@ -92,10 +141,28 @@ def hc_collapse(x, pre_mix):
         )
 
         return metax_hc_collapse(x, pre_mix)
+    if runtime.device.vendor_name == "thead":
+        from flaggems_vllm.runtime.backend._thead.ops.hc_collapse import (
+            hc_collapse as thead_hc_collapse,
+        )
+
+        return thead_hc_collapse(x, pre_mix)
+    if runtime.device.vendor_name == "hygon":
+        from flaggems_vllm.runtime.backend._hygon.ops.hc_collapse import (
+            hc_collapse as hygon_hc_collapse,
+        )
+
+        return hygon_hc_collapse(x, pre_mix)
+    if runtime.device.vendor_name == "mthreads":
+        from flaggems_vllm.runtime.backend._mthreads.ops.hc_collapse import (
+            hc_collapse as mthreads_hc_collapse,
+        )
+
+        return mthreads_hc_collapse(x, pre_mix)
     validate_inputs(x, pre_mix)
     if x.device.type != "cuda" or runtime.device.vendor_name != "nvidia":
         raise NotImplementedError(
-            "hc_collapse requires NVIDIA, Ascend or MetaX tensors"
+            "hc_collapse requires NVIDIA, Ascend, MetaX, T-Head, Hygon or MUSA tensors"
         )
     t, hc, h = x.shape
     if not t or not h:
