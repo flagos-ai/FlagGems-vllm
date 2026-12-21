@@ -28,6 +28,8 @@ def device():
                 torch.npu.config.allow_internal_format = previous
     elif vendor == "nvidia" and torch.cuda.is_available():
         yield torch.device("cuda", torch.cuda.current_device())
+    elif vendor == "enflame":
+        yield torch.device(flaggems_vllm.device, torch.gcu.current_device())
     else:
         pytest.skip("MiniMax requires NVIDIA CUDA or Ascend 910B")
 
@@ -172,6 +174,8 @@ def test_minimax_qknorm_rope_cache(tokens, heads, layout, device, caplog):
     ):
         check_call(flaggems_vllm.minimax_qknorm_rope_cache, case)
     prefix = "GEMS_ASCEND" if device.type == "npu" else "GEMS"
+    if flaggems_vllm.vendor_name == "enflame":
+        prefix = "GEMS_ENFLAME"
     assert f"{prefix} MINIMAX_QKNORM_ROPE_CACHE" in caplog.messages
 
 

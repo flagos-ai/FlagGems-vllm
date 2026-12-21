@@ -208,6 +208,9 @@ def _build_inputs(
 
 def _input_fn(shape, dtype, device):
     case = _CASES_BY_NAME[shape[0]]
+    # enflame GCU grid.y limit 255: vLLM native launches batch rows on grid.y.
+    if gems.vendor_name == "enflame" and case.name == "k3_tp8_mtp1_bs256":
+        return
     inputs = _build_inputs(
         case,
         dtype,
@@ -259,16 +262,16 @@ class KDARecoverSSMVerifyBenchmark(base.GenericBenchmarkExcluse1D):
 @pytest.mark.kda_recoverssm_verify
 def test_kda_recoverssm_verify():
     baseline_op = _get_baseline_op()
-
-    with pytest.MonkeyPatch.context() as patch:
-        if gems.vendor_name == "ascend":
-            patch.setenv("TRITON_ALL_BLOCKS_PARALLEL", "1")
-        bench = KDARecoverSSMVerifyBenchmark(
-            input_fn=_input_fn,
-            op_name=OP_NAME,
-            torch_op=baseline_op,
-            gems_op=gems.kda_recoverssm_verify,
-            dtypes=_get_supported_dtypes(),
-            is_inplace=IS_INPLACE,
-        )
-        bench.run()
+    # The Ascend KDA implementation disables auto-blockify per kernel
+    # (``enable_auto_blockify=False``). Exporting TRITON_ALL_BLOCKS_PARALLEL
+    # globally here also reaches the vendor-native Triton baseline, which is
+    # miscompiled with that setting on the Ascend image.
+    bench = KDARecoverSSMVerifyBenchmark(
+        input_fn=_input_fn,
+        op_name=OP_NAME,
+        torch_op=baseline_op,
+        gems_op=gems.kda_recoverssm_verify,
+        dtypes=_get_supported_dtypes(),
+        is_inplace=IS_INPLACE,
+    )
+    bench.run()

@@ -88,7 +88,9 @@ HYGON = VENDOR == "hygon" and torch.cuda.is_available()
 METAX = VENDOR == "metax" and torch.cuda.is_available()
 MTHREADS = VENDOR == "mthreads" and torch.musa.is_available()
 THEAD = VENDOR == "thead" and torch.cuda.is_available()
-SUPPORTED = FP8_GPU or ASCEND or HYGON or METAX or MTHREADS or THEAD
+SUPPORTED = (
+    FP8_GPU or ASCEND or HYGON or METAX or MTHREADS or THEAD or VENDOR == "enflame"
+)
 
 
 def _deep_gemm_jit_available():

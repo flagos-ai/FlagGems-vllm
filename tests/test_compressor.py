@@ -74,7 +74,7 @@ def _assert_outputs_close(triton_output, ref_output, inputs):
 
 @pytest.mark.compressor
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend",
+    flaggems_vllm.vendor_name not in ("ascend", "enflame"),
     reason="compressor is only implemented for the ascend vendor",
 )
 @pytest.mark.parametrize("case_name", CASES)
@@ -202,7 +202,9 @@ def _cpu_compressor_inputs(inputs):
 
 
 @pytest.mark.compressor
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend workspace")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("ascend", "enflame"), reason="Ascend workspace"
+)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("layout", ["contiguous", "column_strided", "batch_strided"])
 @pytest.mark.parametrize(
@@ -236,7 +238,8 @@ def test_compressor_prepared_reads_live_input(
 
 @pytest.mark.compressor
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend", reason="Ascend workspace graph"
+    flaggems_vllm.vendor_name not in ("ascend", "enflame"),
+    reason="Ascend workspace graph",
 )
 @pytest.mark.parametrize("layout", ["column_strided", "batch_strided"])
 def test_compressor_prepared_strided_graph(layout):
@@ -247,9 +250,14 @@ def test_compressor_prepared_strided_graph(layout):
     workspace = implementation.prepare_compressor_workspace(**inputs)
     initial_state = inputs["state_cache"].clone()
     implementation.compressor_prepared(workspace)
-    graph = torch.npu.NPUGraph()
-    with torch.npu.graph(graph):
-        actual = implementation.compressor_prepared(workspace)
+    if flaggems_vllm.vendor_name == "enflame":
+        graph = torch.gcu.GCUGraph()
+        with torch.gcu.graph(graph):
+            actual = implementation.compressor_prepared(workspace)
+    else:
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            actual = implementation.compressor_prepared(workspace)
     source = inputs["x"].cpu()
     for scale in [0.5, -0.25]:
         inputs["x"].copy_(source * scale + 0.0625)
@@ -269,7 +277,9 @@ def test_compressor_prepared_strided_graph(layout):
 
 
 @pytest.mark.compressor
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend cache bounds")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("ascend", "enflame"), reason="Ascend cache bounds"
+)
 @pytest.mark.parametrize("page", [-1, 0, 3])
 @pytest.mark.parametrize("tokens,start", [(1, 0), (1, 3), (5, 0)])
 def test_compressor_invalid_page_preserves_backing_storage(page, tokens, start):
