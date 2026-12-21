@@ -245,6 +245,12 @@ def _generic_score_plan(q, k_cache, page_table, decode_query_len):
 def _mthreads_score_plan(q, k_cache, page_table, decode_query_len):
     num_blocks = k_cache.shape[0]
     num_requests = q.shape[0] // decode_query_len
+    if (
+        q.dtype == torch.bfloat16
+        and num_blocks <= _SMALL_POOL_MAX_BLOCKS
+        and 16 < num_requests <= 80
+    ):
+        return "tile", _SCORE_BLOCK_N, _SCORE_NUM_WARPS
     if num_requests >= 128:
         if num_blocks > 1000 or q.dtype != torch.bfloat16:
             return "tile", 128, 4

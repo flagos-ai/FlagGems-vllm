@@ -21,7 +21,7 @@ import torch
 
 import flaggems_vllm
 from flaggems_vllm import qsa_prepare
-from tests.qsa_prepare_reference import vendor_reference
+from tests.qsa_prepare_reference import native_fp8_supported, vendor_reference
 
 # ------------------------------------------------------------------ constants
 HEAD_DIM = 128
@@ -112,9 +112,7 @@ CASES = [
     pytest.param(True, True, True, 4, LONG_BATCH, id="long"),
 ]
 
-HAS_NATIVE_FP8 = hasattr(torch, "float8_e4m3fn") and (
-    flaggems_vllm.SUPPORTED_FP8_DTYPE == torch.float8_e4m3fn
-)
+HAS_NATIVE_FP8 = native_fp8_supported()
 
 DTYPES = [
     pytest.param(torch.bfloat16, id="bf16"),
@@ -297,10 +295,10 @@ def _main_inputs(case: "QsaPrepareCase", fp8_cache: bool) -> dict:
     qkv_width = 2 * (MAIN_QUERY_HEADS + MAIN_KV_HEADS) * MAIN_HEAD_DIM
     qkv = torch.randn(
         num_tokens,
-        qkv_width + (QUERY_HEADS + 1) * HEAD_DIM,
+        qkv_width,
         dtype=torch.bfloat16,
         device=case.device,
-    )[:, :qkv_width]
+    )
     return dict(
         main_qkv=qkv,
         main_q_norm_weight=norm_weights[0],
@@ -825,7 +823,23 @@ def test_qsa_prepare_matches_torch_reference(
     mrope, is_2d_positions, cache_rope_positions, state_size, batch, dtype
 ) -> None:
     case = _case(mrope, is_2d_positions, cache_rope_positions, state_size, batch, dtype)
-    _assert_matches(case.run_kernel(), case.run_reference())
+    # The kernel updates the KV cache in place. Build the reference from the
+    # original cache, not from a potentially corrupted post-launch snapshot.
+    cache = case.main["main_kv_cache"]
+    sentinel = 0x42  # finite, nonzero bytes in both bf16 and e4m3
+    cache.view(torch.uint8).fill_(sentinel)
+    expected = case.run_reference()
+    actual = case.run_kernel()
+    _assert_matches(actual, expected)
+
+    # Slots without a writer must preserve every bit, even within the numerical
+    # tolerance used for the rotated keys. Exclude the negative padding slot.
+    slots = case.main["main_slot_mapping"]
+    untouched = torch.ones(cache.shape[:2], dtype=torch.bool, device=cache.device)
+    untouched.view(-1)[slots[slots >= 0]] = False
+    assert (
+        cache.view(torch.uint8)[untouched] == sentinel
+    ).all(), "unmapped main KV slot overwritten"
 
 
 @pytest.mark.qsa_prepare
@@ -840,6 +854,10 @@ def test_qsa_prepare_matches_vllm(
 
     CUDA builds use vLLM's native fused operator; Ascend builds use the
     vllm-ascend operator composition, because the native kernel is CUDA-only.
+    Ascend 910B has no usable vendor baseline: the vllm-ascend composition's
+    fused indexer norm+RoPE (``triton_qsa_rmsnorm_mrope``) launches a (16384, 4)
+    grid above the 65535 ``coreDim`` limit of the Ascend runtime at 16384 tokens,
+    so ``vendor_reference()`` returns ``None`` there and the case skips.
     """
 
     reference = vendor_reference()

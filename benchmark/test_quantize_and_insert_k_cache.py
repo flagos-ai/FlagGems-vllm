@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 FlagOS Contributors
-"""CUDA/MUSA/PPU/MACA/DTK/NPU Event timing: 10 warmups, mean of 50 timed calls.
-
-Fixed call counts apply to both Gems and native vLLM; --warmup/--iter duration
-budgets do not apply to these four benchmarks. State resets are outside events.
-Historical baselines must be recollected with the matching Event mean protocol.
+"""T-Head, MThreads and Hygon time the vLLM V4 writer and Gems on the same device.
+Ascend uses do_bench_npu with 5 warmups and 30 active calls.
+Other backends use the mean of 50 device Events after 10 warmups.
 """
 
 import copy
@@ -34,18 +32,23 @@ from benchmark.consts import (
     lookup_base_record_ex,
     lookup_scaling_factor,
 )
-from benchmark.utils import event_samples
+from benchmark.utils import (
+    ASCEND_PROFILER_API,
+    ASCEND_PROFILER_TIMING,
+    ascend_profiler_latency,
+    event_samples,
+)
 from tools import collect_baseline_nvidia as collector
 
 pytestmark = pytest.mark.quantize_and_insert_k_cache
 EVENT_PROTOCOL = "no-graph-device-event-reset-outside-10warmup-50sample-mean"
-MIN_NORMALIZED_SPEEDUP = 0.9
+MIN_SPEEDUP = 0.9
 REPORT_ONLY_THRESHOLDS = {
-    "mthreads": workload.MUSA_SPEEDUP_REPORT_THRESHOLD,
     "thead": 0.95,
     "ascend": 0.95,
 }
 EQUIVALENT_VENDORS = workload.EQUIVALENT_VENDORS
+SAME_DEVICE_VENDORS = workload.SAME_DEVICE_VENDORS
 
 
 def _positive_finite(value):
@@ -57,9 +60,9 @@ def _positive_finite(value):
     )
 
 
-def _event_name():
+def _timing_device():
     if gems.vendor_name == "ascend":
-        return "Ascend NPU Event (torch.npu.Event)"
+        return ASCEND_PROFILER_TIMING["timing_device"]
     if gems.vendor_name == "mthreads":
         return "MUSA Event"
     if gems.vendor_name == "thead":
@@ -71,36 +74,32 @@ def _event_name():
     return "CUDA Event"
 
 
-def _event_api():
-    device = gems.runtime.torch_device_fn
-    if gems.vendor_name == "ascend":
-        if gems.device != "npu" or device.Event is not torch.npu.Event:
-            raise ValueError("Ascend equivalent timing requires torch.npu.Event")
-        return "torch.npu.Event"
-    return f"{device.__name__}.Event"
-
-
 def _check_equivalent_protocol():
     if Config.mode.value != "kernel":
         raise ValueError(
-            f"{_event_name()} comparison requires --mode kernel, without Graph"
+            f"{_timing_device()} comparison requires --mode kernel, without Graph"
         )
     if Config.base_data is None:
         raise ValueError(
-            f"{_event_name()} comparison requires --base-data with NVIDIA Event latency_ms"
+            f"{_timing_device()} comparison requires --base-data with NVIDIA Event latency_ms"
         )
 
 
 @lru_cache(None)
-def _equivalent_environment():
+def _benchmark_environment():
     versions = {}
-    packages = (
-        "torch-npu" if gems.vendor_name == "ascend" else "torch_musa",
-        "flagtree",
-        "vllm",
-    )
+    packages = ("flagtree", "vllm")
+    if gems.vendor_name == "thead":
+        import vllm
+
+        packages += ("vllm-sail",)
+        versions["vllm_runtime"] = vllm.__version__
+    elif gems.vendor_name == "mthreads":
+        packages += ("torch_musa",)
     if gems.vendor_name == "ascend":
+        packages += ("torch-npu",)
         versions.update(
+            benchmark_api=ASCEND_PROFILER_API,
             cann_version=getattr(torch.version, "cann", None),
             npu_device=gems.runtime.torch_device_fn.current_device(),
             ascend_rt_visible_devices=os.environ.get("ASCEND_RT_VISIBLE_DEVICES"),
@@ -128,7 +127,7 @@ def _equivalent_environment():
         / f"src/flaggems_vllm/runtime/backend/_{gems.vendor_name}/tune_configs.yaml",
         repo / "benchmark/core_shapes.yaml",
     )
-    if gems.vendor_name in ("thead", "hygon", "ascend"):
+    if gems.vendor_name in ("thead", "hygon", "ascend", "mthreads"):
         backend = repo / f"src/flaggems_vllm/runtime/backend/_{gems.vendor_name}/ops"
         paths += (
             backend / "quantize_and_insert_k_cache.py",
@@ -136,14 +135,14 @@ def _equivalent_environment():
             backend / "__init__.py",
         )
         if gems.vendor_name == "ascend":
-            paths += (
-                backend.parent
-                / "fused/fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert.py",
-                repo / "benchmark/utils.py",
-            )
-    return dict(
+            paths += (repo / "benchmark/utils.py",)
+    environment = dict(
         backend=gems.vendor_name,
-        event_api=_event_api(),
+        event_api=(
+            None
+            if gems.vendor_name == "ascend"
+            else f"{gems.runtime.torch_device_fn.__name__}.Event"
+        ),
         cuda_visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES"),
         musa_visible_devices=os.environ.get("MUSA_VISIBLE_DEVICES"),
         torch=torch.__version__,
@@ -157,6 +156,28 @@ def _equivalent_environment():
             for p in paths
         },
     )
+    if gems.vendor_name == "ascend":
+        # optest can use a partial checkout with a separately installed runtime.
+        # The scale helper moved from fused/ to ops/. Keep the original report key.
+        ascend = Path("runtime/backend/_ascend")
+        name = "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert.py"
+        key = f"src/flaggems_vllm/{ascend}/fused/{name}"
+        installed = Path(gems.__file__).resolve().parent / ascend
+        for path in (
+            backend / name,
+            repo / key,
+            installed / "ops" / name,
+            installed / "fused" / name,
+        ):
+            try:
+                source = path.read_bytes()
+            except FileNotFoundError:
+                continue
+            environment["source_sha256"][key] = hashlib.sha256(source).hexdigest()
+            break
+        else:
+            environment["missing_source_files"] = [key]
+    return environment
 
 
 def _equivalent_baseline(base_data, binding, dtype, data, chip):
@@ -191,10 +212,6 @@ def _equivalent_baseline(base_data, binding, dtype, data, chip):
         None,
     )
     if target_chip is None:
-        if gems.vendor_name == "hygon" and chip.strip().upper() == "BW":
-            raise ValueError(
-                "Set HYGON_CHIP_MODEL to the BW board model in --base-data"
-            )
         raise ValueError(f"No exact {gems.vendor_name} hardware factor for {chip}")
     record = _validate_baseline_record(base_data, binding, dtype)
     factor = collector_relative_scaling_factor(
@@ -284,6 +301,11 @@ class QuantizeAndInsertKCacheBenchmark(Benchmark):
         native = None if gems.vendor_name in EQUIVALENT_VENDORS else workload.native()
         if native is None and gems.vendor_name not in EQUIVALENT_VENDORS:
             pytest.fail(workload.NATIVE_UNAVAILABLE_REASON)
+        if (
+            gems.vendor_name in SAME_DEVICE_VENDORS
+            and native is gems.quantize_and_insert_k_cache
+        ):
+            pytest.fail("The benchmark requires an independent vLLM writer")
         super().__init__(
             workload.OP_NAME,
             native,
@@ -300,6 +322,10 @@ class QuantizeAndInsertKCacheBenchmark(Benchmark):
     def get_input_iter(self, dtype):
         if gems.vendor_name in EQUIVALENT_VENDORS:
             _check_equivalent_protocol()
+        elif gems.vendor_name in SAME_DEVICE_VENDORS and Config.mode.value != "kernel":
+            raise ValueError(
+                "Same-device vLLM comparison requires --mode kernel, without Graph"
+            )
         for binding in self.shapes:
             self.current_binding = binding
             self.current_details = dict(baseline_key=workload.key_shape(binding))
@@ -361,16 +387,38 @@ class QuantizeAndInsertKCacheBenchmark(Benchmark):
             **workload.config(self.current_binding, kwargs["k"].dtype),
             **self.baseline_context,
         )
-        self.current_details.update(
-            graph=False,
-            timing_protocol=EVENT_PROTOCOL,
-            timing_device=_event_name(),
-            timing_api=_event_api(),
-            warmup_calls=10,
-            timed_calls=50,
-            aggregation="mean",
-        )
-        if gems.vendor_name in EQUIVALENT_VENDORS:
+        self.current_details["graph"] = False
+        if gems.vendor_name == "ascend":
+            self.current_details.update(ASCEND_PROFILER_TIMING)
+        else:
+            self.current_details.update(
+                timing_protocol=EVENT_PROTOCOL,
+                timing_device=_timing_device(),
+                timing_api=f"{gems.runtime.torch_device_fn.__name__}.Event",
+                warmup_calls=10,
+                timed_calls=50,
+                aggregation="mean",
+            )
+        if gems.vendor_name in SAME_DEVICE_VENDORS:
+            label = {"mthreads": "MUSA", "hygon": "Hygon", "thead": "PPU"}[
+                gems.vendor_name
+            ]
+            self.current_details.update(
+                backend=gems.vendor_name,
+                gpu=gems.runtime.torch_device_fn.get_device_name(),
+                environment=_benchmark_environment(),
+                comparison_source=f"vLLM on the same {label} device",
+                baseline_op=f"{self.torch_op.__module__}.{self.torch_op.__name__}",
+                baseline_timing_device=_timing_device(),
+                baseline_timing_protocol=EVENT_PROTOCOL,
+                accuracy="PASS (byte-exact cache comparison before timing)",
+            )
+            if gems.vendor_name in ("mthreads", "thead"):
+                self.current_details.update(
+                    shape_source_vllm_version="0.32.0",
+                    vllm_version=self.current_details["environment"]["vllm"],
+                )
+        elif gems.vendor_name in EQUIVALENT_VENDORS:
             if self.baseline_sha256 is None:
                 self.baseline_sha256 = hashlib.sha256(
                     json.dumps(Config.base_data, sort_keys=True).encode()
@@ -378,51 +426,56 @@ class QuantizeAndInsertKCacheBenchmark(Benchmark):
             self.current_details.update(
                 backend=gems.vendor_name,
                 gpu=gems.runtime.torch_device_fn.get_device_name(),
-                environment=_equivalent_environment(),
+                environment=_benchmark_environment(),
                 comparison_source=f"{self.current_details['reference_chip']} hardware-normalized",
                 baseline_latency_field="latency_ms",
                 baseline_timing_device="CUDA Event",
                 baseline_timing_protocol=EVENT_PROTOCOL,
                 baseline_content_sha256=self.baseline_sha256,
-                timing_device=_event_name(),
-                timing_protocol=EVENT_PROTOCOL,
-                graph=False,
-                warmup_calls=10,
-                timed_calls=50,
                 accuracy="NOT_RUN (separate correctness suite)",
                 correctness_test="tests/test_quantize_and_insert_k_cache.py",
                 baseline_input_content="not recorded; input specs and generator matched",
             )
         return self.current_details
 
-    def get_baseline_scaling_factor(self, record, dtype):
+    def get_baseline_scaling_factor(self, record, dtype, *args, **kwargs):
+        # get_input_iter already validated the factor for this chip and workload.
         return self.baseline_context["baseline_factor"]
 
     def get_latency(self, op, *args, **kwargs):
         if gems.vendor_name not in EQUIVALENT_VENDORS:
-            return statistics.mean(
-                event_samples(lambda: op(*args, **kwargs), gems.runtime.torch_device_fn)
+            samples = event_samples(
+                lambda: op(*args, **kwargs), gems.runtime.torch_device_fn
             )
+            latency = statistics.mean(samples)
+            if gems.vendor_name in SAME_DEVICE_VENDORS:
+                self._record_native_latency(op, latency, samples)
+            return latency
         _check_equivalent_protocol()
-        samples = event_samples(
-            lambda: op(*args, **kwargs), gems.runtime.torch_device_fn
-        )
-        if not samples or not all(_positive_finite(v) for v in samples):
-            raise ValueError(f"{_event_name()} samples must be positive and finite")
-        if gems.vendor_name == "ascend" and len(samples) != 50:
-            raise ValueError("Ascend equivalent timing requires 50 NPU Event samples")
-        latency = statistics.mean(samples)
         details = self.current_details
+        if gems.vendor_name == "ascend":
+            latency = ascend_profiler_latency(lambda: op(*args, **kwargs))
+        else:
+            samples = event_samples(
+                lambda: op(*args, **kwargs), gems.runtime.torch_device_fn
+            )
+            if not samples or not all(_positive_finite(v) for v in samples):
+                raise ValueError(
+                    f"{_timing_device()} samples must be positive and finite"
+                )
+            latency = statistics.mean(samples)
+            details.update(
+                sample_count=len(samples),
+                sample_min_ms=min(samples),
+                sample_max_ms=max(samples),
+                samples_ms=list(samples),
+            )
         base_ms = details["baseline_latency_ms"]
         factor = details["baseline_factor"]
         normalized = base_ms / latency / factor
-        threshold = REPORT_ONLY_THRESHOLDS.get(gems.vendor_name, MIN_NORMALIZED_SPEEDUP)
+        threshold = REPORT_ONLY_THRESHOLDS.get(gems.vendor_name, MIN_SPEEDUP)
         details.update(
             gems_latency_ms=latency,
-            sample_count=len(samples),
-            sample_min_ms=min(samples),
-            sample_max_ms=max(samples),
-            samples_ms=list(samples),
             raw_speedup=base_ms / latency,
             normalized_speedup=normalized,
             performance_threshold=threshold,
@@ -431,14 +484,32 @@ class QuantizeAndInsertKCacheBenchmark(Benchmark):
         self.measurements.append(details)
         print(
             f"[equivalent] {details['baseline_key']}: "
-            f"{details['reference_chip']}_Event={base_ms:.6f}ms {_event_name()}={latency:.6f}ms "
+            f"{details['reference_chip']}_Event={base_ms:.6f}ms {_timing_device()}={latency:.6f}ms "
             f"factor={factor:.6f} raw={base_ms / latency:.3f} "
             f"normalized={normalized:.3f}"
         )
         return latency
 
+    def _record_native_latency(self, op, latency, samples):
+        details = self.current_details
+        if op is self.torch_op:
+            details.update(baseline_latency_ms=latency, baseline_samples_ms=samples)
+            return
+        details.update(gems_latency_ms=latency, samples_ms=samples)
+        if "baseline_latency_ms" not in details:  # --metrics latency
+            return
+        speedup = details["baseline_latency_ms"] / latency
+        threshold = REPORT_ONLY_THRESHOLDS.get(gems.vendor_name, MIN_SPEEDUP)
+        details.update(
+            raw_speedup=speedup,
+            performance_threshold=threshold,
+            performance_status="PASS" if speedup >= threshold else "BELOW_TARGET",
+        )
+        self.measurements.append(details)
 
-def _record_equivalent_summary(bench, threshold, backend_label):
+
+def _record_summary(bench, threshold, backend_label, *, native=False):
+    ratio = "raw_speedup" if native else "normalized_speedup"
     summary = Config.performance_summaries.setdefault(
         workload.OP_NAME,
         dict(
@@ -448,23 +519,23 @@ def _record_equivalent_summary(bench, threshold, backend_label):
             below_threshold=[],
         ),
     )
+    if native:
+        summary["speedup_key"] = ratio
     summary["measured_points"] += len(bench.measurements)
     for row in bench.measurements:
-        if row["normalized_speedup"] < threshold:
-            summary["below_threshold"].append(
-                dict(
-                    baseline_key=row["baseline_key"],
-                    dtype=row["dtype"],
-                    dims=dict(
-                        N=row["dims"]["num_tokens"], block_size=row["block_size"]
-                    ),
-                    reference_chip=row["reference_chip"],
-                    baseline_latency_ms=row["baseline_latency_ms"],
-                    gems_latency_ms=row["gems_latency_ms"],
-                    hardware_factor=row["baseline_factor"],
-                    normalized_speedup=row["normalized_speedup"],
-                )
+        if row[ratio] < threshold:
+            point = dict(
+                baseline_key=row["baseline_key"],
+                dtype=row["dtype"],
+                dims=dict(N=row["dims"]["num_tokens"], block_size=row["block_size"]),
+                reference_chip="vLLM" if native else row["reference_chip"],
+                baseline_latency_ms=row["baseline_latency_ms"],
+                gems_latency_ms=row["gems_latency_ms"],
             )
+            point[ratio] = row[ratio]
+            if not native:
+                point["hardware_factor"] = row["baseline_factor"]
+            summary["below_threshold"].append(point)
 
 
 @pytest.mark.op_timeout(12600)
@@ -475,30 +546,35 @@ def test_quantize_and_insert_k_cache():
     try:
         bench.run()
     except (Exception, pytest.fail.Exception) as exc:
-        if gems.vendor_name in ("thead", "metax", "hygon", "ascend"):
+        if gems.vendor_name in (*EQUIVALENT_VENDORS, *SAME_DEVICE_VENDORS):
             details = dict(getattr(bench, "current_details", {}))
             details.update(performance_status="ERROR", error_msg=str(exc))
             update_result(workload.OP_NAME, details)
         raise
     finally:
         if not Config.query:
-            if gems.vendor_name in REPORT_ONLY_THRESHOLDS:
-                _record_equivalent_summary(
+            if gems.vendor_name in SAME_DEVICE_VENDORS and bench.measurements:
+                _record_summary(
                     bench,
-                    REPORT_ONLY_THRESHOLDS[gems.vendor_name],
-                    {"mthreads": "MUSA", "thead": "PPU", "ascend": "Ascend"}[
-                        gems.vendor_name
-                    ],
+                    REPORT_ONLY_THRESHOLDS.get(gems.vendor_name, MIN_SPEEDUP),
+                    "FlagGems",
+                    native=True,
                 )
-            elif gems.vendor_name == "hygon":
-                _record_equivalent_summary(bench, MIN_NORMALIZED_SPEEDUP, "Hygon")
-    if gems.vendor_name in EQUIVALENT_VENDORS and not Config.query:
+            elif gems.vendor_name == "ascend":
+                _record_summary(bench, REPORT_ONLY_THRESHOLDS["ascend"], "Ascend")
+    if not Config.query and (
+        gems.vendor_name in EQUIVALENT_VENDORS
+        or (
+            gems.vendor_name in SAME_DEVICE_VENDORS
+            and "speedup" in bench.to_bench_metrics
+        )
+    ):
         if len(bench.measurements) != len(bench.shapes) * len(bench.to_bench_dtypes):
             pytest.fail(
-                f"{_event_name()} benchmark did not measure the complete selected grid"
+                f"{_timing_device()} benchmark did not measure the complete selected grid"
             )
         if not bench.measurements:
-            pytest.fail("Equivalent benchmark requires measured Gems latencies")
+            pytest.fail("Benchmark requires measured Gems latencies")
 
 
 # Baseline integrity: NCU row assignment, workload metadata and chip factors.
@@ -712,18 +788,14 @@ def _mock_benchmark_result(binding, baseline, chip, monkeypatch):
     return captured[0]["result"][0]
 
 
-# These fixtures simulate the original reference platforms on every backend.
-# The real accelerator exercises its own Event and H100 records in the benchmark.
+# Simulate only the platforms that use hardware-normalized reference records.
 _REFERENCE_CHIPS = {
-    "mthreads": "MTT S5000",
-    "thead": "PPU-ZW810E",
     "metax": "MetaX C550",
-    "hygon": "BW1000",
 }
 
 
 @pytest.mark.parametrize("level", [BenchLevel.CORE, BenchLevel.COMPREHENSIVE])
-@pytest.mark.parametrize("vendor", ("nvidia", *_REFERENCE_CHIPS))
+@pytest.mark.parametrize("vendor", ("nvidia", *SAME_DEVICE_VENDORS, *_REFERENCE_CHIPS))
 def test_event_benchmark_preserves_nvidia_grid(level, vendor, monkeypatch):
     monkeypatch.setattr(__name__ + ".gems", SimpleNamespace(vendor_name=vendor))
     shape_file = Path(__file__).with_name("core_shapes.yaml")
@@ -878,35 +950,98 @@ def test_h800_scaling_table_uses_latency_collector(
     assert factor == pytest.approx(vector[target] / vector[collector_chip])
 
 
-@pytest.mark.parametrize("unit", ["mem", "cuda"])
-def test_hygon_bw_event_factor(unit, monkeypatch):
-    hygon = SimpleNamespace(vendor_name="hygon")
-    monkeypatch.setattr(__name__ + ".gems", hygon)
-    monkeypatch.setattr("benchmark.consts.flaggems_vllm", hygon)
-    binding = workload.synthetic_grid()[0]
-    baseline, record = _baseline(binding)
-    record["bottle_neck_unit"] = unit
-    baseline[workload.OP_NAME]["_collection"] = dict(
-        reference_chip="H100",
-        graph=False,
-        timing_protocol=EVENT_PROTOCOL,
-        environment={"hardware": {"gpu": {"name": "NVIDIA H100"}}},
+@pytest.mark.parametrize(
+    "vendor,op",
+    [
+        ("hygon", workload.OP_NAME),
+        ("mthreads", workload.OP_NAME),
+        ("mthreads", "mamba_mixer2"),
+        ("thead", workload.OP_NAME),
+        ("thead", "mamba_mixer2"),
+    ],
+)
+def test_same_device_ignores_historical_baseline(monkeypatch, vendor, op):
+    from benchmark import conftest
+
+    monkeypatch.setattr(conftest, "vendor_name", vendor)
+    monkeypatch.setattr(conftest.Config, "base_data", {"stale": 1})
+    config = SimpleNamespace(getoption=lambda name: pytest.fail("read --base-data"))
+    conftest._configure_baseline(config, Path(__file__).with_name(f"test_{op}.py"))
+    assert conftest.Config.base_data is None
+
+
+def test_thead_mixed_run_selects_baseline_per_operator(monkeypatch):
+    from benchmark import conftest
+
+    monkeypatch.setattr(conftest, "vendor_name", "thead")
+    monkeypatch.setattr(conftest.Config, "base_data", None)
+    override = Path("moe.json")
+    records = {"moe_permute": {}, "moe_unpermute": {}}
+    monkeypatch.setattr(conftest, "read_baseline", {override: records}.__getitem__)
+    config = SimpleNamespace(getoption=lambda name: str(override))
+    for op in ("moe_permute", "mamba_mixer2", "moe_unpermute", workload.OP_NAME):
+        conftest._configure_baseline(config, Path(__file__).with_name(f"test_{op}.py"))
+        expected = records if op in records else None
+        assert conftest.Config.base_data is expected
+
+
+@pytest.mark.parametrize("vendor", SAME_DEVICE_VENDORS)
+def test_same_device_times_both_writers_without_scaling(monkeypatch, vendor):
+    calls = []
+
+    def reference(**kwargs):
+        calls.append("vllm")
+
+    def candidate(**kwargs):
+        calls.append("gems")
+
+    def sample(fn, device):
+        fn()
+        return [0.002, 0.006] if calls[-1] == "vllm" else [0.008, 0.012]
+
+    is_musa = vendor == "mthreads"
+    chip, version = {
+        "mthreads": ("MTT S5000", "0.32.0+musa"),
+        "hygon": ("BW", "0.32.0"),
+        "thead": ("PPU-ZW810E", "0.33.0+v0.1.0.ppu2.2.1"),
+    }[vendor]
+    device = SimpleNamespace(
+        __name__="torch.musa" if is_musa else "torch.cuda",
+        get_device_name=lambda: chip,
     )
-    _, data = workload.build_inputs(binding, torch.bfloat16, "cpu")
-    args = (baseline, binding, torch.bfloat16, data, "BW")
-    monkeypatch.delenv("HYGON_CHIP_MODEL", raising=False)
-    with pytest.raises(ValueError, match="HYGON_CHIP_MODEL"):
-        _equivalent_baseline(*args)
-    monkeypatch.setenv("HYGON_CHIP_MODEL", "BW1000")
-    matched, factor, model = _equivalent_baseline(*args)
-    specs = next(
-        c["measured"]
-        for c in baseline["_scaling_factors"]["chips"]
-        if c["vendor"] == "hygon" and c["chip"] == "BW1000"
+    backend = SimpleNamespace(
+        vendor_name=vendor,
+        runtime=SimpleNamespace(torch_device_fn=device),
+        quantize_and_insert_k_cache=candidate,
     )
-    assert model == "BW1000" and matched is record
-    expected = specs["bandwidth_gbps"] if unit == "mem" else specs["vector"]["bf16"]
-    assert factor == expected
+    monkeypatch.setattr(__name__ + ".gems", backend)
+    monkeypatch.setattr(
+        __name__ + "._benchmark_environment",
+        lambda: {"vllm": version},
+    )
+    monkeypatch.setattr(__name__ + ".event_samples", sample)
+    monkeypatch.setattr(workload, "native", lambda: reference)
+    monkeypatch.setattr(Config, "base_data", None)
+    monkeypatch.setattr(Config, "mode", SimpleNamespace(value="kernel"))
+    bench = QuantizeAndInsertKCacheBenchmark()
+    bench.device = "cpu"
+    bench.shapes = workload.synthetic_grid()[:1]
+    (data,) = next(bench.get_input_iter(torch.bfloat16))
+    details = bench.record_shapes(**data)
+    assert calls == ["vllm", "gems"]  # Byte comparison precedes both timers.
+    assert bench.get_latency(bench.torch_op, **data) == pytest.approx(0.004)
+    assert bench.get_latency(bench.gems_op, **data) == pytest.approx(0.010)
+    assert calls == ["vllm", "gems"] * 2
+    assert details["raw_speedup"] == pytest.approx(0.4)
+    assert details["vllm_version"] == version
+    if vendor == "thead":
+        assert details["comparison_source"] == "vLLM on the same PPU device"
+        assert details["performance_threshold"] == 0.95
+        assert details["timing_api"] == "torch.cuda.Event"
+    if is_musa:
+        assert details["timing_api"] == "torch.musa.Event"
+    assert details["performance_status"] == "BELOW_TARGET"
+    assert "normalized_speedup" not in details and "baseline_factor" not in details
 
 
 @pytest.mark.parametrize("samples", [[0.005, 0.007, 0.015], [], [float("nan")], [-1.0]])
@@ -961,24 +1096,26 @@ def test_thead_summary_lists_slow_points_and_preserves_moe_output(monkeypatch):
 
     monkeypatch.setattr(__name__ + ".Config", SimpleNamespace(performance_summaries={}))
     row = dict(
-        reference_chip="H800",
         baseline_key="n17_b64_random1",
         dtype="torch.bfloat16",
         dims={"num_tokens": 17},
         block_size=64,
         baseline_latency_ms=0.01,
         gems_latency_ms=0.02,
-        baseline_factor=0.66226,
-        normalized_speedup=0.755,
+        raw_speedup=0.5,
     )
-    _record_equivalent_summary(
-        SimpleNamespace(measurements=[row, dict(row, normalized_speedup=1.2)]),
+    _record_summary(
+        SimpleNamespace(measurements=[row, dict(row, raw_speedup=1.2)]),
         REPORT_ONLY_THRESHOLDS["thead"],
-        "PPU",
+        "FlagGems",
+        native=True,
     )
     summary = Config.performance_summaries[workload.OP_NAME]
     assert summary["measured_points"] == 2
     assert len(summary["below_threshold"]) == 1
+    assert summary["speedup_key"] == "raw_speedup"
+    assert summary["below_threshold"][0]["reference_chip"] == "vLLM"
+    assert "hardware_factor" not in summary["below_threshold"][0]
     summaries = dict(Config.performance_summaries)
     summaries["moe_permute"] = dict(
         threshold=0.95,

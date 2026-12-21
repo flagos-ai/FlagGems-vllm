@@ -249,6 +249,106 @@ def torch_fused_moe_reference(
 
 
 @pytest.mark.fused_experts_impl
+@pytest.mark.parametrize("tokens", [0, 1, 3, 4, 16, 30, 31, 32, 33, 40, 64, 65])
+@pytest.mark.parametrize("down", [False, True])
+def test_mthreads_small_batch_bf16_tiles(tokens, down):
+    from flaggems_vllm.runtime.backend._mthreads.moe_tuning import (
+        use_small_batch_bf16_tiles,
+    )
+
+    # Only shape, layout and dtype are needed to check the selection boundary.
+    n, k = (3584, 512) if down else (1024, 3584)
+    kwargs = {"device": "meta", "dtype": torch.bfloat16}
+    a = torch.empty((tokens * 4 if down else tokens, k), **kwargs)
+    b = torch.empty((64, n, k), **kwargs)
+    c = torch.empty((tokens, 4, n), **kwargs)
+    config = {
+        "BLOCK_SIZE_M": 16 if tokens <= 32 else 32,
+        "BLOCK_SIZE_N": 64,
+        "BLOCK_SIZE_K": 128,
+        "GROUP_SIZE_M": 1,
+        "SPLIT_K": 1,
+        "num_warps": 4,
+        "num_stages": 4 if tokens <= 32 else 3,
+    }
+    args = (a, b, c, 1 if down else 4, down)
+    assert use_small_batch_bf16_tiles(*args, config, "MTT_S5000") == (1 <= tokens <= 64)
+    assert not use_small_batch_bf16_tiles(*args, config, "MTT_S4000")
+    assert not use_small_batch_bf16_tiles(
+        *args, dict(config, num_stages=2), "MTT_S5000"
+    )
+    assert not use_small_batch_bf16_tiles(
+        a, b[:32], c, 1 if down else 4, down, config, "MTT_S5000"
+    )
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "mthreads", reason="MUSA launch selection")
+@pytest.mark.parametrize("tokens", [1, 3, 4, 30, 31, 32, 33, 64, 65])
+@pytest.mark.parametrize("down", [False, True])
+def test_mthreads_decode_launch(monkeypatch, tokens, down):
+    import importlib
+
+    import triton.language as tl
+
+    moe = importlib.import_module("flaggems_vllm.ops.fused_moe")
+    monkeypatch.setattr(moe, "_get_device_name", lambda index: "MTT_S5000")
+    monkeypatch.setenv("FLAGGEMS_MUSA_MOE_TUNING", "1")
+    launched = {}
+
+    class Capture:
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: launched.update(kwargs)
+
+    monkeypatch.setattr(moe, "fused_moe_kernel", Capture())
+    n, k = (3584, 512) if down else (1024, 3584)
+    opts = dict(device=device, dtype=torch.bfloat16)
+    a = torch.empty((tokens * 4 if down else tokens, k), **opts)
+    b = torch.empty((64, n, k), **opts)
+    c = torch.empty((tokens, 4, n), **opts)
+    weights = torch.empty((tokens, 4), device=device) if down else None
+    config = dict(
+        BLOCK_SIZE_M=16 if tokens <= 32 else 32,
+        BLOCK_SIZE_N=64,
+        BLOCK_SIZE_K=128,
+        GROUP_SIZE_M=1,
+        SPLIT_K=1,
+        num_warps=4,
+        num_stages=4 if tokens <= 32 else 3,
+    )
+
+    def launch(cfg):
+        original = cfg.copy()
+        flaggems_vllm.invoke_fused_moe_triton_kernel(
+            a,
+            b,
+            c,
+            None,
+            None,
+            weights,
+            None,
+            None,
+            None,
+            down,
+            1 if down else 4,
+            cfg,
+            tl.bfloat16,
+        )
+        assert cfg == original
+        return {key: launched[key] for key in (*cfg, "SWAP_AB")}
+
+    expected = dict(config, SWAP_AB=False)
+    if tokens <= 64:
+        expected.update(BLOCK_SIZE_K=64, num_stages=1)
+        expected["SWAP_AB"] = down or tokens >= 4
+    assert launch(config) == expected
+    custom = dict(config, num_stages=2)
+    assert launch(custom) == dict(custom, SWAP_AB=False)
+    monkeypatch.delenv("FLAGGEMS_MUSA_MOE_TUNING")
+    assert launch(config) == dict(config, SWAP_AB=False)
+
+
+@pytest.mark.fused_experts_impl
 @pytest.mark.parametrize("config", FUSED_MOE_CONFIGS)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_fused_moe_vs_ref(config, dtype):
@@ -1087,3 +1187,83 @@ def test_fused_moe_apply_router_weight_on_input(config, dtype):
     ).all(), "result_on_input has non-finite values"
 
     assert result_on_input.abs().sum() > 0, "result_on_input is all zeros"
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "metax", reason="requires MetaX GPU")
+@pytest.mark.parametrize("num_tokens", [1, 8, 9, 19])
+def test_metax_fused_experts_invalid_routes(num_tokens):
+    from flaggems_vllm.runtime.backend._metax.ops.fused_moe import _fused_experts_impl
+
+    num_experts, hidden_size, intermediate_size, topk = 256, 2048, 128, 8
+    torch.manual_seed(1234)
+    w1 = torch.randn(
+        num_experts,
+        2 * intermediate_size,
+        hidden_size,
+        device=device,
+        dtype=torch.bfloat16,
+    ) * (hidden_size**-0.5)
+    w2 = torch.randn(
+        num_experts, hidden_size, intermediate_size, device=device, dtype=torch.bfloat16
+    ) * (intermediate_size**-0.5)
+    torch.manual_seed(100 + num_tokens)
+    hidden = (
+        torch.randn(num_tokens, hidden_size, device=device, dtype=torch.bfloat16) * 0.5
+    )
+    gating = torch.randn(num_tokens, num_experts, device=device, dtype=torch.float32)
+    topk_weights, topk_ids = make_topk_routing(gating, topk, torch.bfloat16)
+
+    # Row 0: padding (-1) plus an out-of-range positive expert id.
+    topk_ids[0, -2:] = -1
+    topk_weights[0, -2:] = 0.0
+    topk_ids[0, 0] = num_experts + 3
+    topk_weights[0, 0] = 0.0
+    # M=8 is naive + deferred router weight; M>=9 is aligned.
+    if num_tokens >= 8:
+        topk_ids[-1, 0] = num_experts + 3
+        topk_weights[-1, 0] = 0.0
+    if num_tokens >= 9:
+        topk_ids[-1, :] = -1
+        topk_weights[-1, :] = 0.0
+
+    # Poison caller-supplied workspaces with NaN: aligned routes skip invalid
+    # ids during scatter, leaving those GEMM2 cache slots uninitialized.
+    workspace2 = torch.full(
+        (num_tokens * topk * max(2 * intermediate_size, hidden_size),),
+        float("nan"),
+        device=device,
+        dtype=hidden.dtype,
+    )
+    workspace13 = torch.full(
+        (num_tokens * topk * intermediate_size,),
+        float("nan"),
+        device=device,
+        dtype=hidden.dtype,
+    )
+    out = torch.full_like(hidden, float("nan"))
+    result = _fused_experts_impl(
+        hidden,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        activation="silu",
+        global_num_experts=num_experts,
+        out=out,
+        workspace13=workspace13,
+        workspace2=workspace2,
+    )
+    torch_device_fn.synchronize()
+    assert torch.isfinite(result).all()
+
+    # Invalid slots carry zero weight; clamp their ids for the reference so
+    # every reference workspace row is initialized (the reference assumes
+    # valid ids).
+    ref_ids = topk_ids.clamp(min=0, max=num_experts - 1)
+    ref = torch_fused_moe_reference(hidden, w1, w2, topk_weights, ref_ids)
+    all_invalid = ~(topk_ids >= 0).any(dim=1)
+    if all_invalid.any():
+        assert torch.equal(result[all_invalid], torch.zeros_like(result[all_invalid]))
+    valid_rows = ~all_invalid
+    assert_moe_close(result[valid_rows], ref[valid_rows], "plain")
