@@ -27,6 +27,10 @@ import yaml
 
 from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size
 from flaggems_vllm.runtime import device, torch_device_fn
+from flaggems_vllm.runtime.backend._mthreads.ops._single_token_experts import (
+    single_token_experts,
+    supports_single_token,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.moe_sum import moe_sum
 from flaggems_vllm.utils import pointwise_dynamic
 
@@ -2570,6 +2574,40 @@ def fused_experts_impl(
 
     Always allocates and returns a new output tensor.
     """
+    if (
+        hidden_states.shape == (1, 3584)
+        and activation == "silu"
+        and not apply_router_weight_on_input
+        and not any(
+            (
+                use_fp8_w8a8,
+                use_int8_w8a8,
+                use_int8_w8a16,
+                use_int4_w4a16,
+                per_channel_quant,
+            )
+        )
+        and global_num_experts in (-1, 64)
+        and all(
+            v is None
+            for v in (
+                ocp_mx_scheme,
+                expert_map,
+                w1_scale,
+                w2_scale,
+                w1_zp,
+                w2_zp,
+                a1_scale,
+                a2_scale,
+                block_shape,
+                w1_bias,
+                w2_bias,
+            )
+        )
+        and supports_single_token(hidden_states, w1, w2, topk_weights, topk_ids)
+    ):
+        logger.debug("GEMS_MTHREADS FUSED_EXPERTS_IMPL single token")
+        return single_token_experts(hidden_states, w1, w2, topk_weights, topk_ids)
     return _fused_experts_impl(
         hidden_states,
         w1,

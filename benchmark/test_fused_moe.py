@@ -897,6 +897,8 @@ class FusedMoEBenchmark(base.GenericBenchmarkExcluse1D):
     def set_shapes(self, shape_file_path=None):
         _ = shape_file_path
         self.shapes = list(_SHAPES)
+        if VENDOR == "mthreads":
+            self.shapes.append((1, 64, 3584, 512, 4))
 
 
 @pytest.mark.fused_experts_impl
