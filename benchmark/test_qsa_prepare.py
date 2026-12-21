@@ -14,8 +14,10 @@
 
 """Performance of the QSA fused prepare operator.
 
-On NVIDIA, MThreads and T-Head the baseline is the upstream vLLM operator, driven
-with identical inputs. Ascend has no equivalent fused operator, so its baseline
+On NVIDIA, MThreads, T-Head and MetaX the baseline is the upstream vLLM operator,
+driven with identical inputs; Hygon uses the ROCm copy of that operator
+(``vllm.models.qwen4_exp.amd.ops.qsa_prepare``). Ascend has no equivalent fused
+operator, so its baseline
 composes the vllm-ascend operators covering the same work: the main
 split/norm/rope kernel, the fused indexer norm+RoPE
 (``triton_qsa_rmsnorm_mrope``), the group compressor and
@@ -25,6 +27,13 @@ kernels require stay on torch. Set ``QSA_ASCEND_BASELINE_IO=torch`` to write
 those stores with torch indexing instead (the older, slower form). The reported
 speedup uses that composition as the denominator and is labelled
 ``baseline=composed``.
+
+Ascend 910B cannot run that composition: at 16384 tokens vllm-ascend's fused
+indexer norm+RoPE (``triton_qsa_rmsnorm_mrope``) launches a (16384, 4) grid
+that exceeds the 65535 ``coreDim`` limit of the Ascend runtime. There the
+vLLM-side baseline counts as unavailable (the accuracy cross-check skips as
+well), and the run is scored against the collected NVIDIA baseline with this
+chip's scaling factor instead.
 """
 
 from __future__ import annotations
@@ -36,7 +45,12 @@ import torch
 
 import flaggems_vllm
 from flaggems_vllm import qsa_prepare
-from tests.qsa_prepare_reference import build_ascend_baseline
+from tests.qsa_prepare_reference import (
+    ascend_vllm_baseline_available,
+    build_ascend_baseline,
+    native_fp8_supported,
+    vllm_qsa_prepare_module_name,
+)
 from tests.test_qsa_prepare import (
     COMPRESS_RATIO,
     HEAD_DIM,
@@ -47,7 +61,7 @@ from tests.test_qsa_prepare import (
 from . import base
 
 VENDOR = flaggems_vllm.vendor_name
-VLLM_NATIVE_VENDORS = {"nvidia", "mthreads", "thead"}
+VLLM_NATIVE_VENDORS = {"nvidia", "mthreads", "thead", "metax", "hygon"}
 
 _BASELINE_IO = os.environ.get("QSA_ASCEND_BASELINE_IO", "vendor").strip().lower()
 
@@ -59,11 +73,20 @@ def _get_baseline_op():
         # vllm-ascend has no single fused operator: compose the operators that
         # cover the same work. A vendor build missing any piece yields None, and
         # the run then reports absolute latency instead of a ratio.
+        #
+        # Ascend 910B cannot run that composition: at 16384 tokens vllm-ascend's
+        # fused indexer norm+RoPE (``triton_qsa_rmsnorm_mrope``) launches a
+        # (16384, 4) grid that exceeds the 65535 ``coreDim`` limit of the Ascend
+        # runtime. Treat the vLLM-side baseline as unavailable there (the
+        # accuracy cross-check skips for the same reason) so the harness falls
+        # back to the collected NVIDIA baseline scaled by this chip's bottleneck
+        # factor -- the scaling form the other backends without an on-device
+        # reference already use.
+        if not ascend_vllm_baseline_available():
+            return None
         return build_ascend_baseline(_BASELINE_IO != "torch")
     if VENDOR in VLLM_NATIVE_VENDORS:
-        module = base.import_vllm_benchmark_baseline(
-            "vllm.models.qwen4_exp.nvidia.ops.qsa_prepare"
-        )
+        module = base.import_vllm_benchmark_baseline(vllm_qsa_prepare_module_name())
         return module.qsa_prepare
     return None
 
@@ -90,9 +113,7 @@ VENDOR = flaggems_vllm.vendor_name
 
 # Buffers with a float8 indexer dtype cannot even be zero-initialised on a
 # backend without native float8 support, so those shapes are dropped there.
-HAS_NATIVE_FP8 = hasattr(torch, "float8_e4m3fn") and (
-    flaggems_vllm.SUPPORTED_FP8_DTYPE == torch.float8_e4m3fn
-)
+HAS_NATIVE_FP8 = native_fp8_supported()
 
 
 def _single(tokens, **overrides):
@@ -153,7 +174,13 @@ class QsaPrepareBenchmark(base.GenericBenchmark):
         self.shape_desc = "seq_lens / query_lens / history_lens"
 
     def record_shapes(self, *args, **kwargs):
-        """Report the batch layout rather than every operand."""
+        """Report the batch layout rather than every operand.
+
+        The tensor shapes stay as torch.Size on purpose: the frozen-baseline
+        lookup matches on the multiset of shapes found here, and the seven
+        T=16384 layouts share their first two tensors, so state_cache (it carries
+        num_requests) and main_kv_cache are what make every entry unique.
+        """
 
         query = args[0]
         state_cache = args[8]
@@ -161,8 +188,10 @@ class QsaPrepareBenchmark(base.GenericBenchmark):
         reported = {
             "requests": int(state_cache.shape[0]),
             "tokens": int(query.shape[0]),
-            "query": list(query.shape),
-            "main_qkv": list(kwargs["main_qkv"].shape),
+            "query": query.shape,
+            "state_cache": state_cache.shape,
+            "main_qkv": kwargs["main_qkv"].shape,
+            "main_kv_cache": kv_cache.shape,
             "baseline": _baseline_kind(self.torch_op),
         }
         if int(state_cache.shape[1]) != 4:

@@ -31,6 +31,7 @@ NATIVE_UNAVAILABLE_REASON = None
 NATIVE_PROVENANCE = {}
 NATIVE_REASONS = {}
 _NATIVE_OPS = {}
+_NATIVE_ABI = {}
 _QUALIFICATION = {}
 _RESOLVED_DEVICE = None
 
@@ -49,6 +50,29 @@ LEAF_NAMES = {
     "fp8": "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert",
     "v4": "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert",
 }
+
+# The composition benchmark intentionally measures the complete four-argument
+# wrapper.  These counts are kept here so every performance record states the
+# coverage boundary instead of implying that the leaf grids are reused.
+LEAF_CASE_COUNTS = {"bf16": 10, "fp8": 22, "v4": 22}
+
+
+def coverage_summary():
+    """Return the workload coverage contract recorded by the benchmark."""
+    composition = grid()
+    return {
+        "composition_cases": len(composition),
+        "composition_by_format": {
+            fmt: sum(row["format"] == fmt for row in composition) for fmt in FORMATS
+        },
+        "leaf_case_counts": dict(LEAF_CASE_COUNTS),
+        "shared_token_counts": {fmt: [1, 1024] for fmt in FORMATS},
+        "exact_shape_matches": 0,
+        "comparison_rule": (
+            "token intersection is coverage-only; latency comparison requires "
+            "matching block, heads, slot/position mapping and cache layout"
+        ),
+    }
 
 
 def grid():
@@ -288,26 +312,29 @@ def _resolve_native(device="cuda"):
     _RESOLVED_DEVICE = device_type
     _QUALIFICATION.clear()
     _NATIVE_OPS.clear()
+    _NATIVE_ABI.clear()
     NATIVE_REASONS.clear()
     NATIVE_PROVENANCE.clear()
     dispatch_key = torch._C._dispatch_key_for_device(device_type)
-    extensions, errors = [], []
-    for name in ("vllm._C_stable_libtorch", "vllm._C"):
+    extensions, bootstrap_modules, errors = [], [], []
+    # The leaf baselines load vLLM custom operators through this module. Some
+    # vendor wheels do not ship the CUDA-only ``vllm._C`` module, while their
+    # backend extension still registers ``torch.ops._C`` operators correctly.
+    for name in ("vllm._custom_ops", "vllm._C_stable_libtorch", "vllm._C"):
         try:
             module = importlib.import_module(name)
             origin = getattr(module, "__file__", None)
             if not origin:
                 origin = getattr(getattr(module, "__spec__", None), "origin", None)
-            if not origin:
-                raise ValueError(f"{name}: compiled extension provenance is unverified")
-            binary = Path(origin).resolve()
-            if binary.suffix not in (".so", ".pyd", ".dylib"):
-                raise ValueError(f"{name} is not a compiled extension")
-            digest = hashlib.sha256()
-            with binary.open("rb") as stream:
-                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(chunk)
-            extensions.append({"path": str(binary), "sha256": digest.hexdigest()})
+            if origin and Path(origin).suffix in (".so", ".pyd", ".dylib"):
+                binary = Path(origin).resolve()
+                digest = hashlib.sha256()
+                with binary.open("rb") as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                extensions.append({"path": str(binary), "sha256": digest.hexdigest()})
+            else:
+                bootstrap_modules.append({"module": name, "origin": origin})
         except Exception as exc:
             errors.append(f"{name}: {type(exc).__name__}: {exc}")
     for fmt, name in LEAF_NAMES.items():
@@ -319,23 +346,43 @@ def _resolve_native(device="cuda"):
         }
         NATIVE_PROVENANCE[fmt] = identity
         try:
-            if not extensions:
+            if not extensions and not bootstrap_modules:
                 raise RuntimeError("; ".join(errors))
             op = getattr(torch.ops._C, name).default
             schema = op._schema
             names = [arg.name for arg in schema.arguments]
-            # vLLM 0.32 names the quantized ABI input q_in; older full-cache
-            # ABIs use q. Accept only this confirmed positional naming alias.
+            # The V4 native operator has two positional ABIs in supported
+            # vLLM releases. The legacy ABI omits q_head_padded, while the
+            # newer ABI includes it and may call the first input q_in.
             first_q = "q_in" if fmt == "v4" and names[:1] == ["q_in"] else "q"
             expected = [first_q, "kv"]
             if fmt == "fp8":
                 expected += ["q_fp8"]
             expected += ["k_cache", "slot_mapping", "position_ids", "cos_sin_cache"]
-            expected += {
-                "bf16": ["eps", "cache_block_size"],
-                "fp8": ["fp8_scale", "q_fp8_scale_inv", "eps", "cache_block_size"],
-                "v4": ["q_head_padded", "eps", "cache_block_size"],
-            }[fmt]
+            if fmt == "v4":
+                v4_tail = ["q_head_padded", "eps", "cache_block_size"]
+                legacy_v4_tail = ["eps", "cache_block_size"]
+                if names[: len(expected) + len(v4_tail)] == expected + v4_tail:
+                    expected += v4_tail
+                    _NATIVE_ABI[fmt] = "q_head_padded"
+                elif (
+                    names[: len(expected) + len(legacy_v4_tail)]
+                    == expected + legacy_v4_tail
+                ):
+                    expected += legacy_v4_tail
+                    _NATIVE_ABI[fmt] = "legacy"
+                else:
+                    raise ValueError(f"unexpected native schema: {schema}")
+            else:
+                expected += {
+                    "bf16": ["eps", "cache_block_size"],
+                    "fp8": [
+                        "fp8_scale",
+                        "q_fp8_scale_inv",
+                        "eps",
+                        "cache_block_size",
+                    ],
+                }[fmt]
             if names[: len(expected)] != expected:
                 raise ValueError(f"unexpected native schema: {schema}")
             extras = schema.arguments[len(expected) :]
@@ -374,8 +421,10 @@ def _resolve_native(device="cuda"):
             identity.update(
                 version=version("vllm"),
                 schema=str(schema),
+                abi=_NATIVE_ABI.get(fmt, "current"),
                 registration=registration,
                 binaries=extensions,
+                bootstrap_modules=bootstrap_modules,
             )
             _NATIVE_OPS[fmt] = op
             NATIVE_REASONS[fmt] = None
@@ -409,17 +458,18 @@ def _native_composition(attn, kv, positions, slot_mapping, *, cache_backing=None
     )
     table = attn.rotary_emb.cos_sin_cache
     if fmt == "v4":
-        op(
+        args = [
             q,
             kv,
             cache.view(cache.shape[0], -1),
             slot_mapping,
             positions,
             table,
-            attn.padded_heads,
-            attn.eps,
-            block,
-        )
+        ]
+        if _NATIVE_ABI[fmt] == "q_head_padded":
+            args.append(attn.padded_heads)
+        args.extend((attn.eps, block))
+        op(*args)
     elif fmt == "bf16":
         op(
             q,

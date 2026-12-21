@@ -1,101 +1,274 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 FlagOS Contributors
-"""KDA RecoverSSM verify benchmark using the repository's latency protocols."""
+"""Benchmark kda_recoverssm_verify against the vendor-native baseline."""
+
+import importlib.util
+import inspect
+import sys
+from contextlib import nullcontext
+from functools import lru_cache
+from pathlib import Path
+from types import SimpleNamespace
+from typing import NamedTuple, Optional
+from unittest.mock import patch
 
 import pytest
 import torch
 
 import flaggems_vllm as gems
-from baseline import kda_recoverssm_verify as baseline
-from benchmark import base
-from benchmark.base import Benchmark
-from flaggems_vllm.runtime import torch_device_fn
-from tests.test_kda_recoverssm_verify import (
-    OUT_TOL,
-    assert_records_match,
-    records_by_request,
-    reference,
-)
+from baseline.kda_recoverssm_verify import build as _baseline_build
+
+from . import base
+
+VENDOR = gems.vendor_name
+
+VLLM_NATIVE_VENDORS = {
+    "nvidia",
+    "ascend",
+    "metax",
+    "mthreads",
+    "hygon",
+    "thead",
+}
 
 
-class KDARecoverSSMVerifyBenchmark(Benchmark):
-    DEFAULT_DTYPES = [torch.bfloat16]
-    DEFAULT_SHAPES = [(case.name,) for case in baseline.PRODUCTION_CASES]
-    DEFAULT_SHAPE_DESC = "case (baseline.PRODUCTION_CASES)"
+OP_NAME = "kda_recoverssm_verify"
+DTYPES = [torch.float16, torch.bfloat16]
+IS_INPLACE = False
 
-    def run(self):
-        data = base.Config.base_data
-        if not data or self.op_name not in data:
-            return super().run()
 
-        # The shared lookup accepts variants and indexes each by first tensor shape.
-        # Select the exact collector workload before matching Q and dtype: different
-        # batch/window combinations can have the same flattened Q shape.
-        rows = data[self.op_name].get("shapes", {})
-        variants = {}
-        for case in baseline.PERF_CASES:
-            key = baseline.key_shape({"case": case})
-            if key in rows:
-                q_shape = [1, sum(case.lengths), case.heads, case.head_dim]
-                variants[key] = {"shapes": {str(q_shape): rows[key]}}
+@lru_cache(maxsize=1)
+def _native_module():
+    from vllm.platforms import current_platform
 
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(
-                base.Config, "base_data", {**data, self.op_name: {"variants": variants}}
-            )
-            return super().run()
+    if current_platform.device_type == "npu":
+        return importlib.import_module("vllm_ascend.ops.triton.kda.recoverssm")
+
+    if type(current_platform).__module__.split(".")[0] == "vllm_metax":
+        import vllm
+
+        # Importing kimi_k3 as a package pulls in the model and registers
+        # mcoplib schemas that can already exist in the pytest process.
+        path = Path(vllm.__path__[0]) / "models/kimi_k3/nvidia/ops/recoverssm.py"
+        name = "_fgv_metax_native_kda_recoverssm"
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            del sys.modules[name]
+            raise
+        return module
+
+    capability_probe = nullcontext()
+    if hasattr(type(current_platform), "is_ppu") and current_platform.is_ppu():
+        from vllm.platforms.interface import DeviceCapability
+
+        @classmethod
+        def get_device_capability(cls, device_id=0):
+            major, minor = torch.cuda.get_device_capability(device_id)
+            return DeviceCapability(major=major, minor=minor)
+
+        # Kimi K3 probes device capability while importing the model on PPU.
+        capability_probe = patch.object(
+            type(current_platform), "get_device_capability", get_device_capability
+        )
+
+    with capability_probe:
+        return importlib.import_module("vllm.models.kimi_k3.nvidia.ops.recoverssm")
+
+
+def _vllm_native_op():
+    """Resolve the vendor-native callable, or return None if unavailable."""
+
+    try:
+        op = _native_module().kda_recoverssm_verify
+    except Exception:
+        return None
+    if not callable(op):
+        return None
+    return op
+
+
+def _uses_block_cache():
+    op = _vllm_native_op()
+    if op is None:
+        return False
+    params = inspect.signature(op).parameters
+    if "records" in params:
+        return False
+    if {"correction_cache", "kg_cache"} <= params.keys():
+        return True
+    raise ValueError(f"Unsupported native KDA verify signature: {list(params)}")
+
+
+def _record_kwargs(inputs, *, for_native):
+    k, v = inputs["k"], inputs["v"]
+    heads, key_dim = k.shape[2:]
+    batch = inputs["state_indices"].numel()
+    window = inputs["spec_query_len"]
+    native_op = _vllm_native_op() if for_native else None
+    if native_op is not None and _uses_block_cache():
+        rows = inputs["checkpoint_state"].shape[0]
+        shape = (rows, heads, window)
+        return dict(
+            correction_cache=v.new_empty((*shape, v.shape[-1]), dtype=torch.float32),
+            kg_cache=k.new_empty((*shape, 2 * key_dim)),
+        )
+    if native_op is not None:
+        records = _native_module().KDARecoverSSMRecords.allocate(
+            batch, heads, window, key_dim, k.dtype, k.device
+        )
+    else:
+        shape = (batch, heads, window)
+        records = SimpleNamespace(
+            correction=v.new_empty((*shape, v.shape[-1]), dtype=torch.float32),
+            key_gate=k.new_empty((*shape, 2 * key_dim)),
+        )
+    return dict(records=records)
+
+
+def _native_inputs(inputs):
+    """Share read-only workload tensors and allocate independent native records."""
+    kwargs = inputs.copy()
+    for name in ("records", "correction_cache", "kg_cache", "out"):
+        kwargs.pop(name, None)
+    kwargs.update(_record_kwargs(kwargs, for_native=True))
+    return kwargs
+
+
+class Case(NamedTuple):
+    name: str
+    lengths: list  # speculative tokens per request, each <= window
+    window: int = 2  # spec_query_len = 1 + num_spec (K3 MTP window: 2..8)
+    heads: int = 12  # per-rank KDA heads (K3: 96 global -> 96/24/48/12 at TP1/2/4/8)
+    head_dim: int = 128  # KDA: keys = values = head_dim (K3 config: 128)
+    lower_bound: Optional[float] = -5.0  # K3 gate_lower_bound; None = softplus path
+    null_requests: tuple = ()  # requests without a checkpoint (NULL_BLOCK_ID)
+
+
+PRODUCTION_CASES = [
+    # Kimi K3 production shapes: window = 1 + num_spec (MTP-1 -> 2, spec-3 -> 4,
+    # max 8), per-rank heads = 96/TP, decode batch up to 256, head_dim 128,
+    # gate_lower_bound -5.0.
+    Case("k3_tp8_mtp1_bs32", [2] * 32, window=2, heads=12),
+    Case("k3_tp8_mtp1_bs128", [2] * 128, window=2, heads=12),
+    Case("k3_tp8_mtp1_bs256", [2] * 256, window=2, heads=12),
+    Case("k3_tp8_spec3_bs32", [4] * 32, window=4, heads=12),
+    Case("k3_tp8_spec3_bs128", [4] * 128, window=4, heads=12),
+    Case("k3_tp8_win8_bs32", [8] * 32, window=8, heads=12),
+    Case("k3_tp4_mtp1_bs64", [2] * 64, window=2, heads=24),
+    Case("k3_tp2_mtp1_bs64", [2] * 64, window=2, heads=48),
+    Case("k3_tp1_mtp1_bs8", [2] * 8, window=2, heads=96),
+    Case("k3_tp1_spec3_bs16", [4] * 16, window=4, heads=96),
+]
+
+EDGE_CASES = [
+    # Functional edge cases, excluded from production performance aggregation.
+    Case("ragged", [8, 3, 6, 1, 8], window=8, heads=12),
+    Case("null_ckpt", [4] * 4, window=4, heads=12, null_requests=(1, 3)),
+    Case("lb_none_small", [2] * 4, window=2, heads=4, lower_bound=None),
+]
+
+PERF_CASES = PRODUCTION_CASES + EDGE_CASES
+_CASES_BY_NAME = {case.name: case for case in PERF_CASES}
+
+
+def _key_shape(binding):
+    case = Case(*binding["case"])
+    lb = "none" if case.lower_bound is None else f"{case.lower_bound:g}"
+    return (
+        f"req{len(case.lengths)}x{case.window}_h{case.heads}_d{case.head_dim}"
+        f"_lb{lb}"
+    )
+
+
+def _key_shape_from_inputs(inputs):
+    bound = inputs["lower_bound"]
+    lb = "none" if bound is None else f"{bound:g}"
+    q = inputs["q"]
+    return (
+        f"req{inputs['state_indices'].numel()}x{inputs['spec_query_len']}"
+        f"_h{q.shape[2]}_d{q.shape[3]}_lb{lb}"
+    )
+
+
+def _build_inputs(
+    case, dtype, device, state_dtype=torch.float32, *, vendor=None, for_native=False
+):
+    inputs = _baseline_build(
+        case, dtype, device, state_dtype, vendor=vendor, for_native=False
+    )
+    if for_native:
+        inputs.pop("records", None)
+        inputs.update(_record_kwargs(inputs, for_native=True))
+    return inputs
+
+
+def _input_fn(shape, dtype, device):
+    case = _CASES_BY_NAME[shape[0]]
+    inputs = _build_inputs(
+        case,
+        dtype,
+        device,
+        vendor=VENDOR,
+        for_native=True,
+    )
+    inputs["out"] = torch.empty_like(inputs["v"])
+    yield (inputs,)
+
+
+def _get_supported_dtypes():
+    return list(DTYPES)
+
+
+def _get_baseline_op():
+    """Select the vendor-native baseline, or return None if unavailable."""
+    if VENDOR not in VLLM_NATIVE_VENDORS:
+        return None
+    return _vllm_native_op()
+
+
+class KDARecoverSSMVerifyBenchmark(base.GenericBenchmarkExcluse1D):
+    DEFAULT_DTYPES = list(DTYPES)
+    DEFAULT_SHAPES = [(case.name,) for case in PERF_CASES]
+    DEFAULT_SHAPE_DESC = "case (PERF_CASES)"
+    BASELINE_METRICS = ("latency_base", "speedup")
+
+    def init_user_config(self):
+        super().init_user_config()
+        if self.torch_op is None:
+            self.to_bench_metrics = [
+                metric
+                for metric in self.to_bench_metrics
+                if metric not in self.BASELINE_METRICS
+            ]
 
     def set_shapes(self, shape_file_path=None):
-        self.shapes = self.DEFAULT_SHAPES
-
-    def get_input_iter(self, dtype):
-        cases = {case.name: case for case in baseline.PERF_CASES}
-        for (name,) in self.shapes:
-            self.case = cases[name]
-            self.base_variant = baseline.key_shape({"case": self.case})
-            self.dtype = dtype
-            self.reference_data = None
-            inputs = baseline.build(
-                self.case, dtype, self.device, vendor=gems.vendor_name, for_native=True
-            )
-            yield (inputs,)
+        _ = shape_file_path
+        self.shapes = list(self.DEFAULT_SHAPES)
 
     def record_shapes(self, *args, **kwargs):
         return dict(
-            case=self.case.name,
-            baseline_shape_key=self.base_variant,
+            baseline_key=_key_shape_from_inputs(kwargs),
             inputs=super().record_shapes(*args, **kwargs),
         )
-
-    def get_latency(self, op, *args, **kwargs):
-        if self.reference_data is None:
-            self.reference_data = reference(self.case, kwargs)
-        expected, ref_corr, written = self.reference_data
-        if op is self.torch_op:
-            kwargs = baseline.native_inputs(kwargs)
-        kwargs["out"] = torch.empty_like(kwargs["v"])
-        out = op(**kwargs)
-        torch_device_fn.synchronize()
-        torch.testing.assert_close(
-            out.to(expected.device).to(expected.dtype),
-            expected,
-            rtol=OUT_TOL[self.dtype],
-            atol=OUT_TOL[self.dtype],
-        )
-        assert_records_match(
-            self.case, kwargs, records_by_request(kwargs), ref_corr, written
-        )
-        return super().get_latency(op, *args, **kwargs)
 
 
 @pytest.mark.kda_recoverssm_verify
 def test_kda_recoverssm_verify():
-    with pytest.MonkeyPatch.context() as patch:
-        if gems.vendor_name == "ascend":
-            patch.setenv("TRITON_ALL_BLOCKS_PARALLEL", "1")
-        KDARecoverSSMVerifyBenchmark(
-            op_name=baseline.OP_NAME,
-            torch_op=baseline.native(),
-            gems_op=gems.kda_recoverssm_verify,
-            is_inplace=baseline.IS_INPLACE,
-        ).run()
+    baseline_op = _get_baseline_op()
+    # The Ascend KDA implementation disables auto-blockify per kernel
+    # (``enable_auto_blockify=False``). Exporting TRITON_ALL_BLOCKS_PARALLEL
+    # globally here also reaches the vendor-native Triton baseline, which is
+    # miscompiled with that setting on the Ascend image.
+    bench = KDARecoverSSMVerifyBenchmark(
+        input_fn=_input_fn,
+        op_name=OP_NAME,
+        torch_op=baseline_op,
+        gems_op=gems.kda_recoverssm_verify,
+        dtypes=_get_supported_dtypes(),
+        is_inplace=IS_INPLACE,
+    )
+    bench.run()
