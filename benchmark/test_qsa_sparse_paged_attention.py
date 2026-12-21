@@ -687,11 +687,6 @@ def _ascend_vendor_dispatch(dispatch, inputs, starts, phases, kv_lengths):
 def _ascend_full_page_decode(case_id, shape, device):
     from vllm_ascend.ops import gbsa
 
-    from flaggems_vllm.runtime.backend._ascend.ops.qsa_sparse_paged_attention import (
-        QSAFullPageDecodeMetadata,
-        qsa_sparse_paged_attention_vllm,
-    )
-
     rows, old_blocks, requests, _ = shape
     assert rows == requests
     head_dim = page_size = 128
@@ -723,7 +718,6 @@ def _ascend_full_page_decode(case_id, shape, device):
     sparse = pages.unsqueeze(0)
     block_shape = [1, page_size]
     gate = torch.zeros(q.shape, dtype=torch.float32, device=device)
-    metadata = QSAFullPageDecodeMetadata(logical_pages=pages)
     vendor_args = dict(
         cu_seqlens_q=torch.arange(rows + 1, dtype=torch.int64, device=device),
         seqused_kv=visible,
@@ -767,7 +761,7 @@ def _ascend_full_page_decode(case_id, shape, device):
         return (vendor_attention().float() * gate.sigmoid()).to(q.dtype)
 
     def candidate(out):
-        return qsa_sparse_paged_attention_vllm(
+        return flaggems_vllm.qsa_sparse_paged_attention(
             q,
             k,
             v,
@@ -777,7 +771,7 @@ def _ascend_full_page_decode(case_id, shape, device):
             False,
             out=out,
             output_gate=gate,
-            ascend_metadata=metadata,
+            logical_pages=pages,
         )
 
     samples = sorted({0, rows // 2, rows - 1})

@@ -2857,8 +2857,19 @@ def qsa_sparse_paged_attention_vllm(
         | QSAFullPageDecodeMetadata
         | None
     ) = None,
+    logical_pages: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Ascend packed QSA using the vLLM v0.32 interface."""
+    """Ascend packed QSA using the vLLM v0.32 interface.
+
+    For BF16 full-page Decode, ``logical_pages`` supplies the same selection as
+    ``logical_indices`` as 16 logical page IDs per query. It is exclusive with
+    ``ascend_metadata``.
+    """
+    if logical_pages is not None:
+        if ascend_metadata is not None:
+            raise ValueError("Pass either logical_pages or ascend_metadata")
+        ascend_metadata = QSAFullPageDecodeMetadata(logical_pages=logical_pages)
+
     return _run_packed_qsa(
         q,
         k_cache,
