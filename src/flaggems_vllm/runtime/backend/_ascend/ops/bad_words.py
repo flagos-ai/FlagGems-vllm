@@ -14,9 +14,18 @@
 
 """Scalar sparse logit updates for the Ascend backend."""
 
+from functools import lru_cache
+
 import torch
 import triton
 import triton.language as tl
+
+
+@lru_cache(maxsize=None)
+def _vector_core_num(device_index: int) -> int:
+    import torch_npu
+
+    return int(torch_npu.npu.get_device_properties(device_index).vector_core_num)
 
 
 @triton.jit
@@ -35,34 +44,37 @@ def _bad_words_ascend_kernel(
     total_lens,
     inputs,
     positions,
-    max_words,
+    num_tokens,
 ):
     program = tl.program_id(0)
-    row = (program // max_words).to(tl.int64)
-    word = program % max_words
-    req = tl.load(mapping + row).to(tl.int64)
-    if word < tl.load(counts + req):
+    rows_per_program = (num_tokens + tl.num_programs(0) - 1) // tl.num_programs(0)
+    first = program * rows_per_program
+    for row in range(first, min(first + rows_per_program, num_tokens)):
+        req = tl.load(mapping + row)
         req_offsets = offsets + req * offset_stride
-        start = tl.load(req_offsets + word)
-        stop = tl.load(req_offsets + word + 1)
-        prefix = stop - start - 1
+        req_words = words + req * word_stride
         local = tl.load(positions + row)
         prompt = tl.load(prompt_lens + req)
         committed = tl.load(total_lens + req) - prompt
         visible = committed + local
-        if (prefix >= 0) & (prefix <= visible):
-            req_words = words + req * word_stride
-            match = True
-            for i in range(prefix):
-                pos = visible - prefix + i
-                if pos < committed:
-                    actual = tl.load(history + req * history_stride + prompt + pos)
-                else:
-                    actual = tl.load(inputs + row - local + 1 + (pos - committed))
-                match = match & (actual == tl.load(req_words + start + i))
-            if match:
-                token = tl.load(req_words + stop - 1)
-                tl.store(logits + row * row_stride + token, -float("inf"))
+        for word in range(tl.load(counts + req)):
+            start = tl.load(req_offsets + word)
+            stop = tl.load(req_offsets + word + 1)
+            prefix = stop - start - 1
+            if (prefix >= 0) & (prefix <= visible):
+                match = True
+                i = 0
+                while (i < prefix) & match:
+                    pos = visible - prefix + i
+                    if pos < committed:
+                        actual = tl.load(history + req * history_stride + prompt + pos)
+                    else:
+                        actual = tl.load(inputs + row - local + 1 + (pos - committed))
+                    match = actual == tl.load(req_words + start + i)
+                    i += 1
+                if match:
+                    token = tl.load(req_words + stop - 1)
+                    tl.store(logits + row * row_stride + token, -float("inf"))
 
 
 def apply_bad_words(
@@ -83,7 +95,10 @@ def apply_bad_words(
     if num_tokens == 0 or max_num_bad_words == 0:
         return
 
-    _bad_words_ascend_kernel[(num_tokens * max_num_bad_words,)](
+    device_index = logits.device.index
+    if device_index is None:
+        device_index = torch.npu.current_device()
+    _bad_words_ascend_kernel[(min(num_tokens, _vector_core_num(device_index)),)](
         logits,
         logits.stride(0),
         expanded_idx_mapping,
@@ -98,5 +113,5 @@ def apply_bad_words(
         total_len,
         input_ids,
         expanded_local_pos,
-        max_num_bad_words,
+        num_tokens,
     )

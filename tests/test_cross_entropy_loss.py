@@ -56,17 +56,17 @@ def test_cross_entropy_loss_indices(
     target = torch.randint(0, up_limit, target_shape, device=flaggems_vllm.device)
     ref_inp = utils.to_reference(inp, True)
     ref_target = utils.to_reference(target)
-    # torch_gcu (P21): aten cross_entropy with an int64 class-index target plus
-    # weight/label_smoothing routes through topsatenMaskedSelect, which aborts
-    # with TOPSATEN_STATUS_NOT_SUPPORT on Long inputs. int32 class targets are
-    # semantically identical in aten on every backend, so only the enflame
-    # reference leg is narrowed; the op under test keeps its int64 target.
-    if flaggems_vllm.vendor_name == "enflame" and ref_target.dtype == torch.int64:
-        ref_target = ref_target.to(torch.int32)
+    # GCU aten cross_entropy aborts in masked_select on Long class-index
+    # targets, so the enflame reference leg runs the same aten call on CPU.
+    if flaggems_vllm.vendor_name == "enflame":
+        ref_inp = ref_inp.cpu()
+        ref_target = ref_target.cpu()
 
     if weight:
         wgt = torch.randn(shape[dim], dtype=dtype, device=flaggems_vllm.device)
         ref_wgt = utils.to_reference(wgt, True)
+        if flaggems_vllm.vendor_name == "enflame":
+            ref_wgt = ref_wgt.cpu()
     else:
         wgt = None
         ref_wgt = None
@@ -89,13 +89,20 @@ def test_cross_entropy_loss_indices(
         label_smoothing=label_smoothing,
     )
 
-    utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=shape[dim])
+    ref_out_cmp = ref_out
+    if flaggems_vllm.vendor_name == "enflame" and not utils.TO_CPU:
+        ref_out_cmp = ref_out.to(inp.device)
+    utils.gems_assert_close(res_out, ref_out_cmp, dtype, reduce_dim=shape[dim])
 
     out_grad = torch.randn_like(res_out)
     ref_grad = utils.to_reference(out_grad, True)
+    if flaggems_vllm.vendor_name == "enflame":
+        ref_grad = ref_grad.cpu()
     (ref_in_grad,) = torch.autograd.grad(ref_out, ref_inp, ref_grad)
     (res_in_grad,) = torch.autograd.grad(res_out, inp, out_grad)
 
+    if flaggems_vllm.vendor_name == "enflame" and not utils.TO_CPU:
+        ref_in_grad = ref_in_grad.to(res_in_grad.device)
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype, reduce_dim=shape[dim])
 
 

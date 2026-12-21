@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from flaggems_vllm.runtime.backend._hygon.FLA.chunk_kda_intra_token_parallel import (
+    chunk_kda_fwd_intra_token_parallel,
+)
 from flaggems_vllm.runtime.backend._hygon.FLA.fused_recurrent_kda_fwd import (
     fused_recurrent_kda_fwd,
 )
@@ -21,8 +24,12 @@ from flaggems_vllm.runtime.backend._hygon.FLA.fused_recurrent_kda_packed_decode 
 from flaggems_vllm.runtime.backend._hygon.FLA.fused_sigmoid_gating_delta_rule_update import (
     fused_sigmoid_gating_delta_rule_update,
 )
+from flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8 import megamoe_fp8
 from flaggems_vllm.runtime.backend._hygon.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.causal_conv1d_update import (  # noqa: F401
+    causal_conv1d_update,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.compress_norm_mrope import (  # noqa: F401
     qwen4_compress_norm_mrope_store_groups,
@@ -35,6 +42,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.deepseek_v4_attention_fused_q_kv_r
     fused_q_kv_rmsnorm,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.dsv41_o_proj import dsv41_o_proj
+from flaggems_vllm.runtime.backend._hygon.ops.flash_mla import flash_mla
 from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_sparse_fwd_w8a8_int8 import (
     flash_mla_sparse_fwd_w8a8_int8,
 )
@@ -58,6 +66,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.fused_indexer_weight_scale import 
 )
 from flaggems_vllm.runtime.backend._hygon.ops.fused_kda_gate_chunk_cumsum import (
     fused_kda_gate_chunk_cumsum,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.fused_kimi_k3_mla_decode_q_concat_ds_mla_insert import (
+    fused_kimi_k3_mla_decode_q_concat_ds_mla_insert,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.fused_kimi_k3_mla_decode_q_concat_kv_cache_insert import (
     fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
@@ -104,6 +115,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.gdn_w8a16 import quantize_gdn_stat
 from flaggems_vllm.runtime.backend._hygon.ops.gemma_rms_norm import (  # noqa: F401
     gemma_rms_norm,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.group_list_cumsum import group_list_cumsum
 from flaggems_vllm.runtime.backend._hygon.ops.hc_combine_norm import hc_combine_norm
 from flaggems_vllm.runtime.backend._hygon.ops.hc_gate_mix import hc_gate_mix
 from flaggems_vllm.runtime.backend._hygon.ops.hc_silu import hc_silu
@@ -111,6 +123,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.ihc_pre import ihc_pre, triton_ihc_pre
+from flaggems_vllm.runtime.backend._hygon.ops.indexer_gemm_score import (
+    indexer_gemm_score,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._hygon.ops.kda_gate_cumsum_triton import (
     kda_gate_cumsum_triton,
@@ -130,8 +145,12 @@ from flaggems_vllm.runtime.backend._hygon.ops.megamoe import (
     prepare_megamoe_int8,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.mhc_pre_broadcast import mhc_pre_broadcast
+from flaggems_vllm.runtime.backend._hygon.ops.mhc_shifted_post_pre import (
+    mhc_shifted_post_pre,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.moe_permute import moe_permute
 from flaggems_vllm.runtime.backend._hygon.ops.moe_unpermute import moe_unpermute
+from flaggems_vllm.runtime.backend._hygon.ops.pad_indexer_heads import pad_indexer_heads
 from flaggems_vllm.runtime.backend._hygon.ops.per_token_group_quant_fp8 import (
     SUPPORTED_FP8_DTYPE,
     per_token_group_quant_fp8,
@@ -144,6 +163,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.ple_state import ple_state_scatter
 from flaggems_vllm.runtime.backend._hygon.ops.qsa import qwen4_store_qsa_kv_rows
 from flaggems_vllm.runtime.backend._hygon.ops.qsa_mqa import qwen4_qsa_mqa_paged_dot
 from flaggems_vllm.runtime.backend._hygon.ops.qsa_prepare import qsa_prepare
+from flaggems_vllm.runtime.backend._hygon.ops.qsa_sparse_paged_attention import (
+    qsa_sparse_paged_attention_vllm as qsa_sparse_paged_attention,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.quantize_and_insert_k_cache import (
     quantize_and_insert_k_cache,
 )
@@ -183,13 +205,16 @@ from flaggems_vllm.runtime.backend._hygon.ops.w8a8_block_matmul import w8a8_bloc
 __all__ = [
     "apply_thinking_budget",
     "build_flashinfer_mixed_sparse_indices",
+    "causal_conv1d_update",
     "chunk_gated_delta_rule_w8a16",
     "chunk_gated_delta_rule_w8a16_int8",
+    "chunk_kda_fwd_intra_token_parallel",
     "compute_topk_scores",
     "cooperative_topk",
     "create_mega_mhc_workspace",
     "deep_gemm_fp8_o_proj",
     "dsv41_o_proj",
+    "flash_mla",
     "flash_mla_sparse_fwd_w8a8",
     "flash_mla_sparse_fwd_w8a8_int8",
     "flash_mla_with_kvcache",
@@ -199,6 +224,7 @@ __all__ = [
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_kda_gate_chunk_cumsum",
+    "fused_kimi_k3_mla_decode_q_concat_ds_mla_insert",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
     "fused_kimi_k3_mla_key_concat_kv_cache_insert",
@@ -218,10 +244,12 @@ __all__ = [
     "gdn_w8a16",
     "gdn_w8a16_int8",
     "gemma_rms_norm",
+    "group_list_cumsum",
     "hc_combine_norm",
     "hc_gate_mix",
     "hc_silu",
     "ihc_pre",
+    "indexer_gemm_score",
     "int8_einsum",
     "kda_gate_cumsum_triton",
     "lightning_indexer",
@@ -230,16 +258,20 @@ __all__ = [
     "matmul_persistent",
     "mega_mhc",
     "mega_mhc_prepare",
+    "megamoe_fp8",
     "megamoe_int8",
     "mhc_pre_broadcast",
+    "mhc_shifted_post_pre",
     "moe_permute",
     "moe_unpermute",
+    "pad_indexer_heads",
     "per_token_group_quant_fp8",
     "persistent_topk",
     "ple_conv",
     "ple_state_scatter_",
     "prepare_megamoe_int8",
     "qsa_prepare",
+    "qsa_sparse_paged_attention",
     "quantize_and_insert_k_cache",
     "quantize_gdn_state_int8",
     "qwen4_compress_norm_mrope_store_groups",

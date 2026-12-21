@@ -21,7 +21,10 @@ from flaggems_vllm.runtime.backend._enflame.ops.qwen4.hyperconnection import (
     qwen4_hc_gate_reduce,
     qwen4_hc_inject_combine,
 )
-from flaggems_vllm.runtime.backend._enflame.ops.qwen4.ple_conv import ple_short_conv_
+from flaggems_vllm.runtime.backend._enflame.ops.qwen4.ple_conv import (
+    ple_conv,
+    ple_short_conv_,
+)
 from flaggems_vllm.runtime.backend._enflame.ops.qwen4.ple_fusion import (
     can_use_ple_gate_norm_triton,
     can_use_ple_prefill_conv_triton,
@@ -34,7 +37,6 @@ from flaggems_vllm.runtime.backend._enflame.ops.qwen4.ple_state import (
     ple_state_scatter_,
 )
 from flaggems_vllm.runtime.backend._enflame.ops.qwen4.qsa import (
-    qsa_compress_groups_with_ratio,
     qsa_compress_norm_mrope_store_groups,
     qsa_mqa_paged,
     qsa_store_cache_rows,
@@ -47,12 +49,21 @@ from flaggems_vllm.runtime.backend._enflame.ops.qwen4.qsa import (
     qwen4_vendor_store_qsa_rows,
 )
 from flaggems_vllm.runtime.backend._enflame.ops.qwen4.qsa_attention import (
-    qsa_sparse_paged_attention,
     qsa_sparse_split_count,
 )
+from flaggems_vllm.runtime.backend._enflame.ops.qwen4.qsa_compress_groups_with_ratio import (
+    qsa_compress_groups_with_ratio,
+)
 from flaggems_vllm.runtime.backend._enflame.ops.qwen4.qsa_prepare import qsa_prepare
+from flaggems_vllm.runtime.backend._enflame.ops.qwen4.qsa_select_paged_decode import (
+    qsa_select_paged_decode,
+)
+from flaggems_vllm.runtime.backend._enflame.ops.qwen4.qsa_sparse_paged_attention import (
+    qsa_sparse_paged_attention,
+)
 
 __all__ = [
+    "ple_conv",
     "ple_short_conv_",
     "qwen4_hc_combine_norm",
     "ple_gate_norm_",
@@ -82,4 +93,5 @@ __all__ = [
     "qwen4_vendor_qsa_mqa_paged",
     "qwen4_vendor_store_qsa_rows",
     "qsa_prepare",
+    "qsa_select_paged_decode",
 ]

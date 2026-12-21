@@ -751,7 +751,9 @@ def _project(
 
     if not wide and ((tokens <= 32 and groups <= 8) or (groups == 1 and tokens <= 128)):
         bn = min(256, rank & -rank)
-        bm, bk = (32, 256) if tokens >= 32 and fp8 else (16, 512)
+        # CANN 9.2.1 overflows the 910B UB with two unrolled 32x256 FP8
+        # tiles per head. Process a full head for 16 tokens at a time.
+        bm, bk = 16, 512
         return _single_projection(
             _fused_projection,
             (rank // bn, groups, triton.cdiv(tokens, bm)),
