@@ -237,9 +237,9 @@ def _install_gcu_matmul_compat():
     toolkit.gcu_compiler_opt = gcu_compiler_opt_compat
 
 
-# _install_gcu_matmul_compat()  # DISABLED 2026-11-09: private GCUIR shim regressed (downgrade-retry path
-# broke a valid kernel, same as the conftest shim incident); see commits b333be6/e1acdf6 and
-# compiler_issues/vllm_memref_slice_pad_start.md. Revisit after the compiler is fixed.
+# _install_gcu_matmul_compat()  # DISABLED 2026-11-09: private GCUIR shim regressed in testing (downgrade retry path
+# breaks valid kernels, same as the conftest shim incident); see commits b333be6/e1acdf6 and
+# compiler_issues/vllm_memref_slice_pad_start.md. Revisit after the compiler fix.
 
 
 # ===========================================================================
@@ -275,7 +275,8 @@ def _install():
 try:
     _install()
 except Exception:
-    # Under pytest assertion-rewrite, locating @triton.jit sources may fail
-    # (triggered by dynamically touching generic modules during collection); skipping wiring does not affect op routing
-    # (guaranteed by SpecOpRegistrar); direct-import wiring is covered by the runtime retry fallback.
+    # @triton.jit source lookup may fail in pytest assertion-rewrite mode
+    # (triggered by touching generic modules during collection); skipping the
+    # wiring does not affect op routing (SpecOpRegistrar), and direct-import
+    # wiring falls back to a runtime retry.
     pass

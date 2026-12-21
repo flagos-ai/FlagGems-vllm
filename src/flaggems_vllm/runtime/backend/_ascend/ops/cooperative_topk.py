@@ -18,8 +18,6 @@ import importlib
 
 import torch
 import triton
-import triton.experimental.tle as tle
-import triton.experimental.tle.language.dsa.ascend.custom_ops
 import triton.language as tl
 
 from flaggems_vllm import runtime
@@ -34,6 +32,8 @@ from flaggems_vllm.ops.cooperative_topk import (
 from flaggems_vllm.utils import libentry, libtuner
 
 _ascend_topk = importlib.import_module("flaggems_vllm.runtime.backend._ascend.ops.topk")
+# The sorted top-k kernels already probe TLE and register the Ascend custom ops.
+tle = _ascend_topk.tle
 
 
 @libentry()
@@ -665,8 +665,6 @@ def _cooperative_topk_ascend_sorted_impl(
 
 def _run(logits, lengths, output, workspace, k, max_seq_len):
     rows, width = logits.shape
-    if width > 1048577:
-        raise NotImplementedError("Ascend cooperative_topk supports width <= 1048577")
     if k == 2048 and rows <= 8 and 65536 < width <= 131072:
         return _cooperative_topk_ascend_sorted_impl(
             logits, lengths, output, workspace, k, max_seq_len
@@ -767,6 +765,6 @@ def cooperative_topk(logits, lengths, output, workspace, k, max_seq_len):
         workspace,
         k,
         max_seq_len,
-        small_kernel=_small_launcher,
-        wide_kernel=_run,
+        small_kernel=_small_launcher if tle is not None else None,
+        wide_kernel=_run if tle is not None else None,
     )

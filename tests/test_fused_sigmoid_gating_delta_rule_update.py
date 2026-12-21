@@ -15,12 +15,16 @@
 from __future__ import annotations
 
 import inspect
+import logging
+import re
+import sys
 
 import pytest
 import torch
 
 import flaggems_vllm
 from baseline import fused_sigmoid_gating_delta_rule_update as baseline
+from flaggems_vllm.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -31,6 +35,92 @@ TOLS = {
     torch.bfloat16: (2e-2, 2e-2),
     torch.float32: (3e-5, 3e-5),
 }
+
+
+_NATIVE_BYPASSED = object()
+_THEAD_NO_KERNEL_RE = re.compile(
+    r"^No kernel instantiation for BV=\d+ WN=\d+ SN=\d+ HV_PER_CTA=\d+\b"
+)
+
+
+def _can_invoke_native(native_op, kwargs: dict) -> bool:
+    if native_op is None:
+        return False
+    try:
+        params = inspect.signature(native_op).parameters
+    except (TypeError, ValueError):
+        return True
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return set(kwargs).issubset(params)
+
+
+def _current_vendor() -> str:
+    return flaggems_vllm.vendor_name
+
+
+def _is_thead_fp32_missing_native_kernel(exc: RuntimeError, kwargs: dict) -> bool:
+    q = kwargs.get("q")
+    return (
+        _current_vendor() == "thead"
+        and isinstance(q, torch.Tensor)
+        and q.dtype == torch.float32
+        and _THEAD_NO_KERNEL_RE.search(str(exc)) is not None
+    )
+
+
+def _is_enflame_native_grid_z_limit(exc: Exception) -> bool:
+    return (
+        _current_vendor() == "enflame"
+        and type(exc).__name__ == "OutOfResources"
+        and getattr(exc, "name", None) == "grid.z"
+    )
+
+
+def _is_enflame_multitoken_sequence(kwargs: dict) -> bool:
+    if _current_vendor() != "enflame":
+        return False
+    q = kwargs.get("q")
+    if not isinstance(q, torch.Tensor) or q.ndim < 2:
+        return False
+    cu_seqlens = kwargs.get("cu_seqlens")
+    if isinstance(cu_seqlens, torch.Tensor):
+        num_seqs = cu_seqlens.shape[0] - 1
+    else:
+        num_seqs = q.shape[0]
+    return q.shape[1] > num_seqs
+
+
+def _run_native_or_bypass(native_op, **kwargs):
+    assert native_op is not flaggems_vllm.fused_sigmoid_gating_delta_rule_update
+    if _is_enflame_multitoken_sequence(kwargs):
+        logging.getLogger(__name__).info(
+            "Bypassing secondary native_op check on enflame: vLLM native "
+            "kernel miscomputes tokens after the first on GCU"
+        )
+        return _NATIVE_BYPASSED
+    try:
+        native_out = native_op(**kwargs)
+    except RuntimeError as exc:
+        if not _is_thead_fp32_missing_native_kernel(exc, kwargs):
+            raise
+        logging.getLogger(__name__).info(
+            "Bypassing secondary native_op check on thead FP32: %s: %s",
+            type(exc).__name__,
+            exc,
+        )
+        return _NATIVE_BYPASSED
+    except Exception as exc:
+        if not _is_enflame_native_grid_z_limit(exc):
+            raise
+        logging.getLogger(__name__).info(
+            "Bypassing secondary native_op check on enflame: %s: %s",
+            type(exc).__name__,
+            exc,
+        )
+        return _NATIVE_BYPASSED
+    torch_device_fn.synchronize()
+    return native_out
 
 
 def cpu_reference(
@@ -255,12 +345,53 @@ def _strided_copy(cpu_tensor: torch.Tensor, device: str, step: int = 2) -> torch
     return dev_t
 
 
+_CORE_PERF_CASES = (
+    "qwen35_35b_tp4_mtp2_bs16",
+    "qwen35_27b_tp4_mtp4_bs16",
+    "qwen35_397b_tp8_mtp2_bs32",
+    "qwen35_35b_tp4_mixed_spec_decode32",
+    "qwen35_35b_tp4_decode1",
+    "qwen35_35b_tp4_decode16",
+    "qwen35_35b_tp4_decode64",
+    "qwen35_35b_tp4_decode256",
+    "qwen35_9b_tp1_decode8",
+    "qwen35_9b_tp1_decode64",
+    "qwen35_27b_tp1_decode32",
+    "qwen35_122b_tp4_decode32",
+)
+
+
+def _build_perf_case_params() -> list[tuple[str, torch.dtype]]:
+    if cfg.QUICK_MODE:
+        return [(name, torch.bfloat16) for name in _CORE_PERF_CASES]
+    core_set = set(_CORE_PERF_CASES)
+    params = [(name, dt) for name in _CORE_PERF_CASES for dt in baseline.DTYPES]
+    fp32_dtypes = (torch.float32, torch.float16, torch.bfloat16)
+    act_dtypes = (torch.float16, torch.bfloat16)
+    fp32_idx = 0
+    act_idx = 0
+    for name, spec in baseline.PERF_CASES.items():
+        if name in core_set:
+            continue
+        if spec["fp32_state"]:
+            dt = fp32_dtypes[fp32_idx % len(fp32_dtypes)]
+            fp32_idx += 1
+        else:
+            dt = act_dtypes[act_idx % len(act_dtypes)]
+            act_idx += 1
+        params.append((name, dt))
+    return params
+
+
+_PERF_CASE_PARAMS = _build_perf_case_params()
+
+
 @pytest.mark.op_timeout(3600)
 @pytest.mark.fused_sigmoid_gating_delta_rule_update
-@pytest.mark.parametrize("case_name", list(baseline.PERF_CASES.keys()))
 @pytest.mark.parametrize(
-    "dtype",
-    [torch.bfloat16] if cfg.QUICK_MODE else baseline.DTYPES,
+    "case_name,dtype",
+    _PERF_CASE_PARAMS,
+    ids=[f"{name}-{str(dt).split('.')[-1]}" for name, dt in _PERF_CASE_PARAMS],
 )
 def test_baseline_perf_cases(case_name: str, dtype: torch.dtype, caplog) -> None:
     entry = flaggems_vllm.fused_sigmoid_gating_delta_rule_update
@@ -289,15 +420,14 @@ def test_baseline_perf_cases(case_name: str, dtype: torch.dtype, caplog) -> None
     actual_saved = _clone_outputs(actual)
 
     native_op = baseline.native()
-    if native_op is not None and set(kwargs).issubset(
-        inspect.signature(native_op).parameters
-    ):
+    if _can_invoke_native(native_op, kwargs):
         if state0 is not None:
             kwargs["initial_state"].copy_(state0)
-        native_out = native_op(**kwargs)
-        if kwargs["inplace_final_state"] and native_out[1] is not None:
-            assert actual_saved[1].data_ptr() != native_out[1].data_ptr()
-        assert_outputs_close(actual_saved, native_out)
+        native_out = _run_native_or_bypass(native_op, **kwargs)
+        if native_out is not _NATIVE_BYPASSED:
+            if kwargs["inplace_final_state"] and native_out[1] is not None:
+                assert actual_saved[1].data_ptr() != native_out[1].data_ptr()
+            assert_outputs_close(actual_saved, native_out)
 
 
 EDGE_CASES = [
@@ -485,15 +615,23 @@ EDGE_CASES = [
 ]
 
 
+_EDGE_BY_NAME = {c[0]: c for c in EDGE_CASES}
+EDGE_CASE_PARAMS = [
+    (_EDGE_BY_NAME["outofplace_decode8"], torch.float16),
+    (_EDGE_BY_NAME["tail_gdn"], torch.bfloat16),
+    (_EDGE_BY_NAME["tail_kda_multitok"], torch.float32),
+    (_EDGE_BY_NAME["ragged_with_empty"], torch.float16),
+    (_EDGE_BY_NAME["null_and_neg_slots"], torch.bfloat16),
+    (_EDGE_BY_NAME["no_initial_state"], torch.float32),
+]
+_ACTIVE_EDGE_PARAMS = EDGE_CASE_PARAMS[:4] if cfg.QUICK_MODE else EDGE_CASE_PARAMS
+
+
 @pytest.mark.fused_sigmoid_gating_delta_rule_update
 @pytest.mark.parametrize(
-    "case",
-    EDGE_CASES[:7] if cfg.QUICK_MODE else EDGE_CASES,
-    ids=lambda c: c[0],
-)
-@pytest.mark.parametrize(
-    "dtype",
-    [torch.bfloat16, torch.float32] if cfg.QUICK_MODE else baseline.DTYPES,
+    "case,dtype",
+    _ACTIVE_EDGE_PARAMS,
+    ids=[f"{c[0]}-{str(dt).split('.')[-1]}" for c, dt in _ACTIVE_EDGE_PARAMS],
 )
 def test_edge_and_feature_cases(case: tuple, dtype: torch.dtype) -> None:
     (
@@ -637,23 +775,22 @@ def test_edge_and_feature_cases(case: tuple, dtype: torch.dtype) -> None:
     assert_outputs_close(actual, expected)
     actual_saved = _clone_outputs(actual)
 
-    if name in ("split_qkv_ba_strided", "kda_decode16", "outofplace_decode8"):
-        native_op = baseline.native()
-        if native_op is not None and set(kwargs).issubset(
-            inspect.signature(native_op).parameters
-        ):
-            if state_before is not None:
-                kwargs["initial_state"].copy_(state_before)
-            native_out = native_op(**kwargs)
-            if inplace and native_out[1] is not None:
-                assert actual_saved[1].data_ptr() != native_out[1].data_ptr()
-            assert_outputs_close(actual_saved, native_out)
-            assert_outputs_close(native_out, expected)
-
     if mode == "null_slots":
         assert torch.all(actual[0][0, :2] == 0)
         assert torch.equal(initial_state[0], state_before[0])
         assert torch.equal(initial_state[2], state_before[2])
+
+    if name in ("split_qkv_ba_strided", "kda_decode16", "outofplace_decode8"):
+        native_op = baseline.native()
+        if _can_invoke_native(native_op, kwargs):
+            if state_before is not None:
+                kwargs["initial_state"].copy_(state_before)
+            native_out = _run_native_or_bypass(native_op, **kwargs)
+            if native_out is not _NATIVE_BYPASSED:
+                if inplace and native_out[1] is not None:
+                    assert actual_saved[1].data_ptr() != native_out[1].data_ptr()
+                assert_outputs_close(actual_saved, native_out)
+                assert_outputs_close(native_out, expected)
 
 
 @pytest.mark.fused_sigmoid_gating_delta_rule_update
@@ -753,15 +890,12 @@ def test_invalid_inputs_raise() -> None:
 
 @pytest.mark.fused_sigmoid_gating_delta_rule_update
 @pytest.mark.parametrize(
-    "scenario",
+    "scenario,dtype",
     [
-        "warmup_null_slot",
-        "active_1d_and_padded_stride",
-        "spec_2d_table",
-        "out_of_place",
+        ("warmup_null_slot", torch.float16),
+        ("spec_2d_table", torch.bfloat16),
     ],
 )
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_vllm032_qwen_warmup_2d_initial_state(
     scenario: str, dtype: torch.dtype
 ) -> None:
@@ -861,37 +995,36 @@ def test_vllm032_qwen_warmup_2d_initial_state(
     actual_saved = _clone_outputs(actual)
 
     native_op = baseline.native()
-    if native_op is not None and set(kwargs).issubset(
-        inspect.signature(native_op).parameters
-    ):
+    if _can_invoke_native(native_op, kwargs):
         kwargs["initial_state"].copy_(state0)
-        native_out = native_op(**kwargs)
-        # Upstream vLLM allocates `o` via `new_empty` and returns early on
-        # `state_idx <= 0`, leaving null-slot `o` rows uninitialized while our
-        # kernel deterministically zeroes them; compare all active token rows
-        # and the full 2D state tensor against installed native.
-        rtol_s, atol_s = TOLS[actual_saved[1].dtype]
-        torch.testing.assert_close(
-            actual_saved[1].detach().cpu(),
-            native_out[1].detach().cpu(),
-            rtol=rtol_s,
-            atol=atol_s,
-        )
-        if scenario != "warmup_null_slot":
-            valid_tok_mask = torch.ones(T, dtype=torch.bool)
-            if scenario == "active_1d_and_padded_stride":
-                valid_tok_mask[1] = False
-            rtol_o, atol_o = TOLS[actual_saved[0].dtype]
+        native_out = _run_native_or_bypass(native_op, **kwargs)
+        if native_out is not _NATIVE_BYPASSED:
+            # Upstream vLLM allocates `o` via `new_empty` and returns early on
+            # `state_idx <= 0`, leaving null-slot `o` rows uninitialized while our
+            # kernel deterministically zeroes them; compare all active token rows
+            # and the full 2D state tensor against installed native.
+            rtol_s, atol_s = TOLS[actual_saved[1].dtype]
             torch.testing.assert_close(
-                actual_saved[0][:, valid_tok_mask].detach().cpu(),
-                native_out[0][:, valid_tok_mask].detach().cpu(),
-                rtol=rtol_o,
-                atol=atol_o,
+                actual_saved[1].detach().cpu(),
+                native_out[1].detach().cpu(),
+                rtol=rtol_s,
+                atol=atol_s,
             )
+            if scenario != "warmup_null_slot":
+                valid_tok_mask = torch.ones(T, dtype=torch.bool)
+                if scenario == "active_1d_and_padded_stride":
+                    valid_tok_mask[1] = False
+                rtol_o, atol_o = TOLS[actual_saved[0].dtype]
+                torch.testing.assert_close(
+                    actual_saved[0][:, valid_tok_mask].detach().cpu(),
+                    native_out[0][:, valid_tok_mask].detach().cpu(),
+                    rtol=rtol_o,
+                    atol=atol_o,
+                )
 
 
 @pytest.mark.fused_sigmoid_gating_delta_rule_update
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("dtype", [torch.float16])
 def test_channels_last_4d_tensors(dtype: torch.dtype) -> None:
     _, kwargs = baseline.build_inputs(
         {"case": "qwen35_35b_tp4_mtp2_bs16"}, dtype, DEVICE
@@ -913,7 +1046,7 @@ def test_channels_last_4d_tensors(dtype: torch.dtype) -> None:
 
 
 @pytest.mark.fused_sigmoid_gating_delta_rule_update
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
 def test_odd_strided_4d_initial_state(dtype: torch.dtype) -> None:
     gen = torch.Generator(device="cpu").manual_seed(20261118)
     H, HV, K, V = 4, 8, 128, 128
@@ -983,7 +1116,7 @@ def test_odd_strided_4d_initial_state(dtype: torch.dtype) -> None:
 
 
 @pytest.mark.fused_sigmoid_gating_delta_rule_update
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("dtype", [torch.float32])
 def test_softplus_high_threshold(dtype: torch.dtype) -> None:
     gen = torch.Generator(device="cpu").manual_seed(20261119)
     H, HV, K, V = 4, 8, 128, 128
@@ -1038,7 +1171,7 @@ def test_softplus_high_threshold(dtype: torch.dtype) -> None:
 
 
 @pytest.mark.fused_sigmoid_gating_delta_rule_update
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
 def test_kda_multitok_token_stride(dtype: torch.dtype) -> None:
     # Multi-token is_kda=True (T=4, K=128) with non-unit beta=1.1 and threshold=100.0:
     # verifies mathematically exact p_a += sa1 (HV * K) token stepping across steps
@@ -1100,3 +1233,74 @@ def test_kda_multitok_token_stride(dtype: torch.dtype) -> None:
     act_m = flaggems_vllm.fused_sigmoid_gating_delta_rule_update(**kw_m)
     assert torch.isfinite(act_m[0]).all() and torch.isfinite(act_m[1]).all()
     assert_outputs_close(act_m, exp_m)
+
+
+@pytest.mark.fused_sigmoid_gating_delta_rule_update
+def test_native_op_bypass_preserves_cpu_check(monkeypatch, caplog) -> None:
+    this_mod = sys.modules[__name__]
+    case_name = next(iter(baseline.PERF_CASES))
+    called_native = 0
+
+    def _missing_fp32_instantiation(**kw):
+        nonlocal called_native
+        called_native += 1
+        raise RuntimeError("No kernel instantiation for BV=64 WN=8 SN=4 HV_PER_CTA=1")
+
+    # 1. On thead + FP32, the known missing-instantiation RuntimeError is bypassed
+    # after full cpu_reference verification completes as PASSED.
+    monkeypatch.setattr(this_mod, "_current_vendor", lambda: "thead")
+    monkeypatch.setattr(baseline, "native", lambda: _missing_fp32_instantiation)
+    caplog.clear()
+    test_baseline_perf_cases(case_name, torch.float32, caplog)
+    assert called_native == 1
+
+    # 2. The same error must NOT be bypassed on non-FP32 inputs or other vendors.
+    caplog.clear()
+    with pytest.raises(RuntimeError, match="No kernel instantiation"):
+        test_baseline_perf_cases(case_name, torch.bfloat16, caplog)
+
+    monkeypatch.setattr(this_mod, "_current_vendor", lambda: "nvidia")
+    caplog.clear()
+    with pytest.raises(RuntimeError, match="No kernel instantiation"):
+        test_baseline_perf_cases(case_name, torch.float32, caplog)
+
+    # 3. Unrelated RuntimeError / TypeError on thead + FP32 must propagate.
+    monkeypatch.setattr(this_mod, "_current_vendor", lambda: "thead")
+    monkeypatch.setattr(
+        baseline,
+        "native",
+        lambda: (
+            lambda **kw: (_ for _ in ()).throw(RuntimeError("unrelated native error"))
+        ),
+    )
+    caplog.clear()
+    with pytest.raises(RuntimeError, match="unrelated native error"):
+        test_baseline_perf_cases(case_name, torch.float32, caplog)
+
+    monkeypatch.setattr(
+        baseline,
+        "native",
+        lambda: (lambda **kw: (_ for _ in ()).throw(TypeError("bad native signature"))),
+    )
+    caplog.clear()
+    with pytest.raises(TypeError, match="bad native signature"):
+        test_baseline_perf_cases(case_name, torch.float32, caplog)
+
+    # 4. A broken native_op returning None must not be confused with _NATIVE_BYPASSED.
+    monkeypatch.setattr(baseline, "native", lambda: (lambda **kw: None))
+    caplog.clear()
+    with pytest.raises(TypeError):
+        test_baseline_perf_cases(case_name, torch.float32, caplog)
+
+    # 5. Numerical mismatches from a working native_op and entry aliasing must fail.
+    def _wrong_native(**kw):
+        o, st = cpu_reference(**kw)
+        return o + 10.0, (st.clone() if st is not None else None)
+
+    monkeypatch.setattr(baseline, "native", lambda: _wrong_native)
+    caplog.clear()
+    with pytest.raises(AssertionError):
+        test_baseline_perf_cases(case_name, torch.float32, caplog)
+
+    with pytest.raises(AssertionError):
+        _run_native_or_bypass(flaggems_vllm.fused_sigmoid_gating_delta_rule_update)

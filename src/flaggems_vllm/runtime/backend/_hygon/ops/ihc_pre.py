@@ -19,7 +19,6 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.ops.ihc.ihc_pre import (
-    _decode_block_k,
     _ihc_pre,
     _ihc_pre_stage1,
     _ihc_pre_stage2,
@@ -184,6 +183,7 @@ def _launch(x, weight, scale, base, magnitude, hc_eps, norm_eps, pipeline):
             norm_eps,
             triton.next_power_of_2(k),
             triton.next_power_of_2(d),
+            num_warps=1 if k > 1 else 4,
             enable_fp_fusion=False,
         )
         return y, post
@@ -191,11 +191,12 @@ def _launch(x, weight, scale, base, magnitude, hc_eps, norm_eps, pipeline):
     # Contiguous inputs amortize the tiled projection at fewer tokens.
     if n < 64 or (n < 256 and not x.is_contiguous()):
         # Split the reduction over K and consume input strides in both stages.
-        bk = min(_decode_block_k(n), 256)
+        # Tiny batches need more independent projection and output tiles.
+        bk, bd = (128, 256) if n < 16 else (256, 512)
         splits = triton.cdiv(k, bk)
         partial = weight.new_empty((n, splits, 2 * hc + 1))
         project, finish = _decode_projection, _decode_output
-        proj_grid, final_grid = (n, splits, 1), (n, triton.cdiv(d, 512), 1)
+        proj_grid, final_grid = (n, splits, 1), (n, triton.cdiv(d, bd), 1)
         proj_args = (
             x,
             weight,
@@ -221,7 +222,7 @@ def _launch(x, weight, scale, base, magnitude, hc_eps, norm_eps, pipeline):
             base.stride(0),
             splits,
             triton.next_power_of_2(splits),
-            512,
+            bd,
             magnitude,
             hc_eps,
             norm_eps,
@@ -232,9 +233,10 @@ def _launch(x, weight, scale, base, magnitude, hc_eps, norm_eps, pipeline):
         x, scale, base = x.contiguous(), scale.contiguous(), base.contiguous()
         # Four wavefronts cover a 512-element K tile. Private split slots keep
         # the final reduction deterministic while shortening the serial K loop.
-        bm, bk, warps = 8, 512, 4
+        bm = 4 if n < 128 else 8
+        bk, warps = 512, 4
         splits = 1
-        while splits < 8 and k % (2 * splits * bk) == 0:
+        while splits < 16 and k % (2 * splits * bk) == 0:
             splits *= 2
         squares = weight.new_empty((splits, n))
         mix = weight.new_empty((splits, n, 2 * hc))
@@ -299,8 +301,9 @@ def _launch(x, weight, scale, base, magnitude, hc_eps, norm_eps, pipeline):
         runners = _runners.get(key)
         if runners is not None:
             project_run, finish_run = runners
-            project_run(*proj_args)
-            finish_run(*final_args)
+            stream = triton.runtime.driver.active.get_current_stream(x.device.index)
+            project_run(*proj_args, stream=stream)
+            finish_run(*final_args, stream=stream)
             return y, post
     first = project[proj_grid](*proj_args, num_warps=warps, enable_fp_fusion=False)
     second = finish[final_grid](*final_args, num_warps=4, enable_fp_fusion=False)

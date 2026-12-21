@@ -14,7 +14,6 @@
 
 import functools
 import logging
-import weakref
 from enum import Enum
 from typing import Any, Optional
 
@@ -75,6 +74,7 @@ def try_get_optimal_moe_config(
     gemm_stage: str = "gemm1",
     enable_gemm_fast_path: bool = False,
     return_is_embedded: bool = False,
+    use_int8_w8a8: bool = False,
 ) -> dict[str, Any] | tuple[dict[str, Any], bool]:
     if gemm_stage not in ("gemm1", "gemm2"):
         raise ValueError(f"Unsupported MoE GEMM stage: {gemm_stage}")
@@ -102,6 +102,7 @@ def try_get_optimal_moe_config(
             block_shape,
             gemm_stage=gemm_stage,
             enable_gemm_fast_path=enable_gemm_fast_path,
+            use_int8_w8a8=use_int8_w8a8,
         )
         is_embedded = False
     if return_is_embedded:
@@ -189,25 +190,26 @@ def get_default_config(
     block_shape: list[int] | None = None,
     gemm_stage: str = "gemm1",
     enable_gemm_fast_path: bool = False,
+    use_int8_w8a8: bool = False,
 ) -> dict[str, Any]:
-    """PPU-tuned per-M config (V6 sweep 2026-08-14; small-M re-sweep
-    2026-08-17).
-
-    Sweep-verified tiers (BM/BN/BK, w4/s4/GM8 fixed):
-      M > 1024: 64/256/32 (large-M workhorse)
-      512 < M <= 1024: 32/128/64
-      128 < M <= 512: 16/256/32
-      M <= 128: gemm1 16/256/64, gemm2 16/128/32 (2026-08-17 stage-split
-      sweep; BM must stay >=16 for the PPU m16n16k16 MMA. Split beats the
-      uniform 16/256/32 by ~3% on M<=128; a BM=8 gemm1 measured ~20%
-      faster but is incorrect (MMA m16 constraint), so it is not used.)
-    """
-    if M > 1024:
+    """PPU MoE GEMM tile selection (BM/BN/BK; w4/s4/GM8 fixed)."""
+    tokens_per_expert = M * topk / max(E, 1)
+    if use_int8_w8a8 and (M > 1024 or tokens_per_expert >= 48):
+        # INT8 large-M: 128x128x128 with 8 warps (2.9x over the half-precision
+        # tiles on Qwen I=512 M=16384).
+        return {
+            "BLOCK_SIZE_M": 128,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 8,
+            "num_stages": 4,
+            "USE_INT32_OFFSETS": False,
+        }
+    if M > 1024 or tokens_per_expert >= 48:
         bm, bn, bk = 64, 256, 32
-    elif M > 512:
+    elif tokens_per_expert >= 4:
         bm, bn, bk = 32, 128, 64
-    elif M > 128:
-        bm, bn, bk = 16, 256, 32
     elif gemm_stage == "gemm2":
         bm, bn, bk = 16, 128, 32
     else:
@@ -234,9 +236,12 @@ def _get_config_dtype_str(
     use_fp8_w8a16: bool = False,
     use_int8_w8a16: bool = False,
     use_int4_w4a16: bool = False,
+    use_int8_w8a8: bool = False,
     ocp_mx_scheme: str | None = None,
 ) -> str | None:
     """Return dtype string for kernel config lookup."""
+    if use_int8_w8a8:
+        return "int8_w8a8"
     if use_int8_w8a16:
         return "int8_w8a16"
     elif use_int4_w4a16:
@@ -330,46 +335,18 @@ def _int8_quantize(
     per_act_token: bool,
     block_shape: Optional[list[int]] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """INT8 quantization: per-tensor, per-token, or block-wise."""
-    iinfo = torch.iinfo(torch.int8)
-    int8_max = iinfo.max
-    int8_min = iinfo.min
-    eps = 1e-10
-
+    """INT8 quantization: PPU-local Triton kernels (no torch elementwise ops)."""
     if block_shape is not None:
         assert not per_act_token
         assert len(block_shape) == 2
-        block_k = block_shape[1]
-        assert A.size(-1) % block_k == 0
-        orig_shape = A.shape
-        A_flat = A.reshape(-1, A.size(-1))
-        M, K = A_flat.shape
-        A_groups = A_flat.reshape(M * (K // block_k), block_k)
-        amax = (
-            A_groups.abs().amax(dim=-1, keepdim=True).clamp(min=eps).to(torch.float32)
-        )
-        scale = amax / int8_max
-        A_q = (
-            (A_groups.float() / scale).round().clamp(int8_min, int8_max).to(torch.int8)
-        )
-        A_q = A_q.reshape(orig_shape)
-        scale = scale.reshape(M, K // block_k)
-        return A_q, scale
+        return int8_quantize_blockwise(A, block_shape[1])
 
-    elif per_act_token:
-        A_flat = A.reshape(-1, A.size(-1))
-        amax = A_flat.abs().amax(dim=-1, keepdim=True).clamp(min=eps).to(torch.float32)
-        scale = amax / int8_max
-        A_q = (A_flat.float() / scale).round().clamp(int8_min, int8_max).to(torch.int8)
-        A_q = A_q.reshape(A.shape)
-        scale = scale.reshape(A.shape[:-1] + (1,))
-        return A_q, scale
+    if per_act_token:
+        A_q, scale = int8_quantize_per_token(A.reshape(-1, A.size(-1)))
+        return A_q.reshape(A.shape), scale.reshape(A.shape[:-1] + (1,))
 
-    else:
-        assert A_scale is not None, "int8 per-tensor requires A_scale"
-        scale = A_scale.float().view(1, 1) if A_scale.numel() == 1 else A_scale.float()
-        A_q = (A.float() / scale).round().clamp(int8_min, int8_max).to(torch.int8)
-        return A_q, A_scale
+    assert A_scale is not None, "int8 per-tensor requires A_scale"
+    return int8_quantize_per_tensor(A, A_scale)
 
 
 def moe_kernel_quantize_input(
@@ -1083,7 +1060,7 @@ def fused_moe_kernel(
         b_ptrs = (
             b_ptr
             + off_experts * stride_be
-            + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
+            + (offs_bn[:, None] * stride_bn + offs_k[None, :] * stride_bk)
         )
 
         if use_int8_w8a16:
@@ -1129,7 +1106,7 @@ def fused_moe_kernel(
             # Eliminate masking overhead when K is perfectly aligned with BLOCK_SIZE_K.
             if K_DIVISIBLE_BY_BLOCK_K:
                 a = tl.load(a_ptrs, mask=token_mask[:, None], other=0.0)
-                b = tl.load(b_ptrs)
+                b = tl.trans(tl.load(b_ptrs))
             else:
                 k_remaining = K - k * BLOCK_SIZE_K
                 a = tl.load(
@@ -1137,7 +1114,9 @@ def fused_moe_kernel(
                     mask=token_mask[:, None] & (offs_k[None, :] < k_remaining),
                     other=0.0,
                 )
-                b = tl.load(b_ptrs, mask=offs_k[:, None] < k_remaining, other=0.0)
+                b = tl.trans(
+                    tl.load(b_ptrs, mask=offs_k[None, :] < k_remaining, other=0.0)
+                )
 
             if use_int8_w8a16:
                 accumulator = tl.dot(a, b.to(compute_type), acc=accumulator)
@@ -1664,56 +1643,158 @@ def dispatch_fused_moe_kernel(
         )
 
 
-_TRANSPOSE_CACHE: dict = {}
 _GEMV_CFG = None  # optional gemv tuning override: {"BLOCK_N":..,"BLOCK_K":..}
-_TRANSPOSE_CACHE_MAX = 4
-# Memory-pressure adaptive degradation: below LOW the transpose cache is
-# dropped and the path degrades to the untransposed layout; only above HIGH
-# is transposing re-enabled (hysteresis prevents flapping). Re-transposing on
-# every call under sustained pressure would cost ~21ms per call, far worse
-# than the ~1.8ms kernel win the transpose provides.
-_TRANSPOSE_MEM_LOW_BYTES = 10 * 1024**3
-_TRANSPOSE_MEM_HIGH_BYTES = 16 * 1024**3
-_TRANSPOSE_DISABLED = False
-_ENABLE_TRANSPOSE = True  # debug: set False to disable weight transposition
 
 
-def _transposed_view(w: torch.Tensor) -> torch.Tensor:
-
-    from flaggems_vllm.ops.permute_copy import permute_copy  # FlagGems kernel
-
-    key = (w.data_ptr(), w.shape, w.dtype)
-    entry = _TRANSPOSE_CACHE.get(key)
-    if entry is not None and entry[0]() is w:
-        return entry[1]
-    if len(_TRANSPOSE_CACHE) >= _TRANSPOSE_CACHE_MAX:
-        dead = [k for k, (r, _) in _TRANSPOSE_CACHE.items() if r() is None]
-        for k in dead:
-            del _TRANSPOSE_CACHE[k]
-        while len(_TRANSPOSE_CACHE) >= _TRANSPOSE_CACHE_MAX:
-            _TRANSPOSE_CACHE.pop(next(iter(_TRANSPOSE_CACHE)))
-    t = permute_copy(w, (0, 2, 1))  # (E, K, N) contiguous, FlagGems kernel
-    E, N, K = w.shape
-    view = t.as_strided((E, N, K), (K * N, 1, N))
-
-    # Transpose-copy lifetime is tied to the original weight: when the weight
-    # is garbage-collected the weakref callback drops the cache entry, so the
-    # (possibly huge) transposed copy is released immediately instead of
-    # lingering until the next LRU-triggered sweep.
-    def _cleanup(ref, _cache=_TRANSPOSE_CACHE, _key=key):
-        _cache.pop(_key, None)
-
-    _TRANSPOSE_CACHE[key] = (weakref.ref(w, _cleanup), view)
-    return view
+_GROUPED_INT8_CFG = {
+    "BLOCK_SIZE_M": 128,
+    "BLOCK_K_GATHER": 512,
+    "BLOCK_SIZE_N1": 256,
+    "BLOCK_SIZE_K1": 64,
+    "WARPS1": 8,
+    "STAGES1": 3,
+    "BLOCK_SIZE_N2": 256,
+    "BLOCK_SIZE_K2": 64,
+    "WARPS2": 8,
+    "STAGES2": 3,
+}
 
 
-def fused_experts_impl(
+def _grouped_int8_precheck(
+    use_int8_w8a8,
+    per_channel_quant,
+    use_fp8_w8a8,
+    use_int8_w8a16,
+    use_int4_w4a16,
+    block_shape,
+    expert_map,
+    w1_bias,
+    w2_bias,
+    activation_enum,
+    apply_router_weight_on_input,
+    tokens,
+    top_k,
+    K,
+    N,
+):
+    """Shape/dtype checks for the grouped INT8 path that skip routed ids."""
+    if not use_int8_w8a8 or not per_channel_quant:
+        return False
+    if use_fp8_w8a8 or use_int8_w8a16 or use_int4_w4a16:
+        return False
+    if block_shape is not None or expert_map is not None:
+        return False
+    if w1_bias is not None or w2_bias is not None:
+        return False
+    if activation_enum is not MoEActivation.SILU or apply_router_weight_on_input:
+        return False
+    if tokens * top_k < 4096:
+        return False
+    intermediate_size = N // 2
+    if (
+        intermediate_size <= 0 or (intermediate_size & (intermediate_size - 1)) != 0
+    ):  # fused silu kernel needs a power-of-two row
+        return False
+    if N % _GROUPED_INT8_CFG["BLOCK_SIZE_N1"]:
+        return False
+    if (
+        intermediate_size % _GROUPED_INT8_CFG["BLOCK_SIZE_K2"]
+        or K % _GROUPED_INT8_CFG["BLOCK_SIZE_N2"]
+    ):
+        return False
+    if K % _GROUPED_INT8_CFG["BLOCK_SIZE_K1"]:
+        return False
+    return True
+
+
+def _grouped_tile_bm(tokens, top_k, intermediate_size):
+    """Half-height tiles for narrow experts and tiny batches (measured on Qwen)."""
+    if intermediate_size <= 128 or (
+        tokens * top_k <= 16384 and intermediate_size <= 512
+    ):
+        return 64
+    return 128
+
+
+def _grouped_int8_layout_ok(x, w1, w2, w1_scale, w2_scale, weights, ids):
+    """Grouped kernels use dense rows and store the gate and output as BF16."""
+    return (
+        x.dtype == torch.bfloat16
+        and w1.dtype == w2.dtype == torch.int8
+        and w1_scale is not None
+        and w2_scale is not None
+        and w1_scale.dtype == w2_scale.dtype == torch.float32
+        and w1_scale.shape in (w1.shape[:2], (*w1.shape[:2], 1))
+        and w2_scale.shape in (w2.shape[:2], (*w2.shape[:2], 1))
+        and weights.dtype in (torch.float32, torch.bfloat16)
+        and ids.dtype in (torch.int32, torch.int64)
+        and all(
+            t.device == x.device and t.is_contiguous()
+            for t in (x, w1, w2, w1_scale, w2_scale, weights, ids)
+        )
+    )
+
+
+def _can_read_padded_rows():
+    # When capture status is unknown prefer the device-counted fallback.
+    try:
+        return not torch_device_fn.is_current_stream_capturing()
+    except (AttributeError, RuntimeError, NotImplementedError):
+        return False
+
+
+def _run_grouped_int8(
+    a_q,
+    a_scale,
+    w1,
+    w1_scale,
+    w2,
+    w2_scale,
+    topk_weights,
+    sorted_token_ids,
+    expert_ids,
+    num_tokens_post_padded,
+    tokens,
+    top_k,
+    out,
+    align_bm=128,
+):
+    cfg = dict(_GROUPED_INT8_CFG)
+    intermediate_size = w1.size(1) // 2
+    bm = _grouped_tile_bm(tokens, top_k, intermediate_size)
+    cfg["BLOCK_SIZE_M"] = bm
+    if bm == 64:
+        cfg.update(WARPS1=4, STAGES1=4)
+    if intermediate_size <= 128:
+        # Narrow experts: reading A through the routed ids beats materializing
+        # the gathered copy (measured 2.19 ms vs 2.44 ms on Qwen I=128).
+        cfg["DIRECT_A"] = True
+    return run_int8_grouped(
+        a_q,
+        a_scale.view(-1),
+        w1,
+        w1_scale,
+        w2,
+        w2_scale,
+        topk_weights.reshape(-1),
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        tokens,
+        top_k,
+        out,
+        cfg,
+        _HAS_TLE,
+        align_bm=align_bm,
+    )
+
+
+def _fused_experts_impl(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
     w2: torch.Tensor,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
-    inplace: bool = False,
     activation: str = "silu",
     apply_router_weight_on_input: bool = False,
     use_fp8_w8a8: bool = False,
@@ -1760,34 +1841,45 @@ def fused_experts_impl(
         ), f"Hidden size mismatch {hidden_states.size(1)} != {w1.size(2)}"
 
     assert topk_weights.size() == topk_ids.size(), "topk shape mismatch"
+    if use_int8_w8a8:
+        if (
+            topk_ids.ndim != 2
+            or topk_ids.size(0) != hidden_states.size(0)
+            or topk_ids.size(1) == 0
+            or not topk_ids.is_contiguous()
+            or not topk_weights.is_contiguous()
+            or not hidden_states.is_contiguous()
+            or w1.size(1) % 2
+            or topk_ids.dtype not in (torch.int32, torch.int64)
+            or topk_weights.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+            or w1.dtype != torch.int8
+            or w2.dtype != torch.int8
+            or w1_scale is None
+            or w2_scale is None
+            or any(
+                t.device != hidden_states.device
+                for t in (w1, w2, w1_scale, w2_scale, topk_weights, topk_ids)
+            )
+            or (
+                per_channel_quant
+                and (
+                    w1_scale.shape not in (w1.shape[:2], (*w1.shape[:2], 1))
+                    or w2_scale.shape not in (w2.shape[:2], (*w2.shape[:2], 1))
+                )
+            )
+            or w2.shape != (w1.size(0), hidden_states.size(1), w1.size(1) // 2)
+        ):
+            raise NotImplementedError(
+                "PPU W8A8 requires dense inputs and routing with compatible projections"
+            )
     assert hidden_states.is_contiguous(), "Hidden_states must be contiguous"
-    assert w1.stride(-1) == 1, "Stride of last dimension must be 1"
-    assert w2.stride(-1) == 1, "Stride of last dimension must be 1"
+    assert w1.stride(-1) == 1, "w1 layout"
+    assert w2.stride(-1) == 1, "w2 layout"
 
-    # PPU: transposed weight view -> b-tile BN-contiguous reads (nopad layout
-    # win). Same shape, so N/K semantics are untouched. Quantized paths keep
-    # their original layout. Under memory pressure (free < LOW) the transpose
-    # cache is dropped and this path degrades to the untransposed layout;
-    # recovery (> HIGH) re-enables transposing. Hysteresis avoids flapping.
-    global _TRANSPOSE_DISABLED
-    try:
-        _free, _ = torch.cuda.mem_get_info()
-        if _free < _TRANSPOSE_MEM_LOW_BYTES:
-            if not _TRANSPOSE_DISABLED:
-                _TRANSPOSE_CACHE.clear()
-            _TRANSPOSE_DISABLED = True
-        elif _TRANSPOSE_DISABLED and _free > _TRANSPOSE_MEM_HIGH_BYTES:
-            _TRANSPOSE_DISABLED = False
-    except (AttributeError, RuntimeError):
-        _TRANSPOSE_DISABLED = False  # no CUDA-semantic mem query -> keep cache
-
-    if (
-        _ENABLE_TRANSPOSE
-        and not (use_int8_w8a8 or use_int8_w8a16 or use_int4_w4a16)
-        and not (_TRANSPOSE_DISABLED)
-    ):
-        w1 = _transposed_view(w1)
-        w2 = _transposed_view(w2)
+    # GEMM and GEMV consume the caller's weight strides directly. An implicit
+    # transpose backed by a bounded cache thrashes across MoE layers and can
+    # record full-weight copies into every graph replay. Keep the original
+    # weights instead, without persistent copies or memory-pressure queries.
     assert hidden_states.dtype in [torch.float32, torch.float16, torch.bfloat16]
 
     num_tokens = hidden_states.size(0)
@@ -1802,6 +1894,7 @@ def fused_experts_impl(
 
     config_dtype = _get_config_dtype_str(
         use_fp8_w8a8=use_fp8_w8a8,
+        use_int8_w8a8=use_int8_w8a8,
         use_int8_w8a16=use_int8_w8a16,
         use_int4_w4a16=use_int4_w4a16,
         ocp_mx_scheme=ocp_mx_scheme,
@@ -1823,6 +1916,7 @@ def fused_experts_impl(
         block_shape=block_shape,
         E=E,
         return_is_embedded=True,
+        use_int8_w8a8=use_int8_w8a8,
     )
 
     base_config, is_embedded_config = get_moe_config(M)
@@ -1853,7 +1947,7 @@ def fused_experts_impl(
     else:
         raise ValueError(f"Unsupported compute_type: {hidden_states.dtype}")
 
-    out_hidden_states = hidden_states if inplace else torch.empty_like(hidden_states)
+    out_hidden_states = torch.empty_like(hidden_states)
 
     # Dequant INT8/INT4 weights (Triton can't do mixed-dtype dot)
     if use_int8_w8a16 or use_int4_w4a16:
@@ -1875,6 +1969,7 @@ def fused_experts_impl(
     # M<=128, 2026-08-14).
     can_use_fused_silu = (
         num_tokens < _FUSE_SILU_SMALL_M_TOKENS
+        and not apply_router_weight_on_input  # scale both projections before SiLU
         and activation_enum in (MoEActivation.SILU, MoEActivation.SWIGLUOAI)
         and w1_bias is None
         and expert_map is None  # Fused kernel doesn't handle EP -1 experts
@@ -1922,11 +2017,45 @@ def fused_experts_impl(
             )
         )
 
+        # Decide once: both alignment and GEMM must use the same BLOCK_SIZE_M.
+        grouped = (
+            not naive_block_assignment
+            and _grouped_int8_precheck(
+                use_int8_w8a8,
+                per_channel_quant,
+                use_fp8_w8a8,
+                use_int8_w8a16,
+                use_int4_w4a16,
+                block_shape,
+                expert_map,
+                w1_bias,
+                w2_bias,
+                activation_enum,
+                apply_router_weight_on_input,
+                tokens_in_chunk,
+                top_k_num,
+                K,
+                N,
+            )
+            and _grouped_int8_layout_ok(
+                curr_hidden_states,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                curr_topk_weights,
+                curr_topk_ids,
+            )
+            and _can_read_padded_rows()
+        )
+        _align_bm = base_config["BLOCK_SIZE_M"]
         if not naive_block_assignment:
+            if grouped:
+                _align_bm = _grouped_tile_bm(tokens_in_chunk, top_k_num, N // 2)
             sorted_token_ids, expert_ids, num_tokens_post_padded = (
                 moe_align_block_size_no_tle(
                     curr_topk_ids,
-                    base_config["BLOCK_SIZE_M"],
+                    _align_bm,
                     global_num_experts,
                     expert_map,
                     # ignore_invalid_experts=True,
@@ -1940,6 +2069,29 @@ def fused_experts_impl(
             )
             num_tokens_post_padded.fill_(max_num_tokens_padded)
             sorted_token_ids = None
+
+        if grouped:
+            _run_grouped_int8(
+                qcurr_hidden_states,
+                a1q_scale,
+                w1,
+                w1_scale,
+                w2,
+                w2_scale,
+                curr_topk_weights,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                tokens_in_chunk,
+                top_k_num,
+                intermediate_cache3.view(-1, K),
+                align_bm=_align_bm,
+            )
+            moe_sum(
+                intermediate_cache3,
+                out_hidden_states[begin_chunk_idx:end_chunk_idx],
+            )
+            continue
 
         # 1. Extract a unified boolean flag for GEMM1 fusion and select config
         do_fuse_silu = can_use_fused_silu and not naive_block_assignment
@@ -1982,11 +2134,7 @@ def fused_experts_impl(
             out_cache = intermediate_cache2.view(
                 tokens_in_chunk, top_k_num, activation_out_dim
             )
-            # Fused kernel weight handling depends on apply_router_weight_on_input
-            if apply_router_weight_on_input:
-                weights_arg = curr_topk_weights
-            else:
-                weights_arg = None
+            weights_arg = None
         else:
             # Standard path outputs to cache 1
             out_cache = intermediate_cache1
@@ -2099,7 +2247,7 @@ def fused_experts_impl(
     return out_hidden_states
 
 
-def inplace_fused_experts(
+def fused_experts_impl(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
     w2: torch.Tensor,
@@ -2111,91 +2259,44 @@ def inplace_fused_experts(
     use_int8_w8a8: bool = False,
     use_int8_w8a16: bool = False,
     use_int4_w4a16: bool = False,
+    ocp_mx_scheme: str | None = None,
     per_channel_quant: bool = False,
     global_num_experts: int = -1,
-    w1_scale: Optional[torch.Tensor] = None,
-    w2_scale: Optional[torch.Tensor] = None,
-    a1_scale: Optional[torch.Tensor] = None,
-    a2_scale: Optional[torch.Tensor] = None,
-    block_shape: Optional[list[int]] = None,
-    w1_bias: Optional[torch.Tensor] = None,
-    w2_bias: Optional[torch.Tensor] = None,
-) -> None:
-    """
-    In-place fused MoE: writes output directly into ``hidden_states``.
-
-    Same semantics as ``fused_experts_impl(..., inplace=True)``.
-    Returns None (the result is stored in ``hidden_states``).
-    """
-    fused_experts_impl(
-        hidden_states,
-        w1,
-        w2,
-        topk_weights,
-        topk_ids,
-        inplace=True,
-        activation=activation,
-        apply_router_weight_on_input=apply_router_weight_on_input,
-        use_fp8_w8a8=use_fp8_w8a8,
-        use_int8_w8a8=use_int8_w8a8,
-        use_int8_w8a16=use_int8_w8a16,
-        use_int4_w4a16=use_int4_w4a16,
-        per_channel_quant=per_channel_quant,
-        global_num_experts=global_num_experts,
-        w1_scale=w1_scale,
-        w2_scale=w2_scale,
-        a1_scale=a1_scale,
-        a2_scale=a2_scale,
-        block_shape=block_shape,
-        w1_bias=w1_bias,
-        w2_bias=w2_bias,
-    )
-
-
-def outplace_fused_experts(
-    hidden_states: torch.Tensor,
-    w1: torch.Tensor,
-    w2: torch.Tensor,
-    topk_weights: torch.Tensor,
-    topk_ids: torch.Tensor,
-    activation: str = "silu",
-    apply_router_weight_on_input: bool = False,
-    use_fp8_w8a8: bool = False,
-    use_int8_w8a8: bool = False,
-    use_int8_w8a16: bool = False,
-    use_int4_w4a16: bool = False,
-    per_channel_quant: bool = False,
-    global_num_experts: int = -1,
-    w1_scale: Optional[torch.Tensor] = None,
-    w2_scale: Optional[torch.Tensor] = None,
-    a1_scale: Optional[torch.Tensor] = None,
-    a2_scale: Optional[torch.Tensor] = None,
-    block_shape: Optional[list[int]] = None,
-    w1_bias: Optional[torch.Tensor] = None,
-    w2_bias: Optional[torch.Tensor] = None,
+    expert_map: torch.Tensor | None = None,
+    w1_scale: torch.Tensor | None = None,
+    w2_scale: torch.Tensor | None = None,
+    w1_zp: torch.Tensor | None = None,
+    w2_zp: torch.Tensor | None = None,
+    a1_scale: torch.Tensor | None = None,
+    a2_scale: torch.Tensor | None = None,
+    block_shape: list[int] | None = None,
+    w1_bias: torch.Tensor | None = None,
+    w2_bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """
-    Out-of-place fused MoE: allocates and returns a new output tensor.
+    """Fused MoE forward with the vLLM fused_experts_impl signature.
 
-    Same semantics as ``fused_experts_impl(..., inplace=False)``.
+    Always allocates and returns a new output tensor.
     """
-    return fused_experts_impl(
+    return _fused_experts_impl(
         hidden_states,
         w1,
         w2,
         topk_weights,
         topk_ids,
-        inplace=False,
         activation=activation,
         apply_router_weight_on_input=apply_router_weight_on_input,
         use_fp8_w8a8=use_fp8_w8a8,
         use_int8_w8a8=use_int8_w8a8,
         use_int8_w8a16=use_int8_w8a16,
         use_int4_w4a16=use_int4_w4a16,
+        ocp_mx_scheme=ocp_mx_scheme,
         per_channel_quant=per_channel_quant,
         global_num_experts=global_num_experts,
+        expert_map=expert_map,
         w1_scale=w1_scale,
         w2_scale=w2_scale,
+        w1_zp=w1_zp,
+        w2_zp=w2_zp,
         a1_scale=a1_scale,
         a2_scale=a2_scale,
         block_shape=block_shape,
@@ -2204,7 +2305,6 @@ def outplace_fused_experts(
     )
 
 
-@functools.lru_cache(maxsize=16)
 def _supports_int8_moe(device_index: int) -> bool:
     props = torch.cuda.get_device_properties(device_index)
     supported = (
@@ -2354,3 +2454,542 @@ def _use_gemm2_int32(
     ):
         return False
     return _supports_int8_moe(A.device.index)
+
+
+# ---------------------------------------------------------------------------
+# INT8 grouped MoE pipeline (inlined; previously fused_moe_int8_grouped.py)
+
+
+# TLE primitive actually used by the THead INT8 grouped GEMMs.
+_THEAD_TLE_FEATURES = ("load",)
+
+
+def _supports_grouped_tle(tle_api):
+    try:
+        return bool(tle_api.is_tle_supported(_THEAD_TLE_FEATURES))
+    except Exception:  # Optional TLE builds can fail during backend initialization.
+        return False
+
+
+try:
+    import triton.experimental.tle as tle_api
+    import triton.experimental.tle.language as _tle
+except Exception:  # Optional TLE builds can fail during backend initialization.
+    _tle = None
+    _HAS_TLE = False
+else:
+    _HAS_TLE = _supports_grouped_tle(tle_api)
+
+
+@triton.jit
+def gather_i8_kernel(
+    src,
+    dst,
+    src_scale,
+    dst_scale,
+    sorted_ids,
+    num_valid,
+    K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    TOPK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    tid = tl.load(sorted_ids + row)
+    valid = tid < num_valid
+    tidx = tl.where(valid, tid // TOPK, 0).to(tl.int64)
+    src_base = src + tidx * K
+    dst_base = dst + row * K
+    for k0 in range(0, K, BLOCK_K):
+        offs = k0 + tl.arange(0, BLOCK_K)
+        mask = (offs < K) & valid
+        v = tl.load(src_base + offs, mask=mask, other=0)
+        tl.store(dst_base + offs, v, mask=offs < K)
+    s = tl.load(src_scale + tidx, mask=valid, other=0.0)
+    tl.store(dst_scale + row, s)
+
+
+@triton.jit
+def group_gemm_i8_kernel(
+    a_q,
+    w,
+    w_scale,
+    a_scale,
+    out,
+    expert_ids,
+    num_padded,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    USE_TLE: tl.constexpr,
+    EXPERT_RATIO: tl.constexpr,
+    SWIZZLE_M: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    pid_m, pid_n = _swizzle_block_idx(pid, tl.cdiv(num_padded, BM), N // BN, SWIZZLE_M)
+    if pid_m * BM >= num_padded:
+        return
+    e = tl.load(expert_ids + pid_m // EXPERT_RATIO).to(tl.int64)
+    a_bp = tl.make_block_ptr(
+        a_q + pid_m.to(tl.int64) * BM * K, (BM, K), (K, 1), (0, 0), (BM, BK), (1, 0)
+    )
+    b_bp = tl.make_block_ptr(
+        w + e * N * K, (K, N), (1, K), (0, pid_n * BN), (BK, BN), (0, 1)
+    )
+    acc = tl.zeros((BM, BN), dtype=tl.int32)
+    for _ in range(0, K, BK):
+        if USE_TLE:
+            a = _tle.load(a_bp, is_async=True)
+            b = _tle.load(b_bp, is_async=True)
+        else:
+            a = tl.load(a_bp)
+            b = tl.load(b_bp)
+        acc += tl.dot(a, b)
+        a_bp = tl.advance(a_bp, (0, BK))
+        b_bp = tl.advance(b_bp, (BK, 0))
+    rows = (pid_m * BM + tl.arange(0, BM)).to(tl.int64)
+    cols = pid_n * BN + tl.arange(0, BN)
+    as_row = tl.load(a_scale + rows)
+    sc = tl.load(w_scale + e * N + cols)
+    y = acc.to(tl.float32) * as_row[:, None] * sc[None, :]
+    tl.store(out + rows[:, None] * N + cols[None, :], y.to(tl.bfloat16))
+
+
+@triton.jit
+def silu_mul_quant_i8_kernel(x, out, scale, INTERMEDIATE_SIZE: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, INTERMEDIATE_SIZE)
+    g = tl.load(x + row * 2 * INTERMEDIATE_SIZE + offs).to(tl.float32)
+    u = tl.load(x + row * 2 * INTERMEDIATE_SIZE + INTERMEDIATE_SIZE + offs).to(
+        tl.float32
+    )
+    act = (g / (1.0 + tl.exp(-g))) * u
+    s = tl.maximum(tl.max(tl.abs(act)) / 127.0, 1e-8)
+    q = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint(act / s), -127.0), 127.0)
+    tl.store(out + row * INTERMEDIATE_SIZE + offs, q.to(tl.int8))
+    tl.store(scale + row, s)
+
+
+@triton.jit
+def group_gemm2_i8_kernel(
+    a_q,
+    w2,
+    w2_scale,
+    a_scale,
+    topk_weights,
+    sorted_ids,
+    out,
+    expert_ids,
+    num_padded,
+    num_valid,
+    K: tl.constexpr,
+    H: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    TOPK: tl.constexpr,
+    USE_TLE: tl.constexpr,
+    EXPERT_RATIO: tl.constexpr,
+    SWIZZLE_M: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    pid_m, pid_n = _swizzle_block_idx(pid, tl.cdiv(num_padded, BM), H // BN, SWIZZLE_M)
+    if pid_m * BM >= num_padded:
+        return
+    e = tl.load(expert_ids + pid_m // EXPERT_RATIO).to(tl.int64)
+    a_bp = tl.make_block_ptr(
+        a_q + pid_m.to(tl.int64) * BM * K, (BM, K), (K, 1), (0, 0), (BM, BK), (1, 0)
+    )
+    b_bp = tl.make_block_ptr(
+        w2 + e * H * K, (K, H), (1, K), (0, pid_n * BN), (BK, BN), (0, 1)
+    )
+    acc = tl.zeros((BM, BN), dtype=tl.int32)
+    for _ in range(0, K, BK):
+        if USE_TLE:
+            a = _tle.load(a_bp, is_async=True)
+            b = _tle.load(b_bp, is_async=True)
+        else:
+            a = tl.load(a_bp)
+            b = tl.load(b_bp)
+        acc += tl.dot(a, b)
+        a_bp = tl.advance(a_bp, (0, BK))
+        b_bp = tl.advance(b_bp, (BK, 0))
+    rows = pid_m * BM + tl.arange(0, BM)
+    cols = pid_n * BN + tl.arange(0, BN)
+    tid = tl.load(sorted_ids + rows)
+    valid = tid < num_valid
+    tok = tl.where(valid, tid // TOPK, 0).to(tl.int64)
+    slot = tl.where(valid, tid % TOPK, 0)
+    as_row = tl.load(a_scale + rows)
+    sc = tl.load(w2_scale + e * H + cols)
+    w = tl.load(topk_weights + tok * TOPK + slot, mask=valid, other=0.0)
+    y = acc.to(tl.float32) * as_row[:, None] * sc[None, :] * w[:, None]
+    base = (tok * TOPK + slot)[:, None] * H
+    tl.store(out + base + cols[None, :], y.to(tl.bfloat16), mask=valid[:, None])
+
+
+@triton.jit
+def group_gemm_i8_direct_kernel(
+    a_q,
+    w,
+    w_scale,
+    a_scale,
+    sorted_ids,
+    out,
+    expert_ids,
+    num_padded,
+    num_valid,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    TOPK: tl.constexpr,
+    USE_TLE: tl.constexpr,
+    EXPERT_RATIO: tl.constexpr,
+    SWIZZLE_M: tl.constexpr,
+):
+    """First MoE GEMM reading A rows through the routed ids (no gather buffer)."""
+    pid = tl.program_id(0)
+    pid_m, pid_n = _swizzle_block_idx(pid, tl.cdiv(num_padded, BM), N // BN, SWIZZLE_M)
+    if pid_m * BM >= num_padded:
+        return
+    e = tl.load(expert_ids + pid_m // EXPERT_RATIO).to(tl.int64)
+    rows = (pid_m * BM + tl.arange(0, BM)).to(tl.int64)
+    tid = tl.load(sorted_ids + rows)
+    valid = tid < num_valid
+    tok = tl.where(valid, tid // TOPK, 0).to(tl.int64)
+    b_bp = tl.make_block_ptr(
+        w + e * N * K, (K, N), (1, K), (0, pid_n * BN), (BK, BN), (0, 1)
+    )
+    acc = tl.zeros((BM, BN), dtype=tl.int32)
+    for k in range(0, K, BK):
+        a = tl.load(
+            a_q + tok[:, None] * K + (k + tl.arange(0, BK))[None, :],
+            mask=valid[:, None],
+            other=0,
+        )
+        if USE_TLE:
+            b = _tle.load(b_bp, is_async=True)
+        else:
+            b = tl.load(b_bp)
+        acc += tl.dot(a, b)
+        b_bp = tl.advance(b_bp, (BK, 0))
+    cols = pid_n * BN + tl.arange(0, BN)
+    as_row = tl.load(a_scale + tok, mask=valid, other=0.0)
+    sc = tl.load(w_scale + e * N + cols)
+    y = acc.to(tl.float32) * as_row[:, None] * sc[None, :]
+    tl.store(out + rows[:, None] * N + cols[None, :], y.to(tl.bfloat16))
+
+
+@triton.jit
+def _swizzle_block_idx(pid, num_m_blocks, num_n_blocks, GROUP_M: tl.constexpr):
+    """Map a linear CTA id to (m, n) with GROUP_M m-blocks per n group (L2 reuse)."""
+    blocks_per_group = num_n_blocks * GROUP_M
+    group = pid // blocks_per_group
+    first_m = group * GROUP_M
+    in_group = pid % blocks_per_group
+    m_in_group = tl.minimum(num_m_blocks - first_m, GROUP_M)
+    m_block = first_m + (in_group % m_in_group)
+    n_block = in_group // m_in_group
+    return m_block, n_block
+
+
+def run_int8_grouped(
+    a_q,
+    a_scale,
+    w1,
+    w1_scale,
+    w2,
+    w2_scale,
+    topk_weights,
+    sorted_token_ids,
+    expert_ids,
+    num_tokens_post_padded,
+    num_valid_tokens,
+    top_k,
+    out,
+    cfg,
+    use_tle,
+    align_bm=128,
+):
+    num_tokens, K = a_q.shape
+    E, N1, _ = w1.shape
+    H = w2.shape[1]
+    intermediate_size = N1 // 2
+    BM = cfg["BLOCK_SIZE_M"]
+    padded = int(num_tokens_post_padded.item())
+    padded = ((padded + BM - 1) // BM) * BM
+    expert_ratio = align_bm // BM if align_bm >= BM else 1
+    num_valid = num_tokens * top_k
+    dev = a_q.device
+    bn1 = cfg["BLOCK_SIZE_N1"]
+    bk1 = cfg["BLOCK_SIZE_K1"]
+    bn2 = cfg["BLOCK_SIZE_N2"]
+    bk2 = cfg["BLOCK_SIZE_K2"]
+    swizzle = cfg.get("SWIZZLE_M", 2)
+
+    gate_up = torch.empty((padded, N1), dtype=torch.bfloat16, device=dev)
+    if cfg.get("DIRECT_A", False):
+        # Narrow experts: read A through the routed ids instead of materializing
+        # the gathered copy (saves a padded x K round trip).
+        group_gemm_i8_direct_kernel[((padded // BM) * (N1 // bn1),)](
+            a_q,
+            w1,
+            w1_scale,
+            a_scale,
+            sorted_token_ids,
+            gate_up,
+            expert_ids,
+            padded,
+            num_valid,
+            K,
+            N1,
+            BM,
+            bn1,
+            bk1,
+            top_k,
+            use_tle,
+            expert_ratio,
+            swizzle,
+            num_warps=cfg["WARPS1"],
+            num_stages=cfg.get("STAGES1", 4),
+        )
+    else:
+        a_g = torch.empty((padded, K), dtype=torch.int8, device=dev)
+        as_g = torch.empty((padded,), dtype=torch.float32, device=dev)
+        gather_i8_kernel[(padded,)](
+            a_q,
+            a_g,
+            a_scale,
+            as_g,
+            sorted_token_ids,
+            num_valid,
+            K,
+            cfg["BLOCK_K_GATHER"],
+            top_k,
+            num_warps=4,
+            num_stages=2,
+        )
+        group_gemm_i8_kernel[((padded // BM) * (N1 // bn1),)](
+            a_g,
+            w1,
+            w1_scale,
+            as_g,
+            gate_up,
+            expert_ids,
+            padded,
+            K,
+            N1,
+            BM,
+            bn1,
+            bk1,
+            use_tle,
+            expert_ratio,
+            swizzle,
+            num_warps=cfg["WARPS1"],
+            num_stages=cfg.get("STAGES1", 4),
+        )
+
+    act_q = torch.empty((padded, intermediate_size), dtype=torch.int8, device=dev)
+    act_s = torch.empty((padded,), dtype=torch.float32, device=dev)
+    silu_mul_quant_i8_kernel[(padded,)](
+        gate_up, act_q, act_s, intermediate_size, num_warps=4, num_stages=2
+    )
+    group_gemm2_i8_kernel[((padded // BM) * (H // bn2),)](
+        act_q,
+        w2,
+        w2_scale,
+        act_s,
+        topk_weights,
+        sorted_token_ids,
+        out,
+        expert_ids,
+        padded,
+        num_valid,
+        intermediate_size,
+        H,
+        BM,
+        bn2,
+        bk2,
+        top_k,
+        use_tle,
+        expert_ratio,
+        swizzle,
+        num_warps=cfg["WARPS2"],
+        num_stages=cfg.get("STAGES2", 4),
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# INT8 activation quantization (inlined; previously int8_quant.py)
+
+
+_MAX_SINGLE_PASS_K = 8192
+
+
+@triton.jit
+def _round_int8_rne(x):
+    x = tl.where(x == x, x, 0.0)
+    x = tl.minimum(tl.maximum(x, -128.0), 127.0)
+    return tl.extra.cuda.libdevice.rint(x).to(tl.int8)
+
+
+@triton.jit
+def _row_scale(x, valid, storage_dtype: tl.constexpr):
+    amax = tl.max(tl.where(valid, tl.abs(x), 0.0), axis=0)
+    # tl.max ignores NaN; recover propagation explicitly (NaN row -> NaN scale).
+    nan_term = tl.sum(tl.where(valid & (x != x), x, 0.0), axis=0)
+    eps = tl.full((), 1e-10, tl.float32).to(storage_dtype).to(tl.float32)
+    amax = tl.maximum(amax, eps) + nan_term
+    return amax * tl.full((), 1.0 / 127.0, tl.float32)
+
+
+@triton.jit
+def _per_token_quant_i8_kernel(
+    input_ptr,
+    output_ptr,
+    scale_ptr,
+    K: tl.constexpr,
+    stride_im: tl.constexpr,
+    stride_ik: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_K).to(tl.int64)
+    valid = cols < K
+    x = tl.load(input_ptr + row * stride_im + cols * stride_ik, valid, other=0)
+    xf = x.to(tl.float32)
+    scale = _row_scale(xf, valid, input_ptr.dtype.element_ty)
+    q = _round_int8_rne(tl.div_rn(xf, scale))
+    tl.store(output_ptr + row * K + cols, q, valid)
+    tl.store(scale_ptr + row, scale)
+
+
+@triton.jit
+def _per_token_quant_i8_wide_kernel(
+    input_ptr, output_ptr, scale_ptr, K, stride_im, stride_ik, BLOCK_K: tl.constexpr
+):
+    row = tl.program_id(0).to(tl.int64)
+    base = input_ptr + row * stride_im
+    storage_dtype: tl.constexpr = input_ptr.dtype.element_ty
+
+    amax = tl.zeros((), tl.float32)
+    nan_term = tl.zeros((), tl.float32)
+    for start in tl.range(0, K, BLOCK_K):
+        cols = start + tl.arange(0, BLOCK_K).to(tl.int64)
+        valid = cols < K
+        x = tl.load(base + cols * stride_ik, valid, other=0).to(tl.float32)
+        amax = tl.maximum(amax, tl.max(tl.where(valid, tl.abs(x), 0.0), axis=0))
+        nan_term += tl.sum(tl.where(valid & (x != x), x, 0.0), axis=0)
+
+    eps = tl.full((), 1e-10, tl.float32).to(storage_dtype).to(tl.float32)
+    amax = tl.maximum(amax, eps) + nan_term
+    scale = amax * tl.full((), 1.0 / 127.0, tl.float32)
+    tl.store(scale_ptr + row, scale)
+
+    for start in tl.range(0, K, BLOCK_K):
+        cols = start + tl.arange(0, BLOCK_K).to(tl.int64)
+        valid = cols < K
+        x = tl.load(base + cols * stride_ik, valid, other=0).to(tl.float32)
+        tl.store(
+            output_ptr + row * K + cols, _round_int8_rne(tl.div_rn(x, scale)), valid
+        )
+
+
+@triton.jit
+def _per_tensor_quant_i8_kernel(
+    input_ptr, output_ptr, scale_ptr, numel, BLOCK: tl.constexpr
+):
+    scale = tl.load(scale_ptr).to(tl.float32)
+    for off in range(0, numel, BLOCK):
+        offs = off + tl.arange(0, BLOCK)
+        mask = offs < numel
+        x = tl.load(input_ptr + offs, mask, other=0).to(tl.float32)
+        tl.store(output_ptr + offs, _round_int8_rne(tl.div_rn(x, scale)), mask)
+
+
+@triton.jit
+def _blockwise_quant_i8_kernel(
+    input_ptr, output_ptr, scale_ptr, K: tl.constexpr, BK: tl.constexpr
+):
+    pid = tl.program_id(0).to(tl.int64)
+    ngroups = K // BK
+    row = pid // ngroups
+    blk = pid % ngroups
+    cols = blk * BK + tl.arange(0, BK).to(tl.int64)
+    x = tl.load(input_ptr + row * K + cols).to(tl.float32)
+    amax = tl.maximum(tl.max(tl.abs(x), axis=0), 1e-10)
+    scale = amax * tl.full((), 1.0 / 127.0, tl.float32)
+    tl.store(output_ptr + row * K + cols, _round_int8_rne(tl.div_rn(x, scale)))
+    tl.store(scale_ptr + pid, scale)
+
+
+def int8_quantize_per_token(A: torch.Tensor):
+    """Dynamic per-token INT8 quantization; returns (int8 values, [M, 1] scale)."""
+    assert A.ndim == 2, "per-token INT8 quant expects a 2D input"
+    assert A.dtype in (
+        torch.float32,
+        torch.bfloat16,
+        torch.float16,
+    ), "unsupported dtype"
+    M, K = A.shape
+    assert K > 0, "per-token INT8 quant needs a non-empty row"
+    A_q = torch.empty((M, K), device=A.device, dtype=torch.int8)
+    scale = torch.empty((M, 1), device=A.device, dtype=torch.float32)
+    if M:
+        if K <= _MAX_SINGLE_PASS_K:
+            _per_token_quant_i8_kernel[(M,)](
+                A,
+                A_q,
+                scale,
+                K,
+                A.stride(0),
+                A.stride(1),
+                BLOCK_K=triton.next_power_of_2(K),
+                num_warps=4,
+            )
+        else:
+            _per_token_quant_i8_wide_kernel[(M,)](
+                A,
+                A_q,
+                scale,
+                K,
+                A.stride(0),
+                A.stride(1),
+                BLOCK_K=_MAX_SINGLE_PASS_K,
+                num_warps=8,
+            )
+    return A_q, scale
+
+
+def int8_quantize_per_tensor(A: torch.Tensor, A_scale: torch.Tensor):
+    """Static per-tensor INT8 quantization (scale supplied by the caller)."""
+    A_q = torch.empty(A.shape, device=A.device, dtype=torch.int8)
+    s = A_scale if A_scale.numel() == 1 else A_scale.reshape(1)
+    if A.numel():
+        _per_tensor_quant_i8_kernel[(1,)](
+            A.reshape(-1),
+            A_q.reshape(-1),
+            s,
+            A.numel(),
+            BLOCK=1024,
+            num_warps=4,
+        )
+    return A_q, A_scale
+
+
+def int8_quantize_blockwise(A: torch.Tensor, block_k: int):
+    """Block-wise INT8 quantization; scale shape follows the input rank."""
+    assert A.size(-1) % block_k == 0, "last dim must be divisible by block_k"
+    orig_shape = A.shape
+    A_flat = A.reshape(-1, A.size(-1))
+    M, K = A_flat.shape
+    A_q = torch.empty(A_flat.shape, device=A.device, dtype=torch.int8)
+    scale = torch.empty((M * (K // block_k),), device=A.device, dtype=torch.float32)
+    _blockwise_quant_i8_kernel[(M * (K // block_k),)](
+        A_flat, A_q, scale, K, block_k, num_warps=4
+    )
+    return A_q.reshape(orig_shape), scale.reshape(M, K // block_k)

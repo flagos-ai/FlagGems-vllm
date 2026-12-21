@@ -24,6 +24,8 @@ import torch.nn.functional as F
 
 import flaggems_vllm
 from benchmark.base import Benchmark
+from benchmark.conftest import Config
+from benchmark.consts import lookup_base_record_ex
 
 try:
     chunk_kda = import_module(
@@ -36,6 +38,7 @@ except (ModuleNotFoundError, AttributeError):
 
 VENDOR = flaggems_vllm.vendor_name
 
+
 chunk_kda_vllm_fused_gate = None
 supports_lower_bound = False
 l2norm_fwd = None
@@ -45,6 +48,7 @@ _VLLM_KDA_MODULES = [
     "vllm.third_party.flash_linear_attention.ops.kda",  # 0.26+
     "vllm.model_executor.layers.fla.ops.kda",  # 0.25
 ]
+
 
 if VENDOR == "nvidia":
     for _module_name in _VLLM_KDA_MODULES:
@@ -87,11 +91,6 @@ elif VENDOR == "ascend":
         except ImportError:
             l2norm_fwd = None
 
-    # The AscendC KDA prefill kernel: this is the operator vllm-ascend itself
-    # calls (``vllm_ascend.ops.kda.run_chunk_kda`` -> ``fla_npu.ops.ascendc``),
-    # so it is the true native baseline. Importing it is not enough -- the
-    # aclnn entry behind it only exists on A5-class parts -- so availability is
-    # probed with one live 64-token call (see _fla_npu_kda_available).
     try:
         from fla_npu.ops.ascendc import chunk_kda_fwd as fla_npu_chunk_kda
     except ImportError as exc:
@@ -180,7 +179,7 @@ def _chunk_kda_ascendc_inference_op(*args, **kwargs):
     q, k, v, g, beta = args
     with torch.inference_mode():
         cu_seqlens = kwargs.get("cu_seqlens")
-        cu_seqlens_list = None if cu_seqlens is None else cu_seqlens.tolist()
+        cu_seqlens_list = [0, q.shape[1]] if cu_seqlens is None else cu_seqlens.tolist()
         chunk_indices = _canonical_chunk_indices(cu_seqlens_list, CHUNK_SIZE)
 
         q_n = l2norm_fwd(q.contiguous())
@@ -215,95 +214,31 @@ def _chunk_kda_ascendc_inference_op(*args, **kwargs):
         return result[0], result[1]
 
 
-def _chunk_kda_fla_npu_inference_op(*args, **kwargs):
-    """AscendC chunk_kda baseline (the operator vllm-ascend ships in production).
-
-    ``chunk_kda_fwd`` applies the bounded gate in-kernel from the raw gate plus
-    ``A_log``/``dt_bias``. Its in-kernel L2-norm/beta-sigmoid variant
-    (``aclnnChunkKdaFwdV2``) is not available here, so -- exactly like
-    vllm-ascend's own ``run_chunk_kda`` -- q/k normalisation and beta's sigmoid
-    are done at this layer and only the gate is fused. ``dt_bias`` must be
-    flattened to ``[H*K]`` fp32; a 2-D tensor is rejected with 161002.
-    """
-    q, k, v, g, beta = args
-    cu_seqlens = kwargs.get("cu_seqlens")
-    with torch.inference_mode():
-        out = fla_npu_chunk_kda(
-            torch.nn.functional.normalize(q.float(), p=2.0, dim=-1, eps=1e-6).to(
-                q.dtype
-            ),
-            torch.nn.functional.normalize(k.float(), p=2.0, dim=-1, eps=1e-6).to(
-                k.dtype
-            ),
-            v,
-            g,
-            beta.float().sigmoid(),
-            kwargs["scale"],
-            CHUNK_SIZE,
-            layout="BSND",
-            initial_state=kwargs["initial_state"],
-            output_final_state=kwargs.get("output_final_state", True),
-            cu_seqlens=None if cu_seqlens is None else cu_seqlens.tolist(),
-            disable_recompute=True,
-            return_intermediate_states=True,
-            state_v_first=True,
-            safe_gate=True,
-            lower_bound=kwargs.get("lower_bound", LOWER_BOUND),
-            use_gate_in_kernel=True,
-            A_log=kwargs["A_log"].reshape(-1).contiguous(),
-            # The aclnn entry requires the gate bias flattened to [H*K] fp32;
-            # a 2-D [H, K] tensor is rejected with 161002 (PARAM_INVALID).
-            dt_bias=kwargs["dt_bias"].reshape(-1).contiguous(),
-        )
+@torch.inference_mode()
+def _chunk_kda_fla_npu_fused(q, k, v, g, beta, **kwargs):
+    """flashserve 26.9.1 forward for the BF16, K=V=128 benchmark rows."""
+    out = fla_npu_chunk_kda(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        kwargs["scale"],
+        CHUNK_SIZE,
+        layout="BSND",
+        initial_state=kwargs["initial_state"],
+        output_final_state=kwargs["output_final_state"],
+        cu_seqlens=kwargs["cu_seqlens"],
+        state_v_first=kwargs["state_v_first"],
+        safe_gate=kwargs["safe_gate"],
+        lower_bound=kwargs["lower_bound"],
+        use_gate_in_kernel=True,
+        use_qk_l2norm_in_kernel=True,
+        use_beta_sigmoid_in_kernel=True,
+        A_log=kwargs["A_log"].view(-1),
+        dt_bias=kwargs["dt_bias"].view(-1),
+    )
     return out[0], out[1]
-
-
-_fla_npu_kda_probe = None
-
-
-def _fla_npu_kda_available():
-    """Whether the AscendC chunk_kda kernel actually executes on this device.
-
-    The import succeeds even where the aclnn kernel is absent, so the check is
-    one live call on a minimal K=V=128 shape; the aclnn entry rejects the launch
-    immediately with "GetWorkspaceSize failed: 161002" on parts without it.
-    """
-    global _fla_npu_kda_probe
-    if _fla_npu_kda_probe is None:
-        if fla_npu_chunk_kda is None:
-            _fla_npu_kda_probe = (False, fla_npu_chunk_kda_error or "not importable")
-        else:
-            try:
-                torch.manual_seed(0)
-                dev = flaggems_vllm.device
-                t, h, d = CHUNK_SIZE, 1, 128
-                q = torch.randn(1, t, h, d, device=dev, dtype=torch.bfloat16)
-                init = torch.zeros(1, h, d, d, device=dev, dtype=torch.float32)
-                fla_npu_chunk_kda(
-                    q,
-                    q.clone(),
-                    q.clone(),
-                    q.clone(),
-                    torch.sigmoid(torch.randn(1, t, h, device=dev)),
-                    1.0 / math.sqrt(d),
-                    CHUNK_SIZE,
-                    layout="BSND",
-                    initial_state=init,
-                    output_final_state=True,
-                    disable_recompute=True,
-                    return_intermediate_states=True,
-                    safe_gate=True,
-                    lower_bound=LOWER_BOUND,
-                    use_gate_in_kernel=True,
-                    A_log=torch.rand(h, device=dev, dtype=torch.float32),
-                    dt_bias=torch.randn(h * d, device=dev, dtype=torch.float32),
-                    state_v_first=True,
-                )
-                torch.npu.synchronize()
-                _fla_npu_kda_probe = (True, None)
-            except Exception as exc:
-                _fla_npu_kda_probe = (False, f"{type(exc).__name__}: {exc}")
-    return _fla_npu_kda_probe
 
 
 def _chunk_kda_vllm_ascend_inference_op(*args, **kwargs):
@@ -362,10 +297,10 @@ def _get_baseline_op():
         return _chunk_kda_vllm_inference_op
 
     if VENDOR == "ascend":
+        if fla_npu_chunk_kda is not None:
+            return _chunk_kda_fla_npu_fused
         if _ascendc_available():
             return _chunk_kda_ascendc_inference_op
-        if _fla_npu_kda_available()[0]:
-            return _chunk_kda_fla_npu_inference_op
         if chunk_kda_vllm_ascend is not None and _vllm_ascend_kda_opt_in():
             return _chunk_kda_vllm_ascend_inference_op
         return None
@@ -374,13 +309,17 @@ def _get_baseline_op():
 
 
 class ChunkKDABenchmark(Benchmark):
-    """Benchmark FlagGems-vllm chunk_kda against the vendor-native baseline.
+    r"""Benchmark FlagGems-vllm chunk_kda against the vendor-native baseline.
 
     NVIDIA:
         vLLM native chunk_kda_with_fused_gate
 
     Ascend:
-        vllm-ascend AscendC (kda_gate_cumsum + chunk_kda_fwd)
+        Prefer fused flashserve V2 from the ``ascend`` extra. If it cannot
+        be imported, use vllm-ascend AscendC when available.
+
+            python -m pytest -s benchmark/test_FLA/test_chunk_kda.py --level core \
+                --mode operator --warmup 300 --iter 1500
 
     Other vendors:
         no native baseline: only FlagGems latency is measured, and when
@@ -399,15 +338,73 @@ class ChunkKDABenchmark(Benchmark):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # Ascend keeps the upstream dtype matrix (bf16).  An older vLLM-Ascend
+        # build that has no bf16 cumulative-g baseline reports the FlagGems
+        # latency only -- handled by the ``torch_op is None`` branch below.
         if self.torch_op is None:
             self.metrics = [
                 metric for metric in self.metrics if metric not in self.BASELINE_METRICS
             ]
             self.to_bench_metrics = self.metrics
+            # base.py consults Config.base_data for the NV ruler whenever
+            # torch_op is None, and fails the case when a row has no matching
+            # record.  Keep the file when it covers our shapes so base.py
+            # reports the scaled 'vs Base' speedup; only drop it when no row
+            # matches at all so uncovered dev shapes still time latency-only.
+            if not self._has_nv_baseline():
+                Config.base_data = None
+
+    def _baseline_shape_detail(self, seq_lens, H, D):
+        """Tensor shapes of ``_build_inputs`` without allocating device tensors."""
+        t_total = sum(seq_lens)
+        n = len(seq_lens)
+        args = [torch.Size((1, t_total, H, D))] * 4 + [torch.Size((1, t_total, H))]
+        kwargs = {
+            "scale": 1.0 / math.sqrt(D),
+            "initial_state": torch.Size((n, H, D, D)),
+            "lower_bound": LOWER_BOUND,
+            "A_log": torch.Size((H,)),
+            "dt_bias": torch.Size((H, D)),
+            "cu_seqlens": None if n == 1 else torch.Size((n + 1,)),
+            "chunk_size": 32 if VENDOR == "mthreads" else 16,
+        }
+        return args, kwargs
+
+    def _has_nv_baseline(self):
+        if Config.base_data is None:
+            return False
+        for dtype in self.to_bench_dtypes:
+            for shape in self.shapes:
+                *seq_lens, h, d = shape
+                rec, _ = lookup_base_record_ex(
+                    Config.base_data,
+                    self.op_name,
+                    dtype,
+                    self._baseline_shape_detail(seq_lens, h, d),
+                    self.base_variant,
+                )
+                if rec is not None and rec.get("latency_ms") is not None:
+                    return True
+        return False
 
     def set_shapes(self, shape_file_path=None):
         _ = shape_file_path
         self.shapes = self.DEFAULT_SHAPES
+
+    def get_latency(self, op, *args, **kwargs):
+        if op is _chunk_kda_fla_npu_fused:
+            # Prepare host offsets and isolate the native state outside timing.
+            if kwargs["cu_seqlens"] is not None:
+                kwargs["cu_seqlens"] = kwargs["cu_seqlens"].tolist()
+            if kwargs["initial_state"] is not None:
+                kwargs["initial_state"] = kwargs["initial_state"].clone()
+            try:
+                return super().get_latency(op, *args, **kwargs)
+            except Exception as exc:
+                # Benchmark.run can drop an unavailable native reference.
+                # Keep flashserve failures visible for every benchmark row.
+                pytest.fail(f"flashserve chunk_kda_fwd failed: {exc!r}")
+        return super().get_latency(op, *args, **kwargs)
 
     def get_input_iter(self, cur_dtype):
         for shape in self.shapes:
@@ -488,8 +485,7 @@ def test_chunk_kda():
             # ChunkKDABenchmark drops the baseline metrics when torch_op is
             # None, so still measure the FlagGems latency and say why there is
             # no SpeedUp column.
-            _, fla_npu_reason = _fla_npu_kda_available()
-            print(f"[chunk_kda] AscendC chunk_kda_fwd unusable: {fla_npu_reason}")
+            print(f"[chunk_kda] flashserve unavailable: {fla_npu_chunk_kda_error}")
             if chunk_kda_vllm_ascend is not None:
                 print(
                     "[chunk_kda] vllm-ascend's Triton chunk_kda fallback is "
@@ -503,8 +499,8 @@ def test_chunk_kda():
                     "reporting FlagGems latency only."
                 )
         chosen = {
+            _chunk_kda_fla_npu_fused: "fla_npu.ops.ascendc.chunk_kda_fwd (fused)",
             _chunk_kda_ascendc_inference_op: "torch.ops._C_ascend KDA ops",
-            _chunk_kda_fla_npu_inference_op: "fla_npu AscendC chunk_kda_fwd",
             _chunk_kda_vllm_ascend_inference_op: "vllm-ascend Triton chunk_kda",
         }.get(baseline_op, "unknown")
         print(f"[chunk_kda] baseline: {chosen}")
@@ -513,5 +509,8 @@ def test_chunk_kda():
         op_name="chunk_kda",
         torch_op=baseline_op,
     )
-    bench.set_gems(_chunk_kda_inference_op)
+    if baseline_op is _chunk_kda_fla_npu_fused:
+        bench.set_gems(torch.inference_mode()(flaggems_vllm.chunk_kda))
+    else:
+        bench.set_gems(_chunk_kda_inference_op)
     bench.run()

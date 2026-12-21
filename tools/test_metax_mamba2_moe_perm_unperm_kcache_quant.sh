@@ -142,7 +142,7 @@ for op in sys.argv[2:]:
 PYBASE
     then
         for op in "${ops[@]}"; do
-            if ! run_step "performance_$op" env FLAGGEMS_REPORT_ONLY_SPEEDUP=1 "$python_bin" -m pytest \
+            if ! run_step "performance_$op" "$python_bin" -m pytest \
                 -o addopts= -o "cache_dir=$run_dir/.pytest_cache" \
                 -v -s -ra --tb=long --maxfail=0 "benchmark/test_$op.py" \
                 --mode kernel --level "$level" --warmup 10 --iter 50 --parallel 0 \
