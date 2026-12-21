@@ -182,6 +182,9 @@ def workload_native():
 @pytest.fixture(scope="module")
 def native(workload_native):
     # vLLM-Ascend differs from the NVIDIA contract for casts and reduction order.
+    if gems.vendor_name == "enflame":
+        # The installed NVIDIA vLLM native kernel cannot compile or launch on GCU.
+        return None
     return None if gems.vendor_name == "ascend" else workload_native
 
 
@@ -199,6 +202,11 @@ def implementation(request):
             pytest.skip("Hopper entry requires NVIDIA SM90")
         module = "flaggems_vllm.runtime.backend._nvidia.hopper.ops.hc_combine_norm"
     else:
+        if gems.vendor_name == "enflame":
+            pytest.skip(
+                "enflame GCU: common hc_combine_norm kernel uses scalar tl.fma "
+                "that fails to link; backend override is tested via public"
+            )
         module = "flaggems_vllm.ops.hc_combine_norm"
     return importlib.import_module(module).hc_combine_norm
 
@@ -255,6 +263,8 @@ def _check(args, implementation, reference):
 )
 @pytest.mark.hc_combine_norm
 def test_all_native_dtypes(has_logits, dtype, implementation, reference):
+    if gems.vendor_name == "enflame" and dtype == "float64":
+        pytest.skip("enflame GCU has no native FP64 arithmetic")
     case = baseline.binding(
         3, 17, dtype, hc=3, layout="packed", shared=True, has_logits=has_logits
     )
@@ -298,6 +308,8 @@ def test_all_native_dtypes(has_logits, dtype, implementation, reference):
     indirect=["implementation"],
 )
 def test_mixed_dtypes(has_logits, dtypes, shared, implementation, reference):
+    if gems.vendor_name == "enflame" and "float64" in dtypes:
+        pytest.skip("enflame GCU has no native FP64 arithmetic")
     case = baseline.binding(
         3, 127, dtypes[0], hc=3, shared=shared, layout="packed", has_logits=has_logits
     )
@@ -332,13 +344,23 @@ def test_mixed_unsigned_representable(has_logits, shared, implementation, refere
 def test_workload_matrix(case, dtype, implementation, workload_native):
     # Main workload matrix; the remaining tests cover interface edge cases.
     args, _ = baseline.build_inputs(case, dtype, device=gems.device)
-    _check(args, implementation, workload_native or _reference)
+    _check(
+        args,
+        implementation,
+        (
+            _reference
+            if gems.vendor_name == "enflame"
+            else workload_native or _reference
+        ),
+    )
 
 
 @pytest.mark.parametrize("shape", [(0, 4, 17), (1, 1, 1), (2, 3, 1), (7, 3, 513)])
 @pytest.mark.parametrize("dtype", _FLOAT_DTYPES)
 @pytest.mark.parametrize("has_logits", [True, False])
 def test_boundary_shapes(has_logits, shape, dtype, implementation, reference):
+    if gems.vendor_name == "enflame" and dtype == "float64":
+        pytest.skip("enflame GCU has no native FP64 arithmetic")
     n, hc, h = shape
     args, _ = baseline.build_inputs(
         baseline.binding(n, h, dtype, hc=hc, shared=True, has_logits=has_logits),
@@ -455,6 +477,8 @@ def test_negative_epsilon_cancellation(eps, implementation, reference):
 def test_negative_epsilon_boundary_layout(
     hidden, dtype, layout, shared, has_logits, direction, implementation, reference
 ):
+    if gems.vendor_name == "enflame" and dtype == "float64":
+        pytest.skip("enflame GCU has no native FP64 arithmetic")
     case = baseline.binding(
         2,
         hidden,
@@ -651,6 +675,8 @@ def test_native_rejected_inputs(kind, implementation, native):
 )
 @pytest.mark.parametrize("has_logits", [True, False])
 def test_native_unsupported_dtypes(has_logits, dtype, implementation, native):
+    if gems.vendor_name == "enflame" and dtype == "float8_e8m0fnu":
+        pytest.skip("enflame GCU torch_gcu maps float8_e8m0fnu tensors to uint8")
     case = baseline.binding(2, 4, dtype, hc=3, shared=True, has_logits=has_logits)
     args, _ = baseline.build_inputs(case, device=gems.device)
     if native is not None:

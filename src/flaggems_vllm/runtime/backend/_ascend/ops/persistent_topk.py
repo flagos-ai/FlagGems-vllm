@@ -91,24 +91,33 @@ def _radix_hist_clear(ptr, N, BLOCK: tl.constexpr):
 
 @triton.jit
 def _radix_hist_trivial_all(
-    lengths_ptr, out_ptr, stride, next_n, TOPK: tl.constexpr, BLOCK: tl.constexpr
+    lengths_ptr,
+    out_ptr,
+    num_rows,
+    stride,
+    next_n,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
-    """Rows with effective length <= TOPK are written directly (grid=num_rows)."""
-    row = tl.program_id(0)
-    raw = tl.load(lengths_ptr + row)
-    if next_n > 1:
-        N = raw - next_n + (row % next_n) + 1
-    else:
-        N = raw
-    if N > TOPK:
-        return  # wide row: handled by the multi-block path
-    lane = tl.arange(0, BLOCK)
-    row_out = out_ptr + row * TOPK
-    n_chunks: tl.constexpr = (TOPK + BLOCK - 1) // BLOCK
-    for c in tl.static_range(0, n_chunks):
-        pos = c * BLOCK + lane
-        tl.store(row_out + pos, pos, mask=pos < N)
-        tl.store(row_out + pos, -1, mask=(pos >= N) & (pos < TOPK))
+    """Rows with effective length <= TOPK are written directly.
+
+    Grid-stride over rows: the launch grid is capped at 65535 while a chunk
+    can hold more rows.
+    """
+    for row in range(tl.program_id(0), num_rows, tl.num_programs(0)):
+        raw = tl.load(lengths_ptr + row)
+        if next_n > 1:
+            N = raw - next_n + (row % next_n) + 1
+        else:
+            N = raw
+        if N <= TOPK:
+            lane = tl.arange(0, BLOCK)
+            row_out = out_ptr + row * TOPK
+            n_chunks: tl.constexpr = (TOPK + BLOCK - 1) // BLOCK
+            for c in tl.static_range(0, n_chunks):
+                pos = c * BLOCK + lane
+                tl.store(row_out + pos, pos, mask=pos < N)
+                tl.store(row_out + pos, -1, mask=(pos >= N) & (pos < TOPK))
 
 
 @triton.jit
@@ -120,6 +129,7 @@ def _radix_hist_hist(
     p2_ptr,
     stride,
     next_n,
+    row_offset,
     TOPK,
     STEP: tl.constexpr,
     SHIFT: tl.constexpr,
@@ -144,7 +154,7 @@ def _radix_hist_hist(
     chunk = tl.program_id(1)
     raw = tl.load(lengths_ptr + pid)
     if next_n > 1:
-        N = raw - next_n + (pid % next_n) + 1
+        N = raw - next_n + ((row_offset + pid) % next_n) + 1
     else:
         N = raw
     if N <= TOPK:
@@ -227,6 +237,7 @@ def _radix_hist_count(
     t3_ptr,
     stride,
     next_n,
+    row_offset,
     TOPK,
     BLOCK: tl.constexpr,
     G: tl.constexpr,
@@ -236,7 +247,7 @@ def _radix_hist_count(
     chunk = tl.program_id(1)
     raw = tl.load(lengths_ptr + pid)
     if next_n > 1:
-        N = raw - next_n + (pid % next_n) + 1
+        N = raw - next_n + ((row_offset + pid) % next_n) + 1
     else:
         N = raw
     if N <= TOPK:
@@ -297,6 +308,7 @@ def _radix_hist_write_guar(
     t3_ptr,
     stride,
     next_n,
+    row_offset,
     TOPK,
     BLOCK: tl.constexpr,
     G: tl.constexpr,
@@ -306,7 +318,7 @@ def _radix_hist_write_guar(
     chunk = tl.program_id(1)
     raw = tl.load(lengths_ptr + pid)
     if next_n > 1:
-        N = raw - next_n + (pid % next_n) + 1
+        N = raw - next_n + ((row_offset + pid) % next_n) + 1
     else:
         N = raw
     if N <= TOPK:
@@ -354,6 +366,7 @@ def _radix_hist_write_final(
     t3_ptr,
     stride,
     next_n,
+    row_offset,
     TOPK,
     BLOCK: tl.constexpr,
     G: tl.constexpr,
@@ -363,7 +376,7 @@ def _radix_hist_write_final(
     chunk = tl.program_id(1)
     raw = tl.load(lengths_ptr + pid)
     if next_n > 1:
-        N = raw - next_n + (pid % next_n) + 1
+        N = raw - next_n + ((row_offset + pid) % next_n) + 1
     else:
         N = raw
     if N <= TOPK:
@@ -452,9 +465,7 @@ def _segmerge_probe() -> bool:
         usable = False
         if HAS_TLE_PTK:
             try:  # pragma: no cover - depends on the installed FlagTree build
-                from triton.experimental.tle.language.dsa.ascend.custom_ops import (  # noqa: F401
-                    SORT_IMPL_S4096_K129_512,
-                )
+                import triton.experimental.tle.language.dsa.ascend.custom_ops  # noqa: F401
 
                 usable = True
             except Exception:
@@ -968,8 +979,8 @@ def persistent_topk(
         return
 
     # trivial rows (effective length <= k): direct write, decided in-kernel
-    _radix_hist_trivial_all[(num_rows,)](
-        seq_lens, output, stride, next_n, TOPK=k, BLOCK=_BLOCK
+    _radix_hist_trivial_all[(min(num_rows, 65535),)](
+        seq_lens, output, num_rows, stride, next_n, TOPK=k, BLOCK=_BLOCK
     )
 
     # --- route `segmerge`: segment sort + k-way merge, short rows ---
@@ -1012,6 +1023,9 @@ def persistent_topk(
         route_mode != "radix"
         and k == _SEGMERGE_K
         and segs <= _SEGMERGE_MAX_SEGS
+        # Legacy segmerge launches (num_rows*segs,) and (num_rows,) blocks;
+        # rows beyond coreDim=65535 take the batched radix route instead.
+        and num_rows * segs <= 65535
         and _segmerge_probe()
     ):
         try:
@@ -1036,6 +1050,12 @@ def persistent_topk(
     ws = workspace.view(torch.int32)
     per_row_slots = _HIST_SLOTS + 6 + 4 * G + 2
     Bmax = max(1, ws.numel() // per_row_slots)
+    # ``_radix_hist_hist`` launches ``(Bmax, G)`` blocks and the NPU caps
+    # ``coreDim`` at 65535; a workspace sized for a wide prefill chunk would
+    # otherwise request ~1.8e5 blocks.  Batching the rows more finely keeps the
+    # grid legal and leaves the result unchanged (the loop below already walks
+    # the rows Bmax at a time).
+    Bmax = min(Bmax, max(1, 65535 // G))
     hist_r = ws.narrow(0, 0, Bmax * _HIST_SLOTS)
     t1_r = ws.narrow(0, Bmax * _HIST_SLOTS, Bmax)
     f1_r = ws.narrow(0, Bmax * _HIST_SLOTS + Bmax, Bmax)
@@ -1063,19 +1083,25 @@ def persistent_topk(
         base_b = base_r[:b]
         found_b = found_r[:b]
         hist_slots = b * _HIST_SLOTS
+        # The workspace batches the rows; every kernel below must see its
+        # own slice (this route used to assume a single batch).
+        logits_b = logits[b_start : b_start + b]
+        seq_b = seq_lens[b_start : b_start + b]
+        out_b = output[b_start : b_start + b]
 
         # step 1: hist (top-11 bits) -> threshold t1 / cumulative f1
         _radix_hist_clear[((hist_slots + _BLOCK - 1) // _BLOCK,)](
             hist_b, hist_slots, BLOCK=_BLOCK
         )
         _radix_hist_hist[(b, G)](
-            logits,
-            seq_lens,
+            logits_b,
+            seq_b,
             hist_b,
             t1b,
             t2b,
             stride,
             next_n,
+            b_start,
             k,
             STEP=1,
             SHIFT=21,
@@ -1095,13 +1121,14 @@ def persistent_topk(
             hist_b, hist_slots, BLOCK=_BLOCK
         )
         _radix_hist_hist[(b, G)](
-            logits,
-            seq_lens,
+            logits_b,
+            seq_b,
             hist_b,
             t1b,
             t2b,
             stride,
             next_n,
+            b_start,
             k,
             STEP=2,
             SHIFT=10,
@@ -1121,13 +1148,14 @@ def persistent_topk(
             hist_b, hist_slots, BLOCK=_BLOCK
         )
         _radix_hist_hist[(b, G)](
-            logits,
-            seq_lens,
+            logits_b,
+            seq_b,
             hist_b,
             t1b,
             t2b,
             stride,
             next_n,
+            b_start,
             k,
             STEP=3,
             SHIFT=0,
@@ -1144,27 +1172,39 @@ def persistent_topk(
 
         # output: count (guaranteed/final) -> prefix -> two light writes
         _radix_hist_count[(b, G)](
-            logits, seq_lens, cnt_b, t1b, t2b, t3b, stride, next_n, k, BLOCK=_BLOCK, G=G
+            logits_b,
+            seq_b,
+            cnt_b,
+            t1b,
+            t2b,
+            t3b,
+            stride,
+            next_n,
+            b_start,
+            k,
+            BLOCK=_BLOCK,
+            G=G,
         )
         _radix_hist_prefix[(b,)](cnt_b, base_b, found_b, G=G, BLOCK=_BLOCK)
         _radix_hist_write_guar[(b, G)](
-            logits,
-            seq_lens,
-            output,
+            logits_b,
+            seq_b,
+            out_b,
             base_b,
             t1b,
             t2b,
             t3b,
             stride,
             next_n,
+            b_start,
             k,
             BLOCK=_BLOCK,
             G=G,
         )
         _radix_hist_write_final[(b, G)](
-            logits,
-            seq_lens,
-            output,
+            logits_b,
+            seq_b,
+            out_b,
             base_b,
             found_b,
             t1b,
@@ -1172,6 +1212,7 @@ def persistent_topk(
             t3b,
             stride,
             next_n,
+            b_start,
             k,
             BLOCK=_BLOCK,
             G=G,

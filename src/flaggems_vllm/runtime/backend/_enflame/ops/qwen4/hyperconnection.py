@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.ops.qwen4.hc_combine import _combine
+
 logger = logging.getLogger(__name__)
 
 HAS_TRITON = True
@@ -283,40 +285,7 @@ def qwen4_hc_inject_combine(
     residual: torch.Tensor,
     hc_count: int,
 ) -> torch.Tensor:
-    if injection_logits.shape != (*block_output.shape[:-1], hc_count):
-        raise ValueError("Qwen4 HC injection logits have an invalid shape")
-    if hc_count <= 0:
-        raise ValueError("Qwen4 HC injection requires a positive HC count")
-    if residual.shape != (
-        *block_output.shape[:-1],
-        hc_count * block_output.shape[-1],
-    ):
-        raise ValueError("Qwen4 HC residual and block output shapes are incompatible")
-    if not can_use_hc_inject_triton(injection_logits, block_output, residual):
-        raise RuntimeError(
-            "Qwen4 HC injection received an unsupported accelerator layout"
-        )
-    output = torch.empty_like(residual)
-    if not residual.numel():
-        return output
-    hidden_size = block_output.shape[-1]
-    rows = block_output.numel() // hidden_size
-    block_h = 256
-    _hc_inject_combine_kernel[(rows, hc_count, triton.cdiv(hidden_size, block_h))](
-        injection_logits,
-        block_output,
-        residual,
-        output,
-        injection_logits.stride(-2),
-        block_output.stride(-2),
-        residual.stride(-2),
-        output.stride(-2),
-        hidden_size=hidden_size,
-        hc_count=hc_count,
-        block_h=block_h,
-        num_warps=4,
-    )
-    return output
+    return _combine(residual, block_output, injection_logits, hc_count, legacy=True)
 
 
 def qwen4_hc_inject_combine_fake(
@@ -835,9 +804,10 @@ def _install() -> None:
 try:
     _install()
 except Exception:
-    # Under pytest assertion-rewrite, locating @triton.jit sources may fail
-    # (triggered by dynamically touching generic modules during collection); skipping wiring does not affect op routing
-    # (guaranteed by SpecOpRegistrar); direct-import wiring is covered by the runtime retry fallback.
+    # @triton.jit source lookup may fail in pytest assertion-rewrite mode
+    # (triggered by touching generic modules during collection); skipping the
+    # wiring does not affect op routing (SpecOpRegistrar), and direct-import
+    # wiring falls back to a runtime retry.
     pass
 __all__ = [
     "can_use_hc_triton",

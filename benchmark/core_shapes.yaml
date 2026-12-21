@@ -289,6 +289,32 @@ mega_gate:
     - ["kimi-k25", 14429, 7168, 384, 8, "sigmoid", 1, 1, 2.827]
     - ["kimi-k25", 16384, 7168, 384, 8, "sigmoid", 1, 1, 2.827]
 
+mega_mhc:
+  # Frequent V4 Flash trace buckets plus split-K, tile transitions, tails and long prefill.
+  shape_desc: "profile, tokens, hidden, shifted"
+  quick_tokens: [1, 16, 24, 128, 2048]
+  shapes:
+    - [v4-flash-normal, 1, 4096, false]
+    - [v4-flash-normal, 2, 4096, false]
+    - [v4-flash-normal, 4, 4096, false]
+    - [v4-flash-normal, 16, 4096, false]
+    - [v4-flash-normal, 24, 4096, false]
+    - [v4-flash-normal, 64, 4096, false]
+    - [v4-flash-normal, 88, 4096, false]
+    - [v4-flash-normal, 128, 4096, false]
+    - [v4-flash-normal, 160, 4096, false]
+    - [v4-flash-normal, 192, 4096, false]
+    - [v4-flash-normal, 240, 4096, false]
+    - [v4-flash-normal, 384, 4096, false]
+    - [v4-flash-normal, 496, 4096, false]
+    - [v4-flash-normal, 512, 4096, false]
+    - [v4-flash-normal, 2048, 4096, false]
+    - [v4-flash-normal, 3805, 4096, false]
+    - [v4-flash-normal, 16384, 4096, false]
+    - [v4-pro-normal, 1, 7168, false]
+    - [v41-flash-shifted, 1, 5120, true]
+    - [v41-flash-shifted, 16, 5120, true]
+
 megapreattention:
   shape_desc: "global tokens, TP, hidden, Q heads, KV heads, head_dim, rotary_dim"
   shapes:
@@ -1005,6 +1031,14 @@ ple_gate:
     - [8191, 4, 2560]
     - [8192, 4, 2560]
 
+_RecordedQSABenchmark:
+  shape_desc: query rows, physical KV pages, requests, recorded call count
+  shapes:
+    - [1, 512, 1, 96]
+    - [128, 512, 128, 96]
+    - [2369, 2712, 54, 48]
+    - [16384, 2712, 4, 96]
+
 qsa_sparse_paged_attention:
   shapes:
     # From Qwen3.8-Flash-Next-FP8 production captures.
@@ -1279,7 +1313,6 @@ mamba_mixer2:
     - [large_prefill_p512_bfloat16]
     - [large_prefill_n512_float32]
     - [large_prefill_c512_bfloat16]
-    - [large_prefill_c1024_bfloat16]
     - [large_prefill_n513_c512_float32]
   shape_desc: "native vLLM test binding or supplemental large-parameter sweep ID"
 

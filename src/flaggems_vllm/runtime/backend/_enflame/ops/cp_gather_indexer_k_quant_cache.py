@@ -56,6 +56,7 @@ def _cp_gather_indexer_quant_cache_kernel(
     cu_seqlen_ptr,
     num_tokens,
     cache_stride,
+    blk_stride,
     bt_stride,
     batch_size,
     BS: tl.constexpr,
@@ -120,7 +121,7 @@ def _cp_gather_indexer_quant_cache_kernel(
                         if (seg == BS) & VEXACT:
                             v = tl.load(
                                 cache_ptr
-                                + pb.to(tl.int64) * (BS * cache_stride)
+                                + pb.to(tl.int64) * blk_stride
                                 + inb * HD
                                 + voffs
                             )
@@ -135,7 +136,7 @@ def _cp_gather_indexer_quant_cache_kernel(
                             if SEXACT:
                                 s = tl.load(
                                     cache_ptr
-                                    + pb.to(tl.int64) * (BS * cache_stride)
+                                    + pb.to(tl.int64) * blk_stride
                                     + BS * HD
                                     + inb * SB
                                     + soffs2
@@ -149,7 +150,7 @@ def _cp_gather_indexer_quant_cache_kernel(
                                 sm = soffs2 < BS * SB
                                 s = tl.load(
                                     cache_ptr
-                                    + pb.to(tl.int64) * (BS * cache_stride)
+                                    + pb.to(tl.int64) * blk_stride
                                     + BS * HD
                                     + inb * SB
                                     + soffs2,
@@ -164,7 +165,7 @@ def _cp_gather_indexer_quant_cache_kernel(
                             vm = voffs < seg * HD
                             v = tl.load(
                                 cache_ptr
-                                + pb.to(tl.int64) * (BS * cache_stride)
+                                + pb.to(tl.int64) * blk_stride
                                 + inb * HD
                                 + voffs,
                                 mask=vm,
@@ -181,7 +182,7 @@ def _cp_gather_indexer_quant_cache_kernel(
                             sm = soffs2 < seg * SB
                             s = tl.load(
                                 cache_ptr
-                                + pb.to(tl.int64) * (BS * cache_stride)
+                                + pb.to(tl.int64) * blk_stride
                                 + BS * HD
                                 + inb * SB
                                 + soffs2,
@@ -223,11 +224,11 @@ def cp_gather_indexer_k_quant_cache(
     if (
         k_cache.stride(2) != 1
         or k_cache.stride(1) != k_cache.size(2)
-        or k_cache.stride(0) != block_size * k_cache.size(2)
+        or k_cache.stride(0) < block_size * k_cache.size(2)
         or k_cache.size(2) < head_dim + scale_bytes
     ):
         raise ValueError(
-            "k_cache must be contiguous with per-token row "
+            "k_cache must have contiguous per-block rows "
             "[head_dim value bytes][scale bytes]"
         )
     if k_fp8.stride(0) != head_dim or k_fp8.stride(1) != 1:
@@ -240,6 +241,7 @@ def cp_gather_indexer_k_quant_cache(
         block_table = block_table.to(torch.int32)
 
     cache_stride = k_cache.size(2)
+    blk_stride = k_cache.stride(0)
     bt_stride = block_table.stride(0)
     batch_size = block_table.shape[0]
 
@@ -272,6 +274,7 @@ def cp_gather_indexer_k_quant_cache(
         cu_seqlen,
         num_tokens,
         cache_stride,
+        blk_stride,
         bt_stride,
         batch_size,
         block_size,
@@ -315,7 +318,8 @@ def _install():
 try:
     _install()
 except Exception:
-    # Under pytest assertion-rewrite, locating @triton.jit sources may fail
-    # (triggered by dynamically touching generic modules during collection); skipping wiring does not affect op routing
-    # (guaranteed by SpecOpRegistrar); direct-import wiring is covered by the runtime retry fallback.
+    # @triton.jit source lookup may fail in pytest assertion-rewrite mode
+    # (triggered by touching generic modules during collection); skipping the
+    # wiring does not affect op routing (SpecOpRegistrar), and direct-import
+    # wiring falls back to a runtime retry.
     pass
