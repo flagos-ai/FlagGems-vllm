@@ -35,6 +35,8 @@ except ImportError:
 HAS_VLLM_BASELINE = SiluAndMulWithClamp is not None and hasattr(
     getattr(torch.ops, "_C", None), "silu_and_mul_with_clamp"
 )
+if flaggems_vllm.vendor_name == "enflame":
+    HAS_VLLM_BASELINE = SiluAndMulWithClamp is not None
 
 ASCEND_BASELINE = None
 if flaggems_vllm.vendor_name == "ascend":
@@ -78,6 +80,10 @@ def _vllm_custom_op_config():
 
 @pytest.fixture(scope="module")
 def vllm_silu_and_mul_with_clamp_cls():
+    if flaggems_vllm.vendor_name == "enflame":
+        if SiluAndMulWithClamp is None:
+            pytest.skip("vLLM SiluAndMulWithClamp baseline is unavailable")
+        return SiluAndMulWithClamp
     if ASCEND_BASELINE is not None and SiluAndMulWithClamp is not None:
         return SiluAndMulWithClamp
     if not HAS_VLLM_BASELINE:
@@ -105,6 +111,10 @@ def test_silu_and_mul_with_clamp(shape, dtype, limit, vllm_silu_and_mul_with_cla
         )
         if ASCEND_BASELINE is not None:
             vllm_out = utils.to_reference(ASCEND_BASELINE(packed.detach(), limit=limit))
+        elif flaggems_vllm.vendor_name == "enflame":
+            vllm_out = utils.to_reference(
+                vllm_op.forward_native(packed.detach().float())
+            )
         else:
             # OOT platforms may dispatch __call__ to forward_native. Explicitly
             # select the fused baseline, including platforms using PrivateUse1.
@@ -146,6 +156,8 @@ def test_silu_and_mul_with_clamp_out(
         )
         if ASCEND_BASELINE is not None:
             vllm_out = utils.to_reference(ASCEND_BASELINE(packed, limit=limit))
+        elif flaggems_vllm.vendor_name == "enflame":
+            vllm_out = utils.to_reference(vllm_op.forward_native(packed.float()))
         else:
             vllm_op.op = torch.ops._C.silu_and_mul_with_clamp
             vllm_out = utils.to_reference(vllm_op.forward_cuda(packed))

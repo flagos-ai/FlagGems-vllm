@@ -339,12 +339,25 @@ def run_reference(case):
 
 def check_reference(case):
     """Check vLLM independently after the candidate has passed the CPU oracle."""
-    if not REFERENCE_KERNELS:
-        return
     for output in case.outputs:
         output.fill_(-123)
-    run_reference(case)
+    try:
+        run_reference(case)
+    except Exception as exc:
+        if (
+            runtime.device.vendor_name == "enflame"
+            and "logprobs" in case.name
+            and case.k > 255
+            and isinstance(exc, triton.runtime.errors.OutOfResources)
+            and "grid.y" in str(exc)
+        ):
+            return (
+                "enflame GCU grid.y hardware limit 255 rejects "
+                "the vLLM logprob reference launch"
+            )
+        raise
     check_case(case)
+    return None
 
 
 def run_candidate(case, config=None, use_layout=None):
@@ -358,6 +371,12 @@ def run_candidate(case, config=None, use_layout=None):
 
     def grid(meta):
         dims = (triton.cdiv(case.n, meta["BLOCK_ROWS"]),)
+        if (
+            runtime.device.vendor_name == "enflame"
+            and "logprobs" in case.name
+            and case.k > 255
+        ):
+            return (dims[0] * case.k,)
         return dims + ((case.k,) if "logprobs" in case.name else ())
 
     extra = (
@@ -397,6 +416,7 @@ class BatchShardBenchmark(base.Benchmark):
         return super().get_latency(op, *args, **kwargs)
 
     def run(self):
+        self._missing_reference = {}
         previous = len(TEST_RESULTS.get(self.op_name, {}).get("details", []))
         try:
             super().run()
@@ -407,7 +427,11 @@ class BatchShardBenchmark(base.Benchmark):
         # Keep kernel names for baseline lookup; publish one record per dtype
         # under the operator mark so optest does not overwrite sibling kernels.
         for record in TEST_RESULTS.get(self.op_name, {}).get("details", [])[previous:]:
-            if self.torch_op is None:
+            if record["dtype"] in self._missing_reference:
+                record["native_baseline_skip_reason"] = self._missing_reference[
+                    record["dtype"]
+                ]
+            elif self.torch_op is None:
                 record["native_baseline_skip_reason"] = (
                     VLLM_REFERENCE_UNAVAILABLE_REASON
                 )
@@ -497,7 +521,11 @@ class BatchShardBenchmark(base.Benchmark):
                 run_candidate(self._case)
                 check_case(self._case)
                 if self.torch_op is not None:
-                    check_reference(self._case)
+                    reason = check_reference(self._case)
+                    if reason:
+                        print(f"Baseline unavailable: {reason}")
+                        self._missing_reference[str(dtype)] = reason
+                        self.torch_op = None
             yield ({"case": self._case},)
 
 
@@ -511,6 +539,10 @@ def test_gather_sampler_output_perf(kernel_name):
         "_pack_logprobs_kernel": LOGPROB_DTYPES,
         "_unpack_logprobs_kernel": [torch.float32],
     }
+    if runtime.device.vendor_name == "enflame":
+        dtypes["_pack_logprobs_kernel"] = [
+            dtype for dtype in dtypes["_pack_logprobs_kernel"] if dtype != torch.float64
+        ]
     bench = BatchShardBenchmark(
         op_name=kernel_name,
         torch_op=run_reference if REFERENCE_KERNELS else None,

@@ -164,10 +164,11 @@ jobs:
           echo "PR_ID=${PR_ID}" >> "${GITHUB_OUTPUT}"
           echo "PR_ID: ${PR_ID:-n/a}"
 
-      # The path labels are applied by triage.yaml (pull_request_target) in
-      # parallel with this run, so the labels in the event payload can be stale.
-      # Wait for the triage run on this commit, then read the labels from the API.
-      # If the wait fails, the run continues with whatever labels are present.
+      # The path labels are applied by triage-collect.yaml -> triage.yaml
+      # (workflow_run) in parallel with this run, so the labels in the event
+      # payload can be stale. Wait for the triage run on this commit, then read
+      # the labels from the API. If the wait fails, the run continues with
+      # whatever labels are present.
       - id: wait-for-triage
         name: wait for triage
         if: github.event_name == 'pull_request'
