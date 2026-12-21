@@ -539,6 +539,14 @@ def flash_attn_varlen_thead(*args, **kwargs):
     )
 
 
+@lru_cache(maxsize=1)
+def _hygon_native_flash_attn():
+    from flash_attn.flash_attn_interface import hg_flash_attn_varlen_func
+
+    parameters = inspect.signature(hg_flash_attn_varlen_func).parameters
+    return hg_flash_attn_varlen_func, "is_bf16_output" in parameters
+
+
 def flash_attn_varlen_hygon(*args, **kwargs):
     (
         query,
@@ -564,11 +572,13 @@ def flash_attn_varlen_hygon(*args, **kwargs):
         *_,
     ) = args
 
-    from flash_attn.flash_attn_interface import hg_flash_attn_varlen_func
-
+    native_op, accepts_output_flag = _hygon_native_flash_attn()
+    output_kwargs = (
+        {"is_bf16_output": query.dtype == torch.bfloat16} if accepts_output_flag else {}
+    )
     if return_softmax_lse and max_query_len > 16:
         max_query_len = query.shape[0]
-    return hg_flash_attn_varlen_func(
+    return native_op(
         q=query,
         k=key_cache,
         v=value_cache,
@@ -591,7 +601,7 @@ def flash_attn_varlen_hygon(*args, **kwargs):
         return_softmax_lse=return_softmax_lse,
         num_splits=1,
         fa_version=2,
-        is_bf16_output=query.dtype == torch.bfloat16,
+        **output_kwargs,
     )
 
 

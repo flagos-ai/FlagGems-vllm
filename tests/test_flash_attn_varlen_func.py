@@ -522,6 +522,54 @@ def test_flash_attn_varlen_func_swap_qg(
 
 
 @pytest.mark.flash_attn_varlen_func
+@pytest.mark.skipif(vendor_name != "ascend", reason="Ascend paged attention")
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("softcap", [0.0, 1.5])
+@torch.inference_mode()
+def test_ascend_paged_alibi_softcap(causal, softcap):
+    # Different slopes per query head and per batch catch GQA indexing errors.
+    utils.init_seed(1234567890)
+    slopes = torch.tensor([[0.0, 0.1], [0.2, 0.3]], device=device)
+    q = torch.randn(6, 2, 256, dtype=torch.float16, device=device)
+    k = torch.randn(4, 16, 1, 256, dtype=q.dtype, device=device)
+    v = torch.randn_like(k)
+    pages = torch.tensor([[2, 0], [3, 1]], device=device, dtype=torch.int32)
+    out, lse = flaggems_vllm.flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        cu_seqlens_q=torch.tensor([0, 3, 6], device=device, dtype=torch.int32),
+        seqused_k=torch.tensor([19, 19], device=device, dtype=torch.int32),
+        max_seqlen_q=3,
+        max_seqlen_k=19,
+        block_table=pages,
+        softcap=softcap,
+        alibi_slopes=slopes,
+        causal=causal,
+        return_softmax_lse=True,
+    )
+    keys, values = [
+        t.cpu()[pages.cpu().long()].reshape(2, 32, 256)[:, :19].float() for t in (k, v)
+    ]
+    scores = torch.einsum("bqhd,bkd->bhqk", q.cpu().float().view(2, 3, 2, 256), keys)
+    scores *= q.shape[-1] ** -0.5
+    if softcap:
+        scores = softcap * torch.tanh(scores / softcap)
+    if causal:
+        # FA2 starts the causal bias at zero, which matters for the returned LSE.
+        scores += slopes.cpu()[:, :, None, None] * torch.arange(19)
+        scores.masked_fill_(torch.ones(3, 19, dtype=torch.bool).triu(17), -torch.inf)
+    else:
+        scores += attn_bias_from_alibi_slopes(slopes.cpu(), 3, 19, causal=False)
+    ref = torch.einsum("bhqk,bkd->bqhd", scores.softmax(-1), values)
+    ref_lse = scores.logsumexp(-1).transpose(0, 1).reshape(2, 6)
+    torch.testing.assert_close(
+        out.cpu().float(), ref.flatten(0, 1), atol=2e-2, rtol=1e-2
+    )
+    torch.testing.assert_close(lse.cpu(), ref_lse, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.flash_attn_varlen_func
 @pytest.mark.skipif(not IS_HOPPER, reason="FA3 requires Hopper")
 # GQA ratio 1 and 5 are not packed, 4 is packed into one head group.
 @pytest.mark.parametrize("num_heads", [(4, 4), (10, 2), (8, 2)])
