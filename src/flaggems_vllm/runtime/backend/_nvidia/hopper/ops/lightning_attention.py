@@ -48,6 +48,7 @@ from flaggems_vllm.ops.lightning_attention import (
     _prepare_prefix,
     _scan_chunks,
     _validate_decode,
+    _validate_prefix,
 )
 
 # Hopper Tensor Core instruction row granularity:
@@ -401,6 +402,7 @@ def _select_decode_plan(
 
 def lightning_attention(q, k, v, ed, block_size=256, kv_history=None):
     """Compute [B, H, T, E] Lightning Attention output and FP32 256-token states."""
+    _validate_prefix(q, k, v, ed, kv_history, "cuda")
     b, h, t, d = q.shape
     e = v.shape[-1]
     has_initial = kv_history is not None
@@ -504,6 +506,8 @@ def lightning_attention_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_S
     """Update active [slots, H, D, D] cache slots in-place and return [B, H * D]."""
     _validate_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_SIZE, "cuda")
     b, h, _, d = q.shape
+    if BLOCK_SIZE & (BLOCK_SIZE - 1):
+        raise ValueError("BLOCK_SIZE must be a power of two")
     if d not in (64, 128):
         raise NotImplementedError(
             f"Hopper Lightning Attention supports head dim 64 or 128, got {d}"

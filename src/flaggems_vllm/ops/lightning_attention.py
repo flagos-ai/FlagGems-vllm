@@ -321,11 +321,6 @@ def _prepare_prefix(q, k, v, ed, kv_history):
     """Allocate the output and history, completing empty and one-token prefixes."""
     b, h, t, d = q.shape
     e = v.shape[-1]
-    if d not in (64, 128):
-        raise NotImplementedError(
-            f"Lightning Attention supports head dim 64 or 128, got {d}"
-        )
-
     has_initial = kv_history is not None
     y, hist = _allocate_prefix(q, v)
     si = kv_history.stride() if has_initial else (0, 0, 0, 0)

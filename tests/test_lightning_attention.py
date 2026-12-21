@@ -590,6 +590,35 @@ def test_unsupported_head_dim_raises():
 
 
 @pytest.mark.lightning_attention
+def test_rejects_short_slope_and_history():
+    device = flaggems_vllm.device
+    q = torch.zeros(1, 2, 1, 128, device=device)
+    slope = torch.zeros(2, device=device)
+    history = torch.zeros(1, 1, 128, 128, device=device)
+    with pytest.raises(ValueError):
+        flaggems_vllm.lightning_attention(q, q, q, slope[:1])
+    with pytest.raises(ValueError):
+        flaggems_vllm.lightning_attention(q, q, q, slope, kv_history=history)
+
+
+@pytest.mark.lightning_attention_decode
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in {"nvidia", "metax", "thead"},
+    reason="only these backends derive the tile width from BLOCK_SIZE",
+)
+def test_rejects_non_power_of_two_decode_tile():
+    device = flaggems_vllm.device
+    q = torch.zeros(1, 1, 1, 128, device=device)
+    slope = torch.zeros(1, device=device)
+    cache = torch.zeros(1, 1, 128, 128, device=device)
+    slots = torch.zeros(1, device=device, dtype=torch.int32)
+    with pytest.raises(ValueError, match="power of two"):
+        flaggems_vllm.lightning_attention_decode(
+            q, q, q, cache, slope, slots, BLOCK_SIZE=3
+        )
+
+
+@pytest.mark.lightning_attention
 @pytest.mark.lightning_attention_decode
 def test_single_token_prefill_matches_decode():
     device = flaggems_vllm.device
