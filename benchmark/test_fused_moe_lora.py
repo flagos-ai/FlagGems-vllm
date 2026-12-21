@@ -136,7 +136,19 @@ class FusedMoELoRABenchmark(Benchmark):
             self.protocol += f"-max-across-{self.world}-ranks-per-sample"
 
     def set_shapes(self, shape_file_path):
-        if Path(shape_file_path).resolve() == Path(self.DEFAULT_SHAPE_FILES):
+        default_shapes = Path(shape_file_path).resolve() == Path(
+            self.DEFAULT_SHAPE_FILES
+        )
+        if gems.vendor_name == "enflame":
+            # Enflame redirects Config.shape_file to the vendor core_shapes.yaml.
+            enflame_shapes = (
+                Path(__file__).resolve().parents[1]
+                / "src/flaggems_vllm/runtime/backend/_enflame/core_shapes.yaml"
+            )
+            default_shapes = default_shapes or (
+                Path(shape_file_path).resolve() == enflame_shapes
+            )
+        if default_shapes:
             self.shapes = list(self.by_key)
             if self.world == 1 and (
                 report.Config.query or report.Config.bench_level == BenchLevel.CORE

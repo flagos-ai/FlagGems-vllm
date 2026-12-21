@@ -208,6 +208,9 @@ def _build_inputs(
 
 def _input_fn(shape, dtype, device):
     case = _CASES_BY_NAME[shape[0]]
+    # enflame GCU grid.y limit 255: vLLM native launches batch rows on grid.y.
+    if gems.vendor_name == "enflame" and case.name == "k3_tp8_mtp1_bs256":
+        return
     inputs = _build_inputs(
         case,
         dtype,

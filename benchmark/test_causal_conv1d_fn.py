@@ -25,16 +25,19 @@ import pytest
 
 torch = pytest.importorskip("torch")
 pytest.importorskip("triton")
-pytest.importorskip("torch_npu")
+import flaggems_vllm  # noqa: E402
+
+if flaggems_vllm.vendor_name != "enflame":
+    pytest.importorskip("torch_npu")
 import torch.nn.functional as F  # noqa: E402
 
-import flaggems_vllm  # noqa: E402
 from baseline import native_api  # noqa: E402
 
 from . import base  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend" or not torch.npu.is_available(),
+    (flaggems_vllm.vendor_name != "ascend" or not torch.npu.is_available())
+    and flaggems_vllm.vendor_name != "enflame",
     reason="causal_conv1d_fn requires an Ascend NPU",
 )
 
@@ -177,6 +180,8 @@ def _native_fn():
     AscendC kernel (``fla_npu``) or vllm-ascend's entry, every other backend
     resolves vLLM's own op. Only the AscendC kernel uses kernel layouts.
     """
+    if flaggems_vllm.vendor_name == "enflame":
+        return None, None
     return native_api.causal_conv1d_fn()
 
 

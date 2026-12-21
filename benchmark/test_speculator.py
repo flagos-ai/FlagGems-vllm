@@ -121,14 +121,25 @@ def make_case(
 def run_reference(case):
     slots, query, last, n = case.args
     if slots.shape[0] and n:
-        _pad_trailing_draft_slots_kernel[(slots.shape[0], n)](
-            slots,
-            slots.stride(0),
-            query,
-            last,
-            -1,
-            BLOCK_SIZE=256,
-        )
+        if runtime.device.vendor_name == "enflame" and n > 255:
+            for start in range(0, n, 255):
+                _pad_trailing_draft_slots_kernel[(slots.shape[0], min(255, n - start))](
+                    slots,
+                    slots.stride(0),
+                    query[start:],
+                    last[start:],
+                    -1,
+                    BLOCK_SIZE=256,
+                )
+        else:
+            _pad_trailing_draft_slots_kernel[(slots.shape[0], n)](
+                slots,
+                slots.stride(0),
+                query,
+                last,
+                -1,
+                BLOCK_SIZE=256,
+            )
 
 
 def run_candidate(case, config=None):

@@ -1313,7 +1313,6 @@ mamba_mixer2:
     - [large_prefill_p512_bfloat16]
     - [large_prefill_n512_float32]
     - [large_prefill_c512_bfloat16]
-    - [large_prefill_c1024_bfloat16]
     - [large_prefill_n513_c512_float32]
   shape_desc: "native vLLM test binding or supplemental large-parameter sweep ID"
 

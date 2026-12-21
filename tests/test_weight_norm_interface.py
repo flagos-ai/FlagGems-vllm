@@ -33,6 +33,11 @@ else:
 @pytest.mark.parametrize("dim", DIM_LIST)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_weight_norm_interface(shape, dtype, dim):
+    if flaggems_vllm.vendor_name == "enflame" and dtype != torch.float32:
+        pytest.skip(
+            "enflame: aten _weight_norm_interface returns float32 norm for "
+            "fp16/bf16 inputs while the test asserts norm dtype == input dtype"
+        )
     if flaggems_vllm.vendor_name == "cambricon":
         torch.manual_seed(42)
         torch.mlu.manual_seed_all(42)
@@ -45,17 +50,28 @@ def test_weight_norm_interface(shape, dtype, dim):
     ref_g = utils.to_reference(g, True)
 
     ref_w_out, ref_norm_out = torch._weight_norm_interface(ref_v, ref_g, dim)
-    res_w_out, res_norm_out = torch._weight_norm_interface(v, g, dim)
+    if flaggems_vllm.vendor_name == "enflame":
+        # torch aten dispatch registration was removed, so invoke the op symbol directly.
+        res_w_out, res_norm_out = flaggems_vllm.weight_norm_interface(v, g, dim)
+    else:
+        res_w_out, res_norm_out = torch._weight_norm_interface(v, g, dim)
     utils.gems_assert_close(res_w_out, ref_w_out, dtype, reduce_dim=reduce_size)
     utils.gems_assert_close(res_norm_out, ref_norm_out, dtype, reduce_dim=reduce_size)
 
 
 @pytest.mark.weight_norm_interface_backward
-@pytest.mark.skip(reason="Issue #3007: assertion fails")
 @pytest.mark.parametrize("shape", utils.REDUCTION_SHAPES)
 @pytest.mark.parametrize("dim", DIM_LIST)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_weight_norm_interface_backward(shape, dtype, dim):
+    if flaggems_vllm.vendor_name == "enflame":
+        if dtype != torch.float32:
+            pytest.skip(
+                "enflame: aten _weight_norm_interface_backward only supports "
+                "float32 and raises on fp16/bf16 inputs"
+            )
+    else:
+        pytest.skip("Issue #3007: assertion fails")
     dim = dim % len(shape)
     res_w_grad = torch.randn(shape, dtype=dtype, device=flaggems_vllm.device)
     res_v = torch.randn_like(res_w_grad)

@@ -26,6 +26,8 @@ DEVICE = flaggems_vllm.device
 SUPPORTED_VENDORS = frozenset(
     {"nvidia", "mthreads", "hygon", "metax", "thead", "ascend"}
 )
+if flaggems_vllm.vendor_name == "enflame":
+    SUPPORTED_VENDORS = SUPPORTED_VENDORS | frozenset({"enflame"})
 UINT8_CONTAINER_VENDORS = frozenset({"hygon", "metax", "thead", "ascend"})
 FP8_STORE_DTYPE = getattr(torch, "float8_e4m3fn", None)
 HEAD_DIM = 512
