@@ -203,7 +203,7 @@ def softmax_rescale(
     S,
     row_max,
     row_sum,
-    softmax_scale_log2e: tl.constexpr,
+    softmax_scale_log2e,
     is_border: tl.constexpr,
     # is_init: tl.constexpr
 ):
@@ -1385,30 +1385,52 @@ def load_from_kvcache(
     page_table_ptr,
     k_ptr_base,
     v_ptr_base,
-    block_size,
-    d: tl.constexpr,
+    block_size: tl.constexpr,
+    d,
     k_row_stride,
     BLOCK_K: tl.constexpr,
+    start_n,
+    BLOCK_N: tl.constexpr,
     k_page_stride=0,
     boundary_check: tl.constexpr = False,
 ):
-    cache_offset = virtual_to_cache_offset(
-        virtual_index,
-        max_virtual_index,
-        page_table_ptr,
-        block_size,
-        k_row_stride,
-        k_page_stride,
-        boundary_check,
-    )
-    k_offset = tl.arange(0, BLOCK_K)[:, None] + cache_offset[None, :]
-    v_offset = tl.arange(0, BLOCK_K)[None, :] + cache_offset[:, None]
-    if d == BLOCK_K:
-        bK_mask = virtual_index[None, :] < max_virtual_index[None, :]
-        bV_mask = virtual_index[:, None] < max_virtual_index[:, None]
-        bK = tl.load(k_ptr_base + k_offset, mask=bK_mask, other=0.0)
-        bV = tl.load(v_ptr_base + v_offset, mask=bV_mask, other=0.0)
+    if block_size % BLOCK_N == 0:
+        # BLOCK_N dividing block_size keeps the tile in one page so block_ptr avoids per-element gather.
+        page_block_index = tl.load(page_table_ptr + start_n // block_size).to(tl.int64)
+        row_base = page_block_index * k_page_stride.to(tl.int64) + (
+            start_n % block_size
+        ).to(tl.int64) * k_row_stride.to(tl.int64)
+        gK = tl.make_block_ptr(
+            base=k_ptr_base + row_base,
+            shape=(max_virtual_index - start_n, d),
+            strides=(k_row_stride, 1),
+            offsets=(0, 0),
+            block_shape=(BLOCK_N, BLOCK_K),
+            order=(0, 1),
+        )
+        gV = tl.make_block_ptr(
+            base=v_ptr_base + row_base,
+            shape=(max_virtual_index - start_n, d),
+            strides=(k_row_stride, 1),
+            offsets=(0, 0),
+            block_shape=(BLOCK_N, BLOCK_K),
+            order=(0, 1),
+        )
+        bK = tl.load(gK, boundary_check=(0, 1), padding_option="zero")
+        bK = tl.trans(bK)
+        bV = tl.load(gV, boundary_check=(0, 1), padding_option="zero")
     else:
+        cache_offset = virtual_to_cache_offset(
+            virtual_index,
+            max_virtual_index,
+            page_table_ptr,
+            block_size,
+            k_row_stride,
+            k_page_stride,
+            boundary_check,
+        )
+        k_offset = tl.arange(0, BLOCK_K)[:, None] + cache_offset[None, :]
+        v_offset = tl.arange(0, BLOCK_K)[None, :] + cache_offset[:, None]
         bK_mask = (tl.arange(0, BLOCK_K)[:, None] < d) & (
             virtual_index[None, :] < max_virtual_index[None, :]
         )
@@ -1423,17 +1445,33 @@ def load_from_kvcache(
 @libentry()
 @triton.jit(
     do_not_specialize=[
+        "q_row_stride",
+        "k_row_stride",
+        "v_row_stride",
+        "q_head_stride",
+        "k_head_stride",
+        "v_head_stride",
+        "o_row_stride",
+        "o_head_stride",
         "q_batch_stride",
         "k_batch_stride",
         "v_batch_stride",
         "o_batch_stride",
         "b",
         "bk",
+        "h",
+        "hk",
+        "h_hk_ratio",
         "seqlen_q",
         "seqlen_k",
         "seqlen_q_rounded",
         "seqlen_k_rounded",
+        "d",
+        "d_rounded",
+        "softcap",
         "total_q",
+        "page_table_batch_stride",
+        "k_page_stride",
     ]
 )
 def flash_varlen_fwd_kernel(
@@ -1464,20 +1502,20 @@ def flash_varlen_fwd_kernel(
     # sizes
     b,
     bk,
-    h: tl.constexpr,
-    hk: tl.constexpr,
-    h_hk_ratio: tl.constexpr,
+    h,
+    hk,
+    h_hk_ratio,
     seqlen_q,
     seqlen_k,
     seqlen_q_rounded,
     seqlen_k_rounded,
-    d: tl.constexpr,
-    d_rounded: tl.constexpr,
+    d,
+    d_rounded,
     # scaling factors
     is_softcap: tl.constexpr,
-    softcap: tl.constexpr,
-    scale_softmax: tl.constexpr,
-    scale_softmax_log2: tl.constexpr,
+    softcap,
+    scale_softmax,
+    scale_softmax_log2,
     qk_scale,  # only the varlen softcap path consumes this (Q pre-scale)
     # dropout
     is_dropout: tl.constexpr,
@@ -1500,7 +1538,7 @@ def flash_varlen_fwd_kernel(
     # block table
     total_q,
     page_table_ptr,
-    page_table_batch_stride: tl.constexpr,
+    page_table_batch_stride,
     block_size: tl.constexpr,
     k_page_stride,
     # kernel params
@@ -1641,6 +1679,8 @@ def flash_varlen_fwd_kernel(
                 d,
                 k_row_stride,
                 BLOCK_K=BLOCK_K,
+                start_n=n_block * BLOCK_N,
+                BLOCK_N=BLOCK_N,
                 k_page_stride=k_page_stride,
                 boundary_check=True,
             )
@@ -1731,6 +1771,8 @@ def flash_varlen_fwd_kernel(
                 BLOCK_N=BLOCK_N,
             )
 
+        # gcu.matmul can read a derived cast before it lands; fence it.
+        tl.debug_barrier()
         acc_ = tl.dot(P, bV, acc_)
         n_block -= 1
 
@@ -1749,6 +1791,8 @@ def flash_varlen_fwd_kernel(
                 d,
                 k_row_stride,
                 BLOCK_K=BLOCK_K,
+                start_n=n_block * BLOCK_N,
+                BLOCK_N=BLOCK_N,
                 k_page_stride=k_page_stride,
             )
         else:
@@ -1837,6 +1881,8 @@ def flash_varlen_fwd_kernel(
                 BLOCK_M=BLOCK_M,
                 BLOCK_N=BLOCK_N,
             )
+        # gcu.matmul can read a derived cast before it lands; fence it.
+        tl.debug_barrier()
         acc_ = tl.dot(P, bV, acc_)
 
     # LSE
