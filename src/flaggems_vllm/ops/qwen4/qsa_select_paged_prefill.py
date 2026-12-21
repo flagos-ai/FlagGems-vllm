@@ -35,7 +35,7 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
-from flaggems_vllm.ops.persistent_topk import persistent_topk
+from flaggems_vllm.ops.persistent_topk import launch_per_row_cta_topk, persistent_topk
 from flaggems_vllm.ops.top_k_per_row_decode import top_k_per_row_decode
 from flaggems_vllm.utils import libentry, libtuner
 
@@ -1115,6 +1115,19 @@ def _fp8_store_eligible(q, logits, logits_width):
 def _persistent_topk_call(
     logits, visible_blocks, block_indices, topk_workspace, k, max_seq_len
 ):
+    if logits.shape[0] > 32:
+        # Match the pre-#1828 persistent_topk choice for large batches: the
+        # generic op now routes num_rows > 32 to the histogram-4096 kernel,
+        # which is slower for QSA block scoring (measured on PPU/H800).
+        launch_per_row_cta_topk(
+            logits,
+            visible_blocks,
+            block_indices,
+            k,
+            BLOCK_SIZE=512,
+            NUM_WARPS=16,
+        )
+        return
     persistent_topk(
         logits,
         visible_blocks,
