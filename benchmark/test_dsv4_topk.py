@@ -22,6 +22,30 @@ class Dsv4TopKBenchmark(GenericBenchmark):
                 if metric not in ("latency_base", "speedup")
             ]
 
+    def get_input_iter(self, dtype):
+        for args in super().get_input_iter(dtype):
+            if gems.vendor_name == "nvidia" and self.torch_op is not None:
+                logits, bias, scale = args
+                # A clear cutoff makes exact expert-set comparison independent
+                # of implementation-specific rounding near the sixth score.
+                ordered = torch.linspace(
+                    -2, 2, logits.shape[1], dtype=dtype, device=logits.device
+                )
+                check_logits = ordered.expand_as(logits).contiguous()
+                check_bias = torch.zeros_like(bias)
+                native_w, native_ids = self.torch_op(check_logits, check_bias, scale)
+                gems_w, gems_ids = gems.dsv4_topk(check_logits, check_bias, scale)
+                native_ids, native_order = native_ids.sort(dim=-1)
+                gems_ids, gems_order = gems_ids.sort(dim=-1)
+                torch.testing.assert_close(gems_ids, native_ids)
+                torch.testing.assert_close(
+                    gems_w.gather(-1, gems_order),
+                    native_w.gather(-1, native_order),
+                    atol=2e-5,
+                    rtol=1e-4,
+                )
+            yield args
+
     def set_more_shapes(self):
         return []
 
@@ -40,6 +64,9 @@ def _inputs(shape, dtype, device):
 
 def _baseline():
     unavailable = (None, "latency only (native vLLM unavailable)")
+    if gems.vendor_name == "nvidia":
+        op = workload.native_nvidia()
+        return (op, "vllm-cuda-native") if op is not None else unavailable
     if gems.vendor_name == "ascend":
         try:
             from vllm_ascend.utils import enable_custom_op

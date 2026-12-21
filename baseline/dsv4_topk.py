@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Dynamic DeepSeek-V4 Top-6 benchmark contract."""
 
+from importlib import import_module
+
 import torch
 
 from baseline import topk_softplus_sqrt
@@ -56,5 +58,47 @@ def native():
         src = torch.empty_like(ids)
         op(w, ids, src, x, True, scale, bias, None, None)
         return w, ids
+
+    return run
+
+
+def native_nvidia():
+    """Load the CUDA operator used by vLLM's native softplus-sqrt router."""
+    try:
+        import_module("vllm._custom_ops")
+        op = torch.ops._moe_C.topk_softplus_sqrt.default
+    except (ImportError, OSError, AttributeError, RuntimeError):
+        return None
+
+    if not torch._C._dispatch_has_kernel_for_dispatch_key(
+        "_moe_C::topk_softplus_sqrt", "CUDA"
+    ):
+        return None
+
+    # Older vLLM builds predate the padding-mask argument.
+    optional = (
+        {"is_padding": None}
+        if any(arg.name == "is_padding" for arg in op._schema.arguments)
+        else {}
+    )
+
+    def run(logits, bias, scale):
+        weights = logits.new_empty((logits.shape[0], 6), dtype=torch.float32)
+        ids = torch.empty_like(weights, dtype=torch.int32)
+        token_expert_indices = torch.empty_like(ids)
+        # No input IDs or hash table selects the dynamic biased Top-K path.
+        op(
+            weights,
+            ids,
+            token_expert_indices,
+            logits,
+            True,
+            scale,
+            bias,
+            None,
+            None,
+            **optional,
+        )
+        return weights, ids
 
     return run
