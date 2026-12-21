@@ -72,6 +72,24 @@ def fused_save_compress_norm_use_group_state_heur(args):
     return _default_fused_save_compress_group(args)
 
 
+def _is_wide_paged_mha(args) -> bool:
+    if not isinstance(args, dict):
+        return False
+    if not args.get("is_paged", True):
+        return False
+    return (
+        int(args.get("BLOCK_K") or args.get("head_size") or args.get("d") or 0) >= 256
+    )
+
+
+def _hygon_mha_block_n(args) -> int:
+    return 32 if _is_wide_paged_mha(args) else 64
+
+
+def _hygon_mha_num_stages(args) -> int:
+    return 2 if _is_wide_paged_mha(args) else 3
+
+
 HEURISTICS_CONFIGS = {
     "bmm": {
         "DIVISIBLE_M": bmm_heur_divisible_m,
@@ -82,36 +100,34 @@ HEURISTICS_CONFIGS = {
         "LAUNCH_CONFIG": fused_save_compress_norm_launch_config_heur,
         "USE_GROUP_STATE": fused_save_compress_norm_use_group_state_heur,
     },
-    # Hygon BW1000 has 64 KB LDS/CU: capping paged_kv_num_stages at 3 avoids
-    # the 5-stage 67.6 KB LDS OOM on decode/chunked-prefill and the 0.77x
-    # prefill regression while keeping the 3-stage heuristic default.
+    # With 256-wide paged BF16 heads, a single 64-row K/V tile fills all 64 KiB.
     "mha_block_128": {
         "BLOCK_M": lambda args: 128,
         "BLOCK_N": lambda args: 32,
         "num_warps": lambda args: 4,
-        "num_stages": lambda args: 3,
-        "paged_kv_max_stages": lambda args: 3,
+        "num_stages": _hygon_mha_num_stages,
+        "paged_kv_max_stages": _hygon_mha_num_stages,
         "pipeline_merge_loads": lambda args: "off",
     },
     "mha_block_64": {
         "BLOCK_M": lambda args: 64,
-        "BLOCK_N": lambda args: 64,
+        "BLOCK_N": _hygon_mha_block_n,
         "num_warps": lambda args: 4,
-        "num_stages": lambda args: 3,
-        "paged_kv_max_stages": lambda args: 3,
+        "num_stages": _hygon_mha_num_stages,
+        "paged_kv_max_stages": _hygon_mha_num_stages,
     },
     "mha_block_32": {
         "BLOCK_M": lambda args: 32,
-        "BLOCK_N": lambda args: 64,
+        "BLOCK_N": _hygon_mha_block_n,
         "num_warps": lambda args: 4,
-        "num_stages": lambda args: 3,
-        "paged_kv_max_stages": lambda args: 3,
+        "num_stages": _hygon_mha_num_stages,
+        "paged_kv_max_stages": _hygon_mha_num_stages,
     },
     "mha_block_16": {
         "BLOCK_M": lambda args: 16,
-        "BLOCK_N": lambda args: 64,
+        "BLOCK_N": _hygon_mha_block_n,
         "num_warps": lambda args: 4,
-        "num_stages": lambda args: 3,
-        "paged_kv_max_stages": lambda args: 3,
+        "num_stages": _hygon_mha_num_stages,
+        "paged_kv_max_stages": _hygon_mha_num_stages,
     },
 }

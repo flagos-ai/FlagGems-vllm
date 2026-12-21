@@ -25,6 +25,7 @@ import inspect
 import inspect as _inspect
 import os
 import os as _os
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -889,10 +890,8 @@ def _cuda_available() -> bool:
     return torch.cuda.is_available() and flaggems_vllm.device == "cuda"
 
 
-pytestmark = [
-    pytest.mark.chunk_gla,
-    pytest.mark.skipif(not _cuda_available(), reason="CUDA required"),
-]
+pytestmark = pytest.mark.chunk_gla
+requires_cuda = pytest.mark.skipif(not _cuda_available(), reason="CUDA required")
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -931,6 +930,7 @@ def _assert_close(name, actual, expected, ratio, err_atol=1e-6):
     assert error_rate < ratio, f"{name}: diff: {abs_atol:.6f} ratio: {error_rate:.6f}"
 
 
+@requires_cuda
 @pytest.mark.parametrize(
     ("B", "T", "H", "D", "gate_logit_normalizer", "dtype"),
     [
@@ -997,6 +997,7 @@ def test_chunk(B, T, H, D, dtype, gate_logit_normalizer):
     _assert_close("dh0", ref_dh0, tri_dh0, 0.005)
 
 
+@requires_cuda
 @pytest.mark.parametrize(
     ("B", "T", "H", "D", "dtype"),
     [
@@ -1053,6 +1054,7 @@ def test_chunk_state_v_first(B, T, H, D, dtype):
     _assert_close("dh0", ref_dh0, tri_dh0.transpose(-1, -2), 0.005)
 
 
+@requires_cuda
 @pytest.mark.parametrize(
     ("H", "D", "cu_seqlens", "dtype"),
     [
@@ -1121,20 +1123,214 @@ def test_chunk_varlen(H, D, cu_seqlens, dtype):
 
 
 @pytest.mark.chunk_gla
-def test_chunk_fwd_h_configs_small_smem():
-    """Small-LDS GPUs (64 KB) expose 64x64 at num_stages=2 without 3-4 stage OOMs."""
+@pytest.mark.parametrize("limit", [49152, 65536])
+def test_chunk_fwd_h_configs_small_smem(limit):
     from flaggems_vllm.ops.FLA.chunk_h import _chunk_fwd_h_configs
 
-    small = _chunk_fwd_h_configs(False)
-    large = _chunk_fwd_h_configs(True)
-
+    small = _chunk_fwd_h_configs(limit)
+    assert len(small) == 51
+    assert {c.kwargs["BK"] for c in small} == {16, 32, 64}
+    assert {c.kwargs["BV"] for c in small} == {16, 32, 64}
     small_64 = [c for c in small if c.kwargs["BK"] == 64 and c.kwargs["BV"] == 64]
     assert sorted((c.num_warps, c.num_stages) for c in small_64) == [
         (2, 2),
         (4, 2),
         (8, 2),
     ]
-    assert all(c.num_stages == 2 for c in small_64)
 
-    large_64 = [c for c in large if c.kwargs["BK"] == 64 and c.kwargs["BV"] == 64]
-    assert len(large_64) == 12
+
+@pytest.mark.chunk_gla
+@pytest.mark.parametrize("limit", [None, 32768, 49151, 65537, 131072, 165999])
+def test_chunk_fwd_h_configs_conservative(limit):
+    from flaggems_vllm.ops.FLA.chunk_h import _chunk_fwd_h_configs
+
+    configs = _chunk_fwd_h_configs(limit)
+    assert len(configs) == 48
+    assert {c.kwargs["BK"] for c in configs} == {16, 32}
+    assert {c.kwargs["BV"] for c in configs} == {16, 32}
+
+
+@pytest.mark.chunk_gla
+@pytest.mark.parametrize("limit", [166000, 232448])
+def test_chunk_fwd_h_configs_large_smem(limit):
+    from flaggems_vllm.ops.FLA.chunk_h import _chunk_fwd_h_configs
+
+    configs = _chunk_fwd_h_configs(limit)
+    assert len(configs) == 48
+    assert {
+        (c.kwargs["BK"], c.kwargs["BV"], c.num_warps, c.num_stages) for c in configs
+    } == {
+        (bk, bv, warps, stages)
+        for bk in (32, 64)
+        for bv in (32, 64)
+        for warps in (1, 2, 4, 8)
+        for stages in (2, 3, 4)
+    }
+
+
+@pytest.mark.chunk_gla
+@pytest.mark.parametrize(
+    "driver_limit,props,expected",
+    [
+        (65536, {"shared_memory_per_multiprocessor": 232448}, 65536),
+        (
+            None,
+            {"shared_memory_per_multiprocessor": 166000, "max_shared_mem": 65536},
+            65536,
+        ),
+        (
+            None,
+            {
+                "shared_memory_per_multiprocessor": 232448,
+                "shared_memory_per_block_optin": 101376,
+            },
+            101376,
+        ),
+        (
+            None,
+            {
+                "shared_memory_per_multiprocessor": 166000,
+                "shared_memory_per_block": 49152,
+            },
+            49152,
+        ),
+        (None, {"shared_memory_per_multiprocessor": 166000}, 166000),
+        (None, {"max_shared_mem": "65536"}, 65536),
+        (None, {"max_shared_mem": True}, None),
+        (None, {"max_shared_mem": 0}, None),
+        (None, {}, None),
+    ],
+)
+def test_chunk_fwd_h_import_time_limit(monkeypatch, driver_limit, props, expected):
+    from flaggems_vllm.ops.FLA import chunk_h
+
+    monkeypatch.setattr(chunk_h, "device_max_shared_memory_bytes", lambda: driver_limit)
+    monkeypatch.setattr(
+        chunk_h,
+        "torch_device_fn",
+        SimpleNamespace(
+            current_device=lambda: 0,
+            get_device_properties=lambda idx: SimpleNamespace(**props),
+        ),
+    )
+    assert chunk_h._import_time_max_shared_memory_bytes() == expected
+
+
+@pytest.mark.chunk_gla
+@pytest.mark.parametrize(
+    "limit,bt,dtype,async_copy,keep_64",
+    [
+        (65536, 64, torch.bfloat16, False, True),
+        (65536, 128, torch.bfloat16, False, False),
+        (65536, 64, torch.float32, False, False),
+        (65536, 64, torch.bfloat16, True, False),
+        (None, 64, torch.bfloat16, False, False),
+        (32768, 64, torch.bfloat16, False, False),
+        (131072, 64, torch.bfloat16, False, False),
+        (232448, 128, torch.float32, True, True),
+    ],
+)
+def test_prune_chunk_fwd_h_configs(monkeypatch, limit, bt, dtype, async_copy, keep_64):
+    from flaggems_vllm.ops.FLA import chunk_h
+
+    monkeypatch.setattr(chunk_h, "device_max_shared_memory_bytes", lambda dev: limit)
+    monkeypatch.setattr(chunk_h, "hip_use_async_copy_enabled", lambda: async_copy)
+    configs = chunk_h._chunk_fwd_h_configs(65536)
+    args = {
+        "k": torch.empty((), dtype=dtype),
+        "v": torch.empty((), dtype=dtype),
+        "BT": bt,
+    }
+    expected = (
+        configs
+        if keep_64
+        else [c for c in configs if c.kwargs["BK"] != 64 and c.kwargs["BV"] != 64]
+    )
+    assert chunk_h._prune_chunk_fwd_h_configs(configs, args) == expected
+    assert chunk_h._prune_chunk_fwd_h_configs(configs, {}, **args) == expected
+
+
+@pytest.mark.chunk_gla
+def test_prune_chunk_fwd_h_configs_after_device_switch(monkeypatch):
+    from flaggems_vllm.ops.FLA import chunk_h
+
+    configs = chunk_h._chunk_fwd_h_configs(232448)
+    k = torch.empty((), dtype=torch.bfloat16)
+    args = {"k": k, "v": k, "BT": 64}
+    monkeypatch.setattr(chunk_h, "device_max_shared_memory_bytes", lambda dev: 232448)
+    assert chunk_h._prune_chunk_fwd_h_configs(configs, args) is configs
+
+    monkeypatch.setattr(chunk_h, "device_max_shared_memory_bytes", lambda dev: 65536)
+    monkeypatch.setattr(chunk_h, "hip_use_async_copy_enabled", lambda: False)
+    pruned = chunk_h._prune_chunk_fwd_h_configs(configs, args)
+    assert len(pruned) == 24
+    assert all(c.num_stages == 2 for c in pruned if 64 in c.kwargs.values())
+    mixed = dict(args, v=torch.empty((), dtype=torch.float32))
+    assert len(chunk_h._prune_chunk_fwd_h_configs(configs, mixed)) == 12
+    # When all configs are pruned, fail conservative to minimal footprint only.
+    only_wide = [c for c in configs if 64 in c.kwargs.values()]
+    monkeypatch.setattr(chunk_h, "hip_use_async_copy_enabled", lambda: True)
+    fallback = chunk_h._prune_chunk_fwd_h_configs(only_wide, args)
+    assert fallback
+    assert all(
+        c.kwargs["BK"] * c.kwargs["BV"] == 32 * 64 and c.num_stages == 2
+        for c in fallback
+    )
+
+
+@pytest.mark.chunk_gla
+def test_chunk_fwd_h_autotune_cache_partition_by_lds_tier(monkeypatch):
+    """Toggling async_copy or switching LDS tier misses autotune cache and re-prunes."""
+    from flaggems_vllm.ops.FLA import chunk_h
+
+    k = torch.empty((), dtype=torch.bfloat16)
+    base_args = {"k": k, "v": k, "BT": 64, "K": 128, "V": 128}
+    all_configs = chunk_h._chunk_fwd_h_configs(65536)
+    cache: dict[tuple[object, ...], object] = {}
+
+    def run_simulated_autotune():
+        tier = chunk_h._chunk_fwd_h_lds_tier(base_args)
+        launch_args = dict(base_args, LDS_TIER=tier)
+        key = (base_args["BT"], base_args["K"], base_args["V"], tier, str(k.dtype))
+        if key not in cache:
+            candidates = chunk_h._prune_chunk_fwd_h_configs(all_configs, launch_args)
+            # Prefer widest tile (64x64) if legal, simulating fastest winner.
+            cache[key] = max(
+                candidates,
+                key=lambda c: (c.kwargs["BK"] * c.kwargs["BV"], c.num_stages),
+            )
+        return key, cache[key]
+
+    monkeypatch.setattr(chunk_h, "device_max_shared_memory_bytes", lambda dev: 65536)
+    monkeypatch.setattr(chunk_h, "hip_use_async_copy_enabled", lambda: False)
+    key_sync, cfg_sync = run_simulated_autotune()
+    assert key_sync[3] == 1
+    assert cfg_sync.kwargs == {"BK": 64, "BV": 64}
+    assert cfg_sync.num_stages == 2
+
+    # Explicit LDS_TIER=0 from heuristics must override a live 65536 sync probe
+    # so a 64x64 config can never be cached under conservative tier 0.
+    tier0_candidates = chunk_h._prune_chunk_fwd_h_configs(
+        all_configs, dict(base_args, LDS_TIER=0)
+    )
+    assert all(c.kwargs["BK"] != 64 and c.kwargs["BV"] != 64 for c in tier0_candidates)
+    assert (
+        chunk_h._prune_chunk_fwd_h_configs(all_configs, dict(base_args, LDS_TIER=2))
+        is all_configs
+    )
+
+    # Enabling async copy must NOT reuse the cached 64x64 ns=2 winner.
+    monkeypatch.setattr(chunk_h, "hip_use_async_copy_enabled", lambda: True)
+    key_async, cfg_async = run_simulated_autotune()
+    assert key_async != key_sync
+    assert key_async[3] == 0
+    assert cfg_async.kwargs["BK"] <= 32 and cfg_async.kwargs["BV"] <= 32
+
+    # Unknown LDS also maps to conservative tier 0, never reusing tier 1 or 2.
+    monkeypatch.setattr(chunk_h, "device_max_shared_memory_bytes", lambda dev: None)
+    monkeypatch.setattr(chunk_h, "hip_use_async_copy_enabled", lambda: False)
+    assert chunk_h._chunk_fwd_h_lds_tier(base_args) == 0
+
+    # Large SMEM gets distinct tier 2.
+    monkeypatch.setattr(chunk_h, "device_max_shared_memory_bytes", lambda dev: 232448)
+    assert chunk_h._chunk_fwd_h_lds_tier(base_args) == 2

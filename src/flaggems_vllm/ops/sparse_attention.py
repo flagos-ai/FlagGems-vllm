@@ -17,7 +17,10 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.runtime import torch_device_fn
-from flaggems_vllm.utils.triton_version_utils import pipeline_options
+from flaggems_vllm.utils.triton_version_utils import (
+    pipeline_options,
+    pipeline_tuning_applies,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -137,6 +140,8 @@ def _pipeline_launch_options(h_padded, num_ctas, topk, device):
     (top-k <= 256) or 64+ heads per program prefer 2 stages. Thresholds
     measured on H20 (D=512, top-k 128-2048).
     """
+    if not pipeline_tuning_applies("pipeline_index_prefetch", device=device):
+        return {}
     sync_index = pipeline_options(pipeline_index_prefetch=False)
     if not sync_index:
         return {}
