@@ -117,6 +117,69 @@ def _aggregate(X, Pre, Out, H: tl.constexpr, B: tl.constexpr):
     tl.store(Out + t * H + h, v, h < H)
 
 
+@triton.jit
+def _mix_norm(
+    Partial,
+    Scale,
+    Bias,
+    Pre,
+    Post,
+    Comb,
+    X,
+    G,
+    Y,
+    K: tl.constexpr,
+    PARTS: tl.constexpr,
+    P: tl.constexpr,
+    RMS: tl.constexpr,
+    PRE_EPS: tl.constexpr,
+    EPS: tl.constexpr,
+    MULT: tl.constexpr,
+    REPEAT: tl.constexpr,
+    NORM: tl.constexpr,
+):
+    t = tl.program_id(0)
+    # The two programs for each token are independent. The second one
+    # recomputes the four gates to avoid waiting for the Sinkhorn iterations.
+    if tl.program_id(1) == 0:
+        _mix(
+            Partial,
+            Scale,
+            Bias,
+            Pre,
+            Post,
+            Comb,
+            K,
+            PARTS,
+            P,
+            RMS,
+            PRE_EPS,
+            EPS,
+            MULT,
+            REPEAT,
+        )
+    else:
+        p = tl.arange(0, P)
+        ptr = Partial + t * 25 * PARTS
+        norm = tl.rsqrt(
+            tl.sum(tl.load(ptr + 24 * PARTS + p, p < PARTS, 0), 0) / K + RMS
+        )
+        i = tl.arange(0, 4096)
+        v = tl.full((4096,), 0, tl.float32)
+        for j in tl.static_range(4):
+            a = tl.sum(tl.load(ptr + j * PARTS + p, p < PARTS, 0), 0) * norm
+            gate = tl.sigmoid(a * tl.load(Scale) + tl.load(Bias + j)) + PRE_EPS
+            v += gate * tl.load(X + (t * 4 + j) * 3584 + i, i < 3584, 0.0).to(
+                tl.float32
+            )
+        # Keep the BF16 boundary of the original weighted residual.
+        z = v.to(tl.bfloat16).to(tl.float32)
+        w = tl.load(G + i, i < 3584, 0.0).to(tl.float32)
+        tl.store(
+            Y + t * 3584 + i, z * tl.rsqrt(tl.sum(z * z, 0) / 3584 + NORM) * w, i < 3584
+        )
+
+
 def mhc_pre_split(
     residual,
     fn,
@@ -127,6 +190,8 @@ def mhc_pre_split(
     hc_sinkhorn_eps,
     hc_post_mult_value,
     sinkhorn_repeat,
+    norm_weight=None,
+    norm_eps=0.0,
 ):
     # A conventional GEMM has few output tiles at these batch sizes.
     # Reduce 512 columns per program in FP32, keeping the 24 projection
@@ -143,6 +208,29 @@ def mhc_pre_split(
     out = torch.empty((m, h), dtype=residual.dtype, device=residual.device)
     with torch_device_fn.device(residual.device):
         _project[(m, 25, parts)](residual, fn, partial, k, parts, block)
+        if norm_weight is not None:
+            _mix_norm[(m, 2)](
+                partial,
+                hc_scale,
+                hc_base,
+                pre,
+                post,
+                comb,
+                residual,
+                norm_weight,
+                out,
+                k,
+                parts,
+                triton.next_power_of_2(parts),
+                rms_eps,
+                hc_pre_eps,
+                hc_sinkhorn_eps,
+                hc_post_mult_value,
+                sinkhorn_repeat,
+                norm_eps,
+                num_warps=4,
+            )
+            return post, comb, out
         _mix[(m,)](
             partial,
             hc_scale,

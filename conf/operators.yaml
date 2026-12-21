@@ -2538,6 +2538,17 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: mhc_pre_with_norm
+  description: mHC preprocessing with optional RMSNorm of the BF16 weighted residual.
+  for:
+  - mhc_pre_with_norm
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: mhc_shifted_post_pre
   description: 'DSV4.1 shifted mHC boundary: applies the previous sublayer''s post/comb
 
