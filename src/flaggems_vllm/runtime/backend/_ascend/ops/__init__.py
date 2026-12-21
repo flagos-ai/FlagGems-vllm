@@ -169,7 +169,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._ascend.ops.matmul_persistent import (
     matmul_persistent,
 )
-from flaggems_vllm.runtime.backend._ascend.ops.mega_gate import mega_gate
+from flaggems_vllm.runtime.backend._ascend.ops.megagate import megagate
 from flaggems_vllm.runtime.backend._ascend.ops.megamhc import (
     create_mega_mhc_context,
     mega_mhc,
@@ -375,8 +375,8 @@ __all__ = [
     "mamba_mixer",
     "marlin_gemm",
     "matmul_persistent",
-    "mega_gate",
     "mega_mhc",
+    "megagate",
     "mhc_post",
     "mhc_pre_broadcast",
     "minimax_qknorm_rope_cache",
