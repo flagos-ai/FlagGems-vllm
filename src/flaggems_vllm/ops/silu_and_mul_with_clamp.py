@@ -33,12 +33,6 @@ from flaggems_vllm.utils.type_utils import (
 logger = logging.getLogger(__name__)
 
 
-# PyTorch 2.14 changed the input gradient at scalar clamp bounds from 1 to 0
-# (pytorch/pytorch#191142). Compare major/minor to include nightly builds.
-_CLAMP_GRAD_INCLUDES_BOUNDS = tuple(map(int, torch.__version__.split(".")[:2])) < (
-    2,
-    14,
-)
 _FULL_LINEAR_MIN_ELEMENTS = 1 << 20
 _LINEAR_BLOCK_SIZES = (128, 256, 512, 1024, 2048, 4096)
 
@@ -127,13 +121,7 @@ def _silu_clamp_value(x, y, limit):
 
 @triton.jit
 def _silu_clamp_grad_values(
-    x,
-    y,
-    grad,
-    limit,
-    NEED_DX: tl.constexpr,
-    NEED_DY: tl.constexpr,
-    INCLUDE_BOUNDS: tl.constexpr,
+    x, y, grad, limit, NEED_DX: tl.constexpr, NEED_DY: tl.constexpr
 ):
     gate = _fmin_nan_propagating(x, limit)
     sig = 1 / (1 + tl.exp(-gate))
@@ -142,15 +130,10 @@ def _silu_clamp_grad_values(
     if NEED_DX:
         up = _fmin_nan_propagating(_fmax_nan_propagating(y, -limit), limit)
         derivative = sig * (1 + gate * (1 - sig))
-        active_x = x <= limit if INCLUDE_BOUNDS else x < limit
-        dx = grad * up * derivative * active_x.to(tl.float32)
+        dx = grad * up * derivative * (x <= limit).to(tl.float32)
     if NEED_DY:
         gate_silu = gate * sig
-        if INCLUDE_BOUNDS:
-            active_y = (y >= -limit) & (y <= limit)
-        else:
-            active_y = (y > -limit) & (y < limit)
-        dy = grad * gate_silu * active_y.to(tl.float32)
+        dy = grad * gate_silu * ((y >= -limit) & (y <= limit)).to(tl.float32)
     return dx, dy
 
 
@@ -310,7 +293,6 @@ def silu_and_mul_with_clamp_backward_linear_kernel(
     dtype: tl.constexpr,
     NEED_DX: tl.constexpr,
     NEED_DY: tl.constexpr,
-    INCLUDE_BOUNDS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     UNMASKED: tl.constexpr,
 ):
@@ -325,9 +307,7 @@ def silu_and_mul_with_clamp_backward_linear_kernel(
     x = tl.load(x_ptr + xo, mask=mask, other=0).to(tl.float32)
     y = tl.load(y_ptr + yo, mask=mask, other=0).to(tl.float32)
     grad = tl.load(grad_ptr + go, mask=mask, other=0).to(tl.float32)
-    dx, dy = _silu_clamp_grad_values(
-        x, y, grad, limit, NEED_DX, NEED_DY, INCLUDE_BOUNDS
-    )
+    dx, dy = _silu_clamp_grad_values(x, y, grad, limit, NEED_DX, NEED_DY)
     if NEED_DX:
         tl.store(dx_ptr + offsets, dx, mask=mask)
     if NEED_DY:
@@ -369,7 +349,6 @@ def silu_and_mul_with_clamp_backward_2d_kernel(
     G_STRIDES: tl.constexpr,
     NEED_DX: tl.constexpr,
     NEED_DY: tl.constexpr,
-    INCLUDE_BOUNDS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -382,9 +361,7 @@ def silu_and_mul_with_clamp_backward_2d_kernel(
     x = tl.load(x_ptr + xo, mask=mask, other=0).to(tl.float32)
     y = tl.load(y_ptr + yo, mask=mask, other=0).to(tl.float32)
     grad = tl.load(grad_ptr + go, mask=mask, other=0).to(tl.float32)
-    dx, dy = _silu_clamp_grad_values(
-        x, y, grad, limit, NEED_DX, NEED_DY, INCLUDE_BOUNDS
-    )
+    dx, dy = _silu_clamp_grad_values(x, y, grad, limit, NEED_DX, NEED_DY)
     if NEED_DX:
         tl.store(dx_ptr + offsets, dx, mask=mask)
     if NEED_DY:
@@ -426,7 +403,6 @@ def silu_and_mul_with_clamp_backward_nd_kernel(
     G_STRIDES: tl.constexpr,
     NEED_DX: tl.constexpr,
     NEED_DY: tl.constexpr,
-    INCLUDE_BOUNDS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -437,9 +413,7 @@ def silu_and_mul_with_clamp_backward_nd_kernel(
     x = tl.load(x_ptr + xo, mask=mask, other=0).to(tl.float32)
     y = tl.load(y_ptr + yo, mask=mask, other=0).to(tl.float32)
     grad = tl.load(grad_ptr + go, mask=mask, other=0).to(tl.float32)
-    dx, dy = _silu_clamp_grad_values(
-        x, y, grad, limit, NEED_DX, NEED_DY, INCLUDE_BOUNDS
-    )
+    dx, dy = _silu_clamp_grad_values(x, y, grad, limit, NEED_DX, NEED_DY)
     if NEED_DX:
         tl.store(dx_ptr + offsets, dx, mask=mask)
     if NEED_DY:
@@ -477,7 +451,7 @@ def _launch_backward(x, y, grad, dx, dy, limit, shape, strides, linear):
     else:
         kernel = silu_and_mul_with_clamp_backward_nd_kernel
         args += (shape, *strides)
-    args += (dx is not None, dy is not None, _CLAMP_GRAD_INCLUDES_BOUNDS)
+    args += (dx is not None, dy is not None)
     with torch_device_fn.device(x.device):
         kernel[lambda meta: (triton.cdiv(n, meta["BLOCK_SIZE"]),)](*args)
 
