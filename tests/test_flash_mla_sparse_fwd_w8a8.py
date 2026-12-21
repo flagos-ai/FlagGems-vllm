@@ -425,7 +425,8 @@ def assert_mthreads_sparse_accuracy(actual, expected, *, output_atol=None):
 
 @pytest.mark.flash_mla_sparse_fwd_w8a8
 @pytest.mark.skipif(
-    not (HAS_FP8_MLA or sparse_int8_registered or PPU_SPARSE_SUPPORTED),
+    not (HAS_FP8_MLA or sparse_int8_registered or PPU_SPARSE_SUPPORTED)
+    and flaggems_vllm.vendor_name != "enflame",
     reason="Sparse W8A8 MLA backend is unavailable",
 )
 @pytest.mark.parametrize(
@@ -463,6 +464,18 @@ def test_flash_mla_sparse_flashmla(shape):
         check_sparse_int8(packed, flaggems_vllm.flash_mla_sparse_fwd_w8a8(*packed))
         return
     packed = quantize_sparse_fp8_fixture(*inputs, int8=PPU_SPARSE_SUPPORTED)
+    if flaggems_vllm.vendor_name == "enflame":
+        expected, expected_lse = mthreads_sparse_reference(
+            packed[:7],
+            softmax_scale=packed[7],
+            attn_sink=packed[8],
+            topk_length=packed[9],
+        )
+        output, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(*packed)
+        assert_sparse_fixture_close(
+            output[:, 0], lse[:, :, 0], expected[:, 0], expected_lse[:, :, 0]
+        )
+        return
     if MTHREADS_FP8_MLA or PPU_SPARSE_SUPPORTED:
         expected = mthreads_sparse_reference(
             packed[:7],

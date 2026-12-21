@@ -17,6 +17,17 @@ _thinking_budget_mod = pytest.importorskip(
         "installed vLLM version"
     ),
 )
+if runtime.device.vendor_name == "ascend":
+    from vllm_ascend.ops.triton.v2.sample.thinking_budget import (
+        _load_effective_token_ascend,
+        _update_committed_marker_cache_kernel_ascend,
+    )
+
+    _thinking_budget_mod._load_effective_token = _load_effective_token_ascend
+    _thinking_budget_mod._update_committed_marker_cache_kernel = (
+        _update_committed_marker_cache_kernel_ascend
+    )
+
 vllm_reference = _thinking_budget_mod.apply_thinking_budget
 
 pytestmark = [

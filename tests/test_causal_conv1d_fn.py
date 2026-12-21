@@ -30,20 +30,23 @@ import pytest
 
 torch = pytest.importorskip("torch")
 pytest.importorskip("triton")
-pytest.importorskip("torch_npu")
+import flaggems_vllm  # noqa: E402
+
+if flaggems_vllm.vendor_name != "enflame":
+    pytest.importorskip("torch_npu")
 import torch.nn.functional as F  # noqa: E402
 
-import flaggems_vllm  # noqa: E402
 from baseline import native_api  # noqa: E402
 
 from .conftest import QUICK_MODE  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend" or not torch.npu.is_available(),
+    (flaggems_vllm.vendor_name != "ascend" or not torch.npu.is_available())
+    and flaggems_vllm.vendor_name != "enflame",
     reason="causal_conv1d_fn requires an Ascend NPU",
 )
 
-device = "npu"
+device = "gcu" if flaggems_vllm.vendor_name == "enflame" else "npu"
 PAD_SLOT_ID = -1
 
 if QUICK_MODE:
@@ -164,6 +167,12 @@ def test_causal_conv1d_varlen(
     padded_batch_size = batch_size + padding
     nsplits = padded_batch_size - 1
 
+    if flaggems_vllm.vendor_name == "enflame" and seqlen < padded_batch_size:
+        pytest.skip(
+            "enflame test input requires seqlen >= padded_batch_size "
+            "to form one positive segment per request"
+        )
+
     # Randomly split the total seqlen into padded_batch_size sequences.
     eos_pos = torch.randperm(seqlen - 1)[:nsplits].sort().values
     seqlens = [
@@ -220,7 +229,11 @@ def test_causal_conv1d_varlen(
         weight,
         bias=bias,
         conv_states=final_states,
-        query_start_loc=query_start_loc.npu(),
+        query_start_loc=(
+            query_start_loc.to(device)
+            if flaggems_vllm.vendor_name == "enflame"
+            else query_start_loc.npu()
+        ),
         cache_indices=padded_state_indices,
         has_initial_state=has_initial_states,
         activation=activation,
@@ -275,7 +288,11 @@ def test_causal_conv1d_varlen(
                 conv_states=final_states_ref,
                 has_initial_state=has_initial_states,
                 cache_indices=padded_state_indices,
-                query_start_loc=query_start_loc.npu(),
+                query_start_loc=(
+                    query_start_loc.to(device)
+                    if flaggems_vllm.vendor_name == "enflame"
+                    else query_start_loc.npu()
+                ),
                 pad_slot_id=PAD_SLOT_ID,
             ).unsqueeze(0)
     else:

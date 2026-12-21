@@ -421,7 +421,8 @@ if IS_METAX or IS_MTHREADS:
 
 @pytest.mark.flash_mla_with_kvcache_w8a8
 @pytest.mark.skipif(
-    not SUPPORTED, reason="No supported quantized dense MLA implementation"
+    not SUPPORTED and flaggems_vllm.vendor_name != "enflame",
+    reason="No supported quantized dense MLA implementation",
 )
 @pytest.mark.parametrize("dtype,reference", REFERENCE_CASES)
 @pytest.mark.parametrize(
@@ -507,6 +508,73 @@ def test_dense_decode(dtype, reference, seq_q, h_q, batch, seqlen, varlen):
             native_q, native_cache, table, lengths, head_dim_v, causal=True
         )
     assert_dense_w8a8_close(actual, expected)
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "enflame",
+    reason="Enflame dense decode with non-contiguous cache_seqlens",
+)
+def test_dense_decode_honors_cache_seqlens_stride():
+    """A non-unit-stride cache_seqlens view must match the contiguous input."""
+    head_dim_v, page_block_size = 512, 64
+    batch, seq_q, h_q, seqlen = 2, 1, 16, 4
+    device = flaggems_vllm.device
+    max_pages_per_seq = math.ceil(seqlen / page_block_size)
+    total_pages = batch * max_pages_per_seq
+    q = torch.zeros((batch, seq_q, h_q, 576), dtype=torch.bfloat16, device=device)
+    cache = torch.zeros(
+        (total_pages, page_block_size, 1, 576), dtype=torch.bfloat16, device=device
+    )
+    table = torch.arange(total_pages, dtype=torch.int32, device=device).view(
+        batch, max_pages_per_seq
+    )
+    lengths = torch.tensor([1, 4], dtype=torch.int32, device=device)
+    storage = torch.zeros((batch, 2), dtype=torch.int32, device=device)
+    storage[:, 0] = lengths
+    strided_lengths = storage[:, 0]
+    assert strided_lengths.stride() == (2,)
+    q_nope, q_rope, q_scale, _ = quantize_dense(q, dequantize=False)
+    k_nope, k_rope, k_scale, _ = quantize_dense(cache, dequantize=False)
+    contiguous = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        q_nope,
+        q_rope,
+        k_nope,
+        k_rope,
+        q_scale,
+        k_scale,
+        table,
+        lengths,
+        head_dim_v,
+        causal=True,
+    )
+    strided = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        q_nope,
+        q_rope,
+        k_nope,
+        k_rope,
+        q_scale,
+        k_scale,
+        table,
+        strided_lengths,
+        head_dim_v,
+        causal=True,
+    )
+    expected = torch_w8a8_reference(
+        q_nope,
+        q_rope,
+        k_nope,
+        k_rope,
+        q_scale,
+        k_scale,
+        table,
+        lengths,
+        head_dim_v,
+        causal=True,
+    )
+    assert_dense_w8a8_close(strided, expected)
+    assert torch.equal(strided[0], contiguous[0])
+    assert torch.equal(strided[1], contiguous[1])
 
 
 @pytest.mark.flash_mla_with_kvcache_w8a8
