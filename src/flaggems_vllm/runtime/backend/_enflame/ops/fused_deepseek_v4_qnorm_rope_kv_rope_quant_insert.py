@@ -558,3 +558,534 @@ def fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
         num_warps=1,
         num_stages=2,
     )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "eps",
+        "num_tokens",
+        "q_head_padded",
+    ]
+)
+def _fused_qnorm_rope_q_kernel(
+    q,
+    q_out,
+    position_ids,
+    cos_sin_cache,
+    eps,
+    num_tokens,
+    q_head_padded,
+    NUM_HEADS: tl.constexpr,
+    APPLY_Q_NORM: tl.constexpr,
+    APPLY_Q_ROPE: tl.constexpr,
+    IS_Q_INTERLEAVED: tl.constexpr,
+):
+    HEAD_DIM: tl.constexpr = 512
+    NOPE_DIM: tl.constexpr = 448
+    ROPE_DIM: tl.constexpr = 64
+    HALF_ROPE_DIM: tl.constexpr = 32
+
+    pid = tl.program_id(0)
+    num_programs = tl.num_programs(0)
+    total_work = num_tokens * NUM_HEADS
+
+    offset = tl.arange(0, HEAD_DIM)
+    offset_half = tl.arange(0, HALF_ROPE_DIM)
+    offset_even = 2 * offset_half
+    offset_odd = offset_even + 1
+    q_head_padded64 = q_head_padded.to(tl.int64)
+
+    for work in range(pid, total_work, num_programs):
+        token = work // NUM_HEADS
+        head = work % NUM_HEADS
+        token64 = token.to(tl.int64)
+        head64 = head.to(tl.int64)
+        q_base = q + (token64 * NUM_HEADS + head64) * HEAD_DIM
+        x = tl.load(q_base + offset).to(tl.float32)
+        if APPLY_Q_NORM:
+            var = tl.sum(x * x) / HEAD_DIM
+            rsq = tl.rsqrt(var + eps)
+            xn = x * rsq
+        else:
+            xn = x
+        if APPLY_Q_ROPE:
+            ev = tl.load(q_base + NOPE_DIM + offset_even).to(tl.float32)
+            od = tl.load(q_base + NOPE_DIM + offset_odd).to(tl.float32)
+            if APPLY_Q_NORM:
+                ev = ev * rsq
+                od = od * rsq
+            position_id = tl.load(position_ids + token64).to(tl.int64)
+            cs_base = cos_sin_cache + position_id * ROPE_DIM
+            cos_v = tl.load(cs_base + offset_half)
+            sin_v = tl.load(cs_base + offset_half + HALF_ROPE_DIM)
+            ne = (ev * cos_v - od * sin_v).to(tl.bfloat16)
+            no = (ev * sin_v + od * cos_v).to(tl.bfloat16)
+        if not IS_Q_INTERLEAVED:
+            qout_base = q_out + (token64 * q_head_padded64 + head64) * HEAD_DIM
+            if APPLY_Q_ROPE:
+                tl.store(qout_base + offset, xn.to(tl.bfloat16), mask=offset < NOPE_DIM)
+                tl.store(qout_base + NOPE_DIM + offset_even, ne)
+                tl.store(qout_base + NOPE_DIM + offset_odd, no)
+            else:
+                tl.store(qout_base + offset, xn.to(tl.bfloat16))
+        else:
+            qout_tok = q_out + token64 * (q_head_padded64 * HEAD_DIM)
+            lane = offset // 16
+            elem = offset % 16
+            j = head * 32 + lane
+            dest = (j // NUM_HEADS) * (q_head_padded * 16) + (j % NUM_HEADS) * 16 + elem
+            if APPLY_Q_ROPE:
+                tl.store(qout_tok + dest, xn.to(tl.bfloat16), mask=offset < NOPE_DIM)
+            else:
+                tl.store(qout_tok + dest, xn.to(tl.bfloat16))
+            if APPLY_Q_ROPE:
+                dim_e = NOPE_DIM + offset_even
+                j_e = head * 32 + dim_e // 16
+                dest_e = (
+                    (j_e // NUM_HEADS) * (q_head_padded * 16)
+                    + (j_e % NUM_HEADS) * 16
+                    + dim_e % 16
+                )
+                tl.store(qout_tok + dest_e, ne)
+                dim_o = NOPE_DIM + offset_odd
+                j_o = head * 32 + dim_o // 16
+                dest_o = (
+                    (j_o // NUM_HEADS) * (q_head_padded * 16)
+                    + (j_o % NUM_HEADS) * 16
+                    + dim_o % 16
+                )
+                tl.store(qout_tok + dest_o, no)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "num_tokens",
+        "num_heads",
+        "q_head_padded",
+    ]
+)
+def _fused_q_pad_zero_kernel(
+    q_out,
+    num_tokens,
+    num_heads,
+    q_head_padded,
+    IS_Q_INTERLEAVED: tl.constexpr,
+):
+    HEAD_DIM: tl.constexpr = 512
+    pid = tl.program_id(0)
+    num_programs = tl.num_programs(0)
+    num_pad = q_head_padded - num_heads
+    total_work = num_tokens * num_pad
+    offset = tl.arange(0, HEAD_DIM)
+    zeros = tl.zeros([HEAD_DIM], dtype=tl.bfloat16)
+    q_head_padded64 = q_head_padded.to(tl.int64)
+    for work in range(pid, total_work, num_programs):
+        token = work // num_pad
+        slot = num_heads + work % num_pad
+        token64 = token.to(tl.int64)
+        if not IS_Q_INTERLEAVED:
+            qout_base = (
+                q_out + (token64 * q_head_padded64 + slot.to(tl.int64)) * HEAD_DIM
+            )
+            tl.store(qout_base + offset, zeros)
+        else:
+            qout_tok = q_out + token64 * (q_head_padded64 * HEAD_DIM)
+            lane = offset // 16
+            elem = offset % 16
+            dest = lane * (q_head_padded * 16) + slot * 16 + elem
+            tl.store(qout_tok + dest, zeros)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "kv_block_stride",
+        "num_tokens_insert",
+    ]
+)
+def _fused_kv_insert_v4_kernel(
+    kv,
+    k_cache,
+    slot_mapping,
+    position_ids,
+    cos_sin_cache,
+    kv_block_stride,
+    num_tokens_insert,
+    CACHE_BLOCK_SIZE: tl.constexpr,
+):
+    HEAD_DIM: tl.constexpr = 512
+    NOPE_DIM: tl.constexpr = 448
+    ROPE_DIM: tl.constexpr = 64
+    HALF_ROPE_DIM: tl.constexpr = 32
+    QUANT_BLOCK: tl.constexpr = 64
+    SCALE_BYTES_PER_TOKEN: tl.constexpr = 8
+    TOKEN_DATA_BYTES: tl.constexpr = 576
+    FP8_MAX: tl.constexpr = 448.0
+
+    pid = tl.program_id(0)
+    num_programs = tl.num_programs(0)
+    offset_half = tl.arange(0, HALF_ROPE_DIM)
+    offset_even = 2 * offset_half
+    offset_odd = offset_even + 1
+    offset_quant = tl.arange(0, QUANT_BLOCK)
+
+    for token_idx in range(pid, num_tokens_insert, num_programs):
+        token64 = token_idx.to(tl.int64)
+        kv_base = kv + token64 * HEAD_DIM
+        ev = tl.load(kv_base + NOPE_DIM + offset_even)
+        od = tl.load(kv_base + NOPE_DIM + offset_odd)
+        q0 = tl.load(kv_base + 0 * QUANT_BLOCK + offset_quant)
+        q1 = tl.load(kv_base + 1 * QUANT_BLOCK + offset_quant)
+        q2 = tl.load(kv_base + 2 * QUANT_BLOCK + offset_quant)
+        q3 = tl.load(kv_base + 3 * QUANT_BLOCK + offset_quant)
+        q4 = tl.load(kv_base + 4 * QUANT_BLOCK + offset_quant)
+        q5 = tl.load(kv_base + 5 * QUANT_BLOCK + offset_quant)
+        q6 = tl.load(kv_base + 6 * QUANT_BLOCK + offset_quant)
+        position_id = tl.load(position_ids + token64).to(tl.int64)
+        cs_base = cos_sin_cache + position_id * ROPE_DIM
+        cos_blk = tl.load(cs_base + offset_half)
+        sin_blk = tl.load(cs_base + offset_half + HALF_ROPE_DIM)
+        slot_id = tl.load(slot_mapping + token64)
+        evf = ev.to(tl.float32)
+        odf = od.to(tl.float32)
+        ne = (evf * cos_blk - odf * sin_blk).to(tl.bfloat16)
+        no = (evf * sin_blk + odf * cos_blk).to(tl.bfloat16)
+        if slot_id >= 0:
+            slot64 = slot_id.to(tl.int64)
+            block_idx = slot64 // CACHE_BLOCK_SIZE
+            pos_in_block = slot64 % CACHE_BLOCK_SIZE
+            token_base = block_idx * kv_block_stride + pos_in_block * TOKEN_DATA_BYTES
+            token_fp8_ptr = k_cache + token_base
+            token_bf16_ptr = (k_cache + token_base + NOPE_DIM).to(
+                tl.pointer_type(tl.bfloat16)
+            )
+            token_scale_ptr = k_cache + (
+                block_idx * kv_block_stride
+                + CACHE_BLOCK_SIZE * TOKEN_DATA_BYTES
+                + pos_in_block * SCALE_BYTES_PER_TOKEN
+            )
+            tl.store(token_bf16_ptr + offset_even, ne)
+            tl.store(token_bf16_ptr + offset_odd, no)
+            xf0 = q0.to(tl.float32)
+            amax0 = tl.maximum(tl.max(tl.abs(xf0), axis=0), 1e-4)
+            raw_scale0 = amax0 / FP8_MAX
+            scale_bits0 = raw_scale0.to(tl.int32, bitcast=True)
+            ceil_log2_0 = (
+                (scale_bits0 >> 23)
+                - 127
+                + tl.where((scale_bits0 & 0x7FFFFF) != 0, 1, 0)
+            )
+            inv_scale0 = ((127 - ceil_log2_0) << 23).to(tl.float32, bitcast=True)
+            xf1 = q1.to(tl.float32)
+            amax1 = tl.maximum(tl.max(tl.abs(xf1), axis=0), 1e-4)
+            raw_scale1 = amax1 / FP8_MAX
+            scale_bits1 = raw_scale1.to(tl.int32, bitcast=True)
+            ceil_log2_1 = (
+                (scale_bits1 >> 23)
+                - 127
+                + tl.where((scale_bits1 & 0x7FFFFF) != 0, 1, 0)
+            )
+            inv_scale1 = ((127 - ceil_log2_1) << 23).to(tl.float32, bitcast=True)
+            xf2 = q2.to(tl.float32)
+            amax2 = tl.maximum(tl.max(tl.abs(xf2), axis=0), 1e-4)
+            raw_scale2 = amax2 / FP8_MAX
+            scale_bits2 = raw_scale2.to(tl.int32, bitcast=True)
+            ceil_log2_2 = (
+                (scale_bits2 >> 23)
+                - 127
+                + tl.where((scale_bits2 & 0x7FFFFF) != 0, 1, 0)
+            )
+            inv_scale2 = ((127 - ceil_log2_2) << 23).to(tl.float32, bitcast=True)
+            xf3 = q3.to(tl.float32)
+            amax3 = tl.maximum(tl.max(tl.abs(xf3), axis=0), 1e-4)
+            raw_scale3 = amax3 / FP8_MAX
+            scale_bits3 = raw_scale3.to(tl.int32, bitcast=True)
+            ceil_log2_3 = (
+                (scale_bits3 >> 23)
+                - 127
+                + tl.where((scale_bits3 & 0x7FFFFF) != 0, 1, 0)
+            )
+            inv_scale3 = ((127 - ceil_log2_3) << 23).to(tl.float32, bitcast=True)
+            xf4 = q4.to(tl.float32)
+            amax4 = tl.maximum(tl.max(tl.abs(xf4), axis=0), 1e-4)
+            raw_scale4 = amax4 / FP8_MAX
+            scale_bits4 = raw_scale4.to(tl.int32, bitcast=True)
+            ceil_log2_4 = (
+                (scale_bits4 >> 23)
+                - 127
+                + tl.where((scale_bits4 & 0x7FFFFF) != 0, 1, 0)
+            )
+            inv_scale4 = ((127 - ceil_log2_4) << 23).to(tl.float32, bitcast=True)
+            xf5 = q5.to(tl.float32)
+            amax5 = tl.maximum(tl.max(tl.abs(xf5), axis=0), 1e-4)
+            raw_scale5 = amax5 / FP8_MAX
+            scale_bits5 = raw_scale5.to(tl.int32, bitcast=True)
+            ceil_log2_5 = (
+                (scale_bits5 >> 23)
+                - 127
+                + tl.where((scale_bits5 & 0x7FFFFF) != 0, 1, 0)
+            )
+            inv_scale5 = ((127 - ceil_log2_5) << 23).to(tl.float32, bitcast=True)
+            xf6 = q6.to(tl.float32)
+            amax6 = tl.maximum(tl.max(tl.abs(xf6), axis=0), 1e-4)
+            raw_scale6 = amax6 / FP8_MAX
+            scale_bits6 = raw_scale6.to(tl.int32, bitcast=True)
+            ceil_log2_6 = (
+                (scale_bits6 >> 23)
+                - 127
+                + tl.where((scale_bits6 & 0x7FFFFF) != 0, 1, 0)
+            )
+            inv_scale6 = ((127 - ceil_log2_6) << 23).to(tl.float32, bitcast=True)
+            xs0 = xf0 * inv_scale0
+            xc0 = tl.clamp(xs0, -FP8_MAX, FP8_MAX)
+            xq0 = xc0.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+            enc0 = tl.minimum(tl.maximum(ceil_log2_0 + 127, 0), 255)
+            xs1 = xf1 * inv_scale1
+            xc1 = tl.clamp(xs1, -FP8_MAX, FP8_MAX)
+            xq1 = xc1.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+            enc1 = tl.minimum(tl.maximum(ceil_log2_1 + 127, 0), 255)
+            xs2 = xf2 * inv_scale2
+            xc2 = tl.clamp(xs2, -FP8_MAX, FP8_MAX)
+            xq2 = xc2.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+            enc2 = tl.minimum(tl.maximum(ceil_log2_2 + 127, 0), 255)
+            xs3 = xf3 * inv_scale3
+            xc3 = tl.clamp(xs3, -FP8_MAX, FP8_MAX)
+            xq3 = xc3.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+            enc3 = tl.minimum(tl.maximum(ceil_log2_3 + 127, 0), 255)
+            xs4 = xf4 * inv_scale4
+            xc4 = tl.clamp(xs4, -FP8_MAX, FP8_MAX)
+            xq4 = xc4.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+            enc4 = tl.minimum(tl.maximum(ceil_log2_4 + 127, 0), 255)
+            xs5 = xf5 * inv_scale5
+            xc5 = tl.clamp(xs5, -FP8_MAX, FP8_MAX)
+            xq5 = xc5.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+            enc5 = tl.minimum(tl.maximum(ceil_log2_5 + 127, 0), 255)
+            xs6 = xf6 * inv_scale6
+            xc6 = tl.clamp(xs6, -FP8_MAX, FP8_MAX)
+            xq6 = xc6.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+            enc6 = tl.minimum(tl.maximum(ceil_log2_6 + 127, 0), 255)
+            tl.store(token_fp8_ptr + 0 * QUANT_BLOCK + offset_quant, xq0)
+            tl.store(token_fp8_ptr + 1 * QUANT_BLOCK + offset_quant, xq1)
+            tl.store(token_fp8_ptr + 2 * QUANT_BLOCK + offset_quant, xq2)
+            tl.store(token_fp8_ptr + 3 * QUANT_BLOCK + offset_quant, xq3)
+            tl.store(token_fp8_ptr + 4 * QUANT_BLOCK + offset_quant, xq4)
+            tl.store(token_fp8_ptr + 5 * QUANT_BLOCK + offset_quant, xq5)
+            tl.store(token_fp8_ptr + 6 * QUANT_BLOCK + offset_quant, xq6)
+            scale_word = enc0.to(tl.uint64)
+            scale_word |= enc1.to(tl.uint64) << 8
+            scale_word |= enc2.to(tl.uint64) << 16
+            scale_word |= enc3.to(tl.uint64) << 24
+            scale_word |= enc4.to(tl.uint64) << 32
+            scale_word |= enc5.to(tl.uint64) << 40
+            scale_word |= enc6.to(tl.uint64) << 48
+            tl.store(token_scale_ptr.to(tl.pointer_type(tl.uint64)), scale_word)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "kv_block_stride",
+        "num_tokens_insert",
+    ]
+)
+def _fused_kv_insert_v41_kernel(
+    kv,
+    k_cache,
+    slot_mapping,
+    position_ids,
+    cos_sin_cache,
+    kv_block_stride,
+    num_tokens_insert,
+    CACHE_BLOCK_SIZE: tl.constexpr,
+):
+    HEAD_DIM: tl.constexpr = 512
+    NOPE_DIM: tl.constexpr = 448
+    ROPE_DIM: tl.constexpr = 64
+    HALF_ROPE_DIM: tl.constexpr = 32
+    QUANT_BLOCK: tl.constexpr = 32
+    NOPE_QUANT_BLOCKS: tl.constexpr = 14
+    TOKEN_DATA_BYTES: tl.constexpr = 512
+    SCALE_BYTES_PER_TOKEN: tl.constexpr = 16
+    FP8_MAX: tl.constexpr = 448.0
+
+    pid = tl.program_id(0)
+    num_programs = tl.num_programs(0)
+    offset_half = tl.arange(0, HALF_ROPE_DIM)
+    offset_even = 2 * offset_half
+    offset_odd = offset_even + 1
+    offset_quant = tl.arange(0, QUANT_BLOCK)
+
+    for token_idx in range(pid, num_tokens_insert, num_programs):
+        token64 = token_idx.to(tl.int64)
+        kv_base = kv + token64 * HEAD_DIM
+        ev = tl.load(kv_base + NOPE_DIM + offset_even)
+        od = tl.load(kv_base + NOPE_DIM + offset_odd)
+        position_id = tl.load(position_ids + token64).to(tl.int64)
+        cs_base = cos_sin_cache + position_id * ROPE_DIM
+        cos_blk = tl.load(cs_base + offset_half)
+        sin_blk = tl.load(cs_base + offset_half + HALF_ROPE_DIM)
+        slot_id = tl.load(slot_mapping + token64)
+        evf = ev.to(tl.float32)
+        odf = od.to(tl.float32)
+        ne = (evf * cos_blk - odf * sin_blk).to(tl.bfloat16)
+        no = (evf * sin_blk + odf * cos_blk).to(tl.bfloat16)
+        if slot_id >= 0:
+            slot64 = slot_id.to(tl.int64)
+            block_idx = slot64 // CACHE_BLOCK_SIZE
+            pos_in_block = slot64 % CACHE_BLOCK_SIZE
+            token_base = block_idx * kv_block_stride + pos_in_block * TOKEN_DATA_BYTES
+            token_fp8_ptr = k_cache + token_base
+            token_scale_ptr = k_cache + (
+                block_idx * kv_block_stride
+                + CACHE_BLOCK_SIZE * TOKEN_DATA_BYTES
+                + pos_in_block * SCALE_BYTES_PER_TOKEN
+            )
+            nef = ne.to(tl.float32)
+            nof = no.to(tl.float32)
+            abs_pair = tl.maximum(tl.abs(nef), tl.abs(nof))
+            amax_lo = tl.maximum(
+                tl.max(tl.where(offset_half < 16, abs_pair, 0.0), axis=0), 1e-4
+            )
+            raw_lo = amax_lo / FP8_MAX
+            bits_lo = raw_lo.to(tl.int32, bitcast=True)
+            exp_lo = (bits_lo >> 23) - 127 + tl.where((bits_lo & 0x7FFFFF) != 0, 1, 0)
+            inv_lo = ((127 - exp_lo) << 23).to(tl.float32, bitcast=True)
+            amax_hi = tl.maximum(
+                tl.max(tl.where(offset_half >= 16, abs_pair, 0.0), axis=0), 1e-4
+            )
+            raw_hi = amax_hi / FP8_MAX
+            bits_hi = raw_hi.to(tl.int32, bitcast=True)
+            exp_hi = (bits_hi >> 23) - 127 + tl.where((bits_hi & 0x7FFFFF) != 0, 1, 0)
+            inv_hi = ((127 - exp_hi) << 23).to(tl.float32, bitcast=True)
+            inv_ne = tl.where(offset_half < 16, inv_lo, inv_hi)
+            qne = (
+                tl.clamp(nef * inv_ne, -FP8_MAX, FP8_MAX)
+                .to(tl.float8e4nv)
+                .to(tl.uint8, bitcast=True)
+            )
+            qno = (
+                tl.clamp(nof * inv_ne, -FP8_MAX, FP8_MAX)
+                .to(tl.float8e4nv)
+                .to(tl.uint8, bitcast=True)
+            )
+            tl.store(token_fp8_ptr + NOPE_DIM + offset_even, qne)
+            tl.store(token_fp8_ptr + NOPE_DIM + offset_odd, qno)
+            enc_lo = tl.minimum(tl.maximum(exp_lo + 127, 0), 255).to(tl.uint8)
+            enc_hi = tl.minimum(tl.maximum(exp_hi + 127, 0), 255).to(tl.uint8)
+            tl.store(token_scale_ptr + 14, enc_lo)
+            tl.store(token_scale_ptr + 15, enc_hi)
+            for b in range(0, NOPE_QUANT_BLOCKS):
+                x = tl.load(kv_base + b * QUANT_BLOCK + offset_quant).to(tl.float32)
+                amax = tl.maximum(tl.max(tl.abs(x), axis=0), 1e-4)
+                raw = amax / FP8_MAX
+                bits = raw.to(tl.int32, bitcast=True)
+                exp_b = (bits >> 23) - 127 + tl.where((bits & 0x7FFFFF) != 0, 1, 0)
+                inv_b = ((127 - exp_b) << 23).to(tl.float32, bitcast=True)
+                xq = (
+                    tl.clamp(x * inv_b, -FP8_MAX, FP8_MAX)
+                    .to(tl.float8e4nv)
+                    .to(tl.uint8, bitcast=True)
+                )
+                tl.store(token_fp8_ptr + b * QUANT_BLOCK + offset_quant, xq)
+                enc_b = tl.minimum(tl.maximum(exp_b + 127, 0), 255).to(tl.uint8)
+                tl.store(token_scale_ptr + b, enc_b)
+
+
+def fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_v2(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    k_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    position_ids: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    q_head_padded: int,
+    eps: float,
+    cache_block_size: int,
+    apply_q_norm: bool = True,
+    kv_mxfp8: bool = False,
+    apply_q_rope: bool = True,
+    is_q_interleaved: bool = False,
+):
+    assert q.is_contiguous() and kv.is_contiguous()
+    num_tokens, num_heads, head_dims = q.shape
+    assert head_dims == 512
+    assert kv.shape == (num_tokens, 512)
+    assert q.dtype == torch.bfloat16 and kv.dtype == torch.bfloat16
+    assert k_cache.dtype == torch.uint8
+    assert slot_mapping.dim() == 1
+    num_tokens_insert = slot_mapping.shape[0]
+    assert num_tokens_insert <= num_tokens
+    assert slot_mapping.dtype in (torch.int64, torch.int32)
+    assert position_ids.shape == (num_tokens,)
+    assert position_ids.dtype in (torch.int64, torch.int32)
+    assert cos_sin_cache.dim() == 2 and cos_sin_cache.shape[1] == 64
+    assert cos_sin_cache.dtype == torch.float32
+    assert q_head_padded in (0, 8, 16, 32, 64, 128)
+
+    if q_head_padded == 0:
+        q_out = q.new_empty([0])
+    else:
+        q_out = q.new_empty([num_tokens, q_head_padded, 512])
+
+    if slot_mapping.dtype == torch.int64:
+        slot_mapping = slot_mapping.to(torch.int32)
+    if position_ids.dtype == torch.int64:
+        position_ids = position_ids.to(torch.int32)
+
+    if q_head_padded > 0 and num_tokens > 0 and num_heads > 0:
+        q_work = num_tokens * num_heads
+        q_grid = (min(_GRID_TARGET, q_work),)
+        _fused_qnorm_rope_q_kernel[q_grid](
+            q,
+            q_out,
+            position_ids,
+            cos_sin_cache,
+            eps,
+            num_tokens,
+            q_head_padded,
+            NUM_HEADS=num_heads,
+            APPLY_Q_NORM=apply_q_norm,
+            APPLY_Q_ROPE=apply_q_rope,
+            IS_Q_INTERLEAVED=is_q_interleaved,
+            num_warps=1,
+            num_stages=2,
+        )
+        if q_head_padded > num_heads:
+            pad_work = num_tokens * (q_head_padded - num_heads)
+            pad_grid = (min(_GRID_TARGET, pad_work),)
+            _fused_q_pad_zero_kernel[pad_grid](
+                q_out,
+                num_tokens,
+                num_heads,
+                q_head_padded,
+                IS_Q_INTERLEAVED=is_q_interleaved,
+                num_warps=1,
+                num_stages=2,
+            )
+    if num_tokens_insert > 0:
+        kv_grid = (min(_GRID_TARGET, num_tokens_insert),)
+        if kv_mxfp8:
+            _fused_kv_insert_v41_kernel[kv_grid](
+                kv,
+                k_cache,
+                slot_mapping,
+                position_ids,
+                cos_sin_cache,
+                k_cache.stride(0),
+                num_tokens_insert,
+                CACHE_BLOCK_SIZE=cache_block_size,
+                num_warps=1,
+                num_stages=2,
+            )
+        else:
+            _fused_kv_insert_v4_kernel[kv_grid](
+                kv,
+                k_cache,
+                slot_mapping,
+                position_ids,
+                cos_sin_cache,
+                k_cache.stride(0),
+                num_tokens_insert,
+                CACHE_BLOCK_SIZE=cache_block_size,
+                num_warps=1,
+                num_stages=2,
+            )
+    return q_out

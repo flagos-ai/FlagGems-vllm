@@ -62,10 +62,9 @@ jobs:
       has_non_nvidia_backends: ${{ steps.select-backends.outputs.has_backends }}
       container_matrix: ${{ steps.select-ci-backends.outputs.matrix }}
       has_container_backends: ${{ steps.select-ci-backends.outputs.has_backends }}
-    # actions: read lets wait-for-triage list workflow runs; the label lookup
-    # needs pull-requests: read. Fork PR tokens are read-only either way.
+    # The label lookup and base-branch config fetch use pull-requests: read
+    # and contents: read. Fork PR tokens are read-only either way.
     permissions:
-      actions: read
       contents: read
       pull-requests: read
     env:
@@ -164,18 +163,12 @@ jobs:
           echo "PR_ID=${PR_ID}" >> "${GITHUB_OUTPUT}"
           echo "PR_ID: ${PR_ID:-n/a}"
 
-      # The path labels are applied by triage.yaml (pull_request_target) in
-      # parallel with this run, so the labels in the event payload can be stale.
-      # Wait for the triage run on this commit, then read the labels from the API.
-      # If the wait fails, the run continues with whatever labels are present.
-      - id: wait-for-triage
-        name: wait for triage
-        if: github.event_name == 'pull_request'
-        uses: ArcticLampyrid/action-wait-for-workflow@ff297b23789206858260877c4b83026d90c6db8c  # v1.3.0
-        with:
-          workflow: .github/workflows/triage.yaml
-        continue-on-error: true
-
+      # Labels the triage workflow would assign are computed locally from the
+      # base branch's labeler.yml instead of waiting for the asynchronous
+      # triage workflow_run (which hangs waiting on the PR head SHA). Manually
+      # added labels (e.g. vendor/*, ci/nvidia) are read from the PR. Both
+      # files are fetched from the PR's base commit through the API, never
+      # from the PR head, so a PR cannot change its own gating.
       - id: get-labels
         name: get pr labels
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
@@ -187,18 +180,50 @@ jobs:
               core.setOutput('labels', '[]');
               return;
             }
-            let names;
+            const fs = require('fs');
+            const path = require('path');
+            const { owner, repo } = context.repo;
+            const baseSha = context.payload.pull_request.base.sha;
+            let computed = [];
+            try {
+              const dir = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP, 'base-'));
+              const fetchBase = async name => {
+                const { data } = await github.rest.repos.getContent({
+                  owner,
+                  repo,
+                  path: name,
+                  ref: baseSha,
+                  mediaType: { format: 'raw' },
+                });
+                const file = path.join(dir, path.basename(name));
+                fs.writeFileSync(file, data);
+                return file;
+              };
+              const { computeLabels } = require(await fetchBase('.github/scripts/compute_labels.cjs'));
+              const labelerConfig = fs.readFileSync(await fetchBase('.github/labeler.yml'), 'utf8');
+              const changed = fs.readFileSync('changed_files.bin', 'utf8').split('\0').filter(Boolean);
+              computed = computeLabels(labelerConfig, changed);
+            } catch (error) {
+              if (error.status === 404) {
+                core.warning(`Base-branch label helper not found at ${baseSha}; using PR labels only.`);
+              } else {
+                throw error;
+              }
+            }
+            let existing;
             try {
               const { data } = await github.rest.issues.listLabelsOnIssue({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
+                owner,
+                repo,
                 issue_number: context.payload.pull_request.number,
               });
-              names = data.map(label => label.name);
+              existing = data.map(label => label.name);
             } catch (error) {
               core.warning(`Label lookup failed, using the event payload: ${error.message}`);
-              names = JSON.parse(process.env.PAYLOAD_LABELS_JSON || '[]') || [];
+              existing = JSON.parse(process.env.PAYLOAD_LABELS_JSON || '[]') || [];
             }
+            const names = [...new Set([...computed, ...existing])];
+            console.log('Computed labels:', computed);
             console.log('Labels:', names);
             core.setOutput('labels', JSON.stringify(names));
 
@@ -206,6 +231,10 @@ jobs:
         name: select tests and benchmarks
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_TARGET_BASE: ${{ steps.pr-range.outputs.target_base }}
+          PR_HEAD_SHA: ${{ steps.pr-range.outputs.head }}
+          BEFORE_SHA: ${{ github.event.before }}
           RUN_ALL: ${{ github.event_name == 'workflow_dispatch' && inputs.run_all == true }}
           FORCE_SMOKE: ${{ github.event_name == 'workflow_dispatch' && inputs.run_non_nvidia == true }}
           RUN_BENCHMARKS: >-
@@ -217,6 +246,11 @@ jobs:
             --changed-files changed_files.bin
             --format github
           )
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            args+=(--diff-range "${PR_TARGET_BASE}...${PR_HEAD_SHA}")
+          elif [[ -n "${BEFORE_SHA}" && "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]]; then
+            args+=(--diff-range "${BEFORE_SHA}..${GITHUB_SHA}")
+          fi
           if [[ "${RUN_ALL}" == "true" ]]; then
             args+=(--all-tests)
           fi
@@ -435,7 +469,7 @@ jobs:
         shell: bash --login -e -o pipefail {0}
         env:
           INSTALL_WITH_SETUP_SH: ${{ matrix.install_with_setup_sh }}
-          COMPILER: ${{ matrix.platform == 'nvidia' && 'triton' || 'keep' }}
+          COMPILER: ${{ matrix.platform == 'nvidia' && 'triton' || matrix.platform == 'iluvatar' && 'keep' || 'flagtree' }}
           SKIP_BACKEND_TEST_DEPS: "1"
         run: |
           python3 --version
@@ -468,29 +502,30 @@ jobs:
             export PIP_INDEX_URL="${best_index}"
           fi
           if [[ "${INSTALL_WITH_SETUP_SH}" == "true" ]]; then
-            # The image has no flag-gems. --no-venv keeps its torch, Triton
-            # and vLLM and only adds flag-gems, this repository and the test
-            # dependencies.
+            # --no-venv keeps the image's torch and vLLM, uninstalls any old
+            # compiler/flag-gems first, installs only flag-gems, FlagTree (or
+            # Triton on NVIDIA), this repo, and missing lightweight helpers.
             bash tools/setup.sh --no-venv --skip-smoke "${BACKEND}"
           else
             # The image already ships a vendor-patched torch/triton/vLLM stack
-            # (and normally flag-gems). Install this repository without touching
-            # torch or vLLM, plus only missing pure-Python runtime/test deps so
+            # (and normally flag-gems). Install the pinned wheel, this repo,
+            # and only missing pure-Python runtime/test deps without touching
+            # torch or vLLM, so
             # we do not spend minutes upgrading preinstalled wheels like scipy.
             pip_flags=(--disable-pip-version-check --no-build-isolation)
             if [[ -n "${best_index}" ]]; then
               pip_flags+=(--extra-index-url "${best_index}")
             fi
+            system_pip_flags=()
             if [ "$(python3 -c 'import os, sys, sysconfig; print(int(sys.prefix == getattr(sys, "base_prefix", sys.prefix) and os.path.exists(os.path.join(sysconfig.get_path("stdlib"), "EXTERNALLY-MANAGED"))))')" = "1" ]; then
-              pip_flags+=(--break-system-packages)
+              system_pip_flags=(--break-system-packages)
             fi
+            pip_flags+=("${system_pip_flags[@]}")
             if ! python3 -c 'import setuptools.build_meta as m; assert hasattr(m, "build_editable")' >/dev/null 2>&1; then
               python3 -m pip install "${pip_flags[@]}" "setuptools>=64,<82" wheel packaging
             fi
+            bash tools/install_flag_gems.sh pip python3 "${system_pip_flags[@]}"
             python3 -m pip install "${pip_flags[@]}" --no-deps -e .
-            if ! python3 -c 'import flag_gems' >/dev/null 2>&1; then
-              python3 -m pip install "${pip_flags[@]}" --no-deps flag-gems
-            fi
             missing_deps=()
             while IFS= read -r pkg; do
               [ -n "$pkg" ] && missing_deps+=("$pkg")
@@ -501,7 +536,7 @@ jobs:
               ("packaging", "packaging"),
               ("pybind11", "pybind11"),
               ("yaml", "PyYAML>=6.0"),
-              ("sqlalchemy", "sqlalchemy"),
+              ("sqlalchemy", "sqlalchemy>=1.4.31,<2.1"),
               ("pytest", "pytest>=7.1.0"),
               ("scipy", "scipy>=1.14,<1.18.0"),
               ("einops", "einops>=0.6"),
