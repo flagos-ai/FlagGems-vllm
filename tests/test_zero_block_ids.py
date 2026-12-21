@@ -33,8 +33,18 @@ from baseline import zero_block_ids as workloads
 from . import accuracy_utils as utils
 
 DEVICE = flaggems_vllm.device
-_NATIVE = workloads.native()
 _SYNC = flaggems_vllm.runtime.torch_device_fn.synchronize
+
+_NATIVE_OP = None
+_NATIVE_RESOLVED = False
+
+
+def _native_op():
+    global _NATIVE_OP, _NATIVE_RESOLVED
+    if not _NATIVE_RESOLVED:
+        _NATIVE_OP = workloads.usable_native(DEVICE)
+        _NATIVE_RESOLVED = True
+    return _NATIVE_OP
 
 
 def _elems(words, dtype):
@@ -471,7 +481,8 @@ def test_persistent_pool(dtype):
 @pytest.mark.parametrize("dtype", workloads.DTYPES)
 @pytest.mark.parametrize("blk_size", [256, 1024])
 def test_matches_vllm_native_kernel(dtype, blk_size):
-    if _NATIVE is None:
+    native = _native_op()
+    if native is None:
         pytest.skip(workloads.NATIVE_UNAVAILABLE_REASON or "vLLM native unavailable")
 
     specs = _repeat(3, 6, _elems(1000, dtype))
@@ -479,7 +490,7 @@ def test_matches_vllm_native_kernel(dtype, blk_size):
     theirs = workloads.build_case(dtype, specs, [0, 4, 5], DEVICE, blk_size=blk_size)
 
     _zero(ours)
-    _NATIVE(
+    native(
         theirs.views,
         theirs.seg_addrs,
         theirs.seg_block_strides,

@@ -17,8 +17,9 @@
 The baseline is vLLM's own ``_zero_kv_blocks_kernel`` launch -- the kernel
 behind ``KVBlockZeroer.zero_block_ids`` -- so both sides clear the same bytes
 with the same grid and the speed-up isolates the FlagGems launch.  When the
-installed vLLM has no such kernel (non-NVIDIA builds), ``index_fill_`` per
-segment stands in as the reference and the log says so.
+installed vLLM has no such kernel, ``torch_op`` is ``None`` and the speedup
+comes from the collected NVIDIA baseline (``--base-data``); a torch composition
+is never timed as baseline.
 
 Cases are paged-cache layouts rather than tensor shapes: segment count,
 blocks per call, page words and padding.  ``gbps`` reports the bytes actually
@@ -34,13 +35,14 @@ from tests.accuracy_utils import gems_assert_equal
 
 from . import base, conftest, consts
 
-_NATIVE = workloads.native()
-
-
 # -----------------------------------------------------------------------------
 # Adapters: the benchmark hands every op the same argument tuple.  The first
 # item keeps the paged cache alive and is not part of the kernel contract.
 # -----------------------------------------------------------------------------
+
+
+def _native_op():
+    return workloads.usable_native(flaggems_vllm.device)
 
 
 def _gems(
@@ -62,46 +64,6 @@ def _gems(
     )
 
 
-def _vllm_native(
-    views,
-    seg_addrs,
-    seg_block_strides,
-    seg_page_sizes,
-    block_ids,
-    max_chunks,
-    blk_size,
-):
-    _NATIVE(
-        views,
-        seg_addrs,
-        seg_block_strides,
-        seg_page_sizes,
-        block_ids,
-        max_chunks,
-        blk_size,
-    )
-
-
-def _torch_reference(
-    views,
-    seg_addrs,
-    seg_block_strides,
-    seg_page_sizes,
-    block_ids,
-    max_chunks,
-    blk_size,
-):
-    ids = torch.tensor(block_ids, dtype=torch.int64, device=views[0].device)
-    for view in views:
-        view.index_fill_(0, ids, 0)
-
-
-def _select_ops():
-    if _NATIVE is None:
-        return _torch_reference, _gems
-    return _vllm_native, _gems
-
-
 # -----------------------------------------------------------------------------
 # Benchmark
 # -----------------------------------------------------------------------------
@@ -117,6 +79,15 @@ class ZeroBlockIdsBenchmark(base.Benchmark):
         self.binding = None
         self.current_dtype = None
         self.verified = set()
+        if self.torch_op is None:
+            # No usable in-process vLLM baseline: report FlagGems latency only;
+            # --base-data can still provide the normalized vs-base speedup.
+            self.metrics = [
+                metric
+                for metric in self.metrics
+                if metric not in ("latency_base", "speedup")
+            ]
+            self.to_bench_metrics = self.metrics
 
     def set_shapes(self, shape_file_path=None):
         # Shape files describe tensor shapes; this operator is driven by the
@@ -248,17 +219,10 @@ class ZeroBlockIdsBenchmark(base.Benchmark):
 
 @pytest.mark.zero_block_ids
 def test_zero_block_ids():
-    baseline_op, gems_op = _select_ops()
-    if baseline_op is _torch_reference:
-        print(
-            "[zero_block_ids] vLLM native kernel unavailable "
-            f"({workloads.NATIVE_UNAVAILABLE_REASON}); "
-            "baseline is per-segment torch.Tensor.index_fill_"
-        )
     bench = ZeroBlockIdsBenchmark(
         op_name=workloads.OP_NAME,
-        torch_op=baseline_op,
-        gems_op=gems_op,
+        torch_op=_native_op(),
+        gems_op=_gems,
         dtypes=workloads.DTYPES,
         is_inplace=workloads.IS_INPLACE,
     )

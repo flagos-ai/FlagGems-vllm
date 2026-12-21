@@ -325,3 +325,48 @@ def native():
     except Exception as exc:  # noqa: BLE001 - provenance is best effort
         NATIVE_ARTIFACT["version_error"] = f"{type(exc).__name__}: {exc}"
     return launch
+
+
+def _device_type(device):
+    try:
+        return torch.device(device).type
+    except (RuntimeError, TypeError, ValueError):
+        return str(device).split(":", 1)[0]
+
+
+def usable_native(device=None):
+    """Return vLLM's native launcher when runnable on this CUDA device."""
+    global NATIVE_UNAVAILABLE_REASON
+    target = "cuda" if device is None else device
+    if _device_type(target) != "cuda":
+        if NATIVE_UNAVAILABLE_REASON is None:
+            NATIVE_UNAVAILABLE_REASON = (
+                f"{NATIVE_MODULE}.{NATIVE_NAME}: native requires CUDA device, "
+                f"got {target}"
+            )
+        return None
+    op = native()
+    if op is None:
+        return None
+    try:
+        case = build_case(
+            torch.float32, [{"num_blocks": 2, "page_elems": 1024}], [0], target
+        )
+        op(
+            case.views,
+            case.seg_addrs,
+            case.seg_block_strides,
+            case.seg_page_sizes,
+            list(case.block_ids),
+            case.max_chunks,
+            case.blk_size,
+        )
+        torch.cuda.synchronize()
+    except Exception as exc:
+        NATIVE_UNAVAILABLE_REASON = (
+            f"{NATIVE_MODULE}.{NATIVE_NAME}: native probe failed: "
+            f"{type(exc).__name__}: {exc}"
+        )
+        return None
+    NATIVE_UNAVAILABLE_REASON = None
+    return op
