@@ -235,7 +235,7 @@ concat_mla_q:
   shape_desc: "tokens, heads, nope_width, rope_width"
 
 # Logical token counts from the 1026-MegaKernel progress report.
-mega_gate:
+megagate:
   shape_desc: "profile, tokens, hidden, experts, topk, scoring, groups, top_groups, scale"
   shapes:
     - ["v4-flash", 1, 4096, 256, 6, "sqrtsoftplus", 1, 1, 1.5]

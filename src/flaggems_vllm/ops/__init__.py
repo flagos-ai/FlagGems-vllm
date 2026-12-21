@@ -201,6 +201,7 @@ from flaggems_vllm.ops.mhc import (
 )
 from flaggems_vllm.ops.min_p import apply_min_p
 from flaggems_vllm.ops.ple_gate import ple_gate
+from flaggems_vllm.ops.dsv4_topk import dsv4_topk
 from flaggems_vllm.ops.qwen4 import (
     NULL_BLOCK_ID,
     grouped_gemma_rmsnorm,
@@ -435,6 +436,7 @@ __all__ = [
     "draft_watermarking_mask",
     "dreglu",
     "dsv41_o_proj",
+    "dsv4_topk",
     "dswiglu",
     "expand_pools_and_append_tail",
     "flash_attention_forward",

@@ -21,6 +21,7 @@ Backend overrides live under:
   - ``flaggems_vllm.runtime.backend._ascend.FLA.recompute_w_u_fwd``
   - ``flaggems_vllm.runtime.backend._hygon.FLA.recompute_w_u_fwd``
   - ``flaggems_vllm.runtime.backend._metax.FLA.recompute_w_u_fwd``
+  - ``flaggems_vllm.runtime.backend._mthreads.FLA.recompute_w_u_fwd``
   - ``flaggems_vllm.runtime.backend._thead.FLA.recompute_w_u_fwd``
 """
 
