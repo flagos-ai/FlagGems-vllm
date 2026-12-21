@@ -29,12 +29,32 @@ def _kernel(module, name, required):
     return original
 
 
+_VLLM_FLA_PREFIXES = (
+    "vllm.third_party.flash_linear_attention.ops",
+    "vllm.model_executor.layers.fla.ops",
+)
+
+
+def _import_vllm_fla(submodule: str):
+    """Import a vLLM FLA submodule across vLLM 0.25 and 0.26+ layouts."""
+    for prefix in _VLLM_FLA_PREFIXES:
+        module_name = f"{prefix}.{submodule}"
+        try:
+            return import_module(module_name)
+        except ModuleNotFoundError as exc:
+            if exc.name and not (
+                exc.name == module_name or module_name.startswith(f"{exc.name}.")
+            ):
+                raise
+    raise ModuleNotFoundError(f"No vLLM FLA submodule {submodule!r} found")
+
+
 @lru_cache(maxsize=1)
 def _prefill_core():
     """Resolve stable kernel capabilities before submitting any computation."""
-    kda = import_module("vllm.model_executor.layers.fla.ops.kda")
-    utils = import_module("vllm.model_executor.layers.fla.ops.solve_tril")
-    delta_h = import_module("vllm.model_executor.layers.fla.ops.chunk_delta_h")
+    kda = _import_vllm_fla("kda")
+    utils = _import_vllm_fla("solve_tril")
+    delta_h = _import_vllm_fla("chunk_delta_h")
     kernels = (
         _kernel(
             kda,
@@ -72,7 +92,7 @@ def _prefill_core():
 
 @lru_cache(maxsize=1)
 def _recurrent_core():
-    kda = import_module("vllm.model_executor.layers.fla.ops.kda")
+    kda = _import_vllm_fla("kda")
     return _kernel(
         kda,
         "fused_recurrent_gated_delta_rule_fwd_kernel",
