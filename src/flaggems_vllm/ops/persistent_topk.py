@@ -48,7 +48,11 @@ if has_triton_tle(3, 6, 0):
     try:
         import triton.experimental.tle as tle_api
 
-        HAS_TLE = bool(tle_api.is_tle_supported(USED_TLE_PRIMITIVES))
+        HAS_TLE = (
+            bool(tle_api.is_tle_supported(USED_TLE_PRIMITIVES))
+            if hasattr(tle_api, "is_tle_supported")
+            else True
+        )
         if HAS_TLE:
             import triton.experimental.tle.language as tle
         else:

@@ -64,7 +64,11 @@ if has_triton_tle(3, 6, 0):
         import triton.experimental.tle as tle_api
 
         HAS_TLE = bool(
-            tle_api.is_tle_supported(TLE_TOP_K_PRIMITIVES)
+            (
+                tle_api.is_tle_supported(TLE_TOP_K_PRIMITIVES)
+                if hasattr(tle_api, "is_tle_supported")
+                else True
+            )
             and runtime.device.vendor_name != "hygon"
         )
         if HAS_TLE:
