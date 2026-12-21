@@ -19,7 +19,9 @@ Aligns with the KDA recompute_w_u_fwd interface in vLLM:
 Returns ``(w, u, None, kg)`` with exact low-precision truncation before matmul.
 Backend overrides live under:
   - ``flaggems_vllm.runtime.backend._ascend.FLA.recompute_w_u_fwd``
+  - ``flaggems_vllm.runtime.backend._hygon.FLA.recompute_w_u_fwd``
   - ``flaggems_vllm.runtime.backend._metax.FLA.recompute_w_u_fwd``
+  - ``flaggems_vllm.runtime.backend._thead.FLA.recompute_w_u_fwd``
 """
 
 import logging
@@ -144,6 +146,7 @@ def _prepare_indices(
     *,
     allow_inline_short: bool = False,
     allow_inline_long: bool = False,
+    allow_skip_single_indices: bool = False,
 ) -> Tuple[int, Optional[torch.Tensor], bool]:
     if cu_seqlens is None:
         if chunk_indices is not None:
@@ -175,6 +178,12 @@ def _prepare_indices(
         )
         if T and not chunk_indices.shape[0]:
             raise ValueError("nonempty input requires chunk_indices")
+        if (
+            allow_skip_single_indices
+            and N == 1
+            and chunk_indices.shape[0] == triton.cdiv(T, BT)
+        ):
+            return chunk_indices.shape[0], None, False
         return chunk_indices.shape[0], chunk_indices, False
 
     if N == 1:
@@ -228,6 +237,27 @@ def _packed_sequence_bounds(offsets, tokens, chunk, block: tl.constexpr):
         (start >= 0) & (start <= end) & (end <= tokens) & (chunk * block < end - start)
     )
     return start.to(tl.int32), end.to(tl.int32), valid
+
+
+@triton.jit
+def _inline_packed_long(offsets, token_count, chunk, N: tl.constexpr):
+    i = tl.arange(0, 8)
+    a = tl.load(offsets + i, i < N, other=0).to(tl.int32)
+    b = tl.load(offsets + i + 1, i < N, other=0).to(tl.int32)
+    counts = tl.cdiv(tl.maximum(b - a, 0), 64)
+    end_chunks = tl.cumsum(counts)
+    previous = end_chunks - counts
+    belongs = (chunk >= previous) & (chunk < end_chunks) & (i < N)
+    found = tl.sum(belongs.to(tl.int32), 0) == 1
+    start = tl.sum(tl.where(belongs, a, 0), 0)
+    end = tl.sum(tl.where(belongs, b, 0), 0)
+    local = chunk - tl.sum(tl.where(belongs, previous, 0), 0)
+    return (
+        start,
+        end,
+        local,
+        found & (start >= 0) & (end > start) & (end <= token_count),
+    )
 
 
 @libentry()

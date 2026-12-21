@@ -38,7 +38,10 @@ def is_cuda_available():
 CUDA_AVAILABLE = is_cuda_available()
 pytestmark = [
     pytest.mark.fp8_einsum,
-    pytest.mark.skipif(not CUDA_AVAILABLE, reason="requires NVIDIA Hopper or MUSA GPU"),
+    pytest.mark.skipif(
+        not CUDA_AVAILABLE and flaggems_vllm.vendor_name != "enflame",
+        reason="requires NVIDIA Hopper or MUSA GPU",
+    ),
 ]
 
 
@@ -469,6 +472,8 @@ def test_fp8_einsum_invalid_inputs(case):
 
 
 def vllm_fp8_einsum_reference():
+    if flaggems_vllm.vendor_name == "enflame":
+        pytest.skip("vLLM DeepGEMM fp8_einsum reference is unavailable on enflame GCU")
     if flaggems_vllm.vendor_name == "mthreads":
         from mate.deep_gemm import fp8_einsum as reference
 

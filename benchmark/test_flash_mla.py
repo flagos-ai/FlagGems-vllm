@@ -37,6 +37,7 @@ _NATIVE_MLA = {
     ),
     "thead": ("flash_mla",),
     "ascend": ("torch_npu",),
+    "iluvatar": ("ixformer",),
 }
 
 
@@ -76,6 +77,7 @@ class _SingleSetCache:
 
 _MLA_META_CACHE = _SingleSetCache()
 _FIA_SPLIT_CACHE = _SingleSetCache()
+_ILV_PAGE_CACHE = _SingleSetCache()
 
 
 def _paged_native_op(fn, meta_fn):
@@ -170,6 +172,65 @@ def _fia_native_op(
     return out[0].transpose(1, 2), out[1]
 
 
+def _ixformer_native_op(ixformer_mod):
+    """Adapt Iluvatar ixformer paged MLA (16-token pages) to the benchmark signature."""
+
+    def op(
+        q,
+        block_table,
+        blocked_k,
+        max_seqlen_pad,
+        block_size,
+        b,
+        s_q,
+        cache_seqlens,
+        h_q,
+        h_kv,
+        d,
+        dv,
+        causal,
+    ):
+        key = (b, block_table.shape[1], block_size)
+        tensors = (block_table, blocked_k)
+        state = _ILV_PAGE_CACHE.get(key, tensors)
+        if state is None:
+            # ixformer.vllm_paged_attention_mla requires 16-token pages; map
+            # larger pages (e.g. block_size=64) outside the timed region.
+            if block_size == 16:
+                bt_16 = block_table
+            else:
+                assert (
+                    block_size % 16 == 0
+                ), f"ixformer MLA requires 16-aligned block_size, got {block_size}"
+                ratio = block_size // 16
+                sub_offsets = torch.arange(
+                    ratio, device=block_table.device, dtype=block_table.dtype
+                )
+                bt_16 = (
+                    (block_table.unsqueeze(-1) * ratio + sub_offsets)
+                    .reshape(b, -1)
+                    .contiguous()
+                )
+            bk_16 = blocked_k.contiguous().view(-1, 16, d)
+            state = (bt_16, bk_16)
+            _ILV_PAGE_CACHE.set(key, tensors, state)
+            torch_device_fn.synchronize()
+        bt_16, bk_16 = state
+        out = torch.empty([b * s_q, h_q, dv], dtype=q.dtype, device=q.device)
+        ixformer_mod.vllm_paged_attention_mla(
+            out,
+            q.view(b * s_q, h_q, d),
+            bk_16,
+            1.0 / math.sqrt(d),
+            bt_16,
+            cache_seqlens,
+            max_seqlen_pad,
+        )
+        return out.view(b, s_q, h_q, dv)
+
+    return op
+
+
 def _native_baseline():
     """Vendor-native dense MLA decode baseline, or None when unavailable."""
     entry = _NATIVE_MLA.get(vendor_name)
@@ -190,6 +251,21 @@ def _native_baseline():
         except (ImportError, OSError, AttributeError) as exc:
             warnings.warn(
                 f"flash_mla benchmark: ascend native baseline unavailable ({exc!r}); "
+                "running without one, so latency_base/speedup stay empty.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return None
+
+    if vendor_name == "iluvatar":
+        try:
+            ixformer_mod = importlib.import_module(entry[0])
+            if not callable(getattr(ixformer_mod, "vllm_paged_attention_mla")):
+                raise AttributeError("vllm_paged_attention_mla is not callable")
+            return _ixformer_native_op(ixformer_mod)
+        except (ImportError, OSError, AttributeError) as exc:
+            warnings.warn(
+                f"flash_mla benchmark: iluvatar native baseline unavailable ({exc!r}); "
                 "running without one, so latency_base/speedup stay empty.",
                 RuntimeWarning,
                 stacklevel=2,
@@ -343,6 +419,7 @@ def test_flash_mla(monkeypatch):
         del probe_args
         _MLA_META_CACHE.clear()
         _FIA_SPLIT_CACHE.clear()
+        _ILV_PAGE_CACHE.clear()
         empty_cache = getattr(torch_device_fn, "empty_cache", None)
         if callable(empty_cache):
             empty_cache()

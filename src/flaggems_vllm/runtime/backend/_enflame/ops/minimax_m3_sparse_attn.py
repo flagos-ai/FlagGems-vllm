@@ -2,73 +2,436 @@
 # SPDX-License-Identifier: Apache-2.0
 """MiniMax M3 block-sparse GQA attention over a paged KV cache.
 
-This module is a thin dispatch layer over FlagAttention's
-``flag_attn.minimax_sparse_attention`` implementation, which owns the Triton
-kernels (TMA/TLE prefill, kv-outer CSR reuse, split-K decode plus LSE merge).
-Keeping a single implementation there avoids a second copy of the kernels
-drifting out of sync with it.
-
-Only the main-head attention consumer is exposed. The lightning indexer that
-produces ``topk_idx`` is a separate operator and is not wrapped here.
-
-Cache layout (vLLM packed pages, one sparse block == one 128-token KV page)::
+Triton kernels for Enflame GCU: a q-outer prefill kernel and an online-softmax
+decode kernel. Both consume vLLM's packed page layout and block contract:
 
     kv_cache:    [num_blocks, num_kv_heads, 128, 2 * head_dim]
                  K = [..., :head_dim]   V = [..., head_dim:]
     topk_idx:    [num_kv_heads, total_q, topk]   int32, -1 == hole
     block_table: [batch, max_blocks]             int32
 
-``flag_attn`` is an optional dependency: it is imported lazily so that merely
-importing ``flaggems_vllm`` never requires it, and an unsupported call raises
-``NotImplementedError`` rather than falling back to a torch implementation.
+One sparse block maps to exactly one KV page. Online softmax matches the
+vLLM reference numerically. Unsupported input raises ``NotImplementedError``
+with no torch compute fallback.
 """
 
-import functools
-import logging
-
 import torch
-
-logger = logging.getLogger(__name__)
-
-_FLAG_ATTN_HINT = (
-    "MiniMax M3 sparse attention requires FlagAttention. Install it from "
-    "https://github.com/flagos-ai/FlagAttention (it provides the "
-    "flag_attn.minimax_sparse_attention Triton kernels)."
-)
+import triton
+import triton.language as tl
 
 # One sparse block maps to exactly one KV page.
 SPARSE_BLOCK_SIZE = 128
 
+_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 _SUPPORTED_KV_DTYPES = (torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2)
 
+_KV_SCALE_NONE = 0
+_KV_SCALE_SCALAR = 1
+_KV_SCALE_PER_TOKEN_HEAD = 2
+_DECODE_TARGET_PROGRAMS = 48
 
-@functools.lru_cache(maxsize=1)
-def _backend():
-    """Import the FlagAttention MSA entry points once, on first real call.
 
-    Deferred so that importing this module (and therefore ``flaggems_vllm``)
-    has no hard dependency on FlagAttention and triggers no CUDA access.
-    """
-    try:
-        from flag_attn.minimax_sparse_attention import minimax_m3_sparse_attn as prefill
-        from flag_attn.minimax_sparse_attention import (
-            minimax_m3_sparse_attn_decode as decode,
+@triton.jit(do_not_specialize_on_alignment=["seq_lens", "prefix_lens"])
+def _gqa_sparse_fwd_kernel(
+    q_ptr,  # [total_q, num_heads, head_dim]
+    kv_cache_ptr,  # [num_blocks, num_kv_heads, 128, 2*head_dim]
+    k_scale_ptr,
+    v_scale_ptr,
+    t_ptr,  # topk_idx: [num_kv_heads, total_q, topk]
+    o_ptr,  # [total_q, num_heads, head_dim]
+    block_table_ptr,  # [batch, max_blocks]
+    cu_seqlens_q,
+    seq_lens,
+    prefix_lens,
+    num_kv_heads,
+    gqa_group_size,
+    head_dim,
+    max_topk,
+    sm_scale,
+    stride_qn,
+    stride_qh,
+    stride_qd,
+    stride_kv_blk,
+    stride_kv_h,
+    stride_kv_pos,
+    stride_kv_d,
+    stride_ks_h,
+    stride_ks_t,
+    stride_vs_h,
+    stride_vs_t,
+    stride_th,
+    stride_tn,
+    stride_tk,
+    stride_on,
+    stride_oh,
+    stride_od,
+    stride_bt_b,
+    BLOCK_SIZE_K: tl.constexpr,
+    BLOCK_SIZE_D: tl.constexpr,
+    BLOCK_SIZE_H: tl.constexpr,
+    USE_FP8: tl.constexpr,
+    KV_SCALE_MODE: tl.constexpr,
+):
+    pid_q = tl.program_id(0)
+    pid_kh = tl.program_id(1)
+    pid_b = tl.program_id(2)
+    pid_h = pid_kh * gqa_group_size
+    q_start = tl.load(cu_seqlens_q + pid_b)
+    q_len = tl.load(cu_seqlens_q + pid_b + 1) - q_start
+    if pid_q >= q_len:
+        return
+    seq_len = tl.load(seq_lens + pid_b)
+    prefix_len = tl.load(prefix_lens + pid_b)
+    q_abs = prefix_len + pid_q
+    valid_blocks = (q_abs + BLOCK_SIZE_K) // BLOCK_SIZE_K
+    real_topk = tl.minimum(max_topk, valid_blocks)
+    num_kv_blocks = (seq_len + BLOCK_SIZE_K - 1) // BLOCK_SIZE_K
+
+    bt_row = block_table_ptr + pid_b * stride_bt_b
+    off_n = tl.arange(0, BLOCK_SIZE_K)
+    off_d = tl.arange(0, BLOCK_SIZE_D)
+    off_h = tl.arange(0, BLOCK_SIZE_H)
+    d_mask = off_d < head_dim
+    h_mask = off_h < gqa_group_size
+    q = tl.load(
+        q_ptr
+        + (q_start + pid_q) * stride_qn
+        + (pid_h + off_h)[:, None] * stride_qh
+        + off_d[None, :] * stride_qd,
+        mask=h_mask[:, None] & d_mask[None, :],
+        other=0.0,
+    )
+    off_q = pid_q + prefix_len - off_n
+
+    m_i = tl.full((BLOCK_SIZE_H,), float("-inf"), dtype=tl.float32)
+    l_i = tl.zeros((BLOCK_SIZE_H,), dtype=tl.float32)
+    acc_o = tl.zeros((BLOCK_SIZE_H, BLOCK_SIZE_D), dtype=tl.float32)
+    idx_base = t_ptr + (q_start + pid_q) * stride_tn + pid_kh * stride_th
+    for i in tl.range(0, real_topk):
+        blk = tl.load(idx_base + i * stride_tk).to(tl.int32)
+        valid_blk = (blk >= 0) & (blk < num_kv_blocks)
+        safe_blk = tl.where(valid_blk, blk, 0)
+        c = safe_blk * BLOCK_SIZE_K
+        page = tl.load(bt_row + safe_blk).to(tl.int64)
+        pos = c + off_n
+        pos_mask = (pos < seq_len) & valid_blk
+        if USE_FP8:
+            k = tl.load(
+                kv_cache_ptr
+                + page * stride_kv_blk
+                + pid_kh * stride_kv_h
+                + off_d[:, None] * stride_kv_d
+                + off_n[None, :] * stride_kv_pos,
+                mask=d_mask[:, None] & pos_mask[None, :],
+                other=0.0,
+            )
+            k = k.to(q.dtype)
+            if KV_SCALE_MODE == 1:
+                k = (k * tl.load(k_scale_ptr)).to(q.dtype)
+            elif KV_SCALE_MODE == 2:
+                k_scale = tl.load(
+                    k_scale_ptr
+                    + pid_kh * stride_ks_h
+                    + (page * BLOCK_SIZE_K + off_n) * stride_ks_t,
+                    mask=pos_mask,
+                    other=1.0,
+                )
+                k = (k * k_scale[None, :]).to(q.dtype)
+        else:
+            k = tl.trans(
+                tl.load(
+                    kv_cache_ptr
+                    + page * stride_kv_blk
+                    + pid_kh * stride_kv_h
+                    + off_n[:, None] * stride_kv_pos
+                    + off_d[None, :] * stride_kv_d,
+                    mask=pos_mask[:, None] & d_mask[None, :],
+                    other=0.0,
+                )
+            )
+        v = tl.load(
+            kv_cache_ptr
+            + page * stride_kv_blk
+            + pid_kh * stride_kv_h
+            + off_n[:, None] * stride_kv_pos
+            + (head_dim + off_d[None, :]) * stride_kv_d,
+            mask=pos_mask[:, None] & d_mask[None, :],
+            other=0.0,
         )
-    except ImportError as exc:  # pragma: no cover - environment dependent
-        raise NotImplementedError(_FLAG_ATTN_HINT) from exc
-    return prefill, decode
+        if USE_FP8:
+            v = v.to(q.dtype)
+            if KV_SCALE_MODE == 1:
+                v = (v * tl.load(v_scale_ptr)).to(q.dtype)
+            elif KV_SCALE_MODE == 2:
+                v_scale = tl.load(
+                    v_scale_ptr
+                    + pid_kh * stride_vs_h
+                    + (page * BLOCK_SIZE_K + off_n) * stride_vs_t,
+                    mask=pos_mask,
+                    other=1.0,
+                )
+                v = (v * v_scale[:, None]).to(q.dtype)
+        qmask = (off_q[None, :] >= c) & pos_mask[None, :]
+        okf = qmask.to(tl.float32)
+        qk = tl.dot(q, k) * sm_scale
+        qk = qk * okf + (okf - 1.0) * 1e9
+        m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+        m_safe = tl.where(valid_blk, m_ij, 0.0)
+        p = tl.exp(qk - m_safe[:, None]) * okf
+        l_ij = tl.sum(p, axis=1)
+        alpha = tl.where(valid_blk, tl.exp(m_i - m_safe), 1.0)
+        acc_o = tl.dot(p.to(v.dtype), v, acc=acc_o * alpha[:, None])
+        l_i = l_i * alpha + l_ij
+        m_i = tl.where(valid_blk, m_safe, m_i)
+    acc_o = acc_o * (1.0 / l_i)[:, None]
+    tl.store(
+        o_ptr
+        + (q_start + pid_q) * stride_on
+        + (pid_h + off_h)[:, None] * stride_oh
+        + off_d[None, :] * stride_od,
+        acc_o.to(o_ptr.dtype.element_ty),
+        mask=h_mask[:, None] & d_mask[None, :],
+    )
+
+
+@triton.jit(do_not_specialize=["decode_query_len"])
+def _gqa_sparse_decode_kernel(
+    q_ptr,  # [total_q, num_heads, head_dim]
+    kv_cache_ptr,  # [num_blocks, num_kv_heads, 128, 2*head_dim]
+    k_scale_ptr,
+    v_scale_ptr,
+    t_ptr,  # topk_idx: [num_kv_heads, total_q, topk]
+    o_ptr,  # [total_q, num_heads, head_dim]
+    o_partial_ptr,  # [num_chunks, total_q, num_heads, head_dim]
+    lse_partial_ptr,  # [num_chunks, total_q, num_heads]
+    block_table_ptr,  # [num_reqs, max_blocks]
+    seq_lens,  # [num_reqs]
+    total_q,
+    num_heads,
+    gqa_group_size,
+    head_dim,
+    max_topk,
+    sm_scale,
+    decode_query_len,
+    stride_qn,
+    stride_qh,
+    stride_qd,
+    stride_kv_blk,
+    stride_kv_h,
+    stride_kv_pos,
+    stride_kv_d,
+    stride_ks_h,
+    stride_ks_t,
+    stride_vs_h,
+    stride_vs_t,
+    stride_th,
+    stride_tn,
+    stride_tk,
+    stride_on,
+    stride_oh,
+    stride_od,
+    stride_bt_b,
+    BLOCK_SIZE_K: tl.constexpr,
+    BLOCK_SIZE_H: tl.constexpr,
+    BLOCK_SIZE_D: tl.constexpr,
+    USE_FP8: tl.constexpr,
+    KV_SCALE_MODE: tl.constexpr,
+    NUM_TOPK_CHUNKS: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    MERGE: tl.constexpr,
+):
+    if MERGE:
+        m_pid_b = tl.program_id(0)
+        m_pid_h = tl.program_id(1)
+        m_off_d = tl.arange(0, BLOCK_SIZE_D)
+        m_off_c = tl.arange(0, NUM_TOPK_CHUNKS)
+        m_d_mask = m_off_d < head_dim
+        m_s_c_o = total_q * num_heads * head_dim
+        m_s_b_o = num_heads * head_dim
+        m_s_c_l = total_q * num_heads
+        m_s_b_l = num_heads
+        m_o_tile = tl.load(
+            o_partial_ptr
+            + m_off_c[:, None] * m_s_c_o
+            + m_pid_b * m_s_b_o
+            + m_pid_h * head_dim
+            + m_off_d[None, :],
+            mask=m_d_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        m_lse = tl.load(
+            lse_partial_ptr + m_off_c * m_s_c_l + m_pid_b * m_s_b_l + m_pid_h
+        )
+        m_lse_max = tl.max(m_lse, axis=0)
+        m_w = tl.exp(m_lse - m_lse_max)
+        m_w = m_w / tl.sum(m_w, axis=0)
+        m_out = tl.sum(m_o_tile * m_w[:, None], axis=0)
+        tl.store(
+            o_ptr + m_pid_b * stride_on + m_pid_h * stride_oh + m_off_d * stride_od,
+            m_out.to(o_ptr.dtype.element_ty),
+            mask=m_d_mask,
+        )
+        return
+    pid_bc = tl.program_id(0)
+    pid_kh = tl.program_id(1)
+    if SPLIT_K:
+        pid_b = pid_bc % total_q
+        pid_c = pid_bc // total_q
+    else:
+        pid_b = pid_bc
+        pid_c = 0
+    pid_h = pid_kh * gqa_group_size
+    req_id = pid_b // decode_query_len
+    q_offset = pid_b - req_id * decode_query_len
+    seq_len = tl.load(seq_lens + req_id)
+    query_pos = seq_len - decode_query_len + q_offset
+    kv_len = tl.maximum(query_pos + 1, 0)
+    num_blocks = (kv_len + BLOCK_SIZE_K - 1) // BLOCK_SIZE_K
+    real_topk = tl.minimum(max_topk, num_blocks)
+    if SPLIT_K:
+        chunk_size_topk = (max_topk + NUM_TOPK_CHUNKS - 1) // NUM_TOPK_CHUNKS
+        start_topk = pid_c * chunk_size_topk
+        end_topk = tl.minimum(start_topk + chunk_size_topk, real_topk)
+    else:
+        start_topk = 0
+        end_topk = real_topk
+
+    off_n = tl.arange(0, BLOCK_SIZE_K)
+    off_d = tl.arange(0, BLOCK_SIZE_D)
+    off_h = tl.arange(0, BLOCK_SIZE_H)
+    d_mask = off_d < head_dim
+    h_mask = off_h < gqa_group_size
+    q = tl.load(
+        q_ptr
+        + pid_b * stride_qn
+        + (pid_h + off_h)[:, None] * stride_qh
+        + off_d[None, :] * stride_qd,
+        mask=h_mask[:, None] & d_mask[None, :],
+        other=0.0,
+    )
+    idx_base = t_ptr + pid_kh * stride_th + pid_b * stride_tn
+    bt_row = block_table_ptr + req_id * stride_bt_b
+
+    m_i = tl.full((BLOCK_SIZE_H,), float("-inf"), dtype=tl.float32)
+    l_i = tl.zeros((BLOCK_SIZE_H,), dtype=tl.float32)
+    acc_o = tl.zeros((BLOCK_SIZE_H, BLOCK_SIZE_D), dtype=tl.float32)
+    for i in tl.range(start_topk, end_topk):
+        blk = tl.load(idx_base + i * stride_tk).to(tl.int32)
+        valid_blk = (blk >= 0) & (blk < num_blocks)
+        safe_blk = tl.where(valid_blk, blk, 0)
+        c = safe_blk * BLOCK_SIZE_K
+        page = tl.load(bt_row + safe_blk).to(tl.int64)
+        pos = c + off_n
+        pos_mask = (pos < kv_len) & valid_blk
+        if USE_FP8:
+            k = tl.load(
+                kv_cache_ptr
+                + page * stride_kv_blk
+                + pid_kh * stride_kv_h
+                + off_d[:, None] * stride_kv_d
+                + off_n[None, :] * stride_kv_pos,
+                mask=d_mask[:, None] & pos_mask[None, :],
+                other=0.0,
+            )
+            k = k.to(q.dtype)
+            if KV_SCALE_MODE == 1:
+                k = (k * tl.load(k_scale_ptr)).to(q.dtype)
+            elif KV_SCALE_MODE == 2:
+                k_scale = tl.load(
+                    k_scale_ptr
+                    + pid_kh * stride_ks_h
+                    + (page * BLOCK_SIZE_K + off_n) * stride_ks_t,
+                    mask=pos_mask,
+                    other=1.0,
+                )
+                k = (k * k_scale[None, :]).to(q.dtype)
+        else:
+            k = tl.trans(
+                tl.load(
+                    kv_cache_ptr
+                    + page * stride_kv_blk
+                    + pid_kh * stride_kv_h
+                    + off_n[:, None] * stride_kv_pos
+                    + off_d[None, :] * stride_kv_d,
+                    mask=pos_mask[:, None] & d_mask[None, :],
+                    other=0.0,
+                )
+            )
+        v = tl.load(
+            kv_cache_ptr
+            + page * stride_kv_blk
+            + pid_kh * stride_kv_h
+            + off_n[:, None] * stride_kv_pos
+            + (head_dim + off_d[None, :]) * stride_kv_d,
+            mask=pos_mask[:, None] & d_mask[None, :],
+            other=0.0,
+        )
+        if USE_FP8:
+            v = v.to(q.dtype)
+            if KV_SCALE_MODE == 1:
+                v = (v * tl.load(v_scale_ptr)).to(q.dtype)
+            elif KV_SCALE_MODE == 2:
+                v_scale = tl.load(
+                    v_scale_ptr
+                    + pid_kh * stride_vs_h
+                    + (page * BLOCK_SIZE_K + off_n) * stride_vs_t,
+                    mask=pos_mask,
+                    other=1.0,
+                )
+                v = (v * v_scale[:, None]).to(q.dtype)
+        okf = pos_mask[None, :].to(tl.float32)
+        qk = tl.dot(q, k) * sm_scale
+        qk = qk * okf + (okf - 1.0) * 1e9
+        m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+        m_safe = tl.where(valid_blk, m_ij, 0.0)
+        p = tl.exp(qk - m_safe[:, None]) * okf
+        l_ij = tl.sum(p, axis=1)
+        alpha = tl.where(valid_blk, tl.exp(m_i - m_safe), 1.0)
+        acc_o = tl.dot(p.to(v.dtype), v, acc=acc_o * alpha[:, None])
+        l_i = l_i * alpha + l_ij
+        m_i = tl.where(valid_blk, m_safe, m_i)
+    scale = tl.where(
+        l_i > 0.0,
+        1.0 / tl.where(l_i > 0.0, l_i, 1.0),
+        tl.where(m_i > float("-inf"), float("inf"), 0.0),
+    )
+    acc_o = acc_o * scale[:, None]
+    if SPLIT_K:
+        s_c_o = total_q * num_heads * head_dim
+        s_b_o = num_heads * head_dim
+        tl.store(
+            o_partial_ptr
+            + pid_c * s_c_o
+            + pid_b * s_b_o
+            + (pid_h + off_h)[:, None] * head_dim
+            + off_d[None, :],
+            acc_o.to(o_partial_ptr.dtype.element_ty),
+            mask=h_mask[:, None] & d_mask[None, :],
+        )
+        s_c_l = total_q * num_heads
+        lse_i = tl.where(
+            l_i > 0.0,
+            m_i + tl.log(tl.where(l_i > 0.0, l_i, 1.0)),
+            float("-inf"),
+        )
+        tl.store(
+            lse_partial_ptr + pid_c * s_c_l + pid_b * num_heads + pid_h + off_h,
+            lse_i,
+            mask=h_mask,
+        )
+    else:
+        tl.store(
+            o_ptr
+            + pid_b * stride_on
+            + (pid_h + off_h)[:, None] * stride_oh
+            + off_d[None, :] * stride_od,
+            acc_o.to(o_ptr.dtype.element_ty),
+            mask=h_mask[:, None] & d_mask[None, :],
+        )
 
 
 def is_available() -> bool:
-    """Whether the FlagAttention backend can be imported.
-
-    Intended for callers and tests that need to probe support without
-    provoking ``NotImplementedError``.
-    """
-    try:
-        _backend()
-    except NotImplementedError:
-        return False
+    """Whether the GCU Triton kernel backend is available."""
     return True
 
 
@@ -96,8 +459,8 @@ def _check_common(q, kv_cache, topk_idx, block_table, output, num_kv_heads, sm_s
     num_heads = q.shape[1]
     if num_heads % num_kv_heads:
         raise ValueError("num_heads must be divisible by num_kv_heads")
-    if q.device.type != "cuda":
-        raise NotImplementedError("MiniMax M3 sparse attention requires a CUDA device")
+    if q.device.type not in ("cuda", "gcu"):
+        raise NotImplementedError("MiniMax M3 sparse attention requires a GCU device")
     if q.requires_grad or kv_cache.requires_grad:
         raise NotImplementedError("MiniMax M3 sparse attention is inference only")
     head_dim = q.shape[-1]
@@ -152,6 +515,34 @@ def _check_scales(q, k_scale, v_scale):
             raise ValueError(f"{name} must be on the same device as q")
 
 
+def _kv_scale_args(output, num_kv_heads, k_scale, v_scale):
+    if k_scale is None and v_scale is None:
+        return output, output, 0, 0, 0, 0, _KV_SCALE_NONE
+    if k_scale.numel() == 1 and v_scale.numel() == 1:
+        return k_scale, v_scale, 0, 0, 0, 0, _KV_SCALE_SCALAR
+    if k_scale.dim() == 2 and v_scale.dim() == 2:
+        if k_scale.shape[0] != num_kv_heads or v_scale.shape[0] != num_kv_heads:
+            raise ValueError(
+                "per-token/head KV scales must have shape "
+                f"[{num_kv_heads}, max_kv_tokens]"
+            )
+        if k_scale.shape != v_scale.shape:
+            raise ValueError("k_scale and v_scale must have matching shapes")
+        return (
+            k_scale,
+            v_scale,
+            k_scale.stride(0),
+            k_scale.stride(1),
+            v_scale.stride(0),
+            v_scale.stride(1),
+            _KV_SCALE_PER_TOKEN_HEAD,
+        )
+    raise ValueError(
+        "MiniMax-M3 sparse attention supports scalar KV scales or "
+        "[num_kv_heads, max_kv_tokens] per-token/head scales"
+    )
+
+
 def minimax_m3_sparse_attn(
     q,
     kv_cache,
@@ -170,8 +561,7 @@ def minimax_m3_sparse_attn(
     """Block-sparse GQA prefill attention over the selected blocks.
 
     Writes into ``output`` and returns it. ``block_size_q == 1``: every query
-    token carries its own selected-block list. FlagAttention picks the kernel
-    (q-outer TMA/TLE, or the kv-outer CSR path on long BF16 prompts).
+    token carries its own selected-block list.
 
     Args:
         q: ``[total_q, num_heads, head_dim]`` BF16.
@@ -188,8 +578,8 @@ def minimax_m3_sparse_attn(
         k_scale, v_scale: optional paired FP32 scale tensors for FP8 KV.
 
     Raises:
-        NotImplementedError: unsupported dtype/layout/device, or FlagAttention
-            is not installed. There is no torch compute fallback.
+        NotImplementedError: unsupported dtype/layout/device. There is no
+            torch compute fallback.
     """
     _check_common(q, kv_cache, topk_idx, block_table, output, num_kv_heads, sm_scale)
     _check_scales(q, k_scale, v_scale)
@@ -218,21 +608,66 @@ def minimax_m3_sparse_attn(
         return output
     if max_query_len == 0:
         raise ValueError("non-empty q requires a positive max_query_len")
-    prefill, _ = _backend()
-    prefill(
+    _, num_heads, head_dim = q.shape
+    gqa_group_size = num_heads // num_kv_heads
+    topk = topk_idx.shape[-1]
+    use_fp8 = kv_cache.dtype in _FP8_DTYPES
+    (
+        k_scale_arg,
+        v_scale_arg,
+        stride_ks_h,
+        stride_ks_t,
+        stride_vs_h,
+        stride_vs_t,
+        kv_scale_mode,
+    ) = (
+        _kv_scale_args(output, num_kv_heads, k_scale, v_scale)
+        if use_fp8
+        else (output, output, 0, 0, 0, 0, _KV_SCALE_NONE)
+    )
+    block_size_d = triton.next_power_of_2(head_dim)
+    block_size_h = triton.next_power_of_2(gqa_group_size)
+    grid = (max_query_len, num_kv_heads, batch)
+    _gqa_sparse_fwd_kernel[grid](
         q,
         kv_cache,
+        k_scale_arg,
+        v_scale_arg,
         topk_idx,
+        output,
         block_table,
         cu_seqlens_q,
         seq_lens,
         prefix_lens,
-        max_query_len,
         num_kv_heads,
-        sm_scale,
-        output,
-        k_scale,
-        v_scale,
+        gqa_group_size,
+        head_dim,
+        topk,
+        float(sm_scale),
+        q.stride(0),
+        q.stride(1),
+        q.stride(2),
+        kv_cache.stride(0),
+        kv_cache.stride(1),
+        kv_cache.stride(2),
+        kv_cache.stride(3),
+        stride_ks_h,
+        stride_ks_t,
+        stride_vs_h,
+        stride_vs_t,
+        topk_idx.stride(0),
+        topk_idx.stride(1),
+        topk_idx.stride(2),
+        output.stride(0),
+        output.stride(1),
+        output.stride(2),
+        block_table.stride(0),
+        BLOCK_SIZE_K=SPARSE_BLOCK_SIZE,
+        BLOCK_SIZE_D=block_size_d,
+        BLOCK_SIZE_H=block_size_h,
+        USE_FP8=use_fp8,
+        KV_SCALE_MODE=kv_scale_mode,
+        num_warps=1,
     )
     return output
 
@@ -250,12 +685,10 @@ def minimax_m3_sparse_attn_decode(
     k_scale=None,
     v_scale=None,
 ):
-    """Block-sparse GQA decode attention (split-K over the selected blocks).
+    """Block-sparse GQA decode attention over the selected blocks.
 
-    Writes into ``output`` and returns it. Decode parallelizes over the
-    selected-block dimension instead of the query dimension, since one query
-    token per request leaves the prefill kernels idle. FlagAttention chooses
-    the chunk count and whether the LSE merge is needed.
+    Writes into ``output`` and returns it. Online softmax over the selected
+    blocks per query token and KV head.
 
     Args:
         q: ``[total_q, num_heads, head_dim]`` BF16, with
@@ -271,8 +704,8 @@ def minimax_m3_sparse_attn_decode(
         k_scale, v_scale: optional paired FP32 scale tensors for FP8 KV.
 
     Raises:
-        NotImplementedError: unsupported dtype/layout/device, or FlagAttention
-            is not installed. There is no torch compute fallback.
+        NotImplementedError: unsupported dtype/layout/device. There is no
+            torch compute fallback.
     """
     _check_common(q, kv_cache, topk_idx, block_table, output, num_kv_heads, sm_scale)
     _check_scales(q, k_scale, v_scale)
@@ -292,18 +725,93 @@ def minimax_m3_sparse_attn_decode(
         raise ValueError("total_q must equal num_reqs * decode_query_len")
     if q.shape[0] == 0:
         return output
-    _, decode = _backend()
-    decode(
-        q,
-        kv_cache,
-        topk_idx,
-        block_table,
-        seq_lens,
-        num_kv_heads,
-        sm_scale,
-        output,
-        decode_query_len,
-        k_scale,
-        v_scale,
+    total_q, num_heads, head_dim = q.shape
+    gqa_group_size = num_heads // num_kv_heads
+    topk = topk_idx.shape[-1]
+    use_fp8 = kv_cache.dtype in _FP8_DTYPES
+    (
+        k_scale_arg,
+        v_scale_arg,
+        stride_ks_h,
+        stride_ks_t,
+        stride_vs_h,
+        stride_vs_t,
+        kv_scale_mode,
+    ) = (
+        _kv_scale_args(output, num_kv_heads, k_scale, v_scale)
+        if use_fp8
+        else (output, output, 0, 0, 0, 0, _KV_SCALE_NONE)
     )
+    block_size_d = triton.next_power_of_2(head_dim)
+    block_size_h = max(16, triton.next_power_of_2(gqa_group_size))
+    base_programs = total_q * num_kv_heads
+    num_chunks = 1
+    if topk >= 2 and base_programs < _DECODE_TARGET_PROGRAMS:
+        want = min(topk, _DECODE_TARGET_PROGRAMS // base_programs)
+        if want >= 2:
+            num_chunks = 1 << (want.bit_length() - 1)
+    if num_chunks > 1:
+        o_partial = torch.empty(
+            num_chunks, total_q, num_heads, head_dim, dtype=q.dtype, device=q.device
+        )
+        lse_partial = torch.empty(
+            num_chunks, total_q, num_heads, dtype=torch.float32, device=q.device
+        )
+    else:
+        o_partial = output
+        lse_partial = output
+
+    def _launch(grid, split_k, merge):
+        _gqa_sparse_decode_kernel[grid](
+            q,
+            kv_cache,
+            k_scale_arg,
+            v_scale_arg,
+            topk_idx,
+            output,
+            o_partial,
+            lse_partial,
+            block_table,
+            seq_lens,
+            total_q,
+            num_heads,
+            gqa_group_size,
+            head_dim,
+            topk,
+            float(sm_scale),
+            decode_query_len,
+            q.stride(0),
+            q.stride(1),
+            q.stride(2),
+            kv_cache.stride(0),
+            kv_cache.stride(1),
+            kv_cache.stride(2),
+            kv_cache.stride(3),
+            stride_ks_h,
+            stride_ks_t,
+            stride_vs_h,
+            stride_vs_t,
+            topk_idx.stride(0),
+            topk_idx.stride(1),
+            topk_idx.stride(2),
+            output.stride(0),
+            output.stride(1),
+            output.stride(2),
+            block_table.stride(0),
+            BLOCK_SIZE_K=SPARSE_BLOCK_SIZE,
+            BLOCK_SIZE_H=block_size_h,
+            BLOCK_SIZE_D=block_size_d,
+            USE_FP8=use_fp8,
+            KV_SCALE_MODE=kv_scale_mode,
+            NUM_TOPK_CHUNKS=num_chunks,
+            SPLIT_K=split_k,
+            MERGE=merge,
+            num_warps=1,
+        )
+
+    if num_chunks > 1:
+        _launch((total_q * num_chunks, num_kv_heads), True, False)
+        _launch((total_q, num_heads), False, True)
+    else:
+        _launch((total_q, num_kv_heads), False, False)
     return output
