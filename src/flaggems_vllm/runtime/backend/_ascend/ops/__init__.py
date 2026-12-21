@@ -180,6 +180,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.mhc_pre import npu_mhc_pre_clamp_
 from flaggems_vllm.runtime.backend._ascend.ops.mhc_pre_broadcast import (
     mhc_pre_broadcast,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.mhc_shifted_post_pre import (
+    mhc_shifted_post_pre,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.minimax_qknorm_rope_cache import (
     minimax_qknorm_rope_cache,
 )
@@ -248,6 +251,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.scatter_conv_state import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.scatter_kda_state import (
     scatter_kda_state,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.select_candidate_blocks_cooperative import (
+    select_candidate_blocks_cooperative,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.silu_and_mul_quant import (
     silu_and_mul_quant,
@@ -381,6 +387,7 @@ __all__ = [
     "megamoe",
     "mhc_post",
     "mhc_pre_broadcast",
+    "mhc_shifted_post_pre",
     "minimax_qknorm_rope_cache",
     "npu_mhc_pre_clamp_sinkhorn",
     "pack_seq_triton",
@@ -412,6 +419,7 @@ __all__ = [
     "scaled_int8_quant",
     "scatter_conv_state",
     "scatter_kda_state",
+    "select_candidate_blocks_cooperative",
     "silu_and_mul_quant",
     "silu_and_mul_quant_out",
     "silu_and_mul_with_clamp",
