@@ -172,6 +172,9 @@ jobs:
       - id: wait-for-triage
         name: wait for triage
         if: github.event_name == 'pull_request'
+        # Triage now runs via workflow_run with main's head_sha; cap this
+        # legacy wait so preprocess does not hit its 10-minute job timeout.
+        timeout-minutes: 1
         uses: ArcticLampyrid/action-wait-for-workflow@ff297b23789206858260877c4b83026d90c6db8c  # v1.3.0
         with:
           workflow: .github/workflows/triage.yaml
