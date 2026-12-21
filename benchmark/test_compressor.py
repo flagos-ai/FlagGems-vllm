@@ -47,13 +47,18 @@ class CompressorBenchmark(base.GenericBenchmark):
 
 @pytest.mark.compressor
 @pytest.mark.skipif(
-    not HAS_VLLM_ASCEND or flaggems_vllm.vendor_name != "ascend",
+    flaggems_vllm.vendor_name != "enflame"
+    and (not HAS_VLLM_ASCEND or flaggems_vllm.vendor_name != "ascend"),
     reason="compressor benchmark needs the ascend vendor and the vllm-ascend AscendC baseline",
 )
 def test_compressor():
-    if not vllm_ascend_utils.enable_custom_op():
-        pytest.skip("vllm-ascend custom operators are unavailable")
-    baseline = torch.ops._C_ascend.compressor
+    if flaggems_vllm.vendor_name == "enflame":
+        # enflame has no vllm-ascend AscendC baseline; measure FlagGems latency only.
+        baseline = None
+    else:
+        if not vllm_ascend_utils.enable_custom_op():
+            pytest.skip("vllm-ascend custom operators are unavailable")
+        baseline = torch.ops._C_ascend.compressor
 
     bench = CompressorBenchmark(
         op_name="compressor",

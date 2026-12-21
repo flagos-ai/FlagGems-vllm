@@ -22,7 +22,8 @@ from tests.test_compute_slot_mappings import HAS_UPSTREAM, _upstream_slot_kernel
 
 from . import base
 
-torch_npu = pytest.importorskip("torch_npu")
+if flaggems_vllm.vendor_name != "enflame":
+    torch_npu = pytest.importorskip("torch_npu")
 
 # Production context: GLM-5.3-Flash-W8A8 serving profile (random 16k-in /
 # 1k-out @ 4-way concurrency, TP16 + EP16, MTP spec=3).  Shape source:
@@ -89,6 +90,10 @@ def _torch_ref(num, maxtok, qsl, nreq, pos, btab, bs):
         torch.arange(nreq, device=qsl.device), qsl[1:] - qsl[:-1]
     )
     p = pos.to(torch.int64)
+    if flaggems_vllm.vendor_name == "enflame":
+        n = min(num, maxtok)
+        out[:n] = btab[rows[:n], p[:n] // bs].to(torch.int64) * bs + (p[:n] % bs)
+        return out
     out[:num] = btab[rows, p // bs].to(torch.int64) * bs + (p % bs)
     return out
 
@@ -117,7 +122,10 @@ def _upstream(num, maxtok, qsl, nreq, pos, btab, bs):
 
 
 @pytest.mark.compute_slot_mappings
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="targets Ascend")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend" and flaggems_vllm.vendor_name != "enflame",
+    reason="targets Ascend",
+)
 def test_slot_mapping_perf():
     torch_op = _upstream if HAS_UPSTREAM else _torch_ref
     SlotMappingBenchmark(

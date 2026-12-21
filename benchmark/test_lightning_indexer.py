@@ -39,11 +39,6 @@ from tests.lightning_indexer_hygon_utils import (
 
 from . import base
 
-pytestmark = pytest.mark.skipif(
-    flaggems_vllm.vendor_name not in {"ascend", "hygon"},
-    reason="requires Ascend or Hygon",
-)
-
 _FALLBACK_WARNED = False
 
 
@@ -125,5 +120,10 @@ class LightningIndexerPerfBenchmark(base.Benchmark):
 
 
 @pytest.mark.lightning_indexer
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in {"ascend", "hygon"}
+    and flaggems_vllm.vendor_name != "enflame",
+    reason="requires Ascend or Hygon",
+)
 def test_lightning_indexer_perf():
     LightningIndexerPerfBenchmark().run()

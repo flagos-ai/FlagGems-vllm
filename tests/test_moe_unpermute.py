@@ -180,6 +180,8 @@ def _torch_reference_device_api(device_fn, is_nvidia):
         return _TorchReferenceNamespaceProxy(device_fn, CUDAGraph=device_fn.MUSAGraph)
     if hasattr(device_fn, "NPUGraph"):
         return _TorchReferenceNamespaceProxy(device_fn, CUDAGraph=device_fn.NPUGraph)
+    if gems.vendor_name == "enflame" and hasattr(device_fn, "GCUGraph"):
+        return _TorchReferenceNamespaceProxy(device_fn, CUDAGraph=device_fn.GCUGraph)
     return device_fn
 
 
@@ -575,6 +577,12 @@ def _indexed_device():
 
 
 def _filled_activation(shape, value, dtype):
+    if gems.vendor_name == "enflame" and dtype in (
+        torch.float8_e4m3fn,
+        torch.float8_e5m2,
+    ):
+        # GCU fill_ has no FP8 kernel; materialize on CPU then copy.
+        return torch.full(shape, value, dtype=dtype, device="cpu").to(_TEST_DEVICE)
     device = (
         "cpu"
         if gems.vendor_name == "ascend"
@@ -610,6 +618,24 @@ def _platform_reference_adapters(monkeypatch):
             permute_workload, "_uses_portable_inputs", lambda device: True
         )
     _torch_reference_install_input_fixtures(monkeypatch)
+    if gems.vendor_name == "enflame":
+        # Build upstream routing fixtures on CPU; GCU has no CUDA vLLM path.
+        from baseline import moe_permute as permute_workload
+
+        monkeypatch.setattr(
+            permute_workload, "_uses_portable_inputs", lambda device: True
+        )
+        # Use the CPU permutation reference for fixtures; the unpermute
+        # candidate stays live.
+        monkeypatch.setattr(gems, "moe_permute", _torch_moe_permute_reference)
+        monkeypatch.setattr(
+            sys.modules[__name__], "moe_permute", _torch_moe_permute_reference
+        )
+        monkeypatch.setattr(
+            gems,
+            "MoEPermuteScratch",
+            _TorchReferenceTypes.MoEPermuteScratch,
+        )
     if gems.vendor_name in ("metax", "hygon"):
         # Use CPU permutation to build expert-output fixtures independently
         # of the accelerator permute kernel. The unpermute candidate stays live.
@@ -728,7 +754,10 @@ def test_permute_expert_unpermute(dtype, topk, routes):
     y, _, offsets, inv, _ = moe_permute(x, None, ids, 16, 4, mapping)
     # A simple token-wise expert transformation; poison unread remote rows.
     valid = offsets[-1].item()
-    if gems.vendor_name == "ascend":
+    if gems.vendor_name == "ascend" or (
+        gems.vendor_name == "enflame"
+        and dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+    ):
         y_cpu = y.cpu()
         y_cpu[:valid] = (y_cpu[:valid].float() * 0.5 + 1).to(dtype)
         y_cpu[valid:] = 0 if dtype == torch.uint8 else float("nan")
@@ -1422,7 +1451,13 @@ def test_acceptance_grid_contract_and_matching(custom_model, tmp_path, monkeypat
     bindings = workload.grid(path)
     assert len(bindings) == 3 + (54 if custom_model else 12)
     assert bindings == workload.grid()  # CLI/environment and direct use agree.
-    with open("benchmark/core_shapes.yaml") as stream:
+    shapes_path = "benchmark/core_shapes.yaml"
+    if gems.vendor_name == "enflame":
+        # run_tests.py invokes pytest from tests/; resolve the repo-root file.
+        shapes_path = str(
+            Path(__file__).resolve().parents[1] / "benchmark/core_shapes.yaml"
+        )
+    with open(shapes_path) as stream:
         shapes = yaml.safe_load(stream)["moe_unpermute"]["shapes"]
     assert [list(b["shape"]) for b in bindings if "mode" not in b] == shapes
     expected_rows = Counter()

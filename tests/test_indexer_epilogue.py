@@ -19,9 +19,10 @@ import flaggems_vllm
 
 from .conftest import QUICK_MODE
 
-torch_npu = pytest.importorskip("torch_npu")
+if flaggems_vllm.vendor_name != "enflame":
+    torch_npu = pytest.importorskip("torch_npu")
 
-DEVICE = "npu"
+DEVICE = "gcu" if flaggems_vllm.vendor_name == "enflame" else "npu"
 KPOOL = 4
 POOL_TOPK = 512
 
@@ -50,7 +51,7 @@ FULL_CASES = (
 CASES = (FULL_CASES[0], FULL_CASES[2]) if QUICK_MODE else FULL_CASES
 
 pytestmark = pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend",
+    flaggems_vllm.vendor_name not in ("ascend", "enflame"),
     reason="the optimized indexer epilogue targets Ascend",
 )
 
@@ -114,7 +115,10 @@ def test_indexer_epilogue_accuracy(rows, pools, pos_base):
     positions = (torch.arange(rows) + pos_base).to(torch.int64).to(DEVICE)
     expected = _official_epilogue(tv, pid, positions)
     actual = flaggems_vllm.indexer_epilogue(tv, pid, positions, 0, POOL_TOPK, KPOOL)
-    torch.npu.synchronize()
+    if flaggems_vllm.vendor_name == "enflame":
+        flaggems_vllm.runtime.torch_device_fn.synchronize()
+    else:
+        torch.npu.synchronize()
     assert torch.equal(actual, expected)
 
 
@@ -126,7 +130,10 @@ def test_indexer_epilogue_pool_out():
         tv, pid, positions, 0, POOL_TOPK, KPOOL, pool_out=True
     )
     assert out.shape == (64, 1, POOL_TOPK + 1)
-    torch.npu.synchronize()
+    if flaggems_vllm.vendor_name == "enflame":
+        flaggems_vllm.runtime.torch_device_fn.synchronize()
+    else:
+        torch.npu.synchronize()
     # pair-leader contract applies to the topk columns only: within the first
     # POOL_TOPK columns a valid id must never follow a -1 (the consumer stops
     # scanning at the first -1).  The trailing tail-pool column is always

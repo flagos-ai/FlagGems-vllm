@@ -351,12 +351,34 @@ def test_megagate_context_close_releases_host_state() -> None:
 def test_megagate_prepares_exact_plans_and_caches_device_capability(
     monkeypatch,
 ) -> None:
+    if flaggems_vllm.vendor_name == "enflame":
+
+        class Device:
+            type = "cuda"
+            index = 0
+
+            def __hash__(self):
+                return hash((self.type, self.index))
+
+            def __eq__(self, other):
+                return isinstance(other, Device) and (self.type, self.index) == (
+                    other.type,
+                    other.index,
+                )
+
+            def __repr__(self):
+                return "device(type='cuda', index=0)"
+
     class Tensor:
         def __init__(self, shape):
             self.shape = shape
             self.ndim = len(shape)
             self.dtype = torch.bfloat16
-            self.device = torch.device("cuda", 0)
+            self.device = (
+                Device()
+                if flaggems_vllm.vendor_name == "enflame"
+                else torch.device("cuda", 0)
+            )
 
     capability_queries = []
     plans = []

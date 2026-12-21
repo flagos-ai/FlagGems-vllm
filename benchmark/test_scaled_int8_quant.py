@@ -14,11 +14,25 @@
 
 import pytest
 import torch
-from vllm._custom_ops import scaled_int8_quant as vllm_scaled_int8_quant
 
 import flaggems_vllm
 
-from . import base
+if flaggems_vllm.vendor_name == "enflame":
+    pytest.importorskip("zmq", reason="enflame: vllm._custom_ops requires pyzmq")
+
+try:
+    from vllm._custom_ops import (  # noqa: E402
+        scaled_int8_quant as vllm_scaled_int8_quant,
+    )
+except ImportError as exc:
+    if flaggems_vllm.vendor_name != "enflame":
+        raise
+    pytest.skip(
+        f"enflame: vllm._custom_ops import unavailable ({exc})",
+        allow_module_level=True,
+    )
+
+from . import base  # noqa: E402
 
 NUM_TOKENS = [1, 64, 512, 2048, 4096]
 HIDDEN_SIZES = [512, 1024, 4096, 5120, 8192, 13824]

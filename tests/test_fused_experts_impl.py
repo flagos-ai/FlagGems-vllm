@@ -18,14 +18,26 @@ from math import ceil
 
 import pytest
 import torch
-from vllm.model_executor.layers.fused_moe.fused_moe import (
-    fused_experts_impl as vllm_fused_experts_impl,
-)
 
 import flaggems_vllm
 from flaggems_vllm.runtime import torch_device_fn
 
-from .conftest import QUICK_MODE
+if flaggems_vllm.vendor_name == "enflame":
+    pytest.importorskip("zmq", reason="enflame: vllm runtime requires pyzmq")
+
+try:
+    from vllm.model_executor.layers.fused_moe.fused_moe import (  # noqa: E402
+        fused_experts_impl as vllm_fused_experts_impl,
+    )
+except ImportError as exc:
+    if flaggems_vllm.vendor_name != "enflame":
+        raise
+    pytest.skip(
+        f"enflame: vllm fused_moe import unavailable ({exc})",
+        allow_module_level=True,
+    )
+
+from .conftest import QUICK_MODE  # noqa: E402
 
 random.seed(42)
 
@@ -399,6 +411,12 @@ def test_fused_moe_vs_ref(config, dtype):
 @pytest.mark.parametrize("dtype", _VLLM_REF_DTYPES)
 def test_fused_moe_vs_vllm(config, dtype):
     """Test FlagGems fused_moe against the vLLM reference implementation."""
+    if flaggems_vllm.vendor_name == "enflame":
+        pytest.skip(
+            "enflame: vLLM fused_experts_impl reference requires vllm._C ops "
+            "(_moe_C.moe_align_block_size) and platform get_device_name(), both "
+            "unavailable in the enflame image"
+        )
     num_tokens, num_experts, hidden_size, intermediate_size, topk = config
     device = flaggems_vllm.device
 

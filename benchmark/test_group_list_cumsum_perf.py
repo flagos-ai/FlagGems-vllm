@@ -32,6 +32,7 @@ from . import base
 
 ON_ASCEND = flaggems_vllm.vendor_name == "ascend"
 ON_HYGON = flaggems_vllm.vendor_name == "hygon"
+ON_ENFLAME = flaggems_vllm.vendor_name == "enflame"
 if ON_ASCEND:
     torch_npu = pytest.importorskip("torch_npu")
 
@@ -87,8 +88,8 @@ def _official(x):
 
 @pytest.mark.group_list_cumsum
 @pytest.mark.skipif(
-    not (ON_ASCEND or ON_HYGON),
-    reason="the optimized group-list cumsum targets Ascend and Hygon",
+    not (ON_ASCEND or ON_HYGON or ON_ENFLAME),
+    reason="the optimized group-list cumsum targets Ascend, Hygon and Enflame",
 )
 def test_group_list_cumsum_perf():
     benchmark = GroupListCumsumBenchmark(

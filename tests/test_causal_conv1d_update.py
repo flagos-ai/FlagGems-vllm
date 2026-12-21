@@ -29,9 +29,9 @@ import pytest
 
 torch = pytest.importorskip("torch")
 pytest.importorskip("triton")
+import flaggems_vllm  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
 
-import flaggems_vllm  # noqa: E402
 from baseline import native_api  # noqa: E402
 
 try:
@@ -49,6 +49,7 @@ _IS_ASCEND = (
     and torch.npu.is_available()
 )
 _IS_HYGON = flaggems_vllm.vendor_name == "hygon" and torch.cuda.is_available()
+_IS_ENFLAME = flaggems_vllm.vendor_name == "enflame"
 
 device = "npu" if _IS_ASCEND else flaggems_vllm.device
 PAD_SLOT_ID = -1
@@ -138,14 +139,15 @@ def _load_vllm_ascend_ref():
 VLLM_ASCEND_UPDATE = _load_vllm_ascend_ref()
 # Platform-isolated: AscendC/vllm-ascend on Ascend, vLLM's own op elsewhere.
 NATIVE_UPDATE, NATIVE_UPDATE_SOURCE = (
-    native_api.causal_conv1d_update() if _IS_ASCEND else (None, None)
+    native_api.causal_conv1d_update() if _IS_ASCEND or _IS_ENFLAME else (None, None)
 )
 REF_SOURCES = ["torch"] + (["native"] if NATIVE_UPDATE is not None else [])
 
 
 @pytest.mark.causal_conv1d_update
 @pytest.mark.skipif(
-    not _IS_ASCEND, reason="causal_conv1d_update Ascend test requires an Ascend NPU"
+    not (_IS_ASCEND or _IS_ENFLAME),
+    reason="causal_conv1d_update Ascend test requires an Ascend NPU or GCU",
 )
 @pytest.mark.parametrize("ref_source", REF_SOURCES)
 @pytest.mark.parametrize("itype", ITYPES)
@@ -241,6 +243,18 @@ def test_causal_conv1d_update_with_batch_gather(
             except RuntimeError as exc:
                 pytest.skip(f"vendor causal_conv1d rejects this case: {exc}")
             native_state = native_states.transpose(1, 2)
+        elif flaggems_vllm.vendor_name == "enflame":
+            # vLLM's Triton update expects x as (batch, dim, seqlen) and skips
+            # padded entries equal to null_block_id.
+            out_ref = NATIVE_UPDATE(
+                native_x.transpose(1, 2),
+                native_state,
+                weight,
+                bias,
+                activation=activation,
+                conv_state_indices=padded_state_indices,
+                null_block_id=PAD_SLOT_ID,
+            )[:batch_size]
         else:
             out_ref = NATIVE_UPDATE(
                 native_x,
