@@ -372,6 +372,34 @@ def torch_fused_moe_reference(
 
 
 @pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "mthreads", reason="MUSA dense MoE graph padding")
+def test_mthreads_dense_moe_graph_replay():
+    # 4096 tokens select dense MoE. Keep the expert weights small for CI.
+    tokens, experts, dim = 4096, 8, 256
+    torch.manual_seed(0)
+    kw = {"device": device, "dtype": torch.bfloat16}
+    x = torch.randn(tokens, dim, **kw)
+    w1 = torch.randn(experts, 2 * dim, dim, **kw) / dim**0.5
+    w2 = torch.randn(experts, dim, dim, **kw) / dim**0.5
+    weights = torch.full((tokens, 2), 0.5, device=device, dtype=torch.float32)
+    ids = torch.tensor([2, 3], device=device, dtype=torch.int32).repeat(tokens, 1)
+
+    fused_experts_impl(x, w1, w2, weights, ids)
+    torch_device_fn.synchronize()
+    graph = torch.musa.MUSAGraph()
+    with torch.musa.graph(graph):
+        out = fused_experts_impl(x, w1, w2, weights, ids)
+
+    # Change the number of padded expert rows without recapturing the graph.
+    for pair in ([4, 5], [2, 3]):
+        ids[::3] = torch.tensor(pair, device=device, dtype=ids.dtype)
+        out.fill_(float("nan"))
+        graph.replay()
+        torch_device_fn.synchronize()
+        assert_moe_close(out, torch_fused_moe_reference(x, w1, w2, weights, ids))
+
+
+@pytest.mark.fused_experts_impl
 @pytest.mark.parametrize("config", FUSED_MOE_CONFIGS)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_fused_moe_vs_ref(config, dtype):
