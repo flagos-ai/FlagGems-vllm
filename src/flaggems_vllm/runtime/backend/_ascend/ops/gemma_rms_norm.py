@@ -175,12 +175,8 @@ def _gemma_rms_norm_kernel(
         w0 = (1.0 + tl.load(w_ptr + o0, mask=m0, other=0.0).to(tl.float32)) * 1.0
     if C1 > 1:
         w1 = (1.0 + tl.load(w_ptr + o1, mask=m1, other=0.0).to(tl.float32)) * 1.0
-    else:
-        w1 = w0
     if C2 > 1:
         w2 = (1.0 + tl.load(w_ptr + o2, mask=m2, other=0.0).to(tl.float32)) * 1.0
-    else:
-        w2 = w0
 
     if USE_TLE_RANGE:
         for row_off in tle.range(0, rows, 1, loop_vectorize_factor=ROW_VF):
@@ -191,8 +187,8 @@ def _gemma_rms_norm_kernel(
                 N,
                 eps,
                 w0,
-                w1,
-                w2,
+                w1 if C1 > 1 else None,
+                w2 if C2 > 1 else None,
                 o0,
                 o1,
                 o2,
@@ -212,8 +208,8 @@ def _gemma_rms_norm_kernel(
                 N,
                 eps,
                 w0,
-                w1,
-                w2,
+                w1 if C1 > 1 else None,
+                w2 if C2 > 1 else None,
                 o0,
                 o1,
                 o2,
