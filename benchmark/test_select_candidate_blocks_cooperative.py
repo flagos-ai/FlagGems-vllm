@@ -12,60 +12,70 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Compare against optest data until a vendor supplies a native adapter."""
+"""Use the native CUDA baseline on NVIDIA and optest data elsewhere."""
 
 import pytest
 import torch
 
-import flaggems_vllm
-from baseline import select_candidate_blocks_cooperative as baseline
+import flaggems_vllm as gems
+from baseline import select_candidate_blocks_cooperative as workload
+from flaggems_vllm.ops.select_candidate_blocks_cooperative import (
+    RADIX_TOPK_WORKSPACE_SIZE,
+)
 
 from . import base
 
-RADIX_TOPK_WORKSPACE_SIZE = 1024 * 1024
-_GEMS_WS = {}
+
+def _native_reference():
+    # The collector wraps NVIDIA's cooperative_topk with its own workspace.
+    if gems.vendor_name != "nvidia":
+        return None
+    native = workload.native()
+    if not callable(native) or native is gems.select_candidate_blocks_cooperative:
+        return None
+    return native
 
 
-def _input_fn(shape, dtype, device):
-    rows, seq_len, width, block_size, k = shape
-    logits = torch.randn(rows, width, dtype=dtype, device=device)
-    row_ends = torch.full((rows,), seq_len, dtype=torch.int32, device=device)
-    out = torch.empty((rows, k), dtype=torch.int32, device=device)
-    yield logits, row_ends, block_size, out, seq_len
-
-
-def _gems_op(logits, row_ends, block_size, out, seq_len):
-    ws = _GEMS_WS.get(logits.device)
-    if ws is None:
-        ws = torch.empty(
-            RADIX_TOPK_WORKSPACE_SIZE, dtype=torch.uint8, device=logits.device
-        )
-        _GEMS_WS[logits.device] = ws
-    flaggems_vllm.select_candidate_blocks_cooperative(
-        logits, row_ends, block_size, out, workspace=ws
-    )
-    return out
-
-
-class SelectCandidateBlocksBenchmark(base.GenericBenchmark):
+class SelectCandidateBlocksBenchmark(base.Benchmark):
     DEFAULT_SHAPE_DESC = "rows, seq_len, width, block_size, k"
 
-    def set_shapes(self, shape_file_path=None):
-        self.shapes = [tuple(baseline.key_shape(case)) for case in baseline.grid()]
+    def __init__(self):
+        super().__init__(
+            workload.OP_NAME,
+            torch_op=_native_reference(),
+            gems_op=self._gems_op,
+            dtypes=workload.DTYPES,
+        )
+        if self.torch_op is None:
+            self.metrics = self.to_bench_metrics = ["latency"]
 
-    def record_shapes(self, logits, row_ends, block_size, out, seq_len):
-        # Equal padded tensor shapes may have very different live lengths.
-        rows, width = logits.shape
-        return {"baseline_key": [rows, seq_len, width, block_size, out.shape[1]]}
+    def set_shapes(self, shape_file_path=None):
+        self.bindings = {tuple(workload.key_shape(b)): b for b in workload.grid()}
+        self.shapes = list(self.bindings)
+
+    def get_input_iter(self, dtype):
+        self.workspace = torch.empty(
+            RADIX_TOPK_WORKSPACE_SIZE, dtype=torch.uint8, device=gems.device
+        )
+        for shape in self.shapes:
+            self.binding = self.bindings[shape]
+            args, kwargs = workload.build_inputs(self.binding, dtype, gems.device)
+            yield (*args, kwargs)
+
+    def _gems_op(self, logits, row_ends, block_size, out):
+        gems.select_candidate_blocks_cooperative(
+            logits, row_ends, block_size, out, workspace=self.workspace
+        )
+        return out
+
+    def record_shapes(self, *args, **kwargs):
+        # Equal padded tensor shapes can have different live sequence lengths.
+        return {
+            "baseline_key": workload.key_shape(self.binding),
+            "inputs": super().record_shapes(*args, **kwargs),
+        }
 
 
 @pytest.mark.select_candidate_blocks_cooperative
 def test_select_candidate_blocks_cooperative():
-    bench = SelectCandidateBlocksBenchmark(
-        input_fn=_input_fn,
-        op_name=baseline.OP_NAME,
-        torch_op=None,
-        gems_op=_gems_op,
-        dtypes=baseline.DTYPES,
-    )
-    bench.run()
+    SelectCandidateBlocksBenchmark().run()
