@@ -34,6 +34,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.causal_conv1d_update import (  # n
 from flaggems_vllm.runtime.backend._hygon.ops.compress_norm_mrope import (  # noqa: F401
     qwen4_compress_norm_mrope_store_groups,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.compute_slot_mappings import (
+    compute_slot_mappings,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.cooperative_topk import cooperative_topk
 from flaggems_vllm.runtime.backend._hygon.ops.deep_gemm_fp8_o_proj import (
     deep_gemm_fp8_o_proj,
@@ -201,6 +204,7 @@ __all__ = [
     "chunk_gated_delta_rule_w8a16",
     "chunk_gated_delta_rule_w8a16_int8",
     "chunk_kda_fwd_intra_token_parallel",
+    "compute_slot_mappings",
     "compute_topk_scores",
     "cooperative_topk",
     "deep_gemm_fp8_o_proj",
