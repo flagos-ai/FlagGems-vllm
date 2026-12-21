@@ -251,62 +251,29 @@ def torch_fused_moe_reference(
 @pytest.mark.fused_experts_impl
 @pytest.mark.parametrize("tokens", [0, 1, 3, 4, 16, 30, 31, 32, 33, 40, 64, 65])
 @pytest.mark.parametrize("down", [False, True])
-def test_mthreads_small_batch_bf16_tiles(tokens, down):
-    from flaggems_vllm.runtime.backend._mthreads.moe_tuning import (
-        use_small_batch_bf16_tiles,
-    )
-
-    # Only shape, layout and dtype are needed to check the selection boundary.
-    n, k = (3584, 512) if down else (1024, 3584)
-    kwargs = {"device": "meta", "dtype": torch.bfloat16}
-    a = torch.empty((tokens * 4 if down else tokens, k), **kwargs)
-    b = torch.empty((64, n, k), **kwargs)
-    c = torch.empty((tokens, 4, n), **kwargs)
-    config = {
-        "BLOCK_SIZE_M": 16 if tokens <= 32 else 32,
-        "BLOCK_SIZE_N": 64,
-        "BLOCK_SIZE_K": 128,
-        "GROUP_SIZE_M": 1,
-        "SPLIT_K": 1,
-        "num_warps": 4,
-        "num_stages": 4 if tokens <= 32 else 3,
-    }
-    args = (a, b, c, 1 if down else 4, down)
-    assert use_small_batch_bf16_tiles(*args, config, "MTT_S5000") == (1 <= tokens <= 64)
-    assert not use_small_batch_bf16_tiles(*args, config, "MTT_S4000")
-    assert not use_small_batch_bf16_tiles(
-        *args, dict(config, num_stages=2), "MTT_S5000"
-    )
-    assert not use_small_batch_bf16_tiles(
-        a, b[:32], c, 1 if down else 4, down, config, "MTT_S5000"
-    )
+@pytest.mark.skipif(vendor_name != "mthreads", reason="MUSA MoE projections")
+def test_mthreads_decode_projections(monkeypatch, tokens, down):
+    check_mthreads_decode_projection(monkeypatch, tokens, down, experts=64)
 
 
 @pytest.mark.fused_experts_impl
 @pytest.mark.skipif(vendor_name != "mthreads", reason="MUSA launch selection")
 @pytest.mark.parametrize("tokens", [1, 3, 4, 30, 31, 32, 33, 64, 65])
 @pytest.mark.parametrize("down", [False, True])
-def test_mthreads_decode_launch(monkeypatch, tokens, down):
-    import importlib
+def test_mthreads_decode_other_expert_count(monkeypatch, tokens, down):
+    check_mthreads_decode_projection(monkeypatch, tokens, down, experts=32)
 
+
+def check_mthreads_decode_projection(monkeypatch, tokens, down, experts):
     import triton.language as tl
 
-    moe = importlib.import_module("flaggems_vllm.ops.fused_moe")
-    monkeypatch.setattr(moe, "_get_device_name", lambda index: "MTT_S5000")
-    monkeypatch.setenv("FLAGGEMS_MUSA_MOE_TUNING", "1")
-    launched = {}
-
-    class Capture:
-        def __getitem__(self, grid):
-            return lambda *args, **kwargs: launched.update(kwargs)
-
-    monkeypatch.setattr(moe, "fused_moe_kernel", Capture())
+    torch.manual_seed(0)
     n, k = (3584, 512) if down else (1024, 3584)
     opts = dict(device=device, dtype=torch.bfloat16)
-    a = torch.empty((tokens * 4 if down else tokens, k), **opts)
-    b = torch.empty((64, n, k), **opts)
-    c = torch.empty((tokens, 4, n), **opts)
-    weights = torch.empty((tokens, 4), device=device) if down else None
+    a = torch.randn((tokens * 4 if down else tokens, k), **opts)
+    b = torch.randn((experts, n, k), **opts) / k**0.5
+    logits = torch.randn(tokens, experts, device=device, dtype=torch.float32)
+    weights, ids = make_topk_routing(logits, 4, torch.bfloat16)
     config = dict(
         BLOCK_SIZE_M=16 if tokens <= 32 else 32,
         BLOCK_SIZE_N=64,
@@ -316,36 +283,42 @@ def test_mthreads_decode_launch(monkeypatch, tokens, down):
         num_warps=4,
         num_stages=4 if tokens <= 32 else 3,
     )
+    routing = flaggems_vllm.moe_align_block_size(ids, config["BLOCK_SIZE_M"], experts)
 
-    def launch(cfg):
+    # Compute each routed projection in FP32 without expanding the expert weights.
+    expected = torch.empty((tokens, 4, n), **opts)
+    for expert in ids.unique().tolist():
+        rows, slots = torch.where(ids == expert)
+        x = a[rows * 4 + slots] if down else a[rows]
+        projected = x.float() @ b[expert].float().T
+        if down:
+            projected *= weights[rows, slots, None]
+        expected[rows, slots] = projected.bfloat16()
+
+    def check_projection(cfg):
         original = cfg.copy()
+        out = torch.full_like(expected, float("nan"))
         flaggems_vllm.invoke_fused_moe_triton_kernel(
             a,
             b,
-            c,
+            out,
             None,
             None,
-            weights,
-            None,
-            None,
-            None,
+            weights if down else None,
+            *routing,
             down,
             1 if down else 4,
             cfg,
             tl.bfloat16,
         )
         assert cfg == original
-        return {key: launched[key] for key in (*cfg, "SWAP_AB")}
+        torch.testing.assert_close(out, expected, rtol=0.025, atol=0.03)
 
-    expected = dict(config, SWAP_AB=False)
-    if tokens <= 64:
-        expected.update(BLOCK_SIZE_K=64, num_stages=1)
-        expected["SWAP_AB"] = down or tokens >= 4
-    assert launch(config) == expected
-    custom = dict(config, num_stages=2)
-    assert launch(custom) == dict(custom, SWAP_AB=False)
-    monkeypatch.delenv("FLAGGEMS_MUSA_MOE_TUNING")
-    assert launch(config) == dict(config, SWAP_AB=False)
+    monkeypatch.delenv("FLAGGEMS_MUSA_MOE_TUNING", raising=False)
+    check_projection(config)
+    monkeypatch.setenv("FLAGGEMS_MUSA_MOE_TUNING", "1")
+    check_projection(config)
+    check_projection(dict(config, num_stages=2))
 
 
 @pytest.mark.fused_experts_impl
