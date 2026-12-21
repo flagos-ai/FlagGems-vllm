@@ -48,10 +48,20 @@ def cached_batch_size(k, v, table, maxk):
     return min(table.shape[0], _MAX_CACHE_BYTES // per_sequence)
 
 
-def supports_cached(q, k, v, table, maxq, window, softcap, alibi, plan, maxk=None):
+def supports_cached(
+    q, k, v, table, maxq, window, softcap, alibi, plan, maxk=None, scale=None
+):
     if (create_2d_tma_descriptor is None and launch_prefill is None) or table is None:
         return False
-    if q.shape[-1] != 256 or q.shape[0] < 512 or maxq <= 1:
+    if q.shape[-1] not in (128, 256) or q.shape[0] < 512 or maxq <= 1:
+        return False
+    if q.shape[-1] == 128 and (
+        launch_prefill is None
+        or not supports_warp_tle()
+        or q.dtype != torch.bfloat16
+        or scale is None
+        or scale <= 0
+    ):
         return False
     if window != (-1, -1) or softcap or alibi is not None or plan.num_splits != 1:
         return False
@@ -246,6 +256,13 @@ def _launch_cached_batch(
 
 def cached_routes(q, scale, maxq=None, maxk=None, batch=None):
     """Offer only paths compiled by the installed, unmodified Triton backend."""
+    if q.shape[-1] == 128:
+        if launch_prefill is None or not supports_warp_tle():
+            return None, []
+        routes = ["warp"]
+        if batch == 1:
+            routes.append("warp_classified")
+        return "warp", routes
     routes = []
     default = None
     if launch_prefill is not None:
