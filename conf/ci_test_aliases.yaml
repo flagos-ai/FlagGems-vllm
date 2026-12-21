@@ -45,6 +45,7 @@ weight_norm_interface_backward: test_weight_norm_interface
 
 # --- Alternative naming ---
 compute_topk_scores: test_logprob
+dequantize_and_gather_k_cache: test_deepseek_v4_attention_dequantize_and_gather_k_cache
 gather_sampler_output: test_batch_shard
 draft_watermarking_mask: test_watermark
 act_quant_triton: test_quant
