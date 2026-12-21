@@ -492,6 +492,27 @@ def mha_varlan_fwd(
             if window_size_right < 0:
                 window_size_right = max_seqlen_q
 
+    if (
+        is_metax
+        and is_paged
+        and max_seqlen_q == max_seqlen_k == 1
+        and num_splits == 0
+        and seqused_k is not None
+        and alibi_slopes is None
+        and leftpad_k is None
+        and not is_local
+        and softcap <= 0
+    ):
+        from flaggems_vllm.runtime.backend._metax.ops.flash_attention.splitkv import (
+            try_page32_single_kv_decode,
+        )
+
+        result = try_page32_single_kv_decode(
+            q, k, v, out, seqused_k, page_table, batch_size, softmax_scale
+        )
+        if result is not None:
+            return result
+
     # Optimize all single-query sequences by swapping the query-group and sequence dimensions
     seqlenq_ngroups_swapped = (
         max_seqlen_q == 1
@@ -1160,6 +1181,13 @@ def mha_varlan_fwd_opt(
                 )
             )
 
+        # D192 also pads to 256. A 64-row tile exceeds the 910B unified buffer.
+        if (
+            flaggems_vllm.vendor_name == "ascend"
+            and is_paged
+            and head_size in (192, 256)
+        ):
+            cfg_params["BLOCK_M"] = min(cfg_params["BLOCK_M"], 32)
         cfg_params.update(heuristic_pipeline_options(cfg, args))
 
         logger.debug("Running flash_varlen_fwd_kernel with config: %s", cfg_params)
