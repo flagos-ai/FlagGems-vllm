@@ -21,7 +21,8 @@ import flaggems_vllm
 
 from . import base
 
-torch_npu = pytest.importorskip("torch_npu")
+if flaggems_vllm.vendor_name != "enflame":
+    torch_npu = pytest.importorskip("torch_npu")
 
 # Production context: GLM-5.3-Flash-W8A8 serving profile (random 16k-in /
 # 1k-out @ 4-way concurrency, TP16 + EP16, MTP spec=3).  Shape source:
@@ -77,7 +78,10 @@ def _gems_scatter(cache, idx, vals):
 
 
 @pytest.mark.scatter_kda_state
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="targets Ascend")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend" and flaggems_vllm.vendor_name != "enflame",
+    reason="targets Ascend",
+)
 def test_scatter_kda_state_perf():
     KdaStateScatterBenchmark(
         op_name="scatter_kda_state",

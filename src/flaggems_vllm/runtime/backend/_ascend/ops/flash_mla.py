@@ -231,7 +231,12 @@ def _l1_stage_pair(
 ):
     tile_copy(
         tl.make_block_ptr(
-            base, (ROWS, HEAD_DIM), (stride_row, 1), (0, 0), (ROWS, HEAD_DIM_V), (1, 0)
+            base,
+            (ROWS, HEAD_DIM_V),
+            (stride_row, 1),
+            (0, 0),
+            (ROWS, HEAD_DIM_V),
+            (1, 0),
         ),
         n_buf,
         [ROWS, HEAD_DIM_V],
@@ -239,7 +244,7 @@ def _l1_stage_pair(
     tile_copy(
         tl.make_block_ptr(
             base + HEAD_DIM_V,
-            (ROWS, HEAD_DIM),
+            (ROWS, HEAD_DIM - HEAD_DIM_V),
             (stride_row, 1),
             (0, 0),
             (ROWS, HEAD_DIM - HEAD_DIM_V),
@@ -262,7 +267,6 @@ def _l1_attn_step(
     offs_n,
     cur_batch_seq_len,
     sm_scale,
-    weight_mask,
 ):
     qk = tl.dot(
         tile_to_tensor(qn_l1, writable=False),
@@ -278,7 +282,7 @@ def _l1_attn_step(
         qk * sm_scale,
         float("-inf"),
     )
-    p = tl.exp(qk) * weight_mask
+    p = tl.exp(qk)
     acc = tl.dot(
         p.to(tile_to_tensor(kn_buf, writable=False).dtype),
         tile_to_tensor(kn_buf, writable=False),
@@ -310,7 +314,7 @@ def flash_mla_attn_kernel_l1(
     HEAD_DIM_V: tl.constexpr,
     HEAD_DIM: tl.constexpr,
 ):
-    """MLA decode with double-buffered L1 KV windows (TLE tile-DSA)."""
+    """MLA decode with single-buffered L1 KV windows (TLE tile-DSA)."""
     cur_batch_id = tl.program_id(0)
     cur_head_id = tl.program_id(1)
     Req_to_tokens += stride_req_to_tokens_bs * cur_batch_id
@@ -333,14 +337,6 @@ def flash_mla_attn_kernel_l1(
         Q_ptr.dtype.element_ty,
         tle.language.dsa.ascend.L1,
     )
-    kn_b = tile_alloc(
-        [BLOCK_N, HEAD_DIM_V], Q_ptr.dtype.element_ty, tle.language.dsa.ascend.L1
-    )
-    kp_b = tile_alloc(
-        [BLOCK_N, HEAD_DIM - HEAD_DIM_V],
-        Q_ptr.dtype.element_ty,
-        tle.language.dsa.ascend.L1,
-    )
 
     q_base = Q_ptr + cur_batch_id * stride_q_bs + cur_head_id * BLOCK_H * stride_q_h
     _l1_stage_pair(q_base, stride_q_h, qn_l1, qp_l1, BLOCK_H, HEAD_DIM_V, HEAD_DIM)
@@ -353,19 +349,10 @@ def flash_mla_attn_kernel_l1(
     offs_n = tl.arange(0, BLOCK_N)
     n_page: tl.constexpr = BLOCK_N // PAGE_SIZE
 
-    page_f = tl.load(Req_to_tokens)
-    wb_f = Kv_cache + page_f.to(tl.int64) * PAGE_SIZE * stride_kv_bs
-    _l1_stage_pair(wb_f, stride_kv_bs, kn_l1, kp_l1, BLOCK_N, HEAD_DIM_V, HEAD_DIM)
-
-    for i in tl.range(0, loop_time, 2):
-        jj = tl.minimum(i + 1, loop_time - 1)
-        wb_b = (
-            Kv_cache
-            + tl.load(Req_to_tokens + jj * n_page).to(tl.int64)
-            * PAGE_SIZE
-            * stride_kv_bs
-        )
-        _l1_stage_pair(wb_b, stride_kv_bs, kn_b, kp_b, BLOCK_N, HEAD_DIM_V, HEAD_DIM)
+    for i in tl.range(0, loop_time, 1):
+        page_i = tl.load(Req_to_tokens + i * n_page)
+        wb = Kv_cache + page_i.to(tl.int64) * PAGE_SIZE * stride_kv_bs
+        _l1_stage_pair(wb, stride_kv_bs, kn_l1, kp_l1, BLOCK_N, HEAD_DIM_V, HEAD_DIM)
         acc, e_sum = _l1_attn_step(
             qn_l1,
             qp_l1,
@@ -377,29 +364,6 @@ def flash_mla_attn_kernel_l1(
             offs_n,
             cur_batch_seq_len,
             sm_scale,
-            1.0,
-        )
-
-        jj2 = tl.minimum(i + 2, loop_time - 1)
-        wb_a = (
-            Kv_cache
-            + tl.load(Req_to_tokens + jj2 * n_page).to(tl.int64)
-            * PAGE_SIZE
-            * stride_kv_bs
-        )
-        _l1_stage_pair(wb_a, stride_kv_bs, kn_l1, kp_l1, BLOCK_N, HEAD_DIM_V, HEAD_DIM)
-        acc, e_sum = _l1_attn_step(
-            qn_l1,
-            qp_l1,
-            kn_b,
-            kp_b,
-            acc,
-            e_sum,
-            (i + 1) * BLOCK_N,
-            offs_n,
-            cur_batch_seq_len,
-            sm_scale,
-            tl.where(i + 1 < loop_time, 1.0, 0.0),
         )
 
     offs_v = tl.arange(0, HEAD_DIM_V)
@@ -411,14 +375,10 @@ def flash_mla_attn_kernel_l1(
 
 
 def _l1_window_width(block_table, block_size):
-    """Pick the double-buffered L1-resident window width (<= 192), or 0."""
+    """Pick the single-buffered L1-resident window width (<= 256), or 0."""
     capacity = block_table.shape[1] * block_size
-    for width in (192, 128):
-        if (
-            width % block_size == 0
-            and capacity % width == 0
-            and width >= 2 * block_size
-        ):
+    for width in (256, 192, 128, 64):
+        if width % block_size == 0 and capacity % width == 0:
             return width
     return 0
 
