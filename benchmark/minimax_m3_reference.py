@@ -8,7 +8,7 @@ ROTARY = 64
 EPS = 1e-6
 
 
-def native():
+def native(device_type="cuda"):
     import torch
     import vllm._custom_ops as ops
 
@@ -16,8 +16,11 @@ def native():
     packet = getattr(torch.ops._C, NAME, None)
     if fn is None or packet is None:
         raise NotImplementedError("Installed vLLM has no fused MiniMax op")
-    if not torch._C._dispatch_has_kernel_for_dispatch_key(f"_C::{NAME}", "CUDA"):
-        raise NotImplementedError("Installed vLLM has no CUDA dispatch for MiniMax")
+    dispatch = "PrivateUse1" if device_type == "musa" else "CUDA"
+    if not torch._C._dispatch_has_kernel_for_dispatch_key(f"_C::{NAME}", dispatch):
+        raise NotImplementedError(
+            f"Installed vLLM has no {dispatch} dispatch for MiniMax"
+        )
     return fn
 
 
@@ -166,3 +169,96 @@ def metax_native():
         return native()
     except (ImportError, OSError, AttributeError, NotImplementedError, RuntimeError):
         return None
+
+
+def mthreads_components(args):
+    """Prepare a native-component baseline for the positive-slot M3 workload.
+
+    vLLM-MUSA 0.32 has no MUSA dispatch for the fused M3 op. Its installed
+    RMSNorm, RoPE and reshape-and-cache kernels support a composed reference.
+    FP32 scratch preserves the norm/RoPE contract. Prepare model constants and
+    scratch buffers outside timing, then use the same packed input reset as
+    the fused candidate. The caller supplies the logical five-dimensional KV
+    layout and distinct nonnegative cache slots from make_case.
+    """
+    import torch
+    import vllm._C  # noqa: F401
+    import vllm._custom_ops as ops
+    import vllm_musa._C  # noqa: F401
+
+    for name in (
+        "_C::rms_norm",
+        "_C::rotary_embedding",
+        "_C_cache_ops::reshape_and_cache_flash",
+    ):
+        if not torch._C._dispatch_has_kernel_for_dispatch_key(name, "PrivateUse1"):
+            raise NotImplementedError(f"Installed vLLM-MUSA has no {name} dispatch")
+
+    (
+        x,
+        qw,
+        kw,
+        cs,
+        pos,
+        nq,
+        nkv,
+        _,
+        eps,
+        iqw,
+        ikw,
+        niq,
+        slots,
+        isl,
+        kv,
+        index,
+        _,
+        q,
+        iq,
+        cache_dtype,
+    ) = args
+    tokens = x.shape[0]
+    packed = x.view(tokens, nq + 2 * nkv + niq + 1, HEAD_DIM)
+    slices = (
+        packed[:, :nq],
+        packed[:, nq : nq + nkv],
+        packed[:, nq + 2 * nkv : nq + 2 * nkv + niq],
+        packed[:, -1:],
+    )
+    weights = [1.0 + w.float() for w in (qw, kw, iqw, ikw)]
+    table = cs.float()
+    inputs = [
+        torch.empty(s.shape, dtype=torch.float32, device=x.device) for s in slices
+    ]
+    outputs = [torch.empty_like(tensor) for tensor in inputs]
+    scale = torch.ones((), dtype=torch.float32, device=x.device)
+
+    def run():
+        for input_, output, src, weight in zip(inputs, outputs, slices, weights):
+            input_.copy_(src)
+            ops.rms_norm(
+                output.view(-1, HEAD_DIM), input_.view(-1, HEAD_DIM), weight, eps
+            )
+        q_norm, k_norm, iq_norm, ik_norm = outputs
+        ops.rotary_embedding(
+            pos, q_norm.flatten(1), k_norm.flatten(1), HEAD_DIM, table, True
+        )
+        ops.rotary_embedding(
+            pos, iq_norm.flatten(1), ik_norm.flatten(1), HEAD_DIM, table, True
+        )
+        q.copy_(q_norm.flatten(1))
+        iq.copy_(iq_norm.flatten(1))
+        slices[1].copy_(k_norm)
+        slices[-1].copy_(ik_norm)
+        ops.reshape_and_cache_flash(
+            slices[1],
+            packed[:, nq + nkv : nq + 2 * nkv],
+            kv[:, 0],
+            kv[:, 1],
+            slots,
+            cache_dtype,
+            scale,
+            scale,
+        )
+        index.view(-1, HEAD_DIM).index_copy_(0, isl, slices[-1].view(tokens, HEAD_DIM))
+
+    return run
