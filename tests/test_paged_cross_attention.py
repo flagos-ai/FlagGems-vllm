@@ -165,9 +165,7 @@ def _reference(
         seq_len = int(seq_lens_cpu[row].item())
         if seq_len == 0:
             outputs.append(
-                torch.zeros(
-                    q_len, num_heads, head_size, dtype=torch.float32
-                )
+                torch.zeros(q_len, num_heads, head_size, dtype=torch.float32)
             )
             offset += q_len
             continue
@@ -478,6 +476,44 @@ def test_paged_cross_attention_empty_batch():
     )
     assert out.shape == q.shape
     assert out.dtype == q.dtype
+
+
+@pytest.mark.paged_cross_attention
+@musa_only
+@pytest.mark.parametrize("decode_only", [False, True])
+def test_paged_cross_attention_fresh_empty_batch(decode_only):
+    q = torch.empty(0, 4, 64, dtype=torch.float16, device=DEVICE)
+    kv_cache = torch.empty(1, 4, 64, 128, dtype=torch.float16, device=DEVICE)
+    block_table = torch.empty(0, 2, dtype=torch.int32, device=DEVICE)
+    seq_lens = torch.empty(0, dtype=torch.int32, device=DEVICE)
+    q_req_idx = (
+        None if decode_only else torch.empty(0, dtype=torch.int32, device=DEVICE)
+    )
+    out = torch.empty_like(q)
+
+    result = flaggems_vllm.paged_cross_attention(
+        q,
+        kv_cache,
+        block_table,
+        seq_lens,
+        q_req_idx,
+        80,
+        out=out,
+        decode_only=decode_only,
+    )
+    assert result is out
+    assert result.shape == q.shape
+
+    allocated = flaggems_vllm.paged_cross_attention(
+        q,
+        kv_cache,
+        block_table,
+        seq_lens,
+        q_req_idx,
+        80,
+        decode_only=decode_only,
+    )
+    assert allocated.shape == q.shape
 
 
 @pytest.mark.paged_cross_attention

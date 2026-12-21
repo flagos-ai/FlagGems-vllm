@@ -223,20 +223,19 @@ def _check_inputs(
             f"max_seq_len requires {num_pages} pages, but block_table has "
             f"{block_table.shape[1]} columns"
         )
-    out_storage = out.untyped_storage().data_ptr()
-    aliases = [
-        tensor
-        for tensor in tensors[:-1]
-        if tensor.untyped_storage().data_ptr() == out_storage
-    ]
-    if q_req_idx is not None:
-        aliases.extend(
-            tensor
-            for tensor in (q_req_idx,)
-            if tensor.untyped_storage().data_ptr() == out_storage
-        )
-    if aliases:
-        raise ValueError("out must not alias q, kv_cache, block_table or seq_lens")
+    # Zero-element tensors have a null storage pointer, so comparing pointers
+    # on an empty batch would falsely report an alias. There is no write when
+    # out is empty, so skip the alias check in that case.
+    if out.numel() > 0:
+        out_storage = out.untyped_storage().data_ptr()
+        alias_inputs = [tensor for tensor in tensors[:-1] if tensor.numel() > 0]
+        if q_req_idx is not None and q_req_idx.numel() > 0:
+            alias_inputs.append(q_req_idx)
+        if any(
+            tensor.untyped_storage().data_ptr() == out_storage
+            for tensor in alias_inputs
+        ):
+            raise ValueError("out must not alias q, kv_cache, block_table or seq_lens")
 
 
 def paged_cross_attention(
