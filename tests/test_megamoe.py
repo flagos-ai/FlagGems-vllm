@@ -16,8 +16,24 @@
 
 from __future__ import annotations
 
+import argparse
+import ctypes
+import faulthandler
+import importlib
+import inspect
+import json
 import os
+import socket
+import subprocess
+import sys
+from contextlib import ExitStack
+from dataclasses import FrozenInstanceError, dataclass, fields
+from datetime import timedelta
 from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest import TestCase
 
 _MEGAMOE_BACKEND = os.environ.get("DNN_VENDOR", "").lower()
 if not _MEGAMOE_BACKEND:
@@ -27,24 +43,157 @@ if not _MEGAMOE_BACKEND:
         _MEGAMOE_BACKEND = "nvidia"
 
 
+_IS_ACCURACY_WORKER = "--accuracy-worker" in sys.argv
+_IS_INT8_HYGON_ACCURACY_WORKER = "--int8-hygon-accuracy-worker" in sys.argv
+_IS_FP8_HYGON_WORKER = "--ep8-worker" in sys.argv
+if _IS_ACCURACY_WORKER or _IS_INT8_HYGON_ACCURACY_WORKER:
+    _local_rank = os.environ.get("LOCAL_RANK", "0")
+    _cache_root = Path(
+        os.environ.get("TRITON_CACHE_DIR", Path.home() / ".triton" / "cache")
+    )
+    os.environ["TRITON_CACHE_DIR"] = str(
+        _cache_root.parent / f"{_cache_root.name}-megamoe-test-rank-{_local_rank}"
+    )
+
+import pytest  # noqa: E402
+import torch  # noqa: E402
+import torch.distributed as dist  # noqa: E402
+import triton  # noqa: E402
+import triton.language as tl  # noqa: E402
+from triton import knobs  # noqa: E402
+
+if _IS_ACCURACY_WORKER or _IS_INT8_HYGON_ACCURACY_WORKER:
+    torch.cuda.set_device(int(_local_rank))
+
+
+from baseline import megamoe_int8 as _int8_baseline  # noqa: E402
+
+pytestmark = pytest.mark.megamoe
+_W8A8_RTOL = _int8_baseline.W8A8_RTOL
+_VLLM_ATOL = _int8_baseline.VLLM_ATOL
+
+
+def _correctness(
+    actual: torch.Tensor,
+    expected: torch.Tensor,
+    *,
+    atol: float = _VLLM_ATOL,
+    rtol: float = _W8A8_RTOL,
+    rel_l2_limit: float = 0.005,
+    cosine_min: float = 0.999,
+) -> dict[str, Any]:
+    # Return failures for the caller to gather before any rank raises.
+    if actual.shape != expected.shape:
+        return {
+            "passed": False,
+            "actual_shape": list(actual.shape),
+            "expected_shape": list(expected.shape),
+        }
+    # Long FP32 reductions can produce a cosine above one; use CPU FP64 for
+    # norms and inner products so the accuracy check stays exact.
+    actual = actual.cpu().double()
+    expected = expected.cpu().double()
+    delta = (actual - expected).abs_()
+    expected_norm = float(torch.linalg.vector_norm(expected))
+    actual_norm = float(torch.linalg.vector_norm(actual))
+    relative_l2 = float(torch.linalg.vector_norm(delta)) / max(expected_norm, 1.0e-12)
+    if actual_norm == 0.0 or expected_norm == 0.0:
+        cosine = float(actual_norm == expected_norm)
+    else:
+        cosine = float(torch.sum(actual * expected)) / (actual_norm * expected_norm)
+
+    finite = torch.isfinite(actual) & torch.isfinite(expected)
+    limit = expected.abs().mul_(rtol).add_(atol)
+    mismatches = ~finite | (delta > limit)
+    count = int(torch.count_nonzero(mismatches))
+    report = {
+        "finite": bool(finite.all()),
+        "relative_l2": relative_l2,
+        "cosine_similarity": cosine,
+        "max_absolute_error": float(delta.max()),
+        "atol": atol,
+        "rtol": rtol,
+        "total_elements": actual.numel(),
+        "mismatched_elements": count,
+        "mismatched_tokens": int(torch.count_nonzero(mismatches.any(dim=1))),
+        "passed": count == 0 and relative_l2 <= rel_l2_limit and cosine >= cosine_min,
+    }
+    if count:
+        # Prioritize nonfinite entries, then the largest tolerance violation.
+        excess = delta.sub_(limit).masked_fill_(~finite, float("inf"))
+        token, channel = divmod(int(excess.argmax()), actual.shape[1])
+        report["worst_mismatch"] = {
+            "token": token,
+            "channel": channel,
+            "actual": float(actual[token, channel]),
+            "expected": float(expected[token, channel]),
+            "limit": float(limit[token, channel]),
+        }
+    return report
+
+
+@pytest.mark.megamoe_int8
+def test_megamoe_int8_rejects_isolated_error():
+    expected = torch.ones((2, 2048), dtype=torch.bfloat16)
+    actual = expected.clone()
+    actual[1, 17] = 1.0625
+    report = _correctness(actual, expected)
+    assert report["relative_l2"] <= 0.005
+    assert report["cosine_similarity"] >= 0.999
+    assert not report["passed"]
+    assert report["mismatched_elements"] == report["mismatched_tokens"] == 1
+    assert report["worst_mismatch"]["token"] == 1
+    assert report["worst_mismatch"]["channel"] == 17
+
+
+@pytest.mark.megamoe_int8
+def test_megamoe_int8_rejects_global_drift():
+    expected = torch.ones((2, 2048), dtype=torch.bfloat16)
+    report = _correctness(expected + 2**-7, expected)
+    assert report["mismatched_elements"] == 0
+    assert report["relative_l2"] > 0.005
+    assert not report["passed"]
+
+
+@pytest.mark.megamoe_int8
+def test_megamoe_int8_elementwise_tolerances():
+    expected = torch.ones((2, 2048), dtype=torch.float64)
+    expected[0, :2] = torch.tensor([0.0, -1.0])
+    actual = expected.clone()
+    actual[0, 0] = _VLLM_ATOL
+    actual[0, 1] -= _VLLM_ATOL + _W8A8_RTOL
+    assert _correctness(actual, expected)["passed"]
+    assert not _correctness(actual, expected, atol=0.0)["passed"]
+    actual[0, :2] *= 1.0001
+    report = _correctness(actual, expected)
+    assert not report["passed"]
+    assert report["mismatched_elements"] == 2
+    assert report["mismatched_tokens"] == 1
+
+
+@pytest.mark.megamoe_int8
+def test_megamoe_int8_finite_and_shape_checks():
+    zeros = torch.zeros((2, 16))
+    assert _correctness(zeros, zeros)["passed"]
+    tiny = torch.full_like(zeros, 1e-8)
+    assert _correctness(tiny, tiny)["passed"]
+    assert not _correctness(zeros, tiny)["passed"]
+    assert not _correctness(zeros[:1], zeros)["passed"]
+    for value in (float("inf"), float("nan")):
+        invalid = zeros.clone()
+        invalid[0, 0] = value
+        for actual, expected in (
+            (invalid, zeros),
+            (zeros, invalid),
+            (invalid, invalid),
+        ):
+            report = _correctness(actual, expected)
+            assert not report["finite"]
+            assert not report["passed"]
+            assert report["mismatched_elements"] == 1
+
+
 if _MEGAMOE_BACKEND == "metax":
-    import ctypes
-    import importlib
-    import inspect
-    import json
-    import os
-    import subprocess
-    import sys
-    from contextlib import ExitStack
-    from dataclasses import FrozenInstanceError
-    from pathlib import Path
-    from types import SimpleNamespace
-
-    import pytest
-    import torch
-    import triton
-    import triton.language as tl
-
     from benchmark import test_megamoe as benchmark_module
     from benchmark.test_megamoe import create_workspace
     from flaggems_vllm import megamoe
@@ -211,6 +360,12 @@ if _MEGAMOE_BACKEND == "metax":
             graph.replay()
             expected = reference(x, xs, w1, w2, s1, s2, routes, weights).to(x.device)
             assert_moe_output(out, expected)
+            # The same routes must give identical eager and graph results.
+            eager = megamoe(
+                x, w1, w2, weights, routes, s1, s2, workspace=ws, a1_scale=xs
+            )
+            report = _correctness(out, eager, atol=0.0, rtol=0.0)
+            assert report["passed"], report
 
     def test_dense_workspace_occupancy_changes_and_graph(workspace, monkeypatch):
         x, xs, w1, w2, s1, s2, routes, weights = make_inputs(19, 80, 70, 3, 2)
@@ -965,6 +1120,72 @@ if _MEGAMOE_BACKEND == "metax":
         with pytest.raises(ValueError, match="positive CTA budget"):
             plan_workspace(**dict(arguments, workers=0))
 
+    def test_metax_bridge_build(tmp_path, monkeypatch):
+        import hashlib
+
+        output = tmp_path / "build"
+        calls = []
+
+        def compile_source(command, *, input, check, timeout):
+            assert check and timeout > 0
+            assert command.count("-") == 1
+            calls.append((command, input))
+
+        monkeypatch.setattr(subprocess, "run", compile_source)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "test_megamoe.py",
+                "build",
+                "--arch",
+                "xcore1000",
+                "--sdk",
+                str(tmp_path),
+                "--output",
+                str(output),
+            ],
+        )
+        benchmark_module._prepare_bridge()
+        (host, source), (device, device_source) = calls
+        assert source == device_source
+        assert b"mxshmem_init_wrapper" in source and b"flaggems_mxshmem_fence" in source
+        assert "-shared" in host and "-DMEGAMOE_DEVICE_LIBRARY" in device
+        build = json.loads((output / "build.json").read_text())
+        assert build["source_sha256"] == hashlib.sha256(source).hexdigest()
+
+    def test_metax_canonical_rank_slice(tmp_path, monkeypatch):
+        files = {}
+        for name, tensors in (
+            ("shared", {"topk_idx": torch.arange(16).reshape(2, 1, 8)}),
+            ("experts", {"l1_weight_int8": torch.arange(256)}),
+        ):
+            path = tmp_path / f"{name}.pt"
+            torch.save(tensors, path)
+            files[name] = {"name": path.name, "sha256": _int8_baseline.sha256(path)}
+        shape = dict(
+            hidden_size=2048,
+            moe_intermediate_size=512,
+            num_experts=256,
+            num_experts_per_tok=8,
+            tokens_per_rank_capacity=1,
+        )
+        manifest = tmp_path / "manifest.json"
+        manifest.write_text(json.dumps({"shape": shape, "files": files}))
+        monkeypatch.setenv("MEGAMOE_DATA_VERIFY_SHA256", "1")
+        load = benchmark_module._load_metax_data
+        _, shared, local = load(tmp_path, 1, 2, 1)
+        assert shared["topk_idx"].shape == (2, 1, 8)
+        assert torch.equal(local["l1_weight_int8"], torch.arange(128, 256))
+        with pytest.raises(ValueError, match="invalid EP rank"):
+            load(tmp_path, 2, 2, 1)
+        with pytest.raises(ValueError, match="tokens"):
+            load(tmp_path, 1, 2, 2)
+        del files["experts"]["sha256"]
+        manifest.write_text(json.dumps({"shape": shape, "files": files}))
+        with pytest.raises(ValueError, match="missing SHA256"):
+            load(tmp_path, 1, 2, 1)
+
     @pytest.fixture
     def compare_arguments(tmp_path, monkeypatch):
         data = tmp_path / "data"
@@ -1026,6 +1247,8 @@ if _MEGAMOE_BACKEND == "metax":
             5,
         )
         assert len(manifest["tokens"]) == 53
+        assert manifest["tokens"] == list(benchmark_module.COMPREHENSIVE_TOKENS)
+        assert str(root / "baseline/megamoe_int8.py") in manifest["source_sha256"]
         assert [(v["ep"], v["role"]) for v in plan["launches"]] == [
             (ep, role) for ep in (2, 4, 8) for role in ("baseline", "candidate")
         ]
@@ -1159,49 +1382,10 @@ if _MEGAMOE_BACKEND == "metax":
         assert not list(tmp_path.glob("*.tmp"))
 
 else:
-    import argparse
-    import ctypes
-    import faulthandler
-    import inspect
-    import json
-    import os
-    import socket
-    import subprocess
-    import sys
-    from contextlib import ExitStack
-    from dataclasses import FrozenInstanceError, dataclass, fields
-    from datetime import timedelta
-    from pathlib import Path
-    from typing import Any
-    from unittest import TestCase
-
-    _IS_ACCURACY_WORKER = "--accuracy-worker" in sys.argv
-    _IS_INT8_HYGON_ACCURACY_WORKER = "--int8-hygon-accuracy-worker" in sys.argv
-    _IS_FP8_HYGON_WORKER = "--ep8-worker" in sys.argv
-    if _IS_ACCURACY_WORKER or _IS_INT8_HYGON_ACCURACY_WORKER:
-        _local_rank = os.environ.get("LOCAL_RANK", "0")
-        _cache_root = Path(
-            os.environ.get("TRITON_CACHE_DIR", Path.home() / ".triton" / "cache")
-        )
-        os.environ["TRITON_CACHE_DIR"] = str(
-            _cache_root.parent / f"{_cache_root.name}-megamoe-test-rank-{_local_rank}"
-        )
-
-    import pytest  # noqa: E402
-    import torch  # noqa: E402
-    import torch.distributed as dist  # noqa: E402
-    import triton  # noqa: E402
-    import triton.language as tl  # noqa: E402
-    from triton import knobs  # noqa: E402
-
-    if _IS_ACCURACY_WORKER or _IS_INT8_HYGON_ACCURACY_WORKER:
-        torch.cuda.set_device(int(_local_rank))
-
     # The worker cache and CUDA device must be selected before these imports.
     # isort: off
     import flaggems_vllm  # noqa: E402
     from baseline import megamoe_fp8 as _fp8_baseline  # noqa: E402
-    from baseline import megamoe_int8 as _int8_baseline  # noqa: E402
 
     _IS_ASCEND = flaggems_vllm.vendor_name == "ascend"
     if flaggems_vllm.vendor_name == "nvidia":
@@ -1227,72 +1411,7 @@ else:
 
     # isort: on
 
-    pytestmark = pytest.mark.megamoe
     HYGON_CANONICAL_DATA = _int8_baseline.DEFAULT_DATA_DIR
-    _W8A8_RTOL = _int8_baseline.W8A8_RTOL
-    _VLLM_ATOL = _int8_baseline.VLLM_ATOL
-
-    def _correctness(
-        actual: torch.Tensor,
-        expected: torch.Tensor,
-        *,
-        atol: float = _VLLM_ATOL,
-        rtol: float = _W8A8_RTOL,
-        rel_l2_limit: float = 0.005,
-        cosine_min: float = 0.999,
-    ) -> dict[str, Any]:
-        # Return failures for the caller to gather before any rank raises.
-        if actual.shape != expected.shape:
-            return {
-                "passed": False,
-                "actual_shape": list(actual.shape),
-                "expected_shape": list(expected.shape),
-            }
-        # Long FP32 reductions can produce a cosine above one; use CPU FP64 for
-        # norms and inner products so the accuracy check stays exact.
-        actual = actual.cpu().double()
-        expected = expected.cpu().double()
-        delta = (actual - expected).abs_()
-        expected_norm = float(torch.linalg.vector_norm(expected))
-        actual_norm = float(torch.linalg.vector_norm(actual))
-        relative_l2 = float(torch.linalg.vector_norm(delta)) / max(
-            expected_norm, 1.0e-12
-        )
-        if actual_norm == 0.0 or expected_norm == 0.0:
-            cosine = float(actual_norm == expected_norm)
-        else:
-            cosine = float(torch.sum(actual * expected)) / (actual_norm * expected_norm)
-
-        finite = torch.isfinite(actual) & torch.isfinite(expected)
-        limit = expected.abs().mul_(rtol).add_(atol)
-        mismatches = ~finite | (delta > limit)
-        count = int(torch.count_nonzero(mismatches))
-        report = {
-            "finite": bool(finite.all()),
-            "relative_l2": relative_l2,
-            "cosine_similarity": cosine,
-            "max_absolute_error": float(delta.max()),
-            "atol": atol,
-            "rtol": rtol,
-            "total_elements": actual.numel(),
-            "mismatched_elements": count,
-            "mismatched_tokens": int(torch.count_nonzero(mismatches.any(dim=1))),
-            "passed": count == 0
-            and relative_l2 <= rel_l2_limit
-            and cosine >= cosine_min,
-        }
-        if count:
-            # Prioritize nonfinite entries, then the largest tolerance violation.
-            excess = delta.sub_(limit).masked_fill_(~finite, float("inf"))
-            token, channel = divmod(int(excess.argmax()), actual.shape[1])
-            report["worst_mismatch"] = {
-                "token": token,
-                "channel": channel,
-                "actual": float(actual[token, channel]),
-                "expected": float(expected[token, channel]),
-                "limit": float(limit[token, channel]),
-            }
-        return report
 
     def _is_hopper():
         return (
@@ -1681,63 +1800,6 @@ else:
                 runtime.close()
             if dist.is_initialized():
                 dist.destroy_process_group()
-
-    @pytest.mark.megamoe_int8
-    def test_megamoe_int8_rejects_isolated_error():
-        expected = torch.ones((2, 2048), dtype=torch.bfloat16)
-        actual = expected.clone()
-        actual[1, 17] = 1.0625
-        report = _correctness(actual, expected)
-        assert report["relative_l2"] <= 0.005
-        assert report["cosine_similarity"] >= 0.999
-        assert not report["passed"]
-        assert report["mismatched_elements"] == report["mismatched_tokens"] == 1
-        assert report["worst_mismatch"]["token"] == 1
-        assert report["worst_mismatch"]["channel"] == 17
-
-    @pytest.mark.megamoe_int8
-    def test_megamoe_int8_rejects_global_drift():
-        expected = torch.ones((2, 2048), dtype=torch.bfloat16)
-        report = _correctness(expected + 2**-7, expected)
-        assert report["mismatched_elements"] == 0
-        assert report["relative_l2"] > 0.005
-        assert not report["passed"]
-
-    @pytest.mark.megamoe_int8
-    def test_megamoe_int8_elementwise_tolerances():
-        expected = torch.ones((2, 2048), dtype=torch.float64)
-        expected[0, :2] = torch.tensor([0.0, -1.0])
-        actual = expected.clone()
-        actual[0, 0] = _VLLM_ATOL
-        actual[0, 1] -= _VLLM_ATOL + _W8A8_RTOL
-        assert _correctness(actual, expected)["passed"]
-        assert not _correctness(actual, expected, atol=0.0)["passed"]
-        actual[0, :2] *= 1.0001
-        report = _correctness(actual, expected)
-        assert not report["passed"]
-        assert report["mismatched_elements"] == 2
-        assert report["mismatched_tokens"] == 1
-
-    @pytest.mark.megamoe_int8
-    def test_megamoe_int8_finite_and_shape_checks():
-        zeros = torch.zeros((2, 16))
-        assert _correctness(zeros, zeros)["passed"]
-        tiny = torch.full_like(zeros, 1e-8)
-        assert _correctness(tiny, tiny)["passed"]
-        assert not _correctness(zeros, tiny)["passed"]
-        assert not _correctness(zeros[:1], zeros)["passed"]
-        for value in (float("inf"), float("nan")):
-            invalid = zeros.clone()
-            invalid[0, 0] = value
-            for actual, expected in (
-                (invalid, zeros),
-                (zeros, invalid),
-                (invalid, invalid),
-            ):
-                report = _correctness(actual, expected)
-                assert not report["finite"]
-                assert not report["passed"]
-                assert report["mismatched_elements"] == 1
 
     @pytest.mark.megamoe_int8
     @pytest.mark.skipif(not _is_hygon_gfx936(), reason="requires Hygon gfx936")

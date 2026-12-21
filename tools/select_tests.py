@@ -151,7 +151,7 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_megamoe.py",
     ],
     "src/flaggems_vllm/testing/megamoe.py": ["tests/test_megamoe.py"],
-    "benchmark/megamoe_host.cpp": ["tests/test_megamoe.py"],
+    "baseline/megamoe_int8.py": ["tests/test_megamoe.py"],
     "src/flaggems_vllm/runtime/backend/_metax/mega/megamoe/__init__.py": [
         "tests/test_megamoe.py"
     ],
@@ -586,7 +586,7 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_megamoe.py"
     ],
     "src/flaggems_vllm/testing/megamoe.py": ["benchmark/test_megamoe.py"],
-    "benchmark/megamoe_host.cpp": ["benchmark/test_megamoe.py"],
+    "baseline/megamoe_int8.py": ["benchmark/test_megamoe.py"],
     "src/flaggems_vllm/runtime/backend/_metax/mega/megamoe/__init__.py": [
         "benchmark/test_megamoe.py"
     ],
