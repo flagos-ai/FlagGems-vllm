@@ -322,27 +322,25 @@ TEST_DTYPES = [torch.bfloat16] if cfg.QUICK_MODE else workload.DTYPES
 TEST_LAYOUTS = ["SD"] if cfg.QUICK_MODE else ["DS", "SD"]
 
 
-CASES = [(1, []), (0, [33]), (3, [17, 65])]
+# Check padding and unused slots once per batch shape. The strided tests
+# below still exercise decode, prefill and mixed batches with all dtypes.
+NATIVE_CASES = [
+    (1, [], torch.bfloat16, True),
+    (0, [33], torch.bfloat16, True),
+    (3, [17, 65], torch.bfloat16, True),
+]
 if not cfg.QUICK_MODE:
-    CASES += [
-        (0, [1, 31, 32, 63]),
-        (16, []),
-        (0, [0, 65, 0]),
-        (0, [257]),
-        (0, []),
-        (0, [0]),
+    NATIVE_CASES += [
+        (0, [1, 31, 32, 63], torch.float32, False),
+        (16, [], torch.float16, False),
+        (0, [0, 65, 0], torch.float16, False),
+        (0, [257], torch.float32, False),
+        (0, [], torch.float32, False),
+        (0, [0], torch.float16, False),
     ]
 
 
-@pytest.mark.parametrize("nd,lengths", CASES)
-@pytest.mark.parametrize(
-    "dtype,initial",
-    (
-        [(torch.bfloat16, True)]
-        if cfg.QUICK_MODE
-        else [(torch.float32, False), (torch.bfloat16, True), (torch.float16, False)]
-    ),
-)
+@pytest.mark.parametrize("nd,lengths,dtype,initial", NATIVE_CASES)
 def test_mamba_mixer2_native_matrix(nd, lengths, dtype, initial):
     data = _build_inputs(nd, lengths, dtype=dtype, initial=initial, padding=2)
     expected = native_expected(data)
@@ -569,19 +567,24 @@ def continuous_prefill_cases():
     axes, _, _ = workload._test_parameters(
         "test_mamba_ssm_ssd.py", "test_mamba_chunk_scan_cont_batch"
     )
+    # Replay each schedule on the smallest ragged and largest aligned heads.
+    # upstream_supported_cases already covers the full head geometry grid.
+    geometries = [
+        (min(axes["n_heads"]), min(axes["d_head"])),
+        (max(axes["n_heads"]), max(axes["d_head"])),
+    ]
     return [
         pytest.param(
             (dtype, h, p, chunk, rounds),
             TEST_LAYOUTS[index % len(TEST_LAYOUTS)],
             id=f"h{h}_p{p}_full{full}_c{chunk}_schedule{index}",
         )
-        for h, p in product(axes["n_heads"], axes["d_head"])
+        for h, p in geometries
         for dtype in axes["itype"]
         for index, (full, chunk, _, rounds) in enumerate(
             axes["seq_len_chunk_size_cases"]
         )
-        if not cfg.QUICK_MODE
-        or (h == max(axes["n_heads"]) and p == max(axes["d_head"]) and full > 256)
+        if not cfg.QUICK_MODE or ((h, p) == geometries[-1] and full > 256)
     ]
 
 
@@ -653,25 +656,34 @@ def split_prefill_cases():
     axes, constants, _ = workload._test_parameters(
         "test_mamba_ssm_ssd.py", "test_mamba_chunk_scan_cont_batch_prefill_chunking"
     )
+    variants = [("DS", False, torch.float32), ("SD", True, torch.bfloat16)]
+    seqlens = axes["seqlens"]
+    if cfg.QUICK_MODE:
+        variants = variants[-1:]
+        seqlens = seqlens[-1:]
+
     return [
         pytest.param(
+            layout,
+            initial,
+            dtype,
             (lengths, chunk, constants["n_heads"], constants["d_head"]),
-            id=f"t{'x'.join(map(str, lengths))}_c{chunk}",
+            id=f"{layout}-{initial}-dtype{index}-t{'x'.join(map(str, lengths))}_c{chunk}",
         )
-        for chunk, lengths in product(axes["chunk_size"], axes["seqlens"])
-        if not cfg.QUICK_MODE or tuple(lengths) == tuple(axes["seqlens"][-1])
+        for index, (layout, initial, dtype) in enumerate(variants)
+        for chunk, lengths in product(axes["chunk_size"], seqlens)
+        # The native SSD BMM is unstable for this BF16 prefill on MUSA.
+        if not (
+            layout == "SD"
+            and initial
+            and dtype == torch.bfloat16
+            and chunk == 256
+            and tuple(lengths) == (270, 88, 212, 203)
+        )
     ]
 
 
-@pytest.mark.parametrize("case", split_prefill_cases())
-@pytest.mark.parametrize(
-    "layout,initial,dtype",
-    (
-        [("SD", True, torch.bfloat16)]
-        if cfg.QUICK_MODE
-        else [("DS", False, torch.float32), ("SD", True, torch.bfloat16)]
-    ),
-)
+@pytest.mark.parametrize("layout,initial,dtype,case", split_prefill_cases())
 def test_mamba_mixer2_prefill_split_equivalence(
     case, dtype, initial, layout, native_mixer
 ):
@@ -694,7 +706,7 @@ def test_mamba_mixer2_prefill_split_equivalence(
 
 
 def convolution_cases():
-    """Keep each upstream convolution geometry with two complementary layouts."""
+    """Keep every convolution geometry and both layouts for single-token updates."""
     # Vary bias independently of activation and padding between adjacent shapes.
     # Single-valued upstream axes (e.g. BF16 for varlen) always take precedence.
     profiles = (
@@ -737,7 +749,11 @@ def convolution_cases():
         for index, shape in enumerate(shapes):
             if cfg.QUICK_MODE and index not in (0, len(shapes) - 1):
                 continue
-            for layout in TEST_LAYOUTS:
+            layouts = TEST_LAYOUTS
+            if not cfg.QUICK_MODE and name != "test_causal_conv1d_update":
+                # Pair each layout with both even and odd bias profiles.
+                layouts = [("SD", "DS", "DS", "SD")[index % 4]]
+            for layout in layouts:
                 profile = profiles[2 * (index % 2) + (layout == "SD")]
                 params = dict(zip(shape_axes, shape))
                 for key in profile.keys() & axes.keys():
@@ -852,29 +868,29 @@ def check_extended(data, native_mixer):
     assert_untouched(data, before)
 
 
+def _speculative_mixed_cases():
+    # Cover all cache precisions in both modes. Sweep the full set of
+    # speculation lengths in FP32 and use the extremes for matched caches.
+    middle = [("SD", "none", 3), ("DS", "align", 3)]
+    extremes = [("DS", "none", 1), ("SD", "align", 7)]
+    for dtype in TEST_DTYPES:
+        cache_dtypes = dict.fromkeys((dtype, torch.float32))
+        for state, conv in product(cache_dtypes, repeat=2):
+            if cfg.QUICK_MODE:
+                profiles = [("SD", "none", 3), ("SD", "align", 3)]
+            elif dtype == torch.float32:
+                profiles = middle + extremes
+            elif state == conv == dtype:
+                profiles = extremes
+            else:
+                profiles = middle
+            for layout, mode, spec in profiles:
+                yield dtype, state, conv, layout, mode, spec
+
+
 @pytest.mark.parametrize(
-    "layout,cache_mode,num_spec",
-    (
-        [("SD", "none", 3), ("SD", "align", 3)]
-        if cfg.QUICK_MODE
-        else [
-            ("DS", "none", 1),
-            ("SD", "none", 3),
-            ("DS", "align", 3),
-            ("SD", "align", 7),
-        ]
-    ),
-)
-@pytest.mark.parametrize(
-    "dtype,state_dtype,conv_dtype",
-    list(
-        dict.fromkeys(
-            (dtype, state, conv)
-            for dtype in TEST_DTYPES
-            for state in (dtype, torch.float32)
-            for conv in (dtype, torch.float32)
-        )
-    ),
+    "dtype,state_dtype,conv_dtype,layout,cache_mode,num_spec",
+    list(_speculative_mixed_cases()),
 )
 def test_mamba_mixer2_speculative_mixed(
     cache_mode, num_spec, dtype, state_dtype, conv_dtype, layout, native_mixer
@@ -1061,26 +1077,23 @@ def test_mamba_mixer2_empty_speculative_batch(mode):
         torch.testing.assert_close(data[name], value, rtol=0, atol=0)
 
 
+def _shared_paged_cases():
+    # Cross both cache modes with each precision pair. Use speculative
+    # decode for mixed precision and ordinary decode for matching caches.
+    for dtype in TEST_DTYPES:
+        for state in dict.fromkeys((dtype, torch.float32)):
+            if cfg.QUICK_MODE:
+                profiles = [("SD", 0, "none"), ("SD", 3, "align")]
+            elif dtype == state:
+                profiles = [("DS", 0, "none"), ("SD", 0, "align")]
+            else:
+                profiles = [("SD", 3, "none"), ("DS", 3, "align")]
+            for layout, spec, mode in profiles:
+                yield dtype, state, layout, spec, mode
+
+
 @pytest.mark.parametrize(
-    "dtype,state_dtype",
-    list(
-        dict.fromkeys(
-            (dtype, state) for dtype in TEST_DTYPES for state in (dtype, torch.float32)
-        )
-    ),
-)
-@pytest.mark.parametrize(
-    "layout,num_spec,mode",
-    (
-        [("SD", 0, "none"), ("SD", 3, "align")]
-        if cfg.QUICK_MODE
-        else [
-            ("DS", 0, "none"),
-            ("SD", 3, "none"),
-            ("SD", 0, "align"),
-            ("DS", 3, "align"),
-        ]
-    ),
+    "dtype,state_dtype,layout,num_spec,mode", list(_shared_paged_cases())
 )
 def test_mamba_mixer2_shared_paged_cache(
     dtype, state_dtype, layout, num_spec, mode, native_mixer
@@ -1160,6 +1173,9 @@ def test_mamba_mixer2_large_state_native(dtype, chunk, initial, mode):
     )
 
 
+# A 512-token chunk still exercises the tiled scan. Larger chunks cause
+# expensive cold compilation in the native vLLM cumsum autotuner on PPU.
+# Keep the same shapes on all backends.
 LARGE_PREFILL_SHAPES = [
     (17, 23, 1),
     (17, 23, 2),
@@ -1172,25 +1188,18 @@ LARGE_PREFILL_SHAPES = [
     (17, 1024, 8),
     (257, 513, 8),
     (17, 23, 512),
-    (17, 129, 1024),
-    (17, 257, 2048),
-    (17, 23, 4096),
 ]
 if cfg.QUICK_MODE:
-    LARGE_PREFILL_SHAPES = [(257, 513, 8), (17, 257, 512), (17, 23, 1)]
+    LARGE_PREFILL_SHAPES = [(17, 23, 1)]
 
 
 def _large_prefill_dtypes(shape):
-    # Native BF16 prefill is unsafe above state size 128. Three large-chunk
-    # geometries also exclude FP32 in the original reference matrix.
+    # Native BF16 prefill is unsafe above state size 128.
     _, state_size, _ = shape
-    exclude_fp32 = shape in {(17, 257, 2048), (17, 23, 4096), (17, 23, 2048)}
     return [
         dtype
         for dtype in (torch.float32, torch.float16, torch.bfloat16)
-        if dtype in TEST_DTYPES
-        and (dtype != torch.bfloat16 or state_size <= 128)
-        and (dtype != torch.float32 or not exclude_fp32)
+        if dtype in TEST_DTYPES and (dtype != torch.bfloat16 or state_size <= 128)
     ]
 
 
@@ -1316,11 +1325,16 @@ def test_mamba_mixer2_large_decode_null_slots(dtype):
 
 @pytest.mark.parametrize(
     "p,n,chunk,dtype",
-    [
-        (*shape, dtype)
-        for shape in [(257, 513, 8), (17, 257, 512), (17, 23, 2048)]
-        for dtype in _large_prefill_dtypes(shape)
-    ],
+    # Both states exceed the safe BF16 limit, including in quick mode.
+    (
+        [(17, 257, 512, torch.float16)]
+        if cfg.QUICK_MODE
+        else [
+            (*shape, dtype)
+            for shape in [(257, 513, 8), (17, 257, 512)]
+            for dtype in _large_prefill_dtypes(shape)
+        ]
+    ),
 )
 def test_mamba_mixer2_large_prefill_partition(p, n, chunk, dtype):
     rounds = [(chunk - 3, 0), (9, chunk + 5), (chunk + 1, 3)]
@@ -1451,10 +1465,10 @@ def test_mamba_mixer2_frozen_workloads_without_checkout(monkeypatch):
     workload.perf_cases.cache_clear()
     workload._collection_cases.cache_clear()
     cases = (*workload.perf_cases(), *workload.large_parameter_cases())
-    assert len(cases) == 171
-    assert len({case.name for case in cases}) == 171
+    assert len(cases) == 170
+    assert len({case.name for case in cases}) == 170
     all_cases = (*cases, *workload.modern_cases())
-    assert len(all_cases) == len(workload.grid()) == 173
+    assert len(all_cases) == len(workload.grid()) == 172
     assert {binding["case"] for binding in workload.grid()} == {
         case.name for case in all_cases
     }

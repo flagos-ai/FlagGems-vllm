@@ -2331,14 +2331,14 @@ ops:
     T-Head speedups below 0.95 are listed in the final performance summary
     without failing the test; runtime and baseline validation errors still fail.
     MetaX equivalent performance uses MACA-backed torch.cuda.Event with the
-    same 173 NVIDIA/MUSA/PPU cases and no-Graph 10-warmup/50-sample mean protocol.
+    same 172 NVIDIA/MUSA/PPU cases and no-Graph 10-warmup/50-sample mean protocol.
     It reads benchmark/base_data/mamba_mixer2_h100.json and divides the H100/MetaX
     latency ratio by the recorded chip resource factor. Normalized speedups
     below 0.9 are listed in the final summary and fail.
-    Hygon uses the same 173 cases, torch.cuda.Event on DTK, H100 baseline
+    Hygon uses the same 172 cases, torch.cuda.Event on DTK, H100 baseline
     and 0.9 threshold. BW1000 factors are selected per bottleneck and dtype.
     If DTK reports only BW, set HYGON_CHIP_MODEL to the verified board model.
-    The same script runs the 173 performance cases on Ascend 910B4.
+    The same script runs the 172 performance cases on Ascend 910B4.
     It uses torch.npu.Event with 10 warmups, then averages 50 samples without
     Graph and restores state outside Events. The H100/910B4 latency ratio is
     divided by the baseline factor for each case's bottleneck and dtype.
