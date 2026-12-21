@@ -18,7 +18,7 @@ from typing import Optional, Tuple
 import torch
 import triton
 
-from flaggems_vllm.ops.per_token_group_quant_fp8 import (
+from flaggems_vllm.ops.per_token_group_quant_fp8 import (  # noqa: F401
     HAS_TLE_RANGE_LOOP_VECTORIZE,
     _f32_to_fp8_e4m3fn,
     _per_token_group_quant_fp8_kernel,
@@ -118,10 +118,3 @@ def per_token_group_quant_fp8(
     )
 
     return x_q, x_s
-
-
-__all__ = [
-    "SUPPORTED_FP8_DTYPE",
-    "per_token_group_quant_fp8",
-    "_f32_to_fp8_e4m3fn",
-]

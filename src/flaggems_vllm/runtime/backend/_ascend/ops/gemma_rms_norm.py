@@ -82,6 +82,61 @@ def _chunk_params(n):
     return triton.next_power_of_2(n), 1, 1, False
 
 
+@triton.jit
+def _gemma_rms_norm_row(
+    y_ptr,
+    x_ptr,
+    row_off,
+    N,
+    eps,
+    w0,
+    w1,
+    w2,
+    o0,
+    o1,
+    o2,
+    m0,
+    m1,
+    m2,
+    C1: tl.constexpr,
+    C2: tl.constexpr,
+    EXACT0: tl.constexpr,
+):
+    b = row_off * N
+    if EXACT0:
+        x0 = tl.load(x_ptr + b + o0).to(tl.float32)
+    else:
+        x0 = tl.load(x_ptr + b + o0, mask=m0, other=0.0).to(tl.float32)
+    ssq = tl.sum(x0 * x0)
+    if C1 > 1:
+        x1 = tl.load(x_ptr + b + o1, mask=m1, other=0.0).to(tl.float32)
+        ssq += tl.sum(x1 * x1)
+    if C2 > 1:
+        x2 = tl.load(x_ptr + b + o2, mask=m2, other=0.0).to(tl.float32)
+        ssq += tl.sum(x2 * x2)
+    rrms = tl.rsqrt(ssq / N + eps)
+    if EXACT0:
+        tl.store(y_ptr + b + o0, (x0 * rrms * w0).to(y_ptr.dtype.element_ty))
+    else:
+        tl.store(
+            y_ptr + b + o0,
+            (x0 * rrms * w0).to(y_ptr.dtype.element_ty),
+            mask=m0,
+        )
+    if C1 > 1:
+        tl.store(
+            y_ptr + b + o1,
+            (x1 * rrms * w1).to(y_ptr.dtype.element_ty),
+            mask=m1,
+        )
+    if C2 > 1:
+        tl.store(
+            y_ptr + b + o2,
+            (x2 * rrms * w2).to(y_ptr.dtype.element_ty),
+            mask=m2,
+        )
+
+
 @triton.jit(do_not_specialize=["eps"])
 def _gemma_rms_norm_kernel(
     y_ptr,
@@ -120,79 +175,55 @@ def _gemma_rms_norm_kernel(
         w0 = (1.0 + tl.load(w_ptr + o0, mask=m0, other=0.0).to(tl.float32)) * 1.0
     if C1 > 1:
         w1 = (1.0 + tl.load(w_ptr + o1, mask=m1, other=0.0).to(tl.float32)) * 1.0
+    else:
+        w1 = w0
     if C2 > 1:
         w2 = (1.0 + tl.load(w_ptr + o2, mask=m2, other=0.0).to(tl.float32)) * 1.0
+    else:
+        w2 = w0
 
     if USE_TLE_RANGE:
         for row_off in tle.range(0, rows, 1, loop_vectorize_factor=ROW_VF):
-            b = row_off * N
-            if EXACT0:
-                x0 = tl.load(x_ptr + b + o0).to(tl.float32)
-            else:
-                x0 = tl.load(x_ptr + b + o0, mask=m0, other=0.0).to(tl.float32)
-            ssq = tl.sum(x0 * x0)
-            if C1 > 1:
-                x1 = tl.load(x_ptr + b + o1, mask=m1, other=0.0).to(tl.float32)
-                ssq += tl.sum(x1 * x1)
-            if C2 > 1:
-                x2 = tl.load(x_ptr + b + o2, mask=m2, other=0.0).to(tl.float32)
-                ssq += tl.sum(x2 * x2)
-            rrms = tl.rsqrt(ssq / N + eps)
-            if EXACT0:
-                tl.store(y_ptr + b + o0, (x0 * rrms * w0).to(y_ptr.dtype.element_ty))
-            else:
-                tl.store(
-                    y_ptr + b + o0,
-                    (x0 * rrms * w0).to(y_ptr.dtype.element_ty),
-                    mask=m0,
-                )
-            if C1 > 1:
-                tl.store(
-                    y_ptr + b + o1,
-                    (x1 * rrms * w1).to(y_ptr.dtype.element_ty),
-                    mask=m1,
-                )
-            if C2 > 1:
-                tl.store(
-                    y_ptr + b + o2,
-                    (x2 * rrms * w2).to(y_ptr.dtype.element_ty),
-                    mask=m2,
-                )
+            _gemma_rms_norm_row(
+                y_ptr,
+                x_ptr,
+                row_off,
+                N,
+                eps,
+                w0,
+                w1,
+                w2,
+                o0,
+                o1,
+                o2,
+                m0,
+                m1,
+                m2,
+                C1,
+                C2,
+                EXACT0,
+            )
     else:
         for row_off in tl.range(0, rows, 1):
-            b = row_off * N
-            if EXACT0:
-                x0 = tl.load(x_ptr + b + o0).to(tl.float32)
-            else:
-                x0 = tl.load(x_ptr + b + o0, mask=m0, other=0.0).to(tl.float32)
-            ssq = tl.sum(x0 * x0)
-            if C1 > 1:
-                x1 = tl.load(x_ptr + b + o1, mask=m1, other=0.0).to(tl.float32)
-                ssq += tl.sum(x1 * x1)
-            if C2 > 1:
-                x2 = tl.load(x_ptr + b + o2, mask=m2, other=0.0).to(tl.float32)
-                ssq += tl.sum(x2 * x2)
-            rrms = tl.rsqrt(ssq / N + eps)
-            if EXACT0:
-                tl.store(y_ptr + b + o0, (x0 * rrms * w0).to(y_ptr.dtype.element_ty))
-            else:
-                tl.store(
-                    y_ptr + b + o0,
-                    (x0 * rrms * w0).to(y_ptr.dtype.element_ty),
-                    mask=m0,
-                )
-            if C1 > 1:
-                tl.store(
-                    y_ptr + b + o1,
-                    (x1 * rrms * w1).to(y_ptr.dtype.element_ty),
-                    mask=m1,
-                )
-            if C2 > 1:
-                tl.store(
-                    y_ptr + b + o2,
-                    (x2 * rrms * w2).to(y_ptr.dtype.element_ty),
-                    mask=m2,
-                )
+            _gemma_rms_norm_row(
+                y_ptr,
+                x_ptr,
+                row_off,
+                N,
+                eps,
+                w0,
+                w1,
+                w2,
+                o0,
+                o1,
+                o2,
+                m0,
+                m1,
+                m2,
+                C1,
+                C2,
+                EXACT0,
+            )
 
 
 @triton.jit(do_not_specialize=["eps"])

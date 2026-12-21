@@ -47,6 +47,44 @@ def _shared_tile_block_m(rows):
     return 128
 
 
+@triton.jit
+def _normalize_indexer_k_row(
+    X,
+    Y,
+    weight,
+    bias,
+    row,
+    cols,
+    D: tl.constexpr,
+    STRIDE_XM,
+    STRIDE_XD,
+    EPS,
+    NO_MASK: tl.constexpr,
+):
+    if NO_MASK:
+        values = tl.load(X + row * STRIDE_XM + cols * STRIDE_XD).to(tl.float32)
+    else:
+        values = tl.load(
+            X + row * STRIDE_XM + cols * STRIDE_XD,
+            mask=cols < D,
+            other=0.0,
+        ).to(tl.float32)
+
+    mean = tl.sum(values / D)
+    if NO_MASK:
+        centered = values - mean
+    else:
+        centered = tl.where(cols < D, values - mean, 0.0)
+    variance = tl.sum(centered * centered) / D
+    rstd = tl.rsqrt(variance + EPS)
+    result = centered * rstd
+    result = result * weight + bias
+    if NO_MASK:
+        tl.store(Y + row * D + cols, result)
+    else:
+        tl.store(Y + row * D + cols, result, mask=cols < D)
+
+
 # ------------------------------------------------------------------
 # Kernel
 # ------------------------------------------------------------------
@@ -85,56 +123,36 @@ def _ascend_fused_indexer_k_norm_kernel(
         valid_rows = tl.minimum(ROWS_PER_BLOCK, M - row_start)
         for r in tle.range(0, valid_rows, loop_vectorize_factor=VF):
             row = row_start + r
-            if NO_MASK:
-                values = tl.load(X + row * STRIDE_XM + cols * STRIDE_XD).to(tl.float32)
-            else:
-                values = tl.load(
-                    X + row * STRIDE_XM + cols * STRIDE_XD,
-                    mask=cols < D,
-                    other=0.0,
-                ).to(tl.float32)
-
-            mean = tl.sum(values / D)
-            if NO_MASK:
-                centered = values - mean
-            else:
-                centered = tl.where(cols < D, values - mean, 0.0)
-            variance = tl.sum(centered * centered) / D
-            rstd = tl.rsqrt(variance + EPS)
-            result = centered * rstd
-            result = result * weight + bias
-            if NO_MASK:
-                tl.store(Y + row * D + cols, result)
-            else:
-                tl.store(Y + row * D + cols, result, mask=cols < D)
+            _normalize_indexer_k_row(
+                X,
+                Y,
+                weight,
+                bias,
+                row,
+                cols,
+                D,
+                STRIDE_XM,
+                STRIDE_XD,
+                EPS,
+                NO_MASK,
+            )
     else:
         for r in range(ROWS_PER_BLOCK):
             row = row_start + r
             if row < M:
-                if NO_MASK:
-                    values = tl.load(X + row * STRIDE_XM + cols * STRIDE_XD).to(
-                        tl.float32
-                    )
-                else:
-                    values = tl.load(
-                        X + row * STRIDE_XM + cols * STRIDE_XD,
-                        mask=cols < D,
-                        other=0.0,
-                    ).to(tl.float32)
-
-                mean = tl.sum(values / D)
-                if NO_MASK:
-                    centered = values - mean
-                else:
-                    centered = tl.where(cols < D, values - mean, 0.0)
-                variance = tl.sum(centered * centered) / D
-                rstd = tl.rsqrt(variance + EPS)
-                result = centered * rstd
-                result = result * weight + bias
-                if NO_MASK:
-                    tl.store(Y + row * D + cols, result)
-                else:
-                    tl.store(Y + row * D + cols, result, mask=cols < D)
+                _normalize_indexer_k_row(
+                    X,
+                    Y,
+                    weight,
+                    bias,
+                    row,
+                    cols,
+                    D,
+                    STRIDE_XM,
+                    STRIDE_XD,
+                    EPS,
+                    NO_MASK,
+                )
 
 
 # ------------------------------------------------------------------

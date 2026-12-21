@@ -65,6 +65,23 @@ def _ue8m0_scale(encoded):
 
 
 @triton.jit
+def _dequantize_and_store_block(
+    token_data,
+    scale_base,
+    out_row,
+    qblock,
+    QUANT_BLOCK: tl.constexpr,
+):
+    qoffs = qblock * QUANT_BLOCK + tl.arange(0, QUANT_BLOCK)
+    x_u8 = tl.load(token_data + qoffs)
+    x_fp8 = _e4m3_to_f32(x_u8)
+    encoded = tl.load(scale_base + qblock)
+    scale = _ue8m0_scale(encoded)
+    x = x_fp8 * scale
+    tl.store(out_row + qoffs, x.to(tl.bfloat16))
+
+
+@triton.jit
 def _dequantize_and_gather_k_cache_kernel(
     out_ptr,
     out_u8_ptr,
@@ -117,41 +134,25 @@ def _dequantize_and_gather_k_cache_kernel(
         if nope_dim % quant_block == 0:
             if USE_TLE_RANGE:
                 for qblock in tle.range(0, n_quant_blocks, loop_vectorize_factor=4):
-                    qoffs = qblock * quant_block + tl.arange(0, quant_block)
-                    x_u8 = tl.load(token_data + qoffs)
-                    x_fp8 = _e4m3_to_f32(x_u8)
-                    encoded = tl.load(scale_base + qblock)
-                    scale = _ue8m0_scale(encoded)
-                    x = x_fp8 * scale
-                    tl.store(out_row + qoffs, x.to(tl.bfloat16))
+                    _dequantize_and_store_block(
+                        token_data, scale_base, out_row, qblock, quant_block
+                    )
             else:
                 for qblock in tl.static_range(0, n_quant_blocks):
-                    qoffs = qblock * quant_block + tl.arange(0, quant_block)
-                    x_u8 = tl.load(token_data + qoffs)
-                    x_fp8 = _e4m3_to_f32(x_u8)
-                    encoded = tl.load(scale_base + qblock)
-                    scale = _ue8m0_scale(encoded)
-                    x = x_fp8 * scale
-                    tl.store(out_row + qoffs, x.to(tl.bfloat16))
+                    _dequantize_and_store_block(
+                        token_data, scale_base, out_row, qblock, quant_block
+                    )
         else:
             if USE_TLE_RANGE:
                 for qblock in tle.range(0, n_quant_blocks - 1, loop_vectorize_factor=4):
-                    qoffs = qblock * quant_block + tl.arange(0, quant_block)
-                    x_u8 = tl.load(token_data + qoffs)
-                    x_fp8 = _e4m3_to_f32(x_u8)
-                    encoded = tl.load(scale_base + qblock)
-                    scale = _ue8m0_scale(encoded)
-                    x = x_fp8 * scale
-                    tl.store(out_row + qoffs, x.to(tl.bfloat16))
+                    _dequantize_and_store_block(
+                        token_data, scale_base, out_row, qblock, quant_block
+                    )
             else:
                 for qblock in tl.static_range(0, n_quant_blocks - 1):
-                    qoffs = qblock * quant_block + tl.arange(0, quant_block)
-                    x_u8 = tl.load(token_data + qoffs)
-                    x_fp8 = _e4m3_to_f32(x_u8)
-                    encoded = tl.load(scale_base + qblock)
-                    scale = _ue8m0_scale(encoded)
-                    x = x_fp8 * scale
-                    tl.store(out_row + qoffs, x.to(tl.bfloat16))
+                    _dequantize_and_store_block(
+                        token_data, scale_base, out_row, qblock, quant_block
+                    )
 
             qblock = n_quant_blocks - 1
             qoffs = qblock * quant_block + tl.arange(0, quant_block)
