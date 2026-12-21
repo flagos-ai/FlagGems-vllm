@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 FlagOS Contributors
-"""Device Event timing: 10 warmups, mean of 50 timed calls, without Graph capture.
-
-Fixed call counts apply to both Gems and native vLLM. State resets are outside events.
-Historical baselines must be recollected with the matching Event mean protocol.
+"""Ascend uses do_bench_npu with 5 warmups and 30 active calls.
+Other backends use the mean of 50 device Events after 10 warmups.
 """
 
 import hashlib
@@ -31,7 +29,15 @@ from benchmark.consts import (
     collector_relative_scaling_factor,
     lookup_base_record_ex,
 )
-from benchmark.utils import TIMED_CALLS, TIMING_PROTOCOL, WARMUP_CALLS, event_samples
+from benchmark.utils import (
+    ASCEND_PROFILER_API,
+    ASCEND_PROFILER_TIMING,
+    TIMED_CALLS,
+    TIMING_PROTOCOL,
+    WARMUP_CALLS,
+    ascend_profiler_latency,
+    event_samples,
+)
 from flaggems_vllm import MoEPermuteScratch, moe_permute
 
 device_fn = gems.runtime.torch_device_fn
@@ -85,9 +91,9 @@ def _input_specs(data):
     }
 
 
-def _event_name():
+def _timing_device():
     if gems.vendor_name == "ascend":
-        return "Ascend NPU Event (torch.npu.Event)"
+        return ASCEND_PROFILER_TIMING["timing_device"]
     if gems.vendor_name == "mthreads":
         return "MUSA Event"
     if gems.vendor_name == "thead":
@@ -97,14 +103,6 @@ def _event_name():
     if gems.vendor_name == "hygon":
         return "Hygon Event (torch.cuda.Event)"
     return "CUDA Event"
-
-
-def _event_api():
-    if gems.vendor_name == "ascend":
-        if device_fn.Event is not torch.npu.Event:
-            raise RuntimeError("Ascend moe_permute requires torch.npu.Event")
-        return "torch.npu.Event"
-    return f"{device_fn.__name__}.Event"
 
 
 @lru_cache(None)
@@ -127,6 +125,7 @@ def _equivalent_environment():
     paths = (
         Path(__file__).resolve(),
         Path(workload.__file__).resolve(),
+        repo / "benchmark/utils.py",
         repo / "src/flaggems_vllm/ops/moe_permute.py",
         backend / "ops/moe_permute.py",
         backend / "ops/__init__.py",
@@ -138,7 +137,9 @@ def _equivalent_environment():
         torch_distribution=importlib.metadata.version("torch"),
         triton=triton.__version__,
         backend=gems.vendor_name,
-        event_api=_event_api(),
+        event_api=(
+            None if gems.vendor_name == "ascend" else f"{device_fn.__name__}.Event"
+        ),
         cuda_visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES"),
         musa_visible_devices=os.environ.get("MUSA_VISIBLE_DEVICES"),
         cuda_runtime_version=getattr(torch.version, "cuda", None),
@@ -158,6 +159,7 @@ def _equivalent_environment():
         )
     elif gems.vendor_name == "ascend":
         environment.update(
+            benchmark_api=ASCEND_PROFILER_API,
             cann_version=getattr(torch.version, "cann", None),
             npu_device=device_fn.current_device(),
             ascend_rt_visible_devices=os.environ.get("ASCEND_RT_VISIBLE_DEVICES"),
@@ -328,7 +330,7 @@ class MoEPermuteBenchmark(Benchmark):
                 )
             if gems.vendor_name in EQUIVALENT_VENDORS:
                 # Compilation, autotuning and persistent-capacity growth are
-                # outside Event intervals. There is no PyTorch perf reference.
+                # outside the timed region. There is no PyTorch perf reference.
                 self.candidate(**data)
             elif binding["suite"] == "legacy":
                 self.torch_op(**data)
@@ -358,21 +360,24 @@ class MoEPermuteBenchmark(Benchmark):
         self.current_details = config(
             self.current_binding, kwargs["hidden_states"].dtype
         )
-        self.current_details.update(
-            graph=False,
-            timing_protocol=TIMING_PROTOCOL,
-            timing_device=_event_name(),
-            timing_api=_event_api(),
-            warmup_calls=WARMUP_CALLS,
-            timed_calls=TIMED_CALLS,
-            aggregation="mean",
-        )
+        self.current_details["graph"] = False
+        if gems.vendor_name == "ascend":
+            self.current_details.update(ASCEND_PROFILER_TIMING)
+        else:
+            self.current_details.update(
+                timing_protocol=TIMING_PROTOCOL,
+                timing_device=_timing_device(),
+                timing_api=f"{device_fn.__name__}.Event",
+                warmup_calls=WARMUP_CALLS,
+                timed_calls=TIMED_CALLS,
+                aggregation="mean",
+            )
         return self.current_details
 
-    def get_baseline_scaling_factor(self, record, dtype):
+    def get_baseline_scaling_factor(self, record, dtype, *args, **kwargs):
         if gems.vendor_name in EQUIVALENT_VENDORS:
             return self.current_details["hardware_factor"]
-        return super().get_baseline_scaling_factor(record, dtype)
+        return super().get_baseline_scaling_factor(record, dtype, *args, **kwargs)
 
     def get_latency(self, op, **data):
         if gems.vendor_name not in EQUIVALENT_VENDORS:
@@ -385,7 +390,7 @@ class MoEPermuteBenchmark(Benchmark):
         details.update(
             backend=gems.vendor_name,
             gpu=device_fn.get_device_name(),
-            timing_device=_event_name(),
+            timing_device=_timing_device(),
             accuracy="NOT_RUN (separate correctness suite)",
             accuracy_reference=None,
             correctness_test="tests/test_moe_permute.py",
@@ -415,28 +420,35 @@ class MoEPermuteBenchmark(Benchmark):
                 baseline_content_sha256=self.baseline_sha256,
                 environment=_equivalent_environment(),
             )
-            samples = event_samples(lambda: op(**data), device_fn)
-            if not samples or not all(_positive_finite(v) for v in samples):
-                raise ValueError("MoE device Event samples must be positive and finite")
-            latency = statistics.mean(samples)
-            quintiles = (
-                statistics.quantiles(samples, n=5, method="inclusive")
-                if len(samples) > 1
-                else [latency] * 4
-            )
+            if gems.vendor_name == "ascend":
+                latency = ascend_profiler_latency(lambda: op(**data))
+            else:
+                samples = event_samples(lambda: op(**data), device_fn)
+                if not samples or not all(_positive_finite(v) for v in samples):
+                    raise ValueError(
+                        "MoE device Event samples must be positive and finite"
+                    )
+                latency = statistics.mean(samples)
+                quintiles = (
+                    statistics.quantiles(samples, n=5, method="inclusive")
+                    if len(samples) > 1
+                    else [latency] * 4
+                )
+                details.update(
+                    sample_count=len(samples),
+                    sample_min_ms=min(samples),
+                    sample_p20_ms=quintiles[0],
+                    sample_p80_ms=quintiles[-1],
+                    sample_max_ms=max(samples),
+                    sample_preview_ms=samples[:8],
+                    samples_ms=list(samples),
+                )
             normalized = base_ms / latency / factor
             threshold = REPORT_ONLY_THRESHOLDS.get(
                 gems.vendor_name, MIN_NORMALIZED_SPEEDUP
             )
             details.update(
                 gems_latency_ms=latency,
-                sample_count=len(samples),
-                sample_min_ms=min(samples),
-                sample_p20_ms=quintiles[0],
-                sample_p80_ms=quintiles[-1],
-                sample_max_ms=max(samples),
-                sample_preview_ms=samples[:8],
-                samples_ms=list(samples),
                 raw_speedup=base_ms / latency,
                 normalized_speedup=normalized,
                 performance_threshold=threshold,

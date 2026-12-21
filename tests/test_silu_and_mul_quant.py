@@ -36,28 +36,29 @@ def _fp8_dtype(device):
 
 
 # ``(tokens, hidden_size)``; the input is ``(tokens, 2 * hidden_size)``.
-# Union of vLLM's ``test_silu_mul_nvfp4_quant.py`` shapes (converted from
-# ``(M, 2K)``), the flaggems pointwise shapes projected onto ``(tokens, hidden)``
-# and the wide rows the kernel is normally run at; keep in sync with
-# ``benchmark/test_silu_and_mul_quant.py``.
+# The six wide rows are the production shapes the kernel is run at -- the same
+# rows ``benchmark/test_silu_and_mul_quant.py`` measures and the H100 baseline
+# records (``benchmark/base_data/silu_and_mul_quant_h100.json``).  The three
+# boundary rows come from vLLM's ``test_silu_mul_nvfp4_quant.py`` (converted
+# from ``(M, 2K)``): a single-token row, a non-power-of-two hidden size (tail
+# handling) and a narrow hidden with a large tail.  The rest of the upstream
+# grid is redundant with these and the wide rows.
 SHAPES = [
     (1, 48),
-    (5, 48),
-    (130, 48),
     (130, 80),
-    (1, 128),
-    (64, 128),
-    (256, 64),
-    (256, 128),
     (2, 3696),
-    (64, 32),
     (4096, 2048),
     (32768, 256),
-    (1, 4096),
     (1024, 8192),
     (2048, 8192),
     (4096, 8192),
     (4096, 14336),
+    # [new][P0][real] Xing4.1-Preview (285B) prefill row from the profiler dump.
+    (8192, 4096),
+    # [new][P0][real] Xing4.1-Preview decode row (single token per seq).
+    (1, 4096),
+    # [new][P1][inferred] Xing serving decode aggregate batch (max-num-seqs=128).
+    (128, 4096),
 ]
 
 DTYPES = [torch.float16, torch.bfloat16]
@@ -85,6 +86,19 @@ def torch_silu_and_mul_quant(x, scale, out_dtype=torch.float8_e4m3fn):
     return scaled.clamp(-limit, limit).to(out_dtype)
 
 
+def _fp8_step(v):
+    """One e4m3 step at ``v`` (dequantized units of ``v`` itself).
+
+    Mantissa is 3 bits, so the normal field steps by ``2**(exp-3)``; below the
+    smallest normal the subnormal grid is uniform at ``2**-9``.
+    """
+    a = v.abs()
+    e = torch.floor(torch.log2(a.clamp_min(2.0**-9)))
+    return torch.where(
+        a >= 2.0**-6, torch.pow(2.0, e - 3.0), torch.full_like(a, 2.0**-9)
+    )
+
+
 def _check(q, ref, dtype, scale):
     # int8 storage uses a uniform grid, so a one-step difference at a small
     # value is a 100% relative error and the fp8 criterion below would reject
@@ -99,10 +113,17 @@ def _check(q, ref, dtype, scale):
     # Comparing float values also keeps `-0.0` and `+0.0` equal, which the
     # raw fp8 byte comparison would flag as a 128-index difference.
     total = ref.numel()
-    dr = ref.float() * float(scale.reshape(-1)[0].item())
-    dq = q.float() * float(scale.reshape(-1)[0].item())
+    scale_val = float(scale.reshape(-1)[0].item())
+    dr = ref.float() * scale_val
+    dq = q.float() * scale_val
     err = (dq - dr).abs()
-    hard = int((err > 0.25 * dr.abs().clamp_min(1e-6)).sum())
+    # "Two fp8 steps" is a relative statement only above the smallest normal
+    # (2**-6): below it the e4m3 grid is uniform at 2**-9, so a single step is
+    # already 25% of a value near the floor and the relative bound alone would
+    # flag a legitimate rounding difference.  Flag an element only when both
+    # the relative bound and the two-step grid bound are exceeded.
+    step = _fp8_step(dr / scale_val) * scale_val
+    hard = int(((err > 0.25 * dr.abs().clamp_min(1e-6)) & (err > 2.0 * step)).sum())
     assert hard == 0, f"{dtype}: {hard} element(s) deviate by more than two fp8 steps"
     allowed = max(1 if total < 4096 else 0, int(total * 0.001))
     bad = int((err > 0).sum())
@@ -237,6 +258,12 @@ def _quant_int8_probe(y_ptr, o_ptr, N: tl.constexpr):
 def test_quant_int8_rounding():
     """The int8 helper matches ``round().clamp(-128, 127)`` exactly, ties included."""
     device = flaggems_vllm.device
+    # The int8 encoder is only consumed by backends without fp8 storage (the
+    # Ascend 910B W8A8 path); on fp8 backends this probe is dead code, and on
+    # MUSA its saturating float->int8 conversion crashes the vendor ``llc`` at
+    # instruction selection instead of failing cleanly.  Gate it like the other
+    # int8-only tests so the probe is never compiled where int8 cannot be used.
+    _int8_only(device)
     values = [
         0.0,
         -0.0,

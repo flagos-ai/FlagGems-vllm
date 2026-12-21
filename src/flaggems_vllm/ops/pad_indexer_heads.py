@@ -17,6 +17,7 @@ from flaggems_vllm.utils import libentry, libtuner
 logger = logging.getLogger(__name__)
 
 _STORAGE_TYPES = {1: tl.int8, 2: tl.int16, 4: tl.int32, 8: tl.int64}
+_ASCEND_STORAGE_TYPES = {1: torch.int8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
 # Keep these values in the tuning key, without generating Ascend binaries for
 # incidental scalar divisibility/one-value specializations.
 _DYNAMIC_INDEX_DIMS = (
@@ -95,7 +96,6 @@ def _pad_indexer_heads_kernel(
 
 def _prepare_pad_indexer_heads(x: torch.Tensor, pad: int):
     """Validate the shared interface and allocate fresh output storage."""
-    logger.debug("GEMS PAD_INDEXER_HEADS")
     pad = operator.index(pad)
     sizes = tuple(x.shape)
     if len(sizes) == 0:
@@ -125,6 +125,16 @@ def _prepare_pad_indexer_heads(x: torch.Tensor, pad: int):
     return torch.empty(shape, dtype=x.dtype, device=device), pad
 
 
+def _storage_view(x, unit_size):
+    if runtime.device.vendor_name != "ascend":
+        return triton.reinterpret(x, _STORAGE_TYPES[unit_size])
+    # Ascend's profiler calls size() on pointer arguments. TensorWrapper lacks it.
+    if x.element_size() > unit_size:
+        # Split complex128 into two int64 lanes even when the last stride is not 1.
+        x = x.unsqueeze(-1)
+    return x.view(_ASCEND_STORAGE_TYPES[unit_size])
+
+
 def _launch_pad_indexer_heads(x, out, pad, grid_limit=None):
     """Launch the shared copy, optionally looping over a bounded grid."""
     if grid_limit is not None:
@@ -140,7 +150,6 @@ def _launch_pad_indexer_heads(x, out, pad, grid_limit=None):
     if count == 0:
         return out
     unit_size = min(itemsize, 8)
-    storage_type = _STORAGE_TYPES[unit_size]
     units = itemsize // unit_size
     contiguous = x.is_contiguous()
     guard = (
@@ -158,8 +167,8 @@ def _launch_pad_indexer_heads(x, out, pad, grid_limit=None):
                 ),
             )
         ](
-            triton.reinterpret(x, storage_type),
-            triton.reinterpret(out, storage_type),
+            _storage_view(x, unit_size),
+            _storage_view(out, unit_size),
             sizes[0],
             sizes[1],
             pad,
@@ -184,5 +193,6 @@ def pad_indexer_heads(x: torch.Tensor, pad: int) -> torch.Tensor:
     All strided layouts with nonnegative strides, including broadcast views,
     are read directly. The inference API preserves storage bits, not autograd.
     """
+    logger.debug("GEMS PAD_INDEXER_HEADS")
     out, pad = _prepare_pad_indexer_heads(x, pad)
     return _launch_pad_indexer_heads(x, out, pad)
