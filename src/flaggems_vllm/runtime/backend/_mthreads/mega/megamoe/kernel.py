@@ -59,6 +59,7 @@ _REQUIRED_TLE = (
     "gpu.barrier_arrive",
     "gpu.wgmma",
     "gpu.wgmma_wait",
+    "gpu.buffered_tensor.slot",
     "gpu.buffered_tensor.subslice",
 )
 

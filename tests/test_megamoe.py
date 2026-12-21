@@ -958,7 +958,12 @@ def test_mthreads_workspace_plan(tokens, ranks):
 def test_mthreads_reject_unsupported_tle(monkeypatch):
     from flaggems_vllm.runtime.backend._mthreads.mega.megamoe import kernel
 
-    monkeypatch.setattr(kernel.tle_api, "is_tle_supported", lambda primitives: False)
+    # Reject a backend that advertises every required primitive except slot.
+    monkeypatch.setattr(
+        kernel.tle_api,
+        "is_tle_supported",
+        lambda primitives: "gpu.buffered_tensor.slot" not in primitives,
+    )
     with pytest.raises(NotImplementedError, match="TLE"):
         kernel.prepare_megamoe_fp8(*([None] * 10))
 
