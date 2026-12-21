@@ -124,7 +124,7 @@ def _patch_gcu_compiler_opt():
     _toolkit.gcu_compiler_opt = _shim
 
 
-# _patch_gcu_compiler_opt()  # DISABLED 2026-11-09: private GCUIR shim regressed; see commit b333be6
+# _patch_gcu_compiler_opt()  # DISABLED 2026-11-09: private GCUIR shim regressed in testing, see commit b333be6
 
 
 logger = logging.getLogger(__name__)

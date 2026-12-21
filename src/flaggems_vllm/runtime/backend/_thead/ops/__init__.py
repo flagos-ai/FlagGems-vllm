@@ -89,12 +89,16 @@ from flaggems_vllm.runtime.backend._thead.ops.mamba_mixer2 import (
     mamba_mixer2_forward,
 )
 from flaggems_vllm.runtime.backend._thead.ops.marlin_gemm import marlin_gemm
+from flaggems_vllm.runtime.backend._thead.ops.matmul_persistent import matmul_persistent
 from flaggems_vllm.runtime.backend._thead.ops.megamhc import (
     mega_mhc,
     pack_mega_mhc_weights,
 )
 from flaggems_vllm.runtime.backend._thead.ops.megapreattention import megapreattention
 from flaggems_vllm.runtime.backend._thead.ops.mhc_pre_broadcast import mhc_pre_broadcast
+from flaggems_vllm.runtime.backend._thead.ops.mhc_shifted_post_pre import (
+    mhc_shifted_post_pre,
+)
 from flaggems_vllm.runtime.backend._thead.ops.moe_permute import moe_permute
 from flaggems_vllm.runtime.backend._thead.ops.moe_unpermute import moe_unpermute
 from flaggems_vllm.runtime.backend._thead.ops.per_token_group_quant_fp8 import (
@@ -109,6 +113,9 @@ from flaggems_vllm.runtime.backend._thead.ops.quantize_and_insert_k_cache import
 )
 from flaggems_vllm.runtime.backend._thead.ops.run_kda_projection_overlap import (
     run_kda_projection_overlap,
+)
+from flaggems_vllm.runtime.backend._thead.ops.select_candidate_blocks_cooperative import (
+    select_candidate_blocks_cooperative,
 )
 from flaggems_vllm.runtime.backend._thead.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
     split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
@@ -162,9 +169,11 @@ __all__ = [
     "mamba_mixer2",
     "mamba_mixer2_forward",
     "marlin_gemm",
+    "matmul_persistent",
     "mega_mhc",
     "megapreattention",
     "mhc_pre_broadcast",
+    "mhc_shifted_post_pre",
     "moe_permute",
     "moe_unpermute",
     "pack_mega_mhc_weights",
@@ -176,6 +185,7 @@ __all__ = [
     "quantize_gdn_state_int8",
     "qwen4_hc_inject_combine",
     "run_kda_projection_overlap",
+    "select_candidate_blocks_cooperative",
     "silu_and_mul_quant",
     "silu_and_mul_quant_out",
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
@@ -221,7 +231,7 @@ from flaggems_vllm.runtime.backend._thead.ops.hyperconnection import (
 )
 from flaggems_vllm.runtime.backend._thead.ops.moe_sum import moe_sum  # noqa: E402
 from flaggems_vllm.runtime.backend._thead.ops.qsa_attention import (  # noqa: E402
-    qsa_sparse_paged_attention,
+    qsa_sparse_paged_attention_vllm as qsa_sparse_paged_attention,
 )
 from flaggems_vllm.runtime.backend._thead.ops.silu_and_mul_quant import (  # noqa: E402
     silu_and_mul_quant,

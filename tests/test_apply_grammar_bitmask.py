@@ -146,6 +146,10 @@ def _check(case):
 def _require_device_dtype(dtype):
     if dtype == torch.bfloat16 and not flaggems_vllm.runtime.device.support_bf16:
         pytest.skip("backend does not support bfloat16")
+    if flaggems_vllm.vendor_name == "enflame" and dtype == torch.float64:
+        pytest.skip(
+            "enflame GCU has no native FP64 arithmetic; float64 kernels and storage are unsupported"
+        )
     if dtype in FP8_DTYPES:
         if not kernel_supports_fp8_e4m3():
             pytest.skip("runtime does not support fp8")

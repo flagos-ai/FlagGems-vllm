@@ -101,6 +101,11 @@ class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
     """Measure steady-state decode after both implementations are prepared."""
 
     def __init__(self):
+        if flaggems_vllm.vendor_name == "enflame":
+            # enflame has no flash_mla_fp8 native baseline; measure Gems latency only.
+            super().__init__("flash_mla_with_kvcache_w8a8", None, [torch.bfloat16])
+            self.set_gems(flaggems_vllm.flash_mla_with_kvcache_w8a8)
+            return
         if not HAS_NATIVE_FLASHMLA:
             raise RuntimeError("The backend-native FlashMLA baseline is required")
         super().__init__(
@@ -112,6 +117,12 @@ class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
         for shape in self.shapes:
             self.gems_input = None
             self.native_input = None
+            if flaggems_vllm.vendor_name == "enflame":
+                for inputs, _, _ in self.make_input(TestParam(*shape), dtype):
+                    args, kwargs = self.unpack_to_args_kwargs(inputs)
+                    self.input_shapes = super().record_shapes(*args, **kwargs)
+                    yield (*args, kwargs)
+                continue
             if IS_MTHREADS:
                 gc.collect()
                 torch.musa.empty_cache()
@@ -172,7 +183,7 @@ class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
                     yield (*native_args, kwargs)
 
     def get_latency(self, op, *args, **kwargs):
-        if op is self.gems_op:
+        if op is self.gems_op and flaggems_vllm.vendor_name != "enflame":
             latency = super().get_latency(op, *self.gems_input)
             if IS_METAX:
                 handle = self.gems_input[0]
@@ -250,7 +261,7 @@ class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
 
 @pytest.mark.flash_mla_with_kvcache_w8a8
 @pytest.mark.skipif(
-    not (SUPPORTED and HAS_NATIVE_FLASHMLA),
+    not (SUPPORTED and HAS_NATIVE_FLASHMLA) and flaggems_vllm.vendor_name != "enflame",
     reason="W8A8 MLA benchmark requires a supported device and its native baseline",
 )
 def test_flash_mla_with_kvcache_w8a8():

@@ -7,10 +7,13 @@ import torch
 
 
 def _ascend():
+    import flaggems_vllm
+
+    if flaggems_vllm.vendor_name == "enflame":
+        return flaggems_vllm, torch.device("gcu", 0)
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("Ascend NPU is unavailable")
-    import flaggems_vllm
 
     return flaggems_vllm, torch.device("npu", torch.npu.current_device())
 

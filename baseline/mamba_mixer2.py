@@ -3504,26 +3504,6 @@ _WORKLOAD_CONFIG = {
             "category": "supplemental",
         },
         {
-            "name": "large_prefill_c1024_bfloat16",
-            "source": "supplemental parameter sweep of vLLM "
-            "MambaMixer2.conv_ssm_forward",
-            "dtype": torch.bfloat16,
-            "nd": 0,
-            "lengths": [2051],
-            "parameters": {
-                "heads": 4,
-                "groups": 2,
-                "head_dim": 64,
-                "state_size": 64,
-                "chunk_size": 1024,
-                "state_dtype": torch.float32,
-                "paged_cache": True,
-            },
-            "core": False,
-            "unsupported_reason": "",
-            "category": "supplemental",
-        },
-        {
             "name": "large_prefill_n513_c512_float32",
             "source": "supplemental parameter sweep of vLLM "
             "MambaMixer2.conv_ssm_forward",

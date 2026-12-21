@@ -721,6 +721,20 @@ class RunCiTargetsTest(TemporaryRepositoryTestCase):
         self.assertIn("--iter", commands[0])
         self.assertEqual(commands[0][commands[0].index("--iter") + 1], "1")
 
+    def test_benchmark_command_places_targets_before_conftest_options(self):
+        commands = run_ci_targets.build_commands(
+            {
+                "tests": [],
+                "benchmarks": [
+                    "benchmark/test_a.py",
+                    "benchmark/test_b.py",
+                ],
+            }
+        )
+        cmd = commands[0]
+        self.assertLess(cmd.index("benchmark/test_a.py"), cmd.index("--level"))
+        self.assertLess(cmd.index("benchmark/test_b.py"), cmd.index("--level"))
+
     def test_rejects_unsafe_or_malformed_targets(self):
         with self.assertRaises(ValueError):
             run_ci_targets.load_targets(
@@ -1191,14 +1205,14 @@ class CiWorkflowPolicyTest(unittest.TestCase):
         self.assertIn(author_guard, non_nvidia_job)
         self.assertNotIn("github.actor != 'dependabot[bot]'", workflow)
 
-    def test_labels_come_from_the_api_after_triage(self):
+    def test_labels_are_computed_from_base_and_api_without_waiting(self):
         repo_root = Path(__file__).resolve().parents[1]
         workflow = (repo_root / ".github/workflows/unittest.yaml").read_text(
             encoding="utf-8"
         )
-        self.assertLess(
-            workflow.index("id: wait-for-triage"), workflow.index("id: get-labels")
-        )
+        self.assertNotIn("id: wait-for-triage", workflow)
+        self.assertIn("baseSha = context.payload.pull_request.base.sha", workflow)
+        self.assertIn("ref: baseSha", workflow)
         self.assertLess(
             workflow.index("id: get-labels"), workflow.index("id: select-backends")
         )
