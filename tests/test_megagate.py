@@ -1938,6 +1938,55 @@ class TestHygonMegaGateContext:
         assert torch.equal(indices, (expected + 1).expand_as(indices))
         torch.testing.assert_close(weights, torch.full_like(weights, 1 / profile.topk))
 
+    @pytest.mark.parametrize("warps", [8, 4])
+    @torch.inference_mode()
+    def test_qwen_routing_stays_in_tile(self, warps):
+        from flaggems_vllm.runtime.backend._hygon.mega.megagate.kernels import (
+            _qwen_pruned_megagate,
+        )
+
+        # Launch only the first tile's four expert blocks. The next tile must
+        # keep its sentinels even when the final batch has 48 or 16 spare rows.
+        tokens, tile_rows = 192, 144
+        profile = HYGON_PROFILES[-1]
+        x, weight, _ = make_hygon_inputs(profile, tokens)
+        partial = torch.zeros((tokens, 4 * 16), dtype=torch.int32, device=x.device)
+        arrivals = partial.new_zeros(1)
+        ids = partial.new_full((tokens, profile.topk), -1)
+        weights = ids.float()
+        _qwen_pruned_megagate[(4,)](
+            x,
+            weight,
+            partial,
+            arrivals,
+            weights,
+            ids,
+            tokens,
+            H=profile.hidden,
+            E=profile.experts,
+            TOPK=profile.topk,
+            SCALE=profile.scale,
+            BM=128,
+            BN=128,
+            TRANSPOSE=True,
+            ROWS=8 * warps,
+            BK=64,
+            GROUP_M=0,
+            WARPS=warps,
+            TOKEN_ROWS=tile_rows,
+            UNROLL=warps,
+            ACTIVATION_ORDER=None,
+            num_warps=warps,
+            num_stages=1,
+            matrix_instr_nonkdim=16,
+            kpack=2,
+            num_ldmatrixes=0,
+        )
+        assert (ids[:tile_rows] >= 0).all()
+        assert (weights[:tile_rows] >= 0).all()
+        assert (ids[tile_rows:] == -1).all()
+        assert (weights[tile_rows:] == -1).all()
+
     @torch.inference_mode()
     def test_stream_and_graph_ownership(self):
         profile = HYGON_PROFILES[1]

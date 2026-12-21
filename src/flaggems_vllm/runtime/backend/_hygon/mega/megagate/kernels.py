@@ -569,17 +569,26 @@ def _qwen_pruned_megagate(
             TOKEN_ROWS - BM,
         )
     if _publish_partial(Arrivals + tile, n_blocks, WARPS):
-        batches = (
-            1 if ROWS == TOKEN_ROWS else tl.cdiv(tl.minimum(T - base, TOKEN_ROWS), ROWS)
-        )
+        # The arrival counter only covers this tile. A 144-row tile ends
+        # partway through the last 32- or 64-row routing batch.
+        tile_end = tl.minimum(T, base + TOKEN_ROWS)
+        batches = 1 if ROWS == TOKEN_ROWS else tl.cdiv(tile_end - base, ROWS)
         for start in range(batches):
             t = base + start * ROWS + tl.arange(0, ROWS)
             load_offset = t[:, None] * width + tl.arange(0, width)[None, :]
-            staged = tl.load(Partial + load_offset, t[:, None] < T, other=0)
+            staged = tl.load(Partial + load_offset, t[:, None] < tile_end, other=0)
             ranked = staged.to(tl.uint32, bitcast=True)
             keys = _qwen_topk(ranked, pad, SORTED=True)
             _store_routes(
-                _softmax_logits(keys), keys, Weights, Indices, t, T, TOPK, SCALE, True
+                _softmax_logits(keys),
+                keys,
+                Weights,
+                Indices,
+                t,
+                tile_end,
+                TOPK,
+                SCALE,
+                True,
             )
         _finish_tile(Arrivals + tile)
 
