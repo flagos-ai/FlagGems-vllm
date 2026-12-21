@@ -20,9 +20,12 @@ residual channel has a single scalar sigmoid gate. See ihc_pre / ihc_post.
 
 from flaggems_vllm.runtime.backend._enflame.ops.ihc.ihc_post import (
     ihc_post,
-    ihc_post_ref,
+    triton_ihc_post,
 )
-from flaggems_vllm.runtime.backend._enflame.ops.ihc.ihc_pre import ihc_pre, ihc_pre_ref
+from flaggems_vllm.runtime.backend._enflame.ops.ihc.ihc_pre import (
+    ihc_pre,
+    triton_ihc_pre,
+)
 
 
 def _install():
@@ -41,14 +44,16 @@ def _install():
     if mod is None:
         return
     replacements = {
-        "ihc_pre": ihc_pre,
-        "ihc_post": ihc_post,
+        "ihc_pre": ("ihc_pre", ihc_pre),
+        "triton_ihc_pre": ("ihc_pre", triton_ihc_pre),
+        "ihc_post": ("ihc_post", ihc_post),
+        "triton_ihc_post": ("ihc_post", triton_ihc_post),
     }
-    for name, gcu_fn in replacements.items():
+    for name, (submodule, gcu_fn) in replacements.items():
         current = getattr(mod, name, None)
         # Only patch the untouched generic binding (the generic submodule's
         # own function); skip if already patched or customized.
-        generic_mod = sys.modules.get(f"flaggems_vllm.ops.ihc.{name}")
+        generic_mod = sys.modules.get(f"flaggems_vllm.ops.ihc.{submodule}")
         if generic_mod is not None and current is getattr(generic_mod, name, None):
             setattr(mod, name, gcu_fn)
 
@@ -56,13 +61,14 @@ def _install():
 try:
     _install()
 except Exception:
-    # Under pytest assertion-rewrite, locating @triton.jit sources may fail
-    # (triggered by dynamically touching generic modules during collection); skipping wiring does not affect op routing
-    # (guaranteed by SpecOpRegistrar); direct-import wiring is covered by the runtime retry fallback.
+    # @triton.jit source lookup may fail in pytest assertion-rewrite mode
+    # (triggered by touching generic modules during collection); skipping the
+    # wiring does not affect op routing (SpecOpRegistrar), and direct-import
+    # wiring falls back to a runtime retry.
     pass
 __all__ = [
     "ihc_post",
-    "ihc_post_ref",
     "ihc_pre",
-    "ihc_pre_ref",
+    "triton_ihc_post",
+    "triton_ihc_pre",
 ]

@@ -196,7 +196,7 @@ class CutlassScaledMMTestKit:
 
 @pytest.mark.cutlass_scaled_mm
 @pytest.mark.skipif(
-    not (VLLM_AVAILABLE and CUDA_AVAILABLE),
+    not (VLLM_AVAILABLE and CUDA_AVAILABLE) and flaggems_vllm.vendor_name != "enflame",
     reason="Feature requires vLLM and NVIDIA Hopper architecture",
 )
 @pytest.mark.parametrize("p", CutlassScaledMMTestKit.get_test_params())

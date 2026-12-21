@@ -92,7 +92,7 @@ def _reference(a, b, a_scale, b_scale, block_n, block_k):
 @pytest.mark.w8a8_block_matmul
 @pytest.mark.skipif(
     flaggems_vllm.vendor_name
-    not in ("thead", "metax", "hygon", "nvidia", "mthreads", "ascend"),
+    not in ("thead", "metax", "hygon", "nvidia", "mthreads", "ascend", "enflame"),
     reason="No W8A8 block matmul backend",
 )
 @pytest.mark.parametrize("M,N,K", MNK_SHAPES)
@@ -107,6 +107,9 @@ def test_w8a8_block_matmul(M, N, K):
             w8a8_triton_block_scaled_mm,
         )
     except ImportError:
+        w8a8_triton_block_scaled_mm = None
+    if flaggems_vllm.vendor_name == "enflame":
+        # vLLM's block-scaled Triton kernel exceeds the GCU DSM budget.
         w8a8_triton_block_scaled_mm = None
 
     if IS_INT8:

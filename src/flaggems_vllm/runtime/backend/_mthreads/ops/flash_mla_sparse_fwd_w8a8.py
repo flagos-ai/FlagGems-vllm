@@ -41,11 +41,12 @@ _TLE_PIPELINE_PRIMITIVES = (
 try:
     import triton.experimental.tle as tle_api
     from triton.experimental.tle import language as tle
-except ImportError:
+
+    HAS_TLE = bool(tle_api.is_tle_supported(_TLE_PIPELINE_PRIMITIVES))
+except (ImportError, AttributeError, OSError, RuntimeError, TypeError):
     tle_api = None
     tle = None
-
-HAS_TLE = tle_api is not None and tle_api.is_tle_supported(_TLE_PIPELINE_PRIMITIVES)
+    HAS_TLE = False
 try:
     from triton.tools.tensor_descriptor import TensorDescriptor
 except ImportError:

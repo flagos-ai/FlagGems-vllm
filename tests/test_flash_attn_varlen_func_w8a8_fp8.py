@@ -55,6 +55,8 @@ else:
 def _supports_fp8_backend() -> bool:
     if not torch_device_fn.is_available():
         return False
+    if vendor_name == "enflame":
+        return True
     if vendor_name == "mthreads":
         return torch_device_fn.get_device_capability()[0] >= 3
     return vendor_name == "nvidia" and torch_device_fn.get_device_capability()[0] >= 9
@@ -254,7 +256,7 @@ def _fa2_varlen_reference(
         else seqused_k.max().item()
     )
     fa_version = 2
-    if vendor_name == "mthreads":
+    if vendor_name in ("mthreads", "enflame"):
         flash_attn_varlen_func = flaggems_vllm.flash_attn_varlen_func
     else:
         from vllm.vllm_flash_attn.flash_attn_interface import (
@@ -452,7 +454,8 @@ def test_flash_attn_varlen_func_w8a8_fp8_signature():
     not torch_device_fn.is_available(), reason="Accelerator is not available"
 )
 @pytest.mark.skipif(
-    vendor_name not in ("nvidia", "mthreads"), reason="Requires NVIDIA or Moore Threads"
+    vendor_name not in ("nvidia", "mthreads", "enflame"),
+    reason="Requires NVIDIA or Moore Threads",
 )
 @pytest.mark.skipif(
     not _supports_fp8_backend(),
@@ -487,7 +490,8 @@ def test_flash_attn_varlen_func_w8a8_fp8(
     not torch_device_fn.is_available(), reason="Accelerator is not available"
 )
 @pytest.mark.skipif(
-    vendor_name not in ("nvidia", "mthreads"), reason="Requires NVIDIA or Moore Threads"
+    vendor_name not in ("nvidia", "mthreads", "enflame"),
+    reason="Requires NVIDIA or Moore Threads",
 )
 @pytest.mark.skipif(
     not _supports_fp8_backend(),
@@ -533,7 +537,8 @@ def test_flash_attn_varlen_func_w8a8_fp8_all_head_dims(
     not torch_device_fn.is_available(), reason="Accelerator is not available"
 )
 @pytest.mark.skipif(
-    vendor_name not in ("nvidia", "mthreads"), reason="Requires NVIDIA or Moore Threads"
+    vendor_name not in ("nvidia", "mthreads", "enflame"),
+    reason="Requires NVIDIA or Moore Threads",
 )
 @pytest.mark.skipif(
     not _supports_fp8_backend(),
@@ -565,7 +570,8 @@ def test_flash_attn_varlen_func_w8a8_fp8_head_dim_strides(head_size, dtype, layo
     not torch_device_fn.is_available(), reason="Accelerator is not available"
 )
 @pytest.mark.skipif(
-    vendor_name not in ("nvidia", "mthreads"), reason="Requires NVIDIA or Moore Threads"
+    vendor_name not in ("nvidia", "mthreads", "enflame"),
+    reason="Requires NVIDIA or Moore Threads",
 )
 @pytest.mark.skipif(
     not _supports_fp8_backend(),
@@ -591,7 +597,8 @@ def test_flash_attn_varlen_func_w8a8_fp8_head_dim_long_sequences(head_size, caus
     not torch_device_fn.is_available(), reason="Accelerator is not available"
 )
 @pytest.mark.skipif(
-    vendor_name not in ("nvidia", "mthreads"), reason="Requires NVIDIA or Moore Threads"
+    vendor_name not in ("nvidia", "mthreads", "enflame"),
+    reason="Requires NVIDIA or Moore Threads",
 )
 @pytest.mark.skipif(
     not _supports_fp8_backend(),
@@ -617,7 +624,8 @@ def test_flash_attn_varlen_func_w8a8_fp8_head_dim_short_kv(head_size, kv_len):
     not torch_device_fn.is_available(), reason="Accelerator is not available"
 )
 @pytest.mark.skipif(
-    vendor_name not in ("nvidia", "mthreads"), reason="Requires NVIDIA or Moore Threads"
+    vendor_name not in ("nvidia", "mthreads", "enflame"),
+    reason="Requires NVIDIA or Moore Threads",
 )
 @pytest.mark.skipif(
     not _supports_fp8_backend(),
@@ -672,7 +680,8 @@ def test_flash_attn_varlen_func_w8a8_fp8_uniform_lse(
     not torch_device_fn.is_available(), reason="Accelerator is not available"
 )
 @pytest.mark.skipif(
-    vendor_name not in ("nvidia", "mthreads"), reason="Requires NVIDIA or Moore Threads"
+    vendor_name not in ("nvidia", "mthreads", "enflame"),
+    reason="Requires NVIDIA or Moore Threads",
 )
 @pytest.mark.skipif(
     not _supports_fp8_backend(),
@@ -751,7 +760,8 @@ def test_flash_attn_varlen_func_w8a8_fp8_uniform_splitkv(monkeypatch, dtype):
     not torch_device_fn.is_available(), reason="Accelerator is not available"
 )
 @pytest.mark.skipif(
-    vendor_name not in ("nvidia", "mthreads"), reason="Requires NVIDIA or Moore Threads"
+    vendor_name not in ("nvidia", "mthreads", "enflame"),
+    reason="Requires NVIDIA or Moore Threads",
 )
 @pytest.mark.skipif(
     not _supports_fp8_backend(),
@@ -831,7 +841,8 @@ def test_flash_attn_varlen_func_w8a8_fp8_ragged(
     not torch_device_fn.is_available(), reason="Accelerator is not available"
 )
 @pytest.mark.skipif(
-    vendor_name not in ("nvidia", "mthreads"), reason="Requires NVIDIA or Moore Threads"
+    vendor_name not in ("nvidia", "mthreads", "enflame"),
+    reason="Requires NVIDIA or Moore Threads",
 )
 @pytest.mark.skipif(
     not _supports_fp8_backend(),
@@ -936,7 +947,8 @@ def test_flash_attn_varlen_func_w8a8_fp8_paged_cache(head_size, fp8_dtype, dtype
     not torch_device_fn.is_available(), reason="Accelerator is not available"
 )
 @pytest.mark.skipif(
-    vendor_name not in ("nvidia", "mthreads"), reason="Requires NVIDIA or Moore Threads"
+    vendor_name not in ("nvidia", "mthreads", "enflame"),
+    reason="Requires NVIDIA or Moore Threads",
 )
 @pytest.mark.skipif(
     not _supports_fp8_backend(),
@@ -1016,7 +1028,8 @@ def test_flash_attn_varlen_func_w8a8_fp8_rejects_unsupported_inputs():
     not torch_device_fn.is_available(), reason="Accelerator is not available"
 )
 @pytest.mark.skipif(
-    vendor_name not in ("nvidia", "mthreads"), reason="Requires NVIDIA or Moore Threads"
+    vendor_name not in ("nvidia", "mthreads", "enflame"),
+    reason="Requires NVIDIA or Moore Threads",
 )
 @pytest.mark.skipif(
     not _supports_fp8_backend(),
@@ -1038,7 +1051,8 @@ def test_flash_attn_varlen_func_w8a8_fp8_rejects_invalid_head_dim(head_size):
     not torch_device_fn.is_available(), reason="Accelerator is not available"
 )
 @pytest.mark.skipif(
-    vendor_name not in ("nvidia", "mthreads"), reason="Requires NVIDIA or Moore Threads"
+    vendor_name not in ("nvidia", "mthreads", "enflame"),
+    reason="Requires NVIDIA or Moore Threads",
 )
 @pytest.mark.skipif(
     not _supports_fp8_backend(),
@@ -1061,7 +1075,8 @@ def test_flash_attn_varlen_func_w8a8_fp8_rejects_mismatched_head_dims():
     not torch_device_fn.is_available(), reason="Accelerator is not available"
 )
 @pytest.mark.skipif(
-    vendor_name not in ("nvidia", "mthreads"), reason="Requires NVIDIA or Moore Threads"
+    vendor_name not in ("nvidia", "mthreads", "enflame"),
+    reason="Requires NVIDIA or Moore Threads",
 )
 @pytest.mark.skipif(
     not _supports_fp8_backend(),
