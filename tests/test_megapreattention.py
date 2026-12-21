@@ -16,6 +16,7 @@
 
 import hashlib
 import json
+import os
 import tempfile
 import time
 from dataclasses import dataclass, replace
@@ -1081,9 +1082,24 @@ def test_megapreattention_rope_parameters(tp, sections, eps):
     assert result["correctness_passed"]
 
 
-def require_ppu(tp):
+def require_ppu(tp, *, sailshmem=True):
     if flaggems_vllm.vendor_name != "thead" or torch.cuda.device_count() < tp:
         pytest.skip(f"requires {tp} T-Head PPUs")
+    if sailshmem:
+        sdk = Path(os.getenv("PPU_SDK", "/usr/local/PPU_SDK"))
+        home = Path(os.getenv("SAILSHMEM_HOME", "/usr"))
+        lib = home / "lib" / "x86_64-linux-gnu"
+        if not (lib / "libnvshmem_device.a").exists():
+            lib = home / "lib"
+        required = (
+            lib / "libnvshmem_device.a",
+            lib / "libnvshmem_host.so",
+            home / "include" / "device" / "nvshmem_defines.h",
+            sdk / "bin" / "clang++",
+            sdk / "bin" / "hgobjdump",
+        )
+        if any(not path.is_file() for path in required):
+            pytest.skip("requires the sailSHMEM SDK and device archive")
 
 
 @pytest.mark.megapreattention
@@ -1151,7 +1167,7 @@ def test_megapreattention_replay_after_larger_shape(tokens):
 
 
 def test_megapreattention_large_cache_offsets():
-    require_ppu(1)
+    require_ppu(1, sailshmem=False)
     from flaggems_vllm.runtime.backend._thead.ops.megapreattention_kernel import (
         _cache_offset,
     )

@@ -39,6 +39,7 @@ def _inputs(shape, dtype, device):
 
 
 def _baseline():
+    unavailable = (None, "latency only (native vLLM unavailable)")
     if gems.vendor_name == "ascend":
         try:
             from vllm_ascend.utils import enable_custom_op
@@ -46,7 +47,7 @@ def _baseline():
             enable_custom_op()
             op = torch.ops._C_ascend.moe_gating_top_k_hash
         except (ImportError, OSError, AttributeError, RuntimeError):
-            pass
+            return unavailable
         else:
 
             def ascend(x, bias, scale):
@@ -75,7 +76,7 @@ def _baseline():
             op = None
         if op is not None:
             return op, "vllm-native"
-    return None, "latency only (native vLLM unavailable)"
+    return unavailable
 
 
 @pytest.mark.dsv4_topk
