@@ -1115,19 +1115,20 @@ def _fp8_store_eligible(q, logits, logits_width):
 def _persistent_topk_call(
     logits, visible_blocks, block_indices, topk_workspace, k, max_seq_len
 ):
-    if logits.shape[0] > 32 and runtime.device.vendor_name != "metax":
-        # Match the pre-#1828 persistent_topk choice for large batches on
-        # NVIDIA/PPU/MThreads: the generic op now routes num_rows > 32 to the
-        # histogram-4096 kernel, which is slower for QSA block scoring
-        # (measured on PPU/H800).  MetaX keeps the generic (Metax-tuned) path,
-        # where the per-row CTA wrapper fails to compile on the Metax backend.
+    if logits.shape[0] > 32:
+        # Match the pre-#1828 persistent_topk choice for large batches: the
+        # generic op now routes num_rows > 32 to the histogram-4096 kernel,
+        # which is slower for QSA block scoring (measured on PPU/H800) and
+        # requires 1024 threads (above MetaX C550's 512-thread block limit).
+        # MetaX uses 64-lane warps, so 8 warps fills its 512-thread block.
+        num_warps = 8 if runtime.device.vendor_name == "metax" else 16
         launch_per_row_cta_topk(
             logits,
             visible_blocks,
             block_indices,
             k,
             BLOCK_SIZE=512,
-            NUM_WARPS=16,
+            NUM_WARPS=num_warps,
         )
         return
     persistent_topk(
