@@ -140,6 +140,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.megamoe import (
     prepare_megamoe_int8,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.mhc_pre_broadcast import mhc_pre_broadcast
+from flaggems_vllm.runtime.backend._hygon.ops.mhc_shifted_post_pre import (
+    mhc_shifted_post_pre,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.moe_permute import moe_permute
 from flaggems_vllm.runtime.backend._hygon.ops.moe_unpermute import moe_unpermute
 from flaggems_vllm.runtime.backend._hygon.ops.pad_indexer_heads import pad_indexer_heads
@@ -250,6 +253,7 @@ __all__ = [
     "megamoe_fp8",
     "megamoe_int8",
     "mhc_pre_broadcast",
+    "mhc_shifted_post_pre",
     "moe_permute",
     "moe_unpermute",
     "pad_indexer_heads",
