@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MegaMHC benchmarks for NVIDIA Hopper and Ascend."""
+"""MegaMHC benchmarks for NVIDIA Hopper, Ascend and MetaX."""
 
 from __future__ import annotations
 
@@ -303,3 +303,52 @@ def _measure_ascend_mhc(case):
     )
     report["result"][0].update(result)
     update_result("megamhc", report, merge_by_dtype=True)
+
+
+class MetaXMegaMHCBenchmark(MegaMHCBenchmark):
+    def get_input_iter(self, dtype):
+        from tests.test_megamhc_metax import make_inputs
+
+        assert dtype is torch.bfloat16
+        for (tokens,) in self.shapes:
+            values = make_inputs(tokens)
+            fn = values[4]
+            prepared = flaggems_vllm.mega_mhc_prepare(fn, max_decode_tokens=128)
+            yield (*values, {"prepared": prepared})
+
+
+@pytest.mark.megamhc(recommended_shapes=CORE_TOKENS, shape_desc="T")
+def test_megamhc_metax():
+    if flaggems_vllm.vendor_name != "metax" or not torch.cuda.is_available():
+        pytest.skip("MegaMHC requires a MetaX C550")
+    if Config.mode not in (BenchMode.KERNEL, BenchMode.CUDAGRAPH):
+        pytest.skip("MegaMHC supports --mode kernel and --mode cudagraph")
+    if torch.cuda.device_count() != 1:
+        pytest.fail("Expose one MetaX C550 via CUDA_VISIBLE_DEVICES")
+
+    from tests.test_megamhc_metax import invoke
+
+    try:
+        from vllm_metax.model_executor.kernels.mhc.tilelang import (
+            mhc_fused_post_pre_tilelang,
+        )
+    except ImportError as error:
+        raise RuntimeError(
+            "The MegaMHC comparison requires vllm-metax with "
+            "mhc_fused_post_pre_tilelang and its dependencies in this Python environment."
+        ) from error
+
+    def baseline(*values, prepared):
+        del prepared
+        return invoke(mhc_fused_post_pre_tilelang, values)
+
+    def candidate(*values, prepared):
+        return invoke(flaggems_vllm.mega_mhc, values, prepared=prepared)
+
+    benchmark = MetaXMegaMHCBenchmark(
+        op_name="megamhc",
+        torch_op=baseline,
+        gems_op=candidate,
+        dtypes=[torch.bfloat16],
+    )
+    benchmark.run()
