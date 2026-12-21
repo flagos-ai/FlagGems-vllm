@@ -534,6 +534,10 @@ class MHCPreBenchmark(base.Benchmark):
             (8192, 2560),
             (8192, 4096),
         ]
+        if VENDOR == "mthreads":
+            self.shapes.extend((n, 3584) for n in (1, 4, 10, 16, 20, 30, 40, 48, 64))
+        elif VENDOR == "metax":
+            self.shapes.extend((n, 3584) for n in (1, 4, 8, 16, 32, 64, 65, 128))
 
     def get_input_iter(self, dtype):
         for n, hidden_size in self.shapes:
@@ -608,6 +612,11 @@ class MHCSplitSinkhornBenchmark(base.Benchmark):
             # reliable on Ascend), so the hc_mult == 2 shapes have no
             # implementation to benchmark there.
             shapes = [s for s in shapes if s[2] == 4]
+        elif (
+            flaggems_vllm.vendor_name == "metax"
+            and "C588" in torch.cuda.get_device_name()
+        ):
+            shapes[:0] = [(1, tokens, 4) for tokens in (1, 4, 17, 32, 64, 129)]
         self.shapes = shapes
 
     def get_input_iter(self, dtype):

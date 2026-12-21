@@ -34,6 +34,8 @@ from flaggems_vllm.runtime.backend._thead.ops.deep_gemm_fp8_o_proj import (
 from flaggems_vllm.runtime.backend._thead.ops.deepseek_v4_attention_fused_q_kv_rmsnorm import (
     fused_q_kv_rmsnorm,
 )
+from flaggems_vllm.runtime.backend._thead.ops.dsv41_o_proj import dsv41_o_proj
+from flaggems_vllm.runtime.backend._thead.ops.flash_mla import flash_mla
 from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache import (
     flash_mla_with_kvcache,
 )
@@ -87,6 +89,7 @@ from flaggems_vllm.runtime.backend._thead.ops.mamba_mixer2 import (
     mamba_mixer2_forward,
 )
 from flaggems_vllm.runtime.backend._thead.ops.marlin_gemm import marlin_gemm
+from flaggems_vllm.runtime.backend._thead.ops.matmul_persistent import matmul_persistent
 from flaggems_vllm.runtime.backend._thead.ops.megapreattention import megapreattention
 from flaggems_vllm.runtime.backend._thead.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._thead.ops.moe_permute import moe_permute
@@ -123,6 +126,8 @@ __all__ = [
     "chunk_gated_delta_rule_w8a16_int8",
     "cooperative_topk",
     "deep_gemm_fp8_o_proj",
+    "dsv41_o_proj",
+    "flash_mla",
     "flash_mla_with_kvcache",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
@@ -154,6 +159,7 @@ __all__ = [
     "mamba_mixer2",
     "mamba_mixer2_forward",
     "marlin_gemm",
+    "matmul_persistent",
     "megapreattention",
     "mhc_pre_broadcast",
     "moe_permute",
@@ -176,8 +182,9 @@ __all__ = [
     "w8a8_block_matmul",
 ]
 
-# Older FlagGems CI pins do not export the shared PPU INT8 MM implementation.
-if "mm_w8a8_int8" in vars(flag_gems):
+# Other backends import the attention helpers here, but only THead provides
+# the AIU kernel used by BMM. Older FlagGems pins may lack INT8 MM entirely.
+if "mm_w8a8_int8" in vars(flag_gems) and flag_gems.vendor_name == "thead":
     from flaggems_vllm.runtime.backend._thead.ops.bmm_w8a8_int8 import bmm_w8a8_int8
 
     __all__ += ["bmm_w8a8_int8"]
@@ -210,7 +217,7 @@ from flaggems_vllm.runtime.backend._thead.ops.hyperconnection import (
 )
 from flaggems_vllm.runtime.backend._thead.ops.moe_sum import moe_sum  # noqa: E402
 from flaggems_vllm.runtime.backend._thead.ops.qsa_attention import (  # noqa: E402
-    qsa_sparse_paged_attention,
+    qsa_sparse_paged_attention_vllm as qsa_sparse_paged_attention,
 )
 from flaggems_vllm.runtime.backend._thead.ops.silu_and_mul_quant import (  # noqa: E402
     silu_and_mul_quant,
