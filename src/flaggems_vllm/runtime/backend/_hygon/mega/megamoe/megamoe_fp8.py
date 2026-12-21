@@ -78,6 +78,47 @@ def _hip_call(name, *args):
         raise RuntimeError(f"{name} failed with HIP status {status}")
 
 
+_GET_RAW_STREAM = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+
+
+def _current_raw_stream(device, device_index: int) -> int:
+    if _GET_RAW_STREAM is not None:
+        return _GET_RAW_STREAM(device_index)
+    return torch.cuda.current_stream(device).cuda_stream
+
+
+_TRITON_RUNTIME_KNOBS = getattr(getattr(triton, "knobs", None), "runtime", None)
+
+
+def _hook_active(hook) -> bool:
+    if hook is None:
+        return False
+    calls = getattr(hook, "calls", None)
+    return bool(calls) if calls is not None else True
+
+
+def _has_triton_launch_hooks() -> bool:
+    runtime_knobs = _TRITON_RUNTIME_KNOBS
+    if runtime_knobs is None:
+        return False
+    return _hook_active(runtime_knobs.launch_enter_hook) or _hook_active(
+        runtime_knobs.launch_exit_hook
+    )
+
+
+def _pack_compiled_launcher(compiled, grid, tail_args, constants):
+    runner = compiled[grid]
+    fixed_args = (*tail_args, *constants)
+    run_fn = getattr(compiled, "run", None)
+    fn_handle = getattr(compiled, "function", None)
+    packed_metadata = getattr(compiled, "packed_metadata", None)
+    if callable(run_fn) and fn_handle is not None and packed_metadata is not None:
+        fast = (run_fn, grid[0], grid[1], grid[2], fn_handle, packed_metadata)
+    else:
+        fast = None
+    return (runner, fast, fixed_args)
+
+
 class _HipIpcSlab:
     def __init__(self, size, device, group):
         self.device = device
@@ -464,13 +505,16 @@ class HygonFP8MegaMoEWorkspace:
 
         self.tokens = tokens
         self.device = device
+        self._device_index = device.index
+        self._device_is_gfx938 = _is_gfx938(device)
+        self._hidden_shape = (tokens, _HIDDEN)
+        self._route_shape = (tokens, _TOP_K)
         self.rank = dist.get_rank(group)
         self._local_scratch_pool = local_scratch_pool
         self._slab = None
         self._persistent_sync = None
         self._route_slab = None
         self._persistent_launchers = {}
-        self._call_args = {}
 
         (
             route_slots,
@@ -777,7 +821,6 @@ class HygonFP8MegaMoEWorkspace:
         if self._persistent_sync is not None:
             self._persistent_sync.close()
             self._persistent_sync = None
-        self._call_args.clear()
         self._persistent_launchers.clear()
         if self._slab is not None:
             self._slab.close()
@@ -821,10 +864,6 @@ class HygonFP8MegaMoEWorkspace:
         *,
         compile_only=False,
     ):
-        capturing = torch.cuda.is_current_stream_capturing()
-        if capturing and compile_only:
-            raise RuntimeError("warm up the workspace before Graph capture")
-
         w1, s1, w2, s2 = packed
         if w1.ndim != 12:
             raise ValueError("unrecognized W1 weight layout; expected 12-D MM16 tensor")
@@ -832,6 +871,8 @@ class HygonFP8MegaMoEWorkspace:
             raise ValueError("unrecognized W2 weight layout; expected 11-D MM16 tensor")
         key = (topk_ids.dtype, placement is not None, float(output_scale))
         if compile_only:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("warm up the workspace before Graph capture")
             args_prep = (
                 hidden,
                 topk_ids,
@@ -911,33 +952,72 @@ class HygonFP8MegaMoEWorkspace:
                 self._w2_block_done,
             )
             self._warmup_persistent(key, args_prep, args_main)
-            self._call_args[key] = (args_prep[4:], args_main[4:])
             return
         place = placement if placement is not None else topk_ids
-        if any(
-            tensor.data_ptr() % 16
-            for tensor in (hidden, topk_ids, topk_weights, place, *packed)
-        ):
+        if (
+            hidden.data_ptr()
+            | topk_ids.data_ptr()
+            | topk_weights.data_ptr()
+            | place.data_ptr()
+            | w1.data_ptr()
+            | s1.data_ptr()
+            | w2.data_ptr()
+            | s2.data_ptr()
+        ) & 15:
             raise ValueError(
                 "FP8 MegaMoE requires 16-byte-aligned input and weight bases"
             )
-        if key not in self._persistent_launchers:
+        entry = self._persistent_launchers.get(key)
+        if entry is None:
             raise RuntimeError("collectively warm up this signature before first use")
-        stream = torch.cuda.current_stream(self.device).cuda_stream
-        (prep, main, prep_constants, main_constants), _ = self._persistent_launchers[
-            key
-        ]
-        prep_tail, main_tail = self._call_args[key]
-        prep(
-            hidden,
-            topk_ids,
-            topk_weights,
-            place,
-            *prep_tail,
-            *prep_constants,
-            stream=stream,
-        )
-        main(w1, s1, w2, s2, *main_tail, *main_constants, stream=stream)
+        stream = _current_raw_stream(self.device, self._device_index)
+        (prep_entry, main_entry), _ = entry
+        prep_runner, prep_fast, prep_fixed = prep_entry
+        main_runner, main_fast, main_fixed = main_entry
+        if (
+            prep_fast is not None
+            and main_fast is not None
+            and not _has_triton_launch_hooks()
+        ):
+            prep_run, pgx, pgy, pgz, prep_fn, prep_meta = prep_fast
+            main_run, mgx, mgy, mgz, main_fn, main_meta = main_fast
+            prep_run(
+                pgx,
+                pgy,
+                pgz,
+                stream,
+                prep_fn,
+                prep_meta,
+                None,
+                None,
+                None,
+                hidden,
+                topk_ids,
+                topk_weights,
+                place,
+                *prep_fixed,
+            )
+            main_run(
+                mgx,
+                mgy,
+                mgz,
+                stream,
+                main_fn,
+                main_meta,
+                None,
+                None,
+                None,
+                w1,
+                s1,
+                w2,
+                s2,
+                *main_fixed,
+            )
+        else:
+            prep_runner(
+                hidden, topk_ids, topk_weights, place, *prep_fixed, stream=stream
+            )
+            main_runner(w1, s1, w2, s2, *main_fixed, stream=stream)
 
     def _warmup_persistent(self, key, args_prep, args_main):
         group = self._slab.group
@@ -1017,16 +1097,20 @@ class HygonFP8MegaMoEWorkspace:
                     prep = prep.result()
                 if hasattr(main, "result"):
                     main = main.result()
+            prep_const_tuple = tuple(
+                prep_constants[name]
+                for name in prep_kernel.arg_names[len(args_prep) :]
+            )
+            main_const_tuple = tuple(
+                main_constants[name]
+                for name in _persistent_fp8_megamoe.arg_names[len(args_main) :]
+            )
             launchers = (
-                prep[prep_grid],
-                main[main_grid],
-                tuple(
-                    prep_constants[name]
-                    for name in prep_kernel.arg_names[len(args_prep) :]
+                _pack_compiled_launcher(
+                    prep, prep_grid, args_prep[4:], prep_const_tuple
                 ),
-                tuple(
-                    main_constants[name]
-                    for name in _persistent_fp8_megamoe.arg_names[len(args_main) :]
+                _pack_compiled_launcher(
+                    main, main_grid, args_main[4:], main_const_tuple
                 ),
             )
         except Exception as exc:
@@ -1074,14 +1158,47 @@ def _validate_call(
 ):
     if not isinstance(workspace, HygonFP8MegaMoEWorkspace) or workspace._slab is None:
         raise ValueError("FP8 MegaMoE requires an open HygonFP8MegaMoEWorkspace")
-    rows, device = workspace.tokens, workspace.device
-    if torch.cuda.current_device() != device.index:
+    device = workspace.device
+    if torch.cuda.current_device() != workspace._device_index:
         raise ValueError("FP8 MegaMoE requires the workspace device to be current")
-    _require_tensor(hidden, "hidden", (rows, _HIDDEN), torch.bfloat16, device)
-    _require_tensor(
-        topk_ids, "topk_ids", (rows, _TOP_K), (torch.int32, torch.int64), device
-    )
-    _require_tensor(topk_weights, "topk_weights", (rows, _TOP_K), torch.float32, device)
+    if (
+        type(hidden) is not torch.Tensor
+        or hidden.shape != workspace._hidden_shape
+        or hidden.dtype is not torch.bfloat16
+        or hidden.device != device
+        or not hidden.is_contiguous()
+    ):
+        _require_tensor(
+            hidden, "hidden", workspace._hidden_shape, torch.bfloat16, device
+        )
+    if (
+        type(topk_ids) is not torch.Tensor
+        or topk_ids.shape != workspace._route_shape
+        or (topk_ids.dtype is not torch.int32 and topk_ids.dtype is not torch.int64)
+        or topk_ids.device != device
+        or not topk_ids.is_contiguous()
+    ):
+        _require_tensor(
+            topk_ids,
+            "topk_ids",
+            workspace._route_shape,
+            (torch.int32, torch.int64),
+            device,
+        )
+    if (
+        type(topk_weights) is not torch.Tensor
+        or topk_weights.shape != workspace._route_shape
+        or topk_weights.dtype is not torch.float32
+        or topk_weights.device != device
+        or not topk_weights.is_contiguous()
+    ):
+        _require_tensor(
+            topk_weights,
+            "topk_weights",
+            workspace._route_shape,
+            torch.float32,
+            device,
+        )
     if placement is not None:
         _require_tensor(placement, "placement", (_EXPERTS,), torch.int64, device)
     if activation_clamp != 10.0:
@@ -1149,8 +1266,11 @@ def megamoe_fp8(
         (``bf16(acc_fp32 * s)``) should pre-multiply ``routed_scaling_factor`` into
         FP32 ``topk_weights`` and pass ``output_scale=1.0``.
     """
-    if not _is_gfx938(getattr(hidden, "device", None)):
-        raise NotImplementedError("FP8 MegaMoE requires BW1101 gfx938")
+    if not (
+        isinstance(workspace, HygonFP8MegaMoEWorkspace) and workspace._device_is_gfx938
+    ):
+        if not _is_gfx938(getattr(hidden, "device", None)):
+            raise NotImplementedError("FP8 MegaMoE requires BW1101 gfx938")
     packed = _validate_call(
         hidden,
         topk_ids,

@@ -2744,6 +2744,94 @@ def test_megamoe_fp8_hygon_raise_if_sync_failed(monkeypatch):
         ws.raise_if_sync_failed()
 
 
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_fast_launch_and_hook_fallback(monkeypatch):
+    """Direct CompiledKernel.run fast path skips __getitem__ and falls back on hooks."""
+    from types import SimpleNamespace
+
+    from flaggems_vllm.runtime.backend._hygon.mega.megamoe import megamoe_fp8 as mod
+
+    events = []
+
+    class _FakeCompiled:
+        def __init__(self, tag):
+            self.tag = tag
+            self.function = 0x1234
+            self.packed_metadata = (4, 1, 0)
+
+        def run(self, *args):
+            events.append((self.tag, "fast", args))
+
+        def __getitem__(self, grid):
+            def _runner(*args, stream=None):
+                events.append((self.tag, "runner", grid, stream, args))
+
+            return _runner
+
+    class _AlignedTensor:
+        def __init__(self, ptr, ndim=2):
+            self._ptr = ptr
+            self.ndim = ndim
+
+        def data_ptr(self):
+            return self._ptr
+
+    ws = object.__new__(mod.HygonFP8MegaMoEWorkspace)
+    ws.device = torch.device("cpu")
+    ws._device_index = 0
+    ws._device_is_gfx938 = True
+    key = (torch.int32, False, 1.0)
+    prep_entry = mod._pack_compiled_launcher(
+        _FakeCompiled("prep"), (16, 1, 1), ("pt",), ("pc",)
+    )
+    main_entry = mod._pack_compiled_launcher(
+        _FakeCompiled("main"), (256, 1, 1), ("mt",), ("mc",)
+    )
+    ws._persistent_launchers = {key: ((prep_entry, main_entry), (None, None))}
+
+    monkeypatch.setattr(mod, "_current_raw_stream", lambda _dev, _idx: 777)
+    hidden = _AlignedTensor(0x100)
+    topk_ids = SimpleNamespace(dtype=torch.int32, data_ptr=lambda: 0x200)
+    topk_weights = _AlignedTensor(0x300)
+    packed = (
+        _AlignedTensor(0x400, ndim=12),
+        _AlignedTensor(0x500, ndim=2),
+        _AlignedTensor(0x600, ndim=11),
+        _AlignedTensor(0x700, ndim=2),
+    )
+
+    monkeypatch.setattr(
+        mod,
+        "_TRITON_RUNTIME_KNOBS",
+        SimpleNamespace(
+            launch_enter_hook=SimpleNamespace(calls=[]),
+            launch_exit_hook=SimpleNamespace(calls=[]),
+        ),
+    )
+    ws._run(hidden, topk_ids, topk_weights, packed, None, 1.0)
+    assert [e[:2] for e in events] == [("prep", "fast"), ("main", "fast")]
+    assert events[0][2][0:4] == (16, 1, 1, 777)
+    assert events[1][2][0:4] == (256, 1, 1, 777)
+
+    events.clear()
+    monkeypatch.setattr(
+        mod,
+        "_TRITON_RUNTIME_KNOBS",
+        SimpleNamespace(
+            launch_enter_hook=SimpleNamespace(calls=[lambda *_a: None]),
+            launch_exit_hook=SimpleNamespace(calls=[]),
+        ),
+    )
+    ws._run(hidden, topk_ids, topk_weights, packed, None, 1.0)
+    assert [e[:2] for e in events] == [("prep", "runner"), ("main", "runner")]
+    assert events[0][3] == 777 and events[1][3] == 777
+
+    # Unaligned input still raises ValueError on fast path.
+    with pytest.raises(ValueError, match="16-byte-aligned"):
+        ws._run(_AlignedTensor(0x104), topk_ids, topk_weights, packed, None, 1.0)
+
+
 if __name__ == "__main__":
     if _IS_ACCURACY_WORKER:
         _run_accuracy_worker()
