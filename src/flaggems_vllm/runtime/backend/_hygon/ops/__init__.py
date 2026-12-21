@@ -28,6 +28,9 @@ from flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8 import megamo
 from flaggems_vllm.runtime.backend._hygon.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.causal_conv1d_update import (  # noqa: F401
+    causal_conv1d_update,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.compress_norm_mrope import (  # noqa: F401
     qwen4_compress_norm_mrope_store_groups,
 )
@@ -63,6 +66,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.fused_indexer_weight_scale import 
 )
 from flaggems_vllm.runtime.backend._hygon.ops.fused_kda_gate_chunk_cumsum import (
     fused_kda_gate_chunk_cumsum,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.fused_kimi_k3_mla_decode_q_concat_ds_mla_insert import (
+    fused_kimi_k3_mla_decode_q_concat_ds_mla_insert,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.fused_kimi_k3_mla_decode_q_concat_kv_cache_insert import (
     fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
@@ -109,6 +115,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.gdn_w8a16 import quantize_gdn_stat
 from flaggems_vllm.runtime.backend._hygon.ops.gemma_rms_norm import (  # noqa: F401
     gemma_rms_norm,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.group_list_cumsum import group_list_cumsum
 from flaggems_vllm.runtime.backend._hygon.ops.hc_combine_norm import hc_combine_norm
 from flaggems_vllm.runtime.backend._hygon.ops.hc_gate_mix import hc_gate_mix
 from flaggems_vllm.runtime.backend._hygon.ops.hc_silu import hc_silu
@@ -116,6 +123,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.ihc_pre import ihc_pre, triton_ihc_pre
+from flaggems_vllm.runtime.backend._hygon.ops.indexer_gemm_score import (
+    indexer_gemm_score,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._hygon.ops.kda_gate_cumsum_triton import (
     kda_gate_cumsum_triton,
@@ -132,6 +142,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.megamoe import (
 from flaggems_vllm.runtime.backend._hygon.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._hygon.ops.moe_permute import moe_permute
 from flaggems_vllm.runtime.backend._hygon.ops.moe_unpermute import moe_unpermute
+from flaggems_vllm.runtime.backend._hygon.ops.pad_indexer_heads import pad_indexer_heads
 from flaggems_vllm.runtime.backend._hygon.ops.per_token_group_quant_fp8 import (
     SUPPORTED_FP8_DTYPE,
     per_token_group_quant_fp8,
@@ -186,6 +197,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.w8a8_block_matmul import w8a8_bloc
 __all__ = [
     "apply_thinking_budget",
     "build_flashinfer_mixed_sparse_indices",
+    "causal_conv1d_update",
     "chunk_gated_delta_rule_w8a16",
     "chunk_gated_delta_rule_w8a16_int8",
     "chunk_kda_fwd_intra_token_parallel",
@@ -203,6 +215,7 @@ __all__ = [
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_kda_gate_chunk_cumsum",
+    "fused_kimi_k3_mla_decode_q_concat_ds_mla_insert",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
     "fused_kimi_k3_mla_key_concat_kv_cache_insert",
@@ -222,10 +235,12 @@ __all__ = [
     "gdn_w8a16",
     "gdn_w8a16_int8",
     "gemma_rms_norm",
+    "group_list_cumsum",
     "hc_combine_norm",
     "hc_gate_mix",
     "hc_silu",
     "ihc_pre",
+    "indexer_gemm_score",
     "int8_einsum",
     "kda_gate_cumsum_triton",
     "lightning_indexer",
@@ -237,6 +252,7 @@ __all__ = [
     "mhc_pre_broadcast",
     "moe_permute",
     "moe_unpermute",
+    "pad_indexer_heads",
     "per_token_group_quant_fp8",
     "persistent_topk",
     "ple_conv",
