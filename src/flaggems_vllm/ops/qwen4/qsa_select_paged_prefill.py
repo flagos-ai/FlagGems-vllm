@@ -26,6 +26,7 @@ metadata must satisfy the public API preconditions. Autograd is not supported.
 """
 
 import functools
+import importlib
 import os
 from dataclasses import dataclass
 from typing import Callable
@@ -35,7 +36,7 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
-from flaggems_vllm.ops.persistent_topk import launch_per_row_cta_topk, persistent_topk
+from flaggems_vllm.ops.persistent_topk import persistent_topk
 from flaggems_vllm.ops.top_k_per_row_decode import top_k_per_row_decode
 from flaggems_vllm.utils import libentry, libtuner
 
@@ -1112,6 +1113,63 @@ def _fp8_store_eligible(q, logits, logits_width):
     )
 
 
+def _qsa_tle_language():
+    """Return the TLE language module when the installed build can use it.
+
+    Older FlagTree builds expose triton.experimental.tle.language without the
+    newer is_tle_supported capability query used by the generic persistent_topk
+    detector; keep that compatibility decision local to this operator.
+    """
+    try:
+        from flaggems_vllm.utils.triton_version_utils import has_triton_tle
+
+        if not has_triton_tle(3, 6, 0):
+            return None
+        import triton.experimental.tle as tle_api
+
+        pt = importlib.import_module("flaggems_vllm.ops.persistent_topk")
+        used = getattr(
+            pt,
+            "USED_TLE_PRIMITIVES",
+            ("cumsum", "gpu.alloc", "gpu.local_ptr"),
+        )
+        if hasattr(tle_api, "is_tle_supported") and not tle_api.is_tle_supported(used):
+            return None
+        import triton.experimental.tle.language as tle_lang
+
+        return tle_lang
+    except Exception:  # noqa: BLE001 - probe must never break import/dispatch
+        return None
+
+
+def _launch_per_row_cta_topk(logits, visible_blocks, block_indices, k, num_warps):
+    pt = importlib.import_module("flaggems_vllm.ops.persistent_topk")
+    tle_lang = _qsa_tle_language()
+    if pt.HAS_TLE or tle_lang is None:
+        pt.launch_per_row_cta_topk(
+            logits,
+            visible_blocks,
+            block_indices,
+            k,
+            BLOCK_SIZE=512,
+            NUM_WARPS=num_warps,
+        )
+        return
+    old_tle, old_has_tle = pt.tle, pt.HAS_TLE
+    pt.tle, pt.HAS_TLE = tle_lang, True
+    try:
+        pt.launch_per_row_cta_topk(
+            logits,
+            visible_blocks,
+            block_indices,
+            k,
+            BLOCK_SIZE=512,
+            NUM_WARPS=num_warps,
+        )
+    finally:
+        pt.tle, pt.HAS_TLE = old_tle, old_has_tle
+
+
 def _persistent_topk_call(
     logits, visible_blocks, block_indices, topk_workspace, k, max_seq_len
 ):
@@ -1122,14 +1180,7 @@ def _persistent_topk_call(
         # requires 1024 threads (above MetaX C550's 512-thread block limit).
         # MetaX uses 64-lane warps, so 8 warps fills its 512-thread block.
         num_warps = 8 if runtime.device.vendor_name == "metax" else 16
-        launch_per_row_cta_topk(
-            logits,
-            visible_blocks,
-            block_indices,
-            k,
-            BLOCK_SIZE=512,
-            NUM_WARPS=num_warps,
-        )
+        _launch_per_row_cta_topk(logits, visible_blocks, block_indices, k, num_warps)
         return
     persistent_topk(
         logits,
