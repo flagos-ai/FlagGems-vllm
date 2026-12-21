@@ -159,20 +159,13 @@ def gdn_decode_int8_kernel(
     query_head = head // (HV // H)
     column = tl.program_id(0) * BV + tl.arange(0, BV)
     reduction = tl.arange(0, BK)
+    # Overlap the slot lookup with independent gate and QKV reads.
     slot = tl.load(indices + sequence).to(tl.int64)
-    output_ptr = output + (sequence * HV + head) * V + column
-    # Slot zero is the null block in vLLM packed decode.
-    if slot <= 0:
-        tl.store(output_ptr, 0.0, column < V)
-        return
-    group = slot * HV + head
-    offsets = (group * V + column[:, None]) * K + reduction[None, :]
-    mask = (column[:, None] < V) & (reduction[None, :] < K)
-    scale_offsets = group * V + column
-    state_values = tl.load(state + offsets, mask, 0).to(tl.float32)
-    state_scale = tl.load(scales + scale_offsets, column < V, 0)
-    if not FACTORED:
-        state_values *= state_scale[:, None]
+    gate = tl.load(a + sequence * STRIDE_A + head).to(tl.float32)
+    gate += tl.load(dt_bias + head).to(tl.float32)
+    softplus = tl.where(gate <= 20.0, tl.log(1.0 + tl.exp(gate)), gate)
+    decay = exp(-tl.exp(tl.load(A_log + head).to(tl.float32)) * softplus)
+    beta = tl.sigmoid(tl.load(b + sequence * STRIDE_B + head).to(tl.float32))
     query = tl.load(
         query_ptr + sequence * STRIDE_Q + query_head * K + reduction,
         reduction < K,
@@ -188,15 +181,23 @@ def gdn_decode_int8_kernel(
         column < V,
         0,
     ).to(tl.float32)
+    output_ptr = output + (sequence * HV + head) * V + column
+    # Slot zero is the null block in vLLM packed decode.
+    if slot <= 0:
+        tl.store(output_ptr, 0.0, column < V)
+        return
+    group = slot * HV + head
+    offsets = (group * V + column[:, None]) * K + reduction[None, :]
+    mask = (column[:, None] < V) & (reduction[None, :] < K)
+    scale_offsets = group * V + column
+    state_values = tl.load(state + offsets, mask, 0).to(tl.float32)
+    state_scale = tl.load(scales + scale_offsets, column < V, 0)
+    if not FACTORED:
+        state_values *= state_scale[:, None]
     if NORMALIZE:
         query *= tl.rsqrt(tl.sum(query * query, 0) + 1e-6)
         key *= tl.rsqrt(tl.sum(key * key, 0) + 1e-6)
     query *= SCALE
-    gate = tl.load(a + sequence * STRIDE_A + head).to(tl.float32)
-    gate += tl.load(dt_bias + head).to(tl.float32)
-    softplus = tl.where(gate <= 20.0, tl.log(1.0 + tl.exp(gate)), gate)
-    decay = exp(-tl.exp(tl.load(A_log + head).to(tl.float32)) * softplus)
-    beta = tl.sigmoid(tl.load(b + sequence * STRIDE_B + head).to(tl.float32))
     if FACTORED:
         # Scale and decay are constant along K. Apply their product after the
         # dot reduction. Normalize Q/K before either dot to retain the original
@@ -331,10 +332,12 @@ def gdn_w8a16(
         return out, state_int8
     # Autotuning must not replay in-place recurrence on a live state cache.
     factored = reduction == columns == 128 and use_qk_l2norm_in_kernel
-    if factored:
-        block_v = 16 if query.dtype == torch.bfloat16 else (8 if tokens <= 3 else 32)
-    else:
+    if not factored:
         block_v = 8 if tokens in (1, 3) else 16
+    elif query.dtype == torch.bfloat16 or tokens == 3:
+        block_v = 16
+    else:
+        block_v = 8 if tokens < 3 else 32
     warps = 1
     launch_args = (
         query,
