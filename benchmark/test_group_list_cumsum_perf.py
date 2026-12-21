@@ -12,6 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Performance of group_list_cumsum on Ascend and Hygon.
+
+The operator's id in conf/operators.yaml is group_list_cumsum, so that is the
+marker and the name the record is stored under. Shapes are defined once in this
+file for both vendors and for the accuracy test suite. On Hygon the benchmark
+measures the version GET_FLAGGEMS_VERSION selects, v1 by default.
+"""
+
+import os
 from typing import Generator
 
 import pytest
@@ -21,9 +30,11 @@ import flaggems_vllm
 
 from . import base
 
-torch_npu = (
-    None if flaggems_vllm.vendor_name == "enflame" else pytest.importorskip("torch_npu")
-)
+ON_ASCEND = flaggems_vllm.vendor_name == "ascend"
+ON_HYGON = flaggems_vllm.vendor_name == "hygon"
+ON_ENFLAME = flaggems_vllm.vendor_name == "enflame"
+if ON_ASCEND:
+    torch_npu = pytest.importorskip("torch_npu")
 
 # Production context: GLM-5.3-Flash-W8A8 serving profile (random 16k-in /
 # 1k-out @ 4-way concurrency, TP16 + EP16, MTP spec=3).  Shape source:
@@ -63,6 +74,11 @@ class GroupListCumsumBenchmark(base.Benchmark):
             x = torch.randint(0, 4096, (n,), dtype=torch.int64, device=self.device)
             yield (x,)
 
+    def record_shapes(self, *args):
+        if ON_ASCEND:
+            return super().record_shapes(*args)
+        return (args[0].shape[0],)
+
 
 def _official(x):
     # torch.cumsum on integer dtypes dispatches to AI_CPU on Ascend (~82us
@@ -72,8 +88,8 @@ def _official(x):
 
 @pytest.mark.group_list_cumsum
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend" and flaggems_vllm.vendor_name != "enflame",
-    reason="the optimized group-list cumsum targets Ascend",
+    not (ON_ASCEND or ON_HYGON or ON_ENFLAME),
+    reason="the optimized group-list cumsum targets Ascend, Hygon and Enflame",
 )
 def test_group_list_cumsum_perf():
     benchmark = GroupListCumsumBenchmark(
@@ -82,4 +98,8 @@ def test_group_list_cumsum_perf():
         gems_op=flaggems_vllm.group_list_cumsum,
         dtypes=[torch.int64],
     )
+    if ON_HYGON:
+        benchmark.shape_desc += (
+            f" at GET_FLAGGEMS_VERSION={os.environ.get('GET_FLAGGEMS_VERSION', 'v1')}"
+        )
     benchmark.run()
