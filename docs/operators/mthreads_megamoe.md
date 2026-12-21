@@ -120,6 +120,26 @@ EP8 input scratch falls from 4112 to 130 MiB, quantized activations from
 256 MiB. A 2048-token trial reduced partial storage to 64 MiB but needed
 eight launches at T=16384 and took 25.11 ms on EP2.
 
+### vLLM-MUSA baseline
+
+For TP=1, PCP=1 and DP=EP, vLLM-MUSA 0.1.32 disables sequence parallelism.
+Use the EP group's dispatch and combine_into_output entry points. With
+the default allgather_reducescatter backend, AgRsAll2AllManager selects
+the DP group and PyNccl calls MCCL. This benchmark times dispatch of
+prequantized activations, scales and Top-K data, the adapted K64 expert
+path and BF16 reduce-scatter. It excludes the router and serving scheduler.
+For multi-rank runs the harness pads requests below 32 to 32 rows.
+Compare equal lengths separately when reporting small-batch speedups.
+
+With an unlimited startup stack on S5000, MCCL 2.30.4 topology search can
+hit an inaccessible mapping immediately below the main stack. The multi-rank
+baseline CLI re-executes the worker with an 8 MiB soft stack limit in that
+case. Finite limits, the parent shell and MCCL transport settings are
+unchanged. When importing the helper in a separate launcher with an
+unlimited stack, set `ulimit -Ss 8192` before starting Python.
+The JSON records the stack limit, backend, sequence parallelism and
+selected MCCL environment overrides.
+
 ## Reproduction
 
 Set `MEGAMOE_MODEL_DIR` to the layer-zero model directory and

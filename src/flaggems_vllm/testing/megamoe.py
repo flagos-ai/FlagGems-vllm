@@ -918,18 +918,21 @@ def parallel_context(world_size, rank, local_rank):
                 or parallel_state.get_dp_group().world_size != world_size
             ):
                 raise RuntimeError("vLLM did not initialize the requested DP/EP groups")
-            manager = None
+            if parallel.use_sequence_parallel_moe:
+                raise RuntimeError("The TP=1 baseline expects non-SP inputs")
             if world_size > 1:
                 communicator = ep.device_communicator
                 manager = getattr(communicator, "all2all_manager", None)
-                pynccl = getattr(communicator, "pynccl_comm", None)
+                # AG/RS uses the DP communicator for TP=1, PCP=1.
+                dp_comm = parallel_state.get_dp_group().device_communicator
+                pynccl = getattr(dp_comm, "pynccl_comm", None)
                 if not isinstance(manager, AgRsAll2AllManager) or getattr(
                     pynccl, "disabled", True
                 ):
                     raise RuntimeError(
                         f"Expected the vLLM AgRs manager backed by MCCL ({MCCL_ABI_PATH})"
                     )
-            yield cfg, manager
+            yield cfg, ep if world_size > 1 else None
         finally:
             parallel_state.destroy_model_parallel()
             parallel_state.destroy_distributed_environment()
@@ -1388,15 +1391,16 @@ def expert_forward(
     return output
 
 
-def infer(manager, moe, inputs, expert_args, tokens, events=None):
+def infer(ep_group, moe, inputs, expert_args, tokens, events=None):
     """Dispatch A1 and its scales, run vLLM experts, then return local BF16 output."""
     hidden, scales, weights, ids = inputs
-    if manager is not None:
-        hidden, weights, ids, (scales,) = manager.dispatch(
+    if ep_group is not None:
+        local_output = torch.empty_like(hidden, dtype=torch.bfloat16)
+        hidden, weights, ids, (scales,) = ep_group.dispatch(
             hidden,
             weights,
             ids,
-            is_sequence_parallel=True,
+            is_sequence_parallel=False,
             extra_tensors=[scales],
         )[:4]
     if events is not None:
@@ -1404,14 +1408,15 @@ def infer(manager, moe, inputs, expert_args, tokens, events=None):
     output = expert_forward(moe, hidden, scales, weights, ids, *expert_args)
     if events is not None:
         events[2].record()
-    if manager is not None:
-        output = manager.combine(output, is_sequence_parallel=True)
+    if ep_group is not None:
+        ep_group.combine_into_output(output, local_output, is_sequence_parallel=False)
+        output = local_output
     return output[:tokens]
 
 
-def benchmark(manager, moe, inputs, expert_args, tokens, warmup, iters):
+def benchmark(ep_group, moe, inputs, expert_args, tokens, warmup, iters):
     for _ in range(warmup):
-        infer(manager, moe, inputs, expert_args, tokens)
+        infer(ep_group, moe, inputs, expert_args, tokens)
         torch.musa.synchronize()
 
     samples = []
@@ -1420,7 +1425,7 @@ def benchmark(manager, moe, inputs, expert_args, tokens, warmup, iters):
         wall_start = time.perf_counter_ns()
         dist.barrier()
         events[0].record()
-        output = infer(manager, moe, inputs, expert_args, tokens, events)
+        output = infer(ep_group, moe, inputs, expert_args, tokens, events)
         events[-1].record()
         events[-1].synchronize()
         wall_ms = (time.perf_counter_ns() - wall_start) / 1e6
@@ -1477,7 +1482,7 @@ class MtsVllmBaseline:
         self.contract = contract
         self.model_dir = Path(model_dir)
         self.input_dir = Path(input_dir)
-        self._manager: Any = None
+        self._ep_group: Any = None
         self._moe: Any = None
         self._expert_args: Any = None
         self._shared: Any = None
@@ -1544,7 +1549,7 @@ class MtsVllmBaseline:
         )
 
         self._parallel = parallel_context(world_size, rank, local_rank)
-        self._cfg, self._manager = self._parallel.__enter__()
+        self._cfg, self._ep_group = self._parallel.__enter__()
         w1, w2, w1_scale, w2_scale, _ = load_qwen36_layer0_real_weights(
             model_dir=self.model_dir,
             layer_idx=self.contract.layer_index,
@@ -1582,7 +1587,7 @@ class MtsVllmBaseline:
 
     def _padded(self, tokens: int) -> int:
         padded = max(tokens, self.contract.ep_min_tokens)
-        return padded if self._manager is not None else tokens
+        return padded if self._ep_group is not None else tokens
 
     def _inputs(self, tokens: int) -> Any:
         padded = self._padded(tokens)
@@ -1603,7 +1608,7 @@ class MtsVllmBaseline:
         inputs, padded = self._inputs(tokens)
         with forward_context(padded, self.contract.world_size, self._cfg):
             output, _samples = benchmark(
-                self._manager, self._moe, inputs, self._expert_args, tokens, 0, 1
+                self._ep_group, self._moe, inputs, self._expert_args, tokens, 0, 1
             )
         return output
 
@@ -1618,7 +1623,7 @@ class MtsVllmBaseline:
         started = time.monotonic()
         with forward_context(padded, self.contract.world_size, self._cfg):
             output, samples = benchmark(
-                self._manager,
+                self._ep_group,
                 self._moe,
                 inputs,
                 self._expert_args,
@@ -1660,6 +1665,7 @@ class MtsVllmBaseline:
 
     def metadata(self) -> Dict[str, Any]:
         """Return environment evidence for the recorded numbers."""
+        import resource
         from importlib import metadata as importlib_metadata
 
         versions = {}
@@ -1678,6 +1684,15 @@ class MtsVllmBaseline:
             "python": sys.version.split()[0],
             "versions": versions,
             "mccl_library": MCCL_ABI_PATH,
+            "all2all_backend": self._cfg.parallel_config.all2all_backend,
+            "sequence_parallel": self._cfg.parallel_config.use_sequence_parallel_moe,
+            "stack_soft_limit_bytes": resource.getrlimit(resource.RLIMIT_STACK)[0],
+            "mccl_env": {
+                k: v
+                for k, v in os.environ.items()
+                if k.startswith(("MCCL_P2P_", "MCCL_MUMEM_", "MCCL_IB_", "MCCL_MTLS_"))
+                or k == "MCCL_SOCKET_IFNAME"
+            },
             "contract": {
                 "hidden_size": self.contract.hidden_size,
                 "intermediate_size": self.contract.intermediate_size,
@@ -1778,4 +1793,14 @@ def _mthreads_native_main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    # With an unlimited startup stack, MCCL 2.30.4 can fault during
+    # recursive topology search on S5000. Set the soft limit before exec
+    # so the worker starts with a finite stack and the normal mmap layout.
+    # Only change this CLI worker, never the importing application.
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+    if soft == resource.RLIM_INFINITY and int(os.environ.get("WORLD_SIZE", "1")) > 1:
+        resource.setrlimit(resource.RLIMIT_STACK, (8 * 1024 * 1024, hard))
+        os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])
     raise SystemExit(_mthreads_native_main(sys.argv[1:]))

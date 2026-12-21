@@ -833,6 +833,42 @@ def test_megamoe_fp8_is_exported_on_mthreads():
     assert flaggems_vllm.megamoe_fp8 is megamoe_fp8
 
 
+def test_mthreads_native_tp1_collectives(monkeypatch):
+    from flaggems_vllm.testing import megamoe as support
+
+    hidden = torch.ones((32, 16), dtype=torch.uint8)
+    scales = torch.ones((32, 1))
+    weights = torch.ones((32, 2))
+    ids = torch.zeros((32, 2), dtype=torch.int32)
+
+    class EpGroup:
+        def dispatch(self, x, w, idx, *, is_sequence_parallel, extra_tensors):
+            assert not is_sequence_parallel
+            assert extra_tensors[0] is scales
+            return (
+                x.repeat(8, 1),
+                w.repeat(8, 1),
+                idx.repeat(8, 1),
+                [scales.repeat(8, 1)],
+            )
+
+        def combine_into_output(self, x, output, *, is_sequence_parallel):
+            assert not is_sequence_parallel
+            assert x.shape == (256, 16)
+            assert output.shape == hidden.shape
+            assert output.dtype == torch.bfloat16
+            output.copy_(x.view(8, 32, 16).sum(0))
+
+    def experts(moe, x, s, w, idx):
+        assert s.shape == (256, 1)
+        assert w.shape == idx.shape == (256, 2)
+        return x.to(torch.bfloat16)
+
+    monkeypatch.setattr(support, "expert_forward", experts)
+    output = support.infer(EpGroup(), None, (hidden, scales, weights, ids), (), 3)
+    torch.testing.assert_close(output, torch.full((3, 16), 8, dtype=torch.bfloat16))
+
+
 def test_mthreads_native_event_mean():
     from flaggems_vllm.testing.megamoe import aggregate_rank_samples
 
