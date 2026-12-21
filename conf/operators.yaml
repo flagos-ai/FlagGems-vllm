@@ -270,13 +270,13 @@ ops:
 - id: causal_conv1d_update
   description: 'Causal depthwise conv1d decode for vLLM batched or variable-length
 
-    tokens, including speculative accepted-token counts and cache indices.
+    tokens across Ascend A5 and Hygon DCU, including optional bias, SiLU
 
-    The Ascend A5 path returns an output with the input shape and updates
+    activation, cache slot mapping, and packed varlen batches. Returns an output
 
-    the convolution state in place. It supports BF16 input and matching
+    matching input shape and updates the convolution state in place with FP32
 
-    state dtypes, with FP32 accumulation in the kernel.
+    accumulation.
 
     '
   for:
@@ -284,6 +284,7 @@ ops:
   labels:
   - fused
   - vLLM
+  - tle
   kind:
   - NeuralNetwork
   stages:
