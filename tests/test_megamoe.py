@@ -3244,11 +3244,14 @@ def test_megamoe_fused_graph_reuse(ep, sizes):
         "-x",
         "NVSHMEM_BOOTSTRAP=MPI",
         sys.executable,
-        str(Path(__file__).resolve()),
+        "-m",
+        "tests.test_megamoe",
         "--ppu-fused-worker",
         *map(str, sizes),
     ]
-    subprocess.run(command, check=True, timeout=300)
+    subprocess.run(
+        command, cwd=Path(__file__).resolve().parents[1], check=True, timeout=300
+    )
 
 
 def _run_ppu_fused_worker(ep, sizes):

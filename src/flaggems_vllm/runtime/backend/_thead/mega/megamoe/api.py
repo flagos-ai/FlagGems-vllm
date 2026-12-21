@@ -82,9 +82,11 @@ def _peer_sizes(config, plan):
         route_tab=t * 8 * ep * 4,
         cb_tab=rows * 2048 * 2,
         sig_tab=16 * 4,
-        w_tab=t * 8 * 4 * (ep if plan.rank_reduce else 1)
-        if plan.relay or plan.rank_reduce
-        else 4,
+        w_tab=(
+            t * 8 * 4 * (ep if plan.rank_reduce else 1)
+            if plan.relay or plan.rank_reduce
+            else 4
+        ),
     )
 
 

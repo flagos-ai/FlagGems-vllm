@@ -124,15 +124,6 @@ from flaggems_vllm.testing.megamoe import (  # noqa: E402
     run_workers,
     shmem_rendezvous,
 )
-from flaggems_vllm.testing.megamoe_ppu import (  # noqa: E402
-    StandaloneSailshmem as _StandaloneSailshmem,
-    assert_relative_l2 as _assert_relative_l2,
-    make_ppu_context as _make_ppu_context,
-    make_ppu_cpu_inputs as _make_ppu_cpu_inputs,
-    ppu_input_views as _ppu_input_views,
-    pre_dispatch as _ppu_pre_dispatch,
-    reference_int8_moe as _reference_int8_moe,
-)
 
 from . import base  # noqa: E402
 from .conftest import Config  # noqa: E402
@@ -1810,10 +1801,11 @@ def _run_ppu_worker(config: _BenchmarkConfig):
         megamoe,
         pack_gate_up_rows,
     )
+    from flaggems_vllm.testing import megamoe_ppu as ppu
 
     if config.warmup < 0 or config.iterations < 1:
         raise ValueError("Expected nonnegative warmup and positive iterations")
-    with _StandaloneSailshmem(config) as runtime:
+    with ppu.StandaloneSailshmem(config) as runtime:
         rank, device = runtime.rank, runtime.device
         shape = MegaMoEConfig(
             config.tokens,
@@ -1824,8 +1816,8 @@ def _run_ppu_worker(config: _BenchmarkConfig):
             config.num_ranks,
             rank,
         )
-        context = _make_ppu_context(shape, runtime)
-        cpu = _make_ppu_cpu_inputs(config)
+        context = ppu.make_ppu_context(shape, runtime)
+        cpu = ppu.make_ppu_cpu_inputs(config)
         epr = config.num_experts // config.num_ranks
         local = slice(rank * epr, (rank + 1) * epr)
         x, ids, router = [cpu[name][rank].to(device) for name in ("x", "ids", "router")]
@@ -1834,14 +1826,14 @@ def _run_ppu_worker(config: _BenchmarkConfig):
         )
         s1 = pack_gate_up_rows(cpu["s1"][local].to(device))
         s2 = cpu["s2"][local].to(device)
-        quantized, scales, routes = _ppu_input_views(context)
+        quantized, scales, routes = ppu.ppu_input_views(context)
         operands = (quantized, scales, w1, s1, w2, s2, router, routes)
 
         if config.validate:
-            _ppu_pre_dispatch(context, x, ids, quantized)
+            ppu.pre_dispatch(context, x, ids, quantized)
             actual = megamoe(*operands, context=context)
             runtime.synchronize()
-            reference = _reference_int8_moe(
+            reference = ppu.reference_int8_moe(
                 quantized.cpu(),
                 scales[rank].cpu(),
                 cpu["w1"],
@@ -1851,12 +1843,12 @@ def _run_ppu_worker(config: _BenchmarkConfig):
                 cpu["router"][rank],
                 cpu["ids"][rank],
             )
-            _assert_relative_l2(actual.cpu(), reference)
+            ppu.assert_relative_l2(actual.cpu(), reference)
 
         # Compile both launches and initialize external events before capture.
         start = torch.cuda.Event(enable_timing=True, external=True)
         end = torch.cuda.Event(enable_timing=True, external=True)
-        _ppu_pre_dispatch(context, x, ids, quantized)
+        ppu.pre_dispatch(context, x, ids, quantized)
         start.record()
         megamoe(*operands, context=context)
         end.record()
@@ -1864,7 +1856,7 @@ def _run_ppu_worker(config: _BenchmarkConfig):
 
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=torch.cuda.Stream()):
-            _ppu_pre_dispatch(context, x, ids, quantized)
+            ppu.pre_dispatch(context, x, ids, quantized)
             start.record()
             output = megamoe(*operands, context=context)
             end.record()
@@ -1884,7 +1876,7 @@ def _run_ppu_worker(config: _BenchmarkConfig):
         assert output.shape == (config.tokens, config.hidden)
         assert output.dtype == torch.bfloat16
         if config.validate:
-            _assert_relative_l2(output.cpu(), reference)
+            ppu.assert_relative_l2(output.cpu(), reference)
             print(
                 f"MEGAMOE_ACCURACY_PASS rank={rank} world={runtime.world_size}",
                 flush=True,
