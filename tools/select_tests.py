@@ -126,6 +126,10 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_reshape_and_cache_flash_strided.py",
         "tests/test_reshape_and_cache_flash_layouts.py",
     ],
+    "src/flaggems_vllm/ops/run_kda_projection_overlap.py": [
+        "tests/test_run_kda_projection_overlap.py",
+        "tests/test_run_kda_dispatch_registration.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/_dsv41_o_proj_prefill.py": [
         "tests/test_dsv41_o_proj.py",
     ],

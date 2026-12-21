@@ -1246,7 +1246,6 @@ _library.define("kda_dense_projection(Tensor x, Tensor weight) -> Tensor")
 _dense_op = torch.ops.flaggems_vllm.kda_dense_projection.default
 
 
-@torch.library.impl(_library, "kda_dense_projection", "CUDA")
 def _dense_cuda(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     if runtime.device.vendor_name in ("thead", "metax", "hygon"):
         return _general_projection(x, weight)
@@ -1272,6 +1271,10 @@ def _dense_cuda(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         if launcher is not None:
             return launcher.project(x, weight)
     return _general_projection(x, weight)
+
+
+if runtime.device.vendor_name != "mthreads":
+    _library.impl("kda_dense_projection", _dense_cuda, "CUDA")
 
 
 if runtime.device.vendor_name == "mthreads":
@@ -1743,9 +1746,10 @@ def _amp_copy(t, dtype):
 
 _library.define("kda_amp_copy(Tensor x, ScalarType dtype) -> Tensor")
 _amp_op = torch.ops.flaggems_vllm.kda_amp_copy.default
-_library.impl("kda_amp_copy", _amp_copy, "CUDA")
 if runtime.device.vendor_name == "mthreads":
     _library.impl("kda_amp_copy", _amp_copy, "PrivateUse1")
+else:
+    _library.impl("kda_amp_copy", _amp_copy, "CUDA")
 
 
 @torch.library.register_fake(_amp_op)
