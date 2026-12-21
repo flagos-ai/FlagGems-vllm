@@ -180,7 +180,7 @@ def _chunk_kda_ascendc_inference_op(*args, **kwargs):
     q, k, v, g, beta = args
     with torch.inference_mode():
         cu_seqlens = kwargs.get("cu_seqlens")
-        cu_seqlens_list = None if cu_seqlens is None else cu_seqlens.tolist()
+        cu_seqlens_list = [0, q.shape[1]] if cu_seqlens is None else cu_seqlens.tolist()
         chunk_indices = _canonical_chunk_indices(cu_seqlens_list, CHUNK_SIZE)
 
         q_n = l2norm_fwd(q.contiguous())
@@ -405,14 +405,18 @@ def _get_baseline_op():
 
 
 class ChunkKDABenchmark(Benchmark):
-    """Benchmark FlagGems-vllm chunk_kda against the vendor-native baseline.
+    r"""Benchmark FlagGems-vllm chunk_kda against the vendor-native baseline.
 
     NVIDIA:
         vLLM native chunk_kda_with_fused_gate
 
     Ascend:
-        FG_KDA_ASCEND_BASELINE=fla_npu selects the fused flashserve V2
-        forward. By default, probe the available vllm-ascend and FLA ops.
+        Prefer vllm-ascend AscendC when available. With the ``ascend`` extra
+        installed, run the fused flashserve V2 benchmark directly.
+
+            FG_KDA_ASCEND_BASELINE=fla_npu python -m pytest -s \
+                benchmark/test_FLA/test_chunk_kda.py --level core \
+                --mode operator --warmup 300 --iter 1500
 
     Other vendors:
         no native baseline: only FlagGems latency is measured, and when
