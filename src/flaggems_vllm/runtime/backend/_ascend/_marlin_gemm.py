@@ -1270,6 +1270,10 @@ def expert_panel_kernel(
     FULL_PANEL: tl.constexpr = False,
     CORE_PADDING=0,
 ):
+    # Compact experts use 32-row offsets. Each launch covers whole column
+    # panels, including the separately launched tail of a wide projection.
+    tl.static_assert(BM == 32 or BM == 128)
+    tl.static_assert(K % 256 == 0 and N % BN == 0 and BN % 32 == 0)
     pid = tl.program_id(0)
     COLS: tl.constexpr = N // BN
     Work = Work + tl.program_id(0) * CORE_PADDING
@@ -1713,6 +1717,22 @@ def int8_grouped_projection(
             )
 
 
+def expert_panel_stages(k, n, bm, e, cores, *, wide_input=False, fuse_swiglu=False):
+    """Select buffering for a K x N projection, before any fused SwiGLU."""
+    expert_outer = k <= 512 and bm != 32
+    # Full panels use distinct ready/release flags for the two stages.
+    full_panel = (
+        bm == 128
+        and k % 1024 == 0
+        and n % 1024 == 0
+        and e >= cores
+        and not wide_input
+        and not fuse_swiglu
+    )
+    stages = 2 if expert_outer or full_panel else 1
+    return stages, expert_outer, full_panel
+
+
 def grouped_quantized_gemm(
     a,
     w,
@@ -1752,21 +1772,14 @@ def grouped_quantized_gemm(
     )
     core_padding = CORE_WORKSPACE_PADDING if weight_offset else 0
     if expert_panel:
+        assert counts is not None and offsets is not None
+        assert a.shape[0] == out.shape[0] == experts.numel() * bm
         if fuse_swiglu:
             n *= 2
         panel_bn = 224 if wide_input else 256
-        expert_outer = k <= 512 and bm != 32
-        # With 128-row tiles, double-buffer the complete decoded panels.
-        # Distinct ready/release flags let Vector prepare the next expert tile.
-        full_panel = (
-            bm == 128
-            and k % 1024 == 0
-            and n % 1024 == 0
-            and w.shape[0] >= cores
-            and not wide_input
-            and not fuse_swiglu
+        panel_stages, expert_outer, full_panel = expert_panel_stages(
+            k, n, bm, w.shape[0], cores, wide_input=wide_input, fuse_swiglu=fuse_swiglu
         )
-        panel_stages = 2 if expert_outer or full_panel else 1
         panel_grid = min(
             w.shape[0] if expert_outer else w.shape[0] * (n // panel_bn), cores
         )
@@ -1885,6 +1898,7 @@ def grouped_quantized_gemm(
     )
     input_bm = bm
     if merge:
+        assert offsets is not None and experts.numel() * input_bm == out.shape[0]
         bm, bn = 256, 128
     tasks = out.shape[0] // input_bm * (n // bn)
     grid = min(tasks, cores)

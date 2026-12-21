@@ -28,6 +28,7 @@ from flaggems_vllm.runtime.backend._ascend._marlin_gemm import (
     dequantize_k_stages,
     dequantize_weights,
     drain_weight_ring,
+    expert_panel_stages,
     grouped_quantized_gemm,
     load_cube_weight_stage,
     streaming_weight_pointer,
@@ -42,7 +43,7 @@ GROUP_SIZE = 128
 MAX_EXPERTS = 512
 MAX_HIDDEN_SIZE = 7168
 MAX_INTERMEDIATE_SIZE = 14336
-# Temporary tensor payloads per grouped batch, excluding inputs, output and allocator rounding.
+# Routing and projection workspace per batch, excluding prepared weights, I/O and allocator rounding.
 GROUPED_WORKSPACE_BYTES = 1 << 30
 
 
@@ -1263,6 +1264,20 @@ def clip_expert_ranges(
     )
 
 
+def padded_route_rows(r, e, bm):
+    # Each nonempty expert can add at most BM - 1 rows.
+    return triton.cdiv(r + min(e, r) * (bm - 1), bm) * bm
+
+
+def panel_decode_bytes(k, n, bm, e, cores, *, wide_input=False, fuse_up=False):
+    # Both GEMMs run on the same stream. Each decodes at most 256 columns per core.
+    up_stages, _, _ = expert_panel_stages(
+        k, 2 * n, bm, e, cores, wide_input=wide_input, fuse_swiglu=fuse_up
+    )
+    down_stages, _, _ = expert_panel_stages(n, k, bm, e, cores)
+    return cores * 256 * max(up_stages * k, down_stages * n) * 2
+
+
 def segmented_expert_moe(x, w1, w2, s1, s2, probabilities, ids, out, cores):
     """Process contiguous expert rows so a token batch split does not reread all experts."""
     m, k = x.shape
@@ -1274,16 +1289,13 @@ def segmented_expert_moe(x, w1, w2, s1, s2, probabilities, ids, out, cores):
     routes_total = ids.numel()
     topk = ids.shape[1]
     align = 32
-    padded = (
-        triton.cdiv(routes_total + min(e, routes_total) * (align - 1), align) * align
-    )
+    padded = padded_route_rows(routes_total, e, align)
     block = 1024
     chunks = triton.cdiv(routes_total, block)
-    # Both projections reuse the same decode workspace.
     metadata_bytes = 4 * (
         padded + padded // align + routes_total + chunks * e + 4 * e + 2
     )
-    panel_bytes = cores * 256 * max(k, n) * 2
+    panel_bytes = panel_decode_bytes(k, n, align, e, cores)
     available = (
         GROUPED_WORKSPACE_BYTES
         - metadata_bytes
@@ -1475,10 +1487,9 @@ def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
     if m == 0:
         return out
     cores, vector_cores = get_device_core_counts(x.device)
-    # Use native INT8xINT8 Cube for memory-bound & medium-density BF16 batches
-    # (avg <= 36 routes/expert); dense compute-bound batches keep full-K L0C panels.
-    # On CANN 9.2.1 the mixed Cube/Vector kernel can stall when an unpaired
-    # K128 group follows a full pair, so keep the weight-only path for those.
+    # Use INT8 Cube for up to 36 routes per expert on average. Denser batches
+    # use weight-only GEMMs. On CANN 9.2.1, the mixed Cube/Vector kernel can
+    # stall if an unpaired K128 group follows a full pair.
     paired = all(dim == GROUP_SIZE or dim % (2 * GROUP_SIZE) == 0 for dim in (k, n))
     if bits == 8 and x.dtype == torch.bfloat16 and m * t <= e * 36 and paired:
         from flaggems_vllm.runtime.backend._ascend._marlin_int8_cube import (
@@ -1504,13 +1515,16 @@ def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
         small_routes = min(small_routes, max(e - 1, 1))
     start = 0
     batch = m
+    preserve_w4_bm128 = False
     while start < m:
         batch = min(batch, m - start)
         r = batch * t
         if r > small_routes:
-            bm, use_small_m, padded = grouped_route_geometry(
+            bm, use_small_m = grouped_route_geometry(
                 batch, t, e, k, n, bits, x.dtype, portable_int8
             )
+            if batch == m:
+                preserve_w4_bm128 = bits == 4 and bm == 128
             # Use a single chunk for small batches to avoid the prefix-sum kernel;
             # spread larger batches across vector cores.
             route_block = (
@@ -1526,53 +1540,60 @@ def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
             )
             route_chunks = triton.cdiv(r, route_block)
             need_routes = use_small_m or bits != 8 or k != 4096
-            # packed_x and the down projection share storage. Both GEMMs run on the
-            # same stream, so only the larger of their decode workspaces is live.
             panel = use_expert_panel(bits, x.dtype, k, n, bm, r, e, cores)
             if panel and n > 256 and r >= e * 128:
-                # Keep more tokens in a bounded batch by reducing per-expert padding.
                 bm = 32
-                padded = triton.cdiv(r + min(e, r) * (bm - 1), bm) * bm
-            decode_bytes = (
-                cores * (256 * max(k, n, 1024) if panel else 4 * 512 * GROUP_SIZE) * 2
-            )
-            if panel and bm == 128 and k % 1024 == 0 and n % 1024 == 0 and e >= cores:
-                decode_bytes *= 2
-            # Retain only activated rows when many routes reuse each decoded panel.
-            fuse_up = (
-                panel and bm == 32 and k % 1024 == 0 and n % 1024 == 0 and r > e * 256
+            if preserve_w4_bm128 and bm < 128:
+                # Keep adjacent-row merging if the split fits with the original BM.
+                alignments = (128, bm)
+            elif panel and n > 256 and bm == 128:
+                # Try compact expert ranges before splitting the projections.
+                alignments = (bm, 32)
+            else:
+                alignments = (bm,)
+
+            # These schedules require both layer widths to be aligned. Panel
+            # buffering is selected separately for each GEMM below.
+            aligned_panel = panel and k % 1024 == 0 and n % 1024 == 0
+            fuse_up = aligned_panel and bm == 32 and r > e * 256
+            wide_input = aligned_panel and k > 2 * n and 96 * e <= r <= 144 * e
+            fixed_bytes = 4 * (
+                (e * route_chunks if route_chunks > 1 else 0) + r + 2 * e + 1
             )
             if fuse_up:
-                # Two 128x256 FP16 projection tiles per Cube core.
-                decode_bytes += cores * 2 * 128 * 256 * 2
+                # Two 128x256 projection tiles per Cube core.
+                fixed_bytes += cores * 2 * 128 * 256 * 2
             if (
                 bits == 8
                 and (x.dtype == torch.float16 or panel)
                 and k % 1024 == 0
                 and (2 * n) % 1024 == 0
             ):
-                decode_bytes += CORE_WORKSPACE_PADDING * cores * 2
-            workspace = (
-                padded * (k + (n if fuse_up else 3 * n)) * 2
-                + decode_bytes
-                + 4
-                * (
-                    (padded if need_routes else 0)
-                    + (e * route_chunks if route_chunks > 1 else 0)
-                    + r
-                    + 2 * e
-                    + 1
-                    + padded // bm
+                fixed_bytes += CORE_WORKSPACE_PADDING * cores * 2
+            for bm in alignments:
+                padded = padded_route_rows(r, e, bm)
+                decode_bytes = (
+                    panel_decode_bytes(
+                        k, n, bm, e, cores, wide_input=wide_input, fuse_up=fuse_up
+                    )
+                    if panel
+                    else cores * 4 * 512 * GROUP_SIZE * 2
                 )
-            )
-            if workspace > GROUPED_WORKSPACE_BYTES:
+                # packed_x and the down projection share storage.
+                workspace = (
+                    fixed_bytes
+                    + decode_bytes
+                    + padded * (k + (n if fuse_up else 3 * n)) * 2
+                    + 4 * ((padded if need_routes else 0) + padded // bm)
+                )
+                if workspace <= GROUPED_WORKSPACE_BYTES:
+                    break
+            else:
                 if (
                     start == 0
                     and batch == m
-                    and panel
+                    and aligned_panel
                     and e >= cores
-                    and k % 1024 == 0
-                    and n % 1024 == 0
                     and segmented_expert_moe(
                         x, w1, w2, s1, s2, topk_weights, topk_ids, out, cores
                     )
@@ -1616,7 +1637,8 @@ def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
                 need_routes,
                 panel,
                 fuse_up,
-                portable_int8,
+                wide_input=wide_input,
+                portable_int8=portable_int8,
             )
         del ids
         start = end
@@ -1689,8 +1711,7 @@ def grouped_route_geometry(m, t, e, k, n, bits, dtype, portable_int8=False):
         bm = 4 if r <= e else 8
     if portable_int8:
         bm, use_small_m = 32, False
-    padded = triton.cdiv(r + min(e, r) * (bm - 1), bm) * bm
-    return bm, use_small_m, padded
+    return bm, use_small_m
 
 
 def grouped_route_moe(
@@ -1711,6 +1732,7 @@ def grouped_route_moe(
     panel,
     fuse_up,
     portable_int8=False,
+    wide_input=False,
 ):
     m, k = x.shape
     e, _, n2, _ = w1.shape
@@ -1783,14 +1805,7 @@ def grouped_route_moe(
             True,
             panel,
             fuse_swiglu=fuse_up,
-            wide_input=(
-                panel
-                and not fuse_up
-                and k > 2 * n
-                and k % 1024 == 0
-                and n % 1024 == 0
-                and 96 * e <= m * t <= 144 * e
-            ),
+            wide_input=wide_input,
         )
     else:
         grouped_quantized_gemm(
