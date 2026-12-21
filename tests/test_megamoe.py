@@ -188,11 +188,21 @@ def _run_torchrun(worker_arguments, *, num_ranks=2, timeout=900):
         str(num_ranks),
         *worker_arguments,
     ]
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    env = os.environ.copy()
+    existing_pythonpath = env.get("PYTHONPATH")
+    if existing_pythonpath:
+        entries = existing_pythonpath.split(os.pathsep)
+        if repo_root not in entries:
+            env["PYTHONPATH"] = os.pathsep.join([repo_root, existing_pythonpath])
+    else:
+        env["PYTHONPATH"] = repo_root
     completed = subprocess.run(
         command,
         capture_output=True,
         text=True,
         timeout=timeout,
+        env=env,
     )
     if completed.returncode:
         pytest.fail(completed.stdout + completed.stderr)

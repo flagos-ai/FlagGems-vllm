@@ -1138,6 +1138,9 @@ ws_gemm_fp8 = triton.autotune(
                 "CONSUMER_WARPS": warps,
                 "SPLIT_K": split_k,
                 "PROMOTE": promote,
+                # A zero scale must mask just its K block, never the running sum.
+                # PROMOTE already scales each block before accumulation.
+                "BLOCK_SCALE_FMA": not promote,
             },
             num_warps=warps,
             pre_hook=_set_block_shapes,

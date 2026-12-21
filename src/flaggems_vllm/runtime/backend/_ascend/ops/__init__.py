@@ -169,7 +169,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._ascend.ops.matmul_persistent import (
     matmul_persistent,
 )
-from flaggems_vllm.runtime.backend._ascend.ops.mega_gate import mega_gate
+from flaggems_vllm.runtime.backend._ascend.ops.megagate import megagate
 from flaggems_vllm.runtime.backend._ascend.ops.megamhc import (
     create_mega_mhc_context,
     mega_mhc,
@@ -209,6 +209,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.qsa_mqa import qwen4_qsa_mqa_page
 from flaggems_vllm.runtime.backend._ascend.ops.qsa_prepare import qsa_prepare
 from flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_decode import (
     qsa_select_paged_decode,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_prefill import (
+    qsa_select_paged_prefill,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.qsa_sparse_paged_attention import (
     qsa_sparse_paged_attention_vllm as qsa_sparse_paged_attention,
@@ -373,8 +376,8 @@ __all__ = [
     "mamba_mixer",
     "marlin_gemm",
     "matmul_persistent",
-    "mega_gate",
     "mega_mhc",
+    "megagate",
     "megamoe",
     "mhc_post",
     "mhc_pre_broadcast",
@@ -394,6 +397,7 @@ __all__ = [
     "qsa_compress_groups_with_ratio",
     "qsa_prepare",
     "qsa_select_paged_decode",
+    "qsa_select_paged_prefill",
     "qsa_sparse_paged_attention",
     "quant_lightning_indexer",
     "quantize_and_insert_k_cache",
