@@ -19,8 +19,13 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.ops.select_candidate_blocks_cooperative import (
+    AUTO_COOPERATIVE_MAX_ROWS,
+    RADIX_TOPK_WORKSPACE_SIZE,
+    SUPPORTED_K,
+    _check_inputs,
     _finalize_candidates_kernel,
     _max_with_nan,
+    supports_cooperative_candidates,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.persistent_topk import (
     _RADIX_ROW_SLOTS,
@@ -312,9 +317,38 @@ def _select_segments(scores, lengths, out, k, bound, retry=False):
     )
 
 
-def select_candidate_blocks_ascend(logits, ends, block_size, out, workspace, bound):
+def select_candidate_blocks_cooperative(
+    logits: torch.Tensor,
+    row_ends: torch.Tensor,
+    block_size: int,
+    out: torch.Tensor,
+    workspace: torch.Tensor | None = None,
+    max_seq_len: int | None = None,
+) -> None:
+    """Select decode blocks on Ascend. max_seq_len bounds the prefix in blocks."""
+    _check_inputs(logits, row_ends, block_size, out)
     rows, width = logits.shape
     k = out.shape[1]
+    nblocks = triton.cdiv(width, block_size)
+    if not supports_cooperative_candidates(rows, nblocks, k):
+        raise NotImplementedError(
+            "select_candidate_blocks_cooperative supports 0 < rows <= "
+            f"{AUTO_COOPERATIVE_MAX_ROWS}, k in {SUPPORTED_K} and nblocks % 4 == 0; "
+            f"got rows={rows}, nblocks={nblocks}, k={k}"
+        )
+    if workspace is not None and (
+        workspace.dtype != torch.uint8
+        or workspace.numel() < RADIX_TOPK_WORKSPACE_SIZE
+        or workspace.device != logits.device
+    ):
+        raise ValueError(
+            "select_candidate_blocks_cooperative: workspace must be a uint8 buffer of "
+            f">= {RADIX_TOPK_WORKSPACE_SIZE} bytes on the logits device"
+        )
+
+    if max_seq_len is not None and max_seq_len < 0:
+        raise ValueError("max_seq_len must be a non-negative upper bound in blocks")
+    bound = nblocks if max_seq_len is None else min(nblocks, max_seq_len)
     direct = bound <= k
     # Cap each input tile at 2048 fp32 lanes for the vector core's local
     # buffers. Direct writes must cover every padding slot, even for bound=0.
@@ -344,7 +378,7 @@ def select_candidate_blocks_ascend(logits, ends, block_size, out, workspace, bou
         groups = 5 if rows > 40 else 40 // rows
         _score_prefix_8[(rows * groups,)](
             logits,
-            ends,
+            row_ends,
             scores,
             lengths,
             width,
@@ -357,7 +391,7 @@ def select_candidate_blocks_ascend(logits, ends, block_size, out, workspace, bou
         grid = (rows, triton.cdiv(k if direct else bound, tile))
         _score_prefix[grid](
             logits,
-            ends,
+            row_ends,
             scores,
             lengths,
             out,

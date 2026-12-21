@@ -247,7 +247,6 @@ def select_candidate_blocks_cooperative(
     block_size: int,
     out: torch.Tensor,
     workspace: torch.Tensor | None = None,
-    max_seq_len: int | None = None,
 ) -> None:
     """vLLM-compatible ``select_candidate_blocks_cooperative`` for decode rows.
 
@@ -261,7 +260,6 @@ def select_candidate_blocks_cooperative(
         workspace: Optional uint8 top-k scratch buffer of at least
             ``RADIX_TOPK_WORKSPACE_SIZE`` bytes (vLLM passes the workspace
             manager's buffer). Allocated when omitted.
-        max_seq_len: Optional upper bound in blocks for Ascend decode.
     """
     _check_inputs(logits, row_ends, block_size, out)
     rows, width = logits.shape
@@ -281,20 +279,6 @@ def select_candidate_blocks_cooperative(
         raise ValueError(
             "select_candidate_blocks_cooperative: workspace must be a uint8 buffer of "
             f">= {RADIX_TOPK_WORKSPACE_SIZE} bytes on the logits device"
-        )
-
-    import flaggems_vllm
-
-    if flaggems_vllm.vendor_name == "ascend":
-        from flaggems_vllm.runtime.backend._ascend.ops.select_candidate_block_topk import (
-            select_candidate_blocks_ascend,
-        )
-
-        if max_seq_len is not None and max_seq_len < 0:
-            raise ValueError("max_seq_len must be a non-negative upper bound in blocks")
-        bound = nblocks if max_seq_len is None else min(nblocks, max_seq_len)
-        return select_candidate_blocks_ascend(
-            logits, row_ends, block_size, out, workspace, bound
         )
 
     scores, lengths = _get_scratch(rows, nblocks, logits.device)
@@ -327,6 +311,8 @@ def select_candidate_blocks_cooperative(
         )
     # Rows of at most k blocks take all of them and pad with -1. nblocks bounds
     # every row's length (lengths <= nblocks by construction).
+    import flaggems_vllm
+
     if getattr(flaggems_vllm, "vendor_name", None) == "metax":
         # MetaX: persistent_topk cooperative path needs TLE shared-memory atomics
         # the metax FlagTree build cannot compile, so use the local pure-Triton
