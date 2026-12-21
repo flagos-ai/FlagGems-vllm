@@ -1980,6 +1980,10 @@ def mhc_pre(
                 K_SPLIT_LEN=hc_hidden_size // s4,
                 BLOCK_N=32,
                 **_LLC_OPT,
+                # The packed reader's dot loop is the kernel whose IR the
+                # MetaX flagtree pipeliner changes; the epilogue kernels have
+                # no pipelined loop and keep their MACA configuration.
+                **metax_flagtree_pipeline(),
             )
             mhc_pre_sinkhorn_fuse_kernel[(num_tokens,)](
                 d_p,
@@ -2007,7 +2011,6 @@ def mhc_pre(
                 HC_MULT3=hc_mult3,
                 N_SPLITS=s4,
                 **_LLC_OPT,
-                **metax_flagtree_pipeline(),
             )
         elif variant == _MhcVariant.SPLIT_PASS:
 
@@ -2188,7 +2191,6 @@ def mhc_pre(
                 sinkhorn_repeat=sinkhorn_repeat,
                 HC_MULT3=hc_mult3,
                 **_LLC_OPT,
-                **metax_flagtree_pipeline(),
             )
         else:
 
@@ -2219,7 +2221,6 @@ def mhc_pre(
                 sinkhorn_repeat=sinkhorn_repeat,
                 HC_MULT3=hc_mult3,
                 **_LLC_OPT,
-                **metax_flagtree_pipeline(),
             )
 
     if hc_mult != 4:
