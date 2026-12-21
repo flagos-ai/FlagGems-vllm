@@ -59,7 +59,7 @@ def _input_fn(shape, dtype, device):
     logits = torch.randn(rows, width, dtype=dtype, device=device)
     row_ends = torch.full((rows,), seq_len, dtype=torch.int32, device=device)
     out = torch.empty((rows, k), dtype=torch.int32, device=device)
-    yield logits, row_ends, block_size, out
+    yield logits, row_ends, block_size, out, seq_len
 
 
 @functools.lru_cache(maxsize=1)
@@ -74,7 +74,7 @@ def _vllm_workspace_ready():
         return False
 
 
-def _vllm_op(logits, row_ends, block_size, out):
+def _vllm_op(logits, row_ends, block_size, out, seq_len):
     _vllm_candidate_topk.select_candidate_blocks_cooperative(
         logits, row_ends, block_size, out
     )
@@ -84,7 +84,7 @@ def _vllm_op(logits, row_ends, block_size, out):
 _GEMS_WS = {}
 
 
-def _gems_op(logits, row_ends, block_size, out):
+def _gems_op(logits, row_ends, block_size, out, seq_len):
     ws = _GEMS_WS.get(logits.device)
     if ws is None:
         ws = torch.empty(
@@ -97,7 +97,7 @@ def _gems_op(logits, row_ends, block_size, out):
     return out
 
 
-def _torch_baseline(logits, row_ends, block_size, out):
+def _torch_baseline(logits, row_ends, block_size, out, seq_len):
     """Vectorized torch reference for the full candidate-block selection, used
     as the baseline when vLLM's native op is unavailable (benchmark-only; torch
     compute is allowed here, never in the production op). Mirrors vLLM's
@@ -136,6 +136,9 @@ def _torch_baseline(logits, row_ends, block_size, out):
 
 
 def _get_baseline_op():
+    if flaggems_vllm.vendor_name == "ascend":
+        # The CUDA native op is unavailable. Use the optest baseline instead.
+        return None
     if _vllm_candidate_topk is not None and _vllm_workspace_ready():
         return _vllm_op
     # No native op on this build: compare against a vectorized torch reference.
@@ -144,6 +147,11 @@ def _get_baseline_op():
 
 class SelectCandidateBlocksBenchmark(base.GenericBenchmarkExcluse1D):
     DEFAULT_SHAPE_DESC = "rows, seq_len, width, block_size, k"
+
+    def record_shapes(self, logits, row_ends, block_size, out, seq_len):
+        # Equal padded tensor shapes may have very different live lengths.
+        rows, width = logits.shape
+        return {"baseline_key": [rows, seq_len, width, block_size, out.shape[1]]}
 
     def init_user_config(self):
         super().init_user_config()

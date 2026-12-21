@@ -69,6 +69,7 @@ from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 _BLOCK = 1024
 _G = 40
 _HIST_SLOTS = 4096  # max per-row histogram slots (real range [0, 2048) + dummy region)
+_RADIX_ROW_SLOTS = _HIST_SLOTS + 6 + 4 * _G + 2
 
 
 @triton.jit
@@ -645,6 +646,13 @@ _PSEGMERGE_BYTE_BUDGET = 2 << 30
 
 
 @triton.jit
+def _no_retry(lengths, ROWS: tl.constexpr):
+    # All designated rows have already been written by candidate selection.
+    row = tl.arange(0, 64)
+    return tl.max(tl.load(lengths + row, row < ROWS, other=0), 0) == 0
+
+
+@triton.jit
 def _psegmerge_seg_sort(
     x_ptr,
     lengths_ptr,
@@ -660,12 +668,16 @@ def _psegmerge_seg_sort(
     GRID: tl.constexpr,
     TMP_SZ: tl.constexpr,
     SORT_IMPL: tl.constexpr,
+    RETRY_ROWS: tl.constexpr = 0,
 ):
     """Strided segment sort: one core loops over (row, segment) tasks.
 
     ``nv_ptr[t]`` publishes how many proposals slot ``t`` really holds: TOPK for
     a sorted segment and 0 for an empty segment or a row written directly.
     """
+    if RETRY_ROWS:
+        if _no_retry(lengths_ptr, RETRY_ROWS):
+            return
     pid = tl.program_id(0)
     src_ub = tle.dsa.alloc([SEG], dtype=tl.float32, mem_addr_space=tle.dsa.ascend.UB)
     seg_out = tle.dsa.alloc(
@@ -715,8 +727,14 @@ def _psegmerge_merge_level(
     GRID: tl.constexpr,
     FANOUT: tl.constexpr = 4,
     FINAL: tl.constexpr = False,
+    FILTER_PADDING: tl.constexpr = False,
+    retry_lengths=None,
+    RETRY_ROWS: tl.constexpr = 0,
 ):
     """Merge full proposal slots. The final level writes indices directly."""
+    if RETRY_ROWS:
+        if _no_retry(retry_lengths, RETRY_ROWS):
+            return
     src = tle.dsa.alloc(
         [FANOUT * 2 * TOPK], dtype=tl.float32, mem_addr_space=tle.dsa.ascend.UB
     )
@@ -765,12 +783,14 @@ def _psegmerge_merge_level(
             tl.debug_barrier()
             prefix = tle.dsa.to_tensor(tle.dsa.subview(dst, [0], [2 * TOPK], [1]))
             if FINAL:
-                _, indices = tle.dsa.ascend.raw(
+                values, indices = tle.dsa.ascend.raw(
                     "unpack_sort",
                     prefix,
                     TOPK,
                     out=[tl.zeros([TOPK], tl.float32), tl.zeros([TOPK], tl.int32)],
                 )
+                if FILTER_PADDING:
+                    indices = tl.where(values == -float("inf"), -1, indices)
                 tl.store(dst_ptr + row * TOPK + tl.arange(0, TOPK), indices)
             else:
                 tl.store(dst_ptr + t * 2 * TOPK + tl.arange(0, 2 * TOPK), prefix)
@@ -794,7 +814,7 @@ def _psegmerge_batch_rows(segs: int, k: int) -> int:
     return max(1, rows)
 
 
-def _merge_segments(props, counts, output, k):
+def _merge_segments(props, counts, output, k, filter_padding=False, retry_lengths=None):
     num_rows, segs = counts.shape
     wide = k == _SEGMERGE_K and num_rows >= _PSEGMERGE_SMALL_ROWS
     grid = _PSEGMERGE_GRID if wide else _PSEGMERGE_GRID_SMALL
@@ -822,6 +842,8 @@ def _merge_segments(props, counts, output, k):
             num_rows * ngrp,
             TOPK=k,
             GRID=grid,
+            retry_lengths=retry_lengths,
+            RETRY_ROWS=num_rows if retry_lengths is not None else 0,
             multibuffer=False,
         )
         cur, nv_cur, nsrc, use_a = dst, nv_dst, ngrp, not use_a
@@ -836,6 +858,9 @@ def _merge_segments(props, counts, output, k):
         TOPK=k,
         GRID=grid,
         FINAL=True,
+        FILTER_PADDING=filter_padding,
+        retry_lengths=retry_lengths,
+        RETRY_ROWS=num_rows if retry_lengths is not None else 0,
         multibuffer=False,
     )
 
@@ -1034,7 +1059,7 @@ def persistent_topk(
 
     # workspace layout (reinterpret view: no data movement)
     ws = workspace.view(torch.int32)
-    per_row_slots = _HIST_SLOTS + 6 + 4 * G + 2
+    per_row_slots = _RADIX_ROW_SLOTS
     Bmax = max(1, ws.numel() // per_row_slots)
     hist_r = ws.narrow(0, 0, Bmax * _HIST_SLOTS)
     t1_r = ws.narrow(0, Bmax * _HIST_SLOTS, Bmax)
