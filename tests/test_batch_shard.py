@@ -12,7 +12,7 @@ import torch
 
 from benchmark.test_batch_shard import (
     KERNEL_NAMES,
-    REFERENCE_KERNELS,
+    LOGPROB_DTYPES,
     check_case,
     check_reference,
     make_case,
@@ -28,13 +28,6 @@ pytestmark = [
         reason=f"requires an available {DEVICE} accelerator",
     ),
 ]
-
-
-def _check_reference(case):
-    if REFERENCE_KERNELS:
-        reason = check_reference(case)
-        if reason:
-            print(f"Checked against CPU only: {reason}")
 
 
 @pytest.mark.gather_sampler_output
@@ -57,7 +50,7 @@ def test_pack_unpack(name, n, k, c, scenario):
     case = make_case(name, n, k, c, scenario)
     run_candidate(case)
     check_case(case)
-    _check_reference(case)
+    check_reference(case)
     run_candidate(case)
     check_case(case)
 
@@ -71,9 +64,7 @@ def test_pack_unpack(name, n, k, c, scenario):
         (torch.int32, torch.int64),
     ],
 )
-@pytest.mark.parametrize(
-    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
-)
+@pytest.mark.parametrize("dtype", LOGPROB_DTYPES)
 def test_integer_and_float_types(name, id_dtype, index_dtype, dtype):
     case = make_case(
         name,
@@ -87,7 +78,7 @@ def test_integer_and_float_types(name, id_dtype, index_dtype, dtype):
     )
     run_candidate(case)
     check_case(case)
-    _check_reference(case)
+    check_reference(case)
 
 
 @pytest.mark.parametrize("name", KERNEL_NAMES[:2])
@@ -122,7 +113,7 @@ def test_zero_source_columns(name):
     case = make_case(name, 9, 3, 7, source_cols=0)
     run_candidate(case)
     check_case(case)
-    _check_reference(case)
+    check_reference(case)
 
 
 def test_logprob_special_values():
@@ -144,7 +135,7 @@ def test_logprob_special_values():
         torch.tensor([False, True], device=signed_zeros.device),
     )
 
-    _check_reference(case)
+    check_reference(case)
 
 
 @dataclass
@@ -195,16 +186,14 @@ def test_large_integers_and_repeated_sources(name):
         case.expected[2][:rows] = large
     run_candidate(case)
     check_case(case)
-    _check_reference(case)
+    check_reference(case)
 
 
 @pytest.mark.parametrize(
     "with_nans,with_logprobs",
     [(False, False), (True, False), (False, True), (True, True)],
 )
-@pytest.mark.parametrize(
-    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
-)
+@pytest.mark.parametrize("dtype", LOGPROB_DTYPES)
 def test_gather_sampler_output_dataflow(monkeypatch, with_nans, with_logprobs, dtype):
     comm = pytest.importorskip("vllm.distributed.communication_op")
     output_module = pytest.importorskip("vllm.v1.worker.gpu.sample.output")
