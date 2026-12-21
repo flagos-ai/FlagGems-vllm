@@ -292,7 +292,16 @@ def test_baseline_perf_cases(case_name: str, dtype: torch.dtype, caplog) -> None
     upstream_ppu_fp32_bug = (
         flaggems_vllm.vendor_name == "thead" and dtype == torch.float32
     )
-    if not upstream_ppu_fp32_bug and _can_invoke_native(native_op, kwargs):
+    # enflame: upstream native kernel corrupts loop-carried FP16/BF16 state tiles.
+    upstream_enflame_actstate_bug = (
+        flaggems_vllm.vendor_name == "enflame"
+        and kwargs["initial_state"].dtype != torch.float32
+    )
+    if (
+        not upstream_ppu_fp32_bug
+        and not upstream_enflame_actstate_bug
+        and _can_invoke_native(native_op, kwargs)
+    ):
         kwargs["initial_state"].copy_(state0)
         if kwargs["out"] is not None:
             kwargs["out"].fill_(float("nan"))
@@ -461,10 +470,15 @@ def test_edge_shapes_and_modes(
     upstream_ppu_bug = flaggems_vllm.vendor_name == "thead" and (
         dtype == torch.float32 or K == 64
     )
+    # enflame: upstream native kernel corrupts loop-carried FP16/BF16 state tiles.
+    upstream_enflame_actstate_bug = (
+        flaggems_vllm.vendor_name == "enflame" and state_dtype != torch.float32
+    )
     if (
         K == V
         and not upstream_hcu_1x1_bug
         and not upstream_ppu_bug
+        and not upstream_enflame_actstate_bug
         and _can_invoke_native(native_op, kwargs)
     ):
         actual_saved = _clone_outputs(actual)

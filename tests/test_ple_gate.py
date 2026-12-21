@@ -11,7 +11,7 @@ from .test_ple_fusion import _gate_norm_reference
 
 @pytest.mark.ple_gate
 @pytest.mark.skipif(
-    runtime.device.vendor_name not in ("nvidia", "ascend", "metax"),
+    runtime.device.vendor_name not in ("nvidia", "ascend", "metax", "enflame"),
     reason="Requires a supported PLE accelerator",
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])

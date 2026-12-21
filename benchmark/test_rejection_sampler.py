@@ -456,7 +456,21 @@ class RejectionSampleBenchmark(base.Benchmark):
             Path(self.DEFAULT_SHAPE_FILES).resolve(),
             Path(__file__).with_name("core_shapes.yaml").resolve(),
         ):
-            raise ValueError("rejection_sample uses its explicit local contract matrix")
+            # Enflame forces this backend shape file in init_user_config.
+            enflame_shape_file = (
+                flaggems_vllm.vendor_name == "enflame"
+                and Path(shape_file).resolve()
+                == Path(__file__)
+                .resolve()
+                .parent.parent.joinpath(
+                    "src/flaggems_vllm/runtime/backend/_enflame/core_shapes.yaml"
+                )
+                .resolve()
+            )
+            if not enflame_shape_file:
+                raise ValueError(
+                    "rejection_sample uses its explicit local contract matrix"
+                )
         self.shapes = self.DEFAULT_SHAPES
 
     def init_user_config(self):

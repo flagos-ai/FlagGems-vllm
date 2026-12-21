@@ -23,7 +23,8 @@ from tests.test_indexer_epilogue import _official_epilogue as _ref_epilogue
 
 from . import base
 
-torch_npu = pytest.importorskip("torch_npu")
+if flaggems_vllm.vendor_name != "enflame":
+    torch_npu = pytest.importorskip("torch_npu")
 
 # Production context: GLM-5.3-Flash-W8A8 serving profile (random 16k-in /
 # 1k-out @ 4-way concurrency, TP16 + EP16, MTP spec=3).  Shape source:
@@ -70,7 +71,9 @@ def _torch(tv, pid, positions, ts, pt, kp):
 
 
 @pytest.mark.indexer_epilogue
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="targets Ascend")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("ascend", "enflame"), reason="targets Ascend"
+)
 def test_indexer_epilogue_perf():
     IndexerEpilogueBenchmark(
         op_name="indexer_epilogue",
