@@ -305,7 +305,7 @@ class PPUMegaGateBenchmark(base.Benchmark):
 @pytest.mark.skipif(flaggems_vllm.vendor_name != "thead", reason="requires T-Head PPU")
 def test_megagate_perf():
     PPUMegaGateBenchmark(
-        op_name="megagate",
+        op_name="megagate_thead",
         torch_op=torch_megagate,
         gems_op=flaggems_vllm.megagate,
         dtypes=[torch.bfloat16],

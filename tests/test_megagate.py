@@ -40,9 +40,7 @@ from baseline.megagate import (
     router_scores,
     torch_megagate,
 )
-from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megagate import (
-    MegaGateContext,
-)
+from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megagate import MegaGateContext
 from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megagate import (
     api as megagate_api,
 )
