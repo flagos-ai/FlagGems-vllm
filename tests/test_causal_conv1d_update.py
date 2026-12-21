@@ -29,9 +29,9 @@ import pytest
 
 torch = pytest.importorskip("torch")
 pytest.importorskip("triton")
-import flaggems_vllm  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
 
+import flaggems_vllm  # noqa: E402
 from baseline import native_api  # noqa: E402
 
 try:
