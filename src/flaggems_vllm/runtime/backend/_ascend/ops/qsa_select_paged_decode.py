@@ -671,6 +671,7 @@ def _run_segsort_nopad(logits, visible, out, rows, columns, topk, geometry) -> N
         visible,
         props,
         out,
+        rows,
         TOPK=topk,
         SEGS=segs,
         SLOTS=slots,

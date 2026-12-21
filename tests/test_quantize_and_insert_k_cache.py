@@ -30,6 +30,8 @@ _device_fn = gems.runtime.torch_device_fn
 def _new_graph():
     if gems.vendor_name == "ascend":
         return _device_fn.NPUGraph()
+    if gems.vendor_name == "enflame":
+        return _device_fn.GCUGraph()
     return (
         _device_fn.MUSAGraph()
         if gems.vendor_name == "mthreads"

@@ -526,6 +526,11 @@ def _run_benchmark(bench):
 @pytest.mark.op_timeout(12600)
 @pytest.mark.parametrize("reuse", [False, True], ids=["allocate", "scratch"])
 def test_moe_permute(reuse):
+    if gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame: baseline cannot be timed because vLLM native moe_permute "
+            "is unavailable in this image and base_data has no L600 hardware factor"
+        )
     _run_benchmark(MoEPermuteBenchmark(reuse))
 
 
@@ -560,6 +565,11 @@ class VLLM032MoEPermuteBenchmark(MoEPermuteBenchmark):
 @pytest.mark.parametrize("reuse", [False, True], ids=["allocate", "scratch"])
 @pytest.mark.parametrize("suite", ["test_matrix", "auto", "fp8_w8a8", "int8_w8a16"])
 def test_moe_permute_vllm032(reuse, suite, request):
+    if gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame: baseline cannot be timed because vLLM native moe_permute "
+            "is unavailable in this image and base_data has no L600 hardware factor"
+        )
     _run_benchmark(
         VLLM032MoEPermuteBenchmark(
             reuse, suite, request.config.getoption("--moe-model-config")

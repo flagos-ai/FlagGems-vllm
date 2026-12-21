@@ -197,6 +197,7 @@ def qwen4_grouped_gemma_rmsnorm(
     hc_count: int,
     eps: float,
 ) -> torch.Tensor:
+    logger.debug("GEMS QWEN4_GROUPED_GEMMA_RMSNORM")
     if hidden_states.ndim < 2 or hidden_states.shape[-1] != weight.numel():
         raise ValueError("Qwen4 HC RMSNorm received incompatible input and weight")
     if hc_count <= 0 or weight.numel() % hc_count or eps <= 0:
@@ -206,7 +207,7 @@ def qwen4_grouped_gemma_rmsnorm(
     if not hidden_states.numel():
         return torch.empty_like(hidden_states)
     if hidden_states.device.type == "npu":
-        from flaggems_vllm.ops.qwen4.grouped_gemma_rmsnorm import grouped_gemma_rmsnorm
+        from flaggems_vllm.ops.qwen4 import grouped_gemma_rmsnorm
 
         # Keep the legacy validation and argument order, while sharing the
         # bounded Ascend kernel and its compiled variants with the canonical API.

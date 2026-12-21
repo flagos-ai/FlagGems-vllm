@@ -235,7 +235,7 @@ concat_mla_q:
   shape_desc: "tokens, heads, nope_width, rope_width"
 
 # Logical token counts from the 1026-MegaKernel progress report.
-mega_gate:
+megagate:
   shape_desc: "profile, tokens, hidden, experts, topk, scoring, groups, top_groups, scale"
   shapes:
     - ["v4-flash", 1, 4096, 256, 6, "sqrtsoftplus", 1, 1, 1.5]
@@ -288,6 +288,32 @@ mega_gate:
     - ["kimi-k25", 1032, 7168, 384, 8, "sigmoid", 1, 1, 2.827]
     - ["kimi-k25", 14429, 7168, 384, 8, "sigmoid", 1, 1, 2.827]
     - ["kimi-k25", 16384, 7168, 384, 8, "sigmoid", 1, 1, 2.827]
+
+mega_mhc:
+  # Frequent V4 Flash trace buckets plus split-K, tile transitions, tails and long prefill.
+  shape_desc: "profile, tokens, hidden, shifted"
+  quick_tokens: [1, 16, 24, 128, 2048]
+  shapes:
+    - [v4-flash-normal, 1, 4096, false]
+    - [v4-flash-normal, 2, 4096, false]
+    - [v4-flash-normal, 4, 4096, false]
+    - [v4-flash-normal, 16, 4096, false]
+    - [v4-flash-normal, 24, 4096, false]
+    - [v4-flash-normal, 64, 4096, false]
+    - [v4-flash-normal, 88, 4096, false]
+    - [v4-flash-normal, 128, 4096, false]
+    - [v4-flash-normal, 160, 4096, false]
+    - [v4-flash-normal, 192, 4096, false]
+    - [v4-flash-normal, 240, 4096, false]
+    - [v4-flash-normal, 384, 4096, false]
+    - [v4-flash-normal, 496, 4096, false]
+    - [v4-flash-normal, 512, 4096, false]
+    - [v4-flash-normal, 2048, 4096, false]
+    - [v4-flash-normal, 3805, 4096, false]
+    - [v4-flash-normal, 16384, 4096, false]
+    - [v4-pro-normal, 1, 7168, false]
+    - [v41-flash-shifted, 1, 5120, true]
+    - [v41-flash-shifted, 16, 5120, true]
 
 megapreattention:
   shape_desc: "global tokens, TP, hidden, Q heads, KV heads, head_dim, rotary_dim"
@@ -1013,6 +1039,14 @@ ple_gate:
     - [8191, 4, 2560]
     - [8192, 4, 2560]
 
+_RecordedQSABenchmark:
+  shape_desc: query rows, physical KV pages, requests, recorded call count
+  shapes:
+    - [1, 512, 1, 96]
+    - [128, 512, 128, 96]
+    - [2369, 2712, 54, 48]
+    - [16384, 2712, 4, 96]
+
 qsa_sparse_paged_attention:
   shapes:
     # From Qwen3.8-Flash-Next-FP8 production captures.
@@ -1287,7 +1321,6 @@ mamba_mixer2:
     - [large_prefill_p512_bfloat16]
     - [large_prefill_n512_float32]
     - [large_prefill_c512_bfloat16]
-    - [large_prefill_c1024_bfloat16]
     - [large_prefill_n513_c512_float32]
   shape_desc: "native vLLM test binding or supplemental large-parameter sweep ID"
 
@@ -1428,3 +1461,45 @@ fused_deepseek_v4_kv_rope_insert:
     - [8192, 8192, 32]
     - [16384, 16384, 32]
   shape_desc: "num_tokens, num_tokens_insert, cache_block_size"
+
+fused_kda_gate_chunk_cumsum:
+  shape_desc: "tokens, heads, head_dim, sequence_lengths..."
+  shapes:
+    - [1, 32, 128, 1]
+    - [2, 32, 128, 2]
+    - [4, 32, 128, 4]
+    - [63, 32, 128, 63]
+    - [64, 32, 128, 64]
+    - [65, 32, 128, 65]
+    - [67, 32, 128, 67]
+    - [127, 32, 128, 127]
+    - [128, 32, 128, 128]
+    - [129, 32, 128, 64, 65]
+    - [129, 32, 128, 129]
+    - [130, 32, 128, 65, 65]
+    - [133, 32, 128, 133]
+    - [192, 32, 128, 64, 64, 64]
+    - [195, 32, 128, 65, 65, 65]
+    - [255, 32, 128, 255]
+    - [256, 32, 128, 1, 65, 190]
+    - [256, 32, 128, 1, 255]
+    - [256, 32, 128, 2, 254]
+    - [256, 32, 128, 3, 253]
+    - [256, 32, 128, 64, 64, 64, 64]
+    - [256, 32, 128, 127, 129]
+    - [256, 32, 128, 128, 128]
+    - [256, 32, 128, 256]
+    - [257, 32, 128, 257]
+    - [386, 32, 128, 129, 257]
+    - [511, 32, 128, 511]
+    - [512, 32, 128, 512]
+    - [513, 32, 128, 513]
+    - [514, 32, 128, 128, 129, 257]
+    - [1023, 32, 128, 1023]
+    - [1024, 32, 128, 1024]
+    - [1025, 32, 128, 1025]
+    - [1026, 32, 128, 1, 1025]
+    - [1026, 32, 128, 513, 513]
+    - [2049, 32, 128, 2049]
+    - [3139, 32, 128, 65, 1025, 2049]
+    - [4096, 32, 128, 4096]

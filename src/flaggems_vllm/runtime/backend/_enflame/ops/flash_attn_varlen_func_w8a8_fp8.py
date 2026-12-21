@@ -199,7 +199,7 @@ def softmax_rescale(
     S,
     row_max,
     row_sum,
-    softmax_scale_log2e: tl.constexpr,
+    softmax_scale_log2e,
     is_border: tl.constexpr,
     fp8_p_max: tl.constexpr,
     # is_init: tl.constexpr
@@ -289,18 +289,18 @@ def _fp8_pv_dot(
         p_descale = 1.0
         p_dtype: tl.constexpr = fp8_dtype
     else:
-        # Probabilities do not need E5M2's wider exponent range. Keep the
-        # extra E4M3 mantissa bit even when V uses E5M2; Hopper supports
-        # mixed FP8 formats in the PV dot product.
+        # gcu.matmul requires matching operand types when V uses E5M2.
         P_scaled = P * 256.0
         p_descale = 1.0 / 256.0
-        p_dtype: tl.constexpr = tl.float8e4nv
+        p_dtype: tl.constexpr = fp8_dtype
     P_fp8 = P_scaled.to(p_dtype)
+    tl.debug_barrier()
     pv = tl.dot(P_fp8, V, out_dtype=tl.float32)
-    if precise_p:
+    if precise_p or fp8_p_max != 448.0:
         # Short KV sequences and sparse boundary rows amplify P rounding.
         # Correct its residual with another FP8 dot, not a BF16 fallback.
         P_residual = ((P_scaled - P_fp8.to(tl.float32)) * 32.0).to(p_dtype)
+        tl.debug_barrier()
         pv += tl.dot(P_residual, V, out_dtype=tl.float32) * (1.0 / 32.0)
     return acc + pv * (p_descale * v_descale)
 
@@ -542,15 +542,16 @@ def flash_fwd_kernel(
     num_warps: tl.constexpr,
     num_stages: tl.constexpr,
 ):
-    m_block = tl.program_id(0)
-    bh = tl.program_id(1)
+    num_m_blocks = tl.cdiv(seqlen_q, BLOCK_M)
+    pid = tl.program_id(0)
+    m_block = pid % num_m_blocks
+    bh = pid // num_m_blocks
     # For D128, split the output dimension across two D64 CTAs. D64 or
     # non-split-D uses a single CTA.
-    d_split = tl.program_id(2)
+    d_split = tl.program_id(1)
     d_start = d_split * BLOCK_D
     hid = bh % h
     bid = bh // h
-    num_m_blocks = tl.cdiv(seqlen_q, BLOCK_M)
 
     # We draw a minimum covering frame on the attention map that this CTA is assigned to process.
     # The frame edges are rounded to multiples of BLOCK_M and BLOCK_N for rows and columns respectively.
@@ -1093,10 +1094,13 @@ def flash_fwd_splitkv_kernel(
     num_warps: tl.constexpr,
     num_stages: tl.constexpr,
 ):
-    m_block = tl.program_id(0)
+    pid = tl.program_id(0)
+    num_m_blocks = tl.cdiv(seqlen_q, BLOCK_M)
+    m_block = pid % num_m_blocks
+    bh = pid // num_m_blocks
     split_id = tl.program_id(1)
-    bid = tl.program_id(2) // h
-    hid = tl.program_id(2) % h
+    bid = bh // h
+    hid = bh % h
 
     split_block_min = split_id * blocks_per_split
     split_block_max = split_block_min + blocks_per_split
@@ -1366,7 +1370,7 @@ def flash_fwd_splitkv_kernel(
     # grid = (seq_block, split, batch * head)
     o_split_ptr = o_ptr
     # + split, batch, head offsets, seq_block offsets are already added in row_idx
-    o_split_ptr += (split_id * tl.num_programs(2) + tl.program_id(2)) * seqlen_q * d
+    o_split_ptr += (split_id * (b * h) + bh) * seqlen_q * d
     o_split_offset = row_idx[:, None] * d + tl.arange(0, BLOCK_K)
     o_split_ptr = tl.multiple_of(o_split_ptr, d)
     p_om = o_split_ptr + o_split_offset
@@ -1380,9 +1384,7 @@ def flash_fwd_splitkv_kernel(
     # lse_splits layout = (n_splits, batch_size, num_heads, seqlen_q)
     lse_split_ptr = softmax_lse_ptr
     # + split, batch, head, seq_block offsets
-    lse_split_ptr += (
-        split_id * tl.num_programs(2) + tl.program_id(2)
-    ) * seqlen_q + m_block * BLOCK_M
+    lse_split_ptr += (split_id * (b * h) + bh) * seqlen_q + m_block * BLOCK_M
 
     if IS_EVEN_MN:
         tl.store(lse_split_ptr + tl.arange(0, BLOCK_M), lse, cache_modifier=".cg")
@@ -1512,7 +1514,7 @@ def load_from_kvcache(
     k_ptr_base,
     v_ptr_base,
     block_size,
-    d: tl.constexpr,
+    d,
     k_row_stride,
     k_page_stride,
     BLOCK_K: tl.constexpr,
@@ -1529,37 +1531,55 @@ def load_from_kvcache(
     )
     k_offset = tl.arange(0, BLOCK_K)[:, None] + cache_offset[None, :]
     v_offset = tl.arange(0, BLOCK_K)[None, :] + cache_offset[:, None]
-    if d == BLOCK_K:
-        bK_mask = virtual_index[None, :] < max_virtual_index[None, :]
-        bV_mask = virtual_index[:, None] < max_virtual_index[:, None]
-        bK = tl.load(k_ptr_base + k_offset, mask=bK_mask, other=0.0)
-        bV = tl.load(v_ptr_base + v_offset, mask=bV_mask, other=0.0)
-    else:
-        bK_mask = (tl.arange(0, BLOCK_K)[:, None] < d) & (
-            virtual_index[None, :] < max_virtual_index[None, :]
-        )
-        bV_mask = (tl.arange(0, BLOCK_K)[None, :] < d) & (
-            virtual_index[:, None] < max_virtual_index[:, None]
-        )
-        bK = tl.load(k_ptr_base + k_offset, mask=bK_mask, other=0.0)
-        bV = tl.load(v_ptr_base + v_offset, mask=bV_mask, other=0.0)
+    bK_mask = (tl.arange(0, BLOCK_K)[:, None] < d) & (
+        virtual_index[None, :] < max_virtual_index[None, :]
+    )
+    bV_mask = (tl.arange(0, BLOCK_K)[None, :] < d) & (
+        virtual_index[:, None] < max_virtual_index[:, None]
+    )
+    bK = tl.load(k_ptr_base + k_offset, mask=bK_mask, other=0.0)
+    bV = tl.load(v_ptr_base + v_offset, mask=bV_mask, other=0.0)
     return bK, bV
 
 
 @libentry()
 @triton.jit(
     do_not_specialize=[
+        "q_row_stride",
+        "k_row_stride",
+        "v_row_stride",
+        "q_head_stride",
+        "k_head_stride",
+        "v_head_stride",
+        "o_row_stride",
+        "o_head_stride",
         "q_batch_stride",
         "k_batch_stride",
         "v_batch_stride",
         "o_batch_stride",
         "b",
         "bk",
+        "h",
+        "hk",
+        "h_hk_ratio",
         "seqlen_q",
         "seqlen_k",
         "seqlen_q_rounded",
         "seqlen_k_rounded",
+        "d",
+        "d_rounded",
+        "q_descale_batch_stride",
+        "q_descale_head_stride",
+        "q_descale_block_stride",
+        "k_descale_batch_stride",
+        "k_descale_head_stride",
+        "k_descale_block_stride",
+        "v_descale_batch_stride",
+        "v_descale_head_stride",
+        "v_descale_block_stride",
         "total_q",
+        "page_table_batch_stride",
+        "k_page_stride",
     ]
 )
 def flash_varlen_fwd_kernel(
@@ -1590,20 +1610,20 @@ def flash_varlen_fwd_kernel(
     # sizes
     b,
     bk,
-    h: tl.constexpr,
-    hk: tl.constexpr,
-    h_hk_ratio: tl.constexpr,
+    h,
+    hk,
+    h_hk_ratio,
     seqlen_q,
     seqlen_k,
     seqlen_q_rounded,
     seqlen_k_rounded,
-    d: tl.constexpr,
-    d_rounded: tl.constexpr,
+    d,
+    d_rounded,
     # scaling factors
     is_softcap: tl.constexpr,
-    softcap: tl.constexpr,
-    scale_softmax: tl.constexpr,
-    scale_softmax_log2: tl.constexpr,
+    softcap,
+    scale_softmax,
+    scale_softmax_log2,
     q_descale_ptr,
     k_descale_ptr,
     v_descale_ptr,
@@ -1639,7 +1659,7 @@ def flash_varlen_fwd_kernel(
     # block table
     total_q,
     page_table_ptr,
-    page_table_batch_stride: tl.constexpr,
+    page_table_batch_stride,
     block_size: tl.constexpr,
     k_page_stride,
     # kernel params
@@ -2486,6 +2506,10 @@ def _compute_varlen_fwd_config(
         # tiles on ragged batches. Wide heads use D64 output slices.
         cfg_params.update(BLOCK_M=64, BLOCK_N=64, num_warps=4, num_stages=1)
 
+    if is_paged and head_size > 128:
+        # The full head_dim tile at multiple pipeline stages exceeds the DSM limit.
+        cfg_params.update(BLOCK_M=16, BLOCK_N=32, num_stages=1)
+
     if not is_paged and varlen_fwd_config_str == "mha_block_128":
         # enflame GCU tuning (topsprof + config sweep, see case log):
         # BLOCK_N=128 aligns every KV tile with one 128-token descale block and
@@ -2495,7 +2519,7 @@ def _compute_varlen_fwd_config(
         # removes the duplicate QK/softmax pass per D64 slice; BM=64 keeps the
         # fp32 accumulator of wide heads inside the 917504-byte DSM budget.
         if head_size <= 64:
-            cfg_params.update(BLOCK_N=128, num_warps=1, num_stages=2)
+            cfg_params.update(BLOCK_N=128, num_warps=2, num_stages=2)
         elif head_size <= 96:
             cfg_params.update(BLOCK_M=64, BLOCK_N=128, num_warps=1, num_stages=2)
             cfg_params["BLOCK_D"] = max(32, triton.next_power_of_2(head_size))
@@ -3204,9 +3228,9 @@ def mha_fwd(
                         (n_splits, B, H, Q, D), dtype=torch.float, device=q_device
                     )
                     grid = lambda args: (
-                        triton.cdiv(Q, args["BLOCK_M"]),
+                        triton.cdiv(Q, args["BLOCK_M"]) * B * H,
                         n_splits,
-                        B * H,
+                        1,
                     )
                     splitkv_kernel = flash_fwd_splitkv_kernel[grid]
                     params.o_ptr = out_splits
@@ -3250,9 +3274,9 @@ def mha_fwd(
             # Last option: flash_fwd
             logger.debug("kernel: flash_fwd")
             grid = lambda args: (
-                triton.cdiv(Q, args["BLOCK_M"]),
-                H * B,
+                triton.cdiv(Q, args["BLOCK_M"]) * H * B,
                 2 if use_split_d else 1,
+                1,
             )
             kernel = flash_fwd_kernel[grid]
             # For D128 split-D, QK still uses the full BLOCK_K with head_dim=128.
@@ -3419,7 +3443,7 @@ def _flash_attn_varlen_func_w8a8_fp8(
     *,
     fp8_dtypes=_FP8_DTYPES,
     allow_gqa=False,
-    use_dense=True,
+    use_dense=False,
     varlen_fwd=mha_varlan_fwd,
 ):
     """Compute variable-length FlashAttention-2 with block-wise FP8 Q/K/V.
