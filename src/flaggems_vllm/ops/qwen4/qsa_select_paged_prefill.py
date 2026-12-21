@@ -1346,6 +1346,12 @@ _HYGON_SPEC = _LaunchSpec(
     requires_tle=False,
     needs_topk_workspace=False,
 )
+_GENERIC_NO_TLE_SPEC = _LaunchSpec(
+    name="NVIDIA",
+    topk=_top_k_per_row_call,
+    requires_tle=False,
+    needs_topk_workspace=False,
+)
 _VENDOR_SPECS = {
     "metax": _METAX_SPEC,
     "hygon": _HYGON_SPEC,
@@ -1458,6 +1464,9 @@ def _build(spec):
     return qsa_select_paged_prefill
 
 
-qsa_select_paged_prefill = _build(_VENDOR_SPECS.get(_VENDOR_NAME, _GENERIC_SPEC))
+_DEFAULT_SPEC = (
+    _GENERIC_NO_TLE_SPEC if _VENDOR_NAME == "nvidia" and not HAS_TLE else _GENERIC_SPEC
+)
+qsa_select_paged_prefill = _build(_VENDOR_SPECS.get(_VENDOR_NAME, _DEFAULT_SPEC))
 
 __all__ = ["qsa_select_paged_prefill"]
