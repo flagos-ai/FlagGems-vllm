@@ -2915,7 +2915,11 @@ ops:
 
     where/zeros_like/scatter_nd sentinel chains with a fixed-grid,
 
-    ACLGraph-capturable launch.
+    ACLGraph-capturable launch. Also served on Hygon by
+
+    flaggems_vllm.paged_scatter_triton, as plain Triton (v0) or with TLE
+
+    shared-memory slot broadcast (v1), selected by GET_FLAGGEMS_VERSION.
 
     '
   for:
@@ -2923,6 +2927,7 @@ ops:
   labels:
   - fused
   - vLLM
+  - TLE
   kind:
   - NeuralNetwork
   stages:
