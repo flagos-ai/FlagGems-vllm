@@ -209,6 +209,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.qsa_prepare import qsa_prepare
 from flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_decode import (
     qsa_select_paged_decode,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_prefill import (
+    qsa_select_paged_prefill,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.qsa_sparse_paged_attention import (
     qsa_sparse_paged_attention_vllm as qsa_sparse_paged_attention,
 )
@@ -391,6 +394,7 @@ __all__ = [
     "qsa_compress_groups_with_ratio",
     "qsa_prepare",
     "qsa_select_paged_decode",
+    "qsa_select_paged_prefill",
     "qsa_sparse_paged_attention",
     "quant_lightning_indexer",
     "quantize_and_insert_k_cache",

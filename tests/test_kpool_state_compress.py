@@ -17,10 +17,14 @@ import torch
 
 import flaggems_vllm
 
-torch_npu = pytest.importorskip("torch_npu")
+if flaggems_vllm.vendor_name != "enflame":
+    torch_npu = pytest.importorskip("torch_npu")
 
 HEAD_DIM = 128
-DEVICE = "npu"
+DEVICE = "gcu" if flaggems_vllm.vendor_name == "enflame" else "npu"
+_SYNC_MOD = getattr(torch, "npu", None)
+if flaggems_vllm.vendor_name == "enflame":
+    _SYNC_MOD = torch.gcu
 
 # Production: lens = recorded per-step token mixes ([8192] full block,
 # [8184] spec boundary, [4096,4090] two-request block, [56] chunk tail) over
@@ -44,7 +48,7 @@ CASES = (
 )
 
 pytestmark = pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend",
+    flaggems_vllm.vendor_name != "ascend" and flaggems_vllm.vendor_name != "enflame",
     reason="the optimized kpool state compress targets Ascend",
 )
 
@@ -185,13 +189,21 @@ def _make_case(
 @pytest.mark.parametrize("lens,kpool,hist,pad", CASES)
 def test_kpool_state_compress_accuracy(lens, kpool, hist, pad):
     args = _make_case(lens, kpool=kpool, hist_prefill=hist, pad_slots=pad)
-    (sc, ic, k, g, ape, pos, cq, sl, ss, bt, islt, kp) = args
+    sc, ic, k, g, ape, pos, cq, sl, ss, bt, islt, kp = args
     ref_sc, ref_ic = sc.clone(), ic.clone()
-    _reference(ref_sc, ref_ic, k, g, ape, pos, cq, sl, ss, bt, islt, kp)
+    if flaggems_vllm.vendor_name == "enflame":
+        ref_args = [
+            t.cpu() if isinstance(t, torch.Tensor) else t
+            for t in (ref_sc, ref_ic, k, g, ape, pos, cq, sl, ss, bt, islt, kp)
+        ]
+        _reference(*ref_args)
+        ref_sc, ref_ic = ref_args[0].to(sc.device), ref_args[1].to(ic.device)
+    else:
+        _reference(ref_sc, ref_ic, k, g, ape, pos, cq, sl, ss, bt, islt, kp)
     new_sc, new_ic = sc.clone(), ic.clone()
     flaggems_vllm.kpool_state_compress(
         new_sc, new_ic, k, g, ape, pos, cq, sl, ss, bt, islt, kp
     )
-    torch.npu.synchronize()
+    _SYNC_MOD.synchronize()
     assert torch.equal(new_sc, ref_sc), "state cache rows must be bitwise"
     torch.testing.assert_close(new_ic, ref_ic, rtol=2e-2, atol=2e-2)

@@ -36,14 +36,17 @@ from .conftest import QUICK_MODE
 OP_NAME = "group_list_cumsum"
 ON_ASCEND = flaggems_vllm.vendor_name == "ascend"
 ON_HYGON = flaggems_vllm.vendor_name == "hygon"
+ON_ENFLAME = flaggems_vllm.vendor_name == "enflame"
 if ON_ASCEND:
     torch_npu = pytest.importorskip("torch_npu")
+_DEVICE = "gcu" if ON_ENFLAME else "npu"
+_SYNC_MOD = torch.gcu if ON_ENFLAME else getattr(torch, "npu", None)
 
 CASES = (1, 18, 288) if QUICK_MODE else FULL_CASES
 
 pytestmark = pytest.mark.skipif(
-    not (ON_ASCEND or ON_HYGON),
-    reason="the optimized group-list cumsum targets Ascend and Hygon",
+    not (ON_ASCEND or ON_HYGON or ON_ENFLAME),
+    reason="the optimized group-list cumsum targets Ascend, Hygon and Enflame",
 )
 
 
@@ -57,27 +60,33 @@ def _official(group_list):
 
 
 @pytest.mark.group_list_cumsum
-@pytest.mark.skipif(not ON_ASCEND, reason="the Ascend NPU test runs on Ascend devices")
+@pytest.mark.skipif(
+    not (ON_ASCEND or ON_ENFLAME),
+    reason="the Ascend NPU test runs on Ascend and Enflame devices",
+)
 @pytest.mark.parametrize("n", CASES)
 @pytest.mark.parametrize("dtype", (torch.int64, torch.int32))
 def test_group_list_cumsum_accuracy(n, dtype):
     torch.manual_seed(n)
-    x = torch.randint(0, 4096, (n,), dtype=torch.int64, device="npu").to(dtype)
+    x = torch.randint(0, 4096, (n,), dtype=torch.int64, device=_DEVICE).to(dtype)
     expected = _official(x).to(dtype)  # torch promotes int32 -> int64
     actual = flaggems_vllm.group_list_cumsum(x)
-    torch.npu.synchronize()
+    _SYNC_MOD.synchronize()
     assert actual.dtype == x.dtype
     torch.testing.assert_close(actual, expected, check_dtype=True)
 
 
 @pytest.mark.group_list_cumsum
-@pytest.mark.skipif(not ON_ASCEND, reason="the Ascend NPU test runs on Ascend devices")
+@pytest.mark.skipif(
+    not (ON_ASCEND or ON_ENFLAME),
+    reason="the Ascend NPU test runs on Ascend and Enflame devices",
+)
 def test_group_list_cumsum_zero_and_saturating():
-    x0 = torch.zeros(18, dtype=torch.int64, device="npu")
+    x0 = torch.zeros(18, dtype=torch.int64, device=_DEVICE)
     torch.testing.assert_close(
         flaggems_vllm.group_list_cumsum(x0), _official(x0), check_dtype=True
     )
-    xm = torch.full((18,), 65536 // 18 + 1, dtype=torch.int64, device="npu")
+    xm = torch.full((18,), 65536 // 18 + 1, dtype=torch.int64, device=_DEVICE)
     torch.testing.assert_close(
         flaggems_vllm.group_list_cumsum(xm), _official(xm), check_dtype=True
     )
@@ -262,7 +271,10 @@ def run_case(op, case):
     backing_before = dev_backing.clone()
 
     actual = op(dev_view)
-    torch.cuda.synchronize()
+    if ON_ENFLAME:
+        torch.gcu.synchronize()
+    else:
+        torch.cuda.synchronize()
 
     assert isinstance(actual, torch.Tensor)
     assert actual.device.type == dev_view.device.type
@@ -281,6 +293,20 @@ def run_case(op, case):
 @pytest.mark.parametrize("case", HYGON_CASES, ids=[c["id"] for c in HYGON_CASES])
 def test_group_list_cumsum_hygon(monkeypatch, version, case):
     monkeypatch.setenv("GET_FLAGGEMS_VERSION", version)
+    run_case(flaggems_vllm.group_list_cumsum, case)
+
+
+ENFLAME_LAYOUT_CASES = [c for c in ALL_HYGON_CASES if c["layout"] != "contiguous"]
+
+
+@pytest.mark.group_list_cumsum
+@pytest.mark.skipif(
+    not ON_ENFLAME, reason="Enflame strided and broadcast layout coverage"
+)
+@pytest.mark.parametrize(
+    "case", ENFLAME_LAYOUT_CASES, ids=[c["id"] for c in ENFLAME_LAYOUT_CASES]
+)
+def test_group_list_cumsum_enflame_strided_layouts(case):
     run_case(flaggems_vllm.group_list_cumsum, case)
 
 

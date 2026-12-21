@@ -21,7 +21,7 @@ import flaggems_vllm as gems
 from baseline import mamba_mixer2 as workload
 from tests import conftest as cfg
 
-if gems.vendor_name in ("hygon", "ascend", "thead"):
+if gems.vendor_name in ("hygon", "ascend", "thead", "enflame"):
     # Exercise the same public entry that vLLM callers use.
     from flaggems_vllm import mamba_mixer2, mamba_mixer2_forward
 else:
@@ -29,6 +29,8 @@ else:
 
 if gems.vendor_name == "thead":
     from flaggems_vllm.runtime.backend._thead.ops.mamba_mixer2 import convolution
+elif gems.vendor_name == "enflame":
+    from flaggems_vllm.runtime.backend._enflame.ops.mamba_mixer2 import convolution
 else:
     from flaggems_vllm.ops.mamba_mixer2 import convolution
 
@@ -2059,6 +2061,8 @@ def _build_collector_inputs(binding, dtype, device):
 def _new_graph():
     if gems.vendor_name == "ascend":
         return _device_fn.NPUGraph()
+    if gems.vendor_name == "enflame":
+        return _device_fn.GCUGraph()
     return (
         _device_fn.MUSAGraph()
         if gems.vendor_name == "mthreads"
@@ -2245,7 +2249,12 @@ def _platform_test_adapters(monkeypatch):
         "vllm.model_executor.layers.mamba.mamba_utils"
     ].is_conv_state_dim_first = lambda: True
     sys.modules["vllm.utils.torch_utils"]._resolve_layer_name = lambda name: name
-    module = importlib.import_module("flaggems_vllm.ops.mamba_mixer2")
+    if gems.vendor_name == "enflame":
+        module = importlib.import_module(
+            "flaggems_vllm.runtime.backend._enflame.ops.mamba_mixer2"
+        )
+    else:
+        module = importlib.import_module("flaggems_vllm.ops.mamba_mixer2")
     module._capture_entry.cache_clear()
 
     yield
