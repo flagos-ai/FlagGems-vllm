@@ -1873,7 +1873,13 @@ ops:
 
     routing. The aclnn cumsum dispatch has no AI_CORE path for integer
 
-    dtypes on Ascend, so this runs it as a single vector-core program.
+    dtypes on Ascend, so this runs it as a single vector-core program. Also
+
+    served on Hygon by flaggems_vllm.group_list_cumsum, with plain Triton
+
+    CDNA DPP / two-phase scan (v0) and HCU TLE layout/shared-memory bridge
+
+    scan (v1), selected by GET_FLAGGEMS_VERSION.
 
     '
   for:
@@ -1882,6 +1888,7 @@ ops:
   - fused
   - MoE
   - Reduction
+  - TLE
   kind:
   - Reduction
   stages:
@@ -2094,14 +2101,13 @@ ops:
   stages:
   - alpha: '5.4'
 - id: indexer_gemm_score
-  description: 'GEMM-form scorer for the GLM lightning indexer: gathers each pool
-    tile
-
-    once per request and multiplies it with a query block via tl.dot,
-
-    instead of re-reading the whole pool cache once per token row. Small
-
-    row counts (decode/draft steps) fall back to the matvec kernel.
+  description: 'Dual-platform (Ascend/Hygon) v0/v1/v2 GEMM-form scorer for the GLM
+    lightning indexer: computes FP32 head-weighted query scores against a paged BF16
+    pool cache with causal and per-request visibility masking (-inf elsewhere). Uses
+    K-stationary IEEE FP32 GEMM (Ascend Cube-Vector + TLE async load; Hygon single-kernel
+    GEMM/flat-GEMM with causal tile skipping and L2 streaming stores) and request-grouped
+    or persistent matvec (Ascend page-aligned DSA DMA; Hygon TLE channel split) for
+    small/decode batches.
 
     '
   for:
