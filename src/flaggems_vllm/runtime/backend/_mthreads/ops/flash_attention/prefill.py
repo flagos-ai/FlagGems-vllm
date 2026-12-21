@@ -35,6 +35,10 @@ except ImportError:
 
 _MAX_CACHE_BYTES = 256 * 1024 * 1024
 
+# Capability marker for framework adapters: this build routes D=128 cached
+# prefill through FlagGems-vllm's MUSA TLE warp_attention path.
+SUPPORTS_D128_TLE_ATTENTION = True
+
 
 def cached_batch_size(k, v, table, maxk):
     nk = cache_extent(k, table, maxk)
