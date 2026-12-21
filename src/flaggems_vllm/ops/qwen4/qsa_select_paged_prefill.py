@@ -26,7 +26,6 @@ metadata must satisfy the public API preconditions. Autograd is not supported.
 """
 
 import functools
-import importlib
 import os
 from dataclasses import dataclass
 from typing import Callable
@@ -36,7 +35,7 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
-from flaggems_vllm.ops.persistent_topk import HAS_TLE, persistent_topk
+from flaggems_vllm.ops.persistent_topk import persistent_topk
 from flaggems_vllm.ops.top_k_per_row_decode import top_k_per_row_decode
 from flaggems_vllm.utils import libentry, libtuner
 
@@ -1126,28 +1125,6 @@ def _persistent_topk_call(
     )
 
 
-_METAX_PERSISTENT_TOPK = None
-
-
-def _metax_persistent_topk(
-    logits, visible_blocks, block_indices, topk_workspace, k, max_seq_len
-):
-    global _METAX_PERSISTENT_TOPK
-    if _METAX_PERSISTENT_TOPK is None:
-        module = importlib.import_module(
-            "flaggems_vllm.runtime.backend._metax.ops.persistent_topk"
-        )
-        _METAX_PERSISTENT_TOPK = module.persistent_topk
-    _METAX_PERSISTENT_TOPK(
-        logits,
-        visible_blocks,
-        block_indices,
-        topk_workspace,
-        k=k,
-        max_seq_len=max_seq_len,
-    )
-
-
 def _top_k_per_row_call(
     logits, visible_blocks, block_indices, topk_workspace, k, max_seq_len
 ):
@@ -1325,7 +1302,6 @@ class _LaunchSpec:
     rows_block_n: int = 32
     rows_num_warps: int = 4
     topk: Callable = _persistent_topk_call
-    requires_tle: bool = True
     needs_topk_workspace: bool = True
 
 
@@ -1335,7 +1311,6 @@ _METAX_SPEC = _LaunchSpec(
     rows_for_fp8=True,
     rows_tuned=True,
     rows_block_n=64,
-    topk=_metax_persistent_topk,
 )
 _HYGON_SPEC = _LaunchSpec(
     name="Hygon",
@@ -1343,13 +1318,6 @@ _HYGON_SPEC = _LaunchSpec(
     rows_block_n=32,
     rows_num_warps=4,
     topk=_top_k_per_row_call,
-    requires_tle=False,
-    needs_topk_workspace=False,
-)
-_GENERIC_NO_TLE_SPEC = _LaunchSpec(
-    name="NVIDIA",
-    topk=_top_k_per_row_call,
-    requires_tle=False,
     needs_topk_workspace=False,
 )
 _VENDOR_SPECS = {
@@ -1406,8 +1374,6 @@ def _qsa_select_paged_prefill(
                 visible_blocks, block_indices, K=k, BLOCK=256, num_warps=4
             )
             return
-        if spec.requires_tle and not HAS_TLE:
-            raise NotImplementedError("QSA prefill Top-K requires Triton TLE")
         try:
             budget_mb = int(os.environ.get("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "512"))
         except ValueError as exc:
@@ -1464,9 +1430,6 @@ def _build(spec):
     return qsa_select_paged_prefill
 
 
-_DEFAULT_SPEC = (
-    _GENERIC_NO_TLE_SPEC if _VENDOR_NAME == "nvidia" and not HAS_TLE else _GENERIC_SPEC
-)
-qsa_select_paged_prefill = _build(_VENDOR_SPECS.get(_VENDOR_NAME, _DEFAULT_SPEC))
+qsa_select_paged_prefill = _build(_VENDOR_SPECS.get(_VENDOR_NAME, _GENERIC_SPEC))
 
 __all__ = ["qsa_select_paged_prefill"]
