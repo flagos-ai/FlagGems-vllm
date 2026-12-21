@@ -21,16 +21,33 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
 )
 
 import flaggems_vllm
+from flaggems_vllm.utils.device_info import kernel_supports_fp8_e4m3
 
 VLLM_PARAMETERS = inspect.signature(vllm_silu_mul_quant).parameters
 SUPPORTED_VENDORS = ("nvidia", "metax", "thead", "mthreads", "hygon")
+NVIDIA_WITHOUT_FP8 = (
+    flaggems_vllm.vendor_name == "nvidia" and not kernel_supports_fp8_e4m3()
+)
 
-
-@pytest.mark.silu_mul_per_token_group_quant_fp8_colmajor
-@pytest.mark.skipif(
+pytestmark = pytest.mark.skipif(
     flaggems_vllm.vendor_name not in SUPPORTED_VENDORS,
     reason="this backend has no validated fused FP8 implementation",
 )
+requires_fp8 = pytest.mark.skipif(
+    NVIDIA_WITHOUT_FP8, reason="fused FP8 quantization requires NVIDIA SM90+"
+)
+
+
+@pytest.mark.silu_mul_per_token_group_quant_fp8_colmajor
+@pytest.mark.skipif(not NVIDIA_WITHOUT_FP8, reason="requires NVIDIA below SM90")
+def test_silu_mul_per_token_group_quant_fp8_colmajor_unsupported_arch():
+    x = torch.empty((128, 256), dtype=torch.float16, device=flaggems_vllm.device)
+    with pytest.raises(NotImplementedError, match="SM90"):
+        flaggems_vllm.silu_mul_per_token_group_quant_fp8_colmajor(x)
+
+
+@pytest.mark.silu_mul_per_token_group_quant_fp8_colmajor
+@requires_fp8
 @pytest.mark.parametrize(
     "shape",
     [(128, 256), (128, 4096), (512, 4096), (1024, 1792), (8192, 4096)],
@@ -61,10 +78,7 @@ def test_silu_mul_per_token_group_quant_fp8_colmajor(
 
 
 @pytest.mark.silu_mul_per_token_group_quant_fp8_colmajor
-@pytest.mark.skipif(
-    flaggems_vllm.vendor_name not in SUPPORTED_VENDORS,
-    reason="this backend has no validated fused FP8 implementation",
-)
+@requires_fp8
 @pytest.mark.parametrize(
     "group_size, alpha, beta, dtype",
     [(64, 1.702, 1.0, torch.float16), (256, 0.75, -0.25, torch.float32)],
@@ -94,10 +108,7 @@ def test_silu_mul_per_token_group_quant_fp8_colmajor_activation(
 
 
 @pytest.mark.silu_mul_per_token_group_quant_fp8_colmajor
-@pytest.mark.skipif(
-    flaggems_vllm.vendor_name not in SUPPORTED_VENDORS,
-    reason="this backend has no validated fused FP8 implementation",
-)
+@requires_fp8
 def test_silu_mul_per_token_group_quant_fp8_colmajor_defaults():
     x = torch.randn((128, 256), dtype=torch.bfloat16, device=flaggems_vllm.device)
     x[0, 0] = 1.0

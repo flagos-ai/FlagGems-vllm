@@ -29,6 +29,7 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
 )
 
 import flaggems_vllm
+from flaggems_vllm.utils.device_info import kernel_supports_fp8_e4m3
 
 from . import base
 
@@ -89,6 +90,10 @@ def _inputs(shape, dtype, device, use_ue8m0=False):
 @pytest.mark.skipif(
     flaggems_vllm.vendor_name not in ("nvidia", "metax", "thead", "mthreads", "hygon"),
     reason="this backend has no validated fused FP8 implementation",
+)
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name == "nvidia" and not kernel_supports_fp8_e4m3(),
+    reason="fused FP8 quantization requires NVIDIA SM90+",
 )
 @pytest.mark.parametrize("use_ue8m0", [False, True])
 def test_silu_mul_per_token_group_quant_fp8_colmajor(use_ue8m0):
