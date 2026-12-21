@@ -45,11 +45,17 @@ comparison only supports eager execution.
 
 MetaX supports paired CUDA Graph replay with the pre-quantized native
 vLLM baseline. Both paths validate their outputs before and after timing.
+Build the MetaX adapters once before running the paired benchmark::
+
+    DNN_VENDOR=metax python -m benchmark.test_megamoe --prepare build \
+      --sdk "$MACA_PATH" --arch xcore1000 --output /tmp/megamoe-metax
+    source /tmp/megamoe-metax/env.sh
 """
 
 from __future__ import annotations
 
 import os
+import sys
 from importlib.metadata import PackageNotFoundError, version
 
 _MEGAMOE_BACKEND = os.environ.get("DNN_VENDOR", "").lower()
@@ -58,6 +64,36 @@ if not _MEGAMOE_BACKEND:
         _MEGAMOE_BACKEND = "metax" if "metax" in version("torch").lower() else "nvidia"
     except PackageNotFoundError:
         _MEGAMOE_BACKEND = "nvidia"
+
+
+CORE_TOKENS = (1, 64, 128, 256, 512, 2048, 16384)
+COMPREHENSIVE_TOKENS = (
+    1,
+    2,
+    4,
+    8,
+    16,
+    *range(24, 257, 8),
+    *range(272, 513, 16),
+    2048,
+    16384,
+)
+
+
+def _iteration_count(option, configured, default, fallback):
+    explicitly_set = any(
+        arg == option or arg.startswith(f"{option}=") for arg in sys.argv
+    )
+    return configured if explicitly_set or configured != default else fallback
+
+
+def _default_shapes(ep):
+    tokens = (
+        COMPREHENSIVE_TOKENS
+        if Config.bench_level is BenchLevel.COMPREHENSIVE
+        else CORE_TOKENS
+    )
+    return [(tokens_per_rank, 2048, 512, 256, 8, ep) for tokens_per_rank in tokens]
 
 
 if _MEGAMOE_BACKEND == "metax":
@@ -69,12 +105,10 @@ if _MEGAMOE_BACKEND == "metax":
     import io
     import json
     import math
-    import os
     import re
     import signal
     import statistics
     import subprocess
-    import sys
     import tempfile
     from contextlib import contextmanager
     from dataclasses import replace
@@ -82,33 +116,8 @@ if _MEGAMOE_BACKEND == "metax":
     from pathlib import Path
     from typing import Callable, Optional
 
-    # Copyright 2026 FlagOS Contributors
-    #
-    # Licensed under the Apache License, Version 2.0 (the "License");
-    # you may not use this file except in compliance with the License.
-    # You may obtain a copy of the License at
-    #
-    #     http://www.apache.org/licenses/LICENSE-2.0
-    #
-    # Unless required by applicable law or agreed to in writing, software
-    # distributed under the License is distributed on an "AS IS" BASIS,
-    # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-    # See the License for the specific language governing permissions and
-    # limitations under the License.
-
-    _summary_TOKENS = [
-        1,
-        2,
-        4,
-        8,
-        16,
-        *range(24, 257, 8),
-        *range(272, 513, 16),
-        2048,
-        16384,
-    ]
+    _summary_TOKENS = list(COMPREHENSIVE_TOKENS)
     _summary_EPS = (2, 4, 8)
-    _summary_CANONICAL_TOKENS = tuple(_summary_TOKENS)
     _summary_GRAPH_PROTOCOL = "pr774-full-ep-both-cudagraph-5-mean-v2"
     _summary_BASELINE_TIMING_PROTOCOL = "pr774-vllm-native-apply-events-5-mean-v1"
     _summary_REPEATS = 5
@@ -636,7 +645,7 @@ if _MEGAMOE_BACKEND == "metax":
         parser.add_argument("--eps", type=int, nargs="+", choices=_summary_EPS)
         parser.add_argument("--mode", choices=("eager", "graph"), default="eager")
         parser.add_argument(
-            "--tokens", default=",".join(map(str, _summary_CANONICAL_TOKENS))
+            "--tokens", default=",".join(map(str, COMPREHENSIVE_TOKENS))
         )
         args = parser.parse_args()
         _summary_TOKENS = list(map(int, args.tokens.split(",")))
@@ -689,7 +698,7 @@ if _MEGAMOE_BACKEND == "metax":
             "mode": args.mode,
             "tokens": _summary_TOKENS,
             "full_53_shape_ep248": set(eps) == set(_summary_EPS)
-            and tuple(_summary_TOKENS) == _summary_CANONICAL_TOKENS,
+            and tuple(_summary_TOKENS) == COMPREHENSIVE_TOKENS,
             "observed_eps": eps,
             "complete": matrix_complete,
             "target_pass": bool(
@@ -705,20 +714,6 @@ if _MEGAMOE_BACKEND == "metax":
         print(
             f"MATRIX complete={summary['complete']} target_pass={summary['target_pass']} observed_eps={eps}"
         )
-
-    # Copyright 2026 FlagOS Contributors
-    #
-    # Licensed under the Apache License, Version 2.0 (the "License");
-    # you may not use this file except in compliance with the License.
-    # You may obtain a copy of the License at
-    #
-    #     http://www.apache.org/licenses/LICENSE-2.0
-    #
-    # Unless required by applicable law or agreed to in writing, software
-    # distributed under the License is distributed on an "AS IS" BASIS,
-    # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-    # See the License for the specific language governing permissions and
-    # limitations under the License.
 
     ROOT = Path(__file__).resolve().parents[1]
     LOCAL = Path(__file__).resolve().parent
@@ -846,7 +841,7 @@ if _MEGAMOE_BACKEND == "metax":
             "--eps", type=int, nargs="+", choices=(2, 4, 8), default=[2, 4, 8]
         )
         parser.add_argument(
-            "--tokens", default=",".join(map(str, _summary_CANONICAL_TOKENS))
+            "--tokens", default=",".join(map(str, COMPREHENSIVE_TOKENS))
         )
         parser.add_argument(
             "--mode", choices=("eager", "graph", "both"), default="graph"
@@ -879,7 +874,7 @@ if _MEGAMOE_BACKEND == "metax":
         if (
             not tokens
             or len(set(tokens)) != len(tokens)
-            or not set(tokens) <= set(_summary_CANONICAL_TOKENS)
+            or not set(tokens) <= set(COMPREHENSIVE_TOKENS)
         ):
             parser.error(
                 "--tokens must be a nonempty distinct subset of the canonical 53 shapes"
@@ -911,7 +906,7 @@ if _MEGAMOE_BACKEND == "metax":
             ROOT / "benchmark/test_megamoe.py",
             ROOT / "tests/test_megamoe.py",
             ROOT / "src/flaggems_vllm/testing/megamoe.py",
-            ROOT / "benchmark/megamoe_host.cpp",
+            ROOT / "baseline/megamoe_int8.py",
             ROOT / "src/flaggems_vllm/runtime/backend/_metax/ops/megamoe.py",
             *sorted(
                 (ROOT / "src/flaggems_vllm/runtime/backend/_metax/mega").rglob("*.py")
@@ -935,7 +930,7 @@ if _MEGAMOE_BACKEND == "metax":
             repeats=5,
             device_visibility=args.device_visibility,
             full_53_shape_ep248=(
-                eps == [2, 4, 8] and tokens == list(_summary_CANONICAL_TOKENS)
+                eps == [2, 4, 8] and tokens == list(COMPREHENSIVE_TOKENS)
             ),
             baseline="MetaX vLLM0.24 / mcoplib0.4.9 native W8A8 + full EP",
             initial_quantization_in_timing=False,
@@ -1141,9 +1136,6 @@ if _MEGAMOE_BACKEND == "metax":
             raise SystemExit(1)
 
     def _launch_rank():
-        # Copyright 2026 FlagOS Contributors
-        # SPDX-License-Identifier: Apache-2.0
-
         import argparse
         import hashlib
         import json
@@ -1340,34 +1332,98 @@ if _MEGAMOE_BACKEND == "metax":
         main()
 
     def _prepare_bridge():
-        # Copyright 2026 FlagOS Contributors
-        #
-        # Licensed under the Apache License, Version 2.0 (the "License");
-        # you may not use this file except in compliance with the License.
-        # You may obtain a copy of the License at
-        #
-        #     http://www.apache.org/licenses/LICENSE-2.0
-        #
-        # Unless required by applicable law or agreed to in writing, software
-        # distributed under the License is distributed on an "AS IS" BASIS,
-        # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-        # See the License for the specific language governing permissions and
-        # limitations under the License.
-
-        import argparse
-        import hashlib
-        import json
-        import os
+        """Build the two mxSHMEM adapters before starting the benchmark workers."""
         import shlex
-        import subprocess
-        from pathlib import Path
+        from textwrap import dedent
 
-        ROOT = Path(__file__).resolve().parents[1]
+        source = (
+            dedent(
+                r"""
+            // Copyright 2026 FlagOS Contributors
+            // SPDX-License-Identifier: Apache-2.0
+
+            // Caller-side communication bridge; compile the device part with
+            // -DMEGAMOE_DEVICE_LIBRARY. The operator receives the prepared libraries.
+            #if defined(MEGAMOE_DEVICE_LIBRARY)
+            #include <mcr/mc_runtime.h>
+
+            extern "C" __device__ void mxshmem_fence();
+
+            // Triton's elementwise extern interface requires a return value.
+            extern "C" __device__ __attribute__((used)) int flaggems_mxshmem_fence() {
+              mxshmem_fence();
+              return 0;
+            }
+
+            #else
+
+            #include <mpi.h>
+            #include <mxshmem/host/mxshmem_api.h>
+            #include <cstdlib>
+            #include <climits>
+
+            static bool owns_mpi = false;
+            static bool initialized_shmem = false;
+            static MPI_Comm bootstrap_comm;
+            static mxshmemx_init_attr_t bootstrap_attr{};
+            extern "C" void mxshmem_init_wrapper() {
+              if (initialized_shmem) return;
+              int initialized = 0, provided = 0;
+              MPI_Initialized(&initialized);
+              if (!initialized) {
+                MPI_Init_thread(nullptr, nullptr, MPI_THREAD_SERIALIZED, &provided);
+                owns_mpi = true;
+              }
+              bootstrap_comm = MPI_COMM_WORLD;
+              bootstrap_attr.mpi_comm = &bootstrap_comm;
+              mxshmemx_init_attr(MXSHMEMX_INIT_WITH_MPI_COMM, &bootstrap_attr);
+              initialized_shmem = true;
+            }
+            extern "C" int mxshmem_mype_wrapper() { return mxshmem_my_pe(); }
+            extern "C" int mxshmem_npes_wrapper() { return mxshmem_n_pes(); }
+            extern "C" void *mxshmem_alloc_bytes_wrapper(size_t size) { return mxshmem_malloc(size); }
+            extern "C" void *mxshmem_ptr_wrapper(const void *ptr, int pe) { return mxshmem_ptr(ptr, pe); }
+            extern "C" void mxshmemx_barrier_wrapper(mcStream_t stream) { mxshmemx_barrier_all_on_stream(stream); }
+            extern "C" void mxshmem_barrier_all_wrapper() { mxshmem_barrier_all(); }
+            extern "C" void mxshmem_free_wrapper(void *ptr) { mxshmem_free(ptr); }
+            extern "C" void mxshmem_finalize_wrapper() {
+              if (std::getenv("MEGAMOE_REUSE_SHMEM")) return;
+              mxshmem_finalize();
+              initialized_shmem = false;
+              if (owns_mpi) MPI_Finalize();
+            }
+            extern "C" void mxshmem_session_finalize_wrapper() {
+              if (initialized_shmem) mxshmem_finalize();
+              initialized_shmem = false;
+              if (owns_mpi) MPI_Finalize();
+            }
+            extern "C" int mxshmem_all_success_wrapper(int success) {
+              int all = 0;
+              MPI_Allreduce(&success, &all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+              return all;
+            }
+            static int mpi_byte_count(size_t bytes) {
+              if (bytes > INT_MAX) MPI_Abort(MPI_COMM_WORLD, 1);
+              return static_cast<int>(bytes);
+            }
+            extern "C" void mxshmem_allgather_bytes_wrapper(const void *send, void *receive, size_t bytes) {
+              int count = mpi_byte_count(bytes);
+              MPI_Allgather(send, count, MPI_BYTE, receive, count, MPI_BYTE, MPI_COMM_WORLD);
+            }
+            extern "C" void mxshmem_broadcast_bytes_wrapper(void *data, size_t bytes, int root) {
+              MPI_Bcast(data, mpi_byte_count(bytes), MPI_BYTE, root, MPI_COMM_WORLD);
+            }
+
+            #endif
+            """
+            )
+            .lstrip()
+            .encode()
+        )
 
         def build(args):
             sdk, output = args.sdk.resolve(), args.output.resolve()
             output.mkdir(parents=True, exist_ok=False)
-            source = ROOT / "benchmark/megamoe_host.cpp"
             host, device = output / "megamoe_host.so", output / "megamoe_sync.bc"
             commands = [
                 [
@@ -1384,7 +1440,7 @@ if _MEGAMOE_BACKEND == "metax":
                     f"-I{sdk / 'ompi/include'}",
                     f"-L{sdk / 'lib'}",
                     f"-L{sdk / 'ompi/lib'}",
-                    str(source),
+                    "-",
                     "-lmxshmem_host",
                     "-lmxshmem",
                     "-lmpi",
@@ -1401,14 +1457,14 @@ if _MEGAMOE_BACKEND == "metax":
                     "-O2",
                     "-fgpu-rdc",
                     "-DMEGAMOE_DEVICE_LIBRARY",
-                    str(source),
+                    "-",
                     "-o",
                     str(device),
                 ],
             ]
             for command in commands:
                 print(shlex.join(command), flush=True)
-                subprocess.run(command, check=True, timeout=600)
+                subprocess.run(command, input=source, check=True, timeout=600)
             variables = {
                 "MACA_PATH": str(sdk),
                 "MEGAMOE_HOST_LIB": str(host),
@@ -1432,7 +1488,7 @@ if _MEGAMOE_BACKEND == "metax":
                     dict(
                         commands=commands,
                         arch=args.arch,
-                        source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+                        source_sha256=hashlib.sha256(source).hexdigest(),
                     ),
                     indent=2,
                 )
@@ -1485,30 +1541,6 @@ if _MEGAMOE_BACKEND == "metax":
             main()
             raise SystemExit(0)
 
-    def _sha256(path: Path) -> str:
-        digest = hashlib.sha256()
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(8 << 20), b""):
-                digest.update(chunk)
-        return digest.hexdigest()
-
-    def load_qwen3_canonical(data_dir, *, torch, verify_sha256: bool | None = None):
-        """Load shared activations/routes and global expert tensors from a manifest."""
-        root = Path(data_dir).expanduser().resolve()
-        manifest = json.loads((root / "manifest.json").read_text())
-        if verify_sha256 is None:
-            verify_sha256 = os.environ.get("MEGAMOE_DATA_VERIFY_SHA256", "0") == "1"
-        tensors = {}
-        for name in ("shared", "experts"):
-            entry = manifest["files"][name]
-            path = root / entry["name"]
-            if verify_sha256 and _sha256(path) != entry["sha256"]:
-                raise ValueError(f"SHA256 mismatch for {path}")
-            tensors[name] = torch.load(
-                path, map_location="cpu", weights_only=True, mmap=True
-            )
-        return {"root": root, "manifest": manifest, **tensors}
-
     # The standalone comparison is CPU-only until its isolated workers select devices.
 
     import torch  # noqa: E402
@@ -1516,6 +1548,8 @@ if _MEGAMOE_BACKEND == "metax":
     import triton.language as tl  # noqa: E402
     from triton import knobs  # noqa: E402
 
+    from baseline import megamoe_int8 as _int8_baseline  # noqa: E402
+    from flaggems_vllm.testing.megamoe import SHAPE_DESC  # noqa: E402
     from flaggems_vllm.testing.megamoe import make_inputs as make_inputs  # noqa: E402
     from flaggems_vllm.testing.megamoe import reference as reference  # noqa: E402
 
@@ -1950,8 +1984,21 @@ if _MEGAMOE_BACKEND == "metax":
         BenchMode,
     )
 
-    CORE_TOKENS = (1, 64, 128, 256, 512, 2048, 16384)
-    EPS = (2, 4, 8)
+    EPS = _int8_baseline.SUPPORTED_WORLD_SIZES
+
+    def _load_metax_data(data_dir, rank, world_size, tokens):
+        """Use the canonical W8A8 loader for both halves of the paired run."""
+        if world_size not in (1, *EPS) or not 0 <= rank < world_size:
+            raise ValueError(f"invalid EP rank {rank} for world size {world_size}")
+        root = Path(data_dir).expanduser().resolve()
+        verify = os.environ.get("MEGAMOE_DATA_VERIFY_SHA256") == "1"
+        if verify:
+            # MetaX requires both digests when verification is requested.
+            files = json.loads((root / "manifest.json").read_text())["files"]
+            for key in ("shared", "experts"):
+                if not files[key].get("sha256"):
+                    raise ValueError(f"missing SHA256 for {key}")
+        return _int8_baseline.load_canonical(root, rank, world_size, tokens, verify)
 
     def _baseline_latency(row):
         return row["vllm_ms"]
@@ -1959,18 +2006,10 @@ if _MEGAMOE_BACKEND == "metax":
     def _candidate_latency(row):
         return row["megamoe_ms"]
 
-    def _iteration_count(option, configured, default, fallback):
-        explicit = any(
-            arg == option or arg.startswith(f"{option}=") for arg in sys.argv
-        )
-        return configured if explicit or configured != default else fallback
-
     class MegaMoEBenchmark(base.Benchmark):
         DEFAULT_METRICS = ["latency_base", "latency", "speedup"]
         DEFAULT_DTYPES = [torch.int8]
-        DEFAULT_SHAPE_DESC = (
-            "tokens, hidden, intermediate, num_experts, topk, num_ranks"
-        )
+        DEFAULT_SHAPE_DESC = SHAPE_DESC
 
         def __init__(self):
             super().__init__(
@@ -1982,29 +2021,7 @@ if _MEGAMOE_BACKEND == "metax":
             self._paired_rows = None
 
         def set_shapes(self, shape_file_path=None):
-            tokens = (
-                _summary_CANONICAL_TOKENS
-                if Config.bench_level is BenchLevel.COMPREHENSIVE
-                else CORE_TOKENS
-            )
-            data = os.environ.get("MEGAMOE_DATA_DIR")
-            shape = (
-                json.loads((Path(data) / "manifest.json").read_text())["shape"]
-                if data
-                else {
-                    "hidden_size": 2048,
-                    "moe_intermediate_size": 512,
-                    "num_experts": 256,
-                    "num_experts_per_tok": 8,
-                }
-            )
-            dimensions = (
-                shape["hidden_size"],
-                shape["moe_intermediate_size"],
-                shape["num_experts"],
-                shape["num_experts_per_tok"],
-            )
-            self.shapes = [(t, *dimensions, ep) for ep in EPS for t in tokens]
+            self.shapes = [shape for ep in EPS for shape in _default_shapes(ep)]
             self.shape_desc = self.DEFAULT_SHAPE_DESC
 
         def _ensure_paired_rows(self):
@@ -2156,20 +2173,6 @@ if _MEGAMOE_BACKEND == "metax":
             init_workspace_manager,
             reset_workspace_manager,
         )
-
-        # Copyright 2026 FlagOS Contributors
-        #
-        # Licensed under the Apache License, Version 2.0 (the "License");
-        # you may not use this file except in compliance with the License.
-        # You may obtain a copy of the License at
-        #
-        #     http://www.apache.org/licenses/LICENSE-2.0
-        #
-        # Unless required by applicable law or agreed to in writing, software
-        # distributed under the License is distributed on an "AS IS" BASIS,
-        # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-        # See the License for the specific language governing permissions and
-        # limitations under the License.
 
         INT8_DTYPE = torch.int8
 
@@ -2554,58 +2557,6 @@ if _MEGAMOE_BACKEND == "metax":
             p.add_argument("--dist-backend", default="nccl")
             return p.parse_args()
 
-        def load_qwen3_rank_data(
-            data_dir,
-            *,
-            rank: int,
-            num_ranks: int,
-            num_tokens: int,
-            hidden: int,
-            intermediate: int,
-            num_experts: int,
-            topk: int,
-            torch,
-        ):
-            """Select a deterministic tokens-per-rank prefix and linear EP weight slice."""
-            dataset = load_qwen3_canonical(data_dir, torch=torch)
-            shape = dataset["manifest"]["shape"]
-            requested = {
-                "hidden_size": hidden,
-                "moe_intermediate_size": intermediate,
-                "num_experts": num_experts,
-                "num_experts_per_tok": topk,
-            }
-            mismatches = {
-                key: {"dataset": shape.get(key), "requested": value}
-                for key, value in requested.items()
-                if int(shape.get(key, -1)) != int(value)
-            }
-            if mismatches:
-                raise ValueError(f"canonical shape mismatch: {mismatches}")
-            if num_ranks not in (1, 2, 4, 8) or num_experts % num_ranks:
-                raise ValueError(f"unsupported EP world size: {num_ranks}")
-            if not 0 <= rank < num_ranks:
-                raise ValueError(f"rank {rank} is outside [0, {num_ranks})")
-            capacity = int(shape["tokens_per_rank_capacity"])
-            if not 0 < num_tokens <= capacity:
-                raise ValueError(f"num_tokens={num_tokens} is outside [1, {capacity}]")
-
-            shared = {
-                key: value[rank, :num_tokens].contiguous()
-                for key, value in dataset["shared"].items()
-            }
-            experts_per_rank = num_experts // num_ranks
-            begin = rank * experts_per_rank
-            end = begin + experts_per_rank
-            local = {
-                key: value[begin:end].contiguous()
-                for key, value in dataset["experts"].items()
-            }
-            return {"manifest": dataset["manifest"], "shared": shared, "local": local}
-
-        # Copyright 2026 FlagOS Contributors
-        # SPDX-License-Identifier: Apache-2.0
-
         VLLM_REQUIRED_VERSION = "0.24.0"
         VENDOR_EXPERTS_MODULE = (
             "vllm_metax.model_executor.layers.fused_moe.experts.triton_moe"
@@ -2987,22 +2938,25 @@ if _MEGAMOE_BACKEND == "metax":
                     )
                     initialized = True
                     initialize_model_parallel(1, 1, 1, 1, backend=args.dist_backend)
-                    dataset = load_qwen3_rank_data(
-                        args.shared_data_dir,
-                        rank=rank,
-                        num_ranks=world_size,
-                        num_tokens=args.num_tokens,
-                        hidden=int(spec["hidden_size"]),
-                        intermediate=int(spec["intermediate_size"]),
-                        num_experts=int(spec["num_experts"]),
-                        topk=int(spec["top_k"]),
-                        torch=torch,
+                    manifest, shared, local = _load_metax_data(
+                        args.shared_data_dir, rank, world_size, args.num_tokens
                     )
-                    manifest, shared, local = (
-                        dataset["manifest"],
-                        dataset["shared"],
-                        dataset["local"],
-                    )
+                    requested = {
+                        "hidden_size": spec["hidden_size"],
+                        "moe_intermediate_size": spec["intermediate_size"],
+                        "num_experts": spec["num_experts"],
+                        "num_experts_per_tok": spec["top_k"],
+                    }
+                    for key, value in requested.items():
+                        if int(manifest["shape"][key]) != int(value):
+                            raise ValueError(
+                                f"canonical shape mismatch for {key}: expected {value}"
+                            )
+                    shared = {
+                        key: value[rank, : args.num_tokens].contiguous()
+                        for key, value in shared.items()
+                    }
+                    local = {key: value.contiguous() for key, value in local.items()}
                     moe = build_fused_moe(
                         vllm_config=vllm_config,
                         spec=spec,
@@ -3690,20 +3644,6 @@ if _MEGAMOE_BACKEND == "metax":
         from flaggems_vllm.testing.megamoe import validate as validate
 
         print = builtins.print
-        # Copyright 2026 FlagOS Contributors
-        #
-        # Licensed under the Apache License, Version 2.0 (the "License");
-        # you may not use this file except in compliance with the License.
-        # You may obtain a copy of the License at
-        #
-        #     http://www.apache.org/licenses/LICENSE-2.0
-        #
-        # Unless required by applicable law or agreed to in writing, software
-        # distributed under the License is distributed on an "AS IS" BASIS,
-        # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-        # See the License for the specific language governing permissions and
-        # limitations under the License.
-
         measure = _eager_measure
         TIMING_PROTOCOL = _eager_protocol
 
@@ -3794,16 +3734,15 @@ if _MEGAMOE_BACKEND == "metax":
                 return table
 
             if args.data:
-
-                dataset = load_qwen3_canonical(args.data, torch=torch)
-                shared, experts = dataset["shared"], dataset["experts"]
-                e = experts["l1_weight_int8"].shape[0] // world
-                owned = slice(rank * e, (rank + 1) * e)
-                w1 = experts["l1_weight_int8"][owned].to("cuda")
-                w2 = experts["l2_weight_int8"][owned].to("cuda")
-                s1 = experts["l1_weight_scale"][owned].reshape(e, -1).to("cuda")
-                s2 = experts["l2_weight_scale"][owned].reshape(e, -1).to("cuda")
                 sizes = [int(t) for t in args.tokens.split(",")]
+                _, shared, experts = _load_metax_data(
+                    args.data, rank, world, max(sizes)
+                )
+                e = experts["l1_weight_int8"].shape[0]
+                w1 = experts["l1_weight_int8"].to("cuda")
+                w2 = experts["l2_weight_int8"].to("cuda")
+                s1 = experts["l1_weight_scale"].reshape(e, -1).to("cuda")
+                s2 = experts["l2_weight_scale"].reshape(e, -1).to("cuda")
                 for t in sizes:
                     diagnostics = dict(rank=rank, world=world, tokens=t)
                     try:
@@ -4241,9 +4180,6 @@ if _MEGAMOE_BACKEND == "metax":
         if not graph:
             return _run_worker()
 
-        # Copyright 2026 FlagOS Contributors
-        # SPDX-License-Identifier: Apache-2.0
-
         PROTOCOL = "pr774-full-ep-both-cudagraph-5-mean-v2"
         p = argparse.ArgumentParser(add_help=False)
         p.add_argument("--graph-audit-dir", type=Path, required=True)
@@ -4461,13 +4397,11 @@ else:
     import hashlib
     import json
     import math
-    import os
     import re
     import signal
     import socket
     import statistics
     import subprocess
-    import sys
     import tempfile
     import time
     from dataclasses import dataclass
@@ -4533,18 +4467,6 @@ else:
     OP_NAME = "megamoe"
     NUM_RANKS = 8
     STAGES = 4
-    CORE_TOKENS = (1, 64, 128, 256, 512, 2048, 16384)
-    COMPREHENSIVE_TOKENS = (
-        1,
-        2,
-        4,
-        8,
-        16,
-        *range(24, 257, 8),
-        *range(272, 513, 16),
-        2048,
-        16384,
-    )
     DEFAULT_WARMUP = 10
     DEFAULT_ITERS = 30
     DEFAULT_TIMEOUT_S = 1800
@@ -4784,20 +4706,6 @@ else:
             raise RuntimeError(f"missing Hygon rank results:\n{stdout}")
         return max(latencies.values())
 
-    def _iteration_count(option, configured, default, fallback):
-        explicitly_set = any(
-            arg == option or arg.startswith(f"{option}=") for arg in sys.argv
-        )
-        return configured if explicitly_set or configured != default else fallback
-
-    def _default_shapes(ep):
-        tokens = (
-            COMPREHENSIVE_TOKENS
-            if Config.bench_level is BenchLevel.COMPREHENSIVE
-            else CORE_TOKENS
-        )
-        return [(tokens_per_rank, 2048, 512, 256, 8, ep) for tokens_per_rank in tokens]
-
     class MegaMoEBenchmark(base.Benchmark):
         DEFAULT_METRICS = ["latency"]
         DEFAULT_DTYPES = [torch.float8_e4m3fn]
@@ -5019,10 +4927,11 @@ else:
                         dist.barrier(group=group)
                         torch.npu.synchronize()
                         start = time.perf_counter_ns()
-                        result = launch()
+                        # Keep the output alive until the timed device work completes.
+                        _ = launch()
                         torch.npu.synchronize()
                         samples.append((time.perf_counter_ns() - start) / 1e6)
-                        del result
+                        del _
                     latencies.append(statistics.mean(samples))
                 finally:
                     workspace.close()
