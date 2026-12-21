@@ -116,7 +116,7 @@ def test_perf_minimax_qknorm_rope_cache():
                 print(
                     "Installed vLLM-Ascend MiniMax unavailable; candidate-only timing."
                 )
-    else:
+    elif vendor != "enflame":
         pytest.skip("MiniMax requires NVIDIA CUDA or Ascend 910B")
     if not Config.query and Config.mode != BenchMode.KERNEL:
         pytest.skip("MiniMax performance benchmark uses kernel timing")

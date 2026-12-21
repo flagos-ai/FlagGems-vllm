@@ -256,6 +256,14 @@ class RecurrentGDNBenchmark(base.Benchmark):
                 row["native_error"] = (
                     "Unsupported token stride: native ignores stride_indices_tok; observed device illegal access"
                 )
+            elif gems.vendor_name == "enflame" and getattr(
+                self, "_native_compile_error", None
+            ):
+                row["native_accuracy"] = "NOT_RUN"
+                row["native_error"] = (
+                    "enflame: vLLM native baseline fails GCU compilation: "
+                    + self._native_compile_error
+                )
             else:
                 functions["native"] = native
         before = os.environ.get("GDN_BEFORE")
@@ -286,6 +294,22 @@ class RecurrentGDNBenchmark(base.Benchmark):
                     candidate_error = exc
                 # Retain the failed accuracy result, but never time an invalid baseline.
                 continue
+            except Exception as exc:
+                if (
+                    gems.vendor_name == "enflame"
+                    and name == "native"
+                    and base._vendor_native_unavailable(exc)
+                ):
+                    detail = str(exc).strip()
+                    self._native_compile_error = (
+                        detail.splitlines()[0] if detail else type(exc).__name__
+                    )
+                    row["native_error"] = (
+                        "enflame: vLLM native baseline fails GCU compilation: "
+                        + self._native_compile_error
+                    )
+                    continue
+                raise
             try:
                 # Only implementations passing the oracle are eligible for timing.
                 values = _measure(fn, data, state0)
