@@ -2099,7 +2099,11 @@ ops:
 
     int32 output row directly, replacing a chain of ~10 small torch kernels
 
-    per call.
+    per call. Served on Ascend and on Hygon via flaggems_vllm.indexer_epilogue,
+
+    with plain Triton (v0) and HCU TLE (v1, default) selected by
+
+    GET_FLAGGEMS_VERSION.
 
     '
   for:
@@ -2107,6 +2111,7 @@ ops:
   labels:
   - fused
   - vLLM
+  - TLE
   - DSA
   kind:
   - NeuralNetwork
