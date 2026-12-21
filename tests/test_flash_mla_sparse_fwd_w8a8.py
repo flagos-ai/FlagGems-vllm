@@ -58,6 +58,8 @@ IS_ASCEND_SPARSE_MODULE = (
 )
 if IS_ASCEND_SPARSE_MODULE:
     from flaggems_vllm.runtime.backend._ascend.ops.flash_mla_sparse_fwd_w8a8 import (
+        _select_schedule,
+        _window_config,
         has_sparse_mla_ops,
     )
 
@@ -169,7 +171,8 @@ def flashmla_reference() -> ModuleType:
         package_root = source.parents[2]
         parent = sys.modules.get("vllm")
         if parent is None:
-            # The approved CUDA source only imports its extension; do not initialize serving.
+            # The approved CUDA source only imports its extension;
+            # do not initialize serving.
             parent = ModuleType("vllm")
             parent.__path__ = [str(package_root)]
             sys.modules["vllm"] = parent
@@ -734,7 +737,8 @@ def test_flash_mla_sparse_native_v4_repair_and_sentinel(batch, skv, topk):
     q, kv, indices, _, dv, sink, length = inputs
     # Amplify query scale on selected rows to trigger QK_RECOMPUTE_THRESHOLD repair.
     q[1].mul_(16.0)
-    # Force unselected sentinel token 0 out of all index rows and poison its E8M0 bytes with 0xFF.
+    # Force unselected sentinel token 0 out of all index rows and poison
+    # its E8M0 bytes with 0xFF.
     indices.clamp_(min=1)
     indices[0].fill_(-1)
     indices[1, :, ::4] = -1
@@ -1610,6 +1614,23 @@ def assert_ascend_sparse_close(actual_out, actual_lse, ref_out, ref_lse):
             atol=ASCEND_LSE_ATOL,
             rtol=0.0,
         )
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(not IS_ASCEND_SPARSE_MODULE, reason="Requires Ascend dispatch")
+def test_sparse_ascend_window_config():
+    m, nchunks, *_ = _select_schedule(4, 64, 8320, has_rope=False)
+    assert (m, nchunks) == (64, 2)
+    assert _window_config(m, nchunks, has_rope=False) == (16, True)
+
+    m, nchunks, *_ = _select_schedule(12, 64, 2048, has_rope=True)
+    assert (m, nchunks) == (64, 3)
+    assert _window_config(m, nchunks, has_rope=True) == (8, True)
+
+    assert _window_config(64, 2, True) == (8, False)
+    assert _window_config(64, 3, False) == (8, True)
+    assert _window_config(32, 2, False) == (16, False)
+    assert _window_config(128, 2, False) == (8, False)
 
 
 @pytest.mark.flash_mla_sparse_fwd_w8a8

@@ -73,13 +73,22 @@ def _select_schedule(
                 splits = cand
 
     chunks_per_split = _cdiv(total_chunks, splits)
-    max_nchunks = 2 if (m == 128 and has_rope) else 3
+    max_nchunks = 2 if (m == 64 and not has_rope) or (m == 128 and has_rope) else 3
     nchunks = 1 if chunks_per_split <= 1 else max_nchunks
     total_tasks = base_tasks * splits
     cores = min(MAX_AIC_CORES, total_tasks)
     max_windows = _cdiv(chunks_per_split, nchunks)
     max_steps_per_core = _cdiv(total_tasks, cores) * max_windows
     return m, nchunks, splits, cores, max_steps_per_core
+
+
+def _window_config(m: int, nchunks: int, has_rope: bool) -> tuple[int, bool]:
+    """Choose the softmax row tile and whether to overlap it with the next gather."""
+    if m != 64:
+        return (16 if 32 <= m < 128 and nchunks < 3 else 8), False
+    # On stock FlagTree, 16 rows with RoPE or three chunks can exceed 192 KiB of UB.
+    row_tile = 16 if nchunks == 2 and not has_rope else 8
+    return row_tile, row_tile == 16 or nchunks == 3
 
 
 def flash_mla_sparse_fwd_w8a8(
@@ -237,6 +246,7 @@ def flash_mla_sparse_fwd_w8a8(
     m, nchunks, splits, cores, max_steps_per_core = _select_schedule(
         rows, heads, topk, has_rope
     )
+    window_config = _window_config(m, nchunks, has_rope) if nchunks > 1 else ()
     stream = fused.current_npu_stream(dev_idx)
     scratch = fused.get_sparse_scratch(
         device,
@@ -287,6 +297,7 @@ def flash_mla_sparse_fwd_w8a8(
         is_split,
         has_rope,
         small_cache,
+        *window_config,
     )
     tensors = (
         q_nope,
@@ -316,6 +327,7 @@ def flash_mla_sparse_fwd_w8a8(
         has_rope,
         int(has_topk_len),
         small_cache,
+        *window_config,
     )
     need_ctx = torch.npu.current_device() != dev_idx
     if need_ctx:

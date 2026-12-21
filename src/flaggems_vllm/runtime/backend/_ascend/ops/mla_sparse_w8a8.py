@@ -89,26 +89,27 @@ def _interleaved_fast_tile(
     offs_512,
     offs_r,
     t_off,
+    ROW_TILE: tl.constexpr,
     SUB_M: tl.constexpr,
     M: tl.constexpr,
     NCHUNKS: tl.constexpr,
     HAS_ROPE: tl.constexpr,
     SMALL_CACHE: tl.constexpr,
 ):
-    """Overlap one R=64 gather of window vg+2 with one 16-row fast softmax tile of vg.
+    """Overlap a 64-row gather of window vg+2 with one fast softmax tile of vg.
 
     Preconditions guaranteed by caller: window vg is full (v_active == NCHUNKS),
     all tokens in vg are valid with no KS outlier, and all 64 indices in i_g are
     in [0, TOTAL_TOKENS).
     """
     qs_t = tle.dsa.to_tensor(
-        tle.dsa.subview(qs_buf, [t_off, 0], [16, 1], [1, 1]), writable=False
+        tle.dsa.subview(qs_buf, [t_off, 0], [ROW_TILE, 1], [1, 1]), writable=False
     )
     m_prev_t = tle.dsa.to_tensor(
-        tle.dsa.subview(m_buf, [t_off, 0], [16, 1], [1, 1]), writable=False
+        tle.dsa.subview(m_buf, [t_off, 0], [ROW_TILE, 1], [1, 1]), writable=False
     )
     l_prev_t = tle.dsa.to_tensor(
-        tle.dsa.subview(l_buf, [t_off, 0], [16, 1], [1, 1]), writable=False
+        tle.dsa.subview(l_buf, [t_off, 0], [ROW_TILE, 1], [1, 1]), writable=False
     )
     row_c_off = c_sub_base + (t_off + offs_r)[:, None] * 128
     c0 = tl.load(C + row_c_off + offs_128[None, :])
@@ -254,21 +255,21 @@ def _interleaved_fast_tile(
             )
 
     tle.dsa.to_buffer(
-        m_now, bind_buffer=tle.dsa.subview(m_buf, [t_off, 0], [16, 1], [1, 1])
+        m_now, bind_buffer=tle.dsa.subview(m_buf, [t_off, 0], [ROW_TILE, 1], [1, 1])
     )
     tle.dsa.to_buffer(
-        l_now, bind_buffer=tle.dsa.subview(l_buf, [t_off, 0], [16, 1], [1, 1])
+        l_now, bind_buffer=tle.dsa.subview(l_buf, [t_off, 0], [ROW_TILE, 1], [1, 1])
     )
     tle.dsa.to_buffer(
         acc_scale_t,
         bind_buffer=tle.dsa.subview(
-            alpha_buf, [v_slot * SUB_M + t_off, 0], [16, 1], [1, 1]
+            alpha_buf, [v_slot * SUB_M + t_off, 0], [ROW_TILE, 1], [1, 1]
         ),
     )
     tle.dsa.to_buffer(
         step_t,
         bind_buffer=tle.dsa.subview(
-            step_buf, [v_slot * SUB_M + t_off, 0], [16, 1], [1, 1]
+            step_buf, [v_slot * SUB_M + t_off, 0], [ROW_TILE, 1], [1, 1]
         ),
     )
     return lo_hit
@@ -322,13 +323,16 @@ def sparse_window_pipeline(
     HAS_ROPE: tl.constexpr,
     HAS_TOPK_LEN,
     SMALL_CACHE: tl.constexpr,
+    ROW_TILE: tl.constexpr,
+    INTERLEAVE: tl.constexpr,
 ):
     G_TOKENS: tl.constexpr = NCHUNKS * 128
     HEAD_GROUPS: tl.constexpr = H // M
     SUB_M: tl.constexpr = M // 2
-    ROW_TILE: tl.constexpr = 16 if (SUB_M >= 16 and SUB_M < 64 and NCHUNKS < 3) else 8
+    tl.static_assert(SUB_M % ROW_TILE == 0)
+    tl.static_assert(not INTERLEAVE or (M == 64 and (ROW_TILE == 8 or ROW_TILE == 16)))
     NUM_TILES: tl.constexpr = SUB_M // ROW_TILE
-    INTERLEAVE: tl.constexpr = (M == 64) and (ROW_TILE == 16)
+    OVERLAP_TILES: tl.constexpr = NCHUNKS if NCHUNKS < NUM_TILES else NUM_TILES
 
     core = tl.program_id(0)
     base_tasks = ROWS * HEAD_GROUPS
@@ -671,9 +675,7 @@ def sparse_window_pipeline(
 
                     sub_lo_mask = tl.full((), 0, dtype=tl.int32)
                     use_fast_win = all_active_valid & (not ks_outlier)
-                    softmax_done = tl.full((), False, dtype=tl.int1)
-                    gathered_nxt2 = tl.full((), False, dtype=tl.int1)
-                    need_ch2_gather = tl.full((), False, dtype=tl.int1)
+                    first_tile = tl.full((), 0, dtype=tl.int32)
 
                     if INTERLEAVE:
                         if use_fast_win & has_nxt2 & (v_s_end - n2_pos >= G_TOKENS):
@@ -710,9 +712,9 @@ def sparse_window_pipeline(
                                 kn2_b = v_kn2 * (G_TOKENS * 512)
                                 krn2_b = v_kn2 * (G_TOKENS * 64)
                                 ksn2_b = v_ks4_n2 * G_TOKENS
-                                # Keep as a dynamic 2-iter loop to halve inlined IR and
-                                # cut BiShengIR compile time without hurting overlap.
-                                for it in range(2):
+                                # One 64-row gather per AIV per tile. Keep a dynamic
+                                # loop so BiShengIR only inlines the helper once.
+                                for it in range(OVERLAP_TILES):
                                     ig_t = tl.load(
                                         Indices
                                         + ind_base
@@ -757,7 +759,8 @@ def sparse_window_pipeline(
                                         offs_128,
                                         offs_512,
                                         offs_r,
-                                        it * 16,
+                                        it * ROW_TILE,
+                                        ROW_TILE,
                                         SUB_M,
                                         M,
                                         NCHUNKS,
@@ -765,13 +768,10 @@ def sparse_window_pipeline(
                                         SMALL_CACHE,
                                     )
                                     sub_lo_mask = sub_lo_mask | (bit_t << it)
-                                softmax_done = tl.full((), True, dtype=tl.int1)
-                                if NCHUNKS == 2:
-                                    gathered_nxt2 = tl.full((), True, dtype=tl.int1)
-                                else:
-                                    need_ch2_gather = tl.full((), True, dtype=tl.int1)
+                                first_tile = tl.full((), OVERLAP_TILES, dtype=tl.int32)
 
-                    if (not softmax_done) & use_fast_win:
+                    # With 8-row tiles and three chunks, tile 3 still needs softmax.
+                    if use_fast_win & (first_tile < NUM_TILES):
                         ks_s0 = (kr0 * ks_inv_max).to(tl.float16)
                         if NCHUNKS >= 2:
                             ks_s1 = (
@@ -784,7 +784,7 @@ def sparse_window_pipeline(
                                 * ks_inv_max
                             ).to(tl.float16)
 
-                        for t in range(NUM_TILES):
+                        for t in range(first_tile, NUM_TILES):
                             t_off = t * ROW_TILE
                             qs_t = tle.dsa.to_tensor(
                                 tle.dsa.subview(
@@ -1096,7 +1096,7 @@ def sparse_window_pipeline(
                                     [1, 1],
                                 ),
                             )
-                    elif not softmax_done:
+                    elif not use_fast_win:
                         v0 = kr0 >= 0.0
                         ks0 = tl.where(v0, kr0, 0.0)
                         if NCHUNKS >= 2:
@@ -1395,8 +1395,9 @@ def sparse_window_pipeline(
                             tle.dsa.to_buffer(acc_new, bind_buffer=acc_sv)
 
                     if has_nxt2:
-                        if INTERLEAVE and NCHUNKS >= 3:
-                            if need_ch2_gather:
+                        if INTERLEAVE and NCHUNKS > NUM_TILES:
+                            # Two 16-row tiles leave the third gather outstanding.
+                            if first_tile != 0:
                                 sub_off_c2 = sub_id * 64
                                 ig2 = tl.load(
                                     Indices
@@ -1432,8 +1433,7 @@ def sparse_window_pipeline(
                                         + offs_64[None, :],
                                         kr_c2,
                                     )
-                                gathered_nxt2 = tl.full((), True, dtype=tl.int1)
-                        if not gathered_nxt2:
+                        if first_tile == 0:
                             _vec_gather_window(
                                 K,
                                 KR,
