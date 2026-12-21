@@ -19,7 +19,8 @@ Hygon worker owns the corresponding DUSHMEM lifecycle and may also compare the
 candidate with vLLM native expert parallelism.  Both paths keep communication,
 expert compute, and the final combine inside the measured operator boundary.
 
-Ascend times the complete BF16 call or Graph replay with a synchronized host clock.
+Ascend times the complete BF16 call with a synchronized host clock or ACL Graph
+replay with device events.
 
 Run the Hygon path with ``torchrun --module``::
 
@@ -396,7 +397,7 @@ def _default_shapes(ep):
 class MegaMoEBenchmark(base.Benchmark):
     DEFAULT_METRICS = ["latency"]
     DEFAULT_DTYPES = [torch.float8_e4m3fn]
-    DEFAULT_SHAPE_DESC = SHAPE_DESC
+    DEFAULT_SHAPE_DESC = "tokens, hidden, intermediate, num_experts, topk, num_ranks"
 
     def __init__(self):
         super().__init__(
@@ -596,32 +597,33 @@ def _run_ascend_worker(directory):
             def launch():
                 return megamoe(x, ids, probs, workspace)
 
-            graph = captured = None
             try:
                 workspace.compile(x, ids, probs)
-                call = launch
                 if config["graph"]:
-                    graph = torch.npu.NPUGraph()
-                    with torch.npu.graph(graph):
-                        captured = launch()
-                    call = graph.replay
+                    latencies.append(
+                        base.do_bench_cudagraph(
+                            launch,
+                            replay_count=config["iterations"],
+                            warmup_replay_count=config["warmup"],
+                            return_mode="mean",
+                            rank_barrier=dist.barrier,
+                        )
+                    )
+                    continue
                 for _ in range(config["warmup"]):
-                    call()
+                    launch()
                 torch.npu.synchronize()
                 samples = []
                 for _ in range(config["iterations"]):
                     dist.barrier(group=group)
                     torch.npu.synchronize()
                     start = time.perf_counter_ns()
-                    result = call()
+                    result = launch()
                     torch.npu.synchronize()
                     samples.append((time.perf_counter_ns() - start) / 1e6)
                     del result
                 latencies.append(statistics.mean(samples))
             finally:
-                if graph is not None:
-                    graph.reset()
-                del captured
                 workspace.close()
     finally:
         dist.destroy_process_group()
@@ -643,7 +645,7 @@ class MegaMoEAscendBenchmark(base.Benchmark):
         self.set_shapes(Config.shape_file)
 
     def set_shapes(self, shape_file_path=None):
-        self.shape_desc = SHAPE_DESC
+        self.shape_desc = self.DEFAULT_SHAPE_DESC
         if (
             shape_file_path is None
             or Path(shape_file_path).resolve() == _DEFAULT_SHAPE_FILE
