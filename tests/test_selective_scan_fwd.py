@@ -19,6 +19,15 @@ import flaggems_vllm
 
 from . import accuracy_utils as utils
 
+try:
+    import vllm._custom_ops  # noqa: F401
+
+    _HAS_NATIVE_SELECTIVE_SCAN = torch._C._dispatch_has_kernel_for_dispatch_key(
+        "_C::selective_scan_fwd", "CUDA"
+    )
+except (ImportError, RuntimeError):
+    _HAS_NATIVE_SELECTIVE_SCAN = False
+
 
 def _scan_seq(state, uf, df, Af, Bf, Cf, Df, bf, softplus, st, en):
     """Run the recurrence over tokens st..en of a (dim, T) layout.
@@ -314,3 +323,112 @@ def test_selective_scan_fwd_large(batch, dim, dstate, seqlen, dtype):
     flaggems_vllm.selective_scan_fwd(u, delta_w, A, B, C, D, z_w, bias, True, None)
     atol, rtol = _tol(dtype)
     utils.gems_assert_close(z_w.float(), ref, torch.float32, atol=atol, rtol=rtol)
+
+
+def _native_inputs(case, dtype, device):
+    """Build identical inputs for the native op and the Triton op."""
+    torch.manual_seed(0)
+    if case == "varlen":
+        dim, dstate, total = 256, 16, 96
+        qsl = torch.tensor([0, 32, 96], dtype=torch.int32, device=device)
+        u = torch.randn(dim, total, device=device, dtype=dtype)
+        delta = torch.randn(dim, total, device=device, dtype=dtype) * 0.05
+        A = -torch.rand(dim, dstate, device=device, dtype=torch.float32) * 0.5
+        B = torch.randn(1, dstate, total, device=device, dtype=dtype)
+        C = torch.randn(1, dstate, total, device=device, dtype=dtype)
+        D = torch.randn(dim, device=device, dtype=torch.float32)
+        z = torch.randn(dim, total, device=device, dtype=dtype)
+        bias = torch.randn(dim, device=device, dtype=torch.float32) * 0.05
+        ssm = torch.zeros(2, dim, dstate, device=device, dtype=torch.float32)
+        extra = {}
+    else:
+        batch, dim, dstate, seqlen = 2, 256, 16, 64
+        u = torch.randn(batch, dim, seqlen, device=device, dtype=dtype)
+        delta = torch.randn(batch, dim, seqlen, device=device, dtype=dtype) * 0.05
+        A = -torch.rand(dim, dstate, device=device, dtype=torch.float32) * 0.5
+        B = torch.randn(batch, 1, dstate, seqlen, device=device, dtype=dtype)
+        C = torch.randn(batch, 1, dstate, seqlen, device=device, dtype=dtype)
+        D = torch.randn(dim, device=device, dtype=torch.float32)
+        z = torch.randn(batch, dim, seqlen, device=device, dtype=dtype)
+        bias = torch.randn(dim, device=device, dtype=torch.float32) * 0.05
+        qsl = None
+        if case == "paged":
+            cache_indices = torch.tensor([1, 2], dtype=torch.int32, device=device)
+            init = torch.tensor([True, False], device=device)
+            ssm = torch.randn(3, dim, dstate, device=device) * 0.1
+            ssm[0].zero_()
+            extra = {"cache_indices": cache_indices, "has_initial_state": init}
+        else:
+            ssm = torch.zeros(batch, dim, dstate, device=device, dtype=torch.float32)
+            extra = {}
+    return u, delta, A, B, C, D, z, bias, qsl, ssm, extra
+
+
+@pytest.mark.selective_scan_fwd
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.skipif(
+    not _HAS_NATIVE_SELECTIVE_SCAN,
+    reason="torch.ops._C.selective_scan_fwd is not available",
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("case", ["batched", "varlen", "paged"])
+def test_selective_scan_fwd_native(dtype, case):
+    """Compare against the native torch.ops._C.selective_scan_fwd kernel."""
+    device = torch.device("cuda:0")
+    u, delta, A, B, C, D, z, bias, qsl, ssm, extra = _native_inputs(case, dtype, device)
+    cache_indices = extra.get("cache_indices")
+    init = extra.get("has_initial_state")
+    null_block = 0
+
+    delta_n, z_n, ssm_n = delta.clone(), z.clone(), ssm.clone()
+    torch.ops._C.selective_scan_fwd(
+        u,
+        delta_n,
+        A,
+        B,
+        C,
+        D,
+        z_n,
+        bias,
+        True,
+        qsl,
+        cache_indices,
+        init,
+        ssm_n,
+        null_block,
+        1024,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+
+    delta_g, z_g, ssm_g = delta.clone(), z.clone(), ssm.clone()
+    flaggems_vllm.selective_scan_fwd(
+        u,
+        delta_g,
+        A,
+        B,
+        C,
+        D,
+        z_g,
+        bias,
+        True,
+        qsl,
+        cache_indices=cache_indices,
+        has_initial_state=init,
+        ssm_states=ssm_g,
+        null_block_id=null_block,
+    )
+
+    atol, rtol = _tol(dtype)
+    utils.gems_assert_close(
+        delta_n.float(), delta_g.float(), torch.float32, atol=atol, rtol=rtol
+    )
+    utils.gems_assert_close(
+        z_n.float(), z_g.float(), torch.float32, atol=atol, rtol=rtol
+    )
+    utils.gems_assert_close(
+        ssm_n.float(), ssm_g.float(), torch.float32, atol=2e-2, rtol=2e-2
+    )
