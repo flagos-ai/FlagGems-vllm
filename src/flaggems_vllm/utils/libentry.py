@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import inspect
 import logging
 import math
@@ -408,6 +409,7 @@ class LibTuner(triton.runtime.Autotuner):
         flagtune_variant=None,
         flagtune_dtype_resolver=None,
         cache_version=None,
+        flagtune_benchmark_top_k_only=False,
     ):
         custom_do_bench = do_bench is not None
         # NOTE(zhengyang): See discussion in https://github.com/triton-lang/triton/pull/4496
@@ -454,7 +456,11 @@ class LibTuner(triton.runtime.Autotuner):
                     from triton.testing import do_bench_cudagraph
 
                     def do_bench(kernel_call, quantiles):
-                        if runtime.device.vendor_name == "mthreads":
+                        if runtime.device.vendor_name == "ascend":
+                            # Triton records through torch.cuda on a new stream.
+                            importlib.import_module("torch_npu.contrib.transfer_to_npu")
+                            torch_device_fn.current_stream().synchronize()
+                        elif runtime.device.vendor_name == "mthreads":
                             # Delay aliases until benchmarking: installing them while
                             # importing decorators can change unrelated JIT cache keys.
                             import torchada
@@ -515,6 +521,7 @@ class LibTuner(triton.runtime.Autotuner):
         self._flagtune_yaml_path = flagtune_yaml_path
         self._flagtune_pre_hook = flagtune_pre_hook
         self._flagtune_dtype_resolver = flagtune_dtype_resolver
+        self._flagtune_benchmark_top_k_only = flagtune_benchmark_top_k_only
         self._benchmark_protocol = (
             (
                 "custom_do_bench"
@@ -572,8 +579,10 @@ class LibTuner(triton.runtime.Autotuner):
         op_name = (
             self._flagtune_op_name or self._flagtune_expand_op_name or self.__name__
         )
-        intent = runtime.resolve_cost_model_intent(
-            supports_cost_model=supports_cost_model
+        intent = (
+            runtime.resolve_cost_model_intent(supports_cost_model=True)
+            if supports_cost_model
+            else runtime.CostModelIntent.DISABLED
         )
         if failure_state is None:
             failure_state = (
@@ -589,7 +598,11 @@ class LibTuner(triton.runtime.Autotuner):
             op_name,
             supports_cost_model=supports_cost_model and not auto_disabled,
         )
-        fallback_mode = runtime.resolve_tuning_mode(op_name, supports_cost_model=False)
+        fallback_mode = (
+            runtime.resolve_tuning_mode(op_name, supports_cost_model=False)
+            if supports_cost_model
+            else mode
+        )
         selection_token = (mode, intent, fallback_mode)
         if selection_token == getattr(self, "_flagtune_selection_token", None):
             return False
@@ -1076,6 +1089,7 @@ def libtuner(
     flagtune_variant=None,
     flagtune_dtype_resolver=None,
     cache_version=None,
+    flagtune_benchmark_top_k_only=False,
 ):
     """Decorator for triton library autotuner.
 
@@ -1083,6 +1097,9 @@ def libtuner(
     it when `prune_configs_by` changes which candidates a shape may use: the
     pruning only runs on a cache miss, so shapes tuned under the old rule would
     otherwise keep their old result. Change the value whenever the rule changes.
+
+    `flagtune_benchmark_top_k_only` benchmarks only the model's ranked Top-K
+    candidates when running in Cost Model mode.
 
     `strategy` is a function that takes a key and returns a value.
     It accepts a string, which is the name of a registered strategy, or a callable function.
@@ -1122,6 +1139,7 @@ def libtuner(
             flagtune_variant=flagtune_variant,
             flagtune_dtype_resolver=flagtune_dtype_resolver,
             cache_version=cache_version,
+            flagtune_benchmark_top_k_only=flagtune_benchmark_top_k_only,
         )
 
     return decorator
@@ -1178,7 +1196,6 @@ class LibEntry(triton.KernelInterface):
         return False
 
     def _apply_flagtune(self, args=(), kwargs=None):
-        arguments = {**dict(zip(self.arg_names, args)), **(kwargs or {})}
         changed = False
         failure_states = []
         fn = self.fn
@@ -1186,6 +1203,7 @@ class LibEntry(triton.KernelInterface):
             apply_flagtune = getattr(fn, "apply_flagtune", None)
             if apply_flagtune is not None:
                 if _supports_flagtune_cost_model(fn):
+                    arguments = {**dict(zip(self.arg_names, args)), **(kwargs or {})}
                     state = _flagtune_failure_state(fn, arguments)
                     key, disabled = state
                     if disabled:
@@ -1273,6 +1291,77 @@ class LibEntry(triton.KernelInterface):
         ]
         options.sort()
         return tuple(options)
+
+    def bind(self, grid, *, tensor_arg_count, **launch_options):
+        """Bind a fixed grid function and options to a positional tuned launch.
+
+        The argument prefix contains tensors, followed by runtime or constexpr
+        scalars. The tuner supplies the final constexpr arguments. The bound
+        launcher uses this entry's specialization key, device cache and lock.
+        Grid dimensions must depend only on constexpr and tuning values.
+        """
+        tuner = self.fn
+        if not isinstance(tuner, LibTuner) or tuner.fn is not self.jit_function:
+            raise TypeError("a bound launch requires a LibTuner over a JIT function")
+        tuned_names = tuple(tuner.configs[0].kwargs)
+        arg_names = self.arg_names[: len(self.arg_names) - len(tuned_names)]
+        if set(self.arg_names[len(arg_names) :]) != set(
+            tuned_names
+        ) or self.specialize_indices != list(range(tensor_arg_count)):
+            raise ValueError("expected a tensor prefix and trailing tuned constexprs")
+        dns_indices = self.do_not_specialize_indices
+        const_indices = tuple(
+            p.num for p in self.jit_function.params[: len(arg_names)] if p.is_constexpr
+        )
+        runtime_indices = (*self.specialize_indices, *dns_indices)
+        passes_constexprs = (3, 3) <= (major_version, minor_version) <= (3, 9)
+        binding = object()
+
+        def launch(*args):
+            if self._has_flagtune_tuner:
+                self._apply_flagtune(args, launch_options)
+            cache = self.kernel_cache[torch_device_fn.current_device()]
+            key = (binding,) + self.key(
+                args[:tensor_arg_count],
+                tuple(args[i] for i in dns_indices),
+                [args[i] for i in const_indices],
+            )
+            cached = cache.get(key)
+            if cached is None:
+                with self.lock:
+                    cached = cache.get(key)
+                    if cached is None:
+                        kernel = tuner.run(
+                            *args, grid=grid, warmup=False, **launch_options
+                        )
+                        config = tuner.best_config
+                        meta = config.all_kwargs()
+                        launch_grid = grid(
+                            {**dict(zip(arg_names, args)), **launch_options, **meta}
+                        )
+                        hook = (
+                            getattr(tuner, "shared_config_pre_hook", None)
+                            or config.pre_hook
+                        )
+                        tuned_args = tuple(
+                            meta[name] for name in self.arg_names[len(arg_names) :]
+                        )
+                        cache[key] = (
+                            kernel[(*launch_grid, 1, 1)[:3]],
+                            tuned_args,
+                            hook,
+                            meta,
+                        )
+                        return
+            runner, tuned_args, hook, meta = cached
+            if hook is not None:
+                hook({**dict(zip(arg_names, args)), **launch_options, **meta})
+            if passes_constexprs:
+                runner(*args, *tuned_args)
+            else:
+                runner(*(args[i] for i in runtime_indices))
+
+        return launch
 
     def run(self, *args, **kwargs):
         grid = kwargs["grid"]
