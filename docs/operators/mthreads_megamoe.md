@@ -131,14 +131,13 @@ path and BF16 reduce-scatter. It excludes the router and serving scheduler.
 For multi-rank runs the harness pads requests below 32 to 32 rows.
 Compare equal lengths separately when reporting small-batch speedups.
 
-This benchmark uses the same fused activation and mapped reduction APIs
-as the vLLM-MUSA FP8 Triton EP path. The default path uses K128 for the
-intermediate activation. To match MegaMoE, the benchmark calls
-`ops.silu_and_mul_per_block_quant` with `group_size=64`, producing eight
-independent scales per 512-element row. Down uses K64 blocks with the
-original K128 weight scales repeated across adjacent K64 slices.
-`ops.moe_sum(partials, output, ids, expert_map)` excludes nonlocal routes.
-The benchmark requires both operators and provides no eager fallback.
+The baseline requires both native vLLM-MUSA helpers. It calls
+`maybe_fast_silu_and_mul` after Gate/Up and `maybe_fast_moe_sum` after Down.
+A failed native dispatch on any rank aborts the run to prevent eager
+fallback timings from entering the comparison. For vLLM-MUSA 0.1.32 the
+tested MUSA build is `apache-tvm-ffi==0.1.11.post1+musa.1`, which provides
+`_find_musa_home` for JIT compilation. The result JSON records the required
+helpers and the installed TVM FFI version.
 
 With an unlimited startup stack on S5000, MCCL 2.30.4 topology search can
 hit an inaccessible mapping immediately below the main stack. The multi-rank
@@ -149,7 +148,7 @@ unlimited stack, set `ulimit -Ss 8192` before starting Python.
 The JSON records the stack limit, backend, sequence parallelism and
 selected MCCL environment overrides.
 
-### Fused K64 baseline results on S5000
+### Native baseline results on S5000
 
 The primary speedup metric is `ratio_of_means`. For each iteration take
 the longest full MoE device event across ranks. After 20 warmup iterations,
@@ -160,15 +159,15 @@ reports the arithmetic mean of individual shape speedups.
 
 | EP | Shapes | vLLM-MUSA mean (ms) | MegaMoE mean (ms) | Speedup | MegaMoE faster |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 2 | 53 | 2.2494 | 1.4890 | 1.511× | 47/53 |
-| 4 | 53 | 3.0759 | 1.4494 | 2.122× | 50/53 |
-| 8 | 53 | 4.7896 | 1.4607 | 3.279× | 51/53 |
-| All | 159 | 3.3716 | 1.4664 | 2.299× | 148/159 |
-| Equal input lengths | 141 | 3.6748 | 1.5502 | 2.370× | 132/141 |
+| 2 | 53 | 1.5713 | 1.4890 | 1.055× | 32/53 |
+| 4 | 53 | 1.7393 | 1.4494 | 1.200× | 51/53 |
+| 8 | 53 | 3.0674 | 1.4607 | 2.100× | 53/53 |
+| All | 159 | 2.1260 | 1.4664 | 1.450× | 136/159 |
+| Equal input lengths | 141 | 2.2267 | 1.5502 | 1.436× | 118/141 |
 
 These measurements use frozen Qwen3.6-35B-A3B-FP8 layer-zero inputs.
-The K64 baseline ran once for EP2 and EP4 and three times for EP8.
-EP8 run means varied from 4.7439 to 4.8285 ms. All three runs contribute
+The native baseline ran once for EP2 and EP4 and three times for EP8.
+EP8 run means varied from 2.4998 to 3.9102 ms. All three runs contribute
 equally, giving 300 timed iterations per EP8 shape. MegaMoE timings come
 from an earlier run of `896d7a6` on the same device IDs. Differences in
 system load across runs can affect the ratios.
