@@ -21,7 +21,7 @@ import flaggems_vllm
 
 from . import base
 
-if flaggems_vllm.vendor_name != "enflame":
+if flaggems_vllm.vendor_name == "ascend":
     torch_npu = pytest.importorskip("torch_npu")
 
 # Production context: GLM-5.3-Flash-W8A8 serving profile (random 16k-in /
