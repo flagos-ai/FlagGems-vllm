@@ -90,6 +90,9 @@ from flaggems_vllm.runtime.backend._metax.ops.fused_recurrent import (
     fused_recurrent_gated_delta_rule_packed_decode,
 )
 from flaggems_vllm.runtime.backend._metax.ops.gdn_w8a16 import gdn_w8a16
+from flaggems_vllm.runtime.backend._metax.ops.gemma4_fused_routing_kernel_triton import (
+    gemma4_fused_routing_kernel_triton,
+)
 from flaggems_vllm.runtime.backend._metax.ops.hc_collapse import hc_collapse
 from flaggems_vllm.runtime.backend._metax.ops.hc_combine import hc_combine
 from flaggems_vllm.runtime.backend._metax.ops.hc_combine_norm import hc_combine_norm
@@ -134,6 +137,9 @@ from flaggems_vllm.runtime.backend._metax.ops.scaled_int8_quant import scaled_in
 from flaggems_vllm.runtime.backend._metax.ops.silu_and_mul_quant import (
     silu_and_mul_quant,
     silu_and_mul_quant_out,
+)
+from flaggems_vllm.runtime.backend._metax.ops.silu_mul_per_token_group_quant_fp8_colmajor import (
+    silu_mul_per_token_group_quant_fp8_colmajor,
 )
 from flaggems_vllm.runtime.backend._metax.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
     split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
@@ -180,6 +186,7 @@ __all__ = [
     "fused_recurrent_kda_packed_decode",
     "fused_sigmoid_gating_delta_rule_update",
     "gdn_w8a16",
+    "gemma4_fused_routing_kernel_triton",
     "hc_collapse",
     "hc_combine",
     "hc_combine_norm",
@@ -210,6 +217,7 @@ __all__ = [
     "scaled_int8_quant",
     "silu_and_mul_quant",
     "silu_and_mul_quant_out",
+    "silu_mul_per_token_group_quant_fp8_colmajor",
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
     "top_k_top_p",
