@@ -13,17 +13,27 @@ from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry, libtuner
 from flaggems_vllm.utils.triton_version_utils import has_tle_range_reorder
 
-_HAS_RANGE_REORDER = has_tle_range_reorder(3, 6, 0)
+# Ascend FlagTree 3.5.1 already provides the reorder-loop-loads extension while
+# other vendors require 3.6. The helper still checks the range signature and
+# backend TLE whitelist; other vendors keep their existing version gate.
+if runtime.device.vendor_name == "ascend":
+    _HAS_RANGE_REORDER = has_tle_range_reorder(3, 5, 1)
+else:
+    _HAS_RANGE_REORDER = has_tle_range_reorder(3, 6, 0)
 _USE_TLE_RANGE = (
-    runtime.device.vendor_name in ("hygon", "thead", "metax") and _HAS_RANGE_REORDER
+    runtime.device.vendor_name in ("ascend", "hygon", "thead", "metax")
+    and _HAS_RANGE_REORDER
 )
 
 tle_api = None
 tle = None
+tle_range = None
 if runtime.device.vendor_name == "nvidia":
     try:
         import triton.experimental.tle as tle_api
         import triton.experimental.tle.language as tle
+
+        tle_range = tle
     except ModuleNotFoundError as exc:
         if exc.name not in (
             "triton.experimental",
@@ -34,11 +44,19 @@ if runtime.device.vendor_name == "nvidia":
         tle_api = None
         tle = None
 elif _HAS_RANGE_REORDER:
-    import triton.experimental.tle.language as tle
+    import triton.experimental.tle.language as _tle_language
+
+    tle_range = _tle_language
+    # Ascend's TLE language does not expose gpu.set_layout. Keep ``tle``
+    # unset so Triton's dependency walker skips the disabled USE_TLE branch.
+    if runtime.device.vendor_name != "ascend":
+        tle = _tle_language
 
 
-def _get_tle_range_params(vocab_size: int) -> tuple[int, int]:
+def _get_tle_range_params(vocab_size: int) -> tuple[int, int | bool]:
     vendor = runtime.device.vendor_name
+    if vendor == "ascend":
+        return 4, True
     if vendor == "hygon":
         return 4, 1
     if vendor == "metax":
@@ -99,7 +117,7 @@ def _min_p_kernel(
         # Accumulate per-lane maxima and perform one cross-lane reduction.
         maxima = tl.full(offsets.shape, -float("inf"), tl.float32)
         if TLE_RANGE:
-            for i in tle.range(
+            for i in tle_range.range(
                 0,
                 vocab_size,
                 BLOCK_SIZE,
@@ -129,7 +147,7 @@ def _min_p_kernel(
         )
     else:
         if TLE_RANGE:
-            for i in tle.range(
+            for i in tle_range.range(
                 0,
                 vocab_size,
                 BLOCK_SIZE,
