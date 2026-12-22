@@ -71,6 +71,8 @@ def _device_available():
 
 
 def is_supported_backend():
+    if flaggems_vllm.vendor_name == "enflame":
+        return _device_available()
     if is_int8_transport_vendor() or is_ascend_vendor() or is_mthreads_vendor():
         return _device_available()
     return is_hopper_available()

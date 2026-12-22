@@ -36,10 +36,17 @@ _MHC_PRE_MIX_PAD = tl.constexpr(32)
 
 _VENDOR = _device.vendor_name
 
+# MetaX Xing4.0 small-batch masked split-K reader. Rollback:
+# VLLM_FL_MHC_PRE_METAX_READER=0 restores the upstream variant selection.
+_MHC_PRE_METAX_READER = os.environ.get(
+    "VLLM_FL_MHC_PRE_METAX_READER", "1"
+).lower() not in ("0", "false", "no")
 
-if _VENDOR == "mthreads":
-    # Has to be set before this module's kernels are first compiled.
-    os.environ.setdefault("TRITON_MUSA_ENABLE_LLC_OPT", "1")
+
+if _VENDOR == "mthreads" and os.environ.get("TRITON_MUSA_ENABLE_LLC_OPT") != "0":
+    _LLC_OPT = {"enable_llc_opt": True}
+else:
+    _LLC_OPT = {}
 
 
 _MHC_FN_CACHE: dict[int, tuple[weakref.ref, int, int, dict]] = {}
@@ -49,6 +56,9 @@ def _mhc_fn_cache(fn: torch.Tensor) -> dict:
     """Store for the weight copies this op derives, validated by identity plus
     _version and data_ptr so that an in-place edit invalidates them.
     """
+    if fn.is_inference():
+        # Inference tensors do not track _version counters.
+        return {}
     key = id(fn)
     version = fn._version
     ptr = fn.data_ptr()
@@ -162,6 +172,7 @@ def _mhc_project(x_flat, fn, num_tokens, hc_hidden_size, hc_mult3, device):
         bt.stride(1),
         HC_MULT3=hc_mult3,
         BLOCK_N=block_n,
+        **_LLC_OPT,
     )
     return out
 
@@ -1190,33 +1201,53 @@ def mhc_pre_packed_reader_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    MASK_M: tl.constexpr,
 ):
-    # The loads below carry no mask, so BLOCK_M has to divide num_tokens. The
-    # reader gate only guarantees that for the configs up to 128.
+    # Unmasked loads require BLOCK_M to divide num_tokens. MASK_M extends the
+    # same split-K reader to small batches whose size is not a multiple of 128.
     tl.static_assert(BLOCK_M <= 128)
     pid_m = tl.program_id(0)
     pid_k = tl.program_id(2)
     k0 = pid_k * K_SPLIT_LEN
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    m_mask = offs_m < M
     offs_n = tl.arange(0, BLOCK_N)
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     sq2 = tl.zeros((BLOCK_M, BLOCK_K), dtype=tl.float32)
     for koff in tl.range(0, K_SPLIT_LEN, BLOCK_K):
         offs_k = k0 + koff + tl.arange(0, BLOCK_K)
-        a = tl.load(A_ptr + offs_m[:, None] * stride_am + offs_k[None, :])
+        if MASK_M:
+            a = tl.load(
+                A_ptr + offs_m[:, None] * stride_am + offs_k[None, :],
+                mask=m_mask[:, None],
+                other=0.0,
+            )
+        else:
+            a = tl.load(A_ptr + offs_m[:, None] * stride_am + offs_k[None, :])
         b = tl.load(BT_ptr + offs_k[:, None] * BLOCK_N + offs_n[None, :])
         acc += tl.dot(a, b)
         af = a.to(tl.float32)
         sq2 += af * af
     sq = tl.sum(sq2, axis=1)
-    tl.store(
-        D_ptr
-        + pid_k * M * _MHC_PRE_MIX_PAD
-        + offs_m[:, None] * _MHC_PRE_MIX_PAD
-        + offs_n[None, :],
-        acc,
-    )
-    tl.store(S_ptr + pid_k * M + offs_m, sq)
+    if MASK_M:
+        tl.store(
+            D_ptr
+            + pid_k * M * _MHC_PRE_MIX_PAD
+            + offs_m[:, None] * _MHC_PRE_MIX_PAD
+            + offs_n[None, :],
+            acc,
+            mask=m_mask[:, None],
+        )
+        tl.store(S_ptr + pid_k * M + offs_m, sq, mask=m_mask)
+    else:
+        tl.store(
+            D_ptr
+            + pid_k * M * _MHC_PRE_MIX_PAD
+            + offs_m[:, None] * _MHC_PRE_MIX_PAD
+            + offs_n[None, :],
+            acc,
+        )
+        tl.store(S_ptr + pid_k * M + offs_m, sq)
 
 
 @triton.jit
@@ -1836,14 +1867,21 @@ def _mhc_pre_default_variant(num_tokens, hidden_size, hc_hidden_size):
         _MHC_PRE_VARIANT_CACHE[key] = variant
         return variant
 
-    reader_ok = (
-        num_tokens % 128 == 0
-        and hidden_size % 32 == 0
-        and _mhc_reader_divides(num_tokens, hidden_size)
+    reader_shape_ok = hidden_size % 32 == 0 and _mhc_reader_divides(
+        num_tokens, hidden_size
+    )
+    reader_ok = num_tokens % 128 == 0 and reader_shape_ok
+    # The masked packed reader keeps split-K occupancy for Xing4.0 MetaX
+    # small batches; the regular packed-reader gate requires n % 128 == 0.
+    masked_reader_ok = (
+        _VENDOR == "metax"
+        and hidden_size == 3584
+        and reader_shape_ok
+        and _MHC_PRE_METAX_READER
     )
 
     _reader_from = 2048 if _VENDOR == "hygon" else 0
-    if reader_ok and num_tokens >= _reader_from:
+    if (reader_ok or masked_reader_ok) and num_tokens >= _reader_from:
         variant = _MhcVariant.PACKED_READER
     elif num_tokens > 512 and num_tokens % 2 == 0:
         variant = _MhcVariant.MM_FUSE_TILED
@@ -1893,6 +1931,19 @@ def mhc_pre(
     assert fn.shape == (hc_mult3, hc_hidden_size)
     assert hc_base.numel() == hc_mult3, f"hc_base must hold {hc_mult3} values"
 
+    if _VENDOR == "mthreads" and _MTHREADS.supports_split_projection(residual, fn):
+        return _MTHREADS.mhc_pre_split(
+            residual,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+        )
+
     outer_shape = residual.shape[:-2]
     if residual.dim() == 3 and residual.is_contiguous():
 
@@ -1937,7 +1988,8 @@ def mhc_pre(
 
             bm21 = 64 if num_tokens >= 256 else 32
             s4 = _mhc_pre_reader_s4(num_tokens, bm21, 128, hc_hidden_size)
-            if num_tokens % 128:
+            masked_m = num_tokens % 128 != 0
+            if masked_m and not (_VENDOR == "metax" and hidden_size == 3584):
                 raise ValueError(
                     f"packed reader requires n % 128 == 0, got {num_tokens}"
                 )
@@ -1960,6 +2012,8 @@ def mhc_pre(
                 hc_hidden_size,
                 K_SPLIT_LEN=hc_hidden_size // s4,
                 BLOCK_N=32,
+                MASK_M=masked_m,
+                **_LLC_OPT,
             )
             mhc_pre_sinkhorn_fuse_kernel[(num_tokens,)](
                 d_p,
@@ -1986,6 +2040,7 @@ def mhc_pre(
                 sinkhorn_repeat=sinkhorn_repeat,
                 HC_MULT3=hc_mult3,
                 N_SPLITS=s4,
+                **_LLC_OPT,
             )
         elif variant == _MhcVariant.SPLIT_PASS:
 
@@ -2165,6 +2220,7 @@ def mhc_pre(
                 hc_post_mult_value=hc_post_mult_value,
                 sinkhorn_repeat=sinkhorn_repeat,
                 HC_MULT3=hc_mult3,
+                **_LLC_OPT,
             )
         else:
 
@@ -2194,6 +2250,7 @@ def mhc_pre(
                 hc_post_mult_value=hc_post_mult_value,
                 sinkhorn_repeat=sinkhorn_repeat,
                 HC_MULT3=hc_mult3,
+                **_LLC_OPT,
             )
 
     if hc_mult != 4:
@@ -2223,6 +2280,7 @@ def mhc_pre(
             hc_post_mult_value=hc_post_mult_value,
             sinkhorn_repeat=sinkhorn_repeat,
             HC=hc_mult,
+            **_LLC_OPT,
         )
 
     else:
@@ -2244,6 +2302,8 @@ if _VENDOR == "ascend":
         mhc_pre_ascend_proj_kernel,
         mhc_pre_ascend_reduce_kernel,
     )
+elif _VENDOR == "mthreads":
+    from flaggems_vllm.runtime.backend._mthreads.ops import mhc_pre as _MTHREADS
 elif _VENDOR == "hygon":
     from flaggems_vllm.runtime.backend._hygon.ops import mhc_pre as _HYGON
 

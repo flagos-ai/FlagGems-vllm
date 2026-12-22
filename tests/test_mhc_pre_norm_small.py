@@ -13,6 +13,7 @@
 # limitations under the License.
 
 """FP32 projection and BF16 premix oracle for the three-kernel decode path."""
+
 import pytest
 import torch
 
@@ -21,7 +22,9 @@ import flaggems_vllm as gems
 from . import accuracy_utils as utils
 from .conftest import QUICK_MODE
 
-pytestmark = pytest.mark.skipif(gems.vendor_name != "ascend", reason="Ascend only")
+pytestmark = pytest.mark.skipif(
+    gems.vendor_name not in ("ascend", "enflame"), reason="Ascend only"
+)
 
 
 def make_inputs(n=2, pattern="random"):
@@ -173,6 +176,8 @@ def test_small_rejects_unsupported(invalid):
 @pytest.mark.mhc_pre_norm_small
 @pytest.mark.parametrize("n", [1, 4])
 def test_small_changed_input_graph_replay(n):
+    if gems.vendor_name == "enflame":
+        pytest.skip("enflame GCU has no torch.npu NPUGraph API")
     args = make_inputs(n)
     gems.mhc_pre_norm_small(*args)
     torch.npu.synchronize()

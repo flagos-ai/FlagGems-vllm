@@ -57,8 +57,12 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import triton.language.extra.libdevice as libdevice
 
 logger = logging.getLogger(__name__)
+
+# GCU lowers mul+add to fused FMA; rn intrinsics keep eager-torch rounding.
+
 
 # MXFP4: 32 elements per block, packed 2 nibbles per byte, ue8m0 block scale.
 MXFP4_BLOCK_SIZE = 32
@@ -214,8 +218,10 @@ def _fused_indexer_q_rope_quant_kernel(
         x_even = tl.load(rot_base + half_offset * 2)
         x_odd = tl.load(rot_base + half_offset * 2 + 1)
 
-    r_even = x_even.to(tl.float32) * cos - x_odd.to(tl.float32) * sin
-    r_odd = x_odd.to(tl.float32) * cos + x_even.to(tl.float32) * sin
+    xe = x_even.to(tl.float32)
+    xo = x_odd.to(tl.float32)
+    r_even = libdevice.sub_rn(libdevice.mul_rn(xe, cos), libdevice.mul_rn(xo, sin))
+    r_odd = libdevice.add_rn(libdevice.mul_rn(xo, cos), libdevice.mul_rn(xe, sin))
 
     # Match reference numerics: fp32 → bf16 → fp32 before the ue8m0 absmax.
     # Same pattern as the K-side compressor kernel (fused_compress_quant_cache.py).
@@ -370,8 +376,14 @@ def _fused_indexer_q_rope_tile_kernel(
                     x_even = tl.load(rot_base + half_offset * 2)
                     x_odd = tl.load(rot_base + half_offset * 2 + 1)
 
-                r_even = x_even.to(tl.float32) * cos - x_odd.to(tl.float32) * sin
-                r_odd = x_odd.to(tl.float32) * cos + x_even.to(tl.float32) * sin
+                xe = x_even.to(tl.float32)
+                xo = x_odd.to(tl.float32)
+                r_even = libdevice.sub_rn(
+                    libdevice.mul_rn(xe, cos), libdevice.mul_rn(xo, sin)
+                )
+                r_odd = libdevice.add_rn(
+                    libdevice.mul_rn(xo, cos), libdevice.mul_rn(xe, sin)
+                )
                 r_even = r_even.to(tl.bfloat16).to(tl.float32)
                 r_odd = r_odd.to(tl.bfloat16).to(tl.float32)
 
