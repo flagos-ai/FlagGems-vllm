@@ -639,8 +639,46 @@ def _run_fp8_baseline(
     )
 
 
+def _fp8_production_baseline_skip_reason(blockwise=False):
+    """Return a skip reason when the production FP8 baseline API is missing.
+
+    The production FP8 adapter targets the vLLM >= 0.32 FusedMoE API.
+    Older vendor images (for example the vLLM 0.28 MThreads CI image) lack
+    ``weights_already_processed`` and related helpers. Skip the cross-check
+    explicitly instead of falling back to the stock vLLM baseline.
+    """
+    if blockwise:
+        from benchmark.test_fused_moe_fp8_blockwise import production_fp8_moe_op
+    else:
+        from benchmark.test_fused_moe_fp8 import production_fp8_moe_op
+
+    if production_fp8_moe_op(vendor_name) is None:
+        return None
+    try:
+        from vllm.config import VllmConfig, set_current_vllm_config  # noqa: F401
+        from vllm.distributed.parallel_state import (  # noqa: F401
+            init_distributed_environment,
+            initialize_model_parallel,
+        )
+        from vllm.forward_context import set_forward_context  # noqa: F401
+        from vllm.model_executor.layers.fused_moe import FusedMoEFactory  # noqa: F401
+        from vllm.model_executor.layers.quantization.fp8 import Fp8Config  # noqa: F401
+        from vllm.model_executor.utils import weights_already_processed  # noqa: F401
+        from vllm.plugins import load_general_plugins  # noqa: F401
+        from vllm.v1.worker.workspace import init_workspace_manager  # noqa: F401
+    except ImportError as exc:
+        return (
+            "production FP8 baseline requires a newer vLLM API "
+            f"({exc}); skipping cross-check instead of falling back to stock vLLM"
+        )
+    return None
+
+
 @pytest.fixture
 def fp8_production_baseline():
+    reason = _fp8_production_baseline_skip_reason()
+    if reason:
+        pytest.skip(reason)
     from benchmark.test_fused_moe_fp8 import _release_layer
 
     _release_layer()
@@ -652,6 +690,9 @@ def fp8_production_baseline():
 
 @pytest.fixture
 def fp8_blockwise_production_baseline():
+    reason = _fp8_production_baseline_skip_reason(blockwise=True)
+    if reason:
+        pytest.skip(reason)
     from benchmark.test_fused_moe_fp8_blockwise import _release_layer
 
     _release_layer()
