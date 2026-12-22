@@ -345,6 +345,76 @@ def test_sparse_attn_sharedkv_fp8_rejects_lse_request():
 
 
 @npu_only
+@pytest.mark.sparse_attn_sharedkv_fp8
+def test_sparse_attn_sharedkv_fp8_schedule_must_match_decode_step():
+    case = Fp8DecodeCase("cfa", "CFA", 2, 1024, 128)
+    inputs, _ = make_inputs(case, flaggems_vllm.device)
+    lengths = inputs["seqused_kv"]
+    window_only = _module().plan(case.batch, lengths, 1, WINDOW)
+    with pytest.raises(ValueError, match="decode schedule"):
+        flaggems_vllm.sparse_attn_sharedkv(**inputs, schedule=window_only)
+
+    schedule = _module().plan(
+        case.batch,
+        lengths,
+        case.cmp_ratio,
+        WINDOW,
+        cmp_block_table=inputs["cmp_block_table"],
+    )
+    wider = dict(inputs, cmp_block_table=inputs["cmp_block_table"].repeat(1, 2))
+    with pytest.raises(ValueError, match="capacity changed"):
+        flaggems_vllm.sparse_attn_sharedkv(**wider, schedule=schedule)
+    wider_plan = _module().plan(
+        case.batch,
+        lengths,
+        case.cmp_ratio,
+        WINDOW,
+        cmp_block_table=wider["cmp_block_table"],
+    )
+    with pytest.raises(ValueError, match="capacity changed"):
+        flaggems_vllm.sparse_attn_sharedkv(
+            **wider, schedule=wider_plan, max_model_len=1024
+        )
+    next_step = dict(inputs, seqused_kv=lengths - 1)
+    with pytest.raises(ValueError, match="decode schedule"):
+        flaggems_vllm.sparse_attn_sharedkv(**next_step, schedule=schedule)
+    lengths.sub_(1)
+    with pytest.raises(ValueError, match="decode schedule"):
+        flaggems_vllm.sparse_attn_sharedkv(**inputs, schedule=schedule)
+
+
+@npu_only
+@torch.inference_mode()
+@pytest.mark.sparse_attn_sharedkv_fp8
+def test_sparse_attn_sharedkv_fp8_schedule_rejects_changed_topk():
+    case = Fp8DecodeCase("scfa", "SCFA", 2, 2048, 4)
+    inputs, _ = make_inputs(case, flaggems_vllm.device)
+    indices = inputs["cmp_sparse_indices"]
+    schedule = _module().plan(
+        case.batch, inputs["seqused_kv"], case.cmp_ratio, WINDOW, indices
+    )
+    for replacement in (None, indices[:, :, :128].contiguous()):
+        with pytest.raises(ValueError, match="sparse index list|topk"):
+            flaggems_vllm.sparse_attn_sharedkv(
+                **dict(inputs, cmp_sparse_indices=replacement), schedule=schedule
+            )
+
+
+@npu_only
+@pytest.mark.sparse_attn_sharedkv_fp8
+def test_sparse_attn_sharedkv_fp8_metadata_matches_cache_addressing():
+    inputs, _ = make_inputs(CASES[1], flaggems_vllm.device)
+    with pytest.raises(TypeError, match="ori_block_table must be int32"):
+        flaggems_vllm.sparse_attn_sharedkv(
+            **dict(inputs, ori_block_table=inputs["ori_block_table"].long())
+        )
+    with pytest.raises(ValueError, match="seqused_kv"):
+        flaggems_vllm.sparse_attn_sharedkv(
+            **dict(inputs, seqused_kv=inputs["seqused_kv"][:-1])
+        )
+
+
+@npu_only
 @torch.inference_mode()
 @pytest.mark.sparse_attn_sharedkv_fp8
 def test_sparse_attn_sharedkv_fp8_empty_batch():

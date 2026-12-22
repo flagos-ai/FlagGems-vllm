@@ -78,8 +78,10 @@ _SHAREDKV_LAUNCH_OPTIONS = {
 
 def _compressed_extent(cmp_ratio, cmp_block_table, max_model_len):
     """Compressed positions a CFA call addresses, rounded up to a tile."""
-    if cmp_ratio <= 1 or cmp_block_table is None:
+    if cmp_ratio <= 1:
         return 0
+    if cmp_block_table is None or cmp_block_table.ndim != 2:
+        raise ValueError("CFA requires a rank-2 cmp_block_table.")
     extent = cmp_block_table.shape[1] * PAGE
     if max_model_len:
         extent = min(extent, -(-int(max_model_len) // int(cmp_ratio)))
@@ -347,6 +349,9 @@ class DecodeSchedule:
         self.max_tokens = max_tokens
         self.tile_n = tile_n
         self.seqused = seqused_kv
+        # Inference tensors have no version counter. Their lengths must stay
+        # immutable for the lifetime of the schedule, including graph replays.
+        self.length_version = None if seqused_kv.is_inference() else seqused_kv._version
         fields = [
             torch.empty((batch,), dtype=torch.int32, device=device) for _ in range(5)
         ]
@@ -481,6 +486,7 @@ def _validate_live_inputs(
     ori_block_table: torch.Tensor,
     cmp_block_table: Optional[torch.Tensor],
     cmp_sparse_indices: Optional[torch.Tensor],
+    max_model_len: Optional[int],
 ):
     """Validate live per-layer block tables and sparse indices against schedule."""
     if ori_block_table.dim() != 2 or ori_block_table.shape[0] != schedule.batch:
@@ -494,19 +500,22 @@ def _validate_live_inputs(
             raise ValueError("cmp_block_table must have at least one column.")
     if (cmp_sparse_indices is not None) != schedule.has_indices:
         raise ValueError("schedule sparse-index mode does not match inputs.")
-    indices = cmp_sparse_indices
-    if indices is not None:
-        if (
-            indices.shape[-1] != schedule.topk
-            or indices.numel() != schedule.batch * schedule.topk
+    if cmp_sparse_indices is None:
+        if schedule.topk != _compressed_extent(
+            schedule.cmp_ratio, cmp_block_table, max_model_len
         ):
             raise ValueError(
-                "cmp_sparse_indices must have shape [batch, 1, topk] or [batch, topk] matching schedule."
+                "Compressed capacity changed. Rebuild the decode schedule."
             )
-        indices = indices.reshape(schedule.batch, schedule.topk)
-        if not indices.is_contiguous():
-            raise ValueError("cmp_sparse_indices must be contiguous.")
-    return indices
+        return None
+    if cmp_sparse_indices.shape not in (
+        (schedule.batch, schedule.topk),
+        (schedule.batch, 1, schedule.topk),
+    ):
+        raise ValueError(
+            "cmp_sparse_indices must have shape [batch, 1, topk] or [batch, topk] matching schedule."
+        )
+    return cmp_sparse_indices.view(schedule.batch, schedule.topk)
 
 
 def plan(
@@ -518,7 +527,13 @@ def plan(
     cmp_block_table: Optional[torch.Tensor] = None,
     max_model_len: Optional[int] = None,
 ) -> DecodeSchedule:
-    """Build reusable length/shape scheduling metadata for one decode step."""
+    """Build a schedule for one decode step. Keep seqused_kv unchanged across layers."""
+    if batch <= 0 or seqused_kv.shape != (batch,) or not seqused_kv.is_contiguous():
+        raise ValueError("seqused_kv must be a contiguous vector of batch lengths.")
+    if seqused_kv.dtype != torch.int32:
+        raise TypeError("seqused_kv must be int32.")
+    if window != PAGE:
+        raise ValueError(f"Packed FP8 decode requires a {PAGE}-token window.")
     selected = cmp_sparse_indices is not None
     topk = (
         int(cmp_sparse_indices.shape[-1])
@@ -567,14 +582,11 @@ def _dispatch(
     ori_block_table,
     cmp_kv,
     cmp_block_table,
-    cmp_sparse_indices,
+    indices,
     sinks,
     softmax_scale,
     schedule,
 ):
-    indices = _validate_live_inputs(
-        schedule, ori_block_table, cmp_block_table, cmp_sparse_indices
-    )
     win_i64 = ori_kv.view(torch.int64).reshape(-1)
     ori_cols = int(ori_block_table.shape[1])
     single_pool = schedule.cmp_ratio <= 1
@@ -731,6 +743,8 @@ def _check(q, caches, tensors, cmp_ratio, mask_modes, window, layouts, lse):
     for name, value in tensors.items():
         if value is None:
             continue
+        if name not in ("q", "sinks") and value.dtype != torch.int32:
+            raise TypeError(f"{name} must be int32.")
         if value.device != q.device:
             raise ValueError(f"{name} must be on the same device as Q.")
         if not value.is_contiguous():
@@ -806,7 +820,11 @@ def sparse_attn_sharedkv_fp8(
         (layout_q, layout_kv),
         return_softmax_lse,
     )
+    if cu_seqlens_q.ndim != 1:
+        raise ValueError("cu_seqlens_q must be a vector of batch + 1 offsets.")
     batch = cu_seqlens_q.numel() - 1
+    if seqused_kv.shape != (batch,):
+        raise ValueError("seqused_kv must contain one length per request.")
     if q.shape[0] != batch:
         raise NotImplementedError(
             "The FP8 path serves decode only: one query token per request."
@@ -820,29 +838,47 @@ def sparse_attn_sharedkv_fp8(
     scale = (
         DEFAULT_SOFTMAX_SCALE if softmax_scale in (0, None) else float(softmax_scale)
     )
-    if cmp_ratio > 1 and cmp_sparse_indices is not None:
-        if cmp_sparse_indices.dtype != torch.int32:
-            raise TypeError("cmp_sparse_indices must be int32.")
-        if cmp_sparse_indices.shape[0] != batch:
-            raise ValueError("cmp_sparse_indices must have one row per request.")
-    if schedule is None:
-        schedule = plan(
-            batch,
-            seqused_kv,
-            cmp_ratio,
-            ori_win_left + 1,
-            cmp_sparse_indices,
-            cmp_block_table,
-            max_model_len,
+    if cmp_sparse_indices is not None and cmp_sparse_indices.ndim not in (2, 3):
+        raise ValueError("cmp_sparse_indices must have rank 2 or 3.")
+    if schedule is not None and (
+        schedule.batch != batch
+        or schedule.device != q.device
+        or schedule.cmp_ratio != cmp_ratio
+        or schedule.window != ori_win_left + 1
+        or schedule.seqused is not seqused_kv
+        or (
+            schedule.length_version is not None
+            and schedule.length_version != seqused_kv._version
+        )
+    ):
+        raise ValueError(
+            "Rebuild the decode schedule for the current lengths and mode."
         )
     with torch.npu.device(q.device.index):
+        if schedule is None:
+            schedule = plan(
+                batch,
+                seqused_kv,
+                cmp_ratio,
+                ori_win_left + 1,
+                cmp_sparse_indices,
+                cmp_block_table,
+                max_model_len,
+            )
+        indices = _validate_live_inputs(
+            schedule,
+            ori_block_table,
+            cmp_block_table,
+            cmp_sparse_indices,
+            max_model_len,
+        )
         out = _dispatch(
             q,
             ori_kv,
             ori_block_table,
             cmp_kv,
             cmp_block_table,
-            cmp_sparse_indices,
+            indices,
             sinks,
             scale,
             schedule,

@@ -437,8 +437,15 @@ def _make_coprime_indices(
 
 
 def _ascend_sparse_inputs(shape, dtype):
+    if len(shape) not in (7, 10):
+        raise ValueError(f"Expected 7 or 10 fields for sparse MLA, got {shape}")
     s_q, h_q, d_qk, s_kv, h_kv, topk, d_v = shape[:7]
     sink, length, seed = shape[7:] if len(shape) == 10 else (False, False, 0)
+    if sink or length:
+        raise ValueError(
+            "The Ascend BF16 baseline cannot match attn_sink or topk_length "
+            f"for shape {shape}"
+        )
     if h_kv != 1 or d_v != 512 or d_qk not in (512, 576):
         raise ValueError(f"Unsupported Ascend sparse MLA shape: {shape}")
     rope_dim = d_qk - 512
@@ -472,17 +479,6 @@ def _ascend_sparse_inputs(shape, dtype):
             native_kr[start:end, :, 0] = (rc.float() * sc).to(dtype)
 
     indices = _make_coprime_indices(s_q, s_kv, topk, seed, device)
-    attn_sink = None
-    if sink:
-        attn_sink = torch.randn((h_q,), dtype=torch.float32, device=device)
-    topk_length = (
-        torch.randint(
-            0, max(topk + 1, 64), (s_q,), dtype=torch.int32, device=device
-        ).clamp_max(topk)
-        if length
-        else None
-    )
-
     q_bf = (q_nope[:, 0].float() * q_scale[:, 0]).to(dtype).contiguous()
     if rope_dim:
         qr_bf = (q_rope[:, 0].float() * q_scale[:, 0]).to(dtype).contiguous()
@@ -501,8 +497,6 @@ def _ascend_sparse_inputs(shape, dtype):
         k_scale,
         indices,
         scale,
-        attn_sink,
-        topk_length,
     )
     native_args = (q_bf, native_k, native_k, indices, scale)
     native_kwargs = dict(

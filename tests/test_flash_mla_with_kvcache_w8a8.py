@@ -239,12 +239,12 @@ def vllm_reference(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs)
     )
 
 
-def assert_w8a8_output_close(output, reference):
+def assert_w8a8_output_close(output, reference, *, atol=0.15):
     # vLLM tests/v1/attention/test_mla_backends.py uses this tolerance for
     # FP8 attention output. Apply it to W8A8 outputs only, never to LSE.
     assert torch.isfinite(output).all(), "Non-finite W8A8 output"
     assert torch.isfinite(reference).all(), "Non-finite W8A8 reference"
-    gems_assert_close(output, reference, output.dtype, atol=0.15, rtol=0.01)
+    gems_assert_close(output, reference, output.dtype, atol=atol, rtol=0.01)
 
 
 def assert_dense_w8a8_close(actual, reference):
@@ -1033,22 +1033,14 @@ def quantize_ascend_dense_int8(x, *, power_of_two=False):
     return integers, rope, scale
 
 
-def assert_lse_close(actual_lse, expected_lse, atol=2e-4):
-    expected_inf = to_reference(
-        expected_lse.masked_fill(torch.isneginf(expected_lse), torch.inf)
+def assert_ascend_dense_close(out, lse, expected, expected_lse, *, atol=0.15):
+    assert out.dtype == torch.bfloat16
+    assert_w8a8_output_close(out.float(), to_reference(expected), atol=atol)
+    # torch.logsumexp returns -inf on empty rows. FlashMLA specifies +inf.
+    expected_lse = expected_lse.masked_fill(torch.isneginf(expected_lse), torch.inf)
+    gems_assert_close(
+        lse, to_reference(expected_lse), torch.float32, atol=2e-4, rtol=1.3e-6
     )
-    if expected_inf.device.type == "cpu":
-        actual_lse = actual_lse.cpu()
-    inf_mask = torch.isinf(expected_inf)
-    gems_assert_equal(torch.isinf(actual_lse), inf_mask)
-    finite_mask = ~inf_mask
-    if finite_mask.any():
-        gems_assert_close(
-            actual_lse[finite_mask],
-            expected_inf[finite_mask],
-            torch.float32,
-            atol=atol,
-        )
 
 
 ASCEND_WINDOW_CASES = (
@@ -1090,10 +1082,7 @@ def test_dense_decode_ascend(seq_q, causal, heads):
     expected, expected_lse = torch_reference(
         query, cache, table, lengths, 512, causal=causal
     )
-    gems_assert_close(
-        actual, to_reference(expected.to(actual.dtype)), actual.dtype, atol=OUTPUT_ATOL
-    )
-    assert_lse_close(lse, expected_lse)
+    assert_ascend_dense_close(actual, lse, expected, expected_lse, atol=OUTPUT_ATOL)
 
     empty_table = torch.empty((batch, 0), dtype=torch.int32, device=device)
     zero_lengths = torch.zeros((batch,), dtype=torch.int32, device=device)
@@ -1107,7 +1096,7 @@ def test_dense_decode_ascend(seq_q, causal, heads):
         atol=OUTPUT_ATOL,
     )
     gems_assert_equal(
-        torch.isinf(empty_lse),
+        torch.isposinf(empty_lse),
         to_reference(torch.ones_like(empty_lse, dtype=torch.bool)),
     )
 
@@ -1138,10 +1127,7 @@ def test_dense_decode_ascend_paged_windows(heads, seq_q, causal):
         query, cache, table, lengths, 512, causal=causal
     )
     assert actual is out and actual_lse is lse
-    gems_assert_close(
-        out, to_reference(expected.to(out.dtype)), out.dtype, atol=WINDOW_ATOL
-    )
-    assert_lse_close(lse, expected_lse)
+    assert_ascend_dense_close(out, lse, expected, expected_lse, atol=WINDOW_ATOL)
 
 
 @pytest.mark.flash_mla_with_kvcache_w8a8
@@ -1173,10 +1159,7 @@ def test_dense_decode_ascend_peaked_and_outlier_scale():
         softmax_scale=0.00056,
         causal=True,
     )
-    gems_assert_close(
-        actual, to_reference(expected.to(actual.dtype)), actual.dtype, atol=0.5
-    )
-    assert_lse_close(lse, expected_lse)
+    assert_ascend_dense_close(actual, lse, expected, expected_lse)
 
     k.zero_()
     k[:, :, 0, 1] = 100
@@ -1194,10 +1177,7 @@ def test_dense_decode_ascend_peaked_and_outlier_scale():
         512,
         causal=True,
     )
-    gems_assert_close(
-        actual_s, to_reference(expected_s.to(actual_s.dtype)), actual_s.dtype, atol=0.1
-    )
-    assert_lse_close(lse_s, expected_lse_s)
+    assert_ascend_dense_close(actual_s, lse_s, expected_s, expected_lse_s, atol=0.1)
 
 
 @pytest.mark.flash_mla_with_kvcache_w8a8
@@ -1239,7 +1219,4 @@ def test_dense_decode_ascend_split_kv(splits):
         causal=True,
     )
     assert result[0] is out and result[1] is lse
-    gems_assert_close(
-        out, to_reference(expected.to(out.dtype)), out.dtype, atol=OUTPUT_ATOL
-    )
-    assert_lse_close(lse, logs)
+    assert_ascend_dense_close(out, lse, expected, logs, atol=OUTPUT_ATOL)

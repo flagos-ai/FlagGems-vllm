@@ -67,7 +67,6 @@ if IS_ASCEND_SPARSE_MODULE:
 else:
     ASCEND_INT8_SPARSE = False
 ASCEND_OUTPUT_ATOL = 1e-2
-ASCEND_OUTPUT_RTOL = 1.6e-2
 ASCEND_LSE_ATOL = 2e-4
 
 if MTHREADS_FP8_MLA:
@@ -1503,7 +1502,7 @@ def torch_sparse_int8_reference(
     rope_dim = q_rope.shape[-1]
     scale = (dim + rope_dim) ** -0.5 if softmax_scale is None else float(softmax_scale)
     device = q_nope.device
-    out = torch.zeros((batch, q_len, heads, dim), dtype=torch.bfloat16, device=device)
+    out = torch.zeros((batch, q_len, heads, dim), dtype=torch.float32, device=device)
     lse = torch.full(
         (batch, heads, q_len), float("inf"), dtype=torch.float32, device=device
     )
@@ -1524,10 +1523,7 @@ def torch_sparse_int8_reference(
         topk_length.reshape(rows).clamp(0, topk) if topk_length is not None else None
     )
 
-    out_flat = torch.zeros((rows, heads, dim), dtype=torch.bfloat16, device=device)
-    lse_flat = torch.full(
-        (rows, heads), float("inf"), dtype=torch.float32, device=device
-    )
+    out_flat = out.view(rows, heads, dim)
     k_chunk = 512
     for r in range(rows):
         req_len = int(tl_flat[r].item()) if tl_flat is not None else topk
@@ -1581,13 +1577,10 @@ def torch_sparse_int8_reference(
             sig = torch.where(attn_sink == float("inf"), 0.0, sig)
             sig = torch.where(attn_sink == -float("inf"), 1.0, sig)
             inv_l = inv_l * sig
-        out_flat[r] = (o_acc * inv_l[:, None]).to(torch.bfloat16)
-        lse_flat[r] = row_lse
+        out_flat[r] = o_acc * inv_l[:, None]
+        lse[r // q_len, :, r % q_len] = row_lse
 
-    return (
-        out_flat.view(batch, q_len, heads, dim),
-        lse_flat.view(batch, q_len, heads).transpose(1, 2).contiguous(),
-    )
+    return out, lse
 
 
 def assert_ascend_sparse_close(actual_out, actual_lse, ref_out, ref_lse):
@@ -1595,25 +1588,11 @@ def assert_ascend_sparse_close(actual_out, actual_lse, ref_out, ref_lse):
     ref_lse = to_reference(ref_lse)
     gems_assert_equal(actual_out.shape == ref_out.shape, True)
     gems_assert_equal(actual_lse.shape == ref_lse.shape, True)
+    assert actual_out.dtype == torch.bfloat16
+    assert_w8a8_output_close(actual_out.float(), ref_out, atol=ASCEND_OUTPUT_ATOL)
     gems_assert_close(
-        actual_out,
-        ref_out,
-        torch.bfloat16,
-        atol=ASCEND_OUTPUT_ATOL,
-        rtol=ASCEND_OUTPUT_RTOL,
+        actual_lse, ref_lse, torch.float32, atol=ASCEND_LSE_ATOL, rtol=0.0
     )
-    actual_lse_cmp = to_cpu(actual_lse, ref_lse)
-    gems_assert_equal(torch.isposinf(actual_lse_cmp), torch.isposinf(ref_lse))
-    gems_assert_equal(torch.isneginf(actual_lse_cmp), torch.isneginf(ref_lse))
-    finite = torch.isfinite(ref_lse)
-    if bool(finite.any().item()):
-        gems_assert_close(
-            actual_lse_cmp[finite],
-            ref_lse[finite],
-            torch.float32,
-            atol=ASCEND_LSE_ATOL,
-            rtol=0.0,
-        )
 
 
 @pytest.mark.flash_mla_sparse_fwd_w8a8
