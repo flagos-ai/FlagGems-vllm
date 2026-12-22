@@ -1,12 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 FlagOS Contributors
-"""Stride-aware writes into unquantized paged K/V views on Sunrise."""
+"""Stride-aware writes into unquantized paged K/V views.
+
+vLLM derives the FlashAttention K/V caches as views of one combined buffer
+(``[blocks, slots, heads, 2, head_size]``), so the inner strides of those views
+are not the contiguous ``heads * head_size`` / ``head_size`` pair.  The
+contiguous writer cannot address such a view; this writer takes every source
+and destination stride from the tensors themselves and therefore covers both
+the plain contiguous layout and the combined-buffer views.
+"""
 
 import logging
 
 import torch
 import triton
 import triton.language as tl
+
+from flaggems_vllm.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 _FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
@@ -55,14 +65,12 @@ def reshape_and_cache_flash_strided(
 ) -> None:
     """Write [tokens, heads, dim] inputs to [blocks, slots, heads, dim] views.
 
-    This PTPU operator supports independent source and cache strides, including
+    This operator supports independent source and cache strides, including
     combined K/V storage. The current device must own the tensors. Each
     nonnegative slot must be unique and in range, and its output elements must
     not overlap any other destination or input. Negative slots are padding.
     Only the token rows covered by the contiguous slot mapping are read.
     """
-    if key.device.type != "ptpu":
-        raise NotImplementedError("Strided Flash KV writes require Sunrise PTPU")
     if key.ndim != 3 or value.shape != key.shape:
         raise ValueError("Key and value must have equal [tokens, heads, dim] shapes")
     if (
@@ -93,19 +101,29 @@ def reshape_and_cache_flash_strided(
         return
 
     logger.debug("GEMS RESHAPE_AND_CACHE_FLASH_STRIDED")
-    # Retain the fixed PTPU launch used by the native graph path.
-    _write_kv_cache[(slot_mapping.numel(), key.shape[1])](
-        key,
-        value,
-        key_cache,
-        value_cache,
-        slot_mapping,
-        *key.stride(),
-        *value.stride(),
-        *key_cache.stride(),
-        *value_cache.stride(),
-        HEAD_SIZE=key.shape[2],
-        BLOCK_SIZE=key_cache.shape[1],
-        WIDTH=triton.next_power_of_2(key.shape[2]),
-        num_warps=4,
-    )
+    # Fixed launch shape: one program per (token, head).
+    grid = (slot_mapping.numel(), key.shape[1])
+
+    def _launch():
+        _write_kv_cache[grid](
+            key,
+            value,
+            key_cache,
+            value_cache,
+            slot_mapping,
+            *key.stride(),
+            *value.stride(),
+            *key_cache.stride(),
+            *value_cache.stride(),
+            HEAD_SIZE=key.shape[2],
+            BLOCK_SIZE=key_cache.shape[1],
+            WIDTH=triton.next_power_of_2(key.shape[2]),
+            num_warps=4,
+        )
+
+    if key.device.type == "ptpu":
+        # Preserve the fixed PTPU launch used by the native graph path.
+        _launch()
+    else:
+        with torch_device_fn.device(key.device):
+            _launch()

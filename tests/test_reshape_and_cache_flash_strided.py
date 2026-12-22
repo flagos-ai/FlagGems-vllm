@@ -10,7 +10,7 @@ import flaggems_vllm
 
 pytestmark = pytest.mark.skipif(
     flaggems_vllm.device != "ptpu",
-    reason="The strided Flash cache writer targets Sunrise PTPU",
+    reason="This legacy test exercises the Sunrise PTPU graph runtime",
 )
 
 _NUM_BLOCKS, _BLOCK_SIZE, _HEADS, _HEAD_DIM = 2, 16, 2, 24
