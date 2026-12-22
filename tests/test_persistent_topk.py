@@ -438,9 +438,7 @@ def test_persistent_topk_data_distributions(lengths_list, dist):
 def test_persistent_topk_mid_tie_group():
     """33..64-way ties must fill every remaining top-k slot on MetaX."""
     rows, cols, length, topk = 80, 2048, 541, 512
-    logits = torch.full(
-        (rows, cols), float("-inf"), dtype=torch.float32, device=device
-    )
+    logits = torch.full((rows, cols), float("-inf"), dtype=torch.float32, device=device)
     values = torch.cat(
         (
             torch.arange(1, 507, dtype=torch.float32, device=device),
