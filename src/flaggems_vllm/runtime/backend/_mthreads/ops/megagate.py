@@ -17,12 +17,15 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from threading import Lock
 
 import torch
 
 from flaggems_vllm.runtime import torch_device_fn
+
+logger = logging.getLogger(__name__)
 
 
 class UnpreparedShapeError(RuntimeError):
@@ -255,6 +258,7 @@ def megagate(
     routed_scaling_factor: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Project and route one prepared MUSA shape."""
+    logger.debug("GEMS_MTHREADS MEGAGATE")
     if not isinstance(context, MegaGateContext):
         raise TypeError("context must be a MUSA MegaGateContext")
     tokens, device = _validate(
