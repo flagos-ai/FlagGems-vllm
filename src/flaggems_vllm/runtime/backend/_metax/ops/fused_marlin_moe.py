@@ -185,16 +185,23 @@ def sum_routes(routed, output):
     """
     num_tokens, top_k, width = routed.shape
     if output.is_contiguous():
+        # Marlin has already weighted the routes. Match moe_sum's unmasked
+        # launch by reusing the input for both unused router pointers.
         _qwen_moe_sum_kernel[(num_tokens, triton.cdiv(width, 2048))](
             routed,
             output,
-            routed,
-            0,
-            0,
-            num_tokens,
-            width,
+            router_weights_ptr=routed,
+            router_weights_stride_token=0,
+            router_weights_stride_topk=0,
+            router_ids_ptr=routed,
+            router_ids_stride_token=0,
+            router_ids_stride_topk=0,
+            num_experts=0,
+            num_tokens=num_tokens,
+            hidden_size=width,
             TOPK=top_k,
             APPLY_ROUTER_WEIGHT=False,
+            MASKED=False,
             BLOCK_SIZE=2048,
             num_warps=8,
         )
