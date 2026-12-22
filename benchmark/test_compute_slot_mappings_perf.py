@@ -90,7 +90,7 @@ def _torch_ref(num, maxtok, qsl, nreq, pos, btab, bs):
         torch.arange(nreq, device=qsl.device), qsl[1:] - qsl[:-1]
     )
     p = pos.to(torch.int64)
-    if flaggems_vllm.vendor_name == "enflame":
+    if flaggems_vllm.vendor_name == "enflame" or flaggems_vllm.vendor_name == "ascend":
         n = min(num, maxtok)
         out[:n] = btab[rows[:n], p[:n] // bs].to(torch.int64) * bs + (p[:n] % bs)
         return out
