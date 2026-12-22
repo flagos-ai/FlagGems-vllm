@@ -26,8 +26,8 @@ from triton.language import core
 from triton.language.extra.musa import libdevice
 from triton.tools.tensor_descriptor import TensorDescriptor
 
-# FlagTree 0.7.0 infers routing layouts. Newer MP31 compilers also
-# support explicit subwarp layouts and vectorized reduction options.
+# Newer MP31 compilers support sliced layout hints and vectorized reductions.
+# FlagTree 0.7.0 can assign the layout to the full logits and winner tiles.
 _VECTOR_OPTIONS = {
     "canonicalize_lane_shuffles": True,
     "mp31_vector_arithmetic": True,
@@ -119,6 +119,20 @@ def _load_tiles(
 
 
 @triton.jit
+def _projection_offsets(N: tl.constexpr, M: tl.constexpr, LEGACY: tl.constexpr):
+    if LEGACY:
+        # Keep the transposed store ranges distinct from the routing ranges.
+        # FlagTree 0.7.0 otherwise merges them before assigning slice layouts
+        # and uses the same value on incompatible axes.
+        experts = tl.arange(N, 2 * N) - N
+        rows = tl.arange(M, 2 * M) - M
+    else:
+        experts = tl.arange(0, N)
+        rows = tl.arange(0, M)
+    return experts[:, None] + rows[None, :] * N
+
+
+@triton.jit
 def _project(
     reader,
     Scratch,
@@ -159,12 +173,12 @@ def _project(
     # Match GateLinear's BF16 output before doing the FP32 routing math.
     # The barrier covers only the consumer warps that share these logits.
     ptr = tle.gpu.local_ptr(Scratch, (0,))
-    offs = tl.arange(0, N)[:, None] + tl.arange(0, M)[None, :] * N
+    offs = _projection_offsets(N, M, LAYOUT is None)
     tl.store(ptr + offs, acc.to(tl.bfloat16))
 
     if EXTRA:
         ptr2 = tle.gpu.local_ptr(Scratch2, (0,))
-        offs2 = tl.arange(0, N)[:, None] + tl.arange(0, EXTRA)[None, :] * N
+        offs2 = _projection_offsets(N, EXTRA, LAYOUT is None)
         tl.store(ptr2 + offs2, acc2.to(tl.bfloat16))
 
     tle.gpu.barrier_arrive(done, phaseIdx=0)
@@ -173,6 +187,13 @@ def _project(
     B: tl.constexpr = WARPS * ROWS_PER_WARP
     LANES: tl.constexpr = 32 // ROWS_PER_WARP
     off = tl.arange(0, B)[:, None] * N + tl.arange(0, N)[None, :]
+    # Keep each row within a warp. An inferred cross-warp reduction can
+    # reuse shared memory while other consumer warps still read it.
+    ROUTE_LAYOUT: tl.constexpr = (
+        LAYOUT
+        if LAYOUT is not None
+        else tle.gpu.BlockEncoding([1, 1], [1, 32], [WARPS, 1], [1, 0])
+    )
     experts = tl.arange(0, N)
     lanes = tl.arange(0, LANES)
     row_indices = tl.arange(0, B)
@@ -195,8 +216,7 @@ def _project(
         if LAYOUT is not None:
             addresses = tle.gpu.set_layout(addresses, LAYOUT)
         logits = tl.load(addresses)
-        if LAYOUT is not None:
-            logits = tle.gpu.set_layout(logits, LAYOUT)
+        logits = tle.gpu.set_layout(logits, ROUTE_LAYOUT)
         x = logits.to(tl.float32)
         if MODE == "softmax":
             # Sort BF16 by signed value, then prefer the lower expert index.
@@ -216,8 +236,7 @@ def _project(
                 | ((x.to(tl.int32, bitcast=True) >> 16) & 65535)
             ).to(tl.float32)
         win = tl.full((B, LANES), 0, tl.int32)
-        if LAYOUT is not None:
-            win = tle.gpu.set_layout(win, LAYOUT)
+        win = tle.gpu.set_layout(win, ROUTE_LAYOUT)
         for pick in tl.static_range(TOP):
             if MODE == "softmax":
                 item = tl.max(keys, 1)
