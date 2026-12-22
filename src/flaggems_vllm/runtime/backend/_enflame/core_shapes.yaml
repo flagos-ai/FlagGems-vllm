@@ -193,6 +193,28 @@ dsv41_o_proj:
     - [1024, 1, 8, 1024]
   shape_desc: "num_tokens, n_groups, heads_per_group, o_lora_rank"
 
+dsv4_topk:
+  shapes:
+    - [32, 256]
+    - [64, 256]
+    - [128, 256]
+    - [256, 256]
+    - [512, 256]
+    - [1024, 256]
+    - [2048, 256]
+    - [4096, 256]
+    - [8192, 256]
+    - [32, 384]
+    - [64, 384]
+    - [128, 384]
+    - [256, 384]
+    - [512, 384]
+    - [1024, 384]
+    - [2048, 384]
+    - [4096, 384]
+    - [8192, 384]
+  shape_desc: "tokens, experts"
+
 single_dim_shapes: &single_dim_shapes
   shapes:
     - [64]
