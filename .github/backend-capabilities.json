@@ -50,6 +50,8 @@
     },
     "metax-maca3810": {
       "tests_allow": [
+        "tests/test_paged_prefix_window_attention.py",
+        "tests/test_paged_causal_attention.py",
         "tests/test_cooperative_topk.py",
         "tests/test_fused_qk_rmsnorm_rope_gate.py",
         "tests/test_fused_qk_norm_rope.py",
@@ -58,6 +60,8 @@
       ],
       "benchmarks_enabled": true,
       "benchmarks_allow": [
+        "benchmark/test_paged_prefix_window_attention.py",
+        "benchmark/test_paged_causal_attention.py",
         "benchmark/test_cooperative_topk.py",
         "benchmark/test_fused_qk_rmsnorm_rope_gate.py",
         "benchmark/test_fused_qk_norm_rope.py",
