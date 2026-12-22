@@ -321,15 +321,12 @@ jobs:
   python-op:
     name: python-op (nvidia tests and benchmarks)
     needs: preprocess
-    # Default: never execute fork-controlled code on the persistent H20 runner.
-    # Maintainers may opt in a fork PR with the write-gated `ci/nvidia` label
-    # (same trust model as `ci/all-vendors`).
+    # Fork pull requests are allowed on H20 (gated by repository-level GitHub
+    # Actions fork-approval settings); dependabot[bot] remains excluded.
     if: >-
       needs.preprocess.outputs.should_run == 'true'
       && (github.event_name != 'pull_request'
-          || (github.event.pull_request.user.login != 'dependabot[bot]'
-              && (github.event.pull_request.head.repo.full_name == github.repository
-                  || contains(fromJSON(needs.preprocess.outputs.labels), 'ci/nvidia'))))
+          || github.event.pull_request.user.login != 'dependabot[bot]')
     uses: ./.github/workflows/backend-test.yaml
     with:
       backend: nvidia-cuda133
@@ -562,9 +559,14 @@ jobs:
         shell: bash --login -e -o pipefail {0}
         env: ${{ fromJSON(matrix.test_env) }}
         run: |
-          python3 tools/run_ci_targets.py \
-            --backend "${BACKEND}" \
+          args=(
+            --backend "${BACKEND}"
             --capabilities .github/backend-capabilities.json
+          )
+          if [[ "${{ matrix.require_tests }}" == "true" ]]; then
+            args+=(--require-approved-tests)
+          fi
+          python3 tools/run_ci_targets.py "${args[@]}"
 
   # Gate job: the only check that should be required in branch protection.
   # Individual jobs above are skipped for many PRs (label- and path-gated), so
@@ -595,9 +597,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           NVIDIA_RUN_ALLOWED: >-
             ${{ github.event_name != 'pull_request'
-                || (github.event.pull_request.user.login != 'dependabot[bot]'
-                    && (github.event.pull_request.head.repo.full_name == github.repository
-                        || contains(fromJSON(needs.preprocess.outputs.labels), 'ci/nvidia'))) }}
+                || github.event.pull_request.user.login != 'dependabot[bot]' }}
           NON_NVIDIA_RUN_ALLOWED: >-
             ${{ github.event_name != 'pull_request'
                 || github.event.pull_request.user.login != 'dependabot[bot]' }}

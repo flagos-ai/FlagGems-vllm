@@ -297,7 +297,7 @@ Reading order for op work: `workflow.md` → `optimization.md` → `deep_opt.md`
    `.github/workflows/backend-test.yaml` as the other backends (setup via
    `tools/setup.sh`, GPU check, preflight), after select targets:
    `pytest -q <selected> --quick` and `pytest -q <benchmarks> --level core`.
-   Fork PRs only reach H20 with the `ci/nvidia` label.
+   Fork PRs also run on H20 (excluding `dependabot[bot]`).
 4. **unittest-required** — gate job (named as in FlagGems) that fails when an
    expected accelerator job failed or was skipped. Require this one in branch
    protection, not the individual jobs. `tools/ci_checks/check_workflow_policy.py`
