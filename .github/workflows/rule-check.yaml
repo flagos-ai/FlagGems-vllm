@@ -223,12 +223,20 @@ jobs:
 
       # Ported from FlagGems: tests and benchmarks must reach ops via
       # flaggems_vllm.<name> so backend overrides are not bypassed.
+      # Checked incrementally against PR added lines (no default allowlist).
       # Opt out per line with '# noqa: flaggems_vllm_dispatch'.
       - name: Check tests and benchmarks for direct ops imports
         id: check-direct-ops-imports
         if: github.event_name == 'pull_request'
         continue-on-error: true
-        run: python3 tools/ci_checks/check_direct_ops_imports.py --benchmark-dir benchmark
+        env:
+          PR_TARGET_BASE: ${{ steps.pr-range.outputs.target_base }}
+          PR_HEAD_SHA: ${{ steps.pr-range.outputs.head }}
+        run: |
+          python3 tools/ci_checks/check_direct_ops_imports.py \
+            --benchmark-dir benchmark \
+            --base "${PR_TARGET_BASE}" \
+            --head "${PR_HEAD_SHA}"
 
       # Ported from FlagGems: only operator functions touched by the PR must
       # have logger.debug("GEMS[_VENDOR[_MODEL]] <OP_ID>"); legacy ops without
