@@ -1183,14 +1183,14 @@ class CiWorkflowPolicyTest(unittest.TestCase):
         self.assertIn(author_guard, non_nvidia_job)
         self.assertNotIn("github.actor != 'dependabot[bot]'", workflow)
 
-    def test_labels_come_from_the_api_after_triage(self):
+    def test_labels_are_computed_from_base_and_api_without_waiting(self):
         repo_root = Path(__file__).resolve().parents[1]
         workflow = (repo_root / ".github/workflows/unittest.yaml").read_text(
             encoding="utf-8"
         )
-        self.assertLess(
-            workflow.index("id: wait-for-triage"), workflow.index("id: get-labels")
-        )
+        self.assertNotIn("id: wait-for-triage", workflow)
+        self.assertIn("baseSha = context.payload.pull_request.base.sha", workflow)
+        self.assertIn("ref: baseSha", workflow)
         self.assertLess(
             workflow.index("id: get-labels"), workflow.index("id: select-backends")
         )

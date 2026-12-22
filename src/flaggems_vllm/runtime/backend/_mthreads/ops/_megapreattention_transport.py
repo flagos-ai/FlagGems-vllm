@@ -12,17 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from pathlib import Path
-
 import triton
 import triton.language as tl
 from triton.language import core
-
-TRANSPORT_EXTERN_LIBS = {
-    "megapreattention_fences": str(
-        Path(__file__).with_name("_megapreattention_fences.ll")
-    )
-}
 
 
 @core.extern

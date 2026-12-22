@@ -110,6 +110,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.megapreattention import (
 from flaggems_vllm.runtime.backend._mthreads.ops.mhc_pre_broadcast import (
     mhc_pre_broadcast,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.mhc_shifted_post_pre import (
+    mhc_shifted_post_pre,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.moe_permute import moe_permute
 from flaggems_vllm.runtime.backend._mthreads.ops.moe_unpermute import moe_unpermute
 from flaggems_vllm.runtime.backend._mthreads.ops.per_token_group_quant_fp8 import (
@@ -136,6 +139,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.run_kda_projection_overlap impo
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.scaled_int8_quant import (
     scaled_int8_quant,
+)
+from flaggems_vllm.runtime.backend._mthreads.ops.silu_mul_per_token_group_quant_fp8_colmajor import (
+    silu_mul_per_token_group_quant_fp8_colmajor,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
     split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
@@ -235,6 +241,7 @@ __all__ = [
     "matmul_persistent",
     "megapreattention",
     "mhc_pre_broadcast",
+    "mhc_shifted_post_pre",
     "moe_permute",
     "moe_unpermute",
     "per_token_group_quant_fp8",
@@ -250,6 +257,7 @@ __all__ = [
     "qwen4_store_qsa_kv_rows",
     "run_kda_projection_overlap",
     "scaled_int8_quant",
+    "silu_mul_per_token_group_quant_fp8_colmajor",
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
     "topk_softplus_sqrt",

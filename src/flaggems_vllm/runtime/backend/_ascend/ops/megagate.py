@@ -41,7 +41,6 @@ def _promote_activation(x, out):
         out,
         count,
         BLOCK=2048,
-        use_bytecode=False,
     )
     return out
 
@@ -73,7 +72,7 @@ def _project_router_tile(
 
 
 @triton.jit
-def _mega_gate_kernel(
+def _megagate_kernel(
     x_ptr,
     weight_ptr,
     bias_ptr,
@@ -188,7 +187,7 @@ def _mega_gate_kernel(
 
 
 @triton.jit
-def _mega_gate_pipelined_kernel(
+def _megagate_pipelined_kernel(
     x_ptr,
     weight_ptr,
     bias_ptr,
@@ -627,7 +626,7 @@ def _validate_gate(x, weight, bias, topk, scoring, groups, top_groups, scale):
     experts, hidden = weight.shape
     assert (
         hidden > 0 and hidden % 128 == 0 and 16 <= experts <= 512 and experts % 16 == 0
-    ), "mega_gate requires H aligned to 128 and E aligned to 16 in [16, 512]"
+    ), "MegaGate requires H aligned to 128 and E aligned to 16 in [16, 512]"
     assert scoring in (
         "sqrtsoftplus",
         "sigmoid",
@@ -1009,7 +1008,7 @@ def _gate_launch_args(
         device=x.device,
     )
     return (
-        _mega_gate_pipelined_kernel if local_pipeline else _mega_gate_kernel,
+        _megagate_pipelined_kernel if local_pipeline else _megagate_kernel,
         (workers,),
         workspace,
         dict(
@@ -1031,7 +1030,6 @@ def _gate_launch_args(
             enable_auto_bind_sub_block=False if use_both_subcores else None,
             enable_sync_block_lock=not hardware_topk,
             disable_auto_inject_block_sync=True,
-            use_bytecode=False,
             **compile_options,
         ),
     )
@@ -1052,12 +1050,12 @@ class _PreparedMegaGate:
             output_dtypes,
         ) = config
         tokens = x.shape[0]
-        output_dtypes = _resolve_output_dtypes(weight, output_dtypes)
+        weights_dtype, ids_dtype = _resolve_output_dtypes(weight, output_dtypes)
         # Expanded scalar templates describe the two fresh, contiguous outputs
         # without retaining full-sized output buffers in a prepared handle.
         self.output_templates = tuple(
             x.new_empty((1,), dtype=dtype).expand(tokens, topk)
-            for dtype in output_dtypes
+            for dtype in (weights_dtype, ids_dtype)
         )
         self.config = config
         self.x_shape = x.shape
@@ -1103,7 +1101,8 @@ class _PreparedMegaGate:
             bias,
             *routing_inputs,
             self.workspace,
-            *output_dtypes,
+            ids_dtype,
+            weights_dtype,
             tokens,
             scale,
         )
@@ -1168,10 +1167,10 @@ class _PreparedMegaGate:
             not aligned or tensor.data_ptr() % 16 == 0
             for aligned, tensor in zip(self.aligned_inputs, tensors)
         ), "MegaGate input alignment differs from prepare"
-        ids = torch.empty_like(
+        weights = torch.empty_like(
             self.output_templates[0], memory_format=torch.contiguous_format
         )
-        weights = torch.empty_like(
+        ids = torch.empty_like(
             self.output_templates[1], memory_format=torch.contiguous_format
         )
         if self.launcher is not None:
@@ -1188,20 +1187,19 @@ class _PreparedMegaGate:
                 *self.launch_scalars,
                 stream=self.stream,
             )
-        return ids, weights
+        return weights, ids
 
 
 def _resolve_output_dtypes(weight, output_dtypes):
     if output_dtypes is None:
-        return (
-            torch.int32 if weight.dtype == torch.float32 else torch.int64
-        ), torch.float32
+        ids_dtype = torch.int32 if weight.dtype == torch.float32 else torch.int64
+        return torch.float32, ids_dtype
     assert (
         isinstance(output_dtypes, tuple)
         and len(output_dtypes) == 2
-        and output_dtypes[0] in (torch.int32, torch.int64)
-        and output_dtypes[1] in (torch.float32, torch.bfloat16)
-    ), "output_dtypes must be (int32 or int64, FP32 or BF16)"
+        and output_dtypes[0] in (torch.float32, torch.bfloat16)
+        and output_dtypes[1] in (torch.int32, torch.int64)
+    ), "output_dtypes must be (FP32 or BF16, int32 or int64)"
     return output_dtypes
 
 
@@ -1213,7 +1211,7 @@ def _gate_outputs(x, topk, dtypes):
     )
 
 
-def prepare_mega_gate(
+def prepare_megagate(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
@@ -1232,7 +1230,7 @@ def prepare_mega_gate(
 ) -> _PreparedMegaGate:
     """Prepare one shape and routing configuration on the current NPU stream.
 
-    logits_dtype and output_dtypes are bound to the handle alongside routing.
+    The handle binds logits_dtype and output_dtypes (weight dtype, ID dtype).
     Input values and storage may change between calls with compatible alignment.
     Prepare a separate handle for each execution stream. Keep the handle alive
     until its captured graphs are reset, and replay them on the prepared stream
@@ -1261,7 +1259,7 @@ def prepare_mega_gate(
     return _PreparedMegaGate(x, weight, bias, routing_inputs, config)
 
 
-def mega_gate(
+def megagate(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
@@ -1279,7 +1277,7 @@ def mega_gate(
     output_dtypes: tuple[torch.dtype, torch.dtype] | None = None,
     prepared: _PreparedMegaGate | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return expert IDs and normalized routing weights.
+    """Return (routing weights, expert IDs) in the common MegaGate order.
 
     V4 projects FP32 activations (or promotes a BF16 activation) with FP32
     router weights. Pass row-aligned input_ids and a [vocab, topk] tid2eid
@@ -1288,12 +1286,12 @@ def mega_gate(
     Input tensors use contiguous ND storage.
 
     logits_dtype selects FP32 (default) or BF16 projection logits before
-    scoring. output_dtypes optionally selects the (ID, weight) storage types
-    for the final stores. The default returns FP32 weights and int32 IDs
-    with FP32 projection weights, or int64 IDs with BF16 projection weights.
+    scoring. output_dtypes follows the return order (weight dtype, ID dtype).
+    By default, routing weights are FP32 and IDs are int32 for FP32 projection
+    weights or int64 for BF16 projection weights.
     Supports sqrtsoftplus, sigmoid and softmax with optional grouped selection.
     Bias changes expert selection while the weights use the unbiased scores.
-    Pass a handle from prepare_mega_gate to reuse its workspace and launcher.
+    Pass a handle from prepare_megagate to reuse its workspace and launcher.
     """
     assert prepared is None or isinstance(
         prepared, _PreparedMegaGate
@@ -1318,7 +1316,7 @@ def mega_gate(
     assert (
         not tokens or driver.active.get_current_device() == x.device.index
     ), "Run MegaGate on the input device"
-    indices, weights = _gate_outputs(
+    weights, indices = _gate_outputs(
         x, topk, _resolve_output_dtypes(weight, output_dtypes)
     )
     if tokens:
@@ -1348,4 +1346,4 @@ def mega_gate(
             IMAGE_LO=image_sentinel_lo,
             **options,
         )
-    return indices, weights
+    return weights, indices

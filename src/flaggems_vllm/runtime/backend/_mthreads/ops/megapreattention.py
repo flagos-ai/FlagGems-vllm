@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
+import logging
 import math
 import os
 from dataclasses import dataclass
@@ -24,10 +26,10 @@ import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm
 import triton
 import triton.language as tl
+from triton.runtime.cache import get_cache_manager
 
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.runtime.backend._mthreads.ops._megapreattention_transport import (
-    TRANSPORT_EXTERN_LIBS,
     _send_shards,
     _wait_chunk,
 )
@@ -48,6 +50,35 @@ try:
     from triton.experimental.tle import is_tle_supported
 except ImportError:
     is_tle_supported = None
+
+
+logger = logging.getLogger(__name__)
+
+# MP31 cannot lower LLVM's generic AtomicFence. Use the same system-scope
+# intrinsics as the MUSA toolkit and link them into the kernel at JIT time.
+_FENCE_IR = """
+declare void @llvm.musa.fence.rel()
+declare void @llvm.musa.fence.acq()
+
+define i32 @megapreattention_release_system(i32 %lane) alwaysinline nounwind {
+  call void @llvm.musa.fence.rel()
+  ret i32 %lane
+}
+
+define i32 @megapreattention_acquire_system(i32 %lane) alwaysinline nounwind {
+  call void @llvm.musa.fence.acq()
+  ret i32 %lane
+}
+"""
+
+
+@lru_cache(maxsize=1)
+def _fence_libs():
+    # FlagTree's extern_libs accepts paths, including for inline LLVM IR.
+    cache = get_cache_manager(hashlib.sha256(_FENCE_IR.encode()).hexdigest())
+    name = "megapreattention_fences.ll"
+    path = cache.get_file(name) or cache.put(_FENCE_IR, name, binary=False)
+    return {"megapreattention_fences": path}
 
 
 _TLE_PRIMITIVES = (
@@ -896,6 +927,7 @@ def megapreattention(
     distinct MegaPreAttentionWorkspace for each concurrent execution lane.
     Reset graphs before collective release_workspace(group, device).
     """
+    logger.debug("GEMS_MTHREADS MEGAPREATTENTION")
     device = hidden.device
     if device.type != "musa" or head_dim != 256 or rotary_dim != 64:
         raise NotImplementedError(
@@ -1090,7 +1122,7 @@ def megapreattention(
                 *params,
                 num_warps=warps,
                 num_stages=1,
-                extern_libs=TRANSPORT_EXTERN_LIBS,
+                extern_libs=_fence_libs(),
                 # MP31 LLC optimizations can miscompile multi-stage TLE pipes.
                 **({"enable_llc_opt": False} if pipelined else {}),
             )

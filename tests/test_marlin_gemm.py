@@ -348,8 +348,13 @@ class _TorchMarlinHelpers:
         gs = size_k if group_size == -1 else group_size
         grouped = w.reshape(-1, gs, size_n).permute(1, 0, 2).reshape(gs, -1)
 
-        max_val = grouped.max(dim=0, keepdim=True).values
-        min_val = grouped.min(dim=0, keepdim=True).values
+        if flaggems_vllm.vendor_name == "enflame":
+            # torch_gcu max/min dim aborts for fp16/bf16 with int64 indices.
+            max_val = torch.amax(grouped, dim=0, keepdim=True)
+            min_val = torch.amin(grouped, dim=0, keepdim=True)
+        else:
+            max_val = grouped.max(dim=0, keepdim=True).values
+            min_val = grouped.min(dim=0, keepdim=True).values
         if zero_points:
             w_s = (max_val - min_val).clamp(min=1e-5) / 15.0
             w_zp = torch.round((min_val / w_s).abs()).clamp(0, 15).int()

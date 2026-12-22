@@ -150,25 +150,41 @@ def _make_inputs(
     block_size=BLOCK_SIZE,
 ):
     device = _DEVICE
-    generator = torch.Generator(device=device).manual_seed(seed)
+    if flaggems_vllm.vendor_name == "enflame":
+        # GCU aborts on the int64 randperm path and its CPU fallback rejects a
+        # gcu generator, so sample the random inputs on CPU and move them over.
+        generator = torch.Generator(device="cpu").manual_seed(seed)
+        rand_device = "cpu"
+    else:
+        generator = torch.Generator(device=device).manual_seed(seed)
+        rand_device = device
     positions = torch.randint(
-        max_pos, (tokens,), generator=generator, device=device, dtype=torch.int64
+        max_pos, (tokens,), generator=generator, device=rand_device, dtype=torch.int64
     )
     q_pe = torch.randn(
-        (tokens, heads, rope_dim), generator=generator, device=device
+        (tokens, heads, rope_dim), generator=generator, device=rand_device
     ).to(dtype)
-    k_pe = torch.randn((tokens, 1, rope_dim), generator=generator, device=device).to(
-        dtype
+    k_pe = torch.randn(
+        (tokens, 1, rope_dim), generator=generator, device=rand_device
+    ).to(dtype)
+    kv_c = torch.randn(
+        (tokens, KV_LORA_RANK), generator=generator, device=rand_device
+    ).to(dtype)
+    angle = torch.randn(
+        (max_pos, rope_dim // 2), generator=generator, device=rand_device
     )
-    kv_c = torch.randn((tokens, KV_LORA_RANK), generator=generator, device=device).to(
-        dtype
-    )
-    angle = torch.randn((max_pos, rope_dim // 2), generator=generator, device=device)
     cos_sin_cache = torch.cat((angle.cos(), angle.sin()), -1).to(dtype)
     capacity = num_blocks * block_size
-    slots = torch.randperm(capacity, generator=generator, device=device)[:tokens].to(
-        torch.int64
-    )
+    slots = torch.randperm(capacity, generator=generator, device=rand_device)[
+        :tokens
+    ].to(torch.int64)
+    if flaggems_vllm.vendor_name == "enflame":
+        positions = positions.to(device)
+        q_pe = q_pe.to(device)
+        k_pe = k_pe.to(device)
+        kv_c = kv_c.to(device)
+        cos_sin_cache = cos_sin_cache.to(device)
+        slots = slots.to(device)
     for i in range(padded):
         slots[i] = -1
     if kv_cache_dtype == "auto":
@@ -184,7 +200,9 @@ def _make_inputs(
             device=device,
             dtype=torch.uint8,
         )
-        scale = (torch.rand(1, generator=generator, device=device) + 1.0).float()
+        scale = (torch.rand(1, generator=generator, device=rand_device) + 1.0).float()
+        if flaggems_vllm.vendor_name == "enflame":
+            scale = scale.to(device)
     return (
         positions,
         q_pe,
