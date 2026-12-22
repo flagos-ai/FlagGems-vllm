@@ -27,6 +27,7 @@ import functools
 from contextlib import contextmanager
 from dataclasses import dataclass
 from math import isfinite, prod
+from typing import Any, Callable, NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -106,17 +107,46 @@ def _has_triton_launch_hooks() -> bool:
     )
 
 
-def _pack_compiled_launcher(compiled, grid, tail_args, constants):
+class _FastKernelHandle(NamedTuple):
+    """Pre-unpacked Triton ``CompiledKernel.run`` dispatch handle.
+
+    Relies on Triton's positional ``CompiledKernel.run`` signature:
+    ``run(grid_x, grid_y, grid_z, stream, function, packed_metadata,
+    launch_metadata, launch_enter_hook, launch_exit_hook, *args)``.
+    """
+
+    run: Callable[..., Any]
+    grid_x: int
+    grid_y: int
+    grid_z: int
+    function: Any
+    packed_metadata: Any
+
+
+class _CompiledLauncher(NamedTuple):
+    runner: Callable[..., Any]
+    fast: _FastKernelHandle | None
+    fixed_args: tuple[Any, ...]
+
+
+def _pack_compiled_launcher(compiled, grid, tail_args, constants) -> _CompiledLauncher:
     runner = compiled[grid]
     fixed_args = (*tail_args, *constants)
     run_fn = getattr(compiled, "run", None)
     fn_handle = getattr(compiled, "function", None)
     packed_metadata = getattr(compiled, "packed_metadata", None)
     if callable(run_fn) and fn_handle is not None and packed_metadata is not None:
-        fast = (run_fn, grid[0], grid[1], grid[2], fn_handle, packed_metadata)
+        fast = _FastKernelHandle(
+            run=run_fn,
+            grid_x=grid[0],
+            grid_y=grid[1],
+            grid_z=grid[2],
+            function=fn_handle,
+            packed_metadata=packed_metadata,
+        )
     else:
         fast = None
-    return (runner, fast, fixed_args)
+    return _CompiledLauncher(runner=runner, fast=fast, fixed_args=fixed_args)
 
 
 class _HipIpcSlab:
@@ -981,6 +1011,10 @@ class HygonFP8MegaMoEWorkspace:
         ):
             prep_run, pgx, pgy, pgz, prep_fn, prep_meta = prep_fast
             main_run, mgx, mgy, mgz, main_fn, main_meta = main_fast
+            # Direct Triton CompiledKernel.run(gx, gy, gz, stream, fn, meta,
+            # launch_metadata, launch_enter_hook, launch_exit_hook, *args).
+            # Passing None for the three hook/metadata slots is safe because
+            # _has_triton_launch_hooks() was checked above.
             prep_run(
                 pgx,
                 pgy,
@@ -988,9 +1022,9 @@ class HygonFP8MegaMoEWorkspace:
                 stream,
                 prep_fn,
                 prep_meta,
-                None,
-                None,
-                None,
+                None,  # launch_metadata
+                None,  # launch_enter_hook
+                None,  # launch_exit_hook
                 hidden,
                 topk_ids,
                 topk_weights,
@@ -1004,9 +1038,9 @@ class HygonFP8MegaMoEWorkspace:
                 stream,
                 main_fn,
                 main_meta,
-                None,
-                None,
-                None,
+                None,  # launch_metadata
+                None,  # launch_enter_hook
+                None,  # launch_exit_hook
                 w1,
                 s1,
                 w2,
@@ -1098,8 +1132,7 @@ class HygonFP8MegaMoEWorkspace:
                 if hasattr(main, "result"):
                     main = main.result()
             prep_const_tuple = tuple(
-                prep_constants[name]
-                for name in prep_kernel.arg_names[len(args_prep) :]
+                prep_constants[name] for name in prep_kernel.arg_names[len(args_prep) :]
             )
             main_const_tuple = tuple(
                 main_constants[name]
