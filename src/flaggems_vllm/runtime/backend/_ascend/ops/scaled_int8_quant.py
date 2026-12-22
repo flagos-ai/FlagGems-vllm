@@ -257,8 +257,16 @@ def _quant_dynamic_wide_sym(
 
 def scaled_int8_quant(input, scale=None, azp=None, symmetric=True):
     symmetric = bool(symmetric)
-    if scale is not None and not symmetric and azp is None:
-        raise ValueError("azp must be provided for asymmetric static quantization")
+    if scale is not None:
+        # The static kernel loads one scale and one optional zero point.
+        if symmetric and azp is not None:
+            raise ValueError("azp is only supported for asymmetric static quantization")
+        if not symmetric and azp is None:
+            raise ValueError("azp must be provided for asymmetric static quantization")
+        if scale.numel() != 1 or scale.device != input.device:
+            raise ValueError("scale must be a single value on the input device")
+        if azp is not None and (azp.numel() != 1 or azp.device != input.device):
+            raise ValueError("azp must be a single value on the input device")
 
     shape = input.shape
     input = input.contiguous().view(-1, shape[-1])
