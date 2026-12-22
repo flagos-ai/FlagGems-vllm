@@ -15,7 +15,6 @@
 """KDA fused gate+beta forward entry against vLLM, in milliseconds."""
 
 import inspect
-import os
 
 import pytest
 import torch
@@ -28,19 +27,6 @@ from .kda_bench_kit import FusedGateBenchmark, _reference, _vllm_kda
 
 @pytest.mark.chunk_kda_with_fused_gate_fwd
 def test_chunk_kda_with_fused_gate_fwd():
-    if (
-        base.vendor_name == "ascend"
-        and os.environ.get("FG_KDA_ASCEND_DEVICE_BOUND") != "1"
-    ):
-        # Each iteration is one monolithic Ascend launch (~2.3 s at 8192
-        # tokens) and on a shared NPU the warmup/measure loops overrun the
-        # AICore watchdog (507014).  With an exclusive card -- which
-        # benchmark/conftest.py arranges for plain ``pytest`` -- the row is
-        # measured normally.
-        pytest.skip(
-            "910B: no exclusive NPU bound; the fused-gate forward benchmark"
-            " trips the AICore watchdog (507014) on a shared card"
-        )
     kda = _vllm_kda()
 
     # The MetaX C550 entry is special-cased: its bounded-gate variant trips
