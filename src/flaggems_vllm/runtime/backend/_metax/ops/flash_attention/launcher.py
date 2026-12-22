@@ -13,9 +13,6 @@
 # limitations under the License.
 
 import math
-from contextlib import nullcontext
-from functools import lru_cache
-from importlib.metadata import PackageNotFoundError, version
 
 import torch
 import triton
@@ -28,15 +25,7 @@ from flaggems_vllm.runtime.backend._metax.ops.flash_attention.common import (
     tn_compile_scenario,
 )
 from flaggems_vllm.runtime.backend._metax.ops.flash_attention.direct import (
-    flash_varlen_int8_decode_launch,
-    flash_varlen_int8_decode_merge,
-    flash_varlen_int8_decode_merge_legacy,
     flash_varlen_int8_fwd_kernel,
-    flash_varlen_int8_mixed_main,
-    flash_varlen_int8_mixed_merge,
-    flash_varlen_int8_mixed_short,
-    flash_varlen_int8_residual_flags,
-    flash_varlen_int8_single_value,
     launch_direct,
 )
 from flaggems_vllm.runtime.backend._metax.ops.flash_attention.int8_tle_decode import (
@@ -76,19 +65,6 @@ D256_TN_SPLITKV_MAX_Q = 132
 
 
 D256_TN_SPLITKV_MAX_TOTAL_Q = 139
-
-
-def _use_tuned_d256_schedule():
-    # Only enable compiler-specific launch options on validated builds.
-    try:
-        if hasattr(triton, "_flagtree_spec") or hasattr(triton, "_flagtree_backend"):
-            return version("flagtree-metax") == "0.7.1.dev20261209"
-        return version("triton").startswith("3.6.0+metax3.9.")
-    except PackageNotFoundError:
-        return False
-
-
-_TUNED_D256_ATTENTION_SCHEDULE = _use_tuned_d256_schedule()
 
 
 def launch_metax_attention(
@@ -454,85 +430,6 @@ def launch_attention(
     )
 
 
-@lru_cache(maxsize=512)
-def _paged_decode_config(
-    total,
-    heads,
-    dim,
-    batch,
-    kv_heads,
-    page,
-    splits_requested,
-    max_k,
-    table_stride,
-    q_strides,
-    k_strides,
-    v_strides,
-    qs,
-    ks,
-    vs,
-    scale,
-    causal,
-):
-    """Cache only validated scalar geometry. Device pointers and lengths stay per call."""
-    group = heads // kv_heads
-    splits = min(
-        splits_requested,
-        triton.cdiv(max_k, 64),
-        max(1, (256 * 1024**2) // (total * heads * (dim + 2) * 4)),
-    )
-    partial_shape = (splits, total, heads, dim)
-    stats_shape = (splits, 2, heads, total)
-    short = batch * kv_heads >= 512 and vs[2] == 0
-    # Match the producer metadata below for contiguous BF16 output,
-    # no LSE, no window, no alibi, and the active split-KV grid.
-    meta = (
-        q_strides[0],
-        q_strides[1],
-        k_strides[1],
-        k_strides[2],
-        k_strides[0],
-        v_strides[1],
-        v_strides[2],
-        v_strides[0],
-        heads * dim,
-        dim,
-        *qs,
-        *ks,
-        *vs,
-        table_stride,
-        0,
-        total,
-        group,
-        dim,
-        256,
-        page,
-        True,
-        causal,
-        -1,
-        -1,
-        0.0,
-        scale,
-        False,
-        True,
-        splits,
-        total * heads * dim,
-        2 * heads * total,
-        False,
-        batch,
-        False,
-        True,
-        16,
-        64,
-        3,
-        True,
-        False,
-        short,
-    )
-    vinfo = (v_strides[0], v_strides[1], v_strides[2], vs[0], vs[1], table_stride)
-    return partial_shape, stats_shape, meta, vinfo, short
-
-
 def normalize_int8_descale(descale, batch_size, num_heads, nblocks, device, name):
     if descale is None:
         raise ValueError(f"{name} is required for W8A8-INT8 attention")
@@ -601,134 +498,17 @@ def launch_int8_legacy_fallback(
         _flash_int8_pack_kv,
     )
 
-    q_device = q.device
-    q_strides = q.stride()
-    input_k_shape = k.shape
     group = heads // kv_heads
     paged = block_table is not None
-    page_size = input_k_shape[1] if paged else 0
-    if (
-        _TUNED_D256_ATTENTION_SCHEDULE
-        and paged
-        and dim == 256
-        and max_seqlen_q == 1
-        and max_seqlen_k > 64
-        and num_splits > 1
-        and 1 < group <= 16
-        and group & (group - 1) == 0
-        and total * heads * (dim + 2) * 8 <= 256 * 1024**2
-        and type(softmax_scale) in (float, int)
-        and type(causal) is bool
-        and out.dtype == torch.bfloat16
-        and out.stride() == (heads * dim, dim, 1)
-        and not return_softmax_lse
-        and alibi_slopes is None
-        and (left, right) == (-1, -1)
-        and softcap == 0
-    ):
-        partial_shape, stats_shape, meta, vinfo, short = _paged_decode_config(
-            total,
-            heads,
-            dim,
-            batch,
-            kv_heads,
-            page_size,
-            num_splits,
-            max_seqlen_k,
-            block_table.stride(0),
-            q_strides,
-            k.stride(),
-            v.stride(),
-            q_descale.stride(),
-            k_descale.stride(),
-            v_descale.stride(),
-            softmax_scale,
-            causal,
-        )
-        splits = partial_shape[0]
-        with torch_device_fn.device(q_device):
-            partial = torch.empty(partial_shape, dtype=torch.float32, device=q_device)
-            stats = torch.empty(stats_shape, dtype=torch.float32, device=q_device)
-            flash_varlen_int8_decode_launch[(splits, batch, kv_heads)](
-                q,
-                k,
-                v,
-                partial,
-                stats,
-                cu_seqlens_q,
-                None,
-                seqused_k,
-                block_table,
-                q_descale,
-                k_descale,
-                v_descale,
-                None,
-                meta,
-                num_warps=4,
-                num_stages=1,
-                pipeline="basic",
-            )
-            common = (
-                partial,
-                stats,
-                out,
-                None,
-                cu_seqlens_q,
-                None,
-                seqused_k,
-                v,
-                v_descale,
-                block_table,
-                total,
-                heads,
-                dim,
-                splits,
-                64,
-                True,
-                heads * dim,
-                dim,
-                False,
-                group,
-                vinfo,
-            )
-            if short:
-                flash_varlen_int8_decode_merge[(batch, heads)](
-                    *common,
-                    q,
-                    k,
-                    q_descale,
-                    k_descale,
-                    None,
-                    meta,
-                    num_warps=1,
-                    scenario="flashattn-fwd",
-                    pipeline="basic",
-                    num_stages=1,
-                )
-            else:
-                flash_varlen_int8_decode_merge_legacy[(batch, heads)](
-                    *common, num_warps=1
-                )
-        return
+    page_size = k.shape[1] if paged else 0
     # Amortize D256 packing over long queries and bound the INT8 K + FP16 V
     # scratch allocation, even when max_seqlen_k is a padded upper bound.
-    # Short KV packing needs enough query/head work to amortize allocation and
-    # packing. Small GQA and heavily padded batches retain the original path.
-    # The existing byte limits still bound packed storage.
-    short_packed_d256 = (
-        _TUNED_D256_ATTENTION_SCHEDULE
-        and dim == 256
-        and 1024 <= max_seqlen_k < 2048
-        and max_seqlen_q >= 1024
-        and total * heads >= 16384
-        and batch * max_seqlen_q <= 8 * total
-    )
     pack_d256 = (
         dim == 256
-        and batch <= (128 if short_packed_d256 else 64)
+        and batch <= 64
         and (batch <= 16 or batch * max_seqlen_q <= 32 * total)
         and max_seqlen_q >= 1024
-        and (max_seqlen_k >= 2048 or short_packed_d256)
+        and max_seqlen_k >= 2048
         and batch * max_seqlen_k * kv_heads * dim * 3 <= 512 * 1024 * 1024
     )
     # Bound packing by the physical cache size, including shared-page layouts.
@@ -737,43 +517,9 @@ def launch_int8_legacy_fallback(
         and (dim in (64, 128) or pack_d256)
         and max_seqlen_q >= 128
         and max_seqlen_k > 0
-        and input_k_shape[0] > 0
-        and batch * max_seqlen_k <= input_k_shape[0] * page_size
+        and k.shape[0] > 0
+        and batch * max_seqlen_k <= k.shape[0] * page_size
     )
-    # A bound of one guarantees that every nonempty request has one KV token.
-    # Its attention output is exactly dequantized V, independent of QK.
-    if (
-        dim == 256
-        and max_seqlen_q == 1
-        and max_seqlen_k == 1
-        and not return_softmax_lse
-        and 1 <= group <= 16
-        and group & (group - 1) == 0
-    ):
-        with torch_device_fn.device(q_device):
-            flash_varlen_int8_single_value[(batch, kv_heads)](
-                v,
-                out,
-                cu_seqlens_q,
-                cu_seqlens_k,
-                seqused_k,
-                block_table,
-                v_descale,
-                (
-                    paged,
-                    block_table.stride(0) if paged else 0,
-                    v.stride(0) if paged else 0,
-                    v.stride(-3),
-                    v.stride(-2),
-                    v_descale.stride(0),
-                    v_descale.stride(1),
-                    group,
-                    out.stride(0),
-                    out.stride(1),
-                ),
-                num_warps=4,
-            )
-        return
     # Folding short queries reuses each KV tile across its grouped query heads.
     fold = max_seqlen_q <= 16 and 1 < group <= 16 and group & (group - 1) == 0
     block_m = 32 if fold and max_seqlen_q > 4 else 16
@@ -816,14 +562,6 @@ def launch_int8_legacy_fallback(
             num_splits, max(1, triton.cdiv(max_seqlen_k, block_n)), workspace_cap
         )
     split_kv = splits > 1
-    # This native C550 schedule preserves the original split-KV grid.
-    active_decode_splits = (
-        _TUNED_D256_ATTENTION_SCHEDULE
-        and dim == 256
-        and max_seqlen_q == 1
-        and fold
-        and split_kv
-    )
     # The compact mapper reads CUQ on device, including empty and padded requests.
     # The compact mapper's live state makes the wide packed D256 kernel spill
     # heavily. Use a rectangular grid; pack_d256 bounds both batch size
@@ -839,478 +577,135 @@ def launch_int8_legacy_fallback(
         else triton.cdiv(max_seqlen_q, query_tile)
     )
     grid = (tiles * splits, 1 if compact else batch, grid_heads)
-    with torch_device_fn.device(q_device):
-        if logical_kv:
-            packed_shape = (batch, max_seqlen_k, kv_heads, dim)
-            packed_stride = (
-                kv_heads * max_seqlen_k * dim,
-                dim,
-                max_seqlen_k * dim,
-                1,
-            )
-            packed_key = torch.empty_strided(
-                packed_shape, packed_stride, dtype=torch.int8, device=k.device
-            )
-            packed_value = torch.empty_strided(
-                packed_shape, packed_stride, dtype=torch.float16, device=v.device
-            )
-            _flash_int8_pack_kv[
-                (triton.cdiv(max_seqlen_k, PACK_TILE.value), batch, kv_heads)
-            ](
-                k,
-                v,
-                packed_key,
-                packed_value,
-                block_table,
-                seqused_k,
-                cu_seqlens_q,
-                max_seqlen_k,
-                dim,
-                kv_heads,
-                page_size,
-                block_table.stride(0),
-                *k.stride()[:3],
-                *v.stride()[:3],
-                LOGICAL=True,
-                SKIP_SHORT=False,
-            )
-            k, v = packed_key, packed_value
-            # Layout mode 2 keeps the same packed storage and streams D128
-            # PV slices. Resolve only on the packed path; no extra kernel
-            # argument or compiler-global lookup on short-query launches.
-            # The capacity limit avoids the observed order-sensitive cases.
-            logical_kv = (
-                2
-                if _TUNED_D256_ATTENTION_SCHEDULE
-                and batch * max_seqlen_k * kv_heads * dim * 3 <= 128 * 1024 * 1024
-                else 1
-            )
-        if split_kv:
-            kernel_out = torch.empty(
-                (splits, total, heads, dim), dtype=torch.float32, device=q_device
-            )
-            kernel_stats = torch.empty(
-                (splits, 2, heads, total), dtype=torch.float32, device=q_device
-            )
-        else:
-            kernel_out, kernel_stats = out, lse
-        if dim == 256 and max_seqlen_q == 1:
-            short_decode = (
-                active_decode_splits
-                and parallel_heads >= 512
-                and left < 0
-                and right < 0
-                and softcap <= 0
-                and alibi_slopes is None
-                and v_descale.stride(2) == 0
-            )
-            decode_meta = (
-                q_strides[0],  # sq
-                q_strides[1],  # hq
-                k.stride(-3),  # sk
-                k.stride(-2),  # hk
-                k.stride(0) if paged else 0,  # pk
-                v.stride(-3),  # sv
-                v.stride(-2),  # hv
-                v.stride(0) if paged else 0,  # pv
-                kernel_out.stride(-3),  # so
-                kernel_out.stride(-2),  # ho
-                q_descale.stride(0),  # qs0
-                q_descale.stride(1),  # qs1
-                q_descale.stride(2),  # qs2
-                k_descale.stride(0),  # ks0
-                k_descale.stride(1),  # ks1
-                k_descale.stride(2),  # ks2
-                v_descale.stride(0),  # vs0
-                v_descale.stride(1),  # vs1
-                v_descale.stride(2),  # vs2
-                block_table.stride(0) if paged else 0,  # table_stride
-                (
-                    alibi_slopes.stride(0)
-                    if alibi_slopes is not None and alibi_slopes.ndim == 2
-                    else 0
-                ),  # alibi_stride
-                total,  # TOTAL_Q
-                group,  # GROUP
-                dim,  # HEAD_DIM
-                triton.next_power_of_2(max(dim, 64)),  # D
-                page_size,  # PAGE
-                paged,  # PAGED
-                causal,  # CAUSAL
-                left,  # LEFT
-                right,  # RIGHT
-                softcap,  # CAP
-                softmax_scale,  # SCALE
-                alibi_slopes is not None,  # HAS_ALIBI
-                return_softmax_lse or split_kv,  # WRITE_LSE
-                splits,  # KV_SPLITS
-                kernel_out.stride(0) if split_kv else 0,  # OUT_SPLIT_STRIDE
-                kernel_stats.stride(0) if split_kv else 0,  # LSE_SPLIT_STRIDE
-                False,  # LOGICAL_KV
-                batch,  # BATCH
-                False,  # COMPACT
-                fold,  # FOLD
-                block_m,  # BM
-                block_n,  # BN
-                (
-                    (2 if return_softmax_lse else 3)
-                    if active_decode_splits
-                    else (max_seqlen_k == 1 or max_seqlen_k > block_n)
-                ),  # DECODE_FASTPATH
-                True,  # RESIDUAL_PATH
-                False,  # SELECT_RESIDUAL
-                short_decode,
-            )
-            flash_varlen_int8_decode_launch[grid](
-                q,
-                k,
-                v,
-                kernel_out,
-                kernel_stats,
-                cu_seqlens_q,
-                cu_seqlens_k,
-                seqused_k,
-                block_table,
-                q_descale,
-                k_descale,
-                v_descale,
-                alibi_slopes,
-                decode_meta,
-                num_warps=num_warps,
-                num_stages=1,
-                pipeline="basic",
-            )
-        else:
-            # Keep short-query launch overhead small. Long queries with uniform
-            # V scales select their precision path entirely on the device.
-            select_residual = max_seqlen_q >= 128 and v_descale.stride(2) == 0
-            residual_flags = None
-            if select_residual and dim == 256 and _TUNED_D256_ATTENTION_SCHEDULE:
-                residual_flags = torch.empty(
-                    (kv_heads,), dtype=torch.int32, device=q_device
-                )
-                flash_varlen_int8_residual_flags[(kv_heads,)](
-                    cu_seqlens_q,
-                    cu_seqlens_k,
-                    seqused_k,
-                    v_descale,
-                    residual_flags,
-                    batch,
-                    paged,
-                    v_descale.stride(0),
-                    v_descale.stride(1),
-                    num_warps=4,
-                )
-            # Long-KV short requests otherwise serialize a mostly empty Q tile.
-            # Split only those requests, retaining the existing prefill schedule.
-            # Reserve at least two splits without exceeding 128 MiB of scratch.
-            mixed_short = (
-                _TUNED_D256_ATTENTION_SCHEDULE
-                and dim == 256
-                and logical_kv
-                and 2 <= batch <= 16
-                and max_seqlen_q >= 1024
-                and max_seqlen_k >= 8192
-                and not split_kv
-                and left < 0
-                and right < 0
-                and softcap <= 0
-                and alibi_slopes is None
-                and batch * 32 * heads * (dim + 2) * 4 * 2 <= 128 * 1024 * 1024
-            )
-            forward_kernel = (
-                flash_varlen_int8_mixed_main
-                if mixed_short
-                else flash_varlen_int8_fwd_kernel
-            )
-            # Interleave a small head group for each prefill tile to reuse packed KV.
-            # Wider head groups retain the original measured schedule.
-            head_first = (
-                _TUNED_D256_ATTENTION_SCHEDULE
-                and dim == 256
-                and logical_kv
-                and not compact
-                and not fold
-                and not split_kv
-                and heads <= 8
-            )
-            forward_grid = (tiles * heads, batch, 1) if head_first else grid
-            for residual_path in (False, True) if select_residual else (True,):
-                forward_kernel[forward_grid](
-                    q,
-                    k,
-                    v,
-                    kernel_out,
-                    kernel_stats,
-                    cu_seqlens_q,
-                    cu_seqlens_k,
-                    seqused_k,
-                    block_table,
-                    q_descale,
-                    k_descale,
-                    v_descale,
-                    alibi_slopes,
-                    q_strides[0],
-                    q_strides[1],
-                    k.stride(-3),
-                    k.stride(-2),
-                    k.stride(0) if paged else 0,
-                    v.stride(-3),
-                    v.stride(-2),
-                    v.stride(0) if paged else 0,
-                    kernel_out.stride(-3),
-                    kernel_out.stride(-2),
-                    *q_descale.stride(),
-                    *k_descale.stride(),
-                    *v_descale.stride(),
-                    block_table.stride(0) if paged else 0,
-                    (
-                        alibi_slopes.stride(0)
-                        if alibi_slopes is not None and alibi_slopes.ndim == 2
-                        else 0
-                    ),
-                    total,
-                    group,
-                    dim,
-                    triton.next_power_of_2(max(dim, 64)),
-                    page_size,
-                    paged,
-                    causal,
-                    left,
-                    right,
-                    softcap,
-                    softmax_scale,
-                    alibi_slopes is not None,
-                    return_softmax_lse or split_kv,
-                    KV_SPLITS=splits,
-                    OUT_SPLIT_STRIDE=kernel_out.stride(0) if split_kv else 0,
-                    LSE_SPLIT_STRIDE=kernel_stats.stride(0) if split_kv else 0,
-                    LOGICAL_KV=logical_kv,
-                    BATCH=batch,
-                    COMPACT=compact,
-                    FOLD=fold,
-                    # Keep the original schedule for short dense KV and multi-query
-                    # tiles; the extra runtime branches can increase register pressure.
-                    DECODE_FASTPATH=(
-                        2
-                        if active_decode_splits
-                        else (
-                            dim == 256
-                            and max_seqlen_q == 1
-                            and (max_seqlen_k == 1 or max_seqlen_k > block_n)
-                        )
-                    ),
-                    HEAD_FIRST=heads if head_first else 0,
-                    RESIDUAL_PATH=residual_path,
-                    SELECT_RESIDUAL=select_residual,
-                    RESIDUAL_FLAGS=residual_flags if residual_path else None,
-                    BM=block_m,
-                    BN=block_n,
-                    num_warps=num_warps,
-                    num_stages=2 if dim == 256 and logical_kv else 1,
-                    pipeline="basic",
-                    # Restore the opt-in layout used by the published D128 benchmark.
-                    scenario=(
-                        "flashattn-fwd"
-                        if dim == 256 and logical_kv and _TUNED_D256_ATTENTION_SCHEDULE
-                        else (
-                            "attention-query-warps" if dim == 128 and logical_kv else ""
-                        )
-                    ),
-                )
-            if mixed_short:
-                bytes_per_mixed_split = batch * 32 * heads * (dim + 2) * 4
-                mixed_splits = min(
-                    32, max(2, (128 * 1024 * 1024) // bytes_per_mixed_split)
-                )
-                mixed_partial = torch.empty(
-                    (mixed_splits, batch * 32, heads, dim),
-                    dtype=torch.float32,
-                    device=q_device,
-                )
-                mixed_stats = torch.empty(
-                    (mixed_splits, 2, heads, batch * 32),
-                    dtype=torch.float32,
-                    device=q_device,
-                )
-                flash_varlen_int8_mixed_short[2 * mixed_splits, batch, heads](
-                    q,
-                    k,
-                    v,
-                    mixed_partial,
-                    mixed_stats,
-                    cu_seqlens_q,
-                    cu_seqlens_k,
-                    seqused_k,
-                    block_table,
-                    q_descale,
-                    k_descale,
-                    v_descale,
-                    alibi_slopes,
-                    q_strides[0],
-                    q_strides[1],
-                    k.stride(-3),
-                    k.stride(-2),
-                    k.stride(0) if paged else 0,
-                    v.stride(-3),
-                    v.stride(-2),
-                    v.stride(0) if paged else 0,
-                    mixed_partial.stride(-3),
-                    mixed_partial.stride(-2),
-                    *q_descale.stride(),
-                    *k_descale.stride(),
-                    *v_descale.stride(),
-                    block_table.stride(0) if paged else 0,
-                    (
-                        alibi_slopes.stride(0)
-                        if alibi_slopes is not None and alibi_slopes.ndim == 2
-                        else 0
-                    ),
-                    total,
-                    group,
-                    dim,
-                    triton.next_power_of_2(max(dim, 64)),
-                    page_size,
-                    paged,
-                    causal,
-                    left,
-                    right,
-                    softcap,
-                    softmax_scale,
-                    alibi_slopes is not None,
-                    True,
-                    KV_SPLITS=mixed_splits,
-                    OUT_SPLIT_STRIDE=mixed_partial.stride(0),
-                    LSE_SPLIT_STRIDE=mixed_stats.stride(0),
-                    LOGICAL_KV=logical_kv,
-                    BATCH=batch,
-                    COMPACT=compact,
-                    FOLD=fold,
-                    DECODE_FASTPATH=(
-                        2
-                        if active_decode_splits
-                        else dim == 256
-                        and max_seqlen_q == 1
-                        and (max_seqlen_k == 1 or max_seqlen_k > block_n)
-                    ),
-                    RESIDUAL_PATH=True,
-                    SELECT_RESIDUAL=False,
-                    RESIDUAL_FLAGS=None,
-                    BM=16,
-                    BN=64,
-                    num_warps=num_warps,
-                    num_stages=1,
-                    pipeline="basic",
-                    scenario="flashattn-fwd",
-                )
-                flash_varlen_int8_mixed_merge[(batch * 32, heads)](
-                    mixed_partial,
-                    mixed_stats,
-                    out,
-                    lse,
-                    cu_seqlens_q,
-                    seqused_k,
-                    total,
-                    heads,
-                    dim,
-                    batch,
-                    mixed_splits,
-                    out.stride(0),
-                    out.stride(1),
-                    return_softmax_lse,
-                    num_warps=4,
-                )
-        if active_decode_splits:
-            if short_decode:
-                flash_varlen_int8_decode_merge[(batch, heads)](
-                    kernel_out,
-                    kernel_stats,
-                    out,
-                    lse,
-                    cu_seqlens_q,
-                    cu_seqlens_k,
-                    seqused_k,
-                    v,
-                    v_descale,
-                    block_table,
-                    total,
-                    heads,
-                    dim,
-                    splits,
-                    block_n,
-                    paged,
-                    out.stride(0),
-                    out.stride(1),
-                    return_softmax_lse,
-                    group,
-                    (
-                        v.stride(0) if paged else 0,
-                        v.stride(-3),
-                        v.stride(-2),
-                        v_descale.stride(0),
-                        v_descale.stride(1),
-                        block_table.stride(0) if paged else 0,
-                    ),
-                    q if short_decode else None,
-                    k if short_decode else None,
-                    q_descale if short_decode else None,
-                    k_descale if short_decode else None,
-                    alibi_slopes,
-                    decode_meta if short_decode else None,
-                    num_warps=1 if short_decode else 1,
-                    scenario="flashattn-fwd" if short_decode else "",
-                    pipeline="basic",
-                    num_stages=1,
-                )
-            else:
-                flash_varlen_int8_decode_merge_legacy[(batch, heads)](
-                    kernel_out,
-                    kernel_stats,
-                    out,
-                    lse,
-                    cu_seqlens_q,
-                    cu_seqlens_k,
-                    seqused_k,
-                    v,
-                    v_descale,
-                    block_table,
-                    total,
-                    heads,
-                    dim,
-                    splits,
-                    block_n,
-                    paged,
-                    out.stride(0),
-                    out.stride(1),
-                    return_softmax_lse,
-                    group,
-                    (
-                        v.stride(0) if paged else 0,
-                        v.stride(-3),
-                        v.stride(-2),
-                        v_descale.stride(0),
-                        v_descale.stride(1),
-                        block_table.stride(0) if paged else 0,
-                    ),
-                    num_warps=1,
-                )
-        elif split_kv:
-            _flash_int8_merge_splits[(total, heads)](
-                kernel_out,
-                kernel_stats,
-                out,
-                lse,
-                cu_seqlens_q,
-                total,
-                heads,
-                dim,
-                batch,
-                splits,
-                out.stride(0),
-                out.stride(1),
-                return_softmax_lse,
-                num_warps=1,
-            )
+    if logical_kv:
+        packed_shape = (batch, max_seqlen_k, kv_heads, dim)
+        packed_stride = (
+            kv_heads * max_seqlen_k * dim,
+            dim,
+            max_seqlen_k * dim,
+            1,
+        )
+        packed_key = torch.empty_strided(
+            packed_shape, packed_stride, dtype=torch.int8, device=k.device
+        )
+        packed_value = torch.empty_strided(
+            packed_shape, packed_stride, dtype=torch.float16, device=v.device
+        )
+        _flash_int8_pack_kv[
+            (triton.cdiv(max_seqlen_k, PACK_TILE.value), batch, kv_heads)
+        ](
+            k,
+            v,
+            packed_key,
+            packed_value,
+            block_table,
+            seqused_k,
+            cu_seqlens_q,
+            max_seqlen_k,
+            dim,
+            kv_heads,
+            page_size,
+            block_table.stride(0),
+            *k.stride()[:3],
+            *v.stride()[:3],
+            LOGICAL=True,
+            SKIP_SHORT=False,
+        )
+        k, v = packed_key, packed_value
+    if split_kv:
+        kernel_out = torch.empty(
+            (splits, total, heads, dim), dtype=torch.float32, device=q.device
+        )
+        kernel_stats = torch.empty(
+            (splits, 2, heads, total), dtype=torch.float32, device=q.device
+        )
+    else:
+        kernel_out, kernel_stats = out, lse
+    flash_varlen_int8_fwd_kernel[grid](
+        q,
+        k,
+        v,
+        kernel_out,
+        kernel_stats,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        seqused_k,
+        block_table,
+        q_descale,
+        k_descale,
+        v_descale,
+        alibi_slopes,
+        q.stride(0),
+        q.stride(1),
+        k.stride(-3),
+        k.stride(-2),
+        k.stride(0) if paged else 0,
+        v.stride(-3),
+        v.stride(-2),
+        v.stride(0) if paged else 0,
+        kernel_out.stride(-3),
+        kernel_out.stride(-2),
+        *q_descale.stride(),
+        *k_descale.stride(),
+        *v_descale.stride(),
+        block_table.stride(0) if paged else 0,
+        (
+            alibi_slopes.stride(0)
+            if alibi_slopes is not None and alibi_slopes.ndim == 2
+            else 0
+        ),
+        total,
+        group,
+        dim,
+        triton.next_power_of_2(max(dim, 64)),
+        page_size,
+        paged,
+        causal,
+        left,
+        right,
+        softcap,
+        softmax_scale,
+        alibi_slopes is not None,
+        return_softmax_lse or split_kv,
+        KV_SPLITS=splits,
+        OUT_SPLIT_STRIDE=kernel_out.stride(0) if split_kv else 0,
+        LSE_SPLIT_STRIDE=kernel_stats.stride(0) if split_kv else 0,
+        LOGICAL_KV=logical_kv,
+        BATCH=batch,
+        COMPACT=compact,
+        FOLD=fold,
+        # Keep the original schedule for short dense KV and multi-query
+        # tiles; the extra runtime branches can increase register pressure.
+        DECODE_FASTPATH=(
+            dim == 256
+            and max_seqlen_q == 1
+            and (max_seqlen_k == 1 or max_seqlen_k > block_n)
+        ),
+        BM=block_m,
+        BN=block_n,
+        num_warps=num_warps,
+        num_stages=2 if dim == 256 and logical_kv else 1,
+        pipeline="basic",
+        # Restore the opt-in layout used by the published D128 benchmark.
+        scenario="attention-query-warps" if dim == 128 and logical_kv else "",
+    )
+    if split_kv:
+        _flash_int8_merge_splits[(total, heads)](
+            kernel_out,
+            kernel_stats,
+            out,
+            lse,
+            cu_seqlens_q,
+            total,
+            heads,
+            dim,
+            batch,
+            splits,
+            out.stride(0),
+            out.stride(1),
+            return_softmax_lse,
+            num_warps=1,
+        )
 
 
 _INT8 = torch.int8
@@ -1355,7 +750,75 @@ def dispatch_int8_attention(
     num_splits,
     dev_idx,
 ):
-    args = (
+    if (
+        dim in (64, 128, 256)
+        and int8_tle_common.has_metax_commonir_tle()
+        and int8_tle_common.is_supported_metax_device(dev_idx)
+    ):
+        handled = False
+        if max_seqlen_q <= 16:
+            handled = launch_int8_tle_decode(
+                q,
+                k,
+                v,
+                out,
+                lse,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                seqused_k,
+                block_table,
+                q_descale,
+                k_descale,
+                v_descale,
+                alibi_slopes,
+                batch,
+                total,
+                heads,
+                num_heads_k,
+                dim,
+                max_seqlen_q,
+                max_seqlen_k,
+                softmax_scale,
+                causal,
+                left,
+                right,
+                softcap,
+                return_softmax_lse,
+                num_splits,
+            )
+        if not handled:
+            handled = launch_int8_tle_prefill(
+                q,
+                k,
+                v,
+                out,
+                lse,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                seqused_k,
+                block_table,
+                q_descale,
+                k_descale,
+                v_descale,
+                alibi_slopes,
+                batch,
+                total,
+                heads,
+                num_heads_k,
+                dim,
+                max_seqlen_q,
+                max_seqlen_k,
+                softmax_scale,
+                causal,
+                left,
+                right,
+                softcap,
+                return_softmax_lse,
+                num_splits,
+            )
+        if handled:
+            return
+    launch_int8_legacy_fallback(
         q,
         k,
         v,
@@ -1384,16 +847,6 @@ def dispatch_int8_attention(
         return_softmax_lse,
         num_splits,
     )
-    if (
-        dim in (64, 128, 256)
-        and int8_tle_common.has_metax_commonir_tle()
-        and int8_tle_common.is_supported_metax_device(dev_idx)
-    ):
-        if max_seqlen_q <= 16 and launch_int8_tle_decode(*args):
-            return
-        if launch_int8_tle_prefill(*args):
-            return
-    launch_int8_legacy_fallback(*args)
 
 
 def flash_attn_varlen_func_w8a8_int8(
@@ -1434,7 +887,7 @@ def flash_attn_varlen_func_w8a8_int8(
     Uses CommonIR TLE INT8 QK and INT8 PV fast paths when supported by FlagTree,
     falling back cleanly to FP16-PV Triton kernels for non-TLE builds or exotic
     configurations. num_splits is an upper bound (0 selects automatic policy, 1
-    disables splitting). Split workspaces are bounded to 256 MiB. Optional
+    disables splitting). Workspaces are bounded to 256 MiB. Optional
     scheduler_metadata is a foreign scheduling hint: MetaX rebuilds its schedule
     from the sequence metadata and does not consume or mutate this tensor.
     Descales index logical 128-token blocks, independently of physical cache pages. The
@@ -1650,35 +1103,134 @@ def flash_attn_varlen_func_w8a8_int8(
     )
     cur_dev = torch.cuda.current_device()
     dev_idx = q_dev_id if q_dev_id >= 0 else cur_dev
-    with torch_device_fn.device(q.device) if dev_idx != cur_dev else nullcontext():
-        dispatch_int8_attention(
-            q,
-            k,
-            v,
-            out,
-            lse,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            seqused_k,
-            block_table,
-            q_descale,
-            k_descale,
-            v_descale,
-            alibi_slopes,
-            batch,
-            total,
-            heads,
-            num_heads_k,
-            dim,
-            max_seqlen_q,
-            max_seqlen_k,
-            softmax_scale,
-            causal,
-            left,
-            right,
-            softcap,
-            return_softmax_lse,
-            num_splits,
-            dev_idx,
-        )
+    if dev_idx != cur_dev:
+        with torch_device_fn.device(q.device):
+            dispatch_int8_attention(
+                q,
+                k,
+                v,
+                out,
+                lse,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                seqused_k,
+                block_table,
+                q_descale,
+                k_descale,
+                v_descale,
+                alibi_slopes,
+                batch,
+                total,
+                heads,
+                num_heads_k,
+                dim,
+                max_seqlen_q,
+                max_seqlen_k,
+                softmax_scale,
+                causal,
+                left,
+                right,
+                softcap,
+                return_softmax_lse,
+                num_splits,
+                dev_idx,
+            )
+        return (out, lse) if return_softmax_lse else out
+    if (
+        dim in (64, 128, 256)
+        and int8_tle_common.has_metax_commonir_tle()
+        and int8_tle_common.is_supported_metax_device(dev_idx)
+    ):
+        handled = False
+        if max_seqlen_q <= 16:
+            handled = launch_int8_tle_decode(
+                q,
+                k,
+                v,
+                out,
+                lse,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                seqused_k,
+                block_table,
+                q_descale,
+                k_descale,
+                v_descale,
+                alibi_slopes,
+                batch,
+                total,
+                heads,
+                num_heads_k,
+                dim,
+                max_seqlen_q,
+                max_seqlen_k,
+                softmax_scale,
+                causal,
+                left,
+                right,
+                softcap,
+                return_softmax_lse,
+                num_splits,
+            )
+        if not handled:
+            handled = launch_int8_tle_prefill(
+                q,
+                k,
+                v,
+                out,
+                lse,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                seqused_k,
+                block_table,
+                q_descale,
+                k_descale,
+                v_descale,
+                alibi_slopes,
+                batch,
+                total,
+                heads,
+                num_heads_k,
+                dim,
+                max_seqlen_q,
+                max_seqlen_k,
+                softmax_scale,
+                causal,
+                left,
+                right,
+                softcap,
+                return_softmax_lse,
+                num_splits,
+            )
+        if handled:
+            return (out, lse) if return_softmax_lse else out
+    launch_int8_legacy_fallback(
+        q,
+        k,
+        v,
+        out,
+        lse,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        seqused_k,
+        block_table,
+        q_descale,
+        k_descale,
+        v_descale,
+        alibi_slopes,
+        batch,
+        total,
+        heads,
+        num_heads_k,
+        dim,
+        max_seqlen_q,
+        max_seqlen_k,
+        softmax_scale,
+        causal,
+        left,
+        right,
+        softcap,
+        return_softmax_lse,
+        num_splits,
+    )
     return (out, lse) if return_softmax_lse else out
