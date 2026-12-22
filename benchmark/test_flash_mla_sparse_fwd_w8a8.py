@@ -183,6 +183,9 @@ class FlashmlaSparseBenchmark(base.Benchmark):
             native = flash_mla_sparse_fwd
         elif MTHREADS_FP8_MLA:
             native = prepare_mate_baseline
+        elif flaggems_vllm.vendor_name == "enflame":
+            # enflame has no independent sparse FP8 MLA baseline; record latency only.
+            native = None
         else:
             native = flashmla_reference().flash_mla_sparse_fwd
         super().__init__(
@@ -237,6 +240,23 @@ class FlashmlaSparseBenchmark(base.Benchmark):
                 packed, query, cache = pack_metax_fixture(*inputs)
                 native, handle = self.prepare_metax_inputs(packed, query, cache)
                 yield native, handle, shape
+                continue
+            if flaggems_vllm.vendor_name == "enflame":
+                packed = quantize_sparse_fp8_fixture(*inputs)
+                expected, expected_lse = mthreads_sparse_reference(
+                    packed[:7],
+                    softmax_scale=packed[7],
+                    attn_sink=packed[8],
+                    topk_length=packed[9],
+                )
+                output, lse = self.gems_op(*packed)
+                assert_sparse_fixture_close(
+                    output[:, 0],
+                    lse[:, :, 0],
+                    expected[:, 0],
+                    expected_lse[:, :, 0],
+                )
+                yield inputs, packed, shape
                 continue
             if native_v4:
                 inputs, packed = native_v4_inputs(inputs)
@@ -386,7 +406,8 @@ class FlashmlaSparseBenchmark(base.Benchmark):
 
 @pytest.mark.flash_mla_sparse_fwd_w8a8
 @pytest.mark.skipif(
-    not (HAS_FP8_MLA or sparse_int8_registered),
+    not (HAS_FP8_MLA or sparse_int8_registered)
+    and flaggems_vllm.vendor_name != "enflame",
     reason="Sparse W8A8 MLA backend is unavailable",
 )
 def test_flash_mla_sparse_fwd_w8a8(request):

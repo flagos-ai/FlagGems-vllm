@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Eager MegaGate vs. the projection and native vLLM routing ops on one GPU."""
+"""MegaGate benchmarks against native vLLM routing on Hopper and Ascend."""
 
 from __future__ import annotations
+
+from dataclasses import asdict
+from functools import partial
+from statistics import mean
 
 import pytest
 import torch
@@ -28,7 +32,7 @@ from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megagate.registry import 
 )
 
 from . import base, consts
-from .conftest import Config
+from .conftest import Config, update_result
 
 _PROFILE_BY_SIGNATURE = {
     (profile.hidden, profile.experts, profile.topk): profile
@@ -93,7 +97,7 @@ class MegaGateBenchmark(base.GenericBenchmark):
         self.shape_desc = self.DEFAULT_SHAPE_DESC
 
 
-def _megagate_inputs(shape, dtype, device):
+def _megagate_tensors(shape, dtype, device):
     hidden, experts, topk, tokens = (int(value) for value in shape)
     try:
         profile = _PROFILE_BY_SIGNATURE[(hidden, experts, topk)]
@@ -111,7 +115,11 @@ def _megagate_inputs(shape, dtype, device):
         if profile.uses_correction_bias
         else None
     )
+    return x, gate_weight, correction_bias, profile
 
+
+def _megagate_inputs(shape, dtype, device):
+    x, gate_weight, correction_bias, profile = _megagate_tensors(shape, dtype, device)
     context = flaggems_vllm.create_megagate_context(profile=profile.name)
     try:
         # Compile once per shape, outside both timed calls.
@@ -121,12 +129,102 @@ def _megagate_inputs(shape, dtype, device):
         context.close()
 
 
+def _stable_descending_indices(values, topk):
+    return torch.argsort(values, dim=1, descending=True, stable=True)[:, :topk]
+
+
+def _megagate_reference(profile, x, gate_weight, correction_bias):
+    """Torch reference for the three MegaGate routing modes."""
+    if profile.routing == "sqrt_softplus_bias":
+        logits = torch.mm(x.float(), gate_weight.float().T)
+        raw = torch.nn.functional.softplus(logits).sqrt()
+        indices = _stable_descending_indices(raw + correction_bias, profile.topk)
+        weights = raw.gather(1, indices)
+    elif profile.routing == "grouped_sigmoid_bias":
+        logits = torch.mm(x, gate_weight.T).float()
+        raw = logits.sigmoid()
+        ranking = raw + correction_bias
+        width = profile.experts // profile.expert_group_count
+        grouped = ranking.view(x.shape[0], profile.expert_group_count, width)
+        group_scores = (
+            grouped.sort(dim=2, descending=True, stable=True).values[:, :, :2].sum(-1)
+        )
+        groups = _stable_descending_indices(group_scores, profile.topk_group)
+        group_mask = torch.zeros_like(group_scores, dtype=torch.bool)
+        group_mask.scatter_(1, groups, True)
+        expert_mask = group_mask.unsqueeze(-1).expand(-1, -1, width).reshape_as(ranking)
+        ranking = ranking.masked_fill(~expert_mask, float("-inf"))
+        indices = _stable_descending_indices(ranking, profile.topk).to(torch.int32)
+        weights = raw.gather(1, indices.long())
+    elif profile.routing == "softmax":
+        logits = torch.mm(x, gate_weight.T).float()
+        indices = _stable_descending_indices(logits, profile.topk).to(torch.int32)
+        weights = torch.softmax(logits.gather(1, indices.long()), dim=1)
+    else:
+        raise ValueError(f"Unsupported MegaGate routing: {profile.routing}")
+    weights = weights / weights.sum(dim=1, keepdim=True)
+    weights = weights * profile.routed_scaling_factor
+    return weights.float(), indices
+
+
+def _verify_enflame_core_shapes():
+    """Numerical checks for every GCU routing mode on the core shapes."""
+    for shape in CORE_SHAPES:
+        x, gate_weight, correction_bias, profile = _megagate_tensors(
+            shape, torch.bfloat16, flaggems_vllm.device
+        )
+        context = flaggems_vllm.create_megagate_context(profile=profile.name)
+        try:
+            context.prepare(x, gate_weight, correction_bias)
+            weights, indices = flaggems_vllm.megagate(
+                x, gate_weight, correction_bias, context=context
+            )
+            flaggems_vllm.runtime.torch_device_fn.synchronize()
+        finally:
+            context.close()
+        expected_weights, expected_indices = _megagate_reference(
+            profile, x, gate_weight, correction_bias
+        )
+        expected_dtype = (
+            torch.int64 if profile.routing == "sqrt_softplus_bias" else torch.int32
+        )
+        assert weights.dtype == torch.float32
+        assert indices.dtype == expected_dtype
+        assert tuple(weights.shape) == tuple(expected_weights.shape)
+        torch.testing.assert_close(
+            indices.cpu().long(),
+            expected_indices.cpu().long(),
+            rtol=0,
+            atol=0,
+        )
+        torch.testing.assert_close(
+            weights.cpu(),
+            expected_weights.cpu(),
+            rtol=2e-4,
+            atol=2e-5,
+        )
+
+
 @pytest.mark.megagate
 @pytest.mark.skipif(
-    not _has_hopper_megagate(),
+    not _has_hopper_megagate() and flaggems_vllm.vendor_name != "enflame",
     reason="MegaGate benchmark requires NVIDIA SM90 and its TLE APIs",
 )
 def test_megagate() -> None:
+    if flaggems_vllm.vendor_name == "enflame":
+        if Config.mode is not consts.BenchMode.KERNEL:
+            raise ValueError("MegaGate benchmark requires --mode kernel")
+        # Validate each GCU routing mode on the core benchmark shapes before
+        # timing; no vLLM routing baseline exists for latency comparison.
+        _verify_enflame_core_shapes()
+        MegaGateBenchmark(
+            op_name="megagate",
+            input_fn=_megagate_inputs,
+            torch_op=None,
+            gems_op=flaggems_vllm.megagate,
+            dtypes=[torch.bfloat16],
+        ).run()
+        return
     if Config.mode != consts.BenchMode.OPERATOR:
         pytest.skip(
             "MegaGate acceptance uses eager operator timing so public dispatch "
@@ -190,3 +288,98 @@ def test_megagate() -> None:
         gems_op=flaggems_vllm.megagate,
         dtypes=[torch.bfloat16],
     ).run()
+
+
+def pytest_generate_tests(metafunc):
+    if (
+        "ascend_case" not in metafunc.fixturenames
+        or flaggems_vllm.vendor_name != "ascend"
+    ):
+        return
+
+    from tests.test_megagate import load_gate_cases
+
+    cases = load_gate_cases(
+        metafunc.config.getoption("--shape_file"),
+        quick=metafunc.config.getoption("--level") == "core",
+    )
+    matrix = [(case, "score") for case in cases]
+    for case in cases:
+        if case.profile == "v4-flash":
+            matrix.extend((case, mode) for mode in ("hash", "vision", "vision-hash"))
+    metafunc.parametrize(
+        ("ascend_case", "route"),
+        matrix,
+        ids=[f"{case.id}-{mode}" for case, mode in matrix],
+    )
+
+
+@pytest.mark.megagate
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="requires Ascend")
+@torch.inference_mode()
+def test_megagate_latency(ascend_case, route):
+    """Measure prepared MegaGate with kernel, eager, or ACL Graph timing."""
+    from vllm_ascend.utils import enable_custom_op
+
+    from flaggems_vllm.runtime.backend._ascend.ops.megagate import prepare_megagate
+    from tests.test_megagate import (
+        gate_baseline,
+        gate_inputs,
+        gate_kwargs,
+        v4_route_inputs,
+    )
+
+    assert enable_custom_op(), "vLLM-Ascend custom operators could not be loaded"
+    x, weight, bias = (
+        t.npu() if t is not None else None for t in gate_inputs(ascend_case, 2026)
+    )
+    routing = {}
+    if route != "score":
+        routing = v4_route_inputs(ascend_case, route, x.device)
+        if "hash" in route:
+            bias = None
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        kwargs = dict(
+            **gate_kwargs(ascend_case),
+            **routing,
+            output_dtypes=(ascend_case.logits_dtype, torch.int32),
+        )
+        handle = prepare_megagate(x, weight, bias, **kwargs)
+        candidate = partial(
+            flaggems_vllm.megagate, x, weight, bias, prepared=handle, **kwargs
+        )
+        native = partial(gate_baseline, ascend_case, x, weight, bias, **routing)
+
+        benchmark = base.Benchmark("megagate", native)
+        samples = {"native": [], "prepared": []}
+        for index in range(3):
+            pairs = (("native", native), ("prepared", candidate))
+            for name, operation in pairs if index % 2 == 0 else reversed(pairs):
+                samples[name].append(benchmark.get_latency(operation))
+    latency_base = mean(samples["native"])
+    latency = mean(samples["prepared"])
+    metrics = consts.BenchmarkMetrics(
+        # Include the route so the report parser keeps same-shape V4 cases distinct.
+        shape_detail=(tuple(x.shape), tuple(weight.shape), ascend_case.topk, route),
+        latency_base=latency_base,
+        latency=latency,
+        speedup=latency_base / latency,
+    )
+    report = asdict(
+        consts.BenchmarkResult(
+            op_name=benchmark.op_name,
+            dtype=str(x.dtype),
+            mode=Config.mode.value,
+            level=Config.bench_level.value,
+            result=[metrics],
+        )
+    )
+    report["result"][0].update(
+        case_id=f"{ascend_case.id}-{route}",
+        route=route,
+        logits_dtype=str(ascend_case.logits_dtype),
+        samples_ms=samples,
+    )
+    update_result(benchmark.op_name, report, merge_by_dtype=True)
