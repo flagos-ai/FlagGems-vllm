@@ -4112,18 +4112,36 @@ else:
 
     @pytest.mark.megamoe
     @pytest.mark.megamoe_fp8_hygon
+    def test_megamoe_hygon_fp8_exports():
+        from unittest.mock import patch
+
+        from flaggems_vllm.runtime.backend import _hygon
+        from flaggems_vllm.runtime.backend._hygon.mega import megamoe as hygon_mega
+
+        with ExitStack() as imports:
+            if flaggems_vllm.vendor_name != "hygon" and not has_triton_tle():
+                # Hygon ops eagerly imports an unrelated TLE-only convolution.
+                # Restore both the module cache and the parent package after import.
+                name = f"{_hygon.__name__}.ops.causal_conv1d_update"
+                stub = SimpleNamespace(causal_conv1d_update=None)
+                imports.enter_context(patch.dict(sys.modules, {name: stub}))
+                imports.enter_context(patch.dict(vars(_hygon)))
+
+            from flaggems_vllm.runtime.backend._hygon import ops as hygon_ops
+            from flaggems_vllm.runtime.backend._hygon.ops import (
+                megamoe as hygon_ops_megamoe,
+            )
+
+            assert "megamoe_fp8" in hygon_ops.__all__
+            assert hygon_ops.megamoe_fp8 is hygon_mega.megamoe_fp8
+            assert not hasattr(hygon_ops_megamoe, "megamoe_fp8")
+
+    @pytest.mark.megamoe
+    @pytest.mark.megamoe_fp8_hygon
     def test_megamoe_hygon_arch_isolation(monkeypatch):
         """Verify gfx936/gfx938 arch detection and FP8 MegaMoE entry guard isolation."""
-        from types import SimpleNamespace
-
-        from flaggems_vllm.runtime.backend._hygon import ops as hygon_ops
         from flaggems_vllm.runtime.backend._hygon.mega import megamoe as hygon_mega
-        from flaggems_vllm.runtime.backend._hygon.ops import (
-            megamoe as hygon_ops_megamoe,
-        )
 
-        assert "megamoe_fp8" in hygon_ops.__all__
-        assert not hasattr(hygon_ops_megamoe, "megamoe_fp8")
         monkeypatch.setattr(flaggems_vllm, "vendor_name", "hygon")
         monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
         monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
