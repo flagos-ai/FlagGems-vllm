@@ -19,7 +19,7 @@ import triton
 
 from flaggems_vllm import runtime
 from flaggems_vllm.runtime import torch_device_fn
-from flaggems_vllm.runtime.backend._metax.ops.flash_attention import int8_tle_common
+from flaggems_vllm.runtime.backend._metax.ops.flash_attention import common
 from flaggems_vllm.runtime.backend._metax.ops.flash_attention.common import (
     fill_tensor,
     tn_compile_scenario,
@@ -27,11 +27,6 @@ from flaggems_vllm.runtime.backend._metax.ops.flash_attention.common import (
 from flaggems_vllm.runtime.backend._metax.ops.flash_attention.direct import (
     flash_varlen_int8_fwd_kernel,
     launch_direct,
-)
-from flaggems_vllm.runtime.backend._metax.ops.flash_attention.int8_tle_decode import (
-    launch_int8_tle_decode,
-)
-from flaggems_vllm.runtime.backend._metax.ops.flash_attention.int8_tle_prefill import (
     launch_int8_tle_prefill,
 )
 from flaggems_vllm.runtime.backend._metax.ops.flash_attention.ragged import (
@@ -49,6 +44,7 @@ from flaggems_vllm.runtime.backend._metax.ops.flash_attention.scheduling import 
 )
 from flaggems_vllm.runtime.backend._metax.ops.flash_attention.splitkv import (
     launch_d256_tn_splitkv,
+    launch_int8_tle_decode,
     launch_page16_decode,
     launch_page32_gqa8_decode,
     launch_splitkv,
@@ -752,8 +748,8 @@ def dispatch_int8_attention(
 ):
     if (
         dim in (64, 128, 256)
-        and int8_tle_common.has_metax_commonir_tle()
-        and int8_tle_common.is_supported_metax_device(dev_idx)
+        and common.has_metax_commonir_tle()
+        and common.is_supported_metax_device(dev_idx)
     ):
         handled = False
         if max_seqlen_q <= 16:
@@ -1138,8 +1134,8 @@ def flash_attn_varlen_func_w8a8_int8(
         return (out, lse) if return_softmax_lse else out
     if (
         dim in (64, 128, 256)
-        and int8_tle_common.has_metax_commonir_tle()
-        and int8_tle_common.is_supported_metax_device(dev_idx)
+        and common.has_metax_commonir_tle()
+        and common.is_supported_metax_device(dev_idx)
     ):
         handled = False
         if max_seqlen_q <= 16:

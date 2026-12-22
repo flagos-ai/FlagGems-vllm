@@ -1540,9 +1540,9 @@ def test_metax_mixed_prefill_decode_d128_d256(
 def test_metax_commonir_tle_fallback(
     monkeypatch, dim, heads, kvheads, qlens, klens, max_key_bound
 ):
-    from flaggems_vllm.runtime.backend._metax.ops.flash_attention import int8_tle_common
+    from flaggems_vllm.runtime.backend._metax.ops.flash_attention import common
 
-    monkeypatch.setattr(int8_tle_common, "has_metax_commonir_tle", lambda: False)
+    monkeypatch.setattr(common, "has_metax_commonir_tle", lambda: False)
     _run_case(
         qlens,
         klens,
