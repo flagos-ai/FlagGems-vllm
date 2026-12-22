@@ -152,8 +152,6 @@ All defaults come from `src/flaggems_vllm/backends.yaml` and can be overridden:
 | `VENV_DIR` | Virtual environment directory (default `.venv`). |
 | `PIP_INDEX_URL` | Primary package index (default: PyPI; use a regional mirror if needed). |
 | `FLAG_GEMS_VERSION` | Override the registry's `flag-gems` pin (default 5.4.0). |
-| `FLAG_GEMS_INDEX` | Index that publishes `flag-gems` (default: FlagOS hosted index). |
-| `FLAG_GEMS_FALLBACK_INDEX` | Searched when `FLAG_GEMS_INDEX` lacks the pinned release (default: FlagOS daily index). |
 | `VLLM_VERSION` | Override a profile whose vLLM pin is `vllm==...` (NVIDIA). |
 | `VLLM_PACKAGE` | Full vLLM requirement or wheel URL; wins over `VLLM_VERSION`. |
 | `COMPILER` | `flagtree`, `triton` or `keep`. |
@@ -196,10 +194,11 @@ be set:
 - **Read-only site-packages**: it adds `--user`, so packages go to
   `~/.local` and you do not need `sudo`. Do not run the script with `sudo`;
   root has a different `HOME` and installs into the system directories.
-- **FlagGems version**: an existing `flag-gems` older than the pin in
-  `backends.yaml` is upgraded (with `--no-deps`, so the vendor torch, numpy and
-  vLLM are not touched). A newer or equal version is kept. The pinned release is
-  looked up in `FLAG_GEMS_INDEX` first, then in `FLAG_GEMS_FALLBACK_INDEX`.
+- **FlagGems version**: setup and CI install the pinned wheel from the
+  FlagOS daily index only, replacing any version shipped in the image.
+  `--no-deps` leaves the vendor's torch, NumPy and vLLM untouched. If the
+  daily index cannot supply the wheel, installation fails rather than falling
+  back to a public mirror.
 - **FlagTree**: in venv mode, installed by default unless FlagTree is already
   present in the new venv (set `USE_FLAGTREE=0` for stock Triton, or
   `--skip-compiler` to leave the compiler alone). In `--no-venv` mode the

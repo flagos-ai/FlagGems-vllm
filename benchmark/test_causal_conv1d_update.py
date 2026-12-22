@@ -23,16 +23,19 @@ import pytest
 
 torch = pytest.importorskip("torch")
 pytest.importorskip("triton")
-pytest.importorskip("torch_npu")
+import flaggems_vllm  # noqa: E402
+
+if flaggems_vllm.vendor_name != "enflame":
+    pytest.importorskip("torch_npu")
 import torch.nn.functional as F  # noqa: E402
 
-import flaggems_vllm  # noqa: E402
 from baseline import native_api  # noqa: E402
 
 from . import base  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend" or not torch.npu.is_available(),
+    flaggems_vllm.vendor_name != "enflame"
+    and (flaggems_vllm.vendor_name != "ascend" or not torch.npu.is_available()),
     reason="causal_conv1d_update requires an Ascend NPU",
 )
 
@@ -243,6 +246,7 @@ def _update_input_fn(shape, dtype, device):
     yield _update_inputs(batch, seqlen, dim, dtype, device)
 
 
+@pytest.mark.causal_conv1d_update
 def test_causal_conv1d_update_perf():
     # Prefer the AscendC kernel, then vllm-ascend's own API, then the local
     # batched F.conv1d reference.

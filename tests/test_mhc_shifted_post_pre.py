@@ -18,7 +18,9 @@ The reference mirrors vLLM's ``mhc_pre_delayed_torch``; the bf16 materialisation
 of the projection is the documented numeric boundary of this implementation.
 """
 
+import ast
 import re
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -132,6 +134,24 @@ _HC_CASES = [1, 4] if QUICK_MODE else [1, 2, 4, 8]
 # ---------------------------------------------------------------------------
 
 
+@contextmanager
+def _ieee_fp32_matmul():
+    """Keep the reference GEMM in full fp32 for the duration of the block.
+
+    Some CI runners (and the MetaX torch build there) enable TF32 globally.
+    The reference post would then pick up the reduced-precision ``bmm``
+    rounding, while the Triton kernel accumulates in fp32; near a collapse
+    cancellation the difference is amplified past the bf16 tolerance even
+    though the operator itself is no less accurate than the fp32 reference.
+    """
+    previous = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous
+
+
 def _norm_ref(layer_input, norm_weight, norm_eps):
     if norm_weight is None:
         return layer_input
@@ -175,9 +195,10 @@ def mhc_shifted_post_pre_ref(
     The projection materialises in bfloat16 before the RMS scaling, which is the
     numeric boundary the Triton kernel reproduces.
     """
-    residual_cur = mhc_post_ref(
-        x, residual, post_layer_mix, comb_res_mix, mix_layout=MixLayout.TRANSPOSED
-    )
+    with _ieee_fp32_matmul():
+        residual_cur = mhc_post_ref(
+            x, residual, post_layer_mix, comb_res_mix, mix_layout=MixLayout.TRANSPOSED
+        )
     hc = residual.shape[-2]
     hidden_size = residual.shape[-1]
     flat = residual_cur.flatten(-2).bfloat16()
@@ -647,6 +668,70 @@ def test_production_path_has_no_torch_compute():
         for match in re.finditer(r"torch\.[A-Za-z_][A-Za-z0-9_.]*", path.read_text()):
             call = match.group(0).rstrip(".")
             assert any(call.startswith(prefix) for prefix in allowed), call
+
+
+def _api_signature(path):
+    tree = ast.parse(path.read_text())
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "mhc_shifted_post_pre":
+            args = node.args
+            return (
+                [a.arg for a in args.posonlyargs],
+                [a.arg for a in args.args],
+                [a.arg for a in args.kwonlyargs],
+                args.vararg.arg if args.vararg else None,
+                args.kwarg.arg if args.kwarg else None,
+                [ast.dump(d) for d in args.defaults],
+                [None if d is None else ast.dump(d) for d in args.kw_defaults],
+            )
+    return None
+
+
+@pytest.mark.mhc_shifted_post_pre
+def test_vendor_entry_points_are_registered():
+    """Each specialized backend exposes and registers the public op name."""
+    root = Path(__file__).resolve().parents[1]
+    backend = root / "src/flaggems_vllm/runtime/backend"
+    generic_api = _api_signature(
+        root / "src/flaggems_vllm/ops/mhc/mhc_shifted_post_pre.py"
+    )
+    assert generic_api is not None
+
+    for vendor in ("ascend", "hygon", "metax", "mthreads", "thead"):
+        module = backend / f"_{vendor}" / "ops" / "mhc_shifted_post_pre.py"
+        assert _api_signature(module) == generic_api, vendor
+
+        init_tree = ast.parse(
+            (backend / f"_{vendor}" / "ops" / "__init__.py").read_text()
+        )
+        imported = any(
+            isinstance(node, ast.ImportFrom)
+            and node.module is not None
+            and node.module.endswith(f"_{vendor}.ops.mhc_shifted_post_pre")
+            and any(alias.name == "mhc_shifted_post_pre" for alias in node.names)
+            for node in init_tree.body
+        )
+        exported = any(
+            isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == "__all__"
+                for target in node.targets
+            )
+            and isinstance(node.value, ast.List)
+            and any(
+                isinstance(elt, ast.Constant) and elt.value == "mhc_shifted_post_pre"
+                for elt in node.value.elts
+            )
+            for node in init_tree.body
+        )
+        assert imported, f"_{vendor}.ops.__init__ does not import the op"
+        assert exported, f"_{vendor}.ops.__init__ does not export the op"
+
+    if gems.vendor_name in ("ascend", "hygon", "metax", "mthreads", "thead"):
+        assert mhc_shifted_post_pre.__module__.endswith(
+            f"_{gems.vendor_name}.ops.mhc_shifted_post_pre"
+        )
+        assert "mhc_shifted_post_pre" in dict(gems.runtime.backend.get_customized_ops())
 
 
 # ---------------------------------------------------------------------------
