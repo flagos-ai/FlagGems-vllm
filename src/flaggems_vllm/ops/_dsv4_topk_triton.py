@@ -26,6 +26,7 @@ def _topk(
     expert_stride: tl.constexpr,
     bias_stride: tl.constexpr,
     block: tl.constexpr,
+    separate_reductions: tl.constexpr,
 ):
     row = tl.program_id(0)
     col = tl.arange(0, block)
@@ -46,7 +47,12 @@ def _topk(
     total = 0.0
     selected = ()
     for slot in tl.static_range(6):
-        _, winner, weight = tl.reduce((score, expert, raw), 0, _pick)
+        if separate_reductions:
+            best = tl.max(score, axis=0)
+            winner = tl.min(tl.where(score == best, expert, 2147483647), axis=0)
+            weight = tl.sum(tl.where(col == winner, raw, 0.0), axis=0)
+        else:
+            _, winner, weight = tl.reduce((score, expert, raw), 0, _pick)
         tl.store(ids + row * 6 + slot, winner)
         selected += (weight,)
         total += weight
@@ -71,4 +77,5 @@ def launch_generic(logits, bias, weights, ids, scale):
         logits.stride(1),
         bias.stride(0),
         triton.next_power_of_2(experts),
+        logits.device.type == "npu",
     )

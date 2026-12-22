@@ -1,6 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-from pathlib import Path
-
 import pytest
 import torch
 
@@ -50,11 +48,10 @@ class Dsv4TopKBenchmark(GenericBenchmark):
         return []
 
     def set_shapes(self, shape_file_path=None):
-        if shape_file_path and Path(shape_file_path).is_file():
-            super().set_shapes(shape_file_path)
-        else:
-            self.shapes = self.DEFAULT_SHAPES
-            self.shape_desc = self.DEFAULT_SHAPE_DESC
+        # Use the same matrix as the NVIDIA collector on every platform.
+        # Platform shape files can supply unrelated default dimensions.
+        self.shapes = self.DEFAULT_SHAPES
+        self.shape_desc = self.DEFAULT_SHAPE_DESC
 
 
 def _inputs(shape, dtype, device):
