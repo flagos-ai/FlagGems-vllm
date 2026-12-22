@@ -71,6 +71,7 @@ def _fused_minimax_m3_grouped_kernel(
     FP8_KV: tl.constexpr,
     BLOCK_HEAD: tl.constexpr,
     ROUND_FP32: tl.constexpr,
+    HCU_SIGNED_NEGATION: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     first_head = tl.program_id(1) * BLOCK_HEAD
@@ -129,7 +130,14 @@ def _fused_minimax_m3_grouped_kernel(
         first = norm * c[None, :] - partner * s[None, :]
         second = norm * c[None, :] + partner * s[None, :]
     else:
-        first = tl.fma(norm, c[None, :], -partner * s[None, :])
+        if HCU_SIGNED_NEGATION:
+            # HCU lowers unary negation to +0.0 - x, which maps +0.0 to
+            # +0.0 instead of -0.0. Flip the IEEE sign before the RoPE FMA.
+            partner_bits = partner.to(tl.uint32, bitcast=True)
+            neg_partner = (partner_bits ^ 0x80000000).to(tl.float32, bitcast=True)
+        else:
+            neg_partner = -partner
+        first = tl.fma(norm, c[None, :], neg_partner * s[None, :])
         second = tl.fma(norm, c[None, :], partner * s[None, :])
     result = tl.where(
         d[None, :] < ROT, tl.where(d[None, :] < ROT // 2, first, second), norm
@@ -445,7 +453,11 @@ def _fused_minimax_m3_op(
         block_head, num_warps = launch_config(qkv.shape[0], packed_heads)
         head_programs = triton.cdiv(packed_heads, block_head)
         kernel = _fused_minimax_m3_grouped_kernel
-        extra_meta = (block_head, device.vendor_name == "mthreads" and fp8_kv)
+        extra_meta = (
+            block_head,
+            device.vendor_name == "mthreads" and fp8_kv,
+            device.vendor_name == "hygon",
+        )
         logger.debug(
             "GEMS_%s FUSED_MINIMAX_M3_QKNORM_ROPE_KV_INSERT",
             device.vendor_name.upper(),

@@ -409,6 +409,42 @@ def test_grouped_minimax_native_fp8_cache(tokens, heads):
             torch.testing.assert_close(ga[index], na[index], atol=0.016, rtol=0.008)
 
 
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="Hygon required")
+def test_hygon_minimax_fp8_signed_rope_zero():
+    from benchmark.minimax_m3_cache_benchmark_utils import make_case
+
+    # Use the same four-head grouped launch as the 512-token regression.
+    tokens, heads, block = 17, 16, 16
+    _, (na, _), (ga, _), _ = make_case(
+        torch, tokens, block, (heads, 1, 1), flaggems_vllm.device, "head-major"
+    )
+    ga = list(ga)
+    qkv = ga[0].view(tokens, heads + 4, 128).zero_()
+    qkv[:, heads, 3] = -0.0
+    qkv[:, heads, 4] = qkv[:, heads, 36] = 1.0
+    qkv[:, heads + 1, 0] = -0.0
+    ga[2].zero_()
+    ga[3].fill_(1)
+    ga[3][:, :2] = -1
+    ga[3][:, 33] = -1
+    key = literal_norm_rope(
+        qkv[:, heads : heads + 1].cpu(), ga[2].cpu(), ga[3].cpu(), ga[4].cpu(), 64
+    )
+    value = qkv[:, heads + 1 : heads + 2].cpu().float()
+    pre_cast = torch.cat((key, value), dim=-1).view(tokens, 256)
+    bytes_ref = pre_cast.to(torch.float8_e4m3fn).view(torch.uint8)
+    cases = [0, 1, 2, 3, 4, 32, 33, 128, 129]
+    assert bytes_ref[0, cases].tolist() == [128, 0, 0, 128, 0, 0, 128, 128, 0]
+    cache = torch.full(na[14].shape, 53, dtype=torch.uint8, device=qkv.device)
+    ga[14], ga[-1] = cache, "fp8_e4m3"
+    flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert(*ga)
+    slots = ga[12].cpu()
+    expected = torch.full(cache.shape, 53, dtype=torch.uint8)
+    expected[slots // block, 0, slots % block] = bytes_ref
+    count, detail = _fp8_cache_mismatch(cache, expected, slots, pre_cast, block)
+    assert count == 0, f"{count} different bytes; {detail}"
+
+
 @pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA required")
 @pytest.mark.parametrize("tokens,heads", [(16, 8), (512, 16)])
 def test_mthreads_minimax_components(tokens, heads):
