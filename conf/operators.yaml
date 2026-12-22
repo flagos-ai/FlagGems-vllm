@@ -553,13 +553,16 @@ ops:
   stages:
   - beta: '5.3'
 - id: compute_slot_mappings
-  description: 'Parallel slot-mapping computation for paged KV caches: parallelises
-    over (request, token block) instead of launching one program per request, removing
-    the serial token walk on prefill batches with few long requests.'
+  description: 'Parallel slot-mapping computation for paged KV caches with Context
+    Parallelism interleaving and trailing pad fill. Includes an Ascend 2D block
+    kernel and Hygon DCU plain-Triton (v0) and TLE layout-pinned (v1, default)
+    kernels.'
   for:
+  - vllm.v1.worker.block_table._compute_slot_mapping_kernel
   - vllm_ascend.ops.triton.compute_slot_mapping._compute_slot_mapping_kernel
   labels:
   - fused
+  - TLE
   - vLLM
   kind:
   - Attention
