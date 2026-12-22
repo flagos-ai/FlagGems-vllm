@@ -52,8 +52,8 @@ class SelectTestsTest(TemporaryRepositoryTestCase):
         for source in (
             "megamhc.py",
             "megamhc_kernel.py",
+            "megamhc_post_async.py",
             "megamhc_tle.py",
-            "megamhc_device.cu",
         ):
             with self.subTest(source=source):
                 self.assertEqual(

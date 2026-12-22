@@ -17,10 +17,10 @@
 from __future__ import annotations
 
 import importlib
-import statistics
 import warnings
 from dataclasses import asdict
 from functools import partial
+from pathlib import Path
 from statistics import mean
 
 import pytest
@@ -322,29 +322,8 @@ def _measure_ascend_mhc(case):
 
 # Normal BF16 token buckets shared with the NVIDIA and Ascend MegaMHC PRs,
 # plus the aligned 4K, 8K, and 32K prefill cases.
-PREPACKED_TOKENS = sorted(
-    {
-        1,
-        2,
-        4,
-        8,
-        16,
-        *range(24, 257, 8),
-        *range(272, 513, 16),
-        1028,
-        2048,
-        3076,
-        3805,
-        4096,
-        4100,
-        8192,
-        12991,
-        13005,
-        13021,
-        16384,
-        32768,
-    }
-)
+_THEAD_PREPACKED_TOKENS = tuple(sorted({*COMPREHENSIVE_TOKENS, 4096, 8192, 32768}))
+_THEAD_ONLINE_TOKENS = (1, 24, 64, 128, 512, 1028, 2048, 3076, 4096, 8192, 16384, 32768)
 
 requires_ppu = pytest.mark.skipif(
     flaggems_vllm.vendor_name != "thead" or not torch.cuda.is_available(),
@@ -352,7 +331,8 @@ requires_ppu = pytest.mark.skipif(
 )
 
 
-def split(args):
+def _thead_split(*args, packed_fn=None):
+    del packed_fn
     x, residual, post, comb, fn, scale, base, norm = args
     residual = flaggems_vllm.mhc_post(
         x, residual, post, comb, mix_layout=MixLayout.TRANSPOSED
@@ -361,59 +341,45 @@ def split(args):
     return residual, post, comb, flaggems_vllm.mhc_rms_norm(y, norm, 1e-6)
 
 
-def _capture(call, args, warmup):
-    for _ in range(warmup):
-        call(args)
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        outputs = call(args)
-    return graph, outputs
+def _thead_candidate(*args, packed_fn=None):
+    return candidate(args, packed_fn=packed_fn)
 
 
-def _paired_graph_medians(args, fused_op):
-    runs = [_capture(op, args, 20) for op in (split, fused_op)]
-    graphs = [graph for graph, _ in runs]
-    samples = [[], []]
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    for i in range(100):
-        for j in (i % 2, 1 - i % 2):
-            start.record()
-            graphs[j].replay()
-            end.record()
-            end.synchronize()
-            samples[j].append(start.elapsed_time(end) * 1000)
-    return tuple(map(statistics.median, samples))
+class TheadMegaMHCBenchmark(base.Benchmark):
+    DEFAULT_METRICS = ["latency_base", "latency", "speedup"]
+    DEFAULT_DTYPES = [torch.bfloat16]
+    DEFAULT_SHAPE_DESC = "T"
+    DEFAULT_SHAPE_FILES = str(Path(__file__).with_name("core_shapes.yaml"))
+
+    def __init__(self, *, prepacked):
+        self.prepacked = prepacked
+        tokens = CORE_TOKENS
+        if Config.bench_level is BenchLevel.COMPREHENSIVE:
+            tokens = _THEAD_PREPACKED_TOKENS if prepacked else _THEAD_ONLINE_TOKENS
+        self.DEFAULT_SHAPES = [(value,) for value in tokens]
+        super().__init__(
+            op_name="megamhc_prepacked" if prepacked else "megamhc",
+            torch_op=_thead_split,
+            gems_op=_thead_candidate,
+        )
+
+    def get_input_iter(self, dtype):
+        assert dtype is torch.bfloat16
+        for (tokens,) in self.shapes:
+            args = make_inputs(tokens, 4096, 4)
+            if self.prepacked:
+                # Prepare fixed weights outside both event timing and Graph capture.
+                packed = flaggems_vllm.pack_mega_mhc_weights(args[4])
+                yield (*args, {"packed_fn": packed})
+            else:
+                yield args
+
+    def record_shapes(self, x, *args, **kwargs):
+        return (x.shape[0],)
 
 
-@pytest.mark.parametrize(
-    "tokens", [1, 24, 64, 128, 512, 1028, 2048, 3076, 4096, 8192, 16384, 32768]
-)
+@pytest.mark.parametrize("prepacked", [False, True], ids=["online", "prepacked"])
 @pytest.mark.megamhc
 @requires_ppu
-def test_mega_mhc(tokens):
-    args = make_inputs(tokens, 4096, 4)
-    baseline, fused = _paired_graph_medians(args, candidate)
-    print(
-        f"MegaMHC CUDA Graph T={tokens} split={baseline:.3f} us fused={fused:.3f} us {baseline / fused:.4f}x"
-    )
-
-
-@pytest.mark.parametrize("tokens", PREPACKED_TOKENS)
-@pytest.mark.megamhc
-@requires_ppu
-def test_mega_mhc_prepacked(tokens):
-    args = make_inputs(tokens, 4096, 4)
-    # Both operators prepare their weights before capture. Keep the packed
-    # tensor alive until all replays have finished.
-    packed = flaggems_vllm.pack_mega_mhc_weights(args[4])
-
-    def fused_op(inputs):
-        return candidate(inputs, packed_fn=packed)
-
-    baseline, fused = _paired_graph_medians(args, fused_op)
-    print(
-        f"MegaMHC prepacked CUDA Graph T={tokens} "
-        f"split={baseline:.3f} us fused={fused:.3f} us {baseline / fused:.4f}x"
-    )
+def test_mega_mhc_thead(prepacked):
+    TheadMegaMHCBenchmark(prepacked=prepacked).run()

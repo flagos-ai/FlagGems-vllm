@@ -92,8 +92,8 @@ FULL_BENCHMARK_TRIGGER_FILES = {
 THEAD_MEGAMHC_SOURCES = (
     "megamhc.py",
     "megamhc_kernel.py",
+    "megamhc_post_async.py",
     "megamhc_tle.py",
-    "megamhc_device.cu",
 )
 
 THEAD_MEGAPREATTENTION_SOURCES = (
