@@ -601,9 +601,7 @@ if _HAS_TLE_SMEM:
 
         if SUB_K64:
             r0 = tl.broadcast_to(tl.arange(0, 4)[:, None], (4, BLOCK_N * 2))
-            c0 = tl.broadcast_to(
-                tl.arange(0, BLOCK_N * 2)[None, :], (4, BLOCK_N * 2)
-            )
+            c0 = tl.broadcast_to(tl.arange(0, BLOCK_N * 2)[None, :], (4, BLOCK_N * 2))
             sp0 = tle.gpu.local_ptr(w_smem, (r0, c0))
             sp1 = tle.gpu.local_ptr(w_smem, (r0 + 4, c0))
             kk64 = tl.arange(0, 64)
@@ -619,9 +617,7 @@ if _HAS_TLE_SMEM:
                 dot = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
                 for half in tl.static_range(2):
                     packed = tl.load(sp0 if half == 0 else sp1).to(tl.uint32)
-                    nibbles = (
-                        packed[:, :, None] >> nibble_shift[None, None, :]
-                    ) & 15
+                    nibbles = (packed[:, :, None] >> nibble_shift[None, None, :]) & 15
                     nibbles = nibbles.reshape(4, 8, 4, BLOCK_N // 16, 2, 2, 2)
                     if NATIVE_LAYOUT:
                         nibbles = nibbles.permute(0, 6, 2, 4, 3, 5, 1)
@@ -658,9 +654,7 @@ if _HAS_TLE_SMEM:
                 packed = tl.load(w_sp).to(tl.uint32)
                 if GROUPS_PER_SPLIT > 1:
                     tl.debug_barrier()
-                nibbles = (
-                    packed[:, :, None] >> nibble_shift[None, None, :]
-                ) & 15
+                nibbles = (packed[:, :, None] >> nibble_shift[None, None, :]) & 15
                 nibbles = nibbles.reshape(8, 8, 4, BLOCK_N // 16, 2, 2, 2)
                 if NATIVE_LAYOUT:
                     nibbles = nibbles.permute(0, 6, 2, 4, 3, 5, 1)
@@ -687,9 +681,7 @@ if _HAS_TLE_SMEM:
         out_offsets = rm[:, None] * size_n + rn[None, :]
         if SPLITS == 1:
             if HAS_BIAS:
-                bias = tl.load(
-                    bias_ptr + _marlin_bias_column(rn, NATIVE_LAYOUT)
-                )
+                bias = tl.load(bias_ptr + _marlin_bias_column(rn, NATIVE_LAYOUT))
                 acc += bias[None, :].to(tl.float32)
             tl.store(
                 c_ptr + out_offsets,
@@ -720,9 +712,7 @@ if _HAS_TLE_SMEM:
                         cache_modifier=".cg",
                     )
                 if HAS_BIAS:
-                    bias = tl.load(
-                        bias_ptr + _marlin_bias_column(rn, NATIVE_LAYOUT)
-                    )
+                    bias = tl.load(bias_ptr + _marlin_bias_column(rn, NATIVE_LAYOUT))
                     total += bias[None, :].to(tl.float32)
                 tl.store(
                     c_ptr + out_offsets,
@@ -808,12 +798,12 @@ if _HAS_TLE_SMEM:
             a9 = tl.load(a_ptr + k_base + 9).to(tl.float32)
 
             if HAS_ZP:
-                zero0 = _marlin_zero_point(
-                    zp_ptr, group, col0, size_n, True
-                ).to(tl.float32)[:, None]
-                zero1 = _marlin_zero_point(
-                    zp_ptr, group, col1, size_n, True
-                ).to(tl.float32)[:, None]
+                zero0 = _marlin_zero_point(zp_ptr, group, col0, size_n, True).to(
+                    tl.float32
+                )[:, None]
+                zero1 = _marlin_zero_point(zp_ptr, group, col1, size_n, True).to(
+                    tl.float32
+                )[:, None]
             else:
                 zero0 = 8.0
                 zero1 = 8.0
@@ -848,12 +838,12 @@ if _HAS_TLE_SMEM:
 
         if SPLITS == 1:
             if HAS_BIAS:
-                acc0 += tl.load(
-                    bias_ptr + _marlin_bias_column(col0, NATIVE_LAYOUT)
-                ).to(tl.float32)
-                acc1 += tl.load(
-                    bias_ptr + _marlin_bias_column(col1, NATIVE_LAYOUT)
-                ).to(tl.float32)
+                acc0 += tl.load(bias_ptr + _marlin_bias_column(col0, NATIVE_LAYOUT)).to(
+                    tl.float32
+                )
+                acc1 += tl.load(bias_ptr + _marlin_bias_column(col1, NATIVE_LAYOUT)).to(
+                    tl.float32
+                )
             tl.store(c_ptr + col0, acc0.to(c_ptr.dtype.element_ty))
             tl.store(c_ptr + col1, acc1.to(c_ptr.dtype.element_ty))
         else:
@@ -869,9 +859,7 @@ if _HAS_TLE_SMEM:
                 for s in tl.static_range(SPLITS):
                     pb = pid_n * (SPLITS * 64) + s * 64 + n_loc
                     tot0 += tl.load(partial_ptr + pb, cache_modifier=".cg")
-                    tot1 += tl.load(
-                        partial_ptr + pb + 8, cache_modifier=".cg"
-                    )
+                    tot1 += tl.load(partial_ptr + pb + 8, cache_modifier=".cg")
                 if HAS_BIAS:
                     tot0 += tl.load(
                         bias_ptr + _marlin_bias_column(col0, NATIVE_LAYOUT)
@@ -1066,8 +1054,8 @@ def _marlin_gemm(
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
 
     if fast_group and not act_order and size_m == 1 and _HAS_TLE_SMEM:
-        splits, groups_per_split, num_warps, num_stages = (
-            _select_hygon_gemv_tle_policy(size_n, num_groups)
+        splits, groups_per_split, num_warps, num_stages = _select_hygon_gemv_tle_policy(
+            size_n, num_groups
         )
         if splits > 1:
             num_n_tiles = size_n // 64
