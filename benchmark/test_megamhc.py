@@ -435,9 +435,9 @@ def test_megamhc():
     if flaggems_vllm.vendor_name == "hygon":
         return _run_hygon()
     if flaggems_vllm.vendor_name == "enflame":
-        # No vLLM tilelang baseline exists on GCU; measure the enflame Triton latency only.
         if Config.mode is not BenchMode.KERNEL:
             raise ValueError("MegaMHC benchmark requires --mode kernel")
+        # No vLLM tilelang baseline exists on GCU; measure the enflame Triton latency only.
         benchmark = MegaMHCBenchmark(
             op_name="megamhc",
             torch_op=None,

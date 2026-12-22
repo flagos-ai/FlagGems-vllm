@@ -48,6 +48,7 @@ from flaggems_vllm.ops.concat_and_cache_mla_rope_fused import (
     concat_and_cache_mla_rope_fused,
 )
 from flaggems_vllm.ops.concat_mla_q import concat_mla_q
+from flaggems_vllm.ops.convert_fp8 import convert_fp8
 from flaggems_vllm.ops.fused_kimi_k3_mla_decode_q_concat_ds_mla_insert import (
     fused_kimi_k3_mla_decode_q_concat_ds_mla_insert,
 )
@@ -391,6 +392,7 @@ from flaggems_vllm.ops.vit_attention import (
     vision_flash_attn_varlen,
     vit_flash_attn_wrapper,
 )
+from flaggems_vllm.ops.zero_block_ids import zero_block_ids
 
 __all__ = [
     "act_quant_triton",
@@ -434,6 +436,7 @@ __all__ = [
     "concat_query",
     "configure_fused_matmul_reduce_scatter",
     "contiguous_copy",
+    "convert_fp8",
     "cooperative_topk",
     "copy_to",
     "cp_gather_indexer_k_quant_cache",
@@ -671,6 +674,7 @@ __all__ = [
     "weight_norm",
     "weight_norm_interface",
     "weight_norm_interface_backward",
+    "zero_block_ids",
     "zero_state_rows",
 ]
 
