@@ -12,6 +12,7 @@ import triton
 
 from benchmark import base, consts
 from benchmark.conftest import TEST_RESULTS, update_result
+from benchmark.utils import ascend_profiler_latency
 from flaggems_vllm import device as DEVICE
 from flaggems_vllm import gather_sampler_output, runtime
 
@@ -47,6 +48,12 @@ else:
         "_unpack_logprobs_kernel": _unpack_logprobs_kernel,
     }
     VLLM_REFERENCE_UNAVAILABLE_REASON = None
+
+
+LOGPROB_DTYPES = [torch.float16, torch.bfloat16, torch.float32]
+# The Ascend compiler cannot lower vLLM's FP64-to-FP32 logprob cast.
+if runtime.device.vendor_name != "ascend":
+    LOGPROB_DTYPES.append(torch.float64)
 
 
 SAMPLER_SHAPES = [
@@ -348,16 +355,7 @@ def check_reference(case):
                 "enflame GCU grid.y hardware limit 255 rejects "
                 "the vLLM logprob reference launch"
             )
-        # Some Ascend compilers cannot lower vLLM's fp64 -> fp32 conversion.
-        # Never suppress a candidate error or a reference value mismatch.
-        if not (
-            runtime.device.vendor_name == "ascend"
-            and case.name == "_pack_logprobs_kernel"
-            and case.args[6].dtype == torch.float64
-            and "unsupported datatype for arith::TruncFOp to hfusion" in str(exc)
-        ):
-            raise
-        return "Ascend cannot compile vLLM FP64 logprob packing (TruncFOp)"
+        raise
     check_case(case)
     return None
 
@@ -409,6 +407,14 @@ def check_case(case):
 
 
 class BatchShardBenchmark(base.Benchmark):
+    def get_latency(self, op, *args, **kwargs):
+        if (
+            runtime.device.vendor_name == "ascend"
+            and base.Config.mode == consts.BenchMode.KERNEL
+        ):
+            return ascend_profiler_latency(lambda: op(*args, **kwargs))
+        return super().get_latency(op, *args, **kwargs)
+
     def run(self):
         self._missing_reference = {}
         previous = len(TEST_RESULTS.get(self.op_name, {}).get("details", []))
@@ -530,12 +536,7 @@ def test_gather_sampler_output_perf(kernel_name):
     dtypes = {
         "_pack_sampler_output_kernel": [torch.int32, torch.int64],
         "_unpack_gathered_output_kernel": [torch.int64],
-        "_pack_logprobs_kernel": [
-            torch.float16,
-            torch.bfloat16,
-            torch.float32,
-            torch.float64,
-        ],
+        "_pack_logprobs_kernel": LOGPROB_DTYPES,
         "_unpack_logprobs_kernel": [torch.float32],
     }
     if runtime.device.vendor_name == "enflame":
