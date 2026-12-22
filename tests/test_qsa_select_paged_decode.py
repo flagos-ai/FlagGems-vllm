@@ -633,8 +633,7 @@ def test_qsa_select_paged_decode_bad_visible_shape():
         qsa_select_paged_decode(*args)
 
 
-def test_qsa_decode_metax_topk_uses_top_k_per_row(monkeypatch):
-    import contextlib
+def test_qsa_decode_metax_uses_shared_persistent_topk(monkeypatch):
     import importlib
     import types
 
@@ -642,38 +641,27 @@ def test_qsa_decode_metax_topk_uses_top_k_per_row(monkeypatch):
         "flaggems_vllm.ops.qwen4.qsa_select_paged_decode"
     )
     calls = []
+    fake = types.SimpleNamespace(persistent_topk=object(), HAS_TLE=True)
 
-    def fake_top_k_per_row_decode(
-        logits,
-        next_n,
-        seq_lens,
-        indices,
-        num_rows,
-        stride0,
-        stride1,
-        top_k,
-    ):
-        calls.append((next_n, seq_lens, indices, num_rows, stride0, stride1, top_k))
+    def fake_import(name):
+        calls.append(name)
+        return fake
 
-    fake_logits = types.SimpleNamespace(
-        device=torch.device("cpu"),
-        shape=(80, 2048),
-        stride=lambda dim: 2048 if dim == 0 else 1,
-    )
+    monkeypatch.setattr(mod, "_VENDOR_NAME", "metax")
+    monkeypatch.setattr(mod, "_HAS_PERSISTENT_TOPK", False)
+    monkeypatch.setattr(mod, "_PERSISTENT_TOPK_IMPORT_ERROR", "")
+    monkeypatch.setattr(mod, "persistent_topk", None)
+    monkeypatch.setattr(mod, "HAS_TLE", False)
     monkeypatch.setattr(
-        mod, "top_k_per_row_decode", fake_top_k_per_row_decode
-    )
-    monkeypatch.setattr(
-        mod.torch_device_fn,
-        "device",
-        lambda device: contextlib.nullcontext(),
+        mod, "importlib", types.SimpleNamespace(import_module=fake_import)
     )
 
-    mod._METAX_SPEC.topk(fake_logits, "lengths", "indices", 512)
+    mod._load_persistent_topk()
 
-    assert calls == [(1, "lengths", "indices", 80, 2048, 1, 512)]
-    assert mod._METAX_SPEC.topk is mod._top_k_per_row
-    assert mod._METAX_SPEC.check_backend is mod._check_top_k_per_row
+    assert calls == ["flaggems_vllm.ops.persistent_topk"]
+    assert mod._HAS_PERSISTENT_TOPK
+    assert mod.persistent_topk is fake.persistent_topk
+    assert mod.HAS_TLE is True
 
 
 def test_qsa_decode_ppu_topk_uses_backend_persistent_topk(monkeypatch):

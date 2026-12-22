@@ -432,6 +432,31 @@ def test_persistent_topk_data_distributions(lengths_list, dist):
     torch.testing.assert_close(vals_g, vals_t, atol=1e-4, rtol=1e-4)
 
 
+@pytest.mark.persistent_topk
+@torch.inference_mode()
+@_needs_histogram
+def test_persistent_topk_mid_tie_group():
+    """33..64-way ties must fill every remaining top-k slot on MetaX."""
+    rows, cols, length, topk = 80, 2048, 541, 512
+    logits = torch.full(
+        (rows, cols), float("-inf"), dtype=torch.float32, device=device
+    )
+    values = torch.cat(
+        (
+            torch.arange(1, 507, dtype=torch.float32, device=device),
+            torch.zeros(35, dtype=torch.float32, device=device),
+        )
+    )
+    logits[:, :length] = values
+    seq_lens = [length] * rows
+
+    indices = _gems_decode(logits, seq_lens, topk, max_seq_len=cols)
+    assert int(indices.min()) >= 0
+    vals_g = _selected_values(logits, indices)
+    vals_t = _selected_values(logits, _torch_ref(logits, seq_lens, topk))
+    torch.testing.assert_close(vals_g, vals_t, atol=1e-4, rtol=1e-4)
+
+
 # ---------------------------------------------------------------------------
 # Ascend 910B coverage
 #
