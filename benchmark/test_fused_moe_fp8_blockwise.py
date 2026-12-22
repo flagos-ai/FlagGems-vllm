@@ -430,6 +430,11 @@ def _gems_fused_moe_fp8_blockwise_wrapper(
     )
 
 
+def fp8_blockwise_baseline_op(vendor_name):
+    """Return the blockwise FP8 baseline used by benchmarks and accuracy checks."""
+    return production_fp8_moe_op(vendor_name) or _vllm_fused_moe_fp8_blockwise_wrapper
+
+
 @pytest.mark.fused_experts_impl
 @pytest.mark.skipif(
     not (HAS_VLLM_FUSED_MOE and _SUPPORTS_FP8)
@@ -444,10 +449,7 @@ def test_fused_moe_fp8_blockwise():
     """
     bench = FusedMoEFP8BlockwiseBenchmark(
         op_name="fused_experts_impl",
-        torch_op=(
-            production_fp8_moe_op(flaggems_vllm.vendor_name)
-            or _vllm_fused_moe_fp8_blockwise_wrapper
-        ),
+        torch_op=fp8_blockwise_baseline_op(flaggems_vllm.vendor_name),
         dtypes=[torch.bfloat16],
     )
     bench.set_gems(_gems_fused_moe_fp8_blockwise_wrapper)

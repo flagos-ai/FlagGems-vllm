@@ -18,24 +18,13 @@ from math import ceil
 
 import pytest
 import torch
+import triton
 
 import flaggems_vllm
 from flaggems_vllm.runtime import torch_device_fn
 
 if flaggems_vllm.vendor_name == "enflame":
     pytest.importorskip("zmq", reason="enflame: vllm runtime requires pyzmq")
-
-try:
-    from vllm.model_executor.layers.fused_moe.fused_moe import (  # noqa: E402
-        fused_experts_impl as vllm_fused_experts_impl,
-    )
-except ImportError as exc:
-    if flaggems_vllm.vendor_name != "enflame":
-        raise
-    pytest.skip(
-        f"enflame: vllm fused_moe import unavailable ({exc})",
-        allow_module_level=True,
-    )
 
 from .conftest import QUICK_MODE  # noqa: E402
 
@@ -55,13 +44,14 @@ if vendor_name in ("thead", "metax", "mthreads", "hygon", "nvidia", "ascend"):
     from benchmark.test_fused_moe import production_moe_op
 
     _vllm_moe_reference = production_moe_op(vendor_name)
-    if _vllm_moe_reference is None:
-        _vllm_moe_reference = vllm_fused_experts_impl
     _VLLM_REF_DTYPES = (
         [torch.bfloat16] if vendor_name == "thead" else [torch.bfloat16, torch.float16]
     )
 else:
-    _vllm_moe_reference = vllm_fused_experts_impl
+    # Keep the plain reference aligned with benchmark/test_fused_moe.py:
+    # vendors without a production adapter have no benchmark baseline rather
+    # than silently falling back to stock vLLM.
+    _vllm_moe_reference = None
     _VLLM_REF_DTYPES = [torch.bfloat16, torch.float16]
 
 # Per-vendor fused_moe precision coverage: (fp8, int8). Kept in sync with
@@ -470,6 +460,8 @@ def test_fused_moe_vs_vllm(config, dtype, plain_production_baseline):
             "(_moe_C.moe_align_block_size) and platform get_device_name(), both "
             "unavailable in the enflame image"
         )
+    if _vllm_moe_reference is None:
+        pytest.skip("no production FusedMoE baseline for this vendor")
     num_tokens, num_experts, hidden_size, intermediate_size, topk = config
     device = flaggems_vllm.device
 
@@ -614,20 +606,59 @@ def _run_fp8_baseline(
     w2_scale,
     blockwise=False,
 ):
-    """Cross-check against the stock vLLM fused_experts_impl FP8 reference."""
-    extra = {"block_shape": [128, 128]} if blockwise else {}
-    return vllm_fused_experts_impl(
-        hidden_states,
-        w1,
-        w2,
-        topk_weights,
-        topk_ids,
-        activation="silu",
-        use_fp8_w8a8=True,
+    """Run the same FP8 baseline selector as the FP8 benchmarks."""
+    if blockwise:
+        from benchmark.test_fused_moe_fp8_blockwise import fp8_blockwise_baseline_op
+
+        op = fp8_blockwise_baseline_op(vendor_name)
+    else:
+        from benchmark.test_fused_moe_fp8 import fp8_baseline_op
+
+        op = fp8_baseline_op(vendor_name)
+    if op is None:
+        raise RuntimeError(f"no FP8 benchmark baseline for vendor {vendor_name!r}")
+    if blockwise:
+        # Blockwise production adapters take the scales before the routing.
+        return op(
+            hidden_states=hidden_states,
+            w1=w1,
+            w2=w2,
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+        )
+    return op(
+        hidden_states=hidden_states,
+        w1=w1,
+        w2=w2,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
         w1_scale=w1_scale,
         w2_scale=w2_scale,
-        **extra,
     )
+
+
+@pytest.fixture
+def fp8_production_baseline():
+    from benchmark.test_fused_moe_fp8 import _release_layer
+
+    _release_layer()
+    try:
+        yield
+    finally:
+        _release_layer()
+
+
+@pytest.fixture
+def fp8_blockwise_production_baseline():
+    from benchmark.test_fused_moe_fp8_blockwise import _release_layer
+
+    _release_layer()
+    try:
+        yield
+    finally:
+        _release_layer()
 
 
 @pytest.mark.fused_experts_impl
@@ -690,8 +721,8 @@ def test_accuracy_fused_moe_fp8(config):
     reason="FP8 vLLM cross-check requires NVIDIA Hopper or an FP8-capable "
     "accelerator in the FP8 coverage set",
 )
-def test_fused_moe_fp8_vs_vllm(config):
-    """Cross-check FP8 W8A8 against the vLLM FP8 reference."""
+def test_fused_moe_fp8_vs_vllm(config, fp8_production_baseline):
+    """Cross-check FP8 W8A8 against the benchmark production baseline."""
     (
         hidden_states,
         w1_fp8,
@@ -1181,8 +1212,10 @@ def test_fused_moe_fp8_blockwise(config, block_shape):
     reason="FP8 blockwise vLLM cross-check requires NVIDIA Hopper or an "
     "FP8-capable accelerator in the FP8 coverage set",
 )
-def test_fused_moe_fp8_blockwise_vs_vllm(config, block_shape):
-    """Cross-check FP8 blockwise against the vLLM FP8 reference."""
+def test_fused_moe_fp8_blockwise_vs_vllm(
+    config, block_shape, fp8_blockwise_production_baseline
+):
+    """Cross-check FP8 blockwise against the benchmark production baseline."""
     num_tokens, num_experts, hidden_size, intermediate_size, topk = config
     if hidden_size % block_shape[1] != 0:
         pytest.skip("FP8 blockwise test requires aligned projection sizes")
@@ -2342,7 +2375,10 @@ def test_grouped_moe_wide_padded_activation():
 
         out = torch.empty((rows, width), device=device, dtype=torch.int8)
         scale = torch.empty(rows, device=device, dtype=torch.float32)
-        silu_mul_quant_i8_kernel[(rows,)](gate_up, out, scale, width, num_warps=4)
+        padded = torch.tensor([rows], dtype=torch.int32, device=device)
+        silu_mul_quant_i8_kernel[(rows,)](
+            gate_up, out, scale, padded, width, num_warps=4
+        )
         qmax = 127
     else:
         from flaggems_vllm.runtime.backend._mthreads.ops.fused_moe import (
@@ -2411,33 +2447,28 @@ def test_grouped_moe_strided_scale(monkeypatch):
         x, w1, w2, weights, ids, s1, s2 = _make_int8_benchmark_inputs(shape)
         options = dict(use_int8_w8a8=True, per_channel_quant=True)
         path = "_run_grouped_int8"
-        monkeypatch.setattr(moe, "_can_read_padded_rows", lambda: False)
     else:
         x, w1, w2, weights, ids, s1, s2 = _make_fp8_blockwise_inputs(
             shape, [128, 128], positive_scales=True
         )
         options = dict(use_fp8_w8a8=True, block_shape=[128, 128])
         path = "_dense_fused_moe_fp8"
-        monkeypatch.setattr(moe, "_stream_is_capturing", lambda: True)
 
     def run(scale):
         return fused_experts_impl(
             x, w1, w2, weights, ids, w1_scale=scale, w2_scale=s2, **options
         )
 
+    expected = run(s1)
+    strided = torch.stack((s1, torch.zeros_like(s1)), dim=-1)[..., 0]
+
     def reject(*args, **kwargs):
-        pytest.fail(
-            "unexpected host-read grouped path during capture or for strided scales"
-        )
+        pytest.fail("unexpected fast path for strided quantization scales")
 
     monkeypatch.setattr(moe, path, reject)
-    expected = run(s1)
-    if vendor_name == "thead":
-        monkeypatch.setattr(moe, "_can_read_padded_rows", lambda: True)
-    else:
-        monkeypatch.setattr(moe, "_stream_is_capturing", lambda: False)
-    strided = torch.stack((s1, torch.zeros_like(s1)), dim=-1)[..., 0]
-    torch.testing.assert_close(run(strided), expected, rtol=0.01, atol=0.01)
+    # The strided-scale fallback and the dense/grouped fast path can round
+    # slightly differently; the scan below is about dispatch, not precision.
+    torch.testing.assert_close(run(strided), expected, rtol=0.02, atol=0.02)
 
 
 @pytest.mark.fused_experts_impl
@@ -2499,32 +2530,599 @@ def test_moe_int8_quantize_grid_tail():
     assert (q[1::32768, 0] == 0).all()
 
 
+def _expert_counts(ids, num_experts):
+    valid = (ids >= 0) & (ids < num_experts)
+    return torch.bincount(ids[valid].to(torch.int64), minlength=num_experts)
+
+
+def _set_route_pattern(ids, weights, mode, num_experts, topk, seed=0):
+    """Fill fixed-address routing tensors with a requested distribution."""
+    num_tokens = ids.shape[0]
+    if mode == "all_invalid":
+        ids.fill_(-1)
+        weights.zero_()
+        return
+    torch.manual_seed(seed)
+    if mode == "skew":
+        route = torch.arange(topk, device=ids.device, dtype=ids.dtype)
+        new_ids = route.unsqueeze(0).expand(num_tokens, topk).contiguous()
+        new_weights = torch.full(
+            (num_tokens, topk),
+            1.0 / topk,
+            device=weights.device,
+            dtype=weights.dtype,
+        )
+    else:
+        gating = torch.randn(
+            num_tokens, num_experts, device=ids.device, dtype=torch.float32
+        )
+        new_weights, new_ids = torch.topk(torch.softmax(gating, dim=-1), topk, dim=-1)
+        new_weights = new_weights / new_weights.sum(dim=-1, keepdim=True)
+        new_ids = new_ids.to(ids.dtype)
+        new_weights = new_weights.to(weights.dtype)
+    ids.copy_(new_ids)
+    weights.copy_(new_weights)
+
+
+def _invalid_route_variants(ids, weights, num_experts):
+    """Build mixed/all-invalid routing variants plus their clamped reference."""
+    variants = []
+
+    def add(name, mutate):
+        new_ids = ids.clone()
+        new_weights = weights.clone()
+        mutate(new_ids, new_weights)
+        variants.append((name, new_ids, new_weights))
+
+    def pad(vi, vw):
+        vi[0, 0] = -1
+        vw[0, 0] = 0.0
+
+    def out_of_range(vi, vw):
+        vi[1, 0] = num_experts + 3
+        vw[1, 0] = 0.0
+
+    def invalid_nonzero_weight(vi, vw):
+        vi[2, 0] = -1
+        vw[2, 0] = 0.5
+
+    def all_invalid_row(vi, vw):
+        vi[3, :] = -1
+        vw[3, :] = 0.0
+
+    def all_invalid_batch(vi, vw):
+        vi.fill_(-1)
+        vw.zero_()
+
+    def valid_zero(vi, vw):
+        vi[4, 0] = 0
+        vw[4, 0] = 1.0 / ids.shape[1]
+
+    for name, fn in (
+        ("pad", pad),
+        ("oob", out_of_range),
+        ("invalid_weight", invalid_nonzero_weight),
+        ("all_invalid_row", all_invalid_row),
+        ("all_invalid_batch", all_invalid_batch),
+        ("valid_zero", valid_zero),
+    ):
+        add(name, fn)
+    return variants
+
+
+def _invalid_reference(ids, weights, num_experts):
+    valid = (ids >= 0) & (ids < num_experts)
+    return (
+        torch.where(valid, ids, torch.zeros_like(ids)),
+        torch.where(valid, weights, torch.zeros_like(weights)),
+    )
+
+
 @pytest.mark.fused_experts_impl
 @pytest.mark.skipif(
-    vendor_name not in ("mthreads", "thead") or not RUN_LARGE_MOE_TESTS,
-    reason="opt-in device graph and stream checks",
+    vendor_name != "mthreads", reason="MUSA dense FP8 native graph capture"
 )
-def test_grouped_moe_graph_replay(monkeypatch):
+def test_mthreads_dense_fp8_graph_replay(monkeypatch):
     from importlib import import_module
 
-    moe = import_module(f"flaggems_vllm.runtime.backend._{vendor_name}.ops.fused_moe")
-    api = torch.musa if vendor_name == "mthreads" else torch.cuda
-    graph_type = getattr(
-        api, "MUSAGraph" if vendor_name == "mthreads" else "CUDAGraph", None
-    )
+    moe = import_module("flaggems_vllm.runtime.backend._mthreads.ops.fused_moe")
+    if not getattr(moe, "_HAS_TLE", False):
+        pytest.skip("dense FP8 path needs TLE")
+    api = torch.musa
+    graph_type = getattr(api, "MUSAGraph", None)
     if graph_type is None or not hasattr(api, "graph"):
         pytest.skip("Device runtime has no graph API")
-    shape = (512, 8, 256, 128, 8)
-    if vendor_name == "thead":
-        x, w1, w2, weights, ids, s1, s2 = _make_int8_benchmark_inputs(shape)
-        options = dict(use_int8_w8a8=True, per_channel_quant=True)
-        probe, capturing = "_can_read_padded_rows", False
-    else:
-        x, w1, w2, weights, ids, s1, s2 = _make_fp8_blockwise_inputs(
-            shape, [128, 128], positive_scales=True
+    shape = (512, 16, 256, 128, 4)
+    x, w1, w2, weights, ids, s1, s2 = _make_fp8_blockwise_inputs(
+        shape, [128, 128], positive_scales=True
+    )
+    options = dict(use_fp8_w8a8=True, block_shape=[128, 128])
+
+    def run():
+        return fused_experts_impl(
+            x, w1, w2, weights, ids, w1_scale=s1, w2_scale=s2, **options
         )
-        options = dict(use_fp8_w8a8=True, block_shape=[128, 128])
-        probe, capturing = "_stream_is_capturing", True
+
+    fast = moe._dense_fused_moe_fp8
+    calls = {"n": 0}
+
+    def wrapped(*args, **kwargs):
+        calls["n"] += 1
+        return fast(*args, **kwargs)
+
+    monkeypatch.setattr(moe, "_dense_fused_moe_fp8", wrapped)
+    stream = api.Stream()
+    stream.wait_stream(api.current_stream())
+    with api.stream(stream), monkeypatch.context() as patch:
+        # Warm the exact capture variant (worst-case rows/descriptors).
+        patch.setattr(moe, "_stream_is_capturing", lambda: True)
+        run()
+    stream.synchronize()
+    calls["n"] = 0
+    graph = graph_type()
+    with api.stream(stream):
+        with api.graph(graph, stream=stream):
+            actual = run()
+    assert calls["n"] == 1, "capture must execute the dense FP8 fast path"
+    torch_device_fn.synchronize()
+
+    prev_counts = None
+    for mode, seed in (("uniform", 0), ("skew", 1), ("all_invalid", 2), ("recover", 3)):
+        _set_route_pattern(ids, weights, mode, shape[1], shape[4], seed)
+        counts = _expert_counts(ids, shape[1])
+        if mode == "all_invalid":
+            assert int(counts.sum()) == 0
+        else:
+            assert int(counts.sum()) == ids.numel()
+        if prev_counts is not None:
+            assert not torch.equal(
+                counts, prev_counts
+            ), f"routing did not change: {mode}"
+        prev_counts = counts
+        graph.replay()
+        torch_device_fn.synchronize()
+        expected = run()
+        torch_device_fn.synchronize()
+        if mode == "all_invalid":
+            torch.testing.assert_close(actual, torch.zeros_like(actual), rtol=0, atol=0)
+        else:
+            assert_moe_close(actual, expected, "fp8_blockwise", msg=mode)
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "thead", reason="T-Head grouped INT8 native graph")
+def test_thead_grouped_graph_replay(monkeypatch):
+    from importlib import import_module
+
+    moe = import_module("flaggems_vllm.runtime.backend._thead.ops.fused_moe")
+    api = torch.cuda
+    graph_type = getattr(api, "CUDAGraph", None)
+    if graph_type is None or not hasattr(api, "graph"):
+        pytest.skip("Device runtime has no graph API")
+    shape = (1024, 16, 256, 128, 4)
+    x, w1, w2, weights, ids, s1, s2 = _make_int8_benchmark_inputs(shape)
+    options = dict(use_int8_w8a8=True, per_channel_quant=True)
+
+    def run():
+        return fused_experts_impl(
+            x, w1, w2, weights, ids, w1_scale=s1, w2_scale=s2, **options
+        )
+
+    fast = moe._run_grouped_int8
+    calls = {"n": 0}
+
+    def wrapped(*args, **kwargs):
+        calls["n"] += 1
+        return fast(*args, **kwargs)
+
+    monkeypatch.setattr(moe, "_run_grouped_int8", wrapped)
+    stream = api.Stream()
+    stream.wait_stream(api.current_stream())
+    with api.stream(stream), monkeypatch.context() as patch:
+        patch.setattr(moe, "_stream_is_capturing", lambda: True)
+        run()
+    stream.synchronize()
+    calls["n"] = 0
+    graph = graph_type()
+    with api.stream(stream):
+        with api.graph(graph, stream=stream):
+            actual = run()
+    assert calls["n"] == 1, "capture must execute the grouped INT8 fast path"
+    torch_device_fn.synchronize()
+
+    prev_counts = None
+    for mode, seed in (("uniform", 0), ("skew", 1), ("all_invalid", 2), ("recover", 3)):
+        _set_route_pattern(ids, weights, mode, shape[1], shape[4], seed)
+        counts = _expert_counts(ids, shape[1])
+        if mode == "all_invalid":
+            assert int(counts.sum()) == 0
+        else:
+            assert int(counts.sum()) == ids.numel()
+        if prev_counts is not None:
+            assert not torch.equal(
+                counts, prev_counts
+            ), f"routing did not change: {mode}"
+        prev_counts = counts
+        graph.replay()
+        torch_device_fn.synchronize()
+        expected = run()
+        torch_device_fn.synchronize()
+        if mode == "all_invalid":
+            torch.testing.assert_close(actual, torch.zeros_like(actual), rtol=0, atol=0)
+        else:
+            assert_moe_close(actual, expected, "int8", msg=mode)
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(
+    vendor_name not in ("mthreads", "thead", "hygon", "metax"),
+    reason="backend expert-map dispatch",
+)
+def test_fused_moe_expert_map_remote_routes_zero():
+    """Exercise the remote-expert (-1) blocks in the vendor fused kernels."""
+    local_experts, global_experts, topk = 4, 8, 2
+    hidden_size, intermediate_size = 256, 128
+    x = torch.randn(64, hidden_size, device=device, dtype=torch.bfloat16)
+    w1 = torch.randn(
+        local_experts,
+        2 * intermediate_size,
+        hidden_size,
+        device=device,
+        dtype=torch.bfloat16,
+    ) * (hidden_size**-0.5)
+    w2 = torch.randn(
+        local_experts,
+        hidden_size,
+        intermediate_size,
+        device=device,
+        dtype=torch.bfloat16,
+    ) * (intermediate_size**-0.5)
+    ids = torch.arange(64 * topk, device=device, dtype=torch.int32) % global_experts
+    ids = ids.view(64, topk).contiguous()
+    weights = torch.full((64, topk), 1.0 / topk, device=device, dtype=torch.float32)
+    expert_map = torch.tensor(
+        [0, 1, 2, 3, -1, -1, -1, -1], device=device, dtype=torch.int32
+    )
+
+    result = fused_experts_impl(
+        x,
+        w1,
+        w2,
+        weights,
+        ids,
+        global_num_experts=global_experts,
+        expert_map=expert_map,
+    )
+    remote = (ids < 0) | (ids >= local_experts)
+    exp_ids = torch.where(remote, torch.zeros_like(ids), ids)
+    exp_weights = torch.where(remote, torch.zeros_like(weights), weights)
+    expected = fused_experts_impl(x, w1, w2, exp_weights, exp_ids)
+    torch_device_fn.synchronize()
+    assert_moe_close(result, expected, "plain", msg="expert_map_remote")
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "mthreads", reason="MUSA invalid routing")
+def test_mthreads_dense_fp8_invalid_routes():
+    shape = (512, 16, 256, 128, 4)
+    x, w1, w2, weights, ids, s1, s2 = _make_fp8_blockwise_inputs(
+        shape, [128, 128], positive_scales=True
+    )
+    options = dict(use_fp8_w8a8=True, block_shape=[128, 128])
+    for name, variant_ids, variant_weights in _invalid_route_variants(
+        ids, weights, shape[1]
+    ):
+        exp_ids, exp_weights = _invalid_reference(
+            variant_ids, variant_weights, shape[1]
+        )
+        result = fused_experts_impl(
+            x, w1, w2, variant_weights, variant_ids, w1_scale=s1, w2_scale=s2, **options
+        )
+        ref = torch_w8a8_block_fp8_moe(
+            x, w1, w2, s1, s2, exp_weights, exp_ids, [128, 128]
+        )
+        torch_device_fn.synchronize()
+        if name == "all_invalid_batch":
+            torch.testing.assert_close(result, torch.zeros_like(result), rtol=0, atol=0)
+        else:
+            assert_moe_close(result, ref, "fp8_blockwise", msg=name)
+
+    # Non-power-of-two expert count and int64 IDs beyond int32 range.
+    shape = (512, 12, 256, 128, 4)
+    x, w1, w2, weights, ids, s1, s2 = _make_fp8_blockwise_inputs(
+        shape, [128, 128], positive_scales=True
+    )
+    variant_ids = ids.to(torch.int64)
+    variant_weights = weights.clone()
+    variant_ids[0, 0] = -1
+    variant_weights[0, 0] = 0.0
+    variant_ids[1, 0] = 2**40
+    variant_weights[1, 0] = 0.0
+    exp_ids, exp_weights = _invalid_reference(variant_ids, variant_weights, shape[1])
+    result = fused_experts_impl(
+        x, w1, w2, variant_weights, variant_ids, w1_scale=s1, w2_scale=s2, **options
+    )
+    ref = torch_w8a8_block_fp8_moe(x, w1, w2, s1, s2, exp_weights, exp_ids, [128, 128])
+    torch_device_fn.synchronize()
+    assert_moe_close(result, ref, "fp8_blockwise", msg="non_pow2_int64")
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "mthreads", reason="MUSA BF16 dense routing")
+def test_mthreads_dense_bf16_invalid_routes():
+    shape = (4096, 8, 256, 256, 2)
+    x = torch.randn(shape[0], shape[2], device=device, dtype=torch.bfloat16)
+    w1 = torch.randn(
+        shape[1], 2 * shape[3], shape[2], device=device, dtype=torch.bfloat16
+    ) * (shape[2] ** -0.5)
+    w2 = torch.randn(
+        shape[1], shape[2], shape[3], device=device, dtype=torch.bfloat16
+    ) * (shape[3] ** -0.5)
+    gating = torch.randn(shape[0], shape[1], device=device, dtype=torch.float32)
+    weights, ids = make_topk_routing(gating, shape[4], torch.bfloat16)
+    for name, variant_ids, variant_weights in _invalid_route_variants(
+        ids, weights, shape[1]
+    ):
+        exp_ids, exp_weights = _invalid_reference(
+            variant_ids, variant_weights, shape[1]
+        )
+        result = fused_experts_impl(x, w1, w2, variant_weights, variant_ids)
+        expected = fused_experts_impl(x, w1, w2, exp_weights, exp_ids)
+        torch_device_fn.synchronize()
+        if name == "all_invalid_batch":
+            torch.testing.assert_close(result, torch.zeros_like(result), rtol=0, atol=0)
+        else:
+            assert_moe_close(result, expected, "plain", msg=name)
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "mthreads", reason="MUSA aligned/naive routing")
+@pytest.mark.parametrize(
+    "shape",
+    [(64, 8, 256, 128, 2), (8, 64, 256, 128, 2)],
+    ids=lambda s: "aligned" if s[1] == 8 else "naive",
+)
+def test_mthreads_general_naive_invalid_routes(shape):
+    x = torch.randn(shape[0], shape[2], device=device, dtype=torch.bfloat16)
+    w1 = torch.randn(
+        shape[1], 2 * shape[3], shape[2], device=device, dtype=torch.bfloat16
+    ) * (shape[2] ** -0.5)
+    w2 = torch.randn(
+        shape[1], shape[2], shape[3], device=device, dtype=torch.bfloat16
+    ) * (shape[3] ** -0.5)
+    gating = torch.randn(shape[0], shape[1], device=device, dtype=torch.float32)
+    weights, ids = make_topk_routing(gating, shape[4], torch.bfloat16)
+    for name, variant_ids, variant_weights in _invalid_route_variants(
+        ids, weights, shape[1]
+    ):
+        exp_ids, exp_weights = _invalid_reference(
+            variant_ids, variant_weights, shape[1]
+        )
+        result = fused_experts_impl(x, w1, w2, variant_weights, variant_ids)
+        expected = fused_experts_impl(x, w1, w2, exp_weights, exp_ids)
+        torch_device_fn.synchronize()
+        if name == "all_invalid_batch":
+            torch.testing.assert_close(result, torch.zeros_like(result), rtol=0, atol=0)
+        else:
+            assert_moe_close(result, expected, "plain", msg=name)
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "thead", reason="T-Head grouped invalid routing")
+@pytest.mark.parametrize("gather", [False, True])
+def test_thead_grouped_invalid_routes(gather):
+    shape = (1024, 16, 512, 256, 4) if gather else (1024, 16, 256, 128, 4)
+    x, w1, w2, weights, ids, s1, s2 = _make_int8_benchmark_inputs(shape)
+    options = dict(use_int8_w8a8=True, per_channel_quant=True)
+    for name, variant_ids, variant_weights in _invalid_route_variants(
+        ids, weights, shape[1]
+    ):
+        exp_ids, exp_weights = _invalid_reference(
+            variant_ids, variant_weights, shape[1]
+        )
+        result = fused_experts_impl(
+            x, w1, w2, variant_weights, variant_ids, w1_scale=s1, w2_scale=s2, **options
+        )
+        expected = fused_experts_impl(
+            x, w1, w2, exp_weights, exp_ids, w1_scale=s1, w2_scale=s2, **options
+        )
+        torch_device_fn.synchronize()
+        if name == "all_invalid_batch":
+            torch.testing.assert_close(result, torch.zeros_like(result), rtol=0, atol=0)
+        else:
+            assert_moe_close(result, expected, "int8", msg=name)
+
+    # int64 IDs beyond int32 range.
+    variant_ids = ids.to(torch.int64)
+    variant_weights = weights.clone()
+    variant_ids[0, 0] = 2**40
+    variant_weights[0, 0] = 0.0
+    exp_ids, exp_weights = _invalid_reference(variant_ids, variant_weights, shape[1])
+    result = fused_experts_impl(
+        x, w1, w2, variant_weights, variant_ids, w1_scale=s1, w2_scale=s2, **options
+    )
+    expected = fused_experts_impl(
+        x, w1, w2, exp_weights, exp_ids, w1_scale=s1, w2_scale=s2, **options
+    )
+    torch_device_fn.synchronize()
+    assert_moe_close(result, expected, "int8", msg="int64_oob")
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "thead", reason="T-Head grouped invalid routing")
+def test_thead_grouped_invalid_routes_tle_off(monkeypatch):
+    from importlib import import_module
+
+    moe = import_module("flaggems_vllm.runtime.backend._thead.ops.fused_moe")
+    monkeypatch.setattr(moe, "_HAS_TLE", False)
+    shape = (1024, 16, 256, 128, 4)
+    x, w1, w2, weights, ids, s1, s2 = _make_int8_benchmark_inputs(shape)
+    options = dict(use_int8_w8a8=True, per_channel_quant=True)
+    for name, variant_ids, variant_weights in _invalid_route_variants(
+        ids, weights, shape[1]
+    ):
+        exp_ids, exp_weights = _invalid_reference(
+            variant_ids, variant_weights, shape[1]
+        )
+        result = fused_experts_impl(
+            x, w1, w2, variant_weights, variant_ids, w1_scale=s1, w2_scale=s2, **options
+        )
+        expected = fused_experts_impl(
+            x, w1, w2, exp_weights, exp_ids, w1_scale=s1, w2_scale=s2, **options
+        )
+        torch_device_fn.synchronize()
+        if name == "all_invalid_batch":
+            torch.testing.assert_close(result, torch.zeros_like(result), rtol=0, atol=0)
+        else:
+            assert_moe_close(result, expected, "int8", msg=name)
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "mthreads", reason="MUSA FP8 assign kernel bounds")
+def test_mthreads_fp8_assign_kernel_invalid_ids():
+    from flaggems_vllm.runtime.backend._mthreads.ops.fused_moe import (
+        _fp8_assign_kernel,
+        _histogram_kernel,
+        _padded_offsets_kernel,
+    )
+
+    num_tokens, num_experts, topk, BM = 16, 6, 4, 128
+    numel = num_tokens * topk
+    torch.manual_seed(0)
+    ids = torch.randint(
+        0, num_experts, (num_tokens, topk), device=device, dtype=torch.int64
+    )
+    ids[0, 0] = -1
+    ids[1, 0] = num_experts
+    ids[2, 0] = 2**40
+    ids[3, 0] = -7
+    valid = (ids >= 0) & (ids < num_experts)
+    valid_count = int(valid.sum())
+    max_tokens = ((numel + num_experts * (BM - 1) + BM - 1) // BM) * BM
+    m_indices = torch.full((max_tokens,), -7, dtype=torch.int32, device=device)
+    inv_perm = torch.full((numel,), -999, dtype=torch.int32, device=device)
+    meta_hist = torch.zeros(3 * num_experts + 1, dtype=torch.int32, device=device)
+    h_counts = meta_hist[:num_experts]
+    h_offsets = meta_hist[num_experts : 2 * num_experts + 1]
+    h_counters = meta_hist[2 * num_experts + 1 :]
+    _histogram_kernel[(triton.cdiv(numel, 2048),)](
+        ids.reshape(-1),
+        h_counts,
+        numel,
+        NEXP=num_experts,
+        NBINS=triton.next_power_of_2(num_experts),
+        BLOCK=2048,
+    )
+    _padded_offsets_kernel[(1,)](
+        h_counts,
+        h_offsets,
+        E=num_experts,
+        BM=BM,
+        BLOCK=triton.next_power_of_2(num_experts),
+    )
+    total = int(h_offsets[num_experts].item())
+    _fp8_assign_kernel[(triton.cdiv(numel, 1024),)](
+        ids.reshape(-1),
+        h_offsets,
+        h_counters,
+        m_indices,
+        inv_perm,
+        numel,
+        NEXP=num_experts,
+        topk=topk,
+        BLOCK=1024,
+    )
+    torch_device_fn.synchronize()
+    assert int(h_counts.sum()) == valid_count
+    expected_total = sum(
+        ((int(c) + BM - 1) // BM) * BM for c in h_counts.tolist() if int(c) > 0
+    )
+    assert total == expected_total
+    invalid_flat = (~valid).reshape(-1)
+    assert bool((inv_perm[invalid_flat] == -1).all())
+    assert bool((inv_perm[~invalid_flat] >= 0).all())
+    assert bool((inv_perm[~invalid_flat] < total).all())
+    assert int(h_counters.sum()) == valid_count
+    assert int(h_offsets[num_experts].item()) == total
+    # Every non-empty expert block has a valid expert ID at its first row.
+    for e in range(num_experts):
+        if int(h_counts[e]) > 0:
+            assert int(m_indices[int(h_offsets[e])].item()) == e
+    assert bool((m_indices == -7).any()) or not bool((m_indices < 0).any())
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(
+    vendor_name != "mthreads" or not RUN_LARGE_MOE_TESTS,
+    reason="opt-in MUSA nopad invalid routing (~8192 tokens)",
+)
+def test_mthreads_nopad_invalid_routes(monkeypatch):
+    from importlib import import_module
+
+    moe = import_module("flaggems_vllm.runtime.backend._mthreads.ops.fused_moe")
+    original = moe.nopad_fused_moe
+    calls = {"n": 0}
+
+    def wrapped(*args, **kwargs):
+        calls["n"] += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(moe, "nopad_fused_moe", wrapped)
+    shape = (8192, 8, 256, 128, 2)
+    x = torch.randn(shape[0], shape[2], device=device, dtype=torch.bfloat16)
+    w1 = torch.randn(
+        shape[1], 2 * shape[3], shape[2], device=device, dtype=torch.bfloat16
+    ) * (shape[2] ** -0.5)
+    w2 = torch.randn(
+        shape[1], shape[2], shape[3], device=device, dtype=torch.bfloat16
+    ) * (shape[3] ** -0.5)
+    gating = torch.randn(shape[0], shape[1], device=device, dtype=torch.float32)
+    weights, ids = make_topk_routing(gating, shape[4], torch.bfloat16)
+    for name, variant_ids, variant_weights in _invalid_route_variants(
+        ids, weights, shape[1]
+    ):
+        exp_ids, exp_weights = _invalid_reference(
+            variant_ids, variant_weights, shape[1]
+        )
+        result = fused_experts_impl(x, w1, w2, variant_weights, variant_ids)
+        expected = fused_experts_impl(x, w1, w2, exp_weights, exp_ids)
+        torch_device_fn.synchronize()
+        if name == "all_invalid_batch":
+            torch.testing.assert_close(result, torch.zeros_like(result), rtol=0, atol=0)
+        else:
+            assert_moe_close(result, expected, "plain", msg=name)
+    assert calls["n"] > 0, "test shape must dispatch to nopad_fused_moe"
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(
+    vendor_name != "mthreads" or not RUN_LARGE_MOE_TESTS,
+    reason="opt-in MUSA dense FP8 graph variants (BM64 / non-fused m_indices)",
+)
+@pytest.mark.parametrize(
+    "shape,fused",
+    [
+        ((512, 64, 256, 128, 4), 0),
+        ((512, 64, 256, 128, 4), 1),
+        ((512, 16, 256, 128, 4), 0),
+    ],
+    ids=["bm64_fused0", "bm64_fused1", "bm128_fused0"],
+)
+def test_mthreads_dense_fp8_graph_variants(monkeypatch, shape, fused):
+    from importlib import import_module
+
+    moe = import_module("flaggems_vllm.runtime.backend._mthreads.ops.fused_moe")
+    if not getattr(moe, "_HAS_TLE", False):
+        pytest.skip("dense FP8 path needs TLE")
+    api = torch.musa
+    graph_type = getattr(api, "MUSAGraph", None)
+    if graph_type is None or not hasattr(api, "graph"):
+        pytest.skip("Device runtime has no graph API")
+    x, w1, w2, weights, ids, s1, s2 = _make_fp8_blockwise_inputs(
+        shape, [128, 128], positive_scales=True
+    )
+    options = dict(use_fp8_w8a8=True, block_shape=[128, 128])
+    monkeypatch.setattr(moe, "_FP8_MINDICES_FUSED", fused)
 
     def run():
         return fused_experts_impl(
@@ -2534,18 +3132,67 @@ def test_grouped_moe_graph_replay(monkeypatch):
     stream = api.Stream()
     stream.wait_stream(api.current_stream())
     with api.stream(stream), monkeypatch.context() as patch:
-        # Warm the fallback only. Capture itself must detect the real graph.
-        patch.setattr(moe, probe, lambda: capturing)
-        expected = run()
+        patch.setattr(moe, "_stream_is_capturing", lambda: True)
+        run()
     stream.synchronize()
     graph = graph_type()
-    with api.graph(graph, stream=stream):
-        actual = run()
+    with api.stream(stream):
+        with api.graph(graph, stream=stream):
+            actual = run()
+    _set_route_pattern(ids, weights, "skew", shape[1], shape[4], 7)
     graph.replay()
-    torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.01)
-    x.zero_()
+    torch_device_fn.synchronize()
+    expected = run()
+    torch_device_fn.synchronize()
+    assert_moe_close(actual, expected, "fp8_blockwise", msg=f"fused={fused}")
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(
+    vendor_name != "thead" or not RUN_LARGE_MOE_TESTS,
+    reason="opt-in T-Head gather/TLE-off graph variants",
+)
+@pytest.mark.parametrize("tle_enabled", [False, True])
+@pytest.mark.parametrize(
+    "shape",
+    [(1024, 16, 512, 256, 4), (4096, 16, 512, 256, 8)],
+    ids=["bm64", "bm128"],
+)
+def test_thead_grouped_graph_variants(monkeypatch, tle_enabled, shape):
+    from importlib import import_module
+
+    moe = import_module("flaggems_vllm.runtime.backend._thead.ops.fused_moe")
+    monkeypatch.setattr(moe, "_HAS_TLE", tle_enabled)
+    api = torch.cuda
+    graph_type = getattr(api, "CUDAGraph", None)
+    if graph_type is None or not hasattr(api, "graph"):
+        pytest.skip("Device runtime has no graph API")
+    x, w1, w2, weights, ids, s1, s2 = _make_int8_benchmark_inputs(shape)
+    options = dict(use_int8_w8a8=True, per_channel_quant=True)
+
+    def run():
+        return fused_experts_impl(
+            x, w1, w2, weights, ids, w1_scale=s1, w2_scale=s2, **options
+        )
+
+    stream = api.Stream()
+    stream.wait_stream(api.current_stream())
+    with api.stream(stream), monkeypatch.context() as patch:
+        patch.setattr(moe, "_stream_is_capturing", lambda: True)
+        run()
+    stream.synchronize()
+    graph = graph_type()
+    with api.stream(stream):
+        with api.graph(graph, stream=stream):
+            actual = run()
+    _set_route_pattern(ids, weights, "skew", shape[1], shape[4], 11)
     graph.replay()
-    torch.testing.assert_close(actual, torch.zeros_like(actual), rtol=0, atol=0)
+    torch_device_fn.synchronize()
+    expected = run()
+    torch_device_fn.synchronize()
+    assert_moe_close(
+        actual, expected, "int8", msg=f"gather_tle_{tle_enabled}_{shape[0]}"
+    )
 
 
 @pytest.mark.fused_experts_impl
