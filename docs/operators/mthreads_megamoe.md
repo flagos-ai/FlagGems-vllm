@@ -78,8 +78,8 @@ For each shape we warmed up 20 times, then averaged the maximum rank
 event time over 100 iterations. Gloo exchanges MUSA IPC handles at setup
 and synchronizes ranks outside the timed region. The previous operator
 at dd121af used the same IPC allocator and its original in-call barrier.
-These results compare operator revisions. Native vLLM-MUSA could not
-initialize MCCL with the available MTML libraries.
+These results compare operator revisions. The vLLM-MUSA comparison uses
+the separate native baseline described below.
 
 | T per rank | EP2 dd121af | EP2 revised | EP4 revised | EP8 revised |
 | ---: | ---: | ---: | ---: | ---: |
@@ -131,6 +131,14 @@ path and BF16 reduce-scatter. It excludes the router and serving scheduler.
 For multi-rank runs the harness pads requests below 32 to 32 rows.
 Compare equal lengths separately when reporting small-batch speedups.
 
+The baseline requires both native vLLM-MUSA helpers. It calls
+`maybe_fast_silu_and_mul` after Gate/Up and `maybe_fast_moe_sum` after Down.
+A failed native dispatch on any rank aborts the run to prevent eager
+fallback timings from entering the comparison. For vLLM-MUSA 0.1.32 the
+tested MUSA build is `apache-tvm-ffi==0.1.11.post1+musa.1`, which provides
+`_find_musa_home` for JIT compilation. The result JSON records the required
+helpers and the installed TVM FFI version.
+
 With an unlimited startup stack on S5000, MCCL 2.30.4 topology search can
 hit an inaccessible mapping immediately below the main stack. The multi-rank
 baseline CLI re-executes the worker with an 8 MiB soft stack limit in that
@@ -139,6 +147,30 @@ unchanged. When importing the helper in a separate launcher with an
 unlimited stack, set `ulimit -Ss 8192` before starting Python.
 The JSON records the stack limit, backend, sequence parallelism and
 selected MCCL environment overrides.
+
+### Native baseline results on S5000
+
+The primary speedup metric is `ratio_of_means`. For each iteration take
+the longest full MoE device event across ranks. After 20 warmup iterations,
+average 100 timed iterations per run, then average all runs for each
+shape. Give each shape equal weight and divide the mean vLLM-MUSA latency
+by the mean MegaMoE latency. The JSON field `speedup_mean` separately
+reports the arithmetic mean of individual shape speedups.
+
+| EP | Shapes | vLLM-MUSA mean (ms) | MegaMoE mean (ms) | Speedup | MegaMoE faster |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2 | 53 | 1.5713 | 1.4890 | 1.055× | 32/53 |
+| 4 | 53 | 1.7393 | 1.4494 | 1.200× | 51/53 |
+| 8 | 53 | 3.0674 | 1.4607 | 2.100× | 53/53 |
+| All | 159 | 2.1260 | 1.4664 | 1.450× | 136/159 |
+| Equal input lengths | 141 | 2.2267 | 1.5502 | 1.436× | 118/141 |
+
+These measurements use frozen Qwen3.6-35B-A3B-FP8 layer-zero inputs.
+The native baseline ran once for EP2 and EP4 and three times for EP8.
+EP8 run means varied from 2.4998 to 3.9102 ms. All three runs contribute
+equally, giving 300 timed iterations per EP8 shape. MegaMoE timings come
+from an earlier run of `896d7a6` on the same device IDs. Differences in
+system load across runs can affect the ratios.
 
 ## Reproduction
 

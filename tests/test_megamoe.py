@@ -885,9 +885,15 @@ def test_mthreads_benchmark_compare(tmp_path, monkeypatch):
     summarize = bench._summarize_mthreads_events
     candidate = summarize([[1.0, 1.0, 10.0], [2.0, 2.0, 11.0]], 2, 3)
     baseline = summarize([[3.0, 3.0, 27.0], [4.0, 4.0, 31.0]], 2, 3)
-    baseline["effective_tokens_per_rank"] = 32
-    monkeypatch.setattr(bench, "_run_mthreads_candidate", lambda *_: candidate)
-    monkeypatch.setattr(bench, "_run_mthreads_baseline", lambda *_: baseline)
+    # Unequal repeats distinguish arithmetic means from medians on both sides.
+    candidates = iter([candidate, candidate, summarize([[11.0] * 3] * 2, 2, 3)])
+    baselines = iter([baseline, baseline, summarize([[19.0] * 3] * 2, 2, 3)])
+    monkeypatch.setattr(bench, "_run_mthreads_candidate", lambda *_: next(candidates))
+    monkeypatch.setattr(
+        bench,
+        "_run_mthreads_baseline",
+        lambda *_: dict(next(baselines), effective_tokens_per_rank=32),
+    )
     args = bench._parse_mthreads_args(
         [
             "--devices",
@@ -897,19 +903,22 @@ def test_mthreads_benchmark_compare(tmp_path, monkeypatch):
             "--iterations",
             "3",
             "--repeats",
-            "2",
+            "3",
             "--output-dir",
             str(tmp_path / "compare"),
         ]
     )
 
-    (point,) = bench._benchmark_mthreads(args)["rows"]
-    assert point["megamoe_us"] == 5.0
-    assert point["vllm_us"] == 13.0
-    assert point["speedup"] == pytest.approx(2.6)
+    report = bench._benchmark_mthreads(args)
+    (point,) = report["rows"]
+    assert point["megamoe_us"] == 7.0
+    assert point["vllm_us"] == 15.0
+    assert point["speedup"] == pytest.approx(15.0 / 7.0)
+    assert report["across_shapes"]["ratio_of_means"] == point["speedup"]
     assert [trial["order"] for trial in point["trials"]] == [
         ("megamoe", "vllm"),
         ("vllm", "megamoe"),
+        ("megamoe", "vllm"),
     ]
 
 

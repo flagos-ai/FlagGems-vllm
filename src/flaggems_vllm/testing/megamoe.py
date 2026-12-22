@@ -1286,7 +1286,12 @@ def expert_forward(
     expert_map,
     num_experts,
 ):
-    """Adapt the vLLM expert APIs to accept the already quantized A1 tensor."""
+    """Run the prequantized vLLM expert path with both native MUSA helpers."""
+    from vllm_musa.jit_kernel.csrc.moe import (
+        maybe_fast_moe_sum,
+        maybe_fast_silu_and_mul,
+    )
+
     block_shape = [128, 128]
     down_block_shape = [128, 64]
     tokens = hidden.shape[0]
@@ -1360,7 +1365,9 @@ def expert_forward(
         config,
         **options,
     )
-    moe.apply_moe_activation(activation, activated, gate_up.view(-1, width))
+    # apply_moe_activation silently switches to eager SiLU on a native miss.
+    if not maybe_fast_silu_and_mul(activated, gate_up.view(-1, width)):
+        raise RuntimeError("vLLM-MUSA baseline requires native SiLU and Mul")
     quantized, a2_scale = moe.moe_kernel_quantize_input(
         A=activated,
         A_scale=None,
@@ -1387,7 +1394,8 @@ def expert_forward(
         down_config,
         **down_options,
     )
-    moe.ops.moe_sum(partials, output)
+    if not maybe_fast_moe_sum(partials, output):
+        raise RuntimeError("vLLM-MUSA baseline requires native MoE Sum")
     return output
 
 
@@ -1669,13 +1677,24 @@ class MtsVllmBaseline:
         from importlib import metadata as importlib_metadata
 
         versions = {}
-        for name in ("torch", "vllm", "vllm-musa", "flagtree", "triton"):
+        for name in (
+            "torch",
+            "vllm",
+            "vllm-musa",
+            "apache-tvm-ffi",
+            "flagtree",
+            "triton",
+        ):
             try:
                 versions[name] = importlib_metadata.version(name)
             except importlib_metadata.PackageNotFoundError:
                 versions[name] = "unavailable"
         return {
             "baseline": "vllm-musa native EP eager; independent K64 qA2",
+            "required_native_helpers": [
+                "maybe_fast_silu_and_mul",
+                "maybe_fast_moe_sum",
+            ],
             "aggregation": "mean_iteration_max_rank_event",
             "gate_up_activation_group_k": 128,
             "intermediate_activation_group_k": 64,
