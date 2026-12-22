@@ -287,6 +287,9 @@ from flaggems_vllm.ops.reshape_and_cache_flash import reshape_and_cache_flash
 from flaggems_vllm.ops.reshape_and_cache_flash_strided import (
     reshape_and_cache_flash_strided,
 )
+from flaggems_vllm.ops.rms_norm_dynamic_per_token_quant import (
+    rms_norm_dynamic_per_token_quant,
+)
 from flaggems_vllm.ops.triton_reshape_and_cache_flash import (
     triton_reshape_and_cache_flash,
 )
@@ -647,6 +650,7 @@ __all__ = [
     "reshape_and_cache",
     "reshape_and_cache_flash",
     "reshape_and_cache_flash_strided",
+    "rms_norm_dynamic_per_token_quant",
     "router_gemm",
     "run_kda_projection_overlap",
     "rwkv_ka_fusion",
