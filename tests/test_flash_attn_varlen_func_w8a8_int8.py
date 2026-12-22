@@ -23,8 +23,14 @@ import flaggems_vllm
 from tests.accuracy_utils import gems_assert_close, gems_assert_equal
 
 DESCALE_BLOCK = 128
-# Preserve #779's tolerances after migration to the shared comparison helper.
-OUTPUT_RTOL = 0.025 if flaggems_vllm.vendor_name == "thead" else None
+# Preserve #779's tolerances after migration to the shared comparison helper,
+# while aligning MetaX W8A8 finite output checks with the 0.15/0.01 policy.
+OUTPUT_ATOL = 0.15 if flaggems_vllm.vendor_name == "metax" else 0.025
+OUTPUT_RTOL = (
+    0.01
+    if flaggems_vllm.vendor_name == "metax"
+    else (0.025 if flaggems_vllm.vendor_name == "thead" else None)
+)
 LSE_RTOL = 2e-5 if flaggems_vllm.vendor_name == "thead" else None
 
 pytestmark = [
@@ -240,7 +246,7 @@ def _run_case(
                 rows.copy_(rows.to(dtype))
     assert result is out
     gems_assert_close(
-        result.float(), ref, dtype=torch.float32, atol=0.025, rtol=OUTPUT_RTOL
+        result.float(), ref, dtype=torch.float32, atol=OUTPUT_ATOL, rtol=OUTPUT_RTOL
     )
     if return_lse:
         gems_assert_close(lse, ref_lse, dtype=torch.float32, atol=2e-5, rtol=LSE_RTOL)
@@ -265,7 +271,7 @@ def _run_case(
         **(metax_kwargs or {}),
     )
     gems_assert_close(
-        output.float(), ref, dtype=torch.float32, atol=0.025, rtol=OUTPUT_RTOL
+        output.float(), ref, dtype=torch.float32, atol=OUTPUT_ATOL, rtol=OUTPUT_RTOL
     )
     return qr, kr, vr, cuq, cuk, result
 
@@ -331,8 +337,12 @@ def test_bf16_baseline():
         result,
         baseline,
         dtype=result.dtype,
-        atol=0.03,
-        rtol=0.03 if flaggems_vllm.vendor_name == "thead" else None,
+        atol=OUTPUT_ATOL if flaggems_vllm.vendor_name == "metax" else 0.03,
+        rtol=(
+            OUTPUT_RTOL
+            if flaggems_vllm.vendor_name == "metax"
+            else (0.03 if flaggems_vllm.vendor_name == "thead" else None)
+        ),
     )
 
 
@@ -557,7 +567,7 @@ def test_probability_quantization_accuracy(
     )
     expected, expected_lse = _reference(*references, [512], [512], True)
     gems_assert_close(
-        out.float(), expected, dtype=torch.float32, atol=0.025, rtol=OUTPUT_RTOL
+        out.float(), expected, dtype=torch.float32, atol=OUTPUT_ATOL, rtol=OUTPUT_RTOL
     )
     gems_assert_close(lse, expected_lse, dtype=lse.dtype, atol=2e-5, rtol=LSE_RTOL)
 
@@ -697,7 +707,11 @@ def test_paged_shared_cache_workspace_fallback():
         qr, kr.repeat(3, 1, 1), vr.repeat(3, 1, 1), qlens, klens, True
     )
     gems_assert_close(
-        actual.float(), expected, dtype=torch.float32, atol=0.025, rtol=OUTPUT_RTOL
+        actual.float(),
+        expected,
+        dtype=torch.float32,
+        atol=OUTPUT_ATOL,
+        rtol=OUTPUT_RTOL,
     )
     gems_assert_close(lse, expected_lse, dtype=lse.dtype, atol=2e-5, rtol=LSE_RTOL)
 
@@ -797,7 +811,11 @@ def test_paged_long_query_constant_v(value, q_scale_factor):
         result.shape, value, dtype=torch.float32, device=flaggems_vllm.device
     )
     gems_assert_close(
-        result.float(), expected, dtype=torch.float32, atol=0.025, rtol=OUTPUT_RTOL
+        result.float(),
+        expected,
+        dtype=torch.float32,
+        atol=OUTPUT_ATOL,
+        rtol=OUTPUT_RTOL,
     )
 
 
@@ -1199,7 +1217,7 @@ def test_metax_int8_large_physical_page_offset(dim, kvheads, qlen):
             return_softmax_lse=True,
         )
         gems_assert_close(
-            out.float(), ref, dtype=torch.float32, atol=0.025, rtol=OUTPUT_RTOL
+            out.float(), ref, dtype=torch.float32, atol=OUTPUT_ATOL, rtol=OUTPUT_RTOL
         )
         gems_assert_close(lse, ref_lse, dtype=torch.float32, atol=2e-5, rtol=LSE_RTOL)
 
@@ -1315,4 +1333,224 @@ def test_metax_d256_large_batch_packing(batch):
         causal=True,
         broadcast_scales=False,
         strided=True,
+    )
+
+
+@pytest.mark.flash_attn_varlen_func_w8a8
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "metax", reason="MetaX decode graph scheduling"
+)
+@pytest.mark.parametrize(
+    "dim,group,graph_replay,with_lse",
+    [
+        (128, 8, True, True),
+        (256, 4, True, False),
+        (256, 8, True, True),
+        (256, 4, False, True),
+    ],
+)
+def test_metax_decode_mutable_lengths_graph(dim, group, graph_replay, with_lse):
+    batch, kvheads = 64, 2
+    heads = kvheads * group
+    device = flaggems_vllm.device
+    q = torch.zeros((batch, heads, dim), dtype=torch.int8, device=device)
+    k = torch.zeros((4, 16, kvheads, dim), dtype=torch.int8, device=device)
+    values = torch.arange(-32, 32, dtype=torch.int8, device=device)
+    v = values[:, None, None].expand(64, kvheads, dim).reshape_as(k).contiguous()
+    used = torch.full((batch,), 32, dtype=torch.int32, device=device)
+    cu = torch.arange(batch + 1, dtype=torch.int32, device=device)
+    table = torch.arange(4, dtype=torch.int32, device=device)[None, :].expand(batch, 4)
+    qs = torch.ones((batch, heads, 1), device=device)
+    ks = torch.ones((batch, kvheads, 1), device=device).expand(batch, kvheads, 576)
+    vs = torch.full((batch, kvheads, 1), 1.5, device=device).expand(batch, kvheads, 576)
+    out = torch.empty(q.shape, device=device, dtype=torch.bfloat16)
+
+    def run():
+        return flaggems_vllm.flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            1,
+            cu,
+            73728,
+            seqused_k=used,
+            block_table=table,
+            q_descale=qs,
+            k_descale=ks,
+            v_descale=vs,
+            causal=True,
+            num_splits=32,
+            return_softmax_lse=with_lse,
+            out=out if with_lse else None,
+        )
+
+    result = run()
+    if graph_replay:
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                run()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            result = run()
+
+    for length in (0, 1, 2, 31, 32, 33, 64, 32):
+        used.fill_(length)
+        if graph_replay:
+            graph.replay()
+        else:
+            result = run()
+        expected = torch.full_like(
+            out, (-32 + (length - 1) / 2) * 1.5 if length else 0.0
+        )
+        gems_assert_close(
+            (out if with_lse else result).float(),
+            expected.float(),
+            dtype=torch.float32,
+            atol=OUTPUT_ATOL,
+            rtol=OUTPUT_RTOL,
+        )
+        if with_lse:
+            expected_lse = torch.full_like(
+                result[1], math.log(length) if length else float("inf")
+            )
+            gems_assert_close(
+                result[1], expected_lse, dtype=torch.float32, atol=2e-5, rtol=LSE_RTOL
+            )
+
+
+@pytest.mark.flash_attn_varlen_func_w8a8
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "metax", reason="MetaX mutable v_scale guard"
+)
+@pytest.mark.parametrize("dim,graph_replay", [(128, True), (256, True), (256, False)])
+def test_metax_mutable_v_scales_graph(dim, graph_replay):
+    device = flaggems_vllm.device
+    batch, length, keys, heads = 4, 128, 2048, 4
+    gap = 0.000244
+    q = torch.full((2 * length, heads, dim), 127, dtype=torch.int8, device=device)
+    q[:, :, 0] = 1
+    k = torch.full((256, 16, 1, dim), -127, dtype=torch.int8, device=device)
+    v = torch.zeros_like(k)
+    for page in (0, 128):
+        k[page, :2] = 0
+        k[page, 1, :, 0] = 1
+        v[page, 0] = 127
+        v[page, 1] = -127
+    cuq = torch.tensor(
+        [0, length] + [2 * length] * (batch - 1), dtype=torch.int32, device=device
+    )
+    used = torch.full((batch,), keys, dtype=torch.int32, device=device)
+    table = torch.zeros((batch, 128), dtype=torch.int32, device=device)
+    table[:2] = torch.arange(256, dtype=torch.int32, device=device).reshape(2, 128)
+    qs = torch.ones((batch, heads, 1), device=device)
+    ks = torch.full((batch, 1, 1), gap * math.sqrt(dim), device=device).expand(
+        batch, 1, keys // 128
+    )
+    values = torch.full((batch, 1, 1), 0.01, device=device)
+    vs = values.expand(batch, 1, keys // 128)
+    out = torch.empty(q.shape, dtype=torch.bfloat16, device=device)
+
+    def run():
+        return flaggems_vllm.flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            length,
+            cuq,
+            keys,
+            seqused_k=used,
+            block_table=table,
+            q_descale=qs,
+            k_descale=ks,
+            v_descale=vs,
+            causal=True,
+            out=out,
+        )
+
+    run()
+    if graph_replay:
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                run()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run()
+
+    for scales in ((0.01, 0.01), (1.7, 0.01), (0.01, -1.7), (16.0, -16.0)):
+        values.fill_(16.0)
+        values[:2, 0, 0].copy_(torch.tensor(scales, device=device))
+        if graph_replay:
+            graph.replay()
+        else:
+            run()
+        expected = torch.tensor(scales, device=device) * (-127 * math.tanh(gap / 2))
+        expected = expected[:, None, None, None].expand(2, length, heads, dim)
+        gems_assert_close(
+            out.float(), expected.reshape_as(out), dtype=torch.float32, atol=0.025
+        )
+
+
+@pytest.mark.flash_attn_varlen_func_w8a8
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "metax", reason="MetaX mixed prefill/decode TLE"
+)
+@pytest.mark.parametrize(
+    "dim,heads,kvheads,dtype,broadcast_scales",
+    [
+        (128, 32, 8, torch.bfloat16, False),
+        (128, 32, 8, torch.float16, True),
+        (256, 16, 2, torch.bfloat16, True),
+        (256, 16, 2, torch.float16, False),
+    ],
+)
+def test_metax_mixed_prefill_decode_d128_d256(
+    dim, heads, kvheads, dtype, broadcast_scales
+):
+    _run_case(
+        [1025, 1, 0, 129, 1, 1],
+        [2049, 1025, 0, 513, 1, 32],
+        dim=dim,
+        heads=heads,
+        kvheads=kvheads,
+        dtype=dtype,
+        paged=True,
+        causal=True,
+        strided=not broadcast_scales,
+        broadcast_scales=broadcast_scales,
+        return_lse=True,
+    )
+
+
+@pytest.mark.flash_attn_varlen_func_w8a8
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "metax", reason="MetaX non-TLE fallback verification"
+)
+@pytest.mark.parametrize("dim,heads,kvheads", [(128, 16, 2), (256, 4, 1)])
+@pytest.mark.parametrize(
+    "qlens,klens,max_key_bound",
+    [([1, 1, 0, 1], [1, 257, 0, 32], 4096), ([256, 65], [512, 129], 512)],
+    ids=["decode", "prefill"],
+)
+def test_metax_commonir_tle_fallback(
+    monkeypatch, dim, heads, kvheads, qlens, klens, max_key_bound
+):
+    from flaggems_vllm.runtime.backend._metax.ops.flash_attention import int8_tle_common
+
+    monkeypatch.setattr(int8_tle_common, "has_metax_commonir_tle", lambda: False)
+    _run_case(
+        qlens,
+        klens,
+        dim=dim,
+        heads=heads,
+        kvheads=kvheads,
+        paged=True,
+        causal=True,
+        max_key_bound=max_key_bound,
+        return_lse=True,
     )

@@ -311,6 +311,12 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_mixed_short_split_precision.py",
         "tests/test_prefill_head_order_precision.py",
     ],
+    **{
+        f"src/flaggems_vllm/runtime/backend/_metax/ops/flash_attention/{name}.py": [
+            "tests/test_flash_attn_varlen_func_w8a8_int8.py",
+        ]
+        for name in ("int8_tle_common", "int8_tle_prefill", "int8_tle_decode")
+    },
     "src/flaggems_vllm/ops/qwen4/ple_conv.py": [
         "tests/test_ple_conv.py",
         "tests/test_ple_conv_upstream.py",
@@ -621,6 +627,12 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
         "benchmark/test_flash_attn_varlen_func.py",
     ],
+    **{
+        f"src/flaggems_vllm/runtime/backend/_metax/ops/flash_attention/{name}.py": [
+            "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
+        ]
+        for name in ("int8_tle_common", "int8_tle_prefill", "int8_tle_decode")
+    },
     "src/flaggems_vllm/ops/qwen4/ple_conv.py": ["benchmark/test_ple_conv.py"],
     "src/flaggems_vllm/ops/qwen4/grouped_gemma_rmsnorm.py": [
         "benchmark/test_grouped_gemma_rmsnorm.py",
