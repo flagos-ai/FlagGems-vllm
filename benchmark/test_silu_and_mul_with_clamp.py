@@ -35,6 +35,8 @@ from . import base, consts, utils
 HAS_VLLM_BASELINE = SiluAndMulWithClamp is not None and hasattr(
     torch.ops._C, "silu_and_mul_with_clamp"
 )
+if flaggems_vllm.vendor_name == "enflame":
+    HAS_VLLM_BASELINE = SiluAndMulWithClamp is not None
 SWIGLU_LIMIT = 7.0
 
 # Each shape is the full packed input (..., 2D), not the gate/up shape.
@@ -98,12 +100,28 @@ def _vllm_custom_op_config():
 
 @pytest.fixture(scope="module")
 def vllm_silu_and_mul_with_clamp():
+    if flaggems_vllm.vendor_name == "ascend":
+        from flaggems_vllm.testing.silu_and_mul_with_clamp import ascend_clamp_baseline
+
+        ascend_op = ascend_clamp_baseline(limit=SWIGLU_LIMIT)
+        if ascend_op is not None:
+            return ascend_op
+    if flaggems_vllm.vendor_name == "enflame":
+        if SiluAndMulWithClamp is None:
+            pytest.skip("vLLM SiluAndMulWithClamp baseline is unavailable")
+        with _vllm_custom_op_config():
+            vllm_op = SiluAndMulWithClamp(swiglu_limit=SWIGLU_LIMIT).to(
+                flaggems_vllm.device
+            )
+            return vllm_op.forward_native
     if not HAS_VLLM_BASELINE:
         pytest.skip("vLLM SiluAndMulWithClamp baseline is unavailable")
     with _vllm_custom_op_config():
         vllm_op = SiluAndMulWithClamp(swiglu_limit=SWIGLU_LIMIT).to(
             flaggems_vllm.device
         )
+        if flaggems_vllm.vendor_name == "enflame":
+            return vllm_op.forward_native
         # Bypass OOT dispatch to forward_native so timings measure the fused op.
         vllm_op.op = torch.ops._C.silu_and_mul_with_clamp
         return vllm_op.forward_cuda

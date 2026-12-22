@@ -531,7 +531,13 @@ def get_default_config(
             group_m = 2
             num_stages = 4
 
-        smem_per_stage = (block_m * block_k + block_k * block_n) * 2
+        # PAIR_GATE_UP_DOT loads the gate and up tiles in one pass, so its
+        # B operand is twice as wide as block_n.  Account for both tiles when
+        # fitting num_stages into the device shared-memory budget; otherwise a
+        # 128x256x64 pair tile with 4 stages needs 320 KiB and exceeds the
+        # 227 KiB limit on Hopper (H800/H100), failing at launch.
+        smem_block_n = block_n * 2 if use_gemm1_fast_path else block_n
+        smem_per_stage = (block_m * block_k + block_k * smem_block_n) * 2
         while num_stages > 2 and smem_per_stage * num_stages > 200_000:
             num_stages -= 1
 
@@ -1930,6 +1936,42 @@ def invoke_fused_moe_triton_kernel(
     HAS_BIAS = B_bias is not None
 
     config = config.copy()
+    if (
+        A.device.type == "musa"
+        and os.getenv("FLAGGEMS_MUSA_MOE_TUNING") == "1"
+        and compute_type == tl.bfloat16
+        and A_scale is None
+        and B_scale is None
+        and block_shape is None
+        and not (HAS_BIAS or FUSE_SILU or direct_sum or per_channel_quant)
+        and out_top_k == 1
+        and not (use_fp8_w8a8 or use_int8_w8a8 or use_int8_w8a16 or use_int4_w4a16)
+    ):
+        from flaggems_vllm.runtime.backend._mthreads.moe_tuning import (
+            use_prefill_bf16_tiles,
+            use_small_batch_bf16_tiles,
+        )
+
+        device_name = _get_device_name(A.device.index)
+        if use_prefill_bf16_tiles(
+            A, B, C, top_k, mul_routed_weight, config, device_name
+        ):
+            # Keep the M tile used to align expert rows before this launch.
+            config.update(
+                BLOCK_SIZE_K=32 if C.shape[0] <= 3072 else 64,
+                GROUP_SIZE_M=32,
+                num_warps=16,
+                num_stages=1,
+            )
+        elif use_small_batch_bf16_tiles(
+            A, B, C, top_k, mul_routed_weight, config, device_name
+        ):
+            config.update(BLOCK_SIZE_K=64, num_stages=1)
+            # Down has four routed rows per token. Keep the original operand
+            # order for gate/up below four tokens.
+            if mul_routed_weight or C.shape[0] >= 4:
+                config["SWAP_AB"] = True
+
     config["SPLIT_K"] = 1
     BLOCK_SIZE_K = config.pop("BLOCK_SIZE_K")
     config.update(get_moe_pipeline_config(B.size(2), BLOCK_SIZE_K))
@@ -2273,6 +2315,7 @@ def _fused_experts_impl(
     # Check if we can safely fuse the activation with the first GEMM pass
     can_use_fused_silu = (
         activation_enum == MoEActivation.SILU
+        and not apply_router_weight_on_input  # scale both projections before SiLU
         and w1_bias is None
         and expert_map is None  # Fused kernel doesn't handle EP -1 experts
     )
@@ -2354,11 +2397,7 @@ def _fused_experts_impl(
             out_cache = intermediate_cache2.view(
                 tokens_in_chunk, top_k_num, activation_out_dim
             )
-            # Fused kernel weight handling depends on apply_router_weight_on_input
-            if apply_router_weight_on_input:
-                weights_arg = curr_topk_weights
-            else:
-                weights_arg = None
+            weights_arg = None
         else:
             # Standard path outputs to cache 1
             out_cache = intermediate_cache1

@@ -1,8 +1,31 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 
 import torch
 import triton
 import triton.language as tl
+
+from flaggems_vllm.utils.triton_version_utils import has_tle_range_loop_vectorize
+
+_HAS_TLE_RANGE_LOOP_VECTORIZE = has_tle_range_loop_vectorize()
+
+if _HAS_TLE_RANGE_LOOP_VECTORIZE:
+    import triton.experimental.tle.language as tle
+else:
+    tle = None
 
 logger = logging.getLogger(__name__)
 
@@ -10,6 +33,9 @@ logger = logging.getLogger(__name__)
 # Widest N handled by the single-pass chunked kernel (chunks fit the 192KB
 # per-core unified buffer); wider rows use the two-pass loop kernel.
 _CHUNKED_N_MAX = 10240
+
+# Widest N handled by the VF=2 row loop (2 * N * 4B fp32 live values).
+_ROW_VF2_N_MAX = 6144
 
 # Widest N handled by the 2-row block kernel (2 * N * 4B fp32 live values).
 _BM2_N_MAX = 6144
@@ -56,6 +82,61 @@ def _chunk_params(n):
     return triton.next_power_of_2(n), 1, 1, False
 
 
+@triton.jit
+def _gemma_rms_norm_row(
+    y_ptr,
+    x_ptr,
+    row_off,
+    N,
+    eps,
+    w0,
+    w1,
+    w2,
+    o0,
+    o1,
+    o2,
+    m0,
+    m1,
+    m2,
+    C1: tl.constexpr,
+    C2: tl.constexpr,
+    EXACT0: tl.constexpr,
+):
+    b = row_off * N
+    if EXACT0:
+        x0 = tl.load(x_ptr + b + o0).to(tl.float32)
+    else:
+        x0 = tl.load(x_ptr + b + o0, mask=m0, other=0.0).to(tl.float32)
+    ssq = tl.sum(x0 * x0)
+    if C1 > 1:
+        x1 = tl.load(x_ptr + b + o1, mask=m1, other=0.0).to(tl.float32)
+        ssq += tl.sum(x1 * x1)
+    if C2 > 1:
+        x2 = tl.load(x_ptr + b + o2, mask=m2, other=0.0).to(tl.float32)
+        ssq += tl.sum(x2 * x2)
+    rrms = tl.rsqrt(ssq / N + eps)
+    if EXACT0:
+        tl.store(y_ptr + b + o0, (x0 * rrms * w0).to(y_ptr.dtype.element_ty))
+    else:
+        tl.store(
+            y_ptr + b + o0,
+            (x0 * rrms * w0).to(y_ptr.dtype.element_ty),
+            mask=m0,
+        )
+    if C1 > 1:
+        tl.store(
+            y_ptr + b + o1,
+            (x1 * rrms * w1).to(y_ptr.dtype.element_ty),
+            mask=m1,
+        )
+    if C2 > 1:
+        tl.store(
+            y_ptr + b + o2,
+            (x2 * rrms * w2).to(y_ptr.dtype.element_ty),
+            mask=m2,
+        )
+
+
 @triton.jit(do_not_specialize=["eps"])
 def _gemma_rms_norm_kernel(
     y_ptr,
@@ -69,6 +150,8 @@ def _gemma_rms_norm_kernel(
     C1: tl.constexpr,
     C2: tl.constexpr,
     EXACT0: tl.constexpr,
+    ROW_VF: tl.constexpr,
+    USE_TLE_RANGE: tl.constexpr,
 ):
     # One row per iteration; chunks C0(+C1)(+C2) tile the row exactly when
     # EXACT0, otherwise chunk 0 is next_pow2(N) and masked. Padded chunks
@@ -95,33 +178,47 @@ def _gemma_rms_norm_kernel(
     if C2 > 1:
         w2 = (1.0 + tl.load(w_ptr + o2, mask=m2, other=0.0).to(tl.float32)) * 1.0
 
-    for row_off in tl.range(0, rows, 1):
-        b = row_off * N
-        if EXACT0:
-            x0 = tl.load(x_ptr + b + o0).to(tl.float32)
-        else:
-            x0 = tl.load(x_ptr + b + o0, mask=m0, other=0.0).to(tl.float32)
-        ssq = tl.sum(x0 * x0)
-        if C1 > 1:
-            x1 = tl.load(x_ptr + b + o1, mask=m1, other=0.0).to(tl.float32)
-            ssq += tl.sum(x1 * x1)
-        if C2 > 1:
-            x2 = tl.load(x_ptr + b + o2, mask=m2, other=0.0).to(tl.float32)
-            ssq += tl.sum(x2 * x2)
-        rrms = tl.rsqrt(ssq / N + eps)
-        if EXACT0:
-            tl.store(y_ptr + b + o0, (x0 * rrms * w0).to(y_ptr.dtype.element_ty))
-        else:
-            tl.store(
-                y_ptr + b + o0, (x0 * rrms * w0).to(y_ptr.dtype.element_ty), mask=m0
+    if USE_TLE_RANGE:
+        for row_off in tle.range(0, rows, 1, loop_vectorize_factor=ROW_VF):
+            _gemma_rms_norm_row(
+                y_ptr,
+                x_ptr,
+                row_off,
+                N,
+                eps,
+                w0,
+                w1 if C1 > 1 else None,
+                w2 if C2 > 1 else None,
+                o0,
+                o1,
+                o2,
+                m0,
+                m1,
+                m2,
+                C1,
+                C2,
+                EXACT0,
             )
-        if C1 > 1:
-            tl.store(
-                y_ptr + b + o1, (x1 * rrms * w1).to(y_ptr.dtype.element_ty), mask=m1
-            )
-        if C2 > 1:
-            tl.store(
-                y_ptr + b + o2, (x2 * rrms * w2).to(y_ptr.dtype.element_ty), mask=m2
+    else:
+        for row_off in tl.range(0, rows, 1):
+            _gemma_rms_norm_row(
+                y_ptr,
+                x_ptr,
+                row_off,
+                N,
+                eps,
+                w0,
+                w1 if C1 > 1 else None,
+                w2 if C2 > 1 else None,
+                o0,
+                o1,
+                o2,
+                m0,
+                m1,
+                m2,
+                C1,
+                C2,
+                EXACT0,
             )
 
 
@@ -277,37 +374,93 @@ def gemma_rms_norm(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor
     # Tuned launch parameters (see the notes at the top of this file).
     if N <= _CHUNKED_N_MAX:
         C0, C1, C2, exact = _chunk_params(N)
-        if M <= CORES:
-            # one program per row: no weight reuse to amortize
-            grid, n_rows, num_warps = M, 1, 8
-            kernel = _gemma_rms_norm_kernel
-        else:
-            target = 2 * CORES if M >= _FINE_GRID_M else CORES
-            n_rows = triton.cdiv(M, target)
-            grid = triton.cdiv(M, n_rows)
-            if exact and N <= _BM2_N_MAX:
-                kernel = _gemma_rms_norm_bm2_kernel
-                num_warps = 8
+        if _HAS_TLE_RANGE_LOOP_VECTORIZE:
+            if M <= CORES:
+                # one program per row: no weight reuse to amortize
+                grid, n_rows, num_warps = M, 1, 8
+                row_vf = 1
             else:
+                target = 2 * CORES if M >= _FINE_GRID_M else CORES
+                n_rows = triton.cdiv(M, target)
+                grid = triton.cdiv(M, n_rows)
+                if exact and N <= _ROW_VF2_N_MAX:
+                    row_vf = 2
+                    num_warps = 8
+                else:
+                    row_vf = 1
+                    num_warps = 4
+            _gemma_rms_norm_kernel[(grid,)](
+                out,
+                x,
+                w,
+                M,
+                eps,
+                N_ROWS=n_rows,
+                N=N,
+                C0=C0,
+                C1=C1,
+                C2=C2,
+                EXACT0=exact,
+                ROW_VF=row_vf,
+                USE_TLE_RANGE=True,
+                num_warps=num_warps,
+                multibuffer=True,
+                limit_auto_multi_buffer_only_for_local_buffer=False,
+                limit_auto_multi_buffer_of_local_buffer="no-limit",
+            )
+        else:
+            if M <= CORES:
+                # one program per row: no weight reuse to amortize
+                grid, n_rows, num_warps = M, 1, 8
                 kernel = _gemma_rms_norm_kernel
-                num_warps = 4
-        kernel[(grid,)](
-            out,
-            x,
-            w,
-            M,
-            eps,
-            N_ROWS=n_rows,
-            N=N,
-            C0=C0,
-            C1=C1,
-            C2=C2,
-            EXACT0=exact,
-            num_warps=num_warps,
-            multibuffer=True,
-            limit_auto_multi_buffer_only_for_local_buffer=False,
-            limit_auto_multi_buffer_of_local_buffer="no-limit",
-        )
+            else:
+                target = 2 * CORES if M >= _FINE_GRID_M else CORES
+                n_rows = triton.cdiv(M, target)
+                grid = triton.cdiv(M, n_rows)
+                if exact and N <= _BM2_N_MAX:
+                    kernel = _gemma_rms_norm_bm2_kernel
+                    num_warps = 8
+                else:
+                    kernel = _gemma_rms_norm_kernel
+                    num_warps = 4
+            if kernel is _gemma_rms_norm_bm2_kernel:
+                kernel[(grid,)](
+                    out,
+                    x,
+                    w,
+                    M,
+                    eps,
+                    N_ROWS=n_rows,
+                    N=N,
+                    C0=C0,
+                    C1=C1,
+                    C2=C2,
+                    EXACT0=exact,
+                    num_warps=num_warps,
+                    multibuffer=True,
+                    limit_auto_multi_buffer_only_for_local_buffer=False,
+                    limit_auto_multi_buffer_of_local_buffer="no-limit",
+                )
+            else:
+                kernel[(grid,)](
+                    out,
+                    x,
+                    w,
+                    M,
+                    eps,
+                    N_ROWS=n_rows,
+                    N=N,
+                    C0=C0,
+                    C1=C1,
+                    C2=C2,
+                    EXACT0=exact,
+                    ROW_VF=1,
+                    USE_TLE_RANGE=False,
+                    num_warps=num_warps,
+                    multibuffer=True,
+                    limit_auto_multi_buffer_only_for_local_buffer=False,
+                    limit_auto_multi_buffer_of_local_buffer="no-limit",
+                )
     else:
         if M <= CORES:
             n_rows, grid = 1, M

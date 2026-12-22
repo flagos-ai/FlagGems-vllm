@@ -235,10 +235,11 @@ def _kda_fwd_intra_triton_kernel(
                 b_g = b_g * g_scale
             b_g = tl.cumsum(b_g, axis=0)
 
-        p_g_out = tl.make_block_ptr(
-            g_out, (T, K), (HV * K, 1), (i_t * BT, i_k * BK), (BT, BK), (1, 0)
-        )
-        tl.store(p_g_out, b_g.to(g_out.dtype.element_ty), boundary_check=(0, 1))
+        if not CUMULATIVE_G:
+            p_g_out = tl.make_block_ptr(
+                g_out, (T, K), (HV * K, 1), (i_t * BT, i_k * BK), (BT, BK), (1, 0)
+            )
+            tl.store(p_g_out, b_g.to(g_out.dtype.element_ty), boundary_check=(0, 1))
 
         # A[t, s] = exp2(g[t] - g[s]); see _intra_span_is_bounded for why the
         # two forms exist and which one is provably safe for this launch.
@@ -406,7 +407,13 @@ def _kda_fwd_intra_triton_metax(
             rebase_g,
         )
 
-    g_out = torch.empty(B, T_len, HV, K, device=q.device, dtype=torch.float32)
+    if cumulative_g:
+        # The gate is already the chunk-local cumulative log2 gate, so the
+        # kernel's per-tile store is an identity copy.  Reuse the caller's
+        # tensor and skip both the allocation and one full read/write pass.
+        g_out = g
+    else:
+        g_out = torch.empty(B, T_len, HV, K, device=q.device, dtype=torch.float32)
     w = torch.empty(B, T_len, HV, K, device=q.device, dtype=q.dtype)
     u = torch.empty(B, T_len, HV, V, device=q.device, dtype=q.dtype)
     qg = torch.empty(B, T_len, HV, K, device=q.device, dtype=q.dtype)

@@ -47,7 +47,7 @@ def _block_n_for(n_out: int) -> int:
     cover (cdiv(d, BD) * BD); wider wins ties. d < 1024 takes next_pow2(d).
 
     Ported from the gated-activation family precedent (vLLM
-    main_silu_and_mul, Libra L600): exact division beats vector width —
+    main_silu_and_mul, Libra L600): exact division beats vector width --
     d=2048 with BD=1024 (exact) vs BD=2048 tie; d=7168 with BD=1024 beat
     BD=4096 by 10%.
     """
@@ -74,7 +74,7 @@ def _reglu_launch_params(m: int, n_out: int, dtype: torch.dtype):
     element tiles measured 768KB and regressed.
 
     num_warps (measured on this kernel, L600): tiles < 16384 elements take
-    1; larger tiles split by strided-loop trip count — ramp regime (iters
+    1; larger tiles split by strided-loop trip count -- ramp regime (iters
     < 8) takes 4, steady regime takes 1 (see the crossover note below).
     """
     elem_bytes = torch.empty((), dtype=dtype).element_size()
@@ -244,39 +244,49 @@ def dreglu_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    pid_m = tl.program_id(axis=0)
-    pid_n = tl.program_id(axis=1)
-    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    grad_output_ptr += (
-        offs_m[:, None] * stride_grad_out_m + offs_n[None, :] * stride_grad_out_n
-    )
-    input_ptr_a = (
-        input_ptr + offs_m[:, None] * stride_in_m + offs_n[None, :] * stride_in_n
-    )
-    input_ptr_b = (
-        input_ptr + offs_m[:, None] * stride_in_m + (offs_n[None, :] + N) * stride_in_n
-    )
-    grad_input_ptr_a = (
-        grad_input_ptr
-        + offs_m[:, None] * stride_grad_in_m
-        + offs_n[None, :] * stride_grad_in_n
-    )
-    grad_input_ptr_b = (
-        grad_input_ptr
-        + offs_m[:, None] * stride_grad_in_m
-        + (offs_n[None, :] + N) * stride_grad_in_n
-    )
-    mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
-    grad_out = tl.load(grad_output_ptr, mask=mask, other=0.0)
-    block_a = tl.load(input_ptr_a, mask=mask, other=0.0)
-    block_b = tl.load(input_ptr_b, mask=mask, other=0.0)
-    relu_a = tl.maximum(block_a, 0.0)
-    d_relu_a = tl.where(block_a > 0, 1.0, 0.0)
-    grad_a = grad_out * d_relu_a * block_b
-    grad_b = grad_out * relu_a
-    tl.store(grad_input_ptr_a, grad_a, mask=mask)
-    tl.store(grad_input_ptr_b, grad_b, mask=mask)
+    pid = tl.program_id(axis=0)
+    num_progs = tl.num_programs(axis=0)
+    num_m_blocks = tl.cdiv(M, BLOCK_M)
+    num_n_blocks = tl.cdiv(N, BLOCK_N)
+    total_tiles = num_m_blocks * num_n_blocks
+    for tile_id in range(pid, total_tiles, num_progs):
+        pid_m = tile_id // num_n_blocks
+        pid_n = tile_id % num_n_blocks
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        grad_output_ptrs = (
+            grad_output_ptr
+            + offs_m[:, None] * stride_grad_out_m
+            + offs_n[None, :] * stride_grad_out_n
+        )
+        input_ptr_a = (
+            input_ptr + offs_m[:, None] * stride_in_m + offs_n[None, :] * stride_in_n
+        )
+        input_ptr_b = (
+            input_ptr
+            + offs_m[:, None] * stride_in_m
+            + (offs_n[None, :] + N) * stride_in_n
+        )
+        grad_input_ptr_a = (
+            grad_input_ptr
+            + offs_m[:, None] * stride_grad_in_m
+            + offs_n[None, :] * stride_grad_in_n
+        )
+        grad_input_ptr_b = (
+            grad_input_ptr
+            + offs_m[:, None] * stride_grad_in_m
+            + (offs_n[None, :] + N) * stride_grad_in_n
+        )
+        mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+        grad_out = tl.load(grad_output_ptrs, mask=mask, other=0.0)
+        block_a = tl.load(input_ptr_a, mask=mask, other=0.0)
+        block_b = tl.load(input_ptr_b, mask=mask, other=0.0)
+        relu_a = tl.maximum(block_a, 0.0)
+        d_relu_a = tl.where(block_a > 0, 1.0, 0.0)
+        grad_a = grad_out * d_relu_a * block_b
+        grad_b = grad_out * relu_a
+        tl.store(grad_input_ptr_a, grad_a, mask=mask)
+        tl.store(grad_input_ptr_b, grad_b, mask=mask)
 
 
 def dreglu(
@@ -296,8 +306,10 @@ def dreglu(
     input_2d = input_tensor.contiguous().view(M, 2 * N)
     grad_input = torch.empty_like(input_2d)
     grid = lambda META: (
-        triton.cdiv(M, META["BLOCK_M"]),
-        triton.cdiv(N, META["BLOCK_N"]),
+        min(
+            triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
+            _GCU_NUM_GRID,
+        ),
     )
     dreglu_kernel[grid](
         grad_output_2d,

@@ -2,15 +2,18 @@
 # Copyright 2026 FlagOS Contributors
 """Weighted expert-output gather on Hygon DCUs."""
 
-import logging
-from functools import lru_cache
-from pathlib import Path
+from functools import lru_cache, partial
 
 import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm.ops.moe_unpermute import _native_cast
+from flaggems_vllm.ops.moe_unpermute import (
+    _cache_runner_metadata,
+    _get_raw_stream,
+    _launch_portable,
+    _native_cast,
+)
 from flaggems_vllm.ops.moe_unpermute import moe_unpermute as _generic_unpermute
 
 
@@ -170,8 +173,14 @@ def _reduce_bulk(
     # A scalar token per CTA keeps the K routing entries in scalar registers.
     # Issue independent row loads before their ordered FP32 reductions.
     pid = tl.program_id(0)
-    token = pid // tl.cdiv(H, B)
-    col = pid % tl.cdiv(H, B) * B + tl.arange(0, B)
+    tiles: tl.constexpr = (H + B - 1) // B
+    token = pid // tiles
+    tile = pid % tiles
+    if K == 8 and OUT.dtype.element_ty == tl.float32 and H % (4 * B) == 0:
+        # Consecutive tokens start at different columns within each four-tile
+        # group. XOR visits every tile once and preserves the reduction order.
+        tile = tile ^ (token & 3)
+    col = tile * B + tl.arange(0, B)
     values = ()
     weights = ()
     valid = ()
@@ -191,11 +200,66 @@ def _reduce_bulk(
     )
 
 
+@triton.jit
+def _reduce_bf16_pairs(
+    Y,
+    W,
+    INV,
+    OFF,
+    OUT,
+    H: tl.constexpr,
+    LOCAL: tl.constexpr,
+    ROWS: tl.constexpr,
+    B: tl.constexpr,
+):
+    # Each uint32 carries two adjacent BF16 columns. Accumulate both in FP32
+    # before rounding and packing them for a single store.
+    Y = Y.to(tl.pointer_type(tl.uint32))
+    OUT = OUT.to(tl.pointer_type(tl.uint32))
+    width: tl.constexpr = H // 2
+    pid = tl.program_id(0)
+    token = pid // tl.cdiv(width, B)
+    col = pid % tl.cdiv(width, B) * B + tl.arange(0, B)
+    row0 = tl.load(INV + token * 2)
+    row1 = tl.load(INV + token * 2 + 1)
+    limit = tl.load(OFF + LOCAL)
+    live0 = (row0 >= 0) & (row0 < ROWS) & (row0.to(tl.int64) < limit)
+    live1 = (row1 >= 0) & (row1 < ROWS) & (row1.to(tl.int64) < limit)
+    pair0 = tl.load(Y + row0 * width + col, live0 & (col < width), 0)
+    pair1 = tl.load(Y + row1 * width + col, live1 & (col < width), 0)
+    # A skipped first route contributes +0 even when its weight is NaN.
+    w0 = tl.where(live0, tl.load(W + token * 2), 0.0)
+    w1 = tl.load(W + token * 2 + 1)
+    lo = tl.fma(w0, (pair0 << 16).to(tl.float32, bitcast=True), 0.0)
+    hi = tl.fma(w0, (pair0 & 0xFFFF0000).to(tl.float32, bitcast=True), 0.0)
+    lo = tl.where(live1, tl.fma(w1, (pair1 << 16).to(tl.float32, bitcast=True), lo), lo)
+    hi = tl.where(
+        live1, tl.fma(w1, (pair1 & 0xFFFF0000).to(tl.float32, bitcast=True), hi), hi
+    )
+    lo_bits = lo.to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.uint32)
+    hi_bits = hi.to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.uint32)
+    tl.store(OUT + token * width + col, lo_bits | (hi_bits << 16), col < width)
+
+
 @lru_cache(maxsize=512)
-def _schedule(device, dtype, n, h, k, local, ep, rows):
+def _schedule(dtype, n, h, k, local, ep, rows, pair_aligned):
+    if (
+        pair_aligned
+        and ep
+        and dtype == torch.bfloat16
+        and k == 2
+        and n > 1024
+        and h >= 4096
+    ):
+        block = 512
+        grid = (n * triton.cdiv(h // 2, block), 1, 1)
+        return _reduce_bf16_pairs, grid, (h, local, rows, block), 2
+    if not ep and dtype == torch.float32 and k == 1 and n >= 512 and h >= 4096:
+        block = 1024
+        grid = (n * triton.cdiv(h, block), 1, 1)
+        return _reduce_bulk, grid, (h, k, rows, block), 2
     size = dtype.itemsize
     fmt = 1 if dtype == torch.float8_e4m3fn else 2 if dtype == torch.float8_e5m2 else 0
-    ptr_dtype = torch.uint8 if fmt else dtype
     skip_remote = ep and k > 2
     bulk = not ep and not fmt and n >= 2048 and k >= 8
     lookup = not ep and fmt and k == 1 and h >= 1024
@@ -219,13 +283,6 @@ def _schedule(device, dtype, n, h, k, local, ep, rows):
     else:
         m, block, warps = 2, 512, 2
     grid = (triton.cdiv(n, m) * triton.cdiv(h, block), 1, 1)
-    types = (
-        ptr_dtype,
-        torch.float32,
-        torch.int32,
-        torch.int64 if ep else None,
-        ptr_dtype,
-    )
     if lookup:
         kernel = _weighted_fp8_row
         meta = (h, rows, block, fmt)
@@ -235,33 +292,95 @@ def _schedule(device, dtype, n, h, k, local, ep, rows):
     else:
         kernel = _reduce_rows
         meta = (n, h, k, local, rows, m, block, fmt, skip_remote)
-    compiled = kernel.warmup(*types, *meta, grid=grid, num_warps=warps)
-    # Accessing run materializes the device handle. Retain its owner below.
-    hip = compiled.run
-    pointers = [
-        name for name, ty in compiled.src.signature.items() if ty != "constexpr"
-    ]
-    expected = ["Y", "W", "INV", *(["OFF"] if ep else []), "OUT"]
-    metadata = compiled.metadata
+    return kernel, grid, meta, warps
+
+
+# Repeated batches try the last runner first. Alternating shapes can reuse
+# earlier specializations after the same live storage and alias checks.
+_last_runner = [None, None]
+_runners_by_shape = {}
+
+
+def _runner_key(out, w, off):
+    return out.device, out.dtype, out.shape, w.shape, None if off is None else off.shape
+
+
+def _submit(runner, addresses, device):
+    stream = _get_raw_stream(device) if _get_raw_stream is not None else None
+    hooks = triton.knobs.runtime
+    enter, leave = hooks.launch_enter_hook, hooks.launch_exit_hook
     if (
-        type(hip).__module__ != "triton.backends.hcu.driver"
-        or getattr(hip, "profile_scratch_size", None) != 0
-        or getattr(metadata, "global_scratch_size", 0) != 0
-        or getattr(hip, "launch_cooperative_grid", True)
-        or metadata.num_ctas != 1
-        or pointers != expected
+        runner.native_launch is not None
+        and stream is not None
+        and (enter is None or type(enter) is triton.knobs.HookChain and not enter.calls)
+        and (leave is None or type(leave) is triton.knobs.HookChain and not leave.calls)
     ):
-        return None
-    return (
-        compiled,
-        compiled.function,
-        grid[0],
-        warps * metadata.warp_size,
-        metadata.shared,
+        # The fixed HIP arguments precede the tensor pointers. Reuse the prefix
+        # while the stream matches and supply live addresses on every call.
+        bound_stream, launch = runner.stream_launcher
+        if bound_stream != stream:
+            launch = partial(
+                runner.native_launch, *runner.prefix, stream, *runner.launch_args
+            )
+            runner.stream_launcher = stream, launch
+        launch(*addresses, *runner.constants)
+    else:
+        runner(*addresses, *runner.constants, stream=stream)
+
+
+def _launch_hygon(y, w, inv, off, out, n, h, k, local, rows, addresses):
+    # The specialized kernels address full rows with signed 32-bit offsets.
+    row_bytes = h * out.element_size()
+    if (
+        row_bytes % 16
+        or not 1 <= k <= 16
+        or rows <= 0
+        or max(n * row_bytes, rows * row_bytes, n * k * 4, (local + 1) * 8) >= 2**31 - 1
+    ):
+        return _launch_portable(y, w, inv, off, out, n, h, k, local, rows)
+
+    pair_aligned = (addresses[0] | addresses[-1]) % 4 == 0
+    kernel, grid, meta, warps = _schedule(
+        out.dtype, n, h, k, local, off is not None, rows, pair_aligned
     )
-
-
-_launch = None
+    y_ptr, out_ptr = y, out
+    if out.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        y_ptr = triton.reinterpret(y, tl.uint8)
+        out_ptr = triton.reinterpret(out, tl.uint8)
+    compiled = kernel[grid](y_ptr, w, inv, off, out_ptr, *meta, num_warps=warps)
+    runner = compiled[grid]
+    runner.constants = meta
+    runner.check_metadata = None
+    _cache_runner_metadata(runner, y, w, inv, off, out, n, h, k, local, rows, addresses)
+    if runner.check_metadata is not None:
+        launcher = compiled.run
+        # HCU's Triton launcher takes the cooperative flag before the grid and
+        # a profile scratch pointer after the function. Other ABIs use runner.
+        runner.native_launch = None
+        if (
+            type(launcher).__module__ == "triton.backends.hcu.driver"
+            and type(launcher).__name__ == "HIPLauncher"
+            and getattr(launcher, "profile_scratch_size", None) == 0
+            and not hasattr(launcher, "global_scratch_size")
+            and getattr(compiled.metadata, "global_scratch_size", 0) == 0
+            and getattr(launcher, "launch_cooperative_grid", None) is False
+        ):
+            runner.stream_launcher = (None, None)
+            runner.native_launch = launcher.launch
+            runner.prefix = (False, *grid)
+            runner.launch_args = (
+                compiled.function,
+                None,
+                compiled.packed_metadata,
+                None,
+                None,
+                None,
+            )
+        key = _runner_key(out, w, off)
+        if len(_runners_by_shape) >= 128 and key not in _runners_by_shape:
+            _runners_by_shape.clear()
+        _runners_by_shape[key] = runner
+        _last_runner[off is not None] = runner
 
 
 def moe_unpermute(
@@ -271,166 +390,29 @@ def moe_unpermute(
     inv_permuted_idx,
     expert_first_token_offset=None,
 ):
-    global _launch
-    if _launch is None:
-        _launch = load_launcher() or False
-    hooks = triton.knobs.runtime
-    enter, leave = hooks.launch_enter_hook, hooks.launch_exit_hook
-    if (
-        _launch
-        and (enter is None or type(enter) is triton.knobs.HookChain and not enter.calls)
-        and (leave is None or type(leave) is triton.knobs.HookChain and not leave.calls)
-    ):
-        if _launch(
-            out,
-            permuted_hidden_states,
-            topk_weights,
-            inv_permuted_idx,
-            expert_first_token_offset,
-            _schedule,
-        ):
-            return
-    return _generic_unpermute(
-        out,
+    y, w, inv, off = (
         permuted_hidden_states,
         topk_weights,
         inv_permuted_idx,
         expert_first_token_offset,
     )
-
-
-@lru_cache(maxsize=1)
-def load_launcher():
-    """Load the optional libtorch/HIP launcher for the Hygon Triton kernels."""
-    try:
-        from torch.utils.cpp_extension import ROCM_HOME, load_inline
-
-        sdk = Path(ROCM_HOME)
-
-        return load_inline(
-            name="_fg_hygon_unpermute_launcher",
-            cpp_sources=_LAUNCHER_SOURCE,
-            with_cuda=False,
-            no_implicit_headers=True,
-            extra_include_paths=[str(sdk / "include")],
-            extra_cflags=["-O3", "-D__HIP_PLATFORM_AMD__"],
-            extra_ldflags=["-ltorch_hip", f"-L{sdk / 'lib'}", "-lamdhip64"],
-        ).launch
-    except Exception as exc:
-        logging.getLogger(__name__).warning(
-            "Using portable unpermute dispatch: %s", exc
-        )
-        return None
-
-
-_LAUNCHER_SOURCE = r"""
-#include <torch/csrc/autograd/python_variable.h>
-#include <torch/csrc/inductor/aoti_torch/c/shim.h>
-#include <array>
-#include <hip/hip_runtime_api.h>
-#include <memory>
-
-namespace py = pybind11;
-using Key = std::array<int64_t, 8>;
-
-struct LastPlan {
-    Key key{};
-    py::object owner;
-    hipFunction_t function = nullptr;
-    unsigned blocks = 0, threads = 0, shared = 0;
-};
-
-struct Buffer {
-    uintptr_t ptr;
-    int64_t bytes;
-    bool overlaps(const Buffer& out, int64_t read, int64_t written) const {
-        return read && ptr < static_cast<__int128>(out.ptr) + written &&
-               out.ptr < static_cast<__int128>(ptr) + read;
-    }
-};
-
-// HCU compiles the tensor pointers followed by optional scratch pointers.
-// The Python specialization verifies the argument list and scratch sizes.
-static void submit(const LastPlan& plan, void* stream, const std::array<Buffer, 5>& b,
-                   bool ep) {
-    uintptr_t pointers[] = {b[1].ptr, b[2].ptr, b[3].ptr, ep ? b[4].ptr : b[0].ptr,
-                            ep ? b[0].ptr : 0, 0, 0};
-    void* args[] = {pointers, pointers+1, pointers+2, pointers+3,
-                    pointers+4, pointers+5, pointers+6};
-    auto status = hipModuleLaunchKernel(plan.function, plan.blocks, 1, 1,
-                                        plan.threads, 1, 1, plan.shared,
-                                        static_cast<hipStream_t>(stream), args, nullptr);
-    if (status != hipSuccess) throw std::runtime_error(hipGetErrorString(status));
-}
-
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    // Only geometry and compiled code are cached. Validate live tensor storage
-    // on every invocation (including resize_, set_, aliases and non-default streams).
-    auto cache = std::make_shared<LastPlan>();
-    m.def("launch", [cache](py::handle out, py::handle y, py::handle w, py::handle inv,
-                            py::handle off, py::handle plan) {
-        const bool ep = !off.is_none();
-        std::array<py::handle,5> objects{out, y, w, inv, off};
-        std::array<const at::Tensor*,5> t{};
-        std::array<Buffer,5> b{};
-        for (int i = 0; i < (ep ? 5 : 4); ++i) {
-            if (!THPVariable_CheckExact(objects[i].ptr())) return false;
-            t[i] = &THPVariable_Unpack(objects[i].ptr());
-            const auto& tensor = *t[i];
-            if (!tensor.is_cuda() || tensor.device() != t[0]->device() ||
-                tensor.layout() != c10::kStrided || tensor.is_neg() || tensor.is_conj())
-                return false;
-            auto bytes = static_cast<__int128>(tensor.storage().nbytes()) -
-                         static_cast<__int128>(tensor.storage_offset()) * tensor.element_size();
-            if (bytes < 0 || bytes > INT64_MAX) return false;
-            b[i].bytes = static_cast<int64_t>(bytes);
-        }
-        auto dtype = t[0]->scalar_type();
-        if (dtype != t[1]->scalar_type() || t[2]->scalar_type() != at::kFloat ||
-            t[3]->scalar_type() != at::kInt || t[0]->dim() != 2 || t[1]->dim() != 2 ||
-            t[2]->dim() != 2 || (ep && (t[4]->scalar_type() != at::kLong || t[4]->dim() != 1)))
-            return false;
-        switch (dtype) {
-            case at::kHalf: case at::kBFloat16: case at::kFloat: case at::kByte:
-            case at::ScalarType::Float8_e5m2: case at::ScalarType::Float8_e4m3fn: break;
-            default: return false;
-        }
-        auto n = t[0]->size(0), h = t[0]->size(1), k = t[2]->size(1);
-        auto local = ep ? t[4]->size(0)-1 : 0;
-        auto row = static_cast<__int128>(h) * t[0]->element_size();
-        if (!n || !h || k < 1 || k > 16 || local < 0 || t[1]->size(1) != h ||
-            row % 16 || row >= INT32_MAX) return false;
-        auto output = row * n, routes = static_cast<__int128>(n) * k * 4;
-        auto offsets = (static_cast<__int128>(local) + 1) * 8;
-        auto rows = static_cast<int64_t>(b[1].bytes / row);
-        if (!rows || rows * row >= INT32_MAX || output >= INT32_MAX || routes >= INT32_MAX ||
-            offsets >= INT32_MAX || output > b[0].bytes || routes > b[2].bytes ||
-            routes > b[3].bytes || (ep && offsets > b[4].bytes)) return false;
-        for (int i = 0; i < (ep ? 5 : 4); ++i) {
-            b[i].ptr = reinterpret_cast<uintptr_t>(t[i]->const_data_ptr());
-            if (b[i].ptr % 16) return false;
-        }
-        if (b[1].overlaps(b[0], b[1].bytes, output) || b[2].overlaps(b[0], routes, output) ||
-            b[3].overlaps(b[0], routes, output) || (ep && b[4].overlaps(b[0], offsets, output)))
-            return false;
-        int32_t device = t[0]->get_device(), active;
-        if (hipGetDevice(&active) != hipSuccess || active != device) return false;
-        Key key{device, static_cast<int64_t>(dtype), n, h, k, local, ep, rows};
-        if (!cache->owner || cache->key != key) {
-            auto descriptor = plan(device, out.attr("dtype"), n, h, k, local, ep, rows);
-            if (descriptor.is_none()) return false;
-            auto fields = descriptor.cast<py::tuple>();
-            cache->function = reinterpret_cast<hipFunction_t>(fields[1].cast<uintptr_t>());
-            cache->blocks = fields[2].cast<unsigned>();
-            cache->threads = fields[3].cast<unsigned>();
-            cache->shared = fields[4].cast<unsigned>();
-            cache->owner = fields[0];
-            cache->key = key;
-        }
-        void* stream;
-        if (aoti_torch_get_current_cuda_stream(device, &stream)) return false;
-        submit(*cache, stream, b, ep);
-        return true;
-    });
-}
-"""
+    ep = off is not None
+    runner = _last_runner[ep]
+    if runner is not None and runner.guarded_launch(
+        runner, out, y, w, inv, off, _submit
+    ):
+        return
+    if (
+        type(out) is torch.Tensor
+        and type(w) is torch.Tensor
+        and (off is None or type(off) is torch.Tensor)
+    ):
+        cached = _runners_by_shape.get(_runner_key(out, w, off))
+        if (
+            cached is not None
+            and cached is not runner
+            and cached.guarded_launch(cached, out, y, w, inv, off, _submit)
+        ):
+            _last_runner[ep] = cached
+            return
+    return _generic_unpermute(out, y, w, inv, off)

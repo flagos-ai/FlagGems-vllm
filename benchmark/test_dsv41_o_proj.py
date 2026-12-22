@@ -24,7 +24,7 @@ large ones two; see ``dsv41_o_proj``.
 
 Hygon: no matching native path. vllm_hcu (HYGON-AI/vllm-plugin-das) runs this
 projection in BF16 without quantization, and its FP8 branch is unreachable on
-the ROCm-type HCU platform. Ascend and MThreads compare the timed
+the ROCm-type HCU platform. Ascend, MThreads and T-Head PPU compare the timed
 per-128 FP8 weight workload to the H800 record supplied with ``--base-data``.
 Use ``--mode kernel --warmup 25 --iter 100`` for its no-graph median protocol.
 
@@ -87,7 +87,10 @@ ASCEND = VENDOR == "ascend" and torch.npu.is_available()
 HYGON = VENDOR == "hygon" and torch.cuda.is_available()
 METAX = VENDOR == "metax" and torch.cuda.is_available()
 MTHREADS = VENDOR == "mthreads" and torch.musa.is_available()
-SUPPORTED = FP8_GPU or ASCEND or HYGON or METAX or MTHREADS
+THEAD = VENDOR == "thead" and torch.cuda.is_available()
+SUPPORTED = (
+    FP8_GPU or ASCEND or HYGON or METAX or MTHREADS or THEAD or VENDOR == "enflame"
+)
 
 
 def _deep_gemm_jit_available():
@@ -332,7 +335,7 @@ class Dsv41OProjBenchmark(base.Benchmark):
 @pytest.mark.skipif(
     not SUPPORTED,
     reason="requires an NVIDIA GPU with FP8 tensor cores (compute capability "
-    "8.9+), Ascend NPU, Hygon DCU, MetaX or MThreads GPU",
+    "8.9+), Ascend NPU, Hygon DCU, MetaX, MThreads GPU or T-Head PPU",
 )
 def test_perf_dsv41_o_proj(monkeypatch):
     if HAS_VLLM:
