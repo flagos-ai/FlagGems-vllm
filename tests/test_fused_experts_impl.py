@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import os
 import random
 from math import ceil
@@ -70,6 +71,155 @@ _SUPPORTS_FP8, _SUPPORTS_INT8 = _OFFICIAL_PRECISION.get(vendor_name, (False, Fal
 # Vendors whose vLLM integration exposes a production INT8 W8A8 FusedMoE layer.
 # Keep in sync with benchmark/test_fused_moe_int8.py::_PRODUCTION_BASELINE_VENDORS.
 _INT8_PRODUCTION_BASELINE_VENDORS = {"nvidia", "hygon", "metax", "thead", "ascend"}
+
+
+# vLLM APIs imported by the production baseline adapters. Vendor images may
+# ship an older vLLM than the adapters target; probe these capabilities so the
+# cross-check tests skip explicitly instead of failing or falling back to a
+# stock vLLM baseline. Iluvatar is intentionally not part of this gate.
+_VLLM_FUSED_MOE_FACTORY_REQUIREMENTS = (
+    ("vllm.config", ("VllmConfig", "set_current_vllm_config")),
+    ("vllm.forward_context", ("set_forward_context",)),
+    ("vllm.model_executor.layers.fused_moe", ("FusedMoEFactory",)),
+    ("vllm.v1.worker.workspace", ("init_workspace_manager",)),
+)
+
+_VLLM_INT8_QUANT_REQUIREMENTS = (
+    (
+        "compressed_tensors.quantization",
+        ("QuantizationArgs", "QuantizationStrategy", "QuantizationType"),
+    ),
+    (
+        "vllm.model_executor.layers.quantization.compressed_tensors."
+        "compressed_tensors",
+        ("CompressedTensorsConfig",),
+    ),
+)
+
+_VLLM_ASCEND_COMMON_REQUIREMENTS = (
+    ("torch_npu", ()),
+    ("vllm.config", ("ModelConfig", "VllmConfig", "set_current_vllm_config")),
+    ("vllm.forward_context", ("set_forward_context",)),
+    (
+        "vllm.model_executor.layers.fused_moe.activation",
+        ("MoEActivation",),
+    ),
+    (
+        "vllm.model_executor.layers.fused_moe.config",
+        ("FusedMoEConfig", "FusedMoEParallelConfig", "RoutingMethodType"),
+    ),
+    (
+        "vllm_ascend.ascend_config",
+        ("get_ascend_config", "init_ascend_config"),
+    ),
+    (
+        "vllm_ascend.ascend_forward_context",
+        ("_EXTRA_CTX", "MoECommType"),
+    ),
+)
+
+_VLLM_ASCEND_PLAIN_REQUIREMENTS = _VLLM_ASCEND_COMMON_REQUIREMENTS + (
+    (
+        "vllm_ascend.ops.fused_moe.moe_comm_method",
+        ("AllGatherCommImpl",),
+    ),
+    (
+        "vllm_ascend.ops.fused_moe.routed_experts",
+        ("AscendUnquantizedFusedMoEMethod",),
+    ),
+)
+
+_VLLM_ASCEND_INT8_REQUIREMENTS = _VLLM_ASCEND_COMMON_REQUIREMENTS + (
+    (
+        "vllm_ascend.ops.fused_moe.moe_comm_method",
+        ("AllGatherCommImpl",),
+    ),
+    (
+        "vllm_ascend.quantization.methods.w8a8.w8a8_dynamic",
+        ("AscendW8A8DynamicFusedMoEMethod",),
+    ),
+    ("vllm_ascend.utils", ("enable_custom_op",)),
+)
+
+
+def _production_baseline_skip_reason(kind, requirements):
+    """Return a skip reason when required vLLM production APIs are missing."""
+    missing = []
+    for module_name, attrs in requirements:
+        try:
+            module = importlib.import_module(module_name)
+        except Exception as exc:
+            missing.append(f"{module_name} ({exc})")
+            continue
+        for attr in attrs:
+            if not hasattr(module, attr):
+                missing.append(f"{module_name}.{attr}")
+    if not missing:
+        return None
+    return (
+        f"{vendor_name} {kind} production baseline requires vLLM API(s) "
+        f"missing in this build: {', '.join(missing)}; skipping "
+        "cross-check instead of falling back to stock vLLM"
+    )
+
+
+def _plain_production_requirements():
+    if vendor_name == "ascend":
+        return _VLLM_ASCEND_PLAIN_REQUIREMENTS
+    requirements = list(_VLLM_FUSED_MOE_FACTORY_REQUIREMENTS)
+    if vendor_name == "mthreads":
+        requirements += [
+            ("vllm.model_executor.layers.fused_moe.fused_moe", ()),
+            ("vllm_musa", ()),
+            ("vllm_musa.model_executor", ()),
+        ]
+    elif vendor_name == "metax":
+        requirements += [
+            ("vllm_metax", ("_out_of_tree",)),
+            ("vllm_metax.patch.enhancement.utils", ()),
+        ]
+    elif vendor_name == "hygon":
+        requirements += [("vllm.config", ("ModelConfig",))]
+    return tuple(requirements)
+
+
+def _int8_production_requirements():
+    if vendor_name == "ascend":
+        return _VLLM_ASCEND_INT8_REQUIREMENTS
+    requirements = list(_VLLM_FUSED_MOE_FACTORY_REQUIREMENTS) + list(
+        _VLLM_INT8_QUANT_REQUIREMENTS
+    )
+    if vendor_name == "metax":
+        requirements += [
+            ("vllm_metax", ("register_out_of_tree",)),
+            ("vllm_metax.patch.enhancement.utils", ()),
+            (
+                "vllm_metax.registry.quant_config.compressed_tensors",
+                ("MacaCompressedTensorsConfig",),
+            ),
+        ]
+    elif vendor_name == "hygon":
+        requirements += [("vllm.config", ("ModelConfig",))]
+    return tuple(requirements)
+
+
+def _fp8_production_requirements():
+    requirements = list(_VLLM_FUSED_MOE_FACTORY_REQUIREMENTS) + [
+        (
+            "vllm.distributed.parallel_state",
+            ("init_distributed_environment", "initialize_model_parallel"),
+        ),
+        ("vllm.model_executor.layers.fused_moe.fused_moe", ()),
+        ("vllm.model_executor.layers.quantization.fp8", ("Fp8Config",)),
+        ("vllm.model_executor.utils", ("weights_already_processed",)),
+        ("vllm.plugins", ("load_general_plugins",)),
+    ]
+    if vendor_name == "mthreads":
+        requirements += [
+            ("vllm_musa", ()),
+            ("vllm_musa.model_executor", ()),
+        ]
+    return tuple(requirements)
 
 
 def _is_hopper_class():
@@ -437,6 +587,14 @@ def test_fused_moe_vs_ref(config, dtype):
 
 @pytest.fixture
 def plain_production_baseline():
+    from benchmark.test_fused_moe import production_moe_op
+
+    if production_moe_op(vendor_name) is not None:
+        reason = _production_baseline_skip_reason(
+            "plain", _plain_production_requirements()
+        )
+        if reason:
+            pytest.skip(reason)
     from benchmark import test_fused_moe as benchmark_plain
 
     release = getattr(benchmark_plain, "_release_vendor_layer", None)
@@ -654,24 +812,10 @@ def _fp8_production_baseline_skip_reason(blockwise=False):
 
     if production_fp8_moe_op(vendor_name) is None:
         return None
-    try:
-        from vllm.config import VllmConfig, set_current_vllm_config  # noqa: F401
-        from vllm.distributed.parallel_state import (  # noqa: F401
-            init_distributed_environment,
-            initialize_model_parallel,
-        )
-        from vllm.forward_context import set_forward_context  # noqa: F401
-        from vllm.model_executor.layers.fused_moe import FusedMoEFactory  # noqa: F401
-        from vllm.model_executor.layers.quantization.fp8 import Fp8Config  # noqa: F401
-        from vllm.model_executor.utils import weights_already_processed  # noqa: F401
-        from vllm.plugins import load_general_plugins  # noqa: F401
-        from vllm.v1.worker.workspace import init_workspace_manager  # noqa: F401
-    except ImportError as exc:
-        return (
-            "production FP8 baseline requires a newer vLLM API "
-            f"({exc}); skipping cross-check instead of falling back to stock vLLM"
-        )
-    return None
+    return _production_baseline_skip_reason(
+        "blockwise FP8" if blockwise else "FP8",
+        _fp8_production_requirements(),
+    )
 
 
 @pytest.fixture
@@ -1424,9 +1568,16 @@ def test_fused_moe_int8(config):
 def int8_production_baseline():
     from benchmark.test_fused_moe_int8 import _release_baseline_layer, production_moe_op
 
+    production_op = production_moe_op(vendor_name)
+    if production_op is not None:
+        reason = _production_baseline_skip_reason(
+            "INT8", _int8_production_requirements()
+        )
+        if reason:
+            pytest.skip(reason)
     _release_baseline_layer()
     try:
-        yield production_moe_op(vendor_name)
+        yield production_op
     finally:
         _release_baseline_layer()
 
