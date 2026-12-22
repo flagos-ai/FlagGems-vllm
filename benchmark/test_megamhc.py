@@ -31,7 +31,6 @@ import pytest
 import torch
 
 import flaggems_vllm
-from flaggems_vllm.ops.mhc.mhc_post import MixLayout
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 from tests.test_megamhc import PPU_EPS, candidate, make_ppu_inputs
 
@@ -589,7 +588,7 @@ def _thead_split(*args, packed_fn=None):
     del packed_fn
     x, residual, post, comb, fn, scale, base, norm = args
     residual = flaggems_vllm.mhc_post(
-        x, residual, post, comb, mix_layout=MixLayout.TRANSPOSED
+        x, residual, post, comb, mix_layout=flaggems_vllm.MixLayout.TRANSPOSED
     )
     post, comb, y = flaggems_vllm.mhc_pre(residual, fn, scale, base, *PPU_EPS)
     return residual, post, comb, flaggems_vllm.mhc_rms_norm(y, norm, 1e-6)

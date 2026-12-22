@@ -157,6 +157,8 @@ ops:
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: outplace_fused_experts
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: pack_mega_mhc_weights
+  description: Prepack fixed projection weights for T-Head MegaMHC.
 - id: pad_attention_heads
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: paged_mqa_logits
