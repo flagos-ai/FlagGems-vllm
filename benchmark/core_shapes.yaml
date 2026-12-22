@@ -235,7 +235,7 @@ concat_mla_q:
   shape_desc: "tokens, heads, nope_width, rope_width"
 
 # Logical token counts from the 1026-MegaKernel progress report.
-mega_gate:
+megagate:
   shape_desc: "profile, tokens, hidden, experts, topk, scoring, groups, top_groups, scale"
   shapes:
     - ["v4-flash", 1, 4096, 256, 6, "sqrtsoftplus", 1, 1, 1.5]
@@ -845,6 +845,16 @@ ConcatAndCacheMLARopeFusedBenchmark:
     - [512, 64, 1024, 16, 128]
     - [512, 64, 4096, 64, 256]
     - [1024, 64, 84, 16, 8]
+
+silu_mul_per_token_group_quant_fp8_colmajor:
+  shapes:
+    - [128, 256]
+    - [128, 4096]
+    - [512, 4096]
+    - [1024, 1792]
+    - [8192, 4096]
+  shape_desc: "M, packed_gate_up_N"
+
 PerTokenGroupQuantFp8Benchmark:
   shapes:
     - [7, 512, 512]
@@ -1321,7 +1331,6 @@ mamba_mixer2:
     - [large_prefill_p512_bfloat16]
     - [large_prefill_n512_float32]
     - [large_prefill_c512_bfloat16]
-    - [large_prefill_c1024_bfloat16]
     - [large_prefill_n513_c512_float32]
   shape_desc: "native vLLM test binding or supplemental large-parameter sweep ID"
 
