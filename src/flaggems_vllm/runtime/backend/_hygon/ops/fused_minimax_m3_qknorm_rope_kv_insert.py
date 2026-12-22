@@ -3,7 +3,7 @@
 """MiniMax M3 fused cache writer for Hygon BW."""
 
 
-def launch_config(tokens, heads):
+def launch_config(tokens: int, heads: int) -> tuple[int, int]:
     # Wave64 groups share the RoPE row and cache metadata. For decode, use
     # one wave per small group; larger grids use four independent waves per
     # CTA, then pack more heads per wave once memory throughput dominates.

@@ -1,6 +1,6 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Shared MiniMax MetaX BF16 workload; native cache uses a packed head-major ABI."""
+"""Shared helpers for the MiniMax M3 cache benchmarks and tests."""
 
 NAME = "fused_minimax_m3_qknorm_rope_kv_insert"
 HEAD_DIM = 128

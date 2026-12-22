@@ -254,7 +254,11 @@ def test_fused_minimax_m3_native_bitwise(tokens, rotary, fp8, hnd):
 @pytest.mark.parametrize("tokens", [16, 128, 192, 256])
 @pytest.mark.parametrize("block", [16, 64])
 def test_metax_dual_q_cache(tokens, block, caplog):
-    from benchmark.minimax_m3_reference import make_case, metax_native, validate
+    from benchmark.minimax_m3_cache_benchmark_utils import (
+        make_case,
+        metax_native,
+        validate,
+    )
     from flaggems_vllm.runtime.backend._metax.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E501
         use_dual_q,
     )
@@ -290,7 +294,7 @@ def test_metax_dual_q_cache(tokens, block, caplog):
 )
 @pytest.mark.parametrize("packed", [False, True])
 def test_grouped_minimax_native_cache(tokens, heads, block, packed):
-    from benchmark.minimax_m3_reference import make_case, native, validate
+    from benchmark.minimax_m3_cache_benchmark_utils import make_case, native, validate
 
     _, (na, no), (ga, go), expected = make_case(
         torch, tokens, block, (heads, 1, 1), flaggems_vllm.device, "head-major"
@@ -319,7 +323,7 @@ def test_grouped_minimax_native_cache(tokens, heads, block, packed):
 )
 @pytest.mark.parametrize("tokens,heads", [(1, 8), (16, 8), (512, 16)])
 def test_grouped_minimax_native_fp8_cache(tokens, heads):
-    from benchmark.minimax_m3_reference import make_case, native
+    from benchmark.minimax_m3_cache_benchmark_utils import make_case, native
 
     try:
         original = native()
@@ -370,7 +374,11 @@ def test_grouped_minimax_native_fp8_cache(tokens, heads):
 @pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA required")
 @pytest.mark.parametrize("tokens,heads", [(16, 8), (512, 16)])
 def test_mthreads_minimax_components(tokens, heads):
-    from benchmark.minimax_m3_reference import make_case, mthreads_components, validate
+    from benchmark.minimax_m3_cache_benchmark_utils import (
+        make_case,
+        mthreads_components,
+        validate,
+    )
 
     _, (na, no), (ga, go), expected = make_case(
         torch, tokens, 16, (heads, 1, 1), flaggems_vllm.device, "logical"
@@ -389,7 +397,7 @@ def test_mthreads_minimax_components(tokens, heads):
 @pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA required")
 @pytest.mark.parametrize("tokens,heads", [(1, 8), (16, 8), (512, 16)])
 def test_mthreads_minimax_packed_fp8(tokens, heads):
-    from benchmark.minimax_m3_reference import make_case
+    from benchmark.minimax_m3_cache_benchmark_utils import make_case
 
     src, (na, _), (ga, _), _ = make_case(
         torch, tokens, 16, (heads, 1, 1), flaggems_vllm.device, "head-major"

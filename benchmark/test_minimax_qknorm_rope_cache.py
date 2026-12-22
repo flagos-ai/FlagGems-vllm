@@ -6,7 +6,7 @@ import torch
 
 import flaggems_vllm
 from baseline.minimax_qknorm_rope_cache import native, separate_inputs
-from benchmark.minimax_m3_reference import ascend_native
+from benchmark.minimax_m3_cache_benchmark_utils import ascend_native
 
 from . import base
 from .conftest import Config

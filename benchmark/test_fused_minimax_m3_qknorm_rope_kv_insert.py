@@ -72,7 +72,7 @@ class NativeCacheBenchmark(base.Benchmark):
         self.shape_desc = "T, Q heads, KV block size (KV1, index-Q1, D128, R64)"
 
     def get_input_iter(self, dtype):
-        from benchmark.minimax_m3_reference import make_case, validate
+        from benchmark.minimax_m3_cache_benchmark_utils import make_case, validate
 
         for t, heads, block in self.shapes:
             src, (na, no), (ga, go), expected = make_case(
@@ -92,7 +92,7 @@ class NativeCacheBenchmark(base.Benchmark):
     reason="NVIDIA, MetaX, T-Head or Hygon required",
 )
 def test_perf_native_minimax_m3_cache():
-    from benchmark.minimax_m3_reference import native
+    from benchmark.minimax_m3_cache_benchmark_utils import native
 
     native_op = None
     if not Config.query:
@@ -127,7 +127,7 @@ class MthreadsComponentsBenchmark(NativeCacheBenchmark):
         self.shape_desc = "T, Q heads, KV block size (MUSA native components)"
 
     def get_input_iter(self, dtype):
-        from benchmark.minimax_m3_reference import (
+        from benchmark.minimax_m3_cache_benchmark_utils import (
             make_case,
             mthreads_components,
             validate,

@@ -7,7 +7,7 @@ import pytest
 import torch
 
 import flaggems_vllm
-from benchmark.minimax_m3_reference import ascend_native
+from benchmark.minimax_m3_cache_benchmark_utils import ascend_native
 
 CACHE_NAMES = ("key_cache", "value_cache", "index_cache")
 
