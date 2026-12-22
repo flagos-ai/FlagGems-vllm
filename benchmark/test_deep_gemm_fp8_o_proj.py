@@ -97,13 +97,12 @@ vllm_deep_gemm_fp8_o_proj = None
 HAS_VLLM = False
 if HOPPER_AVAILABLE:
     try:
-        from tests.test_deep_gemm_fp8_o_proj import vllm_native_op
         from vllm.utils.deep_gemm import is_deep_gemm_supported
 
+        from tests.test_deep_gemm_fp8_o_proj import vllm_native_op
+
         vllm_deep_gemm_fp8_o_proj, compute_fp8_einsum_recipe = vllm_native_op()
-        HAS_VLLM = (
-            vllm_deep_gemm_fp8_o_proj is not None and is_deep_gemm_supported()
-        )
+        HAS_VLLM = vllm_deep_gemm_fp8_o_proj is not None and is_deep_gemm_supported()
     except ImportError:
         HAS_VLLM = False
 
