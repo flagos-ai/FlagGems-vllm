@@ -45,6 +45,7 @@ from flaggems_vllm.ops.chunk_gated_delta_rule import chunk_gated_delta_rule
 from flaggems_vllm.ops.chunk_kda_fwd_h import chunk_kda_fwd_h
 from flaggems_vllm.ops.concat_and_cache_mla import concat_and_cache_mla
 from flaggems_vllm.ops.concat_mla_q import concat_mla_q
+from flaggems_vllm.ops.convert_fp8 import convert_fp8
 from flaggems_vllm.ops.fused_kimi_k3_mla_decode_q_concat_ds_mla_insert import (
     fused_kimi_k3_mla_decode_q_concat_ds_mla_insert,
 )
@@ -172,6 +173,9 @@ from flaggems_vllm.ops.fused_moe import (
 from flaggems_vllm.ops.fused_moe_lora import fused_moe_lora
 from flaggems_vllm.ops.geglu import dgeglu, geglu
 from flaggems_vllm.ops.gelu_and_mul import gelu_and_mul
+from flaggems_vllm.ops.gemma4_fused_routing_kernel_triton import (
+    gemma4_fused_routing_kernel_triton,
+)
 from flaggems_vllm.ops.gemma_rms_norm import gemma_rms_norm
 from flaggems_vllm.ops.input_batch import get_num_sampled_and_rejected
 from flaggems_vllm.ops.grouped_topk import grouped_topk
@@ -294,6 +298,9 @@ from flaggems_vllm.ops.silu_and_mul_quant import (
     silu_and_mul_quant,
     silu_and_mul_quant_out,
 )
+from flaggems_vllm.ops.silu_mul_per_token_group_quant_fp8_colmajor import (
+    silu_mul_per_token_group_quant_fp8_colmajor,
+)
 from flaggems_vllm.ops.skip_layernorm import skip_layer_norm
 from flaggems_vllm.ops.sparse_attention import sparse_attn_triton
 from flaggems_vllm.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
@@ -382,6 +389,7 @@ from flaggems_vllm.ops.vit_attention import (
     vision_flash_attn_varlen,
     vit_flash_attn_wrapper,
 )
+from flaggems_vllm.ops.zero_block_ids import zero_block_ids
 
 __all__ = [
     "act_quant_triton",
@@ -424,6 +432,7 @@ __all__ = [
     "concat_query",
     "configure_fused_matmul_reduce_scatter",
     "contiguous_copy",
+    "convert_fp8",
     "cooperative_topk",
     "copy_to",
     "cp_gather_indexer_k_quant_cache",
@@ -503,6 +512,7 @@ __all__ = [
     "gdn_w8a16",
     "geglu",
     "gelu_and_mul",
+    "gemma4_fused_routing_kernel_triton",
     "gemma_rms_norm",
     "GemmReduceScatterConfig",
     "get_moe_permute_scratch",
@@ -629,6 +639,7 @@ __all__ = [
     "silu_and_mul_quant_out",
     "silu_and_mul_with_clamp",
     "silu_and_mul_with_clamp_out",
+    "silu_mul_per_token_group_quant_fp8_colmajor",
     "skip_layer_norm",
     "sparse_attn_triton",
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
@@ -659,6 +670,7 @@ __all__ = [
     "weight_norm",
     "weight_norm_interface",
     "weight_norm_interface_backward",
+    "zero_block_ids",
     "zero_state_rows",
 ]
 
@@ -669,6 +681,7 @@ if _runtime.device.vendor_name == "hygon":
     from flaggems_vllm.runtime.backend._hygon.ops import attention as hygon_attention
     from flaggems_vllm.runtime.backend._hygon.ops import (
         int8_einsum,
+        megapreattention,
         w8a8_block_int8_bmm,
     )
 
@@ -676,6 +689,7 @@ if _runtime.device.vendor_name == "hygon":
     __all__ += [
         "flash_attn_varlen_func_w8a8_int8",
         "int8_einsum",
+        "megapreattention",
         "w8a8_block_int8_bmm",
     ]
 

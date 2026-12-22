@@ -51,11 +51,22 @@ from flaggems_vllm.ops.fused_moe import (
     get_moe_wna16_block_config,
     write_zeros_to_output,
 )
-from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size_no_tle
+from flaggems_vllm.ops.moe_align_block_size import (
+    moe_align_block_size_no_tle,
+    moe_align_block_size_small_grouped,
+)
 from flaggems_vllm.runtime import device, torch_device_fn
 from flaggems_vllm.runtime.backend._metax.ops.moe_sum import moe_sum
 
 logger = logging.getLogger(__name__)
+
+# Small-route single-kernel alignment for plain half MetaX MoE. Rollback:
+# VLLM_FL_MOE_SMALL_ALIGN=0 restores the 4-stage alignment path.
+_METAX_MOE_SMALL_ALIGN = os.environ.get("VLLM_FL_MOE_SMALL_ALIGN", "1").lower() not in (
+    "0",
+    "false",
+    "no",
+)
 
 
 @functools.lru_cache(maxsize=1)
@@ -5011,8 +5022,19 @@ def _fused_experts_impl(
             and quant_dtype is None
             and activation_out_dim >= 1024
         )
+        # On MetaX, the generic 4-stage align path launches four kernels
+        # per MoE call. For small plain-half routing tables, reuse the
+        # single-kernel grouped align helper instead.
+        max_num_routes = 128
+        use_small_grouped_align = (
+            _METAX_MOE_SMALL_ALIGN
+            and is_plain_half_config
+            and expert_map is None
+            and 0 < curr_topk_ids.numel() <= max_num_routes
+        )
         naive_block_assignment = (
             expert_map is None
+            and not use_small_grouped_align
             and tokens_in_chunk * top_k_num * SPARSITY_FACTOR <= global_num_experts
             and not (
                 (use_int8_w8a16 or use_int4_w4a16)
@@ -5022,7 +5044,15 @@ def _fused_experts_impl(
         )
         use_small_m_gemv = small_m_gemv_candidate and naive_block_assignment
 
-        if not naive_block_assignment:
+        if use_small_grouped_align:
+            sorted_token_ids, expert_ids, num_tokens_post_padded = (
+                moe_align_block_size_small_grouped(
+                    curr_topk_ids,
+                    global_num_experts,
+                    base_config["BLOCK_SIZE_M"],
+                )
+            )
+        elif not naive_block_assignment:
             sorted_token_ids, expert_ids, num_tokens_post_padded = (
                 moe_align_block_size_no_tle(
                     curr_topk_ids,
