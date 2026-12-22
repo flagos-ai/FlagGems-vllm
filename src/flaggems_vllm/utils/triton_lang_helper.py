@@ -82,7 +82,7 @@ def _get_fused_int8_rint():
         # expose libdevice.rint but expand it in software and ignore saturation.
         from triton.experimental.tle.language.dsa.ascend import rint
 
-        return None if getattr(tl, "is_compile_on_910_95", False) else rint
+        return None if tl.is_compile_on_910_95 else rint
     except (AttributeError, ImportError, OSError, RuntimeError):
         return None
 
