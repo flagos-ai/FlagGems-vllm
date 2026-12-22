@@ -53,6 +53,8 @@ ops:
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: create_mega_mhc_context
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: create_mega_mhc_workspace
+  description: Allocate stream-local Split-K workspace for Hygon MegaMHC.
 - id: create_megagate_context
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: flash_attention_fwd
@@ -129,6 +131,8 @@ ops:
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: mega_mhc
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: mega_mhc_prepare
+  description: Pack Hygon MegaMHC projection weights before graph capture.
 - id: megamoe
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: megamoe_fp8
