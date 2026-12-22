@@ -29,6 +29,8 @@ torch_device_fn = flaggems_vllm.runtime.torch_device_fn
 SUPPORTED_VENDORS = frozenset(
     {"nvidia", "mthreads", "hygon", "metax", "thead", "ascend"}
 )
+if flaggems_vllm.vendor_name == "enflame":
+    SUPPORTED_VENDORS = SUPPORTED_VENDORS | frozenset({"enflame"})
 
 OP_NAME = "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert"
 VENDOR = flaggems_vllm.vendor_name

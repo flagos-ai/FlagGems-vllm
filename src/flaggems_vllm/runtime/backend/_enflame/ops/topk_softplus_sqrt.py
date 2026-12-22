@@ -475,26 +475,3 @@ def topk_softplus_sqrt(
         num_warps=1,
         num_stages=1,
     )
-
-
-# ---------------------------------------------------------------------------
-# vLLM torch.ops registration.
-#
-# On the GCU there is no CUDA driver, so vLLM's `_moe_C` extension never loads
-# and `torch.ops._moe_C.topk_softplus_sqrt` stays unregistered: vLLM's
-# `topk_hash_softplus_sqrt` wrapper (used by every DeepSeek-V3/V4-style router
-# path and by this repo's vs-vLLM tests/benchmarks) then fails with
-# `AttributeError: '_OpNamespace' '_moe_C' object has no attribute
-# 'topk_softplus_sqrt'`. Register this backend's Triton implementation under
-# the same qualified name so the wrapper resolves on GCU. Hosts where the
-# native CUDA op is already registered (real CUDA boxes) skip the override.
-# ---------------------------------------------------------------------------
-if not hasattr(torch.ops._moe_C, "topk_softplus_sqrt"):
-    _moe_c_lib = torch.library.Library("_moe_C", "FRAGMENT")
-    _moe_c_lib.define(
-        "topk_softplus_sqrt(Tensor(a!) topk_weights, Tensor(b!) topk_indices, "
-        "Tensor(c!) token_expert_indices, Tensor gating_output, bool renormalize, "
-        "float routed_scaling_factor, Tensor? correction_bias, Tensor? input_ids, "
-        "Tensor? tid2eid) -> ()"
-    )
-    _moe_c_lib.impl("topk_softplus_sqrt", topk_softplus_sqrt)

@@ -15,15 +15,22 @@
 import pytest
 import torch
 
+import flaggems_vllm
 import flaggems_vllm.testing as fg_testing
-from flaggems_vllm.ops.stage_deepseek_v4_mega_moe_inputs import (
-    stage_deepseek_v4_mega_moe_inputs,
-)
+
+if flaggems_vllm.vendor_name == "enflame":
+    stage_deepseek_v4_mega_moe_inputs = flaggems_vllm.stage_deepseek_v4_mega_moe_inputs
+else:
+    from flaggems_vllm.ops.stage_deepseek_v4_mega_moe_inputs import (
+        stage_deepseek_v4_mega_moe_inputs,
+    )
 
 pytestmark = pytest.mark.stage_deepseek_v4_mega_moe_inputs
 
 
 def _supports_fp8e4nv():
+    if flaggems_vllm.vendor_name == "enflame":
+        return True
     if not torch.cuda.is_available():
         return False
     major, _ = torch.cuda.get_device_capability()
@@ -92,6 +99,7 @@ def _make_inputs(num_tokens, hidden_size, top_k):
 
 
 @pytest.mark.parametrize("num_tokens, hidden_size, top_k", [(1, 128, 1), (7, 256, 8)])
+@pytest.mark.stage_deepseek_v4_mega_moe_inputs
 @pytest.mark.skipif(
     not _supports_fp8e4nv(), reason="requires cuda with fp8e4nv support"
 )
@@ -125,6 +133,7 @@ def test_stage_deepseek_v4_mega_moe_inputs_accuracy(num_tokens, hidden_size, top
     )
 
 
+@pytest.mark.stage_deepseek_v4_mega_moe_inputs
 @pytest.mark.skipif(
     not _supports_fp8e4nv(), reason="requires cuda with fp8e4nv support"
 )
