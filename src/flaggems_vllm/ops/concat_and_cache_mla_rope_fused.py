@@ -236,7 +236,7 @@ def concat_and_cache_mla_rope_fused(
     kv_cache_dtype: str,
     kv_cache_scale: torch.Tensor,
 ) -> None:
-    logger.debug("GEMS_VLLM CONCAT_AND_CACHE_MLA_ROPE_FUSED")
+    logger.debug("GEMS CONCAT_AND_CACHE_MLA_ROPE_FUSED")
 
     if kv_cache.ndim == 4 and kv_cache.shape[2] == 1:
         kv_cache = kv_cache.squeeze(2)
