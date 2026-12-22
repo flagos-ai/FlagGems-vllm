@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import functools
-import importlib
 import logging
 from dataclasses import dataclass
 from typing import Callable
@@ -33,10 +32,6 @@ except Exception:
     _HAS_TOP_K_PER_ROW = False
 
 _VENDOR_NAME = _runtime.device.vendor_name
-_PERSISTENT_TOPK_IMPORT_ERROR = ""
-_HAS_PERSISTENT_TOPK = False
-persistent_topk = None
-HAS_TLE = False
 
 logger = logging.getLogger(__name__)
 
@@ -129,58 +124,43 @@ def _top_k_per_row(logits, visible_blocks, block_indices, block_topk):
         )
 
 
-def _load_persistent_topk():
-    global HAS_TLE
-    global _HAS_PERSISTENT_TOPK, _PERSISTENT_TOPK_IMPORT_ERROR
-    global persistent_topk
-
-    if _HAS_PERSISTENT_TOPK or _PERSISTENT_TOPK_IMPORT_ERROR:
-        return
-    try:
-        if _VENDOR_NAME == "metax":
-            # MetaX no longer has a vendor-specific module; the shared
-            # implementation handles MetaX through its runtime flags.
-            module = importlib.import_module("flaggems_vllm.ops.persistent_topk")
-        else:
-            module = importlib.import_module(
-                f"flaggems_vllm.runtime.backend._{_VENDOR_NAME}.ops.persistent_topk"
-            )
-        persistent_topk = module.persistent_topk
-        HAS_TLE = getattr(module, "HAS_TLE", False)
-        _HAS_PERSISTENT_TOPK = True
-    except ImportError as exc:
-        _PERSISTENT_TOPK_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
-
-
 def _check_persistent_topk():
-    _load_persistent_topk()
-    if not _HAS_PERSISTENT_TOPK:
-        detail = (
-            f" ({_PERSISTENT_TOPK_IMPORT_ERROR})"
-            if _PERSISTENT_TOPK_IMPORT_ERROR
-            else ""
-        )
+    import flaggems_vllm
+
+    if getattr(flaggems_vllm, "persistent_topk", None) is None:
         raise NotImplementedError(
-            f"QSA decode on {_VENDOR_NAME} requires persistent_topk and FlagTree TLE"
-            + detail
+            f"QSA decode on {_VENDOR_NAME} requires persistent_topk"
         )
+
+
+def _has_flagtree_tle():
+    try:
+        from flaggems_vllm.utils.triton_version_utils import has_triton_tle
+
+        if not has_triton_tle(3, 6, 0):
+            return False
+        import triton.experimental.tle as tle_api
+
+        is_tle_supported = getattr(tle_api, "is_tle_supported", None)
+        return bool(
+            callable(is_tle_supported)
+            and is_tle_supported(("cumsum", "gpu.alloc", "gpu.local_ptr"))
+        )
+    except Exception:
+        return False
 
 
 def _check_thead():
-    _load_persistent_topk()
-    if not _HAS_PERSISTENT_TOPK:
-        raise NotImplementedError(
-            "QSA decode on PPU requires FlagTree TLE: " + _PERSISTENT_TOPK_IMPORT_ERROR
-        )
-    if not HAS_TLE:
-        raise NotImplementedError(
-            "QSA decode on PPU requires FlagTree TLE (module present, TLE absent)"
-        )
+    _check_persistent_topk()
+    if not _has_flagtree_tle():
+        raise NotImplementedError("QSA decode on PPU requires FlagTree TLE")
 
 
 def _persistent_topk_impl(logits, visible_blocks, block_indices, block_topk):
+    import flaggems_vllm
+
     with torch_device_fn.device(logits.device):
-        persistent_topk(
+        flaggems_vllm.persistent_topk(
             logits,
             visible_blocks,
             block_indices,
