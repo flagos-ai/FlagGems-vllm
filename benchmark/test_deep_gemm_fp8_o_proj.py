@@ -97,13 +97,13 @@ vllm_deep_gemm_fp8_o_proj = None
 HAS_VLLM = False
 if HOPPER_AVAILABLE:
     try:
-        from vllm.models.deepseek_v4.nvidia.ops.o_proj import compute_fp8_einsum_recipe
-        from vllm.models.deepseek_v4.nvidia.ops.o_proj import (
-            deep_gemm_fp8_o_proj as vllm_deep_gemm_fp8_o_proj,
-        )
+        from tests.test_deep_gemm_fp8_o_proj import vllm_native_op
         from vllm.utils.deep_gemm import is_deep_gemm_supported
 
-        HAS_VLLM = is_deep_gemm_supported()
+        vllm_deep_gemm_fp8_o_proj, compute_fp8_einsum_recipe = vllm_native_op()
+        HAS_VLLM = (
+            vllm_deep_gemm_fp8_o_proj is not None and is_deep_gemm_supported()
+        )
     except ImportError:
         HAS_VLLM = False
 
