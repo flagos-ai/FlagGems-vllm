@@ -1609,6 +1609,76 @@ class InstallFlagGemsTest(TemporaryRepositoryTestCase):
 
 
 class VendorContainerSetupContractTest(unittest.TestCase):
+    def test_no_venv_compiler_selection(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "sitecustomize.py").write_text(
+                textwrap.dedent(
+                    """\
+                    import importlib.metadata as metadata
+                    import os
+
+                    original_version = metadata.version
+
+                    def version(name):
+                        if name != "flagtree":
+                            return original_version(name)
+                        installed = os.environ["TEST_FLAGTREE_VERSION"]
+                        if not installed:
+                            raise metadata.PackageNotFoundError(name)
+                        return installed
+
+                    metadata.version = version
+                    """
+                ),
+                encoding="utf-8",
+            )
+            for backend, version, compiler, expected in (
+                ("hygon", "", "", "FlagTree"),
+                ("hygon", "0.6.0", "", "FlagTree"),
+                ("hygon", "0.7.1a1+hcu3.6", "", "keep"),
+                ("amd-rocm", "", "", "keep"),
+                ("nvidia-cuda133", "", "triton", "Triton"),
+                ("nvidia-cuda133", "", "keep", "keep"),
+            ):
+                with self.subTest(backend=backend, version=version, compiler=compiler):
+                    proc = subprocess.run(
+                        [
+                            "bash",
+                            str(root / "tools/setup.sh"),
+                            backend,
+                            "--no-venv",
+                            "--dry-run",
+                            "--skip-smoke",
+                        ],
+                        env={
+                            **os.environ,
+                            "BASH_ENV": os.devnull,
+                            "PYTHON": sys.executable,
+                            "PYTHONPATH": tmp,
+                            "TEST_FLAGTREE_VERSION": version,
+                            "SKIP_BACKEND_DEPS": "1",
+                            "SKIP_FLAGGEMS": "1",
+                            "SKIP_PROJECT": "1",
+                            "SKIP_VLLM": "1",
+                            "SKIP_COMPILER": "0",
+                            "STRICT_TRITON_IMPORT": "0",
+                            "USE_FLAGTREE": "",
+                            "COMPILER": compiler,
+                        },
+                        text=True,
+                        capture_output=True,
+                        timeout=30,
+                        check=True,
+                    )
+                    self.assertEqual(
+                        "Installing FlagTree" in proc.stdout, expected == "FlagTree"
+                    )
+                    self.assertEqual(
+                        "Installing Triton" in proc.stdout, expected == "Triton"
+                    )
+                    self.assertEqual("COMPILER=keep" in proc.stdout, expected == "keep")
+
     def test_setup_installs_ascend_shmem_before_compiler_in_both_modes(self):
         root = Path(__file__).resolve().parents[1]
         for backend, no_venv, skip_backend_deps in (

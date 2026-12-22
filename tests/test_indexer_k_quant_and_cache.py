@@ -19,6 +19,10 @@ import flaggems_vllm
 
 from . import accuracy_utils as utils
 
+_NVIDIA_FP8_UNSUPPORTED = flaggems_vllm.vendor_name == "nvidia" and (
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9)
+)
+
 
 def _default_fp8_dtype():
     try:
@@ -185,6 +189,10 @@ def _make_slot_mapping(num_tokens, num_blocks, block_size, device):
 
 
 @pytest.mark.indexer_k_quant_and_cache
+@pytest.mark.skipif(
+    _NVIDIA_FP8_UNSUPPORTED,
+    reason="FP8 requires NVIDIA compute capability 8.9+",
+)
 @pytest.mark.parametrize(
     "dtype,num_tokens,num_blocks,block_size,head_dim,quant_block_size,scale_fmt",
     [
