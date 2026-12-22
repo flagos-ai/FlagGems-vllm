@@ -316,6 +316,31 @@ def test_grouped_minimax_native_cache(tokens, heads, block, packed):
         validate("FlagGems vs native", go, tuple(x.cpu() for x in no))
 
 
+def _fp8_cache_mismatch(actual, expected, slots, pre_cast, block_size):
+    """Summarize a strict cache-byte mismatch, including untouched slots."""
+    actual = actual.cpu()
+    if torch.equal(actual, expected):
+        return 0, ""
+    mismatches = (actual != expected).nonzero()
+    first = tuple(mismatches[0].tolist())
+    block, head, offset, byte = first
+    slot = block * block_size + offset
+    tokens = (slots == slot).nonzero(as_tuple=True)[0]
+    source = "untouched slot"
+    if head == 0 and tokens.numel():
+        token = tokens[0].item()
+        head_dim = pre_cast.shape[-1] // 2
+        kind = "K" if byte < head_dim else "V"
+        source = (
+            f"token={token}, {kind}[{byte % head_dim}], "
+            f"reference pre-cast={pre_cast[token, byte].item():.9g}"
+        )
+    return mismatches.size(0), (
+        f"first at {first} ({source}): "
+        f"actual=0x{actual[first].item():02x}, expected=0x{expected[first].item():02x}"
+    )
+
+
 @pytest.mark.fused_minimax_m3_qknorm_rope_kv_insert
 @pytest.mark.skipif(
     flaggems_vllm.vendor_name not in ("thead", "hygon"),
@@ -356,18 +381,24 @@ def test_grouped_minimax_native_fp8_cache(tokens, heads):
         )
         value = packed[:, heads + 1 : heads + 2].float()
         slots = na[12].cpu()
-        pairs = [(candidate_cache, key)]
+        pairs = [("FlagGems FP32->FP8", candidate_cache, key)]
         if original is not None:
-            pairs.append((native_cache, key.bfloat16().float()))
-        for actual, k in pairs:
+            pairs.append(("vLLM BF16->FP8", native_cache, key.bfloat16().float()))
+        reports = []
+        failed = False
+        for name, actual, k in pairs:
             expected = torch.full(actual.shape, 53, dtype=torch.uint8)
-            expected[slots // 16, 0, slots % 16] = (
-                torch.cat((k, value), dim=-1)
-                .view(tokens, 256)
-                .to(torch.float8_e4m3fn)
-                .view(torch.uint8)
-            )
-            assert torch.equal(actual.cpu(), expected)
+            pre_cast = torch.cat((k, value), dim=-1).view(tokens, 256)
+            expected[slots // 16, 0, slots % 16] = pre_cast.to(
+                torch.float8_e4m3fn
+            ).view(torch.uint8)
+            count, detail = _fp8_cache_mismatch(actual, expected, slots, pre_cast, 16)
+            report = f"{name}: {count} different bytes"
+            if count:
+                failed = True
+                report = f"{report}; {detail}"
+            reports.append(report)
+        assert not failed, "\n".join(reports)
     else:
         assert torch.equal(candidate_cache, native_cache)
     if original is None:
