@@ -20,13 +20,18 @@ contains one 16x64 (K, N) weight tile. Scales have shape (num_groups, N)
 and follow the layout's group permutation.
 
 Hygon BW1000 (gfx936, 80 CUs, 8 MB L2) optimizations:
-1. Single-kernel Split-K with L2-coherent last-tile atomic counter reduction
+1. TLE shared-memory weight staging (``tle.gpu.alloc``, ``tle.gpu.copy``,
+   ``tle.gpu.local_ptr``) in both the M=1 Split-K GEMV kernel (100% coalesced
+   4 KB group loads into SMEM) and the M>1 group-128 GEMM kernel (single-copy
+   group staging with half-tile SMEM views for SUB_K64), with automatic
+   pure-Triton fallback when TLE is unavailable.
+2. Single-kernel Split-K with L2-coherent last-tile atomic counter reduction
    over per-stream reusable scratch buffers (eliminates the second reduction
    kernel launch and per-call partial allocation).
-2. BW1000-tuned tile/split policy (BM=128 with K=64 sub-loop for M>64 to
+3. BW1000-tuned tile/split policy (BM=128 with K=64 sub-loop for M>64 to
    maximize weight reuse without VGPR spilling; BM=64 for 32<M<=64; BM=16
-   with aggressive Split-K for M<=32; dedicated GEMV kernel for M=1).
-3. Cached pre-bound Triton compiled launchers (``compiled[grid]``) to keep
+   with aggressive Split-K for M<=32; dedicated Split-K TLE GEMV for M=1).
+4. Cached pre-bound Triton compiled launchers (``compiled[grid]``) to keep
    host-to-HCU launch overhead below kernel execution time on small shapes.
 """
 
@@ -38,7 +43,29 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
-from flaggems_vllm.utils import libentry, libtuner
+from flaggems_vllm.utils import has_triton_tle, libentry, libtuner
+
+if has_triton_tle(3, 6, 0):
+    try:
+        import triton.experimental.tle as _tle_pkg
+        import triton.experimental.tle.language as tle
+
+        try:
+            _tle_prims = _tle_pkg.get_supported_primitives()
+        except TypeError:
+            _tle_prims = _tle_pkg.get_supported_primitives("hygon")
+        _HAS_TLE_SMEM = (
+            hasattr(tle, "gpu")
+            and "gpu.alloc" in _tle_prims
+            and "gpu.copy" in _tle_prims
+            and "gpu.local_ptr" in _tle_prims
+        )
+    except (AttributeError, ImportError, KeyError, TypeError, ValueError):
+        tle = None  # type: ignore[assignment]
+        _HAS_TLE_SMEM = False
+else:
+    tle = None  # type: ignore[assignment]
+    _HAS_TLE_SMEM = False
 
 # vLLM scalar type IDs for unsigned INT4 and bias-8 UINT4.
 UINT4_ID = (4 << 8) | (1 << 50)
@@ -150,6 +177,17 @@ def _select_hygon_gemv_policy(size_n: int, size_k: int) -> tuple[int, int, int]:
     if size_n <= 1024:
         return 4, 4, 1
     return 4, 4, 1
+
+
+def _select_hygon_gemv_tle_policy(
+    size_n: int, num_groups: int
+) -> tuple[int, int, int, int]:
+    """Select (splits, groups_per_split, num_warps, num_stages) for TLE GEMV."""
+    split_target = min(num_groups, 8)
+    groups_per_split = triton.cdiv(num_groups, split_target)
+    splits = triton.cdiv(num_groups, groups_per_split)
+    num_warps = 2 if (size_n >= 2048 and num_groups >= 16) else 4
+    return splits, groups_per_split, num_warps, 1
 
 
 @triton.jit
@@ -501,6 +539,351 @@ def _marlin_gemm_group128_gemv(
         tl.store(c_ptr + col, acc.to(c_ptr.dtype.element_ty))
 
 
+if _HAS_TLE_SMEM:
+
+    @triton.jit(do_not_specialize=["size_m"])
+    def _marlin_gemm_group128_tle_kernel(
+        a_ptr,
+        b_q_ptr,
+        b_scales_ptr,
+        bias_ptr,
+        zp_ptr,
+        perm_ptr,
+        partial_ptr,
+        lock_ptr,
+        c_ptr,
+        size_m,
+        size_n: tl.constexpr,
+        size_k: tl.constexpr,
+        stride_am,
+        NATIVE_LAYOUT: tl.constexpr,
+        SINGLE_SCALE: tl.constexpr,
+        HAS_ZP: tl.constexpr,
+        ACT_ORDER: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        SPLITS: tl.constexpr,
+        GROUPS_PER_SPLIT: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        SUB_K64: tl.constexpr,
+    ):
+        """Group-128 Marlin GEMM using TLE SMEM staging for packed weights."""
+        pid_n = tl.program_id(0)
+        pid_m = tl.program_id(1)
+        split = tl.program_id(2)
+        rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_m = rm < size_m
+        scale_columns = _marlin_scale_column(rn, SINGLE_SCALE)
+        a_rows = rm[:, None] * stride_am
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+        group_start = split * GROUPS_PER_SPLIT
+        group_end = tl.minimum(group_start + GROUPS_PER_SPLIT, size_k // 128)
+
+        words = tl.arange(0, BLOCK_N * 2)
+        if BLOCK_N == 32:
+            words = words // 2 * 4 + words % 2 + (pid_n % 2) * 2
+        nibble_shift = tl.arange(0, 8) * 4
+
+        k_tile = tl.arange(0, 8)
+        weight_offsets = (
+            k_tile[:, None] * (2 * size_n)
+            + (pid_n * BLOCK_N // 64) * 128
+            + words[None, :]
+        )
+        w_smem = tle.gpu.alloc(
+            (8, BLOCK_N * 2),
+            tl.int32,
+            scope=tle.gpu.smem,
+            nv_mma_shared_layout=False,
+        )
+
+        if SUB_K64:
+            r0 = tl.broadcast_to(tl.arange(0, 4)[:, None], (4, BLOCK_N * 2))
+            c0 = tl.broadcast_to(
+                tl.arange(0, BLOCK_N * 2)[None, :], (4, BLOCK_N * 2)
+            )
+            sp0 = tle.gpu.local_ptr(w_smem, (r0, c0))
+            sp1 = tle.gpu.local_ptr(w_smem, (r0 + 4, c0))
+            kk64 = tl.arange(0, 64)
+            for group in range(group_start, group_end):
+                tle.gpu.copy(
+                    b_q_ptr + group * (16 * size_n) + weight_offsets,
+                    w_smem,
+                    (8, BLOCK_N * 2),
+                )
+                tl.debug_barrier()
+                if HAS_ZP:
+                    zero = _marlin_zero_point(zp_ptr, group, rn, size_n, True)
+                dot = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+                for half in tl.static_range(2):
+                    packed = tl.load(sp0 if half == 0 else sp1).to(tl.uint32)
+                    nibbles = (
+                        packed[:, :, None] >> nibble_shift[None, None, :]
+                    ) & 15
+                    nibbles = nibbles.reshape(4, 8, 4, BLOCK_N // 16, 2, 2, 2)
+                    if NATIVE_LAYOUT:
+                        nibbles = nibbles.permute(0, 6, 2, 4, 3, 5, 1)
+                    else:
+                        nibbles = nibbles.permute(0, 5, 2, 4, 3, 6, 1)
+                    quantized = nibbles.reshape(64, BLOCK_N).to(tl.int32)
+                    if HAS_ZP:
+                        quantized -= zero[None, :]
+                    else:
+                        quantized -= 8
+                    k = group * 128 + half * 64 + kk64
+                    if ACT_ORDER:
+                        k = tl.load(perm_ptr + k)
+                    a = tl.load(
+                        a_ptr + a_rows + k[None, :],
+                        mask=mask_m[:, None],
+                        other=0,
+                    )
+                    dot = tl.dot(a, quantized.to(a.dtype), dot)
+                if GROUPS_PER_SPLIT > 1:
+                    tl.debug_barrier()
+                scale = tl.load(b_scales_ptr + group * size_n + scale_columns)
+                acc += dot * scale[None, :].to(tl.float32)
+        else:
+            w_sp = tle.gpu.local_ptr(w_smem)
+            kk = tl.arange(0, 128)
+            for group in range(group_start, group_end):
+                tle.gpu.copy(
+                    b_q_ptr + group * (16 * size_n) + weight_offsets,
+                    w_smem,
+                    (8, BLOCK_N * 2),
+                )
+                tl.debug_barrier()
+                packed = tl.load(w_sp).to(tl.uint32)
+                if GROUPS_PER_SPLIT > 1:
+                    tl.debug_barrier()
+                nibbles = (
+                    packed[:, :, None] >> nibble_shift[None, None, :]
+                ) & 15
+                nibbles = nibbles.reshape(8, 8, 4, BLOCK_N // 16, 2, 2, 2)
+                if NATIVE_LAYOUT:
+                    nibbles = nibbles.permute(0, 6, 2, 4, 3, 5, 1)
+                else:
+                    nibbles = nibbles.permute(0, 5, 2, 4, 3, 6, 1)
+                quantized = nibbles.reshape(128, BLOCK_N).to(tl.int32)
+                if HAS_ZP:
+                    zero = _marlin_zero_point(zp_ptr, group, rn, size_n, True)
+                    quantized -= zero[None, :]
+                else:
+                    quantized -= 8
+                k = group * 128 + kk
+                if ACT_ORDER:
+                    k = tl.load(perm_ptr + k)
+                a = tl.load(
+                    a_ptr + a_rows + k[None, :],
+                    mask=mask_m[:, None],
+                    other=0,
+                )
+                dot = tl.dot(a, quantized.to(a.dtype))
+                scale = tl.load(b_scales_ptr + group * size_n + scale_columns)
+                acc += dot * scale[None, :].to(tl.float32)
+
+        out_offsets = rm[:, None] * size_n + rn[None, :]
+        if SPLITS == 1:
+            if HAS_BIAS:
+                bias = tl.load(
+                    bias_ptr + _marlin_bias_column(rn, NATIVE_LAYOUT)
+                )
+                acc += bias[None, :].to(tl.float32)
+            tl.store(
+                c_ptr + out_offsets,
+                acc.to(c_ptr.dtype.element_ty),
+                mask=mask_m[:, None],
+            )
+        else:
+            tile_elems = BLOCK_M * BLOCK_N
+            num_n_tiles = size_n // BLOCK_N
+            tile_id = pid_m * num_n_tiles + pid_n
+            local_idx = (
+                tl.arange(0, BLOCK_M)[:, None] * BLOCK_N
+                + tl.arange(0, BLOCK_N)[None, :]
+            )
+            p_base = tile_id * (SPLITS * tile_elems) + local_idx
+            tl.store(
+                partial_ptr + p_base + split * tile_elems,
+                acc,
+                cache_modifier=".cg",
+            )
+            tl.debug_barrier()
+            old = tl.atomic_add(lock_ptr + tile_id, 1, sem="acq_rel")
+            if old == SPLITS - 1:
+                total = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+                for s in tl.static_range(SPLITS):
+                    total += tl.load(
+                        partial_ptr + p_base + s * tile_elems,
+                        cache_modifier=".cg",
+                    )
+                if HAS_BIAS:
+                    bias = tl.load(
+                        bias_ptr + _marlin_bias_column(rn, NATIVE_LAYOUT)
+                    )
+                    total += bias[None, :].to(tl.float32)
+                tl.store(
+                    c_ptr + out_offsets,
+                    total.to(c_ptr.dtype.element_ty),
+                    mask=mask_m[:, None],
+                )
+                tl.atomic_xchg(lock_ptr + tile_id, 0)
+
+    @triton.jit
+    def _marlin_gemm_group128_gemv_tle(
+        a_ptr,
+        b_q_ptr,
+        b_scales_ptr,
+        bias_ptr,
+        zp_ptr,
+        partial_ptr,
+        lock_ptr,
+        c_ptr,
+        size_n: tl.constexpr,
+        size_k: tl.constexpr,
+        NATIVE_LAYOUT: tl.constexpr,
+        SINGLE_SCALE: tl.constexpr,
+        HAS_ZP: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        SPLITS: tl.constexpr,
+        GROUPS_PER_SPLIT: tl.constexpr,
+    ):
+        """M=1 Split-K GEMV using TLE SMEM staging for coalesced weight loads."""
+        pid_n = tl.program_id(0)
+        split = tl.program_id(1)
+        group_start = split * GROUPS_PER_SPLIT
+        group_end = tl.minimum(group_start + GROUPS_PER_SPLIT, size_k // 128)
+
+        w_smem = tle.gpu.alloc(
+            (8, 128),
+            tl.int32,
+            scope=tle.gpu.smem,
+            nv_mma_shared_layout=False,
+        )
+        smem_base = tle.gpu.local_ptr(w_smem, (0, 0))
+
+        k_tile = tl.arange(0, 8)
+        w128 = tl.arange(0, 128)
+        g_offs = k_tile[:, None] * (2 * size_n) + pid_n * 128 + w128[None, :]
+
+        pair = tl.arange(0, 32)
+        n_loc = (pair // 8) * 16 + (pair % 8)
+        kw = tl.arange(0, 32)
+        s_read = (
+            (kw // 4)[None, :] * 128
+            + (16 * (pair % 8) + (pair // 8))[:, None]
+            + (4 * (kw % 4))[None, :]
+        )
+        k_in_grp = (kw // 4) * 16 + (kw % 4) * 2
+        col0 = pid_n * 64 + n_loc
+        col1 = col0 + 8
+        scol0 = _marlin_scale_column(col0, SINGLE_SCALE)
+        scol1 = _marlin_scale_column(col1, SINGLE_SCALE)
+
+        acc0 = tl.zeros((32,), dtype=tl.float32)
+        acc1 = tl.zeros((32,), dtype=tl.float32)
+
+        if NATIVE_LAYOUT:
+            s0, kh, s1 = 0, 4, 8
+        else:
+            s0, kh, s1 = 0, 8, 4
+
+        for group in range(group_start, group_end):
+            tle.gpu.copy(
+                b_q_ptr + group * (16 * size_n) + g_offs,
+                w_smem,
+                (8, 128),
+            )
+            tl.debug_barrier()
+            p = tl.load(smem_base + s_read).to(tl.uint32)
+            if GROUPS_PER_SPLIT > 1:
+                tl.debug_barrier()
+
+            k_base = group * 128 + k_in_grp
+            a0 = tl.load(a_ptr + k_base).to(tl.float32)
+            a1 = tl.load(a_ptr + k_base + 1).to(tl.float32)
+            a8 = tl.load(a_ptr + k_base + 8).to(tl.float32)
+            a9 = tl.load(a_ptr + k_base + 9).to(tl.float32)
+
+            if HAS_ZP:
+                zero0 = _marlin_zero_point(
+                    zp_ptr, group, col0, size_n, True
+                ).to(tl.float32)[:, None]
+                zero1 = _marlin_zero_point(
+                    zp_ptr, group, col1, size_n, True
+                ).to(tl.float32)[:, None]
+            else:
+                zero0 = 8.0
+                zero1 = 8.0
+
+            q0 = ((p >> s0) & 15).to(tl.float32) - zero0
+            q1 = ((p >> (16 + s0)) & 15).to(tl.float32) - zero0
+            q8 = ((p >> (kh + s0)) & 15).to(tl.float32) - zero0
+            q9 = ((p >> (16 + kh + s0)) & 15).to(tl.float32) - zero0
+            dot0 = tl.sum(
+                a0[None, :] * q0
+                + a1[None, :] * q1
+                + a8[None, :] * q8
+                + a9[None, :] * q9,
+                1,
+            )
+            sc0 = tl.load(b_scales_ptr + group * size_n + scol0).to(tl.float32)
+            acc0 += dot0 * sc0
+
+            q0b = ((p >> s1) & 15).to(tl.float32) - zero1
+            q1b = ((p >> (16 + s1)) & 15).to(tl.float32) - zero1
+            q8b = ((p >> (kh + s1)) & 15).to(tl.float32) - zero1
+            q9b = ((p >> (16 + kh + s1)) & 15).to(tl.float32) - zero1
+            dot1 = tl.sum(
+                a0[None, :] * q0b
+                + a1[None, :] * q1b
+                + a8[None, :] * q8b
+                + a9[None, :] * q9b,
+                1,
+            )
+            sc1 = tl.load(b_scales_ptr + group * size_n + scol1).to(tl.float32)
+            acc1 += dot1 * sc1
+
+        if SPLITS == 1:
+            if HAS_BIAS:
+                acc0 += tl.load(
+                    bias_ptr + _marlin_bias_column(col0, NATIVE_LAYOUT)
+                ).to(tl.float32)
+                acc1 += tl.load(
+                    bias_ptr + _marlin_bias_column(col1, NATIVE_LAYOUT)
+                ).to(tl.float32)
+            tl.store(c_ptr + col0, acc0.to(c_ptr.dtype.element_ty))
+            tl.store(c_ptr + col1, acc1.to(c_ptr.dtype.element_ty))
+        else:
+            p_base0 = pid_n * (SPLITS * 64) + split * 64 + n_loc
+            p_base1 = p_base0 + 8
+            tl.store(partial_ptr + p_base0, acc0, cache_modifier=".cg")
+            tl.store(partial_ptr + p_base1, acc1, cache_modifier=".cg")
+            tl.debug_barrier()
+            old = tl.atomic_add(lock_ptr + pid_n, 1, sem="acq_rel")
+            if old == SPLITS - 1:
+                tot0 = tl.zeros((32,), dtype=tl.float32)
+                tot1 = tl.zeros((32,), dtype=tl.float32)
+                for s in tl.static_range(SPLITS):
+                    pb = pid_n * (SPLITS * 64) + s * 64 + n_loc
+                    tot0 += tl.load(partial_ptr + pb, cache_modifier=".cg")
+                    tot1 += tl.load(
+                        partial_ptr + pb + 8, cache_modifier=".cg"
+                    )
+                if HAS_BIAS:
+                    tot0 += tl.load(
+                        bias_ptr + _marlin_bias_column(col0, NATIVE_LAYOUT)
+                    ).to(tl.float32)
+                    tot1 += tl.load(
+                        bias_ptr + _marlin_bias_column(col1, NATIVE_LAYOUT)
+                    ).to(tl.float32)
+                tl.store(c_ptr + col0, tot0.to(c_ptr.dtype.element_ty))
+                tl.store(c_ptr + col1, tot1.to(c_ptr.dtype.element_ty))
+                tl.atomic_xchg(lock_ptr + pid_n, 0)
+
+
 def _b_q_type_id(b_q_type) -> int:
     return b_q_type.id if hasattr(b_q_type, "id") else int(b_q_type)
 
@@ -682,6 +1065,82 @@ def _marlin_gemm(
     fast_group = size_g == _GROUP_SIZE and not indexed_groups
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
 
+    if fast_group and not act_order and size_m == 1 and _HAS_TLE_SMEM:
+        splits, groups_per_split, num_warps, num_stages = (
+            _select_hygon_gemv_tle_policy(size_n, num_groups)
+        )
+        if splits > 1:
+            num_n_tiles = size_n // 64
+            partial_ptr, lock_ptr = _get_splitk_scratch(
+                device, num_n_tiles * splits * 64, num_n_tiles
+            )
+        else:
+            partial_ptr = c
+            lock_ptr = b_q_weight
+
+        cache_key = (
+            "gemv_tle",
+            dev_idx,
+            dtype,
+            size_n,
+            size_k,
+            native_layout,
+            single_scale,
+            has_zp,
+            has_bias,
+            splits,
+            a.data_ptr() % 16 == 0,
+            b_q_weight.data_ptr() % 16 == 0,
+            b_scales.data_ptr() % 16 == 0,
+            bias_ptr.data_ptr() % 16 == 0,
+            zp_ptr.data_ptr() % 16 == 0,
+            partial_ptr.data_ptr() % 16 == 0,
+            lock_ptr.data_ptr() % 16 == 0,
+            c.data_ptr() % 16 == 0,
+        )
+        cached = _LAUNCH_CACHE.get(cache_key)
+        if cached is not None:
+            runner, tail = cached
+            runner(
+                a,
+                b_q_weight,
+                b_scales,
+                bias_ptr,
+                zp_ptr,
+                partial_ptr,
+                lock_ptr,
+                c,
+                *tail,
+            )
+            return c
+
+        grid = (size_n // 64, splits, 1)
+        tail = (
+            size_n,
+            size_k,
+            native_layout,
+            single_scale,
+            has_zp,
+            has_bias,
+            splits,
+            groups_per_split,
+        )
+        compiled = _marlin_gemm_group128_gemv_tle[grid](
+            a,
+            b_q_weight,
+            b_scales,
+            bias_ptr,
+            zp_ptr,
+            partial_ptr,
+            lock_ptr,
+            c,
+            *tail,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+        _store_launch_cache(cache_key, (compiled[grid], tail))
+        return c
+
     if fast_group and not act_order and size_m == 1 and size_k <= 2048:
         cache_key = (
             "gemv",
@@ -751,7 +1210,7 @@ def _marlin_gemm(
 
         stride_am = a.stride(0)
         cache_key = (
-            "grp128",
+            "grp128_tle" if _HAS_TLE_SMEM else "grp128",
             dev_idx,
             dtype,
             size_m,
@@ -808,7 +1267,12 @@ def _marlin_gemm(
             block_n,
             sub_k64,
         )
-        compiled = _marlin_gemm_group128_kernel[grid](
+        kernel = (
+            _marlin_gemm_group128_tle_kernel
+            if _HAS_TLE_SMEM
+            else _marlin_gemm_group128_kernel
+        )
+        compiled = kernel[grid](
             a,
             b_q_weight,
             b_scales,
