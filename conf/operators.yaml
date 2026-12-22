@@ -2427,11 +2427,12 @@ ops:
     - alpha: '5.4'
 - id: megamhc
   description: |
-    Single-kernel mHC post, projection, pre-mix, Sinkhorn, and RMSNorm
-    for the DeepSeek-V4-Flash Normal BF16 profile on NVIDIA Hopper (TLE)
-    and Moore Threads MP31 (Triton).
+    Single-kernel MegaMHC for DeepSeek-V4-Flash Normal BF16 on NVIDIA
+    Hopper (TLE), MThreads MP31 (Triton) and Hygon gfx936 (FlagTree Triton). Fuses mHC post,
+    projection, pre-mix, Sinkhorn, and weighted RMSNorm.
   for:
     - vllm.model_executor.kernels.mhc.mhc_fused_post_pre_tilelang
+    - vllm.model_executor.layers.mhc.MHCFusedPostPreOp
     - vllm_musa.deepseek_v4_mhc.mhc_fused_post_pre_musa
   labels:
     - fused

@@ -135,6 +135,11 @@ from flaggems_vllm.runtime.backend._hygon.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._hygon.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._hygon.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._hygon.ops.matmul_persistent import matmul_persistent
+from flaggems_vllm.runtime.backend._hygon.ops.megamhc import (
+    create_mega_mhc_workspace,
+    mega_mhc,
+    mega_mhc_prepare,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.megamoe import (
     megamoe_int8,
     prepare_megamoe_int8,
@@ -210,6 +215,7 @@ __all__ = [
     "chunk_kda_fwd_intra_token_parallel",
     "compute_topk_scores",
     "cooperative_topk",
+    "create_mega_mhc_workspace",
     "deep_gemm_fp8_o_proj",
     "dsv41_o_proj",
     "flash_mla",
@@ -254,6 +260,8 @@ __all__ = [
     "mamba_mixer",
     "marlin_gemm",
     "matmul_persistent",
+    "mega_mhc",
+    "mega_mhc_prepare",
     "megamoe_fp8",
     "megamoe_int8",
     "megapreattention",
