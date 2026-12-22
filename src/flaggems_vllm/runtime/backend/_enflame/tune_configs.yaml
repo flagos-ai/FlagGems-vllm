@@ -26,9 +26,9 @@ chunk_kda_intra:
         BV: bv
       num_warps: warps
       num_stages: stages
-    bk: [64]
+    bk: [32, 64]
     bv: [32]
-    warps: [2]
+    warps: [2, 4]
     stages: [2]
 
 chunk_kda_ho:
@@ -39,8 +39,8 @@ chunk_kda_ho:
       num_warps: warps
       num_stages: stages
     bv: [16]
-    warps: [2]
-    stages: [2]
+    warps: [1, 2]
+    stages: [2, 3]
 
 hc_collapse:
   - META: {BLOCK_H: 512}

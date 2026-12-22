@@ -67,20 +67,31 @@ def _topk(
         tl.store(weights + row * 6 + slot, selected[slot] * factor)
 
 
+_GRID_X_MAX = 65535
+
+
 def launch_generic(logits, bias, weights, ids, scale):
     rows, experts = logits.shape
-    _topk[(rows,)](
-        logits,
-        bias,
-        weights,
-        ids,
-        scale,
-        experts,
-        logits.stride(0),
-        logits.stride(1),
-        bias.stride(0),
-        triton.next_power_of_2(experts),
-    )
+    block = triton.next_power_of_2(experts)
+    row_stride = logits.stride(0)
+    expert_stride = logits.stride(1)
+    bias_stride = bias.stride(0)
+    # GCU grid.x is limited to 65535; chunk the rows so larger batches keep
+    # the same per-row launch geometry.
+    for start in range(0, rows, _GRID_X_MAX):
+        end = min(start + _GRID_X_MAX, rows)
+        _topk[(end - start,)](
+            logits[start:end],
+            bias,
+            weights[start:end],
+            ids[start:end],
+            scale,
+            experts,
+            row_stride,
+            expert_stride,
+            bias_stride,
+            block,
+        )
 
 
 def dsv4_topk(logits, bias, scale=1.0):

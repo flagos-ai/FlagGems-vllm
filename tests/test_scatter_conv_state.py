@@ -34,7 +34,7 @@ OP_NAME = "scatter_conv_state"
 PAD_SLOT_ID = -1
 ON_ASCEND = flaggems_vllm.vendor_name == "ascend"
 ON_HYGON = flaggems_vllm.vendor_name == "hygon"
-if flaggems_vllm.vendor_name != "enflame":
+if ON_ASCEND:
     torch_npu = pytest.importorskip("torch_npu")
 
 _DEVICE = "gcu" if flaggems_vllm.vendor_name == "enflame" else "npu"

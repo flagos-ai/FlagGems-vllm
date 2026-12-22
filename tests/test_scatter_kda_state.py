@@ -19,7 +19,7 @@ import flaggems_vllm
 
 from .conftest import QUICK_MODE
 
-if flaggems_vllm.vendor_name != "enflame":
+if flaggems_vllm.vendor_name == "ascend":
     torch_npu = pytest.importorskip("torch_npu")
 
 _DEVICE = "gcu" if flaggems_vllm.vendor_name == "enflame" else "npu"

@@ -432,6 +432,7 @@ def _qsa_prefill_rows_score_body(
     EVICT_FIRST: tl.constexpr,
     STATIC_LOOKUP: tl.constexpr,
     STATIC_HEADS: tl.constexpr,
+    STARTS64: tl.constexpr,
 ):
     table_ptr = table_ptr.to(tl.pointer_type(tl.int32))
     starts_ptr = starts_ptr.to(tl.pointer_type(tl.int32))
@@ -445,24 +446,55 @@ def _qsa_prefill_rows_score_body(
             mask=columns < logits_width,
         )
     else:
-        query_base = tl.load(starts_ptr)
-        if STATIC_LOOKUP:
-            token = query_base + row
-            request = tl.zeros((), tl.int32)
-            for r in tl.static_range(0, NUM_REQUESTS):
-                request += (
-                    token >= tl.load(starts_ptr + (r + 1) * starts_word_stride)
-                ).to(tl.int32)
+        if STARTS64:
+            # True 8-byte int64 layout: read the full offset from the low/high
+            # word pair so nonzero starts above 2^31 still select the right
+            # request.
+            lo = tl.load(starts_ptr).to(tl.int64) & 4294967295
+            hi = tl.load(starts_ptr + 1).to(tl.int64)
+            query_base = lo + hi * 4294967296
+            if STATIC_LOOKUP:
+                token = query_base + row.to(tl.int64)
+                request = tl.zeros((), tl.int32)
+                for r in tl.static_range(0, NUM_REQUESTS):
+                    idx = (r + 1) * starts_word_stride
+                    r_lo = tl.load(starts_ptr + idx).to(tl.int64) & 4294967295
+                    r_hi = tl.load(starts_ptr + idx + 1).to(tl.int64)
+                    request += (token >= r_lo + r_hi * 4294967296).to(tl.int32)
+            else:
+                low, high = 0, num_requests
+                while low + 1 < high:
+                    middle = (low + high) // 2
+                    idx = middle * starts_word_stride
+                    m_lo = tl.load(starts_ptr + idx).to(tl.int64) & 4294967295
+                    m_hi = tl.load(starts_ptr + idx + 1).to(tl.int64)
+                    start = (m_lo + m_hi * 4294967296) - query_base
+                    if start <= row.to(tl.int64):
+                        low = middle
+                    else:
+                        high = middle
+                request = low
         else:
-            low, high = 0, num_requests
-            while low + 1 < high:
-                middle = (low + high) // 2
-                start = tl.load(starts_ptr + middle * starts_word_stride) - query_base
-                if start <= row:
-                    low = middle
-                else:
-                    high = middle
-            request = low
+            query_base = tl.load(starts_ptr)
+            if STATIC_LOOKUP:
+                token = query_base + row
+                request = tl.zeros((), tl.int32)
+                for r in tl.static_range(0, NUM_REQUESTS):
+                    request += (
+                        token >= tl.load(starts_ptr + (r + 1) * starts_word_stride)
+                    ).to(tl.int32)
+            else:
+                low, high = 0, num_requests
+                while low + 1 < high:
+                    middle = (low + high) // 2
+                    start = (
+                        tl.load(starts_ptr + middle * starts_word_stride) - query_base
+                    )
+                    if start <= row:
+                        low = middle
+                    else:
+                        high = middle
+                request = low
         logical_page = columns // PAGE_SIZE
         page_offset = columns % PAGE_SIZE
         live = (
@@ -600,6 +632,7 @@ def _metax_prefill_fp8_score_kernel(
         True,
         False,
         False,
+        False,
     )
 
 
@@ -631,10 +664,11 @@ def _qsa_prefill_rows_score_kernel(
     BLOCK_D: tl.constexpr,
     NUM_REQUESTS: tl.constexpr,
     SCALE: tl.constexpr,
+    STARTS64: tl.constexpr,
 ):
     _qsa_prefill_rows_score_body(
         tl.program_id(0),
-        tl.program_id(1),
+        tl.program_id(1) + tl.program_id(2) * tl.num_programs(1),
         q_ptr,
         cache_ptr,
         table_ptr,
@@ -664,6 +698,7 @@ def _qsa_prefill_rows_score_kernel(
         False,
         True,
         True,
+        STARTS64,
     )
 
 
@@ -1008,6 +1043,18 @@ def _check_nonoverlapping_strides(tensor, name):
             extent += (size - 1) * stride
 
 
+def _storage_element_size(tensor):
+    # torch_gcu without TORCH_GCU_ENABLE_INT64_AND_UINT64 stores int64 values in
+    # 4-byte slots, so the byte hull must use the physical slot size.
+    if (
+        _VENDOR_NAME == "enflame"
+        and tensor.dtype is torch.int64
+        and not _gcu_i64_true_storage()
+    ):
+        return 4
+    return tensor.element_size()
+
+
 def _output_overlaps_inputs(output, inputs):
     """Check conservative byte hulls after output contiguity validation.
 
@@ -1031,7 +1078,7 @@ def _output_overlaps_inputs(output, inputs):
                 (size - 1) * stride
                 for size, stride in zip(tensor.shape, tensor.stride())
             )
-        if output_start < start + count * tensor.element_size():
+        if output_start < start + count * _storage_element_size(tensor):
             return True
     return False
 
@@ -1300,20 +1347,26 @@ def _launch_rows_score(
         )
         return
     num_requests = query_start_loc.numel() - 1
-    grid = (num_queries, triton.cdiv(logits_width, spec.rows_block_n))
     rows_block_n = spec.rows_block_n
     num_warps = spec.rows_num_warps
     table_arg = page_table
     starts_arg = query_start_loc
     starts_word_stride = 1
+    starts64 = False
     if _VENDOR_NAME == "enflame":
         rows_block_n = 128
         num_warps = 4
         table_arg = _gcu_index_payload(page_table)
         starts_arg = _gcu_index_payload(query_start_loc)
-        starts_word_stride = (
-            2 if query_start_loc.dtype is torch.int64 and _gcu_i64_true_storage() else 1
-        )
+        starts64 = query_start_loc.dtype is torch.int64 and _gcu_i64_true_storage()
+        starts_word_stride = 2 if starts64 else 1
+    # GCU grid.y/grid.z are each limited to 255; tile the column grid over
+    # both axes so a 128K context (ratio 4 -> 32768 columns / 128 = 256 tiles)
+    # stays within the launch limits.
+    tiles = triton.cdiv(logits_width, rows_block_n)
+    grid_y = min(tiles, 255)
+    grid_z = triton.cdiv(tiles, grid_y)
+    grid = (num_queries, grid_y, grid_z)
     _qsa_prefill_rows_score_kernel[grid](
         q,
         k_cache,
@@ -1341,6 +1394,7 @@ def _launch_rows_score(
         BLOCK_D=max(16, triton.next_power_of_2(q.shape[2])),
         NUM_REQUESTS=num_requests,
         SCALE=q.shape[2] ** -0.5,
+        STARTS64=starts64,
         num_warps=num_warps,
     )
 

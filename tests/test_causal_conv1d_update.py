@@ -31,7 +31,7 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("triton")
 import flaggems_vllm  # noqa: E402
 
-if flaggems_vllm.vendor_name != "enflame":
+if flaggems_vllm.vendor_name == "ascend":
     pytest.importorskip("torch_npu")
 import torch.nn.functional as F  # noqa: E402
 

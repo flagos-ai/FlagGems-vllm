@@ -35,7 +35,7 @@ from .conftest import QUICK_MODE
 ON_ASCEND = flaggems_vllm.vendor_name == "ascend"
 ON_HYGON = flaggems_vllm.vendor_name == "hygon"
 ON_ENFLAME = flaggems_vllm.vendor_name == "enflame"
-if flaggems_vllm.vendor_name != "enflame":
+if ON_ASCEND:
     torch_npu = pytest.importorskip("torch_npu")
 
 _DEVICE = "gcu" if flaggems_vllm.vendor_name == "enflame" else "npu"

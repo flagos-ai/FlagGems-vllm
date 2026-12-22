@@ -37,9 +37,9 @@ OP_NAME = "group_list_cumsum"
 ON_ASCEND = flaggems_vllm.vendor_name == "ascend"
 ON_HYGON = flaggems_vllm.vendor_name == "hygon"
 ON_ENFLAME = flaggems_vllm.vendor_name == "enflame"
-torch_npu = (
-    None if flaggems_vllm.vendor_name == "enflame" else pytest.importorskip("torch_npu")
-)
+torch_npu = None
+if ON_ASCEND:
+    torch_npu = pytest.importorskip("torch_npu")
 
 CASES = (1, 18, 288) if QUICK_MODE else FULL_CASES
 

@@ -97,7 +97,7 @@ class MegaGateBenchmark(base.GenericBenchmark):
         self.shape_desc = self.DEFAULT_SHAPE_DESC
 
 
-def _megagate_inputs(shape, dtype, device):
+def _megagate_tensors(shape, dtype, device):
     hidden, experts, topk, tokens = (int(value) for value in shape)
     try:
         profile = _PROFILE_BY_SIGNATURE[(hidden, experts, topk)]
@@ -115,7 +115,11 @@ def _megagate_inputs(shape, dtype, device):
         if profile.uses_correction_bias
         else None
     )
+    return x, gate_weight, correction_bias, profile
 
+
+def _megagate_inputs(shape, dtype, device):
+    x, gate_weight, correction_bias, profile = _megagate_tensors(shape, dtype, device)
     context = flaggems_vllm.create_megagate_context(profile=profile.name)
     try:
         # Compile once per shape, outside both timed calls.
@@ -123,6 +127,82 @@ def _megagate_inputs(shape, dtype, device):
         yield x, gate_weight, correction_bias, {"context": context}
     finally:
         context.close()
+
+
+def _stable_descending_indices(values, topk):
+    return torch.argsort(values, dim=1, descending=True, stable=True)[:, :topk]
+
+
+def _megagate_reference(profile, x, gate_weight, correction_bias):
+    """Torch reference for the three MegaGate routing modes."""
+    if profile.routing == "sqrt_softplus_bias":
+        logits = torch.mm(x.float(), gate_weight.float().T)
+        raw = torch.nn.functional.softplus(logits).sqrt()
+        indices = _stable_descending_indices(raw + correction_bias, profile.topk)
+        weights = raw.gather(1, indices)
+    elif profile.routing == "grouped_sigmoid_bias":
+        logits = torch.mm(x, gate_weight.T).float()
+        raw = logits.sigmoid()
+        ranking = raw + correction_bias
+        width = profile.experts // profile.expert_group_count
+        grouped = ranking.view(x.shape[0], profile.expert_group_count, width)
+        group_scores = (
+            grouped.sort(dim=2, descending=True, stable=True).values[:, :, :2].sum(-1)
+        )
+        groups = _stable_descending_indices(group_scores, profile.topk_group)
+        group_mask = torch.zeros_like(group_scores, dtype=torch.bool)
+        group_mask.scatter_(1, groups, True)
+        expert_mask = group_mask.unsqueeze(-1).expand(-1, -1, width).reshape_as(ranking)
+        ranking = ranking.masked_fill(~expert_mask, float("-inf"))
+        indices = _stable_descending_indices(ranking, profile.topk).to(torch.int32)
+        weights = raw.gather(1, indices.long())
+    elif profile.routing == "softmax":
+        logits = torch.mm(x, gate_weight.T).float()
+        indices = _stable_descending_indices(logits, profile.topk).to(torch.int32)
+        weights = torch.softmax(logits.gather(1, indices.long()), dim=1)
+    else:
+        raise ValueError(f"Unsupported MegaGate routing: {profile.routing}")
+    weights = weights / weights.sum(dim=1, keepdim=True)
+    weights = weights * profile.routed_scaling_factor
+    return weights.float(), indices
+
+
+def _verify_enflame_core_shapes():
+    """Numerical checks for every GCU routing mode on the core shapes."""
+    for shape in CORE_SHAPES:
+        x, gate_weight, correction_bias, profile = _megagate_tensors(
+            shape, torch.bfloat16, flaggems_vllm.device
+        )
+        context = flaggems_vllm.create_megagate_context(profile=profile.name)
+        try:
+            context.prepare(x, gate_weight, correction_bias)
+            weights, indices = flaggems_vllm.megagate(
+                x, gate_weight, correction_bias, context=context
+            )
+            flaggems_vllm.runtime.torch_device_fn.synchronize()
+        finally:
+            context.close()
+        expected_weights, expected_indices = _megagate_reference(
+            profile, x, gate_weight, correction_bias
+        )
+        expected_dtype = (
+            torch.int64 if profile.routing == "sqrt_softplus_bias" else torch.int32
+        )
+        assert weights.dtype == torch.float32
+        assert indices.dtype == expected_dtype
+        assert tuple(weights.shape) == tuple(expected_weights.shape)
+        torch.testing.assert_close(
+            indices.cpu().long(),
+            expected_indices.cpu().long(),
+            rtol=0,
+            atol=0,
+        )
+        torch.testing.assert_close(
+            weights.cpu(),
+            expected_weights.cpu(),
+            rtol=2e-4,
+            atol=2e-5,
+        )
 
 
 @pytest.mark.megagate
@@ -134,7 +214,9 @@ def test_megagate() -> None:
     if flaggems_vllm.vendor_name == "enflame":
         if Config.mode is not consts.BenchMode.KERNEL:
             raise ValueError("MegaGate benchmark requires --mode kernel")
-        # No vLLM routing baseline exists on GCU; measure the enflame Triton latency only.
+        # Validate each GCU routing mode on the core benchmark shapes before
+        # timing; no vLLM routing baseline exists for latency comparison.
+        _verify_enflame_core_shapes()
         MegaGateBenchmark(
             op_name="megagate",
             input_fn=_megagate_inputs,
