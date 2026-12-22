@@ -927,6 +927,8 @@ def test_qsa_select_paged_prefill_matches_torch_reference(
 def test_qsa_select_paged_prefill_matches_vllm(
     accelerator, monkeypatch, settings, dtype, _ppu_caps
 ) -> None:
+    if flaggems_vllm.vendor_name == "metax" and dtype == torch.float8_e4m3fn:
+        pytest.skip("MetaX vllm_metax FP8 baseline mma_kernel cannot compile")
     reference = vllm_reference()
     case = _case(settings, dtype, monkeypatch)
     # Native vLLM scores every nonempty batch, including select-all inputs.
