@@ -128,37 +128,6 @@ def validate_inputs(x, pre_mix):
 
 def hc_collapse(x, pre_mix):
     logger.debug("GEMS HC_COLLAPSE")
-    if x.device.type == "npu":
-        from flaggems_vllm.runtime.backend._ascend.ops.hc_collapse import (
-            hc_collapse as ascend_hc_collapse,
-        )
-
-        return ascend_hc_collapse(x, pre_mix)
-
-    if runtime.device.vendor_name == "metax":
-        from flaggems_vllm.runtime.backend._metax.ops.hc_collapse import (
-            hc_collapse as metax_hc_collapse,
-        )
-
-        return metax_hc_collapse(x, pre_mix)
-    if runtime.device.vendor_name == "thead":
-        from flaggems_vllm.runtime.backend._thead.ops.hc_collapse import (
-            hc_collapse as thead_hc_collapse,
-        )
-
-        return thead_hc_collapse(x, pre_mix)
-    if runtime.device.vendor_name == "hygon":
-        from flaggems_vllm.runtime.backend._hygon.ops.hc_collapse import (
-            hc_collapse as hygon_hc_collapse,
-        )
-
-        return hygon_hc_collapse(x, pre_mix)
-    if runtime.device.vendor_name == "mthreads":
-        from flaggems_vllm.runtime.backend._mthreads.ops.hc_collapse import (
-            hc_collapse as mthreads_hc_collapse,
-        )
-
-        return mthreads_hc_collapse(x, pre_mix)
     validate_inputs(x, pre_mix)
     if x.device.type != "cuda" or runtime.device.vendor_name != "nvidia":
         raise NotImplementedError(
