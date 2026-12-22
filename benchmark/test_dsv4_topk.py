@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-from pathlib import Path
-
 import pytest
 import torch
 
 import flaggems_vllm as gems
 from baseline import dsv4_topk as workload
+from baseline import topk_softplus_sqrt
 from benchmark.base import GenericBenchmark
 
 
@@ -50,11 +49,10 @@ class Dsv4TopKBenchmark(GenericBenchmark):
         return []
 
     def set_shapes(self, shape_file_path=None):
-        if shape_file_path and Path(shape_file_path).is_file():
-            super().set_shapes(shape_file_path)
-        else:
-            self.shapes = self.DEFAULT_SHAPES
-            self.shape_desc = self.DEFAULT_SHAPE_DESC
+        # Use the same matrix as the NVIDIA collector on every platform.
+        # Platform shape files can supply unrelated default dimensions.
+        self.shapes = self.DEFAULT_SHAPES
+        self.shape_desc = self.DEFAULT_SHAPE_DESC
 
 
 def _inputs(shape, dtype, device):
@@ -62,10 +60,25 @@ def _inputs(shape, dtype, device):
     yield args
 
 
+def _vendor_native():
+    op = topk_softplus_sqrt.native()
+    if op is None:
+        return None
+
+    def run(x, bias, scale):
+        w = x.new_empty((x.shape[0], 6))
+        ids = torch.empty_like(w, dtype=torch.int32)
+        src = torch.empty_like(ids)
+        op(w, ids, src, x, True, scale, bias, None, None)
+        return w, ids
+
+    return run
+
+
 def _baseline():
     unavailable = (None, "latency only (native vLLM unavailable)")
     if gems.vendor_name == "nvidia":
-        op = workload.native_nvidia()
+        op = workload.native()
         return (op, "vllm-cuda-native") if op is not None else unavailable
     if gems.vendor_name == "ascend":
         try:
@@ -98,7 +111,7 @@ def _baseline():
     else:
         # Includes Hygon's ROCm build of _moe_C, when actually registered.
         try:
-            op = workload.native()
+            op = _vendor_native()
         except (ImportError, OSError, RuntimeError):
             op = None
         if op is not None:

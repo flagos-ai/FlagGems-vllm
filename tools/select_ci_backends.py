@@ -132,18 +132,37 @@ def select_platforms(
             if not (by_label or by_all or by_path or by_default):
                 continue
 
+        container_image = " ".join(entry["container_image"].split())
+        container_options = " ".join((entry.get("container_options") or "").split())
+        container_volumes = entry.get("container_volumes") or []
+        runner_labels = entry["runner_labels"]
         selected.append(
             {
                 "platform": name,
                 "backend": entry["backend"],
-                "runner_labels": entry["runner_labels"],
-                "container_image": " ".join(entry["container_image"].split()),
-                "container_options": " ".join(
-                    (entry.get("container_options") or "").split()
+                "runner_labels": runner_labels,
+                "runner_labels_json": json.dumps(
+                    (
+                        runner_labels
+                        if isinstance(runner_labels, list)
+                        else [runner_labels]
+                    ),
+                    separators=(",", ":"),
                 ),
+                "container_image": container_image,
+                "container_options": container_options,
                 # Kept as a real list so `container.volumes` can consume it
                 # directly, matching how ops-test.yaml passes volumes.
-                "container_volumes": entry.get("container_volumes") or [],
+                "container_volumes": container_volumes,
+                # JSON-encoded object consumed by backend-test.yaml's `container:`.
+                "container_json": json.dumps(
+                    {
+                        "image": container_image,
+                        "options": container_options,
+                        "volumes": container_volumes,
+                    },
+                    separators=(",", ":"),
+                ),
                 # JSON-encoded so the workflow can fromJSON it into `env:`,
                 # matching how ops-test.yaml passes test_env.
                 "test_env": json.dumps(
