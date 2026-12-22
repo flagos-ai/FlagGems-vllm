@@ -155,6 +155,10 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_ascend/FLA/fused_kda_gate_beta.py": [
         "tests/test_FLA/test_chunk_kda.py",
     ],
+    "src/flaggems_vllm/ops/run_kda_projection_overlap.py": [
+        "tests/test_run_kda_projection_overlap.py",
+        "tests/test_run_kda_dispatch_registration.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/_dsv41_o_proj_prefill.py": [
         "tests/test_dsv41_o_proj.py",
     ],
