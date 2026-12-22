@@ -1075,3 +1075,107 @@ def test_mthreads_dense_fp32_dequant_benchmark_distribution(varlen):
         q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=True
     )
     assert_dense_w8a8_close(actual, expected)
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(not (IS_PPU and SUPPORTED), reason="Requires PPU dense INT8 MLA")
+def test_ppu_dense_workspace_cap_and_cuda_graph(monkeypatch):
+    """Verify unified workspace cap across explicit num_splits, fallback, and CUDA Graph."""
+    ppu_mla = import_module(PPU_MLA_MODULE)
+    device = flaggems_vllm.device
+
+    # 1) B=128, Q=2, H=128 with explicit num_splits=16 must stay <= MAX_DENSE_WORKSPACE_BYTES (64 MiB).
+    torch.manual_seed(1734)
+    batch, queries, heads, pages_per_seq = 128, 2, 128, 64
+    q_big = torch.randn(
+        (batch, queries, heads, 576), device=device, dtype=torch.bfloat16
+    )
+    cache_small = (
+        torch.randn((pages_per_seq, 64, 1, 576), device=device, dtype=q_big.dtype) * 0.1
+    )
+    table_big = (
+        torch.arange(pages_per_seq, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(batch, pages_per_seq)
+        .contiguous()
+    )
+    lengths_big = torch.full(
+        (batch,), pages_per_seq * 64, device=device, dtype=torch.int32
+    )
+    q8_b, qr_b, qs_b, _ = quantize_dense_int8(
+        q_big, dequantize=False, power_of_two=False
+    )
+    k8_b, kr_b, ks_b, _ = quantize_dense_int8(
+        cache_small, dequantize=False, power_of_two=False
+    )
+    handle_big, _ = ppu_mla.prepare_flash_mla_with_kvcache_w8a8(
+        q8_b,
+        qr_b,
+        k8_b,
+        kr_b,
+        qs_b,
+        ks_b,
+        table_big,
+        lengths_big,
+        512,
+        causal=True,
+        num_splits=16,
+        run_initial=False,
+    )
+    assert handle_big.workspace_bytes <= ppu_mla.MAX_DENSE_WORKSPACE_BYTES
+    assert handle_big.part_acc.data_ptr() == handle_big.rep_part_o.data_ptr()
+    handle_big.unbind()
+
+    # 2) Tight workspace caps (2 MiB, 256 KiB unsplit/direct-repair, and 1 KiB -> 0-byte fallback).
+    batch, queries, heads, pages_per_seq = 8, 2, 64, 16
+    total_pages = batch * pages_per_seq
+    q = torch.randn((batch, queries, heads, 576), device=device, dtype=torch.bfloat16)
+    cache = torch.randn((total_pages, 64, 1, 576), device=device, dtype=q.dtype) * 0.1
+    table = torch.arange(total_pages, device=device, dtype=torch.int32).view(
+        batch, pages_per_seq
+    )
+    lengths = torch.tensor(
+        [0, 1, 63, 129, 256, 512, 769, 1024], device=device, dtype=torch.int32
+    )
+    q8, qr, qs, _ = quantize_dense_int8(q, dequantize=False, power_of_two=False)
+    k8, kr, ks, _ = quantize_dense_int8(cache, dequantize=False, power_of_two=False)
+    expected = torch_w8a8_reference(
+        q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=True, return_fp32=True
+    )
+    for cap_bytes, expect_tle in (
+        (2 * 1024 * 1024, True),
+        (256 * 1024, True),
+        (1024, False),
+    ):
+        monkeypatch.setattr(ppu_mla, "MAX_DENSE_WORKSPACE_BYTES", cap_bytes)
+        handle_cap, actual_cap = ppu_mla.prepare_flash_mla_with_kvcache_w8a8(
+            q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=True, num_splits=16
+        )
+        assert handle_cap.use_tle is expect_tle
+        assert handle_cap.workspace_bytes <= cap_bytes
+        if not expect_tle:
+            assert handle_cap.workspace_bytes == 0
+        assert_dense_w8a8_close(actual_cap, expected)
+        handle_cap.unbind()
+
+    # 3) Shared workspace is safe under CUDA Graph capture and mutated-length replay.
+    monkeypatch.undo()
+    out = torch.empty((batch, queries, heads, 512), device=device, dtype=q.dtype)
+    lse = torch.empty((batch, heads, queries), device=device, dtype=torch.float32)
+    handle_g, _ = ppu_mla.prepare_flash_mla_with_kvcache_w8a8(
+        q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=True, out=out, lse=lse
+    )
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        handle_g(out=out, lse=lse)
+    lengths[0] = 65
+    lengths[1] = 0
+    lengths[3] = 1024
+    graph.replay()
+    torch.cuda.synchronize()
+    expected_g = torch_w8a8_reference(
+        q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=True, return_fp32=True
+    )
+    assert_dense_w8a8_close((out, lse), expected_g)
+    handle_g.unbind()

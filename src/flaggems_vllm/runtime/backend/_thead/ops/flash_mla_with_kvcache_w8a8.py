@@ -55,6 +55,8 @@ logger = logging.getLogger(__name__)
 
 # Analytical L1 error bound threshold leaving margin for softmax and BF16/FP16 rounding.
 _DENSE_L1_THRESH = 0.145
+# Unified workspace cap (64 MiB) enforced across auto Split-K, explicit num_splits, and fallback.
+MAX_DENSE_WORKSPACE_BYTES = 64 * 1024 * 1024
 _CONC_SLOTS = 40
 _COMBINE_GRID_SP = 32
 _REPAIR_MAX_SPLIT_SLOTS = 512
@@ -678,7 +680,7 @@ def _repair_splitk_1d_kernel(
     H_PER_Q,
     Q_CNT: tl.constexpr,
     CAUSAL: tl.constexpr,
-    MAX_SPLIT_SLOTS: tl.constexpr,
+    MAX_SPLIT_SLOTS,
     GRID_SLOTS: tl.constexpr,
     RSPLITS: tl.constexpr,
     UNROLL: tl.constexpr,
@@ -836,7 +838,7 @@ def _repair_merge_1d_kernel(
     lse_s2,
     TH,
     H_PER_Q,
-    MAX_SPLIT_SLOTS: tl.constexpr,
+    MAX_SPLIT_SLOTS,
     GRID_SLOTS: tl.constexpr,
     RSPLITS: tl.constexpr,
     OUT_DTYPE: tl.constexpr,
@@ -1002,6 +1004,66 @@ def parse_host_lengths(
     return values
 
 
+def _plan_dense_workspace(
+    batch: int,
+    total_heads: int,
+    bh: int,
+    h_groups: int,
+    rep_rsplits: int,
+    desired_rep_slots: int,
+    disable_split: bool,
+    max_workspace_bytes: int,
+) -> tuple[bool, int, int, int, int]:
+    """Compute (use_tle, max_chunks, max_splits, max_part_slots, rep_max_split_slots) under budget."""
+    n_tasks = batch * h_groups
+    fixed_bytes = batch * (HEAD_DIM_NOPE * 4 + 12) + batch * total_heads * 12 + 12
+    slot_acc_bytes = bh * HEAD_DIM_NOPE * 4
+    slot_aux_bytes = bh * 8
+    rep_slot_o_bytes = rep_rsplits * HEAD_DIM_NOPE * 4
+    rep_slot_lse_bytes = rep_rsplits * 4
+    min_tle_bytes = (
+        fixed_bytes + n_tasks * 20 + 16 + slot_aux_bytes + rep_slot_lse_bytes + 4
+    )
+    if min_tle_bytes > max_workspace_bytes:
+        return False, 0, 0, 0, 0
+
+    desired_chunks = max(n_tasks * 3, min(n_tasks + 384, max(n_tasks * 8, 160)))
+    extra_chunks = max(0, (max_workspace_bytes - min_tle_bytes) // 20)
+    max_chunks = min(desired_chunks, n_tasks + extra_chunks)
+    chunk_meta_bytes = max_chunks * 20
+
+    rem_after_chunks = max_workspace_bytes - fixed_bytes - chunk_meta_bytes
+    desired_splits = 0 if disable_split else min(n_tasks, 2048)
+    max_splits = min(
+        desired_splits,
+        max(0, (rem_after_chunks - (slot_aux_bytes + rep_slot_lse_bytes + 4)) // 16),
+    )
+    split_meta_bytes = max(max_splits, 1) * 16
+    rem = max_workspace_bytes - fixed_bytes - chunk_meta_bytes - split_meta_bytes
+
+    rep_lse_reserve = min(max(desired_rep_slots, 1) * rep_slot_lse_bytes, rem // 8)
+    if disable_split or max_splits == 0:
+        max_part_slots = 0
+    else:
+        avail_part = max(0, rem - rep_lse_reserve)
+        max_part_slots = min(
+            max_chunks, avail_part // (slot_acc_bytes + slot_aux_bytes)
+        )
+    part_aux_bytes = max(max_part_slots, 1) * slot_aux_bytes
+    part_acc_bytes = max_part_slots * slot_acc_bytes
+
+    avail_rep = max(0, rem - part_aux_bytes)
+    cap_by_o = avail_rep // (rep_slot_o_bytes + rep_slot_lse_bytes)
+    cap_by_lse = max(0, (avail_rep - part_acc_bytes) // rep_slot_lse_bytes)
+    rep_max_split_slots = min(desired_rep_slots, cap_by_o, cap_by_lse)
+    if (
+        rep_max_split_slots == 0
+        and avail_rep < max(part_acc_bytes, 4) + rep_slot_lse_bytes
+    ):
+        max_part_slots = max(0, max_part_slots - 1)
+    return True, max_chunks, max_splits, max_part_slots, rep_max_split_slots
+
+
 class FlashMLAInt8PreparedHandle:
     """Zero-reallocation replay handle for PPU dense INT8 MLA decode."""
 
@@ -1037,15 +1099,15 @@ class FlashMLAInt8PreparedHandle:
         if table_pages >= 192:
             self.rep_grid_slots = 16
             self.rep_rsplits = 64
-            self.rep_max_split_slots = 256
+            desired_rep_slots = 256
         elif table_pages >= 96:
             self.rep_grid_slots = 32
             self.rep_rsplits = 32
-            self.rep_max_split_slots = 512
+            desired_rep_slots = 512
         else:
             self.rep_grid_slots = _REPAIR_GRID_SLOTS
             self.rep_rsplits = _REPAIR_RSPLITS
-            self.rep_max_split_slots = _REPAIR_MAX_SPLIT_SLOTS
+            desired_rep_slots = _REPAIR_MAX_SPLIT_SLOTS
 
         dev = q.device
         f32 = torch.float32
@@ -1069,16 +1131,29 @@ class FlashMLAInt8PreparedHandle:
         self.max_chunks = 0
         self.max_splits = 0
         self.max_part_slots = 0
+        self.rep_max_split_slots = 0
+        self.workspace_bytes = 0
 
         if has_work and self.use_tle:
-            n_tasks = self.batch * self.h_groups
-            self.max_chunks = max(n_tasks * 3, n_tasks + 384)
-            self.max_splits = 0 if disable_split else n_tasks
-            self.max_part_slots = (
-                1
-                if disable_split
-                else min(self.max_chunks, max(512, min(n_tasks * 2, 1024)))
+            (
+                can_tle,
+                self.max_chunks,
+                self.max_splits,
+                self.max_part_slots,
+                self.rep_max_split_slots,
+            ) = _plan_dense_workspace(
+                self.batch,
+                self.total_heads,
+                self.bh,
+                self.h_groups,
+                self.rep_rsplits,
+                desired_rep_slots,
+                disable_split,
+                MAX_DENSE_WORKSPACE_BYTES,
             )
+            self.use_tle = can_tle
+
+        if has_work and self.use_tle:
             self.vsum_sample = torch.empty(
                 (self.batch, HEAD_DIM_NOPE), dtype=i32, device=dev
             )
@@ -1100,22 +1175,57 @@ class FlashMLAInt8PreparedHandle:
             self.bad_ids = torch.empty(
                 (self.batch * self.total_heads,), dtype=i32, device=dev
             )
-            self.part_acc = torch.empty(
-                (self.max_part_slots, self.bh, HEAD_DIM_NOPE), dtype=i32, device=dev
+            part_acc_elems = self.max_part_slots * self.bh * HEAD_DIM_NOPE
+            rep_part_elems = self.rep_max_split_slots * self.rep_rsplits * HEAD_DIM_NOPE
+            shared_elems = max(part_acc_elems, rep_part_elems, 1)
+            # part_acc (Phase 1 main/combine) and rep_part_o (Phase 2 repair) have
+            # disjoint stream lifetimes and share one bounded workspace buffer.
+            self.shared_workspace = torch.empty((shared_elems,), dtype=i32, device=dev)
+            self.part_acc = (
+                self.shared_workspace[:part_acc_elems].view(
+                    self.max_part_slots, self.bh, HEAD_DIM_NOPE
+                )
+                if self.max_part_slots > 0
+                else self.shared_workspace[:1]
             )
+            self.rep_part_o = (
+                self.shared_workspace[:rep_part_elems]
+                .view(f32)
+                .view(self.rep_max_split_slots, self.rep_rsplits, HEAD_DIM_NOPE)
+                if self.rep_max_split_slots > 0
+                else self.shared_workspace[:1].view(f32)
+            )
+            part_aux_slots = max(self.max_part_slots, 1)
             self.part_den = torch.empty(
-                (self.max_part_slots, self.bh), dtype=f32, device=dev
+                (part_aux_slots, self.bh), dtype=f32, device=dev
             )
             self.part_err = torch.empty(
-                (self.max_part_slots, self.bh), dtype=f32, device=dev
+                (part_aux_slots, self.bh), dtype=f32, device=dev
             )
-            self.rep_part_o = torch.empty(
-                (self.rep_max_split_slots, self.rep_rsplits, HEAD_DIM_NOPE),
+            self.rep_part_lse = torch.empty(
+                (max(self.rep_max_split_slots, 1), self.rep_rsplits),
                 dtype=f32,
                 device=dev,
             )
-            self.rep_part_lse = torch.empty(
-                (self.rep_max_split_slots, self.rep_rsplits), dtype=f32, device=dev
+            scratch_tensors = (
+                self.vsum_sample,
+                self.inv_ps,
+                self.k_mean,
+                self.k_rms,
+                self.m_shift,
+                self.err_buf,
+                self.chunk_meta,
+                self.split_meta,
+                self.counts,
+                self.bad_cnt,
+                self.bad_ids,
+                self.shared_workspace,
+                self.part_den,
+                self.part_err,
+                self.rep_part_lse,
+            )
+            self.workspace_bytes = sum(
+                t.numel() * t.element_size() for t in scratch_tensors
             )
 
     def unbind(self) -> None:
@@ -1315,7 +1425,7 @@ class FlashMLAInt8PreparedHandle:
                 num_warps=8,
                 num_stages=1,
             )
-            if not self.disable_split:
+            if self.max_part_slots > 0:
                 _combine_u8s8_l1_kernel[(_COMBINE_GRID_SP, self.bh)](
                     self.split_meta,
                     self.counts,
