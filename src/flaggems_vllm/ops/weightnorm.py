@@ -23,8 +23,29 @@ from flaggems_vllm import runtime
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import libentry, tl_extra_shim
 from flaggems_vllm.utils import triton_lang_extension as ext
+from flaggems_vllm.utils.triton_version_utils import has_tle_range_reorder
 
 logger = logging.getLogger(__name__)
+
+_METAX_REORDER_LOOP = runtime.device.vendor_name == "metax" and has_tle_range_reorder(
+    3, 6, 0
+)
+if _METAX_REORDER_LOOP:
+    import triton.experimental.tle.language as tle_range
+else:
+    tle_range = None
+
+
+def _weight_norm_first_schedule(n, dtype):
+    if not _METAX_REORDER_LOOP:
+        return 1, False
+    if n >= 1 << 20:
+        return (1, False) if dtype == torch.float32 else (12, 2)
+    if n >= 262144:
+        return (4, 2) if dtype == torch.float32 else (12, 4)
+    if n >= 4096:
+        return 2, 1
+    return 1, False
 
 
 @libentry()
@@ -85,6 +106,8 @@ def weight_norm_kernel_first(
     eps,
     BLOCK_ROW_SIZE: tl.constexpr,
     BLOCK_COL_SIZE: tl.constexpr,
+    LOOP_UNROLL: tl.constexpr,
+    REORDER: tl.constexpr,
 ):
     ty = tl.arange(0, BLOCK_ROW_SIZE)[:, None]
     by = ext.program_id(axis=0) * BLOCK_ROW_SIZE
@@ -93,23 +116,51 @@ def weight_norm_kernel_first(
 
     tx = tl.arange(0, BLOCK_COL_SIZE)[None, :]
     v_block = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
-    for base in range(0, N, BLOCK_COL_SIZE):
-        col_offset = base + tx
-        mask = col_offset < N and row_mask
-        v_value = tl.load(v + row_offset * N + col_offset, mask=mask).to(tl.float32)
-        v_block += v_value * v_value
+    if LOOP_UNROLL > 1 and BLOCK_ROW_SIZE * BLOCK_COL_SIZE <= 2048:
+        for base in tle_range.range(
+            0,
+            N,
+            BLOCK_COL_SIZE,
+            loop_unroll_factor=LOOP_UNROLL,
+            reorder=REORDER,
+        ):
+            col_offset = base + tx
+            mask = col_offset < N and row_mask
+            v_value = tl.load(v + row_offset * N + col_offset, mask=mask).to(tl.float32)
+            v_block += v_value * v_value
+    else:
+        for base in range(0, N, BLOCK_COL_SIZE):
+            col_offset = base + tx
+            mask = col_offset < N and row_mask
+            v_value = tl.load(v + row_offset * N + col_offset, mask=mask).to(tl.float32)
+            v_block += v_value * v_value
 
     normalized = tl.sqrt(tl.sum(v_block, axis=1) + eps)
     tl.store(norm + row_offset, normalized[:, None], mask=row_mask)
     g_value = tl.load(g + row_offset, mask=row_mask).to(tl.float32)
 
-    for base in range(0, N, BLOCK_COL_SIZE):
-        col_offset = base + tx
-        mask = col_offset < N and row_mask
-        v_value = tl.load(v + row_offset * N + col_offset, mask=mask).to(tl.float32)
-        v_vec = v_value / normalized[:, None]
-        out = v_vec * g_value
-        tl.store(output + row_offset * N + col_offset, out, mask=mask)
+    if LOOP_UNROLL > 1 and BLOCK_ROW_SIZE * BLOCK_COL_SIZE <= 2048:
+        for base in tle_range.range(
+            0,
+            N,
+            BLOCK_COL_SIZE,
+            loop_unroll_factor=LOOP_UNROLL,
+            reorder=REORDER,
+        ):
+            col_offset = base + tx
+            mask = col_offset < N and row_mask
+            v_value = tl.load(v + row_offset * N + col_offset, mask=mask).to(tl.float32)
+            v_vec = v_value / normalized[:, None]
+            out = v_vec * g_value
+            tl.store(output + row_offset * N + col_offset, out, mask=mask)
+    else:
+        for base in range(0, N, BLOCK_COL_SIZE):
+            col_offset = base + tx
+            mask = col_offset < N and row_mask
+            v_value = tl.load(v + row_offset * N + col_offset, mask=mask).to(tl.float32)
+            v_vec = v_value / normalized[:, None]
+            out = v_vec * g_value
+            tl.store(output + row_offset * N + col_offset, out, mask=mask)
 
 
 @libentry()
@@ -224,10 +275,19 @@ def weight_norm_interface(v, g, dim=0):
     if dim == 0:
         M = v.shape[0]
         N = math.prod(v.shape[1:])
+        loop_unroll, reorder = _weight_norm_first_schedule(N, v.dtype)
         grid = lambda META: (triton.cdiv(M, META["BLOCK_ROW_SIZE"]),)
         with torch_device_fn.device(v.device):
             weight_norm_kernel_first[grid](
-                output, norm, v, g, M, N, eps=torch.finfo(torch.float32).tiny
+                output,
+                norm,
+                v,
+                g,
+                M,
+                N,
+                eps=torch.finfo(torch.float32).tiny,
+                LOOP_UNROLL=loop_unroll,
+                REORDER=reorder,
             )
     elif dim == v.ndim - 1:
         M = math.prod(v.shape[:-1])
