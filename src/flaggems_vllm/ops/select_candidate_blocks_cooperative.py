@@ -40,9 +40,13 @@ Output rows are unsorted and ``-1`` padding may sit anywhere; consumers treat
 each row as a set.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # vLLM: vllm/model_executor/layers/indexer_topk.py
 RADIX_TOPK_WORKSPACE_SIZE = 1024 * 1024
@@ -283,6 +287,7 @@ def select_candidate_blocks_cooperative(
         max_seq_len: Optional host-known upper bound on valid blocks per row
             (ceil of the maximum valid token length divided by block_size).
     """
+    logger.debug("GEMS SELECT_CANDIDATE_BLOCKS_COOPERATIVE")
     _check_inputs(logits, row_ends, block_size, out)
     rows, width = logits.shape
     k = out.shape[1]
