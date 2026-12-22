@@ -141,6 +141,13 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_dsv41_o_proj.py",
     ],
     **{
+        f"src/flaggems_vllm/runtime/backend/_mthreads/ops/flash_attention/{name}.py": [
+            "tests/test_flash_attn_mthreads_d128.py",
+            "tests/test_flash_attn_varlen_func.py",
+        ]
+        for name in ("autotune", "common", "launcher", "prefill", "prefill_tle")
+    },
+    **{
         f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
             "tests/test_megapreattention.py"
         ]
