@@ -2776,3 +2776,30 @@ def test_metax_int8_decode_invalid_routes(monkeypatch):
     torch_device_fn.synchronize()
     assert torch.isfinite(all_invalid).all()
     torch.testing.assert_close(all_invalid, torch.zeros_like(all_invalid))
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "metax", reason="MetaX small-route alignment")
+@pytest.mark.parametrize("tokens", [1, 8, 32, 33])
+def test_metax_small_grouped_align_matches_ref(tokens):
+    torch.manual_seed(0)
+    experts, hidden_size, intermediate_size, topk = 64, 128, 32, 4
+    hidden_states = torch.randn(
+        tokens, hidden_size, device=device, dtype=torch.bfloat16
+    )
+    w1 = torch.randn(
+        experts,
+        intermediate_size * 2,
+        hidden_size,
+        device=device,
+        dtype=torch.bfloat16,
+    ) * (1.0 / hidden_size**0.5)
+    w2 = torch.randn(
+        experts, hidden_size, intermediate_size, device=device, dtype=torch.bfloat16
+    ) * (1.0 / intermediate_size**0.5)
+    gating = torch.randn(tokens, experts, device=device, dtype=torch.float32)
+    topk_weights, topk_ids = make_topk_routing(gating, topk, torch.bfloat16)
+    result = fused_experts_impl(hidden_states, w1, w2, topk_weights, topk_ids)
+    torch_device_fn.synchronize()
+    ref = torch_fused_moe_reference(hidden_states, w1, w2, topk_weights, topk_ids)
+    assert_moe_close(result, ref)
