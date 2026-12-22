@@ -45,7 +45,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.grouped_matmul import (
     grouped_matmul,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.moe_sum import moe_sum
-from flaggems_vllm.utils import pointwise_dynamic
+from flaggems_vllm.utils.triton_lang_helper import HAS_FUSED_INT8_CAST
 
 logger = logging.getLogger(__name__)
 
@@ -578,14 +578,6 @@ def _ensure_block_size_k_divisible(
         return group_size
 
     return size_k
-
-
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def _silu_and_mul_kernel(x, y):
-    x_fp32 = x.to(tl.float32)
-    x_silu = tl.fdiv(x_fp32, (1.0 + tl.exp(-x_fp32)))
-    return x_silu * y
 
 
 @triton.jit
@@ -1855,34 +1847,6 @@ def _fused_experts_fast(
 
 # Ascend W8A8 with per-channel weights and dynamic per-token activations.
 _TINY_LAUNCHERS = {}
-
-
-@triton.jit
-def _round_to_int8_even_magic(x):
-    x = tl.where(x == x, x, 0.0)
-    x = tl.minimum(tl.maximum(x, -128.0), 127.0)
-    return ((x + 12582912.0) - 12582912.0).to(tl.int8)
-
-
-@tl.core.builtin
-def _cast_integral_half_to_int8(value, _semantic=None):
-    dtype = value.type.with_element_ty(tl.int8)
-    handle = _semantic.builder.create_fp_to_si(
-        value.handle, dtype.to_ir(_semantic.builder)
-    )
-    return tl.tensor(handle, dtype)
-
-
-@triton.jit
-def _round_to_int8_even_magic_direct(x):
-    # Only for dynamic quantization with a scale from the same rounded row.
-    # |x| <= 127 up to FP32 roundoff, well below the 127.5 RNE boundary.
-    # Zero scales, Inf/Inf and NaN rows can still produce NaN quotients.
-    x = tl.where(x == x, x, 0.0)
-    rounded = (x + 12582912.0) - 12582912.0
-    return _cast_integral_half_to_int8(rounded.to(tl.float16))
-
-
 _PERSISTENT_LAUNCH_LOCK = RLock()
 
 
@@ -2210,7 +2174,6 @@ def _grouped_matmul_silu_int8_kernel(
     BLOCK_K: tl.constexpr,
     FUSE_QUANT: tl.constexpr,
     storage_dtype: tl.constexpr,
-    DIRECT_QUANT: tl.constexpr = False,
     DIRECT_ROUTES: tl.constexpr = False,
 ):
     total_cores = tl.num_programs(0)
@@ -2293,10 +2256,7 @@ def _grouped_matmul_silu_int8_kernel(
                 amax = tl.maximum(amax, eps) + nan_term
                 scale = amax * tl.full((), 1.0 / 127.0, tl.float32)
                 quotient = tl.div_rn(value, scale[:, None])
-                if DIRECT_QUANT:
-                    q = _round_to_int8_even_magic_direct(quotient)
-                else:
-                    q = _round_to_int8_even(quotient)
+                q = _round_to_int8_even(quotient)
                 tl.store(
                     C + offsets_m[:, None] * N + offsets_n[None, :],
                     q,
@@ -2503,7 +2463,7 @@ def _int8_quantize_rows_kernel(
 
 
 @triton.jit
-def _int8_quantize_rows_resident_magic_kernel(
+def _int8_quantize_rows_resident_kernel(
     X,
     Q,
     scales,
@@ -2528,12 +2488,12 @@ def _int8_quantize_rows_resident_magic_kernel(
     amax = tl.maximum(amax, eps) + nan_term
     scale = amax * tl.full((), 1.0 / 127.0, tl.float32)
     tl.store(scales + rows, scale, mask=row_mask)
-    q = _round_to_int8_even_magic_direct(tl.div_rn(xf, scale[:, None]))
+    q = _round_to_int8_even(tl.div_rn(xf, scale[:, None]))
     tl.store(Q + row_offsets[:, None] + offsets[None, :], q, mask=row_mask[:, None])
 
 
 @triton.jit
-def _int8_quantize_row_flat_magic_kernel(
+def _int8_quantize_row_flat_kernel(
     X,
     Q,
     scales,
@@ -2553,7 +2513,7 @@ def _int8_quantize_row_flat_magic_kernel(
         amax = tl.maximum(amax, eps) + nan_term
         scale = amax * tl.full((), 1.0 / 127.0, tl.float32)
         tl.store(scales + row, scale)
-        q = _round_to_int8_even_magic(tl.div_rn(x, scale))
+        q = _round_to_int8_even(tl.div_rn(x, scale))
         tl.store(Q + row * K + columns, q)
     else:
         amax = tl.zeros((), tl.float32)
@@ -2576,7 +2536,7 @@ def _int8_quantize_row_flat_magic_kernel(
                 start = K - BLOCK_K
             offsets = columns + start
             x = tl.load(X + row * K + offsets)
-            q = _round_to_int8_even_magic_direct(tl.div_rn(x.to(tl.float32), scale))
+            q = _round_to_int8_even(tl.div_rn(x.to(tl.float32), scale))
             tl.store(Q + row * K + offsets, q)
 
 
@@ -2591,7 +2551,6 @@ def _int8_quantize_rows_stats_kernel(
     K: tl.constexpr,
     NUM_STAT_TILES: tl.constexpr,
     BLOCK_STATS: tl.constexpr,
-    USE_STATS: tl.constexpr,
     ROWS: tl.constexpr,
     BLOCK_K: tl.constexpr,
     STEPS: tl.constexpr,
@@ -2603,51 +2562,17 @@ def _int8_quantize_rows_stats_kernel(
     row_mask = rows < M
     row_offsets = rows.to(tl.int64) * K
     columns = tl.arange(0, BLOCK_K)
-    amax = tl.zeros((ROWS,), tl.float32)
-    nan_term = tl.zeros((ROWS,), tl.float32)
-    if USE_STATS:
-        stat_columns = tl.arange(0, BLOCK_STATS)
-        stat_mask = stat_columns < NUM_STAT_TILES
-        stat_offsets = rows[:, None] * NUM_STAT_TILES + stat_columns[None, :]
-        if MASK_M:
-            stat_mask = row_mask[:, None] & stat_mask[None, :]
-        else:
-            stat_mask = tl.broadcast_to(stat_mask[None, :], (ROWS, BLOCK_STATS))
-        tile_amax = tl.load(Tile_amax + stat_offsets, mask=stat_mask, other=0.0)
-        tile_nan = tl.load(Tile_nan + stat_offsets, mask=stat_mask, other=0.0)
-        amax = tl.max(tile_amax, axis=1)
-        nan_term = tl.sum(tile_nan, axis=1)
+    stat_columns = tl.arange(0, BLOCK_STATS)
+    stat_mask = stat_columns < NUM_STAT_TILES
+    stat_offsets = rows[:, None] * NUM_STAT_TILES + stat_columns[None, :]
+    if MASK_M:
+        stat_mask = row_mask[:, None] & stat_mask[None, :]
     else:
-        for step in tl.range(0, STEPS):
-            start = step * BLOCK_K
-            if OVERLAP and step == STEPS - 1:
-                start = K - BLOCK_K
-            offsets = columns + start
-            if MASK_K:
-                mask_k = offsets < K
-                if MASK_M:
-                    x = tl.load(
-                        X + row_offsets[:, None] + offsets[None, :],
-                        mask=row_mask[:, None] & mask_k[None, :],
-                        other=0.0,
-                    )
-                else:
-                    x = tl.load(
-                        X + row_offsets[:, None] + offsets[None, :],
-                        mask=mask_k[None, :],
-                        other=0.0,
-                    )
-            elif MASK_M:
-                x = tl.load(
-                    X + row_offsets[:, None] + offsets[None, :],
-                    mask=row_mask[:, None],
-                    other=0.0,
-                )
-            else:
-                x = tl.load(X + row_offsets[:, None] + offsets[None, :])
-            x = x.to(tl.float32)
-            amax = tl.maximum(amax, tl.max(tl.abs(x), axis=1))
-            nan_term += tl.sum(tl.where(x != x, x, 0.0), axis=1)
+        stat_mask = tl.broadcast_to(stat_mask[None, :], (ROWS, BLOCK_STATS))
+    tile_amax = tl.load(Tile_amax + stat_offsets, mask=stat_mask, other=0.0)
+    tile_nan = tl.load(Tile_nan + stat_offsets, mask=stat_mask, other=0.0)
+    amax = tl.max(tile_amax, axis=1)
+    nan_term = tl.sum(tile_nan, axis=1)
 
     eps = tl.full((), 1e-10, tl.float32).to(X.dtype.element_ty).to(tl.float32)
     amax = tl.maximum(amax, eps) + nan_term
@@ -2679,10 +2604,7 @@ def _int8_quantize_rows_stats_kernel(
         else:
             x = tl.load(X + row_offsets[:, None] + offsets[None, :])
         quotient = tl.div_rn(x.to(tl.float32), scale[:, None])
-        if K >= 4096:
-            q = _round_to_int8_even_magic_direct(quotient)
-        else:
-            q = _round_to_int8_even(quotient)
+        q = _round_to_int8_even(quotient)
         if MASK_K or MASK_M:
             tl.store(Q + row_offsets[:, None] + offsets[None, :], q, mask=mask)
         else:
@@ -2951,7 +2873,6 @@ def _quantize_scatter_int8_single_kernel(
     STEPS: tl.constexpr,
     MASK_K: tl.constexpr,
     OVERLAP: tl.constexpr,
-    USE_MAGIC: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     base = X + row * K
@@ -2993,10 +2914,7 @@ def _quantize_scatter_int8_single_kernel(
         else:
             x = tl.load(base + offsets)
         quotient = tl.div_rn(x.to(tl.float32), scale)
-        if USE_MAGIC:
-            q = _round_to_int8_even_magic_direct(quotient)
-        else:
-            q = _round_to_int8_even(quotient)
+        q = _round_to_int8_even(quotient)
         for index in tl.static_range(top_k):
             if inverse_permutation is None:
                 destination64 = (flat_id + index).to(tl.int64)
@@ -3038,7 +2956,7 @@ def _quantize_scatter_int8_persistent_kernel(
         eps = tl.full((), 1e-10, tl.float32).to(X.dtype.element_ty).to(tl.float32)
         amax = tl.maximum(amax, eps) + nan_term
         scale = amax * tl.full((), 1.0 / 127.0, tl.float32)
-        q = _round_to_int8_even_magic_direct(tl.div_rn(xf, scale))
+        q = _round_to_int8_even(tl.div_rn(xf, scale))
         flat_id = row * top_k
         for index in tl.static_range(top_k):
             destination = tl.load(inverse_permutation + flat_id + index)
@@ -3453,11 +3371,12 @@ def _gather_quantize_int8(hidden, topk_ids, sorted_token_ids, inverse_permutatio
     block_k, steps, mask_k, overlap, row_tile, mask_m = _quant_tile_config(
         num_tokens, hidden_size
     )
-    if hidden_size == 4096:
+    # The larger tiles only fit in UB with fused rounding and saturation.
+    if HAS_FUSED_INT8_CAST and hidden_size == 4096:
         block_k = 4096
         steps = 1
         overlap = False
-    elif hidden_size == 7168 and top_k == 8:
+    elif HAS_FUSED_INT8_CAST and hidden_size == 7168 and top_k == 8:
         # One masked vector saves six extra passes over the routing indices.
         block_k, steps, mask_k = 8192, 1, True
     if hidden_size <= 2048 and row_tile == 1:
@@ -3490,7 +3409,6 @@ def _gather_quantize_int8(hidden, topk_ids, sorted_token_ids, inverse_permutatio
             STEPS=steps,
             MASK_K=mask_k,
             OVERLAP=overlap,
-            USE_MAGIC=hidden_size == 4096 or (hidden_size == 7168 and top_k == 8),
             num_warps=2 if hidden_size == 4096 else 4,
         )
     else:
@@ -3693,10 +3611,9 @@ def _grouped_matmul_silu_quant_int8(
     if k >= 1024:
         block_k = 256
     block_n = triton.next_power_of_2(n)
-    # The direct INT8 conversion reduces UB pressure enough for a full
-    # 128-column expert tile. Reuse both weight panels across more rows.
+    # Reuse both weight panels across more rows for 128-column experts.
     wide_m = n == 128 and k >= 1024 and k % 512 == 0 and x.shape[0] > 32 * groups
-    if wide_m:
+    if HAS_FUSED_INT8_CAST and wide_m:
         block_m, block_k = 128, 512
         pipeline = dict(multibuffer=True, unit_flag=True, sync_solver=False)
     else:
@@ -3719,7 +3636,6 @@ def _grouped_matmul_silu_quant_int8(
             BLOCK_N=block_n,
             BLOCK_K=block_k,
             FUSE_QUANT=True,
-            DIRECT_QUANT=wide_m,
             storage_dtype=(
                 tl.bfloat16 if storage_dtype == torch.bfloat16 else tl.float16
             ),
@@ -3732,7 +3648,7 @@ def _quant_tile_config(rows, columns, narrow_stats=False):
     if narrow_stats:
         # Limit the live tile to 16K elements. Smaller batches need
         # enough programs to keep the vector cores busy.
-        if columns in (4096, 14336) and rows >= 128:
+        if HAS_FUSED_INT8_CAST and columns in (4096, 14336) and rows >= 128:
             block_k = 1024 if rows >= 512 else 2048
             row_tile = 16 if rows >= 512 else (8 if rows >= 256 else 4)
             steps = columns // block_k
@@ -3777,10 +3693,14 @@ def _quantize_int8(x, tile_amax=None, tile_nan=None):
 def _quantize_int8_into(x, quantized, scale, tile_amax, tile_nan):
     rows, columns = x.shape
     use_stats = tile_amax is not None
-    if not use_stats and (columns == 512 or (columns == 2048 and rows >= 128)):
+    if (
+        HAS_FUSED_INT8_CAST
+        and not use_stats
+        and (columns == 512 or (columns == 2048 and rows >= 128))
+    ):
         # Keep up to 16K values resident, with one scale per row.
         row_tile = 16384 // columns
-        _int8_quantize_rows_resident_magic_kernel[(triton.cdiv(rows, row_tile),)](
+        _int8_quantize_rows_resident_kernel[(triton.cdiv(rows, row_tile),)](
             x,
             quantized,
             scale,
@@ -3794,7 +3714,7 @@ def _quantize_int8_into(x, quantized, scale, tile_amax, tile_nan):
     if columns >= 2048 and (not use_stats or columns == 2048):
         resident = columns == 2048
         block_k = 2048
-        _int8_quantize_row_flat_magic_kernel[(rows,)](
+        _int8_quantize_row_flat_kernel[(rows,)](
             x,
             quantized,
             scale,
@@ -3824,7 +3744,6 @@ def _quantize_int8_into(x, quantized, scale, tile_amax, tile_nan):
             K=columns,
             NUM_STAT_TILES=num_stat_tiles,
             BLOCK_STATS=triton.next_power_of_2(num_stat_tiles),
-            USE_STATS=True,
             ROWS=row_tile,
             BLOCK_K=block_k,
             STEPS=steps,

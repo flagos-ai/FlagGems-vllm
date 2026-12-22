@@ -74,6 +74,42 @@ def _complete_math_shim(module):
 tl_extra_shim = _complete_math_shim(tl_extra_shim)
 
 
+def _get_fused_int8_rint():
+    if device.vendor_name != "ascend":
+        return None
+    try:
+        # FlagTree #1805 exports the CANN intrinsic here. Older builds also
+        # expose libdevice.rint but expand it in software and ignore saturation.
+        from triton.experimental.tle.language.dsa.ascend import rint
+
+        return None if tl.is_compile_on_910_95 else rint
+    except (AttributeError, ImportError, OSError, RuntimeError):
+        return None
+
+
+_fused_rint = _get_fused_int8_rint()
+HAS_FUSED_INT8_CAST = tl.constexpr(_fused_rint is not None)
+
+
+@triton.jit
+def rint(x):
+    if HAS_FUSED_INT8_CAST:
+        return _fused_rint(x)
+    floor_x = tl.floor(x)
+    fraction = x - floor_x
+    # Only ties need parity. Before adding a zero point, x can exceed INT32.
+    tie_floor = tl.where(fraction == 0.5, floor_x, 0.0)
+    odd_tie = (tie_floor.to(tl.int32) & 1) != 0
+    return floor_x + ((fraction > 0.5) | odd_tie).to(tl.float32)
+
+
+@triton.jit
+def round_to_int8(x):
+    if HAS_FUSED_INT8_CAST:
+        return _fused_rint(x).to(tl.int8, overflow_mode="saturate")
+    return rint(tl.minimum(tl.maximum(x, -128.0), 127.0)).to(tl.int8)
+
+
 def use_backend(module):
     """using backend module impl"""
 

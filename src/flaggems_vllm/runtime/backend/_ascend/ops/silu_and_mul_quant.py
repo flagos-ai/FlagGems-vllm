@@ -27,8 +27,7 @@ i.e. the value is rounded onto the fp16 grid (ties to even), then truncated
 toward zero and clamped to ``[-128, 127]``.  Two vector instructions with no
 fp32 pass and no integer clamp, and the same tensor ``npu_swiglu_quant``
 produces, so a fused Ascend pipeline can consume it unchanged.  ``fmt`` 7
-(``round half to even``, the exact ``torch.round`` encoding) stays in the list
-as the fallback for builds whose ``cast`` cannot saturate.
+uses FP32 nearest-even rounding and a saturating INT8 cast instead.
 
 Versus the fp8 path this is finer over the representable range (8 magnitude
 bits instead of 4, i.e. a 1/128 code step near 1.0 against 2**-3 for e4m3) and
@@ -80,8 +79,7 @@ def silu_and_mul_quant_out(x, scale, out):
 # per tile, which is what FlagGems' Ascend pointwise config does
 # (max_tile_size=4096, max_grid_size=(num_vectorcore, 1, 1)).  Eight rows per
 # program - 512 programs for 4096 tokens - and no tail block on 8192.  Both int8
-# encodings share the tile: 8 is what this backend probes for, 7 keeps the
-# kernel available on a build that cannot lower the saturating cast.
+# encodings share the tile. Ascend probes fmt 8 first, then fmt 7.
 #
 # The trailing ``ds`` keeps the row kernel off 14336, where the 2-D kernel's
 # seven-chunk tile is 4% faster (343 us against 356 us for one call on 4096

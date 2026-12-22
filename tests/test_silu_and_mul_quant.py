@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+
 import pytest
 import torch
 import triton
@@ -187,6 +189,32 @@ def test_silu_and_mul_quant_rejects_bad_inputs():
             torch.randn(4, 8, device=device, dtype=torch.float16),
             torch.ones(4, dtype=torch.float32, device=device),
         )
+
+
+@pytest.mark.silu_and_mul_quant
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend INT8 formats")
+def test_ascend_silu_quant_mode_switch():
+    module = importlib.import_module("flaggems_vllm.ops.silu_and_mul_quant")
+    original = module._FP8_PREF
+    device = flaggems_vllm.device
+    # The same row plan and INT8 storage serve both formats. SiLU(20) * 3/32
+    # rounds to 2 in fmt 7 and truncates to 1 in fmt 8.
+    x = torch.full((8, 4096), 20.0, device=device, dtype=torch.float16)
+    x[:, 2048:] = 3 / 32
+    scale = torch.ones(1, dtype=torch.float32, device=device)
+    try:
+        for mode in (8, 7, 8):
+            module.set_fp8_mode(mode)
+            if module._fp8_fmt(module.fp8_dtype())[0] != mode:
+                if module.HAS_FUSED_INT8_CAST:
+                    pytest.fail(f"The INT8 format {mode} probe failed")
+                pytest.skip(f"INT8 format {mode} unavailable")
+            q = flaggems_vllm.silu_and_mul_quant(x, scale)
+            assert torch.all(q == (2 if mode == 7 else 1))
+            with pytest.raises(ValueError, match="out shape"):
+                flaggems_vllm.silu_and_mul_quant(x, scale, out=q[:1])
+    finally:
+        module.set_fp8_mode(original)
 
 
 def _int8_only(device):
