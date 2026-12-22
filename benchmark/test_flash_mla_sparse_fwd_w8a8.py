@@ -218,23 +218,6 @@ class FlashmlaSparseBenchmark(base.Benchmark):
                     576**-0.5 if METAX_INT8_MLA and parameters[2] == 576 else None
                 ),
             )
-            if flaggems_vllm.vendor_name == "enflame":
-                packed = quantize_sparse_fp8_fixture(*inputs)
-                expected, expected_lse = mthreads_sparse_reference(
-                    packed[:7],
-                    softmax_scale=packed[7],
-                    attn_sink=packed[8],
-                    topk_length=packed[9],
-                )
-                output, lse = self.gems_op(*packed)
-                assert_sparse_fixture_close(
-                    output[:, 0],
-                    lse[:, :, 0],
-                    expected[:, 0],
-                    expected_lse[:, :, 0],
-                )
-                yield inputs, packed, shape
-                continue
             if HYGON_INT8_MLA:
                 # Power-of-two scales keep dequantized INT8 values exact in
                 # the BF16 baseline. Accuracy tests still cover arbitrary scales.
@@ -257,6 +240,23 @@ class FlashmlaSparseBenchmark(base.Benchmark):
                 packed, query, cache = pack_metax_fixture(*inputs)
                 native, handle = self.prepare_metax_inputs(packed, query, cache)
                 yield native, handle, shape
+                continue
+            if flaggems_vllm.vendor_name == "enflame":
+                packed = quantize_sparse_fp8_fixture(*inputs)
+                expected, expected_lse = mthreads_sparse_reference(
+                    packed[:7],
+                    softmax_scale=packed[7],
+                    attn_sink=packed[8],
+                    topk_length=packed[9],
+                )
+                output, lse = self.gems_op(*packed)
+                assert_sparse_fixture_close(
+                    output[:, 0],
+                    lse[:, :, 0],
+                    expected[:, 0],
+                    expected_lse[:, :, 0],
+                )
+                yield inputs, packed, shape
                 continue
             if native_v4:
                 inputs, packed = native_v4_inputs(inputs)

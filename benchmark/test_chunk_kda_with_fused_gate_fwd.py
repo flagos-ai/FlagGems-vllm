@@ -74,9 +74,13 @@ def test_chunk_kda_with_fused_gate_fwd():
             -5.0,
         )
 
+    # vLLM's Triton KDA baseline never finishes cold-compiling on GCU.
+    torch_op = (
+        None if base.vendor_name == "enflame" or kda is None else _reference(_official)
+    )
     bench = FusedGateBenchmark(
         op_name="chunk_kda_with_fused_gate_fwd",
-        torch_op=_reference(_official) if kda is not None else None,
+        torch_op=torch_op,
         gems_op=_gems,
         dtypes=[torch.float16, torch.bfloat16],
     )
