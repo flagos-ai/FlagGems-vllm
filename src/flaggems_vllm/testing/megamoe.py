@@ -1286,12 +1286,7 @@ def expert_forward(
     expert_map,
     num_experts,
 ):
-    """Run the prequantized vLLM expert path with both native MUSA helpers."""
-    from vllm_musa.jit_kernel.csrc.moe import (
-        maybe_fast_moe_sum,
-        maybe_fast_silu_and_mul,
-    )
-
+    """Use the vLLM EP fused activation and mapped reduction with K64 A2."""
     block_shape = [128, 128]
     down_block_shape = [128, 64]
     tokens = hidden.shape[0]
@@ -1319,13 +1314,6 @@ def expert_forward(
     )
     gate_up = cache[: tokens * top_k * width].view(tokens, top_k, width)
     partials = cache[: tokens * top_k * output_width].view(tokens, top_k, output_width)
-    activation = moe.MoEActivation.from_str("silu")
-    activation_width = moe.mk.FusedMoEExpertsModular.adjust_N_for_activation(
-        width, activation
-    )
-    activated = torch.empty(
-        (tokens * top_k, activation_width), device=hidden.device, dtype=torch.bfloat16
-    )
     output = torch.empty(
         (tokens, output_width), device=hidden.device, dtype=torch.bfloat16
     )
@@ -1365,21 +1353,15 @@ def expert_forward(
         config,
         **options,
     )
-    # apply_moe_activation silently switches to eager SiLU on a native miss.
-    if not maybe_fast_silu_and_mul(activated, gate_up.view(-1, width)):
-        raise RuntimeError("vLLM-MUSA baseline requires native SiLU and Mul")
-    quantized, a2_scale = moe.moe_kernel_quantize_input(
-        A=activated,
-        A_scale=None,
-        quant_dtype=moe._get_config_quant_dtype(use_fp8_w8a8=True, use_int8_w8a8=False),
-        per_act_token_quant=False,
-        block_shape=down_block_shape,
+    quantized, a2_scale = moe.ops.silu_and_mul_per_block_quant(
+        gate_up.view(-1, width),
+        group_size=down_block_shape[1],
+        quant_dtype=current_platform.fp8_dtype(),
     )
     if tuple(a2_scale.shape) != (tokens * top_k, w2.shape[-1] // 64):
         raise RuntimeError(f"Expected independent K64 A2 scales, got {a2_scale.shape}")
     down_options = dict(options, block_shape=down_block_shape)
     down_config = dict(config, BLOCK_SIZE_K=64)
-    partials.zero_()
     moe.dispatch_fused_moe_kernel(
         quantized,
         w2,
@@ -1394,8 +1376,8 @@ def expert_forward(
         down_config,
         **down_options,
     )
-    if not maybe_fast_moe_sum(partials, output):
-        raise RuntimeError("vLLM-MUSA baseline requires native MoE Sum")
+    # The mapped reduction skips unwritten slots for experts on other ranks.
+    moe.ops.moe_sum(partials, output, ids, expert_map)
     return output
 
 
@@ -1690,11 +1672,12 @@ class MtsVllmBaseline:
             except importlib_metadata.PackageNotFoundError:
                 versions[name] = "unavailable"
         return {
-            "baseline": "vllm-musa native EP eager; independent K64 qA2",
+            "baseline": "vllm-musa EP eager with fused K64 activation quantization",
             "required_native_helpers": [
-                "maybe_fast_silu_and_mul",
-                "maybe_fast_moe_sum",
+                "silu_and_mul_per_block_quant",
+                "moe_sum",
             ],
+            "moe_sum_with_expert_map": True,
             "aggregation": "mean_iteration_max_rank_event",
             "gate_up_activation_group_k": 128,
             "intermediate_activation_group_k": 64,
