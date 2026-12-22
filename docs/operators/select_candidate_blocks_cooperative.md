@@ -215,48 +215,35 @@ lengths even when padded tensor shapes match.
 
 ### BW1000 accuracy and performance
 
-**43 passed, 12 skipped** on BW1000. The skipped tests require the native
-vLLM operator, unavailable in this build. Coverage includes negative infinity,
-biased sampling, tied scores and launch-plan reuse with changing inputs.
+#### Accuracy
 
-All 11 benchmark shapes also passed a separate comparison with the PyTorch
-reference. Four additional graph replays passed with changing row lengths,
-negative scores, tied positive infinities and all-negative-infinity inputs.
+All **11/11** candidate-block shapes matched the PyTorch reference on BW1000 (gfx936). The missing-ID reproducer (64 rows, width 32,768, block size 8, k=512) passed **50/50** repetitions.
 
-**11/11 shapes met the 0.9 threshold in each of three runs** on Hygon BW1000.
-The lowest scaled speedup was **0.904** at 4 rows and 1,048,576 live tokens.
+Targeted pytest run with CPU reference on BW1000 (PyTorch 2.13.0, FlagTree 3.6.0) recorded **46 passed, 22 skipped, 144 deselected**. Ten skips require Ascend and twelve require native vLLM support unavailable in this environment. Three direct `persistent_topk` cases cover boundary buckets of 2, 31, 32, 33, 46, 63, 64 and 65 scores at k=512, 1024 and 2048.
 
-The repository benchmark used the [optest H800 baseline](https://github.com/flagos-ai/optest/blob/98d4f2fb51a8a25bc093c00f285502f922b02e09/data/op_vllm_perf_baseline.json)
-because the native operator was unavailable. Scaled speedup is
-`H800_ms / BW1000_ms / factor`. The factor is 0.228834 for FP32 compute
-and 0.473529 for memory bandwidth, according to each record's bottleneck.
+Hardware results cover `28804892` with the operator changes from `ac623a37` and the combined TopK fixes, before syncing main. The sync retained upstream generic tie handling and its MetaX regression test.
 
-Inputs were FP32 normal logits with width 1,048,576 and block size 8.
-No host length bound was passed. Each run used Triton `do_bench` in kernel
-mode with 25 ms warmup, 100 ms sampling and median aggregation.
-BW1000 latency below is the median of the three runs. The last three
-columns show each run's scaled speedup.
+#### Performance
 
-| Rows | Live tokens | k | H800 ms | BW1000 ms | Run 1 | Run 2 | Run 3 |
+**33/33 measurements passed** across three consecutive kernel runs of `select_candidate_blocks_cooperative` (25 warmups, 100 iterations per shape). The minimum normalized speedup was **0.927×** against the 0.90× target. All inputs use FP32, padded width 1,048,576 and block size 8, without a host length bound.
+
+Speedup uses [optest H800 latency](https://github.com/flagos-ai/optest/blob/98d4f2fb51a8a25bc093c00f285502f922b02e09/data/op_vllm_perf_baseline.json) divided by BW1000 latency and the benchmark's hardware scaling factor. BW1000 latency below is the median of three runs.
+
+| Rows | Live tokens | k | H800 ms | BW1000 ms | Run 1 × | Run 2 × | Run 3 × |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 4,096 | 2048 | 0.011904 | 0.013120 | 3.965 | 3.352 | 3.965 |
-| 1 | 1,048,576 | 2048 | 0.027328 | 0.057600 | 1.002 | 1.005 | 0.970 |
-| 4 | 32,768 | 2048 | 0.016992 | 0.047040 | 1.579 | 1.579 | 1.579 |
-| 4 | 1,048,576 | 2048 | 0.032800 | 0.074560 | 0.935 | 0.904 | 0.929 |
-| 14 | 262,144 | 2048 | 0.034944 | 0.075360 | 1.009 | 0.979 | 0.979 |
-| 16 | 65,536 | 2048 | 0.027424 | 0.059360 | 0.976 | 1.003 | 0.933 |
-| 32 | 131,072 | 2048 | 0.045536 | 0.090240 | 1.079 | 1.066 | 1.060 |
-| 64 | 16,384 | 2048 | 0.050880 | 0.067200 | 1.599 | 1.599 | 1.599 |
-| 64 | 524,288 | 2048 | 0.113792 | 0.258080 | 0.948 | 0.930 | 0.931 |
-| 16 | 131,072 | 512 | 0.028768 | 0.053120 | 1.133 | 1.144 | 1.154 |
-| 16 | 131,072 | 1024 | 0.029664 | 0.059200 | 1.041 | 1.085 | 1.058 |
-
-At 64 rows and 524,288 tokens, median latency fell from 0.638320 ms at
-`d29dc535` to 0.258080 ms (2.47×). Heavily tied or skewed inputs can trigger
-the more expensive full-prefix selection path.
+| 1 | 4,096 | 2048 | 0.011904 | 0.015520 | 3.352 | 3.352 | 3.284 |
+| 1 | 1,048,576 | 2048 | 0.027328 | 0.058720 | 0.949 | 0.991 | 0.983 |
+| 4 | 32,768 | 2048 | 0.016992 | 0.045280 | 1.663 | 1.579 | 1.640 |
+| 4 | 1,048,576 | 2048 | 0.032800 | 0.074400 | 0.927 | 0.931 | 0.951 |
+| 14 | 262,144 | 2048 | 0.034944 | 0.075039 | 0.983 | 0.996 | 0.979 |
+| 16 | 65,536 | 2048 | 0.027424 | 0.059200 | 0.997 | 0.933 | 0.978 |
+| 32 | 131,072 | 2048 | 0.045536 | 0.089280 | 1.079 | 1.066 | 1.077 |
+| 64 | 16,384 | 2048 | 0.050880 | 0.066080 | 1.626 | 1.595 | 1.630 |
+| 64 | 524,288 | 2048 | 0.113792 | 0.258720 | 0.928 | 0.929 | 0.933 |
+| 16 | 131,072 | 512 | 0.028768 | 0.052800 | 1.147 | 1.158 | 1.151 |
+| 16 | 131,072 | 1024 | 0.029664 | 0.058240 | 1.076 | 1.085 | 1.070 |
 
 ```bash
-python -m pytest -q tests/test_select_candidate_blocks_cooperative.py
-python -m pytest -qs benchmark/test_select_candidate_blocks_cooperative.py \
-  --base-data /path/to/op_vllm_perf_baseline.json --warmup 25 --iter 100
+python -m pytest -q -rs tests/test_select_candidate_blocks_cooperative.py tests/test_persistent_topk.py -k "select_candidate_blocks_cooperative or histogram_boundary_bucket" --ref cpu --disable-warnings --tb=short
+python -m pytest -qs benchmark/test_select_candidate_blocks_cooperative.py --mode kernel --base-data /path/to/op_vllm_perf_baseline.json --warmup 25 --iter 100
 ```

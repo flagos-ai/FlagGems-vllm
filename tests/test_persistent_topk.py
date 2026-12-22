@@ -270,6 +270,30 @@ def test_persistent_topk_heterogeneous(max_seq_len, lengths_list, case_id):
 
 
 @pytest.mark.persistent_topk
+@pytest.mark.parametrize("k", [512, 1024, 2048])
+@torch.inference_mode()
+@_needs_histogram
+def test_persistent_topk_histogram_boundary_bucket(k):
+    # More than 32 rows exercise the 4096-bin path on BW1000. Each row has
+    # distinct FP32 scores in one FP16 bin straddling the kth position.
+    rows, width = 64, 4096
+    counts = torch.tensor([2, 31, 32, 33, 46, 63, 64, 65], device=device).repeat(8)
+    above = k - counts[:, None] // 2
+    col = torch.arange(width, device=device)
+    rank = (col * 127 + torch.arange(rows, device=device)[:, None] * 37) % width
+    boundary = 1.0 + (rank - above).float() * 2**-23
+    logits = torch.where(
+        rank < above, 2.0, torch.where(rank < above + counts[:, None], boundary, 0.0)
+    )
+    lengths = torch.full((rows,), width, dtype=torch.int32, device=device)
+    ws = torch.empty(2 * 1024 * 1024, dtype=torch.uint8, device=device)
+    expected = logits.topk(k, dim=1).indices.sort(dim=1).values
+    out = torch.full((rows, k), -1, dtype=torch.int32, device=device)
+    persistent_topk(logits, lengths, out, ws, k=k, max_seq_len=width)
+    torch.testing.assert_close(out.long().sort(dim=1).values, expected, rtol=0, atol=0)
+
+
+@pytest.mark.persistent_topk
 @pytest.mark.parametrize("k", [1024, 2048])
 @pytest.mark.parametrize(
     "lengths_list,max_seq_len",
