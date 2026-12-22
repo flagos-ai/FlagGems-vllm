@@ -5096,10 +5096,8 @@ def check_descale(
         raise ValueError(f"{name} must have shape [batch, heads, blocks]")
     if length > 0:
         needed = (length + DESCALE_BLOCK.value - 1) // DESCALE_BLOCK.value
-        if scale.stride(-1) != 0 and scale.shape[-1] < needed:
+        if not scale.shape[-1] or (scale.stride(-1) != 0 and scale.shape[-1] < needed):
             raise ValueError(f"{name} covers {scale.shape[-1]} blocks, need {needed}")
-    else:
-        pass
 
 
 @wraps(upstream_flash_attn_varlen_func, assigned=(), updated=())
@@ -5166,6 +5164,10 @@ def flash_attn_varlen_func_w8a8(
         raise ValueError("Paged K/V must have shape [pages, page_size, kv_heads, D]")
     if not paged and (k.ndim != 3 or v.ndim != 3):
         raise ValueError("Packed K/V must have shape [total_k, kv_heads, D]")
+    if k.shape != v.shape or k.shape[-1] != q.shape[-1]:
+        raise ValueError("K and V must have matching shapes and share Q's head dim")
+    if k.device != q.device or v.device != q.device:
+        raise ValueError("Q, K and V must be on the same device")
     if seqused_k is not None and (not paged):
         raise NotImplementedError("seqused_k requires paged KV")
     if not paged and cu_seqlens_k is None:
@@ -5174,11 +5176,29 @@ def flash_attn_varlen_func_w8a8(
         raise ValueError("Paged KV requires seqused_k and a rank-2 block_table")
     total, heads, dim = q.shape
     kv_heads = k.shape[-2]
-    if kv_heads == 0 or heads % kv_heads != 0:
+    if not heads or not kv_heads or heads % kv_heads != 0:
         raise ValueError("Query heads must be a positive multiple of KV heads")
+    if cu_seqlens_q.ndim != 1 or cu_seqlens_q.device != q.device:
+        raise ValueError("cu_seqlens_q must be a vector on Q's device")
     batch = cu_seqlens_q.shape[0] - 1
     if batch < 1:
         raise ValueError("cu_seqlens_q must contain at least one sequence")
+    # Kernels index length vectors and logical pages with unit stride.
+    cu_seqlens_q = cu_seqlens_q.contiguous()
+    if paged:
+        if seqused_k.shape != (batch,) or seqused_k.device != q.device:
+            raise ValueError("seqused_k must have one length per batch on Q's device")
+        if block_table.shape[0] != batch or block_table.device != q.device:
+            raise ValueError("block_table must have one row per batch on Q's device")
+        if k.shape[1] == 0:
+            raise ValueError("KV page size must be positive")
+        seqused_k = seqused_k.contiguous()
+        if block_table.stride(1) != 1:
+            block_table = block_table.contiguous()
+    else:
+        if cu_seqlens_k.shape != (batch + 1,) or cu_seqlens_k.device != q.device:
+            raise ValueError("cu_seqlens_k must match cu_seqlens_q on Q's device")
+        cu_seqlens_k = cu_seqlens_k.contiguous()
     group = heads // kv_heads
     page = k.shape[1] if paged else 1
     if out is None:

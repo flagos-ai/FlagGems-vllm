@@ -629,6 +629,45 @@ def test_paged_long_query_empty_kv():
     )
 
 
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend", reason="Ascend KV addressing"
+)
+def test_ascend_strided_page_table():
+    device = flaggems_vllm.device
+    q = torch.zeros((1, 8, 128), device=device, dtype=torch.int8)
+    k = torch.zeros((2, 16, 2, 128), device=device, dtype=torch.int8)
+    v = torch.zeros_like(k)
+    v[1].fill_(2)
+    cu = torch.tensor([0, 1], device=device, dtype=torch.int32)
+    used = torch.tensor([32], device=device, dtype=torch.int32)
+    # Indexing the storage with unit stride would read page zero twice.
+    table = torch.tensor([[0, 0, 1, 0]], device=device, dtype=torch.int32)[:, ::2]
+    scale = torch.ones((1, 8, 1), device=device, dtype=torch.float32)
+    result = flaggems_vllm.flash_attn_varlen_func_w8a8(
+        q,
+        k,
+        v,
+        1,
+        cu,
+        32,
+        seqused_k=used,
+        block_table=table,
+        q_descale=scale,
+        k_descale=scale[:, :2],
+        v_descale=scale[:, :2],
+    )
+    # Equal logits give the mean of the two equally sized pages.
+    gems_assert_equal(result, torch.ones_like(result))
+
+
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend KV layout")
+def test_ascend_rejects_mismatched_kv():
+    q = torch.empty((1, 2, 64), device=flaggems_vllm.device, dtype=torch.int8)
+    cu = torch.tensor([0, 1], device=q.device, dtype=torch.int32)
+    with pytest.raises(ValueError, match="matching shapes"):
+        flaggems_vllm.flash_attn_varlen_func_w8a8(q, q, q[:, :1], 1, cu, 1, cu)
+
+
 @pytest.mark.flash_attn_varlen_func_w8a8
 @pytest.mark.parametrize("strided", [False, True])
 def test_paged_unused_cache_and_table_slots(strided):
