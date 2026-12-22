@@ -136,10 +136,16 @@ from flaggems_vllm.runtime.backend._hygon.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._hygon.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._hygon.ops.matmul_persistent import matmul_persistent
 from flaggems_vllm.runtime.backend._hygon.ops.megagate import megagate
+from flaggems_vllm.runtime.backend._hygon.ops.megamhc import (
+    create_mega_mhc_workspace,
+    mega_mhc,
+    mega_mhc_prepare,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.megamoe import (
     megamoe_int8,
     prepare_megamoe_int8,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.megapreattention import megapreattention
 from flaggems_vllm.runtime.backend._hygon.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._hygon.ops.mhc_shifted_post_pre import (
     mhc_shifted_post_pre,
@@ -176,6 +182,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.silu_and_mul_quant import (
     silu_and_mul_quant,
     silu_and_mul_quant_out,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.silu_mul_per_token_group_quant_fp8_colmajor import (
+    silu_mul_per_token_group_quant_fp8_colmajor,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
     split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
 )
@@ -207,6 +216,7 @@ __all__ = [
     "chunk_kda_fwd_intra_token_parallel",
     "compute_topk_scores",
     "cooperative_topk",
+    "create_mega_mhc_workspace",
     "deep_gemm_fp8_o_proj",
     "dsv41_o_proj",
     "flash_mla",
@@ -251,9 +261,12 @@ __all__ = [
     "mamba_mixer",
     "marlin_gemm",
     "matmul_persistent",
+    "mega_mhc",
+    "mega_mhc_prepare",
     "megagate",
     "megamoe_fp8",
     "megamoe_int8",
+    "megapreattention",
     "mhc_pre_broadcast",
     "mhc_shifted_post_pre",
     "moe_permute",
@@ -277,6 +290,7 @@ __all__ = [
     "scatter_conv_state",
     "silu_and_mul_quant",
     "silu_and_mul_quant_out",
+    "silu_mul_per_token_group_quant_fp8_colmajor",
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
     "swiglu",

@@ -91,7 +91,14 @@ class ModelSourceTests(unittest.TestCase):
         self.assertEqual(manifest["schema_version"], 1)
         self.assertEqual(
             set(manifest["packages"]),
-            {"hygon-bw", "metax-c550", "mthreads-s5000", "nvidia-h20", "thead-zw810e"},
+            {
+                "huawei-ascend910-9382",
+                "hygon-bw",
+                "metax-c550",
+                "mthreads-s5000",
+                "nvidia-h20",
+                "thead-zw810e",
+            },
         )
         for platform, package in manifest["packages"].items():
             for version, item in package["versions"].items():
