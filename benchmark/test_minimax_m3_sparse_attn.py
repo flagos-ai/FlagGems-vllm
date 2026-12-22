@@ -35,7 +35,8 @@ native = pytest.importorskip(
 
 pytestmark = [
     pytest.mark.skipif(
-        flaggems_vllm.vendor_name != "nvidia" or not torch.cuda.is_available(),
+        (flaggems_vllm.vendor_name != "nvidia" or not torch.cuda.is_available())
+        and flaggems_vllm.vendor_name != "enflame",
         reason="requires an NVIDIA GPU",
     ),
     # The module imports on older vLLM too, so importorskip above is not
@@ -45,7 +46,7 @@ pytestmark = [
         reason="installed vLLM operator predates the packed 4D KV layout",
     ),
     pytest.mark.skipif(
-        not _msa_is_available(),
+        not _msa_is_available() and flaggems_vllm.vendor_name != "enflame",
         reason="requires FlagAttention (flag_attn)",
     ),
 ]

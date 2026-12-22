@@ -13,6 +13,7 @@
 # limitations under the License.
 
 """Prepared KDA H oracle: explicit native BF16 boundaries, V-first state."""
+
 import pytest
 import torch
 
@@ -21,7 +22,10 @@ import flaggems_vllm as gems
 from . import accuracy_utils as utils
 from .conftest import QUICK_MODE
 
-pytestmark = pytest.mark.skipif(gems.vendor_name != "ascend", reason="Ascend only")
+pytestmark = pytest.mark.skipif(
+    gems.vendor_name != "ascend" and gems.vendor_name != "enflame",
+    reason="Ascend only",
+)
 
 
 def make_inputs(lengths=(65, 127), heads=2):
@@ -156,6 +160,10 @@ def test_h_rejects_unsupported(invalid):
 
 
 @pytest.mark.chunk_kda_fwd_h
+@pytest.mark.skipif(
+    gems.vendor_name == "enflame",
+    reason="Ascend NPU graph replay API (torch.npu) is unavailable on enflame",
+)
 def test_h_changed_input_graph_replay():
     args, kw = make_inputs((65, 127))
     gems.chunk_kda_fwd_h(*args, **kw)
