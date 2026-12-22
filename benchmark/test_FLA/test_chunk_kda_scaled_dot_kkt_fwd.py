@@ -24,6 +24,13 @@ spec = importlib.util.spec_from_file_location(
 workload = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(workload)
 
+# Only these measured bindings use the bounded native search. Custom and
+# comprehensive-only shapes retain the provider's original configuration list.
+_NATIVE_PROFILE_SHAPES = {
+    (1, 65, 4, 128, 64),
+    (1, 513, 4, 128, 64, 17, 0, 64, 432),
+}
+
 
 def _adapt_native_op(op):
     """Adapt the resolved native vLLM op to the workload's calling convention.
@@ -112,7 +119,10 @@ class ChunkKDAScaledDotKKTFwdBenchmark(Benchmark):
         )
         if not gems_only and not Config.query:
             try:
-                self.native_op = workload.native(gems.vendor_name)
+                native_op = workload.native(gems.vendor_name)
+                if gems.vendor_name == "enflame":
+                    native_op = _adapt_native_op(native_op)
+                self.native_op = native_op
                 self.native_reason = workload.NATIVE_UNAVAILABLE_REASON
                 if self.native_op is self.gems_op:
                     self.native_op = None
@@ -199,7 +209,7 @@ class ChunkKDAScaledDotKKTFwdBenchmark(Benchmark):
 
 @pytest.mark.chunk_kda_scaled_dot_kkt_fwd
 def test_chunk_kda_scaled_dot_kkt_fwd_perf():
-    # enflame-only gate (calibrated 2026-11-20): the vLLM import chain
+    # enflame-only gate (2026-11-20 decision): the vLLM import chain
     # (vllm.config -> transformers.audio_utils -> torchaudio) can raise OSError
     # from a broken torchaudio/torch c10 ABI pairing in addition to ImportError,
     # neither of which is an op defect. Degrade to latency-only metrics

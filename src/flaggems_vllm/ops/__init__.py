@@ -172,6 +172,9 @@ from flaggems_vllm.ops.fused_moe import (
 from flaggems_vllm.ops.fused_moe_lora import fused_moe_lora
 from flaggems_vllm.ops.geglu import dgeglu, geglu
 from flaggems_vllm.ops.gelu_and_mul import gelu_and_mul
+from flaggems_vllm.ops.gemma4_fused_routing_kernel_triton import (
+    gemma4_fused_routing_kernel_triton,
+)
 from flaggems_vllm.ops.gemma_rms_norm import gemma_rms_norm
 from flaggems_vllm.ops.input_batch import get_num_sampled_and_rejected
 from flaggems_vllm.ops.grouped_topk import grouped_topk
@@ -201,6 +204,7 @@ from flaggems_vllm.ops.mhc import (
 )
 from flaggems_vllm.ops.min_p import apply_min_p
 from flaggems_vllm.ops.ple_gate import ple_gate
+from flaggems_vllm.ops.dsv4_topk import dsv4_topk
 from flaggems_vllm.ops.qwen4 import (
     NULL_BLOCK_ID,
     grouped_gemma_rmsnorm,
@@ -231,6 +235,7 @@ from flaggems_vllm.ops.qwen4 import (
     qwen4_vendor_store_qsa_rows,
     qsa_prepare,
     qsa_select_paged_decode,
+    qsa_select_paged_prefill,
 )
 from flaggems_vllm.ops.lora_shrink import lora_shrink
 from flaggems_vllm.ops.minimax_m3_sparse_attn import (
@@ -291,6 +296,9 @@ from flaggems_vllm.ops.silu_and_mul_with_clamp import (
 from flaggems_vllm.ops.silu_and_mul_quant import (
     silu_and_mul_quant,
     silu_and_mul_quant_out,
+)
+from flaggems_vllm.ops.silu_mul_per_token_group_quant_fp8_colmajor import (
+    silu_mul_per_token_group_quant_fp8_colmajor,
 )
 from flaggems_vllm.ops.skip_layernorm import skip_layer_norm
 from flaggems_vllm.ops.sparse_attention import sparse_attn_triton
@@ -434,6 +442,7 @@ __all__ = [
     "draft_watermarking_mask",
     "dreglu",
     "dsv41_o_proj",
+    "dsv4_topk",
     "dswiglu",
     "expand_pools_and_append_tail",
     "flash_attention_forward",
@@ -500,6 +509,7 @@ __all__ = [
     "gdn_w8a16",
     "geglu",
     "gelu_and_mul",
+    "gemma4_fused_routing_kernel_triton",
     "gemma_rms_norm",
     "GemmReduceScatterConfig",
     "get_moe_permute_scratch",
@@ -588,6 +598,7 @@ __all__ = [
     "qsa_mqa_paged",
     "qsa_prepare",
     "qsa_select_paged_decode",
+    "qsa_select_paged_prefill",
     "qsa_sparse_paged_attention",
     "qsa_store_cache_rows",
     "qsa_store_kv_cache_rows",
@@ -625,6 +636,7 @@ __all__ = [
     "silu_and_mul_quant_out",
     "silu_and_mul_with_clamp",
     "silu_and_mul_with_clamp_out",
+    "silu_mul_per_token_group_quant_fp8_colmajor",
     "skip_layer_norm",
     "sparse_attn_triton",
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
@@ -665,6 +677,7 @@ if _runtime.device.vendor_name == "hygon":
     from flaggems_vllm.runtime.backend._hygon.ops import attention as hygon_attention
     from flaggems_vllm.runtime.backend._hygon.ops import (
         int8_einsum,
+        megapreattention,
         w8a8_block_int8_bmm,
     )
 
@@ -672,6 +685,7 @@ if _runtime.device.vendor_name == "hygon":
     __all__ += [
         "flash_attn_varlen_func_w8a8_int8",
         "int8_einsum",
+        "megapreattention",
         "w8a8_block_int8_bmm",
     ]
 

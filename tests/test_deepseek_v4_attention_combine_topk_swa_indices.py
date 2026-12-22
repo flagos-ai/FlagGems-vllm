@@ -153,6 +153,12 @@ def test_combine_topk_swa_indices_accuracy(
     reason=f"requires an available {device} device and vLLM's implementation",
 )
 def test_combine_topk_swa_indices_vllm_accuracy():
+    if flaggems_vllm.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU grid.y limit is 255; the installed vLLM reference "
+            "combine_topk_swa_indices launches grid.y=256 and raises "
+            "OutOfResources"
+        )
     topk_indices = torch.tensor(
         [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]],
         device=device,

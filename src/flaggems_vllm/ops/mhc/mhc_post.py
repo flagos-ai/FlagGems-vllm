@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import enum
 import logging
+import os
 from functools import lru_cache
 
 import torch
@@ -39,6 +40,12 @@ import triton
 import triton.language as tl
 
 logger = logging.getLogger(__name__)
+
+# Bucket the mhc_post autotune key by token count. Rollback:
+# VLLM_FL_MHC_POST_TOKEN_BUCKET=0 forces a single shared bucket (old key behavior).
+_MHC_POST_TOKEN_BUCKET = os.environ.get(
+    "VLLM_FL_MHC_POST_TOKEN_BUCKET", "1"
+).lower() not in ("0", "false", "no")
 
 _HC_MULT4_AUTOTUNE_CONFIG = [
     # Small BLOCK_H: many programs, good for latency hiding
@@ -137,7 +144,7 @@ def _npu_grid_prune(configs, nargs, **kwargs):
 
 @triton.autotune(
     configs=_HC_MULT4_AUTOTUNE_CONFIG,
-    key=["H"],
+    key=["H", "num_tokens_bucket"],
     prune_configs_by={"early_config_prune": _npu_grid_prune},
 )
 @triton.jit
@@ -150,6 +157,7 @@ def mhc_post_kernel_hc_mult_4(
     a_stride_n,  # comb_res_mix stride over N
     a_stride_j,  # comb_res_mix stride over residual-stream dim j
     a_stride_i,  # comb_res_mix stride over output-stream dim i
+    num_tokens_bucket,  # autotune key only
     H: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
@@ -223,7 +231,7 @@ def mhc_post_kernel_hc_mult_4(
 
 @triton.autotune(
     configs=_GENERIC_AUTOTUNE_CONFIG,
-    key=["H", "HC"],
+    key=["H", "HC", "num_tokens_bucket"],
     prune_configs_by={"early_config_prune": _npu_grid_prune},
 )
 @triton.jit
@@ -236,6 +244,7 @@ def mhc_post_kernel_generic(
     a_stride_n,  # comb_res_mix stride over N
     a_stride_j,  # comb_res_mix stride over residual-stream dim j
     a_stride_i,  # comb_res_mix stride over output-stream dim i
+    num_tokens_bucket,  # autotune key only
     H: tl.constexpr,
     HC: tl.constexpr,
     BLOCK_H: tl.constexpr,
@@ -292,6 +301,14 @@ class MixLayout(enum.Enum):
 
     NATURAL = "natural"
     TRANSPOSED = "transposed"
+
+
+def _mhc_post_token_bucket(num_tokens: int) -> int:
+    if num_tokens <= 64:
+        return 1
+    if num_tokens <= 512:
+        return 2
+    return 3
 
 
 @lru_cache(maxsize=1)
@@ -381,6 +398,7 @@ def mhc_post(
     # across representations).
     st = comb_res_mix.stride()
     a_sn = st[0]
+    num_tokens_bucket = _mhc_post_token_bucket(N) if _MHC_POST_TOKEN_BUCKET else 1
     # Map stored mix onto the kernel's (j, i) coefficient indices:
     # TRANSPOSED stores mix[t, j, i]; NATURAL stores mix[t, i, j].
     a_sj, a_si = (st[2], st[1]) if mix_layout is MixLayout.NATURAL else (st[1], st[2])
@@ -417,7 +435,7 @@ def mhc_post(
                 mhc_post_hc4_tokloop(a, b, c, d, out, a_sn, a_sj, a_si, H)
             else:
                 mhc_post_kernel_hc_mult_4[grid_specialized](
-                    a, b, c, d, out, a_sn, a_sj, a_si, H=H
+                    a, b, c, d, out, a_sn, a_sj, a_si, num_tokens_bucket, H=H
                 )
         finally:
             if _has_aabs:
@@ -428,7 +446,7 @@ def mhc_post(
             return (N, hc, triton.cdiv(H, META["BLOCK_H"]))
 
         mhc_post_kernel_generic[grid_generic](
-            a, b, c, d, out, a_sn, a_sj, a_si, H=H, HC=hc
+            a, b, c, d, out, a_sn, a_sj, a_si, num_tokens_bucket, H=H, HC=hc
         )
     return out
 
