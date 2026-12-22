@@ -300,6 +300,7 @@ def _single_kernel(
     WARPS: tl.constexpr,
     USE_TLE: tl.constexpr,
     HEADS_PER_TILE: tl.constexpr,
+    GROUP_M: tl.constexpr,
     DYNAMIC_COMPUTE: tl.constexpr,
     STAGES: tl.constexpr,
 ):
@@ -407,9 +408,16 @@ def _single_kernel(
                 else:
                     owner = (rank + stage) % TP
                     task = position
-                # Adjacent CTAs share a weight tile across rows.
-                shard_row = (task % M_TILES) * BM
-                packed_head = task // M_TILES * HEADS_PER_TILE
+                # Finish all head pairs on a group of ready rows before
+                # moving to later chunks. Adjacent CTAs still share weights.
+                if PAIR_KV and GROUP_M > 0:
+                    pairs: tl.constexpr = PACKED_HEADS // 2
+                    row_group = task // (GROUP_M * pairs)
+                    shard_row = (row_group * GROUP_M + task % GROUP_M) * BM
+                    packed_head = task // GROUP_M % pairs * 2
+                else:
+                    shard_row = (task % M_TILES) * BM
+                    packed_head = task // M_TILES * HEADS_PER_TILE
                 if PAIR_KV:
                     pair = packed_head // 2
                     packed_head = tl.where(pair < Q_HEADS, packed_head, Q_HEADS + pair)
@@ -595,6 +603,7 @@ class _Plan:
     warps: int
     use_tle: bool
     heads_per_tile: int
+    group_m: int
     chunk_rows: int
     padded_rows: int
     comm: int
@@ -624,11 +633,18 @@ def _plan_for_shape(local_tokens, hidden_size, tp, packed_heads, aligned, has_tl
         has_tle and large_tile and tp in (2, 4) and local_tokens % 128 == 0
     )
     programs = 60
+    group_m = 0
     if dynamic_compute:
         block_m, block_k, warps = 128, 64, 8
-        # Four senders leave more MPs for short projections. Long TP4
-        # shards need more fan-out bandwidth to feed the remote queue.
-        chunk_rows, comm_limit = 128, 16 if tp == 4 and local_tokens >= 4096 else 4
+        # TP4 interleaves three peers per row. A smaller group limits the
+        # active set of remote chunks and lets four senders feed the queue.
+        tiles_per_group = 8 if tp == 4 else 32
+        group_rows = block_m * tiles_per_group
+        if local_tokens > group_rows and local_tokens % group_rows == 0:
+            group_m = tiles_per_group
+        # Keep the original fan-out for long shards with a partial group.
+        chunk_rows = 128
+        comm_limit = 16 if tp == 4 and local_tokens >= 4096 and not group_m else 4
     elif large_tile:
         block_m, block_k, warps = 64, 128, 8
         chunk_rows, comm_limit, compute_limit = 128, 16, 104
@@ -654,6 +670,7 @@ def _plan_for_shape(local_tokens, hidden_size, tp, packed_heads, aligned, has_tl
         warps,
         use_tle,
         heads_per_tile,
+        group_m,
         chunk_rows,
         padded_rows,
         comm,
@@ -1097,6 +1114,7 @@ def megapreattention(
             warps,
             use_tle,
             plan.heads_per_tile,
+            plan.group_m,
             plan.dynamic_compute,
             2 if pipelined else 1,
         )

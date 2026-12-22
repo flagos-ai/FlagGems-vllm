@@ -3151,9 +3151,12 @@ else:
             (2, 4096, (2048, 16, 2), "mccl", False),
             (2, 8192, (5120, 24, 4), "gloo", False),
             (2, 16384, (2048, 16, 2), "gloo", True),
+            (2, 32768, (5120, 24, 4), "mccl", False),
             (4, 8192, (2048, 16, 2), "mccl", False),
             (4, 16384, (2048, 16, 2), "gloo", False),
             (4, 16384, (5120, 24, 4), "gloo", True),
+            (4, 16896, (2048, 16, 2), "gloo", False),  # 33 row tiles per rank
+            (4, 32768, (5120, 24, 4), "mccl", False),
         ],
     )
     def test_megapreattention_musa_single_kernel(tp, tokens, model_dims, backend, edge):
