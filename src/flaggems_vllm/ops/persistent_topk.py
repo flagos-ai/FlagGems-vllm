@@ -3312,7 +3312,7 @@ def _histogram_4096_topk(
                 other=BLOCK_SIZE * ELEMS_PER_THREAD,
             )
             target_score1 = tl.load(
-                s_tie_score_ptr + tl.arange(0, WARP_SIZE),
+                s_tie_score_ptr + WARP_SIZE + tl.arange(0, WARP_SIZE),
                 mask=(tl.arange(0, WARP_SIZE) + WARP_SIZE) < num_ties,
                 other=float("-inf"),
             )
