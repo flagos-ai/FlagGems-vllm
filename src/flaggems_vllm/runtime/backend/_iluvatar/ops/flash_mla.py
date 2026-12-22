@@ -2433,6 +2433,7 @@ def flash_mla(
     dv,
     causal,
 ):
+    logger.debug("GEMS_ILUVATAR FLASH_MLA")
     # TLE-lite: TCU shared memory + fused TLE async copy, without tle.pipe /
     # warp-specialize.  This is the stable default for supported decode shapes.
     if _force_triton_flash_mla():
