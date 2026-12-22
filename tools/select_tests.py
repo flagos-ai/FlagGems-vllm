@@ -91,13 +91,7 @@ FULL_BENCHMARK_TRIGGER_FILES = {
 
 MTHREADS_MEGAGATE_SOURCES = (
     "megagate.py",
-    "_megagate_dsv32.mu",
-    "_megagate_dsv32_route.h",
-    "_megagate_dsv4.mu",
-    "_megagate_native.py",
-    "_megagate_projection.h",
-    "_megagate_qwen2048.mu",
-    "_megagate_qwen4096.mu",
+    "_megagate_tle.py",
 )
 
 THEAD_MEGAPREATTENTION_SOURCES = (

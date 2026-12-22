@@ -16,9 +16,10 @@
 """Compare MegaGate with vLLM GateLinear and the model's MUSA router.
 
 Use --mode cudagraph for one operator per MUSA graph replay. Both modes time
-the same 50 trace shapes with identical weights and inputs. GateLinear produces
-BF16 logits on MUSA, including for DeepSeek V4 Flash. The latter's MegaGate
-accuracy tests use the separate FP32 projection reference.
+the same 50 trace shapes with identical weights and inputs. Both paths round
+projection logits to BF16 before routing. For DeepSeek V4 Flash this follows
+vLLM-MUSA's biased, non-hash FusedMoE path, where the sqrt-softplus router
+widens the BF16 logits to FP32 internally.
 """
 
 import json
@@ -163,7 +164,10 @@ def test_megagate_mthreads(profile, tokens, gate_linear):
         / spec.hidden**0.5
     )
     bias = (
-        torch.randn((spec.experts,), device="musa", generator=generator) * 0.1
+        torch.randn(
+            (spec.experts,), device="musa", dtype=torch.float32, generator=generator
+        )
+        * 0.1
         if spec.uses_correction_bias
         else None
     )
@@ -182,6 +186,9 @@ def test_megagate_mthreads(profile, tokens, gate_linear):
     context.prepare(x, weight, bias)
     # Time both paths with the addresses used after prepare.
     x = x.clone()
+    # Check the real GateLinear output before timing, without adding a cast.
+    logits_dtype = gate(x).dtype
+    assert logits_dtype == torch.bfloat16, f"{profile} logits have dtype {logits_dtype}"
 
     def baseline():
         logits = gate(x)
@@ -224,6 +231,7 @@ def test_megagate_mthreads(profile, tokens, gate_linear):
                 "tokens": tokens,
                 "seed": seed,
                 "mode": "graph" if graph_mode else "eager",
+                "projection_logits_dtype": str(logits_dtype),
                 "baseline_us": baseline_us,
                 "candidate_us": candidate_us,
                 "speedup": baseline_us / candidate_us,

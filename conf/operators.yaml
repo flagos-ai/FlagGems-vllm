@@ -2412,7 +2412,7 @@ ops:
   description: |
     Fuses BF16 router projection and model-specific DeepSeek/Qwen top-k
     routing in one kernel launch on NVIDIA Hopper (TLE) and Moore Threads
-    MP31 (MUSA).
+    MP31 (TLE).
   for:
     - None
   labels:

@@ -24,8 +24,6 @@ import torch
 
 from flaggems_vllm.runtime import torch_device_fn
 
-from . import _megagate_native
-
 
 class UnpreparedShapeError(RuntimeError):
     """The context has no prepared runner for the requested device and shape."""
@@ -176,7 +174,7 @@ def _validate(profile, x, gate_weight, correction_bias, routed_scaling_factor):
 class MegaGateContext:
     """Track prepared MUSA devices and exact token counts for one profile."""
 
-    def __init__(self, *, profile: str = _DSV32.name) -> None:
+    def __init__(self, *, profile: str = _DSV4.name) -> None:
         if profile not in PROFILES:
             raise NotImplementedError(f"MUSA MegaGate supports {tuple(PROFILES)}")
         self._profile_spec = PROFILES[profile]
@@ -226,9 +224,10 @@ class MegaGateContext:
             if torch_device_fn.get_device_capability(device) != (3, 1):
                 raise NotImplementedError("MUSA MegaGate requires MP31")
             with torch_device_fn.device(device):
-                runner = _megagate_native.Prepared(
-                    x, gate_weight, correction_bias, self._profile_spec.topk
-                )
+                # Keep the MP31 TLE imports out of other vendors' test collection.
+                from ._megagate_tle import Prepared
+
+                runner = Prepared(x, gate_weight, correction_bias, self._profile_spec)
             self._prepared[key] = runner
 
     def clear_cached_descriptors(self) -> None:
@@ -242,7 +241,7 @@ class MegaGateContext:
             self._prepared.clear()
 
 
-def create_megagate_context(*, profile: str = _DSV32.name) -> MegaGateContext:
+def create_megagate_context(*, profile: str = _DSV4.name) -> MegaGateContext:
     """Create a caller-owned context for one admitted MUSA MegaGate profile."""
     return MegaGateContext(profile=profile)
 
