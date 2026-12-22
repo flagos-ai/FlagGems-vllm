@@ -16,6 +16,102 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm import runtime
+from flaggems_vllm.utils.triton_version_utils import has_tle_range_reorder
+
+# Use tle.range only on mthreads; other backends fall back to tl.range with the
+# same unroll schedule.
+if runtime.device.vendor_name == "mthreads" and has_tle_range_reorder(3, 6, 0):
+    import triton.experimental.tle.language as tle
+
+    _HAS_REORDER_LOOP_LOADS = True
+else:
+    tle = None
+    _HAS_REORDER_LOOP_LOADS = False
+
+_LOOP_UNROLL = tl.constexpr(4)
+
+
+@triton.jit
+def _sinkhorn_step_hcmult_4(
+    cm_00,
+    cm_01,
+    cm_02,
+    cm_03,
+    cm_10,
+    cm_11,
+    cm_12,
+    cm_13,
+    cm_20,
+    cm_21,
+    cm_22,
+    cm_23,
+    cm_30,
+    cm_31,
+    cm_32,
+    cm_33,
+):
+    inv_rs0 = 1.0 / (cm_00 + cm_01 + cm_02 + cm_03 + 1e-6)
+    inv_rs1 = 1.0 / (cm_10 + cm_11 + cm_12 + cm_13 + 1e-6)
+    inv_rs2 = 1.0 / (cm_20 + cm_21 + cm_22 + cm_23 + 1e-6)
+    inv_rs3 = 1.0 / (cm_30 + cm_31 + cm_32 + cm_33 + 1e-6)
+    cm_00 *= inv_rs0
+    cm_01 *= inv_rs0
+    cm_02 *= inv_rs0
+    cm_03 *= inv_rs0
+    cm_10 *= inv_rs1
+    cm_11 *= inv_rs1
+    cm_12 *= inv_rs1
+    cm_13 *= inv_rs1
+    cm_20 *= inv_rs2
+    cm_21 *= inv_rs2
+    cm_22 *= inv_rs2
+    cm_23 *= inv_rs2
+    cm_30 *= inv_rs3
+    cm_31 *= inv_rs3
+    cm_32 *= inv_rs3
+    cm_33 *= inv_rs3
+
+    inv_cs0 = 1.0 / (cm_00 + cm_10 + cm_20 + cm_30 + 1e-6)
+    inv_cs1 = 1.0 / (cm_01 + cm_11 + cm_21 + cm_31 + 1e-6)
+    inv_cs2 = 1.0 / (cm_02 + cm_12 + cm_22 + cm_32 + 1e-6)
+    inv_cs3 = 1.0 / (cm_03 + cm_13 + cm_23 + cm_33 + 1e-6)
+    cm_00 *= inv_cs0
+    cm_01 *= inv_cs1
+    cm_02 *= inv_cs2
+    cm_03 *= inv_cs3
+    cm_10 *= inv_cs0
+    cm_11 *= inv_cs1
+    cm_12 *= inv_cs2
+    cm_13 *= inv_cs3
+    cm_20 *= inv_cs0
+    cm_21 *= inv_cs1
+    cm_22 *= inv_cs2
+    cm_23 *= inv_cs3
+    cm_30 *= inv_cs0
+    cm_31 *= inv_cs1
+    cm_32 *= inv_cs2
+    cm_33 *= inv_cs3
+
+    return (
+        cm_00,
+        cm_01,
+        cm_02,
+        cm_03,
+        cm_10,
+        cm_11,
+        cm_12,
+        cm_13,
+        cm_20,
+        cm_21,
+        cm_22,
+        cm_23,
+        cm_30,
+        cm_31,
+        cm_32,
+        cm_33,
+    )
+
 
 @triton.jit
 def mhc_split_sinkhorn_kernel_hcmult_4(
@@ -28,6 +124,7 @@ def mhc_split_sinkhorn_kernel_hcmult_4(
     num_tokens,
     BLOCK_N: tl.constexpr,
     SINKHORN_ITERS: tl.constexpr,
+    USE_TLE_RANGE: tl.constexpr,
 ):
     """Vectorized kernel for HC_MULT=4."""
     pid = tl.program_id(0)
@@ -169,48 +266,88 @@ def mhc_split_sinkhorn_kernel_hcmult_4(
     cm_23 *= inv_cs3
     cm_33 *= inv_cs3
 
-    for _ in range(SINKHORN_ITERS - 1):
-        inv_rs0 = 1.0 / (cm_00 + cm_01 + cm_02 + cm_03 + 1e-6)
-        inv_rs1 = 1.0 / (cm_10 + cm_11 + cm_12 + cm_13 + 1e-6)
-        inv_rs2 = 1.0 / (cm_20 + cm_21 + cm_22 + cm_23 + 1e-6)
-        inv_rs3 = 1.0 / (cm_30 + cm_31 + cm_32 + cm_33 + 1e-6)
-        cm_00 *= inv_rs0
-        cm_01 *= inv_rs0
-        cm_02 *= inv_rs0
-        cm_03 *= inv_rs0
-        cm_10 *= inv_rs1
-        cm_11 *= inv_rs1
-        cm_12 *= inv_rs1
-        cm_13 *= inv_rs1
-        cm_20 *= inv_rs2
-        cm_21 *= inv_rs2
-        cm_22 *= inv_rs2
-        cm_23 *= inv_rs2
-        cm_30 *= inv_rs3
-        cm_31 *= inv_rs3
-        cm_32 *= inv_rs3
-        cm_33 *= inv_rs3
-
-        inv_cs0 = 1.0 / (cm_00 + cm_10 + cm_20 + cm_30 + 1e-6)
-        inv_cs1 = 1.0 / (cm_01 + cm_11 + cm_21 + cm_31 + 1e-6)
-        inv_cs2 = 1.0 / (cm_02 + cm_12 + cm_22 + cm_32 + 1e-6)
-        inv_cs3 = 1.0 / (cm_03 + cm_13 + cm_23 + cm_33 + 1e-6)
-        cm_00 *= inv_cs0
-        cm_01 *= inv_cs1
-        cm_02 *= inv_cs2
-        cm_03 *= inv_cs3
-        cm_10 *= inv_cs0
-        cm_11 *= inv_cs1
-        cm_12 *= inv_cs2
-        cm_13 *= inv_cs3
-        cm_20 *= inv_cs0
-        cm_21 *= inv_cs1
-        cm_22 *= inv_cs2
-        cm_23 *= inv_cs3
-        cm_30 *= inv_cs0
-        cm_31 *= inv_cs1
-        cm_32 *= inv_cs2
-        cm_33 *= inv_cs3
+    if USE_TLE_RANGE:
+        for _ in tle.range(
+            0,
+            SINKHORN_ITERS - 1,
+            loop_unroll_factor=_LOOP_UNROLL,
+        ):
+            (
+                cm_00,
+                cm_01,
+                cm_02,
+                cm_03,
+                cm_10,
+                cm_11,
+                cm_12,
+                cm_13,
+                cm_20,
+                cm_21,
+                cm_22,
+                cm_23,
+                cm_30,
+                cm_31,
+                cm_32,
+                cm_33,
+            ) = _sinkhorn_step_hcmult_4(
+                cm_00,
+                cm_01,
+                cm_02,
+                cm_03,
+                cm_10,
+                cm_11,
+                cm_12,
+                cm_13,
+                cm_20,
+                cm_21,
+                cm_22,
+                cm_23,
+                cm_30,
+                cm_31,
+                cm_32,
+                cm_33,
+            )
+    else:
+        for _ in tl.range(
+            0,
+            SINKHORN_ITERS - 1,
+            loop_unroll_factor=_LOOP_UNROLL,
+        ):
+            (
+                cm_00,
+                cm_01,
+                cm_02,
+                cm_03,
+                cm_10,
+                cm_11,
+                cm_12,
+                cm_13,
+                cm_20,
+                cm_21,
+                cm_22,
+                cm_23,
+                cm_30,
+                cm_31,
+                cm_32,
+                cm_33,
+            ) = _sinkhorn_step_hcmult_4(
+                cm_00,
+                cm_01,
+                cm_02,
+                cm_03,
+                cm_10,
+                cm_11,
+                cm_12,
+                cm_13,
+                cm_20,
+                cm_21,
+                cm_22,
+                cm_23,
+                cm_30,
+                cm_31,
+                cm_32,
+                cm_33,
+            )
 
     co = offs * 16
     tl.store(comb_ptr + co + 0, cm_00, mask=mask)
@@ -232,6 +369,33 @@ def mhc_split_sinkhorn_kernel_hcmult_4(
 
 
 @triton.jit
+def _sinkhorn_step_generic(
+    comb_ptr,
+    comb_base,
+    HC_MULT: tl.constexpr,
+):
+    for row in tl.static_range(HC_MULT):
+        row_sum = 0.0
+        for col in tl.static_range(HC_MULT):
+            ptr = comb_ptr + comb_base + row * HC_MULT + col
+            row_sum += tl.load(ptr)
+        inv_row_sum = 1.0 / (row_sum + 1e-6)
+        for col in tl.static_range(HC_MULT):
+            ptr = comb_ptr + comb_base + row * HC_MULT + col
+            tl.store(ptr, tl.load(ptr) * inv_row_sum)
+
+    for col in tl.static_range(HC_MULT):
+        col_sum = 0.0
+        for row in tl.static_range(HC_MULT):
+            ptr = comb_ptr + comb_base + row * HC_MULT + col
+            col_sum += tl.load(ptr)
+        inv_col_sum = 1.0 / (col_sum + 1e-6)
+        for row in tl.static_range(HC_MULT):
+            ptr = comb_ptr + comb_base + row * HC_MULT + col
+            tl.store(ptr, tl.load(ptr) * inv_col_sum)
+
+
+@triton.jit
 def mhc_split_sinkhorn_kernel_generic(
     mixes_ptr,
     hc_scale_ptr,
@@ -243,6 +407,7 @@ def mhc_split_sinkhorn_kernel_generic(
     SINKHORN_ITERS: tl.constexpr,
     HC_MULT: tl.constexpr,
     MIX_HC: tl.constexpr,
+    USE_TLE_RANGE: tl.constexpr,
 ):
     """Generic split+sinkhorn kernel for arbitrary HC_MULT (one token per program)."""
     pid_n = tl.program_id(0)
@@ -306,26 +471,20 @@ def mhc_split_sinkhorn_kernel_generic(
             ptr = comb_ptr + comb_base + row * HC_MULT + col
             tl.store(ptr, tl.load(ptr) * inv_col_sum)
 
-    for _ in range(SINKHORN_ITERS - 1):
-        for row in tl.static_range(HC_MULT):
-            row_sum = 0.0
-            for col in tl.static_range(HC_MULT):
-                ptr = comb_ptr + comb_base + row * HC_MULT + col
-                row_sum += tl.load(ptr)
-            inv_row_sum = 1.0 / (row_sum + 1e-6)
-            for col in tl.static_range(HC_MULT):
-                ptr = comb_ptr + comb_base + row * HC_MULT + col
-                tl.store(ptr, tl.load(ptr) * inv_row_sum)
-
-        for col in tl.static_range(HC_MULT):
-            col_sum = 0.0
-            for row in tl.static_range(HC_MULT):
-                ptr = comb_ptr + comb_base + row * HC_MULT + col
-                col_sum += tl.load(ptr)
-            inv_col_sum = 1.0 / (col_sum + 1e-6)
-            for row in tl.static_range(HC_MULT):
-                ptr = comb_ptr + comb_base + row * HC_MULT + col
-                tl.store(ptr, tl.load(ptr) * inv_col_sum)
+    if USE_TLE_RANGE:
+        for _ in tle.range(
+            0,
+            SINKHORN_ITERS - 1,
+            loop_unroll_factor=_LOOP_UNROLL,
+        ):
+            _sinkhorn_step_generic(comb_ptr, comb_base, HC_MULT)
+    else:
+        for _ in tl.range(
+            0,
+            SINKHORN_ITERS - 1,
+            loop_unroll_factor=_LOOP_UNROLL,
+        ):
+            _sinkhorn_step_generic(comb_ptr, comb_base, HC_MULT)
 
 
 def hc_split_sinkhorn(
@@ -379,6 +538,7 @@ def hc_split_sinkhorn(
                 num_tokens,
                 BLOCK_N=block_n,
                 SINKHORN_ITERS=sinkhorn_iters,
+                USE_TLE_RANGE=_HAS_REORDER_LOOP_LOADS,
                 num_warps=num_warps,
                 num_stages=1,
             )
@@ -401,6 +561,7 @@ def hc_split_sinkhorn(
                 SINKHORN_ITERS=sinkhorn_iters,
                 HC_MULT=hc_mult,
                 MIX_HC=mix_hc,
+                USE_TLE_RANGE=_HAS_REORDER_LOOP_LOADS,
                 num_warps=num_warps,
                 num_stages=1,
             )

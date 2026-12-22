@@ -63,9 +63,20 @@ import triton.language as tl
 
 from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry, libtuner
+from flaggems_vllm.utils.triton_version_utils import has_tle_range_reorder
 
 _FN_PACK_CACHE: dict = {}
 _FN_STRIDE = 32
+_LOOP_UNROLL = tl.constexpr(4)
+_LOOP_REORDER = tl.constexpr(2)
+
+if has_tle_range_reorder(3, 6, 0):
+    import triton.experimental.tle.language as tle
+
+    _HAS_REORDER_LOOP_LOADS = True
+else:
+    tle = None
+    _HAS_REORDER_LOOP_LOADS = False
 
 # The flat token kernel keeps the whole row live in registers; wider rows use
 # the H-streamed loop kernel.  Same boundary the MetaX path measured: H=4095
@@ -645,6 +656,7 @@ def _mhc_shifted_reduce_coeff_mthreads_kernel(
     SINK_EPS: tl.constexpr,
     POST_MULT: tl.constexpr,
     SINK_REPEAT: tl.constexpr,
+    USE_TLE_RANGE: tl.constexpr,
 ):
     """Reduce the split-K partials and build the three coefficient groups."""
     n = tl.program_id(0)
@@ -656,11 +668,31 @@ def _mhc_shifted_reduce_coeff_mthreads_kernel(
     pre = tl.zeros((HC_PAD,), dtype=tl.float32)
     post = tl.zeros((HC_PAD,), dtype=tl.float32)
     comb = tl.zeros((HC_PAD, HC_PAD), dtype=tl.float32)
-    for s in range(split_k):
-        base = (s * num_tokens + n) * MIX_SIZE
-        pre += tl.load(part_ptr + base + idx, mask=valid, other=0.0)
-        post += tl.load(part_ptr + base + HC + idx, mask=valid, other=0.0)
-        comb += tl.load(part_ptr + base + 2 * HC + comb_idx, mask=comb_valid, other=0.0)
+    if USE_TLE_RANGE:
+        for s in tle.range(
+            0,
+            split_k,
+            loop_unroll_factor=_LOOP_UNROLL,
+            reorder=_LOOP_REORDER,
+        ):
+            base = (s * num_tokens + n) * MIX_SIZE
+            pre += tl.load(part_ptr + base + idx, mask=valid, other=0.0)
+            post += tl.load(part_ptr + base + HC + idx, mask=valid, other=0.0)
+            comb += tl.load(
+                part_ptr + base + 2 * HC + comb_idx,
+                mask=comb_valid,
+                other=0.0,
+            )
+    else:
+        for s in tl.range(0, split_k, loop_unroll_factor=_LOOP_UNROLL):
+            base = (s * num_tokens + n) * MIX_SIZE
+            pre += tl.load(part_ptr + base + idx, mask=valid, other=0.0)
+            post += tl.load(part_ptr + base + HC + idx, mask=valid, other=0.0)
+            comb += tl.load(
+                part_ptr + base + 2 * HC + comb_idx,
+                mask=comb_valid,
+                other=0.0,
+            )
 
     rms_inv = tl.rsqrt(tl.load(ssq_ptr + n) / hc_hidden_size + RSUM_EPS)
 
@@ -691,9 +723,23 @@ def _mhc_shifted_reduce_coeff_mthreads_kernel(
     comb = comb / tl.sum(comb, axis=1)[:, None]
     comb = tl.where(comb_valid, comb + SINK_EPS, 0.0)
     comb = comb / (tl.sum(comb, axis=0)[None, :] + SINK_EPS)
-    for _ in range(SINK_REPEAT - 1):
-        comb = comb / (tl.sum(comb, axis=1)[:, None] + SINK_EPS)
-        comb = comb / (tl.sum(comb, axis=0)[None, :] + SINK_EPS)
+    if USE_TLE_RANGE:
+        for _ in tle.range(
+            0,
+            SINK_REPEAT - 1,
+            loop_unroll_factor=_LOOP_UNROLL,
+            reorder=_LOOP_REORDER,
+        ):
+            comb = comb / (tl.sum(comb, axis=1)[:, None] + SINK_EPS)
+            comb = comb / (tl.sum(comb, axis=0)[None, :] + SINK_EPS)
+    else:
+        for _ in tl.range(
+            0,
+            SINK_REPEAT - 1,
+            loop_unroll_factor=_LOOP_UNROLL,
+        ):
+            comb = comb / (tl.sum(comb, axis=1)[:, None] + SINK_EPS)
+            comb = comb / (tl.sum(comb, axis=0)[None, :] + SINK_EPS)
     tl.store(
         comb_out_ptr + n * HC * HC + comb_idx,
         comb,
@@ -1121,6 +1167,7 @@ def mhc_shifted_reduce_coeff_mthreads(
             SINK_EPS=hc_sinkhorn_eps,
             POST_MULT=hc_post_mult_value,
             SINK_REPEAT=sinkhorn_repeat,
+            USE_TLE_RANGE=_HAS_REORDER_LOOP_LOADS,
         ),
     )
     return post_mix, comb_mix, next_pre
