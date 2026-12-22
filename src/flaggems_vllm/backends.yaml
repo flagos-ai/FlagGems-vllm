@@ -55,11 +55,10 @@
 #   flagtree  -> install the `flagtree:` package (default when available)
 #   triton    -> install the `triton:` package
 #   keep      -> leave the environment's existing compiler untouched
-#   unset     -> in `--no-venv` mode: compare installed flagtree against the
-#                backend pin, upgrade if older, otherwise `keep` (set
-#                COMPILER=triton to preserve the image's triton); in venv
-#                mode: flagtree when available, otherwise triton; `keep` if
-#                FlagTree is already present in the venv
+#   unset     -> in `--no-venv` mode: install the backend's flagtree pin if
+#                missing, upgrade if older, and keep the compiler otherwise;
+#                in venv mode: flagtree when available, otherwise triton;
+#                `keep` if FlagTree is already present in the venv
 
 default_backend: nvidia-cuda133
 python: "3.12"
@@ -95,7 +94,8 @@ runtime_deps:
 aliases:
   nvidia: nvidia-cuda133
   ascend: ascend-cann900
-  hygon: hygon-dtk2604
+  hygon: hygon-dtk2610
+  hygon-dtk26.10: hygon-dtk2610
   metax: metax-maca3810
   iluvatar: iluvatar-corex450
   mthreads: mthreads-musa520
@@ -202,8 +202,8 @@ backends:
     flagtree: flagtree==0.7.0+hcu3.6
     vllm_note: >-
       Hygon vLLM is shipped by the vendor image (e.g. the DTK 26.04 vLLM
-      image). Run `tools/setup.sh --no-venv hygon` inside that image, or pass
-      VLLM_PACKAGE=<vendor package>.
+      image). Run `tools/setup.sh --no-venv hygon-dtk2604` inside that image,
+      or pass VLLM_PACKAGE=<vendor package>.
     env_source:
       - /opt/dtk-26.04/env.sh
     env:
@@ -211,6 +211,28 @@ backends:
     deps:
       - torch==2.9.0+das.opt1.dtk2604
       - flash_attn==2.8.3+das.opt1.dtk2604.torch290
+
+  hygon-dtk2610:
+    vendor: hygon
+    python: "3.10"
+    flagtree: flagtree==0.7.1a1+hcu3.6
+    vllm_note: >-
+      Hygon vLLM is shipped by the vendor image (e.g. the DTK 26.10 vLLM
+      image). Run `tools/setup.sh --no-venv hygon` inside that image, or pass
+      VLLM_PACKAGE=<vendor package>.
+    env_source:
+      - /opt/dtk/env.sh
+    env:
+      TRITON_HIP_CLANG_PATH: /opt/dtk/aillvm/bin/clang-22
+    deps:
+      - amdsmi==7.0.2
+      - apex==1.7.0+dtk2610.torch2130.2610221147.gfa848d
+      - flagcx==0.14.1+dtk2610
+      - flash_attn==2.8.4+dtk2610.torch2130.2612011409.g42325a
+      - numpy==1.26.4
+      - torch==2.13.0+dtk2610.2610261432.gefb4e1
+      - torchaudio==2.11.0+dtk2610.torch2130.2610221109.g1da530
+      - torchvision==0.28.0+dtk2610.torch2130.2610212003.gac691b
 
   # ---------------------------------------------------------------------------
   # MetaX (Muxi)

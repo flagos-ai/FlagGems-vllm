@@ -194,6 +194,8 @@ jobs:
       - name: Install FlagGems-vllm into the vendor image
         shell: bash --login -e -o pipefail {0}
         env:
+          # The Hygon CI image uses DTK 26.04.
+          BACKEND: ${{ needs.prepare.outputs.backend == 'hygon' && 'hygon-dtk2604' || needs.prepare.outputs.backend }}
           INSTALL_WITH_SETUP_SH: ${{ needs.prepare.outputs.install_with_setup_sh }}
           COMPILER: ${{ needs.prepare.outputs.compiler }}
           SKIP_BACKEND_TEST_DEPS: "1"

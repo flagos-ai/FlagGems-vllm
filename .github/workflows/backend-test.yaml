@@ -199,7 +199,8 @@ jobs:
         continue-on-error: ${{ inputs.observe_only }}
         shell: bash --login -e -o pipefail {0}
         env:
-          BACKEND: ${{ inputs.backend }}
+          # The Hygon CI image uses DTK 26.04.
+          BACKEND: ${{ inputs.platform == 'hygon' && inputs.backend == 'hygon' && 'hygon-dtk2604' || inputs.backend }}
           INSTALL_WITH_SETUP_SH: ${{ inputs.install_with_setup_sh }}
           COMPILER: ${{ inputs.platform == 'nvidia' && 'triton' || inputs.platform == 'iluvatar' && 'keep' || 'flagtree' }}
           SKIP_BACKEND_TEST_DEPS: "1"
