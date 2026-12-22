@@ -121,6 +121,8 @@ def _make_input(shape, dtype, layout):
     return x
 
 
+# optest reads a function marker for the whole accuracy subprocess.
+@pytest.mark.op_timeout(5400)
 @pytest.mark.per_token_quant_int8
 @pytest.mark.parametrize("seed", utils.FP8_QUANT_SHAPES["SEEDS"])
 @pytest.mark.parametrize("dtype", DTYPES)
