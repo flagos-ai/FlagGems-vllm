@@ -46,42 +46,17 @@ def config(binding, dtype):
 
 
 def native():
-    """Load the CUDA operator used by vLLM's native softplus-sqrt router."""
+    """Resolve the installed vLLM DeepSeek-V4 TopK entry point for NVIDIA."""
     try:
-        import_module("vllm._custom_ops")
-        op = torch.ops._moe_C.topk_softplus_sqrt.default
-    except (ImportError, OSError, AttributeError, RuntimeError):
+        module = import_module("vllm.model_executor.layers.fused_moe.router.dsv4_topk")
+    except (ImportError, OSError):
         return None
-
-    if not torch._C._dispatch_has_kernel_for_dispatch_key(
-        "_moe_C::topk_softplus_sqrt", "CUDA"
-    ):
+    op = getattr(module, "dsv4_topk", None)
+    supports_platform = getattr(module, "dsv4_topk_platform_supported", None)
+    if not callable(op) or (callable(supports_platform) and not supports_platform()):
         return None
-
-    # Older vLLM builds predate the padding-mask argument.
-    optional = (
-        {"is_padding": None}
-        if any(arg.name == "is_padding" for arg in op._schema.arguments)
-        else {}
-    )
 
     def run(logits, bias, scale):
-        weights = logits.new_empty((logits.shape[0], 6), dtype=torch.float32)
-        ids = torch.empty_like(weights, dtype=torch.int32)
-        token_expert_indices = torch.empty_like(ids)
-        # No input IDs or hash table selects the dynamic biased Top-K path.
-        op(
-            weights,
-            ids,
-            token_expert_indices,
-            logits,
-            True,
-            scale,
-            bias,
-            None,
-            None,
-            **optional,
-        )
-        return weights, ids
+        return op(logits, bias, torch.int32, scale)
 
     return run
