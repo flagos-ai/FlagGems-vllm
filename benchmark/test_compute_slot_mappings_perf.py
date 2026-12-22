@@ -18,12 +18,16 @@ import pytest
 import torch
 
 import flaggems_vllm
-from tests.test_compute_slot_mappings import HAS_UPSTREAM, _upstream_slot_kernel
 
 from . import base
 
 if flaggems_vllm.vendor_name != "enflame":
     torch_npu = pytest.importorskip("torch_npu")
+
+from tests.test_compute_slot_mappings import (  # noqa: E402
+    HAS_UPSTREAM,
+    _upstream_slot_kernel,
+)
 
 # Production context: GLM-5.3-Flash-W8A8 serving profile (random 16k-in /
 # 1k-out @ 4-way concurrency, TP16 + EP16, MTP spec=3).  Shape source:

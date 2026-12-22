@@ -23,6 +23,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import run_ci_targets
 import select_backends
@@ -641,6 +642,140 @@ class SelectBackendsTest(unittest.TestCase):
 
 
 class RunCiTargetsTest(TemporaryRepositoryTestCase):
+    def test_nvidia_excludes_ascend_slot_mapping_targets(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        policy = run_ci_targets.load_policy(
+            repo_root / ".github/backend-capabilities.json", "nvidia-cuda133"
+        )
+        targets = {
+            "tests": [
+                "tests/test_compute_slot_mappings.py",
+                "tests/test_mul.py",
+                "tests/test_mul.py",
+            ],
+            "benchmarks": [
+                "benchmark/test_compute_slot_mappings_perf.py",
+                "benchmark/test_mul.py",
+            ],
+        }
+        self.assertEqual(
+            run_ci_targets.apply_policy(targets, policy),
+            {
+                "tests": ["tests/test_mul.py"],
+                "benchmarks": ["benchmark/test_mul.py"],
+            },
+        )
+
+    def test_exclusions_take_precedence_over_allowlists(self):
+        for allow_all in (False, True):
+            with self.subTest(allow_all=allow_all):
+                targets = {
+                    "tests": ["tests/test_op.py"],
+                    "benchmarks": ["benchmark/test_op.py"],
+                }
+                policy = {
+                    "allow_all_tests": allow_all,
+                    "tests_allow": targets["tests"],
+                    "tests_exclude": targets["tests"],
+                    "benchmarks_enabled": True,
+                    "allow_all_benchmarks": allow_all,
+                    "benchmarks_allow": targets["benchmarks"],
+                    "benchmarks_exclude": targets["benchmarks"],
+                }
+                self.assertEqual(
+                    run_ci_targets.apply_policy(targets, policy),
+                    {"tests": [], "benchmarks": []},
+                )
+
+    def test_rejects_malformed_exclusions(self):
+        path = self.repo_root / "capabilities.json"
+        repo_root = Path(__file__).resolve().parents[1]
+        defaults = json.loads(
+            (repo_root / ".github/backend-capabilities.json").read_text(
+                encoding="utf-8"
+            )
+        )["defaults"]
+        for field in ("tests_exclude", "benchmarks_exclude"):
+            for value in ("tests/test_op.py", [42], None):
+                with self.subTest(field=field, value=value):
+                    path.write_text(
+                        json.dumps(
+                            {
+                                "schema_version": 1,
+                                "defaults": {**defaults, field: value},
+                                "backends": {},
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaisesRegex(ValueError, field):
+                        run_ci_targets.load_policy(path, "nvidia-cuda133")
+
+    def test_nvidia_slot_mapping_only_selection_does_not_launch_pytest(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        changed_files = [
+            "tests/test_compute_slot_mappings.py",
+            "benchmark/test_compute_slot_mappings_perf.py",
+        ]
+        for target in changed_files:
+            self.make_file(target)
+        _, tests, benchmarks = select_tests.select_targets(
+            self.repo_root, changed_files
+        )
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(repo_root / "tools/run_ci_targets.py"),
+                "--backend",
+                "nvidia-cuda133",
+                "--repo-root",
+                str(self.repo_root),
+                "--capabilities",
+                str(repo_root / ".github/backend-capabilities.json"),
+            ],
+            env={
+                **os.environ,
+                "CI_TARGETS_JSON": json.dumps(
+                    {"schema_version": 1, "tests": tests, "benchmarks": benchmarks}
+                ),
+            },
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("No approved tests or benchmarks", result.stdout)
+        self.assertNotIn("Running:", result.stdout)
+
+    def test_approved_pytest_failures_remain_errors(self):
+        self.make_file("tests/test_mul.py")
+        repo_root = Path(__file__).resolve().parents[1]
+        argv = [
+            "run_ci_targets.py",
+            "--backend",
+            "nvidia-cuda133",
+            "--repo-root",
+            str(self.repo_root),
+            "--capabilities",
+            str(repo_root / ".github/backend-capabilities.json"),
+        ]
+        targets = json.dumps(
+            {"schema_version": 1, "tests": ["tests/test_mul.py"], "benchmarks": []}
+        )
+        for returncode in (1, 5):
+            with self.subTest(returncode=returncode):
+                error = subprocess.CalledProcessError(returncode, ["pytest"])
+                with (
+                    patch.object(sys, "argv", argv),
+                    patch.dict(os.environ, {"CI_TARGETS_JSON": targets}),
+                    patch.object(
+                        run_ci_targets.subprocess, "run", side_effect=error
+                    ) as run,
+                ):
+                    with self.assertRaises(subprocess.CalledProcessError) as raised:
+                        run_ci_targets.main()
+                    self.assertEqual(raised.exception.returncode, returncode)
+                    self.assertTrue(run.call_args.kwargs["check"])
+
     def test_json_round_trip_and_safe_argv(self):
         target = "tests/deep/nested/test_$(touch pwned) 空格.py"
         self.make_file(target)

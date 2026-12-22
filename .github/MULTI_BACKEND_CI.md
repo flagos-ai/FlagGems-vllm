@@ -94,6 +94,14 @@ correctness is stable. Automatic selection also requires the self-hosted
 runner to satisfy the disposable/no-secrets trust boundary described below.
 The NVIDIA H20 profile is the only initial `allow_all_tests` profile.
 
+Optional `tests_exclude` and `benchmarks_exclude` arrays contain exact repository
+paths and default to empty. Exclusions take precedence over both explicit
+allowlists and `allow_all_*`, without enabling tests or benchmarks otherwise
+denied by the policy. The NVIDIA profile excludes the Ascend-only slot-mapping
+test and benchmark. When filtering leaves no approved targets, the runner logs
+that result and does not launch pytest; nonzero exits from approved pytest
+commands still fail the job.
+
 `iluvatar` currently allows only `tests/test_mul.py` so PR #50 can provide its
 first hardware validation; a failure must be fixed or the candidate removed,
 not hidden by widening or bypassing the policy.
