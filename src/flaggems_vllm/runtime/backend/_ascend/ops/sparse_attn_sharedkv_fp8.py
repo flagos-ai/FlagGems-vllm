@@ -178,20 +178,6 @@ def _schedule_tasks_kernel(
 
 
 @triton.jit
-def _schedule_clear_kernel(Rows, STRIDE: tl.constexpr, BLOCK: tl.constexpr):
-    col = tl.arange(0, BLOCK)
-    tl.store(Rows + tl.program_id(0) * STRIDE + col, 0, mask=col < STRIDE)
-
-
-def _zero_table(rows, columns, device):
-    table = torch.empty((rows, columns), dtype=torch.int32, device=device)
-    _schedule_clear_kernel[(rows,)](
-        table, STRIDE=columns, BLOCK=triton.next_power_of_2(max(1, columns))
-    )
-    return table
-
-
-@triton.jit
 def _schedule_partitions_kernel(
     Tiles,
     TaskRequests,
@@ -412,7 +398,11 @@ def _setup_requests(schedule):
     dev = schedule.device
     tile_n = schedule.tile_n
     stride = task_stride(schedule.batch, schedule.max_tokens, programs, tile_n)
-    arrays = [_zero_table(programs, stride, dev) for _ in range(3)]
+    # Greedy scheduling appends each task directly after the previous one.
+    # Consumers stop at task_counts and never read unassigned slots.
+    arrays = [
+        torch.empty((programs, stride), dtype=torch.int32, device=dev) for _ in range(3)
+    ]
     program = torch.empty((schedule.batch,), dtype=torch.int32, device=dev)
     offset = torch.empty((schedule.batch,), dtype=torch.int32, device=dev)
     counts = torch.empty((programs,), dtype=torch.int32, device=dev)
@@ -449,7 +439,10 @@ def _setup_partition(schedule):
     max_parts = schedule.batch * tiles
     programs = min(PROGRAM_LIMIT, max_parts)
     stride = max(1, -(-max_parts // programs))
-    arrays = [_zero_table(programs, stride, dev) for _ in range(4)]
+    # Each program receives a contiguous prefix of partitions.
+    arrays = [
+        torch.empty((programs, stride), dtype=torch.int32, device=dev) for _ in range(4)
+    ]
     schedule.pipeline = "partition"
     schedule.tasks = arrays[:3]
     schedule.task_partitions = arrays[3]
