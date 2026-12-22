@@ -11,7 +11,7 @@ import torch
 
 import flaggems_vllm as gems
 from benchmark.base import Benchmark
-from flaggems_vllm.ops.FLA.chunk_kda_fwd_intra import _chunk_kda_fwd_intra_reference
+from flaggems_vllm.testing.kda_intra import portable_intra_baseline
 from tests.test_FLA.test_chunk_kda_fwd_intra import make_inputs, reference_tiles
 
 # FLA serving shapes, a grouped-head workload, and packed/short boundary cases.
@@ -27,12 +27,6 @@ SHAPES = [
     (1, 1000, 4, 4, 128, 64, 256, 244, 500),
     (1, 160, 2, 4, 60, 32, 31, 65, 64),
 ]
-
-
-def baseline(q, k, gk, beta, scale, chunk_size=64, cu_seqlens=None, chunk_indices=None):
-    return _chunk_kda_fwd_intra_reference(
-        q, k, gk, beta, scale, cu_seqlens, chunk_size, chunk_indices
-    )
 
 
 def resolve_metax_native():
@@ -100,7 +94,7 @@ class KDAIntraBenchmark(Benchmark):
 
 @pytest.mark.chunk_kda_fwd_intra
 def test_chunk_kda_fwd_intra_perf():
-    ref = baseline
+    ref = portable_intra_baseline
     root = os.environ.get("FLAGGEMS_KDA_FLA_ROOT")
     if root and gems.vendor_name == "ascend":
         from benchmark.kda_intra_fla_reference import FLA_COMMIT, resolve_fla_intra
