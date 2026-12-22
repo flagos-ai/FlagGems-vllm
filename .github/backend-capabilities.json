@@ -29,10 +29,7 @@
     "hygon": {
       "allow_all_tests": true,
       "smoke_tests": [
-        "tests/test_fused_qk_rmsnorm_rope_gate.py",
-        "tests/test_fused_qk_norm_rope.py",
-        "tests/test_fused_mla_kv_concat.py",
-        "tests/test_fused_q_cutedsl.py"
+        "tests/test_moe_sum.py"
       ],
       "benchmarks_enabled": true,
       "benchmarks_allow": [
@@ -109,7 +106,6 @@
       "allow_all_tests": true,
       "smoke_tests": [
         "tests/test_fused_indexer_weight_scale.py",
-        "tests/test_megapreattention.py",
         "tests/test_fused_qk_rmsnorm_rope_gate.py",
         "tests/test_fused_qk_norm_rope.py",
         "tests/test_fused_mla_kv_concat.py",
