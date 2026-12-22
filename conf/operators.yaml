@@ -429,7 +429,7 @@ ops:
   kind:
   - Attention
   stages:
-  - alpha: '0.4.0'
+  - beta: '0.4.0'
 - id: chunk_kda_fwd_intra_token_parallel
   description: 'Forward-only token-parallel diagonal sub-blocks for Kimi Delta Attention.
 

@@ -23,17 +23,22 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-_HAS_MIX = al is not None and all(
-    hasattr(al, name)
-    for name in (
-        "scope",
-        "sub_vec_id",
-        "sub_vec_num",
-        "extract_slice",
-        "sync_block_set",
-        "sync_block_wait",
-        "PIPE",
+# MIX uses the CANN extension directly, not triton.experimental.tle.
+_HAS_MIX = (
+    al is not None
+    and all(
+        hasattr(al, name)
+        for name in (
+            "scope",
+            "sub_vec_id",
+            "sub_vec_num",
+            "extract_slice",
+            "sync_block_set",
+            "sync_block_wait",
+            "PIPE",
+        )
     )
+    and all(hasattr(al.PIPE, pipe) for pipe in ("PIPE_MTE2", "PIPE_MTE3", "PIPE_FIX"))
 )
 _MAX_PROGRAMS = 4096
 _PACK_BUDGET = 512 * 1024**2
@@ -628,6 +633,7 @@ def chunk_kda_fwd_intra(
     safe_gate=False,
 ):
     """910B fast path for the public pre-WY KDA intra operation."""
+    logger.debug("GEMS_ASCEND CHUNK_KDA_FWD_INTRA")
     _validate_intra(q, k, gk, beta, scale, cu_seqlens, chunk_indices, chunk_size)
     scale = q.shape[-1] ** -0.5 if scale is None else float(scale)
     with torch.npu.device(q.device):

@@ -3,6 +3,8 @@
 
 """KDA intra-chunk QK scores and triangular inverse, before WY recomputation."""
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
@@ -13,6 +15,8 @@ from flaggems_vllm.ops.FLA.chunk_kda_scaled_dot_kkt_fwd import (
 )
 from flaggems_vllm.ops.FLA.index import prepare_chunk_indices
 from flaggems_vllm.ops.FLA.solve_tril import solve_tril
+
+logger = logging.getLogger(__name__)
 
 
 def _validate_intra(q, k, gk, beta, scale, cu_seqlens, chunk_indices, chunk_size):
@@ -177,6 +181,7 @@ def chunk_kda_fwd_intra(
     exactly once if indices are passed. safe_gate is the vLLM algorithm
     hint; both paths compute the same mathematical operation.
     """
+    logger.debug("GEMS CHUNK_KDA_FWD_INTRA")
     _validate_intra(q, k, gk, beta, scale, cu_seqlens, chunk_indices, chunk_size)
     scale = q.shape[-1] ** -0.5 if scale is None else float(scale)
     return _chunk_kda_fwd_intra_reference(

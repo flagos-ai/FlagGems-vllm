@@ -113,11 +113,16 @@ def reference_tiles(args, kwargs, output, sampled=False):
     ],
 )
 @torch.inference_mode()
-def test_intra_reference(case):
+def test_intra_reference(case, caplog):
+    from tests import accuracy_utils as utils
+
     b, t, h, hv, k, bt, lengths = case
     args, kwargs = make_inputs(b, t, h, hv, k, torch.bfloat16, bt, lengths)
     copies = [x.clone() for x in args]
-    actual = gems.chunk_kda_fwd_intra(*args, **kwargs)
+    entry = gems.chunk_kda_fwd_intra
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(entry)):
+        actual = entry(*args, **kwargs)
+    assert f"{utils.gems_log_prefix(entry)} CHUNK_KDA_FWD_INTRA" in caplog.messages
     for out in actual:
         assert out.shape == (b, t, hv, bt) and out.dtype == args[0].dtype
         assert torch.isfinite(out).all()

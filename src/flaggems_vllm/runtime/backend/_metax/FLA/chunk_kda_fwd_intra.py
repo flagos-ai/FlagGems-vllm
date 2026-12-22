@@ -302,6 +302,7 @@ def chunk_kda_fwd_intra(
     safe_gate=False,
 ):
     """MetaX fast path for the shared pre-WY API (both outputs in q.dtype)."""
+    logger.debug("GEMS_METAX CHUNK_KDA_FWD_INTRA")
     hv = _validate_intra(q, k, gk, beta, scale, cu_seqlens, chunk_indices, chunk_size)
     b, t, _, dk = q.shape
     scale = dk**-0.5 if scale is None else float(scale)
