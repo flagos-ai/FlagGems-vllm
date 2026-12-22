@@ -31,8 +31,16 @@ import math
 
 import torch
 import triton
-import triton.experimental.tle.language as tle
 import triton.language as tl
+
+from flaggems_vllm.utils.triton_version_utils import has_tle_range_loop_vectorize
+
+_HAS_TLE_RANGE_LOOP_VECTORIZE = has_tle_range_loop_vectorize()
+
+if _HAS_TLE_RANGE_LOOP_VECTORIZE:
+    import triton.experimental.tle.language as tle
+else:
+    tle = None
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +75,22 @@ def _get_rows_and_cores(M, cores):
     return num_rows, use_cores
 
 
+@triton.jit
+def _add_rms_norm_row(Y, X1, X2, w, N, eps, row_off, col_off, mask):
+    cols = row_off * N + col_off
+    x1 = tl.load(X1 + cols, mask, other=0.0)
+    x2 = tl.load(X2 + cols, mask, other=0.0)
+    x = (x1 + x2).to(tl.float32)
+
+    _var_base = (x * x) / N
+    var = tl.sum(_var_base)
+
+    rrms = 1 / tl.sqrt(var + eps)
+
+    y = (x * rrms * w).to(Y.dtype.element_ty)
+    tl.store(Y + cols, y, mask)
+
+
 @triton.jit(do_not_specialize=["eps"])
 def add_rms_norm_kernel(
     Y,  # pointer to the output
@@ -78,6 +102,7 @@ def add_rms_norm_kernel(
     N_ROWS,  # number of rows to process in one core
     N,  # real number of columns in X1/X2
     NUM_COLUMNS: tl.constexpr,  # padded power-of-two column count
+    USE_TLE_RANGE: tl.constexpr,
 ):
     pid = tl.program_id(0)
     Y += pid * N * N_ROWS
@@ -91,20 +116,12 @@ def add_rms_norm_kernel(
 
     base_row = pid * N_ROWS
     rows = min(base_row + N_ROWS, MAX_ROWS) - base_row
-    for row_off in tle.range(0, rows, 1, loop_vectorize_factor=2):
-        cols = row_off * N + col_off
-        x1 = tl.load(X1 + cols, mask, other=0.0)
-        x2 = tl.load(X2 + cols, mask, other=0.0)
-        x = (x1 + x2).to(tl.float32)
-
-        _var_base = (x * x) / N
-        var = tl.sum(_var_base)
-
-        rrms = 1 / tl.sqrt(var + eps)
-
-        y = (x * rrms * w).to(Y.dtype.element_ty)
-        # write back to the output
-        tl.store(Y + cols, y, mask)
+    if USE_TLE_RANGE:
+        for row_off in tle.range(0, rows, 1, loop_vectorize_factor=2):
+            _add_rms_norm_row(Y, X1, X2, w, N, eps, row_off, col_off, mask)
+    else:
+        for row_off in tl.range(0, rows, 1):
+            _add_rms_norm_row(Y, X1, X2, w, N, eps, row_off, col_off, mask)
 
 
 @triton.jit(do_not_specialize=["eps"])
@@ -187,6 +204,7 @@ def add_rms_norm(x1, x2, normalized_shape, weight, eps=1e-5):
             N_ROWS=N_ROWS,
             N=N,
             NUM_COLUMNS=NUM_COLUMNS,
+            USE_TLE_RANGE=_HAS_TLE_RANGE_LOOP_VECTORIZE,
             multibuffer=True,
             limit_auto_multi_buffer_only_for_local_buffer=False,
             limit_auto_multi_buffer_of_local_buffer="no-limit",

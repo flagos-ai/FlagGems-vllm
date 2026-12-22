@@ -581,6 +581,80 @@ lora_shrink_grouped:
     num_warps: 4
     num_stages: 2
 
+per_token_quant_int8:
+  - gen: true
+    param_map:
+      META:
+        BLOCK_M: 1
+        VEC_SIZE: vec_size
+        ROW_TILES: 1
+        CONTIGUOUS_ROWS: false
+        REDUCE_GROUP: reduce_group
+        QUANT_PARTS: 1
+      num_warps: warps
+      num_stages: 1
+    vec_size:
+      - 8
+      - 16
+    reduce_group:
+      - 0
+      - 8
+      - 16
+    warps:
+      - 1
+      - 2
+      - 4
+      - 8
+  - gen: true
+    param_map:
+      META:
+        BLOCK_M: 1
+        VEC_SIZE: 8
+        ROW_TILES: 1
+        CONTIGUOUS_ROWS: false
+        REDUCE_GROUP: 8
+        QUANT_PARTS: quant_parts
+      num_warps: warps
+      num_stages: 1
+    quant_parts:
+      - 2
+      - 4
+      - 8
+    warps:
+      - 4
+      - 8
+  - gen: true
+    param_map:
+      META:
+        BLOCK_M: 1
+        VEC_SIZE: 8
+        ROW_TILES: 1
+        CONTIGUOUS_ROWS: false
+        REDUCE_GROUP: 8
+        QUANT_PARTS: quant_parts
+      num_warps: 4
+      num_stages: 1
+    quant_parts:
+      - 16
+
+per_token_quant_int8_flat:
+  - gen: true
+    param_map:
+      META:
+        VEC_SIZE: vec_size
+        STREAM_STORE: stream_store
+      num_warps: warps
+      num_stages: 1
+    vec_size:
+      - 8
+      - 16
+    stream_store:
+      - false
+      - true
+    warps:
+      - 4
+      - 8
+
 cooperative_topk_c550_row:
   - META:
       BASE_BINS: 256
@@ -954,5 +1028,118 @@ fused_deepseek_v4_kv_rope_insert:
     num_warps: 4
     num_stages: 1
   - META: {BLOCK_TOKENS: 16}
+    num_warps: 4
+    num_stages: 1
+
+# Default schedules; the larger expand space requires explicit FlagTune opt-in.
+silu_mul_per_token_group_quant_fp8_tile_metax_default:
+  - META: {BR: 1, BG: 1}
+    num_warps: 1
+    num_stages: 1
+  - META: {BR: 1, BG: 2}
+    num_warps: 1
+    num_stages: 1
+  - META: {BR: 1, BG: 4}
+    num_warps: 1
+    num_stages: 1
+  - META: {BR: 1, BG: 8}
+    num_warps: 1
+    num_stages: 1
+  - META: {BR: 1, BG: 16}
+    num_warps: 1
+    num_stages: 1
+  - META: {BR: 2, BG: 1}
+    num_warps: 1
+    num_stages: 1
+  - META: {BR: 4, BG: 1}
+    num_warps: 1
+    num_stages: 1
+  - META: {BR: 4, BG: 2}
+    num_warps: 1
+    num_stages: 1
+  - META: {BR: 8, BG: 1}
+    num_warps: 2
+    num_stages: 1
+  - META: {BR: 8, BG: 2}
+    num_warps: 2
+    num_stages: 1
+  - META: {BR: 16, BG: 1}
+    num_warps: 4
+    num_stages: 1
+
+qsa_select_paged_prefill_score:
+  - META: {TILE_R: 4, BLOCK_N: 64, K_TILES: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {TILE_R: 8, BLOCK_N: 64, K_TILES: 4}
+    num_warps: 4
+    num_stages: 1
+  - META: {TILE_R: 16, BLOCK_N: 64, K_TILES: 4}
+    num_warps: 4
+    num_stages: 1
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4}
+    num_warps: 4
+    num_stages: 1
+  - META: {TILE_R: 32, BLOCK_N: 128, K_TILES: 4}
+    num_warps: 8
+    num_stages: 1
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16}
+    num_warps: 4
+    num_stages: 1
+
+qsa_select_paged_prefill_head_group_score:
+  - META: {TILE_R: 4, BLOCK_N: 64, K_TILES: 1, HEAD_GROUP: false}
+    num_warps: 4
+    num_stages: 1
+  - META: {TILE_R: 8, BLOCK_N: 64, K_TILES: 4, HEAD_GROUP: false}
+    num_warps: 4
+    num_stages: 1
+  - META: {TILE_R: 16, BLOCK_N: 64, K_TILES: 4, HEAD_GROUP: false}
+    num_warps: 4
+    num_stages: 1
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4, HEAD_GROUP: false}
+    num_warps: 4
+    num_stages: 1
+  - META: {TILE_R: 32, BLOCK_N: 128, K_TILES: 4, HEAD_GROUP: false}
+    num_warps: 8
+    num_stages: 1
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16, HEAD_GROUP: false}
+    num_warps: 4
+    num_stages: 1
+
+qsa_select_paged_prefill_fp8_store_score:
+  - META: {TILE_R: 4, BLOCK_N: 64, K_TILES: 1, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {TILE_R: 8, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {TILE_R: 16, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {TILE_R: 32, BLOCK_N: 128, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 8
+    num_stages: 1
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 1
+
+gemma4_routing_metax:
+  - META: {BLOCK_T: 1}
+    num_warps: 1
+    num_stages: 1
+  - META: {BLOCK_T: 2}
+    num_warps: 1
+    num_stages: 1
+  - META: {BLOCK_T: 2}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_T: 4}
+    num_warps: 1
+    num_stages: 1
+  - META: {BLOCK_T: 8}
     num_warps: 4
     num_stages: 1

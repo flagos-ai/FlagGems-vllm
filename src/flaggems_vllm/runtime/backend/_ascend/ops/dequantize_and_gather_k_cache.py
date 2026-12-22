@@ -16,10 +16,17 @@ from typing import Optional
 
 import torch
 import triton
-import triton.experimental.tle.language as tle
 import triton.language as tl
 
 from flaggems_vllm.runtime import torch_device_fn
+from flaggems_vllm.utils.triton_version_utils import has_tle_range_loop_vectorize
+
+_HAS_TLE_RANGE_LOOP_VECTORIZE = has_tle_range_loop_vectorize()
+
+if _HAS_TLE_RANGE_LOOP_VECTORIZE:
+    import triton.experimental.tle.language as tle
+else:
+    tle = None
 
 
 def _default_scale_slots(nope_dim: int) -> int:
@@ -58,6 +65,23 @@ def _ue8m0_scale(encoded):
 
 
 @triton.jit
+def _dequantize_and_store_block(
+    token_data,
+    scale_base,
+    out_row,
+    qblock,
+    QUANT_BLOCK: tl.constexpr,
+):
+    qoffs = qblock * QUANT_BLOCK + tl.arange(0, QUANT_BLOCK)
+    x_u8 = tl.load(token_data + qoffs)
+    x_fp8 = _e4m3_to_f32(x_u8)
+    encoded = tl.load(scale_base + qblock)
+    scale = _ue8m0_scale(encoded)
+    x = x_fp8 * scale
+    tl.store(out_row + qoffs, x.to(tl.bfloat16))
+
+
+@triton.jit
 def _dequantize_and_gather_k_cache_kernel(
     out_ptr,
     out_u8_ptr,
@@ -80,6 +104,7 @@ def _dequantize_and_gather_k_cache_kernel(
     num_workers: tl.constexpr,
     n_quant_blocks: tl.constexpr,
     HAVE_GATHER_LENS: tl.constexpr,
+    USE_TLE_RANGE: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
     worker_idx = tl.program_id(1)
@@ -107,23 +132,27 @@ def _dequantize_and_gather_k_cache_kernel(
         out_row = out_ptr + req_idx * out_stride0 + (offset + local_i) * out_stride1
 
         if nope_dim % quant_block == 0:
-            for qblock in tle.range(0, n_quant_blocks, loop_vectorize_factor=4):
-                qoffs = qblock * quant_block + tl.arange(0, quant_block)
-                x_u8 = tl.load(token_data + qoffs)
-                x_fp8 = _e4m3_to_f32(x_u8)
-                encoded = tl.load(scale_base + qblock)
-                scale = _ue8m0_scale(encoded)
-                x = x_fp8 * scale
-                tl.store(out_row + qoffs, x.to(tl.bfloat16))
+            if USE_TLE_RANGE:
+                for qblock in tle.range(0, n_quant_blocks, loop_vectorize_factor=4):
+                    _dequantize_and_store_block(
+                        token_data, scale_base, out_row, qblock, quant_block
+                    )
+            else:
+                for qblock in tl.static_range(0, n_quant_blocks):
+                    _dequantize_and_store_block(
+                        token_data, scale_base, out_row, qblock, quant_block
+                    )
         else:
-            for qblock in tle.range(0, n_quant_blocks - 1, loop_vectorize_factor=4):
-                qoffs = qblock * quant_block + tl.arange(0, quant_block)
-                x_u8 = tl.load(token_data + qoffs)
-                x_fp8 = _e4m3_to_f32(x_u8)
-                encoded = tl.load(scale_base + qblock)
-                scale = _ue8m0_scale(encoded)
-                x = x_fp8 * scale
-                tl.store(out_row + qoffs, x.to(tl.bfloat16))
+            if USE_TLE_RANGE:
+                for qblock in tle.range(0, n_quant_blocks - 1, loop_vectorize_factor=4):
+                    _dequantize_and_store_block(
+                        token_data, scale_base, out_row, qblock, quant_block
+                    )
+            else:
+                for qblock in tl.static_range(0, n_quant_blocks - 1):
+                    _dequantize_and_store_block(
+                        token_data, scale_base, out_row, qblock, quant_block
+                    )
 
             qblock = n_quant_blocks - 1
             qoffs = qblock * quant_block + tl.arange(0, quant_block)
@@ -197,6 +226,7 @@ def dequantize_and_gather_k_cache(
             num_workers=num_workers,
             n_quant_blocks=n_quant_blocks,
             HAVE_GATHER_LENS=gather_lens is not None,
+            USE_TLE_RANGE=_HAS_TLE_RANGE_LOOP_VECTORIZE,
         )
 
 

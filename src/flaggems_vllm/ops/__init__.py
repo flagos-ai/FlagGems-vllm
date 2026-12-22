@@ -33,6 +33,7 @@ from flaggems_vllm.ops.top_k_top_p import top_k_top_p
 from flaggems_vllm.ops.trace_replay import apply_trace_tokens
 from flaggems_vllm.ops.attn_res import attn_res
 from flaggems_vllm.ops.bad_words import apply_bad_words
+from flaggems_vllm.ops.apply_grammar_bitmask import apply_grammar_bitmask
 from flaggems_vllm.ops.beam_search_score import beam_search_score, beam_search_score_
 from flaggems_vllm.ops.bf16_paged_mqa_logits import bf16_paged_mqa_logits
 from flaggems_vllm.ops.bincount import bincount
@@ -44,6 +45,7 @@ from flaggems_vllm.ops.chunk_gated_delta_rule import chunk_gated_delta_rule
 from flaggems_vllm.ops.chunk_kda_fwd_h import chunk_kda_fwd_h
 from flaggems_vllm.ops.concat_and_cache_mla import concat_and_cache_mla
 from flaggems_vllm.ops.concat_mla_q import concat_mla_q
+from flaggems_vllm.ops.convert_fp8 import convert_fp8
 from flaggems_vllm.ops.fused_kimi_k3_mla_decode_q_concat_ds_mla_insert import (
     fused_kimi_k3_mla_decode_q_concat_ds_mla_insert,
 )
@@ -128,6 +130,8 @@ from flaggems_vllm.ops.fp8_fp4_paged_mqa_logits import fp8_fp4_paged_mqa_logits
 from flaggems_vllm.ops.fp8_fp4_paged_mqa_logits_graph import (
     fp8_fp4_paged_mqa_logits_graph,
 )
+from flaggems_vllm.ops.from_logits import from_logits
+from flaggems_vllm.ops.gather_block_tables import gather_block_tables
 from flaggems_vllm.ops.fused_add_rms_norm import fused_add_rms_norm
 from flaggems_vllm.ops.fused_q import fused_q
 from flaggems_vllm.ops.fused_allreduce_rms_norm import (
@@ -154,6 +158,7 @@ from flaggems_vllm.ops.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert import 
 )
 from flaggems_vllm.ops.fused_save_compress_norm import fused_save_compress_norm
 from flaggems_vllm.ops.fused_inv_rope_fp8_quant import fused_inv_rope_fp8_quant
+from flaggems_vllm.ops.fused_kda_gate_chunk_cumsum import fused_kda_gate_chunk_cumsum
 from flaggems_vllm.ops.fused_indexer_k_norm import fused_indexer_k_norm
 from flaggems_vllm.ops.fused_indexer_q_rope_quant import fused_indexer_q_rope_quant
 from flaggems_vllm.ops.fused_indexer_weight_scale import (
@@ -168,6 +173,9 @@ from flaggems_vllm.ops.fused_moe import (
 from flaggems_vllm.ops.fused_moe_lora import fused_moe_lora
 from flaggems_vllm.ops.geglu import dgeglu, geglu
 from flaggems_vllm.ops.gelu_and_mul import gelu_and_mul
+from flaggems_vllm.ops.gemma4_fused_routing_kernel_triton import (
+    gemma4_fused_routing_kernel_triton,
+)
 from flaggems_vllm.ops.gemma_rms_norm import gemma_rms_norm
 from flaggems_vllm.ops.input_batch import get_num_sampled_and_rejected
 from flaggems_vllm.ops.grouped_topk import grouped_topk
@@ -197,6 +205,7 @@ from flaggems_vllm.ops.mhc import (
 )
 from flaggems_vllm.ops.min_p import apply_min_p
 from flaggems_vllm.ops.ple_gate import ple_gate
+from flaggems_vllm.ops.dsv4_topk import dsv4_topk
 from flaggems_vllm.ops.qwen4 import (
     NULL_BLOCK_ID,
     grouped_gemma_rmsnorm,
@@ -227,12 +236,14 @@ from flaggems_vllm.ops.qwen4 import (
     qwen4_vendor_store_qsa_rows,
     qsa_prepare,
     qsa_select_paged_decode,
+    qsa_select_paged_prefill,
 )
 from flaggems_vllm.ops.lora_shrink import lora_shrink
 from flaggems_vllm.ops.minimax_m3_sparse_attn import (
     minimax_m3_sparse_attn,
     minimax_m3_sparse_attn_decode,
 )
+from flaggems_vllm.ops.minimax_qknorm_rope_cache import minimax_qknorm_rope_cache
 from flaggems_vllm.ops.moe_align_block_size import (
     moe_align_block_size,
     moe_align_block_size_no_tle,
@@ -254,6 +265,7 @@ from flaggems_vllm.ops.per_token_group_quant_fp8 import (
     SUPPORTED_FP8_DTYPE,
     per_token_group_quant_fp8,
 )
+from flaggems_vllm.ops.per_token_quant_int8 import per_token_quant_int8
 from flaggems_vllm.ops.permute_copy import permute_copy
 from flaggems_vllm.ops.persistent_topk import persistent_topk
 from flaggems_vllm.ops.reglu import dreglu, reglu
@@ -286,6 +298,9 @@ from flaggems_vllm.ops.silu_and_mul_quant import (
     silu_and_mul_quant,
     silu_and_mul_quant_out,
 )
+from flaggems_vllm.ops.silu_mul_per_token_group_quant_fp8_colmajor import (
+    silu_mul_per_token_group_quant_fp8_colmajor,
+)
 from flaggems_vllm.ops.skip_layernorm import skip_layer_norm
 from flaggems_vllm.ops.sparse_attention import sparse_attn_triton
 from flaggems_vllm.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
@@ -305,8 +320,10 @@ from flaggems_vllm.ops.triton_unified_attention import triton_unified_attention
 from flaggems_vllm.ops.try_low_latency_gemm import try_low_latency_gemm
 from flaggems_vllm.ops.unpack_seq import unpack_seq_triton
 from flaggems_vllm.ops import v2_gumbel_rng
+from flaggems_vllm.ops.v2_apply_grammar_bitmask import v2_apply_grammar_bitmask
 from flaggems_vllm.ops.v2_apply_penalties import v2_apply_penalties
 from flaggems_vllm.ops.v2_apply_temperature import v2_apply_temperature
+from flaggems_vllm.ops.v2_penalty_bincount import v2_penalty_bincount
 from flaggems_vllm.ops.weightnorm import (
     weight_norm_interface,
     weight_norm_interface_backward,
@@ -339,6 +356,7 @@ from flaggems_vllm.ops.fused_q_cutedsl import (
 )
 from flaggems_vllm.ops.fused_qk_norm_rope import fused_qk_norm_rope
 from flaggems_vllm.ops.fused_qk_rmsnorm_rope_gate import fused_qk_rmsnorm_rope_gate
+from flaggems_vllm.ops.hc_collapse import hc_collapse
 from flaggems_vllm.ops.hc_combine_norm import hc_combine_norm
 from flaggems_vllm.ops.hc_gate_mix import hc_gate_mix
 from flaggems_vllm.ops.hc_silu import hc_silu
@@ -371,11 +389,13 @@ from flaggems_vllm.ops.vit_attention import (
     vision_flash_attn_varlen,
     vit_flash_attn_wrapper,
 )
+from flaggems_vllm.ops.zero_block_ids import zero_block_ids
 
 __all__ = [
     "act_quant_triton",
     "add_rms_norm",
     "apply_bad_words",
+    "apply_grammar_bitmask",
     "apply_logit_bias",
     "apply_min_p",
     "apply_repetition_penalties",
@@ -412,6 +432,7 @@ __all__ = [
     "concat_query",
     "configure_fused_matmul_reduce_scatter",
     "contiguous_copy",
+    "convert_fp8",
     "cooperative_topk",
     "copy_to",
     "cp_gather_indexer_k_quant_cache",
@@ -424,6 +445,7 @@ __all__ = [
     "draft_watermarking_mask",
     "dreglu",
     "dsv41_o_proj",
+    "dsv4_topk",
     "dswiglu",
     "expand_pools_and_append_tail",
     "flash_attention_forward",
@@ -440,6 +462,7 @@ __all__ = [
     "fp8_fp4_mqa_logits",
     "fp8_fp4_paged_mqa_logits",
     "fp8_fp4_paged_mqa_logits_graph",
+    "from_logits",
     "fused_add_rms_norm",
     "fused_allreduce_rms_norm",
     "fused_deepseek_v4_kv_rope_insert",
@@ -454,6 +477,7 @@ __all__ = [
     "fused_inv_rope_fp8_quant",
     "fused_kda_gate",
     "fused_kda_gate_beta",
+    "fused_kda_gate_chunk_cumsum",
     "fused_kimi_k3_mla_decode_q_concat_ds_mla_insert",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
@@ -480,6 +504,7 @@ __all__ = [
     "fused_sigmoid_gating_delta_rule_update",
     "fwht128_quant_fp8",
     "gate_sigmoid_mul",
+    "gather_block_tables",
     "gather_draft_sampled",
     "gather_rows",
     "gather_sampler_output",
@@ -487,6 +512,7 @@ __all__ = [
     "gdn_w8a16",
     "geglu",
     "gelu_and_mul",
+    "gemma4_fused_routing_kernel_triton",
     "gemma_rms_norm",
     "GemmReduceScatterConfig",
     "get_moe_permute_scratch",
@@ -495,6 +521,7 @@ __all__ = [
     "grouped_topk",
     "gumbel_sample",
     "hadamard128",
+    "hc_collapse",
     "hc_combine",
     "hc_combine_norm",
     "hc_down_silu",
@@ -534,6 +561,7 @@ __all__ = [
     "mhc_shifted_post_pre",
     "minimax_m3_sparse_attn",
     "minimax_m3_sparse_attn_decode",
+    "minimax_qknorm_rope_cache",
     "MixLayout",
     "moe_align_block_size",
     "moe_align_block_size_no_tle",
@@ -557,6 +585,7 @@ __all__ = [
     "parallel_nsa",
     "parallel_nsa_compression",
     "per_token_group_quant_fp8",
+    "per_token_quant_int8",
     "permute_copy",
     "persistent_topk",
     "ple_conv",
@@ -572,6 +601,7 @@ __all__ = [
     "qsa_mqa_paged",
     "qsa_prepare",
     "qsa_select_paged_decode",
+    "qsa_select_paged_prefill",
     "qsa_sparse_paged_attention",
     "qsa_store_cache_rows",
     "qsa_store_kv_cache_rows",
@@ -609,6 +639,7 @@ __all__ = [
     "silu_and_mul_quant_out",
     "silu_and_mul_with_clamp",
     "silu_and_mul_with_clamp_out",
+    "silu_mul_per_token_group_quant_fp8_colmajor",
     "skip_layer_norm",
     "sparse_attn_triton",
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
@@ -629,14 +660,17 @@ __all__ = [
     "triton_unified_attention",
     "try_low_latency_gemm",
     "unpack_seq_triton",
+    "v2_apply_grammar_bitmask",
     "v2_apply_penalties",
     "v2_apply_temperature",
     "v2_gumbel_rng",
+    "v2_penalty_bincount",
     "vision_flash_attn_varlen",
     "vit_flash_attn_wrapper",
     "weight_norm",
     "weight_norm_interface",
     "weight_norm_interface_backward",
+    "zero_block_ids",
     "zero_state_rows",
 ]
 
@@ -647,6 +681,7 @@ if _runtime.device.vendor_name == "hygon":
     from flaggems_vllm.runtime.backend._hygon.ops import attention as hygon_attention
     from flaggems_vllm.runtime.backend._hygon.ops import (
         int8_einsum,
+        megapreattention,
         w8a8_block_int8_bmm,
     )
 
@@ -654,6 +689,7 @@ if _runtime.device.vendor_name == "hygon":
     __all__ += [
         "flash_attn_varlen_func_w8a8_int8",
         "int8_einsum",
+        "megapreattention",
         "w8a8_block_int8_bmm",
     ]
 

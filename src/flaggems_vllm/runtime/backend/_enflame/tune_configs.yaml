@@ -41,3 +41,104 @@ chunk_kda_ho:
     bv: [16]
     warps: [1, 2]
     stages: [2, 3]
+
+hc_collapse:
+  - META: {BLOCK_H: 512}
+    num_warps: 4
+    num_stages: 1
+
+hc_silu:
+  - META: {BLOCK_SIZE: 256}
+    num_warps: 4
+    num_stages: 2
+
+kda_recoverssm_verify:
+  - META: {BV: 32}
+    num_warps: 4
+    num_stages: 2
+
+mamba2_bmm_chunk_fwd:
+  - META: {BLOCK_SIZE_M: 64, BLOCK_SIZE_N: 128, BLOCK_SIZE_K: 32}
+    num_warps: 4
+    num_stages: 4
+
+mamba2_chunk_cumsum_fwd:
+  - META: {BLOCK_SIZE_H: 4}
+    num_warps: 4
+    num_stages: 3
+
+mamba2_chunk_state_fwd:
+  - META: {BLOCK_SIZE_M: 32, BLOCK_SIZE_N: 64, BLOCK_SIZE_K: 32}
+    num_warps: 4
+    num_stages: 3
+
+mamba2_state_passing_fwd:
+  - META: {BLOCK_SIZE: 128}
+    num_warps: 4
+    num_stages: 3
+
+mamba2_chunk_scan_fwd:
+  - META: {BLOCK_SIZE_M: 64, BLOCK_SIZE_N: 64, BLOCK_SIZE_K: 32}
+    num_warps: 4
+    num_stages: 1
+
+mamba2_conv:
+  - META: {BLOCK_T: 32, BLOCK_D: 32}
+    num_warps: 4
+    num_stages: 1
+
+mamba2_decode:
+  - META: {BLOCK_P: 16}
+    num_warps: 4
+    num_stages: 1
+
+mamba2_state_copy:
+  - META: {BLOCK: 256}
+    num_warps: 4
+    num_stages: 1
+
+mamba2_conv_update:
+  - META: {BLOCK_D: 64}
+    num_warps: 4
+    num_stages: 1
+
+mamba2_large_chunk_scan:
+  - META: {BLOCK_T: 16, BLOCK_P: 32}
+    num_warps: 4
+    num_stages: 1
+
+mamba2_tiled_chunk_scan:
+  - META: {BLOCK_T: 16, BLOCK_P: 32, BLOCK_N: 128, BLOCK_K: 32}
+    num_warps: 4
+    num_stages: 1
+
+mamba2_decode_reduce:
+  - META: {BLOCK: 64, BLOCK_SPLITS: 32}
+    num_warps: 4
+    num_stages: 1
+
+per_token_quant_int8:
+  - META: {BLOCK_M: 1, VEC_SIZE: 8, ROW_TILES: 1, CONTIGUOUS_ROWS: false, REDUCE_GROUP: 0, QUANT_PARTS: 1}
+    num_warps: 1
+    num_stages: 1
+  - META: {BLOCK_M: 1, VEC_SIZE: 8, ROW_TILES: 1, CONTIGUOUS_ROWS: false, REDUCE_GROUP: 0, QUANT_PARTS: 1}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_M: 1, VEC_SIZE: 8, ROW_TILES: 1, CONTIGUOUS_ROWS: false, REDUCE_GROUP: 0, QUANT_PARTS: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 1, VEC_SIZE: 8, ROW_TILES: 1, CONTIGUOUS_ROWS: false, REDUCE_GROUP: 0, QUANT_PARTS: 1}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_M: 2, VEC_SIZE: 8, ROW_TILES: 1, CONTIGUOUS_ROWS: false, REDUCE_GROUP: 0, QUANT_PARTS: 1}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_M: 4, VEC_SIZE: 8, ROW_TILES: 1, CONTIGUOUS_ROWS: false, REDUCE_GROUP: 0, QUANT_PARTS: 1}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_M: 8, VEC_SIZE: 8, ROW_TILES: 1, CONTIGUOUS_ROWS: false, REDUCE_GROUP: 0, QUANT_PARTS: 1}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_M: 16, VEC_SIZE: 8, ROW_TILES: 1, CONTIGUOUS_ROWS: false, REDUCE_GROUP: 0, QUANT_PARTS: 1}
+    num_warps: 2
+    num_stages: 1

@@ -1,7 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exact Qwen4Exp NVIDIA source-native RMSNorm and reproducible workloads.
+"""Qwen4Exp source-native RMSNorm and reproducible workloads.
 
 This module never imports a candidate implementation. The optional source path
 explicitly selects an unchanged pinned-source environment, rather than silently
@@ -22,6 +22,15 @@ OP_NAME = "grouped_gemma_rmsnorm"
 DTYPES = [torch.float16, torch.bfloat16, torch.float32]
 IS_INPLACE = False
 NATIVE_MODULE = "vllm.models.qwen4_exp.nvidia.ops.hc"
+_NATIVE_MODULES = {
+    "nvidia": NATIVE_MODULE,
+    "ascend": "vllm_ascend.ops.triton.qwen4_exp.hc",
+    "hygon": "vllm.models.qwen4_exp.amd.ops.hc",
+    "metax": "vllm_metax.models.qwen4_exp.metax.ops.hc",
+    # These distributions ship the portable Triton entry under nvidia.
+    "mthreads": NATIVE_MODULE,
+    "thead": NATIVE_MODULE,
+}
 SOURCE_REFERENCE = "a17e79abde45715e79a00deb99ad34be49162231"
 PINNED_SOURCE_SHA256 = (
     "b30b6e3d15a6d69cd1b6c79182721e386fd0aa282e0c8fcfd42ef7a5246eccd0"
@@ -64,13 +73,15 @@ def native(backend=None):
             if "+cu" in torch.__version__ and not torch.version.hip
             else "unverified"
         )
-    if backend != "nvidia":
-        NATIVE_UNAVAILABLE_REASON = (
-            f"No audited {backend} vendor-native grouped Gemma RMSNorm; "
-            "NVIDIA source is not a same-device vendor baseline"
-        )
+    module_name = _NATIVE_MODULES.get(backend)
+    if module_name is None:
+        NATIVE_UNAVAILABLE_REASON = f"No audited grouped Gemma RMSNorm for {backend}"
         return None
-    selected_source = os.environ.get("FGV_GEMMA_PINNED_NATIVE_SOURCE")
+    selected_source = (
+        os.environ.get("FGV_GEMMA_PINNED_NATIVE_SOURCE")
+        if backend == "nvidia"
+        else None
+    )
     try:
         if selected_source:
             path = Path(selected_source).resolve(strict=True)
@@ -92,25 +103,29 @@ def native(backend=None):
                     raise
             environment = "explicit-pinned-source-native"
         else:
-            module = importlib.import_module(NATIVE_MODULE)
+            module = importlib.import_module(module_name)
             path = Path(module.__file__).resolve(strict=True)
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
             environment = "installed-vllm-native"
         op = getattr(module, OP_NAME)
-        if not callable(op) or op.__module__ != module.__name__:
+        if (
+            not callable(op)
+            or op.__module__ != module.__name__
+            or (not selected_source and module.__name__ != module_name)
+        ):
             raise TypeError("native must be the original source callable")
         NATIVE_PROVENANCE = {
             "environment": environment,
             "module": op.__module__,
             "file": str(path),
             "sha256": digest,
-            "api": NATIVE_MODULE + "." + OP_NAME,
+            "api": module_name + "." + OP_NAME,
             "source_reference": SOURCE_REFERENCE if selected_source else None,
         }
         return op
     except Exception as exc:
         NATIVE_UNAVAILABLE_REASON = (
-            f"{NATIVE_MODULE}.{OP_NAME}: {type(exc).__name__}: {exc}"
+            f"{module_name}.{OP_NAME}: {type(exc).__name__}: {exc}"
         )
         return None
 

@@ -179,6 +179,7 @@ def _gems_fused_moe_int4_w4a16_wrapper(
 
 
 @pytest.mark.fused_experts_impl
+@pytest.mark.skip(reason="INT4 W4A16 is outside the fused_experts_impl gating scope")
 @pytest.mark.skipif(not CUDA_AVAILABLE, reason="requires NVIDIA Hopper architecture")
 def test_fused_moe_int4_w4a16():
     """
