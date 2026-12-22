@@ -265,13 +265,8 @@ jobs:
             pip config set global.extra-index-url "https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/ https://mirrors.163.com/pypi/simple/"
             pip config set global.trusted-host "pypi.tuna.tsinghua.edu.cn mirrors.aliyun.com mirrors.cloud.tencent.com mirrors.163.com"
           fi
-          setup_backend="${vendor,,}"
-          if [ "${setup_backend}" = "hygon" ]; then
-            # The BW1000 CI image uses DTK 26.04.
-            setup_backend=hygon-dtk2604
-          fi
           SKIP_BACKEND_DEPS=1 SKIP_BACKEND_TEST_DEPS=1 \
-            bash tools/setup.sh --no-venv --skip-vllm --skip-compiler --skip-smoke "${setup_backend}"
+            bash tools/setup.sh --no-venv --skip-vllm --skip-compiler --skip-smoke "${vendor,,}"
 
       - name: Check GPU availability
         shell: bash --login -e -o pipefail {0}
