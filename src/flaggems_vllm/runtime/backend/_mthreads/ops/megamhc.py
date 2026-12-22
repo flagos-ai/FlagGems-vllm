@@ -27,9 +27,6 @@ _HIDDEN = 4096
 _STREAMS = 4
 _HEADS = 24
 _NUMERICS = (1e-6, 1e-6, 1e-6, 2.0, 1e-6)
-_EAGER_TOKENS = (1028, 2048, 3076, 3805, 4100, 12991, 13005, 13021, 16384)
-_GRAPH_TOKENS = (1, 2, 4, 8, 16, *range(24, 257, 8), *range(272, 513, 16))
-_SUPPORTED_TOKENS = frozenset((*_GRAPH_TOKENS, *_EAGER_TOKENS))
 
 
 @triton.jit
@@ -92,7 +89,7 @@ def _norm_row(
 
 
 @triton.jit
-def _finish_eager(
+def _finish_tile(
     res_out,
     post_out,
     comb_out,
@@ -182,9 +179,13 @@ def _megamhc_kernel(
     K: tl.constexpr,
     ROWS: tl.constexpr,
     FULL: tl.constexpr,
+    WIDE: tl.constexpr,
 ):
     pid = tl.program_id(0)
     tile = pid // SPLITS
+    if WIDE:
+        # A residual row spans 16384 elements. Widen before offset arithmetic.
+        tile = tile.to(tl.int64)
     split = pid % SPLITS
     rows = tile * M + tl.arange(0, M)
     src = rows if FULL else tl.minimum(rows, tokens - 1)
@@ -254,10 +255,11 @@ def _megamhc_kernel(
         size = M if FULL else tl.minimum(M, tokens - tile * M)
         job = tl.atomic_add(queue, 1, sem="relaxed", scope="gpu")
         if SPLITS >= 16:
-            # Graph buckets have a multiple of eight rows. Run independent
-            # routing and RMSNorm jobs in parallel after the projection.
-            while job < size + size // ROWS:
-                if job < size // ROWS:
+            # The padded scratch tile also covers a partial routing group.
+            # Only valid rows need independent RMSNorm jobs.
+            routing_jobs = tl.cdiv(size, ROWS)
+            while job < size + routing_jobs:
+                if job < routing_jobs:
                     tokens_idx = tile * M + job * ROWS + tl.arange(0, ROWS)
                     offsets = (
                         tokens_idx[:, None] * SPLITS + tl.arange(0, SPLITS)[None, :]
@@ -266,14 +268,14 @@ def _megamhc_kernel(
                     rms = tl.rsqrt(tl.sum(tl.load(base + 24), 1) * (1.0 / 16384) + 1e-6)
                     _routing(comb_out, scale, bias, tokens_idx, base, rms, tokens, ROWS)
                 else:
-                    t = tile * M + job - size // ROWS
+                    t = tile * M + job - routing_jobs
                     _norm_row(
                         res_out, post_out, y_out, scale, bias, norm, part, t, SPLITS
                     )
                 job = tl.atomic_add(queue, 1, sem="relaxed", scope="gpu")
         else:
             while job * ROWS < size:
-                _finish_eager(
+                _finish_tile(
                     res_out,
                     post_out,
                     comb_out,
@@ -444,14 +446,15 @@ def create_mega_mhc_context(
 
     The last four tensors are retained as the model binding. Prepare a separate
     context for each bucket, model binding or in-flight MUSA stream and keep it
-    alive through graph replays.
+    alive through graph replays. Any positive token count supports both eager
+    execution and graph capture with the same prepared context.
     """
     if not isinstance(x, torch.Tensor):
         raise TypeError("MegaMHC x must be a torch.Tensor")
     device = x.device
     if device.type != "musa" or not hasattr(torch, "musa"):
         raise NotImplementedError("MP31 MegaMHC requires MUSA tensors")
-    if x.ndim != 2 or x.shape[0] not in _SUPPORTED_TOKENS:
+    if x.ndim != 2 or x.shape[0] <= 0:
         raise NotImplementedError("Unsupported MP31 MegaMHC input shape")
     tokens = x.shape[0]
     inputs = (
@@ -476,7 +479,11 @@ def create_mega_mhc_context(
         # synchronization, so freeze it before capture and skip runtime tuning.
         if tokens <= 8:
             warps = 32
-            splits, heads = (2, 1) if tokens <= 2 else (1, tokens // 2)
+            # HEADS must be a power of two dividing both 8 and 16.
+            if tokens <= 2:
+                splits, heads = 2, 1
+            else:
+                splits, heads = 1, 2 if tokens <= 4 else 4
             scratch = (
                 torch.empty((tokens, splits, 32), dtype=torch.float32, device=device),
                 torch.zeros((tokens, 2), dtype=torch.int32, device=device),
@@ -498,7 +505,7 @@ def create_mega_mhc_context(
                 splits, rows = 32, 2
             elif tokens <= 512:
                 splits, rows = 16, 2
-            elif tokens == 1028:
+            elif tokens <= 1028:
                 splits, rows = 8, 4
             elif tokens <= 4100:
                 splits, rows = 4, 4
@@ -512,10 +519,11 @@ def create_mega_mhc_context(
             )
             grid = (tiles * splits,)
             kernel = _megamhc_kernel
-            args = (tokens, splits, 32, 32, rows, tokens % 32 == 0)
+            wide = residual.numel() > 2**31
+            args = (tokens, splits, 32, 32, rows, tokens % 32 == 0, wide)
             warps = 4
         # Override the MHC module's global LLC setting locally. Enabling
-        # it increases latency for these short MP31 graph kernels.
+        # it increases latency for these short MP31 kernels.
         options = dict(num_warps=warps, num_stages=1)
         if tokens <= 512:
             options["enable_llc_opt"] = False

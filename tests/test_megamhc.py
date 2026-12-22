@@ -59,6 +59,7 @@ from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
 pytestmark = pytest.mark.megamhc
 CORE_TOKENS = (1, 24, 64, 128, 512, 1028, 2048, 3076, 16384)
+COMPREHENSIVE_TOKENS = (*GRAPH_TOKENS, *EAGER_TOKENS)
 
 
 def _is_hopper() -> bool:
@@ -310,7 +311,11 @@ def _capture_musa_graph(call, stream, calls=1):
     return graph, outputs
 
 
-@pytest.mark.parametrize("tokens", (*GRAPH_TOKENS, *EAGER_TOKENS))
+# Exercise both modes for the entire benchmark matrix and ragged tile sizes.
+@pytest.mark.parametrize(
+    "tokens",
+    (*COMPREHENSIVE_TOKENS, 3, 6, 7, 9, 17, 129, 161, 353, 511, 513, 1029, 4101),
+)
 def test_megamhc_musa_matrix(tokens, pytestconfig):
     device = _require_mp31()
     if pytestconfig.getoption("--quick", default=False) and tokens not in CORE_TOKENS:
@@ -331,26 +336,26 @@ def test_megamhc_musa_matrix(tokens, pytestconfig):
         _assert_gpu_outputs(_run_gpu_case(inputs, context), expected)
         _assert_gpu_outputs(_run_gpu_case(changed, context), changed_expected)
 
-        if tokens in GRAPH_TOKENS:
-            out = tuple(torch.empty_like(value) for value in expected)
-            graph, actual = _capture_musa_graph(
-                lambda: _run_gpu_case(inputs, context, out=out), stream
-            )
-            assert all(value is supplied for value, supplied in zip(actual, out))
-            graph.replay()
-            _assert_gpu_outputs(actual, expected)
-            for key in ("x", "residual", "post", "comb"):
-                inputs[key].copy_(changed[key])
-            graph.replay()
-            _assert_gpu_outputs(actual, changed_expected)
+        out = tuple(torch.empty_like(value) for value in expected)
+        graph, actual = _capture_musa_graph(
+            lambda: _run_gpu_case(inputs, context, out=out), stream
+        )
+        assert all(value is supplied for value, supplied in zip(actual, out))
+        graph.replay()
+        _assert_gpu_outputs(actual, expected)
+        for key in ("x", "residual", "post", "comb"):
+            inputs[key].copy_(changed[key])
+        graph.replay()
+        _assert_gpu_outputs(actual, changed_expected)
 
 
-def test_megamhc_musa_graph_queue_wraparound():
+@pytest.mark.parametrize("tokens", (129, 513))
+def test_megamhc_musa_graph_queue_wraparound(tokens):
     device = _require_mp31()
     stream = torch.musa.Stream(device=device)
     with torch.musa.stream(stream):
         # Include a partial tile and alternate both queues across replays.
-        inputs = _make_inputs(136, device)
+        inputs = _make_inputs(tokens, device)
         context = flaggems_vllm.create_mega_mhc_context(*inputs.values())
         graph, actual = _capture_musa_graph(
             lambda: _run_gpu_case(inputs, context), stream, calls=3
@@ -418,19 +423,17 @@ def test_megamhc_musa_single_kernel(tokens):
         call()
         stream.synchronize()
         _assert_single_kernel(call, stream, activity)
-        if tokens in GRAPH_TOKENS:
-            graph, outputs = _capture_musa_graph(call, stream)
+        graph, outputs = _capture_musa_graph(call, stream)
 
-            def replay():
-                graph.replay()
-                return outputs
+        def replay():
+            graph.replay()
+            return outputs
 
-            _assert_single_kernel(replay, stream, activity)
+        _assert_single_kernel(replay, stream, activity)
 
 
-@pytest.mark.parametrize("tokens", (0, 17))
-def test_megamhc_musa_rejects_unsupported_tokens(tokens):
-    inputs = _make_inputs(tokens, _require_mp31())
+def test_megamhc_musa_rejects_empty_input():
+    inputs = _make_inputs(0, _require_mp31())
     with pytest.raises(NotImplementedError):
         flaggems_vllm.create_mega_mhc_context(*inputs.values())
 

@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import importlib
-import statistics
 import warnings
 from dataclasses import asdict
 from functools import partial
@@ -29,10 +28,8 @@ import torch
 import flaggems_vllm
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 from tests.test_megamhc import (
+    COMPREHENSIVE_TOKENS,
     CORE_TOKENS,
-    EAGER_TOKENS,
-    GRAPH_TOKENS,
-    _capture_musa_graph,
     _make_inputs,
     _require_mp31,
 )
@@ -41,7 +38,6 @@ from . import base
 from .conftest import Config, update_result
 from .consts import BenchLevel, BenchmarkMetrics, BenchmarkResult, BenchMode
 
-COMPREHENSIVE_TOKENS = (*GRAPH_TOKENS, *EAGER_TOKENS)
 _NATIVE = None
 
 
@@ -105,9 +101,10 @@ def _baseline(x, residual, post, comb, fn, scale, base_value, norm, context):
 class MegaMHCBenchmark(base.Benchmark):
     DEFAULT_METRICS = ["latency_base", "latency", "speedup"]
     DEFAULT_DTYPES = [torch.bfloat16]
-    DEFAULT_SHAPE_DESC = (
-        "T, execution mode" if flaggems_vllm.vendor_name == "mthreads" else "T"
-    )
+    DEFAULT_SHAPE_DESC = "T"
+    # Keep graph capture on the stream that owns the prepared MUSA context.
+    fixed_graph_replay = flaggems_vllm.vendor_name == "mthreads"
+    strict_vendor_baseline = flaggems_vllm.vendor_name == "mthreads"
 
     def set_shapes(self, shape_file_path=None):
         del shape_file_path
@@ -118,34 +115,6 @@ class MegaMHCBenchmark(base.Benchmark):
         )
         self.shapes = [(tokens_value,) for tokens_value in tokens]
         self.shape_desc = self.DEFAULT_SHAPE_DESC
-
-    def record_shapes(self, x, *args, **kwargs):
-        if x.device.type != "musa":
-            return super().record_shapes(x, *args, **kwargs)
-        tokens = x.shape[0]
-        return (tokens, "graph" if tokens in GRAPH_TOKENS else "eager")
-
-    def get_latency(self, op, x, *args, **kwargs):
-        if x.device.type != "musa" or x.shape[0] not in GRAPH_TOKENS:
-            return super().get_latency(op, x, *args, **kwargs)
-        stream = torch.musa.current_stream(x.device)
-        calls_per_graph = 16
-        graph, outputs = _capture_musa_graph(
-            lambda: op(x, *args, **kwargs), stream, calls=calls_per_graph
-        )
-        for _ in range(Config.warm_up):
-            graph.replay()
-        start = torch.musa.Event(enable_timing=True)
-        stop = torch.musa.Event(enable_timing=True)
-        times = []
-        for _ in range(max(1, Config.repetition)):
-            start.record(stream)
-            graph.replay()
-            stop.record(stream)
-            stop.synchronize()
-            times.append(start.elapsed_time(stop) / calls_per_graph)
-        del outputs
-        return statistics.median(times)
 
     def get_input_iter(self, dtype):
         from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megamhc.tle.prepared_launcher import (
@@ -189,11 +158,11 @@ def test_megamhc():
         )
         benchmark.run()
         return
-    if Config.mode is not BenchMode.KERNEL:
-        raise ValueError("MegaMHC benchmark requires --mode kernel")
     if flaggems_vllm.vendor_name == "mthreads":
         _require_mp31()
     elif flaggems_vllm.vendor_name == "nvidia":
+        if Config.mode is not BenchMode.KERNEL:
+            raise ValueError("MegaMHC benchmark requires --mode kernel")
         if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
             pytest.skip("requires SM90")
         if not has_triton_tle(3, 6, 0):
@@ -209,7 +178,7 @@ def test_megamhc():
         gems_op=_candidate,
         dtypes=[torch.bfloat16],
     )
-    if flaggems_vllm.vendor_name == "mthreads":
+    if flaggems_vllm.vendor_name == "mthreads" and Config.mode == BenchMode.CUDAGRAPH:
         with torch.musa.stream(torch.musa.Stream()):
             benchmark.run()
     else:
