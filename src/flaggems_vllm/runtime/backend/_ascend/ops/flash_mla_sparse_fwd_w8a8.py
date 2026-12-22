@@ -111,6 +111,7 @@ def flash_mla_sparse_fwd_w8a8(
     int32 physical token indices [B, Q, topk]. Returns bfloat16 output [B, Q, H, 512]
     and natural-log float32 LSE [B, H, Q].
     """
+    logger.debug("GEMS_ASCEND FLASH_MLA_SPARSE_FWD_W8A8")
     if softmax_scale is not None and (
         isinstance(softmax_scale, bool) or not isinstance(softmax_scale, (int, float))
     ):

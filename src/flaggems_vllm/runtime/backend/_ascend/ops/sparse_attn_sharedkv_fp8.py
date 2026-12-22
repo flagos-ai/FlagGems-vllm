@@ -34,6 +34,7 @@ and SCFA sparse indices (`ori_block_table`, `cmp_block_table`,
 `dequant_e4m3_ue8m0_rows` and the attention kernels with zero cached map state.
 """
 
+import logging
 from typing import Optional
 
 import torch
@@ -56,6 +57,8 @@ from flaggems_vllm.runtime.backend._ascend.ops.sparse_attn_sharedkv_fp8_kernels 
     _sharedkv_fp8_requests_kernel,
     _sharedkv_fp8_window_kernel,
 )
+
+logger = logging.getLogger(__name__)
 
 NOPE_BYTES = 448
 ROPE_DIM = HEAD_DIM - NOPE_BYTES
@@ -789,6 +792,7 @@ def sparse_attn_sharedkv_fp8(
     **unused,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Decode over the packed FP8 KV cache; returns (attention, empty_lse)."""
+    logger.debug("GEMS_ASCEND SPARSE_ATTN_SHAREDKV_FP8")
     for name in ("ori_sparse_indices", "host_q_lens", "host_kv_lens"):
         if unused.get(name) is not None:
             raise NotImplementedError(f"{name} is not supported by the FP8 path.")

@@ -39,6 +39,7 @@ packing, so value magnitudes must stay inside the FP16 range for full accuracy.
 
 from __future__ import annotations
 
+import logging
 import math
 from functools import lru_cache
 from typing import Callable, Optional, Sequence
@@ -55,6 +56,8 @@ from flaggems_vllm.runtime.backend._ascend.ops.sparse_attn_sharedkv_fp8 import (
     is_packed_fp8_cache,
     sparse_attn_sharedkv_fp8,
 )
+
+logger = logging.getLogger(__name__)
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
 
@@ -9262,6 +9265,7 @@ def sparse_attn_sharedkv(
     stream before the next call, or clone it in the caller if retaining it.
     The operation is inference-only and does not return softmax LSE.
     """
+    logger.debug("GEMS_ASCEND SPARSE_ATTN_SHAREDKV")
     if q.device.type != "npu":
         raise NotImplementedError(
             "SparseAttnSharedKV is implemented only for Ascend NPU."
