@@ -92,7 +92,7 @@ if _HAS_ILV_GLUON:
             threads_per_warp=[16, 4],
             warps_per_cta=[1, 4],
             order=[1, 0],
-            is_sme=True,
+            load_type=1,
             sme_warps_per_cta=[1, 4],
         )
         sme_kpe: gl.constexpr = gl.BlockedLayout(
@@ -100,7 +100,7 @@ if _HAS_ILV_GLUON:
             threads_per_warp=[16, 4],
             warps_per_cta=[2, 2],
             order=[1, 0],
-            is_sme=True,
+            load_type=1,
             sme_warps_per_cta=[1, 2],
         )
         sh_tcu: gl.constexpr = gl.SwizzledSharedLayout(
@@ -193,6 +193,14 @@ if _HAS_ILV_GLUON:
             valid = (n_start + nvec) < seq_len
             sT = gl.where(gl.expand_dims(valid, 1), sT, float("-inf"))
 
+            # Start the next tile's block-table lookup before softmax so its
+            # global load overlaps with softmax and PV0 MMA on newer FlagTree.
+            n_next = n_start + BLOCK_N
+            pid_n = gl.minimum(n_next // PAGE_SIZE, last_page)
+            row_in_n = gl.minimum(n_next - pid_n * PAGE_SIZE, PAGE_SIZE - BLOCK_N)
+            page_n = gl.load(bt_base + pid_n)
+            rn = (page_n.to(gl.int64) * PAGE_SIZE + row_in_n.to(gl.int64)) * stride_krow
+
             m_new = gl.maximum(m_i, gl.max(sT, axis=0))
             alpha = gl.exp2(m_i - m_new)
             pT = gl.exp2(sT - gl.expand_dims(m_new, 0))
@@ -208,11 +216,6 @@ if _HAS_ILV_GLUON:
             m_i = m_new
 
             # Prefetch the next KV tile into the freed half buffers.
-            n_next = n_start + BLOCK_N
-            pid_n = gl.minimum(n_next // PAGE_SIZE, last_page)
-            row_in_n = gl.minimum(n_next - pid_n * PAGE_SIZE, PAGE_SIZE - BLOCK_N)
-            page_n = gl.load(bt_base + pid_n)
-            rn = (page_n.to(gl.int64) * PAGE_SIZE + row_in_n.to(gl.int64)) * stride_krow
             ilv.ivcore11.async_copy.async_copy_global_to_shared(
                 v0_smem, K + rn + row_v + gl.expand_dims(kc_v, 0), stride_krow
             )
