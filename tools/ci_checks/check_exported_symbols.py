@@ -13,35 +13,29 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Check that exported symbols are declared in conf/operators.yaml.
+"""Check that exported symbols are declared in the operator yaml files.
 
 Ported from FlagGems ``tools/ci_checks/check_exported_symbols.py``.
-Unlike ``check_exported_ops_registered.py`` (which only inspects the literal
-``__all__ = [...]`` in ``src/flaggems_vllm/ops/__init__.py``), this check
-covers:
-  - ``src/flaggems_vllm/__init__.py``
-  - ``src/flaggems_vllm/ops/__init__.py``
-  - every ``src/flaggems_vllm/runtime/backend/**/ops/__init__.py``
+``conf/operators.yaml`` is the operator API of the repository.
+``conf/unrecognized_operators.yaml`` lists exports that are not registered
+there yet; they are accepted, but each should be reviewed and moved over.
 
-and handles ``__all__ = [...]``, ``__all__ += [...]``, ``__all__.extend(...)``
-and ``__all__.append("x")``.
+Every name listed in ``__all__`` of the operator packages (top-level
+``flaggems_vllm``, ``ops``, and every backend ``ops/`` package) must be an
+``id`` in one of these files. The top-level ``flaggems_vllm`` package may
+additionally export the public helpers in ``PUBLIC_API``.
 
-Pre-existing unregistered exports are carried in:
-  - ``tools/ci_checks/unregistered_exports_baseline.txt`` (shared with
-    ``check_exported_ops_registered.py``)
-  - ``tools/ci_checks/exported_symbols_baseline.txt`` (additional backend
-    exports not yet registered in ``conf/operators.yaml``, format
-    ``<path>::<name>``)
+Fix a violation by adding the operator to ``conf/operators.yaml``, or by not
+exporting the symbol (import it from its submodule where it is needed).
 
 Exit codes:
   0 - all checks pass
-  1 - rule violations or stale baseline entries found
+  1 - rule violations found
   2 - script internal error
 """
 
 from __future__ import annotations
 
-import argparse
 import ast
 import sys
 from pathlib import Path
@@ -49,9 +43,10 @@ from pathlib import Path
 import yaml
 
 SRC = Path("src/flaggems_vllm")
-OPERATORS_YAML = Path("conf/operators.yaml")
-SHARED_BASELINE = Path("tools/ci_checks/unregistered_exports_baseline.txt")
-BACKEND_BASELINE = Path("tools/ci_checks/exported_symbols_baseline.txt")
+YAML_FILES = [Path("conf/operators.yaml")]
+# Exported names that are not registered in conf/operators.yaml yet. They count
+# as declared, but must not repeat an id of the registered file.
+UNRECOGNIZED_YAML = Path("conf/unrecognized_operators.yaml")
 
 MAIN_INIT = SRC / "__init__.py"
 GENERIC_INITS = [
@@ -71,22 +66,26 @@ PUBLIC_API = {
 }
 
 
-def load_yaml_ids() -> set[str]:
-    if not OPERATORS_YAML.exists():
-        raise FileNotFoundError(f"Cannot find {OPERATORS_YAML}")
-    data = yaml.safe_load(OPERATORS_YAML.read_text(encoding="utf-8")) or {}
+def _read_ids(path: Path) -> set[str]:
+    if not path.exists():
+        return set()
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     return {op["id"] for op in data.get("ops", []) if "id" in op}
 
 
-def load_lines(path: Path) -> set[str]:
-    if not path.exists():
-        return set()
-    entries = set()
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.split("#", 1)[0].strip()
-        if line:
-            entries.add(line)
-    return entries
+def load_yaml_ids() -> set[str]:
+    """Ids of the registered operator yaml file and of the unrecognized list."""
+    ids: set[str] = set()
+    for path in YAML_FILES:
+        ids |= _read_ids(path)
+    return ids | _read_ids(UNRECOGNIZED_YAML)
+
+
+def find_duplicate_unrecognized() -> set[str]:
+    registered: set[str] = set()
+    for path in YAML_FILES:
+        registered |= _read_ids(path)
+    return _read_ids(UNRECOGNIZED_YAML) & registered
 
 
 def collect_inits() -> list[Path]:
@@ -143,71 +142,44 @@ def read_all(path: Path) -> list[tuple[str, int]]:
     return names
 
 
-def find_unregistered(
-    ids: set[str], shared_baseline: set[str]
-) -> dict[str, tuple[Path, str, int]]:
-    found: dict[str, tuple[Path, str, int]] = {}
+def find_violations(ids: set[str]) -> list[tuple[Path, str, int]]:
+    violations: list[tuple[Path, str, int]] = []
     for init in collect_inits():
-        allowed = ids | shared_baseline | {WILDCARD}
+        allowed = ids | {WILDCARD}
         if init == MAIN_INIT:
             allowed |= PUBLIC_API
         for name, line in read_all(init):
             if name not in allowed:
-                key = f"{init.as_posix()}::{name}"
-                found.setdefault(key, (init, name, line))
-    return found
+                violations.append((init, name, line))
+    return violations
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--update-baseline",
-        action="store_true",
-        help="rewrite exported_symbols_baseline.txt with current unregistered exports",
-    )
-    args = parser.parse_args()
-
     try:
-        ids = load_yaml_ids()
-        shared = load_lines(SHARED_BASELINE)
-        found = find_unregistered(ids, shared)
+        violations = find_violations(load_yaml_ids())
+        duplicates = sorted(find_duplicate_unrecognized())
     except (OSError, yaml.YAMLError, SyntaxError, KeyError) as exc:
         print(f"::error::check_exported_symbols failed: {exc}", file=sys.stderr)
         return 2
 
-    if args.update_baseline:
-        header = (
-            "# Exported symbols in __all__ (including backend ops/__init__.py) that\n"
-            "# are not yet registered in conf/operators.yaml and not listed in\n"
-            "# unregistered_exports_baseline.txt. Format: <path>::<name>.\n"
-            "# Do not add new entries; register new operators in conf/operators.yaml.\n"
+    for name in duplicates:
+        print(
+            f"::error file={UNRECOGNIZED_YAML.as_posix()}::'{name}' is already "
+            "registered in conf/operators.yaml, delete it from the unrecognized list"
         )
-        content = header + "".join(f"{k}\n" for k in sorted(found))
-        BACKEND_BASELINE.write_text(content, encoding="utf-8")
-        print(f"Wrote {len(found)} entries to {BACKEND_BASELINE}")
-        return 0
-
-    baseline = load_lines(BACKEND_BASELINE)
-    violations = [found[k] for k in sorted(found) if k not in baseline]
-    stale = sorted(k for k in baseline if k not in found)
-
     for init, name, line in violations:
         print(
             f"::error file={init.as_posix()},line={line}::'{name}' is exported in "
-            "__all__ but is not an id in conf/operators.yaml"
+            "__all__ but is not an id in conf/operators.yaml or "
+            "conf/unrecognized_operators.yaml"
         )
-    for key in stale:
-        print(f"::error::stale entry, delete it from {BACKEND_BASELINE.name}: {key}")
-    if violations or stale:
+    if duplicates or violations:
         print(
-            f"\n{len(violations)} violation(s), {len(stale)} stale baseline entry(ies). "
-            "Register the operator in conf/operators.yaml, or stop exporting the symbol."
+            f"\n{len(duplicates)} duplicate id(s), {len(violations)} violation(s). "
+            "Add the operator to the yaml, or stop exporting the symbol."
         )
         return 1
-    print(
-        f"check_exported_symbols: OK "
-        f"({len(collect_inits())} __init__.py files, {len(baseline)} baseline entries)"
-    )
+    print(f"check_exported_symbols: OK ({len(collect_inits())} __init__.py files)")
     return 0
 
 
