@@ -2,13 +2,47 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared helpers for the MiniMax M3 cache benchmarks and tests."""
 
+import inspect
+
 NAME = "fused_minimax_m3_qknorm_rope_kv_insert"
 HEAD_DIM = 128
 ROTARY = 64
 EPS = 1e-6
 
 
-def native(device_type="cuda"):
+def _adapt_native_cache_abi(fn, kv_cache_dtype):
+    """Keep a common 20-argument caller ABI for both vLLM wrappers."""
+    parameters = inspect.signature(fn).parameters
+    cache_dtype = parameters.get("kv_cache_dtype")
+    if cache_dtype is not None:
+        if cache_dtype.kind is inspect.Parameter.POSITIONAL_ONLY:
+            return fn
+
+        def run(*args):
+            return fn(*args[:-1], kv_cache_dtype=args[-1])
+
+        return run
+
+    positional = [
+        param
+        for param in parameters.values()
+        if param.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if len(positional) != 19 or positional[-1].name != "index_q_out":
+        raise NotImplementedError("Installed vLLM has an unknown MiniMax cache ABI")
+    if kv_cache_dtype not in ("auto", "bfloat16"):
+        raise NotImplementedError("Legacy vLLM MiniMax supports only a BF16 cache")
+
+    def run_bf16(*args):
+        if args[-1] not in ("auto", "bfloat16"):
+            raise NotImplementedError("Legacy vLLM MiniMax supports only a BF16 cache")
+        return fn(*args[:-1])
+
+    return run_bf16
+
+
+def native(device_type="cuda", *, kv_cache_dtype="auto"):
     import torch
     import vllm._custom_ops as ops
 
@@ -21,7 +55,7 @@ def native(device_type="cuda"):
         raise NotImplementedError(
             f"Installed vLLM has no {dispatch} dispatch for MiniMax"
         )
-    return fn
+    return _adapt_native_cache_abi(fn, kv_cache_dtype)
 
 
 def reference(torch, x, weights, table, pos, heads):

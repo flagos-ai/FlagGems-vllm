@@ -326,23 +326,26 @@ def test_grouped_minimax_native_fp8_cache(tokens, heads):
     from benchmark.minimax_m3_cache_benchmark_utils import make_case, native
 
     try:
-        original = native()
-    except (ImportError, OSError, NotImplementedError) as exc:
-        pytest.skip(f"Native MiniMax unavailable: {exc}")
-    src, (na, _), (ga, _), _ = make_case(
+        original = native(kv_cache_dtype="fp8_e4m3")
+    except (ImportError, OSError, NotImplementedError):
+        original = None
+    src, (na, _), (ga, _), bf16_ref = make_case(
         torch, tokens, 16, (heads, 1, 1), flaggems_vllm.device, "head-major"
     )
     na, ga = list(na), list(ga)
-    native_cache = torch.full(na[14].shape, 53, dtype=torch.uint8, device="cuda")
-    candidate_cache = native_cache.clone()
-    na[14], ga[14] = native_cache, candidate_cache
-    na[-1] = ga[-1] = "fp8_e4m3"
-    original(*na)
+    candidate_cache = torch.full(na[14].shape, 53, dtype=torch.uint8, device=src.device)
+    ga[14], ga[-1] = candidate_cache, "fp8_e4m3"
     flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert(*ga)
-    if flaggems_vllm.vendor_name == "hygon":
-        # Hygon's native op rounds the normalized key to BF16 before E4M3.
-        # FlagGems encodes the FP32 result directly. Verify both against
-        # independent CPU references, including untouched cache bytes.
+    if original is not None:
+        native_cache = torch.full_like(candidate_cache, 53)
+        na[14], na[-1] = native_cache, "fp8_e4m3"
+        original(*na)
+
+    if original is None or flaggems_vllm.vendor_name == "hygon":
+        # The legacy PPU wrapper exposes BF16 only. Still execute its FlagGems
+        # FP8 path and compare every byte against a literal CPU reference.
+        # Hygon's native op rounds the key to BF16 before E4M3; its FlagGems
+        # path encodes the FP32 result directly.
         packed = src.cpu().view(tokens, heads + 4, 128)
         key = literal_norm_rope(
             packed[:, heads : heads + 1],
@@ -353,10 +356,10 @@ def test_grouped_minimax_native_fp8_cache(tokens, heads):
         )
         value = packed[:, heads + 1 : heads + 2].float()
         slots = na[12].cpu()
-        for actual, k in (
-            (candidate_cache, key),
-            (native_cache, key.bfloat16().float()),
-        ):
+        pairs = [(candidate_cache, key)]
+        if original is not None:
+            pairs.append((native_cache, key.bfloat16().float()))
+        for actual, k in pairs:
             expected = torch.full(actual.shape, 53, dtype=torch.uint8)
             expected[slots // 16, 0, slots % 16] = (
                 torch.cat((k, value), dim=-1)
@@ -367,8 +370,12 @@ def test_grouped_minimax_native_fp8_cache(tokens, heads):
             assert torch.equal(actual.cpu(), expected)
     else:
         assert torch.equal(candidate_cache, native_cache)
-    for index in (0, 15, 17, 18):
-        torch.testing.assert_close(ga[index], na[index], atol=0.016, rtol=0.008)
+    if original is None:
+        for arg, expected in zip((0, 17, 18, 15), (*bf16_ref[:3], bf16_ref[4])):
+            torch.testing.assert_close(ga[arg].cpu(), expected, atol=0.016, rtol=0.008)
+    else:
+        for index in (0, 15, 17, 18):
+            torch.testing.assert_close(ga[index], na[index], atol=0.016, rtol=0.008)
 
 
 @pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA required")
@@ -420,7 +427,14 @@ def test_mthreads_minimax_packed_fp8(tokens, heads):
         .to(torch.float8_e4m3fn)
         .view(torch.uint8)
     )
-    assert torch.equal(cache.cpu(), expected)
+    actual = cache.cpu()
+    if not torch.equal(actual, expected):
+        mismatch = (actual != expected).nonzero()
+        first = tuple(mismatch[0].tolist())
+        pytest.fail(
+            f"{mismatch.size(0)} different E4M3 bytes; first at {first}: "
+            f"actual=0x{actual[first].item():02x}, expected=0x{expected[first].item():02x}"
+        )
 
 
 @pytest.mark.fused_minimax_m3_qknorm_rope_kv_insert

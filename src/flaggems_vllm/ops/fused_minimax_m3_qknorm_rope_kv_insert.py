@@ -8,6 +8,7 @@ uses no vLLM compiled extension and does not quantize query tensors.
 """
 
 import logging
+from contextlib import nullcontext
 
 import torch
 import triton
@@ -69,6 +70,7 @@ def _fused_minimax_m3_grouped_kernel(
     HAS_IQ_OUT: tl.constexpr,
     FP8_KV: tl.constexpr,
     BLOCK_HEAD: tl.constexpr,
+    ROUND_FP32: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     first_head = tl.program_id(1) * BLOCK_HEAD
@@ -107,7 +109,13 @@ def _fused_minimax_m3_grouped_kernel(
         ).to(tl.float32)
         weights = tl.where(is_iq[:, None], iqw[None, :], weights)
         weights = tl.where(is_ik[:, None], ikw[None, :], weights)
-    rms = tl.rsqrt(tl.sum(x * x, axis=1) / 128.0 + EPS)
+    variance = tl.sum(x * x, axis=1) / 128.0 + EPS
+    if ROUND_FP32:
+        # Approximate reciprocal square root can cross an E4M3 rounding
+        # midpoint. Match the CPU reference's separate FP32 sqrt and divide.
+        rms = tl.div_rn(1.0, tl.sqrt_rn(variance))
+    else:
+        rms = tl.rsqrt(variance)
     norm = (x * rms[:, None]) * (1.0 + weights)
     partner_d = tl.where(d < ROT, d ^ (ROT // 2), d)
     partner = tl.gather(
@@ -117,8 +125,12 @@ def _fused_minimax_m3_grouped_kernel(
     phase = d % (ROT // 2)
     c = tl.load(cos_sin + pos * ROT + phase, d < ROT, other=1).to(tl.float32)
     s = tl.load(cos_sin + pos * ROT + ROT // 2 + phase, d < ROT, other=0).to(tl.float32)
-    first = tl.fma(norm, c[None, :], -partner * s[None, :])
-    second = tl.fma(norm, c[None, :], partner * s[None, :])
+    if ROUND_FP32:
+        first = norm * c[None, :] - partner * s[None, :]
+        second = norm * c[None, :] + partner * s[None, :]
+    else:
+        first = tl.fma(norm, c[None, :], -partner * s[None, :])
+        second = tl.fma(norm, c[None, :], partner * s[None, :])
     result = tl.where(
         d[None, :] < ROT, tl.where(d[None, :] < ROT // 2, first, second), norm
     )
@@ -412,6 +424,7 @@ def _fused_minimax_m3_op(
     head_programs = packed_heads
     extra_meta = ()
     num_warps = 1
+    compiler_context = nullcontext()
     if device.vendor_name in ("thead", "hygon", "mthreads"):
         if device.vendor_name == "thead":
             from flaggems_vllm.runtime.backend._thead.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E501
@@ -419,9 +432,11 @@ def _fused_minimax_m3_op(
             )
         elif device.vendor_name == "hygon":
             from flaggems_vllm.runtime.backend._hygon.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E501
+                flat_memory_lowering,
                 launch_config,
             )
 
+            compiler_context = flat_memory_lowering()
         else:
             from flaggems_vllm.runtime.backend._mthreads.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E501
                 launch_config,
@@ -430,7 +445,7 @@ def _fused_minimax_m3_op(
         block_head, num_warps = launch_config(qkv.shape[0], packed_heads)
         head_programs = triton.cdiv(packed_heads, block_head)
         kernel = _fused_minimax_m3_grouped_kernel
-        extra_meta = (block_head,)
+        extra_meta = (block_head, device.vendor_name == "mthreads" and fp8_kv)
         logger.debug(
             "GEMS_%s FUSED_MINIMAX_M3_QKNORM_ROPE_KV_INSERT",
             device.vendor_name.upper(),
@@ -461,7 +476,7 @@ def _fused_minimax_m3_op(
         # the same KV cache format on these devices.
         if device.vendor_name == "nvidia" and fp8_kv:
             extra_meta = (True, torch.cuda.get_device_capability(qkv.device) < (8, 9))
-    with torch_device_fn.device(qkv.device):
+    with torch_device_fn.device(qkv.device), compiler_context:
         kernel[(qkv.shape[0], head_programs)](
             qkv,
             q_norm_weight,
