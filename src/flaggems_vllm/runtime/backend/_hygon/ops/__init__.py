@@ -139,6 +139,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.megamoe import (
     megamoe_int8,
     prepare_megamoe_int8,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.megapreattention import megapreattention
 from flaggems_vllm.runtime.backend._hygon.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._hygon.ops.mhc_shifted_post_pre import (
     mhc_shifted_post_pre,
@@ -255,6 +256,7 @@ __all__ = [
     "matmul_persistent",
     "megamoe_fp8",
     "megamoe_int8",
+    "megapreattention",
     "mhc_pre_broadcast",
     "mhc_shifted_post_pre",
     "moe_permute",
