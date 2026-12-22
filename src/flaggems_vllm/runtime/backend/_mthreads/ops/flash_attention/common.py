@@ -165,7 +165,7 @@ def gather_cache_kernel(
     VS: tl.constexpr,
     VH: tl.constexpr,
     TS: tl.constexpr,
-    NK: tl.constexpr,
+    NK,
     PERMUTE: tl.constexpr = False,
     KVTILE: tl.constexpr = 64,
     BN: tl.constexpr = 32,
@@ -309,7 +309,7 @@ def prepare_key_norms(k, table, used, maxk=None):
 def compact_tile_coords(
     task,
     cuq,
-    BATCH: tl.constexpr,
+    BATCH,
     BB: tl.constexpr,
     BM: tl.constexpr,
     HEAD_PACK: tl.constexpr,

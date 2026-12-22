@@ -4,5 +4,8 @@
 from flaggems_vllm.runtime.backend._mthreads.ops.flash_attention.launcher import (
     launch_attention,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.flash_attention.prefill import (
+    SUPPORTS_D128_TLE_ATTENTION,
+)
 
-__all__ = ["launch_attention"]
+__all__ = ["SUPPORTS_D128_TLE_ATTENTION", "launch_attention"]

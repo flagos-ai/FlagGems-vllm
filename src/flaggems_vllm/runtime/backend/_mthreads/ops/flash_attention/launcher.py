@@ -150,6 +150,7 @@ def launch_attention(
             alibi_slopes,
             plan,
             max_seqlen_k,
+            scale=scale,
         ):
             route, cached_options = cached_routes(
                 q, scale, max_seqlen_q, max_seqlen_k, cu_seqlens_q.numel() - 1
