@@ -805,6 +805,7 @@ def mhc_pre_broadcast(
     with a one-time warning logged so the gap can be closed with a real
     profiled entry later.
     """
+    logger.debug("GEMS_HYGON MHC_PRE_BROADCAST")
     assert residual.dtype == torch.bfloat16 and residual.dim() == 2
     assert fn_broadcast.dtype == torch.float32
     assert norm_weight is not None, "broadcast mHC pre requires fused RMSNorm"
