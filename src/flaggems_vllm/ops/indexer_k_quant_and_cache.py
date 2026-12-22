@@ -19,6 +19,15 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.utils.triton_version_utils import has_tle_range_loop_vectorize
+
+_HAS_TLE_RANGE_LOOP_VECTORIZE = has_tle_range_loop_vectorize()
+
+if _HAS_TLE_RANGE_LOOP_VECTORIZE:
+    import triton.experimental.tle.language as tle
+else:
+    tle = None
+
 
 def _get_fp8_dtype() -> torch.dtype:
     try:
@@ -39,6 +48,42 @@ def _get_fp8_dtype() -> torch.dtype:
 
 def _is_fp8_fnuz(dtype: torch.dtype) -> bool:
     return hasattr(torch, "float8_e4m3fnuz") and dtype == torch.float8_e4m3fnuz
+
+
+@triton.jit
+def _quantize_and_store_blocks(
+    src_ptr,
+    dst_ptr,
+    dst_scale_ptr,
+    quant_block_id,
+    quant_block_offsets,
+    num_quant_blocks,
+    head_dim: tl.constexpr,
+    QUANT_BLOCK_SIZE: tl.constexpr,
+    IS_FNUZ: tl.constexpr,
+    USE_UE8M0: tl.constexpr,
+):
+    head_offsets = tl.arange(0, QUANT_BLOCK_SIZE)
+    offsets = (
+        quant_block_id + quant_block_offsets[:, None]
+    ) * QUANT_BLOCK_SIZE + head_offsets[None, :]
+    mask = offsets < head_dim
+
+    val = tl.load(src_ptr + offsets, mask=mask, other=0.0)
+    amax = tl.max(tl.abs(val).to(tl.float32), axis=1)
+    if IS_FNUZ:
+        scale = tl.maximum(1e-4, amax) / 224.0
+    else:
+        scale = tl.maximum(1e-4, amax) / 448.0
+
+    if USE_UE8M0:
+        scale = tl.exp2(tl.ceil(tl.log2(scale)))
+
+    fp8_val = (val.to(tl.float32) / scale[:, None]).to(dst_ptr.type.element_ty)
+    tl.store(dst_ptr + offsets, fp8_val, mask=mask)
+
+    scale_mask = quant_block_id + quant_block_offsets < num_quant_blocks
+    tl.store(dst_scale_ptr + quant_block_offsets, scale, mask=scale_mask)
 
 
 @triton.autotune(
@@ -65,15 +110,10 @@ def _indexer_k_quant_and_cache_kernel(
     IS_FNUZ: tl.constexpr,
     USE_UE8M0: tl.constexpr,
     NUM_TOKENS_PAD: tl.constexpr,
+    USE_TLE_RANGE: tl.constexpr,
 ):
     tid = tl.program_id(0)
     quant_block_id = tl.program_id(1) * 4
-    quant_block_offsets = tl.arange(0, 4)
-    head_offsets = tl.arange(0, QUANT_BLOCK_SIZE)
-    offsets = (
-        quant_block_id + quant_block_offsets[:, None]
-    ) * QUANT_BLOCK_SIZE + head_offsets[None, :]
-    mask = offsets < head_dim
 
     src_ptr = k_ptr + tid * head_dim
     slot_id = tl.load(slot_mapping_ptr + tid)
@@ -82,29 +122,43 @@ def _indexer_k_quant_and_cache_kernel(
 
     block_id = slot_id // block_size
     block_offset = slot_id % block_size
-
-    val = tl.load(src_ptr + offsets, mask=mask, other=0.0)
-    amax = tl.max(tl.abs(val).to(tl.float32), axis=1)
-    if IS_FNUZ:
-        scale = tl.maximum(1e-4, amax) / 224.0
-    else:
-        scale = tl.maximum(1e-4, amax) / 448.0
-
-    if USE_UE8M0:
-        scale = tl.exp2(tl.ceil(tl.log2(scale)))
-
-    fp8_val = (val.to(tl.float32) / scale[:, None]).to(kv_cache_ptr.type.element_ty)
     dst_ptr = kv_cache_ptr + block_id * kv_cache_value_stride + block_offset * head_dim
-    tl.store(dst_ptr + offsets, fp8_val, mask=mask)
-
     dst_scale_ptr = (
         kv_cache_scale_ptr
         + block_id * kv_cache_scale_stride
         + block_offset * num_quant_blocks
         + quant_block_id
     )
-    scale_mask = quant_block_id + quant_block_offsets < num_quant_blocks
-    tl.store(dst_scale_ptr + quant_block_offsets, scale, mask=scale_mask)
+
+    if USE_TLE_RANGE:
+        for quant_block_offset in tle.range(0, 4, loop_vectorize_factor=4):
+            quant_block_offsets = quant_block_offset + tl.arange(0, 1)
+            _quantize_and_store_blocks(
+                src_ptr,
+                dst_ptr,
+                dst_scale_ptr,
+                quant_block_id,
+                quant_block_offsets,
+                num_quant_blocks,
+                head_dim,
+                QUANT_BLOCK_SIZE,
+                IS_FNUZ,
+                USE_UE8M0,
+            )
+    else:
+        quant_block_offsets = tl.arange(0, 4)
+        _quantize_and_store_blocks(
+            src_ptr,
+            dst_ptr,
+            dst_scale_ptr,
+            quant_block_id,
+            quant_block_offsets,
+            num_quant_blocks,
+            head_dim,
+            QUANT_BLOCK_SIZE,
+            IS_FNUZ,
+            USE_UE8M0,
+        )
 
 
 def indexer_k_quant_and_cache(
@@ -141,4 +195,5 @@ def indexer_k_quant_and_cache(
         IS_FNUZ=_is_fp8_fnuz(fp8_dtype),
         USE_UE8M0=scale_fmt == "ue8m0",
         NUM_TOKENS_PAD=num_tokens_pad,
+        USE_TLE_RANGE=_HAS_TLE_RANGE_LOOP_VECTORIZE,
     )

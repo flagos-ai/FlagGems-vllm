@@ -137,7 +137,9 @@ Backends:
     nvidia-cuda128
     ascend       -> ascend-cann900
     ascend-cann850
-    hygon        -> hygon-dtk2604
+    hygon        -> hygon-dtk2610
+    hygon-dtk26.10 -> hygon-dtk2610
+    hygon-dtk2604
     metax        -> metax-maca3810
     iluvatar     -> iluvatar-corex450
     mthreads     -> mthreads-musa520
@@ -154,7 +156,7 @@ Options:
   --list                List backend profiles and exit.
   --no-venv             Install into the current Python environment instead
                         of creating a virtual environment. Vendor deps are left
-                        untouched. FlagTree is installed unless already present.
+                        untouched by default.
   --skip-vllm           Do not install vLLM. Useful when the vendor image
                         already provides it.
   --skip-compiler       Do not replace/install Triton or FlagTree.
@@ -177,7 +179,8 @@ Environment:
                         Complete vLLM requirement (may be a wheel URL). Wins
                         over VLLM_VERSION.
   COMPILER=${COMPILER:-<auto>}         flagtree | triton | keep.
-                        Auto: FlagTree unless it is already installed.
+                        Auto: install the backend's FlagTree pin when missing,
+                        or upgrade an older version in --no-venv mode.
   USE_FLAGTREE=${USE_FLAGTREE:-<auto>}  1 = force FlagTree, 0 = force Triton.
   FLAGTREE_VERSION=${FLAGTREE_VERSION:-<from backend>}
                         Override the FlagTree version.
@@ -199,6 +202,7 @@ Examples:
   bash tools/setup.sh nvidia
   bash tools/setup.sh ascend
   bash tools/setup.sh --no-venv ascend        # inside a vllm-ascend image
+  bash tools/setup.sh --no-venv hygon         # inside a Hygon DTK 26.10 vLLM image
   source tools/setup.sh nvidia                # activate .venv in this shell
   bash tools/setup.sh --list
 EOF
@@ -1421,15 +1425,15 @@ main() {
     elif [ "${USE_FLAGTREE}" = "1" ]; then
       COMPILER="flagtree"
     elif [ "${NO_VENV}" = "1" ]; then
-      # In --no-venv mode, compare the environment's flagtree against the
-      # backend pin and upgrade if older. The caller can set COMPILER=triton
-      # or COMPILER=keep to override.
+      # Install the backend's FlagTree pin if missing, or upgrade if older.
       local ft_state
       ft_state="$(flagtree_version_state "${BACKEND_FLAGTREE}")"
-      if [ "${ft_state%%|*}" = "old" ] && [ -n "${BACKEND_FLAGTREE}" ]; then
-        printf "flagtree %s is older than the backend pin; upgrading\n" \
-          "${ft_state#*|}"
+      if [ -n "${BACKEND_FLAGTREE}" ] && [ "${ft_state%%|*}" != "ok" ]; then
         COMPILER="flagtree"
+        if [ "${ft_state%%|*}" = "old" ]; then
+          printf "flagtree %s is older than the backend pin; upgrading\n" \
+            "${ft_state#*|}"
+        fi
       else
         COMPILER="keep"
       fi
