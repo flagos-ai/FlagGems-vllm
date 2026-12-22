@@ -189,7 +189,8 @@ class INT8EinsumBenchmark(base.Benchmark):
                 and flaggems_vllm.vendor_name == "ascend"
                 and self.torch_op is _vllm_einsum_bf16_predequantized_wrapper
             ):
-                # Release the unquantized activation before preparing the baseline.
+                # The largest unquantized activation alone occupies 7 GiB.
+                del x_bf16, y_bf16
                 x_bf16 = _dequantize_einsum_activation(x, xs)
                 y_bf16 = _dequantize_einsum_weight(y, ys, self.block_shape)
                 y_bf16 = y_bf16.transpose(1, 2).contiguous()
@@ -251,11 +252,15 @@ def _dequantize_einsum_weight(y, ys, block_shape):
     block_n, block_k = block_shape
     h, d, r = y.shape
     weight = torch.empty(y.shape, dtype=torch.bfloat16, device=y.device)
-    # Every original benchmark shape is divisible by its 128x128 scale grid.
+    padded_d = ys.shape[1] * block_n
+    padded_r = ys.shape[2] * block_k
     for head in range(h):
-        blocks = y[head].view(d // block_n, block_n, r // block_k, block_k)
+        matrix = y[head]
+        if (d, r) != (padded_d, padded_r):
+            matrix = torch.nn.functional.pad(matrix, (0, padded_r - r, 0, padded_d - d))
+        blocks = matrix.view(ys.shape[1], block_n, ys.shape[2], block_k)
         effective = blocks.float() * ys[head, :, None, :, None]
-        weight[head].copy_(effective.reshape(d, r))
+        weight[head].copy_(effective.reshape(padded_d, padded_r)[:d, :r])
     return weight
 
 
@@ -266,6 +271,10 @@ def _dequantize_einsum_activation(x, xs, block_k=128):
     batch_chunk = max(1, (1 << 26) // (h * r))
     for start in range(0, b, batch_chunk):
         end = min(start + batch_chunk, b)
+        if r % block_k:
+            scales = xs[start:end].repeat_interleave(block_k, dim=-1)
+            torch.mul(x[start:end], scales[..., :r], out=activation[start:end])
+            continue
         shape = (end - start, h, r // block_k, block_k)
         blocks = x[start:end].view(shape)
         torch.mul(
@@ -296,7 +305,9 @@ def _vllm_einsum_bf16_predequantized_wrapper(x, xs, y, ys, x_bf16, y_bf16):
 
 def _verify_ascend_einsum_outputs(x, xs, y, ys, x_bf16, y_bf16):
     """Independently check candidate and BF16 baseline against an FP32 reference."""
-    b, _, r = x.shape
+    from tests.accuracy_utils import gems_assert_close
+
+    b, h, r = x.shape
     d = y.shape[1]
     rows = torch.linspace(0, b - 1, min(b, 32), device=x.device).long()
     cols = torch.linspace(0, d - 1, min(d, 32), device=x.device).long()
@@ -305,18 +316,26 @@ def _verify_ascend_einsum_outputs(x, xs, y, ys, x_bf16, y_bf16):
     yd = y[:, cols].cpu().float() * ys[:, cols // 128, :].cpu()[:, :, kk]
     ref = torch.einsum("bhr,hdr->bhd", xd, yd)
     ref_rms = ref.square().mean().sqrt().clamp_min(1e-12)
+    checks = {}
     for label, fn in (
         ("candidate", _gems_einsum_precision_wrapper),
         ("baseline", _vllm_einsum_bf16_predequantized_wrapper),
     ):
-        out = fn(x, xs, y, ys, x_bf16, y_bf16)
-        assert torch.isfinite(
-            out
-        ).all(), f"Ascend int8_einsum {label} produced non-finite output"
-        sample = out[rows][:, :, cols].cpu().float()
-        nrms = ((sample - ref).square().mean().sqrt() / ref_rms).item()
-        del out
-        assert nrms < 0.02, f"Ascend int8_einsum {label} NRMS {nrms:.4f} >= 0.02"
+        try:
+            out = fn(x, xs, y, ys, x_bf16, y_bf16)
+            assert out.shape == (b, h, d) and out.dtype == torch.bfloat16
+            assert torch.isfinite(out).all(), "non-finite output"
+            sample = out[rows][:, :, cols].cpu().float()
+            del out
+            nrms = ((sample - ref).square().mean().sqrt() / ref_rms).item()
+            assert nrms < 0.02, f"NRMS {nrms:.4f} >= 0.02"
+            gems_assert_close(sample, ref, torch.float32, atol=0.15, rtol=0.01)
+        except (AssertionError, RuntimeError) as error:
+            checks[label] = f"{type(error).__name__}: {error}"
+        else:
+            checks[label] = "passed"
+    print(f"Ascend int8_einsum {(b, h, r, d)} {checks}")
+    assert all(result == "passed" for result in checks.values()), checks
 
 
 @pytest.mark.parametrize(

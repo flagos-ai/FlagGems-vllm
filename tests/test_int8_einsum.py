@@ -18,6 +18,8 @@ import torch
 import flaggems_vllm
 from benchmark.test_int8_einsum import (
     EINSUM_LOW_PRECISION_DTYPE,
+    _dequantize_einsum_activation,
+    _dequantize_einsum_weight,
     _einsum_low_precision_available,
     _gems_einsum_bf16_wrapper,
     _make_block_einsum_inputs,
@@ -83,6 +85,9 @@ def test_accuracy_int8_einsum(shape):
     print(f"shape={shape} dequant_nrms={nrms:.6f} total_nrms={total:.6f}")
     kernel_limit = 0.01 if flaggems_vllm.vendor_name == "metax" else 0.10
     assert nrms < kernel_limit and total < 0.10
+    if flaggems_vllm.vendor_name == "ascend":
+        assert out.dtype == torch.bfloat16
+        gems_assert_close(sampled, ref, torch.float32, atol=0.15, rtol=0.01)
     if flaggems_vllm.vendor_name == "metax":
         return
     # Validate the floating precision route for the same layouts, including
@@ -167,6 +172,24 @@ def test_int8_einsum_layouts(shape, layout):
     ref = reference_int8_einsum(x, xs, y, ys)
     nrms = ((out.cpu().float() - ref).square().mean() / ref.square().mean()).sqrt()
     assert torch.isfinite(out).all() and nrms.item() < 0.10
+    if flaggems_vllm.vendor_name == "ascend":
+        assert out.shape == (b, h, d) and out.dtype == torch.bfloat16
+        gems_assert_close(out.cpu().float(), ref, torch.float32, atol=0.15, rtol=0.01)
+
+
+@pytest.mark.fp8_einsum
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend BF16 inputs")
+def test_int8_einsum_partial_blocks_ascend():
+    x, xs, y, ys, _, _ = _make_block_einsum_inputs(
+        3, 2, 129, 131, (128, 128), flaggems_vllm.device, torch.int8
+    )
+    # UE8M0 scales multiply signed INT8 codes exactly into BF16 here.
+    activation = _dequantize_einsum_activation(x, xs)
+    weight = _dequantize_einsum_weight(y, ys, (128, 128))
+    output = torch.einsum(
+        "bhr,hdr->bhd", activation.cpu().float(), weight.cpu().float()
+    )
+    gems_assert_equal(output, reference_int8_einsum(x, xs, y, ys))
 
 
 @pytest.mark.fp8_einsum

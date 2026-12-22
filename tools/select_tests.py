@@ -367,12 +367,6 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_flash_mla_sparse_fwd.py",
         "tests/test_glm_state_rows.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.cpp": [
-        "tests/test_int8_einsum.py",
-    ],
-    "src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.py": [
-        "tests/test_int8_einsum.py",
-    ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/int8_einsum.py": [
         "tests/test_int8_einsum.py",
     ],
@@ -656,12 +650,6 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/runtime/backend/_thead/ops/mhc_shifted_post_pre.py": [
         "benchmark/test_mhc_shifted_post_pre.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.cpp": [
-        "benchmark/test_int8_einsum.py",
-    ],
-    "src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.py": [
-        "benchmark/test_int8_einsum.py",
-    ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/int8_einsum.py": [
         "benchmark/test_int8_einsum.py",
     ],
@@ -788,6 +776,18 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_fused_moe.py",
     ],
 }
+
+# Other Ascend kernels share the same Cube wrappers. Preserve their CI targets.
+for extension in ("cpp", "py"):
+    cube_source = (
+        f"src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.{extension}"
+    )
+    EXPLICIT_SOURCE_TO_TESTS.setdefault(cube_source, []).append(
+        "tests/test_int8_einsum.py"
+    )
+    EXPLICIT_SOURCE_TO_BENCHMARKS.setdefault(cube_source, []).append(
+        "benchmark/test_int8_einsum.py"
+    )
 
 
 def normalize_path(path: str) -> str:
