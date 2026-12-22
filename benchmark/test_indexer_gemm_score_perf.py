@@ -31,6 +31,9 @@ from tests.test_indexer_gemm_score import (
 from . import base, consts
 from .conftest import Config
 
+if flaggems_vllm.vendor_name != "ascend" and flaggems_vllm.vendor_name != "enflame":
+    pytest.skip("indexer_gemm_score requires Ascend", allow_module_level=True)
+
 try:
     import torch_npu  # noqa: F401
 
@@ -38,8 +41,13 @@ try:
 except (ImportError, AttributeError):
     _NPU_AVAILABLE = False
 
-_IS_DUAL_VENDOR = (flaggems_vllm.vendor_name == "ascend" and _NPU_AVAILABLE) or (
-    flaggems_vllm.vendor_name == "hygon" and torch.cuda.is_available()
+if not _NPU_AVAILABLE and flaggems_vllm.vendor_name != "enflame":
+    pytest.skip("indexer_gemm_score requires an Ascend NPU", allow_module_level=True)
+
+_IS_DUAL_VENDOR = (
+    (flaggems_vllm.vendor_name == "ascend" and _NPU_AVAILABLE)
+    or (flaggems_vllm.vendor_name == "hygon" and torch.cuda.is_available())
+    or flaggems_vllm.vendor_name == "enflame"
 )
 
 pytestmark = pytest.mark.skipif(
@@ -63,11 +71,28 @@ _CORE_CASE_NAMES = [
 
 def _baseline_call(index, *args):
     del index
+    if flaggems_vllm.vendor_name == "enflame":
+        args = args[:-1]
+        qbar, cache, cum_q, seq_lens, bt, positions, token_start = args
+        # The frozen baseline kernel issues scalar int64 loads, which are
+        # unreliable on GCU; narrow its metadata to int32 like the enflame
+        # reference harness does.
+        return flagos_baseline(
+            qbar,
+            cache,
+            cum_q.to(torch.int32),
+            seq_lens.to(torch.int32),
+            bt,
+            positions.to(torch.int32),
+            token_start,
+        )
     return flagos_baseline(*args)
 
 
 def _candidate_call(index, *args):
     del index
+    if flaggems_vllm.vendor_name == "enflame":
+        args = args[:-1]
     return flaggems_vllm.indexer_gemm_score(*args)
 
 

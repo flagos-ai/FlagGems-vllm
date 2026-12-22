@@ -38,8 +38,15 @@ ON_HYGON = flaggems_vllm.vendor_name == "hygon"
 if ON_ASCEND:
     torch_npu = pytest.importorskip("torch_npu")
 
+_DEVICE = "gcu" if flaggems_vllm.vendor_name == "enflame" else "npu"
+_SYNC_MOD = getattr(torch, "npu", None)
+if flaggems_vllm.vendor_name == "enflame":
+    _SYNC_MOD = torch.gcu
+
 pytestmark = pytest.mark.skipif(
-    not (ON_ASCEND or ON_HYGON),
+    flaggems_vllm.vendor_name != "ascend"
+    and flaggems_vllm.vendor_name != "hygon"
+    and flaggems_vllm.vendor_name != "enflame",
     reason="gather_conv_state targets Ascend and Hygon",
 )
 
@@ -52,10 +59,10 @@ CASES = (FULL_CASES[0], FULL_CASES[1]) if QUICK_MODE else FULL_CASES
 def _make_inputs(case, seed=0, dtype=torch.bfloat16, pad_ratio=0.25):
     S, N, W, C = case
     torch.manual_seed(seed)
-    conv_state = torch.randn(S, W, C, dtype=torch.float32, device="npu").to(dtype)
-    idx = torch.arange(N, dtype=torch.int32, device="npu")
+    conv_state = torch.randn(S, W, C, dtype=torch.float32, device=_DEVICE).to(dtype)
+    idx = torch.arange(N, dtype=torch.int32, device=_DEVICE)
     n_pad = max(1, int(N * pad_ratio))
-    idx[torch.randperm(N, device="cpu")[:n_pad].to("npu")] = PAD_SLOT_ID
+    idx[torch.randperm(N, device="cpu")[:n_pad].to(_DEVICE)] = PAD_SLOT_ID
     return conv_state, idx.view(1, N)
 
 
@@ -72,14 +79,17 @@ def _ref_gather(conv_state, cache_indices):
 
 
 @pytest.mark.gather_conv_state
-@pytest.mark.skipif(not ON_ASCEND, reason="the Ascend NPU test runs on Ascend devices")
+@pytest.mark.skipif(
+    not (ON_ASCEND or flaggems_vllm.vendor_name == "enflame"),
+    reason="the Ascend NPU test runs on Ascend devices",
+)
 @pytest.mark.parametrize("case", CASES)
 @pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float32))
 def test_gather_conv_state_accuracy(case, dtype):
     conv_state, idx = _make_inputs(case, dtype=dtype)
     ref_staged, ref_local = _ref_gather(conv_state, idx)
     staged, local = flaggems_vllm.gather_conv_state(conv_state, idx)
-    torch.npu.synchronize()
+    _SYNC_MOD.synchronize()
     torch.testing.assert_close(staged, ref_staged, rtol=0, atol=0)
     assert torch.equal(local, ref_local)
 
