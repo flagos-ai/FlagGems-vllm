@@ -204,36 +204,59 @@ infinities. The compact buffer reuses an aligned contiguous caller workspace
 when it fits. The Hygon launch uses fixed wave and partition sizes measured on
 BW1000, without runtime autotuning or host reads of device lengths.
 
+Full, contiguous tiles use vector loads and mask the live tail in registers.
+The bounded selection kernel searches ordered FP32 keys. It narrows the search
+only when exact counts bracket the kth key. Aligned full-width calls reuse
+compiled launchers without retaining input tensors or stream handles.
+
+The benchmark uses the same 11 shapes as optest and matches each record by
+`(rows, seq_len, width, block_size, k)`. This distinguishes different live
+lengths even when padded tensor shapes match.
+
 ### BW1000 accuracy and performance
 
-Full operator test file on BW1000: **42 passed, 12 skipped**. The skips compare
-against the unavailable vLLM native operator. Regressions cover short all-minus-
-infinity rows, large coarse bins with distinct scores, and a biased sample in
-both directions.
+**43 passed, 12 skipped** on BW1000. The skipped tests require the native
+vLLM operator, unavailable in this build. Coverage includes negative infinity,
+biased sampling, tied scores and launch-plan reuse with changing inputs.
 
-End-to-end median latency in ms, old commit `77c888a4` vs this implementation.
-Each pair used the same card, process, tensors and preallocated 1 MiB workspace.
-Three rounds alternated measurement order. Each call to `triton.testing.do_bench`
-used warmup=25 ms, rep=60 ms and median aggregation. Both implementations used
-the same calling convention in each pair. Inputs were FP32 normal logits,
-padded width 1,048,576, block size 8 and a uniform live token length per row.
-Speedup is old / new. These measurements compare the two Hygon implementations.
+All 11 benchmark shapes also passed a separate comparison with the PyTorch
+reference. Four additional graph replays passed with changing row lengths,
+negative scores, tied positive infinities and all-negative-infinity inputs.
 
-| Rows | Live tokens | k | Old, default | New, default | Speedup | Old, bound | New, bound | Speedup |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 4096 | 2048 | 0.2056 | 0.2166 | 0.95x | 0.2037 | 0.0096 | 21.22x |
-| 1 | 131072 | 2048 | 0.2235 | 0.2371 | 0.94x | 0.2195 | 0.2270 | 0.97x |
-| 1 | 1048576 | 2048 | 0.2145 | 0.2254 | 0.95x | 0.2134 | 0.2251 | 0.95x |
-| 4 | 32768 | 2048 | 0.1946 | 0.2163 | 0.90x | 0.1970 | 0.0832 | 2.37x |
-| 4 | 1048576 | 2048 | 0.2110 | 0.2206 | 0.96x | 0.2110 | 0.2198 | 0.96x |
-| 14 | 262144 | 2048 | 0.2629 | 0.2203 | 1.19x | 0.2202 | 0.2168 | 1.02x |
-| 16 | 65536 | 2048 | 0.2051 | 0.2160 | 0.95x | 0.2056 | 0.0805 | 2.56x |
-| 32 | 131072 | 2048 | 0.2573 | 0.2288 | 1.12x | 0.2274 | 0.2235 | 1.02x |
-| 64 | 16384 | 2048 | 0.2886 | 0.1972 | 1.46x | 0.1445 | 0.0696 | 2.08x |
-| 64 | 524288 | 2048 | 1.3419 | 0.6453 | 2.08x | 1.0197 | 0.6218 | 1.64x |
-| 16 | 131072 | 512 | 0.2213 | 0.2196 | 1.01x | 0.2163 | 0.2146 | 1.01x |
-| 16 | 131072 | 1024 | 0.2230 | 0.2194 | 1.02x | 0.2258 | 0.2184 | 1.03x |
+**11/11 shapes met the 0.9 threshold in each of three runs** on Hygon BW1000.
+The lowest scaled speedup was **0.904** at 4 rows and 1,048,576 live tokens.
 
-The remaining thin million-token cases take about 4–5% longer than the old
-version. Exact full-prefix refinement can also cost more on heavily skewed
-or tied data. The table measures the normal-input workload.
+The repository benchmark used the [optest H800 baseline](https://github.com/flagos-ai/optest/blob/98d4f2fb51a8a25bc093c00f285502f922b02e09/data/op_vllm_perf_baseline.json)
+because the native operator was unavailable. Scaled speedup is
+`H800_ms / BW1000_ms / factor`. The factor is 0.228834 for FP32 compute
+and 0.473529 for memory bandwidth, according to each record's bottleneck.
+
+Inputs were FP32 normal logits with width 1,048,576 and block size 8.
+No host length bound was passed. Each run used Triton `do_bench` in kernel
+mode with 25 ms warmup, 100 ms sampling and median aggregation.
+BW1000 latency below is the median of the three runs. The last three
+columns show each run's scaled speedup.
+
+| Rows | Live tokens | k | H800 ms | BW1000 ms | Run 1 | Run 2 | Run 3 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 4,096 | 2048 | 0.011904 | 0.013120 | 3.965 | 3.352 | 3.965 |
+| 1 | 1,048,576 | 2048 | 0.027328 | 0.057600 | 1.002 | 1.005 | 0.970 |
+| 4 | 32,768 | 2048 | 0.016992 | 0.047040 | 1.579 | 1.579 | 1.579 |
+| 4 | 1,048,576 | 2048 | 0.032800 | 0.074560 | 0.935 | 0.904 | 0.929 |
+| 14 | 262,144 | 2048 | 0.034944 | 0.075360 | 1.009 | 0.979 | 0.979 |
+| 16 | 65,536 | 2048 | 0.027424 | 0.059360 | 0.976 | 1.003 | 0.933 |
+| 32 | 131,072 | 2048 | 0.045536 | 0.090240 | 1.079 | 1.066 | 1.060 |
+| 64 | 16,384 | 2048 | 0.050880 | 0.067200 | 1.599 | 1.599 | 1.599 |
+| 64 | 524,288 | 2048 | 0.113792 | 0.258080 | 0.948 | 0.930 | 0.931 |
+| 16 | 131,072 | 512 | 0.028768 | 0.053120 | 1.133 | 1.144 | 1.154 |
+| 16 | 131,072 | 1024 | 0.029664 | 0.059200 | 1.041 | 1.085 | 1.058 |
+
+At 64 rows and 524,288 tokens, median latency fell from 0.638320 ms at
+`d29dc535` to 0.258080 ms (2.47×). Heavily tied or skewed inputs can trigger
+the more expensive full-prefix selection path.
+
+```bash
+python -m pytest -q tests/test_select_candidate_blocks_cooperative.py
+python -m pytest -qs benchmark/test_select_candidate_blocks_cooperative.py \
+  --base-data /path/to/op_vllm_perf_baseline.json --warmup 25 --iter 100
+```

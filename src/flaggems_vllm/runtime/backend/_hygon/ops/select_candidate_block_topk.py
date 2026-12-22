@@ -14,12 +14,15 @@
 
 """Exact row-prefix top-k for DeepSeek candidate-block scores on BW1000."""
 
+from functools import lru_cache
+
 import torch
 import triton
 import triton.language as tl
 
 from flaggems_vllm.ops.cooperative_topk import _ordered_key
 from flaggems_vllm.ops.select_candidate_blocks_cooperative import (
+    _max_with_nan,
     _pick_score_tile,
     _score_blocks,
 )
@@ -42,9 +45,10 @@ def _score_kernel(
     K: tl.constexpr,
     TILE: tl.constexpr,
     DIRECT: tl.constexpr,
+    FULL_TILES: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    tile = tl.program_id(1)
+    row = tl.program_id(1).to(tl.int64)
+    tile = tl.program_id(0)
     blocks = tile * TILE + tl.arange(0, TILE)
     end = tl.load(ends + row)
     limit = tl.minimum(tl.cdiv(tl.maximum(end, 0), BLOCK_SIZE), bound)
@@ -53,15 +57,26 @@ def _score_kernel(
             tl.store(lengths + row, limit)
         if tile * TILE >= limit:
             return
-    reduced = _score_blocks(
-        logits + row * stride_row,
-        blocks,
-        end,
-        width,
-        stride_col,
-        BLOCK_SIZE,
-        BLOCK_POW2,
-    )
+    if FULL_TILES:
+        # A contiguous whole tile is safe to read. Mask the live tail in
+        # registers so the vector loads are independent of the device length.
+        offsets = tile * (TILE * 8) + tl.arange(0, TILE * 8)
+        data = tl.load(logits + row * stride_row + offsets)
+        data = tl.where(offsets < end, data, -float("inf"))
+        reduced = tl.reduce(tl.reshape(data, (TILE, 8)), 1, _max_with_nan)
+        reduced = tl.where(
+            (end > 0) & (blocks == (end - 1) // 8), float("inf"), reduced
+        )
+    else:
+        reduced = _score_blocks(
+            logits + row * stride_row,
+            blocks,
+            end,
+            width,
+            stride_col,
+            BLOCK_SIZE,
+            BLOCK_POW2,
+        )
     if DIRECT:
         tl.store(
             out + row * K + blocks,
@@ -185,18 +200,23 @@ def _select_kernel(
             x = tl.load(row_scores + i, j < count, other=-float("inf"))
             key = _ordered_key(x)
             active = j < count
-            need = K
-            bins = tl.arange(0, 256)
-            prefix = tl.full((), 0, tl.uint32)
-            for byte in tl.static_range(4):
-                shift = 24 - 8 * byte
-                digits = ((key >> shift) & 255).to(tl.int32)
-                hist = tl.histogram(digits, 256, mask=active)
-                suffix = tl.cumsum(hist, reverse=True)
-                digit = tl.max(tl.where(suffix >= need, bins, 0), 0)
-                need -= tl.sum(tl.where(bins > digit, hist, 0), 0)
-                prefix |= digit.to(tl.uint32) << shift
-                active &= digits == digit
+            # The bounded keys fit in registers. Find the largest unsigned
+            # threshold with at least K survivors, avoiding contended histograms.
+            # Probe a four-exponent interval around a real candidate. Use it
+            # only when the exact counts bracket the kth key.
+            anchor = tl.max(tl.where(j == 0, key, 0), 0)
+            low = ((anchor & 0xFF800000) - 0x00800000).to(tl.uint32)
+            high = (low + 0x02000000).to(tl.uint32)
+            above_low = tl.sum((active & (key >= low)).to(tl.int32), 0)
+            above_high = tl.sum((active & (key >= high)).to(tl.int32), 0)
+            narrow = (low < high) & (above_low >= K) & (above_high < K)
+            prefix = tl.where(narrow, low, 0).to(tl.uint32)
+            for bit in range(tl.where(narrow, 24, 31), -1, -1):
+                pivot = prefix + (tl.full((), 1, tl.uint32) << bit)
+                count_ge = tl.sum((active & (key >= pivot)).to(tl.int32), 0)
+                prefix = tl.where(count_ge >= K, pivot, prefix)
+            need = K - tl.sum((active & (key > prefix)).to(tl.int32), 0)
+            active &= key == prefix
             newest = active & (i == n - 1)
             tied = active & ~newest
             tie_slots = need - tl.sum(newest.to(tl.int32), 0)
@@ -209,6 +229,26 @@ def _select_kernel(
             tl.store(row_out + slot, tl.where(x != -float("inf"), i, -1), take)
         else:
             _exact_radix(row_scores, n, row_out, K, 2048)
+
+
+@lru_cache(maxsize=128)
+def _launch_plan(device, rows, width, k):
+    # Only full-width aligned FP32 decode uses this plan. Shape and device
+    # determine all launch constants. Never retain tensors or stream handles.
+    return {}
+
+
+def _launch(plan, kernel, grid, warps, *args):
+    if plan is None:
+        kernel[grid](*args, num_warps=warps)
+        return
+    run = plan.get(kernel)
+    if run is None:
+        compiled = kernel[grid](*args, num_warps=warps)
+        # Triton's compiled runner resolves the current stream on each call.
+        plan[kernel] = compiled[(grid + (1, 1))[:3]]
+    else:
+        run(*args)
 
 
 def select_candidate_blocks_hygon(logits, ends, block_size, out, workspace, bound):
@@ -225,9 +265,25 @@ def select_candidate_blocks_hygon(logits, ends, block_size, out, workspace, boun
     if sampled:
         state = torch.empty((rows, 2), device=logits.device, dtype=torch.int32)
 
-    tile, warps = _pick_score_tile(bound)
+    tile, warps = (512, 8) if sampled else _pick_score_tile(bound)
     tiles = triton.cdiv(k if direct else bound, tile)
-    _score_kernel[(rows, tiles)](
+    full_tiles = block_size == 8 and logits.stride(1) == 1 and tiles * tile * 8 <= width
+    plan = None
+    if (
+        sampled
+        and full_tiles
+        and bound * 8 == width
+        and logits.stride(0) == width
+        and logits.data_ptr() % 16 == 0
+        and ends.data_ptr() % 16 == 0
+        and out.data_ptr() % 16 == 0
+    ):
+        plan = _launch_plan(logits.device, rows, width, k)
+    _launch(
+        plan,
+        _score_kernel,
+        (tiles, rows),
+        warps,
         logits,
         ends,
         scores,
@@ -243,7 +299,7 @@ def select_candidate_blocks_hygon(logits, ends, block_size, out, workspace, boun
         k,
         tile,
         direct,
-        num_warps=warps,
+        full_tiles,
     )
     if direct:
         return
@@ -255,15 +311,20 @@ def select_candidate_blocks_hygon(logits, ends, block_size, out, workspace, boun
             workspace is not None
             and workspace.numel() >= rows * cap * 4
             and workspace.is_contiguous()
-            and workspace.data_ptr() % 4 == 0
+            and workspace.data_ptr() % 16 == 0
         ):
             candidates = workspace.view(-1)[: rows * cap * 4].view(torch.int32)
         else:
             candidates = torch.empty(
                 (rows, cap), device=scores.device, dtype=torch.int32
             )
-        parts = min(triton.cdiv(bound, 512), max(16, 128 // rows))
-        _compact_kernel[(parts, rows)](
+        block = 256 if 1 < rows <= 4 else 512
+        parts = min(triton.cdiv(bound, block), max(16, 512 // rows))
+        _launch(
+            plan,
+            _compact_kernel,
+            (parts, rows),
+            4,
             scores,
             lengths,
             state,
@@ -271,12 +332,23 @@ def select_candidate_blocks_hygon(logits, ends, block_size, out, workspace, boun
             bound,
             cap,
             parts,
-            512,
-            num_warps=4,
+            block,
         )
     else:
         cap = triton.next_power_of_2(bound)
         candidates = None
-    _select_kernel[(rows,)](
-        scores, lengths, out, state, candidates, bound, k, cap, sampled, num_warps=8
+    _launch(
+        plan,
+        _select_kernel,
+        (rows,),
+        8,
+        scores,
+        lengths,
+        out,
+        state,
+        candidates,
+        bound,
+        k,
+        cap,
+        sampled,
     )

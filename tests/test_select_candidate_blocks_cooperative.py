@@ -334,6 +334,22 @@ def test_hygon_candidate_oversized_threshold_bin(rows, nblocks):
 
 @pytest.mark.select_candidate_blocks_cooperative
 @pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="Hygon dispatch")
+def test_hygon_candidate_reused_plan():
+    # Reuse one launch plan with different pointers, live tails and workspaces.
+    width, k = 131072, 512
+    workspace = torch.empty(1024 * 1024, dtype=torch.uint8, device=device)
+    for seed, ends in enumerate(([width, 17], [4097, width - 3], [0, 65537])):
+        logits, row_ends = _make_inputs(2, width, ends, seed=seed)
+        out = torch.empty((2, k), dtype=torch.int32, device=device)
+        select_candidate_blocks_cooperative(
+            logits, row_ends, 8, out, workspace=workspace if seed else None
+        )
+        ref, scores = _torch_ref(logits, row_ends, 8, k)
+        _check_against_ref(out, ref, scores, row_ends, 8, k)
+
+
+@pytest.mark.select_candidate_blocks_cooperative
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="Hygon dispatch")
 def test_hygon_candidate_biased_sample():
     # The first tile overestimates the cutoff on row 0 and underestimates it
     # on row 1. Both rows must agree with exact selection after refinement.
