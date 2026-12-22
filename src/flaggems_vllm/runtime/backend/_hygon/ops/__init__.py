@@ -178,6 +178,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.qsa_prepare import qsa_prepare
 from flaggems_vllm.runtime.backend._hygon.ops.qsa_sparse_paged_attention import (
     qsa_sparse_paged_attention_vllm as qsa_sparse_paged_attention,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.quant_lightning_indexer import (
+    quant_lightning_indexer,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.quantize_and_insert_k_cache import (
     quantize_and_insert_k_cache,
 )
@@ -293,6 +296,7 @@ __all__ = [
     "prepare_megamoe_int8",
     "qsa_prepare",
     "qsa_sparse_paged_attention",
+    "quant_lightning_indexer",
     "quantize_and_insert_k_cache",
     "quantize_gdn_state_int8",
     "qwen4_compress_norm_mrope_store_groups",
