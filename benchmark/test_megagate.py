@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Eager MegaGate vs. the projection and native vLLM routing ops on one GPU."""
+"""MegaGate benchmarks against native vLLM routing on Hopper and Ascend."""
 
 from __future__ import annotations
+
+from dataclasses import asdict
+from functools import partial
+from statistics import mean
 
 import pytest
 import torch
@@ -28,7 +32,7 @@ from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megagate.registry import 
 )
 
 from . import base, consts
-from .conftest import Config
+from .conftest import Config, update_result
 
 _PROFILE_BY_SIGNATURE = {
     (profile.hidden, profile.experts, profile.topk): profile
@@ -190,3 +194,98 @@ def test_megagate() -> None:
         gems_op=flaggems_vllm.megagate,
         dtypes=[torch.bfloat16],
     ).run()
+
+
+def pytest_generate_tests(metafunc):
+    if (
+        "ascend_case" not in metafunc.fixturenames
+        or flaggems_vllm.vendor_name != "ascend"
+    ):
+        return
+
+    from tests.test_megagate import load_gate_cases
+
+    cases = load_gate_cases(
+        metafunc.config.getoption("--shape_file"),
+        quick=metafunc.config.getoption("--level") == "core",
+    )
+    matrix = [(case, "score") for case in cases]
+    for case in cases:
+        if case.profile == "v4-flash":
+            matrix.extend((case, mode) for mode in ("hash", "vision", "vision-hash"))
+    metafunc.parametrize(
+        ("ascend_case", "route"),
+        matrix,
+        ids=[f"{case.id}-{mode}" for case, mode in matrix],
+    )
+
+
+@pytest.mark.megagate
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="requires Ascend")
+@torch.inference_mode()
+def test_megagate_latency(ascend_case, route):
+    """Measure prepared MegaGate with kernel, eager, or ACL Graph timing."""
+    from vllm_ascend.utils import enable_custom_op
+
+    from flaggems_vllm.runtime.backend._ascend.ops.megagate import prepare_megagate
+    from tests.test_megagate import (
+        gate_baseline,
+        gate_inputs,
+        gate_kwargs,
+        v4_route_inputs,
+    )
+
+    assert enable_custom_op(), "vLLM-Ascend custom operators could not be loaded"
+    x, weight, bias = (
+        t.npu() if t is not None else None for t in gate_inputs(ascend_case, 2026)
+    )
+    routing = {}
+    if route != "score":
+        routing = v4_route_inputs(ascend_case, route, x.device)
+        if "hash" in route:
+            bias = None
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        kwargs = dict(
+            **gate_kwargs(ascend_case),
+            **routing,
+            output_dtypes=(ascend_case.logits_dtype, torch.int32),
+        )
+        handle = prepare_megagate(x, weight, bias, **kwargs)
+        candidate = partial(
+            flaggems_vllm.megagate, x, weight, bias, prepared=handle, **kwargs
+        )
+        native = partial(gate_baseline, ascend_case, x, weight, bias, **routing)
+
+        benchmark = base.Benchmark("megagate", native)
+        samples = {"native": [], "prepared": []}
+        for index in range(3):
+            pairs = (("native", native), ("prepared", candidate))
+            for name, operation in pairs if index % 2 == 0 else reversed(pairs):
+                samples[name].append(benchmark.get_latency(operation))
+    latency_base = mean(samples["native"])
+    latency = mean(samples["prepared"])
+    metrics = consts.BenchmarkMetrics(
+        # Include the route so the report parser keeps same-shape V4 cases distinct.
+        shape_detail=(tuple(x.shape), tuple(weight.shape), ascend_case.topk, route),
+        latency_base=latency_base,
+        latency=latency,
+        speedup=latency_base / latency,
+    )
+    report = asdict(
+        consts.BenchmarkResult(
+            op_name=benchmark.op_name,
+            dtype=str(x.dtype),
+            mode=Config.mode.value,
+            level=Config.bench_level.value,
+            result=[metrics],
+        )
+    )
+    report["result"][0].update(
+        case_id=f"{ascend_case.id}-{route}",
+        route=route,
+        logits_dtype=str(ascend_case.logits_dtype),
+        samples_ms=samples,
+    )
+    update_result(benchmark.op_name, report, merge_by_dtype=True)

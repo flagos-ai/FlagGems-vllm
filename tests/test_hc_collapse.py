@@ -22,8 +22,11 @@ from benchmark.hc_collapse_reference import source_reference, vendor_native
 from . import accuracy_utils, conftest
 
 pytestmark = pytest.mark.skipif(
-    flaggems_vllm.device not in ("cuda", "npu")
-    or flaggems_vllm.vendor_name not in ("nvidia", "ascend", "metax"),
+    (
+        flaggems_vllm.device not in ("cuda", "npu")
+        or flaggems_vllm.vendor_name not in ("nvidia", "ascend", "metax")
+    )
+    and flaggems_vllm.vendor_name != "enflame",
     reason="Requires NVIDIA, Ascend or MetaX",
 )
 

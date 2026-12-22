@@ -34,11 +34,15 @@ OP_NAME = "scatter_conv_state"
 PAD_SLOT_ID = -1
 ON_ASCEND = flaggems_vllm.vendor_name == "ascend"
 ON_HYGON = flaggems_vllm.vendor_name == "hygon"
+ON_ENFLAME = flaggems_vllm.vendor_name == "enflame"
 if ON_ASCEND:
     torch_npu = pytest.importorskip("torch_npu")
+_DEVICE = "gcu" if ON_ENFLAME else "npu"
+_SYNC_MOD = torch.gcu if ON_ENFLAME else getattr(torch, "npu", None)
 
 pytestmark = pytest.mark.skipif(
-    not (ON_ASCEND or ON_HYGON), reason="scatter_conv_state targets Ascend and Hygon"
+    not (ON_ASCEND or ON_HYGON or ON_ENFLAME),
+    reason="scatter_conv_state targets Ascend, Hygon and Enflame",
 )
 
 # (S, N, state_len, conv_dim): (6, 1536) is the exact production layout
@@ -72,10 +76,10 @@ CASES = (FULL_CASES[0], FULL_CASES[1]) if QUICK_MODE else FULL_CASES
 def _make_inputs(case, seed=0, dtype=torch.bfloat16, pad_ratio=0.25):
     S, N, W, C = case
     torch.manual_seed(seed)
-    conv_state = torch.randn(S, W, C, dtype=torch.float32, device="npu").to(dtype)
-    idx = torch.arange(N, dtype=torch.int32, device="npu")
+    conv_state = torch.randn(S, W, C, dtype=torch.float32, device=_DEVICE).to(dtype)
+    idx = torch.arange(N, dtype=torch.int32, device=_DEVICE)
     n_pad = max(1, int(N * pad_ratio))
-    idx[torch.randperm(N, device="cpu")[:n_pad].to("npu")] = PAD_SLOT_ID
+    idx[torch.randperm(N, device="cpu")[:n_pad].to(_DEVICE)] = PAD_SLOT_ID
     return conv_state, idx.view(1, N)
 
 
@@ -95,7 +99,8 @@ def _ref_scatter(conv_state, staged, flat):
 
 
 @pytest.mark.skipif(
-    not ON_ASCEND, reason="the optimized KDA conv scatter targets Ascend"
+    not (ON_ASCEND or ON_ENFLAME),
+    reason="the optimized KDA conv scatter targets Ascend and Enflame",
 )
 @pytest.mark.parametrize("case", CASES)
 @pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float32))
@@ -109,7 +114,7 @@ def test_scatter_conv_state_accuracy(case, dtype):
 
     new_state = conv_state.clone()
     flaggems_vllm.scatter_conv_state(new_state, idx.flatten(), staged)
-    torch.npu.synchronize()
+    _SYNC_MOD.synchronize()
     assert torch.equal(new_state, ref_state)
 
 
