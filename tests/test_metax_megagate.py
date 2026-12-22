@@ -14,6 +14,7 @@
 
 """Eager MetaX MegaGate correctness, input updates, and general-shape coverage."""
 
+import math
 from dataclasses import dataclass
 from functools import partial
 
@@ -482,6 +483,61 @@ def test_megagate_sqrt_rank_window():
 
 
 @pytest.mark.skipif(not METAX_MEGAGATE_AVAILABLE, reason="Requires MetaX GPU")
+@torch.inference_mode()
+def test_megagate_prepared_graph_capture_replay():
+    from flaggems_vllm.runtime.backend._metax.ops.megagate import GateSpec
+
+    x = torch.randn((19, 128), device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn((64, 128), device=x.device, dtype=x.dtype)
+    spec = GateSpec(top_k=4)
+    run = prepare_megagate(x, weight, None, spec)
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured = run()
+    graph.replay()
+    with torch.cuda.stream(stream):
+        eager = run()
+    torch.testing.assert_close(captured[0], eager[0], rtol=0, atol=0)
+    torch.testing.assert_close(captured[1], eager[1], rtol=0, atol=0)
+    x.normal_()
+    graph.replay()
+    with torch.cuda.stream(stream):
+        eager = run()
+    torch.testing.assert_close(captured[0], eager[0], rtol=0, atol=0)
+    torch.testing.assert_close(captured[1], eager[1], rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not METAX_MEGAGATE_AVAILABLE, reason="Requires MetaX GPU")
+@torch.inference_mode()
+def test_megagate_sqrt_bf16_rounding_tie_split_k():
+    from flaggems_vllm.runtime.backend._metax.ops.megagate import GateSpec
+
+    x = torch.ones((1039, 1024), device="cuda", dtype=torch.bfloat16)
+    weight = torch.zeros((64, 1024), device=x.device, dtype=x.dtype)
+    weight[0, :256] = 0.001953125
+    weight[1, :257] = 0.001953125
+    spec = GateSpec(
+        top_k=1,
+        scoring="sqrtsoftplus",
+        logit_dtype=torch.bfloat16,
+        renormalize=False,
+    )
+    run = prepare_megagate(x, weight, None, spec)
+    context = run.keywords["context"]
+    assert context._workspace[0][3] > 1
+    weights, ids = run()
+    expected = torch.zeros((1039, 1), device=x.device, dtype=ids.dtype)
+    torch.testing.assert_close(ids, expected, rtol=0, atol=0)
+    expected_weight = (0.5 + math.log1p(math.exp(-0.5))) ** 0.5
+    torch.testing.assert_close(
+        weights, torch.full_like(weights, expected_weight), rtol=0, atol=1e-7
+    )
+
+
+@pytest.mark.skipif(not METAX_MEGAGATE_AVAILABLE, reason="Requires MetaX GPU")
 @pytest.mark.parametrize("prepared", [False, True])
 @torch.inference_mode()
 def test_megagate_deterministic_allocation_launch_count(prepared):
@@ -741,12 +797,12 @@ def test_megagate_ci_source_selection():
         if path.suffix not in (".py", ".cpp"):
             continue
         source = path.relative_to(root).as_posix()
-        assert module.tests_for_source(source, {"tests/test_megagate.py"}) == [
-            "tests/test_megagate.py"
+        assert module.tests_for_source(source, {"tests/test_metax_megagate.py"}) == [
+            "tests/test_metax_megagate.py"
         ]
-        assert module.benchmarks_for_source(source, {"benchmark/test_megagate.py"}) == [
-            "benchmark/test_megagate.py"
-        ]
+        assert module.benchmarks_for_source(
+            source, {"benchmark/test_metax_megagate.py"}
+        ) == ["benchmark/test_metax_megagate.py"]
 
 
 _WAVE_CASES = tuple(

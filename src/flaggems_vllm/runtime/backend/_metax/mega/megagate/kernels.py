@@ -154,7 +154,7 @@ def _grouped_topk(
     MAXIMUM,
     DENOMINATOR,
 ):
-    SCORING, BIAS, GROUPS, TOP_GROUPS, _, _ = ROUTING
+    SCORING, BIAS, GROUPS, TOP_GROUPS, _, _, _ = ROUTING
     BR: tl.constexpr = rows.shape[0]
     GROUP_WIDTH: tl.constexpr = E // GROUPS
     GP: tl.constexpr = triton.next_power_of_2(GROUPS)
@@ -527,7 +527,7 @@ def _finish_rows(
     WIDTH: tl.constexpr,
     SPLITS: tl.constexpr,
 ):
-    SCORING, BIAS, GROUPS, TOP_GROUPS, NORMALIZE, SCALE = ROUTING
+    SCORING, BIAS, GROUPS, TOP_GROUPS, NORMALIZE, SCALE, _ = ROUTING
     NE: tl.constexpr = triton.next_power_of_2(E)
     NK: tl.constexpr = triton.next_power_of_2(K)
     rows = start + tl.arange(0, BR)
@@ -601,7 +601,7 @@ def _selected_routes(
 ):
     L, Y, Ids = outputs
     E, WIDTH, K = DIMS
-    SCORING, _, _, _, NORMALIZE, SCALE = ROUTING
+    SCORING, _, _, _, NORMALIZE, SCALE, _ = ROUTING
     SELECTED_SOFTMAX: tl.constexpr = SCORING == "softmax" and maximum is None
     COMPACT: tl.constexpr = SELECTED_SOFTMAX and L.dtype.element_ty == tl.bfloat16
     slots = tl.arange(0, selected.shape[1])
@@ -662,7 +662,7 @@ def _route_panels(
     L, P, B, Keys, Arrivals, Y, Ids = buffers
     results = (Keys, Y, Ids)
     T, E, K, BM, BN, BR, SPLITS = SHAPE
-    SCORING, HAS_BIAS, _, _, _, SCALE = ROUTING
+    SCORING, HAS_BIAS, _, _, _, SCALE, _ = ROUTING
     PANELS: tl.constexpr = triton.cdiv(E, BN)
     TILES: tl.constexpr = triton.cdiv(T, BM)
     NK: tl.constexpr = triton.next_power_of_2(K)
@@ -749,12 +749,15 @@ def _sqrt_routes(
     HAS_BIAS: tl.constexpr,
     NORMALIZE: tl.constexpr,
     SCALE: tl.constexpr,
+    ROUND_BF16: tl.constexpr,
 ):
     # Route directly from the projection shards without a logits round trip.
     ex = tl.arange(0, triton.next_power_of_2(E))
     offsets = rows[:, None] * WIDTH + ex[None, :]
     mask = active[:, None] & (ex[None, :] < E)
     logits = _load_projection(L, P, offsets, mask, T * WIDTH, SPLITS)
+    if ROUND_BF16:
+        logits = logits.to(tl.bfloat16).to(tl.float32)
     score = _scores(logits, "sqrtsoftplus")
     if HAS_BIAS:
         rank = score + tl.load(B + ex, ex < E, 0.0)[None, :]
@@ -792,6 +795,8 @@ def _sqrt_routes(
     selected = rows[:, None] * WIDTH + chosen
     valid = active[:, None] & (slots[None, :] < K)
     u = _load_projection(L, P, selected, valid, T * WIDTH, SPLITS)
+    if ROUND_BF16:
+        u = u.to(tl.bfloat16).to(tl.float32)
     weights = _scores(u, "sqrtsoftplus")
     _store_routes(Y, Ids, rows, chosen, weights, valid, K, NORMALIZE, SCALE)
 
@@ -812,6 +817,7 @@ def _full_rows(
     HAS_BIAS: tl.constexpr,
     NORMALIZE: tl.constexpr,
     SCALE: tl.constexpr,
+    ROUND_BF16: tl.constexpr,
 ):
     L, _, _, Y, Ids = output
     M: tl.constexpr = BM + TAIL + EXTRA
@@ -830,7 +836,9 @@ def _full_rows(
         rows = start + chunk * 32 + tl.arange(0, 32)
         if DUAL:
             valid = (rows < T) & (rows < start + M)
-            options: tl.constexpr = (T, E, E, K, 32, 1, HAS_BIAS, NORMALIZE, SCALE)
+            options: tl.constexpr = (
+                T, E, E, K, 32, 1, HAS_BIAS, NORMALIZE, SCALE, ROUND_BF16
+            )
             _sqrt_routes(*output, rows, valid, *options.value)
         else:
             _softmax_dense_routes(L, Y, Ids, rows, T, E, K, 32, SCALE)
@@ -879,7 +887,7 @@ def _project_and_route(
 ):
     T, H, E, _, _, _, _ = LAYOUT
     K, BM, TAIL, BN, BK, BR, SPLITS = TILES_CFG
-    SCORING, HAS_BIAS, GROUPS, TOP_GROUPS, NORMALIZE, SCALE = ROUTING
+    SCORING, HAS_BIAS, GROUPS, TOP_GROUPS, NORMALIZE, SCALE, ROUND_BF16 = ROUTING
     X_FIRST, TILE_MAJOR, STAGES, ROW_MAJOR_STORE, POLL_WITH_LOAD, STRIPES = POLICY
     PANELS: tl.constexpr = triton.cdiv(E, BN)
     WIDTH: tl.constexpr = PANELS * BN
@@ -959,7 +967,9 @@ def _project_and_route(
             rows = (route * BR if STRIPES else start) + tl.arange(0, BR)
             active = rows < T if STRIPES else (rows < T) & (rows < origin + M)
             dims: tl.constexpr = (T, E, WIDTH, K, BR, SPLITS)
-            _sqrt_routes(*output, rows, active, *dims.value, HAS_BIAS, NORMALIZE, SCALE)
+            _sqrt_routes(
+                *output, rows, active, *dims.value, HAS_BIAS, NORMALIZE, SCALE, ROUND_BF16
+            )
         else:
             _finish_rows(
                 *output, start, origin + M, T, E, K, BR, ROUTING, WIDTH, SPLITS
@@ -1363,6 +1373,7 @@ def _megagate(
     TOP_GROUPS: tl.constexpr,
     NORMALIZE: tl.constexpr,
     SCALE: tl.constexpr,
+    ROUND_BF16: tl.constexpr,
     COOPERATIVE: tl.constexpr,
     COMPACT: tl.constexpr,
     PERSISTENT: tl.constexpr,
@@ -1382,10 +1393,14 @@ def _megagate(
     output = (L, P, B, Y, Ids)
     scratch = (L, P, B, Keys, Arrivals, Y, Ids)
     LAYOUT: tl.constexpr = (T, H, E, SX0, SX1, SW0, SW1)
-    ROUTING: tl.constexpr = (SCORING, HAS_BIAS, GROUPS, TOP_GROUPS, NORMALIZE, SCALE)
+    ROUTING: tl.constexpr = (
+        SCORING, HAS_BIAS, GROUPS, TOP_GROUPS, NORMALIZE, SCALE, ROUND_BF16
+    )
     if SQRT_DUAL or DENSE_TAIL >= 0:
         dims: tl.constexpr = (T, H, E, K, BM, TAIL, max(DENSE_TAIL, 0))
-        _full_rows(X, W, output, *dims.value, SQRT_DUAL, HAS_BIAS, NORMALIZE, SCALE)
+        _full_rows(
+            X, W, output, *dims.value, SQRT_DUAL, HAS_BIAS, NORMALIZE, SCALE, ROUND_BF16
+        )
     elif SOFTMAX_GRID:
         if E == 512 and SPLITS == 1:
             buffers = (L, Arrivals + T, Keys, Y, Ids)
@@ -1881,7 +1896,8 @@ class MegaGateContext:
     Up to three other pairs are cached for alternating decode/prefill batches
     and worker streams. Warm each active pair before measuring latency. Inputs
     must be ready on the calling stream. Outputs are fresh on every call.
-    Use Eager execution, since graph replay could outlive cached allocations.
+    Prepare and warm each active stream and token count before graph capture.
+    Captured calls use Triton launchers with graph-owned allocations.
     """
 
     def __init__(self, spec: GateSpec):
@@ -2072,11 +2088,10 @@ def megagate(
             "MegaGate context must match device, hidden size, experts and spec"
         )
     else:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("Prepared MegaGate requires Eager execution")
+        capturing = torch.cuda.is_current_stream_capturing()
         context = context._for_input(x)
         native = context._native.get(correction_bias is not None)
-        if native is not None and not _has_launch_hooks():
+        if native is not None and not capturing and not _has_launch_hooks():
             launch, plan = native
             result = launch(plan, x, gate_weight, correction_bias)
             if result is not None:
@@ -2096,7 +2111,8 @@ def megagate(
         if context is not None and t
         else None
     )
-    if key is not None:
+    capturing = context is not None and torch.cuda.is_current_stream_capturing()
+    if key is not None and not capturing:
         record = context._compiled.get(key)
         if (
             record is not None
@@ -2235,6 +2251,7 @@ def megagate(
             spec.top_groups,
             spec.renormalize,
             spec.scale,
+            spec.logit_dtype == torch.bfloat16,
             context is not None,
             use_compact,
             persistent,
