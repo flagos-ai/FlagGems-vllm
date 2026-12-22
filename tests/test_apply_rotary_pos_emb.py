@@ -418,3 +418,113 @@ def test_apply_rotary_pos_emb_interleaved_views(tokens, index_dtype):
         assert x.shape == original.shape and x.dtype == dtype
         assert torch.equal(original, saved)
         utils.gems_assert_close(x, y, dtype)
+
+
+@pytest.mark.apply_rotary_pos_emb
+def test_rope_baseline_shapes(monkeypatch):
+    """Every benchmark row must resolve to exactly one collector row."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from baseline import apply_rotary_pos_emb as rope
+    from benchmark import test_apply_rotary_pos_emb as bench
+    from benchmark.consts import lookup_base_record_ex
+
+    shapes = {}
+    for binding in rope.grid():
+        key = str(rope.key_shape(binding))
+        assert key not in shapes
+        shapes[key] = {
+            str(dtype): {"config": rope.config(binding, dtype)}
+            for dtype in rope.dtypes_for(binding)
+        }
+    data = {rope.OP_NAME: {"shapes": shapes}}
+    monkeypatch.setattr(rope, "native", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        bench.base, "Config", SimpleNamespace(bench_level=bench.consts.BenchLevel.CORE)
+    )
+    path = Path(bench.__file__).with_name("core_shapes.yaml")
+    for cls in (bench.RopeBenchmark, bench.InterleavedViewsBenchmark):
+        workload = cls()
+        assert workload.torch_op is None
+        workload.device = "meta"
+        workload.set_shapes(path)
+        for dtype in workload.dtypes:
+            for args in workload.get_input_iter(dtype):
+                positions, q, k, _, cache, is_neox = args
+                record, reason = lookup_base_record_ex(
+                    data, rope.OP_NAME, dtype, workload.record_shapes(*args)
+                )
+                assert reason is None
+                inputs = record["config"]["inputs"]
+                assert inputs["is_neox"]["scalar"] == is_neox
+                assert positions.shape == q.shape[:-2] == k.shape[:-2]
+                assert cache.shape[1] == q.shape[-1] == k.shape[-1] == 64
+                if not is_neox:
+                    assert dtype == torch.bfloat16
+                    assert q.stride() == (3072, 192, 1)
+                    assert k.stride(0) == 1344
+                assert shapes[str(list(q.shape))].pop(str(dtype)) is record
+    assert not any(shapes.values())
+
+
+@pytest.mark.apply_rotary_pos_emb
+@pytest.mark.parametrize("is_neox", [True, False])
+def test_rope_benchmark_resets_views(monkeypatch, is_neox):
+    from baseline import apply_rotary_pos_emb as rope
+    from benchmark import test_apply_rotary_pos_emb as bench
+
+    monkeypatch.setattr(rope, "native", lambda *args, **kwargs: None)
+    workload = bench.RopeBenchmark() if is_neox else bench.InterleavedViewsBenchmark()
+    workload.mode = bench.consts.BenchMode.KERNEL
+    args, _ = rope.build_inputs(
+        {"length": 8, "is_neox": is_neox}, torch.bfloat16, "cpu"
+    )
+    positions, q, k, _, cache, _ = args
+    initial = q.clone(), k.clone()
+
+    def mutate(query, key, cos, sin, ids, interleaved, inplace):
+        assert query is q and key is k and ids is positions
+        assert interleaved == (not is_neox) and inplace
+        assert torch.equal(torch.cat((cos, sin), -1), cache)
+        assert torch.equal(query, initial[0]) and torch.equal(key, initial[1])
+        query.zero_()
+        key.zero_()
+
+    def sample(fn, device, reset):
+        for _ in range(2):
+            reset()
+            fn()
+        reset()
+        return [1.0, 2.0]
+
+    monkeypatch.setattr(bench, "event_samples", sample)
+    workload.gems_op = mutate
+    assert workload.get_latency(mutate, *args) == 1.5
+    assert torch.equal(q, initial[0]) and torch.equal(k, initial[1])
+
+
+@pytest.mark.apply_rotary_pos_emb
+def test_rope_scaling_uses_compute_precision(monkeypatch):
+    from types import SimpleNamespace
+
+    from baseline import apply_rotary_pos_emb as rope
+    from benchmark import test_apply_rotary_pos_emb as bench
+
+    chip = {
+        "vendor": "hygon",
+        "chip": "BW1000",
+        "measured": {"bandwidth_gbps": 0.5, "vector": {"fp32": 0.25, "fp16": 0.05}},
+    }
+    data = {"_scaling_factors": {"reference_chip": "H100", "chips": [chip]}}
+    monkeypatch.setattr(bench.base, "Config", SimpleNamespace(base_data=data))
+    monkeypatch.setattr(bench.base, "vendor_name", chip["vendor"])
+    monkeypatch.setattr(bench.flaggems_vllm, "vendor_name", chip["vendor"])
+    monkeypatch.setattr(rope, "native", lambda *args, **kwargs: None)
+    workload = bench.RopeBenchmark()
+    workload.mode = bench.consts.BenchMode.KERNEL
+    factor = workload.get_baseline_scaling_factor
+    assert factor({"bottle_neck_unit": "mem"}, torch.float16) == 0.5
+    assert factor({"bottle_neck_unit": "cuda"}, torch.float16) == 0.25
+    with pytest.raises(ValueError, match="scaling factor"):
+        factor({}, torch.float16)
