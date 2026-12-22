@@ -39,6 +39,9 @@ def _adapt_native_cache_abi(fn, kv_cache_dtype):
             raise NotImplementedError("Legacy vLLM MiniMax supports only a BF16 cache")
         return fn(*args[:-1])
 
+    # The 19-argument BF16 ABI expects [blocks, 2, block, kv_heads, dim].
+    # Prepare that view before timing rather than adapting it at each call.
+    run_bf16.requires_logical_kv_cache = True
     return run_bf16
 
 
@@ -78,7 +81,9 @@ def reference(torch, x, weights, table, pos, heads):
     return out
 
 
-def make_case(torch, t, block, heads, device, layout):
+def make_case(torch, t, block, heads, device, layout, *, native_op=None):
+    """Build matching cache storage and select the native ABI's tensor view."""
+    native_logical = getattr(native_op, "requires_logical_kv_cache", False)
     nq, nkv, niq = heads
     k_end = nq + nkv
     v_end = k_end + nkv
@@ -128,7 +133,7 @@ def make_case(torch, t, block, heads, device, layout):
             logical = packed.view(blocks, nkv, block, 2, HEAD_DIM).permute(
                 0, 3, 2, 1, 4
             )
-            kv_arg = packed if for_native else logical
+            kv_arg = packed if for_native and not native_logical else logical
         else:
             logical = torch.full(kv_shape, 11, dtype=dtype, device=device)
             kv_arg = logical

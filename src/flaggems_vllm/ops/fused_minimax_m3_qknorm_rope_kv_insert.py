@@ -71,7 +71,7 @@ def _fused_minimax_m3_grouped_kernel(
     FP8_KV: tl.constexpr,
     BLOCK_HEAD: tl.constexpr,
     ROUND_FP32: tl.constexpr,
-    HCU_SIGNED_NEGATION: tl.constexpr,
+    PRESERVE_ROPE_ZERO_SIGN: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     first_head = tl.program_id(1) * BLOCK_HEAD
@@ -130,9 +130,9 @@ def _fused_minimax_m3_grouped_kernel(
         first = norm * c[None, :] - partner * s[None, :]
         second = norm * c[None, :] + partner * s[None, :]
     else:
-        if HCU_SIGNED_NEGATION:
-            # HCU lowers unary negation to +0.0 - x, which maps +0.0 to
-            # +0.0 instead of -0.0. Flip the IEEE sign before the RoPE FMA.
+        if PRESERVE_ROPE_ZERO_SIGN:
+            # Avoid lowering negation to +0.0 - x on HCU and PPU. That
+            # maps +0.0 to +0.0 instead of flipping its sign before the FMA.
             partner_bits = partner.to(tl.uint32, bitcast=True)
             neg_partner = (partner_bits ^ 0x80000000).to(tl.float32, bitcast=True)
         else:
@@ -456,7 +456,7 @@ def _fused_minimax_m3_op(
         extra_meta = (
             block_head,
             device.vendor_name == "mthreads" and fp8_kv,
-            device.vendor_name == "hygon",
+            device.vendor_name in ("hygon", "thead"),
         )
         logger.debug(
             "GEMS_%s FUSED_MINIMAX_M3_QKNORM_ROPE_KV_INSERT",

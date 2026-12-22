@@ -264,10 +264,16 @@ def test_metax_dual_q_cache(tokens, block, caplog):
     )
 
     assert use_dual_q(8, False)
-    _, (native_args, native_outputs), (args, outputs), expected = make_case(
-        torch, tokens, block, (8, 1, 1), flaggems_vllm.device, "head-major"
-    )
     original = metax_native()
+    _, (native_args, native_outputs), (args, outputs), expected = make_case(
+        torch,
+        tokens,
+        block,
+        (8, 1, 1),
+        flaggems_vllm.device,
+        "head-major",
+        native_op=original,
+    )
     if original is not None:
         original(*native_args)
         validate("MetaX native vs CPU", native_outputs, expected)
@@ -296,17 +302,23 @@ def test_metax_dual_q_cache(tokens, block, caplog):
 def test_grouped_minimax_native_cache(tokens, heads, block, packed):
     from benchmark.minimax_m3_cache_benchmark_utils import make_case, native, validate
 
+    try:
+        original = native(flaggems_vllm.device)
+    except (ImportError, OSError, NotImplementedError):
+        original = None
     _, (na, no), (ga, go), expected = make_case(
-        torch, tokens, block, (heads, 1, 1), flaggems_vllm.device, "head-major"
+        torch,
+        tokens,
+        block,
+        (heads, 1, 1),
+        flaggems_vllm.device,
+        "head-major",
+        native_op=original,
     )
     if packed:
         ga = list(ga)
         logical = ga[14]
         ga[14] = logical.permute(0, 3, 2, 1, 4).view(-1, 1, block, 256)
-    try:
-        original = native(flaggems_vllm.device)
-    except (ImportError, OSError, NotImplementedError):
-        original = None
     if original is not None:
         original(*na)
         validate("Native vs CPU", no, expected)
@@ -409,12 +421,16 @@ def test_grouped_minimax_native_fp8_cache(tokens, heads):
             torch.testing.assert_close(ga[index], na[index], atol=0.016, rtol=0.008)
 
 
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="Hygon required")
-def test_hygon_minimax_fp8_signed_rope_zero():
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("hygon", "thead"),
+    reason="Hygon or T-Head required",
+)
+def test_grouped_minimax_fp8_signed_rope_zero():
     from benchmark.minimax_m3_cache_benchmark_utils import make_case
 
     # Use the same four-head grouped launch as the 512-token regression.
-    tokens, heads, block = 17, 16, 16
+    tokens = 17 if flaggems_vllm.vendor_name == "hygon" else 256
+    heads, block = 16, 16
     _, (na, _), (ga, _), _ = make_case(
         torch, tokens, block, (heads, 1, 1), flaggems_vllm.device, "head-major"
     )

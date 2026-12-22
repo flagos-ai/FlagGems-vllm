@@ -63,6 +63,8 @@ def test_perf_fused_minimax_m3_qknorm_rope_kv_insert():
 class NativeCacheBenchmark(base.Benchmark):
     """Compare the same native and logical BF16 cache layouts, including reset."""
 
+    native_op = None
+
     def set_shapes(self, shape_file_path=None):
         self.shapes = [(t, 8, b) for t in (16, 128, 192, 256) for b in (16, 64)]
         if flaggems_vllm.vendor_name in ("thead", "hygon"):
@@ -76,7 +78,13 @@ class NativeCacheBenchmark(base.Benchmark):
 
         for t, heads, block in self.shapes:
             src, (na, no), (ga, go), expected = make_case(
-                torch, t, block, (heads, 1, 1), self.device, "head-major"
+                torch,
+                t,
+                block,
+                (heads, 1, 1),
+                self.device,
+                "head-major",
+                native_op=self.native_op,
             )
             self.torch_op(src, na, ga)
             self.gems_op(src, na, ga)
@@ -109,12 +117,14 @@ def test_perf_native_minimax_m3_cache():
         ga[0].copy_(src)
         flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert(*ga)
 
-    NativeCacheBenchmark(
+    bench = NativeCacheBenchmark(
         op_name="fused_minimax_m3_qknorm_rope_kv_insert",
         torch_op=run_native,
         gems_op=run_gems,
         dtypes=[torch.bfloat16],
-    ).run()
+    )
+    bench.native_op = native_op
+    bench.run()
 
 
 class MthreadsComponentsBenchmark(NativeCacheBenchmark):
