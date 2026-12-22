@@ -36,6 +36,70 @@ FP8_KV_CACHE_DATA_TYPE_FP8E4M3 = tl.constexpr(1)
 FP8_KV_CACHE_DATA_TYPE_FP8E5M2 = tl.constexpr(2)
 
 
+@triton.jit
+def _float32_to_fp8_bits(
+    value,
+    MANTISSA_BITS: tl.constexpr,
+    MIN_EXPONENT: tl.constexpr,
+    MAX_EXPONENT: tl.constexpr,
+    EXPONENT_BIAS: tl.constexpr,
+    MAX_FINITE: tl.constexpr,
+):
+    """Convert fp32 to fp8 bits with round-to-nearest-even and satfinite."""
+    bits = value.to(tl.uint32, bitcast=True)
+    one = (bits & 0) | 1
+    sign = (bits >> 24) & 0x80
+    exponent_bits = (bits >> 23) & 0xFF
+    mantissa = bits & 0x7FFFFF
+    exponent = exponent_bits.to(tl.int32) - 127
+    significand = mantissa | 0x800000
+
+    shift = tl.where(
+        exponent < MIN_EXPONENT,
+        23 - MANTISSA_BITS + MIN_EXPONENT - exponent,
+        23 - MANTISSA_BITS,
+    )
+    shift = tl.minimum(tl.maximum(shift, 1), 31).to(tl.uint32)
+    mantissa_out = (significand >> shift) & ((1 << MANTISSA_BITS) - 1)
+    encoded = tl.where(
+        exponent < MIN_EXPONENT,
+        0,
+        (exponent + EXPONENT_BIAS) << MANTISSA_BITS,
+    ).to(tl.uint32)
+    encoded |= mantissa_out
+
+    remainder = significand & ((one << shift) - 1)
+    halfway = one << (shift - 1)
+    round_up = (remainder > halfway) | ((remainder == halfway) & ((encoded & 1) != 0))
+    encoded += round_up.to(tl.uint32)
+
+    is_nan = (exponent_bits == 0xFF) & (mantissa != 0)
+    overflow = (exponent > MAX_EXPONENT) | (encoded > MAX_FINITE)
+    result = tl.where(overflow, MAX_FINITE, encoded) | sign
+    result = tl.where(is_nan, 0x7F, result)
+    return result.to(tl.uint8)
+
+
+@triton.jit
+def _scaled_fp8_to_uint8(
+    value,
+    scale,
+    KV_DTYPE: tl.constexpr,
+    USE_NATIVE_FP8: tl.constexpr,
+):
+    scaled = value.to(tl.float32) / scale
+    if USE_NATIVE_FP8:
+        if KV_DTYPE == FP8_KV_CACHE_DATA_TYPE_FP8E4M3:
+            quantized = scaled.to(tl.float8e4nv)
+        else:
+            quantized = scaled.to(tl.float8e5)
+        return quantized.to(tl.uint8, bitcast=True)
+    elif KV_DTYPE == FP8_KV_CACHE_DATA_TYPE_FP8E4M3:
+        return _float32_to_fp8_bits(scaled, 3, -6, 8, 7, 0x7E)
+    else:
+        return _float32_to_fp8_bits(scaled, 2, -14, 15, 15, 0x7B)
+
+
 @libentry()
 @triton.jit
 def concat_and_cache_mla_rope_fused_kernel(
@@ -62,6 +126,7 @@ def concat_and_cache_mla_rope_fused_kernel(
     # configs
     IS_NEOX: tl.constexpr,
     KV_DTYPE: tl.constexpr,
+    USE_NATIVE_FP8: tl.constexpr,
     EMBED_BLOCK: tl.constexpr,
     HEAD_BLOCK: tl.constexpr,
     KV_BLOCK: tl.constexpr,
@@ -146,25 +211,15 @@ def concat_and_cache_mla_rope_fused_kernel(
         mask = idx < kv_lora_rank
         val = tl.load(kv_c_ptr + token_idx * kv_c_stride + idx, mask=mask, other=0.0)
         if KV_DTYPE != FP8_KV_CACHE_DATA_TYPE_AUTO:
-            if KV_DTYPE == FP8_KV_CACHE_DATA_TYPE_FP8E4M3:
-                val = (val.to(tl.float32) / scale_val).to(tl.float8e4nv)
-            elif KV_DTYPE == FP8_KV_CACHE_DATA_TYPE_FP8E5M2:
-                val = (val.to(tl.float32) / scale_val).to(tl.float8e5)
-            val = val.to(tl.uint8, bitcast=True)
+            val = _scaled_fp8_to_uint8(val, scale_val, KV_DTYPE, USE_NATIVE_FP8)
         tl.store(cache_base + idx, val, mask=mask)
 
     # ---- Write rotated k_pe section (after kv_lora_rank) ----
     kx_cache = kx_out
     ky_cache = ky_out
     if KV_DTYPE != FP8_KV_CACHE_DATA_TYPE_AUTO:
-        if KV_DTYPE == FP8_KV_CACHE_DATA_TYPE_FP8E4M3:
-            kx_cache = (kx_cache.to(tl.float32) / scale_val).to(tl.float8e4nv)
-            ky_cache = (ky_cache.to(tl.float32) / scale_val).to(tl.float8e4nv)
-        elif KV_DTYPE == FP8_KV_CACHE_DATA_TYPE_FP8E5M2:
-            kx_cache = (kx_cache.to(tl.float32) / scale_val).to(tl.float8e5)
-            ky_cache = (ky_cache.to(tl.float32) / scale_val).to(tl.float8e5)
-        kx_cache = kx_cache.to(tl.uint8, bitcast=True)
-        ky_cache = ky_cache.to(tl.uint8, bitcast=True)
+        kx_cache = _scaled_fp8_to_uint8(kx_cache, scale_val, KV_DTYPE, USE_NATIVE_FP8)
+        ky_cache = _scaled_fp8_to_uint8(ky_cache, scale_val, KV_DTYPE, USE_NATIVE_FP8)
     tl.store(cache_base + kv_lora_rank + x_off, kx_cache, mask=pair_mask)
     tl.store(cache_base + kv_lora_rank + y_off, ky_cache, mask=pair_mask)
 
@@ -230,9 +285,7 @@ def concat_and_cache_mla_rope_fused(
     kv_dtype_map = {
         "auto": FP8_KV_CACHE_DATA_TYPE_AUTO,
         "fp8": FP8_KV_CACHE_DATA_TYPE_FP8E4M3,
-        "fp8e4m3": FP8_KV_CACHE_DATA_TYPE_FP8E4M3,
         "fp8_e4m3": FP8_KV_CACHE_DATA_TYPE_FP8E4M3,
-        "fp8e5m2": FP8_KV_CACHE_DATA_TYPE_FP8E5M2,
         "fp8_e5m2": FP8_KV_CACHE_DATA_TYPE_FP8E5M2,
     }
     kv_dtype = kv_dtype_map.get(kv_cache_dtype)
@@ -260,6 +313,12 @@ def concat_and_cache_mla_rope_fused(
     ):
         if t.device != device:
             raise ValueError("MLA rope cache tensors must share the input device")
+
+    # Ampere lacks Triton's fp8e4nv conversion. Use software conversions
+    # before SM89; newer NVIDIA GPUs retain the native hardware path.
+    use_native_fp8 = device.type == "cuda" and torch.cuda.get_device_capability(
+        device
+    ) >= (8, 9)
 
     grid = (num_tokens,)
     num_warps = 8 if num_tokens <= 128 else 4
@@ -289,6 +348,7 @@ def concat_and_cache_mla_rope_fused(
             kv_cache.size(1),
             IS_NEOX=is_neox,
             KV_DTYPE=kv_dtype,
+            USE_NATIVE_FP8=use_native_fp8,
             EMBED_BLOCK=EMBED_BLOCK,
             HEAD_BLOCK=HEAD_BLOCK,
             KV_BLOCK=KV_BLOCK,
