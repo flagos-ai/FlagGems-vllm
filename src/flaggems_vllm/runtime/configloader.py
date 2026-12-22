@@ -16,6 +16,7 @@ import copy
 import inspect
 import os
 import warnings
+from itertools import product
 
 import triton
 
@@ -546,6 +547,24 @@ class ConfigLoader(object):
                 for w in ranges["w"]
             ]
 
+        if op_name in {
+            "w8a8_block_int8_pipeline",
+            "w8a8_block_int8_group_reduce",
+            "w8a8_block_int8_stream",
+        }:
+            keys = [key for key in ranges if key not in ("s", "w")]
+            return [
+                triton.Config(
+                    dict(zip(keys, values)),
+                    num_stages=stages,
+                    num_warps=warps,
+                    pre_hook=pre_hook,
+                )
+                for values in product(*(ranges[key] for key in keys))
+                for stages in ranges["s"]
+                for warps in ranges["w"]
+            ]
+
         if op_name == "w8a8_block_int8_splitk":
             return [
                 triton.Config(
@@ -784,6 +803,18 @@ class ConfigLoader(object):
             ),
             "w8a8_block_int8_gemv_block": self._build_single_expand_spec(
                 "w8a8_block_int8_gemv_block",
+                expand_yaml_path=self._get_expand_config_path("w8a8_block_int8_matmul"),
+            ),
+            "w8a8_block_int8_pipeline": self._build_single_expand_spec(
+                "w8a8_block_int8_pipeline",
+                expand_yaml_path=self._get_expand_config_path("w8a8_block_int8_matmul"),
+            ),
+            "w8a8_block_int8_group_reduce": self._build_single_expand_spec(
+                "w8a8_block_int8_group_reduce",
+                expand_yaml_path=self._get_expand_config_path("w8a8_block_int8_matmul"),
+            ),
+            "w8a8_block_int8_stream": self._build_single_expand_spec(
+                "w8a8_block_int8_stream",
                 expand_yaml_path=self._get_expand_config_path("w8a8_block_int8_matmul"),
             ),
             "w8a8_block_int8_splitk": self._build_single_expand_spec(

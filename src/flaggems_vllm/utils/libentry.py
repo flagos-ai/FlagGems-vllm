@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import inspect
 import logging
 import math
@@ -408,6 +409,7 @@ class LibTuner(triton.runtime.Autotuner):
         flagtune_variant=None,
         flagtune_dtype_resolver=None,
         cache_version=None,
+        flagtune_benchmark_top_k_only=False,
     ):
         custom_do_bench = do_bench is not None
         # NOTE(zhengyang): See discussion in https://github.com/triton-lang/triton/pull/4496
@@ -454,7 +456,11 @@ class LibTuner(triton.runtime.Autotuner):
                     from triton.testing import do_bench_cudagraph
 
                     def do_bench(kernel_call, quantiles):
-                        if runtime.device.vendor_name == "mthreads":
+                        if runtime.device.vendor_name == "ascend":
+                            # Triton records through torch.cuda on a new stream.
+                            importlib.import_module("torch_npu.contrib.transfer_to_npu")
+                            torch_device_fn.current_stream().synchronize()
+                        elif runtime.device.vendor_name == "mthreads":
                             # Delay aliases until benchmarking: installing them while
                             # importing decorators can change unrelated JIT cache keys.
                             import torchada
@@ -515,6 +521,7 @@ class LibTuner(triton.runtime.Autotuner):
         self._flagtune_yaml_path = flagtune_yaml_path
         self._flagtune_pre_hook = flagtune_pre_hook
         self._flagtune_dtype_resolver = flagtune_dtype_resolver
+        self._flagtune_benchmark_top_k_only = flagtune_benchmark_top_k_only
         self._benchmark_protocol = (
             (
                 "custom_do_bench"
@@ -1082,6 +1089,7 @@ def libtuner(
     flagtune_variant=None,
     flagtune_dtype_resolver=None,
     cache_version=None,
+    flagtune_benchmark_top_k_only=False,
 ):
     """Decorator for triton library autotuner.
 
@@ -1089,6 +1097,9 @@ def libtuner(
     it when `prune_configs_by` changes which candidates a shape may use: the
     pruning only runs on a cache miss, so shapes tuned under the old rule would
     otherwise keep their old result. Change the value whenever the rule changes.
+
+    `flagtune_benchmark_top_k_only` benchmarks only the model's ranked Top-K
+    candidates when running in Cost Model mode.
 
     `strategy` is a function that takes a key and returns a value.
     It accepts a string, which is the name of a registered strategy, or a callable function.
@@ -1128,6 +1139,7 @@ def libtuner(
             flagtune_variant=flagtune_variant,
             flagtune_dtype_resolver=flagtune_dtype_resolver,
             cache_version=cache_version,
+            flagtune_benchmark_top_k_only=flagtune_benchmark_top_k_only,
         )
 
     return decorator
