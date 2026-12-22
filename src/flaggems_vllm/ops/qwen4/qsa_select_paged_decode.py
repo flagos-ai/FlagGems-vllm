@@ -137,14 +137,9 @@ def _load_persistent_topk():
     if _HAS_PERSISTENT_TOPK or _PERSISTENT_TOPK_IMPORT_ERROR:
         return
     try:
-        if _VENDOR_NAME == "metax":
-            # MetaX no longer has a vendor-specific module; the shared
-            # implementation handles MetaX through its runtime flags.
-            module = importlib.import_module("flaggems_vllm.ops.persistent_topk")
-        else:
-            module = importlib.import_module(
-                f"flaggems_vllm.runtime.backend._{_VENDOR_NAME}.ops.persistent_topk"
-            )
+        module = importlib.import_module(
+            f"flaggems_vllm.runtime.backend._{_VENDOR_NAME}.ops.persistent_topk"
+        )
         persistent_topk = module.persistent_topk
         HAS_TLE = getattr(module, "HAS_TLE", False)
         _HAS_PERSISTENT_TOPK = True
@@ -721,8 +716,8 @@ _GENERIC_SPEC = _LaunchSpec(name="NVIDIA")
 _HYGON_SPEC = _LaunchSpec(name="Hygon", score_kind="ew", scale_scores=True)
 _METAX_SPEC = _LaunchSpec(
     name="MetaX",
-    topk=_persistent_topk_impl,
-    check_backend=_check_persistent_topk,
+    topk=_top_k_per_row,
+    check_backend=_check_top_k_per_row,
     score_kind="ew",
     scale_scores=True,
     block_topk_values=(512, 1024, 2048),
