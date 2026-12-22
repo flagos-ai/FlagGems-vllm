@@ -2,6 +2,7 @@
 """Native-only workload definition; never imported by production kernels."""
 
 import importlib
+import inspect
 import math
 
 import torch
@@ -22,19 +23,45 @@ _SHAPES = [
 ]
 
 
-def native():
+def native(vendor="nvidia"):
     """Resolve the native vLLM KDA stage; return None when unavailable."""
     global NATIVE_UNAVAILABLE_REASON
-    try:
-        mod = importlib.import_module("vllm.model_executor.layers.fla.ops.kda")
-    except ImportError as exc:
-        NATIVE_UNAVAILABLE_REASON = repr(exc)
-        return None
-    op = getattr(mod, OP_NAME, None)
-    NATIVE_UNAVAILABLE_REASON = (
-        None if callable(op) else f"{mod.__name__}.{OP_NAME} absent"
-    )
-    return op if callable(op) else None
+    modules = ["vllm.model_executor.layers.fla.ops.kda"]
+    if vendor == "ascend":
+        modules.insert(0, "vllm_ascend.ops.triton.kda.kda")
+    if vendor in ("nvidia", "ascend", "hygon", "metax", "mthreads", "thead"):
+        modules.append("vllm.third_party.flash_linear_attention.ops.kda")
+
+    misses = []
+    for name in modules:
+        try:
+            module = importlib.import_module(name)
+            op = getattr(module, OP_NAME, None)
+            if callable(op):
+                source = getattr(inspect.unwrap(op), "__module__", "")
+                providers = (
+                    ("vllm.", "vllm_ascend.") if vendor == "ascend" else ("vllm.",)
+                )
+                if not source.startswith(providers):
+                    misses.append(f"{name}.{OP_NAME} redirected to {source}")
+                    continue
+        except Exception as error:
+            if vendor not in (
+                "ascend",
+                "hygon",
+                "metax",
+                "mthreads",
+                "thead",
+            ) and not isinstance(error, ImportError):
+                raise
+            misses.append(f"{name}: {error!r}")
+            continue
+        if callable(op):
+            NATIVE_UNAVAILABLE_REASON = None
+            return op
+        misses.append(f"{name}.{OP_NAME} absent")
+    NATIVE_UNAVAILABLE_REASON = "; ".join(misses)
+    return None
 
 
 def grid():

@@ -594,6 +594,38 @@ gated_activation:
       - 8
     block_n:
       - 1024
+
+hc_expand:
+  - META:
+      BLOCK: 256
+    num_warps: 2
+    num_stages: 2
+    num_ctas: 1
+
+  - META:
+      BLOCK: 512
+    num_warps: 2
+    num_stages: 3
+    num_ctas: 1
+
+  - META:
+      BLOCK: 1024
+    num_warps: 4
+    num_stages: 3
+    num_ctas: 1
+
+  - META:
+      BLOCK: 4096
+    num_warps: 8
+    num_stages: 3
+    num_ctas: 1
+
+  - META:
+      BLOCK: 1024
+    num_warps: 8
+    num_stages: 3
+    num_ctas: 1
+
 scaled_int8_quant_static:
   - gen: true
     param_map:
@@ -1509,6 +1541,39 @@ fused_kimi_k3_mla_key_concat_kv_cache_insert:
     num_warps: 4
     num_stages: 1
 
+apply_grammar_bitmask:
+  # BLOCK_SIZE is the logits tile per program and must stay a multiple of 32:
+  # the kernel unpacks one int32 bitmask word per 32 tokens. Large tiles win
+  # when a few masks cover a wide vocabulary; small tiles win when the mask
+  # count already provides parallelism.
+  - META: {BLOCK_SIZE: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 512}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 16
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 4096}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 8192}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 16384}
+    num_warps: 4
+    num_stages: 1
+
 # Bad-words keeps semantic tile selection in its host dispatch.  These
 # candidates are reserved for the libtuner integration and only vary launch
 # resources, so autotuning cannot select a tile that changes the dispatch
@@ -1535,6 +1600,167 @@ triton_reshape_and_cache_flash:
     num_warps: 8
     num_stages: 1
 
+qsa_select_paged_prefill_score:
+  - META: {TILE_R: 4, BLOCK_N: 64, K_TILES: 1}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 8, BLOCK_N: 64, K_TILES: 4}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 16, BLOCK_N: 64, K_TILES: 4}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 128, K_TILES: 4}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16}
+    num_warps: 4
+    num_stages: 2
+
+qsa_select_paged_prefill_head_group_score:
+  - META: {TILE_R: 4, BLOCK_N: 64, K_TILES: 1, HEAD_GROUP: false}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 8, BLOCK_N: 64, K_TILES: 4, HEAD_GROUP: false}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 16, BLOCK_N: 64, K_TILES: 4, HEAD_GROUP: false}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4, HEAD_GROUP: false}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 128, K_TILES: 4, HEAD_GROUP: false}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16, HEAD_GROUP: false}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 4, HEAD_GROUP: false}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16, HEAD_GROUP: false}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 16, HEAD_GROUP: false}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4, HEAD_GROUP: false}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16, HEAD_GROUP: true}
+    num_warps: 4
+    num_stages: 2
+
+qsa_select_paged_prefill_fp8_store_score:
+  - META: {TILE_R: 4, BLOCK_N: 64, K_TILES: 1, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 8, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 16, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 2}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 128, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 128, K_TILES: 4, QUERY_PARTS: 2}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 2}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 2}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 1}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 2}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 1}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 2}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 2}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 4, BLOCK_N: 64, K_TILES: 1, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {TILE_R: 8, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {TILE_R: 16, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 2}
+    num_warps: 4
+    num_stages: 1
+  - META: {TILE_R: 32, BLOCK_N: 128, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 8
+    num_stages: 1
+  - META: {TILE_R: 32, BLOCK_N: 128, K_TILES: 4, QUERY_PARTS: 2}
+    num_warps: 8
+    num_stages: 1
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 2}
+    num_warps: 4
+    num_stages: 1
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 8
+    num_stages: 1
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 2}
+    num_warps: 8
+    num_stages: 1
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 1}
+    num_warps: 8
+    num_stages: 1
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 2}
+    num_warps: 8
+    num_stages: 1
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 1}
+    num_warps: 8
+    num_stages: 1
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 2}
+    num_warps: 8
+    num_stages: 1
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 8
+    num_stages: 1
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 2}
+    num_warps: 8
+    num_stages: 1
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 2}
+    num_warps: 4
+    num_stages: 2
 rejection_sample:
   - META: {BLOCK_SIZE: 1024}
     num_warps: 4
@@ -1703,6 +1929,34 @@ gate_sigmoid_mul:
       BLOCK_SIZE: 1024
     num_warps: 8
     num_stages: 1
+kda_recoverssm_verify:
+  - META: {BV: 16}
+    num_warps: 2
+    num_stages: 1
+  - META: {BV: 16}
+    num_warps: 4
+    num_stages: 2
+  - META: {BV: 32}
+    num_warps: 2
+    num_stages: 1
+  - META: {BV: 32}
+    num_warps: 4
+    num_stages: 2
+  - META: {BV: 32}
+    num_warps: 8
+    num_stages: 2
+  - META: {BV: 32}
+    num_warps: 4
+    num_stages: 3
+  - META: {BV: 64}
+    num_warps: 4
+    num_stages: 1
+  - META: {BV: 64}
+    num_warps: 8
+    num_stages: 2
+  - META: {BV: 128}
+    num_warps: 8
+    num_stages: 1
 kda_kkt_inter:
   - META: {BK: 32}
     num_warps: 1
@@ -1787,6 +2041,17 @@ hc_down_silu_gemm:
   - META: {BLOCK_M: 32, BLOCK_N: 32, BLOCK_K: 64}
     num_warps: 4
     num_stages: 2
+
+hc_collapse:
+  - META: {BLOCK_H: 128}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_H: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_H: 1024}
+    num_warps: 4
+    num_stages: 1
 
 hc_combine:
   - META: {BLOCK_D: 128, LOOP: false}
@@ -2085,6 +2350,23 @@ cast_sigmoid:
     num_stages: 1
   - META: {BLOCK_SIZE: 4096}
     num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 8192}
+    num_warps: 8
+    num_stages: 1
+
+convert_fp8:
+  - META: {BLOCK_SIZE: 128}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 4
     num_stages: 1
   - META: {BLOCK_SIZE: 8192}
     num_warps: 8
@@ -2624,4 +2906,319 @@ fused_recurrent_kda_fwd_wide_half:
   - META:
       BV: 16
     num_warps: 1
+    num_stages: 1
+
+
+# The intra-chunk pass: BK/BV tile the K/V reduction, warps and stages the
+# pipeline.  The listed cells are the space the kernels were measured with on
+# this backend; the loader falls back to the built-in space when the operator
+# is absent from this file.
+#
+# The H100 sweep (2026-12-02, `pytest benchmark/test_chunk_kda.py` on the
+# 16-token shapes, TRITON_PRINT_AUTOTUNING=1) selected
+#   (1,8192,32,64,64)  BK=64 BV=64 warps=2 stages=4
+#   (1,64,8,64,64)     BK=32 BV=64 warps=4 stages=1
+#   (1,512,8,128,128)  BK=32 BV=64 warps=4 stages=4
+# out of the 81-cell space, i.e. BV=64 everywhere and only the two BK, two
+# warp counts and two stage counts below.  The eight cells are the union of
+# those three picks: a BV=16/32 tile or warps=1 never won a row, and the
+# wider grid only cost compile time (every cell is compiled and timed on the
+# first call, which is what made the first run on a cold Triton cache take
+# ~32 min for the 81-cell space against ~N min for this one).
+chunk_kda_intra:
+  - gen: true
+    param_map:
+      META:
+        BK: bk
+        BV: bv
+      num_warps: warps
+      num_stages: stages
+    bk: [32, 64]
+    bv: [64]
+    warps: [2, 4]
+    stages: [1, 4]
+
+
+# The output/state pass is tuned per backend because its working set is
+# state-tile bound: BV 16 halves the state registers but re-reads the
+# w/qg/kg tiles one extra time, and stage 1 avoids a pipeliner that some
+# backends lose more on than they gain.
+#
+# On the H100 (2026-12-02, same sweep) the 12-cell space always lost to a
+# regular grid: BV=16 warps=2 stages=2 for the three 64-wide shapes with
+# B*HV <= 8 plus T=64, BV=16 warps=4 stages=3 at T=2048 and at the 128-wide
+# T=512 row, and BV=32 warps=4 stages=3 for the wide H=32 row.  BV=64 and
+# warps=1..2 with stages=1 never won, so the six cells below are the union of
+# the selected ones.
+chunk_kda_ho:
+  - gen: true
+    param_map:
+      META:
+        BV: bv
+      num_warps: warps
+      num_stages: stages
+    bv: [16, 32]
+    warps: [2, 4]
+    stages: [2, 3]
+
+# Q RMSNorm / KV RMSNorm+RoPE / indexer-K LayerNorm+RoPE in one launch. The
+# programs are small (1-2 K elements per token) so only the launch resources
+# are worth tuning; per-token work is memory bound.
+fused_norm_rope:
+  - META: {}
+    num_warps: 2
+    num_stages: 1
+  - META: {}
+    num_warps: 4
+    num_stages: 1
+  - META: {}
+    num_warps: 8
+    num_stages: 1
+
+# Offline-selected launch policies for fused_recurrent_kda_packed_decode (no online state replay).
+fused_recurrent_kda_packed_decode_tiny_fp32:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 3
+
+fused_recurrent_kda_packed_decode_small_fp32:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 3
+
+fused_recurrent_kda_packed_decode_mid_fp32:
+  - META:
+      BV: 4
+    num_warps: 1
+    num_stages: 3
+
+fused_recurrent_kda_packed_decode_wide_fp32:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 3
+
+fused_recurrent_kda_packed_decode_tiny_half:
+  - META:
+      BV: 4
+    num_warps: 1
+    num_stages: 3
+
+fused_recurrent_kda_packed_decode_wide_half:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 3
+
+# Fixed tile for the sparse compatibility path. Autotuning atomic updates would
+# require reinitializing the output between candidates.
+kda_sparse_projection:
+  - META: {TILE: 64}
+    num_warps: 4
+
+# The recursive COO scan and its uniform-add pass must use the same partition.
+kda_coo_scan:
+  - META: {TILE: 256}
+    num_warps: 4
+
+# CUDA indexed accumulation uses a bounded grid and strides over the source.
+kda_bsr_accumulate:
+  - META: {TILE: 128}
+    num_warps: 4
+
+kda_tangent_add:
+  - META: {BLOCK: 256}
+    num_warps: 4
+  - META: {BLOCK: 512}
+    num_warps: 4
+
+hc_combine_norm:
+  - META: {BLOCK_H: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_H: 256}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_H: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_H: 512}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_H: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_H: 1024}
+    num_warps: 8
+    num_stages: 1
+
+hc_gate_mix:
+  - META: {BLOCK_H: 128}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_H: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_H: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_H: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_H: 256}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_H: 512}
+    num_warps: 8
+    num_stages: 1
+
+hc_silu:
+  - META: {BLOCK_SIZE: 128}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 8
+    num_stages: 1
+
+silu_mul_per_token_group_quant_fp8_colmajor:
+  - META: {BLOCK_M: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 4}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 8}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 16}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 16}
+    num_warps: 8
+    num_stages: 1
+
+# Default schedules; the larger expand space requires explicit FlagTune opt-in.
+silu_mul_per_token_group_quant_fp8_tile_default:
+  - META: {BR: 1, BG: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {BR: 4, BG: 1}
+    num_warps: 2
+    num_stages: 1
+  - META: {BR: 8, BG: 1}
+    num_warps: 2
+    num_stages: 1
+  - META: {BR: 8, BG: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {BR: 16, BG: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {BR: 32, BG: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {BR: 64, BG: 1}
+    num_warps: 8
+    num_stages: 1
+  - META: {BR: 4, BG: 2}
+    num_warps: 2
+    num_stages: 1
+  - META: {BR: 8, BG: 2}
+    num_warps: 2
+    num_stages: 1
+  - META: {BR: 8, BG: 2}
+    num_warps: 4
+    num_stages: 1
+  - META: {BR: 4, BG: 8}
+    num_warps: 4
+    num_stages: 1
+  - META: {BR: 8, BG: 8}
+    num_warps: 8
+    num_stages: 1
+  - META: {BR: 1, BG: 8}
+    num_warps: 1
+    num_stages: 1
+
+from_logits:
+  # One program scans one output row; BLOCK_SIZE is the vocabulary tile.
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 4096}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 4096}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 8192}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 8192}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 16384}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 16384}
+    num_warps: 16
+    num_stages: 1
+
+gather_block_tables:
+  # One program copies one (kv-cache group, batch row) block-table row.
+  - META: {BLOCK_SIZE: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 4096}
+    num_warps: 8
+    num_stages: 1
+
+gemma4_routing_select:
+  - META: {BLOCK_T: 1}
+    num_warps: 1
+    num_stages: 1
+  - META: {BLOCK_T: 4}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_T: 8}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_T: 16}
+    num_warps: 4
+    num_stages: 1
+
+gemma4_routing_partial:
+  - META: {}
+    num_warps: 1
+    num_stages: 1
+  - META: {}
+    num_warps: 4
     num_stages: 1

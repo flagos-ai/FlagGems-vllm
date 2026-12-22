@@ -1,0 +1,273 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Random Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner or platform label (e.g. h20, a100, ascend, metax, hygon, mthreads, thead, iluvatar, kunlunxin, cambricon, enflame)"
+        required: true
+        type: string
+      operators:
+        description: "Operators (comma separated names, e.g. grouped_topk,moe_align_block_size)"
+        required: true
+        type: string
+      gpus:
+        description: "GPUs (comma separated numbers or 'all', e.g. 0 or 0,1)"
+        required: true
+        default: "0"
+        type: string
+      base_ref:
+        description: "Optional baseline git ref (e.g. main or commit SHA) for before/after performance comparison"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.resolve.outputs.mode }}
+      runner_label: ${{ steps.resolve.outputs.runner_label }}
+      backend: ${{ steps.resolve.outputs.backend }}
+      vendor: ${{ steps.resolve.outputs.vendor }}
+      gpu_check_script: ${{ steps.resolve.outputs.gpu_check_script }}
+      container_image: ${{ steps.resolve.outputs.container_image }}
+      container_options: ${{ steps.resolve.outputs.container_options }}
+      container_volumes: ${{ steps.resolve.outputs.container_volumes }}
+      install_with_setup_sh: ${{ steps.resolve.outputs.install_with_setup_sh }}
+      compiler: ${{ steps.resolve.outputs.compiler }}
+      test_env: ${{ steps.resolve.outputs.test_env }}
+      ops: ${{ steps.resolve.outputs.ops }}
+      gpus: ${{ steps.resolve.outputs.gpus }}
+      base_ref: ${{ steps.resolve.outputs.base_ref }}
+      fetch_depth: ${{ steps.resolve.outputs.fetch_depth }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install PyYAML
+        shell: bash
+        run: python3 -m pip install --quiet 'PyYAML>=6.0'
+
+      - name: Resolve runner and test inputs
+        id: resolve
+        shell: bash
+        env:
+          INPUT_RUNNER: ${{ inputs.runner }}
+          INPUT_OPERATORS: ${{ inputs.operators }}
+          INPUT_GPUS: ${{ inputs.gpus }}
+          INPUT_BASE_REF: ${{ inputs.base_ref }}
+        run: |
+          set -euo pipefail
+          python3 tools/resolve_random_test.py \
+            --runner "${INPUT_RUNNER}" \
+            --operators "${INPUT_OPERATORS}" \
+            --gpus "${INPUT_GPUS}" \
+            --base-ref "${INPUT_BASE_REF}" \
+            | tee -a "${GITHUB_OUTPUT}"
+
+  test-bare:
+    needs: prepare
+    if: needs.prepare.outputs.mode == 'bare'
+    runs-on: ${{ needs.prepare.outputs.runner_label }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: ${{ needs.prepare.outputs.fetch_depth }}
+          persist-credentials: false
+        continue-on-error: true
+      - uses: ./.github/actions/checkout-retry
+      - uses: ./.github/actions/setup-flaggems
+        with:
+          backend: ${{ needs.prepare.outputs.backend }}
+          gpu_check_script: ${{ needs.prepare.outputs.gpu_check_script }}
+
+      - name: Run random tests
+        shell: bash
+        env:
+          OPS: ${{ needs.prepare.outputs.ops }}
+          GPUS: ${{ needs.prepare.outputs.gpus }}
+          BASE_REF: ${{ needs.prepare.outputs.base_ref }}
+        run: |
+          set -euo pipefail
+          : "${FLAGGEMS_VENV:?}"
+          source "${FLAGGEMS_VENV}/bin/activate"
+          if [[ -n "${BASE_REF}" ]]; then
+            git fetch --no-tags --depth=1 origin "${BASE_REF}" >/dev/null 2>&1 || true
+          fi
+          python tools/run_random_test.py \
+            --ops "${OPS}" \
+            --gpus "${GPUS}" \
+            --base-ref "${BASE_REF}" \
+            --results-dir results
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: random-test
+          path: results/
+
+  test-container:
+    needs: prepare
+    if: needs.prepare.outputs.mode == 'container'
+    runs-on: ${{ needs.prepare.outputs.runner_label }}
+    timeout-minutes: 120
+    container:
+      image: ${{ needs.prepare.outputs.container_image }}
+      options: ${{ needs.prepare.outputs.container_options }}
+      volumes: ${{ fromJSON(needs.prepare.outputs.container_volumes) }}
+    env:
+      FLAGGEMS_VENDOR: ${{ needs.prepare.outputs.vendor }}
+      PYTHONPATH: ${{ github.workspace }}/src
+      BACKEND: ${{ needs.prepare.outputs.backend }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: ${{ needs.prepare.outputs.fetch_depth }}
+          persist-credentials: false
+
+      - name: Copy root profile to GitHub Actions home
+        shell: bash --noprofile --norc -e -o pipefail {0}
+        run: |
+          for f in /root/.bash_profile /root/.profile /root/.bashrc; do
+            [ -f "$f" ] && cp -f "$f" "$HOME/" || true
+          done
+          if [ ! -f "$HOME/.bash_profile" ]; then
+            if [ -f "$HOME/.profile" ]; then
+              printf '[ -f "$HOME/.profile" ] && . "$HOME/.profile"\n' > "$HOME/.bash_profile"
+            elif [ -f "$HOME/.bashrc" ]; then
+              printf '[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"\n' > "$HOME/.bash_profile"
+            fi
+          fi
+          if [ -f /root/.bashrc ]; then
+            grep -E '(conda\.sh|conda activate|set_env\.sh|\.local/bin/env)' /root/.bashrc \
+              | sed 's#\$HOME\/\.local#/root\/\.local#g' >> "$HOME/.bash_profile" || true
+          fi
+          if [ -d /flagos/bin ]; then
+            echo 'case ":$PATH:" in *":/flagos/bin:"*) ;; *) export PATH="/flagos/bin:$PATH";; esac' >> "$HOME/.bash_profile"
+          fi
+          if [ "${FLAGGEMS_VENDOR}" = "ascend" ]; then
+            ASCEND_WORK_PATH="${ASCEND_WORK_PATH:-/tmp/ascend_work/${GITHUB_RUN_ID:-manual}}"
+            mkdir -p "$ASCEND_WORK_PATH"
+            echo "ASCEND_WORK_PATH=$ASCEND_WORK_PATH" >> "$GITHUB_ENV"
+            {
+              echo 'export ASCEND_WORK_PATH="${ASCEND_WORK_PATH:-/tmp/ascend_work/${GITHUB_RUN_ID:-manual}}"'
+              echo 'mkdir -p "$ASCEND_WORK_PATH"'
+              for env_script in /usr/local/Ascend/ascend-toolkit/set_env.sh /usr/local/Ascend/nnal/atb/set_env.sh; do
+                [ -f "$env_script" ] && echo "source \"$env_script\" || true"
+              done
+              [ -f "$HOME/.bash_profile" ] && cat "$HOME/.bash_profile"
+            } > "$HOME/.bash_profile.tmp"
+            mv "$HOME/.bash_profile.tmp" "$HOME/.bash_profile"
+          fi
+
+      - name: Fix git safe directory
+        shell: bash --login -e -o pipefail {0}
+        run: |
+          if command -v git >/dev/null 2>&1; then
+            git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+          fi
+
+      - name: Install FlagGems-vllm into the vendor image
+        shell: bash --login -e -o pipefail {0}
+        env:
+          INSTALL_WITH_SETUP_SH: ${{ needs.prepare.outputs.install_with_setup_sh }}
+          COMPILER: ${{ needs.prepare.outputs.compiler }}
+          SKIP_BACKEND_TEST_DEPS: "1"
+        run: |
+          if [[ -n "${https_proxy:-}${HTTPS_PROXY:-}${http_proxy:-}${HTTP_PROXY:-}" ]]; then
+            if ! python3 -c 'import urllib.request; urllib.request.urlopen("https://pypi.tuna.tsinghua.edu.cn/simple", timeout=3).close()' >/dev/null 2>&1 \
+                && env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
+                   python3 -c 'import urllib.request; urllib.request.urlopen("https://pypi.tuna.tsinghua.edu.cn/simple", timeout=3).close()' >/dev/null 2>&1; then
+              echo "[WARN] Configured HTTP(S) proxy is unreachable; unsetting proxy env for package install"
+              unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+            fi
+          fi
+          best_index="$(python3 - <<'PY'
+          import urllib.request
+
+          for url in (
+              "https://pypi.tuna.tsinghua.edu.cn/simple",
+              "https://mirrors.aliyun.com/pypi/simple/",
+              "https://pypi.org/simple",
+          ):
+              try:
+                  urllib.request.urlopen(url, timeout=3).close()
+                  print(url)
+                  break
+              except Exception:
+                  pass
+          PY
+          )"
+          if [[ -n "${best_index}" ]]; then
+            export PIP_INDEX_URL="${best_index}"
+          fi
+          if [[ "${INSTALL_WITH_SETUP_SH}" == "true" ]]; then
+            bash tools/setup.sh --no-venv --skip-smoke "${BACKEND}"
+          else
+            pip_flags=(--disable-pip-version-check --no-build-isolation)
+            if [[ -n "${best_index}" ]]; then
+              pip_flags+=(--extra-index-url "${best_index}")
+            fi
+            system_pip_flags=()
+            if [ "$(python3 -c 'import os, sys, sysconfig; print(int(sys.prefix == getattr(sys, "base_prefix", sys.prefix) and os.path.exists(os.path.join(sysconfig.get_path("stdlib"), "EXTERNALLY-MANAGED"))))')" = "1" ]; then
+              system_pip_flags=(--break-system-packages)
+            fi
+            pip_flags+=("${system_pip_flags[@]}")
+            if ! python3 -c 'import setuptools.build_meta as m; assert hasattr(m, "build_editable")' >/dev/null 2>&1; then
+              python3 -m pip install "${pip_flags[@]}" "setuptools>=64,<82" wheel packaging
+            fi
+            bash tools/install_flag_gems.sh pip python3 "${system_pip_flags[@]}"
+            python3 -m pip install "${pip_flags[@]}" --no-deps -e .
+          fi
+
+      - name: Check GPU availability
+        if: needs.prepare.outputs.gpu_check_script != ''
+        shell: bash --login -e -o pipefail {0}
+        env:
+          GPU_CHECK_SCRIPT: ${{ needs.prepare.outputs.gpu_check_script }}
+        run: bash "${GPU_CHECK_SCRIPT}"
+
+      - name: Run random tests
+        shell: bash --login -e -o pipefail {0}
+        env: ${{ fromJSON(needs.prepare.outputs.test_env) }}
+        run: |
+          BASE_REF="${{ needs.prepare.outputs.base_ref }}"
+          if [[ -n "${BASE_REF}" ]]; then
+            git fetch --no-tags --depth=1 origin "${BASE_REF}" >/dev/null 2>&1 || true
+          fi
+          python3 tools/run_random_test.py \
+            --ops "${{ needs.prepare.outputs.ops }}" \
+            --gpus "${{ needs.prepare.outputs.gpus }}" \
+            --base-ref "${BASE_REF}" \
+            --results-dir results
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: random-test
+          path: results/

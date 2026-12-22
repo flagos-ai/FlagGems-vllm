@@ -24,6 +24,18 @@ import pytest
 # import torch  # noqa: F401
 import yaml
 
+# Enable vllm-ascend custom ops BEFORE importing flaggems_vllm below: that
+# import probes the NPU device/backend, and CANN nnopbase snapshots
+# ASCEND_CUSTOM_OPP_PATH at that moment. The lazy enable_custom_op() inside
+# individual baselines comes after it, i.e. too late, and custom ops then
+# fail with "The tiling function does not exist" (EZ1008).
+try:
+    from vllm_ascend.utils import enable_custom_op
+
+    enable_custom_op()
+except ImportError:
+    pass
+
 import flaggems_vllm
 
 # ---------------------------------------------------------------------------
@@ -56,6 +68,7 @@ except ImportError:
 
 BUILTIN_MARKS = {
     "filterwarnings",
+    "op_timeout",
     "parametrize",
     "skip",
     "skipif",
@@ -176,12 +189,12 @@ def pytest_configure(config):
 
     # Print info when first-parameter-only is enabled
     if FIRST_PARAMETER_ONLY:
-        print(f"\n{'='*70}")
+        print(f"\n{'=' * 70}")
         print("FIRST-PARAMETER-ONLY MODE ENABLED")
         print(
             "   Each test function will run with only its first parameter combination"
         )
-        print(f"{'='*70}\n")
+        print(f"{'=' * 70}\n")
 
 
 def _probe_device_context() -> bool:
@@ -219,6 +232,18 @@ def pytest_runtest_setup(item):
     """
     global _DEVICE_CONTEXT_DEAD
     if _DEVICE_CONTEXT_DEAD:
+        if any(
+            item.get_closest_marker(op) is not None
+            for op in (
+                "mamba_mixer2",
+                "moe_permute",
+                "moe_unpermute",
+                "quantize_and_insert_k_cache",
+            )
+        ):
+            pytest.fail(
+                "device context poisoned by an earlier test failure", pytrace=False
+            )
         pytest.skip("device context poisoned by an earlier test failure")
 
 
@@ -232,7 +257,7 @@ def pytest_runtest_teardown(item, nextitem):
     if not _DEVICE_CONTEXT_DEAD and not _probe_device_context():
         _DEVICE_CONTEXT_DEAD = True
         logging.warning(
-            "device context poisoned after %s, remaining tests will be skipped",
+            "device context poisoned after %s, remaining tests cannot execute",
             item.nodeid,
         )
 
@@ -297,18 +322,12 @@ def pytest_runtest_logreport(report):
     result = TEST_RESULTS.setdefault(
         report.nodeid, {"params": None, "result": None, "opname": None}
     )
-    if report.when == "setup":
-        if report.outcome == "skipped":
-            reason = get_reason(report)
-            result["result"] = "skipped"
-            result["reason"] = reason
-    elif report.when == "call":
+    if report.failed:
+        result["result"] = "failed"
+        result["reason"] = get_reason(report)
+    elif report.when == "call" or (report.when == "setup" and report.skipped):
         result["result"] = report.outcome
-        if report.outcome in ["skipped", "failed"]:
-            reason = get_reason(report)
-            result["reason"] = reason
-        else:
-            result["reason"] = None
+        result["reason"] = get_reason(report) if report.skipped else None
 
 
 def pytest_terminal_summary(terminalreporter):
@@ -397,13 +416,13 @@ def pytest_collection_modifyitems(session, config, items):
         original_count = len(items)
         items[:] = kept_items
 
-        print(f"\n{'='*70}")
+        print(f"\n{'=' * 70}")
         print("FIRST-PARAMETER-ONLY MODE ENABLED (bfloat16 preferred)")
         print(f"   Original tests: {original_count}")
         print(f"   Running tests:  {len(kept_items)} (one per test function)")
         print(f"      bfloat16 preferred: {bfloat16_count}")
         print(f"      fallback (no bfloat16): {fallback_count}")
-        print(f"{'='*70}\n")
+        print(f"{'=' * 70}\n")
 
     if collect_marks_file:
         report = []

@@ -18,6 +18,7 @@ import pytest
 import torch
 
 import flaggems_vllm
+from flaggems_vllm.ops.minimax_m3_sparse_attn import is_available as _msa_is_available
 from tests.test_minimax_m3_sparse_attn import (
     _native_takes_packed_pages,
     make_decode_inputs,
@@ -34,7 +35,8 @@ native = pytest.importorskip(
 
 pytestmark = [
     pytest.mark.skipif(
-        flaggems_vllm.vendor_name != "nvidia" or not torch.cuda.is_available(),
+        (flaggems_vllm.vendor_name != "nvidia" or not torch.cuda.is_available())
+        and flaggems_vllm.vendor_name != "enflame",
         reason="requires an NVIDIA GPU",
     ),
     # The module imports on older vLLM too, so importorskip above is not
@@ -42,6 +44,10 @@ pytestmark = [
     pytest.mark.skipif(
         not _native_takes_packed_pages(),
         reason="installed vLLM operator predates the packed 4D KV layout",
+    ),
+    pytest.mark.skipif(
+        not _msa_is_available() and flaggems_vllm.vendor_name != "enflame",
+        reason="requires FlagAttention (flag_attn)",
     ),
 ]
 

@@ -29,7 +29,10 @@ else:
 
 
 @pytest.mark.weight_norm
-@pytest.mark.skip(reason="Issue #2860: fails assertion")
+@pytest.mark.skipif(
+    not (flaggems_vllm.vendor_name == "enflame"),
+    reason="Issue #2860: fails assertion",
+)
 @pytest.mark.parametrize("shape", utils.REDUCTION_SHAPES)
 @pytest.mark.parametrize("dim", DIM_LIST)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)

@@ -860,6 +860,37 @@ hc_combine:
     num_warps: 4
     num_stages: 1
 
+mthreads_sparse_fp8_mla:
+- META:
+    BH: 32
+    BN: 64
+  num_warps: 4
+  num_stages: 1
+- META:
+    BH: 32
+    BN: 64
+  num_warps: 8
+  num_stages: 1
+- META:
+    BH: 64
+    BN: 128
+  num_warps: 8
+  num_stages: 1
+- META:
+    BH: 64
+    BN: 128
+  num_warps: 16
+  num_stages: 1
+mthreads_sparse_fp8_combine:
+- META:
+    BV: 128
+  num_warps: 4
+  num_stages: 1
+- META:
+    BV: 256
+  num_warps: 4
+  num_stages: 1
+
 # mhc_shifted_post_pre (MUSA): the projection is a memory-bound skinny GEMM
 # over a packed (hc*H, 32) bf16 weight.  Split-K fills the 60 S5000 SMs; the
 # K loop pipelines, so num_stages 2/3 are safe (no fused reduction here).
@@ -1290,4 +1321,636 @@ fused_recurrent_kda_fwd_stage2_half:
   - META:
       BV: 16
     num_warps: 4
+    num_stages: 1
+
+# FlagGems-vllm KDA (merged from the fg_kda implementation).  These backends
+# keep the portable Triton path, so the space only needs to cover the cells the
+# plain kernels can actually use: a 32-wide value tile and a pipelining depth
+# the 64 KB shared-memory budget fits.  Anything wider is dropped by the
+# backend's own safety filter before it reaches the autotuner.
+chunk_kda_intra:
+  - gen: true
+    param_map:
+      META:
+        BK: bk
+        BV: bv
+      num_warps: warps
+      num_stages: stages
+    bk: [16, 32]
+    bv: [32, 64]
+    warps: [4]
+    stages: [1]
+
+chunk_kda_ho:
+  - gen: true
+    param_map:
+      META:
+        BV: bv
+      num_warps: warps
+      num_stages: stages
+    bv: [64]
+    warps: [8]
+    stages: [2, 3]
+
+qsa_select_paged_prefill_score:
+  - META: {TILE_R: 4, BLOCK_N: 64, K_TILES: 1}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 8, BLOCK_N: 64, K_TILES: 4}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 16, BLOCK_N: 64, K_TILES: 4}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 128, K_TILES: 4}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16}
+    num_warps: 4
+    num_stages: 2
+
+qsa_select_paged_prefill_head_group_score:
+  - META: {TILE_R: 4, BLOCK_N: 64, K_TILES: 1, HEAD_GROUP: false}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 8, BLOCK_N: 64, K_TILES: 4, HEAD_GROUP: false}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 16, BLOCK_N: 64, K_TILES: 4, HEAD_GROUP: false}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4, HEAD_GROUP: false}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 128, K_TILES: 4, HEAD_GROUP: false}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16, HEAD_GROUP: false}
+    num_warps: 4
+    num_stages: 2
+
+qsa_select_paged_prefill_fp8_store_score:
+  - META: {TILE_R: 4, BLOCK_N: 64, K_TILES: 1, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 8, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 16, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 128, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 2
+# Offline-selected launch policies for fused_recurrent_kda_packed_decode (no online state replay).
+fused_recurrent_kda_packed_decode_tiny_fp32:
+  - META:
+      BV: 16
+    num_warps: 4
+    num_stages: 1
+
+fused_recurrent_kda_packed_decode_small_fp32:
+  - META:
+      BV: 16
+    num_warps: 4
+    num_stages: 1
+
+fused_recurrent_kda_packed_decode_wide_fp32:
+  - META:
+      BV: 64
+    num_warps: 8
+    num_stages: 1
+
+fused_recurrent_kda_packed_decode_tiny_half:
+  - META:
+      BV: 16
+    num_warps: 4
+    num_stages: 1
+
+fused_recurrent_kda_packed_decode_small_half:
+  - META:
+      BV: 32
+    num_warps: 4
+    num_stages: 1
+
+fused_recurrent_kda_packed_decode_wide_half:
+  - META:
+      BV: 16
+    num_warps: 4
+    num_stages: 1
+
+hc_combine_norm_mthreads:
+  - META: {}
+    num_warps: 4
+    num_stages: 1
+  - META: {}
+    num_warps: 8
+    num_stages: 1
+  - META: {}
+    num_warps: 16
+    num_stages: 1
+
+hc_silu_mthreads:
+  - META: {BLOCK_SIZE: 256}
+    num_warps: 1
+    num_stages: 1
+  - META: {BLOCK_SIZE: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 512}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_SIZE: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 4096}
+    num_warps: 8
+    num_stages: 1
+
+hc_gate_mix:
+  - META: {BLOCK_H: 512}
+    num_warps: 4
+    num_stages: 1
+
+hc_gate_mix_mthreads:
+  - META: {BLOCK_M: 1, BLOCK_H: 128}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_M: 1, BLOCK_H: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 1, BLOCK_H: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 1, BLOCK_H: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 2, BLOCK_H: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 2, BLOCK_H: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 4, BLOCK_H: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 4, BLOCK_H: 512}
+    num_warps: 8
+    num_stages: 1
+
+fused_deepseek_v4_kv_rope_insert:
+- META: {BLOCK_TOKENS: 1}
+  num_warps: 1
+  num_stages: 1
+- META: {BLOCK_TOKENS: 1}
+  num_warps: 2
+  num_stages: 1
+- META: {BLOCK_TOKENS: 1}
+  num_warps: 4
+  num_stages: 1
+- META: {BLOCK_TOKENS: 2}
+  num_warps: 1
+  num_stages: 1
+- META: {BLOCK_TOKENS: 4}
+  num_warps: 1
+  num_stages: 1
+- META: {BLOCK_TOKENS: 4}
+  num_warps: 2
+  num_stages: 1
+- META: {BLOCK_TOKENS: 8}
+  num_warps: 4
+  num_stages: 1
+- META: {BLOCK_TOKENS: 16}
+  num_warps: 4
+  num_stages: 1
+
+flash_attn_varlen_mthreads_direct:
+  - META: {BN: 32}
+    num_warps: 4
+    num_stages: 1
+  - META: {BN: 64}
+    num_warps: 4
+    num_stages: 1
+  - META: {BN: 64}
+    num_warps: 8
+    num_stages: 1
+
+flash_attn_varlen_mthreads:
+- META:
+    ROUTE: 2
+    QK_SPLITS: 2
+    SCALAR_BOUND: 1
+    PACK: 8
+    COMPACT: 1
+    GATHER_TILE: 16
+    GATHER_WARPS: 4
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 2
+    QK_SPLITS: 2
+    SCALAR_BOUND: 1
+    PACK: 8
+    COMPACT: 0
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 2
+    QK_SPLITS: 2
+    PACK: 4
+    COMPACT: 0
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 2
+    QK_SPLITS: 2
+    PACK: 1
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 2
+    QK_SPLITS: 2
+    SCALAR_BOUND: 1
+    PACK: 1
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 2
+    QK_SPLITS: 2
+    PACK: 4
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 2
+    QK_SPLITS: 2
+    SCALAR_BOUND: 1
+    PACK: 4
+    COMPACT: 1
+    GATHER_TILE: 16
+    GATHER_WARPS: 4
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 2
+    QK_SPLITS: 2
+    PACK: 8
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 2
+    QK_SPLITS: 2
+    SCALAR_BOUND: 1
+    PACK: 8
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 7
+    BM: 64
+    PACK: 4
+    COMPACT: 1
+    TILE_ORDER: 1
+    SCALAR_BOUND: 1
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 7
+    BM: 64
+    PACK: 8
+    COMPACT: 1
+    TILE_ORDER: 1
+    SCALAR_BOUND: 1
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 7
+    BM: 64
+    PACK: 8
+    COMPACT: 1
+    TILE_ORDER: 1
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 7
+    BM: 64
+    PACK: 4
+    COMPACT: 1
+    TILE_ORDER: 1
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 7
+    BM: 64
+    TILE_ORDER: 1
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 7
+    BM: 64
+    TILE_ORDER: 1
+    GATHER_TILE: 64
+    GATHER_WARPS: 8
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 8
+    BM: 64
+    TILE_ORDER: 1
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 7
+    BM: 64
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 7
+    BM: 32
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 8
+    BM: 64
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 7
+    BM: 64
+    GATHER_TILE: 64
+    GATHER_WARPS: 4
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 6
+    BM: 32
+    WARPS: 4
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 5
+    BM: 0
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 5
+    BM: 1
+    WARPS: 4
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 5
+    BM: 4
+    WARPS: 4
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 5
+    BM: 8
+    WARPS: 4
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 5
+    BM: 16
+    WARPS: 4
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 5
+    BM: 8
+    WARPS: 8
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 0
+    SPLITS: 1
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 0
+    SPLITS: 2
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 1
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 2
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 3
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 4
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 2
+    GATHER_TILE: 64
+    GATHER_WARPS: 4
+    PACK: 4
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 2
+    GATHER_TILE: 64
+    GATHER_WARPS: 4
+    PACK: 8
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 2
+    GATHER_TILE: 64
+    GATHER_WARPS: 8
+    PACK: 1
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: 2
+    GATHER_TILE: 16
+    GATHER_WARPS: 8
+    PACK: 8
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: -1
+    BM: 16
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: -1
+    BM: 32
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: -1
+    BM: 64
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: -1
+    BN: 64
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: -1
+    WARPS: 8
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: -1
+    STAGES: 2
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: -1
+    GATHER_TILE: 32
+    GATHER_WARPS: 4
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: -1
+    SPLITS: 4
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: -1
+    SPLITS: 8
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: -1
+    SPLITS: 16
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: -1
+    SPLITS: 32
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: -1
+    HEAD_PACK: 1
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: -1
+    HEAD_PACK: 4
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: -1
+    HEAD_PACK: 8
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: -1
+    GATHER_TILE: 16
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: -1
+    GATHER_TILE: 32
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: -1
+    GATHER_TILE: 64
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: -1
+    GATHER_WARPS: 8
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: -1
+    PACK: 1
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: -1
+    PACK: 4
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: -1
+    PACK: 8
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: -1
+    COMPACT: 0
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: -1
+    COMPACT: 1
+  num_warps: 4
+  num_stages: 1
+- META:
+    ROUTE: -1
+    BM: 64
+    BN: 64
+    WARPS: 8
+  num_warps: 4
+  num_stages: 1
+
+# Default schedules; the larger expand space requires explicit FlagTune opt-in.
+silu_mul_per_token_group_quant_fp8_tile_mthreads_default:
+  - META: {BR: 1, BG: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {BR: 2, BG: 1}
+    num_warps: 2
+    num_stages: 1
+  - META: {BR: 4, BG: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {BR: 4, BG: 1}
+    num_warps: 8
+    num_stages: 1
+  - META: {BR: 8, BG: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {BR: 8, BG: 1}
+    num_warps: 8
+    num_stages: 1
+  - META: {BR: 16, BG: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {BR: 16, BG: 1}
+    num_warps: 8
+    num_stages: 1
+  - META: {BR: 4, BG: 2}
+    num_warps: 4
+    num_stages: 1
+  - META: {BR: 8, BG: 2}
+    num_warps: 4
+    num_stages: 1
+  - META: {BR: 4, BG: 4}
+    num_warps: 8
+    num_stages: 1
+  - META: {BR: 2, BG: 8}
+    num_warps: 8
     num_stages: 1
