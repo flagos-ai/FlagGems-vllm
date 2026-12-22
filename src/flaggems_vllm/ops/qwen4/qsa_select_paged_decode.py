@@ -36,7 +36,6 @@ _VENDOR_NAME = _runtime.device.vendor_name
 _PERSISTENT_TOPK_IMPORT_ERROR = ""
 _HAS_PERSISTENT_TOPK = False
 persistent_topk = None
-_per_row_cta_topk_wrapper = None
 HAS_TLE = False
 
 logger = logging.getLogger(__name__)
@@ -133,16 +132,20 @@ def _top_k_per_row(logits, visible_blocks, block_indices, block_topk):
 def _load_persistent_topk():
     global HAS_TLE
     global _HAS_PERSISTENT_TOPK, _PERSISTENT_TOPK_IMPORT_ERROR
-    global _per_row_cta_topk_wrapper, persistent_topk
+    global persistent_topk
 
     if _HAS_PERSISTENT_TOPK or _PERSISTENT_TOPK_IMPORT_ERROR:
         return
     try:
-        module = importlib.import_module(
-            f"flaggems_vllm.runtime.backend._{_VENDOR_NAME}.ops.persistent_topk"
-        )
+        if _VENDOR_NAME == "metax":
+            # MetaX no longer has a vendor-specific module; the shared
+            # implementation handles MetaX through its runtime flags.
+            module = importlib.import_module("flaggems_vllm.ops.persistent_topk")
+        else:
+            module = importlib.import_module(
+                f"flaggems_vllm.runtime.backend._{_VENDOR_NAME}.ops.persistent_topk"
+            )
         persistent_topk = module.persistent_topk
-        _per_row_cta_topk_wrapper = getattr(module, "_per_row_cta_topk_wrapper", None)
         HAS_TLE = getattr(module, "HAS_TLE", False)
         _HAS_PERSISTENT_TOPK = True
     except ImportError as exc:
@@ -185,29 +188,6 @@ def _persistent_topk_impl(logits, visible_blocks, block_indices, block_topk):
             k=block_topk,
             max_seq_len=logits.shape[1],
         )
-
-
-def _thead_topk(logits, visible_blocks, block_indices, block_topk):
-    rows = logits.shape[0]
-    columns = logits.shape[1]
-    with torch_device_fn.device(logits.device):
-        if rows > 32:
-            _per_row_cta_topk_wrapper[(rows,)](
-                x_ptr=logits,
-                out_ptr=block_indices,
-                seq_lens_ptr=visible_blocks,
-                next_n=1,
-                stride_xm=logits.stride(0),
-                stride_xn=1,
-                vocab_size=columns,
-                TOPK=block_topk,
-                TOPKP=max(block_topk, 2048),
-                BLOCK_SIZE=1024,
-                USE_RADIX_FINAL=False,
-                num_warps=32,
-            )
-        else:
-            _persistent_topk_impl(logits, visible_blocks, block_indices, block_topk)
 
 
 def _base_score_plan(num_blocks, num_requests):
@@ -757,7 +737,7 @@ _MTHREADS_SPEC = _LaunchSpec(
 _THEAD_SPEC = _LaunchSpec(
     name="PPU",
     pick_score_plan=_thead_score_plan,
-    topk=_thead_topk,
+    topk=_persistent_topk_impl,
     check_backend=_check_thead,
     block_topk_values=(512, 1024, 2048),
     require_nonempty_cache=True,

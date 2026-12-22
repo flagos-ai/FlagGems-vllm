@@ -633,6 +633,68 @@ def test_qsa_select_paged_decode_bad_visible_shape():
         qsa_select_paged_decode(*args)
 
 
+def test_qsa_decode_metax_uses_shared_persistent_topk(monkeypatch):
+    import importlib
+    import types
+
+    mod = importlib.import_module(
+        "flaggems_vllm.ops.qwen4.qsa_select_paged_decode"
+    )
+    calls = []
+    fake = types.SimpleNamespace(persistent_topk=object(), HAS_TLE=True)
+
+    def fake_import(name):
+        calls.append(name)
+        return fake
+
+    monkeypatch.setattr(mod, "_VENDOR_NAME", "metax")
+    monkeypatch.setattr(mod, "_HAS_PERSISTENT_TOPK", False)
+    monkeypatch.setattr(mod, "_PERSISTENT_TOPK_IMPORT_ERROR", "")
+    monkeypatch.setattr(mod, "persistent_topk", None)
+    monkeypatch.setattr(mod, "HAS_TLE", False)
+    monkeypatch.setattr(
+        mod, "importlib", types.SimpleNamespace(import_module=fake_import)
+    )
+
+    mod._load_persistent_topk()
+
+    assert calls == ["flaggems_vllm.ops.persistent_topk"]
+    assert mod._HAS_PERSISTENT_TOPK
+    assert mod.persistent_topk is fake.persistent_topk
+    assert mod.HAS_TLE is True
+
+
+def test_qsa_decode_ppu_topk_uses_backend_persistent_topk(monkeypatch):
+    import contextlib
+    import importlib
+    import types
+
+    mod = importlib.import_module(
+        "flaggems_vllm.ops.qwen4.qsa_select_paged_decode"
+    )
+    calls = []
+
+    def fake_persistent_topk(
+        logits, visible_blocks, block_indices, workspace, k, max_seq_len
+    ):
+        calls.append((visible_blocks, block_indices, workspace, k, max_seq_len))
+
+    fake_logits = types.SimpleNamespace(
+        device=torch.device("cpu"), shape=(64, 4096)
+    )
+    monkeypatch.setattr(mod, "persistent_topk", fake_persistent_topk)
+    monkeypatch.setattr(mod, "_get_topk_workspace", lambda device: "workspace")
+    monkeypatch.setattr(
+        mod.torch_device_fn,
+        "device",
+        lambda device: contextlib.nullcontext(),
+    )
+
+    mod._THEAD_SPEC.topk(fake_logits, "lengths", "indices", 512)
+
+    assert calls == [("lengths", "indices", "workspace", 512, 4096)]
+
+
 # ---------------------------------------------------------------------------
 # Ascend 910B decode coverage
 #
