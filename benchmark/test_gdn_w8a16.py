@@ -157,7 +157,14 @@ class GdnW8A16Benchmark(Benchmark):
             )
             inputs = q, k, v, g, beta, state, state_fp8, state_scale, cu, indices, t
             query_initial, key_initial = q.clone(), k.clone()
-            baseline, _ = self.torch_op(*inputs)
+            if flaggems_vllm.vendor_name == "enflame":
+                try:
+                    baseline, _ = self.torch_op(*inputs)
+                except Exception:
+                    # The vllm baseline grid exceeds the GCU grid.z cap for large N*HV.
+                    baseline = None
+            else:
+                baseline, _ = self.torch_op(*inputs)
             torch_device_fn.synchronize()
             q.copy_(query_initial)
             k.copy_(key_initial)
@@ -173,10 +180,11 @@ class GdnW8A16Benchmark(Benchmark):
                 * v.reshape(n, t, hv, value_dim)[:, 0].float()
                 * beta.reshape(n, t, hv)[:, 0].float()[..., None]
             )
-            first_output = baseline.reshape(n, t, hv, value_dim)[:, 0]
-            torch.testing.assert_close(
-                first_output.float(), expected, atol=2e-3, rtol=5e-2
-            )
+            if baseline is not None:
+                first_output = baseline.reshape(n, t, hv, value_dim)[:, 0]
+                torch.testing.assert_close(
+                    first_output.float(), expected, atol=2e-3, rtol=5e-2
+                )
             state.zero_()
             yield inputs
 
@@ -311,7 +319,7 @@ def test_gdn_w8a16(tmp_path):
         flaggems_vllm.vendor_name == "nvidia"
         and torch.cuda.is_available()
         and torch.cuda.get_device_capability()[0] >= 9
-    ):
+    ) or flaggems_vllm.vendor_name == "enflame":
         bench = GdnW8A16Benchmark(op_name="gdn_w8a16", torch_op=_vllm_bf16)
     else:
         pytest.skip("GDN is unsupported on this backend")

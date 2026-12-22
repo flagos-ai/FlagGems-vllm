@@ -191,7 +191,12 @@ def native_fused_inv_rope_fp8_quant(
     block_absmax = o_blocks.abs().amax(dim=-1).clamp(min=EPS)
     scales = block_absmax * (1.0 / fp8_max)
     if tma_aligned_scales:
-        scales = torch.exp2(torch.ceil(torch.log2(scales.clamp(min=EPS))))
+        exponents = torch.ceil(torch.log2(scales.clamp(min=EPS)))
+        # torch_gcu's device exp2 is inaccurate for integer exponents; build
+        # exact powers of two from the IEEE-754 exponent bits instead.
+        scales = (
+            ((exponents.to(torch.int32) + 127) << 23).contiguous().view(torch.float32)
+        )
     o_fp8 = (
         (o_blocks / scales.unsqueeze(-1))
         .clamp(-fp8_max, fp8_max)

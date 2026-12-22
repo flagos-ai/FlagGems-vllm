@@ -1396,13 +1396,12 @@ def _ordered_key_fp16_prefix(x, DROP_BITS: tl.constexpr):
 
 
 @triton.jit
-def _sampled_top_k_per_row_kernel(
+def _sampled_top_k_long(
     logits_ptr,
     out_indices_ptr,
-    row_starts,
-    row_ends,
-    seq_lens_ptr,
-    next_n,
+    row_id,
+    row_start,
+    row_len,
     stride0,
     stride1,
     TOPK: tl.constexpr,
@@ -1417,27 +1416,16 @@ def _sampled_top_k_per_row_kernel(
     LOW_WATERMARK_NUM: tl.constexpr,
     LOW_WATERMARK_DEN: tl.constexpr,
     TARGET_RANK: tl.constexpr,
-    DECODE: tl.constexpr,
     TILED_SAMPLE: tl.constexpr,
+    READ_BACK_CANDIDATE_VALUES: tl.constexpr,
 ):
-    """Shared sampled-threshold Top-K route.
+    """Long-row body of the shared sampled-threshold Top-K route.
 
     The algorithm is platform-independent: estimate a threshold from a small
     sample, compact the survivors, then run exact radix selection over that
     candidate set. If the estimate misses the candidate window, derive the
     exact 32-bit boundary and collect candidates once more.
     """
-    row_id = tl.program_id(0)
-    if DECODE:
-        batch_id = row_id // next_n
-        batch_offset = row_id % next_n
-        row_start = tl.zeros((), dtype=tl.int32)
-        row_len = tl.load(seq_lens_ptr + batch_id) - next_n + batch_offset + 1
-        row_end = row_len
-    else:
-        row_start = tl.load(row_starts + row_id)
-        row_end = tl.load(row_ends + row_id)
-        row_len = row_end - row_start
     out_ptr = out_indices_ptr + row_id * TOPK
     base_ptr = logits_ptr + row_id * stride0 + row_start * stride1
 
@@ -1445,14 +1433,6 @@ def _sampled_top_k_per_row_kernel(
     vec = tl.arange(0, VEC)
     one1 = tl.full([BLOCK], 1, tl.int32)
     one2 = tl.full([BLOCK, VEC], 1, tl.int32)
-
-    if row_len <= TOPK:
-        for chunk in tl.static_range(0, (TOPK + BLOCK - 1) // BLOCK):
-            pos = chunk * BLOCK + lane
-            valid = pos < row_len
-            tl.store(out_ptr + pos, pos.to(tl.int32), mask=valid)
-            tl.store(out_ptr + pos, -1, mask=(pos >= row_len) & (pos < TOPK))
-        return
 
     CAND_BINS: tl.constexpr = CAP if CAP > SAMPLE_BINS else SAMPLE_BINS
     hist = tle.gpu.alloc(
@@ -1578,7 +1558,8 @@ def _sampled_top_k_per_row_kernel(
         )
         keep = take & (pos < CAP)
         tl.store(cand_idx_ptr + pos, offs.to(tl.int32), mask=keep)
-        tl.store(cand_val_ptr + pos, x, mask=keep)
+        if not READ_BACK_CANDIDATE_VALUES:
+            tl.store(cand_val_ptr + pos, x, mask=keep)
 
     tail = n_vec * BLOCK * VEC
     for tile in tl.range(0, tl.cdiv(row_len - tail, BLOCK)):
@@ -1600,7 +1581,8 @@ def _sampled_top_k_per_row_kernel(
         )
         tail_keep = tail_take & (pos < CAP)
         tl.store(cand_idx_ptr + pos, pos_in_row.to(tl.int32), mask=tail_keep)
-        tl.store(cand_val_ptr + pos, tail_x, mask=tail_keep)
+        if not READ_BACK_CANDIDATE_VALUES:
+            tl.store(cand_val_ptr + pos, tail_x, mask=tail_keep)
     tl.debug_barrier()
 
     raw_count = tl.load(count_ptr)
@@ -1684,8 +1666,29 @@ def _sampled_top_k_per_row_kernel(
                     pos_in_row.to(tl.int32),
                     mask=collect_keep,
                 )
-                tl.store(cand_val_ptr + pos, collect_x, mask=collect_keep)
+                if not READ_BACK_CANDIDATE_VALUES:
+                    tl.store(cand_val_ptr + pos, collect_x, mask=collect_keep)
             tl.debug_barrier()
+
+    if READ_BACK_CANDIDATE_VALUES:
+        # On MThreads, one sequential read-back pass is cheaper than a second
+        # scattered shared-memory store during candidate collection.
+        c_have = tl.minimum(tl.load(count_ptr), CAP)
+        for tile in tl.range(0, tl.cdiv(CAP, BLOCK)):
+            pos = tile * BLOCK + lane
+            valid = pos < c_have
+            candidate_idx = tl.load(
+                cand_idx_ptr + pos,
+                mask=valid,
+                other=0,
+            )
+            candidate_val = tl.load(
+                base_ptr + candidate_idx * stride1,
+                mask=valid,
+                other=0.0,
+            )
+            tl.store(cand_val_ptr + pos, candidate_val, mask=valid)
+        tl.debug_barrier()
 
     _final_select_radix(
         cand_idx_ptr,
@@ -1713,6 +1716,109 @@ def _sampled_top_k_per_row_kernel(
         tl.store(out_ptr + out_pos, value, mask=mask)
 
 
+# MThreads compiles the long-row body more efficiently as a separate function.
+# Keep the default helper inlinable; only MThreads forces the outlined call.
+_sampled_top_k_long_outlined = triton.jit(_sampled_top_k_long.fn, noinline=True)
+
+
+@triton.jit
+def _sampled_top_k_per_row_kernel(
+    logits_ptr,
+    out_indices_ptr,
+    row_starts,
+    row_ends,
+    seq_lens_ptr,
+    next_n,
+    stride0,
+    stride1,
+    TOPK: tl.constexpr,
+    TOPKP: tl.constexpr,
+    BLOCK: tl.constexpr,
+    VEC: tl.constexpr,
+    SAMPLE_TILES: tl.constexpr,
+    SAMPLE_STRIDE: tl.constexpr,
+    SAMPLE_BINS: tl.constexpr,
+    CAP: tl.constexpr,
+    KEY_DROP_BITS: tl.constexpr,
+    LOW_WATERMARK_NUM: tl.constexpr,
+    LOW_WATERMARK_DEN: tl.constexpr,
+    TARGET_RANK: tl.constexpr,
+    DECODE: tl.constexpr,
+    TILED_SAMPLE: tl.constexpr,
+    OUTLINE_LONG: tl.constexpr,
+    READ_BACK_CANDIDATE_VALUES: tl.constexpr,
+):
+    row_id = tl.program_id(0)
+    if DECODE:
+        batch_id = row_id // next_n
+        batch_offset = row_id % next_n
+        row_start = tl.zeros((), dtype=tl.int32)
+        row_len = tl.load(seq_lens_ptr + batch_id) - next_n + batch_offset + 1
+    else:
+        row_start = tl.load(row_starts + row_id)
+        row_end = tl.load(row_ends + row_id)
+        row_len = row_end - row_start
+
+    if row_len <= TOPK:
+        out_ptr = out_indices_ptr + row_id * TOPK
+        lane = tl.arange(0, BLOCK)
+        for chunk in tl.static_range(0, (TOPK + BLOCK - 1) // BLOCK):
+            pos = chunk * BLOCK + lane
+            valid = pos < row_len
+            tl.store(out_ptr + pos, pos.to(tl.int32), mask=valid)
+            tl.store(out_ptr + pos, -1, mask=(pos >= row_len) & (pos < TOPK))
+        return
+
+    if OUTLINE_LONG:
+        _sampled_top_k_long_outlined(
+            logits_ptr,
+            out_indices_ptr,
+            row_id,
+            row_start,
+            row_len,
+            stride0,
+            stride1,
+            TOPK=TOPK,
+            TOPKP=TOPKP,
+            BLOCK=BLOCK,
+            VEC=VEC,
+            SAMPLE_TILES=SAMPLE_TILES,
+            SAMPLE_STRIDE=SAMPLE_STRIDE,
+            SAMPLE_BINS=SAMPLE_BINS,
+            CAP=CAP,
+            KEY_DROP_BITS=KEY_DROP_BITS,
+            LOW_WATERMARK_NUM=LOW_WATERMARK_NUM,
+            LOW_WATERMARK_DEN=LOW_WATERMARK_DEN,
+            TARGET_RANK=TARGET_RANK,
+            TILED_SAMPLE=TILED_SAMPLE,
+            READ_BACK_CANDIDATE_VALUES=READ_BACK_CANDIDATE_VALUES,
+        )
+    else:
+        _sampled_top_k_long(
+            logits_ptr,
+            out_indices_ptr,
+            row_id,
+            row_start,
+            row_len,
+            stride0,
+            stride1,
+            TOPK=TOPK,
+            TOPKP=TOPKP,
+            BLOCK=BLOCK,
+            VEC=VEC,
+            SAMPLE_TILES=SAMPLE_TILES,
+            SAMPLE_STRIDE=SAMPLE_STRIDE,
+            SAMPLE_BINS=SAMPLE_BINS,
+            CAP=CAP,
+            KEY_DROP_BITS=KEY_DROP_BITS,
+            LOW_WATERMARK_NUM=LOW_WATERMARK_NUM,
+            LOW_WATERMARK_DEN=LOW_WATERMARK_DEN,
+            TARGET_RANK=TARGET_RANK,
+            TILED_SAMPLE=TILED_SAMPLE,
+            READ_BACK_CANDIDATE_VALUES=READ_BACK_CANDIDATE_VALUES,
+        )
+
+
 def top_k_per_row_sampled(
     logits,
     indices,
@@ -1726,6 +1832,9 @@ def top_k_per_row_sampled(
     capacity=None,
     block_size=None,
     num_warps=None,
+    outline_long_path=False,
+    enable_llc_opt=False,
+    read_back_candidate_values=False,
 ):
     """Launch the shared sampled-threshold Top-K route."""
     if not HAS_TLE:
@@ -1746,6 +1855,9 @@ def top_k_per_row_sampled(
     cap = candidate_capacity(policy, top_k) if capacity is None else capacity
     block = NUM_THREADS_PER_BLOCK if block_size is None else block_size
     warps = _num_warps(block) if num_warps is None else num_warps
+    llc_options = {}
+    if enable_llc_opt:
+        llc_options["enable_llc_opt"] = True
     _sampled_top_k_per_row_kernel[(num_rows,)](
         logits,
         indices,
@@ -1769,7 +1881,10 @@ def top_k_per_row_sampled(
         TARGET_RANK=sampling_target_rank(policy, top_k),
         DECODE=decode,
         TILED_SAMPLE=policy.tiled_sample,
+        OUTLINE_LONG=outline_long_path,
+        READ_BACK_CANDIDATE_VALUES=read_back_candidate_values,
         num_warps=warps,
+        **llc_options,
     )
 
 

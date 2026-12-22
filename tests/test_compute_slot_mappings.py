@@ -19,7 +19,13 @@ import flaggems_vllm
 
 from .conftest import QUICK_MODE
 
-torch_npu = pytest.importorskip("torch_npu")
+if flaggems_vllm.vendor_name != "enflame":
+    torch_npu = pytest.importorskip("torch_npu")
+
+_DEVICE = "gcu" if flaggems_vllm.vendor_name == "enflame" else "npu"
+_SYNC_MOD = getattr(torch, "npu", None)
+if flaggems_vllm.vendor_name == "enflame":
+    _SYNC_MOD = torch.gcu
 
 # Production context: GLM-5.3-Flash-W8A8 serving profile (random 16k-in /
 # 1k-out @ 4-way concurrency, TP16 + EP16, MTP spec=3).  Shape source:
@@ -45,7 +51,7 @@ FULL_CASES = (
 CASES = (FULL_CASES[0], FULL_CASES[2]) if QUICK_MODE else FULL_CASES
 
 pytestmark = pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend",
+    flaggems_vllm.vendor_name != "ascend" and flaggems_vllm.vendor_name != "enflame",
     reason="the optimized slot mapping targets Ascend",
 )
 
@@ -75,10 +81,13 @@ def _load_upstream_kernel() -> bool:
         _upstream_slot_kernel = _compute_slot_mapping_kernel
         return True
     except Exception:
+        _upstream_slot_kernel = None
         return False
 
 
 HAS_UPSTREAM = _load_upstream_kernel()
+if flaggems_vllm.vendor_name == "enflame" and not HAS_UPSTREAM:
+    _upstream_slot_kernel = None
 
 
 @pytest.mark.compute_slot_mappings
@@ -89,26 +98,26 @@ def test_slot_mapping_accuracy(nreq, tlen, maxtok, bs):
     qsl_host = [0]
     for n in lens:
         qsl_host.append(qsl_host[-1] + n)
-    qsl = torch.tensor(qsl_host, dtype=torch.int32, device="npu")
+    qsl = torch.tensor(qsl_host, dtype=torch.int32, device=_DEVICE)
     pos = torch.cat([torch.arange(tlen, dtype=torch.int32) for _ in range(nreq)]).to(
-        "npu"
+        _DEVICE
     )
     # block-table depth must cover the largest position any case reaches
     # (nreq=128 stress reaches position ~25.6k at tlen=200)
     max_pos = nreq * tlen
     maxb = (max_pos + bs - 1) // bs + 1
     btab = (torch.arange(nreq * maxb, dtype=torch.int32).reshape(nreq, maxb) % 900).to(
-        "npu"
+        _DEVICE
     )
     expected = _ref_slot_mapping(sum(lens), qsl_host, pos.cpu(), btab.cpu(), bs).to(
-        "npu"
+        _DEVICE
     )
 
-    out = torch.full((maxtok,), -1, dtype=torch.int64, device="npu")
+    out = torch.full((maxtok,), -1, dtype=torch.int64, device=_DEVICE)
     flaggems_vllm.compute_slot_mappings(
         nreq, sum(lens), maxtok, qsl, pos, btab, btab.stride(0), bs, out
     )
-    torch.npu.synchronize()
+    _SYNC_MOD.synchronize()
     assert torch.equal(out[: sum(lens)], expected)
 
 
@@ -122,19 +131,19 @@ def test_slot_mapping_matches_upstream_kernel(nreq, tlen, maxtok, bs):
     qsl_host = [0]
     for n in lens:
         qsl_host.append(qsl_host[-1] + n)
-    qsl = torch.tensor(qsl_host, dtype=torch.int32, device="npu")
+    qsl = torch.tensor(qsl_host, dtype=torch.int32, device=_DEVICE)
     pos = torch.cat([torch.arange(tlen, dtype=torch.int32) for _ in range(nreq)]).to(
-        "npu"
+        _DEVICE
     )
     # block-table depth must cover the largest position any case reaches
     # (nreq=128 stress reaches position ~25.6k at tlen=200)
     max_pos = nreq * tlen
     maxb = (max_pos + bs - 1) // bs + 1
     btab = (torch.arange(nreq * maxb, dtype=torch.int32).reshape(nreq, maxb) % 900).to(
-        "npu"
+        _DEVICE
     )
 
-    old = torch.full((maxtok,), -1, dtype=torch.int64, device="npu")
+    old = torch.full((maxtok,), -1, dtype=torch.int64, device=_DEVICE)
     _upstream_slot_kernel[(nreq + 1,)](
         sum(lens),
         maxtok,
@@ -150,9 +159,9 @@ def test_slot_mapping_matches_upstream_kernel(nreq, tlen, maxtok, bs):
         CP_KV_CACHE_INTERLEAVE_SIZE=1,
         PAD_ID=-1,
     )
-    new = torch.full((maxtok,), -1, dtype=torch.int64, device="npu")
+    new = torch.full((maxtok,), -1, dtype=torch.int64, device=_DEVICE)
     flaggems_vllm.compute_slot_mappings(
         nreq, sum(lens), maxtok, qsl, pos, btab, btab.stride(0), bs, new
     )
-    torch.npu.synchronize()
+    _SYNC_MOD.synchronize()
     assert torch.equal(old[: sum(lens)], new[: sum(lens)])
