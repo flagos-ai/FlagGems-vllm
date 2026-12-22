@@ -266,6 +266,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.silu_and_mul_with_clamp import (
     silu_and_mul_with_clamp,
     silu_and_mul_with_clamp_out,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.silu_mul_per_token_group_quant_fp8_colmajor import (
+    silu_mul_per_token_group_quant_fp8_colmajor,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.skip_layernorm import skip_layer_norm
 from flaggems_vllm.runtime.backend._ascend.ops.slot_mappings import (
     compute_slot_mappings,
@@ -428,6 +431,7 @@ __all__ = [
     "silu_and_mul_quant_out",
     "silu_and_mul_with_clamp",
     "silu_and_mul_with_clamp_out",
+    "silu_mul_per_token_group_quant_fp8_colmajor",
     "skip_layer_norm",
     "sparse_attn_sharedkv",
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",

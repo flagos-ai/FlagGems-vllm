@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MegaMHC tests for NVIDIA Hopper, Ascend, and T-Head."""
+"""MegaMHC tests for NVIDIA Hopper, Ascend, Enflame, Hygon gfx936, and T-Head."""
 
 from __future__ import annotations
 
@@ -1224,6 +1224,292 @@ def test_cluster_capability_query_fails_closed_without_cuda_bindings(monkeypatch
         )
 
 
+if flaggems_vllm.vendor_name == "hygon":
+    EPS = 1e-6
+    POST_SCALE = 2.0
+    SINKHORN_ROUNDS = 20
+    MAX_DIFF = 5e-5
+    OUTPUTS = ("new_residual", "new_post_mix", "new_comb_res_mix", "y_bf16")
+
+    def make_inputs(tokens):
+        return tuple(_make_inputs(tokens).values())
+
+    def reference(inputs):
+        from vllm.model_executor.kernels.mhc.torch import mhc_post_torch, mhc_pre_torch
+
+        x, residual, post, comb, fn, scale, base, norm = inputs
+        updated = mhc_post_torch(x, residual, post, comb)
+        old_allow_tf32 = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = False
+        try:
+            next_post, next_comb, layer_input = mhc_pre_torch(
+                updated, fn, scale, base, EPS, EPS, EPS, POST_SCALE, SINKHORN_ROUNDS
+            )
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = old_allow_tf32
+        value = layer_input.float()
+        normalized = value * torch.rsqrt(value.square().mean(-1, keepdim=True) + EPS)
+        return updated, next_post, next_comb, (normalized * norm.float()).bfloat16()
+
+    def difference(actual, expected):
+        if actual.shape != expected.shape or actual.dtype != expected.dtype:
+            raise ValueError(
+                f"Got {actual.shape} {actual.dtype}, expected {expected.shape} {expected.dtype}"
+            )
+        if not torch.isfinite(actual).all().item():
+            return float("inf")
+        actual, expected = actual.double(), expected.double()
+        denominator = (actual.square() + expected.square()).sum().item()
+        if denominator == 0:
+            return 0.0
+        return (actual - expected).square().sum().item() / denominator
+
+    def invoke(op, inputs, **kwargs):
+        *values, norm = inputs
+        return op(
+            *values,
+            EPS,
+            EPS,
+            EPS,
+            POST_SCALE,
+            SINKHORN_ROUNDS,
+            1,
+            1,
+            norm,
+            EPS,
+            **kwargs,
+        )
+
+    @pytest.fixture(scope="module")
+    def megamhc_op():
+        if torch.cuda.is_available():
+            return flaggems_vllm.mega_mhc
+        pytest.skip("MegaMHC currently requires a Hygon DCU with FlagTree")
+
+    def verify(results, expected):
+        for actual, target in zip(results, expected, strict=True):
+            assert difference(actual, target) < MAX_DIFF
+
+    @pytest.mark.parametrize("tokens", GRAPH_TOKENS)
+    @torch.inference_mode()
+    def test_megamhc_graph(megamhc_op, tokens):
+        inputs = make_inputs(tokens)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            invoke(megamhc_op, inputs)
+            stream.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                results = invoke(megamhc_op, inputs)
+            graph.replay()
+            verify(results, reference(inputs))
+
+            if tokens in (1, 64, 512):
+                inputs[0].mul_(0.75)
+                graph.replay()
+                verify(results, reference(inputs))
+            stream.synchronize()
+
+    @pytest.mark.parametrize("tokens", EAGER_TOKENS)
+    @torch.inference_mode()
+    def test_megamhc_eager(megamhc_op, tokens):
+        inputs = make_inputs(tokens)
+        verify(invoke(megamhc_op, inputs), reference(inputs))
+
+    def test_megamhc_hygon_entry(megamhc_op):
+        from flaggems_vllm.runtime.backend._hygon.ops import megamhc
+
+        assert megamhc_op is megamhc.mega_mhc
+        assert flaggems_vllm.mega_mhc_prepare is megamhc.mega_mhc_prepare
+        assert (
+            flaggems_vllm.create_mega_mhc_workspace is megamhc.create_mega_mhc_workspace
+        )
+
+    def test_megamhc_empty(megamhc_op):
+        outputs = invoke(megamhc_op, make_inputs(0))
+        assert [tuple(out.shape) for out in outputs] == [
+            (0, 4, 4096),
+            (0, 4, 1),
+            (0, 4, 4),
+            (0, 4096),
+        ]
+        assert [out.dtype for out in outputs] == [
+            torch.bfloat16,
+            torch.float32,
+            torch.float32,
+            torch.bfloat16,
+        ]
+
+    @pytest.mark.parametrize("invalid", ("dtype", "layout", "gradient", "parameters"))
+    def test_megamhc_unsupported(megamhc_op, invalid):
+        x, *rest = make_inputs(2)
+        *values, norm = rest
+        rounds = 20
+        if invalid == "dtype":
+            x = x.float()
+        elif invalid == "layout":
+            x = x.T.contiguous().T
+        elif invalid == "gradient":
+            x.requires_grad_()
+        else:
+            rounds = 19
+        with pytest.raises(NotImplementedError):
+            megamhc_op(x, *values, 1e-6, 1e-6, 1e-6, 2.0, rounds, 1, 1, norm, 1e-6)
+
+    @pytest.mark.parametrize(
+        "tokens",
+        (
+            1,
+            24,
+            32,
+            33,
+            64,
+            127,
+            128,
+            129,
+            415,
+            416,
+            512,
+            1028,
+            2048,
+            3076,
+            4096,
+            4097,
+            16384,
+        ),
+    )
+    @torch.inference_mode()
+    def test_megamhc_prepared_graph(megamhc_op, tokens):
+        inputs = make_inputs(tokens)
+        prepare = flaggems_vllm.mega_mhc_prepare
+        fn = inputs[4]
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            prepared = prepare(fn)
+            workspace = flaggems_vllm.create_mega_mhc_workspace(fn.device)
+            kwargs = dict(prepared=prepared, workspace=workspace)
+            expected = reference(inputs)
+            verify(invoke(megamhc_op, inputs, **kwargs), expected)
+            stream.synchronize()
+
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                first = invoke(megamhc_op, inputs, **kwargs)
+                second = invoke(megamhc_op, inputs, **kwargs)
+
+            for _ in range(3):
+                inputs[0].mul_(0.75)
+                graph.replay()
+                expected = reference(inputs)
+                verify(first, expected)
+                verify(second, expected)
+
+            fn.mul_(-1.5)
+            assert prepare(fn, out=prepared) is prepared
+            graph.replay()
+            expected = reference(inputs)
+            verify(first, expected)
+            verify(second, expected)
+            stream.synchronize()
+
+    @pytest.mark.parametrize("tokens", (1, 24, 128, 512))
+    @torch.inference_mode()
+    def test_megamhc_independent_graphs(megamhc_op, tokens):
+        # The layer owns one weight pack. Each runner owns its own graph and scratch.
+        a = make_inputs(tokens)
+        b = make_inputs(tokens)
+        b[0].mul_(-2)
+        b[1].neg_()
+        inputs = (a, b[:4] + a[4:])
+        fn = a[4]
+        prepared = flaggems_vllm.mega_mhc_prepare(fn)
+        streams = (torch.cuda.Stream(), torch.cuda.Stream())
+        graphs = []
+        for data, stream in zip(inputs, streams, strict=True):
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                workspace = flaggems_vllm.create_mega_mhc_workspace(fn.device)
+                kwargs = dict(prepared=prepared, workspace=workspace)
+                invoke(megamhc_op, data, **kwargs)
+                stream.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    outputs = invoke(megamhc_op, data, **kwargs)
+                graphs.append((graph, outputs, workspace))
+
+        for index in range(3):
+            if index:
+                a[0].mul_(-0.75)
+                fn.mul_(-1.25)
+                assert flaggems_vllm.mega_mhc_prepare(fn, out=prepared) is prepared
+            for stream, (graph, _, _) in zip(streams, graphs, strict=True):
+                stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(stream):
+                    for _ in range(8):
+                        graph.replay()
+            for stream, data, (_, outputs, workspace) in zip(
+                streams, inputs, graphs, strict=True
+            ):
+                stream.synchronize()
+                verify(outputs, reference(data))
+                assert not workspace.arrivals.count_nonzero().item()
+
+    @pytest.mark.parametrize("use_raw_stream", (True, False))
+    @torch.inference_mode()
+    def test_megamhc_workspace_owner(megamhc_op, monkeypatch, use_raw_stream):
+        if not use_raw_stream:
+            from flaggems_vllm.runtime.backend._hygon.mega.megamhc import api
+
+            monkeypatch.setattr(api, "_CURRENT_STREAM", None)
+        inputs = make_inputs(24)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            workspace = flaggems_vllm.create_mega_mhc_workspace(inputs[0].device)
+            # Decode needs only the original FP32 weights and a workspace.
+            invoke(megamhc_op, inputs, workspace=workspace)
+            stream.synchronize()
+            first = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(first, stream=stream):
+                outputs = invoke(megamhc_op, inputs, workspace=workspace)
+            with pytest.raises(RuntimeError, match="captured graph"):
+                invoke(megamhc_op, inputs, workspace=workspace)
+
+            other = flaggems_vllm.create_mega_mhc_workspace(inputs[0].device)
+            second = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(second, stream=stream):
+                with pytest.raises(RuntimeError, match="different graph"):
+                    invoke(megamhc_op, inputs, workspace=workspace)
+                other_outputs = invoke(megamhc_op, inputs, workspace=other)
+            first.replay()
+            second.replay()
+            stream.synchronize()
+        with pytest.raises(RuntimeError, match="different stream"):
+            invoke(megamhc_op, inputs, workspace=workspace)
+        expected = reference(inputs)
+        verify(outputs, expected)
+        verify(other_outputs, expected)
+
+    @torch.inference_mode()
+    def test_megamhc_weights_and_workspace_are_independent(megamhc_op):
+        inputs = make_inputs(24)
+        fn = inputs[4]
+        prepared = flaggems_vllm.mega_mhc_prepare(fn)
+        workspace = flaggems_vllm.create_mega_mhc_workspace(
+            fn.device, max_decode_tokens=16
+        )
+        # No workspace or insufficient capacity takes the regular FP32 path.
+        expected = reference(inputs)
+        verify(invoke(megamhc_op, inputs, prepared=prepared), expected)
+        verify(invoke(megamhc_op, inputs, workspace=workspace), expected)
+        with pytest.raises(ValueError, match="weights"):
+            flaggems_vllm.mega_mhc_prepare(fn.clone(), out=prepared)
+        with pytest.raises(ValueError, match="capacity"):
+            flaggems_vllm.create_mega_mhc_workspace(fn.device, max_decode_tokens=129)
+
+
 requires_ascend = pytest.mark.skipif(
     flaggems_vllm.vendor_name != "ascend", reason="requires Ascend ACL Graph"
 )
@@ -1695,7 +1981,7 @@ requires_ppu = pytest.mark.skipif(
     reason="requires T-Head PPU",
 )
 
-EPS = (1e-6, 1e-6, 1e-6, 2.0, 20)
+PPU_EPS = (1e-6, 1e-6, 1e-6, 2.0, 20)
 
 
 @pytest.fixture(scope="module")
@@ -1717,7 +2003,7 @@ def vllm_reference():
     return module
 
 
-def make_inputs(tokens, hidden, streams, strided=False):
+def make_ppu_inputs(tokens, hidden, streams, strided=False):
     gen = torch.Generator().manual_seed(20261117 + tokens)
 
     def randn(shape, dtype=torch.float32):
@@ -1737,7 +2023,7 @@ def make_inputs(tokens, hidden, streams, strided=False):
     return x, residual, post, comb, fn, scale, base, norm
 
 
-def reference(args, use_norm=True, *, eps=None, norm_eps=1e-6):
+def ppu_reference(args, use_norm=True, *, eps=None, norm_eps=1e-6):
     x, residual, post, comb, fn, scale, base, norm = (a.cpu() for a in args)
     streams = residual.shape[1]
     new_residual = (
@@ -1745,7 +2031,7 @@ def reference(args, use_norm=True, *, eps=None, norm_eps=1e-6):
         + torch.einsum("tij,tih->tjh", comb, residual.float())
     ).bfloat16()
     flat = new_residual.flatten(1).float()
-    rms_eps, pre_eps, sink_eps, multiplier, repeats = EPS if eps is None else eps
+    rms_eps, pre_eps, sink_eps, multiplier, repeats = PPU_EPS if eps is None else eps
     projection = (flat.double() @ fn.double().T).float() * torch.rsqrt(
         flat.square().mean(-1, keepdim=True) + rms_eps
     )
@@ -1774,13 +2060,13 @@ def reference(args, use_norm=True, *, eps=None, norm_eps=1e-6):
 def candidate(args, use_norm=True, *, packed_fn=None):
     return flaggems_vllm.mega_mhc(
         *args[:-1],
-        *EPS,
+        *PPU_EPS,
         norm_weight=args[-1] if use_norm else None,
         packed_fn=packed_fn,
     )
 
 
-def verify(result, expected):
+def verify_ppu(result, expected):
     for actual, target in zip(result, expected, strict=True):
         if target.dtype is torch.float32:
             torch.testing.assert_close(
@@ -1810,14 +2096,14 @@ def verify(result, expected):
 @pytest.mark.parametrize("strided", [False, True])
 @requires_ppu
 def test_mega_mhc(tokens, hidden, streams, strided):
-    args = make_inputs(tokens, hidden, streams, strided=strided)
-    verify(candidate(args), reference(args))
+    args = make_ppu_inputs(tokens, hidden, streams, strided=strided)
+    verify_ppu(candidate(args), ppu_reference(args))
 
 
 @requires_ppu
 def test_mega_mhc_transposed_batch_combination():
     tokens, hidden, streams = 6, 259, 4
-    x, residual, post, comb, fn, scale, base, norm = make_inputs(
+    x, residual, post, comb, fn, scale, base, norm = make_ppu_inputs(
         tokens, hidden, streams
     )
     # The transposed batch axes cannot be flattened into a single strided view.
@@ -1834,7 +2120,7 @@ def test_mega_mhc_transposed_batch_combination():
             norm,
         )
     )
-    expected = reference(
+    expected = ppu_reference(
         (
             x,
             residual,
@@ -1847,12 +2133,12 @@ def test_mega_mhc_transposed_batch_combination():
         )
     )
     assert all(output.shape[:2] == (2, 3) for output in outputs)
-    verify(tuple(output.flatten(0, 1) for output in outputs), expected)
+    verify_ppu(tuple(output.flatten(0, 1) for output in outputs), expected)
 
 
 @requires_ppu
 def test_mega_mhc_graph_replay():
-    args = make_inputs(13, 5120, 4)
+    args = make_ppu_inputs(13, 5120, 4)
     candidate(args, use_norm=False)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
@@ -1861,7 +2147,7 @@ def test_mega_mhc_graph_replay():
     for _ in range(2):
         args[0].mul_(-0.75)
         graph.replay()
-        verify(out, reference(args, use_norm=False))
+        verify_ppu(out, ppu_reference(args, use_norm=False))
 
 
 @pytest.mark.parametrize(
@@ -1871,7 +2157,7 @@ def test_mega_mhc_graph_replay():
 @requires_ppu
 def test_mega_mhc_projection_cancellation(tokens, hidden):
     streams = 4
-    args = make_inputs(tokens, hidden, streams)
+    args = make_ppu_inputs(tokens, hidden, streams)
     x, residual, post, comb, fn, scale, base, norm = args
     x.zero_()
     residual.fill_(1)
@@ -1892,7 +2178,7 @@ def test_mega_mhc_projection_cancellation(tokens, hidden):
 
     def check(outputs):
         sampled = tuple(a[rows] if i < 4 else a for i, a in enumerate(args))
-        verify(tuple(t[rows] for t in outputs), reference(sampled))
+        verify_ppu(tuple(t[rows] for t in outputs), ppu_reference(sampled))
 
     check(candidate(args))
     torch.cuda.synchronize()
@@ -1923,7 +2209,7 @@ def test_mega_mhc_projection_cancellation(tokens, hidden):
 )
 @requires_ppu
 def test_mega_mhc_prepacked_graph_replay(hidden, streams, unaligned):
-    args = make_inputs(4097, hidden, streams, strided=True)
+    args = make_ppu_inputs(4097, hidden, streams, strided=True)
     if unaligned:
         x = args[0]
         offset_x = torch.empty(x.numel() + 1, device=x.device, dtype=x.dtype)[1:]
@@ -1948,12 +2234,14 @@ def test_mega_mhc_prepacked_graph_replay(hidden, streams, unaligned):
             value[sample_rows] if i < 4 else value
             for i, value in enumerate(frozen_args)
         )
-        verify(tuple(value[sample_rows] for value in outputs), reference(sampled))
+        verify_ppu(
+            tuple(value[sample_rows] for value in outputs), ppu_reference(sampled)
+        )
 
 
 @requires_ppu
 def test_mega_mhc_empty():
-    args = make_inputs(0, 127, 4)
+    args = make_ppu_inputs(0, 127, 4)
     assert [t.shape for t in candidate(args)] == [
         (0, 4, 127),
         (0, 4, 1),
@@ -1981,7 +2269,7 @@ def test_mega_mhc_empty():
 )
 @requires_ppu
 def test_mega_mhc_short_graph_replay(tokens, hidden, streams, use_norm):
-    args = make_inputs(tokens, hidden, streams, strided=True)
+    args = make_ppu_inputs(tokens, hidden, streams, strided=True)
     graph = torch.cuda.CUDAGraph()
     # Warm up the device helper and Triton compilation before capture.
     candidate(args, use_norm=use_norm)
@@ -1991,7 +2279,7 @@ def test_mega_mhc_short_graph_replay(tokens, hidden, streams, use_norm):
         args[0].mul_(-0.75)
         args[4].mul_(-0.5)
         graph.replay()
-        verify(outputs, reference(args, use_norm=use_norm))
+        verify_ppu(outputs, ppu_reference(args, use_norm=use_norm))
 
 
 @pytest.mark.parametrize("repeats", [1, 31])
@@ -2001,8 +2289,8 @@ def test_mega_mhc_short_graph_replay(tokens, hidden, streams, use_norm):
 def test_mega_mhc_sinkhorn_graph_replay(
     repeats, streams, hidden, use_norm, monkeypatch
 ):
-    monkeypatch.setitem(globals(), "EPS", (*EPS[:-1], repeats))
-    args = make_inputs(385, hidden, streams, strided=True)
+    monkeypatch.setitem(globals(), "PPU_EPS", (*PPU_EPS[:-1], repeats))
+    args = make_ppu_inputs(385, hidden, streams, strided=True)
     candidate(args, use_norm=use_norm)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -2011,13 +2299,13 @@ def test_mega_mhc_sinkhorn_graph_replay(
         args[0].mul_(-0.75)
         args[4].mul_(-0.5)
         graph.replay()
-        verify(outputs, reference(args, use_norm=use_norm))
+        verify_ppu(outputs, ppu_reference(args, use_norm=use_norm))
 
 
 @pytest.mark.parametrize("tokens", [385, 4097])
 @requires_ppu
 def test_mega_mhc_broadcast_comb_graph_replay(tokens):
-    args = make_inputs(tokens, 4096, 4)
+    args = make_ppu_inputs(tokens, 4096, 4)
     comb = args[3][:, :1, :1].expand(tokens, 4, 4)
     args = (*args[:3], comb, *args[4:])
     packed = flaggems_vllm.pack_mega_mhc_weights(args[4])
@@ -2031,7 +2319,7 @@ def test_mega_mhc_broadcast_comb_graph_replay(tokens):
         args[5].mul_(-0.5)
         graph.replay()
         sampled = tuple(value[rows] if i < 4 else value for i, value in enumerate(args))
-        verify(tuple(value[rows] for value in outputs), reference(sampled))
+        verify_ppu(tuple(value[rows] for value in outputs), ppu_reference(sampled))
 
 
 @pytest.mark.parametrize(
@@ -2055,7 +2343,7 @@ def test_mega_mhc_vllm_reference(outer, hidden, streams, norm_dtype, vllm_refere
     tokens = 1
     for dim in outer:
         tokens *= dim
-    args = list(make_inputs(tokens, hidden, streams, strided=True))
+    args = list(make_ppu_inputs(tokens, hidden, streams, strided=True))
     args[0] = args[0].view(*outer, hidden)
     args[1] = args[1].view(*outer, streams, hidden)
     # vLLM accepts post coefficients with or without a final singleton.
@@ -2113,7 +2401,7 @@ def test_mega_mhc_vllm_reference(outer, hidden, streams, norm_dtype, vllm_refere
                     * norm.cpu().bfloat16().float()
                 ).bfloat16()
             expected = (updated, post, comb, y)
-            verify(outputs, expected)
+            verify_ppu(outputs, expected)
         expected_shapes = (
             (*outer, streams, hidden),
             (*outer, streams, 1),
@@ -2136,12 +2424,12 @@ def test_mega_mhc_without_tle(tokens, monkeypatch):
         return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", no_tle_module)
-    args = make_inputs(tokens, 4096, 4)
+    args = make_ppu_inputs(tokens, 4096, 4)
     packed = flaggems_vllm.pack_mega_mhc_weights(args[4])
     rows = [0, tokens // 2, tokens - 1]
     sampled = tuple(value[rows] if i < 4 else value for i, value in enumerate(args))
     outputs = candidate(args, packed_fn=packed)
-    verify(tuple(value[rows] for value in outputs), reference(sampled))
+    verify_ppu(tuple(value[rows] for value in outputs), ppu_reference(sampled))
 
 
 @pytest.mark.parametrize(
@@ -2177,12 +2465,12 @@ def test_mega_mhc_checks_backend_tle_support(pipeline, unsupported, monkeypatch)
         properties = torch.cuda.get_device_properties(torch.cuda.current_device())
         sms = properties.multi_processor_count
         tokens = sms * 8 + 1 if pipeline else sms * 2 + 1
-        args = make_inputs(tokens, 4096, 4)
+        args = make_ppu_inputs(tokens, 4096, 4)
         packed = flaggems_vllm.pack_mega_mhc_weights(args[4])
         rows = [0, tokens // 2, tokens - 1]
         sampled = tuple(value[rows] if i < 4 else value for i, value in enumerate(args))
         out = candidate(args, packed_fn=packed)
-        verify(tuple(value[rows] for value in out), reference(sampled))
+        verify_ppu(tuple(value[rows] for value in out), ppu_reference(sampled))
         assert any(unsupported in features for features in queried)
     finally:
         mod._supports_tle.cache_clear()
@@ -2194,7 +2482,7 @@ def test_mega_mhc_short_prepacked_graph_replay(tokens, hidden):
     tle_api = pytest.importorskip("triton.experimental.tle")
     if not getattr(tle_api, "is_tle_supported", lambda _: False)("load"):
         pytest.skip("requires TLE load on the active backend")
-    args = make_inputs(tokens, hidden, 4, strided=True)
+    args = make_ppu_inputs(tokens, hidden, 4, strided=True)
     packed = flaggems_vllm.pack_mega_mhc_weights(args[4])
     frozen = (*args[:4], args[4].clone(), *args[5:])
     candidate(args, packed_fn=packed)
@@ -2210,29 +2498,29 @@ def test_mega_mhc_short_prepacked_graph_replay(tokens, hidden):
         sampled = tuple(
             value[rows] if i < 4 else value for i, value in enumerate(frozen)
         )
-        verify(tuple(value[rows] for value in outputs), reference(sampled))
+        verify_ppu(tuple(value[rows] for value in outputs), ppu_reference(sampled))
 
 
 @pytest.mark.parametrize("tokens,hidden", [(129, 4104), (513, 521)])
 @pytest.mark.parametrize("special", ["zero", "nan", "inf"])
 @requires_ppu
 def test_mega_mhc_special_values(tokens, hidden, special):
-    args = make_inputs(tokens, hidden, 4)
+    args = make_ppu_inputs(tokens, hidden, 4)
     if special == "zero":
         args[0].zero_()
         args[1].zero_()
     else:
         args[0][tokens // 2, 0] = float(special)
-    verify(candidate(args), reference(args))
+    verify_ppu(candidate(args), ppu_reference(args))
 
 
 @pytest.mark.parametrize("tokens", [0, 1])
 @pytest.mark.parametrize("invalid", ["packed", "post", "norm", "fn", "repeats"])
 @requires_ppu
 def test_mega_mhc_invalid_inputs(tokens, invalid):
-    args = list(make_inputs(tokens, 127, 4))
+    args = list(make_ppu_inputs(tokens, 127, 4))
     kwargs = {}
-    eps = EPS
+    eps = PPU_EPS
     if invalid == "packed":
         kwargs["packed_fn"] = torch.empty(1, device=args[0].device)
     elif invalid == "post":
@@ -2242,7 +2530,7 @@ def test_mega_mhc_invalid_inputs(tokens, invalid):
     elif invalid == "fn":
         args[4] = args[4].t()
     else:
-        eps = (*EPS[:-1], 0)
+        eps = (*PPU_EPS[:-1], 0)
     with pytest.raises(ValueError):
         flaggems_vllm.mega_mhc(*args[:-1], *eps, norm_weight=args[-1], **kwargs)
 
@@ -2251,7 +2539,7 @@ def test_mega_mhc_invalid_inputs(tokens, invalid):
 @requires_ppu
 def test_mega_mhc_concurrent_graphs(prepacked):
     streams = [torch.cuda.Stream(), torch.cuda.Stream()]
-    inputs = [make_inputs(1029, 768, 4), make_inputs(2049, 521, 2)]
+    inputs = [make_ppu_inputs(1029, 768, 4), make_ppu_inputs(2049, 521, 2)]
     packed = [
         flaggems_vllm.pack_mega_mhc_weights(a[4]) if prepacked else None for a in inputs
     ]
@@ -2276,4 +2564,4 @@ def test_mega_mhc_concurrent_graphs(prepacked):
     for args, (_, outputs) in zip(inputs, runs, strict=True):
         rows = [0, args[0].shape[0] // 2, args[0].shape[0] - 1]
         sampled = tuple(value[rows] if i < 4 else value for i, value in enumerate(args))
-        verify(tuple(value[rows] for value in outputs), reference(sampled))
+        verify_ppu(tuple(value[rows] for value in outputs), ppu_reference(sampled))

@@ -2427,10 +2427,12 @@ ops:
     - alpha: '5.4'
 - id: megamhc
   description: |
-    Single-kernel BF16 mHC post-to-pre fusion on NVIDIA Hopper and T-Head PPU.
-    Fuses mHC post, projection, pre-mix, Sinkhorn, and optional RMSNorm on PPU.
+    BF16 MegaMHC for the DeepSeek-V4-Flash Normal post-to-pre path on
+    NVIDIA Hopper, Hygon gfx936, and T-Head PPU. Fuses mHC post,
+    projection, pre-mix, Sinkhorn, and optional weighted RMSNorm.
   for:
     - vllm.model_executor.kernels.mhc.mhc_fused_post_pre_tilelang
+    - vllm.model_executor.layers.mhc.MHCFusedPostPreOp
   labels:
     - fused
     - TLE
