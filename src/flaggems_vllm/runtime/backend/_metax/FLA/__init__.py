@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """MetaX FLA operator implementations."""
 
+from flaggems_vllm.runtime.backend._metax.FLA.chunk_gla_fwd_o_gk import (
+    chunk_gla_fwd_o_gk,
+)
 from flaggems_vllm.runtime.backend._metax.FLA.chunk_kda import (
     chunk_kda,
     chunk_kda_fwd,
@@ -23,6 +26,7 @@ from flaggems_vllm.runtime.backend._metax.FLA.fused_sigmoid_gating_delta_rule_up
 from flaggems_vllm.runtime.backend._metax.FLA.recompute_w_u_fwd import recompute_w_u_fwd
 
 __all__ = [
+    "chunk_gla_fwd_o_gk",
     "chunk_kda",
     "chunk_kda_fwd",
     "chunk_kda_fwd_with_cumulative_g",
