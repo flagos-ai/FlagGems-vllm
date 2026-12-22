@@ -82,7 +82,7 @@ def _get_fused_int8_rint():
         # expose libdevice.rint but expand it in software and ignore saturation.
         from triton.experimental.tle.language.dsa.ascend import rint
 
-        return None if tl.is_compile_on_910_95 else rint
+        return None if getattr(tl, "is_compile_on_910_95", False) else rint
     except (AttributeError, ImportError, OSError, RuntimeError):
         return None
 
@@ -104,9 +104,14 @@ def rint(x):
 
 
 @triton.jit
-def round_to_int8(x):
+def round_to_int8(x, USE_BIAS_FALLBACK: tl.constexpr = False):
     if HAS_FUSED_INT8_CAST:
         return _fused_rint(x).to(tl.int8, overflow_mode="saturate")
+    if USE_BIAS_FALLBACK:
+        # FP32 spacing at 1.5 * 2**23 is one across the INT8 range.
+        x = tl.where(x == x, x, 0.0)
+        rounded = (x + 12582912.0) - 12582912.0
+        return tl.clamp(rounded, -128.0, 127.0).to(tl.int8)
     return rint(tl.minimum(tl.maximum(x, -128.0), 127.0)).to(tl.int8)
 
 

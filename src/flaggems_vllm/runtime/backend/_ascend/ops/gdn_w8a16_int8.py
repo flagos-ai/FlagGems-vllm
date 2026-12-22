@@ -25,11 +25,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.chunk_gated_delta_rule_fwd import
     solve_tril_16x16_kernel,
     stage4_chunk_pair_combined128,
 )
-
-try:
-    from triton.language.extra.cann import libdevice
-except ImportError:
-    from triton.language.extra import libdevice
+from flaggems_vllm.utils.triton_lang_helper import HAS_FUSED_INT8_CAST, round_to_int8
 
 logger = logging.getLogger(__name__)
 
@@ -203,9 +199,7 @@ def store_int8_state(values, state, scales, offsets, scale_offsets, mask, mask_v
     safe_magnitude = tl.where(magnitude > 0, magnitude, 127.0)
     scale = safe_magnitude * (1.0 / 127.0)
     reciprocal_scale = 127.0 / safe_magnitude
-    q = libdevice.rint(values * reciprocal_scale[:, None]).to(
-        tl.int8, overflow_mode="saturate"
-    )
+    q = round_to_int8(values * reciprocal_scale[:, None], USE_BIAS_FALLBACK=True)
     tl.store(state + offsets, q, mask)
     tl.store(scales + scale_offsets, scale, mask_v)
 
@@ -402,7 +396,10 @@ def gdn_w8a16_int8(
         raise ValueError("all buffers must be contiguous")
     if not tokens:
         return out, state_int8
-    block_v = 128 if reduction == columns == 128 else 16
+    block_v = 16
+    if reduction == columns == 128:
+        # Software rounding needs a smaller V tile to fit in the 192 KiB UB.
+        block_v = 128 if HAS_FUSED_INT8_CAST else 64
     total = tokens * heads * triton.cdiv(columns, block_v)
     # Shared normalization/gating amortizes its extra launch on larger batches.
     prepared = reduction == columns == 128 and tokens >= 16
