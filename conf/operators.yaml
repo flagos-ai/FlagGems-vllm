@@ -797,6 +797,17 @@ ops:
   - Quantization
   stages:
   - alpha: '5.4'
+- id: dsv4_topk
+  description: Selects and normalizes six dynamic experts for DeepSeek-V4 routing.
+  for:
+  - vllm.model_executor.layers.fused_moe.router.dsv4_topk.dsv4_topk
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '0.4.0'
 - id: dswiglu
   description: 'Swish-Gated Linear Unit, a variant of GLU with the Swish activation
     function.
@@ -1841,6 +1852,18 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '2.0'
+- id: gemma4_fused_routing_kernel_triton
+  description: Gemma 4 MoE top-k softmax routing with learned per-expert scales and padding.
+  for:
+  - vllm.model_executor.models.gemma4.gemma4_fused_routing_kernel_triton
+  labels:
+  - fused
+  - NoCPU
+  - MoE
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: gemma_rms_norm
   description: 'RMSNorm variant used by the Gemma model family. Unlike standard RMSNorm,
 
@@ -3477,6 +3500,28 @@ ops:
   - Activation
   stages:
   - stable: '5.3'
+- id: silu_mul_per_token_group_quant_fp8_colmajor
+  description: 'Fused SiLU times up projection and per-token group-128 FP8
+
+    quantization with column-major FP32 scales. Aligns with vLLM 0.23;
+
+    supports contiguous FP16, BF16 and FP32 input on NVIDIA SM90+, MetaX
+
+    C550, T-Head PPU, MTT S5000 and Hygon gfx936. The default output dtype
+
+    and automatic UE8M0 selection follow the active vLLM platform.
+
+    '
+  for:
+  - None
+  labels:
+  - fused
+  - NoCPU
+  - vLLM
+  kind:
+  - Quantization
+  stages:
+  - alpha: '5.4'
 - id: skip_layer_norm
   description: 'An optimized operation used in Transformer models to improve performance
 
