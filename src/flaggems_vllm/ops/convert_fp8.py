@@ -54,6 +54,7 @@ Python wrapper names (``output``, ``input``, ``scale``, ``kv_dtype``), so the
 same function can also replace ``vllm._custom_ops.convert_fp8`` directly.
 """
 
+import logging
 from functools import lru_cache
 
 import torch
@@ -66,6 +67,8 @@ from flaggems_vllm.utils import libentry, libtuner
 from flaggems_vllm.utils.fp8_encode import fp8_e4m3fn_bits
 
 __all__ = ["convert_fp8"]
+
+logger = logging.getLogger(__name__)
 
 _FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _FP8_STORAGE_DTYPES = (torch.uint8, torch.float8_e4m3fn)
@@ -152,6 +155,7 @@ def convert_fp8(
         scale: scalar scale factor (default 1.0).
         kv_dtype: fp8 cache dtype name (default "fp8").
     """
+    logger.debug("GEMS CONVERT_FP8")
     if not isinstance(output, torch.Tensor) or not isinstance(input, torch.Tensor):
         raise TypeError("output and input must be torch.Tensors")
     if not isinstance(scale, (int, float)):
