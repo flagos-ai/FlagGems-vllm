@@ -155,28 +155,28 @@ def _interleaved_fast_tile(
     l_prev_scaled = l_prev_t * alpha_t
 
     row_p_off = (t_off + offs_r)[:, None] * 128
-    wh0 = tl.exp((s0 - m_local).to(tl.float16))
-    t_sum_h = wh0
+    weight0 = tl.exp(s0 - m_local)
+    prob_sum = weight0
     tl.store(
         P + p_hi_base + row_p_off + offs_128[None, :],
-        _quantize_s8_rint_f16(wh0 * ks_s0),
+        _quantize_s8_rint_f16(weight0.to(tl.float16) * ks_s0),
     )
     if NCHUNKS >= 2:
-        wh1 = tl.exp((s1 - m_local).to(tl.float16))
-        t_sum_h = t_sum_h + wh1
+        weight1 = tl.exp(s1 - m_local)
+        prob_sum = prob_sum + weight1
         tl.store(
             P + p_hi_base + row_p_off + (M * 128 + offs_128)[None, :],
-            _quantize_s8_rint_f16(wh1 * ks_s1),
+            _quantize_s8_rint_f16(weight1.to(tl.float16) * ks_s1),
         )
     if NCHUNKS >= 3:
-        wh2 = tl.exp((s2 - m_local).to(tl.float16))
-        t_sum_h = t_sum_h + wh2
+        weight2 = tl.exp(s2 - m_local)
+        prob_sum = prob_sum + weight2
         tl.store(
             P + p_hi_base + row_p_off + (2 * M * 128 + offs_128)[None, :],
-            _quantize_s8_rint_f16(wh2 * ks_s2),
+            _quantize_s8_rint_f16(weight2.to(tl.float16) * ks_s2),
         )
 
-    local_sum = tl.sum(t_sum_h.to(tl.float32), axis=1, keep_dims=True)
+    local_sum = tl.sum(prob_sum, axis=1, keep_dims=True)
     l_now = l_prev_scaled + local_sum * beta_t
     inv_l_now = 1.0 / tl.maximum(l_now, 1.0e-30, propagate_nan=tl.PropagateNan.ALL)
     acc_scale_t = l_prev_scaled * inv_l_now
@@ -887,38 +887,40 @@ def sparse_window_pipeline(
                             l_prev_scaled = l_prev_t * alpha_t
 
                             row_p_off = (t_off + offs_r)[:, None] * 128
-                            wh0 = tl.exp((s0 - m_local).to(tl.float16))
-                            t_sum_h = wh0
+                            weight0 = tl.exp(s0 - m_local)
+                            prob_sum = weight0
                             tl.store(
                                 P + p_hi_base + row_p_off + offs_128[None, :],
-                                _quantize_s8_rint_f16(wh0 * ks_s0),
+                                _quantize_s8_rint_f16(weight0.to(tl.float16) * ks_s0),
                             )
                             if NCHUNKS >= 2:
                                 if v_active >= 2:
-                                    wh1 = tl.exp((s1 - m_local).to(tl.float16))
-                                    t_sum_h = t_sum_h + wh1
+                                    weight1 = tl.exp(s1 - m_local)
+                                    prob_sum = prob_sum + weight1
                                     tl.store(
                                         P
                                         + p_hi_base
                                         + row_p_off
                                         + (M * 128 + offs_128)[None, :],
-                                        _quantize_s8_rint_f16(wh1 * ks_s1),
+                                        _quantize_s8_rint_f16(
+                                            weight1.to(tl.float16) * ks_s1
+                                        ),
                                     )
                             if NCHUNKS >= 3:
                                 if v_active >= 3:
-                                    wh2 = tl.exp((s2 - m_local).to(tl.float16))
-                                    t_sum_h = t_sum_h + wh2
+                                    weight2 = tl.exp(s2 - m_local)
+                                    prob_sum = prob_sum + weight2
                                     tl.store(
                                         P
                                         + p_hi_base
                                         + row_p_off
                                         + (2 * M * 128 + offs_128)[None, :],
-                                        _quantize_s8_rint_f16(wh2 * ks_s2),
+                                        _quantize_s8_rint_f16(
+                                            weight2.to(tl.float16) * ks_s2
+                                        ),
                                     )
 
-                            local_sum = tl.sum(
-                                t_sum_h.to(tl.float32), axis=1, keep_dims=True
-                            )
+                            local_sum = tl.sum(prob_sum, axis=1, keep_dims=True)
                             l_now = l_prev_scaled + local_sum * beta_t
                             inv_l_now = 1.0 / tl.maximum(
                                 l_now, 1.0e-30, propagate_nan=tl.PropagateNan.ALL

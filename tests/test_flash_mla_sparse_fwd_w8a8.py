@@ -29,6 +29,7 @@ import torch
 import flaggems_vllm
 from tests.test_flash_mla_with_kvcache_w8a8 import SUPPORTED as DENSE_SUPPORTED
 from tests.test_flash_mla_with_kvcache_w8a8 import (
+    ascend_three_chunk_inputs,
     assert_w8a8_output_close,
     quantize_ascend_dense_int8,
     quantize_dense_fp8,
@@ -1748,3 +1749,17 @@ def test_flash_mla_sparse_ascend_int8_spiky_and_empty():
                 torch.isposinf(el),
                 to_reference(torch.ones_like(el, dtype=torch.bool)),
             )
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(not ASCEND_INT8_SPARSE, reason="Requires Ascend INT8 sparse MLA")
+@pytest.mark.parametrize("scale", [7.6, 0.88])
+def test_flash_mla_sparse_ascend_three_chunk_lse(scale):
+    args, expected, expected_lse = ascend_three_chunk_inputs(20, 64, scale)
+    indices = torch.arange(3072, dtype=torch.int32, device=flaggems_vllm.device).repeat(
+        20, 1, 1
+    )
+    out, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(
+        *args, indices, softmax_scale=scale
+    )
+    assert_ascend_sparse_close(out, lse, expected, expected_lse)

@@ -68,6 +68,9 @@ def window_pipeline(
     STRIDE: tl.constexpr,
 ):
     G_TOKENS: tl.constexpr = 384
+    # The FP16 cast and RTNE digit contribute at most 1/32 and 1/2 rounding
+    # error on [0, 127]. floor(127 / (1/32 + 1/2)) uses the full signed range.
+    LOW_RADIX: tl.constexpr = 239.0
     PLANAR: tl.constexpr = M >= 64
     core = tl.program_id(0)
 
@@ -573,34 +576,38 @@ def window_pipeline(
                                 l_prev_scaled = l_prev_t * alpha_t
 
                                 row_p_off = (t_off + offs_r)[:, None] * CR_STRIDE
-                                wh0 = tl.exp((s0 - safe_local).to(tl.float16))
-                                t_sum_h = wh0
+                                weight0 = tl.exp(s0 - safe_local)
+                                prob_sum = weight0
                                 tl.store(
                                     P + p_hi_base + row_p_off + offs_128[None, :],
-                                    _quantize_s8_rint_f16(wh0 * ks_s0),
+                                    _quantize_s8_rint_f16(
+                                        weight0.to(tl.float16) * ks_s0
+                                    ),
                                 )
-                                wh1 = tl.exp((s1 - safe_local).to(tl.float16))
-                                t_sum_h = t_sum_h + wh1
+                                weight1 = tl.exp(s1 - safe_local)
+                                prob_sum = prob_sum + weight1
                                 tl.store(
                                     P
                                     + p_hi_base
                                     + row_p_off
                                     + (CH1_OFF + offs_128)[None, :],
-                                    _quantize_s8_rint_f16(wh1 * ks_s1),
+                                    _quantize_s8_rint_f16(
+                                        weight1.to(tl.float16) * ks_s1
+                                    ),
                                 )
-                                wh2 = tl.exp((s2 - safe_local).to(tl.float16))
-                                t_sum_h = t_sum_h + wh2
+                                weight2 = tl.exp(s2 - safe_local)
+                                prob_sum = prob_sum + weight2
                                 tl.store(
                                     P
                                     + p_hi_base
                                     + row_p_off
                                     + (CH2_OFF + offs_128)[None, :],
-                                    _quantize_s8_rint_f16(wh2 * ks_s2),
+                                    _quantize_s8_rint_f16(
+                                        weight2.to(tl.float16) * ks_s2
+                                    ),
                                 )
 
-                                local_sum = tl.sum(
-                                    t_sum_h.to(tl.float32), axis=1, keep_dims=True
-                                )
+                                local_sum = tl.sum(prob_sum, axis=1, keep_dims=True)
                                 l_now = l_prev_scaled + local_sum * beta_t
                                 inv_l_now = 1.0 / tl.maximum(
                                     l_now, 1.0e-30, propagate_nan=tl.PropagateNan.ALL
@@ -746,34 +753,38 @@ def window_pipeline(
 
                                 row_p_off = (t_off + offs_r)[:, None] * CR_STRIDE
                                 if use_fast_no_lo:
-                                    wh0 = tl.exp((s0 - safe_local).to(tl.float16))
-                                    t_sum_h = wh0
+                                    weight0 = tl.exp(s0 - safe_local)
+                                    prob_sum = weight0
                                     tl.store(
                                         P + p_hi_base + row_p_off + offs_128[None, :],
-                                        _quantize_s8_rint_f16(wh0 * ks_s0),
+                                        _quantize_s8_rint_f16(
+                                            weight0.to(tl.float16) * ks_s0
+                                        ),
                                     )
-                                    wh1 = tl.exp((s1 - safe_local).to(tl.float16))
-                                    t_sum_h = t_sum_h + wh1
+                                    weight1 = tl.exp(s1 - safe_local)
+                                    prob_sum = prob_sum + weight1
                                     tl.store(
                                         P
                                         + p_hi_base
                                         + row_p_off
                                         + (CH1_OFF + offs_128)[None, :],
-                                        _quantize_s8_rint_f16(wh1 * ks_s1),
+                                        _quantize_s8_rint_f16(
+                                            weight1.to(tl.float16) * ks_s1
+                                        ),
                                     )
-                                    wh2 = tl.exp((s2 - safe_local).to(tl.float16))
-                                    t_sum_h = t_sum_h + wh2
+                                    weight2 = tl.exp(s2 - safe_local)
+                                    prob_sum = prob_sum + weight2
                                     tl.store(
                                         P
                                         + p_hi_base
                                         + row_p_off
                                         + (CH2_OFF + offs_128)[None, :],
-                                        _quantize_s8_rint_f16(wh2 * ks_s2),
+                                        _quantize_s8_rint_f16(
+                                            weight2.to(tl.float16) * ks_s2
+                                        ),
                                     )
 
-                                    local_sum = tl.sum(
-                                        t_sum_h.to(tl.float32), axis=1, keep_dims=True
-                                    )
+                                    local_sum = tl.sum(prob_sum, axis=1, keep_dims=True)
                                     l_now = l_prev_scaled + local_sum * beta_t
                                     inv_l_now = 1.0 / tl.maximum(
                                         l_now,
@@ -858,7 +869,8 @@ def window_pipeline(
                                             + row_p_off
                                             + offs_128[None, :],
                                             _quantize_s8_rint(
-                                                (q_f0 - q_hi0.to(tl.float32)) * 127.0
+                                                (q_f0 - q_hi0.to(tl.float32))
+                                                * LOW_RADIX
                                             ),
                                         )
 
@@ -878,7 +890,8 @@ def window_pipeline(
                                             + row_p_off
                                             + (CH1_OFF + offs_128)[None, :],
                                             _quantize_s8_rint(
-                                                (q_f1 - q_hi1.to(tl.float32)) * 127.0
+                                                (q_f1 - q_hi1.to(tl.float32))
+                                                * LOW_RADIX
                                             ),
                                         )
 
@@ -898,7 +911,8 @@ def window_pipeline(
                                             + row_p_off
                                             + (CH2_OFF + offs_128)[None, :],
                                             _quantize_s8_rint(
-                                                (q_f2 - q_hi2.to(tl.float32)) * 127.0
+                                                (q_f2 - q_hi2.to(tl.float32))
+                                                * LOW_RADIX
                                             ),
                                         )
 
@@ -1039,8 +1053,8 @@ def window_pipeline(
 
                             row_p_off = (t_off + offs_r)[:, None] * CR_STRIDE
                             if use_fast_no_lo:
-                                wh0 = tl.exp((s0 - safe_local).to(tl.float16))
-                                t_sum_h = wh0
+                                weight0 = tl.exp(s0 - safe_local)
+                                prob_sum = weight0
                                 if USE_KSS2D:
                                     ks_m0 = tle.dsa.to_tensor(
                                         tle.dsa.subview(
@@ -1055,11 +1069,13 @@ def window_pipeline(
                                     ks_m0 = ks_s0
                                 tl.store(
                                     P + p_hi_base + row_p_off + offs_128[None, :],
-                                    _quantize_s8_rint_f16(wh0 * ks_m0),
+                                    _quantize_s8_rint_f16(
+                                        weight0.to(tl.float16) * ks_m0
+                                    ),
                                 )
 
-                                wh1 = tl.exp((s1 - safe_local).to(tl.float16))
-                                t_sum_h = t_sum_h + wh1
+                                weight1 = tl.exp(s1 - safe_local)
+                                prob_sum = prob_sum + weight1
                                 if USE_KSS2D:
                                     ks_m1 = tle.dsa.to_tensor(
                                         tle.dsa.subview(
@@ -1077,11 +1093,13 @@ def window_pipeline(
                                     + p_hi_base
                                     + row_p_off
                                     + (CH1_OFF + offs_128)[None, :],
-                                    _quantize_s8_rint_f16(wh1 * ks_m1),
+                                    _quantize_s8_rint_f16(
+                                        weight1.to(tl.float16) * ks_m1
+                                    ),
                                 )
 
-                                wh2 = tl.exp((s2 - safe_local).to(tl.float16))
-                                t_sum_h = t_sum_h + wh2
+                                weight2 = tl.exp(s2 - safe_local)
+                                prob_sum = prob_sum + weight2
                                 if USE_KSS2D:
                                     ks_m2 = tle.dsa.to_tensor(
                                         tle.dsa.subview(
@@ -1099,12 +1117,12 @@ def window_pipeline(
                                     + p_hi_base
                                     + row_p_off
                                     + (CH2_OFF + offs_128)[None, :],
-                                    _quantize_s8_rint_f16(wh2 * ks_m2),
+                                    _quantize_s8_rint_f16(
+                                        weight2.to(tl.float16) * ks_m2
+                                    ),
                                 )
 
-                                local_sum = tl.sum(
-                                    t_sum_h.to(tl.float32), axis=1, keep_dims=True
-                                )
+                                local_sum = tl.sum(prob_sum, axis=1, keep_dims=True)
                                 l_now = l_prev_scaled + local_sum * beta_t
                                 inv_l_now = 1.0 / tl.maximum(
                                     l_now, 1.0e-30, propagate_nan=tl.PropagateNan.ALL
@@ -1175,7 +1193,7 @@ def window_pipeline(
                                     tl.store(
                                         P + p_lo_base + row_p_off + offs_128[None, :],
                                         _quantize_s8_rint(
-                                            (q_f0 - q_hi0.to(tl.float32)) * 127.0
+                                            (q_f0 - q_hi0.to(tl.float32)) * LOW_RADIX
                                         ),
                                     )
 
@@ -1195,7 +1213,7 @@ def window_pipeline(
                                         + row_p_off
                                         + (CH1_OFF + offs_128)[None, :],
                                         _quantize_s8_rint(
-                                            (q_f1 - q_hi1.to(tl.float32)) * 127.0
+                                            (q_f1 - q_hi1.to(tl.float32)) * LOW_RADIX
                                         ),
                                     )
 
@@ -1215,7 +1233,7 @@ def window_pipeline(
                                         + row_p_off
                                         + (CH2_OFF + offs_128)[None, :],
                                         _quantize_s8_rint(
-                                            (q_f2 - q_hi2.to(tl.float32)) * 127.0
+                                            (q_f2 - q_hi2.to(tl.float32)) * LOW_RADIX
                                         ),
                                     )
 
@@ -1432,7 +1450,7 @@ def window_pipeline(
                                         ) + tl.load(
                                             PV_h + pv_lo_base + pv_off
                                         ) * tl.full(
-                                            (), 1.0 / 127.0, dtype=tl.float16
+                                            (), 1.0 / LOW_RADIX, dtype=tl.float16
                                         )
                                     else:
                                         upd_h = tl.load(PV_h + pv_hi_base + pv_off)
@@ -1478,7 +1496,7 @@ def window_pipeline(
                                     upd_h = tl.load(
                                         PV_h + pv_hi_base + pv_off
                                     ) + tl.load(PV_h + pv_lo_base + pv_off) * tl.full(
-                                        (), 1.0 / 127.0, dtype=tl.float16
+                                        (), 1.0 / LOW_RADIX, dtype=tl.float16
                                     )
                                 else:
                                     upd_h = tl.load(PV_h + pv_hi_base + pv_off)
@@ -1548,7 +1566,7 @@ def window_pipeline(
                     if last_lo != 0:
                         upd_h = tl.load(PV_h + pv_hi_base + pv_off) + tl.load(
                             PV_h + pv_lo_base + pv_off
-                        ) * tl.full((), 1.0 / 127.0, dtype=tl.float16)
+                        ) * tl.full((), 1.0 / LOW_RADIX, dtype=tl.float16)
                     else:
                         upd_h = tl.load(PV_h + pv_hi_base + pv_off)
                     if groups == 1:

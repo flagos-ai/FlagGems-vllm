@@ -1220,3 +1220,44 @@ def test_dense_decode_ascend_split_kv(splits):
     )
     assert result[0] is out and result[1] is lse
     assert_ascend_dense_close(out, lse, expected, logs, atol=OUTPUT_ATOL)
+
+
+def ascend_three_chunk_inputs(batch, heads, scale):
+    # Two small exponential terms round in the same direction when accumulated
+    # into 1.0 in FP16. Repeating the three chunks exposes the LSE error.
+    device = flaggems_vllm.device
+    q = torch.zeros((batch, 1, heads, 512), dtype=torch.int8)
+    q[..., 0] = 1
+    k = torch.zeros((48, 64, 1, 512), dtype=torch.int8)
+    k.view(8, 384, 512)[:, 128:, 0] = -1
+    tensors = (
+        q.to(device),
+        torch.zeros((*q.shape[:-1], 64), dtype=torch.bfloat16, device=device),
+        k.to(device),
+        torch.zeros((*k.shape[:-1], 64), dtype=torch.bfloat16, device=device),
+        torch.ones((*q.shape[:-1], 1), dtype=torch.float32, device=device),
+        torch.ones((*k.shape[:-1], 1), dtype=torch.float32, device=device),
+    )
+    mass = 2 * math.exp(-scale)
+    output = torch.zeros(q.shape, dtype=torch.float32, device=device)
+    output[..., 0] = -mass / (1 + mass)
+    lse = torch.full(
+        (batch, heads, 1),
+        math.log(1024 * (1 + mass)),
+        dtype=torch.float32,
+        device=device,
+    )
+    return tensors, output, lse
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(not ASCEND_INT8, reason="Requires Ascend INT8 dense MLA")
+@pytest.mark.parametrize("scale", [7.6, 0.88])
+def test_dense_decode_ascend_three_chunk_lse(scale):
+    args, expected, expected_lse = ascend_three_chunk_inputs(1, 128, scale)
+    table = torch.arange(48, dtype=torch.int32, device=flaggems_vllm.device).view(1, 48)
+    lengths = torch.tensor([3072], dtype=torch.int32, device=flaggems_vllm.device)
+    out, lse = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        *args, table, lengths, softmax_scale=scale
+    )
+    assert_ascend_dense_close(out, lse, expected, expected_lse)
