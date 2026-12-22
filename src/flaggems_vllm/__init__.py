@@ -50,6 +50,7 @@ for _alias, _target in _COMPAT_OP_ALIASES.items():
         globals()[_alias] = globals()[_target]
 
 __all__ = [
+    "situ_and_mul",
     "disable_symm_mem",
     "dsv4_topk",
     "enable_symm_mem",
