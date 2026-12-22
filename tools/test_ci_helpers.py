@@ -675,19 +675,55 @@ class RunCiTargetsTest(TemporaryRepositoryTestCase):
             {"tests": [], "benchmarks": []},
         )
 
-    def test_iluvatar_policy_approves_only_mul_correctness(self):
+    def test_primary_backends_allow_all_selected_tests_and_allowlist_smoke(self):
         repo_root = Path(__file__).resolve().parents[1]
-        policy = run_ci_targets.load_policy(
-            repo_root / ".github/backend-capabilities.json", "iluvatar"
-        )
         targets = {
-            "tests": ["tests/test_mul.py", "tests/test_flash_mla.py"],
-            "benchmarks": ["benchmark/test_mul.py"],
+            "mode": "smoke",
+            "tests": ["tests/test_apply_grammar_bitmask.py", "tests/test_flash_mla.py"],
+            "benchmarks": ["benchmark/test_apply_grammar_bitmask.py"],
         }
+        for backend in (
+            "ascend-cann900",
+            "hygon",
+            "iluvatar",
+            "metax-maca3810",
+            "mthreads-musa520",
+            "thead",
+        ):
+            with self.subTest(backend=backend):
+                policy = run_ci_targets.load_policy(
+                    repo_root / ".github/backend-capabilities.json", backend
+                )
+                self.assertEqual(
+                    run_ci_targets.apply_policy(targets, policy)["tests"],
+                    targets["tests"],
+                )
+                smoke_only = run_ci_targets.apply_policy(
+                    {"mode": "smoke", "tests": [], "benchmarks": []}, policy
+                )
+                self.assertEqual(smoke_only["tests"], policy["smoke_tests"])
+                self.assertTrue(len(smoke_only["tests"]) > 0)
 
+    def test_smoke_whitelist_ignored_outside_smoke_mode(self):
+        policy = {
+            "allow_all_tests": True,
+            "tests_allow": [],
+            "smoke_tests": ["tests/test_smoke.py"],
+            "benchmarks_enabled": False,
+            "allow_all_benchmarks": False,
+            "benchmarks_allow": [],
+        }
         self.assertEqual(
-            run_ci_targets.apply_policy(targets, policy),
-            {"tests": ["tests/test_mul.py"], "benchmarks": []},
+            run_ci_targets.apply_policy(
+                {"mode": "skip", "tests": [], "benchmarks": []}, policy
+            ),
+            {"tests": [], "benchmarks": []},
+        )
+        self.assertEqual(
+            run_ci_targets.apply_policy(
+                {"mode": "smoke", "tests": [], "benchmarks": []}, policy
+            ),
+            {"tests": ["tests/test_smoke.py"], "benchmarks": []},
         )
 
     def test_benchmark_command_uses_bounded_iterations(self):
@@ -763,7 +799,7 @@ class IluvatarForkSelectionIntegrationTest(TemporaryRepositoryTestCase):
         )
         approved = run_ci_targets.apply_policy(
             # Normal pull requests pass --no-benchmarks in unittest.yaml.
-            {"tests": selected_tests, "benchmarks": []},
+            {"mode": "smoke", "tests": selected_tests, "benchmarks": []},
             policy,
         )
 
