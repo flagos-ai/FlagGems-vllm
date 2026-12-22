@@ -169,8 +169,12 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_metax/ops/_flash_mla_sparse_tle_kernels.py": [
         "tests/test_flash_mla_sparse_fwd_w8a8.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_thead/ops/_flash_mla_dense_tle_kernels.py": [
+        "tests/test_flash_mla_with_kvcache_w8a8.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_thead/ops/_flash_mla_w8a8_common.py": [
         "tests/test_flash_mla_sparse_fwd_w8a8.py",
+        "tests/test_flash_mla_with_kvcache.py",
         "tests/test_flash_mla_with_kvcache_w8a8.py",
     ],
     "conftest.py": ["tests/test_fused_matmul_reduce_scatter.py"],
@@ -520,8 +524,12 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/runtime/backend/_metax/ops/_flash_mla_sparse_tle_kernels.py": [
         "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_thead/ops/_flash_mla_dense_tle_kernels.py": [
+        "benchmark/test_flash_mla_with_kvcache_w8a8.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_thead/ops/_flash_mla_w8a8_common.py": [
         "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
+        "benchmark/test_flash_mla_with_kvcache.py",
         "benchmark/test_flash_mla_with_kvcache_w8a8.py",
     ],
     "conftest.py": ["benchmark/test_fused_matmul_reduce_scatter.py"],

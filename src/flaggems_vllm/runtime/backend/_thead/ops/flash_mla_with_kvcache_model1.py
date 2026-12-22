@@ -446,6 +446,7 @@ def sparse_decode_model1_thead(
     batch = q.shape[0]
     total_heads = q.shape[2]
     head_groups = total_heads // HEADS.value
+    parts = max(1, PARTS // head_groups)
     has_extra = extra_kv is not None
     kv = kv.view(torch.uint8)
     extra_cache = extra_kv.view(torch.uint8) if has_extra else kv
@@ -463,7 +464,7 @@ def sparse_decode_model1_thead(
     metadata, split_table = get_or_build_schedule(
         sched_meta,
         q.device,
-        PARTS,
+        parts,
         batch,
         indices.shape[-1],
         extra_indices.shape[-1],
@@ -473,12 +474,12 @@ def sparse_decode_model1_thead(
         has_extra=has_extra,
         bn=BLOCK_N.value,
         overhead=SCHEDULE_OVERHEAD,
-        metadata_shape=(PARTS, 8),
+        metadata_shape=(parts, 8),
     )
     # Each partition writes at most two split boundary requests (first/last).
-    partial, partial_lse = get_partial_scratch(q.device, 2 * PARTS, total_heads)
+    partial, partial_lse = get_partial_scratch(q.device, 2 * parts, total_heads)
     sink = attn_sink if attn_sink is not None else lse
-    _attention[(PARTS * head_groups,)](
+    _attention[(parts * head_groups,)](
         q,
         kv,
         kv.stride(0),
@@ -506,7 +507,7 @@ def sparse_decode_model1_thead(
         attn_sink is not None,
         num_warps=16,
     )
-    combine[(PARTS, total_heads // COMBINE_HEADS)](
+    combine[(parts, total_heads // COMBINE_HEADS)](
         partial,
         partial_lse,
         split_table,

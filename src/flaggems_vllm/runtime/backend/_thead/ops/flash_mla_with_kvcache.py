@@ -12,22 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""flash_mla_with_kvcache for T-Head PPU: sparse decode with an FP8 KV cache.
+"""flash_mla_with_kvcache for T-Head PPU: sparse FP8 and dense BF16 decode.
 
 This is the backend's registered flash_mla_with_kvcache. It serves the two
-sparse FP8 cache layouts with their own kernels and hands everything else --
-dense decode, a cache neither kernel handles, a build without the TLE
-primitives they need -- to the generic implementation, whose argument checks
-and output allocation it reuses so the operator's contract lives in one place.
+sparse FP8 cache layouts and paged dense BF16 decode with FlagTree TLE kernels
+and hands everything else -- a cache neither kernel handles, a build without
+the TLE primitives they need -- to the generic implementation, whose argument
+checks and output allocation it reuses so the operator's contract lives in one
+place.
 
-The two layouts are different enough to be separate kernels and the caller does
-not say which one it has, so this picks by ``head_dim_k``:
+For sparse FP8 decode, ``head_dim_k`` selects the layout:
 ``flash_mla_with_kvcache_model1`` for 512 (584 bytes per token) and
 ``flash_mla_with_kvcache_v32`` for 576 (656 bytes per token, the V3.2 layout).
 """
 
 import torch
 import triton
+import triton.experimental.tle.language as tle
 import triton.language as tl
 
 from flaggems_vllm.ops.flash_mla_with_kvcache import (
@@ -45,10 +46,11 @@ from flaggems_vllm.runtime.backend._thead.ops._flash_mla_w8a8_common import (
     is_thead_vendor,
 )
 from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache_common import (
-    can_use_model1_inline_thead,
-    can_use_v32_inline_thead,
-    sparse_decode_model1_inline_thead,
-    sparse_decode_v32_inline_thead,
+    COMBINE_HEADS,
+    COMBINE_WARPS,
+    PARTS,
+    combine,
+    get_partial_scratch,
 )
 from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache_model1 import (
     can_use_model1_thead,
@@ -59,18 +61,164 @@ from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache_v32 import 
     sparse_decode_v32_thead,
 )
 
+_DENSE_BF16_TLE_PRIMITIVES = (
+    "gpu.alloc",
+    "gpu.copy",
+    "gpu.local_ptr",
+)
+_DENSE_META_POOL: dict[tuple[int, int], tuple[torch.Tensor, ...]] = {}
+_MAX_DENSE_META_ENTRIES = 16
+
 
 def _usable() -> bool:
-    """A T-Head device whose backend has the TLE primitives both kernels need."""
+    """A T-Head device whose backend has the TLE primitives sparse kernels need."""
     return is_ppu_tle_supported(PPU_W8A8_SPARSE_TLE_PRIMITIVES)
 
 
+def _dense_bf16_tle_usable() -> bool:
+    """Whether FlagTree TLE async-copy primitives are available for dense BF16."""
+    return is_ppu_tle_supported(_DENSE_BF16_TLE_PRIMITIVES)
+
+
+@triton.constexpr_function
+def _sw_bf16_2d(phase):
+    return tle.gpu.swizzled_shared_layout(
+        8, 1, phase, [1, 0], [1, 1], [1, 1], [1, 1], [1, 0]
+    )
+
+
+def _get_dense_bf16_meta(
+    device: torch.device, max_chunks: int, max_splits: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reusable (chunk_meta, split_table, counts) buffers (fresh in graph capture)."""
+    if torch.cuda.is_current_stream_capturing():
+        return (
+            torch.empty((max_chunks, 5), dtype=torch.int32, device=device),
+            torch.empty((max_splits, 3), dtype=torch.int32, device=device),
+            torch.empty((1,), dtype=torch.int32, device=device),
+        )
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (dev_idx, torch.cuda.current_stream(dev_idx).cuda_stream)
+    entry = _DENSE_META_POOL.get(key)
+    if (
+        entry is None
+        or entry[0].shape[0] < max_chunks
+        or entry[1].shape[0] < max_splits
+    ):
+        if (
+            key not in _DENSE_META_POOL
+            and len(_DENSE_META_POOL) >= _MAX_DENSE_META_ENTRIES
+        ):
+            _DENSE_META_POOL.pop(next(iter(_DENSE_META_POOL)))
+        cap_c = max(max_chunks, 256)
+        cap_s = max(max_splits, 64)
+        entry = (
+            torch.empty((cap_c, 5), dtype=torch.int32, device=device),
+            torch.empty((cap_s, 3), dtype=torch.int32, device=device),
+            torch.empty((1,), dtype=torch.int32, device=device),
+        )
+        _DENSE_META_POOL[key] = entry
+    return entry[0][:max_chunks], entry[1][:max_splits], entry[2]
+
+
 @triton.jit
-def _dense_bf16_4x128_kernel(
+def _dense_bf16_tail_splits(rem, max_nt, CONC_SLOTS: tl.constexpr):
+    """Choose tail split factor so rem * k_tail fills CONC_SLOTS waves evenly."""
+    k_tail = 1
+    if rem > 0 and max_nt >= 2:
+        if (CONC_SLOTS % rem) == 0:
+            k_tail = CONC_SLOTS // rem
+        elif ((2 * CONC_SLOTS) % rem) == 0:
+            k_tail = (2 * CONC_SLOTS) // rem
+        elif ((3 * CONC_SLOTS) % rem) == 0:
+            k_tail = (3 * CONC_SLOTS) // rem
+        else:
+            k_tail = (CONC_SLOTS + rem - 1) // rem
+        k_tail = tl.minimum(k_tail, max_nt)
+    return k_tail
+
+
+@triton.jit
+def _schedule_dense_bf16_flat(
+    Seqlens,
+    ChunkMeta,
+    SplitTable,
+    Counts,
+    batch,
+    CONC_SLOTS: tl.constexpr,
+    MAX_CHUNKS: tl.constexpr,
+    MAX_SPLITS: tl.constexpr,
+):
+    """Balance dense BF16 wave-tail requests across CONC_SLOTS MMA slots."""
+    for s in range(MAX_SPLITS):
+        tl.store(SplitTable + s * 3, -1)
+
+    n_full = (batch // CONC_SLOTS) * CONC_SLOTS
+    rem = batch - n_full
+    min_tail_nt = 1000000000
+    for b in range(n_full, batch):
+        nt = (tl.load(Seqlens + b) + 63) // 64
+        min_tail_nt = tl.minimum(min_tail_nt, nt)
+
+    k_tail = _dense_bf16_tail_splits(rem, min_tail_nt, CONC_SLOTS)
+    if (n_full + rem * k_tail > MAX_CHUNKS) or (rem > MAX_SPLITS):
+        k_tail = 1
+
+    cid = 0
+    for b in range(n_full):
+        nt = (tl.load(Seqlens + b) + 63) // 64
+        base = ChunkMeta + cid * 5
+        tl.store(base + 0, b)
+        tl.store(base + 1, 0)
+        tl.store(base + 2, 0)
+        tl.store(base + 3, nt)
+        tl.store(base + 4, -1)
+        cid += 1
+
+    slot_id = 0
+    sp_id = 0
+    for b in range(n_full, batch):
+        nt = (tl.load(Seqlens + b) + 63) // 64
+        if k_tail <= 1 or nt < k_tail:
+            base = ChunkMeta + cid * 5
+            tl.store(base + 0, b)
+            tl.store(base + 1, 0)
+            tl.store(base + 2, 0)
+            tl.store(base + 3, nt)
+            tl.store(base + 4, -1)
+            cid += 1
+        else:
+            s0 = slot_id
+            for k in range(k_tail):
+                lo = (k * nt) // k_tail
+                hi = ((k + 1) * nt) // k_tail
+                base = ChunkMeta + cid * 5
+                tl.store(base + 0, b)
+                tl.store(base + 1, 0)
+                tl.store(base + 2, lo)
+                tl.store(base + 3, hi)
+                tl.store(base + 4, slot_id)
+                cid += 1
+                slot_id += 1
+            st = SplitTable + sp_id * 3
+            tl.store(st + 0, b)
+            tl.store(st + 1, s0)
+            tl.store(st + 2, slot_id)
+            sp_id += 1
+
+    tl.store(Counts + 0, cid)
+
+
+@triton.jit
+def _dense_bf16_tle_kernel(
     Q,
     KV,
     Table,
     Seqlens,
+    ChunkMeta,
+    Counts,
+    PartOut,
+    PartLSE,
     Out,
     LSE,
     q_s0,
@@ -83,80 +231,106 @@ def _dense_bf16_4x128_kernel(
     lse_s0,
     lse_s1,
     scale_log2,
+    TOTAL_HEADS: tl.constexpr,
     BH: tl.constexpr,
-    BK: tl.constexpr,
+    BN: tl.constexpr,
+    PHASE: tl.constexpr,
+    USE_FLAT_SCHED: tl.constexpr,
 ):
-    """Pure-Triton 4x128-split BF16 paged dense MLA decode (0 spills, 2 CTAs/SM)."""
-    hg = tl.program_id(0)
-    b = tl.program_id(1)
+    """Zero-spill FlagTree TLE BF16 paged dense MLA decode (Q/KV in SMEM, KR in reg)."""
+    if USE_FLAT_SCHED:
+        cid = tl.program_id(0)
+        if cid >= tl.load(Counts + 0):
+            return
+        meta = ChunkMeta + cid * 5
+        b = tl.load(meta + 0)
+        hg = tl.load(meta + 1)
+        lo = tl.load(meta + 2)
+        hi = tl.load(meta + 3)
+        slot = tl.load(meta + 4)
+        seqlen = tl.load(Seqlens + b)
+    else:
+        hg = tl.program_id(0)
+        b = tl.program_id(1)
+        seqlen = tl.load(Seqlens + b)
+        lo = 0
+        hi = (seqlen + BN - 1) // BN
+        slot = -1
+
     h = hg * BH + tl.arange(0, BH)
-    d0 = tl.arange(0, 128)
-    d1 = 128 + tl.arange(0, 128)
-    d2 = 256 + tl.arange(0, 128)
-    d3 = 384 + tl.arange(0, 128)
-    dr = 512 + tl.arange(0, 64)
+    d512 = tl.arange(0, 512)
+    d64 = tl.arange(0, 64)
+    rows = tl.arange(0, BN)
 
     q_base = Q + b.to(tl.int64) * q_s0 + h[:, None].to(tl.int64) * q_s2
-    q0 = tl.load(q_base + d0[None, :])
-    q1 = tl.load(q_base + d1[None, :])
-    q2 = tl.load(q_base + d2[None, :])
-    q3 = tl.load(q_base + d3[None, :])
-    qr = tl.load(q_base + dr[None, :])
+    q_buf = tle.gpu.alloc(
+        [BH, 512], dtype=tl.bfloat16, scope=tle.gpu.smem, layout=_sw_bf16_2d(PHASE)
+    )
+    tle.gpu.copy(q_base + d512[None, :], q_buf, [BH, 512], is_async=True)
+    tle.gpu.async_commit_group()
+    q_ptr = tle.gpu.local_ptr(q_buf)
+    qr_reg = tl.load(q_base + 512 + d64[None, :])
 
-    seqlen = tl.load(Seqlens + b)
-    n_tiles = (seqlen + BK - 1) // BK
+    kv_buf = tle.gpu.alloc(
+        [BN, 512], dtype=tl.bfloat16, scope=tle.gpu.smem, layout=_sw_bf16_2d(PHASE)
+    )
+    n_full = seqlen // BN
     bt_base = Table + b.to(tl.int64) * bt_s0
-    rows = tl.arange(0, BK)
 
     m_i = tl.full([BH], -float("inf"), dtype=tl.float32)
     l_i = tl.zeros([BH], dtype=tl.float32)
-    acc0 = tl.zeros([BH, 128], dtype=tl.float32)
-    acc1 = tl.zeros([BH, 128], dtype=tl.float32)
-    acc2 = tl.zeros([BH, 128], dtype=tl.float32)
-    acc3 = tl.zeros([BH, 128], dtype=tl.float32)
+    acc = tl.zeros([BH, 512], dtype=tl.float32)
 
-    for t in range(n_tiles):
-        p0 = tl.load(bt_base + t * 2).to(tl.int64)
-        p1 = tl.load(bt_base + t * 2 + 1, mask=(t * 2 + 1) * 64 < seqlen, other=0).to(
-            tl.int64
-        )
-        base = (
-            tl.where(rows[:, None] < 64, KV + p0 * kv_s0, KV + p1 * kv_s0)
-            + (rows[:, None] & 63) * kv_s1
-        )
-        vmask = (t * BK + rows) < seqlen
-        k0 = tl.load(base + d0[None, :], mask=vmask[:, None], other=0.0)
-        s = tl.dot(q0, tl.trans(k0))
-        k1 = tl.load(base + d1[None, :], mask=vmask[:, None], other=0.0)
-        s = tl.dot(q1, tl.trans(k1), s)
-        k2 = tl.load(base + d2[None, :], mask=vmask[:, None], other=0.0)
-        s = tl.dot(q2, tl.trans(k2), s)
-        k3 = tl.load(base + d3[None, :], mask=vmask[:, None], other=0.0)
-        s = tl.dot(q3, tl.trans(k3), s)
-        kr = tl.load(base + dr[None, :], mask=vmask[:, None], other=0.0)
-        s = tl.dot(qr, tl.trans(kr), s)
-
-        s = tl.where(vmask[None, :], s * scale_log2, -float("inf"))
+    for step in range(lo, hi):
+        p0 = tl.load(bt_base + step).to(tl.int64)
+        base0 = KV + p0 * kv_s0 + rows[:, None] * kv_s1
+        if step >= n_full:
+            vmask = (step * BN + rows) < seqlen
+            tle.gpu.copy(
+                base0 + d512[None, :],
+                kv_buf,
+                [BN, 512],
+                mask=vmask[:, None],
+                other=0.0,
+                is_async=True,
+            )
+            tle.gpu.async_commit_group()
+            kr_c = tl.load(base0 + 512 + d64[None, :], mask=vmask[:, None], other=0.0)
+        else:
+            tle.gpu.copy(base0 + d512[None, :], kv_buf, [BN, 512], is_async=True)
+            tle.gpu.async_commit_group()
+            kr_c = tl.load(base0 + 512 + d64[None, :])
+        tle.gpu.async_wait_group(0)
+        k_s = tl.load(tle.gpu.local_ptr(kv_buf))
+        q_l = tl.load(q_ptr)
+        s = tl.dot(q_l, tl.trans(k_s))
+        s = tl.dot(qr_reg, tl.trans(kr_c), s) * scale_log2
+        if step >= n_full:
+            vmask = (step * BN + rows) < seqlen
+            s = tl.where(vmask[None, :], s, -float("inf"))
         m_new = tl.maximum(m_i, tl.max(s, axis=1))
         m_safe = tl.where(m_new == -float("inf"), 0.0, m_new)
-        alpha = tl.math.exp2(m_i - m_safe)
-        p = tl.math.exp2(s - m_safe[:, None])
+        p = tl.exp2(s - m_safe[:, None])
+        alpha = tl.exp2(m_i - m_safe)
         l_i = l_i * alpha + tl.sum(p, axis=1)
-        pb = p.to(tl.bfloat16)
-        acc0 = tl.dot(pb, k0, acc0 * alpha[:, None])
-        acc1 = tl.dot(pb, k1, acc1 * alpha[:, None])
-        acc2 = tl.dot(pb, k2, acc2 * alpha[:, None])
-        acc3 = tl.dot(pb, k3, acc3 * alpha[:, None])
+        acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), k_s)
         m_i = m_new
 
-    inv = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
-    natural = tl.where(l_i > 0.0, (m_i + tl.math.log2(l_i)) * LN2, float("inf"))
-    o_base = Out + b.to(tl.int64) * o_s0 + h[:, None].to(tl.int64) * o_s2
-    tl.store(o_base + d0[None, :], (acc0 * inv[:, None]).to(tl.bfloat16))
-    tl.store(o_base + d1[None, :], (acc1 * inv[:, None]).to(tl.bfloat16))
-    tl.store(o_base + d2[None, :], (acc2 * inv[:, None]).to(tl.bfloat16))
-    tl.store(o_base + d3[None, :], (acc3 * inv[:, None]).to(tl.bfloat16))
-    tl.store(LSE + b.to(tl.int64) * lse_s0 + h.to(tl.int64) * lse_s1, natural)
+    nonempty = l_i > 0.0
+    inv = tl.where(nonempty, 1.0 / l_i, 0.0)
+    if (not USE_FLAT_SCHED) or (slot < 0):
+        natural = tl.where(nonempty, (m_i + tl.log2(l_i)) * LN2, float("inf"))
+        o_base = Out + b.to(tl.int64) * o_s0 + h[:, None].to(tl.int64) * o_s2
+        tl.store(o_base + d512[None, :], (acc * inv[:, None]).to(tl.bfloat16))
+        tl.store(LSE + b.to(tl.int64) * lse_s0 + h.to(tl.int64) * lse_s1, natural)
+    else:
+        log2_sum = tl.where(nonempty, m_i + tl.log2(l_i), float("-inf"))
+        p_rows = h[:, None].to(tl.int64) * 512 + d512[None, :]
+        tl.store(
+            PartOut + slot.to(tl.int64) * TOTAL_HEADS * 512 + p_rows,
+            acc * inv[:, None],
+        )
+        tl.store(PartLSE + slot.to(tl.int64) * TOTAL_HEADS + h, log2_sum)
 
 
 def _can_use_dense_bf16_thead(
@@ -174,6 +348,7 @@ def _can_use_dense_bf16_thead(
 ):
     return (
         is_thead_vendor()
+        and _dense_bf16_tle_usable()
         and not is_fp8_kvcache
         and attn_sink is None
         and extra_k_cache is None
@@ -203,6 +378,114 @@ def _can_use_dense_bf16_thead(
         and cache_seqlens.is_contiguous()
         and q.stride(-1) == 1
         and k_cache.stride(-1) == 1
+    )
+
+
+def _launch_dense_bf16_thead(q, k_cache, block_table, cache_seqlens, out, lse, scale):
+    batch, _, h_q, _ = q.shape
+    bh = 128 if h_q % 128 == 0 else 64
+    nw = 16 if bh == 128 else 8
+    conc_slots = PARTS if bh == 128 else 2 * PARTS
+    head_groups = h_q // bh
+    rem = batch % conc_slots
+    # BH=128 uses 192 KB of SMEM for Q+KV; BF16 Out store fits in the 256 KB
+    # hardware limit whereas FP32 PartOut layout conversion would exceed it.
+    use_flat_sched = (
+        bh == 64
+        and head_groups == 1
+        and rem != 0
+        and out.is_contiguous()
+        and lse.is_contiguous()
+    )
+    if use_flat_sched:
+        max_slots = min(rem * 5, 3 * conc_slots)
+        max_chunks = (batch - rem) + max_slots
+        chunk_meta, split_table, counts = _get_dense_bf16_meta(
+            q.device, max_chunks, rem
+        )
+        partial, partial_lse = get_partial_scratch(q.device, max_slots, h_q)
+        _schedule_dense_bf16_flat[(1,)](
+            cache_seqlens,
+            chunk_meta,
+            split_table,
+            counts,
+            batch,
+            conc_slots,
+            max_chunks,
+            rem,
+            num_warps=1,
+        )
+        _dense_bf16_tle_kernel[(max_chunks,)](
+            q,
+            k_cache,
+            block_table,
+            cache_seqlens,
+            chunk_meta,
+            counts,
+            partial,
+            partial_lse,
+            out,
+            lse,
+            q.stride(0),
+            q.stride(2),
+            k_cache.stride(0),
+            k_cache.stride(1),
+            block_table.stride(0),
+            out.stride(0),
+            out.stride(2),
+            lse.stride(0),
+            lse.stride(1),
+            float(scale * LOG2E),
+            h_q,
+            bh,
+            64,
+            16,
+            True,
+            num_warps=nw,
+            num_stages=1,
+        )
+        combine[(rem, h_q // COMBINE_HEADS)](
+            partial,
+            partial_lse,
+            split_table,
+            lse,
+            out,
+            lse,
+            h_q,
+            False,
+            COMBINE_HEADS,
+            num_warps=COMBINE_WARPS,
+        )
+        return
+
+    _dense_bf16_tle_kernel[(head_groups, batch)](
+        q,
+        k_cache,
+        block_table,
+        cache_seqlens,
+        cache_seqlens,
+        cache_seqlens,
+        lse,
+        lse,
+        out,
+        lse,
+        q.stride(0),
+        q.stride(2),
+        k_cache.stride(0),
+        k_cache.stride(1),
+        block_table.stride(0),
+        out.stride(0),
+        out.stride(2),
+        lse.stride(0),
+        lse.stride(1),
+        float(scale * LOG2E),
+        h_q,
+        bh,
+        64,
+        16,
+        False,
+        num_warps=nw,
+        num_stages=1,
     )
 
 
@@ -262,126 +545,14 @@ def flash_mla_with_kvcache(
             extra_indices_in_kvcache,
             out,
         )
-        batch, _, h_q, _ = q.shape
         with torch.cuda.device(q.device):
-            _dense_bf16_4x128_kernel[(h_q // 64, batch)](
-                q,
-                k_cache,
-                block_table,
-                cache_seqlens,
-                out,
-                lse,
-                q.stride(0),
-                q.stride(2),
-                k_cache.stride(0),
-                k_cache.stride(1),
-                block_table.stride(0),
-                out.stride(0),
-                out.stride(2),
-                lse.stride(0),
-                lse.stride(1),
-                float(resolved_scale * LOG2E),
-                BH=64,
-                BK=128,
-                num_warps=8,
-                num_stages=2,
+            _launch_dense_bf16_thead(
+                q, k_cache, block_table, cache_seqlens, out, lse, resolved_scale
             )
         return out, lse
 
-    def _can_use_model1(
-        q_, kv_, idx_, o_, lse_, extra_kv_, extra_idx_, topk_len_, extra_topk_len_
-    ):
-        return can_use_model1_inline_thead(
-            q_,
-            kv_,
-            idx_,
-            o_,
-            lse_,
-            extra_kv=extra_kv_,
-            extra_indices=extra_idx_,
-            topk_length=topk_len_,
-            extra_topk_length=extra_topk_len_,
-        ) or can_use_model1_thead(
-            q_, kv_, idx_, o_, lse_, extra_kv_, extra_idx_, topk_len_, extra_topk_len_
-        )
-
-    def _run_model1(
-        q_,
-        kv_,
-        idx_,
-        *,
-        attn_sink,
-        topk_length,
-        extra_kv,
-        extra_indices,
-        extra_topk_length,
-        out,
-        lse,
-        sm_scale,
-        sched_meta,
-    ):
-        if can_use_model1_inline_thead(
-            q_,
-            kv_,
-            idx_,
-            out,
-            lse,
-            attn_sink=attn_sink,
-            extra_kv=extra_kv,
-            extra_indices=extra_indices,
-            topk_length=topk_length,
-            extra_topk_length=extra_topk_length,
-        ):
-            sparse_decode_model1_inline_thead(
-                q_,
-                kv_,
-                idx_,
-                attn_sink=attn_sink,
-                topk_length=topk_length,
-                extra_kv=extra_kv,
-                extra_indices=extra_indices,
-                extra_topk_length=extra_topk_length,
-                out=out,
-                lse=lse,
-                sm_scale=sm_scale,
-                sched_meta=sched_meta,
-            )
-        else:
-            sparse_decode_model1_thead(
-                q_,
-                kv_,
-                idx_,
-                attn_sink=attn_sink,
-                topk_length=topk_length,
-                extra_kv=extra_kv,
-                extra_indices=extra_indices,
-                extra_topk_length=extra_topk_length,
-                out=out,
-                lse=lse,
-                sm_scale=sm_scale,
-                sched_meta=sched_meta,
-            )
-
-    def _can_use_v32(q_, kv_, idx_, o_, lse_, topk_len_):
-        return can_use_v32_inline_thead(
-            q_, kv_, idx_, o_, lse_, topk_length=topk_len_
-        ) or can_use_v32_thead(q_, kv_, idx_, o_, lse_, topk_len_)
-
     def _run_v32(q_, kv_, idx_, *, attn_sink, out, lse, sm_scale, scale_fmt):
-        if can_use_v32_inline_thead(
-            q_, kv_, idx_, out, lse, attn_sink=attn_sink, topk_length=None
-        ):
-            sparse_decode_v32_inline_thead(
-                q_,
-                kv_,
-                idx_,
-                attn_sink=attn_sink,
-                out=out,
-                lse=lse,
-                sm_scale=sm_scale,
-                sched_meta=tile_scheduler_metadata,
-            )
-        elif can_use_v32_thead(q_, kv_, idx_, out, lse, None):
+        if can_use_v32_thead(q_, kv_, idx_, out, lse, None):
             sparse_decode_v32_thead(
                 q_,
                 kv_,
@@ -437,8 +608,8 @@ def flash_mla_with_kvcache(
         out,
         scale_fmt,
         usable=_usable(),
-        can_use_model1=_can_use_model1,
-        run_model1=_run_model1,
-        can_use_v32=_can_use_v32,
+        can_use_model1=can_use_model1_thead,
+        run_model1=sparse_decode_model1_thead,
+        can_use_v32=can_use_v32_thead,
         run_v32=_run_v32,
     )

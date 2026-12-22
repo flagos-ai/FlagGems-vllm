@@ -473,13 +473,14 @@ def sparse_decode_v32_thead(
     batch = q.shape[0]
     total_heads = q.shape[2]
     head_groups = total_heads // HEADS.value
+    parts = max(1, PARTS // head_groups)
     topk = indices.shape[-1]
     tiles = topk // BLOCK_N.value
     kv = kv.view(torch.uint8)
     metadata, split_table = get_or_build_schedule(
         sched_meta,
         q.device,
-        PARTS,
+        parts,
         batch,
         topk,
         topk,
@@ -489,16 +490,16 @@ def sparse_decode_v32_thead(
         has_extra=False,
         bn=BLOCK_N.value,
         overhead=SCHEDULE_OVERHEAD,
-        metadata_shape=(PARTS, 8),
+        metadata_shape=(parts, 8),
     )
     # Every request is the same number of tiles here, so the scheduler charges
     # each one the same tiles + OVERHEAD units and hands each partition
-    # ceil(batch * (tiles + OVERHEAD) / PARTS) + OVERHEAD of them. If PARTS
-    # divides batch that is exactly batch / PARTS whole requests with OVERHEAD
+    # ceil(batch * (tiles + OVERHEAD) / parts) + OVERHEAD of them. If parts
+    # divides batch that is exactly batch / parts whole requests with OVERHEAD
     # units to spare, and starting one more needs OVERHEAD + 1, so no request
     # is ever split. Worth telling the kernel: the partial write-back compiles
     # away, and combine need not be launched at all.
-    whole_requests = batch % PARTS == 0
+    whole_requests = batch % parts == 0
     if whole_requests:
         # Nothing is written to the partial buffers and nothing reads them, so
         # they are not allocated at all; the kernel still needs two float32
@@ -506,9 +507,9 @@ def sparse_decode_v32_thead(
         partial = partial_lse = lse
     else:
         # Each partition writes at most two split boundary requests (first/last).
-        partial, partial_lse = get_partial_scratch(q.device, 2 * PARTS, total_heads)
+        partial, partial_lse = get_partial_scratch(q.device, 2 * parts, total_heads)
     sink = attn_sink if attn_sink is not None else lse
-    _attention[(PARTS * head_groups,)](
+    _attention[(parts * head_groups,)](
         q,
         kv,
         kv.stride(0),
@@ -532,7 +533,7 @@ def sparse_decode_v32_thead(
         num_warps=16,
     )
     if not whole_requests:
-        combine[(PARTS, total_heads // COMBINE_HEADS)](
+        combine[(parts, total_heads // COMBINE_HEADS)](
             partial,
             partial_lse,
             split_table,
