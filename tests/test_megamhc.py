@@ -954,12 +954,11 @@ def test_synchronous_launch_failure_poisons_workspace():
 
 
 def test_workspace_rejects_different_current_cuda_device(monkeypatch):
-    workspace = MegaMHCWorkspace(
+    device = torch.device("cuda", 2)
+    if device.type != "cuda":
         # Some accelerator plugins redirect torch.device("cuda") at import.
-        device=SimpleNamespace(type="cuda", index=2),
-        stream_handle=0xABC,
-        state={},
-    )
+        device = SimpleNamespace(type="cuda", index=2)
+    workspace = MegaMHCWorkspace(device=device, stream_handle=0xABC, state={})
     context = SimpleNamespace(
         workspace=workspace,
         owner_thread_id=threading.get_ident(),
@@ -1207,7 +1206,10 @@ def test_factory_reports_insufficient_cooperative_residency_as_unsupported(
         is_current_stream_capturing=lambda: False,
         get_device_capability=lambda device: (9, 0),
     )
-    tensor = SimpleNamespace(device=SimpleNamespace(type="cuda", index=0))
+    device = torch.device("cuda:0")
+    if device.type != "cuda":
+        device = SimpleNamespace(type="cuda", index=0)
+    tensor = SimpleNamespace(device=device)
     monkeypatch.setattr(
         megamhc_factory,
         "torch",
