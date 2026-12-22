@@ -48,11 +48,15 @@ the plugin's fork -- through this module. ``meta[3]`` is ``max_chunks`` and
 ``seg_addrs.numel()``.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 
 __all__ = ["zero_block_ids"]
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -138,6 +142,7 @@ def zero_block_ids(
 
     The call returns without launching when there is nothing to clear.
     """
+    logger.debug("GEMS ZERO_BLOCK_IDS")
     if seg_addrs.dtype not in (torch.int64, torch.uint64):
         # Anything narrower truncates store addresses silently.
         raise ValueError(f"seg_addrs must be int64 or uint64, got {seg_addrs.dtype}")
