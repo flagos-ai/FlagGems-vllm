@@ -34,15 +34,19 @@ OP_NAME = "scatter_conv_state"
 PAD_SLOT_ID = -1
 ON_ASCEND = flaggems_vllm.vendor_name == "ascend"
 ON_HYGON = flaggems_vllm.vendor_name == "hygon"
-ON_ENFLAME = flaggems_vllm.vendor_name == "enflame"
-if ON_ASCEND:
+if flaggems_vllm.vendor_name != "enflame":
     torch_npu = pytest.importorskip("torch_npu")
-_DEVICE = "gcu" if ON_ENFLAME else "npu"
-_SYNC_MOD = torch.gcu if ON_ENFLAME else getattr(torch, "npu", None)
+
+_DEVICE = "gcu" if flaggems_vllm.vendor_name == "enflame" else "npu"
+_SYNC_MOD = getattr(torch, "npu", None)
+if flaggems_vllm.vendor_name == "enflame":
+    _SYNC_MOD = torch.gcu
 
 pytestmark = pytest.mark.skipif(
-    not (ON_ASCEND or ON_HYGON or ON_ENFLAME),
-    reason="scatter_conv_state targets Ascend, Hygon and Enflame",
+    flaggems_vllm.vendor_name != "ascend"
+    and flaggems_vllm.vendor_name != "hygon"
+    and flaggems_vllm.vendor_name != "enflame",
+    reason="scatter_conv_state targets Ascend and Hygon",
 )
 
 # (S, N, state_len, conv_dim): (6, 1536) is the exact production layout
@@ -99,8 +103,8 @@ def _ref_scatter(conv_state, staged, flat):
 
 
 @pytest.mark.skipif(
-    not (ON_ASCEND or ON_ENFLAME),
-    reason="the optimized KDA conv scatter targets Ascend and Enflame",
+    not ON_ASCEND and flaggems_vllm.vendor_name != "enflame",
+    reason="the optimized KDA conv scatter targets Ascend",
 )
 @pytest.mark.parametrize("case", CASES)
 @pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float32))

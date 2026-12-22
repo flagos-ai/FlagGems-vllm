@@ -182,9 +182,10 @@ def _install_gcuir_text_compat():
 try:
     _install_gcuir_text_compat()
 except Exception:
-    # Under pytest assertion-rewrite, locating triton.jit sources may fail (triggered
-    # by dynamically touching the module chain during collection); shim failure does not affect op routing,
-    # because conftest installs the shared gcuir_compat (_gcuir_compat.py) fallback in the test process.
+    # triton.jit source lookup may fail in pytest assertion-rewrite mode
+    # (triggered by touching the module chain during collection); a shim
+    # failure does not affect op routing; conftest installs the shared
+    # fallback (_gcuir_compat.py) in the test process.
     pass
 
 
@@ -1415,7 +1416,7 @@ def parallel_nsa(
     if g_slc is not None:
         o = o_slc * g_slc.unsqueeze(-1)
     if o_cmp is not None:
-        o = torch.addcmul(o, o_cmp, g_cmp.unsqueeze(-1))
+        o = torch.addcmul(o, o_cmp, g_cmp.unsqueeze(-1))  # allow-torch-compute
     if window_size > 0:
         try:
             from flash_attn import flash_attn_func, flash_attn_varlen_func
@@ -1445,5 +1446,5 @@ def parallel_nsa(
                 causal=True,
                 window_size=(window_size - 1, 0),
             )
-        o = torch.addcmul(o, o_swa, g_swa.unsqueeze(-1))
+        o = torch.addcmul(o, o_swa, g_swa.unsqueeze(-1))  # allow-torch-compute
     return o

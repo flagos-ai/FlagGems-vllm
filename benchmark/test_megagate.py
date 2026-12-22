@@ -127,10 +127,22 @@ def _megagate_inputs(shape, dtype, device):
 
 @pytest.mark.megagate
 @pytest.mark.skipif(
-    not _has_hopper_megagate(),
+    not _has_hopper_megagate() and flaggems_vllm.vendor_name != "enflame",
     reason="MegaGate benchmark requires NVIDIA SM90 and its TLE APIs",
 )
 def test_megagate() -> None:
+    if flaggems_vllm.vendor_name == "enflame":
+        if Config.mode is not consts.BenchMode.KERNEL:
+            raise ValueError("MegaGate benchmark requires --mode kernel")
+        # No vLLM routing baseline exists on GCU; measure the enflame Triton latency only.
+        MegaGateBenchmark(
+            op_name="megagate",
+            input_fn=_megagate_inputs,
+            torch_op=None,
+            gems_op=flaggems_vllm.megagate,
+            dtypes=[torch.bfloat16],
+        ).run()
+        return
     if Config.mode != consts.BenchMode.OPERATOR:
         pytest.skip(
             "MegaGate acceptance uses eager operator timing so public dispatch "

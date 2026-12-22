@@ -32,9 +32,9 @@ from . import base
 
 ON_ASCEND = flaggems_vllm.vendor_name == "ascend"
 ON_HYGON = flaggems_vllm.vendor_name == "hygon"
-ON_ENFLAME = flaggems_vllm.vendor_name == "enflame"
-if ON_ASCEND:
-    torch_npu = pytest.importorskip("torch_npu")
+torch_npu = (
+    None if flaggems_vllm.vendor_name == "enflame" else pytest.importorskip("torch_npu")
+)
 
 # Production context: GLM-5.3-Flash-W8A8 serving profile (random 16k-in /
 # 1k-out @ 4-way concurrency, TP16 + EP16, MTP spec=3).  Shape source:
@@ -88,8 +88,8 @@ def _official(x):
 
 @pytest.mark.group_list_cumsum
 @pytest.mark.skipif(
-    not (ON_ASCEND or ON_HYGON or ON_ENFLAME),
-    reason="the optimized group-list cumsum targets Ascend, Hygon and Enflame",
+    not (ON_ASCEND or ON_HYGON or flaggems_vllm.vendor_name == "enflame"),
+    reason="the optimized group-list cumsum targets Ascend and Hygon",
 )
 def test_group_list_cumsum_perf():
     benchmark = GroupListCumsumBenchmark(

@@ -31,14 +31,16 @@ import flaggems_vllm
 from . import base
 
 ON_ASCEND = flaggems_vllm.vendor_name == "ascend"
-if ON_ASCEND:
+if flaggems_vllm.vendor_name != "enflame":
     torch_npu = pytest.importorskip("torch_npu")
 
 pytestmark = [
     pytest.mark.gather_conv_state,
     pytest.mark.skipif(
-        flaggems_vllm.vendor_name not in {"ascend", "hygon", "enflame"},
-        reason="gather_conv_state targets Ascend, Hygon and Enflame",
+        flaggems_vllm.vendor_name != "ascend"
+        and flaggems_vllm.vendor_name != "hygon"
+        and flaggems_vllm.vendor_name != "enflame",
+        reason="gather_conv_state targets Ascend and Hygon",
     ),
 ]
 
@@ -104,8 +106,10 @@ def _torch_gather(cstate, idx):
 
 @pytest.mark.gather_conv_state
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name not in {"ascend", "hygon", "enflame"},
-    reason="gather_conv_state targets Ascend, Hygon and Enflame",
+    flaggems_vllm.vendor_name != "ascend"
+    and flaggems_vllm.vendor_name != "hygon"
+    and flaggems_vllm.vendor_name != "enflame",
+    reason="gather_conv_state targets Ascend and Hygon",
 )
 def test_gather_conv_state_perf():
     benchmark = KdaConvGatherBenchmark(

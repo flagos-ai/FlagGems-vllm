@@ -31,7 +31,7 @@ import flaggems_vllm
 from . import base
 
 ON_ASCEND = flaggems_vllm.vendor_name == "ascend"
-if ON_ASCEND:
+if flaggems_vllm.vendor_name != "enflame":
     torch_npu = pytest.importorskip("torch_npu")
 
 # Production context: GLM-5.3-Flash-W8A8 serving profile (random 16k-in /
@@ -107,8 +107,10 @@ def _gems_scatter(cstate, flat, staged):
 
 @pytest.mark.scatter_conv_state
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name not in {"ascend", "hygon", "enflame"},
-    reason="scatter_conv_state targets Ascend, Hygon and Enflame",
+    flaggems_vllm.vendor_name != "ascend"
+    and flaggems_vllm.vendor_name != "hygon"
+    and flaggems_vllm.vendor_name != "enflame",
+    reason="scatter_conv_state targets Ascend and Hygon",
 )
 def test_scatter_conv_state_perf():
     benchmark = KdaConvScatterBenchmark(

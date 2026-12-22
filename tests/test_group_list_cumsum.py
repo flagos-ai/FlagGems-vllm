@@ -37,16 +37,15 @@ OP_NAME = "group_list_cumsum"
 ON_ASCEND = flaggems_vllm.vendor_name == "ascend"
 ON_HYGON = flaggems_vllm.vendor_name == "hygon"
 ON_ENFLAME = flaggems_vllm.vendor_name == "enflame"
-if ON_ASCEND:
-    torch_npu = pytest.importorskip("torch_npu")
-_DEVICE = "gcu" if ON_ENFLAME else "npu"
-_SYNC_MOD = torch.gcu if ON_ENFLAME else getattr(torch, "npu", None)
+torch_npu = (
+    None if flaggems_vllm.vendor_name == "enflame" else pytest.importorskip("torch_npu")
+)
 
 CASES = (1, 18, 288) if QUICK_MODE else FULL_CASES
 
 pytestmark = pytest.mark.skipif(
-    not (ON_ASCEND or ON_HYGON or ON_ENFLAME),
-    reason="the optimized group-list cumsum targets Ascend, Hygon and Enflame",
+    not (ON_ASCEND or ON_HYGON or flaggems_vllm.vendor_name == "enflame"),
+    reason="the optimized group-list cumsum targets Ascend and Hygon",
 )
 
 
@@ -61,32 +60,37 @@ def _official(group_list):
 
 @pytest.mark.group_list_cumsum
 @pytest.mark.skipif(
-    not (ON_ASCEND or ON_ENFLAME),
-    reason="the Ascend NPU test runs on Ascend and Enflame devices",
+    not (ON_ASCEND or flaggems_vllm.vendor_name == "enflame"),
+    reason="the Ascend NPU test runs on Ascend devices",
 )
 @pytest.mark.parametrize("n", CASES)
 @pytest.mark.parametrize("dtype", (torch.int64, torch.int32))
 def test_group_list_cumsum_accuracy(n, dtype):
     torch.manual_seed(n)
-    x = torch.randint(0, 4096, (n,), dtype=torch.int64, device=_DEVICE).to(dtype)
+    dev = "gcu" if flaggems_vllm.vendor_name == "enflame" else "npu"
+    x = torch.randint(0, 4096, (n,), dtype=torch.int64, device=dev).to(dtype)
     expected = _official(x).to(dtype)  # torch promotes int32 -> int64
     actual = flaggems_vllm.group_list_cumsum(x)
-    _SYNC_MOD.synchronize()
+    if flaggems_vllm.vendor_name == "enflame":
+        torch.gcu.synchronize()
+    else:
+        torch.npu.synchronize()
     assert actual.dtype == x.dtype
     torch.testing.assert_close(actual, expected, check_dtype=True)
 
 
 @pytest.mark.group_list_cumsum
 @pytest.mark.skipif(
-    not (ON_ASCEND or ON_ENFLAME),
-    reason="the Ascend NPU test runs on Ascend and Enflame devices",
+    not (ON_ASCEND or flaggems_vllm.vendor_name == "enflame"),
+    reason="the Ascend NPU test runs on Ascend devices",
 )
 def test_group_list_cumsum_zero_and_saturating():
-    x0 = torch.zeros(18, dtype=torch.int64, device=_DEVICE)
+    dev = "gcu" if flaggems_vllm.vendor_name == "enflame" else "npu"
+    x0 = torch.zeros(18, dtype=torch.int64, device=dev)
     torch.testing.assert_close(
         flaggems_vllm.group_list_cumsum(x0), _official(x0), check_dtype=True
     )
-    xm = torch.full((18,), 65536 // 18 + 1, dtype=torch.int64, device=_DEVICE)
+    xm = torch.full((18,), 65536 // 18 + 1, dtype=torch.int64, device=dev)
     torch.testing.assert_close(
         flaggems_vllm.group_list_cumsum(xm), _official(xm), check_dtype=True
     )

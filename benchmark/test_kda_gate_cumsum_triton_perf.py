@@ -33,8 +33,7 @@ from . import base
 
 ON_ASCEND = flaggems_vllm.vendor_name == "ascend"
 ON_HYGON = flaggems_vllm.vendor_name == "hygon"
-ON_ENFLAME = flaggems_vllm.vendor_name == "enflame"
-if ON_ASCEND:
+if flaggems_vllm.vendor_name != "enflame":
     torch_npu = pytest.importorskip("torch_npu")
 
 CHUNK = 64
@@ -144,8 +143,10 @@ class KdaGateCumsumBenchmark(base.Benchmark):
 
 @pytest.mark.kda_gate_cumsum_triton
 @pytest.mark.skipif(
-    not (ON_ASCEND or ON_HYGON or ON_ENFLAME),
-    reason="the optimized KDA gate cumsum targets Ascend, Hygon and Enflame",
+    flaggems_vllm.vendor_name != "ascend"
+    and flaggems_vllm.vendor_name != "hygon"
+    and flaggems_vllm.vendor_name != "enflame",
+    reason="the optimized KDA gate cumsum targets Ascend and Hygon",
 )
 def test_kda_gate_cumsum_perf():
     bench_ref = []

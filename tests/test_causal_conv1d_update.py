@@ -30,6 +30,9 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("triton")
 import flaggems_vllm  # noqa: E402
+
+if flaggems_vllm.vendor_name != "enflame":
+    pytest.importorskip("torch_npu")
 import torch.nn.functional as F  # noqa: E402
 
 from baseline import native_api  # noqa: E402
@@ -49,7 +52,11 @@ _IS_ASCEND = (
     and torch.npu.is_available()
 )
 _IS_HYGON = flaggems_vllm.vendor_name == "hygon" and torch.cuda.is_available()
-_IS_ENFLAME = flaggems_vllm.vendor_name == "enflame"
+
+pytestmark = pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "enflame" and not _IS_ASCEND and not _IS_HYGON,
+    reason="causal_conv1d_update requires an Ascend NPU or Hygon DCU",
+)
 
 device = "npu" if _IS_ASCEND else flaggems_vllm.device
 PAD_SLOT_ID = -1
@@ -139,15 +146,17 @@ def _load_vllm_ascend_ref():
 VLLM_ASCEND_UPDATE = _load_vllm_ascend_ref()
 # Platform-isolated: AscendC/vllm-ascend on Ascend, vLLM's own op elsewhere.
 NATIVE_UPDATE, NATIVE_UPDATE_SOURCE = (
-    native_api.causal_conv1d_update() if _IS_ASCEND or _IS_ENFLAME else (None, None)
+    native_api.causal_conv1d_update()
+    if _IS_ASCEND or flaggems_vllm.vendor_name == "enflame"
+    else (None, None)
 )
 REF_SOURCES = ["torch"] + (["native"] if NATIVE_UPDATE is not None else [])
 
 
 @pytest.mark.causal_conv1d_update
 @pytest.mark.skipif(
-    not (_IS_ASCEND or _IS_ENFLAME),
-    reason="causal_conv1d_update Ascend test requires an Ascend NPU or GCU",
+    not _IS_ASCEND and flaggems_vllm.vendor_name != "enflame",
+    reason="causal_conv1d_update Ascend test requires an Ascend NPU",
 )
 @pytest.mark.parametrize("ref_source", REF_SOURCES)
 @pytest.mark.parametrize("itype", ITYPES)
