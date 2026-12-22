@@ -5,8 +5,6 @@ from importlib import import_module
 
 import torch
 
-from baseline import topk_softplus_sqrt
-
 OP_NAME = "dsv4_topk"
 DTYPES = (torch.float32,)
 IS_INPLACE = False
@@ -48,21 +46,6 @@ def config(binding, dtype):
 
 
 def native():
-    op = topk_softplus_sqrt.native()
-    if op is None:
-        return None
-
-    def run(x, bias, scale):
-        w = x.new_empty((x.shape[0], 6))
-        ids = torch.empty_like(w, dtype=torch.int32)
-        src = torch.empty_like(ids)
-        op(w, ids, src, x, True, scale, bias, None, None)
-        return w, ids
-
-    return run
-
-
-def native_nvidia():
     """Load the CUDA operator used by vLLM's native softplus-sqrt router."""
     try:
         import_module("vllm._custom_ops")

@@ -4,6 +4,7 @@ import torch
 
 import flaggems_vllm as gems
 from baseline import dsv4_topk as workload
+from baseline import topk_softplus_sqrt
 from benchmark.base import GenericBenchmark
 
 
@@ -59,10 +60,25 @@ def _inputs(shape, dtype, device):
     yield args
 
 
+def _vendor_native():
+    op = topk_softplus_sqrt.native()
+    if op is None:
+        return None
+
+    def run(x, bias, scale):
+        w = x.new_empty((x.shape[0], 6))
+        ids = torch.empty_like(w, dtype=torch.int32)
+        src = torch.empty_like(ids)
+        op(w, ids, src, x, True, scale, bias, None, None)
+        return w, ids
+
+    return run
+
+
 def _baseline():
     unavailable = (None, "latency only (native vLLM unavailable)")
     if gems.vendor_name == "nvidia":
-        op = workload.native_nvidia()
+        op = workload.native()
         return (op, "vllm-cuda-native") if op is not None else unavailable
     if gems.vendor_name == "ascend":
         try:
@@ -95,7 +111,7 @@ def _baseline():
     else:
         # Includes Hygon's ROCm build of _moe_C, when actually registered.
         try:
-            op = workload.native()
+            op = _vendor_native()
         except (ImportError, OSError, RuntimeError):
             op = None
         if op is not None:
