@@ -366,29 +366,11 @@ jobs:
       pr_id: ${{ needs.preprocess.outputs.pr_id }}
       test_script: tools/run-multi-backend-tests.sh
 
-  # Container-based PR smoke tests for self-hosted vendor runners that ship a
-  # vendor-provided vLLM base image instead of going through tools/setup.sh.
-  # The runner/image pairings live in
-  # `.github/configs/ci-backends.yaml` (schema mirrored from FlagOps'
-  # resource_map.yaml) rather than in `.github/backends.json`, because those
-  # vendor images do not fit that registry's "run tools/setup.sh on a bare
-  # runner" contract. The H20 host deliberately stays out of this lane and
-  # keeps running via `python-op` (backend-test.yaml); the `nvidia` platform
-  # here is the A100 runner with the NGC vLLM image.
-  #
-  # Scheduling: a platform runs when the pull request changes its backend
-  # directory (runtime/backend/_<vendor>/), or when a maintainer adds its
-  # `vendor/*` label (or `ci/all-vendors` / the `run_non_nvidia` dispatch).
-  # Same rule as the bare-runner lane. The `nvidia` (A100) platform is marked
-  # `run_by_default` and runs whenever tests are selected; it is never chosen
-  # by path or by "all".
-  #
-  # Bring-up status: observation period. Each platform is still proving out
-  # its runner and image, so this job is intentionally excluded from
-  # unittest-required's needs: and every step tolerates failure
-  # (continue-on-error) so a flaky or unready runner cannot block a PR.
-  # Promote a platform into the required summary path only after it has been
-  # green for a sustained period.
+  # Container-based PR backend tests (diff-selected operator tests and smoke
+  # tests share one checkout and one environment setup inside backend-test.yaml).
+  # Runner/image pairings live in `.github/configs/ci-backends.yaml`.
+  # While in observation period, `observe_only: true` lets step failures surface
+  # without blocking unittest-required.
   vendor-container-tests:
     name: ${{ matrix.platform }} container smoke test
     needs: preprocess
@@ -398,173 +380,22 @@ jobs:
           || github.event_name == 'pull_request')
       && (github.event_name != 'pull_request'
           || github.event.pull_request.user.login != 'dependabot[bot]')
-    continue-on-error: true
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.preprocess.outputs.container_matrix) }}
-    runs-on: ${{ matrix.runner_labels }}
-    timeout-minutes: 60
-    container:
-      image: ${{ matrix.container_image }}
-      options: ${{ matrix.container_options }}
-      volumes: ${{ matrix.container_volumes }}
-    env:
-      FLAGGEMS_VENDOR: ${{ matrix.platform }}
-      PYTHONPATH: ${{ github.workspace }}/src
-      BACKEND: ${{ matrix.backend }}
-      CI_TARGETS_JSON: ${{ needs.preprocess.outputs.targets }}
-    steps:
-      - name: check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Copy root profile to GitHub Actions home
-        shell: bash --noprofile --norc -e -o pipefail {0}
-        run: |
-          for f in /root/.bash_profile /root/.profile /root/.bashrc; do
-            [ -f "$f" ] && cp -f "$f" "$HOME/" || true
-          done
-          # Preserve .profile/.bashrc sourcing if no /root/.bash_profile existed
-          # before appending extracted init lines below.
-          if [ ! -f "$HOME/.bash_profile" ]; then
-            if [ -f "$HOME/.profile" ]; then
-              printf '[ -f "$HOME/.profile" ] && . "$HOME/.profile"\n' > "$HOME/.bash_profile"
-            elif [ -f "$HOME/.bashrc" ]; then
-              printf '[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"\n' > "$HOME/.bash_profile"
-            fi
-          fi
-          # .bashrc may have interactive guards ([ -z "$PS1" ] or case $-) that
-          # skip conda/venv/vendor env setup in non-interactive CI shells.
-          if [ -f /root/.bashrc ]; then
-            grep -E '(conda\.sh|conda activate|set_env\.sh|\.local/bin/env)' /root/.bashrc \
-              | sed 's#\$HOME\/\.local#/root\/\.local#g' >> "$HOME/.bash_profile" || true
-          fi
-          if [ -d /flagos/bin ]; then
-            echo 'case ":$PATH:" in *":/flagos/bin:"*) ;; *) export PATH="/flagos/bin:$PATH";; esac' >> "$HOME/.bash_profile"
-          fi
-          if [ "${{ matrix.platform }}" = "ascend" ]; then
-            ASCEND_WORK_PATH="${ASCEND_WORK_PATH:-/tmp/ascend_work/${GITHUB_RUN_ID:-manual}}"
-            mkdir -p "$ASCEND_WORK_PATH"
-            echo "ASCEND_WORK_PATH=$ASCEND_WORK_PATH" >> "$GITHUB_ENV"
-            {
-              echo 'export ASCEND_WORK_PATH="${ASCEND_WORK_PATH:-/tmp/ascend_work/${GITHUB_RUN_ID:-manual}}"'
-              echo 'mkdir -p "$ASCEND_WORK_PATH"'
-              for env_script in /usr/local/Ascend/ascend-toolkit/set_env.sh /usr/local/Ascend/nnal/atb/set_env.sh; do
-                [ -f "$env_script" ] && echo "source \"$env_script\" || true"
-              done
-              [ -f "$HOME/.bash_profile" ] && cat "$HOME/.bash_profile"
-            } > "$HOME/.bash_profile.tmp"
-            mv "$HOME/.bash_profile.tmp" "$HOME/.bash_profile"
-          fi
-
-      - name: Fix git safe directory
-        shell: bash --login -e -o pipefail {0}
-        run: |
-          if command -v git >/dev/null 2>&1; then
-            git config --global --add safe.directory "${GITHUB_WORKSPACE}"
-          fi
-
-      - name: install FlagGems-vllm into the vendor image
-        shell: bash --login -e -o pipefail {0}
-        env:
-          INSTALL_WITH_SETUP_SH: ${{ matrix.install_with_setup_sh }}
-          COMPILER: ${{ matrix.platform == 'nvidia' && 'triton' || matrix.platform == 'iluvatar' && 'keep' || 'flagtree' }}
-          SKIP_BACKEND_TEST_DEPS: "1"
-        run: |
-          python3 --version
-          command -v python3
-          if [[ -n "${https_proxy:-}${HTTPS_PROXY:-}${http_proxy:-}${HTTP_PROXY:-}" ]]; then
-            if ! python3 -c 'import urllib.request; urllib.request.urlopen("https://pypi.tuna.tsinghua.edu.cn/simple", timeout=3).close()' >/dev/null 2>&1 \
-                && env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
-                   python3 -c 'import urllib.request; urllib.request.urlopen("https://pypi.tuna.tsinghua.edu.cn/simple", timeout=3).close()' >/dev/null 2>&1; then
-              echo "[WARN] Configured HTTP(S) proxy is unreachable; unsetting proxy env for package install"
-              unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
-            fi
-          fi
-          best_index="$(python3 - <<'PY'
-          import urllib.request
-
-          for url in (
-              "https://pypi.tuna.tsinghua.edu.cn/simple",
-              "https://mirrors.aliyun.com/pypi/simple/",
-              "https://pypi.org/simple",
-          ):
-              try:
-                  urllib.request.urlopen(url, timeout=3).close()
-                  print(url)
-                  break
-              except Exception:
-                  pass
-          PY
-          )"
-          if [[ -n "${best_index}" ]]; then
-            export PIP_INDEX_URL="${best_index}"
-          fi
-          if [[ "${INSTALL_WITH_SETUP_SH}" == "true" ]]; then
-            # --no-venv keeps the image's torch and vLLM, uninstalls any old
-            # compiler/flag-gems first, installs only flag-gems, FlagTree (or
-            # Triton on NVIDIA), this repo, and missing lightweight helpers.
-            bash tools/setup.sh --no-venv --skip-smoke "${BACKEND}"
-          else
-            # The image already ships a vendor-patched torch/triton/vLLM stack
-            # (and normally flag-gems). Install the pinned wheel, this repo,
-            # and only missing pure-Python runtime/test deps without touching
-            # torch or vLLM, so
-            # we do not spend minutes upgrading preinstalled wheels like scipy.
-            pip_flags=(--disable-pip-version-check --no-build-isolation)
-            if [[ -n "${best_index}" ]]; then
-              pip_flags+=(--extra-index-url "${best_index}")
-            fi
-            system_pip_flags=()
-            if [ "$(python3 -c 'import os, sys, sysconfig; print(int(sys.prefix == getattr(sys, "base_prefix", sys.prefix) and os.path.exists(os.path.join(sysconfig.get_path("stdlib"), "EXTERNALLY-MANAGED"))))')" = "1" ]; then
-              system_pip_flags=(--break-system-packages)
-            fi
-            pip_flags+=("${system_pip_flags[@]}")
-            if ! python3 -c 'import setuptools.build_meta as m; assert hasattr(m, "build_editable")' >/dev/null 2>&1; then
-              python3 -m pip install "${pip_flags[@]}" "setuptools>=64,<82" wheel packaging
-            fi
-            bash tools/install_flag_gems.sh pip python3 "${system_pip_flags[@]}"
-            python3 -m pip install "${pip_flags[@]}" --no-deps -e .
-            missing_deps=()
-            while IFS= read -r pkg; do
-              [ -n "$pkg" ] && missing_deps+=("$pkg")
-            done < <(python3 - <<'PY'
-          import importlib.util
-
-          checks = [
-              ("packaging", "packaging"),
-              ("pybind11", "pybind11"),
-              ("yaml", "PyYAML>=6.0"),
-              ("sqlalchemy", "sqlalchemy>=1.4.31,<2.1"),
-              ("pytest", "pytest>=7.1.0"),
-              ("scipy", "scipy>=1.14,<1.18.0"),
-              ("einops", "einops>=0.6"),
-              ("distro", "distro>=1.9.0"),
-          ]
-          for mod, spec in checks:
-              if importlib.util.find_spec(mod) is None:
-                  print(spec)
-          PY
-            )
-            if [ "${#missing_deps[@]}" -gt 0 ]; then
-              python3 -m pip install "${pip_flags[@]}" "${missing_deps[@]}"
-            fi
-          fi
-
-      - name: check gpu availability
-        shell: bash --login -e -o pipefail {0}
-        env:
-          GPU_CHECK_SCRIPT: ${{ matrix.gpu_check_script }}
-        run: bash "${GPU_CHECK_SCRIPT}"
-
-      - name: run selected tests
-        shell: bash --login -e -o pipefail {0}
-        env: ${{ fromJSON(matrix.test_env) }}
-        run: |
-          python3 tools/run_ci_targets.py \
-            --backend "${BACKEND}" \
-            --capabilities .github/backend-capabilities.json
+    uses: ./.github/workflows/backend-test.yaml
+    with:
+      platform: ${{ matrix.platform }}
+      backend: ${{ matrix.backend }}
+      runner_labels_json: ${{ matrix.runner_labels_json }}
+      container_json: ${{ matrix.container_json }}
+      install_with_setup_sh: ${{ matrix.install_with_setup_sh }}
+      test_env_json: ${{ matrix.test_env }}
+      gpu_check_script: ${{ matrix.gpu_check_script }}
+      changed_files: ${{ needs.preprocess.outputs.targets }}
+      pr_id: ${{ needs.preprocess.outputs.pr_id }}
+      timeout_minutes: 60
+      observe_only: true
 
   # Gate job: the only check that should be required in branch protection.
   # Individual jobs above are skipped for many PRs (label- and path-gated), so
@@ -580,6 +411,7 @@ jobs:
       - preprocess
       - python-op
       - backend-tests
+      - vendor-container-tests
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -589,6 +421,7 @@ jobs:
           PREPROCESS_RESULT: ${{ needs.preprocess.result }}
           NVIDIA_RESULT: ${{ needs.python-op.result }}
           NON_NVIDIA_RESULT: ${{ needs.backend-tests.result }}
+          VENDOR_CONTAINER_RESULT: ${{ needs.vendor-container-tests.result }}
           SHOULD_RUN: ${{ needs.preprocess.outputs.should_run }}
           HAS_NON_NVIDIA_BACKENDS: >-
             ${{ needs.preprocess.outputs.has_non_nvidia_backends }}
@@ -636,3 +469,4 @@ jobs:
 
           check_lane_result python-op "${expect_nvidia}" "${NVIDIA_RESULT}"
           check_lane_result backend-tests "${expect_non_nvidia}" "${NON_NVIDIA_RESULT}"
+          echo "vendor-container-tests (observe-only): ${VENDOR_CONTAINER_RESULT:-skipped}"
