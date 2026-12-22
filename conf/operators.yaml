@@ -2410,10 +2410,10 @@ ops:
     - alpha: '5.4'
 - id: megagate
   description: |
-    Hopper TLE fusion of the BF16 router projection and model-specific
-    DeepSeek/Qwen top-k routing in one eager kernel launch.
+    Fuses the BF16 MoE router projection with model-specific top-k routing
+    on NVIDIA Hopper, Ascend, and T-Head PPU.
   for:
-    - None
+    - vllm.utils.deep_gemm.bf16_mega_gate
   labels:
     - fused
     - TLE

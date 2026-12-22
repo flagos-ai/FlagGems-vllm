@@ -694,6 +694,7 @@ elif _runtime.device.vendor_name == "thead":
     from flaggems_vllm.runtime.backend._thead.ops import (  # noqa: F811
         fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
         int8_einsum,
+        megagate,
         megapreattention,
         w8a8_block_int8_bmm,
     )
@@ -702,6 +703,7 @@ elif _runtime.device.vendor_name == "thead":
     __all__ += [
         "flash_attn_varlen_func_w8a8_int8",
         "int8_einsum",
+        "megagate",
         "megapreattention",
         "w8a8_block_int8_bmm",
     ]

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MegaGate benchmarks against native vLLM routing on Hopper and Ascend."""
+"""MegaGate benchmarks against native vLLM routing on Hopper, Ascend, and T-Head."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ import pytest
 import torch
 
 import flaggems_vllm
+from baseline.megagate import GATE_PROFILES, generate_gate_inputs, torch_megagate
 from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megagate.capabilities import (
     is_megagate_available,
 )
@@ -289,3 +290,23 @@ def test_megagate_latency(ascend_case, route):
         samples_ms=samples,
     )
     update_result(benchmark.op_name, report, merge_by_dtype=True)
+
+
+class PPUMegaGateBenchmark(base.Benchmark):
+    DEFAULT_SHAPES = [("dsv4-flash", 1028)]
+
+    def get_input_iter(self, dtype):
+        for profile, tokens in self.shapes:
+            args, kwargs = generate_gate_inputs(GATE_PROFILES[profile], tokens, "cuda")
+            yield (*args, kwargs)
+
+
+@pytest.mark.megagate
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "thead", reason="requires T-Head PPU")
+def test_megagate_perf():
+    PPUMegaGateBenchmark(
+        op_name="megagate_thead",
+        torch_op=torch_megagate,
+        gems_op=flaggems_vllm.megagate,
+        dtypes=[torch.bfloat16],
+    ).run()
