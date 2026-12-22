@@ -155,6 +155,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.mhc_shifted_post_pre import (
 from flaggems_vllm.runtime.backend._hygon.ops.moe_permute import moe_permute
 from flaggems_vllm.runtime.backend._hygon.ops.moe_unpermute import moe_unpermute
 from flaggems_vllm.runtime.backend._hygon.ops.pad_indexer_heads import pad_indexer_heads
+from flaggems_vllm.runtime.backend._hygon.ops.paged_scatter import paged_scatter_triton
 from flaggems_vllm.runtime.backend._hygon.ops.per_token_group_quant_fp8 import (
     SUPPORTED_FP8_DTYPE,
     per_token_group_quant_fp8,
@@ -274,6 +275,7 @@ __all__ = [
     "moe_permute",
     "moe_unpermute",
     "pad_indexer_heads",
+    "paged_scatter_triton",
     "per_token_group_quant_fp8",
     "persistent_topk",
     "ple_conv",
