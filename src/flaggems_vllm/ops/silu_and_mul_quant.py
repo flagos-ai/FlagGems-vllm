@@ -15,6 +15,7 @@
 """Fused SiLU-and-multiply followed by a per-tensor FP8 quantization."""
 
 import importlib
+import logging
 import os
 
 import torch
@@ -24,6 +25,8 @@ import triton.language as tl
 from flaggems_vllm.runtime import device as _runtime_device
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils.triton_lang_helper import HAS_FUSED_INT8_CAST, round_to_int8
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["silu_and_mul_quant", "silu_and_mul_quant_out"]
 
@@ -800,6 +803,7 @@ def silu_and_mul_quant(x, scale, out=None):
     Returns:
         The quantized tensor ``out``.
     """
+    logger.debug("GEMS SILU_AND_MUL_QUANT")
     if scale.numel() != 1 or scale.dim() > 1:
         raise ValueError(
             f"silu_and_mul_quant: scale must be per-tensor, got {tuple(scale.shape)}"
