@@ -445,6 +445,58 @@ def test_fused_moe_vs_ref(config, dtype):
     assert_moe_close(result, ref)
 
 
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "mthreads", reason="MUSA launch selection")
+@pytest.mark.parametrize("tokens", [2047, 2048, 3072, 3073, 8255, 8256, 16384, 16385])
+@pytest.mark.parametrize("down", [False, True])
+def test_mthreads_prefill_launch(monkeypatch, tokens, down):
+    import triton.language as tl
+
+    torch.manual_seed(0)
+    n, k = (3584, 512) if down else (1024, 3584)
+    opts = dict(device=device, dtype=torch.bfloat16)
+    a = torch.randn((tokens * 4 if down else tokens, k), **opts)
+    b = torch.randn((64, n, k), **opts) / k**0.5
+    logits = torch.randn(tokens, 64, device=device, dtype=torch.float32)
+    weights, ids = make_topk_routing(logits, 4, torch.bfloat16)
+    routing = flaggems_vllm.moe_align_block_size(ids, 128, 64)
+    config = dict(
+        BLOCK_SIZE_M=128,
+        BLOCK_SIZE_N=128,
+        BLOCK_SIZE_K=64,
+        GROUP_SIZE_M=1 if tokens < 8256 else 16,
+        SPLIT_K=1,
+        num_warps=8,
+        num_stages=3,
+    )
+
+    def launch(cfg):
+        original = cfg.copy()
+        out = torch.empty((tokens, 4, n), **opts)
+        flaggems_vllm.invoke_fused_moe_triton_kernel(
+            a,
+            b,
+            out,
+            None,
+            None,
+            weights if down else None,
+            *routing,
+            down,
+            1 if down else 4,
+            cfg,
+            tl.bfloat16,
+        )
+        assert cfg == original
+        return out
+
+    monkeypatch.delenv("FLAGGEMS_MUSA_MOE_TUNING", raising=False)
+    baseline = launch(config)
+    monkeypatch.setenv("FLAGGEMS_MUSA_MOE_TUNING", "1")
+    for cfg in (config, dict(config, num_stages=2)):
+        actual = launch(cfg)
+        torch.testing.assert_close(actual, baseline, rtol=0.025, atol=0.03)
+
+
 @pytest.fixture
 def plain_production_baseline():
     from benchmark import test_fused_moe as benchmark_plain
@@ -2724,3 +2776,30 @@ def test_metax_int8_decode_invalid_routes(monkeypatch):
     torch_device_fn.synchronize()
     assert torch.isfinite(all_invalid).all()
     torch.testing.assert_close(all_invalid, torch.zeros_like(all_invalid))
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "metax", reason="MetaX small-route alignment")
+@pytest.mark.parametrize("tokens", [1, 8, 32, 33])
+def test_metax_small_grouped_align_matches_ref(tokens):
+    torch.manual_seed(0)
+    experts, hidden_size, intermediate_size, topk = 64, 128, 32, 4
+    hidden_states = torch.randn(
+        tokens, hidden_size, device=device, dtype=torch.bfloat16
+    )
+    w1 = torch.randn(
+        experts,
+        intermediate_size * 2,
+        hidden_size,
+        device=device,
+        dtype=torch.bfloat16,
+    ) * (1.0 / hidden_size**0.5)
+    w2 = torch.randn(
+        experts, hidden_size, intermediate_size, device=device, dtype=torch.bfloat16
+    ) * (1.0 / intermediate_size**0.5)
+    gating = torch.randn(tokens, experts, device=device, dtype=torch.float32)
+    topk_weights, topk_ids = make_topk_routing(gating, topk, torch.bfloat16)
+    result = fused_experts_impl(hidden_states, w1, w2, topk_weights, topk_ids)
+    torch_device_fn.synchronize()
+    ref = torch_fused_moe_reference(hidden_states, w1, w2, topk_weights, topk_ids)
+    assert_moe_close(result, ref)
