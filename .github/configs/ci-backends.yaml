@@ -69,8 +69,7 @@ platforms:
     backend: hygon
     runner_labels: hygon-bw1000-1
     container_image: >-
-      harbor.sourcefind.cn:5443/hcu/admin/base/vllm:0.21.0-ubuntu22.04-dtk2604-py3.10
-    # Device flags follow the FlagOS `hygon-dtk2604` container profile.
+      harbor.sourcefind.cn:5443/hcu/admin/base/vllm:0.28.1-ubuntu22.04-dtk2610-py3.12
     container_options: >-
       --device /dev/kfd
       --device /dev/mkfd
