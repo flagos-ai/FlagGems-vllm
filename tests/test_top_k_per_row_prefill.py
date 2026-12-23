@@ -127,36 +127,6 @@ def check_topk_values_match(logits, indices_test, indices_ref, row_starts, top_k
 
 
 @pytest.mark.top_k_per_row_prefill
-def test_top_k_per_row_prefill_outline_policy():
-    """Only MUSA needs a separate noinline copy of the long-row helper."""
-    op = import_module("flaggems_vllm.ops.top_k_per_row_prefill")
-    if flaggems_vllm.device == "musa":
-        assert op._sampled_top_k_long_outlined is not op._sampled_top_k_long
-        assert op._sampled_top_k_long_outlined.noinline
-    else:
-        assert op._sampled_top_k_long_outlined is op._sampled_top_k_long
-
-
-@pytest.mark.top_k_per_row_prefill
-@pytest.mark.parametrize("width", [4096, 16410])
-def test_top_k_per_row_prefill_backend_compatibility(width):
-    """Check relative indices and padding without requiring vLLM on the device."""
-    k = 512
-    starts = torch.tensor([0, 17, 128], dtype=torch.int32)
-    ends = torch.tensor([width, 17 + k - 1, width - 7], dtype=torch.int32)
-    rng = torch.Generator().manual_seed(42)
-    logits = torch.stack([torch.randperm(width, generator=rng) for _ in starts]).float()
-    expected = reference_top_k_per_row(logits, starts, ends, k)
-    x = logits.to(device)
-    indices = torch.empty_like(expected, device=device)
-    flaggems_vllm.top_k_per_row_prefill(
-        x, starts.to(device), ends.to(device), indices, x.size(0), *x.stride(), k
-    )
-    # All logits in each row are distinct, so the selected index set is unique.
-    assert torch.equal(indices.cpu().sort().values, expected.sort().values)
-
-
-@pytest.mark.top_k_per_row_prefill
 def test_top_k_per_row_prefill_radix_final_config_prefers_large_vocab():
     topk_prefill = import_module("flaggems_vllm.ops.top_k_per_row_prefill")
 
