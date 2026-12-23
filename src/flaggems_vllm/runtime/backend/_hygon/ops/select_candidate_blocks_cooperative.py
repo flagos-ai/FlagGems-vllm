@@ -14,6 +14,7 @@
 
 """Exact row-prefix top-k for DeepSeek candidate-block scores on BW1000."""
 
+import logging
 from functools import lru_cache
 
 import torch
@@ -22,10 +23,41 @@ import triton.language as tl
 
 from flaggems_vllm.ops.cooperative_topk import _ordered_key
 from flaggems_vllm.ops.select_candidate_blocks_cooperative import (
+    AUTO_COOPERATIVE_MAX_ROWS,
+    RADIX_TOPK_WORKSPACE_SIZE,
+    SUPPORTED_K,
+    _check_inputs,
     _max_with_nan,
     _pick_score_tile,
-    _score_blocks,
+    supports_cooperative_candidates,
 )
+
+logger = logging.getLogger(__name__)
+
+
+@triton.jit
+def _score_blocks(
+    row_logits,
+    blocks,
+    end,
+    width,
+    stride_col,
+    BLOCK_SIZE: tl.constexpr,
+    BLOCK_POW2: tl.constexpr,
+):
+    offsets = tl.arange(0, BLOCK_POW2)
+    cols = blocks[:, None] * BLOCK_SIZE + offsets[None, :]
+    values = tl.load(
+        row_logits + cols * stride_col,
+        (offsets[None, :] < BLOCK_SIZE) & (cols < end) & (cols < width),
+        other=-float("inf"),
+    )
+    reduced = tl.reduce(values, 1, _max_with_nan)
+    # Pin the block holding the newest token.
+    reduced = tl.where(
+        (end > 0) & (blocks == (end - 1) // BLOCK_SIZE), float("inf"), reduced
+    )
+    return reduced
 
 
 @triton.jit(do_not_specialize=["width", "bound"])
@@ -89,9 +121,21 @@ def _score_kernel(
             # Target 2k survivors. Only a verified count in [k, 4k] permits
             # selection from the bounded buffer, independent of score distribution.
             if limit > 4 * K:
-                sample = tl.sort(reduced, descending=True)
-                sample_size = tl.minimum(limit, TILE)
-                rank = (2 * K * sample_size) // limit
+                # For long contiguous rows, sample two separated tiles to
+                # reduce underfill without doubling the sort width. Pairwise
+                # maxima roughly double the tail probability for sparse hits.
+                sample = reduced
+                rank = (2 * K * TILE) // limit
+                if FULL_TILES:
+                    if limit > 32 * K:
+                        mid = (limit // (2 * TILE)) * (TILE * 8)
+                        extra = tl.load(
+                            logits + row * stride_row + mid + tl.arange(0, TILE * 8)
+                        )
+                        other = tl.max(tl.reshape(extra, (TILE, 8)), 1)
+                        sample = tl.maximum(reduced, other)
+                        rank = (4 * K * TILE) // limit
+                sample = tl.sort(sample, descending=True)
                 pivot = tl.gather(sample, rank[None], axis=0).reshape(())
                 tl.store(state + row * 2, pivot.to(tl.int32, bitcast=True))
             tl.store(state + row * 2 + 1, 0)
@@ -251,9 +295,39 @@ def _launch(plan, kernel, grid, warps, *args):
         run(*args)
 
 
-def select_candidate_blocks_hygon(logits, ends, block_size, out, workspace, bound):
+def select_candidate_blocks_cooperative(
+    logits: torch.Tensor,
+    row_ends: torch.Tensor,
+    block_size: int,
+    out: torch.Tensor,
+    workspace: torch.Tensor | None = None,
+    max_seq_len: int | None = None,
+) -> None:
+    """Select candidate blocks on BW1000. max_seq_len bounds blocks per row."""
+    logger.debug("GEMS_HYGON SELECT_CANDIDATE_BLOCKS_COOPERATIVE")
+    _check_inputs(logits, row_ends, block_size, out)
     rows, width = logits.shape
     k = out.shape[1]
+    nblocks = triton.cdiv(width, block_size)
+    if not supports_cooperative_candidates(rows, nblocks, k):
+        raise NotImplementedError(
+            "select_candidate_blocks_cooperative supports 0 < rows <= "
+            f"{AUTO_COOPERATIVE_MAX_ROWS}, k in {SUPPORTED_K} and nblocks % 4 == 0; "
+            f"got rows={rows}, nblocks={nblocks}, k={k}"
+        )
+    if workspace is not None and (
+        workspace.dtype != torch.uint8
+        or workspace.numel() < RADIX_TOPK_WORKSPACE_SIZE
+        or workspace.device != logits.device
+    ):
+        raise ValueError(
+            "select_candidate_blocks_cooperative: workspace must be a uint8 buffer of "
+            f">= {RADIX_TOPK_WORKSPACE_SIZE} bytes on the logits device"
+        )
+
+    if max_seq_len is not None and max_seq_len < 0:
+        raise ValueError("max_seq_len must be a non-negative upper bound in blocks")
+    bound = nblocks if max_seq_len is None else min(nblocks, max_seq_len)
     direct = bound <= k
     sampled = bound > 8192
     scores = lengths = state = None
@@ -261,7 +335,7 @@ def select_candidate_blocks_hygon(logits, ends, block_size, out, workspace, boun
         # Live bounds change during decode. Per-call allocations are stream-safe
         # and avoid caching one score tensor for every distinct length.
         scores = torch.empty((rows, bound), device=logits.device, dtype=logits.dtype)
-        lengths = torch.empty((rows,), device=ends.device, dtype=ends.dtype)
+        lengths = torch.empty((rows,), device=row_ends.device, dtype=row_ends.dtype)
     if sampled:
         state = torch.empty((rows, 2), device=logits.device, dtype=torch.int32)
 
@@ -275,7 +349,7 @@ def select_candidate_blocks_hygon(logits, ends, block_size, out, workspace, boun
         and bound * 8 == width
         and logits.stride(0) == width
         and logits.data_ptr() % 16 == 0
-        and ends.data_ptr() % 16 == 0
+        and row_ends.data_ptr() % 16 == 0
         and out.data_ptr() % 16 == 0
     ):
         plan = _launch_plan(logits.device, rows, width, k)
@@ -285,7 +359,7 @@ def select_candidate_blocks_hygon(logits, ends, block_size, out, workspace, boun
         (tiles, rows),
         warps,
         logits,
-        ends,
+        row_ends,
         scores,
         lengths,
         out,

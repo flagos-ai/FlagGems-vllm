@@ -3393,17 +3393,16 @@ def _histogram_4096_topk(
             # TODO: adapt tie_handle and tie_handle_large in
             # https://github.com/vllm-project/vllm/blob/v0.34.0/csrc/topk_histogram_4096.cuh
             # now use _per_row_cta_final_radix_select for 4-pass 8bit radix select
-            # TIE_CAPACITY can differ from the scan mask width when TOPK is 2048.
-            tie_mask = tl.arange(0, TIE_CAPACITY) < num_equal
-            tie_ids = tl.load(s_tie_idx_ptr + tl.arange(0, TIE_CAPACITY), mask=tie_mask)
-            tl.store(s_cache_ptr + tl.arange(0, TIE_CAPACITY), tie_ids, mask=tie_mask)
+            mask = tl.arange(0, TIE_CAPACITY) < num_equal
+            tie_ids = tl.load(s_tie_idx_ptr + tl.arange(0, TIE_CAPACITY), mask=mask)
+            tl.store(s_cache_ptr + tl.arange(0, TIE_CAPACITY), tie_ids, mask=mask)
             tie_scores = tl.load(
-                s_tie_score_ptr + tl.arange(0, TIE_CAPACITY), mask=tie_mask
+                s_tie_score_ptr + tl.arange(0, TIE_CAPACITY), mask=mask
             )
             tl.store(
                 s_cache_ptr + TIE_CAPACITY + tl.arange(0, TIE_CAPACITY),
                 tie_scores.to(tl.uint32, bitcast=True),
-                mask=tie_mask,
+                mask=mask,
             )
             _per_row_cta_final_radix_select(
                 s_cache_ptr,  # hist_base_ptr
