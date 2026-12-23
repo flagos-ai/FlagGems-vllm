@@ -182,6 +182,19 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: bf16_paged_mqa_prefill_logits
+  description: Weighted BF16 paged MQA logits with per-query start and end
+    bounds and whole-page skipping on MetaX C550.
+  for:
+  - bf16_paged_mqa_prefill_logits
+  labels:
+  - fused
+  - Attention
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: bincount
   description: Count the frequency of each value in an array of non-negative integers.
   for:
@@ -857,6 +870,24 @@ ops:
   - Indexing
   stages:
   - beta: '0.3'
+- id: flash_attention_bsnd
+  description: 'Ascend BSND FlashAttention with pure Triton/TLE and custom CANN TLE
+    raw implementations (pure_tle, cann_fp32, cann_fp16_bm256).
+
+    Supports BF16/FP16, GQA, head_dim=128, non-causal and bottom-right causal
+    masking, optional per-head learnable_sink, and optional FP32 LSE output.
+    '
+  for:
+  - torch_npu.npu_fused_infer_attention_score_v2
+  labels:
+  - fused
+  - vLLM
+  - Ascend
+  - NoCPU
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '0.4.0'
 - id: flash_attention_forward
   description: Forward pass of FlashAttention computing scaled dot-product attention.
   for:
@@ -1245,18 +1276,18 @@ ops:
   stages:
   - beta: '5.4'
 - id: fused_kda_gate
-  description: 'KDA gate activation: softplus with the configured beta and threshold,
-    optional lower bound, scaled by the per-head A_log table and accumulated into
-    the supplied g_bias buffer. '
+  description: KDA gate activation with optional bias, softplus, and bounded sigmoid.
   for:
+  - fused_kda_gate
   - vllm.model_executor.layers.fla.ops.kda.fused_kda_gate
+  - vllm.models.glm5next.nvidia.ops.third_party.kda.kernels.fused_kda_gate
   labels:
   - fused
-  - FLA
+  - vLLM
   kind:
-  - Attention
+  - NeuralNetwork
   stages:
-  - alpha: '5.4'
+  - beta: '0.4'
 - id: fused_kda_gate_beta
   description: 'KDA gate and beta activation in one pass: softplus gate scaled by
     A_log plus the sigmoid of the raw beta logits, both written as FP32 tensors for
@@ -2289,6 +2320,28 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
+- id: lightning_attention
+  description: MiniMax causal linear attention prefill with FP32 KV snapshots every 256 tokens.
+  for:
+  - vllm.model_executor.layers.lightning_attn.lightning_attention
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.5'
+- id: lightning_attention_decode
+  description: MiniMax single-token decode with in-place updates to the selected KV cache slots.
+  for:
+  - vllm.model_executor.layers.lightning_attn.linear_decode_forward_triton
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.5'
 - id: lightning_indexer
   description: 'Triton/TLE TND Lightning Indexer for Ascend and Hygon, aligned
 
@@ -2432,10 +2485,28 @@ ops:
     - NeuralNetwork
   stages:
     - alpha: '5.4'
+- id: mega_mla
+  description: |
+    Single-kernel Ascend 910B FlagTree TLE implementation of the fused
+    DeepSeek-V4.1 MLA and DSA decode step: Q and KV projections, RMSNorm,
+    RoPE, window-cache update, sparse KV gather and attention with sink.
+  for:
+    - mega_mla
+  labels:
+    - fused
+    - TLE
+    - MLA
+    - DSA
+    - DeepSeekV4
+  kind:
+    - Attention
+  stages:
+    - alpha: '5.5'
 - id: megagate
   description: |
-    Hopper TLE fusion of the BF16 router projection and model-specific
-    DeepSeek/Qwen top-k routing in one eager kernel launch.
+    Fuses BF16 router projection and model-specific DeepSeek/Qwen top-k
+    routing in one kernel launch on NVIDIA Hopper (TLE) and Moore Threads
+    MP31 (TLE).
   for:
     - None
   labels:
@@ -2643,6 +2714,20 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '0.4.0'
+- id: mla_prefill
+  description: Multi-head Latent Attention prefill over ragged batches with distinct
+    qk and v head dimensions.
+  for:
+  - mla_prefill
+  labels:
+  - fused
+  - Attention
+  - MLA
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: moe_align_block_size
   description: Aligns token distribution across experts to the requested block size.
   for:

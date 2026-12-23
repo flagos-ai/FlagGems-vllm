@@ -51,6 +51,7 @@ from flaggems_vllm.runtime.backend._thead.ops.fused_deepseek_v4_kv_rope_insert i
 from flaggems_vllm.runtime.backend._thead.ops.fused_indexer_weight_scale import (
     fused_indexer_weight_scale,
 )
+from flaggems_vllm.runtime.backend._thead.ops.fused_kda_gate import fused_kda_gate
 from flaggems_vllm.runtime.backend._thead.ops.fused_kimi_k3_mla_decode_q_concat_kv_cache_insert import (
     fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
 )
@@ -89,6 +90,10 @@ from flaggems_vllm.runtime.backend._thead.ops.input_batch import (
     get_num_sampled_and_rejected,
 )
 from flaggems_vllm.runtime.backend._thead.ops.int8_einsum import int8_einsum
+from flaggems_vllm.runtime.backend._thead.ops.lightning_attention import (
+    lightning_attention,
+    lightning_attention_decode,
+)
 from flaggems_vllm.runtime.backend._thead.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._thead.ops.mamba_mixer2 import (
     mamba_mixer2,
@@ -149,6 +154,7 @@ __all__ = [
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
+    "fused_kda_gate",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
     "fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
@@ -166,12 +172,15 @@ __all__ = [
     "gemma_rms_norm",
     "get_num_sampled_and_rejected",
     "grouped_gemma_rmsnorm",
+    "hc_collapse",
     "hc_combine",
     "hc_combine_norm",
     "hc_gate_mix",
     "hc_silu",
     "indexer_k_quant_and_cache",
     "int8_einsum",
+    "lightning_attention",
+    "lightning_attention_decode",
     "mamba_mixer",
     "mamba_mixer2",
     "mamba_mixer2_forward",
@@ -228,6 +237,7 @@ from flaggems_vllm.runtime.backend._thead.ops.fused_inv_rope_fp8_quant import ( 
 from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe import (  # noqa: E402
     fused_marlin_moe,
 )
+from flaggems_vllm.runtime.backend._thead.ops.hc_collapse import hc_collapse
 from flaggems_vllm.runtime.backend._thead.ops.hc_combine import hc_combine
 from flaggems_vllm.runtime.backend._thead.ops.hc_combine_norm import hc_combine_norm
 from flaggems_vllm.runtime.backend._thead.ops.hc_gate_mix import hc_gate_mix

@@ -351,7 +351,10 @@ class RepositoryCiBackendsConfigTest(unittest.TestCase):
             json.loads(by_platform["mthreads"]["test_env"]),
             {"FLAGTREE_BACKEND": "mthreads"},
         )
-        self.assertEqual(json.loads(by_platform["hygon"]["test_env"]), {})
+        self.assertEqual(
+            json.loads(by_platform["hygon"]["test_env"]),
+            {"AMDGCN_USE_BUFFER_OPS": "0"},
+        )
 
     def test_every_platform_has_a_vendor_label(self):
         # Without a label a platform could only run through `ci/all-vendors`.
