@@ -14,6 +14,7 @@
 
 """Block scoring and exact refinement of the kth score bucket on MUSA."""
 
+import logging
 from functools import lru_cache
 
 import torch
@@ -21,11 +22,25 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.ops.cooperative_topk import _ordered_key
-from flaggems_vllm.ops.select_candidate_blocks_cooperative import _max_with_nan
-from flaggems_vllm.runtime.backend._mthreads.ops.cooperative_topk import (
-    _sum_matches,
-    tle,
+from flaggems_vllm.ops.select_candidate_blocks_cooperative import (
+    RADIX_TOPK_WORKSPACE_SIZE,
+    _check_inputs,
+    _max_with_nan,
 )
+from flaggems_vllm.ops.select_candidate_blocks_cooperative import (
+    select_candidate_blocks_cooperative as _generic_select,
+)
+from flaggems_vllm.ops.select_candidate_blocks_cooperative import (
+    supports_cooperative_candidates,
+)
+from flaggems_vllm.runtime.backend._mthreads.ops.cooperative_topk import HAS_TLE, tle
+
+if HAS_TLE:
+    from flaggems_vllm.runtime.backend._mthreads.ops.cooperative_topk import (
+        _sum_matches,
+    )
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -238,9 +253,37 @@ def _launch(plan, kernel, grid, warps, *args):
         run(*args)
 
 
-def select_candidate_blocks_mthreads(logits, ends, out, workspace):
+def select_candidate_blocks_cooperative(
+    logits: torch.Tensor,
+    row_ends: torch.Tensor,
+    block_size: int,
+    out: torch.Tensor,
+    workspace: torch.Tensor | None = None,
+) -> None:
+    """Select candidate blocks on MUSA, preserving the generic input contract."""
+    logger.debug("GEMS_MTHREADS SELECT_CANDIDATE_BLOCKS_COOPERATIVE")
+    _check_inputs(logits, row_ends, block_size, out)
     rows, k = out.shape
     width = logits.shape[1] // 8
+    if not (
+        HAS_TLE
+        and block_size == 8
+        and logits.is_contiguous()
+        and logits.shape[1] % (512 * 8) == 0
+        and width > 4 * k
+        and supports_cooperative_candidates(rows, width, k)
+    ):
+        return _generic_select(logits, row_ends, block_size, out, workspace)
+    if workspace is not None and (
+        workspace.dtype != torch.uint8
+        or workspace.numel() < RADIX_TOPK_WORKSPACE_SIZE
+        or workspace.device != logits.device
+    ):
+        raise ValueError(
+            "select_candidate_blocks_cooperative: workspace must be a uint8 buffer of "
+            f">= {RADIX_TOPK_WORKSPACE_SIZE} bytes on the logits device"
+        )
+    ends = row_ends
     # Thin batches need more CTAs per row to saturate S5000.
     parts = 64 if rows <= 4 else 32
     cap = 256
