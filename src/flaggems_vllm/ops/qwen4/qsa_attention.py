@@ -46,7 +46,12 @@ def qsa_sparse_triton_launch_config(
     return 16, 4, 2
 
 
-def qsa_sparse_pipeline_launch(num_stages: int) -> dict:
+# Largest SPLIT_TOPK (tokens per split) of the split kernel for which a T-Head
+# PPU keeps the merged token-id loads; see qsa_sparse_pipeline_launch().
+_QSA_PPU_SPLIT_MERGE_MAX_TOKENS = 128
+
+
+def qsa_sparse_pipeline_launch(num_stages: int, split_topk: int | None = None) -> dict:
     """Launch options of the sparse-QSA kernels for the FlagTree pipeliner.
 
     The token ids of the top-k loop are read in three layouts and only one copy
@@ -54,7 +59,22 @@ def qsa_sparse_pipeline_launch(num_stages: int) -> dict:
     (``pipeline_merge_loads="any"``) removes two global reads per iteration
     (measured on H20, B 1-256, top-k 256/2048). Only the measured
     configuration (``num_stages == 3``) is changed.
+
+    A T-Head PPU runs this kernel at ``num_stages == 2`` and the merge pays for
+    itself there as well: on PPU-ZW810E the single-CTA kernel is 7.5-16.3%
+    faster on every measured shape, and the split kernel is 30-47% faster at
+    top-k 513 (split_topk 65). A long split loop (split_topk 257, top-k 2051)
+    loses 4-7% when 1-8 rows leave the device latency-bound, so the split
+    kernel keeps the compiler default past ``split_topk`` 128. ``split_topk``
+    is ``None`` for the single-CTA kernel.
     """
+    if runtime_device.vendor_name == "thead":
+        if split_topk is not None and split_topk > _QSA_PPU_SPLIT_MERGE_MAX_TOKENS:
+            return dict(num_stages=num_stages)
+        return dict(
+            num_stages=num_stages,
+            **pipeline_options(pipeline_merge_loads="any"),
+        )
     if num_stages == 3:
         options = pipeline_options(pipeline_merge_loads="any")
         if options:
@@ -643,7 +663,7 @@ def _qsa_sparse_paged_attention_split(
         BLOCK_D=block_d,
         SKIP_EMPTY_TILES=_qsa_skip_empty_tiles(logical_indices, k_cache, block_table),
         num_warps=num_warps,
-        **qsa_sparse_pipeline_launch(num_stages),
+        **qsa_sparse_pipeline_launch(num_stages, split_topk=split_topk),
     )
     _qsa_sparse_paged_gqa_split_reduce_kernel[(q.shape[0], q.shape[1])](
         partial_output,

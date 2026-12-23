@@ -378,6 +378,83 @@ def ring(request, monkeypatch):
 
 
 @pytest.mark.flash_mla_sparse_fwd
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "metax" or not torch.cuda.is_available(),
+    reason="MetaX C550 required",
+)
+@pytest.mark.parametrize(
+    "rows,with_sink,with_length",
+    [(1, False, False), (7, True, True)],
+)
+def test_flash_mla_sparse_fwd_metax_hq8_decode(rows, with_sink, with_length):
+    device = flaggems_vllm.device
+    if "c550" not in torch.cuda.get_device_name(device).lower():
+        pytest.skip("MetaX C550 required")
+    from flaggems_vllm.runtime.backend._metax.ops import flash_mla_sparse_fwd
+
+    assert flaggems_vllm.flash_mla_sparse_fwd is flash_mla_sparse_fwd
+    generator = torch.Generator(device).manual_seed(542)
+    q = torch.randn(
+        (rows, 8, 576), device=device, dtype=torch.bfloat16, generator=generator
+    )
+    kv = torch.randn((768, 1, 576), device=device, dtype=q.dtype, generator=generator)
+    indices = torch.randint(
+        kv.shape[0],
+        (rows, 1, 2048),
+        device=device,
+        dtype=torch.int32,
+        generator=generator,
+    )
+    indices[..., 31:64] = -1
+    indices[..., 64] = kv.shape[0]
+    sink = None
+    if with_sink:
+        sink = torch.tensor(
+            [-torch.inf, 1.0, torch.inf, -10.0, 0.0, 3.0, 4.0, 8.0], device=device
+        )
+    length = None
+    if with_length:
+        length = torch.full((rows,), 1541, device=device, dtype=torch.int32)
+        length[1] = 0
+        indices[2].fill_(-1)
+
+    def check(outputs):
+        expected = FlashmlaSparseTestKit.torch_flash_mla_sparse_fwd(
+            rows,
+            kv.shape[0],
+            8,
+            1,
+            576,
+            2048,
+            q.cpu(),
+            kv.cpu(),
+            indices.cpu(),
+            0.0625,
+            512,
+            sink.cpu() if with_sink else None,
+            length.cpu() if with_length else None,
+        )
+        out, maximum, lse = (tensor.cpu() for tensor in outputs)
+        torch.testing.assert_close(out, expected[0], atol=0.01, rtol=0.01)
+        torch.testing.assert_close(maximum, expected[1], atol=1e-4, rtol=1e-5)
+        torch.testing.assert_close(lse, expected[2], atol=1e-4, rtol=1e-5)
+
+    op = flaggems_vllm.flash_mla_sparse_fwd
+    args = q, kv, indices, 0.0625, 512, sink, length
+    check(op(*args))
+    if rows == 7:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = op(*args)
+        q.neg_()
+        length[1] = 75
+        length[-1] = 0
+        indices.copy_(indices.flip(-1))
+        graph.replay()
+        check(output)
+
+
+@pytest.mark.flash_mla_sparse_fwd
 @pytest.mark.parametrize("param", FlashmlaSparseTestKit.get_correctness_test_params())
 def test_flashmla_sparse(param, ring):
     """Sparse MLA forward propagation test"""
@@ -552,6 +629,38 @@ def test_flash_mla_sparse_large_kv_offset(monkeypatch):
             result.fill_(float("nan"))
         graph.replay()
         check(outputs, swapped)
+
+
+@pytest.mark.flash_mla_sparse_fwd
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="requires MetaX C550")
+@pytest.mark.parametrize("num_queries", [1, 128])
+def test_flash_mla_sparse_fwd_metax_c550(num_queries):
+    op = flaggems_vllm.flash_mla_sparse_fwd
+    assert op.supports_metax_c550()
+    device = flaggems_vllm.device
+    generator = torch.Generator(device=device).manual_seed(42)
+    q = torch.randn(
+        (num_queries, 64, 576), dtype=torch.bfloat16, device=device, generator=generator
+    )
+    kv = torch.randn(
+        (512, 1, 576), dtype=torch.bfloat16, device=device, generator=generator
+    )
+    indices = torch.full((num_queries, 1, 2048), -1, dtype=torch.int32, device=device)
+    indices[..., :128] = torch.arange(128, device=device)
+    lengths = torch.full((num_queries,), 65, dtype=torch.int32, device=device)
+    if num_queries > 1:
+        lengths[-1] = 0
+    sinks = torch.linspace(-2, 2, 64, dtype=torch.float32, device=device)
+    scale = 576**-0.5
+    actual = op(q, kv, indices, scale, attn_sink=sinks, topk_length=lengths)
+    expected = FlashmlaSparseTestKit.torch_flash_mla_sparse_fwd(
+        num_queries, 512, 64, 1, 576, 2048, q, kv, indices, scale, 512, sinks, lengths
+    )
+    flaggems_vllm.testing.assert_close(
+        actual[0], expected[0], torch.bfloat16, atol=1e-2
+    )
+    for result, reference in zip(actual[1:], expected[1:]):
+        flaggems_vllm.testing.assert_close(result, reference, torch.float32, atol=1e-4)
 
 
 @pytest.mark.flash_mla_sparse_fwd
