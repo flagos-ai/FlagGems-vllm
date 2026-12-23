@@ -3231,6 +3231,9 @@ gather_and_maybe_dequant_cache:
   - META: {BLOCK_T: 8, BLOCK_D: 256}
     num_warps: 8
     num_stages: 1
+  - META: {BLOCK_T: 8, BLOCK_D: 256}
+    num_warps: 4
+    num_stages: 1
   - META: {BLOCK_T: 16, BLOCK_D: 64}
     num_warps: 4
     num_stages: 1
@@ -3242,6 +3245,9 @@ gather_and_maybe_dequant_cache:
     num_stages: 1
   - META: {BLOCK_T: 16, BLOCK_D: 256}
     num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_T: 16, BLOCK_D: 256}
+    num_warps: 4
     num_stages: 1
   - META: {BLOCK_T: 32, BLOCK_D: 64}
     num_warps: 8

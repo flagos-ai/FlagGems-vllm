@@ -55,13 +55,12 @@ _AUTO_NAMES = ("auto", "float16", "bfloat16")
     configs=runtime.get_tuned_config("gather_and_maybe_dequant_cache"),
     key=["num_tokens", "num_reqs", "ENTRY_SIZE", "KV_DTYPE", "HAS_SEQ_STARTS"],
     strategy=["log", "log", "default", "default", "default"],
-    cache_version="gather-and-maybe-dequant-cache-v3",
+    cache_version="gather-and-maybe-dequant-cache-v4",
 )
 @triton.jit(
     do_not_specialize=[
         "num_reqs",
         "num_tokens",
-        "block_size",
         "block_table_stride",
         "num_blocks",
     ]
@@ -75,7 +74,7 @@ def _gather_and_maybe_dequant_cache_kernel(
     scale_ptr,
     num_reqs,
     num_tokens,
-    block_size,
+    block_size: tl.constexpr,
     block_table_stride,
     cache_block_stride,
     cache_entry_stride,
@@ -139,27 +138,71 @@ def _gather_and_maybe_dequant_cache_kernel(
     cols = tl.arange(0, BLOCK_D)
     if KV_DTYPE != 0:
         scale_value = tl.load(scale_ptr)
-    for col_start in tl.static_range(0, ENTRY_SIZE, BLOCK_D):
-        col = col_start + cols
-        mask = copy_valid[:, None] & (col < ENTRY_SIZE)[None, :]
-        values = tl.load(
-            src_cache_ptr + src_base[:, None] + col[None, :],
-            mask=mask,
-            other=0,
-        )
+    # The tuned BLOCK_D=256 tiles span two or three column chunks.  Issue all
+    # chunk loads before the first store so their global-memory latency
+    # overlaps instead of being serialized by the load -> dequant -> store
+    # sequence of each iteration.  Other BLOCK_D values keep the generic loop.
+    if BLOCK_D == 256:
+        c0 = tl.arange(0, 256)
+        c1 = 256 + c0
+        c2 = 512 + c0
+        m0 = copy_valid[:, None] & (c0 < 256)[None, :]
+        m1 = copy_valid[:, None] & (c1 < ENTRY_SIZE)[None, :]
+        m2 = copy_valid[:, None] & (c2 < ENTRY_SIZE)[None, :]
+        v0 = tl.load(src_cache_ptr + src_base[:, None] + c0[None, :], mask=m0, other=0)
+        if ENTRY_SIZE > 256:
+            v1 = tl.load(
+                src_cache_ptr + src_base[:, None] + c1[None, :], mask=m1, other=0
+            )
+        if ENTRY_SIZE > 512:
+            v2 = tl.load(
+                src_cache_ptr + src_base[:, None] + c2[None, :], mask=m2, other=0
+            )
         if KV_DTYPE == 1:
-            values = values.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-            values = values * scale_value
-            values = values.to(dst_ptr.dtype.element_ty)
+            v0 = v0.to(tl.float8e4nv, bitcast=True).to(tl.float32) * scale_value
+            if ENTRY_SIZE > 256:
+                v1 = v1.to(tl.float8e4nv, bitcast=True).to(tl.float32) * scale_value
+            if ENTRY_SIZE > 512:
+                v2 = v2.to(tl.float8e4nv, bitcast=True).to(tl.float32) * scale_value
         elif KV_DTYPE == 2:
-            values = values.to(tl.float8e5, bitcast=True).to(tl.float32)
-            values = values * scale_value
-            values = values.to(dst_ptr.dtype.element_ty)
-        tl.store(
-            dst_ptr + dst_base[:, None] + col[None, :],
-            values,
-            mask=mask,
-        )
+            v0 = v0.to(tl.float8e5, bitcast=True).to(tl.float32) * scale_value
+            if ENTRY_SIZE > 256:
+                v1 = v1.to(tl.float8e5, bitcast=True).to(tl.float32) * scale_value
+            if ENTRY_SIZE > 512:
+                v2 = v2.to(tl.float8e5, bitcast=True).to(tl.float32) * scale_value
+        if KV_DTYPE != 0:
+            v0 = v0.to(dst_ptr.dtype.element_ty)
+            if ENTRY_SIZE > 256:
+                v1 = v1.to(dst_ptr.dtype.element_ty)
+            if ENTRY_SIZE > 512:
+                v2 = v2.to(dst_ptr.dtype.element_ty)
+        tl.store(dst_ptr + dst_base[:, None] + c0[None, :], v0, mask=m0)
+        if ENTRY_SIZE > 256:
+            tl.store(dst_ptr + dst_base[:, None] + c1[None, :], v1, mask=m1)
+        if ENTRY_SIZE > 512:
+            tl.store(dst_ptr + dst_base[:, None] + c2[None, :], v2, mask=m2)
+    else:
+        for col_start in tl.static_range(0, ENTRY_SIZE, BLOCK_D):
+            col = col_start + cols
+            mask = copy_valid[:, None] & (col < ENTRY_SIZE)[None, :]
+            values = tl.load(
+                src_cache_ptr + src_base[:, None] + col[None, :],
+                mask=mask,
+                other=0,
+            )
+            if KV_DTYPE == 1:
+                values = values.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+                values = values * scale_value
+                values = values.to(dst_ptr.dtype.element_ty)
+            elif KV_DTYPE == 2:
+                values = values.to(tl.float8e5, bitcast=True).to(tl.float32)
+                values = values * scale_value
+                values = values.to(dst_ptr.dtype.element_ty)
+            tl.store(
+                dst_ptr + dst_base[:, None] + col[None, :],
+                values,
+                mask=mask,
+            )
 
 
 def _kv_cache_data_type(
