@@ -13,9 +13,6 @@
 # limitations under the License.
 
 
-from flaggems_vllm.runtime.backend._ascend.FLA.chunk_kda_fwd_intra import (
-    chunk_kda_fwd_intra,
-)
 from flaggems_vllm.runtime.backend._ascend.ops.add_rms_norm import add_rms_norm
 from flaggems_vllm.runtime.backend._ascend.ops.bad_words import apply_bad_words
 from flaggems_vllm.runtime.backend._ascend.ops.batch_shard import gather_sampler_output
@@ -28,6 +25,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.causal_conv1d_update import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.chunk_gated_delta_rule_fwd import (
     chunk_gated_delta_rule_fwd,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.chunk_kda_fwd_intra import (
+    chunk_kda_fwd_intra,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.compress_norm_mrope import (
     qwen4_compress_norm_mrope_store_groups,

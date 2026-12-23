@@ -9,12 +9,9 @@ import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm.ops.FLA.chunk_kda_fwd_intra import (
-    _chunk_kda_fwd_intra_reference,
-    _validate_intra,
-)
 from flaggems_vllm.ops.FLA.index import prepare_chunk_indices
 from flaggems_vllm.ops.FLA.solve_tril import solve_tril
+from flaggems_vllm.utils.kda_intra import portable_kda_intra, validate_kda_intra
 
 logger = logging.getLogger(__name__)
 
@@ -303,7 +300,9 @@ def chunk_kda_fwd_intra(
 ):
     """MetaX fast path for the shared pre-WY API (both outputs in q.dtype)."""
     logger.debug("GEMS_METAX CHUNK_KDA_FWD_INTRA")
-    hv = _validate_intra(q, k, gk, beta, scale, cu_seqlens, chunk_indices, chunk_size)
+    hv = validate_kda_intra(
+        q, k, gk, beta, scale, cu_seqlens, chunk_indices, chunk_size
+    )
     b, t, _, dk = q.shape
     scale = dk**-0.5 if scale is None else float(scale)
     with torch.cuda.device(q.device):
@@ -317,13 +316,13 @@ def chunk_kda_fwd_intra(
             and max(gk.numel(), b * t * hv * chunk_size) < 2**31
         )
         if not supported:
-            return _chunk_kda_fwd_intra_reference(
+            return portable_kda_intra(
                 q, k, gk, beta, scale, cu_seqlens, chunk_size, chunk_indices
             )
         # A single 64-row head does not amortize the serial FP32 inverse
         # branch on C550. The portable pipeline has lower worst-case latency.
         if chunk_size == 64 and b * t * hv <= 64:
-            return _chunk_kda_fwd_intra_reference(
+            return portable_kda_intra(
                 q, k, gk, beta, scale, cu_seqlens, chunk_size, chunk_indices
             )
         if cu_seqlens is not None and chunk_indices is None:

@@ -9,12 +9,9 @@ import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm.ops.FLA.chunk_kda_fwd_intra import (
-    _chunk_kda_fwd_intra_reference,
-    _validate_intra,
-)
 from flaggems_vllm.ops.FLA.index import prepare_chunk_indices
 from flaggems_vllm.ops.FLA.triton_ops_helper import exp2
+from flaggems_vllm.utils.kda_intra import portable_kda_intra, validate_kda_intra
 
 try:
     import triton.language.extra.cann.extension as al
@@ -621,7 +618,7 @@ def _packed_mix_intra(q, k, gk, beta, scale, cu_seqlens, chunk_size, chunk_indic
     return aqk, inv
 
 
-def chunk_kda_fwd_intra(
+def launch_kda_intra(
     q,
     k,
     gk=None,
@@ -633,8 +630,7 @@ def chunk_kda_fwd_intra(
     safe_gate=False,
 ):
     """910B fast path for the public pre-WY KDA intra operation."""
-    logger.debug("GEMS_ASCEND CHUNK_KDA_FWD_INTRA")
-    _validate_intra(q, k, gk, beta, scale, cu_seqlens, chunk_indices, chunk_size)
+    validate_kda_intra(q, k, gk, beta, scale, cu_seqlens, chunk_indices, chunk_size)
     scale = q.shape[-1] ** -0.5 if scale is None else float(scale)
     with torch.npu.device(q.device):
         if _can_mix(q, gk, beta, cu_seqlens, chunk_indices, chunk_size):
@@ -649,6 +645,6 @@ def chunk_kda_fwd_intra(
                 if result is not None:
                     logger.debug("GEMS_ASCEND KDA INTRA MIX PACKED")
                     return result
-        return _chunk_kda_fwd_intra_reference(
+        return portable_kda_intra(
             q, k, gk, beta, scale, cu_seqlens, chunk_size, chunk_indices
         )

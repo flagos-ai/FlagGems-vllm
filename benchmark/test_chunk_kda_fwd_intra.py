@@ -15,7 +15,7 @@ import torch
 
 import flaggems_vllm as gems
 from benchmark.base import Benchmark
-from flaggems_vllm.ops.FLA.chunk_kda_fwd_intra import _chunk_kda_fwd_intra_reference
+from flaggems_vllm.utils.kda_intra import portable_kda_intra
 from tests.test_FLA.test_chunk_kda_fwd_intra import make_inputs, reference_tiles
 
 # FLA serving shapes, a grouped-head workload, and packed/short boundary cases.
@@ -125,7 +125,7 @@ def portable_intra_baseline(
     q, k, gk, beta, scale, chunk_size=64, cu_seqlens=None, chunk_indices=None
 ):
     # Dispatching the public entry here would benchmark the backend against itself.
-    return _chunk_kda_fwd_intra_reference(
+    return portable_kda_intra(
         q, k, gk, beta, scale, cu_seqlens, chunk_size, chunk_indices
     )
 

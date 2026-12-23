@@ -175,7 +175,7 @@ def test_metax_grouped_packed_fast_path(monkeypatch, chunk_size, k, lengths):
     def unexpected_fallback(*args, **kwargs):
         pytest.fail("supported MetaX workload reached the portable path")
 
-    monkeypatch.setattr(backend, "_chunk_kda_fwd_intra_reference", unexpected_fallback)
+    monkeypatch.setattr(backend, "portable_kda_intra", unexpected_fallback)
     args, kwargs = make_inputs(
         1, sum(lengths), 2, 4, k, torch.bfloat16, chunk_size, lengths
     )
