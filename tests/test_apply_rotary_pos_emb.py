@@ -397,13 +397,41 @@ def test_apply_rotary_pos_emb__ascend_tv_mixed_dtype_sequence():
 
 
 @pytest.mark.apply_rotary_pos_emb
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_apply_rotary_pos_emb_inplace_batched_neox(dtype, index_dtype):
+    device = flaggems_vllm.device
+    # Reuse the launch configuration with fresh Q/K, positions and tables.
+    for _ in range(2):
+        q = torch.randn((4, 128, 8, 64), dtype=dtype, device=device)
+        k = torch.randn((4, 128, 1, 64), dtype=dtype, device=device)
+        cache = torch.randn((257, 64), dtype=dtype, device=device)
+        cos, sin = cache.chunk(2, dim=-1)
+        positions = torch.randint(0, 257, (4, 128), device=device, dtype=index_dtype)
+        expected = _torch_apply_rotary_pos_emb(
+            *(utils.to_reference(t, True) for t in (q, k, cos, sin)),
+            utils.to_reference(positions),
+        )
+        actual = flaggems_vllm.apply_rotary_pos_emb(
+            q, k, cos, sin, positions, inplace=True
+        )
+        for result, original, ref in zip(actual, (q, k), expected):
+            assert result.data_ptr() == original.data_ptr()
+            utils.gems_assert_close(original, ref, dtype)
+
+
+@pytest.mark.apply_rotary_pos_emb
 @pytest.mark.parametrize("tokens", [1, 8, 33, 256, 257, 2048])
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
-def test_apply_rotary_pos_emb_interleaved_views(tokens, index_dtype):
+@pytest.mark.parametrize("inplace", [False, True])
+def test_apply_rotary_pos_emb_interleaved_views(tokens, index_dtype, inplace):
     device = flaggems_vllm.device
     dtype = torch.bfloat16
-    q = torch.randn((tokens, 16, 192), device=device, dtype=dtype)[..., 128:]
-    k = torch.randn((tokens, 1344), device=device, dtype=dtype)[:, -64:].unsqueeze(1)
+    q_proj = torch.randn((tokens, 16, 192), device=device, dtype=dtype)
+    k_proj = torch.randn((tokens, 1344), device=device, dtype=dtype)
+    q = q_proj[..., 128:]
+    k = k_proj[:, -64:].unsqueeze(1)
+    padding = q_proj[..., :128].clone(), k_proj[:, :-64].clone()
     cache = torch.rand((257, 64), device=device, dtype=dtype)
     cos, sin = cache.chunk(2, dim=1)
     positions = torch.arange(tokens, device=device, dtype=index_dtype).flip(0) % 257
@@ -413,10 +441,18 @@ def test_apply_rotary_pos_emb_interleaved_views(tokens, index_dtype):
         utils.to_reference(positions),
         True,
     )
-    actual = flaggems_vllm.apply_rotary_pos_emb(q, k, cos, sin, positions, True)
+    actual = flaggems_vllm.apply_rotary_pos_emb(
+        q, k, cos, sin, positions, True, inplace=inplace
+    )
+    assert torch.equal(q_proj[..., :128], padding[0])
+    assert torch.equal(k_proj[:, :-64], padding[1])
     for x, y, original, saved in zip(actual, expected, (q, k), before):
         assert x.shape == original.shape and x.dtype == dtype
-        assert torch.equal(original, saved)
+        if inplace:
+            assert x.data_ptr() == original.data_ptr()
+            assert torch.equal(x, original)
+        else:
+            assert torch.equal(original, saved)
         utils.gems_assert_close(x, y, dtype)
 
 
