@@ -40,9 +40,13 @@ Output rows are unsorted and ``-1`` padding may sit anywhere; consumers treat
 each row as a set.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # vLLM: vllm/model_executor/layers/indexer_topk.py
 RADIX_TOPK_WORKSPACE_SIZE = 1024 * 1024
@@ -261,6 +265,7 @@ def select_candidate_blocks_cooperative(
             ``RADIX_TOPK_WORKSPACE_SIZE`` bytes (vLLM passes the workspace
             manager's buffer). Allocated when omitted.
     """
+    logger.debug("GEMS SELECT_CANDIDATE_BLOCKS_COOPERATIVE")
     _check_inputs(logits, row_ends, block_size, out)
     rows, width = logits.shape
     k = out.shape[1]
@@ -280,6 +285,25 @@ def select_candidate_blocks_cooperative(
             "select_candidate_blocks_cooperative: workspace must be a uint8 buffer of "
             f">= {RADIX_TOPK_WORKSPACE_SIZE} bytes on the logits device"
         )
+
+    import flaggems_vllm
+
+    vendor = getattr(flaggems_vllm, "vendor_name", None)
+    if (
+        vendor == "mthreads"
+        and block_size == 8
+        and logits.is_contiguous()
+        and width % (512 * 8) == 0
+        and nblocks > 4 * k
+    ):
+        from flaggems_vllm.runtime.backend._mthreads.ops.cooperative_topk import HAS_TLE
+
+        if HAS_TLE:
+            from flaggems_vllm.runtime.backend._mthreads.ops.select_candidate_block_topk import (
+                select_candidate_blocks_mthreads,
+            )
+
+            return select_candidate_blocks_mthreads(logits, row_ends, out, workspace)
 
     scores, lengths = _get_scratch(rows, nblocks, logits.device)
 
@@ -311,9 +335,7 @@ def select_candidate_blocks_cooperative(
         )
     # Rows of at most k blocks take all of them and pad with -1. nblocks bounds
     # every row's length (lengths <= nblocks by construction).
-    import flaggems_vllm
-
-    if getattr(flaggems_vllm, "vendor_name", None) == "metax":
+    if vendor == "metax":
         # MetaX: persistent_topk cooperative path needs TLE shared-memory atomics
         # the metax FlagTree build cannot compile, so use the local pure-Triton
         # radix select, which emits only valid ids + -1 padding (no finalize).

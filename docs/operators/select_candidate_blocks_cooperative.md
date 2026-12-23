@@ -182,3 +182,23 @@ Notes:
   the `cooperative_topk` fallback keeps finalize.
 - Tuned and measured on H20 (SM90); other NVIDIA arches use the same paths but
   are not separately tuned.
+
+## Moore Threads MTT S5000
+
+On MUSA with FlagTree TLE, contiguous FP32 rows with eight-token blocks,
+a padded width divisible by 4096 and more than 4 × k padded blocks use a
+partitioned histogram. Other layouts retain the existing dispatch. Each
+partition scores complete tiles and masks the live tail. Rows with at most
+k live blocks write their IDs and padding directly.
+
+Each row uses 64 partitions for batches of up to four rows and 32 otherwise.
+These fixed S5000 settings balance parallelism against the cost of merging
+histograms. The four kernels share the partition layout. The host caches
+compiled launchers for aligned buffers, keyed by device, rows, width and k.
+Each invocation supplies its own tensors and uses the current stream.
+
+Only scores in the bucket containing the kth element require exact ranking.
+Up to 256 entries are compared by ordered FP32 key, preferring newer IDs for
+ties. Larger buckets use four radix passes over the live prefix. The latter
+path can be slower for heavily tied or skewed inputs. Negative infinity
+produces padding even when an entire block is masked.
