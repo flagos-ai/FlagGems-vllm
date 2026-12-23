@@ -135,6 +135,10 @@ EXPLICIT_SOURCE_TO_TESTS = {
         source: ["tests/test_lightning_attention.py"]
         for source in MTHREADS_LIGHTNING_ATTENTION_SOURCES
     },
+    # The Ascend gate-beta override is covered by the shared KDA suite.
+    "src/flaggems_vllm/runtime/backend/_ascend/FLA/fused_kda_gate_beta.py": [
+        "tests/test_FLA/test_chunk_kda.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/_dsv41_o_proj_prefill.py": [
         "tests/test_dsv41_o_proj.py",
     ],
