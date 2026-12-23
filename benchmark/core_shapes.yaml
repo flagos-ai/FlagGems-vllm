@@ -906,6 +906,16 @@ swiglu:
     - [15000, 2048]
   shape_desc: "M, 2H (last dim is split in half)"
 
+silu_and_mul_dynamic_int8_quant:
+  shapes:
+    - [69, 256]
+    - [69, 2304]
+    - [451, 256]
+    - [451, 2304]
+    - [2048, 256]
+    - [2048, 2304]
+  shape_desc: "tokens, width of one SwiGLU projection"
+
 flash_attn_varlen_func_w8a8:
   # Hygon comprehensive adds these Qwen3.6-35B-A3B cases (FlagOSTune 0773f8e4) to the shared PPU core.
   shape_desc: "Q heads, KV heads, head size, groups of [request count, Q length, KV length]"
