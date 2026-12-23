@@ -260,6 +260,35 @@ def _sorted_values(logits):
     return result
 
 
+@libentry()
+@triton.jit
+def _radix_top_k_only(logits, k, out, n, BLOCK: tl.constexpr):
+    # Select one threshold per row without materializing a sorted vocabulary.
+    row = tl.program_id(0)
+    col = tl.arange(0, BLOCK)
+    valid = col < n
+    offset = row * n + col
+    x = tl.load(logits + offset, mask=valid, other=0.0)
+    key = _order_key(x)
+    rank = tl.load(k + row).to(tl.int32)
+    bins = tl.arange(0, 256)
+    prefix = tl.full((), 0, tl.uint32)
+    active = valid
+    for shift in tl.static_range(24, -1, -8):
+        digit = ((key >> shift) & 255).to(tl.int32)
+        counts = tl.histogram(digit, 256, mask=active)
+        greater = tl.cumsum(counts, 0, reverse=True) - counts
+        match = (greater < rank) & (rank <= greater + counts)
+        chosen = tl.max(tl.where(match, bins, 0), 0)
+        rank -= tl.sum(tl.where(match, greater, 0), 0)
+        active = active & (digit == chosen)
+        prefix = (prefix << 8) | chosen.to(tl.uint32)
+    # Compare floats so -0 and +0 at the cutoff both survive.
+    raw = tl.where(prefix < 0x80000000, ~prefix, prefix ^ 0x80000000)
+    threshold = raw.to(tl.uint32).to(tl.float32, bitcast=True)
+    tl.store(out + offset, tl.where(x < threshold, -float("inf"), x), mask=valid)
+
+
 @triton.jit
 def _extract_top_k(
     values, k, thresholds, N: tl.constexpr, M: tl.constexpr, BLOCK: tl.constexpr
@@ -474,7 +503,9 @@ def top_k_top_p(
     compared with another reduction implementation.
     Filter values are not read back to the host for range validation.
 
-    Single rows use integer-key tile sorting and stable merges. Larger
+    For top-k alone with 4096 to 8192 entries, a single program per row
+    selects the threshold by radix. Otherwise single rows use integer-key
+    tile sorting and stable merges. Larger
     batches select counting sort with a device-side exact BF16 check, or
     values-only radix sorting otherwise. All paths support graph capture
     and replay without synchronizing filter values with the host.
@@ -501,6 +532,13 @@ def top_k_top_p(
             raise NotImplementedError("unsupported filter metadata")
     if m == 0:
         return logits.clone()
+    if p is None and 4096 <= n <= 8192:
+        with torch_device_fn.device(logits.device):
+            out = torch.empty_like(logits)
+            _radix_top_k_only[(m,)](
+                logits, k, out, n, triton.next_power_of_2(n), num_warps=8
+            )
+        return out
     import flag_gems
 
     with torch_device_fn.device(logits.device):
