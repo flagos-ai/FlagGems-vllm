@@ -559,6 +559,51 @@ def _route_rows(
     )
 
 
+@triton.jit
+def _hash_gate_kernel(
+    x_ptr,
+    weight_ptr,
+    bias_ptr,
+    input_ids_ptr,
+    table_ptr,
+    vision_bias_ptr,
+    workspace_ptr,
+    indices_ptr,
+    weights_ptr,
+    tokens,
+    scale,
+    IMAGE_LO: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK_TOPK: tl.constexpr,
+):
+    # The hash table fixes the experts before projection. Each Vector worker
+    # needs one activation and only TOPK weight rows, in table order.
+    row = tl.program_id(0)
+    token = tl.load(input_ids_ptr + row)
+    token = tl.where(token == -1, 0, token)
+    lookup = table_ptr + token.to(tl.int64) * TOPK
+    slots = tl.arange(0, BLOCK_TOPK)
+    k = tl.arange(0, HIDDEN)
+    x = tl.load(x_ptr + row * HIDDEN + k)
+    logits = tl.full((BLOCK_TOPK,), 0.0, tl.float32)
+    for i in tl.static_range(TOPK):
+        expert = tl.load(lookup + i).to(tl.int32)
+        weight = tl.load(weight_ptr + expert * HIDDEN + k)
+        logits += tl.where(slots == i, tl.sum(x * weight, axis=0), 0.0)
+
+    ids = tl.load(lookup + slots, slots < TOPK, other=0)
+    # Keep this small-e expansion inline as in _route_rows. Extracting the
+    # latter into a JIT helper changes code generation for existing routes.
+    e = tl.exp(-tl.abs(logits))
+    log1p = tl.where(e < 0.001, e * (1.0 - 0.5 * e), tl.log(1.0 + e))
+    scores = tl.sqrt(tl.maximum(logits, 0.0) + log1p)
+    scores = tl.where(slots < TOPK, scores, 0.0)
+    normalized = scores * (scale / (tl.sum(scores, axis=0) + 1e-20))
+    tl.store(indices_ptr + row * TOPK + slots, ids, slots < TOPK)
+    tl.store(weights_ptr + row * TOPK + slots, normalized, slots < TOPK)
+
+
 def _validate_routing(topk, groups, top_groups, logits_dtype):
     assert logits_dtype in (
         torch.float32,
@@ -834,6 +879,13 @@ def _gate_launch_args(
         and scoring == "sqrtsoftplus"
         and groups == top_groups == 1
     )
+    if fp32_router and table is not None and vision_bias is None and tokens <= 16:
+        return (
+            _hash_gate_kernel,
+            (tokens,),
+            None,
+            dict(HIDDEN=hidden, TOPK=topk, BLOCK_TOPK=triton.next_power_of_2(topk)),
+        )
     fp32_score = fp32_router and table is None and vision_bias is None
     fp32_pipeline = fp32_router and tokens >= cube_cores * 64
     sorted_pipeline = (
@@ -843,7 +895,7 @@ def _gate_launch_args(
         # Each Cube owns a full expert row. Its Vector subcores rank rows
         # while the Cube projects the next tile.
         block_m, block_n, block_k = 64, experts, 128
-        route_rows = 8 if vision_bias is None else (2 if table is not None else 4)
+        route_rows = 8 if vision_bias is not None or table is None else 4
         if fp32_score and 96 * triton.cdiv(tokens, 96 * cube_cores) < 64 * triton.cdiv(
             tokens, 64 * cube_cores
         ):
@@ -904,7 +956,10 @@ def _gate_launch_args(
     projection_splits = 1
     if wide_sigmoid and not grouped_route and hardware_topk:
         if tokens <= 32:
-            block_m, block_n, block_k = 32, 64, 1024
+            # Twelve Cube tiles and two rows per Vector worker cover up to
+            # 32 tokens in one wave, without sorting 128 padding entries.
+            block_m, block_n, block_k, route_rows = 32, 32, 1024, 2
+            padded_experts = experts
         elif 128 < tokens < 256:
             block_m, block_n, block_k, projection_splits = 128, 128, 512, 2
             tail_window = block_m
@@ -938,11 +993,24 @@ def _gate_launch_args(
         block_k = 512 if grouped_route and tokens == 1 else 1024
         use_both_subcores = hardware_topk
         compile_options["multibuffer"] = False
-    if (fp32_score or split_sigmoid) and not local_pipeline and can_sort:
-        hardware_topk = True
+    if fp32_router and vision_bias is not None and tokens >= 512 and not local_pipeline:
+        # Amortize the two bias loads and optional table lookup across eight rows.
+        block_m, block_n, block_k, route_rows = 64, 128, 256, 8
         use_both_subcores = True
-        route_rows = 1 if tokens == 1 or 16 < tokens <= 64 else 2
-        if tokens > 16:
+        tail_window = block_m if tokens % block_m else 0
+    elif (
+        (fp32_score or split_sigmoid or (fp32_router and tokens <= 16))
+        and not local_pipeline
+        and can_sort
+    ):
+        hardware_topk = use_both_subcores = True
+        if tokens <= 16:
+            # Vision and score routes share the small FP32 projection.
+            block_n, block_k = 32, 1024
+            route_rows = 1 if tokens == 1 else 2
+            compile_options["multibuffer"] = tokens == 1
+        else:
+            route_rows = 1 if tokens <= 64 else 2
             # Additional K partitions occupy otherwise idle Cubes on short
             # projections. Larger row tiles already expose enough parallel work.
             block_m, block_n = (32, 64) if tokens <= 64 else (64, 128)
@@ -973,8 +1041,10 @@ def _gate_launch_args(
     )
     if qwen_router and not local_pipeline and tokens <= 2048 and can_sort:
         hardware_topk = use_both_subcores = True
-        route_rows = min(2, block_m)
-        if tokens > 16:
+        route_rows = 1 if tokens <= 4 else 2
+        if tokens == 1:
+            compile_options["multibuffer"] = True
+        elif tokens > 16:
             wide_tile = experts == 512 and tokens > 256
             block_m, block_n, block_k = (128, 128, 512) if wide_tile else (64, 128, 256)
             short_limit = 128 if experts == 256 else 64

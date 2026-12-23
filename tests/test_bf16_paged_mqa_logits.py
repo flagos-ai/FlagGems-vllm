@@ -159,6 +159,53 @@ def test_bf16_paged_mqa_logits(B, next_n, H, ctx_len):
 
 
 @pytest.mark.bf16_paged_mqa_logits
+def test_metax_bf16_paged_mqa_schedules_live_lengths():
+    import flaggems_vllm
+
+    if flaggems_vllm.vendor_name != "metax" or not torch.cuda.is_available():
+        pytest.skip("MetaX C550 is required")
+    if torch.cuda.get_device_name() != "MetaX C550":
+        pytest.skip("MetaX C550 is required")
+    provider = flaggems_vllm.bf16_paged_mqa_logits
+    assert "._metax." in provider.__module__
+
+    rows, columns = 8, 8257
+    q = torch.randn(rows, 1, 32, 128, device="cuda", dtype=torch.bfloat16)
+    cache = torch.randn(23, 64, 1, 128, device="cuda", dtype=torch.bfloat16)
+    weights = torch.randn(rows, 32, device="cuda")
+    lengths = torch.zeros((rows, 1), device="cuda", dtype=torch.int32)
+    tables = torch.arange(
+        rows * _ceil_div(columns, 64), device="cuda", dtype=torch.int32
+    )
+    tables = (tables.reshape(rows, -1) * 7 + 1) % cache.shape[0]
+    # Existing consumers may pass dummy or legacy schedule tensors.
+    unused_schedule = torch.zeros((1, 2), device="cuda", dtype=torch.int32)
+    args = (q, cache, weights, lengths, tables, unused_schedule, columns)
+
+    eager_empty = provider(*args, clean_logits=True)
+    assert torch.all(eager_empty == -torch.inf)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replay_output = provider(*args, clean_logits=True)
+
+    for context in (
+        [0, 1, 64, 65, 257, 512, 8230, 8257],
+        [4097, 0, 17, 0, 511, 200, 0, 1025],
+    ):
+        lengths[:, 0] = torch.tensor(context, device="cuda", dtype=torch.int32)
+        weights.neg_()
+        graph.replay()
+        expected = bf16_paged_mqa_logits(*args, clean_logits=True)
+        torch.testing.assert_close(replay_output, expected, rtol=2e-4, atol=2e-3)
+        torch.testing.assert_close(
+            provider(*args, clean_logits=True),
+            expected,
+            rtol=2e-4,
+            atol=2e-3,
+        )
+
+
+@pytest.mark.bf16_paged_mqa_logits
 def test_bf16_paged_mqa_logits_clean_logits():
     """clean_logits=True must set every position past the context to -inf."""
     B, next_n, H = 4, 1, 32

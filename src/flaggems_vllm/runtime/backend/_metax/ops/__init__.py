@@ -24,6 +24,9 @@ from flaggems_vllm.runtime.backend._metax.FLA.fused_recurrent_kda_packed_decode 
 from flaggems_vllm.runtime.backend._metax.FLA.fused_sigmoid_gating_delta_rule_update import (
     fused_sigmoid_gating_delta_rule_update,
 )
+from flaggems_vllm.runtime.backend._metax.ops.bf16_paged_mqa_logits import (
+    bf16_paged_mqa_logits,
+)
 from flaggems_vllm.runtime.backend._metax.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
 )
@@ -54,6 +57,7 @@ from flaggems_vllm.runtime.backend._metax.ops.fused_deepseek_v4_kv_rope_insert i
 from flaggems_vllm.runtime.backend._metax.ops.fused_indexer_weight_scale import (
     fused_indexer_weight_scale,
 )
+from flaggems_vllm.runtime.backend._metax.ops.fused_kda_gate import fused_kda_gate
 from flaggems_vllm.runtime.backend._metax.ops.fused_kda_gate_chunk_cumsum import (
     fused_kda_gate_chunk_cumsum,
 )
@@ -154,6 +158,7 @@ from flaggems_vllm.runtime.backend._metax.ops.w8a8_block_int8_bmm import (
 from flaggems_vllm.runtime.backend._metax.ops.w8a8_block_matmul import w8a8_block_matmul
 
 __all__ = [
+    "bf16_paged_mqa_logits",
     "build_flashinfer_mixed_sparse_indices",
     "compute_topk_scores",
     "cooperative_topk",
@@ -167,6 +172,7 @@ __all__ = [
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
+    "fused_kda_gate",
     "fused_kda_gate_chunk_cumsum",
     "fused_kimi_k3_mla_decode_q_concat_ds_mla_insert",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
