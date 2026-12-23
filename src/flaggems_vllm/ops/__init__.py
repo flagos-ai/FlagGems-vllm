@@ -191,7 +191,6 @@ from flaggems_vllm.ops.logprob import compute_topk_scores
 from flaggems_vllm.ops.lora_expand import lora_expand
 from flaggems_vllm.ops.ihc import (
     ihc_post,
-    ihc_post_ref,
     triton_ihc_post,
     ihc_pre,
     triton_ihc_pre,
@@ -541,7 +540,6 @@ __all__ = [
     "hc_silu",
     "hc_split_sinkhorn",
     "ihc_post",
-    "ihc_post_ref",
     "ihc_pre",
     "indexer_k_quant_and_cache",
     "insert_context_kv",

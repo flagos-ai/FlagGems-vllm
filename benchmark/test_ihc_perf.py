@@ -30,7 +30,8 @@ through prefill (large batch) under TP8 / TP4.
 import pytest
 import torch
 
-from flaggems_vllm.ops.ihc import ihc_post, ihc_post_ref
+from flaggems_vllm.ops.ihc import ihc_post
+from tests.test_ihc import ihc_post_ref
 
 from . import base
 

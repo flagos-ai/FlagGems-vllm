@@ -23,11 +23,23 @@ import pytest
 import torch
 
 import flaggems_vllm
-from flaggems_vllm.ops.ihc import ihc_post, ihc_post_ref, ihc_pre
+from flaggems_vllm.ops.ihc import ihc_post, ihc_pre
 
 from .test_triton_ihc_pre import _ihc_pre_cpu_threads, ihc_pre_reference  # noqa: F401
 
 DEVICE = flaggems_vllm.device
+
+
+def ihc_post_ref(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post: torch.Tensor,
+) -> torch.Tensor:
+    """PyTorch reference for iHC post."""
+    return (post.float().unsqueeze(-1) * x.float().unsqueeze(-2) + residual.float()).to(
+        x.dtype
+    )
+
 
 # vLLM HY V4 shapes: hidden in {4096, 6144}, hc_mult == 4.
 _HIDDEN = [4096, 6144]
