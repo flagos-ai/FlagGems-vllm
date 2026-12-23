@@ -41,6 +41,66 @@ _EXPERTS = 384
 _LOCAL_EXPERTS = _EXPERTS // _WORLD
 _TOP_K = 6
 _MAX_TOKENS = 1024
+
+# Route bitfield packing: (rank << _ROUTE_SLOT_SHIFT) | slot avoids runtime
+# 32-bit integer division when RANK_SLOTS = TOKENS * TOP is a runtime scalar.
+_ROUTE_SLOT_SHIFT = 13
+_ROUTE_SLOT_MASK = (1 << _ROUTE_SLOT_SHIFT) - 1
+assert _MAX_TOKENS * _TOP_K <= (1 << _ROUTE_SLOT_SHIFT)
+
+# In-process compiled kernel cache keyed strictly by compile-time specialization
+# (device, rank, dtypes, schedule/tile constexprs). Runtime lengths (ROWS,
+# MAX_BLOCKS, TOKENS) are bound per workspace/launch and never reused stale.
+_COMPILED_PREP_CACHE: dict[tuple, object] = {}
+_COMPILED_MAIN_CACHE: dict[tuple, object] = {}
+_COMPILE_COUNTS: dict[str, int] = {"prep": 0, "main": 0}
+
+
+def get_compile_counts() -> dict[str, int]:
+    """Return cumulative Triton kernel compilations performed in this process."""
+    return dict(_COMPILE_COUNTS)
+
+
+def _schedule_regime_signature(tokens: int, ncta: int = 256) -> tuple:
+    (
+        route_slots,
+        _,
+        quant_group,
+        block_m,
+        _,
+        _,
+        compact,
+        ring_slots,
+        _,
+        _,
+        _,
+    ) = _bucket_geometry(tokens)
+    mask_words = triton.cdiv(route_slots, 32) if compact else 0
+    bitmap_stride = triton.next_power_of_2(max(1, mask_words))
+    combine_width = 1024 if tokens * ((_HIDDEN + 1023) // 1024) >= ncta else 512
+    return (
+        bool(mask_words),
+        block_m,
+        quant_group,
+        bitmap_stride,
+        tokens >= ncta,
+        combine_width,
+        ring_slots,
+    )
+
+
+def regime_representative_tokens(
+    max_tokens: int = _MAX_TOKENS, ncta: int = 256
+) -> tuple[int, ...]:
+    """Return minimal token counts covering every compile regime in 1..max_tokens."""
+    seen = set()
+    reps = []
+    for t in range(1, min(int(max_tokens), _MAX_TOKENS) + 1):
+        sig = _schedule_regime_signature(t, ncta=ncta)
+        if sig not in seen:
+            seen.add(sig)
+            reps.append(t)
+    return tuple(reps)
 # Measured on 8x BW1101 SGLang native multi-stream inference (C=1..32 with
 # shared-expert overlap and HiCache CU contention): 64M spins tolerates >24 s
 # of transient single-rank scheduling stagger without false timeouts while
@@ -871,6 +931,16 @@ class HygonFP8MegaMoEWorkspace:
             self._slab = self._partials = None
             self._staging = self._peers = ()
 
+    def is_warmed(
+        self,
+        ids_dtype,
+        has_placement: bool = False,
+        output_scale: float = 1.0,
+    ) -> bool:
+        """Return True if this workspace has a ready launcher for the signature."""
+        key = (ids_dtype, bool(has_placement), float(output_scale))
+        return key in self._persistent_launchers
+
     def warmup(
         self,
         hidden,
@@ -1105,6 +1175,11 @@ class HygonFP8MegaMoEWorkspace:
                     RING_SLOTS=self._ring_slots,
                 )
                 prep_grid = (self.tokens + triton.cdiv(self.tokens * _TOP_K, 128), 1, 1)
+            bitmap_stride = triton.next_power_of_2(max(1, self._mask_words))
+            whole_token = self.tokens >= ncta
+            combine_width = (
+                1024 if self.tokens * ((_HIDDEN + 1023) // 1024) >= ncta else 512
+            )
             main_params = dict(
                 PE=self.rank,
                 WORLD=_WORLD,
@@ -1113,8 +1188,8 @@ class HygonFP8MegaMoEWorkspace:
                 LIMIT=_MAX_SPINS,
                 TOKENS=self.tokens,
                 COMPACT=bool(self._mask_words),
-                BITMAP_STRIDE=triton.next_power_of_2(max(1, self._mask_words)),
-                WHOLE_TOKEN=self.tokens >= ncta,
+                BITMAP_STRIDE=bitmap_stride,
+                WHOLE_TOKEN=whole_token,
                 E=_LOCAL_EXPERTS,
                 EXPERTS=_EXPERTS,
                 EPAD=64,
@@ -1126,30 +1201,65 @@ class HygonFP8MegaMoEWorkspace:
                 W2K=128,
                 W2N=128,
                 GROUP=self._quant_group,
-                COMBINE_WIDTH=(
-                    1024 if self.tokens * ((_HIDDEN + 1023) // 1024) >= ncta else 512
-                ),
+                COMBINE_WIDTH=combine_width,
                 OUTPUT_SCALE=key[2],
                 RING_SLOTS=self._ring_slots,
             )
-            with _disable_hcu_buffer_ops():
-                prep = prep_kernel.warmup(
-                    *args_prep, grid=prep_grid, num_warps=4, **prep_params
-                )
-                main = _persistent_fp8_megamoe.warmup(
-                    *args_main,
-                    grid=main_grid,
-                    num_warps=4,
-                    num_stages=1,
-                    launch_cooperative_grid=False,
-                    kpack=2,
-                    sched_latency="mmac5-ds10",
-                    **main_params,
-                )
-                if hasattr(prep, "result"):
-                    prep = prep.result()
-                if hasattr(main, "result"):
-                    main = main.result()
+
+            prep_cache_key = (
+                self._device_index,
+                self.rank,
+                bool(self._mask_words),
+                args_prep[0].dtype,
+                args_prep[1].dtype,
+                args_prep[2].dtype,
+                args_prep[3].dtype,
+                key[1],
+                self._ring_slots,
+                ncta if self._mask_words else 0,
+            )
+            main_cache_key = (
+                self._device_index,
+                self.rank,
+                ncta,
+                _MAX_SPINS,
+                bool(self._mask_words),
+                bitmap_stride,
+                whole_token,
+                self._block_m,
+                self._quant_group,
+                combine_width,
+                key[2],
+                self._ring_slots,
+            )
+
+            prep = _COMPILED_PREP_CACHE.get(prep_cache_key)
+            main = _COMPILED_MAIN_CACHE.get(main_cache_key)
+            if prep is None or main is None:
+                with _disable_hcu_buffer_ops():
+                    if prep is None:
+                        prep = prep_kernel.warmup(
+                            *args_prep, grid=prep_grid, num_warps=4, **prep_params
+                        )
+                        if hasattr(prep, "result"):
+                            prep = prep.result()
+                        _COMPILED_PREP_CACHE[prep_cache_key] = prep
+                        _COMPILE_COUNTS["prep"] += 1
+                    if main is None:
+                        main = _persistent_fp8_megamoe.warmup(
+                            *args_main,
+                            grid=main_grid,
+                            num_warps=4,
+                            num_stages=1,
+                            launch_cooperative_grid=False,
+                            kpack=2,
+                            sched_latency="mmac5-ds10",
+                            **main_params,
+                        )
+                        if hasattr(main, "result"):
+                            main = main.result()
+                        _COMPILED_MAIN_CACHE[main_cache_key] = main
+                        _COMPILE_COUNTS["main"] += 1
             prep_param_tuple = tuple(
                 prep_params[name] for name in prep_kernel.arg_names[len(args_prep) :]
             )
@@ -2015,10 +2125,12 @@ def _role_gather_source_tile(
         rows = start + row_index
         position = local_begin + rows
         live = rows < valid_rows
+        route_shift: tl.constexpr = 13
+        route_mask: tl.constexpr = 8191
         if COMPACT_ROUTES:
             mapped = tl.load(routes + expert * WORLD * SLOTS + position, live, 0)
-            source = mapped // SLOTS
-            ix = mapped % SLOTS
+            source = mapped >> route_shift
+            ix = mapped & route_mask
         else:
             before = position[:, None] >= ends[None, :]
             source = tl.sum(before.to(tl.int32), 1)
@@ -2033,7 +2145,9 @@ def _role_gather_source_tile(
         tl.store(a1_scale + dst, tl.load(scale_ptr + token, live, 0.0))
         if not COMPACT_ROUTES:
             tl.store(
-                routes + expert * WORLD * SLOTS + position, source * SLOTS + ix, live
+                routes + expert * WORLD * SLOTS + position,
+                (source << route_shift) | ix,
+                live,
             )
         for panel in tl.static_range(H // (8 * WORDS)):
             cols = panel * WORDS + columns
@@ -2244,6 +2358,8 @@ def _persistent_fp8_megamoe(
     JOBS: tl.constexpr = GROUPS * PIECES
     EARLY_W2: tl.constexpr = 112 if GROUP == 384 else 64
     FULL: tl.constexpr = (1 << GROUPS) - 1
+    ROUTE_SHIFT: tl.constexpr = 13
+    ROUTE_MASK: tl.constexpr = 8191
     RANK_SLOTS = TOKENS * TOP
     tl.static_assert(GROUP % 128 == 0 and I % GROUP == 0 and GROUPS < 32)
     epoch = tl.load(epoch_ptr)
@@ -2390,10 +2506,8 @@ def _persistent_fp8_megamoe(
                 route_prefix = tl.cumsum(counts_word, 0) - counts_word
                 route_hit = (route_mask[:, None] & route_flag[None, :]) != 0
                 route_prior = _popc_u32(route_mask[:, None] & (route_flag[None, :] - 1))
-                route_pos = (
-                    src[:, None] * RANK_SLOTS
-                    + windex[:, None] * 32
-                    + route_bit[None, :]
+                route_pos = (src[:, None] << ROUTE_SHIFT) | (
+                    windex[:, None] * 32 + route_bit[None, :]
                 )
                 tl.store(
                     routes
@@ -2859,8 +2973,8 @@ def _persistent_fp8_megamoe(
                         sig_valid,
                         0,
                     )
-                    sig_rank = sig_route // RANK_SLOTS
-                    sig_tok = (sig_route % RANK_SLOTS) // TOP
+                    sig_rank = sig_route >> ROUTE_SHIFT
+                    sig_tok = (sig_route & ROUTE_MASK) // TOP
                     sig_arr = tl.load(token_arrived_peers + sig_rank).to(
                         tl.pointer_type(tl.int32)
                     )
@@ -2922,6 +3036,8 @@ def _w2_return_tile(
 ):
     groups: tl.constexpr = I // GROUP
     tiles: tl.constexpr = H // N
+    route_shift: tl.constexpr = 13
+    route_mask: tl.constexpr = 8191
     capacity = RANK_SLOTS * 8
     tl.static_assert(K == 128 and N == 128 and groups % 2 == 0)
     lane = tl.arange(0, COMPUTE_M)
@@ -2975,8 +3091,8 @@ def _w2_return_tile(
     total_acc = acc * final_scale[:, None]
     ws = tl.load(w_scale + expert * H + cols)
     route = tl.load(routes + expert * capacity + local_row, valid, 0)
-    mapped = tl.load(peers + route // RANK_SLOTS)
-    slot = route % RANK_SLOTS
+    mapped = tl.load(peers + (route >> route_shift))
+    slot = route & route_mask
     launched = total_acc * ws[None, :]
     if RETURN_WIDTH == 8:
         bits = launched.to(tl.bfloat16).to(tl.uint16, bitcast=True)

@@ -3120,6 +3120,168 @@ def test_megamoe_fp8_hygon_in_place_pack_rejects_double_call(monkeypatch):
         ws.prepare_weights_in_place(w1, None, w2, None)
 
 
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_dynamic_regimes_and_cache_reuse(monkeypatch):
+    """Regime representatives cover 1..1024 and reuse binaries without stale length args."""
+    import importlib
+    from types import SimpleNamespace
+
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8"
+    )
+    reps = mod.regime_representative_tokens()
+    assert len(reps) == 11
+    rep_sigs = {mod._schedule_regime_signature(t) for t in reps}
+    all_sigs = {mod._schedule_regime_signature(t) for t in range(1, 1025)}
+    assert rep_sigs == all_sigs
+
+    monkeypatch.setattr(mod, "_COMPILED_PREP_CACHE", {})
+    monkeypatch.setattr(mod, "_COMPILED_MAIN_CACHE", {})
+    monkeypatch.setattr(mod, "_COMPILE_COUNTS", {"prep": 0, "main": 0})
+    monkeypatch.setattr(
+        mod.dist,
+        "all_gather_object",
+        lambda out, obj, group=None: out.__setitem__(slice(None), [obj] * len(out)),
+    )
+
+    class _AlignedTensor:
+        def __init__(self, ptr, dtype=torch.bfloat16):
+            self._ptr = ptr
+            self.dtype = dtype
+
+        def data_ptr(self):
+            return self._ptr
+
+    class _FakeCompiled:
+        def __init__(self, tag):
+            self.tag = tag
+
+        def __getitem__(self, grid):
+            return lambda *args, stream=None: (self.tag, grid, stream, args)
+
+    class _FakeJit:
+        def __init__(self, tag, arg_names):
+            self.tag = tag
+            self.arg_names = arg_names
+            self.warmups = []
+
+        def warmup(self, *args, grid=None, **kwargs):
+            self.warmups.append((grid, dict(kwargs)))
+            return _FakeCompiled(f"{self.tag}-{len(self.warmups)}")
+
+    fake_prep = _FakeJit(
+        "prep",
+        [
+            "h",
+            "ids",
+            "w",
+            "p",
+            "tail",
+            "HAS_PLACEMENT",
+            "ADVANCE_EPOCH",
+            "ROWS",
+            "PE",
+            "MAX_BLOCKS",
+            "RING_SLOTS",
+        ],
+    )
+    fake_main = _FakeJit(
+        "main",
+        [
+            "w1",
+            "s1",
+            "w2",
+            "s2",
+            "tail",
+            "PE",
+            "WORLD",
+            "WORLD_POW2",
+            "NCTA",
+            "LIMIT",
+            "TOKENS",
+            "COMPACT",
+            "BITMAP_STRIDE",
+            "WHOLE_TOKEN",
+            "E",
+            "EXPERTS",
+            "EPAD",
+            "H",
+            "I",
+            "TOP",
+            "M",
+            "W1K",
+            "W2K",
+            "W2N",
+            "GROUP",
+            "COMBINE_WIDTH",
+            "OUTPUT_SCALE",
+            "RING_SLOTS",
+        ],
+    )
+    monkeypatch.setattr(mod, "_prepare_routed_dispatch", fake_prep)
+    monkeypatch.setattr(mod, "_persistent_fp8_megamoe", fake_main)
+
+    def _make_ws(tokens):
+        ws = mod.HygonFP8MegaMoEWorkspace.__new__(mod.HygonFP8MegaMoEWorkspace)
+        ws.tokens = tokens
+        ws.rank = 0
+        ws.device = torch.device("cpu")
+        ws._device_index = 0
+        ws._mask_words = 0
+        ws._block_m = 64
+        ws._quant_group = 384
+        ws._ring_slots = 128
+        ws._slab = SimpleNamespace(group="g")
+        ws._persistent_sync = SimpleNamespace(ncta=256)
+        ws._block_input_ready = SimpleNamespace(numel=lambda: (48 * tokens) // 64 + 48)
+        ws._persistent_launchers = {}
+        return ws
+
+    args_prep = (
+        _AlignedTensor(0x100, torch.bfloat16),
+        _AlignedTensor(0x200, torch.int32),
+        _AlignedTensor(0x300, torch.float32),
+        _AlignedTensor(0x400, torch.int32),
+        _AlignedTensor(0x500, torch.int32),
+    )
+    args_main = tuple(_AlignedTensor(0x1000 + 0x100 * i) for i in range(5))
+    key = (torch.int32, False, 1.0)
+
+    ws256 = _make_ws(256)
+    ws365 = _make_ws(365)
+    assert not ws256.is_warmed(torch.int32, False, 1.0)
+    ws256._warmup_persistent(key, args_prep, args_main)
+    assert ws256.is_warmed(torch.int32, False, 1.0)
+    assert mod.get_compile_counts() == {"prep": 1, "main": 1}
+
+    ws365._warmup_persistent(key, args_prep, args_main)
+    assert ws365.is_warmed(torch.int32, False, 1.0)
+    assert mod.get_compile_counts() == {"prep": 1, "main": 1}
+    assert len(fake_prep.warmups) == 1 and len(fake_main.warmups) == 1
+
+    ((p256_run, _, p256_fix), (_, _, m256_fix)), (p_obj256, m_obj256) = (
+        ws256._persistent_launchers[key]
+    )
+    ((p365_run, _, p365_fix), (_, _, m365_fix)), (p_obj365, m_obj365) = (
+        ws365._persistent_launchers[key]
+    )
+    assert p_obj256 is p_obj365 and m_obj256 is m_obj365
+    _, grid256, _, _ = p256_run(stream=0)
+    _, grid365, _, _ = p365_run(stream=0)
+    assert grid256 != grid365
+    tail_len_p = len(args_prep) - 4
+    tail_len_m = len(args_main) - 4
+    rows_idx = tail_len_p + fake_prep.arg_names.index("ROWS") - len(args_prep)
+    blocks_idx = tail_len_p + fake_prep.arg_names.index("MAX_BLOCKS") - len(args_prep)
+    tok_idx = tail_len_m + fake_main.arg_names.index("TOKENS") - len(args_main)
+    assert p256_fix[rows_idx] == 256
+    assert p365_fix[rows_idx] == 365
+    assert p256_fix[blocks_idx] != p365_fix[blocks_idx]
+    assert m256_fix[tok_idx] == 256
+    assert m365_fix[tok_idx] == 365
+
+
 if __name__ == "__main__":
     if _IS_ACCURACY_WORKER:
         _run_accuracy_worker()
