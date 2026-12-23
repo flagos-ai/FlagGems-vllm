@@ -2432,6 +2432,23 @@ ops:
     - NeuralNetwork
   stages:
     - alpha: '5.4'
+- id: mega_mla
+  description: |
+    Single-kernel Ascend 910B FlagTree TLE implementation of the fused
+    DeepSeek-V4.1 MLA and DSA decode step: Q and KV projections, RMSNorm,
+    RoPE, window-cache update, sparse KV gather and attention with sink.
+  for:
+    - mega_mla
+  labels:
+    - fused
+    - TLE
+    - MLA
+    - DSA
+    - DeepSeekV4
+  kind:
+    - Attention
+  stages:
+    - alpha: '5.5'
 - id: megagate
   description: |
     Hopper TLE fusion of the BF16 router projection and model-specific

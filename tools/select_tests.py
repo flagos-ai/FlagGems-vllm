@@ -875,6 +875,10 @@ def tests_for_source(path: str, tests: set[str]) -> list[str]:
     if path in EXPLICIT_SOURCE_TO_TESTS:
         return [test for test in EXPLICIT_SOURCE_TO_TESTS[path] if test in tests]
 
+    if path.startswith("src/flaggems_vllm/runtime/backend/_ascend/ops/mega_mla/"):
+        test = "tests/test_mega_mla.py"
+        return [test] if test in tests else []
+
     if path.startswith(
         "src/flaggems_vllm/runtime/backend/_nvidia/hopper/mega/megagate/"
     ):
@@ -920,6 +924,9 @@ def benchmarks_for_source(path: str, benchmarks: set[str]) -> list[str]:
     if path.startswith("src/flaggems_vllm/ops/DSA/"):
         return []
 
+    if path.startswith("src/flaggems_vllm/runtime/backend/_ascend/ops/mega_mla/"):
+        benchmark = "benchmark/test_mega_mla.py"
+        return [benchmark] if benchmark in benchmarks else []
     if path.startswith("src/flaggems_vllm/ops/mhc/"):
         return (
             ["benchmark/test_mhc.py"] if "benchmark/test_mhc.py" in benchmarks else []
