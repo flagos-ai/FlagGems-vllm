@@ -36,6 +36,10 @@ if flaggems_vllm.vendor_name != "ascend":
     except (ImportError, TypeError):
         pass
 
+_NVIDIA_FP8_UNSUPPORTED = flaggems_vllm.vendor_name == "nvidia" and (
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9)
+)
+
 
 def _f32_to_fp8_e4m3fn(y):
     """Bit-exact f32 -> e4m3fn conversion (RNE); `y` must be finite and
@@ -112,6 +116,10 @@ def native_per_token_group_quant_fp8(
 
 
 @pytest.mark.per_token_group_quant_fp8
+@pytest.mark.skipif(
+    _NVIDIA_FP8_UNSUPPORTED,
+    reason="FP8 requires NVIDIA compute capability 8.9+",
+)
 @pytest.mark.parametrize(
     "output_dtype",
     [None, torch.float8_e4m3fn] if flaggems_vllm.vendor_name == "thead" else [None],

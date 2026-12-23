@@ -182,9 +182,10 @@ def _install_gcuir_text_compat():
 try:
     _install_gcuir_text_compat()
 except Exception:
-    # Under pytest assertion-rewrite, locating triton.jit sources may fail (triggered
-    # by dynamically touching the module chain during collection); shim failure does not affect op routing,
-    # because conftest installs the shared gcuir_compat (_gcuir_compat.py) fallback in the test process.
+    # triton.jit source lookup may fail in pytest assertion-rewrite mode
+    # (triggered by touching the module chain during collection); a shim
+    # failure does not affect op routing; conftest installs the shared
+    # fallback (_gcuir_compat.py) in the test process.
     pass
 
 
@@ -1314,6 +1315,44 @@ class ParallelNSAFunction(torch.autograd.Function):
         return dq.to(q), dk.to(k), dv.to(v), None, None, None, None, None
 
 
+@triton.jit
+def _addcmul_gated_kernel(gate_ptr, a_ptr, b_ptr, out_ptr, cols, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = col < cols
+    a = tl.load(a_ptr + row * cols + col, mask=mask, other=0.0).to(tl.float32)
+    b = tl.load(b_ptr + row * cols + col, mask=mask, other=0.0).to(tl.float32)
+    g = tl.load(gate_ptr + row).to(tl.float32)
+    tl.store(out_ptr + row * cols + col, a + b * g, mask=mask)
+
+
+def _addcmul_gated(a, b, gate):
+    """Return ``a + b * gate.unsqueeze(-1)`` without a torch compute kernel."""
+    a = a.contiguous()
+    b = b.contiguous()
+    gate = gate.contiguous()
+    cols = a.shape[-1]
+    rows = a.numel() // cols if cols else 0
+    out = torch.empty_like(a)
+    if rows and b.numel() == a.numel() and gate.numel() == rows:
+        block = min(triton.next_power_of_2(cols), 1024)
+        a_rows = a.reshape(rows, cols)
+        b_rows = b.reshape(rows, cols)
+        out_rows = out.reshape(rows, cols)
+        for start in range(0, rows, _GCU_GRID_X_MAX):
+            end = min(start + _GCU_GRID_X_MAX, rows)
+            _addcmul_gated_kernel[(end - start, triton.cdiv(cols, block))](
+                gate[start:end],
+                a_rows[start:end],
+                b_rows[start:end],
+                out_rows[start:end],
+                cols,
+                BLOCK=block,
+                num_warps=4,
+            )
+    return out
+
+
 def parallel_nsa(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1415,7 +1454,7 @@ def parallel_nsa(
     if g_slc is not None:
         o = o_slc * g_slc.unsqueeze(-1)
     if o_cmp is not None:
-        o = torch.addcmul(o, o_cmp, g_cmp.unsqueeze(-1))
+        o = _addcmul_gated(o, o_cmp, g_cmp)
     if window_size > 0:
         try:
             from flash_attn import flash_attn_func, flash_attn_varlen_func
@@ -1445,5 +1484,5 @@ def parallel_nsa(
                 causal=True,
                 window_size=(window_size - 1, 0),
             )
-        o = torch.addcmul(o, o_swa, g_swa.unsqueeze(-1))
+        o = _addcmul_gated(o, o_swa, g_swa)
     return o

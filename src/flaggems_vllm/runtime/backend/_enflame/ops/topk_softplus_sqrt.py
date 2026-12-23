@@ -36,6 +36,11 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.runtime.backend._enflame.ops.topk_softmax import (
+    _gcu_int64_enabled,
+    _int32_slot_view,
+)
+
 logger = logging.getLogger(__name__)
 
 # GCU launch limits (triton.backends.enflame.backend.GcuLauncher):
@@ -404,6 +409,15 @@ def topk_softplus_sqrt(
     if num_tokens == 0:
         return
 
+    if topk_indices.dtype not in (torch.int32, torch.int64):
+        raise TypeError("topk_indices must be int32 or int64")
+    kernel_indices = topk_indices
+    if topk_indices.dtype == torch.int64 and not _gcu_int64_enabled():
+        # GCU stores int64 tensors in compact 4-byte slots when true int64 is
+        # disabled; writing through the reported int64 stride would corrupt
+        # the buffer. Reuse the zero-copy int32 slot view from topk_softmax.
+        kernel_indices = _int32_slot_view(topk_indices)
+
     BLOCK_E = triton.next_power_of_2(num_experts)
 
     if input_ids is not None and tid2eid is not None:
@@ -412,7 +426,7 @@ def topk_softplus_sqrt(
         _hash_kernel[grid](
             gating_output,
             topk_weights,
-            topk_indices,
+            kernel_indices,
             token_expert_indices,
             correction_bias if correction_bias is not None else gating_output,
             input_ids,
@@ -439,7 +453,7 @@ def topk_softplus_sqrt(
         _fused_topk_rowbatch_kernel[_token_grid(num_blocks)](
             gating_output,
             topk_weights,
-            topk_indices,
+            kernel_indices,
             token_expert_indices,
             correction_bias if correction_bias is not None else gating_output,
             num_tokens=num_tokens,
@@ -462,7 +476,7 @@ def topk_softplus_sqrt(
     _fused_topk_kernel[grid](
         gating_output,
         topk_weights,
-        topk_indices,
+        kernel_indices,
         token_expert_indices,
         correction_bias if correction_bias is not None else gating_output,
         num_tokens=num_tokens,
