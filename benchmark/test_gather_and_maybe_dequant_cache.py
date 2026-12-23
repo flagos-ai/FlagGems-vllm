@@ -15,11 +15,12 @@
 
 import math
 
-import flaggems_vllm
 import pytest
 import torch
 
-from . import base
+import flaggems_vllm
+
+from . import base, consts
 
 device = flaggems_vllm.device
 _device_module = getattr(torch, device, None)
@@ -150,7 +151,10 @@ class GatherAndMaybeDequantCacheBenchmark(base.Benchmark):
             is_inplace=True,
         )
         self.set_gems(flaggems_vllm.gather_and_maybe_dequant_cache)
-        self.shape_desc = "batch_size, seq_len, block_size, entry_size, kv_cache_dtype"
+        self.shape_desc = (
+            "batch_size, seq_len, block_size, entry_size, kv_cache_dtype"
+            "[, seq_starts]"
+        )
 
     def set_shapes(self, shape_file_path=None):
         # The primary production path is FP8 E4M3 -> BF16 for MLA caches with
@@ -169,6 +173,74 @@ class GatherAndMaybeDequantCacheBenchmark(base.Benchmark):
             (16, 1024, 16, 512, "fp8"),
             (16, 1024, 16, 320, "fp8"),
             (16, 1024, 16, 576, "fp8", 64),
+        ]
+        if (
+            base.Config.bench_level == consts.BenchLevel.COMPREHENSIVE
+            and not base.Config.query
+        ):
+            self.shapes = self.shapes + self.set_more_shapes()
+
+    def set_more_shapes(self):
+        """Extra coverage for the comprehensive benchmark level.
+
+        The core shapes cover the production FP8 576-column path, the auto and
+        other-entry-size paths, and one seq_starts case.  This list adds the
+        missing axes: small numbers of tokens, batch sizes up to the large
+        decode batches used by adjacent cache benchmarks, power-of-two token
+        bucket boundaries, larger block sizes, FP8 E5M2/auto variants, and
+        block-aligned seq_starts offsets.
+        """
+        return [
+            # Few-token / large-batch decode shapes.
+            (1, 1, 16, 576, "fp8"),
+            (8, 16, 16, 576, "fp8"),
+            (32, 32, 16, 576, "fp8"),
+            (64, 64, 16, 576, "fp8"),
+            (128, 128, 16, 576, "fp8"),
+            (256, 64, 16, 576, "fp8"),
+            (512, 32, 16, 576, "fp8"),
+            (256, 128, 16, 576, "fp8"),
+            # Around boundary values of the token-bucket cache key.
+            (1, 4095, 16, 576, "fp8"),
+            (1, 4097, 16, 576, "fp8"),
+            (8, 1024, 16, 576, "fp8"),
+            (8, 1025, 16, 576, "fp8"),
+            (1, 16385, 16, 576, "fp8"),
+            (1, 32769, 16, 576, "fp8"),
+            (1, 65537, 16, 576, "fp8"),
+            # Longer prefill-like context chunks.
+            (4, 4096, 16, 576, "fp8"),
+            (8, 8192, 16, 576, "fp8"),
+            (16, 8192, 16, 576, "fp8"),
+            (32, 2048, 16, 576, "fp8"),
+            (64, 1024, 16, 576, "fp8"),
+            (128, 512, 16, 576, "fp8"),
+            # Larger KV-cache page sizes.
+            (16, 1024, 32, 576, "fp8"),
+            (16, 1024, 64, 576, "fp8"),
+            (16, 1024, 128, 576, "fp8"),
+            (16, 1024, 256, 576, "fp8"),
+            # Tail-entry and tail-64 coverage at non-core token counts.
+            (8, 4096, 16, 320, "fp8"),
+            (8, 4096, 16, 512, "fp8"),
+            (64, 256, 16, 320, "fp8"),
+            (64, 256, 16, 512, "fp8"),
+            # Other KV cache types on the auto and E5M2 paths.
+            (16, 1024, 16, 576, "fp8_e5m2"),
+            (8, 4096, 16, 576, "fp8_e5m2"),
+            (16, 1024, 16, 320, "fp8_e5m2"),
+            (16, 1024, 16, 512, "auto"),
+            (16, 1024, 16, 320, "auto"),
+            (8, 4096, 16, 576, "auto"),
+            # Non-zero, block-aligned seq_starts offsets.
+            (16, 1024, 16, 576, "fp8", 16),
+            (16, 1024, 16, 576, "fp8", 128),
+            (32, 512, 16, 576, "fp8", 256),
+            (8, 512, 64, 576, "fp8", 64),
+            (8, 4096, 16, 576, "fp8", 128),
+            (16, 1024, 16, 576, "auto", 64),
+            (16, 1024, 16, 320, "fp8", 16),
+            (16, 1024, 16, 512, "fp8", 16),
         ]
 
     def set_more_metrics(self):
