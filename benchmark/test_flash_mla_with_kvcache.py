@@ -40,6 +40,15 @@ def _native_api():
         from mate.flashmla import flash_mla_with_kvcache, get_mla_metadata
     elif flaggems_vllm.vendor_name in ("metax", "hygon"):
         from flash_mla import flash_mla_with_kvcache, get_mla_metadata
+    elif flaggems_vllm.vendor_name == "thead":
+        from vllm.plugins import load_general_plugins
+
+        # Bind the PPU native provider before importing the vLLM wrapper.
+        load_general_plugins()
+        from vllm.v1.attention.ops.flashmla import (
+            flash_mla_with_kvcache,
+            get_mla_metadata,
+        )
     else:
         from vllm.v1.attention.ops.flashmla import (
             flash_mla_with_kvcache,

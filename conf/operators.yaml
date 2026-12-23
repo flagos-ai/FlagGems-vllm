@@ -949,7 +949,7 @@ ops:
 - id: flash_mla_sparse_fwd_w8a8
   description: Sparse MLA decoding with per-token scales for 8-bit query and KV NoPE,
     floating-point RoPE, and a shared key/value cache. The precision convention is
-    FP8 for NVIDIA and Moore Threads and INT8 for Hygon and MetaX.
+    FP8 for NVIDIA and Moore Threads and INT8 for Hygon, MetaX, and PPU.
   for:
   - flash_mla_sparse_fwd_w8a8
   - flash_mla_sparse_fwd_w8a8_int8
@@ -2432,6 +2432,23 @@ ops:
     - NeuralNetwork
   stages:
     - alpha: '5.4'
+- id: mega_mla
+  description: |
+    Single-kernel Ascend 910B FlagTree TLE implementation of the fused
+    DeepSeek-V4.1 MLA and DSA decode step: Q and KV projections, RMSNorm,
+    RoPE, window-cache update, sparse KV gather and attention with sink.
+  for:
+    - mega_mla
+  labels:
+    - fused
+    - TLE
+    - MLA
+    - DSA
+    - DeepSeekV4
+  kind:
+    - Attention
+  stages:
+    - alpha: '5.5'
 - id: megagate
   description: |
     Hopper TLE fusion of the BF16 router projection and model-specific
