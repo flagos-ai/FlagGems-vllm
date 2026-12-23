@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 FlagOS Contributors
 
+import logging
+
 import torch
 
 from flaggems_vllm import runtime
+
+logger = logging.getLogger(__name__)
 
 
 def paged_kv_block_gather_packed(
@@ -31,6 +35,7 @@ def paged_kv_block_gather_packed(
     start and num_tokens are host integers. The caller keeps the prefix
     and block table valid during execution, including graph replay.
     """
+    logger.debug("GEMS PAGED_KV_BLOCK_GATHER_PACKED")
     if runtime.device.vendor_name != "metax" or not cache.is_cuda:
         raise NotImplementedError("packed BF16 KV gather requires a MetaX device")
 

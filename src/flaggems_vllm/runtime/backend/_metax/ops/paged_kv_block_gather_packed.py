@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 FlagOS Contributors
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 
 from flaggems_vllm.runtime import torch_device_fn
+
+logger = logging.getLogger(__name__)
 
 _BLOCK_SIZE = 64
 _HEAD_DIM = 128
@@ -77,6 +81,7 @@ def paged_kv_block_gather_packed(
     start: int = 0,
     pad_to_block: bool = False,
 ) -> torch.Tensor:
+    logger.debug("GEMS_METAX PAGED_KV_BLOCK_GATHER_PACKED")
     if (
         cache.dtype != torch.bfloat16
         or cache.layout != torch.strided
