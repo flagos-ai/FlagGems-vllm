@@ -570,9 +570,10 @@ def _store_kv_token(
         cs_b = COS_SIN + pos * ROPE_DIM
         kv_cos = tl.load(cs_b + c32).to(tl.float32) * kv_scale
         kv_sin = tl.load(cs_b + HALF_ROPE + c32).to(tl.float32) * kv_scale
+        # FP16 staging can double-round RoPE values near E4M3 midpoints.
         tl.store(
             dbase + 224 + c32,
-            _encode_f32_pair_addpack_i16(
+            _encode_pair_i16_exact(
                 er * kv_cos - or_ * kv_sin, er * kv_sin + or_ * kv_cos
             ),
         )
@@ -646,7 +647,7 @@ def _kv_contig_batched_kernel(
                 )
             tl.store(
                 dst_base + 224 + c32[None, :],
-                _encode_f32_pair_addpack_i16(
+                _encode_pair_i16_exact(
                     er * kv_cos - or_ * kv_sin, er * kv_sin + or_ * kv_cos
                 ),
             )

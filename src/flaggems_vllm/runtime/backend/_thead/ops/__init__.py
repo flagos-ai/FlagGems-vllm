@@ -89,6 +89,7 @@ from flaggems_vllm.runtime.backend._thead.ops.indexer_k_quant_and_cache import (
 from flaggems_vllm.runtime.backend._thead.ops.input_batch import (
     get_num_sampled_and_rejected,
 )
+from flaggems_vllm.runtime.backend._thead.ops.insert_context_kv import insert_context_kv
 from flaggems_vllm.runtime.backend._thead.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._thead.ops.lightning_attention import (
     lightning_attention,
@@ -178,6 +179,7 @@ __all__ = [
     "hc_gate_mix",
     "hc_silu",
     "indexer_k_quant_and_cache",
+    "insert_context_kv",
     "int8_einsum",
     "lightning_attention",
     "lightning_attention_decode",
