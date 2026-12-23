@@ -109,6 +109,7 @@ permissions:
 
 jobs:
   test:
+    name: ${{ inputs.platform || inputs.backend }}
     runs-on: ${{ inputs.runner_labels_json != '' && fromJSON(inputs.runner_labels_json) || inputs.runner_label }}
     # An empty string disables the job container on native bare runners.
     container: ${{ fromJSON(inputs.container_json) }}
