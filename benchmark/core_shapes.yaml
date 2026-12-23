@@ -40,6 +40,20 @@ apply_grammar_bitmask:
     - [large_spec4_128]
     - [large_spec8_wide_32]
 
+gather_and_maybe_dequant_cache:
+  shape_desc: "batch_size, seq_len, block_size, entry_size, kv_cache_dtype[, seq_starts]"
+  shapes:
+    - [b1_s1024_blk64_d576_fp8]
+    - [b8_s512_blk16_d576_fp8]
+    - [b16_s1024_blk16_d576_fp8]
+    - [b32_s512_blk16_d576_fp8]
+    - [b64_s256_blk16_d576_fp8]
+    - [b8_s4096_blk16_d576_fp8]
+    - [b16_s1024_blk16_d576_auto]
+    - [b16_s1024_blk16_d512_fp8]
+    - [b16_s1024_blk16_d320_fp8]
+    - [b16_s1024_blk16_d576_fp8_start64]
+
 gather_block_tables:
   shape_desc: "idx_mapping, src_block_table_ptrs, dst_block_table_ptrs, block_table_strides, num_blocks, num_reqs_padded, sliding_window_reach, block_sizes, num_computed_tokens, max_num_blocks_hint, keepalive"
   shapes:
