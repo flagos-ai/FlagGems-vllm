@@ -40,6 +40,18 @@ def dsv4_topk(logits, bias, scale=1.0):
                 )
 
                 launch = launch_dsv4_topk
+            elif vendor == "hygon":
+                from flaggems_vllm.runtime.backend._hygon.ops.dsv4_topk import (
+                    launch_dsv4_topk,
+                )
+
+                launch = launch_dsv4_topk
+            elif vendor == "mthreads":
+                from flaggems_vllm.runtime.backend._mthreads.ops.dsv4_topk import (
+                    launch_dsv4_topk,
+                )
+
+                launch = launch_dsv4_topk
             elif vendor == "thead":
                 from flaggems_vllm.runtime.backend._thead.ops.dsv4_topk import (
                     launch_dsv4_topk,
