@@ -89,8 +89,8 @@ def _get_npu_core_counts(device: torch.device) -> Tuple[int, int]:
         if aic > 0 and aiv > 0:
             _NPU_CORE_COUNTS[dev_idx] = (aic, aiv)
             return (aic, aiv)
-    except Exception:
-        pass
+    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+        return (20, 40)
     return (20, 40)
 
 
