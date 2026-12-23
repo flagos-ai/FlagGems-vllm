@@ -14,11 +14,14 @@
 
 """Gather and mask the local shard of a vLLM vocabulary embedding."""
 
+import logging
 from functools import lru_cache
 
 import torch
 
 from flaggems_vllm import runtime
+
+logger = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=None)
@@ -44,6 +47,7 @@ def vocab_parallel_embedding(
     rows. Each input ID uses global vocabulary numbering. The caller performs
     the tensor-parallel reduction on the returned BF16 tensor.
     """
+    logger.debug("GEMS VOCAB_PARALLEL_EMBEDDING")
     if not input_ids.is_cuda or not _supports_device(input_ids.device):
         raise NotImplementedError("vocab_parallel_embedding requires MetaX C550")
     if (
