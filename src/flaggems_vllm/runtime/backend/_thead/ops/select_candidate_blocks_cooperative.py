@@ -59,6 +59,16 @@ sites that pass ``workspace=...`` (e.g. the benchmark harness) keep
 working; the argument is accepted and ignored, since this file no longer
 needs the radix-select scratch buffer.
 
+Load balancing: ``_score_hist_kernel`` and ``_compact_kernel`` split each
+row's work across ``PARTS`` partitions by its *actual valid length* ``n``,
+not by the fixed full ``NBLOCKS``. Splitting off ``NBLOCKS`` means
+``chunk = cdiv(NBLOCKS, PARTS)`` can come out >= n whenever the row's real
+``n`` is well below ``NBLOCKS`` (true for every shape here except the one
+with the longest ``seq_len``) -- in that case only partition 0 ever starts
+before ``n`` and does all the real work alone, while the rest of ``PARTS``
+sit idle. Splitting off ``n`` instead keeps the intended PARTS-way split
+regardless of how short a row's valid range is.
+
 ``BLOCK``/``FINISH_TILE`` below are plain hardcoded constants, not
 autotuned: an earlier version of this file put ``_block_scores_kernel``'s
 tile width under ``triton.autotune`` and measured *worse* arithmetic-mean
@@ -142,7 +152,13 @@ def _score_hist_kernel(
     r = tl.program_id(1).to(tl.int64)
     end = tl.load(row_ends + r)
     n = tl.minimum((tl.maximum(end, 0) + BLOCK_SIZE - 1) // BLOCK_SIZE, NBLOCKS)
-    chunk: tl.constexpr = triton.cdiv(NBLOCKS, PARTS)
+    # Split THIS ROW'S valid range evenly across PARTS partitions, not the
+    # fixed full NBLOCKS range: when the row's actual valid length n is much
+    # smaller than NBLOCKS, cdiv(NBLOCKS, PARTS) can produce a chunk >= n, in
+    # which case every partition past p=0 starts beyond n and does nothing --
+    # all the real work serializes onto a single partition. Chunking off n
+    # keeps the intended PARTS-way split regardless of how short n is.
+    chunk = (n + PARTS - 1) // PARTS
     part_end = tl.minimum((p + 1) * chunk, n)
     h = tl.full((256,), 0, tl.int32)
     offsets = tl.arange(0, triton.next_power_of_2(BLOCK_SIZE))
@@ -223,7 +239,9 @@ def _compact_kernel(
         ne = tl.load(base + 2)
         ao = tl.load(base + 3 + p)
         eo = tl.load(base + 3 + PARTS + p)
-        chunk: tl.constexpr = triton.cdiv(NBLOCKS, PARTS)
+        # Same fix as _score_hist_kernel: split this row's actual valid
+        # range n across PARTS partitions, not the fixed full NBLOCKS range.
+        chunk = (n + PARTS - 1) // PARTS
         part_end = tl.minimum((p + 1) * chunk, n)
         for blk_start in range(p * chunk, part_end, TILE):
             idx = blk_start + tl.arange(0, TILE)
