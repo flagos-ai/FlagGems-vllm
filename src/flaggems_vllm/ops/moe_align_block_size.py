@@ -935,6 +935,61 @@ def moe_align_block_size_no_tle(
     return sorted_ids, expert_ids, num_tokens_post_pad
 
 
+@triton.jit
+def _zero_invalid_route_slots_kernel(
+    ids_ptr,
+    out_ptr,
+    numel,
+    K,
+    NEXP: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Zero one routed output row when its expert ID is padding/invalid."""
+    route = tl.program_id(0).to(tl.int64)
+    e_raw = tl.load(ids_ptr + route)
+    if (e_raw < 0) | (e_raw >= NEXP):
+        out_base = out_ptr + route * K
+        for k0 in tl.range(0, K, BLOCK_K):
+            cols = k0 + tl.arange(0, BLOCK_K)
+            tl.store(out_base + cols, 0.0, mask=cols < K)
+
+
+def zero_invalid_route_slots(
+    topk_ids: torch.Tensor,
+    out: torch.Tensor,
+    num_experts: int,
+    block_k: int = 1024,
+) -> None:
+    """Zero output slots for padding or out-of-range routed expert IDs.
+
+    ``out`` must be contiguous with shape ``(routes, K)`` where ``routes ==
+    topk_ids.numel()``. Only invalid slots are written, so routes without
+    padding pay a single scalar load each. The write happens on the current
+    stream and is therefore graph-capture-safe.
+    """
+    numel = topk_ids.numel()
+    if numel == 0 or out.numel() == 0:
+        return
+    if (
+        out.dim() != 2
+        or out.size(0) != numel
+        or not out.is_contiguous()
+        or topk_ids.dtype not in (torch.int32, torch.int64)
+    ):
+        raise ValueError(
+            "zero_invalid_route_slots expects contiguous (routes, K) output and "
+            "int32/int64 topk_ids"
+        )
+    _zero_invalid_route_slots_kernel[(numel,)](
+        topk_ids,
+        out,
+        numel,
+        out.size(1),
+        NEXP=num_experts,
+        BLOCK_K=block_k,
+    )
+
+
 def moe_align_block_size(
     topk_ids: torch.Tensor,
     block_size: int,

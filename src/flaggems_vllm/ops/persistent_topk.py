@@ -3257,6 +3257,11 @@ def _histogram_4096_topk(
                 tie_score = tl.where(
                     tl.arange(0, WARP_SIZE) < num_ties, tie_score, float("-inf")
                 )
+                tie_id = tl.where(
+                    tl.arange(0, WARP_SIZE) < num_ties,
+                    tie_id,
+                    BLOCK_SIZE * ELEMS_PER_THREAD,
+                )
                 target_id = tl.where(
                     tl.arange(0, WARP_SIZE) < num_ties,
                     target_id,
@@ -3312,7 +3317,7 @@ def _histogram_4096_topk(
                 other=BLOCK_SIZE * ELEMS_PER_THREAD,
             )
             target_score1 = tl.load(
-                s_tie_score_ptr + tl.arange(0, WARP_SIZE),
+                s_tie_score_ptr + WARP_SIZE + tl.arange(0, WARP_SIZE),
                 mask=(tl.arange(0, WARP_SIZE) + WARP_SIZE) < num_ties,
                 other=float("-inf"),
             )
@@ -3320,8 +3325,20 @@ def _histogram_4096_topk(
                 tie_score0 = tl.where(
                     tl.arange(0, WARP_SIZE) < num_ties, tie_score0, float("-inf")
                 )
+                tie_id0 = tl.where(
+                    tl.arange(0, WARP_SIZE) < num_ties,
+                    tie_id0,
+                    BLOCK_SIZE * ELEMS_PER_THREAD,
+                )
                 tie_score1 = tl.where(
-                    tl.arange(0, WARP_SIZE) < num_ties, tie_score1, float("-inf")
+                    (WARP_SIZE + tl.arange(0, WARP_SIZE)) < num_ties,
+                    tie_score1,
+                    float("-inf"),
+                )
+                tie_id1 = tl.where(
+                    (WARP_SIZE + tl.arange(0, WARP_SIZE)) < num_ties,
+                    tie_id1,
+                    BLOCK_SIZE * ELEMS_PER_THREAD,
                 )
                 target_id0 = tl.where(
                     tl.arange(0, WARP_SIZE) < num_ties,
@@ -3332,12 +3349,14 @@ def _histogram_4096_topk(
                     tl.arange(0, WARP_SIZE) < num_ties, target_score0, float("-inf")
                 )
                 target_id1 = tl.where(
-                    tl.arange(0, WARP_SIZE) < num_ties,
+                    (WARP_SIZE + tl.arange(0, WARP_SIZE)) < num_ties,
                     target_id1,
                     BLOCK_SIZE * ELEMS_PER_THREAD,
                 )
                 target_score1 = tl.where(
-                    tl.arange(0, WARP_SIZE) < num_ties, target_score1, float("-inf")
+                    (WARP_SIZE + tl.arange(0, WARP_SIZE)) < num_ties,
+                    target_score1,
+                    float("-inf"),
                 )
             pred00 = (tie_score0[:, None] > target_score0[None, :]) | (
                 (tie_score0[:, None] == target_score0[None, :])
@@ -3367,7 +3386,8 @@ def _histogram_4096_topk(
             tl.store(
                 row_output + num_above + (r01 + r11),
                 target_id1,
-                mask=((r01 + r11) < topk_remain) & (tl.arange(0, WARP_SIZE) < num_ties),
+                mask=((r01 + r11) < topk_remain)
+                & ((WARP_SIZE + tl.arange(0, WARP_SIZE)) < num_ties),
             )
         else:
             # TODO: adapt tie_handle and tie_handle_large in
