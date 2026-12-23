@@ -19,8 +19,8 @@ API and semantics follow vllm-project/vllm commit
 vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py.
 
 The shared implementation covers NVIDIA, MThreads, Thead, MetaX, and Hygon;
-``_VENDOR_SPECS`` selects the row-wise score kernel and Top-K backend used on
-each platform. Scores are accumulated in FP32 and TopK uses the repository
+``_VENDOR_SPECS`` contains only the MetaX FP8 row-wise score adapter required by
+the MetaX compiler. Scores are accumulated in FP32 and TopK uses the repository
 implementation. Selection order and tie-breaking are unspecified. Device-resident
 metadata must satisfy the public API preconditions. Autograd is not supported.
 """
@@ -30,7 +30,6 @@ import importlib
 import logging
 import os
 from dataclasses import dataclass
-from typing import Callable
 
 import torch
 import triton
@@ -38,7 +37,6 @@ import triton.language as tl
 
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.persistent_topk import persistent_topk
-from flaggems_vllm.ops.top_k_per_row_decode import top_k_per_row_decode
 from flaggems_vllm.utils import libentry, libtuner
 
 _VENDOR_NAME = runtime.device.vendor_name
@@ -356,124 +354,7 @@ _METAX_FP8_SCORE_CONFIGS = [
 ]
 
 
-@triton.jit
-def _qsa_prefill_rows_score_body(
-    pid_row,
-    pid_tile,
-    q_ptr,
-    cache_ptr,
-    table_ptr,
-    starts_ptr,
-    visible_ptr,
-    logits_ptr,
-    stride_q_row,
-    stride_q_head,
-    stride_cache_block,
-    stride_cache_token,
-    stride_table_req,
-    stride_table_page,
-    query_offset,
-    logits_width,
-    num_requests,
-    num_pages,
-    table_width,
-    PAGE_SIZE: tl.constexpr,
-    NUM_HEADS: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_D: tl.constexpr,
-    NUM_REQUESTS: tl.constexpr,
-    SCALE: tl.constexpr,
-    APPLY_SCALE: tl.constexpr,
-    EVICT_FIRST: tl.constexpr,
-    STATIC_LOOKUP: tl.constexpr,
-    STATIC_HEADS: tl.constexpr,
-):
-    row = query_offset + pid_row
-    columns = pid_tile * BLOCK_N + tl.arange(0, BLOCK_N)
-    visible = tl.load(visible_ptr + row)
-    if pid_tile * BLOCK_N >= visible:
-        tl.store(
-            logits_ptr + pid_row * logits_width + columns,
-            tl.full((BLOCK_N,), -float("inf"), tl.float32),
-            mask=columns < logits_width,
-        )
-    else:
-        query_base = tl.load(starts_ptr)
-        if STATIC_LOOKUP:
-            token = query_base + row
-            request = tl.zeros((), tl.int32)
-            for r in tl.static_range(0, NUM_REQUESTS):
-                request += (token >= tl.load(starts_ptr + r + 1)).to(tl.int32)
-        else:
-            low, high = 0, num_requests
-            while low + 1 < high:
-                middle = (low + high) // 2
-                start = tl.load(starts_ptr + middle) - query_base
-                if start <= row:
-                    low = middle
-                else:
-                    high = middle
-            request = low
-        logical_page = columns // PAGE_SIZE
-        page_offset = columns % PAGE_SIZE
-        live = (
-            (columns < visible)
-            & (columns < logits_width)
-            & (logical_page < table_width)
-        )
-        physical_page = tl.load(
-            table_ptr + request * stride_table_req + logical_page * stride_table_page,
-            mask=live,
-            other=0,
-        )
-        live &= (physical_page >= 0) & (physical_page < num_pages)
-        dims = tl.arange(0, BLOCK_D)
-        if EVICT_FIRST:
-            keys = tl.load(
-                cache_ptr
-                + physical_page[:, None].to(tl.int64) * stride_cache_block
-                + page_offset[:, None] * stride_cache_token
-                + dims[None, :],
-                mask=live[:, None] & (dims[None, :] < HEAD_DIM),
-                other=0.0,
-                eviction_policy="evict_first",
-            ).to(tl.float32)
-        else:
-            keys = tl.load(
-                cache_ptr
-                + physical_page[:, None].to(tl.int64) * stride_cache_block
-                + page_offset[:, None] * stride_cache_token
-                + dims[None, :],
-                mask=live[:, None] & (dims[None, :] < HEAD_DIM),
-                other=0.0,
-            ).to(tl.float32)
-        scores = tl.zeros((BLOCK_N,), dtype=tl.float32)
-        if STATIC_HEADS:
-            for head in tl.static_range(0, NUM_HEADS):
-                query = tl.load(
-                    q_ptr + row * stride_q_row + head * stride_q_head + dims,
-                    mask=dims < HEAD_DIM,
-                    other=0.0,
-                ).to(tl.float32)
-                scores += tl.maximum(tl.sum(keys * query[None, :], axis=1), 0.0)
-        else:
-            for head in tl.range(0, NUM_HEADS):
-                query = tl.load(
-                    q_ptr + row * stride_q_row + head * stride_q_head + dims,
-                    mask=dims < HEAD_DIM,
-                    other=0.0,
-                ).to(tl.float32)
-                scores += tl.maximum(tl.sum(keys * query[None, :], axis=1), 0.0)
-        if APPLY_SCALE:
-            scores = scores * SCALE
-        tl.store(
-            logits_ptr + pid_row * logits_width + columns,
-            tl.where(live, scores, -float("inf")),
-            mask=columns < logits_width,
-        )
-
-
+# Row-wise FP8 scorer required because MetaX cannot compile FP8 tl.dot.
 @libentry()
 @libtuner(
     configs=_METAX_FP8_SCORE_CONFIGS,
@@ -520,99 +401,59 @@ def _metax_prefill_fp8_score_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    _qsa_prefill_rows_score_body(
-        tl.program_id(0),
-        tl.program_id(1),
-        q_ptr,
-        cache_ptr,
-        table_ptr,
-        starts_ptr,
-        visible_ptr,
-        logits_ptr,
-        stride_q_row,
-        stride_q_head,
-        stride_cache_block,
-        stride_cache_token,
-        stride_table_req,
-        stride_table_page,
-        query_offset,
-        logits_width,
-        num_requests,
-        num_pages,
-        table_width,
-        PAGE_SIZE,
-        NUM_HEADS,
-        HEAD_DIM,
-        BLOCK_N,
-        BLOCK_D,
-        0,
-        1.0,
-        False,
-        True,
-        False,
-        False,
+    pid_row = tl.program_id(0)
+    pid_tile = tl.program_id(1)
+    row = query_offset + pid_row
+    columns = pid_tile * BLOCK_N + tl.arange(0, BLOCK_N)
+    visible = tl.load(visible_ptr + row)
+    if pid_tile * BLOCK_N >= visible:
+        tl.store(
+            logits_ptr + pid_row * logits_width + columns,
+            tl.full((BLOCK_N,), -float("inf"), tl.float32),
+            mask=columns < logits_width,
+        )
+        return
+    query_base = tl.load(starts_ptr)
+    low, high = 0, num_requests
+    while low + 1 < high:
+        middle = (low + high) // 2
+        start = tl.load(starts_ptr + middle) - query_base
+        if start <= row:
+            low = middle
+        else:
+            high = middle
+    request = low
+    logical_page = columns // PAGE_SIZE
+    page_offset = columns % PAGE_SIZE
+    live = (columns < visible) & (columns < logits_width) & (logical_page < table_width)
+    physical_page = tl.load(
+        table_ptr + request * stride_table_req + logical_page * stride_table_page,
+        mask=live,
+        other=0,
     )
-
-
-@triton.jit
-def _qsa_prefill_rows_score_kernel(
-    q_ptr,
-    cache_ptr,
-    table_ptr,
-    starts_ptr,
-    visible_ptr,
-    logits_ptr,
-    stride_q_row,
-    stride_q_head,
-    stride_cache_block,
-    stride_cache_token,
-    stride_table_req,
-    stride_table_page,
-    num_rows,
-    query_offset,
-    logits_width,
-    num_requests,
-    num_pages,
-    table_width,
-    PAGE_SIZE: tl.constexpr,
-    NUM_HEADS: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_D: tl.constexpr,
-    NUM_REQUESTS: tl.constexpr,
-    SCALE: tl.constexpr,
-):
-    _qsa_prefill_rows_score_body(
-        tl.program_id(0),
-        tl.program_id(1),
-        q_ptr,
-        cache_ptr,
-        table_ptr,
-        starts_ptr,
-        visible_ptr,
-        logits_ptr,
-        stride_q_row,
-        stride_q_head,
-        stride_cache_block,
-        stride_cache_token,
-        stride_table_req,
-        stride_table_page,
-        query_offset,
-        logits_width,
-        num_requests,
-        num_pages,
-        table_width,
-        PAGE_SIZE,
-        NUM_HEADS,
-        HEAD_DIM,
-        BLOCK_N,
-        BLOCK_D,
-        NUM_REQUESTS,
-        SCALE,
-        True,
-        False,
-        True,
-        True,
+    live &= (physical_page >= 0) & (physical_page < num_pages)
+    dims = tl.arange(0, BLOCK_D)
+    keys = tl.load(
+        cache_ptr
+        + physical_page[:, None].to(tl.int64) * stride_cache_block
+        + page_offset[:, None] * stride_cache_token
+        + dims[None, :],
+        mask=live[:, None] & (dims[None, :] < HEAD_DIM),
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    scores = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for head in tl.range(0, NUM_HEADS):
+        query = tl.load(
+            q_ptr + row * stride_q_row + head * stride_q_head + dims,
+            mask=dims < HEAD_DIM,
+            other=0.0,
+        ).to(tl.float32)
+        scores += tl.maximum(tl.sum(keys * query[None, :], axis=1), 0.0)
+    tl.store(
+        logits_ptr + pid_row * logits_width + columns,
+        tl.where(live, scores, -float("inf")),
+        mask=columns < logits_width,
     )
 
 
@@ -1195,25 +1036,7 @@ def _persistent_topk_call(
     )
 
 
-def _top_k_per_row_call(
-    logits, visible_blocks, block_indices, topk_workspace, k, max_seq_len
-):
-    del topk_workspace, max_seq_len
-    rows = logits.shape[0]
-    top_k_per_row_decode(
-        logits,
-        1,
-        visible_blocks,
-        block_indices,
-        rows,
-        logits.stride(0),
-        logits.stride(1),
-        k,
-    )
-
-
 def _launch_rows_score(
-    spec,
     q,
     k_cache,
     page_table,
@@ -1225,57 +1048,25 @@ def _launch_rows_score(
     query_offset,
     num_queries,
 ):
-    if spec.rows_tuned:
-        strides, layout, constants = launch_metadata
-        _metax_prefill_fp8_score_kernel[
-            lambda meta: (num_queries, triton.cdiv(logits_width, meta["BLOCK_N"]))
-        ](
-            q,
-            k_cache,
-            page_table,
-            query_start_loc,
-            visible_blocks,
-            logits,
-            *strides,
-            num_queries,
-            query_offset,
-            logits_width,
-            *layout,
-            PAGE_SIZE=constants["PAGE_SIZE"],
-            NUM_HEADS=constants["NUM_HEADS"],
-            HEAD_DIM=constants["HEAD_DIM"],
-            BLOCK_D=triton.next_power_of_2(constants["HEAD_DIM"]),
-        )
-        return
-    num_requests = query_start_loc.numel() - 1
-    grid = (num_queries, triton.cdiv(logits_width, spec.rows_block_n))
-    _qsa_prefill_rows_score_kernel[grid](
+    strides, layout, constants = launch_metadata
+    _metax_prefill_fp8_score_kernel[
+        lambda meta: (num_queries, triton.cdiv(logits_width, meta["BLOCK_N"]))
+    ](
         q,
         k_cache,
         page_table,
         query_start_loc,
         visible_blocks,
         logits,
-        q.stride(0),
-        q.stride(1),
-        k_cache.stride(0),
-        k_cache.stride(1),
-        page_table.stride(0),
-        page_table.stride(1),
+        *strides,
         num_queries,
         query_offset,
         logits_width,
-        num_requests,
-        k_cache.shape[0],
-        page_table.shape[1],
-        PAGE_SIZE=k_cache.shape[1],
-        NUM_HEADS=q.shape[1],
-        HEAD_DIM=q.shape[2],
-        BLOCK_N=spec.rows_block_n,
-        BLOCK_D=max(16, triton.next_power_of_2(q.shape[2])),
-        NUM_REQUESTS=num_requests,
-        SCALE=q.shape[2] ** -0.5,
-        num_warps=spec.rows_num_warps,
+        *layout,
+        PAGE_SIZE=constants["PAGE_SIZE"],
+        NUM_HEADS=constants["NUM_HEADS"],
+        HEAD_DIM=constants["HEAD_DIM"],
+        BLOCK_D=triton.next_power_of_2(constants["HEAD_DIM"]),
     )
 
 
@@ -1308,9 +1099,8 @@ def _prefill_logits(
         )
     if launch_metadata is None:
         launch_metadata = _prefill_score_metadata(q, k_cache, page_table)
-    if spec.rows_for_all or (spec.rows_for_fp8 and q.dtype == torch.float8_e4m3fn):
+    if spec.rows_for_fp8 and q.dtype == torch.float8_e4m3fn:
         _launch_rows_score(
-            spec,
             q,
             k_cache,
             page_table,
@@ -1366,33 +1156,13 @@ def _prefill_logits(
 @dataclass(frozen=True)
 class _LaunchSpec:
     name: str
-    rows_for_all: bool = False
     rows_for_fp8: bool = False
-    rows_tuned: bool = False
-    rows_block_n: int = 32
-    rows_num_warps: int = 4
-    topk: Callable = _persistent_topk_call
-    needs_topk_workspace: bool = True
 
 
-_GENERIC_SPEC = _LaunchSpec(name="NVIDIA")
-_METAX_SPEC = _LaunchSpec(
-    name="MetaX",
-    rows_for_fp8=True,
-    rows_tuned=True,
-    rows_block_n=64,
-)
-_HYGON_SPEC = _LaunchSpec(
-    name="Hygon",
-    rows_for_all=True,
-    rows_block_n=32,
-    rows_num_warps=4,
-    topk=_top_k_per_row_call,
-    needs_topk_workspace=False,
-)
+_GENERIC_SPEC = _LaunchSpec(name=_VENDOR_NAME.upper())
+_METAX_SPEC = _LaunchSpec(name="MetaX", rows_for_fp8=True)
 _VENDOR_SPECS = {
     "metax": _METAX_SPEC,
-    "hygon": _HYGON_SPEC,
 }
 
 
@@ -1460,11 +1230,7 @@ def _qsa_select_paged_prefill(
         workspace = torch.empty(
             (rows_per_chunk, logits_width), dtype=torch.float32, device=q.device
         )
-        topk_workspace = (
-            torch.empty((1024 * 1024,), dtype=torch.uint8, device=q.device)
-            if spec.needs_topk_workspace
-            else None
-        )
+        topk_workspace = torch.empty((1024 * 1024,), dtype=torch.uint8, device=q.device)
         launch_metadata = _prefill_score_metadata(q, k_cache, page_table)
         for query_offset in range(0, rows, rows_per_chunk):
             num_queries = min(rows_per_chunk, rows - query_offset)
@@ -1483,7 +1249,7 @@ def _qsa_select_paged_prefill(
                 launch_metadata=launch_metadata,
             )
             query_slice = slice(query_offset, query_offset + num_queries)
-            spec.topk(
+            _persistent_topk_call(
                 logits,
                 visible_blocks[query_slice],
                 block_indices[query_slice],
