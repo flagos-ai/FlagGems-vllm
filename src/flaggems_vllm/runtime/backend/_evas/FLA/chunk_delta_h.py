@@ -25,8 +25,9 @@ import triton
 import triton.language as tl
 from flag_gems.runtime.backend._evas.utils.entry import libentry
 
+from ._offsets import check_offsets
 from .block_ptr import load_masked_block, make_masked_block_ptr, store_masked_block
-from .index import prepare_chunk_indices, prepare_chunk_offsets
+from .index import prepare_chunk_metadata
 from .triton_ops_helper import exp
 
 logger = logging.getLogger(__name__)
@@ -95,7 +96,7 @@ def _chunk_gated_delta_rule_fwd_h_local(
     if K > 192:
         b_h4 = tl.zeros([64, BV], dtype=tl.float32)
 
-    # Keep scalar storage offsets wide; vector tile indices stay int32.
+    # Host checks bound both token and chunk state offsets to signed int32.
     h += (boh * H + i_h) * K * V
     v += (bos * H + i_h) * V
     k += (bos * Hg + i_h // (H // Hg)) * K
@@ -418,13 +419,23 @@ def chunk_gated_delta_rule_fwd_h(
     if cu_seqlens is None:
         N, NT, chunk_offsets = B, triton.cdiv(T, BT), None
     else:
-        if chunk_indices is None:
-            chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
-        if chunk_offsets is None:
-            chunk_offsets = prepare_chunk_offsets(cu_seqlens, BT)
+        chunk_indices, chunk_offsets = prepare_chunk_metadata(
+            cu_seqlens, BT, chunk_indices, chunk_offsets
+        )
         N, NT = len(cu_seqlens) - 1, len(chunk_indices)
     assert K <= 256, "current kernel does not support head dimension larger than 256."
 
+    check_offsets(
+        k,
+        w,
+        u,
+        g,
+        gk,
+        initial_state,
+        chunk_indices,
+        chunk_offsets,
+        sizes=(B * NT * H * K * V, N * H * K * V),
+    )
     if initial_state is None:
         # A runtime zero state avoids the SDK constant-folding bug for
         # rectangular BF16 dot products while preserving every dot operation.

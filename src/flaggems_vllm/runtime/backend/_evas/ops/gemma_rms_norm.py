@@ -30,7 +30,7 @@ from flaggems_vllm.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
-_SINGLE_PASS_MAX_N = 4096
+_SINGLE_PASS_MAX_N = 16384
 _LOOP_TILE_N = 1024
 
 
@@ -112,6 +112,8 @@ def gemma_rms_norm(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor
     with torch_device_fn.device(x_in.device):
         if N <= _SINGLE_PASS_MAX_N:
             w_in = preserve_readonly_contiguous(w)
+            if not w_in.is_contiguous():
+                w_in = w_in.contiguous()
             block_n = max(16, triton.next_power_of_2(N))
             _evas_gemma_rms_norm_kernel[(M,)](
                 x_in,

@@ -30,6 +30,7 @@ from flag_gems.runtime.backend._evas.utils.double_die import is_double_die_enabl
 from flag_gems.runtime.backend._evas.utils.entry import libentry
 
 from .._cast import cast_tensor
+from ..FLA.block_ptr import load_masked_block, make_masked_block_ptr, store_masked_block
 
 logger = logging.getLogger(__name__)
 
@@ -378,7 +379,7 @@ def _conv_prefill_tiled_kernel(
                     )
 
             for tile_off in range(3, length, BLOCK_T):
-                p_x0 = tl.make_block_ptr(
+                p_x0 = make_masked_block_ptr(
                     base=x_seq_base,
                     shape=(D, length),
                     strides=(SX_D, 1),
@@ -386,7 +387,7 @@ def _conv_prefill_tiled_kernel(
                     block_shape=(BLOCK_D, BLOCK_T),
                     order=(1, 0),
                 )
-                p_xm1 = tl.make_block_ptr(
+                p_xm1 = make_masked_block_ptr(
                     base=x_seq_base,
                     shape=(D, length),
                     strides=(SX_D, 1),
@@ -394,7 +395,7 @@ def _conv_prefill_tiled_kernel(
                     block_shape=(BLOCK_D, BLOCK_T),
                     order=(1, 0),
                 )
-                p_xm2 = tl.make_block_ptr(
+                p_xm2 = make_masked_block_ptr(
                     base=x_seq_base,
                     shape=(D, length),
                     strides=(SX_D, 1),
@@ -402,7 +403,7 @@ def _conv_prefill_tiled_kernel(
                     block_shape=(BLOCK_D, BLOCK_T),
                     order=(1, 0),
                 )
-                p_xm3 = tl.make_block_ptr(
+                p_xm3 = make_masked_block_ptr(
                     base=x_seq_base,
                     shape=(D, length),
                     strides=(SX_D, 1),
@@ -411,22 +412,30 @@ def _conv_prefill_tiled_kernel(
                     order=(1, 0),
                 )
                 x0 = (
-                    tl.load(p_x0, boundary_check=(0, 1), padding_option="zero")
+                    load_masked_block(
+                        p_x0, boundary_check=(0, 1), padding_option="zero"
+                    )
                     .to(STATE.dtype.element_ty)
                     .to(tl.float32)
                 )
                 xm1 = (
-                    tl.load(p_xm1, boundary_check=(0, 1), padding_option="zero")
+                    load_masked_block(
+                        p_xm1, boundary_check=(0, 1), padding_option="zero"
+                    )
                     .to(STATE.dtype.element_ty)
                     .to(tl.float32)
                 )
                 xm2 = (
-                    tl.load(p_xm2, boundary_check=(0, 1), padding_option="zero")
+                    load_masked_block(
+                        p_xm2, boundary_check=(0, 1), padding_option="zero"
+                    )
                     .to(STATE.dtype.element_ty)
                     .to(tl.float32)
                 )
                 xm3 = (
-                    tl.load(p_xm3, boundary_check=(0, 1), padding_option="zero")
+                    load_masked_block(
+                        p_xm3, boundary_check=(0, 1), padding_option="zero"
+                    )
                     .to(STATE.dtype.element_ty)
                     .to(tl.float32)
                 )
@@ -441,7 +450,7 @@ def _conv_prefill_tiled_kernel(
                 if SILU:
                     res = res / (1.0 + tl.exp(-res))
                 res_out = res.to(STATE.dtype.element_ty).to(OUT.dtype.element_ty)
-                p_out = tl.make_block_ptr(
+                p_out = make_masked_block_ptr(
                     base=o_seq_base,
                     shape=(D, length),
                     strides=(SO_D, 1),
@@ -449,7 +458,7 @@ def _conv_prefill_tiled_kernel(
                     block_shape=(BLOCK_D, BLOCK_T),
                     order=(1, 0),
                 )
-                tl.store(p_out, res_out, boundary_check=(0, 1))
+                store_masked_block(p_out, res_out, boundary_check=(0, 1))
 
             for tap in tl.static_range(3):
                 pos = length - 3 + tap
@@ -468,7 +477,7 @@ def _conv_prefill_tiled_kernel(
             o_seq_base = OUT + start
             zeros = tl.zeros((BLOCK_D, BLOCK_T), dtype=OUT.dtype.element_ty)
             for tile_off in range(0, length, BLOCK_T):
-                p_out = tl.make_block_ptr(
+                p_out = make_masked_block_ptr(
                     base=o_seq_base,
                     shape=(D, length),
                     strides=(SO_D, 1),
@@ -476,7 +485,7 @@ def _conv_prefill_tiled_kernel(
                     block_shape=(BLOCK_D, BLOCK_T),
                     order=(1, 0),
                 )
-                tl.store(p_out, zeros, boundary_check=(0, 1))
+                store_masked_block(p_out, zeros, boundary_check=(0, 1))
 
 
 def _layout_strides(tensor, mode, varlen):
@@ -567,6 +576,7 @@ def _launch(
         out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     sx = _layout_strides(x, mode, varlen)
     so = _layout_strides(out, mode, varlen)
+    use_silu = activation is True or activation in ("silu", "swish")
     if requests and dim and x.numel():
         use_tiled_prefill = (
             mode == "prefill"
@@ -574,7 +584,8 @@ def _launch(
             and width == 4
             and sx[2] == 1
             and so[2] == 1
-            and x.numel() < (1 << 31)
+            and (dim - 1) * sx[1] + tokens < (1 << 31)
+            and (dim - 1) * so[1] + tokens < (1 << 31)
             and state.stride(1) * dim < (1 << 31)
         )
         if use_tiled_prefill:
@@ -598,7 +609,7 @@ def _launch(
                 slots is not None,
                 initial is not None,
                 bias is not None,
-                activation is True or activation in ("silu", "swish"),
+                use_silu,
                 pad,
                 null,
                 BLOCK_D=32,
@@ -628,7 +639,7 @@ def _launch(
             slots is not None,
             initial is not None,
             bias is not None,
-            activation is True or activation in ("silu", "swish"),
+            use_silu,
             pad,
             null,
             BLOCK_D=32,

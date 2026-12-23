@@ -17,12 +17,15 @@
 import torch
 import triton
 import triton.language as tl
+from flag_gems.runtime.backend._evas.utils.double_die import is_stream_capturing
+from flag_gems.runtime.backend._evas.utils.entry import libentry
 
 
-@triton.jit
+@libentry()
+@triton.jit(do_not_specialize=["N"])
 def _fill_neg_one_kernel(
     dst,
-    N: tl.constexpr,
+    N,
     BLOCK: tl.constexpr,
 ):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -150,6 +153,11 @@ def commit_recurrent_snapshots(
     table_width = (indices.shape[1] if is_table else 1) if width is None else width
     destinations = torch.empty((tokens,), dtype=torch.int32, device=state.device)
     last = torch.empty((slots,), dtype=torch.int32, device=state.device)
+    # Eager Torch copies and Triton launches do not share all SDK events.
+    # During graph capture only record operations, never wait on the host.
+    capturing = is_stream_capturing(state.device)
+    if not capturing:
+        torch.lpu.synchronize()  # allow-torch-compute
     options = dict(num_warps=1, num_stages=1)
     fill_block = min(512, triton.next_power_of_2(tokens))
     _fill_neg_one_kernel[(triton.cdiv(tokens, fill_block),)](
@@ -195,3 +203,6 @@ def commit_recurrent_snapshots(
         BLOCK=block,
         **options,
     )
+    # Finish the commit before the caller copies state back.
+    if not capturing:
+        torch.lpu.synchronize()  # allow-torch-compute

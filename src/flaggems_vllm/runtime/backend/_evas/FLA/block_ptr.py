@@ -30,7 +30,7 @@ def make_masked_block_ptr(
     # Pure affine INT32 pointers + single-sided upper-bound masks so EVAS
     # TritonToStructured lowers 2-D tile loads/stores to hardware 2-D
     # visa.line_copy DMA without generating unsupported vector INT64 selects.
-    # All FLA block offsets are non-negative (`i_t * BT`, `i_k * BK`, etc.).
+    # FLA callers check tensor spans before launch. All block offsets are non-negative (`i_t * BT`, `i_k * BK`, etc.).
     tl.static_assert(len(block_shape) == 1 or len(block_shape) == 2)
     off0 = tl.full((), offsets[0], tl.int32)
     rows = off0 + tl.arange(0, block_shape[0])

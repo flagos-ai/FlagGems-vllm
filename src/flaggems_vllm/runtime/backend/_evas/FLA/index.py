@@ -23,10 +23,10 @@
 import torch
 import triton
 import triton.language as tl
+from flag_gems.runtime.backend._evas.utils.double_die import is_stream_capturing
 from flag_gems.runtime.backend._evas.utils.entry import libentry
 
 from .._cast import cast_tensor
-from .utils import tensor_cache
 
 
 @libentry()
@@ -94,7 +94,6 @@ def _fill_chunk_indices_kernel(
             tl.store(out + safe_pos * 2 + 1, offs.to(tl.int32), mask=valid)
 
 
-@tensor_cache
 def prepare_lens(cu_seqlens: torch.LongTensor) -> torch.IntTensor:
     if cu_seqlens.device.type != "lpu":
         vals = cu_seqlens.tolist()
@@ -120,7 +119,6 @@ def prepare_lens(cu_seqlens: torch.LongTensor) -> torch.IntTensor:
     return lens
 
 
-@tensor_cache
 def prepare_chunk_offsets(
     cu_seqlens: torch.LongTensor, chunk_size: int
 ) -> torch.IntTensor:
@@ -148,10 +146,27 @@ def prepare_chunk_offsets(
     return out
 
 
-@tensor_cache
+def prepare_chunk_metadata(cu_seqlens, chunk_size, chunk_indices, chunk_offsets):
+    """Reuse offsets within this forward only. cu_seqlens can change in place."""
+    if chunk_indices is not None and chunk_offsets is not None:
+        return chunk_indices, chunk_offsets
+    if is_stream_capturing(cu_seqlens.device):
+        raise NotImplementedError(
+            "EVAS graph capture requires precomputed chunk_indices and chunk_offsets"
+        )
+    if chunk_offsets is None:
+        chunk_offsets = prepare_chunk_offsets(cu_seqlens, chunk_size)
+    if chunk_indices is None:
+        chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size, chunk_offsets)
+    return chunk_indices, chunk_offsets
+
+
 def prepare_chunk_indices(
-    cu_seqlens: torch.LongTensor, chunk_size: int
+    cu_seqlens: torch.LongTensor,
+    chunk_size: int,
+    chunk_offsets: torch.Tensor | None = None,
 ) -> torch.IntTensor:
+    """Eager allocation reads the chunk count on the host. Never do this in capture."""
     if cu_seqlens.device.type != "lpu":
         vals = cu_seqlens.tolist()
         pairs = []
@@ -162,8 +177,20 @@ def prepare_chunk_indices(
         return torch.tensor(pairs, dtype=torch.int32, device=cu_seqlens.device).reshape(
             -1, 2
         )
-    chunk_offsets = prepare_chunk_offsets(cu_seqlens, chunk_size)
+    if is_stream_capturing(cu_seqlens.device):
+        raise NotImplementedError(
+            "Pass precomputed chunk_indices during EVAS graph capture"
+        )
+    if chunk_offsets is None:
+        chunk_offsets = prepare_chunk_offsets(cu_seqlens, chunk_size)
+    if (
+        chunk_offsets.device != cu_seqlens.device
+        or chunk_offsets.shape != cu_seqlens.shape
+    ):
+        raise ValueError("chunk_offsets must match the device and shape of cu_seqlens")
     total_chunks = int(chunk_offsets[-1].item())
+    if total_chunks < 0 or 2 * total_chunks >= (1 << 31):
+        raise NotImplementedError("EVAS chunk indices require signed int32 offsets")
     out = torch.empty((total_chunks, 2), dtype=torch.int32, device=cu_seqlens.device)
     n = cu_seqlens.numel() - 1
     if total_chunks > 0 and n > 0:

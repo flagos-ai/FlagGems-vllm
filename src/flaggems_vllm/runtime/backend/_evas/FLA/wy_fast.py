@@ -26,6 +26,7 @@ import triton
 import triton.language as tl
 from flag_gems.runtime.backend._evas.utils.entry import libentry
 
+from ._offsets import check_offsets
 from .block_ptr import load_masked_block, make_masked_block_ptr, store_masked_block
 from .index import prepare_chunk_indices
 
@@ -219,6 +220,7 @@ def recompute_w_u_fwd(
     BK = 64
     BV = 64
 
+    check_offsets(k, v, beta, g_cumsum, A, chunk_indices, sizes=(B * T * H * K,))
     u = torch.empty_like(v)
     w = k.new_empty(B, T, H, K)
     # Varlen kernels get the sequence from chunk_indices; i_b is unused in the

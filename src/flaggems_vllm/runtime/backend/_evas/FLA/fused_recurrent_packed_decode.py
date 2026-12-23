@@ -28,6 +28,7 @@ from flag_gems.runtime.backend._evas.utils.entry import libentry
 from flaggems_vllm.runtime import torch_device_fn
 
 from .._cast import cast_tensor
+from ._offsets import check_offsets
 from .triton_ops_helper import exp
 
 logger = logging.getLogger(__name__)
@@ -262,6 +263,7 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     if B == 0:
         return out, initial_state
 
+    check_offsets(initial_state, mixed_qkv, a, b, out, ssm_state_indices)
     mixed_w = _prepare_readonly(mixed_qkv)
     a_w = _prepare_readonly(a)
     b_w = _prepare_readonly(b)

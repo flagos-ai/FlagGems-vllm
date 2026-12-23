@@ -42,7 +42,8 @@ def _evas_repetition_penalty_kernel(
     if seq_idx >= num_seqs:
         return
 
-    penalty = tl.load(penalties_ptr + seq_idx).to(tl.float32)
+    # Match the shared kernel's promotion rules, including mixed penalty dtypes.
+    penalty = tl.load(penalties_ptr + seq_idx)
     vocab_idx = vocab_offset + tl.arange(0, BLOCK_SIZE)
     valid_vocab = vocab_idx < vocab_size
     idx = seq_idx * vocab_size + vocab_idx
@@ -53,12 +54,12 @@ def _evas_repetition_penalty_kernel(
     output_mask = (
         tl.load(output_mask_ptr + idx, mask=valid_vocab, other=0).to(tl.int32) != 0
     )
-    logits = tl.load(logits_ptr + idx, mask=valid_vocab, other=0.0).to(tl.float32)
+    logits = tl.load(logits_ptr + idx, mask=valid_vocab, other=0.0)
 
     is_repeated = prompt_mask | output_mask
-    penalized = tl.where(logits > 0.0, logits / penalty, logits * penalty)
-    out = tl.where(is_repeated, penalized, logits)
-    tl.store(logits_ptr + idx, out.to(logits_ptr.dtype.element_ty), mask=valid_vocab)
+    logits = tl.where(is_repeated & (logits > 0), logits / penalty, logits)
+    logits = tl.where(is_repeated & (logits <= 0), logits * penalty, logits)
+    tl.store(logits_ptr + idx, logits, mask=valid_vocab)
 
 
 def apply_repetition_penalties(logits, prompt_mask, output_mask, repetition_penalties):
