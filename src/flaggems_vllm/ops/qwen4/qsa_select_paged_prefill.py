@@ -1017,12 +1017,14 @@ def _launch_per_row_cta_topk(logits, visible_blocks, block_indices, k, num_warps
 def _persistent_topk_call(
     logits, visible_blocks, block_indices, topk_workspace, k, max_seq_len
 ):
-    if logits.shape[0] > 32:
+    if logits.shape[0] > 32 or runtime.device.vendor_name == "hygon":
         # Match the pre-#1828 persistent_topk choice for large batches: the
         # generic op now routes num_rows > 32 to the histogram-4096 kernel,
         # which is slower for QSA block scoring (measured on PPU/H800) and
         # requires 1024 threads (above MetaX C550's 512-thread block limit).
         # MetaX uses 64-lane warps, so 8 warps fills its 512-thread block.
+        # Hygon device properties lack shared_memory_per_block_optin, which
+        # the generic persistent_topk TLE path reads; keep it on per-row CTA.
         num_warps = 8 if runtime.device.vendor_name == "metax" else 16
         _launch_per_row_cta_topk(logits, visible_blocks, block_indices, k, num_warps)
         return
