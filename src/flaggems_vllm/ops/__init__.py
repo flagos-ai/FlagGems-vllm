@@ -131,6 +131,9 @@ from flaggems_vllm.ops.fp8_fp4_paged_mqa_logits_graph import (
     fp8_fp4_paged_mqa_logits_graph,
 )
 from flaggems_vllm.ops.from_logits import from_logits
+from flaggems_vllm.ops.gather_and_maybe_dequant_cache import (
+    gather_and_maybe_dequant_cache,
+)
 from flaggems_vllm.ops.gather_block_tables import gather_block_tables
 from flaggems_vllm.ops.fused_add_rms_norm import fused_add_rms_norm
 from flaggems_vllm.ops.fused_q import fused_q
@@ -504,6 +507,7 @@ __all__ = [
     "fused_sigmoid_gating_delta_rule_update",
     "fwht128_quant_fp8",
     "gate_sigmoid_mul",
+    "gather_and_maybe_dequant_cache",
     "gather_block_tables",
     "gather_draft_sampled",
     "gather_rows",

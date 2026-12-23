@@ -1700,6 +1700,22 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '0.3'
+- id: gather_and_maybe_dequant_cache
+  description: 'Gathers MLA KV-cache pages selected by a request block table and,
+    for FP8 storage (E4M3/E5M2), dequantizes them with the scalar cache scale
+    into FP32, FP16, or BF16 output in one pass.
+
+    '
+  for:
+  - _C_cache_ops.gather_and_maybe_dequant_cache
+  labels:
+  - fused
+  - vLLM
+  - MLA
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.4'
 - id: gather_block_tables
   description: |
     Gathers per-request block-table rows selected by an index mapping into
