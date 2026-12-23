@@ -478,10 +478,18 @@ __all__ += [
     "moe_sum",
 ]
 
-# Sparse attention binds the Ascend PIPE enum at import time.
+# Sparse attention and BSND FlashAttention bind the Ascend PIPE enum at import time.
 if triton_version_utils.has_triton_tle_attrs(("dsa.ascend.PIPE",)):
+    from flaggems_vllm.runtime.backend._ascend.ops.flash_attention_bsnd import (
+        flash_attention_bsnd,
+        flash_attention_forward,
+    )
     from flaggems_vllm.runtime.backend._ascend.ops.sparse_flash_attention import (
         sparse_flash_attention,
     )
 
-    __all__ += ["sparse_flash_attention"]
+    __all__ += [
+        "flash_attention_bsnd",
+        "flash_attention_forward",
+        "sparse_flash_attention",
+    ]

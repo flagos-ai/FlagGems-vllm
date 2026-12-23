@@ -870,6 +870,24 @@ ops:
   - Indexing
   stages:
   - beta: '0.3'
+- id: flash_attention_bsnd
+  description: 'Ascend BSND FlashAttention with pure Triton/TLE and custom CANN TLE
+    raw implementations (pure_tle, cann_fp32, cann_fp16_bm256).
+
+    Supports BF16/FP16, GQA, head_dim=128, non-causal and bottom-right causal
+    masking, optional per-head learnable_sink, and optional FP32 LSE output.
+    '
+  for:
+  - torch_npu.npu_fused_infer_attention_score_v2
+  labels:
+  - fused
+  - vLLM
+  - Ascend
+  - NoCPU
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '0.4.0'
 - id: flash_attention_forward
   description: Forward pass of FlashAttention computing scaled dot-product attention.
   for:
