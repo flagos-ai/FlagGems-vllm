@@ -302,10 +302,11 @@ ops:
   stages:
   - beta: '0.3'
 - id: chunk_gated_delta_rule_fwd
-  description: 'The forward case for `ChunkGatedDeltaRuleFunction` with Flash Linear
-    Attention (FLA).
-
-    '
+  description: |
+    The forward case for `ChunkGatedDeltaRuleFunction` with Flash Linear
+    Attention (FLA). On Hygon DCU (gfx936), uses a pure-Triton register-level
+    Block-Schur inverse, high-bandwidth W/U recomputation, and adaptive-BV
+    fused state/output tail with native FLA fallback for non-specialized shapes.
   for:
   - chunk_gated_delta_rule_fwd
   labels:
