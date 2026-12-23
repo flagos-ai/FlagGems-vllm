@@ -629,6 +629,7 @@ def test_paged_long_query_empty_kv():
     )
 
 
+@pytest.mark.flash_attn_varlen_func_w8a8
 @pytest.mark.skipif(
     flaggems_vllm.vendor_name != "ascend", reason="Ascend KV addressing"
 )
@@ -660,6 +661,7 @@ def test_ascend_strided_page_table():
     gems_assert_equal(result, torch.ones_like(result))
 
 
+@pytest.mark.flash_attn_varlen_func_w8a8
 @pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend KV layout")
 def test_ascend_rejects_mismatched_kv():
     q = torch.empty((1, 2, 64), device=flaggems_vllm.device, dtype=torch.int8)

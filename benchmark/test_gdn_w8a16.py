@@ -713,11 +713,16 @@ def ascend_gdn_native_runtime():
             pass
     try:
         chunk_op = torch_npu.npu_chunk_gated_delta_rule
+    except AttributeError:
+        chunk_op = None
+    try:
         recurrent_op = torch_npu.npu_recurrent_gated_delta_rule
-    except AttributeError as exc:
+    except AttributeError:
+        recurrent_op = None
+    if chunk_op is None and recurrent_op is None:
         raise RuntimeError(
             "Ascend GDN baseline requires torch_npu native GDN ops or fla_npu"
-        ) from exc
+        )
     return (
         "torch_npu",
         chunk_op,
@@ -731,6 +736,10 @@ def ascend_gdn_native_runtime():
 def prepare_ascend_gdn_decode_baseline(reference):
     """Native Ascend BF16 activations / FP32 state, including gating and QK norm."""
     _, _, normalize_qk, gating, _, recurrent = ascend_gdn_native_runtime()
+    if recurrent is None:
+        raise RuntimeError(
+            "Ascend GDN decode baseline requires torch_npu.npu_recurrent_gated_delta_rule or fla_npu"
+        )
     mixed, a, b, a_log, bias, scale, state, out, indices, normalize = reference
     a, b = (tensor.to(torch.bfloat16) for tensor in (a, b))
     is_packed = not isinstance(mixed, tuple)
@@ -783,6 +792,10 @@ def prepare_ascend_gdn_decode_baseline(reference):
 def prepare_ascend_gdn_prefill_baseline(reference):
     """Native chunk metadata is constructed outside the timed public call."""
     backend, prefill, normalize_qk, _, build_metadata, _ = ascend_gdn_native_runtime()
+    if prefill is None:
+        raise RuntimeError(
+            "Ascend GDN prefill baseline requires torch_npu.npu_chunk_gated_delta_rule or fla_npu"
+        )
     q, k, v, beta = (
         reference[name].to(torch.bfloat16) for name in ("q", "k", "v", "beta")
     )
