@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from importlib import import_module
 
 from flaggems_vllm.runtime.backend._metax.ops.top_k_per_row_decode import ensure_tle
+
+logger = logging.getLogger(__name__)
 
 _generic = import_module("flaggems_vllm.ops.top_k_per_row_prefill")
 
@@ -38,6 +41,7 @@ def top_k_per_row_prefill(
     *,
     mask_negative_infinity=False,
 ):
+    logger.debug("GEMS_METAX TOP_K_PER_ROW_PREFILL")
     block_size = None
     num_final_items = None
     if not mask_negative_infinity and ensure_tle():
