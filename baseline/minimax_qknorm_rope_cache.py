@@ -33,17 +33,6 @@ def native():
     return op
 
 
-def ascend_native():
-    """The installed vLLM-Ascend separate-cache API, if available."""
-    try:
-        from vllm_ascend.ops.triton.msa.minimax_qknorm_rope_cache import (
-            minimax_qknorm_rope_cache,
-        )
-    except (ImportError, OSError, AttributeError):
-        return None
-    return minimax_qknorm_rope_cache
-
-
 def grid():
     return [
         {"tokens": t, "heads": q, "block_size": 16}

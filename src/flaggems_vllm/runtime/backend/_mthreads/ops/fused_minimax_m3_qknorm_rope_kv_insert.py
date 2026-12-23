@@ -3,7 +3,7 @@
 """MiniMax M3 launch policy for MTT S5000."""
 
 
-def launch_config(tokens, heads):
+def launch_config(tokens: int, heads: int) -> tuple[int, int]:
     # Warp32 decode uses one head per CTA. Wider groups reuse RoPE and
     # weights at prefill sizes; wave count is tuned for the S5000 compiler.
     if tokens <= 64:

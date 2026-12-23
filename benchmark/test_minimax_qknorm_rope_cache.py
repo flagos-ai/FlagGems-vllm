@@ -5,15 +5,25 @@ import pytest
 import torch
 
 import flaggems_vllm
-from baseline.minimax_qknorm_rope_cache import ascend_native, native, separate_inputs
-
-from . import base
-from .conftest import Config
-from .consts import BenchLevel, BenchMode
+from baseline.minimax_qknorm_rope_cache import native, separate_inputs
 
 
-class MiniMaxBenchmark(base.Benchmark):
+def ascend_native():
+    """The installed vLLM-Ascend separate-cache API, if available."""
+    try:
+        from vllm_ascend.ops.triton.msa.minimax_qknorm_rope_cache import (
+            minimax_qknorm_rope_cache,
+        )
+    except (ImportError, OSError, AttributeError):
+        return None
+    return minimax_qknorm_rope_cache
+
+
+class MiniMaxWorkload:
     def set_shapes(self, shape_file_path=None):
+        from .conftest import Config
+        from .consts import BenchLevel
+
         tokens = (
             (16, 128, 256)
             if Config.bench_level == BenchLevel.CORE
@@ -95,6 +105,13 @@ class MiniMaxBenchmark(base.Benchmark):
 @pytest.mark.minimax_qknorm_rope_cache
 @torch.inference_mode()
 def test_perf_minimax_qknorm_rope_cache():
+    from . import base
+    from .conftest import Config
+    from .consts import BenchMode
+
+    class MiniMaxBenchmark(MiniMaxWorkload, base.Benchmark):
+        pass
+
     vendor = flaggems_vllm.vendor_name
     reference = None
     if vendor == "nvidia" and torch.cuda.is_available():

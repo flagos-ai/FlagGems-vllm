@@ -7,7 +7,7 @@ import pytest
 import torch
 
 import flaggems_vllm
-from baseline.minimax_qknorm_rope_cache import ascend_native
+from benchmark.test_minimax_qknorm_rope_cache import ascend_native
 
 CACHE_NAMES = ("key_cache", "value_cache", "index_cache")
 
