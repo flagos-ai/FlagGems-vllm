@@ -90,7 +90,6 @@ if _triton_version_utils.has_triton_tle(3, 6, 0):
     if _triton_version_utils.supports_tle_primitives(
         ("gpu.alloc", "gpu.wgmma", "gpu.wgmma_wait", "gpu.set_layout"),
         ("gpu.BlockEncoding", "gpu.smem"),
-        backend="nvidia",
     ):
         from flaggems_vllm.runtime.backend._nvidia.hopper.ops.lightning_attention import (
             lightning_attention,

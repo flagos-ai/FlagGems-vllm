@@ -77,21 +77,16 @@ def has_triton_tle_attrs(
 
 
 def supports_tle_primitives(
-    primitives: tuple[str, ...], symbols: tuple[str, ...] = (), *, backend: str
+    primitives: tuple[str, ...], symbols: tuple[str, ...] = ()
 ) -> bool:
     """Check one backend route for the complete set of required TLE primitives."""
     # Layout types and memory scopes have no entry in the primitive registry.
-    if not has_triton_tle_attrs(primitives + symbols, major=3, minor=6):
+    if not has_triton_tle_attrs(symbols, major=3, minor=6):
         return False
     try:
         import triton.experimental.tle as tle_api
 
-        if hasattr(tle_api, "is_tle_supported"):
-            return bool(tle_api.is_tle_supported(primitives))
-
-        # FlagTree 0.7.0 only exposes the backend-specific primitive registry.
-        supported = tle_api.get_supported_primitives(backend)
-        return all(name in supported for name in primitives)
+        return bool(tle_api.is_tle_supported(primitives))
     except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError):
         return False
 

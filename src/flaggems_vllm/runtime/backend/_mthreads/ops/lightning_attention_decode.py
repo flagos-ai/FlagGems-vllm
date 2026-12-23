@@ -26,10 +26,10 @@ from flaggems_vllm.utils.triton_version_utils import supports_tle_primitives
 logger = logging.getLogger(__name__)
 
 _HAS_DECODE_LAYOUT = supports_tle_primitives(
-    ("gpu.set_layout",), ("gpu.BlockEncoding", "gpu.SlicedEncoding"), backend="mthreads"
+    ("gpu.set_layout",), ("gpu.BlockEncoding", "gpu.SlicedEncoding")
 )
 _HAS_DECODE_SHARED = _HAS_DECODE_LAYOUT and supports_tle_primitives(
-    ("gpu.set_layout", "gpu.alloc", "gpu.local_ptr"), ("gpu.smem",), backend="mthreads"
+    ("gpu.set_layout", "gpu.alloc", "gpu.local_ptr"), ("gpu.smem",)
 )
 if _HAS_DECODE_LAYOUT:
     import triton.experimental.tle.language as tle
