@@ -32,9 +32,26 @@ PAGED_CASES = [
     (64, 16, 2, True),
     (8, 8, 1, "token"),
     (64, 8, 8, False),
+    (16, 16, 2, "window"),
+    (16, 16, 2, "compressed"),
 ]
 PACKED_HEADS = [8, 16, 64]
-SEQUSED_LENGTHS = [[8, 0], [1, 2, 2, 3], [0, 0, 0, 0]]
+SEQUSED_LENGTHS = [
+    (16, [8, 0]),
+    (16, [1, 2, 2, 3]),
+    (16, [0, 0, 0, 0]),
+    (16, [5, 0, 6]),
+    (16, [3, 0, 2, 5, 0, 4]),
+    (4, [1, 0, 1, 1, 0]),
+]
+CACHE_LENGTHS = ["window", "compressed", True]
+PAGE_CASES = [(16, 64), (64, 192)]
+PER_REQUEST = (
+    "block_table",
+    "extra_block_table",
+    "cache_seqlens",
+    "extra_cache_seqlens",
+)
 
 ATOL, RTOL = 2e-3, 0.01
 
@@ -50,7 +67,15 @@ def _load_mega_mla():
     return mega_mla
 
 
-def _make_inputs(tokens, heads, kv_cols, window_pages=None, compressed_pages=None):
+def _make_inputs(
+    tokens,
+    heads,
+    kv_cols,
+    window_pages=None,
+    compressed_pages=None,
+    page=PAGE_SIZE,
+    window_cols=WINDOW_COLS,
+):
     generator = torch.Generator().manual_seed(31)
 
     def randn(*shape):
@@ -73,19 +98,19 @@ def _make_inputs(tokens, heads, kv_cols, window_pages=None, compressed_pages=Non
         randint(121, 128, (n, k // 64, 2)).to(torch.uint8).view(torch.float8_e8m0fnu)
         for n, k in weight_shapes
     ]
-    compressed_cols = kv_cols - WINDOW_COLS
-    compressed_pages = compressed_pages or max(5, -(-compressed_cols // PAGE_SIZE) + 1)
-    window_pages = window_pages or max(2, -(-(PAGE_SIZE + tokens) // PAGE_SIZE))
-    window_indices = randint(PAGE_SIZE, 2 * PAGE_SIZE, (tokens, WINDOW_COLS))
+    compressed_cols = kv_cols - window_cols
+    compressed_pages = compressed_pages or max(5, -(-compressed_cols // page) + 1)
+    window_pages = window_pages or max(2, -(-(page + tokens) // page))
+    window_indices = randint(page, 2 * page, (tokens, window_cols))
     window_indices[:, ::7] = -1
     compressed_indices = randint(
-        PAGE_SIZE, compressed_pages * PAGE_SIZE, (tokens, compressed_cols)
+        page, compressed_pages * page, (tokens, compressed_cols)
     )
     compressed_indices[:, ::11] = -1
     theta = randn(tokens, 32)
 
     def cache(pages):
-        return (randn(pages, PAGE_SIZE, 1, HEAD_DIM) * 0.1).to(torch.bfloat16)
+        return (randn(pages, page, 1, HEAD_DIM) * 0.1).to(torch.bfloat16)
 
     return dict(
         hidden_states=(randn(tokens, HIDDEN_DIM) * 0.1).to(torch.bfloat16),
@@ -104,9 +129,7 @@ def _make_inputs(tokens, heads, kv_cols, window_pages=None, compressed_pages=Non
         attn_sink=randn(1, heads),
         rope_cos=theta.cos(),
         rope_sin=theta.sin(),
-        window_cache_slots=torch.arange(
-            PAGE_SIZE, PAGE_SIZE + tokens, dtype=torch.int32
-        ),
+        window_cache_slots=torch.arange(page, page + tokens, dtype=torch.int32),
     )
 
 
@@ -177,22 +200,7 @@ def _paged_options(inputs, batches, lengths, generator):
         block_table[request, 0] * PAGE_SIZE + torch.arange(tokens) % (tokens // batches)
     ).to(torch.int32)
     options = dict(block_table=block_table, extra_block_table=extra_block_table)
-    if lengths is True:
-        options["cache_seqlens"] = torch.randint(
-            0,
-            window_columns * PAGE_SIZE + 1,
-            (batches,),
-            dtype=torch.int32,
-            generator=generator,
-        )
-        options["extra_cache_seqlens"] = torch.randint(
-            0,
-            compressed_columns * PAGE_SIZE + 1,
-            (batches,),
-            dtype=torch.int32,
-            generator=generator,
-        )
-    elif lengths == "token":
+    if lengths == "token":
         options["topk_length"] = torch.tensor(
             [0, 1, 63, WINDOW_COLS], dtype=torch.int32
         ).repeat(-(-tokens // 4))[:tokens]
@@ -200,6 +208,34 @@ def _paged_options(inputs, batches, lengths, generator):
             [0, 1, 257, inputs["extra_indices_in_kvcache"].shape[1]],
             dtype=torch.int32,
         ).repeat(-(-tokens // 4))[:tokens]
+    else:
+        options.update(
+            _cache_length_options(
+                inputs,
+                lengths,
+                batches,
+                generator,
+                (window_columns * PAGE_SIZE, compressed_columns * PAGE_SIZE),
+            )
+        )
+    return options
+
+
+def _cache_length_options(inputs, lengths, batches, generator, high=None, low=0):
+    """The cache lengths selected by ``lengths`` ("window", "compressed" or True
+    for both) of ``batches`` requests: random in [low, high] per cache (paged:
+    up to the rows one request's block table routes; flat: from PAGE_SIZE, where
+    the indices start, up to the cache size)."""
+    caches = (inputs["k_cache"], inputs["extra_k_cache"])
+    options = {}
+    for i, (kind, name) in enumerate(
+        (("window", "cache_seqlens"), ("compressed", "extra_cache_seqlens"))
+    ):
+        if lengths is True or lengths == kind:
+            limit = (high or [cache.shape[0] * PAGE_SIZE for cache in caches])[i]
+            options[name] = torch.randint(
+                low, limit + 1, (batches,), dtype=torch.int32, generator=generator
+            )
     return options
 
 
@@ -273,31 +309,40 @@ def _attention(query, keys, invalid, sink):
     return (prob.to(torch.bfloat16).float() @ keys).to(torch.bfloat16)
 
 
+def _flat_batches(tokens, options):
+    """Requests of a flat layout: the rows of every per-request tensor (the TopK
+    lengths count when they are not per token), which must all agree."""
+    rows = [
+        int(options[name].shape[0])
+        for name in PER_REQUEST
+        if options.get(name) is not None
+    ]
+    rows += [
+        int(options[name].shape[0])
+        for name in ("topk_length", "extra_topk_length")
+        if options.get(name) is not None and options[name].shape[0] != tokens
+    ]
+    assert len(set(rows)) <= 1, rows
+    return rows[0] if rows else 1
+
+
 def _query_batches(tokens, options):
     """(batch, start, span, used, active) of every token: the request it belongs
     to, that request's token range and how many of them are live queries."""
     cu, used = options.get("cu_seqlens_qo"), options.get("seqused_q")
     rows = torch.arange(tokens)
     if cu is None and used is None:
-        lengths = next(
-            (
-                options[name]
-                for name in ("topk_length", "extra_topk_length")
-                if options.get(name) is not None and options[name].numel() != tokens
-            ),
-            None,
-        )
-        span = tokens // (lengths.numel() if lengths is not None else 1)
+        span = tokens // _flat_batches(tokens, options)
         batch = rows // span
         size = torch.full((tokens,), span)
         return batch, batch * span, size, size, torch.ones(tokens, dtype=torch.bool)
     if cu is None:
-        cu = torch.arange(used.numel() + 1) * (tokens // used.numel())
+        cu = torch.arange(used.numel() + 1) * tokens // used.numel()
     batch = (rows[:, None] >= cu[1:][None, :]).sum(1).clamp(max=cu.numel() - 2)
     start = cu[batch].clamp(0, tokens)
     end = cu[batch + 1].clamp(max=tokens)
     span = torch.maximum(end - start, torch.zeros_like(start))
-    used = torch.minimum(used[batch].clamp_min(0), span)
+    used = span if used is None else torch.minimum(used[batch].clamp_min(0), span)
     return batch, start, span, used, (rows >= start) & (rows < start + used)
 
 
@@ -309,11 +354,11 @@ def _route(indices, batch, table, cache_len, topk, page, pages):
     if topk is not None:
         limit = topk if topk.numel() == indices.shape[0] else topk[batch]
         valid = valid & (torch.arange(indices.shape[1]) < limit[:, None])
+    if cache_len is not None:
+        valid = valid & (indices < cache_len[batch].clamp_min(0)[:, None])
     if table is None:
         return torch.where(valid & (indices < pages * page), indices, -1)
     valid = valid & (indices < table.shape[1] * page)
-    if cache_len is not None:
-        valid = valid & (indices < cache_len[batch].clamp_min(0)[:, None])
     logical = torch.where(valid, indices, 0)
     physical = table[batch[:, None], logical // page]
     found = valid & (physical >= 0) & (physical < pages)
@@ -371,13 +416,13 @@ def _reference(inputs, options=None):
     expected_window = window.clone()
     rows = window.shape[0] * window.shape[1]
     slots = inputs["window_cache_slots"][:tokens]
-    written = (slots >= PAGE_SIZE) & (slots < rows) & active
-    expected_window.view(-1, HEAD_DIM)[slots[written].long()] = record[written]
+    written = (slots >= window.shape[1]) & (slots < rows) & active
+    expected_window.reshape(-1, HEAD_DIM)[slots[written].long()] = record[written]
     written_rows = torch.zeros(rows, dtype=torch.bool)
     written_rows[slots[written].long()] = True
 
     def gather(cache, indices):
-        rows = cache.view(-1, HEAD_DIM).float()[indices.clamp_min(0).long()]
+        rows = cache.reshape(-1, HEAD_DIM).float()[indices.clamp_min(0).long()]
         return rows.masked_fill((indices < 0)[..., None], 0.0)
 
     keys = torch.cat(
@@ -449,6 +494,17 @@ def _assert_close(out, expected, active=None):
         assert worst <= 1, reason
 
 
+def _assert_split_matters(inputs, options):
+    """A multi-request case must really depend on the split: some live token sits
+    outside request 0, and the reference differs from the one with every token
+    in request 0 (what an operator ignoring the request count would compute)."""
+    tokens = inputs["hidden_states"].shape[0]
+    batch, _, _, _, active = _query_batches(tokens, options)
+    assert bool((active & (batch > 0)).any())
+    one = dict(options, cu_seqlens_qo=torch.tensor([0, tokens], dtype=torch.int32))
+    assert not torch.equal(_reference(inputs, one)[0], _reference(inputs, options)[0])
+
+
 def _run(mega_mla, inputs, options):
     """The operator on device against the CPU reference: output and records.  The
     inputs and options stay on the CPU; what the operator saw is moved."""
@@ -486,6 +542,24 @@ def test_mega_mla(tokens, heads, kv_cols):
 @pytest.mark.skipif(
     flaggems_vllm.vendor_name != "ascend", reason="mega_mla runs on Ascend 910B"
 )
+@pytest.mark.parametrize(
+    "heads,window_cols", PAGE_CASES[:1] if QUICK_MODE else PAGE_CASES
+)
+def test_mega_mla_small_pages(heads, window_cols):
+    """Page size 64 with a window width that is not a multiple of the KV block: the window and the
+    compressed records then share a block, and the workspace has to hold that extra block.
+    """
+    mega_mla = _load_mega_mla()
+    inputs = _make_inputs(
+        64, heads, window_cols + 576, page=64, window_cols=window_cols
+    )
+    _run(mega_mla, inputs, {})
+
+
+@pytest.mark.mega_mla
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend", reason="mega_mla runs on Ascend 910B"
+)
 @pytest.mark.parametrize("kind", TOPK_LENGTHS[:1] if QUICK_MODE else TOPK_LENGTHS)
 def test_mega_mla_topk_lengths(kind):
     mega_mla = _load_mega_mla()
@@ -505,6 +579,8 @@ def test_mega_mla_paged(heads, tokens, batches, lengths):
     inputs = _make_inputs(tokens, heads, 640, 1 + 2 * batches, 1 + 4 * batches)
     options = _paged_options(inputs, batches, lengths, torch.Generator().manual_seed(5))
     _run(mega_mla, inputs, options)
+    if batches > 1:
+        _assert_split_matters(inputs, options)
 
 
 @pytest.mark.mega_mla
@@ -532,6 +608,12 @@ def test_mega_mla_packed(heads):
     reused = mega_mla(**seen, **spans, sequence_metadata=metadata)
     torch.npu.synchronize()
     _assert_close(reused, _reference(inputs, options)[0], active)
+    again, metadata = mega_mla(
+        **seen, **spans, sequence_metadata=metadata, return_sequence_metadata=True
+    )
+    torch.npu.synchronize()
+    assert torch.equal(again, out)
+    assert torch.equal(metadata.query_info.cpu(), _query_info(options, tokens))
 
     before = seen["k_cache"].clone()
     seen_options["seqused_q"].zero_()
@@ -550,10 +632,123 @@ def test_mega_mla_packed(heads):
     flaggems_vllm.vendor_name != "ascend", reason="mega_mla runs on Ascend 910B"
 )
 @pytest.mark.parametrize(
-    "lengths", SEQUSED_LENGTHS[:1] if QUICK_MODE else SEQUSED_LENGTHS
+    "tokens,lengths", SEQUSED_LENGTHS[:1] if QUICK_MODE else SEQUSED_LENGTHS
 )
-def test_mega_mla_seqused(lengths):
+def test_mega_mla_seqused(tokens, lengths):
     mega_mla = _load_mega_mla()
-    inputs = _make_inputs(16, 16, 640)
+    inputs = _make_inputs(tokens, 16, 640)
     options = dict(seqused_q=torch.tensor(lengths, dtype=torch.int32))
     _run(mega_mla, inputs, options)
+
+
+@pytest.mark.mega_mla
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend", reason="mega_mla runs on Ascend 910B"
+)
+def test_mega_mla_cu_seqlens():
+    """cu_seqlens_qo alone: every token of each request (an empty one included)
+    is a live query."""
+    mega_mla = _load_mega_mla()
+    inputs = _make_inputs(16, 16, 640)
+    options = dict(cu_seqlens_qo=torch.tensor([0, 2, 2, 7, 16], dtype=torch.int32))
+    *_, active = _run(mega_mla, inputs, options)
+    assert bool(active.all())
+
+
+@pytest.mark.mega_mla
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend", reason="mega_mla runs on Ascend 910B"
+)
+@pytest.mark.parametrize("lengths", CACHE_LENGTHS[:1] if QUICK_MODE else CACHE_LENGTHS)
+def test_mega_mla_cache_lengths(lengths):
+    mega_mla = _load_mega_mla()
+    inputs = _make_inputs(16, 16, 640)
+    options = _cache_length_options(
+        inputs, lengths, 2, torch.Generator().manual_seed(5), low=PAGE_SIZE
+    )
+    _run(mega_mla, inputs, options)
+    _assert_split_matters(inputs, options)
+
+
+@pytest.mark.mega_mla
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend", reason="mega_mla runs on Ascend 910B"
+)
+def test_mega_mla_rejects_mismatched_requests():
+    """A block table without its pair, per-request tensors of different request
+    counts, a flat token count the request count does not divide and
+    per-request tensors shorter than the requests of cu_seqlens_qo or of
+    reused metadata are refused."""
+    mega_mla = _load_mega_mla()
+    from flaggems_vllm.runtime.backend._ascend.ops.mega_mla import QueryMetadata
+
+    inputs = {
+        name: value.to(flaggems_vllm.device)
+        for name, value in _make_inputs(16, 16, 640).items()
+    }
+
+    def i32(shape):
+        return torch.zeros(shape, dtype=torch.int32, device=flaggems_vllm.device)
+
+    tables = dict(block_table=i32((2, 4)), extra_block_table=i32((2, 4)))
+    for options in (
+        dict(block_table=i32((2, 4))),
+        dict(extra_block_table=i32((2, 4))),
+        dict(**tables, cache_seqlens=i32((3,))),
+        dict(block_table=i32((3, 4)), extra_block_table=i32((3, 4))),
+        dict(**tables, cu_seqlens_qo=i32((4,))),
+    ):
+        with pytest.raises(ValueError):
+            mega_mla(**inputs, **options)
+    metadata = QueryMetadata(i32((16, 8)), 16, 2)
+    with pytest.raises(ValueError):
+        mega_mla(
+            **inputs,
+            sequence_metadata=metadata,
+            block_table=i32((1, 4)),
+            extra_block_table=i32((1, 4)),
+        )
+
+
+@pytest.mark.mega_mla
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend", reason="mega_mla runs on Ascend 910B"
+)
+def test_mega_mla_shares_scratch():
+    """Token counts up to the next power of two share the scratch tensors and stay
+    correct one after the other; the next bucket gets scratch of its own."""
+    mega_mla = _load_mega_mla()
+    from flaggems_vllm.runtime.backend._ascend.ops.mega_mla import MegaMlaWorkspace
+
+    dev = flaggems_vllm.device
+    names = (
+        "query_down_proj_weight",
+        "kv_proj_weight",
+        "query_up_proj_weight",
+        "query_down_proj_scale",
+        "kv_proj_scale",
+        "query_up_proj_scale",
+    )
+    first = _make_inputs(72, 16, 640)
+    workspace = MegaMlaWorkspace(*(first[name].to(dev) for name in names), heads=16)
+    outputs = {}
+    for tokens in (72, 128, 129, 72):
+        inputs = _make_inputs(tokens, 16, 640)
+        inputs.update({name: first[name] for name in names})
+        expected, _, _, active = _reference(inputs, {})
+        out = mega_mla(
+            **{name: value.to(dev) for name, value in inputs.items()},
+            workspace=workspace,
+        )
+        torch.npu.synchronize()
+        _assert_close(out, expected, active)
+        if tokens in outputs:
+            assert torch.equal(out, outputs[tokens]), "changed after another plan ran"
+        outputs[tokens] = out
+    plans = list(workspace._plans.values())
+    assert [plan.key.tokens for plan in plans] == [72, 128, 129]
+    cores = workspace.cube_cores
+    assert [plan.kv.shape[1] for plan in plans] == [-(-128 // cores)] * 2 + [
+        -(-256 // cores)
+    ]
+    assert plans[0].kv.data_ptr() == plans[1].kv.data_ptr() != plans[2].kv.data_ptr()

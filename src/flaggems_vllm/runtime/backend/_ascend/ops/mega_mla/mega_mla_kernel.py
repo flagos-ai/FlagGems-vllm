@@ -53,8 +53,9 @@ def _mega_mla(
     N_WKV: tl.constexpr, N_QB: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, GR: tl.constexpr,
     WIN_PAGE: tl.constexpr, WIN_PAGES: tl.constexpr, WIN_STRIDE: tl.constexpr, WIN_TABLE_COLS: tl.constexpr,
     CMP_PAGE: tl.constexpr, CMP_PAGES: tl.constexpr, CMP_STRIDE: tl.constexpr, CMP_TABLE_COLS: tl.constexpr,
-    PAGED: tl.constexpr, HAS_CACHE_LEN: tl.constexpr, HAS_WIN_TOPK: tl.constexpr, HAS_CMP_TOPK: tl.constexpr,
-    WIN_TOPK_PER_TOKEN: tl.constexpr, CMP_TOPK_PER_TOKEN: tl.constexpr, B: tl.constexpr, PB: tl.constexpr,
+    PAGED: tl.constexpr, HAS_WIN_CACHE_LEN: tl.constexpr, HAS_CMP_CACHE_LEN: tl.constexpr,
+    HAS_WIN_TOPK: tl.constexpr, HAS_CMP_TOPK: tl.constexpr, WIN_TOPK_PER_TOKEN: tl.constexpr,
+    CMP_TOPK_PER_TOKEN: tl.constexpr, B: tl.constexpr, PB: tl.constexpr,
     MODE: tl.constexpr, CORES: tl.constexpr, MT: tl.constexpr, GBM: tl.constexpr,
     M0: tl.constexpr, STREAM: tl.constexpr, DEF_CHUNKS: tl.constexpr, SPLIT_HEADS: tl.constexpr, BNA: tl.constexpr,
     BNB: tl.constexpr, BNC: tl.constexpr, SM_ONE: tl.constexpr, ROPE_ROWS: tl.constexpr, KV_ROWS: tl.constexpr
@@ -75,8 +76,8 @@ def _mega_mla(
     C_ITEMS: tl.constexpr = T * CMP_BLKS * CH
     C1: tl.constexpr = C_ITEMS * 3 // 8
     C2: tl.constexpr = C_ITEMS // 2
-    WIN: tl.constexpr = (KW, WIN_PAGE, WIN_PAGES, WIN_STRIDE, WIN_TABLE_COLS, HAS_WIN_TOPK, WIN_TOPK_PER_TOKEN)
-    CMP: tl.constexpr = (KC, CMP_PAGE, CMP_PAGES, CMP_STRIDE, CMP_TABLE_COLS, HAS_CMP_TOPK, CMP_TOPK_PER_TOKEN)
+    WIN: tl.constexpr = (KW, WIN_PAGE, WIN_PAGES, WIN_STRIDE, WIN_TABLE_COLS, HAS_WIN_TOPK, HAS_WIN_CACHE_LEN, WIN_TOPK_PER_TOKEN)
+    CMP: tl.constexpr = (KC, CMP_PAGE, CMP_PAGES, CMP_STRIDE, CMP_TABLE_COLS, HAS_CMP_TOPK, HAS_CMP_CACHE_LEN, CMP_TOPK_PER_TOKEN)
     # fmt: on
 
     with tle.scope(core_mode="vector"):
@@ -84,7 +85,7 @@ def _mega_mla(
         D._gather_list(
             WS_KV, WS_MASK, WIN_IDX, WIN_TABLE, WIN_LEN, WIN_TOPK, KCACHE, CMP_IDX, CMP_TABLE, CMP_LEN, CMP_TOPK,
             CMP_CACHE, ZERO_ROWS, CU_Q, USED_Q, QUERY_INFO, sid, T, NSUB, NUM_BLOCKS, WIN_BLOCKS, KP, BKV, GR, PAGED,
-            HAS_CACHE_LEN, B, PB, MODE, WIN, CMP, WIN_BLOCKS, CMP_BLKS, CH, 0, C1,
+            B, PB, MODE, WIN, CMP, WIN_BLOCKS, CMP_BLKS, CH, 0, C1,
         )
         # fmt: on
 
@@ -113,7 +114,7 @@ def _mega_mla(
         D._gather_list(
             WS_KV, WS_MASK, WIN_IDX, WIN_TABLE, WIN_LEN, WIN_TOPK, KCACHE, CMP_IDX, CMP_TABLE, CMP_LEN, CMP_TOPK,
             CMP_CACHE, ZERO_ROWS, CU_Q, USED_Q, QUERY_INFO, sid, T, NSUB, NUM_BLOCKS, WIN_BLOCKS, KP, BKV, GR, PAGED,
-            HAS_CACHE_LEN, B, PB, MODE, WIN, CMP, WIN_BLOCKS, CMP_BLKS, CH, C1, C2,
+            B, PB, MODE, WIN, CMP, WIN_BLOCKS, CMP_BLKS, CH, C1, C2,
         )
         # fmt: on
         for g_tok in range(sid, T, NSUB):
@@ -208,7 +209,7 @@ def _mega_mla(
         D._gather_list(
             WS_KV, WS_MASK, WIN_IDX, WIN_TABLE, WIN_LEN, WIN_TOPK, KCACHE, CMP_IDX, CMP_TABLE, CMP_LEN, CMP_TOPK,
             CMP_CACHE, ZERO_ROWS, CU_Q, USED_Q, QUERY_INFO, sid, T, NSUB, NUM_BLOCKS, WIN_BLOCKS, KP, BKV, GR, PAGED,
-            HAS_CACHE_LEN, B, PB, MODE, WIN, CMP, WIN_BLOCKS, CMP_BLKS, CH, C2, -1,
+            B, PB, MODE, WIN, CMP, WIN_BLOCKS, CMP_BLKS, CH, C2, -1,
         )
         # fmt: on
 
@@ -229,7 +230,7 @@ def _mega_mla(
             D._gather_list(
                 WS_KV, WS_MASK, WIN_IDX, WIN_TABLE, WIN_LEN, WIN_TOPK, KCACHE, CMP_IDX, CMP_TABLE, CMP_LEN, CMP_TOPK,
                 CMP_CACHE, ZERO_ROWS, CU_Q, USED_Q, QUERY_INFO, sid, T, NSUB, NUM_BLOCKS, WIN_BLOCKS, KP, BKV, GR,
-                PAGED, HAS_CACHE_LEN, B, PB, MODE, WIN, CMP, 0, WIN_BLOCKS, CHUNKS, 0, -1,
+                PAGED, B, PB, MODE, WIN, CMP, 0, WIN_BLOCKS, CHUNKS, 0, -1,
             )
             # fmt: on
         tle.dsa.ascend.sync_block_set(
@@ -284,7 +285,7 @@ def _mega_mla(
                 D._gather_deferred(
                     sid, tok0, WS_KV, WS_MASK, WIN_IDX, WIN_TABLE, WIN_LEN, WIN_TOPK, KCACHE, CMP_IDX, CMP_TABLE,
                     CMP_LEN, CMP_TOPK, CMP_CACHE, ZERO_ROWS, CU_Q, USED_Q, QUERY_INFO, T, NUM_BLOCKS, WIN_BLOCKS, KP,
-                    BKV, CHUNKS, DEF, GR, PAGED, HAS_CACHE_LEN, B, PB, MODE, WIN, CMP,
+                    BKV, CHUNKS, DEF, GR, PAGED, B, PB, MODE, WIN, CMP,
                 )
                 # fmt: on
                 tle.dsa.ascend.sync_block_set(
@@ -301,7 +302,7 @@ def _mega_mla(
                         D._gather_deferred(
                             sid, tok0 + 1, WS_KV, WS_MASK, WIN_IDX, WIN_TABLE, WIN_LEN, WIN_TOPK, KCACHE, CMP_IDX,
                             CMP_TABLE, CMP_LEN, CMP_TOPK, CMP_CACHE, ZERO_ROWS, CU_Q, USED_Q, QUERY_INFO, T, NUM_BLOCKS,
-                            WIN_BLOCKS, KP, BKV, CHUNKS, DEF, GR, PAGED, HAS_CACHE_LEN, B, PB, MODE, WIN, CMP,
+                            WIN_BLOCKS, KP, BKV, CHUNKS, DEF, GR, PAGED, B, PB, MODE, WIN, CMP,
                         )
                         # fmt: on
                         tle.dsa.ascend.sync_block_set(
@@ -414,7 +415,7 @@ def _mega_mla(
                         D._gather_deferred(
                             sid, tok + 2, WS_KV, WS_MASK, WIN_IDX, WIN_TABLE, WIN_LEN, WIN_TOPK, KCACHE, CMP_IDX,
                             CMP_TABLE, CMP_LEN, CMP_TOPK, CMP_CACHE, ZERO_ROWS, CU_Q, USED_Q, QUERY_INFO, T, NUM_BLOCKS,
-                            WIN_BLOCKS, KP, BKV, CHUNKS, DEF, GR, PAGED, HAS_CACHE_LEN, B, PB, MODE, WIN, CMP,
+                            WIN_BLOCKS, KP, BKV, CHUNKS, DEF, GR, PAGED, B, PB, MODE, WIN, CMP,
                         )
                         # fmt: on
                         tle.dsa.ascend.sync_block_set(
@@ -486,7 +487,8 @@ def fused_args(
         CMP_STRIDE=k.cmp_stride,
         CMP_TABLE_COLS=k.cmp_table_cols,
         PAGED=k.sequence.paged,
-        HAS_CACHE_LEN=k.sequence.has_cache_len,
+        HAS_WIN_CACHE_LEN=k.sequence.win_cache_len,
+        HAS_CMP_CACHE_LEN=k.sequence.cmp_cache_len,
         HAS_WIN_TOPK=k.sequence.win_topk,
         HAS_CMP_TOPK=k.sequence.cmp_topk,
         WIN_TOPK_PER_TOKEN=k.sequence.win_topk_per_token,

@@ -255,7 +255,8 @@ class SequenceConfig:
     batches: int
     mode: int
     paged: bool
-    has_cache_len: bool
+    win_cache_len: bool
+    cmp_cache_len: bool
     win_topk: bool
     cmp_topk: bool
     win_topk_per_token: bool
@@ -283,10 +284,34 @@ def _next_pow2(value):
     return 1 << (value - 1).bit_length()
 
 
+class _Scratch:
+    """The scratch tensors, shared by every plan that asks for the same shape.  A token
+    count takes the rows of the next power of two, so the memory follows the token
+    buckets in use instead of growing with every token count."""
+
+    def __init__(self, device, cube_cores):
+        self.device, self.tensors = device, {}
+        self.zero_rows = torch.zeros(
+            (2 * cube_cores * GR_MAX, KV_DIM), dtype=torch.bfloat16, device=device
+        )
+
+    def empty(self, shape, dtype):
+        if (shape, dtype) not in self.tensors:
+            self.tensors[shape, dtype] = torch.empty(
+                shape, dtype=dtype, device=self.device
+            )
+        return self.tensors[shape, dtype]
+
+
 class _Plan:
 
     def __init__(
-        self, key: PlanKey, weights: PreparedWeights, cube_cores: int, vector_cores: int
+        self,
+        key: PlanKey,
+        weights: PreparedWeights,
+        cube_cores: int,
+        vector_cores: int,
+        scratch: _Scratch,
     ):
         self.key = key
         self.cube_cores, self.vector_cores = cube_cores, vector_cores
@@ -294,32 +319,29 @@ class _Plan:
         t, h = key.tokens, key.heads
 
         self.tokens_per_block = -(-t // cube_cores)
-        self.k_pad = -(-(key.win_width + key.cmp_width) // KV_BLOCK) * KV_BLOCK
-
         self.win_blocks = -(-key.win_width // KV_BLOCK)
-        self.num_blocks = self.win_blocks + -(-(self.k_pad - key.win_width) // KV_BLOCK)
-        p, tpb = cube_cores, self.tokens_per_block
+        self.num_blocks = self.win_blocks + -(-key.cmp_width // KV_BLOCK)
+        self.k_pad = self.num_blocks * KV_BLOCK
+        p, tpb = cube_cores, -(-_next_pow2(t) // cube_cores)
         bf16, f32 = torch.bfloat16, torch.float32
-        self.qa = torch.empty((p, tpb, Q_LORA_RANK), dtype=bf16, device=device)
-        self.wkv = torch.empty((p, tpb, KV_DIM), dtype=bf16, device=device)
-        self.qn = torch.empty((p, tpb, Q_LORA_RANK), dtype=bf16, device=device)
-        self.qb = torch.empty((p, tpb, h * KV_DIM), dtype=bf16, device=device)
-        self.q = torch.empty((p, tpb * h, KV_DIM), dtype=bf16, device=device)
-        self.kv = torch.empty((p, tpb, self.k_pad, KV_DIM), dtype=bf16, device=device)
-        self.mask = torch.empty((p, tpb, self.k_pad), dtype=f32, device=device)
-        self.kvrot = torch.empty((p, tpb, KV_DIM), dtype=bf16, device=device)
+        self.qa = scratch.empty((p, tpb, Q_LORA_RANK), bf16)
+        self.wkv = scratch.empty((p, tpb, KV_DIM), bf16)
+        self.qn = scratch.empty((p, tpb, Q_LORA_RANK), bf16)
+        self.qb = scratch.empty((p, tpb, h * KV_DIM), bf16)
+        self.q = scratch.empty((p, tpb * h, KV_DIM), bf16)
+        self.kv = scratch.empty((p, tpb, self.k_pad, KV_DIM), bf16)
+        self.mask = scratch.empty((p, tpb, self.k_pad), f32)
+        self.kvrot = scratch.empty((p, tpb, KV_DIM), bf16)
 
         hg = -(-h // HEAD_BLOCK)
 
-        self.s_ws = torch.empty(
-            (p, 2, hg, self.num_blocks, HEAD_BLOCK, KV_BLOCK), dtype=f32, device=device
+        self.s_ws = scratch.empty(
+            (p, 2, hg, self.num_blocks, HEAD_BLOCK, KV_BLOCK), f32
         )
-        self.p_ws = torch.empty(
-            (p, 2, hg, self.num_blocks, HEAD_BLOCK, KV_BLOCK), dtype=bf16, device=device
+        self.p_ws = scratch.empty(
+            (p, 2, hg, self.num_blocks, HEAD_BLOCK, KV_BLOCK), bf16
         )
-        self.zero_rows = torch.zeros(
-            (2 * self.cube_cores * GR_MAX, KV_DIM), dtype=bf16, device=device
-        )
+        self.zero_rows = scratch.zero_rows
 
         self.stream = (
             UNDER_ATTN and self.tokens_per_block >= STREAM_MIN_TOKENS_PER_BLOCK
@@ -393,12 +415,13 @@ class MegaMlaWorkspace:
         self.device = self.weights.device
         self.cube_cores, self.vector_cores = core_counts(self.device)
         self._plans = {}
+        self._scratch = _Scratch(self.device, self.cube_cores)
 
     def plan(self, key):
         plan = self._plans.get(key)
         if plan is None:
             plan = self._plans[key] = _Plan(
-                key, self.weights, self.cube_cores, self.vector_cores
+                key, self.weights, self.cube_cores, self.vector_cores, self._scratch
             )
         return plan
 
@@ -408,12 +431,30 @@ class MegaMlaWorkspace:
         paged,
         topk_length,
         extra_topk_length,
+        block_table,
+        extra_block_table,
         cu_seqlens_qo,
         seqused_q,
         cache_seqlens,
         extra_cache_seqlens,
         sequence_metadata,
     ):
+        win_per_token = topk_length is not None and int(topk_length.shape[0]) == t
+        cmp_per_token = (
+            extra_topk_length is not None and int(extra_topk_length.shape[0]) == t
+        )
+        per_request = {
+            name: int(x.shape[0])
+            for name, x in (
+                ("block_table", block_table),
+                ("extra_block_table", extra_block_table),
+                ("cache_seqlens", cache_seqlens),
+                ("extra_cache_seqlens", extra_cache_seqlens),
+                ("topk_length", None if win_per_token else topk_length),
+                ("extra_topk_length", None if cmp_per_token else extra_topk_length),
+            )
+            if x is not None
+        }
         if sequence_metadata is not None:
             mode, batches = QUERY_MODE_REUSE, sequence_metadata.batches
         elif cu_seqlens_qo is not None or seqused_q is not None:
@@ -425,19 +466,28 @@ class MegaMlaWorkspace:
             )
         else:
             mode, batches = QUERY_MODE_FLAT, 1
-            if topk_length is not None and int(topk_length.shape[0]) != t:
-                batches = int(topk_length.shape[0])
-            elif extra_topk_length is not None and int(extra_topk_length.shape[0]) != t:
-                batches = int(extra_topk_length.shape[0])
-        win_per_token = topk_length is not None and int(topk_length.shape[0]) == t
-        cmp_per_token = (
-            extra_topk_length is not None and int(extra_topk_length.shape[0]) == t
-        )
+            if len(set(per_request.values())) > 1:
+                raise ValueError(
+                    "per-request tensors disagree on the batch count"
+                    f" {sorted(set(per_request.values()))}"
+                )
+            batches = next(iter(per_request.values()), batches)
+            if t % batches:
+                raise ValueError(
+                    f"{t} tokens do not split flat over {batches} requests;"
+                    " pass cu_seqlens_qo"
+                )
+        short = [name for name, rows in per_request.items() if rows < batches]
+        if short:
+            raise ValueError(
+                f"{', '.join(short)}: fewer rows than the {batches} requests"
+            )
         return SequenceConfig(
             batches=batches,
             mode=mode,
             paged=paged,
-            has_cache_len=cache_seqlens is not None or extra_cache_seqlens is not None,
+            win_cache_len=cache_seqlens is not None,
+            cmp_cache_len=extra_cache_seqlens is not None,
             win_topk=topk_length is not None,
             cmp_topk=extra_topk_length is not None,
             win_topk_per_token=win_per_token,
@@ -477,6 +527,8 @@ class MegaMlaWorkspace:
             paged,
             topk_length,
             extra_topk_length,
+            block_table,
+            extra_block_table,
             cu_seqlens_qo,
             seqused_q,
             cache_seqlens,
@@ -544,7 +596,7 @@ class MegaMlaWorkspace:
             out,
         )
         if return_sequence_metadata:
-            return out, QueryMetadata(plan.query_info, t, sequence.batches)
+            return out, QueryMetadata(query_info, t, sequence.batches)
         return out
 
     def _empty_i32(self):

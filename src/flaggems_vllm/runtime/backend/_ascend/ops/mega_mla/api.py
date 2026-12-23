@@ -139,6 +139,8 @@ def mega_mla(
             or min(value.shape) < 1
         ):
             raise ValueError(f"{name} must be a contiguous int32 tensor on {device}")
+    if (block_table is None) != (extra_block_table is None):
+        raise ValueError("block_table and extra_block_table must be given together")
     for cache in (k_cache, extra_k_cache):
         if (
             cache.shape[2:] != (1, HEAD_DIM)
@@ -150,11 +152,16 @@ def mega_mla(
             raise ValueError("caches must be [pages, S, 1, 512] bf16, records tight")
     if kw % 64 or kw % k_cache.shape[1] or kc <= 0 or (kw + kc) % K_ALIGNMENT:
         raise ValueError("Kw must be a multiple of 64 and the page size, K % 128 == 0")
-    if cu_seqlens_qo is None and seqused_q is not None and sequence_metadata is None:
-        span = t // int(seqused_q.shape[0])
-        options["cu_seqlens_qo"] = torch.arange(
-            0, t + 1, span, dtype=torch.int32, device=device
-        )
+    if sequence_metadata is None:
+        if cu_seqlens_qo is not None and seqused_q is None:
+            options["seqused_q"] = cu_seqlens_qo[1:] - cu_seqlens_qo[:-1]
+        elif cu_seqlens_qo is None and seqused_q is not None:
+            requests = int(seqused_q.shape[0])
+            options["cu_seqlens_qo"] = (
+                torch.arange(requests + 1, dtype=torch.int32, device=device)
+                * t
+                // requests
+            )
     if workspace is None:
         workspace, key = _cached_workspace(weights, scales, heads, device)
         if workspace is None:

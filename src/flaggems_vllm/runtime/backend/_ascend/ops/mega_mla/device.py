@@ -399,13 +399,13 @@ def _zero_rows_offset(sid, ZERO, CACHE, ROWS: tl.constexpr):
 @triton.jit
 def _gather_rows(
     IDX, TABLE, LEN, TOPK, CACHE, zero, tok, batch, cols, c0, out_base, mask_base, cfg: tl.constexpr,
-    PAGED: tl.constexpr, HAS_CACHE_LEN: tl.constexpr
+    PAGED: tl.constexpr
 ):
     """Copy GR index rows (zero rows where the index is invalid) of one token into one chunk of the KV
     workspace and write the chunk's mask.  cols: the chunk's GR index columns; c0: its first workspace
     row inside the block at out_base / mask_base.  cfg = (WIDTH, PAGE, PAGES, STRIDE, TABLE_COLS,
-    HAS_TOPK, TOPK_PER_TOKEN) describes the cache the indices refer to."""
-    WIDTH, PAGE, PAGES, STRIDE, TABLE_COLS, HAS_TOPK, TOPK_PER_TOKEN = cfg
+    HAS_TOPK, HAS_CACHE_LEN, TOPK_PER_TOKEN) describes the cache the indices refer to."""
+    WIDTH, PAGE, PAGES, STRIDE, TABLE_COLS, HAS_TOPK, HAS_CACHE_LEN, TOPK_PER_TOKEN = cfg
     rr = tl.arange(0, cols.shape[0])
     idx = tl.load(IDX + tok.to(tl.int64) * WIDTH + cols, cols < WIDTH, 0)
     valid = (cols < WIDTH) & (idx >= 0)
@@ -437,7 +437,7 @@ def _gather_rows(
 def _gather_list(
     WS_KV, WS_MASK, WIN_IDX, WIN_TABLE, WIN_LEN, WIN_TOPK, KCACHE, CMP_IDX, CMP_TABLE, CMP_LEN, CMP_TOPK,
     CMP_CACHE, ZERO_ROWS, CU_Q, USED_Q, QUERY_INFO, sid, T, NSUB, NUM_BLOCKS, WIN_BLOCKS, KP, BKV, GR, PAGED,
-    HAS_CACHE_LEN, B, PB, MODE, WIN, CMP, BLK0, NBLK, CHUNKS, LO, HI
+    B, PB, MODE, WIN, CMP, BLK0, NBLK, CHUNKS, LO, HI
 ):
     """Gather items [LO, HI) of the token-major list (item = token x one of the NBLK blocks from BLK0 on
     x one chunk of CHUNKS), strided over the NSUB vector sub-cores; HI < 0 runs to the end of the list.
@@ -457,12 +457,12 @@ def _gather_list(
         if BLK0 >= WIN_BLOCKS:
             _gather_rows(
                 CMP_IDX, CMP_TABLE, CMP_LEN, CMP_TOPK, CMP_CACHE, zero_cmp, tok, batch,
-                (blk - WIN_BLOCKS) * BKV + c + tl.arange(0, GR), c, kv_base, mask_base, CMP, PAGED, HAS_CACHE_LEN,
+                (blk - WIN_BLOCKS) * BKV + c + tl.arange(0, GR), c, kv_base, mask_base, CMP, PAGED,
             )
         else:
             _gather_rows(
                 WIN_IDX, WIN_TABLE, WIN_LEN, WIN_TOPK, KCACHE, zero_win, tok, batch,
-                blk * BKV + c + tl.arange(0, GR), c, kv_base, mask_base, WIN, PAGED, HAS_CACHE_LEN,
+                blk * BKV + c + tl.arange(0, GR), c, kv_base, mask_base, WIN, PAGED,
             )
 
 
@@ -470,7 +470,7 @@ def _gather_list(
 def _gather_deferred(
     sid, tok, WS_KV, WS_MASK, WIN_IDX, WIN_TABLE, WIN_LEN, WIN_TOPK, KCACHE, CMP_IDX, CMP_TABLE, CMP_LEN,
     CMP_TOPK, CMP_CACHE, ZERO_ROWS, CU_Q, USED_Q, QUERY_INFO, T, NUM_BLOCKS, WIN_BLOCKS, KP, BKV, CHUNKS, DEF,
-    GR, PAGED, HAS_CACHE_LEN, B, PB, MODE, WIN, CMP
+    GR, PAGED, B, PB, MODE, WIN, CMP
 ):
     """Gather all window blocks and the last DEF chunks of the compressed blocks of one token (the first
     CHUNKS - DEF chunks came from _gather_list), alternating chunks between the two vector sub-cores."""
@@ -485,7 +485,7 @@ def _gather_deferred(
         _gather_rows(
             WIN_IDX, WIN_TABLE, WIN_LEN, WIN_TOPK, KCACHE, zero_win, tok, batch, blk * BKV + c + tl.arange(0, GR),
             c, WS_KV + (tok * KP + blk * BKV).to(tl.int64) * ws.HEAD_DIM, WS_MASK + tok * KP + blk * BKV,
-            WIN, PAGED, HAS_CACHE_LEN,
+            WIN, PAGED,
         )
     if DEF > 0:
         for e in range(0, (NUM_BLOCKS - WIN_BLOCKS) * HALF):
@@ -495,7 +495,7 @@ def _gather_deferred(
             _gather_rows(
                 CMP_IDX, CMP_TABLE, CMP_LEN, CMP_TOPK, CMP_CACHE, zero_cmp, tok, batch,
                 b * BKV + c + tl.arange(0, GR), c, WS_KV + (tok * KP + blk * BKV).to(tl.int64) * ws.HEAD_DIM,
-                WS_MASK + tok * KP + blk * BKV, CMP, PAGED, HAS_CACHE_LEN,
+                WS_MASK + tok * KP + blk * BKV, CMP, PAGED,
             )
 # fmt: on
 
