@@ -620,6 +620,64 @@ def test_dsv41_o_proj_mthreads_partial_column_tile(groups, rank):
 
 
 @pytest.mark.skipif(not ASCEND, reason="requires Ascend NPU")
+@pytest.mark.parametrize("tokens,groups", [(1, 8), (1, 16), (32, 8), (128, 16)])
+def test_dsv41_o_proj_ascend_fp8_weight_updates(tokens, groups):
+    # Select K=0 of each group to check all finite E4M3 codes exactly.
+    hpg, rank = 8, 1024
+    x, pos, cache, w, ws = make_inputs(tokens, groups, hpg, rank)
+    x.zero_()
+    x[:, ::hpg, 0] = 1
+    raw = w.view(torch.uint8)
+    codes = torch.arange(256, dtype=torch.uint8, device="cpu")
+    codes[127::128] = 0
+    column = codes.repeat(groups * rank // 256)
+    raw[:, 0] = column.to(x.device)
+    ws[:, 0] = -1
+    ws[-1, -1] = 0
+    args = (x, pos.to(torch.int32), cache, w, ws, groups, hpg, rank)
+    expected = -column.view(torch.float8_e4m3fn).to(torch.bfloat16)
+    first = call_gems(*args)
+    assert torch.equal(first.cpu(), expected.expand(tokens, -1))
+
+    # Both NaN payloads poison their own output, even under a zero scale.
+    raw[0, 0] = 127
+    raw[-1, -1] = 255
+    changed = call_gems(*args).cpu()
+    assert changed[:, [0, -1]].isnan().all()
+    assert torch.equal(changed[:, 1:-1], first.cpu()[:, 1:-1])
+    raw[0, 0] = 0
+    raw[-1, -1] = 0
+    assert torch.equal(call_gems(*args), first)
+    ws.mul_(2)
+    assert torch.equal(call_gems(*args), first * 2)
+    buf = torch.full((tokens * groups * rank + 32,), 73, device=x.device, dtype=x.dtype)
+    out = buf[16:-16].view(tokens, -1)
+    assert call_gems(*args, out=out) is out
+    assert torch.equal(out, first * 2)
+    assert (buf[:16] == 73).all() and (buf[-16:] == 73).all()
+
+
+@pytest.mark.skipif(not ASCEND, reason="requires Ascend NPU")
+@pytest.mark.parametrize(
+    "tokens,groups",
+    [(128, 1), (32, 8), (128, 16), (257, 8), (512, 8), (1024, 1), (4096, 16)],
+)
+def test_dsv41_o_proj_ascend_dense_replay(tokens, groups):
+    # The extra head forces the strided implementation on the same inputs.
+    # Replacing activations exercises replays that reuse a decoded weight.
+    hpg, rank = 8, 1024
+    x, pos, cache, w, ws = make_inputs(tokens, groups, hpg, rank, pad_heads=1)
+    dense = x[:, : groups * hpg].contiguous()
+    x[:, -1] = float("nan")
+    args = (pos, cache, w, ws, groups, hpg, rank)
+    expected = call_gems(x, *args)
+    actual = call_gems(dense, *args)
+    replay = call_gems(-dense, *args)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(replay, -expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not ASCEND, reason="requires Ascend NPU")
 @pytest.mark.parametrize("groups,pad_heads", [(8, 1), (9, 1), (16, 0)])
 def test_dsv41_o_proj_ascend_prefill_chunk_boundaries(groups, pad_heads):
     tokens, hpg, rank = 4096, 8, 256

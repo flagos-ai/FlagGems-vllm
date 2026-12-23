@@ -128,3 +128,83 @@ def mhc_pre_broadcast_ref(
     )
 
     return residual_out, post_mix, res_mix, layer_input
+
+
+@pytest.mark.mhc_pre_broadcast
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend tiling")
+@pytest.mark.parametrize(
+    "n, hidden_size, repeat",
+    [
+        (0, 1280, 3),
+        (1, 1, 1),
+        (8, 2049, 10),
+        (9, 1281, 20),
+        (33, 4097, 3),
+        (512, 1280, 10),
+        (2048, 4096, 10),
+    ],
+)
+def test_mhc_pre_broadcast_ascend_tiles(n, hidden_size, repeat):
+    """Exercise both projections, tail rows, streaming RMSNorm and strided inputs."""
+    torch.manual_seed(17)
+    data = generate_mhc_pre_broadcast_data(n, 4, hidden_size)
+    data.update(
+        sinkhorn_repeat=repeat,
+        rms_eps=1e-5,
+        hc_pre_eps=5e-4,
+        hc_sinkhorn_eps=1.5e-4,
+        hc_post_mult_value=2.5,
+        norm_eps=1e-4,
+    )
+    data["norm_weight"] = data["norm_weight"].float() + 0.003
+    if n > 1:
+        data["residual"][0].zero_()
+    for key, x in data.items():
+        if isinstance(x, torch.Tensor):
+            data[key] = torch.stack((x, torch.zeros_like(x)), dim=-1)[..., 0]
+    result = mhc_pre_broadcast(**data)
+    ref_data = {
+        k: v.cpu() if isinstance(v, torch.Tensor) else v for k, v in data.items()
+    }
+    ref_data["norm_weight"] = ref_data["norm_weight"].bfloat16()
+    expected = mhc_pre_broadcast_ref(**ref_data)
+    assert torch.equal(result[0].cpu(), expected[0])
+    for actual, ref in zip(result, expected):
+        assert actual.is_contiguous()
+        torch.testing.assert_close(actual.cpu(), ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.mhc_pre_broadcast
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend projection")
+@pytest.mark.parametrize("n", [1, 17, 512, 4096])
+def test_mhc_pre_broadcast_ascend_rounding(n):
+    """Amplify a missing BF16 cast on either side of the projection."""
+    data = generate_mhc_pre_broadcast_data(n, 4, 1280)
+    data["residual"].fill_(1)
+    fn = data["fn_broadcast"].zero_()
+    fn[4, 0] = 1.003
+    fn[4, 1] = 0.003
+    data["hc_scale"][1] = 512
+    data["hc_base"][4] = -512
+    data["rms_eps"] = 0.0
+    # BF16(1.003) = 1, BF16(1 + BF16(0.003)) = 1, sigmoid(0) = 0.5.
+    _, post, _, _ = mhc_pre_broadcast(**data)
+    torch.testing.assert_close(
+        post[:, 0, 0].cpu(), torch.full((n,), 0.5), atol=1e-3, rtol=0
+    )
+    # Packing must observe an in-place weight change on the next call.
+    fn[4, 0] = 0
+    _, post, _, _ = mhc_pre_broadcast(**data)
+    torch.testing.assert_close(post[:, 0, 0].cpu(), torch.zeros(n), atol=1e-3, rtol=0)
+
+
+@pytest.mark.mhc_pre_broadcast
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend dispatch")
+def test_mhc_pre_broadcast_ascend_unsupported():
+    data = generate_mhc_pre_broadcast_data(1, 4, 1280)
+    with pytest.raises(NotImplementedError, match="hc_mult"):
+        mhc_pre_broadcast(**data, hc_mult=2)
+    with pytest.raises(AssertionError):
+        mhc_pre_broadcast(**{**data, "norm_weight": None})
+    with pytest.raises(ValueError, match="same device"):
+        mhc_pre_broadcast(**{**data, "hc_base": data["hc_base"].cpu()})

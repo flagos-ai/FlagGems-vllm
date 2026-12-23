@@ -13,10 +13,12 @@
 # limitations under the License.
 
 import gc
+import importlib.util
 import math
 import random
 from dataclasses import dataclass
 from itertools import product
+from pathlib import Path
 
 import pytest
 import torch
@@ -32,6 +34,7 @@ from tests.test_flash_mla_with_kvcache_w8a8 import (
     IS_HCU,
     IS_METAX,
     IS_MTHREADS,
+    IS_PPU,
     SUPPORTED,
     assert_dense_w8a8_close,
     metax_benchmark_reference,
@@ -39,9 +42,11 @@ from tests.test_flash_mla_with_kvcache_w8a8 import (
     quantize_ascend_dense_int8,
     quantize_dense,
     run_metax_prepared,
+    torch_reference,
 )
 
 from . import base
+from .conftest import Config
 
 if IS_HCU:
     from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache_w8a8 import (
@@ -61,6 +66,15 @@ elif IS_MTHREADS:
     )
 
     PreparedHandle = FlashMLAFp8MthreadsPreparedHandle
+elif IS_PPU:
+    from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache_w8a8 import (
+        FlashMLAInt8PreparedHandle,
+    )
+    from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache_w8a8 import (
+        prepare_flash_mla_with_kvcache_w8a8 as prepare_dense_decode,
+    )
+
+    PreparedHandle = FlashMLAInt8PreparedHandle
 else:
     prepare_dense_decode = prepare_flash_mla_with_kvcache_fwd_w8a8_fp8
     PreparedHandle = FlashMLAFp8PreparedHandle | FlashMLAFp8PackedHandle
@@ -69,13 +83,23 @@ try:
     if IS_HCU or IS_METAX:
         from flash_mla import flash_mla_with_kvcache as native_flash_mla
         from flash_mla import get_mla_metadata as native_get_mla_metadata
+
+        HAS_NATIVE_FLASHMLA = True
     elif IS_MTHREADS:
         from mate.flashmla import flash_mla_with_kvcache as native_flash_mla
         from mate.flashmla import get_mla_metadata as native_get_mla_metadata
+
+        HAS_NATIVE_FLASHMLA = True
+    elif IS_PPU:
+        HAS_NATIVE_FLASHMLA = (
+            importlib.util.find_spec("vllm") is not None
+            and importlib.util.find_spec("flash_mla") is not None
+        )
     else:
         from flash_mla_fp8 import flash_mla_ckv_fp8_per_token as native_flash_mla
         from flash_mla_fp8 import get_mla_metadata as native_get_mla_metadata
-    HAS_NATIVE_FLASHMLA = True
+
+        HAS_NATIVE_FLASHMLA = True
 except ImportError:
     HAS_NATIVE_FLASHMLA = False
 
@@ -126,6 +150,8 @@ def run_prepared(
 class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
     """Measure steady-state decode after both implementations are prepared."""
 
+    DEFAULT_SHAPE_FILES = str(Path(__file__).with_name("core_shapes.yaml"))
+
     def __init__(self):
         if flaggems_vllm.vendor_name == "enflame":
             # enflame has no flash_mla_fp8 native baseline; measure Gems latency only.
@@ -134,10 +160,36 @@ class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
             return
         if not HAS_NATIVE_FLASHMLA:
             raise RuntimeError("The backend-native FlashMLA baseline is required")
-        super().__init__(
-            "flash_mla_with_kvcache_w8a8", native_flash_mla, [torch.bfloat16]
-        )
+        if IS_PPU:
+            from vllm.plugins import load_general_plugins
+
+            load_general_plugins()
+            from vllm.v1.attention.ops.flashmla import (
+                flash_mla_with_kvcache,
+                get_mla_metadata,
+            )
+
+            self.get_mla_metadata = get_mla_metadata
+            torch_op = flash_mla_with_kvcache
+        else:
+            torch_op = native_flash_mla
+        super().__init__("flash_mla_with_kvcache_w8a8", torch_op, [torch.bfloat16])
         self.set_gems(run_metax_prepared if IS_METAX else run_prepared)
+
+    def set_more_shapes(self):
+        if (
+            IS_PPU
+            and Path(Config.shape_file).resolve()
+            == Path(self.DEFAULT_SHAPE_FILES).resolve()
+        ):
+            return [
+                (128, queries, length, heads, varlen)
+                for length in (4096, 8192, 16384)
+                for heads in (16, 32, 64, 128)
+                for queries in (1, 2)
+                for varlen in (False, True)
+            ]
+        return []
 
     def get_input_iter(self, dtype):
         for shape in self.shapes:
@@ -168,6 +220,46 @@ class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
                     yield cuda_input
                     continue
                 # Match the native preplanned API: prepare both routes before timing decode.
+                handle, (output, lse) = prepare_dense_decode(
+                    *args,
+                    **kwargs,
+                    initial_cache_seqlens=host_lengths,
+                    max_cache_seqlens=host_lengths,
+                )
+                if IS_PPU:
+                    metadata, _ = self.get_mla_metadata()
+                    native_args = (
+                        native[0],
+                        native[1],
+                        args[6],
+                        args[7],
+                        args[8],
+                        metadata,
+                    )
+                    native_kwargs = {
+                        "softmax_scale": 576**-0.5,
+                        "causal": True,
+                        "out": torch.empty_like(output),
+                    }
+                    self.gems_input = (handle, output, lse)
+                    self.native_input = native_args, native_kwargs
+                    reference = self.torch_op(*native_args, **native_kwargs)
+                    actual = self.gems_op(*self.gems_input)
+                    expected = torch_reference(
+                        native[0],
+                        native[1],
+                        args[6],
+                        args[7],
+                        args[8],
+                        causal=True,
+                        return_fp32=True,
+                    )
+                    for values in (actual, reference):
+                        assert_dense_w8a8_close(values, expected)
+                    del expected
+                    self.current_shape = tuple(shape)
+                    yield inputs
+                    continue
                 if IS_MTHREADS:
                     metadata, splits = native_get_mla_metadata(
                         args[7],
@@ -180,12 +272,6 @@ class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
                     metadata, splits = native_get_mla_metadata(
                         args[7], args[0].shape[1] * args[0].shape[2], 1
                     )
-                handle, (output, lse) = prepare_dense_decode(
-                    *args,
-                    **kwargs,
-                    initial_cache_seqlens=host_lengths,
-                    max_cache_seqlens=host_lengths,
-                )
                 if IS_HCU or IS_MTHREADS:
                     native_args = (
                         native[0],
@@ -215,12 +301,14 @@ class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
                 handle = self.gems_input[0]
                 assert_dense_w8a8_close((handle.output, handle.lse), self.reference)
             return latency
-        if (IS_HCU or IS_MTHREADS) and op is self.torch_op:
+        if (IS_HCU or IS_MTHREADS or IS_PPU) and op is self.torch_op:
             native_args, native_kwargs = self.native_input
             return super().get_latency(op, *native_args, **native_kwargs)
         return super().get_latency(op, *args, **kwargs)
 
     def record_shapes(self, *args, **kwargs):
+        if IS_PPU:
+            return self.current_shape
         return self.input_shapes
 
     def unpack_to_args_kwargs(self, input_tuple: tuple) -> tuple[tuple, dict]:
@@ -244,10 +332,10 @@ class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
         for row, length in enumerate(lengths):
             cache.view(param.batch, padded_length, 1, 576)[row, length:] = float("nan")
         q_nope, q_rope, q_scale, native_query = quantize_dense(
-            query, dequantize=IS_HCU or IS_MTHREADS
+            query, dequantize=IS_HCU or IS_MTHREADS or IS_PPU
         )
         k_nope, k_rope, k_scale, native_cache = quantize_dense(
-            cache, dequantize=IS_HCU or IS_MTHREADS
+            cache, dequantize=IS_HCU or IS_MTHREADS or IS_PPU
         )
         inputs = (
             q_nope,
