@@ -142,6 +142,10 @@ from flaggems_vllm.runtime.backend._hygon.ops.kda_gate_cumsum_triton import (
 from flaggems_vllm.runtime.backend._hygon.ops.kpool_state_compress import (
     kpool_state_compress,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.lightning_attention import (
+    lightning_attention,
+    lightning_attention_decode,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.lightning_indexer import lightning_indexer
 from flaggems_vllm.runtime.backend._hygon.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._hygon.ops.mamba_mixer import mamba_mixer
@@ -278,6 +282,8 @@ __all__ = [
     "int8_einsum",
     "kda_gate_cumsum_triton",
     "kpool_state_compress",
+    "lightning_attention",
+    "lightning_attention_decode",
     "lightning_indexer",
     "mamba_mixer",
     "marlin_gemm",

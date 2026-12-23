@@ -755,3 +755,27 @@ elif _runtime.device.vendor_name == "ascend":
     )
 
     __all__.append("mega_mla")
+
+# Lightning Attention has vendor implementations only. Hopper exports the
+# pair only when its compiler provides the required TLE operations.
+_lightning_ops = None
+if _runtime.device.vendor_name == "ascend":
+    _lightning_ops = ascend_ops
+elif _runtime.device.vendor_name == "hygon":
+    from flaggems_vllm.runtime.backend._hygon import ops as _lightning_ops
+elif _runtime.device.vendor_name == "metax":
+    from flaggems_vllm.runtime.backend._metax import ops as _lightning_ops
+elif _runtime.device.vendor_name == "mthreads":
+    from flaggems_vllm.runtime.backend._mthreads import ops as _lightning_ops
+elif _runtime.device.vendor_name == "thead":
+    from flaggems_vllm.runtime.backend._thead import ops as _lightning_ops
+elif (
+    _runtime.device.vendor_name == "nvidia"
+    and _runtime.backend.BackendArchEvent().arch == "hopper"
+):
+    from flaggems_vllm.runtime.backend._nvidia.hopper import ops as _lightning_ops
+
+if hasattr(_lightning_ops, "lightning_attention_decode"):
+    lightning_attention = _lightning_ops.lightning_attention
+    lightning_attention_decode = _lightning_ops.lightning_attention_decode
+    __all__ += ["lightning_attention", "lightning_attention_decode"]
