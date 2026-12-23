@@ -3,7 +3,11 @@
 
 """KDA pre-WY benchmark against the existing KKT + triangular solve pipeline."""
 
+import ast
+import hashlib
+import importlib
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -11,7 +15,7 @@ import torch
 
 import flaggems_vllm as gems
 from benchmark.base import Benchmark
-from flaggems_vllm.testing.kda_intra import portable_intra_baseline
+from flaggems_vllm.ops.FLA.chunk_kda_fwd_intra import _chunk_kda_fwd_intra_reference
 from tests.test_FLA.test_chunk_kda_fwd_intra import make_inputs, reference_tiles
 
 # FLA serving shapes, a grouped-head workload, and packed/short boundary cases.
@@ -27,6 +31,103 @@ SHAPES = [
     (1, 1000, 4, 4, 128, 64, 256, 244, 500),
     (1, 160, 2, 4, 60, 32, 31, 65, 64),
 ]
+
+
+FLA_COMMIT = "c5b112be900dad2ea6192f8e9ded10042a69735d"
+FLA_BLOBS = {
+    "chunk_intra": "02f3be8b5edff38ef5d8177bef3eadf279aacc39",
+    "chunk_intra_token_parallel": "6e28bb51a17ebe04254632201c8f67d539d763e2",
+}
+
+
+def _git_blob(data):
+    return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+
+
+def resolve_fla_intra(root):
+    """Replay pinned FLA with the original JIT kernels, ending before WY."""
+    path = Path(root).resolve()
+    if not (path / "fla").is_dir():
+        raise ValueError("expected an FLA source checkout")
+    sys.path.insert(0, str(path))
+    modules = {}
+    for name, expected in FLA_BLOBS.items():
+        mod = importlib.import_module("fla.ops.kda.backends.triton_ascend." + name)
+        file = Path(mod.__file__).resolve()
+        if path not in file.parents or _git_blob(file.read_bytes()) != expected:
+            raise ValueError(f"FLA source mismatch: {file}; expected blob {expected}")
+        modules[name] = mod
+
+    module = modules["chunk_intra"]
+    tree = ast.parse(Path(module.__file__).read_text())
+    functions = {
+        node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)
+    }
+    names = ("_chunk_kda_fwd_intra_tail", "chunk_kda_fwd_intra_npu")
+    adapted = []
+    for name in names:
+        fn = functions[name]
+        wy, ret = fn.body[-2:]
+        if (
+            not isinstance(wy, ast.Assign)
+            or not isinstance(wy.value, ast.Call)
+            or ast.unparse(wy.value.func)
+            not in (
+                "_chunk_kda_fwd_wy",
+                "chunk_fwd_wy.chunk_kda_fwd_wy_npu",
+            )
+            or not isinstance(ret, ast.Return)
+            or ast.unparse(ret.value) != "(w, u, qg, kg, Aqk, Akk)"
+        ):
+            raise ValueError("unexpected FLA WY suffix")
+        fn.body = fn.body[:-2] + [
+            ast.Return(
+                value=ast.Tuple(
+                    elts=[
+                        ast.Name(id="Aqk", ctx=ast.Load()),
+                        ast.Name(id="Akk", ctx=ast.Load()),
+                    ],
+                    ctx=ast.Load(),
+                )
+            )
+        ]
+        fn.decorator_list = [
+            d
+            for d in fn.decorator_list
+            if isinstance(d, ast.Name) and d.id == "input_guard"
+        ]
+        adapted.append(fn)
+    namespace = dict(vars(module))
+    namespace["chunk_kda_fwd_intra_token_parallel"] = modules[
+        "chunk_intra_token_parallel"
+    ].chunk_kda_fwd_intra_token_parallel_npu
+    tree = ast.fix_missing_locations(ast.Module(body=adapted, type_ignores=[]))
+    exec(compile(tree, module.__file__, "exec"), namespace)
+    fn = namespace[names[1]]
+
+    def baseline(q, k, gk, beta, **kwargs):
+        return fn(
+            q=q,
+            k=k,
+            v=None,
+            gk=gk,
+            beta=beta,
+            safe_gate=False,
+            disable_recompute=False,
+            use_graph=False,
+            **kwargs,
+        )
+
+    return baseline
+
+
+def portable_intra_baseline(
+    q, k, gk, beta, scale, chunk_size=64, cu_seqlens=None, chunk_indices=None
+):
+    # Dispatching the public entry here would benchmark the backend against itself.
+    return _chunk_kda_fwd_intra_reference(
+        q, k, gk, beta, scale, cu_seqlens, chunk_size, chunk_indices
+    )
 
 
 def resolve_metax_native():
@@ -97,8 +198,6 @@ def test_chunk_kda_fwd_intra_perf():
     ref = portable_intra_baseline
     root = os.environ.get("FLAGGEMS_KDA_FLA_ROOT")
     if root and gems.vendor_name == "ascend":
-        from benchmark.kda_intra_fla_reference import FLA_COMMIT, resolve_fla_intra
-
         print(f"KDA baseline: FLA Ascend-Triton pre-WY source replay {FLA_COMMIT}")
         ref = resolve_fla_intra(root)
     elif gems.vendor_name == "metax":

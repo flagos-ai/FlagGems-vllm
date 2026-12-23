@@ -13,6 +13,9 @@
 # limitations under the License.
 
 
+from flaggems_vllm.runtime.backend._ascend.FLA.chunk_kda_fwd_intra import (
+    chunk_kda_fwd_intra,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.add_rms_norm import add_rms_norm
 from flaggems_vllm.runtime.backend._ascend.ops.bad_words import apply_bad_words
 from flaggems_vllm.runtime.backend._ascend.ops.batch_shard import gather_sampler_output
@@ -297,6 +300,7 @@ __all__ = [
     "causal_conv1d_update",
     "chunk_gated_delta_rule_fwd",
     "chunk_gated_delta_rule_w8a16_int8",
+    "chunk_kda_fwd_intra",
     "combine_topk_swa_indices",
     "compressor",
     "compressor_prepared",
