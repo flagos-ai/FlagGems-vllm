@@ -28,11 +28,17 @@ from flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8 import megamo
 from flaggems_vllm.runtime.backend._hygon.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.causal_conv1d_fn import (  # noqa: F401
+    causal_conv1d_fn,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.causal_conv1d_update import (  # noqa: F401
     causal_conv1d_update,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.compress_norm_mrope import (  # noqa: F401
     qwen4_compress_norm_mrope_store_groups,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.compute_slot_mappings import (
+    compute_slot_mappings,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.cooperative_topk import cooperative_topk
 from flaggems_vllm.runtime.backend._hygon.ops.deep_gemm_fp8_o_proj import (
@@ -123,6 +129,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.ihc_pre import ihc_pre, triton_ihc_pre
+from flaggems_vllm.runtime.backend._hygon.ops.indexer_epilogue import indexer_epilogue
 from flaggems_vllm.runtime.backend._hygon.ops.indexer_gemm_score import (
     indexer_gemm_score,
 )
@@ -130,11 +137,19 @@ from flaggems_vllm.runtime.backend._hygon.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._hygon.ops.kda_gate_cumsum_triton import (
     kda_gate_cumsum_triton,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.kpool_state_compress import (
+    kpool_state_compress,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.lightning_indexer import lightning_indexer
 from flaggems_vllm.runtime.backend._hygon.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._hygon.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._hygon.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._hygon.ops.matmul_persistent import matmul_persistent
+from flaggems_vllm.runtime.backend._hygon.ops.megamhc import (
+    create_mega_mhc_workspace,
+    mega_mhc,
+    mega_mhc_prepare,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.megamoe import (
     megamoe_int8,
     prepare_megamoe_int8,
@@ -147,6 +162,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.mhc_shifted_post_pre import (
 from flaggems_vllm.runtime.backend._hygon.ops.moe_permute import moe_permute
 from flaggems_vllm.runtime.backend._hygon.ops.moe_unpermute import moe_unpermute
 from flaggems_vllm.runtime.backend._hygon.ops.pad_indexer_heads import pad_indexer_heads
+from flaggems_vllm.runtime.backend._hygon.ops.paged_scatter import paged_scatter_triton
 from flaggems_vllm.runtime.backend._hygon.ops.per_token_group_quant_fp8 import (
     SUPPORTED_FP8_DTYPE,
     per_token_group_quant_fp8,
@@ -161,6 +177,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.qsa_mqa import qwen4_qsa_mqa_paged
 from flaggems_vllm.runtime.backend._hygon.ops.qsa_prepare import qsa_prepare
 from flaggems_vllm.runtime.backend._hygon.ops.qsa_sparse_paged_attention import (
     qsa_sparse_paged_attention_vllm as qsa_sparse_paged_attention,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.quant_lightning_indexer import (
+    quant_lightning_indexer,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.quantize_and_insert_k_cache import (
     quantize_and_insert_k_cache,
@@ -204,12 +223,15 @@ from flaggems_vllm.runtime.backend._hygon.ops.w8a8_block_matmul import w8a8_bloc
 __all__ = [
     "apply_thinking_budget",
     "build_flashinfer_mixed_sparse_indices",
+    "causal_conv1d_fn",
     "causal_conv1d_update",
     "chunk_gated_delta_rule_w8a16",
     "chunk_gated_delta_rule_w8a16_int8",
     "chunk_kda_fwd_intra_token_parallel",
+    "compute_slot_mappings",
     "compute_topk_scores",
     "cooperative_topk",
+    "create_mega_mhc_workspace",
     "deep_gemm_fp8_o_proj",
     "dsv41_o_proj",
     "flash_mla",
@@ -247,13 +269,17 @@ __all__ = [
     "hc_gate_mix",
     "hc_silu",
     "ihc_pre",
+    "indexer_epilogue",
     "indexer_gemm_score",
     "int8_einsum",
     "kda_gate_cumsum_triton",
+    "kpool_state_compress",
     "lightning_indexer",
     "mamba_mixer",
     "marlin_gemm",
     "matmul_persistent",
+    "mega_mhc",
+    "mega_mhc_prepare",
     "megamoe_fp8",
     "megamoe_int8",
     "megapreattention",
@@ -262,6 +288,7 @@ __all__ = [
     "moe_permute",
     "moe_unpermute",
     "pad_indexer_heads",
+    "paged_scatter_triton",
     "per_token_group_quant_fp8",
     "persistent_topk",
     "ple_conv",
@@ -269,6 +296,7 @@ __all__ = [
     "prepare_megamoe_int8",
     "qsa_prepare",
     "qsa_sparse_paged_attention",
+    "quant_lightning_indexer",
     "quantize_and_insert_k_cache",
     "quantize_gdn_state_int8",
     "qwen4_compress_norm_mrope_store_groups",

@@ -675,19 +675,55 @@ class RunCiTargetsTest(TemporaryRepositoryTestCase):
             {"tests": [], "benchmarks": []},
         )
 
-    def test_iluvatar_policy_approves_only_mul_correctness(self):
+    def test_primary_backends_allow_all_selected_tests_and_allowlist_smoke(self):
         repo_root = Path(__file__).resolve().parents[1]
-        policy = run_ci_targets.load_policy(
-            repo_root / ".github/backend-capabilities.json", "iluvatar"
-        )
         targets = {
-            "tests": ["tests/test_mul.py", "tests/test_flash_mla.py"],
-            "benchmarks": ["benchmark/test_mul.py"],
+            "mode": "smoke",
+            "tests": ["tests/test_apply_grammar_bitmask.py", "tests/test_flash_mla.py"],
+            "benchmarks": ["benchmark/test_apply_grammar_bitmask.py"],
         }
+        for backend in (
+            "ascend-cann900",
+            "hygon",
+            "iluvatar",
+            "metax-maca3810",
+            "mthreads-musa520",
+            "thead",
+        ):
+            with self.subTest(backend=backend):
+                policy = run_ci_targets.load_policy(
+                    repo_root / ".github/backend-capabilities.json", backend
+                )
+                self.assertEqual(
+                    run_ci_targets.apply_policy(targets, policy)["tests"],
+                    targets["tests"],
+                )
+                smoke_only = run_ci_targets.apply_policy(
+                    {"mode": "smoke", "tests": [], "benchmarks": []}, policy
+                )
+                self.assertEqual(smoke_only["tests"], policy["smoke_tests"])
+                self.assertTrue(len(smoke_only["tests"]) > 0)
 
+    def test_smoke_whitelist_ignored_outside_smoke_mode(self):
+        policy = {
+            "allow_all_tests": True,
+            "tests_allow": [],
+            "smoke_tests": ["tests/test_smoke.py"],
+            "benchmarks_enabled": False,
+            "allow_all_benchmarks": False,
+            "benchmarks_allow": [],
+        }
         self.assertEqual(
-            run_ci_targets.apply_policy(targets, policy),
-            {"tests": ["tests/test_mul.py"], "benchmarks": []},
+            run_ci_targets.apply_policy(
+                {"mode": "skip", "tests": [], "benchmarks": []}, policy
+            ),
+            {"tests": [], "benchmarks": []},
+        )
+        self.assertEqual(
+            run_ci_targets.apply_policy(
+                {"mode": "smoke", "tests": [], "benchmarks": []}, policy
+            ),
+            {"tests": ["tests/test_smoke.py"], "benchmarks": []},
         )
 
     def test_benchmark_command_uses_bounded_iterations(self):
@@ -763,7 +799,7 @@ class IluvatarForkSelectionIntegrationTest(TemporaryRepositoryTestCase):
         )
         approved = run_ci_targets.apply_policy(
             # Normal pull requests pass --no-benchmarks in unittest.yaml.
-            {"tests": selected_tests, "benchmarks": []},
+            {"mode": "smoke", "tests": selected_tests, "benchmarks": []},
             policy,
         )
 
@@ -1551,6 +1587,76 @@ class InstallFlagGemsTest(TemporaryRepositoryTestCase):
 
 
 class VendorContainerSetupContractTest(unittest.TestCase):
+    def test_no_venv_compiler_selection(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "sitecustomize.py").write_text(
+                textwrap.dedent(
+                    """\
+                    import importlib.metadata as metadata
+                    import os
+
+                    original_version = metadata.version
+
+                    def version(name):
+                        if name != "flagtree":
+                            return original_version(name)
+                        installed = os.environ["TEST_FLAGTREE_VERSION"]
+                        if not installed:
+                            raise metadata.PackageNotFoundError(name)
+                        return installed
+
+                    metadata.version = version
+                    """
+                ),
+                encoding="utf-8",
+            )
+            for backend, version, compiler, expected in (
+                ("hygon", "", "", "FlagTree"),
+                ("hygon", "0.6.0", "", "FlagTree"),
+                ("hygon", "0.7.1a1+hcu3.6", "", "keep"),
+                ("amd-rocm", "", "", "keep"),
+                ("nvidia-cuda133", "", "triton", "Triton"),
+                ("nvidia-cuda133", "", "keep", "keep"),
+            ):
+                with self.subTest(backend=backend, version=version, compiler=compiler):
+                    proc = subprocess.run(
+                        [
+                            "bash",
+                            str(root / "tools/setup.sh"),
+                            backend,
+                            "--no-venv",
+                            "--dry-run",
+                            "--skip-smoke",
+                        ],
+                        env={
+                            **os.environ,
+                            "BASH_ENV": os.devnull,
+                            "PYTHON": sys.executable,
+                            "PYTHONPATH": tmp,
+                            "TEST_FLAGTREE_VERSION": version,
+                            "SKIP_BACKEND_DEPS": "1",
+                            "SKIP_FLAGGEMS": "1",
+                            "SKIP_PROJECT": "1",
+                            "SKIP_VLLM": "1",
+                            "SKIP_COMPILER": "0",
+                            "STRICT_TRITON_IMPORT": "0",
+                            "USE_FLAGTREE": "",
+                            "COMPILER": compiler,
+                        },
+                        text=True,
+                        capture_output=True,
+                        timeout=30,
+                        check=True,
+                    )
+                    self.assertEqual(
+                        "Installing FlagTree" in proc.stdout, expected == "FlagTree"
+                    )
+                    self.assertEqual(
+                        "Installing Triton" in proc.stdout, expected == "Triton"
+                    )
+                    self.assertEqual("COMPILER=keep" in proc.stdout, expected == "keep")
+
     def test_setup_installs_ascend_shmem_before_compiler_in_both_modes(self):
         root = Path(__file__).resolve().parents[1]
         for backend, no_venv, skip_backend_deps in (
@@ -1781,6 +1887,127 @@ class VendorContainerSetupContractTest(unittest.TestCase):
             ft_ok = _run_verify(site_dir, "flagtree")
             self.assertEqual(ft_ok.returncode, 0, ft_ok.stdout + ft_ok.stderr)
             self.assertIn("flagtree install verified OK", ft_ok.stdout)
+
+
+class RandomTestWorkflowTest(unittest.TestCase):
+    def test_resolve_random_test_targets_container_and_bare_runners(self):
+        import resolve_random_test
+
+        root = Path(__file__).resolve().parents[1]
+        ci_backends = root / ".github/configs/ci-backends.yaml"
+        bare_registry = root / ".github/backends.json"
+
+        cases = [
+            ("h20", "bare", "h20", "nvidia-cuda133"),
+            ("a100", "container", "nvidia-a100-1", "nvidia-cuda133"),
+            ("ascend", "container", "flagcicd-910c", "ascend-cann900"),
+            ("cann9", "container", "flagcicd-910c", "ascend-cann900"),
+            ("metax", "container", "metax-mxc550-1", "metax-maca3810"),
+            ("hygon", "container", "hygon-bw1000-1", "hygon"),
+            ("mthreads", "container", "mthreads-s5000-1", "mthreads-musa520"),
+            ("thead", "container", "flagcicd-810e", "thead"),
+            ("iluvatar", "container", "iluvatar-bi-v150-1", "iluvatar"),
+            ("kunlunxin", "bare", "kunlunxin", "kunlunxin"),
+            ("custom-gpu-box", "bare", "custom-gpu-box", "custom-gpu-box"),
+        ]
+        for runner, mode, expected_label, expected_backend in cases:
+            with self.subTest(runner=runner):
+                resolved = resolve_random_test.resolve_target(
+                    runner,
+                    ci_backends_path=ci_backends,
+                    bare_registry_path=bare_registry,
+                )
+                self.assertEqual(resolved["mode"], mode)
+                self.assertEqual(resolved["runner_label"], expected_label)
+                self.assertEqual(resolved["backend"], expected_backend)
+                if mode == "container":
+                    self.assertTrue(resolved["container_image"])
+
+    def test_resolve_random_test_normalizes_csv_and_base_ref(self):
+        root = Path(__file__).resolve().parents[1]
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(root / "tools/resolve_random_test.py"),
+                "--runner",
+                "h20",
+                "--operators",
+                " grouped_topk , moe_align_block_size ",
+                "--gpus",
+                " 0, 1 ",
+                "--base-ref",
+                " main ",
+                "--format",
+                "json",
+            ],
+            cwd=root,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["ops"], "grouped_topk,moe_align_block_size")
+        self.assertEqual(payload["gpus"], "0,1")
+        self.assertEqual(payload["base_ref"], "main")
+        self.assertEqual(payload["fetch_depth"], "0")
+
+    def test_generate_summary_supports_single_compare_and_multi_op(self):
+        import run_random_test
+
+        root = Path(__file__).resolve().parents[1]
+        sample = {
+            "timestamp": "2026-12-17 13:00:00",
+            "env": {"architecture": "x86_64", "python": "3.12"},
+            "result": {
+                "grouped_topk": {
+                    "accuracy": {
+                        "status": "Passed",
+                        "duration": 1.0,
+                        "total": 2,
+                        "passed": 2,
+                        "skipped": 0,
+                        "failed": 0,
+                    },
+                    "performance": {
+                        "status": "OK",
+                        "duration": 2.0,
+                        "data": {
+                            "fp16": {
+                                "speedup": 1.25,
+                                "details": {
+                                    "(4,8)": {
+                                        "speedup": 1.25,
+                                        "base": 10.0,
+                                        "gems": 8.0,
+                                    }
+                                },
+                            }
+                        },
+                    },
+                }
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            results_dir = Path(tmpdir)
+            for sub in ("before", "after"):
+                (results_dir / sub).mkdir()
+                (results_dir / sub / "summary.json").write_text(
+                    json.dumps(sample), encoding="utf-8"
+                )
+            single_cmp = run_random_test.generate_summary(
+                root, results_dir=results_dir, ops="grouped_topk", compare=True
+            )
+            self.assertIn("Before", single_cmp)
+            self.assertIn("After", single_cmp)
+
+            multi_cmp = run_random_test.generate_summary(
+                root,
+                results_dir=results_dir,
+                ops="grouped_topk,moe_align_block_size",
+                compare=True,
+            )
+            self.assertIn("### Before", multi_cmp)
+            self.assertIn("### After", multi_cmp)
 
 
 if __name__ == "__main__":
