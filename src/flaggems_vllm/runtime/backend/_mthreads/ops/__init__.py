@@ -90,6 +90,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.grouped_gemma_rmsnorm import (
     grouped_gemma_rmsnorm,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.grouped_topk import grouped_topk
+from flaggems_vllm.runtime.backend._mthreads.ops.hc_collapse import hc_collapse
 from flaggems_vllm.runtime.backend._mthreads.ops.hc_combine import hc_combine
 from flaggems_vllm.runtime.backend._mthreads.ops.hc_combine_norm import hc_combine_norm
 from flaggems_vllm.runtime.backend._mthreads.ops.hc_gate_mix import hc_gate_mix
@@ -228,6 +229,7 @@ __all__ = [
     "gemma_rms_norm",
     "grouped_gemma_rmsnorm",
     "grouped_topk",
+    "hc_collapse",
     "hc_combine",
     "hc_combine_norm",
     "hc_gate_mix",
