@@ -81,9 +81,13 @@ Output rows are unsorted and ``-1`` padding may sit anywhere; consumers
 treat each row as a set.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 RADIX_TOPK_WORKSPACE_SIZE = 1024 * 1024  # unused; kept for call-site compatibility
 AUTO_COOPERATIVE_MAX_ROWS = 64
