@@ -777,18 +777,6 @@ def _sfa_pipeline(
                         kv_columns = value_block_idx * OUTPUT_BLOCK_COLUMNS + tl.arange(
                             0, OUTPUT_BLOCK_COLUMNS
                         )
-                        previous_weighted_value_sum = tl.zeros(
-                            (OUTPUT_BLOCK_HEADS, OUTPUT_BLOCK_COLUMNS), tl.float32
-                        )
-                        if output_block > 0:
-                            previous_weighted_value_sum = tl.load(
-                                OUTPUT_ACCUMULATOR_WORKSPACE
-                                + state_program_id
-                                * PIPELINE_HEADS
-                                * (TL_KV_DIM + WORKSPACE_PADDING)
-                                + head_indices[:, None] * TL_KV_DIM
-                                + kv_columns[None, :]
-                            )
                         block_weighted_value_sum = tl.load(
                             BLOCK_WEIGHTED_VALUE_SUM_WORKSPACE
                             + (program_id * TL_NUM_PIPELINE_SLOTS + output_slot)
@@ -799,21 +787,93 @@ def _sfa_pipeline(
                             + head_indices[:, None] * TL_KV_DIM
                             + kv_columns[None, :]
                         )
-                        weighted_value_sum = (
-                            previous_weighted_value_sum * previous_state_scale[:, None]
-                            + block_weighted_value_sum
-                        )
-                        if output_block == BLOCKS_PER_QUERY - 1:
-                            if NUM_KV_SPLITS == 1:
-                                tl.store(
-                                    OUT
-                                    + query_token_idx * ACTUAL_QUERY_HEADS * TL_KV_DIM
+                        if BLOCKS_PER_QUERY > 1 and output_block == 0:
+                            tl.store(
+                                OUTPUT_ACCUMULATOR_WORKSPACE
+                                + state_program_id
+                                * PIPELINE_HEADS
+                                * (TL_KV_DIM + WORKSPACE_PADDING)
+                                + head_indices[:, None] * TL_KV_DIM
+                                + kv_columns[None, :],
+                                block_weighted_value_sum,
+                            )
+                        else:
+                            if BLOCKS_PER_QUERY > 1:
+                                previous_weighted_value_sum = tl.load(
+                                    OUTPUT_ACCUMULATOR_WORKSPACE
+                                    + state_program_id
+                                    * PIPELINE_HEADS
+                                    * (TL_KV_DIM + WORKSPACE_PADDING)
                                     + head_indices[:, None] * TL_KV_DIM
-                                    + kv_columns[None, :],
-                                    weighted_value_sum * inverse_softmax_sum[:, None],
-                                    head_indices[:, None] < ACTUAL_QUERY_HEADS,
+                                    + kv_columns[None, :]
                                 )
-                                if RETURN_SOFTMAX_STATS:
+                                weighted_value_sum = (
+                                    previous_weighted_value_sum
+                                    * previous_state_scale[:, None]
+                                    + block_weighted_value_sum
+                                )
+                            else:
+                                weighted_value_sum = block_weighted_value_sum
+                            if output_block == BLOCKS_PER_QUERY - 1:
+                                if NUM_KV_SPLITS == 1:
+                                    tl.store(
+                                        OUT
+                                        + query_token_idx
+                                        * ACTUAL_QUERY_HEADS
+                                        * TL_KV_DIM
+                                        + head_indices[:, None] * TL_KV_DIM
+                                        + kv_columns[None, :],
+                                        weighted_value_sum
+                                        * inverse_softmax_sum[:, None],
+                                        head_indices[:, None] < ACTUAL_QUERY_HEADS,
+                                    )
+                                    if RETURN_SOFTMAX_STATS:
+                                        softmax_max = tl.load(
+                                            SOFTMAX_STATE_WORKSPACE
+                                            + state_program_id
+                                            * (
+                                                TL_SOFTMAX_STATE_ROWS
+                                                + WORKSPACE_PADDING
+                                            )
+                                            * PIPELINE_HEADS
+                                            + head_indices
+                                        )
+                                        tl.store(
+                                            SOFTMAX_MAX
+                                            + query_token_idx * ACTUAL_QUERY_HEADS
+                                            + head_indices,
+                                            tl.where(
+                                                softmax_sum > 0,
+                                                softmax_max,
+                                                tl.where(
+                                                    kv_end_exclusive > 0,
+                                                    TL_VLLM_FINITE_SOFTMAX_SENTINEL,
+                                                    0.0,
+                                                ),
+                                            ),
+                                            head_indices < ACTUAL_QUERY_HEADS,
+                                        )
+                                        tl.store(
+                                            SOFTMAX_SUM
+                                            + query_token_idx * ACTUAL_QUERY_HEADS
+                                            + head_indices,
+                                            tl.where(
+                                                softmax_sum > 0,
+                                                softmax_sum,
+                                                tl.minimum(
+                                                    NUM_SPARSE_BLOCKS, kv_end_exclusive
+                                                ).to(tl.float32),
+                                            ),
+                                            head_indices < ACTUAL_QUERY_HEADS,
+                                        )
+                                else:
+                                    tl.store(
+                                        SPLIT_WEIGHTED_VALUE_SUM
+                                        + task_idx * PIPELINE_HEADS * TL_KV_DIM
+                                        + head_indices[:, None] * TL_KV_DIM
+                                        + kv_columns[None, :],
+                                        weighted_value_sum,
+                                    )
                                     softmax_max = tl.load(
                                         SOFTMAX_STATE_WORKSPACE
                                         + state_program_id
@@ -822,67 +882,24 @@ def _sfa_pipeline(
                                         + head_indices
                                     )
                                     tl.store(
-                                        SOFTMAX_MAX
-                                        + query_token_idx * ACTUAL_QUERY_HEADS
+                                        SPLIT_SOFTMAX_MAX
+                                        + task_idx * PIPELINE_HEADS
                                         + head_indices,
-                                        tl.where(
-                                            softmax_sum > 0,
-                                            softmax_max,
-                                            tl.where(
-                                                kv_end_exclusive > 0,
-                                                TL_VLLM_FINITE_SOFTMAX_SENTINEL,
-                                                0.0,
-                                            ),
-                                        ),
-                                        head_indices < ACTUAL_QUERY_HEADS,
+                                        softmax_max,
                                     )
                                     tl.store(
-                                        SOFTMAX_SUM
-                                        + query_token_idx * ACTUAL_QUERY_HEADS
+                                        SPLIT_SOFTMAX_SUM
+                                        + task_idx * PIPELINE_HEADS
                                         + head_indices,
-                                        tl.where(
-                                            softmax_sum > 0,
-                                            softmax_sum,
-                                            tl.minimum(
-                                                NUM_SPARSE_BLOCKS, kv_end_exclusive
-                                            ).to(tl.float32),
-                                        ),
-                                        head_indices < ACTUAL_QUERY_HEADS,
+                                        softmax_sum,
                                     )
                             else:
                                 tl.store(
-                                    SPLIT_WEIGHTED_VALUE_SUM
-                                    + task_idx * PIPELINE_HEADS * TL_KV_DIM
+                                    OUTPUT_ACCUMULATOR_WORKSPACE
+                                    + state_program_id
+                                    * PIPELINE_HEADS
+                                    * (TL_KV_DIM + WORKSPACE_PADDING)
                                     + head_indices[:, None] * TL_KV_DIM
                                     + kv_columns[None, :],
                                     weighted_value_sum,
                                 )
-                                softmax_max = tl.load(
-                                    SOFTMAX_STATE_WORKSPACE
-                                    + state_program_id
-                                    * (TL_SOFTMAX_STATE_ROWS + WORKSPACE_PADDING)
-                                    * PIPELINE_HEADS
-                                    + head_indices
-                                )
-                                tl.store(
-                                    SPLIT_SOFTMAX_MAX
-                                    + task_idx * PIPELINE_HEADS
-                                    + head_indices,
-                                    softmax_max,
-                                )
-                                tl.store(
-                                    SPLIT_SOFTMAX_SUM
-                                    + task_idx * PIPELINE_HEADS
-                                    + head_indices,
-                                    softmax_sum,
-                                )
-                        else:
-                            tl.store(
-                                OUTPUT_ACCUMULATOR_WORKSPACE
-                                + state_program_id
-                                * PIPELINE_HEADS
-                                * (TL_KV_DIM + WORKSPACE_PADDING)
-                                + head_indices[:, None] * TL_KV_DIM
-                                + kv_columns[None, :],
-                                weighted_value_sum,
-                            )
