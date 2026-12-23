@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
 
+import logging
 from functools import lru_cache, wraps
 
 import torch
@@ -8,6 +9,8 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.ops.flashmla_sparse import flash_mla_sparse_fwd as _generic
+
+logger = logging.getLogger(__name__)
 
 _HEADS = 8
 _QK = 576
@@ -158,6 +161,7 @@ def flash_mla_sparse_fwd(
         and _is_c550(q.device)
     ):
         return _generic(q, kv, indices, sm_scale, d_v, attn_sink, topk_length)
+    logger.debug("GEMS_METAX FLASH_MLA_SPARSE_FWD")
 
     splits = _TOPK // _KEYS_PER_SPLIT
     partial = torch.empty(
