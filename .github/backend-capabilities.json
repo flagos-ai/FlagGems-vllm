@@ -4,14 +4,15 @@
     "auto_select": false,
     "allow_all_tests": false,
     "tests_allow": [],
+    "smoke_tests": [],
     "benchmarks_enabled": false,
     "allow_all_benchmarks": false,
     "benchmarks_allow": []
   },
   "backends": {
     "ascend-cann900": {
-      "tests_allow": [
-        "tests/test_lightning_attention.py",
+      "allow_all_tests": true,
+      "smoke_tests": [
         "tests/test_fused_qk_rmsnorm_rope_gate.py",
         "tests/test_fused_qk_norm_rope.py",
         "tests/test_fused_mla_kv_concat.py",
@@ -27,12 +28,9 @@
       ]
     },
     "hygon": {
-      "tests_allow": [
-        "tests/test_lightning_attention.py",
-        "tests/test_fused_qk_rmsnorm_rope_gate.py",
-        "tests/test_fused_qk_norm_rope.py",
-        "tests/test_fused_mla_kv_concat.py",
-        "tests/test_fused_q_cutedsl.py"
+      "allow_all_tests": true,
+      "smoke_tests": [
+        "tests/test_moe_sum.py"
       ],
       "benchmarks_enabled": true,
       "benchmarks_allow": [
@@ -45,16 +43,17 @@
     },
     "evas-epoch100": {},
     "iluvatar": {
-      "tests_allow": [
-        "tests/test_mul.py"
+      "allow_all_tests": true,
+      "smoke_tests": [
+        "tests/test_moe_sum.py"
       ]
     },
     "metax-maca3720": {
       "auto_select": true
     },
     "metax-maca3810": {
-      "tests_allow": [
-        "tests/test_lightning_attention.py",
+      "allow_all_tests": true,
+      "smoke_tests": [
         "tests/test_cooperative_topk.py",
         "tests/test_fused_qk_rmsnorm_rope_gate.py",
         "tests/test_fused_qk_norm_rope.py",
@@ -72,8 +71,8 @@
       ]
     },
     "mthreads-musa520": {
-      "tests_allow": [
-        "tests/test_lightning_attention.py",
+      "allow_all_tests": true,
+      "smoke_tests": [
         "tests/test_fused_inv_rope_fp8_quant.py",
         "tests/test_scaled_int8_quant.py",
         "tests/test_add_rms_norm.py",
@@ -103,14 +102,14 @@
     },
     "nvidia-cuda133": {
       "allow_all_tests": true,
+      "smoke_tests": [],
       "benchmarks_enabled": true,
       "allow_all_benchmarks": true
     },
     "thead": {
-      "tests_allow": [
-        "tests/test_lightning_attention.py",
+      "allow_all_tests": true,
+      "smoke_tests": [
         "tests/test_fused_indexer_weight_scale.py",
-        "tests/test_megapreattention.py",
         "tests/test_fused_qk_rmsnorm_rope_gate.py",
         "tests/test_fused_qk_norm_rope.py",
         "tests/test_fused_mla_kv_concat.py",

@@ -102,7 +102,7 @@ jobs:
       - name: install FlagGems-vllm into NGC container
         id: setup-env
         env:
-          COMPILER: ${{ inputs.compiler }}
+          COMPILER: ${{ inputs.compiler || 'triton' }}
         run: |
           set -euo pipefail
           python3 --version
@@ -204,7 +204,7 @@ jobs:
 
       - name: install FlagGems-vllm into NGC container
         env:
-          COMPILER: ${{ inputs.compiler }}
+          COMPILER: ${{ inputs.compiler || 'triton' }}
         run: |
           set -euo pipefail
           python3 --version
