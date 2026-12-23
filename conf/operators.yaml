@@ -1276,18 +1276,18 @@ ops:
   stages:
   - beta: '5.4'
 - id: fused_kda_gate
-  description: 'KDA gate activation: softplus with the configured beta and threshold,
-    optional lower bound, scaled by the per-head A_log table and accumulated into
-    the supplied g_bias buffer. '
+  description: KDA gate activation with optional bias, softplus, and bounded sigmoid.
   for:
+  - fused_kda_gate
   - vllm.model_executor.layers.fla.ops.kda.fused_kda_gate
+  - vllm.models.glm5next.nvidia.ops.third_party.kda.kernels.fused_kda_gate
   labels:
   - fused
-  - FLA
+  - vLLM
   kind:
-  - Attention
+  - NeuralNetwork
   stages:
-  - alpha: '5.4'
+  - beta: '0.4'
 - id: fused_kda_gate_beta
   description: 'KDA gate and beta activation in one pass: softplus gate scaled by
     A_log plus the sigmoid of the raw beta logits, both written as FP32 tensors for
@@ -2320,6 +2320,28 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
+- id: lightning_attention
+  description: MiniMax causal linear attention prefill with FP32 KV snapshots every 256 tokens.
+  for:
+  - vllm.model_executor.layers.lightning_attn.lightning_attention
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.5'
+- id: lightning_attention_decode
+  description: MiniMax single-token decode with in-place updates to the selected KV cache slots.
+  for:
+  - vllm.model_executor.layers.lightning_attn.linear_decode_forward_triton
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.5'
 - id: lightning_indexer
   description: 'Triton/TLE TND Lightning Indexer for Ascend and Hygon, aligned
 
@@ -2482,8 +2504,9 @@ ops:
     - alpha: '5.5'
 - id: megagate
   description: |
-    Hopper TLE fusion of the BF16 router projection and model-specific
-    DeepSeek/Qwen top-k routing in one eager kernel launch.
+    Fuses BF16 router projection and model-specific DeepSeek/Qwen top-k
+    routing in one kernel launch on NVIDIA Hopper (TLE) and Moore Threads
+    MP31 (TLE).
   for:
     - None
   labels:
@@ -2691,6 +2714,20 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '0.4.0'
+- id: mla_prefill
+  description: Multi-head Latent Attention prefill over ragged batches with distinct
+    qk and v head dimensions.
+  for:
+  - mla_prefill
+  labels:
+  - fused
+  - Attention
+  - MLA
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: moe_align_block_size
   description: Aligns token distribution across experts to the requested block size.
   for:

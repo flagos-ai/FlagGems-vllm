@@ -49,6 +49,7 @@ from flaggems_vllm.ops.chunk_kda_fwd_h import chunk_kda_fwd_h
 from flaggems_vllm.ops.concat_and_cache_mla import concat_and_cache_mla
 from flaggems_vllm.ops.concat_mla_q import concat_mla_q
 from flaggems_vllm.ops.convert_fp8 import convert_fp8
+from flaggems_vllm.ops.fused_kda_gate import fused_kda_gate
 from flaggems_vllm.ops.fused_kimi_k3_mla_decode_q_concat_ds_mla_insert import (
     fused_kimi_k3_mla_decode_q_concat_ds_mla_insert,
 )
@@ -95,7 +96,6 @@ from flaggems_vllm.ops.FLA import (
     chunk_kda_fwd_intra_token_parallel,
     chunk_kda_with_fused_gate,
     chunk_kda_with_fused_gate_fwd,
-    fused_kda_gate,
     fused_kda_gate_beta,
     fused_recurrent_gated_delta_rule_fwd,
     fused_recurrent_gated_delta_rule_packed_decode,
@@ -385,6 +385,7 @@ from flaggems_vllm.ops.mhc_with_norm import (
     mhc_pre_with_norm,
     mhc_rms_norm,
 )
+from flaggems_vllm.ops.mla_prefill import mla_prefill
 from flaggems_vllm.ops.pad_indexer_heads import pad_indexer_heads
 from flaggems_vllm.ops.paged_mqa import paged_mqa_logits
 from flaggems_vllm.ops.topk_sigmoid import topk_sigmoid
@@ -567,6 +568,7 @@ __all__ = [
     "minimax_m3_sparse_attn_decode",
     "minimax_qknorm_rope_cache",
     "MixLayout",
+    "mla_prefill",
     "moe_align_block_size",
     "moe_align_block_size_no_tle",
     "moe_align_block_size_triton",
@@ -753,3 +755,27 @@ elif _runtime.device.vendor_name == "ascend":
     )
 
     __all__.append("mega_mla")
+
+# Lightning Attention has vendor implementations only. Hopper exports the
+# pair only when its compiler provides the required TLE operations.
+_lightning_ops = None
+if _runtime.device.vendor_name == "ascend":
+    _lightning_ops = ascend_ops
+elif _runtime.device.vendor_name == "hygon":
+    from flaggems_vllm.runtime.backend._hygon import ops as _lightning_ops
+elif _runtime.device.vendor_name == "metax":
+    from flaggems_vllm.runtime.backend._metax import ops as _lightning_ops
+elif _runtime.device.vendor_name == "mthreads":
+    from flaggems_vllm.runtime.backend._mthreads import ops as _lightning_ops
+elif _runtime.device.vendor_name == "thead":
+    from flaggems_vllm.runtime.backend._thead import ops as _lightning_ops
+elif (
+    _runtime.device.vendor_name == "nvidia"
+    and _runtime.backend.BackendArchEvent().arch == "hopper"
+):
+    from flaggems_vllm.runtime.backend._nvidia.hopper import ops as _lightning_ops
+
+if hasattr(_lightning_ops, "lightning_attention_decode"):
+    lightning_attention = _lightning_ops.lightning_attention
+    lightning_attention_decode = _lightning_ops.lightning_attention_decode
+    __all__ += ["lightning_attention", "lightning_attention_decode"]
