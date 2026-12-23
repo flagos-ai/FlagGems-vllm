@@ -5,9 +5,6 @@ import pytest
 import torch
 
 import flaggems_vllm
-from flaggems_vllm.ops.deepseek_v4_attention_compute_global_topk_indices_and_lens import (
-    compute_global_topk_indices_and_lens,
-)
 
 from . import base
 
@@ -121,7 +118,7 @@ class SpatialSparsePrefillBenchmark(base.Benchmark):
         workspace,
     ):
         # Benchmark indices all address valid pages, so use the standard vLLM mapping.
-        slots, lengths = compute_global_topk_indices_and_lens(
+        slots, lengths = flaggems_vllm.compute_global_topk_indices_and_lens(
             indices, self.query_requests, table, 64, self.valid_requests
         )
         self.padded_q[:, :8].copy_(q)

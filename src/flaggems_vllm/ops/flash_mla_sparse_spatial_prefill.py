@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
 
+import logging
 from functools import lru_cache
 
 import torch
@@ -8,6 +9,8 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
+
+logger = logging.getLogger(__name__)
 
 _PAGE = 64
 _QUERY_HEADS = 8
@@ -274,6 +277,7 @@ def flash_mla_sparse_spatial_prefill(
     elements respectively. Buffers must not overlap each other or the inputs.
     The caller may reuse them on the same stream.
     """
+    logger.debug("GEMS FLASH_MLA_SPARSE_SPATIAL_PREFILL")
     if runtime.device.vendor_name != "metax" or not q.is_cuda or not _is_c550(q.device):
         raise NotImplementedError("MetaX C550 is required")
 
