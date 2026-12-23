@@ -398,6 +398,7 @@ jobs:
   # FlagGems' layout without exposing an unexpanded `${{ matrix.backend }}` row
   # when skipped or splitting container smoke into a separate job name.
   backend-tests:
+    name: backend-tests
     needs: preprocess
     # Non-NVIDIA CI intentionally accepts fork pull requests. The checked-out
     # setup and test code is therefore untrusted; these runner groups must be
