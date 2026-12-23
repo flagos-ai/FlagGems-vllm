@@ -2927,9 +2927,12 @@ def test_megamoe_fp8_hygon_dynamic_token_parameters():
     )
 
     for kernel, lengths in (
-        (_prepare_bitmap_dispatch, ("ROWS", "MAX_BLOCKS")),
-        (_prepare_routed_dispatch, ("ROWS", "MAX_BLOCKS")),
-        (_persistent_fp8_megamoe, ("TOKENS",)),
+        (_prepare_bitmap_dispatch, ("ROWS", "CAP_TOKENS", "MAX_BLOCKS")),
+        (
+            _prepare_routed_dispatch,
+            ("ROWS", "CAP_TOKENS", "MAX_BLOCKS", "SH_BASE_CLR"),
+        ),
+        (_persistent_fp8_megamoe, ("TOKENS", "CAP_TOKENS")),
     ):
         params = {p.name: p for p in kernel.params}
         for name in lengths:
@@ -3012,9 +3015,8 @@ def test_megamoe_fp8_hygon_raise_if_sync_failed(monkeypatch):
 @pytest.mark.megamoe_fp8_hygon
 def test_megamoe_fp8_hygon_fast_launch_and_hook_fallback(monkeypatch):
     """Direct CompiledKernel.run fast path skips __getitem__ and falls back on hooks."""
-    from types import SimpleNamespace
-
     import importlib
+    from types import SimpleNamespace
 
     mod = importlib.import_module(
         "flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8"
@@ -3038,35 +3040,38 @@ def test_megamoe_fp8_hygon_fast_launch_and_hook_fallback(monkeypatch):
             return _runner
 
     class _AlignedTensor:
-        def __init__(self, ptr, ndim=2):
+        def __init__(self, ptr, ndim=2, shape=(16, 5120)):
             self._ptr = ptr
             self.ndim = ndim
+            self.shape = shape
 
         def data_ptr(self):
             return self._ptr
 
     ws = object.__new__(mod.HygonFP8MegaMoEWorkspace)
+    ws.tokens = 16
     ws.device = torch.device("cpu")
     ws._device_index = 0
     ws._device_is_gfx938 = True
-    key = (torch.int32, False, 1.0)
+    ws._dynamic_launchers = {}
+    key = (torch.int32, False, 1.0, False)
     prep_entry = mod._pack_compiled_launcher(
         _FakeCompiled("prep"), (16, 1, 1), ("pt",), ("pc",)
     )
     main_entry = mod._pack_compiled_launcher(
         _FakeCompiled("main"), (256, 1, 1), ("mt",), ("mc",)
     )
-    ws._persistent_launchers = {key: ((prep_entry, main_entry), (None, None))}
+    ws._persistent_launchers = {key: ((prep_entry, main_entry), None)}
 
     monkeypatch.setattr(mod, "_current_raw_stream", lambda _dev, _idx: 777)
     hidden = _AlignedTensor(0x100)
     topk_ids = SimpleNamespace(dtype=torch.int32, data_ptr=lambda: 0x200)
     topk_weights = _AlignedTensor(0x300)
     packed = (
-        _AlignedTensor(0x400, ndim=12),
-        _AlignedTensor(0x500, ndim=2),
-        _AlignedTensor(0x600, ndim=11),
-        _AlignedTensor(0x700, ndim=2),
+        _AlignedTensor(0x400, ndim=12, shape=(48,)),
+        _AlignedTensor(0x500, ndim=2, shape=(48, 4608)),
+        _AlignedTensor(0x600, ndim=11, shape=(48,)),
+        _AlignedTensor(0x700, ndim=2, shape=(48, 5120)),
     )
 
     monkeypatch.setattr(
@@ -3123,7 +3128,7 @@ def test_megamoe_fp8_hygon_in_place_pack_rejects_double_call(monkeypatch):
 @pytest.mark.megamoe
 @pytest.mark.megamoe_fp8_hygon
 def test_megamoe_fp8_hygon_dynamic_regimes_and_cache_reuse(monkeypatch):
-    """Regime representatives cover 1..1024 and reuse binaries without stale length args."""
+    """Regime reps cover 1..1024 and reuse binaries without stale length args."""
     import importlib
     from types import SimpleNamespace
 
@@ -3181,9 +3186,15 @@ def test_megamoe_fp8_hygon_dynamic_regimes_and_cache_reuse(monkeypatch):
             "HAS_PLACEMENT",
             "ADVANCE_EPOCH",
             "ROWS",
+            "CAP_TOKENS",
             "PE",
             "MAX_BLOCKS",
             "RING_SLOTS",
+            "M",
+            "HAS_SHARED",
+            "SHARE_PROJECTION",
+            "GROUPS",
+            "SH_BASE_CLR",
         ],
     )
     fake_main = _FakeJit(
@@ -3200,6 +3211,7 @@ def test_megamoe_fp8_hygon_dynamic_regimes_and_cache_reuse(monkeypatch):
             "NCTA",
             "LIMIT",
             "TOKENS",
+            "CAP_TOKENS",
             "COMPACT",
             "BITMAP_STRIDE",
             "WHOLE_TOKEN",
@@ -3217,6 +3229,7 @@ def test_megamoe_fp8_hygon_dynamic_regimes_and_cache_reuse(monkeypatch):
             "COMBINE_WIDTH",
             "OUTPUT_SCALE",
             "RING_SLOTS",
+            "HAS_SHARED",
         ],
     )
     monkeypatch.setattr(mod, "_prepare_routed_dispatch", fake_prep)
@@ -3246,40 +3259,95 @@ def test_megamoe_fp8_hygon_dynamic_regimes_and_cache_reuse(monkeypatch):
         _AlignedTensor(0x500, torch.int32),
     )
     args_main = tuple(_AlignedTensor(0x1000 + 0x100 * i) for i in range(5))
-    key = (torch.int32, False, 1.0)
+    key = (torch.int32, False, 1.0, True)
 
     ws256 = _make_ws(256)
     ws365 = _make_ws(365)
-    assert not ws256.is_warmed(torch.int32, False, 1.0)
+    assert not ws256.is_warmed(torch.int32, False, 1.0, has_shared=True)
     ws256._warmup_persistent(key, args_prep, args_main)
-    assert ws256.is_warmed(torch.int32, False, 1.0)
+    assert ws256.is_warmed(torch.int32, False, 1.0, has_shared=True)
     assert mod.get_compile_counts() == {"prep": 1, "main": 1}
 
     ws365._warmup_persistent(key, args_prep, args_main)
-    assert ws365.is_warmed(torch.int32, False, 1.0)
+    assert ws365.is_warmed(torch.int32, False, 1.0, has_shared=True)
     assert mod.get_compile_counts() == {"prep": 1, "main": 1}
     assert len(fake_prep.warmups) == 1 and len(fake_main.warmups) == 1
 
-    ((p256_run, _, p256_fix), (_, _, m256_fix)), (p_obj256, m_obj256) = (
+    ((p256_run, _, p256_fix), (_, _, m256_fix)), meta256 = (
         ws256._persistent_launchers[key]
     )
-    ((p365_run, _, p365_fix), (_, _, m365_fix)), (p_obj365, m_obj365) = (
+    ((p365_run, _, p365_fix), (_, _, m365_fix)), meta365 = (
         ws365._persistent_launchers[key]
     )
-    assert p_obj256 is p_obj365 and m_obj256 is m_obj365
+    assert meta256[0] is meta365[0] and meta256[1] is meta365[1]
     _, grid256, _, _ = p256_run(stream=0)
     _, grid365, _, _ = p365_run(stream=0)
     assert grid256 != grid365
     tail_len_p = len(args_prep) - 4
     tail_len_m = len(args_main) - 4
     rows_idx = tail_len_p + fake_prep.arg_names.index("ROWS") - len(args_prep)
+    cap_p_idx = tail_len_p + fake_prep.arg_names.index("CAP_TOKENS") - len(args_prep)
     blocks_idx = tail_len_p + fake_prep.arg_names.index("MAX_BLOCKS") - len(args_prep)
     tok_idx = tail_len_m + fake_main.arg_names.index("TOKENS") - len(args_main)
-    assert p256_fix[rows_idx] == 256
-    assert p365_fix[rows_idx] == 365
+    cap_m_idx = tail_len_m + fake_main.arg_names.index("CAP_TOKENS") - len(args_main)
+    assert p256_fix[rows_idx] == 256 and p256_fix[cap_p_idx] == 256
+    assert p365_fix[rows_idx] == 365 and p365_fix[cap_p_idx] == 365
     assert p256_fix[blocks_idx] != p365_fix[blocks_idx]
-    assert m256_fix[tok_idx] == 256
-    assert m365_fix[tok_idx] == 365
+    assert m256_fix[tok_idx] == 256 and m256_fix[cap_m_idx] == 256
+    assert m365_fix[tok_idx] == 365 and m365_fix[cap_m_idx] == 365
+
+    # Dynamic-capacity reuse: bind actual_tokens < cap on ws365 with zero new compiles,
+    # updating ROWS/TOKENS/MAX_BLOCKS while keeping CAP_TOKENS pinned to 365.
+    (dyn_p_run, _, dyn_p_fix), (_, _, dyn_m_fix) = ws365._bind_dynamic_launchers(
+        key, ws365._persistent_launchers[key], 300
+    )
+    assert mod.get_compile_counts() == {"prep": 1, "main": 1}
+    _, dyn_grid, _, _ = dyn_p_run(stream=0)
+    assert dyn_grid != grid365
+    assert dyn_p_fix[rows_idx] == 300 and dyn_p_fix[cap_p_idx] == 365
+    assert dyn_m_fix[tok_idx] == 300 and dyn_m_fix[cap_m_idx] == 365
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_shared_weight_append_bitwise_equivalence():
+    """append_shared_expert_to_packed_weights matches prepare_weights_with_shared."""
+    import importlib
+
+    if not hasattr(torch, "float8_e4m3fn"):
+        pytest.skip("float8_e4m3fn not supported")
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8"
+    )
+    ws = mod.HygonFP8MegaMoEWorkspace.__new__(mod.HygonFP8MegaMoEWorkspace)
+    ws._slab = object()
+    ws.device = torch.device("cpu")
+    ws._prepared_weights_class = mod.HygonFP8MegaMoEWeights
+
+    g = torch.Generator(device="cpu").manual_seed(2026)
+    e_loc, h, i_dim = 48, 5120, 2304
+    w1_r = (torch.randn(e_loc, 2 * i_dim, h, generator=g) * 0.05).to(
+        torch.float8_e4m3fn
+    )
+    s1_r = torch.rand(e_loc, 2 * i_dim, generator=g) * 0.02 + 0.01
+    w2_r = (torch.randn(e_loc, h, i_dim, generator=g) * 0.05).to(torch.float8_e4m3fn)
+    s2_r = torch.rand(e_loc, h, generator=g) * 0.02 + 0.01
+    sh_w1 = (torch.randn(2 * i_dim, h, generator=g) * 0.05).to(torch.float8_e4m3fn)
+    sh_s1 = torch.rand(2 * i_dim, generator=g) * 0.02 + 0.01
+    sh_w2 = (torch.randn(h, i_dim, generator=g) * 0.05).to(torch.float8_e4m3fn)
+    sh_s2 = torch.rand(h, generator=g) * 0.02 + 0.01
+
+    pw_routed = ws.prepare_weights(w1_r, s1_r, w2_r, s2_r)
+    pw_appended = ws.append_shared_expert_to_packed_weights(
+        pw_routed, sh_w1, sh_s1, sh_w2, sh_s2
+    )
+    pw_direct = ws.prepare_weights_with_shared(
+        w1_r, s1_r, w2_r, s2_r, sh_w1, sh_s1, sh_w2, sh_s2
+    )
+    assert pw_appended._storage[0].shape[0] == e_loc + 1
+    assert pw_appended._storage[2].shape[0] == e_loc + 1
+    for a, b in zip(pw_direct._storage, pw_appended._storage):
+        assert torch.equal(a, b)
 
 
 if __name__ == "__main__":
