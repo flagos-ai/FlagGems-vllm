@@ -12,12 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+
+import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 
 import flaggems_vllm
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
+from tests.accuracy_utils import gems_assert_equal, to_reference
 
 pytestmark = pytest.mark.skipif(
     flaggems_vllm.vendor_name == "nvidia",
@@ -616,3 +622,136 @@ def test_chunk_gated_delta_rule_fwd_beta_contract_rejected(dtype, invalid):
     with pytest.raises((TypeError, ValueError), match="beta"):
         _fp32_beta_call(tensors)
     torch.testing.assert_close(tensors[5].cpu(), cpu[5], atol=0, rtol=0)
+
+
+metax_only = pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "metax", reason="MetaX GDN metadata"
+)
+
+
+@pytest.mark.parametrize(
+    "lengths,hint",
+    [([63, 64], 0), ([65, 64], np.int64(1)), ([64, 256], 2), ([64, 64, 64, 1024], 3)],
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.chunk_gated_delta_rule_fwd
+@metax_only
+def test_caller_metadata_preserves_output_and_state(monkeypatch, lengths, hint, dtype):
+    op = importlib.import_module("flaggems_vllm.runtime.backend._metax.ops.gdn_chunk")
+    wy = importlib.import_module("flaggems_vllm.ops.FLA.wy_fast")
+    index = importlib.import_module("flaggems_vllm.ops.FLA.index")
+    t = sum(lengths)
+    cu = torch.tensor(
+        [0] + list(torch.tensor(lengths).cumsum(0).tolist()),
+        device="cuda",
+        dtype=torch.int32,
+    )
+    q = torch.randn(1, t, 2, 128, device="cuda", dtype=dtype) * 0.05
+    k = torch.randn_like(q) * 0.05
+    v = torch.randn(1, t, 6, 128, device="cuda", dtype=dtype) * 0.05
+    g = -torch.rand(1, t, 6, device="cuda", dtype=torch.float32) * 0.1
+    beta = torch.rand(1, t, 6, device="cuda", dtype=dtype)
+    state = (
+        torch.randn(len(lengths), 6, 128, 128, device="cuda", dtype=torch.float32)
+        * 0.01
+    )
+    ci = index.prepare_chunk_indices(cu, 64)
+    co = index.prepare_chunk_offsets(cu, 64)
+    args = dict(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=128**-0.5,
+        initial_state=state,
+        output_final_state=True,
+        cu_seqlens=cu,
+        chunk_indices=ci,
+        chunk_offsets=co,
+    )
+    expected = op.chunk_gated_delta_rule_fwd(
+        **dict(args, chunk_indices=None, chunk_offsets=None)
+    )
+
+    def forbidden(*a, **kw):
+        raise AssertionError("caller metadata was recomputed or device skew read back")
+
+    monkeypatch.setattr(wy, "prepare_chunk_indices", forbidden)
+    monkeypatch.setattr(op, "prepare_chunk_indices", forbidden)
+    monkeypatch.setattr(op, "prepare_chunk_offsets", forbidden)
+    monkeypatch.setattr(op, "_skew_bucket", forbidden)
+    actual = op.chunk_gated_delta_rule_fwd(**args, chunk_skew_bucket=hint)
+    for i in [0, 1, 2, 3]:
+        if isinstance(expected[i], torch.Tensor):
+            gems_assert_equal(actual[i], to_reference(expected[i]))
+    assert actual[3].dtype == torch.float32
+    if dtype == torch.bfloat16 and hint == 1:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = op.chunk_gated_delta_rule_fwd(**args, chunk_skew_bucket=hint)
+        # Change the partition and reuse the same allocations during replay.
+        cu[1] = 64
+        co[1] = 1
+        ci.copy_(torch.tensor([[0, 0], [1, 0], [1, 1]], device=ci.device))
+        v.mul_(0.5)
+        expected = op.chunk_gated_delta_rule_fwd(**args, chunk_skew_bucket=hint)
+        captured[1].fill_(float("nan"))
+        captured[3].fill_(float("nan"))
+        graph.replay()
+        for i in (1, 3):
+            gems_assert_equal(captured[i], to_reference(expected[i]))
+
+
+@pytest.mark.parametrize("hint", [-1, 4, True, 1.0])
+@pytest.mark.chunk_gated_delta_rule_fwd
+@metax_only
+def test_invalid_hint_is_rejected(hint):
+    op = importlib.import_module("flaggems_vllm.runtime.backend._metax.ops.gdn_chunk")
+    q = torch.zeros(1, 64, 1, 128, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="chunk_skew_bucket"):
+        op.chunk_gated_delta_rule_fwd_h_vmajor(
+            q, q, q, chunk_size=64, chunk_skew_bucket=hint
+        )
+
+
+@pytest.mark.chunk_gated_delta_rule_fwd
+@metax_only
+def test_metax_chunk_mapping_validation():
+    from flaggems_vllm.runtime.backend._metax.ops.gdn_chunk import (
+        _valid_chunk_metadata,
+        _validate_chunks,
+    )
+
+    # Inspect the same device predicate without triggering a fatal device assert.
+    @triton.jit
+    def inspect_mapping(cu, offsets, indices, valid):
+        ok = _valid_chunk_metadata(cu, offsets, indices, 2, 3, 128, 64)
+        tl.store(valid, tl.min(ok.to(tl.int32), 0))
+
+    cu = torch.tensor([0, 65, 128], device="cuda", dtype=torch.int32)
+    offsets = torch.tensor([0, 2, 3], device="cuda", dtype=torch.int32)
+    pairs = torch.tensor([[0, 0], [0, 1], [1, 0]], device="cuda", dtype=torch.int32)
+    valid = torch.empty((), device="cuda", dtype=torch.int32)
+
+    def check(expected):
+        inspect_mapping[(1,)](cu, offsets, pairs, valid)
+        gems_assert_equal(valid, to_reference(torch.full_like(valid, expected)))
+
+    check(1)
+    cu[1] = 64  # Same total token count, but only two chunks are needed.
+    k = torch.empty((1, 128), device="cuda")
+    with pytest.raises(ValueError, match="count does not match"):
+        _validate_chunks(
+            k, cu, pairs, offsets, torch.tensor([0, 64, 128], device="cpu")
+        )
+    with pytest.raises(ValueError, match="matching CPU integer vector"):
+        _validate_chunks(k, cu, pairs, offsets, cu)
+    check(0)
+    cu[1] = 63  # Three chunks again, but the first request now has one.
+    check(0)
+    cu[1] = 65
+    pairs[1, 0] = 2
+    check(0)
+    with pytest.raises(ValueError, match="maximum packed chunk count"):
+        _validate_chunks(torch.empty((1, 64), device="cuda"), cu, pairs, offsets)
