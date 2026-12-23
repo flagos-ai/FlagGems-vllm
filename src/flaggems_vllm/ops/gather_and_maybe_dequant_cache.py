@@ -34,6 +34,7 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+
 from flaggems_vllm import runtime
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import libentry, libtuner
@@ -55,7 +56,7 @@ _AUTO_NAMES = ("auto", "float16", "bfloat16")
     configs=runtime.get_tuned_config("gather_and_maybe_dequant_cache"),
     key=["num_tokens", "num_reqs", "ENTRY_SIZE", "KV_DTYPE", "HAS_SEQ_STARTS"],
     strategy=["log", "log", "default", "default", "default"],
-    cache_version="gather-and-maybe-dequant-cache-v4",
+    cache_version="gather-and-maybe-dequant-cache-v5",
 )
 @triton.jit(
     do_not_specialize=[
@@ -84,9 +85,13 @@ def _gather_and_maybe_dequant_cache_kernel(
     KV_DTYPE: tl.constexpr,
     HAS_SEQ_STARTS: tl.constexpr,
     SEARCH_ITERS: tl.constexpr,
+    TOKEN_BUCKET: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
+    # Not used in the body: it keeps LibEntry's outer kernel cache (which keys
+    # do_not_specialize integers by type only) scoped to the same power-of-two
+    # token bucket as the autotuner's "log" key strategy.
     pid = tl.program_id(0)
     rows = tl.arange(0, BLOCK_T)
     token_idx = pid * BLOCK_T + rows
@@ -138,49 +143,54 @@ def _gather_and_maybe_dequant_cache_kernel(
     cols = tl.arange(0, BLOCK_D)
     if KV_DTYPE != 0:
         scale_value = tl.load(scale_ptr)
-    # The tuned BLOCK_D=256 tiles span two or three column chunks.  Issue all
-    # chunk loads before the first store so their global-memory latency
-    # overlaps instead of being serialized by the load -> dequant -> store
-    # sequence of each iteration.  Other BLOCK_D values keep the generic loop.
+    # The tuned BLOCK_D=256 path processes full 256-column chunks plus a
+    # separate 64-column tail for ENTRY_SIZE 320/576.  Issue all loads before
+    # the first store so their global-memory latency overlaps.  The small tail
+    # also avoids a 256-lane masked chunk with 192 wasted lanes per row.
+    # Other BLOCK_D values keep the generic loop.
     if BLOCK_D == 256:
         c0 = tl.arange(0, 256)
         c1 = 256 + c0
-        c2 = 512 + c0
         m0 = copy_valid[:, None] & (c0 < 256)[None, :]
         m1 = copy_valid[:, None] & (c1 < ENTRY_SIZE)[None, :]
-        m2 = copy_valid[:, None] & (c2 < ENTRY_SIZE)[None, :]
         v0 = tl.load(src_cache_ptr + src_base[:, None] + c0[None, :], mask=m0, other=0)
-        if ENTRY_SIZE > 256:
+        if ENTRY_SIZE >= 512:
             v1 = tl.load(
                 src_cache_ptr + src_base[:, None] + c1[None, :], mask=m1, other=0
             )
-        if ENTRY_SIZE > 512:
-            v2 = tl.load(
-                src_cache_ptr + src_base[:, None] + c2[None, :], mask=m2, other=0
+        # ENTRY_SIZE 320/576 leaves a 64-column tail.  Loading exactly 64
+        # lanes avoids a 256-lane masked third chunk (192 wasted lanes).
+        if ENTRY_SIZE % 256 == 64:
+            ctail = ENTRY_SIZE - 64 + tl.arange(0, 64)
+            mtail = copy_valid[:, None] & (ctail < ENTRY_SIZE)[None, :]
+            vtail = tl.load(
+                src_cache_ptr + src_base[:, None] + ctail[None, :], mask=mtail, other=0
             )
         if KV_DTYPE == 1:
             v0 = v0.to(tl.float8e4nv, bitcast=True).to(tl.float32) * scale_value
-            if ENTRY_SIZE > 256:
+            if ENTRY_SIZE >= 512:
                 v1 = v1.to(tl.float8e4nv, bitcast=True).to(tl.float32) * scale_value
-            if ENTRY_SIZE > 512:
-                v2 = v2.to(tl.float8e4nv, bitcast=True).to(tl.float32) * scale_value
+            if ENTRY_SIZE % 256 == 64:
+                vtail = (
+                    vtail.to(tl.float8e4nv, bitcast=True).to(tl.float32) * scale_value
+                )
         elif KV_DTYPE == 2:
             v0 = v0.to(tl.float8e5, bitcast=True).to(tl.float32) * scale_value
-            if ENTRY_SIZE > 256:
+            if ENTRY_SIZE >= 512:
                 v1 = v1.to(tl.float8e5, bitcast=True).to(tl.float32) * scale_value
-            if ENTRY_SIZE > 512:
-                v2 = v2.to(tl.float8e5, bitcast=True).to(tl.float32) * scale_value
+            if ENTRY_SIZE % 256 == 64:
+                vtail = vtail.to(tl.float8e5, bitcast=True).to(tl.float32) * scale_value
         if KV_DTYPE != 0:
             v0 = v0.to(dst_ptr.dtype.element_ty)
-            if ENTRY_SIZE > 256:
+            if ENTRY_SIZE >= 512:
                 v1 = v1.to(dst_ptr.dtype.element_ty)
-            if ENTRY_SIZE > 512:
-                v2 = v2.to(dst_ptr.dtype.element_ty)
+            if ENTRY_SIZE % 256 == 64:
+                vtail = vtail.to(dst_ptr.dtype.element_ty)
         tl.store(dst_ptr + dst_base[:, None] + c0[None, :], v0, mask=m0)
-        if ENTRY_SIZE > 256:
+        if ENTRY_SIZE >= 512:
             tl.store(dst_ptr + dst_base[:, None] + c1[None, :], v1, mask=m1)
-        if ENTRY_SIZE > 512:
-            tl.store(dst_ptr + dst_base[:, None] + c2[None, :], v2, mask=m2)
+        if ENTRY_SIZE % 256 == 64:
+            tl.store(dst_ptr + dst_base[:, None] + ctail[None, :], vtail, mask=mtail)
     else:
         for col_start in tl.static_range(0, ENTRY_SIZE, BLOCK_D):
             col = col_start + cols
@@ -333,6 +343,7 @@ def gather_and_maybe_dequant_cache(
     num_blocks = src_cache.size(0)
     grid = lambda meta: (triton.cdiv(num_tokens, meta["BLOCK_T"]),)
     search_iters = num_reqs.bit_length()
+    token_bucket = triton.next_power_of_2(num_tokens)
     dummy_i32 = cu_seq_lens
     seq_starts_arg = seq_starts if seq_starts is not None else dummy_i32
     scale_arg = scale if kv_dtype != FP8_KV_CACHE_DATA_TYPE_AUTO else dummy_i32
@@ -356,6 +367,7 @@ def gather_and_maybe_dequant_cache(
             KV_DTYPE=kv_dtype,
             HAS_SEQ_STARTS=seq_starts is not None,
             SEARCH_ITERS=search_iters,
+            TOKEN_BUCKET=token_bucket,
         )
     return None
 

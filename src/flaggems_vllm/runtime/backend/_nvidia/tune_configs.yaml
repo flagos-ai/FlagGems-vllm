@@ -3258,3 +3258,6 @@ gather_and_maybe_dequant_cache:
   - META: {BLOCK_T: 32, BLOCK_D: 256}
     num_warps: 8
     num_stages: 1
+  - META: {BLOCK_T: 64, BLOCK_D: 256}
+    num_warps: 8
+    num_stages: 1
