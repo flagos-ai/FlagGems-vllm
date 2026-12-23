@@ -13,6 +13,7 @@
 # limitations under the License.
 
 """Small-row GLM5Next mHC Pre + RMSNorm, preserving the BF16 premix boundary."""
+
 import logging
 
 from flaggems_vllm import runtime
@@ -36,10 +37,10 @@ def mhc_pre_norm_small(
 ):
     """Return FP32 post/comb and BF16 normalized layer input for N<=4.
 
-    Residual: BF16 [N,4,4096], fn: FP32 [24,16384], hc_scale/base: FP32
-    [3]/[24], norm_weight: BF16 [4096]. Same-device contiguous Ascend tensors
-    only. The projection remains FP32; weighted residual rounds to BF16
-    before RMSNorm. Inputs are read-only.
+    Residual: BF16 [N,4,D], fn: FP32 [24,4*D], hc_scale/base: FP32
+    [3]/[24], norm_weight: BF16 [D]. D=4096 or, on Ascend, 3584.
+    Same-device contiguous tensors only. The projection remains FP32.
+    The weighted residual rounds to BF16 before RMSNorm. Inputs are read-only.
     """
     if runtime.device.vendor_name != "ascend":
         raise NotImplementedError("mhc_pre_norm_small requires Ascend")
