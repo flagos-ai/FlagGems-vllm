@@ -168,6 +168,9 @@ from flaggems_vllm.runtime.backend._enflame.ops.fused_kda_gate_chunk_cumsum impo
 from flaggems_vllm.runtime.backend._enflame.ops.dsv41_o_proj import (  # noqa: E402
     dsv41_o_proj,
 )
+from flaggems_vllm.runtime.backend._enflame.ops.dsv4_topk import (  # noqa: E402
+    dsv4_topk,
+)
 from flaggems_vllm.runtime.backend._enflame.ops.fused_recurrent_kda_fwd import (  # noqa: E402
     fused_recurrent_kda_fwd,
 )
@@ -393,6 +396,7 @@ from flaggems_vllm.runtime.backend._enflame.ops.qwen4 import (  # noqa: E402
     qwen4_vendor_store_qsa_rows,
     qsa_prepare,
     qsa_select_paged_decode,
+    qsa_select_paged_prefill,
 )
 from flaggems_vllm.runtime.backend._enflame.ops.minimax_m3_sparse_attn import (  # noqa: E402
     minimax_m3_sparse_attn,
@@ -626,6 +630,10 @@ from flaggems_vllm.runtime.backend._enflame.ops.lora_shrink import (  # noqa: E4
 from flaggems_vllm.runtime.backend._enflame.ops.marlin_gemm import (  # noqa: E402
     marlin_gemm,
 )
+from flaggems_vllm.runtime.backend._enflame.ops.megagate import (  # noqa: E402
+    create_megagate_context,
+    megagate,
+)
 from flaggems_vllm.runtime.backend._enflame.ops.megamhc import (  # noqa: E402
     create_mega_mhc_context,
     mega_mhc,
@@ -749,6 +757,7 @@ __all__ = [
     "copy_to",
     "cp_gather_indexer_k_quant_cache",
     "create_mega_mhc_context",
+    "create_megagate_context",
     "cross_entropy_loss",
     "cutlass_scaled_mm",
     "deep_gemm_fp8_o_proj",
@@ -758,6 +767,7 @@ __all__ = [
     "draft_watermarking_mask",
     "dreglu",
     "dsv41_o_proj",
+    "dsv4_topk",
     "dswiglu",
     "expand_pools_and_append_tail",
     "flash_attention_forward",
@@ -856,6 +866,7 @@ __all__ = [
     "marlin_gemm",
     "matmul_persistent",
     "mega_mhc",
+    "megagate",
     "mhc_bwd",
     "mhc_bwd_ref",
     "mhc_fused_post_pre_with_norm",
@@ -907,6 +918,7 @@ __all__ = [
     "qsa_mqa_paged",
     "qsa_prepare",
     "qsa_select_paged_decode",
+    "qsa_select_paged_prefill",
     "qsa_sparse_paged_attention",
     "qsa_sparse_split_count",
     "qsa_store_cache_rows",

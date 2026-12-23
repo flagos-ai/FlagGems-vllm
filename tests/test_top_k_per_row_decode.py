@@ -201,6 +201,72 @@ def test_topk_greater_than_row_len():
 
 
 @pytest.mark.top_k_per_row_decode
+@pytest.mark.parametrize("column_stride", [1, 2])
+def test_decode_masks_selected_negative_infinity(column_stride):
+    decode = (
+        flaggems_vllm.top_k_per_row_decode
+        if flaggems_vllm.vendor_name == "metax"
+        else _generic_impl
+    )
+    next_n, vocab_size, top_k = 2, 4096, 2048
+    causal_lengths = (-1, 0, 3, 4, 2050, 2051)
+    num_rows = len(causal_lengths)
+    logits = torch.empty((num_rows, vocab_size * column_stride), device=device)
+    logits = logits[:, ::column_stride]
+    logits.copy_(torch.arange(vocab_size, device=device, dtype=torch.float32))
+    logits[2, :3] = -torch.inf
+    logits[3, :4] = torch.tensor([torch.nan, -torch.inf, torch.inf, 2.0], device=device)
+    logits[4:, :4] = -torch.inf
+    seq_lens = torch.tensor([0, 4, 2051], device=device, dtype=torch.int32)
+    indices = torch.full((num_rows, top_k), -7, device=device, dtype=torch.int32)
+    args = (logits, next_n, seq_lens, indices, num_rows, *logits.stride(), top_k)
+
+    decode(*args)
+    # The vLLM-compatible default still returns positions even for -inf.
+    assert indices[3, :4].tolist() == [0, 1, 2, 3]
+    indices.fill_(-7)
+    decode(*args, mask_negative_infinity=True)
+    assert indices[3, :4].tolist() == [0, -1, 2, 3]
+
+    reference_logits = logits.cpu()
+    expected = torch.full_like(indices, -1, device="cpu")
+    for row, length in enumerate(causal_lengths):
+        valid_logits = reference_logits[row, : max(0, length)]
+        values, selected = valid_logits.topk(min(top_k, valid_logits.numel()))
+        expected[row, : values.numel()] = selected.masked_fill(values == -torch.inf, -1)
+    torch.testing.assert_close(indices.cpu().sort().values, expected.sort().values)
+
+
+@pytest.mark.top_k_per_row_decode
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph required")
+def test_decode_negative_infinity_mask_graph_replay():
+    decode = (
+        flaggems_vllm.top_k_per_row_decode
+        if flaggems_vllm.vendor_name == "metax"
+        else _generic_impl
+    )
+    logits = torch.tensor([[-torch.inf, 1.0, torch.inf, 2.0]], device=device)
+    seq_lens = torch.tensor([4], device=device, dtype=torch.int32)
+    indices = torch.empty((1, 4), device=device, dtype=torch.int32)
+    args = (logits, 1, seq_lens, indices, 1, *logits.stride(), 4)
+    decode(*args, mask_negative_infinity=True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        decode(*args, mask_negative_infinity=True)
+
+    for length, values, expected in (
+        (4, [-torch.inf, 1.0, torch.inf, 2.0], [-1, 1, 2, 3]),
+        (3, [1.0, -torch.inf, torch.inf, 2.0], [0, -1, 2, -1]),
+        (0, [1.0, 2.0, 3.0, 4.0], [-1, -1, -1, -1]),
+    ):
+        logits.copy_(torch.tensor([values], device=device))
+        seq_lens.fill_(length)
+        indices.fill_(-7)
+        graph.replay()
+        assert indices[0].tolist() == expected
+
+
+@pytest.mark.top_k_per_row_decode
 def test_logits_diff_in_8LSBits():
     num_rows = 1
     next_n = 1

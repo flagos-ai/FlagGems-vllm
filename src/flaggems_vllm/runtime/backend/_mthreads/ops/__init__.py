@@ -52,6 +52,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.fused_indexer_weight_scale impo
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_inv_rope_fp8_quant import (
     fused_inv_rope_fp8_quant,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.fused_kda_gate import fused_kda_gate
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_kimi_k3_mla_decode_q_concat_ds_mla_insert import (
     fused_kimi_k3_mla_decode_q_concat_ds_mla_insert,
 )
@@ -90,19 +91,31 @@ from flaggems_vllm.runtime.backend._mthreads.ops.grouped_gemma_rmsnorm import (
     grouped_gemma_rmsnorm,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.grouped_topk import grouped_topk
+from flaggems_vllm.runtime.backend._mthreads.ops.hc_collapse import hc_collapse
 from flaggems_vllm.runtime.backend._mthreads.ops.hc_combine import hc_combine
 from flaggems_vllm.runtime.backend._mthreads.ops.hc_combine_norm import hc_combine_norm
+from flaggems_vllm.runtime.backend._mthreads.ops.hc_down_silu import hc_down_silu
 from flaggems_vllm.runtime.backend._mthreads.ops.hc_gate_mix import hc_gate_mix
 from flaggems_vllm.runtime.backend._mthreads.ops.hc_silu import hc_silu
 from flaggems_vllm.runtime.backend._mthreads.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.ihc_pre import ihc_pre, triton_ihc_pre
+from flaggems_vllm.runtime.backend._mthreads.ops.lightning_attention_decode import (
+    lightning_attention_decode,
+)
+from flaggems_vllm.runtime.backend._mthreads.ops.lightning_attention_prefill import (
+    lightning_attention,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._mthreads.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._mthreads.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._mthreads.ops.matmul_persistent import (
     matmul_persistent,
+)
+from flaggems_vllm.runtime.backend._mthreads.ops.megagate import (
+    create_megagate_context,
+    megagate,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.mhc_pre_broadcast import (
     mhc_pre_broadcast,
@@ -137,6 +150,12 @@ from flaggems_vllm.runtime.backend._mthreads.ops.run_kda_projection_overlap impo
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.scaled_int8_quant import (
     scaled_int8_quant,
+)
+from flaggems_vllm.runtime.backend._mthreads.ops.select_candidate_blocks_cooperative import (
+    select_candidate_blocks_cooperative,
+)
+from flaggems_vllm.runtime.backend._mthreads.ops.silu_mul_per_token_group_quant_fp8_colmajor import (
+    silu_mul_per_token_group_quant_fp8_colmajor,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
     split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
@@ -197,6 +216,7 @@ __all__ = [
     "chunk_kda_fwd_intra_token_parallel",
     "compute_topk_scores",
     "cooperative_topk",
+    "create_megagate_context",
     "deep_gemm_fp8_o_proj",
     "dequantize_and_gather_k_cache",
     "draft_watermarking_mask",
@@ -209,6 +229,7 @@ __all__ = [
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_inv_rope_fp8_quant",
+    "fused_kda_gate",
     "fused_kimi_k3_mla_decode_q_concat_ds_mla_insert",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
@@ -226,14 +247,19 @@ __all__ = [
     "gemma_rms_norm",
     "grouped_gemma_rmsnorm",
     "grouped_topk",
+    "hc_collapse",
     "hc_combine",
     "hc_combine_norm",
+    "hc_down_silu",
     "hc_gate_mix",
     "hc_silu",
     "ihc_pre",
+    "lightning_attention",
+    "lightning_attention_decode",
     "mamba_mixer",
     "marlin_gemm",
     "matmul_persistent",
+    "megagate",
     "mhc_pre_broadcast",
     "mhc_pre_with_norm",
     "mhc_shifted_post_pre",
@@ -252,6 +278,8 @@ __all__ = [
     "qwen4_store_qsa_kv_rows",
     "run_kda_projection_overlap",
     "scaled_int8_quant",
+    "select_candidate_blocks_cooperative",
+    "silu_mul_per_token_group_quant_fp8_colmajor",
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
     "topk_softplus_sqrt",

@@ -89,6 +89,18 @@ FULL_BENCHMARK_TRIGGER_FILES = {
     "benchmark/performance_utils.py",
 }
 
+THEAD_MEGAMHC_SOURCES = (
+    "megamhc.py",
+    "megamhc_kernel.py",
+    "megamhc_post_async.py",
+    "megamhc_tle.py",
+)
+
+MTHREADS_MEGAGATE_SOURCES = (
+    "megagate.py",
+    "_megagate_tle.py",
+)
+
 THEAD_MEGAPREATTENTION_SOURCES = (
     "megapreattention.py",
     "megapreattention_kernel.py",
@@ -97,6 +109,11 @@ THEAD_MEGAPREATTENTION_SOURCES = (
     "_sailshmem/p2p.cu",
 )
 
+
+MTHREADS_LIGHTNING_ATTENTION_SOURCES = (
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/lightning_attention_decode.py",
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/lightning_attention_prefill.py",
+)
 
 MARLIN_BACKEND_SOURCES = {
     vendor: f"src/flaggems_vllm/runtime/backend/_{vendor}/ops/fused_marlin_moe.py"
@@ -121,6 +138,14 @@ MARLIN_BENCHMARKS = {
 
 # Some existing tests do not follow the source-stem naming convention.
 EXPLICIT_SOURCE_TO_TESTS = {
+    **{
+        source: ["tests/test_lightning_attention.py"]
+        for source in MTHREADS_LIGHTNING_ATTENTION_SOURCES
+    },
+    # The Ascend gate-beta override is covered by the shared KDA suite.
+    "src/flaggems_vllm/runtime/backend/_ascend/FLA/fused_kda_gate_beta.py": [
+        "tests/test_FLA/test_chunk_kda.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/_dsv41_o_proj_prefill.py": [
         "tests/test_dsv41_o_proj.py",
     ],
@@ -136,6 +161,19 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_deep_gemm_fp8_o_proj.py",
         "tests/test_dsv41_o_proj.py",
     ],
+    **{
+        f"src/flaggems_vllm/runtime/backend/_mthreads/ops/{name}": [
+            "tests/test_megagate_mthreads.py",
+            "tests/test_megagate_mthreads_launches.py",
+        ]
+        for name in MTHREADS_MEGAGATE_SOURCES
+    },
+    **{
+        f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
+            "tests/test_megamhc.py"
+        ]
+        for name in THEAD_MEGAMHC_SOURCES
+    },
     **{
         f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
             "tests/test_megapreattention.py"
@@ -168,6 +206,14 @@ EXPLICIT_SOURCE_TO_TESTS = {
     ],
     "src/flaggems_vllm/runtime/backend/_metax/ops/_flash_mla_sparse_tle_kernels.py": [
         "tests/test_flash_mla_sparse_fwd_w8a8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_thead/ops/_flash_mla_dense_tle_kernels.py": [
+        "tests/test_flash_mla_with_kvcache_w8a8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_thead/ops/_flash_mla_w8a8_common.py": [
+        "tests/test_flash_mla_sparse_fwd_w8a8.py",
+        "tests/test_flash_mla_with_kvcache.py",
+        "tests/test_flash_mla_with_kvcache_w8a8.py",
     ],
     "conftest.py": ["tests/test_fused_matmul_reduce_scatter.py"],
     "src/flaggems_vllm/testing/fused_matmul_reduce_scatter.py": [
@@ -237,6 +283,15 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_flash_mla_with_kvcache.py",
     ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/_flash_mla_v32_fp8.py": [
+        "tests/test_flash_mla_with_kvcache.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_thead/ops/flash_mla_with_kvcache_common.py": [
+        "tests/test_flash_mla_with_kvcache.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_thead/ops/flash_mla_with_kvcache_model1.py": [
+        "tests/test_flash_mla_with_kvcache.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_thead/ops/flash_mla_with_kvcache_v32.py": [
         "tests/test_flash_mla_with_kvcache.py",
     ],
     "src/flaggems_vllm/testing/megamoe_hygon_baseline.py": [
@@ -382,6 +437,10 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_hygon/ops/attention.py": [
         "tests/test_flash_attn_varlen_func_w8a8_int8.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/flash_attention/tuning.py": [
+        "tests/test_flash_attn_varlen_func.py",
+        "tests/test_flash_attn_varlen_func_w8a8_int8.py",
+    ],
     "src/flaggems_vllm/ops/attention.py": [
         "tests/test_flash_attn_varlen_func.py",
         "tests/test_flash_attn_varlen_func_w8a8_int8.py",
@@ -456,6 +515,10 @@ EXPLICIT_SOURCE_TO_TESTS = {
 
 # Same for benchmarks: keep explicit entries only for non-standard names that cannot be inferred from the source stem.
 EXPLICIT_SOURCE_TO_BENCHMARKS = {
+    **{
+        source: ["benchmark/test_lightning_attention.py"]
+        for source in MTHREADS_LIGHTNING_ATTENTION_SOURCES
+    },
     "src/flaggems_vllm/runtime/backend/_ascend/ops/_dsv41_o_proj_prefill.py": [
         "benchmark/test_dsv41_o_proj.py",
     ],
@@ -474,6 +537,18 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_deep_gemm_fp8_o_proj.py",
         "benchmark/test_dsv41_o_proj.py",
     ],
+    **{
+        f"src/flaggems_vllm/runtime/backend/_mthreads/ops/{name}": [
+            "benchmark/test_megagate_mthreads.py"
+        ]
+        for name in MTHREADS_MEGAGATE_SOURCES
+    },
+    **{
+        f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
+            "benchmark/test_megamhc.py"
+        ]
+        for name in THEAD_MEGAMHC_SOURCES
+    },
     **{
         f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
             "benchmark/test_megapreattention.py"
@@ -506,6 +581,14 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     ],
     "src/flaggems_vllm/runtime/backend/_metax/ops/_flash_mla_sparse_tle_kernels.py": [
         "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_thead/ops/_flash_mla_dense_tle_kernels.py": [
+        "benchmark/test_flash_mla_with_kvcache_w8a8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_thead/ops/_flash_mla_w8a8_common.py": [
+        "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
+        "benchmark/test_flash_mla_with_kvcache.py",
+        "benchmark/test_flash_mla_with_kvcache_w8a8.py",
     ],
     "conftest.py": ["benchmark/test_fused_matmul_reduce_scatter.py"],
     "src/flaggems_vllm/testing/fused_matmul_reduce_scatter.py": [
@@ -558,6 +641,15 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_flash_mla_with_kvcache.py",
     ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/_flash_mla_v32_fp8.py": [
+        "benchmark/test_flash_mla_with_kvcache.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_thead/ops/flash_mla_with_kvcache_common.py": [
+        "benchmark/test_flash_mla_with_kvcache.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_thead/ops/flash_mla_with_kvcache_model1.py": [
+        "benchmark/test_flash_mla_with_kvcache.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_thead/ops/flash_mla_with_kvcache_v32.py": [
         "benchmark/test_flash_mla_with_kvcache.py",
     ],
     "src/flaggems_vllm/testing/megamoe_hygon_baseline.py": [
@@ -661,6 +753,10 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
     ],
     "src/flaggems_vllm/runtime/backend/_hygon/ops/attention.py": [
+        "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/flash_attention/tuning.py": [
+        "benchmark/test_flash_attn_varlen_func.py",
         "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
     ],
     "src/flaggems_vllm/runtime/backend/_hygon/ops/w8a8_block_int8_bmm.py": [
@@ -833,6 +929,10 @@ def tests_for_source(path: str, tests: set[str]) -> list[str]:
     if path in EXPLICIT_SOURCE_TO_TESTS:
         return [test for test in EXPLICIT_SOURCE_TO_TESTS[path] if test in tests]
 
+    if path.startswith("src/flaggems_vllm/runtime/backend/_ascend/ops/mega_mla/"):
+        test = "tests/test_mega_mla.py"
+        return [test] if test in tests else []
+
     if path.startswith(
         "src/flaggems_vllm/runtime/backend/_nvidia/hopper/mega/megagate/"
     ):
@@ -878,6 +978,9 @@ def benchmarks_for_source(path: str, benchmarks: set[str]) -> list[str]:
     if path.startswith("src/flaggems_vllm/ops/DSA/"):
         return []
 
+    if path.startswith("src/flaggems_vllm/runtime/backend/_ascend/ops/mega_mla/"):
+        benchmark = "benchmark/test_mega_mla.py"
+        return [benchmark] if benchmark in benchmarks else []
     if path.startswith("src/flaggems_vllm/ops/mhc/"):
         return (
             ["benchmark/test_mhc.py"] if "benchmark/test_mhc.py" in benchmarks else []

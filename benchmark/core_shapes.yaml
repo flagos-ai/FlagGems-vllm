@@ -837,6 +837,14 @@ ConcatAndCacheMLABenchmark:
     - [64, 8, 21, 8, 4]
     - [512, 64, 42, 16, 8]
     - [1024, 64, 84, 16, 8]
+silu_mul_per_token_group_quant_fp8_colmajor:
+  shapes:
+    - [128, 256]
+    - [128, 4096]
+    - [512, 4096]
+    - [1024, 1792]
+    - [8192, 4096]
+  shape_desc: "M, packed_gate_up_N"
 PerTokenGroupQuantFp8Benchmark:
   shapes:
     - [7, 512, 512]
@@ -897,6 +905,16 @@ swiglu:
     - [2560, 2048]
     - [15000, 2048]
   shape_desc: "M, 2H (last dim is split in half)"
+
+silu_and_mul_dynamic_int8_quant:
+  shapes:
+    - [69, 256]
+    - [69, 2304]
+    - [451, 256]
+    - [451, 2304]
+    - [2048, 256]
+    - [2048, 2304]
+  shape_desc: "tokens, width of one SwiGLU projection"
 
 flash_attn_varlen_func_w8a8:
   # Hygon comprehensive adds these Qwen3.6-35B-A3B cases (FlagOSTune 0773f8e4) to the shared PPU core.
@@ -1453,6 +1471,18 @@ fused_deepseek_v4_kv_rope_insert:
     - [8192, 8192, 32]
     - [16384, 16384, 32]
   shape_desc: "num_tokens, num_tokens_insert, cache_block_size"
+
+fused_kda_gate:
+  shape_desc: "tokens, heads, head_dim"
+  shapes:
+    - [1, 16, 128]
+    - [2, 16, 128]
+    - [128, 16, 128]
+    - [129, 16, 128]
+    - [257, 16, 128]
+    - [1024, 16, 128]
+    - [1025, 16, 128]
+    - [2048, 16, 128]
 
 fused_kda_gate_chunk_cumsum:
   shape_desc: "tokens, heads, head_dim, sequence_lengths..."
