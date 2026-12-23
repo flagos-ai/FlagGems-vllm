@@ -221,6 +221,7 @@ def top_k_per_row_decode(
     *,
     mask_negative_infinity=False,
 ):
+    logger.debug("GEMS_METAX TOP_K_PER_ROW_DECODE")
     block_size = None
     merge_block_size = None
     blocks_per_row = None
