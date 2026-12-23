@@ -593,6 +593,18 @@ ops:
   - Attention
   stages:
   - beta: '3.0'
+- id: concat_mla_q
+  description: Concatenate the non-rotary and rotary MLA query components into a
+    preallocated output, preserving extra output heads.
+  for:
+  - _C_cache_ops.concat_mla_q
+  labels:
+  - MLA
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - alpha: '0.4'
 - id: convert_fp8
   description: 'Element-wise conversion between FP16/BF16/FP32 and FP8 E4M3 cache
     storage with a scalar scale factor, matching vLLM''s _C_cache_ops.convert_fp8.

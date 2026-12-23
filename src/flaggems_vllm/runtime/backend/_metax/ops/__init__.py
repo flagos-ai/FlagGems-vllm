@@ -30,6 +30,7 @@ from flaggems_vllm.runtime.backend._metax.ops.build_flashinfer_mixed_sparse_indi
 from flaggems_vllm.runtime.backend._metax.ops.compress_norm_mrope import (
     qwen4_compress_norm_mrope_store_groups,
 )
+from flaggems_vllm.runtime.backend._metax.ops.concat_mla_q import concat_mla_q
 from flaggems_vllm.runtime.backend._metax.ops.cooperative_topk import cooperative_topk
 from flaggems_vllm.runtime.backend._metax.ops.cp_gather_indexer_k_quant_cache import (
     cp_gather_indexer_k_quant_cache,
@@ -156,6 +157,7 @@ from flaggems_vllm.runtime.backend._metax.ops.w8a8_block_matmul import w8a8_bloc
 __all__ = [
     "build_flashinfer_mixed_sparse_indices",
     "compute_topk_scores",
+    "concat_mla_q",
     "cooperative_topk",
     "cp_gather_indexer_k_quant_cache",
     "deep_gemm_fp8_o_proj",
