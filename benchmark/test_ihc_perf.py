@@ -30,10 +30,12 @@ through prefill (large batch) under TP8 / TP4.
 import pytest
 import torch
 
-from flaggems_vllm.ops.ihc import ihc_post
+import flaggems_vllm
 from tests.test_ihc import ihc_post_ref
 
 from . import base
+
+ihc_post = flaggems_vllm.ihc_post
 
 # Prefer vLLM's iHC Triton kernels as the baseline; fall back to the torch ref.
 try:

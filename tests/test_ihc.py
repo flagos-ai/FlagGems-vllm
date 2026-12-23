@@ -23,11 +23,12 @@ import pytest
 import torch
 
 import flaggems_vllm
-from flaggems_vllm.ops.ihc import ihc_post, ihc_pre
 
 from .test_triton_ihc_pre import _ihc_pre_cpu_threads, ihc_pre_reference  # noqa: F401
 
 DEVICE = flaggems_vllm.device
+ihc_post = flaggems_vllm.ihc_post
+ihc_pre = flaggems_vllm.ihc_pre
 
 
 def ihc_post_ref(
