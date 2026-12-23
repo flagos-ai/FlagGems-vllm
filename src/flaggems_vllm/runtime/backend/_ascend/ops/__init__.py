@@ -14,6 +14,7 @@
 
 
 from flaggems_vllm.runtime.backend._ascend.ops.add_rms_norm import add_rms_norm
+from flaggems_vllm.runtime.backend._ascend.ops.bad_words import apply_bad_words
 from flaggems_vllm.runtime.backend._ascend.ops.batch_shard import gather_sampler_output
 from flaggems_vllm.runtime.backend._ascend.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
@@ -56,6 +57,8 @@ from flaggems_vllm.runtime.backend._ascend.ops.deepseek_v4_attention_fused_q_kv_
 from flaggems_vllm.runtime.backend._ascend.ops.dequantize_and_gather_k_cache import (
     dequantize_and_gather_k_cache,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.dsv41_o_proj import dsv41_o_proj
+from flaggems_vllm.runtime.backend._ascend.ops.flash_mla import flash_mla
 from flaggems_vllm.runtime.backend._ascend.ops.fused_add_rms_norm import (
     fused_add_rms_norm,
 )
@@ -68,8 +71,20 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_indexer_weight_scale import
 from flaggems_vllm.runtime.backend._ascend.ops.fused_inv_rope_int8_quant import (
     fused_inv_rope_int8_quant,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.fused_kda_gate_chunk_cumsum import (
+    fused_kda_gate_chunk_cumsum,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.fused_kimi_k3_mla_decode_q_concat_ds_mla_insert import (
+    fused_kimi_k3_mla_decode_q_concat_ds_mla_insert,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.fused_kimi_k3_mla_decode_q_concat_kv_cache_insert import (
+    fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.fused_kimi_k3_mla_key_concat_ds_mla_insert import (
     fused_kimi_k3_mla_key_concat_ds_mla_insert,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.fused_kimi_k3_mla_key_concat_kv_cache_insert import (
+    fused_kimi_k3_mla_key_concat_kv_cache_insert,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
     fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
@@ -94,6 +109,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_qk_rmsnorm_rope_gate import
 from flaggems_vllm.runtime.backend._ascend.ops.fused_save_compress_norm import (
     fused_save_compress_norm,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.gate_sigmoid_mul import gate_sigmoid_mul
 from flaggems_vllm.runtime.backend._ascend.ops.gather_conv_state import (
     gather_conv_state,
 )
@@ -103,17 +119,27 @@ from flaggems_vllm.runtime.backend._ascend.ops.gdn_w8a16_int8 import (
     gdn_w8a16_int8,
     quantize_gdn_state_int8,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.gemma4_fused_routing_kernel_triton import (
+    gemma4_fused_routing_kernel_triton,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.gemma_rms_norm import gemma_rms_norm
 from flaggems_vllm.runtime.backend._ascend.ops.group_list_cumsum import (
     group_list_cumsum,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.grouped_gemma_rmsnorm import (
+    grouped_gemma_rmsnorm,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.grouped_topk import grouped_topk
+from flaggems_vllm.runtime.backend._ascend.ops.hc_collapse import hc_collapse
 from flaggems_vllm.runtime.backend._ascend.ops.hc_combine import hc_combine
 from flaggems_vllm.runtime.backend._ascend.ops.hc_combine_norm import hc_combine_norm
 from flaggems_vllm.runtime.backend._ascend.ops.hc_down_silu import hc_down_silu
 from flaggems_vllm.runtime.backend._ascend.ops.hc_expand import hc_expand
 from flaggems_vllm.runtime.backend._ascend.ops.hc_gate_mix import hc_gate_mix
 from flaggems_vllm.runtime.backend._ascend.ops.hc_silu import hc_silu
+from flaggems_vllm.runtime.backend._ascend.ops.hc_split_sinkhorn import (
+    hc_split_sinkhorn,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
@@ -124,9 +150,6 @@ from flaggems_vllm.runtime.backend._ascend.ops.indexer_gemm_score import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.indexer_k_quant_and_cache import (
     indexer_k_quant_and_cache,
-)
-from flaggems_vllm.runtime.backend._ascend.ops.insert_context_kv import (
-    insert_context_kv,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.kda_gate_cumsum import (
     kda_gate_cumsum_triton,
@@ -145,14 +168,26 @@ from flaggems_vllm.runtime.backend._ascend.ops.lightning_indexer import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._ascend.ops.mamba_mixer import mamba_mixer
+from flaggems_vllm.runtime.backend._ascend.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._ascend.ops.matmul_persistent import (
     matmul_persistent,
 )
-from flaggems_vllm.runtime.backend._ascend.ops.mega_gate import mega_gate
+from flaggems_vllm.runtime.backend._ascend.ops.megagate import megagate
+from flaggems_vllm.runtime.backend._ascend.ops.megamhc import (
+    create_mega_mhc_context,
+    mega_mhc,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.megamoe import megamoe, prepare_megamoe
 from flaggems_vllm.runtime.backend._ascend.ops.mhc_post import mhc_post
 from flaggems_vllm.runtime.backend._ascend.ops.mhc_pre import npu_mhc_pre_clamp_sinkhorn
 from flaggems_vllm.runtime.backend._ascend.ops.mhc_pre_broadcast import (
     mhc_pre_broadcast,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.mhc_shifted_post_pre import (
+    mhc_shifted_post_pre,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.minimax_qknorm_rope_cache import (
+    minimax_qknorm_rope_cache,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.pack_seq import pack_seq_triton
 from flaggems_vllm.runtime.backend._ascend.ops.pad_indexer_heads import (
@@ -166,14 +201,26 @@ from flaggems_vllm.runtime.backend._ascend.ops.per_token_group_quant_fp8 import 
     SUPPORTED_FP8_DTYPE,
     per_token_group_quant_fp8,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.per_token_quant_int8 import (
+    per_token_quant_int8,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.persistent_topk import persistent_topk
 from flaggems_vllm.runtime.backend._ascend.ops.ple_conv import ple_conv
 from flaggems_vllm.runtime.backend._ascend.ops.ple_state import ple_state_scatter_
 from flaggems_vllm.runtime.backend._ascend.ops.qsa import qwen4_store_qsa_kv_rows
+from flaggems_vllm.runtime.backend._ascend.ops.qsa_compress_groups_with_ratio import (
+    qsa_compress_groups_with_ratio,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.qsa_mqa import qwen4_qsa_mqa_paged_dot
 from flaggems_vllm.runtime.backend._ascend.ops.qsa_prepare import qsa_prepare
 from flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_decode import (
     qsa_select_paged_decode,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_prefill import (
+    qsa_select_paged_prefill,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.qsa_sparse_paged_attention import (
+    qsa_sparse_paged_attention_vllm as qsa_sparse_paged_attention,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.quant_lightning_indexer import (
     quant_lightning_indexer,
@@ -208,6 +255,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.scatter_conv_state import (
 from flaggems_vllm.runtime.backend._ascend.ops.scatter_kda_state import (
     scatter_kda_state,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.select_candidate_blocks_cooperative import (
+    select_candidate_blocks_cooperative,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.silu_and_mul_quant import (
     silu_and_mul_quant,
     silu_and_mul_quant_out,
@@ -216,6 +266,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.silu_and_mul_with_clamp import (
     silu_and_mul_with_clamp,
     silu_and_mul_with_clamp_out,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.silu_mul_per_token_group_quant_fp8_colmajor import (
+    silu_mul_per_token_group_quant_fp8_colmajor,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.skip_layernorm import skip_layer_norm
 from flaggems_vllm.runtime.backend._ascend.ops.slot_mappings import (
     compute_slot_mappings,
@@ -223,8 +276,8 @@ from flaggems_vllm.runtime.backend._ascend.ops.slot_mappings import (
 from flaggems_vllm.runtime.backend._ascend.ops.sparse_attn_sharedkv import (
     sparse_attn_sharedkv,
 )
-from flaggems_vllm.runtime.backend._ascend.ops.sparse_flash_attention import (
-    sparse_flash_attention,
+from flaggems_vllm.runtime.backend._ascend.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
+    split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.swiglu import swiglu
 from flaggems_vllm.runtime.backend._ascend.ops.top_k_per_row_decode import (
@@ -238,6 +291,12 @@ from flaggems_vllm.runtime.backend._ascend.ops.topk_softplus_sqrt import (
     topk_softplus_sqrt,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.trace_replay import apply_trace_tokens
+from flaggems_vllm.runtime.backend._ascend.ops.triton_reshape_and_cache_flash import (
+    triton_reshape_and_cache_flash,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.try_low_latency_gemm import (
+    try_low_latency_gemm,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.unpack_seq import unpack_seq_triton
 from flaggems_vllm.runtime.backend._ascend.ops.v2_apply_penalties import (
     v2_apply_penalties,
@@ -245,10 +304,17 @@ from flaggems_vllm.runtime.backend._ascend.ops.v2_apply_penalties import (
 from flaggems_vllm.runtime.backend._ascend.ops.v2_apply_temperature import (
     v2_apply_temperature,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.w8a8_block_int8_matmul import (
+    w8a8_block_int8_matmul,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.watermark import draft_watermarking_mask
+from flaggems_vllm.utils import triton_version_utils
+
+w8a8_block_matmul = w8a8_block_int8_matmul
 
 __all__ = [
     "add_rms_norm",
+    "apply_bad_words",
     "apply_rotary_pos_emb",
     "apply_trace_tokens",
     "build_compressor_metadata",
@@ -266,16 +332,23 @@ __all__ = [
     "concat_and_cache_mla",
     "cooperative_topk",
     "cp_gather_indexer_k_quant_cache",
+    "create_mega_mhc_context",
     "deep_gemm_fp8_o_proj",
     "dequantize_and_gather_k_cache",
     "dispatch_fused_moe_kernel",
     "draft_watermarking_mask",
+    "dsv41_o_proj",
+    "flash_mla",
     "fused_add_rms_norm",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_inv_rope_int8_quant",
+    "fused_kda_gate_chunk_cumsum",
+    "fused_kimi_k3_mla_decode_q_concat_ds_mla_insert",
+    "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
+    "fused_kimi_k3_mla_key_concat_kv_cache_insert",
     "fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "fused_mla_kv_concat",
     "fused_norm_rope",
@@ -285,24 +358,28 @@ __all__ = [
     "fused_qk_norm_rope",
     "fused_qk_rmsnorm_rope_gate",
     "fused_save_compress_norm",
+    "gate_sigmoid_mul",
     "gather_conv_state",
     "gather_kda_state",
     "gather_sampler_output",
     "gdn_w8a16_int8",
+    "gemma4_fused_routing_kernel_triton",
     "gemma_rms_norm",
     "group_list_cumsum",
+    "grouped_gemma_rmsnorm",
     "grouped_topk",
+    "hc_collapse",
     "hc_combine",
     "hc_combine_norm",
     "hc_down_silu",
     "hc_expand",
     "hc_gate_mix",
     "hc_silu",
+    "hc_split_sinkhorn",
     "ihc_pre",
     "indexer_epilogue",
     "indexer_gemm_score",
     "indexer_k_quant_and_cache",
-    "insert_context_kv",
     "invoke_fused_moe_triton_kernel",
     "kda_gate_cumsum_triton",
     "kda_recoverssm_verify",
@@ -310,22 +387,32 @@ __all__ = [
     "kv_rmsnorm_rope_cache",
     "lightning_indexer",
     "mamba_mixer",
+    "marlin_gemm",
     "matmul_persistent",
-    "mega_gate",
+    "mega_mhc",
+    "megagate",
+    "megamoe",
     "mhc_post",
     "mhc_pre_broadcast",
+    "mhc_shifted_post_pre",
+    "minimax_qknorm_rope_cache",
     "npu_mhc_pre_clamp_sinkhorn",
     "pack_seq_triton",
     "pad_indexer_heads",
     "paged_kv_block_gather",
     "paged_scatter_triton",
     "per_token_group_quant_fp8",
+    "per_token_quant_int8",
     "persistent_topk",
     "ple_conv",
     "ple_state_scatter_",
     "prepare_compressor_workspace",
+    "prepare_megamoe",
+    "qsa_compress_groups_with_ratio",
     "qsa_prepare",
     "qsa_select_paged_decode",
+    "qsa_select_paged_prefill",
+    "qsa_sparse_paged_attention",
     "quant_lightning_indexer",
     "quantize_and_insert_k_cache",
     "quantize_gdn_state_int8",
@@ -339,13 +426,15 @@ __all__ = [
     "scaled_int8_quant",
     "scatter_conv_state",
     "scatter_kda_state",
+    "select_candidate_blocks_cooperative",
     "silu_and_mul_quant",
     "silu_and_mul_quant_out",
     "silu_and_mul_with_clamp",
     "silu_and_mul_with_clamp_out",
+    "silu_mul_per_token_group_quant_fp8_colmajor",
     "skip_layer_norm",
     "sparse_attn_sharedkv",
-    "sparse_flash_attention",
+    "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
     "swiglu",
     "top_k_per_row_decode",
@@ -353,9 +442,13 @@ __all__ = [
     "top_k_top_p",
     "topk_softplus_sqrt",
     "triton_ihc_pre",
+    "triton_reshape_and_cache_flash",
+    "try_low_latency_gemm",
     "unpack_seq_triton",
     "v2_apply_penalties",
     "v2_apply_temperature",
+    "w8a8_block_int8_matmul",
+    "w8a8_block_matmul",
 ]
 
 # Former `fused` package exports, now living directly under the vendor package.
@@ -384,3 +477,11 @@ __all__ += [
     "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_v2",
     "moe_sum",
 ]
+
+# Sparse attention binds the Ascend PIPE enum at import time.
+if triton_version_utils.has_triton_tle_attrs(("dsa.ascend.PIPE",)):
+    from flaggems_vllm.runtime.backend._ascend.ops.sparse_flash_attention import (
+        sparse_flash_attention,
+    )
+
+    __all__ += ["sparse_flash_attention"]

@@ -81,6 +81,7 @@ from flaggems_vllm import runtime as _runtime
 if _runtime.device.vendor_name == "ascend":
     from flaggems_vllm.runtime.backend import BackendArchEvent
     from flaggems_vllm.runtime.backend._ascend.FLA import (  # noqa: F811
+        chunk_kda_scaled_dot_kkt_fwd,
         chunk_kda_with_fused_gate,
         fused_recurrent_gated_delta_rule_fwd,
         fused_recurrent_gated_delta_rule_packed_decode,
@@ -113,10 +114,12 @@ if _runtime.device.vendor_name == "ascend":
         )
 elif _runtime.device.vendor_name == "hygon":
     from flaggems_vllm.runtime.backend._hygon.FLA import (  # noqa: F811
+        chunk_kda_fwd_intra_token_parallel,
         fused_recurrent_kda,
         fused_recurrent_kda_fwd,
         fused_recurrent_kda_packed_decode,
         fused_sigmoid_gating_delta_rule_update,
+        recompute_w_u_fwd,
     )
     from flaggems_vllm.runtime.backend._hygon.FLA.chunk_kda import (  # noqa: F811
         chunk_kda_fwd,
@@ -144,9 +147,11 @@ elif _runtime.device.vendor_name == "metax":
 
 elif _runtime.device.vendor_name == "mthreads":
     from flaggems_vllm.runtime.backend._mthreads.FLA import (  # noqa: F811
+        chunk_kda_fwd_intra_token_parallel,
         fused_recurrent_kda_fwd,
         fused_recurrent_kda_packed_decode,
         fused_sigmoid_gating_delta_rule_update,
+        recompute_w_u_fwd,
     )
     from flaggems_vllm.runtime.backend._mthreads.FLA.chunk_kda import (  # noqa: F811
         chunk_kda_fwd,
@@ -161,8 +166,10 @@ elif _runtime.device.vendor_name == "thead":
         fused_recurrent_kda_fwd,
         fused_recurrent_kda_packed_decode,
         fused_sigmoid_gating_delta_rule_update,
+        recompute_w_u_fwd,
     )
     from flaggems_vllm.runtime.backend._thead.FLA.chunk_kda import (  # noqa: F811
+        chunk_kda,
         chunk_kda_fwd,
         chunk_kda_fwd_with_cumulative_g,
         chunk_kda_with_fused_gate_fwd,

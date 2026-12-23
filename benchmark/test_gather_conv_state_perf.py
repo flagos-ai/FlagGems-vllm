@@ -12,6 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Performance of gather_conv_state on Ascend and Hygon.
+
+The operator's id in conf/operators.yaml is gather_conv_state, so that is the
+marker and the name the record is stored under. The shapes live in this file,
+once, for both vendors and for the accuracy suite. On Hygon the benchmark
+measures the version GET_FLAGGEMS_VERSION selects, v0 by default.
+"""
+
+import os
 from typing import Generator
 
 import pytest
@@ -21,7 +30,19 @@ import flaggems_vllm
 
 from . import base
 
-torch_npu = pytest.importorskip("torch_npu")
+ON_ASCEND = flaggems_vllm.vendor_name == "ascend"
+if ON_ASCEND:
+    torch_npu = pytest.importorskip("torch_npu")
+
+pytestmark = [
+    pytest.mark.gather_conv_state,
+    pytest.mark.skipif(
+        flaggems_vllm.vendor_name != "ascend"
+        and flaggems_vllm.vendor_name != "hygon"
+        and flaggems_vllm.vendor_name != "enflame",
+        reason="gather_conv_state targets Ascend and Hygon",
+    ),
+]
 
 # Production context: GLM-5.3-Flash-W8A8 serving profile (random 16k-in /
 # 1k-out @ 4-way concurrency, TP16 + EP16, MTP spec=3).  Shape source:
@@ -32,7 +53,7 @@ torch_npu = pytest.importorskip("torch_npu")
 # per-step set {4,8,12,16} over the S=8256 slot pool.
 # Stress: N=32 max_num_seqs boundary, S=16384 doubled pool, conv_dim=3072
 # (TP8 sharding assumption), N=64 extreme depth, N=1 single-seq,
-# small-S decode shape.
+# doubled state length W=12.
 SHAPES = (
     # S slots, N seqs, W state_len, C conv_dim
     # ---- production shapes (kernel_details) ----
@@ -66,6 +87,11 @@ class KdaConvGatherBenchmark(base.Benchmark):
             idx[torch.randperm(N, device="cpu")[: N // 4].to(self.device)] = -1
             yield cstate, idx
 
+    def record_shapes(self, cstate, idx):
+        if ON_ASCEND:  # keep Ascend's historical record tags unchanged
+            return super().record_shapes(cstate, idx)
+        return (cstate.shape[0], idx.numel(), *cstate.shape[1:])
+
 
 def _torch_gather(cstate, idx):
     flat = idx.flatten()
@@ -79,11 +105,21 @@ def _torch_gather(cstate, idx):
 
 
 @pytest.mark.gather_conv_state
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="targets Ascend")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend"
+    and flaggems_vllm.vendor_name != "hygon"
+    and flaggems_vllm.vendor_name != "enflame",
+    reason="gather_conv_state targets Ascend and Hygon",
+)
 def test_gather_conv_state_perf():
-    KdaConvGatherBenchmark(
+    benchmark = KdaConvGatherBenchmark(
         op_name="gather_conv_state",
         torch_op=_torch_gather,
         gems_op=flaggems_vllm.gather_conv_state,
         dtypes=[torch.bfloat16],
-    ).run()
+    )
+    if flaggems_vllm.vendor_name == "hygon":
+        benchmark.shape_desc += (
+            f" at GET_FLAGGEMS_VERSION={os.environ.get('GET_FLAGGEMS_VERSION', 'v0')}"
+        )
+    benchmark.run()

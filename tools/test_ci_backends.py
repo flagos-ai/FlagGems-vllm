@@ -370,25 +370,36 @@ class RepositoryCiBackendsConfigTest(unittest.TestCase):
             with self.subTest(platform=name):
                 self.assertTrue(directory.is_dir(), directory)
 
-    def test_only_the_a100_platform_runs_by_default(self):
+    def test_all_primary_platforms_run_by_default(self):
         defaults = [
             name
             for name, entry in self.platforms.items()
             if entry.get("run_by_default")
         ]
-        self.assertEqual(defaults, ["nvidia"])
+        self.assertEqual(
+            defaults,
+            ["hygon", "thead", "ascend", "iluvatar", "metax", "mthreads", "nvidia"],
+        )
+
+    def test_capability_smoke_test_paths_exist(self):
+        capabilities = json.loads(CAPABILITIES_PATH.read_text(encoding="utf-8"))
+        for backend, entry in capabilities["backends"].items():
+            for path in (*entry.get("smoke_tests", []), *entry.get("tests_allow", [])):
+                with self.subTest(backend=backend, path=path):
+                    self.assertTrue((REPO_ROOT / path).is_file(), path)
 
     def test_container_images_have_no_embedded_whitespace(self):
         for entry in self.selected:
             with self.subTest(platform=entry["platform"]):
                 self.assertNotIn(" ", entry["container_image"])
 
-    def test_no_platform_declares_container_volumes(self):
-        # The ARC `k8s-novolume` hook backing these runners cannot bind-mount
-        # host paths; it mkdirs each mount point and fails when the target
-        # exists as a file. Run 42145278734 failed on exactly the platforms
-        # that declared a volume.
+    def test_arc_platforms_do_not_declare_container_volumes(self):
+        # The ARC `k8s-novolume` hook cannot bind-mount host paths. Ascend's
+        # flagcicd-910c runner uses Docker and needs host driver/tool mounts
+        # (run 49428839513), so the ARC restriction does not apply to it.
         for name, entry in self.platforms.items():
+            if name == "ascend":
+                continue
             with self.subTest(platform=name):
                 self.assertEqual(entry.get("container_volumes") or [], [])
 
@@ -411,8 +422,9 @@ class RepositoryCiBackendsConfigTest(unittest.TestCase):
         nvidia = by_platform["nvidia"]
         self.assertEqual(nvidia["runner_labels"], "nvidia-a100-1")
         self.assertEqual(nvidia["container_image"], "nvcr.io/nvidia/vllm:26.10-py3")
-        # Base vendor images without preinstalled flag-gems use setup.sh --no-venv.
-        expected_setup_sh = {"nvidia", "hygon"}
+        # Platforms that install through setup.sh --no-venv (FlagTree or Triton);
+        # iluvatar keeps the image's compiler and only gets an editable install.
+        expected_setup_sh = {"nvidia", "hygon", "thead", "ascend", "metax", "mthreads"}
         for name, entry in by_platform.items():
             with self.subTest(platform=name):
                 if name in expected_setup_sh:
