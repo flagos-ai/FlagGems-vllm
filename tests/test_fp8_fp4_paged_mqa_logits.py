@@ -18,10 +18,45 @@ import torch
 import flaggems_vllm
 from flaggems_vllm.ops import fp8_fp4_paged_mqa_logits
 
+from . import conftest as cfg
 from .accuracy_utils import gems_assert_close
 from .test_fp8_fp4_mqa_logits import quantize_to_mxfp4, reference_fp4_mqa_logits
 
 device = flaggems_vllm.device
+
+
+@pytest.mark.fp8_fp4_paged_mqa_logits
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="requires MetaX")
+def test_fp8_paged_mqa_logits_metax():
+    generator = torch.Generator().manual_seed(42)
+    q = torch.randn(2, 1, 32, 128, generator=generator).to(torch.float8_e4m3fn)
+    keys = torch.randn(3, 64, 128, generator=generator).to(torch.float8_e4m3fn)
+    scales = torch.rand(3, 64, generator=generator) + 0.25
+    packed = torch.cat(
+        (keys.view(torch.uint8).reshape(3, -1), scales.view(torch.uint8)), dim=1
+    ).reshape(3, 64, 1, 132)
+    weights = torch.rand(2, 32, generator=generator)
+    lengths = torch.tensor([[5], [67]], dtype=torch.int32)
+    pages = torch.tensor([[1, 0], [2, 0]], dtype=torch.int32)
+    expected = torch.full((2, 128), -torch.inf)
+    for row, length in enumerate(lengths.flatten().tolist()):
+        k = keys.float()[pages[row]].reshape(-1, 128)[:length]
+        scale = scales[pages[row]].flatten()[:length]
+        dots = q[row, 0].float() @ k.T
+        expected[row, :length] = ((dots * scale).relu() * weights[row, :, None]).sum(0)
+
+    actual = fp8_fp4_paged_mqa_logits(
+        (q.to(device), None),
+        packed.to(device),
+        weights.to(device),
+        lengths.to(device),
+        pages.to(device),
+        schedule_metadata=None,
+        max_model_len=128,
+        clean_logits=True,
+    )
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-5, atol=1e-4)
+
 
 # DeepSeek-V4 model parameters
 NUM_HEADS = 64
@@ -144,6 +179,11 @@ def _reference_fn(q_fp8, kv_fp8, weights, context_lens, block_table):
     """Reference: call vLLM DeepGEMM CUDA kernel (FP8 only)."""
     assert _HAS_VLLM, "vLLM is required for reference implementation"
     num_sms = torch.cuda.get_device_properties(0).multi_processor_count
+    if flaggems_vllm.vendor_name == "enflame":
+        # deep_gemm metadata API on GCU requires num_sms == deep_gemm.get_num_sms()
+        from vllm.utils.deep_gemm import get_num_sms
+
+        num_sms = get_num_sms()
     schedule_meta = _vllm_get_metadata(context_lens, BLOCK_KV, num_sms)
     q_input = (q_fp8, None)
     return _vllm_fp8_fp4_paged_mqa_logits(
@@ -174,6 +214,11 @@ def test_fp8_fp4_paged_mqa_logits(batch_size, next_n, avg_kv, use_fp4):
 
     # Run Triton kernel
     num_sms = torch.cuda.get_device_properties(0).multi_processor_count
+    if flaggems_vllm.vendor_name == "enflame":
+        # deep_gemm metadata API on GCU requires num_sms == deep_gemm.get_num_sms()
+        from vllm.utils.deep_gemm import get_num_sms
+
+        num_sms = get_num_sms()
     schedule_meta = _vllm_get_metadata(context_lens, BLOCK_KV, num_sms)
     q_input = (q_packed, q_scale)
     triton_out = fp8_fp4_paged_mqa_logits(
@@ -216,7 +261,15 @@ def test_fp8_fp4_paged_mqa_logits(batch_size, next_n, avg_kv, use_fp4):
             phys_pages = block_table[b_idx, logical_pages]
             flat_indices = phys_pages * BLOCK_KV + page_offsets
 
-            k_flat = kv_data[flat_indices].contiguous().view(torch.float8_e4m3fn)
+            # torch_gcu P21 defect: aten::index (t[idx]) on uint8 wide rows
+            # silently reads wrong rows for some index counts (560/772 hit in
+            # this suite); torch.index_select is the semantically identical
+            # 1-D gather and dispatches to a correct kernel on every vendor.
+            k_flat = (
+                torch.index_select(kv_data, 0, flat_indices)
+                .contiguous()
+                .view(torch.float8_e4m3fn)
+            )
             k_scale_flat = kv_scales[flat_indices]
 
             # Reference output using the dense reference
@@ -230,9 +283,13 @@ def test_fp8_fp4_paged_mqa_logits(batch_size, next_n, avg_kv, use_fp4):
                 torch.tensor([ctx], dtype=torch.int32, device=device),
             )
 
+            triton_row = triton_out[row, :ctx].unsqueeze(0)
+            if flaggems_vllm.vendor_name == "enflame" and cfg.TO_CPU:
+                # gems_assert_close under --ref cpu requires its ref argument on CPU.
+                triton_row = triton_row.cpu()
             gems_assert_close(
                 ref_row,
-                triton_out[row, :ctx].unsqueeze(0),
+                triton_row,
                 torch.float32,
                 equal_nan=True,
                 atol=0.15,

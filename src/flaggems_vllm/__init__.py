@@ -50,7 +50,9 @@ for _alias, _target in _COMPAT_OP_ALIASES.items():
         globals()[_alias] = globals()[_target]
 
 __all__ = [
+    "bf16_paged_mqa_prefill_logits",
     "disable_symm_mem",
+    "dsv4_topk",
     "enable_symm_mem",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
@@ -62,6 +64,11 @@ __all__ = [
     "hc_gate_mix",
     "hc_silu",
     "insert_context_kv",
+    *(
+        ("lightning_attention", "lightning_attention_decode")
+        if "lightning_attention_decode" in globals()
+        else ()
+    ),
     "lora_expand",
     "mamba_mixer2",
     "mamba_mixer2_forward",

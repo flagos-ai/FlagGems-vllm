@@ -121,6 +121,9 @@ custom_ops package and called via tle.dsa.ascend.raw; TLE is mandatory
 """
 
 import logging
+import os
+import threading
+from collections import OrderedDict
 
 import torch
 import triton
@@ -142,6 +145,7 @@ FUSED_CHUNK = 4096
 FUSED_CHUNK_CAP = 128
 FUSED_CHUNK_NUM_WARPS = 16
 FUSED_CHUNK_NUM_STAGES = 2
+FUSED_CHUNK_MAX_PROGRAMS = 65535
 FUSED_SORT_NUM_WARPS = 16
 FUSED_SORT_NUM_STAGES = 3
 SORT_FINAL_NUM_WARPS = 32
@@ -697,13 +701,14 @@ def _ascend_topk_fused_chunk_kernel(
     chunk_idx_ptr,
     chunk_count_ptr,
     totals_ptr,
+    pid_offset,
     TOPK: tl.constexpr,
     PB: tl.constexpr,
     CHUNK_CAP: tl.constexpr,
     SUB: tl.constexpr,
     C: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0) + pid_offset
     row_id = pid // C
     cid = pid % C
     row_start = tl.load(row_starts + row_id)
@@ -1989,6 +1994,7 @@ def _ascend_topk_seg_sort_kernel(
     PADW: tl.constexpr,  # == SEGS * SEG_LEN
     TMP_SZ: tl.constexpr,
     SORT_IMPL: tl.constexpr,
+    NOPAD: tl.constexpr = 0,
 ):
     # One CTA per (row, segment): sort the SEG_LEN-wide segment, emit TOPK
     # proposals.  seg_off as index_offset makes proposals carry
@@ -1998,54 +2004,76 @@ def _ascend_topk_seg_sort_kernel(
     # row n-3 and earlier stay in bounds); those rows read from the
     # -inf-padded scratch written by the pad kernel instead (a tl.where
     # address clamp here would scalarize the load and slow the whole
-    # kernel ~40x, msprof).
-    pid = tl.program_id(0)
-    seg = pid % SEGS
-    row_id = pid // SEGS
-    row_start = tl.load(row_starts + row_id)
-    row_len = tl.load(row_ends + row_id) - row_start
-    if row_len <= TOPK:
-        return  # trivial row, written by the merge kernel
-    seg_off = seg * SEG_LEN
-    if seg_off >= row_len:
-        # Empty segment (ragged batch): skip the sort entirely; the merge
-        # kernel clamps this way to length 0 and never reads the stream.
-        return
-    lane = tl.arange(0, SEG_LEN)
-    offs = seg_off + lane
-    m = offs < row_len
-    if row_id >= num_rows - pad_rows:
-        # Pointer phis across runtime branches miscompile on this backend;
-        # the load stays inside the branch so the phi is on the tensor.
-        x = tl.load(
-            pad_ptr + (row_id - (num_rows - pad_rows)) * PADW + offs,
-            mask=m,
-            other=float("-inf"),
-        )
-    else:
-        x = _nan_as_inf(
-            tl.load(
-                logits_ptr + row_id * stride0 + row_start + offs,
-                mask=m,
-                other=float("-inf"),
-            )
-        )
-    src_ub = tle.dsa.to_buffer(x, space=tle.dsa.ascend.UB)
-    tmp = tl.zeros([TMP_SZ], dtype=tl.float32)
-    props = tl.zeros([TOPK * 2], dtype=tl.float32)
-    props = tle.dsa.ascend.raw(
-        "sort_1d_pack",
-        tle.dsa.to_tensor(src_ub),
-        tmp,
-        True,
-        TOPK,
-        seg_off,
-        SORT_IMPL,
-        out=props,
-    )
-    tl.store(
-        props_ptr + (row_id * SLOTS + seg) * 2 * TOPK + tl.arange(0, 2 * TOPK), props
-    )
+    # kernel ~40x, msprof).  NOPAD avoids the separate pad launch: only the
+    # final row's partial segment needs a clamped load, while all other
+    # segments stay on the dense path.
+    for pid in range(tl.program_id(0), num_rows * SEGS, tl.num_programs(0)):
+        seg = pid % SEGS
+        row_id = pid // SEGS
+        row_start = tl.load(row_starts + row_id)
+        row_len = tl.load(row_ends + row_id) - row_start
+        if row_len > TOPK:
+            seg_off = seg * SEG_LEN
+            if seg_off < row_len:
+                lane = tl.arange(0, SEG_LEN)
+                offs = seg_off + lane
+                m = offs < row_len
+                if NOPAD:
+                    base_ptr = logits_ptr + row_id * stride0 + row_start
+                    if (row_id == num_rows - 1) & (seg_off + SEG_LEN > row_len):
+                        # Only the final row's partial segment can cross the
+                        # allocation end.  Clamp inactive lanes to a known-safe
+                        # offset; every other row keeps dense addressing.
+                        src_offs = tl.where(m, offs, 0)
+                        x = tl.load(
+                            base_ptr + src_offs,
+                            mask=m,
+                            other=float("-inf"),
+                        )
+                    else:
+                        x = tl.load(
+                            base_ptr + offs,
+                            mask=m,
+                            other=float("-inf"),
+                        )
+                    x = _nan_as_inf(x)
+                else:
+                    if row_id >= num_rows - pad_rows:
+                        # Pointer phis across runtime branches miscompile on this
+                        # backend; the load stays inside the branch so the phi is on
+                        # the loaded tensor.
+                        x = tl.load(
+                            pad_ptr + (row_id - (num_rows - pad_rows)) * PADW + offs,
+                            mask=m,
+                            other=float("-inf"),
+                        )
+                    else:
+                        x = _nan_as_inf(
+                            tl.load(
+                                logits_ptr + row_id * stride0 + row_start + offs,
+                                mask=m,
+                                other=float("-inf"),
+                            )
+                        )
+                src_ub = tle.dsa.to_buffer(x, space=tle.dsa.ascend.UB)
+                tmp = tl.zeros([TMP_SZ], dtype=tl.float32)
+                props = tl.zeros([TOPK * 2], dtype=tl.float32)
+                props = tle.dsa.ascend.raw(
+                    "sort_1d_pack",
+                    tle.dsa.to_tensor(src_ub),
+                    tmp,
+                    True,
+                    TOPK,
+                    seg_off,
+                    SORT_IMPL,
+                    out=props,
+                )
+                tl.store(
+                    props_ptr
+                    + (row_id * SLOTS + seg) * 2 * TOPK
+                    + tl.arange(0, 2 * TOPK),
+                    props,
+                )
 
 
 @triton.jit
@@ -2142,6 +2170,7 @@ def _ascend_topk_seg_merge_kernel(
     row_ends,
     props_ptr,  # [num_rows, SLOTS, 2*TOPK] fp32 proposal streams
     out_indices_ptr,
+    num_rows,
     TOPK: tl.constexpr,
     SEGS: tl.constexpr,
     SLOTS: tl.constexpr,
@@ -2162,119 +2191,144 @@ def _ascend_topk_seg_merge_kernel(
     # a three-level variant faulted (MTE invalid GM) for SEGS == 9 at
     # rows >= 41 (measured) — a backend issue we route around, not an
     # addressing bug (SEGS 8/10 were clean at every probed batch size).
-    row_id = tl.program_id(0)
-    row_len = tl.load(row_ends + row_id) - tl.load(row_starts + row_id)
-    if row_len <= TOPK:
-        # Trivial row: every element wins, emit 0..row_len-1
-        # (row_start-relative), padded with -1.
-        lanes = tl.arange(0, TOPK)
-        tl.store(
-            out_indices_ptr + row_id * TOPK + lanes,
-            tl.where(lanes < row_len, lanes, -1),
-        )
-        return
-    base = props_ptr + row_id * SLOTS * 2 * TOPK
-    in_ub = tle.dsa.alloc(
-        [4 * 2 * TOPK], dtype=tl.float32, mem_addr_space=tle.dsa.ascend.UB
-    )
-    in_t = tle.dsa.to_tensor(in_ub)
-    if SEGS <= 4:
-        for w in tl.static_range(0, 4):
-            if w < SEGS:
-                view = tle.dsa.subview(in_ub, [w * 2 * TOPK], [2 * TOPK], [1])
-                tle.dsa.copy(
-                    base + w * 2 * TOPK + tl.arange(0, 2 * TOPK), view, [2 * TOPK]
+    for row_id in range(tl.program_id(0), num_rows, tl.num_programs(0)):
+        row_len = tl.load(row_ends + row_id) - tl.load(row_starts + row_id)
+        if row_len <= TOPK:
+            # Trivial row: every element wins, emit 0..row_len-1
+            # (row_start-relative), padded with -1.
+            lanes = tl.arange(0, TOPK)
+            tl.store(
+                out_indices_ptr + row_id * TOPK + lanes,
+                tl.where(lanes < row_len, lanes, -1),
+            )
+        else:
+            base = props_ptr + row_id * SLOTS * 2 * TOPK
+            in_ub = tle.dsa.alloc(
+                [4 * 2 * TOPK], dtype=tl.float32, mem_addr_space=tle.dsa.ascend.UB
+            )
+            in_t = tle.dsa.to_tensor(in_ub)
+            if SEGS <= 4:
+                for w in tl.static_range(0, 4):
+                    if w < SEGS:
+                        view = tle.dsa.subview(in_ub, [w * 2 * TOPK], [2 * TOPK], [1])
+                        tle.dsa.copy(
+                            base + w * 2 * TOPK + tl.arange(0, 2 * TOPK),
+                            view,
+                            [2 * TOPK],
+                        )
+                l0 = tl.minimum(TOPK, tl.maximum(row_len, 0))
+                l1 = (
+                    tl.minimum(TOPK, tl.maximum(row_len - SEG_LEN, 0))
+                    if SEGS > 1
+                    else 0
                 )
-        l0 = tl.minimum(TOPK, tl.maximum(row_len, 0))
-        l1 = tl.minimum(TOPK, tl.maximum(row_len - SEG_LEN, 0)) if SEGS > 1 else 0
-        l2 = tl.minimum(TOPK, tl.maximum(row_len - 2 * SEG_LEN, 0)) if SEGS > 2 else 0
-        l3 = tl.minimum(TOPK, tl.maximum(row_len - 3 * SEG_LEN, 0)) if SEGS > 3 else 0
-        all_full = l0 >= TOPK
-        if SEGS > 1:
-            all_full &= l1 >= TOPK
-        if SEGS > 2:
-            all_full &= l2 >= TOPK
-        if SEGS > 3:
-            all_full &= l3 >= TOPK
-        if all_full:
-            _merge4_once(in_t, base, SEGS, l0, l1, l2, l3, TOPK)
-        else:
-            _merge4_exhaust(in_t, base, SEGS, l0, l1, l2, l3, TOPK)
-    if SEGS > 4:
-        # Stage A: ways 0..3 -> SA (props slot SEGS).
-        for w in tl.static_range(0, 4):
-            view = tle.dsa.subview(in_ub, [w * 2 * TOPK], [2 * TOPK], [1])
-            tle.dsa.copy(base + w * 2 * TOPK + tl.arange(0, 2 * TOPK), view, [2 * TOPK])
-        l0 = tl.minimum(TOPK, tl.maximum(row_len, 0))
-        l1 = tl.minimum(TOPK, tl.maximum(row_len - SEG_LEN, 0))
-        l2 = tl.minimum(TOPK, tl.maximum(row_len - 2 * SEG_LEN, 0))
-        l3 = tl.minimum(TOPK, tl.maximum(row_len - 3 * SEG_LEN, 0))
-        if (l0 >= TOPK) & (l1 >= TOPK) & (l2 >= TOPK) & (l3 >= TOPK):
-            got_a = _merge4_once(in_t, base + SEGS * 2 * TOPK, 4, l0, l1, l2, l3, TOPK)
-        else:
-            got_a = _merge4_exhaust(
-                in_t, base + SEGS * 2 * TOPK, 4, l0, l1, l2, l3, TOPK
-            )
-        # Stage B: SA + ways 4..min(SEGS, 7)-1.
-        view = tle.dsa.subview(in_ub, [0], [2 * TOPK], [1])
-        tle.dsa.copy(base + SEGS * 2 * TOPK + tl.arange(0, 2 * TOPK), view, [2 * TOPK])
-        for w in tl.static_range(4, 7):
-            if w < SEGS:
-                view = tle.dsa.subview(in_ub, [(w - 3) * 2 * TOPK], [2 * TOPK], [1])
-                tle.dsa.copy(
-                    base + w * 2 * TOPK + tl.arange(0, 2 * TOPK), view, [2 * TOPK]
+                l2 = (
+                    tl.minimum(TOPK, tl.maximum(row_len - 2 * SEG_LEN, 0))
+                    if SEGS > 2
+                    else 0
                 )
-        l1 = tl.minimum(TOPK, tl.maximum(row_len - 4 * SEG_LEN, 0)) if SEGS > 4 else 0
-        l2 = tl.minimum(TOPK, tl.maximum(row_len - 5 * SEG_LEN, 0)) if SEGS > 5 else 0
-        l3 = tl.minimum(TOPK, tl.maximum(row_len - 6 * SEG_LEN, 0)) if SEGS > 6 else 0
-        merge_ways = tl.minimum(4, 1 + (SEGS - 4))
-        later_full = l1 >= TOPK
-        if SEGS > 5:
-            later_full &= l2 >= TOPK
-        if SEGS > 6:
-            later_full &= l3 >= TOPK
-        if (got_a >= TOPK) & ((merge_ways == 2) | later_full):
-            got_b = _merge4_once(
-                in_t,
-                base,
-                merge_ways,
-                got_a,
-                l1,
-                l2,
-                l3,
-                TOPK,
+                l3 = (
+                    tl.minimum(TOPK, tl.maximum(row_len - 3 * SEG_LEN, 0))
+                    if SEGS > 3
+                    else 0
+                )
+                # Keep the 4-round merge for SEGS<=4: the single-round all-full
+                # fast path triggered an invalid VEC parameter on 910B when
+                # SEGS=4 and all segments were full (rows=64, columns=8192,
+                # visible=8192).
+                _merge4_exhaust(in_t, base, SEGS, l0, l1, l2, l3, TOPK)
+            if SEGS > 4:
+                # Stage A: ways 0..3 -> SA (props slot SEGS).
+                for w in tl.static_range(0, 4):
+                    view = tle.dsa.subview(in_ub, [w * 2 * TOPK], [2 * TOPK], [1])
+                    tle.dsa.copy(
+                        base + w * 2 * TOPK + tl.arange(0, 2 * TOPK), view, [2 * TOPK]
+                    )
+                l0 = tl.minimum(TOPK, tl.maximum(row_len, 0))
+                l1 = tl.minimum(TOPK, tl.maximum(row_len - SEG_LEN, 0))
+                l2 = tl.minimum(TOPK, tl.maximum(row_len - 2 * SEG_LEN, 0))
+                l3 = tl.minimum(TOPK, tl.maximum(row_len - 3 * SEG_LEN, 0))
+                got_a = _merge4_exhaust(
+                    in_t, base + SEGS * 2 * TOPK, 4, l0, l1, l2, l3, TOPK
+                )
+                # Stage B: SA + ways 4..min(SEGS, 7)-1.
+                view = tle.dsa.subview(in_ub, [0], [2 * TOPK], [1])
+                tle.dsa.copy(
+                    base + SEGS * 2 * TOPK + tl.arange(0, 2 * TOPK), view, [2 * TOPK]
+                )
+                for w in tl.static_range(4, 7):
+                    if w < SEGS:
+                        view = tle.dsa.subview(
+                            in_ub, [(w - 3) * 2 * TOPK], [2 * TOPK], [1]
+                        )
+                        tle.dsa.copy(
+                            base + w * 2 * TOPK + tl.arange(0, 2 * TOPK),
+                            view,
+                            [2 * TOPK],
+                        )
+                l1 = (
+                    tl.minimum(TOPK, tl.maximum(row_len - 4 * SEG_LEN, 0))
+                    if SEGS > 4
+                    else 0
+                )
+                l2 = (
+                    tl.minimum(TOPK, tl.maximum(row_len - 5 * SEG_LEN, 0))
+                    if SEGS > 5
+                    else 0
+                )
+                l3 = (
+                    tl.minimum(TOPK, tl.maximum(row_len - 6 * SEG_LEN, 0))
+                    if SEGS > 6
+                    else 0
+                )
+                merge_ways = tl.minimum(4, 1 + (SEGS - 4))
+                # The 2-way path (SEGS=5) stays on _merge4_once; it is the hot
+                # path for columns=16896. The 3/4-way all-full path (SEGS=7)
+                # hit the same invalid-VEC regression as SEGS=4, so keep the
+                # 4-round merge there.
+                if (merge_ways == 2) & (got_a >= TOPK):
+                    got_b = _merge4_once(
+                        in_t,
+                        base,
+                        merge_ways,
+                        got_a,
+                        l1,
+                        l2,
+                        l3,
+                        TOPK,
+                    )
+                else:
+                    got_b = _merge4_exhaust(
+                        in_t,
+                        base,
+                        merge_ways,
+                        got_a,
+                        l1,
+                        l2,
+                        l3,
+                        TOPK,
+                    )
+                if SEGS == 8:
+                    # Stage C: the two remaining sorted prefixes -> slot 0.
+                    view = tle.dsa.subview(in_ub, [0], [2 * TOPK], [1])
+                    tle.dsa.copy(base + tl.arange(0, 2 * TOPK), view, [2 * TOPK])
+                    view = tle.dsa.subview(in_ub, [2 * TOPK], [2 * TOPK], [1])
+                    tle.dsa.copy(
+                        base + 7 * 2 * TOPK + tl.arange(0, 2 * TOPK), view, [2 * TOPK]
+                    )
+                    l7 = tl.minimum(TOPK, tl.maximum(row_len - 7 * SEG_LEN, 0))
+                    zero = tl.zeros((), dtype=tl.int32)
+                    _merge4_exhaust(in_t, base, 2, got_b, l7, zero, zero, TOPK)
+            s_ub = tle.dsa.alloc(
+                [2 * TOPK], dtype=tl.float32, mem_addr_space=tle.dsa.ascend.UB
             )
-        else:
-            got_b = _merge4_exhaust(
-                in_t,
-                base,
-                merge_ways,
-                got_a,
-                l1,
-                l2,
-                l3,
-                TOPK,
+            tle.dsa.copy(base + tl.arange(0, 2 * TOPK), s_ub, [2 * TOPK])
+            dval = tl.zeros([TOPK], dtype=tl.float32)
+            didx = tl.zeros([TOPK], dtype=tl.int32)
+            dval, didx = tle.dsa.ascend.raw(
+                "unpack_sort", tle.dsa.to_tensor(s_ub), TOPK, out=[dval, didx]
             )
-        if SEGS == 8:
-            # Stage C: the two remaining sorted prefixes -> slot 0.
-            view = tle.dsa.subview(in_ub, [0], [2 * TOPK], [1])
-            tle.dsa.copy(base + tl.arange(0, 2 * TOPK), view, [2 * TOPK])
-            view = tle.dsa.subview(in_ub, [2 * TOPK], [2 * TOPK], [1])
-            tle.dsa.copy(base + 7 * 2 * TOPK + tl.arange(0, 2 * TOPK), view, [2 * TOPK])
-            l7 = tl.minimum(TOPK, tl.maximum(row_len - 7 * SEG_LEN, 0))
-            zero = tl.zeros((), dtype=tl.int32)
-            if got_b >= TOPK:
-                _merge4_once(in_t, base, 2, got_b, l7, zero, zero, TOPK)
-            else:
-                _merge4_exhaust(in_t, base, 2, got_b, l7, zero, zero, TOPK)
-    s_ub = tle.dsa.alloc([2 * TOPK], dtype=tl.float32, mem_addr_space=tle.dsa.ascend.UB)
-    tle.dsa.copy(base + tl.arange(0, 2 * TOPK), s_ub, [2 * TOPK])
-    dval = tl.zeros([TOPK], dtype=tl.float32)
-    didx = tl.zeros([TOPK], dtype=tl.int32)
-    dval, didx = tle.dsa.ascend.raw(
-        "unpack_sort", tle.dsa.to_tensor(s_ub), TOPK, out=[dval, didx]
-    )
-    tl.store(out_indices_ptr + row_id * TOPK + tl.arange(0, TOPK), didx)
+            tl.store(out_indices_ptr + row_id * TOPK + tl.arange(0, TOPK), didx)
 
 
 @triton.jit
@@ -2404,6 +2458,24 @@ def _top_k_per_row_prefill(
             "ascend top_k_per_row_prefill requires TLE custom ops "
             "(triton.experimental.tle)"
         )
+    if num_rows > 65535:
+        # Row-parallel launches are capped at coreDim=65535.  Process row
+        # blocks and let each block choose its route; row slices preserve the
+        # original strides and the per-row metadata is block-local.
+        for lo in range(0, num_rows, 65535):
+            hi = min(num_rows, lo + 65535)
+            _top_k_per_row_prefill(
+                logits[lo:hi],
+                row_starts[lo:hi],
+                row_ends[lo:hi],
+                indices[lo:hi],
+                hi - lo,
+                stride0,
+                stride1,
+                top_k,
+                graph_safe=graph_safe,
+            )
+        return
     if stride1 != 1:
         # The pack/sample kernels use unmasked dense row loads (address
         # clamping defeats load vectorization on this backend), so the hot
@@ -2550,43 +2622,120 @@ def _run_rowsort_route(
     )
 
 
-def _run_segsort_route(
-    logits, row_starts, row_ends, indices, num_rows, stride0, top_k, vocab_size
-):
-    # SEG_LEN keeps the segment count at <= 8 (three merge stages max) and
-    # pow2 (tl.arange): 2048-wide sorts are the sort_1d_pack sweet spot;
-    # wider vocabularies switch to 4096-wide segments.
+def segsort_plan(vocab_size, top_k=512):
+    """``(seg_len, segs)`` for one row's vocabulary.
+
+    Mirrors ``_run_segsort_route``: for the common k=512 route, 2048-wide
+    segments are used up to 16 KiB (up to eight segments; the seg-sort merge
+    handles up to three 4-way stages), and 4096-wide segments beyond that.
+    The k=2048 route keeps 4096-wide segments for its narrow 8 KiB range.
+    """
     if top_k == SEGSORT_K2048:
         seg_len = 2 * SEGSORT_SEG if vocab_size <= 4 * SEGSORT_SEG else SEGSORT_SEG
     else:
         seg_len = SEGSORT_SEG if vocab_size <= 8 * SEGSORT_SEG else 2 * SEGSORT_SEG
-    segs = triton.cdiv(vocab_size, seg_len)
-    # One scratch slot (SA) appended after the raw ways for the second
-    # merge level when SEGS > 4.
+    return seg_len, triton.cdiv(vocab_size, seg_len)
+
+
+_PROPS_CACHE: "OrderedDict[tuple, torch.Tensor]" = OrderedDict()
+_PROPS_BYTES = 0
+_PROPS_LOCK = threading.Lock()
+try:
+    _PROPS_BUDGET = max(
+        0, int(float(os.environ.get("FLAGGEMS_TOPK_PROPS_MB", "96")) * 1024 * 1024)
+    )
+except ValueError:
+    _PROPS_BUDGET = 96 * 1024 * 1024
+
+
+def _props_buffer(num_rows, slots, top_k, device):
+    """Reuse the seg-sort partial buffer per device/stream/row bucket.
+
+    The sort rewrites every element it reads, so a view shorter than the cached
+    bucket is safe.  When the pool is full, same-(device, stream) entries are
+    evicted LRU to make room; other streams are never touched (they may still be
+    reading their own buffers).  A buffer that still does not fit is allocated
+    outside the cache, and an undersized request never evicts usable entries.
+    """
+    global _PROPS_BYTES
+    bucket = max(64, triton.cdiv(num_rows, 64) * 64)
+    try:
+        stream = torch.npu.current_stream()
+    except (AttributeError, RuntimeError):
+        stream = None
+    key = (device, stream, bucket, slots, top_k)
+    size = bucket * slots * 2 * top_k * 4
+    with _PROPS_LOCK:
+        buf = _PROPS_CACHE.get(key)
+        if buf is not None:
+            _PROPS_CACHE.move_to_end(key)
+            return buf[:num_rows]
+        if size > _PROPS_BUDGET:
+            # Never evict a usable entry for a request that cannot fit anyway.
+            return torch.empty(
+                (num_rows, slots, 2 * top_k), device=device, dtype=torch.float32
+            )
+        if _PROPS_BYTES + size > _PROPS_BUDGET:
+            same_stream = sum(
+                old.numel() * 4
+                for key, old in _PROPS_CACHE.items()
+                if key[0] == device and key[1] == stream
+            )
+            other_stream = _PROPS_BYTES - same_stream
+            if other_stream + size > _PROPS_BUDGET:
+                # Even evicting all of this stream's entries would not make
+                # room; keep them instead of thrashing the cache.
+                return torch.empty(
+                    (num_rows, slots, 2 * top_k), device=device, dtype=torch.float32
+                )
+            for old_key in list(_PROPS_CACHE):
+                if _PROPS_BYTES + size <= _PROPS_BUDGET:
+                    break
+                if old_key[0] == device and old_key[1] == stream:
+                    old = _PROPS_CACHE.pop(old_key)
+                    _PROPS_BYTES -= old.numel() * 4
+        buf = torch.empty(
+            (bucket, slots, 2 * top_k), device=device, dtype=torch.float32
+        )
+        _PROPS_CACHE[key] = buf
+        _PROPS_BYTES += size
+        return buf[:num_rows]
+
+
+def _run_segsort_route(
+    logits, row_starts, row_ends, indices, num_rows, stride0, top_k, vocab_size
+):
+    seg_len, segs = segsort_plan(vocab_size, top_k)
+    # One scratch slot (SA) after the raw ways for the second merge level
+    # when SEGS > 4; Stage B writes its result back into slot 0, and the
+    # SEGS == 8 third stage reuses slot 0 + way 7.
     slots = segs + (1 if segs > 4 else 0)
     padw = segs * seg_len
-    pad_rows = min(2, num_rows)
+    nopad = stride0 >= seg_len and num_rows > 1
     seg_sort_impl = (
         1 if seg_len == 2 * SEGSORT_SEG and top_k <= 1024 else _SORT_IMPL_BASE
     )
-    pad = torch.empty((pad_rows, padw), device=logits.device, dtype=torch.float32)
-    props = torch.empty(
-        (num_rows, slots, 2 * top_k), device=logits.device, dtype=torch.float32
-    )
-    _ascend_topk_seg_pad_kernel[(pad_rows, triton.cdiv(padw, SEGSORT_PAD_BLOCK))](
-        logits,
-        row_starts,
-        row_ends,
-        pad,
-        stride0,
-        num_rows,
-        pad_rows,
-        PADW=padw,
-        BLOCK=SEGSORT_PAD_BLOCK,
-        num_warps=SEGSORT_PAD_NUM_WARPS,
-        num_stages=SEGSORT_PAD_NUM_STAGES,
-    )
-    _ascend_topk_seg_sort_kernel[(num_rows * segs,)](
+    props = _props_buffer(num_rows, slots, top_k, logits.device)
+    if nopad:
+        pad = logits  # dummy: NOPAD removes the pad read at compile time
+        pad_rows = 0
+    else:
+        pad_rows = min(2, num_rows)
+        pad = torch.empty((pad_rows, padw), device=logits.device, dtype=torch.float32)
+        _ascend_topk_seg_pad_kernel[(pad_rows, triton.cdiv(padw, SEGSORT_PAD_BLOCK))](
+            logits,
+            row_starts,
+            row_ends,
+            pad,
+            stride0,
+            num_rows,
+            pad_rows,
+            PADW=padw,
+            BLOCK=SEGSORT_PAD_BLOCK,
+            num_warps=SEGSORT_PAD_NUM_WARPS,
+            num_stages=SEGSORT_PAD_NUM_STAGES,
+        )
+    _ascend_topk_seg_sort_kernel[(min(num_rows * segs, 65535),)](
         logits,
         row_starts,
         row_ends,
@@ -2602,14 +2751,16 @@ def _run_segsort_route(
         PADW=padw,
         TMP_SZ=seg_len * SORT_TMP_MUL,
         SORT_IMPL=seg_sort_impl,
+        NOPAD=nopad,
         num_warps=SEGSORT_SORT_NUM_WARPS,
         num_stages=SEGSORT_SORT_NUM_STAGES,
     )
-    _ascend_topk_seg_merge_kernel[(num_rows,)](
+    _ascend_topk_seg_merge_kernel[(min(num_rows, 65535),)](
         row_starts,
         row_ends,
         props,
         indices,
+        num_rows,
         TOPK=top_k,
         SEGS=segs,
         SLOTS=slots,
@@ -2669,6 +2820,8 @@ def _run_threshold_pipeline(
         totals = torch.empty((num_rows, 8), device=device, dtype=torch.int32)
     fixup_flag = torch.empty((1,), device=device, dtype=torch.int32)
     hi_arg = hi_state if hi_state is not None else totals  # dummy when HI=0
+    # Callers split rows > 65535 (_top_k_per_row_prefill), so these row- and
+    # block-parallel grids stay within coreDim.
     grid_rows = (num_rows,)
     grid_rc = (num_rows * pack_c,)
     # One sample tile is enough for the [TOPK, CAP] window and halves the
@@ -2727,23 +2880,27 @@ def _run_threshold_pipeline(
             (num_rows * chunks, chunk_cap), device=device, dtype=torch.int32
         )
         chunk_counts = torch.empty((num_rows, chunks), device=device, dtype=torch.int32)
-        _ascend_topk_fused_chunk_kernel[(num_rows * chunks,)](
-            logits,
-            row_starts,
-            row_ends,
-            stride0,
-            chunk_vals,
-            chunk_idx,
-            chunk_counts,
-            totals,
-            TOPK=top_k,
-            PB=fused_chunk,
-            CHUNK_CAP=chunk_cap,
-            SUB=SUB,
-            C=chunks,
-            num_warps=FUSED_CHUNK_NUM_WARPS,
-            num_stages=FUSED_CHUNK_NUM_STAGES,
-        )
+        total_chunks = num_rows * chunks
+        for pid_offset in range(0, total_chunks, FUSED_CHUNK_MAX_PROGRAMS):
+            programs = min(FUSED_CHUNK_MAX_PROGRAMS, total_chunks - pid_offset)
+            _ascend_topk_fused_chunk_kernel[(programs,)](
+                logits,
+                row_starts,
+                row_ends,
+                stride0,
+                chunk_vals,
+                chunk_idx,
+                chunk_counts,
+                totals,
+                pid_offset,
+                TOPK=top_k,
+                PB=fused_chunk,
+                CHUNK_CAP=chunk_cap,
+                SUB=SUB,
+                C=chunks,
+                num_warps=FUSED_CHUNK_NUM_WARPS,
+                num_stages=FUSED_CHUNK_NUM_STAGES,
+            )
         _ascend_topk_fused_chunk_sort_kernel[grid_rows](
             chunk_vals,
             chunk_idx,

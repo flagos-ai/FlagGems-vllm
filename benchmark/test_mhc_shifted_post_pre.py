@@ -38,10 +38,10 @@ import pytest
 import torch
 
 import flaggems_vllm
-from flaggems_vllm.ops.mhc.mhc_shifted_post_pre import mhc_shifted_post_pre
 
 from . import base
 
+mhc_shifted_post_pre = flaggems_vllm.mhc_shifted_post_pre
 VENDOR = flaggems_vllm.vendor_name
 
 _HC = 4

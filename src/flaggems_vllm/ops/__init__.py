@@ -35,7 +35,10 @@ from flaggems_vllm.ops.attn_res import attn_res
 from flaggems_vllm.ops.bad_words import apply_bad_words
 from flaggems_vllm.ops.apply_grammar_bitmask import apply_grammar_bitmask
 from flaggems_vllm.ops.beam_search_score import beam_search_score, beam_search_score_
-from flaggems_vllm.ops.bf16_paged_mqa_logits import bf16_paged_mqa_logits
+from flaggems_vllm.ops.bf16_paged_mqa_logits import (
+    bf16_paged_mqa_logits,
+    bf16_paged_mqa_prefill_logits,
+)
 from flaggems_vllm.ops.bincount import bincount
 from flaggems_vllm.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
@@ -45,6 +48,8 @@ from flaggems_vllm.ops.chunk_gated_delta_rule import chunk_gated_delta_rule
 from flaggems_vllm.ops.chunk_kda_fwd_h import chunk_kda_fwd_h
 from flaggems_vllm.ops.concat_and_cache_mla import concat_and_cache_mla
 from flaggems_vllm.ops.concat_mla_q import concat_mla_q
+from flaggems_vllm.ops.convert_fp8 import convert_fp8
+from flaggems_vllm.ops.fused_kda_gate import fused_kda_gate
 from flaggems_vllm.ops.fused_kimi_k3_mla_decode_q_concat_ds_mla_insert import (
     fused_kimi_k3_mla_decode_q_concat_ds_mla_insert,
 )
@@ -91,7 +96,6 @@ from flaggems_vllm.ops.FLA import (
     chunk_kda_fwd_intra_token_parallel,
     chunk_kda_with_fused_gate,
     chunk_kda_with_fused_gate_fwd,
-    fused_kda_gate,
     fused_kda_gate_beta,
     fused_recurrent_gated_delta_rule_fwd,
     fused_recurrent_gated_delta_rule_packed_decode,
@@ -173,6 +177,9 @@ from flaggems_vllm.ops.fused_moe import (
 from flaggems_vllm.ops.fused_moe_lora import fused_moe_lora
 from flaggems_vllm.ops.geglu import dgeglu, geglu
 from flaggems_vllm.ops.gelu_and_mul import gelu_and_mul
+from flaggems_vllm.ops.gemma4_fused_routing_kernel_triton import (
+    gemma4_fused_routing_kernel_triton,
+)
 from flaggems_vllm.ops.gemma_rms_norm import gemma_rms_norm
 from flaggems_vllm.ops.input_batch import get_num_sampled_and_rejected
 from flaggems_vllm.ops.grouped_topk import grouped_topk
@@ -202,6 +209,7 @@ from flaggems_vllm.ops.mhc import (
 )
 from flaggems_vllm.ops.min_p import apply_min_p
 from flaggems_vllm.ops.ple_gate import ple_gate
+from flaggems_vllm.ops.dsv4_topk import dsv4_topk
 from flaggems_vllm.ops.qwen4 import (
     NULL_BLOCK_ID,
     grouped_gemma_rmsnorm,
@@ -232,6 +240,7 @@ from flaggems_vllm.ops.qwen4 import (
     qwen4_vendor_store_qsa_rows,
     qsa_prepare,
     qsa_select_paged_decode,
+    qsa_select_paged_prefill,
 )
 from flaggems_vllm.ops.lora_shrink import lora_shrink
 from flaggems_vllm.ops.minimax_m3_sparse_attn import (
@@ -292,6 +301,9 @@ from flaggems_vllm.ops.silu_and_mul_with_clamp import (
 from flaggems_vllm.ops.silu_and_mul_quant import (
     silu_and_mul_quant,
     silu_and_mul_quant_out,
+)
+from flaggems_vllm.ops.silu_mul_per_token_group_quant_fp8_colmajor import (
+    silu_mul_per_token_group_quant_fp8_colmajor,
 )
 from flaggems_vllm.ops.skip_layernorm import skip_layer_norm
 from flaggems_vllm.ops.sparse_attention import sparse_attn_triton
@@ -374,6 +386,7 @@ from flaggems_vllm.ops.mhc_with_norm import (
     mhc_pre_with_norm,
     mhc_rms_norm,
 )
+from flaggems_vllm.ops.mla_prefill import mla_prefill
 from flaggems_vllm.ops.pad_indexer_heads import pad_indexer_heads
 from flaggems_vllm.ops.paged_mqa import paged_mqa_logits
 from flaggems_vllm.ops.topk_sigmoid import topk_sigmoid
@@ -381,6 +394,7 @@ from flaggems_vllm.ops.vit_attention import (
     vision_flash_attn_varlen,
     vit_flash_attn_wrapper,
 )
+from flaggems_vllm.ops.zero_block_ids import zero_block_ids
 
 __all__ = [
     "act_quant_triton",
@@ -397,6 +411,7 @@ __all__ = [
     "beam_search_score",
     "beam_search_score_",
     "bf16_paged_mqa_logits",
+    "bf16_paged_mqa_prefill_logits",
     "bincount",
     "bucket_sort_topk",
     "build_flashinfer_mixed_sparse_indices",
@@ -423,6 +438,7 @@ __all__ = [
     "concat_query",
     "configure_fused_matmul_reduce_scatter",
     "contiguous_copy",
+    "convert_fp8",
     "cooperative_topk",
     "copy_to",
     "cp_gather_indexer_k_quant_cache",
@@ -435,6 +451,7 @@ __all__ = [
     "draft_watermarking_mask",
     "dreglu",
     "dsv41_o_proj",
+    "dsv4_topk",
     "dswiglu",
     "expand_pools_and_append_tail",
     "flash_attention_forward",
@@ -501,6 +518,7 @@ __all__ = [
     "gdn_w8a16",
     "geglu",
     "gelu_and_mul",
+    "gemma4_fused_routing_kernel_triton",
     "gemma_rms_norm",
     "GemmReduceScatterConfig",
     "get_moe_permute_scratch",
@@ -552,6 +570,7 @@ __all__ = [
     "minimax_m3_sparse_attn_decode",
     "minimax_qknorm_rope_cache",
     "MixLayout",
+    "mla_prefill",
     "moe_align_block_size",
     "moe_align_block_size_no_tle",
     "moe_align_block_size_triton",
@@ -590,6 +609,7 @@ __all__ = [
     "qsa_mqa_paged",
     "qsa_prepare",
     "qsa_select_paged_decode",
+    "qsa_select_paged_prefill",
     "qsa_sparse_paged_attention",
     "qsa_store_cache_rows",
     "qsa_store_kv_cache_rows",
@@ -627,6 +647,7 @@ __all__ = [
     "silu_and_mul_quant_out",
     "silu_and_mul_with_clamp",
     "silu_and_mul_with_clamp_out",
+    "silu_mul_per_token_group_quant_fp8_colmajor",
     "skip_layer_norm",
     "sparse_attn_triton",
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
@@ -657,6 +678,7 @@ __all__ = [
     "weight_norm",
     "weight_norm_interface",
     "weight_norm_interface_backward",
+    "zero_block_ids",
     "zero_state_rows",
 ]
 
@@ -667,6 +689,7 @@ if _runtime.device.vendor_name == "hygon":
     from flaggems_vllm.runtime.backend._hygon.ops import attention as hygon_attention
     from flaggems_vllm.runtime.backend._hygon.ops import (
         int8_einsum,
+        megapreattention,
         w8a8_block_int8_bmm,
     )
 
@@ -674,6 +697,7 @@ if _runtime.device.vendor_name == "hygon":
     __all__ += [
         "flash_attn_varlen_func_w8a8_int8",
         "int8_einsum",
+        "megapreattention",
         "w8a8_block_int8_bmm",
     ]
 
@@ -727,3 +751,33 @@ elif _runtime.device.vendor_name == "ascend":
     flash_attn_varlen_func = ascend_attention.flash_attn_varlen_func  # noqa: F811
     flash_attn_varlen_func_w8a8 = ascend_attention.flash_attn_varlen_func_w8a8
     __all__.append("flash_attn_varlen_func_w8a8")
+
+    from flaggems_vllm.runtime.backend._ascend.ops.mega_mla import (  # noqa: F401
+        mega_mla,
+    )
+
+    __all__.append("mega_mla")
+
+# Lightning Attention has vendor implementations only. Hopper exports the
+# pair only when its compiler provides the required TLE operations.
+_lightning_ops = None
+if _runtime.device.vendor_name == "ascend":
+    _lightning_ops = ascend_ops
+elif _runtime.device.vendor_name == "hygon":
+    from flaggems_vllm.runtime.backend._hygon import ops as _lightning_ops
+elif _runtime.device.vendor_name == "metax":
+    from flaggems_vllm.runtime.backend._metax import ops as _lightning_ops
+elif _runtime.device.vendor_name == "mthreads":
+    from flaggems_vllm.runtime.backend._mthreads import ops as _lightning_ops
+elif _runtime.device.vendor_name == "thead":
+    from flaggems_vllm.runtime.backend._thead import ops as _lightning_ops
+elif (
+    _runtime.device.vendor_name == "nvidia"
+    and _runtime.backend.BackendArchEvent().arch == "hopper"
+):
+    from flaggems_vllm.runtime.backend._nvidia.hopper import ops as _lightning_ops
+
+if hasattr(_lightning_ops, "lightning_attention_decode"):
+    lightning_attention = _lightning_ops.lightning_attention
+    lightning_attention_decode = _lightning_ops.lightning_attention_decode
+    __all__ += ["lightning_attention", "lightning_attention_decode"]

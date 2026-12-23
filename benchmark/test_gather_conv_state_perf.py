@@ -37,7 +37,9 @@ if ON_ASCEND:
 pytestmark = [
     pytest.mark.gather_conv_state,
     pytest.mark.skipif(
-        flaggems_vllm.vendor_name not in {"ascend", "hygon"},
+        flaggems_vllm.vendor_name != "ascend"
+        and flaggems_vllm.vendor_name != "hygon"
+        and flaggems_vllm.vendor_name != "enflame",
         reason="gather_conv_state targets Ascend and Hygon",
     ),
 ]
@@ -104,7 +106,9 @@ def _torch_gather(cstate, idx):
 
 @pytest.mark.gather_conv_state
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name not in {"ascend", "hygon"},
+    flaggems_vllm.vendor_name != "ascend"
+    and flaggems_vllm.vendor_name != "hygon"
+    and flaggems_vllm.vendor_name != "enflame",
     reason="gather_conv_state targets Ascend and Hygon",
 )
 def test_gather_conv_state_perf():

@@ -53,7 +53,8 @@ class FP8EinsumBenchmark(base.Benchmark):
             inputs = _make_fp8_einsum_inputs(b, h, r, d, DEFAULT_BLOCK_SHAPE, device)
             out = torch.empty((b, h, d), device=device, dtype=torch.bfloat16)
             # Compile and tune outside graph capture and latency measurements.
-            self.torch_op(*inputs, out)
+            if flaggems_vllm.vendor_name != "enflame" or self.torch_op is not None:
+                self.torch_op(*inputs, out)
             _gems_fp8_einsum_wrapper(*inputs, out)
             torch.cuda.synchronize()
             yield (*inputs, out)
@@ -91,13 +92,16 @@ def _gems_fp8_einsum_wrapper(x_data, x_scale, y_data, y_scale, out):
 
 @pytest.mark.fp8_einsum
 @pytest.mark.skipif(
-    not CUDA_AVAILABLE,
+    not CUDA_AVAILABLE and flaggems_vllm.vendor_name != "enflame",
     reason="requires NVIDIA Hopper with DeepGEMM or MUSA with MATE",
 )
 def test_perf_fp8_einsum_gems_vs_vllm():
+    torch_op = None
+    if flaggems_vllm.vendor_name != "enflame":
+        torch_op = partial(_vllm_fp8_einsum_wrapper, vllm_fp8_einsum_reference())
     bench = FP8EinsumBenchmark(
         op_name="fp8_einsum",
-        torch_op=partial(_vllm_fp8_einsum_wrapper, vllm_fp8_einsum_reference()),
+        torch_op=torch_op,
         dtypes=[torch.bfloat16],
     )
     bench.set_gems(_gems_fp8_einsum_wrapper)

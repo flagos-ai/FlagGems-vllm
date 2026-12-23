@@ -42,8 +42,13 @@ from . import base
 
 pytestmark = [
     pytest.mark.quant_lightning_indexer,
-    pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Requires Ascend"),
+    pytest.mark.skipif(
+        flaggems_vllm.vendor_name != "enflame",
+        reason="legacy C4 paged benchmark targets Enflame; Ascend/Hygon use test_quant_lightning_indexer_perf.py",
+    ),
 ]
+
+_DEVICE = "gcu" if flaggems_vllm.vendor_name == "enflame" else "npu"
 
 # (tokens, heads, dimension, physical pages, page size, request table columns, topk)
 ACTIVE_SET = [
@@ -60,15 +65,15 @@ def make_case(case):
     # input distributions used by the correctness suite.
     args = data(t=1, h=h, d=d, pages=pages, block=block, top=top)
     generator = torch.Generator().manual_seed(2451 + t)
-    args[0] = torch.randint(
-        -7, 8, (t, h, d), generator=generator, dtype=torch.int8
-    ).npu()
-    args[2] = torch.rand((t, h), generator=generator).npu()
-    args[3] = (torch.arange(2 * cols).reshape(2, cols) % pages).long().npu()
-    args[4] = (torch.arange(t) % 2).long().npu()
-    args[5] = torch.full((t,), cols * block * 4 - 1, dtype=torch.int64).npu()
-    args[6] = torch.full((2,), cols * block, dtype=torch.int64).npu()
-    args[8] = torch.rand((t, h, 1), generator=generator).npu()
+    args[0] = torch.randint(-7, 8, (t, h, d), generator=generator, dtype=torch.int8).to(
+        _DEVICE
+    )
+    args[2] = torch.rand((t, h), generator=generator).to(_DEVICE)
+    args[3] = (torch.arange(2 * cols).reshape(2, cols) % pages).long().to(_DEVICE)
+    args[4] = (torch.arange(t) % 2).long().to(_DEVICE)
+    args[5] = torch.full((t,), cols * block * 4 - 1, dtype=torch.int64).to(_DEVICE)
+    args[6] = torch.full((2,), cols * block, dtype=torch.int64).to(_DEVICE)
+    args[8] = torch.rand((t, h, 1), generator=generator).to(_DEVICE)
     return args
 
 
@@ -92,7 +97,15 @@ def torch_reference(
     """
     assert compress_ratio == 4
     pages = block_table[request_ids.long()].long()
-    keys = key_cache[pages].flatten(1, 2).float()
+    if flaggems_vllm.vendor_name == "enflame":
+        keys = (
+            key_cache.index_select(0, pages.flatten())
+            .reshape(*pages.shape, *key_cache.shape[1:])
+            .flatten(1, 2)
+            .float()
+        )
+    else:
+        keys = key_cache[pages].flatten(1, 2).float()
     q = query.float()
     if query_scale is not None:
         q = q * query_scale.reshape(*query.shape[:2], 1)

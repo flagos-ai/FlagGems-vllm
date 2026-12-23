@@ -9,7 +9,8 @@ import flaggems_vllm
 
 @pytest.mark.v2_penalty_bincount
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "kunlunxin", reason="Kunlunxin required"
+    flaggems_vllm.vendor_name != "kunlunxin" and flaggems_vllm.vendor_name != "enflame",
+    reason="Kunlunxin required",
 )
 @pytest.mark.parametrize(
     "vocab,max_prefill_len", [(167, 185), (151939, 185), (151939, 2048), (167, 0)]

@@ -107,7 +107,9 @@ def _gems_scatter(cstate, flat, staged):
 
 @pytest.mark.scatter_conv_state
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name not in {"ascend", "hygon"},
+    flaggems_vllm.vendor_name != "ascend"
+    and flaggems_vllm.vendor_name != "hygon"
+    and flaggems_vllm.vendor_name != "enflame",
     reason="scatter_conv_state targets Ascend and Hygon",
 )
 def test_scatter_conv_state_perf():

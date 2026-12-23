@@ -119,6 +119,7 @@ elif _runtime.device.vendor_name == "hygon":
         fused_recurrent_kda_fwd,
         fused_recurrent_kda_packed_decode,
         fused_sigmoid_gating_delta_rule_update,
+        recompute_w_u_fwd,
     )
     from flaggems_vllm.runtime.backend._hygon.FLA.chunk_kda import (  # noqa: F811
         chunk_kda_fwd,
@@ -150,6 +151,7 @@ elif _runtime.device.vendor_name == "mthreads":
         fused_recurrent_kda_fwd,
         fused_recurrent_kda_packed_decode,
         fused_sigmoid_gating_delta_rule_update,
+        recompute_w_u_fwd,
     )
     from flaggems_vllm.runtime.backend._mthreads.FLA.chunk_kda import (  # noqa: F811
         chunk_kda_fwd,
@@ -164,6 +166,7 @@ elif _runtime.device.vendor_name == "thead":
         fused_recurrent_kda_fwd,
         fused_recurrent_kda_packed_decode,
         fused_sigmoid_gating_delta_rule_update,
+        recompute_w_u_fwd,
     )
     from flaggems_vllm.runtime.backend._thead.FLA.chunk_kda import (  # noqa: F811
         chunk_kda,

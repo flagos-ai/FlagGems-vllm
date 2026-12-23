@@ -24,6 +24,18 @@ import pytest
 # import torch  # noqa: F401
 import yaml
 
+# Enable vllm-ascend custom ops BEFORE importing flaggems_vllm below: that
+# import probes the NPU device/backend, and CANN nnopbase snapshots
+# ASCEND_CUSTOM_OPP_PATH at that moment. The lazy enable_custom_op() inside
+# individual baselines comes after it, i.e. too late, and custom ops then
+# fail with "The tiling function does not exist" (EZ1008).
+try:
+    from vllm_ascend.utils import enable_custom_op
+
+    enable_custom_op()
+except ImportError:
+    pass
+
 import flaggems_vllm
 
 # ---------------------------------------------------------------------------
