@@ -1,8 +1,8 @@
-# FlagGems-vllm 算子测试结果
+# FlagGems-vllm Operator Benchmark Results
 
-> 更新时间：2026-12-24 00:03（UTC+8）
+> Last updated 2026-12-24 00:03 (UTC+8)
 
-| 算子 | 算子标准命名 | H800 | BW1000 | MTT S5000 | C550 | BI-V150 | P800 | PPU-ZW810E | Ascend910B | S60 | H100 | H20 | W7900D | BW1100 | L600 |
+| Operator | Standard Operator Name | H800 | BW1000 | MTT S5000 | C550 | BI-V150 | P800 | PPU-ZW810E | Ascend910B | S60 | H100 | H20 | W7900D | BW1100 | L600 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | get_num_sampled_and_rejected | - | 1.06 | 1.00 | 1.07 | 1.04 | 1.42 | 107.16 | 1.26 | 3.80 | / | / | / | / | / | / |
 | pad_trailing_draft_slots | - | 1.08 | 1.49 | 1.04 | 1.48 | 1.37 | 1.00 | 1.16 | 1.87 | / | / | / | / | / | / |
