@@ -25,6 +25,9 @@ from flaggems_vllm.ops.fused_deepseek_v4_kv_rope_insert import _validate_inputs
 from flaggems_vllm.ops.fused_deepseek_v4_kv_rope_insert import (
     fused_deepseek_v4_kv_rope_insert as _generic_kv_insert,
 )
+from flaggems_vllm.ops.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert import (
+    _check_support_fp8e4nv_cast,
+)
 from flaggems_vllm.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
@@ -126,6 +129,9 @@ def insert_context_kv(attn, kv, positions, slot_mapping) -> None:
         and kv.dtype == torch.bfloat16
         and attn.head_dim == 512
         and flaggems_vllm.fused_deepseek_v4_kv_rope_insert is _generic_kv_insert
+        # Packed V4 also needs E4M3 conversion. The fused path below
+        # can encode the bytes in software when the direct tile cannot.
+        and _check_support_fp8e4nv_cast()
     ):
         scale = (
             attn._flashinfer_fp8_kv_scale
