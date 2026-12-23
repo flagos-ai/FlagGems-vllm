@@ -3,6 +3,7 @@
 
 """MiniMax-style Lightning Attention kernels for Ascend."""
 
+import logging
 from contextlib import nullcontext
 
 import torch
@@ -14,6 +15,8 @@ from flaggems_vllm.ops.lightning_attention import (
     _allocate_prefix,
     _final_snapshot,
 )
+
+logger = logging.getLogger(__name__)
 
 _HEAD_DIM = 128
 _MAX_PREFILL_TOKENS = 16384
@@ -367,6 +370,7 @@ def lightning_attention(q, k, v, ed, block_size=256, kv_history=None):
     The optional BF16 or FP32 incoming history is read-only. The last snapshot
     follows vLLM's rounding to the incoming state dtype.
     """
+    logger.debug("GEMS_ASCEND LIGHTNING_ATTENTION")
     _check_qkv(q, k, v, ed)
     b, h, t, d = q.shape
     if block_size != _HISTORY_BLOCK or not 0 < t <= _MAX_PREFILL_TOKENS:
@@ -488,6 +492,7 @@ def lightning_attention_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_S
     Negative slots write zero output without touching the cache. As in vLLM,
     callers must give each live batch row a distinct slot.
     """
+    logger.debug("GEMS_ASCEND LIGHTNING_ATTENTION_DECODE")
     _check_qkv(q, k, v, slope_rate)
     b, h, t, d = q.shape
     if t != 1 or kv_caches.ndim != 4 or kv_caches.shape[1:] != (h, d, d):

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import os
 
 import torch
@@ -22,11 +23,13 @@ from flaggems_vllm.ops.lightning_attention import _validate_decode
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils.triton_version_utils import supports_tle_primitives
 
+logger = logging.getLogger(__name__)
+
 _HAS_DECODE_LAYOUT = supports_tle_primitives(
-    ("gpu.set_layout",), ("gpu.BlockEncoding", "gpu.SlicedEncoding")
+    ("gpu.set_layout",), ("gpu.BlockEncoding", "gpu.SlicedEncoding"), backend="mthreads"
 )
 _HAS_DECODE_SHARED = _HAS_DECODE_LAYOUT and supports_tle_primitives(
-    ("gpu.set_layout", "gpu.alloc", "gpu.local_ptr"), ("gpu.smem",)
+    ("gpu.set_layout", "gpu.alloc", "gpu.local_ptr"), ("gpu.smem",), backend="mthreads"
 )
 if _HAS_DECODE_LAYOUT:
     import triton.experimental.tle.language as tle
@@ -1030,6 +1033,7 @@ def lightning_attention_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_S
     Out-of-range slots yield zero output. ``BLOCK_SIZE`` is accepted
     for vLLM compatibility. The launch tiles depend on the workload.
     """
+    logger.debug("GEMS_MTHREADS LIGHTNING_ATTENTION_DECODE")
     _validate_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_SIZE, "musa")
     batch, heads, _, dim = q.shape
     output = torch.empty((batch, heads * dim), dtype=q.dtype, device=q.device)

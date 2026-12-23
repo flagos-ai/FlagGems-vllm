@@ -1,6 +1,8 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
@@ -12,6 +14,8 @@ from flaggems_vllm.ops.lightning_attention import (
     _validate_prefix,
 )
 from flaggems_vllm.runtime import torch_device_fn
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -189,6 +193,7 @@ def lightning_attention(q, k, v, ed, block_size=256, kv_history=None):
 
     Like vLLM v0.24.0, the block_size argument does not change this interval.
     """
+    logger.debug("GEMS_HYGON LIGHTNING_ATTENTION")
     _validate_prefix(q, k, v, ed, kv_history, "cuda")
     b, h, t, d = q.shape
     e = v.shape[-1]
@@ -323,6 +328,7 @@ def lightning_attention_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_S
     Slots outside the cache range return zeros without updating the cache.
     BLOCK_SIZE is accepted for vLLM compatibility.
     """
+    logger.debug("GEMS_HYGON LIGHTNING_ATTENTION_DECODE")
     _validate_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_SIZE, "cuda")
     batch, heads, _, dim = q.shape
     output = torch.empty((batch, heads * dim), device=q.device, dtype=q.dtype)

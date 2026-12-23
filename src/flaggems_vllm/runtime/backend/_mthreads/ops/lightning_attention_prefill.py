@@ -1,6 +1,8 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
@@ -12,6 +14,8 @@ from flaggems_vllm.ops.lightning_attention import (
     _validate_prefix,
 )
 from flaggems_vllm.runtime import torch_device_fn
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -297,6 +301,7 @@ def lightning_attention(q, k, v, ed, block_size=256, kv_history=None):
     The interval is fixed to 256 tokens by the vLLM interface. The initial
     state is read-only, and the final snapshot rounds to its dtype if given.
     """
+    logger.debug("GEMS_MTHREADS LIGHTNING_ATTENTION")
     _validate_prefix(q, k, v, ed, kv_history, "musa")
     b, h, t, d = q.shape
     e = v.shape[-1]

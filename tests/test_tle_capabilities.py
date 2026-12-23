@@ -225,6 +225,53 @@ def _fake_tle(monkeypatch, range_cls=None, supported=True):
     return package
 
 
+@pytest.mark.parametrize("backend", ["nvidia", "mthreads"])
+def test_lightning_tle_checks_backend_registry_on_older_flagtree(monkeypatch, backend):
+    utils = import_module("flaggems_vllm.utils.triton_version_utils")
+    monkeypatch.setattr(utils.triton, "__version__", "3.6.0")
+    package = _fake_tle(monkeypatch)
+    del package.is_tle_supported
+    package.language.gpu = _language().gpu
+    primitives = ("gpu.alloc", "gpu.local_ptr")
+    registered = set(primitives)
+    package.get_supported_primitives = lambda name: {backend: registered}[name]
+
+    def supported():
+        return utils.supports_tle_primitives(primitives, ("gpu.smem",), backend=backend)
+
+    assert supported()
+    registered.remove("gpu.alloc")
+    assert not supported()
+    registered.add("gpu.alloc")
+    del package.language.gpu.smem
+    assert not supported()
+
+
+def test_lightning_tle_respects_modern_query_even_with_legacy_registry(monkeypatch):
+    utils = import_module("flaggems_vllm.utils.triton_version_utils")
+    monkeypatch.setattr(utils.triton, "__version__", "3.6.0")
+    package = _fake_tle(monkeypatch)
+    package.language.gpu = _language().gpu
+    primitives = ("gpu.alloc", "gpu.local_ptr")
+    package.get_supported_primitives = lambda name: primitives
+
+    def supported():
+        return utils.supports_tle_primitives(
+            primitives, ("gpu.smem",), backend="mthreads"
+        )
+
+    package.is_tle_supported = lambda names: names == primitives
+    assert supported()
+    package.is_tle_supported = lambda names: False
+    assert not supported()
+
+    def unavailable(names):
+        raise RuntimeError("TLE unavailable")
+
+    package.is_tle_supported = unavailable
+    assert not supported()
+
+
 class _RangeWithReorder:
     def __init__(self, arg1, reorder=False):
         pass

@@ -14,6 +14,7 @@
 
 """THead Lightning Attention with FP32 recurrent state and strided inputs."""
 
+import logging
 from contextlib import nullcontext
 
 import torch
@@ -26,6 +27,8 @@ from flaggems_vllm.ops.lightning_attention import (
     _launch_decode,
     _prepare_prefix,
 )
+
+logger = logging.getLogger(__name__)
 
 _INPUT_DTYPES = (torch.float32, torch.bfloat16)
 _STATE_DTYPES = (torch.float32, torch.bfloat16)
@@ -259,6 +262,7 @@ def lightning_attention(q, k, v, ed, block_size=256, kv_history=None):
     Incoming history is read-only. The final snapshot is rounded to the
     incoming state dtype before conversion to FP32, as in vLLM.
     """
+    logger.debug("GEMS_THEAD LIGHTNING_ATTENTION")
     _check_qkv(q, k, v, ed)
     b, h, t, d = q.shape
     e = v.shape[-1]
@@ -374,6 +378,7 @@ def lightning_attention_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_S
     Slots outside the cache range produce zero output and skip the update.
     The caller must supply a writable cache with non-overlapping elements.
     """
+    logger.debug("GEMS_THEAD LIGHTNING_ATTENTION_DECODE")
     _check_qkv(q, k, v, slope_rate)
     b, h, t, d = q.shape
     if t != 1 or v.shape != q.shape:

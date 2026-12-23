@@ -34,6 +34,7 @@ autotuning.
 
 from __future__ import annotations
 
+import logging
 from functools import lru_cache
 
 import torch
@@ -50,6 +51,8 @@ from flaggems_vllm.ops.lightning_attention import (
     _validate_decode,
     _validate_prefix,
 )
+
+logger = logging.getLogger(__name__)
 
 # Hopper Tensor Core instruction row granularity:
 # - Warpgroup WGMMA (wgmma.mma_async.sync.aligned.m64n*k8) requires M = 64 (4 warps).
@@ -402,6 +405,7 @@ def _select_decode_plan(
 
 def lightning_attention(q, k, v, ed, block_size=256, kv_history=None):
     """Compute [B, H, T, E] Lightning Attention output and FP32 256-token states."""
+    logger.debug("GEMS_NVIDIA_HOPPER LIGHTNING_ATTENTION")
     _validate_prefix(q, k, v, ed, kv_history, "cuda")
     b, h, t, d = q.shape
     e = v.shape[-1]
@@ -504,6 +508,7 @@ def lightning_attention(q, k, v, ed, block_size=256, kv_history=None):
 
 def lightning_attention_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_SIZE=32):
     """Update active [slots, H, D, D] cache slots in-place and return [B, H * D]."""
+    logger.debug("GEMS_NVIDIA_HOPPER LIGHTNING_ATTENTION_DECODE")
     _validate_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_SIZE, "cuda")
     b, h, _, d = q.shape
     if BLOCK_SIZE & (BLOCK_SIZE - 1):
