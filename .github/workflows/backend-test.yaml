@@ -131,19 +131,12 @@ jobs:
         if: inputs.container_json == '""'
         uses: ./.github/actions/checkout-retry
 
-      # --- Bare-runner setup & execution ---
+      # --- Bare-runner setup ---
       - uses: ./.github/actions/setup-flaggems
         if: inputs.container_json == '""'
         with:
           backend: ${{ inputs.backend }}
           gpu_check_script: ${{ inputs.gpu_check_script }}
-
-      - name: Run selected tests
-        if: inputs.container_json == '""'
-        shell: bash
-        env:
-          CHANGED_FILES: ${{ inputs.changed_files }}
-        run: bash "${{ inputs.test_script }}" "${{ inputs.backend }}" "${{ inputs.pr_id }}"
 
       # --- Container setup & execution (diff + smoke in one job) ---
       - name: Copy root profile to GitHub Actions home
@@ -284,29 +277,31 @@ jobs:
           GPU_CHECK_SCRIPT: ${{ inputs.gpu_check_script }}
         run: bash "${GPU_CHECK_SCRIPT}"
 
-      - name: run selected tests
-        if: inputs.container_json != '""'
+      - name: Run selected tests
         continue-on-error: ${{ inputs.observe_only }}
-        shell: bash --login -e -o pipefail {0}
+        shell: bash
         env:
-          FLAGGEMS_VENDOR: ${{ inputs.platform }}
-          PYTHONPATH: ${{ github.workspace }}/src
+          PLATFORM: ${{ inputs.platform }}
           BACKEND: ${{ inputs.backend }}
-          CI_TARGETS_JSON: ${{ inputs.changed_files }}
+          CHANGED_FILES: ${{ inputs.changed_files }}
+          PR_ID: ${{ inputs.pr_id }}
+          TEST_SCRIPT: ${{ inputs.test_script }}
           TEST_ENV_JSON: ${{ inputs.test_env_json }}
+          CONTAINERIZED: ${{ inputs.container_json != '""' && 'true' || 'false' }}
         run: |
+          set -euo pipefail
+          if [[ "${CONTAINERIZED}" == "true" ]]; then
+            export FLAGGEMS_VENDOR="${PLATFORM}"
+            export PYTHONPATH="${GITHUB_WORKSPACE}/src"
+            export CI_TARGETS_JSON="${CHANGED_FILES}"
+            exec bash --login -e -o pipefail -s <<'EOF'
           while IFS='=' read -r k v; do
             [ -n "$k" ] && export "$k=$v"
-          done < <(python3 - <<'PY'
-          import json, os
-
-          data = json.loads(os.environ.get("TEST_ENV_JSON") or "{}")
-          if not isinstance(data, dict):
-              raise ValueError("test_env_json must decode to a JSON object")
-          for key, value in data.items():
-              print(f"{key}={value}")
-          PY
-          )
+          done < <(python3 -c 'import json, os; d = json.loads(os.environ.get("TEST_ENV_JSON") or "{}"); assert isinstance(d, dict), "test_env_json must be a JSON object"; [print(f"{k}={v}") for k, v in d.items()]')
           python3 tools/run_ci_targets.py \
             --backend "${BACKEND}" \
             --capabilities .github/backend-capabilities.json
+          EOF
+          else
+            bash "${TEST_SCRIPT}" "${BACKEND}" "${PR_ID}"
+          fi

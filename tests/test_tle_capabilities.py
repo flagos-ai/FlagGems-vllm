@@ -44,7 +44,8 @@ def _language():
         (supports_sparse_mla_tle, "gpu.smem"),
     ],
 )
-def test_missing_used_api_rejects_tle_without_mutation(predicate, missing):
+def test_missing_used_api_rejects_tle_without_mutation(predicate, missing, monkeypatch):
+    _fake_tle(monkeypatch)
     language = _language()
     assert predicate(language)
     owner, _, attr = missing.rpartition(".")
@@ -61,11 +62,28 @@ def test_optional_language_absence(predicate):
 
 
 @pytest.mark.parametrize("attr", ["cumsum", "pipe"])
-def test_non_callable_api_rejects_only_its_consumer(attr):
+def test_non_callable_api_rejects_only_its_consumer(attr, monkeypatch):
+    _fake_tle(monkeypatch)
     language = _language()
     setattr(language, attr, object())
     assert supports_topk_tle(language) is (attr != "cumsum")
     assert supports_sparse_mla_tle(language) is (attr != "pipe")
+
+
+def test_sparse_mla_needs_backend_primitives(monkeypatch):
+    package = _fake_tle(monkeypatch)
+    primitives = {
+        "pipe",
+        "gpu.alloc",
+        "gpu.local_ptr",
+        "gpu.copy",
+        "gpu.warp_specialize",
+    }
+    package.is_tle_supported = primitives.issuperset
+    language = _language()
+    assert supports_sparse_mla_tle(language)
+    primitives.remove("gpu.warp_specialize")
+    assert not supports_sparse_mla_tle(language)
 
 
 @pytest.fixture(params=["prefill", "decode"])

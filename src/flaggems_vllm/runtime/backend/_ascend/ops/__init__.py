@@ -71,6 +71,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_indexer_weight_scale import
 from flaggems_vllm.runtime.backend._ascend.ops.fused_inv_rope_int8_quant import (
     fused_inv_rope_int8_quant,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.fused_kda_gate import fused_kda_gate
 from flaggems_vllm.runtime.backend._ascend.ops.fused_kda_gate_chunk_cumsum import (
     fused_kda_gate_chunk_cumsum,
 )
@@ -344,6 +345,7 @@ __all__ = [
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_inv_rope_int8_quant",
+    "fused_kda_gate",
     "fused_kda_gate_chunk_cumsum",
     "fused_kimi_k3_mla_decode_q_concat_ds_mla_insert",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
@@ -478,10 +480,18 @@ __all__ += [
     "moe_sum",
 ]
 
-# Sparse attention binds the Ascend PIPE enum at import time.
+# Sparse attention and BSND FlashAttention bind the Ascend PIPE enum at import time.
 if triton_version_utils.has_triton_tle_attrs(("dsa.ascend.PIPE",)):
+    from flaggems_vllm.runtime.backend._ascend.ops.flash_attention_bsnd import (
+        flash_attention_bsnd,
+        flash_attention_forward,
+    )
     from flaggems_vllm.runtime.backend._ascend.ops.sparse_flash_attention import (
         sparse_flash_attention,
     )
 
-    __all__ += ["sparse_flash_attention"]
+    __all__ += [
+        "flash_attention_bsnd",
+        "flash_attention_forward",
+        "sparse_flash_attention",
+    ]

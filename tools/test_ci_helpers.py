@@ -1208,7 +1208,7 @@ class CiWorkflowPolicyTest(unittest.TestCase):
             "  backend-tests:", maxsplit=1
         )[0]
         non_nvidia_job = workflow.split("  backend-tests:", maxsplit=1)[1].split(
-            "  vendor-container-tests:", maxsplit=1
+            "  unittest-required:", maxsplit=1
         )[0]
 
         self.assertIn(repository_guard, nvidia_job)
