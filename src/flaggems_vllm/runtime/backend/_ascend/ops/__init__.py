@@ -119,6 +119,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.gdn_w8a16_int8 import (
     gdn_w8a16_int8,
     quantize_gdn_state_int8,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.gemma4_fused_routing_kernel_triton import (
+    gemma4_fused_routing_kernel_triton,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.gemma_rms_norm import gemma_rms_norm
 from flaggems_vllm.runtime.backend._ascend.ops.group_list_cumsum import (
     group_list_cumsum,
@@ -263,6 +266,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.silu_and_mul_with_clamp import (
     silu_and_mul_with_clamp,
     silu_and_mul_with_clamp_out,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.silu_mul_per_token_group_quant_fp8_colmajor import (
+    silu_mul_per_token_group_quant_fp8_colmajor,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.skip_layernorm import skip_layer_norm
 from flaggems_vllm.runtime.backend._ascend.ops.slot_mappings import (
     compute_slot_mappings,
@@ -357,6 +363,7 @@ __all__ = [
     "gather_kda_state",
     "gather_sampler_output",
     "gdn_w8a16_int8",
+    "gemma4_fused_routing_kernel_triton",
     "gemma_rms_norm",
     "group_list_cumsum",
     "grouped_gemma_rmsnorm",
@@ -424,6 +431,7 @@ __all__ = [
     "silu_and_mul_quant_out",
     "silu_and_mul_with_clamp",
     "silu_and_mul_with_clamp_out",
+    "silu_mul_per_token_group_quant_fp8_colmajor",
     "skip_layer_norm",
     "sparse_attn_sharedkv",
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
@@ -470,10 +478,18 @@ __all__ += [
     "moe_sum",
 ]
 
-# Sparse attention binds the Ascend PIPE enum at import time.
+# Sparse attention and BSND FlashAttention bind the Ascend PIPE enum at import time.
 if triton_version_utils.has_triton_tle_attrs(("dsa.ascend.PIPE",)):
+    from flaggems_vllm.runtime.backend._ascend.ops.flash_attention_bsnd import (
+        flash_attention_bsnd,
+        flash_attention_forward,
+    )
     from flaggems_vllm.runtime.backend._ascend.ops.sparse_flash_attention import (
         sparse_flash_attention,
     )
 
-    __all__ += ["sparse_flash_attention"]
+    __all__ += [
+        "flash_attention_bsnd",
+        "flash_attention_forward",
+        "sparse_flash_attention",
+    ]

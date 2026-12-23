@@ -243,6 +243,18 @@ def _fused_inv_rope_fp8_quant_small_kernel(
     lanes = tl.arange(0, QUANT_GROUP_SIZE)
     offsets = chunks[:, None] * QUANT_GROUP_SIZE + lanes[None, :]
     valid = rows < num_tokens
+    if TMA_ALIGNED_SCALES:
+        scale_offsets = (
+            head // heads_per_group * scale_stride_group.to(tl.int64)
+            + rows
+            + head % heads_per_group * scale_stride_k.to(tl.int64)
+        )
+        # A one-token program can clear the padding without loading the head.
+        if BLOCK_T == 1:
+            if tl.program_id(1) >= num_tokens:
+                tl.store(scale_ptr + scale_offsets, 0)
+                return
+            valid = tl.full((BLOCK_T,), True, tl.int1)
     input_base = o_ptr + head * o_stride_head.to(tl.int64)
     input_rows = input_base + rows[:, None, None] * o_stride_token.to(tl.int64)
     values = tl.load(input_rows + offsets[None, :, :], valid[:, None, None], 0).to(
@@ -256,21 +268,19 @@ def _fused_inv_rope_fp8_quant_small_kernel(
         0,
     ).to(tl.float32)
     positions = tl.load(positions_ptr + rows, valid, 0)
+    # Non-rotary lanes read pair zero and discard it after the rotation.
     cache_offsets = (
         positions[:, None, None] * cache_stride_pos.to(tl.int64)
         + tl.maximum(rope_offsets >> 1, 0)[None, :, :]
     )
-    cos_values = tl.load(
-        cos_sin_cache_ptr + cache_offsets, valid[:, None, None] & is_rope[None, :, :], 1
-    )
+    cos_values = tl.load(cos_sin_cache_ptr + cache_offsets, valid[:, None, None], 1)
     sin_values = tl.load(
         cos_sin_cache_ptr + HALF_ROPE + cache_offsets,
-        valid[:, None, None] & is_rope[None, :, :],
+        valid[:, None, None],
         0,
     )
-    added = values * cos_values + partners * sin_values
-    subtracted = values * cos_values - partners * sin_values
-    rotated = tl.where((offsets & 1)[None, :, :] == 0, added, subtracted)
+    even = (offsets & 1)[None, :, :] == 0
+    rotated = values * cos_values + partners * tl.where(even, sin_values, -sin_values)
     values = tl.where(is_rope[None, :, :], rotated, values)
     maximum = tl.maximum(tl.max(tl.abs(values), axis=2), eps)
     if TMA_ALIGNED_SCALES:
@@ -278,11 +288,6 @@ def _fused_inv_rope_fp8_quant_small_kernel(
         inverse_scale = ((127 - exponent) << 23).to(tl.float32, bitcast=True)
         scale_bytes = tl.where(valid[:, None], exponent + 127, 0)
         scales = tl.sum(scale_bytes << (chunks[None, :] * 8), axis=1)
-        scale_offsets = (
-            head // heads_per_group * scale_stride_group.to(tl.int64)
-            + rows
-            + head % heads_per_group * scale_stride_k.to(tl.int64)
-        )
         tl.store(scale_ptr + scale_offsets, scales)
     else:
         inverse_scale = fp8_max / maximum
@@ -336,7 +341,7 @@ def fused_inv_rope_fp8_quant(
         o_fp8: [num_tokens, n_groups, heads_per_group * head_dim]
         o_scale: [num_tokens, n_groups, num_scale_blocks] or packed UE8M0 view
     """
-    logger.debug("GEMS HYGON FUSED INV ROPE FP8 QUANT")
+    logger.debug("GEMS_HYGON FUSED_INV_ROPE_FP8_QUANT")
 
     fp8_dtype = torch.float8_e4m3fn if dtype is None else dtype
     assert fp8_dtype == torch.float8_e4m3fn, "only torch.float8_e4m3fn is supported"
@@ -396,18 +401,22 @@ def fused_inv_rope_fp8_quant(
         (scale_inner * tma_aligned_t, 1, tma_aligned_t),
     )
 
+    # Aim for four programs per CU on BW1000 before grouping more head rows.
+    head_rows = tma_aligned_t * num_heads
+    target_programs = 4 * 80
     if (
         head_dim == 512
         and quant_group_size == 128
         and num_tokens <= 128
-        and (not tma_aligned_scales or num_tokens <= 8)
+        and (not tma_aligned_scales or num_tokens <= 8 or head_rows <= target_programs)
     ):
         kernel = _fused_inv_rope_fp8_quant_small_kernel
-        block_t = 1 if num_tokens <= 32 else 4
-        num_warps = 4 if num_tokens <= 2 or num_tokens > 32 else 1
+        block_t = 1 if tma_aligned_scales or num_tokens <= 32 else 4
+        num_warps = 1 if tma_aligned_scales or 2 < num_tokens <= 32 else 4
     else:
         kernel = _fused_inv_rope_fp8_quant_kernel
-        block_t = 2 if tma_aligned_t < 64 else 4
+        keep_two_rows = tma_aligned_scales and head_rows <= 2 * target_programs
+        block_t = 2 if tma_aligned_t < 64 or keep_two_rows else 4
         num_warps = 1
     grid = (n_groups * heads_per_group, triton.cdiv(tma_aligned_t, block_t))
     kernel[grid](
