@@ -34,6 +34,7 @@ global memory:
    offending partitions directly from ``logits`` with exact 4-pass radix select.
 """
 
+import logging
 from functools import lru_cache
 
 import torch
@@ -49,6 +50,8 @@ from flaggems_vllm.ops.select_candidate_blocks_cooperative import (
     supports_cooperative_candidates,
 )
 from flaggems_vllm.utils import has_triton_tle
+
+logger = logging.getLogger(__name__)
 
 if has_triton_tle(3, 6, 0):
     try:
@@ -1227,6 +1230,7 @@ def select_candidate_blocks_cooperative(
     workspace: torch.Tensor | None = None,
 ) -> None:
     """MetaX C550 fused ``select_candidate_blocks_cooperative``."""
+    logger.debug("GEMS_METAX SELECT_CANDIDATE_BLOCKS_COOPERATIVE")
     _check_inputs(logits, row_ends, block_size, out)
     rows, width = logits.shape
     k = out.shape[1]
