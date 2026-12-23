@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 FlagOS Contributors
 
+import logging
 from typing import Tuple
 
 import torch
@@ -10,6 +11,8 @@ from triton.language import core
 from triton.language.extra import libdevice
 
 from flaggems_vllm import runtime
+
+logger = logging.getLogger(__name__)
 
 
 @core.extern
@@ -65,6 +68,7 @@ def _dynamic_bf16_quant_kernel(
 def scaled_int8_quant_dynamic_bf16(
     input: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    logger.debug("GEMS_METAX SCALED_INT8_QUANT_DYNAMIC_BF16")
     if input.ndim != 2 or input.layout != torch.strided:
         raise ValueError("input must be a strided BF16 matrix")
     if input.dtype != torch.bfloat16 or input.device.type != "cuda":

@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 FlagOS Contributors
 
+import logging
 from typing import Tuple
 
 import torch
 
 from flaggems_vllm import runtime
+
+logger = logging.getLogger(__name__)
 
 
 def scaled_int8_quant_dynamic_bf16(
@@ -27,6 +30,7 @@ def scaled_int8_quant_dynamic_bf16(
 
     This opt-in operator requires the Triton MACA target.
     """
+    logger.debug("GEMS SCALED_INT8_QUANT_DYNAMIC_BF16")
     if runtime.device.vendor_name != "metax":
         raise NotImplementedError("BF16 native-style INT8 quantization requires MetaX")
     from flaggems_vllm.runtime.backend._metax.ops.scaled_int8_quant_dynamic_bf16 import (
