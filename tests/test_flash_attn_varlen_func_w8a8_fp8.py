@@ -269,7 +269,7 @@ def _fa2_varlen_reference(
         if vendor_name == "nvidia" and is_fa_version_supported(3):
             fa_version = 3
 
-    return flash_attn_varlen_func(
+    kwargs = dict(
         q=q,
         k=k,
         v=v,
@@ -286,6 +286,12 @@ def _fa2_varlen_reference(
         window_size=window_size,
         fa_version=fa_version,
     )
+    if vendor_name == "mthreads":
+        # Avoid tuning the BF16 reference for every head size in the FP8 suite.
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setenv("MTHREADS_FA_AUTOTUNE", "0")
+            return flash_attn_varlen_func(**kwargs)
+    return flash_attn_varlen_func(**kwargs)
 
 
 def _windowed_fp32_reference(q, k, v, cu_q, cu_k, scale, window_size):

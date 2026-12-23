@@ -36,8 +36,14 @@ from flaggems_vllm.runtime.backend._thead.ops.deepseek_v4_attention_fused_q_kv_r
 )
 from flaggems_vllm.runtime.backend._thead.ops.dsv41_o_proj import dsv41_o_proj
 from flaggems_vllm.runtime.backend._thead.ops.flash_mla import flash_mla
+from flaggems_vllm.runtime.backend._thead.ops.flash_mla_sparse_fwd_w8a8 import (
+    flash_mla_sparse_fwd_w8a8,
+)
 from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache import (
     flash_mla_with_kvcache,
+)
+from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache_w8a8 import (
+    flash_mla_with_kvcache_w8a8,
 )
 from flaggems_vllm.runtime.backend._thead.ops.fused_deepseek_v4_kv_rope_insert import (
     fused_deepseek_v4_kv_rope_insert,
@@ -114,6 +120,9 @@ from flaggems_vllm.runtime.backend._thead.ops.run_kda_projection_overlap import 
 from flaggems_vllm.runtime.backend._thead.ops.select_candidate_blocks_cooperative import (
     select_candidate_blocks_cooperative,
 )
+from flaggems_vllm.runtime.backend._thead.ops.silu_mul_per_token_group_quant_fp8_colmajor import (
+    silu_mul_per_token_group_quant_fp8_colmajor,
+)
 from flaggems_vllm.runtime.backend._thead.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
     split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
 )
@@ -135,7 +144,9 @@ __all__ = [
     "deep_gemm_fp8_o_proj",
     "dsv41_o_proj",
     "flash_mla",
+    "flash_mla_sparse_fwd_w8a8",
     "flash_mla_with_kvcache",
+    "flash_mla_with_kvcache_w8a8",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
@@ -184,6 +195,7 @@ __all__ = [
     "select_candidate_blocks_cooperative",
     "silu_and_mul_quant",
     "silu_and_mul_quant_out",
+    "silu_mul_per_token_group_quant_fp8_colmajor",
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
     "topk_softplus_sqrt",

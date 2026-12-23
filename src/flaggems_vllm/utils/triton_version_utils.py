@@ -98,6 +98,20 @@ def has_tle_range_reorder(major: int = 0, minor: int = 0, patch: int = 0) -> boo
         return False
 
 
+@functools.lru_cache(maxsize=None)
+def has_tle_range_loop_vectorize() -> bool:
+    """Whether ``tle.range`` supports loop vectorization on this backend."""
+    try:
+        import triton.experimental.tle as tle_api
+        import triton.experimental.tle.language as tle
+
+        if not tle_api.is_tle_supported("range"):
+            return False
+        return "loop_vectorize_factor" in inspect.signature(tle.range).parameters
+    except Exception:
+        return False
+
+
 HAS_TLE = has_triton_tle()
 
 

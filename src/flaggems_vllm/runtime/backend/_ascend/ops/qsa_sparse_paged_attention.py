@@ -1966,8 +1966,10 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     FULL_PAGE_SELECTION: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
-    kv_head = tl.program_id(1)
+    head_program = tl.program_id(1)
     split_id = tl.program_id(2)
+    head_tiles: tl.constexpr = (GROUP_SIZE + BLOCK_M - 1) // BLOCK_M
+    kv_head = head_program // head_tiles
 
     # The packed selection buffer carries one TRAILING COUNT COLUMN per row
     # (column TOPK of a TOPK+1-wide buffer): the row's valid-entry count,
@@ -1982,7 +1984,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     # rows with zero or one tile still get their (zero or gated) final output.
     if split_id > 0 and split_id >= tile_end:
         return
-    if NUM_SPLITS > 1 and split_id == 0:
+    if NUM_SPLITS > 1 and split_id == 0 and head_program == 0:
         # How many splits wrote mergeable partials for this row: 0 when the
         # row was finalized directly below. The merge kernel loads the full
         # allocated split range and discards entries at or above this count
@@ -2000,7 +2002,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     stride_output_gate_row = NUM_QUERY_HEADS * HEAD_DIM
     stride_output_gate_head = HEAD_DIM
 
-    head_offsets = tl.arange(0, BLOCK_M)
+    head_offsets = (head_program % head_tiles) * BLOCK_M + tl.arange(0, BLOCK_M)
     dim_offsets = tl.arange(0, HEAD_DIM)
     column_offsets = tl.arange(0, BLOCK_N)
     first_head = kv_head * GROUP_SIZE
@@ -2724,21 +2726,37 @@ def _run_packed_qsa(
     # beyond the launch BLOCK_N's tile count exit empty in the kernel, and
     # split_counts keeps the merge correct for any clamp outcome.
     num_splits = min(target_splits, triton.cdiv(selection_width, _SPLIT_CAP_TILE_WIDTH))
-    block_n, num_warps, num_stages = _select_launch_config(
-        num_rows, num_splits, group_size, is_fp8
+    bounded_bf16 = (
+        device.type == "npu"
+        and not full_page_selection
+        and not is_fp8
+        and head_dim >= 256
     )
-
     if full_page_selection:
         # Distribute short batches across the cores. Larger batches already
         # expose one independent attention program per query row.
         num_splits = min(16, triton.next_power_of_2(triton.cdiv(40, num_rows)))
         block_n, num_warps, num_stages = 128, 2, 1
+    elif bounded_bf16:
+        # Keep the packed attention tile and the split reduction in 910B's UB.
+        # Each split still consumes its entire share of the selection.
+        num_splits = min(num_splits, 16)
+        block_n, num_warps, num_stages = 16, 2, 1
+    else:
+        block_n, num_warps, num_stages = _select_launch_config(
+            num_rows, num_splits, group_size, is_fp8
+        )
 
     # Byte decoding uses integer and FP32 Vector scratch in addition to
     # attention tiles. Use a smaller tile and load V after QK on Ascend.
     fp8_bytes = is_fp8 and device.type == "npu"
     if fp8_bytes:
         block_n, num_warps, num_stages = 16, 2, 1
+        # Each head tile shares its KV head. Limit both the query tile and
+        # the merge workspace for the packed FP8 path.
+        block_m = min(block_m, 16)
+        if head_dim >= 256:
+            num_splits = min(num_splits, 16)
 
     q_stride = q.stride()
     k_stride = k_cache.stride()
@@ -2768,7 +2786,8 @@ def _run_packed_qsa(
     # without copying and decode only the selected K/V in the Triton kernel.
     k_input = k_cache.view(torch.uint8) if fp8_bytes else k_cache
     v_input = v_cache.view(torch.uint8) if fp8_bytes else v_cache
-    _qsa_sparse_paged_gqa_splitk_kernel[(num_rows, k_shape[2], num_splits)](
+    head_programs = k_shape[2] * triton.cdiv(group_size, block_m)
+    _qsa_sparse_paged_gqa_splitk_kernel[(num_rows, head_programs, num_splits)](
         q,
         k_input,
         v_input,
@@ -2809,7 +2828,11 @@ def _run_packed_qsa(
         IS_FP8=is_fp8,
         FP8_BYTES=fp8_bytes,
         DEFER_V_LOAD=(
-            full_page_selection or fp8_bytes or num_splits > 1 or num_rows >= 4096
+            full_page_selection
+            or bounded_bf16
+            or fp8_bytes
+            or num_splits > 1
+            or num_rows >= 4096
         ),
         FULL_PAGE_SELECTION=full_page_selection,
         num_warps=num_warps,

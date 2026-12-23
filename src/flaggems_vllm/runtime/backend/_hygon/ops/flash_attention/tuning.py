@@ -36,6 +36,29 @@ def prune_configs(configs, arguments, **kwargs):
         result.append(config)
     if not result:
         raise RuntimeError("No legal Hygon attention tuning configurations")
+    if (
+        arguments["Q"].dtype == torch.bfloat16
+        and arguments["D"] == 256
+        and arguments["PAGE"] == 64
+        and groups in (4, 8)
+        and arguments["CAUSAL"]
+        and arguments["WL"] == arguments["WR"] == -1
+        and not arguments["HAS_ALIBI"]
+        and arguments["SOFTCAP"] == 0
+    ):
+        # Four warps won across BW1000 GQA workloads. For long prefill, keep
+        # tuning scheduling variants without recompiling slower tile sizes.
+        long_prefill = arguments.get("KNORM") is not None
+        preferred = [
+            config
+            for config in result
+            if config.num_warps == 4
+            and (
+                not long_prefill
+                or (config.kwargs["BM"], config.kwargs["BN"]) == (64, 32)
+            )
+        ]
+        return preferred or result
     return result
 
 
