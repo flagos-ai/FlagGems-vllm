@@ -227,8 +227,6 @@ ops:
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: scatter_state_rows
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
-- id: sinkhorn_forward
-  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: SUPPORTED_FP8_DTYPE
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: triton_scaled_mm

@@ -398,23 +398,3 @@ def mhc_bwd(
         )
 
     return res
-
-
-def sinkhorn_forward(
-    M: torch.Tensor, iters: int = 20
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Sinkhorn normalization forward pass.
-
-    Args:
-        M: Input logits, shape (..., n, n).
-        iters: Number of Sinkhorn iterations.
-
-    Returns:
-        (R, P) where P = exp(M) and R is the doubly-stochastic matrix.
-    """
-    P = torch.exp(M)
-    R = P.clone()
-    for _ in range(iters):
-        R = R / R.sum(-2, keepdim=True)
-        R = R / R.sum(-1, keepdim=True)
-    return R, P

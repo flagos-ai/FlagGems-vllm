@@ -18,10 +18,7 @@ from flaggems_vllm.runtime.backend._enflame.ops.mhc.hc_head_fused_kernel import 
 from flaggems_vllm.runtime.backend._enflame.ops.mhc.hc_split_sinkhorn import (
     hc_split_sinkhorn,
 )
-from flaggems_vllm.runtime.backend._enflame.ops.mhc.mhc_bwd import (
-    mhc_bwd,
-    sinkhorn_forward,
-)
+from flaggems_vllm.runtime.backend._enflame.ops.mhc.mhc_bwd import mhc_bwd
 from flaggems_vllm.runtime.backend._enflame.ops.mhc.mhc_post import MixLayout, mhc_post
 from flaggems_vllm.runtime.backend._enflame.ops.mhc.mhc_pre import mhc_pre
 from flaggems_vllm.runtime.backend._enflame.ops.mhc.mhc_shifted_post_pre import (
@@ -38,5 +35,4 @@ __all__ = [
     "mhc_pre_ref",
     "mhc_shifted_post_pre",
     "MixLayout",
-    "sinkhorn_forward",
 ]
