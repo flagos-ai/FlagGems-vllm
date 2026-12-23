@@ -192,6 +192,48 @@ def test_gather_and_maybe_dequant_cache_matches_reference(
         torch.testing.assert_close(_bits(actual), _bits(native), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8", "fp8_e5m2"])
+@pytest.mark.parametrize("pattern", ["uniform", "skewed"])
+@pytest.mark.gather_and_maybe_dequant_cache
+@torch.inference_mode()
+def test_many_request_interpolated_search(pattern, kv_cache_dtype):
+    dtype, entry_size, block_size = torch.bfloat16, 576, 16
+    if pattern == "uniform":
+        seq_lens, starts = [32] * 64, None
+    else:
+        pattern_lens = [0, 1, 17, 16, 65, 3, 0, 41, 129, 2, 9, 64, 33, 0, 70, 7]
+        pattern_starts = [3, 17, 16, 21, 0, 7, 33, 1, 128, 5, 9, 11, 0, 15, 7, 19]
+        seq_lens, starts = pattern_lens * 4, pattern_starts * 4
+    src, bt, cu, tts, scale, seq_starts = _make_inputs(
+        dtype, kv_cache_dtype, entry_size, block_size, seq_lens, seed=13, starts=starts
+    )
+    total = int(cu[-1].item())
+    init = torch.full((total, entry_size), -123.0, dtype=dtype, device=device)
+    expected = _torch_reference(
+        src, init, bt, cu, total, kv_cache_dtype, scale, seq_starts
+    )
+    actual = init.clone()
+    flaggems_vllm.gather_and_maybe_dequant_cache(
+        src, actual, bt, cu, tts, total, kv_cache_dtype, scale, seq_starts
+    )
+    torch.testing.assert_close(_bits(actual), _bits(expected), rtol=0, atol=0)
+    if _HAS_NATIVE:
+        native = init.clone()
+        _run_native(src, native, bt, cu, tts, total, kv_cache_dtype, scale, seq_starts)
+        torch.testing.assert_close(_bits(actual), _bits(native), rtol=0, atol=0)
+    if pattern == "skewed":
+        # A partial final tile must respect both num_tokens and total lengths.
+        clamped = total // 2 + 7
+        expected = _torch_reference(
+            src, init, bt, cu, clamped, kv_cache_dtype, scale, seq_starts
+        )
+        actual = init.clone()
+        flaggems_vllm.gather_and_maybe_dequant_cache(
+            src, actual, bt, cu, tts, clamped, kv_cache_dtype, scale, seq_starts
+        )
+        torch.testing.assert_close(_bits(actual), _bits(expected), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("kv_cache_dtype", ["fp8", "fp8_e4m3", "fp8_ds_mla"])
 @pytest.mark.gather_and_maybe_dequant_cache
 @torch.inference_mode()

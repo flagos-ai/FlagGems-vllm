@@ -51,12 +51,35 @@ _FP8_E5M2_NAMES = ("fp8_e5m2",)
 _AUTO_NAMES = ("auto", "float16", "bfloat16")
 
 
+@triton.jit
+def _find_request_binary_search(
+    cu_seq_lens_ptr,
+    token_idx,
+    num_reqs,
+    BLOCK_T: tl.constexpr,
+    SEARCH_ITERS: tl.constexpr,
+):
+    # Upper-bound search for each output row's request in cu_seq_lens.
+    lo = tl.zeros([BLOCK_T], dtype=tl.int32)
+    hi = tl.full([BLOCK_T], num_reqs - 1, dtype=tl.int32)
+    for _ in tl.static_range(0, SEARCH_ITERS):
+        active = (lo <= hi) & (hi >= 0) & (lo < num_reqs)
+        mid = (lo + hi) >> 1
+        mid_safe = tl.where(active, mid, 0)
+        cu_mid = tl.load(cu_seq_lens_ptr + mid_safe)
+        go_right = active & (cu_mid <= token_idx)
+        go_left = active & (cu_mid > token_idx)
+        lo = tl.where(go_right, mid_safe + 1, lo)
+        hi = tl.where(go_left, mid_safe - 1, hi)
+    return lo - 1
+
+
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("gather_and_maybe_dequant_cache"),
     key=["num_tokens", "num_reqs", "ENTRY_SIZE", "KV_DTYPE", "HAS_SEQ_STARTS"],
     strategy=["log", "log", "default", "default", "default"],
-    cache_version="gather-and-maybe-dequant-cache-v5",
+    cache_version="gather-and-maybe-dequant-cache-v6",
 )
 @triton.jit(
     do_not_specialize=[
@@ -95,31 +118,68 @@ def _gather_and_maybe_dequant_cache_kernel(
     pid = tl.program_id(0)
     rows = tl.arange(0, BLOCK_T)
     token_idx = pid * BLOCK_T + rows
-    valid = (token_idx < num_tokens) & (token_idx < tl.load(cu_seq_lens_ptr + num_reqs))
+    total_tokens = tl.load(cu_seq_lens_ptr + num_reqs)
+    valid = (token_idx < num_tokens) & (token_idx < total_tokens)
 
-    # Find each output row's request with an upper-bound binary search on
-    # cu_seq_lens.  This is O(log(num_reqs)) vector loads instead of the
-    # upstream kernel's linear scan, which matters for large decode batches.
-    lo = tl.zeros([BLOCK_T], dtype=tl.int32)
-    hi = tl.full([BLOCK_T], num_reqs - 1, dtype=tl.int32)
-    for _ in tl.static_range(0, SEARCH_ITERS):
-        active = (lo <= hi) & (hi >= 0) & (lo < num_reqs)
-        mid = (lo + hi) >> 1
-        mid_safe = tl.where(active, mid, 0)
-        cu_mid = tl.load(cu_seq_lens_ptr + mid_safe)
-        go_right = active & (cu_mid <= token_idx)
-        go_left = active & (cu_mid > token_idx)
-        lo = tl.where(go_right, mid_safe + 1, lo)
-        hi = tl.where(go_left, mid_safe - 1, hi)
-    req = lo - 1
+    # Deep request searches (many decode requests or wide tiles) can often be
+    # replaced by one validated interpolation guess.  For shallow searches the
+    # extra guess loads are not profitable, so keep the plain binary search.
+    if (SEARCH_ITERS >= 6) or (SEARCH_ITERS >= 5 and BLOCK_T >= 32):
+        # A tile that fits inside one request is common for uniform-length
+        # decode batches.  Guess that request by linear interpolation of its
+        # first token's position, then validate the guess against the
+        # authoritative cu_seq_lens boundaries.  Invalid guesses fall back to
+        # the per-row binary search, so the shortcut is safe for arbitrary
+        # lengths.
+        tile_first = pid * BLOCK_T
+        tile_limit = tl.minimum(num_tokens, total_tokens)
+        tile_end = tl.minimum(tile_first + BLOCK_T, tile_limit) - 1
+        denom = tl.maximum(total_tokens, 1).to(tl.float32)
+        ratio = num_reqs.to(tl.float32) / denom
+        guess_f = tile_first.to(tl.float32) * ratio
+        guess = tl.minimum(tl.maximum(guess_f.to(tl.int32), 0), num_reqs - 1)
+        guess_begin = tl.load(cu_seq_lens_ptr + guess)
+        guess_end = tl.load(cu_seq_lens_ptr + guess + 1)
+        fast = (
+            (tile_first < tile_limit)
+            & (guess_begin <= tile_first)
+            & (tile_end < guess_end)
+        )
+
+        if fast:
+            req = tl.zeros([BLOCK_T], dtype=tl.int32) + guess
+            output_begin = tl.zeros([BLOCK_T], dtype=tl.int32) + guess_begin
+            if HAS_SEQ_STARTS:
+                source_begin = tl.zeros([BLOCK_T], dtype=tl.int32) + tl.load(
+                    seq_starts_ptr + guess
+                )
+            else:
+                source_begin = tl.zeros([BLOCK_T], dtype=tl.int32)
+        else:
+            req = _find_request_binary_search(
+                cu_seq_lens_ptr, token_idx, num_reqs, BLOCK_T, SEARCH_ITERS
+            )
+            valid = valid & (req >= 0)
+            req_safe = tl.where(valid, req, 0)
+            output_begin = tl.load(cu_seq_lens_ptr + req_safe, mask=valid, other=0)
+            if HAS_SEQ_STARTS:
+                source_begin = tl.load(seq_starts_ptr + req_safe, mask=valid, other=0)
+            else:
+                source_begin = tl.zeros([BLOCK_T], dtype=tl.int32)
+    else:
+        req = _find_request_binary_search(
+            cu_seq_lens_ptr, token_idx, num_reqs, BLOCK_T, SEARCH_ITERS
+        )
+        valid = valid & (req >= 0)
+        req_safe = tl.where(valid, req, 0)
+        output_begin = tl.load(cu_seq_lens_ptr + req_safe, mask=valid, other=0)
+        if HAS_SEQ_STARTS:
+            source_begin = tl.load(seq_starts_ptr + req_safe, mask=valid, other=0)
+        else:
+            source_begin = tl.zeros([BLOCK_T], dtype=tl.int32)
+
     valid = valid & (req >= 0)
     req_safe = tl.where(valid, req, 0)
-
-    output_begin = tl.load(cu_seq_lens_ptr + req_safe, mask=valid, other=0)
-    if HAS_SEQ_STARTS:
-        source_begin = tl.load(seq_starts_ptr + req_safe, mask=valid, other=0)
-    else:
-        source_begin = tl.zeros([BLOCK_T], dtype=tl.int32)
     source_pos = source_begin + token_idx - output_begin
     logical_block = source_pos // block_size
     # vLLM's OOB guard: seq_starts can push the logical block past the
