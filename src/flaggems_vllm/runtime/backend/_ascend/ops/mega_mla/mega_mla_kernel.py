@@ -76,8 +76,12 @@ def _mega_mla(
     C_ITEMS: tl.constexpr = T * CMP_BLKS * CH
     C1: tl.constexpr = C_ITEMS * 3 // 8
     C2: tl.constexpr = C_ITEMS // 2
-    WIN: tl.constexpr = (KW, WIN_PAGE, WIN_PAGES, WIN_STRIDE, WIN_TABLE_COLS, HAS_WIN_TOPK, HAS_WIN_CACHE_LEN, WIN_TOPK_PER_TOKEN)
-    CMP: tl.constexpr = (KC, CMP_PAGE, CMP_PAGES, CMP_STRIDE, CMP_TABLE_COLS, HAS_CMP_TOPK, HAS_CMP_CACHE_LEN, CMP_TOPK_PER_TOKEN)
+    WIN: tl.constexpr = (
+        KW, WIN_PAGE, WIN_PAGES, WIN_STRIDE, WIN_TABLE_COLS, HAS_WIN_TOPK, HAS_WIN_CACHE_LEN, WIN_TOPK_PER_TOKEN,
+    )
+    CMP: tl.constexpr = (
+        KC, CMP_PAGE, CMP_PAGES, CMP_STRIDE, CMP_TABLE_COLS, HAS_CMP_TOPK, HAS_CMP_CACHE_LEN, CMP_TOPK_PER_TOKEN,
+    )
     # fmt: on
 
     with tle.scope(core_mode="vector"):
