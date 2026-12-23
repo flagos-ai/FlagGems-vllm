@@ -24,7 +24,6 @@ import sys
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
-from importlib.util import find_spec
 from itertools import combinations
 from pathlib import Path
 from types import SimpleNamespace
@@ -361,19 +360,34 @@ def test_megagate_context_close_releases_host_state() -> None:
 def test_megagate_prepares_exact_plans_and_caches_device_capability(
     monkeypatch,
 ) -> None:
-    # Vendor runtimes can remap torch.device("cuda") to their own device type.
-    # This host-only test models a Hopper device regardless of the runner.
-    @dataclass(frozen=True)
-    class Device:
-        type: str = "cuda"
-        index: int = 0
+    if flaggems_vllm.vendor_name == "enflame":
+
+        class Device:
+            type = "cuda"
+            index = 0
+
+            def __hash__(self):
+                return hash((self.type, self.index))
+
+            def __eq__(self, other):
+                return isinstance(other, Device) and (self.type, self.index) == (
+                    other.type,
+                    other.index,
+                )
+
+            def __repr__(self):
+                return "device(type='cuda', index=0)"
 
     class Tensor:
         def __init__(self, shape):
             self.shape = shape
             self.ndim = len(shape)
             self.dtype = torch.bfloat16
-            self.device = Device()
+            self.device = (
+                Device()
+                if flaggems_vllm.vendor_name == "enflame"
+                else torch.device("cuda", 0)
+            )
 
     capability_queries = []
     plans = []
@@ -1269,29 +1283,6 @@ def v4_route_inputs(case, mode, device):
     return dict(input_ids=ids, tid2eid=table, bias_vl=bias_vl)
 
 
-def _v4_route_reference(case, x, weight, bias, *, input_ids, tid2eid, bias_vl):
-    if bias_vl is None or find_spec("vllm_ascend.device.hardware_profile"):
-        return gate_baseline(
-            case, x, weight, bias, input_ids=input_ids, tid2eid=tid2eid, bias_vl=bias_vl
-        )
-
-    # vLLM-Ascend 0.23 has no vision router. Check the two row types against
-    # its native score and hash routes without changing the timed baseline.
-    text_weights, text_ids = gate_baseline(
-        case,
-        x,
-        weight,
-        bias,
-        input_ids=input_ids if tid2eid is not None else None,
-        tid2eid=tid2eid,
-    )
-    image_weights, image_ids = gate_baseline(case, x, weight, bias_vl)
-    image = ((input_ids >= 129257) & (input_ids < 129262))[:, None]
-    return torch.where(image, image_weights, text_weights), torch.where(
-        image, image_ids, text_ids
-    )
-
-
 @pytest.mark.parametrize("mode", ["hash", "vision", "vision-hash"])
 @torch.inference_mode()
 @requires_ascend
@@ -1327,7 +1318,7 @@ def test_megagate_v4_routes(mode):
         with torch.npu.stream(stream):
             graph.replay()
         stream.synchronize()
-        ref_weights, ref_ids = _v4_route_reference(case, x, weight, bias, **routing)
+        ref_weights, ref_ids = gate_baseline(case, x, weight, bias, **routing)
         eager = flaggems_vllm.megagate(x, weight, bias, **kwargs)
         for weights, ids in (actual, eager):
             torch.testing.assert_close(ids, ref_ids)
