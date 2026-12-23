@@ -304,23 +304,101 @@ def upstream_torch_logits(q, cache, table, starts, visible):
     return logits.masked_fill(columns >= visible.unsqueeze(1), -torch.inf)
 
 
+def _assert_selection_outputs(logits, visible, outputs, *, rtol, atol):
+    """Check count, range, uniqueness, padding and selected score multisets."""
+    rows = logits.shape[0]
+    if rows == 0:
+        return
+    outputs = tuple(outputs)
+    k = outputs[0].shape[1]
+    width = logits.shape[1]
+    device = logits.device
+    k_eff = min(k, width)
+    lengths = visible.to(device=device).long()
+    columns = torch.arange(width, device=device).unsqueeze(0)
+    chunk_rows = 256
+    neg_inf = float("-inf")
+    for start in range(0, rows, chunk_rows):
+        end = min(start + chunk_rows, rows)
+        scores = logits[start:end]
+        row_lengths = lengths[start:end]
+        counts = torch.minimum(row_lengths, torch.full_like(row_lengths, k))
+        selected_chunks = [output[start:end] for output in outputs]
+        valid_chunks = []
+        for selected in selected_chunks:
+            valid = selected >= 0
+            valid_chunks.append(valid)
+            assert bool((selected >= -1).all()), (start, selected)
+            assert torch.equal(valid.sum(dim=1), counts), (
+                start,
+                row_lengths,
+                selected,
+            )
+            assert torch.equal((selected == -1).sum(dim=1), k - counts), (
+                start,
+                row_lengths,
+                selected,
+            )
+            assert bool(((~valid) | (selected < row_lengths[:, None])).all()), (
+                start,
+                row_lengths,
+                selected,
+            )
+            sorted_selected = selected.sort(dim=1).values
+            duplicate = (sorted_selected[:, 1:] == sorted_selected[:, :-1]) & (
+                sorted_selected[:, 1:] >= 0
+            )
+            assert not bool(duplicate.any()), (start, row_lengths, selected)
+        if k_eff == 0:
+            continue
+        masked_scores = torch.where(
+            columns < row_lengths[:, None],
+            scores,
+            torch.full_like(scores, neg_inf),
+        )
+        expected_values = torch.topk(masked_scores, k_eff, dim=1).values
+        expected_values = expected_values.sort(dim=1).values
+        if k_eff < k:
+            expected_values = (
+                torch.cat(
+                    [
+                        expected_values.new_full(
+                            (end - start, k - k_eff),
+                            neg_inf,
+                        ),
+                        expected_values,
+                    ],
+                    dim=1,
+                )
+                .sort(dim=1)
+                .values
+            )
+        selected_values = []
+        for selected, valid in zip(selected_chunks, valid_chunks):
+            values = scores.gather(1, selected.clamp_min(0).long())
+            values = (
+                torch.where(
+                    valid,
+                    values,
+                    torch.full_like(values, neg_inf),
+                )
+                .sort(dim=1)
+                .values
+            )
+            selected_values.append(values)
+        if len(selected_values) == 1:
+            comparison_values = selected_values[0]
+        else:
+            comparison_values = torch.cat(selected_values, dim=0)
+            expected_values = expected_values.repeat(len(selected_values), 1)
+        torch.testing.assert_close(
+            comparison_values, expected_values, rtol=rtol, atol=atol
+        )
+
+
 def assert_selection(logits, visible, output, *, rtol=2e-4, atol=2e-3):
     """Check count, range, uniqueness, padding and the selected score multiset."""
-    k = output.shape[1]
-    lengths = visible.cpu().tolist()
-    for row, length in enumerate(lengths):
-        selected = output[row]
-        valid = selected[selected >= 0].long()
-        count = min(length, k)
-        assert valid.numel() == count, (row, length, selected)
-        assert (selected >= -1).all(), (row, selected)
-        assert (valid < length).all(), (row, valid, length)
-        assert valid.unique().numel() == count, (row, valid)
-        assert (selected == -1).sum().item() == k - count
-        if count:
-            actual = logits[row, valid].sort().values
-            expected = logits[row, :length].topk(count).values.sort().values
-            torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
+    _assert_selection_outputs(logits, visible, (output,), rtol=rtol, atol=atol)
 
 
 def assert_upstream_selection(logits, visible, output, *, dtype, head_dim=128):
@@ -553,20 +631,20 @@ def _assert_matches(actual, expected, case) -> None:
     """Check selection values, valid counts, unique indices and -1 padding."""
     scores = case.reference_scores()
     dtype, dim = case.q.dtype, case.q.shape[-1]
-    for output in (actual, expected):
-        if case.fixture in ("upstream_prefill", "upstream_split", "no_complete_blocks"):
+    if case.fixture in ("upstream_prefill", "upstream_split", "no_complete_blocks"):
+        for output in (actual, expected):
             assert_upstream_selection(
                 scores, case.visible_blocks, output, dtype=dtype, head_dim=dim
             )
-        else:
-            fp8 = dtype == torch.float8_e4m3fn
-            assert_selection(
-                scores,
-                case.visible_blocks,
-                output,
-                rtol=FP8_RTOL if fp8 else BF16_RTOL,
-                atol=FP8_ATOL_PER_SQRT_DIM * dim**0.5 if fp8 else BF16_ATOL,
-            )
+    else:
+        fp8 = dtype == torch.float8_e4m3fn
+        _assert_selection_outputs(
+            scores,
+            case.visible_blocks,
+            (actual, expected),
+            rtol=FP8_RTOL if fp8 else BF16_RTOL,
+            atol=FP8_ATOL_PER_SQRT_DIM * dim**0.5 if fp8 else BF16_ATOL,
+        )
     assert_native_selection(
         scores, case.visible_blocks, actual, expected, dtype=dtype, head_dim=dim
     )
@@ -849,6 +927,8 @@ def test_qsa_select_paged_prefill_matches_torch_reference(
 def test_qsa_select_paged_prefill_matches_vllm(
     accelerator, monkeypatch, settings, dtype, _ppu_caps
 ) -> None:
+    if flaggems_vllm.vendor_name == "metax" and dtype == torch.float8_e4m3fn:
+        pytest.skip("MetaX vllm_metax FP8 baseline mma_kernel cannot compile")
     reference = vllm_reference()
     case = _case(settings, dtype, monkeypatch)
     # Native vLLM scores every nonempty batch, including select-all inputs.
