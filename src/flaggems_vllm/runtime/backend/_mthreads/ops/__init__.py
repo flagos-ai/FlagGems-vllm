@@ -110,10 +110,6 @@ from flaggems_vllm.runtime.backend._mthreads.ops.megagate import (
     create_megagate_context,
     megagate,
 )
-from flaggems_vllm.runtime.backend._mthreads.ops.megamhc import (
-    create_mega_mhc_context,
-    mega_mhc,
-)
 from flaggems_vllm.runtime.backend._mthreads.ops.mhc_pre_broadcast import (
     mhc_pre_broadcast,
 )
@@ -165,6 +161,8 @@ from flaggems_vllm.runtime.backend._mthreads.ops.w8a8_block_matmul import (
 from flaggems_vllm.runtime.backend._mthreads.ops.watermark import (
     draft_watermarking_mask,
 )
+
+from .megamhc import create_mega_mhc_context, mega_mhc
 
 try:
     import triton.experimental.tle as tle_api
