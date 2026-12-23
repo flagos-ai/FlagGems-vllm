@@ -439,6 +439,7 @@ def select_candidate_blocks_cooperative(
             scratch buffer (expecting the old `cooperative_topk`-based
             implementation) don't break.
     """
+    logger.debug("GEMS_THEAD SELECT_CANDIDATE_BLOCKS_COOPERATIVE")
     _check_inputs(logits, row_ends, block_size, out)
     rows, width = logits.shape
     k = out.shape[1]
