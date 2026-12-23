@@ -210,14 +210,24 @@ def _use_sample_path(logits, num_rows, stride1, top_k):
 
 
 def top_k_per_row_decode(
-    logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
+    logits,
+    next_n,
+    seq_lens,
+    indices,
+    num_rows,
+    stride0,
+    stride1,
+    top_k,
+    *,
+    mask_negative_infinity=False,
 ):
+    logger.debug("GEMS_METAX TOP_K_PER_ROW_DECODE")
     block_size = None
     merge_block_size = None
     blocks_per_row = None
     num_stages = None
     num_stages_merge = None
-    if ensure_tle():
+    if not mask_negative_infinity and ensure_tle():
         if _use_sample_path(logits, num_rows, stride1, top_k):
             _prefill_generic.top_k_per_row_sampled(
                 logits,
@@ -245,6 +255,7 @@ def top_k_per_row_decode(
         stride0,
         stride1,
         top_k,
+        mask_negative_infinity=mask_negative_infinity,
         block_size=block_size,
         merge_block_size=merge_block_size,
         blocks_per_row=blocks_per_row,
