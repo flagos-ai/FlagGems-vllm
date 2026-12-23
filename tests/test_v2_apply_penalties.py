@@ -136,7 +136,7 @@ def _sampling_device():
         return flaggems_vllm, torch.device("npu", torch.npu.current_device())
     if flaggems_vllm.vendor_name == "kunlunxin":
         return flaggems_vllm, torch.device("cuda", torch.cuda.current_device())
-    pytest.skip("Ascend, Kunlunxin or Enflame required")
+    pytest.skip("Ascend or Kunlunxin required")
 
 
 @pytest.mark.v2_apply_penalties

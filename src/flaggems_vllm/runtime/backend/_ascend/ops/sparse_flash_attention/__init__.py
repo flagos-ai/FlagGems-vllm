@@ -872,6 +872,11 @@ def _launch_tiled_attention(ctx, plan, outputs):
         NUM_CORES=plan.num_vector_cores,
         **gather_kwargs,
     )
+    # Keep each AIV sub-block on 8 rows (32-byte aligned in FP32) when
+    # HEAD_BLOCK is 16; CANN 9.2.1's default 2x vector loop split cuts it
+    # to 4-row tiles and triggers scalar fallback on AIV.
+    if plan.gathered_head_block <= cfg.SMALL_QUERY_HEAD_BLOCK:
+        attention_kwargs["tile_mix_vector_loop"] = 1
     _sfa_tiled_attention[plan.num_programs,](
         ctx.query,
         ctx.query_rope,

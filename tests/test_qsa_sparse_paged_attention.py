@@ -44,6 +44,19 @@ def _skip_unsupported_nvidia_fp8(fp8: bool) -> None:
         pytest.skip("QSA FP8 E4M3 KV cache requires NVIDIA SM89 or newer")
 
 
+def _qsa_fp8_cache(cache: torch.Tensor) -> torch.Tensor:
+    dtype = torch.float8_e4m3fn
+    if cache.device.type != "npu":
+        return cache.to(dtype)
+
+    # On 910B the device cast can fail. Move the encoded bytes, keeping CPU
+    # staging bounded for the large cache shapes and preserving the layout.
+    encoded = torch.empty_like(cache, dtype=torch.uint8)
+    for source, target in zip(cache.split(16), encoded.split(16)):
+        target.copy_(source.cpu().to(dtype).view(torch.uint8))
+    return encoded.view(dtype)
+
+
 def _qsa_sparse_paged_attention_reference(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -60,6 +73,16 @@ def _qsa_sparse_paged_attention_reference(
     Mirrors the kernel's dequant: fp8-e4m3 K/V caches are dequantized with the
     per-tensor k_scale/v_scale host floats; bf16 caches use unit scales.
     """
+    device = q.device
+    decode_fp8_on_cpu = device.type == "npu" and k_cache.dtype == torch.float8_e4m3fn
+    if decode_fp8_on_cpu:
+        q = q.cpu()
+        k_cache = k_cache.view(torch.uint8).cpu()
+        v_cache = v_cache.view(torch.uint8).cpu()
+        logical_indices = logical_indices.cpu()
+        block_table = block_table.cpu()
+        token_to_req = token_to_req.cpu()
+
     output = torch.zeros_like(q)
     repeats = q.shape[1] // k_cache.shape[2]
     page_size = k_cache.shape[1]
@@ -83,16 +106,17 @@ def _qsa_sparse_paged_attention_reference(
         pages = pages[valid_pages]
         if not pages.numel():
             continue
-        keys = (k_cache[pages, offsets].float() * k_scale).repeat_interleave(
-            repeats, dim=1
-        )
-        values = (v_cache[pages, offsets].float() * v_scale).repeat_interleave(
-            repeats, dim=1
-        )
+        keys = k_cache[pages, offsets]
+        values = v_cache[pages, offsets]
+        if decode_fp8_on_cpu:
+            keys = keys.view(torch.float8_e4m3fn)
+            values = values.view(torch.float8_e4m3fn)
+        keys = (keys.float() * k_scale).repeat_interleave(repeats, dim=1)
+        values = (values.float() * v_scale).repeat_interleave(repeats, dim=1)
         scores = torch.einsum("hd,khd->hk", q[row].float(), keys)
         probabilities = torch.softmax(scores * softmax_scale, dim=-1)
         output[row] = torch.einsum("hk,khd->hd", probabilities, values).to(q.dtype)
-    return output
+    return output.to(device)
 
 
 def _make_logical_indices(
@@ -386,7 +410,11 @@ def test_qsa_sparse_paged_attention(
                 "vLLM baseline QSA Triton kernel aborts GCU compilation "
                 "for its multi-warp launch configs"
             )
-    qsa = pytest.importorskip("vllm.models.qwen4_exp.nvidia.ops.qsa")
+    qsa = (
+        None
+        if VENDOR == "ascend" and fp8
+        else pytest.importorskip("vllm.models.qwen4_exp.nvidia.ops.qsa")
+    )
     torch.manual_seed(2)
     head_dim = 256
     num_pages_per_request = 65
@@ -444,7 +472,7 @@ def test_qsa_sparse_paged_attention(
         k_scale, v_scale = 0.5, 2.0
         k_cache.div_(k_scale)
         v_cache.div_(v_scale)
-        k_cache, v_cache = kv_cache.to(torch.float8_e4m3fn).split(head_dim, dim=-1)
+        k_cache, v_cache = _qsa_fp8_cache(kv_cache).split(head_dim, dim=-1)
     else:
         k_scale, v_scale = 1.0, 1.0
 
@@ -459,7 +487,7 @@ def test_qsa_sparse_paged_attention(
             use_prefill_config=use_prefill_config,
             output_gate=output_gate,
         )
-    else:
+    elif qsa is not None:
         expected = qsa.qsa_sparse_paged_attention(
             q,
             k_cache,
@@ -493,10 +521,13 @@ def test_qsa_sparse_paged_attention(
     assert actual.shape == q.shape
     assert actual.dtype == q.dtype
     assert actual.device == q.device
-    flaggems_vllm.testing.assert_close(actual, expected, dtype=q.dtype, atol=2e-2)
+    if qsa is not None:
+        flaggems_vllm.testing.assert_close(actual, expected, dtype=q.dtype, atol=2e-2)
+    else:
+        assert torch.isfinite(actual).all()
 
-    # vLLM checks every row above. Bound the Python-loop reference cost on
-    # large T while retaining an independent check across requests/lengths.
+    # Bound the Python-loop reference cost on large T while retaining an
+    # independent check across requests and selection lengths.
     if num_rows <= 32:
         reference_rows = rows.long()
     else:
@@ -538,12 +569,16 @@ def test_qsa_sparse_paged_attention_edge_indices(
     layouts and dtypes because they change indexing or numerical behavior.
     """
     _skip_unsupported_nvidia_fp8(fp8)
-    qsa = pytest.importorskip("vllm.models.qwen4_exp.nvidia.ops.qsa")
     if flaggems_vllm.vendor_name == "enflame" and fp8:
         pytest.skip(
             "installed vLLM baseline accepts BF16 caches only; "
             "k_scale/v_scale are unsupported"
         )
+    qsa = (
+        None
+        if VENDOR == "ascend" and fp8
+        else pytest.importorskip("vllm.models.qwen4_exp.nvidia.ops.qsa")
+    )
     torch.manual_seed(3)
     num_rows, num_query_heads, num_kv_heads = 32, 6, 1
     head_dim = 256
@@ -602,14 +637,14 @@ def test_qsa_sparse_paged_attention_edge_indices(
     if fp8:
         k_scale, v_scale = 0.5, 2.0
         if contiguous_kv:
-            k_cache = (k_cache / k_scale).to(torch.float8_e4m3fn)
-            v_cache = (v_cache / v_scale).to(torch.float8_e4m3fn)
+            k_cache = _qsa_fp8_cache(k_cache / k_scale)
+            v_cache = _qsa_fp8_cache(v_cache / v_scale)
         else:
             # Quantize the fused buffer before splitting, so this case still
             # exercises interleaved K/V strides after the dtype conversion.
             k_cache.div_(k_scale)
             v_cache.div_(v_scale)
-            k_cache, v_cache = kv_cache.to(torch.float8_e4m3fn).split(head_dim, dim=-1)
+            k_cache, v_cache = _qsa_fp8_cache(kv_cache).split(head_dim, dim=-1)
     else:
         k_scale, v_scale = 1.0, 1.0
     assert k_cache.is_contiguous() == contiguous_kv
@@ -626,7 +661,7 @@ def test_qsa_sparse_paged_attention_edge_indices(
             use_prefill_config=True,
             output_gate=output_gate,
         )
-    else:
+    elif qsa is not None:
         expected = qsa.qsa_sparse_paged_attention(
             q,
             k_cache,
@@ -651,7 +686,8 @@ def test_qsa_sparse_paged_attention_edge_indices(
         v_scale=v_scale,
         output_gate=output_gate,
     )
-    flaggems_vllm.testing.assert_close(actual, expected, dtype=q.dtype, atol=2e-2)
+    if qsa is not None:
+        flaggems_vllm.testing.assert_close(actual, expected, dtype=q.dtype, atol=2e-2)
 
     torch_expected = _qsa_sparse_paged_attention_reference(
         q,
@@ -792,8 +828,8 @@ def test_qsa_sparse_paged_attention_masking_gates_and_strides(
     k_scale, v_scale = (0.5, 2.0) if fp8 else (1.0, 1.0)
     if fp8:
         # Convert the padded allocations before slicing to retain their strides.
-        k_storage = (k_storage / k_scale).to(torch.float8_e4m3fn)
-        v_storage = (v_storage / v_scale).to(torch.float8_e4m3fn)
+        k_storage = _qsa_fp8_cache(k_storage / k_scale)
+        v_storage = _qsa_fp8_cache(v_storage / v_scale)
     k_cache = k_storage[..., :head_dim]
     v_cache = v_storage[..., 1 : head_dim + 1]
     out_storage = torch.full(

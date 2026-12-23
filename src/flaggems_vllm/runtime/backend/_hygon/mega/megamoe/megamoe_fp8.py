@@ -924,9 +924,7 @@ class HygonFP8MegaMoEWorkspace:
         if key not in self._persistent_launchers:
             raise RuntimeError("collectively warm up this signature before first use")
         stream = torch.cuda.current_stream(self.device).cuda_stream
-        (prep, main, prep_constants, main_constants), _ = self._persistent_launchers[
-            key
-        ]
+        (prep, main, prep_params, main_params), _ = self._persistent_launchers[key]
         prep_tail, main_tail = self._call_args[key]
         prep(
             hidden,
@@ -934,10 +932,10 @@ class HygonFP8MegaMoEWorkspace:
             topk_weights,
             place,
             *prep_tail,
-            *prep_constants,
+            *prep_params,
             stream=stream,
         )
-        main(w1, s1, w2, s2, *main_tail, *main_constants, stream=stream)
+        main(w1, s1, w2, s2, *main_tail, *main_params, stream=stream)
 
     def _warmup_persistent(self, key, args_prep, args_main):
         group = self._slab.group
@@ -949,14 +947,19 @@ class HygonFP8MegaMoEWorkspace:
         try:
             if any(tensor.data_ptr() % 16 for tensor in (*args_prep, *args_main)):
                 raise ValueError("FP8 MegaMoE requires 16-byte-aligned bases")
-            prep_constants = dict(HAS_PLACEMENT=key[1], ADVANCE_EPOCH=True)
+            # The bound launcher takes both runtime scalars and constexprs
+            # in signature order. Only the tile/layout choices specialize.
+            prep_params = dict(
+                HAS_PLACEMENT=key[1],
+                ADVANCE_EPOCH=True,
+                ROWS=self.tokens,
+                MAX_BLOCKS=self._block_input_ready.numel(),
+            )
             if self._mask_words:
                 prep_kernel = _prepare_bitmap_dispatch
-                prep_constants.update(
+                prep_params.update(
                     PE=self.rank,
-                    ROWS=self.tokens,
                     TILE_E=16,
-                    MAX_BLOCKS=self._block_input_ready.numel(),
                     RING_SLOTS=self._ring_slots,
                     NCTA=ncta,
                 )
@@ -967,21 +970,21 @@ class HygonFP8MegaMoEWorkspace:
                 )
             else:
                 prep_kernel = _prepare_routed_dispatch
-                prep_constants.update(
-                    ROWS=self.tokens,
+                prep_params.update(
                     PE=self.rank,
-                    MAX_BLOCKS=self._block_input_ready.numel(),
                     RING_SLOTS=self._ring_slots,
                 )
                 prep_grid = (self.tokens + triton.cdiv(self.tokens * _TOP_K, 128), 1, 1)
-            main_constants = dict(
+            main_params = dict(
                 PE=self.rank,
                 WORLD=_WORLD,
                 WORLD_POW2=8,
                 NCTA=ncta,
                 LIMIT=_MAX_SPINS,
                 TOKENS=self.tokens,
-                RANK_SLOTS=self.tokens * _TOP_K,
+                COMPACT=bool(self._mask_words),
+                BITMAP_STRIDE=triton.next_power_of_2(max(1, self._mask_words)),
+                WHOLE_TOKEN=self.tokens >= ncta,
                 E=_LOCAL_EXPERTS,
                 EXPERTS=_EXPERTS,
                 EPAD=64,
@@ -1001,7 +1004,7 @@ class HygonFP8MegaMoEWorkspace:
             )
             with _disable_hcu_buffer_ops():
                 prep = prep_kernel.warmup(
-                    *args_prep, grid=prep_grid, num_warps=4, **prep_constants
+                    *args_prep, grid=prep_grid, num_warps=4, **prep_params
                 )
                 main = _persistent_fp8_megamoe.warmup(
                     *args_main,
@@ -1011,7 +1014,7 @@ class HygonFP8MegaMoEWorkspace:
                     launch_cooperative_grid=False,
                     kpack=2,
                     sched_latency="mmac5-ds10",
-                    **main_constants,
+                    **main_params,
                 )
                 if hasattr(prep, "result"):
                     prep = prep.result()
@@ -1021,11 +1024,11 @@ class HygonFP8MegaMoEWorkspace:
                 prep[prep_grid],
                 main[main_grid],
                 tuple(
-                    prep_constants[name]
+                    prep_params[name]
                     for name in prep_kernel.arg_names[len(args_prep) :]
                 ),
                 tuple(
-                    main_constants[name]
+                    main_params[name]
                     for name in _persistent_fp8_megamoe.arg_names[len(args_main) :]
                 ),
             )
@@ -1252,7 +1255,10 @@ def _cta_atomic_load_gpu(ptr):
     return out
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["ROWS", "MAX_BLOCKS"],
+    do_not_specialize_on_alignment=["ROWS", "MAX_BLOCKS"],
+)
 def _prepare_routed_dispatch(
     hidden,
     topk_ids,
@@ -1276,9 +1282,9 @@ def _prepare_routed_dispatch(
     w2_block_done,
     HAS_PLACEMENT: tl.constexpr,
     ADVANCE_EPOCH: tl.constexpr,
-    ROWS: tl.constexpr,
+    ROWS,
     PE: tl.constexpr,
-    MAX_BLOCKS: tl.constexpr,
+    MAX_BLOCKS,
     RING_SLOTS: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -1371,7 +1377,10 @@ def _prepare_routed_dispatch(
             )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["ROWS", "MAX_BLOCKS"],
+    do_not_specialize_on_alignment=["ROWS", "MAX_BLOCKS"],
+)
 def _prepare_bitmap_dispatch(
     hidden,
     topk_ids,
@@ -1392,13 +1401,13 @@ def _prepare_bitmap_dispatch(
     ring_retired,
     w1_mask,
     w2_block_done,
-    MAX_BLOCKS: tl.constexpr,
+    MAX_BLOCKS,
     RING_SLOTS: tl.constexpr,
     NCTA: tl.constexpr,
     PE: tl.constexpr,
     HAS_PLACEMENT: tl.constexpr,
     ADVANCE_EPOCH: tl.constexpr,
-    ROWS: tl.constexpr,
+    ROWS,
     TILE_E: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -1424,7 +1433,7 @@ def _prepare_bitmap_dispatch(
         )
     else:
         if not bad_epoch:
-            words: tl.constexpr = triton.cdiv(ROWS * 6, 32)
+            words = (ROWS * 6 + 31) // 32
             job = pid - ROWS
             experts = (job // words) * TILE_E + tl.arange(0, TILE_E)
             word = job % words
@@ -1602,7 +1611,7 @@ def _arrival_combine_1d(
     active_ids,
     mixing,
     output,
-    TOKENS: tl.constexpr,
+    TOKENS,
     H: tl.constexpr,
     TOP: tl.constexpr,
     EXPERTS: tl.constexpr,
@@ -1682,7 +1691,7 @@ def _arrival_combine_1d(
                         cols = tile * N + tl.arange(0, N)
                         tl.store(output + row * H + cols, float("nan"), cols < H)
     else:
-        total_combine: tl.constexpr = TOKENS * tiles
+        total_combine = TOKENS * tiles
         c_more = tl.full((), True, tl.int1)
         while c_more:
             cjob = _cta_atomic_add(combine_ticket, 1)
@@ -1755,7 +1764,7 @@ def _arrival_combine_1d(
 
 
 @triton.jit
-def _fill_output_nan(output, TOKENS: tl.constexpr, H: tl.constexpr, N: tl.constexpr):
+def _fill_output_nan(output, TOKENS, H: tl.constexpr, N: tl.constexpr):
     tiles: tl.constexpr = (H + N - 1) // N
     for job in range(tl.program_id(0), TOKENS * tiles, tl.num_programs(0)):
         row, tile = job // tiles, job % tiles
@@ -1818,7 +1827,7 @@ def _role_gather_source_tile(
     a1,
     a1_scale,
     WORLD: tl.constexpr,
-    SLOTS: tl.constexpr,
+    SLOTS,
     M: tl.constexpr,
     H: tl.constexpr,
     TOP: tl.constexpr,
@@ -1985,7 +1994,10 @@ def _fast_rcp_f32(x):
     )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["TOKENS"],
+    do_not_specialize_on_alignment=["TOKENS"],
+)
 def _persistent_fp8_megamoe(
     w1,
     s1,
@@ -2033,8 +2045,10 @@ def _persistent_fp8_megamoe(
     WORLD_POW2: tl.constexpr,
     NCTA: tl.constexpr,
     LIMIT: tl.constexpr,
-    TOKENS: tl.constexpr,
-    RANK_SLOTS: tl.constexpr,
+    TOKENS,
+    COMPACT: tl.constexpr,
+    BITMAP_STRIDE: tl.constexpr,
+    WHOLE_TOKEN: tl.constexpr,
     E: tl.constexpr,
     EXPERTS: tl.constexpr,
     EPAD: tl.constexpr,
@@ -2061,7 +2075,7 @@ def _persistent_fp8_megamoe(
     JOBS: tl.constexpr = GROUPS * PIECES
     EARLY_W2: tl.constexpr = 112 if GROUP == 384 else 64
     FULL: tl.constexpr = (1 << GROUPS) - 1
-    COMPACT: tl.constexpr = GROUP == 128 and RANK_SLOTS <= 256
+    RANK_SLOTS = TOKENS * TOP
     tl.static_assert(GROUP % 128 == 0 and I % GROUP == 0 and GROUPS < 32)
     epoch = tl.load(epoch_ptr)
     if (epoch <= 0) | (tl.load(status) != 0):
@@ -2182,8 +2196,8 @@ def _persistent_fp8_megamoe(
 
     if COMPACT:
         # Dynamic work-stealing route bitmap unpack: even 1 resident CTA finishes all E experts.
-        words: tl.constexpr = triton.cdiv(RANK_SLOTS, 32)
-        stride: tl.constexpr = triton.next_power_of_2(words)
+        words = (RANK_SLOTS + 31) // 32
+        stride: tl.constexpr = BITMAP_STRIDE
         indices = tl.arange(0, WORLD * stride)
         src = indices // stride
         windex = indices % stride
@@ -2348,7 +2362,7 @@ def _persistent_fp8_megamoe(
                 group = group // PIECES
                 slot = block % RING_SLOTS
                 generation = block // RING_SLOTS + 1
-                if M == 16 and GROUP == 128 and RANK_SLOTS <= 256:
+                if M == 16 and COMPACT:
                     running = _role_wait(input_ready + block, epoch, status, LIMIT)
                 else:
                     running = _role_wait(ring_ready + slot, generation, status, LIMIT)
@@ -2502,7 +2516,7 @@ def _persistent_fp8_megamoe(
                         tl.store(a2_scale + rows * GROUPS + group, peak * (1.0 / 448.0))
                     if group_ready:
                         tl.debug_barrier()
-                        if M == 16 and GROUP == 128 and RANK_SLOTS <= 256:
+                        if M == 16 and COMPACT:
                             tl.atomic_xchg(
                                 w1_piece_mask + block * GROUPS + group,
                                 epoch,
@@ -2517,7 +2531,7 @@ def _persistent_fp8_megamoe(
                         if consumed & bit:
                             tl.atomic_or(status, 4, sem="acq_rel", scope="sys")
                         if ((consumed | bit) == FULL) & ((consumed & bit) == 0):
-                            if M == 16 and GROUP == 128 and RANK_SLOTS <= 256:
+                            if M == 16 and COMPACT:
                                 tl.atomic_xchg(
                                     block_retired + block,
                                     epoch,
@@ -2596,7 +2610,7 @@ def _persistent_fp8_megamoe(
                 c_off = ticket_in_expert - c_id * (8 * panels)
                 block = c_base + c_off % c_len
                 panel = c_off // c_len
-            if M == 16 and GROUP == 128 and RANK_SLOTS <= 256:
+            if M == 16 and COMPACT:
                 running = _acquire_route_groups(
                     w1_piece_mask, block, epoch, status, LIMIT
                 )
@@ -2710,7 +2724,7 @@ def _persistent_fp8_megamoe(
         EXPERTS,
         COMBINE_WIDTH,
         OUTPUT_SCALE,
-        WHOLE_TOKEN=(TOKENS >= NCTA),
+        WHOLE_TOKEN=WHOLE_TOKEN,
     )
 
 
@@ -2728,7 +2742,7 @@ def _w2_return_tile(
     w,
     w_scale,
     peers,
-    RANK_SLOTS: tl.constexpr,
+    RANK_SLOTS,
     H: tl.constexpr,
     I: tl.constexpr,
     GROUP: tl.constexpr,
@@ -2739,7 +2753,7 @@ def _w2_return_tile(
 ):
     groups: tl.constexpr = I // GROUP
     tiles: tl.constexpr = H // N
-    capacity: tl.constexpr = RANK_SLOTS * 8
+    capacity = RANK_SLOTS * 8
     tl.static_assert(K == 128 and N == 128 and groups % 2 == 0)
     lane = tl.arange(0, COMPUTE_M)
     rows = storage_begin + lane

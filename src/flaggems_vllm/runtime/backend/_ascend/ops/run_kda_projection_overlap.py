@@ -124,7 +124,17 @@ def _reduce_split_k(
     tl.store(Out + i, total, i < SIZE)
 
 
-def _split_k_projection(x, weight, out, mode):
+# Native 910B4 FP32 reduction groups by (K, N) for M=16. With shared
+# hidden states, vmap folds two QKVG weights into K=2*6144 in backward.
+_SPLIT_K_CORES = {
+    (6144, 8): 10,
+    (6144, 16): 10,
+    (6144, 32): 11,
+    (12288, 32): 17,
+}
+
+
+def _split_k_projection(x, weight, out, mode, cores):
     # The 910B4 rounds each 192-column cube product to FP32, then adds
     # consecutive panels within each core before summing the cores in order.
     m, k = x.shape
@@ -151,7 +161,7 @@ def _split_k_projection(x, weight, out, mode):
         0,
     )
     _reduce_split_k[(triton.cdiv(m * n, 128),)](
-        partials, out, m * n, panels, 11 if n == 32 else 10, 128
+        partials, out, m * n, panels, cores, 128
     )
     return out
 
@@ -388,12 +398,12 @@ def _real_projection(x, weight, *, skinny=False):
         elif (
             x.dtype == torch.float32
             and m == 16
-            and k == 6144
-            and n in (8, 16, 32)
             and weight.stride(-2) == 1
             and mode in (0, 3)
         ):
-            return _split_k_projection(x, weight, out, mode)
+            cores = _SPLIT_K_CORES.get((k, n))
+            if cores is not None:
+                return _split_k_projection(x, weight, out, mode, cores)
     _cube_projection[(triton.cdiv(m, bm), triton.cdiv(n, bn), batch)](
         x,
         weight,

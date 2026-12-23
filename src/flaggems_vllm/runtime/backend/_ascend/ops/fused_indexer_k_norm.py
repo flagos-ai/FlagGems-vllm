@@ -9,6 +9,14 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
+from flaggems_vllm.utils.triton_version_utils import has_tle_range_loop_vectorize
+
+_HAS_TLE_RANGE_LOOP_VECTORIZE = has_tle_range_loop_vectorize()
+
+if _HAS_TLE_RANGE_LOOP_VECTORIZE:
+    import triton.experimental.tle.language as tle
+else:
+    tle = None
 
 try:
     _FLAGTREE_VERSION = version("flagtree")
@@ -39,6 +47,44 @@ def _shared_tile_block_m(rows):
     return 128
 
 
+@triton.jit
+def _normalize_indexer_k_row(
+    X,
+    Y,
+    weight,
+    bias,
+    row,
+    cols,
+    D: tl.constexpr,
+    STRIDE_XM,
+    STRIDE_XD,
+    EPS,
+    NO_MASK: tl.constexpr,
+):
+    if NO_MASK:
+        values = tl.load(X + row * STRIDE_XM + cols * STRIDE_XD).to(tl.float32)
+    else:
+        values = tl.load(
+            X + row * STRIDE_XM + cols * STRIDE_XD,
+            mask=cols < D,
+            other=0.0,
+        ).to(tl.float32)
+
+    mean = tl.sum(values / D)
+    if NO_MASK:
+        centered = values - mean
+    else:
+        centered = tl.where(cols < D, values - mean, 0.0)
+    variance = tl.sum(centered * centered) / D
+    rstd = tl.rsqrt(variance + EPS)
+    result = centered * rstd
+    result = result * weight + bias
+    if NO_MASK:
+        tl.store(Y + row * D + cols, result)
+    else:
+        tl.store(Y + row * D + cols, result, mask=cols < D)
+
+
 # ------------------------------------------------------------------
 # Kernel
 # ------------------------------------------------------------------
@@ -58,6 +104,8 @@ def _ascend_fused_indexer_k_norm_kernel(
     ROWS_PER_BLOCK: tl.constexpr,
     NO_MASK: tl.constexpr,
     BLOCK_M: tl.constexpr,  # dummy; NPU backend requires this parameter
+    VF: tl.constexpr = 1,
+    USE_TLE_RANGE: tl.constexpr = False,
 ):
     BLOCK_D: tl.constexpr = triton.next_power_of_2(D)
     row_start = tl.program_id(0).to(tl.int64) * ROWS_PER_BLOCK
@@ -70,31 +118,41 @@ def _ascend_fused_indexer_k_norm_kernel(
         weight = tl.load(W + cols * STRIDE_W, mask=cols < D, other=0.0)
         bias = tl.load(B + cols * STRIDE_B, mask=cols < D, other=0.0)
 
-    for r in range(ROWS_PER_BLOCK):
-        row = row_start + r
-        if row < M:
-            if NO_MASK:
-                values = tl.load(X + row * STRIDE_XM + cols * STRIDE_XD).to(tl.float32)
-            else:
-                values = tl.load(
-                    X + row * STRIDE_XM + cols * STRIDE_XD,
-                    mask=cols < D,
-                    other=0.0,
-                ).to(tl.float32)
-
-            mean = tl.sum(values / D)
-            if NO_MASK:
-                centered = values - mean
-            else:
-                centered = tl.where(cols < D, values - mean, 0.0)
-            variance = tl.sum(centered * centered) / D
-            rstd = tl.rsqrt(variance + EPS)
-            result = centered * rstd
-            result = result * weight + bias
-            if NO_MASK:
-                tl.store(Y + row * D + cols, result)
-            else:
-                tl.store(Y + row * D + cols, result, mask=cols < D)
+    if USE_TLE_RANGE:
+        # Bound the loop by valid rows so its body has no row-dependent branch.
+        valid_rows = tl.minimum(ROWS_PER_BLOCK, M - row_start)
+        for r in tle.range(0, valid_rows, loop_vectorize_factor=VF):
+            row = row_start + r
+            _normalize_indexer_k_row(
+                X,
+                Y,
+                weight,
+                bias,
+                row,
+                cols,
+                D,
+                STRIDE_XM,
+                STRIDE_XD,
+                EPS,
+                NO_MASK,
+            )
+    else:
+        for r in range(ROWS_PER_BLOCK):
+            row = row_start + r
+            if row < M:
+                _normalize_indexer_k_row(
+                    X,
+                    Y,
+                    weight,
+                    bias,
+                    row,
+                    cols,
+                    D,
+                    STRIDE_XM,
+                    STRIDE_XD,
+                    EPS,
+                    NO_MASK,
+                )
 
 
 # ------------------------------------------------------------------
@@ -146,6 +204,8 @@ def _launch_ascend(x, weight, bias, out, eps):
         ROWS_PER_BLOCK=rpb,
         NO_MASK=no_mask,
         BLOCK_M=1,
+        VF=2 if rows >= 8 else 1,
+        USE_TLE_RANGE=_HAS_TLE_RANGE_LOOP_VECTORIZE,
         num_warps=2,
         num_stages=1,
     )
