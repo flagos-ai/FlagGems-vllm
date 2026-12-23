@@ -197,6 +197,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.scaled_int8_quant import scaled_in
 from flaggems_vllm.runtime.backend._hygon.ops.scatter_conv_state import (
     scatter_conv_state,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.select_candidate_blocks_cooperative import (
+    select_candidate_blocks_cooperative,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.silu_and_mul_quant import (
     silu_and_mul_quant,
     silu_and_mul_quant_out,
@@ -316,6 +319,7 @@ __all__ = [
     "run_kda_projection_overlap",
     "scaled_int8_quant",
     "scatter_conv_state",
+    "select_candidate_blocks_cooperative",
     "silu_and_mul_quant",
     "silu_and_mul_quant_out",
     "silu_mul_per_token_group_quant_fp8_colmajor",
