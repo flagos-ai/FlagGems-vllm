@@ -62,6 +62,8 @@ jobs:
       has_non_nvidia_backends: ${{ steps.select-backends.outputs.has_backends }}
       container_matrix: ${{ steps.select-ci-backends.outputs.matrix }}
       has_container_backends: ${{ steps.select-ci-backends.outputs.has_backends }}
+      backend_matrix: ${{ steps.merge-backend-matrix.outputs.matrix }}
+      has_backends: ${{ steps.merge-backend-matrix.outputs.has_backends }}
     # The label lookup and base-branch config fetch use pull-requests: read
     # and contents: read. Fork PR tokens are read-only either way.
     permissions:
@@ -318,6 +320,56 @@ jobs:
           fi
           python tools/select_ci_backends.py "${args[@]}" | tee -a "${GITHUB_OUTPUT}"
 
+      # Merge bare-runner backends and container-based vendor platforms into one
+      # unified matrix so unittest.yaml runs a single `backend-tests` job,
+      # matching FlagGems' naming and avoiding a skipped placeholder row.
+      - id: merge-backend-matrix
+        name: merge unified backend matrix
+        shell: bash
+        env:
+          BARE_MATRIX: ${{ steps.select-backends.outputs.matrix }}
+          CONTAINER_MATRIX: ${{ steps.select-ci-backends.outputs.matrix }}
+        run: |
+          python3 - <<'PY' >> "${GITHUB_OUTPUT}"
+          import json, os
+
+          bare = json.loads(os.environ.get("BARE_MATRIX") or '{"include":[]}')
+          cont = json.loads(os.environ.get("CONTAINER_MATRIX") or '{"include":[]}')
+          include = []
+          for entry in bare.get("include", []):
+              include.append(
+                  {
+                      "platform": "",
+                      "backend": entry["backend"],
+                      "runner_labels_json": json.dumps([entry["runner_label"]], separators=(",", ":")),
+                      "container_json": '""',
+                      "install_with_setup_sh": False,
+                      "test_env": "{}",
+                      "gpu_check_script": entry.get("gpu_check", ""),
+                      "test_script": "tools/run-multi-backend-tests.sh",
+                      "timeout_minutes": 120,
+                      "observe_only": False,
+                  }
+              )
+          for entry in cont.get("include", []):
+              include.append(
+                  {
+                      "platform": entry["platform"],
+                      "backend": entry["backend"],
+                      "runner_labels_json": entry["runner_labels_json"],
+                      "container_json": entry["container_json"],
+                      "install_with_setup_sh": bool(entry.get("install_with_setup_sh", False)),
+                      "test_env": entry.get("test_env") or "{}",
+                      "gpu_check_script": entry.get("gpu_check_script", ""),
+                      "test_script": "tools/run-multi-backend-tests.sh",
+                      "timeout_minutes": 60,
+                      "observe_only": True,
+                  }
+              )
+          print(f"matrix={json.dumps({'include': include}, separators=(',', ':'))}")
+          print(f"has_backends={'true' if include else 'false'}")
+          PY
+
   python-op:
     name: python-op (nvidia tests and benchmarks)
     needs: preprocess
@@ -341,61 +393,28 @@ jobs:
       # h20 is a persistent, non-ephemeral runner (see backend-test.yaml).
       uv_refresh: "1"
 
+  # Unified backend tests (bare-runner and containerized vendor platforms share
+  # one matrix routed through backend-test-matrix.yaml), matching FlagGems'
+  # layout without exposing `${{ matrix.backend }}` when skipped or dumping the
+  # full matrix JSON into check names when running.
   backend-tests:
-    name: backend-tests (${{ matrix.backend }})
+    name: backend-tests
     needs: preprocess
     # Non-NVIDIA CI intentionally accepts fork pull requests. The checked-out
     # setup and test code is therefore untrusted; these runner groups must be
     # dedicated to public CI and contain no secrets or persistent sensitive
     # state. NVIDIA/H20 keeps the stricter same-repository guard above.
     if: >-
-      needs.preprocess.outputs.has_non_nvidia_backends == 'true'
+      needs.preprocess.outputs.has_backends == 'true'
       && (needs.preprocess.outputs.should_run == 'true'
           || github.event_name == 'pull_request')
       && (github.event_name != 'pull_request'
           || github.event.pull_request.user.login != 'dependabot[bot]')
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.preprocess.outputs.non_nvidia_matrix) }}
-    uses: ./.github/workflows/backend-test.yaml
+    uses: ./.github/workflows/backend-test-matrix.yaml
     with:
-      backend: ${{ matrix.backend }}
-      runner_label: ${{ matrix.runner_label }}
-      gpu_check_script: ${{ matrix.gpu_check }}
+      matrix_json: ${{ needs.preprocess.outputs.backend_matrix }}
       changed_files: ${{ needs.preprocess.outputs.targets }}
       pr_id: ${{ needs.preprocess.outputs.pr_id }}
-      test_script: tools/run-multi-backend-tests.sh
-
-  # Container-based PR backend tests (diff-selected operator tests and smoke
-  # tests share one checkout and one environment setup inside backend-test.yaml).
-  # Runner/image pairings live in `.github/configs/ci-backends.yaml`.
-  # While in observation period, `observe_only: true` lets step failures surface
-  # without blocking unittest-required.
-  vendor-container-tests:
-    name: ${{ matrix.platform }} container smoke test
-    needs: preprocess
-    if: >-
-      needs.preprocess.outputs.has_container_backends == 'true'
-      && (needs.preprocess.outputs.should_run == 'true'
-          || github.event_name == 'pull_request')
-      && (github.event_name != 'pull_request'
-          || github.event.pull_request.user.login != 'dependabot[bot]')
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.preprocess.outputs.container_matrix) }}
-    uses: ./.github/workflows/backend-test.yaml
-    with:
-      platform: ${{ matrix.platform }}
-      backend: ${{ matrix.backend }}
-      runner_labels_json: ${{ matrix.runner_labels_json }}
-      container_json: ${{ matrix.container_json }}
-      install_with_setup_sh: ${{ matrix.install_with_setup_sh }}
-      test_env_json: ${{ matrix.test_env }}
-      gpu_check_script: ${{ matrix.gpu_check_script }}
-      changed_files: ${{ needs.preprocess.outputs.targets }}
-      pr_id: ${{ needs.preprocess.outputs.pr_id }}
-      timeout_minutes: 60
-      observe_only: true
 
   # Gate job: the only check that should be required in branch protection.
   # Individual jobs above are skipped for many PRs (label- and path-gated), so
@@ -411,7 +430,6 @@ jobs:
       - preprocess
       - python-op
       - backend-tests
-      - vendor-container-tests
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -421,10 +439,9 @@ jobs:
           PREPROCESS_RESULT: ${{ needs.preprocess.result }}
           NVIDIA_RESULT: ${{ needs.python-op.result }}
           NON_NVIDIA_RESULT: ${{ needs.backend-tests.result }}
-          VENDOR_CONTAINER_RESULT: ${{ needs.vendor-container-tests.result }}
           SHOULD_RUN: ${{ needs.preprocess.outputs.should_run }}
           HAS_NON_NVIDIA_BACKENDS: >-
-            ${{ needs.preprocess.outputs.has_non_nvidia_backends }}
+            ${{ needs.preprocess.outputs.has_backends }}
           EVENT_NAME: ${{ github.event_name }}
           NVIDIA_RUN_ALLOWED: >-
             ${{ github.event_name != 'pull_request'
@@ -469,4 +486,3 @@ jobs:
 
           check_lane_result python-op "${expect_nvidia}" "${NVIDIA_RESULT}"
           check_lane_result backend-tests "${expect_non_nvidia}" "${NON_NVIDIA_RESULT}"
-          echo "vendor-container-tests (observe-only): ${VENDOR_CONTAINER_RESULT:-skipped}"
