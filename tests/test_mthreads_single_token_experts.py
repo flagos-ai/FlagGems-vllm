@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+import sys
+
 import pytest
 import torch
 
@@ -34,11 +36,10 @@ def test_bf16_single_token_experts():
 @pytest.mark.fused_experts_impl
 @pytest.mark.skipif(gems.vendor_name != "mthreads", reason="MThreads only")
 def test_single_token_dispatch(monkeypatch):
-    from importlib import import_module
-
     from flaggems_vllm.runtime import torch_device_fn
 
-    backend = import_module("flaggems_vllm.runtime.backend._mthreads.ops.fused_moe")
+    op = gems.fused_experts_impl
+    backend = sys.modules[op.__module__]
     monkeypatch.setattr(torch_device_fn, "get_device_name", lambda index: "MTT S5000")
     monkeypatch.setattr(backend, "single_token_experts", lambda *args: "fast")
     monkeypatch.setattr(
@@ -50,7 +51,6 @@ def test_single_token_dispatch(monkeypatch):
     w2 = torch.zeros(1, **kw).expand(64, 3584, 512)
     scores = torch.empty(1, 4, device=gems.device, dtype=torch.float32)
     ids = torch.empty(1, 4, device=gems.device, dtype=torch.int32)
-    op = gems.fused_experts_impl
     assert op(x, w1, w2, scores, ids) == "default"
     args = (x, w1.contiguous(), w2.contiguous(), scores, ids)
     assert op(*args) == "fast"
