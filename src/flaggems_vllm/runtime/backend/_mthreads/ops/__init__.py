@@ -106,6 +106,10 @@ from flaggems_vllm.runtime.backend._mthreads.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._mthreads.ops.matmul_persistent import (
     matmul_persistent,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.megagate import (
+    create_megagate_context,
+    megagate,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.mhc_pre_broadcast import (
     mhc_pre_broadcast,
 )
@@ -201,6 +205,7 @@ __all__ = [
     "chunk_kda_fwd_intra_token_parallel",
     "compute_topk_scores",
     "cooperative_topk",
+    "create_megagate_context",
     "deep_gemm_fp8_o_proj",
     "dequantize_and_gather_k_cache",
     "draft_watermarking_mask",
@@ -240,6 +245,7 @@ __all__ = [
     "mamba_mixer",
     "marlin_gemm",
     "matmul_persistent",
+    "megagate",
     "mhc_pre_broadcast",
     "mhc_shifted_post_pre",
     "moe_permute",
