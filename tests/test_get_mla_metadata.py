@@ -18,6 +18,8 @@ import torch
 import flaggems_vllm
 from flaggems_vllm.runtime import torch_device_fn
 
+from . import accuracy_utils as utils
+
 device = flaggems_vllm.device
 
 BLOCK_SIZE_N = 64
@@ -151,8 +153,8 @@ def test_get_mla_metadata(seq_lens, num_heads_per_head_k, num_heads_k):
     assert num_splits.dtype == torch.int32
     assert metadata.shape[1] == METADATA_COLS
     assert num_splits.shape == (len(seq_lens) + 1,)
-    assert torch.equal(metadata.cpu(), ref_metadata)
-    assert torch.equal(num_splits.cpu(), ref_num_splits)
+    utils.gems_assert_equal(metadata.cpu(), ref_metadata)
+    utils.gems_assert_equal(num_splits.cpu(), ref_num_splits)
     assert int(num_splits[0]) == 0
     splits_list = num_splits.cpu().tolist()
     assert all(a <= b for a, b in zip(splits_list, splits_list[1:]))
@@ -167,8 +169,8 @@ def test_get_mla_metadata_multi_split():
     ref_metadata, ref_num_splits = _reference_mla_metadata(
         seq_lens, 128, 1, _sm_count()
     )
-    assert torch.equal(metadata.cpu(), ref_metadata)
-    assert torch.equal(num_splits.cpu(), ref_num_splits)
+    utils.gems_assert_equal(metadata.cpu(), ref_metadata)
+    utils.gems_assert_equal(num_splits.cpu(), ref_num_splits)
     per_request_splits = num_splits[1:] - num_splits[:-1]
     assert (per_request_splits >= 1).all()
     assert int(num_splits[-1]) == sum(
@@ -199,8 +201,8 @@ def test_get_mla_metadata_sparse_topk():
         is_fp8_kvcache=True,
         topk=2048,
     )
-    assert torch.equal(metadata.cpu(), ref_metadata)
-    assert torch.equal(num_splits.cpu(), ref_num_splits)
+    utils.gems_assert_equal(metadata.cpu(), ref_metadata)
+    utils.gems_assert_equal(num_splits.cpu(), ref_num_splits)
 
 
 @pytest.mark.get_mla_metadata
@@ -210,8 +212,8 @@ def test_get_mla_metadata_keyword_alias():
     meta_b, splits_b = flaggems_vllm.get_mla_metadata(
         cache_seqlens, num_q_tokens_per_head_k=128, num_heads_k=1
     )
-    assert torch.equal(meta_a, meta_b)
-    assert torch.equal(splits_a, splits_b)
+    utils.gems_assert_equal(meta_a, meta_b)
+    utils.gems_assert_equal(splits_a, splits_b)
 
 
 @pytest.mark.get_mla_metadata
