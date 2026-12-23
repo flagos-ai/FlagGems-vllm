@@ -130,6 +130,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.group_list_cumsum import (
 from flaggems_vllm.runtime.backend._ascend.ops.grouped_gemma_rmsnorm import (
     grouped_gemma_rmsnorm,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.grouped_matmul import grouped_matmul
 from flaggems_vllm.runtime.backend._ascend.ops.grouped_topk import grouped_topk
 from flaggems_vllm.runtime.backend._ascend.ops.hc_collapse import hc_collapse
 from flaggems_vllm.runtime.backend._ascend.ops.hc_combine import hc_combine
@@ -373,6 +374,7 @@ __all__ = [
     "gemma_rms_norm",
     "group_list_cumsum",
     "grouped_gemma_rmsnorm",
+    "grouped_matmul",
     "grouped_topk",
     "hc_collapse",
     "hc_combine",

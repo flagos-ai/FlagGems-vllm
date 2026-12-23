@@ -1993,6 +1993,27 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '0.3'
+- id: grouped_matmul
+  description: Grouped matrix multiplication of consecutive row groups for Ascend
+    and Hygon. X is [M, K] and holds the rows of G groups one after another, Weight
+    is [G, K, N] (or [G, N, K] when trans_weight=True), and row group i is multiplied
+    by Weight[i] into the same rows of the [M, N] output. FP16/BF16 inputs with FP32
+    accumulation; the group list is int32 or int64 and holds cumulative row boundaries
+    or row counts. One persistent kernel per call, never one launch per group. Ascend
+    (default v1 with TLE/CANN compile_hint fallback) and Hygon (default v0) backends
+    expose flaggems_vllm.grouped_matmul with v0 (plain Triton), v1 (FlagTree TLE),
+    and v2 (reserved), selected by GET_FLAGGEMS_VERSION.
+  for:
+  - torch.nn.functional.grouped_mm
+  - npu_grouped_matmul
+  labels:
+  - TLE
+  - MoE
+  - vLLM
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.5'
 - id: grouped_topk
   description: 'A specialized routing mechanism used in Mixture-of-Experts (MoE) models
     (like DeepSeek-V3/R1)
