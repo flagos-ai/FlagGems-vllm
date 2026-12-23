@@ -333,6 +333,23 @@ def _attention_model1(
         )
 
 
+@triton.jit
+def load_v32_half(token_ptrs, valid, OFFSET: tl.constexpr):
+    scale_width: tl.constexpr = 128
+    cols = tl.arange(0, HEAD_DIM // 2)
+    raw = tl.load(
+        token_ptrs.to(tl.pointer_type(tl.float8e4nv))[:, None] + OFFSET + cols[None, :],
+        valid[:, None],
+        other=0.0,
+    )
+    scale_base = (token_ptrs + SCALE_OFF_V32).to(tl.pointer_type(tl.float32))
+    scale_ptr = scale_base + OFFSET // scale_width
+    lower = tl.load(scale_ptr, valid, other=0.0).to(tl.bfloat16)
+    upper = tl.load(scale_ptr + 1, valid, other=0.0).to(tl.bfloat16)
+    scales = tl.where(cols[None, :] < scale_width, lower[:, None], upper[:, None])
+    return tl.trans(raw.to(tl.bfloat16) * scales)
+
+
 @libentry()
 @triton.jit
 def _attention_v32(
@@ -367,7 +384,7 @@ def _attention_v32(
     last = (end - 1) // TILES
     last_tile = end - last * TILES
     h = tl.arange(0, HEADS)
-    d = tl.arange(0, HEAD_DIM)
+    d = tl.arange(0, HEAD_DIM // 2)
     dr = tl.arange(0, ROPE_DIM)
     q_nope_offs = h[:, None] * 576 + d[None, :]
     q_rope_offs = h[:, None] * 576 + (HEAD_DIM + dr[None, :])
@@ -400,25 +417,16 @@ def _attention_v32(
                 other=0.0,
             )
             s = tl.dot(tl.load(q_base + q_rope_offs), tl.trans(rope))
-            raw = tl.load(
-                data.to(tl.pointer_type(tl.float8e4nv))[:, None] + d[None, :],
-                valid[:, None],
-                other=0.0,
+            # Consume half the NoPE channels at a time so FP8 conversion
+            # temporaries do not overlap the entire 512-channel Q tile.
+            kv_lo = load_v32_half(data, valid, 0)
+            s = tl.dot(tl.load(q_base + q_nope_offs), kv_lo, s)
+            kv_hi = load_v32_half(data, valid, HEAD_DIM // 2)
+            q_hi = tl.load(q_base + q_nope_offs + HEAD_DIM // 2)
+            s = tl.dot(q_hi, kv_hi, s) * scale_log2
+            kv_t = tl.reshape(
+                tl.trans(tl.join(kv_lo, kv_hi), 2, 0, 1), (HEAD_DIM, BLOCK_N)
             )
-            # Cast the 4 per-128-group scales to BF16 while still 1D to keep
-            # the broadcast tile in BF16 registers instead of FP32.
-            s_ptr = (data + SCALE_OFF_V32).to(tl.pointer_type(tl.float32))
-            s0 = tl.load(s_ptr + 0, valid, other=0.0).to(tl.bfloat16)
-            s1 = tl.load(s_ptr + 1, valid, other=0.0).to(tl.bfloat16)
-            s2 = tl.load(s_ptr + 2, valid, other=0.0).to(tl.bfloat16)
-            s3 = tl.load(s_ptr + 3, valid, other=0.0).to(tl.bfloat16)
-            s_bf16 = tl.where(
-                d[None, :] < 256,
-                tl.where(d[None, :] < 128, s0[:, None], s1[:, None]),
-                tl.where(d[None, :] < 384, s2[:, None], s3[:, None]),
-            )
-            kv_t = tl.trans(raw.to(tl.bfloat16) * s_bf16)
-            s = tl.dot(tl.load(q_base + q_nope_offs), kv_t, s) * scale_log2
             m_i, l_i, acc_t = _softmax_and_pv(s, valid, kv_t, m_i, l_i, acc_t)
         whole_request = (lo == 0) & (hi == TILES)
         _store_request_result(
@@ -699,6 +707,8 @@ def sparse_decode_v32(
         num_warps=ATTENTION_WARPS,
         num_stages=ATTENTION_STAGES,
         matrix_instr_nonkdim=16,
+        # Packing two 16-wide MMAC groups requires a full 32-token PV tile.
+        kpack=2 if block_n == 32 else 1,
     )
     if not whole_only:
         if batch == 1 and parts >= 16:

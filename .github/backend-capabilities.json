@@ -20,6 +20,7 @@
       ],
       "benchmarks_enabled": true,
       "benchmarks_allow": [
+        "benchmark/test_lightning_attention.py",
         "benchmark/test_fused_qk_rmsnorm_rope_gate.py",
         "benchmark/test_fused_qk_norm_rope.py",
         "benchmark/test_fused_mla_kv_concat.py",
@@ -33,6 +34,7 @@
       ],
       "benchmarks_enabled": true,
       "benchmarks_allow": [
+        "benchmark/test_lightning_attention.py",
         "benchmark/test_fused_qk_rmsnorm_rope_gate.py",
         "benchmark/test_fused_qk_norm_rope.py",
         "benchmark/test_fused_mla_kv_concat.py",
@@ -60,6 +62,7 @@
       ],
       "benchmarks_enabled": true,
       "benchmarks_allow": [
+        "benchmark/test_lightning_attention.py",
         "benchmark/test_cooperative_topk.py",
         "benchmark/test_fused_qk_rmsnorm_rope_gate.py",
         "benchmark/test_fused_qk_norm_rope.py",
@@ -84,6 +87,7 @@
       ],
       "benchmarks_enabled": true,
       "benchmarks_allow": [
+        "benchmark/test_lightning_attention.py",
         "benchmark/test_scaled_int8_quant.py",
         "benchmark/test_add_rms_norm.py",
         "benchmark/test_silu_and_mul.py",
@@ -113,6 +117,7 @@
       ],
       "benchmarks_enabled": true,
       "benchmarks_allow": [
+        "benchmark/test_lightning_attention.py",
         "benchmark/test_fused_qk_rmsnorm_rope_gate.py",
         "benchmark/test_fused_qk_norm_rope.py",
         "benchmark/test_fused_mla_kv_concat.py",

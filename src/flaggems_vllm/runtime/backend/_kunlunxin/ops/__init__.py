@@ -21,6 +21,7 @@ from flaggems_vllm.runtime.backend._kunlunxin.ops.cp_gather_indexer_k_quant_cach
     cp_gather_indexer_k_quant_cache,
 )
 from flaggems_vllm.runtime.backend._kunlunxin.ops.mhc_pre import mhc_pre
+from flaggems_vllm.runtime.backend._kunlunxin.ops.mla_prefill import mla_prefill
 from flaggems_vllm.runtime.backend._kunlunxin.ops.scaled_int8_quant import (
     scaled_int8_quant,
 )
@@ -37,6 +38,7 @@ __all__ = [
     "concat_and_cache_mla",
     "cp_gather_indexer_k_quant_cache",
     "mhc_pre",
+    "mla_prefill",
     "scaled_int8_quant",
     "v2_apply_grammar_bitmask",
     "v2_apply_penalties",

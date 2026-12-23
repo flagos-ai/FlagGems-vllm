@@ -147,12 +147,18 @@ def do_bench_cudagraph(
     replay_count=None,
     warmup_replay_count=0,
     rank_barrier=None,
+    before_replay=None,
 ):
-    """Time CUDA Graphs, or ACL Graphs on Ascend with a fixed replay count.
+    """Time CUDA Graphs, MUSA Graphs or ACL Graphs.
+
+    With fixed replays, return_mode="all" reports individual latencies in ms
+    and allows a state reset before every replay, outside the timed interval.
 
     ``replay_count`` gives distributed collectives an identical replay count
     on every rank. The default keeps Triton's duration-based behavior.
     """
+    if before_replay is not None and (replay_count is None or return_mode != "all"):
+        raise ValueError("before_replay requires fixed replays with return_mode='all'")
     if replay_count is None:
         return triton.testing.do_bench_cudagraph(
             fn,
@@ -166,15 +172,19 @@ def do_bench_cudagraph(
         )
     if grad_to_none is not None:
         raise ValueError("fixed Graph replay does not support gradients")
-    if return_mode != "mean":
-        raise ValueError("fixed Graph replay reports mean latency")
+    if return_mode not in ("mean", "all"):
+        raise ValueError("fixed Graph replay supports mean or all latencies")
 
     fn()
     torch_device_fn.synchronize()
     if rank_barrier is not None:
         rank_barrier()
-    backend = torch.npu if device == "npu" else torch.cuda
-    graph = backend.NPUGraph() if device == "npu" else backend.CUDAGraph()
+    if device == "musa":
+        backend = torch_device_fn
+        graph = backend.MUSAGraph()
+    else:
+        backend = torch.npu if device == "npu" else torch.cuda
+        graph = backend.NPUGraph() if device == "npu" else backend.CUDAGraph()
     stream = None
     if device == "npu" and backend.current_stream() != backend.default_stream():
         # Prepared NPU operators must capture on the stream that owns their workspace.
@@ -186,6 +196,8 @@ def do_bench_cudagraph(
         rank_barrier()
 
     for _ in range(warmup_replay_count):
+        if before_replay is not None:
+            before_replay()
         graph.replay()
     torch_device_fn.synchronize()
     if rank_barrier is not None:
@@ -193,12 +205,23 @@ def do_bench_cudagraph(
 
     start = backend.Event(enable_timing=True)
     end = backend.Event(enable_timing=True)
-    start.record()
-    for _ in range(replay_count):
-        graph.replay()
-    end.record()
-    end.synchronize()
-    latency = start.elapsed_time(end) / replay_count
+    if return_mode == "all":
+        latency = []
+        for _ in range(replay_count):
+            if before_replay is not None:
+                before_replay()
+            start.record()
+            graph.replay()
+            end.record()
+            end.synchronize()
+            latency.append(start.elapsed_time(end))
+    else:
+        start.record()
+        for _ in range(replay_count):
+            graph.replay()
+        end.record()
+        end.synchronize()
+        latency = start.elapsed_time(end) / replay_count
     if rank_barrier is not None:
         rank_barrier()
     graph.reset()

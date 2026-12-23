@@ -98,6 +98,19 @@ def flash_attention_forward(
     return out, lse, philox_seed, philox_offset, p
 
 
+def _resolve_varlen_max_seqlen(max_seqlen, fallback: int) -> int:
+    if isinstance(max_seqlen, torch.Tensor):
+        if max_seqlen.device.type == "cpu":
+            return int(max_seqlen.item())
+        # Avoid a D2H host sync on device scalar metadata tensors; the EVAS
+        # varlen kernel derives per-sequence bounds from cu_seqlens/seqused_k
+        # and skips out-of-range query blocks via valid_m_block.
+        return int(fallback)
+    if hasattr(max_seqlen, "item"):
+        return int(max_seqlen.item())
+    return int(max_seqlen)
+
+
 def _flash_attn_varlen_evas(
     q,
     k,
@@ -137,12 +150,14 @@ def _flash_attn_varlen_evas(
         real_window_size = (window_size[0], window_size[1])
 
     q, k, v = [x.contiguous() if x.stride(-1) != 1 else x for x in (q, k, v)]
-    max_seqlen_q = (
-        max_seqlen_q.item() if hasattr(max_seqlen_q, "item") else max_seqlen_q
+    # A host max_seqlen_q=1 enables the non-causal decode specialization.
+    # Device metadata can include empty sequences, so total_q == batch
+    # alone cannot prove that each query has length one.
+    max_seqlen_q = _resolve_varlen_max_seqlen(max_seqlen_q, q.shape[0])
+    k_fallback = (
+        block_table.shape[1] * k.shape[1] if block_table is not None else k.shape[0]
     )
-    max_seqlen_k = (
-        max_seqlen_k.item() if hasattr(max_seqlen_k, "item") else max_seqlen_k
-    )
+    max_seqlen_k = _resolve_varlen_max_seqlen(max_seqlen_k, k_fallback)
     if optimized:
         result, _, _, _, softmax_lse, *_ = mha_varlan_fwd_opt(
             q,
@@ -877,6 +892,20 @@ def scaled_dot_product_attention(
     enable_gqa=False,
 ):
     logger.debug("GEMS_EVAS SCALED_DOT_PRODUCT_ATTENTION")
+    if not torch.is_grad_enabled() or not (
+        query.requires_grad or key.requires_grad or value.requires_grad
+    ):
+        sm_scale = scale if scale is not None else 1.0 / (key.shape[-1] ** 0.5)
+        return scaled_dot_product_attention_forward(
+            query,
+            key,
+            value,
+            attn_mask,
+            dropout_p,
+            is_causal,
+            sm_scale,
+            enable_gqa,
+        )
     return ScaleDotProductAttention.apply(
         query,
         key,
