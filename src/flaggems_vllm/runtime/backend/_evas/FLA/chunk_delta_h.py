@@ -25,8 +25,9 @@ import triton
 import triton.language as tl
 from flag_gems.runtime.backend._evas.utils.entry import libentry
 
+from ._offsets import check_offsets
 from .block_ptr import load_masked_block, make_masked_block_ptr, store_masked_block
-from .index import prepare_chunk_indices, prepare_chunk_offsets
+from .index import prepare_chunk_metadata
 from .triton_ops_helper import exp
 
 logger = logging.getLogger(__name__)
@@ -45,10 +46,10 @@ def _chunk_gated_delta_rule_fwd_h_local(
     ht,
     cu_seqlens,
     chunk_offsets,
-    TOTAL_T: tl.constexpr,
-    B: tl.constexpr,
-    N: tl.constexpr,
-    TOTAL_CHUNKS: tl.constexpr,
+    TOTAL_T,
+    B,
+    N,
+    TOTAL_CHUNKS,
     H: tl.constexpr,
     Hg: tl.constexpr,
     K: tl.constexpr,
@@ -64,7 +65,7 @@ def _chunk_gated_delta_rule_fwd_h_local(
     i_v,
     i_nh,
 ):
-    CAPACITY: tl.constexpr = B * TOTAL_T if IS_VARLEN else TOTAL_T
+    CAPACITY = B * TOTAL_T if IS_VARLEN else TOTAL_T
     i_nh = tl.minimum(tl.maximum(i_nh, 0), N * H - 1)
     i_v = tl.minimum(tl.maximum(i_v, 0), tl.cdiv(V, BV) - 1)
     i_n, i_h = i_nh // H, i_nh % H
@@ -81,13 +82,10 @@ def _chunk_gated_delta_rule_fwd_h_local(
         boh = tl.minimum(tl.maximum(boh, 0), TOTAL_CHUNKS - 1)
     else:
         T = TOTAL_T
-        bos = i_n.to(tl.int64) * T
+        bos = i_n * T
         eos = bos + T
         NT = tl.cdiv(T, BT)
         boh = i_n * NT
-
-    bos = bos.to(tl.int64)
-    boh = boh.to(tl.int64)
 
     # [BK, BV]
     b_h1 = tl.zeros([64, BV], dtype=tl.float32)
@@ -98,7 +96,7 @@ def _chunk_gated_delta_rule_fwd_h_local(
     if K > 192:
         b_h4 = tl.zeros([64, BV], dtype=tl.float32)
 
-    # Keep scalar storage offsets wide; vector tile indices stay int32.
+    # Host checks bound both token and chunk state offsets to signed int32.
     h += (boh * H + i_h) * K * V
     v += (bos * H + i_h) * V
     k += (bos * Hg + i_h // (H // Hg)) * K
@@ -110,9 +108,9 @@ def _chunk_gated_delta_rule_fwd_h_local(
     stride_k = Hg * K
     stride_w = H * K
     if USE_INITIAL_STATE:
-        h0 = h0 + i_nh.to(tl.int64) * K * V
+        h0 = h0 + i_nh * K * V
     if STORE_FINAL_STATE:
-        ht = ht + i_nh.to(tl.int64) * K * V
+        ht = ht + i_nh * K * V
 
     # load initial state
     if USE_INITIAL_STATE:
@@ -267,28 +265,38 @@ def _chunk_gated_delta_rule_fwd_h_local(
                 b_h4 *= exp(b_gk_last4)[:, None]
         b_v = b_v.to(k.dtype.element_ty)
 
+        # Load k row-major (unit innermost stride) for 2-D visa.line_copy DMA,
+        # then transpose in SRAM.
         p_k = make_masked_block_ptr(
-            k, (K, T), (1, stride_k), (0, i_t * BT), (64, BT), (0, 1)
+            k, (T, K), (stride_k, 1), (i_t * BT, 0), (BT, 64), (1, 0)
         )
-        b_k = load_masked_block(p_k, boundary_check=(0, 1), padding_option="zero")
+        b_k = tl.trans(
+            load_masked_block(p_k, boundary_check=(0, 1), padding_option="zero")
+        )
         b_h1 += tl.dot(b_k, b_v)
         if K > 64:
             p_k = make_masked_block_ptr(
-                k, (K, T), (1, stride_k), (64, i_t * BT), (64, BT), (0, 1)
+                k, (T, K), (stride_k, 1), (i_t * BT, 64), (BT, 64), (1, 0)
             )
-            b_k = load_masked_block(p_k, boundary_check=(0, 1), padding_option="zero")
+            b_k = tl.trans(
+                load_masked_block(p_k, boundary_check=(0, 1), padding_option="zero")
+            )
             b_h2 += tl.dot(b_k, b_v)
         if K > 128:
             p_k = make_masked_block_ptr(
-                k, (K, T), (1, stride_k), (128, i_t * BT), (64, BT), (0, 1)
+                k, (T, K), (stride_k, 1), (i_t * BT, 128), (BT, 64), (1, 0)
             )
-            b_k = load_masked_block(p_k, boundary_check=(0, 1), padding_option="zero")
+            b_k = tl.trans(
+                load_masked_block(p_k, boundary_check=(0, 1), padding_option="zero")
+            )
             b_h3 += tl.dot(b_k, b_v)
         if K > 192:
             p_k = make_masked_block_ptr(
-                k, (K, T), (1, stride_k), (192, i_t * BT), (64, BT), (0, 1)
+                k, (T, K), (stride_k, 1), (i_t * BT, 192), (BT, 64), (1, 0)
             )
-            b_k = load_masked_block(p_k, boundary_check=(0, 1), padding_option="zero")
+            b_k = tl.trans(
+                load_masked_block(p_k, boundary_check=(0, 1), padding_option="zero")
+            )
             b_h4 += tl.dot(b_k, b_v)
     # epilogue
     if STORE_FINAL_STATE:
@@ -322,7 +330,7 @@ def _chunk_gated_delta_rule_fwd_h_local(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["T", "B", "N", "TOTAL_CHUNKS"])
 def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     k,
     v,
@@ -335,10 +343,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     ht,
     cu_seqlens,
     chunk_offsets,
-    T: tl.constexpr,
-    B: tl.constexpr,
-    N: tl.constexpr,
-    TOTAL_CHUNKS: tl.constexpr,
+    T,
+    B,
+    N,
+    TOTAL_CHUNKS,
     H: tl.constexpr,
     Hg: tl.constexpr,
     K: tl.constexpr,
@@ -397,6 +405,8 @@ def chunk_gated_delta_rule_fwd_h(
     chunk_size: int = 64,  # SY: remove this argument and force chunk size 64?
     save_new_value: bool = True,
     cu_seqlens: torch.LongTensor | None = None,
+    chunk_indices: torch.Tensor | None = None,
+    chunk_offsets: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     logger.debug("GEMS_EVAS CHUNK_GATED_DELTA_RULE_FWD_H")
     # This kernel is slightly different from fla to support Q/K with different head numbers.
@@ -405,22 +415,27 @@ def chunk_gated_delta_rule_fwd_h(
     H = u.shape[-2]
     BT = chunk_size
 
-    chunk_indices = (
-        prepare_chunk_indices(cu_seqlens, chunk_size)
-        if cu_seqlens is not None
-        else None
-    )
     # N: the actual number of sequences in the batch with either equal or variable lengths
     if cu_seqlens is None:
         N, NT, chunk_offsets = B, triton.cdiv(T, BT), None
     else:
-        N, NT, chunk_offsets = (
-            len(cu_seqlens) - 1,
-            len(chunk_indices),
-            prepare_chunk_offsets(cu_seqlens, BT),
+        chunk_indices, chunk_offsets = prepare_chunk_metadata(
+            cu_seqlens, BT, chunk_indices, chunk_offsets
         )
+        N, NT = len(cu_seqlens) - 1, len(chunk_indices)
     assert K <= 256, "current kernel does not support head dimension larger than 256."
 
+    check_offsets(
+        k,
+        w,
+        u,
+        g,
+        gk,
+        initial_state,
+        chunk_indices,
+        chunk_offsets,
+        sizes=(B * NT * H * K * V, N * H * K * V),
+    )
     if initial_state is None:
         # A runtime zero state avoids the SDK constant-folding bug for
         # rectangular BF16 dot products while preserving every dot operation.

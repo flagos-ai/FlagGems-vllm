@@ -8,6 +8,7 @@ import math
 import os
 import re
 import statistics
+import warnings
 from dataclasses import asdict, dataclass
 
 import pytest
@@ -55,6 +56,15 @@ def _chip_model(vendor, chip):
 
 def _target_chip(vendor, chip):
     model = _chip_model(vendor, chip)
+    if vendor == "hygon" and model == "bw":
+        warnings.warn(
+            "Hygon runtime reports device 'BW'; treating it as BW1000 because "
+            "the current Hygon backend inventory and optest factors contain "
+            "only BW1000.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return "bw1000"
     generic = {"", "n/a", "unknown", "gpu", "npu", "xpu", "bw", "ascend910b"}
     if model not in generic:
         return model
@@ -99,9 +109,17 @@ def compare_nvidia(base_data, binding, dtype, candidate_ms, vendor, chip, source
     entry = base_data[workload.OP_NAME]
     if entry.get("native_api") != workload.NATIVE_SYMBOL:
         return missing("unknown NVIDIA four-argument composition reference")
-    if record.get("config") != workload.config(binding, dtype):
+    record_config = _mapping(record.get("config"))
+    if record_config != workload.config(binding, dtype):
         return missing("NVIDIA case config differs from this workload")
-    if record.get("timing_protocol") != workload.TIMING_PROTOCOL:
+    # Baseline snapshots have stored timing_protocol on the shape record, in
+    # its config, or on the operator entry. Accept these locations while
+    # requiring an exact protocol match.
+    timing_protocol = record.get(
+        "timing_protocol",
+        record_config.get("timing_protocol", entry.get("timing_protocol")),
+    )
+    if timing_protocol != workload.TIMING_PROTOCOL:
         return missing("NVIDIA timing protocol differs from candidate")
     environment = _mapping(base_data.get("_environment"))
     hardware = _mapping(environment.get("hardware"))
@@ -411,6 +429,7 @@ class InsertContextKVBenchmark(base.Benchmark):
             metric_unit="ms",
             aggregation="median",
             speedup_direction="higher_is_better",
+            coverage=workload.coverage_summary(),
         )
         for binding, row, comparison in zip(self.shapes, detail["result"], comparisons):
             row.update(comparison)

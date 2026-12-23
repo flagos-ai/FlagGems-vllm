@@ -182,6 +182,19 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: bf16_paged_mqa_prefill_logits
+  description: Weighted BF16 paged MQA logits with per-query start and end
+    bounds and whole-page skipping on MetaX C550.
+  for:
+  - bf16_paged_mqa_prefill_logits
+  labels:
+  - fused
+  - Attention
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: bincount
   description: Count the frequency of each value in an array of non-negative integers.
   for:
@@ -247,15 +260,13 @@ ops:
 - id: causal_conv1d_fn
   description: 'Causal depthwise conv1d prefill for vLLM continuous batching with
 
-    variable-length sequences. The Ascend A5 path reads a [channels, tokens]
+    variable-length sequences across Ascend A5 and Hygon DCU. Reads a
 
-    input in either supported stride layout, [channels, width] weights,
+    [channels, tokens] input, [channels, width] weights, optional bias and
 
-    optional bias and cached history; it returns same-shape activations and
+    cached history; returns same-shape activations and updates the convolution
 
-    updates the convolution state cache. It supports BF16/FP16 input and
-
-    matching state dtypes, with FP32 accumulation in the kernel.
+    state cache in place with FP32 accumulation.
 
     '
   for:
@@ -263,6 +274,7 @@ ops:
   labels:
   - fused
   - vLLM
+  - tle
   kind:
   - NeuralNetwork
   stages:
@@ -270,13 +282,13 @@ ops:
 - id: causal_conv1d_update
   description: 'Causal depthwise conv1d decode for vLLM batched or variable-length
 
-    tokens, including speculative accepted-token counts and cache indices.
+    tokens across Ascend A5 and Hygon DCU, including optional bias, SiLU
 
-    The Ascend A5 path returns an output with the input shape and updates
+    activation, cache slot mapping, and packed varlen batches. Returns an output
 
-    the convolution state in place. It supports BF16 input and matching
+    matching input shape and updates the convolution state in place with FP32
 
-    state dtypes, with FP32 accumulation in the kernel.
+    accumulation.
 
     '
   for:
@@ -284,6 +296,7 @@ ops:
   labels:
   - fused
   - vLLM
+  - tle
   kind:
   - NeuralNetwork
   stages:
@@ -564,13 +577,16 @@ ops:
   stages:
   - beta: '5.3'
 - id: compute_slot_mappings
-  description: 'Parallel slot-mapping computation for paged KV caches: parallelises
-    over (request, token block) instead of launching one program per request, removing
-    the serial token walk on prefill batches with few long requests.'
+  description: 'Parallel slot-mapping computation for paged KV caches with Context
+    Parallelism interleaving and trailing pad fill. Includes an Ascend 2D block
+    kernel and Hygon DCU plain-Triton (v0) and TLE layout-pinned (v1, default)
+    kernels.'
   for:
+  - vllm.v1.worker.block_table._compute_slot_mapping_kernel
   - vllm_ascend.ops.triton.compute_slot_mapping._compute_slot_mapping_kernel
   labels:
   - fused
+  - TLE
   - vLLM
   kind:
   - Attention
@@ -601,6 +617,24 @@ ops:
   - Attention
   stages:
   - beta: '3.0'
+- id: convert_fp8
+  description: 'Element-wise conversion between FP16/BF16/FP32 and FP8 E4M3 cache
+    storage with a scalar scale factor, matching vLLM''s _C_cache_ops.convert_fp8.
+    Quantization computes input / scale with satfinite rounding; dequantization
+    computes fp8 * scale. Supports both directions, uint8 and float8_e4m3fn storage,
+    and is bit-exact with CUDA''s satfinite conversion including NaNs and subnormals.
+    Uses native FP8 casts when the backend supports them and bit-level E4M3 helpers otherwise.
+
+    '
+  for:
+  - _C_cache_ops.convert_fp8
+  labels:
+  - vLLM
+  - Quantization
+  kind:
+  - Quantization
+  stages:
+  - alpha: '0.4'
 - id: cooperative_topk
   description: 'Select exact top-k indices from FP32 logits through vLLM''s in-place
 
@@ -807,6 +841,17 @@ ops:
   - Quantization
   stages:
   - alpha: '5.4'
+- id: dsv4_topk
+  description: Selects and normalizes six dynamic experts for DeepSeek-V4 routing.
+  for:
+  - vllm.model_executor.layers.fused_moe.router.dsv4_topk.dsv4_topk
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '0.4.0'
 - id: dswiglu
   description: 'Swish-Gated Linear Unit, a variant of GLU with the Swish activation
     function.
@@ -836,6 +881,24 @@ ops:
   - Indexing
   stages:
   - beta: '0.3'
+- id: flash_attention_bsnd
+  description: 'Ascend BSND FlashAttention with pure Triton/TLE and custom CANN TLE
+    raw implementations (pure_tle, cann_fp32, cann_fp16_bm256).
+
+    Supports BF16/FP16, GQA, head_dim=128, non-causal and bottom-right causal
+    masking, optional per-head learnable_sink, and optional FP32 LSE output.
+    '
+  for:
+  - torch_npu.npu_fused_infer_attention_score_v2
+  labels:
+  - fused
+  - vLLM
+  - Ascend
+  - NoCPU
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '0.4.0'
 - id: flash_attention_forward
   description: Forward pass of FlashAttention computing scaled dot-product attention.
   for:
@@ -928,10 +991,23 @@ ops:
 - id: flash_mla_sparse_fwd_w8a8
   description: Sparse MLA decoding with per-token scales for 8-bit query and KV NoPE,
     floating-point RoPE, and a shared key/value cache. The precision convention is
-    FP8 for NVIDIA and Moore Threads and INT8 for Hygon and MetaX.
+    FP8 for NVIDIA and Moore Threads and INT8 for Hygon, MetaX, and PPU.
   for:
   - flash_mla_sparse_fwd_w8a8
   - flash_mla_sparse_fwd_w8a8_int8
+  labels:
+  - fused
+  - Attention
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
+- id: flash_mla_sparse_spatial_prefill
+  description: BF16 paged sparse MLA prefill with a token union across four
+    queries and per-query TopK multiplicity on MetaX C550.
+  for:
+  - flash_mla_sparse_spatial_prefill
   labels:
   - fused
   - Attention
@@ -1224,18 +1300,18 @@ ops:
   stages:
   - beta: '5.4'
 - id: fused_kda_gate
-  description: 'KDA gate activation: softplus with the configured beta and threshold,
-    optional lower bound, scaled by the per-head A_log table and accumulated into
-    the supplied g_bias buffer. '
+  description: KDA gate activation with optional bias, softplus, and bounded sigmoid.
   for:
+  - fused_kda_gate
   - vllm.model_executor.layers.fla.ops.kda.fused_kda_gate
+  - vllm.models.glm5next.nvidia.ops.third_party.kda.kernels.fused_kda_gate
   labels:
   - fused
-  - FLA
+  - vLLM
   kind:
-  - Attention
+  - NeuralNetwork
   stages:
-  - alpha: '5.4'
+  - beta: '0.4'
 - id: fused_kda_gate_beta
   description: 'KDA gate and beta activation in one pass: softplus gate scaled by
     A_log plus the sigmoid of the raw beta logits, both written as FP32 tensors for
@@ -1851,6 +1927,18 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '2.0'
+- id: gemma4_fused_routing_kernel_triton
+  description: Gemma 4 MoE top-k softmax routing with learned per-expert scales and padding.
+  for:
+  - vllm.model_executor.models.gemma4.gemma4_fused_routing_kernel_triton
+  labels:
+  - fused
+  - NoCPU
+  - MoE
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: gemma_rms_norm
   description: 'RMSNorm variant used by the Gemma model family. Unlike standard RMSNorm,
 
@@ -1884,7 +1972,13 @@ ops:
 
     routing. The aclnn cumsum dispatch has no AI_CORE path for integer
 
-    dtypes on Ascend, so this runs it as a single vector-core program.
+    dtypes on Ascend, so this runs it as a single vector-core program. Also
+
+    served on Hygon by flaggems_vllm.group_list_cumsum, with plain Triton
+
+    CDNA DPP / two-phase scan (v0) and HCU TLE layout/shared-memory bridge
+
+    scan (v1), selected by GET_FLAGGEMS_VERSION.
 
     '
   for:
@@ -1893,6 +1987,7 @@ ops:
   - fused
   - MoE
   - Reduction
+  - TLE
   kind:
   - Reduction
   stages:
@@ -2091,7 +2186,11 @@ ops:
 
     int32 output row directly, replacing a chain of ~10 small torch kernels
 
-    per call.
+    per call. Served on Ascend and on Hygon via flaggems_vllm.indexer_epilogue,
+
+    with plain Triton (v0) and HCU TLE (v1, default) selected by
+
+    GET_FLAGGEMS_VERSION.
 
     '
   for:
@@ -2099,20 +2198,20 @@ ops:
   labels:
   - fused
   - vLLM
+  - TLE
   - DSA
   kind:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
 - id: indexer_gemm_score
-  description: 'GEMM-form scorer for the GLM lightning indexer: gathers each pool
-    tile
-
-    once per request and multiplies it with a query block via tl.dot,
-
-    instead of re-reading the whole pool cache once per token row. Small
-
-    row counts (decode/draft steps) fall back to the matvec kernel.
+  description: 'Dual-platform (Ascend/Hygon) v0/v1/v2 GEMM-form scorer for the GLM
+    lightning indexer: computes FP32 head-weighted query scores against a paged BF16
+    pool cache with causal and per-request visibility masking (-inf elsewhere). Uses
+    K-stationary IEEE FP32 GEMM (Ascend Cube-Vector + TLE async load; Hygon single-kernel
+    GEMM/flat-GEMM with causal tile skipping and L2 streaming stores) and request-grouped
+    or persistent matvec (Ascend page-aligned DSA DMA; Hygon TLE channel split) for
+    small/decode batches.
 
     '
   for:
@@ -2206,13 +2305,12 @@ ops:
   stages:
   - beta: '0.4'
 - id: kpool_state_compress
-  description: 'Fused fast path for the GLM5 Next A3 indexer pre-compress sequence:
-
-    writes each token''s full-resolution k/gate_score row into the paged
-
-    compressor state cache and compresses completed pools with
-
-    softmax(gate_score + ape) weighting, all in one launch per sparse layer.
+  description: 'Dual-platform (Ascend/Hygon) v0/v1/v2 fused fast path for the GLM5
+    Next A3 indexer pre-compress sequence: writes each active token''s full-resolution
+    k/gate_score row into the paged compressor state cache and compresses completed
+    pools with softmax(gate_score + ape) weighting in one launch per sparse layer
+    (Ascend 2D TLE async load + extract_slice UB reuse and AIV strided scatter;
+    Hygon compact kernarg specialization + TLE extract_tile register-tile reuse).
 
     '
   for:
@@ -2246,18 +2344,36 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
+- id: lightning_attention
+  description: MiniMax causal linear attention prefill with FP32 KV snapshots every 256 tokens.
+  for:
+  - vllm.model_executor.layers.lightning_attn.lightning_attention
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.5'
+- id: lightning_attention_decode
+  description: MiniMax single-token decode with in-place updates to the selected KV cache slots.
+  for:
+  - vllm.model_executor.layers.lightning_attn.linear_decode_forward_triton
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.5'
 - id: lightning_indexer
-  description: 'TLE implementation of the Ascend paged-attention Lightning Indexer:
+  description: 'Triton/TLE TND Lightning Indexer for Ascend and Hygon, aligned
 
-    builds 512-key topk proposals for short-K, single-token long-K and
+    with torch_npu.npu_lightning_indexer across PA_BSND and TND key layouts,
 
-    multi-token long-K varlen queries and merges them through a Stage2
+    FP16/BF16 Q/K, FP16/BF16/FP32 weights, sparse_count 1..8192, sparse_mode
 
-    merge tree, emitting the final topk indices. The generic Triton implementation
-
-    and Hygon Triton/TLE backend support TND queries with PA_BSND or TND keys,
-
-    sparse modes 0 and 3, and optional output scores for TND keys.
+    0/3, and optional sparse_values return on TND.
 
     '
   for:
@@ -2339,14 +2455,14 @@ ops:
     T-Head speedups below 0.95 are listed in the final performance summary
     without failing the test; runtime and baseline validation errors still fail.
     MetaX equivalent performance uses MACA-backed torch.cuda.Event with the
-    same 173 NVIDIA/MUSA/PPU cases and no-Graph 10-warmup/50-sample mean protocol.
+    same 172 NVIDIA/MUSA/PPU cases and no-Graph 10-warmup/50-sample mean protocol.
     It reads benchmark/base_data/mamba_mixer2_h100.json and divides the H100/MetaX
     latency ratio by the recorded chip resource factor. Normalized speedups
     below 0.9 are listed in the final summary and fail.
-    Hygon uses the same 173 cases, torch.cuda.Event on DTK, H100 baseline
+    Hygon uses the same 172 cases, torch.cuda.Event on DTK, H100 baseline
     and 0.9 threshold. BW1000 factors are selected per bottleneck and dtype.
     If DTK reports only BW, set HYGON_CHIP_MODEL to the verified board model.
-    The same script runs the 173 performance cases on Ascend 910B4.
+    The same script runs the 172 performance cases on Ascend 910B4.
     It uses torch.npu.Event with 10 warmups, then averages 50 samples without
     Graph and restores state outside Events. The H100/910B4 latency ratio is
     divided by the baseline factor for each case's bottleneck and dtype.
@@ -2393,10 +2509,28 @@ ops:
     - NeuralNetwork
   stages:
     - alpha: '5.4'
+- id: mega_mla
+  description: |
+    Single-kernel Ascend 910B FlagTree TLE implementation of the fused
+    DeepSeek-V4.1 MLA and DSA decode step: Q and KV projections, RMSNorm,
+    RoPE, window-cache update, sparse KV gather and attention with sink.
+  for:
+    - mega_mla
+  labels:
+    - fused
+    - TLE
+    - MLA
+    - DSA
+    - DeepSeekV4
+  kind:
+    - Attention
+  stages:
+    - alpha: '5.5'
 - id: megagate
   description: |
-    Hopper TLE fusion of the BF16 router projection and model-specific
-    DeepSeek/Qwen top-k routing in one eager kernel launch.
+    Fuses BF16 router projection and model-specific DeepSeek/Qwen top-k
+    routing in one kernel launch on NVIDIA Hopper (TLE) and Moore Threads
+    MP31 (TLE).
   for:
     - None
   labels:
@@ -2412,11 +2546,12 @@ ops:
     - alpha: '5.4'
 - id: megamhc
   description: |
-    Single-kernel Hopper TLE implementation of the fused mHC post,
-    projection, pre-mix, Sinkhorn, and RMSNorm path for the exact
-    DeepSeek-V4-Flash Normal BF16 profile.
+    Single-kernel MegaMHC for DeepSeek-V4-Flash Normal BF16 on NVIDIA
+    Hopper (TLE) and Hygon gfx936 (FlagTree Triton). Fuses mHC post,
+    projection, pre-mix, Sinkhorn, and weighted RMSNorm.
   for:
     - vllm.model_executor.kernels.mhc.mhc_fused_post_pre_tilelang
+    - vllm.model_executor.layers.mhc.MHCFusedPostPreOp
   labels:
     - fused
     - TLE
@@ -2603,6 +2738,20 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '0.4.0'
+- id: mla_prefill
+  description: Multi-head Latent Attention prefill over ragged batches with distinct
+    qk and v head dimensions.
+  for:
+  - mla_prefill
+  labels:
+  - fused
+  - Attention
+  - MLA
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: moe_align_block_size
   description: Aligns token distribution across experts to the requested block size.
   for:
@@ -2905,6 +3054,18 @@ ops:
   - Attention
   stages:
   - beta: '3.0'
+- id: paged_kv_block_gather_packed
+  description: Gather a packed token window of BF16 indexer keys directly
+    from a paged KV cache on MetaX.
+  for:
+  - paged attention indexer prefill
+  labels:
+  - fused
+  - attention
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.4'
 - id: paged_scatter_triton
   description: 'Scatters token rows into paged caches by slot index in a single kernel,
 
@@ -2912,7 +3073,11 @@ ops:
 
     where/zeros_like/scatter_nd sentinel chains with a fixed-grid,
 
-    ACLGraph-capturable launch.
+    ACLGraph-capturable launch. Also served on Hygon by
+
+    flaggems_vllm.paged_scatter_triton, as plain Triton (v0) or with TLE
+
+    shared-memory slot broadcast (v1), selected by GET_FLAGGEMS_VERSION.
 
     '
   for:
@@ -2920,6 +3085,7 @@ ops:
   labels:
   - fused
   - vLLM
+  - TLE
   kind:
   - NeuralNetwork
   stages:
@@ -3059,6 +3225,27 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.5'
+- id: qsa_select_paged_prefill
+  description: 'Select compressed QSA key groups for packed prefill queries from a paged
+
+    cache. Supports BF16 and FP8 E4M3FN on NVIDIA SM90, MThreads MUSA, and MetaX MACA with caller-provided visibility,
+
+    FP32 scoring, block Top-K 512/1024/2048, and -1 padding for short rows. On Ascend 910B
+
+    the same API supports BF16 and INT8 Q/K; INT8 additionally takes q_scale [rows,heads]
+
+    and k_scale [pages,page_size,1] dequant scales. Direct-call Python API; does not
+
+    expand group indices to original tokens.'
+  for:
+  - None
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - beta: '0.4'
 - id: qsa_sparse_paged_attention
   description: 'Computes sparse grouped-query attention over paged BF16 or FP8 KV
     caches
@@ -3077,18 +3264,23 @@ ops:
   stages:
   - alpha: '5.5'
 - id: quant_lightning_indexer
-  description: 'Ascend paged C4 logical top-k indexer with explicit request positions
+  description: 'Triton/TLE quantized INT8 TND Lightning Indexer for Ascend and Hygon,
 
-    and key lengths. Supports floating or INT8 queries/keys, per-query-head
+    aligned with torch.ops._C_ascend.npu_vllm_quant_lightning_indexer across PA_BSND
 
-    scales and per-cache-row key scales without materializing gathered KV.
+    compressed-4 paged INT8 K cache, H=32/64, sparse_count 1..2048, sparse_mode 3,
+
+    and optional fused GLM KPool token expansion (expand_tokens).
 
     '
   for:
-  - None
+  - npu_vllm_quant_lightning_indexer
   labels:
   - fused
+  - TLE
+  - DSA
   - vLLM
+  - NoCPU
   kind:
   - Attention
   stages:
@@ -3403,6 +3595,19 @@ ops:
   - Activation
   stages:
   - stable: '2.0'
+- id: silu_and_mul_dynamic_int8_quant
+  description: Fuse BF16 SwiGLU and symmetric per-token INT8 quantization on MetaX.
+  for:
+  - silu_and_mul
+  - dynamic_scaled_int8_quant
+  labels:
+  - fused
+  - vLLM
+  - Quantization
+  kind:
+  - Quantization
+  stages:
+  - beta: '0.4.0'
 - id: silu_and_mul_out
   description: A variant of `silu_and_mul` with an extra `out` argument.
   for:
@@ -3464,6 +3669,28 @@ ops:
   - Activation
   stages:
   - stable: '5.3'
+- id: silu_mul_per_token_group_quant_fp8_colmajor
+  description: 'Fused SiLU times up projection and per-token group-128 FP8
+
+    quantization with column-major FP32 scales. Aligns with vLLM 0.23;
+
+    supports contiguous FP16, BF16 and FP32 input on NVIDIA SM90+, MetaX
+
+    C550, T-Head PPU, MTT S5000 and Hygon gfx936. The default output dtype
+
+    and automatic UE8M0 selection follow the active vLLM platform.
+
+    '
+  for:
+  - None
+  labels:
+  - fused
+  - NoCPU
+  - vLLM
+  kind:
+  - Quantization
+  stages:
+  - alpha: '5.4'
 - id: skip_layer_norm
   description: 'An optimized operation used in Transformer models to improve performance
 
@@ -3868,6 +4095,17 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: vocab_parallel_embedding
+  description: Gathers the local BF16 shard of a vLLM vocabulary embedding and zeros nonlocal token IDs.
+  for:
+  - vllm.model_executor.layers.vocab_parallel_embedding.VocabParallelEmbedding
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: w8a8_block_matmul
   description: Matrix multiplication with block-wise scaled INT8 or FP8 activations
     and weights.
@@ -3936,3 +4174,22 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '3.0'
+- id: zero_block_ids
+  description: 'Clears the KV cache pages of the requested block IDs for every layer,
+    head group and virtual block split in one launch. The host precomputes a segment
+    table of absolute addresses, block strides and page sizes, so padded blocks,
+    blocks split into several physical kernel blocks and segments with different
+    page sizes all share one 3-D (block, segment, chunk) grid. Pages are zeroed as
+    raw 4-byte words, which is layout independent and needs only 4-byte alignment:
+    FP8/INT8, FP16/BF16 and FP32 caches are covered.
+
+    '
+  for:
+  - vllm.v1.worker.utils.KVBlockZeroer.zero_block_ids
+  labels:
+  - vLLM
+  - Attention
+  kind:
+  - DataMovement
+  stages:
+  - alpha: '0.4'

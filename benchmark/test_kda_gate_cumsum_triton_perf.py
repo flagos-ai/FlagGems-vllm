@@ -143,7 +143,9 @@ class KdaGateCumsumBenchmark(base.Benchmark):
 
 @pytest.mark.kda_gate_cumsum_triton
 @pytest.mark.skipif(
-    not (ON_ASCEND or ON_HYGON),
+    flaggems_vllm.vendor_name != "ascend"
+    and flaggems_vllm.vendor_name != "hygon"
+    and flaggems_vllm.vendor_name != "enflame",
     reason="the optimized KDA gate cumsum targets Ascend and Hygon",
 )
 def test_kda_gate_cumsum_perf():

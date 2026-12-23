@@ -10,7 +10,7 @@ from . import base
 from .qwen4_references import sparse_reference
 
 pytestmark = pytest.mark.skipif(
-    vendor_name != "thead",
+    vendor_name not in ("thead", "enflame"),
     reason="Legacy QSA ABI is retained only by T-Head; other backends use test_qsa_sparse_paged_attention.py",
 )
 

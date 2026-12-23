@@ -35,6 +35,24 @@ try:
         )
 except (ImportError, OSError):
     apply_bad_words_reference = None
+    if flaggems_vllm.vendor_name == "enflame":
+        import sys
+        import types
+
+        stubbed = "vllm.sampling_params" not in sys.modules
+        if stubbed:
+            sampling_params = types.ModuleType("vllm.sampling_params")
+            sampling_params.SamplingParams = type("SamplingParams", (), {})
+            sys.modules["vllm.sampling_params"] = sampling_params
+        try:
+            from vllm.v1.worker.gpu.sample.bad_words import (
+                apply_bad_words as apply_bad_words_reference,
+            )
+        except (ImportError, OSError):
+            apply_bad_words_reference = None
+        finally:
+            if stubbed:
+                sys.modules.pop("vllm.sampling_params", None)
 
 
 DEVICE = torch.device(flaggems_vllm.device)

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import warnings
 from pathlib import Path
 
@@ -55,6 +56,41 @@ _VENDOR_BENCHMARKS = {
         require_mthreads_operator,
     ),
 }
+
+
+def _require_enflame_operator():
+    module = importlib.import_module(
+        "flaggems_vllm.runtime.backend._enflame.ops.fused_q"
+    )
+    assert gems.fused_q is module.fused_q, "Public fused_q must use the enflame backend"
+    return gems.fused_q
+
+
+def _build_enflame_inputs(binding, dtype):
+    _, reference = workload.build_inputs(binding, dtype, "cpu")
+    values = {
+        name: value.to(gems.device) if isinstance(value, torch.Tensor) else value
+        for name, value in reference.items()
+    }
+    return reference, values
+
+
+def _assert_enflame_outputs(reference, values, outputs):
+    fp8 = torch.float8_e4m3fn
+    assert isinstance(outputs, tuple) and len(outputs) == 3
+    assert tuple(out.dtype for out in outputs) == (fp8, torch.float32, fp8)
+    device = values["q_pe"].device
+    assert all(out.device == device and out.is_contiguous() for out in outputs)
+    cpu_outputs = (
+        outputs[0].view(torch.uint8).cpu().view(fp8),
+        outputs[1].cpu(),
+        outputs[2].view(torch.uint8).cpu().view(fp8),
+    )
+    assert all(torch.isfinite(out.float()).all() for out in cpu_outputs)
+    assert_benchmark_case(reference, cpu_outputs)
+    for name, value in reference.items():
+        if isinstance(value, torch.Tensor):
+            assert torch.equal(values[name].cpu(), value), f"Input {name} was modified"
 
 
 def _native_reference():
@@ -171,6 +207,13 @@ def test_fused_q_benchmark():
             gems_op=require_operator(),
             build_device_inputs=build_inputs,
             assert_device_outputs=assert_outputs,
+        )
+    elif gems.vendor_name == "enflame":
+        bench = VendorFusedQBenchmark(
+            torch_op=None,
+            gems_op=_require_enflame_operator(),
+            build_device_inputs=_build_enflame_inputs,
+            assert_device_outputs=_assert_enflame_outputs,
         )
     elif gems.vendor_name == "nvidia":
         assert torch.cuda.is_available(), "NVIDIA CUDA is unavailable"

@@ -27,6 +27,9 @@ from flaggems_vllm.runtime.backend._metax.FLA.fused_recurrent_kda_packed_decode 
 from flaggems_vllm.runtime.backend._metax.FLA.fused_sigmoid_gating_delta_rule_update import (
     fused_sigmoid_gating_delta_rule_update,
 )
+from flaggems_vllm.runtime.backend._metax.ops.bf16_paged_mqa_logits import (
+    bf16_paged_mqa_logits,
+)
 from flaggems_vllm.runtime.backend._metax.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
 )
@@ -41,6 +44,9 @@ from flaggems_vllm.runtime.backend._metax.ops.deep_gemm_fp8_o_proj import (
     deep_gemm_fp8_o_proj,
 )
 from flaggems_vllm.runtime.backend._metax.ops.dsv41_o_proj import dsv41_o_proj
+from flaggems_vllm.runtime.backend._metax.ops.flash_mla_sparse_fwd import (
+    flash_mla_sparse_fwd,
+)
 from flaggems_vllm.runtime.backend._metax.ops.flash_mla_sparse_fwd_w8a8 import (
     flash_mla_sparse_fwd_w8a8,
 )
@@ -57,8 +63,12 @@ from flaggems_vllm.runtime.backend._metax.ops.fused_deepseek_v4_kv_rope_insert i
 from flaggems_vllm.runtime.backend._metax.ops.fused_indexer_weight_scale import (
     fused_indexer_weight_scale,
 )
+from flaggems_vllm.runtime.backend._metax.ops.fused_kda_gate import fused_kda_gate
 from flaggems_vllm.runtime.backend._metax.ops.fused_kda_gate_chunk_cumsum import (
     fused_kda_gate_chunk_cumsum,
+)
+from flaggems_vllm.runtime.backend._metax.ops.fused_kimi_k3_mla_decode_q_concat_ds_mla_insert import (
+    fused_kimi_k3_mla_decode_q_concat_ds_mla_insert,
 )
 from flaggems_vllm.runtime.backend._metax.ops.fused_kimi_k3_mla_decode_q_concat_kv_cache_insert import (
     fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
@@ -90,6 +100,9 @@ from flaggems_vllm.runtime.backend._metax.ops.fused_recurrent import (
     fused_recurrent_gated_delta_rule_packed_decode,
 )
 from flaggems_vllm.runtime.backend._metax.ops.gdn_w8a16 import gdn_w8a16
+from flaggems_vllm.runtime.backend._metax.ops.gemma4_fused_routing_kernel_triton import (
+    gemma4_fused_routing_kernel_triton,
+)
 from flaggems_vllm.runtime.backend._metax.ops.hc_collapse import hc_collapse
 from flaggems_vllm.runtime.backend._metax.ops.hc_combine import hc_combine
 from flaggems_vllm.runtime.backend._metax.ops.hc_combine_norm import hc_combine_norm
@@ -101,11 +114,19 @@ from flaggems_vllm.runtime.backend._metax.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
 from flaggems_vllm.runtime.backend._metax.ops.int8_einsum import int8_einsum
+from flaggems_vllm.runtime.backend._metax.ops.lightning_attention import (
+    lightning_attention,
+    lightning_attention_decode,
+)
 from flaggems_vllm.runtime.backend._metax.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._metax.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._metax.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._metax.ops.matmul_persistent import matmul_persistent
+from flaggems_vllm.runtime.backend._metax.ops.megapreattention import megapreattention
 from flaggems_vllm.runtime.backend._metax.ops.mhc_pre_broadcast import mhc_pre_broadcast
+from flaggems_vllm.runtime.backend._metax.ops.mhc_shifted_post_pre import (
+    mhc_shifted_post_pre,
+)
 from flaggems_vllm.runtime.backend._metax.ops.moe_permute import moe_permute
 from flaggems_vllm.runtime.backend._metax.ops.moe_unpermute import moe_unpermute
 from flaggems_vllm.runtime.backend._metax.ops.per_token_group_quant_fp8 import (
@@ -131,6 +152,9 @@ from flaggems_vllm.runtime.backend._metax.ops.silu_and_mul_quant import (
     silu_and_mul_quant,
     silu_and_mul_quant_out,
 )
+from flaggems_vllm.runtime.backend._metax.ops.silu_mul_per_token_group_quant_fp8_colmajor import (
+    silu_mul_per_token_group_quant_fp8_colmajor,
+)
 from flaggems_vllm.runtime.backend._metax.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
     split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
 )
@@ -144,6 +168,7 @@ from flaggems_vllm.runtime.backend._metax.ops.w8a8_block_int8_bmm import (
 from flaggems_vllm.runtime.backend._metax.ops.w8a8_block_matmul import w8a8_block_matmul
 
 __all__ = [
+    "bf16_paged_mqa_logits",
     "build_flashinfer_mixed_sparse_indices",
     "chunk_kda_fwd_intra",
     "compute_topk_scores",
@@ -151,6 +176,7 @@ __all__ = [
     "cp_gather_indexer_k_quant_cache",
     "deep_gemm_fp8_o_proj",
     "dsv41_o_proj",
+    "flash_mla_sparse_fwd",
     "flash_mla_sparse_fwd_w8a8",
     "flash_mla_with_kvcache",
     "flash_mla_with_kvcache_fwd_w8a8_int8",
@@ -158,7 +184,9 @@ __all__ = [
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
+    "fused_kda_gate",
     "fused_kda_gate_chunk_cumsum",
+    "fused_kimi_k3_mla_decode_q_concat_ds_mla_insert",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
     "fused_kimi_k3_mla_key_concat_kv_cache_insert",
@@ -176,6 +204,7 @@ __all__ = [
     "fused_recurrent_kda_packed_decode",
     "fused_sigmoid_gating_delta_rule_update",
     "gdn_w8a16",
+    "gemma4_fused_routing_kernel_triton",
     "hc_collapse",
     "hc_combine",
     "hc_combine_norm",
@@ -184,10 +213,14 @@ __all__ = [
     "hc_silu",
     "hc_split_sinkhorn",
     "int8_einsum",
+    "lightning_attention",
+    "lightning_attention_decode",
     "mamba_mixer",
     "marlin_gemm",
     "matmul_persistent",
+    "megapreattention",
     "mhc_pre_broadcast",
+    "mhc_shifted_post_pre",
     "moe_permute",
     "moe_unpermute",
     "per_token_group_quant_fp8",
@@ -204,6 +237,7 @@ __all__ = [
     "scaled_int8_quant",
     "silu_and_mul_quant",
     "silu_and_mul_quant_out",
+    "silu_mul_per_token_group_quant_fp8_colmajor",
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
     "top_k_top_p",

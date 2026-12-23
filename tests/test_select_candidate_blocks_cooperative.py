@@ -40,7 +40,7 @@ def _has_histogram_mask():
 
 
 pytestmark = pytest.mark.skipif(
-    not _has_histogram_mask(),
+    flaggems_vllm.vendor_name != "ascend" and not _has_histogram_mask(),
     reason="tl.histogram with mask parameter not available",
 )
 
@@ -227,6 +227,12 @@ NATIVE_CASES = [
 
 def _capture(fn):
     fn()
+    if flaggems_vllm.vendor_name == "ascend":
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            out = fn()
+        return graph, out
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -270,7 +276,10 @@ def test_select_candidate_blocks_cooperative_native_cases(ends, k):
     graph, out = _capture(cooperative)
     fill_logits(1)
     graph.replay()
-    torch.cuda.synchronize()
+    if flaggems_vllm.vendor_name == "ascend":
+        torch.npu.synchronize()
+    else:
+        torch.cuda.synchronize()
     assert_same_sets(out)
 
 
@@ -300,6 +309,138 @@ def test_select_candidate_blocks_cooperative_short_rows_padding():
     assert sorted(out[1][out[1] >= 0].tolist()) == [0]
     assert sorted(out[2][out[2] >= 0].tolist()) == list(range(11))
     assert int((out[2] == -1).sum()) == k - 11
+
+
+@pytest.mark.select_candidate_blocks_cooperative
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend dispatch")
+@pytest.mark.parametrize("bound", [None, 4, 1024])
+def test_candidate_negative_infinity(bound):
+    # Only the newest block survives, even though four blocks are in range.
+    logits = torch.full((2, 8192), -float("inf"), device=device)
+    ends = torch.tensor([32, 0], device=device, dtype=torch.int32)
+    out = torch.empty((2, 512), device=device, dtype=torch.int32)
+    select_candidate_blocks_cooperative(logits, ends, 8, out, max_seq_len=bound)
+    ref, scores = _torch_ref(logits, ends, 8, 512)
+    _check_against_ref(out, ref, scores, ends, 8, 512)
+    assert (out == -1).sum().item() == out.numel() - 1
+
+
+@pytest.mark.select_candidate_blocks_cooperative
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend dispatch")
+@pytest.mark.parametrize("bound", [0, 512, 513, None])
+def test_ascend_candidate_prefix(bound):
+    rows, k = 64, 512
+    live = 1024 if bound is None else bound
+    ends = [0, 1, live * 8, max(0, live * 8 - 3)] * (rows // 4)
+    if not live:
+        ends = [0] * rows
+    logits, row_ends = _make_inputs(rows, 8192, ends)
+    logits[:, 8:16] = -float("inf")
+    logits[:, 16] = float("nan")
+    out = torch.full((rows, k), 12345, dtype=torch.int32, device=device)
+    workspace = torch.empty(1 << 20, dtype=torch.uint8, device=device)
+    select_candidate_blocks_cooperative(
+        logits, row_ends, 8, out, workspace=workspace, max_seq_len=bound
+    )
+    ref, scores = _torch_ref(logits, row_ends, 8, k)
+    _check_against_ref(out, ref, scores, row_ends, 8, k)
+    assert bool((out >= -1).all())
+
+
+@pytest.mark.select_candidate_blocks_cooperative
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend dispatch")
+@pytest.mark.parametrize("block, width, bound", [(1, 512, 512), (8, 262144, None)])
+def test_ascend_candidate_tile_edges(block, width, bound):
+    ends = [1, width - 3, width]
+    logits, row_ends = _make_inputs(len(ends), width, ends)
+    logits[1, 0] = float("nan")
+    logits[2, :-block] = -float("inf")
+    out = torch.empty((len(ends), 512), device=device, dtype=torch.int32)
+    select_candidate_blocks_cooperative(logits, row_ends, block, out, max_seq_len=bound)
+    ref, scores = _torch_ref(logits, row_ends, block, 512)
+    _check_against_ref(out, ref, scores, row_ends, block, 512)
+    assert bool((out >= -1).all())
+
+
+@pytest.mark.select_candidate_blocks_cooperative
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend dispatch")
+@torch.inference_mode()
+def test_ascend_candidate_sample_recovery():
+    # Each prefix uses a different threshold. Cover both rejection directions,
+    # partial tiles, ties, -inf padding and short rows in the same launch.
+    rows, width, block, k = 64, 524288, 8, 2048
+    ends = [width, width - 3, width - 57, 32768 * block, 0, 9, 2049 * block, width - 1]
+    logits, row_ends = _make_inputs(rows, width, ends * (rows // len(ends)))
+    logits[0::8, : 4096 * block] += 100  # sample too high, fewer than k survive
+    logits[1::8, : 4096 * block] -= 100  # sample too low, exceeds capacity
+    logits[2::8, :] = 0
+    logits[3::8, :] = -float("inf")
+    logits[7::8, 17] = float("nan")
+    out = _run_gems(logits, row_ends, block, k)
+    ref, scores = _torch_ref(logits, row_ends, block, k)
+    _check_against_ref(out, ref, scores, row_ends, block, k)
+    assert bool((out >= -1).all())
+
+
+@pytest.mark.select_candidate_blocks_cooperative
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="Hygon dispatch")
+@pytest.mark.parametrize("bound", [None, 4, 1024])
+def test_hygon_candidate_negative_infinity(bound):
+    # Only the newest block survives, even though four blocks are in range.
+    logits = torch.full((2, 8192), -float("inf"), device=device)
+    ends = torch.tensor([32, 0], device=device, dtype=torch.int32)
+    out = torch.empty((2, 512), device=device, dtype=torch.int32)
+    select_candidate_blocks_cooperative(logits, ends, 8, out, max_seq_len=bound)
+    ref, scores = _torch_ref(logits, ends, 8, 512)
+    _check_against_ref(out, ref, scores, ends, 8, 512)
+    assert (out == -1).sum().item() == out.numel() - 1
+
+
+@pytest.mark.select_candidate_blocks_cooperative
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="Hygon dispatch")
+@pytest.mark.parametrize("rows, nblocks", [(1, 4096), (1, 131072), (64, 16384)])
+def test_hygon_candidate_oversized_threshold_bin(rows, nblocks):
+    # Distinct FP32 scores in a single coarse bin. The winning ids are at the
+    # end, so truncating a large bin before exact selection loses winners.
+    scores = 1.0 + torch.arange(nblocks, device=device, dtype=torch.float32) * 2**-23
+    logits = scores.expand(rows, -1)
+    ends = torch.full((rows,), nblocks, device=device, dtype=torch.int32)
+    ends[-1] -= 3
+    out = torch.empty((rows, 512), device=device, dtype=torch.int32)
+    select_candidate_blocks_cooperative(logits, ends, 1, out)
+    expected = ends[:, None] - 512 + torch.arange(512, device=device)
+    assert torch.equal(out.sort(dim=1).values, expected)
+
+
+@pytest.mark.select_candidate_blocks_cooperative
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="Hygon dispatch")
+def test_hygon_candidate_reused_plan():
+    # Reuse one launch plan with different pointers, live tails and workspaces.
+    width, k = 131072, 512
+    workspace = torch.empty(1024 * 1024, dtype=torch.uint8, device=device)
+    for seed, ends in enumerate(([width, 17], [4097, width - 3], [0, 65537])):
+        logits, row_ends = _make_inputs(2, width, ends, seed=seed)
+        out = torch.empty((2, k), dtype=torch.int32, device=device)
+        select_candidate_blocks_cooperative(
+            logits, row_ends, 8, out, workspace=workspace if seed else None
+        )
+        ref, scores = _torch_ref(logits, row_ends, 8, k)
+        _check_against_ref(out, ref, scores, row_ends, 8, k)
+
+
+@pytest.mark.select_candidate_blocks_cooperative
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="Hygon dispatch")
+def test_hygon_candidate_biased_sample():
+    # The first tile overestimates the cutoff on row 0 and underestimates it
+    # on row 1. Both rows must agree with exact selection after refinement.
+    bound, k = 16381, 512
+    ramp = torch.arange(16384, device=device, dtype=torch.float32)
+    logits = torch.stack((-ramp, ramp))
+    ends = torch.tensor([bound, bound - 31], device=device, dtype=torch.int32)
+    out = torch.empty((2, k), device=device, dtype=torch.int32)
+    select_candidate_blocks_cooperative(logits, ends, 1, out, max_seq_len=bound)
+    ref, scores = _torch_ref(logits, ends, 1, k)
+    _check_against_ref(out, ref, scores, ends, 1, k)
 
 
 @pytest.mark.select_candidate_blocks_cooperative

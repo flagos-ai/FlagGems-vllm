@@ -127,6 +127,8 @@ def _verify_penalty_oracle(case, expected):
 def _sampling_device():
     import flaggems_vllm
 
+    if flaggems_vllm.vendor_name == "enflame":
+        return flaggems_vllm, torch.device("gcu", 0)
     if flaggems_vllm.vendor_name == "ascend":
         pytest.importorskip("torch_npu")
         if not torch.npu.is_available():

@@ -46,6 +46,11 @@ if not utils.QUICK_MODE:
 def test_cast_sigmoid(shape, dtype):
     x = torch.randn(shape, dtype=dtype, device=flaggems_vllm.device)
     snapshot = x.clone()
+    snapshot_ref = (
+        utils.to_reference(snapshot)
+        if flaggems_vllm.vendor_name == "enflame"
+        else snapshot
+    )
 
     res = flaggems_vllm.cast_sigmoid(x)
 
@@ -53,7 +58,7 @@ def test_cast_sigmoid(shape, dtype):
     assert res.dtype == dtype
     assert res.device == x.device
     utils.gems_assert_close(res, _reference(x, dtype), dtype)
-    utils.gems_assert_equal(x, snapshot)
+    utils.gems_assert_equal(x, snapshot_ref)
 
 
 @pytest.mark.cast_sigmoid
@@ -62,11 +67,12 @@ def test_cast_sigmoid(shape, dtype):
 def test_cast_sigmoid_vllm_fp32_form(shape, in_dtype):
     """vLLM's _cast_sigmoid: FP16/BF16 input, FP32 output."""
     x = torch.randn(shape, dtype=in_dtype, device=flaggems_vllm.device)
+    ref_x = utils.to_reference(x) if flaggems_vllm.vendor_name == "enflame" else x
 
     res = flaggems_vllm.cast_sigmoid(x, out_dtype=torch.float32)
 
     assert res.dtype == torch.float32
-    utils.gems_assert_close(res, x.float().sigmoid(), torch.float32)
+    utils.gems_assert_close(res, ref_x.float().sigmoid(), torch.float32)
 
 
 @pytest.mark.cast_sigmoid

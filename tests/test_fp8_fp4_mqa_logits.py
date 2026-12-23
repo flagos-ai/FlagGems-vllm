@@ -32,7 +32,63 @@ try:
         per_token_cast_to_fp4,
     )
 except ImportError:
-    pass
+    import flaggems_vllm
+
+    if flaggems_vllm.vendor_name == "enflame":
+        # vllm.third_party.deep_gemm needs libtorch_cuda.so, unavailable on GCU.
+
+        def _ceil_to_ue8m0(x):
+            bits = x.abs().float().view(torch.int32)
+            exp = ((bits >> 23) & 0xFF) + (bits & 0x7FFFFF).bool().to(torch.int32)
+            return (exp.clamp(1, 254) << 23).view(torch.float32)
+
+        def _quantize_to_fp4_e2m1(x):
+            ax = x.abs()
+            code = torch.zeros_like(x, dtype=torch.uint8)
+            for boundary, round_up in zip(
+                (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0),
+                (False, True, False, True, False, True, False),
+            ):
+                code += (ax >= boundary if round_up else ax > boundary).to(torch.uint8)
+            sign = (x < 0) & (code != 0)
+            code = code | (sign.to(torch.uint8) << 3)
+            return code.view(torch.int8)
+
+        def per_token_cast_to_fp4(x, use_ue8m0, gran_k=128):
+            m, n = x.shape
+            assert n % 2 == 0
+            padded_n = ((n + gran_k - 1) // gran_k) * gran_k
+            x_padded = torch.zeros((m, padded_n), dtype=x.dtype, device=x.device)
+            x_padded[:, :n] = x
+            x_view = x_padded.view(m, -1, gran_k)
+            x_amax = x_view.abs().float().amax(dim=2).clamp_min(1e-4)
+            sf = x_amax / 6.0
+            sf = _ceil_to_ue8m0(sf) if use_ue8m0 else sf
+            x_scaled = x_view * (1.0 / sf.unsqueeze(2))
+            codes = _quantize_to_fp4_e2m1(x_scaled).view(m, padded_n)
+            codes2 = codes.view(m, padded_n // 2, 2)
+            packed = (codes2[:, :, 0] & 0x0F) | ((codes2[:, :, 1] & 0x0F) << 4)
+            return packed[:, : n // 2].contiguous(), sf
+
+        def _dequantize_from_fp4_e2m1(x):
+            fp4_values = torch.tensor(
+                [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0],
+                device=x.device,
+                dtype=torch.float32,
+            )
+            sign, value_idx = (x & 0x08) != 0, (x & 0x07).to(torch.int32)
+            value = fp4_values[value_idx]
+            return torch.where(sign & (value_idx != 0), -value, value)
+
+        def cast_back_from_fp4(packed, sf, gran_k=128):
+            m, n2 = packed.shape
+            n = n2 * 2
+            unpacked = torch.zeros((m, n), dtype=torch.int8, device=packed.device)
+            unpacked[:, ::2] = packed & 0x0F
+            unpacked[:, 1::2] = (packed >> 4) & 0x0F
+            x_dequantized = _dequantize_from_fp4_e2m1(unpacked)
+            group_idx = torch.arange(n, device=packed.device) // gran_k
+            return x_dequantized * sf[:, group_idx]
 
 
 import flaggems_vllm
@@ -181,7 +237,10 @@ def _build_inputs(M, N, device, use_fp4=False):
 
 @pytest.mark.fp8_fp4_mqa_logits
 @pytest.mark.skipif(
-    not (torch.cuda.is_available() and SM90_AVAILABLE),
+    not (
+        torch.cuda.is_available()
+        and (SM90_AVAILABLE or flaggems_vllm.vendor_name == "enflame")
+    ),
     reason="requires CUDA with Hopper architecture (SM90+)",
 )
 @pytest.mark.skipif(
@@ -204,6 +263,8 @@ def test_fp8_fp4_mqa_logits(M, N, clean_logits, use_fp4):
         ref_out = reference_fp4_mqa_logits(
             q_values, q_scale, k_fp8, k_scale, weights, ks, ke
         )
+        if flaggems_vllm.vendor_name == "enflame":
+            ref_out = to_reference(ref_out)
     else:
         ref_out = vllm_fp8_fp4_mqa_logits(
             q=(q_values, None),
@@ -229,3 +290,30 @@ def test_fp8_fp4_mqa_logits(M, N, clean_logits, use_fp4):
     gems_assert_close(
         res_out, ref_out, res_out.dtype, equal_nan=True, atol=atol, reduce_dim=1
     )
+
+
+@pytest.mark.fp8_fp4_mqa_logits
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="requires MetaX")
+@pytest.mark.parametrize("num_queries,num_keys", [(5, 7), (65, 131)])
+def test_fp8_mqa_logits_metax(num_queries, num_keys):
+    generator = torch.Generator().manual_seed(42)
+    q = torch.randn(num_queries, 32, 128, generator=generator).to(torch.float8_e4m3fn)
+    k = torch.randn(num_keys, 128, generator=generator).to(torch.float8_e4m3fn)
+    scale = torch.linspace(0.25, 1.0, num_keys)
+    weights = torch.rand(num_queries, 32, generator=generator)
+    start = torch.ones(num_queries, dtype=torch.int32)
+    end = torch.full_like(start, num_keys - 1)
+    expected = (((q.float() @ k.float().T) * scale).relu() * weights[:, :, None]).sum(
+        dim=1
+    )
+    expected[:, 0] = expected[:, -1] = -torch.inf
+
+    actual = fp8_fp4_mqa_logits(
+        (q.to(device), None),
+        (k.to(device), scale.to(device)),
+        weights.to(device),
+        start.to(device),
+        end.to(device),
+        clean_logits=True,
+    )
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-5, atol=1e-4)

@@ -237,6 +237,23 @@ def _fp64_probe():
         with pytest.raises(NotImplementedError, match="Iluvatar Triton 3.1.0"):
             _call(logits, mapping, temperature, seed, pos, use_fp64=True)
         pytest.skip(reason)
+    if flaggems_vllm.vendor_name == "enflame":
+        reason = (
+            "enflame GCU has no native FP64 arithmetic; FP64 Triton "
+            "compilation segfaults"
+        )
+        with pytest.raises(NotImplementedError, match="enflame GCU"):
+            flaggems_vllm.gumbel_sample(
+                logits,
+                mapping,
+                temperature,
+                seed,
+                pos,
+                True,
+                False,
+                use_fp64=True,
+            )
+        pytest.skip(reason)
     output = _call(logits, mapping, temperature, seed, pos, use_fp64=True)
     _assert_ids(output, 2)
 
