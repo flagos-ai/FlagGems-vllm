@@ -30,6 +30,7 @@ Hygon BW1000 (gfx936, 80 CUs, 8 MB L2) optimizations:
    host-to-HCU launch overhead below kernel execution time on small shapes.
 """
 
+import logging
 import threading
 from typing import Optional
 
@@ -39,6 +40,9 @@ import triton.language as tl
 
 from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry, libtuner
+
+logger = logging.getLogger(__name__)
+
 
 # vLLM scalar type IDs for unsigned INT4 and bias-8 UINT4.
 UINT4_ID = (4 << 8) | (1 << 50)
@@ -536,6 +540,7 @@ def marlin_gemm(
     zero points for AWQ. The kernel preserves FP32 accumulation with either
     reduction flag. A supplied output buffer must have independent storage.
     """
+    logger.debug("GEMS_HYGON MARLIN_GEMM")
     return _marlin_gemm(
         a,
         c,

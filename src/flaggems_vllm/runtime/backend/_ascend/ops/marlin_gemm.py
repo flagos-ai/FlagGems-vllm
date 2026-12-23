@@ -41,6 +41,7 @@ Ascend 910B4 (Da Vinci architecture: 20 Cube / 40 Vector cores, 192 KB UB,
    partial groups.
 """
 
+import logging
 import os
 import threading
 from typing import Optional
@@ -50,6 +51,9 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
+
+logger = logging.getLogger(__name__)
+
 
 try:
     import triton.experimental.tle.language as tle
@@ -863,6 +867,7 @@ def marlin_gemm(
     zero points for AWQ. The kernel preserves FP32 accumulation with either
     reduction flag. A supplied output buffer must have independent storage.
     """
+    logger.debug("GEMS_ASCEND MARLIN_GEMM")
     return _marlin_gemm(
         a,
         c,
