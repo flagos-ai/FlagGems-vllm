@@ -4118,13 +4118,22 @@ else:
         from flaggems_vllm.runtime.backend import _hygon
         from flaggems_vllm.runtime.backend._hygon.mega import megamoe as hygon_mega
 
+        # Hygon ops eagerly imports unrelated kernels that need TLE or HIP.
+        # Always exercise the real package on Hygon and the real MegaMoE exports.
+        unavailable = []
+        if flaggems_vllm.vendor_name != "hygon":
+            if not has_triton_tle():
+                unavailable.extend(("causal_conv1d_fn", "causal_conv1d_update"))
+            if importlib.util.find_spec("triton.language.extra.hip") is None:
+                unavailable.append("megapreattention")
+
         with ExitStack() as imports:
-            if flaggems_vllm.vendor_name != "hygon" and not has_triton_tle():
-                # Hygon ops eagerly imports an unrelated TLE-only convolution.
-                # Restore both the module cache and the parent package after import.
-                name = f"{_hygon.__name__}.ops.causal_conv1d_update"
-                stub = SimpleNamespace(causal_conv1d_update=None)
-                imports.enter_context(patch.dict(sys.modules, {name: stub}))
+            if unavailable:
+                stubs = {
+                    f"{_hygon.__name__}.ops.{name}": SimpleNamespace(**{name: None})
+                    for name in unavailable
+                }
+                imports.enter_context(patch.dict(sys.modules, stubs))
                 imports.enter_context(patch.dict(vars(_hygon)))
 
             from flaggems_vllm.runtime.backend._hygon import ops as hygon_ops
