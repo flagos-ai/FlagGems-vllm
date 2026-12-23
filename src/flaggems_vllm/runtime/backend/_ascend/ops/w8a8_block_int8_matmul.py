@@ -28,6 +28,7 @@ import triton.language as tl
 from triton.backends.ascend.testing import do_bench_npu
 
 from flaggems_vllm import runtime
+from flaggems_vllm.flagtune.inference.cost_model import tensor_dtypes
 from flaggems_vllm.ops.w8a8_block_matmul import (
     _MAX_SPLITS,
     _splitk_post_hook,
@@ -484,15 +485,42 @@ def _w8a8_block_int8_group_dots(
 
 def _prune_group_reduce(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
-    groups = triton.next_power_of_2(args["G"])
-    vector_rows = 2 if args["BN"] == 128 and args["G"] > 1 else 4
-    return [
-        cfg
-        for cfg in configs
-        if cfg.kwargs["VR"] == vector_rows
-        and cfg.kwargs["VR"] <= args["BM"]
-        and groups * cfg.kwargs["VR"] * args["BN"] <= 16384
-    ]
+    baseline_vr = 2 if args["BN"] == 128 and args["G"] > 1 else 4
+    valid = []
+    for cfg in configs:
+        rows = cfg.kwargs["VR"]
+        cols = cfg.kwargs["VC"] or args["BN"]
+        chunk = cfg.kwargs["GROUP_CHUNK"]
+        if not cfg.kwargs["VC"] or args["C"].dtype != torch.bfloat16:
+            if rows != baseline_vr or cols != args["BN"] or chunk:
+                continue
+        # Zero already represents the full group axis.
+        if chunk and (chunk < 0 or chunk >= args["RG"] or args["RG"] % chunk):
+            continue
+        if rows <= 0 or cols <= 0 or args["BM"] % rows or args["BN"] % cols:
+            continue
+        # Split BF16 stores only when row starts are aligned to 32 bytes.
+        if cols < args["BN"] and args["N"] % 16:
+            continue
+        if (chunk or args["RG"]) * rows * cols <= 16384:
+            valid.append(cfg)
+    return valid
+
+
+@triton.jit
+def _group_reduce_chunk(
+    partials, a_scales, b_scales, row_valid, tile_valid, g, G, tile_size
+):
+    v = tl.load(
+        partials[None, :, :] + g[:, None, None] * tile_size,
+        g[:, None, None] < G,
+        0,
+    ).to(tl.float32)
+    sa = tl.load(
+        a_scales[None, :] + g[:, None], (g[:, None] < G) & row_valid[None, :], 0
+    )
+    sb = tl.load(b_scales + g, (g < G) & tile_valid, 0)
+    return tl.sum(v * sa[:, :, None] * sb[:, None, None], 0)
 
 
 @libentry()
@@ -500,9 +528,16 @@ def _prune_group_reduce(configs, named_args, **kwargs):
     configs=runtime.get_tuned_config("w8a8_block_int8_group_reduce_ascend"),
     key=["M", "N", "G", "BM", "BN", "RG"],
     strategy="default",
-    warmup=1,
-    rep=5,
-    use_cuda_graph=False,
+    warmup=5,
+    rep=20,
+    use_cuda_graph=True,
+    policy="flagtune",
+    flagtune_benchmark_top_k_only=True,
+    flagtune_op_id="flaggems_vllm/w8a8_block_matmul",
+    flagtune_variant="ascend_group_reduce",
+    flagtune_dtype_resolver=tensor_dtypes("C"),
+    flagtune_op_name="w8a8_block_matmul",
+    flagtune_expand_op_name="w8a8_block_int8_group_reduce",
     prune_configs_by={"early_config_prune": _prune_group_reduce},
 )
 @triton.jit
@@ -520,28 +555,38 @@ def _w8a8_block_int8_group_reduce_rows(
     BN: tl.constexpr,
     RG: tl.constexpr,
     VR: tl.constexpr,
+    VC: tl.constexpr,
+    GROUP_CHUNK: tl.constexpr,
 ):
+    cols: tl.constexpr = VC if VC else BN
+    chunk: tl.constexpr = GROUP_CHUNK if GROUP_CHUNK else RG
     task = tl.program_id(0)
     pm = task // (NP // BN)
     pn = task % (NP // BN)
-    r = tl.program_id(1) * VR + tl.arange(0, VR)
-    g = tl.arange(0, RG)
-    c = tl.arange(0, BN)
-    v = tl.load(
-        P
-        + (task * G + g[:, None, None]) * BM * BN
-        + r[None, :, None] * BN
-        + c[None, None, :],
-        g[:, None, None] < G,
-        0,
+    block = tl.program_id(1)
+    r = (block // (BN // cols)) * VR + tl.arange(0, VR)
+    c = (block % (BN // cols)) * cols + tl.arange(0, cols)
+    g = tl.arange(0, chunk)
+    partials = P + task * G * BM * BN + r[:, None] * BN + c[None, :]
+    a_scales = As + (pm * BM + r) * G
+    b_scales = Bs + (pn * BN // GN) * G
+    row_valid = pm * BM + r < M
+    tile_valid = pn * BN < N
+    res = _group_reduce_chunk(
+        partials, a_scales, b_scales, row_valid, tile_valid, g, G, BM * BN
     )
-    sa = tl.load(
-        As + (pm * BM + r[None, :]) * G + g[:, None],
-        (g[:, None] < G) & ((pm * BM + r[None, :]) < M),
-        0,
-    )
-    sb = tl.load(Bs + (pn * BN // GN) * G + g, (g < G) & (pn * BN < N), 0)
-    res = tl.sum(_scale_group(v, sa[:, :, None], sb[:, None, None]), 0)
+    if GROUP_CHUNK:
+        for start in range(chunk, G, chunk):
+            res += _group_reduce_chunk(
+                partials,
+                a_scales,
+                b_scales,
+                row_valid,
+                tile_valid,
+                start + g,
+                G,
+                BM * BN,
+            )
     tl.store(
         C + (pm * BM + r[:, None]) * N + pn * BN + c[None, :],
         res.to(C.dtype.element_ty),
@@ -566,20 +611,35 @@ def _stream_block_m(M, groups):
 def _prune_stream_configs(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
     bm = _stream_block_m(args["MR"], args["K"] // 128)
-    return [cfg for cfg in configs if cfg.kwargs["BM"] == bm]
+    # Split a single scale group when both half-tiles contain output columns.
+    narrow_bf16 = args["C"].dtype == torch.bfloat16 and 64 < args["NR"] <= 128
+    block_ns = (64, 128) if narrow_bf16 else (128,)
+    return [
+        cfg
+        for cfg in configs
+        if cfg.kwargs["BM"] == bm
+        and cfg.kwargs["BN"] in block_ns
+        and bm // 2 % cfg.kwargs["VR"] == 0
+        and (args["C"].dtype == torch.bfloat16 or cfg.kwargs["VR"] == 16)
+    ]
 
 
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("w8a8_block_int8_stream_ascend"),
     prune_configs_by={"early_config_prune": _prune_stream_configs},
-    # Padded M also identifies the host-selected tile geometry, so an old
-    # cached BM32 choice cannot survive a switch to BM128.
     key=["MR", "NR", "K", "PRELOAD", "M"],
     strategy="default",
-    warmup=1,
-    rep=5,
-    use_cuda_graph=False,
+    warmup=5,
+    rep=20,
+    use_cuda_graph=True,
+    policy="flagtune",
+    flagtune_op_name="w8a8_block_matmul",
+    flagtune_expand_op_name="w8a8_block_int8_stream",
+    flagtune_op_id="flaggems_vllm/w8a8_block_matmul",
+    flagtune_variant="ascend_stream",
+    flagtune_dtype_resolver=tensor_dtypes("C"),
+    flagtune_benchmark_top_k_only=True,
 )
 @triton.jit
 def _w8a8_block_int8_stream(
@@ -728,14 +788,35 @@ def _w8a8_block_int8_stream(
 
 def _prune_pipeline_configs(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
-    _, _, group_chunk, _, block_m = _pipeline_geometry(
-        args["MR"], args["NR"], args["K"], args["SCALE_MAJOR"]
-    )
-    return [
-        cfg
-        for cfg in configs
-        if cfg.kwargs["GG"] == group_chunk and cfg.kwargs["BM"] == block_m
-    ]
+    if (
+        _w8a8_block_int8_pipeline.fn._flagtune_mode is runtime.TuningMode.DEFAULT
+        or args["C"].dtype != torch.bfloat16
+    ):
+        _, _, group_chunk, _, block_m = _pipeline_geometry(
+            args["MR"], args["NR"], args["K"], args["SCALE_MAJOR"]
+        )
+        default = {"BM": block_m, "BN": 128, "GG": group_chunk, "VR": 8}
+        return [cfg for cfg in configs if cfg.kwargs == default]
+
+    m, n, workers = args["M"], args["N"], args["W"]
+    slot_elements = args["P"].numel() // (2 * workers)
+    valid = []
+    for cfg in configs:
+        tile = cfg.kwargs
+        bm, bn, gg, vr = tile["BM"], tile["BN"], tile["GG"], tile["VR"]
+        # The persistent grid visits complete tiles, each with one B scale.
+        if m % bm or n % bn or 128 % bn or (m // bm) * (n // bn) < workers:
+            continue
+        if args["DIRECT_A"] and m - bm >= args["MR"]:
+            continue  # A direct copy must have at least one real row.
+        if bm * bn * gg > slot_elements or (bm // 2) % vr:
+            continue
+        # The row-major scale path and larger accumulators leave less UB
+        # for the FP32 vector reduction.
+        vector_limit = 16384 if args["SCALE_MAJOR"] and bm * bn <= 8192 else 8192
+        if gg * vr * bn <= vector_limit:
+            valid.append(cfg)
+    return valid
 
 
 @libentry()
@@ -743,9 +824,16 @@ def _prune_pipeline_configs(configs, named_args, **kwargs):
     configs=runtime.get_tuned_config("w8a8_block_int8_pipeline_ascend"),
     key=["MR", "NR", "K", "SCALE_MAJOR", "DIRECT_A", "DIRECT_B"],
     strategy="default",
-    warmup=1,
-    rep=5,
-    use_cuda_graph=False,
+    warmup=5,
+    rep=20,
+    use_cuda_graph=True,
+    flagtune_op_name="w8a8_block_matmul",
+    flagtune_expand_op_name="w8a8_block_int8_pipeline",
+    policy="flagtune",
+    flagtune_benchmark_top_k_only=True,
+    flagtune_op_id="flaggems_vllm/w8a8_block_matmul",
+    flagtune_variant="ascend_pipeline",
+    flagtune_dtype_resolver=tensor_dtypes("C"),
     prune_configs_by={"early_config_prune": _prune_pipeline_configs},
 )
 @triton.jit
@@ -1136,7 +1224,10 @@ def _grouped_matmul(A, B, As, Bs, M, N, K, output_dtype):
             num_stages=1,
         )
         _w8a8_block_int8_group_reduce_rows[
-            lambda meta: (tasks, triton.cdiv(min(M, bm), meta["VR"]))
+            lambda meta: (
+                tasks,
+                triton.cdiv(min(M, bm), meta["VR"]) * (bn // (meta["VC"] or bn)),
+            )
         ](
             P,
             As,

@@ -169,10 +169,19 @@ def _per_token_group_quant_fp8(
     )
 
 
+def _is_stream_capturing(device: torch.device) -> bool:
+    if device.type != "lpu":
+        return False
+    lpu = getattr(torch, "lpu", None)
+    fn = getattr(lpu, "is_current_stream_capturing", None)
+    return bool(callable(fn) and fn())
+
+
 def _allocate_outputs(x, groups_per_row, dtype, column_major, dual):
     rows = x.shape[0]
     scale_shape = [groups_per_row, rows] if column_major else [rows, groups_per_row]
-    if dual and rows > 1:
+    single_owner = rows <= 1 or (rows <= 16 and _is_stream_capturing(x.device))
+    if dual and not single_owner:
         q = torch.ops.lpu.empty_with_format(
             list(x.shape),
             dtype=dtype,
