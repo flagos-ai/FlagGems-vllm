@@ -12,7 +12,7 @@ from flaggems_vllm.runtime import torch_device_fn
 logger = logging.getLogger(__name__)
 
 
-def _config(t, h, contiguous):
+def _config(t: int, h: int, contiguous: bool) -> tuple[int, int, int]:
     # S5000 has 60 SMs and warp32. The larger L2 favors wider groups of
     # narrow contiguous rows; stride-2 rows need fewer tokens per CTA.
     if h <= 128:

@@ -12,7 +12,7 @@ from flaggems_vllm.runtime import torch_device_fn
 logger = logging.getLogger(__name__)
 
 
-def _config(t, h, contiguous):
+def _config(t: int, h: int, contiguous: bool) -> tuple[int, int, int]:
     # Large narrow rows benefit from grouping tokens into a CTA. Strided
     # inputs favor narrower tiles to avoid excess memory transactions.
     if h <= 128:

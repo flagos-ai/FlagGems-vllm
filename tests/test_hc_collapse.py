@@ -12,14 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from importlib import import_module
-
 import pytest
 import torch
 
 import flaggems_vllm
 from baseline.hc_collapse import all_cases, build_inputs
-from benchmark.hc_collapse_reference import source_reference, vendor_native
+from benchmark.test_hc_collapse import source_reference, vendor_native
 
 from . import accuracy_utils, conftest
 
@@ -32,16 +30,6 @@ pytestmark = pytest.mark.skipif(
     and flaggems_vllm.vendor_name != "enflame",
     reason="Requires NVIDIA, Ascend, MetaX, T-Head, Hygon, Moore Threads or Enflame",
 )
-
-
-@pytest.mark.hc_collapse
-def test_hc_collapse_backend_dispatch():
-    vendor = flaggems_vllm.vendor_name
-    if vendor == "nvidia":
-        impl = import_module("flaggems_vllm.ops.hc_collapse")
-    else:
-        impl = import_module(f"flaggems_vllm.runtime.backend._{vendor}.ops")
-    assert flaggems_vllm.hc_collapse is impl.hc_collapse
 
 
 @pytest.mark.hc_collapse

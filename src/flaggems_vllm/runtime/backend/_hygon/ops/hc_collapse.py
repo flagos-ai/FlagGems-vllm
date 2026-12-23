@@ -12,7 +12,7 @@ from flaggems_vllm.runtime import torch_device_fn
 logger = logging.getLogger(__name__)
 
 
-def _config(t, h, contiguous):
+def _config(t: int, h: int, contiguous: bool) -> tuple[int, int, int]:
     # BW has 80 CUs and 64 lanes per wave. Use narrow waves for decode,
     # larger contiguous tiles for prefill, and group short rows for throughput.
     if h <= 128:
