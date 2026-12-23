@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
 
+import logging
 from typing import Tuple
 
 import torch
@@ -11,6 +12,8 @@ from triton.language.extra import libdevice
 
 from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry
+
+logger = logging.getLogger(__name__)
 
 
 @core.extern
@@ -62,6 +65,7 @@ def _silu_and_mul_dynamic_int8_quant_kernel(
 def silu_and_mul_dynamic_int8_quant(
     gate_up: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    logger.debug("GEMS_METAX SILU_AND_MUL_DYNAMIC_INT8_QUANT")
     if gate_up.ndim != 2 or gate_up.shape[1] % 2 != 0:
         raise ValueError("gate_up must have shape [tokens, 2 * width]")
     if gate_up.dtype != torch.bfloat16 or gate_up.device.type != "cuda":

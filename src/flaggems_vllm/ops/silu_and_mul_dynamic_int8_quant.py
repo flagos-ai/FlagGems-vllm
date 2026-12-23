@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
 
+import logging
 from typing import Tuple
 
 import torch
 
 from flaggems_vllm import runtime
+
+logger = logging.getLogger(__name__)
 
 
 def silu_and_mul_dynamic_int8_quant(
@@ -24,6 +27,7 @@ def silu_and_mul_dynamic_int8_quant(
     activations saturate to their signed endpoint when the FP32
     inverse scale overflows. The Triton target must be MACA.
     """
+    logger.debug("GEMS SILU_AND_MUL_DYNAMIC_INT8_QUANT")
     if runtime.device.vendor_name != "metax":
         raise NotImplementedError("SwiGLU dynamic INT8 quantization requires MetaX")
     from flaggems_vllm.runtime.backend._metax.ops.silu_and_mul_dynamic_int8_quant import (
