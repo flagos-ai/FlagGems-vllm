@@ -24,6 +24,7 @@ import triton.language as tl
 from flaggems_vllm.ops.cooperative_topk import _ordered_key
 from flaggems_vllm.ops.select_candidate_blocks_cooperative import (
     RADIX_TOPK_WORKSPACE_SIZE,
+    _block_scores_kernel,
     _check_inputs,
     _max_with_nan,
 )
@@ -41,6 +42,31 @@ if HAS_TLE:
     )
 
 logger = logging.getLogger(__name__)
+
+
+@triton.jit
+def _small_select(scores, lengths, out, width, K: tl.constexpr, TILE: tl.constexpr):
+    # One vector fits the row. Avoid persistent_topk's TLE allocation on MUSA.
+    row = tl.program_id(0)
+    n = tl.load(lengths + row)
+    i = tl.arange(0, TILE)
+    x = tl.load(scores + row * width + i, i < n, other=-float("inf"))
+    ids = tl.where(x != -float("inf"), i, -1)
+    if n <= K:
+        tl.store(out + row * K + i, ids, i < n)
+        return
+    key = _ordered_key(x)
+    prefix = tl.full((), 0, tl.uint32)
+    for bit in range(31, -1, -1):
+        pivot = prefix | (tl.full((), 1, tl.uint32) << bit)
+        count = tl.sum(((i < n) & (key >= pivot)).to(tl.int32), 0)
+        prefix = tl.where(count >= K, pivot, prefix)
+    above = (i < n) & (key > prefix)
+    need = K - tl.sum(above.to(tl.int32), 0)
+    equal = (i < n) & (key == prefix)
+    take = above | (equal & (tl.cumsum(equal.to(tl.int32), reverse=True) <= need))
+    pos = tl.cumsum(take.to(tl.int32)) - 1
+    tl.store(out + row * K + pos, ids, take)
 
 
 @triton.jit
@@ -264,14 +290,17 @@ def select_candidate_blocks_cooperative(
     logger.debug("GEMS_MTHREADS SELECT_CANDIDATE_BLOCKS_COOPERATIVE")
     _check_inputs(logits, row_ends, block_size, out)
     rows, k = out.shape
-    width = logits.shape[1] // 8
-    if not (
-        HAS_TLE
-        and block_size == 8
-        and logits.is_contiguous()
-        and logits.shape[1] % (512 * 8) == 0
-        and width > 4 * k
-        and supports_cooperative_candidates(rows, width, k)
+    width = triton.cdiv(logits.shape[1], block_size)
+    small = 0 < width <= 2048 and block_size <= 64
+    if not supports_cooperative_candidates(rows, width, k) or not (
+        small
+        or (
+            HAS_TLE
+            and block_size == 8
+            and logits.is_contiguous()
+            and logits.shape[1] % (512 * 8) == 0
+            and width > 4 * k
+        )
     ):
         return _generic_select(logits, row_ends, block_size, out, workspace)
     if workspace is not None and (
@@ -283,6 +312,29 @@ def select_candidate_blocks_cooperative(
             "select_candidate_blocks_cooperative: workspace must be a uint8 buffer of "
             f">= {RADIX_TOPK_WORKSPACE_SIZE} bytes on the logits device"
         )
+    if small:
+        scores = torch.empty((rows, width), device=logits.device, dtype=torch.float32)
+        lengths = torch.empty(rows, device=logits.device, dtype=torch.int32)
+        # The shared scoring kernel also initializes every output slot to -1.
+        _block_scores_kernel[(rows, triton.cdiv(width, 128))](
+            logits,
+            row_ends,
+            scores,
+            lengths,
+            out,
+            logits.stride(0),
+            logits.stride(1),
+            logits.shape[1],
+            width,
+            block_size,
+            triton.next_power_of_2(block_size),
+            k,
+            128,
+        )
+        _small_select[(rows,)](
+            scores, lengths, out, width, k, triton.next_power_of_2(width)
+        )
+        return
     ends = row_ends
     # Thin batches need more CTAs per row to saturate S5000.
     parts = 64 if rows <= 4 else 32

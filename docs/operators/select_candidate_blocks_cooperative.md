@@ -256,7 +256,7 @@ python -m pytest -qs benchmark/test_select_candidate_blocks_cooperative.py --mod
 
 On MUSA with FlagTree TLE, contiguous FP32 rows with eight-token blocks,
 a padded width divisible by 4096 and more than 4 × k padded blocks use a
-partitioned histogram. Other layouts retain the existing dispatch. Each
+partitioned histogram. Each
 partition scores complete tiles and masks the live tail. Rows with at most
 k live blocks write their IDs and padding directly.
 
@@ -271,3 +271,8 @@ Up to 256 entries are compared by ordered FP32 key, preferring newer IDs for
 ties. Larger buckets use four radix passes over the live prefix. The latter
 path can be slower for heavily tied or skewed inputs. Negative infinity
 produces padding even when an entire block is masked.
+
+For up to 2048 padded blocks of at most 64 tokens each, MUSA reuses the
+shared score kernel and selects the kth key in a single vector per row.
+This handles strided logits and short rows without persistent top-k shared
+memory allocation. Other layouts retain the existing dispatch.
