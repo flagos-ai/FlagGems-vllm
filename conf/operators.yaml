@@ -1421,7 +1421,10 @@ ops:
   stages:
   - alpha: '5.4'
 - id: fused_minimax_m3_qknorm_rope_kv_insert
-  description: Fuse MiniMax M3 QK RMSNorm, NeoX RoPE and paged KV and index cache insertion.
+  description: >-
+    Fuse MiniMax M3 QK RMSNorm and NeoX RoPE with optional paged KV and
+    index cache insertion. Ascend supports BF16 main Q/K preprocessing
+    only, with in-place K and optional separate Q output.
   for:
   - _C.fused_minimax_m3_qknorm_rope_kv_insert
   labels:
