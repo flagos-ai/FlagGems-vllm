@@ -250,6 +250,8 @@ def gdn_w8a16(
     QKV can be packed [T,2*H*K+HV*V] or a tuple of contiguous Q/K[1,T,H,K]
     and V[1,T,HV,V] tensors. The tuple route does not allocate a packed buffer.
     """
+    # The registered operator and its INT8 alias share this entry point.
+    logger.debug("GEMS_HYGON GDN_W8A16")
     logger.debug("GEMS_HYGON GDN_W8A16_INT8")
     if not isinstance(scale, (float, int)) or not isinstance(
         use_qk_l2norm_in_kernel, bool
