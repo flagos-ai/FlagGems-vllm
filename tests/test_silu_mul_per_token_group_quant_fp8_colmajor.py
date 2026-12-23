@@ -16,38 +16,27 @@ import inspect
 
 import pytest
 import torch
-from vllm.model_executor.layers.quantization.utils.fp8_utils import (
-    silu_mul_per_token_group_quant_fp8_colmajor as vllm_silu_mul_quant,
-)
 
 import flaggems_vllm
-from flaggems_vllm.utils.device_info import kernel_supports_fp8_e4m3
 
-VLLM_PARAMETERS = inspect.signature(vllm_silu_mul_quant).parameters
-SUPPORTED_VENDORS = ("nvidia", "metax", "thead", "mthreads", "hygon")
-NVIDIA_WITHOUT_FP8 = (
-    flaggems_vllm.vendor_name == "nvidia" and not kernel_supports_fp8_e4m3()
-)
+if flaggems_vllm.vendor_name == "ascend":
+    from baseline.silu_mul_per_token_group_quant_fp8_colmajor import (
+        silu_mul_per_token_group_quant_fp8_colmajor as baseline_silu_mul_quant,
+    )
+else:
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        silu_mul_per_token_group_quant_fp8_colmajor as baseline_silu_mul_quant,
+    )
 
-pytestmark = pytest.mark.skipif(
+BASELINE_PARAMETERS = inspect.signature(baseline_silu_mul_quant).parameters
+SUPPORTED_VENDORS = ("ascend", "nvidia", "metax", "thead", "mthreads", "hygon")
+
+
+@pytest.mark.silu_mul_per_token_group_quant_fp8_colmajor
+@pytest.mark.skipif(
     flaggems_vllm.vendor_name not in SUPPORTED_VENDORS,
     reason="this backend has no validated fused FP8 implementation",
 )
-requires_fp8 = pytest.mark.skipif(
-    NVIDIA_WITHOUT_FP8, reason="fused FP8 quantization requires NVIDIA SM90+"
-)
-
-
-@pytest.mark.silu_mul_per_token_group_quant_fp8_colmajor
-@pytest.mark.skipif(not NVIDIA_WITHOUT_FP8, reason="requires NVIDIA below SM90")
-def test_silu_mul_per_token_group_quant_fp8_colmajor_unsupported_arch():
-    x = torch.empty((128, 256), dtype=torch.float16, device=flaggems_vllm.device)
-    with pytest.raises(NotImplementedError, match="SM90"):
-        flaggems_vllm.silu_mul_per_token_group_quant_fp8_colmajor(x)
-
-
-@pytest.mark.silu_mul_per_token_group_quant_fp8_colmajor
-@requires_fp8
 @pytest.mark.parametrize(
     "shape",
     [(128, 256), (128, 4096), (512, 4096), (1024, 1792), (8192, 4096)],
@@ -58,7 +47,7 @@ def test_silu_mul_per_token_group_quant_fp8_colmajor_unsupported_arch():
 def test_silu_mul_per_token_group_quant_fp8_colmajor(
     shape, dtype, use_ue8m0, clamp_limit
 ):
-    if clamp_limit is not None and "clamp_limit" not in VLLM_PARAMETERS:
+    if clamp_limit is not None and "clamp_limit" not in BASELINE_PARAMETERS:
         pytest.skip("installed vLLM baseline does not support clamp_limit")
     torch.manual_seed(1337)
     x = torch.randn(shape, dtype=dtype, device=flaggems_vllm.device)
@@ -67,9 +56,9 @@ def test_silu_mul_per_token_group_quant_fp8_colmajor(
     x[0, 1] = -1.0
     x[0, shape[1] // 2 : shape[1] // 2 + 2] = -0.0
     reference_kwargs = {"use_ue8m0": use_ue8m0}
-    if "clamp_limit" in VLLM_PARAMETERS:
+    if "clamp_limit" in BASELINE_PARAMETERS:
         reference_kwargs["clamp_limit"] = clamp_limit
-    ref_output, ref_scales = vllm_silu_mul_quant(x, **reference_kwargs)
+    ref_output, ref_scales = baseline_silu_mul_quant(x, **reference_kwargs)
     output, scales = flaggems_vllm.silu_mul_per_token_group_quant_fp8_colmajor(
         x, use_ue8m0=use_ue8m0, clamp_limit=clamp_limit
     )
@@ -78,7 +67,10 @@ def test_silu_mul_per_token_group_quant_fp8_colmajor(
 
 
 @pytest.mark.silu_mul_per_token_group_quant_fp8_colmajor
-@requires_fp8
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in SUPPORTED_VENDORS,
+    reason="this backend has no validated fused FP8 implementation",
+)
 @pytest.mark.parametrize(
     "group_size, alpha, beta, dtype",
     [(64, 1.702, 1.0, torch.float16), (256, 0.75, -0.25, torch.float32)],
@@ -86,7 +78,7 @@ def test_silu_mul_per_token_group_quant_fp8_colmajor(
 def test_silu_mul_per_token_group_quant_fp8_colmajor_activation(
     group_size, alpha, beta, dtype
 ):
-    if "beta" not in VLLM_PARAMETERS:
+    if "beta" not in BASELINE_PARAMETERS:
         pytest.skip("installed vLLM baseline does not support alpha and beta")
 
     torch.manual_seed(1337)
@@ -96,7 +88,7 @@ def test_silu_mul_per_token_group_quant_fp8_colmajor_activation(
     kwargs = dict(
         group_size=group_size, alpha=alpha, beta=beta, eps=1e-8, use_ue8m0=True
     )
-    ref_output, ref_scales = vllm_silu_mul_quant(x, **kwargs)
+    ref_output, ref_scales = baseline_silu_mul_quant(x, **kwargs)
     out = torch.empty_like(ref_output)
     output, scales = flaggems_vllm.silu_mul_per_token_group_quant_fp8_colmajor(
         x, out, **kwargs
@@ -108,13 +100,35 @@ def test_silu_mul_per_token_group_quant_fp8_colmajor_activation(
 
 
 @pytest.mark.silu_mul_per_token_group_quant_fp8_colmajor
-@requires_fp8
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in SUPPORTED_VENDORS,
+    reason="this backend has no validated fused FP8 implementation",
+)
 def test_silu_mul_per_token_group_quant_fp8_colmajor_defaults():
     x = torch.randn((128, 256), dtype=torch.bfloat16, device=flaggems_vllm.device)
     x[0, 0] = 1.0
     x[0, 128] = -0.0
-    ref_output, ref_scales = vllm_silu_mul_quant(x)
+    ref_output, ref_scales = baseline_silu_mul_quant(x)
     output, scales = flaggems_vllm.silu_mul_per_token_group_quant_fp8_colmajor(x)
     assert output.dtype == ref_output.dtype
     assert torch.equal(output.view(torch.uint8), ref_output.view(torch.uint8))
     torch.testing.assert_close(scales, ref_scales, rtol=1e-6, atol=0)
+
+
+@pytest.mark.silu_mul_per_token_group_quant_fp8_colmajor
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend", reason="Ascend BF16 rounding"
+)
+def test_ascend_bf16_silu_product_precision():
+    # SiLU(1) rounds to 187/256 in BF16. Its product with 1.5 is exactly
+    # 561/512 in FP32, but would round to 1.09375 with another BF16 cast.
+    x = torch.ones((128, 256), dtype=torch.bfloat16, device=flaggems_vllm.device)
+    x[:, 128:] = 1.5
+    for op in (
+        baseline_silu_mul_quant,
+        flaggems_vllm.silu_mul_per_token_group_quant_fp8_colmajor,
+    ):
+        output, scales = op(x, use_ue8m0=False)
+        expected = torch.full_like(scales, (561 / 512) / 448)
+        torch.testing.assert_close(scales, expected, rtol=1e-6, atol=0)
+        assert torch.all(output.view(torch.uint8) == 0x7E)

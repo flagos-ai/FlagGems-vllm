@@ -7,7 +7,7 @@ import pytest
 import torch
 
 import flaggems_vllm
-from benchmark.minimax_m3_reference import ascend_native
+from benchmark.test_minimax_qknorm_rope_cache import ascend_native
 
 CACHE_NAMES = ("key_cache", "value_cache", "index_cache")
 
@@ -20,12 +20,16 @@ def device():
         with torch.npu.device(device):
             if not torch.npu.get_device_name(device).startswith("Ascend910B"):
                 pytest.skip("Ascend 910B correctness tests")
-            previous = torch.npu.config.allow_internal_format
-            torch.npu.config.allow_internal_format = False
-            try:
+            config = torch.npu.config
+            if hasattr(config, "allow_internal_format"):
+                previous = config.allow_internal_format
+                config.allow_internal_format = False
+                try:
+                    yield device
+                finally:
+                    config.allow_internal_format = previous
+            else:
                 yield device
-            finally:
-                torch.npu.config.allow_internal_format = previous
     elif vendor == "nvidia" and torch.cuda.is_available():
         yield torch.device("cuda", torch.cuda.current_device())
     elif vendor == "enflame":
@@ -195,3 +199,14 @@ def test_minimax_rejects_int32_positions(device):
     kwargs["positions"] = kwargs["positions"].int()
     with pytest.raises(ValueError, match="positions"):
         flaggems_vllm.minimax_qknorm_rope_cache(**kwargs)
+
+
+@pytest.mark.minimax_qknorm_rope_cache
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend required")
+@torch.inference_mode()
+def test_minimax_without_tensorview(device, monkeypatch):
+    from flaggems_vllm.runtime.backend._ascend import tensorview
+
+    monkeypatch.setattr(tensorview, "HAS_TENSORVIEW", False)
+    case = build_case(17, 8, device, layout="padded", edge=True)
+    check_call(flaggems_vllm.minimax_qknorm_rope_cache, case)
