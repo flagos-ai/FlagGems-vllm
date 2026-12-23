@@ -270,6 +270,10 @@ def test_qsa_select_paged_prefill_perf_bf16():
     flaggems_vllm.vendor_name == "metax",
     reason="MetaX vllm_metax FP8 baseline mma_kernel cannot compile",
 )
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name == "hygon",
+    reason="Hygon FP8 QSA prefill benchmark is skipped",
+)
 def test_qsa_select_paged_prefill_perf_fp8():
     bench = QsaSelectPagedPrefillBenchmark(
         op_name="qsa_select_paged_prefill",

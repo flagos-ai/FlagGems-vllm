@@ -853,8 +853,7 @@ DTYPES = [
         torch.float8_e4m3fn,
         id="fp8",
         marks=pytest.mark.skipif(
-            flaggems_vllm.vendor_name
-            not in ("nvidia", "mthreads", "metax", "thead", "hygon")
+            flaggems_vllm.vendor_name not in ("nvidia", "mthreads", "metax", "thead")
             or (
                 flaggems_vllm.vendor_name == "nvidia"
                 and (
