@@ -457,6 +457,34 @@ def test_apply_rotary_pos_emb_interleaved_views(tokens, index_dtype, inplace):
 
 
 @pytest.mark.apply_rotary_pos_emb
+@pytest.mark.parametrize("tokens", [8, 257])
+def test_apply_rotary_pos_emb_interleaved_replay(tokens):
+    """Repeat both grids with fresh buffers, shifted views and changed strides."""
+    device = flaggems_vllm.device
+    dtype = torch.bfloat16
+    for width, offset in ((192, 128), (192, 128), (192, 127), (96, 32)):
+        proj = torch.randn((tokens, 16, width), device=device, dtype=dtype)
+        q = proj[..., offset : offset + 64]
+        k = torch.randn((tokens, 1, 64), device=device, dtype=dtype)
+        table = torch.randn((257, 64), device=device, dtype=dtype)
+        cos, sin = table.chunk(2, dim=-1)
+        pos = torch.randint(0, 257, (tokens,), device=device)
+        expected = _torch_apply_rotary_pos_emb(
+            *(utils.to_reference(t, True) for t in (q, k, cos, sin)),
+            utils.to_reference(pos),
+            True,
+        )
+        saved = proj.clone()
+        actual = flaggems_vllm.apply_rotary_pos_emb(q, k, cos, sin, pos, True, True)
+        for out, original, ref in zip(actual, (q, k), expected):
+            assert out.data_ptr() == original.data_ptr()
+            utils.gems_assert_close(original, ref, dtype)
+        assert torch.equal(proj[..., :offset], saved[..., :offset])
+        if offset + 64 < width:
+            assert torch.equal(proj[..., offset + 64 :], saved[..., offset + 64 :])
+
+
+@pytest.mark.apply_rotary_pos_emb
 def test_rope_baseline_shapes(monkeypatch):
     """Every benchmark row must resolve to exactly one collector row."""
     from pathlib import Path

@@ -33,6 +33,9 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 _launch = threading.local()
+_tensor_guard = getattr(
+    getattr(getattr(torch._C, "_dynamo", None), "guards", None), "TensorGuards", None
+)
 
 
 def _has_pair_layout():
@@ -125,6 +128,60 @@ def _musa_neox_inplace_kernel(Q, K, C, S, P, cs, ss, limit):
     _rope_pair_inplace(k, k + 32, pair < 32, cos, sin)
 
 
+def _bind_interleaved(tensors, run, params, dev, compiled):
+    # TensorGuards compares exact sizes, strides, device and dtype in C++.
+    # The guard does not cover storage offsets, so recheck alignment on hits.
+    if _tensor_guard is None or any(type(t) is not torch.Tensor for t in tensors):
+        return
+    if any(t.device != dev for t in tensors):
+        return
+    try:
+        guard = _tensor_guard(
+            *tensors,
+            dynamic_dims_sizes=[list(t.shape) for t in tensors],
+            dynamic_dims_strides=[list(t.stride()) for t in tensors],
+        )
+    except TypeError:
+        return
+    # FlagTree MUSA accepts addresses directly for plain tensor arguments.
+    # Keep tensor arguments for instrumented launches and unknown launchers.
+    use_ptrs = (
+        getattr(compiled.metadata, "backend_name", None) == "musa"
+        and getattr(compiled.metadata, "triton_version", None) == "3.6.0"
+        and getattr(compiled.run, "_debug_enabled", None) is False
+        and getattr(compiled.run, "_needs_runtime_expansion", None) is False
+    )
+    _launch.interleaved = (guard.check, dev.index, run, params, use_ptrs)
+
+
+def _try_interleaved(q, k, cos, sin, pos):
+    cached = getattr(_launch, "interleaved", None)
+    if cached is None:
+        return False
+    matches, index, run, params, use_ptrs = cached
+    if not matches(q, k, cos, sin, pos) or index != torch_device_fn.current_device():
+        return False
+    qp, kp, cp, sp, pp = (
+        q.data_ptr(),
+        k.data_ptr(),
+        cos.data_ptr(),
+        sin.data_ptr(),
+        pos.data_ptr(),
+    )
+    if (qp | kp | cp | sp | pp) & 15:
+        return False
+    stream = _current_stream(index) if _current_stream is not None else None
+    if (
+        use_ptrs
+        and not getattr(triton.knobs.runtime.launch_enter_hook, "calls", True)
+        and not getattr(triton.knobs.runtime.launch_exit_hook, "calls", True)
+    ):
+        run(qp, kp, cp, sp, pp, *params, stream=stream)
+    else:
+        run(q, k, cos, sin, pos, *params, stream=stream)
+    return True
+
+
 def _launch_inplace(kernel, grid, q, k, cos, sin, pos, params):
     # Keep one aligned specialization per thread. The bound runner reads the
     # current stream on every call. It holds no tensor or device address.
@@ -145,7 +202,10 @@ def _launch_inplace(kernel, grid, q, k, cos, sin, pos, params):
         return
     compiled, _ = kernel[grid](*args, num_warps=4, num_stages=1)
     if aligned and triton.__version__.startswith("3.6.") and compiled is not None:
-        _launch.last = (key, compiled[grid])
+        run = compiled[grid]
+        _launch.last = (key, run)
+        if kernel is _musa_interleaved_kernel and pos.ndim == 1:
+            _bind_interleaved((q, k, cos, sin, pos), run, params, dev, compiled)
 
 
 def apply_rotary_pos_emb(
@@ -158,6 +218,13 @@ def apply_rotary_pos_emb(
     inplace: bool = False,
 ):
     logger.debug("GEMS_MTHREADS ROTARY_POS_EMBEDDING")
+    if (
+        inplace
+        and rotary_interleaved
+        and position_ids is not None
+        and _try_interleaved(q, k, cos, sin, position_ids)
+    ):
+        return q, k
     n_tokens = position_ids.numel() if position_ids is not None else 0
     # Avoid flattening dense NeoX inputs or specializing on batch/sequence size.
     neox = (
