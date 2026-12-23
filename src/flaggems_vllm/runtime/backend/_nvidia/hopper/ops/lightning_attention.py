@@ -36,9 +36,11 @@ from __future__ import annotations
 
 import logging
 from functools import lru_cache
+from importlib.metadata import PackageNotFoundError, version
 
 import torch
 import triton
+import triton.experimental.tle as tle_api
 import triton.experimental.tle.language as tle
 import triton.language as tl
 
@@ -59,6 +61,15 @@ logger = logging.getLogger(__name__)
 # - Warp-level MMA (mma.sync.aligned.m16n8k8) requires M >= 16 (2 warps).
 _WGMMA_M = 64
 _WARP_MMA_M = 16
+
+# The stock FlagTree 0.7.0 compiler fails layout conversion for multiple
+# explicit WGMMAs in _chunk_output. Keep the single WGMMA in _chunk_summary.
+try:
+    _FORCE_OUTPUT_WARP_MMA = tl.constexpr(
+        not hasattr(tle_api, "is_tle_supported") and version("flagtree") == "0.7.0"
+    )
+except PackageNotFoundError:
+    _FORCE_OUTPUT_WARP_MMA = tl.constexpr(False)
 
 # Inter-chunk state scan tile geometry:
 # - Sequential _scan_chunks tiles [D, E] into 16 x 32 blocks (512 elements/CTA).
@@ -215,6 +226,7 @@ def _chunk_output(
     OVERLAP_Q: tl.constexpr,
 ):
     part, head, batch = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    warp_mma: tl.constexpr = C < 64 or _FORCE_OUTPUT_WARP_MMA
     num_v_tiles: tl.constexpr = (E + BV - 1) // BV
     chunk, tile = part // num_v_tiles, part % num_v_tiles
     row = tl.arange(0, C)
@@ -260,7 +272,7 @@ def _chunk_output(
         tl.store(hist, state, mask=e_mask)
         tail_weight = tl.exp(-slope * tl.maximum(T - 1 - row, 0))
         final = (
-            _matmul(tl.trans(k), v * tail_weight[:, None], C < 64)
+            _matmul(tl.trans(k), v * tail_weight[:, None], warp_mma)
             + tl.exp(-slope * T) * state
         )
         final = _final_snapshot(final, Prefix, HAS_INITIAL)
@@ -276,7 +288,7 @@ def _chunk_output(
     age = row[:, None] - row[None, :]
     causal_decay = tl.exp(-slope * tl.maximum(age, 0))
     row_decay = tl.exp(-slope * (row + 1))[:, None]
-    if OVERLAP_Q:
+    if OVERLAP_Q and not warp_mma:
         # Issue Q @ K^T and Q @ state back-to-back while keeping both SMEM RHS
         # descriptors live until their respective WGMMA commit groups retire.
         keys_rhs = _stage_rhs(tl.trans(k))
@@ -288,11 +300,11 @@ def _chunk_output(
         cross = tle.gpu.wgmma_wait(0, state_acc) * row_decay
         y = _matmul(causal, v) + cross
     else:
-        scores = _matmul(q, tl.trans(k), C < 64)
+        scores = _matmul(q, tl.trans(k), warp_mma)
         causal = tl.where(age >= 0, causal_decay * scores, 0.0)
-        y = _matmul(causal, v, C < 64)
+        y = _matmul(causal, v, warp_mma)
         if not SINGLE or HAS_INITIAL:
-            y += _matmul(q, state, C < 64) * row_decay
+            y += _matmul(q, state, warp_mma) * row_decay
 
     tl.store(Output + (bh * T + t[:, None]) * E + e[None, :], y, mask=t_mask & e_mask)
 
