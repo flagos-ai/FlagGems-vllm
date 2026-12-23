@@ -394,9 +394,9 @@ jobs:
       uv_refresh: "1"
 
   # Unified backend tests (bare-runner and containerized vendor platforms share
-  # one matrix and invoke backend-test.yaml once per platform/backend), matching
-  # FlagGems' layout without exposing an unexpanded `${{ matrix.backend }}` row
-  # when skipped or splitting container smoke into a separate job name.
+  # one matrix routed through backend-test-matrix.yaml), matching FlagGems'
+  # layout without exposing `${{ matrix.backend }}` when skipped or dumping the
+  # full matrix JSON into check names when running.
   backend-tests:
     name: backend-tests
     needs: preprocess
@@ -410,23 +410,11 @@ jobs:
           || github.event_name == 'pull_request')
       && (github.event_name != 'pull_request'
           || github.event.pull_request.user.login != 'dependabot[bot]')
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.preprocess.outputs.backend_matrix) }}
-    uses: ./.github/workflows/backend-test.yaml
+    uses: ./.github/workflows/backend-test-matrix.yaml
     with:
-      platform: ${{ matrix.platform }}
-      backend: ${{ matrix.backend }}
-      runner_labels_json: ${{ matrix.runner_labels_json }}
-      container_json: ${{ matrix.container_json }}
-      install_with_setup_sh: ${{ matrix.install_with_setup_sh }}
-      test_env_json: ${{ matrix.test_env }}
-      gpu_check_script: ${{ matrix.gpu_check_script }}
+      matrix_json: ${{ needs.preprocess.outputs.backend_matrix }}
       changed_files: ${{ needs.preprocess.outputs.targets }}
       pr_id: ${{ needs.preprocess.outputs.pr_id }}
-      test_script: ${{ matrix.test_script }}
-      timeout_minutes: ${{ matrix.timeout_minutes }}
-      observe_only: ${{ matrix.observe_only }}
 
   # Gate job: the only check that should be required in branch protection.
   # Individual jobs above are skipped for many PRs (label- and path-gated), so
