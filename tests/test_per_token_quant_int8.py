@@ -154,6 +154,22 @@ def _make_input(shape, dtype, layout):
     return x
 
 
+@pytest.mark.per_token_quant_int8
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("width", [128, 257, 1024])
+def test_per_token_quant_int8_backend_compatibility(dtype, width):
+    """Exercise full tiles and tails with exactly representable per-row scales."""
+    codes = torch.arange(width).remainder(255) - 127
+    scales = torch.tensor([[1.0], [0.25], [2.0]])
+    x = (codes * scales).to(dtype=dtype, device=flaggems_vllm.device)
+    q, scale = flaggems_vllm.per_token_quant_int8(x)
+    assert q.device == scale.device == x.device
+    torch.testing.assert_close(
+        q.cpu(), codes.expand_as(x).to(torch.int8), rtol=0, atol=0
+    )
+    torch.testing.assert_close(scale.cpu(), scales, rtol=0, atol=0)
+
+
 # optest reads a function marker for the whole accuracy subprocess.
 @pytest.mark.op_timeout(5400)
 @pytest.mark.per_token_quant_int8
