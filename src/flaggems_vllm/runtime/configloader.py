@@ -16,6 +16,7 @@ import copy
 import inspect
 import os
 import warnings
+from itertools import product
 
 import triton
 
@@ -101,6 +102,25 @@ class ConfigLoader(object):
         return triton.Config(single_config["META"], **kwargs)
 
     def _build_configs_by_op(self, op_name, ranges, pre_hook=None):
+        if op_name in (
+            "silu_mul_per_token_group_quant_fp8_tile",
+            "silu_mul_per_token_group_quant_fp8_tile_metax",
+            "silu_mul_per_token_group_quant_fp8_tile_thead",
+            "silu_mul_per_token_group_quant_fp8_tile_hygon",
+            "silu_mul_per_token_group_quant_fp8_tile_mthreads",
+        ):
+            return [
+                triton.Config(
+                    {"BR": br, "BG": bg},
+                    num_warps=w,
+                    num_stages=s,
+                    pre_hook=pre_hook,
+                )
+                for br in ranges["BR"]
+                for bg in ranges["BG"]
+                for w in ranges["w"]
+                for s in ranges["s"]
+            ]
         if op_name == "bmm":
             return [
                 triton.Config(
@@ -484,6 +504,16 @@ class ConfigLoader(object):
                 for w in ranges["w"]
             ]
 
+        if op_name.startswith("w8a8_block_int8_") and (
+            "SCHEDULE" in ranges or "VECTOR" in ranges
+        ):
+            meta_map = {k: k for k in ranges if k not in ("s", "w")}
+            param_map = {"META": meta_map, "num_stages": "s", "num_warps": "w"}
+            configs = self.to_gen_config({**ranges, "param_map": param_map})
+            for config in configs:
+                config.pre_hook = pre_hook
+            return configs
+
         if op_name in ("w8a8_block_int8_matmul", "w8a8_block_int8_swap"):
             return [
                 triton.Config(
@@ -515,6 +545,24 @@ class ConfigLoader(object):
                 for block_k in ranges["BLOCK_K"]
                 for s in ranges["s"]
                 for w in ranges["w"]
+            ]
+
+        if op_name in {
+            "w8a8_block_int8_pipeline",
+            "w8a8_block_int8_group_reduce",
+            "w8a8_block_int8_stream",
+        }:
+            keys = [key for key in ranges if key not in ("s", "w")]
+            return [
+                triton.Config(
+                    dict(zip(keys, values)),
+                    num_stages=stages,
+                    num_warps=warps,
+                    pre_hook=pre_hook,
+                )
+                for values in product(*(ranges[key] for key in keys))
+                for stages in ranges["s"]
+                for warps in ranges["w"]
             ]
 
         if op_name == "w8a8_block_int8_splitk":
@@ -604,6 +652,48 @@ class ConfigLoader(object):
 
     def _build_expand_registry(self):
         return {
+            **{
+                f"silu_mul_per_token_group_quant_fp8_tile_{vendor}": {
+                    "yaml_op_name": f"silu_mul_per_token_group_quant_fp8_tile_{vendor}",
+                    "key": [
+                        "M",
+                        "N",
+                        "DTYPE",
+                        "UE",
+                        "HAS_CLAMP",
+                        "DEVICE_NAME",
+                        "INDEX64",
+                        "GROUP_SIZE",
+                    ],
+                    "default_strategy": ["default"] * 8,
+                    "expand_yaml_path": os.path.join(
+                        os.path.dirname(__file__),
+                        "backend",
+                        f"_{vendor}",
+                        f"silu_mul_per_token_group_quant_fp8_tile_{vendor}_expand.yaml",
+                    ),
+                }
+                for vendor in ("metax", "thead", "hygon", "mthreads")
+            },
+            "silu_mul_per_token_group_quant_fp8_tile": {
+                "yaml_op_name": "silu_mul_per_token_group_quant_fp8_tile",
+                "key": [
+                    "M",
+                    "N",
+                    "DTYPE",
+                    "UE",
+                    "HAS_CLAMP",
+                    "DEVICE_NAME",
+                    "GROUP_SIZE",
+                ],
+                "default_strategy": ["default"] * 7,
+                "expand_yaml_path": os.path.join(
+                    os.path.dirname(__file__),
+                    "backend",
+                    "_nvidia",
+                    "silu_mul_per_token_group_quant_fp8_tile_expand.yaml",
+                ),
+            },
             "addmm": self._build_single_expand_spec(
                 "addmm", expand_yaml_path=self._get_expand_config_path("addmm")
             ),
@@ -705,6 +795,26 @@ class ConfigLoader(object):
             ),
             "w8a8_block_int8_gemv": self._build_single_expand_spec(
                 "w8a8_block_int8_gemv",
+                expand_yaml_path=self._get_expand_config_path("w8a8_block_int8_matmul"),
+            ),
+            "w8a8_block_int8_general": self._build_single_expand_spec(
+                "w8a8_block_int8_general",
+                expand_yaml_path=self._get_expand_config_path("w8a8_block_int8_matmul"),
+            ),
+            "w8a8_block_int8_gemv_block": self._build_single_expand_spec(
+                "w8a8_block_int8_gemv_block",
+                expand_yaml_path=self._get_expand_config_path("w8a8_block_int8_matmul"),
+            ),
+            "w8a8_block_int8_pipeline": self._build_single_expand_spec(
+                "w8a8_block_int8_pipeline",
+                expand_yaml_path=self._get_expand_config_path("w8a8_block_int8_matmul"),
+            ),
+            "w8a8_block_int8_group_reduce": self._build_single_expand_spec(
+                "w8a8_block_int8_group_reduce",
+                expand_yaml_path=self._get_expand_config_path("w8a8_block_int8_matmul"),
+            ),
+            "w8a8_block_int8_stream": self._build_single_expand_spec(
+                "w8a8_block_int8_stream",
                 expand_yaml_path=self._get_expand_config_path("w8a8_block_int8_matmul"),
             ),
             "w8a8_block_int8_splitk": self._build_single_expand_spec(

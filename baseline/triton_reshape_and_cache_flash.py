@@ -19,6 +19,25 @@ SAMPLED_SHA256 = "f18224e51162e37c14a2e2b3045bca55baf0b207b1d203ad6ee7d8ed417139
 NATIVE_UNAVAILABLE_REASON = None
 NATIVE_PROVENANCE = None
 
+SHAPE_FIELDS = ("T", "H", "D", "BS", "layout", "padding", "distribution", "cache")
+# Decode and prefill representatives for the two layouts and three cache formats.
+CORE_SHAPES = (
+    (1, 8, 128, 16, "flash", 0, "contiguous", "auto"),
+    (1, 8, 128, 16, "flash", 0, "contiguous", "fp8"),
+    (128, 8, 128, 16, "flash", 0, "contiguous", "auto"),
+    (128, 8, 128, 16, "flash", 0, "random", "uint8"),
+    (128, 8, 128, 16, "head_major", 0, "contiguous", "auto"),
+    (128, 8, 128, 16, "head_major", 0, "random", "fp8"),
+    (1024, 8, 128, 32, "flash", 0, "contiguous", "auto"),
+    (1024, 8, 128, 32, "flash", 0, "contiguous", "fp8"),
+)
+# Retain padded strides and a large scattered write in the alternate layout.
+COMPREHENSIVE_EXTRA_SHAPES = (
+    (17, 3, 80, 7, "flash", 13, "random", "fp8"),
+    (17, 3, 80, 7, "head_major", 13, "random", "uint8"),
+    (1024, 8, 128, 32, "head_major", 0, "random", "auto"),
+)
+
 
 def native():
     global NATIVE_UNAVAILABLE_REASON, NATIVE_PROVENANCE
@@ -47,7 +66,8 @@ def native():
         "signature": str(inspect.signature(op)),
         "fp8_dtype": str(module.current_platform.fp8_dtype()),
     }
-    if tuple(inspect.signature(op).parameters) != (
+    parameters = inspect.signature(op).parameters
+    ordinary_args = (
         "key",
         "value",
         "key_cache",
@@ -56,54 +76,42 @@ def native():
         "kv_cache_dtype",
         "k_scale",
         "v_scale",
+    )
+    # vLLM 0.33 adds an optional interleaved V layout. Its zero default
+    # writes the same standard V layout as the eight-argument entry point.
+    if tuple(parameters) != ordinary_args and not (
+        tuple(parameters) == (*ordinary_args, "interleaved_v_pack_factor")
+        and parameters["interleaved_v_pack_factor"].default == 0
     ):
-        raise RuntimeError("native signature drift: diff before benchmarking")
+        raise RuntimeError(f"unsupported native signature: {inspect.signature(op)}")
     platform = module.current_platform
-    # The audited native launch has ROCm/XPU branches and otherwise queries
-    # torch.cuda.get_device_capability, including for ordinary (non-FP8) caches.
+    # On MUSA the installed Triton function supports ordinary writes without
+    # torch.cuda. The benchmark checks cache formats and bytes per invocation.
     if (
         not platform.is_rocm()
         and not platform.is_xpu()
         and not torch.cuda.is_available()
+        and not (hasattr(torch, "musa") and torch.musa.is_available())
     ):
         NATIVE_UNAVAILABLE_REASON = (
-            "installed native requires a CUDA-capable Torch runtime outside "
-            "its ROCm/XPU paths"
+            "installed native needs CUDA or MUSA outside " "its ROCm/XPU paths"
         )
         return None
     return op
 
 
 def grid():
-    """One matrix shared by baseline and standard benchmark; no random duplicates."""
+    """Collect native timings for the selected core and comprehensive shapes."""
     return [
-        dict(
-            T=t,
-            H=h,
-            D=d,
-            BS=bs,
-            layout=layout,
-            padding=padding,
-            distribution=distribution,
-            cache=cache,
-        )
-        for t, h, d, bs, padding in (
-            (1, 8, 128, 16, 0),
-            (17, 3, 80, 7, 13),
-            (128, 8, 128, 16, 0),
-            (1024, 8, 128, 32, 0),
-        )
-        for layout in ("flash", "head_major")
-        for distribution in ("contiguous", "random")
-        for cache in ("auto", "fp8", "uint8")
+        dict(zip(SHAPE_FIELDS, shape))
+        for shape in CORE_SHAPES + COMPREHENSIVE_EXTRA_SHAPES
     ]
 
 
 def fp8_dtype(vendor=None):
     if vendor is None:
-        import flaggems_vllm
-
-        vendor = flaggems_vllm.vendor_name
+        # The standalone NVIDIA collector imports this file without Gems.
+        return torch.float8_e4m3fnuz if torch.version.hip else torch.float8_e4m3fn
     return torch.float8_e4m3fnuz if vendor in ("hygon", "amd") else torch.float8_e4m3fn
 
 
@@ -293,7 +301,14 @@ def reference(args):
 
 
 def key_shape(binding):
-    return "_".join(f"{key}={value}" for key, value in sorted(binding.items()))
+    key = "_".join(f"{key}={value}" for key, value in sorted(binding.items()))
+    # Keep existing NVIDIA keys. FNUZ cache bytes encode different values,
+    # even when the public cache tensor is uint8 and the source is float16.
+    if "format" not in binding and binding.get("cache") in ("fp8", "uint8"):
+        fmt = fp8_dtype()
+        if fmt == torch.float8_e4m3fnuz:
+            return f"{key}_format={fmt}"
+    return key
 
 
 def config(binding, dtype):
@@ -365,7 +380,7 @@ def config(binding, dtype):
         "independent_allocations": True,
         "graph": False,
         "poison": "0x55 bytes for FP8/uint8, -113.25 for ordinary dtype",
-        "timing": "restore both full cache allocations outside every warmup/event interval",
+        "timing": "restore both caches outside every warmup/event interval",
     }
 
 

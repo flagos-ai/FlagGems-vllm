@@ -20,29 +20,50 @@ import flaggems_vllm
 from . import accuracy_utils as utils
 
 SILU_AND_MUL_WITH_CLAMP_LIMITS = [3.0, 7.0]
+# Valid packed inputs: cover tiny/linear, decode/prefill, irregular and ND cases.
+SILU_AND_MUL_WITH_CLAMP_SHAPES = (
+    [(2,), (16, 1024), (2, 3, 100)]
+    if utils.QUICK_MODE
+    else [
+        (2,),
+        (1024,),
+        (1, 1024),
+        (16, 1024),
+        (496, 1024),
+        (513, 514),
+        (4096, 2048),
+        (2, 3, 100),
+        (2, 16, 1024),
+        (2, 3, 4, 128),
+        (2, 3, 4, 5, 64),
+    ]
+)
+
+
+def _torch_reference(x, y, limit):
+    gate = torch.clamp(x, max=limit)
+    up = torch.clamp(y, min=-limit, max=limit)
+    return torch.nn.functional.silu(gate) * up
 
 
 @pytest.mark.silu_and_mul_with_clamp
-@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("shape", SILU_AND_MUL_WITH_CLAMP_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("limit", SILU_AND_MUL_WITH_CLAMP_LIMITS)
 def test_silu_and_mul_with_clamp(shape, dtype, limit):
-    inp1 = torch.randn(
+    packed = torch.randn(
         shape, dtype=dtype, device=flaggems_vllm.device, requires_grad=True
     )
-    inp2 = torch.randn(
-        shape, dtype=dtype, device=flaggems_vllm.device, requires_grad=True
-    )
-    ref_inp1 = utils.to_reference(inp1, True)
-    ref_inp2 = utils.to_reference(inp2, True)
-
-    ref_gate = torch.clamp(ref_inp1, max=limit)
-    ref_up = torch.clamp(ref_inp2, min=-limit, max=limit)
-    ref_out = torch.mul(torch.nn.functional.silu(ref_gate), ref_up)
+    d = packed.shape[-1] // 2
+    inp1 = packed[..., :d]
+    inp2 = packed[..., d:]
+    ref_inp1 = utils.to_reference(inp1).float()
+    ref_inp2 = utils.to_reference(inp2).float()
+    ref_out = _torch_reference(ref_inp1, ref_inp2, limit)
     res_out = flaggems_vllm.silu_and_mul_with_clamp(inp1, inp2, limit)
 
     out_grad = torch.randn_like(res_out)
-    ref_grad = utils.to_reference(out_grad, True)
+    ref_grad = utils.to_reference(out_grad).float()
 
     ref_inp1_grad, ref_inp2_grad = torch.autograd.grad(
         ref_out, (ref_inp1, ref_inp2), ref_grad
@@ -56,22 +77,18 @@ def test_silu_and_mul_with_clamp(shape, dtype, limit):
 
 
 @pytest.mark.silu_and_mul_with_clamp_out
-@pytest.mark.skipif(
-    flaggems_vllm.vendor_name == "mthreads",
-    reason="Issue #636: silu_and_mul_with_clamp_out accuracy failure on mthreads",
-)
-@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("shape", SILU_AND_MUL_WITH_CLAMP_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("limit", SILU_AND_MUL_WITH_CLAMP_LIMITS)
 def test_silu_and_mul_with_clamp_out(shape, dtype, limit):
-    inp1 = torch.randn(shape, dtype=dtype, device=flaggems_vllm.device)
-    inp2 = torch.randn(shape, dtype=dtype, device=flaggems_vllm.device)
-    ref_inp1 = utils.to_reference(inp1, False)
-    ref_inp2 = utils.to_reference(inp2, False)
+    packed = torch.randn(shape, dtype=dtype, device=flaggems_vllm.device)
+    d = packed.shape[-1] // 2
+    inp1 = packed[..., :d]
+    inp2 = packed[..., d:]
 
-    ref_gate = torch.clamp(ref_inp1, max=limit)
-    ref_up = torch.clamp(ref_inp2, min=-limit, max=limit)
-    ref_out = torch.mul(torch.nn.functional.silu(ref_gate), ref_up)
+    ref_out = _torch_reference(
+        utils.to_reference(inp1).float(), utils.to_reference(inp2).float(), limit
+    )
 
     out = torch.empty_like(inp1)
     ret = flaggems_vllm.silu_and_mul_with_clamp_out(inp1, inp2, out, limit)

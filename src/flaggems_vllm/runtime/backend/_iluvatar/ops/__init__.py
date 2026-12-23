@@ -21,6 +21,7 @@ from flaggems_vllm.runtime.backend._iluvatar.ops.cooperative_topk import (
 from flaggems_vllm.runtime.backend._iluvatar.ops.deepseek_v4_attention_fused_q_kv_rmsnorm import (
     fused_q_kv_rmsnorm,
 )
+from flaggems_vllm.runtime.backend._iluvatar.ops.flash_mla import flash_mla
 from flaggems_vllm.runtime.backend._iluvatar.ops.fused_add_rms_norm import (
     fused_add_rms_norm,
 )
@@ -40,6 +41,7 @@ from flaggems_vllm.runtime.backend._iluvatar.ops.topk_softplus_sqrt import (
 
 __all__ = [
     "cooperative_topk",
+    "flash_mla",
     "fused_add_rms_norm",
     "fused_q_kv_rmsnorm",
     "gemma_rms_norm",
@@ -51,3 +53,8 @@ __all__ = [
     "scaled_int8_quant",
     "topk_softplus_sqrt",
 ]
+
+# Former `fused` package exports, now living directly under the vendor package.
+from flaggems_vllm.runtime.backend._iluvatar.ops.moe_sum import moe_sum  # noqa: E402
+
+__all__ += ["moe_sum"]

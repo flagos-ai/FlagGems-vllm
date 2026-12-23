@@ -36,7 +36,7 @@ general FlagGems operators internally. Install a matching `flag-gems` release
 
 ```bash
 python -m pip install --no-deps "flag-gems==5.4.0" \
-  --extra-index-url https://resource.flagos.net/repository/flagos-pypi-hosted/simple/
+  --extra-index-url https://resource.flagos.net/repository/flagos-pypi-daily/simple/
 ```
 
 Use `--no-deps` when the vendor image already provides PyTorch/NumPy. In a
@@ -109,7 +109,7 @@ Common profiles and aliases:
 | `nvidia-cuda128` | `nvidia-cuda128` | NVIDIA | PyPI `vllm==0.20.2` |
 | `ascend` | `ascend-cann900` | Huawei Ascend | `vllm-ascend==0.24.0rc1` |
 | `ascend-cann850` | `ascend-cann850` | Huawei Ascend | `vllm-ascend==0.24.0rc1` |
-| `hygon` | `hygon-dtk2604` | Hygon DCU | vendor image (`--no-venv`) |
+| `hygon` | `hygon-dtk2610` | Hygon DCU | vendor image (`--no-venv`) |
 | `metax` | `metax-maca3810` | MetaX | vendor `vllm-metax` wheel |
 | `iluvatar` | `iluvatar-corex450` | Iluvatar CoreX | vendor image (`--no-venv`) |
 | `mthreads` | `mthreads-musa520` | Moore Threads | vendor image (`--no-venv`) |
@@ -152,7 +152,6 @@ All defaults come from `src/flaggems_vllm/backends.yaml` and can be overridden:
 | `VENV_DIR` | Virtual environment directory (default `.venv`). |
 | `PIP_INDEX_URL` | Primary package index (default: PyPI; use a regional mirror if needed). |
 | `FLAG_GEMS_VERSION` | Override the registry's `flag-gems` pin (default 5.4.0). |
-| `FLAG_GEMS_INDEX` | Index that publishes `flag-gems` (default: FlagOS hosted index). |
 | `VLLM_VERSION` | Override a profile whose vLLM pin is `vllm==...` (NVIDIA). |
 | `VLLM_PACKAGE` | Full vLLM requirement or wheel URL; wins over `VLLM_VERSION`. |
 | `COMPILER` | `flagtree`, `triton` or `keep`. |
@@ -187,6 +186,28 @@ SKIP_BACKEND_DEPS=0 VLLM_PACKAGE="vllm-ascend==0.24.0rc1" \
   bash tools/setup.sh --no-venv ascend
 ```
 
+The script also adapts to the interpreter, so none of the following needs to
+be set:
+
+- **Externally managed Python** (PEP 668, the system Python on Debian/Ubuntu):
+  the script passes `--break-system-packages` to pip by itself.
+- **Read-only site-packages**: it adds `--user`, so packages go to
+  `~/.local` and you do not need `sudo`. Do not run the script with `sudo`;
+  root has a different `HOME` and installs into the system directories.
+- **FlagGems version**: setup and CI install the pinned wheel from the
+  FlagOS daily index only, replacing any version shipped in the image.
+  `--no-deps` leaves the vendor's torch, NumPy and vLLM untouched. If the
+  daily index cannot supply the wheel, installation fails rather than falling
+  back to a public mirror.
+- **FlagTree**: in venv mode, installed by default unless FlagTree is already
+  present in the new venv. In `--no-venv` mode, the script installs the
+  backend's FlagTree pin if FlagTree is missing or the installed version is
+  older. Set `COMPILER=triton` to install the backend's Triton package or
+  `--skip-compiler` to keep the image's compiler.
+
+The only setting a new shell still needs is `export USE_FLAGCX=OFF` on CUDA 13
+hosts (see the troubleshooting entry below). The script prints a reminder.
+
 ## Manual Installation Without a Venv
 
 This is the supported path when the vendor image already contains a matched
@@ -201,7 +222,7 @@ Use the Python that the vendor image intends:
 ```bash
 # Examples
 source /usr/local/Ascend/cann/set_env.sh          # Ascend
-source /opt/dtk-26.04/env.sh                      # Hygon
+source /opt/dtk/env.sh                            # Hygon DTK 26.10
 source /usr/local/PPU_SDK/envsetup.sh             # T-Head
 # or: conda activate <vendor-env>
 python -c "import torch; print(torch.__version__, torch.version.cuda)"
@@ -218,7 +239,7 @@ python -m pip install "setuptools>=64,<82" wheel packaging pybind11 PyYAML sqlal
 
 # FlagGems runtime
 python -m pip install --no-deps "flag-gems==5.4.0" \
-  --extra-index-url https://resource.flagos.net/repository/flagos-pypi-hosted/simple/
+  --extra-index-url https://resource.flagos.net/repository/flagos-pypi-daily/simple/
 ```
 
 ### 3. Install the compiler (FlagTree or Triton)
@@ -375,7 +396,7 @@ For the full FlagOS vLLM plugin stack, install in this order:
 ```bash
 # 1. FlagGems (general operator backend)
 python -m pip install --no-deps "flag-gems==5.4.0" \
-  --extra-index-url https://resource.flagos.net/repository/flagos-pypi-hosted/simple/
+  --extra-index-url https://resource.flagos.net/repository/flagos-pypi-daily/simple/
 
 # 2. FlagGems-vllm (vLLM-specific operators)
 git clone https://github.com/flagos-ai/FlagGems-vllm.git
@@ -435,7 +456,9 @@ The NVIDIA profiles in `src/flaggems_vllm/backends.yaml` already set this, so
 environments built by `tools/setup.sh` inherit it from the venv activation
 script. Export it yourself in a manual install. `tools/setup.sh` also reports
 the compiler and TLE status when it leaves the compiler untouched
-(`COMPILER=keep`, the default for `--no-venv`).
+(`COMPILER=keep`, chosen when the caller sets `--skip-compiler`, when
+`--no-venv` finds an up-to-date FlagTree or the caller sets `COMPILER=triton`,
+or when FlagTree is already present in a fresh venv).
 
 ### Triton Version Mismatch
 

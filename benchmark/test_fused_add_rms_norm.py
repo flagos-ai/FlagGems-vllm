@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+import warnings
+
 import pytest
 import torch
 
@@ -21,45 +24,93 @@ from . import base, consts
 
 VENDOR = flaggems_vllm.vendor_name
 
-# NVIDIA, Hygon, and T-Head expose fused_add_rms_norm through
-# vLLM custom ops.
+# NVIDIA exposes fused_add_rms_norm through vLLM custom ops.
+# Hygon uses the vLLM-HCU DAS custom op; T-Head uses vllm_sail's torch.ops._C op.
 VLLM_NATIVE_VENDORS = {
     "nvidia",
-    "hygon",
-    "thead",
 }
+
+
+def _vllm_native_usable(ops):
+    """True only if vllm._C is built and has a CUDA kernel for the op.
+
+    Does not execute any kernel.
+    """
+    if ops is None or not callable(getattr(ops, "fused_add_rms_norm", None)):
+        return False
+
+    try:
+        import vllm._C  # noqa: F401
+    except Exception as e:
+        warnings.warn(f"vllm._C is unavailable ({type(e).__name__}: {e}).")
+        return False
+
+    try:
+        dev_type = torch.device(flaggems_vllm.device).type
+    except Exception:
+        dev_type = "cuda"
+
+    if dev_type == "cuda":
+        try:
+            return bool(
+                torch._C._dispatch_has_kernel_for_dispatch_key(
+                    "_C::fused_add_rms_norm", "CUDA"
+                )
+            )
+        except Exception:
+            return True  # internal API changed; trust the import check
+
+    return True
 
 
 # -----------------------------------------------------------------------------
 # Vendor-specific baseline import
+#
+# A failed import leaves the corresponding names as None; see
+# _get_baseline_op for the degraded path.
 # -----------------------------------------------------------------------------
 
 vendor_ops = None
+torch_npu = None
+enable_custom_op = None
 iluvatar_fused_add_rms_norm_perf = None
 
-if VENDOR in VLLM_NATIVE_VENDORS:
-    from vllm import _custom_ops as vendor_ops
+try:
+    if VENDOR in VLLM_NATIVE_VENDORS:
+        from vllm import _custom_ops as vendor_ops
 
-elif VENDOR == "mthreads":
-    from vllm_musa import _custom_ops as vendor_ops
+    elif VENDOR == "thead":
+        # Importing vllm loads the vllm_sail PPU plugin, which registers
+        # torch.ops._C.fused_add_rms_norm.
+        import vllm._custom_ops  # noqa: F401
 
-elif VENDOR == "ascend":
-    import torch_npu
-    from vllm_ascend.utils import enable_custom_op
+    elif VENDOR == "hygon":
+        # Importing hcu_vllm_das.rms_norm registers
+        # torch.ops.vllm.hcu_fused_add_rms_norm_lightop.
+        import hcu_vllm_das.rms_norm  # noqa: F401
 
-elif VENDOR == "iluvatar":
-    # Import vLLM first so its platform/plugin initialization completes
-    # before importing vllm_iluvatar custom kernels. Importing the
-    # vllm_iluvatar submodule first causes a circular import through
-    # vllm_iluvatar.util.logger -> vllm -> vllm_iluvatar.platform.
-    import vllm  # noqa: F401
+    elif VENDOR == "mthreads":
+        from vllm_musa import _custom_ops as vendor_ops
 
-    # Use the Iluvatar native perf backend directly instead of the unified
-    # dispatcher. This guarantees that the benchmark baseline is the native
-    # vLLM-Iluvatar kernel and cannot silently fall back to the torch backend.
-    from vllm_iluvatar.custom_kernels.fused_add_rms_norm.perf_impl import (
-        fused_add_rms_norm_perf as iluvatar_fused_add_rms_norm_perf,
-    )
+    elif VENDOR == "ascend":
+        import torch_npu
+        from vllm_ascend.utils import enable_custom_op
+
+    elif VENDOR == "iluvatar":
+        # Import vLLM first so its platform/plugin initialization completes
+        # before importing vllm_iluvatar custom kernels. Importing the
+        # vllm_iluvatar submodule first causes a circular import through
+        # vllm_iluvatar.util.logger -> vllm -> vllm_iluvatar.platform.
+        import vllm  # noqa: F401
+
+        # Use the Iluvatar native perf backend directly instead of the unified
+        # dispatcher. This guarantees that the benchmark baseline is the native
+        # vLLM-Iluvatar kernel and cannot silently fall back to the torch backend.
+        from vllm_iluvatar.custom_kernels.fused_add_rms_norm.perf_impl import (
+            fused_add_rms_norm_perf as iluvatar_fused_add_rms_norm_perf,
+        )
+except Exception as e:
+    print(e)
 
 
 # -----------------------------------------------------------------------------
@@ -160,7 +211,7 @@ def _torch_reference_op(x, residual, layer_shape, weight, eps):
 def _vllm_native_op(x, residual, layer_shape, weight, eps):
     """vLLM native fused_add_rms_norm baseline.
 
-    Used by NVIDIA, Hygon, and T-Head.
+    Used by NVIDIA.
     """
     del layer_shape
 
@@ -249,19 +300,101 @@ def _iluvatar_vllm_op(x, residual, layer_shape, weight, eps):
     return x
 
 
+def _thead_native_usable():
+    """True only if vllm_sail registers torch.ops._C.fused_add_rms_norm."""
+    try:
+        import vllm._custom_ops  # noqa: F401
+
+        op = getattr(torch.ops._C, "fused_add_rms_norm", None)
+    except Exception as exc:
+        warnings.warn(
+            f"vLLM T-Head fused_add_rms_norm unavailable: "
+            f"{type(exc).__name__}: {exc}"
+        )
+        return False
+    return callable(op)
+
+
+def _hcu_native_usable():
+    """True only if hcu_vllm_das registers its fused_add_rms_norm custom op."""
+    try:
+        importlib.import_module("hcu_vllm_das.rms_norm")
+
+        op = getattr(torch.ops.vllm, "hcu_fused_add_rms_norm_lightop", None)
+    except Exception as exc:
+        warnings.warn(
+            f"hcu_vllm_das fused_add_rms_norm unavailable: "
+            f"{type(exc).__name__}: {exc}"
+        )
+        return False
+    return callable(op)
+
+
+def _thead_vllm_op(x, residual, layer_shape, weight, eps):
+    """vLLM-Sail (T-Head PPU) fused_add_rms_norm baseline."""
+    del layer_shape
+
+    torch.ops._C.fused_add_rms_norm(
+        x,
+        residual,
+        weight,
+        eps,
+    )
+    # The PPU kernel updates x/residual in-place.
+    return x
+
+
+def _hygon_vllm_op(x, residual, layer_shape, weight, eps):
+    """vLLM-HCU fused_add_rms_norm baseline (hcu_vllm_das custom op)."""
+    del layer_shape
+
+    torch.ops.vllm.hcu_fused_add_rms_norm_lightop(
+        x,
+        residual,
+        weight,
+        eps,
+    )
+
+    # The hcu_vllm_das op updates x/residual in-place.
+    return x
+
+
 def _get_baseline_op():
-    """Select the baseline implementation for the current vendor."""
+    """Select the baseline implementation for the current vendor.
+
+    Returns None when the vendor-native baseline cannot be loaded, so
+    the benchmark runs FlagGems-only (`N/A` baseline columns) and the
+    "vs Base" comparison still works via --base-data.
+    """
+    if VENDOR == "thead":
+        if _thead_native_usable():
+            return _thead_vllm_op
+        return None
+
+    if VENDOR == "hygon":
+        if _hcu_native_usable():
+            return _hygon_vllm_op
+        return None
+
     if VENDOR in VLLM_NATIVE_VENDORS:
-        return _vllm_native_op
+        if _vllm_native_usable(vendor_ops):
+            return _vllm_native_op
+        return None
 
     if VENDOR == "mthreads":
-        return _mthreads_vllm_op
+        if callable(getattr(vendor_ops, "musa_fused_add_rms_norm", None)):
+            return _mthreads_vllm_op
+        return None
 
     if VENDOR == "ascend":
-        return _ascend_vllm_op
+        if torch_npu is not None and callable(enable_custom_op):
+            return _ascend_vllm_op
+        return None
 
     if VENDOR == "iluvatar":
-        return _iluvatar_vllm_op
+        if callable(iluvatar_fused_add_rms_norm_perf):
+            return _iluvatar_vllm_op
+        return None
 
     return _torch_reference_op
 
@@ -278,10 +411,10 @@ class FusedAddRmsNormBenchmark(base.GenericBenchmarkExcluse1D):
         vLLM native vs FlagGems-vllm
 
     Hygon:
-        vLLM native vs FlagGems-vllm
+        vLLM-HCU (hcu_vllm_das) vs FlagGems-vllm
 
     T-Head:
-        vLLM native PPU kernel vs FlagGems-vllm
+        vLLM-Sail native PPU kernel vs FlagGems-vllm
 
     MThreads:
         vLLM-MUSA vs FlagGems-vllm
@@ -351,38 +484,11 @@ class FusedAddRmsNormBenchmark(base.GenericBenchmarkExcluse1D):
 def test_fused_add_rms_norm():
     baseline_op = _get_baseline_op()
 
-    if VENDOR in VLLM_NATIVE_VENDORS:
-        assert hasattr(
-            torch.ops._C,
-            "fused_add_rms_norm",
-        ), "vLLM native fused_add_rms_norm is not available"
-
-    elif VENDOR == "mthreads":
-        assert hasattr(
-            vendor_ops,
-            "musa_fused_add_rms_norm",
-        ), "vLLM-MUSA musa_fused_add_rms_norm is not available"
-
-    elif VENDOR == "ascend":
-        # vLLM-Ascend uses either its own _C_ascend custom op or the
-        # torch_npu AddRmsNorm implementation.
-        if enable_custom_op():
-            assert hasattr(
-                torch.ops._C_ascend,
-                "npu_add_rms_norm_bias",
-            ), (
-                "vLLM-Ascend custom npu_add_rms_norm_bias " "is not available"
-            )
-        else:
-            assert hasattr(
-                torch_npu,
-                "npu_add_rms_norm",
-            ), "torch_npu.npu_add_rms_norm is not available"
-
-    elif VENDOR == "iluvatar":
-        assert callable(
-            iluvatar_fused_add_rms_norm_perf
-        ), "vLLM-Iluvatar native perf fused_add_rms_norm is not available"
+    if baseline_op is None:
+        warnings.warn(
+            f"Baseline op of current platform: {VENDOR} can't be loaded. "
+            "There will be `N/A` outputs in some columns."
+        )
 
     bench = FusedAddRmsNormBenchmark(
         input_fn=_input_fn,

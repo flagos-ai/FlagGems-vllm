@@ -1,0 +1,571 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""MegaMHC benchmarks for NVIDIA Hopper, Ascend, Enflame and Hygon gfx936."""
+
+from __future__ import annotations
+
+import importlib
+import importlib.metadata
+import importlib.util
+import json
+import os
+import warnings
+from dataclasses import asdict
+from functools import partial
+from statistics import mean, median
+
+import pytest
+import torch
+
+import flaggems_vllm
+from flaggems_vllm.utils.triton_version_utils import has_triton_tle
+
+from . import base
+from .conftest import Config, emit_record_logger, update_result
+from .consts import BenchLevel, BenchmarkMetrics, BenchmarkResult, BenchMode
+
+CORE_TOKENS = (1, 24, 64, 128, 512, 1028, 2048, 3076, 16384)
+COMPREHENSIVE_TOKENS = (
+    1,
+    2,
+    4,
+    8,
+    16,
+    *range(24, 257, 8),
+    *range(272, 513, 16),
+    1028,
+    2048,
+    3076,
+    3805,
+    4100,
+    12991,
+    13005,
+    13021,
+    16384,
+)
+_NATIVE = None
+
+
+def _native_operator():
+    if flaggems_vllm.vendor_name != "nvidia":
+        return None
+    try:
+        module = importlib.import_module("vllm.model_executor.kernels.mhc")
+        return module.mhc_fused_post_pre_tilelang
+    except (AttributeError, ImportError):
+        return None
+
+
+def _candidate(x, residual, post, comb, fn, scale, base_value, norm, context):
+    return flaggems_vllm.mega_mhc(
+        x,
+        residual,
+        post,
+        comb,
+        fn,
+        scale,
+        base_value,
+        1e-6,
+        1e-6,
+        1e-6,
+        2.0,
+        20,
+        1,
+        1,
+        norm,
+        1e-6,
+        context=context,
+    )
+
+
+def _baseline(x, residual, post, comb, fn, scale, base_value, norm, context):
+    del context
+    if _NATIVE is None:
+        raise RuntimeError("vLLM MegaMHC baseline is unavailable")
+    return _NATIVE(
+        x,
+        residual,
+        post,
+        comb,
+        fn,
+        scale,
+        base_value,
+        1e-6,
+        1e-6,
+        1e-6,
+        2.0,
+        20,
+        1,
+        1,
+        norm,
+        1e-6,
+    )
+
+
+class MegaMHCBenchmark(base.Benchmark):
+    DEFAULT_METRICS = ["latency_base", "latency", "speedup"]
+    DEFAULT_DTYPES = [torch.bfloat16]
+    DEFAULT_SHAPE_DESC = "T"
+
+    def set_shapes(self, shape_file_path=None):
+        del shape_file_path
+        tokens = (
+            COMPREHENSIVE_TOKENS
+            if Config.bench_level is BenchLevel.COMPREHENSIVE
+            else CORE_TOKENS
+        )
+        self.shapes = [(tokens_value,) for tokens_value in tokens]
+        self.shape_desc = self.DEFAULT_SHAPE_DESC
+
+    def get_input_iter(self, dtype):
+        from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megamhc.tle.prepared_launcher import (
+            UnsupportedPreparedRuntimeError,
+        )
+
+        assert dtype is torch.bfloat16
+        admitted = False
+        for (tokens,) in self.shapes:
+            generator = torch.Generator(device=self.device).manual_seed(
+                20261111 + tokens
+            )
+
+            def randn(shape, tensor_dtype):
+                return torch.randn(
+                    shape,
+                    dtype=tensor_dtype,
+                    device=self.device,
+                    generator=generator,
+                )
+
+            comb = torch.rand((tokens, 4, 4), device=self.device, generator=generator)
+            for _ in range(3):
+                comb /= comb.sum(-1, keepdim=True)
+                comb /= comb.sum(-2, keepdim=True)
+            values = (
+                randn((tokens, 4096), torch.bfloat16),
+                randn((tokens, 4, 4096), torch.bfloat16),
+                randn((tokens, 4, 1), torch.float32).sigmoid(),
+                comb,
+                randn((24, 16384), torch.float32).mul_(1e-2),
+                randn((3,), torch.float32).mul_(0.1),
+                randn((24,), torch.float32).mul_(0.1),
+                randn((4096,), torch.float32).mul_(0.1).add_(1).bfloat16(),
+            )
+            try:
+                context = flaggems_vllm.create_mega_mhc_context(*values)
+            except NotImplementedError as exc:
+                if not isinstance(exc.__cause__, UnsupportedPreparedRuntimeError):
+                    raise
+                warnings.warn(
+                    f"Skipping MegaMHC benchmark for T={tokens} because {exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                continue
+            admitted = True
+            yield (*values, {"context": context})
+        if not admitted:
+            pytest.skip("No MegaMHC benchmark shape passed launch admission")
+
+
+if flaggems_vllm.vendor_name == "hygon":
+    from tests.test_megamhc import (
+        MAX_DIFF,
+        OUTPUTS,
+        difference,
+        invoke,
+        make_inputs,
+        reference,
+    )
+
+    GRAPH_CALLS = 16
+    GRAPH_WARMUP = 5
+    SAMPLES = 21
+    EAGER_TRIALS = 3
+    EAGER_WARMUP_MS = 100
+    EAGER_MEASURE_MS = 300
+    VLLM_VERSION = "0.29.0"
+    AITER_VERSION = "0.1.5+dtk2604.torch2110.2608272215.g561f76"
+    TORCH_VERSION = "2.11.0+das.opt1.dtk2604.2608241728.gfb4aa7"
+    BASELINE_IMAGE = (
+        "harbor.sourcefind.cn:5443/dcu/admin/base/custom:"
+        "vllm0.29.0-ubuntu22.04-dtk26.04-py3.10-20260831-qwen3.8flashnext"
+    )
+
+    def frozen_baseline():
+        from aiter.ops.mhc import mhc_pre
+        from vllm._aiter_ops import rocm_aiter_ops
+        from vllm.model_executor.kernels.mhc import mhc_post_aiter
+
+        for package, expected in (
+            ("vllm", VLLM_VERSION),
+            ("aiter", AITER_VERSION),
+            ("torch", TORCH_VERSION),
+        ):
+            installed = importlib.metadata.version(package)
+            if installed != expected:
+                raise RuntimeError(
+                    f"Expected {package} {expected} from {BASELINE_IMAGE}, got {installed}"
+                )
+
+        def vendor_megamhc(
+            x,
+            residual,
+            post,
+            comb,
+            weight,
+            scale,
+            bias,
+            rms_eps,
+            pre_eps,
+            sinkhorn_eps,
+            multiplier,
+            iterations,
+            _splits,
+            _tile_n,
+            norm,
+            norm_eps,
+        ):
+            updated = mhc_post_aiter(x, residual, post, comb)
+            # The bundled vLLM pre wrapper passes RMSNorm arguments this AITER
+            # build does not accept. Call its registered op and apply RMSNorm here.
+            new_post, new_comb, layer_input = mhc_pre(
+                updated,
+                weight,
+                scale,
+                bias,
+                rms_eps,
+                pre_eps,
+                sinkhorn_eps,
+                multiplier,
+                iterations,
+            )
+            normalized = rocm_aiter_ops.rms_norm(layer_input, norm, norm_eps)
+            return updated, new_post, new_comb, normalized
+
+        return vendor_megamhc
+
+    def capture(op, inputs, stream):
+        for _ in range(3):
+            invoke(op, inputs)
+        stream.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            for _ in range(GRAPH_CALLS):
+                outputs = invoke(op, inputs)
+        return graph, outputs
+
+    def verify_outputs(outputs, expected):
+        errors = {
+            name: difference(actual, target)
+            for name, actual, target in zip(OUTPUTS, outputs, expected, strict=True)
+        }
+        if not all(error < MAX_DIFF for error in errors.values()):
+            raise ValueError(
+                f"MegaMHC output exceeded the reference threshold: {errors}"
+            )
+        return max(errors.values())
+
+    def prepare_candidate(candidate, inputs, prepare):
+        if prepare is None:
+            return candidate
+        prepared = prepare(inputs[4])
+        workspace = flaggems_vllm.create_mega_mhc_workspace(inputs[0].device)
+        return partial(candidate, prepared=prepared, workspace=workspace)
+
+    def compare(baseline, candidate, tokens, *, prepare=None):
+        inputs = make_inputs(tokens)
+        expected = reference(inputs)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            candidate = prepare_candidate(candidate, inputs, prepare)
+            base_graph, base_output = capture(baseline, inputs, stream)
+            test_graph, test_output = capture(candidate, inputs, stream)
+            for _ in range(GRAPH_WARMUP):
+                base_graph.replay()
+                test_graph.replay()
+            stream.synchronize()
+            base_error = verify_outputs(base_output, expected)
+            test_error = verify_outputs(test_output, expected)
+            stream.synchronize()
+
+            events = tuple(torch.cuda.Event(enable_timing=True) for _ in range(2))
+            tasks = ((base_graph, []), (test_graph, []))
+            for sample in range(SAMPLES):
+                order = tasks if sample % 2 == 0 else reversed(tasks)
+                for graph, times in order:
+                    start, end = events
+                    start.record(stream)
+                    graph.replay()
+                    end.record(stream)
+                    end.synchronize()
+                    times.append(start.elapsed_time(end) * 1000 / GRAPH_CALLS)
+
+        latency_base = median(tasks[0][1])
+        latency_test = median(tasks[1][1])
+        return {
+            "tokens": tokens,
+            "baseline_us": latency_base,
+            "flagtree_us": latency_test,
+            "speedup": latency_base / latency_test,
+            "baseline_max_error": base_error,
+            "flagtree_max_error": test_error,
+        }
+
+    def compare_eager(baseline, candidate, tokens, *, prepare=None):
+        import triton.testing
+
+        inputs = make_inputs(tokens)
+        expected = reference(inputs)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        samples = ([], [])
+        with torch.cuda.stream(stream):
+            candidate = prepare_candidate(candidate, inputs, prepare)
+            operators = (baseline, candidate)
+            errors = [verify_outputs(invoke(op, inputs), expected) for op in operators]
+            stream.synchronize()
+            for trial in range(EAGER_TRIALS):
+                order = (0, 1) if (trial + tokens) % 2 == 0 else (1, 0)
+                for index in order:
+                    op = operators[index]
+                    elapsed = triton.testing.do_bench(
+                        lambda: invoke(op, inputs),
+                        warmup=EAGER_WARMUP_MS,
+                        rep=EAGER_MEASURE_MS,
+                        return_mode="median",
+                    )
+                    samples[index].append(elapsed * 1000)
+
+        latency_base, latency_test = map(median, samples)
+        return {
+            "tokens": tokens,
+            "baseline_us": latency_base,
+            "flagtree_us": latency_test,
+            "speedup": latency_base / latency_test,
+            "baseline_max_error": errors[0],
+            "flagtree_max_error": errors[1],
+            "baseline_trials_us": samples[0],
+            "flagtree_trials_us": samples[1],
+        }
+
+    class HygonMegaMHCBenchmark:
+        def __init__(self, baseline, candidate, prepare=None):
+            self.baseline = baseline
+            self.candidate = candidate
+            self.prepare = prepare
+
+        @torch.inference_mode()
+        def run(self, selected_mode):
+            runners = {"graph": compare, "eager": compare_eager}
+            modes = runners if selected_mode == "both" else (selected_mode,)
+            results = {mode: [] for mode in modes}
+            for tokens in CORE_TOKENS:
+                for mode in modes:
+                    row = runners[mode](
+                        self.baseline, self.candidate, tokens, prepare=self.prepare
+                    )
+                    # The repository report stores latency in milliseconds.
+                    row["shape_detail"] = (tokens,)
+                    row["latency_base"] = row.pop("baseline_us") / 1000
+                    row["latency"] = row.pop("flagtree_us") / 1000
+                    results[mode].append(row)
+
+            for mode, rows in results.items():
+                speedups = [row["speedup"] for row in rows]
+                report = {
+                    "op_name": "megamhc",
+                    "dtype": str(torch.bfloat16),
+                    "level": BenchLevel.CORE.value,
+                    "mode": mode,
+                    "variant": "prepared" if self.prepare else "raw",
+                    "device": torch.cuda.get_device_properties(0).gcnArchName,
+                    "baseline": "Hygon vLLM image: AITER post + pre + weighted RMSNorm",
+                    "baseline_image": BASELINE_IMAGE,
+                    "vllm": VLLM_VERSION,
+                    "aiter": AITER_VERSION,
+                    "torch": TORCH_VERSION,
+                    "flagtree": importlib.metadata.version("flagtree"),
+                    "graph_calls": GRAPH_CALLS,
+                    "graph_warmup": GRAPH_WARMUP,
+                    "samples": SAMPLES,
+                    "eager_trials": EAGER_TRIALS,
+                    "eager_warmup_ms": EAGER_WARMUP_MS,
+                    "eager_measure_ms": EAGER_MEASURE_MS,
+                    "arithmetic_mean_speedup": mean(speedups),
+                    "wins": sum(value > 1 for value in speedups),
+                    "result": rows,
+                }
+                update_result("megamhc", report)
+                emit_record_logger(json.dumps(report))
+
+    def _run_hygon():
+        if any(importlib.util.find_spec(name) is None for name in ("vllm", "aiter")):
+            pytest.skip(f"requires AITER bundled in {BASELINE_IMAGE}")
+        if torch.cuda.device_count() != 1:
+            pytest.fail("Expose one Hygon DCU via HIP_VISIBLE_DEVICES")
+        mode = os.environ.get("MEGAMHC_MODE", "both")
+        if mode not in {"graph", "eager", "both"}:
+            pytest.fail("MEGAMHC_MODE must be graph, eager, or both")
+        baseline = frozen_baseline()
+        variant = os.environ.get("MEGAMHC_VARIANT", "raw")
+        if variant not in {"raw", "prepared"}:
+            pytest.fail("MEGAMHC_VARIANT must be raw or prepared")
+        prepare = flaggems_vllm.mega_mhc_prepare if variant == "prepared" else None
+        HygonMegaMHCBenchmark(baseline, flaggems_vllm.mega_mhc, prepare).run(mode)
+
+
+@pytest.mark.megamhc
+def test_megamhc():
+    global _NATIVE
+
+    if flaggems_vllm.vendor_name == "hygon":
+        return _run_hygon()
+    if flaggems_vllm.vendor_name == "enflame":
+        if Config.mode is not BenchMode.KERNEL:
+            raise ValueError("MegaMHC benchmark requires --mode kernel")
+        # No vLLM tilelang baseline exists on GCU; measure the enflame Triton latency only.
+        benchmark = MegaMHCBenchmark(
+            op_name="megamhc",
+            torch_op=None,
+            gems_op=_candidate,
+            dtypes=[torch.bfloat16],
+        )
+        benchmark.run()
+        return
+    if flaggems_vllm.vendor_name != "nvidia":
+        pytest.skip("This MegaMHC benchmark requires NVIDIA Hopper, Enflame or Hygon")
+    if Config.mode is not BenchMode.KERNEL:
+        raise ValueError("MegaMHC benchmark requires --mode kernel")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("requires SM90")
+    if not has_triton_tle(3, 6, 0):
+        pytest.skip("requires FlagTree TLE >= 3.6")
+    _NATIVE = _native_operator()
+    if _NATIVE is None:
+        pytest.skip("MegaMHC benchmark requires the vLLM production baseline")
+    benchmark = MegaMHCBenchmark(
+        op_name="megamhc",
+        torch_op=_baseline,
+        gems_op=_candidate,
+        dtypes=[torch.bfloat16],
+    )
+    benchmark.run()
+
+
+def pytest_generate_tests(metafunc):
+    if "ascend_case" in metafunc.fixturenames and flaggems_vllm.vendor_name == "ascend":
+        from tests.test_megamhc import load_mhc_cases
+
+        cases = load_mhc_cases(
+            quick=metafunc.config.getoption("--level") == "core",
+            shape_file=metafunc.config.getoption("--shape_file"),
+        )
+        metafunc.parametrize("ascend_case", cases, ids=[case.id for case in cases])
+
+
+@pytest.mark.megamhc
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend", reason="requires Ascend ACL Graph"
+)
+@torch.inference_mode()
+def test_mega_mhc_latency(ascend_case):
+    # Capture prepared launches on the same non-default stream that owns the context.
+    if Config.mode == BenchMode.CUDAGRAPH:
+        with torch.npu.stream(torch.npu.Stream()):
+            _measure_ascend_mhc(ascend_case)
+    else:
+        _measure_ascend_mhc(ascend_case)
+
+
+def _measure_ascend_mhc(case):
+    from tests.test_megamhc import _to_npu, mhc_eps, mhc_inputs, mhc_operations
+
+    mode = Config.mode
+    inputs = _to_npu(mhc_inputs(case, 2026))
+    calls = {name: partial(op, *inputs) for name, op, _ in mhc_operations(case)}
+    baseline = next(iter(calls))
+    candidate = calls["candidate"]
+    if mode == BenchMode.OPERATOR:
+        context = flaggems_vllm.create_mega_mhc_context(*inputs, rms_eps=mhc_eps(case))
+        calls["candidate"] = partial(candidate, context=context)
+    if mode in (BenchMode.OPERATOR, BenchMode.CUDAGRAPH):
+        prepared = flaggems_vllm.create_mega_mhc_context(
+            *inputs, rms_eps=mhc_eps(case), fixed_weights=True
+        )
+        calls["prepacked"] = partial(candidate, context=prepared)
+    if mode == BenchMode.OPERATOR:
+        for call in calls.values():
+            call()  # Exclude initialization and JIT from eager calibration.
+        torch.npu.synchronize()
+
+    benchmark = base.Benchmark("megamhc", calls[baseline])
+    samples = {name: [] for name in calls}
+    names = list(calls)
+    for index in range(3):
+        first = index % len(names)
+        for name in names[first:] + names[:first]:
+            samples[name].append(1000 * benchmark.get_latency(calls[name]))
+
+    us = {name: mean(values) for name, values in samples.items()}
+    mode_name, metric = {
+        BenchMode.CUDAGRAPH: ("acl_graph", "event_us"),
+        BenchMode.OPERATOR: ("eager", "host_us"),
+        BenchMode.KERNEL: ("kernel", "kernel_us"),
+        BenchMode.WRAPPER: ("wrapper", "host_us"),
+    }[mode]
+    result = {
+        "shape": asdict(case),
+        "case_id": case.id,
+        "mode": mode_name,
+        "latencies": {name: {metric: value} for name, value in us.items()},
+        "samples": {
+            name: [{metric: v} for v in values] for name, values in samples.items()
+        },
+    }
+    speedup = us[baseline] / us["candidate"]
+    if mode == BenchMode.CUDAGRAPH:
+        result.update(
+            warmup=Config.warm_up,
+            iterations=Config.repetition,
+            speedup_event=speedup,
+        )
+    elif mode == BenchMode.OPERATOR:
+        result.update(
+            warmup_ms=Config.warm_up,
+            repetition_ms=Config.repetition,
+            speedup_host=speedup,
+        )
+    if "prepacked" in us:
+        result["speedup_prepacked"] = us[baseline] / us["prepacked"]
+        result["raw_over_prepacked"] = us["candidate"] / us["prepacked"]
+    metrics = BenchmarkMetrics(
+        shape_detail=(case.tokens, case.hidden, int(case.shifted)),
+        latency_base=us[baseline] / 1000,
+        latency=us["candidate"] / 1000,
+        speedup=speedup,
+    )
+    report = asdict(
+        BenchmarkResult(
+            op_name="megamhc",
+            dtype=str(inputs[0].dtype),
+            mode=mode.value,
+            level=Config.bench_level.value,
+            result=[metrics],
+        )
+    )
+    report["result"][0].update(result)
+    update_result("megamhc", report, merge_by_dtype=True)

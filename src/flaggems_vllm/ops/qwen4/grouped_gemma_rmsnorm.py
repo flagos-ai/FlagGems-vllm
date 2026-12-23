@@ -16,6 +16,7 @@
 
 import logging
 from numbers import Integral, Real
+from typing import Tuple
 
 import torch
 import triton
@@ -28,14 +29,12 @@ logger = logging.getLogger(__name__)
 
 _ACTIVE_DEVICE_TYPE = runtime.device.name
 _ACTIVE_ACCELERATOR = _ACTIVE_DEVICE_TYPE not in ("cpu", "meta")
-_IS_METAX = runtime.device.vendor_name == "metax"
-
-# Bound live vectors, rather than rejecting larger groups. Other backends start
-# with a smaller tile and a single conservative launch, not NVIDIA's candidates.
+# Keep a complete group live when it fits the backend's tile budget. Larger
+# groups use the bounded two-pass kernel instead of rejecting the input.
+_WIDE_TILES = runtime.device.vendor_name in ("hygon", "metax")
 _MAX_BLOCK_SIZE = 16384 if runtime.device.vendor_name == "nvidia" else 1024
-_METAX_FP32_PREFILL_MIN_ROWS = 128
-_METAX_FP32_PREFILL_MIN_GROUP_DIM = 2048
-_METAX_FP32_PREFILL_MAX_BLOCK_SIZE = 8192
+if _WIDE_TILES:
+    _MAX_BLOCK_SIZE = 8192
 _CONFIGS = (
     runtime.get_tuned_config("grouped_gemma_rmsnorm")
     if runtime.device.vendor_name == "nvidia"
@@ -114,25 +113,9 @@ def _grouped_gemma_rmsnorm_kernel(X, W, Y, N, SPEC: tl.constexpr):
             tl.store(Y + row * DIM + group_offset + columns, result, mask)
 
 
-def grouped_gemma_rmsnorm(
+def _validate_grouped_gemma_rmsnorm_inputs(
     x: torch.Tensor, weight: torch.Tensor, eps: float, num_groups: int
-) -> torch.Tensor:
-    """Normalize each group and apply Gemma's ``z + z * weight`` affine.
-
-    ``x`` is a two-dimensional accelerator tensor with unit inner stride;
-    nonnegative row strides, including row gaps, are supported. A contiguous
-    ``weight`` has either ``DIM // num_groups`` elements shared across groups,
-    or ``DIM`` elements. The tensors independently use FP16, BF16, or FP32.
-    Accumulation and affine arithmetic use FP32, then round to ``x.dtype``.
-
-    ``eps`` accepts real scalars, including zero, negative values, NaN, and Inf.
-    These values follow the native FP32 sum/rsqrt expression without clamping;
-    invalid square roots and nonfinite arithmetic can produce NaN or Inf.
-    The result is fresh and contiguous. This is an inference-only forward API;
-    CPU/meta tensors and autograd are not supported.
-    """
-    logger.debug("GEMS GROUPED_GEMMA_RMSNORM")
-
+) -> Tuple[float, int]:
     if not isinstance(x, torch.Tensor) or not isinstance(weight, torch.Tensor):
         raise TypeError("x and weight must be tensors")
     if x.layout != torch.strided or weight.layout != torch.strided:
@@ -145,7 +128,7 @@ def grouped_gemma_rmsnorm(
         num_groups = int(num_groups)
     if num_groups <= 0:
         raise ValueError("num_groups must be positive")
-    n, dim = x.shape
+    dim = x.shape[1]
     if dim <= 0 or dim % num_groups:
         raise ValueError("x.shape[1] must be positive and divisible by num_groups")
     row_stride = x.stride(0)
@@ -172,26 +155,40 @@ def grouped_gemma_rmsnorm(
         if isinstance(eps, bool) or not isinstance(eps, Real):
             raise TypeError("eps must be a real scalar")
         eps = float(eps)
+    return eps, num_groups
+
+
+def grouped_gemma_rmsnorm(
+    x: torch.Tensor, weight: torch.Tensor, eps: float, num_groups: int
+) -> torch.Tensor:
+    """Normalize each group and apply Gemma's ``z + z * weight`` affine.
+
+    ``x`` is a two-dimensional accelerator tensor with unit inner stride;
+    nonnegative row strides, including row gaps, are supported. A contiguous
+    ``weight`` has either ``DIM // num_groups`` elements shared across groups,
+    or ``DIM`` elements. The tensors independently use FP16, BF16, or FP32.
+    Accumulation and affine arithmetic use FP32, then round to ``x.dtype``.
+
+    ``eps`` accepts real scalars, including zero, negative values, NaN, and Inf.
+    These values follow the native FP32 sum/rsqrt expression without clamping;
+    invalid square roots and nonfinite arithmetic can produce NaN or Inf.
+    The result is fresh and contiguous. This is an inference-only forward API;
+    CPU/meta tensors and autograd are not supported.
+    """
+    logger.debug("GEMS GROUPED_GEMMA_RMSNORM")
+
+    eps, num_groups = _validate_grouped_gemma_rmsnorm_inputs(x, weight, eps, num_groups)
+    n, dim = x.shape
     output = x.new_empty((n, dim))
     if n == 0:
         return output
-    if runtime.device.vendor_name == "ascend":
-        from flaggems_vllm.runtime.backend._ascend.ops.grouped_gemma_rmsnorm import (
-            _launch_grouped_gemma_rmsnorm,
-        )
-
-        _launch_grouped_gemma_rmsnorm(x, weight, output, eps, num_groups)
-        return output
-    # C550 trials favor larger tiles for FP32 prefill; BF16 did not benefit.
-    max_block_size = _MAX_BLOCK_SIZE
-    if (
-        _IS_METAX
-        and x_dtype == torch.float32
-        and (n >= _METAX_FP32_PREFILL_MIN_ROWS)
-        and (group_dim >= _METAX_FP32_PREFILL_MIN_GROUP_DIM)
-    ):
-        max_block_size = _METAX_FP32_PREFILL_MAX_BLOCK_SIZE
-    block_size = min(triton.next_power_of_2(group_dim), max_block_size)
+    x_device = x.device
+    group_dim = dim // num_groups
+    # With one row, the row stride is unused. A padded stride can otherwise
+    # prevent vector loads even though the entire row is contiguous.
+    row_stride = dim if n == 1 and _WIDE_TILES else x.stride(0)
+    weight_numel = weight.numel()
+    block_size = min(triton.next_power_of_2(group_dim), _MAX_BLOCK_SIZE)
     if runtime.torch_device_fn.current_device() == x_device.index:
         _grouped_gemma_rmsnorm_kernel.run(
             X=x,

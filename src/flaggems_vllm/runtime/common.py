@@ -33,6 +33,7 @@ class vendors(Enum):
     THEAD = 14
     ARM = 15
     BIREN = 16
+    EVAS = 17
 
     @classmethod
     def get_all_vendors(cls) -> dict:
@@ -165,7 +166,12 @@ DEFAULT_STRATEGIES = {
         "default",
     ],
     "w8a8_block_int8_gemv": ["default", "default"],
+    "w8a8_block_int8_general": ["default"] * 5,
+    "w8a8_block_int8_gemv_block": ["default"] * 4,
     "w8a8_block_int8_splitk": ["default"] * 5,
+    "w8a8_block_int8_pipeline": ["default"] * 6,
+    "w8a8_block_int8_group_reduce": ["default"] * 6,
+    "w8a8_block_int8_stream": ["default"] * 5,
     "mm_splitk": ["align32", "align32", "align32", "align32", "align32"],
 }
 
@@ -226,7 +232,19 @@ OP_KEY_ORDERS = {
     "w8a8_block_int8_matmul": ["M", "N", "K", "GROUP_N", "GROUP_K", "SPLITS"],
     "w8a8_block_int8_swap": ["M", "N", "K", "GROUP_N", "GROUP_K", "SPLITS"],
     "w8a8_block_int8_gemv": ["N", "K"],
+    "w8a8_block_int8_general": ["M", "N", "K", "GROUP_N", "GROUP_K"],
+    "w8a8_block_int8_gemv_block": ["N", "K", "GROUP_N", "GROUP_K"],
     "w8a8_block_int8_splitk": ["M", "N", "K", "GROUP_N", "GROUP_K"],
+    "w8a8_block_int8_pipeline": [
+        "MR",
+        "NR",
+        "K",
+        "SCALE_MAJOR",
+        "DIRECT_A",
+        "DIRECT_B",
+    ],
+    "w8a8_block_int8_group_reduce": ["M", "N", "G", "BM", "BN", "RG"],
+    "w8a8_block_int8_stream": ["MR", "NR", "K", "PRELOAD", "M"],
     "mm_splitk": ["M", "N", "K", "stride_am", "stride_bk"],
 }
 
@@ -241,6 +259,7 @@ _VENDOR_TORCH_ATTR = {
     "mthreads": "musa",
     "sunrise": "ptpu",
     "biren": "supa",
+    "evas": "lpu",
 }
 
 __all__ = [

@@ -12,80 +12,118 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""30-case LLM inference performance benchmark for TND LightningIndexer.
+
+Vendor baselines compared against ``flaggems_vllm.lightning_indexer``:
+- Ascend: ``torch_npu.npu_lightning_indexer`` (CANN fused operator used by
+  ``vllm-ascend``), falling back to ``pytorch_indexer`` when unavailable.
+- Hygon: ``pytorch_indexer`` in ``tests/lightning_indexer_hygon_utils.py``
+  (pure PyTorch composite golden reference, with zero external
+  ``vllm-plugin-das`` or ``lightop`` package dependency, because no single
+  Hygon operator provides a complete 1:1 match for the full ``TND`` /
+  ``PA_BSND`` / ``return_value`` / ``sparse_count`` contract).
+"""
+
+import warnings
+
 import pytest
 import torch
 
 import flaggems_vllm
-from tests.lightning_indexer_utils import (
-    CASES,
-    HAS_VLLM_ASCEND_REFERENCE,
-    get_reference,
-    is_torch_fallback_feasible,
-    make_inputs,
+from tests.lightning_indexer_hygon_utils import (
+    CASES_30,
+    build_case_inputs,
+    parse_dtype,
+    pytorch_indexer,
 )
 
 from . import base
 
-_IS_ASCEND = (
-    flaggems_vllm.vendor_name == "ascend"
-    and hasattr(torch, "npu")
-    and torch.npu.is_available()
-)
-_LIGHTNING_INDEXER = getattr(flaggems_vllm, "lightning_indexer", None)
-
-pytestmark = pytest.mark.skipif(not _IS_ASCEND, reason="requires an Ascend NPU")
+_FALLBACK_WARNED = False
 
 
-def _reference_call(_case_index, **inputs):
-    reference, _ = get_reference()
-    return reference(**inputs)
+def _has_ascend_native_baseline() -> bool:
+    if flaggems_vllm.vendor_name != "ascend":
+        return False
+    try:
+        import torch_npu
+    except (ImportError, OSError):
+        return False
+    return hasattr(torch_npu, "npu_lightning_indexer")
 
 
-def _candidate_call(_case_index, **inputs):
-    return _LIGHTNING_INDEXER(**inputs)
+def _warn_fallback(message: str) -> None:
+    global _FALLBACK_WARNED
+    if not _FALLBACK_WARNED:
+        warnings.warn(message, RuntimeWarning, stacklevel=3)
+        _FALLBACK_WARNED = True
 
 
-class LightningIndexerBenchmark(base.Benchmark):
+def _reference(_index, **kwargs):
+    """Run the platform golden baseline (Ascend CANN / Hygon PyTorch reference)."""
+    if flaggems_vllm.vendor_name == "ascend":
+        if _has_ascend_native_baseline():
+            import torch_npu
+
+            return torch_npu.npu_lightning_indexer(**kwargs)
+        _warn_fallback(
+            "torch_npu.npu_lightning_indexer is unavailable; "
+            "falling back to pytorch_indexer baseline."
+        )
+    return pytorch_indexer(**kwargs)
+
+
+def _candidate(_index, **kwargs):
+    return flaggems_vllm.lightning_indexer(**kwargs)
+
+
+class LightningIndexerPerfBenchmark(base.Benchmark):
     def __init__(self):
         super().__init__(
             op_name="lightning_indexer",
-            torch_op=_reference_call,
-            dtypes=[torch.bfloat16],
+            torch_op=_reference,
+            dtypes=[torch.bfloat16, torch.float16],
         )
-        self.set_gems(_candidate_call)
+        self.set_gems(_candidate)
+        self.matrix = CASES_30
         self.shape_desc = (
-            "case, T, Hq, D, key_blocks, block_size, Hk, q_ends, key_lengths"
+            "case, layout_key, query, key, weights_dtype, sparse_count, "
+            "sparse_mode, return_value, local_q_lengths, key_lengths"
         )
 
     def set_shapes(self, shape_file_path=None):
         del shape_file_path
-        if HAS_VLLM_ASCEND_REFERENCE:
-            self.shapes = list(CASES)
-        else:
-            self.shapes = [case for case in CASES if is_torch_fallback_feasible(case)]
+        self.shapes = list(self.matrix)
 
     def get_input_iter(self, dtype):
-        del dtype
-        for case_index, case in enumerate(self.shapes):
-            yield case_index, make_inputs(case, self.device)
+        for index, name in enumerate(self.shapes):
+            case = self.matrix[name]
+            if parse_dtype(case["query_dtype"]) != dtype:
+                continue
+            yield index, build_case_inputs(case, self.device)
 
-    def record_shapes(self, case_index, **inputs):
-        case = self.shapes[case_index]
-        return {
-            "case": case.case_id,
-            "scene": case.scene,
-            "query": list(inputs["query"].shape),
-            "key": list(inputs["key"].shape),
-            "weights": list(inputs["weights"].shape),
-            "local_q_lengths": list(case.local_q_lengths),
-            "key_lengths": list(case.key_lengths),
-            "sparse_count": inputs["sparse_count"],
-            "sparse_mode": inputs["sparse_mode"],
-        }
+    def record_shapes(self, index, **kwargs):
+        name = self.shapes[index]
+        case = self.matrix[name]
+        return dict(
+            case=name,
+            layout_key=kwargs["layout_key"],
+            query=list(kwargs["query"].shape),
+            key=list(kwargs["key"].shape),
+            weights_dtype=str(kwargs["weights"].dtype).replace("torch.", ""),
+            sparse_count=kwargs["sparse_count"],
+            sparse_mode=kwargs["sparse_mode"],
+            return_value=kwargs["return_value"],
+            local_q_lengths=case["local_q_lengths"],
+            key_lengths=case["key_lengths"],
+        )
 
 
 @pytest.mark.lightning_indexer
-@pytest.mark.skipif(not _IS_ASCEND, reason="requires an Ascend NPU")
-def test_lightning_indexer_benchmark():
-    assert callable(_LIGHTNING_INDEXER)
-    LightningIndexerBenchmark().run()
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in {"ascend", "hygon"}
+    and flaggems_vllm.vendor_name != "enflame",
+    reason="requires Ascend or Hygon",
+)
+def test_lightning_indexer_perf():
+    LightningIndexerPerfBenchmark().run()

@@ -409,6 +409,117 @@ def _mhc_shifted_project(a_flat, fn_bf16_t, num_tokens, mix_size):
     return out, ssq
 
 
+def _run_mhc_shifted_post_pre(
+    vendor_impl,
+    x,
+    residual,
+    post_layer_mix,
+    comb_res_mix,
+    fn,
+    hc_scale,
+    hc_base,
+    rms_eps,
+    hc_pre_eps,
+    hc_sinkhorn_eps,
+    hc_post_mult_value,
+    sinkhorn_repeat,
+    pre_mix=None,
+    norm_weight=None,
+    norm_eps=1e-6,
+    capture_aux=False,
+    *,
+    stream=None,
+    reduce_results=False,
+    vendor_gate=None,
+):
+    """Validate the public ABI and route hc=4 shapes to a vendor backend.
+
+    ``vendor_impl`` is the vendor's validated-argument entry point, or ``None``
+    for the generic path.  ``vendor_gate(hc, hidden_size)`` decides whether the
+    vendor backend accepts the shape; when omitted, only ``hc == 4`` is routed
+    to it.  Every other shape runs the generic stages.
+    """
+    if reduce_results:
+        raise NotImplementedError(
+            "mHC shifted post/pre does not perform the tensor-parallel "
+            "all-reduce; reduce x before the call or keep vLLM's overlap path"
+        )
+    num_tokens, hc, hidden_size, mix_size = _check_common(
+        x,
+        residual,
+        post_layer_mix,
+        comb_res_mix,
+        fn,
+        hc_scale,
+        hc_base,
+        pre_mix,
+        norm_weight,
+        sinkhorn_repeat,
+        norm_eps,
+    )
+    device = residual.device
+
+    if num_tokens == 0:
+        empty_aux = residual.new_empty(0, hidden_size)
+        return (
+            torch.empty((0, hc, hidden_size), dtype=torch.bfloat16, device=device),
+            torch.empty((0, hc, 1), dtype=torch.float32, device=device),
+            torch.empty((0, hc, hc), dtype=torch.float32, device=device),
+            torch.empty((0, hidden_size), dtype=torch.bfloat16, device=device),
+            torch.empty((0, hc), dtype=torch.float32, device=device),
+            empty_aux,
+        )
+
+    if vendor_impl is not None and (
+        vendor_gate(hc, hidden_size) if vendor_gate is not None else hc == 4
+    ):
+        return vendor_impl(
+            x,
+            residual,
+            post_layer_mix,
+            comb_res_mix,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            pre_mix,
+            norm_weight,
+            norm_eps,
+            capture_aux,
+            num_tokens,
+            hc,
+            hidden_size,
+            mix_size,
+        )
+
+    return _mhc_shifted_post_pre_generic(
+        x,
+        residual,
+        post_layer_mix,
+        comb_res_mix,
+        fn,
+        hc_scale,
+        hc_base,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        pre_mix,
+        norm_weight,
+        norm_eps,
+        capture_aux,
+        num_tokens,
+        hc,
+        hidden_size,
+        mix_size,
+    )
+
+
 def mhc_shifted_post_pre(
     x,
     residual,
@@ -467,12 +578,8 @@ def mhc_shifted_post_pre(
         ``(N, hc, hc) fp32``, ``(N, H) bf16``, ``(N, hc) fp32`` and either
         ``(N, H) bf16`` (``capture_aux``) or an empty ``(0, H)`` tensor.
     """
-    if reduce_results:
-        raise NotImplementedError(
-            "mHC shifted post/pre does not perform the tensor-parallel "
-            "all-reduce; reduce x before the call or keep vLLM's overlap path"
-        )
-    num_tokens, hc, hidden_size, mix_size = _check_common(
+    return _run_mhc_shifted_post_pre(
+        None,
         x,
         residual,
         post_layer_mix,
@@ -480,100 +587,59 @@ def mhc_shifted_post_pre(
         fn,
         hc_scale,
         hc_base,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
         pre_mix,
         norm_weight,
-        sinkhorn_repeat,
         norm_eps,
+        capture_aux,
+        stream=stream,
+        reduce_results=reduce_results,
     )
+
+
+def _mhc_shifted_post_pre_generic(
+    x,
+    residual,
+    post_layer_mix,
+    comb_res_mix,
+    fn,
+    hc_scale,
+    hc_base,
+    rms_eps,
+    hc_pre_eps,
+    hc_sinkhorn_eps,
+    hc_post_mult_value,
+    sinkhorn_repeat,
+    pre_mix,
+    norm_weight,
+    norm_eps,
+    capture_aux,
+    num_tokens,
+    hc,
+    hidden_size,
+    mix_size,
+):
+    """Fully generic stages shared by every backend and non-hc=4 shape."""
     device = residual.device
 
-    if num_tokens == 0:
-        empty_aux = residual.new_empty(0, hidden_size)
-        return (
-            torch.empty((0, hc, hidden_size), dtype=torch.bfloat16, device=device),
-            torch.empty((0, hc, 1), dtype=torch.float32, device=device),
-            torch.empty((0, hc, hc), dtype=torch.float32, device=device),
-            torch.empty((0, hidden_size), dtype=torch.bfloat16, device=device),
-            torch.empty((0, hc), dtype=torch.float32, device=device),
-            empty_aux,
-        )
+    # (1) post, with the coefficients the previous boundary produced.  The
+    # comb layout is vLLM's, which is mhc_post's TRANSPOSED default.
+    residual_cur = mhc_post(
+        x,
+        residual,
+        post_layer_mix,
+        comb_res_mix,
+        mix_layout=MixLayout.TRANSPOSED,
+    )
 
-    # PPU (T-Head) hc=4 boundary: fuse post with the collapse and the row sum
-    # of squares, then run a split-K project plus a combined reduce/coefficient
-    # kernel.  hc != 4 keeps the fully generic stages below.
-    if hc == 4 and runtime.device.vendor_name == "thead":
-        from flaggems_vllm.runtime.backend._thead.ops.mhc_shifted_post_pre import (
-            mhc_shifted_post_pre_thead,
-        )
-
-        return mhc_shifted_post_pre_thead(
-            x,
-            residual,
-            post_layer_mix,
-            comb_res_mix,
-            fn,
-            hc_scale,
-            hc_base,
-            rms_eps,
-            hc_pre_eps,
-            hc_sinkhorn_eps,
-            hc_post_mult_value,
-            sinkhorn_repeat,
-            pre_mix,
-            norm_weight,
-            norm_eps,
-            capture_aux,
-            num_tokens,
-            hc,
-            hidden_size,
-            mix_size,
-        )
-
-    # The C550 boundary is bandwidth bound; the MetaX extra fuses post with the
-    # collapse and the row sum of squares, and turns the project stage into a
-    # split-K pure GEMM.  hc != 4 keeps the fully generic stages.
-    use_metax_fused = runtime.device.vendor_name == "metax" and hc == 4
-    if use_metax_fused:
-        from flaggems_vllm.runtime.backend._metax.ops.mhc_shifted_post_pre import (
-            _fn_bf16_packed,
-            mhc_shifted_norm_metax,
-            mhc_shifted_post_collapse,
-            mhc_shifted_project_metax,
-        )
-
-        # (1)+(4) post, collapse and the row sum of squares in one pass.
-        residual_cur, layer_input, aux, sqsum = mhc_shifted_post_collapse(
-            x,
-            residual,
-            post_layer_mix,
-            comb_res_mix,
-            pre_mix,
-            num_tokens,
-            hidden_size,
-            capture_aux,
-        )
-    else:
-        # (1) post, with the coefficients the previous boundary produced.  The
-        # comb layout is vLLM's, which is mhc_post's TRANSPOSED default.
-        residual_cur = mhc_post(
-            x,
-            residual,
-            post_layer_mix,
-            comb_res_mix,
-            mix_layout=MixLayout.TRANSPOSED,
-        )
-
-    # (2) projection.  The MetaX path consumes a precomputed sum of squares and
-    # a transposed-contiguous weight; the generic path computes both in one pass.
+    # (2) projection.  The generic path computes the row sum of squares in the
+    # same pass.
     a_flat = residual_cur.view(num_tokens, hc * hidden_size)
-    if use_metax_fused:
-        mixes = mhc_shifted_project_metax(
-            a_flat, _fn_bf16_packed(fn), num_tokens, mix_size
-        )
-    else:
-        mixes, sqsum = _mhc_shifted_project(
-            a_flat, _fn_bf16(fn).t(), num_tokens, mix_size
-        )
+    mixes, sqsum = _mhc_shifted_project(a_flat, _fn_bf16(fn).t(), num_tokens, mix_size)
 
     # (3) the three coefficient groups for the next boundary.
     post_mix = torch.empty(num_tokens, hc, 1, dtype=torch.float32, device=device)
@@ -599,50 +665,42 @@ def mhc_shifted_post_pre(
         SINK_REPEAT=sinkhorn_repeat,
     )
 
-    # (4) collapse with the carried pre-mix, plus the stream mean.  The MetaX
-    # fused path already produced both while the post values were in registers.
-    if not use_metax_fused:
-        layer_input = torch.empty(
+    # (4) collapse with the carried pre-mix, plus the stream mean.
+    layer_input = torch.empty(
+        num_tokens, hidden_size, dtype=torch.bfloat16, device=device
+    )
+    aux = (
+        torch.empty(num_tokens, hidden_size, dtype=torch.bfloat16, device=device)
+        if capture_aux
+        else residual_cur.new_empty(0, hidden_size)
+    )
+    _mhc_shifted_collapse_kernel[
+        lambda meta: (num_tokens, triton.cdiv(hidden_size, meta["BLOCK_H"]))
+    ](
+        residual_cur,
+        pre_mix if pre_mix is not None else post_mix,
+        layer_input,
+        aux if capture_aux else layer_input,
+        hidden_size,
+        HC=hc,
+        USE_PRE=pre_mix is not None,
+        WRITE_AUX=capture_aux,
+    )
+
+    # (5) optional RMSNorm of the collapsed input.
+    if norm_weight is not None:
+        normed = torch.empty(
             num_tokens, hidden_size, dtype=torch.bfloat16, device=device
         )
-        aux = (
-            torch.empty(num_tokens, hidden_size, dtype=torch.bfloat16, device=device)
-            if capture_aux
-            else residual_cur.new_empty(0, hidden_size)
-        )
-        _mhc_shifted_collapse_kernel[
-            lambda meta: (num_tokens, triton.cdiv(hidden_size, meta["BLOCK_H"]))
-        ](
-            residual_cur,
-            pre_mix if pre_mix is not None else post_mix,
+        _mhc_shifted_norm_kernel[(num_tokens,)](
             layer_input,
-            aux if capture_aux else layer_input,
+            norm_weight,
+            normed,
             hidden_size,
-            HC=hc,
-            USE_PRE=pre_mix is not None,
-            WRITE_AUX=capture_aux,
+            EPS=norm_eps,
+            HAS_W=True,
         )
-
-    # (5) optional RMSNorm of the collapsed input.  The MetaX path loads the
-    # row once when it fits in a single CTA instead of the generic two-pass
-    # kernel's two reads.  It only wins for wide rows: the H=1280 decode
-    # shapes regress because one CTA per row is launch bound there.
-    if norm_weight is not None:
-        if use_metax_fused and 4096 <= hidden_size <= 8192:
-            layer_input = mhc_shifted_norm_metax(layer_input, norm_weight, norm_eps)
-        else:
-            normed = torch.empty(
-                num_tokens, hidden_size, dtype=torch.bfloat16, device=device
-            )
-            _mhc_shifted_norm_kernel[(num_tokens,)](
-                layer_input,
-                norm_weight,
-                normed,
-                hidden_size,
-                EPS=norm_eps,
-                HAS_W=True,
-            )
-            layer_input = normed
+        layer_input = normed
 
     return residual_cur, post_mix, comb_mix, layer_input, next_pre, aux
 

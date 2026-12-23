@@ -22,9 +22,16 @@ import triton
 import yaml
 
 import flaggems_vllm
+from flaggems_vllm.ops import fused_inv_rope_fp8_quant as generic_inv_rope_fp8_quant
 from flaggems_vllm.utils.device_info import get_device_capability
 
 from . import base
+
+pytestmark = (
+    pytest.mark.skip(reason="inverse-RoPE uses INT8 on this backend")
+    if "fused_inv_rope_int8_quant" in vars(flaggems_vllm)
+    else pytest.mark.fused_inv_rope_fp8_quant
+)
 
 HEAD_DIM = 512
 NOPE_DIM = 448
@@ -35,6 +42,10 @@ HAS_FP8_QUANT = hasattr(torch, "float8_e4m3fn") and (
     flaggems_vllm.SUPPORTED_FP8_DTYPE == torch.float8_e4m3fn
     or flaggems_vllm.vendor_name == "thead"
     or (flaggems_vllm.vendor_name == "mthreads" and get_device_capability() >= (3, 1))
+    or (
+        flaggems_vllm.vendor_name == "hygon"
+        and flaggems_vllm.fused_inv_rope_fp8_quant is not generic_inv_rope_fp8_quant
+    )
 )
 
 try:
@@ -142,8 +153,8 @@ def _vllm_fused_inv_rope_fp8_quant(
     )
 
 
-def _prepare_musa_vllm_baseline(monkeypatch):
-    if flaggems_vllm.vendor_name != "mthreads":
+def _prepare_vllm_baseline_pdl(monkeypatch):
+    if flaggems_vllm.vendor_name not in ("hygon", "mthreads"):
         return
     module = importlib.import_module(vllm_fused_inv_rope_fp8_quant.__module__)
     kernel_name = "_fused_inv_rope_fp8_quant_per_head"
@@ -158,12 +169,10 @@ def _prepare_musa_vllm_baseline(monkeypatch):
         next(reversed(params)) != "launch_pdl"
         or pdl.kind is not inspect.Parameter.POSITIONAL_OR_KEYWORD
     ):
-        raise RuntimeError("Unsupported vLLM launch_pdl signature for MUSA")
+        raise RuntimeError("Unsupported vLLM launch_pdl signature")
 
-    # vLLM omits launch_pdl when PDL is disabled, but MUSA's Triton binder
-    # requires this constexpr argument. Give it a default without changing
-    # the kernel code, globals, or launch configuration. pytest restores the
-    # original kernel after the benchmark, including on failure.
+    # vLLM omits launch_pdl when PDL is disabled, but the Hygon and MUSA
+    # binders require the argument. pytest restores the kernel after the test.
     fn = kernel.fn
     adapted_fn = FunctionType(
         fn.__code__, fn.__globals__, fn.__name__, (False,), fn.__closure__
@@ -181,7 +190,7 @@ def _prepare_musa_vllm_baseline(monkeypatch):
         launch_metadata=kernel.launch_metadata,
     )
     monkeypatch.setattr(module, kernel_name, adapted_kernel)
-    print("vLLM MUSA baseline: default launch_pdl=False (kernel code unchanged)")
+    print("vLLM baseline: default launch_pdl=False")
 
 
 def _validate_baseline(device):
@@ -253,24 +262,30 @@ class FusedInvRopeFP8QuantBenchmark(base.GenericBenchmark):
             )
 
     def get_input_iter(self, dtype):
-        _validate_baseline(self.device)
+        if flaggems_vllm.vendor_name != "enflame":
+            _validate_baseline(self.device)
         yield from super().get_input_iter(dtype)
 
 
-@pytest.mark.fused_inv_rope_fp8_quant
 @pytest.mark.skipif(
     not HAS_FP8_QUANT, reason="requires float8_e4m3fn quantization support"
 )
 @pytest.mark.skipif(
-    vllm_fused_inv_rope_fp8_quant is None,
+    vllm_fused_inv_rope_fp8_quant is None and flaggems_vllm.vendor_name != "enflame",
     reason="vLLM fused_inv_rope_fp8_quant not installed",
 )
 def test_fused_inv_rope_fp8_quant(monkeypatch):
-    _prepare_musa_vllm_baseline(monkeypatch)
+    _prepare_vllm_baseline_pdl(monkeypatch)
+    # enflame has no vLLM fused_inv_rope_fp8_quant baseline; measure Gems latency only.
+    torch_op = (
+        None
+        if flaggems_vllm.vendor_name == "enflame"
+        else _vllm_fused_inv_rope_fp8_quant
+    )
     bench = FusedInvRopeFP8QuantBenchmark(
         op_name="fused_inv_rope_fp8_quant",
         input_fn=_input_fn,
-        torch_op=_vllm_fused_inv_rope_fp8_quant,
+        torch_op=torch_op,
         dtypes=[torch.bfloat16],
     )
     bench.set_gems(_gems_fused_inv_rope_fp8_quant)

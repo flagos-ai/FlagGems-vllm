@@ -16,10 +16,15 @@ import pytest
 import torch
 
 import flaggems_vllm
+from baseline import indexer_k_quant_and_cache
 
 from . import base
 
 USE_SOFT_CAST = flaggems_vllm.vendor_name == "ascend"
+# GCU (enflame): topsaten index_put does not support Float8_e4m3fn
+# (TOPSATEN_STATUS_NOT_SUPPORT at at::_ops::_index_put_impl_), so the
+# reference scatters the same bytes through the raw uint8 storage view.
+USE_UINT8_SCATTER = flaggems_vllm.vendor_name == "enflame"
 
 
 def _default_fp8_dtype():
@@ -148,11 +153,17 @@ def torch_indexer(k, kv_cache, slot_mapping, quant_block_size, scale_fmt):
             )
     else:
         fp8_val = scaled_val.reshape(num_valid, head_dim).to(fp8_dtype)
-        values_view = (
-            flat_cache[:, : block_size * head_dim]
-            .view(fp8_dtype)
-            .unflatten(1, (block_size, head_dim))
-        )
+        if USE_UINT8_SCATTER:
+            values_view = flat_cache[:, : block_size * head_dim].unflatten(
+                1, (block_size, head_dim)
+            )
+            fp8_val = fp8_val.view(torch.uint8)
+        else:
+            values_view = (
+                flat_cache[:, : block_size * head_dim]
+                .view(fp8_dtype)
+                .unflatten(1, (block_size, head_dim))
+            )
     values_view[block_id, block_offset] = fp8_val
 
     scales_view = (
@@ -163,128 +174,53 @@ def torch_indexer(k, kv_cache, slot_mapping, quant_block_size, scale_fmt):
     scales_view[block_id, block_offset] = scale
 
 
-def vllm_indexer(k, kv_cache, slot_mapping, quant_block_size, scale_fmt):
-    torch.ops._C_cache_ops.indexer_k_quant_and_cache(
-        k,
-        kv_cache,
-        slot_mapping,
-        quant_block_size,
-        scale_fmt,
-    )
+def _vendor_native():
+    if flaggems_vllm.vendor_name == "ascend":
+        return None
 
+    try:
+        import vllm._custom_ops  # noqa: F401 - registers the cache operators
 
-try:
-    import vllm._custom_ops as ops  # noqa: F401
+        op = torch.ops._C_cache_ops.indexer_k_quant_and_cache
+    except (ImportError, AttributeError, OSError, RuntimeError):
+        # GCU (enflame) has no vLLM native cache op; keep the torch
+        # reference baseline with the raw uint8 scatter path.
+        if flaggems_vllm.vendor_name == "enflame":
+            return torch_indexer
+        return None
 
-    # MetaX: the vLLM op is broken on this backend (stock mcoplib ships it as
-    # a silent no-op), so use the torch composition as the baseline.
-    if (
-        hasattr(torch.ops._C_cache_ops, "indexer_k_quant_and_cache")
-        and flaggems_vllm.vendor_name != "metax"
-    ):
-        ref_indexer = vllm_indexer
-    else:
-        ref_indexer = torch_indexer
-except Exception:
-    ref_indexer = torch_indexer
+    def native(k, kv_cache, slot_mapping, quant_block_size, scale_fmt):
+        return op(k, kv_cache, slot_mapping, quant_block_size, scale_fmt)
+
+    return native
 
 
 class IndexerKQuantAndCacheBenchmark(base.Benchmark):
-    def __init__(self, vllm_op):
-        super().__init__(
-            op_name="indexer_k_quant_and_cache",
-            torch_op=vllm_op,
-            dtypes=[torch.float16, torch.bfloat16],  # vLLM supports both K dtypes.
-        )
-        self.set_gems(flaggems_vllm.indexer_k_quant_and_cache)
-        self.shape_desc = (
-            "num_tokens, num_blocks, block_size, head_dim, quant_block_size"
-        )
-
     def set_shapes(self, shape_file_path=None):
-        head_dim = 512
-        quant_block_size = 128
-        block_size = 16
-        token_sweep = (
-            1,
-            2,
-            4,
-            8,
-            16,
-            17,
-            32,
-            64,
-            128,
-            256,
-            512,
-            1024,
-            2048,
-            4096,
-            8192,
-            16384,
-            32768,
-            65536,
-        )
         self.shapes = [
-            (
-                num_tokens,
-                max(1, (2 * num_tokens + block_size - 1) // block_size),
-                block_size,
-                head_dim,
-                quant_block_size,
-            )
-            for num_tokens in token_sweep
+            tuple(indexer_k_quant_and_cache.key_shape(binding))
+            for binding in indexer_k_quant_and_cache.grid()
         ]
-        block_size = 64
-        self.shapes += [
-            (
-                num_tokens,
-                max(1, (2 * num_tokens + block_size - 1) // block_size),
-                block_size,
-                head_dim,
-                quant_block_size,
-            )
-            for num_tokens in (8192, 32768, 65536)
-        ]
-        # 285B profiling shapes: head_dim=128 (K cache for MLA, block_size=16)
-        # Prefill M=8192 and decode M=128 from CSV [[8192, 128], [1301, 64, 132]]
-        self.shapes += [
-            (8192, 1302, 16, 128, 128),
-            (128, 20, 16, 128, 128),
-        ]
+        self.shape_desc = ", ".join(indexer_k_quant_and_cache.SHAPE_FIELDS)
 
     def get_input_iter(self, dtype):
-        for (
-            num_tokens,
-            num_blocks,
-            block_size,
-            head_dim,
-            quant_block_size,
-        ) in self.shapes:
-            k = torch.randn(
-                num_tokens,
-                head_dim,
-                dtype=dtype,
-                device=self.device,
+        for shape in self.shapes:
+            binding = dict(zip(indexer_k_quant_and_cache.SHAPE_FIELDS, shape))
+            args, _ = indexer_k_quant_and_cache.build_inputs(
+                binding, dtype, self.device
             )
-            slot_mapping = torch.randperm(
-                num_blocks * block_size,
-                device=self.device,
-            )[
-                :num_tokens
-            ].to(torch.long)
-            cache_stride = head_dim + head_dim * 4 // quant_block_size
-            kv_cache = torch.empty(
-                num_blocks,
-                block_size,
-                cache_stride,
-                dtype=torch.uint8,
-                device=self.device,
-            )
-            yield k, kv_cache, slot_mapping, quant_block_size, {"scale_fmt": "ue8m0"}
+            # Benchmark.unpack_to_args_kwargs accepts string arguments by keyword.
+            k, cache, slots, quant_block_size, scale_fmt = args
+            yield k, cache, slots, quant_block_size, {"scale_fmt": scale_fmt}
 
 
 @pytest.mark.indexer_k_quant_and_cache
 def test_indexer_k_quant_and_cache_benchmark():
-    bench = IndexerKQuantAndCacheBenchmark(ref_indexer)
+    bench = IndexerKQuantAndCacheBenchmark(
+        op_name=indexer_k_quant_and_cache.OP_NAME,
+        torch_op=_vendor_native(),
+        gems_op=flaggems_vllm.indexer_k_quant_and_cache,
+        dtypes=indexer_k_quant_and_cache.DTYPES,
+        is_inplace=indexer_k_quant_and_cache.IS_INPLACE,
+    )
     bench.run()

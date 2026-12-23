@@ -14,6 +14,7 @@
 
 import dataclasses
 import inspect
+import math
 import random
 from typing import List, Optional, Tuple
 
@@ -356,9 +357,29 @@ class FlashmlaSparseTestKit:
         return q, kv, indices, attn_sink, topk_length
 
 
+# KV rings of the T-Head TLE kernel; pipe is the default (the fixture sets
+# FLAGGEMS_FLASHMLA_SPARSE_PIPE explicitly). On other vendors the switch is
+# ignored and the pipe ring is skipped
+RINGS = ["async", "pipe"]
+
+
+@pytest.fixture(params=RINGS)
+def ring(request, monkeypatch):
+    ring = request.param
+    if ring == "pipe":
+        if flaggems_vllm.vendor_name != "thead":
+            pytest.skip("the tle.pipe ring belongs to the T-Head kernel")
+        from flaggems_vllm.runtime.backend._thead.ops import flashmla_sparse
+
+        if not flashmla_sparse._flash_mla_sparse_tle_enabled("pipe"):
+            pytest.skip("the TLE kernels are disabled or unsupported")
+    monkeypatch.setenv("FLAGGEMS_FLASHMLA_SPARSE_PIPE", "1" if ring == "pipe" else "0")
+    return ring
+
+
 @pytest.mark.flash_mla_sparse_fwd
 @pytest.mark.parametrize("param", FlashmlaSparseTestKit.get_correctness_test_params())
-def test_flashmla_sparse(param):
+def test_flashmla_sparse(param, ring):
     """Sparse MLA forward propagation test"""
     # Skip FlashMLA unsupported cases
     if param.h_q != 64 and param.h_q != 128:
@@ -424,7 +445,7 @@ def test_flashmla_sparse(param):
 @pytest.mark.parametrize(
     "param", FlashmlaSparseTestKit.get_correctness_test_params_flashmla()
 )
-def test_flash_mla_sparse_flashmla(param: Flashmla_Sparse_Test_Param):
+def test_flash_mla_sparse_flashmla(param: Flashmla_Sparse_Test_Param, ring):
     """Sparse MLA forward propagation test from FlashMLA"""
     # Create input
     q, kv, indices, attn_sink, topk_length = FlashmlaSparseTestKit.make_input_flashmla(
@@ -479,13 +500,100 @@ def test_flash_mla_sparse_flashmla(param: Flashmla_Sparse_Test_Param):
 
 
 @pytest.mark.flash_mla_sparse_fwd
+def test_flash_mla_sparse_large_kv_offset(monkeypatch):
+    if flaggems_vllm.vendor_name != "nvidia" or not torch.cuda.is_available():
+        pytest.skip("Requires an NVIDIA CUDA device")
+    device = torch.device(flaggems_vllm.device)
+    if torch.cuda.get_device_capability(device)[0] < 8:
+        pytest.skip("Requires native BF16 support")
+    if torch.cuda.mem_get_info(device)[0] < 5 * 1024**3:
+        pytest.skip("Requires 5 GiB of free device memory")
+
+    monkeypatch.setenv("FLAGGEMS_FLASHMLA_SPARSE_TLE", "0")
+    width = 576
+    topk = 128
+    high_row = torch.iinfo(torch.int32).max // width + 1
+    kv = torch.empty((high_row + 1, 1, width), device=device, dtype=torch.bfloat16)
+    q = torch.zeros((2, 64, width), device=device, dtype=torch.bfloat16)
+    indices = torch.empty((2, 1, topk), device=device, dtype=torch.int32)
+
+    # Only the selected rows need to be initialized. Repeated indices make
+    # the output equal to the selected V row and give an analytical LSE.
+    q[..., -1] = 1
+    kv[0].fill_(-0.5)
+    kv[0, 0, -1] = 1
+    kv[high_row].fill_(0.25)
+    kv[high_row, 0, -1] = 2
+    indices[0].fill_(0)
+    indices[1].fill_(high_row)
+
+    def check(results, swapped=False):
+        out, max_logits, lse = results
+        values = (0.25, -0.5) if swapped else (-0.5, 0.25)
+        maxima = (1.0, 0.5) if swapped else (0.5, 1.0)
+        for row, (value, maximum) in enumerate(zip(values, maxima)):
+            torch.testing.assert_close(out[row], torch.full_like(out[row], value))
+            torch.testing.assert_close(
+                max_logits[row], torch.full_like(max_logits[row], maximum)
+            )
+            torch.testing.assert_close(
+                lse[row], torch.full_like(lse[row], maximum + math.log(topk))
+            )
+
+    op = flaggems_vllm.flash_mla_sparse_fwd
+    check(op(q, kv, indices, 0.5))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outputs = op(q, kv, indices, 0.5)
+    for swapped in (False, True, False):
+        indices[0].fill_(high_row if swapped else 0)
+        indices[1].fill_(0 if swapped else high_row)
+        for result in outputs:
+            result.fill_(float("nan"))
+        graph.replay()
+        check(outputs, swapped)
+
+
+@pytest.mark.flash_mla_sparse_fwd
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="requires MetaX C550")
+@pytest.mark.parametrize("num_queries", [1, 128])
+def test_flash_mla_sparse_fwd_metax_c550(num_queries):
+    op = flaggems_vllm.flash_mla_sparse_fwd
+    assert op.supports_metax_c550()
+    device = flaggems_vllm.device
+    generator = torch.Generator(device=device).manual_seed(42)
+    q = torch.randn(
+        (num_queries, 64, 576), dtype=torch.bfloat16, device=device, generator=generator
+    )
+    kv = torch.randn(
+        (512, 1, 576), dtype=torch.bfloat16, device=device, generator=generator
+    )
+    indices = torch.full((num_queries, 1, 2048), -1, dtype=torch.int32, device=device)
+    indices[..., :128] = torch.arange(128, device=device)
+    lengths = torch.full((num_queries,), 65, dtype=torch.int32, device=device)
+    if num_queries > 1:
+        lengths[-1] = 0
+    sinks = torch.linspace(-2, 2, 64, dtype=torch.float32, device=device)
+    scale = 576**-0.5
+    actual = op(q, kv, indices, scale, attn_sink=sinks, topk_length=lengths)
+    expected = FlashmlaSparseTestKit.torch_flash_mla_sparse_fwd(
+        num_queries, 512, 64, 1, 576, 2048, q, kv, indices, scale, 512, sinks, lengths
+    )
+    flaggems_vllm.testing.assert_close(
+        actual[0], expected[0], torch.bfloat16, atol=1e-2
+    )
+    for result, reference in zip(actual[1:], expected[1:]):
+        flaggems_vllm.testing.assert_close(result, reference, torch.float32, atol=1e-4)
+
+
+@pytest.mark.flash_mla_sparse_fwd
 def test_flash_mla_sparse_vendor_export_and_abi():
     from flaggems_vllm.ops import flashmla_sparse as generic
 
     op = flaggems_vllm.flash_mla_sparse_fwd
     assert inspect.signature(op) == inspect.signature(generic.flash_mla_sparse_fwd)
     if flaggems_vllm.vendor_name == "thead":
-        from flaggems_vllm.runtime.backend._thead.fused import flashmla_sparse
+        from flaggems_vllm.runtime.backend._thead.ops import flashmla_sparse
 
         assert op is flashmla_sparse.flash_mla_sparse_fwd
         # no query tokens: empty outputs, no launch
