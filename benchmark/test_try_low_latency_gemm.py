@@ -333,7 +333,7 @@ class MThreadsLowLatencyGemmBenchmark(_OptestKeyedShapes, LowLatencyGemmBenchmar
 def test_perf_try_low_latency_gemm():
     """Official score: vLLM 0.32 on NVIDIA, latency-only elsewhere."""
     torch_op = None
-    if not (_is_hygon() or _is_ascend()):
+    if flaggems_vllm.vendor_name != "enflame" and not (_is_hygon() or _is_ascend()):
         module = vllm_module()
         torch_op = module.try_low_latency_gemm
     bench = LowLatencyGemmBenchmark(
@@ -373,6 +373,8 @@ def test_perf_try_low_latency_gemm_hygon_vs_base():
 @pytest.mark.try_low_latency_gemm
 def test_perf_try_low_latency_gemm_vs_vllm_plan():
     """vLLM's production path: one precomputed plan per (N, K), reused."""
+    if flaggems_vllm.vendor_name == "enflame":
+        pytest.skip("enflame GCU has no vLLM build for the Kimi-K3 low-latency path")
     module = vllm_module()
     if module._low_latency_table() is None:
         pytest.skip("installed vLLM has no low-latency table on this device")
