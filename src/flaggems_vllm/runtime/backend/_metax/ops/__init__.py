@@ -27,6 +27,9 @@ from flaggems_vllm.runtime.backend._metax.FLA.fused_sigmoid_gating_delta_rule_up
 from flaggems_vllm.runtime.backend._metax.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
 )
+from flaggems_vllm.runtime.backend._metax.ops.chunk_gla_fwd_o_gk import (
+    chunk_gla_fwd_o_gk,
+)
 from flaggems_vllm.runtime.backend._metax.ops.compress_norm_mrope import (
     qwen4_compress_norm_mrope_store_groups,
 )
@@ -155,6 +158,7 @@ from flaggems_vllm.runtime.backend._metax.ops.w8a8_block_matmul import w8a8_bloc
 
 __all__ = [
     "build_flashinfer_mixed_sparse_indices",
+    "chunk_gla_fwd_o_gk",
     "compute_topk_scores",
     "cooperative_topk",
     "cp_gather_indexer_k_quant_cache",

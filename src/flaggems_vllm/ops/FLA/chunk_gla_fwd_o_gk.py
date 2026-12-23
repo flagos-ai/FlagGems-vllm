@@ -25,9 +25,9 @@ State ``h`` uses ``(total_chunks, H, V, K)`` or ``(B, chunks, H, V, K)``
 ``o`` is written in place and returned.
 
 Backend overrides live under:
-  - ``flaggems_vllm.runtime.backend._ascend.FLA.chunk_gla_fwd_o_gk``
-  - ``flaggems_vllm.runtime.backend._hygon.FLA.chunk_gla_fwd_o_gk``
-  - ``flaggems_vllm.runtime.backend._metax.FLA.chunk_gla_fwd_o_gk``
+  - ``flaggems_vllm.runtime.backend._ascend.ops.chunk_gla_fwd_o_gk``
+  - ``flaggems_vllm.runtime.backend._hygon.ops.chunk_gla_fwd_o_gk``
+  - ``flaggems_vllm.runtime.backend._metax.ops.chunk_gla_fwd_o_gk``
 """
 
 import logging

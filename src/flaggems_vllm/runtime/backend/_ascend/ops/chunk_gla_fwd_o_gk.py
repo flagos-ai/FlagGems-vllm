@@ -99,10 +99,18 @@ def _device_name(device_index: int) -> str:
 
 @lru_cache(maxsize=None)
 def _ascend_cores(device_index: int) -> int:
+    # Each persistent Cube/Vector block binds 2 vector cores via
+    # sub_vec_id() in {0, 1}, so the CV block count is num_vectorcore // 2
+    # (e.g. 40 // 2 = 20 on 910B, 48 // 2 = 24 on 910C).
+    try:
+        props = triton.runtime.driver.active.utils.get_device_properties(device_index)
+        num_vectorcore = int(props["num_vectorcore"])
+        if num_vectorcore >= 2:
+            return num_vectorcore // 2
+    except Exception:
+        pass
     props = torch.npu.get_device_properties(device_index)
-    if props.name == "Ascend910_9382":
-        return 24
-    return 24 if getattr(props, "cube_core_num", 0) >= 24 else 20
+    return max(1, int(getattr(props, "cube_core_num", 20) or 20))
 
 
 @lru_cache(maxsize=1)

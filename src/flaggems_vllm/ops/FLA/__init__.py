@@ -83,7 +83,6 @@ from flaggems_vllm import runtime as _runtime
 if _runtime.device.vendor_name == "ascend":
     from flaggems_vllm.runtime.backend import BackendArchEvent
     from flaggems_vllm.runtime.backend._ascend.FLA import (  # noqa: F811
-        chunk_gla_fwd_o_gk,
         chunk_kda_scaled_dot_kkt_fwd,
         chunk_kda_with_fused_gate,
         fused_recurrent_gated_delta_rule_fwd,
@@ -117,7 +116,6 @@ if _runtime.device.vendor_name == "ascend":
         )
 elif _runtime.device.vendor_name == "hygon":
     from flaggems_vllm.runtime.backend._hygon.FLA import (  # noqa: F811
-        chunk_gla_fwd_o_gk,
         chunk_kda_fwd_intra_token_parallel,
         fused_recurrent_kda,
         fused_recurrent_kda_fwd,
@@ -135,7 +133,6 @@ elif _runtime.device.vendor_name == "hygon":
 
 elif _runtime.device.vendor_name == "metax":
     from flaggems_vllm.runtime.backend._metax.FLA import (  # noqa: F811
-        chunk_gla_fwd_o_gk,
         chunk_kda_with_fused_gate,
         fused_recurrent_kda_fwd,
         fused_recurrent_kda_packed_decode,

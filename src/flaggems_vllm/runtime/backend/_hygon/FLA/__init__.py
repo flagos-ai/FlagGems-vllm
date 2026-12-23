@@ -12,9 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from flaggems_vllm.runtime.backend._hygon.FLA.chunk_gla_fwd_o_gk import (
-    chunk_gla_fwd_o_gk,
-)
 from flaggems_vllm.runtime.backend._hygon.FLA.chunk_kda import (
     chunk_kda,
     chunk_kda_fwd,
@@ -40,7 +37,6 @@ from flaggems_vllm.runtime.backend._hygon.FLA.fused_sigmoid_gating_delta_rule_up
 from flaggems_vllm.runtime.backend._hygon.FLA.recompute_w_u_fwd import recompute_w_u_fwd
 
 __all__ = [
-    "chunk_gla_fwd_o_gk",
     "chunk_kda",
     "chunk_kda_fwd",
     "chunk_kda_fwd_intra_token_parallel",
