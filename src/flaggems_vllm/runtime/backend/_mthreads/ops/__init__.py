@@ -94,6 +94,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.grouped_topk import grouped_top
 from flaggems_vllm.runtime.backend._mthreads.ops.hc_collapse import hc_collapse
 from flaggems_vllm.runtime.backend._mthreads.ops.hc_combine import hc_combine
 from flaggems_vllm.runtime.backend._mthreads.ops.hc_combine_norm import hc_combine_norm
+from flaggems_vllm.runtime.backend._mthreads.ops.hc_down_silu import hc_down_silu
 from flaggems_vllm.runtime.backend._mthreads.ops.hc_gate_mix import hc_gate_mix
 from flaggems_vllm.runtime.backend._mthreads.ops.hc_silu import hc_silu
 from flaggems_vllm.runtime.backend._mthreads.ops.hyperconnection import (
@@ -245,6 +246,7 @@ __all__ = [
     "hc_collapse",
     "hc_combine",
     "hc_combine_norm",
+    "hc_down_silu",
     "hc_gate_mix",
     "hc_silu",
     "ihc_pre",
