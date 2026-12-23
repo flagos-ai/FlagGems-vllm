@@ -2513,6 +2513,17 @@ ops:
     - NeuralNetwork
   stages:
     - alpha: '5.4'
+- id: megamoe
+  description: PPU INT8 expert-parallel fused MoE with caller-owned workspace.
+  for:
+  - megamoe
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: megamoe_fp8_hygon
   description: >-
     BW1101 FP8 W8A8 expert-parallel MegaMoE with persistent CTA dispatch,

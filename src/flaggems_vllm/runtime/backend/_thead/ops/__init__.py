@@ -96,6 +96,7 @@ from flaggems_vllm.runtime.backend._thead.ops.mamba_mixer2 import (
 )
 from flaggems_vllm.runtime.backend._thead.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._thead.ops.matmul_persistent import matmul_persistent
+from flaggems_vllm.runtime.backend._thead.ops.megamoe import megamoe
 from flaggems_vllm.runtime.backend._thead.ops.megapreattention import megapreattention
 from flaggems_vllm.runtime.backend._thead.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._thead.ops.mhc_shifted_post_pre import (
@@ -177,6 +178,7 @@ __all__ = [
     "mamba_mixer2_forward",
     "marlin_gemm",
     "matmul_persistent",
+    "megamoe",
     "megapreattention",
     "mhc_pre_broadcast",
     "mhc_shifted_post_pre",
