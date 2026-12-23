@@ -361,9 +361,29 @@ class FlashmlaSparseTestKit:
         return q, kv, indices, attn_sink, topk_length
 
 
+# KV rings of the T-Head TLE kernel; pipe is the default (the fixture sets
+# FLAGGEMS_FLASHMLA_SPARSE_PIPE explicitly). On other vendors the switch is
+# ignored and the pipe ring is skipped
+RINGS = ["async", "pipe"]
+
+
+@pytest.fixture(params=RINGS)
+def ring(request, monkeypatch):
+    ring = request.param
+    if ring == "pipe":
+        if flaggems_vllm.vendor_name != "thead":
+            pytest.skip("the tle.pipe ring belongs to the T-Head kernel")
+        from flaggems_vllm.runtime.backend._thead.ops import flashmla_sparse
+
+        if not flashmla_sparse._flash_mla_sparse_tle_enabled("pipe"):
+            pytest.skip("the TLE kernels are disabled or unsupported")
+    monkeypatch.setenv("FLAGGEMS_FLASHMLA_SPARSE_PIPE", "1" if ring == "pipe" else "0")
+    return ring
+
+
 @pytest.mark.flash_mla_sparse_fwd
 @pytest.mark.parametrize("param", FlashmlaSparseTestKit.get_correctness_test_params())
-def test_flashmla_sparse(param):
+def test_flashmla_sparse(param, ring):
     """Sparse MLA forward propagation test"""
     # Skip FlashMLA unsupported cases
     if param.h_q != 64 and param.h_q != 128:
@@ -429,7 +449,7 @@ def test_flashmla_sparse(param):
 @pytest.mark.parametrize(
     "param", FlashmlaSparseTestKit.get_correctness_test_params_flashmla()
 )
-def test_flash_mla_sparse_flashmla(param: Flashmla_Sparse_Test_Param):
+def test_flash_mla_sparse_flashmla(param: Flashmla_Sparse_Test_Param, ring):
     """Sparse MLA forward propagation test from FlashMLA"""
     # Create input
     q, kv, indices, attn_sink, topk_length = FlashmlaSparseTestKit.make_input_flashmla(
@@ -536,6 +556,38 @@ def test_flash_mla_sparse_large_kv_offset(monkeypatch):
             result.fill_(float("nan"))
         graph.replay()
         check(outputs, swapped)
+
+
+@pytest.mark.flash_mla_sparse_fwd
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="requires MetaX C550")
+@pytest.mark.parametrize("num_queries", [1, 128])
+def test_flash_mla_sparse_fwd_metax_c550(num_queries):
+    op = flaggems_vllm.flash_mla_sparse_fwd
+    assert op.supports_metax_c550()
+    device = flaggems_vllm.device
+    generator = torch.Generator(device=device).manual_seed(42)
+    q = torch.randn(
+        (num_queries, 64, 576), dtype=torch.bfloat16, device=device, generator=generator
+    )
+    kv = torch.randn(
+        (512, 1, 576), dtype=torch.bfloat16, device=device, generator=generator
+    )
+    indices = torch.full((num_queries, 1, 2048), -1, dtype=torch.int32, device=device)
+    indices[..., :128] = torch.arange(128, device=device)
+    lengths = torch.full((num_queries,), 65, dtype=torch.int32, device=device)
+    if num_queries > 1:
+        lengths[-1] = 0
+    sinks = torch.linspace(-2, 2, 64, dtype=torch.float32, device=device)
+    scale = 576**-0.5
+    actual = op(q, kv, indices, scale, attn_sink=sinks, topk_length=lengths)
+    expected = FlashmlaSparseTestKit.torch_flash_mla_sparse_fwd(
+        num_queries, 512, 64, 1, 576, 2048, q, kv, indices, scale, 512, sinks, lengths
+    )
+    flaggems_vllm.testing.assert_close(
+        actual[0], expected[0], torch.bfloat16, atol=1e-2
+    )
+    for result, reference in zip(actual[1:], expected[1:]):
+        flaggems_vllm.testing.assert_close(result, reference, torch.float32, atol=1e-4)
 
 
 @pytest.mark.flash_mla_sparse_fwd

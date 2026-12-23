@@ -25,10 +25,18 @@ import triton
 import triton.language as tl
 import yaml
 
-from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size
+from flaggems_vllm.ops.fused_moe import (
+    _get_config_quant_dtype,
+    _silu_and_mul_kernel,
+    get_moe_wna16_block_config,
+    write_zeros_to_output,
+)
+from flaggems_vllm.ops.moe_align_block_size import (
+    moe_align_block_size,
+    zero_invalid_route_slots,
+)
 from flaggems_vllm.runtime import device, torch_device_fn
 from flaggems_vllm.runtime.backend._mthreads.ops.moe_sum import moe_sum
-from flaggems_vllm.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
 
@@ -335,90 +343,6 @@ def try_get_optimal_moe_config(
     if return_is_embedded:
         return config, is_embedded
     return config
-
-
-def _get_config_quant_dtype(
-    use_fp8_w8a8: bool,
-    use_int8_w8a8: bool,
-    ocp_mx_scheme: str | None,
-) -> None | torch.dtype | str:
-    """Map quantization flags to the corresponding dtype."""
-    if use_fp8_w8a8:
-        return torch.float8_e4m3fn
-    elif use_int8_w8a8:
-        return torch.int8
-    elif ocp_mx_scheme == "w_mxfp4_a_mxfp4":
-        return "mxfp4"
-    elif ocp_mx_scheme in {"w_mxfp4_a_mxfp6_e3m2", "w_mxfp6_e3m2_a_mxfp6_e3m2"}:
-        return "mxfp6_e3m2"
-    elif ocp_mx_scheme in {"w_mxfp4_a_mxfp6_e2m3", "w_mxfp6_e2m3_a_mxfp6_e2m3"}:
-        return "mxfp6_e2m3"
-    elif ocp_mx_scheme in {"w_mxfp4", "w_mxfp6_e3m2", "w_mxfp6_e2m3"}:
-        return torch.bfloat16
-    elif ocp_mx_scheme in {"w_mxfp4_a_fp8", "w_mxfp6_e3m2_a_fp8", "w_mxfp6_e2m3_a_fp8"}:
-        return torch.float8_e4m3fn
-
-    return None
-
-
-def get_moe_wna16_block_config(
-    config: dict[str, int],
-    use_moe_wna16_cuda: bool,
-    num_valid_tokens: int,
-    size_k: int,
-    size_n: int,
-    num_experts: int,
-    group_size: int,
-    real_top_k: int,
-    block_size_m: int,
-):
-    if "BLOCK_SIZE_N" in config and "BLOCK_SIZE_K" in config:
-        return {}
-    if not use_moe_wna16_cuda:
-        if num_valid_tokens // real_top_k == 1:
-            return {"BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 64}
-        else:
-            return {"BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32}
-    else:
-        block_size_n = 128
-        block_size_k = 128
-        if block_size_k <= group_size:
-            block_size_k = group_size
-
-        num_n_blocks = size_k // block_size_k
-        num_k_blocks = size_n // block_size_k
-        num_m_blocks = (
-            num_valid_tokens + block_size_m - 1
-        ) / block_size_m + num_experts
-        if num_valid_tokens // real_top_k <= block_size_m:
-            num_m_blocks = min(num_m_blocks, num_valid_tokens)
-        num_blocks = num_m_blocks * num_n_blocks * num_k_blocks
-
-        if size_k % 256 == 0 and num_blocks >= 256 and block_size_k < 256:
-            block_size_k = 256
-            num_blocks = num_blocks // (256 // block_size_k)
-
-        if (
-            num_m_blocks <= 16
-            and size_k % (block_size_k * 2) == 0
-            and size_k % (block_size_k * 2) == 0
-            and block_size_k <= 512
-            and num_blocks >= 512
-        ):
-            block_size_k = block_size_k * 2
-            num_blocks = num_blocks // 2
-
-        if num_blocks > 1024:
-            block_size_n = 256
-            num_n_blocks = num_n_blocks // 2
-            num_blocks = num_blocks // 2
-
-        if size_n <= 1024 and num_blocks >= 1024:
-            block_size_n = 1024
-
-        block_size_k = _ensure_block_size_k_divisible(size_k, block_size_k, group_size)
-
-        return {"BLOCK_SIZE_N": block_size_n, "BLOCK_SIZE_K": block_size_k}
 
 
 def get_default_config(
@@ -1040,53 +964,6 @@ def moe_kernel_quantize_input(
         return _int8_quantize(A, A_scale, per_act_token_quant, block_shape)
     else:
         return A, A_scale
-
-
-def _ensure_block_size_k_divisible(
-    size_k: int, block_size_k: int, group_size: int
-) -> int:
-    """Find largest block_size_k that divides size_k and is divisible by group_size."""
-    if size_k % block_size_k == 0 and block_size_k % group_size == 0:
-        return block_size_k
-
-    max_search = min(block_size_k, size_k)
-    start = (max_search // group_size) * group_size
-    for candidate in range(start, group_size - 1, -group_size):
-        if size_k % candidate == 0:
-            return candidate
-
-    if size_k % group_size == 0:
-        return group_size
-
-    return size_k
-
-
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def _silu_and_mul_kernel(x, y):
-    x_fp32 = x.to(tl.float32)
-    x_silu = tl.fdiv(x_fp32, (1.0 + tl.exp(-x_fp32)))
-    return x_silu * y
-
-
-@triton.jit
-def write_zeros_to_output(
-    c_ptr,
-    stride_cm,
-    stride_cn,
-    pid_n,
-    N,
-    offs_token,
-    token_mask,
-    BLOCK_SIZE_M,
-    BLOCK_SIZE_N,
-    compute_type,
-):
-    accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=compute_type)
-    offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    c_ptrs = c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_cn[None, :]
-    c_mask = token_mask[:, None] & (offs_cn[None, :] < N)
-    tl.store(c_ptrs, accumulator, mask=c_mask)
 
 
 @triton.jit
@@ -2164,7 +2041,6 @@ def _fused_experts_impl(
         and _FP8_BN == 128
         and _FP8_TK == 128
         and _FP8_BM in (64, 128)
-        and not _stream_is_capturing()
         and hidden_states.size(0) >= _FP8_M_MIN
         and w1.size(1) % 128 == 0
         and w1.size(2) % 128 == 0
@@ -2372,6 +2248,8 @@ def _fused_experts_impl(
 
         curr_topk_ids = topk_ids[begin_chunk_idx:end_chunk_idx]
         curr_topk_weights = topk_weights[begin_chunk_idx:end_chunk_idx]
+        route_ids = curr_topk_ids
+        route_weights = curr_topk_weights
         qcurr_hidden_states, a1q_scale = moe_kernel_quantize_input(
             A=curr_hidden_states,
             A_scale=a1_scale,
@@ -2394,15 +2272,32 @@ def _fused_experts_impl(
 
         if not naive_block_assignment:
             sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-                curr_topk_ids,
+                route_ids,
                 base_config["BLOCK_SIZE_M"],
                 global_num_experts,
                 expert_map,
                 # ignore_invalid_experts=True,
             )
         else:
+            # The naive path passes raw route IDs as per-route expert IDs to
+            # the generic kernel. Map invalid routes to expert 0 with weight 0
+            # so they remain in range and contribute exactly zero.
+            san_ids = torch.empty_like(curr_topk_ids)
+            san_weights = torch.empty_like(curr_topk_weights)
+            chunk_numel = curr_topk_ids.numel()
+            _sanitize_routes_kernel[(triton.cdiv(chunk_numel, 1024),)](
+                curr_topk_ids.reshape(-1),
+                curr_topk_weights.reshape(-1),
+                san_ids.reshape(-1),
+                san_weights.reshape(-1),
+                chunk_numel,
+                NEXP=E,
+                BLOCK=1024,
+            )
+            route_ids = san_ids
+            route_weights = san_weights
             max_num_tokens_padded = topk_ids.numel() * base_config["BLOCK_SIZE_M"]
-            expert_ids = curr_topk_ids.view(-1)
+            expert_ids = route_ids.view(-1)
             num_tokens_post_padded = torch.empty(
                 (1), dtype=torch.int32, device=topk_ids.device
             )
@@ -2432,7 +2327,7 @@ def _fused_experts_impl(
             # Standard path outputs to cache 1
             out_cache = intermediate_cache1
             # Standard path always passes the weights
-            weights_arg = curr_topk_weights
+            weights_arg = route_weights
 
         # 3. Unified GEMM1 dispatch call to eliminate redundant code blocks
         dispatch_fused_moe_kernel(
@@ -2476,9 +2371,6 @@ def _fused_experts_impl(
             ocp_mx_scheme=ocp_mx_scheme,
         )
 
-        if expert_map is not None:
-            intermediate_cache3.zero_()
-
         # 6. Select GEMM2 config and output buffer/reduction path
         gemm2_config = base_config
         if use_half_gemm_fast_paths:
@@ -2501,6 +2393,17 @@ def _fused_experts_impl(
             gemm2_output.zero_()
         else:
             gemm2_output = intermediate_cache3
+            if expert_map is not None:
+                intermediate_cache3.zero_()
+            else:
+                # Alignment skips padding/invalid routes; clear their old
+                # cache slots so moe_sum cannot read stale or uninitialised
+                # values from a previous call/chunk.
+                zero_invalid_route_slots(
+                    curr_topk_ids.reshape(-1),
+                    intermediate_cache3.view(-1, K),
+                    E,
+                )
 
         # 7. Dispatch GEMM2
         dispatch_fused_moe_kernel(
@@ -2510,7 +2413,7 @@ def _fused_experts_impl(
             a2q_scale,
             w2_scale,
             w2_zp,
-            curr_topk_weights,
+            route_weights,
             sorted_token_ids,
             expert_ids,
             num_tokens_post_padded,
@@ -2647,13 +2550,17 @@ def _histogram_kernel(
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < numel
-    e = tl.load(topk_ids_ptr + offs, mask=mask, other=0).to(tl.int32)
+    e_raw = tl.load(topk_ids_ptr + offs, mask=mask, other=0)
+    # Validate in the input dtype before narrowing so large int64 padding IDs
+    # cannot wrap into a valid int32 expert slot.
+    valid = mask & (e_raw >= 0) & (e_raw < NEXP)
+    e = tl.where(valid, e_raw, 0).to(tl.int32)
     # One atomic per bin per program instead of one per element: the flat form
     # costs 4.4x more on MUSA (137 us -> 31 us at numel=131072).
     hist = tl.histogram(e, NBINS)
-    tail = BLOCK - tl.sum(mask.to(tl.int32))
     bins = tl.arange(0, NBINS)
-    hist = hist - tl.where(bins == 0, tail, 0)
+    # Lanes mapped to bin 0 are either past the end (mask=False) or invalid IDs.
+    hist = hist - tl.where(bins == 0, BLOCK - tl.sum(valid.to(tl.int32)), 0)
     tl.atomic_add(counts_ptr + bins, hist, mask=bins < NEXP)
 
 
@@ -2677,20 +2584,23 @@ def _assign_kernel(
     sorted_ids_ptr,
     inv_perm_ptr,
     numel,
+    NEXP: tl.constexpr,
     topk: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < numel
-    e = tl.load(topk_ids_ptr + offs, mask=mask, other=0).to(tl.int32)
-    start = tl.load(start_ptr + e, mask=mask, other=0)
-    local = tl.atomic_add(counters_ptr + e, 1, mask=mask)
+    e_raw = tl.load(topk_ids_ptr + offs, mask=mask, other=0)
+    valid = mask & (e_raw >= 0) & (e_raw < NEXP)
+    e = tl.where(valid, e_raw, 0).to(tl.int32)
+    start = tl.load(start_ptr + e, mask=valid, other=0)
+    local = tl.atomic_add(counters_ptr + e, 1, mask=valid)
     pos = start + local
     t = offs // topk
     j = offs % topk
-    tl.store(sorted_ids_ptr + pos, t, mask=mask)
-    tl.store(inv_perm_ptr + t * topk + j, pos, mask=mask)
+    tl.store(sorted_ids_ptr + pos, t, mask=valid)
+    tl.store(inv_perm_ptr + t * topk + j, tl.where(valid, pos, -1), mask=mask)
 
 
 @triton.jit
@@ -2733,9 +2643,14 @@ def _unpermute_kernel(
     mask_h = offs_h < hidden
     acc = tl.zeros((BLOCK,), dtype=tl.float32)
     for j in tl.static_range(topk):
-        row = tl.load(inv_perm_ptr + pid_t * topk + j).to(tl.int64)
+        row = tl.load(inv_perm_ptr + pid_t * topk + j)
+        valid = row >= 0
+        row_safe = tl.where(valid, row, 0).to(tl.int64)
         w = tl.load(weights_ptr + pid_t * topk + j)
-        vals = tl.load(src_ptr + row * hidden + offs_h, mask=mask_h, other=0)
+        w = tl.where(valid, w, 0.0)
+        vals = tl.load(
+            src_ptr + row_safe * hidden + offs_h, mask=mask_h & valid, other=0
+        )
         acc += vals.to(tl.float32) * w.to(tl.float32)
     tl.store(
         out_ptr + pid_t * hidden + offs_h,
@@ -3074,20 +2989,23 @@ def _assign_padded_kernel(
     inv_perm_ptr,
     row_token_ptr,
     numel,
+    NEXP: tl.constexpr,
     topk: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < numel
-    e = tl.load(ids_ptr + offs, mask=mask, other=0)
-    base = tl.load(offsets_ptr + e, mask=mask, other=0)
-    local = tl.atomic_add(counters_ptr + e, 1, mask=mask)
+    e_raw = tl.load(ids_ptr + offs, mask=mask, other=0)
+    valid = mask & (e_raw >= 0) & (e_raw < NEXP)
+    e = tl.where(valid, e_raw, 0).to(tl.int32)
+    base = tl.load(offsets_ptr + e, mask=valid, other=0)
+    local = tl.atomic_add(counters_ptr + e, 1, mask=valid)
     pos = base + local
     token = offs // topk
     j = offs % topk
-    tl.store(inv_perm_ptr + token * topk + j, pos, mask=mask)
-    tl.store(row_token_ptr + pos, token, mask=mask)
+    tl.store(inv_perm_ptr + token * topk + j, tl.where(valid, pos, -1), mask=mask)
+    tl.store(row_token_ptr + pos, token, mask=valid)
 
 
 @triton.jit
@@ -3139,8 +3057,10 @@ def _compact_scatter_kernel(
     col_mask = cols < hidden
     x = tl.load(src_ptr + token * hidden + cols, mask=col_mask, other=0.0)
     for j in tl.static_range(TOPK):
-        pos = tl.load(inv_perm_ptr + token * TOPK + j).to(tl.int64)
-        tl.store(dst_ptr + pos * hidden + cols, x, mask=col_mask)
+        pos = tl.load(inv_perm_ptr + token * TOPK + j)
+        valid = pos >= 0
+        pos_safe = tl.where(valid, pos, 0).to(tl.int64)
+        tl.store(dst_ptr + pos_safe * hidden + cols, x, mask=col_mask & valid)
 
 
 @triton.jit
@@ -3396,10 +3316,12 @@ def _fp8_dense_quant_gather(
     sc = tl.maximum(amax / 448.0, 1e-10)
     q = tl.reshape((xg / sc[:, None]).to(tl.float8e4nv), (BH,))
     for j in tl.static_range(TOPK):
-        pos = tl.load(inv_ptr + token * TOPK + j).to(tl.int64)
-        tl.store(dst_ptr + pos * H + cols, q, mask=cols < H)
+        pos = tl.load(inv_ptr + token * TOPK + j)
+        valid = pos >= 0
+        pos_safe = tl.where(valid, pos, 0).to(tl.int64)
+        tl.store(dst_ptr + pos_safe * H + cols, q, mask=(cols < H) & valid)
         g = pid_h * G + tl.arange(0, G)
-        tl.store(dsc_ptr + pos * NG + g, sc, mask=g < NG)
+        tl.store(dsc_ptr + pos_safe * NG + g, sc, mask=(g < NG) & valid)
 
 
 @triton.jit
@@ -3438,19 +3360,58 @@ def _fp8_assign_kernel(
     m_indices_ptr,
     inv_perm_ptr,
     numel,
+    NEXP: tl.constexpr,
     topk: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < numel
-    e = tl.load(ids_ptr + offs, mask=mask, other=0)
-    base = tl.load(offsets_ptr + e, mask=mask, other=0)
-    local = tl.atomic_add(counters_ptr + e, 1, mask=mask)
+    e_raw = tl.load(ids_ptr + offs, mask=mask, other=0)
+    valid = mask & (e_raw >= 0) & (e_raw < NEXP)
+    e = tl.where(valid, e_raw, 0).to(tl.int32)
+    base = tl.load(offsets_ptr + e, mask=valid, other=0)
+    local = tl.atomic_add(counters_ptr + e, 1, mask=valid)
     token = offs // topk
     j = offs % topk
-    tl.store(inv_perm_ptr + token * topk + j, base + local, mask=mask)
-    tl.store(m_indices_ptr + base + local, e, mask=mask)
+    tl.store(
+        inv_perm_ptr + token * topk + j, tl.where(valid, base + local, -1), mask=mask
+    )
+    tl.store(m_indices_ptr + base + local, e, mask=valid)
+
+
+@triton.jit
+def _sanitize_routes_kernel(
+    ids_in_ptr,
+    weights_in_ptr,
+    ids_out_ptr,
+    weights_out_ptr,
+    numel,
+    NEXP: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Map invalid expert IDs and their router weights to expert 0 / weight 0.
+
+    Used only by the naive block-assignment path, which passes raw topk IDs as
+    per-route expert IDs. Keeping the route count unchanged lets the existing
+    kernel consume the sanitized route as a zero-weight, in-range expert.
+    """
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < numel
+    e_raw = tl.load(ids_in_ptr + offs, mask=mask, other=0)
+    w = tl.load(weights_in_ptr + offs, mask=mask, other=0.0)
+    valid = mask & (e_raw >= 0) & (e_raw < NEXP)
+    tl.store(
+        ids_out_ptr + offs,
+        tl.where(valid, e_raw, 0).to(ids_out_ptr.dtype.element_ty),
+        mask=mask,
+    )
+    tl.store(
+        weights_out_ptr + offs,
+        tl.where(valid, w, 0.0).to(weights_out_ptr.dtype.element_ty),
+        mask=mask,
+    )
 
 
 @triton.jit
@@ -4739,6 +4700,7 @@ def _dense_fused_moe_fp8(
     # the real 256-expert routing (isolated benchmarks pass), so 64 is the
     # floor.
     _prof_evs = _FP8_PROF_BEGIN()
+    capturing = _stream_is_capturing()
     BM = 64 if numel < E * 64 else _FP8_BM
     max_tokens = ((numel + E * (BM - 1) + BM - 1) // BM) * BM
     (
@@ -4768,7 +4730,20 @@ def _dense_fused_moe_fp8(
     _padded_offsets_kernel[(1,)](
         counts, offsets, E=E, BM=BM, BLOCK=triton.next_power_of_2(E)
     )
-    total = int(offsets[E].item())
+    if capturing:
+        # A capture cannot read the padded row count back to the host: run the
+        # worst-case row bound and keep the real total on the device. Tail row
+        # blocks are assigned expert 0 and are dropped by the unpermute, which
+        # only reads routes with a non-negative inv_perm.
+        total = max_tokens
+        _fill_m_indices_tail_kernel[(triton.cdiv(max_tokens // BM, 256),)](
+            m_indices, offsets[E:], max_tokens // BM, BM=BM, BLOCK=256
+        )
+    else:
+        total = int(offsets[E].item())
+        if total == 0:
+            _FP8_PROF_END(_prof_evs)
+            return torch.zeros((M, H), dtype=torch.bfloat16, device=device)
     if not _FP8_MINDICES_FUSED:
         _fill_m_indices_kernel[(E,)](offsets, counts, m_indices, E=E, BM=BM, BLOCK=256)
     _fp8_assign_kernel[(triton.cdiv(numel, 1024),)](
@@ -4778,6 +4753,7 @@ def _dense_fused_moe_fp8(
         m_indices,
         inv_perm,
         numel,
+        NEXP=E,
         topk=topk,
         BLOCK=1024,
     )
@@ -4987,7 +4963,8 @@ def _dense_fused_moe(hidden_states, w1, w2, topk_weights, topk_ids):
     _padded_offsets_kernel[(1,)](
         counts, offsets, E=E, BM=BM, BLOCK=triton.next_power_of_2(E)
     )
-    if _stream_is_capturing():
+    capturing = _stream_is_capturing()
+    if capturing:
         # A capture cannot read the padded row count back to the host, so the
         # captured graph runs on the worst-case bound and keeps the real total
         # on the device: the extra blocks route to expert 0 and their rows are
@@ -4998,6 +4975,8 @@ def _dense_fused_moe(hidden_states, w1, w2, topk_weights, topk_ids):
         )
     else:
         total = int(offsets[E].item())
+        if total == 0:
+            return torch.zeros((M, H), dtype=dtype, device=device)
 
     _fill_m_indices_kernel[(E,)](offsets, counts, m_indices, E=E, BM=BM, BLOCK=256)
     _fill_neg_kernel[(triton.cdiv(total, 1024),)](row_token, total, BLOCK=1024)
@@ -5008,6 +4987,7 @@ def _dense_fused_moe(hidden_states, w1, w2, topk_weights, topk_ids):
         inv_perm,
         row_token,
         numel,
+        NEXP=E,
         topk=topk,
         BLOCK=1024,
     )
@@ -5188,10 +5168,13 @@ def nopad_fused_moe(
         sorted_ids,
         inv_perm,
         numel,
+        NEXP=E,
         topk=topk,
         BLOCK=_ASSIGN_BLOCK,
     )
     cnt_max = int(counts.max().item())
+    if cnt_max == 0:
+        return torch.zeros((M, H), device=device, dtype=dtype)
 
     if fp8_quant:
         from flaggems_vllm.ops.per_token_group_quant_fp8 import (

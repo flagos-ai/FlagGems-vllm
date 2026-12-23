@@ -12,6 +12,7 @@ import torch
 
 from benchmark.test_batch_shard import (
     KERNEL_NAMES,
+    LOGPROB_DTYPES,
     REFERENCE_KERNELS,
     check_case,
     check_reference,
@@ -71,9 +72,7 @@ def test_pack_unpack(name, n, k, c, scenario):
         (torch.int32, torch.int64),
     ],
 )
-@pytest.mark.parametrize(
-    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
-)
+@pytest.mark.parametrize("dtype", LOGPROB_DTYPES)
 def test_integer_and_float_types(name, id_dtype, index_dtype, dtype):
     if (
         runtime.device.vendor_name == "enflame"
@@ -211,9 +210,7 @@ def test_large_integers_and_repeated_sources(name):
     "with_nans,with_logprobs",
     [(False, False), (True, False), (False, True), (True, True)],
 )
-@pytest.mark.parametrize(
-    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
-)
+@pytest.mark.parametrize("dtype", LOGPROB_DTYPES)
 def test_gather_sampler_output_dataflow(monkeypatch, with_nans, with_logprobs, dtype):
     comm = pytest.importorskip("vllm.distributed.communication_op")
     output_module = pytest.importorskip("vllm.v1.worker.gpu.sample.output")

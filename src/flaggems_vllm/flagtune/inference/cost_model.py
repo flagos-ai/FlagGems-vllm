@@ -325,7 +325,10 @@ def run_proposer(
             config.pre_hook = pre_hook
         return config
 
-    adapter = make_bench_adapter(bench_fn, checked_config)
+    # Passing a callback lets the proposer benchmark additional GA candidates.
+    adapter = None
+    if not getattr(tuner, "_flagtune_benchmark_top_k_only", False):
+        adapter = make_bench_adapter(bench_fn, checked_config)
     meta = {
         "op_id": model_identity.op_id,
         "variant": model_identity.variant,
