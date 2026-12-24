@@ -475,9 +475,6 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/ops/FLA/chunk_delta_h.py": [
         "tests/test_FLA/test_chunk_gated_delta_rule.py",
     ],
-    "src/flaggems_vllm/ops/FLA/chunk_h.py": [
-        "tests/test_FLA/test_chunk_gla.py",
-    ],
     "src/flaggems_vllm/ops/FLA/chunk_fused_tail_vblock.py": [
         "tests/test_FLA/test_chunk_gated_delta_rule.py",
     ],
@@ -817,9 +814,6 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     ],
     "src/flaggems_vllm/ops/FLA/chunk_delta_h.py": [
         "benchmark/test_FLA/test_chunk_gated_delta_rule_perf.py",
-    ],
-    "src/flaggems_vllm/ops/FLA/chunk_h.py": [
-        "benchmark/test_FLA/test_chunk_gla_perf.py",
     ],
     "src/flaggems_vllm/ops/FLA/chunk_fused_tail_vblock.py": [
         "benchmark/test_FLA/test_chunk_gated_delta_rule_perf.py",

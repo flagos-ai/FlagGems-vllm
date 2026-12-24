@@ -12,116 +12,9 @@ import triton.language as tl
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.FLA.index import prepare_chunk_offsets
 from flaggems_vllm.ops.FLA.utils import check_shared_mem
-from flaggems_vllm.runtime import torch_device_fn
-from flaggems_vllm.utils.triton_version_utils import (
-    _PROBE_EXCEPTIONS,
-    SMALL_LDS_LIMIT_BYTES,
-    _parse_positive_int,
-    device_max_shared_memory_bytes,
-    hip_use_async_copy_enabled,
-    pipeline_options,
-)
+from flaggems_vllm.utils.triton_version_utils import pipeline_options
 
 BKV_LIST = [32, 64] if check_shared_mem() else [16, 32]
-_LARGE_SMEM_BYTES = 166_000
-_MIN_64X64_LDS_BYTES = 49_152
-
-
-def _import_time_max_shared_memory_bytes() -> int | None:
-    max_smem = device_max_shared_memory_bytes()
-    if max_smem is not None:
-        return max_smem
-
-    try:
-        props = torch_device_fn.get_device_properties(torch_device_fn.current_device())
-    except _PROBE_EXCEPTIONS:
-        return None
-    if props is None:
-        return None
-
-    # Prefer per-block limits over per-SM capacity when available.
-    for reader in (
-        lambda p: p.max_shared_mem,
-        lambda p: p.shared_memory_per_block_optin,
-        lambda p: p.shared_memory_per_block,
-        lambda p: p.shared_memory_per_multiprocessor,
-    ):
-        try:
-            value = _parse_positive_int(reader(props))
-        except _PROBE_EXCEPTIONS:
-            value = None
-        if value is not None:
-            return value
-    return None
-
-
-def _chunk_fwd_h_configs(max_smem_bytes: int | None):
-    has_large_smem = max_smem_bytes is not None and max_smem_bytes >= _LARGE_SMEM_BYTES
-    bkv_list = [32, 64] if has_large_smem else [16, 32]
-    configs = [
-        triton.Config({"BK": BK, "BV": BV}, num_warps=num_warps, num_stages=num_stages)
-        for BK in bkv_list
-        for BV in bkv_list
-        for num_warps in [1, 2, 4, 8]
-        for num_stages in [2, 3, 4]
-    ]
-    if (
-        max_smem_bytes is not None
-        and _MIN_64X64_LDS_BYTES <= max_smem_bytes <= SMALL_LDS_LIMIT_BYTES
-    ):
-        # 64 KB LDS GPUs (e.g. Hygon BW1000) cannot fit 64x64 with 3-4 stages
-        # (73.7 KB / 106.5 KB), but 64x64 at num_stages=2 fits in 40.9 KB,
-        # avoids the 32x32 VGPR occupancy cliff under pipeline_merge_loads="any",
-        # and delivers the full duplicate-load merge speedup.
-        configs.extend(
-            triton.Config({"BK": 64, "BV": 64}, num_warps=num_warps, num_stages=2)
-            for num_warps in [2, 4, 8]
-        )
-    return configs
-
-
-def _chunk_fwd_h_lds_tier(args) -> int:
-    """Partition Triton autotune cache by LDS legality state and async-copy mode."""
-    max_smem = device_max_shared_memory_bytes(args["k"].device)
-    if max_smem is not None and max_smem >= _LARGE_SMEM_BYTES:
-        return 2
-    if (
-        max_smem is not None
-        and _MIN_64X64_LDS_BYTES <= max_smem <= SMALL_LDS_LIMIT_BYTES
-        and not hip_use_async_copy_enabled()
-    ):
-        return 1
-    return 0
-
-
-def _prune_chunk_fwd_h_configs(configs, named_args, **kwargs):
-    # Triton passes keyword launches separately from the positional arguments.
-    named_args = {**kwargs, **named_args}
-    k, v, bt = named_args["k"], named_args["v"], named_args["BT"]
-    tier = named_args.get("LDS_TIER")
-    if tier is None:
-        tier = _chunk_fwd_h_lds_tier(named_args)
-    if tier == 2:
-        return configs
-
-    elem_bytes = max(k.element_size(), v.element_size())
-    allow_64 = tier == 1
-    pruned = [
-        c
-        for c in configs
-        if (c.kwargs["BK"] != 64 and c.kwargs["BV"] != 64)
-        or (
-            allow_64
-            and c.num_stages <= 2
-            and bt * (c.kwargs["BK"] + c.kwargs["BV"]) * elem_bytes <= 16384
-        )
-    ]
-    if pruned:
-        return pruned
-    min_key = min((c.kwargs["BK"] * c.kwargs["BV"], c.num_stages) for c in configs)
-    return [
-        c for c in configs if (c.kwargs["BK"] * c.kwargs["BV"], c.num_stages) == min_key
-    ]
 
 
 @triton.jit
@@ -134,13 +27,17 @@ def exp2(x):
         "USE_INITIAL_STATE": lambda args: args["h0"] is not None,
         "STORE_FINAL_STATE": lambda args: args["ht"] is not None,
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
-        "LDS_TIER": _chunk_fwd_h_lds_tier,
     }
 )
 @triton.autotune(
-    configs=_chunk_fwd_h_configs(_import_time_max_shared_memory_bytes()),
-    key=["BT", "K", "V", "USE_G", "USE_GK", "USE_GV", "STATE_V_FIRST", "LDS_TIER"],
-    prune_configs_by={"early_config_prune": _prune_chunk_fwd_h_configs},
+    configs=[
+        triton.Config({"BK": BK, "BV": BV}, num_warps=num_warps, num_stages=num_stages)
+        for BK in BKV_LIST
+        for BV in BKV_LIST
+        for num_warps in [1, 2, 4, 8]
+        for num_stages in [2, 3, 4]
+    ],
+    key=["BT", "USE_G", "USE_GK", "USE_GV", "STATE_V_FIRST"],
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_fwd_kernel_h(
@@ -171,7 +68,6 @@ def chunk_fwd_kernel_h(
     STORE_FINAL_STATE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
-    LDS_TIER: tl.constexpr = 0,
 ):
     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_h = i_nh // H, i_nh % H

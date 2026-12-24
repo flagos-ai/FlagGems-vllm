@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from types import SimpleNamespace
 from typing import List, Optional, Tuple
 
 import pytest
@@ -838,6 +837,27 @@ def test_paged_kv_pipeline_thead_prefill_head_dim_rule(monkeypatch):
     assert flash_api._paged_kv_pipeline_thead(3, 128, 256, 1, 64) == {}
 
 
+@pytest.mark.flash_attn_varlen_func
+def test_paged_kv_pipeline_hygon_lds_cap(monkeypatch):
+    """Hygon caps paged K/V stages to fit 64 KiB LDS and narrows wide D>=256 tiles."""
+    from flaggems_vllm.ops import flash_api  # noqa: flaggems_vllm_dispatch
+
+    monkeypatch.setattr(flaggems_vllm, "vendor_name", "hygon")
+    assert flash_api.paged_kv_pipeline_config(3, 16, 128, 32, 64, 32) == {
+        "num_stages": 3
+    }
+    assert flash_api.paged_kv_pipeline_config(3, 16, 128, 512, 64, 32) == {
+        "num_stages": 2
+    }
+    assert flash_api.paged_kv_pipeline_config(3, 64, 128, 32, 64, 32) == {
+        "num_stages": 3
+    }
+    assert flash_api.paged_kv_pipeline_config(3, 64, 256, 32, 64, 32) == {
+        "BLOCK_N": 32,
+        "num_stages": 2,
+    }
+
+
 @pytest.mark.skipif(not IS_HOPPER, reason="FA3 requires Hopper")
 @pytest.mark.parametrize(
     "query_length,capacity,kv_lengths",
@@ -908,219 +928,3 @@ def test_flash_attn_varlen_func_fa3_paged_capacity(query_length, capacity, kv_le
         ref = torch.einsum("hqk,khd->qhd", probs, unpack(v))
         torch.testing.assert_close(got[rows].float(), ref, atol=2e-2, rtol=1e-2)
         torch.testing.assert_close(lse[:, rows], ref_lse, atol=1e-3, rtol=1e-3)
-
-
-@pytest.mark.flash_attn_varlen_func
-def test_paged_kv_num_stages_hygon_cap():
-    """Legacy arguments retain three stages; wide paged K/V tiles use at most two."""
-    from flaggems_vllm.ops.flash_api import (  # noqa: flaggems_vllm_dispatch
-        paged_kv_num_stages,
-    )
-    from flaggems_vllm.runtime.backend._hygon.heuristics_config_utils import (  # noqa: flaggems_vllm_dispatch
-        HEURISTICS_CONFIGS as HYGON_HEURISTICS,
-    )
-
-    for name, block_m, num_ctas, kv_iters in [
-        ("mha_block_16", 16, 16, 64),
-        ("mha_block_32", 32, 16, 64),
-        ("mha_block_64", 64, 32, 32),
-        ("mha_block_128", 128, 64, 64),
-    ]:
-        cfg = HYGON_HEURISTICS[name]
-        base_stages = cfg["num_stages"]({})
-        assert base_stages == 3
-        assert cfg["BLOCK_N"]({}) == (32 if block_m == 128 else 64)
-        assert cfg["paged_kv_max_stages"]({}) == 3
-        assert cfg["num_stages"](()) == 3
-        for args in (
-            {"BLOCK_K": 256, "is_paged": True},
-            {"head_size": 256},
-            {"d": 256},
-        ):
-            assert cfg["BLOCK_N"](args) == 32
-            assert cfg["num_stages"](args) == 2
-            assert cfg["paged_kv_max_stages"](args) == 2
-        # Non-paged wide heads (e.g. D=192/256 with num_stages=1) keep original BLOCK_N.
-        non_paged_wide = {"head_size": 192, "BLOCK_K": 256, "is_paged": False}
-        assert cfg["BLOCK_N"](non_paged_wide) == (32 if block_m == 128 else 64)
-        assert (
-            paged_kv_num_stages(base_stages, block_m, 128, num_ctas, 80, kv_iters) == 5
-        )
-        assert (
-            paged_kv_num_stages(
-                base_stages,
-                block_m,
-                128,
-                num_ctas,
-                80,
-                kv_iters,
-                max_stages=cfg["paged_kv_max_stages"]({}),
-            )
-            == 3
-        )
-    assert HYGON_HEURISTICS["mha_block_128"]["pipeline_merge_loads"]({}) == "off"
-
-
-@pytest.mark.flash_attn_varlen_func
-def test_fwd_params_args_and_heuristic_short_circuit(monkeypatch):
-    """fwd_params.args() stays intact for mha_fwd/mha_varlan_fwd callers."""
-    from unittest.mock import Mock
-
-    from flaggems_vllm.ops import flash_api  # noqa: flaggems_vllm_dispatch
-
-    values = tuple(range(len(flash_api.fwd_params.__slots__)))
-    params = flash_api.fwd_params(*values)
-    assert params.args() == values
-
-    probe = Mock(side_effect=AssertionError("pipeline_options should not be called"))
-    monkeypatch.setattr(flash_api, "pipeline_options", probe)
-    assert flash_api.heuristic_pipeline_options({"BLOCK_M": lambda a: 16}, {}) == {}
-
-
-@pytest.mark.flash_attn_varlen_func
-@pytest.mark.parametrize(
-    "limit,block_k,block_n,elem_bytes,async_copy,expected_n,expected_stages",
-    [
-        (65536, 128, 64, 2, False, 64, 3),
-        (65536, 256, 64, 2, False, 32, 2),
-        (65536, 128, 64, 2, True, 64, 1),
-        (65536, 256, 32, 2, True, 32, 1),
-        (65536, 256, 16, 2, True, 16, 2),
-        (65536, 512, 64, 2, False, 32, 1),
-        (65536, 128, 64, 4, False, 64, 1),
-        (32768, 128, 64, 2, False, 64, 1),
-        (None, 256, 64, 2, False, 32, 2),
-        (None, 128, 64, 2, True, 64, 1),
-        (232448, 256, 64, 2, True, 64, 5),
-    ],
-)
-def test_guard_paged_kv_lds_config(
-    monkeypatch,
-    limit,
-    block_k,
-    block_n,
-    elem_bytes,
-    async_copy,
-    expected_n,
-    expected_stages,
-):
-    from flaggems_vllm.ops import flash_api  # noqa: flaggems_vllm_dispatch
-
-    monkeypatch.setattr(flash_api, "device_max_shared_memory_bytes", lambda dev: limit)
-    monkeypatch.setattr(flash_api, "hip_use_async_copy_enabled", lambda: async_copy)
-    params = {"BLOCK_K": block_k, "BLOCK_N": block_n, "num_stages": 5}
-    result = flash_api.guard_paged_kv_lds_config(params, elem_bytes, "cuda")
-    assert result is params
-    assert result == {
-        "BLOCK_K": block_k,
-        "BLOCK_N": expected_n,
-        "num_stages": expected_stages,
-    }
-
-
-@pytest.mark.flash_attn_varlen_func
-@pytest.mark.parametrize(
-    "limit,head_size,is_paged,async_copy,expected_n,expected_stages",
-    [
-        (65536, 128, True, False, 64, 3),
-        (65536, 128, True, True, 64, 1),
-        (65536, 256, True, False, 32, 2),
-        (65536, 256, True, True, 32, 1),
-        (65536, 192, False, False, 64, 1),
-        (None, 128, True, False, 64, 3),
-        (None, 256, True, False, 32, 2),
-        (232448, 192, True, False, 32, 2),
-    ],
-)
-def test_resolve_varlen_fwd_hygon_config(
-    monkeypatch, limit, head_size, is_paged, async_copy, expected_n, expected_stages
-):
-    from flaggems_vllm.ops import flash_api  # noqa: flaggems_vllm_dispatch
-    from flaggems_vllm.runtime.backend._hygon.heuristics_config_utils import (  # noqa: flaggems_vllm_dispatch
-        HEURISTICS_CONFIGS,
-    )
-
-    monkeypatch.setattr(flash_api, "device_max_shared_memory_bytes", lambda dev: limit)
-    monkeypatch.setattr(flash_api, "hip_use_async_copy_enabled", lambda: async_copy)
-    monkeypatch.setattr(flash_api, "pipeline_tuning_applies", lambda *a, **kw: False)
-    cfg = HEURISTICS_CONFIGS["mha_block_16"]
-    params = flash_api.resolve_varlen_fwd_config(
-        cfg, head_size, 1, 4096, 1, 16, 80, is_paged, 2, "cuda"
-    )
-    assert params == {
-        "BLOCK_M": 16,
-        "BLOCK_N": expected_n,
-        "BLOCK_K": 128 if head_size == 128 else 256,
-        "num_warps": 4,
-        "num_stages": expected_stages,
-    }
-
-
-@pytest.mark.flash_attn_varlen_func
-def test_resolve_varlen_fwd_heuristic_args(monkeypatch):
-    from flaggems_vllm.ops import flash_api  # noqa: flaggems_vllm_dispatch
-
-    def tile_width(args):
-        assert args == {"head_size": 96, "BLOCK_K": 128, "is_paged": True}
-        return args["BLOCK_K"]
-
-    cfg = {
-        "BLOCK_M": lambda args: 16,
-        "BLOCK_N": lambda args: args["BLOCK_K"] // 2,
-        "BLOCK_K": tile_width,
-        "num_warps": lambda args: 4,
-        "num_stages": lambda args: 3,
-        "paged_kv_max_stages": lambda args: 4 if args["is_paged"] else 1,
-        "pipeline_merge_loads": lambda args: (
-            "all" if args["head_size"] == 96 else "off"
-        ),
-    }
-    monkeypatch.setattr(flash_api, "device_max_shared_memory_bytes", lambda dev: 232448)
-    monkeypatch.setattr(flash_api, "pipeline_tuning_applies", lambda *a, **kw: True)
-    monkeypatch.setattr(flash_api, "pipeline_options", lambda **options: options)
-    params = flash_api.resolve_varlen_fwd_config(
-        cfg, 96, 1, 4096, 1, 16, 80, True, 2, "cuda"
-    )
-    assert params["BLOCK_K"] == 128
-    assert params["BLOCK_N"] == 64
-    assert params["num_stages"] == 4
-    assert params["pipeline_merge_loads"] == "all"
-
-
-@pytest.mark.flash_attn_varlen_func
-@pytest.mark.parametrize(
-    "limit,enhance,paged,stages",
-    [
-        (232448, "1", True, 5),
-        (232448, "0", True, 3),
-        (None, "1", True, 3),
-        (232448, "1", False, 1),
-    ],
-)
-def test_resolve_varlen_fwd_pipeline_gate(monkeypatch, limit, enhance, paged, stages):
-    from flaggems_vllm.ops import flash_api  # noqa: flaggems_vllm_dispatch
-    from flaggems_vllm.runtime.backend._nvidia.heuristics_config_utils import (  # noqa: flaggems_vllm_dispatch
-        HEURISTICS_CONFIGS,
-    )
-    from flaggems_vllm.utils import triton_version_utils as version_utils
-
-    monkeypatch.setenv("FLAGTREE_PIPELINE_ENHANCE", enhance)
-    monkeypatch.setattr(flash_api.triton, "knobs", SimpleNamespace(), raising=False)
-    monkeypatch.setattr(version_utils, "_is_sm90_nvidia_backend", lambda dev: True)
-    monkeypatch.setattr(
-        version_utils, "_pipeline_option_names", lambda: {"pipeline_merge_loads"}
-    )
-    monkeypatch.setattr(
-        version_utils, "device_max_shared_memory_bytes", lambda d: limit
-    )
-    monkeypatch.setattr(flash_api, "device_max_shared_memory_bytes", lambda dev: limit)
-    monkeypatch.setattr(flash_api, "hip_use_async_copy_enabled", lambda: False)
-    cfg = HEURISTICS_CONFIGS["mha_block_128"]
-    params = flash_api.resolve_varlen_fwd_config(
-        cfg, 128, 128, 4096, 1, 16, 80, paged, 2, "cuda"
-    )
-    assert params["num_stages"] == stages
-    if enhance == "0":
-        assert not any(key.startswith("pipeline_") for key in params)
-    else:
-        assert params["pipeline_merge_loads"] == "off"

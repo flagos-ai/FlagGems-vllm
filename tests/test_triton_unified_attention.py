@@ -14,20 +14,10 @@
 
 """Correctness tests for triton_unified_attention."""
 
-from importlib import import_module
-from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
-
 import pytest
 import torch
 
-from flaggems_vllm import runtime
 from flaggems_vllm.ops.triton_unified_attention import triton_unified_attention
-from flaggems_vllm.utils import triton_version_utils as version_utils
-
-mod = import_module(  # noqa: flaggems_vllm_dispatch
-    "flaggems_vllm.ops.triton_unified_attention"
-)
 
 pytestmark = pytest.mark.triton_unified_attention
 
@@ -297,126 +287,70 @@ def test_triton_unified_attention(config, dtype):
     torch.testing.assert_close(test_out, ref_out_tensor, atol=atol, rtol=1e-2)
 
 
-@pytest.mark.parametrize("max_smem", [None, 65536, 232448])
-def test_triton_unified_attention_decode_num_stages_lds_guard(monkeypatch, max_smem):
-    monkeypatch.setattr(mod, "_device_max_shared_memory", lambda dev: max_smem)
-    props = SimpleNamespace(multi_processor_count=80)
-    probe = Mock(return_value=props)
-    monkeypatch.setattr(mod.torch_device_fn, "get_device_properties", probe)
-    if max_smem == 232448:
-        assert mod._decode_num_stages(3, 64, 4096, "cuda") == 5
-        assert mod._decode_num_stages(3, 2, 8192, "cuda") == 5
-        assert mod._decode_num_stages(3, 256, 4096, "cuda") == 3
-    else:
-        assert mod._decode_num_stages(2, 64, 4096, "cuda") == 2
-        assert mod._decode_num_stages(3, 2, 8192, "cuda") == 3
-        probe.assert_not_called()
-
-
 @pytest.mark.parametrize(
-    "error",
+    "vendor,head_size,dtype,expected_stages",
     [
-        RuntimeError,
-        KeyError,
-        AttributeError,
-        ImportError,
-        TypeError,
-        ValueError,
-        AssertionError,
-        OSError,
+        ("hygon", 128, torch.bfloat16, 2),
+        ("hygon", 256, torch.bfloat16, 2),
+        ("hygon", 256, torch.float32, 1),
+        ("nvidia", 128, torch.bfloat16, 5),
     ],
 )
-def test_unified_attention_retries_shared_memory_probe(monkeypatch, error):
-    probe = Mock(side_effect=[error(), {"max_shared_mem": 65536}])
-    active = SimpleNamespace(utils=SimpleNamespace(get_device_properties=probe))
-    monkeypatch.setattr(
-        import_module("triton.runtime.driver"), "driver", SimpleNamespace(active=active)
-    )
-    monkeypatch.setattr(version_utils, "_MAX_SHARED_MEM_CACHE", {})
-    assert mod._max_shared_memory_bytes(0) is None
-    assert mod._max_shared_memory_bytes(0) == 65536
-    assert mod._max_shared_memory_bytes(0) == 65536
-    assert probe.call_count == 2
-
-
-@pytest.mark.parametrize(
-    "error",
-    [RuntimeError, AttributeError, TypeError, ValueError, AssertionError, OSError],
-)
-def test_unified_attention_device_resolution_failure(monkeypatch, error):
-    monkeypatch.setattr(
-        runtime.torch_device_fn, "current_device", Mock(side_effect=error)
-    )
-    assert mod._device_max_shared_memory("cuda") is None
-    assert mod._device_max_shared_memory("cpu") is None
-    assert mod._device_max_shared_memory("invalid-device") is None
-
-
-@pytest.mark.parametrize(
-    "max_smem,head_size,q_len,async_copy,enhance,v_dtype,stages",
-    [
-        (65536, 128, 1, False, "1", torch.bfloat16, 2),
-        (65536, 256, 1, False, "1", torch.bfloat16, 2),
-        (65536, 128, 1, True, "1", torch.bfloat16, 1),
-        (65536, 256, 1, True, "1", torch.bfloat16, 1),
-        (65536, 512, 1, False, "1", torch.bfloat16, 1),
-        (65536, 96, 8, True, "1", torch.bfloat16, 1),
-        (65536, 192, 8, True, "1", torch.bfloat16, 1),
-        (65536, 512, 8, False, "1", torch.bfloat16, 1),
-        (32768, 128, 1, False, "1", torch.bfloat16, 1),
-        (None, 128, 1, False, "1", torch.bfloat16, 2),
-        (None, 256, 1, True, "1", torch.bfloat16, 1),
-        (232448, 128, 1, True, "1", torch.bfloat16, 5),
-        (232448, 256, 1, True, "1", torch.bfloat16, 2),
-        (232448, 128, 1, False, "0", torch.bfloat16, 3),
-        (65536, 128, 1, False, "1", torch.float32, 1),
-    ],
-)
-def test_unified_attention_launch_lds_guard(
-    monkeypatch, max_smem, head_size, q_len, async_copy, enhance, v_dtype, stages
+def test_triton_unified_attention_hygon_lds_cap(
+    monkeypatch, vendor, head_size, dtype, expected_stages
 ):
-    monkeypatch.setenv("FLAGTREE_PIPELINE_ENHANCE", enhance)
-    monkeypatch.setattr(mod.triton, "knobs", SimpleNamespace(), raising=False)
-    monkeypatch.setattr(version_utils, "_is_sm90_nvidia_backend", lambda dev: True)
-    monkeypatch.setattr(
-        version_utils, "_pipeline_option_names", lambda: {"pipeline_merge_loads"}
-    )
-    monkeypatch.setattr(
-        version_utils, "device_max_shared_memory_bytes", lambda d: max_smem
-    )
-    smem_probe = Mock(return_value=max_smem)
-    monkeypatch.setattr(mod, "_device_max_shared_memory", smem_probe)
-    monkeypatch.setattr(mod, "hip_use_async_copy_enabled", lambda: async_copy)
-    monkeypatch.setattr(
-        mod.torch_device_fn,
-        "get_device_properties",
-        lambda dev: SimpleNamespace(multi_processor_count=80),
-    )
-    kernel = MagicMock()
-    monkeypatch.setattr(mod, "_paged_attn_fwd", kernel)
+    """Hygon keeps decode at num_stages=2 (1 for >=64 KiB tiles) and skips 5-stage bump."""
+    from importlib import import_module
+    from types import SimpleNamespace
 
-    q = torch.empty((8 * q_len, 16, head_size), dtype=torch.bfloat16)
-    k = torch.empty((1, 16, 2, head_size), dtype=torch.bfloat16)
-    mod.triton_unified_attention(
+    unified_mod = import_module(  # noqa: flaggems_vllm_dispatch
+        "flaggems_vllm.ops.triton_unified_attention"
+    )
+
+    launched = {}
+
+    class _StubKernel:
+        def __getitem__(self, grid):
+            def _run(*args, **kwargs):
+                launched.update(kwargs)
+
+            return _run
+
+    monkeypatch.setattr(unified_mod.runtime.device, "vendor_name", vendor)
+    monkeypatch.setattr(
+        unified_mod, "pipeline_options", lambda **options: dict(options)
+    )
+    monkeypatch.setattr(
+        unified_mod.torch_device_fn,
+        "get_device_properties",
+        lambda dev: SimpleNamespace(multi_processor_count=78),
+    )
+    monkeypatch.setattr(unified_mod, "_paged_attn_fwd", _StubKernel())
+
+    q = torch.empty((2, 8, head_size), dtype=dtype)
+    k = torch.empty((4, 16, 2, head_size), dtype=dtype)
+    v = torch.empty_like(k)
+    out = torch.empty_like(q)
+    cu_seqlens_q = torch.tensor([0, 1, 2], dtype=torch.int32)
+    seqused_k = torch.tensor([16, 16], dtype=torch.int32)
+    block_table = torch.zeros((2, 2), dtype=torch.int32)
+
+    unified_mod.triton_unified_attention(
         q,
         k,
-        torch.empty_like(k, dtype=v_dtype),
-        torch.empty_like(q),
-        torch.arange(9, dtype=torch.int32),
-        q_len,
-        torch.full((8,), 4096, dtype=torch.int32),
-        4096,
-        head_size**-0.5,
-        False,
+        v,
+        out,
+        cu_seqlens_q,
+        1,
+        seqused_k,
+        8192,
+        0.1,
+        True,
         (-1, -1),
-        torch.zeros((8, 256), dtype=torch.int32),
+        block_table,
         0.0,
         None,
         None,
         None,
     )
-    launch = kernel.__getitem__.return_value.call_args.kwargs
-    assert launch["num_stages"] == stages
-    assert launch["num_warps"] == 4
-    assert launch["TILE_KV"] == (64 if head_size <= 128 else 32)
-    smem_probe.assert_called_once_with(q.device)
+    assert launched["num_stages"] == expected_stages

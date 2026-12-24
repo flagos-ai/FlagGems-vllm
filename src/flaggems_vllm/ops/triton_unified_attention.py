@@ -25,26 +25,13 @@ Key optimizations over vLLM baseline:
 6. Early causal exit to skip fully-masked KV tiles
 """
 
-from __future__ import annotations
-
+import torch  # noqa: F401
 import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
 from flaggems_vllm.runtime import torch_device_fn
-from flaggems_vllm.utils.triton_version_utils import (
-    SMALL_LDS_LIMIT_BYTES,
-    device_max_shared_memory_bytes,
-    hip_use_async_copy_enabled,
-    max_shared_memory_bytes,
-    pipeline_options,
-    pipeline_tuning_applies,
-)
-
-_HYGON_LDS_LIMIT_BYTES = SMALL_LDS_LIMIT_BYTES
-_UNSET_MAX_SMEM = object()
-_max_shared_memory_bytes = max_shared_memory_bytes
-_device_max_shared_memory = device_max_shared_memory_bytes
+from flaggems_vllm.utils.triton_version_utils import pipeline_options
 
 
 @triton.jit
@@ -252,22 +239,23 @@ def _is_ppu() -> bool:
     return runtime.device.vendor_name == "thead"
 
 
-def _decode_num_stages(
-    num_stages, num_ctas, max_seqlen_k, device, max_smem=_UNSET_MAX_SMEM
-):
+def _is_hygon() -> bool:
+    """Whether the active backend is Hygon (64 KiB LDS, 256 VGPRs/thread).
+
+    On BW1000, decode keeps num_stages=2 (spill-free and 7-12% faster than 3
+    stages) and skips the H20 5-stage bump (67.6 KiB > 64 KiB LDS OOM).
+    """
+    return runtime.device.vendor_name == "hygon"
+
+
+def _decode_num_stages(num_stages, num_ctas, max_seqlen_k, device):
     """Prefetch depth of the decode K/V loop (head_dim <= 128) with FlagTree.
 
     With few CTAs per SM the loop is latency-bound and 5 stages win once the
     duplicate page-id loads are merged; from about 2 CTAs per SM on, the deeper
     prefetch costs occupancy and the fixed configuration is kept. Thresholds
-    measured on H20 (decode, 1-128 requests). On 64 KB shared-memory GPUs
-    (e.g. Hygon BW1000), bumping to 5 stages overflows LDS (67.6 KB), so the
-    caller's safe depth is kept.
+    measured on H20 (decode, 1-128 requests).
     """
-    if max_smem is _UNSET_MAX_SMEM:
-        max_smem = _device_max_shared_memory(device)
-    if max_smem is None or max_smem <= _HYGON_LDS_LIMIT_BYTES:
-        return num_stages
     num_sms = torch_device_fn.get_device_properties(device).multi_processor_count
     if num_ctas > 1.7 * num_sms:
         return num_stages
@@ -296,6 +284,7 @@ def triton_unified_attention(
 ):
     """Paged attention with GQA, causal mask, and optional softcap."""
     is_ppu = _is_ppu()
+    is_hygon = _is_hygon()
     num_seqs = len(seqused_k)
     num_query_heads = q.shape[1]
     head_size = q.shape[2]
@@ -305,8 +294,6 @@ def triton_unified_attention(
     num_queries_per_kv = num_query_heads // num_kv_heads
 
     HEAD_SIZE_PADDED = triton.next_power_of_2(head_size)
-    max_smem = _device_max_shared_memory(q.device)
-    is_small_lds = max_smem is None or max_smem <= _HYGON_LDS_LIMIT_BYTES
 
     # ---------- Tile size selection ----------
     if max_seqlen_q == 1:
@@ -320,21 +307,14 @@ def triton_unified_attention(
         if HEAD_SIZE_PADDED <= 128:
             TILE_KV = 64
             num_warps = 4
-            # On 64 KB LDS GPUs (Hygon BW1000, 256 VGPRs/thread), 3 stages
-            # spills VGPRs to scratch whereas 2 stages stays spill-free and
-            # runs 7-12% faster.
-            num_stages = 2 if is_small_lds else 3
+            num_stages = 2 if is_hygon else 3
             if (
-                not is_small_lds
+                pipeline_options(pipeline_merge_loads="all")
                 and not is_ppu
-                and pipeline_tuning_applies("pipeline_merge_loads", device=q.device)
+                and not is_hygon
             ):
                 num_stages = _decode_num_stages(
-                    num_stages,
-                    num_kv_heads * num_seqs,
-                    max_seqlen_k,
-                    q.device,
-                    max_smem=max_smem,
+                    num_stages, num_kv_heads * num_seqs, max_seqlen_k, q.device
                 )
         else:
             TILE_KV = 32
@@ -367,12 +347,9 @@ def triton_unified_attention(
             num_warps = 4
             num_stages = 2
 
-    if is_small_lds and num_stages > 1:
-        lds_limit = _HYGON_LDS_LIMIT_BYTES if max_smem is None else max_smem
+    if is_hygon and num_stages > 1:
         elem_bytes = max(k.element_size(), v.element_size())
-        buffers = 1 + int(hip_use_async_copy_enabled())
-        raw_kv_bytes = 2 * TILE_KV * HEAD_SIZE_PADDED * elem_bytes * buffers
-        if raw_kv_bytes >= lds_limit:
+        if 2 * TILE_KV * HEAD_SIZE_PADDED * elem_bytes >= 65536:
             num_stages = 1
 
     # Softcap

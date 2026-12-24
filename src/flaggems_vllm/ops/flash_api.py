@@ -30,13 +30,7 @@ from flaggems_vllm.ops.flash_kernel import (
 )
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils.random_utils import philox_backend_seed_offset
-from flaggems_vllm.utils.triton_version_utils import (
-    SMALL_LDS_LIMIT_BYTES,
-    device_max_shared_memory_bytes,
-    hip_use_async_copy_enabled,
-    pipeline_options,
-    pipeline_tuning_applies,
-)
+from flaggems_vllm.utils.triton_version_utils import pipeline_options
 
 logger = logging.getLogger(__name__)
 _debug = False
@@ -55,9 +49,7 @@ def _paged_kv_load(block_k, num_ctas, num_sms):
     return num_ctas * max(block_k, 64) / 128 / max(num_sms, 1)
 
 
-def paged_kv_num_stages(
-    num_stages, block_m, block_k, num_ctas, num_sms, kv_iters, max_stages=None
-):
+def paged_kv_num_stages(num_stages, block_m, block_k, num_ctas, num_sms, kv_iters):
     """Prefetch depth of the paged K/V loop of flash_varlen_fwd_kernel.
 
     This is the rule for backends other than a T-Head PPU; use
@@ -75,22 +67,16 @@ def paged_kv_num_stages(
     tiles (``kv_iters``, of the longest sequence) five stages are 3-16% behind
     two, and with a head_dim above 128 they leave one CTA per SM, so past
     ``load`` 2 the launch takes another wave (0.6-0.8x).
-
-    When ``max_stages`` is provided by a backend heuristic config (e.g. 3 on
-    64 KB LDS backends such as Hygon BW1000), the returned stage count is
-    capped accordingly.
     """
     load = _paged_kv_load(block_k, num_ctas, num_sms)
     if block_m <= 32:
         deep = kv_iters >= 16 and load <= (2.0 if block_k > 128 else 2.5)
-        stages = 5 if deep else 2
-    elif block_k > 128:
-        stages = num_stages
-    elif block_m == 64 or load <= 2.5:
-        stages = 5
-    else:
-        stages = num_stages
-    return min(stages, max_stages) if max_stages is not None else stages
+        return 5 if deep else 2
+    if block_k > 128:
+        return num_stages
+    if block_m == 64 or load <= 2.5:
+        return 5
+    return num_stages
 
 
 def _paged_kv_pipeline_thead(num_stages, block_m, block_k, num_ctas, num_sms):
@@ -125,16 +111,22 @@ def _paged_kv_pipeline_thead(num_stages, block_m, block_k, num_ctas, num_sms):
     return {"num_stages": 2}
 
 
-def paged_kv_pipeline_config(
-    num_stages,
-    block_m,
-    block_k,
-    num_ctas,
-    num_sms,
-    kv_iters,
-    max_stages=None,
-    apply_h20_tuning=True,
-):
+def _paged_kv_pipeline_hygon(num_stages, block_m, block_k, num_ctas, num_sms, kv_iters):
+    """Cap paged K/V pipelining to fit Hygon's 64 KiB LDS (BW1000 / gfx936).
+
+    Bumping to 5 stages overflows 64 KiB LDS (67.6-73.7 KiB) on decode and
+    chunked-prefill and regresses prefill; wide 256-dim heads also need
+    BLOCK_N<=32 and num_stages<=2 so K+V staging fits in 64 KiB.
+    """
+    if block_k >= 256:
+        return {"BLOCK_N": 32, "num_stages": min(num_stages, 2)}
+    stages = paged_kv_num_stages(
+        num_stages, block_m, block_k, num_ctas, num_sms, kv_iters
+    )
+    return {"num_stages": min(stages, 3)}
+
+
+def paged_kv_pipeline_config(num_stages, block_m, block_k, num_ctas, num_sms, kv_iters):
     """Pipelining of the paged K/V loop as launch keywords, per backend.
 
     The T-Head rule does not take ``kv_iters``: its stage count is capped by the
@@ -142,17 +134,13 @@ def paged_kv_pipeline_config(
     """
     if flaggems_vllm.vendor_name == "thead":
         return _paged_kv_pipeline_thead(num_stages, block_m, block_k, num_ctas, num_sms)
-    if not apply_h20_tuning:
-        return {}
+    if flaggems_vllm.vendor_name == "hygon":
+        return _paged_kv_pipeline_hygon(
+            num_stages, block_m, block_k, num_ctas, num_sms, kv_iters
+        )
     return {
         "num_stages": paged_kv_num_stages(
-            num_stages,
-            block_m,
-            block_k,
-            num_ctas,
-            num_sms,
-            kv_iters,
-            max_stages=max_stages,
+            num_stages, block_m, block_k, num_ctas, num_sms, kv_iters
         )
     }
 
@@ -164,92 +152,13 @@ def heuristic_pipeline_options(cfg, args):
     and ``num_stages`` (e.g. ``pipeline_merge_loads`` for the 128-row prefill
     tile).
     """
-    options = {
-        name: value(args) for name, value in cfg.items() if name.startswith("pipeline_")
-    }
-    if not options:
-        return {}
-    return pipeline_options(**options)
-
-
-def guard_paged_kv_lds_config(cfg_params, elem_bytes, device):
-    """Leave space for kernel overhead when sizing the staged K/V buffers."""
-    max_smem = device_max_shared_memory_bytes(device)
-    if max_smem is not None and max_smem > SMALL_LDS_LIMIT_BYTES:
-        return cfg_params
-
-    lds_limit = SMALL_LDS_LIMIT_BYTES if max_smem is None else max_smem
-    cfg_params["num_stages"] = min(cfg_params["num_stages"], 3)
-    if cfg_params["BLOCK_K"] >= 256:
-        cfg_params["BLOCK_N"] = min(cfg_params["BLOCK_N"], 32)
-        cfg_params["num_stages"] = min(cfg_params["num_stages"], 2)
-
-    if cfg_params["num_stages"] > 1:
-        buffers = 1 + int(hip_use_async_copy_enabled())
-        raw_kv_bytes = (
-            2 * cfg_params["BLOCK_N"] * cfg_params["BLOCK_K"] * elem_bytes * buffers
-        )
-        if raw_kv_bytes >= lds_limit:
-            cfg_params["num_stages"] = 1
-    return cfg_params
-
-
-def _varlen_fwd_config_name(total_q, num_heads, batch_size, num_sms):
-    avg_rows_per_cta = min(total_q / batch_size, total_q * num_heads / num_sms)
-    if avg_rows_per_cta > 64:
-        return "mha_block_128"
-    if avg_rows_per_cta > 32:
-        return "mha_block_64"
-    if avg_rows_per_cta > 16:
-        return "mha_block_32"
-    return "mha_block_16"
-
-
-def resolve_varlen_fwd_config(
-    cfg,
-    head_size,
-    max_seqlen_q,
-    max_seqlen_k,
-    batch_size,
-    num_heads,
-    num_sms,
-    is_paged,
-    elem_bytes,
-    device,
-):
-    block_k = triton.next_power_of_2(head_size)
-    heur_args = {"head_size": head_size, "BLOCK_K": block_k, "is_paged": is_paged}
-    if "BLOCK_K" in cfg:
-        block_k = cfg["BLOCK_K"](heur_args)
-        heur_args["BLOCK_K"] = block_k
-    cfg_params = {
-        "BLOCK_M": cfg["BLOCK_M"](heur_args),
-        "BLOCK_N": cfg["BLOCK_N"](heur_args),
-        "BLOCK_K": block_k,
-        "num_warps": cfg["num_warps"](heur_args),
-        "num_stages": cfg["num_stages"](heur_args) if is_paged else 1,
-    }
-    if is_paged and pipeline_options(pipeline_merge_loads="all"):
-        max_stages = cfg.get("paged_kv_max_stages")
-        block_m = cfg_params["BLOCK_M"]
-        cfg_params.update(
-            paged_kv_pipeline_config(
-                cfg_params["num_stages"],
-                block_m,
-                block_k,
-                triton.cdiv(max_seqlen_q, block_m) * batch_size * num_heads,
-                num_sms,
-                triton.cdiv(max_seqlen_k, cfg_params["BLOCK_N"]),
-                max_stages=(max_stages(heur_args) if max_stages is not None else None),
-                apply_h20_tuning=pipeline_tuning_applies(
-                    "pipeline_merge_loads", device=device
-                ),
-            )
-        )
-    if is_paged:
-        cfg_params = guard_paged_kv_lds_config(cfg_params, elem_bytes, device)
-    cfg_params.update(heuristic_pipeline_options(cfg, heur_args))
-    return cfg_params
+    return pipeline_options(
+        **{
+            name: value(args)
+            for name, value in cfg.items()
+            if name.startswith("pipeline_")
+        }
+    )
 
 
 class fwd_params:
@@ -856,30 +765,58 @@ def mha_varlan_fwd(
                 num_heads,
             )
             kernel = flash_varlen_fwd_kernel[grid]
-            args = params.args()
+            args = tuple(getattr(params, k) for k in params.__slots__)
 
+            # We assess which phase the requests are likely to be in and set the config accordingly.
+            total_rows = total_q * num_heads
             num_sms = torch_device_fn.get_device_properties(
                 flaggems_vllm.device
             ).multi_processor_count
-            varlen_fwd_config_str = _varlen_fwd_config_name(
-                total_q, num_heads, batch_size, num_sms
-            )
+            avg_rows_per_sm = total_rows / num_sms
+            avg_rows_per_batch = total_q / batch_size
+            avg_rows_per_cta = min(avg_rows_per_batch, avg_rows_per_sm)
+            # Heuristic: if avg_rows_per_sm >= 128, we are likely in prefill phase.
+            # This is a rough heuristic and may not be accurate for all scenarios.
+            if avg_rows_per_cta > 64:
+                varlen_fwd_config_str = "mha_block_128"
+            elif avg_rows_per_cta > 32:
+                varlen_fwd_config_str = "mha_block_64"
+            elif avg_rows_per_cta > 16:
+                varlen_fwd_config_str = "mha_block_32"
+            else:
+                varlen_fwd_config_str = "mha_block_16"
             if flaggems_vllm.vendor_name == "mthreads":
                 varlen_fwd_config_str = "mha_block_32"
 
             cfg = runtime.get_heuristic_config(varlen_fwd_config_str)
-            cfg_params = resolve_varlen_fwd_config(
-                cfg,
-                head_size,
-                max_seqlen_q,
-                max_seqlen_k,
-                batch_size,
-                num_heads,
-                num_sms,
-                is_paged,
-                k.element_size(),
-                q.device,
-            )
+            cfg_params = {
+                "BLOCK_M": cfg["BLOCK_M"](args),
+                "BLOCK_N": cfg["BLOCK_N"](args),
+                "BLOCK_K": triton.next_power_of_2(head_size),
+                "num_warps": cfg["num_warps"](args),
+                "num_stages": 1 if not is_paged else cfg["num_stages"](args),
+            }
+            if is_paged and pipeline_options(pipeline_merge_loads="all"):
+                cfg_params.update(
+                    paged_kv_pipeline_config(
+                        cfg_params["num_stages"],
+                        cfg_params["BLOCK_M"],
+                        cfg_params["BLOCK_K"],
+                        triton.cdiv(max_seqlen_q, cfg_params["BLOCK_M"])
+                        * batch_size
+                        * num_heads,
+                        num_sms,
+                        triton.cdiv(max_seqlen_k, cfg_params["BLOCK_N"]),
+                    )
+                )
+            if (
+                flaggems_vllm.vendor_name == "hygon"
+                and is_paged
+                and cfg_params["BLOCK_K"] >= 256
+            ):
+                cfg_params["BLOCK_N"] = min(cfg_params["BLOCK_N"], 32)
+                cfg_params["num_stages"] = min(cfg_params["num_stages"], 2)
+            cfg_params.update(heuristic_pipeline_options(cfg, args))
 
             logger.debug("Running flash_varlen_fwd_kernel with config: %s", cfg_params)
             kernel(*args, **cfg_params)
@@ -1224,30 +1161,51 @@ def mha_varlan_fwd_opt(
             num_heads,
         )
         kernel = flash_varlen_fwd_kernel[grid]
-        args = params.args()
+        args = tuple(getattr(params, k) for k in params.__slots__)
 
+        # We assess which phase the requests are likely to be in and set the config accordingly.
+        total_rows = total_q * num_heads
         num_sms = torch_device_fn.get_device_properties(
             flaggems_vllm.device
         ).multi_processor_count
-        varlen_fwd_config_str = _varlen_fwd_config_name(
-            total_q, num_heads, batch_size, num_sms
-        )
+        avg_rows_per_sm = total_rows / num_sms
+        avg_rows_per_batch = total_q / batch_size
+        avg_rows_per_cta = min(avg_rows_per_batch, avg_rows_per_sm)
+        # Heuristic: if avg_rows_per_sm >= 128, we are likely in prefill phase.
+        # This is a rough heuristic and may not be accurate for all scenarios.
+        if avg_rows_per_cta > 64:
+            varlen_fwd_config_str = "mha_block_128"
+        elif avg_rows_per_cta > 32:
+            varlen_fwd_config_str = "mha_block_64"
+        elif avg_rows_per_cta > 16:
+            varlen_fwd_config_str = "mha_block_32"
+        else:
+            varlen_fwd_config_str = "mha_block_16"
         if flaggems_vllm.vendor_name == "mthreads":
             varlen_fwd_config_str = "mha_block_32"
 
         cfg = runtime.get_heuristic_config(varlen_fwd_config_str)
-        cfg_params = resolve_varlen_fwd_config(
-            cfg,
-            head_size,
-            max_seqlen_q,
-            max_seqlen_k,
-            batch_size,
-            num_heads,
-            num_sms,
-            is_paged,
-            k.element_size(),
-            q.device,
-        )
+        cfg_params = {
+            "BLOCK_M": cfg["BLOCK_M"](args),
+            "BLOCK_N": cfg["BLOCK_N"](args),
+            "BLOCK_K": triton.next_power_of_2(head_size),
+            "num_warps": cfg["num_warps"](args),
+            "num_stages": 1 if not is_paged else cfg["num_stages"](args),
+        }
+        if is_paged and pipeline_options(pipeline_merge_loads="all"):
+            cfg_params.update(
+                paged_kv_pipeline_config(
+                    cfg_params["num_stages"],
+                    cfg_params["BLOCK_M"],
+                    cfg_params["BLOCK_K"],
+                    triton.cdiv(max_seqlen_q, cfg_params["BLOCK_M"])
+                    * batch_size
+                    * num_heads,
+                    num_sms,
+                    triton.cdiv(max_seqlen_k, cfg_params["BLOCK_N"]),
+                )
+            )
+
         # D192 also pads to 256. A 64-row tile exceeds the 910B unified buffer.
         if (
             flaggems_vllm.vendor_name == "ascend"
@@ -1255,6 +1213,14 @@ def mha_varlan_fwd_opt(
             and head_size in (192, 256)
         ):
             cfg_params["BLOCK_M"] = min(cfg_params["BLOCK_M"], 32)
+        if (
+            flaggems_vllm.vendor_name == "hygon"
+            and is_paged
+            and cfg_params["BLOCK_K"] >= 256
+        ):
+            cfg_params["BLOCK_N"] = min(cfg_params["BLOCK_N"], 32)
+            cfg_params["num_stages"] = min(cfg_params["num_stages"], 2)
+        cfg_params.update(heuristic_pipeline_options(cfg, args))
 
         logger.debug("Running flash_varlen_fwd_kernel with config: %s", cfg_params)
         kernel(*args, **cfg_params)
