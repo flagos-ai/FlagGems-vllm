@@ -2841,6 +2841,18 @@ ops:
   - MoE
   stages:
   - beta: '0.4'
+- id: moe_align_block_size_small_fused
+  description: Aligns small MoE routing tables into block-sized expert slots in one kernel.
+  for:
+  - None
+  labels:
+  - extension
+  - fused
+  - vLLM
+  kind:
+  - MoE
+  stages:
+  - beta: '0.4'
 - id: moe_align_block_size_triton
   description: 'Aligns the token distribution across experts to be compatible with
     block size
