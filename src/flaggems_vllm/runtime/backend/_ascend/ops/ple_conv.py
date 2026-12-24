@@ -29,12 +29,15 @@ through one linear window tile, so it does not keep an SD twin.
 
 from __future__ import annotations
 
+import logging
 import weakref
 from typing import Literal
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 try:
     import triton.experimental.tle as tle
@@ -1378,6 +1381,7 @@ def ple_conv(
     """Update state and write activated convolution into residual.
     A non-None outer_residual enables both fused residual additions.
     """
+    logger.debug("GEMS_ASCEND PLE_CONV")
     kernel_spec_query_len = spec_query_len if mode == "spec" else 1
     T, C = inputs.shape
     K = conv_weights.shape[1]
