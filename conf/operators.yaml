@@ -3580,13 +3580,11 @@ ops:
     - alpha: '5.4'
 - id: scatter_kda_state
   description: |
-    Scatters the [N, H, K, V] KDA recurrent-state output of the AscendC
-    chunk operator back into the paged [H, V, K] cache layout with the
-    transpose and dtype cast folded into a single kernel.
-    Targeted at vllm-ascend versions earlier than 0.30.0. When it is later
-    than 0.30.0, the upstream use the native op npu_scatter_nd_update_.
+    Scatters [B, *S] KDA/Mamba recurrent states in place into a paged [N, *S]
+    cache matching vllm-ascend scatter_states (torch_npu.npu_scatter_nd_update_),
+    preserving padded row strides and storage offsets without copying the pool.
   for:
-    - torch chain (transpose -> contiguous -> cast -> index_put)
+    - torch_npu.npu_scatter_nd_update_ (Ascend) / PyTorch index_copy_ (Hygon)
   labels:
     - fused
     - FLA
