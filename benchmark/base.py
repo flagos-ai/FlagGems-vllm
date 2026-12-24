@@ -549,6 +549,11 @@ class Benchmark:
                     )
                 else:
                     for cls in type(self).__mro__:
+                        if cls is Benchmark and "DEFAULT_SHAPES" in vars(self):
+                            # Preserve shapes computed for this benchmark instance.
+                            self.shapes = self.DEFAULT_SHAPES
+                            self.shape_desc = self.DEFAULT_SHAPE_DESC
+                            break
                         class_name = cls.__name__
                         if class_name in yaml_config:
                             self.shapes = yaml_config[class_name].get(
