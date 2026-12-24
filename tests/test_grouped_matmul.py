@@ -50,7 +50,8 @@ from .conftest import QUICK_MODE
 ON_HYGON = flaggems_vllm.vendor_name == "hygon" and torch.cuda.is_available()
 HAS_DEVICE = torch_device_fn.is_available()
 ON_ASCEND = flaggems_vllm.vendor_name == "ascend" and HAS_DEVICE
-ON_BACKEND = ON_HYGON or ON_ASCEND
+ON_ENFLAME = flaggems_vllm.vendor_name == "enflame" and HAS_DEVICE
+ON_BACKEND = ON_HYGON or ON_ASCEND or ON_ENFLAME
 DTYPES = (torch.float16, torch.bfloat16)
 DTYPE_IDS = ("fp16", "bf16")
 VERSIONS = ("v0", "v1")

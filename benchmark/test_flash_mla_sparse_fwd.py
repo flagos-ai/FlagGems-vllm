@@ -324,7 +324,7 @@ class MetaxHq8DecodeBenchmark(base.Benchmark):
 
 @pytest.mark.flash_mla_sparse_fwd
 @pytest.mark.skipif(
-    not HAS_VLLM_FLASHMLA_SPARSE,
+    not HAS_VLLM_FLASHMLA_SPARSE and flaggems_vllm.vendor_name != "enflame",
     reason=(
         VLLM_FLASHMLA_SPARSE_UNAVAILABLE_REASON or "vLLM sparse FlashMLA is unavailable"
     ),

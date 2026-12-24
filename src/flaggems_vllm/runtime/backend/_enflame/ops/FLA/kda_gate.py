@@ -296,35 +296,43 @@ def fused_kda_gate(
     g_bias: torch.Tensor | None = None,
     beta: float = 1.0,
     threshold: float = 20.0,
+    safe_gate: bool | float | None = None,
     lower_bound: float | None = None,
 ) -> torch.Tensor:
-    """vLLM ``fused_kda_gate``: gate activation only."""
-    flat = g.dim() == 3
-    if flat:
-        D = int(head_k_dim)
-        if g.shape[-1] % D:
-            raise ValueError(
-                f"g.shape[-1]={g.shape[-1]} is not a multiple of head_k_dim={D}"
-            )
-        B, T = g.shape[0], g.shape[1]
-        H = g.shape[-1] // D
-        g4 = g.reshape(B, T, H, D)
-    else:
-        B, T, H, D = g.shape
-        g4 = g
-    if A.numel() != H:
-        raise ValueError(f"A must have H={H} entries, got {A.numel()}")
-    if g_bias is not None and g_bias.numel() != H * D:
-        raise ValueError(
-            f"g_bias must contain H*K={H * D} elements, got {g_bias.numel()}"
-        )
-    gate = torch.empty((B, T, H, D), dtype=torch.float32, device=g4.device)
-    dummy_beta = torch.empty((B, T, H), dtype=torch.float32, device=g4.device)
-    if T > 0:
-        _launch_gate_kernel(
-            g4, dummy_beta, A, g_bias, gate, dummy_beta, lower_bound, beta, threshold
-        )
-    return gate
+    """GLM5Next and legacy FLA gate activation with FP32 output."""
+    from flaggems_vllm.ops.fused_kda_gate import _normalize_gate_args
+
+    g, A, head_k_dim, g_bias, safe_gate, lower_bound = _normalize_gate_args(
+        g, A, head_k_dim, g_bias, safe_gate, lower_bound
+    )
+    if g.ndim < 1 or head_k_dim < 1 or A.numel() < 1:
+        raise ValueError("KDA gate requires a nonempty head/key dimension")
+    heads = A.numel()
+    hidden = heads * head_k_dim
+    if g.shape[-1] != hidden:
+        raise ValueError("g.shape[-1] must equal A.numel() * head_k_dim")
+    if g_bias is not None and g_bias.numel() != hidden:
+        raise ValueError("g_bias must contain H * head_k_dim elements")
+    if not g.is_contiguous():
+        raise NotImplementedError("KDA gate requires contiguous inputs")
+    if g_bias is not None and not g_bias.is_contiguous():
+        raise NotImplementedError("KDA gate requires contiguous inputs")
+    output = torch.empty(
+        (*g.shape[:-1], heads, head_k_dim), device=g.device, dtype=torch.float32
+    )
+    tokens = g.numel() // hidden
+    if tokens == 0:
+        return output
+    if not A.is_contiguous():
+        A = A.contiguous()
+    g4 = g.view(1, tokens, heads, head_k_dim)
+    gate4 = output.view(1, tokens, heads, head_k_dim)
+    dummy_beta = torch.empty((1, tokens, heads), dtype=torch.float32, device=g.device)
+    bound = (-5.0 if lower_bound is None else lower_bound) if safe_gate else None
+    _launch_gate_kernel(
+        g4, dummy_beta, A, g_bias, gate4, dummy_beta, bound, beta, threshold
+    )
+    return output
 
 
 def fused_kda_gate_beta(

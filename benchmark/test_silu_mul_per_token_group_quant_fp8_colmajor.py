@@ -95,7 +95,8 @@ def _inputs(shape, dtype, device, use_ue8m0=False):
 )
 @pytest.mark.skipif(
     flaggems_vllm.vendor_name
-    not in ("nvidia", "metax", "thead", "mthreads", "hygon", "ascend"),
+    not in ("nvidia", "metax", "thead", "mthreads", "hygon", "ascend")
+    and flaggems_vllm.vendor_name != "enflame",
     reason="this backend has no validated fused FP8 implementation",
 )
 @pytest.mark.parametrize("use_ue8m0", [False, True])

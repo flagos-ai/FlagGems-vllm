@@ -213,6 +213,8 @@ def test_top_k_per_row_prefill_narrow_band(num_rows, vocab_size, top_k, width):
 
 
 def _prefill_with_negative_infinity_mask():
+    if flaggems_vllm.vendor_name == "enflame":
+        return flaggems_vllm.top_k_per_row_prefill
     if flaggems_vllm.vendor_name == "metax":
         return flaggems_vllm.top_k_per_row_prefill
     return _generic_impl

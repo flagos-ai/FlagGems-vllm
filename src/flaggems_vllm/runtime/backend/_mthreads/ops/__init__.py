@@ -175,6 +175,8 @@ from flaggems_vllm.runtime.backend._mthreads.ops.watermark import (
     draft_watermarking_mask,
 )
 
+from .megamhc import create_mega_mhc_context, mega_mhc
+
 try:
     import triton.experimental.tle as tle_api
     from triton.experimental.tle.language.gpu import (
@@ -218,6 +220,7 @@ __all__ = [
     "chunk_kda_fwd_intra_token_parallel",
     "compute_topk_scores",
     "cooperative_topk",
+    "create_mega_mhc_context",
     "create_megagate_context",
     "deep_gemm_fp8_o_proj",
     "dequantize_and_gather_k_cache",
@@ -261,6 +264,7 @@ __all__ = [
     "mamba_mixer",
     "marlin_gemm",
     "matmul_persistent",
+    "mega_mhc",
     "megagate",
     "megapreattention",
     "mhc_pre_broadcast",

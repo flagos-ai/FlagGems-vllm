@@ -336,14 +336,13 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_thead/ops/bmm_w8a8_int8.py": [
         "tests/test_bmm_w8a8.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_metax/ops/flash_attention/launcher.py": [
-        "tests/test_flash_attn_varlen_func_w8a8_int8.py",
-        "tests/test_flash_attn_varlen_func.py",
-    ],
-    "src/flaggems_vllm/runtime/backend/_metax/ops/flash_attention/direct.py": [
-        "tests/test_flash_attn_varlen_func_w8a8_int8.py",
-        "tests/test_flash_attn_varlen_func.py",
-    ],
+    **{
+        f"src/flaggems_vllm/runtime/backend/_metax/ops/flash_attention/{name}.py": [
+            "tests/test_flash_attn_varlen_func_w8a8_int8.py",
+            "tests/test_flash_attn_varlen_func.py",
+        ]
+        for name in ("common", "direct", "launcher", "splitkv")
+    },
     "src/flaggems_vllm/ops/qwen4/ple_conv.py": [
         "tests/test_ple_conv.py",
         "tests/test_ple_conv_upstream.py",
@@ -687,14 +686,13 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/runtime/backend/_thead/ops/bmm_w8a8_int8.py": [
         "benchmark/test_bmm_w8a8.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_metax/ops/flash_attention/launcher.py": [
-        "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
-        "benchmark/test_flash_attn_varlen_func.py",
-    ],
-    "src/flaggems_vllm/runtime/backend/_metax/ops/flash_attention/direct.py": [
-        "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
-        "benchmark/test_flash_attn_varlen_func.py",
-    ],
+    **{
+        f"src/flaggems_vllm/runtime/backend/_metax/ops/flash_attention/{name}.py": [
+            "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
+            "benchmark/test_flash_attn_varlen_func.py",
+        ]
+        for name in ("common", "direct", "launcher", "splitkv")
+    },
     "src/flaggems_vllm/ops/qwen4/ple_conv.py": ["benchmark/test_ple_conv.py"],
     "src/flaggems_vllm/ops/qwen4/grouped_gemma_rmsnorm.py": [
         "benchmark/test_grouped_gemma_rmsnorm.py",
