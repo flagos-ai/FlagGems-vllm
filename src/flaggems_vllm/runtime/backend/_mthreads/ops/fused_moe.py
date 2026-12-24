@@ -36,11 +36,11 @@ from flaggems_vllm.ops.moe_align_block_size import (
     zero_invalid_route_slots,
 )
 from flaggems_vllm.runtime import device, torch_device_fn
-from flaggems_vllm.runtime.backend._mthreads.ops._single_token_experts import (
+from flaggems_vllm.runtime.backend._mthreads.ops.moe_sum import moe_sum
+from flaggems_vllm.runtime.backend._mthreads.ops.single_token_experts import (
     single_token_experts,
     supports_single_token,
 )
-from flaggems_vllm.runtime.backend._mthreads.ops.moe_sum import moe_sum
 
 logger = logging.getLogger(__name__)
 
