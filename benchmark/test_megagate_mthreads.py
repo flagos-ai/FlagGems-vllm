@@ -25,6 +25,7 @@ widens the BF16 logits to FP32 internally.
 import json
 import os
 import statistics
+from dataclasses import asdict
 
 import pytest
 import torch
@@ -224,6 +225,21 @@ def test_megagate_mthreads(profile, tokens, gate_linear):
 
     graph_mode = conftest.Config.mode == consts.BenchMode.CUDAGRAPH
     baseline_us, candidate_us = _measure_graphs(arms) if graph_mode else _measure(arms)
+    # Benchmark reports use milliseconds. Keep the per-case stdout in microseconds.
+    metrics = consts.BenchmarkMetrics(
+        shape_detail=(tuple(x.shape), tuple(weight.shape), spec.topk, profile),
+        latency_base=baseline_us / 1000,
+        latency=candidate_us / 1000,
+        speedup=baseline_us / candidate_us,
+    )
+    report = consts.BenchmarkResult(
+        op_name="megagate",
+        dtype=str(x.dtype),
+        mode=conftest.Config.mode.value,
+        level=conftest.Config.bench_level.value,
+        result=[metrics],
+    )
+    conftest.update_result(report.op_name, asdict(report), merge_by_dtype=True)
     print(
         json.dumps(
             {
@@ -234,7 +250,7 @@ def test_megagate_mthreads(profile, tokens, gate_linear):
                 "projection_logits_dtype": str(logits_dtype),
                 "baseline_us": baseline_us,
                 "candidate_us": candidate_us,
-                "speedup": baseline_us / candidate_us,
+                "speedup": metrics.speedup,
             }
         ),
         flush=True,
