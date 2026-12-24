@@ -15,18 +15,21 @@ Tap selection uses dual-load + ``tl.where`` (MetaX style) so Ascend does not
 take a dynamic scalar branch on the dilation index. Prefill / spec writeback
 follows the Moore Threads split (linear writeback / small-batch
 ``spec_shift``) once the window is contiguous. Single-request prefill uses a
-2D-tiled SD kernel (channel-contiguous state + ``[K, C]`` weights); DS caches
-go through the same persistent SD workspace as decode.
+2D-tiled SD kernel (channel-contiguous state + ``[K, C]`` weights). Prefill and
+spec DS caches go through a persistent SD workspace. Decode on a contiguous DS
+cache reads and writes only the active slot.
 
-Decode mirrors MetaX / Mthreads / Hygon TLE weight (and optional state)
+Decode on SD mirrors MetaX / Mthreads / Hygon TLE weight (and optional state)
 staging, but on Ascend via ``tle.dsa.alloc`` / ``insert_slice`` /
 ``extract_slice`` instead of ``tle.gpu.alloc`` / ``local_ptr`` (tensor
 ``__setitem__`` and 2D ``dsa.copy`` subviews still fail MLIR on FlagTree
-3.5.1).
+3.5.1). Decode on a contiguous DS cache reads and writes only the active slot
+through one linear window tile, so it does not keep an SD twin.
 """
 
 from __future__ import annotations
 
+import weakref
 from typing import Literal
 
 import torch
@@ -48,25 +51,75 @@ NULL_BLOCK_ID = 0
 # full DS↔SD round-trip each call blows the KERNEL-mode 0.9 bar. After the first
 # sync, the workspace tracks updates from this op; copy-back keeps the caller's
 # DS tensor correct. SD views (stride(channel)==1) skip the workspace.
-_sd_workspaces: dict[int, torch.Tensor] = {}
-_weight_kc_cache: dict[int, torch.Tensor] = {}
+#
+# ``id()`` is reused after the owner dies, so each entry keeps a weak reference
+# and is reused only for that same live tensor. ``_version`` catches in-place
+# edits of that tensor. Inference tensors have no version counter; identity and
+# storage pointer are the only host-visible checks available for them.
+_CACHE_LIMIT = 64
+
+
+class _Twin:
+    __slots__ = ("owner", "ptr", "offset", "stride", "version", "twin")
+
+    def __init__(self, owner, twin):
+        self.owner = weakref.ref(owner)
+        self.ptr = owner.data_ptr()
+        self.offset = owner.storage_offset()
+        self.stride = owner.stride()
+        self.version = _tensor_version(owner)
+        self.twin = twin
+
+
+def _tensor_version(tensor: torch.Tensor):
+    try:
+        return tensor._version
+    except RuntimeError:
+        return None
+
+
+def _twin_hit(entry, owner: torch.Tensor) -> bool:
+    if entry is None or entry.owner() is not owner:
+        return False
+    version = _tensor_version(owner)
+    return (
+        entry.version == version
+        and entry.ptr == owner.data_ptr()
+        and entry.offset == owner.storage_offset()
+        and entry.stride == owner.stride()
+        and entry.twin.device == owner.device
+        and entry.twin.dtype == owner.dtype
+    )
+
+
+def _remember(cache: dict, owner: torch.Tensor, twin: torch.Tensor) -> _Twin:
+    key = id(owner)
+    entry = _Twin(owner, twin)
+    if len(cache) >= _CACHE_LIMIT and key not in cache:
+        dead = [k for k, v in cache.items() if v.owner() is None]
+        for k in dead:
+            cache.pop(k, None)
+        if len(cache) >= _CACHE_LIMIT:
+            cache.clear()
+    cache[key] = entry
+    return entry
+
+
+_sd_workspaces: dict[int, _Twin] = {}
+_weight_kc_cache: dict[int, _Twin] = {}
 
 
 def _get_weight_kc(conv_weights: torch.Tensor) -> torch.Tensor:
     """Cached [K, C] weight rows; avoids a transpose clone on every decode."""
-    # Key on the tensor object so a recycled storage still refreshes.
-    key = id(conv_weights)
-    cached = _weight_kc_cache.get(key)
+    entry = _weight_kc_cache.get(id(conv_weights))
     if (
-        cached is None
-        or cached.device != conv_weights.device
-        or cached.dtype != conv_weights.dtype
-        or cached.shape[0] != conv_weights.shape[1]
-        or cached.shape[1] != conv_weights.shape[0]
-        or cached.data_ptr() == 0
+        _twin_hit(entry, conv_weights)
+        and entry.twin.shape[0] == conv_weights.shape[1]
+        and entry.twin.shape[1] == conv_weights.shape[0]
     ):
-        cached = conv_weights.transpose(0, 1).contiguous()
-        _weight_kc_cache[key] = cached
+        return entry.twin
+    cached = conv_weights.transpose(0, 1).contiguous()
+    _remember(_weight_kc_cache, conv_weights, cached)
     return cached
 
 
@@ -75,21 +128,139 @@ def _get_sd_workspace(conv_state: torch.Tensor) -> torch.Tensor:
 
     Cold miss materialises from a transpose. Hot hits reuse the twin that this
     op kept in sync via copy-back, so KERNEL-mode benches do not pay a forward
-    transpose every launch. Keyed by ``id(conv_state)`` so a new tensor object
-    that reuses storage still refreshes from DS.
+    transpose every launch.
     """
     slots, channels, window = conv_state.shape
-    key = id(conv_state)
-    sd = _sd_workspaces.get(key)
-    if (
-        sd is None
-        or sd.device != conv_state.device
-        or sd.dtype != conv_state.dtype
-        or sd.shape != (slots, window, channels)
-    ):
-        sd = conv_state.transpose(1, 2).contiguous()
-        _sd_workspaces[key] = sd
+    entry = _sd_workspaces.get(id(conv_state))
+    if _twin_hit(entry, conv_state) and entry.twin.shape == (slots, window, channels):
+        return entry.twin
+    sd = conv_state.transpose(1, 2).contiguous()
+    _remember(_sd_workspaces, conv_state, sd)
     return sd
+
+
+def _stamp_sd_workspace(conv_state: torch.Tensor) -> None:
+    """Record the DS version after this op copied the twin back into DS."""
+    entry = _sd_workspaces.get(id(conv_state))
+    if entry is not None and entry.owner() is conv_state:
+        entry.version = _tensor_version(conv_state)
+
+
+def _drop_sd_workspace(conv_state: torch.Tensor) -> None:
+    """Forget twins of this storage after a path writes DS without the twin."""
+    if not _sd_workspaces:
+        return
+    ptr = conv_state.untyped_storage().data_ptr()
+    stale = [
+        k
+        for k, entry in _sd_workspaces.items()
+        if entry.owner() is None or entry.owner().untyped_storage().data_ptr() == ptr
+    ]
+    for k in stale:
+        _sd_workspaces.pop(k, None)
+
+
+_ds_lin_maps: dict[tuple, torch.Tensor] = {}
+
+
+def _ds_lin_map(device, lin: int, block_c: int, state_len: int) -> torch.Tensor:
+    """Last-slot mask and channel index for a linear DS window tile."""
+    key = (str(device), lin, block_c, state_len)
+    cached = _ds_lin_maps.get(key)
+    if cached is not None:
+        return cached
+    offs = torch.arange(lin, dtype=torch.int32)
+    cached = torch.empty(2 * lin, dtype=torch.int32)
+    cached[:lin] = (offs % state_len == state_len - 1).to(torch.int32)
+    chan = offs // state_len
+    chan[chan >= block_c] = block_c - 1
+    cached[lin:] = chan
+    cached = cached.to(device)
+    _ds_lin_maps[key] = cached
+    return cached
+
+
+@triton.jit(do_not_specialize=["has_token_map"])
+def _ple_conv_decode_ds_lin_kernel(
+    x_ptr,
+    state_ptr,
+    w_ptr,
+    residual_ptr,
+    outer_residual_ptr,
+    state_idx_ptr,
+    has_init_ptr,
+    token_idx_ptr,
+    map_ptr,
+    has_token_map,
+    state_idx_stride,
+    state_bs,
+    C: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    STATE_LEN: tl.constexpr,
+    LIN: tl.constexpr,
+    DILATION: tl.constexpr,
+    KERNEL_SIZE: tl.constexpr,
+    HAS_INIT: tl.constexpr,
+    NULL_STATE_ID: tl.constexpr,
+    FUSE_RESIDUAL: tl.constexpr,
+):
+    """Decode directly on DS ``[S, C, W]``.
+
+    The live window of ``BLOCK_C`` channels is one contiguous run. A linear
+    load reads that run, taps are gathered from it, and the shifted window is
+    written back as one contiguous run. Only the active slot is touched.
+    """
+    t = tl.program_id(0)
+    c0 = tl.program_id(1) * BLOCK_C
+    c_offs = c0 + tl.arange(0, BLOCK_C)
+    c_mask = c_offs < C
+    output_t = tl.load(token_idx_ptr + t, mask=has_token_map, other=t).to(tl.int64)
+    sid = tl.load(state_idx_ptr + t * state_idx_stride).to(tl.int64)
+    state_ok = sid > NULL_STATE_ID
+    sid_safe = tl.where(state_ok, sid, 0)
+    if HAS_INIT:
+        has_init = tl.load(has_init_ptr + t, mask=state_ok, other=0) != 0
+    else:
+        has_init = state_ok
+    read_state = state_ok & has_init
+    base = state_ptr + sid_safe * state_bs + c0 * STATE_LEN
+    lin = tl.arange(0, LIN)
+    in_span = (lin < BLOCK_C * STATE_LEN) & (c0 * STATE_LEN + lin < C * STATE_LEN)
+    flat = tl.load(base + lin, mask=in_span & read_state, other=0.0)
+    x = tl.load(x_ptr + output_t * C + c_offs, mask=c_mask & state_ok, other=0.0)
+    local = tl.arange(0, BLOCK_C)
+
+    acc = tl.zeros([BLOCK_C], tl.float32)
+    for k in tl.static_range(0, KERNEL_SIZE):
+        h = DILATION * k
+        if h < STATE_LEN:
+            tap = tl.gather(flat, local * STATE_LEN + h, 0).to(tl.float32)
+        else:
+            tap = x.to(tl.float32)
+        weight = tl.load(w_ptr + k * C + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+        acc += weight * tap
+
+    conv = acc.to(residual_ptr.dtype.element_ty).to(tl.float32)
+    y = conv * tl.sigmoid(conv)
+    conv_output = tl.where(state_ok, y, 0.0).to(residual_ptr.dtype.element_ty)
+    ple_output = conv_output
+    if FUSE_RESIDUAL:
+        residual = tl.load(residual_ptr + output_t * C + c_offs, mask=c_mask, other=0.0)
+        ple_mid = (residual + conv_output).to(residual_ptr.dtype.element_ty)
+        tl.store(residual_ptr + output_t * C + c_offs, ple_mid, mask=c_mask)
+        ple_mid = tl.load(residual_ptr + output_t * C + c_offs, mask=c_mask, other=0.0)
+        outer_residual = tl.load(
+            outer_residual_ptr + output_t * C + c_offs, mask=c_mask, other=0.0
+        )
+        ple_output = (outer_residual + ple_mid).to(residual_ptr.dtype.element_ty)
+    tl.store(residual_ptr + output_t * C + c_offs, ple_output, mask=c_mask)
+
+    shifted = tl.load(base + 1 + lin, mask=in_span & read_state, other=0.0)
+    last = tl.load(map_ptr + lin) != 0
+    chan = tl.load(map_ptr + LIN + lin)
+    xin = tl.gather(x, chan, 0)
+    nxt = tl.where(last, xin, shifted)
+    tl.store(base + lin, nxt, mask=in_span & state_ok)
 
 
 # Dedicated decode path: constexpr tap split (j=0 so h=dilation*k is static)
@@ -1275,12 +1446,48 @@ def ple_conv(
     dummy = inputs
 
     if mode == "decode":
-        # Channel-contiguous state (SD view or persistent DS workspace) plus
-        # cached [K, C] weights. DS stride-W gathers are far too slow on 910B4
-        # to clear the KERNEL-mode bar without the workspace.
+        # SD views keep the TLE decode kernel. A contiguous DS cache uses the
+        # linear window kernel below and does not keep an SD twin. Other DS
+        # layouts still go through the checked SD workspace. Both paths use
+        # cached [K, C] weights.
         block_c = 512 if C >= 512 else max(triton.next_power_of_2(C), 32)
         num_warps = 4 if C <= 512 else 8
         w_kc = _get_weight_kc(conv_weights)
+        if state_cs != 1 and state_ws == 1 and state_cs == state_len and C >= 32:
+            if C <= 512:
+                ds_bc, ds_warps = 128, 2
+            else:
+                ds_bc, ds_warps = 512, 8
+            ds_bc = min(ds_bc, max(triton.next_power_of_2(C), 32))
+            lin = triton.next_power_of_2(ds_bc * state_len)
+            if lin <= 8192:
+                lin_map = _ds_lin_map(conv_state.device, lin, ds_bc, state_len)
+                _ple_conv_decode_ds_lin_kernel[(T, triton.cdiv(C, ds_bc))](
+                    inputs,
+                    conv_state,
+                    w_kc,
+                    residual,
+                    outer_residual if outer_residual is not None else dummy,
+                    state_indices,
+                    has_initial_states if has_initial_states is not None else dummy,
+                    token_indices if token_indices is not None else state_indices,
+                    lin_map,
+                    token_indices is not None,
+                    state_idx_stride,
+                    state_bs,
+                    C=C,
+                    BLOCK_C=ds_bc,
+                    STATE_LEN=state_len,
+                    LIN=lin,
+                    DILATION=dilation,
+                    KERNEL_SIZE=K,
+                    HAS_INIT=has_initial_states_arg,
+                    NULL_STATE_ID=NULL_BLOCK_ID,
+                    FUSE_RESIDUAL=outer_residual is not None,
+                    num_warps=ds_warps,
+                )
+                _drop_sd_workspace(conv_state)
+                return
         if state_cs == 1:
             state_arg = conv_state
             sd_bs, sd_cs, sd_ws = state_bs, state_cs, state_ws
@@ -1340,6 +1547,7 @@ def ple_conv(
             )
         if copyback:
             conv_state.copy_(state_arg.transpose(1, 2))
+            _stamp_sd_workspace(conv_state)
         return
 
     # Dense equal-length spec (the FlagGems bench shape): SD + [K, C] path.
@@ -1424,6 +1632,7 @@ def ple_conv(
         )
         if copyback:
             conv_state.copy_(state_arg.transpose(1, 2))
+            _stamp_sd_workspace(conv_state)
         return
 
     fuse_spec = (
@@ -1461,6 +1670,7 @@ def ple_conv(
             FUSE_RESIDUAL=outer_residual is not None,
             num_warps=num_warps,
         )
+        _drop_sd_workspace(conv_state)
         return
 
     # Single-request prefill: 2D-tiled SD kernel. DS caches use the persistent
@@ -1531,6 +1741,7 @@ def ple_conv(
                 if copyback_slot:
                     state_arg[sid_i].copy_(new_sd)
                     conv_state[sid_i].copy_(new_sd.transpose(0, 1))
+                    _stamp_sd_workspace(conv_state)
                 else:
                     conv_state[sid_i].copy_(new_sd.transpose(0, 1))
         return
@@ -1538,6 +1749,9 @@ def ple_conv(
     if mode == "prefill" and T >= 128:
         while T * triton.cdiv(C, block_c) > 65535 and block_c < C:
             block_c = min(block_c * 2, C)
+    # Baseline kernels write DS in place. Triton stores do not bump _version.
+    if state_cs != 1:
+        _drop_sd_workspace(conv_state)
     _ple_conv_kernel_baseline[(T, triton.cdiv(C, block_c))](
         inputs,
         conv_state,
