@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
 import logging
-import os
-from pathlib import Path
 
 import torch
 import triton
@@ -59,19 +57,11 @@ def dsv4_topk(logits, bias, scale=1.0):
 
                 launch = launch_dsv4_topk
             elif vendor == "ascend":
-                bitcode = os.environ.get("FLAGGEMS_DSV4_TOPK_ASCEND_BITCODE")
-                if bitcode and Path(bitcode).is_file():
-                    from flaggems_vllm.runtime.backend._ascend.ops.dsv4_topk import (
-                        launch_dsv4_topk,
-                    )
+                from flaggems_vllm.runtime.backend._ascend.ops.dsv4_topk import (
+                    get_launcher,
+                )
 
-                    launch = launch_dsv4_topk
-                else:
-                    from flaggems_vllm.runtime.backend._ascend.ops.dsv4_topk_builtin import (
-                        launch_dsv4_topk,
-                    )
-
-                    launch = launch_dsv4_topk
+                launch = get_launcher()
         except ImportError:
             logger.debug("Optional dsv4_topk backend unavailable", exc_info=True)
     if launch is None:
