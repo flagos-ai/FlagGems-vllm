@@ -143,7 +143,6 @@ def make_glm_inputs(case, phase, device, dtype=torch.float16):
 
 
 def make_inputs(case, mode, device):
-    load_vllm_sfa()
     b, capacity, valid = case
     torch.manual_seed(20260928 + b + valid)
     gen = torch.Generator().manual_seed(20260928 + b + valid)
@@ -246,7 +245,6 @@ def make_contract_inputs(
     all_padding=False,
 ):
     """Small ragged/prefill cases, including shuffled physical pages and padding."""
-    load_vllm_sfa()
     gen = torch.Generator().manual_seed(20261012)
     b, qs = len(qlens), max(qlens)
     capacity = max(klens)

@@ -3777,17 +3777,16 @@ ops:
   - beta: '5.3'
 - id: sparse_flash_attention
   description: 'Ascend shared-KV MLA with the vLLM-Ascend SFA interface and tuple
-    outputs.
-
-    FP16/BF16, BSND/TND and paged caches, block sparsity and right-down causal
-
-    masking; dimensions 512+64. value must alias key; forward inference only.
-
-    '
+    outputs. Supports a three-stage TLE Cube/Vector pipeline and a pure Triton
+    implementation. FP16/BF16, BSND/TND and paged caches, block sparsity and
+    right-down causal masking, dimensions 512+64 or 512 with both RoPE tensors
+    omitted. NoPE uses the strided Triton path. Value must alias key.
+    Forward inference only.'
   for:
   - _C_ascend.npu_sparse_flash_attention
   labels:
   - fused
+  - TLE
   - vLLM
   - Ascend
   kind:
