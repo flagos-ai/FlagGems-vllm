@@ -108,6 +108,7 @@ from flaggems_vllm.ops.FLA import (
 from flaggems_vllm.ops.dsv41_o_proj import dsv41_o_proj
 from flaggems_vllm.ops.gate_sigmoid_mul import gate_sigmoid_mul
 from flaggems_vllm.ops.gdn_w8a16 import gdn_w8a16
+from flaggems_vllm.ops.gptq_shuffle import gptq_shuffle
 from flaggems_vllm.ops.gumbel_sample import gumbel_sample
 from flaggems_vllm.ops.attention import (
     flash_attention_forward,
@@ -261,6 +262,9 @@ from flaggems_vllm.ops.moe_sum import moe_sum
 from flaggems_vllm.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.ops.mrope import mrope
 from flaggems_vllm.ops.mul import mul, mul_
+from flaggems_vllm.ops.muse_spark_mul_tanh_soft_cap import (
+    muse_spark_mul_tanh_soft_cap,
+)
 from flaggems_vllm.ops.mv import mv
 from flaggems_vllm.ops.outer import outer
 from flaggems_vllm.ops.pack_seq import pack_seq_triton
@@ -534,6 +538,7 @@ __all__ = [
     "GemmReduceScatterConfig",
     "get_moe_permute_scratch",
     "get_num_sampled_and_rejected",
+    "gptq_shuffle",
     "grouped_gemma_rmsnorm",
     "grouped_topk",
     "gumbel_sample",
@@ -591,6 +596,7 @@ __all__ = [
     "mrope",
     "mul",
     "mul_",
+    "muse_spark_mul_tanh_soft_cap",
     "mv",
     "ngram_compute_n_gram_ids",
     "NULL_BLOCK_ID",

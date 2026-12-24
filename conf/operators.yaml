@@ -1967,6 +1967,19 @@ ops:
   - Sampling
   stages:
   - beta: '0.3'
+- id: gptq_shuffle
+  description: |
+    In-place GPTQ packed-weight column shuffle matching vLLM's
+    torch.ops._C.gptq_shuffle for 2/3/4/8-bit weights (8-bit is the identity).
+  for:
+  - _C.gptq_shuffle
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: group_list_cumsum
   description: 'Computes expert token-count offsets (cumsum) for expert-parallel MoE
 
@@ -3002,6 +3015,20 @@ ops:
   - Math
   stages:
   - stable: '2.2'
+- id: muse_spark_mul_tanh_soft_cap
+  description: |
+    Computes soft_cap_temp * tanh(input * multiplier / soft_cap_temp) in fp32
+    with a fused kernel, matching vLLM's
+    torch.ops._C.muse_spark_mul_tanh_soft_cap.
+  for:
+  - _C.muse_spark_mul_tanh_soft_cap
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: mv
   description: Performs a matrix-vector product of the matrix `input` and the vector
     `vec`.
