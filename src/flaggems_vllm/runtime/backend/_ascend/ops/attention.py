@@ -193,7 +193,6 @@ def native_cube_score(
     key_capacity,
     key_row_stride,
     q_row_stride,
-    q_rows_valid,
 ):
     M: tl.constexpr = CONFIG.block_m
     N: tl.constexpr = CONFIG.block_n
@@ -213,17 +212,13 @@ def native_cube_score(
         for row in range(0, M, CM):
             qp = tl.make_block_ptr(
                 Query,
-                (q_rows_valid, D),
+                (M, D),
                 (q_row_stride, 1),
                 (row, 0),
                 (CM, D),
                 (1, 0),
             )
-            if row + CM <= q_rows_valid:
-                q_tile = tl.load(qp)
-            else:
-                q_tile = tl.load(qp, boundary_check=(0,), padding_option="zero")
-            score = tl.dot(q_tile, key, out_dtype=tl.int32)
+            score = tl.dot(tl.load(qp), key, out_dtype=tl.int32)
             sp = tl.make_block_ptr(
                 Score, (M, N), (N, 1), (row, column), (CM, CN), (1, 0)
             )
@@ -339,13 +334,11 @@ def native_cube_main(
                     + (begin.to(tl.int64) + tile64 * M) * query_stride
                     + head64 * D
                 )
-                q_rows_valid = nq - tile * M
             else:
                 query = (
                     Query
                     + ((batch64 * HK + head64) * query_capacity * G + tile64 * M) * D
                 )
-                q_rows_valid = M
             if key_head_major != 0:
                 key_base = (
                     Key + (batch64 * kv_heads_phys + phys_head) * key_capacity * D
@@ -371,7 +364,6 @@ def native_cube_main(
                     key_capacity,
                     key_row_stride,
                     q_row_stride,
-                    q_rows_valid,
                 )
                 stage_sync(0, 0, False)
                 for column_tile in tl.range(0, count, disable_licm=True):
@@ -387,7 +379,6 @@ def native_cube_main(
                             key_capacity,
                             key_row_stride,
                             q_row_stride,
-                            q_rows_valid,
                         )
                         stage_sync(next_slot, 0, False)
                     else:
@@ -1362,23 +1353,19 @@ def cube_loop(
     key_capacity,
     key_row_stride,
     q_row_stride,
-    q_rows_valid,
 ):
     M: tl.constexpr = CONFIG.block_m
     N: tl.constexpr = CONFIG.block_n
     D: tl.constexpr = CONFIG.dim
     qp = tl.make_block_ptr(
         Query,
-        (q_rows_valid, D),
+        (M, D),
         (q_row_stride, 1),
         (0, 0),
         (M, D),
         (1, 0),
     )
-    if q_rows_valid >= M:
-        query = tl.load(qp)
-    else:
-        query = tl.load(qp, boundary_check=(0,), padding_option="zero")
+    query = tl.load(qp)
     accumulator = tl.zeros((M, D), tl.float32)
     prefill_cube_score(
         query,
@@ -1543,14 +1530,12 @@ def prefill_cube_main(
                         + (begin.to(tl.int64) + tile64 * M) * query_stride
                         + head64 * D
                     )
-                    q_rows_valid = nq - tile * M
                 else:
                     query = (
                         Query
                         + ((batch64 * HK + head64) * query_capacity * G + tile64 * M)
                         * D
                     )
-                    q_rows_valid = M
                 if key_head_major != 0:
                     key = Key + (batch64 * kv_heads_phys + phys_head) * key_capacity * D
                 else:
@@ -1574,7 +1559,6 @@ def prefill_cube_main(
                         key_capacity,
                         key_row_stride,
                         q_row_stride,
-                        q_rows_valid,
                     )
     al.sync_block_wait("vector", "cube", 6, PIPE.PIPE_MTE3, PIPE.PIPE_MTE2)
 
