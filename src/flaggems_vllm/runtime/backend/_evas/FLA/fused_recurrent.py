@@ -31,6 +31,7 @@ import triton.language as tl
 from flaggems_vllm.runtime import torch_device_fn
 
 from .._cast import cast_tensor
+from ._offsets import check_offsets
 from .recurrent_state import commit_recurrent_snapshots
 from .triton_ops_helper import exp
 
@@ -313,9 +314,12 @@ def fused_recurrent_gated_delta_rule_fwd(
             torch.float32,
         ):
             raise ValueError("g/beta must be floating point")
+    check_offsets(q, k, v, g, beta, initial_state, ssm_state_indices, cu_seqlens)
+    if not inplace_final_state:
+        check_offsets(sizes=(B * T * HV * V * K,))
     o = (
         torch.empty(v.shape, dtype=v.dtype, device=v.device)
-        if (cu_seqlens is None or assume_unique_slots)
+        if cu_seqlens is None
         else torch.zeros(v.shape, dtype=v.dtype, device=v.device)
     )
     final = (
@@ -392,6 +396,8 @@ def fused_recurrent_gated_delta_rule_fwd(
         and N > 1
         and not assume_unique_slots
     )
+    if use_snapshot_commit:
+        check_offsets(sizes=(B * T * HV * V * K,))
     snapshots = (
         torch.zeros((B * T, HV, V, K), dtype=state_w.dtype, device=q.device)
         if use_snapshot_commit

@@ -25,6 +25,7 @@ semantics, GDN + KDA modes, speculative decoding tables, and tuple (o, final_sta
 from __future__ import annotations
 
 import logging
+import math
 
 import torch
 import triton
@@ -38,6 +39,7 @@ from flaggems_vllm.ops.FLA.fused_sigmoid_gating_delta_rule_update import (
 from flaggems_vllm.runtime import torch_device_fn
 
 from .._cast import cast_tensor
+from ..FLA._offsets import check_offsets
 from ..FLA.triton_ops_helper import exp
 
 logger = logging.getLogger(__name__)
@@ -263,7 +265,12 @@ def _evas_gdn_update_kernel(
                     mask=col_in_bounds,
                     other=0,
                 )
-                if col_in_bounds & (final_state_idx > 0) & (final_state_idx < pool):
+                valid_store = (
+                    col_in_bounds.to(tl.int32)
+                    * (final_state_idx > 0).to(tl.int32)
+                    * (final_state_idx < pool).to(tl.int32)
+                )
+                if valid_store != 0:
                     p_ht = ht + final_state_idx * ss0 + state_sub_offsets
                     tl.store(p_ht, b_h.to(ht.dtype.element_ty), mask=mask_h)
             elif i_t == seq_len - 1:
@@ -373,6 +380,16 @@ def fused_sigmoid_gating_delta_rule_update(
         indices_width,
     ) = plan
 
+    check_offsets(
+        q,
+        k,
+        v,
+        a,
+        b,
+        initial_state,
+        ssm_state_indices,
+        sizes=() if inplace_final_state else (math.prod(final_shape),),
+    )
     dev = q.device
     o = torch.zeros(v_shape, dtype=q_dtype, device=dev)
     final_state = (

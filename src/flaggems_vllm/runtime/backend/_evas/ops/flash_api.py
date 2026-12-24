@@ -568,7 +568,17 @@ def _mha_varlan_fwd_evas(
             output.zero_()
             softmax_lse.fill_(float("-inf"))
 
-        block_m = 16 if max_seqlen_q <= 16 else (32 if max_seqlen_q <= 32 else 64)
+        # Device query bounds default to total_q. For decode-sized paged
+        # batches launch one program per sequence/head and loop over actual
+        # query tiles so mixed batches with empty sequences remain correct.
+        compact_grid = (
+            is_paged and max_seqlen_q == total_q and 16 < total_q <= batch_size
+        )
+        block_m = (
+            16
+            if compact_grid or max_seqlen_q <= 16
+            else (32 if max_seqlen_q <= 32 else 64)
+        )
         block_n = (
             min(64, max(16, triton.next_power_of_2(block_size)))
             if (is_paged and block_size >= 16 and not is_dropout)
@@ -576,7 +586,7 @@ def _mha_varlan_fwd_evas(
         )
         block_k = triton.next_power_of_2(head_size)
         grid = (
-            triton.cdiv(max_seqlen_q, block_m),
+            1 if compact_grid else triton.cdiv(max_seqlen_q, block_m),
             batch_size,
             num_heads,
         )
@@ -647,6 +657,7 @@ def _mha_varlan_fwd_evas(
             page_table.stride(0) if is_paged else 0,
             block_size,
             k.stride(0) if is_paged else 0,
+            COMPACT_GRID=compact_grid,
             BLOCK_M=block_m,
             BLOCK_N=block_n,
             BLOCK_K=block_k,

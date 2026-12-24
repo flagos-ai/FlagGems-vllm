@@ -26,6 +26,7 @@ import triton
 import triton.language as tl
 from flag_gems.runtime.backend._evas.utils.entry import libentry
 
+from ._offsets import check_offsets
 from .block_ptr import load_masked_block, make_masked_block_ptr, store_masked_block
 from .index import prepare_chunk_indices
 from .triton_ops_helper import exp
@@ -237,6 +238,7 @@ def chunk_fwd_o(
     if scale is None:
         scale = k.shape[-1] ** -0.5
 
+    check_offsets(q, k, v, h, g, chunk_indices)
     o = torch.empty_like(v)
 
     BK = 32 if K <= 32 else 64

@@ -26,6 +26,7 @@ import triton
 import triton.language as tl
 from flag_gems.runtime.backend._evas.utils.entry import libentry
 
+from ._offsets import check_offsets
 from .block_ptr import load_masked_block, make_masked_block_ptr, store_masked_block
 from .index import prepare_chunk_indices
 from .utils import input_guard
@@ -587,6 +588,7 @@ def solve_tril(
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = len(chunk_indices) if cu_seqlens is not None else triton.cdiv(T, BT)
 
+    check_offsets(A, chunk_indices)
     Ai = torch.zeros_like(A, dtype=output_dtype)
     if BT == 16:
         merge_fn = solve_tril_16x16_kernel

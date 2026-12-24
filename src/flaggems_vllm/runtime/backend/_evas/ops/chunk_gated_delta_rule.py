@@ -49,7 +49,7 @@ from ..FLA.chunk_delta_h import chunk_gated_delta_rule_fwd_h
 from ..FLA.chunk_o import chunk_fwd_o
 from ..FLA.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
 from ..FLA.cumsum import chunk_local_cumsum
-from ..FLA.index import prepare_chunk_indices, prepare_chunk_offsets
+from ..FLA.index import prepare_chunk_metadata
 from ..FLA.nonfinite_recurrence import recover_nonfinite_outputs
 from ..FLA.solve_tril import solve_tril
 from ..FLA.wy_fast import recompute_w_u_fwd
@@ -160,14 +160,13 @@ def chunk_gated_delta_rule_fwd(
                 if not chunk_indices.is_contiguous():
                     chunk_indices = chunk_indices.contiguous()
                 chunk_indices = cast_tensor(chunk_indices, torch.int32)
-            else:
-                chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
             if chunk_offsets is not None:
                 if not chunk_offsets.is_contiguous():
                     chunk_offsets = chunk_offsets.contiguous()
                 chunk_offsets = cast_tensor(chunk_offsets, torch.int32)
-            else:
-                chunk_offsets = prepare_chunk_offsets(cu_seqlens, chunk_size)
+            chunk_indices, chunk_offsets = prepare_chunk_metadata(
+                cu_seqlens, chunk_size, chunk_indices, chunk_offsets
+            )
         else:
             chunk_indices = None
             chunk_offsets = None

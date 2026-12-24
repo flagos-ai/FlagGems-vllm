@@ -20,7 +20,10 @@ import triton.language as tl
 from flag_gems.runtime.backend._evas.ops.index_select import (
     index_select as _evas_index_select,
 )
-from flag_gems.runtime.backend._evas.utils.double_die import is_double_die_enabled
+from flag_gems.runtime.backend._evas.utils.double_die import (
+    is_double_die_enabled,
+    is_stream_capturing,
+)
 from flag_gems.runtime.backend._evas.utils.entry import libentry
 
 from flaggems_vllm.ops.FLA import chunk_gated_delta_rule_fwd as _generic_chunk_fwd
@@ -65,6 +68,11 @@ def chunk_gated_delta_rule_fwd(
     logger.debug("GEMS_EVAS CHUNK_GATED_DELTA_RULE_FWD")
     dual = bool(torch_device_fn.is_double_die_enabled())
     if dual and v.shape[2] < 2:
+        # The generic single-head path cannot accept precomputed metadata.
+        if cu_seqlens is not None and is_stream_capturing(q.device):
+            raise NotImplementedError(
+                "EVAS dual-die single-head varlen GDN cannot capture chunk metadata"
+            )
         # Retain the original public fallback for the private pipeline's
         # pre-existing single-head restriction, without changing die mode.
         return _generic_chunk_fwd(
@@ -285,6 +293,9 @@ def chunk_gated_delta_rule(
     - ``head_first=False``: q/k/v are ``[B, T, H, D]`` and beta/g are ``[B, T, H]``.
 
     q/k may use fewer heads than v when the q/k head count divides the v head count.
+    For varlen graph capture, supply both chunk_indices and chunk_offsets.
+    Refresh their contents when cu_seqlens changes before replay. The dual-die
+    single-head fallback supports varlen only outside graph capture.
     """
     logger.debug("GEMS_EVAS CHUNK_GATED_DELTA_RULE")
     if BT != 64:

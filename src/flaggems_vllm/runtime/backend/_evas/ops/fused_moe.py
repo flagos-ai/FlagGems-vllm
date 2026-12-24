@@ -1588,6 +1588,7 @@ def _empty_like_placement(ref: torch.Tensor, shape, dtype):
     return torch.empty(shape, dtype=dtype, device=ref.device)
 
 
+@libentry()
 @triton.jit(do_not_specialize=["val"])
 def _fill_i32_scalar_kernel(out_ptr, val):
     tl.store(out_ptr, val.to(tl.int32))
@@ -2127,6 +2128,9 @@ def invoke_fused_moe_triton_kernel(
                         gemm_stage="gemm2",
                         single_die_dispatch=True,
                     )
+                # Restore the original placement before copying to a split C.
+                if not is_stream_capturing(C.device):
+                    torch.lpu.synchronize()  # allow-torch-compute
                 C.copy_(c_d0)
                 return
             block_size_n = dual_bn
@@ -2393,17 +2397,16 @@ def invoke_fused_moe_triton_kernel(
                     _launch_shard(die0_tensors)
                 with die_affinity(1):
                     _launch_shard(die1_tensors)
-            if copy_back_dest is not None and copy_back_src is not None:
-                copy_back_dest.copy_(copy_back_src)
-            return
+        else:
+            _launch_shard(die0_tensors)
+            _launch_shard(die1_tensors)
+    else:
         _launch_shard(die0_tensors)
-        _launch_shard(die1_tensors)
-        if copy_back_dest is not None and copy_back_src is not None:
-            copy_back_dest.copy_(copy_back_src)
-        return
 
-    _launch_shard(die0_tensors)
     if copy_back_dest is not None and copy_back_src is not None:
+        # Complete both shards before Torch reads the temporary allocation.
+        if not is_stream_capturing(copy_back_dest.device):
+            torch.lpu.synchronize()  # allow-torch-compute
         copy_back_dest.copy_(copy_back_src)
 
 

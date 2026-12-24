@@ -65,24 +65,32 @@ def topk_softmax_kernel(
     ).to(tl.float32)
     m = tl.max(x, axis=0)
     e = tl.exp(x - m)
-    denom = tl.sum(e, axis=0) + 1e-8
-    p = e / denom
-    if HAS_BIAS:
-        bias = tl.load(bias_ptr + o, mask=o < N, other=0.0).to(tl.float32)
-        scores = tl.where(o < N, p + bias, -float("inf"))
-        _, i = ev.topk(scores, k=K_PAD, axis=0, largest=True)
-        safe_i = tl.where(valid, i.to(tl.int32), 0)
-        x_sel = tl.load(
-            x_ptr + pid * stride0 + safe_i * stride1,
-            mask=valid,
-            other=-float("inf"),
-        ).to(tl.float32)
-        v = tl.exp(x_sel - m) / denom
+    p = e / tl.sum(e, axis=0)
+    if HAS_BIAS or HAS_PADDING:
+        # Match shared routing for nonfinite rows and first-index ties.
+        invalid = (x != x) | (x == float("inf"))
+        valid_row = tl.sum(invalid.to(tl.int32), axis=0) == 0
+        p = tl.where(valid_row & (p == p), p, 0.0)
+        scores = p
+        if HAS_BIAS:
+            bias = tl.load(bias_ptr + o, mask=o < N, other=0.0).to(tl.float32)
+            scores = p + bias
+        scores = tl.where(o < N, scores, -float("inf"))
+        v = tl.full((K_PAD,), 0.0, tl.float32)
+        i = tl.full((K_PAD,), 0, tl.int32)
+        for rank in range(K):
+            peak = tl.max(scores, axis=0)
+            expert = tl.min(tl.where(scores == peak, o, N), axis=0)
+            value = tl.sum(tl.where(o == expert, p, 0.0), axis=0)
+            v = tl.where(k == rank, value, v)
+            i = tl.where(k == rank, expert, i)
+            scores = tl.where(o == expert, -float("inf"), scores)
     else:
         v, i = ev.topk(p, k=K_PAD, axis=0, largest=True)
 
     if RENORM:
-        v = v / (tl.sum(tl.where(valid, v, 0.0), axis=0) + 1e-8)
+        selected_sum = tl.sum(tl.where(valid, v, 0.0), axis=0)
+        v = v / tl.where(selected_sum > 0.0, selected_sum, 1.0)
 
     i_out = i.to(tl.int32)
     if HAS_PADDING:

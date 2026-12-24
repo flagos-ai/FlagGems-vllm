@@ -1407,18 +1407,20 @@ def _flash_varlen_fwd_body(
     v_ptr_base = v_ptr + k_row_offset
 
     if valid_m_block:
-        gQ = tl.make_block_ptr(
-            base=q_ptr + q_offset + q_row_offset,
-            shape=(q_len, d),
-            strides=(q_row_stride, 1),
-            offsets=(0, 0),
-            block_shape=(BLOCK_M, BLOCK_K),
-            order=(1, 0),
+        # Keep the scalar tile base wide. Explicit int32 masks avoid vector
+        # int64 boundary selects from dynamic make_block_ptr shapes.
+        tile_start = m_block * BLOCK_M
+        rows = tl.arange(0, BLOCK_M)
+        cols = tl.arange(0, BLOCK_K)
+        row_idx = tile_start + rows
+        q_mask = (row_idx[:, None] < q_len) & (cols[None, :] < d)
+        q_base = (
+            q_ptr + q_offset + q_row_offset + tile_start.to(tl.int64) * q_row_stride
         )
         bQ = tl.load(
-            gQ.advance([m_block * BLOCK_M, 0]),
-            boundary_check=(0, 1),
-            padding_option="zero",
+            q_base + rows[:, None] * q_row_stride + cols[None, :],
+            mask=q_mask,
+            other=0.0,
         )
 
         acc_ = tl.zeros((BLOCK_M, BLOCK_K), dtype=tl.float32)
@@ -1432,7 +1434,6 @@ def _flash_varlen_fwd_body(
         else:
             alibi_slope = 0.0
 
-        row_idx = m_block * BLOCK_M + tl.arange(0, BLOCK_M)
         USE_PAGED_DMA: tl.constexpr = (
             is_paged and (block_size >= 16) and (not is_dropout)
         )
@@ -1476,28 +1477,27 @@ def _flash_varlen_fwd_body(
                 eff_page_len = valid_page_i * page_len
                 off_n = ti * BLOCK_N
 
-                gK = tl.make_block_ptr(
-                    base=k_ptr_base + page_base,
-                    shape=(eff_page_len, d),
-                    strides=(k_row_stride, 1),
-                    offsets=(off_n, 0),
-                    block_shape=(BLOCK_N, BLOCK_K),
-                    order=(1, 0),
+                col_in_page = off_n + tl.arange(0, BLOCK_N)
+                kv_mask = (col_in_page[:, None] < eff_page_len) & (cols[None, :] < d)
+                bK_nk = tl.load(
+                    k_ptr_base
+                    + page_base
+                    + col_in_page[:, None] * k_row_stride
+                    + cols[None, :],
+                    mask=kv_mask,
+                    other=0.0,
                 )
-                gV = tl.make_block_ptr(
-                    base=v_ptr_base + page_base,
-                    shape=(eff_page_len, d),
-                    strides=(v_row_stride, 1),
-                    offsets=(off_n, 0),
-                    block_shape=(BLOCK_N, BLOCK_K),
-                    order=(1, 0),
+                bV = tl.load(
+                    v_ptr_base
+                    + page_base
+                    + col_in_page[:, None] * v_row_stride
+                    + cols[None, :],
+                    mask=kv_mask,
+                    other=0.0,
                 )
-                bK_nk = tl.load(gK, boundary_check=(0, 1), padding_option="zero")
-                bV = tl.load(gV, boundary_check=(0, 1), padding_option="zero")
 
                 S = tl.dot(bQ, tl.trans(bK_nk), out_dtype=tl.float32)
                 S = apply_softcap(S, softcap, is_softcap)
-                col_in_page = off_n + tl.arange(0, BLOCK_N)
                 col_idx = page_start + col_in_page
                 S = apply_alibi(
                     S,
@@ -1757,15 +1757,12 @@ def _flash_varlen_fwd_body(
         # Write back output
         o_row_offset = local_hid * o_head_stride
 
-        gO = tl.make_block_ptr(
-            base=o_ptr + o_offset + o_row_offset,
-            shape=(q_len, d),
-            strides=(o_row_stride, 1),
-            offsets=(0, 0),
-            block_shape=(BLOCK_M, BLOCK_K),
-            order=(1, 0),
+        o_base = (
+            o_ptr + o_offset + o_row_offset + tile_start.to(tl.int64) * o_row_stride
         )
-        tl.store(gO.advance([m_block * BLOCK_M, 0]), out, boundary_check=(0, 1))
+        tl.store(
+            o_base + rows[:, None] * o_row_stride + cols[None, :], out, mask=q_mask
+        )
 
         # Write back lse
         # lse shape: [h, total_q]
@@ -1855,81 +1852,89 @@ def flash_varlen_fwd_kernel(
     page_table_batch_stride,
     block_size: tl.constexpr,
     k_page_stride: tl.constexpr,
+    COMPACT_GRID: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     num_warps: tl.constexpr,
     num_stages: tl.constexpr,
 ):
-    m_block = tl.program_id(0)
     bid = tl.program_id(1)
     hid = tl.program_id(2)
-    _flash_varlen_fwd_body(
-        q_ptr,
-        k_ptr,
-        v_ptr,
-        o_ptr,
-        softmax_lse_ptr,
-        q_row_stride,
-        k_row_stride,
-        v_row_stride,
-        q_head_stride,
-        k_head_stride,
-        v_head_stride,
-        o_row_stride,
-        o_head_stride,
-        q_batch_stride,
-        k_batch_stride,
-        v_batch_stride,
-        o_batch_stride,
-        is_cu_seqlens_q,
-        cu_seqlens_q_ptr,
-        is_cu_seqlens_k,
-        cu_seqlens_k_ptr,
-        is_seqused_k,
-        seqused_k_ptr,
-        b,
-        bk,
-        h,
-        hk,
-        h_hk_ratio,
-        seqlen_q,
-        seqlen_k,
-        seqlen_q_rounded,
-        seqlen_k_rounded,
-        d,
-        d_rounded,
-        is_softcap,
-        softcap,
-        scale_softmax,
-        scale_softmax_log2,
-        is_dropout,
-        p_dropout,
-        rp_dropout,
-        p_dropout_in_uint8_t,
-        philox_args,
-        return_softmax,
-        is_causal,
-        is_local,
-        window_size_left,
-        window_size_right,
-        seqlenq_ngroups_swapped,
-        is_paged,
-        is_alibi,
-        alibi_slopes_ptr,
-        alibi_slopes_batch_stride,
-        total_q,
-        page_table_ptr,
-        page_table_batch_stride,
-        block_size,
-        k_page_stride,
-        m_block,
-        bid,
-        hid,
-        hid,
-        BLOCK_M=BLOCK_M,
-        BLOCK_N=BLOCK_N,
-        BLOCK_K=BLOCK_K,
-        num_warps=num_warps,
-        num_stages=num_stages,
-    )
+    if COMPACT_GRID:
+        start = tl.load(cu_seqlens_q_ptr + bid).to(tl.int32)
+        end = tl.load(cu_seqlens_q_ptr + bid + 1).to(tl.int32)
+        tiles = tl.cdiv(tl.minimum(tl.maximum(end - start, 0), total_q), BLOCK_M)
+    else:
+        tiles = 1
+    for tile in range(tiles):
+        m_block = tile if COMPACT_GRID else tl.program_id(0)
+        _flash_varlen_fwd_body(
+            q_ptr,
+            k_ptr,
+            v_ptr,
+            o_ptr,
+            softmax_lse_ptr,
+            q_row_stride,
+            k_row_stride,
+            v_row_stride,
+            q_head_stride,
+            k_head_stride,
+            v_head_stride,
+            o_row_stride,
+            o_head_stride,
+            q_batch_stride,
+            k_batch_stride,
+            v_batch_stride,
+            o_batch_stride,
+            is_cu_seqlens_q,
+            cu_seqlens_q_ptr,
+            is_cu_seqlens_k,
+            cu_seqlens_k_ptr,
+            is_seqused_k,
+            seqused_k_ptr,
+            b,
+            bk,
+            h,
+            hk,
+            h_hk_ratio,
+            seqlen_q,
+            seqlen_k,
+            seqlen_q_rounded,
+            seqlen_k_rounded,
+            d,
+            d_rounded,
+            is_softcap,
+            softcap,
+            scale_softmax,
+            scale_softmax_log2,
+            is_dropout,
+            p_dropout,
+            rp_dropout,
+            p_dropout_in_uint8_t,
+            philox_args,
+            return_softmax,
+            is_causal,
+            is_local,
+            window_size_left,
+            window_size_right,
+            seqlenq_ngroups_swapped,
+            is_paged,
+            is_alibi,
+            alibi_slopes_ptr,
+            alibi_slopes_batch_stride,
+            total_q,
+            page_table_ptr,
+            page_table_batch_stride,
+            block_size,
+            k_page_stride,
+            m_block,
+            bid,
+            hid,
+            hid,
+            BLOCK_M=BLOCK_M,
+            BLOCK_N=BLOCK_N,
+            BLOCK_K=BLOCK_K,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )

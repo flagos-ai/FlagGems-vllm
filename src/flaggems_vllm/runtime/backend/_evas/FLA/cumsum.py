@@ -25,6 +25,7 @@ import triton
 import triton.language as tl
 from flag_gems.runtime.backend._evas.utils.entry import libentry
 
+from ._offsets import check_offsets
 from .index import prepare_chunk_indices
 from .utils import input_guard
 
@@ -221,6 +222,7 @@ def chunk_local_cumsum_scalar(
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
+    check_offsets(g, chunk_indices)
     g_org, g = g, torch.empty_like(g, dtype=output_dtype or g.dtype)
     grid = (NT, B * H)
     chunk_local_cumsum_scalar_kernel[grid](
@@ -263,6 +265,7 @@ def chunk_local_cumsum_vector(
         chunk_size.bit_length() - 1
     ), "chunk_size must be a power of 2"
 
+    check_offsets(g, chunk_indices)
     g_org, g = g, torch.empty_like(g, dtype=output_dtype or g.dtype)
     BS = 32
     grid = (triton.cdiv(S, BS), NT, B * H)

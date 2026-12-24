@@ -150,6 +150,9 @@ def _flash_attn_varlen_evas(
         real_window_size = (window_size[0], window_size[1])
 
     q, k, v = [x.contiguous() if x.stride(-1) != 1 else x for x in (q, k, v)]
+    # A host max_seqlen_q=1 enables the non-causal decode specialization.
+    # Device metadata can include empty sequences, so total_q == batch
+    # alone cannot prove that each query has length one.
     max_seqlen_q = _resolve_varlen_max_seqlen(max_seqlen_q, q.shape[0])
     k_fallback = (
         block_table.shape[1] * k.shape[1] if block_table is not None else k.shape[0]
