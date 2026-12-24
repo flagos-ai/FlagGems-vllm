@@ -197,9 +197,15 @@ def test_concat_and_cache_mla_rope_fused(
     if dtype in (torch.half, torch.bfloat16) and _HAS_VLLM_FUSED:
         # Keep dtype-level tolerance in this auto-mode smoke test. Exact
         # native parity, including FP8 cache bit patterns, is covered below.
-        torch.testing.assert_close(q_pe, ref_q, atol=0.02, rtol=0.02)
-        torch.testing.assert_close(k_pe, ref_k, atol=0.02, rtol=0.02)
-        torch.testing.assert_close(kv_cache, ref_cache, atol=0.02, rtol=0.02)
+        utils.gems_assert_close(
+            q_pe, utils.to_reference(ref_q), dtype, atol=0.02, rtol=0.02
+        )
+        utils.gems_assert_close(
+            k_pe, utils.to_reference(ref_k), dtype, atol=0.02, rtol=0.02
+        )
+        utils.gems_assert_close(
+            kv_cache, utils.to_reference(ref_cache), dtype, atol=0.02, rtol=0.02
+        )
     else:
         utils.gems_assert_close(q_pe, utils.to_reference(ref_q), dtype)
         utils.gems_assert_close(k_pe, utils.to_reference(ref_k), dtype)
@@ -236,16 +242,14 @@ def test_negative_slot_skips_rope_and_cache():
     )
 
     # Token 1 has slot -1: neither its rope nor the cache may be touched.
-    torch.testing.assert_close(q_pe[1], q_orig[1], rtol=0, atol=0)
-    torch.testing.assert_close(k_pe[1], k_orig[1], rtol=0, atol=0)
+    utils.gems_assert_equal(q_pe[1], utils.to_reference(q_orig[1]))
+    utils.gems_assert_equal(k_pe[1], utils.to_reference(k_orig[1]))
     flat = cache.view(-1, rank + rot_dim)
     for slot in range(12):
         if slot not in (0, 3, 6):
-            torch.testing.assert_close(
+            utils.gems_assert_equal(
                 flat[slot],
-                torch.full_like(flat[slot], -17),
-                rtol=0,
-                atol=0,
+                utils.to_reference(torch.full_like(flat[slot], -17)),
             )
 
 
@@ -324,16 +328,22 @@ def test_cuda_graph_padded_inputs():
         scale,
     )
 
-    torch.testing.assert_close(q_pe, ref_q, atol=0.02, rtol=0.02)
-    torch.testing.assert_close(k_pe, ref_k, atol=0.02, rtol=0.02)
-    torch.testing.assert_close(cache, ref_cache, atol=0.02, rtol=0.02)
+    utils.gems_assert_close(
+        q_pe, utils.to_reference(ref_q), dtype, atol=0.02, rtol=0.02
+    )
+    utils.gems_assert_close(
+        k_pe, utils.to_reference(ref_k), dtype, atol=0.02, rtol=0.02
+    )
+    utils.gems_assert_close(
+        cache, utils.to_reference(ref_cache), dtype, atol=0.02, rtol=0.02
+    )
 
     # Tokens beyond slot_mapping.numel() are CUDA Graph padding.
-    torch.testing.assert_close(
-        q_pe[actual_tokens:], ref_q[actual_tokens:], atol=0, rtol=0
+    utils.gems_assert_equal(
+        q_pe[actual_tokens:], utils.to_reference(ref_q[actual_tokens:])
     )
-    torch.testing.assert_close(
-        k_pe[actual_tokens:], ref_k[actual_tokens:], atol=0, rtol=0
+    utils.gems_assert_equal(
+        k_pe[actual_tokens:], utils.to_reference(ref_k[actual_tokens:])
     )
 
 
@@ -420,6 +430,6 @@ def test_fp8_cache_matches_native(
     )
 
     # FP8 cache storage and RoPE outputs must match native CUDA bit for bit.
-    torch.testing.assert_close(q_pe, ref_q, rtol=0, atol=0)
-    torch.testing.assert_close(k_pe, ref_k, rtol=0, atol=0)
-    torch.testing.assert_close(kv_cache, ref_cache, rtol=0, atol=0)
+    utils.gems_assert_equal(q_pe, utils.to_reference(ref_q))
+    utils.gems_assert_equal(k_pe, utils.to_reference(ref_k))
+    utils.gems_assert_equal(kv_cache, utils.to_reference(ref_cache))
