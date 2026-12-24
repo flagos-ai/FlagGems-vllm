@@ -1535,3 +1535,16 @@ chunk_kda_fwd_intra:
     - [8, 2048, 32, 32, 256, 64]
     - [1, 160, 2, 4, 60, 32, 31, 65, 64]
   shape_desc: "B,T,H,HV,K,BT, optional packed sequence lengths"
+
+rms_norm_dynamic_per_token_quant:
+  shapes:
+    - [1, 2048]
+    - [1, 4096]
+    - [1, 5120]
+    - [16, 2048]
+    - [64, 4096]
+    - [256, 5120]
+    - [1024, 4096]
+    - [4096, 2048]
+    - [8192, 4096]
+  shape_desc: "num_tokens, hidden_size"

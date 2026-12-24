@@ -128,6 +128,9 @@ def vocab_parallel_embedding(
         return torch.zeros(
             (*input_ids.shape, width), dtype=weight.dtype, device=weight.device
         )
+    added_count = added_vocab_end_index - added_vocab_start_index
+    if added_weight_start + added_count > weight.shape[0]:
+        raise ValueError("Vocabulary ranges and padding exceed available shard rows")
     result = torch.empty(
         (*input_ids.shape, width), dtype=weight.dtype, device=weight.device
     )
