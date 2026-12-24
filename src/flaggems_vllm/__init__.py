@@ -66,6 +66,7 @@ __all__ = [
     "lora_expand",
     "mamba_mixer2",
     "mamba_mixer2_forward",
+    "mhc_prenorm_gemm",
     "minimax_qknorm_rope_cache",
     "moe_permute",
     "moe_unpermute",

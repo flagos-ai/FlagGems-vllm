@@ -2575,6 +2575,18 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: mhc_prenorm_gemm
+  description: MetaX split-K mHC projection and squared norm with FP32 partial outputs.
+  for:
+  - vllm_metax.utils.deep_gemm.tf32_hc_prenorm_gemm
+  labels:
+  - fused
+  - vLLM
+  - DeepSeekV4
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: mhc_shifted_post_pre
   description: 'DSV4.1 shifted mHC boundary: applies the previous sublayer''s post/comb
 
