@@ -27,11 +27,7 @@ from baseline import chunk_gla_fwd_o_gk as workload
 # (matching test_recompute_w_u_fwd.py / test_chunk_kda.py): on Ascend it
 # targets CUDA rather than NPU, and on non-NVIDIA backends its autotuned dense
 # path can miscompile.
-_NATIVE_OP = (
-    workload.native(vendor=flaggems_vllm.vendor_name)
-    if flaggems_vllm.vendor_name == "nvidia"
-    else None
-)
+_NATIVE_OP = workload.native() if flaggems_vllm.vendor_name == "nvidia" else None
 
 
 def build_inputs(

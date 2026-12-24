@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Direct vLLM / vllm-ascend baseline contract for KDA ``chunk_gla_fwd_o_gk``."""
+"""Direct NVIDIA vLLM baseline contract for KDA ``chunk_gla_fwd_o_gk``."""
 
 import importlib
 import inspect
@@ -25,26 +25,14 @@ IS_INPLACE = True
 NATIVE_UNAVAILABLE_REASON = None
 
 
-def native(vendor=None):
-    """Resolve the native vLLM / vllm-ascend KDA kernel; return None if absent."""
+def native():
+    """Resolve the native NVIDIA vLLM KDA kernel; return None if absent."""
     global NATIVE_UNAVAILABLE_REASON
-    if vendor is None:
-        try:
-            import flaggems_vllm
-
-            vendor = flaggems_vllm.vendor_name
-        except Exception:
-            vendor = None
-
-    if vendor == "ascend":
-        # Never fall through to CUDA vllm.* Triton kernels on Ascend.
-        modules = ("vllm_ascend.ops.triton.kda.kda",)
-    else:
-        modules = (
-            "vllm.models.glm5next.nvidia.ops.third_party.kda.kernels",
-            "vllm.model_executor.layers.fla.ops.kda",
-            "vllm.third_party.flash_linear_attention.ops.kda",
-        )
+    modules = (
+        "vllm.models.glm5next.nvidia.ops.third_party.kda.kernels",
+        "vllm.model_executor.layers.fla.ops.kda",
+        "vllm.third_party.flash_linear_attention.ops.kda",
+    )
 
     misses = []
     for mod_path in modules:
@@ -53,7 +41,7 @@ def native(vendor=None):
             op = getattr(mod, OP_NAME, None)
             if callable(op):
                 source = getattr(inspect.unwrap(op), "__module__", "")
-                if source.startswith("flaggems_vllm."):
+                if not source.startswith("vllm."):
                     misses.append(f"{mod_path}.{OP_NAME} redirected to {source}")
                     continue
                 NATIVE_UNAVAILABLE_REASON = None

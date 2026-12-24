@@ -259,20 +259,6 @@ def _packed_sequence_bounds(offsets, tokens, chunk, block: tl.constexpr):
 
 
 @triton.jit
-def _short_packed_bounds(
-    offsets, tokens, owner, count: tl.constexpr, tile: tl.constexpr
-):
-    seq = tl.arange(0, tile)
-    starts = tl.load(offsets + seq, seq < count, other=0)
-    ends = tl.load(offsets + seq + 1, seq < count, other=0)
-    start = tl.load(offsets + owner)
-    end = tl.load(offsets + owner + 1)
-    packed_chunk = tl.sum(((seq < owner) & (ends > starts)).to(tl.int32), 0)
-    valid = (start >= 0) & (end > start) & (end <= tokens)
-    return start.to(tl.int32), end.to(tl.int32), packed_chunk, valid
-
-
-@triton.jit
 def _inline_packed_bounds(
     offsets, token_count, chunk, N: tl.constexpr, BT: tl.constexpr = 64
 ):

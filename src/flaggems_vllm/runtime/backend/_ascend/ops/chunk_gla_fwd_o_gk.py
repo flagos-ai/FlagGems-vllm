@@ -14,8 +14,8 @@
 """Ascend 910B / 910C FlagTree ``chunk_gla_fwd_o_gk`` (with optional L2 bypass).
 
 Fast path (``BT=64, K=V=128, H%4==0, B=1``):
-  - 20-core (910B) / 24-core (910C) persistent Cube/Vector split via ``tle.scope``
-    and ``tle.dsa.ascend.sub_vec_id()``
+  - Persistent Cube/Vector split via ``tle.scope`` and
+    ``tle.dsa.ascend.sub_vec_id()`` (``num_vectorcore // 2`` CV blocks)
   - 4-head contiguous block loads with rotated chunk-head scheduling
   - Reuses output buffer ``o`` for one-way ``qg`` L2 handoff and a tiny 2-slot
     per-core L2-resident ring buffer (<= 1.5 MiB) for causally masked ``A`` with

@@ -13,11 +13,31 @@
 # limitations under the License.
 """Benchmark suite for ``flaggems_vllm.chunk_gla_fwd_o_gk``."""
 
+import importlib
+import inspect
+
 import pytest
 
 import flaggems_vllm as gems
 from baseline import chunk_gla_fwd_o_gk as workload
 from benchmark.base import Benchmark
+
+
+def _resolve_native_op():
+    """Resolve the vendor-native baseline callable, or return None if absent."""
+    if gems.vendor_name == "ascend":
+        # Never fall through to CUDA vllm.* Triton kernels on Ascend.
+        try:
+            mod = importlib.import_module("vllm_ascend.ops.triton.kda.kda")
+            op = getattr(mod, workload.OP_NAME, None)
+            if callable(op):
+                source = getattr(inspect.unwrap(op), "__module__", "")
+                if not source.startswith("flaggems_vllm."):
+                    return op
+        except Exception:
+            return None
+        return None
+    return workload.native()
 
 
 class ChunkGLAFwdOGKBenchmark(Benchmark):
@@ -68,7 +88,7 @@ class ChunkGLAFwdOGKBenchmark(Benchmark):
 def test_chunk_gla_fwd_o_gk_perf():
     bench = ChunkGLAFwdOGKBenchmark(
         op_name=workload.OP_NAME,
-        torch_op=workload.native(vendor=gems.vendor_name),
+        torch_op=_resolve_native_op(),
     )
     bench.set_gems(gems.chunk_gla_fwd_o_gk)
     bench.run()
