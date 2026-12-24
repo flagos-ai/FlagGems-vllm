@@ -36,6 +36,7 @@ import triton.language as tl
 import flaggems_vllm
 from flaggems_vllm.ops.FLA.chunk_gla import chunk_gla
 from flaggems_vllm.ops.FLA.index import prepare_chunk_indices as _prepare_chunk_indices
+from tests import conftest as cfg
 
 
 # --- From fla/ops/utils/op.py: exp ---
@@ -930,19 +931,26 @@ def _assert_close(name, actual, expected, ratio, err_atol=1e-6):
     assert error_rate < ratio, f"{name}: diff: {abs_atol:.6f} ratio: {error_rate:.6f}"
 
 
+_CHUNK_CASES = (
+    [(1, 63, 1, 64, 1.0, torch.float16)]
+    if cfg.QUICK_MODE
+    else [
+        (1, 63, 1, 64, 1.0, torch.float16),
+        (2, 1024, 4, 60, 1.0, torch.float16),
+        (2, 1024, 8, 128, 0.1, torch.float16),
+        (2, 1024, 8, 128, 1.0, torch.float16),
+        (2, 1024, 8, 128, 10.0, torch.float16),
+        (4, 2048, 8, 64, 1.0, torch.float16),
+    ]
+)
+
+
 @requires_cuda
 @pytest.mark.parametrize(
     ("B", "T", "H", "D", "gate_logit_normalizer", "dtype"),
     [
         pytest.param(*c, id="B{}-T{}-H{}-D{}-gate_logit_normalizer{}-{}".format(*c))
-        for c in [
-            (1, 63, 1, 64, 1.0, torch.float16),
-            (2, 1024, 4, 60, 1.0, torch.float16),
-            (2, 1024, 8, 128, 0.1, torch.float16),
-            (2, 1024, 8, 128, 1.0, torch.float16),
-            (2, 1024, 8, 128, 10.0, torch.float16),
-            (4, 2048, 8, 64, 1.0, torch.float16),
-        ]
+        for c in _CHUNK_CASES
     ],
 )
 def test_chunk(B, T, H, D, dtype, gate_logit_normalizer):
@@ -997,15 +1005,22 @@ def test_chunk(B, T, H, D, dtype, gate_logit_normalizer):
     _assert_close("dh0", ref_dh0, tri_dh0, 0.005)
 
 
+_STATE_V_FIRST_CASES = (
+    [(2, 256, 4, 64, torch.float16)]
+    if cfg.QUICK_MODE
+    else [
+        (2, 256, 4, 64, torch.float),
+        (2, 1024, 4, 128, torch.float16),
+    ]
+)
+
+
 @requires_cuda
 @pytest.mark.parametrize(
     ("B", "T", "H", "D", "dtype"),
     [
         pytest.param(*c, id="B{}-T{}-H{}-D{}-{}".format(*c))
-        for c in [
-            (2, 256, 4, 64, torch.float),
-            (2, 1024, 4, 128, torch.float16),
-        ]
+        for c in _STATE_V_FIRST_CASES
     ],
 )
 def test_chunk_state_v_first(B, T, H, D, dtype):
@@ -1054,17 +1069,21 @@ def test_chunk_state_v_first(B, T, H, D, dtype):
     _assert_close("dh0", ref_dh0, tri_dh0.transpose(-1, -2), 0.005)
 
 
+_VARLEN_CASES = (
+    [(4, 64, [0, 15], torch.float16)]
+    if cfg.QUICK_MODE
+    else [
+        (4, 64, [0, 15], torch.float16),
+        (4, 64, [0, 256, 500, 1000], torch.float16),
+        (4, 100, [0, 15, 100, 300, 1200, 2000], torch.float16),
+    ]
+)
+
+
 @requires_cuda
 @pytest.mark.parametrize(
     ("H", "D", "cu_seqlens", "dtype"),
-    [
-        pytest.param(*c, id="H{}-D{}-cu_seqlens{}-{}".format(*c))
-        for c in [
-            (4, 64, [0, 15], torch.float16),
-            (4, 64, [0, 256, 500, 1000], torch.float16),
-            (4, 100, [0, 15, 100, 300, 1200, 2000], torch.float16),
-        ]
-    ],
+    [pytest.param(*c, id="H{}-D{}-cu_seqlens{}-{}".format(*c)) for c in _VARLEN_CASES],
 )
 def test_chunk_varlen(H, D, cu_seqlens, dtype):
     torch.manual_seed(42)

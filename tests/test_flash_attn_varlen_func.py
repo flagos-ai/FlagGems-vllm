@@ -21,6 +21,7 @@ import torch
 import flaggems_vllm
 
 from . import accuracy_utils as utils
+from . import conftest as cfg
 
 device = flaggems_vllm.device
 vendor_name = flaggems_vllm.vendor_name
@@ -159,14 +160,25 @@ def make_paged_kv_cache(
 @pytest.mark.flash_attn_varlen_func
 @pytest.mark.skipif(vendor_name == "kunlunxin", reason="Issue #2815: Not supported")
 @pytest.mark.parametrize("seq_lens", [[(1, 1328), (5, 18), (129, 463)]])
-@pytest.mark.parametrize("num_heads", [(4, 4), (8, 2), (16, 2)])
-@pytest.mark.parametrize("head_size", [128, 192, 256])
+@pytest.mark.parametrize(
+    "num_heads", [(8, 2)] if cfg.QUICK_MODE else [(4, 4), (8, 2), (16, 2)]
+)
+@pytest.mark.parametrize("head_size", [128, 256] if cfg.QUICK_MODE else [128, 192, 256])
 @pytest.mark.parametrize("block_size", [PAGED_BLOCK_SIZE])
 @pytest.mark.parametrize("sliding_window", [None])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("alibi", [False, True])
-@pytest.mark.parametrize("soft_cap", [None, 10.0, 50.0])
-@pytest.mark.parametrize("num_blocks", [LARGE_PAGED_NUM_BLOCKS, SMALL_PAGED_NUM_BLOCKS])
+@pytest.mark.parametrize(
+    "dtype", [torch.float16] if cfg.QUICK_MODE else [torch.float16, torch.bfloat16]
+)
+@pytest.mark.parametrize("alibi", [False] if cfg.QUICK_MODE else [False, True])
+@pytest.mark.parametrize("soft_cap", [None] if cfg.QUICK_MODE else [None, 10.0, 50.0])
+@pytest.mark.parametrize(
+    "num_blocks",
+    (
+        [SMALL_PAGED_NUM_BLOCKS]
+        if cfg.QUICK_MODE
+        else [LARGE_PAGED_NUM_BLOCKS, SMALL_PAGED_NUM_BLOCKS]
+    ),
+)
 # Hopper runs FA3 for optimize_init=False and the FA2 flash_attn_varlen_opt_func
 # for optimize_init=True, so both implementations stay covered.
 @pytest.mark.parametrize("optimize_init", OPTIMIZE_INIT_CASES)
@@ -317,14 +329,18 @@ def test_flash_attn_varlen_func(
 
 @pytest.mark.flash_attn_varlen_func
 @pytest.mark.skipif(vendor_name == "kunlunxin", reason="Issue #2815: Not supported")
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "dtype", [torch.float16] if cfg.QUICK_MODE else [torch.float16, torch.bfloat16]
+)
 # flash_attn_varlen_opt_func only supports fa_version=2.
 @pytest.mark.parametrize(
     "optimize_init, fa_version",
     [(optimize_init, 2) for optimize_init in OPTIMIZE_INIT_CASES]
     + ([(False, 3)] if IS_HOPPER else []),
 )
-@pytest.mark.parametrize("layout", ["interleaved", "padded"])
+@pytest.mark.parametrize(
+    "layout", ["padded"] if cfg.QUICK_MODE else ["interleaved", "padded"]
+)
 @torch.inference_mode()
 def test_flash_attn_varlen_func_noncontiguous_kv_cache(
     dtype: torch.dtype,
@@ -424,8 +440,10 @@ def test_flash_attn_varlen_func_noncontiguous_kv_cache(
 @pytest.mark.parametrize("head_size", [128])
 @pytest.mark.parametrize("block_size", [PAGED_BLOCK_SIZE])
 @pytest.mark.parametrize("sliding_window", [None])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("soft_cap", [None, 10.0])
+@pytest.mark.parametrize(
+    "dtype", [torch.float16] if cfg.QUICK_MODE else [torch.float16, torch.bfloat16]
+)
+@pytest.mark.parametrize("soft_cap", [None] if cfg.QUICK_MODE else [None, 10.0])
 @pytest.mark.parametrize("num_blocks", [SMALL_PAGED_NUM_BLOCKS])
 @torch.inference_mode()
 def test_flash_attn_varlen_func_swap_qg(
