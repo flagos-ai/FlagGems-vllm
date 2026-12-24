@@ -784,6 +784,16 @@ swiglu:
     - [15000, 2048]
   shape_desc: "M, 2H (last dim is split in half)"
 
+silu_and_mul_dynamic_int8_quant:
+  shapes:
+    - [69, 256]
+    - [69, 2304]
+    - [451, 256]
+    - [451, 2304]
+    - [2048, 256]
+    - [2048, 2304]
+  shape_desc: "tokens, width of one SwiGLU projection"
+
 bmm_w8a8:
   shapes:
     - [1, 33, 65, 129]
@@ -1463,6 +1473,18 @@ fused_marlin_moe_w8a16:
     - [64, 256, 4096, 2048, 6]
     - [256, 256, 4096, 2048, 6]
     - [1024, 256, 4096, 2048, 6]
+
+fused_kda_gate:
+  shape_desc: "tokens, heads, head_dim"
+  shapes:
+    - [1, 16, 128]
+    - [2, 16, 128]
+    - [128, 16, 128]
+    - [129, 16, 128]
+    - [257, 16, 128]
+    - [1024, 16, 128]
+    - [1025, 16, 128]
+    - [2048, 16, 128]
 
 fused_kda_gate_chunk_cumsum:
   shape_desc: "tokens, heads, head_dim, sequence_lengths..."

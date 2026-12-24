@@ -9,7 +9,8 @@ from benchmark import test_fused_minimax_m3_qknorm_rope_kv_insert as minimax_ben
 pytestmark = [
     pytest.mark.fused_minimax_m3_qknorm_rope_kv_insert,
     pytest.mark.skipif(
-        flaggems_vllm.device not in ("cuda", "npu", "musa"),
+        flaggems_vllm.device not in ("cuda", "npu", "musa")
+        and flaggems_vllm.vendor_name != "enflame",
         reason="CUDA, Ascend NPU or MUSA required",
     ),
 ]

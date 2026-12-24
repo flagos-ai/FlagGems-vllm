@@ -18,9 +18,12 @@ import torch
 import flaggems_vllm
 
 pytestmark = pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "metax"
-    or not torch.cuda.is_available()
-    or torch.cuda.get_device_name() != "MetaX C550",
+    flaggems_vllm.vendor_name != "enflame"
+    and (
+        flaggems_vllm.vendor_name != "metax"
+        or not torch.cuda.is_available()
+        or torch.cuda.get_device_name() != "MetaX C550"
+    ),
     reason="requires MetaX C550",
 )
 

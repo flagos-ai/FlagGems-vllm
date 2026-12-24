@@ -44,7 +44,10 @@ def _input(rows, width, seed):
 
 
 @pytest.mark.silu_and_mul_dynamic_int8_quant
-@pytest.mark.skipif(not _METAX, reason="requires a MetaX GPU")
+@pytest.mark.skipif(
+    not _METAX and flaggems_vllm.vendor_name != "enflame",
+    reason="requires a MetaX GPU",
+)
 @pytest.mark.parametrize(
     "rows,width",
     [(1, 1), (7, 257), (69, 256), (451, 2304), (2048, 2304), (17, 4096)],
@@ -75,7 +78,10 @@ def test_silu_and_mul_dynamic_int8_quant_overflow_endpoints():
 
 
 @pytest.mark.silu_and_mul_dynamic_int8_quant
-@pytest.mark.skipif(not _METAX, reason="requires a MetaX GPU")
+@pytest.mark.skipif(
+    not _METAX and flaggems_vllm.vendor_name != "enflame",
+    reason="requires a MetaX GPU",
+)
 def test_silu_and_mul_dynamic_int8_quant_graph():
     gate_up = _input(69, 2304, 42)
     flaggems_vllm.silu_and_mul_dynamic_int8_quant(gate_up)
@@ -92,7 +98,10 @@ def test_silu_and_mul_dynamic_int8_quant_graph():
 
 
 @pytest.mark.silu_and_mul_dynamic_int8_quant
-@pytest.mark.skipif(not _METAX, reason="requires a MetaX GPU")
+@pytest.mark.skipif(
+    not _METAX and flaggems_vllm.vendor_name != "enflame",
+    reason="requires a MetaX GPU",
+)
 def test_silu_and_mul_dynamic_int8_quant_empty_and_invalid():
     quantize = flaggems_vllm.silu_and_mul_dynamic_int8_quant
     gate_up = torch.empty((0, 512), dtype=torch.bfloat16, device="cuda")
@@ -112,7 +121,10 @@ def test_silu_and_mul_dynamic_int8_quant_empty_and_invalid():
 
 
 @pytest.mark.silu_and_mul_dynamic_int8_quant
-@pytest.mark.skipif(flaggems_vllm.vendor_name == "metax", reason="requires non-MetaX")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name in ("metax", "enflame"),
+    reason="requires non-MetaX",
+)
 def test_silu_and_mul_dynamic_int8_quant_unsupported_backend():
     gate_up = torch.empty((1, 512), dtype=torch.bfloat16)
     with pytest.raises(NotImplementedError, match="MetaX"):

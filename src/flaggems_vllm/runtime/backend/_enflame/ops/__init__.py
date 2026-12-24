@@ -77,6 +77,7 @@ from flaggems_vllm.runtime.backend._enflame.ops.beam_search_score import (  # no
 )
 from flaggems_vllm.runtime.backend._enflame.ops.bf16_paged_mqa_logits import (  # noqa: E402
     bf16_paged_mqa_logits,
+    bf16_paged_mqa_prefill_logits,
 )
 from flaggems_vllm.runtime.backend._enflame.ops.batch_shard import (  # noqa: E402
     gather_sampler_output,
@@ -99,6 +100,9 @@ from flaggems_vllm.runtime.backend._enflame.ops.concat_and_cache_mla import (  #
 )
 from flaggems_vllm.runtime.backend._enflame.ops.concat_mla_q import (  # noqa: E402
     concat_mla_q,
+)
+from flaggems_vllm.runtime.backend._enflame.ops.convert_fp8 import (  # noqa: E402
+    convert_fp8,
 )
 from flaggems_vllm.runtime.backend._enflame.ops.compressor import (  # noqa: E402
     build_compressor_metadata,
@@ -308,6 +312,9 @@ from flaggems_vllm.runtime.backend._enflame.ops.gather_conv_state import (  # no
 from flaggems_vllm.runtime.backend._enflame.ops.gate_sigmoid_mul import (  # noqa: E402
     gate_sigmoid_mul,
 )
+from flaggems_vllm.runtime.backend._enflame.ops.gemma4_fused_routing_kernel_triton import (  # noqa: E402
+    gemma4_fused_routing_kernel_triton,
+)
 from flaggems_vllm.runtime.backend._enflame.ops.gemma_rms_norm import (  # noqa: E402
     gemma_rms_norm,
 )
@@ -316,6 +323,9 @@ from flaggems_vllm.runtime.backend._enflame.ops.group_list_cumsum import (  # no
 )
 from flaggems_vllm.runtime.backend._enflame.ops.grouped_gemma_rmsnorm import (  # noqa: E402
     grouped_gemma_rmsnorm,
+)
+from flaggems_vllm.runtime.backend._enflame.ops.grouped_matmul import (  # noqa: E402
+    grouped_matmul,
 )
 from flaggems_vllm.runtime.backend._enflame.ops.grouped_topk import (  # noqa: E402
     grouped_topk,
@@ -405,6 +415,9 @@ from flaggems_vllm.runtime.backend._enflame.ops.minimax_m3_sparse_attn import ( 
 from flaggems_vllm.runtime.backend._enflame.ops.minimax_qknorm_rope_cache import (  # noqa: E402
     minimax_qknorm_rope_cache,
 )
+from flaggems_vllm.runtime.backend._enflame.ops.mla_prefill import (  # noqa: E402
+    mla_prefill,
+)
 from flaggems_vllm.runtime.backend._enflame.ops.moe_align_block_size import (  # noqa: E402
     moe_align_block_size,
     moe_align_block_size_no_tle,
@@ -478,9 +491,15 @@ from flaggems_vllm.runtime.backend._enflame.ops.silu_and_mul import (  # noqa: E
     silu_and_mul,
     silu_and_mul_out,
 )
+from flaggems_vllm.runtime.backend._enflame.ops.silu_and_mul_dynamic_int8_quant import (  # noqa: E402
+    silu_and_mul_dynamic_int8_quant,
+)
 from flaggems_vllm.runtime.backend._enflame.ops.silu_and_mul_quant import (  # noqa: E402
     silu_and_mul_quant,
     silu_and_mul_quant_out,
+)
+from flaggems_vllm.runtime.backend._enflame.ops.silu_mul_per_token_group_quant_fp8_colmajor import (  # noqa: E402
+    silu_mul_per_token_group_quant_fp8_colmajor,
 )
 from flaggems_vllm.runtime.backend._enflame.ops.silu_and_mul_with_clamp import (  # noqa: E402
     silu_and_mul_with_clamp,
@@ -618,6 +637,10 @@ from flaggems_vllm.runtime.backend._enflame.ops.kpool_state_compress import (  #
 from flaggems_vllm.runtime.backend._enflame.ops.kv_rmsnorm_rope_cache import (  # noqa: E402
     kv_rmsnorm_rope_cache,
 )
+from flaggems_vllm.runtime.backend._enflame.ops.lightning_attention import (  # noqa: E402
+    lightning_attention,
+    lightning_attention_decode,
+)
 from flaggems_vllm.runtime.backend._enflame.ops.lightning_indexer import (  # noqa: E402
     lightning_indexer,
 )
@@ -649,6 +672,9 @@ from flaggems_vllm.runtime.backend._enflame.ops.mhc_with_norm import (  # noqa: 
 from flaggems_vllm.runtime.backend._enflame.ops.paged_kv_block_gather import (  # noqa: E402
     paged_kv_block_gather,
 )
+from flaggems_vllm.runtime.backend._enflame.ops.paged_kv_block_gather_packed import (  # noqa: E402
+    paged_kv_block_gather_packed,
+)
 from flaggems_vllm.runtime.backend._enflame.ops.paged_mqa import (  # noqa: E402
     paged_mqa_logits,
 )
@@ -671,6 +697,9 @@ from flaggems_vllm.runtime.backend._enflame.ops.topk_sigmoid import (  # noqa: E
 from flaggems_vllm.runtime.backend._enflame.ops.vit_attention import (  # noqa: E402
     vision_flash_attn_varlen,
     vit_flash_attn_wrapper,
+)
+from flaggems_vllm.runtime.backend._enflame.ops.vocab_parallel_embedding import (  # noqa: E402
+    vocab_parallel_embedding,
 )
 from flaggems_vllm.runtime.backend._enflame.ops.w8a8_block_fp8_matmul import (  # noqa: E402
     w8a8_block_fp8_matmul,
@@ -723,6 +752,7 @@ __all__ = [
     "beam_search_score",
     "beam_search_score_",
     "bf16_paged_mqa_logits",
+    "bf16_paged_mqa_prefill_logits",
     "bincount",
     "bmm_w8a8_int8",
     "bucket_sort_topk",
@@ -753,6 +783,7 @@ __all__ = [
     "concat_mla_q",
     "concat_query",
     "contiguous_copy",
+    "convert_fp8",
     "cooperative_topk",
     "copy_to",
     "cp_gather_indexer_k_quant_cache",
@@ -830,10 +861,12 @@ __all__ = [
     "gdn_w8a16",
     "geglu",
     "gelu_and_mul",
+    "gemma4_fused_routing_kernel_triton",
     "gemma_rms_norm",
     "get_moe_permute_scratch",
     "group_list_cumsum",
     "grouped_gemma_rmsnorm",
+    "grouped_matmul",
     "grouped_topk",
     "gumbel_sample",
     "hadamard128",
@@ -859,6 +892,8 @@ __all__ = [
     "kpool_seed_tail_cache",
     "kpool_state_compress",
     "kv_rmsnorm_rope_cache",
+    "lightning_attention",
+    "lightning_attention_decode",
     "lightning_indexer",
     "lora_shrink",
     "mamba_mixer2",
@@ -880,6 +915,7 @@ __all__ = [
     "minimax_m3_sparse_attn_decode",
     "minimax_qknorm_rope_cache",
     "MixLayout",
+    "mla_prefill",
     "moe_align_block_size",
     "moe_align_block_size_no_tle",
     "moe_align_block_size_triton",
@@ -896,6 +932,7 @@ __all__ = [
     "pad_attention_heads",
     "pad_trailing_draft_slots",
     "paged_kv_block_gather",
+    "paged_kv_block_gather_packed",
     "paged_mqa_logits",
     "paged_scatter_triton",
     "parallel_nsa",
@@ -951,11 +988,13 @@ __all__ = [
     "scatter_kda_state",
     "scatter_state_rows",
     "silu_and_mul",
+    "silu_and_mul_dynamic_int8_quant",
     "silu_and_mul_out",
     "silu_and_mul_quant",
     "silu_and_mul_quant_out",
     "silu_and_mul_with_clamp",
     "silu_and_mul_with_clamp_out",
+    "silu_mul_per_token_group_quant_fp8_colmajor",
     "sinkhorn_forward",
     "skip_layer_norm",
     "sparse_attn_sharedkv",
@@ -986,6 +1025,7 @@ __all__ = [
     "v2_penalty_bincount",
     "vision_flash_attn_varlen",
     "vit_flash_attn_wrapper",
+    "vocab_parallel_embedding",
     "w8a8_block_fp8_matmul",
     "w8a8_block_matmul",
     "weight_norm",

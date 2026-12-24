@@ -45,6 +45,7 @@ class Gemma4RoutingBenchmark(base.Benchmark):
 @pytest.mark.gemma4_fused_routing_kernel_triton
 @pytest.mark.skipif(
     flaggems_vllm.vendor_name != "ascend"
+    and flaggems_vllm.vendor_name != "enflame"
     and (flaggems_vllm.device != "cuda" or not torch.cuda.is_available()),
     reason="requires Ascend or CUDA-compatible tensors",
 )

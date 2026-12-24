@@ -50,7 +50,7 @@ class ParallelVocabBenchmark(base.Benchmark):
 
 @pytest.mark.vocab_parallel_embedding
 def test_vocab_parallel_embedding():
-    if (
+    if flaggems_vllm.vendor_name != "enflame" and (
         flaggems_vllm.vendor_name != "metax"
         or not torch.cuda.is_available()
         or torch.cuda.get_device_name() != "MetaX C550"
