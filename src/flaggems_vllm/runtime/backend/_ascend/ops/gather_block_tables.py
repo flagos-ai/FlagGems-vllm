@@ -28,31 +28,31 @@ from __future__ import annotations
 
 import logging
 import operator
+from collections import OrderedDict
 
 import torch
 import triton
 import triton.language as tl
 
 from flaggems_vllm.runtime import torch_device_fn
-
-try:
-    import torch_npu
-
-    _GET_RAW_STREAM = getattr(
-        torch_npu._C, "_npu_getCurrentRawStreamNoWait", None
-    ) or getattr(torch_npu._C, "_npu_getCurrentRawStream", None)
-except (ImportError, AttributeError):
-    _GET_RAW_STREAM = None
-
-try:
-    from torch._C._dynamo.guards import TensorGuards as _TensorGuards
-except (ImportError, AttributeError):  # pragma: no cover - depends on torch build
-    _TensorGuards = None
+from flaggems_vllm.runtime.backend._ascend.ops._compiled_launch import (
+    GET_RAW_STREAM_NO_WAIT,
+    USE_BOUND_LAUNCH,
+    NPULauncher,
+)
+from flaggems_vllm.runtime.backend._ascend.ops._compiled_launch import (
+    TensorGuards as _TensorGuards,
+)
+from flaggems_vllm.runtime.backend._ascend.ops._compiled_launch import (
+    address_type,
+    hooks_idle,
+    mark_profiler_registered,
+)
 
 logger = logging.getLogger(__name__)
 
 _TENSOR_TYPE = torch.Tensor
-_COMPILED_CACHE: dict[tuple, tuple] = {}
+_COMPILED_CACHE: OrderedDict[tuple, tuple] = OrderedDict()
 _CACHE_LIMIT = 256
 # Last validated metadata descriptor:
 # (has_computed, guard_check, num_reqs, num_groups, blocks_stride0, dev_idx, device)
@@ -151,12 +151,9 @@ def _select_block_size(max_num_blocks_hint: int) -> int:
 
 def _launch(kernel, grid: tuple[int, int], args: tuple, dev_idx: int) -> None:
     """Launch through a cached CompiledKernel, skipping the Triton binder."""
-    knobs = getattr(triton, "knobs", None)
-    enter_hook = getattr(knobs.runtime, "launch_enter_hook", None) if knobs else None
-    exit_hook = getattr(knobs.runtime, "launch_exit_hook", None) if knobs else None
     if (
-        bool(getattr(enter_hook, "calls", enter_hook))
-        or bool(getattr(exit_hook, "calls", exit_hook))
+        not USE_BOUND_LAUNCH
+        or not hooks_idle()
         or torch.autograd._profiler_enabled()  # allow-torch-compute: profiler state
     ):
         kernel[grid](*args)
@@ -183,28 +180,24 @@ def _launch(kernel, grid: tuple[int, int], args: tuple, dev_idx: int) -> None:
         kernel[grid](*args)
         return
 
-    p_idx = idx_mapping.data_ptr()
-    p_src = src_block_table_ptrs.data_ptr()
-    p_dst = dst_block_table_ptrs.data_ptr()
-    p_strides = block_table_strides.data_ptr()
-    p_blocks = num_blocks.data_ptr()
-    p_computed = computed_ptr.data_ptr()
-    p_reach = sliding_window_reach.data_ptr()
-    p_sizes = block_sizes.data_ptr()
+    tensors = (
+        idx_mapping,
+        src_block_table_ptrs,
+        dst_block_table_ptrs,
+        block_table_strides,
+        num_blocks,
+        computed_ptr,
+        sliding_window_reach,
+        block_sizes,
+    )
+    ptrs = tuple(tensor.data_ptr() for tensor in tensors)
 
     # Validation fixes every tensor dtype except idx_mapping. Triton's Ascend
     # backend specializes each pointer only on 16-byte alignment, so encode
     # that as a bitmask instead of rebuilding the full JIT specialization.
-    align_mask = (
-        (int(p_idx & 15 == 0))
-        | (int(p_src & 15 == 0) << 1)
-        | (int(p_dst & 15 == 0) << 2)
-        | (int(p_strides & 15 == 0) << 3)
-        | (int(p_blocks & 15 == 0) << 4)
-        | (int(p_computed & 15 == 0) << 5)
-        | (int(p_reach & 15 == 0) << 6)
-        | (int(p_sizes & 15 == 0) << 7)
-    )
+    align_mask = 0
+    for index, ptr in enumerate(ptrs):
+        align_mask |= int((ptr & 15) == 0) << index
     key = (
         id(kernel),
         dev_idx,
@@ -215,41 +208,53 @@ def _launch(kernel, grid: tuple[int, int], args: tuple, dev_idx: int) -> None:
     )
 
     entry = _COMPILED_CACHE.get(key)
-    if entry is None:
-        compiled = kernel.warmup(*args, grid=grid)
-        compiled._init_handles()
-        run_fn = getattr(compiled, "run", None)
-        if run_fn is None:
-            run_fn = compiled._run
-        metadata = getattr(compiled, "metadata", None)
-        fast_ok = not (
-            getattr(run_fn, "compile_only", False)
-            or getattr(run_fn, "enable_msprof_register_tensor", False)
-            or getattr(metadata, "debug_enabled", False)
-        )
+    if entry is not None:
+        _COMPILED_CACHE.move_to_end(key)
+    else:
+        try:
+            compiled = kernel.warmup(*args, grid=grid)
+            backend = compiled.run
+            if type(backend) is not NPULauncher:
+                kernel[grid](*args)
+                return
+            metadata = getattr(compiled, "metadata", None)
+            if (
+                getattr(backend, "compile_only", False)
+                or getattr(backend, "enable_msprof_register_tensor", False)
+                or getattr(metadata, "debug_enabled", False)
+            ):
+                kernel[grid](*args)
+                return
+            entry = (
+                compiled,
+                backend.launch,
+                compiled.function,
+                compiled.packed_metadata,
+            )
+        except Exception:  # noqa: BLE001 - the fast path must never break the op
+            kernel[grid](*args)
+            return
         if len(_COMPILED_CACHE) >= _CACHE_LIMIT:
-            _COMPILED_CACHE.clear()
-        entry = (
-            compiled,
-            run_fn,
-            compiled.function,
-            compiled.packed_metadata,
-            fast_ok,
-        )
+            _COMPILED_CACHE.popitem(last=False)
         _COMPILED_CACHE[key] = entry
 
-    _, run_fn, function, packed, fast_ok = entry
-    if not fast_ok:
-        kernel[grid](*args)
-        return
-    if _GET_RAW_STREAM is not None:
-        stream = _GET_RAW_STREAM(dev_idx)
+    _, vendor_launch, function, packed = entry
+    if GET_RAW_STREAM_NO_WAIT is not None:
+        stream = GET_RAW_STREAM_NO_WAIT(dev_idx)
     else:
         stream = torch_device_fn.current_stream(dev_idx).npu_stream
-    # Pass raw addresses: NPULauncher accepts integer pointers directly and
-    # skips per-tensor extraction, matching the other Ascend fast-launch paths.
+    # Address wrappers expose size() for the Ascend profiler even when
+    # profiling starts after compilation; NPULauncher skips tensor extraction.
+    idx_arg = address_type(idx_mapping.shape)
+    src_arg = address_type(src_block_table_ptrs.shape)
+    dst_arg = address_type(dst_block_table_ptrs.shape)
+    strides_arg = address_type(block_table_strides.shape)
+    blocks_arg = address_type(num_blocks.shape)
+    computed_arg = address_type(computed_ptr.shape)
+    reach_arg = address_type(sliding_window_reach.shape)
+    sizes_arg = address_type(block_sizes.shape)
     try:
-        run_fn(
+        registered = vendor_launch(
             grid[0],
             grid[1],
             1,
@@ -259,19 +264,20 @@ def _launch(kernel, grid: tuple[int, int], args: tuple, dev_idx: int) -> None:
             None,
             None,
             None,
-            p_idx,
-            p_src,
-            p_dst,
-            p_strides,
-            p_blocks,
+            idx_arg(ptrs[0]),
+            src_arg(ptrs[1]),
+            dst_arg(ptrs[2]),
+            strides_arg(ptrs[3]),
+            blocks_arg(ptrs[4]),
             num_blocks_stride,
             num_reqs,
-            p_computed,
-            p_reach,
-            p_sizes,
+            computed_arg(ptrs[5]),
+            reach_arg(ptrs[6]),
+            sizes_arg(ptrs[7]),
             mask_sliding_window,
             block_size,
         )
+        mark_profiler_registered(registered)
     except Exception:  # noqa: BLE001 - a fast path must never break the op
         _COMPILED_CACHE.pop(key, None)
         kernel[grid](*args)
@@ -342,16 +348,22 @@ def _validate_inputs(
                     and type(sliding_window_reach) is _TENSOR_TYPE
                     and type(block_sizes) is _TENSOR_TYPE
                 )
-            if types_ok and record[1](*tensors):
-                return (
-                    record[2],
-                    record[3],
-                    record[4],
-                    record[5],
-                    record[6],
-                    num_reqs_padded,
-                    max_num_blocks_hint,
-                )
+            if types_ok:
+                try:
+                    guard_ok = record[1](*tensors)
+                except Exception:  # noqa: BLE001 - TensorGuards is a private API
+                    _LAST_VALID = None
+                else:
+                    if guard_ok:
+                        return (
+                            record[2],
+                            record[3],
+                            record[4],
+                            record[5],
+                            record[6],
+                            num_reqs_padded,
+                            max_num_blocks_hint,
+                        )
 
     if type(num_reqs_padded) is not int:
         num_reqs_padded = operator.index(num_reqs_padded)
