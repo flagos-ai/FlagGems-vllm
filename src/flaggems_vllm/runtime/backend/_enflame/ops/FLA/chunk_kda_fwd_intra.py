@@ -9,7 +9,9 @@ import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm.ops.FLA.index import prepare_chunk_indices
+from flaggems_vllm.runtime.backend._enflame.ops.FLA.chunk_indices import (
+    build_chunk_indices,
+)
 from flaggems_vllm.runtime.backend._enflame.ops.FLA.chunk_kda_scaled_dot_kkt_fwd import (
     chunk_kda_scaled_dot_kkt_fwd,
 )
@@ -65,8 +67,14 @@ def chunk_kda_fwd_intra(
     if not t:
         aqk = torch.empty((b, t, hv, chunk_size), device=q.device, dtype=q.dtype)
         return aqk, torch.empty_like(aqk)
+    # GCU: Triton reads int64 buffers with garbage values; normalize packed
+    # metadata to int32 once and reuse it across both kernels.
+    if cu_seqlens is not None and cu_seqlens.dtype == torch.int64:
+        cu_seqlens = cu_seqlens.to(torch.int32)
+    if chunk_indices is not None and chunk_indices.dtype == torch.int64:
+        chunk_indices = chunk_indices.to(torch.int32)
     if cu_seqlens is not None and chunk_indices is None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
+        chunk_indices = build_chunk_indices(cu_seqlens, chunk_size, t)
     q_exp = _expand_heads(q, hv)
     k_exp = _expand_heads(k, hv)
     a, aqk = chunk_kda_scaled_dot_kkt_fwd(
@@ -80,7 +88,12 @@ def chunk_kda_fwd_intra(
         chunk_size=chunk_size,
         output_dtype=torch.float32,
     )
-    inv = solve_tril(a, cu_seqlens=cu_seqlens, output_dtype=q.dtype)
+    inv = solve_tril(
+        a,
+        cu_seqlens=cu_seqlens,
+        output_dtype=q.dtype,
+        chunk_indices=chunk_indices,
+    )
     if aqk.dtype != q.dtype:
         out = torch.empty_like(aqk, dtype=q.dtype)
         grid = (min(triton.cdiv(aqk.numel(), 512), _GRID_X_MAX),)

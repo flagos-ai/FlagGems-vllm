@@ -38,8 +38,70 @@ from flaggems_vllm.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
+# GCU launch limits: grid.x <= 65535, grid.y <= 255, grid.z <= 255.
+_GRID_X_MAX = 65535
+_GRID_Y_MAX = 255
 
-@triton.jit
+
+def _launch_grid(total):
+    """Spread ``total`` flat program ids across the GCU grid-axis limits."""
+    if total <= _GRID_X_MAX:
+        return (total, 1, 1)
+    grid_y = triton.cdiv(total, _GRID_X_MAX)
+    if grid_y <= _GRID_Y_MAX:
+        return (triton.cdiv(total, grid_y), grid_y, 1)
+    grid_z = triton.cdiv(total, _GRID_X_MAX * _GRID_Y_MAX)
+    grid_y = triton.cdiv(total, _GRID_X_MAX * grid_z)
+    return (triton.cdiv(total, grid_y * grid_z), grid_y, grid_z)
+
+
+def _memory_span(tensor):
+    if tensor.numel() == 0:
+        return None
+    span = sum(
+        (size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride())
+    )
+    start = tensor.data_ptr()
+    return start, start + (span + 1) * tensor.element_size()
+
+
+def _validate_out(out, expected_shape, q, k, v, cu_seqlens_q, cu_seqlens_k):
+    if not isinstance(out, torch.Tensor):
+        raise TypeError("out must be a torch.Tensor")
+    if out.shape != expected_shape:
+        raise ValueError("out must have shape [total_q, num_heads, v_dim]")
+    if out.dtype != q.dtype:
+        raise ValueError("out must have the same dtype as q")
+    if out.device != q.device:
+        raise ValueError("out must be on the same device as q")
+    if out.layout != torch.strided:
+        raise NotImplementedError("out must be a strided tensor")
+    span = 1
+    for stride, size in sorted(zip(out.stride(), out.shape)):
+        if size <= 1:
+            continue
+        if stride < span:
+            raise ValueError("out must have a non-overlapping layout")
+        span += (size - 1) * stride
+    out_span = _memory_span(out)
+    if out_span is None:
+        return
+    inputs = (
+        ("q", q),
+        ("k", k),
+        ("v", v),
+        ("cu_seqlens_q", cu_seqlens_q),
+        ("cu_seqlens_k", cu_seqlens_k),
+    )
+    for name, tensor in inputs:
+        other_span = _memory_span(tensor)
+        if other_span is None:
+            continue
+        if out_span[0] < other_span[1] and other_span[0] < out_span[1]:
+            raise ValueError(f"out must not alias {name}")
+
+
+@triton.jit(do_not_specialize=["BATCH_N", "M_TILES"])
 def _mla_prefill_kernel(
     q_ptr,
     k_ptr,
@@ -48,6 +110,8 @@ def _mla_prefill_kernel(
     cu_q_ptr,
     cu_k_ptr,
     scale,
+    BATCH_N,
+    M_TILES,
     stride_qt,
     stride_qh,
     stride_qd,
@@ -69,9 +133,14 @@ def _mla_prefill_kernel(
     BLOCK_N: tl.constexpr,
     CAUSAL: tl.constexpr,
 ):
-    pid_m = tl.program_id(0)
-    batch = tl.program_id(1)
-    head = tl.program_id(2)
+    pid = tl.program_id(0)
+    pid += tl.program_id(1) * tl.num_programs(0)
+    pid += tl.program_id(2) * (tl.num_programs(0) * tl.num_programs(1))
+    if pid >= BATCH_N * M_TILES * H:
+        return
+    pid_m = pid % M_TILES
+    batch = (pid // M_TILES) % BATCH_N
+    head = pid // (BATCH_N * M_TILES)
 
     q_start = tl.load(cu_q_ptr + batch)
     q_end = tl.load(cu_q_ptr + batch + 1)
@@ -195,13 +264,24 @@ def mla_prefill(
     batch = cu_seqlens_q.numel() - 1
     if out is None:
         out = torch.empty((q.size(0), num_heads, v_dim), dtype=q.dtype, device=q.device)
-    if max_seqlen_q == 0 or q.size(0) == 0:
+    else:
+        _validate_out(
+            out,
+            (q.size(0), num_heads, v_dim),
+            q,
+            k,
+            v,
+            cu_seqlens_q,
+            cu_seqlens_k,
+        )
+    if max_seqlen_q == 0 or q.size(0) == 0 or batch <= 0:
         return out
 
     block_m = 16
     block_n = 32
     dqp = triton.next_power_of_2(qk_dim)
-    grid = (triton.cdiv(max_seqlen_q, block_m), batch, num_heads)
+    m_tiles = triton.cdiv(max_seqlen_q, block_m)
+    grid = _launch_grid(m_tiles * batch * num_heads)
     with torch_device_fn.device(q.device):
         _mla_prefill_kernel[grid](
             q,
@@ -211,6 +291,8 @@ def mla_prefill(
             cu_seqlens_q,
             cu_seqlens_k,
             scale,
+            batch,
+            m_tiles,
             q.stride(0),
             q.stride(1),
             q.stride(2),

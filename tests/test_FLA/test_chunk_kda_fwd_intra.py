@@ -137,6 +137,21 @@ def test_intra_reference(case, caplog):
 
 
 @pytest.mark.chunk_kda_fwd_intra
+@pytest.mark.parametrize("lengths", [[31, 65, 53], [64, 128], [64]])
+@torch.inference_mode()
+def test_intra_builds_packed_indices(lengths):
+    args, kwargs = make_inputs(1, sum(lengths), 2, 4, 128, torch.bfloat16, 64, lengths)
+    kwargs.pop("chunk_indices")
+    actual = gems.chunk_kda_fwd_intra(*args, **kwargs)
+    for out in actual:
+        assert out.shape == (1, sum(lengths), 4, 64)
+    reference_tiles(args, kwargs, actual)
+    repeated = gems.chunk_kda_fwd_intra(*args, **kwargs)
+    for a, c in zip(actual, repeated):
+        torch.testing.assert_close(a, c, atol=0, rtol=0)
+
+
+@pytest.mark.chunk_kda_fwd_intra
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.bfloat16])
 @torch.inference_mode()
 def test_intra_large_gate(dtype):
