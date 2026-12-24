@@ -33,6 +33,19 @@ device = runtime.device.name
 vendor_name = runtime.device.vendor_name
 runtime.replace_customized_ops(globals())
 
+# Enflame registers its combined implementation under the original decode name.
+if (
+    vendor_name == "enflame"
+    and "lightning_attention_decode" in globals()
+    and "linear_decode_forward" not in globals()
+):
+    from flaggems_vllm import ops as _ops
+
+    linear_decode_forward = lightning_attention_decode
+    _ops.linear_decode_forward = linear_decode_forward
+    if "linear_decode_forward" not in _ops.__all__:
+        _ops.__all__.append("linear_decode_forward")
+
 try:
     __version__ = _metadata_version("flaggems_vllm")
 except PackageNotFoundError:
@@ -67,6 +80,11 @@ __all__ = [
     "hc_silu",
     "insert_context_kv",
     *(("lightning_attention",) if "lightning_attention" in globals() else ()),
+    *(
+        ("lightning_attention_decode",)
+        if "lightning_attention_decode" in globals()
+        else ()
+    ),
     *(("linear_decode_forward",) if "linear_decode_forward" in globals() else ()),
     "lora_expand",
     "mamba_mixer2",

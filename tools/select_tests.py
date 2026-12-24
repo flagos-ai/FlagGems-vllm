@@ -110,10 +110,11 @@ THEAD_MEGAPREATTENTION_SOURCES = (
 )
 
 
-# Decode imports device and validation helpers from these backends' prefill
-# modules and reuses the prefill test inputs and benchmark timer.
+# Enflame implements both phases in one file. Other backends share helpers,
+# and decode reuses the prefill test inputs and benchmark timer.
 LIGHTNING_ATTENTION_SHARED_SOURCES = (
     "src/flaggems_vllm/runtime/backend/_ascend/ops/lightning_attention.py",
+    "src/flaggems_vllm/runtime/backend/_enflame/ops/lightning_attention.py",
     "src/flaggems_vllm/runtime/backend/_nvidia/hopper/ops/lightning_attention.py",
     "src/flaggems_vllm/runtime/backend/_thead/ops/lightning_attention.py",
     "tests/test_lightning_attention.py",

@@ -638,12 +638,10 @@ from flaggems_vllm.runtime.backend._enflame.ops.kv_rmsnorm_rope_cache import (  
 )
 from flaggems_vllm.runtime.backend._enflame.ops.lightning_attention import (  # noqa: E402
     lightning_attention,
+    lightning_attention_decode,
 )
 from flaggems_vllm.runtime.backend._enflame.ops.lightning_indexer import (  # noqa: E402
     lightning_indexer,
-)
-from flaggems_vllm.runtime.backend._enflame.ops.linear_decode_forward import (  # noqa: E402
-    linear_decode_forward,
 )
 from flaggems_vllm.runtime.backend._enflame.ops.logprob import (  # noqa: E402
     compute_topk_scores,
@@ -711,35 +709,6 @@ from flaggems_vllm.runtime.backend._enflame.ops.w8a8_block_matmul import (  # no
 from flaggems_vllm.runtime.backend._enflame.ops.watermark import (  # noqa: E402
     draft_watermarking_mask,
 )
-
-
-# Register both entries after the backend has loaded the two operator modules.
-def _install_lightning_attention():
-    import inspect
-
-    pkg = sys.modules.get("flaggems_vllm.ops")
-    if pkg is None:
-        return
-    for name, fn in (
-        ("lightning_attention", lightning_attention),
-        ("linear_decode_forward", linear_decode_forward),
-    ):
-        cur = getattr(pkg, name, None)
-        if cur is None or inspect.ismodule(cur):
-            setattr(pkg, name, fn)
-    names = getattr(pkg, "__all__", None)
-    if isinstance(names, list):
-        for name in ("lightning_attention", "linear_decode_forward"):
-            if name not in names:
-                names.append(name)
-
-
-try:
-    _install_lightning_attention()
-except Exception:
-    pass
-# The runtime registers every function left in this namespace as an operator.
-del _install_lightning_attention
 
 # GCU Triton casts and stores float8_e4m3fn bit-exactly (verified on L600;
 # see compiler_issues/triton_i64_narrow_load.md), but the generic
@@ -924,8 +893,8 @@ __all__ = [
     "kpool_state_compress",
     "kv_rmsnorm_rope_cache",
     "lightning_attention",
+    "lightning_attention_decode",
     "lightning_indexer",
-    "linear_decode_forward",
     "lora_shrink",
     "mamba_mixer2",
     "mamba_mixer2_forward",

@@ -63,6 +63,7 @@ class SelectTestsTest(TemporaryRepositoryTestCase):
                 )
 
         root = "src/flaggems_vllm/runtime/backend"
+        check(f"{root}/_enflame/ops/{prefill}.py", prefill, decode)
         for op in (prefill, decode):
             check(f"src/flaggems_vllm/ops/{op}.py", op)
             for backend in ("_hygon", "_metax", "_mthreads"):

@@ -139,7 +139,15 @@ def decode_reference(q, k, v, cache, slope, slots, dtype=torch.float32):
 
 @pytest.mark.linear_decode_forward
 def test_backend_exports():
-    assert_backend_export("linear_decode_forward")
+    fn = assert_backend_export("linear_decode_forward")
+    if flaggems_vllm.vendor_name == "enflame":
+        legacy = assert_backend_export("lightning_attention_decode")
+        assert fn is legacy
+        assert fn.__name__ == "lightning_attention_decode"
+        assert fn.__module__.endswith(".ops.lightning_attention")
+    else:
+        assert fn.__name__ == "linear_decode_forward"
+        assert fn.__module__.endswith(".ops.linear_decode_forward")
 
 
 @pytest.mark.linear_decode_forward

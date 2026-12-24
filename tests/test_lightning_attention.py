@@ -221,11 +221,10 @@ def assert_backend_export(name):
     vendor = flaggems_vllm.vendor_name
     fn = getattr(flaggems_vllm, name)
     assert callable(fn) and fn is getattr(flaggems_vllm.ops, name)
-    assert fn.__name__ == name
     assert fn.__module__.startswith(f"flaggems_vllm.runtime.backend._{vendor}.")
-    assert fn.__module__.endswith(f".ops.{name}")
     assert flaggems_vllm.__all__.count(name) == 1
     assert flaggems_vllm.ops.__all__.count(name) == 1
+    return fn
 
 
 def assert_distinct_cases(cases):
@@ -238,7 +237,9 @@ def assert_distinct_cases(cases):
 
 @pytest.mark.lightning_attention
 def test_backend_exports():
-    assert_backend_export("lightning_attention")
+    fn = assert_backend_export("lightning_attention")
+    assert fn.__name__ == "lightning_attention"
+    assert fn.__module__.endswith(".ops.lightning_attention")
 
 
 @pytest.mark.lightning_attention

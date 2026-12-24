@@ -18,6 +18,9 @@ import torch
 import triton
 import triton.language as tl
 
+# Enflame's combined module still imports the decode validator from here.
+from flaggems_vllm.ops.linear_decode_forward import _validate_decode  # noqa: F401
+
 # vLLM Lightning Attention contract: emit one FP32 state snapshot before each
 # 256-token block plus the final tail state, regardless of block_size.
 _HISTORY_BLOCK = 256
