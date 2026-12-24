@@ -34,6 +34,14 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 
+try:
+    import triton.experimental.tle.language as tlx
+
+    _HAS_TLE_SET_LAYOUT = tl.constexpr(hasattr(getattr(tlx, "gpu", None), "set_layout"))
+except Exception:
+    tlx = None
+    _HAS_TLE_SET_LAYOUT = tl.constexpr(False)
+
 _WORLD = 8
 _HIDDEN = 5120
 _INTERMEDIATE = 2304
@@ -797,7 +805,7 @@ class HygonFP8MegaMoEWorkspace:
                 if self._mask_words:
                     prep_grid = tokens + triton.cdiv(_EXPERTS, 16) * self._mask_words
                 else:
-                    prep_grid = tokens + triton.cdiv(route_slots, 128)
+                    prep_grid = tokens + triton.cdiv(route_slots, 256)
                 self._prep_completion = torch.zeros(
                     1 + triton.cdiv(prep_grid, 16),
                     dtype=torch.int32,
@@ -1335,7 +1343,7 @@ class HygonFP8MegaMoEWorkspace:
                     SH_BASE_CLR=(_WORLD * self.tokens * _TOP_K) // self._block_m
                     + _LOCAL_EXPERTS,
                 )
-                prep_grid = (self.tokens + triton.cdiv(self.tokens * _TOP_K, 128), 1, 1)
+                prep_grid = (self.tokens + triton.cdiv(self.tokens * _TOP_K, 256), 1, 1)
 
             bitmap_stride = triton.next_power_of_2(max(1, self._mask_words))
             whole_token = self.tokens >= ncta
@@ -1489,7 +1497,7 @@ class HygonFP8MegaMoEWorkspace:
             p_params["SH_BASE_CLR"] = (
                 (_WORLD * actual_tokens * _TOP_K) // self._block_m + _LOCAL_EXPERTS
             )
-            prep_grid = (actual_tokens + triton.cdiv(actual_tokens * _TOP_K, 128), 1, 1)
+            prep_grid = (actual_tokens + triton.cdiv(actual_tokens * _TOP_K, 256), 1, 1)
         m_params = dict(base_main_p)
         m_params["TOKENS"] = actual_tokens
         prep_param_tuple = tuple(
@@ -1718,6 +1726,8 @@ def _prepare_hidden(
         pack=1,
     )
     q = tl.minimum(448.0, tl.maximum(-448.0, x * inverse)).to(tl.float8e4nv)
+    if _HAS_TLE_SET_LAYOUT:
+        q = tlx.gpu.set_layout(q, tlx.gpu.BlockEncoding([16], [64], [4], [0]))
     tl.store(quantized + row * hidden_size + columns, q, columns < hidden_size)
     tl.store(scales + row, scale)
     if HAS_SHARED:
@@ -1849,7 +1859,7 @@ def _prepare_routed_dispatch(
         )
     else:
         if not bad_epoch:
-            slot = (pid - ROWS) * 128 + tl.arange(0, 128)
+            slot = (pid - ROWS) * 256 + tl.arange(0, 256)
             active = slot < ROWS * 6
             expert = tl.load(topk_ids + slot, active, -1)
             mix = tl.load(topk_weights + slot, active, 0.0)

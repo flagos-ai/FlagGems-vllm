@@ -3282,6 +3282,8 @@ def test_megamoe_fp8_hygon_dynamic_regimes_and_cache_reuse(monkeypatch):
     assert meta256[0] is meta365[0] and meta256[1] is meta365[1]
     _, grid256, _, _ = p256_run(stream=0)
     _, grid365, _, _ = p365_run(stream=0)
+    assert grid256 == (256 + triton.cdiv(256 * 6, 256), 1, 1)
+    assert grid365 == (365 + triton.cdiv(365 * 6, 256), 1, 1)
     assert grid256 != grid365
     tail_len_p = len(args_prep) - 4
     tail_len_m = len(args_main) - 4
@@ -3303,9 +3305,11 @@ def test_megamoe_fp8_hygon_dynamic_regimes_and_cache_reuse(monkeypatch):
     )
     assert mod.get_compile_counts() == {"prep": 1, "main": 1}
     _, dyn_grid, _, _ = dyn_p_run(stream=0)
+    assert dyn_grid == (300 + triton.cdiv(300 * 6, 256), 1, 1)
     assert dyn_grid != grid365
     assert dyn_p_fix[rows_idx] == 300 and dyn_p_fix[cap_p_idx] == 365
     assert dyn_m_fix[tok_idx] == 300 and dyn_m_fix[cap_m_idx] == 365
+    assert isinstance(mod._HAS_TLE_SET_LAYOUT, mod.tl.constexpr)
 
 
 @pytest.mark.megamoe
