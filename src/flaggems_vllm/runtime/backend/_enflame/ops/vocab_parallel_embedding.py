@@ -15,6 +15,7 @@
 """Gather and mask the local shard of a vLLM vocabulary embedding."""
 
 import logging
+import operator
 
 import torch
 import triton
@@ -65,6 +66,13 @@ def _sharded_vocab_embedding(
     )
 
 
+def _index(value, name):
+    try:
+        return operator.index(value)
+    except TypeError:
+        raise TypeError(f"{name} must be an integer") from None
+
+
 def vocab_parallel_embedding(
     input_ids: torch.Tensor,
     weight: torch.Tensor,
@@ -78,41 +86,48 @@ def vocab_parallel_embedding(
 
     The shard stores original rows, original vocabulary padding, then added
     rows. Each input ID uses global vocabulary numbering. The caller performs
-    the tensor-parallel reduction on the returned BF16 tensor.
+    the tensor-parallel reduction on the returned tensor.
     """
     logger.debug("GEMS_ENFLAME VOCAB_PARALLEL_EMBEDDING")
-    if not input_ids.is_cuda or runtime.device.vendor_name != "enflame":
-        raise NotImplementedError("vocab_parallel_embedding requires enflame GCU")
-    if (
-        not input_ids.is_contiguous()
-        or input_ids.dtype not in (torch.int32, torch.int64)
-        or input_ids.device != weight.device
-        or weight.ndim != 2
-        or weight.dtype != torch.bfloat16
-        or weight.stride(1) != 1
-    ):
-        raise ValueError(
-            "Expected contiguous integer IDs and a column-contiguous BF16 shard"
+    org_vocab_start_index = _index(org_vocab_start_index, "org_vocab_start_index")
+    org_vocab_end_index = _index(org_vocab_end_index, "org_vocab_end_index")
+    num_org_vocab_padding = _index(num_org_vocab_padding, "num_org_vocab_padding")
+    added_vocab_start_index = _index(added_vocab_start_index, "added_vocab_start_index")
+    added_vocab_end_index = _index(added_vocab_end_index, "added_vocab_end_index")
+
+    if not isinstance(input_ids, torch.Tensor):
+        raise TypeError("input_ids must be a torch.Tensor")
+    if input_ids.device.type in ("cpu", "meta"):
+        raise NotImplementedError(
+            "vocab_parallel_embedding requires materialized accelerator input_ids"
         )
-    if not (
-        0 <= org_vocab_start_index <= org_vocab_end_index
-        and 0 <= added_vocab_start_index <= added_vocab_end_index
-        and num_org_vocab_padding >= 0
-    ):
-        raise ValueError("Invalid original or added vocabulary range")
+    if runtime.device.vendor_name != "enflame":
+        raise NotImplementedError("vocab_parallel_embedding requires enflame GCU")
+    if input_ids.dtype not in (torch.int32, torch.int64):
+        raise TypeError(f"input_ids must be int32 or int64, got {input_ids.dtype}")
+    if not input_ids.is_contiguous():
+        raise ValueError("input_ids must be contiguous")
+
+    if not isinstance(weight, torch.Tensor):
+        raise TypeError("weight must be a torch.Tensor")
+    if weight.device != input_ids.device:
+        raise ValueError("weight must be on the input_ids device")
+    if weight.dim() != 2:
+        raise ValueError(f"weight must be 2D, got {weight.dim()}D")
+    if weight.dtype.is_complex:
+        raise TypeError(
+            f"vocab_parallel_embedding does not support dtype {weight.dtype}"
+        )
+    if weight.shape[1] > 0 and weight.stride(1) != 1:
+        raise ValueError("weight must be column-contiguous")
+
     original_count = org_vocab_end_index - org_vocab_start_index
-    added_count = added_vocab_end_index - added_vocab_start_index
-    if (
-        original_count
-        and added_count
-        and org_vocab_start_index < added_vocab_end_index
-        and added_vocab_start_index < org_vocab_end_index
-    ):
-        raise ValueError("Original and added vocabulary ranges overlap")
     added_weight_start = original_count + num_org_vocab_padding
-    if added_weight_start + added_count > weight.shape[0]:
-        raise ValueError("Vocabulary ranges and padding exceed available shard rows")
     num_tokens, width = input_ids.numel(), weight.shape[1]
+    if weight.shape[0] == 0:
+        return torch.zeros(
+            (*input_ids.shape, width), dtype=weight.dtype, device=weight.device
+        )
     result = torch.empty(
         (*input_ids.shape, width), dtype=weight.dtype, device=weight.device
     )
