@@ -449,6 +449,10 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_flash_attn_varlen_func_w8a8_int8.py",
         "tests/test_scaled_dot_product_attention.py",
     ],
+    "src/flaggems_vllm/ops/flash_api.py": [
+        "tests/test_flash_attention.py",
+        "tests/test_flash_attn_varlen_func.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_hygon/ops/w8a8_block_int8_bmm.py": [
         "tests/test_int8_einsum.py",
     ],
@@ -470,6 +474,9 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/ops/quant.py": ["tests/test_quant.py"],
     "src/flaggems_vllm/ops/FLA/chunk_delta_h.py": [
         "tests/test_FLA/test_chunk_gated_delta_rule.py",
+    ],
+    "src/flaggems_vllm/ops/FLA/chunk_h.py": [
+        "tests/test_FLA/test_chunk_gla.py",
     ],
     "src/flaggems_vllm/ops/FLA/chunk_fused_tail_vblock.py": [
         "tests/test_FLA/test_chunk_gated_delta_rule.py",
@@ -748,6 +755,11 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_flash_attn_varlen_func.py",
         "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
     ],
+    "src/flaggems_vllm/ops/flash_api.py": [
+        "benchmark/test_flash_attention_forward.py",
+        "benchmark/test_flash_attn_varlen_func.py",
+        "benchmark/test_flash_attn_varlen_opt_init_func.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_hygon/ops/flash_mla_dense_int8_kernels.py": [
         "benchmark/test_flash_mla_with_kvcache_w8a8.py",
     ],
@@ -805,6 +817,9 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     ],
     "src/flaggems_vllm/ops/FLA/chunk_delta_h.py": [
         "benchmark/test_FLA/test_chunk_gated_delta_rule_perf.py",
+    ],
+    "src/flaggems_vllm/ops/FLA/chunk_h.py": [
+        "benchmark/test_FLA/test_chunk_gla_perf.py",
     ],
     "src/flaggems_vllm/ops/FLA/chunk_fused_tail_vblock.py": [
         "benchmark/test_FLA/test_chunk_gated_delta_rule_perf.py",
