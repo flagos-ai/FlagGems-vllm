@@ -15,6 +15,9 @@
 from flaggems_vllm.ops.FLA.fused_recurrent_gated_delta_rule import (
     fused_recurrent_gated_delta_rule_fwd,
 )
+from flaggems_vllm.runtime.backend._metax.FLA.chunk_kda_fwd_intra import (
+    chunk_kda_fwd_intra,
+)
 from flaggems_vllm.runtime.backend._metax.FLA.fused_recurrent_kda_fwd import (
     fused_recurrent_kda_fwd,
 )
@@ -41,6 +44,9 @@ from flaggems_vllm.runtime.backend._metax.ops.deep_gemm_fp8_o_proj import (
     deep_gemm_fp8_o_proj,
 )
 from flaggems_vllm.runtime.backend._metax.ops.dsv41_o_proj import dsv41_o_proj
+from flaggems_vllm.runtime.backend._metax.ops.flash_mla_sparse_fwd import (
+    flash_mla_sparse_fwd,
+)
 from flaggems_vllm.runtime.backend._metax.ops.flash_mla_sparse_fwd_w8a8 import (
     flash_mla_sparse_fwd_w8a8,
 )
@@ -164,11 +170,13 @@ from flaggems_vllm.runtime.backend._metax.ops.w8a8_block_matmul import w8a8_bloc
 __all__ = [
     "bf16_paged_mqa_logits",
     "build_flashinfer_mixed_sparse_indices",
+    "chunk_kda_fwd_intra",
     "compute_topk_scores",
     "cooperative_topk",
     "cp_gather_indexer_k_quant_cache",
     "deep_gemm_fp8_o_proj",
     "dsv41_o_proj",
+    "flash_mla_sparse_fwd",
     "flash_mla_sparse_fwd_w8a8",
     "flash_mla_with_kvcache",
     "flash_mla_with_kvcache_fwd_w8a8_int8",

@@ -93,6 +93,7 @@ from flaggems_vllm.ops.FLA import (
     chunk_kda_fwd,
     chunk_kda_fwd_with_cumulative_g,
     chunk_kda_scaled_dot_kkt_fwd,
+    chunk_kda_fwd_intra,
     chunk_kda_fwd_intra_token_parallel,
     chunk_kda_with_fused_gate,
     chunk_kda_with_fused_gate_fwd,
@@ -119,6 +120,9 @@ from flaggems_vllm.ops.flash_attn_varlen_func_w8a8_fp8 import (
 from flaggems_vllm.ops.flash_mla import flash_mla
 from flaggems_vllm.ops.flash_mla_sparse_fwd_w8a8 import (
     flash_mla_sparse_fwd_w8a8,
+)
+from flaggems_vllm.ops.flash_mla_sparse_spatial_prefill import (
+    flash_mla_sparse_spatial_prefill,
 )
 from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import (
     flash_mla_with_kvcache_w8a8,
@@ -260,6 +264,7 @@ from flaggems_vllm.ops.mv import mv
 from flaggems_vllm.ops.outer import outer
 from flaggems_vllm.ops.pack_seq import pack_seq_triton
 from flaggems_vllm.ops.paged_kv_block_gather import paged_kv_block_gather
+from flaggems_vllm.ops.paged_kv_block_gather_packed import paged_kv_block_gather_packed
 from flaggems_vllm.ops.FLA import (
     parallel_nsa,
     parallel_nsa_compression,
@@ -293,6 +298,9 @@ from flaggems_vllm.ops.select_candidate_blocks_cooperative import (
     select_candidate_blocks_cooperative,
 )
 from flaggems_vllm.ops.silu_and_mul import silu_and_mul, silu_and_mul_out
+from flaggems_vllm.ops.silu_and_mul_dynamic_int8_quant import (
+    silu_and_mul_dynamic_int8_quant,
+)
 from flaggems_vllm.ops.silu_and_mul_with_clamp import (
     silu_and_mul_with_clamp,
     silu_and_mul_with_clamp_out,
@@ -327,6 +335,7 @@ from flaggems_vllm.ops.v2_apply_grammar_bitmask import v2_apply_grammar_bitmask
 from flaggems_vllm.ops.v2_apply_penalties import v2_apply_penalties
 from flaggems_vllm.ops.v2_apply_temperature import v2_apply_temperature
 from flaggems_vllm.ops.v2_penalty_bincount import v2_penalty_bincount
+from flaggems_vllm.ops.vocab_parallel_embedding import vocab_parallel_embedding
 from flaggems_vllm.ops.weightnorm import (
     weight_norm_interface,
     weight_norm_interface_backward,
@@ -422,6 +431,7 @@ __all__ = [
     "chunk_kda",
     "chunk_kda_fwd",
     "chunk_kda_fwd_h",
+    "chunk_kda_fwd_intra",
     "chunk_kda_fwd_intra_token_parallel",
     "chunk_kda_fwd_with_cumulative_g",
     "chunk_kda_scaled_dot_kkt_fwd",
@@ -460,6 +470,7 @@ __all__ = [
     "flash_mla",
     "flash_mla_sparse_fwd",
     "flash_mla_sparse_fwd_w8a8",
+    "flash_mla_sparse_spatial_prefill",
     "flash_mla_with_kvcache",
     "flash_mla_with_kvcache_w8a8",
     "fp32_router_gemm",
@@ -587,6 +598,7 @@ __all__ = [
     "pad_indexer_heads",
     "pad_trailing_draft_slots",
     "paged_kv_block_gather",
+    "paged_kv_block_gather_packed",
     "paged_mqa_logits",
     "parallel_nsa",
     "parallel_nsa_compression",
@@ -640,6 +652,7 @@ __all__ = [
     "scatter_state_rows",
     "select_candidate_blocks_cooperative",
     "silu_and_mul",
+    "silu_and_mul_dynamic_int8_quant",
     "silu_and_mul_out",
     "silu_and_mul_quant",
     "silu_and_mul_quant_out",
@@ -673,6 +686,7 @@ __all__ = [
     "v2_penalty_bincount",
     "vision_flash_attn_varlen",
     "vit_flash_attn_wrapper",
+    "vocab_parallel_embedding",
     "weight_norm",
     "weight_norm_interface",
     "weight_norm_interface_backward",
@@ -704,7 +718,9 @@ elif _runtime.device.vendor_name == "thead":
     from flaggems_vllm.runtime.backend._thead.ops import (  # noqa: F811
         fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
         int8_einsum,
+        mega_mhc,
         megapreattention,
+        pack_mega_mhc_weights,
         w8a8_block_int8_bmm,
     )
 
@@ -712,7 +728,9 @@ elif _runtime.device.vendor_name == "thead":
     __all__ += [
         "flash_attn_varlen_func_w8a8_int8",
         "int8_einsum",
+        "mega_mhc",
         "megapreattention",
+        "pack_mega_mhc_weights",
         "w8a8_block_int8_bmm",
     ]
 

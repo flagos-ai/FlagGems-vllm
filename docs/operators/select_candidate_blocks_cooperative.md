@@ -251,3 +251,28 @@ Speedup uses [optest H800 latency](https://github.com/flagos-ai/optest/blob/3713
 python -m pytest -q -rs tests/test_select_candidate_blocks_cooperative.py tests/test_persistent_topk.py -k "select_candidate_blocks_cooperative or histogram_boundary_bucket" --ref cpu --disable-warnings --tb=short
 python -m pytest -qs benchmark/test_select_candidate_blocks_cooperative.py --mode kernel --base-data /path/to/op_vllm_perf_baseline.json --warmup 25 --iter 100
 ```
+
+## Moore Threads MTT S5000
+
+On MUSA with FlagTree TLE, contiguous FP32 rows with eight-token blocks,
+a padded width divisible by 4096 and more than 4 × k padded blocks use a
+partitioned histogram. Each
+partition scores complete tiles and masks the live tail. Rows with at most
+k live blocks write their IDs and padding directly.
+
+Each row uses 64 partitions for batches of up to four rows and 32 otherwise.
+These fixed S5000 settings balance parallelism against the cost of merging
+histograms. The four kernels share the partition layout. The host caches
+compiled launchers for aligned buffers, keyed by device, rows, width and k.
+Each invocation supplies its own tensors and uses the current stream.
+
+Only scores in the bucket containing the kth element require exact ranking.
+Up to 256 entries are compared by ordered FP32 key, preferring newer IDs for
+ties. Larger buckets use four radix passes over the live prefix. The latter
+path can be slower for heavily tied or skewed inputs. Negative infinity
+produces padding even when an entire block is masked.
+
+For up to 2048 padded blocks of at most 64 tokens each, MUSA reuses the
+shared score kernel and selects the kth key in a single vector per row.
+This handles strided logits and short rows without persistent top-k shared
+memory allocation. Other layouts retain the existing dispatch.

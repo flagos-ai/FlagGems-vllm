@@ -94,6 +94,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.grouped_topk import grouped_top
 from flaggems_vllm.runtime.backend._mthreads.ops.hc_collapse import hc_collapse
 from flaggems_vllm.runtime.backend._mthreads.ops.hc_combine import hc_combine
 from flaggems_vllm.runtime.backend._mthreads.ops.hc_combine_norm import hc_combine_norm
+from flaggems_vllm.runtime.backend._mthreads.ops.hc_down_silu import hc_down_silu
 from flaggems_vllm.runtime.backend._mthreads.ops.hc_gate_mix import hc_gate_mix
 from flaggems_vllm.runtime.backend._mthreads.ops.hc_silu import hc_silu
 from flaggems_vllm.runtime.backend._mthreads.ops.hyperconnection import (
@@ -148,6 +149,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.run_kda_projection_overlap impo
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.scaled_int8_quant import (
     scaled_int8_quant,
+)
+from flaggems_vllm.runtime.backend._mthreads.ops.select_candidate_blocks_cooperative import (
+    select_candidate_blocks_cooperative,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.silu_mul_per_token_group_quant_fp8_colmajor import (
     silu_mul_per_token_group_quant_fp8_colmajor,
@@ -248,6 +252,7 @@ __all__ = [
     "hc_collapse",
     "hc_combine",
     "hc_combine_norm",
+    "hc_down_silu",
     "hc_gate_mix",
     "hc_silu",
     "ihc_pre",
@@ -275,6 +280,7 @@ __all__ = [
     "qwen4_store_qsa_kv_rows",
     "run_kda_projection_overlap",
     "scaled_int8_quant",
+    "select_candidate_blocks_cooperative",
     "silu_mul_per_token_group_quant_fp8_colmajor",
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MegaMHC benchmarks for NVIDIA Hopper, Ascend, Enflame, Hygon gfx936 and MThreads MP31."""
+"""MegaMHC benchmarks for NVIDIA Hopper, Ascend, Enflame, Hygon gfx936, MThreads MP31, and T-Head."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ import os
 import warnings
 from dataclasses import asdict
 from functools import partial
+from pathlib import Path
 from statistics import mean, median
 
 import pytest
@@ -34,8 +35,11 @@ from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 from tests.test_megamhc import (
     COMPREHENSIVE_TOKENS,
     CORE_TOKENS,
+    PPU_EPS,
     _make_inputs,
     _require_mp31,
+    candidate,
+    make_ppu_inputs,
 )
 
 from . import base
@@ -542,3 +546,68 @@ def _measure_ascend_mhc(case):
     )
     report["result"][0].update(result)
     update_result("megamhc", report, merge_by_dtype=True)
+
+
+# Normal BF16 token buckets shared with the NVIDIA and Ascend MegaMHC PRs,
+# plus the aligned 4K, 8K, and 32K prefill cases.
+_THEAD_PREPACKED_TOKENS = tuple(sorted({*COMPREHENSIVE_TOKENS, 4096, 8192, 32768}))
+_THEAD_ONLINE_TOKENS = (1, 24, 64, 128, 512, 1028, 2048, 3076, 4096, 8192, 16384, 32768)
+
+requires_ppu = pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "thead" or not torch.cuda.is_available(),
+    reason="requires T-Head PPU",
+)
+
+
+def _thead_split(*args, packed_fn=None):
+    del packed_fn
+    x, residual, post, comb, fn, scale, base, norm = args
+    residual = flaggems_vllm.mhc_post(
+        x, residual, post, comb, mix_layout=flaggems_vllm.MixLayout.TRANSPOSED
+    )
+    post, comb, y = flaggems_vllm.mhc_pre(residual, fn, scale, base, *PPU_EPS)
+    return residual, post, comb, flaggems_vllm.mhc_rms_norm(y, norm, 1e-6)
+
+
+def _thead_candidate(*args, packed_fn=None):
+    return candidate(args, packed_fn=packed_fn)
+
+
+class TheadMegaMHCBenchmark(base.Benchmark):
+    DEFAULT_METRICS = ["latency_base", "latency", "speedup"]
+    DEFAULT_DTYPES = [torch.bfloat16]
+    DEFAULT_SHAPE_DESC = "T"
+    DEFAULT_SHAPE_FILES = str(Path(__file__).with_name("core_shapes.yaml"))
+
+    def __init__(self, *, prepacked):
+        self.prepacked = prepacked
+        tokens = CORE_TOKENS
+        if Config.bench_level is BenchLevel.COMPREHENSIVE:
+            tokens = _THEAD_PREPACKED_TOKENS if prepacked else _THEAD_ONLINE_TOKENS
+        self.DEFAULT_SHAPES = [(value,) for value in tokens]
+        super().__init__(
+            op_name="megamhc_prepacked" if prepacked else "megamhc",
+            torch_op=_thead_split,
+            gems_op=_thead_candidate,
+        )
+
+    def get_input_iter(self, dtype):
+        assert dtype is torch.bfloat16
+        for (tokens,) in self.shapes:
+            args = make_ppu_inputs(tokens, 4096, 4)
+            if self.prepacked:
+                # Prepare fixed weights outside both event timing and Graph capture.
+                packed = flaggems_vllm.pack_mega_mhc_weights(args[4])
+                yield (*args, {"packed_fn": packed})
+            else:
+                yield args
+
+    def record_shapes(self, x, *args, **kwargs):
+        return (x.shape[0],)
+
+
+@pytest.mark.parametrize("prepacked", [False, True], ids=["online", "prepacked"])
+@pytest.mark.megamhc
+@requires_ppu
+def test_mega_mhc_thead(prepacked):
+    TheadMegaMHCBenchmark(prepacked=prepacked).run()
