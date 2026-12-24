@@ -57,6 +57,9 @@ from flaggems_vllm.runtime.backend._metax.ops.flash_mla_with_kvcache_w8a8 import
     flash_mla_with_kvcache_fwd_w8a8_int8,
     flash_mla_with_kvcache_w8a8,
 )
+from flaggems_vllm.runtime.backend._metax.ops.fp8_fp4_paged_mqa_logits import (
+    fp8_fp4_paged_mqa_logits,
+)
 from flaggems_vllm.runtime.backend._metax.ops.fused_deepseek_v4_kv_rope_insert import (
     fused_deepseek_v4_kv_rope_insert,
 )
@@ -184,6 +187,7 @@ __all__ = [
     "flash_mla_with_kvcache",
     "flash_mla_with_kvcache_fwd_w8a8_int8",
     "flash_mla_with_kvcache_w8a8",
+    "fp8_fp4_paged_mqa_logits",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
     "fused_indexer_weight_scale",

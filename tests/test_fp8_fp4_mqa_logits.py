@@ -34,8 +34,8 @@ try:
 except ImportError:
     import flaggems_vllm
 
-    if flaggems_vllm.vendor_name == "enflame":
-        # vllm.third_party.deep_gemm needs libtorch_cuda.so, unavailable on GCU.
+    if flaggems_vllm.vendor_name in ("enflame", "metax"):
+        # Some GCU and MetaX builds omit the optional DeepGEMM FP4 helpers.
 
         def _ceil_to_ue8m0(x):
             bits = x.abs().float().view(torch.int32)
