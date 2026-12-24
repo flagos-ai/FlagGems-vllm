@@ -57,9 +57,6 @@ import triton.language as tl
 from flaggems_vllm.ops.FLA.chunk_delta_h import chunk_gated_delta_rule_fwd_h
 from flaggems_vllm.ops.FLA.chunk_gla import chunk_gla_fwd_o_gk
 from flaggems_vllm.ops.FLA.chunk_kda import (
-    _fused_kda_gate_beta as _fused_gate_beta_impl,
-)
-from flaggems_vllm.ops.FLA.chunk_kda import (
     _kda_gate_chunk_cumsum_kernel,
     _validate_chunk_kda_inputs,
 )
@@ -72,15 +69,18 @@ from flaggems_vllm.ops.FLA.chunk_kda import (
     chunk_kda_with_fused_gate_fwd as _generic_chunk_kda_with_fused_gate_fwd,
 )
 from flaggems_vllm.ops.FLA.chunk_kda import fused_kda_gate as _generic_fused_kda_gate
-from flaggems_vllm.ops.FLA.chunk_kda import (
-    fused_kda_gate_beta as _generic_fused_kda_gate_beta,
-)
-from flaggems_vllm.ops.FLA.chunk_kda_scaled_dot_kkt_fwd import (
-    chunk_kda_scaled_dot_kkt_fwd,
-)
 from flaggems_vllm.ops.FLA.chunk_kda_with_fused_gate import _norm_rows
 from flaggems_vllm.ops.FLA.solve_tril import solve_tril
 from flaggems_vllm.ops.FLA.utils import tensor_cache
+from flaggems_vllm.runtime.backend._ascend.FLA.chunk_kda_scaled_dot_kkt_fwd import (
+    chunk_kda_scaled_dot_kkt_fwd,
+)
+from flaggems_vllm.runtime.backend._ascend.FLA.fused_kda_gate_beta import (
+    _fused_kda_gate_beta as _fused_gate_beta_impl,
+)
+from flaggems_vllm.runtime.backend._ascend.FLA.fused_kda_gate_beta import (
+    fused_kda_gate_beta,
+)
 from flaggems_vllm.runtime.backend._ascend.FLA.recompute_w_u_fwd import (
     recompute_w_u_fwd as _staged_recompute_w_u_fwd,
 )
@@ -706,31 +706,25 @@ if HAS_TLE_KDA:
                     b_gq0 = tl.where(m_c[:, None] & in_sb0, exp2(b_reb0), 0.0)
                     b_gk0 = tl.where(m_c[:, None] & in_sb0, exp2(-b_reb0), 0.0)
                     b_gq1 = tl.where(m_c[:, None] & in_sb1, exp2(b_reb1), 0.0)
-                    b_gk1 = tl.where(m_c[:, None] & in_sb1, exp2(-b_reb1), 0.0)
-                    # Fold the band-1 -> band-0 anchor shift into the exponent.
-                    # Multiplying by exp2(a1 - a0) underflows to zero at BT=64
-                    # for saturated gates (~230 log2), dropping the cross band.
-                    b_gk0_corr = tl.where(
-                        m_c[:, None] & in_sb0, exp2(b_anchor1 - b_gc), 0.0
-                    )
-
+                    # The band-1 right factor exp2(a1 - g) is also exactly
+                    # the band-1 -> band-0 cross factor.  Keeping it
+                    # un-gated by ``in_sb1`` lets one dot cover both.
+                    b_gk1 = tl.where(m_c[:, None], exp2(b_anchor1 - b_gc), 0.0)
                     b_qg0_t = (b_qf * b_gq0).to(tl.bfloat16)
                     b_qg1_t = (b_qf * b_gq1).to(tl.bfloat16)
                     b_kg0_t = tl.trans((b_kf * b_gk0).to(tl.bfloat16))
                     b_kg1_t = tl.trans((b_kf * b_gk1).to(tl.bfloat16))
-                    b_kg0_corr_t = tl.trans((b_kf * b_gk0_corr).to(tl.bfloat16))
                     b_kq0_t = (b_kf * b_gq0).to(tl.bfloat16)
                     b_kq1_t = (b_kf * b_gq1).to(tl.bfloat16)
+
+                    b_Aqk = tl.dot(b_qg0_t, b_kg0_t, out_dtype=tl.float32)
+                    b_Aqk += tl.dot(b_qg1_t, b_kg1_t, out_dtype=tl.float32)
+                    b_Akk = tl.dot(b_kq0_t, b_kg0_t, out_dtype=tl.float32)
+                    b_Akk += tl.dot(b_kq1_t, b_kg1_t, out_dtype=tl.float32)
 
                     m_Aqk = o_i[:, None] >= o_i[None, :]
                     m_Akk = o_i[:, None] > o_i[None, :]
                     m_I = o_i[:, None] == o_i[None, :]
-                    b_Aqk = tl.dot(b_qg0_t, b_kg0_t, out_dtype=tl.float32)
-                    b_Aqk += tl.dot(b_qg1_t, b_kg1_t, out_dtype=tl.float32)
-                    b_Aqk += tl.dot(b_qg1_t, b_kg0_corr_t, out_dtype=tl.float32)
-                    b_Akk = tl.dot(b_kq0_t, b_kg0_t, out_dtype=tl.float32)
-                    b_Akk += tl.dot(b_kq1_t, b_kg1_t, out_dtype=tl.float32)
-                    b_Akk += tl.dot(b_kq1_t, b_kg0_corr_t, out_dtype=tl.float32)
 
                     b_Aqk = b_Aqk * b_q_rstd[:, None] * b_k_rstd[None, :]
                     b_Aqk = tl.where(m_Aqk, b_Aqk * scale, 0.0)
@@ -941,11 +935,42 @@ if HAS_TLE_KDA:
                     b_r11k * (b_beta1[:, None] * b_kr1[:, None] * b_kr1[None, :]),
                     0.0,
                 )
-                # NEUMANN_STAGES == 0: (I + L)^-1 = I - L exactly on the
-                # strictly-lower L (the series terminates because L is
-                # nilpotent, and ||L|| is far below the truncation bound).
-                b_i0 = diag.to(tl.float32) - b_l0
-                b_i11 = diag.to(tl.float32) - b_l11
+                # Invert the two diagonal 32x32 blocks with the same doubling
+                # series, then assemble the Schur complement exactly:
+                #   (I-L)^-1 = [[D0, 0], [D1 L10 D0, D1]].
+                # The old I-L approximation dropped every higher-order term
+                # within a band and the whole D1 L10 D0 cross term.
+                b_diag = diag.to(tl.float32)
+                b_i0 = b_diag - b_l0
+                b_l00_2 = tl.dot(
+                    b_l0.to(tl.bfloat16), b_l0.to(tl.bfloat16), out_dtype=tl.float32
+                ).to(tl.bfloat16)
+                b_i0 += tl.dot(b_i0.to(tl.bfloat16), b_l00_2, out_dtype=tl.float32)
+                b_l00_4 = tl.dot(b_l00_2, b_l00_2, out_dtype=tl.float32).to(tl.bfloat16)
+                b_i0 += tl.dot(b_i0.to(tl.bfloat16), b_l00_4, out_dtype=tl.float32)
+                b_l00_8 = tl.dot(b_l00_4, b_l00_4, out_dtype=tl.float32).to(tl.bfloat16)
+                b_i0 += tl.dot(b_i0.to(tl.bfloat16), b_l00_8, out_dtype=tl.float32)
+
+                b_i11 = b_diag - b_l11
+                b_l11_2 = tl.dot(
+                    b_l11.to(tl.bfloat16), b_l11.to(tl.bfloat16), out_dtype=tl.float32
+                ).to(tl.bfloat16)
+                b_i11 += tl.dot(b_i11.to(tl.bfloat16), b_l11_2, out_dtype=tl.float32)
+                b_l11_4 = tl.dot(b_l11_2, b_l11_2, out_dtype=tl.float32).to(tl.bfloat16)
+                b_i11 += tl.dot(b_i11.to(tl.bfloat16), b_l11_4, out_dtype=tl.float32)
+                b_l11_8 = tl.dot(b_l11_4, b_l11_4, out_dtype=tl.float32).to(tl.bfloat16)
+                b_i11 += tl.dot(b_i11.to(tl.bfloat16), b_l11_8, out_dtype=tl.float32)
+
+                b_i10 = tl.dot(
+                    b_i11.to(tl.bfloat16),
+                    b_l10.to(tl.bfloat16),
+                    out_dtype=tl.float32,
+                )
+                b_i10 = tl.dot(
+                    b_i10.to(tl.bfloat16),
+                    b_i0.to(tl.bfloat16),
+                    out_dtype=tl.float32,
+                )
 
                 st = Aqk.dtype.element_ty
                 r0 = o_h[:, None] * BT + o_h[None, :]
@@ -959,7 +984,7 @@ if HAS_TLE_KDA:
                 tl.store(p_Aqk + r1h, b_aq11.to(st), mask=m1[:, None])
                 tl.store(p_Akk + r0, b_i0.to(st), mask=m0[:, None])
                 tl.store(p_Akk + r0h, b_zero, mask=m0[:, None])
-                tl.store(p_Akk + r1, (-b_l10).to(st), mask=m1[:, None])
+                tl.store(p_Akk + r1, b_i10.to(st), mask=m1[:, None])
                 tl.store(p_Akk + r1h, b_i11.to(st), mask=m1[:, None])
 
     def _ascend_kda_fwd_intra(
@@ -1458,10 +1483,12 @@ if HAS_TLE_KDA:
         n_v = triton.cdiv(V, bv)
         total_chunks = NC if cu_seqlens is None else NC_global
         n_bh = v.shape[0] * HV if cu_seqlens is None else HV
-        grid_tc = min(total_chunks, max(1, 65535 // max(1, n_v * n_bh)))
         if cu_seqlens is None:
-            grid = (n_v, grid_tc, n_bh)
+            # One program loops over all chunks of a batch/head.  Extra time-chunk
+            # parallelism only multiplies launch/scheduling overhead on Ascend.
+            grid = (n_v, 1, n_bh)
         else:
+            grid_tc = min(total_chunks, max(1, 65535 // max(1, n_v * n_bh)))
             grid = (n_v, grid_tc, HV)
         _ascend_kda_fwd_output_kernel[grid](
             qg_ws=ws,
@@ -3298,10 +3325,6 @@ def chunk_kda_with_fused_gate_fwd(
     return o, (state if output_final_state else None)
 
 
-# ``fused_kda_gate``/``fused_kda_gate_beta`` are single-pass elementwise kernels
-# over ``[B, T, H, D]``: one read and one write of the gate, with no chunking,
-# tiling or matrix work that Ascend could specialise. The portable Triton
-# launch is already a pure stream, so the entries re-export it instead of
-# duplicating the kernel.
+# ``fused_kda_gate_beta`` is specialised in ``fused_kda_gate_beta.py`` above.
+# ``fused_kda_gate`` stays on the portable single-pass row kernel.
 fused_kda_gate = _generic_fused_kda_gate
-fused_kda_gate_beta = _generic_fused_kda_gate_beta

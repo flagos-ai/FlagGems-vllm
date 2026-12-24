@@ -15,6 +15,9 @@
 from flaggems_vllm.ops.FLA.fused_recurrent_gated_delta_rule import (
     fused_recurrent_gated_delta_rule_fwd,
 )
+from flaggems_vllm.runtime.backend._metax.FLA.chunk_kda_fwd_intra import (
+    chunk_kda_fwd_intra,
+)
 from flaggems_vllm.runtime.backend._metax.FLA.fused_recurrent_kda_fwd import (
     fused_recurrent_kda_fwd,
 )
@@ -159,6 +162,9 @@ from flaggems_vllm.runtime.backend._metax.ops.top_k_top_p import top_k_top_p
 from flaggems_vllm.runtime.backend._metax.ops.try_low_latency_gemm import (
     try_low_latency_gemm,
 )
+from flaggems_vllm.runtime.backend._metax.ops.vocab_parallel_embedding import (
+    vocab_parallel_embedding,
+)
 from flaggems_vllm.runtime.backend._metax.ops.w8a8_block_int8_bmm import (
     w8a8_block_int8_bmm,
 )
@@ -167,6 +173,7 @@ from flaggems_vllm.runtime.backend._metax.ops.w8a8_block_matmul import w8a8_bloc
 __all__ = [
     "bf16_paged_mqa_logits",
     "build_flashinfer_mixed_sparse_indices",
+    "chunk_kda_fwd_intra",
     "compute_topk_scores",
     "cooperative_topk",
     "cp_gather_indexer_k_quant_cache",
@@ -238,6 +245,7 @@ __all__ = [
     "SUPPORTED_FP8_DTYPE",
     "top_k_top_p",
     "try_low_latency_gemm",
+    "vocab_parallel_embedding",
     "w8a8_block_int8_bmm",
     "w8a8_block_matmul",
 ]

@@ -29,7 +29,10 @@ class SiluAndMulInt8Benchmark(base.GenericBenchmark):
 
 
 @pytest.mark.silu_and_mul_dynamic_int8_quant
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="requires MetaX")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("metax", "enflame"),
+    reason="requires MetaX",
+)
 def test_silu_and_mul_dynamic_int8_quant_perf():
     benchmark = SiluAndMulInt8Benchmark(
         op_name="silu_and_mul_dynamic_int8_quant",

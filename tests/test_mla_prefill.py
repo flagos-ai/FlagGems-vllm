@@ -95,3 +95,99 @@ def test_mla_prefill_decode_shape(dtype):
     ref = _reference_mla_prefill(q, k, v, cu.cpu(), cu_k.cpu(), scale, causal=False)
     out = flaggems_vllm.mla_prefill(q, k, v, cu, cu_k, 1, scale, causal=False)
     utils.gems_assert_close(out.cpu(), ref, dtype, atol=1e-2)
+
+
+@pytest.mark.mla_prefill
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_mla_prefill_batch_256(dtype):
+    """Batch 256 crosses the GCU grid.y limit of 255."""
+    torch.manual_seed(2)
+    num_heads, num_kv_heads = 2, 1
+    seq_lens = [1] * 256
+    total_q = sum(seq_lens)
+    cu_q = torch.tensor(
+        [0] + torch.cumsum(torch.tensor(seq_lens), 0).tolist(),
+        dtype=torch.int32,
+        device=device,
+    )
+    cu_k = cu_q.clone()
+    q = torch.randn(total_q, num_heads, QK_DIM, dtype=dtype, device=device)
+    k = torch.randn(total_q, num_kv_heads, QK_DIM, dtype=dtype, device=device)
+    v = torch.randn(total_q, num_kv_heads, V_DIM, dtype=dtype, device=device)
+    scale = QK_DIM**-0.5
+    ref = _reference_mla_prefill(q, k, v, cu_q.cpu(), cu_k.cpu(), scale, True)
+    out = flaggems_vllm.mla_prefill(q, k, v, cu_q, cu_k, 1, scale, causal=True)
+    assert out.shape == (total_q, num_heads, V_DIM)
+    utils.gems_assert_close(out.cpu(), ref, dtype, atol=1e-2)
+
+
+@pytest.mark.mla_prefill
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_mla_prefill_out(dtype):
+    torch.manual_seed(3)
+    seq_lens = [4, 3]
+    total = sum(seq_lens)
+    num_heads = 2
+    cu = torch.tensor(
+        [0] + torch.cumsum(torch.tensor(seq_lens), 0).tolist(),
+        dtype=torch.int32,
+        device=device,
+    )
+    q = torch.randn(total, num_heads, QK_DIM, dtype=dtype, device=device)
+    k = torch.randn(total, num_heads, QK_DIM, dtype=dtype, device=device)
+    v = torch.randn(total, num_heads, V_DIM, dtype=dtype, device=device)
+    scale = QK_DIM**-0.5
+    ref = _reference_mla_prefill(q, k, v, cu.cpu(), cu.cpu(), scale, True)
+
+    out = torch.empty(total, num_heads, V_DIM, dtype=dtype, device=device)
+    actual = flaggems_vllm.mla_prefill(q, k, v, cu, cu, max(seq_lens), scale, out=out)
+    assert actual is out
+    utils.gems_assert_close(out.cpu(), ref, dtype, atol=1e-2)
+
+    with pytest.raises(ValueError, match="shape"):
+        flaggems_vllm.mla_prefill(
+            q,
+            k,
+            v,
+            cu,
+            cu,
+            max(seq_lens),
+            scale,
+            out=torch.empty(total, num_heads, V_DIM // 2, dtype=dtype, device=device),
+        )
+    with pytest.raises(ValueError, match="dtype"):
+        flaggems_vllm.mla_prefill(
+            q,
+            k,
+            v,
+            cu,
+            cu,
+            max(seq_lens),
+            scale,
+            out=torch.empty(
+                total, num_heads, V_DIM, dtype=torch.float32, device=device
+            ),
+        )
+    with pytest.raises(ValueError, match="device"):
+        flaggems_vllm.mla_prefill(
+            q,
+            k,
+            v,
+            cu,
+            cu,
+            max(seq_lens),
+            scale,
+            out=torch.empty(total, num_heads, V_DIM, dtype=dtype),
+        )
+    with pytest.raises(ValueError, match="alias"):
+        flaggems_vllm.mla_prefill(q, k, v, cu, cu, max(seq_lens), scale, out=v)
+    q_alias = q.view(-1)[: total * num_heads * V_DIM].view(total, num_heads, V_DIM)
+    with pytest.raises(ValueError, match="alias"):
+        flaggems_vllm.mla_prefill(q, k, v, cu, cu, max(seq_lens), scale, out=q_alias)
+    overlapping = torch.empty(total, num_heads, 1, dtype=dtype, device=device).expand(
+        total, num_heads, V_DIM
+    )
+    with pytest.raises(ValueError, match="overlap"):
+        flaggems_vllm.mla_prefill(
+            q, k, v, cu, cu, max(seq_lens), scale, out=overlapping
+        )
