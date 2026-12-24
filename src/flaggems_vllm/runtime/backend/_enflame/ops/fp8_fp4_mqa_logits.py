@@ -170,6 +170,7 @@ def _fp8_fp4_mqa_logits_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     HEAD_BLOCK: tl.constexpr,
+    BF16_DOT: tl.constexpr = False,
 ):
     """Fused FP8 MQA logits with head-batched tiled dot products.
 
@@ -223,7 +224,10 @@ def _fp8_fp4_mqa_logits_kernel(
         q_2d = tl.reshape(q, [BLOCK_M * HEAD_BLOCK, D])
 
         # Dot product: [BLOCK_M * HEAD_BLOCK, BLOCK_N]
-        dot = tl.dot(q_2d, tl.trans(k))
+        if BF16_DOT:
+            dot = tl.dot(q_2d.to(tl.bfloat16), tl.trans(k).to(tl.bfloat16))
+        else:
+            dot = tl.dot(q_2d, tl.trans(k))
 
         # Fused k_scale + ReLU activation
         dot = tl.maximum(dot * k_scale[None, :], 0.0)

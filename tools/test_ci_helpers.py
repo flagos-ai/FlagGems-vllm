@@ -46,6 +46,28 @@ class TemporaryRepositoryTestCase(unittest.TestCase):
 
 
 class SelectTestsTest(TemporaryRepositoryTestCase):
+    def test_megamhc_helpers_select_operator_tests_and_benchmarks(self):
+        self.make_file("tests/test_megamhc.py")
+        self.make_file("benchmark/test_megamhc.py")
+        for source in (
+            "megamhc.py",
+            "megamhc_kernel.py",
+            "megamhc_post_async.py",
+            "megamhc_tle.py",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(
+                    select_tests.select_targets(
+                        self.repo_root,
+                        [f"src/flaggems_vllm/runtime/backend/_thead/ops/{source}"],
+                    ),
+                    (
+                        "smoke",
+                        ["tests/test_megamhc.py"],
+                        ["benchmark/test_megamhc.py"],
+                    ),
+                )
+
     def test_environment_and_operator_changes_are_combined(self):
         self.make_file("tests/test_mul.py")
 
@@ -1208,7 +1230,7 @@ class CiWorkflowPolicyTest(unittest.TestCase):
             "  backend-tests:", maxsplit=1
         )[0]
         non_nvidia_job = workflow.split("  backend-tests:", maxsplit=1)[1].split(
-            "  vendor-container-tests:", maxsplit=1
+            "  unittest-required:", maxsplit=1
         )[0]
 
         self.assertIn(repository_guard, nvidia_job)
