@@ -60,6 +60,47 @@ gather_block_tables:
     - [large_padded_128_512]
     - [large_swa_512_long]
 
+vocab_parallel_embedding:
+  shape_desc: "input_ids, weight, org_vocab_start_index, org_vocab_end_index, num_org_vocab_padding, added_vocab_start_index, added_vocab_end_index"
+  shapes:
+    - [small_decode_1_4096_tp8]
+    - [small_decode_4_4096_tp8]
+    - [small_decode_8_7168_tp8]
+    - [small_decode_1_3584_tp8_added]
+    - [small_padded_decode_1_3584_tp8]
+    - [medium_decode_32_4096_tp8]
+    - [medium_decode_64_3584_tp4]
+    - [medium_prefill_257_4096_tp8]
+    - [medium_prefill_257_3584_tp8]
+    - [medium_owned_decode_128_tp2]
+    - [medium_prefill_512_4096_tp8]
+    - [large_prefill_1024_4096_tp8]
+    - [large_prefill_2048_3584_tp4]
+    - [large_prefill_4096_4096_tp8]
+    - [large_prefill_8192_2048_tp2]
+    - [large_owned_prefill_512_4096_tp8]
+
+ngram_compute_n_gram_ids:
+  shape_desc: "ne_n, ne_k, ne_weights, ne_mods, exclusive_ne_embedder_size_sums, exclusive_req_len_sums, ne_token_table, row_indices, column_starts, n_gram_ids"
+  shapes:
+    - [small_decode_b1_n4k4]
+    - [small_decode_b8_n4k4]
+    - [small_prefill_b1_128_n4k4]
+    - [small_prefill_b1_512_n5k4]
+    - [medium_decode_b32_n4k4]
+    - [medium_decode_b64_n5k4]
+    - [medium_decode_b128_n4k8]
+    - [medium_ragged_b4_32_256_n4k4]
+    - [medium_prefill_b1_2048_n4k4]
+    - [medium_ragged_b16_1_128_n5k4]
+    - [medium_fresh_decode_b64_n4k4]
+    - [large_decode_b256_n5k4]
+    - [large_decode_b512_n4k4]
+    - [large_prefill_b1_8192_n4k4]
+    - [large_ragged_b64_1_512_n4k4]
+    - [large_ragged_b16_32_1024_n5k4]
+    - [large_prefill_b1_16384_n4k4]
+
 cooperative_topk: &cooperative_topk_shapes
   shapes:
     - [1, 127, 512]
@@ -883,6 +924,14 @@ chunk_gdn2:
     - [8, 1024, 8, 64, 64]
     - [8, 2048, 32, 256, 256]
 
+chunk_kda_fwd_intra:
+  shapes:
+    - [1, 64, 1, 1, 64, 64]
+    - [4, 2048, 16, 16, 128, 64]
+    - [8, 2048, 32, 32, 256, 64]
+    - [1, 160, 2, 4, 60, 32, 31, 65, 64]
+  shape_desc: "B,T,H,HV,K,BT, optional packed sequence lengths"
+
 chunk_kda_scaled_dot_kkt_fwd:
   shapes:
     - [1, 65, 4, 128, 64]
@@ -905,6 +954,16 @@ swiglu:
     - [2560, 2048]
     - [15000, 2048]
   shape_desc: "M, 2H (last dim is split in half)"
+
+silu_and_mul_dynamic_int8_quant:
+  shapes:
+    - [69, 256]
+    - [69, 2304]
+    - [451, 256]
+    - [451, 2304]
+    - [2048, 256]
+    - [2048, 2304]
+  shape_desc: "tokens, width of one SwiGLU projection"
 
 flash_attn_varlen_func_w8a8:
   # Hygon comprehensive adds these Qwen3.6-35B-A3B cases (FlagOSTune 0773f8e4) to the shared PPU core.
@@ -1461,6 +1520,18 @@ fused_deepseek_v4_kv_rope_insert:
     - [8192, 8192, 32]
     - [16384, 16384, 32]
   shape_desc: "num_tokens, num_tokens_insert, cache_block_size"
+
+fused_kda_gate:
+  shape_desc: "tokens, heads, head_dim"
+  shapes:
+    - [1, 16, 128]
+    - [2, 16, 128]
+    - [128, 16, 128]
+    - [129, 16, 128]
+    - [257, 16, 128]
+    - [1024, 16, 128]
+    - [1025, 16, 128]
+    - [2048, 16, 128]
 
 fused_kda_gate_chunk_cumsum:
   shape_desc: "tokens, heads, head_dim, sequence_lengths..."
