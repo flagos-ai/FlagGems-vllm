@@ -27,13 +27,16 @@ Ascend vector-core fault for a fully-false ``tl.load`` mask built from
 from __future__ import annotations
 
 import logging
-import operator
 from collections import OrderedDict
 
 import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.ops.gather_block_tables import (
+    _load_ptr,
+    _validate_gather_block_tables_inputs,
+)
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.runtime.backend._ascend.ops._compiled_launch import (
     GET_RAW_STREAM_NO_WAIT,
@@ -57,13 +60,6 @@ _CACHE_LIMIT = 256
 # Last validated metadata descriptor:
 # (has_computed, guard_check, num_reqs, num_groups, blocks_stride0, dev_idx, device)
 _LAST_VALID = None
-
-
-@triton.jit
-def _load_ptr(ptr_to_ptr, elem_dtype):
-    ptr = tl.load(ptr_to_ptr)
-    ptr = tl.cast(ptr, tl.pointer_type(elem_dtype))
-    return tl.multiple_of(ptr, 16)
 
 
 @triton.jit(do_not_specialize=["num_reqs", "num_blocks_stride"])
@@ -365,144 +361,28 @@ def _validate_inputs(
                             max_num_blocks_hint,
                         )
 
-    if type(num_reqs_padded) is not int:
-        num_reqs_padded = operator.index(num_reqs_padded)
-    if num_reqs_padded < 0:
-        raise ValueError(f"num_reqs_padded must be non-negative, got {num_reqs_padded}")
-    if type(max_num_blocks_hint) is not int:
-        max_num_blocks_hint = operator.index(max_num_blocks_hint)
-    if max_num_blocks_hint < 0:
-        raise ValueError(
-            f"max_num_blocks_hint must be non-negative, got {max_num_blocks_hint}"
-        )
-
-    if not isinstance(idx_mapping, torch.Tensor):
-        raise TypeError("idx_mapping must be a torch.Tensor")
-    device = idx_mapping.device
-    device_type = device.type
-    if device_type == "meta":
-        raise NotImplementedError("gather_block_tables requires materialized tensors")
-    if device_type == "cpu":
-        raise NotImplementedError("gather_block_tables requires accelerator tensors")
-    idx_shape = idx_mapping.shape
-    idx_dtype = idx_mapping.dtype
-    if len(idx_shape) != 1 or (idx_dtype != torch.int32 and idx_dtype != torch.int64):
-        raise TypeError("idx_mapping must be a 1D int32 or int64 tensor")
-    if idx_shape[0] > 0 and idx_mapping.stride(0) != 1:
-        raise ValueError("idx_mapping must have unit stride")
-    num_reqs = idx_shape[0]
-
-    if not isinstance(src_block_table_ptrs, torch.Tensor):
-        raise TypeError("src_block_table_ptrs must be a torch.Tensor")
-    if src_block_table_ptrs.ndim != 1 or src_block_table_ptrs.dtype != torch.uint64:
-        raise TypeError("src_block_table_ptrs must be a 1D uint64 tensor")
-    if src_block_table_ptrs.device != device:
-        raise ValueError("src_block_table_ptrs must be on the idx_mapping device")
-    src_shape = src_block_table_ptrs.shape
-    if src_shape[0] > 0 and src_block_table_ptrs.stride(0) != 1:
-        raise ValueError("src_block_table_ptrs must have unit stride")
-    num_groups = src_shape[0]
-
-    if not isinstance(dst_block_table_ptrs, torch.Tensor):
-        raise TypeError("dst_block_table_ptrs must be a torch.Tensor")
-    if dst_block_table_ptrs.ndim != 1 or dst_block_table_ptrs.dtype != torch.uint64:
-        raise TypeError("dst_block_table_ptrs must be a 1D uint64 tensor")
-    if dst_block_table_ptrs.device != device:
-        raise ValueError("dst_block_table_ptrs must be on the idx_mapping device")
-    dst_shape = dst_block_table_ptrs.shape
-    if dst_shape[0] != num_groups:
-        raise ValueError(
-            f"dst_block_table_ptrs must have {num_groups} entries, "
-            f"got {dst_shape[0]}"
-        )
-    if dst_shape[0] > 0 and dst_block_table_ptrs.stride(0) != 1:
-        raise ValueError("dst_block_table_ptrs must have unit stride")
-
-    if not isinstance(block_table_strides, torch.Tensor):
-        raise TypeError("block_table_strides must be a torch.Tensor")
-    if block_table_strides.ndim != 1 or block_table_strides.dtype != torch.int64:
-        raise TypeError("block_table_strides must be a 1D int64 tensor")
-    if block_table_strides.device != device:
-        raise ValueError("block_table_strides must be on the idx_mapping device")
-    strides_shape = block_table_strides.shape
-    if strides_shape[0] != num_groups:
-        raise ValueError(
-            f"block_table_strides must have {num_groups} entries, "
-            f"got {strides_shape[0]}"
-        )
-    if strides_shape[0] > 0 and block_table_strides.stride(0) != 1:
-        raise ValueError("block_table_strides must have unit stride")
-
-    if not isinstance(sliding_window_reach, torch.Tensor):
-        raise TypeError("sliding_window_reach must be a torch.Tensor")
-    if sliding_window_reach.ndim != 1 or sliding_window_reach.dtype != torch.int32:
-        raise TypeError("sliding_window_reach must be a 1D torch.int32 tensor")
-    if sliding_window_reach.device != device:
-        raise ValueError("sliding_window_reach must be on the idx_mapping device")
-    reach_shape = sliding_window_reach.shape
-    if reach_shape[0] != num_groups:
-        raise ValueError(
-            f"sliding_window_reach must have {num_groups} entries, "
-            f"got {reach_shape[0]}"
-        )
-    if reach_shape[0] > 0 and sliding_window_reach.stride(0) != 1:
-        raise ValueError("sliding_window_reach must have unit stride")
-
-    if not isinstance(block_sizes, torch.Tensor):
-        raise TypeError("block_sizes must be a torch.Tensor")
-    if block_sizes.ndim != 1 or block_sizes.dtype != torch.int32:
-        raise TypeError("block_sizes must be a 1D torch.int32 tensor")
-    if block_sizes.device != device:
-        raise ValueError("block_sizes must be on the idx_mapping device")
-    sizes_shape = block_sizes.shape
-    if sizes_shape[0] != num_groups:
-        raise ValueError(
-            f"block_sizes must have {num_groups} entries, got {sizes_shape[0]}"
-        )
-    if sizes_shape[0] > 0 and block_sizes.stride(0) != 1:
-        raise ValueError("block_sizes must have unit stride")
-
-    if not isinstance(num_blocks, torch.Tensor):
-        raise TypeError("num_blocks must be a torch.Tensor")
-    if num_blocks.ndim != 2 or num_blocks.dtype != torch.int32:
-        raise TypeError("num_blocks must be a 2D int32 tensor")
-    if num_blocks.device != device:
-        raise ValueError("num_blocks must be on the idx_mapping device")
-    blocks_shape = num_blocks.shape
-    if blocks_shape[0] != num_groups:
-        raise ValueError(
-            f"num_blocks must have {num_groups} groups, got {blocks_shape[0]}"
-        )
-    if blocks_shape[1] > 0 and num_blocks.stride(1) != 1:
-        raise ValueError("num_blocks must have unit column stride")
-    blocks_stride0 = num_blocks.stride(0)
-    if blocks_shape[0] > 1 and blocks_shape[1] > 0 and blocks_stride0 < blocks_shape[1]:
-        raise ValueError("num_blocks rows must not overlap")
-
-    max_num_reqs = blocks_shape[1]
-    if num_reqs > max_num_reqs:
-        raise ValueError(
-            f"idx_mapping has {num_reqs} requests but num_blocks has only "
-            f"{max_num_reqs} request slots"
-        )
-    if num_computed_tokens is not None:
-        if not isinstance(num_computed_tokens, torch.Tensor):
-            raise TypeError("num_computed_tokens must be a torch.Tensor")
-        if num_computed_tokens.ndim != 1 or num_computed_tokens.dtype != torch.int32:
-            raise TypeError("num_computed_tokens must be a 1D int32 tensor")
-        if num_computed_tokens.device != device:
-            raise ValueError("num_computed_tokens must be on the idx_mapping device")
-        computed_shape = num_computed_tokens.shape
-        if computed_shape[0] > 0 and num_computed_tokens.stride(0) != 1:
-            raise ValueError("num_computed_tokens must have unit stride")
-        if computed_shape[0] < max_num_reqs:
-            raise ValueError(
-                f"num_computed_tokens must have at least {max_num_reqs} entries, "
-                f"got {computed_shape[0]}"
-            )
-
-    if num_groups == 0 or num_reqs_padded == 0:
+    validated = _validate_gather_block_tables_inputs(
+        idx_mapping,
+        src_block_table_ptrs,
+        dst_block_table_ptrs,
+        block_table_strides,
+        num_blocks,
+        num_reqs_padded,
+        sliding_window_reach,
+        block_sizes,
+        num_computed_tokens,
+        max_num_blocks_hint,
+    )
+    if validated is None:
         return None
+    (
+        num_reqs,
+        num_groups,
+        blocks_stride0,
+        num_reqs_padded,
+        max_num_blocks_hint,
+        device,
+    ) = validated
 
     dev_idx = device.index
     if dev_idx is None:
