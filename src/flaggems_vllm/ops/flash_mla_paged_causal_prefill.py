@@ -3,11 +3,15 @@
 
 from __future__ import annotations
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
+
+logger = logging.getLogger(__name__)
 
 _NUM_HEADS = 8
 _KEY_DIM = 576
@@ -223,6 +227,7 @@ def flash_mla_paged_causal_prefill(
     normalization. Empty visible sets return (zero, -inf, +inf). Pass
     `out` as a tuple of three disjoint destination tensors to reuse buffers.
     """
+    logger.debug("GEMS FLASH_MLA_PAGED_CAUSAL_PREFILL")
     if runtime.device.vendor_name != "metax" or q.device.type != "cuda":
         raise NotImplementedError("paged causal MLA prefill requires a MetaX device")
     if (
