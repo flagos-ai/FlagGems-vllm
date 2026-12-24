@@ -29,9 +29,9 @@ what BW1101 (64 CU, 64 KiB LDS, 256 VGPR/thread, wave64,
   bandwidth, small live tiles for LDS and registers. The tile cannot be made to
   fit, since QK and PV consume it in different layouts (see
   ``BLOCK_K_BY_DQK``).
-* The accumulator is rescaled only when the running max grows, which removes a
-  [BH, DV] multiply from almost every iteration. The result is the exact online
-  softmax, not an approximation.
+* The accumulator is rescaled on a fixed cadence rather than on a data-dependent
+  gate, which removes a [BH, DV] multiply from almost every iteration. The
+  result is the exact online softmax, not an approximation.
 * Few query tokens are spread over the CUs by splitting TOPK; the partial
   results are recombined by a second kernel.
 """
@@ -47,52 +47,27 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.runtime import torch_device_fn
-from flaggems_vllm.utils import libentry
+from flaggems_vllm.utils import has_triton_tle, libentry
 
 try:
     from triton import knobs
 except ImportError:
     knobs = None
 
-# Probe the TLE primitives and GPU API this kernel needs via
-# tle_api.is_tle_supported so builds without them still import cleanly.
-_REQUIRED_TLE_PRIMITIVES = ("gpu.alloc", "gpu.copy", "gpu.local_ptr")
-_REQUIRED_TLE_GPU_ATTRIBUTES = ("smem", "async_commit_group", "async_wait_group")
-
-
-def _probe_tle() -> Tuple[bool, str]:
+# Only the LDS path needs TLE; the register kernel works on plain Triton.
+_TLE_PRIMITIVES = ("gpu.alloc", "gpu.copy", "gpu.local_ptr")
+if has_triton_tle(3, 6, 0):
     try:
         import triton.experimental.tle as tle_api
-        import triton.experimental.tle.language as tle
-    except Exception as exc:
-        return False, f"triton.experimental.tle unavailable: {exc}"
-    try:
-        supported = tle_api.is_tle_supported(_REQUIRED_TLE_PRIMITIVES)
-    except Exception as exc:
-        return False, f"TLE capability probe failed: {exc}"
-    if not supported:
-        missing = [
-            name
-            for name in _REQUIRED_TLE_PRIMITIVES
-            if not tle_api.is_tle_supported(name)
-        ]
-        detail = ", ".join(missing) if missing else ", ".join(_REQUIRED_TLE_PRIMITIVES)
-        return False, f"compiler does not support {detail}"
-    gpu = getattr(tle, "gpu", None)
-    missing = [name for name in _REQUIRED_TLE_GPU_ATTRIBUTES if not hasattr(gpu, name)]
-    if missing:
-        return (
-            False,
-            f"triton build lacks required TLE gpu attribute(s): {', '.join(missing)}",
-        )
-    return True, ""
 
-
-HAS_TLE, TLE_DISABLED_REASON = _probe_tle()
-if HAS_TLE:
-    import triton.experimental.tle.language as tle
+        HAS_TLE = bool(tle_api.is_tle_supported(_TLE_PRIMITIVES))
+        tle = tle_api.language if HAS_TLE else None
+    except (ImportError, AttributeError):
+        tle = None
+        HAS_TLE = False
 else:
     tle = None
+    HAS_TLE = False
 
 LOG2E = 1.4426950408889634
 LN2 = tl.constexpr(0.6931471805599453)
@@ -102,22 +77,21 @@ M_FLOOR = tl.constexpr(-1.0e30)
 L_LIMIT = tl.constexpr(1.0e19)
 
 BLOCK_H = 64
-# 512 prefers the narrow block (119 -> 45 spills, +3%); at 576 the extra pe
-# columns make per-iteration cost dominate (15% slower).
+# At DQK=576 the extra pe columns make the per-iteration cost dominate, so it
+# uses a wider key block than DQK=512.
 BLOCK_K_BY_DQK = {512: 32, 576: 64}
-# TOPK in one block peels the loop and stops spilling (41 vs 134), worth ~1.4x.
+# TOPK in one block peels the loop and stops spilling.
 BLOCK_K_SINGLE = 128
 BLOCK_D = 128
-# At 32 KiB the single-block tile leaves room for only two work groups per CU;
-# halving it buys a third and fourth (1.08-1.11x on TOPK=128). Multi-block pays
-# for the extra chunks on every iteration.
+# A 32 KiB single-block tile leaves room for only two work groups per CU;
+# 64 leaves room for more. The multi-block path pays for the extra chunks on
+# every iteration.
 BLOCK_D_SINGLE = 64
 _NUM_WARPS = 4
-# Above 4 the accumulator no longer fits 256 VGPRs and spills return (94 at 5,
-# 506 at 8). Three is worth 3.5% on the DQK=512 multi-block path only.
+# Above 4 the accumulator no longer fits 256 VGPRs and spills return; three is
+# used on the DQK=512 multi-block path only.
 _WAVES_PER_EU = 3
-# One wave wins for the peeled body under the short LDS latency assumption; see
-# the launch site.
+# One wave is best for the peeled body under the short LDS latency assumption.
 _WAVES_SINGLE = 1
 _NUM_STAGES = 1
 # Detecting a growing max costs a cross-wave reduction and an s_barrier per
@@ -127,11 +101,11 @@ _NUM_STAGES = 1
 RESCALE_PERIOD = 32
 # Read the KV tile twice - transposed for QK, natural for PV - rather than
 # transposing it in registers, which costs an LDS round trip on the critical
-# path and forces the tile to spill. Affordable where the gather is not the
-# constraint, as on the DeepSeek-V4.1-Flash replay.
+# path and forces the tile to spill. This only pays where the gather is not the
+# constraint.
 QK_TRANSPOSED = True
 # Register-limited to 3 work groups per CU, but each split costs a [HQ, DV] f32
-# partial; measurements turn over at 2.
+# partial; target two CTAs per CU.
 _CTAS_PER_CU = 2
 # The combine kernel unrolls over the splits.
 _MAX_SPLIT = 16
@@ -139,9 +113,10 @@ _MAX_SPLIT = 16
 # than the split saves on the device.
 _MIN_SPLIT_BLOCKS = 4
 # Splitting fills the gap between live work items and the occupancy target; half
-# full still wins (1.13-1.59x at 64 of 128 items), 96 and 120 already lose.
+# full is the cutoff.
 _MIN_SPLIT_GAIN = 2
-# Short rows give up the peeled body too, so the turnover is an eighth of target.
+# Short rows give up the peeled body too, so require a larger gain before
+# splitting.
 _SHORT_SPLIT_GAIN = 16
 
 
@@ -212,9 +187,8 @@ def _hcu_sparse_mla_fwd_kernel(
     lo = split * chunk
     if SINGLE_BLOCK:
         # Keep the one-block loop bounds static so the body is peeled even when
-        # topk_length is a runtime tensor. vLLM always passes topk_length; with
-        # a runtime `hi` the compiler emits a real loop around the peeled body
-        # and the TOPK=128 path regresses by ~15%.
+        # topk_length is a runtime tensor; a runtime `hi` emits a real loop
+        # around the peeled body.
         hi = 1
     else:
         hi = tl.minimum(lo + chunk, tl.cdiv(topk_len, BK))
@@ -292,8 +266,9 @@ def _hcu_sparse_mla_fwd_kernel(
         # Multi-block. The fixed-period rescale normally keeps l_i inside f32. If
         # a row's running max jumped far enough within one period to overflow it,
         # sweep the work item once more with a rescale on every block (cad == 0).
-        # The body repeats the one above instead of sharing it: a helper costs
-        # 2-19x. `again` is uniform and false for any input that stays in range.
+        # The body repeats the one above instead of sharing it so the loop stays
+        # statically peeled. `again` is uniform and false for any input that
+        # stays in range.
         cad = RESCALE_PERIOD - 1
         again = True
         while again:
@@ -503,9 +478,8 @@ def _hcu_sparse_mla_lds_fwd(
     cad = RESCALE_PERIOD - 1 if RESCALE_PERIOD > 0 else 0
     again = True
     while again:
-        # Unrolling the key-block loop twice is worth 0.9-2.9% (measured
-        # 1112->1101, 1129->1097, 1123->1107 us at SKV 86k/32k/180k). It costs
-        # three spill slots against the extra addressing the roll-up keeps live.
+        # Unrolling the key-block loop twice keeps the addressing live across
+        # iterations; it costs three spill slots.
         for ck in tl.range(lo, hi, loop_unroll_factor=2):
             t_offs = ck * BK + offs_t
             ids = tl.load(t_base + t_offs, mask=t_offs < topk_len, other=-1)
@@ -524,9 +498,8 @@ def _hcu_sparse_mla_lds_fwd(
             tl.debug_barrier()
             # Two independent key chains over the column chunks, summed after the
             # loop. Chaining every chunk's dot onto one accumulator makes the QK
-            # mmacs a single serial dependency along K, and that costs 5.1-5.3%:
-            # measured 1157->1101, 1153->1097 and 1164->1106 us at SKV 86k/32k/180k.
-            # Four chains are 14% worse and three are 17% worse, so two it is.
+            # mmacs a single serial dependency along K; two chains balance that
+            # against register pressure.
             s0 = tl.zeros([BH, BK], dtype=tl.float32)
             s1 = tl.zeros([BH, BK], dtype=tl.float32)
             for c in tl.static_range(NBD):
@@ -671,26 +644,21 @@ _LDS_FWD_KERNEL = libentry()(_hcu_sparse_mla_lds_fwd)
 def _backend_launch_options(dqk: int, split: bool, single: bool) -> dict:
     """Backend-specific launch options, skipped on backends that lack them.
 
-    ``kpack=2`` widens the per-lane K footprint of the MFMA operands, which pays
-    off for the 512-wide rows (5-12%) but regresses the 576-wide ones, so it is
-    selected per DQK.
+    ``kpack=2`` widens the per-lane K footprint of the MFMA operands; it pays
+    off for the 512-wide rows but regresses the 576-wide ones, so it is selected
+    per DQK.
 
-    ``sched_latency`` makes the scheduler assume a longer LDS latency, so it
-    hoists the ds_reads of the PV operand away from the mmacs that consume
-    them; most of the inner loop's ``s_waitcnt lgkmcnt(0)`` barrier pairs sit
-    immediately before an mmac without this hint, and with only 3 work groups
-    per CU there is no other wave to cover that latency. The useful depth
-    depends on how far the reads can be hoisted: the multi-block loop wants
-    ``ds80`` (1.05-1.09x over ``ds32``), while the peeled single-block body has
-    nothing to hide behind and the same value costs it 2-4%.
+    ``sched_latency`` makes the scheduler assume a longer LDS latency so it
+    hoists the ds_reads of the PV operand away from the mmacs that consume them.
+    The multi-block loop benefits from a deeper tier; the peeled single-block
+    body has nothing to hide behind and prefers a shorter one.
 
-    ``waves_per_eu_exact`` makes ``waves_per_eu`` actually pin the register
-    budget, which this kernel needs: without it the allocator keeps sizing for
-    occupancy and spills 321 values instead of 45 (2.9x on the TOPK=128 rows).
+    ``waves_per_eu_exact`` makes ``waves_per_eu`` pin the register budget; the
+    allocator otherwise sizes for occupancy and spills.
 
     ``in_thread_transpose`` transposes the PV operand in registers before the
-    local stores instead of reading it out of LDS two bytes at a time, worth
-    1.17-1.35x here. Both are opt-in on gfx938 because they cost other kernels.
+    local stores instead of reading it out of LDS two bytes at a time. Both are
+    opt-in on gfx938 because they cost other kernels.
     """
     try:
         import importlib
@@ -705,16 +673,16 @@ def _backend_launch_options(dqk: int, split: bool, single: bool) -> dict:
         )
         if "schedule_hint" not in fields:
             continue
-        # iglp_opt interleaves the MFMA stream with the KV gather and the LDS
-        # reads of the transposed PV operand (4-11% on BW1101).
+        # Interleaves the MFMA stream with the KV gather and the LDS reads of
+        # the transposed PV operand.
         options = {"schedule_hint": "attention"}
         # Fold Q's load into the dot operand layout, dropping the LDS round trip
         # it otherwise pays. Only d_qk == d_v keeps the kWidth-wide contiguous
-        # read; at 576 the rope tail makes the fold cost ~20%.
+        # read; at 576 the rope tail makes the fold cost more.
         if "fold_load_to_dot_operand" in fields and dqk == 512:
             options["fold_load_to_dot_operand"] = True
-        # Worth 2.3% on the peeled single-block body, but 27% and 36% worse on
-        # the multi-block loop and the 576-wide query, so scoped to the former.
+        # The gfx938 schedule model helps the peeled single-block body but
+        # regresses the multi-block loop and the 576-wide query.
         v2 = bool("gfx938_sched_model_v2" in fields and single and dqk == 512)
         if v2:
             options["gfx938_sched_model_v2"] = True
@@ -726,11 +694,10 @@ def _backend_launch_options(dqk: int, split: bool, single: bool) -> dict:
             options["kpack"] = 2
         if not split and "sched_latency" in fields:
             # The latency tier and the waves-per-SIMD hint reach the same
-            # scheduler, so they are tuned as a pair.
+            # scheduler, so they are chosen together.
             if single:
-                # Under the gfx938 model the peeled body wants a much shorter
-                # LDS latency and prefers ds8 (0.956x, against 0.945x at ds32
-                # and 0.870x at ds64); it turns back over below ds8.
+                # The peeled body wants a short tier under the gfx938 model;
+                # otherwise 64.
                 tier = 8 if v2 else 64
             elif dqk == 512:
                 tier = 40
@@ -747,12 +714,11 @@ def _cu_count(device_index: int) -> int:
 
 
 # Compiled launchers and their replay plans, keyed the same way `_plan` is.
-# `LibEntry` re-derives a cache key from all 34 kernel parameters on every call,
-# specializing each tensor argument, which costs ~58us of host time against a
-# ~7us launch - and on the short rows that entry overhead is most of the
-# latency. A plan keeps the launcher's C entry and the stride/scalar arguments
-# that stay fixed for the key; only the operand arguments and the stream are
-# supplied on replay, so the key has to name everything else the plan fixes.
+# `LibEntry` rebuilds a specialization key from every kernel argument on each
+# call, which dominates host time on short rows. A plan keeps the launcher's C
+# entry and the stride/scalar arguments that stay fixed for the key; only the
+# operand arguments and the stream are supplied on replay, so the key has to
+# name everything else the plan fixes.
 _LAUNCH_CACHE = {}
 
 # The generated C entry takes the cooperative flag, grid, stream, function and
@@ -787,14 +753,13 @@ def _spec_bits(tensors):
 
 
 # Partial-accumulator scratch for the split path. It never escapes the op, so it
-# is kept across calls: allocating it costs ~5us of host time against a ~7us
-# kernel launch, and on the rows this path serves the host is most of the
-# latency. One base buffer per (device, stream) grows to the largest shape seen,
-# with the per-shape views cached. Keying on the stream keeps concurrent callers
-# apart; within one stream the launches are ordered, so reuse is safe. The entry
-# count is bounded because the stream is not stable in every caller, and the
-# dict holds the only reference, so past `_MAX_WORKSPACE_STREAMS` the least
-# recently used entry is dropped.
+# is kept across calls instead of reallocated on the short rows this path serves.
+# One base buffer per (device, stream) grows to the largest shape seen, with the
+# per-shape views cached. Keying on the stream keeps concurrent callers apart;
+# within one stream the launches are ordered, so reuse is safe. The entry count
+# is bounded because the stream is not stable in every caller, and the dict holds
+# the only reference, so past `_MAX_WORKSPACE_STREAMS` the least recently used
+# entry is dropped.
 _WORKSPACE = collections.OrderedDict()
 _MAX_WORKSPACE_STREAMS = 8
 
@@ -931,18 +896,14 @@ def _plan(
 
     TOPK is only split when BH-head items cannot fill the CUs, which is the
     regime the latency is dominated by idle CUs rather than by the gather.
-    Splitting costs a second kernel launch, which the replayed launcher brings
-    down to ~7us of host time, so it has to buy back about that much of device
-    time.
+    Splitting costs a second kernel launch, so it has to save more than that on
+    the device.
     """
     items = sq * (hq // BLOCK_H)
     target = _CTAS_PER_CU * n_cu
     saturated = items * _MIN_SPLIT_GAIN > target
-    # The peeled wide block is straight-line code that does not spill, worth
-    # more than the CUs it leaves idle - until there are almost no work items.
-    # Measured on TOPK=128 against the vendor, trading it for a narrow block
-    # split four ways: 0.83x -> 0.98x at 4 items and 0.88x at 8, but 0.78x at
-    # 12 and 0.54x at 32.
+    # The peeled wide block is straight-line code that does not spill; prefer it
+    # unless there are almost no work items.
     if topk <= BLOCK_K_SINGLE and items * _SHORT_SPLIT_GAIN > target:
         block_k = BLOCK_K_SINGLE
     else:
@@ -969,10 +930,6 @@ def flash_mla_sparse_fwd(
     topk_length: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sparse attention prefill kernel; see flaggems_vllm.ops.flashmla_sparse."""
-    if not HAS_TLE:
-        raise NotImplementedError(
-            f"Sparse MLA requires Hygon TLE: {TLE_DISABLED_REASON}"
-        )
     assert q.is_contiguous() and kv.is_contiguous() and indices.is_contiguous()
     assert (
         q.dtype == torch.bfloat16
@@ -1087,7 +1044,7 @@ def flash_mla_sparse_fwd(
     # The KV tile fits in LDS whole only at this block size. Keeping it there
     # lets QK and PV read the gathered rows once instead of twice, which is the
     # difference between the two layouts' gather traffic.
-    lds_tile = DQK == DV == 512 and nsplit == 1 and chunk > 1
+    lds_tile = HAS_TLE and DQK == DV == 512 and nsplit == 1 and chunk > 1
 
     def _fwd_launch():
         fwd_options = _backend_launch_options(DQK, nsplit > 1, chunk == 1)
@@ -1119,9 +1076,7 @@ def flash_mla_sparse_fwd(
                 num_warps=_NUM_WARPS,
                 num_stages=_NUM_STAGES,
                 waves_per_eu=1,
-                # Tuned over the whole KV range, not just one band: ds80 is 0.4%
-                # over ds64 and 0.8% over ds96/ds120, with the ranking the same
-                # at SKV 86k and 180k.
+                # The LDS path prefers the deep ds80 tier across the KV range.
                 **dict(
                     lds_options,
                     lds_dot_operands=True,
@@ -1144,16 +1099,14 @@ def flash_mla_sparse_fwd(
             RESCALE_PERIOD=RESCALE_PERIOD if chunk > 1 else 0,
             SINGLE_BLOCK=chunk == 1 and nsplit == 1,
             # Only where the loop actually iterates: with one key block the tile
-            # is never re-read from cache, so the second read is a second miss
-            # (0.831x -> 0.735x on the TOPK=128 band) while TOPK=640 gains
-            # 1.022x -> 1.067x. Not at DQK=576, where the deeper K extent makes
-            # the second read lose across the whole TOPK=2048 band.
+            # is never re-read from cache, so the second read is a second miss.
+            # Not at DQK=576, where the deeper K extent makes the second read
+            # lose across the TOPK band.
             QK_TRANSPOSED=QK_TRANSPOSED and DQK == DV and chunk > 1,
             num_warps=_NUM_WARPS,
             num_stages=_NUM_STAGES,
-            # Three waves only pays on the same DQK=512 multi-block path
-            # (1.057x -> 1.093x); it is flat on the peeled body and costs 7% at
-            # DQK=576.
+            # Three waves only pays on the DQK=512 multi-block path; it is flat
+            # on the peeled body and costs at DQK=576.
             waves_per_eu=(
                 _WAVES_PER_EU
                 if QK_TRANSPOSED and DQK == DV and chunk > 1

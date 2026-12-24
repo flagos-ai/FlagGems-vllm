@@ -16,6 +16,7 @@ import dataclasses
 import inspect
 import math
 import random
+import sys
 from typing import List, Optional, Tuple
 
 import pytest
@@ -610,12 +611,15 @@ def test_flash_mla_sparse_rows_without_valid_index(d_qk):
 @pytest.mark.flash_mla_sparse_fwd
 @pytest.mark.parametrize("d_qk", [512, 576])
 @pytest.mark.parametrize("s_q", [64, 256])
-def test_flash_mla_sparse_repeated_launch(d_qk, s_q):
+def test_flash_mla_sparse_repeated_launch(d_qk, s_q, monkeypatch):
     """The second call replays the captured launcher and must match the first.
 
     s_q=64 takes the split path, which replays both the forward and combine
     kernels; s_q=256 takes the single-launch LDS (512) or register (576) path.
     """
+    monkeypatch.setattr(
+        sys.modules[__name__], "_flashmla_sparse_counter", _flashmla_sparse_counter
+    )
     param = Flashmla_Sparse_Test_Param(
         s_q, 4096, 640, h_q=64, d_qk=d_qk, have_attn_sink=True
     )
@@ -627,6 +631,26 @@ def test_flash_mla_sparse_repeated_launch(d_qk, s_q):
     second = flaggems_vllm.flash_mla_sparse_fwd(*args)
     for expected, actual in zip(first, second):
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    _check_against_torch(q, kv, indices, attn_sink, topk_length)
+
+
+@pytest.mark.flash_mla_sparse_fwd
+def test_flash_mla_sparse_tle_fallback(monkeypatch):
+    if flaggems_vllm.vendor_name != "hygon":
+        pytest.skip("Requires Hygon backend")
+    from flaggems_vllm.runtime.backend._hygon.ops import flashmla_sparse
+
+    monkeypatch.setattr(flashmla_sparse, "HAS_TLE", False)
+    monkeypatch.setattr(flashmla_sparse, "_LAUNCH_CACHE", {})
+    monkeypatch.setattr(
+        sys.modules[__name__], "_flashmla_sparse_counter", _flashmla_sparse_counter
+    )
+    param = Flashmla_Sparse_Test_Param(
+        256, 4096, 640, h_q=64, d_qk=512, have_attn_sink=True
+    )
+    q, kv, indices, attn_sink, topk_length = FlashmlaSparseTestKit.make_input_flashmla(
+        param
+    )
     _check_against_torch(q, kv, indices, attn_sink, topk_length)
 
 
