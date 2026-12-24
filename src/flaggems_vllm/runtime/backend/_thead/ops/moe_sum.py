@@ -260,7 +260,7 @@ def moe_sum(
 
     Aligned with vLLM / vllm-sail ``moe_sum(input, output, topk_ids=None, expert_map=None)``.
     """
-    logger.debug("GEMS_THEAD MOE SUM")
+    logger.debug("GEMS_THEAD MOE_SUM")
     _check_moe_sum_inputs(input, output)
     num_tokens, topk, hidden_size = input.shape
     if topk_ids is not None and (
