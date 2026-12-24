@@ -66,11 +66,8 @@ __all__ = [
     "hc_gate_mix",
     "hc_silu",
     "insert_context_kv",
-    *(
-        ("lightning_attention", "lightning_attention_decode")
-        if "lightning_attention_decode" in globals()
-        else ()
-    ),
+    *(("lightning_attention",) if "lightning_attention" in globals() else ()),
+    *(("linear_decode_forward",) if "linear_decode_forward" in globals() else ()),
     "lora_expand",
     "mamba_mixer2",
     "mamba_mixer2_forward",

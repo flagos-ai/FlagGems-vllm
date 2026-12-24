@@ -116,7 +116,9 @@ from flaggems_vllm.runtime.backend._metax.ops.hyperconnection import (
 from flaggems_vllm.runtime.backend._metax.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._metax.ops.lightning_attention import (
     lightning_attention,
-    lightning_attention_decode,
+)
+from flaggems_vllm.runtime.backend._metax.ops.linear_decode_forward import (
+    linear_decode_forward,
 )
 from flaggems_vllm.runtime.backend._metax.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._metax.ops.mamba_mixer import mamba_mixer
@@ -217,7 +219,7 @@ __all__ = [
     "hc_split_sinkhorn",
     "int8_einsum",
     "lightning_attention",
-    "lightning_attention_decode",
+    "linear_decode_forward",
     "mamba_mixer",
     "marlin_gemm",
     "matmul_persistent",

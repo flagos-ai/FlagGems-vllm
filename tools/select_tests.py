@@ -110,9 +110,14 @@ THEAD_MEGAPREATTENTION_SOURCES = (
 )
 
 
-MTHREADS_LIGHTNING_ATTENTION_SOURCES = (
-    "src/flaggems_vllm/runtime/backend/_mthreads/ops/lightning_attention_decode.py",
-    "src/flaggems_vllm/runtime/backend/_mthreads/ops/lightning_attention_prefill.py",
+# Decode imports device and validation helpers from these backends' prefill
+# modules and reuses the prefill test inputs and benchmark timer.
+LIGHTNING_ATTENTION_SHARED_SOURCES = (
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/lightning_attention.py",
+    "src/flaggems_vllm/runtime/backend/_nvidia/hopper/ops/lightning_attention.py",
+    "src/flaggems_vllm/runtime/backend/_thead/ops/lightning_attention.py",
+    "tests/test_lightning_attention.py",
+    "benchmark/test_lightning_attention.py",
 )
 
 MARLIN_BACKEND_SOURCES = {
@@ -139,8 +144,11 @@ MARLIN_BENCHMARKS = {
 # Some existing tests do not follow the source-stem naming convention.
 EXPLICIT_SOURCE_TO_TESTS = {
     **{
-        source: ["tests/test_lightning_attention.py"]
-        for source in MTHREADS_LIGHTNING_ATTENTION_SOURCES
+        source: [
+            "tests/test_lightning_attention.py",
+            "tests/test_linear_decode_forward.py",
+        ]
+        for source in LIGHTNING_ATTENTION_SHARED_SOURCES
     },
     # The Ascend gate-beta override is covered by the shared KDA suite.
     "src/flaggems_vllm/runtime/backend/_ascend/FLA/fused_kda_gate_beta.py": [
@@ -519,10 +527,7 @@ EXPLICIT_SOURCE_TO_TESTS = {
 
 # Same for benchmarks: keep explicit entries only for non-standard names that cannot be inferred from the source stem.
 EXPLICIT_SOURCE_TO_BENCHMARKS = {
-    **{
-        source: ["benchmark/test_lightning_attention.py"]
-        for source in MTHREADS_LIGHTNING_ATTENTION_SOURCES
-    },
+    "tests/test_linear_decode_forward.py": ["benchmark/test_linear_decode_forward.py"],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/_dsv41_o_proj_prefill.py": [
         "benchmark/test_dsv41_o_proj.py",
     ],
@@ -963,6 +968,16 @@ def tests_for_source(path: str, tests: set[str]) -> list[str]:
 
 def benchmarks_for_source(path: str, benchmarks: set[str]) -> list[str]:
     path = marlin_source(path)
+    # Keep this dependency one-way. tests_for_benchmark reverses explicit mappings.
+    if path in LIGHTNING_ATTENTION_SHARED_SOURCES:
+        return [
+            target
+            for target in (
+                "benchmark/test_lightning_attention.py",
+                "benchmark/test_linear_decode_forward.py",
+            )
+            if target in benchmarks
+        ]
     if path in EXPLICIT_SOURCE_TO_BENCHMARKS:
         return [
             benchmark
