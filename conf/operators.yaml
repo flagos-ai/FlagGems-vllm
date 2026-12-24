@@ -1803,13 +1803,11 @@ ops:
   - alpha: '5.4'
 - id: gather_kda_state
   description: |
-    Gathers KDA recurrent states from the paged cache into the [N, H, K, V]
-    layout expected by the AscendC chunk operator, zeroing slots without an
-    initial state, with the transpose folded into a single kernel.
-    Targeted at vllm-ascend versions earlier than 0.30.0. When it is later
-    than 0.30.0, the upstream has implemented its own Triton kernel.
+    Gathers selected KDA/Mamba recurrent-state rows from a paged cache [N, *S]
+    into a contiguous [B, *S] tensor matching vllm-ascend v0.32.0rc1
+    gather_initial_states, zeroing fresh sequences without reading cache rows.
   for:
-    - torch chain (gather -> clear_ssm_states -> transpose-copy)
+    - vllm-ascend gather_initial_states (Ascend) / PyTorch index_select+where (Hygon)
   labels:
     - fused
     - FLA

@@ -18,39 +18,37 @@ import pytest
 import torch
 
 import flaggems_vllm
+from tests.test_gather_kda_state import (
+    load_vllm_ascend_gather_initial_states,
+    pytorch_gather_initial_states,
+)
 
 from . import base
 
-if flaggems_vllm.vendor_name == "ascend":
-    torch_npu = pytest.importorskip("torch_npu")
-
-# Production context: GLM-5.3-Flash-W8A8 serving profile (random 16k-in /
-# 1k-out @ 4-way concurrency, TP16 + EP16, MTP spec=3).  Shape source:
-# kernel_details.csv of the per-rank baseline profiles (aggregated in
-# analysis/op_catalog.csv).
-# Rows 1-4 (production): S=8256 recorded slot count, H=4 = 64 heads / TP16,
-# V=K=128 = head_dim, N in the recorded per-step set {4,8,12,16}.
-# Rows 5-10 (stress): N=32/64 beyond the recorded concurrency (max_num_seqs
-# boundary / extreme), S=16384 doubled pool, H=8 deeper grid axis, K=32
-# drives BK<64 -> BV=next_pow2(V) tiling branch, N=1 single-seq boundary.
+# Production & stress shapes:
+# - Rows 1-4: GLM-5.3-Flash TP16 serving profile (S=8256, H=4, V=K=128, N in {4,8,12,16})
+# - Rows 5-10: stress batch / pool / head / small-row variants
+# - Rows 11-12: GLM-5.3-Flash TP1 cache geometry (S=376, H=64, V=K=128, N in {1, 8})
 SHAPES = (
     # S slots, N seqs, H heads, V, K
-    # ---- production shapes (kernel_details) ----
-    (8256, 4, 4, 128, 128),  # 4 seqs (production)
-    (8256, 8, 4, 128, 128),  # 8 seqs
-    (8256, 12, 4, 128, 128),  # 12 seqs
-    (8256, 16, 4, 128, 128),  # 16 seqs
-    # ---- stress shapes ----
-    (8256, 32, 4, 128, 128),  # stress: max_num_seqs boundary
-    (8256, 64, 4, 128, 128),  # stress: 64 seqs
-    (16384, 16, 4, 128, 128),  # stress: doubled pool
-    (8256, 16, 8, 128, 128),  # stress: H=8
-    (8256, 16, 4, 64, 32),  # stress: K=32 tiling branch
-    (8256, 1, 4, 128, 128),  # stress: 1 seq
+    (8256, 4, 4, 128, 128),
+    (8256, 8, 4, 128, 128),
+    (8256, 12, 4, 128, 128),
+    (8256, 16, 4, 128, 128),
+    (8256, 32, 4, 128, 128),
+    (8256, 64, 4, 128, 128),
+    (16384, 16, 4, 128, 128),
+    (8256, 16, 8, 128, 128),
+    (8256, 16, 4, 64, 32),
+    (8256, 1, 4, 128, 128),
+    (376, 1, 64, 128, 128),
+    (376, 8, 64, 128, 128),
 )
 
 
 class KdaStateGatherBenchmark(base.Benchmark):
+    DEFAULT_DTYPES = [torch.bfloat16, torch.float32]
+
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
         self.shape_desc = "S,N,H,V,K"
@@ -61,30 +59,28 @@ class KdaStateGatherBenchmark(base.Benchmark):
     def get_input_iter(self, dtype) -> Generator:
         for i, (S, N, H, V, K) in enumerate(self.shapes):
             torch.manual_seed(1000 + i)
-            cache = torch.randn(S, H, V, K, dtype=dtype, device=self.device)
-            idx = torch.randperm(S, device="cpu")[:N].to(self.device)
-            has = (torch.rand(N) > 0.3).to(torch.int32).to(self.device)
-            yield cache, idx, has
-
-
-def _torch_gather(cache, idx, has):
-    st = cache[idx]
-    return (
-        torch.where((has > 0).view(-1, 1, 1, 1), st, torch.zeros_like(st))
-        .transpose(-1, -2)
-        .contiguous()
-    )
+            state = torch.randn(S, H, V, K, dtype=dtype, device=self.device)
+            indices = (
+                torch.randperm(S, device="cpu")[:N].to(torch.int32).to(self.device)
+            )
+            has = (torch.rand(N) > 0.3).to(torch.bool).to(self.device)
+            yield state, indices, has
 
 
 @pytest.mark.gather_kda_state
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend" and flaggems_vllm.vendor_name != "enflame",
-    reason="targets Ascend",
+    flaggems_vllm.vendor_name not in ("ascend", "hygon"),
+    reason="targets Ascend and Hygon",
 )
 def test_gather_kda_state_perf():
+    if flaggems_vllm.vendor_name == "ascend":
+        baseline_op = load_vllm_ascend_gather_initial_states()
+    else:
+        baseline_op = pytorch_gather_initial_states
+
     KdaStateGatherBenchmark(
         op_name="gather_kda_state",
-        torch_op=_torch_gather,
+        torch_op=baseline_op,
         gems_op=flaggems_vllm.gather_kda_state,
-        dtypes=[torch.bfloat16],
+        dtypes=[torch.bfloat16, torch.float32],
     ).run()
