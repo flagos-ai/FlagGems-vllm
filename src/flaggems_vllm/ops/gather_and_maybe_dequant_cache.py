@@ -29,6 +29,7 @@ call signature and callers do not need to change.
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 import torch
@@ -38,6 +39,8 @@ import triton.language as tl
 from flaggems_vllm import runtime
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import libentry, libtuner
+
+logger = logging.getLogger(__name__)
 
 FP8_KV_CACHE_DATA_TYPE_AUTO = 0
 FP8_KV_CACHE_DATA_TYPE_FP8E4M3 = 1
@@ -333,6 +336,7 @@ def gather_and_maybe_dequant_cache(
     float32 storage ``scale``.  ``"auto"`` (and the explicit unquantized dtype
     names) copies without conversion.
     """
+    logger.debug("GEMS GATHER_AND_MAYBE_DEQUANT_CACHE")
     if src_cache.ndim != 3 or dst.ndim != 2:
         raise ValueError("src_cache must be 3-D and dst must be 2-D")
     if block_table.ndim != 2 or cu_seq_lens.ndim != 1:
