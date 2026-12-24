@@ -738,6 +738,36 @@ def flash_attn_varlen_func_w8a8_int8(
         splits = 1
     if dim not in (64, 128):
         splits = 1
+    # Keep the existing schedule for explicit splits, local attention and
+    # per-block KV scales. The D128 schedule below assumes four Q heads per KV.
+    d128_gqa = (
+        dim == 128
+        and paged
+        and page_size == 16
+        and group == 4
+        and causal
+        and left < 0
+        and right < 0
+        and softcap <= 0
+        and alibi_slopes is None
+        and not num_splits
+        and not return_softmax_lse
+        and k_descale.stride(2) == v_descale.stride(2) == 0
+    )
+    async_decode = False
+    if d128_gqa and fold and max_seqlen_k >= 1024 and 64 <= parallel_heads <= 512:
+        # A single C550 wave covers four positions x four grouped heads.
+        # Increase KV parallelism for small decode batches.
+        if max_seqlen_q <= 4:
+            async_decode = True
+            block_n, num_warps = 32, 1
+            if max_seqlen_q == 1:
+                splits = min(16, max(4, 2048 // parallel_heads))
+            else:
+                splits = 8 if max_seqlen_k >= 2048 else 4
+        elif max_seqlen_q <= 8 and max_seqlen_k >= 4096 and parallel_heads <= 128:
+            async_decode = True
+            block_n, num_warps, splits = 64, 2, 4
     if num_splits:
         if num_splits > 1 and dim not in (64, 128, 256):
             raise NotImplementedError(
@@ -764,7 +794,45 @@ def flash_attn_varlen_func_w8a8_int8(
         else triton.cdiv(max_seqlen_q, query_tile)
     )
     grid = (tiles * splits, 1 if compact else batch, grid_heads)
+    # Schedule long causal tiles first, distributing heads of the same
+    # tile across SMs. Keep grid.z within the hardware limit.
+    reverse_q = d128_gqa and logical_kv and max_seqlen_q >= 512 and tiles <= 65535
+    if reverse_q:
+        grid = (grid_heads, 1 if compact else batch, tiles)
     with torch_device_fn.device(q.device):
+        # The swizzled V layout uses complete 64-token tiles. Keep the
+        # generic path for very large offsets or unaligned capacities.
+        if (
+            reverse_q
+            and max_seqlen_k % 64 == 0
+            and batch * kv_heads * max_seqlen_k * dim < 2**31
+            and total * heads * dim < 2**31
+            and batch * heads <= 8192
+            and "noaddropt"
+            not in tn_compile_scenario(
+                q, out, cu_seqlens_q, seqused_k, q_descale, k_descale, v_descale
+            )
+        ):
+            from flaggems_vllm.runtime.backend._metax.ops.flash_attention.int8_prefill import (
+                launch_d128_prefill,
+            )
+
+            return launch_d128_prefill(
+                q,
+                k,
+                v,
+                out,
+                cu_seqlens_q,
+                seqused_k,
+                block_table,
+                q_descale,
+                k_descale,
+                v_descale,
+                max_seqlen_q,
+                max_seqlen_k,
+                softmax_scale,
+                compact,
+            )
         if logical_kv:
             packed_shape = (batch, max_seqlen_k, kv_heads, dim)
             packed_stride = (
@@ -809,6 +877,23 @@ def flash_attn_varlen_func_w8a8_int8(
             )
         else:
             kernel_out, kernel_stats = out, lse
+        scenario = "attention-query-warps" if dim == 128 and logical_kv else ""
+        use_async = async_decode or reverse_q
+        if use_async:
+            # Disable the 4 GiB address optimization for large cache pools.
+            scenario = tn_compile_scenario(
+                q,
+                k,
+                v,
+                kernel_out,
+                kernel_stats,
+                block_table,
+                cu_seqlens_q,
+                seqused_k,
+                q_descale,
+                k_descale,
+                v_descale,
+            )
         flash_varlen_int8_fwd_kernel[grid](
             q,
             k,
@@ -872,10 +957,11 @@ def flash_attn_varlen_func_w8a8_int8(
             BM=block_m,
             BN=block_n,
             num_warps=num_warps,
-            num_stages=2 if dim == 256 and logical_kv else 1,
-            pipeline="basic",
-            # Restore the opt-in layout used by the published D128 benchmark.
-            scenario="attention-query-warps" if dim == 128 and logical_kv else "",
+            REVERSE_Q=reverse_q,
+            num_stages=2 if use_async or (dim == 256 and logical_kv) else 1,
+            pipeline="cpasync" if use_async else "basic",
+            scenario=scenario,
+            **({"pipeline_load_num": -1} if use_async else {}),
         )
         if split_kv:
             _flash_int8_merge_splits[(total, heads)](
