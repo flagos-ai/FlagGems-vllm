@@ -33,6 +33,12 @@ from flaggems_vllm.utils.type_utils import (
 logger = logging.getLogger(__name__)
 
 
+# PyTorch 2.14 changed the input gradient at scalar clamp bounds from 1 to 0
+# (pytorch/pytorch#191142). Compare major/minor to include nightly builds.
+_CLAMP_GRAD_INCLUDES_BOUNDS = tuple(map(int, torch.__version__.split(".")[:2])) < (
+    2,
+    14,
+)
 _FULL_LINEAR_MIN_ELEMENTS = 1 << 20
 _LINEAR_BLOCK_SIZES = (128, 256, 512, 1024, 2048, 4096)
 
@@ -121,7 +127,13 @@ def _silu_clamp_value(x, y, limit):
 
 @triton.jit
 def _silu_clamp_grad_values(
-    x, y, grad, limit, NEED_DX: tl.constexpr, NEED_DY: tl.constexpr
+    x,
+    y,
+    grad,
+    limit,
+    NEED_DX: tl.constexpr,
+    NEED_DY: tl.constexpr,
+    INCLUDE_BOUNDS: tl.constexpr,
 ):
     gate = _fmin_nan_propagating(x, limit)
     sig = 1 / (1 + tl.exp(-gate))
@@ -130,10 +142,15 @@ def _silu_clamp_grad_values(
     if NEED_DX:
         up = _fmin_nan_propagating(_fmax_nan_propagating(y, -limit), limit)
         derivative = sig * (1 + gate * (1 - sig))
-        dx = grad * up * derivative * (x <= limit).to(tl.float32)
+        active_x = x <= limit if INCLUDE_BOUNDS else x < limit
+        dx = grad * up * derivative * active_x.to(tl.float32)
     if NEED_DY:
         gate_silu = gate * sig
-        dy = grad * gate_silu * ((y >= -limit) & (y <= limit)).to(tl.float32)
+        if INCLUDE_BOUNDS:
+            active_y = (y >= -limit) & (y <= limit)
+        else:
+            active_y = (y > -limit) & (y < limit)
+        dy = grad * gate_silu * active_y.to(tl.float32)
     return dx, dy
 
 
@@ -293,6 +310,7 @@ def silu_and_mul_with_clamp_backward_linear_kernel(
     dtype: tl.constexpr,
     NEED_DX: tl.constexpr,
     NEED_DY: tl.constexpr,
+    INCLUDE_BOUNDS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     UNMASKED: tl.constexpr,
 ):
@@ -307,7 +325,9 @@ def silu_and_mul_with_clamp_backward_linear_kernel(
     x = tl.load(x_ptr + xo, mask=mask, other=0).to(tl.float32)
     y = tl.load(y_ptr + yo, mask=mask, other=0).to(tl.float32)
     grad = tl.load(grad_ptr + go, mask=mask, other=0).to(tl.float32)
-    dx, dy = _silu_clamp_grad_values(x, y, grad, limit, NEED_DX, NEED_DY)
+    dx, dy = _silu_clamp_grad_values(
+        x, y, grad, limit, NEED_DX, NEED_DY, INCLUDE_BOUNDS
+    )
     if NEED_DX:
         tl.store(dx_ptr + offsets, dx, mask=mask)
     if NEED_DY:
@@ -349,6 +369,7 @@ def silu_and_mul_with_clamp_backward_2d_kernel(
     G_STRIDES: tl.constexpr,
     NEED_DX: tl.constexpr,
     NEED_DY: tl.constexpr,
+    INCLUDE_BOUNDS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -361,7 +382,9 @@ def silu_and_mul_with_clamp_backward_2d_kernel(
     x = tl.load(x_ptr + xo, mask=mask, other=0).to(tl.float32)
     y = tl.load(y_ptr + yo, mask=mask, other=0).to(tl.float32)
     grad = tl.load(grad_ptr + go, mask=mask, other=0).to(tl.float32)
-    dx, dy = _silu_clamp_grad_values(x, y, grad, limit, NEED_DX, NEED_DY)
+    dx, dy = _silu_clamp_grad_values(
+        x, y, grad, limit, NEED_DX, NEED_DY, INCLUDE_BOUNDS
+    )
     if NEED_DX:
         tl.store(dx_ptr + offsets, dx, mask=mask)
     if NEED_DY:
@@ -403,6 +426,7 @@ def silu_and_mul_with_clamp_backward_nd_kernel(
     G_STRIDES: tl.constexpr,
     NEED_DX: tl.constexpr,
     NEED_DY: tl.constexpr,
+    INCLUDE_BOUNDS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -413,7 +437,9 @@ def silu_and_mul_with_clamp_backward_nd_kernel(
     x = tl.load(x_ptr + xo, mask=mask, other=0).to(tl.float32)
     y = tl.load(y_ptr + yo, mask=mask, other=0).to(tl.float32)
     grad = tl.load(grad_ptr + go, mask=mask, other=0).to(tl.float32)
-    dx, dy = _silu_clamp_grad_values(x, y, grad, limit, NEED_DX, NEED_DY)
+    dx, dy = _silu_clamp_grad_values(
+        x, y, grad, limit, NEED_DX, NEED_DY, INCLUDE_BOUNDS
+    )
     if NEED_DX:
         tl.store(dx_ptr + offsets, dx, mask=mask)
     if NEED_DY:
@@ -451,7 +477,7 @@ def _launch_backward(x, y, grad, dx, dy, limit, shape, strides, linear):
     else:
         kernel = silu_and_mul_with_clamp_backward_nd_kernel
         args += (shape, *strides)
-    args += (dx is not None, dy is not None)
+    args += (dx is not None, dy is not None, _CLAMP_GRAD_INCLUDES_BOUNDS)
     with torch_device_fn.device(x.device):
         kernel[lambda meta: (triton.cdiv(n, meta["BLOCK_SIZE"]),)](*args)
 
@@ -600,9 +626,49 @@ def _layout(shape, tensors, allow_dense=False):
     return task_shape, strides, False
 
 
+def _packed_row_shape(x, y):
+    # Two separate tensors are also safe here: only the per-tensor layout
+    # matters because the kernel receives their own pointers.
+    shape = x.shape
+    if not shape or shape[-1] == 0:
+        return None
+    xs = x.stride()
+    ys = y.stride()
+    if xs[-1] != 1 or ys[-1] != 1:
+        return None
+    expected = 2 * shape[-1]
+    for size, sx, sy in zip(reversed(shape[:-1]), reversed(xs[:-1]), reversed(ys[:-1])):
+        if size > 1 and (sx != expected or sy != expected):
+            return None
+        expected *= size
+    return (x.numel() // shape[-1], shape[-1])
+
+
 def _forward(x, y, limit, out=None):
     if x.device != y.device:
         raise ValueError("x and y must be on the same device")
+    if (
+        runtime.device.vendor_name == "hygon"
+        and out is None
+        and not x.is_contiguous()
+        and x.shape == y.shape
+        and x.dtype == y.dtype
+        and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        packed_shape = _packed_row_shape(x, y)
+        if packed_shape is not None:
+            out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+            d = packed_shape[1]
+            _launch_forward(
+                x,
+                y,
+                out,
+                limit,
+                packed_shape,
+                ((2 * d, 1), (2 * d, 1), (d, 1)),
+                False,
+            )
+            return out
     shape = x.shape if x.shape == y.shape else _broadcast_shape(x.shape, y.shape)
     if out is None:
         dtype = _result_dtype(x, y, limit)

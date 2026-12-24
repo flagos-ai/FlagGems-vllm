@@ -3,8 +3,9 @@
 
 """TP8 projection timings on NVIDIA, T-Head, MThreads, MetaX, Hygon and Ascend.
 
-Hardware-normalized timings cover the public operator, including allocation,
-dispatch and stream dependencies. The reference runs outside the timed region.
+Timings exercise the public operator. T-Head reports the median of 50 PPU
+Event samples against the recorded NVIDIA mean. Ascend measures device kernel
+time with do_bench_npu. The reference runs outside the timed region.
 """
 
 import hashlib
@@ -12,7 +13,7 @@ import math
 import os
 from importlib.metadata import version
 from pathlib import Path
-from statistics import fmean
+from statistics import fmean, median
 
 import pytest
 import torch
@@ -20,6 +21,7 @@ import triton
 
 import flaggems_vllm as gems
 from baseline import run_kda_projection_overlap as workload
+from benchmark.base import Benchmark
 from benchmark.conftest import (
     NVIDIA_REFERENCE_CHIPS,
     Config,
@@ -36,6 +38,7 @@ EQUIVALENT_VENDORS = {
     "metax": "MetaX",
     "hygon": "Hygon",
     "ascend": "Ascend NPU",
+    "enflame": "GCU",
 }
 IS_MUSA = gems.vendor_name == "mthreads"
 DEVICE_FN = gems.runtime.torch_device_fn
@@ -55,6 +58,7 @@ pytestmark = [
 
 OP_NAME = "run_kda_projection_overlap"
 REPORT_BELOW_SPEEDUP = 0.95
+PPU_TIMING_PROTOCOL = TIMING_PROTOCOL.replace("-mean", "-median")
 
 
 def _positive(value):
@@ -76,7 +80,7 @@ def _spec(tensor):
 
 
 def _equivalent_baseline(m, args):
-    # event_samples uses fixed call counts, independent of pytest's duration budgets.
+    # The operator benchmark uses fixed warmup and measurement counts.
     if Config.mode.value != "kernel" or Config.parallel:
         raise ValueError(
             "KDA equivalent timing requires serial --mode kernel, no Graph"
@@ -129,7 +133,7 @@ def _equivalent_baseline(m, args):
         )
         if any(source.get(key) != value for key, value in expected.items()):
             raise ValueError(
-                "KDA NVIDIA baseline must use matching no-Graph Event mean timing"
+                "KDA NVIDIA baseline must use the no-Graph CUDA Event mean protocol"
             )
     config = record.get("config", {})
     inputs = dict(
@@ -151,7 +155,8 @@ def _equivalent_baseline(m, args):
     chips = [
         c
         for c in factors.get("chips", [])
-        if c.get("vendor") == gems.vendor_name and _chip_matches(c.get("chip"), gpu)
+        if c.get("vendor") == gems.vendor_name
+        and (gems.vendor_name == "enflame" or _chip_matches(c.get("chip"), gpu))
     ]
     if len(chips) != 1:
         raise ValueError(f"Expected one exact hardware factor for {gpu}")
@@ -171,11 +176,9 @@ def _equivalent_baseline(m, args):
     return record, factor, collection, gpu
 
 
-def _report_speedup(details):
-    speedup = details["normalized_speedup"]
+def _report_speedup(tokens, speedup):
     if not _positive(speedup):
         raise ValueError(f"Invalid KDA equivalent speedup: {speedup}")
-    update_result(OP_NAME, details)
     summary = Config.performance_summaries.setdefault(
         OP_NAME,
         dict(
@@ -185,12 +188,47 @@ def _report_speedup(details):
             below_threshold=[],
         ),
     )
-    case = dict(tokens=details["tokens"], normalized_speedup=speedup)
+    case = dict(tokens=tokens, normalized_speedup=speedup)
     summary["cases"].append(case)
     summary["measured_points"] += 1
     if speedup < REPORT_BELOW_SPEEDUP:
         summary["below_threshold"].append(case)
-    print(f"M={details['tokens']}  等效加速比={speedup:.6f}")
+    print(f"M={tokens}  等效加速比={speedup:.6f}")
+
+
+def _measure_projection(args):
+    def run():
+        return gems.run_kda_projection_overlap(*args)
+
+    if gems.vendor_name == "ascend":
+        from triton.backends.ascend.testing import do_bench_npu
+
+        def run_on_npu():
+            outputs = run()
+            # Each measured call starts with the auxiliary stream idle. MSPTI
+            # can otherwise enqueue the next call while this one is in flight.
+            DEVICE_FN.synchronize()
+            return outputs
+
+        latency = do_bench_npu(run_on_npu, warmup=WARMUP_CALLS, active=TIMED_CALLS)
+        if not _positive(latency):
+            raise ValueError(f"do_bench_npu returned an invalid KDA latency: {latency}")
+        return latency, dict(aggregation="mean")
+
+    label = EQUIVALENT_VENDORS[gems.vendor_name]
+    samples = event_samples(run, DEVICE_FN)
+    if len(samples) != TIMED_CALLS or not all(map(_positive, samples)):
+        raise ValueError(
+            f"KDA requires {TIMED_CALLS} positive finite {label} Event samples"
+        )
+    use_median = gems.vendor_name == "thead"
+    latency = median(samples) if use_median else fmean(samples)
+    return latency, dict(
+        aggregation="median" if use_median else "mean",
+        timing_protocol=PPU_TIMING_PROTOCOL if use_median else TIMING_PROTOCOL,
+        timing_device=f"{label} Event (torch.{gems.device}.Event)",
+        event_samples_ms=samples,
+    )
 
 
 def _equivalent_run(m, args, baseline_file):
@@ -212,15 +250,8 @@ def _equivalent_run(m, args, baseline_file):
             rtol=0.012,
             atol=max(0.01, 0.015 * expected.abs().max().item()),
         )
-    label = EQUIVALENT_VENDORS[gems.vendor_name]
-    samples = event_samples(lambda: gems.run_kda_projection_overlap(*args), DEVICE_FN)
-    if len(samples) != TIMED_CALLS or not all(map(_positive, samples)):
-        raise ValueError(
-            f"KDA requires {TIMED_CALLS} positive finite {label} Event samples"
-        )
-    latency = fmean(samples)
+    latency, timing = _measure_projection(args)
     raw = record["latency_ms"] / latency
-    normalized = raw / factor
     repo = Path(__file__).resolve().parents[1]
     sources = (
         Path(__file__),
@@ -250,6 +281,11 @@ def _equivalent_run(m, args, baseline_file):
         runtime_versions = dict(
             torch_npu=version("torch-npu"), cann=getattr(torch.version, "cann", None)
         )
+        collection = {
+            key: value
+            for key, value in collection.items()
+            if key not in ("timing_device", "timing_protocol", "event_samples_sha256")
+        }
     details = dict(
         tokens=m,
         dims=dict(tokens=m, hidden_size=7168),
@@ -266,16 +302,11 @@ def _equivalent_run(m, args, baseline_file):
         gems_latency_ms=latency,
         hardware_factor=factor,
         raw_speedup=raw,
-        normalized_speedup=normalized,
-        speedup=normalized,
         baseline_bottleneck=record["bottle_neck_unit"],
         baseline_collection=collection,
-        timing_protocol=TIMING_PROTOCOL,
-        timing_device=f"{label} Event (torch.{gems.device}.Event)",
+        **timing,
         warmup_calls=WARMUP_CALLS,
         timed_calls=TIMED_CALLS,
-        aggregation="mean",
-        event_samples_ms=samples,
         config=record["config"],
         baseline_file=str(baseline_file),
         baseline_sha256=hashlib.sha256(baseline_file.read_bytes()).hexdigest(),
@@ -298,34 +329,34 @@ def _equivalent_run(m, args, baseline_file):
         op = gems.run_kda_projection_overlap
         details["dispatch"] = dict(path=f"{op.__module__}.{op.__name__}")
         if gems.vendor_name == "ascend":
-            from flaggems_vllm.runtime.backend._ascend.ops.run_kda_projection_overlap import (
-                tp8_host,
-            )
-
-            host = tp8_host(args[0].device.index)
-            details["dispatch"]["implementation"] = (
-                "cann_triton_tp8"
-                if host is not None and host.used_tp8()
-                else "ascend_general"
-            )
+            details["dispatch"]["implementation"] = "ascend_triton"
     elif m >= 15:
         from flaggems_vllm.runtime.backend._thead.ops.run_kda_projection_overlap import (
-            _decode_host,
+            _decode_schedule,
         )
 
+        bm, bn, bk, gm, gn, mode, runtime, stages = _decode_schedule(m)
         details["dispatch"] = dict(
-            path="ppu_blaslt_triton_fused" if m >= 128 else "ppu_blas_host",
-            configurations=_decode_host().configurations(),
+            path="triton_fused_projection",
+            block_m=bm,
+            block_n=bn,
+            block_k=bk,
+            gate_rows=gm,
+            gate_cols=gn,
+            gate_splits=56,
+            async_load_mode=mode,
+            runtime_loop=runtime,
+            num_stages=stages,
         )
     else:
         details["dispatch"] = dict(
             path="triton_fused_decode",
-            block_m=16 if m <= 8 else 32,
+            block_m=16,
             block_n=64,
             block_k=64 if m <= 8 else 128,
-            gate_rows=min(1 << (m - 1).bit_length(), 8),
+            gate_rows=min(1 << (m - 1).bit_length(), 8) if m <= 8 else 4,
         )
-    _report_speedup(details)
+    return details
 
 
 def _device_inputs(m):
@@ -341,46 +372,75 @@ def _device_inputs(m):
     )
 
 
-class ProjectionBenchmark:
+class ProjectionBenchmark(Benchmark):
     def __init__(self, m, baseline_file=None):
+        native = None if gems.vendor_name in EQUIVALENT_VENDORS else workload.native()
+        super().__init__(
+            op_name=OP_NAME,
+            torch_op=native,
+            gems_op=gems.run_kda_projection_overlap,
+            dtypes=[torch.bfloat16],
+        )
         self.tokens = m
         self.baseline_file = baseline_file
-        torch.manual_seed(42)
-        self.args = _device_inputs(m)
 
-    def run(self):
-        args = self.args
-        m = self.tokens
-        if gems.vendor_name in EQUIVALENT_VENDORS:
-            return _equivalent_run(m, args, self.baseline_file)
-        times = {}
-        for name, op in (
-            ("vllm", workload.native()),
-            ("gems", gems.run_kda_projection_overlap),
-        ):
-            samples = event_samples(lambda: op(*args), torch.cuda)
-            if len(samples) != TIMED_CALLS or not all(map(_positive, samples)):
-                raise ValueError(
-                    f"KDA requires {TIMED_CALLS} positive finite {name} Event samples"
-                )
-            times[name] = fmean(samples)
-        # The live native reference and Gems run on the same H100.
-        speedup = times["vllm"] / times["gems"]
-        _report_speedup(
-            dict(
-                tokens=m,
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(self.tokens,)]
+        self.shape_desc = "tokens"
+
+    def get_input_iter(self, dtype):
+        torch.manual_seed(42)
+        # Keep the auxiliary stream and its events together with the tensors.
+        yield (_device_inputs(self.tokens),)
+
+    def record_shapes(self, args):
+        shape = {"dims": {"tokens": self.tokens, "hidden_size": 7168}}
+        if self.torch_op is None:
+            shape["baseline_key"] = str(list(args[0].shape))
+        return shape
+
+    def get_latency(self, op, args):
+        if self.torch_op is None:
+            self.measurement = _equivalent_run(self.tokens, args, self.baseline_file)
+            return self.measurement["gems_latency_ms"]
+        samples = event_samples(lambda: op(*args), torch.cuda)
+        if len(samples) != TIMED_CALLS or not all(map(_positive, samples)):
+            raise ValueError(
+                f"KDA requires {TIMED_CALLS} positive finite Event samples"
+            )
+        return fmean(samples)
+
+    def get_baseline_scaling_factor(self, record, dtype):
+        # The collector can differ from the merged file's reference chip.
+        if self.torch_op is None:
+            return self.measurement["hardware_factor"]
+        return super().get_baseline_scaling_factor(record, dtype)
+
+    def record_result(self, data):
+        (row,) = data["result"]
+        if self.torch_op is None:
+            if row["compared_speedup"] is None:
+                raise ValueError("KDA equivalent timing requires a measured latency")
+            # optest displays only speedup in its dtype and operator averages.
+            row["speedup"] = row["compared_speedup"]
+            row["kda_measurement"] = self.measurement
+        else:
+            row["kda_measurement"] = dict(
+                tokens=self.tokens,
                 mode="eager",
                 dtype="bfloat16",
-                native_ms=times["vllm"],
-                gems_ms=times["gems"],
+                native_ms=row["latency_base"],
+                gems_ms=row["latency"],
                 performance_reference="live native vLLM on the same GPU",
                 hardware_factor=1.0,
-                speedup=speedup,
-                normalized_speedup=speedup,
                 warmup_calls=WARMUP_CALLS,
                 timed_calls=TIMED_CALLS,
             )
-        )
+        speedup = row["speedup"]
+        if speedup is not None:
+            _report_speedup(self.tokens, speedup)
+            row["kda_measurement"].update(speedup=speedup, normalized_speedup=speedup)
+        update_result(self.op_name, data, merge_by_dtype=True)
 
 
 @pytest.mark.op_timeout(12600)
@@ -391,5 +451,9 @@ def test_run_kda_projection_overlap(m, request):
         if gems.vendor_name in EQUIVALENT_VENDORS
         else None
     )
+    if gems.vendor_name == "enflame" and Config.base_data is None:
+        from benchmark.conftest import read_baseline
+
+        Config.base_data = read_baseline(baseline_file)
     bench = ProjectionBenchmark(m, baseline_file)
     bench.run()

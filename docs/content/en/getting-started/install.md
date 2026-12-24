@@ -109,7 +109,7 @@ Common profiles and aliases:
 | `nvidia-cuda128` | `nvidia-cuda128` | NVIDIA | PyPI `vllm==0.20.2` |
 | `ascend` | `ascend-cann900` | Huawei Ascend | `vllm-ascend==0.24.0rc1` |
 | `ascend-cann850` | `ascend-cann850` | Huawei Ascend | `vllm-ascend==0.24.0rc1` |
-| `hygon` | `hygon-dtk2604` | Hygon DCU | vendor image (`--no-venv`) |
+| `hygon` | `hygon-dtk2610` | Hygon DCU | vendor image (`--no-venv`) |
 | `metax` | `metax-maca3810` | MetaX | vendor `vllm-metax` wheel |
 | `iluvatar` | `iluvatar-corex450` | Iluvatar CoreX | vendor image (`--no-venv`) |
 | `mthreads` | `mthreads-musa520` | Moore Threads | vendor image (`--no-venv`) |
@@ -152,8 +152,6 @@ All defaults come from `src/flaggems_vllm/backends.yaml` and can be overridden:
 | `VENV_DIR` | Virtual environment directory (default `.venv`). |
 | `PIP_INDEX_URL` | Primary package index (default: PyPI; use a regional mirror if needed). |
 | `FLAG_GEMS_VERSION` | Override the registry's `flag-gems` pin (default 5.4.0). |
-| `FLAG_GEMS_INDEX` | Index that publishes `flag-gems` (default: FlagOS hosted index). |
-| `FLAG_GEMS_FALLBACK_INDEX` | Searched when `FLAG_GEMS_INDEX` lacks the pinned release (default: FlagOS daily index). |
 | `VLLM_VERSION` | Override a profile whose vLLM pin is `vllm==...` (NVIDIA). |
 | `VLLM_PACKAGE` | Full vLLM requirement or wheel URL; wins over `VLLM_VERSION`. |
 | `COMPILER` | `flagtree`, `triton` or `keep`. |
@@ -196,17 +194,16 @@ be set:
 - **Read-only site-packages**: it adds `--user`, so packages go to
   `~/.local` and you do not need `sudo`. Do not run the script with `sudo`;
   root has a different `HOME` and installs into the system directories.
-- **FlagGems version**: an existing `flag-gems` older than the pin in
-  `backends.yaml` is upgraded (with `--no-deps`, so the vendor torch, numpy and
-  vLLM are not touched). A newer or equal version is kept. The pinned release is
-  looked up in `FLAG_GEMS_INDEX` first, then in `FLAG_GEMS_FALLBACK_INDEX`.
+- **FlagGems version**: setup and CI install the pinned wheel from the
+  FlagOS daily index only, replacing any version shipped in the image.
+  `--no-deps` leaves the vendor's torch, NumPy and vLLM untouched. If the
+  daily index cannot supply the wheel, installation fails rather than falling
+  back to a public mirror.
 - **FlagTree**: in venv mode, installed by default unless FlagTree is already
-  present in the new venv (set `USE_FLAGTREE=0` for stock Triton, or
-  `--skip-compiler` to leave the compiler alone). In `--no-venv` mode the
-  script compares the environment's FlagTree version against the backend pin
-  and upgrades if older; set `COMPILER=triton` to preserve the image's Triton,
-  or `COMPILER=keep` to skip the check. Installing FlagTree replaces the
-  existing `triton`, so skip it when your vLLM requires the image's Triton.
+  present in the new venv. In `--no-venv` mode, the script installs the
+  backend's FlagTree pin if FlagTree is missing or the installed version is
+  older. Set `COMPILER=triton` to install the backend's Triton package or
+  `--skip-compiler` to keep the image's compiler.
 
 The only setting a new shell still needs is `export USE_FLAGCX=OFF` on CUDA 13
 hosts (see the troubleshooting entry below). The script prints a reminder.
@@ -225,7 +222,7 @@ Use the Python that the vendor image intends:
 ```bash
 # Examples
 source /usr/local/Ascend/cann/set_env.sh          # Ascend
-source /opt/dtk-26.04/env.sh                      # Hygon
+source /opt/dtk/env.sh                            # Hygon DTK 26.10
 source /usr/local/PPU_SDK/envsetup.sh             # T-Head
 # or: conda activate <vendor-env>
 python -c "import torch; print(torch.__version__, torch.version.cuda)"

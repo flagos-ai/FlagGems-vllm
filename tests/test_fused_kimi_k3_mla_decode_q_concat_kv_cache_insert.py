@@ -2,6 +2,10 @@
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
 """Numerical and mutation contract of the preallocated Kimi-K3 decode op."""
 
+from concurrent.futures import ThreadPoolExecutor
+from importlib import import_module
+from threading import Event
+
 import pytest
 import torch
 
@@ -299,3 +303,54 @@ def test_decode_switches_between_equal_numel_shapes(dtype, rope):
         test_fused_kimi_k3_mla_decode_q_concat_kv_cache_insert(
             dtype, rope, batch, heads, layout, "mixed"
         )
+
+
+@pytest.mark.skipif(gems.vendor_name != "hygon", reason="Hygon shared launch plans")
+def test_concurrent_rope_plan_publication(monkeypatch):
+    backend = import_module(OP.__module__)
+    device = gems.runtime.torch_device_fn.current_device()
+
+    @torch.inference_mode()
+    def check(rope):
+        with gems.runtime.torch_device_fn.device(device):
+            # Mixed slots include both sides of a page boundary and a negative
+            # slot. The oracle checks every Q head and the padded cache backing.
+            test_fused_kimi_k3_mla_decode_q_concat_kv_cache_insert(
+                torch.float16, rope, 4, 7, "packed", "mixed"
+            )
+
+    monkeypatch.setattr(backend, "_plans", {})
+    monkeypatch.setattr(backend, "_last_plan", None)
+    for rope in (False, True):
+        check(rope)
+        if backend._last_plan is None or backend._last_plan.rope != rope:
+            pytest.skip("HCU direct launcher is unavailable in this runtime")
+
+    paused, resume = Event(), Event()
+
+    class InterleavedPlans(dict):
+        def __len__(self):
+            # The capacity check sits between updating the most recent plan
+            # and inserting it into the bucket for this call.
+            if not paused.is_set():
+                paused.set()
+                assert resume.wait(60), "RoPE-on call did not finish"
+            return super().__len__()
+
+    monkeypatch.setattr(backend, "_plans", InterleavedPlans())
+    monkeypatch.setattr(backend, "_last_plan", None)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        copy = pool.submit(check, False)
+        try:
+            assert paused.wait(60), "RoPE-off call did not reach plan publication"
+            check(True)
+        finally:
+            resume.set()
+        copy.result()
+
+    def unexpected_rebuild(*args):
+        pytest.fail("both launch plans should already be cached")
+
+    monkeypatch.setattr(backend, "_checked_launch", unexpected_rebuild)
+    check(False)
+    check(True)

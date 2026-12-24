@@ -117,7 +117,9 @@ def _gems_wrapper(q_values, q_scale, k_fp8, k_scale, weights, ks, ke, use_fp4):
 
 
 @pytest.mark.skipif(
-    not (torch.cuda.is_available() and SM90_AVAILABLE),
+    not (
+        torch.cuda.is_available() and (SM90_AVAILABLE or base.vendor_name == "enflame")
+    ),
     reason="requires CUDA with Hopper architecture (SM90+)",
 )
 @pytest.mark.skipif(

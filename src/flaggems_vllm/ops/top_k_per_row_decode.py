@@ -20,17 +20,28 @@ https://github.com/flagos-ai/FlagTree.git, align with vLLM implementation.
 """
 
 import logging
-import os
 
 import torch
 import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
-from flaggems_vllm.utils.tle_capabilities import supports_topk_tle
+from flaggems_vllm.ops.top_k_per_row_prefill import (
+    FINAL_SELECT_RADIX,
+    _final_select_rank,
+)
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
 _LAUNCH_GEOMETRY = None
+TLE_TOP_K_PRIMITIVES = ("cumsum", "gpu.alloc", "gpu.local_ptr")
+
+HAS_LLC_OPT = False
+try:
+    from triton.backends.mthreads.compiler import MUSAOptions
+
+    HAS_LLC_OPT = "enable_llc_opt" in MUSAOptions.__dataclass_fields__
+except (ImportError, AttributeError):
+    pass
 
 
 def _launch_geometry():
@@ -58,51 +69,28 @@ def _num_warps(block_size):
     return max(1, min(block_size // warp, maxt // warp))
 
 
-def _vendor_tle_enabled() -> bool:
-    """Whether the backend declares TLE support in its VendorDescriptor.
+def _stage_launch_kwargs(num_stages):
+    """Preserve backend-default stages unless a vendor opts into a value."""
+    return {} if num_stages is None else {"num_stages": num_stages}
 
-    `has_triton_tle()` only proves the module imports, not that the backend can
-    lower `tle.gpu.alloc`. FLAGGEMS_FORCE_TLE overrides.
-    """
-    override = os.environ.get("FLAGGEMS_FORCE_TLE")
-    if override is not None:
-        return override.lower() not in {"0", "false", "off", "no"}
+
+if has_triton_tle(3, 6, 0):
     try:
-        return bool(getattr(runtime.device.info, "tle_enabled", False))
-    except Exception:  # noqa: BLE001 - never let detection break the import
-        return False
+        import triton.experimental.tle as tle_api
 
-
-if has_triton_tle(3, 6, 0) and _vendor_tle_enabled():
-    try:
-        import triton.experimental.tle.language as tle
-
-        HAS_TLE = supports_topk_tle(tle)
-        if not HAS_TLE:
-            # Triton's dependency walk also visits disabled TLE branches.
+        HAS_TLE = bool(tle_api.is_tle_supported(TLE_TOP_K_PRIMITIVES))
+        if HAS_TLE:
+            import triton.experimental.tle.language as tle
+        else:
             tle = None
-    except ImportError:
+    except (ImportError, AttributeError):
+        tle_api = None
         tle = None
         HAS_TLE = False
 else:
+    tle_api = None
     tle = None
     HAS_TLE = False
-
-
-# A disabled constexpr branch still participates in Triton's dependency walk.
-# Keep the scan helper defined without referencing a missing optional symbol.
-if HAS_TLE:
-
-    @triton.jit
-    def _exclusive_cumsum(counts):
-        return tle.cumsum(counts, axis=0, reverse=False)
-
-else:
-
-    @triton.jit
-    def _exclusive_cumsum(counts):
-        total = tl.sum(counts)
-        return total - tl.cumsum(counts, axis=0, reverse=True), total
 
 
 logger = logging.getLogger(__name__)
@@ -114,6 +102,8 @@ SPLIT_WORK_THRESHOLD = 200 * 1000
 NUM_THREADS_PER_BLOCK = 512
 MULTIPLE_BLOCKS_PER_ROW_CONFIG = 10
 NUM_THREADS_PER_BLOCK_MERGE = 1024
+NUM_STAGES = None
+NUM_STAGES_MERGE = None
 NUM_FILNAL_ITEMS = 2048
 NUM_BINS = 2048
 RADIX_BITS_FINAL = 8
@@ -497,7 +487,11 @@ def _process_histogram_step(
             bins = round_idx * BLOCK_SIZE + lane
             counts = tl.load(s_histogram_ptr + bins)
             if HAS_TLE:
-                prefix_sum, counts_total = _exclusive_cumsum(counts)
+                prefix_sum, counts_total = tle.cumsum(
+                    counts,
+                    axis=0,
+                    reverse=False,
+                )
             else:
                 counts_total = tl.sum(counts)
                 prefix_sum = counts_total - tl.cumsum(counts, axis=0, reverse=True)
@@ -800,7 +794,7 @@ def _final_select_radix(
 
                 tl.debug_barrier()
                 counts = tl.load(radix_count_vec_ptr)
-                prefix_sum, _ = _exclusive_cumsum(counts)
+                prefix_sum, _ = tle.cumsum(counts, axis=0, reverse=False)
                 next_prefix_sum = prefix_sum + counts
                 threshold_mask = (prefix_sum < k_to_find) & (
                     next_prefix_sum >= k_to_find
@@ -919,6 +913,7 @@ def _top_k_per_row_job(
     HAS_TLE: tl.constexpr,
     MULTIPLE_BLOCKS_PER_ROW: tl.constexpr,
     MERGE_BLOCKS: tl.constexpr,
+    FINAL_SELECT_MODE: tl.constexpr = FINAL_SELECT_RADIX,
 ):
     NUM_FINAL_ITEMS: tl.constexpr = 2048
 
@@ -1003,17 +998,31 @@ def _top_k_per_row_job(
 
     if not continue_to_next_step:
         if USE_RADIX_FINAL and HAS_TLE:
-            _final_select_radix(
-                s_histogram_ptr,
-                s_final_logits_ptr,
-                s_final_cnt_ptr,
-                s_found_topk_values_ptr,
-                s_out_indices_ptr,
-                s_out_logits_ptr,
-                TOPK=TOPK,
-                BLOCK_SIZE=BLOCK_SIZE,
-                MULTIPLE_BLOCKS_PER_ROW=MULTIPLE_BLOCKS_PER_ROW,
-            )
+            if FINAL_SELECT_MODE == FINAL_SELECT_RADIX:
+                _final_select_radix(
+                    s_histogram_ptr,
+                    s_final_logits_ptr,
+                    s_final_cnt_ptr,
+                    s_found_topk_values_ptr,
+                    s_out_indices_ptr,
+                    s_out_logits_ptr,
+                    TOPK=TOPK,
+                    BLOCK_SIZE=BLOCK_SIZE,
+                    MULTIPLE_BLOCKS_PER_ROW=MULTIPLE_BLOCKS_PER_ROW,
+                )
+            else:
+                _final_select_rank(
+                    s_histogram_ptr,
+                    s_final_logits_ptr,
+                    s_final_cnt_ptr,
+                    s_found_topk_values_ptr,
+                    s_out_indices_ptr,
+                    s_out_logits_ptr,
+                    TOPK=TOPK,
+                    BLOCK_SIZE=BLOCK_SIZE,
+                    MULTIPLE_BLOCKS_PER_ROW=MULTIPLE_BLOCKS_PER_ROW,
+                    NUM_FINAL_ITEMS=NUM_FINAL_ITEMS,
+                )
         else:
             base_idx = tl.load(s_found_topk_values_ptr)
             # Guard against stale/oversized counts to avoid out-of-bounds accesses
@@ -1081,6 +1090,7 @@ def tle_top_k_per_row_decode(
     MULTIPLE_BLOCKS_PER_ROW: tl.constexpr,
     MULTIPLE_BLOCKS_NUM: tl.constexpr,
     MERGE_BLOCKS: tl.constexpr,
+    FINAL_SELECT_MODE: tl.constexpr = FINAL_SELECT_RADIX,
 ):
     NUM_FILNAL_ITEMS: tl.constexpr = 2048
     NUM_BINS: tl.constexpr = 2048
@@ -1207,6 +1217,7 @@ def tle_top_k_per_row_decode(
         HAS_TLE=True,
         MULTIPLE_BLOCKS_PER_ROW=MULTIPLE_BLOCKS_PER_ROW,
         MERGE_BLOCKS=MERGE_BLOCKS,
+        FINAL_SELECT_MODE=FINAL_SELECT_MODE,
     )
 
 
@@ -1227,6 +1238,8 @@ def non_tle_top_k_per_row_decode(
     s_found_topk_values_ptr,
     TOPK: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    FINAL_SELECT_MODE: tl.constexpr = FINAL_SELECT_RADIX,
+    MASK_NEGATIVE_INFINITY: tl.constexpr = False,
 ):
     VEC: tl.constexpr = 4
     NUM_BINS: tl.constexpr = 2048
@@ -1277,33 +1290,88 @@ def non_tle_top_k_per_row_decode(
         HAS_TLE=False,
         MULTIPLE_BLOCKS_PER_ROW=False,
         MERGE_BLOCKS=False,
+        FINAL_SELECT_MODE=FINAL_SELECT_MODE,
     )
+
+    if MASK_NEGATIVE_INFINITY:
+        # The selector writes one row per CTA, including its short-row path.
+        tl.debug_barrier()
+        lanes = tl.arange(0, BLOCK_SIZE)
+        for begin in tl.range(0, TOPK, BLOCK_SIZE):
+            positions = begin + lanes
+            index = tl.load(
+                out_indices_ptr + positions, mask=positions < TOPK, other=-1
+            )
+            valid = (index >= 0) & (index < row_len)
+            score = tl.load(
+                logits_ptr + index.to(tl.int64) * stride1, mask=valid, other=0.0
+            )
+            tl.store(
+                out_indices_ptr + positions,
+                -1,
+                mask=valid & (score == -float("inf")),
+            )
 
 
 def top_k_per_row_decode(
-    logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
+    logits,
+    next_n,
+    seq_lens,
+    indices,
+    num_rows,
+    stride0,
+    stride1,
+    top_k,
+    *,
+    block_size=None,
+    merge_block_size=None,
+    blocks_per_row=None,
+    num_stages=None,
+    num_stages_merge=None,
+    final_select_mode=None,
+    mask_negative_infinity=False,
 ):
     """Top-K per row for decode phase of DeepSeek V4.
 
-    Selects top_k indices from a single row of logits using radix-based
-    selection. Only valid elements within [0, seq_lens[0]) are considered.
+    Selects top_k indices from each row's causal prefix using radix selection.
 
     Args:
         logits: [num_rows, vocab_size] float32 tensor.
-        next_n: number of next tokens (unused, kept for API compatibility).
-        seq_lens: [B,] int32 — valid range [0, seq_lens[0]).
+        next_n: number of consecutive query rows per sequence.
+        seq_lens: [B,] int32 — valid prefix length for each sequence's last query.
         indices: [num_rows, top_k] int32 — output buffer, filled with selected indices.
-        num_rows: must be 1 (decode processes one row at a time).
+        num_rows: number of query rows.
         stride0: logits.stride(0).
         stride1: logits.stride(1).
         top_k: number of top elements to select.
+        mask_negative_infinity: On the generic and MetaX paths, use the non-TLE
+            selector and replace selected -inf indices with -1 for sparse attention.
     """
     logger.debug("GEMS TOP_K_PER_ROW_DECODE")
 
     assert num_rows == logits.shape[0]
     vocab_size = logits.shape[1]
+    block_size = NUM_THREADS_PER_BLOCK if block_size is None else block_size
+    merge_block_size = (
+        NUM_THREADS_PER_BLOCK_MERGE if merge_block_size is None else merge_block_size
+    )
+    blocks_per_row = (
+        MULTIPLE_BLOCKS_PER_ROW_CONFIG if blocks_per_row is None else blocks_per_row
+    )
+    num_stages = NUM_STAGES if num_stages is None else num_stages
+    num_stages_merge = (
+        NUM_STAGES_MERGE if num_stages_merge is None else num_stages_merge
+    )
+    final_select_mode = (
+        FINAL_SELECT_RADIX if final_select_mode is None else final_select_mode
+    )
     use_radix_final = vocab_size >= SORTING_ALGORITHM_THRESHOLD
-    if HAS_TLE:
+    llc_options = (
+        {"enable_llc_opt": True}
+        if runtime.device.vendor_name == "mthreads" and HAS_LLC_OPT
+        else {}
+    )
+    if HAS_TLE and not mask_negative_infinity:
         topkp = triton.next_power_of_2(top_k)
         if vocab_size < SPLIT_WORK_THRESHOLD:
             tle_top_k_per_row_decode[(num_rows,)](
@@ -1318,29 +1386,32 @@ def top_k_per_row_decode(
                 None,
                 TOPK=top_k,
                 TOPKP=topkp,
-                BLOCK_SIZE=NUM_THREADS_PER_BLOCK,
+                BLOCK_SIZE=block_size,
                 USE_RADIX_FINAL=use_radix_final,
                 MULTIPLE_BLOCKS_PER_ROW=False,
                 MULTIPLE_BLOCKS_NUM=1,
                 MERGE_BLOCKS=False,
-                num_warps=_num_warps(NUM_THREADS_PER_BLOCK),
+                FINAL_SELECT_MODE=final_select_mode,
+                num_warps=_num_warps(block_size),
+                **_stage_launch_kwargs(num_stages),
+                **llc_options,
             )
         else:
             device = logits.device
             out_indices_aux = torch.empty(
-                (num_rows, MULTIPLE_BLOCKS_PER_ROW_CONFIG, top_k),
+                (num_rows, blocks_per_row, top_k),
                 device=device,
                 dtype=torch.int32,
             )
             out_logits_aux = torch.empty(
-                (num_rows, MULTIPLE_BLOCKS_PER_ROW_CONFIG, top_k),
+                (num_rows, blocks_per_row, top_k),
                 device=device,
                 dtype=torch.float32,
             )
             tle_top_k_per_row_decode[
                 (
                     num_rows,
-                    MULTIPLE_BLOCKS_PER_ROW_CONFIG,
+                    blocks_per_row,
                 )
             ](
                 logits,
@@ -1354,31 +1425,37 @@ def top_k_per_row_decode(
                 None,
                 TOPK=top_k,
                 TOPKP=topkp,
-                BLOCK_SIZE=NUM_THREADS_PER_BLOCK,
+                BLOCK_SIZE=block_size,
                 USE_RADIX_FINAL=use_radix_final,
                 MULTIPLE_BLOCKS_PER_ROW=True,
-                MULTIPLE_BLOCKS_NUM=MULTIPLE_BLOCKS_PER_ROW_CONFIG,
+                MULTIPLE_BLOCKS_NUM=blocks_per_row,
                 MERGE_BLOCKS=False,
-                num_warps=_num_warps(NUM_THREADS_PER_BLOCK),
+                FINAL_SELECT_MODE=final_select_mode,
+                num_warps=_num_warps(block_size),
+                **_stage_launch_kwargs(num_stages),
+                **llc_options,
             )
             tle_top_k_per_row_decode[(num_rows,)](
                 out_logits_aux,
                 indices,
                 seq_lens,
                 next_n,
-                MULTIPLE_BLOCKS_PER_ROW_CONFIG * top_k,
+                blocks_per_row * top_k,
                 1,
-                MULTIPLE_BLOCKS_PER_ROW_CONFIG * top_k,
+                blocks_per_row * top_k,
                 None,
                 out_indices_aux,
                 TOPK=top_k,
                 TOPKP=topkp,
-                BLOCK_SIZE=NUM_THREADS_PER_BLOCK_MERGE,
+                BLOCK_SIZE=merge_block_size,
                 USE_RADIX_FINAL=use_radix_final,
                 MULTIPLE_BLOCKS_PER_ROW=False,
-                MULTIPLE_BLOCKS_NUM=MULTIPLE_BLOCKS_PER_ROW_CONFIG,
+                MULTIPLE_BLOCKS_NUM=blocks_per_row,
                 MERGE_BLOCKS=True,
-                num_warps=_num_warps(NUM_THREADS_PER_BLOCK_MERGE),
+                FINAL_SELECT_MODE=final_select_mode,
+                num_warps=_num_warps(merge_block_size),
+                **_stage_launch_kwargs(num_stages_merge),
+                **llc_options,
             )
     else:
         # based on tle version
@@ -1414,6 +1491,10 @@ def top_k_per_row_decode(
             s_final_bin_size_ptr,
             s_found_topk_values_ptr,
             TOPK=top_k,
-            BLOCK_SIZE=NUM_THREADS_PER_BLOCK,
-            num_warps=_num_warps(NUM_THREADS_PER_BLOCK),
+            BLOCK_SIZE=block_size,
+            FINAL_SELECT_MODE=final_select_mode,
+            MASK_NEGATIVE_INFINITY=mask_negative_infinity,
+            num_warps=_num_warps(block_size),
+            **_stage_launch_kwargs(num_stages),
+            **llc_options,
         )

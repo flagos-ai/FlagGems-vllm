@@ -212,6 +212,80 @@ def test_top_k_per_row_prefill_narrow_band(num_rows, vocab_size, top_k, width):
     ), f"FAIL: num_rows={num_rows}, vocab_size={vocab_size}, top_k={top_k}, band={width}"
 
 
+def _prefill_with_negative_infinity_mask():
+    if flaggems_vllm.vendor_name == "metax":
+        return flaggems_vllm.top_k_per_row_prefill
+    return _generic_impl
+
+
+@pytest.mark.top_k_per_row_prefill
+@pytest.mark.parametrize("column_stride", [1, 2])
+def test_prefill_masks_only_selected_negative_infinity(column_stride):
+    prefill = _prefill_with_negative_infinity_mask()
+    num_rows, vocab_size, top_k = 5, 4096, 2048
+    logits = torch.empty((num_rows, vocab_size * column_stride), device=device)
+    logits = logits[:, ::column_stride]
+    logits.copy_(torch.arange(vocab_size, device=device, dtype=torch.float32))
+    logits[1, 11:14] = -torch.inf
+    logits[2, 7:11] = torch.tensor(
+        [torch.nan, -torch.inf, torch.inf, 2.0], device=device
+    )
+    logits[3, 19:24] = -torch.inf
+    logits[4, 23:2074] = -torch.inf
+    starts_cpu = (3, 11, 7, 19, 23)
+    ends_cpu = (3, 14, 11, 2069, 2074)
+    starts = torch.tensor(starts_cpu, device=device, dtype=torch.int32)
+    ends = torch.tensor(ends_cpu, device=device, dtype=torch.int32)
+    indices = torch.full((num_rows, top_k), -7, device=device, dtype=torch.int32)
+    args = (logits, starts, ends, indices, num_rows, *logits.stride(), top_k)
+
+    reference_logits = logits.cpu()
+    prefill(*args)
+    assert indices[2, :4].tolist() == [0, 1, 2, 3]
+    long_row = reference_logits[3, starts_cpu[3] : ends_cpu[3]]
+    selected = long_row[indices[3].cpu().long()].sort(descending=True).values
+    torch.testing.assert_close(selected, long_row.topk(top_k).values)
+    indices.fill_(-7)
+    prefill(*args, mask_negative_infinity=True)
+    assert indices[2, :4].tolist() == [0, -1, 2, 3]
+
+    expected = torch.full_like(indices, -1, device="cpu")
+    for row, (start, end) in enumerate(zip(starts_cpu, ends_cpu)):
+        values, selected = reference_logits[row, start:end].topk(
+            min(top_k, end - start)
+        )
+        expected[row, : values.numel()] = selected.masked_fill(values == -torch.inf, -1)
+    torch.testing.assert_close(indices.cpu().sort().values, expected.sort().values)
+
+
+@pytest.mark.top_k_per_row_prefill
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph required")
+def test_prefill_negative_infinity_mask_graph_replay():
+    prefill = _prefill_with_negative_infinity_mask()
+    logits = torch.tensor([[9.0, 8.0, -torch.inf, 1.0, torch.inf, 2.0]], device=device)
+    starts = torch.tensor([2], device=device, dtype=torch.int32)
+    ends = torch.tensor([6], device=device, dtype=torch.int32)
+    indices = torch.empty((1, 4), device=device, dtype=torch.int32)
+    args = (logits, starts, ends, indices, 1, *logits.stride(), 4)
+    prefill(*args, mask_negative_infinity=True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        prefill(*args, mask_negative_infinity=True)
+
+    for start, end, updates, expected in (
+        (2, 6, {}, [-1, 1, 2, 3]),
+        (1, 4, {2: 1.0, 3: -torch.inf}, [0, 1, -1, -1]),
+        (4, 4, {}, [-1, -1, -1, -1]),
+    ):
+        for column, value in updates.items():
+            logits[0, column] = value
+        starts.fill_(start)
+        ends.fill_(end)
+        indices.fill_(-7)
+        graph.replay()
+        assert indices[0].tolist() == expected
+
+
 def _tle_prefill_available():
     """Whether TLE prefill is live after one call: a vendor override may turn it
     on at the first call, after a collection-time skipif has already run."""
@@ -250,6 +324,37 @@ def test_top_k_per_row_prefill_large_vocab_partial_nonzero_range():
     assert check_topk_values_match(
         logits, indices_test, indices_ref, row_starts, top_k
     ), "FAIL: large vocab partial nonzero range"
+
+
+@pytest.mark.top_k_per_row_prefill
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "mthreads",
+    reason="MThreads sampled prefill fast path",
+)
+def test_top_k_per_row_prefill_sampled_route_mixed_row_lengths():
+    if not _tle_prefill_available():
+        pytest.skip("TLE top_k_per_row_prefill path is unavailable")
+    torch.manual_seed(321)
+    num_rows = 4
+    vocab_size = 16410
+    top_k = 512
+
+    logits = torch.randn(num_rows, vocab_size, device=device, dtype=torch.float32)
+    row_starts = torch.tensor([0, 200, 800, 0], dtype=torch.int32, device=device)
+    row_ends = torch.tensor([100, 712, 1313, 16385], dtype=torch.int32, device=device)
+    stride0 = logits.stride(0)
+    stride1 = logits.stride(1)
+
+    indices_ref = reference_top_k_per_row(logits.clone(), row_starts, row_ends, top_k)
+
+    indices_test = torch.empty((num_rows, top_k), dtype=torch.int32, device=device)
+    flaggems_vllm.top_k_per_row_prefill(
+        logits, row_starts, row_ends, indices_test, num_rows, stride0, stride1, top_k
+    )
+
+    assert check_topk_values_match(
+        logits, indices_test, indices_ref, row_starts, top_k
+    ), "FAIL: sampled route mixed short and long rows"
 
 
 @pytest.mark.top_k_per_row_prefill
@@ -424,3 +529,46 @@ def test_backend_override_matches_reference(num_rows):
     assert check_topk_values_match(
         logits, indices_test, indices_ref, row_starts, top_k
     ), f"FAIL: override, num_rows={num_rows}"
+
+
+@pytest.mark.top_k_per_row_prefill
+@pytest.mark.skipif(
+    device != "npu" or not _OVERRIDE_ACTIVE,
+    reason="Ascend NPU backend override and graph capture required",
+)
+def test_ascend_graph_capture_fused_chunk_path():
+    """The fused-chunk path must not synchronize or branch on host data."""
+    torch.manual_seed(1644)
+    num_rows = 4
+    vocab_size = 131072
+    top_k = 512
+
+    logits = torch.randn(num_rows, vocab_size, device=device, dtype=torch.float32)
+    row_starts = torch.zeros(num_rows, dtype=torch.int32, device=device)
+    row_ends = torch.full((num_rows,), vocab_size, dtype=torch.int32, device=device)
+    indices_ref = reference_top_k_per_row(logits.clone(), row_starts, row_ends, top_k)
+    indices = torch.empty((num_rows, top_k), dtype=torch.int32, device=device)
+    args = (
+        logits,
+        row_starts,
+        row_ends,
+        indices,
+        num_rows,
+        logits.stride(0),
+        logits.stride(1),
+        top_k,
+    )
+
+    # Compile outside capture, then record the exact call used by replay.
+    flaggems_vllm.top_k_per_row_prefill(*args, graph_safe=True)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    try:
+        with torch.npu.graph(graph):
+            flaggems_vllm.top_k_per_row_prefill(*args, graph_safe=True)
+        graph.replay()
+        torch.npu.synchronize()
+    finally:
+        graph.reset()
+
+    assert check_topk_values_match(logits, indices, indices_ref, row_starts, top_k)

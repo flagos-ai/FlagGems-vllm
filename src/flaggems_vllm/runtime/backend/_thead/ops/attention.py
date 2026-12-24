@@ -182,7 +182,7 @@ def _flash_int8_pack_kv(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["lse_stride"])
 def _flash_int8_fwd(
     Q,
     K,
@@ -220,7 +220,7 @@ def _flash_int8_fwd(
     vs2: tl.constexpr,
     table_stride: tl.constexpr,
     alibi_stride: tl.constexpr,
-    TOTAL_Q: tl.constexpr,
+    lse_stride,
     GROUP: tl.constexpr,
     D: tl.constexpr,
     PAGE: tl.constexpr,
@@ -231,7 +231,6 @@ def _flash_int8_fwd(
     CAP: tl.constexpr,
     SCALE: tl.constexpr,
     HAS_ALIBI: tl.constexpr,
-    WRITE_LSE: tl.constexpr,
     HALF_PV: tl.constexpr,
     COMPENSATE_PV: tl.constexpr,
     SCALED_PV: tl.constexpr,
@@ -256,6 +255,7 @@ def _flash_int8_fwd(
     FOLD: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
+    CHECK_PV_BOUND: tl.constexpr = True,
 ):
     program_tile = tl.program_id(2) if REORDER_CAUSAL else tl.program_id(0)
     tile, batch, head = (
@@ -313,6 +313,7 @@ def _flash_int8_fwd(
         head_k_scale = tl.load(KS + batch * ks0 + kv_head * ks1, nk > 0, 0)
     if vs2 == 0 and HALF_PV:
         head_v_scale = tl.load(VS + batch * vs0 + kv_head * vs1, nk > 0, 0)
+    needs_compensation = tl.full((), True, tl.int1)
     if HALF_PV and vs2 == 0:
         v_scale = head_v_scale
         # A maximum probability is exactly 1, so its FP16 cast has no error.
@@ -334,10 +335,11 @@ def _flash_int8_fwd(
             )
         rounding_bound = 128.0 * tl.abs(v_scale) * probability_error
         needs_compensation = rounding_bound > PV_ROUNDING_BUDGET
-        if COMPENSATE_PV:
-            active &= needs_compensation
-        else:
-            active &= ~needs_compensation
+        if CHECK_PV_BOUND:
+            if COMPENSATE_PV:
+                active &= needs_compensation
+            else:
+                active &= ~needs_compensation
     # A single valid key has unit probability. Keep this in the existing
     # kernel so mixed/padded batches use their actual on-device lengths.
     # Large matrix tiles use the ordinary path to bound scalar LSE registers.
@@ -372,7 +374,7 @@ def _flash_int8_fwd(
                 tl.broadcast_to(one_result[None, :], (BM, D)),
                 one_mask[:, None],
             )
-            if WRITE_LSE:
+            if LSE is not None:
                 one_q = tl.load(
                     Q + q_index * sq + one_heads[:, None] * hq + one_d[None, :],
                     one_mask[:, None],
@@ -388,7 +390,7 @@ def _flash_int8_fwd(
                 one_address = (
                     LSE
                     + split_id * LSE_SPLIT_STRIDE
-                    + one_heads * TOTAL_Q
+                    + one_heads * lse_stride
                     + output_q_start
                 )
                 if KV_SPLITS > 1:
@@ -668,13 +670,15 @@ def _flash_int8_fwd(
                                     acc * alpha[:, None],
                                 )
                             if COMPENSATE_PV:
-                                acc = tl.dot(p_lo, v.to(tl.float16), acc)
+                                if CHECK_PV_BOUND or needs_compensation:
+                                    acc = tl.dot(p_lo, v.to(tl.float16), acc)
                         else:
                             partial = tl.dot(
                                 p_hi, v.to(tl.float16), out_dtype=tl.float32
                             )
                             if COMPENSATE_PV:
-                                partial = tl.dot(p_lo, v.to(tl.float16), partial)
+                                if CHECK_PV_BOUND or needs_compensation:
+                                    partial = tl.dot(p_lo, v.to(tl.float16), partial)
                             acc = acc * alpha[:, None] + partial * vs
                     else:
                         if PRECISE_PV:
@@ -723,12 +727,12 @@ def _flash_int8_fwd(
                 result,
                 m[:, None] < nq,
             )
-            if WRITE_LSE:
+            if LSE is not None and (D == 256 or KV_SPLITS > 1 or lse_stride > 0):
                 if KV_SPLITS > 1:
                     lse_address = (
                         LSE
                         + split_id * LSE_SPLIT_STRIDE
-                        + h * TOTAL_Q
+                        + h * lse_stride
                         + output_q_start
                         + m
                     )
@@ -738,7 +742,7 @@ def _flash_int8_fwd(
                     lse = tl.where(
                         denom > 0, maximum * LN2 + tl.log(denom), float("inf")
                     )
-                    tl.store(LSE + h * TOTAL_Q + output_q_start + m, lse, m < nq)
+                    tl.store(LSE + h * lse_stride + output_q_start + m, lse, m < nq)
 
 
 def flash_attn_varlen_func_w8a8_int8(
@@ -1131,8 +1135,13 @@ def flash_attn_varlen_func_w8a8_int8(
             launch_grid = (grid[2], grid[1], grid[0]) if reorder_phase else grid
             # Uniform head scales admit a cheap error bound before either loop.
             # The launches have complementary guards, so each CTA writes only once.
+            # Single-query decode cannot amortize two complementary launches.
+            # Reuse the error bound inside that launch for actual long KV.
+            check_pv_bound = not (dim == 256 and max_seqlen_q == 1)
             pv_passes = (
-                (False, True) if half_pv and v_descale.stride(2) == 0 else (True,)
+                (False, True)
+                if half_pv and v_descale.stride(2) == 0 and check_pv_bound
+                else (True,)
             )
             # Keep narrow index arithmetic only when every non-page offset fits.
             # Physical page IDs and nonpaged token bases always use int64.
@@ -1159,13 +1168,19 @@ def flash_attn_varlen_func_w8a8_int8(
                     )
                     >= 2**31
                 )
+            # Keep D256 specialized so output-only decode can omit the single-key
+            # score entirely. Smaller heads share both modes with a zero LSE
+            # stride disabling stores to the unused FP32 pointer.
+            lse_ptr = kernel_stats
+            if lse_ptr is None and dim != 256:
+                lse_ptr = q_descale
             for compensate_pv in pv_passes:
                 _flash_int8_fwd[launch_grid](
                     q,
                     k,
                     v,
                     kernel_out,
-                    kernel_stats,
+                    lse_ptr,
                     cu_seqlens_q,
                     cu_seqlens_k,
                     seqused_k,
@@ -1195,7 +1210,7 @@ def flash_attn_varlen_func_w8a8_int8(
                         if alibi_slopes is not None and alibi_slopes.ndim == 2
                         else 0
                     ),
-                    kernel_total,
+                    kernel_total if kernel_stats is not None else 0,
                     heads // k.shape[-2],
                     dim,
                     k.shape[1] if paged else 0,
@@ -1206,7 +1221,6 @@ def flash_attn_varlen_func_w8a8_int8(
                     softcap,
                     dim**-0.5 if softmax_scale is None else softmax_scale,
                     alibi_slopes is not None,
-                    return_softmax_lse or phase_splits > 1,
                     HALF_PV=half_pv,
                     COMPENSATE_PV=compensate_pv,
                     WIDE_STRIDES=wide_strides,
@@ -1230,7 +1244,7 @@ def flash_attn_varlen_func_w8a8_int8(
                     ),
                     SEPARATE_MASK=common_gqa or dim == 256,
                     LOGICAL_KV=logical_kv,
-                    BATCH=batch,
+                    BATCH=batch if compact else 0,
                     COMPACT=compact,
                     USE_WORKLIST=split_queries and not short_phase,
                     WORK_CAPACITY=(
@@ -1242,6 +1256,7 @@ def flash_attn_varlen_func_w8a8_int8(
                     FOLD=fold,
                     BM=block_m,
                     BN=block_n,
+                    CHECK_PV_BOUND=check_pv_bound,
                     num_warps=num_warps,
                     num_stages=num_stages,
                 )

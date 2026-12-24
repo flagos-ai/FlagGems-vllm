@@ -44,7 +44,8 @@ def _language():
         (supports_sparse_mla_tle, "gpu.smem"),
     ],
 )
-def test_missing_used_api_rejects_tle_without_mutation(predicate, missing):
+def test_missing_used_api_rejects_tle_without_mutation(predicate, missing, monkeypatch):
+    _fake_tle(monkeypatch)
     language = _language()
     assert predicate(language)
     owner, _, attr = missing.rpartition(".")
@@ -61,11 +62,28 @@ def test_optional_language_absence(predicate):
 
 
 @pytest.mark.parametrize("attr", ["cumsum", "pipe"])
-def test_non_callable_api_rejects_only_its_consumer(attr):
+def test_non_callable_api_rejects_only_its_consumer(attr, monkeypatch):
+    _fake_tle(monkeypatch)
     language = _language()
     setattr(language, attr, object())
     assert supports_topk_tle(language) is (attr != "cumsum")
     assert supports_sparse_mla_tle(language) is (attr != "pipe")
+
+
+def test_sparse_mla_needs_backend_primitives(monkeypatch):
+    package = _fake_tle(monkeypatch)
+    primitives = {
+        "pipe",
+        "gpu.alloc",
+        "gpu.local_ptr",
+        "gpu.copy",
+        "gpu.warp_specialize",
+    }
+    package.is_tle_supported = primitives.issuperset
+    language = _language()
+    assert supports_sparse_mla_tle(language)
+    primitives.remove("gpu.warp_specialize")
+    assert not supports_sparse_mla_tle(language)
 
 
 @pytest.fixture(params=["prefill", "decode"])
@@ -75,11 +93,18 @@ def load_topk_module(request, monkeypatch):
     version_utils = import_module("flaggems_vllm.utils.triton_version_utils")
     experimental = import_module("triton.experimental")
     monkeypatch.setattr(version_utils, "has_triton_tle", lambda *args: True)
-    monkeypatch.setenv("FLAGGEMS_FORCE_TLE", "1")
 
-    def load(language):
+    def load(language, supported=True, query=None, include_api=True):
         package = ModuleType("triton.experimental.tle")
         package.language = language
+        if include_api:
+
+            def is_tle_supported(primitives):
+                if query is not None:
+                    query.append(primitives)
+                return supported
+
+            package.is_tle_supported = is_tle_supported
         spec = util.spec_from_file_location(
             f"{original.__name__}_test", original.__file__
         )
@@ -97,40 +122,33 @@ def load_topk_module(request, monkeypatch):
     return request.param, load
 
 
-@pytest.mark.parametrize(
-    "missing,non_callable",
-    [
-        (name, False)
-        for name in ("cumsum", "gpu", "gpu.alloc", "gpu.local_ptr", "gpu.smem")
-    ]
-    + [(name, True) for name in ("cumsum", "gpu.alloc", "gpu.local_ptr")],
-)
-def test_incomplete_tle_does_not_break_non_tle_cache_key(
-    load_topk_module, missing, non_callable
-):
+def test_unsupported_tle_primitives_use_non_tle_cache_key(load_topk_module):
     phase, load = load_topk_module
     language = _language()
-    owner, _, attr = missing.rpartition(".")
-    target = language.gpu if owner else language
-    if non_callable:
-        setattr(target, attr, None)
-    else:
-        delattr(target, attr)
-    before = vars(target).copy()
-    module = load(language)
+    queries = []
+    module = load(language, supported=False, query=queries)
     assert module.HAS_TLE is False
+    assert queries == [("cumsum", "gpu.alloc", "gpu.local_ptr")]
     # Exercise Triton's real dependency walk, including disabled constexpr branches.
     assert getattr(module, f"non_tle_top_k_per_row_{phase}").cache_key
     assert module.tle is None
-    assert vars(target) == before
 
 
 def test_complete_tle_remains_enabled(load_topk_module):
     _, load = load_topk_module
     language = _language()
-    module = load(language)
+    queries = []
+    module = load(language, query=queries)
     assert module.HAS_TLE is True
     assert module.tle is language
+    assert queries == [("cumsum", "gpu.alloc", "gpu.local_ptr")]
+
+
+def test_missing_root_tle_query_disables_tle(load_topk_module):
+    _, load = load_topk_module
+    module = load(_language(), include_api=False)
+    assert module.HAS_TLE is False
+    assert module.tle is None
 
 
 def test_attn_res_missing_tle_load_uses_non_tle_cache_key(monkeypatch):
@@ -157,11 +175,10 @@ def test_attn_res_missing_tle_load_uses_non_tle_cache_key(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_incomplete_tle_topk_matches_reference(load_topk_module):
+def test_unsupported_tle_topk_matches_reference(load_topk_module):
     phase, load = load_topk_module
     language = _language()
-    del language.gpu.alloc
-    module = load(language)
+    module = load(language, supported=False)
     rows, vocab, top_k = 2, 4096, 32
     logits = torch.randn(rows, vocab, device="cuda")
     indices = torch.full((rows, top_k), -1, device="cuda", dtype=torch.int32)
@@ -206,6 +223,43 @@ def _fake_tle(monkeypatch, range_cls=None, supported=True):
     monkeypatch.setitem(sys.modules, package.__name__, package)
     monkeypatch.setitem(sys.modules, f"{package.__name__}.language", package.language)
     return package
+
+
+def test_lightning_tle_requires_support_query(monkeypatch):
+    utils = import_module("flaggems_vllm.utils.triton_version_utils")
+    monkeypatch.setattr(utils.triton, "__version__", "3.6.0")
+    package = _fake_tle(monkeypatch)
+    del package.is_tle_supported
+    package.language.gpu = _language().gpu
+    primitives = ("gpu.alloc", "gpu.local_ptr")
+    package.get_supported_primitives = lambda name: primitives
+    assert not utils.supports_tle_primitives(primitives, ("gpu.smem",))
+
+
+def test_lightning_tle_checks_primitives_and_layout_symbols(monkeypatch):
+    utils = import_module("flaggems_vllm.utils.triton_version_utils")
+    monkeypatch.setattr(utils.triton, "__version__", "3.6.0")
+    package = _fake_tle(monkeypatch)
+    package.language.gpu = _language().gpu
+    primitives = ("gpu.alloc", "gpu.local_ptr")
+
+    def supported():
+        return utils.supports_tle_primitives(primitives, ("gpu.smem",))
+
+    package.is_tle_supported = lambda names: names == primitives
+    assert supported()
+    package.is_tle_supported = lambda names: False
+    assert not supported()
+
+    def unavailable(names):
+        raise RuntimeError("TLE unavailable")
+
+    package.is_tle_supported = unavailable
+    assert not supported()
+
+    package.is_tle_supported = lambda names: True
+    del package.language.gpu.smem
+    assert not supported()
 
 
 class _RangeWithReorder:
