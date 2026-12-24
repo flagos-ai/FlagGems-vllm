@@ -109,7 +109,7 @@ Common profiles and aliases:
 | `nvidia-cuda128` | `nvidia-cuda128` | NVIDIA | PyPI `vllm==0.20.2` |
 | `ascend` | `ascend-cann900` | Huawei Ascend | `vllm-ascend==0.24.0rc1` |
 | `ascend-cann850` | `ascend-cann850` | Huawei Ascend | `vllm-ascend==0.24.0rc1` |
-| `hygon` | `hygon-dtk2604` | Hygon DCU | vendor image (`--no-venv`) |
+| `hygon` | `hygon-dtk2610` | Hygon DCU | vendor image (`--no-venv`) |
 | `metax` | `metax-maca3810` | MetaX | vendor `vllm-metax` wheel |
 | `iluvatar` | `iluvatar-corex450` | Iluvatar CoreX | vendor image (`--no-venv`) |
 | `mthreads` | `mthreads-musa520` | Moore Threads | vendor image (`--no-venv`) |
@@ -200,12 +200,10 @@ be set:
   daily index cannot supply the wheel, installation fails rather than falling
   back to a public mirror.
 - **FlagTree**: in venv mode, installed by default unless FlagTree is already
-  present in the new venv (set `USE_FLAGTREE=0` for stock Triton, or
-  `--skip-compiler` to leave the compiler alone). In `--no-venv` mode the
-  script compares the environment's FlagTree version against the backend pin
-  and upgrades if older; set `COMPILER=triton` to preserve the image's Triton,
-  or `COMPILER=keep` to skip the check. Installing FlagTree replaces the
-  existing `triton`, so skip it when your vLLM requires the image's Triton.
+  present in the new venv. In `--no-venv` mode, the script installs the
+  backend's FlagTree pin if FlagTree is missing or the installed version is
+  older. Set `COMPILER=triton` to install the backend's Triton package or
+  `--skip-compiler` to keep the image's compiler.
 
 The only setting a new shell still needs is `export USE_FLAGCX=OFF` on CUDA 13
 hosts (see the troubleshooting entry below). The script prints a reminder.
@@ -224,7 +222,7 @@ Use the Python that the vendor image intends:
 ```bash
 # Examples
 source /usr/local/Ascend/cann/set_env.sh          # Ascend
-source /opt/dtk-26.04/env.sh                      # Hygon
+source /opt/dtk/env.sh                            # Hygon DTK 26.10
 source /usr/local/PPU_SDK/envsetup.sh             # T-Head
 # or: conda activate <vendor-env>
 python -c "import torch; print(torch.__version__, torch.version.cuda)"

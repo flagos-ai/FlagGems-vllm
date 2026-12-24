@@ -46,10 +46,22 @@ def CHECK_DEVICE(x):
     assert x.device.type == flaggems_vllm.device
 
 
+def _paged_kv_load(block_k, num_ctas, num_sms):
+    """CTAs per SM of the paged K/V loop, weighted by the K/V tile size.
+
+    A head_dim of 128 counts once. Both backend rules below split on the same
+    value of this quantity, so they share the expression.
+    """
+    return num_ctas * max(block_k, 64) / 128 / max(num_sms, 1)
+
+
 def paged_kv_num_stages(
     num_stages, block_m, block_k, num_ctas, num_sms, kv_iters, max_stages=None
 ):
     """Prefetch depth of the paged K/V loop of flash_varlen_fwd_kernel.
+
+    This is the rule for backends other than a T-Head PPU; use
+    paged_kv_pipeline_config() to select the rule of the running backend.
 
     Few resident CTAs per SM leave the loop latency-bound, so a deeper prefetch
     (5 stages) wins; many CTAs per SM are better served by occupancy (2 stages).
@@ -68,7 +80,7 @@ def paged_kv_num_stages(
     64 KB LDS backends such as Hygon BW1000), the returned stage count is
     capped accordingly.
     """
-    load = num_ctas * max(block_k, 64) / 128 / max(num_sms, 1)
+    load = _paged_kv_load(block_k, num_ctas, num_sms)
     if block_m <= 32:
         deep = kv_iters >= 16 and load <= (2.0 if block_k > 128 else 2.5)
         stages = 5 if deep else 2
@@ -79,6 +91,70 @@ def paged_kv_num_stages(
     else:
         stages = num_stages
     return min(stages, max_stages) if max_stages is not None else stages
+
+
+def _paged_kv_pipeline_thead(num_stages, block_m, block_k, num_ctas, num_sms):
+    """The same decision for a T-Head PPU, which wants different values.
+
+    A latency-bound loop (few resident CTAs) gains from reading the page ids
+    synchronously and leaving the whole prefetch depth to the K/V rows, while a
+    loop with enough CTAs per SM prefers a 2-stage prefetch. Deepening the
+    prefetch past 3 does not pay here, and 5 stages run out of shared memory on
+    the small tiles, hence the cap. Thresholds measured on PPU-ZW810E over the
+    recorded launches of flash_varlen_fwd_kernel (head_dim 256, page 256); the
+    2.5 boundary is the one of the rule above, which separates the measured
+    groups. The tiles and the head_dim that were not measured keep the stage
+    count of their heuristic entry instead of the depth tuned on H20.
+
+    A prefill tile (``block_m > 32``) with a head_dim up to 128 reads the page
+    ids synchronously and leaves the whole prefetch depth to the K/V rows, as
+    the small decode tiles do (measured on PPU-ZW810E, head_dim 128, page 16:
+    q 512 / kv 512 is 10.5-12.8% faster). Larger head_dim prefill tiles keep
+    the heuristic entry: at head_dim 256 the same option slows them down by
+    24-37%.
+    """
+    if block_m > 32:
+        if block_k <= 128:
+            return pipeline_options(pipeline_index_prefetch=False)
+        return {}
+    if _paged_kv_load(block_k, num_ctas, num_sms) <= 2.5:
+        return {
+            "num_stages": min(num_stages, 3),
+            **pipeline_options(pipeline_index_prefetch=False),
+        }
+    return {"num_stages": 2}
+
+
+def paged_kv_pipeline_config(
+    num_stages,
+    block_m,
+    block_k,
+    num_ctas,
+    num_sms,
+    kv_iters,
+    max_stages=None,
+    apply_h20_tuning=True,
+):
+    """Pipelining of the paged K/V loop as launch keywords, per backend.
+
+    The T-Head rule does not take ``kv_iters``: its stage count is capped by the
+    shared-memory budget of the small tiles rather than by the loop length.
+    """
+    if flaggems_vllm.vendor_name == "thead":
+        return _paged_kv_pipeline_thead(num_stages, block_m, block_k, num_ctas, num_sms)
+    if not apply_h20_tuning:
+        return {}
+    return {
+        "num_stages": paged_kv_num_stages(
+            num_stages,
+            block_m,
+            block_k,
+            num_ctas,
+            num_sms,
+            kv_iters,
+            max_stages=max_stages,
+        )
+    }
 
 
 def heuristic_pipeline_options(cfg, args):
@@ -153,17 +229,22 @@ def resolve_varlen_fwd_config(
         "num_warps": cfg["num_warps"](heur_args),
         "num_stages": cfg["num_stages"](heur_args) if is_paged else 1,
     }
-    if is_paged and pipeline_tuning_applies("pipeline_merge_loads", device=device):
+    if is_paged and pipeline_options(pipeline_merge_loads="all"):
         max_stages = cfg.get("paged_kv_max_stages")
         block_m = cfg_params["BLOCK_M"]
-        cfg_params["num_stages"] = paged_kv_num_stages(
-            cfg_params["num_stages"],
-            block_m,
-            block_k,
-            triton.cdiv(max_seqlen_q, block_m) * batch_size * num_heads,
-            num_sms,
-            triton.cdiv(max_seqlen_k, cfg_params["BLOCK_N"]),
-            max_stages=max_stages(heur_args) if max_stages is not None else None,
+        cfg_params.update(
+            paged_kv_pipeline_config(
+                cfg_params["num_stages"],
+                block_m,
+                block_k,
+                triton.cdiv(max_seqlen_q, block_m) * batch_size * num_heads,
+                num_sms,
+                triton.cdiv(max_seqlen_k, cfg_params["BLOCK_N"]),
+                max_stages=(max_stages(heur_args) if max_stages is not None else None),
+                apply_h20_tuning=pipeline_tuning_applies(
+                    "pipeline_merge_loads", device=device
+                ),
+            )
         )
     if is_paged:
         cfg_params = guard_paged_kv_lds_config(cfg_params, elem_bytes, device)

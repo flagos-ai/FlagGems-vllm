@@ -14,6 +14,10 @@
 
 """Top-k/top-p filtering APIs; vendor implementations are selected at runtime."""
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 
 def top_k_top_p(
     logits, p=None, k=None, *, topk_len_override=None, p_is_one_override=None
@@ -23,6 +27,9 @@ def top_k_top_p(
     The shared argument order is ``(logits, p=None, k=None)``. Optional launch
     hints are backend-specific; unsupported backends raise before execution.
     """
+    logger.debug("GEMS TOP_K_TOP_P")
     if p is None and k is None:
         raise ValueError("p and k cannot both be None")
-    raise NotImplementedError("top_k_top_p is supported on MetaX and Ascend")
+    raise NotImplementedError(
+        "top_k_top_p is supported on MetaX, Ascend, Enflame and Hygon"
+    )

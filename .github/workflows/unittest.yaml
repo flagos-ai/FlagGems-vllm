@@ -62,10 +62,11 @@ jobs:
       has_non_nvidia_backends: ${{ steps.select-backends.outputs.has_backends }}
       container_matrix: ${{ steps.select-ci-backends.outputs.matrix }}
       has_container_backends: ${{ steps.select-ci-backends.outputs.has_backends }}
-    # actions: read lets wait-for-triage list workflow runs; the label lookup
-    # needs pull-requests: read. Fork PR tokens are read-only either way.
+      backend_matrix: ${{ steps.merge-backend-matrix.outputs.matrix }}
+      has_backends: ${{ steps.merge-backend-matrix.outputs.has_backends }}
+    # The label lookup and base-branch config fetch use pull-requests: read
+    # and contents: read. Fork PR tokens are read-only either way.
     permissions:
-      actions: read
       contents: read
       pull-requests: read
     env:
@@ -164,19 +165,12 @@ jobs:
           echo "PR_ID=${PR_ID}" >> "${GITHUB_OUTPUT}"
           echo "PR_ID: ${PR_ID:-n/a}"
 
-      # The path labels are applied by triage-collect.yaml -> triage.yaml
-      # (workflow_run) in parallel with this run, so the labels in the event
-      # payload can be stale. Wait for the triage run on this commit, then read
-      # the labels from the API. If the wait fails, the run continues with
-      # whatever labels are present.
-      - id: wait-for-triage
-        name: wait for triage
-        if: github.event_name == 'pull_request'
-        uses: ArcticLampyrid/action-wait-for-workflow@ff297b23789206858260877c4b83026d90c6db8c  # v1.3.0
-        with:
-          workflow: .github/workflows/triage.yaml
-        continue-on-error: true
-
+      # Labels the triage workflow would assign are computed locally from the
+      # base branch's labeler.yml instead of waiting for the asynchronous
+      # triage workflow_run (which hangs waiting on the PR head SHA). Manually
+      # added labels (e.g. vendor/*, ci/nvidia) are read from the PR. Both
+      # files are fetched from the PR's base commit through the API, never
+      # from the PR head, so a PR cannot change its own gating.
       - id: get-labels
         name: get pr labels
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
@@ -188,18 +182,50 @@ jobs:
               core.setOutput('labels', '[]');
               return;
             }
-            let names;
+            const fs = require('fs');
+            const path = require('path');
+            const { owner, repo } = context.repo;
+            const baseSha = context.payload.pull_request.base.sha;
+            let computed = [];
+            try {
+              const dir = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP, 'base-'));
+              const fetchBase = async name => {
+                const { data } = await github.rest.repos.getContent({
+                  owner,
+                  repo,
+                  path: name,
+                  ref: baseSha,
+                  mediaType: { format: 'raw' },
+                });
+                const file = path.join(dir, path.basename(name));
+                fs.writeFileSync(file, data);
+                return file;
+              };
+              const { computeLabels } = require(await fetchBase('.github/scripts/compute_labels.cjs'));
+              const labelerConfig = fs.readFileSync(await fetchBase('.github/labeler.yml'), 'utf8');
+              const changed = fs.readFileSync('changed_files.bin', 'utf8').split('\0').filter(Boolean);
+              computed = computeLabels(labelerConfig, changed);
+            } catch (error) {
+              if (error.status === 404) {
+                core.warning(`Base-branch label helper not found at ${baseSha}; using PR labels only.`);
+              } else {
+                throw error;
+              }
+            }
+            let existing;
             try {
               const { data } = await github.rest.issues.listLabelsOnIssue({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
+                owner,
+                repo,
                 issue_number: context.payload.pull_request.number,
               });
-              names = data.map(label => label.name);
+              existing = data.map(label => label.name);
             } catch (error) {
               core.warning(`Label lookup failed, using the event payload: ${error.message}`);
-              names = JSON.parse(process.env.PAYLOAD_LABELS_JSON || '[]') || [];
+              existing = JSON.parse(process.env.PAYLOAD_LABELS_JSON || '[]') || [];
             }
+            const names = [...new Set([...computed, ...existing])];
+            console.log('Computed labels:', computed);
             console.log('Labels:', names);
             core.setOutput('labels', JSON.stringify(names));
 
@@ -294,6 +320,56 @@ jobs:
           fi
           python tools/select_ci_backends.py "${args[@]}" | tee -a "${GITHUB_OUTPUT}"
 
+      # Merge bare-runner backends and container-based vendor platforms into one
+      # unified matrix so unittest.yaml runs a single `backend-tests` job,
+      # matching FlagGems' naming and avoiding a skipped placeholder row.
+      - id: merge-backend-matrix
+        name: merge unified backend matrix
+        shell: bash
+        env:
+          BARE_MATRIX: ${{ steps.select-backends.outputs.matrix }}
+          CONTAINER_MATRIX: ${{ steps.select-ci-backends.outputs.matrix }}
+        run: |
+          python3 - <<'PY' >> "${GITHUB_OUTPUT}"
+          import json, os
+
+          bare = json.loads(os.environ.get("BARE_MATRIX") or '{"include":[]}')
+          cont = json.loads(os.environ.get("CONTAINER_MATRIX") or '{"include":[]}')
+          include = []
+          for entry in bare.get("include", []):
+              include.append(
+                  {
+                      "platform": "",
+                      "backend": entry["backend"],
+                      "runner_labels_json": json.dumps([entry["runner_label"]], separators=(",", ":")),
+                      "container_json": '""',
+                      "install_with_setup_sh": False,
+                      "test_env": "{}",
+                      "gpu_check_script": entry.get("gpu_check", ""),
+                      "test_script": "tools/run-multi-backend-tests.sh",
+                      "timeout_minutes": 120,
+                      "observe_only": False,
+                  }
+              )
+          for entry in cont.get("include", []):
+              include.append(
+                  {
+                      "platform": entry["platform"],
+                      "backend": entry["backend"],
+                      "runner_labels_json": entry["runner_labels_json"],
+                      "container_json": entry["container_json"],
+                      "install_with_setup_sh": bool(entry.get("install_with_setup_sh", False)),
+                      "test_env": entry.get("test_env") or "{}",
+                      "gpu_check_script": entry.get("gpu_check_script", ""),
+                      "test_script": "tools/run-multi-backend-tests.sh",
+                      "timeout_minutes": 60,
+                      "observe_only": True,
+                  }
+              )
+          print(f"matrix={json.dumps({'include': include}, separators=(',', ':'))}")
+          print(f"has_backends={'true' if include else 'false'}")
+          PY
+
   python-op:
     name: python-op (nvidia tests and benchmarks)
     needs: preprocess
@@ -317,230 +393,28 @@ jobs:
       # h20 is a persistent, non-ephemeral runner (see backend-test.yaml).
       uv_refresh: "1"
 
+  # Unified backend tests (bare-runner and containerized vendor platforms share
+  # one matrix routed through backend-test-matrix.yaml), matching FlagGems'
+  # layout without exposing `${{ matrix.backend }}` when skipped or dumping the
+  # full matrix JSON into check names when running.
   backend-tests:
-    name: backend-tests (${{ matrix.backend }})
+    name: backend-tests
     needs: preprocess
     # Non-NVIDIA CI intentionally accepts fork pull requests. The checked-out
     # setup and test code is therefore untrusted; these runner groups must be
     # dedicated to public CI and contain no secrets or persistent sensitive
     # state. NVIDIA/H20 keeps the stricter same-repository guard above.
     if: >-
-      needs.preprocess.outputs.has_non_nvidia_backends == 'true'
+      needs.preprocess.outputs.has_backends == 'true'
       && (needs.preprocess.outputs.should_run == 'true'
           || github.event_name == 'pull_request')
       && (github.event_name != 'pull_request'
           || github.event.pull_request.user.login != 'dependabot[bot]')
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.preprocess.outputs.non_nvidia_matrix) }}
-    uses: ./.github/workflows/backend-test.yaml
+    uses: ./.github/workflows/backend-test-matrix.yaml
     with:
-      backend: ${{ matrix.backend }}
-      runner_label: ${{ matrix.runner_label }}
-      gpu_check_script: ${{ matrix.gpu_check }}
+      matrix_json: ${{ needs.preprocess.outputs.backend_matrix }}
       changed_files: ${{ needs.preprocess.outputs.targets }}
       pr_id: ${{ needs.preprocess.outputs.pr_id }}
-      test_script: tools/run-multi-backend-tests.sh
-
-  # Container-based PR smoke tests for self-hosted vendor runners that ship a
-  # vendor-provided vLLM base image instead of going through tools/setup.sh.
-  # The runner/image pairings live in
-  # `.github/configs/ci-backends.yaml` (schema mirrored from FlagOps'
-  # resource_map.yaml) rather than in `.github/backends.json`, because those
-  # vendor images do not fit that registry's "run tools/setup.sh on a bare
-  # runner" contract. The H20 host deliberately stays out of this lane and
-  # keeps running via `python-op` (backend-test.yaml); the `nvidia` platform
-  # here is the A100 runner with the NGC vLLM image.
-  #
-  # Scheduling: a platform runs when the pull request changes its backend
-  # directory (runtime/backend/_<vendor>/), or when a maintainer adds its
-  # `vendor/*` label (or `ci/all-vendors` / the `run_non_nvidia` dispatch).
-  # Same rule as the bare-runner lane. The `nvidia` (A100) platform is marked
-  # `run_by_default` and runs whenever tests are selected; it is never chosen
-  # by path or by "all".
-  #
-  # Bring-up status: observation period. Each platform is still proving out
-  # its runner and image, so this job is intentionally excluded from
-  # unittest-required's needs: and every step tolerates failure
-  # (continue-on-error) so a flaky or unready runner cannot block a PR.
-  # Promote a platform into the required summary path only after it has been
-  # green for a sustained period.
-  vendor-container-tests:
-    name: ${{ matrix.platform }} container smoke test
-    needs: preprocess
-    if: >-
-      needs.preprocess.outputs.has_container_backends == 'true'
-      && (needs.preprocess.outputs.should_run == 'true'
-          || github.event_name == 'pull_request')
-      && (github.event_name != 'pull_request'
-          || github.event.pull_request.user.login != 'dependabot[bot]')
-    continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.preprocess.outputs.container_matrix) }}
-    runs-on: ${{ matrix.runner_labels }}
-    timeout-minutes: 60
-    container:
-      image: ${{ matrix.container_image }}
-      options: ${{ matrix.container_options }}
-      volumes: ${{ matrix.container_volumes }}
-    env:
-      FLAGGEMS_VENDOR: ${{ matrix.platform }}
-      PYTHONPATH: ${{ github.workspace }}/src
-      BACKEND: ${{ matrix.backend }}
-      CI_TARGETS_JSON: ${{ needs.preprocess.outputs.targets }}
-    steps:
-      - name: check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Copy root profile to GitHub Actions home
-        shell: bash --noprofile --norc -e -o pipefail {0}
-        run: |
-          for f in /root/.bash_profile /root/.profile /root/.bashrc; do
-            [ -f "$f" ] && cp -f "$f" "$HOME/" || true
-          done
-          # Preserve .profile/.bashrc sourcing if no /root/.bash_profile existed
-          # before appending extracted init lines below.
-          if [ ! -f "$HOME/.bash_profile" ]; then
-            if [ -f "$HOME/.profile" ]; then
-              printf '[ -f "$HOME/.profile" ] && . "$HOME/.profile"\n' > "$HOME/.bash_profile"
-            elif [ -f "$HOME/.bashrc" ]; then
-              printf '[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"\n' > "$HOME/.bash_profile"
-            fi
-          fi
-          # .bashrc may have interactive guards ([ -z "$PS1" ] or case $-) that
-          # skip conda/venv/vendor env setup in non-interactive CI shells.
-          if [ -f /root/.bashrc ]; then
-            grep -E '(conda\.sh|conda activate|set_env\.sh|\.local/bin/env)' /root/.bashrc \
-              | sed 's#\$HOME\/\.local#/root\/\.local#g' >> "$HOME/.bash_profile" || true
-          fi
-          if [ -d /flagos/bin ]; then
-            echo 'case ":$PATH:" in *":/flagos/bin:"*) ;; *) export PATH="/flagos/bin:$PATH";; esac' >> "$HOME/.bash_profile"
-          fi
-          if [ "${{ matrix.platform }}" = "ascend" ]; then
-            ASCEND_WORK_PATH="${ASCEND_WORK_PATH:-/tmp/ascend_work/${GITHUB_RUN_ID:-manual}}"
-            mkdir -p "$ASCEND_WORK_PATH"
-            echo "ASCEND_WORK_PATH=$ASCEND_WORK_PATH" >> "$GITHUB_ENV"
-            {
-              echo 'export ASCEND_WORK_PATH="${ASCEND_WORK_PATH:-/tmp/ascend_work/${GITHUB_RUN_ID:-manual}}"'
-              echo 'mkdir -p "$ASCEND_WORK_PATH"'
-              for env_script in /usr/local/Ascend/ascend-toolkit/set_env.sh /usr/local/Ascend/nnal/atb/set_env.sh; do
-                [ -f "$env_script" ] && echo "source \"$env_script\" || true"
-              done
-              [ -f "$HOME/.bash_profile" ] && cat "$HOME/.bash_profile"
-            } > "$HOME/.bash_profile.tmp"
-            mv "$HOME/.bash_profile.tmp" "$HOME/.bash_profile"
-          fi
-
-      - name: Fix git safe directory
-        shell: bash --login -e -o pipefail {0}
-        run: |
-          if command -v git >/dev/null 2>&1; then
-            git config --global --add safe.directory "${GITHUB_WORKSPACE}"
-          fi
-
-      - name: install FlagGems-vllm into the vendor image
-        shell: bash --login -e -o pipefail {0}
-        env:
-          INSTALL_WITH_SETUP_SH: ${{ matrix.install_with_setup_sh }}
-          COMPILER: ${{ matrix.platform == 'nvidia' && 'triton' || matrix.platform == 'iluvatar' && 'keep' || 'flagtree' }}
-          SKIP_BACKEND_TEST_DEPS: "1"
-        run: |
-          python3 --version
-          command -v python3
-          if [[ -n "${https_proxy:-}${HTTPS_PROXY:-}${http_proxy:-}${HTTP_PROXY:-}" ]]; then
-            if ! python3 -c 'import urllib.request; urllib.request.urlopen("https://pypi.tuna.tsinghua.edu.cn/simple", timeout=3).close()' >/dev/null 2>&1 \
-                && env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
-                   python3 -c 'import urllib.request; urllib.request.urlopen("https://pypi.tuna.tsinghua.edu.cn/simple", timeout=3).close()' >/dev/null 2>&1; then
-              echo "[WARN] Configured HTTP(S) proxy is unreachable; unsetting proxy env for package install"
-              unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
-            fi
-          fi
-          best_index="$(python3 - <<'PY'
-          import urllib.request
-
-          for url in (
-              "https://pypi.tuna.tsinghua.edu.cn/simple",
-              "https://mirrors.aliyun.com/pypi/simple/",
-              "https://pypi.org/simple",
-          ):
-              try:
-                  urllib.request.urlopen(url, timeout=3).close()
-                  print(url)
-                  break
-              except Exception:
-                  pass
-          PY
-          )"
-          if [[ -n "${best_index}" ]]; then
-            export PIP_INDEX_URL="${best_index}"
-          fi
-          if [[ "${INSTALL_WITH_SETUP_SH}" == "true" ]]; then
-            # --no-venv keeps the image's torch and vLLM, uninstalls any old
-            # compiler/flag-gems first, installs only flag-gems, FlagTree (or
-            # Triton on NVIDIA), this repo, and missing lightweight helpers.
-            bash tools/setup.sh --no-venv --skip-smoke "${BACKEND}"
-          else
-            # The image already ships a vendor-patched torch/triton/vLLM stack
-            # (and normally flag-gems). Install the pinned wheel, this repo,
-            # and only missing pure-Python runtime/test deps without touching
-            # torch or vLLM, so
-            # we do not spend minutes upgrading preinstalled wheels like scipy.
-            pip_flags=(--disable-pip-version-check --no-build-isolation)
-            if [[ -n "${best_index}" ]]; then
-              pip_flags+=(--extra-index-url "${best_index}")
-            fi
-            system_pip_flags=()
-            if [ "$(python3 -c 'import os, sys, sysconfig; print(int(sys.prefix == getattr(sys, "base_prefix", sys.prefix) and os.path.exists(os.path.join(sysconfig.get_path("stdlib"), "EXTERNALLY-MANAGED"))))')" = "1" ]; then
-              system_pip_flags=(--break-system-packages)
-            fi
-            pip_flags+=("${system_pip_flags[@]}")
-            if ! python3 -c 'import setuptools.build_meta as m; assert hasattr(m, "build_editable")' >/dev/null 2>&1; then
-              python3 -m pip install "${pip_flags[@]}" "setuptools>=64,<82" wheel packaging
-            fi
-            bash tools/install_flag_gems.sh pip python3 "${system_pip_flags[@]}"
-            python3 -m pip install "${pip_flags[@]}" --no-deps -e .
-            missing_deps=()
-            while IFS= read -r pkg; do
-              [ -n "$pkg" ] && missing_deps+=("$pkg")
-            done < <(python3 - <<'PY'
-          import importlib.util
-
-          checks = [
-              ("packaging", "packaging"),
-              ("pybind11", "pybind11"),
-              ("yaml", "PyYAML>=6.0"),
-              ("sqlalchemy", "sqlalchemy>=1.4.31,<2.1"),
-              ("pytest", "pytest>=7.1.0"),
-              ("scipy", "scipy>=1.14,<1.18.0"),
-              ("einops", "einops>=0.6"),
-              ("distro", "distro>=1.9.0"),
-          ]
-          for mod, spec in checks:
-              if importlib.util.find_spec(mod) is None:
-                  print(spec)
-          PY
-            )
-            if [ "${#missing_deps[@]}" -gt 0 ]; then
-              python3 -m pip install "${pip_flags[@]}" "${missing_deps[@]}"
-            fi
-          fi
-
-      - name: check gpu availability
-        shell: bash --login -e -o pipefail {0}
-        env:
-          GPU_CHECK_SCRIPT: ${{ matrix.gpu_check_script }}
-        run: bash "${GPU_CHECK_SCRIPT}"
-
-      - name: run selected tests
-        shell: bash --login -e -o pipefail {0}
-        env: ${{ fromJSON(matrix.test_env) }}
-        run: |
-          python3 tools/run_ci_targets.py \
-            --backend "${BACKEND}" \
-            --capabilities .github/backend-capabilities.json
 
   # Gate job: the only check that should be required in branch protection.
   # Individual jobs above are skipped for many PRs (label- and path-gated), so
@@ -567,7 +441,7 @@ jobs:
           NON_NVIDIA_RESULT: ${{ needs.backend-tests.result }}
           SHOULD_RUN: ${{ needs.preprocess.outputs.should_run }}
           HAS_NON_NVIDIA_BACKENDS: >-
-            ${{ needs.preprocess.outputs.has_non_nvidia_backends }}
+            ${{ needs.preprocess.outputs.has_backends }}
           EVENT_NAME: ${{ github.event_name }}
           NVIDIA_RUN_ALLOWED: >-
             ${{ github.event_name != 'pull_request'

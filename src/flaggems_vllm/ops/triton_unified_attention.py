@@ -30,12 +30,14 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
+from flaggems_vllm import runtime
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils.triton_version_utils import (
     SMALL_LDS_LIMIT_BYTES,
     device_max_shared_memory_bytes,
     hip_use_async_copy_enabled,
     max_shared_memory_bytes,
+    pipeline_options,
     pipeline_tuning_applies,
 )
 
@@ -239,6 +241,17 @@ def _paged_attn_fwd(
     )
 
 
+def _is_ppu() -> bool:
+    """Whether the active backend is a T-Head PPU.
+
+    Merging the duplicate page-id loads slows the latency-bound decode loop
+    down there instead of speeding it up, so the merge is switched off; the
+    deeper prefetch of _decode_num_stages() is tuned with that merge in place
+    and is not applied either. Measured on PPU-ZW810E.
+    """
+    return runtime.device.vendor_name == "thead"
+
+
 def _decode_num_stages(
     num_stages, num_ctas, max_seqlen_k, device, max_smem=_UNSET_MAX_SMEM
 ):
@@ -282,6 +295,7 @@ def triton_unified_attention(
     v_descale,  # None
 ):
     """Paged attention with GQA, causal mask, and optional softcap."""
+    is_ppu = _is_ppu()
     num_seqs = len(seqused_k)
     num_query_heads = q.shape[1]
     head_size = q.shape[2]
@@ -310,8 +324,10 @@ def triton_unified_attention(
             # spills VGPRs to scratch whereas 2 stages stays spill-free and
             # runs 7-12% faster.
             num_stages = 2 if is_small_lds else 3
-            if not is_small_lds and pipeline_tuning_applies(
-                "pipeline_merge_loads", device=q.device
+            if (
+                not is_small_lds
+                and not is_ppu
+                and pipeline_tuning_applies("pipeline_merge_loads", device=q.device)
             ):
                 num_stages = _decode_num_stages(
                     num_stages,
@@ -366,6 +382,7 @@ def triton_unified_attention(
     # Grid: (max_q_blocks_per_seq, num_kv_heads, num_seqs)
     max_q_blocks = (max_seqlen_q + BLOCK_Q_POS - 1) // BLOCK_Q_POS
     grid = (max_q_blocks, num_kv_heads, num_seqs)
+    launch_options = pipeline_options(pipeline_merge_loads="off") if is_ppu else {}
 
     _paged_attn_fwd[grid](
         q,
@@ -407,6 +424,7 @@ def triton_unified_attention(
         HEAD_SIZE_PADDED=HEAD_SIZE_PADDED,
         num_warps=num_warps,
         num_stages=num_stages,
+        **launch_options,
     )
 
     return out
