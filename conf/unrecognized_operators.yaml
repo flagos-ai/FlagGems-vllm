@@ -109,8 +109,6 @@ ops:
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: ihc_post
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
-- id: ihc_post_ref
-  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: ihc_pre
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: inplace_fused_experts
@@ -136,8 +134,6 @@ ops:
 - id: megamoe
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: megamoe_fp8
-  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
-- id: mhc_bwd_ref
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: mhc_fused_post_pre_with_norm
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
@@ -232,8 +228,6 @@ ops:
 - id: scatter_decode_tokens
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: scatter_state_rows
-  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
-- id: sinkhorn_forward
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: SUPPORTED_FP8_DTYPE
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.

@@ -363,11 +363,9 @@ from flaggems_vllm.runtime.backend._enflame.ops.mhc import (  # noqa: E402
     MixLayout,
     hc_head_fused_kernel,
     mhc_bwd,
-    mhc_bwd_ref,
     mhc_post,
     mhc_pre,
     mhc_shifted_post_pre,
-    sinkhorn_forward,
 )
 from flaggems_vllm.runtime.backend._enflame.ops.qwen4 import (  # noqa: E402
     ple_conv,
@@ -868,7 +866,6 @@ __all__ = [
     "mega_mhc",
     "megagate",
     "mhc_bwd",
-    "mhc_bwd_ref",
     "mhc_fused_post_pre_with_norm",
     "mhc_post",
     "mhc_pre",
@@ -956,7 +953,6 @@ __all__ = [
     "silu_and_mul_quant_out",
     "silu_and_mul_with_clamp",
     "silu_and_mul_with_clamp_out",
-    "sinkhorn_forward",
     "skip_layer_norm",
     "sparse_attn_sharedkv",
     "sparse_attn_triton",
