@@ -38,15 +38,61 @@ what BW1101 (64 CU, 64 KiB LDS, 256 VGPR/thread, wave64,
 
 import collections
 import functools
-from typing import Optional, Tuple
+import sys
+from types import BuiltinFunctionType
+from typing import NamedTuple, Optional, Tuple
 
 import torch
 import triton
-import triton.experimental.tle.language as tle
 import triton.language as tl
 
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import libentry
+
+try:
+    from triton import knobs
+except ImportError:
+    knobs = None
+
+# Probe the TLE primitives and GPU API this kernel needs via
+# tle_api.is_tle_supported so builds without them still import cleanly.
+_REQUIRED_TLE_PRIMITIVES = ("gpu.alloc", "gpu.copy", "gpu.local_ptr")
+_REQUIRED_TLE_GPU_ATTRIBUTES = ("smem", "async_commit_group", "async_wait_group")
+
+
+def _probe_tle() -> Tuple[bool, str]:
+    try:
+        import triton.experimental.tle as tle_api
+        import triton.experimental.tle.language as tle
+    except Exception as exc:
+        return False, f"triton.experimental.tle unavailable: {exc}"
+    try:
+        supported = tle_api.is_tle_supported(_REQUIRED_TLE_PRIMITIVES)
+    except Exception as exc:
+        return False, f"TLE capability probe failed: {exc}"
+    if not supported:
+        missing = [
+            name
+            for name in _REQUIRED_TLE_PRIMITIVES
+            if not tle_api.is_tle_supported(name)
+        ]
+        detail = ", ".join(missing) if missing else ", ".join(_REQUIRED_TLE_PRIMITIVES)
+        return False, f"compiler does not support {detail}"
+    gpu = getattr(tle, "gpu", None)
+    missing = [name for name in _REQUIRED_TLE_GPU_ATTRIBUTES if not hasattr(gpu, name)]
+    if missing:
+        return (
+            False,
+            f"triton build lacks required TLE gpu attribute(s): {', '.join(missing)}",
+        )
+    return True, ""
+
+
+HAS_TLE, TLE_DISABLED_REASON = _probe_tle()
+if HAS_TLE:
+    import triton.experimental.tle.language as tle
+else:
+    tle = None
 
 LOG2E = 1.4426950408889634
 LN2 = tl.constexpr(0.6931471805599453)
@@ -700,29 +746,24 @@ def _cu_count(device_index: int) -> int:
     return torch_device_fn.get_device_properties(device_index).multi_processor_count
 
 
-# Compiled launchers and their argument templates, keyed the same way `_plan`
-# is. `LibEntry` re-derives a cache key from all 34 kernel parameters on every
-# call, specializing each tensor argument, which costs ~58us of host time
-# against a ~7us launch - and on the short rows that entry overhead is most of
-# the latency. A captured template is the launcher's own argument tuple: only
-# the operand slots and the stream are rewritten on replay, so the key has to
-# name everything the rest of the tuple fixes.
+# Compiled launchers and their replay plans, keyed the same way `_plan` is.
+# `LibEntry` re-derives a cache key from all 34 kernel parameters on every call,
+# specializing each tensor argument, which costs ~58us of host time against a
+# ~7us launch - and on the short rows that entry overhead is most of the
+# latency. A plan keeps the launcher's C entry and the stride/scalar arguments
+# that stay fixed for the key; only the operand arguments and the stream are
+# supplied on replay, so the key has to name everything else the plan fixes.
 _LAUNCH_CACHE = {}
 
-# Argument layout of the generated C entry point. `HIPLauncher.__call__` adds
-# the cooperative-launch flag and the profile scratch in front of the call, so
-# what it receives is:
+# The generated C entry takes the cooperative flag, grid, stream, function and
+# both scratch pointers before the kernel metadata, hooks and arguments:
 #
-#   __call__(gridX, gridY, gridZ, stream, function, packed_metadata,
-#            launch_metadata, enter_hook, exit_hook, *kernel_args)
+#   (coop, gridX, gridY, gridZ, stream, function, global_scratch,
+#    profile_scratch, packed_metadata, launch_metadata, enter_hook, exit_hook,
+#    *kernel_args)
 #
-# and the C entry it forwards to is (coop, *that, with profile_scratch after
-# function). Kernel argument i therefore sits at _ARG0 + i and the stream at
-# _STREAM_SLOT. This layout is the runtime's; FlagTree main has since inserted
-# a global_scratch pointer after function, which shifts _ARG0.
-_STREAM_SLOT = 4
-_ARG0 = 11
-
+# `_capture_launch` accepts only this scratch-free, non-debug layout and stores
+# the fixed prefix separately from the rewritten kernel operands.
 _raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 
 # Triton specializes every pointer argument on 16-byte alignment, and this
@@ -785,48 +826,101 @@ def _split_workspace(device, stream, rows, dv):
     return pair
 
 
-def _capture_launch(run_through_entry, n_operands):
-    """Run one ordinary launch, returning (C entry, argument template) for it.
+class _LaunchPlan(NamedTuple):
+    compiled: object  # Keeps the device module loaded.
+    launch: object
+    head: tuple
+    metadata: tuple
+    trailing: tuple
 
-    The `n_operands` leading kernel arguments are the ones a replay rewrites,
-    so they are cleared out of the template: a template that kept them would
-    pin the first call's tensors, and a captured KV cache is never freed.
 
-    Returns None when the launch cannot be replayed - a non-HCU build, a
-    kernel that wants per-launch profile scratch, or anything that did not
-    resolve to exactly one launcher call.
+def _hook_idle(hook) -> bool:
+    return hook is None or not getattr(hook, "calls", hook)
+
+
+def _replay_allowed() -> bool:
+    if knobs is None:
+        return False
+    runtime = getattr(knobs, "runtime", None)
+    compilation = getattr(knobs, "compilation", None)
+    prism = sys.modules.get("flagtree._flagprism")
+    return (
+        runtime is not None
+        and not getattr(runtime, "debug", False)
+        and not getattr(compilation, "instrumentation_mode", "")
+        and _hook_idle(getattr(runtime, "launch_enter_hook", None))
+        and _hook_idle(getattr(runtime, "launch_exit_hook", None))
+        and (prism is None or not getattr(prism, "_components", True))
+    )
+
+
+def _capture_launch(launch_call, n_operands, grid):
+    """Run one ordinary launch and return a replay plan, or None.
+
+    The `n_operands` leading kernel arguments are rewritten by every replay, so
+    only the fixed C-entry prefix and the remaining kernel arguments are kept.
+    Returns None when the runtime ABI is not the plain HCU layout this plan
+    targets, or when the kernel needs scratch, cooperative launch, debug
+    instrumentation or tensor descriptors; the launch has still run.
     """
     try:
-        from triton.backends.hcu.driver import HIPLauncher
+        from triton.backends.hcu import driver as hcu_driver
     except ImportError:  # not an HCU build, keep the portable path
-        run_through_entry()
+        launch_call()
         return None
 
-    captured = []
-    original = HIPLauncher.__call__
-
-    def spy(self, *call_args):
-        captured.append((self, call_args))
-        return original(self, *call_args)
-
-    HIPLauncher.__call__ = spy
-    try:
-        run_through_entry()
-    finally:
-        HIPLauncher.__call__ = original
-
-    if len(captured) != 1:
+    result = launch_call()
+    if not isinstance(result, tuple) or len(result) != 2:
         return None
-    launcher, call_args = captured[0]
-    if launcher.profile_scratch_size > 0:
-        return None  # the scratch allocation needs the Python wrapper
-    template = [launcher.launch_cooperative_grid]
-    template += call_args[:5]  # grid x3, stream, function
-    template.append(None)  # profile scratch
-    template += call_args[5:]  # metadata, hooks, kernel arguments
-    for slot in range(_ARG0, _ARG0 + n_operands):
-        template[slot] = None
-    return launcher.launch, template
+    compiled, args = result
+    if len(args) < n_operands:
+        return None
+    launcher = getattr(compiled, "run", None)
+    launch = getattr(launcher, "launch", None)
+    metadata = getattr(compiled, "metadata", None)
+    if (
+        getattr(hcu_driver, "_BASE_ARGS_FORMAT", None) != "piiiKKOOOOOO"
+        or type(launcher) is not hcu_driver.HIPLauncher
+        or type(launch) is not BuiltinFunctionType
+        or getattr(launch, "__module__", None) != "__triton_launcher"
+        or launcher.global_scratch_size
+        or launcher.profile_scratch_size
+        or launcher.launch_cooperative_grid
+        or launcher.num_ctas != 1
+        or getattr(metadata, "debug_enabled", False)
+        or getattr(metadata, "debug_launch_hidden_arg", False)
+        or getattr(metadata, "tensordesc_meta", None)
+    ):
+        return None
+    grid = tuple(grid)
+    if len(grid) > 3:
+        return None
+    grid += (1,) * (3 - len(grid))
+    # LibEntry passes the constexpr parameters as trailing arguments after the
+    # runtime ones; the generated C launcher parses (and ignores) them.
+    signature = list(getattr(getattr(compiled, "src", None), "signature", {}).values())
+    if len(signature) < len(args):
+        return None
+    full_args = tuple(args) + (None,) * (len(signature) - len(args))
+    head = (launcher.launch_cooperative_grid, grid[0], grid[1], grid[2])
+    meta = (
+        compiled.function,
+        None,  # global_scratch
+        None,  # profile_scratch
+        compiled.packed_metadata,
+        None,  # launch_metadata
+        None,  # enter_hook
+        None,  # exit_hook
+    )
+    return _LaunchPlan(compiled, launch, head, meta, full_args[n_operands:])
+
+
+def _compiled_kernel(result):
+    return result[0] if isinstance(result, tuple) else result
+
+
+def _replay(plan, stream, operands):
+    plan.launch(*plan.head, stream, *plan.metadata, *operands, *plan.trailing)
 
 
 @functools.lru_cache(maxsize=None)
@@ -875,6 +969,10 @@ def flash_mla_sparse_fwd(
     topk_length: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sparse attention prefill kernel; see flaggems_vllm.ops.flashmla_sparse."""
+    if not HAS_TLE:
+        raise NotImplementedError(
+            f"Sparse MLA requires Hygon TLE: {TLE_DISABLED_REASON}"
+        )
     assert q.is_contiguous() and kv.is_contiguous() and indices.is_contiguous()
     assert (
         q.dtype == torch.bfloat16
@@ -927,9 +1025,9 @@ def flash_mla_sparse_fwd(
     else:
         o_part = ml_part = output  # unused
 
-    # The key names everything the captured template fixes: the plan, the shapes
-    # it was specialized against, the optional operands that select a kernel
-    # variant, and the per-tensor specialization bits.
+    # The key names everything the replay plan fixes: the plan itself, the
+    # shapes it was specialized against, the optional operands that select a
+    # kernel variant, and the per-tensor specialization bits.
     key = (
         SQ,
         HQ,
@@ -944,7 +1042,11 @@ def flash_mla_sparse_fwd(
         topk_length is not None,
         _spec_bits((q, kv, indices, attn_sink, topk_length)),
     )
-    entry = _LAUNCH_CACHE.get(key) if _raw_stream is not None else False
+    entry = (
+        _LAUNCH_CACHE.get(key)
+        if _raw_stream is not None and _replay_allowed()
+        else False
+    )
 
     if entry is None or entry is False:
         # Only the cold and portable paths need the strides; a replay keeps them.
@@ -955,7 +1057,7 @@ def flash_mla_sparse_fwd(
         ml_s0 = max_logits.stride(0)
         lse_s0 = lse.stride(0)
 
-    def _fwd_args():
+    def _fwd_args(last):
         return (
             q,
             kv,
@@ -979,7 +1081,7 @@ def flash_mla_sparse_fwd(
             SKV,
             TOPK,
             nsplit,
-            chunk,
+            last,
         )
 
     # The KV tile fits in LDS whole only at this block size. Keeping it there
@@ -1001,30 +1103,9 @@ def flash_mla_sparse_fwd(
                 for k, v in fwd_options.items()
                 if k not in ("in_thread_transpose", "fold_load_to_dot_operand")
             }
-            return _LDS_FWD_KERNEL[(SQ * (HQ // BLOCK_H),)](
-                q,
-                kv,
-                indices,
-                attn_sink,
-                topk_length,
-                sm_scale * LOG2E,
-                output,
-                max_logits,
-                lse,
-                output,
-                output,
-                q_s0,
-                q_s1,
-                kv_s0,
-                idx_s0,
-                out_s0,
-                out_s1,
-                ml_s0,
-                lse_s0,
-                SKV,
-                TOPK,
-                nsplit,
-                lds_chunk,
+            args = _fwd_args(lds_chunk)
+            launched = _LDS_FWD_KERNEL[(SQ * (HQ // BLOCK_H),)](
+                *args,
                 HQ=HQ,
                 DQK=DQK,
                 HAVE_ATTN_SINK=attn_sink is not None,
@@ -1047,8 +1128,10 @@ def flash_mla_sparse_fwd(
                     sched_latency="mmac5-ds80",
                 ),
             )
-        return _FWD_KERNEL[(SQ * nsplit * (HQ // BLOCK_H),)](
-            *_fwd_args(),
+            return _compiled_kernel(launched), args
+        args = _fwd_args(chunk)
+        launched = _FWD_KERNEL[(SQ * nsplit * (HQ // BLOCK_H),)](
+            *args,
             HQ=HQ,
             DQK=DQK,
             HAVE_ATTN_SINK=attn_sink is not None,
@@ -1078,9 +1161,10 @@ def flash_mla_sparse_fwd(
             ),
             **fwd_options,
         )
+        return _compiled_kernel(launched), args
 
     def _combine_launch():
-        return _hcu_sparse_mla_combine_kernel[(SQ * HQ // 8,)](
+        args = (
             o_part,
             ml_part,
             attn_sink,
@@ -1091,6 +1175,9 @@ def flash_mla_sparse_fwd(
             out_s1,
             ml_s0,
             lse_s0,
+        )
+        launched = _hcu_sparse_mla_combine_kernel[(SQ * HQ // 8,)](
+            *args,
             HQ=HQ,
             DV=DV,
             NSPLIT=nsplit,
@@ -1099,15 +1186,20 @@ def flash_mla_sparse_fwd(
             num_warps=4,
             num_stages=1,
         )
+        return _compiled_kernel(launched), args
 
     if entry is None:
         with torch_device_fn.device(q.device):
-            fwd = _capture_launch(_fwd_launch, 11)
-            cmb = _capture_launch(_combine_launch, 6) if nsplit > 1 else None
-        # Either capture coming back empty means the launch is not replayable;
-        # remember that so the portable path is taken without retrying.
+            fwd = _capture_launch(_fwd_launch, 11, (SQ * nsplit * (HQ // BLOCK_H),))
+            cmb = (
+                _capture_launch(_combine_launch, 6, (SQ * HQ // 8,))
+                if nsplit > 1
+                else None
+            )
+        # A missing plan means the launch was not replayable; remember that so
+        # the portable path is taken without retrying.
         _LAUNCH_CACHE[key] = (
-            (fwd[0], fwd[1], cmb) if fwd is not None and (nsplit == 1 or cmb) else False
+            (fwd, cmb) if fwd is not None and (nsplit == 1 or cmb) else False
         )
         return output, max_logits, lse
 
@@ -1118,39 +1210,33 @@ def flash_mla_sparse_fwd(
                 _combine_launch()
         return output, max_logits, lse
 
-    fwd_launch, fwd_template, cmb_entry = entry
+    fwd_plan, cmb_plan = entry
     if torch_device_fn.current_device() != device_index:
         torch_device_fn.set_device(device_index)
 
-    args = fwd_template[:]
-    args[_STREAM_SLOT] = stream
-    args[_ARG0 : _ARG0 + 11] = (
-        q,
-        kv,
-        indices,
-        attn_sink,
-        topk_length,
-        sm_scale * LOG2E,
-        output,
-        max_logits,
-        lse,
-        o_part,
-        ml_part,
-    )
-    fwd_launch(*args)
-
-    if cmb_entry is not None:
-        cmb_launch, cmb_template = cmb_entry
-        args = cmb_template[:]
-        args[_STREAM_SLOT] = stream
-        args[_ARG0 : _ARG0 + 6] = (
-            o_part,
-            ml_part,
+    _replay(
+        fwd_plan,
+        stream,
+        (
+            q,
+            kv,
+            indices,
             attn_sink,
+            topk_length,
+            sm_scale * LOG2E,
             output,
             max_logits,
             lse,
+            o_part,
+            ml_part,
+        ),
+    )
+
+    if cmb_plan is not None:
+        _replay(
+            cmb_plan,
+            stream,
+            (o_part, ml_part, attn_sink, output, max_logits, lse),
         )
-        cmb_launch(*args)
 
     return output, max_logits, lse

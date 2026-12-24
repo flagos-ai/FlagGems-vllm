@@ -608,6 +608,29 @@ def test_flash_mla_sparse_rows_without_valid_index(d_qk):
 
 
 @pytest.mark.flash_mla_sparse_fwd
+@pytest.mark.parametrize("d_qk", [512, 576])
+@pytest.mark.parametrize("s_q", [64, 256])
+def test_flash_mla_sparse_repeated_launch(d_qk, s_q):
+    """The second call replays the captured launcher and must match the first.
+
+    s_q=64 takes the split path, which replays both the forward and combine
+    kernels; s_q=256 takes the single-launch LDS (512) or register (576) path.
+    """
+    param = Flashmla_Sparse_Test_Param(
+        s_q, 4096, 640, h_q=64, d_qk=d_qk, have_attn_sink=True
+    )
+    q, kv, indices, attn_sink, topk_length = FlashmlaSparseTestKit.make_input_flashmla(
+        param
+    )
+    args = (q, kv, indices, 0.5, param.d_v, attn_sink, topk_length)
+    first = flaggems_vllm.flash_mla_sparse_fwd(*args)
+    second = flaggems_vllm.flash_mla_sparse_fwd(*args)
+    for expected, actual in zip(first, second):
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    _check_against_torch(q, kv, indices, attn_sink, topk_length)
+
+
+@pytest.mark.flash_mla_sparse_fwd
 def test_flash_mla_sparse_large_kv_offset(monkeypatch):
     if flaggems_vllm.vendor_name != "nvidia" or not torch.cuda.is_available():
         pytest.skip("Requires an NVIDIA CUDA device")
