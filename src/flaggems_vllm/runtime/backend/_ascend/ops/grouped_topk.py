@@ -56,6 +56,7 @@ def group_idx_and_topk_triton(
     num_experts,
     routed_scaling_factor,
     stride_scores_token,
+    stride_scores_processed_token,
     stride_ranked_scores_token,
     stride_out_token,
     N_GROUP: tl.constexpr,
@@ -172,7 +173,9 @@ def group_idx_and_topk_triton(
 
         if STORE_UNBIASED:
             selected_score = tl.load(
-                scores_processed_ptr + pid * stride_scores_token + selected_idx,
+                scores_processed_ptr
+                + pid * stride_scores_processed_token
+                + selected_idx,
                 mask=selected_idx < num_experts,
                 other=neg_inf,
             )
@@ -1015,6 +1018,7 @@ def grouped_topk(
         num_experts,
         routed_scaling_factor,
         scores.stride(0),
+        scores_processed.stride(0) if store_unbiased else 0,
         ranked_scores.stride(0),
         topk_values.stride(0),
         N_GROUP=n_group,
