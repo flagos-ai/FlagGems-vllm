@@ -66,6 +66,12 @@ def dsv4_topk(logits, bias, scale=1.0):
                     )
 
                     launch = launch_dsv4_topk
+                else:
+                    from flaggems_vllm.runtime.backend._ascend.ops.dsv4_topk_builtin import (
+                        launch_dsv4_topk,
+                    )
+
+                    launch = launch_dsv4_topk
         except ImportError:
             logger.debug("Optional dsv4_topk backend unavailable", exc_info=True)
     if launch is None:
