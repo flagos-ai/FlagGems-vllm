@@ -51,6 +51,7 @@ for _alias, _target in _COMPAT_OP_ALIASES.items():
 
 __all__ = [
     "bf16_paged_mqa_prefill_logits",
+    "chunk_kda_fwd_intra",
     "disable_symm_mem",
     "dsv4_topk",
     "enable_symm_mem",

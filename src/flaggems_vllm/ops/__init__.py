@@ -93,6 +93,7 @@ from flaggems_vllm.ops.FLA import (
     chunk_kda_fwd,
     chunk_kda_fwd_with_cumulative_g,
     chunk_kda_scaled_dot_kkt_fwd,
+    chunk_kda_fwd_intra,
     chunk_kda_fwd_intra_token_parallel,
     chunk_kda_with_fused_gate,
     chunk_kda_with_fused_gate_fwd,
@@ -137,6 +138,7 @@ from flaggems_vllm.ops.fp8_fp4_paged_mqa_logits_graph import (
     fp8_fp4_paged_mqa_logits_graph,
 )
 from flaggems_vllm.ops.from_logits import from_logits
+from flaggems_vllm.ops.ngram_compute_n_gram_ids import ngram_compute_n_gram_ids
 from flaggems_vllm.ops.gather_block_tables import gather_block_tables
 from flaggems_vllm.ops.fused_add_rms_norm import fused_add_rms_norm
 from flaggems_vllm.ops.fused_q import fused_q
@@ -430,6 +432,7 @@ __all__ = [
     "chunk_kda",
     "chunk_kda_fwd",
     "chunk_kda_fwd_h",
+    "chunk_kda_fwd_intra",
     "chunk_kda_fwd_intra_token_parallel",
     "chunk_kda_fwd_with_cumulative_g",
     "chunk_kda_scaled_dot_kkt_fwd",
@@ -589,6 +592,7 @@ __all__ = [
     "mul",
     "mul_",
     "mv",
+    "ngram_compute_n_gram_ids",
     "NULL_BLOCK_ID",
     "outer",
     "pack_seq_triton",
@@ -716,7 +720,9 @@ elif _runtime.device.vendor_name == "thead":
     from flaggems_vllm.runtime.backend._thead.ops import (  # noqa: F811
         fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
         int8_einsum,
+        mega_mhc,
         megapreattention,
+        pack_mega_mhc_weights,
         w8a8_block_int8_bmm,
     )
 
@@ -724,7 +730,9 @@ elif _runtime.device.vendor_name == "thead":
     __all__ += [
         "flash_attn_varlen_func_w8a8_int8",
         "int8_einsum",
+        "mega_mhc",
         "megapreattention",
+        "pack_mega_mhc_weights",
         "w8a8_block_int8_bmm",
     ]
 

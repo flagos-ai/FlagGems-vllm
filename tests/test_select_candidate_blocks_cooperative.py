@@ -73,7 +73,10 @@ def _torch_ref(logits, row_ends, block_size, k):
             continue
         nvalid = (end + block_size - 1) // block_size
         row = torch.full(
-            (nvalid * block_size,), float("-inf"), dtype=torch.float32, device=device
+            (nvalid * block_size,),
+            float("-inf"),
+            dtype=torch.float32,
+            device=logits.device,
         )
         row[:end] = logits[r, :end]
         blk = row.view(nvalid, block_size)
@@ -380,6 +383,37 @@ def test_ascend_candidate_sample_recovery():
     ref, scores = _torch_ref(logits, row_ends, block, k)
     _check_against_ref(out, ref, scores, row_ends, block, k)
     assert bool((out >= -1).all())
+
+
+@pytest.mark.select_candidate_blocks_cooperative
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA dispatch")
+@pytest.mark.parametrize("k", [512, 1024, 2048])
+@torch.inference_mode()
+def test_mthreads_candidate_compaction(k):
+    # Exercise direct output, bounded refinement and oversized buckets in
+    # one launch. Reuse the same scratch with different row lengths.
+    width = 16384 * 8
+    logits = torch.randn((8, width), device=device, dtype=torch.float32)
+    logits[1, :8] = -float("inf")
+    logits[3, :4096] += 100.0
+    logits[4, :4096] -= 100.0
+    logits[5] = float("inf")
+    logits[6, 8] = float("nan")
+    logits[7] = -float("inf")
+    ends = torch.tensor(
+        [0, k * 8 - 1, (k + 33) * 8, width, width, width, width - 5, width],
+        dtype=torch.int32,
+        device=device,
+    )
+    out = torch.full((8, k), -2, dtype=torch.int32, device=device)
+    workspace = torch.empty(1024 * 1024, device=device, dtype=torch.uint8)
+    for lengths in (ends, ends.flip(0)):
+        select_candidate_blocks_cooperative(logits, lengths, 8, out, workspace)
+        # MUSA amax maps an all -inf block to the minimum finite FP32 value.
+        ref, scores = _torch_ref(logits.cpu(), lengths.cpu(), 8, k)
+        got = out.cpu()
+        assert bool((got >= -1).all())
+        _check_against_ref(got, ref, scores, lengths.cpu(), 8, k)
 
 
 @pytest.mark.select_candidate_blocks_cooperative

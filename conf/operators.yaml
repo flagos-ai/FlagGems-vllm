@@ -432,6 +432,17 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: chunk_kda_fwd_intra
+  description: KDA pre-WY causal QK scores and triangular inverse from cumulative log2 gates.
+  for:
+  - vllm.models.kimi_k3.nvidia.ops.third_party.kda.chunk_intra.chunk_kda_fwd_intra
+  labels:
+  - fused
+  - FLA
+  kind:
+  - Attention
+  stages:
+  - beta: '0.4.0'
 - id: chunk_kda_fwd_intra_token_parallel
   description: 'Forward-only token-parallel diagonal sub-blocks for Kimi Delta Attention.
 
@@ -1993,6 +2004,27 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '0.3'
+- id: grouped_matmul
+  description: Grouped matrix multiplication of consecutive row groups for Ascend
+    and Hygon. X is [M, K] and holds the rows of G groups one after another, Weight
+    is [G, K, N] (or [G, N, K] when trans_weight=True), and row group i is multiplied
+    by Weight[i] into the same rows of the [M, N] output. FP16/BF16 inputs with FP32
+    accumulation; the group list is int32 or int64 and holds cumulative row boundaries
+    or row counts. One persistent kernel per call, never one launch per group. Ascend
+    (default v1 with TLE/CANN compile_hint fallback) and Hygon (default v0) backends
+    expose flaggems_vllm.grouped_matmul with v0 (plain Triton), v1 (FlagTree TLE),
+    and v2 (reserved), selected by GET_FLAGGEMS_VERSION.
+  for:
+  - torch.nn.functional.grouped_mm
+  - npu_grouped_matmul
+  labels:
+  - TLE
+  - MoE
+  - vLLM
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.5'
 - id: grouped_topk
   description: 'A specialized routing mechanism used in Mixture-of-Experts (MoE) models
     (like DeepSeek-V3/R1)
@@ -2535,9 +2567,9 @@ ops:
     - alpha: '5.4'
 - id: megamhc
   description: |
-    Single-kernel MegaMHC for DeepSeek-V4-Flash Normal BF16 on NVIDIA
-    Hopper (TLE) and Hygon gfx936 (FlagTree Triton). Fuses mHC post,
-    projection, pre-mix, Sinkhorn, and weighted RMSNorm.
+    BF16 MegaMHC for the DeepSeek-V4-Flash Normal post-to-pre path on
+    NVIDIA Hopper, Hygon gfx936, and T-Head PPU. Fuses mHC post,
+    projection, pre-mix, Sinkhorn, and optional weighted RMSNorm.
   for:
     - vllm.model_executor.kernels.mhc.mhc_fused_post_pre_tilelang
     - vllm.model_executor.layers.mhc.MHCFusedPostPreOp
@@ -2981,6 +3013,19 @@ ops:
   - BLAS
   stages:
   - stable: '2.0'
+- id: ngram_compute_n_gram_ids
+  description: |
+    Compute concatenated (offset) n-gram embedding ids for ragged prefill
+    batches, matching vLLM's torch.ops._C.ngram_compute_n_gram_ids.
+  for:
+  - _C.ngram_compute_n_gram_ids
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: outer
   description: 'Computes outer product of self and the input vector.
 
@@ -4085,8 +4130,13 @@ ops:
   stages:
   - alpha: '5.4'
 - id: vocab_parallel_embedding
-  description: Gathers the local BF16 shard of a vLLM vocabulary embedding and zeros nonlocal token IDs.
+  description: |
+    Gather the embedding rows owned by the current tensor-parallel rank and
+    write zero rows for tokens owned by other ranks, matching vLLM's
+    vocab_parallel_embedding operator. Includes a MetaX C550 tiled
+    implementation of the public operator.
   for:
+  - _C.vocab_parallel_embedding
   - vllm.model_executor.layers.vocab_parallel_embedding.VocabParallelEmbedding
   labels:
   - fused
@@ -4094,7 +4144,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: '5.4'
+  - alpha: '5.6'
 - id: w8a8_block_matmul
   description: Matrix multiplication with block-wise scaled INT8 or FP8 activations
     and weights.
