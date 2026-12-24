@@ -4423,6 +4423,118 @@ def invoke_metax_int8_routed_gemv_kernel(
     )
 
 
+@triton.jit
+def _metax_gate_up_tile(
+    A, B, C, SA, SB, PERM, group, panel, expert, BM: tl.constexpr, ROWS: tl.constexpr
+):
+    ids = tl.load(PERM + group * BM + tl.arange(0, ROWS))
+    valid = (ids >= 0) & (ids < 6144)
+    row = tl.where(valid, ids, 0)
+    token = row // 6
+    # Interleave each gate with its up projection to share the A tile.
+    lane = tl.arange(0, 128)
+    cols = panel * 64 + lane // 2 + (lane % 2) * 384
+    ks = tl.arange(0, 128)
+    ap = A + token[:, None] * 7168 + ks[None, :]
+    bp = B + (expert * 768 + cols[:, None]) * 7168 + ks[None, :]
+    acc = tl.zeros((ROWS, 128), tl.int32)
+    for k in range(7168 // 128):
+        x = tl.load(ap + k * 128)
+        w = tl.load(bp + k * 128)
+        acc = tl.dot(x, tl.trans(w), acc, out_dtype=tl.int32)
+    sa = tl.load(SA + token)
+    sb = tl.load(SB + expert * 768 + cols)
+    values = acc.to(tl.float32) * sa[:, None] * sb[None, :]
+    gate, up = tl.split(tl.reshape(values, (ROWS, 64, 2)))
+    # Match the activation order used by each original dispatcher.
+    if BM == 16:
+        value = tl.fdiv(gate, 1.0 + tl.exp(-gate)) * up
+    else:
+        value = gate * tl.sigmoid(gate) * up
+    n = panel * 64 + tl.arange(0, 64)
+    tl.store(C + row[:, None] * 384 + n[None, :], value.to(tl.bfloat16), valid[:, None])
+
+
+@triton.jit
+def _metax_int8_w13_paired(
+    A, B, C, SA, SB, PERM, EXPERTS, USED, CAPACITY: tl.constexpr, BM: tl.constexpr
+):
+    tl.static_assert(384 * 768 * 7168 < 2**31)
+    pid = tl.program_id(0)
+    group = pid // 6
+    panel = pid % 6
+    used = tl.minimum(tl.load(USED), CAPACITY)
+    if (group + 1) * BM > used:
+        return
+    e = tl.load(EXPERTS + group)
+    if (e < 0) | (e >= 384):
+        return
+    # Pair the first two blocks of each run, even at an odd start.
+    # Pair the rest on even boundaries without a prefix sum or host read.
+    same1 = tl.load(EXPERTS + group - 1, mask=group >= 1, other=-1) == e
+    same2 = tl.load(EXPERTS + group - 2, mask=group >= 2, other=-1) == e
+    same3 = tl.load(EXPERTS + group - 3, mask=group >= 3, other=-1) == e
+    next_same = (
+        tl.load(EXPERTS + group + 1, mask=(group + 2) * BM <= used, other=-1) == e
+    )
+    if same1 & ((same2 == 0) | ((group % 2 == 1) & same3)):
+        return
+    if next_same & ((same1 == 0) | ((group % 2 == 0) & same2)):
+        _metax_gate_up_tile(A, B, C, SA, SB, PERM, group, panel, e, BM, 2 * BM)
+    else:
+        _metax_gate_up_tile(A, B, C, SA, SB, PERM, group, panel, e, BM, BM)
+
+
+def _try_paired_w13(a, b, c, sa, sb, perm, experts, used, bm):
+    if (
+        a.shape != (1024, 7168)
+        or b.shape != (384, 768, 7168)
+        or c.shape != (1024, 6, 384)
+        or bm not in (16, 32)
+        or sa is None
+        or sa.shape != (1024, 1)
+        or sb is None
+        or sb.shape not in ((384, 768), (384, 768, 1))
+        or perm is None
+        or perm.ndim != 1
+        or perm.numel() < 6144
+        or perm.numel() > 6144 + 384 * bm
+        or perm.numel() % bm
+        or experts is None
+        or experts.ndim != 1
+        or experts.numel() < perm.numel() // bm
+        or used is None
+        or used.numel() != 1
+        or a.dtype != torch.int8
+        or b.dtype != torch.int8
+        or c.dtype != torch.bfloat16
+        or sa.dtype != torch.float32
+        or sb.dtype != torch.float32
+        or any(t.dtype != torch.int32 for t in (perm, experts, used))
+        or any(
+            t.device != a.device or not t.is_contiguous()
+            for t in (a, b, c, sa, sb, perm, experts, used)
+        )
+        or _get_device_name() != "MetaX_C550"
+    ):
+        return False
+    _metax_int8_w13_paired[(perm.numel() // bm * 6,)](
+        a,
+        b,
+        c,
+        sa,
+        sb,
+        perm,
+        experts,
+        used,
+        perm.numel(),
+        bm,
+        num_warps=4,
+        num_stages=2,
+    )
+    return True
+
+
 def dispatch_fused_moe_kernel(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -4476,6 +4588,32 @@ def dispatch_fused_moe_kernel(
             use_int4_w4a16,
             block_shape,
         )
+    elif (
+        use_int8_w8a8
+        and per_channel_quant
+        and FUSE_SILU
+        and gemm_stage == "gemm1"
+        and block_shape is None
+        and B_bias is None
+        and B_zp is None
+        and not mul_routed_weight
+        and not direct_sum
+        and top_k == 6
+        and compute_type == tl.bfloat16
+        and not config.get("PAIR_GATE_UP_DOT", False)
+        and _try_paired_w13(
+            A,
+            B,
+            C,
+            A_scale,
+            B_scale,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            config["BLOCK_SIZE_M"],
+        )
+    ):
+        return
     elif (
         use_int8_w8a8
         and per_channel_quant
