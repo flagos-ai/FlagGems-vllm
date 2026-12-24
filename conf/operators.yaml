@@ -432,6 +432,17 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: chunk_kda_fwd_intra
+  description: KDA pre-WY causal QK scores and triangular inverse from cumulative log2 gates.
+  for:
+  - vllm.models.kimi_k3.nvidia.ops.third_party.kda.chunk_intra.chunk_kda_fwd_intra
+  labels:
+  - fused
+  - FLA
+  kind:
+  - Attention
+  stages:
+  - beta: '0.4.0'
 - id: chunk_kda_fwd_intra_token_parallel
   description: 'Forward-only token-parallel diagonal sub-blocks for Kimi Delta Attention.
 

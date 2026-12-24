@@ -26,6 +26,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.causal_conv1d_update import (
 from flaggems_vllm.runtime.backend._ascend.ops.chunk_gated_delta_rule_fwd import (
     chunk_gated_delta_rule_fwd,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.chunk_kda_fwd_intra import (
+    chunk_kda_fwd_intra,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.compress_norm_mrope import (
     qwen4_compress_norm_mrope_store_groups,
 )
@@ -329,6 +332,7 @@ __all__ = [
     "causal_conv1d_update",
     "chunk_gated_delta_rule_fwd",
     "chunk_gated_delta_rule_w8a16_int8",
+    "chunk_kda_fwd_intra",
     "combine_topk_swa_indices",
     "compressor",
     "compressor_prepared",

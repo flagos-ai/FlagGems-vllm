@@ -15,6 +15,9 @@
 from flaggems_vllm.ops.FLA.fused_recurrent_gated_delta_rule import (
     fused_recurrent_gated_delta_rule_fwd,
 )
+from flaggems_vllm.runtime.backend._metax.FLA.chunk_kda_fwd_intra import (
+    chunk_kda_fwd_intra,
+)
 from flaggems_vllm.runtime.backend._metax.FLA.fused_recurrent_kda_fwd import (
     fused_recurrent_kda_fwd,
 )
@@ -167,6 +170,7 @@ from flaggems_vllm.runtime.backend._metax.ops.w8a8_block_matmul import w8a8_bloc
 __all__ = [
     "bf16_paged_mqa_logits",
     "build_flashinfer_mixed_sparse_indices",
+    "chunk_kda_fwd_intra",
     "compute_topk_scores",
     "cooperative_topk",
     "cp_gather_indexer_k_quant_cache",
