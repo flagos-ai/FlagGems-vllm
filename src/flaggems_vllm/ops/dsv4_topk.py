@@ -139,6 +139,13 @@ def _topk(
 
 def _launch_generic(logits, bias, weights, ids, scale):
     rows, experts = logits.shape
+    # CANN limits coreDim to 65535. Use aligned chunks so every launch
+    # keeps the same pointer alignment and writes its own output rows.
+    if logits.device.type == "npu" and rows > 65535:
+        for start in range(0, rows, 32768):
+            part = slice(start, start + 32768)
+            _launch_generic(logits[part], bias, weights[part], ids[part], scale)
+        return
     _topk[(rows,)](
         logits,
         bias,
