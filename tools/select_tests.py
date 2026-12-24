@@ -89,6 +89,13 @@ FULL_BENCHMARK_TRIGGER_FILES = {
     "benchmark/performance_utils.py",
 }
 
+THEAD_MEGAMHC_SOURCES = (
+    "megamhc.py",
+    "megamhc_kernel.py",
+    "megamhc_post_async.py",
+    "megamhc_tle.py",
+)
+
 MTHREADS_MEGAGATE_SOURCES = (
     "megagate.py",
     "_megagate_tle.py",
@@ -160,6 +167,12 @@ EXPLICIT_SOURCE_TO_TESTS = {
             "tests/test_megagate_mthreads_launches.py",
         ]
         for name in MTHREADS_MEGAGATE_SOURCES
+    },
+    **{
+        f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
+            "tests/test_megamhc.py"
+        ]
+        for name in THEAD_MEGAMHC_SOURCES
     },
     **{
         f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
@@ -323,14 +336,13 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_thead/ops/bmm_w8a8_int8.py": [
         "tests/test_bmm_w8a8.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_metax/ops/flash_attention/launcher.py": [
-        "tests/test_flash_attn_varlen_func_w8a8_int8.py",
-        "tests/test_flash_attn_varlen_func.py",
-    ],
-    "src/flaggems_vllm/runtime/backend/_metax/ops/flash_attention/direct.py": [
-        "tests/test_flash_attn_varlen_func_w8a8_int8.py",
-        "tests/test_flash_attn_varlen_func.py",
-    ],
+    **{
+        f"src/flaggems_vllm/runtime/backend/_metax/ops/flash_attention/{name}.py": [
+            "tests/test_flash_attn_varlen_func_w8a8_int8.py",
+            "tests/test_flash_attn_varlen_func.py",
+        ]
+        for name in ("common", "direct", "launcher", "splitkv")
+    },
     "src/flaggems_vllm/ops/qwen4/ple_conv.py": [
         "tests/test_ple_conv.py",
         "tests/test_ple_conv_upstream.py",
@@ -414,6 +426,10 @@ EXPLICIT_SOURCE_TO_TESTS = {
     ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/int8_einsum_grouped.py": [
         "tests/test_int8_einsum.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_kunlunxin/ops/flashmla_sparse.py": [
+        "tests/test_flash_mla_sparse_fwd.py",
+        "tests/test_glm_state_rows.py",
     ],
     "src/flaggems_vllm/runtime/backend/_nvidia/hopper/ops/w8a8_block_fp8_bmm.py": [
         "tests/test_fp8_einsum.py",
@@ -535,6 +551,12 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
             "benchmark/test_megagate_mthreads.py"
         ]
         for name in MTHREADS_MEGAGATE_SOURCES
+    },
+    **{
+        f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
+            "benchmark/test_megamhc.py"
+        ]
+        for name in THEAD_MEGAMHC_SOURCES
     },
     **{
         f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
@@ -670,14 +692,13 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/runtime/backend/_thead/ops/bmm_w8a8_int8.py": [
         "benchmark/test_bmm_w8a8.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_metax/ops/flash_attention/launcher.py": [
-        "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
-        "benchmark/test_flash_attn_varlen_func.py",
-    ],
-    "src/flaggems_vllm/runtime/backend/_metax/ops/flash_attention/direct.py": [
-        "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
-        "benchmark/test_flash_attn_varlen_func.py",
-    ],
+    **{
+        f"src/flaggems_vllm/runtime/backend/_metax/ops/flash_attention/{name}.py": [
+            "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
+            "benchmark/test_flash_attn_varlen_func.py",
+        ]
+        for name in ("common", "direct", "launcher", "splitkv")
+    },
     "src/flaggems_vllm/ops/qwen4/ple_conv.py": ["benchmark/test_ple_conv.py"],
     "src/flaggems_vllm/ops/qwen4/grouped_gemma_rmsnorm.py": [
         "benchmark/test_grouped_gemma_rmsnorm.py",

@@ -38,7 +38,10 @@ def _reference(cache, table, prefix, start, count, pad_to_block):
 
 
 @pytest.mark.paged_kv_block_gather_packed
-@pytest.mark.skipif(not _METAX, reason="requires a MetaX GPU")
+@pytest.mark.skipif(
+    not _METAX and flaggems_vllm.vendor_name != "enflame",
+    reason="requires a MetaX GPU",
+)
 @pytest.mark.parametrize(
     "start,count,pad_to_block,strided",
     [(0, 205, False, False), (63, 181, True, True), (250, 9, True, False)],
@@ -73,7 +76,10 @@ def test_paged_kv_block_gather_packed(start, count, pad_to_block, strided):
 
 
 @pytest.mark.paged_kv_block_gather_packed
-@pytest.mark.skipif(not _METAX, reason="requires a MetaX GPU")
+@pytest.mark.skipif(
+    not _METAX and flaggems_vllm.vendor_name != "enflame",
+    reason="requires a MetaX GPU",
+)
 def test_paged_kv_block_gather_packed_graph_replay():
     cache, table, prefix = _fixture()
     # Include empty requests before, inside and beyond the selected window.
@@ -101,7 +107,10 @@ def test_paged_kv_block_gather_packed_graph_replay():
 
 
 @pytest.mark.paged_kv_block_gather_packed
-@pytest.mark.skipif(not _METAX, reason="requires a MetaX GPU")
+@pytest.mark.skipif(
+    not _METAX and flaggems_vllm.vendor_name != "enflame",
+    reason="requires a MetaX GPU",
+)
 def test_paged_kv_block_gather_packed_empty_and_validation():
     cache, table, prefix = map(_to_device, _fixture())
     gather = flaggems_vllm.paged_kv_block_gather_packed
