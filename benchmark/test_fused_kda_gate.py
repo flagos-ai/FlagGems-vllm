@@ -9,6 +9,7 @@ import pytest
 import torch
 
 import flaggems_vllm
+from baseline import fused_kda_gate as workload
 from flaggems_vllm import fused_kda_gate
 
 from . import base
@@ -19,11 +20,10 @@ class FusedKdaGateBenchmark(base.Benchmark):
 
     def get_input_iter(self, dtype):
         for T, H, D in self.shapes:
-            torch.manual_seed(42)
-            g = torch.randn(T, H * D).to(device=self.device, dtype=dtype)
-            A = (torch.randn(H) * 0.5).to(self.device)
-            bias = (torch.randn(H * D) * 0.1).to(self.device)
-            yield g, A, D, bias
+            args, _ = workload.build_inputs(
+                {"T": T, "H": H, "D": D}, dtype, self.device
+            )
+            yield args
 
 
 @pytest.mark.fused_kda_gate
