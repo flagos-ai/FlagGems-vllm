@@ -222,6 +222,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.swiglu import (
 from flaggems_vllm.runtime.backend._hygon.ops.thinking_budget import (
     apply_thinking_budget,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.top_k_top_p import top_k_top_p
 from flaggems_vllm.runtime.backend._hygon.ops.topk_softplus_sqrt import (
     topk_softplus_sqrt,
 )
@@ -334,6 +335,7 @@ __all__ = [
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
     "swiglu",
+    "top_k_top_p",
     "topk_softplus_sqrt",
     "triton_ihc_pre",
     "triton_scaled_mm",
