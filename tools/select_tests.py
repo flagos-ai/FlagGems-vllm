@@ -249,6 +249,9 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_mhc_ops.py",
         "tests/test_mhc_with_norm.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/hc_split_sinkhorn.py": [
+        "tests/test_mhc_ops.py",
+    ],
     "src/flaggems_vllm/ops/mhc/mhc_pre_broadcast.py": [
         "tests/test_mhc_pre_broadcast.py",
     ],
@@ -456,6 +459,9 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     ],
     "src/flaggems_vllm/ops/paged_mqa.py": ["benchmark/test_glm5_cache_perf.py"],
     "src/flaggems_vllm/ops/mhc_with_norm.py": ["benchmark/test_glm5_ops_perf.py"],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/hc_split_sinkhorn.py": [
+        "benchmark/test_mhc.py",
+    ],
     "src/flaggems_vllm/ops/mhc/mhc_shifted_post_pre.py": [
         "benchmark/test_mhc_shifted_post_pre.py",
     ],
