@@ -895,8 +895,10 @@ def test_flash_attn_varlen_func_fa3_paged_capacity(query_length, capacity, kv_le
 @pytest.mark.flash_attn_varlen_func
 def test_paged_kv_num_stages_hygon_cap():
     """Legacy arguments retain three stages; wide paged K/V tiles use at most two."""
-    from flaggems_vllm.ops.flash_api import paged_kv_num_stages
-    from flaggems_vllm.runtime.backend._hygon.heuristics_config_utils import (
+    from flaggems_vllm.ops.flash_api import (  # noqa: flaggems_vllm_dispatch
+        paged_kv_num_stages,
+    )
+    from flaggems_vllm.runtime.backend._hygon.heuristics_config_utils import (  # noqa: flaggems_vllm_dispatch
         HEURISTICS_CONFIGS as HYGON_HEURISTICS,
     )
 
@@ -946,7 +948,7 @@ def test_fwd_params_args_and_heuristic_short_circuit(monkeypatch):
     """fwd_params.args() stays intact for mha_fwd/mha_varlan_fwd callers."""
     from unittest.mock import Mock
 
-    from flaggems_vllm.ops import flash_api
+    from flaggems_vllm.ops import flash_api  # noqa: flaggems_vllm_dispatch
 
     values = tuple(range(len(flash_api.fwd_params.__slots__)))
     params = flash_api.fwd_params(*values)
@@ -984,7 +986,7 @@ def test_guard_paged_kv_lds_config(
     expected_n,
     expected_stages,
 ):
-    from flaggems_vllm.ops import flash_api
+    from flaggems_vllm.ops import flash_api  # noqa: flaggems_vllm_dispatch
 
     monkeypatch.setattr(flash_api, "device_max_shared_memory_bytes", lambda dev: limit)
     monkeypatch.setattr(flash_api, "hip_use_async_copy_enabled", lambda: async_copy)
@@ -1015,8 +1017,8 @@ def test_guard_paged_kv_lds_config(
 def test_resolve_varlen_fwd_hygon_config(
     monkeypatch, limit, head_size, is_paged, async_copy, expected_n, expected_stages
 ):
-    from flaggems_vllm.ops import flash_api
-    from flaggems_vllm.runtime.backend._hygon.heuristics_config_utils import (
+    from flaggems_vllm.ops import flash_api  # noqa: flaggems_vllm_dispatch
+    from flaggems_vllm.runtime.backend._hygon.heuristics_config_utils import (  # noqa: flaggems_vllm_dispatch
         HEURISTICS_CONFIGS,
     )
 
@@ -1038,7 +1040,7 @@ def test_resolve_varlen_fwd_hygon_config(
 
 @pytest.mark.flash_attn_varlen_func
 def test_resolve_varlen_fwd_heuristic_args(monkeypatch):
-    from flaggems_vllm.ops import flash_api
+    from flaggems_vllm.ops import flash_api  # noqa: flaggems_vllm_dispatch
 
     def tile_width(args):
         assert args == {"head_size": 96, "BLOCK_K": 128, "is_paged": True}
@@ -1078,8 +1080,8 @@ def test_resolve_varlen_fwd_heuristic_args(monkeypatch):
     ],
 )
 def test_resolve_varlen_fwd_pipeline_gate(monkeypatch, limit, enhance, paged, stages):
-    from flaggems_vllm.ops import flash_api
-    from flaggems_vllm.runtime.backend._nvidia.heuristics_config_utils import (
+    from flaggems_vllm.ops import flash_api  # noqa: flaggems_vllm_dispatch
+    from flaggems_vllm.runtime.backend._nvidia.heuristics_config_utils import (  # noqa: flaggems_vllm_dispatch
         HEURISTICS_CONFIGS,
     )
     from flaggems_vllm.utils import triton_version_utils as version_utils

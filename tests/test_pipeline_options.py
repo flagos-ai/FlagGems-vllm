@@ -354,7 +354,9 @@ def test_pipeline_tuning_fails_closed_without_vendor(monkeypatch):
 
 def test_sparse_attention_pipeline_gate(monkeypatch, backend):
     active, _ = backend
-    sparse = import_module("flaggems_vllm.ops.sparse_attention")
+    sparse = import_module(  # noqa: flaggems_vllm_dispatch
+        "flaggems_vllm.ops.sparse_attention"
+    )
     monkeypatch.setattr(sparse, "torch_device_fn", runtime.torch_device_fn)
     assert sparse._pipeline_launch_options(32, 32, 256, 0) == {"num_stages": 2}
     assert sparse._pipeline_launch_options(32, 32, 512, 0) == {

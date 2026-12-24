@@ -1125,7 +1125,9 @@ def test_chunk_varlen(H, D, cu_seqlens, dtype):
 @pytest.mark.chunk_gla
 @pytest.mark.parametrize("limit", [49152, 65536])
 def test_chunk_fwd_h_configs_small_smem(limit):
-    from flaggems_vllm.ops.FLA.chunk_h import _chunk_fwd_h_configs
+    from flaggems_vllm.ops.FLA.chunk_h import (  # noqa: flaggems_vllm_dispatch
+        _chunk_fwd_h_configs,
+    )
 
     small = _chunk_fwd_h_configs(limit)
     assert len(small) == 51
@@ -1142,7 +1144,9 @@ def test_chunk_fwd_h_configs_small_smem(limit):
 @pytest.mark.chunk_gla
 @pytest.mark.parametrize("limit", [None, 32768, 49151, 65537, 131072, 165999])
 def test_chunk_fwd_h_configs_conservative(limit):
-    from flaggems_vllm.ops.FLA.chunk_h import _chunk_fwd_h_configs
+    from flaggems_vllm.ops.FLA.chunk_h import (  # noqa: flaggems_vllm_dispatch
+        _chunk_fwd_h_configs,
+    )
 
     configs = _chunk_fwd_h_configs(limit)
     assert len(configs) == 48
@@ -1153,7 +1157,9 @@ def test_chunk_fwd_h_configs_conservative(limit):
 @pytest.mark.chunk_gla
 @pytest.mark.parametrize("limit", [166000, 232448])
 def test_chunk_fwd_h_configs_large_smem(limit):
-    from flaggems_vllm.ops.FLA.chunk_h import _chunk_fwd_h_configs
+    from flaggems_vllm.ops.FLA.chunk_h import (  # noqa: flaggems_vllm_dispatch
+        _chunk_fwd_h_configs,
+    )
 
     configs = _chunk_fwd_h_configs(limit)
     assert len(configs) == 48
@@ -1202,7 +1208,7 @@ def test_chunk_fwd_h_configs_large_smem(limit):
     ],
 )
 def test_chunk_fwd_h_import_time_limit(monkeypatch, driver_limit, props, expected):
-    from flaggems_vllm.ops.FLA import chunk_h
+    from flaggems_vllm.ops.FLA import chunk_h  # noqa: flaggems_vllm_dispatch
 
     monkeypatch.setattr(chunk_h, "device_max_shared_memory_bytes", lambda: driver_limit)
     monkeypatch.setattr(
@@ -1231,7 +1237,7 @@ def test_chunk_fwd_h_import_time_limit(monkeypatch, driver_limit, props, expecte
     ],
 )
 def test_prune_chunk_fwd_h_configs(monkeypatch, limit, bt, dtype, async_copy, keep_64):
-    from flaggems_vllm.ops.FLA import chunk_h
+    from flaggems_vllm.ops.FLA import chunk_h  # noqa: flaggems_vllm_dispatch
 
     monkeypatch.setattr(chunk_h, "device_max_shared_memory_bytes", lambda dev: limit)
     monkeypatch.setattr(chunk_h, "hip_use_async_copy_enabled", lambda: async_copy)
@@ -1252,7 +1258,7 @@ def test_prune_chunk_fwd_h_configs(monkeypatch, limit, bt, dtype, async_copy, ke
 
 @pytest.mark.chunk_gla
 def test_prune_chunk_fwd_h_configs_after_device_switch(monkeypatch):
-    from flaggems_vllm.ops.FLA import chunk_h
+    from flaggems_vllm.ops.FLA import chunk_h  # noqa: flaggems_vllm_dispatch
 
     configs = chunk_h._chunk_fwd_h_configs(232448)
     k = torch.empty((), dtype=torch.bfloat16)
@@ -1281,7 +1287,7 @@ def test_prune_chunk_fwd_h_configs_after_device_switch(monkeypatch):
 @pytest.mark.chunk_gla
 def test_chunk_fwd_h_autotune_cache_partition_by_lds_tier(monkeypatch):
     """Toggling async_copy or switching LDS tier misses autotune cache and re-prunes."""
-    from flaggems_vllm.ops.FLA import chunk_h
+    from flaggems_vllm.ops.FLA import chunk_h  # noqa: flaggems_vllm_dispatch
 
     k = torch.empty((), dtype=torch.bfloat16)
     base_args = {"k": k, "v": k, "BT": 64, "K": 128, "V": 128}

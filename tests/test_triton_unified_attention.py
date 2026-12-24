@@ -25,7 +25,9 @@ from flaggems_vllm import runtime
 from flaggems_vllm.ops.triton_unified_attention import triton_unified_attention
 from flaggems_vllm.utils import triton_version_utils as version_utils
 
-mod = import_module("flaggems_vllm.ops.triton_unified_attention")
+mod = import_module(  # noqa: flaggems_vllm_dispatch
+    "flaggems_vllm.ops.triton_unified_attention"
+)
 
 pytestmark = pytest.mark.triton_unified_attention
 
