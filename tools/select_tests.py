@@ -89,6 +89,18 @@ FULL_BENCHMARK_TRIGGER_FILES = {
     "benchmark/performance_utils.py",
 }
 
+THEAD_MEGAMHC_SOURCES = (
+    "megamhc.py",
+    "megamhc_kernel.py",
+    "megamhc_post_async.py",
+    "megamhc_tle.py",
+)
+
+MTHREADS_MEGAGATE_SOURCES = (
+    "megagate.py",
+    "_megagate_tle.py",
+)
+
 THEAD_MEGAPREATTENTION_SOURCES = (
     "megapreattention.py",
     "megapreattention_kernel.py",
@@ -97,6 +109,11 @@ THEAD_MEGAPREATTENTION_SOURCES = (
     "_sailshmem/p2p.cu",
 )
 
+
+MTHREADS_LIGHTNING_ATTENTION_SOURCES = (
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/lightning_attention_decode.py",
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/lightning_attention_prefill.py",
+)
 
 MARLIN_BACKEND_SOURCES = {
     vendor: f"src/flaggems_vllm/runtime/backend/_{vendor}/ops/fused_marlin_moe.py"
@@ -121,6 +138,14 @@ MARLIN_BENCHMARKS = {
 
 # Some existing tests do not follow the source-stem naming convention.
 EXPLICIT_SOURCE_TO_TESTS = {
+    **{
+        source: ["tests/test_lightning_attention.py"]
+        for source in MTHREADS_LIGHTNING_ATTENTION_SOURCES
+    },
+    # The Ascend gate-beta override is covered by the shared KDA suite.
+    "src/flaggems_vllm/runtime/backend/_ascend/FLA/fused_kda_gate_beta.py": [
+        "tests/test_FLA/test_chunk_kda.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/_dsv41_o_proj_prefill.py": [
         "tests/test_dsv41_o_proj.py",
     ],
@@ -136,6 +161,19 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_deep_gemm_fp8_o_proj.py",
         "tests/test_dsv41_o_proj.py",
     ],
+    **{
+        f"src/flaggems_vllm/runtime/backend/_mthreads/ops/{name}": [
+            "tests/test_megagate_mthreads.py",
+            "tests/test_megagate_mthreads_launches.py",
+        ]
+        for name in MTHREADS_MEGAGATE_SOURCES
+    },
+    **{
+        f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
+            "tests/test_megamhc.py"
+        ]
+        for name in THEAD_MEGAMHC_SOURCES
+    },
     **{
         f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
             "tests/test_megapreattention.py"
@@ -477,6 +515,10 @@ EXPLICIT_SOURCE_TO_TESTS = {
 
 # Same for benchmarks: keep explicit entries only for non-standard names that cannot be inferred from the source stem.
 EXPLICIT_SOURCE_TO_BENCHMARKS = {
+    **{
+        source: ["benchmark/test_lightning_attention.py"]
+        for source in MTHREADS_LIGHTNING_ATTENTION_SOURCES
+    },
     "src/flaggems_vllm/runtime/backend/_ascend/ops/_dsv41_o_proj_prefill.py": [
         "benchmark/test_dsv41_o_proj.py",
     ],
@@ -495,6 +537,18 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_deep_gemm_fp8_o_proj.py",
         "benchmark/test_dsv41_o_proj.py",
     ],
+    **{
+        f"src/flaggems_vllm/runtime/backend/_mthreads/ops/{name}": [
+            "benchmark/test_megagate_mthreads.py"
+        ]
+        for name in MTHREADS_MEGAGATE_SOURCES
+    },
+    **{
+        f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
+            "benchmark/test_megamhc.py"
+        ]
+        for name in THEAD_MEGAMHC_SOURCES
+    },
     **{
         f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
             "benchmark/test_megapreattention.py"
