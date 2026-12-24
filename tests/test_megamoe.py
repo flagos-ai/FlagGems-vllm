@@ -3272,13 +3272,15 @@ def test_megamoe_fp8_hygon_dynamic_regimes_and_cache_reuse(monkeypatch):
     assert ws365.is_warmed(torch.int32, False, 1.0, has_shared=True)
     assert mod.get_compile_counts() == {"prep": 1, "main": 1}
     assert len(fake_prep.warmups) == 1 and len(fake_main.warmups) == 1
+    assert fake_main.warmups[0][1]["waves_per_eu"] == 2
+    assert fake_main.warmups[0][1]["sanitize_overflow"] is False
 
-    ((p256_run, _, p256_fix), (_, _, m256_fix)), meta256 = (
-        ws256._persistent_launchers[key]
-    )
-    ((p365_run, _, p365_fix), (_, _, m365_fix)), meta365 = (
-        ws365._persistent_launchers[key]
-    )
+    ((p256_run, _, p256_fix), (_, _, m256_fix)), meta256 = ws256._persistent_launchers[
+        key
+    ]
+    ((p365_run, _, p365_fix), (_, _, m365_fix)), meta365 = ws365._persistent_launchers[
+        key
+    ]
     assert meta256[0] is meta365[0] and meta256[1] is meta365[1]
     _, grid256, _, _ = p256_run(stream=0)
     _, grid365, _, _ = p365_run(stream=0)

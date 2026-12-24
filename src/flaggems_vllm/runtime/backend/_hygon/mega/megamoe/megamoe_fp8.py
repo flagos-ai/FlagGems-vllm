@@ -974,9 +974,7 @@ class HygonFP8MegaMoEWorkspace:
             1, 2, (2 * _INTERMEDIATE) // (2 * n), 2, 4, 16, _HIDDEN // k, 2, 2, 2, 2, 8
         )
         sh_w1_packed = (
-            sh_frag.permute(0, 2, 6, 1, 3, 7, 4, 8, 9, 5, 10, 11)
-            .contiguous()
-            .view(fp8)
+            sh_frag.permute(0, 2, 6, 1, 3, 7, 4, 8, 9, 5, 10, 11).contiguous().view(fp8)
         )
         sh_w2_packed = _pack_w2_mm16(shared_w2.unsqueeze(0))
         w1_49 = torch.cat((pw1, sh_w1_packed), dim=0).contiguous()
@@ -1426,10 +1424,12 @@ class HygonFP8MegaMoEWorkspace:
                             *args_main,
                             grid=main_grid,
                             num_warps=4,
+                            waves_per_eu=2,
                             num_stages=1,
                             launch_cooperative_grid=False,
                             kpack=2,
                             sched_latency="mmac5-ds10",
+                            sanitize_overflow=False,
                             **main_params,
                         )
                         if hasattr(main, "result"):
@@ -1495,8 +1495,8 @@ class HygonFP8MegaMoEWorkspace:
             prep_grid = (actual_tokens + triton.cdiv(_EXPERTS, 16) * words_cur, 1, 1)
         else:
             p_params["SH_BASE_CLR"] = (
-                (_WORLD * actual_tokens * _TOP_K) // self._block_m + _LOCAL_EXPERTS
-            )
+                _WORLD * actual_tokens * _TOP_K
+            ) // self._block_m + _LOCAL_EXPERTS
             prep_grid = (actual_tokens + triton.cdiv(actual_tokens * _TOP_K, 256), 1, 1)
         m_params = dict(base_main_p)
         m_params["TOKENS"] = actual_tokens
@@ -1554,9 +1554,7 @@ def _validate_call(
     if torch.cuda.current_device() != workspace._device_index:
         raise ValueError("FP8 MegaMoE requires the workspace device to be current")
     actual_tokens = (
-        hidden.shape[0]
-        if (type(hidden) is torch.Tensor and hidden.ndim == 2)
-        else -1
+        hidden.shape[0] if (type(hidden) is torch.Tensor and hidden.ndim == 2) else -1
     )
     if actual_tokens == workspace.tokens:
         exp_h = workspace._hidden_shape
@@ -1907,14 +1905,14 @@ def _prepare_routed_dispatch(
     tl.debug_barrier()
     chunk = pid // 16
     size = tl.minimum(16, grid - chunk * 16)
-    arrived = tl.atomic_add(completion + 1 + chunk, 1, sem="acq_rel", scope="sys")
+    arrived = tl.atomic_add(completion + 1 + chunk, 1, sem="acq_rel", scope="gpu")
     tl.debug_barrier()
     final_in_chunk = arrived == size - 1
     if final_in_chunk:
         tl.atomic_xchg(completion + 1 + chunk, 0, sem="relaxed", scope="gpu")
     groups = tl.cdiv(grid, 16)
     if final_in_chunk:
-        last = tl.atomic_add(completion, 1, sem="acq_rel", scope="sys")
+        last = tl.atomic_add(completion, 1, sem="acq_rel", scope="gpu")
         tl.debug_barrier()
         if last == groups - 1:
             tl.atomic_xchg(completion, 0, sem="relaxed", scope="gpu")
@@ -2038,14 +2036,14 @@ def _prepare_bitmap_dispatch(
     tl.debug_barrier()
     chunk = pid // 16
     size = tl.minimum(16, grid - chunk * 16)
-    arrived = tl.atomic_add(completion + 1 + chunk, 1, sem="acq_rel", scope="sys")
+    arrived = tl.atomic_add(completion + 1 + chunk, 1, sem="acq_rel", scope="gpu")
     tl.debug_barrier()
     final_in_chunk = arrived == size - 1
     if final_in_chunk:
         tl.atomic_xchg(completion + 1 + chunk, 0, sem="relaxed", scope="gpu")
     groups = tl.cdiv(grid, 16)
     if final_in_chunk:
-        last = tl.atomic_add(completion, 1, sem="acq_rel", scope="sys")
+        last = tl.atomic_add(completion, 1, sem="acq_rel", scope="gpu")
         tl.debug_barrier()
         if last == groups - 1:
             tl.atomic_xchg(completion, 0, sem="relaxed", scope="gpu")
@@ -2683,9 +2681,7 @@ def _persistent_fp8_megamoe(
     PIECES: tl.constexpr = PARTS if SHARE_PROJECTION else 1
     JOBS: tl.constexpr = GROUPS * PIECES
     EARLY_W2: tl.constexpr = (
-        (80 if GROUP == 384 else 64)
-        if HAS_SHARED
-        else (112 if GROUP == 384 else 64)
+        (80 if GROUP == 384 else 64) if HAS_SHARED else (112 if GROUP == 384 else 64)
     )
     FULL: tl.constexpr = (1 << GROUPS) - 1
     ROUTE_SHIFT: tl.constexpr = 13
@@ -2906,9 +2902,7 @@ def _persistent_fp8_megamoe(
     is_dispatch = (role_id < 2 * DISPATCH) & ((role_id & 1) == 0)
     is_early_w2 = (EARLY_W2 > 0) & (role_id >= NCTA - EARLY_W2)
     cap_slots = CAP_TOKENS * TOP
-    inbox_cur = inbox + (
-        (cur_parity * (E * WORLD * cap_slots)) if (not COMPACT) else 0
-    )
+    inbox_cur = inbox + ((cur_parity * (E * WORLD * cap_slots)) if (not COMPACT) else 0)
     if is_dispatch:
         d_more = tl.full((), True, tl.int1)
         while d_more & running:
@@ -3405,8 +3399,8 @@ def _persistent_fp8_megamoe(
                         HAS_SHARED=HAS_SHARED,
                     )
                 tl.inline_asm_elementwise(
-                    "s_waitcnt vmcnt(0)\nv_mov_b32 $0, 0",
-                    "=v,~{memory}",
+                    "s_waitcnt vmcnt(0)\ns_mov_b32 $0, 0",
+                    "=s,~{memory}",
                     [],
                     dtype=tl.int32,
                     is_pure=False,
@@ -3414,7 +3408,7 @@ def _persistent_fp8_megamoe(
                 )
                 tl.debug_barrier()
                 done_panels = tl.atomic_add(
-                    w2_block_done + block, 1, sem="acq_rel", scope="sys"
+                    w2_block_done + block, 1, sem="acq_rel", scope="gpu"
                 )
                 tl.debug_barrier()
                 if done_panels == panels - 1:
@@ -3429,7 +3423,7 @@ def _persistent_fp8_megamoe(
                             1,
                             mask=sig_valid,
                             sem="release",
-                            scope="sys",
+                            scope="gpu",
                         )
                     else:
                         sig_route = tl.load(
