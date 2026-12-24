@@ -14,6 +14,7 @@ from flaggems_vllm.ops.FLA.chunk_kda import (
     fused_kda_gate,
     fused_kda_gate_beta,
 )
+from flaggems_vllm.ops.FLA.chunk_kda_fwd_intra import chunk_kda_fwd_intra
 from flaggems_vllm.ops.FLA.chunk_kda_intra_token_parallel import (
     chunk_kda_fwd_intra_token_parallel,
 )
@@ -52,6 +53,7 @@ __all__ = [
     "chunk_gla_fwd_o_gk",
     "chunk_kda",
     "chunk_kda_fwd",
+    "chunk_kda_fwd_intra",
     "chunk_kda_fwd_with_cumulative_g",
     "chunk_kda_fwd_intra_token_parallel",
     "chunk_kda_scaled_dot_kkt_fwd",

@@ -29,6 +29,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.chunk_gated_delta_rule_fwd import
 from flaggems_vllm.runtime.backend._ascend.ops.chunk_gla_fwd_o_gk import (
     chunk_gla_fwd_o_gk,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.chunk_kda_fwd_intra import (
+    chunk_kda_fwd_intra,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.compress_norm_mrope import (
     qwen4_compress_norm_mrope_store_groups,
 )
@@ -74,6 +77,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_indexer_weight_scale import
 from flaggems_vllm.runtime.backend._ascend.ops.fused_inv_rope_int8_quant import (
     fused_inv_rope_int8_quant,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.fused_kda_gate import fused_kda_gate
 from flaggems_vllm.runtime.backend._ascend.ops.fused_kda_gate_chunk_cumsum import (
     fused_kda_gate_chunk_cumsum,
 )
@@ -132,6 +136,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.group_list_cumsum import (
 from flaggems_vllm.runtime.backend._ascend.ops.grouped_gemma_rmsnorm import (
     grouped_gemma_rmsnorm,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.grouped_matmul import grouped_matmul
 from flaggems_vllm.runtime.backend._ascend.ops.grouped_topk import grouped_topk
 from flaggems_vllm.runtime.backend._ascend.ops.hc_collapse import hc_collapse
 from flaggems_vllm.runtime.backend._ascend.ops.hc_combine import hc_combine
@@ -165,6 +170,10 @@ from flaggems_vllm.runtime.backend._ascend.ops.kpool_state_compress import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.kv_rmsnorm_rope_cache import (
     kv_rmsnorm_rope_cache,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.lightning_attention import (
+    lightning_attention,
+    lightning_attention_decode,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.lightning_indexer import (
     lightning_indexer,
@@ -279,6 +288,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.slot_mappings import (
 from flaggems_vllm.runtime.backend._ascend.ops.sparse_attn_sharedkv import (
     sparse_attn_sharedkv,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.sparse_flash_attention import (
+    sparse_flash_attention,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
     split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
 )
@@ -327,6 +339,7 @@ __all__ = [
     "chunk_gated_delta_rule_fwd",
     "chunk_gated_delta_rule_w8a16_int8",
     "chunk_gla_fwd_o_gk",
+    "chunk_kda_fwd_intra",
     "combine_topk_swa_indices",
     "compressor",
     "compressor_prepared",
@@ -348,6 +361,7 @@ __all__ = [
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_inv_rope_int8_quant",
+    "fused_kda_gate",
     "fused_kda_gate_chunk_cumsum",
     "fused_kimi_k3_mla_decode_q_concat_ds_mla_insert",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
@@ -371,6 +385,7 @@ __all__ = [
     "gemma_rms_norm",
     "group_list_cumsum",
     "grouped_gemma_rmsnorm",
+    "grouped_matmul",
     "grouped_topk",
     "hc_collapse",
     "hc_combine",
@@ -389,6 +404,8 @@ __all__ = [
     "kda_recoverssm_verify",
     "kpool_state_compress",
     "kv_rmsnorm_rope_cache",
+    "lightning_attention",
+    "lightning_attention_decode",
     "lightning_indexer",
     "mamba_mixer",
     "marlin_gemm",
@@ -438,6 +455,7 @@ __all__ = [
     "silu_mul_per_token_group_quant_fp8_colmajor",
     "skip_layer_norm",
     "sparse_attn_sharedkv",
+    "sparse_flash_attention",
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
     "swiglu",
@@ -482,10 +500,14 @@ __all__ += [
     "moe_sum",
 ]
 
-# Sparse attention binds the Ascend PIPE enum at import time.
+# BSND FlashAttention binds the Ascend PIPE enum at import time.
 if triton_version_utils.has_triton_tle_attrs(("dsa.ascend.PIPE",)):
-    from flaggems_vllm.runtime.backend._ascend.ops.sparse_flash_attention import (
-        sparse_flash_attention,
+    from flaggems_vllm.runtime.backend._ascend.ops.flash_attention_bsnd import (
+        flash_attention_bsnd,
+        flash_attention_forward,
     )
 
-    __all__ += ["sparse_flash_attention"]
+    __all__ += [
+        "flash_attention_bsnd",
+        "flash_attention_forward",
+    ]

@@ -182,7 +182,7 @@ def _flash_int8_pack_kv(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["lse_stride"])
 def _flash_int8_fwd(
     Q,
     K,
@@ -220,7 +220,7 @@ def _flash_int8_fwd(
     vs2: tl.constexpr,
     table_stride: tl.constexpr,
     alibi_stride: tl.constexpr,
-    TOTAL_Q: tl.constexpr,
+    lse_stride,
     GROUP: tl.constexpr,
     D: tl.constexpr,
     PAGE: tl.constexpr,
@@ -231,7 +231,6 @@ def _flash_int8_fwd(
     CAP: tl.constexpr,
     SCALE: tl.constexpr,
     HAS_ALIBI: tl.constexpr,
-    WRITE_LSE: tl.constexpr,
     HALF_PV: tl.constexpr,
     COMPENSATE_PV: tl.constexpr,
     SCALED_PV: tl.constexpr,
@@ -375,7 +374,7 @@ def _flash_int8_fwd(
                 tl.broadcast_to(one_result[None, :], (BM, D)),
                 one_mask[:, None],
             )
-            if WRITE_LSE:
+            if LSE is not None:
                 one_q = tl.load(
                     Q + q_index * sq + one_heads[:, None] * hq + one_d[None, :],
                     one_mask[:, None],
@@ -391,7 +390,7 @@ def _flash_int8_fwd(
                 one_address = (
                     LSE
                     + split_id * LSE_SPLIT_STRIDE
-                    + one_heads * TOTAL_Q
+                    + one_heads * lse_stride
                     + output_q_start
                 )
                 if KV_SPLITS > 1:
@@ -728,12 +727,12 @@ def _flash_int8_fwd(
                 result,
                 m[:, None] < nq,
             )
-            if WRITE_LSE:
+            if LSE is not None and (D == 256 or KV_SPLITS > 1 or lse_stride > 0):
                 if KV_SPLITS > 1:
                     lse_address = (
                         LSE
                         + split_id * LSE_SPLIT_STRIDE
-                        + h * TOTAL_Q
+                        + h * lse_stride
                         + output_q_start
                         + m
                     )
@@ -743,7 +742,7 @@ def _flash_int8_fwd(
                     lse = tl.where(
                         denom > 0, maximum * LN2 + tl.log(denom), float("inf")
                     )
-                    tl.store(LSE + h * TOTAL_Q + output_q_start + m, lse, m < nq)
+                    tl.store(LSE + h * lse_stride + output_q_start + m, lse, m < nq)
 
 
 def flash_attn_varlen_func_w8a8_int8(
@@ -1169,13 +1168,19 @@ def flash_attn_varlen_func_w8a8_int8(
                     )
                     >= 2**31
                 )
+            # Keep D256 specialized so output-only decode can omit the single-key
+            # score entirely. Smaller heads share both modes with a zero LSE
+            # stride disabling stores to the unused FP32 pointer.
+            lse_ptr = kernel_stats
+            if lse_ptr is None and dim != 256:
+                lse_ptr = q_descale
             for compensate_pv in pv_passes:
                 _flash_int8_fwd[launch_grid](
                     q,
                     k,
                     v,
                     kernel_out,
-                    kernel_stats,
+                    lse_ptr,
                     cu_seqlens_q,
                     cu_seqlens_k,
                     seqused_k,
@@ -1205,7 +1210,7 @@ def flash_attn_varlen_func_w8a8_int8(
                         if alibi_slopes is not None and alibi_slopes.ndim == 2
                         else 0
                     ),
-                    kernel_total,
+                    kernel_total if kernel_stats is not None else 0,
                     heads // k.shape[-2],
                     dim,
                     k.shape[1] if paged else 0,
@@ -1216,7 +1221,6 @@ def flash_attn_varlen_func_w8a8_int8(
                     softcap,
                     dim**-0.5 if softmax_scale is None else softmax_scale,
                     alibi_slopes is not None,
-                    return_softmax_lse or phase_splits > 1,
                     HALF_PV=half_pv,
                     COMPENSATE_PV=compensate_pv,
                     WIDE_STRIDES=wide_strides,
@@ -1240,7 +1244,7 @@ def flash_attn_varlen_func_w8a8_int8(
                     ),
                     SEPARATE_MASK=common_gqa or dim == 256,
                     LOGICAL_KV=logical_kv,
-                    BATCH=batch,
+                    BATCH=batch if compact else 0,
                     COMPACT=compact,
                     USE_WORKLIST=split_queries and not short_phase,
                     WORK_CAPACITY=(

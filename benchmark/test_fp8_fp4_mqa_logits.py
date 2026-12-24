@@ -30,6 +30,9 @@ from tests.test_fp8_fp4_mqa_logits import quantize_to_mxfp4
 
 from . import base
 
+if base.vendor_name == "enflame":
+    from tests.test_fp8_fp4_mqa_logits import per_custom_dims_cast_to_fp8  # noqa: F811
+
 # DeepSeek V4 production config
 H = 64
 D = 128
@@ -93,6 +96,10 @@ def _vllm_wrapper(q_values, q_scale, k_fp8, k_scale, weights, ks, ke, use_fp4):
     if use_fp4:
         # vLLM doesn't support FP4, skip
         return None
+    if base.vendor_name == "enflame":
+        raise NotImplementedError(
+            "vLLM DeepGEMM baseline is unavailable on enflame GCU"
+        )
     return vllm_fp8_fp4_mqa_logits(
         q=(q_values, None),
         kv=(k_fp8, k_scale),
@@ -123,7 +130,7 @@ def _gems_wrapper(q_values, q_scale, k_fp8, k_scale, weights, ks, ke, use_fp4):
     reason="requires CUDA with Hopper architecture (SM90+)",
 )
 @pytest.mark.skipif(
-    not VLLM_AVAILABLE,
+    not (VLLM_AVAILABLE or base.vendor_name == "enflame"),
     reason="requires vLLM with DeepGEMM and FP8 quantization support",
 )
 @pytest.mark.fp8_fp4_mqa_logits

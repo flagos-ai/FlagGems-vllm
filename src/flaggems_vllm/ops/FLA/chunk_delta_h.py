@@ -8,12 +8,21 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm import runtime
 from flaggems_vllm.ops.FLA.index import prepare_chunk_indices, prepare_chunk_offsets
 from flaggems_vllm.ops.FLA.triton_ops_helper import exp
 from flaggems_vllm.ops.FLA.utils import use_cuda_graph
 from flaggems_vllm.utils import libentry, libtuner
 
 NUM_WARPS = [2, 4, 8, 16]
+
+
+def _prune_hcu_configs(configs, named_args, **kwargs):
+    if runtime.device.vendor_name == "hygon":
+        # The HCU four-stage pipeline invalidates a live block-pointer load
+        # in both fixed-length and packed-sequence variants of this kernel.
+        return [config for config in configs if config.num_stages < 4]
+    return configs
 
 
 @libentry()
@@ -31,7 +40,9 @@ NUM_WARPS = [2, 4, 8, 16]
     configs=[
         triton.Config({"BV": BV}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in [2, 4]
-        for num_stages in [2, 3, 4]
+        for num_stages in (
+            [1, 2, 3] if runtime.device.vendor_name == "hygon" else [2, 3, 4]
+        )
         for BV in [32, 64]
     ],
     key=[
@@ -44,6 +55,7 @@ NUM_WARPS = [2, 4, 8, 16]
         "STORE_FINAL_STATE",
     ],
     use_cuda_graph=use_cuda_graph,
+    prune_configs_by={"early_config_prune": _prune_hcu_configs},
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(

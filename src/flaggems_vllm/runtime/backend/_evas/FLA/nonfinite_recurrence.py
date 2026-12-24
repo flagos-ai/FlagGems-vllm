@@ -30,8 +30,8 @@ def _recover_nonfinite_local(
     Final,
     Cu,
     Scale,
-    T: tl.constexpr,
-    B: tl.constexpr,
+    T,
+    B,
     H: tl.constexpr,
     Hg: tl.constexpr,
     K: tl.constexpr,
@@ -49,7 +49,7 @@ def _recover_nonfinite_local(
     if IS_VARLEN:
         bos = tl.load(Cu + i_n).to(tl.int32)
         eos = tl.load(Cu + i_n + 1).to(tl.int32)
-        CAPACITY: tl.constexpr = B * T
+        CAPACITY = B * T
         bos = tl.minimum(tl.maximum(bos, 0), CAPACITY)
         eos = tl.minimum(tl.maximum(eos, bos), CAPACITY)
     else:
@@ -109,7 +109,7 @@ def _recover_nonfinite_local(
             tl.store(Final + state_ptrs, state, mask=mask_state)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T", "B"])
 def _recover_nonfinite_kernel(
     Q,
     Key,
@@ -122,8 +122,8 @@ def _recover_nonfinite_kernel(
     Final,
     Cu,
     Scale,
-    T: tl.constexpr,
-    B: tl.constexpr,
+    T,
+    B,
     H: tl.constexpr,
     Hg: tl.constexpr,
     K: tl.constexpr,

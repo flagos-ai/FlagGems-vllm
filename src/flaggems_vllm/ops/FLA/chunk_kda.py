@@ -3150,38 +3150,32 @@ def fused_kda_gate(
     threshold: float = 20.0,
     lower_bound: float | None = None,
 ) -> torch.Tensor:
-    """vLLM ``fused_kda_gate``: gate activation only.
+    """Adapt the FLA contract to the shared standalone GLM gate implementation.
 
-    Accepts ``[B, T, H, D]`` or a flattened ``[B, T, H * D]`` layout, in which
-    case ``head_k_dim`` is the key dim.  Returns float32, keeping the flattened
-    layout when the input was flattened.
+    Preserve the FLA positional lower_bound argument: None selects softplus;
+    a supplied bound selects sigmoid. Both accepted input layouts return BTHD.
+    The standalone public GLM entry retains its explicit safe_gate argument.
     """
-    flat = g.dim() == 3
-    if flat:
-        D = int(head_k_dim)
-        if g.shape[-1] % D:
-            raise ValueError(
-                f"g.shape[-1]={g.shape[-1]} is not a multiple of head_k_dim={D}"
-            )
-        B, T = g.shape[0], g.shape[1]
-        H = g.shape[-1] // D
-        g4 = g.reshape(B, T, H, D)
-    else:
+    from flaggems_vllm import fused_kda_gate as standalone_gate
+
+    if g.ndim == 4:
         B, T, H, D = g.shape
-        g4 = g
-    if A.numel() != H:
-        raise ValueError(f"A must have H={H} entries, got {A.numel()}")
-    if g_bias is not None and g_bias.numel() != H * D:
-        raise ValueError(
-            f"g_bias must contain H*K={H * D} elements, got {g_bias.numel()}"
-        )
-    gate = torch.empty((B, T, H, D), dtype=torch.float32, device=g4.device)
-    dummy_beta = torch.empty((B, T, H), dtype=torch.float32, device=g4.device)
-    if T > 0:
-        _launch_gate_kernel(
-            g4, dummy_beta, A, g_bias, gate, dummy_beta, lower_bound, beta, threshold
-        )
-    return gate
+        flat = g.contiguous().view(B, T, H * D)
+    elif g.ndim == 3:
+        D = int(head_k_dim)
+        flat = g.contiguous()
+    else:
+        raise ValueError("FLA KDA gate expects [B,T,H,D] or [B,T,H*D]")
+    return standalone_gate(
+        flat,
+        A.contiguous(),
+        D,
+        None if g_bias is None else g_bias.contiguous(),
+        beta,
+        threshold,
+        safe_gate=lower_bound is not None,
+        lower_bound=lower_bound,
+    )
 
 
 @triton.jit
