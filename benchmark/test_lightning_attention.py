@@ -43,7 +43,7 @@ from tests.test_lightning_attention import (
 
 pytestmark = pytest.mark.skipif(
     flaggems_vllm.vendor_name
-    not in {"ascend", "hygon", "metax", "mthreads", "nvidia", "thead"}
+    not in {"ascend", "enflame", "hygon", "metax", "mthreads", "nvidia", "thead"}
     or not hasattr(flaggems_vllm, "lightning_attention"),
     reason="requires a supported Lightning Attention backend",
 )

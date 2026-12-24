@@ -172,21 +172,18 @@ def _sparse_prefill_split_plan(sq, hq, topk, have_topk_length):
 @triton.autotune(
     configs=[
         triton.Config({"BK": 64, "BH": 32}, num_warps=4, num_stages=2),
-        triton.Config({"BK": 32, "BH": 64}, num_warps=4, num_stages=2),
         triton.Config({"BK": 32, "BH": 32}, num_warps=4, num_stages=2),
     ],
     key=[
-        "SQ",
         "HQ",
         "DQK",
-        "SKV",
         "TOPK",
         "HAVE_ATTN_SINK",
         "HAVE_TOPK_LENGTH",
         "NUM_SPLITS",
     ],
 )
-@triton.jit
+@triton.jit(do_not_specialize=["SQ", "SKV"])
 def triton_flash_mla_sparse_fwd(
     q,
     kv,

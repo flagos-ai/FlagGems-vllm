@@ -72,11 +72,15 @@ class Bf16PagedMqaPrefillBenchmark(base.Benchmark):
 
 @pytest.mark.bf16_paged_mqa_prefill_logits
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "metax" or not torch.cuda.is_available(),
+    (flaggems_vllm.vendor_name != "metax" and flaggems_vllm.vendor_name != "enflame")
+    or not torch.cuda.is_available(),
     reason="MetaX C550 required",
 )
 @torch.inference_mode()
 def test_bf16_paged_mqa_prefill_logits_benchmark():
-    if "c550" not in torch.cuda.get_device_name(flaggems_vllm.device).lower():
+    if (
+        flaggems_vllm.vendor_name != "enflame"
+        and "c550" not in torch.cuda.get_device_name(flaggems_vllm.device).lower()
+    ):
         pytest.skip("MetaX C550 required")
     Bf16PagedMqaPrefillBenchmark().run()

@@ -84,7 +84,10 @@ class PackedGatherBenchmark(base.Benchmark):
 
 
 @pytest.mark.paged_kv_block_gather_packed
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="requires MetaX")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "metax" and flaggems_vllm.vendor_name != "enflame",
+    reason="requires MetaX",
+)
 @pytest.mark.parametrize(
     "baseline_name,baseline",
     [
