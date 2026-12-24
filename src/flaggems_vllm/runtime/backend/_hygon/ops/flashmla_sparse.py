@@ -982,10 +982,12 @@ def flash_mla_sparse_fwd(
     else:
         o_part = ml_part = output  # unused
 
-    # The key names everything the replay plan fixes: the plan itself, the
-    # shapes it was specialized against, the optional operands that select a
-    # kernel variant, and the per-tensor specialization bits.
+    # The key names everything the replay plan fixes: the device whose module
+    # and function it holds, the plan itself, the shapes it was specialized
+    # against, the optional operands that select a kernel variant, and the
+    # per-tensor specialization bits.
     key = (
+        device_index,
         SQ,
         HQ,
         TOPK,

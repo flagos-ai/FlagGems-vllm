@@ -620,6 +620,10 @@ def test_flash_mla_sparse_repeated_launch(d_qk, s_q, monkeypatch):
     monkeypatch.setattr(
         sys.modules[__name__], "_flashmla_sparse_counter", _flashmla_sparse_counter
     )
+    if flaggems_vllm.vendor_name == "hygon":
+        from flaggems_vllm.runtime.backend._hygon.ops import flashmla_sparse
+
+        monkeypatch.setattr(flashmla_sparse, "_LAUNCH_CACHE", {})
     param = Flashmla_Sparse_Test_Param(
         s_q, 4096, 640, h_q=64, d_qk=d_qk, have_attn_sink=True
     )
@@ -628,6 +632,16 @@ def test_flash_mla_sparse_repeated_launch(d_qk, s_q, monkeypatch):
     )
     args = (q, kv, indices, 0.5, param.d_v, attn_sink, topk_length)
     first = flaggems_vllm.flash_mla_sparse_fwd(*args)
+    if (
+        flaggems_vllm.vendor_name == "hygon"
+        and flashmla_sparse._raw_stream is not None
+        and flashmla_sparse._replay_allowed()
+    ):
+        assert len(flashmla_sparse._LAUNCH_CACHE) == 1
+        plan = next(iter(flashmla_sparse._LAUNCH_CACHE.values()))
+        assert isinstance(plan, tuple) and plan is not False
+        assert plan[0] is not None
+        assert (plan[1] is not None) == (s_q == 64)
     second = flaggems_vllm.flash_mla_sparse_fwd(*args)
     for expected, actual in zip(first, second):
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
