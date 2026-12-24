@@ -34,6 +34,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.causal_conv1d_fn import (  # noqa:
 from flaggems_vllm.runtime.backend._hygon.ops.causal_conv1d_update import (  # noqa: F401
     causal_conv1d_update,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.chunk_gated_delta_rule_fwd import (
+    chunk_gated_delta_rule_fwd,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.compress_norm_mrope import (  # noqa: F401
     qwen4_compress_norm_mrope_store_groups,
 )
@@ -108,6 +111,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.fused_qk_rmsnorm_rope_gate import 
 )
 from flaggems_vllm.runtime.backend._hygon.ops.gate_sigmoid_mul import gate_sigmoid_mul
 from flaggems_vllm.runtime.backend._hygon.ops.gather_conv_state import gather_conv_state
+from flaggems_vllm.runtime.backend._hygon.ops.gather_kda_state import gather_kda_state
 from flaggems_vllm.runtime.backend._hygon.ops.gdn_w8a16 import (
     chunk_gated_delta_rule_w8a16,
 )
@@ -198,6 +202,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.scaled_int8_quant import scaled_in
 from flaggems_vllm.runtime.backend._hygon.ops.scatter_conv_state import (
     scatter_conv_state,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.scatter_kda_state import scatter_kda_state
 from flaggems_vllm.runtime.backend._hygon.ops.select_candidate_blocks_cooperative import (
     select_candidate_blocks_cooperative,
 )
@@ -218,6 +223,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.swiglu import (
 from flaggems_vllm.runtime.backend._hygon.ops.thinking_budget import (
     apply_thinking_budget,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.top_k_top_p import top_k_top_p
 from flaggems_vllm.runtime.backend._hygon.ops.topk_softplus_sqrt import (
     topk_softplus_sqrt,
 )
@@ -235,6 +241,7 @@ __all__ = [
     "build_flashinfer_mixed_sparse_indices",
     "causal_conv1d_fn",
     "causal_conv1d_update",
+    "chunk_gated_delta_rule_fwd",
     "chunk_gated_delta_rule_w8a16",
     "chunk_gated_delta_rule_w8a16_int8",
     "chunk_kda_fwd_intra_token_parallel",
@@ -272,6 +279,7 @@ __all__ = [
     "fused_sigmoid_gating_delta_rule_update",
     "gate_sigmoid_mul",
     "gather_conv_state",
+    "gather_kda_state",
     "gdn_w8a16",
     "gdn_w8a16_int8",
     "gemma_rms_norm",
@@ -321,6 +329,7 @@ __all__ = [
     "run_kda_projection_overlap",
     "scaled_int8_quant",
     "scatter_conv_state",
+    "scatter_kda_state",
     "select_candidate_blocks_cooperative",
     "silu_and_mul_quant",
     "silu_and_mul_quant_out",
@@ -328,6 +337,7 @@ __all__ = [
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
     "swiglu",
+    "top_k_top_p",
     "topk_softplus_sqrt",
     "triton_ihc_pre",
     "triton_scaled_mm",
