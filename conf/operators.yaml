@@ -1956,6 +1956,20 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: get_mla_metadata
+  description: Build FlashMLA-compatible decode tile scheduler metadata and split
+    counts from per-request KV lengths.
+  for:
+  - get_mla_metadata
+  labels:
+  - fused
+  - Attention
+  - MLA
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: get_num_sampled_and_rejected
   description: Update sampled and rejected token counts per request.
   for:
