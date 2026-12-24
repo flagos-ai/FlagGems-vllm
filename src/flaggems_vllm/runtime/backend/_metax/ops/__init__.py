@@ -162,6 +162,9 @@ from flaggems_vllm.runtime.backend._metax.ops.top_k_top_p import top_k_top_p
 from flaggems_vllm.runtime.backend._metax.ops.try_low_latency_gemm import (
     try_low_latency_gemm,
 )
+from flaggems_vllm.runtime.backend._metax.ops.vocab_parallel_embedding import (
+    vocab_parallel_embedding,
+)
 from flaggems_vllm.runtime.backend._metax.ops.w8a8_block_int8_bmm import (
     w8a8_block_int8_bmm,
 )
@@ -242,6 +245,7 @@ __all__ = [
     "SUPPORTED_FP8_DTYPE",
     "top_k_top_p",
     "try_low_latency_gemm",
+    "vocab_parallel_embedding",
     "w8a8_block_int8_bmm",
     "w8a8_block_matmul",
 ]
