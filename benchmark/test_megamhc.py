@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MegaMHC benchmarks for NVIDIA Hopper, Ascend, Enflame, Hygon gfx936, and T-Head."""
+"""MegaMHC benchmarks for NVIDIA Hopper, Ascend, Enflame, Hygon gfx936, MThreads MP31, and T-Head."""
 
 from __future__ import annotations
 
@@ -32,38 +32,28 @@ import torch
 
 import flaggems_vllm
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
-from tests.test_megamhc import PPU_EPS, candidate, make_ppu_inputs
+from tests.test_megamhc import (
+    COMPREHENSIVE_TOKENS,
+    CORE_TOKENS,
+    PPU_EPS,
+    _make_inputs,
+    _require_mp31,
+    candidate,
+    make_ppu_inputs,
+)
 
 from . import base
 from .conftest import Config, emit_record_logger, update_result
 from .consts import BenchLevel, BenchmarkMetrics, BenchmarkResult, BenchMode
 
-CORE_TOKENS = (1, 24, 64, 128, 512, 1028, 2048, 3076, 16384)
-COMPREHENSIVE_TOKENS = (
-    1,
-    2,
-    4,
-    8,
-    16,
-    *range(24, 257, 8),
-    *range(272, 513, 16),
-    1028,
-    2048,
-    3076,
-    3805,
-    4100,
-    12991,
-    13005,
-    13021,
-    16384,
-)
 _NATIVE = None
 
 
 def _native_operator():
-    if flaggems_vllm.vendor_name != "nvidia":
-        return None
     try:
+        if flaggems_vllm.vendor_name == "mthreads":
+            module = importlib.import_module("vllm_musa.deepseek_v4_mhc")
+            return module.mhc_fused_post_pre_musa
         module = importlib.import_module("vllm.model_executor.kernels.mhc")
         return module.mhc_fused_post_pre_tilelang
     except (AttributeError, ImportError):
@@ -120,6 +110,9 @@ class MegaMHCBenchmark(base.Benchmark):
     DEFAULT_METRICS = ["latency_base", "latency", "speedup"]
     DEFAULT_DTYPES = [torch.bfloat16]
     DEFAULT_SHAPE_DESC = "T"
+    # Keep graph capture on the stream that owns the prepared MUSA context.
+    fixed_graph_replay = flaggems_vllm.vendor_name == "mthreads"
+    strict_vendor_baseline = flaggems_vllm.vendor_name == "mthreads"
 
     def set_shapes(self, shape_file_path=None):
         del shape_file_path
@@ -139,32 +132,7 @@ class MegaMHCBenchmark(base.Benchmark):
         assert dtype is torch.bfloat16
         admitted = False
         for (tokens,) in self.shapes:
-            generator = torch.Generator(device=self.device).manual_seed(
-                20261111 + tokens
-            )
-
-            def randn(shape, tensor_dtype):
-                return torch.randn(
-                    shape,
-                    dtype=tensor_dtype,
-                    device=self.device,
-                    generator=generator,
-                )
-
-            comb = torch.rand((tokens, 4, 4), device=self.device, generator=generator)
-            for _ in range(3):
-                comb /= comb.sum(-1, keepdim=True)
-                comb /= comb.sum(-2, keepdim=True)
-            values = (
-                randn((tokens, 4096), torch.bfloat16),
-                randn((tokens, 4, 4096), torch.bfloat16),
-                randn((tokens, 4, 1), torch.float32).sigmoid(),
-                comb,
-                randn((24, 16384), torch.float32).mul_(1e-2),
-                randn((3,), torch.float32).mul_(0.1),
-                randn((24,), torch.float32).mul_(0.1),
-                randn((4096,), torch.float32).mul_(0.1).add_(1).bfloat16(),
-            )
+            values = tuple(_make_inputs(tokens, self.device).values())
             try:
                 context = flaggems_vllm.create_mega_mhc_context(*values)
             except NotImplementedError as exc:
@@ -448,14 +416,17 @@ def test_megamhc():
         )
         benchmark.run()
         return
-    if flaggems_vllm.vendor_name != "nvidia":
-        pytest.skip("This MegaMHC benchmark requires NVIDIA Hopper, Enflame or Hygon")
-    if Config.mode is not BenchMode.KERNEL:
-        raise ValueError("MegaMHC benchmark requires --mode kernel")
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
-        pytest.skip("requires SM90")
-    if not has_triton_tle(3, 6, 0):
-        pytest.skip("requires FlagTree TLE >= 3.6")
+    if flaggems_vllm.vendor_name == "mthreads":
+        _require_mp31()
+    elif flaggems_vllm.vendor_name == "nvidia":
+        if Config.mode is not BenchMode.KERNEL:
+            raise ValueError("MegaMHC benchmark requires --mode kernel")
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
+            pytest.skip("requires SM90")
+        if not has_triton_tle(3, 6, 0):
+            pytest.skip("requires FlagTree TLE >= 3.6")
+    else:
+        pytest.skip(f"MegaMHC benchmark unavailable for {flaggems_vllm.vendor_name}")
     _NATIVE = _native_operator()
     if _NATIVE is None:
         pytest.skip("MegaMHC benchmark requires the vLLM production baseline")
@@ -465,7 +436,11 @@ def test_megamhc():
         gems_op=_candidate,
         dtypes=[torch.bfloat16],
     )
-    benchmark.run()
+    if flaggems_vllm.vendor_name == "mthreads" and Config.mode == BenchMode.CUDAGRAPH:
+        with torch.musa.stream(torch.musa.Stream()):
+            benchmark.run()
+    else:
+        benchmark.run()
 
 
 def pytest_generate_tests(metafunc):

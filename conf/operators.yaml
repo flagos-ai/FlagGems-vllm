@@ -2580,11 +2580,12 @@ ops:
 - id: megamhc
   description: |
     BF16 MegaMHC for the DeepSeek-V4-Flash Normal post-to-pre path on
-    NVIDIA Hopper, Hygon gfx936, and T-Head PPU. Fuses mHC post,
+    NVIDIA Hopper, Hygon gfx936, MThreads MP31, and T-Head PPU. Fuses mHC post,
     projection, pre-mix, Sinkhorn, and optional weighted RMSNorm.
   for:
     - vllm.model_executor.kernels.mhc.mhc_fused_post_pre_tilelang
     - vllm.model_executor.layers.mhc.MHCFusedPostPreOp
+    - vllm_musa.deepseek_v4_mhc.mhc_fused_post_pre_musa
   labels:
     - fused
     - TLE
