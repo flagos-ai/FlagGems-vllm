@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+import logging
+
 import pytest
 import torch
 
@@ -572,3 +575,67 @@ def _native_reference(case):
     native = logits.clone()
     native_op(native, req_indices, cu_num_logits, bitmask, mask_stride, idx_ws, mask_ws)
     return native
+
+
+# ---------------------------------------------------------------------------
+# Ascend-specific launcher behavior
+# ---------------------------------------------------------------------------
+def _ascend_op_module():
+    if flaggems_vllm.vendor_name != "ascend":
+        pytest.skip("Ascend-specific behavior")
+    return importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.apply_grammar_bitmask"
+    )
+
+
+@pytest.mark.apply_grammar_bitmask
+def test_ascend_ub_overflow_fallback(monkeypatch, caplog):
+    """An oversized tile must fall back to a smaller one and stay correct."""
+    mod = _ascend_op_module()
+    case = _make_case(num_reqs=2, mask_stride=1, vocab_size=70, seed=21)
+    monkeypatch.setattr(
+        mod, "_BLOCK_SIZE_FALLBACKS", (16384, *mod._BLOCK_SIZE_FALLBACKS)
+    )
+    with caplog.at_level(logging.WARNING, logger=mod.logger.name):
+        _check(case)
+    assert "BLOCK_SIZE=16384 overflows the Ascend unified buffer" in caplog.text
+
+
+@pytest.mark.apply_grammar_bitmask
+def test_ascend_ub_overflow_markers():
+    mod = _ascend_op_module()
+    for message in (
+        "ub overflow, requires 2098688 bits",
+        "Unified Buffer capacity exceeded",
+        "unifiedbuffer allocation failed",
+    ):
+        assert mod._is_ub_overflow_error(RuntimeError(message))
+    assert not mod._is_ub_overflow_error(RuntimeError("unrelated compile error"))
+
+
+@pytest.mark.apply_grammar_bitmask
+def test_ascend_vector_core_count_retries_after_failure(monkeypatch):
+    mod = _ascend_op_module()
+    device_index = 0x5A5A
+    mod._VECTOR_CORE_CACHE.pop(device_index, None)
+    attempts = {"triton": 0}
+
+    def fake_triton_props(idx):
+        attempts["triton"] += 1
+        if attempts["triton"] == 1:
+            raise RuntimeError("driver not ready")
+        return {"num_vectorcore": 37}
+
+    def fake_torch_props(idx):
+        raise RuntimeError("fallback unavailable")
+
+    monkeypatch.setattr(
+        mod.triton_driver.active.utils, "get_device_properties", fake_triton_props
+    )
+    monkeypatch.setattr(
+        mod.runtime.torch_device_fn, "get_device_properties", fake_torch_props
+    )
+    assert mod._vector_core_count(device_index) == 1
+    assert mod._vector_core_count(device_index) == 37
+    assert mod._vector_core_count(device_index) == 37
+    assert attempts["triton"] == 2

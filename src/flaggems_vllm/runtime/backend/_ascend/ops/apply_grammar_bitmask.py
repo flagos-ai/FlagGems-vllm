@@ -23,8 +23,6 @@ built with ``word & (1 << bit)``.
 """
 
 import logging
-import operator
-from functools import lru_cache
 
 import torch
 import triton
@@ -32,23 +30,50 @@ import triton.language as tl
 import triton.runtime.driver as triton_driver
 
 from flaggems_vllm import runtime
+from flaggems_vllm.ops.apply_grammar_bitmask import (
+    _stage_bitmask_workspaces,
+    _validate_apply_grammar_bitmask_args,
+)
+
+try:
+    from triton.compiler.errors import MLIRCompilationError as _MLIRCompilationError
+except (ImportError, AttributeError):  # pragma: no cover - depends on Triton build
+    _MLIRCompilationError = None
 
 logger = logging.getLogger(__name__)
 
 # One program handles this many logits tokens. 8192 is the largest tile that
 # fits the Ascend unified buffer for the 2-D bit unpack and store; smaller
 # tiles are retried if the compiler reports a UB overflow.
-BLOCK_SIZE = 8192
 _BLOCK_SIZE_FALLBACKS = (8192, 4096, 2048, 1024)
+_UB_OVERFLOW_MARKERS = ("ub overflow", "unified buffer", "unifiedbuffer")
+_COMPILE_UB_OVERFLOW_MARKERS = _UB_OVERFLOW_MARKERS + ("out of memory",)
+
+# Only successful queries are cached so a transient driver failure can recover
+# on the next call instead of pinning the op to a single-program grid forever.
+_VECTOR_CORE_CACHE: dict[int, int] = {}
 
 
-@lru_cache(maxsize=None)
+def _is_ub_overflow_error(exc: Exception) -> bool:
+    """Recognize compile-time UB-overflow errors from the Ascend compiler."""
+    message = str(exc).lower()
+    if _MLIRCompilationError is not None and isinstance(exc, _MLIRCompilationError):
+        markers = _COMPILE_UB_OVERFLOW_MARKERS
+    else:
+        markers = _UB_OVERFLOW_MARKERS
+    return any(marker in message for marker in markers)
+
+
 def _vector_core_count(device_index: int) -> int:
     """Number of physical Ascend vector cores used to bound the launch grid."""
+    cached = _VECTOR_CORE_CACHE.get(device_index)
+    if cached is not None:
+        return cached
     try:
         props = triton_driver.active.utils.get_device_properties(device_index)
         cores = int(props["num_vectorcore"])
         if cores > 0:
+            _VECTOR_CORE_CACHE[device_index] = cores
             return cores
     except Exception:  # noqa: BLE001
         pass
@@ -56,6 +81,7 @@ def _vector_core_count(device_index: int) -> int:
         props = runtime.torch_device_fn.get_device_properties(device_index)
         cores = int(props.vector_core_num)
         if cores > 0:
+            _VECTOR_CORE_CACHE[device_index] = cores
             return cores
     except Exception:  # noqa: BLE001
         pass
@@ -132,138 +158,34 @@ def apply_grammar_bitmask(
 ) -> None:
     """Apply a grammar bitmask to ``logits`` in place on Ascend.
 
-    Mirrors the contract, validation, and staging behavior of the generic
-    ``flaggems_vllm.ops.apply_grammar_bitmask`` implementation; keep those
-    checks in sync when the generic implementation changes.
+    Uses the generic implementation's shared argument validation and workspace
+    staging helpers, and overrides only the Ascend kernel and launch.
     """
     logger.debug("GEMS_ASCEND APPLY_GRAMMAR_BITMASK")
-    mask_stride = operator.index(mask_stride)
-    if mask_stride < 0:
-        raise ValueError(f"mask_stride must be non-negative, got {mask_stride}")
-    if not isinstance(grammar_req_indices, torch.Tensor):
-        raise TypeError("grammar_req_indices must be a torch.Tensor")
-    if grammar_req_indices.dim() != 1 or grammar_req_indices.dtype != torch.int32:
-        raise TypeError("grammar_req_indices must be a 1D int32 tensor")
-    if grammar_req_indices.device.type != "cpu":
-        raise ValueError("grammar_req_indices must be a CPU tensor")
-    if not isinstance(logits, torch.Tensor):
-        raise TypeError("logits must be a torch.Tensor")
-    if logits.device.type == "meta":
-        raise NotImplementedError("apply_grammar_bitmask requires materialized logits")
-    if logits.device.type == "cpu":
-        raise NotImplementedError("apply_grammar_bitmask requires accelerator logits")
-    # vLLM returns immediately when no request uses the grammar.
-    if grammar_req_indices.numel() == 0:
+    validated = _validate_apply_grammar_bitmask_args(
+        logits,
+        grammar_req_indices,
+        cu_num_logits,
+        grammar_bitmask,
+        mask_stride,
+        logits_indices,
+        bitmask,
+    )
+    if validated is None:
         return
+    mask_stride, vocab_size, num_masks, words, req_indices = validated
 
-    if logits.dim() != 2:
-        raise ValueError(f"logits must be 2D, got {logits.dim()}D")
-    if not logits.dtype.is_floating_point:
-        raise TypeError(f"logits must be floating-point, got {logits.dtype}")
-    if logits.stride(1) != 1:
-        raise ValueError("apply_grammar_bitmask requires unit logits column stride")
-    num_logits, vocab_size = logits.shape
-    if num_logits == 0 or vocab_size == 0:
-        return
-    if num_logits > 1 and logits.stride(0) < vocab_size:
-        raise ValueError(
-            f"logits rows must not overlap: row stride ({logits.stride(0)}) "
-            f"must be at least vocab_size ({vocab_size})"
-        )
-
-    if not isinstance(cu_num_logits, torch.Tensor):
-        raise TypeError("cu_num_logits must be a torch.Tensor")
-    if cu_num_logits.dim() != 1 or cu_num_logits.dtype != torch.int32:
-        raise TypeError("cu_num_logits must be a 1D int32 tensor")
-    if cu_num_logits.stride(0) != 1:
-        raise ValueError("cu_num_logits must have unit stride")
-    if cu_num_logits.numel() < 2:
-        raise ValueError("cu_num_logits must describe at least one request")
-    if cu_num_logits.device != logits.device:
-        raise ValueError("cu_num_logits must be on the logits device")
-    num_reqs = cu_num_logits.numel() - 1
-
-    if not isinstance(grammar_bitmask, torch.Tensor):
-        raise TypeError("grammar_bitmask must be a torch.Tensor")
-    if grammar_bitmask.dim() != 2 or grammar_bitmask.dtype != torch.int32:
-        raise TypeError("grammar_bitmask must be a 2D int32 tensor")
-    if grammar_bitmask.device.type != "cpu" and grammar_bitmask.device != logits.device:
-        raise ValueError("grammar_bitmask must be a CPU tensor or on the logits device")
-    if grammar_bitmask.shape[1] * 32 < vocab_size:
-        raise ValueError(
-            "grammar_bitmask rows must hold at least ceil(vocab_size / 32) "
-            "int32 words"
-        )
-
-    # Validate the request indices with C-level min/max instead of one Python
-    # iteration per index; only the (rare) error path scans for the culprit.
-    req_indices = grammar_req_indices.tolist()
-    if req_indices:
-        low, high = min(req_indices), max(req_indices)
-        if low < 0 or high >= num_reqs:
-            bad = next(
-                req_idx for req_idx in req_indices if not 0 <= req_idx < num_reqs
-            )
-            raise ValueError(f"grammar request index {bad} is outside [0, {num_reqs})")
-    num_masks = grammar_bitmask.shape[0]
-    expected_masks = len(req_indices) * mask_stride
-    if num_masks != expected_masks:
-        raise ValueError(
-            f"grammar_bitmask has {num_masks} rows but the mapping needs "
-            f"{expected_masks}"
-        )
-
-    if not isinstance(logits_indices, torch.Tensor):
-        raise TypeError("logits_indices must be a torch.Tensor")
-    if logits_indices.dim() != 1 or logits_indices.dtype != torch.int32:
-        raise TypeError("logits_indices must be a 1D int32 workspace tensor")
-    if logits_indices.stride(0) != 1:
-        raise ValueError("logits_indices workspace requires unit stride")
-    if logits_indices.device != logits.device:
-        raise ValueError("logits_indices workspace must be on the logits device")
-    if not isinstance(bitmask, torch.Tensor):
-        raise TypeError("bitmask must be a torch.Tensor")
-    if bitmask.dim() != 2 or bitmask.dtype != torch.int32:
-        raise TypeError("bitmask must be a 2D int32 workspace tensor")
-    if bitmask.stride(1) != 1:
-        raise ValueError("bitmask workspace requires unit column stride")
-    if bitmask.device != logits.device:
-        raise ValueError("bitmask workspace must be on the logits device")
-    if logits_indices.numel() < num_masks:
-        raise ValueError(
-            f"logits_indices workspace needs {num_masks} elements, "
-            f"got {logits_indices.numel()}"
-        )
-    words = grammar_bitmask.shape[1]
-    if bitmask.shape[0] < num_masks or bitmask.shape[1] < words:
-        raise ValueError(
-            f"bitmask workspace must be at least [{num_masks}, {words}], "
-            f"got {tuple(bitmask.shape)}"
-        )
-    if bitmask.stride(0) < words:
-        raise ValueError(
-            f"bitmask workspace rows must not overlap: row stride "
-            f"({bitmask.stride(0)}) must be at least {words}"
-        )
-    if num_masks == 0:
-        return
-
-    # Stage the mapping and the packed bitmask (vLLM's copy_to_uva step).
     with runtime.torch_device_fn.device(logits.device):
-        bitmask[:num_masks, :words].copy_(grammar_bitmask)
-        if mask_stride == 1:
-            # mapping == grammar_req_indices in this common case: skip the
-            # Python list expansion and the temporary CPU tensor entirely.
-            logits_indices[:num_masks].copy_(grammar_req_indices)
-        else:
-            mapping = [
-                req_idx * mask_stride + position
-                for req_idx in req_indices
-                for position in range(mask_stride)
-            ]
-            logits_indices[:num_masks].copy_(
-                torch.tensor(mapping, dtype=torch.int32, device="cpu")
-            )
+        _stage_bitmask_workspaces(
+            grammar_req_indices,
+            grammar_bitmask,
+            mask_stride,
+            req_indices,
+            logits_indices,
+            bitmask,
+            num_masks,
+            words,
+        )
         device_index = logits.device.index
         if device_index is None:
             device_index = runtime.torch_device_fn.current_device()
@@ -289,7 +211,7 @@ def apply_grammar_bitmask(
                 )
                 return
             except Exception as exc:  # noqa: BLE001
-                if "ub overflow" not in str(exc).lower():
+                if not _is_ub_overflow_error(exc):
                     raise
                 if block_size == _BLOCK_SIZE_FALLBACKS[-1]:
                     raise
