@@ -32,7 +32,7 @@ assert (
     ],
     key=["BT"],
 )
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "NT", "BASE"])
 def solve_tril_16x16_kernel(
     A,
     Ai,
@@ -44,8 +44,16 @@ def solve_tril_16x16_kernel(
     USE_TMA: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
+    FLAT: tl.constexpr,
+    NT,
+    BASE,
 ):
-    i_t, i_bh = tl.program_id(0), tl.program_id(1)
+    if FLAT:
+        pid = tl.program_id(0) + BASE
+        i_t = pid % NT
+        i_bh = pid // NT
+    else:
+        i_t, i_bh = tl.program_id(0), tl.program_id(1)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_n, i_t = (
@@ -108,7 +116,7 @@ def solve_tril_16x16_kernel(
     ],
     key=["H", "BT", "IS_VARLEN"],
 )
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "NT", "BASE"])
 def merge_16x16_to_32x32_inverse_kernel(
     A,
     Ai,
@@ -120,8 +128,16 @@ def merge_16x16_to_32x32_inverse_kernel(
     USE_TMA: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
+    FLAT: tl.constexpr,
+    NT,
+    BASE,
 ):
-    i_t, i_bh = tl.program_id(0), tl.program_id(1)
+    if FLAT:
+        pid = tl.program_id(0) + BASE
+        i_t = pid % NT
+        i_bh = pid // NT
+    else:
+        i_t, i_bh = tl.program_id(0), tl.program_id(1)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_n, i_t = (
@@ -237,7 +253,7 @@ def merge_16x16_to_32x32_inverse_kernel(
     ],
     key=["H", "BT", "IS_VARLEN"],
 )
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "NT", "BASE"])
 def merge_16x16_to_64x64_inverse_kernel(
     A,
     Ai,
@@ -249,8 +265,16 @@ def merge_16x16_to_64x64_inverse_kernel(
     USE_TMA: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
+    FLAT: tl.constexpr,
+    NT,
+    BASE,
 ):
-    i_t, i_bh = tl.program_id(0), tl.program_id(1)
+    if FLAT:
+        pid = tl.program_id(0) + BASE
+        i_t = pid % NT
+        i_bh = pid // NT
+    else:
+        i_t, i_bh = tl.program_id(0), tl.program_id(1)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_n, i_t = (
@@ -555,7 +579,7 @@ def solve_tril(
     elif BT == 64:
         merge_fn = merge_16x16_to_64x64_inverse_kernel
 
-    merge_fn[NT, B * H](
+    common = dict(
         A=A,
         Ai=Ai,
         cu_seqlens=cu_seqlens,
@@ -565,5 +589,16 @@ def solve_tril(
         BT=BT,
         USE_TMA=is_tma_supported,
         DOT_PRECISION=FLA_TRIL_PRECISION,
+        NT=NT,
     )
+    if NT > 65535 or B * H > 255:
+        # GCU grid limits: grid.x <= 65535, grid.y <= 255.
+        total = NT * B * H
+        base = 0
+        while base < total:
+            count = min(65535, total - base)
+            merge_fn[(count, 1)](**common, FLAT=True, BASE=base)
+            base += count
+    else:
+        merge_fn[(NT, B * H)](**common, FLAT=False, BASE=0)
     return Ai
