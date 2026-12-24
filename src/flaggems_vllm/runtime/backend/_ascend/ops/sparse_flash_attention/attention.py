@@ -18,27 +18,14 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.runtime.backend._ascend.ops.sparse_flash_attention.common import (
-    TL_FINITE_MASK_MAX_BLOCK,
     TL_KV_DIM,
+    TL_META_END_MASK,
     TL_ROPE_DIM,
-    TL_SENTINEL,
+    _sfa_empty_row_stats,
     _sfa_load_cache,
     _sfa_query_meta,
     _sfa_sparse_cache_rows,
 )
-
-
-@triton.jit
-def _sfa_empty_row_stats(
-    kv_end, NUM_SPARSE_BLOCKS: tl.constexpr, SPARSE_BLOCK_SIZE: tl.constexpr
-):
-    if SPARSE_BLOCK_SIZE <= TL_FINITE_MASK_MAX_BLOCK:
-        return (
-            tl.where(kv_end > 0, TL_SENTINEL, 0.0),
-            tl.minimum(NUM_SPARSE_BLOCKS * SPARSE_BLOCK_SIZE, kv_end).to(tl.float32),
-        )
-    else:
-        return 0.0, 0.0
 
 
 @triton.jit(
@@ -515,7 +502,7 @@ def _sfa_split_combine(
     NUM_QUERY_HEADS: tl.constexpr,
     PARTIAL_HEADS: tl.constexpr,
     NUM_SPARSE_BLOCKS: tl.constexpr,
-    MAIN_SPARSE_ENTRIES: tl.constexpr,
+    MAIN_SPARSE_ROWS: tl.constexpr,
     SPARSE_BLOCK_SIZE: tl.constexpr,
     SPARSE_BLOCK_LOG2: tl.constexpr,
     TAIL_BLOCK_ROWS: tl.constexpr,
@@ -567,7 +554,7 @@ def _sfa_split_combine(
                 request_idx,
                 kv_end,
                 kv_start,
-                MAIN_SPARSE_ENTRIES + tail_offsets,
+                MAIN_SPARSE_ROWS + tail_offsets,
                 pages_per_request,
                 num_physical_pages,
                 NUM_SPARSE_BLOCKS,
@@ -847,7 +834,9 @@ def _sfa_split_combine(
                     )
             if RETURN_STATS:
                 kv_end = (
-                    (tl.load(kv_end_ptr + token_idx).to(tl.uint32) >> 1).to(tl.int64)
+                    (
+                        tl.load(kv_end_ptr + token_idx).to(tl.uint32) & TL_META_END_MASK
+                    ).to(tl.int64)
                     if HAS_PACKED_META
                     else tl.load(kv_end_ptr + token_idx).to(tl.int64)
                 )

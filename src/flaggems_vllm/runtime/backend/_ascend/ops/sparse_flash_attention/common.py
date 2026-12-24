@@ -42,6 +42,7 @@ FP32_EXACT_INT_LIMIT = 2**24
 MAX_INT32_CACHE_ELEMENTS = 2**30  # 2 GiB in FP16/BF16 elements
 VECTOR_SUBCORES_PER_CUBE = 2
 PIPE_SLOTS = 3
+PIPE_STATE_ROWS = 2 + PIPE_SLOTS  # max, sum, then one alpha per ring slot
 PIPE_KV_ROWS = 512
 TILED_KV_ROWS = 256
 # Ascend 910B UB/L1 tile budgets: keep each FP32 softmax tile <= 32 KiB
@@ -51,6 +52,9 @@ SOFTMAX_UB_ELEMENTS = 8192
 OUTPUT_UB_ELEMENTS = 4096
 VALUE_L1_FULL_WEIGHT_ELEMENTS = 4096
 MAX_INLINE_TAIL_ROWS = 4
+# Keep the short-tail path for 2048 tokens at 16 padded heads (~64 MiB)
+# without materializing hundreds of MiB of FP32 partials at 64/128 heads.
+MAX_TAIL_PARTIAL_BYTES = 128 * 1024 * 1024
 MAX_GATHER_WORKSPACE_BYTES = 64 * 1024 * 1024
 STRIDED_COPY_BLOCK = 1024
 SCRATCH_ALIGNMENT_BYTES = 512
@@ -63,7 +67,19 @@ TL_ROPE_DIM = tl.constexpr(ROPE_DIM)
 TL_SENTINEL = tl.constexpr(VLLM_FINITE_SOFTMAX_SENTINEL)
 TL_FINITE_MASK_MAX_BLOCK = tl.constexpr(VLLM_FINITE_MASK_MAX_BLOCK_SIZE)
 TL_PIPE_SLOTS = tl.constexpr(PIPE_SLOTS)
+TL_NUM_SUBCORES = tl.constexpr(VECTOR_SUBCORES_PER_CUBE)
+TL_STATE_ROWS = tl.constexpr(PIPE_STATE_ROWS)
+# QK uses events 0..2, PV uses 3..5 and the inline prologue reserves 7.
+TL_PV_EVENT_BASE = tl.constexpr(PIPE_SLOTS)
+TL_PREP_EVENT = tl.constexpr(7)
 TL_SORT_MIN_SPAN = tl.constexpr(4096)
+# Bits 0..14 hold a clipped KV end for short-window stats and sorting.
+# Bit 15 proves that all visible positions are present. Bits 16..23 mark
+# full tiles and 24..31 mark nonempty tiles (at most eight per launch).
+TL_META_END_MASK = tl.constexpr(32767)
+TL_META_PREFIX = tl.constexpr(32768)
+TL_META_FULL_SHIFT = tl.constexpr(16)
+TL_META_LIVE_SHIFT = tl.constexpr(24)
 
 
 def _get_core_num(device):
@@ -90,6 +106,19 @@ def _pt_lanes(paged: bool, pages_per_request: int, limit: int) -> int:
     if not paged or pages_per_request <= 0 or pages_per_request > limit:
         return 0
     return 2 if pages_per_request <= 2 else triton.next_power_of_2(pages_per_request)
+
+
+@triton.jit
+def _sfa_empty_row_stats(
+    kv_end, NUM_SPARSE_BLOCKS: tl.constexpr, SPARSE_BLOCK_SIZE: tl.constexpr
+):
+    if SPARSE_BLOCK_SIZE <= TL_FINITE_MASK_MAX_BLOCK:
+        return (
+            tl.where(kv_end > 0, TL_SENTINEL, 0.0),
+            tl.minimum(NUM_SPARSE_BLOCKS * SPARSE_BLOCK_SIZE, kv_end).to(tl.float32),
+        )
+    else:
+        return 0.0, 0.0
 
 
 @triton.jit
@@ -192,6 +221,42 @@ def _sfa_query_meta(
 
 
 @triton.jit
+def _sfa_logical_rows(
+    block_indices,
+    sparse_positions,
+    entry_pos,
+    in_bounds,
+    kv_end_i32,
+    SPARSE_BLOCK_SIZE: tl.constexpr,
+    SPARSE_BLOCK_LOG2: tl.constexpr,
+):
+    """Apply the entry-prefix limit before expanding blocks and clipping rows."""
+    if SPARSE_BLOCK_SIZE == 1:
+        logical_row = block_indices
+        valid = (
+            in_bounds
+            & (block_indices >= 0)
+            & (sparse_positions < kv_end_i32)
+            & (block_indices < kv_end_i32)
+        )
+    else:
+        max_valid_blocks = tl.cdiv(kv_end_i32, SPARSE_BLOCK_SIZE)
+        block_valid = (
+            in_bounds
+            & (block_indices >= 0)
+            & (entry_pos < max_valid_blocks)
+            & (block_indices < max_valid_blocks)
+            & (block_indices <= (TL_INT32_MAX >> SPARSE_BLOCK_LOG2))
+        )
+        safe_block_idx = tl.where(block_valid, block_indices, 0)
+        logical_row = (safe_block_idx << SPARSE_BLOCK_LOG2) | (
+            sparse_positions & (SPARSE_BLOCK_SIZE - 1)
+        )
+        valid = block_valid & (logical_row < kv_end_i32)
+    return logical_row, valid
+
+
+@triton.jit
 def _sfa_sparse_cache_rows(
     sparse_indices_ptr,
     block_table_ptr,
@@ -221,28 +286,15 @@ def _sfa_sparse_cache_rows(
         idx_base + tl.where(in_bounds, entry_pos, 0), in_bounds, other=-1
     )
     kv_end_i32 = tl.minimum(kv_end, TL_INT32_MAX).to(tl.int32)
-    if SPARSE_BLOCK_SIZE == 1:
-        logical_row = block_indices
-        valid = (
-            in_bounds
-            & (block_indices >= 0)
-            & (sparse_positions < kv_end_i32)
-            & (block_indices < kv_end_i32)
-        )
-    else:
-        max_valid_blocks = tl.cdiv(kv_end_i32, SPARSE_BLOCK_SIZE)
-        block_valid = (
-            in_bounds
-            & (block_indices >= 0)
-            & (entry_pos < max_valid_blocks)
-            & (block_indices < max_valid_blocks)
-            & (block_indices <= (TL_INT32_MAX >> SPARSE_BLOCK_LOG2))
-        )
-        safe_block_idx = tl.where(block_valid, block_indices, 0)
-        logical_row = (safe_block_idx << SPARSE_BLOCK_LOG2) | (
-            sparse_positions & (SPARSE_BLOCK_SIZE - 1)
-        )
-        valid = block_valid & (logical_row < kv_end_i32)
+    logical_row, valid = _sfa_logical_rows(
+        block_indices,
+        sparse_positions,
+        entry_pos,
+        in_bounds,
+        kv_end_i32,
+        SPARSE_BLOCK_SIZE,
+        SPARSE_BLOCK_LOG2,
+    )
     if PAGED:
         logical_page = (
             (logical_row >> PAGE_LOG2) if PAGE_LOG2 >= 0 else (logical_row // PAGE_SIZE)

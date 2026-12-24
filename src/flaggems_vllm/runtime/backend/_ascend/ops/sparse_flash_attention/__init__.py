@@ -359,12 +359,11 @@ def _get_shared_row_layout(ctx):
 
 
 def _choose_splits(base_tasks, kv_blocks, num_cores, *, divisors_only=False):
-    candidates = [
-        split
-        for split in range(1, kv_blocks + 1)
-        if not divisors_only or kv_blocks % split == 0
-    ]
-    if not divisors_only:
+    if divisors_only:
+        candidates = [
+            split for split in range(1, kv_blocks + 1) if kv_blocks % split == 0
+        ]
+    else:
         max_splits = min(kv_blocks, max(1, triton.cdiv(num_cores, base_tasks)))
         candidates = range(1, max_splits + 1)
     return min(
@@ -418,7 +417,7 @@ def _allocate_pipeline_workspaces(
         ((*ring_shape, pipe_heads, padded_rows), torch.float32),
         ((*ring_shape, pipe_heads, padded_rows), ctx.query.dtype),
         ((*ring_shape, pipe_heads, padded_cols), torch.float32),
-        ((num_states, 5 + workspace_pad, pipe_heads), torch.float32),
+        ((num_states, cfg.PIPE_STATE_ROWS + workspace_pad, pipe_heads), torch.float32),
         ((num_states, pipe_heads, padded_cols), torch.float32),
     )
     if ctx.num_query_tokens < 16:
@@ -488,7 +487,7 @@ def _launch_combine(
         NUM_QUERY_HEADS=ctx.num_query_heads,
         PARTIAL_HEADS=partial_heads,
         NUM_SPARSE_BLOCKS=ctx.num_sparse_blocks,
-        MAIN_SPARSE_ENTRIES=main_rows,
+        MAIN_SPARSE_ROWS=main_rows,
         SPARSE_BLOCK_SIZE=ctx.sparse_block_size,
         SPARSE_BLOCK_LOG2=ctx.sparse_block_size.bit_length() - 1,
         TAIL_BLOCK_ROWS=tail_block_rows,
@@ -508,38 +507,120 @@ def _launch_combine(
     )
 
 
-def _run_pipeline(
-    ctx,
-    outputs,
-    tle_kernels,
-    num_cube,
-    num_vec,
-    pipe_kv_rows,
-    main_rows,
-    tail_rows,
-    shared_layout,
-    row_span,
-):
-    pipeline_kernel, prepare_kernel = tle_kernels
+@dataclass(frozen=True)
+class _PipelinePlan:
+    tile_rows: int
+    main_rows: int
+    tail_rows: int
+    splits: int
+    programs: int
+    cross_query: bool
+    allow_exact_sort: bool
+    inline_prep: bool
+    partial_bytes: int
+
+    @property
+    def prepare_chunk(self):
+        # Prepare 2048 rows when divisible, or one power-of-two window
+        # up to 1024. Irregular windows use at most one 512-row tile.
+        rows = self.main_rows
+        if rows % 2048 == 0:
+            return 2048
+        if rows <= 1024 and rows & (rows - 1) == 0:
+            return rows
+        return min(512, rows & -rows)
+
+
+def _plan_pipeline(ctx, num_cube, contiguous_kv, shared_layout, row_span):
+    """Plan a single launch, or return None for tiled/general attention."""
+    if not 0 < row_span <= cfg.INT32_MAX or not (
+        contiguous_kv or (shared_layout is not None and ctx.num_query_tokens >= 16)
+    ):
+        return None
+    expanded_rows = ctx.num_sparse_blocks * ctx.sparse_block_size
+    # Select the largest power-of-two KV tile <= PIPE_KV_ROWS not exceeding
+    # expanded_rows (with 64-row Cube floor). Fold tiny remainders (<=4 rows)
+    # into the combiner instead of padding an almost-empty Cube block.
+    pipe_kv_rows = cfg.PIPE_KV_ROWS
+    while pipe_kv_rows > 64 and expanded_rows < pipe_kv_rows:
+        pipe_kv_rows //= 2
+    tokens = ctx.num_query_tokens
     pipe_heads = max(16, ctx.num_query_heads)
+    bytes_per_split = tokens * pipe_heads * (cfg.KV_DIM + 2) * 4
+    tail_remainder = expanded_rows % pipe_kv_rows
+    if (
+        tail_remainder > 0
+        and tail_remainder <= cfg.MAX_INLINE_TAIL_ROWS
+        and expanded_rows >= pipe_kv_rows
+        and bytes_per_split <= cfg.MAX_TAIL_PARTIAL_BYTES
+        and contiguous_kv
+    ):
+        main_rows = expanded_rows - tail_remainder
+        tail_rows = tail_remainder
+    else:
+        main_rows = triton.cdiv(expanded_rows, pipe_kv_rows) * pipe_kv_rows
+        tail_rows = 0
+
+    if not pipe_kv_rows <= main_rows <= 4096:
+        return None
     kv_blocks = main_rows // pipe_kv_rows
+    tile_tasks = tokens * kv_blocks
+    # Use all KV blocks when small heads fit in a single wave. Beyond
+    # that point extra FP32 writes and a combine outweigh the parallelism.
+    reuse_query = ctx.num_query_heads <= 8 and tile_tasks > num_cube
     splits = (
         1
-        if (
-            tail_rows == 0
-            and (ctx.num_query_heads <= 8 or ctx.num_query_tokens >= num_cube)
-        )
-        else _choose_splits(
-            ctx.num_query_tokens, kv_blocks, num_cube, divisors_only=True
-        )
+        if tokens >= num_cube or (reuse_query and tail_rows == 0)
+        else _choose_splits(tokens, kv_blocks, num_cube, divisors_only=True)
     )
-    num_programs = min(num_cube, ctx.num_query_tokens * splits)
+    if tail_rows and splits * bytes_per_split > cfg.MAX_TAIL_PARTIAL_BYTES:
+        splits = 1
+    num_programs = min(num_cube, tokens * splits)
+    min_programs = num_cube // 2 if pipe_heads == 16 else (num_cube * 2) // 3
+    # A long serial window can amortize launch costs even with few programs.
+    if num_programs < min_programs and not reuse_query:
+        return None
     cross_query = (
-        (ctx.num_query_tokens > num_programs)
-        and splits == 1
-        and tail_rows == 0
-        and pipe_heads <= 64
+        tokens > num_programs and splits == 1 and tail_rows == 0 and pipe_heads <= 64
     )
+    allow_exact_sort = (
+        not cross_query
+        and tail_rows == 0
+        and shared_layout is None
+        and main_rows >= cfg.PIPE_KV_ROWS
+        and row_span <= cfg.FP32_EXACT_INT_LIMIT
+        and ctx.num_query_tokens >= 16
+    )
+    inline_prep = (
+        splits == 1
+        and tail_rows == 0
+        and not allow_exact_sort
+        and pipe_heads <= 64
+        # Inline expansion of multiple tiles on 910B can corrupt the row IDs
+        # and validity buffer (e.g. three 64-row sparse blocks). The separate
+        # preparation kernel uses the same masks without sharing pipeline UB.
+        and main_rows == pipe_kv_rows
+    )
+    return _PipelinePlan(
+        pipe_kv_rows,
+        main_rows,
+        tail_rows,
+        splits,
+        num_programs,
+        cross_query,
+        allow_exact_sort,
+        inline_prep,
+        bytes_per_split * splits if tail_rows or splits > 1 else 0,
+    )
+
+
+def _run_pipeline(ctx, outputs, tle_kernels, num_vec, plan, shared_layout, row_span):
+    pipeline_kernel, prepare_kernel = tle_kernels
+    pipe_heads = max(16, ctx.num_query_heads)
+    pipe_kv_rows, main_rows, tail_rows = plan.tile_rows, plan.main_rows, plan.tail_rows
+    num_programs, splits = plan.programs, plan.splits
+    cross_query, inline_prep = plan.cross_query, plan.inline_prep
+    allow_exact_sort = plan.allow_exact_sort
     large_batch = ctx.num_query_tokens >= 16 and ctx.num_query_heads >= 16
     workspace_pad = (
         1 if (large_batch and not cross_query and shared_layout is not None) else 0
@@ -560,21 +641,6 @@ def _run_pipeline(
     )
     packed_meta = torch.empty(
         (ctx.num_query_tokens,), dtype=torch.int32, device=ctx.query.device
-    )
-    allow_exact_sort = (
-        not cross_query
-        and tail_rows == 0
-        and shared_layout is None
-        and main_rows >= cfg.PIPE_KV_ROWS
-        and row_span <= cfg.FP32_EXACT_INT_LIMIT
-        and ctx.num_query_tokens >= 16
-    )
-    inline_prep = (
-        splits == 1
-        and tail_rows == 0
-        and not allow_exact_sort
-        and pipe_heads <= 64
-        and main_rows <= 512
     )
     block_log2 = ctx.sparse_block_size.bit_length() - 1
     req_lanes = _req_lanes(ctx.num_requests)
@@ -604,6 +670,8 @@ def _run_pipeline(
             CAUSAL=ctx.sparse_mode == cfg.SPARSE_MODE_CAUSAL,
             INPUT_SPARSE_BLOCKS=ctx.num_sparse_blocks,
             MAIN_SPARSE_ROWS=main_rows,
+            CHUNK=plan.prepare_chunk,
+            KV_BLOCK_ROWS=pipe_kv_rows,
             SPARSE_BLOCK_SIZE=ctx.sparse_block_size,
             SPARSE_BLOCK_LOG2=block_log2,
             PAGE_SIZE=ctx.page_size,
@@ -614,7 +682,7 @@ def _run_pipeline(
     workspaces = _allocate_pipeline_workspaces(
         ctx, num_programs, pipe_heads, pipe_kv_rows, cross_query, workspace_pad
     )
-    need_partials = splits > 1 or tail_rows > 0
+    need_partials = plan.partial_bytes > 0
     if need_partials:
         split_shape = (ctx.num_query_tokens * splits, pipe_heads)
         partials = (
@@ -670,7 +738,6 @@ def _run_pipeline(
         PIPE_HEADS=pipe_heads,
         CROSS_QUERY=cross_query,
         NUM_SPARSE_ROWS=main_rows,
-        ORIG_SPARSE_ROWS=ctx.num_sparse_blocks * ctx.sparse_block_size,
         INPUT_SPARSE_BLOCKS=ctx.num_sparse_blocks,
         SPARSE_BLOCK_SIZE=ctx.sparse_block_size,
         SPARSE_BLOCK_LOG2=block_log2,
@@ -687,6 +754,7 @@ def _run_pipeline(
         RETURN_STATS=ctx.return_softmax_lse,
         WRITE_PARTIALS=bool(tail_rows),
         INLINE_PREP=inline_prep,
+        PROLOG_CHUNK=plan.prepare_chunk if inline_prep else 0,
         REQ_LANES=req_lanes,
         PT_LANES=(
             _pt_lanes(ctx.paged, ctx.pages_per_request, 4096) if inline_prep else 0
@@ -1105,63 +1173,14 @@ def sparse_flash_attention(
             if contiguous_kv
             else _get_shared_row_layout(ctx)
         )
-        expanded_rows = ctx.num_sparse_blocks * ctx.sparse_block_size
-        # Select the largest power-of-two KV tile <= PIPE_KV_ROWS not exceeding
-        # expanded_rows (with 64-row Cube floor). Fold tiny remainders (<=4 rows)
-        # into the combiner instead of padding an almost-empty Cube block.
-        pipe_kv_rows = cfg.PIPE_KV_ROWS
-        while pipe_kv_rows > 64 and expanded_rows < pipe_kv_rows:
-            pipe_kv_rows //= 2
-        tail_remainder = expanded_rows % pipe_kv_rows
-        if (
-            tail_remainder > 0
-            and tail_remainder <= cfg.MAX_INLINE_TAIL_ROWS
-            and expanded_rows >= pipe_kv_rows
-            and contiguous_kv
-        ):
-            main_rows = expanded_rows - tail_remainder
-            tail_rows = tail_remainder
-        else:
-            main_rows = triton.cdiv(expanded_rows, pipe_kv_rows) * pipe_kv_rows
-            tail_rows = 0
-
-        # The fused 3-stage pipeline keeps all query heads on one Cube core per
-        # (token, kv_split), whereas the tiled gather path also parallelizes
-        # across 16-head groups. Select the fused pipeline once per-(token,
-        # kv_block) work reaches >= 50% of Cube cores when head-splitting adds
-        # no extra parallelism (H <= 16), or >= 2/3 of Cube cores otherwise.
-        pipe_kv_blocks = main_rows // pipe_kv_rows
-        pipe_max_tasks = ctx.num_query_tokens * pipe_kv_blocks
-        head_parallel_groups = triton.cdiv(ctx.num_query_heads, 16)
-        min_pipe_tasks = (
-            num_cube // 2 if head_parallel_groups == 1 else (num_cube * 2) // 3
+        plan = (
+            _plan_pipeline(ctx, num_cube, contiguous_kv, shared_layout, row_span)
+            if tle_kernels is not None
+            else None
         )
-        enough_pipe_occupancy = pipe_max_tasks >= min_pipe_tasks
-        can_pipeline = (
-            tle_kernels is not None
-            and (
-                contiguous_kv
-                or (shared_layout is not None and ctx.num_query_tokens >= 16)
-            )
-            and expanded_rows > 0
-            and pipe_kv_rows <= main_rows <= 4096
-            and tail_rows <= cfg.MAX_INLINE_TAIL_ROWS
-            and (tail_rows == 0 or contiguous_kv)
-            and 0 < row_span <= cfg.INT32_MAX
-            and enough_pipe_occupancy
-        )
-        if can_pipeline:
+        if plan is not None:
             _run_pipeline(
-                ctx,
-                outputs,
-                tle_kernels,
-                num_cube,
-                num_vec,
-                pipe_kv_rows,
-                main_rows,
-                tail_rows,
-                shared_layout,
-                row_span,
+                ctx, outputs, tle_kernels, num_vec, plan, shared_layout, row_span
             )
         else:
             _run_tiled_or_general(ctx, outputs, num_cube, num_vec, kv_spec, rope_spec)

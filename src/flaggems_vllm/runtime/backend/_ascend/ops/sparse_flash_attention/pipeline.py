@@ -18,13 +18,22 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.runtime.backend._ascend.ops.sparse_flash_attention.common import (
-    TL_FINITE_MASK_MAX_BLOCK,
     TL_INT32_MAX,
     TL_KV_DIM,
+    TL_META_END_MASK,
+    TL_META_FULL_SHIFT,
+    TL_META_LIVE_SHIFT,
+    TL_META_PREFIX,
+    TL_NUM_SUBCORES,
     TL_PIPE_SLOTS,
+    TL_PREP_EVENT,
+    TL_PV_EVENT_BASE,
     TL_ROPE_DIM,
     TL_SENTINEL,
     TL_SORT_MIN_SPAN,
+    TL_STATE_ROWS,
+    _sfa_empty_row_stats,
+    _sfa_logical_rows,
     _sfa_query_meta,
     _TLEUnavailable,
 )
@@ -41,11 +50,8 @@ except (ImportError, AttributeError, OSError) as exc:
         "Sparse flash attention v1 requires FlagTree Ascend TLE PIPE and CANN sort"
     ) from exc
 
-TL_NUM_SUBCORES = tl.constexpr(2)
 TL_OUTPUT_LAG = tl.constexpr(2)
-TL_STATE_ROWS = tl.constexpr(5)  # row 0: max, row 1: sum, rows 2..4: alpha per slot
 TL_ALPHA_BASE = tl.constexpr(2)
-TL_PV_EVENT_BASE = tl.constexpr(3)
 
 
 @triton.jit
@@ -76,6 +82,7 @@ def _sfa_prepare_token_indices(
     CAUSAL: tl.constexpr,
     INPUT_SPARSE_BLOCKS: tl.constexpr,
     MAIN_SPARSE_ROWS: tl.constexpr,
+    KV_BLOCK_ROWS: tl.constexpr,
     CHUNK: tl.constexpr,
     SPARSE_BLOCK_SIZE: tl.constexpr,
     SPARSE_BLOCK_LOG2: tl.constexpr,
@@ -85,7 +92,6 @@ def _sfa_prepare_token_indices(
 ):
     """Expand one token's sparse entries into physical KV row IDs and validity."""
     BLOCK_ENTRIES: tl.constexpr = CHUNK // SPARSE_BLOCK_SIZE
-    SINGLE_CHUNK: tl.constexpr = MAIN_SPARSE_ROWS == CHUNK
     NEED_BOUNDS: tl.constexpr = (
         MAIN_SPARSE_ROWS > INPUT_SPARSE_BLOCKS * SPARSE_BLOCK_SIZE
     )
@@ -120,7 +126,13 @@ def _sfa_prepare_token_indices(
                 other=-1,
             ).to(tl.float32, bitcast=True)
             cached_request_idx = request_idx_i64
-    all_valid = tl.full((), 1, tl.int32)
+    TILES_PER_CHUNK: tl.constexpr = CHUNK // KV_BLOCK_ROWS
+    tl.static_assert(CHUNK % KV_BLOCK_ROWS == 0)
+    tl.static_assert(MAIN_SPARSE_ROWS // KV_BLOCK_ROWS <= 8)
+    tl.static_assert(MAIN_SPARSE_ROWS <= TL_META_END_MASK)
+    prefix_flag = tl.full((), 0, tl.int32)
+    full_tiles = tl.full((), 0, tl.int32)
+    live_tiles = tl.full((), 0, tl.int32)
     for chunk_idx in range(MAIN_SPARSE_ROWS // CHUNK):
         sparse_positions = chunk_idx * CHUNK + tl.arange(0, CHUNK)
         if SPARSE_BLOCK_SIZE == 1:
@@ -134,12 +146,6 @@ def _sfa_prepare_token_indices(
                 )
             else:
                 block_indices = tl.load(sparse_indices_tok_ptr + sparse_positions)
-            logical_row = block_indices
-            valid = (
-                (block_indices >= 0)
-                & (sparse_positions < kv_end_i32)
-                & (block_indices < kv_end_i32)
-            )
         else:
             if BLOCK_ENTRIES == 1:
                 # Avoid single-element tl.gather on Ascend Triton when
@@ -174,20 +180,17 @@ def _sfa_prepare_token_indices(
                 block_indices = tl.gather(
                     raw_block_indices, tl.arange(0, CHUNK) >> SPARSE_BLOCK_LOG2, 0
                 ).to(tl.int32, bitcast=True)
-            entry_pos = sparse_positions >> SPARSE_BLOCK_LOG2
-            max_valid_blocks = tl.cdiv(kv_end_i32, SPARSE_BLOCK_SIZE)
-            block_valid = (
-                (block_indices >= 0)
-                & (entry_pos < INPUT_SPARSE_BLOCKS)
-                & (entry_pos < max_valid_blocks)
-                & (block_indices < max_valid_blocks)
-                & (block_indices <= (TL_INT32_MAX >> SPARSE_BLOCK_LOG2))
-            )
-            safe_block_idx = tl.where(block_valid, block_indices, 0)
-            logical_row = (safe_block_idx << SPARSE_BLOCK_LOG2) | (
-                sparse_positions & (SPARSE_BLOCK_SIZE - 1)
-            )
-            valid = block_valid & (logical_row < kv_end_i32)
+        entry_pos = sparse_positions >> SPARSE_BLOCK_LOG2
+        # Out-of-range loads above already produce -1 for padded entries.
+        logical_row, valid = _sfa_logical_rows(
+            block_indices,
+            sparse_positions,
+            entry_pos,
+            True,
+            kv_end_i32,
+            SPARSE_BLOCK_SIZE,
+            SPARSE_BLOCK_LOG2,
+        )
         if PAGED:
             logical_page = (
                 (logical_row >> PAGE_LOG2)
@@ -221,20 +224,50 @@ def _sfa_prepare_token_indices(
                 physical_row = safe_physical_page * PAGE_SIZE + safe_page_offset
         else:
             physical_row = kv_start_i32 + logical_row
-        chunk_all_valid = tl.sum(valid.to(tl.int32), 0) == CHUNK
-        all_valid = tl.where(chunk_all_valid, all_valid, 0)
+        # A padding entry only affects its own tile. Keep holes and duplicates
+        # in place. Mixed tiles still use the exact element mask in softmax.
+        count = tl.sum(valid.to(tl.int32), 0)
+        chunk_all_valid = count == CHUNK
+        # A short, single-tile window can also contain a complete causal
+        # prefix. Check it before selecting the generic single-tile mask.
+        if chunk_all_valid:
+            full = tl.full((), (1 << TILES_PER_CHUNK) - 1, tl.int32)
+            live = full
+        elif (CHUNK == MAIN_SPARSE_ROWS and SPARSE_BLOCK_SIZE == 1) and (
+            count == kv_end_i32
+        ):
+            # Validity already includes position < kv_end. Equal counts
+            # therefore prove that the entire visible prefix is present.
+            prefix_flag = tl.full((), TL_META_PREFIX, tl.int32)
+            full = (1 << (count // KV_BLOCK_ROWS)) - 1
+            live = (1 << tl.cdiv(count, KV_BLOCK_ROWS)) - 1
+        elif TILES_PER_CHUNK == 1:
+            full = tl.full((), 0, tl.int32)
+            live = (count > 0).to(tl.int32)
+        else:
+            counts = tl.sum(
+                tl.reshape(valid.to(tl.int32), (TILES_PER_CHUNK, KV_BLOCK_ROWS)), 1
+            )
+            bits = 1 << tl.arange(0, TILES_PER_CHUNK)
+            full = tl.sum(tl.where(counts == KV_BLOCK_ROWS, bits, 0), 0)
+            live = tl.sum(tl.where(counts > 0, bits, 0), 0)
+        full_tiles = full_tiles | (full << (chunk_idx * TILES_PER_CHUNK))
+        live_tiles = live_tiles | (live << (chunk_idx * TILES_PER_CHUNK))
         if chunk_all_valid:
             out_rows = physical_row
         else:
             fallback_row = tl.max(tl.where(valid, physical_row, -1), 0)
             out_rows = tl.where(valid, physical_row, tl.maximum(fallback_row, 0))
         tl.store(physical_row_tok_ptr + sparse_positions, out_rows)
-        if (not SINGLE_CHUNK) or (not chunk_all_valid):
+        if (not chunk_all_valid) & (prefix_flag == 0):
             tl.store(valid_mask_tok_ptr + sparse_positions, valid.to(tl.int8))
-    kv_end_packed = tl.minimum(kv_end_i32, 0x3FFFFFFF).to(tl.uint32)
+    kv_end_packed = tl.minimum(kv_end_i32, TL_META_END_MASK).to(tl.uint32)
     tl.store(
         packed_query_meta_ptr + token_idx_i64,
-        (kv_end_packed << 1) | all_valid.to(tl.uint32),
+        kv_end_packed
+        | prefix_flag.to(tl.uint32)
+        | (full_tiles.to(tl.uint32) << TL_META_FULL_SHIFT)
+        | (live_tiles.to(tl.uint32) << TL_META_LIVE_SHIFT),
     )
     return page_table_buf, cached_request_idx
 
@@ -273,6 +306,8 @@ def _sfa_prepare_indices(
     CAUSAL: tl.constexpr,
     INPUT_SPARSE_BLOCKS: tl.constexpr,
     MAIN_SPARSE_ROWS: tl.constexpr,
+    CHUNK: tl.constexpr,
+    KV_BLOCK_ROWS: tl.constexpr,
     SPARSE_BLOCK_SIZE: tl.constexpr,
     SPARSE_BLOCK_LOG2: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
@@ -282,23 +317,6 @@ def _sfa_prepare_indices(
 ):
     """Expand sparse entries into physical KV row IDs (all layouts & block sizes)."""
     IS_POW2: tl.constexpr = (MAIN_SPARSE_ROWS & (MAIN_SPARSE_ROWS - 1)) == 0
-    CHUNK: tl.constexpr = (
-        2048
-        if (MAIN_SPARSE_ROWS % 2048 == 0)
-        else (
-            MAIN_SPARSE_ROWS
-            if (IS_POW2 and MAIN_SPARSE_ROWS <= 2048)
-            else (
-                512
-                if (MAIN_SPARSE_ROWS % 512 == 0)
-                else (
-                    256
-                    if (MAIN_SPARSE_ROWS % 256 == 0)
-                    else (128 if (MAIN_SPARSE_ROWS % 128 == 0) else 64)
-                )
-            )
-        )
-    )
     tl.static_assert(MAIN_SPARSE_ROWS % CHUNK == 0)
     pid = tl.program_id(0)
     num_cores = tl.num_programs(0)
@@ -342,6 +360,7 @@ def _sfa_prepare_indices(
             CAUSAL,
             INPUT_SPARSE_BLOCKS,
             MAIN_SPARSE_ROWS,
+            KV_BLOCK_ROWS,
             CHUNK,
             SPARSE_BLOCK_SIZE,
             SPARSE_BLOCK_LOG2,
@@ -356,8 +375,13 @@ def _sfa_prepare_indices(
             and SPARSE_BLOCK_SIZE == 1
         ):
             packed_meta = tl.load(packed_query_meta_ptr + token_idx_i64).to(tl.uint32)
-            kv_end_val = (packed_meta >> 1).to(tl.int32)
-            if (kv_end_val > TL_SORT_MIN_SPAN) & ((packed_meta & 1) != 0):
+            kv_end_val = (packed_meta & TL_META_END_MASK).to(tl.int32)
+            required_tiles: tl.constexpr = (
+                1 << (MAIN_SPARSE_ROWS // KV_BLOCK_ROWS)
+            ) - 1
+            if (kv_end_val > TL_SORT_MIN_SPAN) & (
+                ((packed_meta >> TL_META_FULL_SHIFT) & required_tiles) == required_tiles
+            ):
                 sparse_positions = tl.arange(0, MAIN_SPARSE_ROWS)
                 sparse_indices_tok_ptr = (
                     sparse_indices_ptr + token_idx_i64 * INPUT_SPARSE_BLOCKS
@@ -444,7 +468,6 @@ def _sfa_pipeline(
     PIPE_HEADS: tl.constexpr,
     CROSS_QUERY: tl.constexpr,
     NUM_SPARSE_ROWS: tl.constexpr,
-    ORIG_SPARSE_ROWS: tl.constexpr,
     INPUT_SPARSE_BLOCKS: tl.constexpr,
     SPARSE_BLOCK_SIZE: tl.constexpr,
     SPARSE_BLOCK_LOG2: tl.constexpr,
@@ -461,6 +484,7 @@ def _sfa_pipeline(
     RETURN_STATS: tl.constexpr,
     WRITE_PARTIALS: tl.constexpr = False,
     INLINE_PREP: tl.constexpr = False,
+    PROLOG_CHUNK: tl.constexpr = 0,
     REQ_LANES: tl.constexpr = 1,
     PT_LANES: tl.constexpr = 0,
     QUERY_IS_TND: tl.constexpr = False,
@@ -478,6 +502,11 @@ def _sfa_pipeline(
     num_cores = tl.num_programs(0)
     subcore_id = tle.dsa.ascend.sub_vec_id()
     BLOCKS_PER_TASK: tl.constexpr = NUM_SPARSE_ROWS // KV_BLOCK_ROWS // NUM_KV_SPLITS
+    tl.static_assert(TL_PV_EVENT_BASE + TL_PIPE_SLOTS <= TL_PREP_EVENT)
+    tl.static_assert(TL_PIPE_SLOTS == TL_OUTPUT_LAG + 1)
+    SINGLE_BLOCK_OUTPUT: tl.constexpr = (
+        BLOCKS_PER_TASK == 1 and NUM_KV_SPLITS == 1 and not WRITE_PARTIALS
+    )
     SPLIT_ROWS: tl.constexpr = NUM_SPARSE_ROWS // NUM_KV_SPLITS
     KV_WS_STRIDE: tl.constexpr = (KV_BLOCK_ROWS + WS_PAD) * TL_KV_DIM
     ROPE_WS_STRIDE: tl.constexpr = (KV_BLOCK_ROWS + WS_PAD) * TL_ROPE_DIM
@@ -503,15 +532,7 @@ def _sfa_pipeline(
 
     if INLINE_PREP:
         tl.static_assert(NUM_KV_SPLITS == 1)
-        PROLOG_CHUNK: tl.constexpr = (
-            512
-            if (NUM_SPARSE_ROWS % 512 == 0)
-            else (
-                256
-                if (NUM_SPARSE_ROWS % 256 == 0)
-                else (128 if (NUM_SPARSE_ROWS % 128 == 0) else 64)
-            )
-        )
+        tl.static_assert(NUM_SPARSE_ROWS % PROLOG_CHUNK == 0)
         num_physical_pages_i32 = num_physical_pages.to(tl.int32)
         if PT_LANES > 0:
             page_table_idx = tl.arange(0, PT_LANES)
@@ -558,6 +579,7 @@ def _sfa_pipeline(
                 CAUSAL,
                 INPUT_SPARSE_BLOCKS,
                 NUM_SPARSE_ROWS,
+                KV_BLOCK_ROWS,
                 PROLOG_CHUNK,
                 SPARSE_BLOCK_SIZE,
                 SPARSE_BLOCK_LOG2,
@@ -568,28 +590,28 @@ def _sfa_pipeline(
         tle.dsa.ascend.sync_block_set(
             "vector",
             "cube",
-            7,
+            TL_PREP_EVENT,
             ASCEND_PIPE.PIPE_MTE3,
             ASCEND_PIPE.PIPE_MTE2,
         )
         tle.dsa.ascend.sync_block_wait(
             "vector",
             "cube",
-            7,
+            TL_PREP_EVENT,
             ASCEND_PIPE.PIPE_MTE3,
             ASCEND_PIPE.PIPE_MTE2,
         )
         tle.dsa.ascend.sync_block_set(
             "cube",
             "vector",
-            7,
+            TL_PREP_EVENT,
             ASCEND_PIPE.PIPE_MTE2,
             ASCEND_PIPE.PIPE_MTE2,
         )
         tle.dsa.ascend.sync_block_wait(
             "cube",
             "vector",
-            7,
+            TL_PREP_EVENT,
             ASCEND_PIPE.PIPE_MTE2,
             ASCEND_PIPE.PIPE_MTE2,
         )
@@ -601,8 +623,7 @@ def _sfa_pipeline(
             token_idx_i64 = (task_idx // NUM_KV_SPLITS).to(tl.int64)
             kv_split = task_idx % NUM_KV_SPLITS
             packed_meta = tl.load(packed_query_meta_ptr + token_idx_i64).to(tl.uint32)
-            kv_end = (packed_meta >> 1).to(tl.int32)
-            all_valid = (packed_meta & 1) != 0
+            kv_end = (packed_meta & TL_META_END_MASK).to(tl.int32)
 
         for tick in range(total_blocks + TL_OUTPUT_LAG):
             # --- Stage 0: Vector Gather + Cube QK ---
@@ -614,22 +635,72 @@ def _sfa_pipeline(
                     packed_meta = tl.load(packed_query_meta_ptr + token_idx_i64).to(
                         tl.uint32
                     )
-                    kv_end = (packed_meta >> 1).to(tl.int32)
-                    all_valid = (packed_meta & 1) != 0
+                    kv_end = (packed_meta & TL_META_END_MASK).to(tl.int32)
                 gather_block_idx = (tick % BLOCKS_PER_TASK) if CROSS_QUERY else tick
                 slot_idx = pid * TL_PIPE_SLOTS + gather_slot
-                if all_valid:
-                    for gather_group_idx in range(
-                        KV_BLOCK_ROWS // GATHER_ROWS // TL_NUM_SUBCORES
-                    ):
-                        row_offset = (
-                            gather_group_idx * TL_NUM_SUBCORES + subcore_id
-                        ) * GATHER_ROWS
-                        sel_start = (
-                            kv_split * SPLIT_ROWS
-                            + gather_block_idx * KV_BLOCK_ROWS
-                            + row_offset
+                # A hole only affects the containing tile. For a mixed tile
+                # reduce the validity mask once. Skip empty groups so a long
+                # padding suffix never gathers the same replacement row repeatedly.
+                tile_id = kv_split * BLOCKS_PER_TASK + gather_block_idx
+                GROUPS: tl.constexpr = KV_BLOCK_ROWS // GATHER_ROWS
+                if ((packed_meta >> TL_META_FULL_SHIFT) & (1 << tile_id)) != 0:
+                    group_mask = tl.full((), (1 << GROUPS) - 1, tl.int32)
+                elif ((packed_meta >> TL_META_LIVE_SHIFT) & (1 << tile_id)) == 0:
+                    group_mask = tl.full((), 0, tl.int32)
+                elif (packed_meta & TL_META_PREFIX) != 0:
+                    group_mask = (
+                        1 << tl.cdiv(kv_end - tile_id * KV_BLOCK_ROWS, GATHER_ROWS)
+                    ) - 1
+                else:
+                    valid_flags = tl.load(
+                        valid_mask_ptr
+                        + token_idx_i64 * NUM_SPARSE_ROWS
+                        + tile_id * KV_BLOCK_ROWS
+                        + tl.arange(0, KV_BLOCK_ROWS)
+                    )
+                    group_counts = tl.sum(
+                        tl.reshape(valid_flags.to(tl.int32), (GROUPS, GATHER_ROWS)), 1
+                    )
+                    group_mask = tl.sum(
+                        tl.where(group_counts > 0, 1 << tl.arange(0, GROUPS), 0), 0
+                    )
+                for gather_group_idx in range(
+                    KV_BLOCK_ROWS // GATHER_ROWS // TL_NUM_SUBCORES
+                ):
+                    row_offset = (
+                        gather_group_idx * TL_NUM_SUBCORES + subcore_id
+                    ) * GATHER_ROWS
+                    sel_start = (
+                        kv_split * SPLIT_ROWS
+                        + gather_block_idx * KV_BLOCK_ROWS
+                        + row_offset
+                    )
+                    workspace_rows = (
+                        slot_idx * (KV_BLOCK_ROWS + WS_PAD)
+                        + row_offset
+                        + tl.arange(0, GATHER_ROWS)
+                    )
+                    group = gather_group_idx * TL_NUM_SUBCORES + subcore_id
+                    if (group_mask & (1 << group)) == 0:
+                        tl.store(
+                            kv_ws_ptr
+                            + workspace_rows[:, None] * TL_KV_DIM
+                            + kv_cols[None, :],
+                            tl.zeros(
+                                (GATHER_ROWS, TL_KV_DIM),
+                                dtype=kv_ptr.dtype.element_ty,
+                            ),
                         )
+                        tl.store(
+                            rope_ws_ptr
+                            + workspace_rows[:, None] * TL_ROPE_DIM
+                            + rope_cols[None, :],
+                            tl.zeros(
+                                (GATHER_ROWS, TL_ROPE_DIM),
+                                dtype=kv_ptr.dtype.element_ty,
+                            ),
+                        )
+                    else:
                         if USE_GATHER_RAW:
                             idx_block_ptr = tl.make_block_ptr(
                                 physical_row_indices_ptr
@@ -697,11 +768,6 @@ def _sfa_pipeline(
                                 + physical_rows[:, None] * TL_ROPE_DIM
                                 + rope_cols[None, :]
                             )
-                        workspace_rows = (
-                            slot_idx * (KV_BLOCK_ROWS + WS_PAD)
-                            + row_offset
-                            + tl.arange(0, GATHER_ROWS)
-                        )
                         tl.store(
                             kv_ws_ptr
                             + workspace_rows[:, None] * TL_KV_DIM
@@ -714,131 +780,6 @@ def _sfa_pipeline(
                             + rope_cols[None, :],
                             gathered_rope,
                         )
-                else:
-                    for gather_group_idx in range(
-                        KV_BLOCK_ROWS // GATHER_ROWS // TL_NUM_SUBCORES
-                    ):
-                        row_offset = (
-                            gather_group_idx * TL_NUM_SUBCORES + subcore_id
-                        ) * GATHER_ROWS
-                        sel_start = (
-                            kv_split * SPLIT_ROWS
-                            + gather_block_idx * KV_BLOCK_ROWS
-                            + row_offset
-                        )
-                        workspace_rows = (
-                            slot_idx * (KV_BLOCK_ROWS + WS_PAD)
-                            + row_offset
-                            + tl.arange(0, GATHER_ROWS)
-                        )
-                        valid_flags = (
-                            tl.load(
-                                valid_mask_ptr
-                                + token_idx_i64 * NUM_SPARSE_ROWS
-                                + sel_start
-                                + tl.arange(0, GATHER_ROWS)
-                            )
-                            != 0
-                        )
-                        if tl.sum(valid_flags.to(tl.int32), 0) == 0:
-                            tl.store(
-                                kv_ws_ptr
-                                + workspace_rows[:, None] * TL_KV_DIM
-                                + kv_cols[None, :],
-                                tl.zeros(
-                                    (GATHER_ROWS, TL_KV_DIM),
-                                    dtype=kv_ptr.dtype.element_ty,
-                                ),
-                            )
-                            tl.store(
-                                rope_ws_ptr
-                                + workspace_rows[:, None] * TL_ROPE_DIM
-                                + rope_cols[None, :],
-                                tl.zeros(
-                                    (GATHER_ROWS, TL_ROPE_DIM),
-                                    dtype=kv_ptr.dtype.element_ty,
-                                ),
-                            )
-                        else:
-                            if USE_GATHER_RAW:
-                                idx_block_ptr = tl.make_block_ptr(
-                                    physical_row_indices_ptr
-                                    + token_idx_i64 * NUM_SPARSE_ROWS,
-                                    (NUM_SPARSE_ROWS, 1),
-                                    (1, 1),
-                                    (sel_start.to(tl.int32), 0),
-                                    (GATHER_ROWS, 1),
-                                    (1, 0),
-                                )
-                                kv_block_ptr = tl.make_block_ptr(
-                                    kv_ptr,
-                                    (cache_row_span, TL_KV_DIM),
-                                    (TL_KV_DIM, 1),
-                                    (0, 0),
-                                    (GATHER_ROWS, TL_KV_DIM),
-                                    (1, 0),
-                                )
-                                rope_block_ptr = tl.make_block_ptr(
-                                    key_rope_ptr,
-                                    (cache_row_span, TL_ROPE_DIM),
-                                    (TL_ROPE_DIM, 1),
-                                    (0, 0),
-                                    (GATHER_ROWS, TL_ROPE_DIM),
-                                    (1, 0),
-                                )
-                                gathered_kv = tle.dsa.ascend.raw(
-                                    "gather_gm_to_ub",
-                                    kv_block_ptr,
-                                    idx_block_ptr,
-                                    GATHER_ROWS,
-                                    TL_KV_DIM,
-                                    out=tl.full(
-                                        (GATHER_ROWS, TL_KV_DIM),
-                                        0,
-                                        kv_ptr.dtype.element_ty,
-                                    ),
-                                )
-                                gathered_rope = tle.dsa.ascend.raw(
-                                    "gather_gm_to_ub",
-                                    rope_block_ptr,
-                                    idx_block_ptr,
-                                    GATHER_ROWS,
-                                    TL_ROPE_DIM,
-                                    out=tl.full(
-                                        (GATHER_ROWS, TL_ROPE_DIM),
-                                        0,
-                                        kv_ptr.dtype.element_ty,
-                                    ),
-                                )
-                            else:
-                                physical_rows = tl.load(
-                                    physical_row_indices_ptr
-                                    + token_idx_i64 * NUM_SPARSE_ROWS
-                                    + sel_start
-                                    + tl.arange(0, GATHER_ROWS)
-                                ).to(tl.int64)
-                                gathered_kv = tl.load(
-                                    kv_ptr
-                                    + physical_rows[:, None] * TL_KV_DIM
-                                    + kv_cols[None, :]
-                                )
-                                gathered_rope = tl.load(
-                                    key_rope_ptr
-                                    + physical_rows[:, None] * TL_ROPE_DIM
-                                    + rope_cols[None, :]
-                                )
-                            tl.store(
-                                kv_ws_ptr
-                                + workspace_rows[:, None] * TL_KV_DIM
-                                + kv_cols[None, :],
-                                gathered_kv,
-                            )
-                            tl.store(
-                                rope_ws_ptr
-                                + workspace_rows[:, None] * TL_ROPE_DIM
-                                + rope_cols[None, :],
-                                gathered_rope,
-                            )
 
                 query_block_ptr = tl.make_block_ptr(
                     query_ptr + token_idx_i64 * ACTUAL_HEADS * TL_KV_DIM,
@@ -934,7 +875,6 @@ def _sfa_pipeline(
                     packed_meta = tl.load(packed_query_meta_ptr + token_idx_i64).to(
                         tl.uint32
                     )
-                    all_valid = (packed_meta & 1) != 0
                 else:
                     state_slot_idx = pid
                 softmax_block_idx = (
@@ -950,9 +890,6 @@ def _sfa_pipeline(
                     ASCEND_PIPE.PIPE_MTE2,
                 )
                 block_positions = tl.arange(0, KV_BLOCK_ROWS)
-                SINGLE_BLOCK_OUT: tl.constexpr = (
-                    BLOCKS_PER_TASK == 1 and NUM_KV_SPLITS == 1 and not WRITE_PARTIALS
-                )
                 for head_block_idx in range(
                     PIPE_HEADS // SOFTMAX_HEADS // TL_NUM_SUBCORES
                 ):
@@ -968,24 +905,30 @@ def _sfa_pipeline(
                         )
                         * softmax_scale
                     )
-                    if not all_valid:
+                    tile_id = kv_split * BLOCKS_PER_TASK + softmax_block_idx
+                    if ((packed_meta >> TL_META_FULL_SHIFT) & (1 << tile_id)) == 0:
                         mask_positions = (
                             kv_split * SPLIT_ROWS
                             + softmax_block_idx * KV_BLOCK_ROWS
                             + block_positions
                         )
-                        mask_valid = (
-                            tl.load(
-                                valid_mask_ptr
-                                + token_idx_i64 * NUM_SPARSE_ROWS
-                                + mask_positions
+                        if (packed_meta & TL_META_PREFIX) != 0:
+                            mask_valid = mask_positions < (
+                                packed_meta & TL_META_END_MASK
+                            ).to(tl.int32)
+                        else:
+                            mask_valid = (
+                                tl.load(
+                                    valid_mask_ptr
+                                    + token_idx_i64 * NUM_SPARSE_ROWS
+                                    + mask_positions
+                                )
+                                != 0
                             )
-                            != 0
-                        )
                         scores = (
                             scores + tl.where(mask_valid, 0.0, float("-inf"))[None, :]
                         )
-                    if SINGLE_BLOCK_OUT:
+                    if SINGLE_BLOCK_OUTPUT:
                         next_max = tl.maximum(
                             tl.full((SOFTMAX_HEADS,), TL_SENTINEL, tl.float32),
                             tl.max(scores, 1),
@@ -1120,7 +1063,7 @@ def _sfa_pipeline(
                         packed_meta = tl.load(packed_query_meta_ptr + token_idx_i64).to(
                             tl.uint32
                         )
-                        kv_end = (packed_meta >> 1).to(tl.int32)
+                        kv_end = (packed_meta & TL_META_END_MASK).to(tl.int32)
                 else:
                     state_slot_idx = pid
                 output_block_idx = (
@@ -1206,19 +1149,10 @@ def _sfa_pipeline(
                                                 + state_slot_idx * STATE_WS_STRIDE
                                                 + head_indices
                                             )
-                                            empty_max = (
-                                                tl.where(kv_end > 0, TL_SENTINEL, 0.0)
-                                                if SPARSE_BLOCK_SIZE
-                                                <= TL_FINITE_MASK_MAX_BLOCK
-                                                else 0.0
-                                            )
-                                            empty_sum = (
-                                                tl.minimum(ORIG_SPARSE_ROWS, kv_end).to(
-                                                    tl.float32
-                                                )
-                                                if SPARSE_BLOCK_SIZE
-                                                <= TL_FINITE_MASK_MAX_BLOCK
-                                                else 0.0
+                                            empty_max, empty_sum = _sfa_empty_row_stats(
+                                                kv_end,
+                                                INPUT_SPARSE_BLOCKS,
+                                                SPARSE_BLOCK_SIZE,
                                             )
                                             tl.store(
                                                 softmax_max_ptr

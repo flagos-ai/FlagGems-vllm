@@ -823,15 +823,26 @@ def test_sparse_flash_attention_glm_large_query_updates(dtype, qlens):
 
 @pytest.mark.glm
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+@pytest.mark.parametrize("tokens", [1, 4])
 @torch.inference_mode()
-def test_sparse_flash_attention_glm_selection_tail(dtype):
+def test_sparse_flash_attention_glm_selection_tail(monkeypatch, dtype, tokens):
+    sfa = _ascend_module()
+    combine = sfa._launch_combine
+    tails = []
+
+    def observe(*args, **kwargs):
+        if kwargs.get("packed_meta"):
+            tails.append(args[9])
+        return combine(*args, **kwargs)
+
+    monkeypatch.setattr(sfa, "_launch_combine", observe)
     inputs = make_contract_inputs(
         flaggems_vllm.device,
         dtype=dtype,
         heads=32,
         page_size=64,
         num_sparse_blocks=2051,
-        qlens=(1,),
+        qlens=(tokens,),
         klens=(4160,),
         mode=0,
         return_softmax_stats=True,
@@ -853,6 +864,13 @@ def test_sparse_flash_attention_glm_selection_tail(dtype):
     inputs["key"].view(-1, 512)[physical] = 0.5
     inputs["scale_value"] = 1.0 / math.sqrt(576)
     _assert_sfa_contract(inputs)
+    if sfa._get_core_num(inputs["query"].device)[0] == 20:
+        expect_tail = (
+            tokens == 4
+            and os.environ.get("GET_FLAGGEMS_VERSION") != "v0"
+            and _has_tle_pipeline()
+        )
+        assert tails == ([3] if expect_tail else [])
 
 
 @pytest.mark.parametrize("version", ["v0", "v1"])
@@ -864,9 +882,18 @@ def test_sparse_flash_attention_glm_selection_tail(dtype):
 def test_sparse_flash_attention_single_block_entry_gather(
     monkeypatch, version, sparse_block_size, num_sparse_blocks, page_size
 ):
-    """Cover CHUNK == SPARSE_BLOCK_SIZE (BLOCK_ENTRIES == 1) in pipeline prep."""
+    """Check scalar expansion, padded multi-entry expansion and v0 parity."""
     if version == "v1" and not _has_tle_pipeline():
         pytest.skip("v1 requires Ascend TLE PIPE and CANN sort")
+    sfa = _ascend_module()
+    run = sfa._run_pipeline
+    launches = []
+
+    def observe(ctx, outputs, kernels, num_vec, plan, *args):
+        launches.append((plan.prepare_chunk, plan.inline_prep))
+        return run(ctx, outputs, kernels, num_vec, plan, *args)
+
+    monkeypatch.setattr(sfa, "_run_pipeline", observe)
     monkeypatch.setenv("GET_FLAGGEMS_VERSION", version)
     inputs = make_contract_inputs(
         flaggems_vllm.device,
@@ -882,6 +909,11 @@ def test_sparse_flash_attention_single_block_entry_gather(
     )
     inputs["scale_value"] = 1.0 / math.sqrt(576)
     _assert_sfa_contract(inputs)
+    if version == "v0":
+        assert not launches
+    elif sfa._get_core_num(inputs["query"].device)[0] == 20:
+        entries = 1 if num_sparse_blocks == 1 else 4
+        assert launches == [(entries * sparse_block_size, num_sparse_blocks == 1)]
 
 
 @pytest.mark.parametrize("version", ["v0", "v1"])
@@ -979,6 +1011,67 @@ def test_sparse_flash_attention_bounds_nonpaged_lengths(layout):
 
 
 @pytest.mark.parametrize(
+    "tokens,splits",
+    [(2, None), (3, 4), (4, 4), (5, 4), (8, 1), (10, 1), (16, 1), (64, 1)],
+)
+def test_sparse_flash_attention_small_head_plan(tokens, splits):
+    ctx = SimpleNamespace(
+        num_query_tokens=tokens,
+        num_query_heads=2,
+        num_sparse_blocks=2048,
+        sparse_block_size=1,
+    )
+    plan = _ascend_module()._plan_pipeline(ctx, 20, True, None, 4096)
+    if splits is None:
+        assert plan is None
+    else:
+        assert plan.splits == splits
+        assert plan.programs == min(20, tokens * splits)
+        assert plan.cross_query == (tokens > 20)
+
+
+@pytest.mark.parametrize("tokens", [3, 4, 5, 8, 10])
+@torch.inference_mode()
+def test_sparse_flash_attention_small_head_split(tokens):
+    inputs = make_contract_inputs(
+        flaggems_vllm.device,
+        dtype=torch.bfloat16,
+        heads=2,
+        num_sparse_blocks=2048,
+        qlens=(1,) * tokens,
+        klens=(4096,) * tokens,
+        mode=0,
+        return_softmax_stats=True,
+    )
+    inputs["scale_value"] = 1 / 24
+    _assert_sfa_contract(inputs)
+
+
+@pytest.mark.parametrize("remainder", [1, 2, 3, 4, 5])
+def test_sparse_flash_attention_tail_budget(remainder):
+    sfa = _ascend_module()
+    ctx = SimpleNamespace(
+        num_query_heads=32,
+        num_query_tokens=4,
+        num_sparse_blocks=2048 + remainder,
+        sparse_block_size=1,
+    )
+    plan = sfa._plan_pipeline(ctx, 20, True, None, 4096)
+    assert plan.tail_rows == (remainder if remainder <= 4 else 0)
+    ctx.num_query_tokens = 2048
+    for heads in (2, 64):
+        ctx.num_query_heads = heads
+        plan = sfa._plan_pipeline(ctx, 20, True, None, 4096)
+        assert plan.splits == 1
+        assert plan.partial_bytes <= sfa.cfg.MAX_TAIL_PARTIAL_BYTES
+        if heads == 64 or remainder == 5:
+            assert (plan.main_rows, plan.tail_rows, plan.partial_bytes) == (2560, 0, 0)
+        else:
+            assert plan.tail_rows == remainder
+            assert plan.partial_bytes == 2048 * 16 * 514 * 4
+
+
+@pytest.mark.parametrize(
     "indices,expected", [([0, 1], 2), ([0, 2, 1], 1), ([0, -1, 1], 1), ([0, 0, 1], 1)]
 )
 @torch.inference_mode()
@@ -1030,3 +1123,73 @@ def test_sparse_flash_attention_nope():
     torch.testing.assert_close(actual[0], native, atol=0.01, rtol=0.01)
     for value, reference in zip(actual, expected):
         torch.testing.assert_close(value.float().cpu(), reference, atol=0.01, rtol=0.01)
+
+
+@pytest.mark.parametrize(
+    "tokens,rows",
+    [(16, 192), (21, 320), (4, 2048), (21, 2048), (16, 4096), (16, 4100), (16, 4101)],
+)
+@torch.inference_mode()
+def test_sparse_flash_attention_tile_masks(tokens, rows):
+    # Exercise short two-tile windows, split and cross-query launches,
+    # multi-chunk preparation, inline tails and the tiled fallback.
+    inputs = make_contract_inputs(
+        flaggems_vllm.device,
+        dtype=torch.bfloat16,
+        heads=2,
+        qlens=(tokens,),
+        klens=(4352,),
+        num_sparse_blocks=rows,
+        mode=3,
+        return_softmax_stats=True,
+    )
+    inputs["scale_value"] = 1 / 24
+    indices = inputs["sparse_indices"].view(tokens, rows)
+    indices[0::7].fill_(-1)
+    indices[1::7, -1] = -1
+    indices[2::7, 512:1024] = -1
+    indices[3::7, ::3] = -1
+    indices[4::7, 33:] = -1
+    indices[5::7, 1:512] = 0
+    if rows >= 4096:
+        indices[1, :2048] = -1
+        indices[2, 2048:] = -1
+        indices[3, :4096] = -1
+    expected = contract_cpu_reference(inputs)
+    for result, reference in zip(
+        flaggems_vllm.sparse_flash_attention(**inputs), expected
+    ):
+        torch.testing.assert_close(
+            result.float().cpu(), reference, atol=0.01, rtol=0.01
+        )
+
+
+@pytest.mark.parametrize("rows,boundary", [(128, 64), (2048, 512)])
+@torch.inference_mode()
+def test_sparse_flash_attention_prefix_boundaries(rows, boundary):
+    # Exercise both inline single-tile and standalone multi-tile preparation.
+    # Alternating holes force the generic mask across group and tile boundaries.
+    inputs = make_contract_inputs(
+        flaggems_vllm.device,
+        dtype=torch.bfloat16,
+        heads=2,
+        qlens=(24, 24),
+        klens=(44, boundary + 12),
+        num_sparse_blocks=rows,
+        mode=3,
+        return_softmax_stats=True,
+    )
+    inputs["scale_value"] = 1 / 24
+    indices = torch.full((48, 1, rows), -1, dtype=torch.int32)
+    for token in range(48):
+        end = (21 if token < 24 else boundary - 11) + token % 24
+        indices[token, 0, :end] = torch.arange(end).flip(0)
+        if token % 2:
+            indices[token, 0, 5] = -1
+    inputs["sparse_indices"].copy_(indices)
+    for result, reference in zip(
+        flaggems_vllm.sparse_flash_attention(**inputs), contract_cpu_reference(inputs)
+    ):
+        torch.testing.assert_close(
+            result.float().cpu(), reference, atol=0.01, rtol=0.01
+        )
