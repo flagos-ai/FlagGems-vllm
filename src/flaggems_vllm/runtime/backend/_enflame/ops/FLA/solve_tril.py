@@ -10,9 +10,11 @@ import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm.ops.FLA.index import prepare_chunk_indices
 from flaggems_vllm.ops.FLA.triton_ops_helper import make_tensor_descriptor
 from flaggems_vllm.ops.FLA.utils import input_guard, is_tma_supported
+from flaggems_vllm.runtime.backend._enflame.ops.FLA.chunk_indices import (
+    build_chunk_indices,
+)
 from flaggems_vllm.utils import libentry, libtuner
 
 FLA_TRIL_PRECISION = os.environ.get("FLA_TRIL_PRECISION", "ieee")
@@ -32,7 +34,7 @@ assert (
     ],
     key=["BT"],
 )
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "NT", "BASE"])
 def solve_tril_16x16_kernel(
     A,
     Ai,
@@ -44,14 +46,24 @@ def solve_tril_16x16_kernel(
     USE_TMA: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
+    FLAT: tl.constexpr,
+    NT,
+    BASE,
 ):
-    i_t, i_bh = tl.program_id(0), tl.program_id(1)
+    if FLAT:
+        pid = tl.program_id(0) + BASE
+        i_t = pid % NT
+        i_bh = pid // NT
+    else:
+        i_t, i_bh = tl.program_id(0), tl.program_id(1)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_n, i_t = (
             tl.load(chunk_indices + i_t * 2).to(tl.int32),
             tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32),
         )
+        if (i_n < 0) | (i_t < 0):
+            return
         bos, eos = (
             tl.load(cu_seqlens + i_n).to(tl.int32),
             tl.load(cu_seqlens + i_n + 1).to(tl.int32),
@@ -108,7 +120,7 @@ def solve_tril_16x16_kernel(
     ],
     key=["H", "BT", "IS_VARLEN"],
 )
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "NT", "BASE"])
 def merge_16x16_to_32x32_inverse_kernel(
     A,
     Ai,
@@ -120,14 +132,24 @@ def merge_16x16_to_32x32_inverse_kernel(
     USE_TMA: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
+    FLAT: tl.constexpr,
+    NT,
+    BASE,
 ):
-    i_t, i_bh = tl.program_id(0), tl.program_id(1)
+    if FLAT:
+        pid = tl.program_id(0) + BASE
+        i_t = pid % NT
+        i_bh = pid // NT
+    else:
+        i_t, i_bh = tl.program_id(0), tl.program_id(1)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_n, i_t = (
             tl.load(chunk_indices + i_t * 2).to(tl.int32),
             tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32),
         )
+        if (i_n < 0) | (i_t < 0):
+            return
         bos, eos = (
             tl.load(cu_seqlens + i_n).to(tl.int32),
             tl.load(cu_seqlens + i_n + 1).to(tl.int32),
@@ -237,7 +259,7 @@ def merge_16x16_to_32x32_inverse_kernel(
     ],
     key=["H", "BT", "IS_VARLEN"],
 )
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "NT", "BASE"])
 def merge_16x16_to_64x64_inverse_kernel(
     A,
     Ai,
@@ -249,14 +271,24 @@ def merge_16x16_to_64x64_inverse_kernel(
     USE_TMA: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
+    FLAT: tl.constexpr,
+    NT,
+    BASE,
 ):
-    i_t, i_bh = tl.program_id(0), tl.program_id(1)
+    if FLAT:
+        pid = tl.program_id(0) + BASE
+        i_t = pid % NT
+        i_bh = pid // NT
+    else:
+        i_t, i_bh = tl.program_id(0), tl.program_id(1)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_n, i_t = (
             tl.load(chunk_indices + i_t * 2).to(tl.int32),
             tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32),
         )
+        if (i_n < 0) | (i_t < 0):
+            return
         bos, eos = (
             tl.load(cu_seqlens + i_n).to(tl.int32),
             tl.load(cu_seqlens + i_n + 1).to(tl.int32),
@@ -521,6 +553,7 @@ def solve_tril(
     A: torch.Tensor,
     cu_seqlens: torch.Tensor | None = None,
     output_dtype: torch.dtype = torch.float,
+    chunk_indices: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
     Compute the inverse of the matrix I + A
@@ -534,6 +567,10 @@ def solve_tril(
         output_dtype (torch.dtype):
             The dtype of the output tensor. Default: `torch.float`.
             If `None`, the output dtype will be the same as the input dtype.
+        chunk_indices (torch.Tensor):
+            Optional packed ``[N, 2]`` (sequence, chunk) metadata. When
+            omitted for varlen input it is built with Triton. Entries with a
+            negative sequence or chunk id are treated as padding and skipped.
 
     Returns:
         (I + A)^-1 with the same shape as A
@@ -542,10 +579,27 @@ def solve_tril(
     output_dtype = A.dtype if output_dtype is None else output_dtype
 
     B, T, H, BT = A.shape
-    chunk_indices = (
-        prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
-    )
-    NT = len(chunk_indices) if cu_seqlens is not None else triton.cdiv(T, BT)
+    if cu_seqlens is not None:
+        if chunk_indices is None:
+            chunk_indices = build_chunk_indices(cu_seqlens, BT, T)
+        else:
+            if (
+                chunk_indices.ndim != 2
+                or chunk_indices.shape[1] != 2
+                or chunk_indices.dtype not in (torch.int32, torch.int64)
+                or chunk_indices.device != A.device
+                or not chunk_indices.is_contiguous()
+            ):
+                raise ValueError(
+                    "chunk_indices must be contiguous device int32/int64 [N,2]"
+                )
+            if chunk_indices.dtype == torch.int64:
+                chunk_indices = chunk_indices.to(torch.int32)
+        if cu_seqlens.dtype == torch.int64:
+            cu_seqlens = cu_seqlens.to(torch.int32)
+    elif chunk_indices is not None:
+        raise ValueError("chunk_indices requires cu_seqlens")
+    NT = chunk_indices.shape[0] if cu_seqlens is not None else triton.cdiv(T, BT)
 
     Ai = torch.zeros_like(A, dtype=output_dtype)
     if BT == 16:
@@ -555,7 +609,7 @@ def solve_tril(
     elif BT == 64:
         merge_fn = merge_16x16_to_64x64_inverse_kernel
 
-    merge_fn[NT, B * H](
+    common = dict(
         A=A,
         Ai=Ai,
         cu_seqlens=cu_seqlens,
@@ -565,5 +619,16 @@ def solve_tril(
         BT=BT,
         USE_TMA=is_tma_supported,
         DOT_PRECISION=FLA_TRIL_PRECISION,
+        NT=NT,
     )
+    if NT > 65535 or B * H > 255:
+        # GCU grid limits: grid.x <= 65535, grid.y <= 255.
+        total = NT * B * H
+        base = 0
+        while base < total:
+            count = min(65535, total - base)
+            merge_fn[(count, 1)](**common, FLAT=True, BASE=base)
+            base += count
+    else:
+        merge_fn[(NT, B * H)](**common, FLAT=False, BASE=0)
     return Ai

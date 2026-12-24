@@ -52,7 +52,8 @@ COMPREHENSIVE_CASES = tuple(CASES)
 pytestmark = [
     pytest.mark.grouped_matmul,
     pytest.mark.skipif(
-        flaggems_vllm.vendor_name not in {"ascend", "hygon"},
+        flaggems_vllm.vendor_name not in {"ascend", "hygon"}
+        and flaggems_vllm.vendor_name != "enflame",
         reason="grouped_matmul benchmark requires Ascend or Hygon",
     ),
 ]
@@ -94,6 +95,15 @@ class GroupedMatmulBenchmark(base.Benchmark):
         )
         self.set_gems(_gems)
         self.shape_desc = "case, X[M, K], Weight[G, K, N], group_list_type"
+
+    def set_dtypes(self, user_desired_dtypes):
+        super().set_dtypes(user_desired_dtypes)
+        if flaggems_vllm.vendor_name == "enflame":
+            self.to_bench_dtypes = [
+                dtype for dtype in self.to_bench_dtypes if dtype != torch.float16
+            ]
+            if not self.to_bench_dtypes:
+                pytest.skip("enflame grouped_mm baseline supports only bfloat16")
 
     def set_shapes(self, shape_file_path=None):
         del shape_file_path

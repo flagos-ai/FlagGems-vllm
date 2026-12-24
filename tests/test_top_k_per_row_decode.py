@@ -205,7 +205,7 @@ def test_topk_greater_than_row_len():
 def test_decode_masks_selected_negative_infinity(column_stride):
     decode = (
         flaggems_vllm.top_k_per_row_decode
-        if flaggems_vllm.vendor_name == "metax"
+        if flaggems_vllm.vendor_name in ("metax", "enflame")
         else _generic_impl
     )
     next_n, vocab_size, top_k = 2, 4096, 2048
@@ -242,7 +242,7 @@ def test_decode_masks_selected_negative_infinity(column_stride):
 def test_decode_negative_infinity_mask_graph_replay():
     decode = (
         flaggems_vllm.top_k_per_row_decode
-        if flaggems_vllm.vendor_name == "metax"
+        if flaggems_vllm.vendor_name in ("metax", "enflame")
         else _generic_impl
     )
     logits = torch.tensor([[-torch.inf, 1.0, torch.inf, 2.0]], device=device)

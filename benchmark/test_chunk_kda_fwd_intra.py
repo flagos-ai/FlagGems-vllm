@@ -185,10 +185,15 @@ class KDAIntraBenchmark(Benchmark):
     def get_input_iter(self, dtype):
         for shape in self.shapes:
             args, kwargs = inputs_for_shape(shape, dtype)
-            ref = self.torch_op(*args, **kwargs)
+            ref = (
+                None
+                if gems.vendor_name == "enflame"
+                else self.torch_op(*args, **kwargs)
+            )
             got = gems.chunk_kda_fwd_intra(*args, **kwargs)
-            for out, expected in zip(got, ref):
-                torch.testing.assert_close(out, expected, atol=0.003, rtol=0.03)
+            if ref is not None:
+                for out, expected in zip(got, ref):
+                    torch.testing.assert_close(out, expected, atol=0.003, rtol=0.03)
             reference_tiles(args, kwargs, got, sampled=True)
             yield (*args, kwargs)
 
@@ -207,6 +212,10 @@ def test_chunk_kda_fwd_intra_perf():
             print(f"Native MetaX KDA unavailable ({exc}); using portable KKT + solve")
         else:
             print("KDA baseline: installed vLLM MetaX KKT + solve_tril (public ABI)")
+    elif gems.vendor_name == "enflame":
+        # The portable KKT baseline exceeds the GCU grid.y limit; measure Gems latency only.
+        print("KDA baseline: none on enflame GCU; measuring FlagGems latency only")
+        ref = None
     else:
         print("KDA baseline: portable FlagGems-vllm KKT + solve_tril composition")
     bench = KDAIntraBenchmark(op_name="chunk_kda_fwd_intra", torch_op=ref)
