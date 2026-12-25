@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import enum
 import logging
+import os
 from functools import lru_cache
 
 import torch
@@ -39,6 +40,28 @@ import triton
 import triton.language as tl
 
 logger = logging.getLogger(__name__)
+
+# Bucket the mhc_post autotune key by token count. Rollback:
+# VLLM_FL_MHC_POST_TOKEN_BUCKET=0 forces a single shared bucket (old key behavior).
+_MHC_POST_TOKEN_BUCKET = os.environ.get(
+    "VLLM_FL_MHC_POST_TOKEN_BUCKET", "1"
+).lower() not in ("0", "false", "no")
+
+# MetaX fixed-offset fast path for the common zero-copy transposed view of a
+# contiguous (N, 4, 4) comb matrix. Rollback: VLLM_FL_MHC_POST_TVIEW_FAST=0.
+_MHC_POST_TVIEW_FAST = os.environ.get(
+    "VLLM_FL_MHC_POST_TVIEW_FAST", "1"
+).lower() not in ("0", "false", "no")
+
+
+@lru_cache(maxsize=1)
+def _is_metax_backend() -> bool:
+    try:
+        from flaggems_vllm.runtime import device
+    except Exception:
+        return False
+    return getattr(device, "vendor_name", None) == "metax"
+
 
 _HC_MULT4_AUTOTUNE_CONFIG = [
     # Small BLOCK_H: many programs, good for latency hiding
@@ -137,7 +160,7 @@ def _npu_grid_prune(configs, nargs, **kwargs):
 
 @triton.autotune(
     configs=_HC_MULT4_AUTOTUNE_CONFIG,
-    key=["H"],
+    key=["H", "num_tokens_bucket"],
     prune_configs_by={"early_config_prune": _npu_grid_prune},
 )
 @triton.jit
@@ -150,6 +173,7 @@ def mhc_post_kernel_hc_mult_4(
     a_stride_n,  # comb_res_mix stride over N
     a_stride_j,  # comb_res_mix stride over residual-stream dim j
     a_stride_i,  # comb_res_mix stride over output-stream dim i
+    num_tokens_bucket,  # autotune key only
     H: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
@@ -221,9 +245,79 @@ def mhc_post_kernel_hc_mult_4(
     tl.store(out_ptr + out_base + 3 * H + h_off, acc3.to(tl.bfloat16), mask=h_mask)
 
 
+@triton.jit
+def mhc_post_kernel_hc_mult_4_tview(
+    a_ptr,  # transposed view of contiguous comb: base + n*16 + i*4 + j
+    b_ptr,  # residual     : (N, 4, H), bfloat16
+    c_ptr,  # post_layer_mix: (N, 4),   float32
+    d_ptr,  # x            : (N, H),    bfloat16
+    out_ptr,  # output       : (N, 4, H), bfloat16
+    H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """mhc_post for comb.transpose(-1,-2) views with compile-time offsets."""
+    pid_n = tl.program_id(0)
+    pid_h = tl.program_id(1)
+
+    h_off = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_mask = h_off < H
+
+    a_base = pid_n * 16
+    c_base = pid_n * 4
+    b_base = pid_n * 4 * H
+    d_base = pid_n * H
+    out_base = pid_n * 4 * H
+
+    c0 = tl.load(c_ptr + c_base + 0).to(tl.float32)
+    c1 = tl.load(c_ptr + c_base + 1).to(tl.float32)
+    c2 = tl.load(c_ptr + c_base + 2).to(tl.float32)
+    c3 = tl.load(c_ptr + c_base + 3).to(tl.float32)
+
+    a00 = tl.load(a_ptr + a_base + 0).to(tl.float32)
+    a01 = tl.load(a_ptr + a_base + 4).to(tl.float32)
+    a02 = tl.load(a_ptr + a_base + 8).to(tl.float32)
+    a03 = tl.load(a_ptr + a_base + 12).to(tl.float32)
+    a10 = tl.load(a_ptr + a_base + 1).to(tl.float32)
+    a11 = tl.load(a_ptr + a_base + 5).to(tl.float32)
+    a12 = tl.load(a_ptr + a_base + 9).to(tl.float32)
+    a13 = tl.load(a_ptr + a_base + 13).to(tl.float32)
+    a20 = tl.load(a_ptr + a_base + 2).to(tl.float32)
+    a21 = tl.load(a_ptr + a_base + 6).to(tl.float32)
+    a22 = tl.load(a_ptr + a_base + 10).to(tl.float32)
+    a23 = tl.load(a_ptr + a_base + 14).to(tl.float32)
+    a30 = tl.load(a_ptr + a_base + 3).to(tl.float32)
+    a31 = tl.load(a_ptr + a_base + 7).to(tl.float32)
+    a32 = tl.load(a_ptr + a_base + 11).to(tl.float32)
+    a33 = tl.load(a_ptr + a_base + 15).to(tl.float32)
+
+    d_vals = tl.load(d_ptr + d_base + h_off, mask=h_mask, other=0.0).to(tl.float32)
+    b0 = tl.load(b_ptr + b_base + 0 * H + h_off, mask=h_mask, other=0.0).to(tl.float32)
+    b1 = tl.load(b_ptr + b_base + 1 * H + h_off, mask=h_mask, other=0.0).to(tl.float32)
+    b2 = tl.load(b_ptr + b_base + 2 * H + h_off, mask=h_mask, other=0.0).to(tl.float32)
+    b3 = tl.load(b_ptr + b_base + 3 * H + h_off, mask=h_mask, other=0.0).to(tl.float32)
+
+    acc0 = tl.fma(
+        a30, b3, tl.fma(a20, b2, tl.fma(a10, b1, tl.fma(a00, b0, c0 * d_vals)))
+    )
+    acc1 = tl.fma(
+        a31, b3, tl.fma(a21, b2, tl.fma(a11, b1, tl.fma(a01, b0, c1 * d_vals)))
+    )
+    acc2 = tl.fma(
+        a32, b3, tl.fma(a22, b2, tl.fma(a12, b1, tl.fma(a02, b0, c2 * d_vals)))
+    )
+    acc3 = tl.fma(
+        a33, b3, tl.fma(a23, b2, tl.fma(a13, b1, tl.fma(a03, b0, c3 * d_vals)))
+    )
+
+    tl.store(out_ptr + out_base + 0 * H + h_off, acc0.to(tl.bfloat16), mask=h_mask)
+    tl.store(out_ptr + out_base + 1 * H + h_off, acc1.to(tl.bfloat16), mask=h_mask)
+    tl.store(out_ptr + out_base + 2 * H + h_off, acc2.to(tl.bfloat16), mask=h_mask)
+    tl.store(out_ptr + out_base + 3 * H + h_off, acc3.to(tl.bfloat16), mask=h_mask)
+
+
 @triton.autotune(
     configs=_GENERIC_AUTOTUNE_CONFIG,
-    key=["H", "HC"],
+    key=["H", "HC", "num_tokens_bucket"],
     prune_configs_by={"early_config_prune": _npu_grid_prune},
 )
 @triton.jit
@@ -236,6 +330,7 @@ def mhc_post_kernel_generic(
     a_stride_n,  # comb_res_mix stride over N
     a_stride_j,  # comb_res_mix stride over residual-stream dim j
     a_stride_i,  # comb_res_mix stride over output-stream dim i
+    num_tokens_bucket,  # autotune key only
     H: tl.constexpr,
     HC: tl.constexpr,
     BLOCK_H: tl.constexpr,
@@ -292,6 +387,14 @@ class MixLayout(enum.Enum):
 
     NATURAL = "natural"
     TRANSPOSED = "transposed"
+
+
+def _mhc_post_token_bucket(num_tokens: int) -> int:
+    if num_tokens <= 64:
+        return 1
+    if num_tokens <= 512:
+        return 2
+    return 3
 
 
 @lru_cache(maxsize=1)
@@ -381,9 +484,38 @@ def mhc_post(
     # across representations).
     st = comb_res_mix.stride()
     a_sn = st[0]
+    num_tokens_bucket = _mhc_post_token_bucket(N) if _MHC_POST_TOKEN_BUCKET else 1
     # Map stored mix onto the kernel's (j, i) coefficient indices:
     # TRANSPOSED stores mix[t, j, i]; NATURAL stores mix[t, i, j].
     a_sj, a_si = (st[2], st[1]) if mix_layout is MixLayout.NATURAL else (st[1], st[2])
+
+    if (
+        _MHC_POST_TVIEW_FAST
+        and hc == 4
+        and mix_layout is MixLayout.TRANSPOSED
+        and comb_res_mix.stride() == (16, 1, 4)
+        and _is_metax_backend()
+    ):
+        # Fixed launch configs avoid tuning for one batch size and reusing
+        # that choice for the opposite regime (prefill warmup -> decode).
+        if N <= 4:
+            block_h, num_warps = 512, 4
+        elif N <= 64:
+            block_h, num_warps = 1024, 4
+        else:
+            block_h, num_warps = 4096, 8
+        mhc_post_kernel_hc_mult_4_tview[(N, triton.cdiv(H, block_h))](
+            a,
+            b,
+            c,
+            d,
+            out,
+            H=H,
+            BLOCK_H=block_h,
+            num_warps=num_warps,
+            num_stages=1,
+        )
+        return out
 
     if hc == 4:
 
@@ -417,7 +549,7 @@ def mhc_post(
                 mhc_post_hc4_tokloop(a, b, c, d, out, a_sn, a_sj, a_si, H)
             else:
                 mhc_post_kernel_hc_mult_4[grid_specialized](
-                    a, b, c, d, out, a_sn, a_sj, a_si, H=H
+                    a, b, c, d, out, a_sn, a_sj, a_si, num_tokens_bucket, H=H
                 )
         finally:
             if _has_aabs:
@@ -428,7 +560,7 @@ def mhc_post(
             return (N, hc, triton.cdiv(H, META["BLOCK_H"]))
 
         mhc_post_kernel_generic[grid_generic](
-            a, b, c, d, out, a_sn, a_sj, a_si, H=H, HC=hc
+            a, b, c, d, out, a_sn, a_sj, a_si, num_tokens_bucket, H=H, HC=hc
         )
     return out
 

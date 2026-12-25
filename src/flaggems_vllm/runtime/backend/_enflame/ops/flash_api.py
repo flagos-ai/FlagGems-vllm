@@ -29,7 +29,6 @@ from flaggems_vllm.runtime.backend._enflame.ops.flash_kernel import (
     flash_fwd_splitkv_combine_kernel,
     flash_fwd_splitkv_kernel,
     flash_varlen_fwd_kernel,
-    is_even_mn,
 )
 from flaggems_vllm.utils.random_utils import philox_backend_seed_offset
 
@@ -649,6 +648,12 @@ def mha_varlan_fwd(
             if triton.next_power_of_2(head_size) >= 256:
                 cfg_params["BLOCK_M"] = min(cfg_params["BLOCK_M"], 64)
                 cfg_params["BLOCK_N"] = 32
+            if is_paged:
+                block_n = cfg_params["BLOCK_N"]
+                while block_n > 16 and block_size % block_n != 0:
+                    block_n //= 2
+                if block_size % block_n == 0:
+                    cfg_params["BLOCK_N"] = block_n
 
             logger.debug("Running flash_varlen_fwd_kernel with config: %s", cfg_params)
             kernel(*args, **cfg_params)
@@ -737,7 +742,7 @@ def mha_varlan_fwd_opt(
 
     is_paged = page_table is not None
     if not is_paged:
-        page_table = torch.emtpty((0, 0), device=q_device, dtype=torch.int32)
+        page_table = torch.empty((0, 0), device=q_device, dtype=torch.int32)
 
     # q shape: [total_q_tokens, num_heads, head_size]
     # k shape:
@@ -903,8 +908,7 @@ def mha_varlan_fwd_opt(
             )
         else:
             is_dropout = False
-            # philox_args = torch.empty((2,), dtype=torch.int64, device=q_device)
-            philox_args = None
+            philox_args = torch.empty((2,), dtype=torch.int64, device=q_device)
 
         p_dropout = 1 - p_dropout
         p_dropout_in_uint8_t = math.floor(p_dropout * 255.0)
@@ -917,8 +921,7 @@ def mha_varlan_fwd_opt(
                 device=q_device,
             )
         else:
-            # p = torch.empty((), device=q_device)
-            p = None
+            p = torch.empty((), device=q_device)
         if zero_tensors:
             out.zero_()
             lse.fill_(float("-inf"))
@@ -944,7 +947,7 @@ def mha_varlan_fwd_opt(
             o_batch_stride,  # o_batch_stride,
             cu_seqlens_q is not None,  # is_cu_seqlens_q,
             cu_seqlens_q,  # cu_seqlens_q_ptr,
-            cu_seqlens_k is not None,  # is_cu_seqlens_k,
+            seqused_k is None,  # is_cu_seqlens_k,
             cu_seqlens_k,  # cu_seqlens_k_ptr,
             seqused_k is not None,  # is_seqused_k,
             seqused_k,  # seqused_k_ptr,
@@ -1048,6 +1051,12 @@ def mha_varlan_fwd_opt(
         if triton.next_power_of_2(head_size) >= 256:
             cfg_params["BLOCK_M"] = min(cfg_params["BLOCK_M"], 64)
             cfg_params["BLOCK_N"] = 32
+        if is_paged:
+            block_n = cfg_params["BLOCK_N"]
+            while block_n > 16 and block_size % block_n != 0:
+                block_n //= 2
+            if block_size % block_n == 0:
+                cfg_params["BLOCK_N"] = block_n
 
         logger.debug("Running flash_varlen_fwd_kernel with config: %s", cfg_params)
         kernel(*args, **cfg_params)
@@ -1325,25 +1334,15 @@ def mha_fwd(
                 grid_z,
             )
             # GCU400 device-deadlock workaround (2026-11-19, TCC-2579): the
-            # (64, 128, 4) tile intermittently deadlocks on device for
-            # masked (sliding-window or causal) launches whose lengths are
-            # not tile-aligned for it (IS_EVEN_MN == 0 for that tile, e.g.
-            # the (8, 32, 17, 1030) and (8, 32, 96, 384) sliding-window
-            # shapes and the (4, 8, 17, 1030) causal bench rows, single- and
-            # multi-m-block alike); route those through the dedicated
-            # (32, 128, 4)-only autotuner entry. The check mirrors what
-            # prune_fwd_configs selects for the main entry, so even-length
-            # masked launches keep the (64, 128, 4) tile (measured ~51%
-            # faster than (32, 128, 4) on the contiguous BSHD (8, 32, 1024,
-            # 1024) bench shapes) and plain launches are untouched (never
-            # observed deadlocking on any tile). d >= 192 masked launches
-            # already use (32, 128, 4) in the main entry's prune (DSM
-            # budget guard).
-            if (
-                (is_local or is_causal)
-                and D < 192
-                and not is_even_mn(Q, K, 64, 128, window_size_left, window_size_right)
-            ):
+            # (64, 128, 4) tile intermittently deadlocks on device for masked
+            # (sliding-window or causal) launches, including back-to-back
+            # async launch queues on tile-aligned lengths; route every masked
+            # d < 192 launch through the dedicated (32, 128, 4)-only
+            # autotuner entry, whose tile survived the launch-queue probes on
+            # the affected cards. Plain launches never deadlocked on any
+            # tile; d >= 192 masked launches already use (32, 128, 4) in the
+            # main entry's prune (DSM budget guard).
+            if (is_local or is_causal) and D < 192:
                 kernel = flash_fwd_kernel_local_uneven[grid]
             else:
                 kernel = flash_fwd_kernel[grid]

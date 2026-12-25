@@ -24,20 +24,17 @@ survives the enflame Triton backend:
 
 This rewrite therefore keeps the exact host-side dispatch, validation and
 launch contract of the seed, but the kernel body uses only 1-D affine
-accesses (``scalar base + arange(BLOCK_D)``) and rotates the window through
-statically unrolled named registers ``h0..h6`` (``WIDTH`` is a constexpr in
-[2, 8], so every guard below is pruned at compile time).  Per token the
-kernel performs exactly one input load and one output store, mirroring the
-seed's data flow; weights and the initial history are loaded once per
-program, and the final history is written back with ``WIDTH - 1`` masked
-1-D stores.
+accesses (``scalar base + arange(BLOCK_D)``) and reads each window tap
+directly from the input tokens or the initial history instead of rotating a
+live register window (loop-carried register moves are reordered by the
+enflame compiler).  Weights are loaded once per program; the initial history
+feeds the first ``WIDTH - 1`` tokens' taps, and the final history is written
+back with ``WIDTH - 1`` masked 1-D stores.
 
-Numerics match the seed bit-for-bit: the current token value is rounded
-through the state dtype before the fp32 dot product, the activated result
-is rounded to the state dtype before the (implicitly cast) output store,
-and the rolling history stays in fp32 (every history element is either an
-exact state-dtype roundtrip or a state-dtype-rounded input, so the final
-masked state store is bit-identical to the reference).
+Numerics match the seed bit-for-bit: every input tap is rounded through
+the state dtype before the fp32 dot product, the activated result is rounded
+to the state dtype before the (implicitly cast) output store, and the
+history tap reads roundtrip through the state dtype like the reference.
 
 Grid: ``(requests, cdiv(dim, BLOCK_D))`` with ``BLOCK_D`` growing in powers
 of two so the channel-block count respects the 255 limit on ``grid.y``;
@@ -89,8 +86,11 @@ def _conv_kernel(
     PAD: tl.constexpr,
     NULL: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    ALIGNED: tl.constexpr,
+    requests,
 ):
-    req = tl.program_id(0)
+    pid = tl.program_id(0)
+    n_req_progs = tl.num_programs(0)
     channel = tl.program_id(1) * BLOCK_D + tl.arange(0, BLOCK_D)
     inb = channel < D
     # CU/SLOTS always arrive as int32 tensors (int64 metadata is materialized
@@ -98,45 +98,8 @@ def _conv_kernel(
     # int64 load here: torch_gcu stores int64 tensors with an int32-compact
     # layout behind 8-byte metadata, and scalar int64 loads fault the device
     # nondeterministically.
-    start = tl.load(CU + req) if VARLEN else 0
-    end = tl.load(CU + req + 1) if VARLEN else T
-    if start == end:
-        return
-    slot = tl.load(SLOTS + req) if HAS_SLOTS else req
-    valid = (slot >= 0) & (slot != PAD) & (slot != NULL)
-    use_state = tl.load(INITIAL + req) if HAS_INITIAL else True
-    st_base = STATE + slot * SS_REQ + channel * SS_D
-    x_base = X + req * SX_REQ + channel * SX_D
-    o_base = OUT + req * SO_REQ + channel * SO_D
     w_base = W + channel * SW_D
     w_last = tl.load(w_base + (WIDTH - 1) * SW_T, mask=inb, other=0).to(tl.float32)
-    h0 = tl.load(st_base + 0 * SS_T, mask=inb & valid & use_state, other=0).to(
-        tl.float32
-    )
-    if WIDTH > 2:
-        h1 = tl.load(st_base + 1 * SS_T, mask=inb & valid & use_state, other=0).to(
-            tl.float32
-        )
-    if WIDTH > 3:
-        h2 = tl.load(st_base + 2 * SS_T, mask=inb & valid & use_state, other=0).to(
-            tl.float32
-        )
-    if WIDTH > 4:
-        h3 = tl.load(st_base + 3 * SS_T, mask=inb & valid & use_state, other=0).to(
-            tl.float32
-        )
-    if WIDTH > 5:
-        h4 = tl.load(st_base + 4 * SS_T, mask=inb & valid & use_state, other=0).to(
-            tl.float32
-        )
-    if WIDTH > 6:
-        h5 = tl.load(st_base + 5 * SS_T, mask=inb & valid & use_state, other=0).to(
-            tl.float32
-        )
-    if WIDTH > 7:
-        h6 = tl.load(st_base + 6 * SS_T, mask=inb & valid & use_state, other=0).to(
-            tl.float32
-        )
     w0 = tl.load(w_base + 0 * SW_T, mask=inb, other=0).to(tl.float32)
     if WIDTH > 2:
         w1 = tl.load(w_base + 1 * SW_T, mask=inb, other=0).to(tl.float32)
@@ -152,67 +115,167 @@ def _conv_kernel(
         w6 = tl.load(w_base + 6 * SW_T, mask=inb, other=0).to(tl.float32)
     if HAS_BIAS:
         bias = tl.load(BIAS + channel, mask=inb, other=0).to(tl.float32)
-    for token in range(start, end):
-        value = tl.load(x_base + token * SX_T, mask=inb, other=0)
-        value = value.to(STATE.dtype.element_ty).to(tl.float32)
-        result = h0 * w0 + value * w_last
-        if WIDTH > 2:
-            result += h1 * w1
-        if WIDTH > 3:
-            result += h2 * w2
-        if WIDTH > 4:
-            result += h3 * w3
-        if WIDTH > 5:
-            result += h4 * w4
-        if WIDTH > 6:
-            result += h5 * w5
-        if WIDTH > 7:
-            result += h6 * w6
-        if HAS_BIAS:
-            result += bias
-        if SILU:
-            result = result * tl.sigmoid(result)
-        result = result.to(STATE.dtype.element_ty)
-        tl.store(o_base + token * SO_T, tl.where(valid, result, 0), mask=inb)
-        if WIDTH > 2:
-            h0 = h1
-        if WIDTH > 3:
-            h1 = h2
-        if WIDTH > 4:
-            h2 = h3
-        if WIDTH > 5:
-            h3 = h4
-        if WIDTH > 6:
-            h4 = h5
-        if WIDTH > 7:
-            h5 = h6
-        if WIDTH == 2:
-            h0 = value
-        if WIDTH == 3:
-            h1 = value
-        if WIDTH == 4:
-            h2 = value
-        if WIDTH == 5:
-            h3 = value
-        if WIDTH == 6:
-            h4 = value
-        if WIDTH == 7:
-            h5 = value
-        if WIDTH == 8:
-            h6 = value
-    tl.store(st_base + 0 * SS_T, h0, mask=inb & valid)
-    if WIDTH > 2:
-        tl.store(st_base + 1 * SS_T, h1, mask=inb & valid)
-    if WIDTH > 3:
-        tl.store(st_base + 2 * SS_T, h2, mask=inb & valid)
-    if WIDTH > 4:
-        tl.store(st_base + 3 * SS_T, h3, mask=inb & valid)
-    if WIDTH > 5:
-        tl.store(st_base + 4 * SS_T, h4, mask=inb & valid)
-    if WIDTH > 6:
-        tl.store(st_base + 5 * SS_T, h5, mask=inb & valid)
-    if WIDTH > 7:
-        tl.store(st_base + 6 * SS_T, h6, mask=inb & valid)
+    for req in range(pid, requests, n_req_progs):
+        start = tl.load(CU + req) if VARLEN else 0
+        end = tl.load(CU + req + 1) if VARLEN else T
+        slot = tl.load(SLOTS + req) if HAS_SLOTS else req
+        valid = (slot >= 0) & (slot != PAD) & (slot != NULL)
+        use_state = tl.load(INITIAL + req) if HAS_INITIAL else True
+        st_base = STATE + slot * SS_REQ + channel * SS_D
+        x_base = X + req * SX_REQ + channel * SX_D
+        o_base = OUT + req * SO_REQ + channel * SO_D
+        if HAS_INITIAL:
+            smask = inb & valid & use_state
+        else:
+            smask = inb & valid
+        if VARLEN:
+            length = end - start
+            for rel in tl.static_range(0, WIDTH - 1):
+                xmask = inb & (rel < length)
+                v_last = tl.load(x_base + (start + rel) * SX_T, mask=xmask, other=0)
+                v_last = v_last.to(STATE.dtype.element_ty).to(tl.float32)
+                v0 = tl.load(st_base + rel * SS_T, mask=smask, other=0).to(tl.float32)
+                result = v0 * w0 + v_last * w_last
+                for j in tl.static_range(1, WIDTH - 1):
+                    p = rel - (WIDTH - 1) + j
+                    if p < 0:
+                        v = tl.load(st_base + (rel + j) * SS_T, mask=smask, other=0).to(
+                            tl.float32
+                        )
+                    else:
+                        v = tl.load(x_base + (start + p) * SX_T, mask=xmask, other=0)
+                        v = v.to(STATE.dtype.element_ty).to(tl.float32)
+                    if j == 1:
+                        result = result + v * w1
+                    elif j == 2:
+                        result = result + v * w2
+                    elif j == 3:
+                        result = result + v * w3
+                    elif j == 4:
+                        result = result + v * w4
+                    elif j == 5:
+                        result = result + v * w5
+                    else:
+                        result = result + v * w6
+                if HAS_BIAS:
+                    result = result + bias
+                if SILU:
+                    result = result * tl.sigmoid(result)
+                result = result.to(STATE.dtype.element_ty)
+                tl.store(
+                    o_base + (start + rel) * SO_T,
+                    tl.where(valid, result, 0),
+                    mask=xmask,
+                )
+            for rel in range(WIDTH - 1, length):
+                v_last = tl.load(x_base + (start + rel) * SX_T, mask=inb, other=0)
+                v_last = v_last.to(STATE.dtype.element_ty).to(tl.float32)
+                v0 = tl.load(
+                    x_base + (start + rel - (WIDTH - 1)) * SX_T, mask=inb, other=0
+                )
+                v0 = v0.to(STATE.dtype.element_ty).to(tl.float32)
+                result = v0 * w0 + v_last * w_last
+                for j in tl.static_range(1, WIDTH - 1):
+                    v = tl.load(
+                        x_base + (start + rel - (WIDTH - 1) + j) * SX_T,
+                        mask=inb,
+                        other=0,
+                    )
+                    v = v.to(STATE.dtype.element_ty).to(tl.float32)
+                    if j == 1:
+                        result = result + v * w1
+                    elif j == 2:
+                        result = result + v * w2
+                    elif j == 3:
+                        result = result + v * w3
+                    elif j == 4:
+                        result = result + v * w4
+                    elif j == 5:
+                        result = result + v * w5
+                    else:
+                        result = result + v * w6
+                if HAS_BIAS:
+                    result = result + bias
+                if SILU:
+                    result = result * tl.sigmoid(result)
+                result = result.to(STATE.dtype.element_ty)
+                tl.store(
+                    o_base + (start + rel) * SO_T,
+                    tl.where(valid, result, 0),
+                    mask=inb,
+                )
+            stmask = inb & valid & (length > 0)
+            for c in tl.static_range(0, WIDTH - 1):
+                kb = length + c
+                x_pos = end - (WIDTH - 1) + c
+                from_x = kb >= (WIDTH - 1)
+                vx = tl.load(
+                    x_base + x_pos * SX_T,
+                    mask=inb & from_x & (length > 0),
+                    other=0,
+                )
+                vx = vx.to(STATE.dtype.element_ty).to(tl.float32)
+                vs = tl.load(
+                    st_base + kb * SS_T,
+                    mask=smask & (kb < (WIDTH - 1)) & (length > 0),
+                    other=0,
+                ).to(tl.float32)
+                hv = tl.where(from_x, vx, vs)
+                tl.store(st_base + c * SS_T, hv, mask=stmask)
+        else:
+            for rel in tl.static_range(0, T):
+                v_last = tl.load(x_base + rel * SX_T, mask=inb, other=0)
+                v_last = v_last.to(STATE.dtype.element_ty).to(tl.float32)
+                if rel - (WIDTH - 1) < 0:
+                    v0 = tl.load(st_base + rel * SS_T, mask=smask, other=0).to(
+                        tl.float32
+                    )
+                else:
+                    v0 = tl.load(x_base + (rel - (WIDTH - 1)) * SX_T, mask=inb, other=0)
+                    v0 = v0.to(STATE.dtype.element_ty).to(tl.float32)
+                result = v0 * w0 + v_last * w_last
+                for j in tl.static_range(1, WIDTH - 1):
+                    p = rel - (WIDTH - 1) + j
+                    if p < 0:
+                        v = tl.load(st_base + (rel + j) * SS_T, mask=smask, other=0).to(
+                            tl.float32
+                        )
+                    else:
+                        v = tl.load(x_base + p * SX_T, mask=inb, other=0)
+                        v = v.to(STATE.dtype.element_ty).to(tl.float32)
+                    if j == 1:
+                        result = result + v * w1
+                    elif j == 2:
+                        result = result + v * w2
+                    elif j == 3:
+                        result = result + v * w3
+                    elif j == 4:
+                        result = result + v * w4
+                    elif j == 5:
+                        result = result + v * w5
+                    else:
+                        result = result + v * w6
+                if HAS_BIAS:
+                    result = result + bias
+                if SILU:
+                    result = result * tl.sigmoid(result)
+                result = result.to(STATE.dtype.element_ty)
+                tl.store(o_base + rel * SO_T, tl.where(valid, result, 0), mask=inb)
+            if ALIGNED:
+                stmask = valid
+            else:
+                stmask = inb & valid
+            for c in tl.static_range(0, WIDTH - 1):
+                if T + c < WIDTH - 1:
+                    hv = tl.load(st_base + (T + c) * SS_T, mask=smask, other=0).to(
+                        tl.float32
+                    )
+                else:
+                    hv = tl.load(
+                        x_base + (T - (WIDTH - 1) + c) * SX_T, mask=inb, other=0
+                    )
+                    hv = hv.to(STATE.dtype.element_ty).to(tl.float32)
+                tl.store(st_base + c * SS_T, hv, mask=stmask)
 
 
 def _md_i32(metadata):
@@ -293,7 +356,12 @@ def _launch(
         raise ValueError("Causal convolution needs one state slot per request")
     if initial is not None and initial.shape != (requests,):
         raise ValueError("Causal convolution initial-state mask shape mismatch")
-    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    if mode == "decode" and x.ndim == 3:
+        out = torch.empty(
+            (x.shape[0], x.shape[2], x.shape[1]), dtype=x.dtype, device=x.device
+        ).transpose(1, 2)
+    else:
+        out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     if mode == "prefill":
         if x.ndim != 2 or x.shape[0] != dim or not varlen:
             raise ValueError("Prefill expects [D,total_tokens] and query_start_loc")
@@ -315,11 +383,15 @@ def _launch(
     if requests and dim:
         starts_arg = _md_i32(starts)
         slots_arg = _md_i32(slots)
-        block_d = 32
-        while triton.cdiv(dim, block_d) > 255 and block_d < 1024:
+        block_d = 4096
+        target_blocks = triton.cdiv(24, requests) if requests > 0 else 1
+        while block_d > 256 and triton.cdiv(dim, block_d) < target_blocks:
+            block_d //= 2
+        while triton.cdiv(dim, block_d) > 255:
             block_d *= 2
-        num_warps = 1 if block_d <= 64 else (2 if block_d <= 512 else 4)
-        _conv_kernel[(requests, triton.cdiv(dim, block_d))](
+        num_warps = 1 if block_d <= 256 else (2 if block_d <= 512 else 4)
+        grid_req = min(requests, 48, max(24, triton.cdiv(requests, 2)))
+        _conv_kernel[(grid_req, triton.cdiv(dim, block_d))](
             x,
             weight,
             bias if bias is not None else x,
@@ -343,6 +415,8 @@ def _launch(
             pad,
             null,
             BLOCK_D=block_d,
+            ALIGNED=dim % block_d == 0,
+            requests=requests,
             num_warps=num_warps,
         )
     return out
@@ -406,6 +480,7 @@ def causal_conv1d_update(
     block_idx_last_scheduled_token=None,
     initial_state_idx=None,
     validate_data=False,
+    pad_slot_id=-1,
 ):
     if any(
         v is not None
@@ -429,7 +504,7 @@ def causal_conv1d_update(
         conv_state_indices,
         None,
         activation,
-        -1,
+        pad_slot_id,
         null_block_id,
         "decode",
     )

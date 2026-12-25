@@ -12,25 +12,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Fused Triton gather for the KDA recurrent state cache.
+"""Fused Triton gather for KDA / Mamba recurrent state caches on Ascend NPU.
 
-The torch expression used before::
+Matches vllm-ascend v0.32.0rc1 ``gather_initial_states(state, indices, has_initial_state)``:
 
-    initial_state_vk = recurrent_state[state_indices].contiguous()
-    clear_ssm_states(initial_state_vk, has_initial_state)
-    initial_state_kv = initial_state_vk.transpose(-1, -2).contiguous()
+    output[r, e] = state[indices[r], e]  if has_initial_state[r] else 0
 
-round-trips the state through gather -> zero -> transpose-copy (multiple aclnn
-kernels, redundant full-tensor reads/writes).  This kernel does it in one pass:
+Preserves the trailing state layout ``state.shape[1:]`` without transposing,
+supports padded cache row strides and non-zero storage offsets as well as
+strided 1-D ``indices`` and ``has_initial_state`` views, and skips both index
+and state reads for fresh sequences (avoiding stale NaN/Inf or sentinel OOB).
 
-    gather: out[n, h, k, v] = has_initial_state[n] ? cache[idx[n], h, v, k] : 0
-
-The recurrent cache stores each slot as ``[H, V, K]`` (K contiguous) while the
-AscendC chunk operator expects ``[N, H, K, V]``; the transpose happens inside
-the kernel at no extra cost.
+Optimizations over the 16 KiB per-tile kernel on Ascend 910B (40 vector cores,
+192 KiB UB):
+- Wave-aware 64 KiB / 32 KiB DMA tile sizing: uses 64 KiB tiles whenever the
+  workload fits in a single vector-core wave (``total_bytes <= cores * 64 KiB``)
+  to eliminate second-wave scheduling, and 32 KiB tiles otherwise for balanced
+  multi-wave utilization across all vector cores.
+- Scalar ``if has_state`` branch skips both index load and MTE2 cache reads on
+  fresh sequences, emitting zeros directly to UB -> MTE3.
+- Compile-time ``IS_DIVISIBLE`` specialization removes vector mask generation on
+  aligned shapes while preserving full masked support for arbitrary shapes.
 """
 
 import logging
+import math
 
 import torch
 import triton
@@ -38,82 +44,130 @@ import triton.language as tl
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_NUM_VECTOR_CORES = 40
+_TILE_BYTES_MEDIUM = 32768
+_TILE_BYTES_SINGLE_WAVE = 65536
+_CACHED_VECTOR_CORES: dict[int, int] = {}
 
-@triton.jit(do_not_specialize=["H", "K", "V"])
-def _gather_kda_state_kernel(
-    cache,
-    state_indices,
+
+def _get_num_vector_cores(device: torch.device) -> int:
+    idx = 0 if device.index is None else int(device.index)
+    cached = _CACHED_VECTOR_CORES.get(idx)
+    if cached is not None:
+        return cached
+    cores = _DEFAULT_NUM_VECTOR_CORES
+    try:
+        props = triton.runtime.driver.active.utils.get_device_properties(idx)
+        val = int(props.get("num_vectorcore", 0) or 0)
+        if val > 0:
+            cores = val
+    except Exception:
+        pass
+    _CACHED_VECTOR_CORES[idx] = cores
+    return cores
+
+
+@triton.jit
+def _kda_state_gather_ascend_kernel(
+    state,
+    output,
+    indices,
     has_initial_state,
-    out,
-    H,
-    K,
-    V,
-    HKV,
-    VK,
-    BV: tl.constexpr,
-    BK: tl.constexpr,
+    stride_state_batch,
+    stride_indices,
+    stride_has_initial_state,
+    ROW_SIZE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    IS_DIVISIBLE: tl.constexpr,
 ):
-    i_n, i_h, i_v = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    idx = tl.load(state_indices + i_n).to(tl.int64)
-    has_state = tl.load(has_initial_state + i_n).to(tl.int1)
-    valid = (idx >= 0) & has_state
+    row = tl.program_id(1)
+    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    has_state = tl.load(has_initial_state + row * stride_has_initial_state) != 0
+    out_ptr = output + row.to(tl.int64) * ROW_SIZE + offsets
 
-    o_k = tl.arange(0, BK)
-    o_v = i_v * BV + tl.arange(0, BV)
-    m_k = o_k < K
-    m_v = o_v < V
-    m = m_k[:, None] & m_v[None, :]
-
-    # Safe row for invalid entries; the result is zeroed via tl.where below.
-    src_row = tl.where(idx >= 0, idx, 0)
-    b_v = tl.load(
-        cache + src_row * (H * VK) + i_h * VK + o_v[None, :] * K + o_k[:, None],
-        mask=m,
-        other=0.0,
-    ).to(out.dtype.element_ty)
-    b_v = tl.where(valid, b_v, tl.zeros_like(b_v))
-    tl.store(
-        out + i_n * HKV + i_h * (K * V) + o_k[:, None] * V + o_v[None, :], b_v, mask=m
-    )
+    if IS_DIVISIBLE:
+        if has_state:
+            src_idx = tl.load(indices + row * stride_indices).to(tl.int64)
+            vals = tl.load(state + src_idx * stride_state_batch + offsets)
+            tl.store(out_ptr, vals)
+        else:
+            zeros = tl.zeros((BLOCK_SIZE,), dtype=output.dtype.element_ty)
+            tl.store(out_ptr, zeros)
+    else:
+        mask = offsets < ROW_SIZE
+        if has_state:
+            src_idx = tl.load(indices + row * stride_indices).to(tl.int64)
+            vals = tl.load(
+                state + src_idx * stride_state_batch + offsets, mask=mask, other=0
+            )
+            tl.store(out_ptr, vals, mask=mask)
+        else:
+            zeros = tl.zeros((BLOCK_SIZE,), dtype=output.dtype.element_ty)
+            tl.store(out_ptr, zeros, mask=mask)
 
 
 def gather_kda_state(
-    cache: torch.Tensor,
-    state_indices: torch.Tensor,
+    state: torch.Tensor,
+    indices: torch.Tensor,
     has_initial_state: torch.Tensor,
 ) -> torch.Tensor:
-    """Gather recurrent states into ``[N, H, K, V]`` (zeroed where no initial state).
+    """Gather selected recurrent-state rows into ``[B, *S]``, zeroing fresh rows.
 
     Args:
-        cache: ``[S, H, V, K]`` recurrent state cache (fp32 or bf16).
-        state_indices: ``[N]`` slot id per sequence.
-        has_initial_state: ``[N]`` bool/int flag per sequence.
+        state: ``[N, *S]`` recurrent-state pool with contiguous individual rows.
+        indices: ``[B]`` 1-D slot indices (``int32`` or ``int64``), strided OK.
+        has_initial_state: ``[B]`` 1-D flag (``bool``, ``int32``, or ``int64``).
 
     Returns:
-        ``[N, H, K, V]`` tensor in cache dtype with the last two dims
-        transposed to the AscendC chunk layout.
+        Contiguous ``[B, *S]`` tensor with the same dtype and device as ``state``.
     """
     logger.debug("GEMS_ASCEND GATHER_KDA_STATE")
-    n = state_indices.shape[0]
-    if n == 0:
-        return cache[:0].transpose(-1, -2).contiguous()
-    S, H, V, K = cache.shape
-    out = torch.empty((n, H, K, V), dtype=cache.dtype, device=cache.device)
+    if state.ndim < 2:
+        raise ValueError("state must have at least 2 dimensions [N, *S]")
+    if indices.ndim != 1 or has_initial_state.ndim != 1:
+        raise ValueError("indices and has_initial_state must be 1-D tensors")
+    if indices.shape != has_initial_state.shape:
+        raise ValueError("indices and has_initial_state must have the same shape")
+    if indices.device != state.device or has_initial_state.device != state.device:
+        raise ValueError("state, indices, and has_initial_state must share a device")
 
-    BK = triton.next_power_of_2(K)
-    BV = 64 if BK >= 64 else triton.next_power_of_2(V)
-    _gather_kda_state_kernel[(n, H, triton.cdiv(V, BV))](
-        cache,
-        state_indices,
-        has_initial_state,
-        out,
-        H,
-        K,
-        V,
-        H * K * V,
-        V * K,
-        BV=BV,
-        BK=BK,
-        num_warps=4,
+    num_rows = indices.numel()
+    output = torch.empty(
+        (num_rows, *state.shape[1:]), dtype=state.dtype, device=state.device
     )
-    return out
+    row_elements = math.prod(state.shape[1:])
+    if num_rows == 0 or row_elements == 0:
+        return output
+    if not state[0].is_contiguous():
+        raise NotImplementedError("gather_kda_state requires contiguous state rows")
+
+    elem_size = state.element_size()
+    row_bytes = row_elements * elem_size
+    total_bytes = num_rows * row_bytes
+    num_cores = _get_num_vector_cores(state.device)
+    if (
+        row_bytes >= _TILE_BYTES_SINGLE_WAVE
+        and total_bytes <= num_cores * _TILE_BYTES_SINGLE_WAVE
+    ):
+        block_bytes = _TILE_BYTES_SINGLE_WAVE
+    else:
+        block_bytes = _TILE_BYTES_MEDIUM
+
+    max_elems = max(1, block_bytes // elem_size)
+    max_pow2 = 1 << (max_elems.bit_length() - 1)
+    block_size = min(triton.next_power_of_2(row_elements), max_pow2)
+    grid = (triton.cdiv(row_elements, block_size), num_rows)
+
+    _kda_state_gather_ascend_kernel[grid](
+        state,
+        output,
+        indices,
+        has_initial_state,
+        state.stride(0),
+        indices.stride(0),
+        has_initial_state.stride(0),
+        ROW_SIZE=row_elements,
+        BLOCK_SIZE=block_size,
+        IS_DIVISIBLE=(row_elements % block_size == 0),
+    )
+    return output

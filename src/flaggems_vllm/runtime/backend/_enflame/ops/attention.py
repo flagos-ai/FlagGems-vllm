@@ -18,7 +18,6 @@ from functools import partial
 from numbers import Integral
 
 import torch
-import torch.nn.functional as F
 import triton
 import triton.language as tl
 
@@ -35,6 +34,17 @@ from flaggems_vllm.utils import libentry, libtuner
 from flaggems_vllm.utils.shape_utils import broadcasted_stride
 
 logger = logging.getLogger(__name__)
+
+
+def _pad_last_dim(tensor, pad):
+    # F.pad's zero padding without a torch compute call: allocate and copy.
+    out = torch.zeros(
+        (*tensor.shape[:-1], tensor.shape[-1] + pad),
+        dtype=tensor.dtype,
+        device=tensor.device,
+    )
+    out[..., : tensor.shape[-1]].copy_(tensor)
+    return out
 
 
 # Modified from Triton tutorial: https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html
@@ -1315,9 +1325,9 @@ def flash_attention_forward(
             padded_head_dim is not None
         ), f"Unsupported head dim {HEAD_DIM_K}, max supported is {supported_head_dims[-1]}"
         pad = padded_head_dim - HEAD_DIM_K
-        query = F.pad(query, (0, pad))
-        key = F.pad(key, (0, pad))
-        value = F.pad(value, (0, pad))
+        query = _pad_last_dim(query, pad)
+        key = _pad_last_dim(key, pad)
+        value = _pad_last_dim(value, pad)
         HEAD_DIM_K = padded_head_dim
 
     softmax_scale = scale or 1.0 / (original_head_dim**0.5)
@@ -2015,8 +2025,9 @@ def _register_aten_flash_attention_forward():
 try:
     _install()
 except Exception:
-    # Under pytest assertion-rewrite, locating @triton.jit sources may fail
-    # (triggered by dynamically touching generic modules during collection); skipping wiring does not affect op routing
-    # (guaranteed by SpecOpRegistrar); direct-import wiring is covered by the runtime retry fallback.
+    # @triton.jit source lookup may fail in pytest assertion-rewrite mode
+    # (triggered by touching generic modules during collection); skipping the
+    # wiring does not affect op routing (SpecOpRegistrar), and direct-import
+    # wiring falls back to a runtime retry.
     pass
 _register_aten_flash_attention_forward()

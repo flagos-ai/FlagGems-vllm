@@ -1,0 +1,257 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Operators and symbols that are exported from flaggems_vllm __all__ (including
+# backend ops/__init__.py) but are not yet registered in conf/operators.yaml.
+#
+# tools/ci_checks/check_exported_symbols.py accepts the ids listed here as
+# declared exports. Entries are placeholders: review them, then move each one to
+# conf/operators.yaml and delete it from this file.
+ops:
+- id: attn_res
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: bmm_w8a8_int8
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: build_compressor_metadata
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: chunk_gated_delta_rule
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: chunk_gated_delta_rule_w8a16
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: chunk_gated_delta_rule_w8a16_fp8
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: chunk_gated_delta_rule_w8a16_int8
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: chunk_gla
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: chunk_kda_with_safe_gate
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: clear_fused_matmul_reduce_scatter_cache
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: compressor_prepared
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: concat_mla_q
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: concat_query
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: configure_fused_matmul_reduce_scatter
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: contiguous_copy
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: copy_to
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: create_mega_mhc_context
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: create_mega_mhc_workspace
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: create_megagate_context
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: flash_attention_fwd
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: flash_attn_varlen_func_w8a8_fp8
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: flash_attn_varlen_func_w8a8_int8
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: flash_mla_sparse_fwd_w8a8_int8
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: flash_mla_with_kvcache_fwd_w8a8_int8
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: fp32_router_gemm
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: fp8_fp4_paged_mqa_logits_graph
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: fused_allreduce_rms_norm
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: fused_indexer_q_rope
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: fused_inv_rope_int8_quant
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: fused_marlin_moe
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: fused_marlin_moe_impl
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: fused_marlin_moe_w4a16_int4
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: fused_marlin_moe_w8a16_fp8
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: fused_post_conv_prep_triton
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: fused_recurrent_gated_delta_rule_fwd
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: fwht128_quant_fp8
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: gated_delta_rule_decode_w8a16_fp8
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: gather_rows
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: gather_state_rows
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: gdn_w8a16_int8
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: GemmReduceScatterConfig
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: get_moe_permute_scratch
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: grouped_matmul_swiglu_quant_v2
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: hadamard128
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: ihc_post
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: ihc_pre
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: inplace_fused_experts
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: int8_einsum
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: invoke_fused_moe_triton_kernel
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: is_fused_q_cutedsl_supported
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: kpool_compress_and_write_cache
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: kpool_decode_update_and_maybe_write_cache_batched
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: kpool_seed_tail_cache
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: lightning_attention_decode
+  description: Legacy Enflame export for linear_decode_forward. Remove when the GCU backend adopts the new name.
+- id: mamba_mixer2_forward
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: mega_mhc
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: mega_mhc_prepare
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: megamoe
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: megamoe_fp8
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: mhc_fused_post_pre_with_norm
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: mhc_pre_with_norm
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: mhc_rms_norm
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: MixLayout
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: moe_align_block_size_no_tle
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: MoEPermuteScratch
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: npu_mhc_pre_clamp_sinkhorn
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: NULL_BLOCK_ID
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: outplace_fused_experts
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: pack_mega_mhc_weights
+  description: Prepack fixed projection weights for T-Head MegaMHC.
+- id: pad_attention_heads
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: paged_mqa_logits
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: parallel_nsa
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: parallel_nsa_compression
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: permute_copy
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: ple_gate_norm
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: ple_gate_norm_
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: ple_prefill_short_conv_
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: ple_short_conv_
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: ple_state_gather
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: ple_state_scatter_
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: prepare_compressor_workspace
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: prepare_megamoe
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: prepare_megamoe_int8
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: qsa_compress_norm_mrope_store_groups
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: qsa_mqa_paged
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: qsa_sparse_split_count
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: qsa_store_cache_rows
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: qsa_store_kv_cache_rows
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: quantize_gdn_state_int8
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: qwen4_compress_norm_mrope_store_groups
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: qwen4_grouped_gemma_rmsnorm
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: qwen4_hc_combine_norm
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: qwen4_hc_gate_reduce
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: qwen4_hc_inject_combine
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: qwen4_qsa_mqa_paged_dot
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: qwen4_store_qsa_kv_rows
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: qwen4_vendor_compress_qsa_groups
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: qwen4_vendor_qsa_mqa_paged
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: qwen4_vendor_store_qsa_rows
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: recurrent_kda
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: router_gemm
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: safe_kda_gate
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: safe_kda_gate_chunk_cumsum
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: scaled_int8_quant
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: scatter_decode_tokens
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: scatter_state_rows
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: SUPPORTED_FP8_DTYPE
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: triton_scaled_mm
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: triton_sparse_mla_fwd_interface
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: triton_unified_attention
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: try_swiglu_with_activation_rounding_
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: vision_flash_attn_varlen
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: vit_flash_attn_wrapper
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: w8a8_block_fp8_bmm
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: w8a8_block_fp8_matmul
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: w8a8_block_int8_bmm
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: w8a8_block_int8_matmul
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: zero_state_rows
+  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.

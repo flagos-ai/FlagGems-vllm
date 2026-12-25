@@ -39,14 +39,23 @@ the AscendC/TLE post kernel reads as ``h_res[t, j, i]``.
 For hidden sizes without a clean DSA tile (``_pick_block_d`` returns ``None``,
 e.g. 127/1000/4095), the fused post falls back to a plain Triton variant with
 the same arithmetic; production widths 1280/5120/7168 use the TLE kernel.
+
+The public ``mhc_shifted_post_pre`` entry point below is re-exported from
+``_ascend.ops.__init__`` so ``SpecOpRegistrar`` installs it as the Ascend
+override for ``flaggems_vllm.mhc_shifted_post_pre``.  It shares argument
+validation and fallback with the generic operator and runs
+``mhc_shifted_post_pre_ascend`` only for ``hc == 4`` when TLE is available.
 """
 
 from __future__ import annotations
+
+import logging
 
 import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.ops.mhc.mhc_shifted_post_pre import _run_mhc_shifted_post_pre
 from flaggems_vllm.runtime.backend._ascend.ops import mhc_pre as _mhc_pre
 from flaggems_vllm.runtime.backend._ascend.ops.mhc_post import (
     _HAS_DSA,
@@ -54,6 +63,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.mhc_post import (
     _pick_block_d,
     tle,
 )
+
+logger = logging.getLogger(__name__)
+
 
 # TLE is required: without ``triton.experimental.tle.dsa`` the host dispatch
 # keeps the generic stages.
@@ -994,4 +1006,63 @@ def mhc_shifted_post_pre_ascend(
     return residual_cur, post_mix, comb_mix, layer_input, next_pre, aux
 
 
-__all__ = ["HAS_ASCEND_TLE", "mhc_shifted_post_pre_ascend"]
+def _ascend_hc4_supported(hc, hidden_size):
+    return hc == 4 and hidden_size > 0 and HAS_ASCEND_TLE
+
+
+def mhc_shifted_post_pre(
+    x,
+    residual,
+    post_layer_mix,
+    comb_res_mix,
+    fn,
+    hc_scale,
+    hc_base,
+    rms_eps,
+    hc_pre_eps,
+    hc_sinkhorn_eps,
+    hc_post_mult_value,
+    sinkhorn_repeat,
+    pre_mix=None,
+    norm_weight=None,
+    norm_eps=1e-6,
+    capture_aux=False,
+    *,
+    stream=None,
+    reduce_results=False,
+):
+    """Registered Ascend entry point for ``flaggems_vllm.mhc_shifted_post_pre``.
+
+    Shares validation, empty-batch handling and the generic fallback with the
+    generic operator; ``hc == 4`` with TLE available runs the Ascend boundary.
+    """
+    logger.debug("GEMS_ASCEND MHC_SHIFTED_POST_PRE")
+    return _run_mhc_shifted_post_pre(
+        mhc_shifted_post_pre_ascend,
+        x,
+        residual,
+        post_layer_mix,
+        comb_res_mix,
+        fn,
+        hc_scale,
+        hc_base,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        pre_mix,
+        norm_weight,
+        norm_eps,
+        capture_aux,
+        stream=stream,
+        reduce_results=reduce_results,
+        vendor_gate=_ascend_hc4_supported,
+    )
+
+
+__all__ = [
+    "HAS_ASCEND_TLE",
+    "mhc_shifted_post_pre",
+    "mhc_shifted_post_pre_ascend",
+]

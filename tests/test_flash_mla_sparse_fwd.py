@@ -16,6 +16,7 @@ import dataclasses
 import inspect
 import math
 import random
+import sys
 from typing import List, Optional, Tuple
 
 import pytest
@@ -143,6 +144,10 @@ class FlashmlaSparseTestKit:
 
         orig_lse = torch.logsumexp(P, dim=-1)
         max_logits = P.max(dim=-1).values
+        # Some torch backends (e.g. KunlunXin P800) reduce an all -inf row to the
+        # most negative finite float instead of -inf, while FlashMLA and the
+        # generic kernel report -inf for a query that attends to no valid key.
+        max_logits = torch.where(orig_lse == float("-inf"), float("-inf"), max_logits)
 
         lse_for_o = FlashmlaSparseTestKit._merge_two_lse(orig_lse, attn_sink, s_q, h_q)
         if not torch.is_inference_mode_enabled():
@@ -357,9 +362,106 @@ class FlashmlaSparseTestKit:
         return q, kv, indices, attn_sink, topk_length
 
 
+# KV rings of the T-Head TLE kernel; pipe is the default (the fixture sets
+# FLAGGEMS_FLASHMLA_SPARSE_PIPE explicitly). On other vendors the switch is
+# ignored and the pipe ring is skipped
+RINGS = ["async", "pipe"]
+
+
+@pytest.fixture(params=RINGS)
+def ring(request, monkeypatch):
+    ring = request.param
+    if ring == "pipe":
+        if flaggems_vllm.vendor_name != "thead":
+            pytest.skip("the tle.pipe ring belongs to the T-Head kernel")
+        from flaggems_vllm.runtime.backend._thead.ops import flashmla_sparse
+
+        if not flashmla_sparse._flash_mla_sparse_tle_enabled("pipe"):
+            pytest.skip("the TLE kernels are disabled or unsupported")
+    monkeypatch.setenv("FLAGGEMS_FLASHMLA_SPARSE_PIPE", "1" if ring == "pipe" else "0")
+    return ring
+
+
+@pytest.mark.flash_mla_sparse_fwd
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "metax" or not torch.cuda.is_available(),
+    reason="MetaX C550 required",
+)
+@pytest.mark.parametrize(
+    "rows,with_sink,with_length",
+    [(1, False, False), (7, True, True)],
+)
+def test_flash_mla_sparse_fwd_metax_hq8_decode(rows, with_sink, with_length):
+    device = flaggems_vllm.device
+    if "c550" not in torch.cuda.get_device_name(device).lower():
+        pytest.skip("MetaX C550 required")
+    from flaggems_vllm.runtime.backend._metax.ops import flash_mla_sparse_fwd
+
+    assert flaggems_vllm.flash_mla_sparse_fwd is flash_mla_sparse_fwd
+    generator = torch.Generator(device).manual_seed(542)
+    q = torch.randn(
+        (rows, 8, 576), device=device, dtype=torch.bfloat16, generator=generator
+    )
+    kv = torch.randn((768, 1, 576), device=device, dtype=q.dtype, generator=generator)
+    indices = torch.randint(
+        kv.shape[0],
+        (rows, 1, 2048),
+        device=device,
+        dtype=torch.int32,
+        generator=generator,
+    )
+    indices[..., 31:64] = -1
+    indices[..., 64] = kv.shape[0]
+    sink = None
+    if with_sink:
+        sink = torch.tensor(
+            [-torch.inf, 1.0, torch.inf, -10.0, 0.0, 3.0, 4.0, 8.0], device=device
+        )
+    length = None
+    if with_length:
+        length = torch.full((rows,), 1541, device=device, dtype=torch.int32)
+        length[1] = 0
+        indices[2].fill_(-1)
+
+    def check(outputs):
+        expected = FlashmlaSparseTestKit.torch_flash_mla_sparse_fwd(
+            rows,
+            kv.shape[0],
+            8,
+            1,
+            576,
+            2048,
+            q.cpu(),
+            kv.cpu(),
+            indices.cpu(),
+            0.0625,
+            512,
+            sink.cpu() if with_sink else None,
+            length.cpu() if with_length else None,
+        )
+        out, maximum, lse = (tensor.cpu() for tensor in outputs)
+        torch.testing.assert_close(out, expected[0], atol=0.01, rtol=0.01)
+        torch.testing.assert_close(maximum, expected[1], atol=1e-4, rtol=1e-5)
+        torch.testing.assert_close(lse, expected[2], atol=1e-4, rtol=1e-5)
+
+    op = flaggems_vllm.flash_mla_sparse_fwd
+    args = q, kv, indices, 0.0625, 512, sink, length
+    check(op(*args))
+    if rows == 7:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = op(*args)
+        q.neg_()
+        length[1] = 75
+        length[-1] = 0
+        indices.copy_(indices.flip(-1))
+        graph.replay()
+        check(output)
+
+
 @pytest.mark.flash_mla_sparse_fwd
 @pytest.mark.parametrize("param", FlashmlaSparseTestKit.get_correctness_test_params())
-def test_flashmla_sparse(param):
+def test_flashmla_sparse(param, ring):
     """Sparse MLA forward propagation test"""
     # Skip FlashMLA unsupported cases
     if param.h_q != 64 and param.h_q != 128:
@@ -425,7 +527,7 @@ def test_flashmla_sparse(param):
 @pytest.mark.parametrize(
     "param", FlashmlaSparseTestKit.get_correctness_test_params_flashmla()
 )
-def test_flash_mla_sparse_flashmla(param: Flashmla_Sparse_Test_Param):
+def test_flash_mla_sparse_flashmla(param: Flashmla_Sparse_Test_Param, ring):
     """Sparse MLA forward propagation test from FlashMLA"""
     # Create input
     q, kv, indices, attn_sink, topk_length = FlashmlaSparseTestKit.make_input_flashmla(
@@ -477,6 +579,194 @@ def test_flash_mla_sparse_flashmla(param: Flashmla_Sparse_Test_Param):
     torch.testing.assert_close(
         your_lse, ref_lse, atol=1e-6, rtol=2.01 / 65536, equal_nan=False
     )
+
+
+def _check_against_torch(q, kv, indices, attn_sink, topk_length, d_v=512):
+    """Run the operator and compare all three outputs with the torch reference."""
+    s_q, h_q, d_qk = q.shape
+    sm_scale = 0.5
+    (
+        ref_output,
+        ref_max_logits,
+        ref_lse,
+    ) = FlashmlaSparseTestKit.torch_flash_mla_sparse_fwd(
+        s_q,
+        kv.shape[0],
+        h_q,
+        1,
+        d_qk,
+        indices.shape[-1],
+        q,
+        kv,
+        indices,
+        sm_scale,
+        d_v,
+        attn_sink,
+        topk_length,
+    )
+    output, max_logits, lse = flaggems_vllm.flash_mla_sparse_fwd(
+        q, kv, indices, sm_scale, d_v, attn_sink, topk_length
+    )
+    torch.testing.assert_close(
+        output, ref_output, atol=8e-4, rtol=3.01 / 128, equal_nan=False
+    )
+    torch.testing.assert_close(
+        max_logits, ref_max_logits, atol=1e-4, rtol=2.01 / 65536, equal_nan=False
+    )
+    torch.testing.assert_close(lse, ref_lse, atol=1e-4, rtol=2.01 / 65536)
+
+
+@pytest.mark.flash_mla_sparse_fwd
+@pytest.mark.parametrize("d_qk", [512, 576])
+@pytest.mark.parametrize("invalid", ["negative", "out_of_range"])
+@pytest.mark.parametrize("have_topk_length", [False, True])
+def test_flash_mla_sparse_leading_block_invalid(d_qk, invalid, have_topk_length):
+    """The first key blocks of every row hold no valid index.
+
+    A kernel that rescales its accumulator against the running max has no max to
+    adopt yet, and must not carry a sentinel into the blocks that follow.
+    """
+    param = Flashmla_Sparse_Test_Param(
+        96,
+        4096,
+        640,
+        h_q=64,
+        d_qk=d_qk,
+        have_attn_sink=True,
+        have_topk_length=have_topk_length,
+    )
+    q, kv, indices, attn_sink, topk_length = FlashmlaSparseTestKit.make_input_flashmla(
+        param
+    )
+    # 64 slots cover the first key block of either d_qk.
+    indices[:, :, :64] = -1 if invalid == "negative" else param.s_kv + 5
+    if topk_length is not None:
+        topk_length.clamp_(min=0, max=640)
+    _check_against_torch(q, kv, indices, attn_sink, topk_length)
+
+
+@pytest.mark.flash_mla_sparse_fwd
+@pytest.mark.parametrize("d_qk", [512, 576])
+def test_flash_mla_sparse_running_max_jump(d_qk):
+    """The first block scores far below every later one.
+
+    Every score in the first block is 0 and every later one is d_qk / 2, so the
+    running max jumps by 256-288 nats (370-415 in base 2) in one step, beyond
+    what f32 holds for exp2 against the stale max. The result must still be
+    the exact softmax, which is a single value.
+    """
+    s_q, s_kv, topk, block = 96, 4096, 640, 64
+    device = flaggems_vllm.device
+    q = torch.ones((s_q, 64, d_qk), dtype=torch.bfloat16, device=device)
+    kv = torch.ones((s_kv, 1, d_qk), dtype=torch.bfloat16, device=device)
+    kv[:block] = 0
+    # Row ids [0, block) are the low-scoring ones and come first in every row;
+    # the rest are drawn from the high-scoring ids.
+    FlashmlaSparseTestKit._init_seed(7)
+    rest = torch.rand(s_q, s_kv - block, device=device).argsort(dim=-1)
+    rest = (rest[:, : topk - block] + block).to(torch.int32)
+    head = torch.arange(block, dtype=torch.int32, device=device).expand(s_q, block)
+    indices = torch.cat([head, rest], dim=-1).view(s_q, 1, topk).contiguous()
+    attn_sink = torch.zeros((64,), dtype=torch.float32, device=device)
+    _check_against_torch(q, kv, indices, attn_sink, None)
+
+
+@pytest.mark.flash_mla_sparse_fwd
+@pytest.mark.parametrize("have_topk_length", [False, True])
+def test_flash_mla_sparse_split_leading_block_invalid(have_topk_length):
+    """Few tokens and a long TOPK split the key blocks over several CTAs.
+
+    Each split starts at its own first block, so a split whose leading block is
+    invalid has to cope the same way a whole row does.
+    """
+    param = Flashmla_Sparse_Test_Param(
+        8,
+        20000,
+        8192,
+        h_q=64,
+        d_qk=512,
+        have_attn_sink=True,
+        have_topk_length=have_topk_length,
+    )
+    q, kv, indices, attn_sink, topk_length = FlashmlaSparseTestKit.make_input_flashmla(
+        param
+    )
+    # Blank out whole stretches so that some splits start on an invalid block.
+    for start in range(0, 8192, 1024):
+        indices[:, :, start : start + 64] = -1
+    _check_against_torch(q, kv, indices, attn_sink, topk_length)
+
+
+@pytest.mark.flash_mla_sparse_fwd
+@pytest.mark.parametrize("d_qk", [512, 576])
+def test_flash_mla_sparse_rows_without_valid_index(d_qk):
+    """Rows with no valid index return O = 0, max_logits = -inf and lse = +inf."""
+    param = Flashmla_Sparse_Test_Param(
+        96, 4096, 640, h_q=64, d_qk=d_qk, have_attn_sink=True
+    )
+    q, kv, indices, attn_sink, _ = FlashmlaSparseTestKit.make_input_flashmla(param)
+    indices[::3] = -1
+    _check_against_torch(q, kv, indices, attn_sink, None)
+
+
+@pytest.mark.flash_mla_sparse_fwd
+@pytest.mark.parametrize("d_qk", [512, 576])
+@pytest.mark.parametrize("s_q", [64, 256])
+def test_flash_mla_sparse_repeated_launch(d_qk, s_q, monkeypatch):
+    """The second call replays the captured launcher and must match the first.
+
+    s_q=64 takes the split path, which replays both the forward and combine
+    kernels; s_q=256 takes the single-launch LDS (512) or register (576) path.
+    """
+    monkeypatch.setattr(
+        sys.modules[__name__], "_flashmla_sparse_counter", _flashmla_sparse_counter
+    )
+    if flaggems_vllm.vendor_name == "hygon":
+        from flaggems_vllm.runtime.backend._hygon.ops import flashmla_sparse
+
+        monkeypatch.setattr(flashmla_sparse, "_LAUNCH_CACHE", {})
+    param = Flashmla_Sparse_Test_Param(
+        s_q, 4096, 640, h_q=64, d_qk=d_qk, have_attn_sink=True
+    )
+    q, kv, indices, attn_sink, topk_length = FlashmlaSparseTestKit.make_input_flashmla(
+        param
+    )
+    args = (q, kv, indices, 0.5, param.d_v, attn_sink, topk_length)
+    first = flaggems_vllm.flash_mla_sparse_fwd(*args)
+    if (
+        flaggems_vllm.vendor_name == "hygon"
+        and flashmla_sparse._raw_stream is not None
+        and flashmla_sparse._replay_allowed()
+    ):
+        assert len(flashmla_sparse._LAUNCH_CACHE) == 1
+        plan = next(iter(flashmla_sparse._LAUNCH_CACHE.values()))
+        assert isinstance(plan, tuple) and plan is not False
+        assert plan[0] is not None
+        assert (plan[1] is not None) == (s_q == 64)
+    second = flaggems_vllm.flash_mla_sparse_fwd(*args)
+    for expected, actual in zip(first, second):
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    _check_against_torch(q, kv, indices, attn_sink, topk_length)
+
+
+@pytest.mark.flash_mla_sparse_fwd
+def test_flash_mla_sparse_tle_fallback(monkeypatch):
+    if flaggems_vllm.vendor_name != "hygon":
+        pytest.skip("Requires Hygon backend")
+    from flaggems_vllm.runtime.backend._hygon.ops import flashmla_sparse
+
+    monkeypatch.setattr(flashmla_sparse, "HAS_TLE", False)
+    monkeypatch.setattr(flashmla_sparse, "_LAUNCH_CACHE", {})
+    monkeypatch.setattr(
+        sys.modules[__name__], "_flashmla_sparse_counter", _flashmla_sparse_counter
+    )
+    param = Flashmla_Sparse_Test_Param(
+        256, 4096, 640, h_q=64, d_qk=512, have_attn_sink=True
+    )
+    q, kv, indices, attn_sink, topk_length = FlashmlaSparseTestKit.make_input_flashmla(
+        param
+    )
+    _check_against_torch(q, kv, indices, attn_sink, topk_length)
 
 
 @pytest.mark.flash_mla_sparse_fwd
@@ -532,6 +822,38 @@ def test_flash_mla_sparse_large_kv_offset(monkeypatch):
             result.fill_(float("nan"))
         graph.replay()
         check(outputs, swapped)
+
+
+@pytest.mark.flash_mla_sparse_fwd
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="requires MetaX C550")
+@pytest.mark.parametrize("num_queries", [1, 128])
+def test_flash_mla_sparse_fwd_metax_c550(num_queries):
+    op = flaggems_vllm.flash_mla_sparse_fwd
+    assert op.supports_metax_c550()
+    device = flaggems_vllm.device
+    generator = torch.Generator(device=device).manual_seed(42)
+    q = torch.randn(
+        (num_queries, 64, 576), dtype=torch.bfloat16, device=device, generator=generator
+    )
+    kv = torch.randn(
+        (512, 1, 576), dtype=torch.bfloat16, device=device, generator=generator
+    )
+    indices = torch.full((num_queries, 1, 2048), -1, dtype=torch.int32, device=device)
+    indices[..., :128] = torch.arange(128, device=device)
+    lengths = torch.full((num_queries,), 65, dtype=torch.int32, device=device)
+    if num_queries > 1:
+        lengths[-1] = 0
+    sinks = torch.linspace(-2, 2, 64, dtype=torch.float32, device=device)
+    scale = 576**-0.5
+    actual = op(q, kv, indices, scale, attn_sink=sinks, topk_length=lengths)
+    expected = FlashmlaSparseTestKit.torch_flash_mla_sparse_fwd(
+        num_queries, 512, 64, 1, 576, 2048, q, kv, indices, scale, 512, sinks, lengths
+    )
+    flaggems_vllm.testing.assert_close(
+        actual[0], expected[0], torch.bfloat16, atol=1e-2
+    )
+    for result, reference in zip(actual[1:], expected[1:]):
+        flaggems_vllm.testing.assert_close(result, reference, torch.float32, atol=1e-4)
 
 
 @pytest.mark.flash_mla_sparse_fwd

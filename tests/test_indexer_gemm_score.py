@@ -39,6 +39,7 @@ _CUDA_AVAILABLE = torch.cuda.is_available()
 _IS_DUAL_VENDOR = (flaggems_vllm.vendor_name == "ascend" and _NPU_AVAILABLE) or (
     flaggems_vllm.vendor_name == "hygon" and _CUDA_AVAILABLE
 )
+DEVICE = "npu" if flaggems_vllm.vendor_name != "enflame" else flaggems_vllm.device
 
 HEAD_DIM = 128
 POOL_BLOCK = 96
@@ -1004,3 +1005,184 @@ def test_indexer_gemm_score_max_pool_len_avoids_host_sync(monkeypatch):
                 *dev_inputs, max_pool_len=host_max_pool_len
             )
         assert_scores_close(actual, expected, f"no-sync:{case_name}")
+
+
+# ---------------------------------------------------------------- enflame
+
+# The enflame implementation predates the Ascend/Hygon v0/v1/v2 operator
+# contract and keeps its own accuracy harness against the matvec reference
+# kernel.  These tests only run on GCU.
+
+ENFLAME_FULL_CASES = (
+    # tokens_per_req, n_req, max_pool, pos_base
+    # ---- production shapes (kernel_details) ----
+    (2048, 4, 6220, 8192),
+    (2048, 1, 6220, 8192),
+    # ---- stress shapes ----
+    (1024, 8, 6220, 8192),
+    (4096, 2, 6220, 16384),
+    (2048, 4, 12440, 8192),
+    (2048, 4, 2049, 8192),
+    (300, 3, 777, 1024),
+    (128, 2, 2048, 4096),
+    (64, 4, 1024, 0),
+    (4, 4, 6220, 8192),
+)
+ENFLAME_CASES = (
+    (ENFLAME_FULL_CASES[0], ENFLAME_FULL_CASES[2], ENFLAME_FULL_CASES[6])
+    if QUICK_MODE
+    else ENFLAME_FULL_CASES
+)
+
+
+def _matvec_reference(qbar, cache, cum_q, seq_lens, bt, positions, kpool=4):
+    """The exact replaced per-token scorer kernel (same module; doubles as
+    the accuracy reference and the perf baseline).  A pure-python loop
+    reference is infeasible at the production shape (8192 x 6220)."""
+    import importlib
+
+    if flaggems_vllm.vendor_name == "enflame":
+        import importlib.util
+        from pathlib import Path
+
+        # The shared reference kernel issues scalar int64 loads, which are
+        # unreliable on GCU; narrow its metadata (the op under test accepts the
+        # original int64 tensors and does the same internally).
+        cum_q = cum_q.to(torch.int32)
+        seq_lens = seq_lens.to(torch.int32)
+        positions = positions.to(torch.int32)
+        _ref_path = (
+            Path(__file__).resolve().parents[1]
+            / "src/flaggems_vllm/runtime/backend/_enflame/ops/indexer_gemm_score.py"
+        )
+        _spec = importlib.util.spec_from_file_location(
+            "_enflame_ref_indexer_gemm_score", _ref_path
+        )
+        m = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(m)
+    else:
+        m = importlib.import_module(
+            "flaggems_vllm.runtime.backend._ascend.ops.indexer_gemm_score"
+        )
+
+    num_tokens, head_dim = qbar.shape
+    max_pool = int(seq_lens.max().item())
+    num_reqs = cum_q.shape[0]
+    out = torch.full(
+        (num_tokens, max_pool), float("-inf"), dtype=torch.float32, device=qbar.device
+    )
+    num_chunks = (max_pool + m.TRITON_POOL_CHUNK_SIZE - 1) // m.TRITON_POOL_CHUNK_SIZE
+    m._glm5_next_lightning_indexer_score_kernel[(num_tokens, num_chunks)](
+        qbar,
+        cache,
+        cum_q,
+        seq_lens,
+        bt,
+        positions,
+        out,
+        0,
+        max_pool,
+        num_reqs,
+        cache.shape[0],
+        cache.stride(0),
+        cache.stride(1),
+        cache.stride(3),
+        bt.stride(0),
+        bt.stride(1),
+        cache.shape[1],
+        m._next_power_of_2(max(1, num_reqs)),
+        head_dim,
+        kpool,
+        m.TRITON_POOL_CHUNK_SIZE,
+        m.TRITON_POOL_SUBTILE_SIZE,
+    )
+    return out
+
+
+def _assert_single(tokens_per_req, n_req, max_pool, pos_base):
+    """The actual parity assertions; executed in a fresh interpreter per case."""
+    qbar, cache, cum_q, seq_lens, bt, positions = build_inputs(
+        tokens_per_req, n_req, max_pool, pos_base, device=DEVICE
+    )
+    expected = _matvec_reference(qbar, cache, cum_q, seq_lens, bt, positions)
+    actual = flaggems_vllm.indexer_gemm_score(
+        qbar, cache, cum_q, seq_lens, bt, positions
+    )
+    if flaggems_vllm.vendor_name == "enflame":
+        torch.gcu.synchronize()
+    else:
+        torch.npu.synchronize()
+    # -inf mask must match exactly (visibility window)
+    assert torch.equal(actual == float("-inf"), expected == float("-inf"))
+    m = expected != float("-inf")
+    if m.any():
+        # finite cells are reduction-order dependent; require top-64 sets to agree
+        topk = min(64, int(m.sum(dim=1).max()))
+        if topk > 0:
+            i1 = torch.topk(expected, topk, dim=1).indices
+            i2 = torch.topk(actual, topk, dim=1).indices
+            s1 = torch.sort(i1, dim=1).values
+            s2 = torch.sort(i2, dim=1).values
+            inter = (s1[:, :, None] == s2[:, None, :]).any(-1).sum(1)
+            flips = (topk - inter).clamp_min(0)
+            assert (
+                int(flips.max()) <= 1
+            ), f"topk set mismatch: min inter {int(inter.min())}"
+        torch.testing.assert_close(actual[m], expected[m], rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.indexer_gemm_score
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "enflame",
+    reason="the enflame scorer harness runs on GCU",
+)
+@pytest.mark.parametrize("tokens_per_req,n_req,max_pool,pos_base", ENFLAME_CASES)
+def test_indexer_gemm_score_enflame_accuracy(tokens_per_req, n_req, max_pool, pos_base):
+    """In-process by default; set FGEMMS_SUBPROCESS=1 for per-case isolation."""
+    import os
+
+    if not os.environ.get("FGEMMS_SUBPROCESS"):
+        _assert_single(tokens_per_req, n_req, max_pool, pos_base)
+        return
+
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo_root = str(Path(__file__).resolve().parents[1])
+    code = (
+        "import sys, types;"
+        "import triton.experimental as _te;"
+        "_m = types.ModuleType('triton.experimental.tle');"
+        "_l = types.ModuleType('triton.experimental.tle.language');"
+        "_m.language = _l;"
+        "sys.modules['triton.experimental.tle'] = _m;"
+        "sys.modules['triton.experimental.tle.language'] = _l;"
+        "_te.tle = _m;"
+        "from tests.test_indexer_gemm_score import _assert_single;"
+        "_assert_single(*(int(x) for x in sys.argv[1:]))"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [repo_root, os.path.join(repo_root, "src")]
+        + [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+    )
+    r = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            code,
+            str(tokens_per_req),
+            str(n_req),
+            str(max_pool),
+            str(pos_base),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        env=env,
+        cwd=repo_root,
+    )
+    assert (
+        r.returncode == 0
+    ), f"case ({tokens_per_req},{n_req},{max_pool},{pos_base}) failed:\n{r.stderr[-800:]}"

@@ -5,6 +5,7 @@
 from flaggems_vllm.ops.FLA.bwd_preprocess import parallel_attn_bwd_preprocess
 from flaggems_vllm.ops.FLA.chunk import chunk_gated_delta_rule_fwd
 from flaggems_vllm.ops.FLA.chunk_gdn2 import chunk_gdn2
+from flaggems_vllm.ops.FLA.chunk_gla_fwd_o_gk import chunk_gla_fwd_o_gk
 from flaggems_vllm.ops.FLA.chunk_kda import (
     chunk_kda,
     chunk_kda_fwd,
@@ -13,6 +14,7 @@ from flaggems_vllm.ops.FLA.chunk_kda import (
     fused_kda_gate,
     fused_kda_gate_beta,
 )
+from flaggems_vllm.ops.FLA.chunk_kda_fwd_intra import chunk_kda_fwd_intra
 from flaggems_vllm.ops.FLA.chunk_kda_intra_token_parallel import (
     chunk_kda_fwd_intra_token_parallel,
 )
@@ -48,8 +50,10 @@ __all__ = [
     "autotune_cache_kwargs",
     "chunk_gated_delta_rule_fwd",
     "chunk_gdn2",
+    "chunk_gla_fwd_o_gk",
     "chunk_kda",
     "chunk_kda_fwd",
+    "chunk_kda_fwd_intra",
     "chunk_kda_fwd_with_cumulative_g",
     "chunk_kda_fwd_intra_token_parallel",
     "chunk_kda_scaled_dot_kkt_fwd",
@@ -151,6 +155,7 @@ elif _runtime.device.vendor_name == "mthreads":
         fused_recurrent_kda_fwd,
         fused_recurrent_kda_packed_decode,
         fused_sigmoid_gating_delta_rule_update,
+        recompute_w_u_fwd,
     )
     from flaggems_vllm.runtime.backend._mthreads.FLA.chunk_kda import (  # noqa: F811
         chunk_kda_fwd,

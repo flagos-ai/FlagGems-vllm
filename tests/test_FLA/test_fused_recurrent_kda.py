@@ -336,6 +336,16 @@ def test_fused_recurrent_kda_matches_vllm_ascend(case, dtype):
     reason = baseline_fused_recurrent_kda.unsupported_reason({"case": case}, dtype)
     if reason is not None:
         pytest.skip(f"vendor API does not express this case: {reason}")
+    if (
+        gems.vendor_name == "enflame"
+        and case.inplace
+        and case.key_dim > 1
+        and any(length > 1 for length in case.lengths)
+    ):
+        pytest.skip(
+            "enflame: native vLLM fused_recurrent_kda miscompiles its "
+            "loop-carried state for multi-token in-place sequences"
+        )
     data = build(case, dtype, gems.device, True)
     native_out = None
     rejected = []
@@ -348,6 +358,13 @@ def test_fused_recurrent_kda_matches_vllm_ascend(case, dtype):
             native_out = candidate(**attempt)
         except (NotImplementedError, ValueError, RuntimeError) as exc:
             rejected.append(str(exc))
+            continue
+        except Exception as exc:
+            if gems.vendor_name != "enflame":
+                raise
+            rejected.append(
+                f"enflame native JIT compile failure: {str(exc).splitlines()[0]}"
+            )
             continue
         break
     if native_out is None:

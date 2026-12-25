@@ -40,6 +40,7 @@ and a rewritten tile that is not a config field cannot be persisted, which is
 how ``mhc_rms_norm`` breaks for non-power-of-two hidden sizes.
 """
 
+import logging
 import weakref
 
 import torch
@@ -49,6 +50,9 @@ import triton.language as tl
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.mhc.mhc_post import MixLayout, mhc_post
 from flaggems_vllm.utils import libentry, libtuner
+
+logger = logging.getLogger(__name__)
+
 
 _FN_BF16_CACHE: dict = {}
 
@@ -409,6 +413,117 @@ def _mhc_shifted_project(a_flat, fn_bf16_t, num_tokens, mix_size):
     return out, ssq
 
 
+def _run_mhc_shifted_post_pre(
+    vendor_impl,
+    x,
+    residual,
+    post_layer_mix,
+    comb_res_mix,
+    fn,
+    hc_scale,
+    hc_base,
+    rms_eps,
+    hc_pre_eps,
+    hc_sinkhorn_eps,
+    hc_post_mult_value,
+    sinkhorn_repeat,
+    pre_mix=None,
+    norm_weight=None,
+    norm_eps=1e-6,
+    capture_aux=False,
+    *,
+    stream=None,
+    reduce_results=False,
+    vendor_gate=None,
+):
+    """Validate the public ABI and route hc=4 shapes to a vendor backend.
+
+    ``vendor_impl`` is the vendor's validated-argument entry point, or ``None``
+    for the generic path.  ``vendor_gate(hc, hidden_size)`` decides whether the
+    vendor backend accepts the shape; when omitted, only ``hc == 4`` is routed
+    to it.  Every other shape runs the generic stages.
+    """
+    if reduce_results:
+        raise NotImplementedError(
+            "mHC shifted post/pre does not perform the tensor-parallel "
+            "all-reduce; reduce x before the call or keep vLLM's overlap path"
+        )
+    num_tokens, hc, hidden_size, mix_size = _check_common(
+        x,
+        residual,
+        post_layer_mix,
+        comb_res_mix,
+        fn,
+        hc_scale,
+        hc_base,
+        pre_mix,
+        norm_weight,
+        sinkhorn_repeat,
+        norm_eps,
+    )
+    device = residual.device
+
+    if num_tokens == 0:
+        empty_aux = residual.new_empty(0, hidden_size)
+        return (
+            torch.empty((0, hc, hidden_size), dtype=torch.bfloat16, device=device),
+            torch.empty((0, hc, 1), dtype=torch.float32, device=device),
+            torch.empty((0, hc, hc), dtype=torch.float32, device=device),
+            torch.empty((0, hidden_size), dtype=torch.bfloat16, device=device),
+            torch.empty((0, hc), dtype=torch.float32, device=device),
+            empty_aux,
+        )
+
+    if vendor_impl is not None and (
+        vendor_gate(hc, hidden_size) if vendor_gate is not None else hc == 4
+    ):
+        return vendor_impl(
+            x,
+            residual,
+            post_layer_mix,
+            comb_res_mix,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            pre_mix,
+            norm_weight,
+            norm_eps,
+            capture_aux,
+            num_tokens,
+            hc,
+            hidden_size,
+            mix_size,
+        )
+
+    return _mhc_shifted_post_pre_generic(
+        x,
+        residual,
+        post_layer_mix,
+        comb_res_mix,
+        fn,
+        hc_scale,
+        hc_base,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        pre_mix,
+        norm_weight,
+        norm_eps,
+        capture_aux,
+        num_tokens,
+        hc,
+        hidden_size,
+        mix_size,
+    )
+
+
 def mhc_shifted_post_pre(
     x,
     residual,
@@ -467,12 +582,9 @@ def mhc_shifted_post_pre(
         ``(N, hc, hc) fp32``, ``(N, H) bf16``, ``(N, hc) fp32`` and either
         ``(N, H) bf16`` (``capture_aux``) or an empty ``(0, H)`` tensor.
     """
-    if reduce_results:
-        raise NotImplementedError(
-            "mHC shifted post/pre does not perform the tensor-parallel "
-            "all-reduce; reduce x before the call or keep vLLM's overlap path"
-        )
-    num_tokens, hc, hidden_size, mix_size = _check_common(
+    logger.debug("GEMS MHC_SHIFTED_POST_PRE")
+    return _run_mhc_shifted_post_pre(
+        None,
         x,
         residual,
         post_layer_mix,
@@ -480,185 +592,44 @@ def mhc_shifted_post_pre(
         fn,
         hc_scale,
         hc_base,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
         pre_mix,
         norm_weight,
-        sinkhorn_repeat,
         norm_eps,
+        capture_aux,
+        stream=stream,
+        reduce_results=reduce_results,
     )
+
+
+def _mhc_shifted_post_pre_generic(
+    x,
+    residual,
+    post_layer_mix,
+    comb_res_mix,
+    fn,
+    hc_scale,
+    hc_base,
+    rms_eps,
+    hc_pre_eps,
+    hc_sinkhorn_eps,
+    hc_post_mult_value,
+    sinkhorn_repeat,
+    pre_mix,
+    norm_weight,
+    norm_eps,
+    capture_aux,
+    num_tokens,
+    hc,
+    hidden_size,
+    mix_size,
+):
+    """Fully generic stages shared by every backend and non-hc=4 shape."""
     device = residual.device
-
-    if num_tokens == 0:
-        empty_aux = residual.new_empty(0, hidden_size)
-        return (
-            torch.empty((0, hc, hidden_size), dtype=torch.bfloat16, device=device),
-            torch.empty((0, hc, 1), dtype=torch.float32, device=device),
-            torch.empty((0, hc, hc), dtype=torch.float32, device=device),
-            torch.empty((0, hidden_size), dtype=torch.bfloat16, device=device),
-            torch.empty((0, hc), dtype=torch.float32, device=device),
-            empty_aux,
-        )
-
-    # PPU (T-Head) hc=4 boundary: fuse post with the collapse and the row sum
-    # of squares, then run a split-K project plus a combined reduce/coefficient
-    # kernel.  hc != 4 keeps the fully generic stages below.
-    if hc == 4 and runtime.device.vendor_name == "thead":
-        from flaggems_vllm.runtime.backend._thead.ops.mhc_shifted_post_pre import (
-            mhc_shifted_post_pre_thead,
-        )
-
-        return mhc_shifted_post_pre_thead(
-            x,
-            residual,
-            post_layer_mix,
-            comb_res_mix,
-            fn,
-            hc_scale,
-            hc_base,
-            rms_eps,
-            hc_pre_eps,
-            hc_sinkhorn_eps,
-            hc_post_mult_value,
-            sinkhorn_repeat,
-            pre_mix,
-            norm_weight,
-            norm_eps,
-            capture_aux,
-            num_tokens,
-            hc,
-            hidden_size,
-            mix_size,
-        )
-
-    # MetaX C550 hc=4 boundary: fuse post with the collapse, the row sum of
-    # squares and (for small batches) the norm, then fuse the project
-    # reduction with the coefficient epilogue.  hc != 4 keeps the fully
-    # generic stages below.
-    if hc == 4 and runtime.device.vendor_name == "metax":
-        from flaggems_vllm.runtime.backend._metax.ops.mhc_shifted_post_pre import (
-            mhc_shifted_post_pre_metax,
-        )
-
-        return mhc_shifted_post_pre_metax(
-            x,
-            residual,
-            post_layer_mix,
-            comb_res_mix,
-            fn,
-            hc_scale,
-            hc_base,
-            rms_eps,
-            hc_pre_eps,
-            hc_sinkhorn_eps,
-            hc_post_mult_value,
-            sinkhorn_repeat,
-            pre_mix,
-            norm_weight,
-            norm_eps,
-            capture_aux,
-            num_tokens,
-            hc,
-            hidden_size,
-            mix_size,
-        )
-
-    # MThreads (MUSA) hc=4 boundary: fuse post, collapse, row sum of squares
-    # and (for narrow rows) the norm into one token kernel, then run a packed
-    # split-K project plus one fused reduce/coefficient launch.  hc != 4 keeps
-    # the fully generic stages below.
-    if hc == 4 and runtime.device.vendor_name == "mthreads":
-        from flaggems_vllm.runtime.backend._mthreads.ops.mhc_shifted_post_pre import (
-            mhc_shifted_post_pre_mthreads,
-        )
-
-        return mhc_shifted_post_pre_mthreads(
-            x,
-            residual,
-            post_layer_mix,
-            comb_res_mix,
-            fn,
-            hc_scale,
-            hc_base,
-            rms_eps,
-            hc_pre_eps,
-            hc_sinkhorn_eps,
-            hc_post_mult_value,
-            sinkhorn_repeat,
-            pre_mix,
-            norm_weight,
-            norm_eps,
-            capture_aux,
-            num_tokens,
-            hc,
-            hidden_size,
-            mix_size,
-        )
-
-    # Hygon (gfx93x DCU) hc=4 boundary: fuse post with the collapse and the row
-    # sum of squares, then run a split-K project plus a combined
-    # reduce/coefficient kernel.  Decode-sized batches fold the projection and
-    # the coefficients into the token kernel and need only one launch.
-    # hc != 4 keeps the fully generic stages below.
-    if hc == 4 and runtime.device.vendor_name == "hygon":
-        from flaggems_vllm.runtime.backend._hygon.ops.mhc_shifted_post_pre import (
-            mhc_shifted_post_pre_hygon,
-        )
-
-        return mhc_shifted_post_pre_hygon(
-            x,
-            residual,
-            post_layer_mix,
-            comb_res_mix,
-            fn,
-            hc_scale,
-            hc_base,
-            rms_eps,
-            hc_pre_eps,
-            hc_sinkhorn_eps,
-            hc_post_mult_value,
-            sinkhorn_repeat,
-            pre_mix,
-            norm_weight,
-            norm_eps,
-            capture_aux,
-            num_tokens,
-            hc,
-            hidden_size,
-            mix_size,
-        )
-
-    # Ascend NPU hc=4 boundary: persistent TLE post, AB-swapped TLE
-    # projection, vectorised gate/Sinkhorn coefficients and a token-tiled
-    # collapse.  Without the TLE surface (stock Triton) the generic stages
-    # below stay in charge.
-    if hc == 4 and hidden_size > 0 and runtime.device.vendor_name == "ascend":
-        from flaggems_vllm.runtime.backend._ascend.ops.mhc_shifted_post_pre import (
-            HAS_ASCEND_TLE,
-            mhc_shifted_post_pre_ascend,
-        )
-
-        if HAS_ASCEND_TLE:
-            return mhc_shifted_post_pre_ascend(
-                x,
-                residual,
-                post_layer_mix,
-                comb_res_mix,
-                fn,
-                hc_scale,
-                hc_base,
-                rms_eps,
-                hc_pre_eps,
-                hc_sinkhorn_eps,
-                hc_post_mult_value,
-                sinkhorn_repeat,
-                pre_mix,
-                norm_weight,
-                norm_eps,
-                capture_aux,
-                num_tokens,
-                hc,
-                hidden_size,
-                mix_size,
-            )
 
     # (1) post, with the coefficients the previous boundary produced.  The
     # comb layout is vLLM's, which is mhc_post's TRANSPOSED default.
