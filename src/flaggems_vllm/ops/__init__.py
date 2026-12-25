@@ -89,6 +89,7 @@ from flaggems_vllm.ops.watermark import draft_watermarking_mask
 from flaggems_vllm.ops.DSA.bin_topk import bucket_sort_topk
 from flaggems_vllm.ops.FLA import (
     chunk_gated_delta_rule_fwd,
+    chunk_gla_fwd_o_gk,
     chunk_kda,
     chunk_kda_fwd,
     chunk_kda_fwd_with_cumulative_g,
@@ -108,6 +109,7 @@ from flaggems_vllm.ops.FLA import (
 from flaggems_vllm.ops.dsv41_o_proj import dsv41_o_proj
 from flaggems_vllm.ops.gate_sigmoid_mul import gate_sigmoid_mul
 from flaggems_vllm.ops.gdn_w8a16 import gdn_w8a16
+from flaggems_vllm.ops.gptq_shuffle import gptq_shuffle
 from flaggems_vllm.ops.gumbel_sample import gumbel_sample
 from flaggems_vllm.ops.attention import (
     flash_attention_forward,
@@ -141,6 +143,7 @@ from flaggems_vllm.ops.fp8_fp4_paged_mqa_logits_graph import (
     fp8_fp4_paged_mqa_logits_graph,
 )
 from flaggems_vllm.ops.from_logits import from_logits
+from flaggems_vllm.ops.ngram_compute_n_gram_ids import ngram_compute_n_gram_ids
 from flaggems_vllm.ops.gather_block_tables import gather_block_tables
 from flaggems_vllm.ops.fused_add_rms_norm import fused_add_rms_norm
 from flaggems_vllm.ops.fused_q import fused_q
@@ -187,6 +190,7 @@ from flaggems_vllm.ops.gemma4_fused_routing_kernel_triton import (
     gemma4_fused_routing_kernel_triton,
 )
 from flaggems_vllm.ops.gemma_rms_norm import gemma_rms_norm
+from flaggems_vllm.ops.get_mla_metadata import get_mla_metadata
 from flaggems_vllm.ops.input_batch import get_num_sampled_and_rejected
 from flaggems_vllm.ops.grouped_topk import grouped_topk
 from flaggems_vllm.ops.hc_expand import hc_expand
@@ -198,7 +202,6 @@ from flaggems_vllm.ops.logprob import compute_topk_scores
 from flaggems_vllm.ops.lora_expand import lora_expand
 from flaggems_vllm.ops.ihc import (
     ihc_post,
-    ihc_post_ref,
     triton_ihc_post,
     ihc_pre,
     triton_ihc_pre,
@@ -263,6 +266,9 @@ from flaggems_vllm.ops.moe_sum import moe_sum
 from flaggems_vllm.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.ops.mrope import mrope
 from flaggems_vllm.ops.mul import mul, mul_
+from flaggems_vllm.ops.muse_spark_mul_tanh_soft_cap import (
+    muse_spark_mul_tanh_soft_cap,
+)
 from flaggems_vllm.ops.mv import mv
 from flaggems_vllm.ops.outer import outer
 from flaggems_vllm.ops.pack_seq import pack_seq_triton
@@ -285,6 +291,9 @@ from flaggems_vllm.ops.reshape_and_cache import reshape_and_cache
 from flaggems_vllm.ops.reshape_and_cache_flash import reshape_and_cache_flash
 from flaggems_vllm.ops.reshape_and_cache_flash_strided import (
     reshape_and_cache_flash_strided,
+)
+from flaggems_vllm.ops.rms_norm_dynamic_per_token_quant import (
+    rms_norm_dynamic_per_token_quant,
 )
 from flaggems_vllm.ops.triton_reshape_and_cache_flash import (
     triton_reshape_and_cache_flash,
@@ -431,6 +440,7 @@ __all__ = [
     "causal_conv1d_update",
     "chunk_gated_delta_rule",
     "chunk_gated_delta_rule_fwd",
+    "chunk_gla_fwd_o_gk",
     "chunk_kda",
     "chunk_kda_fwd",
     "chunk_kda_fwd_h",
@@ -535,8 +545,10 @@ __all__ = [
     "gemma4_fused_routing_kernel_triton",
     "gemma_rms_norm",
     "GemmReduceScatterConfig",
+    "get_mla_metadata",
     "get_moe_permute_scratch",
     "get_num_sampled_and_rejected",
+    "gptq_shuffle",
     "grouped_gemma_rmsnorm",
     "grouped_topk",
     "gumbel_sample",
@@ -551,7 +563,6 @@ __all__ = [
     "hc_silu",
     "hc_split_sinkhorn",
     "ihc_post",
-    "ihc_post_ref",
     "ihc_pre",
     "indexer_k_quant_and_cache",
     "insert_context_kv",
@@ -594,7 +605,9 @@ __all__ = [
     "mrope",
     "mul",
     "mul_",
+    "muse_spark_mul_tanh_soft_cap",
     "mv",
+    "ngram_compute_n_gram_ids",
     "NULL_BLOCK_ID",
     "outer",
     "pack_seq_triton",
@@ -645,6 +658,7 @@ __all__ = [
     "reshape_and_cache",
     "reshape_and_cache_flash",
     "reshape_and_cache_flash_strided",
+    "rms_norm_dynamic_per_token_quant",
     "router_gemm",
     "run_kda_projection_overlap",
     "rwkv_ka_fusion",
@@ -738,6 +752,11 @@ elif _runtime.device.vendor_name == "thead":
         "w8a8_block_int8_bmm",
     ]
 
+elif _runtime.device.vendor_name == "mthreads":
+    from flaggems_vllm.runtime.backend._mthreads.ops import megapreattention
+
+    __all__.append("megapreattention")
+
 if _runtime.device.vendor_name == "metax":
 
     def flash_attn_varlen_func_w8a8_int8(*args, **kwargs):  # noqa: F811
@@ -797,7 +816,10 @@ elif (
 ):
     from flaggems_vllm.runtime.backend._nvidia.hopper import ops as _lightning_ops
 
-if hasattr(_lightning_ops, "lightning_attention_decode"):
+if hasattr(_lightning_ops, "lightning_attention"):
     lightning_attention = _lightning_ops.lightning_attention
-    lightning_attention_decode = _lightning_ops.lightning_attention_decode
-    __all__ += ["lightning_attention", "lightning_attention_decode"]
+    __all__.append("lightning_attention")
+
+if hasattr(_lightning_ops, "linear_decode_forward"):
+    linear_decode_forward = _lightning_ops.linear_decode_forward
+    __all__.append("linear_decode_forward")

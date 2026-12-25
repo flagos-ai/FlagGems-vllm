@@ -20,6 +20,7 @@ import torch.nn.functional as F
 import flaggems_vllm
 from flaggems_vllm import fused_kda_gate
 
+from . import accuracy_utils as utils
 from .conftest import QUICK_MODE
 
 DTYPES = [torch.float16, torch.float32]
@@ -27,24 +28,43 @@ if flaggems_vllm.runtime.device.support_bf16:
     DTYPES.append(torch.bfloat16)
 if flaggems_vllm.runtime.device.support_fp64:
     DTYPES.append(torch.float64)
-SHAPES = [(1, 8, 64), (37, 3, 80), (129, 16, 128)]
+MODEL_DTYPE = torch.bfloat16 if torch.bfloat16 in DTYPES else torch.float16
+GATE_OPTIONS = [(False, False), (False, True), (True, False), (True, True)]
+# Check every supported dtype and gate/bias combination on small and
+# non-power-of-two head dimensions. Sweep the model token lengths in BF16
+# to avoid repeatedly tuning the same workload for unrelated dtypes.
+GATE_CASES = [
+    (shape, dtype, safe_gate, has_bias)
+    for shape in [(1, 8, 64), (37, 3, 80)]
+    for dtype in DTYPES
+    for safe_gate, has_bias in GATE_OPTIONS
+]
+GATE_CASES += [
+    ((129, 16, 128), MODEL_DTYPE, safe_gate, has_bias)
+    for safe_gate, has_bias in GATE_OPTIONS
+]
 if not QUICK_MODE:
-    SHAPES += [
-        (2, 16, 128),
-        (128, 16, 128),
-        (257, 16, 128),
-        (1025, 16, 128),
-        (2049, 16, 128),
+    GATE_CASES += [
+        ((tokens, 16, 128), MODEL_DTYPE, True, True)
+        for tokens in (1, 2, 128, 257, 1024, 1025, 2048)
+    ]
+    # Cross the tiled-kernel threshold in every dtype, with all gate and
+    # bias combinations covered by the model dtype.
+    GATE_CASES += [((2049, 16, 128), dtype, True, True) for dtype in DTYPES]
+    GATE_CASES += [
+        ((2049, 16, 128), MODEL_DTYPE, safe_gate, has_bias)
+        for safe_gate, has_bias in GATE_OPTIONS
+        if (safe_gate, has_bias) != (True, True)
     ]
 
 
 def reference(
     g, A, D, bias=None, beta=1.0, threshold=20.0, safe_gate=False, lower_bound=-5.0
 ):
-    x = g.cpu().float().reshape(-1, A.numel(), D)
+    x = utils.to_reference(g).float().reshape(-1, A.numel(), D)
     if bias is not None:
-        x = x + bias.cpu().float().reshape(A.numel(), D)
-    scale = A.cpu().float().reshape(-1, 1).exp()
+        x = x + utils.to_reference(bias).float().reshape(A.numel(), D)
+    scale = utils.to_reference(A).float().reshape(-1, 1).exp()
     if safe_gate:
         lower = -5.0 if lower_bound is None else lower_bound
         y = lower * torch.sigmoid(scale * x)
@@ -58,17 +78,13 @@ def check(g, A, D, bias=None, **kwargs):
     actual = fused_kda_gate(g, A, D, bias, **kwargs)
     assert actual.shape == expected.shape
     assert actual.dtype == torch.float32 and actual.device == g.device
-    torch.testing.assert_close(
-        actual.cpu(), expected, rtol=1e-4, atol=1e-5, equal_nan=True
+    utils.gems_assert_close(
+        actual, expected, torch.float32, rtol=1e-4, atol=1e-5, equal_nan=True
     )
 
 
 @pytest.mark.fused_kda_gate
-@pytest.mark.parametrize("shape", SHAPES)
-@pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize(
-    "safe_gate,has_bias", [(False, False), (False, True), (True, False), (True, True)]
-)
+@pytest.mark.parametrize("shape,dtype,safe_gate,has_bias", GATE_CASES)
 def test_fused_kda_gate(shape, dtype, safe_gate, has_bias):
     T, H, D = shape
     torch.manual_seed(42)
@@ -122,7 +138,7 @@ def test_scalar_parameters(beta, threshold, safe_gate, lower_bound):
         lower_bound=lower_bound,
     )
     actual = fused_kda_gate(g, A, 8, None, beta, threshold, safe_gate, lower_bound)
-    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-4, atol=1e-5)
+    utils.gems_assert_close(actual, expected, torch.float32, rtol=1e-4, atol=1e-5)
 
 
 @pytest.mark.fused_kda_gate
@@ -203,7 +219,7 @@ def test_fla_gate_semantics(lower_bound, split_channels, heads):
     ):
         assert result.shape == (2, 3, heads, D)
         assert result.dtype == torch.float32 and result.device == g.device
-        torch.testing.assert_close(result.cpu(), expected, rtol=1e-4, atol=1e-5)
+        utils.gems_assert_close(result, expected, torch.float32, rtol=1e-4, atol=1e-5)
     if lower_bound is None:
         result = fused_kda_gate(value, A, D, bias, beta, threshold)
-        torch.testing.assert_close(result.cpu(), expected, rtol=1e-4, atol=1e-5)
+        utils.gems_assert_close(result, expected, torch.float32, rtol=1e-4, atol=1e-5)

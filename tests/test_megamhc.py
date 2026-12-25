@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MegaMHC tests for NVIDIA Hopper, Ascend, Enflame, Hygon gfx936, and T-Head."""
+"""MegaMHC tests for NVIDIA Hopper, Ascend, Enflame, Hygon gfx936, MThreads MP31, and T-Head."""
 
 from __future__ import annotations
 
@@ -60,6 +60,8 @@ from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megamhc.tle.dispatch impo
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
 pytestmark = pytest.mark.megamhc
+CORE_TOKENS = (1, 24, 64, 128, 512, 1028, 2048, 3076, 16384)
+COMPREHENSIVE_TOKENS = (*GRAPH_TOKENS, *EAGER_TOKENS)
 
 
 def _is_hopper() -> bool:
@@ -86,13 +88,13 @@ def test_megamhc_is_exported_on_hopper():
     assert flaggems_vllm.mega_mhc is hopper_megamhc.mega_mhc
 
 
-def _make_inputs(tokens: int):
-    generator = torch.Generator(device="cuda").manual_seed(20261111 + tokens)
+def _make_inputs(tokens: int, device="cuda"):
+    generator = torch.Generator(device=device).manual_seed(20261111 + tokens)
 
     def randn(shape, dtype):
-        return torch.randn(shape, dtype=dtype, device="cuda", generator=generator)
+        return torch.randn(shape, dtype=dtype, device=device, generator=generator)
 
-    comb = torch.rand((tokens, 4, 4), device="cuda", generator=generator)
+    comb = torch.rand((tokens, 4, 4), device=device, generator=generator)
     for _ in range(3):
         comb /= comb.sum(-1, keepdim=True)
         comb /= comb.sum(-2, keepdim=True)
@@ -115,12 +117,16 @@ def _reference(inputs):
     new_residual = x.float().unsqueeze(1) * post
     new_residual += torch.einsum("tij,tih->tjh", inputs["comb"], residual.float())
     new_residual = new_residual.bfloat16()
-    old_allow_tf32 = torch.backends.cuda.matmul.allow_tf32
-    torch.backends.cuda.matmul.allow_tf32 = False
+    backend = getattr(torch.backends, x.device.type, None)
+    matmul = getattr(backend, "matmul", None)
+    old_allow_tf32 = getattr(matmul, "allow_tf32", None)
+    if old_allow_tf32 is not None:
+        matmul.allow_tf32 = False
     try:
         mixes = new_residual.flatten(1).float() @ inputs["fn"].mT
     finally:
-        torch.backends.cuda.matmul.allow_tf32 = old_allow_tf32
+        if old_allow_tf32 is not None:
+            matmul.allow_tf32 = old_allow_tf32
     mixes *= torch.rsqrt(
         new_residual.float().square().sum((1, 2)) / (4 * 4096) + 1e-6
     ).unsqueeze(1)
@@ -157,7 +163,7 @@ def _relative_diff(actual, expected):
     return float(1.0 - 2.0 * (actual * expected).sum() / denominator)
 
 
-def _run_gpu_case(inputs, context):
+def _run_gpu_case(inputs, context, *, out=None, n_splits=1):
     return flaggems_vllm.mega_mhc(
         inputs["x"],
         inputs["residual"],
@@ -171,20 +177,29 @@ def _run_gpu_case(inputs, context):
         1e-6,
         2.0,
         20,
-        1,
+        n_splits,
         1,
         inputs["norm"],
         1e-6,
         context=context,
+        out=out,
     )
 
 
 def _assert_gpu_outputs(actual, expected):
-    for result, reference in zip(actual, expected, strict=True):
+    tolerances = (2e-2, 2e-2, 3e-2, 3e-2)
+    for result, reference, tol in zip(actual, expected, tolerances, strict=True):
         assert result.shape == reference.shape
         assert result.dtype == reference.dtype
+        assert result.device == reference.device
         assert torch.isfinite(result).all()
-        assert _relative_diff(result, reference) < 5e-5
+        if result.device.type == "musa":
+            assert result.is_contiguous()
+            torch.testing.assert_close(
+                result.float(), reference.float(), atol=tol, rtol=tol
+            )
+        else:
+            assert _relative_diff(result, reference) < 5e-5
 
 
 @pytest.mark.megamhc
@@ -279,6 +294,176 @@ def test_megamhc_independent_eager_streams(pytestconfig):
     for (stream, inputs, _), actual in zip(reversed(cases), outputs, strict=True):
         with torch.cuda.stream(stream):
             _assert_gpu_outputs(actual, _reference(inputs))
+
+
+def _require_mp31():
+    if flaggems_vllm.vendor_name != "mthreads":
+        pytest.skip("MegaMHC test requires MThreads")
+    if not hasattr(torch, "musa") or not torch.musa.is_available():
+        pytest.skip("MegaMHC test requires a MUSA device")
+    device = torch.device("musa", torch.musa.current_device())
+    if torch.musa.get_device_capability(device) != (3, 1):
+        pytest.skip("MegaMHC requires MP31")
+    return device
+
+
+def _capture_musa_graph(call, stream, calls=1):
+    call()
+    stream.synchronize()
+    graph = torch.musa.MUSAGraph()
+    with torch.musa.graph(graph, stream=stream):
+        for _ in range(calls):
+            outputs = call()
+    return graph, outputs
+
+
+# Exercise both modes for the entire benchmark matrix and ragged tile sizes.
+@pytest.mark.parametrize(
+    "tokens",
+    (*COMPREHENSIVE_TOKENS, 3, 6, 7, 9, 17, 129, 161, 353, 511, 513, 1029, 4101),
+)
+def test_megamhc_musa_matrix(tokens, pytestconfig):
+    device = _require_mp31()
+    if pytestconfig.getoption("--quick", default=False) and tokens not in CORE_TOKENS:
+        pytest.skip("use the core MegaMHC matrix in quick mode")
+    stream = torch.musa.Stream(device=device)
+    with torch.musa.stream(stream):
+        inputs = _make_inputs(tokens, device)
+        changed = dict(
+            inputs,
+            x=-inputs["x"],
+            residual=-inputs["residual"],
+            post=1.0 - inputs["post"],
+            comb=inputs["comb"].transpose(1, 2).contiguous(),
+        )
+        context = flaggems_vllm.create_mega_mhc_context(*inputs.values())
+        expected = _reference(inputs)
+        changed_expected = _reference(changed)
+        _assert_gpu_outputs(_run_gpu_case(inputs, context), expected)
+        _assert_gpu_outputs(_run_gpu_case(changed, context), changed_expected)
+
+        out = tuple(torch.empty_like(value) for value in expected)
+        graph, actual = _capture_musa_graph(
+            lambda: _run_gpu_case(inputs, context, out=out), stream
+        )
+        assert all(value is supplied for value, supplied in zip(actual, out))
+        graph.replay()
+        _assert_gpu_outputs(actual, expected)
+        for key in ("x", "residual", "post", "comb"):
+            inputs[key].copy_(changed[key])
+        graph.replay()
+        _assert_gpu_outputs(actual, changed_expected)
+
+
+@pytest.mark.parametrize("tokens", (129, 513))
+def test_megamhc_musa_graph_queue_wraparound(tokens):
+    device = _require_mp31()
+    stream = torch.musa.Stream(device=device)
+    with torch.musa.stream(stream):
+        # Include a partial tile and alternate both queues across replays.
+        inputs = _make_inputs(tokens, device)
+        context = flaggems_vllm.create_mega_mhc_context(*inputs.values())
+        graph, actual = _capture_musa_graph(
+            lambda: _run_gpu_case(inputs, context), stream, calls=3
+        )
+        partials, state = context._scratch
+        splits = partials.shape[2]
+        for boundary in (2**31, 0):
+            # Start two invocations before a signed or unsigned wrap.
+            state.zero_()
+            state[:, 0].fill_(boundary - 2 * splits)
+            for _ in range(3):
+                inputs["fn"].neg_()
+                inputs["residual"].neg_()
+                graph.replay()
+                _assert_gpu_outputs(actual, _reference(inputs))
+
+
+def _assert_single_kernel(call, stream, activity):
+    annotation = "megamhc_public_call"
+    for _ in range(2):
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU, activity]
+        ) as profile:
+            with torch.profiler.record_function(annotation):
+                outputs = call()
+            stream.synchronize()
+        names = [
+            event.name
+            for event in profile.events()
+            if event.name != annotation
+            and any(
+                kind in str(event.device_type).upper()
+                for kind in ("MUSA", "PRIVATEUSE1")
+            )
+        ]
+        del outputs
+        if names:
+            break
+    assert len(names) == 1, f"expected one device kernel, got {names}"
+
+
+@pytest.mark.parametrize("tokens", (1, 16, 24, 128, 464, 2048, 13021))
+def test_megamhc_musa_single_kernel(tokens):
+    device = _require_mp31()
+    activities = torch.profiler.ProfilerActivity
+    activity = next(
+        (
+            getattr(activities, name)
+            for name in ("MUSA", "PRIVATEUSE1", "PrivateUse1")
+            if hasattr(activities, name)
+        ),
+        None,
+    )
+    if activity is None:
+        pytest.skip("torch_musa does not expose a device profiler activity")
+
+    stream = torch.musa.Stream(device=device)
+    with torch.musa.stream(stream):
+        inputs = _make_inputs(tokens, device)
+        context = flaggems_vllm.create_mega_mhc_context(*inputs.values())
+
+        def call():
+            return _run_gpu_case(inputs, context)
+
+        call()
+        stream.synchronize()
+        _assert_single_kernel(call, stream, activity)
+        graph, outputs = _capture_musa_graph(call, stream)
+
+        def replay():
+            graph.replay()
+            return outputs
+
+        _assert_single_kernel(replay, stream, activity)
+
+
+def test_megamhc_musa_rejects_empty_input():
+    inputs = _make_inputs(0, _require_mp31())
+    with pytest.raises(NotImplementedError):
+        flaggems_vllm.create_mega_mhc_context(*inputs.values())
+
+
+def test_megamhc_musa_rejects_incompatible_arguments():
+    device = _require_mp31()
+    inputs = _make_inputs(1, device)
+    context = flaggems_vllm.create_mega_mhc_context(*inputs.values())
+    actual = _run_gpu_case(inputs, context)
+    with pytest.raises(ValueError):
+        _run_gpu_case(inputs, context, out=(inputs["residual"], *actual[1:]))
+    with pytest.raises(ValueError):
+        _run_gpu_case(inputs, context, out=(*actual[:3], actual[0][:, 1, :]))
+    with torch.musa.stream(torch.musa.Stream(device=device)), pytest.raises(ValueError):
+        _run_gpu_case(inputs, context)
+    with pytest.raises(NotImplementedError):
+        _run_gpu_case(inputs, context, n_splits=2)
+    with pytest.raises(NotImplementedError):
+        _run_gpu_case(dict(inputs, x=inputs["x"].float()), context)
+    noncontiguous = inputs["residual"].transpose(1, 2).contiguous().transpose(1, 2)
+    with pytest.raises(NotImplementedError):
+        _run_gpu_case(dict(inputs, residual=noncontiguous), context)
+    with pytest.raises(ValueError):
+        _run_gpu_case(dict(inputs, fn=inputs["fn"].clone()), context)
 
 
 # Host-side context, binding, workspace, and fail-closed contract tests.
@@ -776,8 +961,8 @@ def test_synchronous_launch_failure_poisons_workspace():
 
 def test_workspace_rejects_different_current_cuda_device(monkeypatch):
     device = torch.device("cuda", 2)
-    if flaggems_vllm.vendor_name == "enflame":
-        # torch_gcu remaps torch.device("cuda") to gcu; host contract needs a CUDA-typed device
+    if device.type != "cuda":
+        # Some accelerator plugins redirect torch.device("cuda") at import.
         device = SimpleNamespace(type="cuda", index=2)
     workspace = MegaMHCWorkspace(device=device, stream_handle=0xABC, state={})
     context = SimpleNamespace(
@@ -1028,8 +1213,7 @@ def test_factory_reports_insufficient_cooperative_residency_as_unsupported(
         get_device_capability=lambda device: (9, 0),
     )
     device = torch.device("cuda:0")
-    if flaggems_vllm.vendor_name == "enflame":
-        # torch_gcu remaps torch.device("cuda") to gcu; host contract needs a CUDA-typed device
+    if device.type != "cuda":
         device = SimpleNamespace(type="cuda", index=0)
     tensor = SimpleNamespace(device=device)
     monkeypatch.setattr(

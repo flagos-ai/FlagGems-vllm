@@ -652,6 +652,7 @@ else:
     Inputs are seeded synthetic tensors. --warmup/--iter are counts.
     """
 
+    import gc
     import hashlib
     import inspect
     import json
@@ -659,6 +660,7 @@ else:
     import statistics
     import sys
     import time
+    from dataclasses import replace
     from importlib.metadata import version
     from pathlib import Path
     from types import SimpleNamespace
@@ -673,6 +675,8 @@ else:
     import flaggems_vllm
     from tests.test_megapreattention import (
         Output,
+        _reference_postprocess,
+        check_outputs,
         logical_ascend_cache,
         make_ascend_cache,
         run_distributed,
@@ -976,6 +980,100 @@ else:
             """Convert only for validation; never include in native latency."""
             return logical_ascend_cache(self.cache)
 
+    class MusaNativeWindow:
+        """vLLM TP gather, QKV projection, fused QK norm/MRoPE and paged KV write."""
+
+        def __init__(self, inputs):
+            from vllm import _custom_ops
+            from vllm.distributed.communication_op import (
+                tensor_model_parallel_all_gather,
+            )
+            from vllm.model_executor.layers.linear import QKVParallelLinear
+            from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
+
+            c = inputs.config
+            with torch.device(inputs.hidden.device):
+                self.linear = QKVParallelLinear(
+                    inputs.hidden.shape[1],
+                    c.head_dim,
+                    2 * c.num_q_heads * inputs.group.size(),
+                    c.global_kv_heads,
+                    bias=False,
+                    params_dtype=inputs.weight.dtype,
+                    prefix="model.layers.0.self_attn.qkv_proj",
+                )
+                self.linear.weight.copy_(inputs.weight)
+                self.linear.quant_method.process_weights_after_loading(self.linear)
+
+            self.gather = tensor_model_parallel_all_gather
+            self.project = Qwen3NextAttention._project_qkv_gate
+            self.cache_op = _custom_ops.reshape_and_cache_flash
+            source = inspect.getsource(self.project)
+            if "_musa_fused_qk_mrope" not in source:
+                raise RuntimeError(
+                    "Requires vLLM with MUSA fused QK norm + MRoPE support"
+                )
+            self.source_evidence = {
+                "baseline_kind": "vllm_musa",
+                "vllm": version("vllm"),
+                "vllm_musa": version("vllm-musa"),
+                "projection_method_sha256": hashlib.sha256(source.encode()).hexdigest(),
+            }
+            # Only the layer attributes read by the native MUSA branch are needed.
+            self.context = SimpleNamespace(
+                use_fused_qk_norm_rope_gate=False,
+                attn_output_gate=True,
+                _musa_fused_qk_mrope=True,
+                _musa_fused_qk_mrope_cache=False,
+                _musa_mrope_cos_sin_cache=inputs.rope,
+                _musa_mrope_section=c.mrope_section,
+                num_heads=c.num_q_heads,
+                num_kv_heads=c.num_kv_heads,
+                head_dim=c.head_dim,
+                q_size=c.q_size,
+                kv_size=c.kv_size,
+                q_norm=SimpleNamespace(weight=inputs.q_norm, variance_epsilon=c.eps),
+                k_norm=SimpleNamespace(weight=inputs.k_norm, variance_epsilon=c.eps),
+                rotary_emb=SimpleNamespace(is_neox_style=True),
+            )
+            self.key_cache, self.value_cache = inputs.cache.transpose(1, 2).split(
+                c.head_dim, dim=-1
+            )
+
+        def __call__(self, inputs):
+            c = inputs.config
+            gathered = self.gather(inputs.hidden, dim=0)
+            qkv, _ = self.linear(gathered)
+            q, k, v, gate, dependency = self.project(
+                self.context, qkv, inputs.positions
+            )
+            assert dependency is None
+            self.cache_op(
+                k.view(-1, c.num_kv_heads, c.head_dim),
+                v.view(-1, c.num_kv_heads, c.head_dim),
+                self.key_cache,
+                self.value_cache,
+                inputs.slots,
+                "auto",
+                inputs.scale,
+                inputs.scale,
+            )
+            return Output(
+                q, k, v, gate.view(-1, c.num_q_heads, c.head_dim), (gathered, qkv)
+            )
+
+        def check(self, inputs, actual, oracle):
+            # A captured collective must gather the current shards on every replay.
+            gathered = torch.empty_like(actual.workspace[0])
+            dist.all_gather_into_tensor(gathered, inputs.hidden, group=inputs.group)
+            assert torch.equal(actual.workspace[0], gathered), "stale vLLM all-gather"
+            # Use the independent projection and the native fused rounding order.
+            reference = replace(inputs, cache=torch.full_like(inputs.cache, 0.375))
+            target = _reference_postprocess(
+                reference, None, oracle.workspace[0], round_norm=False
+            )
+            check_outputs(actual, target, inputs.cache, reference.cache)
+
     class MetaXNativeWindow:
         """MCCL and the pinned vLLM-MetaX Qwen/FlashAttention operator window."""
 
@@ -1080,6 +1178,10 @@ else:
             return original_compile(*args, **kwargs)
 
         before_dynamo = dict(dynamo_counters["stats"])
+        # A cyclic collection on any MUSA rank stalls all peers in a collective.
+        pause_gc = vendor_name == "mthreads" and gc.isenabled()
+        if pause_gc:
+            gc.disable()
         JITFunction._do_compile = track_compile
         try:
             for repeat in range(iterations):
@@ -1101,6 +1203,8 @@ else:
                     samples[name]["device"].append(start.elapsed_time(end))
         finally:
             JITFunction._do_compile = original_compile
+            if pause_gc:
+                gc.enable()
         assert not compilations, "measurement triggered TLE/Triton JIT"
         assert before_dynamo == dict(
             dynamo_counters["stats"]
@@ -1161,6 +1265,7 @@ else:
 
         def __init__(self):
             self.metax = vendor_name == "metax"
+            self.strict_vendor_baseline = vendor_name == "mthreads"
             self.baseline_only = self.metax and Config.user_desired_metrics == [
                 "latency_base"
             ]
@@ -1182,17 +1287,20 @@ else:
             """Candidate label; worker ranks execute megapreattention."""
 
         def get_input_iter(self, dtype):
-            if not self.metax:
+            if not self.metax and vendor_name != "mthreads":
                 yield from self.shapes
                 return
-            count = torch.cuda.device_count()
+            device_api = torch.cuda if self.metax else torch.musa
+            count = device_api.device_count()
             available = [shape for shape in self.shapes if shape[1] <= count]
             if not available:
-                pytest.skip(f"no requested MegaPreAttention TP fits {count} MetaX GPUs")
+                pytest.skip(
+                    f"no requested MegaPreAttention TP fits {count} {vendor_name} GPUs"
+                )
             if len(available) != len(self.shapes):
                 print(
                     f"MegaPreAttention: omitted {len(self.shapes) - len(available)} "
-                    f"shapes requiring more than {count} MetaX GPUs"
+                    f"shapes requiring more than {count} {vendor_name} GPUs"
                 )
             for shape in available:
                 yield (*shape, dtype)
@@ -1283,8 +1391,8 @@ else:
 
     @pytest.mark.megapreattention
     def test_megapreattention():
-        if flaggems_vllm.vendor_name not in ("nvidia", "ascend", "metax"):
-            pytest.skip("requires NVIDIA Hopper, Ascend, or MetaX")
+        if flaggems_vllm.vendor_name not in ("nvidia", "ascend", "metax", "mthreads"):
+            pytest.skip("requires NVIDIA Hopper, Ascend, MetaX, or Moore Threads")
         MegaPreAttentionBenchmark().run()
 
     @pytest.mark.megapreattention
