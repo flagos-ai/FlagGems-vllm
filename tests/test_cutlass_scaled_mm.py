@@ -288,11 +288,10 @@ def test_metax_int8_projection(m, k, n):
 @pytest.mark.cutlass_scaled_mm
 @pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX C550 required")
 def test_metax_int8_projection_fallback(monkeypatch):
-    from importlib import import_module
+    from inspect import getmodule
 
-    backend = import_module(
-        "flaggems_vllm.runtime.backend._metax.ops.cutlass_scaled_mm"
-    )
+    fn = flaggems_vllm.cutlass_scaled_mm
+    backend = getmodule(fn)
     calls = []
     monkeypatch.setattr(backend, "_generic", lambda *args: calls.append(args))
     dev = flaggems_vllm.device
@@ -301,7 +300,6 @@ def test_metax_int8_projection_fallback(monkeypatch):
     out = torch.empty((1024, 7168), device=dev, dtype=torch.bfloat16)
     sa = torch.ones((1024,), device=dev)
     sb = torch.ones((7168,), device=dev)
-    fn = flaggems_vllm.cutlass_scaled_mm
     fn(out, a, b, sa, sb, bias=sb)
     fn(out[:-1], a[:-1], b, sa[:-1], sb)
     fn(out, a, b, sa[:1], sb)
