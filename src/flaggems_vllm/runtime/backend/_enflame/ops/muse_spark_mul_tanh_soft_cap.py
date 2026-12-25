@@ -122,6 +122,14 @@ def muse_spark_mul_tanh_soft_cap(
             "out and input must have the same number of elements, got "
             f"{out.numel()} and {input.numel()}"
         )
+    out_start = out.data_ptr()
+    out_end = out_start + out.numel() * out.element_size()
+    input_start = input.data_ptr()
+    input_end = input_start + input.numel() * input.element_size()
+    overlaps = input_start < out_end and out_start < input_end
+    same_region = out_start == input_start and out_end == input_end
+    if overlaps and not same_region:
+        raise ValueError("out and input must not partially overlap in memory")
     if soft_cap_temp == 0.0:
         raise ValueError("soft_cap_temp must be nonzero")
     total_items = input.numel()

@@ -93,45 +93,52 @@ def _gptq_shuffle_3bit_kernel(
     total_items,
     BLOCK_SIZE: tl.constexpr,
 ):
-    col = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    group = tl.program_id(1)
-    mask = col < cols
-    base = group.to(tl.int64) * (3 * cols) + col
-    qa = tl.load(q_weight_ptr + base, mask=mask, other=0).to(tl.uint32)
-    qb = tl.load(q_weight_ptr + base + cols, mask=mask, other=0).to(tl.uint32)
-    qc = tl.load(q_weight_ptr + base + 2 * cols, mask=mask, other=0).to(tl.uint32)
+    pid = tl.program_id(0)
+    num_programs = tl.num_programs(0)
+    num_col_blocks = (cols + BLOCK_SIZE - 1) // BLOCK_SIZE
+    num_groups = total_items // cols
+    num_blocks = num_groups * num_col_blocks
+    for block_id in tl.range(pid, num_blocks, num_programs):
+        group = block_id // num_col_blocks
+        col_block = block_id - group * num_col_blocks
+        col = col_block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = col < cols
+        base = group.to(tl.int64) * (3 * cols) + col
+        qa = tl.load(q_weight_ptr + base, mask=mask, other=0).to(tl.uint32)
+        qb = tl.load(q_weight_ptr + base + cols, mask=mask, other=0).to(tl.uint32)
+        qc = tl.load(q_weight_ptr + base + 2 * cols, mask=mask, other=0).to(tl.uint32)
 
-    qd = qc >> 26
-    qc = (qc << 4) | (qb >> 28)
-    qb = (qb << 2) | (qa >> 30)
+        qd = qc >> 26
+        qc = (qc << 4) | (qb >> 28)
+        qb = (qb << 2) | (qa >> 30)
 
-    za = tl.zeros([BLOCK_SIZE], dtype=tl.uint32)
-    zb = tl.zeros([BLOCK_SIZE], dtype=tl.uint32)
-    zc = tl.zeros([BLOCK_SIZE], dtype=tl.uint32)
-    for i in tl.static_range(5):
-        t0 = qa & 0x7
-        t1 = (qa >> 3) & 0x7
-        qa = qa >> 6
-        za |= (t0 << (i * 3)) | (t1 << (i * 3 + 16))
-        t0 = qb & 0x7
-        t1 = (qb >> 3) & 0x7
-        qb = qb >> 6
-        zb |= (t0 << (i * 3)) | (t1 << (i * 3 + 16))
-        t0 = qc & 0x7
-        t1 = (qc >> 3) & 0x7
-        qc = qc >> 6
-        zc |= (t0 << (i * 3)) | (t1 << (i * 3 + 16))
+        za = tl.zeros([BLOCK_SIZE], dtype=tl.uint32)
+        zb = tl.zeros([BLOCK_SIZE], dtype=tl.uint32)
+        zc = tl.zeros([BLOCK_SIZE], dtype=tl.uint32)
+        for i in tl.static_range(5):
+            t0 = qa & 0x7
+            t1 = (qa >> 3) & 0x7
+            qa = qa >> 6
+            za |= (t0 << (i * 3)) | (t1 << (i * 3 + 16))
+            t0 = qb & 0x7
+            t1 = (qb >> 3) & 0x7
+            qb = qb >> 6
+            zb |= (t0 << (i * 3)) | (t1 << (i * 3 + 16))
+            t0 = qc & 0x7
+            t1 = (qc >> 3) & 0x7
+            qc = qc >> 6
+            zc |= (t0 << (i * 3)) | (t1 << (i * 3 + 16))
 
-    za |= ((qd & 0x1) >> 0) << 15
-    zb |= ((qd & 0x2) >> 1) << 15
-    zc |= ((qd & 0x4) >> 2) << 15
-    za |= ((qd & 0x8) >> 3) << 31
-    zb |= ((qd & 0x10) >> 4) << 31
-    zc |= ((qd & 0x20) >> 5) << 31
+        za |= ((qd & 0x1) >> 0) << 15
+        zb |= ((qd & 0x2) >> 1) << 15
+        zc |= ((qd & 0x4) >> 2) << 15
+        za |= ((qd & 0x8) >> 3) << 31
+        zb |= ((qd & 0x10) >> 4) << 31
+        zc |= ((qd & 0x20) >> 5) << 31
 
-    tl.store(q_weight_ptr + base, za.to(tl.int32), mask=mask)
-    tl.store(q_weight_ptr + base + cols, zb.to(tl.int32), mask=mask)
-    tl.store(q_weight_ptr + base + 2 * cols, zc.to(tl.int32), mask=mask)
+        tl.store(q_weight_ptr + base, za.to(tl.int32), mask=mask)
+        tl.store(q_weight_ptr + base + cols, zb.to(tl.int32), mask=mask)
+        tl.store(q_weight_ptr + base + 2 * cols, zc.to(tl.int32), mask=mask)
 
 
 def _index(value, name):
@@ -196,10 +203,8 @@ def gptq_shuffle(q_weight: torch.Tensor, bit: int) -> None:
             total_items = num_groups * cols
 
             def grid(meta):
-                return (
-                    triton.cdiv(cols, meta["BLOCK_SIZE"]),
-                    num_groups,
-                )
+                num_blocks = num_groups * triton.cdiv(cols, meta["BLOCK_SIZE"])
+                return (min(num_blocks, _MAX_GRID_X),)
 
             _gptq_shuffle_3bit_kernel[grid](
                 q_weight,

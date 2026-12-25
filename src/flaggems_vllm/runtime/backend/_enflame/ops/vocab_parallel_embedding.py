@@ -121,6 +121,13 @@ def vocab_parallel_embedding(
     if weight.shape[1] > 0 and weight.stride(1) != 1:
         raise ValueError("weight must be column-contiguous")
 
+    if org_vocab_start_index < 0 or org_vocab_end_index < org_vocab_start_index:
+        raise ValueError("org_vocab range must be non-negative and non-reversed")
+    if added_vocab_start_index < 0 or added_vocab_end_index < added_vocab_start_index:
+        raise ValueError("added_vocab range must be non-negative and non-reversed")
+    if num_org_vocab_padding < 0:
+        raise ValueError("num_org_vocab_padding must be non-negative")
+
     original_count = org_vocab_end_index - org_vocab_start_index
     added_weight_start = original_count + num_org_vocab_padding
     num_tokens, width = input_ids.numel(), weight.shape[1]
