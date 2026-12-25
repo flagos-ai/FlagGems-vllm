@@ -837,7 +837,16 @@ def _full_rows(
         if DUAL:
             valid = (rows < T) & (rows < start + M)
             options: tl.constexpr = (
-                T, E, E, K, 32, 1, HAS_BIAS, NORMALIZE, SCALE, ROUND_BF16
+                T,
+                E,
+                E,
+                K,
+                32,
+                1,
+                HAS_BIAS,
+                NORMALIZE,
+                SCALE,
+                ROUND_BF16,
             )
             _sqrt_routes(*output, rows, valid, *options.value)
         else:
@@ -968,7 +977,14 @@ def _project_and_route(
             active = rows < T if STRIPES else (rows < T) & (rows < origin + M)
             dims: tl.constexpr = (T, E, WIDTH, K, BR, SPLITS)
             _sqrt_routes(
-                *output, rows, active, *dims.value, HAS_BIAS, NORMALIZE, SCALE, ROUND_BF16
+                *output,
+                rows,
+                active,
+                *dims.value,
+                HAS_BIAS,
+                NORMALIZE,
+                SCALE,
+                ROUND_BF16,
             )
         else:
             _finish_rows(
@@ -1394,7 +1410,13 @@ def _megagate(
     scratch = (L, P, B, Keys, Arrivals, Y, Ids)
     LAYOUT: tl.constexpr = (T, H, E, SX0, SX1, SW0, SW1)
     ROUTING: tl.constexpr = (
-        SCORING, HAS_BIAS, GROUPS, TOP_GROUPS, NORMALIZE, SCALE, ROUND_BF16
+        SCORING,
+        HAS_BIAS,
+        GROUPS,
+        TOP_GROUPS,
+        NORMALIZE,
+        SCALE,
+        ROUND_BF16,
     )
     if SQRT_DUAL or DENSE_TAIL >= 0:
         dims: tl.constexpr = (T, H, E, K, BM, TAIL, max(DENSE_TAIL, 0))

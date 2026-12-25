@@ -341,7 +341,7 @@ Latency is in microseconds. Ratios use unrounded values.
 ## Repository checks
 
 ```bash
-PYTHONPATH=src python -m pytest -q tests/test_metax_megagate.py
-PYTHONPATH=src python -m pytest -q -s benchmark/test_metax_megagate.py --mode operator --level comprehensive --warmup 1000 --iter 100
-PYTHONPATH=src python -m pytest -q -s benchmark/test_metax_megagate.py --mode cudagraph --level comprehensive --iter 100
+PYTHONPATH=src python -m pytest -q tests/test_megagate.py
+PYTHONPATH=src python -m pytest -q -s benchmark/test_megagate.py --mode operator --level comprehensive --warmup 1000 --iter 100
+PYTHONPATH=src python -m pytest -q -s benchmark/test_megagate.py --mode cudagraph --level comprehensive --iter 100
 ```

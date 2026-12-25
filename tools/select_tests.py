@@ -932,11 +932,10 @@ def matching_targets_for_stem(stem: str, targets: set[str], root: str) -> list[s
     return sorted(set(prefix_matches))
 
 
-def is_metax_megagate_source(path: str) -> bool:
-    backend = "src/flaggems_vllm/runtime/backend/_metax"
-    return path == f"{backend}/ops/megagate.py" or path.startswith(
-        f"{backend}/mega/megagate/"
-    )
+MEGAGATE_SOURCE_DIRS = (
+    "src/flaggems_vllm/runtime/backend/_nvidia/hopper/mega/megagate/",
+    "src/flaggems_vllm/runtime/backend/_metax/mega/megagate/",
+)
 
 
 def tests_for_source(path: str, tests: set[str]) -> list[str]:
@@ -944,17 +943,11 @@ def tests_for_source(path: str, tests: set[str]) -> list[str]:
     if path in EXPLICIT_SOURCE_TO_TESTS:
         return [test for test in EXPLICIT_SOURCE_TO_TESTS[path] if test in tests]
 
-    if is_metax_megagate_source(path):
-        test = "tests/test_metax_megagate.py"
-        return [test] if test in tests else []
-
     if path.startswith("src/flaggems_vllm/runtime/backend/_ascend/ops/mega_mla/"):
         test = "tests/test_mega_mla.py"
         return [test] if test in tests else []
 
-    if path.startswith(
-        "src/flaggems_vllm/runtime/backend/_nvidia/hopper/mega/megagate/"
-    ):
+    if path.startswith(MEGAGATE_SOURCE_DIRS):
         return ["tests/test_megagate.py"] if "tests/test_megagate.py" in tests else []
 
     if path.startswith("src/flaggems_vllm/ops/mhc/"):
@@ -995,16 +988,7 @@ def benchmarks_for_source(path: str, benchmarks: set[str]) -> list[str]:
             if benchmark in benchmarks
         ]
 
-    if is_metax_megagate_source(path):
-        return (
-            ["benchmark/test_metax_megagate.py"]
-            if "benchmark/test_metax_megagate.py" in benchmarks
-            else []
-        )
-
-    if path.startswith(
-        "src/flaggems_vllm/runtime/backend/_nvidia/hopper/mega/megagate/"
-    ):
+    if path.startswith(MEGAGATE_SOURCE_DIRS):
         return (
             ["benchmark/test_megagate.py"]
             if "benchmark/test_megagate.py" in benchmarks
