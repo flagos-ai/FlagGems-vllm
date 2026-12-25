@@ -60,7 +60,13 @@ def _short_summary(
     prev = tl.load(Initial + (bh * D + d[:, None]) * E + e[None, :]).to(tl.float32)
     tl.store(History + offset, prev)
     last = prev * tl.exp(-s * count) + acc
-    tl.store(History + offset + D * E, _final_snapshot(last, Initial, True))
+    if Initial.dtype.element_ty == tl.bfloat16:
+        # Ascend can fold the BF16 cast pair in this mixed Cube/Vector kernel.
+        # Round only the final snapshot to nearest-even, preserving NaNs.
+        bits = last.to(tl.uint32, bitcast=True)
+        rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
+        last = tl.where(last != last, last, rounded.to(tl.float32, bitcast=True))
+    tl.store(History + offset + D * E, last)
 
 
 @triton.jit
