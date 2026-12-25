@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ctypes as ct
 import functools
+import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
 from math import isfinite, prod
@@ -37,7 +38,10 @@ import triton.language as tl
 try:
     import triton.experimental.tle.language as tlx
 
-    _HAS_TLE_SET_LAYOUT = tl.constexpr(hasattr(getattr(tlx, "gpu", None), "set_layout"))
+    _tlx_gpu = getattr(tlx, "gpu", None)
+    _HAS_TLE_SET_LAYOUT = tl.constexpr(
+        hasattr(_tlx_gpu, "set_layout") and hasattr(_tlx_gpu, "BlockEncoding")
+    )
 except Exception:
     tlx = None
     _HAS_TLE_SET_LAYOUT = tl.constexpr(False)
@@ -115,6 +119,66 @@ assert _MAX_TOKENS * (_TOP_K + 1) <= (1 << _ROUTE_SLOT_SHIFT)
 # In-process compiled kernel cache keyed strictly by compile-time specialization
 # (device, rank, dtypes, schedule/tile constexprs). Runtime lengths (ROWS,
 # MAX_BLOCKS, TOKENS) are bound per workspace/launch and never reused stale.
+# Track underlying storage ranges packed in-place so view()/detach() aliases
+# cannot bypass the double-packing guard. Entries are automatically removed
+# when the backing storage is garbage-collected.
+_PACKED_IN_PLACE_RANGES: dict[tuple[int, int, int], list[tuple[int, int]]] = {}
+
+
+def _tensor_storage_key(tensor: torch.Tensor) -> tuple[int, int, int]:
+    st = tensor.untyped_storage()
+    dev_idx = -1 if tensor.device.index is None else int(tensor.device.index)
+    return (int(st.data_ptr()), int(st.nbytes()), dev_idx)
+
+
+def _tensor_byte_range(tensor: torch.Tensor) -> tuple[int, int]:
+    base = int(tensor.data_ptr())
+    if tensor.numel() == 0:
+        return (base, base)
+    max_elem = sum(
+        (size - 1) * stride
+        for size, stride in zip(tensor.shape, tensor.stride())
+        if size > 1 and stride > 0
+    )
+    min_elem = sum(
+        (size - 1) * stride
+        for size, stride in zip(tensor.shape, tensor.stride())
+        if size > 1 and stride < 0
+    )
+    elem = tensor.element_size()
+    return (base + min_elem * elem, base + (max_elem + 1) * elem)
+
+
+def _storages_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.device != b.device:
+        return False
+    a0, a1 = _tensor_byte_range(a)
+    b0, b1 = _tensor_byte_range(b)
+    return a0 < b1 and b0 < a1
+
+
+def _mark_storage_packed_in_place(tensor: torch.Tensor) -> None:
+    st = tensor.untyped_storage()
+    key = _tensor_storage_key(tensor)
+    rng = _tensor_byte_range(tensor)
+    ranges = _PACKED_IN_PLACE_RANGES.get(key)
+    if ranges is None:
+        _PACKED_IN_PLACE_RANGES[key] = [rng]
+        weakref.finalize(st, _PACKED_IN_PLACE_RANGES.pop, key, None)
+    elif rng not in ranges:
+        ranges.append(rng)
+
+
+def _is_packed_in_place(tensor: torch.Tensor, attr: str) -> bool:
+    if bool(getattr(tensor, attr, False)):
+        return True
+    ranges = _PACKED_IN_PLACE_RANGES.get(_tensor_storage_key(tensor))
+    if not ranges:
+        return False
+    t0, t1 = _tensor_byte_range(tensor)
+    return any(t0 < r1 and r0 < t1 for r0, r1 in ranges)
+
+
 _COMPILED_PREP_CACHE: dict[tuple, Any] = {}
 _COMPILED_MAIN_CACHE: dict[tuple, Any] = {}
 _COMPILE_COUNTS: dict[str, int] = {"prep": 0, "main": 0}
@@ -599,6 +663,7 @@ class HygonFP8MegaMoEWorkspace:
 
     _prepared_weights_class = HygonFP8MegaMoEWeights
     _prepared_w1_k = 128
+    _in_place_packed_attr = "_megamoe_fp8_in_place_packed"
 
     def __init__(
         self,
@@ -868,6 +933,12 @@ class HygonFP8MegaMoEWorkspace:
             raise RuntimeError(
                 "prepare_weights requires an open workspace outside capture"
             )
+        if _is_packed_in_place(w1, self._in_place_packed_attr) or _is_packed_in_place(
+            w2, self._in_place_packed_attr
+        ):
+            raise RuntimeError(
+                "weights were already packed in place and cannot be repacked"
+            )
         self._validate_raw_weights(w1, w1_scale, w2, w2_scale)
         e, output_channels, hidden = w1.shape
         k, n = self._prepared_w1_k, 128
@@ -922,6 +993,8 @@ class HygonFP8MegaMoEWorkspace:
         if not isinstance(packed_routed, self._prepared_weights_class):
             raise TypeError("packed_routed must be prepared by this workspace")
         pw1, ps1, pw2, ps2 = packed_routed._storage
+        if any(t.device != self.device for t in packed_routed._storage):
+            raise ValueError(f"packed_routed tensors must all reside on {self.device}")
         if pw1.ndim != 12 or pw1.shape[0] != _LOCAL_EXPERTS:
             raise ValueError("packed_routed must hold 48 packed routed experts")
         if pw2.ndim != 11 or pw2.shape[0] != _LOCAL_EXPERTS:
@@ -985,8 +1058,8 @@ class HygonFP8MegaMoEWorkspace:
             raise RuntimeError(
                 "prepare_weights_in_place requires an open workspace outside capture"
             )
-        if getattr(w1, self._in_place_packed_attr, False) or getattr(
-            w2, self._in_place_packed_attr, False
+        if _is_packed_in_place(w1, self._in_place_packed_attr) or _is_packed_in_place(
+            w2, self._in_place_packed_attr
         ):
             raise RuntimeError(
                 "weights were already packed in place; prepare_weights_in_place "
@@ -999,11 +1072,27 @@ class HygonFP8MegaMoEWorkspace:
         w1_expert_bytes = output_channels * hidden
         w2_expert_bytes = w2.shape[1] * w2.shape[2]
         need_bytes = max(w1_expert_bytes, w2_expert_bytes)
-        if (
-            scratch is None
-            or scratch.numel() < need_bytes
-            or scratch.device != w1.device
-        ):
+        if scratch is not None:
+            if (
+                not isinstance(scratch, torch.Tensor)
+                or scratch.dtype != torch.uint8
+                or scratch.ndim != 1
+                or not scratch.is_contiguous()
+                or scratch.device != w1.device
+                or scratch.numel() < need_bytes
+            ):
+                raise ValueError(
+                    f"scratch must be a contiguous 1-D uint8 tensor on {w1.device} "
+                    f"with at least {need_bytes} bytes"
+                )
+            scratch_used = scratch[:need_bytes]
+            if any(
+                _storages_overlap(scratch_used, t) for t in (w1, w1_scale, w2, w2_scale)
+            ):
+                raise ValueError(
+                    "scratch buffer must not alias w1, w1_scale, w2, or w2_scale storage"
+                )
+        else:
             scratch = torch.empty(need_bytes, dtype=torch.uint8, device=w1.device)
 
         w1_u8 = w1.view(torch.uint8)
@@ -1043,6 +1132,8 @@ class HygonFP8MegaMoEWorkspace:
 
         setattr(w1, self._in_place_packed_attr, True)
         setattr(w2, self._in_place_packed_attr, True)
+        _mark_storage_packed_in_place(w1)
+        _mark_storage_packed_in_place(w2)
         return self._prepared_weights_class((packed_w1, w1_scale, packed_w2, w2_scale))
 
     def close(self):
@@ -1054,6 +1145,7 @@ class HygonFP8MegaMoEWorkspace:
             self._persistent_sync.close()
             self._persistent_sync = None
         self._persistent_launchers.clear()
+        self._dynamic_launchers.clear()
         if self._slab is not None:
             self._slab.close()
             self._slab = self._partials = None
@@ -1592,11 +1684,24 @@ def _validate_call(
         raise NotImplementedError("gfx938 FP8 MegaMoE specializes SwiGLU clamp at 10")
     if not isfinite(output_scale):
         raise ValueError("output_scale must be finite")
-    if (
-        not isinstance(weights, workspace._prepared_weights_class)
-        or weights._storage[0].device != device
+    if not isinstance(weights, workspace._prepared_weights_class) or any(
+        t.device != device for t in weights._storage
     ):
         raise ValueError("prepared FP8 weights must match the workspace device")
+    if weights._shared_base is not None:
+        sb = weights._shared_base
+        if (
+            not isinstance(sb, torch.Tensor)
+            or sb.dtype is not torch.uint8
+            or sb.ndim != 1
+            or not sb.is_contiguous()
+            or sb.device != device
+            or sb.numel() < _SHARED_BASE_BYTES
+        ):
+            raise ValueError(
+                f"prepared shared_base must be contiguous 1-D uint8 with at least "
+                f"{_SHARED_BASE_BYTES} bytes on {device}"
+            )
     return weights
 
 
@@ -1643,15 +1748,27 @@ def megamoe_fp8(
     workspaces sharing one ``HygonFP8MegaMoELocalScratchPool``) must not be
     invoked concurrently across streams.
 
+    Collective shape contract (EP8 equal-row requirement):
+        Every rank in the EP8 group must pass the **exact same** ``hidden.shape[0]``
+        (``1 <= T <= workspace.tokens``) on each call, even when reusing a larger
+        regime-capacity ``workspace`` (``CAP_TOKENS``). Serving adapters with uneven
+        or empty DP ranks must pad to the collective ``max_tokens`` with
+        ``topk_ids = -1`` before invoking ``megamoe_fp8`` (matching native
+        ``deepgemm.mega.fp8_mega_moe``).
+
     Numerical contract for ``output_scale``:
-        ``megamoe_fp8(..., output_scale=s)`` fuses post-combine scaling to avoid an
-        extra ``y.mul_(s)`` kernel launch and is bitwise equivalent to
-        ``megamoe_fp8(..., output_scale=1.0).mul_(s)`` (the FP32 route accumulation
-        is rounded to BF16 before multiplying by ``output_scale`` and writing BF16,
-        matching installed ``deepgemm.mega.fp8_mega_moe`` + ``y.mul_(routed_scaling_factor)``).
-        Callers that require SM90/SM100-style single FP32 rounding
-        (``bf16(acc_fp32 * s)``) should pre-multiply ``routed_scaling_factor`` into
-        FP32 ``topk_weights`` and pass ``output_scale=1.0``.
+        - Routed-only (``weights.has_shared == False``): ``megamoe_fp8(..., output_scale=s)``
+          is bitwise equivalent to ``megamoe_fp8(..., output_scale=1.0).mul_(s)``
+          (FP32 route accumulation rounded to BF16 before multiplying by ``s``).
+        - Fused shared expert (``weights.has_shared == True``): ``output_scale``
+          scales **only the routed experts**, matching DeepSeek-V4.1-Flash / SGLang
+          ``routed_scaling_factor`` semantics:
+          ``BF16(BF16(BF16(routed_fp32) * output_scale) + BF16(shared_fp32))`` (with ``shared``
+          added unscaled, so all-masked ``topk_ids=-1`` with ``output_scale=0`` still
+          returns the shared-expert output).
+        Callers that require single FP32 rounding before BF16 should pre-multiply
+        ``routed_scaling_factor`` into FP32 ``topk_weights`` and pass
+        ``output_scale=1.0``.
     """
     if not (
         isinstance(workspace, HygonFP8MegaMoEWorkspace) and workspace._device_is_gfx938
@@ -1898,14 +2015,17 @@ def _prepare_routed_dispatch(
     tl.debug_barrier()
     chunk = pid // 16
     size = tl.minimum(16, grid - chunk * 16)
-    arrived = tl.atomic_add(completion + 1 + chunk, 1, sem="acq_rel", scope="gpu")
+    # Keep scope="sys" on the completion tree: on gfx938 FlagTree lowers gpu and
+    # sys acq_rel atomics to identical AMDGCN ISA (0 instruction cost), while sys
+    # conservatively preserves cross-device release ordering before flags + PE.
+    arrived = tl.atomic_add(completion + 1 + chunk, 1, sem="acq_rel", scope="sys")
     tl.debug_barrier()
     final_in_chunk = arrived == size - 1
     if final_in_chunk:
         tl.atomic_xchg(completion + 1 + chunk, 0, sem="relaxed", scope="gpu")
     groups = tl.cdiv(grid, 16)
     if final_in_chunk:
-        last = tl.atomic_add(completion, 1, sem="acq_rel", scope="gpu")
+        last = tl.atomic_add(completion, 1, sem="acq_rel", scope="sys")
         tl.debug_barrier()
         if last == groups - 1:
             tl.atomic_xchg(completion, 0, sem="relaxed", scope="gpu")
@@ -2029,14 +2149,17 @@ def _prepare_bitmap_dispatch(
     tl.debug_barrier()
     chunk = pid // 16
     size = tl.minimum(16, grid - chunk * 16)
-    arrived = tl.atomic_add(completion + 1 + chunk, 1, sem="acq_rel", scope="gpu")
+    # Keep scope="sys" on the completion tree: on gfx938 FlagTree lowers gpu and
+    # sys acq_rel atomics to identical AMDGCN ISA (0 instruction cost), while sys
+    # conservatively preserves cross-device release ordering before flags + PE.
+    arrived = tl.atomic_add(completion + 1 + chunk, 1, sem="acq_rel", scope="sys")
     tl.debug_barrier()
     final_in_chunk = arrived == size - 1
     if final_in_chunk:
         tl.atomic_xchg(completion + 1 + chunk, 0, sem="relaxed", scope="gpu")
     groups = tl.cdiv(grid, 16)
     if final_in_chunk:
-        last = tl.atomic_add(completion, 1, sem="acq_rel", scope="gpu")
+        last = tl.atomic_add(completion, 1, sem="acq_rel", scope="sys")
         tl.debug_barrier()
         if last == groups - 1:
             tl.atomic_xchg(completion, 0, sem="relaxed", scope="gpu")
@@ -2793,15 +2916,6 @@ def _persistent_fp8_megamoe(
                 tl.store(counts + experts, count, experts < E)
                 prefix = tl.cumsum(tl.cdiv(count, M), 0)
                 tl.store(ends + experts, prefix, experts < E)
-            if HAS_SHARED and SHARE_PROJECTION and (not pre_p0_sh):
-                sh_base_clr = (WORLD * RANK_SLOTS) // M + E
-                sh_blks_clr = (TOKENS + M - 1) // M
-                sh_m_off = tl.arange(0, 128)
-                tl.store(
-                    w1_piece_mask + sh_base_clr * GROUPS + sh_m_off,
-                    0,
-                    sh_m_off < sh_blks_clr * GROUPS,
-                )
             tl.debug_barrier()
         else:
             tl.atomic_xchg(status, 1, sem="release", scope="sys")
@@ -3426,8 +3540,13 @@ def _persistent_fp8_megamoe(
                     pack=1,
                 )
                 tl.debug_barrier()
+                # Keep scope="sys" on w2_block_done and local_token_arrived:
+                # gfx938 emits identical ISA for gpu vs sys here (0 cost), while
+                # w2_block_done bridges cross-CTA remote partial stores and
+                # local_token_arrived is concurrently incremented by remote
+                # scope="sys" routed arrivals on the exact same memory address.
                 done_panels = tl.atomic_add(
-                    w2_block_done + block, 1, sem="acq_rel", scope="gpu"
+                    w2_block_done + block, 1, sem="acq_rel", scope="sys"
                 )
                 tl.debug_barrier()
                 if done_panels == panels - 1:
@@ -3442,7 +3561,7 @@ def _persistent_fp8_megamoe(
                             1,
                             mask=sig_valid,
                             sem="release",
-                            scope="gpu",
+                            scope="sys",
                         )
                     else:
                         sig_route = tl.load(

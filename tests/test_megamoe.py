@@ -1636,6 +1636,7 @@ def _run_hygon_fp8_worker(args):
         "adversarial",
         "multilayer_graph_and_guards",
         "determinism_pathological_lifecycle",
+        "dynamic_shared",
     ):
         _run_hygon_fp8_deep_worker(args)
         return
@@ -2781,6 +2782,201 @@ def _run_hygon_fp8_deep_worker(args):
                 {"case": "ipc_graph_lifecycle_6cyc_zero_leak", "ok": True}
             )
 
+        elif args.mode == "dynamic_shared":
+            # 4-regime real EP8 dynamic CAP_TOKENS reuse + zero-concat shared_base
+            # + output_scale contract + multi-layer distinct shared_base HIP Graph.
+            import importlib
+
+            _hygon_fp8_impl = importlib.import_module(
+                "flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8"
+            )
+
+            def _make_shared_weights(seed):
+                gg = torch.Generator(device=device).manual_seed(seed)
+                fp8 = torch.float8_e4m3fn
+                sw1 = (
+                    torch.randn(
+                        4608, 5120, generator=gg, device=device, dtype=torch.bfloat16
+                    )
+                    * 24
+                ).to(fp8)
+                ss1 = torch.rand(4608, generator=gg, device=device) * 0.0004 + 0.0003
+                sw2 = (
+                    torch.randn(
+                        5120, 2304, generator=gg, device=device, dtype=torch.bfloat16
+                    )
+                    * 24
+                ).to(fp8)
+                ss2 = torch.rand(5120, generator=gg, device=device) * 0.0004 + 0.0003
+                return sw1, ss1, sw2, ss2
+
+            def _shared_fp32_ref(hidden, sw1, ss1, sw2, ss2, *, dense):
+                fp8 = torch.float8_e4m3fn
+                x = hidden.to(torch.float32)
+                amax = x.abs().amax(dim=-1, keepdim=True).clamp(min=1e-4)
+                x_s = amax / 448.0
+                x_q = (x / x_s).clamp(-448.0, 448.0).to(fp8).to(torch.float32)
+                gu = (x_q @ sw1.to(torch.float32).T) * x_s * ss1[None, :]
+                gate = gu[:, :2304].clamp(max=10.0)
+                up = gu[:, 2304:].clamp(-10.0, 10.0)
+                z = (gate * up) * torch.reciprocal(1.0 + torch.exp(-gate))
+                group = 384 if dense else 128
+                z = z.reshape(-1, group)
+                peak = z.abs().amax(1, keepdim=True).clamp_min(1.0e-4)
+                unscaled = z.bfloat16().float() if dense else z
+                qz = (
+                    ((unscaled * 448.0) * torch.reciprocal(peak))
+                    .clamp(-448.0, 448.0)
+                    .to(fp8)
+                )
+                dequantized = (qz.float() * (peak / 448.0)).reshape(hidden.shape[0], -1)
+                return (
+                    ((dequantized @ sw2.to(torch.float32).T) * ss2[None, :])
+                    .bfloat16()
+                    .float()
+                    .cpu()
+                )
+
+            sw1_a, ss1_a, sw2_a, ss2_a = _make_shared_weights(71001 + rank)
+            sw1_b, ss1_b, sw2_b, ss2_b = _make_shared_weights(72001 + rank)
+
+            with _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(
+                1024, local_scratch_pool=pool
+            ) as ws_pack:
+                torch.cuda.synchronize()
+                torch.cuda.reset_peak_memory_stats(device)
+                base_alloc = torch.cuda.memory_allocated(device)
+                packed_sh_a = ws_pack.append_shared_expert_to_packed_weights(
+                    packed, sw1_a, ss1_a, sw2_a, ss2_a
+                )
+                torch.cuda.synchronize()
+                peak_delta_mib = (
+                    torch.cuda.max_memory_allocated(device) - base_alloc
+                ) / (1024**2)
+                assert peak_delta_mib <= 48.0, f"peak delta too high: {peak_delta_mib}"
+                for a_t, b_t in zip(packed._storage, packed_sh_a._storage):
+                    assert a_t.data_ptr() == b_t.data_ptr()
+                packed_sh_b = ws_pack.append_shared_expert_to_packed_weights(
+                    packed, sw1_b, ss1_b, sw2_b, ss2_b
+                )
+
+            regime_seqs = [
+                (42, (42, 27, 32, 42)),
+                (96, (96, 52, 73, 96)),
+                (200, (200, 104, 137, 200)),
+                (1024, (1024, 256, 365, 1024)),
+            ]
+            for cap, seq in regime_seqs:
+                with _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(
+                    cap, local_scratch_pool=pool
+                ) as ws:
+                    warm_inp = _fp8_hygon_inputs(cap, 73000 + cap + rank)
+                    ws.warmup(*warm_inp, packed_sh_a, output_scale=1.5)
+                    ws.warmup(*warm_inp, packed, output_scale=1.5)
+                    cc_before = _hygon_fp8_impl.get_compile_counts()
+                    dense = cap * 8 * 6 >= 13 * 384
+                    for step_idx, tok in enumerate(seq):
+                        inp = _fp8_hygon_inputs(tok, 74000 + cap * 10 + step_idx + rank)
+                        y_r = flaggems_vllm.megamoe_fp8(
+                            *inp, packed, ws, output_scale=1.5
+                        ).clone()
+                        y_sh = flaggems_vllm.megamoe_fp8(
+                            *inp, packed_sh_a, ws, output_scale=1.5
+                        ).clone()
+                        torch.cuda.synchronize()
+                        dist.barrier()
+                        assert int(ws.sync_status.item()) == 0
+                        ref_r = _fp8_hygon_reference(
+                            inp, weights, rank, output_scale=1.5
+                        )
+                        ref_sh = ref_r + _shared_fp32_ref(
+                            inp[0], sw1_a, ss1_a, sw2_a, ss2_a, dense=dense
+                        )
+                        _fp8_hygon_assert_error(
+                            _fp8_hygon_measure_error(y_r, ref_r, 1.5), tok, 1.5
+                        )
+                        _fp8_hygon_assert_error(
+                            _fp8_hygon_measure_error(y_sh, ref_sh, 1.5), tok, 1.5
+                        )
+                    cc_after = _hygon_fp8_impl.get_compile_counts()
+                    assert (
+                        cc_after == cc_before
+                    ), f"online recompile: {cc_before} -> {cc_after}"
+                    out_summary["checks"].append(
+                        {"case": f"dyn_cap{cap}_shared_and_routed", "ok": True}
+                    )
+
+            with _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(
+                42, local_scratch_pool=pool
+            ) as ws:
+                h_m, ids_m, w_m = _fp8_hygon_inputs(32, 76001 + rank)
+                ids_masked = torch.full_like(ids_m, -1)
+                w_zero = torch.zeros_like(w_m)
+                ws.warmup(
+                    *_fp8_hygon_inputs(42, 76100 + rank), packed_sh_a, output_scale=0.0
+                )
+                ws.warmup(
+                    *_fp8_hygon_inputs(42, 76100 + rank), packed_sh_a, output_scale=1.5
+                )
+                y_masked_s0 = flaggems_vllm.megamoe_fp8(
+                    h_m, ids_masked, w_zero, packed_sh_a, ws, output_scale=0.0
+                ).clone()
+                torch.cuda.synchronize()
+                dist.barrier()
+                assert int(ws.sync_status.item()) == 0
+                ref_sh_only = _shared_fp32_ref(
+                    h_m, sw1_a, ss1_a, sw2_a, ss2_a, dense=False
+                )
+                assert torch.count_nonzero(y_masked_s0) > 0
+                _fp8_hygon_assert_error(
+                    _fp8_hygon_measure_error(y_masked_s0, ref_sh_only, 1.0), 32, 1.0
+                )
+
+                ea = flaggems_vllm.megamoe_fp8(
+                    h_m, ids_m, w_m, packed_sh_a, ws, output_scale=1.5
+                ).clone()
+                eb = flaggems_vllm.megamoe_fp8(
+                    h_m, ids_m, w_m, packed_sh_b, ws, output_scale=1.5
+                ).clone()
+                assert not torch.equal(ea, eb)
+                cap_stream = torch.cuda.Stream(device=device)
+                cap_stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(cap_stream):
+                    flaggems_vllm.megamoe_fp8(
+                        h_m, ids_m, w_m, packed_sh_a, ws, output_scale=1.5
+                    )
+                    flaggems_vllm.megamoe_fp8(
+                        h_m, ids_m, w_m, packed_sh_b, ws, output_scale=1.5
+                    )
+                torch.cuda.current_stream().wait_stream(cap_stream)
+                torch.cuda.synchronize()
+                dist.barrier()
+                gr = torch.cuda.CUDAGraph()
+                ga = torch.empty_like(ea)
+                gb = torch.empty_like(eb)
+                with torch.cuda.graph(gr, stream=cap_stream):
+                    ga.copy_(
+                        flaggems_vllm.megamoe_fp8(
+                            h_m, ids_m, w_m, packed_sh_a, ws, output_scale=1.5
+                        )
+                    )
+                    gb.copy_(
+                        flaggems_vllm.megamoe_fp8(
+                            h_m, ids_m, w_m, packed_sh_b, ws, output_scale=1.5
+                        )
+                    )
+                torch.cuda.synchronize()
+                dist.barrier()
+                gr.replay()
+                torch.cuda.synchronize()
+                dist.barrier()
+                assert torch.equal(ga, ea) and torch.equal(gb, eb)
+                assert int(ws.sync_status.item()) == 0
+                del gr
+                out_summary["checks"].append(
+                    {"case": "shared_scale0_and_multilayer_graph_T32_cap42", "ok": True}
+                )
+
         (args.output / f"{args.mode}-rank{rank}.json").write_text(
             json.dumps(out_summary, indent=2) + "\n"
         )
@@ -3313,6 +3509,152 @@ def test_megamoe_fp8_hygon_dynamic_regimes_and_cache_reuse(monkeypatch):
     assert dyn_p_fix[rows_idx] == 300 and dyn_p_fix[cap_p_idx] == 365
     assert dyn_m_fix[tok_idx] == 300 and dyn_m_fix[cap_m_idx] == 365
     assert isinstance(mod._HAS_TLE_SET_LAYOUT, mod.tl.constexpr)
+
+
+@pytest.mark.skipif(not _is_hygon_gfx938(), reason="requires one gfx938 device")
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_ep8_dynamic_shared_and_multilayer_graph(tmp_path):
+    """EP8 4-regime dynamic CAP_TOKENS reuse, zero-concat shared_base, and Graph."""
+    _launch_hygon_fp8_deep(tmp_path, "dynamic_shared")
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_inplace_alias_scratch_and_close_guards():
+    """Storage-level in-place guard defeats view/detach aliases, plus close() clear."""
+    import importlib
+
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8"
+    )
+    ws = mod.HygonFP8MegaMoEWorkspace.__new__(mod.HygonFP8MegaMoEWorkspace)
+    ws._slab = None
+    ws._route_slab = None
+    ws._persistent_sync = None
+    ws._persistent_launchers = {"k": "v"}
+    ws._dynamic_launchers = {("k", 32): "dv"}
+    ws.close()
+    assert ws._persistent_launchers == {}
+    assert ws._dynamic_launchers == {}
+
+    slab = torch.zeros(64, dtype=torch.uint8)
+    first_half = slab[:32]
+    second_half = slab[32:]
+    alias = first_half.detach().view(32)
+    sub_slice = slab[8:24]
+    assert not mod._is_packed_in_place(alias, ws._in_place_packed_attr)
+    mod._mark_storage_packed_in_place(first_half)
+    assert mod._is_packed_in_place(alias, ws._in_place_packed_attr)
+    assert mod._is_packed_in_place(sub_slice, ws._in_place_packed_attr)
+    assert not mod._is_packed_in_place(second_half, ws._in_place_packed_attr)
+    assert mod._storages_overlap(first_half, alias)
+    assert not mod._storages_overlap(first_half, second_half)
+
+    # Exercise prepare_weights_in_place scratch validation (including scale overlap)
+    # and cross-device append/_validate_call guards without allocating full weights.
+    if hasattr(torch, "float8_e4m3fn"):
+        e_loc, h, i_dim = 48, 5120, 2304
+        ws_open = mod.HygonFP8MegaMoEWorkspace.__new__(mod.HygonFP8MegaMoEWorkspace)
+        ws_open._slab = object()
+        ws_open.device = torch.device("cpu")
+        ws_open._device_index = 0
+        ws_open.tokens = 8
+        ws_open._hidden_shape = (8, h)
+        ws_open._route_shape = (8, 6)
+        ws_open._prepared_w1_k = 128
+        ws_open._prepared_weights_class = mod.HygonFP8MegaMoEWeights
+        w1_m = torch.empty(
+            (e_loc, 2 * i_dim, h), dtype=torch.float8_e4m3fn, device="meta"
+        )
+        s1_m = torch.empty((e_loc, 2 * i_dim), dtype=torch.float32, device="meta")
+        w2_m = torch.empty((e_loc, h, i_dim), dtype=torch.float8_e4m3fn, device="meta")
+        s2_m = torch.empty((e_loc, h), dtype=torch.float32, device="meta")
+        # Real tiny storage test for scratch overlapping w1_scale / w2_scale
+        need_bytes = 2 * i_dim * h
+        big_scratch = torch.empty(need_bytes, dtype=torch.uint8)
+        s1_alias = (
+            big_scratch[: e_loc * 2 * i_dim * 4]
+            .view(torch.float32)
+            .view(e_loc, 2 * i_dim)
+        )
+        s2_alias = big_scratch[: e_loc * h * 4].view(torch.float32).view(e_loc, h)
+        ws_open._validate_raw_weights = lambda *_a, **_kw: None
+        # Use CPU views of a small backing buffer for device match on w1/w2
+        w1_cpu = torch.empty((1,), dtype=torch.float8_e4m3fn).expand(
+            e_loc, 2 * i_dim, h
+        )
+        w2_cpu = torch.empty((1,), dtype=torch.float8_e4m3fn).expand(e_loc, h, i_dim)
+        with pytest.raises(ValueError, match="scratch"):
+            ws_open.prepare_weights_in_place(
+                w1_cpu,
+                s1_alias,
+                w2_cpu,
+                torch.empty((e_loc, h), dtype=torch.float32),
+                scratch=big_scratch,
+            )
+        with pytest.raises(ValueError, match="scratch"):
+            ws_open.prepare_weights_in_place(
+                w1_cpu,
+                torch.empty((e_loc, 2 * i_dim), dtype=torch.float32),
+                w2_cpu,
+                s2_alias,
+                scratch=big_scratch,
+            )
+        with pytest.raises(ValueError, match="scratch"):
+            ws_open.prepare_weights_in_place(
+                w1_cpu,
+                torch.empty((e_loc, 2 * i_dim), dtype=torch.float32),
+                w2_cpu,
+                torch.empty((e_loc, h), dtype=torch.float32),
+                scratch=torch.empty(16, dtype=torch.uint8),
+            )
+
+        # Cross-device mixed weights guard in append & _validate_call
+        pw_meta = mod.HygonFP8MegaMoEWeights(
+            (
+                w1_m.view(torch.uint8).reshape(e_loc, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1),
+                s1_m,
+                w2_m.view(torch.uint8).reshape(e_loc, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1),
+                s2_m,
+            )
+        )
+        sh_cpu = (
+            torch.empty((2 * i_dim, h), dtype=torch.float8_e4m3fn),
+            torch.empty((2 * i_dim,), dtype=torch.float32),
+            torch.empty((h, i_dim), dtype=torch.float8_e4m3fn),
+            torch.empty((h,), dtype=torch.float32),
+        )
+        with pytest.raises(ValueError, match="reside on"):
+            ws_open.append_shared_expert_to_packed_weights(pw_meta, *sh_cpu)
+
+        pw_bad_shared = mod.HygonFP8MegaMoEWeights(
+            (
+                torch.empty((1,), dtype=torch.uint8),
+                torch.empty((1,), dtype=torch.float32),
+                torch.empty((1,), dtype=torch.uint8),
+                torch.empty((1,), dtype=torch.float32),
+            ),
+            _shared_base=torch.empty(
+                mod._SHARED_BASE_BYTES, dtype=torch.uint8, device="meta"
+            ),
+        )
+        orig_cur = torch.cuda.current_device
+        try:
+            torch.cuda.current_device = lambda: 0
+            with pytest.raises(ValueError, match="shared_base"):
+                mod._validate_call(
+                    torch.empty((8, h), dtype=torch.bfloat16),
+                    torch.zeros((8, 6), dtype=torch.int64),
+                    torch.zeros((8, 6), dtype=torch.float32),
+                    pw_bad_shared,
+                    ws_open,
+                    None,
+                    10.0,
+                    1.0,
+                )
+        finally:
+            torch.cuda.current_device = orig_cur
 
 
 @pytest.mark.megamoe
