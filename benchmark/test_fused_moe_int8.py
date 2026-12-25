@@ -831,10 +831,9 @@ class FusedMoEINT8Benchmark(base.Benchmark):
 )
 def test_metax_int8_staggered_w2():
     from importlib.util import find_spec
+    from inspect import getmodule
 
-    from flaggems_vllm.runtime.backend._metax.ops import fused_moe as moe
-
-    if moe._get_device_name() != "MetaX_C550":
+    if torch.cuda.get_device_name(flaggems_vllm.device) != "MetaX C550":
         pytest.skip("Requires C550")
 
     class RoutedBenchmark(FusedMoEINT8Benchmark):
@@ -845,8 +844,7 @@ def test_metax_int8_staggered_w2():
             if op is not self.torch_op or self.vendor_reference:
                 return super().get_latency(op, *args, **kwargs)
 
-            from flaggems_vllm.runtime.backend._metax.ops import fused_moe as moe
-
+            moe = getmodule(flaggems_vllm.ops_experts_impl)
             # Change dispatch once, outside the measured region. Keep the
             # operands, quantization and final reduction identical.
             with pytest.MonkeyPatch.context() as patch:

@@ -1687,9 +1687,9 @@ def test_fused_moe_int8_vs_vllm(config, int8_production_baseline):
 @pytest.mark.fused_experts_impl
 @pytest.mark.skipif(vendor_name != "metax", reason="MetaX per-channel INT8")
 def test_metax_int8_staggered_w2(monkeypatch):
-    from flaggems_vllm.runtime.backend._metax.ops import fused_moe as moe
+    from inspect import getmodule
 
-    if moe._get_device_name() != "MetaX_C550":
+    if torch.cuda.get_device_name(flaggems_vllm.device) != "MetaX C550":
         pytest.skip("Requires C550")
     x, w1, w2, weights, ids, s1, s2 = _make_int8_benchmark_inputs(
         (16, 384, 7168, 384, 6)
@@ -1708,6 +1708,8 @@ def test_metax_int8_staggered_w2(monkeypatch):
             w2_scale=s2,
         )
 
+    # Observe the provider selected by the public operator.
+    moe = getmodule(fused_experts_impl)
     select = moe._use_staggered_w2
     used = []
 
