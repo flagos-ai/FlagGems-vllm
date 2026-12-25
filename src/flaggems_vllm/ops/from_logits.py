@@ -22,6 +22,7 @@ The main kernel's LibTuner key includes a log2 bucket of the output-row count;
 the first call in a new bucket performs a one-time config search.
 """
 
+import logging
 import operator
 
 import torch
@@ -30,6 +31,13 @@ import triton.language as tl
 
 from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry, libtuner
+
+logger = logging.getLogger(__name__)
+
+
+@triton.jit
+def _finite_logits_mask(logits):
+    return (logits > -float("inf")) & (logits < float("inf"))
 
 
 # Fixed 8-lane path for vocab_size <= 8: avoids FlagTree AABS shrinking
@@ -69,7 +77,7 @@ def _from_logits_small_vocab_kernel(
         mask=offsets < vocab_size,
         other=-float("inf"),
     )
-    keep = (logits > -float("inf")) & (logits < float("inf"))
+    keep = _finite_logits_mask(logits)
     keep_i32 = keep.to(tl.int32)
     pos = tl.cumsum(keep_i32, axis=0) - keep_i32
     token_ids_row_ptr = token_ids_ptr + output_row * token_ids_row_stride
@@ -141,7 +149,7 @@ def _from_logits_kernel(
             mask=offsets < vocab_size,
             other=-float("inf"),
         )
-        keep = (logits > -float("inf")) & (logits < float("inf"))
+        keep = _finite_logits_mask(logits)
         keep_i32 = keep.to(tl.int32)
         # Only the first max_num_kept finite ids are written; once the prefix
         # is full, skip the prefix scan and scatter for all later tiles while
@@ -166,38 +174,18 @@ def _from_logits_kernel(
     tl.store(counts_ptr + output_row, count)
 
 
-def from_logits(
-    token_ids: torch.Tensor,
-    packed_mask: torch.Tensor,
-    counts: torch.Tensor,
-    logits: torch.Tensor,
-    cu_num_logits: torch.Tensor,
-    num_sampled_tokens: torch.Tensor,
-    vocab_size: int,
-    max_num_kept: int,
-    rows_per_request: int = 1,
-) -> None:
-    """Write the finite-logit support of active sampling rows.
-
-    Args:
-        token_ids: int32 ``[R, W]`` output; receives ascending finite token ids
-            (truncated to ``max_num_kept`` = ``W``).
-        packed_mask: uint8 ``[R, ceil(vocab_size / 8)]`` output; bit ``t % 8``
-            of byte ``t // 8`` is set iff token ``t`` has finite logits.
-        counts: int32 ``[R]`` output; full finite-token count for each row.
-        logits: ``[total_num_logits, vocab_size]`` floating-point logits on
-            the active accelerator device.
-        cu_num_logits: int32 ``[num_reqs + 1]`` prefix sums of each request's
-            logit rows.
-        num_sampled_tokens: int32 ``[num_reqs]`` active output slots per
-            request; slots at or above this value produce a zero count.
-        vocab_size: vocabulary width, equal to ``logits.shape[1]``.
-        max_num_kept: clamped compact width, equal to ``token_ids.shape[1]``.
-        rows_per_request: fixed output rows allocated per request.
-
-    Returns:
-        None. The output tensors are modified in place.
-    """
+def _validate_from_logits(
+    token_ids,
+    packed_mask,
+    counts,
+    logits,
+    cu_num_logits,
+    num_sampled_tokens,
+    vocab_size,
+    max_num_kept,
+    rows_per_request,
+):
+    """Validate from_logits arguments and return normalized launch metadata."""
     rows_per_request = operator.index(rows_per_request)
     if rows_per_request <= 0:
         raise ValueError(f"rows_per_request must be positive, got {rows_per_request}")
@@ -306,6 +294,53 @@ def from_logits(
         )
     if counts.numel() > 0 and counts.stride(0) != 1:
         raise ValueError("counts must have unit stride")
+
+    return rows_per_request, vocab_size, max_num_kept, num_output_rows
+
+
+def from_logits(
+    token_ids: torch.Tensor,
+    packed_mask: torch.Tensor,
+    counts: torch.Tensor,
+    logits: torch.Tensor,
+    cu_num_logits: torch.Tensor,
+    num_sampled_tokens: torch.Tensor,
+    vocab_size: int,
+    max_num_kept: int,
+    rows_per_request: int = 1,
+) -> None:
+    """Write the finite-logit support of active sampling rows.
+
+    Args:
+        token_ids: int32 ``[R, W]`` output; receives ascending finite token ids
+            (truncated to ``max_num_kept`` = ``W``).
+        packed_mask: uint8 ``[R, ceil(vocab_size / 8)]`` output; bit ``t % 8``
+            of byte ``t // 8`` is set iff token ``t`` has finite logits.
+        counts: int32 ``[R]`` output; full finite-token count for each row.
+        logits: ``[total_num_logits, vocab_size]`` floating-point logits on
+            the active accelerator device.
+        cu_num_logits: int32 ``[num_reqs + 1]`` prefix sums of each request's
+            logit rows.
+        num_sampled_tokens: int32 ``[num_reqs]`` active output slots per
+            request; slots at or above this value produce a zero count.
+        vocab_size: vocabulary width, equal to ``logits.shape[1]``.
+        max_num_kept: clamped compact width, equal to ``token_ids.shape[1]``.
+        rows_per_request: fixed output rows allocated per request.
+
+    Returns:
+        None. The output tensors are modified in place.
+    """
+    rows_per_request, vocab_size, max_num_kept, num_output_rows = _validate_from_logits(
+        token_ids,
+        packed_mask,
+        counts,
+        logits,
+        cu_num_logits,
+        num_sampled_tokens,
+        vocab_size,
+        max_num_kept,
+        rows_per_request,
+    )
 
     if num_output_rows == 0:
         return

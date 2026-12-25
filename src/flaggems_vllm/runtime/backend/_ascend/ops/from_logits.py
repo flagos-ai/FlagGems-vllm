@@ -26,15 +26,15 @@ over for Ascend FP32 contiguous-column logits with a compact width that fits
 one GatherMask block.
 """
 
-import importlib
 import logging
-import operator
 
 import torch
 import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
+from flaggems_vllm.ops.from_logits import _finite_logits_mask, _validate_from_logits
+from flaggems_vllm.ops.from_logits import from_logits as _generic_from_logits
 
 logger = logging.getLogger(__name__)
 
@@ -79,11 +79,6 @@ def _check_block_config():
 _check_block_config()
 
 
-def _generic_from_logits():
-    module = importlib.import_module("flaggems_vllm.ops.from_logits")
-    return module.from_logits
-
-
 if HAS_TLE:
 
     @triton.jit
@@ -123,7 +118,7 @@ if HAS_TLE:
                 mask=offs < vocab_size,
                 other=-float("inf"),
             )
-            keep = (logits > -float("inf")) & (logits < float("inf"))
+            keep = _finite_logits_mask(logits)
             keep_i32 = keep.to(tl.int32)
 
             matrix = tl.reshape(keep_i32, (COLS, ROWS))
@@ -264,132 +259,6 @@ if HAS_TLE:
                 base += chunk_cnt
 
 
-# Keep this validation in sync with the inline checks in the generic
-# ``flaggems_vllm.ops.from_logits`` implementation so both entry points raise
-# the same exceptions for invalid arguments.
-def _validate(
-    token_ids,
-    packed_mask,
-    counts,
-    logits,
-    cu_num_logits,
-    num_sampled_tokens,
-    vocab_size,
-    max_num_kept,
-    rows_per_request,
-):
-    rows_per_request = operator.index(rows_per_request)
-    if rows_per_request <= 0:
-        raise ValueError(f"rows_per_request must be positive, got {rows_per_request}")
-    vocab_size = operator.index(vocab_size)
-    if vocab_size < 0:
-        raise ValueError(f"vocab_size must be non-negative, got {vocab_size}")
-    max_num_kept = operator.index(max_num_kept)
-    if max_num_kept < 0:
-        raise ValueError(f"max_num_kept must be non-negative, got {max_num_kept}")
-
-    if not isinstance(logits, torch.Tensor):
-        raise TypeError("logits must be a torch.Tensor")
-    if logits.device.type == "meta":
-        raise NotImplementedError("from_logits requires materialized logits")
-    if logits.device.type == "cpu":
-        raise NotImplementedError("from_logits requires accelerator logits")
-    if logits.dim() != 2:
-        raise ValueError(f"logits must be 2D, got {logits.dim()}D")
-    if not logits.dtype.is_floating_point:
-        raise TypeError(f"logits must be floating-point, got {logits.dtype}")
-    if logits.shape[1] != vocab_size:
-        raise ValueError(
-            f"logits width ({logits.shape[1]}) must equal vocab_size ({vocab_size})"
-        )
-    if max_num_kept > vocab_size:
-        raise ValueError(
-            f"max_num_kept ({max_num_kept}) must not exceed vocab_size ({vocab_size})"
-        )
-
-    if not isinstance(cu_num_logits, torch.Tensor):
-        raise TypeError("cu_num_logits must be a torch.Tensor")
-    if cu_num_logits.dim() != 1 or cu_num_logits.dtype != torch.int32:
-        raise TypeError("cu_num_logits must be a 1D int32 tensor")
-    if cu_num_logits.stride(0) != 1:
-        raise ValueError("cu_num_logits must have unit stride")
-    if cu_num_logits.device != logits.device:
-        raise ValueError("cu_num_logits must be on the logits device")
-
-    if not isinstance(num_sampled_tokens, torch.Tensor):
-        raise TypeError("num_sampled_tokens must be a torch.Tensor")
-    if num_sampled_tokens.dim() != 1 or num_sampled_tokens.dtype != torch.int32:
-        raise TypeError("num_sampled_tokens must be a 1D int32 tensor")
-    if num_sampled_tokens.stride(0) != 1:
-        raise ValueError("num_sampled_tokens must have unit stride")
-    if num_sampled_tokens.device != logits.device:
-        raise ValueError("num_sampled_tokens must be on the logits device")
-
-    num_reqs = num_sampled_tokens.shape[0]
-    if cu_num_logits.numel() != num_reqs + 1:
-        raise ValueError(
-            f"cu_num_logits must have {num_reqs + 1} entries, "
-            f"got {cu_num_logits.numel()}"
-        )
-    num_output_rows = num_reqs * rows_per_request
-    mask_bytes = (vocab_size + 7) // 8
-
-    if not isinstance(token_ids, torch.Tensor):
-        raise TypeError("token_ids must be a torch.Tensor")
-    if token_ids.dim() != 2 or token_ids.dtype != torch.int32:
-        raise TypeError("token_ids must be a 2D int32 tensor")
-    if token_ids.device != logits.device:
-        raise ValueError("token_ids must be on the logits device")
-    if tuple(token_ids.shape) != (num_output_rows, max_num_kept):
-        raise ValueError(
-            f"token_ids must have shape {(num_output_rows, max_num_kept)}, "
-            f"got {tuple(token_ids.shape)}"
-        )
-    if token_ids.shape[1] > 0 and token_ids.stride(1) != 1:
-        raise ValueError("token_ids must have unit column stride")
-    if (
-        token_ids.shape[0] > 1
-        and token_ids.shape[1] > 0
-        and token_ids.stride(0) < token_ids.shape[1]
-    ):
-        raise ValueError("token_ids rows must not overlap")
-
-    if not isinstance(packed_mask, torch.Tensor):
-        raise TypeError("packed_mask must be a torch.Tensor")
-    if packed_mask.dim() != 2 or packed_mask.dtype != torch.uint8:
-        raise TypeError("packed_mask must be a 2D uint8 tensor")
-    if packed_mask.device != logits.device:
-        raise ValueError("packed_mask must be on the logits device")
-    if tuple(packed_mask.shape) != (num_output_rows, mask_bytes):
-        raise ValueError(
-            f"packed_mask must have shape {(num_output_rows, mask_bytes)}, "
-            f"got {tuple(packed_mask.shape)}"
-        )
-    if packed_mask.shape[1] > 0 and packed_mask.stride(1) != 1:
-        raise ValueError("packed_mask must have unit column stride")
-    if (
-        packed_mask.shape[0] > 1
-        and packed_mask.shape[1] > 0
-        and packed_mask.stride(0) < packed_mask.shape[1]
-    ):
-        raise ValueError("packed_mask rows must not overlap")
-
-    if not isinstance(counts, torch.Tensor):
-        raise TypeError("counts must be a torch.Tensor")
-    if counts.dim() != 1 or counts.dtype != torch.int32:
-        raise TypeError("counts must be a 1D int32 tensor")
-    if counts.device != logits.device:
-        raise ValueError("counts must be on the logits device")
-    if counts.shape[0] != num_output_rows:
-        raise ValueError(
-            f"counts must have {num_output_rows} entries, got {counts.shape[0]}"
-        )
-    if counts.numel() > 0 and counts.stride(0) != 1:
-        raise ValueError("counts must have unit stride")
-
-    return rows_per_request, vocab_size, max_num_kept, num_output_rows
-
-
 def from_logits(
     token_ids: torch.Tensor,
     packed_mask: torch.Tensor,
@@ -403,7 +272,7 @@ def from_logits(
 ) -> None:
     """Ascend implementation of ``from_logits``; see generic op for the contract."""
     logger.debug("GEMS_ASCEND FROM_LOGITS")
-    rows_per_request, vocab_size, max_num_kept, num_output_rows = _validate(
+    rows_per_request, vocab_size, max_num_kept, num_output_rows = _validate_from_logits(
         token_ids,
         packed_mask,
         counts,
@@ -414,7 +283,6 @@ def from_logits(
         max_num_kept,
         rows_per_request,
     )
-
     if num_output_rows == 0:
         return
 
@@ -428,7 +296,7 @@ def from_logits(
         and max_num_kept <= COMPACT_BLOCK
     )
     if not fast:
-        _generic_from_logits()(
+        _generic_from_logits(
             token_ids,
             packed_mask,
             counts,
