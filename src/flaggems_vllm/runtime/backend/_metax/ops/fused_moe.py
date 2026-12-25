@@ -4041,6 +4041,65 @@ def invoke_fused_moe_wna16_triton_kernel(
     )
 
 
+@triton.jit
+def _int8_decode_panels(
+    A, B, C, SA, SB, WEIGHTS, EXPERTS, BN: tl.constexpr, SKEW: tl.constexpr
+):
+    pid = tl.program_id(0)
+    row = pid // (7168 // BN)
+    panel = (pid + SKEW * row) % (7168 // BN)
+    col = panel * BN + tl.arange(0, BN)
+    expert = tl.load(EXPERTS + row)
+    if (expert < 0) | (expert >= 384):
+        tl.store(C + row * 7168 + col, 0.0)
+        return
+    # Replicate the only active route across the 16 lanes required by INT8 MMA.
+    k = tl.arange(0, 128)
+    lane = tl.arange(0, 16)
+    a = A + row * 384 + k
+    b = B + (expert * 7168 + col[:, None]) * 384 + k[None, :]
+    acc = tl.zeros((16, BN), tl.int32)
+    for i in range(3):
+        x = tl.load(a + i * 128)
+        w = tl.load(b + i * 128)
+        acc = tl.dot(
+            tl.broadcast_to(x[None, :], (16, 128)), tl.trans(w), acc, out_dtype=tl.int32
+        )
+    sa = tl.load(SA + row)
+    sb = tl.load(SB + expert * 7168 + col)
+    weight = tl.load(WEIGHTS + row)
+    value = acc.to(tl.float32) * sa * sb[None, :] * weight
+    tl.store(
+        C + (row + lane[:, None]) * 7168 + col[None, :],
+        value.to(tl.bfloat16),
+        lane[:, None] == 0,
+    )
+
+
+def _use_staggered_w2(a, b, c, weights, sa, sb, experts):
+    return (
+        a.shape == (96, 384)
+        and b.shape == (384, 7168, 384)
+        and c.shape == (16, 6, 7168)
+        and weights is not None
+        and weights.shape == (16, 6)
+        and sa is not None
+        and sa.shape == (96, 1)
+        and sb is not None
+        and sb.shape in ((384, 7168), (384, 7168, 1))
+        and experts.shape == (96,)
+        and a.dtype == b.dtype == torch.int8
+        and c.dtype == torch.bfloat16
+        and weights.dtype == sa.dtype == sb.dtype == torch.float32
+        and experts.dtype in (torch.int32, torch.int64)
+        and all(
+            t.device == a.device and t.is_contiguous()
+            for t in (a, b, c, weights, sa, sb, experts)
+        )
+        and _get_device_name() == "MetaX_C550"
+    )
+
+
 def invoke_fused_moe_triton_kernel(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -4084,6 +4143,35 @@ def invoke_fused_moe_triton_kernel(
     else:
         assert A_scale is None
         assert B_scale is None
+
+    if (
+        use_int8_w8a8
+        and per_channel_quant
+        and gemm_stage == "gemm2"
+        and top_k == 1
+        and mul_routed_weight
+        and not FUSE_SILU
+        and B_bias is None
+        and block_shape is None
+        and sorted_token_ids is None
+        and compute_type == tl.bfloat16
+        and _use_staggered_w2(A, B, C, topk_weights, A_scale, B_scale, expert_ids)
+    ):
+        # Each route visits all 28 output panels once, starting at a rotating offset.
+        _int8_decode_panels[(96 * 28,)](
+            A,
+            B,
+            C,
+            A_scale,
+            B_scale,
+            topk_weights,
+            expert_ids,
+            256,
+            1,
+            num_warps=4,
+            num_stages=1,
+        )
+        return
 
     M = A.size(0)
     num_tokens = M * top_k
