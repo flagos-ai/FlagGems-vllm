@@ -2592,8 +2592,8 @@ ops:
 - id: megagate
   description: |
     Fuses BF16 router projection and model-specific DeepSeek/Qwen top-k
-    routing in one kernel launch on NVIDIA Hopper (TLE) and Moore Threads
-    MP31 (TLE).
+    routing in one kernel launch on NVIDIA Hopper (TLE), Moore Threads
+    MP31 (TLE), and Hygon gfx936 (FlagTree Triton with CUDA Graph support).
   for:
     - None
   labels:
