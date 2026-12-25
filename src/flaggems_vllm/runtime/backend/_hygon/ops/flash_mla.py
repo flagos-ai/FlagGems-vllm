@@ -21,9 +21,10 @@ Dispatch order for supported single-token causal BF16/FP16 decode shapes:
    availability and a one-time cached compile probe keyed by shape-critical
    parameters (probe skipped during CUDA graph capture; OOM and unrelated
    errors are re-raised).
-2. Stock pure-Triton 2-loop peeled ``block_ptr`` split-KV kernel
-   (``flash_mla_splitk_attn_kernel``) with ``tl.exp2``, constexpr ``HEAD_DIM``
-   strides, ``sched_latency="mmac5-ds10"``, and wave-quantized ``num_splits``.
+2. Stock pure-Triton rotated-prefetch split-KV kernel
+   (``flash_mla_splitk_attn_kernel``) with ``tl.exp2``, ``k_pe``-first
+   prefetch rotation, page-id reuse across tiles in a page, vectorized raw 2D
+   KV pointers, and wave-quantized ``num_splits``.
 3. Portable ``flash_mla_generic`` fallback for unsupported shapes, dtypes, or
    compile/API incompatibilities.
 """
@@ -442,11 +443,9 @@ def flash_mla_splitk_attn_kernel(
     PAGE_SIZE: tl.constexpr,
     HEAD_DIM_V: tl.constexpr,
     HEAD_DIM: tl.constexpr,
-    KV_ROWS: tl.constexpr,
-    PV_FIRST: tl.constexpr,
     OUT_DIRECT: tl.constexpr,
 ):
-    """Tier 2: stock pure-Triton 2-loop peeled block_ptr split-KV kernel."""
+    """Tier 2: stock pure-Triton rotated-prefetch split-KV kernel with safe tail."""
     m_id = tl.program_id(0)
     b_id = tl.program_id(1)
     s_id = tl.program_id(2)
@@ -465,6 +464,11 @@ def flash_mla_splitk_attn_kernel(
 
     offs_c = tl.arange(0, HALF_DV)
     offs_kpe = tl.arange(0, ROPE_DIM)
+    offs_n = tl.arange(0, BLOCK_N)
+    c0 = tl.max_contiguous(tl.multiple_of(offs_c, 8), 8)[None, :]
+    c1 = tl.max_contiguous(tl.multiple_of(HALF_DV + offs_c, 8), 8)[None, :]
+    cp = tl.max_contiguous(tl.multiple_of(HEAD_DIM_V + offs_kpe, 8), 8)[None, :]
+
     q_row = b_id * stride_q_b + offs_h[:, None] * stride_q_h
     q0 = tl.load(Q + q_row + offs_c[None, :], mask=mask_h[:, None], other=0.0)
     q1 = tl.load(
@@ -480,73 +484,53 @@ def flash_mla_splitk_attn_kernel(
     acc1 = tl.zeros([BLOCK_H, HALF_DV], dtype=tl.float32)
     bt_base = Req_to_tokens + b_id * stride_bt_b
 
-    for tile in tl.range(0, n_full, num_stages=1):
-        tok = kv_start + tile * BLOCK_N
-        page_id = tl.load(bt_base + tok // PAGE_SIZE)
-        row_start = page_id * PAGE_SIZE + (tok % PAGE_SIZE)
-        bp_lo = tl.make_block_ptr(
-            Kv_cache,
-            [KV_ROWS, HEAD_DIM_V],
-            [HEAD_DIM, 1],
-            [row_start, 0],
-            [BLOCK_N, HALF_DV],
-            (1, 0),
-        )
-        bp_hi = tl.make_block_ptr(
-            Kv_cache + HALF_DV,
-            [KV_ROWS, HEAD_DIM_V],
-            [HEAD_DIM, 1],
-            [row_start, 0],
-            [BLOCK_N, HALF_DV],
-            (1, 0),
-        )
-        bp_pe = tl.make_block_ptr(
-            Kv_cache + HEAD_DIM_V,
-            [KV_ROWS, ROPE_DIM],
-            [HEAD_DIM, 1],
-            [row_start, 0],
-            [BLOCK_N, ROPE_DIM],
-            (1, 0),
-        )
-        k0 = tl.load(bp_lo)
-        k1 = tl.load(bp_hi)
-        qk = tl.dot(q0, tl.trans(k0))
-        qk = tl.dot(q1, tl.trans(k1), acc=qk)
-        k_pe = tl.load(bp_pe)
-        qk = tl.dot(q_pe, tl.trans(k_pe), acc=qk)
-        qk = qk * sm_scale_log2e
+    # Software-rotated prefetch loop: overlap next-tile HBM loads (k_pe first)
+    # with the loop back-edge and avoid reloading page_id within a page.
+    if n_full > 0:
+        page_cur = tl.load(bt_base + kv_start // PAGE_SIZE)
+        r0 = page_cur * PAGE_SIZE + (kv_start % PAGE_SIZE)
+        rp0 = Kv_cache + (r0 + offs_n[:, None]) * HEAD_DIM
+        kp_cur = tl.load(rp0 + cp)
+        k0_cur = tl.load(rp0 + c0)
+        k1_cur = tl.load(rp0 + c1)
+        for tile in tl.range(0, n_full, num_stages=1):
+            qk = tl.dot(q0, tl.trans(k0_cur))
+            qk = tl.dot(q1, tl.trans(k1_cur), acc=qk)
+            qk = tl.dot(q_pe, tl.trans(kp_cur), acc=qk)
+            qk = qk * sm_scale_log2e
 
-        local_max = tl.max(qk, axis=1)
-        new_max = tl.maximum(e_max, local_max)
-        re_scale = tl.exp2(e_max - new_max)
-        p = tl.exp2(qk - new_max[:, None])
-        e_sum = e_sum * re_scale + tl.sum(p, axis=1)
-        acc0 = acc0 * re_scale[:, None]
-        acc1 = acc1 * re_scale[:, None]
-        e_max = new_max
-        p_bf16 = p.to(k0.dtype, fp_downcast_rounding="rtz")
-        if PV_FIRST:
-            acc1 = tl.dot(p_bf16, k1, acc=acc1)
-            acc0 = tl.dot(p_bf16, k0, acc=acc0)
-        else:
-            acc0 = tl.dot(p_bf16, k0, acc=acc0)
-            acc1 = tl.dot(p_bf16, k1, acc=acc1)
+            local_max = tl.max(qk, axis=1)
+            new_max = tl.maximum(e_max, local_max)
+            re_scale = tl.exp2(e_max - new_max)
+            p = tl.exp2(qk - new_max[:, None])
+            e_sum = e_sum * re_scale + tl.sum(p, axis=1)
+            acc0 = acc0 * re_scale[:, None]
+            acc1 = acc1 * re_scale[:, None]
+            e_max = new_max
+            p_bf16 = p.to(k0_cur.dtype, fp_downcast_rounding="rtz")
+            acc0 = tl.dot(p_bf16, k0_cur, acc=acc0)
+            acc1 = tl.dot(p_bf16, k1_cur, acc=acc1)
+
+            if tile + 1 < n_full:
+                tok_n = kv_start + (tile + 1) * BLOCK_N
+                if (tok_n % PAGE_SIZE) == 0:
+                    page_cur = tl.load(bt_base + tok_n // PAGE_SIZE)
+                rn = page_cur * PAGE_SIZE + (tok_n % PAGE_SIZE)
+                rpn = Kv_cache + (rn + offs_n[:, None]) * HEAD_DIM
+                kp_cur = tl.load(rpn + cp)
+                k0_cur = tl.load(rpn + c0)
+                k1_cur = tl.load(rpn + c1)
 
     if rem > 0:
         tok = kv_start + n_full * BLOCK_N
-        offs_n = tl.arange(0, BLOCK_N)
         valid_n = offs_n < rem
         page_id = tl.load(bt_base + tok // PAGE_SIZE)
         row_start = page_id * PAGE_SIZE + (tok % PAGE_SIZE)
         tail_row_ptr = Kv_cache + (row_start + offs_n[:, None]) * HEAD_DIM
         tail_mask = valid_n[:, None]
-        k0 = tl.load(tail_row_ptr + offs_c[None, :], mask=tail_mask, other=0.0)
-        k1 = tl.load(
-            tail_row_ptr + (HALF_DV + offs_c)[None, :], mask=tail_mask, other=0.0
-        )
-        k_pe = tl.load(
-            tail_row_ptr + (HEAD_DIM_V + offs_kpe)[None, :], mask=tail_mask, other=0.0
-        )
+        k0 = tl.load(tail_row_ptr + c0, mask=tail_mask, other=0.0)
+        k1 = tl.load(tail_row_ptr + c1, mask=tail_mask, other=0.0)
+        k_pe = tl.load(tail_row_ptr + cp, mask=tail_mask, other=0.0)
         qk = tl.dot(q0, tl.trans(k0))
         qk = tl.dot(q1, tl.trans(k1), acc=qk)
         qk = tl.dot(q_pe, tl.trans(k_pe), acc=qk)
@@ -848,11 +832,9 @@ def _run_hygon_bp2(
     h_q: int,
     d: int,
     dv: int,
-    kv_rows: int,
     n_head_groups: int,
     sm_scale_log2e: float,
     opt_names: frozenset[str],
-    kv_nbytes: int,
 ) -> torch.Tensor:
     num_splits, split_len = _choose_num_splits(
         n_head_groups,
@@ -881,8 +863,6 @@ def _run_hygon_bp2(
         extra_opts["kpack"] = _KPACK
     if "waves_per_eu" in opt_names:
         extra_opts["waves_per_eu"] = 1
-    if "sched_latency" in opt_names:
-        extra_opts["sched_latency"] = "mmac5-ds10"
 
     grid_attn = (n_head_groups, b, num_splits)
     flash_mla_splitk_attn_kernel[grid_attn](
@@ -908,8 +888,6 @@ def _run_hygon_bp2(
         PAGE_SIZE=block_size,
         HEAD_DIM_V=dv,
         HEAD_DIM=d,
-        KV_ROWS=kv_rows,
-        PV_FIRST=(kv_nbytes >= 2**31),
         OUT_DIRECT=(num_splits == 1),
         num_warps=_NUM_WARPS,
         num_stages=_NUM_STAGES,
@@ -934,7 +912,6 @@ def _run_hygon_splitk(
 ) -> torch.Tensor:
     _ = h_kv
     opt_names = _hcu_compile_option_names()
-    kv_rows = blocked_k.numel() // d
     n_head_groups = triton.cdiv(h_q, _BLOCK_H)
     sm_scale_log2e = (1.0 / math.sqrt(d)) * _LOG2E
 
@@ -1014,7 +991,7 @@ def _run_hygon_splitk(
                 _DIRECT_LDS_PROBE_CACHE[probe_key] = True
                 return out
 
-    # Tier 2: stock pure-Triton 2-loop peeled block_ptr split-KV kernel.
+    # Tier 2: stock pure-Triton rotated-prefetch split-KV kernel.
     return _run_hygon_bp2(
         q_flat,
         kv_flat,
@@ -1027,11 +1004,9 @@ def _run_hygon_splitk(
         h_q,
         d,
         dv,
-        kv_rows,
         n_head_groups,
         sm_scale_log2e,
         opt_names,
-        blocked_k.nbytes,
     )
 
 
