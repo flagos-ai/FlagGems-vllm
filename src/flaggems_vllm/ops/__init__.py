@@ -186,6 +186,7 @@ from flaggems_vllm.ops.gemma4_fused_routing_kernel_triton import (
     gemma4_fused_routing_kernel_triton,
 )
 from flaggems_vllm.ops.gemma_rms_norm import gemma_rms_norm
+from flaggems_vllm.ops.get_mla_metadata import get_mla_metadata
 from flaggems_vllm.ops.input_batch import get_num_sampled_and_rejected
 from flaggems_vllm.ops.grouped_topk import grouped_topk
 from flaggems_vllm.ops.hc_expand import hc_expand
@@ -538,6 +539,7 @@ __all__ = [
     "gemma4_fused_routing_kernel_triton",
     "gemma_rms_norm",
     "GemmReduceScatterConfig",
+    "get_mla_metadata",
     "get_moe_permute_scratch",
     "get_num_sampled_and_rejected",
     "gptq_shuffle",
