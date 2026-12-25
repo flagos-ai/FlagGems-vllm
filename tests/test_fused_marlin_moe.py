@@ -64,7 +64,8 @@ def _is_hopper():
 @pytest.mark.fused_marlin_moe_w4a16
 @pytest.mark.fused_marlin_moe_w8a16
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name not in ("hygon", "metax", "mthreads", "nvidia", "thead"),
+    flaggems_vllm.vendor_name
+    not in ("ascend", "hygon", "metax", "mthreads", "nvidia", "thead"),
     reason="requires a registered Marlin MoE implementation",
 )
 def test_fused_marlin_moe_backend_registration():
@@ -713,9 +714,21 @@ def _expert_routes(ids, num_experts):
 
 
 def _reference_w8a16_grouped(
-    hs, w1_ref, w2_ref, tw, ti, apply_router_weight_on_input=False
+    hs, w1_ref, w2_ref, tw, ti, apply_router_weight_on_input=False, group128=None
 ):
     """FP32 MoE reference with one weight conversion per active expert."""
+
+    def decode_weight(bank, expert, layer):
+        codes = bank[expert]
+        if group128 is None:
+            return codes.float()
+        # Dequantize integer codes directly in FP32 without BF16/FP16 rounding.
+        bits, scales = group128
+        if bits == 4:
+            codes = torch.stack((codes & 15, codes >> 4), dim=-1).flatten(-2)
+        signed = codes.float().unflatten(-1, (-1, 128)) - (1 << (bits - 1))
+        return (signed * scales[layer][expert].float().unsqueeze(-1)).flatten(-2)
+
     ref = torch.zeros_like(hs, dtype=torch.float32)
     for expert, tokens, slots in _expert_routes(ti, w1_ref.shape[0]):
         if flaggems_vllm.vendor_name == "mthreads":
@@ -725,8 +738,10 @@ def _reference_w8a16_grouped(
         route_input = (
             route_input * route_weight if apply_router_weight_on_input else route_input
         )
-        gate, up = (route_input @ w1_ref[expert].float().T).chunk(2, dim=-1)
-        values = (torch.nn.functional.silu(gate) * up) @ w2_ref[expert].float().T
+        gate, up = (route_input @ decode_weight(w1_ref, expert, 0).T).chunk(2, dim=-1)
+        values = (torch.nn.functional.silu(gate) * up) @ decode_weight(
+            w2_ref, expert, 1
+        ).T
         if apply_router_weight_on_input:
             ref.index_add_(0, tokens, values)
         else:
@@ -750,19 +765,30 @@ def _check_w4a16_int4(inputs, apply_router_weight_on_input):
         quant_type_id=QUANT_TYPE_UINT4B8,
         apply_router_weight_on_input=apply_router_weight_on_input,
     )
-    reference = (
-        _reference_w8a16_grouped
-        if flaggems_vllm.vendor_name == "nvidia"
-        else _reference_swiglu_moe
-    )
-    ref = reference(
-        hs,
-        w1_ref,
-        w2_ref,
-        tw,
-        ti,
-        apply_router_weight_on_input=apply_router_weight_on_input,
-    )
+    if flaggems_vllm.vendor_name == "ascend":
+        ref = _reference_w8a16_grouped(
+            hs,
+            w1_q,
+            w2_q,
+            tw,
+            ti,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+            group128=(4, (w1s, w2s)),
+        )
+    else:
+        reference = (
+            _reference_w8a16_grouped
+            if flaggems_vllm.vendor_name == "nvidia"
+            else _reference_swiglu_moe
+        )
+        ref = reference(
+            hs,
+            w1_ref,
+            w2_ref,
+            tw,
+            ti,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+        )
     torch_device_fn.synchronize()
 
     max_diff = compute_max_diff(result.float(), ref)
@@ -1487,7 +1513,10 @@ def _check_w8a16_int8(config, dtype):
         topk_weights=tw,
         topk_ids=ti,
     )
-    ref = _reference_w8a16_grouped(hs, w1_ref, w2_ref, tw, ti)
+    if flaggems_vllm.vendor_name == "ascend":
+        ref = _reference_w8a16_grouped(hs, w1_q, w2_q, tw, ti, group128=(8, (w1s, w2s)))
+    else:
+        ref = _reference_w8a16_grouped(hs, w1_ref, w2_ref, tw, ti)
     torch_device_fn.synchronize()
     # INT8 should be tighter than INT4; same vLLM Marlin metric.
     max_diff = compute_max_diff(result.float(), ref)
@@ -3025,20 +3054,20 @@ def test_fused_marlin_moe_w8a16_projection_cancellation(tokens, n):
 
 @pytest.mark.fused_marlin_moe_w8a16
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend", reason="Ascend FP16 streaming weight reads"
+    flaggems_vllm.vendor_name != "ascend", reason="Ascend streaming weight reads"
 )
 @pytest.mark.parametrize("tokens", [1, 33])
-def test_fused_marlin_moe_w8a16_streaming_weight_updates(tokens):
-    hs, w1, w2, ref1, ref2, probs, ids, s1, s2 = _make_inputs_w8a16_int8(
-        tokens, 4, 1024, 1024, 2, torch.float16, flaggems_vllm.device
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_fused_marlin_moe_w8a16_streaming_weight_updates(tokens, dtype):
+    hs, w1, w2, _, _, probs, ids, s1, s2 = _make_inputs_w8a16_int8(
+        tokens, 4, 1024, 1024, 2, dtype, flaggems_vllm.device
     )
     args = hs, w1, w2, None, None, s1, s2, probs, ids, QUANT_TYPE_UINT8B128
     flaggems_vllm.fused_marlin_moe(*args)
     # An in-place update must be visible through the read alias after repacking.
     w2[..., 512:].fill_(128)
-    ref2[..., 512:].zero_()
     actual = flaggems_vllm.fused_marlin_moe(*args)
-    expected = _reference_w8a16_grouped(hs, ref1, ref2, probs, ids)
+    expected = _reference_w8a16_grouped(hs, w1, w2, probs, ids, group128=(8, (s1, s2)))
     error = compute_max_diff(actual.float(), expected)
     gems_assert_close(
         error, to_reference(torch.zeros_like(error)), torch.float32, atol=0.04
@@ -3051,7 +3080,7 @@ def test_fused_marlin_moe_w8a16_streaming_weight_updates(tokens):
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_fused_marlin_moe_w8a16_rectangular_panels(dtype):
-    hs, w1, w2, ref1, ref2, probs, ids, s1, s2 = _make_inputs_w8a16_int8(
+    hs, w1, w2, _, _, probs, ids, s1, s2 = _make_inputs_w8a16_int8(
         256, 8, 3072, 1024, 4, dtype, flaggems_vllm.device
     )
     # Exercise short and multi-panel experts plus the final 32 columns of the
@@ -3065,7 +3094,7 @@ def test_fused_marlin_moe_w8a16_rectangular_panels(dtype):
     actual = flaggems_vllm.fused_marlin_moe(
         hs, w1, w2, None, None, s1, s2, probs, ids, QUANT_TYPE_UINT8B128
     )
-    expected = _reference_w8a16_grouped(hs, ref1, ref2, probs, ids)
+    expected = _reference_w8a16_grouped(hs, w1, w2, probs, ids, group128=(8, (s1, s2)))
     error = compute_max_diff(actual.float(), expected)
     gems_assert_close(
         error, to_reference(torch.zeros_like(error)), torch.float32, atol=0.04
@@ -3077,23 +3106,180 @@ def test_fused_marlin_moe_w8a16_rectangular_panels(dtype):
     flaggems_vllm.vendor_name != "ascend", reason="Ascend workspace bound"
 )
 @pytest.mark.parametrize(("hidden_size", "workspace_mib"), [(1024, 24), (2048, 40)])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_fused_marlin_moe_w8a16_segmented_experts(
-    monkeypatch, hidden_size, workspace_mib
+    monkeypatch, hidden_size, workspace_mib, dtype
 ):
     # The hot expert spans several workspace segments. Other experts can be empty.
     backend = importlib.import_module(flaggems_vllm.fused_marlin_moe.__module__)
     # With the wider output, the down projection needs several column strips.
     monkeypatch.setattr(backend, "GROUPED_WORKSPACE_BYTES", workspace_mib << 20)
-    hs, w1, w2, ref1, ref2, probs, ids, s1, s2 = _make_inputs_w8a16_int8(
-        1057, 32, hidden_size, 1024, 4, torch.float16, flaggems_vllm.device
+    hs, w1, w2, _, _, probs, ids, s1, s2 = _make_inputs_w8a16_int8(
+        1057, 32, hidden_size, 1024, 4, dtype, flaggems_vllm.device
     )
     ids = ids.to(torch.int64) % 16
     ids[:, 0] = 0
     actual = flaggems_vllm.fused_marlin_moe(
         hs, w1, w2, None, None, s1, s2, probs, ids, QUANT_TYPE_UINT8B128
     )
-    expected = _reference_w8a16_grouped(hs, ref1, ref2, probs, ids)
+    expected = _reference_w8a16_grouped(hs, w1, w2, probs, ids, group128=(8, (s1, s2)))
     error = compute_max_diff(actual.float(), expected)
     gems_assert_close(
         error, to_reference(torch.zeros_like(error)), torch.float32, atol=0.04
     )
+
+
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend true W8A16")
+@pytest.mark.parametrize("outlier", ["input", "swiglu"])
+def test_fused_marlin_moe_bf16_activation_range_ascend(outlier):
+    # A 512:1 channel ratio is exact in BF16. Dynamic INT8 activation quantization
+    # within a 128-channel group would round the selected unit lane to zero.
+    device = flaggems_vllm.device
+    k = n = 1024
+    x = torch.zeros((1, k), dtype=torch.bfloat16, device=device)
+    x[:, 1] = 1
+    w1 = torch.full((1, 2 * n, k), 128, dtype=torch.uint8, device=device)
+    w1[:, :n, 1] = 160
+    w1[:, n:, 1] = 129
+    w2 = torch.full((1, k, n), 128, dtype=torch.uint8, device=device)
+    w2[:, :, 1] = 129
+    s1 = torch.ones((1, 2 * n, k // 128), dtype=x.dtype, device=device)
+    s2 = torch.ones((1, k, n // 128), dtype=x.dtype, device=device)
+    if outlier == "input":
+        x[:, 0] = 512
+    else:
+        s1[:, n, 0] = 512
+    probs = torch.ones((1, 1), dtype=torch.float32, device=device)
+    ids = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    actual = flaggems_vllm.fused_marlin_moe(
+        x, w1, w2, None, None, s1, s2, probs, ids, QUANT_TYPE_UINT8B128
+    )
+    gems_assert_equal(actual, to_reference(torch.full_like(x, 32)))
+
+
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend true W8A16")
+def test_fused_marlin_moe_bf16_batch_transitions_ascend():
+    # Reuse one integer weight bank across decode, grouped routing, and prefill.
+    e, k, n = 32, 4096, 256
+    device = flaggems_vllm.device
+    w1 = torch.full((e, 2 * n, k), 128, device=device, dtype=torch.uint8)
+    w2 = torch.full((e, k, n), 128, device=device, dtype=torch.uint8)
+    s1 = torch.ones((e, 2 * n, k // 128), device=device, dtype=torch.bfloat16)
+    s2 = torch.ones((e, k, n // 128), device=device, dtype=torch.bfloat16)
+    w1[:, :n, 1] = 160
+    w1[:, n:, 1] = 129
+    s1[:, n, 0] = 512
+    w2[:, :, 1] = 129
+    w2[:, :, 129] = 127
+    s2[:, :, 1] = 0.5
+    for m in (1, 64, 1536, 1):
+        x = torch.zeros((m, k), device=device, dtype=torch.bfloat16)
+        x[:, 0] = 512
+        x[:, 1] = 1
+        ids = torch.arange(2 * m, device=device, dtype=torch.int32).view(m, 2) % e
+        p = torch.full((m, 2), 0.5, device=device, dtype=torch.float32)
+        args = x, w1, w2, None, None, s1, s2, p, ids, QUANT_TYPE_UINT8B128
+        actual = flaggems_vllm.fused_marlin_moe(*args)
+        gems_assert_equal(actual, to_reference(torch.full_like(x, 16)))
+        if m == 64:
+            # Negative expert outputs scaled by zero routing weights must
+            # preserve +0.0 from the FP32 accumulator.
+            s2[:, :, 1] = 2
+            p.zero_()
+            muted = flaggems_vllm.fused_marlin_moe(*args)
+            bits = muted.view(torch.int16)
+            gems_assert_equal(bits, to_reference(torch.zeros_like(bits)))
+            s2[:, :, 1] = 0.5
+    s2[:, :, 1] = 0.25
+    updated = flaggems_vllm.fused_marlin_moe(*args)
+    gems_assert_equal(updated, to_reference(torch.full_like(x, 24)))
+
+
+@pytest.mark.fused_marlin_moe_w4a16
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend empty batch")
+@pytest.mark.parametrize(
+    ("quant_type_id", "dtype", "pack"),
+    [
+        (QUANT_TYPE_UINT4B8, torch.bfloat16, 2),
+        (QUANT_TYPE_UINT8B128, torch.bfloat16, 1),
+        (QUANT_TYPE_UINT8B128, torch.float16, 1),
+    ],
+)
+def test_fused_marlin_moe_empty_batch_ascend(quant_type_id, dtype, pack):
+    device = flaggems_vllm.device
+    e, k, n, topk = 4, 256, 256, 2
+    x = torch.empty((0, k), device=device, dtype=dtype)
+    w1 = torch.full((e, 2 * n, k // pack), 128, device=device, dtype=torch.uint8)
+    w2 = torch.full((e, k, n // pack), 128, device=device, dtype=torch.uint8)
+    s1 = torch.ones((e, 2 * n, k // 128), device=device, dtype=dtype)
+    s2 = torch.ones((e, k, n // 128), device=device, dtype=dtype)
+    probs = torch.empty((0, topk), device=device, dtype=torch.float32)
+    ids = torch.empty((0, topk), device=device, dtype=torch.int32)
+    out = flaggems_vllm.fused_marlin_moe(
+        x, w1, w2, None, None, s1, s2, probs, ids, quant_type_id
+    )
+    assert out.shape == (0, k) and out.dtype == dtype
+
+
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend nonfinite")
+def test_fused_marlin_moe_nonfinite_ascend():
+    device = flaggems_vllm.device
+    e, k, n = 4, 512, 256
+    w1 = torch.full((e, 2 * n, k), 129, device=device, dtype=torch.uint8)
+    w2 = torch.full((e, k, n), 129, device=device, dtype=torch.uint8)
+    s1 = torch.full((e, 2 * n, k // 128), 1.0 / k, device=device, dtype=torch.bfloat16)
+    s2 = torch.full((e, k, n // 128), 1.0 / n, device=device, dtype=torch.bfloat16)
+    # Poison an unselected expert with NaN and Inf scales; active output must stay finite.
+    s1[3].fill_(float("nan"))
+    s2[3].fill_(float("inf"))
+    x = torch.ones((4, k), device=device, dtype=torch.bfloat16)
+    ids = torch.zeros((4, 2), device=device, dtype=torch.int32)
+    ids[:, 1] = 1
+    probs = torch.full((4, 2), 0.5, device=device, dtype=torch.float32)
+    out = flaggems_vllm.fused_marlin_moe(
+        x, w1, w2, None, None, s1, s2, probs, ids, QUANT_TYPE_UINT8B128
+    )
+    assert torch.isfinite(out).all().item()
+    # Nonfinite activation propagates cleanly to the corresponding row without hanging.
+    x_nan = x.clone()
+    x_nan[0, 0] = float("nan")
+    x_nan[1, 0] = float("inf")
+    out_nf = flaggems_vllm.fused_marlin_moe(
+        x_nan, w1, w2, None, None, s1, s2, probs, ids, QUANT_TYPE_UINT8B128
+    )
+    assert torch.isnan(out_nf[0]).any().item()
+    assert not torch.isfinite(out_nf[1]).all().item()
+    assert torch.isfinite(out_nf[2:]).all().item()
+
+
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend weight cache")
+def test_fused_marlin_moe_weight_cache_eviction_ascend(monkeypatch):
+    backend = importlib.import_module(flaggems_vllm.fused_marlin_moe.__module__)
+    weights_mod = importlib.import_module(backend.prepare_weights.__module__)
+    weights_mod._WEIGHT_CACHE.clear()
+    device = flaggems_vllm.device
+    hs, w1, w2, _, _, probs, ids, s1, s2 = _make_inputs_w8a16_int8(
+        4, 4, 512, 256, 2, torch.bfloat16, device
+    )
+    # Cap cache below w1 + w2 so inserting w2 evicts w1 while keeping accuracy intact.
+    cap = w1.nbytes + s1.nbytes + 1024
+    monkeypatch.setattr(weights_mod._WEIGHT_CACHE, "max_bytes", cap)
+    actual = flaggems_vllm.fused_marlin_moe(
+        hs, w1, w2, None, None, s1, s2, probs, ids, QUANT_TYPE_UINT8B128
+    )
+    dev_idx = backend.resolve_device_index(hs.device)
+    cached_bytes = sum(
+        e.nbytes for e in weights_mod._WEIGHT_CACHE.banks[dev_idx].values()
+    )
+    assert cached_bytes <= cap
+    expected = _reference_w8a16_grouped(hs, w1, w2, probs, ids, group128=(8, (s1, s2)))
+    error = compute_max_diff(actual.float(), expected)
+    gems_assert_close(
+        error, to_reference(torch.zeros_like(error)), torch.float32, atol=0.02
+    )
+    weights_mod._WEIGHT_CACHE.clear()

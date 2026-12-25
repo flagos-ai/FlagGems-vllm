@@ -167,10 +167,11 @@ GROUP_SIZE = 128
 if flaggems_vllm.vendor_name == "ascend":
     from importlib.util import find_spec
 
-    from .marlin_moe import supports_marlin
-
     HAS_REQUIRED_VLLM = find_spec("vllm_ascend") is not None
-    SUPPORTED_DEVICE = supports_marlin("ascend") and HAS_REQUIRED_VLLM
+    SUPPORTED_DEVICE = (
+        flaggems_vllm.fused_marlin_moe is not gems_fused_marlin_moe
+        and HAS_REQUIRED_VLLM
+    )
 
 # -----------------------------------------------------------------------------
 # Hygon path helpers. The Hygon backend consumes plain output-major uint4b8
@@ -739,7 +740,7 @@ def _gems_call(
 @pytest.mark.fused_marlin_moe_w4a16
 @pytest.mark.skipif(
     not SUPPORTED_DEVICE,
-    reason="requires NVIDIA Hopper, Hygon, MetaX, or Moore Threads",
+    reason="requires NVIDIA Hopper, Ascend, Hygon, MetaX, or Moore Threads",
 )
 def test_fused_marlin_moe_w4a16_int4():
     """
@@ -750,7 +751,7 @@ def test_fused_marlin_moe_w4a16_int4():
     if flaggems_vllm.vendor_name == "ascend":
         from .ascend_marlin_moe import AscendMarlinBenchmark
 
-        AscendMarlinBenchmark(4).run()
+        AscendMarlinBenchmark(4, QUANT_TYPE_UINT4B8).run()
         return
     bench = FusedMarlinMoEW4A16INT4Benchmark(
         op_name="fused_marlin_moe_w4a16",

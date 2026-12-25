@@ -14,9 +14,11 @@
 
 """Native single-device vLLM-Ascend MoE baselines for the Marlin benchmarks."""
 
+import json
 from functools import lru_cache
 from itertools import groupby
 from operator import itemgetter
+from pathlib import Path
 from types import SimpleNamespace
 
 import torch
@@ -25,9 +27,8 @@ from vllm_ascend.ops.fused_moe.token_dispatcher import TokenDispatcherWithAllGat
 from vllm_ascend.quantization.quant_type import QuantType
 
 import flaggems_vllm
-from flaggems_vllm.ops.fused_marlin_moe import QUANT_TYPE_UINT4B8, QUANT_TYPE_UINT8B128
 
-from .marlin_moe import MarlinBenchmark, core_shapes
+from .base import Benchmark
 
 try:
     from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp
@@ -48,6 +49,20 @@ else:
         build_mlp_compute_input,
         build_token_dispatch_input,
     )
+
+
+def _core_shapes(tokens):
+    # Mixtral-8x7B, DeepSeek-V3 TP8, Qwen3.5-397B, and DeepSeek-V4-Flash.
+    return [
+        (m, *geometry)
+        for geometry in (
+            (8, 4096, 14336, 2),
+            (256, 7168, 2048, 8),
+            (512, 4096, 1024, 10),
+            (256, 4096, 2048, 6),
+        )
+        for m in tokens
+    ]
 
 
 @lru_cache(maxsize=16)
@@ -107,7 +122,7 @@ def native_moe(x, w1, w2, probabilities, ids, s1=None, s2=None, z1=None, z2=None
         )
     inputs = build_fused_experts_input(
         hidden_states=x,
-        topk_weights=probabilities.to(x.dtype),
+        topk_weights=probabilities,
         topk_ids=ids,
         w1=w1,
         w2=w2,
@@ -150,7 +165,7 @@ def native_moe(x, w1, w2, probabilities, ids, s1=None, s2=None, z1=None, z2=None
 
 
 def make_weights(experts, output_size, input_size, dtype, bits):
-    """Prepare PR, reference and vendor layouts outside the timed call, one expert at a time."""
+    """Prepare candidate and vendor layouts outside the timed call, one expert at a time."""
     from tests.test_fused_marlin_moe import (
         _gptq_quantize_uint4b8,
         _gptq_quantize_uint8b128,
@@ -165,10 +180,6 @@ def make_weights(experts, output_size, input_size, dtype, bits):
     scales = torch.empty(
         (experts, output_size, input_size // 128), device=device, dtype=dtype
     )
-    decoded = torch.empty(
-        (experts, input_size, output_size), device=device, dtype=torch.bfloat16
-    )
-    native = decoded
     if bits == 4:
         try:
             from vllm_ascend.quantization.methods.wna16.w4a16 import pack_to_int32
@@ -178,25 +189,33 @@ def make_weights(experts, output_size, input_size, dtype, bits):
         native = torch.empty(
             (experts, input_size, output_size // 8), device=device, dtype=torch.int32
         )
+    else:
+        native = torch.empty(
+            (experts, input_size, output_size), device=device, dtype=torch.bfloat16
+        )
     for expert in range(experts):
         source = (
             torch.randn((output_size, input_size), device=device, dtype=dtype) / 10.0
         )
         if bits == 4:
-            ref, nibbles, scale = _gptq_quantize_uint4b8(source, 128)
+            _, nibbles, scale = _gptq_quantize_uint4b8(source, 128)
             codes[expert] = nibbles[:, ::2] | (nibbles[:, 1::2] << 4)
             signed = (nibbles.to(torch.int32) - 8).T.contiguous()
             native[expert] = pack_to_int32(signed[None])[0]
         else:
             ref, codes[expert], scale = _gptq_quantize_uint8b128(source, 128)
+            native[expert].copy_(ref.T)
         scales[expert] = scale
-        decoded[expert].copy_(ref.T)
-    return codes, scales, decoded, native
+    return codes, scales, native
 
 
-class AscendMarlinBenchmark(MarlinBenchmark):
-    def __init__(self, bits):
+class AscendMarlinBenchmark(Benchmark):
+    DEFAULT_SHAPE_DESC = "M, E, K, N, topk"
+
+    def __init__(self, bits, quant_type_id):
         self.bits = bits
+        self.quant_type_id = quant_type_id
+        self.verdicts = []
         if bits == 4:
             tokens = (1, 4, 8, 16, 32, 64, 128, 256)
         else:
@@ -205,22 +224,31 @@ class AscendMarlinBenchmark(MarlinBenchmark):
             f"fused_marlin_moe_w{bits}a16", self.native_apply, dtypes=[torch.bfloat16]
         )
         self.base_variant = "int4" if bits == 4 else "bf16"
-        self.DEFAULT_SHAPES = core_shapes(tokens)
+        self.DEFAULT_SHAPES = _core_shapes(tokens)
         self.set_gems(self.gems_apply)
+
+    def set_shapes(self, shape_file_path=None):
+        if (
+            shape_file_path
+            and Path(shape_file_path).resolve()
+            != Path(__file__).with_name("core_shapes.yaml").resolve()
+        ):
+            return super().set_shapes(shape_file_path)
+        self.shapes = self.DEFAULT_SHAPES.copy()
+        self.shape_desc = self.DEFAULT_SHAPE_DESC
 
     def native_apply(
         self, x, w1, w2, s1, s2, native1, native2, ns1, ns2, probs, ids, *offsets
     ):
         if self.bits == 4:
             return native_moe(x, native1, native2, probs, ids, ns1, ns2, *offsets)
-        return native_moe(ns1 if ns1 is not None else x, native1, native2, probs, ids)
+        return native_moe(x, native1, native2, probs, ids)
 
     def gems_apply(
         self, x, w1, w2, s1, s2, native1, native2, ns1, ns2, probs, ids, *offsets
     ):
-        quant_type = QUANT_TYPE_UINT4B8 if self.bits == 4 else QUANT_TYPE_UINT8B128
         return flaggems_vllm.fused_marlin_moe(
-            x, w1, w2, None, None, s1, s2, probs, ids, quant_type
+            x, w1, w2, None, None, s1, s2, probs, ids, self.quant_type_id
         )
 
     def get_input_iter(self, dtype):
@@ -230,18 +258,58 @@ class AscendMarlinBenchmark(MarlinBenchmark):
             else:
                 yield from self.int8_inputs(cases, geometry, dtype)
 
-    def int4_inputs(self, cases, geometry, dtype):
-        from tests.accuracy_utils import gems_assert_close
+    def verify(self, inputs):
         from tests.test_fused_marlin_moe import (
             _reference_w8a16_grouped,
             compute_max_diff,
         )
 
+        x, w1, w2, s1, s2, _, _, _, _, probs, ids, *_ = inputs
+        # Compute FP32 ground truth directly from quantized integer codes and
+        # scales without BF16/FP16 intermediate weight rounding.
+        expected = _reference_w8a16_grouped(
+            x, w1, w2, probs, ids, group128=(self.bits, (s1, s2))
+        )
+        tol = 0.02 if self.bits == 8 else 0.04
+        errors = {}
+        passed = {}
+        for label, op in (
+            ("candidate", self.gems_apply),
+            ("baseline", self.native_apply),
+        ):
+            output = op(*inputs)
+            assert output.shape == x.shape and output.dtype == x.dtype, label
+            err = compute_max_diff(output.float(), expected).item()
+            errors[label] = err
+            passed[label] = bool(torch.isfinite(output).all().item() and err < tol)
+        shape = [
+            x.shape[0],
+            w1.shape[0],
+            x.shape[1],
+            w2.shape[-1] * (8 // self.bits),
+            ids.shape[1],
+        ]
+        verdict = {
+            "bits": self.bits,
+            "shape": shape,
+            "dtype": str(x.dtype),
+            "tol": tol,
+            "candidate_error": round(errors["candidate"], 6),
+            "baseline_error": round(errors["baseline"], 6),
+            "candidate_passed": passed["candidate"],
+            "baseline_passed": passed["baseline"],
+        }
+        self.verdicts.append(verdict)
+        print(f"ASCEND_VERIFY {json.dumps(verdict, sort_keys=True)}", flush=True)
+        assert passed["candidate"], f"candidate failed FP32 check: {verdict}"
+        assert passed["baseline"], f"baseline failed FP32 check: {verdict}"
+
+    def int4_inputs(self, cases, geometry, dtype):
         device = flaggems_vllm.device
         e, k, n = geometry
         torch.manual_seed(0)
-        w1, s1, ref1, native1 = make_weights(e, 2 * n, k, dtype, 4)
-        w2, s2, ref2, native2 = make_weights(e, k, n, dtype, 4)
+        w1, s1, native1 = make_weights(e, 2 * n, k, dtype, 4)
+        w2, s2, native2 = make_weights(e, k, n, dtype, 4)
         ns1, ns2 = (
             s1.transpose(1, 2).contiguous(),
             s2.transpose(1, 2).contiguous(),
@@ -251,30 +319,19 @@ class AscendMarlinBenchmark(MarlinBenchmark):
             torch.manual_seed(m)
             x = torch.randn((m, k), device=device, dtype=dtype) / 10.0
             p, ids = torch.softmax(torch.randn((m, e), device=device), dim=-1).topk(t)
-            p = p / p.sum(dim=-1, keepdim=True)
+            # Pre-cast probabilities outside the timed region so candidate and
+            # baseline share identical input tensors and timing boundaries.
+            p = (p / p.sum(dim=-1, keepdim=True)).to(dtype)
             ids = ids.int()
             inputs = (x, w1, w2, s1, s2, native1, native2, ns1, ns2, p, ids, z1, z2)
-            expected = _reference_w8a16_grouped(
-                x, ref1.transpose(1, 2), ref2.transpose(1, 2), p, ids
-            )
-            for output in (self.native_apply(*inputs), self.gems_apply(*inputs)):
-                error = compute_max_diff(output.float(), expected)
-                gems_assert_close(
-                    error, torch.zeros_like(error), torch.float32, atol=0.04
-                )
+            self.verify(inputs)
             yield inputs
 
     def int8_inputs(self, shapes, geometry, dtype):
-        from tests.accuracy_utils import gems_assert_close
-        from tests.test_fused_marlin_moe import (
-            _reference_w8a16_grouped,
-            compute_max_diff,
-        )
-
         experts, hidden, intermediate = geometry
         torch.manual_seed(0)
-        w1, s1, _, baseline1 = make_weights(experts, 2 * intermediate, hidden, dtype, 8)
-        w2, s2, _, baseline2 = make_weights(experts, hidden, intermediate, dtype, 8)
+        w1, s1, baseline1 = make_weights(experts, 2 * intermediate, hidden, dtype, 8)
+        w2, s2, baseline2 = make_weights(experts, hidden, intermediate, dtype, 8)
         for num_tokens, _, _, _, topk in shapes:
             torch.manual_seed(num_tokens)
             hidden_states = torch.randn(
@@ -283,33 +340,8 @@ class AscendMarlinBenchmark(MarlinBenchmark):
             probabilities, ids = torch.randn(
                 (num_tokens, experts), device=flaggems_vllm.device
             ).topk(topk)
-            probabilities = torch.softmax(probabilities, dim=-1)
+            probabilities = torch.softmax(probabilities, dim=-1).to(dtype)
             ids = ids.to(torch.int32)
-            baseline_hidden = hidden_states.to(torch.bfloat16)
-            baseline_expected = _reference_w8a16_grouped(
-                baseline_hidden,
-                baseline1.transpose(1, 2),
-                baseline2.transpose(1, 2),
-                probabilities,
-                ids,
-            )
-            expected = baseline_expected
-            if dtype != torch.bfloat16:
-                # Keep the FP16 reference bounded even for the largest upstream geometry.
-                expected = torch.zeros_like(hidden_states, dtype=torch.float32)
-                for start in range(0, experts, 8):
-                    chunk = slice(start, start + 8)
-                    refs = [
-                        (
-                            (w[chunk].unflatten(-1, (-1, 128)).to(dtype) - 128)
-                            * scale[chunk].unsqueeze(-1)
-                        ).flatten(-2)
-                        for w, scale in ((w1, s1), (w2, s2))
-                    ]
-                    expected += _reference_w8a16_grouped(
-                        hidden_states, *refs, probabilities, ids - start
-                    )
-                    del refs
             inputs = (
                 hidden_states,
                 w1,
@@ -318,15 +350,10 @@ class AscendMarlinBenchmark(MarlinBenchmark):
                 s2,
                 baseline1,
                 baseline2,
-                (baseline_hidden if dtype == torch.float16 else None),
+                None,
                 None,
                 probabilities,
                 ids,
             )
-            outputs = (self.native_apply(*inputs), self.gems_apply(*inputs))
-            for output, reference in zip(outputs, (baseline_expected, expected)):
-                error = compute_max_diff(output.float(), reference)
-                gems_assert_close(
-                    error, torch.zeros_like(error), torch.float32, atol=0.04
-                )
+            self.verify(inputs)
             yield inputs

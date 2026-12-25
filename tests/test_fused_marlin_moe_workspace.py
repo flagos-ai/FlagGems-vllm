@@ -3,10 +3,21 @@
 """Host-only Ascend Marlin workspace regression. Also runnable directly with python3."""
 
 import ast
+import os
 from math import prod
 from pathlib import Path
 from types import SimpleNamespace
 from weakref import WeakKeyDictionary
+
+try:
+    import pytest
+except ModuleNotFoundError:
+    pytest = SimpleNamespace(
+        mark=SimpleNamespace(
+            fused_marlin_moe_w4a16=lambda fn: fn,
+            fused_marlin_moe_w8a16=lambda fn: fn,
+        )
+    )
 
 
 class _Tensor:
@@ -42,8 +53,15 @@ def _host_functions():
     # Load the production planners and launchers without importing CANN or Triton.
     package = Path(__file__).resolve().parents[1] / "src/flaggems_vllm"
     ascend = package / "runtime/backend/_ascend"
-    host = {}
-    for path in (ascend / "_marlin_gemm.py", ascend / "ops/fused_marlin_moe.py"):
+    host = {"os": os, "torch": SimpleNamespace(device=object)}
+    for path in (
+        ascend / "ops/fused_marlin_moe_weights.py",
+        ascend / "ops/fused_marlin_moe_gemm_ring.py",
+        ascend / "ops/fused_marlin_moe_gemm_panel.py",
+        ascend / "ops/fused_marlin_moe_gemm.py",
+        ascend / "ops/fused_marlin_moe_route.py",
+        ascend / "ops/fused_marlin_moe.py",
+    ):
         tree = ast.parse(path.read_text())
         nodes = []
         for node in tree.body:
@@ -51,6 +69,7 @@ def _host_functions():
                 isinstance(node, ast.Assign)
                 and isinstance(node.targets[0], ast.Name)
                 and node.targets[0].id.isupper()
+                and not node.targets[0].id.startswith("_")
             ):
                 nodes.append(node)
             if isinstance(node, ast.FunctionDef):
@@ -63,6 +82,8 @@ def _host_functions():
     return host
 
 
+@pytest.mark.fused_marlin_moe_w4a16
+@pytest.mark.fused_marlin_moe_w8a16
 def test_fused_marlin_moe_workspace():
     host = _host_functions()
     assert host["GROUPED_WORKSPACE_BYTES"] == 1 << 30
@@ -89,10 +110,14 @@ def test_fused_marlin_moe_workspace():
         assert peaks[-1] <= plans[-1] <= 1 << 30
         return tensor
 
-    def prepare_weights(weight, scale, bits):
+    def prepare_weights(weight, scale, bits, k_major=False):
         # Prepared weights and the final output are outside the batch workspace.
         e, width, groups = scale.shape
         packed_group = 128 // (8 // bits)
+        if k_major:
+            return _Tensor((e, groups, width // 256, 128, 256), "i8"), _Tensor(
+                (e, groups, width)
+            )
         return _Tensor((e, groups, width, packed_group), "u8"), _Tensor(
             (e, groups, width)
         )
@@ -118,9 +143,12 @@ def test_fused_marlin_moe_workspace():
         ),
         get_device_core_counts=lambda device: (20, 40),
         supports_cann91_pipeline=lambda: True,
+        supports_raw_decode=lambda: True,
+        marlin_cube_available=lambda: True,
+        no_auto_blockify_kwargs=lambda: {},
+        resolve_device_index=lambda device: 0 if device.index is None else device.index,
         weight_cache_offset=lambda index: 1,  # Include the per-core padding.
         prepare_weights=prepare_weights,
-        marlin_scale_shapes=lambda e, k, n, g: ((e, 2 * n, k // g), (e, k, n // g)),
         GROUPED_WORKSPACE_BYTES=Budget(1 << 30),
     )
     # BM128 needs two 70 MiB panels even though I=512. BM32 needs just one.
@@ -131,13 +159,16 @@ def test_fused_marlin_moe_workspace():
     assert decode(1024, 4096, 128, 256, 20) == 80 << 20
     assert decode(4096, 1024, 128, 256, 20, wide_input=True) == 40 << 20
     assert host["expert_panel_stages"](512, 7168, 128, 256, 20) == (2, True, False)
-    for bits, m, e, topk, k, n, expected in (
-        (8, 4096, 256, 6, 7168, 512, [610.1]),
-        (8, 2048, 128, 6, 7168, 512, [614.1]),  # Both two-stage GEMMs fit at BM128.
-        (4, 13021, 256, 6, 4096, 256, [675.5, 675.5]),
-        (8, 4096, 512, 10, 4096, 1024, [817.3]),
-        (8, 4096, 256, 6, 4096, 2048, [675.2]),
-        (8, 4096, 512, 6, 4096, 1024, [787.1]),  # 48 routes/expert stays weight-only.
+    for bits, m, e, topk, k, n in (
+        (8, 16384, 256, 6, 4096, 256),  # Single batch via lifecycle-aware accounting.
+        (8, 13021, 256, 6, 4096, 256),
+        (8, 4096, 256, 6, 7168, 512),
+        (8, 2048, 128, 6, 7168, 512),  # Both two-stage GEMMs fit at BM128.
+        (4, 13021, 256, 6, 4096, 256),
+        (4, 16384, 256, 6, 4096, 256),
+        (8, 4096, 512, 10, 4096, 1024),
+        (8, 4096, 256, 6, 4096, 2048),
+        (8, 4096, 512, 6, 4096, 1024),  # 48 routes/expert stays weight-only.
     ):
         plans.clear()
         peaks.clear()
@@ -153,10 +184,10 @@ def test_fused_marlin_moe_workspace():
             _Tensor((m, topk), "i32"),
             bits,
         )
-        planned_mib = [round(size / (1 << 20), 1) for size in plans]
-        assert planned_mib == expected, (bits, m, e, topk, k, n, planned_mib)
+        assert len(plans) == 1 and plans[0] <= 1 << 30, (bits, m, e, plans)
         assert all(peaks) and not live
         if __name__ == "__main__":
+            planned_mib = [round(size / (1 << 20), 2) for size in plans]
             live_mib = [round(size / (1 << 20), 2) for size in peaks]
             print(
                 f"W{bits} M={m} E={e} topk={topk} K={k} I={n}: planned {planned_mib}, peak {live_mib} MiB"

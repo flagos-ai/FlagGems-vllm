@@ -324,22 +324,37 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_hygon/ops/megamoe.py": [
         "tests/test_megamoe.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_ascend/_marlin_gemm.py": [
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/fused_marlin_moe_cube.py": [
+        "tests/test_fused_marlin_moe.py",
+        "tests/test_fused_marlin_moe_workspace.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/fused_marlin_moe_weights.py": [
+        "tests/test_fused_marlin_moe.py",
+        "tests/test_fused_marlin_moe_workspace.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/fused_marlin_moe_gemm_ring.py": [
+        "tests/test_fused_marlin_moe.py",
+        "tests/test_fused_marlin_moe_workspace.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/fused_marlin_moe_gemm_panel.py": [
+        "tests/test_fused_marlin_moe.py",
+        "tests/test_fused_marlin_moe_workspace.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/fused_marlin_moe_gemm.py": [
+        "tests/test_fused_marlin_moe.py",
+        "tests/test_fused_marlin_moe_workspace.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/fused_marlin_moe_route.py": [
+        "tests/test_fused_marlin_moe.py",
+        "tests/test_fused_marlin_moe_workspace.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/marlin_cube.cpp": [
         "tests/test_fused_marlin_moe.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_ascend/_marlin_int8_cube.py": [
-        "tests/test_fused_marlin_moe.py",
-    ],
-    "src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.cpp": [
-        "tests/test_fused_marlin_moe.py",
-    ],
-    "src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.py": [
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/marlin_dequant.cpp": [
         "tests/test_fused_marlin_moe.py",
     ],
     "benchmark/ascend_marlin_moe.py": [
-        "tests/test_fused_marlin_moe.py",
-    ],
-    "benchmark/marlin_moe.py": [
         "tests/test_fused_marlin_moe.py",
     ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/attention.py": [
@@ -698,18 +713,36 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/runtime/backend/_hygon/ops/megamoe.py": [
         "benchmark/test_megamoe.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_ascend/_marlin_gemm.py": [
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/fused_marlin_moe_cube.py": [
         MARLIN_BENCHMARKS["w4a16_int4"],
         MARLIN_BENCHMARKS["w8a16_int8"],
     ],
-    "src/flaggems_vllm/runtime/backend/_ascend/_marlin_int8_cube.py": [
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/fused_marlin_moe_weights.py": [
         MARLIN_BENCHMARKS["w4a16_int4"],
         MARLIN_BENCHMARKS["w8a16_int8"],
     ],
-    "src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.cpp": [
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/fused_marlin_moe_gemm_ring.py": [
+        MARLIN_BENCHMARKS["w4a16_int4"],
         MARLIN_BENCHMARKS["w8a16_int8"],
     ],
-    "src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.py": [
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/fused_marlin_moe_gemm_panel.py": [
+        MARLIN_BENCHMARKS["w4a16_int4"],
+        MARLIN_BENCHMARKS["w8a16_int8"],
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/fused_marlin_moe_gemm.py": [
+        MARLIN_BENCHMARKS["w4a16_int4"],
+        MARLIN_BENCHMARKS["w8a16_int8"],
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/fused_marlin_moe_route.py": [
+        MARLIN_BENCHMARKS["w4a16_int4"],
+        MARLIN_BENCHMARKS["w8a16_int8"],
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/marlin_cube.cpp": [
+        MARLIN_BENCHMARKS["w4a16_int4"],
+        MARLIN_BENCHMARKS["w8a16_int8"],
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/marlin_dequant.cpp": [
+        MARLIN_BENCHMARKS["w4a16_int4"],
         MARLIN_BENCHMARKS["w8a16_int8"],
     ],
     MARLIN_BACKEND_SOURCES["ascend"]: [
@@ -717,10 +750,6 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         MARLIN_BENCHMARKS["w8a16_int8"],
     ],
     "benchmark/ascend_marlin_moe.py": [
-        MARLIN_BENCHMARKS["w4a16_int4"],
-        MARLIN_BENCHMARKS["w8a16_int8"],
-    ],
-    "benchmark/marlin_moe.py": [
         MARLIN_BENCHMARKS["w4a16_int4"],
         MARLIN_BENCHMARKS["w8a16_int8"],
     ],
