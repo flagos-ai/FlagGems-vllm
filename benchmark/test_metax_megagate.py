@@ -13,12 +13,12 @@
 # limitations under the License.
 
 
-"""Eager MetaX MegaGate benchmark using the repository operator timer.
+"""MetaX MegaGate benchmark for eager execution and CUDA Graph replay.
 
 Preparation and native layer construction occur outside timed calls. Public
 operator dispatch, fresh output allocation and the single fused launch remain
 in the callable passed to GenericBenchmark. Run with the repository options
---mode operator --level core, or --level comprehensive for all 50 shapes.
+--mode operator or --mode cudagraph and --level comprehensive for all 50 shapes.
 """
 
 from contextlib import contextmanager
@@ -196,8 +196,8 @@ def _megagate_inputs(shape, dtype, device, *, build_baseline):
 @pytest.mark.skipif(not METAX_MEGAGATE_AVAILABLE, reason="Requires MetaX GPU")
 @torch.inference_mode()
 def test_megagate(tmp_path):
-    if Config.mode != consts.BenchMode.OPERATOR:
-        pytest.skip("MetaX MegaGate benchmark requires Eager --mode operator")
+    if Config.mode not in (consts.BenchMode.OPERATOR, consts.BenchMode.CUDAGRAPH):
+        pytest.skip("MetaX MegaGate requires --mode operator or --mode cudagraph")
     with _native_baseline(tmp_path / "rendezvous") as build_baseline:
         benchmark = MegaGateBenchmark(
             op_name="megagate",

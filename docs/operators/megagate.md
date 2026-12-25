@@ -22,7 +22,7 @@ selection. The inputs are activations `[tokens, hidden]`, a gate weight
 The result is a fresh pair of FP32 weights and integer IDs, both `[tokens, top_k]`.
 The bias affects selection only. Equal scores use ascending expert ID.
 
-## Eager inference
+## Eager inference and CUDA Graph replay
 
 Create one context for a fixed device, hidden width, expert count and `GateSpec`.
 Call `prepare` before sharing it with worker threads. Use the actual model's
@@ -56,9 +56,30 @@ Normal PyTorch stream lifetime rules apply to caller-owned tensors.
 
 Warm each active pair and input layout before measuring latency. Cache misses
 can allocate scratch, zero counters and compile, including after eviction.
-A warmed, nonempty invocation issues one fused kernel. Prepared execution
-rejects graph capture because replay could outlive the cached workspace.
-Use this path in an eager worker. The library does not automatically patch a
+A warmed, nonempty eager invocation issues one fused kernel.
+
+For CUDA Graphs, prepare the context before capture. Warm the target shape,
+layout and bias configuration on a side stream. During capture, MegaGate
+allocates separate scratch and initializes counters in the graph pool, then
+uses the Triton launcher. Evicting an eager cache entry cannot invalidate a
+captured workspace. Keep the input, gate weight and captured outputs alive.
+Update input values in place before replay. Each replay overwrites the same
+output tensors, so copy them if you need to keep earlier results.
+
+```python
+stream = torch.cuda.Stream()
+stream.wait_stream(torch.cuda.current_stream())
+with torch.cuda.stream(stream):
+    route(example_hidden_states, gate_weight)
+graph = torch.cuda.CUDAGraph()
+with torch.cuda.graph(graph, stream=stream):
+    weights, ids = route(example_hidden_states, gate_weight)
+
+example_hidden_states.copy_(next_hidden_states)
+graph.replay()
+```
+
+The library does not automatically patch a
 vLLM model, handle hash-based routing, mask padding, or remap logical expert IDs
 for load balancing.
 

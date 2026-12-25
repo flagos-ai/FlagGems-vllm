@@ -1890,7 +1890,7 @@ def _prepared_launcher(compiled, grid, stream):
 
 
 class MegaGateContext:
-    """Eager inference scratch for a fixed device, hidden size, experts and spec.
+    """Inference scratch for a fixed device, hidden size, experts and spec.
 
     Prepare once before sharing. The initial (stream, token count) stays warm.
     Up to three other pairs are cached for alternating decode/prefill batches
@@ -1934,6 +1934,9 @@ class MegaGateContext:
                 raise RuntimeError("Prepare MegaGate outside graph capture")
         if self._workspace is not None:
             raise RuntimeError("A MegaGate context can be prepared only once")
+        self._allocate_workspace(x, experts)
+
+    def _allocate_workspace(self, x: torch.Tensor, experts: int) -> None:
         t, h = x.shape
         processors = torch.cuda.get_device_properties(x.device).multi_processor_count
         tile = _tile(t, h, experts, processors, self.spec)
@@ -2077,6 +2080,7 @@ def megagate(
         )
     t, h = x.shape
     e = gate_weight.shape[0]
+    capturing = context is not None and torch.cuda.is_current_stream_capturing()
     if context is None:
         spec.validate(e)
     elif (
@@ -2087,11 +2091,15 @@ def megagate(
         raise ValueError(
             "MegaGate context must match device, hidden size, experts and spec"
         )
+    elif capturing:
+        # Replay may outlive the eager LRU or run on another stream. Allocate
+        # scratch and initialize counters in the graph's private pool.
+        context = MegaGateContext(spec)
+        context._allocate_workspace(x, e)
     else:
-        capturing = torch.cuda.is_current_stream_capturing()
         context = context._for_input(x)
         native = context._native.get(correction_bias is not None)
-        if native is not None and not capturing and not _has_launch_hooks():
+        if native is not None and not _has_launch_hooks():
             launch, plan = native
             result = launch(plan, x, gate_weight, correction_bias)
             if result is not None:
@@ -2108,11 +2116,10 @@ def megagate(
     bias = correction_bias if correction_bias is not None else x
     key = (
         (x.stride(), gate_weight.stride(), correction_bias is not None)
-        if context is not None and t
+        if context is not None and t and not capturing
         else None
     )
-    capturing = context is not None and torch.cuda.is_current_stream_capturing()
-    if key is not None and not capturing:
+    if key is not None:
         record = context._compiled.get(key)
         if (
             record is not None
@@ -2270,7 +2277,7 @@ def megagate(
         launch_grid = (grid, 1, 1)
         # The compiled launcher can be reused across equally aligned tensor
         # bindings without repeating Triton's constexpr binding on each call.
-        aligned = context is not None and all(
+        aligned = key is not None and all(
             tensor.data_ptr() % 16 == 0
             for tensor in (x, gate_weight, args[2], weights, ids)
         )

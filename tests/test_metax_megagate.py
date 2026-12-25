@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Eager MetaX MegaGate correctness, input updates, and general-shape coverage."""
+"""MetaX MegaGate correctness, input updates, and general-shape coverage."""
 
 import math
 from dataclasses import dataclass
@@ -483,31 +483,32 @@ def test_megagate_sqrt_rank_window():
 
 
 @pytest.mark.skipif(not METAX_MEGAGATE_AVAILABLE, reason="Requires MetaX GPU")
+@pytest.mark.parametrize("profile", METAX_PROFILES, ids=lambda p: p.name)
 @torch.inference_mode()
-def test_megagate_prepared_graph_capture_replay():
-    from flaggems_vllm.runtime.backend._metax.ops.megagate import GateSpec
-
-    x = torch.randn((19, 128), device="cuda", dtype=torch.bfloat16)
-    weight = torch.randn((64, 128), device=x.device, dtype=x.dtype)
-    spec = GateSpec(top_k=4)
-    run = prepare_megagate(x, weight, None, spec)
+def test_megagate_prepared_graph_capture_replay(profile):
+    x, weight, bias = make_inputs(profile, profile.tokens[0])
+    spec = model_spec(profile)
+    run = prepare_megagate(x, weight, bias, spec)
+    context = run.keywords["context"]
     stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         run()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
         captured = run()
-    graph.replay()
-    with torch.cuda.stream(stream):
+
+    # Evict the capture stream's eager workspace before replay.
+    for tokens in (1, 2, 3):
+        context._for_input(x[:tokens])
+    assert all(state._key[1] != x.shape[0] for state in context._variants.values())
+    for replay in range(2):
+        if replay:
+            x.normal_()
+        graph.replay()
         eager = run()
-    torch.testing.assert_close(captured[0], eager[0], rtol=0, atol=0)
-    torch.testing.assert_close(captured[1], eager[1], rtol=0, atol=0)
-    x.normal_()
-    graph.replay()
-    with torch.cuda.stream(stream):
-        eager = run()
-    torch.testing.assert_close(captured[0], eager[0], rtol=0, atol=0)
-    torch.testing.assert_close(captured[1], eager[1], rtol=0, atol=0)
+        torch.testing.assert_close(captured[0], eager[0], rtol=0, atol=0)
+        torch.testing.assert_close(captured[1], eager[1], rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not METAX_MEGAGATE_AVAILABLE, reason="Requires MetaX GPU")
