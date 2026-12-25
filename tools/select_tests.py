@@ -605,7 +605,7 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     ],
     **{
         f"src/flaggems_vllm/runtime/backend/_mthreads/ops/{name}": [
-            "benchmark/test_megagate_mthreads.py"
+            "benchmark/test_megagate.py"
         ]
         for name in MTHREADS_MEGAGATE_SOURCES
     },

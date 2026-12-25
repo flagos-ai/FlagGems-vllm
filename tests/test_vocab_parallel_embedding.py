@@ -47,6 +47,10 @@ _GENERIC_ONLY = pytest.mark.skipif(
     _METAX_C550, reason="generic implementation tests; MetaX uses the _metax override"
 )
 _METAX_ONLY = pytest.mark.skipif(not _METAX_C550, reason="requires MetaX C550")
+_ENFLAME_OR_METAX_ONLY = pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "enflame" and not _METAX_C550,
+    reason="requires MetaX C550 or Enflame",
+)
 
 _NATIVE_OP = None
 _NATIVE_RESOLVED = False
@@ -474,7 +478,7 @@ def test_invalid_inputs():
 
 
 @pytest.mark.vocab_parallel_embedding
-@_METAX_ONLY
+@_ENFLAME_OR_METAX_ONLY
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 def test_vocab_parallel_embedding_handles_appended_vocab_and_padding(dtype):
     weight = torch.arange(90, device="cuda").reshape(9, 10).bfloat16()[:, :7]
@@ -501,7 +505,7 @@ def test_vocab_parallel_embedding_handles_appended_vocab_and_padding(dtype):
 
 
 @pytest.mark.vocab_parallel_embedding
-@_METAX_ONLY
+@_ENFLAME_OR_METAX_ONLY
 def test_vocab_parallel_embedding_replays_changed_token_ids():
     weight = torch.randn((4, 513), device="cuda", dtype=torch.bfloat16)
     ids = torch.tensor([20, 21, 0, 24, 22], device="cuda")
