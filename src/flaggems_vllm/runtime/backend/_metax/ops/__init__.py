@@ -153,6 +153,9 @@ from flaggems_vllm.runtime.backend._metax.ops.run_kda_projection_overlap import 
     run_kda_projection_overlap,
 )
 from flaggems_vllm.runtime.backend._metax.ops.scaled_int8_quant import scaled_int8_quant
+from flaggems_vllm.runtime.backend._metax.ops.select_candidate_blocks_cooperative import (
+    select_candidate_blocks_cooperative,
+)
 from flaggems_vllm.runtime.backend._metax.ops.silu_and_mul_quant import (
     silu_and_mul_quant,
     silu_and_mul_quant_out,
@@ -244,6 +247,7 @@ __all__ = [
     "qwen4_store_qsa_kv_rows",
     "run_kda_projection_overlap",
     "scaled_int8_quant",
+    "select_candidate_blocks_cooperative",
     "silu_and_mul_quant",
     "silu_and_mul_quant_out",
     "silu_mul_per_token_group_quant_fp8_colmajor",
