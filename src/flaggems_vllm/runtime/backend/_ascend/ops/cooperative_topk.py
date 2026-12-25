@@ -15,6 +15,7 @@ finite temporary inputs and mutually exclusive exact refinement for exceptions.
 """
 
 import importlib
+import logging
 
 import torch
 import triton
@@ -30,6 +31,9 @@ from flaggems_vllm.ops.cooperative_topk import (
     _radix_digit,
 )
 from flaggems_vllm.utils import libentry, libtuner
+
+logger = logging.getLogger(__name__)
+
 
 _ascend_topk = importlib.import_module("flaggems_vllm.runtime.backend._ascend.ops.topk")
 # The sorted top-k kernels already probe TLE and register the Ascend custom ops.
@@ -758,6 +762,7 @@ _small_launcher = _SmallLauncher()
 
 
 def cooperative_topk(logits, lengths, output, workspace, k, max_seq_len):
+    logger.debug("GEMS_ASCEND COOPERATIVE_TOPK")
     return _cooperative_topk_impl(
         logits,
         lengths,

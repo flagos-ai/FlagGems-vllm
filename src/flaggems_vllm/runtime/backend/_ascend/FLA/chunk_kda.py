@@ -46,6 +46,7 @@ same kernels run on both toolchains.
 
 from __future__ import annotations
 
+import logging
 import os
 
 import numpy as np
@@ -85,6 +86,9 @@ from flaggems_vllm.runtime.backend._ascend.FLA.recompute_w_u_fwd import (
 )
 from flaggems_vllm.utils import libentry
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
+
+logger = logging.getLogger(__name__)
+
 
 # The kernels below need exactly two slice primitives. FlagTree provides them
 # as ``tle.dsa.extract_slice`` / ``insert_slice``; stock triton-ascend ships the
@@ -2521,6 +2525,7 @@ def chunk_kda(
     computed inside the kernels. Backend selection defaults to automatic and
     can be forced with ``FLAGGEMS_CHUNK_KDA_BACKEND``.
     """
+    logger.debug("GEMS_ASCEND CHUNK_KDA")
     A_log = kwargs.get("A_log")
     dt_bias = kwargs.get("dt_bias")
 

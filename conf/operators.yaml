@@ -379,6 +379,22 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
+- id: chunk_gla_fwd_o_gk
+  description: |
+    Computes chunked output o = (q * scale * exp2(g)) @ h^T + tril(A) @ v for
+    Kimi Delta Attention (KDA) linear attention forward pass.
+  for:
+    - vllm.model_executor.layers.fla.ops.kda.chunk_gla_fwd_o_gk
+    - vllm.models.glm5next.nvidia.ops.third_party.kda.kernels.chunk_gla_fwd_o_gk
+    - vllm_ascend.ops.triton.kda.kda.chunk_gla_fwd_o_gk
+  labels:
+    - fused
+    - FLA
+    - vLLM
+  kind:
+    - Attention
+  stages:
+    - beta: '0.4'
 - id: chunk_kda
   description: 'Kimi Delta Attention (KDA) prefill for vLLM inference, with sequence-first
 
@@ -1956,6 +1972,20 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: get_mla_metadata
+  description: Build FlashMLA-compatible decode tile scheduler metadata and split
+    counts from per-request KV lengths.
+  for:
+  - get_mla_metadata
+  labels:
+  - fused
+  - Attention
+  - MLA
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: get_num_sampled_and_rejected
   description: Update sampled and rejected token counts per request.
   for:
@@ -2388,17 +2418,6 @@ ops:
   - Attention
   stages:
   - alpha: '5.5'
-- id: lightning_attention_decode
-  description: MiniMax single-token decode with in-place updates to the selected KV cache slots.
-  for:
-  - vllm.model_executor.layers.lightning_attn.linear_decode_forward_triton
-  labels:
-  - fused
-  - vLLM
-  kind:
-  - Attention
-  stages:
-  - alpha: '5.5'
 - id: lightning_indexer
   description: 'Triton/TLE TND Lightning Indexer for Ascend and Hygon, aligned
 
@@ -2420,6 +2439,17 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
+- id: linear_decode_forward
+  description: MiniMax single-token decode with in-place updates to the selected KV cache slots.
+  for:
+  - vllm.model_executor.layers.lightning_attn.linear_decode_forward_triton
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.5'
 - id: lora_expand
   description: Project grouped token rows through per-adapter LoRA B weights into output slices.
   for:

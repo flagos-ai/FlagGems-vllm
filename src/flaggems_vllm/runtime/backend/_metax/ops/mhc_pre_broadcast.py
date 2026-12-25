@@ -42,8 +42,6 @@ import torch
 import triton
 import triton.language as tl
 
-logger = logging.getLogger(__name__)
-
 _HC_MULT = 4
 _HC_MULT3 = 24
 _PACK_BLOCK_K = 64
@@ -51,6 +49,8 @@ _GEMM_WARPS = 4
 _MAX_3K_ELEMS = 2_621_440
 _MAX_3K_HIDDEN = 2560
 _SINKHORN_ROW_BLOCK_T = 32
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------

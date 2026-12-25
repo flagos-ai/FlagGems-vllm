@@ -23,6 +23,9 @@ from flaggems_vllm.runtime.backend._kunlunxin.ops.cp_gather_indexer_k_quant_cach
 from flaggems_vllm.runtime.backend._kunlunxin.ops.flashmla_sparse import (
     flash_mla_sparse_fwd,
 )
+from flaggems_vllm.runtime.backend._kunlunxin.ops.get_mla_metadata import (
+    get_mla_metadata,
+)
 from flaggems_vllm.runtime.backend._kunlunxin.ops.mhc_pre import mhc_pre
 from flaggems_vllm.runtime.backend._kunlunxin.ops.mla_prefill import mla_prefill
 from flaggems_vllm.runtime.backend._kunlunxin.ops.scaled_int8_quant import (
@@ -41,6 +44,7 @@ __all__ = [
     "concat_and_cache_mla",
     "cp_gather_indexer_k_quant_cache",
     "flash_mla_sparse_fwd",
+    "get_mla_metadata",
     "mhc_pre",
     "mla_prefill",
     "scaled_int8_quant",

@@ -92,6 +92,14 @@ elif VENDOR == "mthreads":
     except ImportError as exc:
         _BASELINE_IMPORT_ERROR = exc
 
+elif VENDOR == "thead":
+    try:
+        # Importing vLLM loads the vllm-sail platform plugin, which registers
+        # the native moe_sum kernel into torch.ops._moe_C and _custom_ops.
+        from vllm import _custom_ops as vendor_ops
+    except ImportError as exc:
+        _BASELINE_IMPORT_ERROR = exc
+
 
 # -----------------------------------------------------------------------------
 # Vendor capabilities
@@ -209,7 +217,7 @@ def _cached_aux(input_tensor, factory):
 
 
 def _vllm_native_op(input_tensor, output_tensor):
-    """vLLM native moe_sum baseline (NVIDIA and T-Head)."""
+    """vLLM native moe_sum baseline (NVIDIA vLLM, T-Head vllm-sail)."""
     vendor_ops.moe_sum(input_tensor, output_tensor)
 
 
@@ -352,6 +360,13 @@ def _get_baseline_op():
     if VENDOR == "nvidia":
         return _vllm_native_op if vendor_ops is not None else None
 
+    if VENDOR == "thead":
+        return (
+            _vllm_native_op
+            if vendor_ops is not None and hasattr(torch.ops._moe_C, "moe_sum")
+            else None
+        )
+
     if VENDOR == "ascend":
         return _ascend_native_op if torch_npu is not None else None
 
@@ -394,7 +409,7 @@ class MoeSumBenchmark(base.GenericBenchmarkExcluse1D):
         vLLM native moe_sum
 
     T-Head:
-        vLLM native moe_sum
+        vllm-sail native moe_sum (torch.ops._moe_C.moe_sum)
 
     Ascend:
         torch_npu MoeTokenUnpermute (identity indices + unit probs)
@@ -519,6 +534,12 @@ def test_moe_sum():
             torch.ops._moe_C,
             "moe_sum",
         ), "vLLM native moe_sum is not available"
+
+    elif VENDOR == "thead":
+        assert hasattr(
+            torch.ops._moe_C,
+            "moe_sum",
+        ), "vllm-sail native moe_sum is not available"
 
     elif VENDOR == "ascend":
         assert hasattr(
