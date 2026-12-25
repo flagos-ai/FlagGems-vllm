@@ -67,6 +67,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache import (
 from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache_w8a8 import (
     flash_mla_with_kvcache_w8a8,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.flashmla_sparse import (
+    flash_mla_sparse_fwd,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.fused_add_rms_norm import (
     fused_add_rms_norm,
 )
@@ -258,6 +261,7 @@ __all__ = [
     "deep_gemm_fp8_o_proj",
     "dsv41_o_proj",
     "flash_mla",
+    "flash_mla_sparse_fwd",
     "flash_mla_sparse_fwd_w8a8",
     "flash_mla_sparse_fwd_w8a8_int8",
     "flash_mla_with_kvcache",
