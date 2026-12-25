@@ -861,3 +861,60 @@ def test_fused_experts_impl_int8():
         bench.run()
     finally:
         _release_baseline_layer()
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "metax", reason="MetaX per-channel INT8"
+)
+def test_metax_int8_paired_w13():
+    from importlib.util import find_spec
+    from inspect import getmodule
+
+    if torch.cuda.get_device_name(flaggems_vllm.device) != "MetaX C550":
+        pytest.skip("Requires C550")
+
+    class RoutedBenchmark(FusedMoEINT8Benchmark):
+        def set_shapes(self, shape_file_path=None):
+            self.shapes = [(1024, 384, 7168, 384, 6)]
+
+        def get_latency(self, op, *args, **kwargs):
+            if op is not self.torch_op or self.vendor_reference:
+                return super().get_latency(op, *args, **kwargs)
+
+            moe = getmodule(flaggems_vllm.ops_experts_impl)
+            # Change dispatch once, outside the measured region. Keep the
+            # operands, quantization and final reduction identical.
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(moe, "_try_paired_w13", lambda *args: False)
+                return super().get_latency(self.gems_op, *args, **kwargs)
+
+        def record_shapes(self, *args, **kwargs):
+            reference = (
+                "vllm_metax" if self.vendor_reference else "FlagGems regular dispatch"
+            )
+            return super().record_shapes(
+                *args, routing=self.routing, baseline=reference, **kwargs
+            )
+
+        def get_input_iter(self, cur_dtype):
+            for args in super().get_input_iter(cur_dtype):
+                self.routing = "random"
+                yield args
+                ids = args[4].clone()
+                ids[:-23] = torch.arange(6, device=ids.device, dtype=ids.dtype)
+                ids[-23:] = torch.arange(6, 12, device=ids.device, dtype=ids.dtype)
+                self.routing = "clustered"
+                yield (*args[:4], ids, *args[5:])
+
+    bench = RoutedBenchmark(
+        op_name="fused_experts_impl",
+        torch_op=_get_baseline_op(),
+        dtypes=[torch.bfloat16],
+    )
+    bench.set_gems(_gems_fused_moe_int8_wrapper)
+    bench.vendor_reference = _strict_baseline() or find_spec("vllm_metax") is not None
+    try:
+        bench.run()
+    finally:
+        _release_baseline_layer()
