@@ -3766,6 +3766,70 @@ def test_megamoe_fp8_hygon_tle_set_layout_opt_in_default_off():
         assert bool(mod._HAS_TLE_SET_LAYOUT.value) is False
 
 
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_optional_host_launch(monkeypatch):
+    """Opt-in applies to warmed Eager calls only. Never retry a partial launch."""
+    import importlib
+
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8"
+    )
+    ws = object.__new__(mod.HygonFP8MegaMoEWorkspace)
+    ws._device_is_gfx938 = True
+    ws._slab = type("Slab", (), {"group": None})()
+    ws._device_index = 0
+    ws.device = torch.device("cpu")
+    ws.tokens = 1
+    ws._output = torch.zeros(1, 1)
+    ws._prepared_weights_class = type(
+        "Weights", (), {"_shared_base": None, "_storage": ()}
+    )
+    ws._host_plans = {((torch.int32, False, 1.0, False), 1): (b"p", b"m")}
+    calls = []
+
+    class Launcher:
+        def submit(self, *args):
+            calls.append("submit")
+            raise RuntimeError("main launch failed")
+
+    def load():
+        calls.append("load")
+        return Launcher()
+
+    monkeypatch.setattr(mod, "_load_host_launcher", load)
+    monkeypatch.setattr(mod, "_current_raw_stream", lambda *_: 0)
+    monkeypatch.setattr(mod, "_has_triton_launch_hooks", lambda: False)
+    monkeypatch.setattr(mod, "_validate_call", lambda *args: args[3])
+    monkeypatch.setattr(mod.dist, "barrier", lambda **kwargs: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *_: None)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(ws, "_run", lambda *a, **kw: calls.append("triton"))
+    args = (
+        ws._output,
+        torch.zeros(1, 6, dtype=torch.int32),
+        ws._output,
+        ws._prepared_weights_class(),
+    )
+    monkeypatch.delenv("FLAGGEMS_MEGAMOE_CPP_LAUNCH", raising=False)
+    ws.warmup(*args)
+    mod.megamoe_fp8(*args, ws)
+    assert calls == ["triton", "triton"]
+    monkeypatch.setenv("FLAGGEMS_MEGAMOE_CPP_LAUNCH", "1")
+    ws.warmup(*args)
+    assert calls[-1] == "load"
+    with pytest.raises(RuntimeError, match="main launch failed"):
+        mod.megamoe_fp8(*args, ws)
+    assert calls[-1] == "submit"
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    mod.megamoe_fp8(*args, ws)
+    assert calls[-1] == "triton"
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(mod, "_has_triton_launch_hooks", lambda: True)
+    mod.megamoe_fp8(*args, ws)
+    assert calls.count("submit") == 1
+
+
 if __name__ == "__main__":
     if _IS_ACCURACY_WORKER:
         _run_accuracy_worker()

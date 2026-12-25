@@ -660,6 +660,80 @@ def _disable_hcu_buffer_ops():
         yield
 
 
+@functools.lru_cache(maxsize=1)
+def _load_host_launcher():
+    """Build once outside capture, only for explicitly opted-in workspaces."""
+    import warnings
+    from pathlib import Path
+
+    try:
+        from torch.utils.cpp_extension import load
+
+        dtk = Path(
+            os.environ.get("ROCM_HOME") or os.environ.get("DTK_HOME") or "/opt/dtk"
+        )
+        return load(
+            name="megamoe_hcu_host",
+            sources=[str(Path(__file__).with_name("host_launch.cpp"))],
+            extra_include_paths=[str(dtk / "include")],
+            extra_cflags=["-O2", "-D__HIP_PLATFORM_AMD__"],
+            extra_ldflags=[f"-L{dtk / 'lib'}", "-lamdhip64"],
+            with_cuda=False,
+            verbose=False,
+        )
+    except Exception as exc:
+        warnings.warn(
+            f"MegaMoE C++ launcher unavailable, using Triton: {exc}", stacklevel=2
+        )
+        return None
+
+
+def _host_plan(kernel, entry, dynamic):
+    """Bind only ordinary HCU launches with scalar and pointer arguments."""
+    import struct
+
+    fast = entry.fast
+    md = kernel.metadata
+    if (
+        fast is None
+        or type(kernel.run).__module__ != "triton.backends.hcu.driver"
+        or md.warp_size != 64
+        or md.num_ctas != 1
+        or md.launch_cooperative_grid
+        or getattr(md, "global_scratch_size", 0)
+        or md.profile_scratch_size
+        or getattr(md, "tensordesc_meta", None)
+    ):
+        return None
+    signature = tuple(kernel.src.signature.values())
+    if len(signature) != dynamic + len(entry.fixed_args) or not all(
+        ty.startswith("*") for ty in signature[:dynamic]
+    ):
+        return None
+    words = [
+        fast.function,
+        fast.grid_x,
+        fast.grid_y,
+        fast.grid_z,
+        md.num_warps * md.warp_size,
+        md.shared,
+    ] + [0] * dynamic
+    for ty, value in zip(signature[dynamic:], entry.fixed_args):
+        if ty == "constexpr":
+            continue
+        if ty.startswith("*") and isinstance(value, torch.Tensor):
+            words.append(value.data_ptr())
+        elif ty in ("i32", "i64", "u32", "u64") and type(value) is int and value >= 0:
+            words.append(value)
+        else:
+            return None
+    # HCU launcher ABI appends global and profile scratch, both unused here.
+    words.extend((0, 0))
+    if len(words) > 96 or not all(type(v) is int and 0 <= v < 2**64 for v in words):
+        return None
+    return struct.pack(f"<{len(words)}Q", *words)
+
+
 class _LauncherCache(dict):
     """4-tuple launcher cache accepting legacy 3-tuple routed-only lookups.
 
@@ -758,6 +832,8 @@ class HygonFP8MegaMoEWorkspace:
         self._route_slab = None
         self._persistent_launchers = _LauncherCache()
         self._dynamic_launchers = {}
+        self._host_launcher = None
+        self._host_plans = {}
         self._regime_sig = regime_signature(tokens, ncta or 256)
 
         (
@@ -1190,6 +1266,7 @@ class HygonFP8MegaMoEWorkspace:
             self._persistent_sync.close()
             self._persistent_sync = None
         self._persistent_launchers.clear()
+        getattr(self, "_host_plans", {}).clear()
         self._dynamic_launchers.clear()
         if self._slab is not None:
             self._slab.close()
@@ -1230,8 +1307,67 @@ class HygonFP8MegaMoEWorkspace:
             output_scale,
             compile_only=True,
         )
+        if os.environ.get("FLAGGEMS_MEGAMOE_CPP_LAUNCH") == "1":
+            self._host_launcher = _load_host_launcher()
         torch.cuda.synchronize(self.device)
         dist.barrier(group=self._slab.group)
+
+    def _try_host_launch(self, hidden, ids, mix, weights, scale):
+        # Accept only plain, routed-only inputs. All misses return to the
+        # original validator before submitting either kernel.
+        if (
+            self._slab is None
+            or type(hidden) is not torch.Tensor
+            or type(ids) is not torch.Tensor
+            or type(mix) is not torch.Tensor
+            or type(weights) is not self._prepared_weights_class
+            or weights._shared_base is not None
+            or hidden.ndim != 2
+            or type(scale) not in (float, int)
+            or torch.cuda.current_device() != self._device_index
+            or torch.cuda.is_current_stream_capturing()
+            or _has_triton_launch_hooks()
+        ):
+            return False
+        rows = hidden.shape[0]
+        key = (ids.dtype, False, float(scale), False)
+        cache_key = (key, rows)
+        if cache_key not in self._host_plans:
+            entry = self._persistent_launchers.get(key)
+            if entry is None or not 1 <= rows <= self.tokens:
+                return False
+            pair, meta = entry
+            if rows != self.tokens:
+                if (
+                    regime_signature(rows, self._persistent_sync.ncta)
+                    != self._regime_sig
+                ):
+                    return False
+                pair = self._dynamic_launchers.get(cache_key)
+                if pair is None:
+                    pair = self._bind_dynamic_launchers(key, entry, rows)
+                    self._dynamic_launchers[cache_key] = pair
+            try:
+                prep = _host_plan(meta[0], pair[0], 4)
+                main = _host_plan(meta[1], pair[1], 5)
+            except (AttributeError, TypeError, ValueError):
+                prep = main = None
+            self._host_plans[cache_key] = (prep, main) if prep and main else None
+        plans = self._host_plans[cache_key]
+        if plans is None:
+            return False
+        # No fallback on HIP errors: Prep may already have advanced the epoch.
+        return self._host_launcher.submit(
+            _current_raw_stream(self.device, self._device_index),
+            self._device_index,
+            rows,
+            plans[0],
+            plans[1],
+            hidden,
+            ids,
+            mix,
+            weights._storage,
+        )
 
     def _run(
         self,
@@ -1588,6 +1724,14 @@ class HygonFP8MegaMoEWorkspace:
         dist.all_gather_object(errors, local_error, group=group)
         if any(error is not None for error in errors):
             raise RuntimeError(f"persistent warmup failed: {errors}")
+        # Rebinding a compiled signature invalidates plans with old handles.
+        for cache in (
+            getattr(self, "_dynamic_launchers", {}),
+            getattr(self, "_host_plans", {}),
+        ):
+            for cached in tuple(cache):
+                if cached[0] == key:
+                    del cache[cached]
         self._persistent_launchers[key] = (
             launchers,
             (
@@ -1793,6 +1937,11 @@ def megamoe_fp8(
     workspaces sharing one ``HygonFP8MegaMoELocalScratchPool``) must not be
     invoked concurrently across streams.
 
+    Set FLAGGEMS_MEGAMOE_CPP_LAUNCH=1 before workspace warmup to opt into
+    the gfx938 C++ Eager launcher (requires Ninja, a C++ compiler and DTK).
+    It reuses warmed Triton kernels for routed-only calls without placement.
+    Capture, launch hooks and unsupported signatures use the Triton runner.
+
     Collective shape contract (EP8 equal-row requirement):
         Every rank in the EP8 group must pass the **exact same** ``hidden.shape[0]``
         (``1 <= T <= workspace.tokens``) on each call, even when reusing a larger
@@ -1820,17 +1969,26 @@ def megamoe_fp8(
     ):
         if not _is_gfx938(getattr(hidden, "device", None)):
             raise NotImplementedError("FP8 MegaMoE requires BW1101 gfx938")
-    packed = _validate_call(
-        hidden,
-        topk_ids,
-        topk_weights,
-        weights,
-        workspace,
-        placement,
-        activation_clamp,
-        output_scale,
-    )
-    workspace._run(hidden, topk_ids, topk_weights, packed, placement, output_scale)
+    if not (
+        type(workspace) is HygonFP8MegaMoEWorkspace
+        and getattr(workspace, "_host_launcher", None) is not None
+        and placement is None
+        and activation_clamp == 10.0
+        and workspace._try_host_launch(
+            hidden, topk_ids, topk_weights, weights, output_scale
+        )
+    ):
+        packed = _validate_call(
+            hidden,
+            topk_ids,
+            topk_weights,
+            weights,
+            workspace,
+            placement,
+            activation_clamp,
+            output_scale,
+        )
+        workspace._run(hidden, topk_ids, topk_weights, packed, placement, output_scale)
     return (
         workspace._output
         if hidden.shape[0] == workspace.tokens
