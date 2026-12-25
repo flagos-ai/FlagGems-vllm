@@ -794,7 +794,8 @@ def test_megagate_ci_source_selection():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     folder = root / "src/flaggems_vllm/runtime/backend/_metax/mega/megagate"
-    for path in folder.rglob("*"):
+    entry = folder.parents[1] / "ops/megagate.py"
+    for path in (entry, *folder.rglob("*")):
         if path.suffix not in (".py", ".cpp"):
             continue
         source = path.relative_to(root).as_posix()

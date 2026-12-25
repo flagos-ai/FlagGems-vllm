@@ -932,12 +932,19 @@ def matching_targets_for_stem(stem: str, targets: set[str], root: str) -> list[s
     return sorted(set(prefix_matches))
 
 
+def is_metax_megagate_source(path: str) -> bool:
+    backend = "src/flaggems_vllm/runtime/backend/_metax"
+    return path == f"{backend}/ops/megagate.py" or path.startswith(
+        f"{backend}/mega/megagate/"
+    )
+
+
 def tests_for_source(path: str, tests: set[str]) -> list[str]:
     path = marlin_source(path)
     if path in EXPLICIT_SOURCE_TO_TESTS:
         return [test for test in EXPLICIT_SOURCE_TO_TESTS[path] if test in tests]
 
-    if path.startswith("src/flaggems_vllm/runtime/backend/_metax/mega/megagate/"):
+    if is_metax_megagate_source(path):
         test = "tests/test_metax_megagate.py"
         return [test] if test in tests else []
 
@@ -988,7 +995,7 @@ def benchmarks_for_source(path: str, benchmarks: set[str]) -> list[str]:
             if benchmark in benchmarks
         ]
 
-    if path.startswith("src/flaggems_vllm/runtime/backend/_metax/mega/megagate/"):
+    if is_metax_megagate_source(path):
         return (
             ["benchmark/test_metax_megagate.py"]
             if "benchmark/test_metax_megagate.py" in benchmarks
