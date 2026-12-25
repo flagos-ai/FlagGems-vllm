@@ -150,7 +150,7 @@ ALLOWED_ATEN_CALLS = {
     "torch.ops.aten.is_non_overlapping_and_dense",
 }
 PRAGMA = "allow-torch-compute"
-VENDOR_SUBDIRS = ("ops", "fused", "FLA")
+VENDOR_SUBDIRS = ("ops", "deprecated", "fused", "FLA")
 
 # Per-file exemptions for torch compute calls that dispatch to a vendor-native
 # kernel rather than falling back to CPU/CUDA.  Key: path suffix (posix);
@@ -234,7 +234,7 @@ def check_file(path: Path) -> list[str]:
 
 def default_files(root: Path) -> list[Path]:
     pkg = root / "src" / "flaggems_vllm"
-    files = set((pkg / "ops").rglob("*.py"))
+    files = set((pkg / "ops").rglob("*.py")) | set((pkg / "deprecated").rglob("*.py"))
     for vendor in (pkg / "runtime" / "backend").glob("_*"):
         for sub in VENDOR_SUBDIRS:
             files.update((vendor / sub).rglob("*.py"))
@@ -243,7 +243,7 @@ def default_files(root: Path) -> list[Path]:
 
 def in_scope(path: Path) -> bool:
     posix = path.as_posix()
-    if "src/flaggems_vllm/ops/" in posix:
+    if "src/flaggems_vllm/ops/" in posix or "src/flaggems_vllm/deprecated/" in posix:
         return True
     if "src/flaggems_vllm/runtime/backend/_" in posix:
         return any(f"/{sub}/" in posix for sub in VENDOR_SUBDIRS)

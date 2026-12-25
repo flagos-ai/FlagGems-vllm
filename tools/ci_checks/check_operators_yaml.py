@@ -225,25 +225,40 @@ def main():
         print(f"::error::No 'ops' key found in {OPERATORS_YAML}", file=sys.stderr)
         sys.exit(2)
 
+    deprecated_ops: list[dict] = []
+    if DEPRECATED_OPERATORS_YAML.exists():
+        try:
+            with open(DEPRECATED_OPERATORS_YAML, encoding="utf-8") as f:
+                dep_data = yaml.safe_load(f) or {}
+        except yaml.YAMLError as e:
+            print(
+                f"::error::Failed to parse {DEPRECATED_OPERATORS_YAML}: {e}",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        deprecated_ops = dep_data.get("ops", []) or []
+        print(f"Total operators in {DEPRECATED_OPERATORS_YAML}: {len(deprecated_ops)}")
+
     print(f"Total operators in {OPERATORS_YAML}: {len(ops)}")
 
     all_errors = []
 
     # Duplicate ID check always runs globally (cheap, catches merge conflicts)
-    all_errors.extend(check_duplicate_ids(ops))
+    all_errors.extend(check_duplicate_ids(ops + deprecated_ops))
 
     # Required fields check: incremental if --operators given, else global
+    combined_ops = ops + deprecated_ops
     if args.operators:
         try:
             changed_ids = json.loads(args.operators)
         except json.JSONDecodeError:
             changed_ids = [op.strip() for op in args.operators.split(",") if op.strip()]
-        changed_ops = [op for op in ops if op.get("id") in set(changed_ids)]
+        changed_ops = [op for op in combined_ops if op.get("id") in set(changed_ids)]
         print(f"Checking required fields for {len(changed_ops)} changed operator(s)...")
         all_errors.extend(check_required_fields(changed_ops))
     else:
         print("Checking required fields for all operators...")
-        all_errors.extend(check_required_fields(ops))
+        all_errors.extend(check_required_fields(combined_ops))
 
     if args.base:
         try:
@@ -251,12 +266,18 @@ def main():
         except ValueError as e:
             print(f"::error::{e}", file=sys.stderr)
             sys.exit(2)
-        new_ops = [op for op in ops if op.get("id") not in base_ids]
+        new_ops = [op for op in combined_ops if op.get("id") not in base_ids]
         print(f"Checking stage versions for {len(new_ops)} newly added operator(s)...")
         all_errors.extend(check_new_op_stages(new_ops))
 
     # Enable sort order check
     sort_errors = check_sort_order(ops)
+    if deprecated_ops:
+        dep_sort_errors = check_sort_order(deprecated_ops)
+        sort_errors.extend(
+            e.replace("operators.yaml", "deprecated_operators.yaml")
+            for e in dep_sort_errors
+        )
     all_errors.extend(sort_errors)
 
     if all_errors:

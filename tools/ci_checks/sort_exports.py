@@ -336,13 +336,16 @@ def main():
     else:
         files_to_check = discover_init_files()
         files_to_check.append(Path("conf/operators.yaml"))
+        deprecated_yaml = Path("conf/deprecated_operators.yaml")
+        if deprecated_yaml.exists():
+            files_to_check.append(deprecated_yaml)
 
     print(f"Processing {len(files_to_check)} file(s)...\n")
 
     all_sorted = True
 
     for file_path in files_to_check:
-        if file_path.name == "operators.yaml":
+        if file_path.name in ("operators.yaml", "deprecated_operators.yaml"):
             sorted_ok = sort_operators_yaml(
                 file_path, fix=args.fix, dry_run=args.dry_run
             )

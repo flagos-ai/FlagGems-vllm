@@ -2670,25 +2670,6 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
-- id: mhc_bwd
-  description: 'The backward case for MHC (Manifold-Constrained Hyper-Connections).
-
-    This is the Triton implmentation for Sinkhorn implicit CG differentiation.
-
-    It computes the gradient of the Sinkhorn normalization using implicit differentiation
-    via the conjugate gradient method.
-
-    '
-  for:
-  - mhc_bwd
-  labels:
-  - fused
-  - vLLM
-  - DSA
-  kind:
-  - NeuralNetwork
-  stages:
-  - beta: '5.3'
 - id: mhc_post
   description: Triton implementation of mHC Post operator (optimized v3).
   for:
