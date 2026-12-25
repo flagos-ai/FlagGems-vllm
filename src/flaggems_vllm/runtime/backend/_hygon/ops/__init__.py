@@ -146,6 +146,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.indexer_epilogue import indexer_ep
 from flaggems_vllm.runtime.backend._hygon.ops.indexer_gemm_score import (
     indexer_gemm_score,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.insert_context_kv import insert_context_kv
 from flaggems_vllm.runtime.backend._hygon.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._hygon.ops.kda_gate_cumsum_triton import (
     kda_gate_cumsum_triton,
@@ -164,6 +165,10 @@ from flaggems_vllm.runtime.backend._hygon.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._hygon.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._hygon.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._hygon.ops.matmul_persistent import matmul_persistent
+from flaggems_vllm.runtime.backend._hygon.ops.megagate import (
+    create_megagate_context,
+    megagate,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.megamhc import (
     create_mega_mhc_workspace,
     mega_mhc,
@@ -258,6 +263,7 @@ __all__ = [
     "compute_topk_scores",
     "cooperative_topk",
     "create_mega_mhc_workspace",
+    "create_megagate_context",
     "deep_gemm_fp8_o_proj",
     "dsv41_o_proj",
     "flash_mla",
@@ -302,6 +308,7 @@ __all__ = [
     "ihc_pre",
     "indexer_epilogue",
     "indexer_gemm_score",
+    "insert_context_kv",
     "int8_einsum",
     "kda_gate_cumsum_triton",
     "kpool_state_compress",
@@ -313,6 +320,7 @@ __all__ = [
     "matmul_persistent",
     "mega_mhc",
     "mega_mhc_prepare",
+    "megagate",
     "megamoe_fp8",
     "megamoe_int8",
     "megapreattention",

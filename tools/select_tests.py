@@ -940,6 +940,10 @@ MEGAGATE_SOURCE_DIRS = (
 
 def tests_for_source(path: str, tests: set[str]) -> list[str]:
     path = marlin_source(path)
+    if path.startswith("src/flaggems_vllm/runtime/backend/_hygon/mega/megagate/"):
+        target = "tests/test_megagate.py"
+        return [target] if target in tests else []
+
     if path in EXPLICIT_SOURCE_TO_TESTS:
         return [test for test in EXPLICIT_SOURCE_TO_TESTS[path] if test in tests]
 
@@ -971,6 +975,10 @@ def tests_for_source(path: str, tests: set[str]) -> list[str]:
 
 def benchmarks_for_source(path: str, benchmarks: set[str]) -> list[str]:
     path = marlin_source(path)
+    if path.startswith("src/flaggems_vllm/runtime/backend/_hygon/mega/megagate/"):
+        target = "benchmark/test_megagate.py"
+        return [target] if target in benchmarks else []
+
     # Keep this dependency one-way. tests_for_benchmark reverses explicit mappings.
     if path in LIGHTNING_ATTENTION_SHARED_SOURCES:
         return [
