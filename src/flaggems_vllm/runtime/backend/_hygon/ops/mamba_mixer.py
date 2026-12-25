@@ -27,12 +27,17 @@ Adaptations and optimizations for Hygon DCU (gfx936, warp_size=64):
 
 from __future__ import annotations
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
+
+logger = logging.getLogger(__name__)
+
 
 if has_triton_tle(3, 6, 0):
     try:
@@ -1494,6 +1499,7 @@ def mamba_mixer(
     null_block_id: int = 0,
 ) -> torch.Tensor:
     """Run the Mamba-1 mixer on Hygon DCU with optimized Triton kernels."""
+    logger.debug("GEMS_HYGON MAMBA_MIXER")
     if hidden_states.ndim != 2:
         raise ValueError("hidden_states must have shape [total_tokens, hidden_size]")
     dtype = hidden_states.dtype

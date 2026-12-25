@@ -23,6 +23,7 @@ with H >= 32) and three specialized split launches otherwise. Fixed schedules
 do not autotune.
 """
 
+import logging
 import os
 import re
 import sys
@@ -40,6 +41,9 @@ from triton.compiler import errors as compiler_errors
 
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
+
+logger = logging.getLogger(__name__)
+
 
 try:
     import triton.experimental.tle.language as tle
@@ -1161,6 +1165,7 @@ def fused_q(
     configuration. Positions must be within both RoPE caches and q_scale
     must be finite and positive.
     """
+    logger.debug("GEMS_ASCEND FUSED_Q")
     if not has_indexer or index_rope_interleave or not quantize_mqa:
         raise NotImplementedError(
             "Ascend fused_q requires the default quantized indexer mode"

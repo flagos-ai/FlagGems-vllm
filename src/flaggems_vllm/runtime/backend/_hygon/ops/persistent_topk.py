@@ -49,6 +49,8 @@ RADIX = 256
 # comment). Set to False (before importing) to reproduce the stale-count
 # rotation bug: a batch with a non-radix row between two radix rows.
 HYGON_RADIX_ROTATION_FIX = tl.constexpr(True)
+# Restore padding explicitly after masked shared-memory loads on Hygon.
+SMEM_MASK_LOAD_ISSUE = tl.constexpr(True)
 # Bounded spin limit for the barrier poll (metax persistent_topk pattern,
 # see _barrier_with_atomic_add): the loop counter in the while condition
 # makes the scalar-poll loop compile/run correctly on the stock hcu backend
@@ -3304,10 +3306,6 @@ def _histogram_4096_topk_wrapper(
         scope=tle.gpu.smem,
         nv_mma_shared_layout=False,
     )
-    # bin, above_count, equal_count in MatchBin
-    s_bin_ptr = tle.gpu.local_ptr(s_scalar, (0,))
-    s_above_count_ptr = tle.gpu.local_ptr(s_scalar, (1,))
-    s_equal_count_ptr = tle.gpu.local_ptr(s_scalar, (2,))
     s_counter_gt_ptr = tle.gpu.local_ptr(s_scalar, (3,))
     s_counter_eq_ptr = tle.gpu.local_ptr(s_scalar, (4,))
     s_histogram_ptr = g_histogram + row_id * HIST_BINS
@@ -3373,10 +3371,11 @@ def _histogram_4096_topk_wrapper(
         )
     tl.debug_barrier()
 
-    orig0 = tl.load(s_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD)
-    orig1 = tl.load(s_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 1)
-    orig2 = tl.load(s_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 2)
-    orig3 = tl.load(s_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 3)
+    # Fetch each lane's four adjacent bins together, then split in registers.
+    counts = tl.load(s_histogram_ptr + tl.arange(0, HIST_BINS))
+    even, odd = tl.split(counts.reshape(BLOCK_SIZE, 2, 2))
+    orig0, orig2 = tl.split(even)
+    orig1, orig3 = tl.split(odd)
     local_sum = orig0 + orig1 + orig2 + orig3
     warp_sum = tl.sum(local_sum.reshape(NUM_WARPS, WARP_SIZE), axis=-1)
     warp_inc = tl.cumsum(
@@ -3387,36 +3386,49 @@ def _histogram_4096_topk_wrapper(
     val = tl.where(lanes[None, :] < warps[:, None], warp_sum[None, :], 0)
     prefix = tl.sum(val, axis=-1)
     prefix = (prefix[:, None] + warp_inc).reshape(BLOCK_SIZE) - local_sum
-    # find threshold - scan 4 bins, accumulate prefix
+    # Only one bin crosses TOPK. Reduce its three fields together to avoid
+    # inconsistent masked writes to broadcast shared-memory addresses.
+    sel_bin = tl.zeros([BLOCK_SIZE], dtype=tl.int32)
+    sel_above = tl.zeros([BLOCK_SIZE], dtype=tl.int32)
+    sel_equal = tl.zeros([BLOCK_SIZE], dtype=tl.int32)
     prefix += orig0
     above = length - prefix
     mask = (above < TOPK) & (above + orig0 >= TOPK)
-    tl.store(s_bin_ptr + zeros, tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD, mask)
-    tl.store(s_above_count_ptr + zeros, above, mask)
-    tl.store(s_equal_count_ptr + zeros, orig0, mask)
+    sel_bin += tl.where(mask, tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD, 0)
+    sel_above += tl.where(mask, above, 0)
+    sel_equal += tl.where(mask, orig0, 0)
     prefix += orig1
     above = length - prefix
     mask = (above < TOPK) & (above + orig1 >= TOPK)
-    tl.store(s_bin_ptr + zeros, tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 1, mask)
-    tl.store(s_above_count_ptr + zeros, above, mask)
-    tl.store(s_equal_count_ptr + zeros, orig1, mask)
+    sel_bin += tl.where(mask, tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 1, 0)
+    sel_above += tl.where(mask, above, 0)
+    sel_equal += tl.where(mask, orig1, 0)
     prefix += orig2
     above = length - prefix
     mask = (above < TOPK) & (above + orig2 >= TOPK)
-    tl.store(s_bin_ptr + zeros, tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 2, mask)
-    tl.store(s_above_count_ptr + zeros, above, mask)
-    tl.store(s_equal_count_ptr + zeros, orig2, mask)
+    sel_bin += tl.where(mask, tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 2, 0)
+    sel_above += tl.where(mask, above, 0)
+    sel_equal += tl.where(mask, orig2, 0)
     prefix += orig3
     above = length - prefix
     mask = (above < TOPK) & (above + orig3 >= TOPK)
-    tl.store(s_bin_ptr + zeros, tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 3, mask)
-    tl.store(s_above_count_ptr + zeros, above, mask)
-    tl.store(s_equal_count_ptr + zeros, orig3, mask)
-    tl.debug_barrier()
+    sel_bin += tl.where(mask, tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 3, 0)
+    sel_above += tl.where(mask, above, 0)
+    sel_equal += tl.where(mask, orig3, 0)
 
-    thr_bin = tl.load(s_bin_ptr)
-    num_above = tl.load(s_above_count_ptr)
-    num_equal = tl.load(s_equal_count_ptr)
+    if TOPK == 512:
+        # Exactly one lane contributes. 12 bin bits, 9 bits for above < 512
+        # and 10 bits for equal fit in one reduction. All counts above 512
+        # take the exact rescan below, so 513 is a sufficient sentinel.
+        packed = sel_bin | (sel_above << 12) | (tl.minimum(sel_equal, 513) << 21)
+        match = tl.sum(packed, axis=0)
+        thr_bin = match & 4095
+        num_above = (match >> 12) & 511
+        num_equal = match >> 21
+    else:
+        thr_bin = tl.sum(sel_bin, axis=0)
+        num_above = tl.sum(sel_above, axis=0)
+        num_equal = tl.sum(sel_equal, axis=0)
     need_tie = num_equal + num_above > TOPK
     if need_tie & (num_equal > TOPK):
         # TODO: call exact_topk_refine_registers first as
@@ -3507,6 +3519,18 @@ def _histogram_4096_topk_wrapper(
             mask=tl.arange(0, WARP_SIZE) < num_ties,
             other=float("-inf"),
         )
+        if SMEM_MASK_LOAD_ISSUE:
+            tie_score = tl.where(
+                tl.arange(0, WARP_SIZE) < num_ties, tie_score, float("-inf")
+            )
+            target_id = tl.where(
+                tl.arange(0, WARP_SIZE) < num_ties,
+                target_id,
+                BLOCK_SIZE * ELEMS_PER_THREAD,
+            )
+            target_score = tl.where(
+                tl.arange(0, WARP_SIZE) < num_ties, target_score, float("-inf")
+            )
         pred = (tie_score[:, None] > target_score[None, :]) | (
             (tie_score[:, None] == target_score[None, :])
             & (tie_id[:, None] < target_id[None, :])
@@ -3518,6 +3542,8 @@ def _histogram_4096_topk_wrapper(
             mask=(gt_cnt < topk_remain) & (tl.arange(0, WARP_SIZE) < num_ties),
         )
     elif num_ties <= WARP_SIZE * 2:
+        second = WARP_SIZE + tl.arange(0, WARP_SIZE)
+        valid1 = second < num_ties
         tie_id0 = tl.load(
             s_tie_idx_ptr + tl.arange(0, WARP_SIZE),
             mask=tl.arange(0, WARP_SIZE) < num_ties,
@@ -3529,13 +3555,13 @@ def _histogram_4096_topk_wrapper(
             other=float("-inf"),
         )
         tie_id1 = tl.load(
-            s_tie_idx_ptr + WARP_SIZE + tl.arange(0, WARP_SIZE),
-            mask=(WARP_SIZE + tl.arange(0, WARP_SIZE)) < num_ties,
+            s_tie_idx_ptr + second,
+            mask=valid1,
             other=0,
         )
         tie_score1 = tl.load(
-            s_tie_score_ptr + WARP_SIZE + tl.arange(0, WARP_SIZE),
-            mask=(WARP_SIZE + tl.arange(0, WARP_SIZE)) < num_ties,
+            s_tie_score_ptr + second,
+            mask=valid1,
             other=float("-inf"),
         )
         target_id0 = tl.load(
@@ -3549,15 +3575,42 @@ def _histogram_4096_topk_wrapper(
             other=float("-inf"),
         )
         target_id1 = tl.load(
-            s_tie_idx_ptr + WARP_SIZE + tl.arange(0, WARP_SIZE),
-            mask=(WARP_SIZE + tl.arange(0, WARP_SIZE)) < num_ties,
+            s_tie_idx_ptr + second,
+            mask=valid1,
             other=BLOCK_SIZE * ELEMS_PER_THREAD,
         )
         target_score1 = tl.load(
-            s_tie_score_ptr + tl.arange(0, WARP_SIZE),
-            mask=(tl.arange(0, WARP_SIZE) + WARP_SIZE) < num_ties,
+            s_tie_score_ptr + second,
+            mask=valid1,
             other=float("-inf"),
         )
+        if SMEM_MASK_LOAD_ISSUE:
+            tie_score0 = tl.where(
+                tl.arange(0, WARP_SIZE) < num_ties, tie_score0, float("-inf")
+            )
+            tie_score1 = tl.where(
+                valid1,
+                tie_score1,
+                float("-inf"),
+            )
+            target_id0 = tl.where(
+                tl.arange(0, WARP_SIZE) < num_ties,
+                target_id0,
+                BLOCK_SIZE * ELEMS_PER_THREAD,
+            )
+            target_score0 = tl.where(
+                tl.arange(0, WARP_SIZE) < num_ties, target_score0, float("-inf")
+            )
+            target_id1 = tl.where(
+                valid1,
+                target_id1,
+                BLOCK_SIZE * ELEMS_PER_THREAD,
+            )
+            target_score1 = tl.where(
+                valid1,
+                target_score1,
+                float("-inf"),
+            )
         pred00 = (tie_score0[:, None] > target_score0[None, :]) | (
             (tie_score0[:, None] == target_score0[None, :])
             & (tie_id0[:, None] < target_id0[None, :])
@@ -3586,25 +3639,28 @@ def _histogram_4096_topk_wrapper(
         tl.store(
             row_output + num_above + (r01 + r11),
             target_id1,
-            mask=((r01 + r11) < topk_remain) & (tl.arange(0, WARP_SIZE) < num_ties),
+            mask=((r01 + r11) < topk_remain) & valid1,
         )
     else:
         # TODO: adapt tie_handle and tie_handle_large in
         # https://github.com/vllm-project/vllm/blob/v0.34.0/csrc/topk_histogram_4096.cuh
         # now use _per_row_cta_final_radix_select for 4-pass 8bit radix select
-        mask = tl.arange(0, TIE_CAPACITY) < num_equal
-        tie_ids = tl.load(s_tie_idx_ptr + tl.arange(0, TIE_CAPACITY), mask=mask)
-        tl.store(s_cache_ptr + tl.arange(0, TIE_CAPACITY), tie_ids, mask=mask)
-        tie_scores = tl.load(s_tie_score_ptr + tl.arange(0, TIE_CAPACITY), mask=mask)
+        # TIE_CAPACITY can differ from the scan mask width when TOPK is 2048.
+        tie_mask = tl.arange(0, TIE_CAPACITY) < num_equal
+        tie_ids = tl.load(s_tie_idx_ptr + tl.arange(0, TIE_CAPACITY), mask=tie_mask)
+        tl.store(s_cache_ptr + tl.arange(0, TIE_CAPACITY), tie_ids, mask=tie_mask)
+        tie_scores = tl.load(
+            s_tie_score_ptr + tl.arange(0, TIE_CAPACITY), mask=tie_mask
+        )
         tl.store(
             s_cache_ptr + TIE_CAPACITY + tl.arange(0, TIE_CAPACITY),
             tie_scores.to(tl.uint32, bitcast=True),
-            mask=mask,
+            mask=tie_mask,
         )
         _per_row_cta_final_radix_select(
             s_cache_ptr,  # hist_base_ptr
             row_output,  # s_out_indices_ptr
-            s_equal_count_ptr,  # s_final_cnt_ptr
+            s_counter_eq_ptr,  # count populated by the completed scatter
             s_counter_gt_ptr,  # s_found_topk_values_ptr,
             s_histogram_ptr,  # s_radix_count_ptr
             TOPK,

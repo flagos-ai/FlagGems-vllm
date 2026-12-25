@@ -39,6 +39,7 @@ that the gate bound is known from the contract instead of read back from ``g``
 
 from __future__ import annotations
 
+import logging
 import os
 
 import torch
@@ -69,6 +70,9 @@ from flaggems_vllm.ops.FLA.chunk_kda import (
 )
 from flaggems_vllm.ops.FLA.index import prepare_chunk_indices
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
+
+logger = logging.getLogger(__name__)
+
 
 if has_triton_tle(3, 6, 0):
     try:
@@ -1504,6 +1508,7 @@ def chunk_kda(
     computed inside the kernels. Backend selection defaults to automatic and
     can be forced with ``FLAGGEMS_CHUNK_KDA_BACKEND``.
     """
+    logger.debug("GEMS_HYGON CHUNK_KDA")
     A_log = kwargs.get("A_log")
     dt_bias = kwargs.get("dt_bias")
 
