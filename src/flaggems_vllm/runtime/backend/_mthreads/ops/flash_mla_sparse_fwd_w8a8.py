@@ -2226,7 +2226,7 @@ def prepare_short_pipeline(
             tail_rows = group_rows - prefix_rows
             tail_programs = group_programs - prefix_rows * row_programs
             splits = max(row_programs, triton.cdiv(tail_programs, tail_rows) + 1)
-        elif small_grid and programs % rows == 0 and programs > rows:
+        elif programs % rows == 0 and programs > rows:
             splits = programs // rows
         else:
             splits = triton.cdiv(programs, rows) + 1
@@ -4068,17 +4068,29 @@ def prepare_staged_pipeline(
     )
     programs = min(properties["multiprocessor_count"], rows * pages)
     groups = group_short_pages(rows, pages, programs)
+    if (
+        groups is None
+        and rows % 2 == 0
+        and programs % rows == 0
+        and 1 < programs // rows <= pages
+    ):
+        row_programs = programs // rows
+        # Pair two aligned rows so prefix and tail spans are both non-empty and unstraddled.
+        groups = (2, 2 * row_programs, 1, row_programs)
     if groups is None or properties["max_shared_mem"] < 192 * 1024:
         return None
     group_rows, group_programs, prefix_rows, row_programs = groups
-    splits = max(
-        row_programs,
-        triton.cdiv(
-            group_programs - prefix_rows * row_programs, group_rows - prefix_rows
-        )
-        + 1,
+    tail_rows = group_rows - prefix_rows
+    tail_programs = group_programs - prefix_rows * row_programs
+    tail_splits = (
+        tail_programs
+        if tail_rows == 1
+        else triton.cdiv(tail_programs, tail_rows) + 1
     )
+    splits = max(row_programs, tail_splits)
     pre = triton.next_power_of_2(triton.cdiv(rows * pages, programs) * 128)
+    if pre > 4096:
+        return None
     # This optional specialization needs metadata beyond the ordinary short path.
     try:
         partial_flags = torch.empty((rows, splits), dtype=torch.int32, device=q.device)
@@ -6350,6 +6362,20 @@ def finalize_v32_tail_denominator(Denominators, Stats, Flags, FULL_ROWS: tl.cons
             tl.store(flag_ptr, True)
 
 
+def plan_mixed_v32(rows: int, topk: int, sm_count: int) -> Optional[Tuple[int, int]]:
+    """Split residual V32 rows after whole SM waves so the tail fills one wave."""
+    if sm_count <= 0 or rows <= sm_count:
+        return None
+    full_rows = (rows // sm_count) * sm_count
+    tail_rows = rows - full_rows
+    if full_rows == 0 or tail_rows == 0:
+        return None
+    for splits in (8, 4, 2):
+        if tail_rows * splits <= sm_count and topk % (splits * 128) == 0:
+            return full_rows, splits
+    return None
+
+
 def prepare_mixed_v32(
     inputs,
     output,
@@ -6362,14 +6388,16 @@ def prepare_mixed_v32(
     *,
     loader_scale_check=None,
     tokens=None,
+    sm_count=60,
 ):
     rows, topk = inputs[0].shape[0], inputs[-1].shape[-1]
+    plan = plan_mixed_v32(rows, topk, sm_count)
+    if plan is None:
+        return None
+    full_rows, splits = plan
     if loader_scale_check is None:
         loader_scale_check = rows in (132, 193, 449) and topk == 2048
     tokens = inputs[2].shape[0] * 64 if tokens is None else tokens
-    # Fill whole waves before distributing the final rows across short splits.
-    full_rows = (rows // 60) * 60
-    splits = {64: 8, 132: 4, 193: 4, 449: 2}[rows]
     tail_rows = rows - full_rows
     chunk = topk // splits
     flags = torch.empty(
@@ -6832,7 +6860,7 @@ def prepare_sparse_fp8_v32(
                         peak = inputs[5]
                     preload_args = (*base_pipeline_args, peak, use_peaks, True)
                     copy_mode = 2 if use_norms else 0
-                    if rows >= 256 and observed and splits == 1 and topk == 2048:
+                    if rows >= 64 and observed and splits == 1 and topk == 2048:
                         loader_args = (
                             *preload_args,
                             flags,
@@ -8071,8 +8099,14 @@ def prepare_flash_mla_sparse_fwd_w8a8(
         and topk_length is None
         and attn_sink is None
     )
-    if use_v32 and 96 <= rows < 128:
-        # One split gives the observed pipeline more pages to amortize startup.
+    sm_count = runtime.torch_device_fn.get_device_properties(
+        q_nope.device
+    ).multi_processor_count
+    if use_v32 and (
+        96 <= rows < 128
+        or (sm_count > 0 and rows >= sm_count and rows % sm_count == 0)
+    ):
+        # One split gives the observed pipeline full waves without combine overhead.
         splits = 1
     chunk = triton.cdiv(topk, splits * 64) * 64
     if rows * splits * heads * 2056 > 8 * 1024**3 or max_tokens >= 2**31:
@@ -8226,10 +8260,7 @@ def prepare_flash_mla_sparse_fwd_w8a8(
         and rows in (64, 132, 193, 449)
         and 0 < tokens <= (1 << 20)
         and scale <= 1.0
-        and runtime.torch_device_fn.get_device_properties(
-            q_nope.device
-        ).multi_processor_count
-        == 60
+        and sm_count > 0
     ):
         with runtime.torch_device_fn.device(q_nope.device):
             mixed = prepare_mixed_v32(
@@ -8242,6 +8273,7 @@ def prepare_flash_mla_sparse_fwd_w8a8(
                 combine_sparse_fp8.jit_function,
                 finish_v32_mixed,
                 tokens=tokens,
+                sm_count=sm_count,
             )
         if mixed is not None:
 

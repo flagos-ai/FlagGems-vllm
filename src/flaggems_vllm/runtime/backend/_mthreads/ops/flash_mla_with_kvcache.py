@@ -1264,6 +1264,7 @@ def sparse_decode_model1(
                 has_extra,
                 triton.next_power_of_2(batch),
                 num_warps=SCHEDULE_WARPS,
+                enable_llc_opt=True,
             )
             if sched_meta is not None:
                 sched_meta.tile_scheduler_metadata = metadata
@@ -1325,6 +1326,7 @@ def sparse_decode_model1(
             attn_sink is not None,
             group,
             num_warps=2 if batch <= 64 else 4,
+            enable_llc_opt=True,
         )
     else:
         _combine_hg[(batch * head_groups, 64 // group)](
@@ -1343,6 +1345,7 @@ def sparse_decode_model1(
             False,
             group,
             num_warps=2 if batch <= 64 else 4,
+            enable_llc_opt=True,
         )
 
 
@@ -1370,11 +1373,12 @@ def _choose_v32_parts(batch: int, tiles: int, max_parts: int) -> int:
 
 def _use_v32_fp8(batch: int, head_groups: int, topk: int, mp_count: int) -> bool:
     """Route wave-efficient long-topk V32 calls to native FP8 4x4w+4w SQMMA."""
-    if topk < 1024:
+    if topk < 1024 or mp_count <= 0:
         return False
     eff_ctas = batch * head_groups
     waves = (eff_ctas + mp_count - 1) // mp_count
-    return eff_ctas * 5 >= waves * mp_count * 4
+    # 75% wave fill covers B=48 on both 60-SM and 64-SM S5000 SKUs.
+    return eff_ctas * 4 >= waves * mp_count * 3
 
 
 def sparse_decode_v32(q, kv, indices, *, attn_sink, out, lse, sm_scale, scale_fmt=None):
@@ -1471,6 +1475,7 @@ def sparse_decode_v32(q, kv, indices, *, attn_sink, out, lse, sm_scale, scale_fm
             True,
             group,
             num_warps=2 if batch <= 64 else 4,
+            enable_llc_opt=True,
         )
     elif batch <= 4 and parts >= 16:
         max_splits = triton.next_power_of_2(
@@ -1494,6 +1499,7 @@ def sparse_decode_v32(q, kv, indices, *, attn_sink, out, lse, sm_scale, scale_fm
             chunk,
             block_d,
             num_warps=warps,
+            enable_llc_opt=True,
         )
     else:
         group = 1 if batch <= 16 else (2 if batch <= 64 else 4)
@@ -1509,6 +1515,7 @@ def sparse_decode_v32(q, kv, indices, *, attn_sink, out, lse, sm_scale, scale_fm
             attn_sink is not None,
             group,
             num_warps=2 if batch <= 64 else 4,
+            enable_llc_opt=True,
         )
 
 
