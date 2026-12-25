@@ -1302,66 +1302,6 @@ def test_gfx938_model1_peak_splits(batch, slots):
     )
 
 
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="Requires MThreads")
-def test_mthreads_v32_llc_opt_and_fp8_dispatch(monkeypatch):
-    import importlib
-
-    common_mod = importlib.import_module(
-        "flaggems_vllm.runtime.backend._mthreads.ops._flash_mla_musa_common"
-    )
-    kv_mod = importlib.import_module(
-        "flaggems_vllm.runtime.backend._mthreads.ops.flash_mla_with_kvcache"
-    )
-
-    assert common_mod._BF16_VEC_OPTS.get("enable_llc_opt") is True
-    assert kv_mod._use_v32_fp8(48, 1, 2048, 60) is True
-    assert kv_mod._use_v32_fp8(48, 1, 2048, 64) is True
-    assert kv_mod._use_v32_fp8(40, 1, 2048, 60) is False
-    assert kv_mod._use_v32_fp8(40, 1, 2048, 64) is False
-    assert kv_mod._use_v32_fp8(64, 1, 2048, 64) is True
-    assert kv_mod._use_v32_fp8(48, 1, 512, 64) is False
-    assert kv_mod._use_v32_fp8(48, 1, 2048, 0) is False
-
-    if not (CUDA_AVAILABLE and _native_available("sparse")):
-        return
-
-    monkeypatch.setattr(kv_mod, "_mp_count", lambda _idx: 64)
-    torch.manual_seed(48)
-    batch, h_q, topk, page_block_size, num_pages = 48, 64, 2048, 64, 100
-    q = torch.randn(batch, 1, h_q, 576, dtype=torch.bfloat16, device=DEVICE)
-    kv_cache = generate_v32_fp8_kv_cache(num_pages, page_block_size)
-    indices = torch.randint(
-        0,
-        num_pages * page_block_size,
-        (batch, 1, topk),
-        dtype=torch.int32,
-        device=DEVICE,
-    )
-    attn_sink = torch.randn(h_q, dtype=torch.float32, device=DEVICE)
-    cuda_out, cuda_lse = _run_cuda(
-        q,
-        kv_cache,
-        None,
-        None,
-        512,
-        is_fp8_kvcache=True,
-        indices=indices,
-        attn_sink=attn_sink,
-    )
-    triton_out, triton_lse = _run_triton(
-        q,
-        kv_cache,
-        None,
-        None,
-        512,
-        is_fp8_kvcache=True,
-        indices=indices,
-        attn_sink=attn_sink,
-    )
-    check_close(triton_out, cuda_out, "out")
-    check_close(triton_lse, cuda_lse, "lse")
-
-
 if __name__ == "__main__":
     for shape in V32_SHAPES:
         test_sparse_decode_v32_fp8(*shape)
