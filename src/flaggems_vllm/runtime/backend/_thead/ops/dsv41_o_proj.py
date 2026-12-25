@@ -22,6 +22,7 @@ BF16 tiles before the FP32-accumulating product. Only decoded model weights
 are reusable. The BF16 weight path keeps the activation unquantized.
 """
 
+import logging
 import weakref
 from contextlib import nullcontext
 
@@ -33,6 +34,9 @@ from torch.utils.weak import WeakTensorKeyDictionary
 from flaggems_vllm.ops.dsv41_o_proj import _as_grouped_weight, _bf16_o_proj
 from flaggems_vllm.utils import libentry
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
+
+logger = logging.getLogger(__name__)
+
 
 if has_triton_tle_attrs(("load",)):
     import triton.experimental.tle.language as tle
@@ -59,6 +63,7 @@ def dsv41_o_proj(
     wo_b_proj=None,
 ):
     """Inverse GPT-J RoPE, optional per-128 E4M3 quantization and grouped wo_a."""
+    logger.debug("GEMS_THEAD DSV41_O_PROJ")
     device = attn_out.device
     if device.type != "cuda":
         raise NotImplementedError("the T-Head projection requires a PPU tensor")

@@ -36,12 +36,16 @@ this costs one extra elementwise multiply pass, not an extra memory round-trip.
 
 from __future__ import annotations
 
+import logging
+
 import flag_gems
 import torch
 import triton
 import triton.language as tl
 
 from flaggems_vllm.ops.data_movement import contiguous_copy
+
+logger = logging.getLogger(__name__)
 
 
 def derive_fn_broadcast(fn: torch.Tensor, hc_mult: int) -> torch.Tensor:
@@ -511,6 +515,7 @@ def mhc_pre_broadcast(
     Only the hc_mult == 4 fast path is implemented, mirroring mhc_pre's own
     specialization. Port mhc_pre_generic_kernel's style for other hc_mult.
     """
+    logger.debug("GEMS MHC_PRE_BROADCAST")
     assert residual.dtype == torch.bfloat16 and residual.dim() == 2
     assert fn_broadcast.dtype == torch.float32
     assert norm_weight is not None, "broadcast mHC pre requires fused RMSNorm"

@@ -89,10 +89,13 @@ from flaggems_vllm.runtime.backend._thead.ops.indexer_k_quant_and_cache import (
 from flaggems_vllm.runtime.backend._thead.ops.input_batch import (
     get_num_sampled_and_rejected,
 )
+from flaggems_vllm.runtime.backend._thead.ops.insert_context_kv import insert_context_kv
 from flaggems_vllm.runtime.backend._thead.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._thead.ops.lightning_attention import (
     lightning_attention,
-    lightning_attention_decode,
+)
+from flaggems_vllm.runtime.backend._thead.ops.linear_decode_forward import (
+    linear_decode_forward,
 )
 from flaggems_vllm.runtime.backend._thead.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._thead.ops.mamba_mixer2 import (
@@ -182,9 +185,10 @@ __all__ = [
     "hc_gate_mix",
     "hc_silu",
     "indexer_k_quant_and_cache",
+    "insert_context_kv",
     "int8_einsum",
     "lightning_attention",
-    "lightning_attention_decode",
+    "linear_decode_forward",
     "mamba_mixer",
     "mamba_mixer2",
     "mamba_mixer2_forward",

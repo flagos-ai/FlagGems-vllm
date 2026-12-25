@@ -37,12 +37,16 @@ No runtime autotune is used: batch invariance requires the audited static
 configs below, and the shape policy is deterministic per (dtype, M, N, K).
 """
 
+import logging
 import math
 from functools import cache
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
+
 
 __all__ = ["matmul_persistent"]
 
@@ -690,6 +694,7 @@ def _matmul(a, b, shape):
 
 def matmul_persistent(a, b, *, out=None):
     """vLLM matmul_batch_invariant(a, b, *, out=None), T-Head PPU port."""
+    logger.debug("GEMS_THEAD MATMUL_PERSISTENT")
     shape = _validate(a, b, out)
     if torch.cuda.current_device() != a.device.index:
         with torch.cuda.device(a.device):

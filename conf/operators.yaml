@@ -379,6 +379,22 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
+- id: chunk_gla_fwd_o_gk
+  description: |
+    Computes chunked output o = (q * scale * exp2(g)) @ h^T + tril(A) @ v for
+    Kimi Delta Attention (KDA) linear attention forward pass.
+  for:
+    - vllm.model_executor.layers.fla.ops.kda.chunk_gla_fwd_o_gk
+    - vllm.models.glm5next.nvidia.ops.third_party.kda.kernels.chunk_gla_fwd_o_gk
+    - vllm_ascend.ops.triton.kda.kda.chunk_gla_fwd_o_gk
+  labels:
+    - fused
+    - FLA
+    - vLLM
+  kind:
+    - Attention
+  stages:
+    - beta: '0.4'
 - id: chunk_kda
   description: 'Kimi Delta Attention (KDA) prefill for vLLM inference, with sequence-first
 
@@ -2402,17 +2418,6 @@ ops:
   - Attention
   stages:
   - alpha: '5.5'
-- id: lightning_attention_decode
-  description: MiniMax single-token decode with in-place updates to the selected KV cache slots.
-  for:
-  - vllm.model_executor.layers.lightning_attn.linear_decode_forward_triton
-  labels:
-  - fused
-  - vLLM
-  kind:
-  - Attention
-  stages:
-  - alpha: '5.5'
 - id: lightning_indexer
   description: 'Triton/TLE TND Lightning Indexer for Ascend and Hygon, aligned
 
@@ -2434,6 +2439,17 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
+- id: linear_decode_forward
+  description: MiniMax single-token decode with in-place updates to the selected KV cache slots.
+  for:
+  - vllm.model_executor.layers.lightning_attn.linear_decode_forward_triton
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.5'
 - id: lora_expand
   description: Project grouped token rows through per-adapter LoRA B weights into output slices.
   for:
@@ -2576,8 +2592,8 @@ ops:
 - id: megagate
   description: |
     Fuses BF16 router projection and model-specific DeepSeek/Qwen top-k
-    routing in one kernel launch on NVIDIA Hopper (TLE) and Moore Threads
-    MP31 (TLE).
+    routing in one kernel launch on NVIDIA Hopper (TLE), Moore Threads
+    MP31 (TLE), and Hygon gfx936 (FlagTree Triton with CUDA Graph support).
   for:
     - None
   labels:
@@ -2594,8 +2610,8 @@ ops:
 - id: megamhc
   description: |
     BF16 MegaMHC for the DeepSeek-V4-Flash Normal post-to-pre path on
-    NVIDIA Hopper, Hygon gfx936, MThreads MP31, and T-Head PPU. Fuses mHC post,
-    projection, pre-mix, Sinkhorn, and optional weighted RMSNorm.
+    NVIDIA Hopper, Hygon gfx936, MThreads MP31, T-Head PPU, and MetaX C550.
+    Fuses mHC post, projection, pre-mix, Sinkhorn, and optional weighted RMSNorm.
   for:
     - vllm.model_executor.kernels.mhc.mhc_fused_post_pre_tilelang
     - vllm.model_executor.layers.mhc.MHCFusedPostPreOp
@@ -2608,6 +2624,7 @@ ops:
     - NeuralNetwork
   stages:
     - alpha: '5.4'
+    - alpha: '5.5'
 - id: megamoe_fp8_hygon
   description: >-
     BW1101 FP8 W8A8 expert-parallel MegaMoE with persistent CTA dispatch,

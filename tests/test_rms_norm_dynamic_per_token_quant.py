@@ -235,6 +235,9 @@ def test_rms_norm_dynamic_per_token_quant_row_strided_input(
         scale_ub=scale_ub,
         residual=residual_init.clone(),
     )
+    if flaggems_vllm.vendor_name == "enflame" and cfg.TO_CPU:
+        scale_c = scale_c.to("cpu")
+        out_c = out_c.to("cpu")
     utils.gems_assert_equal(scale, scale_c)
     if quant_dtype == torch.int8:
         utils.gems_assert_equal(out, out_c)

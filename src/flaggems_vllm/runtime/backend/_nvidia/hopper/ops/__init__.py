@@ -93,7 +93,9 @@ if _triton_version_utils.has_triton_tle(3, 6, 0):
     ):
         from flaggems_vllm.runtime.backend._nvidia.hopper.ops.lightning_attention import (
             lightning_attention,
-            lightning_attention_decode,
+        )
+        from flaggems_vllm.runtime.backend._nvidia.hopper.ops.linear_decode_forward import (
+            linear_decode_forward,
         )
 
-        __all__ += ["lightning_attention", "lightning_attention_decode"]
+        __all__ += ["lightning_attention", "linear_decode_forward"]

@@ -9,6 +9,8 @@ Kernel boundaries synchronize the four stages. Each partition uses immutable
 prefix offsets, so every autotuned stage can safely be repeated. A coarse
 bucket only narrows the search; canonical FP32 keys decide the exact result.
 """
+import logging
+
 import torch
 import triton
 import triton.language as tl
@@ -16,6 +18,8 @@ import triton.language as tl
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.cooperative_topk import _cooperative_topk_impl, _ordered_key
 from flaggems_vllm.utils import libentry, libtuner
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -506,6 +510,7 @@ def _cooperative_topk_wide(logits, lengths, output, workspace, k, max_seq_len):
 
 
 def cooperative_topk(logits, lengths, output, workspace, k, max_seq_len):
+    logger.debug("GEMS_THEAD COOPERATIVE_TOPK")
     return _cooperative_topk_impl(
         logits,
         lengths,

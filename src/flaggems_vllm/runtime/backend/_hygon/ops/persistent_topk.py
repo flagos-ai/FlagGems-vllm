@@ -3371,10 +3371,11 @@ def _histogram_4096_topk_wrapper(
         )
     tl.debug_barrier()
 
-    orig0 = tl.load(s_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD)
-    orig1 = tl.load(s_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 1)
-    orig2 = tl.load(s_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 2)
-    orig3 = tl.load(s_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 3)
+    # Fetch each lane's four adjacent bins together, then split in registers.
+    counts = tl.load(s_histogram_ptr + tl.arange(0, HIST_BINS))
+    even, odd = tl.split(counts.reshape(BLOCK_SIZE, 2, 2))
+    orig0, orig2 = tl.split(even)
+    orig1, orig3 = tl.split(odd)
     local_sum = orig0 + orig1 + orig2 + orig3
     warp_sum = tl.sum(local_sum.reshape(NUM_WARPS, WARP_SIZE), axis=-1)
     warp_inc = tl.cumsum(
@@ -3415,9 +3416,19 @@ def _histogram_4096_topk_wrapper(
     sel_above += tl.where(mask, above, 0)
     sel_equal += tl.where(mask, orig3, 0)
 
-    thr_bin = tl.sum(sel_bin, axis=0)
-    num_above = tl.sum(sel_above, axis=0)
-    num_equal = tl.sum(sel_equal, axis=0)
+    if TOPK == 512:
+        # Exactly one lane contributes. 12 bin bits, 9 bits for above < 512
+        # and 10 bits for equal fit in one reduction. All counts above 512
+        # take the exact rescan below, so 513 is a sufficient sentinel.
+        packed = sel_bin | (sel_above << 12) | (tl.minimum(sel_equal, 513) << 21)
+        match = tl.sum(packed, axis=0)
+        thr_bin = match & 4095
+        num_above = (match >> 12) & 511
+        num_equal = match >> 21
+    else:
+        thr_bin = tl.sum(sel_bin, axis=0)
+        num_above = tl.sum(sel_above, axis=0)
+        num_equal = tl.sum(sel_equal, axis=0)
     need_tie = num_equal + num_above > TOPK
     if need_tie & (num_equal > TOPK):
         # TODO: call exact_topk_refine_registers first as

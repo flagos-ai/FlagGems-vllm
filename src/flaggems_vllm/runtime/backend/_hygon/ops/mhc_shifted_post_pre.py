@@ -65,6 +65,7 @@ fallback with the generic operator and runs ``mhc_shifted_post_pre_hygon`` for
 the ``hc == 4`` path.
 """
 
+import logging
 import weakref
 
 import torch
@@ -75,6 +76,9 @@ from triton.runtime import driver
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.mhc.mhc_shifted_post_pre import _run_mhc_shifted_post_pre
 from flaggems_vllm.utils import has_triton_tle, libentry, libtuner
+
+logger = logging.getLogger(__name__)
+
 
 # The hcu backend whitelists exactly these TLE primitives: cumsum, gpu.alloc,
 # gpu.copy, gpu.local_ptr and extract_tile.  The wide-row norm below uses the
@@ -1860,6 +1864,7 @@ def mhc_shifted_post_pre(
     Shares validation, empty-batch handling and the non-``hc == 4`` generic
     fallback with the generic operator; ``hc == 4`` runs the Hygon boundary.
     """
+    logger.debug("GEMS_HYGON MHC_SHIFTED_POST_PRE")
     return _run_mhc_shifted_post_pre(
         mhc_shifted_post_pre_hygon,
         x,
