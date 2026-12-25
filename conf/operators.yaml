@@ -2592,8 +2592,8 @@ ops:
 - id: megagate
   description: |
     Fuses BF16 router projection and model-specific DeepSeek/Qwen top-k
-    routing in one kernel launch on NVIDIA Hopper (TLE) and Moore Threads
-    MP31 (TLE).
+    routing in one kernel launch on NVIDIA Hopper (TLE), Moore Threads
+    MP31 (TLE), and Hygon gfx936 (FlagTree Triton with CUDA Graph support).
   for:
     - None
   labels:
@@ -2610,8 +2610,8 @@ ops:
 - id: megamhc
   description: |
     BF16 MegaMHC for the DeepSeek-V4-Flash Normal post-to-pre path on
-    NVIDIA Hopper, Hygon gfx936, MThreads MP31, and T-Head PPU. Fuses mHC post,
-    projection, pre-mix, Sinkhorn, and optional weighted RMSNorm.
+    NVIDIA Hopper, Hygon gfx936, MThreads MP31, T-Head PPU, and MetaX C550.
+    Fuses mHC post, projection, pre-mix, Sinkhorn, and optional weighted RMSNorm.
   for:
     - vllm.model_executor.kernels.mhc.mhc_fused_post_pre_tilelang
     - vllm.model_executor.layers.mhc.MHCFusedPostPreOp
@@ -2624,6 +2624,7 @@ ops:
     - NeuralNetwork
   stages:
     - alpha: '5.4'
+    - alpha: '5.5'
 - id: megamoe_fp8_hygon
   description: >-
     BW1101 FP8 W8A8 expert-parallel MegaMoE with persistent CTA dispatch,
