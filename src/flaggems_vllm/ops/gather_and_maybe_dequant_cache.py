@@ -51,6 +51,8 @@ _SUPPORTED_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
 _FP8_E4M3_NAMES = ("fp8", "fp8_e4m3", "fp8_ds_mla")
 _FP8_E5M2_NAMES = ("fp8_e5m2",)
+# vLLM's unquantized cache names are auto/float16/bfloat16; float32 is not a
+# valid --kv-cache-dtype choice and must stay unsupported.
 _AUTO_NAMES = ("auto", "float16", "bfloat16")
 
 
@@ -77,6 +79,28 @@ def _find_request_binary_search(
     return lo - 1
 
 
+@triton.jit
+def _e4m3_to_fp32(values, USE_NATIVE_E4M3: tl.constexpr):
+    if USE_NATIVE_E4M3:
+        return values.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+
+    # Software E4M3FN (bias 7) decode for SM<89, where Triton does not expose
+    # tl.float8e4nv.  Build finite FP32 bits directly; mantissas 1..7 in the
+    # subnormal range are m * 2**-9, which is exact in float32.
+    bits = values.to(tl.uint32)
+    sign = (bits & 0x80) << 24
+    exponent = (bits >> 3) & 0x0F
+    mantissa = bits & 0x07
+    normal = sign | ((exponent + 120) << 23) | (mantissa << 20)
+    subnormal = (mantissa.to(tl.float32) * 0.001953125).to(
+        tl.uint32, bitcast=True
+    ) | sign
+    result = tl.where(exponent == 0, subnormal, normal)
+    # Match NVIDIA's native canonical NaN for both 0x7f and 0xff.
+    result = tl.where((exponent == 15) & (mantissa == 7), 0x7FFFFFFF, result)
+    return result.to(tl.float32, bitcast=True)
+
+
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("gather_and_maybe_dequant_cache"),
@@ -89,6 +113,7 @@ def _find_request_binary_search(
         "num_reqs",
         "num_tokens",
         "block_table_stride",
+        "block_table_width",
         "num_blocks",
     ]
 )
@@ -107,8 +132,10 @@ def _gather_and_maybe_dequant_cache_kernel(
     cache_entry_stride,
     dst_entry_stride,
     num_blocks,
+    block_table_width,
     ENTRY_SIZE: tl.constexpr,
     KV_DTYPE: tl.constexpr,
+    USE_NATIVE_E4M3: tl.constexpr,
     HAS_SEQ_STARTS: tl.constexpr,
     SEARCH_ITERS: tl.constexpr,
     TOKEN_BUCKET: tl.constexpr,
@@ -187,7 +214,7 @@ def _gather_and_maybe_dequant_cache_kernel(
     logical_block = source_pos // block_size
     # vLLM's OOB guard: seq_starts can push the logical block past the
     # request's block-table row.  Such tokens are skipped.
-    table_valid = valid & (logical_block >= 0) & (logical_block < block_table_stride)
+    table_valid = valid & (logical_block >= 0) & (logical_block < block_table_width)
     physical_block = tl.load(
         block_table_ptr
         + req_safe.to(tl.int64) * block_table_stride
@@ -230,13 +257,11 @@ def _gather_and_maybe_dequant_cache_kernel(
                 src_cache_ptr + src_base[:, None] + ctail[None, :], mask=mtail, other=0
             )
         if KV_DTYPE == 1:
-            v0 = v0.to(tl.float8e4nv, bitcast=True).to(tl.float32) * scale_value
+            v0 = _e4m3_to_fp32(v0, USE_NATIVE_E4M3) * scale_value
             if ENTRY_SIZE >= 512:
-                v1 = v1.to(tl.float8e4nv, bitcast=True).to(tl.float32) * scale_value
+                v1 = _e4m3_to_fp32(v1, USE_NATIVE_E4M3) * scale_value
             if ENTRY_SIZE % 256 == 64:
-                vtail = (
-                    vtail.to(tl.float8e4nv, bitcast=True).to(tl.float32) * scale_value
-                )
+                vtail = _e4m3_to_fp32(vtail, USE_NATIVE_E4M3) * scale_value
         elif KV_DTYPE == 2:
             v0 = v0.to(tl.float8e5, bitcast=True).to(tl.float32) * scale_value
             if ENTRY_SIZE >= 512:
@@ -264,7 +289,7 @@ def _gather_and_maybe_dequant_cache_kernel(
                 other=0,
             )
             if KV_DTYPE == 1:
-                values = values.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+                values = _e4m3_to_fp32(values, USE_NATIVE_E4M3)
                 values = values * scale_value
                 values = values.to(dst_ptr.dtype.element_ty)
             elif KV_DTYPE == 2:
@@ -315,6 +340,11 @@ def _kv_cache_data_type(
     raise NotImplementedError(f"Unsupported kv_cache_dtype: {kv_cache_dtype}")
 
 
+def _use_native_e4m3(device):
+    """SM89+ has native E4M3 conversion; earlier NVIDIA GPUs need software."""
+    return torch.cuda.get_device_capability(device) >= (8, 9)
+
+
 def gather_and_maybe_dequant_cache(
     src_cache: torch.Tensor,
     dst: torch.Tensor,
@@ -333,8 +363,9 @@ def gather_and_maybe_dequant_cache(
     the vLLM MLA sizes 320, 512 and 576.  With ``kv_cache_dtype`` in
     ``{"fp8", "fp8_e4m3", "fp8_ds_mla"}`` the uint8 cache entries are
     dequantized as E4M3; ``"fp8_e5m2"`` selects E5M2.  Both use the scalar
-    float32 storage ``scale``.  ``"auto"`` (and the explicit unquantized dtype
-    names) copies without conversion.
+    float32 storage ``scale``.  ``"auto"`` and vLLM's explicit unquantized
+    names ``"float16"``/``"bfloat16"`` copy without conversion.  ``token_to_seq``
+    is accepted for vLLM ABI compatibility; current vLLM ignores it.
     """
     logger.debug("GEMS GATHER_AND_MAYBE_DEQUANT_CACHE")
     if src_cache.ndim != 3 or dst.ndim != 2:
@@ -347,6 +378,10 @@ def gather_and_maybe_dequant_cache(
         raise ValueError("block_table must be int32")
     if cu_seq_lens.dtype != torch.int32:
         raise ValueError("cu_seq_lens must be int32")
+    if token_to_seq.ndim != 1:
+        raise ValueError("token_to_seq must be 1-D")
+    if token_to_seq.dtype != torch.int32:
+        raise ValueError("token_to_seq must be int32")
     if seq_starts is not None and seq_starts.dtype != torch.int32:
         raise ValueError("seq_starts must be int32")
 
@@ -364,10 +399,19 @@ def gather_and_maybe_dequant_cache(
         )
     if src_cache.size(2) != entry_size:
         raise ValueError("src_cache entry size must match dst")
+    block_size = src_cache.size(1)
+    if block_size <= 0:
+        raise ValueError("src_cache block_size must be positive")
     if dst.stride(1) != 1 or src_cache.stride(2) != 1:
         raise NotImplementedError(
             "src_cache and dst require a contiguous last dimension"
         )
+    if dst.stride(0) < entry_size:
+        raise NotImplementedError("dst rows must not overlap")
+    if src_cache.stride(1) < entry_size or src_cache.stride(
+        0
+    ) < block_size * src_cache.stride(1):
+        raise NotImplementedError("src_cache rows must not overlap")
     if block_table.stride(1) != 1 or cu_seq_lens.stride(0) != 1:
         raise NotImplementedError("block_table rows and cu_seq_lens must be contiguous")
     if seq_starts is not None and seq_starts.stride(0) != 1:
@@ -396,9 +440,6 @@ def gather_and_maybe_dequant_cache(
         if scale.device != device:
             raise ValueError("scale must be on the same device as src_cache")
 
-    block_size = src_cache.size(1)
-    if block_size <= 0:
-        raise ValueError("src_cache block_size must be positive")
     if num_tokens <= 0 or num_reqs == 0:
         return None
     if dst.size(0) < num_tokens:
@@ -427,8 +468,10 @@ def gather_and_maybe_dequant_cache(
             src_cache.stride(1),
             dst.stride(0),
             num_blocks,
+            block_table.size(1),
             ENTRY_SIZE=entry_size,
             KV_DTYPE=kv_dtype,
+            USE_NATIVE_E4M3=_use_native_e4m3(device),
             HAS_SEQ_STARTS=seq_starts is not None,
             SEARCH_ITERS=search_iters,
             TOKEN_BUCKET=token_bucket,

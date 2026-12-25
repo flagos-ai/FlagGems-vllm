@@ -36,6 +36,7 @@ import torch
 OP_NAME = "gather_and_maybe_dequant_cache"
 DTYPES = [torch.bfloat16]
 IS_INPLACE = True
+AUTO_KV_CACHE_DTYPES = ("auto", "float16", "bfloat16")
 # The destination tensor is positional argument 1; all other inputs are read-only.
 MUTATED_INPUTS = (1,)
 # Repeating the same gather overwrites identical destination bytes and never
@@ -359,7 +360,7 @@ def make_inputs(workload, dtype=DTYPES[0], device="cuda"):
         workload.block_size,
         workload.entry_size,
     )
-    if workload.kv_cache_dtype == "auto":
+    if workload.kv_cache_dtype in AUTO_KV_CACHE_DTYPES:
         src_cache = torch.randn(
             src_shape, dtype=dtype, device=device, generator=generator
         )
@@ -433,7 +434,7 @@ def make_case(
     num_blocks = batch_size * width + 5
     generator = torch.Generator(device=device).manual_seed(seed)
     shape = (num_blocks, block_size, entry_size)
-    if kv_cache_dtype == "auto":
+    if kv_cache_dtype in AUTO_KV_CACHE_DTYPES:
         src_cache = torch.randn(shape, dtype=dtype, device=device, generator=generator)
     else:
         values = torch.randn(
@@ -484,7 +485,7 @@ def torch_reference(
         offsets = torch.arange(seq_len, dtype=torch.int32, device=src_cache.device)
         positions = source_begin + offsets
         logical_blocks = positions // block_size
-        valid = logical_blocks < block_table.stride(0)
+        valid = logical_blocks < block_table.size(1)
         if not bool(valid.any()):
             continue
         rows = offsets[valid]
@@ -497,7 +498,7 @@ def torch_reference(
             continue
         in_page = (source_begin + rows) % block_size
         values = src_cache[physical, in_page.to(torch.int64)]
-        if kv_cache_dtype != "auto":
+        if kv_cache_dtype not in AUTO_KV_CACHE_DTYPES:
             fp8_dtype = (
                 torch.float8_e5m2
                 if kv_cache_dtype == "fp8_e5m2"
@@ -512,7 +513,9 @@ def torch_reference(
 def config(binding, dtype):
     """Static JSON identity for the collected row."""
     workload = _workload(binding)
-    source_dtype = str(dtype) if workload.kv_cache_dtype == "auto" else "torch.uint8"
+    source_dtype = (
+        str(dtype) if workload.kv_cache_dtype in AUTO_KV_CACHE_DTYPES else "torch.uint8"
+    )
     seq_starts = (
         {"scalar": None}
         if workload.seq_starts is None

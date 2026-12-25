@@ -142,7 +142,7 @@ class GatherAndMaybeDequantCacheBenchmark(base.Benchmark):
             return None
         src_cache, dst, block_table, cu_seq_lens, token_to_seq = args[:5]
         workload = baseline.PERF_CASES[self._workload_name]
-        if workload.kv_cache_dtype == "auto":
+        if workload.kv_cache_dtype in baseline.AUTO_KV_CACHE_DTYPES:
             src_bytes = (
                 workload.num_tokens * workload.entry_size * src_cache.element_size()
             )
