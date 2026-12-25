@@ -127,6 +127,7 @@ from flaggems_vllm.runtime.backend._metax.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._metax.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._metax.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._metax.ops.matmul_persistent import matmul_persistent
+from flaggems_vllm.runtime.backend._metax.ops.megamhc import mega_mhc, mega_mhc_prepare
 from flaggems_vllm.runtime.backend._metax.ops.megapreattention import megapreattention
 from flaggems_vllm.runtime.backend._metax.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._metax.ops.mhc_shifted_post_pre import (
@@ -230,6 +231,8 @@ __all__ = [
     "mamba_mixer",
     "marlin_gemm",
     "matmul_persistent",
+    "mega_mhc",
+    "mega_mhc_prepare",
     "megapreattention",
     "mhc_pre_broadcast",
     "mhc_shifted_post_pre",
