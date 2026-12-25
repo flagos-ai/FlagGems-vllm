@@ -49,6 +49,8 @@ validation and fallback with the generic operator and runs
 
 from __future__ import annotations
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
@@ -61,6 +63,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.mhc_post import (
     _pick_block_d,
     tle,
 )
+
+logger = logging.getLogger(__name__)
+
 
 # TLE is required: without ``triton.experimental.tle.dsa`` the host dispatch
 # keeps the generic stages.
@@ -1031,6 +1036,7 @@ def mhc_shifted_post_pre(
     Shares validation, empty-batch handling and the generic fallback with the
     generic operator; ``hc == 4`` with TLE available runs the Ascend boundary.
     """
+    logger.debug("GEMS_ASCEND MHC_SHIFTED_POST_PRE")
     return _run_mhc_shifted_post_pre(
         mhc_shifted_post_pre_ascend,
         x,

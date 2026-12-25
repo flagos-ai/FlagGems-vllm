@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MegaGate benchmarks against native vLLM routing on Hopper and Ascend."""
+"""MegaGate benchmarks for Hopper, Enflame, Ascend and Moore Threads."""
 
 from __future__ import annotations
 
+import json
+import os
 from dataclasses import asdict
 from functools import partial
 from statistics import mean
@@ -24,6 +26,7 @@ import pytest
 import torch
 
 import flaggems_vllm
+from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megagate.capabilities import (
     is_megagate_available,
 )
@@ -291,6 +294,21 @@ def test_megagate() -> None:
 
 
 def pytest_generate_tests(metafunc):
+    if "mthreads_case" in metafunc.fixturenames:
+        if flaggems_vllm.vendor_name != "mthreads":
+            return
+
+        # MP31 covers the full registered matrix at both benchmark levels.
+        metafunc.parametrize(
+            "mthreads_case",
+            [
+                pytest.param((name, tokens), id=f"{name}-{tokens}")
+                for name, profile in _REGISTERED_PROFILES.items()
+                for tokens in profile.supported_tokens
+            ],
+        )
+        return
+
     if (
         "ascend_case" not in metafunc.fixturenames
         or flaggems_vllm.vendor_name != "ascend"
@@ -360,26 +378,191 @@ def test_megagate_latency(ascend_case, route):
                 samples[name].append(benchmark.get_latency(operation))
     latency_base = mean(samples["native"])
     latency = mean(samples["prepared"])
-    metrics = consts.BenchmarkMetrics(
-        # Include the route so the report parser keeps same-shape V4 cases distinct.
-        shape_detail=(tuple(x.shape), tuple(weight.shape), ascend_case.topk, route),
-        latency_base=latency_base,
-        latency=latency,
-        speedup=latency_base / latency,
-    )
-    report = asdict(
-        consts.BenchmarkResult(
-            op_name=benchmark.op_name,
-            dtype=str(x.dtype),
-            mode=Config.mode.value,
-            level=Config.bench_level.value,
-            result=[metrics],
-        )
-    )
-    report["result"][0].update(
+    _record_latency(
+        x,
+        weight,
+        ascend_case.topk,
+        route,
+        latency_base,
+        latency,
         case_id=f"{ascend_case.id}-{route}",
         route=route,
         logits_dtype=str(ascend_case.logits_dtype),
         samples_ms=samples,
     )
-    update_result(benchmark.op_name, report, merge_by_dtype=True)
+
+
+def _record_latency(x, weight, topk, routing_key, baseline_ms, latency_ms, **metadata):
+    # Distinguish routes with identical projection shapes in the platform report.
+    metrics = consts.BenchmarkMetrics(
+        shape_detail=(tuple(x.shape), tuple(weight.shape), topk, routing_key),
+        latency_base=baseline_ms,
+        latency=latency_ms,
+        speedup=baseline_ms / latency_ms,
+    )
+    report = consts.BenchmarkResult(
+        op_name="megagate",
+        dtype=str(x.dtype),
+        mode=Config.mode.value,
+        level=Config.bench_level.value,
+        result=[metrics],
+    )
+    data = asdict(report)
+    data["result"][0].update(metadata)
+    update_result(report.op_name, data, merge_by_dtype=True)
+    return metrics.speedup
+
+
+@pytest.fixture(scope="module")
+def mthreads_gate_linear(tmp_path_factory):
+    gate = pytest.importorskip(
+        "vllm.model_executor.layers.fused_moe.router.gate_linear"
+    )
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.distributed import (
+        destroy_distributed_environment,
+        destroy_model_parallel,
+        init_distributed_environment,
+        initialize_model_parallel,
+        model_parallel_is_initialized,
+    )
+
+    if model_parallel_is_initialized():
+        yield gate.GateLinear
+        return
+
+    # Even a replicated GateLinear reads the tensor-parallel rank at construction.
+    if torch.distributed.is_initialized():
+        pytest.skip("GateLinear requires a vLLM model-parallel group")
+    store = tmp_path_factory.mktemp("megagate") / "store"
+    with set_current_vllm_config(VllmConfig()):
+        init_distributed_environment(
+            world_size=1,
+            rank=0,
+            local_rank=torch_device_fn.current_device(),
+            distributed_init_method=store.as_uri(),
+            backend="gloo",
+        )
+        try:
+            initialize_model_parallel(backend="gloo")
+            yield gate.GateLinear
+        finally:
+            destroy_model_parallel()
+            destroy_distributed_environment()
+
+
+@pytest.mark.megagate
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "mthreads"
+    or not torch_device_fn.is_available()
+    or torch_device_fn.get_device_capability() != (3, 1),
+    reason="requires MUSA MP31",
+)
+@torch.inference_mode()
+def test_megagate_mthreads(mthreads_case, mthreads_gate_linear):
+    """Compare vLLM-MUSA GateLinear and routing with one prepared MegaGate call."""
+    profile, tokens = mthreads_case
+    grouped = profile == "dsv32"
+    softplus = profile == "dsv4_flash"
+    if grouped:
+        grouped_router = pytest.importorskip(
+            "vllm_musa.model_executor.layers.fused_moe.router.grouped_topk_router"
+        )
+    elif softplus:
+        softplus_router = pytest.importorskip(
+            "vllm_musa.jit_kernel.csrc.sqrtsoftplus_topk"
+        )
+    else:
+        softmax_router = pytest.importorskip("vllm_musa.jit_kernel.csrc.topk")
+    context = flaggems_vllm.create_megagate_context(profile=profile)
+    spec = context.profile_spec
+    seed = int(os.environ.get("MEGAGATE_BENCH_SEED", "2026"))
+    generator = torch.Generator(device="musa").manual_seed(seed)
+    x = torch.randn(
+        (tokens, spec.hidden), device="musa", dtype=torch.bfloat16, generator=generator
+    )
+    weight = (
+        torch.randn(
+            (spec.experts, spec.hidden),
+            device="musa",
+            dtype=torch.bfloat16,
+            generator=generator,
+        )
+        / spec.hidden**0.5
+    )
+    bias = (
+        torch.randn(
+            (spec.experts,), device="musa", dtype=torch.float32, generator=generator
+        )
+        * 0.1
+        if spec.uses_correction_bias
+        else None
+    )
+    with torch.device(x.device):
+        gate = mthreads_gate_linear(
+            spec.hidden,
+            spec.experts,
+            bias=False,
+            params_dtype=x.dtype,
+            out_dtype=None,
+            return_bias=False,
+            prefix=f"{profile}.gate",
+        )
+    gate.weight.copy_(weight)
+    weight = gate.weight
+    context.prepare(x, weight, bias)
+    # Time both paths with the addresses used after prepare.
+    x = x.clone()
+    # Check the real GateLinear output before timing, without adding a cast.
+    logits_dtype = gate(x).dtype
+    assert logits_dtype == torch.bfloat16, f"{profile} logits have dtype {logits_dtype}"
+
+    def baseline(x):
+        logits = gate(x)
+        if softplus:
+            return softplus_router.sqrtsoftplus_topk(
+                logits, bias, spec.topk, True, spec.routed_scaling_factor
+            )[:2]
+        if grouped:
+            # Match the MegaGate output scale at the routing boundary.
+            return grouped_router.grouped_topk(
+                x,
+                logits,
+                spec.topk,
+                True,
+                8,
+                4,
+                "sigmoid",
+                spec.routed_scaling_factor,
+                bias,
+            )
+        weights = torch.empty((tokens, spec.topk), device=x.device, dtype=torch.float32)
+        ids = torch.empty((tokens, spec.topk), device=x.device, dtype=torch.int32)
+        softmax_router.topk_softmax(weights, ids, logits, renormalize=True)
+        return weights, ids
+
+    # Fixed replay captures one call per graph on MUSA.
+    benchmark = base.Benchmark("megagate", baseline, fixed_graph_replay=True)
+    baseline_ms = benchmark.get_latency(baseline, x)
+    candidate_ms = benchmark.get_latency(
+        flaggems_vllm.megagate, x, weight, bias, context=context
+    )
+    speedup = _record_latency(x, weight, spec.topk, profile, baseline_ms, candidate_ms)
+    print(
+        json.dumps(
+            {
+                "profile": profile,
+                "tokens": tokens,
+                "seed": seed,
+                "mode": {
+                    consts.BenchMode.KERNEL: "eager",
+                    consts.BenchMode.CUDAGRAPH: "graph",
+                }.get(Config.mode, Config.mode.value),
+                "projection_logits_dtype": str(logits_dtype),
+                "baseline_us": baseline_ms * 1000,
+                "candidate_us": candidate_ms * 1000,
+                "speedup": speedup,
+            }
+        ),
+        flush=True,
+    )

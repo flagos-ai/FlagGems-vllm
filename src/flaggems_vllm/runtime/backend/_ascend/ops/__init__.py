@@ -14,6 +14,9 @@
 
 
 from flaggems_vllm.runtime.backend._ascend.ops.add_rms_norm import add_rms_norm
+from flaggems_vllm.runtime.backend._ascend.ops.apply_grammar_bitmask import (
+    apply_grammar_bitmask,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.bad_words import apply_bad_words
 from flaggems_vllm.runtime.backend._ascend.ops.batch_shard import gather_sampler_output
 from flaggems_vllm.runtime.backend._ascend.ops.build_flashinfer_mixed_sparse_indices import (
@@ -117,6 +120,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_save_compress_norm import (
     fused_save_compress_norm,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.gate_sigmoid_mul import gate_sigmoid_mul
+from flaggems_vllm.runtime.backend._ascend.ops.gather_block_tables import (
+    gather_block_tables,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.gather_conv_state import (
     gather_conv_state,
 )
@@ -173,10 +179,12 @@ from flaggems_vllm.runtime.backend._ascend.ops.kv_rmsnorm_rope_cache import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.lightning_attention import (
     lightning_attention,
-    lightning_attention_decode,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.lightning_indexer import (
     lightning_indexer,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.linear_decode_forward import (
+    linear_decode_forward,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._ascend.ops.mamba_mixer import mamba_mixer
@@ -330,6 +338,7 @@ w8a8_block_matmul = w8a8_block_int8_matmul
 __all__ = [
     "add_rms_norm",
     "apply_bad_words",
+    "apply_grammar_bitmask",
     "apply_rotary_pos_emb",
     "apply_trace_tokens",
     "build_compressor_metadata",
@@ -377,6 +386,7 @@ __all__ = [
     "fused_qk_rmsnorm_rope_gate",
     "fused_save_compress_norm",
     "gate_sigmoid_mul",
+    "gather_block_tables",
     "gather_conv_state",
     "gather_kda_state",
     "gather_sampler_output",
@@ -405,8 +415,8 @@ __all__ = [
     "kpool_state_compress",
     "kv_rmsnorm_rope_cache",
     "lightning_attention",
-    "lightning_attention_decode",
     "lightning_indexer",
+    "linear_decode_forward",
     "mamba_mixer",
     "marlin_gemm",
     "matmul_persistent",

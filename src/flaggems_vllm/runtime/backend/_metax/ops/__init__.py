@@ -119,7 +119,9 @@ from flaggems_vllm.runtime.backend._metax.ops.hyperconnection import (
 from flaggems_vllm.runtime.backend._metax.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._metax.ops.lightning_attention import (
     lightning_attention,
-    lightning_attention_decode,
+)
+from flaggems_vllm.runtime.backend._metax.ops.linear_decode_forward import (
+    linear_decode_forward,
 )
 from flaggems_vllm.runtime.backend._metax.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._metax.ops.mamba_mixer import mamba_mixer
@@ -151,6 +153,9 @@ from flaggems_vllm.runtime.backend._metax.ops.run_kda_projection_overlap import 
     run_kda_projection_overlap,
 )
 from flaggems_vllm.runtime.backend._metax.ops.scaled_int8_quant import scaled_int8_quant
+from flaggems_vllm.runtime.backend._metax.ops.select_candidate_blocks_cooperative import (
+    select_candidate_blocks_cooperative,
+)
 from flaggems_vllm.runtime.backend._metax.ops.silu_and_mul_quant import (
     silu_and_mul_quant,
     silu_and_mul_quant_out,
@@ -221,7 +226,7 @@ __all__ = [
     "hc_split_sinkhorn",
     "int8_einsum",
     "lightning_attention",
-    "lightning_attention_decode",
+    "linear_decode_forward",
     "mamba_mixer",
     "marlin_gemm",
     "matmul_persistent",
@@ -242,6 +247,7 @@ __all__ = [
     "qwen4_store_qsa_kv_rows",
     "run_kda_projection_overlap",
     "scaled_int8_quant",
+    "select_candidate_blocks_cooperative",
     "silu_and_mul_quant",
     "silu_and_mul_quant_out",
     "silu_mul_per_token_group_quant_fp8_colmajor",
