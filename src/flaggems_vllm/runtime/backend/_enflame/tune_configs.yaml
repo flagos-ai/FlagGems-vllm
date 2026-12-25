@@ -152,3 +152,8 @@ gemma4_routing_partial:
   - META: {}
     num_warps: 1
     num_stages: 1
+
+muse_spark_mul_tanh_soft_cap:
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 4
+    num_stages: 1
