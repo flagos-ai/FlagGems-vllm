@@ -2935,6 +2935,35 @@ def test_megamoe_fp8_hygon_bucket_geometry(tokens, expected):
 
 @pytest.mark.megamoe
 @pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_dynamic_token_parameters():
+    """Exact lengths must not specialize the JIT on value or alignment."""
+    from flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8 import (
+        _persistent_fp8_megamoe,
+        _prepare_bitmap_dispatch,
+        _prepare_routed_dispatch,
+    )
+
+    for kernel, lengths in (
+        (_prepare_bitmap_dispatch, ("ROWS", "MAX_BLOCKS")),
+        (_prepare_routed_dispatch, ("ROWS", "MAX_BLOCKS")),
+        (_persistent_fp8_megamoe, ("TOKENS",)),
+    ):
+        params = {p.name: p for p in kernel.params}
+        for name in lengths:
+            param = params[name]
+            assert not param.is_constexpr
+            assert param.do_not_specialize
+            assert param.do_not_specialize_on_alignment
+
+    # The slot count is derived from TOKENS. Only layout choices stay static.
+    main = {p.name: p for p in _persistent_fp8_megamoe.params}
+    assert "RANK_SLOTS" not in main
+    for name in ("COMPACT", "BITMAP_STRIDE", "WHOLE_TOKEN"):
+        assert main[name].is_constexpr
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
 def test_megamoe_fp8_hygon_weights_descriptor_is_frozen():
     from flaggems_vllm.runtime.backend._hygon.mega.megamoe import HygonFP8MegaMoEWeights
 

@@ -43,6 +43,7 @@ implementation for A/B and regression runs.
 
 from __future__ import annotations
 
+import logging
 import os
 from importlib import import_module
 
@@ -51,6 +52,9 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.ops.FLA.index import prepare_chunk_indices, prepare_chunk_offsets
+
+logger = logging.getLogger(__name__)
+
 
 # ``from flaggems_vllm.ops.FLA import chunk_kda`` resolves to the function that
 # the package re-exports, so reach the module itself by name.
@@ -1256,6 +1260,7 @@ def chunk_kda(
     dt_bias: torch.Tensor | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    logger.debug("GEMS_THEAD CHUNK_KDA")
     BT = chunk_size
 
     if scale is None:
