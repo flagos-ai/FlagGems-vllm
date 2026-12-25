@@ -23,11 +23,15 @@ the large-input E4M3FN encoder. KV NoPE always uses exact FP32 rounding.
 """
 
 import functools
+import logging
 from typing import NamedTuple
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
+
 
 _DEFAULT_VECTOR_CORES = 40
 _UNIFIED_MAX_TOKENS = 64
@@ -570,9 +574,10 @@ def _store_kv_token(
         cs_b = COS_SIN + pos * ROPE_DIM
         kv_cos = tl.load(cs_b + c32).to(tl.float32) * kv_scale
         kv_sin = tl.load(cs_b + HALF_ROPE + c32).to(tl.float32) * kv_scale
+        # FP16 staging can double-round RoPE values near E4M3 midpoints.
         tl.store(
             dbase + 224 + c32,
-            _encode_f32_pair_addpack_i16(
+            _encode_pair_i16_exact(
                 er * kv_cos - or_ * kv_sin, er * kv_sin + or_ * kv_cos
             ),
         )
@@ -646,7 +651,7 @@ def _kv_contig_batched_kernel(
                 )
             tl.store(
                 dst_base + 224 + c32[None, :],
-                _encode_f32_pair_addpack_i16(
+                _encode_pair_i16_exact(
                     er * kv_cos - or_ * kv_sin, er * kv_sin + or_ * kv_cos
                 ),
             )
@@ -1158,6 +1163,9 @@ def fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert(
     apply_q_norm: bool = True,
 ):
     """Apply Q norm/RoPE and KV RoPE, then store external-scale E4M3 bytes."""
+    logger.debug(
+        "GEMS_ASCEND FUSED_DEEPSEEK_V4_QNORM_ROPE_KV_ROPE_FULL_CACHE_FP8_INSERT"
+    )
     tensors = _Tensors(
         q,
         kv,

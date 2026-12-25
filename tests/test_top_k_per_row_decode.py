@@ -200,14 +200,17 @@ def test_topk_greater_than_row_len():
     assert check_topk_values_match(logits, indices, indices_ref, top_k)
 
 
+_SKIP_NEGATIVE_INFINITY_MASK_TESTS = pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("enflame", "metax"),
+    reason="requires Enflame or MetaX",
+)
+
+
 @pytest.mark.top_k_per_row_decode
+@_SKIP_NEGATIVE_INFINITY_MASK_TESTS
 @pytest.mark.parametrize("column_stride", [1, 2])
 def test_decode_masks_selected_negative_infinity(column_stride):
-    decode = (
-        flaggems_vllm.top_k_per_row_decode
-        if flaggems_vllm.vendor_name == "metax"
-        else _generic_impl
-    )
+    decode = flaggems_vllm.top_k_per_row_decode
     next_n, vocab_size, top_k = 2, 4096, 2048
     causal_lengths = (-1, 0, 3, 4, 2050, 2051)
     num_rows = len(causal_lengths)
@@ -238,13 +241,10 @@ def test_decode_masks_selected_negative_infinity(column_stride):
 
 
 @pytest.mark.top_k_per_row_decode
+@_SKIP_NEGATIVE_INFINITY_MASK_TESTS
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph required")
 def test_decode_negative_infinity_mask_graph_replay():
-    decode = (
-        flaggems_vllm.top_k_per_row_decode
-        if flaggems_vllm.vendor_name == "metax"
-        else _generic_impl
-    )
+    decode = flaggems_vllm.top_k_per_row_decode
     logits = torch.tensor([[-torch.inf, 1.0, torch.inf, 2.0]], device=device)
     seq_lens = torch.tensor([4], device=device, dtype=torch.int32)
     indices = torch.empty((1, 4), device=device, dtype=torch.int32)

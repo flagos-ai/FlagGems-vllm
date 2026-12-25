@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MegaMHC benchmarks for NVIDIA Hopper, Ascend, Enflame and Hygon gfx936."""
+"""MegaMHC benchmarks for Hopper, Ascend, Enflame, Hygon, MThreads, T-Head, and MetaX."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ import os
 import warnings
 from dataclasses import asdict
 from functools import partial
+from pathlib import Path
 from statistics import mean, median
 
 import pytest
@@ -31,37 +32,28 @@ import torch
 
 import flaggems_vllm
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
+from tests.test_megamhc import (
+    COMPREHENSIVE_TOKENS,
+    CORE_TOKENS,
+    PPU_EPS,
+    _make_inputs,
+    _require_mp31,
+    candidate,
+    make_ppu_inputs,
+)
 
 from . import base
 from .conftest import Config, emit_record_logger, update_result
 from .consts import BenchLevel, BenchmarkMetrics, BenchmarkResult, BenchMode
 
-CORE_TOKENS = (1, 24, 64, 128, 512, 1028, 2048, 3076, 16384)
-COMPREHENSIVE_TOKENS = (
-    1,
-    2,
-    4,
-    8,
-    16,
-    *range(24, 257, 8),
-    *range(272, 513, 16),
-    1028,
-    2048,
-    3076,
-    3805,
-    4100,
-    12991,
-    13005,
-    13021,
-    16384,
-)
 _NATIVE = None
 
 
 def _native_operator():
-    if flaggems_vllm.vendor_name != "nvidia":
-        return None
     try:
+        if flaggems_vllm.vendor_name == "mthreads":
+            module = importlib.import_module("vllm_musa.deepseek_v4_mhc")
+            return module.mhc_fused_post_pre_musa
         module = importlib.import_module("vllm.model_executor.kernels.mhc")
         return module.mhc_fused_post_pre_tilelang
     except (AttributeError, ImportError):
@@ -118,6 +110,9 @@ class MegaMHCBenchmark(base.Benchmark):
     DEFAULT_METRICS = ["latency_base", "latency", "speedup"]
     DEFAULT_DTYPES = [torch.bfloat16]
     DEFAULT_SHAPE_DESC = "T"
+    # Keep graph capture on the stream that owns the prepared MUSA context.
+    fixed_graph_replay = flaggems_vllm.vendor_name == "mthreads"
+    strict_vendor_baseline = flaggems_vllm.vendor_name == "mthreads"
 
     def set_shapes(self, shape_file_path=None):
         del shape_file_path
@@ -137,32 +132,7 @@ class MegaMHCBenchmark(base.Benchmark):
         assert dtype is torch.bfloat16
         admitted = False
         for (tokens,) in self.shapes:
-            generator = torch.Generator(device=self.device).manual_seed(
-                20261111 + tokens
-            )
-
-            def randn(shape, tensor_dtype):
-                return torch.randn(
-                    shape,
-                    dtype=tensor_dtype,
-                    device=self.device,
-                    generator=generator,
-                )
-
-            comb = torch.rand((tokens, 4, 4), device=self.device, generator=generator)
-            for _ in range(3):
-                comb /= comb.sum(-1, keepdim=True)
-                comb /= comb.sum(-2, keepdim=True)
-            values = (
-                randn((tokens, 4096), torch.bfloat16),
-                randn((tokens, 4, 4096), torch.bfloat16),
-                randn((tokens, 4, 1), torch.float32).sigmoid(),
-                comb,
-                randn((24, 16384), torch.float32).mul_(1e-2),
-                randn((3,), torch.float32).mul_(0.1),
-                randn((24,), torch.float32).mul_(0.1),
-                randn((4096,), torch.float32).mul_(0.1).add_(1).bfloat16(),
-            )
+            values = tuple(_make_inputs(tokens, self.device).values())
             try:
                 context = flaggems_vllm.create_mega_mhc_context(*values)
             except NotImplementedError as exc:
@@ -446,14 +416,17 @@ def test_megamhc():
         )
         benchmark.run()
         return
-    if flaggems_vllm.vendor_name != "nvidia":
-        pytest.skip("This MegaMHC benchmark requires NVIDIA Hopper, Enflame or Hygon")
-    if Config.mode is not BenchMode.KERNEL:
-        raise ValueError("MegaMHC benchmark requires --mode kernel")
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
-        pytest.skip("requires SM90")
-    if not has_triton_tle(3, 6, 0):
-        pytest.skip("requires FlagTree TLE >= 3.6")
+    if flaggems_vllm.vendor_name == "mthreads":
+        _require_mp31()
+    elif flaggems_vllm.vendor_name == "nvidia":
+        if Config.mode is not BenchMode.KERNEL:
+            raise ValueError("MegaMHC benchmark requires --mode kernel")
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
+            pytest.skip("requires SM90")
+        if not has_triton_tle(3, 6, 0):
+            pytest.skip("requires FlagTree TLE >= 3.6")
+    else:
+        pytest.skip(f"MegaMHC benchmark unavailable for {flaggems_vllm.vendor_name}")
     _NATIVE = _native_operator()
     if _NATIVE is None:
         pytest.skip("MegaMHC benchmark requires the vLLM production baseline")
@@ -463,7 +436,11 @@ def test_megamhc():
         gems_op=_candidate,
         dtypes=[torch.bfloat16],
     )
-    benchmark.run()
+    if flaggems_vllm.vendor_name == "mthreads" and Config.mode == BenchMode.CUDAGRAPH:
+        with torch.musa.stream(torch.musa.Stream()):
+            benchmark.run()
+    else:
+        benchmark.run()
 
 
 def pytest_generate_tests(metafunc):
@@ -569,3 +546,117 @@ def _measure_ascend_mhc(case):
     )
     report["result"][0].update(result)
     update_result("megamhc", report, merge_by_dtype=True)
+
+
+# Normal BF16 token buckets shared with the NVIDIA and Ascend MegaMHC PRs,
+# plus the aligned 4K, 8K, and 32K prefill cases.
+_THEAD_PREPACKED_TOKENS = tuple(sorted({*COMPREHENSIVE_TOKENS, 4096, 8192, 32768}))
+_THEAD_ONLINE_TOKENS = (1, 24, 64, 128, 512, 1028, 2048, 3076, 4096, 8192, 16384, 32768)
+
+requires_ppu = pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "thead" or not torch.cuda.is_available(),
+    reason="requires T-Head PPU",
+)
+
+
+def _thead_split(*args, packed_fn=None):
+    del packed_fn
+    x, residual, post, comb, fn, scale, base, norm = args
+    residual = flaggems_vllm.mhc_post(
+        x, residual, post, comb, mix_layout=flaggems_vllm.MixLayout.TRANSPOSED
+    )
+    post, comb, y = flaggems_vllm.mhc_pre(residual, fn, scale, base, *PPU_EPS)
+    return residual, post, comb, flaggems_vllm.mhc_rms_norm(y, norm, 1e-6)
+
+
+def _thead_candidate(*args, packed_fn=None):
+    return candidate(args, packed_fn=packed_fn)
+
+
+class TheadMegaMHCBenchmark(base.Benchmark):
+    DEFAULT_METRICS = ["latency_base", "latency", "speedup"]
+    DEFAULT_DTYPES = [torch.bfloat16]
+    DEFAULT_SHAPE_DESC = "T"
+    DEFAULT_SHAPE_FILES = str(Path(__file__).with_name("core_shapes.yaml"))
+
+    def __init__(self, *, prepacked):
+        self.prepacked = prepacked
+        tokens = CORE_TOKENS
+        if Config.bench_level is BenchLevel.COMPREHENSIVE:
+            tokens = _THEAD_PREPACKED_TOKENS if prepacked else _THEAD_ONLINE_TOKENS
+        self.DEFAULT_SHAPES = [(value,) for value in tokens]
+        super().__init__(
+            op_name="megamhc_prepacked" if prepacked else "megamhc",
+            torch_op=_thead_split,
+            gems_op=_thead_candidate,
+        )
+
+    def get_input_iter(self, dtype):
+        assert dtype is torch.bfloat16
+        for (tokens,) in self.shapes:
+            args = make_ppu_inputs(tokens, 4096, 4)
+            if self.prepacked:
+                # Prepare fixed weights outside both event timing and Graph capture.
+                packed = flaggems_vllm.pack_mega_mhc_weights(args[4])
+                yield (*args, {"packed_fn": packed})
+            else:
+                yield args
+
+    def record_shapes(self, x, *args, **kwargs):
+        return (x.shape[0],)
+
+
+@pytest.mark.parametrize("prepacked", [False, True], ids=["online", "prepacked"])
+@pytest.mark.megamhc
+@requires_ppu
+def test_mega_mhc_thead(prepacked):
+    TheadMegaMHCBenchmark(prepacked=prepacked).run()
+
+
+class MetaXMegaMHCBenchmark(MegaMHCBenchmark):
+    def get_input_iter(self, dtype):
+        from tests.test_megamhc import make_metax_inputs
+
+        assert dtype is torch.bfloat16
+        for (tokens,) in self.shapes:
+            values = make_metax_inputs(tokens)
+            fn = values[4]
+            prepared = flaggems_vllm.mega_mhc_prepare(fn, max_decode_tokens=128)
+            yield (*values, {"prepared": prepared})
+
+
+@pytest.mark.megamhc(recommended_shapes=CORE_TOKENS, shape_desc="T")
+def test_megamhc_metax():
+    if flaggems_vllm.vendor_name != "metax" or not torch.cuda.is_available():
+        pytest.skip("MegaMHC requires a MetaX C550")
+    if Config.mode not in (BenchMode.KERNEL, BenchMode.CUDAGRAPH):
+        pytest.skip("MegaMHC supports --mode kernel and --mode cudagraph")
+    if torch.cuda.device_count() != 1:
+        pytest.fail("Expose one MetaX C550 via CUDA_VISIBLE_DEVICES")
+
+    from tests.test_megamhc import invoke_metax
+
+    try:
+        from vllm_metax.model_executor.kernels.mhc.tilelang import (
+            mhc_fused_post_pre_tilelang,
+        )
+    except ImportError as error:
+        raise RuntimeError(
+            "The MegaMHC comparison requires vllm-metax with "
+            "mhc_fused_post_pre_tilelang and its dependencies in this Python environment."
+        ) from error
+
+    def baseline(*values, prepared):
+        del prepared
+        return invoke_metax(mhc_fused_post_pre_tilelang, values)
+
+    def candidate(*values, prepared):
+        return invoke_metax(flaggems_vllm.mega_mhc, values, prepared=prepared)
+
+    benchmark = MetaXMegaMHCBenchmark(
+        op_name="megamhc",
+        torch_op=baseline,
+        gems_op=candidate,
+        dtypes=[torch.bfloat16],
+    )
+    benchmark.run()

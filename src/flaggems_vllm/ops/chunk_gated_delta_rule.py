@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm import runtime
 from flaggems_vllm.ops.FLA import chunk_gated_delta_rule_fwd
 from flaggems_vllm.ops.FLA.chunk_gated_delta_direct import (
     can_use_chunk_gated_delta_rule_direct,
@@ -144,6 +145,9 @@ def _can_use_tle_chunk_gated_delta_rule(
     output_final_state: bool,
     cu_seqlens: torch.Tensor | None,
 ) -> bool:
+    # The HCU backend lacks the gpu.copy/pipeline primitives used below.
+    if runtime.device.vendor_name == "hygon":
+        return False
     if not (HAS_TLE_CHUNK_GATED_DELTA_RULE and _tle_chunk_gdr_enabled()):
         return False
     if not output_final_state:

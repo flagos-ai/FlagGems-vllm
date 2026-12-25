@@ -34,6 +34,12 @@ from flaggems_vllm.runtime.backend._hygon.ops.causal_conv1d_fn import (  # noqa:
 from flaggems_vllm.runtime.backend._hygon.ops.causal_conv1d_update import (  # noqa: F401
     causal_conv1d_update,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.chunk_gated_delta_rule_fwd import (
+    chunk_gated_delta_rule_fwd,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.chunk_gla_fwd_o_gk import (
+    chunk_gla_fwd_o_gk,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.compress_norm_mrope import (  # noqa: F401
     qwen4_compress_norm_mrope_store_groups,
 )
@@ -60,6 +66,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache import (
 )
 from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache_w8a8 import (
     flash_mla_with_kvcache_w8a8,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.flashmla_sparse import (
+    flash_mla_sparse_fwd,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.fused_add_rms_norm import (
     fused_add_rms_norm,
@@ -108,6 +117,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.fused_qk_rmsnorm_rope_gate import 
 )
 from flaggems_vllm.runtime.backend._hygon.ops.gate_sigmoid_mul import gate_sigmoid_mul
 from flaggems_vllm.runtime.backend._hygon.ops.gather_conv_state import gather_conv_state
+from flaggems_vllm.runtime.backend._hygon.ops.gather_kda_state import gather_kda_state
 from flaggems_vllm.runtime.backend._hygon.ops.gdn_w8a16 import (
     chunk_gated_delta_rule_w8a16,
 )
@@ -136,6 +146,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.indexer_epilogue import indexer_ep
 from flaggems_vllm.runtime.backend._hygon.ops.indexer_gemm_score import (
     indexer_gemm_score,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.insert_context_kv import insert_context_kv
 from flaggems_vllm.runtime.backend._hygon.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._hygon.ops.kda_gate_cumsum_triton import (
     kda_gate_cumsum_triton,
@@ -145,9 +156,11 @@ from flaggems_vllm.runtime.backend._hygon.ops.kpool_state_compress import (
 )
 from flaggems_vllm.runtime.backend._hygon.ops.lightning_attention import (
     lightning_attention,
-    lightning_attention_decode,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.lightning_indexer import lightning_indexer
+from flaggems_vllm.runtime.backend._hygon.ops.linear_decode_forward import (
+    linear_decode_forward,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._hygon.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._hygon.ops.marlin_gemm import marlin_gemm
@@ -198,6 +211,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.scaled_int8_quant import scaled_in
 from flaggems_vllm.runtime.backend._hygon.ops.scatter_conv_state import (
     scatter_conv_state,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.scatter_kda_state import scatter_kda_state
 from flaggems_vllm.runtime.backend._hygon.ops.select_candidate_blocks_cooperative import (
     select_candidate_blocks_cooperative,
 )
@@ -218,6 +232,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.swiglu import (
 from flaggems_vllm.runtime.backend._hygon.ops.thinking_budget import (
     apply_thinking_budget,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.top_k_top_p import top_k_top_p
 from flaggems_vllm.runtime.backend._hygon.ops.topk_softplus_sqrt import (
     topk_softplus_sqrt,
 )
@@ -235,8 +250,10 @@ __all__ = [
     "build_flashinfer_mixed_sparse_indices",
     "causal_conv1d_fn",
     "causal_conv1d_update",
+    "chunk_gated_delta_rule_fwd",
     "chunk_gated_delta_rule_w8a16",
     "chunk_gated_delta_rule_w8a16_int8",
+    "chunk_gla_fwd_o_gk",
     "chunk_kda_fwd_intra_token_parallel",
     "compute_slot_mappings",
     "compute_topk_scores",
@@ -245,6 +262,7 @@ __all__ = [
     "deep_gemm_fp8_o_proj",
     "dsv41_o_proj",
     "flash_mla",
+    "flash_mla_sparse_fwd",
     "flash_mla_sparse_fwd_w8a8",
     "flash_mla_sparse_fwd_w8a8_int8",
     "flash_mla_with_kvcache",
@@ -272,6 +290,7 @@ __all__ = [
     "fused_sigmoid_gating_delta_rule_update",
     "gate_sigmoid_mul",
     "gather_conv_state",
+    "gather_kda_state",
     "gdn_w8a16",
     "gdn_w8a16_int8",
     "gemma_rms_norm",
@@ -284,12 +303,13 @@ __all__ = [
     "ihc_pre",
     "indexer_epilogue",
     "indexer_gemm_score",
+    "insert_context_kv",
     "int8_einsum",
     "kda_gate_cumsum_triton",
     "kpool_state_compress",
     "lightning_attention",
-    "lightning_attention_decode",
     "lightning_indexer",
+    "linear_decode_forward",
     "mamba_mixer",
     "marlin_gemm",
     "matmul_persistent",
@@ -321,6 +341,7 @@ __all__ = [
     "run_kda_projection_overlap",
     "scaled_int8_quant",
     "scatter_conv_state",
+    "scatter_kda_state",
     "select_candidate_blocks_cooperative",
     "silu_and_mul_quant",
     "silu_and_mul_quant_out",
@@ -328,6 +349,7 @@ __all__ = [
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
     "swiglu",
+    "top_k_top_p",
     "topk_softplus_sqrt",
     "triton_ihc_pre",
     "triton_scaled_mm",

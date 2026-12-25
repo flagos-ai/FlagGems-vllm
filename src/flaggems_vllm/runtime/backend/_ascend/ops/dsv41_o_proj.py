@@ -34,6 +34,7 @@ from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
 
 logger = logging.getLogger(__name__)
 
+
 if has_triton_tle_attrs(("dsa.extract_slice", "dsa.insert_slice")):
     import triton.experimental.tle.language as tle
 else:

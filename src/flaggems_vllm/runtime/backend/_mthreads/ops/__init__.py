@@ -101,11 +101,14 @@ from flaggems_vllm.runtime.backend._mthreads.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.ihc_pre import ihc_pre, triton_ihc_pre
-from flaggems_vllm.runtime.backend._mthreads.ops.lightning_attention_decode import (
-    lightning_attention_decode,
+from flaggems_vllm.runtime.backend._mthreads.ops.insert_context_kv import (
+    insert_context_kv,
 )
-from flaggems_vllm.runtime.backend._mthreads.ops.lightning_attention_prefill import (
+from flaggems_vllm.runtime.backend._mthreads.ops.lightning_attention import (
     lightning_attention,
+)
+from flaggems_vllm.runtime.backend._mthreads.ops.linear_decode_forward import (
+    linear_decode_forward,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._mthreads.ops.mamba_mixer import mamba_mixer
@@ -116,6 +119,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.matmul_persistent import (
 from flaggems_vllm.runtime.backend._mthreads.ops.megagate import (
     create_megagate_context,
     megagate,
+)
+from flaggems_vllm.runtime.backend._mthreads.ops.megapreattention import (
+    megapreattention,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.mhc_pre_broadcast import (
     mhc_pre_broadcast,
@@ -172,6 +178,8 @@ from flaggems_vllm.runtime.backend._mthreads.ops.watermark import (
     draft_watermarking_mask,
 )
 
+from .megamhc import create_mega_mhc_context, mega_mhc
+
 try:
     import triton.experimental.tle as tle_api
     from triton.experimental.tle.language.gpu import (
@@ -215,6 +223,7 @@ __all__ = [
     "chunk_kda_fwd_intra_token_parallel",
     "compute_topk_scores",
     "cooperative_topk",
+    "create_mega_mhc_context",
     "create_megagate_context",
     "deep_gemm_fp8_o_proj",
     "dequantize_and_gather_k_cache",
@@ -253,12 +262,15 @@ __all__ = [
     "hc_gate_mix",
     "hc_silu",
     "ihc_pre",
+    "insert_context_kv",
     "lightning_attention",
-    "lightning_attention_decode",
+    "linear_decode_forward",
     "mamba_mixer",
     "marlin_gemm",
     "matmul_persistent",
+    "mega_mhc",
     "megagate",
+    "megapreattention",
     "mhc_pre_broadcast",
     "mhc_shifted_post_pre",
     "moe_permute",

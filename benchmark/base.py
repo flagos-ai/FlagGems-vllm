@@ -186,8 +186,11 @@ def do_bench_cudagraph(
         backend = torch.npu if device == "npu" else torch.cuda
         graph = backend.NPUGraph() if device == "npu" else backend.CUDAGraph()
     stream = None
-    if device == "npu" and backend.current_stream() != backend.default_stream():
-        # Prepared NPU operators must capture on the stream that owns their workspace.
+    if (
+        device in ("npu", "musa")
+        and backend.current_stream() != backend.default_stream()
+    ):
+        # Prepared operators must capture on the stream that owns their workspace.
         stream = backend.current_stream()
     with backend.graph(graph, stream=stream):
         outputs = fn()  # Keep captured outputs alive through replay.
@@ -425,6 +428,7 @@ def _vendor_native_unavailable(exc: BaseException) -> bool:
 
 class Benchmark:
     device: str = device
+    fixed_graph_replay = False
     DEFAULT_METRICS = consts.DEFAULT_METRICS
     DEFAULT_DTYPES = consts.FLOAT_DTYPES
     DEFAULT_SHAPES = consts.DEFAULT_SHAPES
@@ -547,6 +551,11 @@ class Benchmark:
                     for cls in type(self).__mro__:
                         class_name = cls.__name__
                         if class_name in yaml_config:
+                            if cls is Benchmark and "DEFAULT_SHAPES" in vars(self):
+                                # Preserve shapes computed for this benchmark instance.
+                                self.shapes = self.DEFAULT_SHAPES
+                                self.shape_desc = self.DEFAULT_SHAPE_DESC
+                                break
                             self.shapes = yaml_config[class_name].get(
                                 "shapes", self.DEFAULT_SHAPES
                             )
@@ -722,13 +731,13 @@ class Benchmark:
             end = time.time()
             latency = (end - start) / n_rep * 1000
         elif Config.mode == consts.BenchMode.CUDAGRAPH:
-            acl_graph = device == "npu"
+            fixed_replay = device == "npu" or self.fixed_graph_replay
             latency = do_bench_cudagraph(
                 fn,
                 rep=Config.repetition,
-                replay_count=Config.repetition if acl_graph else None,
-                warmup_replay_count=Config.warm_up if acl_graph else 0,
-                return_mode="mean" if acl_graph else "median",
+                replay_count=Config.repetition if fixed_replay else None,
+                warmup_replay_count=Config.warm_up if fixed_replay else 0,
+                return_mode="mean" if fixed_replay else "median",
                 grad_to_none=xs if self.is_backward else None,
             )
         else:

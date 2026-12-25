@@ -19,7 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm.ops.lightning_attention import _validate_decode
+from flaggems_vllm.ops.linear_decode_forward import _validate_decode
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils.triton_version_utils import supports_tle_primitives
 
@@ -1027,13 +1027,13 @@ def _decode_tile(sequence_heads, dim, cache_value_stride):
     return min(32, width), min(64, width), False
 
 
-def lightning_attention_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_SIZE=32):
+def linear_decode_forward(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_SIZE=32):
     """Update distinct valid slots in-place and return a [batch, heads * dim] tensor.
 
     Out-of-range slots yield zero output. ``BLOCK_SIZE`` is accepted
     for vLLM compatibility. The launch tiles depend on the workload.
     """
-    logger.debug("GEMS_MTHREADS LIGHTNING_ATTENTION_DECODE")
+    logger.debug("GEMS_MTHREADS LINEAR_DECODE_FORWARD")
     _validate_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_SIZE, "musa")
     batch, heads, _, dim = q.shape
     output = torch.empty((batch, heads * dim), dtype=q.dtype, device=q.device)
