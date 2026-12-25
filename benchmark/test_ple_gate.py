@@ -21,6 +21,8 @@ def vendor_gate_reference(key, query, value, kw, qw, cw, hc, eps):
 def test_ple_gate_perf():
     if vendor_name in ("ascend", "metax"):
         baseline_op = vendor_native(vendor_name) or vendor_gate_reference
+    elif vendor_name in ("hygon", "mthreads", "thead"):
+        baseline_op = vendor_native(vendor_name)
     elif vendor_name == "nvidia":
         baseline_op = native_workload.native()
     else:
