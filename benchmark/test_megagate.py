@@ -20,7 +20,7 @@ import json
 import os
 from dataclasses import asdict
 from functools import partial
-from statistics import mean, median
+from statistics import mean
 
 import pytest
 import torch
@@ -451,47 +451,6 @@ def mthreads_gate_linear(tmp_path_factory):
             destroy_distributed_environment()
 
 
-def _musa_event_sample(fn):
-    start = torch_device_fn.Event(enable_timing=True)
-    end = torch_device_fn.Event(enable_timing=True)
-    start.record()
-    for _ in range(100):
-        fn()
-    end.record()
-    end.synchronize()
-    return start.elapsed_time(end) * 10  # ms per 100 calls -> us per call
-
-
-def _measure_musa(arms):
-    samples = ([], [])
-    for order in ((0, 1, 1, 0), (1, 0, 0, 1), (0, 1, 1, 0), (1, 0, 0, 1), (0, 1, 1, 0)):
-        for arm in order:
-            samples[arm].append(_musa_event_sample(arms[arm]))
-    return tuple(map(median, samples))
-
-
-def _measure_musa_graphs(arms):
-    stream = torch_device_fn.Stream()
-    stream.wait_stream(torch_device_fn.current_stream())
-    graphs = []
-    outputs = []
-    with torch_device_fn.stream(stream):
-        for arm in arms:
-            for _ in range(5):
-                expected = arm()
-            stream.synchronize()
-            graph = torch_device_fn.MUSAGraph()
-            with torch_device_fn.graph(graph, stream=stream):
-                outputs.append(arm())
-            graph.replay()
-            torch.testing.assert_close(outputs[-1], expected, rtol=0, atol=0)
-            graphs.append(graph)
-        for _ in range(25):
-            for graph in graphs:
-                graph.replay()
-        return _measure_musa([graph.replay for graph in graphs])
-
-
 @pytest.mark.megagate
 @pytest.mark.skipif(
     flaggems_vllm.vendor_name != "mthreads"
@@ -558,7 +517,7 @@ def test_megagate_mthreads(mthreads_case, mthreads_gate_linear):
     logits_dtype = gate(x).dtype
     assert logits_dtype == torch.bfloat16, f"{profile} logits have dtype {logits_dtype}"
 
-    def baseline():
+    def baseline(x):
         logits = gate(x)
         if softplus:
             return softplus_router.sqrtsoftplus_topk(
@@ -582,32 +541,26 @@ def test_megagate_mthreads(mthreads_case, mthreads_gate_linear):
         softmax_router.topk_softmax(weights, ids, logits, renormalize=True)
         return weights, ids
 
-    def candidate():
-        return flaggems_vllm.megagate(x, weight, bias, context=context)
-
-    arms = (baseline, candidate)
-    for _ in range(50):
-        for arm in arms:
-            arm()
-
-    graph_mode = Config.mode == consts.BenchMode.CUDAGRAPH
-    baseline_us, candidate_us = (
-        _measure_musa_graphs(arms) if graph_mode else _measure_musa(arms)
+    # Fixed replay captures one call per graph on MUSA.
+    benchmark = base.Benchmark("megagate", baseline, fixed_graph_replay=True)
+    baseline_ms = benchmark.get_latency(baseline, x)
+    candidate_ms = benchmark.get_latency(
+        flaggems_vllm.megagate, x, weight, bias, context=context
     )
-    # The platform expects milliseconds. Keep stdout in microseconds.
-    speedup = _record_latency(
-        x, weight, spec.topk, profile, baseline_us / 1000, candidate_us / 1000
-    )
+    speedup = _record_latency(x, weight, spec.topk, profile, baseline_ms, candidate_ms)
     print(
         json.dumps(
             {
                 "profile": profile,
                 "tokens": tokens,
                 "seed": seed,
-                "mode": "graph" if graph_mode else "eager",
+                "mode": {
+                    consts.BenchMode.KERNEL: "eager",
+                    consts.BenchMode.CUDAGRAPH: "graph",
+                }.get(Config.mode, Config.mode.value),
                 "projection_logits_dtype": str(logits_dtype),
-                "baseline_us": baseline_us,
-                "candidate_us": candidate_us,
+                "baseline_us": baseline_ms * 1000,
+                "candidate_us": candidate_ms * 1000,
                 "speedup": speedup,
             }
         ),
