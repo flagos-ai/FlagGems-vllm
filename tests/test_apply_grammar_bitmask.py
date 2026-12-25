@@ -150,6 +150,10 @@ def _require_device_dtype(dtype):
         pytest.skip(
             "enflame GCU has no native FP64 arithmetic; float64 kernels and storage are unsupported"
         )
+    if dtype == torch.float64 and not getattr(
+        flaggems_vllm.runtime.device, "support_fp64", True
+    ):
+        pytest.skip("backend does not support float64")
     if dtype in FP8_DTYPES:
         if not kernel_supports_fp8_e4m3():
             pytest.skip("runtime does not support fp8")

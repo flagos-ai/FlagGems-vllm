@@ -234,6 +234,16 @@ class TopkSoftplusSqrtBenchmark(base.Benchmark):
             ]
             self.to_bench_metrics = self.metrics
 
+    def record_shapes(self, *args, **kwargs):
+        # args[0] = topk_weights (num_tokens, topk)
+        # args[3] = gating_output (num_tokens, num_experts)
+        num_tokens, num_experts = args[3].shape
+        topk = args[0].shape[1]
+        return {
+            "baseline_key": [num_tokens, num_experts, topk],
+            "args": super().record_shapes(*args, **kwargs),
+        }
+
     def set_shapes(self, shape_file_path=None):
         self.shapes = [
             (1, 256, 6),

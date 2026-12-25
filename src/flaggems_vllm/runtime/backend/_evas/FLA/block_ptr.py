@@ -27,23 +27,25 @@ def make_masked_block_ptr(
     block_shape: tl.constexpr,
     order: tl.constexpr,
 ):
-    # Dynamic make_block_ptr shapes introduce vector INT64 boundary compares
-    # unsupported by the EVAS SDK. Compare the original component indices
-    # before widening the address products, and mask every padded lane.
+    # Pure affine INT32 pointers + single-sided upper-bound masks so EVAS
+    # TritonToStructured lowers 2-D tile loads/stores to hardware 2-D
+    # visa.line_copy DMA without generating unsupported vector INT64 selects.
+    # FLA callers check tensor spans before launch. All block offsets are non-negative (`i_t * BT`, `i_k * BK`, etc.).
     tl.static_assert(len(block_shape) == 1 or len(block_shape) == 2)
-    rows = offsets[0] + tl.arange(0, block_shape[0])
-    valid_rows = (rows >= 0) & (rows < shape[0])
-    safe_rows = tl.minimum(tl.maximum(rows, 0), tl.maximum(shape[0] - 1, 0))
-    row_offsets = safe_rows.to(tl.int64) * strides[0]
+    off0 = tl.full((), offsets[0], tl.int32)
+    rows = off0 + tl.arange(0, block_shape[0])
+    valid_rows = rows < shape[0]
+    row_base = base + off0 * strides[0]
+    row_offsets = tl.arange(0, block_shape[0]) * strides[0]
     if len(block_shape) == 1:
-        return base + row_offsets, valid_rows
+        return row_base + row_offsets, valid_rows
     else:
-        cols = offsets[1] + tl.arange(0, block_shape[1])
-        valid_cols = (cols >= 0) & (cols < shape[1])
-        safe_cols = tl.minimum(tl.maximum(cols, 0), tl.maximum(shape[1] - 1, 0))
-        pointers = (
-            base + row_offsets[:, None] + safe_cols.to(tl.int64)[None, :] * strides[1]
-        )
+        off1 = tl.full((), offsets[1], tl.int32)
+        cols = off1 + tl.arange(0, block_shape[1])
+        valid_cols = cols < shape[1]
+        col_offsets = tl.arange(0, block_shape[1]) * strides[1]
+        tile_base = row_base + off1 * strides[1]
+        pointers = tile_base + row_offsets[:, None] + col_offsets[None, :]
         return pointers, valid_rows[:, None] & valid_cols[None, :]
 
 

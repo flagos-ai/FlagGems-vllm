@@ -269,8 +269,6 @@ def _indexer_k_quant_cache_ttok_kernel(
     configs=[
         triton.Config({}, num_warps=1),
         triton.Config({}, num_warps=2),
-        triton.Config({}, num_warps=4),
-        triton.Config({}, num_warps=8),
     ],
     key=["QUANT_BLOCK_SIZE", "NUM_TOKENS_PAD"],
 )
