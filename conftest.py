@@ -49,6 +49,8 @@ def pytest_ignore_collect(collection_path, config):
     if not collection_path.is_file() or collection_path.suffix != ".py":
         return None
     marker = config.option.markexpr.strip()
+    if marker == "sfa_regression":
+        marker = "sparse_flash_attention"
     if marker == "moe_permute":
         if collection_path.name not in ("__init__.py", "test_moe_permute.py"):
             return True
@@ -58,6 +60,7 @@ def pytest_ignore_collect(collection_path, config):
             "mamba_mixer2",
             "quantize_and_insert_k_cache",
             "run_kda_projection_overlap",
+            "sparse_flash_attention",
         ):
             if _requires_operator(marker, operator) or _requires_operator(
                 config.option.keyword, operator, keyword=True
