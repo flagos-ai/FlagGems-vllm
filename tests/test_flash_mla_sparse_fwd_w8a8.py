@@ -67,13 +67,7 @@ IS_ASCEND_SPARSE_MODULE = (
 ASCEND_INT8_SPARSE = (
     IS_ASCEND_SPARSE_MODULE
     and flaggems_vllm.runtime.torch_device_fn.is_available()
-    and bool(
-        getattr(
-            flaggems_vllm.flash_mla_sparse_fwd_w8a8,
-            "is_available",
-            lambda: False,
-        )()
-    )
+    and bool(flaggems_vllm.flash_mla_sparse_fwd_w8a8.is_available())
 )
 ASCEND_OUTPUT_ATOL = 1e-2
 ASCEND_LSE_ATOL = 2e-4

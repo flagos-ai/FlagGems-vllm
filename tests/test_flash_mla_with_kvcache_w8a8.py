@@ -47,13 +47,7 @@ IS_ASCEND_MODULE = (
 ASCEND_INT8 = (
     IS_ASCEND_MODULE
     and flaggems_vllm.runtime.torch_device_fn.is_available()
-    and bool(
-        getattr(
-            flaggems_vllm.flash_mla_with_kvcache_w8a8,
-            "is_available",
-            lambda: False,
-        )()
-    )
+    and bool(flaggems_vllm.flash_mla_with_kvcache_w8a8.is_available())
 )
 OUTPUT_ATOL = 2e-3
 WINDOW_ATOL = 1e-2

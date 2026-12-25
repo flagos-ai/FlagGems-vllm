@@ -46,7 +46,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_common import (
     MAX_AIC_CORES,
     has_sharedkv_fp8_ops,
 )
-from flaggems_vllm.runtime.backend._ascend.ops.sparse_attn_sharedkv_fp8_kernels import (
+from flaggems_vllm.runtime.backend._ascend.ops.sparse_attn_sharedkv_fp8_helpers import (
     _HEAD_DIM,
     _HEADS,
     HEAD_DIM,
@@ -54,6 +54,8 @@ from flaggems_vllm.runtime.backend._ascend.ops.sparse_attn_sharedkv_fp8_kernels 
     PAGE,
     PAGE_STRIDE,
     _load_sink_params,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.sparse_attn_sharedkv_fp8_kernels import (
     _sharedkv_fp8_requests_kernel,
     _sharedkv_fp8_window_kernel,
 )

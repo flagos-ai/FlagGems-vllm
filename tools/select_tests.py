@@ -378,6 +378,9 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_attn_sharedkv_fp8.py": [
         "tests/test_sparse_attn_sharedkv_fp8.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_attn_sharedkv_fp8_helpers.py": [
+        "tests/test_sparse_attn_sharedkv_fp8.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_attn_sharedkv_fp8_kernels.py": [
         "tests/test_sparse_attn_sharedkv_fp8.py",
     ],
@@ -786,6 +789,9 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_sparse_attn_sharedkv_fp8_perf.py",
     ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_attn_sharedkv_fp8.py": [
+        "benchmark/test_sparse_attn_sharedkv_fp8_perf.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_attn_sharedkv_fp8_helpers.py": [
         "benchmark/test_sparse_attn_sharedkv_fp8_perf.py",
     ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_attn_sharedkv_fp8_kernels.py": [
