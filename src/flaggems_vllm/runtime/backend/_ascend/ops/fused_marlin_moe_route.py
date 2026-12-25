@@ -24,15 +24,23 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_marlin_moe_gemm_ring import
 )
 from flaggems_vllm.runtime.backend._ascend.ops.fused_marlin_moe_weights import (
     GROUP_SIZE,
+    alloc_route_count_scratch,
     no_auto_blockify_kwargs,
+    raw_combine_rows,
+    raw_count_routes,
+    raw_pack_rows,
+    raw_scatter_seg,
     resolve_device_index,
     supports_cann91_pipeline,
     supports_raw_decode,
     sync_ring_set,
     sync_ring_wait,
+    tensor_data_ptr,
     tle,
     weight_cache_offset,
 )
+
+MAX_RAW_ROUTE_EXPERTS = 512
 
 
 def _env_int(name, default):
@@ -108,6 +116,38 @@ def count_routes(
             tl.int32
         )
         tl.store(Inv + route, ordered % B, route < R)
+
+
+@triton.jit(do_not_specialize=["R", "E", "BLOCK_B", "CHUNKS", "BM"])
+def count_routes_raw_kernel(
+    IDs,
+    ChunkCounts,
+    Inv,
+    Offsets,
+    R,
+    E,
+    BLOCK_B,
+    CHUNKS,
+    BM,
+    IS_I64: tl.constexpr,
+    WRITE_OFFSETS: tl.constexpr = 0,
+):
+    scratch = alloc_route_count_scratch()
+    for chunk in range(tl.program_id(0), CHUNKS, tl.num_programs(0)):
+        raw_count_routes(
+            IDs,
+            ChunkCounts,
+            Inv,
+            Offsets,
+            chunk,
+            R,
+            E,
+            BLOCK_B,
+            BM,
+            IS_I64,
+            WRITE_OFFSETS,
+            scratch,
+        )
 
 
 @triton.jit(do_not_specialize=["E", "CHUNKS"])
@@ -256,6 +296,9 @@ def route_experts(ids, e, bm, padded, block, need_routes, sorted_routes=False):
     routes = torch.empty(padded, **options) if need_routes else None
     experts = torch.empty(padded // bm, **options)
     inv = torch.empty(r, **options)
+    raw_route = _env_int("FLAGGEMS_ASCEND_MARLIN_RAW_ROUTE", 1)
+    if sorted_routes and raw_route >= 2 and r >= 128 and supports_raw_decode():
+        sorted_routes = False
     if sorted_routes:
         size = triton.next_power_of_2(r)
         keys = torch.empty(r, **options)
@@ -296,23 +339,51 @@ def route_experts(ids, e, bm, padded, block, need_routes, sorted_routes=False):
     chunk_counts = torch.empty((chunks, e), **options) if chunks > 1 else counts
     vector_cores = get_device_core_counts(ids.device)[1]
     write_offsets = chunks == 1
-    count_routes[(min(chunks, vector_cores),)](
-        ids,
-        chunk_counts,
-        inv,
-        offsets,
-        r,
-        e,
-        chunks,
-        ep,
-        block,
-        block.bit_length() - 1,
-        bm,
-        write_offsets,
-        num_warps=1,
-        multibuffer=False,
-        **no_auto_blockify_kwargs(),
-    )
+    if (
+        raw_route != 0
+        and supports_raw_decode()
+        and r > 0
+        and e <= MAX_RAW_ROUTE_EXPERTS
+        and block <= 1024
+        and ids.is_contiguous()
+        and ids.dtype in (torch.int32, torch.int64)
+    ):
+        is_i64 = ids.dtype == torch.int64
+        ids_i32 = ids.reshape(-1).view(torch.int32) if is_i64 else ids
+        count_routes_raw_kernel[(min(chunks, vector_cores),)](
+            ids_i32,
+            chunk_counts,
+            inv,
+            offsets,
+            r,
+            e,
+            block,
+            chunks,
+            bm,
+            1 if is_i64 else 0,
+            1 if write_offsets else 0,
+            enable_auto_bind_sub_block=False,
+            disable_auto_cv_work_space_manage=True,
+            **no_auto_blockify_kwargs(),
+        )
+    else:
+        count_routes[(min(chunks, vector_cores),)](
+            ids,
+            chunk_counts,
+            inv,
+            offsets,
+            r,
+            e,
+            chunks,
+            ep,
+            block,
+            block.bit_length() - 1,
+            bm,
+            write_offsets,
+            num_warps=1,
+            multibuffer=False,
+            **no_auto_blockify_kwargs(),
+        )
     if chunks > 1:
         prefix_route_chunks[(triton.cdiv(e, 16),)](
             chunk_counts, counts, e, chunks, min(32, triton.next_power_of_2(chunks)),
@@ -1079,155 +1150,40 @@ def silu_kernel(
         tl.store(po, out.to(O.dtype.element_ty), boundary_check=(0, 1))
 
 
-@triton.jit
-def _route_pos(Inv, route, HAS_INV: tl.constexpr):
-    if HAS_INV:
-        return tl.load(Inv + route).to(tl.int64)
-    return route
-
-
-@triton.jit
-def _combine_pow2_chunk(
+@triton.jit(do_not_specialize=["K", "OUTPUT_STRIDE", "M"])
+def combine_raw_kernel(
     A,
     P,
     Inv,
     O,
-    route_base,
-    row_out_base,
-    K: tl.constexpr,
-    T: tl.constexpr,
-    HAS_INV: tl.constexpr,
-    CHUNK: tl.constexpr,
-    COL_OFF: tl.constexpr,
-):
-    cols = COL_OFF + tl.arange(0, CHUNK)
-    pos0 = _route_pos(Inv, route_base, HAS_INV)
-    with tle.dsa.hint(inter_no_alias=True):
-        cur0 = tl.load(A + pos0 * K + cols)
-    if T > 1:
-        pos1 = _route_pos(Inv, route_base + 1, HAS_INV)
-        with tle.dsa.hint(inter_no_alias=True):
-            cur1 = tl.load(A + pos1 * K + cols)
-    else:
-        cur1 = cur0
-    if T > 2:
-        pos2 = _route_pos(Inv, route_base + 2, HAS_INV)
-        with tle.dsa.hint(inter_no_alias=True):
-            v_next = tl.load(A + pos2 * K + cols)
-    else:
-        v_next = cur1
-    prob0 = tl.load(P + route_base).to(tl.float32)
-    total = cur0.to(tl.float32) * prob0
-    cur0 = cur1
-    cur1 = v_next
-    for t in tl.static_range(1, T):
-        if t + 2 < T:
-            posn = _route_pos(Inv, route_base + t + 2, HAS_INV)
-            with tle.dsa.hint(inter_no_alias=True):
-                v_next = tl.load(A + posn * K + cols)
-        else:
-            v_next = cur1
-        probt = tl.load(P + route_base + t).to(tl.float32)
-        total = total + cur0.to(tl.float32) * probt
-        cur0 = cur1
-        cur1 = v_next
-    # Static unrolling / algebraic folding can leave -0.0; normalize to +0.0.
-    total = tl.where(total == 0.0, 0.0, total)
-    with tle.dsa.hint(inter_no_alias=True):
-        tl.store(O + row_out_base + cols, total.to(O.dtype.element_ty))
-
-
-@triton.jit(do_not_specialize=["OUTPUT_STRIDE", "M"])
-def combine_pow2_chunks_kernel(
-    A,
-    P,
-    Inv,
-    O,
-    K: tl.constexpr,
+    K,
     OUTPUT_STRIDE,
     T: tl.constexpr,
     M,
     HAS_INV: tl.constexpr,
+    P_DTYPE: tl.constexpr,
+    IS_BF16: tl.constexpr,
 ):
-    # Pure Triton/TLE router combine: unmasked compile-time power-of-2 bit chunks
-    # (4096/2048/1024/512/256) with a 3-slot sliding-window gather prefetch,
-    # exact t=0..T-1 FP32 accumulation, and -0.0 -> +0.0 normalization.
-    tl.static_assert(K >= 256 and K % 256 == 0 and K <= 8192 and T >= 1 and T <= 10)
     pid = tl.program_id(0)
     nprogs = tl.num_programs(0)
     base = M // nprogs
     rem = M % nprogs
     start_m = pid * base + tl.minimum(pid, rem)
     end_m = start_m + base + tl.where(pid < rem, 1, 0)
-    os64 = tl.full((), 0, tl.int64) + OUTPUT_STRIDE
-    for row in range(start_m, end_m):
-        row64 = tl.full((), 0, tl.int64) + row
-        route_base = row64 * T
-        row_out_base = row64 * os64
-        if K >= 4096:
-            _combine_pow2_chunk(
-                A, P, Inv, O, route_base, row_out_base, K, T, HAS_INV, 4096, 0
-            )
-        if K >= 8192:
-            _combine_pow2_chunk(
-                A, P, Inv, O, route_base, row_out_base, K, T, HAS_INV, 4096, 4096
-            )
-        if (K & 2048) != 0:
-            _combine_pow2_chunk(
-                A,
-                P,
-                Inv,
-                O,
-                route_base,
-                row_out_base,
-                K,
-                T,
-                HAS_INV,
-                2048,
-                (K // 4096) * 4096,
-            )
-        if (K & 1024) != 0:
-            _combine_pow2_chunk(
-                A,
-                P,
-                Inv,
-                O,
-                route_base,
-                row_out_base,
-                K,
-                T,
-                HAS_INV,
-                1024,
-                (K // 2048) * 2048,
-            )
-        if (K & 512) != 0:
-            _combine_pow2_chunk(
-                A,
-                P,
-                Inv,
-                O,
-                route_base,
-                row_out_base,
-                K,
-                T,
-                HAS_INV,
-                512,
-                (K // 1024) * 1024,
-            )
-        if (K & 256) != 0:
-            _combine_pow2_chunk(
-                A,
-                P,
-                Inv,
-                O,
-                route_base,
-                row_out_base,
-                K,
-                T,
-                HAS_INV,
-                256,
-                (K // 512) * 512,
-            )
+    raw_combine_rows(
+        A,
+        P,
+        Inv,
+        O,
+        start_m,
+        end_m,
+        K,
+        OUTPUT_STRIDE,
+        T,
+        HAS_INV,
+        P_DTYPE,
+        IS_BF16,
+    )
 
 
 @triton.jit(do_not_specialize=["K", "OUTPUT_STRIDE", "M"])
@@ -1309,32 +1265,49 @@ def combine_expert_outputs(a, p, out, inv=None, b=4096, prefetch_rows=False):
     topk = p.shape[1]
     if (
         m > 0
+        and _env_int("FLAGGEMS_ASCEND_MARLIN_RAW_COMBINE", 1) != 0
+        and supports_raw_decode()
         and a.dtype in (torch.bfloat16, torch.float16)
         and a.dtype == out.dtype
-        and k >= 256
-        and k % 256 == 0
-        and k <= 8192
-        and 1 <= topk <= 10
+        and p.dtype in (torch.float32, torch.bfloat16, torch.float16)
+        and k >= 64
+        and k % 64 == 0
+        and out.stride(0) % 16 == 0
+        and out.stride(1) == 1
         and a.stride(0) == k
         and a.stride(1) == 1
-        and out.stride(1) == 1
         and p.is_contiguous()
-        and (inv is None or inv.is_contiguous())
+        and (inv is None or (inv.is_contiguous() and inv.dtype == torch.int32))
+        and (a_ptr := tensor_data_ptr(a)) is not None
+        and a_ptr % 32 == 0
+        and (out_ptr := tensor_data_ptr(out)) is not None
+        and out_ptr % 32 == 0
+        and (p_ptr := tensor_data_ptr(p)) is not None
+        and p_ptr % p.element_size() == 0
+        and (inv is None or ((inv_ptr := tensor_data_ptr(inv)) is not None and inv_ptr % 4 == 0))
     ):
+        p_dtype = (
+            0 if p.dtype == torch.float32 else (1 if p.dtype == torch.bfloat16 else 2)
+        )
+        p_i16 = p.reshape(-1).view(torch.int16)
+        inv_i32 = (
+            inv if inv is not None else a.reshape(-1).narrow(0, 0, 2).view(torch.int32)
+        )
         grid = min(m, get_device_core_counts(a.device)[1])
-        combine_pow2_chunks_kernel[(grid,)](
+        combine_raw_kernel[(grid,)](
             a,
-            p,
-            inv if inv is not None else p,
+            p_i16,
+            inv_i32,
             out,
             k,
             out.stride(0),
             topk,
             m,
             inv is not None,
-            num_warps=1,
-            multibuffer=True,
-            enable_fp_fusion=False,
+            p_dtype,
+            a.dtype == torch.bfloat16,
+            enable_auto_bind_sub_block=False,
+            disable_auto_cv_work_space_manage=True,
             **no_auto_blockify_kwargs(),
         )
         return
@@ -1404,154 +1377,76 @@ def pack_kernel(
                     )
 
 
-@triton.jit
-def _scatter_seg_pow2_chunk(
-    X,
-    Inv,
-    Out,
-    src_base,
-    inv_base,
-    SEG_START,
-    hit_mask,
-    K: tl.constexpr,
-    T: tl.constexpr,
-    CHUNK: tl.constexpr,
-    COL_OFF: tl.constexpr,
-):
-    cols = COL_OFF + tl.arange(0, CHUNK)
-    with tle.dsa.hint(inter_no_alias=True):
-        x = tl.load(X + src_base + cols)
-    for r in tl.static_range(T):
-        if (hit_mask & (1 << r)) != 0:
-            row = tl.load(Inv + inv_base + r)
-            dst_off = (row - SEG_START).to(tl.int64) * K
-            with tle.dsa.hint(inter_no_alias=True):
-                tl.store(Out + dst_off + cols, x)
+@triton.jit(do_not_specialize=["K", "T", "TILES"])
+def pack_raw_kernel(X, R, C, Offsets, Experts, O, K, T, BM: tl.constexpr, TILES):
+    raw_pack_rows(
+        X,
+        R,
+        C,
+        Offsets,
+        Experts,
+        O,
+        tl.program_id(0),
+        tl.num_programs(0),
+        TILES,
+        BM,
+        K,
+        T,
+    )
 
 
-@triton.jit(do_not_specialize=["M", "SEG_START", "SEG_ROWS"])
-def scatter_seg_tokens_kernel(
-    X,
-    Inv,
-    Out,
-    M,
-    SEG_START,
-    SEG_ROWS,
-    K: tl.constexpr,
-    T: tl.constexpr,
-):
-    # Pure Triton/TLE segmented token scatter: filters Inv[m*T + 0..T-1] against
-    # [SEG_START, SEG_START + SEG_ROWS) into a bitmask, reads X[m] once per active
-    # power-of-2 chunk, and scatters directly to matching local destinations.
-    tl.static_assert(K >= 128 and K % 128 == 0 and K <= 8192 and T >= 1 and T <= 10)
+@triton.jit(do_not_specialize=["M", "SEG_START", "SEG_ROWS", "K", "T"])
+def scatter_seg_raw_kernel(X, Inv, Out, M, SEG_START, SEG_ROWS, K, T):
     pid = tl.program_id(0)
     nprogs = tl.num_programs(0)
     base = M // nprogs
     rem = M % nprogs
     start_m = pid * base + tl.minimum(pid, rem)
     end_m = start_m + base + tl.where(pid < rem, 1, 0)
-    seg_end = SEG_START + SEG_ROWS
-    for token in range(start_m, end_m):
-        tok64 = tl.full((), 0, tl.int64) + token
-        inv_base = tok64 * T
-        hit_mask = tl.full((), 0, tl.int32)
-        for r in tl.static_range(T):
-            row = tl.load(Inv + inv_base + r)
-            hit = (row >= SEG_START) & (row < seg_end)
-            hit_mask = hit_mask | tl.where(hit, 1 << r, 0)
-        if hit_mask != 0:
-            src_base = tok64 * K
-            if K >= 4096:
-                _scatter_seg_pow2_chunk(
-                    X, Inv, Out, src_base, inv_base, SEG_START, hit_mask, K, T, 4096, 0
-                )
-            if K >= 8192:
-                _scatter_seg_pow2_chunk(
-                    X,
-                    Inv,
-                    Out,
-                    src_base,
-                    inv_base,
-                    SEG_START,
-                    hit_mask,
-                    K,
-                    T,
-                    4096,
-                    4096,
-                )
-            if (K & 2048) != 0:
-                _scatter_seg_pow2_chunk(
-                    X,
-                    Inv,
-                    Out,
-                    src_base,
-                    inv_base,
-                    SEG_START,
-                    hit_mask,
-                    K,
-                    T,
-                    2048,
-                    (K // 4096) * 4096,
-                )
-            if (K & 1024) != 0:
-                _scatter_seg_pow2_chunk(
-                    X,
-                    Inv,
-                    Out,
-                    src_base,
-                    inv_base,
-                    SEG_START,
-                    hit_mask,
-                    K,
-                    T,
-                    1024,
-                    (K // 2048) * 2048,
-                )
-            if (K & 512) != 0:
-                _scatter_seg_pow2_chunk(
-                    X,
-                    Inv,
-                    Out,
-                    src_base,
-                    inv_base,
-                    SEG_START,
-                    hit_mask,
-                    K,
-                    T,
-                    512,
-                    (K // 1024) * 1024,
-                )
-            if (K & 256) != 0:
-                _scatter_seg_pow2_chunk(
-                    X,
-                    Inv,
-                    Out,
-                    src_base,
-                    inv_base,
-                    SEG_START,
-                    hit_mask,
-                    K,
-                    T,
-                    256,
-                    (K // 512) * 512,
-                )
-            if (K & 128) != 0:
-                _scatter_seg_pow2_chunk(
-                    X,
-                    Inv,
-                    Out,
-                    src_base,
-                    inv_base,
-                    SEG_START,
-                    hit_mask,
-                    K,
-                    T,
-                    128,
-                    (K // 256) * 256,
-                )
+    raw_scatter_seg(X, Inv, Out, start_m, end_m, SEG_START, SEG_ROWS, K, T)
 
 
 def pack_hidden_states(x, r, c, off, e, out, bm, t, br=4, skip_pad=False):
+    if (
+        _env_int("FLAGGEMS_ASCEND_MARLIN_RAW_PACK", 1) != 0
+        and supports_raw_decode()
+        and e.numel() > 0
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and out.dtype == x.dtype
+        and x.shape[1] >= 64
+        and x.shape[1] % 64 == 0
+        and x.is_contiguous()
+        and out.is_contiguous()
+        and r.is_contiguous()
+        and r.dtype == torch.int32
+        and c.is_contiguous()
+        and c.dtype == torch.int32
+        and off.is_contiguous()
+        and off.dtype == torch.int32
+        and e.is_contiguous()
+        and e.dtype == torch.int32
+        and (x_ptr := tensor_data_ptr(x)) is not None
+        and x_ptr % 32 == 0
+        and (out_ptr := tensor_data_ptr(out)) is not None
+        and out_ptr % 32 == 0
+    ):
+        grid = min(e.numel(), get_device_core_counts(x.device)[1])
+        pack_raw_kernel[(grid,)](
+            x.reshape(-1).view(torch.int16),
+            r,
+            c,
+            off,
+            e,
+            out.reshape(-1).view(torch.int16),
+            x.shape[1],
+            t,
+            bm,
+            e.numel(),
+            enable_auto_bind_sub_block=False,
+            disable_auto_cv_work_space_manage=True,
+            **no_auto_blockify_kwargs(),
+        )
+        return
     if x.shape[0] * t <= c.numel() * bm // 2:
         # Sparse routing produces mostly padding: skip input loads for zero rows.
         pack_rows_kernel[(min(e.numel(), get_device_core_counts(x.device)[1]),)](

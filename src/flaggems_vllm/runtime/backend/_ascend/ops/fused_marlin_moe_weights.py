@@ -91,6 +91,14 @@ def resolve_device_index(device: torch.device) -> int:
     return torch.npu.current_device() if device.index is None else device.index
 
 
+def tensor_data_ptr(tensor):
+    """Return tensor.data_ptr() for real tensors, or None for host-only stubs."""
+    try:
+        return tensor.data_ptr()
+    except AttributeError:
+        return None
+
+
 @lru_cache(maxsize=1)
 def supports_cann91_pipeline():
     """The expert-panel and split narrow projection schedules require CANN 9.1+."""
@@ -448,6 +456,46 @@ try:
     @dialect(
         name="cann",
         file="marlin_dequant.cpp",
+        extern_func_name="marlin_combine_bf16_v3",
+        pipeline={"core": "vector", "pipe": "PIPE_MTE2"},
+    )
+    def marlin_combine_bf16_v3(*args, **kwargs): ...
+
+    @dialect(
+        name="cann",
+        file="marlin_dequant.cpp",
+        extern_func_name="marlin_combine_fp16_v3",
+        pipeline={"core": "vector", "pipe": "PIPE_MTE2"},
+    )
+    def marlin_combine_fp16_v3(*args, **kwargs): ...
+
+    @dialect(
+        name="cann",
+        file="marlin_dequant.cpp",
+        extern_func_name="marlin_count_routes_v1",
+        pipeline={"core": "vector", "pipe": "PIPE_MTE2"},
+    )
+    def marlin_count_routes_v1(*args, **kwargs): ...
+
+    @dialect(
+        name="cann",
+        file="marlin_dequant.cpp",
+        extern_func_name="marlin_pack_rows_v1",
+        pipeline={"core": "vector", "pipe": "PIPE_MTE2"},
+    )
+    def marlin_pack_rows_v1(*args, **kwargs): ...
+
+    @dialect(
+        name="cann",
+        file="marlin_dequant.cpp",
+        extern_func_name="marlin_scatter_seg_v1",
+        pipeline={"core": "vector", "pipe": "PIPE_MTE2"},
+    )
+    def marlin_scatter_seg_v1(*args, **kwargs): ...
+
+    @dialect(
+        name="cann",
+        file="marlin_dequant.cpp",
         extern_func_name="marlin_cvt_bf16_to_f32_256_v1",
         pipeline={"core": "vector", "pipe": "PIPE_V"},
     )
@@ -460,6 +508,11 @@ except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueErro
     marlin_decode_32x256_v2 = None
     marlin_decode_nmajor_s8_v3 = None
     marlin_decode_nmajor_s4_v3 = None
+    marlin_combine_bf16_v3 = None
+    marlin_combine_fp16_v3 = None
+    marlin_count_routes_v1 = None
+    marlin_pack_rows_v1 = None
+    marlin_scatter_seg_v1 = None
 
 
 @lru_cache(maxsize=1)
@@ -471,13 +524,18 @@ def supports_raw_decode():
         or marlin_decode_32x256_v2 is None
         or marlin_decode_nmajor_s8_v3 is None
         or marlin_decode_nmajor_s4_v3 is None
+        or marlin_combine_bf16_v3 is None
+        or marlin_combine_fp16_v3 is None
+        or marlin_count_routes_v1 is None
+        or marlin_pack_rows_v1 is None
+        or marlin_scatter_seg_v1 is None
         or tle is None
         or tle_raw is None
     ):
         return False
     try:
         if is_tle_supported is not None and not is_tle_supported(
-            ("scope", "dsa.alloc")
+            ("scope", "dsa.alloc", "dsa.subview", "dsa.to_buffer", "dsa.to_tensor")
         ):
             return False
         if (
@@ -570,6 +628,190 @@ def decode_nmajor_s4(codes, scale, RB: tl.constexpr):
         marlin_decode_nmajor_s4_v3, [codes, scale, result], output_indices=[2]
     )
     return tl.reshape(out, (RB, 128))
+
+
+@triton.jit
+def raw_combine_rows(
+    A,
+    P,
+    Inv,
+    O,
+    start_m,
+    end_m,
+    K,
+    OUTPUT_STRIDE,
+    T: tl.constexpr,
+    HAS_INV: tl.constexpr,
+    P_DTYPE: tl.constexpr,
+    IS_BF16: tl.constexpr,
+):
+    scratch_ub = tle.dsa.alloc(
+        (64, 512),
+        dtype=tl.float32,
+        mem_addr_space=tle.dsa.ascend.UB,
+    )
+    head_sub = tle.dsa.subview(scratch_ub, [0, 0], [1, 16], [1, 1])
+    tle.dsa.to_buffer(tl.zeros((1, 16), dtype=tl.float32), bind_buffer=head_sub)
+    scratch = tle.dsa.to_tensor(scratch_ub)
+
+    a_bp = tl.make_block_ptr(A, (1 << 30, 1), (1, 1), (0, 0), (16, 1), (1, 0))
+    p_bp = tl.make_block_ptr(P, (1 << 30, 1), (1, 1), (0, 0), (16, 1), (1, 0))
+    inv_bp = tl.make_block_ptr(Inv, (1 << 30, 1), (1, 1), (0, 0), (16, 1), (1, 0))
+    o_bp = tl.make_block_ptr(O, (1 << 30, 1), (1, 1), (0, 0), (16, 1), (1, 0))
+    args = [
+        a_bp,
+        p_bp,
+        inv_bp,
+        o_bp,
+        tl.full((), 0, tl.int64) + start_m,
+        tl.full((), 0, tl.int64) + end_m,
+        tl.full((), 0, tl.int64) + K,
+        tl.full((), 0, tl.int64) + OUTPUT_STRIDE,
+        tl.full((), T, tl.int64),
+        tl.full((), 1 if HAS_INV else 0, tl.int64),
+        tl.full((), P_DTYPE, tl.int64),
+        scratch,
+    ]
+    if IS_BF16:
+        tle_raw.call(marlin_combine_bf16_v3, args, output_indices=[])
+    else:
+        tle_raw.call(marlin_combine_fp16_v3, args, output_indices=[])
+
+
+@triton.jit
+def alloc_route_count_scratch():
+    scratch_ub = tle.dsa.alloc(
+        (40, 64),
+        dtype=tl.int32,
+        mem_addr_space=tle.dsa.ascend.UB,
+    )
+    head_sub = tle.dsa.subview(scratch_ub, [0, 0], [1, 16], [1, 1])
+    tle.dsa.to_buffer(tl.zeros((1, 16), dtype=tl.int32), bind_buffer=head_sub)
+    return tle.dsa.to_tensor(scratch_ub)
+
+
+@triton.jit
+def raw_count_routes(
+    IDs,
+    ChunkCounts,
+    Inv,
+    Offsets,
+    chunk,
+    R,
+    E,
+    BLOCK_B,
+    BM,
+    IS_I64,
+    WRITE_OFFSETS,
+    scratch,
+):
+    ids_bp = tl.make_block_ptr(IDs, (1 << 30, 1), (1, 1), (0, 0), (16, 1), (1, 0))
+    cc_bp = tl.make_block_ptr(
+        ChunkCounts, (1 << 30, 1), (1, 1), (0, 0), (16, 1), (1, 0)
+    )
+    inv_bp = tl.make_block_ptr(Inv, (1 << 30, 1), (1, 1), (0, 0), (16, 1), (1, 0))
+    off_bp = tl.make_block_ptr(Offsets, (1 << 30, 1), (1, 1), (0, 0), (16, 1), (1, 0))
+    tle_raw.call(
+        marlin_count_routes_v1,
+        [
+            ids_bp,
+            cc_bp,
+            inv_bp,
+            off_bp,
+            tl.full((), 0, tl.int64) + chunk,
+            tl.full((), 0, tl.int64) + R,
+            tl.full((), 0, tl.int64) + E,
+            tl.full((), 0, tl.int64) + BLOCK_B,
+            tl.full((), 0, tl.int64) + BM,
+            tl.full((), 0, tl.int64) + IS_I64,
+            tl.full((), 0, tl.int64) + WRITE_OFFSETS,
+            scratch,
+        ],
+        output_indices=[],
+    )
+
+
+@triton.jit
+def raw_pack_rows(
+    X,
+    Routes,
+    Counts,
+    Offsets,
+    Experts,
+    Out,
+    tile_start,
+    tile_step,
+    num_tiles,
+    BM,
+    K,
+    TopK,
+):
+    scratch_ub = tle.dsa.alloc(
+        (64, 192),
+        dtype=tl.float32,
+        mem_addr_space=tle.dsa.ascend.UB,
+    )
+    head_sub = tle.dsa.subview(scratch_ub, [0, 0], [1, 16], [1, 1])
+    tle.dsa.to_buffer(tl.zeros((1, 16), dtype=tl.float32), bind_buffer=head_sub)
+    scratch = tle.dsa.to_tensor(scratch_ub)
+
+    x_bp = tl.make_block_ptr(X, (1 << 40, 1), (1, 1), (0, 0), (16, 1), (1, 0))
+    r_bp = tl.make_block_ptr(Routes, (1 << 30, 1), (1, 1), (0, 0), (16, 1), (1, 0))
+    c_bp = tl.make_block_ptr(Counts, (1 << 30, 1), (1, 1), (0, 0), (16, 1), (1, 0))
+    off_bp = tl.make_block_ptr(Offsets, (1 << 30, 1), (1, 1), (0, 0), (16, 1), (1, 0))
+    ex_bp = tl.make_block_ptr(Experts, (1 << 30, 1), (1, 1), (0, 0), (16, 1), (1, 0))
+    o_bp = tl.make_block_ptr(Out, (1 << 40, 1), (1, 1), (0, 0), (16, 1), (1, 0))
+    tle_raw.call(
+        marlin_pack_rows_v1,
+        [
+            x_bp,
+            r_bp,
+            c_bp,
+            off_bp,
+            ex_bp,
+            o_bp,
+            tl.full((), 0, tl.int64) + tile_start,
+            tl.full((), 0, tl.int64) + tile_step,
+            tl.full((), 0, tl.int64) + num_tiles,
+            tl.full((), 0, tl.int64) + BM,
+            tl.full((), 0, tl.int64) + K,
+            tl.full((), 0, tl.int64) + TopK,
+            scratch,
+        ],
+        output_indices=[],
+    )
+
+
+@triton.jit
+def raw_scatter_seg(X, Inv, Out, start_m, end_m, seg_start, seg_rows, K, TopK):
+    scratch_ub = tle.dsa.alloc(
+        (64, 128),
+        dtype=tl.float32,
+        mem_addr_space=tle.dsa.ascend.UB,
+    )
+    head_sub = tle.dsa.subview(scratch_ub, [0, 0], [1, 16], [1, 1])
+    tle.dsa.to_buffer(tl.zeros((1, 16), dtype=tl.float32), bind_buffer=head_sub)
+    scratch = tle.dsa.to_tensor(scratch_ub)
+
+    x_bp = tl.make_block_ptr(X, (1 << 40, 1), (1, 1), (0, 0), (16, 1), (1, 0))
+    inv_bp = tl.make_block_ptr(Inv, (1 << 30, 1), (1, 1), (0, 0), (16, 1), (1, 0))
+    o_bp = tl.make_block_ptr(Out, (1 << 40, 1), (1, 1), (0, 0), (16, 1), (1, 0))
+    tle_raw.call(
+        marlin_scatter_seg_v1,
+        [
+            x_bp,
+            inv_bp,
+            o_bp,
+            tl.full((), 0, tl.int64) + start_m,
+            tl.full((), 0, tl.int64) + end_m,
+            tl.full((), 0, tl.int64) + seg_start,
+            tl.full((), 0, tl.int64) + seg_rows,
+            tl.full((), 0, tl.int64) + K,
+            tl.full((), 0, tl.int64) + TopK,
+            scratch,
+        ],
+        output_indices=[],
+    )
 
 
 @triton.jit

@@ -29,7 +29,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_marlin_moe_route import (
     combine_expert_outputs,
     pack_hidden_states,
     route_experts,
-    scatter_seg_tokens_kernel,
+    scatter_seg_raw_kernel,
     scatter_token_rows,
     small_route_moe,
     zero_expert_padding,
@@ -43,6 +43,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_marlin_moe_weights import (
     resolve_device_index,
     supports_cann91_pipeline,
     supports_raw_decode,
+    tensor_data_ptr,
 )
 
 logger = logging.getLogger(__name__)
@@ -191,12 +192,14 @@ def segmented_expert_moe(x, w1, w2, s1, s2, probabilities, ids, out, cores):
         return False
     use_seg_scatter = (
         _env_int("FLAGGEMS_ASCEND_MARLIN_SEG_SCATTER", 1) != 0
+        and supports_raw_decode()
         and x.dtype in (torch.bfloat16, torch.float16)
-        and k >= 128
-        and k % 128 == 0
-        and k <= 8192
-        and 1 <= topk <= 10
+        and k >= 16
+        and k % 16 == 0
+        and topk <= 16
         and x.is_contiguous()
+        and (x_ptr := tensor_data_ptr(x)) is not None
+        and x_ptr % 32 == 0
     )
     routes, counts, offsets, experts, inverse = route_experts(
         ids, e, align, padded, block, not use_seg_scatter
@@ -239,17 +242,17 @@ def segmented_expert_moe(x, w1, w2, s1, s2, probabilities, ids, out, cores):
             else saved.narrow(0, start, rows)
         )
         if use_seg_scatter:
-            scatter_seg_tokens_kernel[(min(m, vector_cores),)](
-                x,
+            scatter_seg_raw_kernel[(min(m, vector_cores),)](
+                x.reshape(-1).view(torch.int16),
                 inverse,
-                packed,
+                packed.reshape(-1).view(torch.int16),
                 m,
                 start,
                 rows,
                 k,
                 topk,
-                num_warps=1,
-                multibuffer=True,
+                enable_auto_bind_sub_block=False,
+                disable_auto_cv_work_space_manage=True,
                 **no_auto_blockify_kwargs(),
             )
         else:
