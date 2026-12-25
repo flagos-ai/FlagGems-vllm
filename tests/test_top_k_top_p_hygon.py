@@ -4,7 +4,7 @@ import pytest
 import torch
 
 import flaggems_vllm
-from flaggems_vllm.runtime.backend._hygon.ops.top_k_top_p import top_k_top_p
+from flaggems_vllm import top_k_top_p
 
 pytestmark = [
     pytest.mark.top_k_top_p,

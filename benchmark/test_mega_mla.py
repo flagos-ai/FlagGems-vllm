@@ -12,16 +12,12 @@ npu_sparse_flash_mla over BF16 paged caches (a 128-row window and top-k
 compressed rows, compress ratio 1).  Weights are quantized to W8A8 INT8 and the
 caches are paged up front, outside the timed calls.
 
-vllm-ascend's custom op package has to be on ``ASCEND_CUSTOM_OPP_PATH`` before
-the process starts: the NPU runtime loads the packages once, when the first
-device is initialized, and importing ``flaggems_vllm`` already does that.
-
-    ASCEND_CUSTOM_OPP_PATH=<vllm_ascend>/_cann_ops_custom/vendors/custom_transformer:$ASCEND_CUSTOM_OPP_PATH \\
-        flagos-optest --ops mega_mla ...
-
-Without it the benchmark measures the latency only and the record says why
-(``native_baseline_skip_reason``).  Every shape has 512 or 1024 compressed rows
-per token: that is all the attention operator takes.
+``benchmark/conftest.py`` enables vllm-ascend's custom ops before importing
+``flaggems_vllm``, so the op package is already on ``ASCEND_CUSTOM_OPP_PATH``
+when the NPU runtime loads it.  Without vllm-ascend the benchmark measures the
+latency only and the record says why (``native_baseline_skip_reason``).  Every
+shape has 512 or 1024 compressed rows per token: that is all the attention
+operator takes.
 """
 
 import os
@@ -31,7 +27,7 @@ import torch
 
 import flaggems_vllm
 
-if flaggems_vllm.vendor_name == "enflame":
+if flaggems_vllm.vendor_name != "ascend":
     pytest.skip(
         "mega_mla benchmark requires Ascend torch_npu",
         allow_module_level=True,
@@ -301,21 +297,6 @@ class _VllmAscendV41:
         )[0]
 
 
-def _startup_opp_path():
-    """ASCEND_CUSTOM_OPP_PATH as the process was started with it: ``os.environ``
-    may get vllm-ascend's package prepended later (other benchmarks call
-    ``enable_custom_op`` when they are imported), too late for the runtime."""
-    try:
-        with open("/proc/self/environ", "rb") as environ:
-            entries = environ.read().split(b"\0")
-    except OSError:
-        return os.environ.get("ASCEND_CUSTOM_OPP_PATH", "")
-    name = b"ASCEND_CUSTOM_OPP_PATH="
-    return next(
-        (entry[len(name) :].decode() for entry in entries if entry.startswith(name)), ""
-    )
-
-
 def _load_vllm_ops():
     """(torch.ops._C_ascend of the installed vllm-ascend or None, why it is None)."""
     try:
@@ -329,11 +310,13 @@ def _load_vllm_ops():
         "vendors",
         "custom_transformer",
     )
-    if package not in _startup_opp_path().split(os.pathsep):
-        return None, (
-            "vllm-ascend's op package was not loaded by this process; start it with "
-            f"ASCEND_CUSTOM_OPP_PATH={package}:$ASCEND_CUSTOM_OPP_PATH"
+
+    if package not in os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(os.pathsep):
+        return (
+            None,
+            f"vllm-ascend's op package {package} is not on ASCEND_CUSTOM_OPP_PATH",
         )
+
     if not enable_custom_op() or not hasattr(
         torch.ops._C_ascend, "npu_sparse_flash_mla"
     ):

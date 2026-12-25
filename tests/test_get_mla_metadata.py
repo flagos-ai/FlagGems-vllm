@@ -212,6 +212,10 @@ def test_get_mla_metadata_keyword_alias():
     meta_b, splits_b = flaggems_vllm.get_mla_metadata(
         cache_seqlens, num_q_tokens_per_head_k=128, num_heads_k=1
     )
+    if flaggems_vllm.vendor_name == "enflame":
+        # gems_assert_equal requires cpu refs under --ref cpu; compare cpu copies
+        meta_a, splits_a = meta_a.cpu(), splits_a.cpu()
+        meta_b, splits_b = meta_b.cpu(), splits_b.cpu()
     utils.gems_assert_equal(meta_a, meta_b)
     utils.gems_assert_equal(splits_a, splits_b)
 
