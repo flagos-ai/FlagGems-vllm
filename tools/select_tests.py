@@ -881,7 +881,7 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     ],
 }
 
-# Other Ascend kernels share the same Cube wrappers. Preserve their CI targets.
+# Map Ascend Cube raw-op sources to int8_einsum CI targets.
 for extension in ("cpp", "py"):
     cube_source = (
         f"src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.{extension}"

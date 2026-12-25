@@ -23,6 +23,7 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
+from flaggems_vllm.runtime.backend._ascend.device import get_device_core_counts
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
 
 try:
@@ -50,36 +51,6 @@ _REQUIRED_TLE_FEATURES = (
     "dsa.tile_wait_flag",
     "raw.call",
 )
-
-
-def _has_ccec() -> bool:
-    if os.getenv("CCEC") and Path(os.getenv("CCEC")).is_file():
-        return True
-    if shutil.which("ccec") is not None:
-        return True
-    npu_compiler = os.getenv("TRITON_NPU_COMPILER_PATH")
-    return bool(npu_compiler and (Path(npu_compiler) / "ccec").is_file())
-
-
-@lru_cache(maxsize=1)
-def cube_raw_ops_available() -> bool:
-    """Return True when Ascend TLE raw @dialect(name='cann') Cube compilation is available."""
-    if (
-        not _HAS_CANN_DIALECT
-        or runtime.device.vendor_name != "ascend"
-        or tle is None
-        or tle_raw is None
-        or dialect is None
-    ):
-        return False
-    if not Path(_CUBE_CPP).is_file() or not _has_ccec():
-        return False
-    try:
-        if not tle.is_tle_supported(_REQUIRED_TLE_FEATURES):
-            return False
-    except AttributeError:
-        pass
-    return has_triton_tle_attrs(_REQUIRED_TLE_FEATURES)
 
 
 _HAS_CANN_DIALECT = False
@@ -138,14 +109,6 @@ if dialect is not None and runtime.device.vendor_name == "ascend":
         @dialect(
             name="cann",
             file=_CUBE_CPP,
-            extern_func_name="cube_load_l12l0b_transpose_s8",
-            pipeline={"core": "cube", "pipe": "PIPE_MTE1"},
-        )
-        def _raw_load_l12l0b_transpose_s8(*args, **kwargs): ...
-
-        @dialect(
-            name="cann",
-            file=_CUBE_CPP,
             extern_func_name="cube_mmad_s8",
             pipeline={"core": "cube", "pipe": "PIPE_M"},
         )
@@ -179,7 +142,7 @@ if dialect is not None and runtime.device.vendor_name == "ascend":
             name="cann",
             file=_CUBE_CPP,
             extern_func_name="cube_fixpipe_s32_noquant",
-            pipeline={"core": "cube", "pipe": "PIPE_MTE2"},
+            pipeline={"core": "cube", "pipe": "PIPE_FIX"},
         )
         def _raw_fixpipe_s32_noquant(*args, **kwargs): ...
 
@@ -187,7 +150,7 @@ if dialect is not None and runtime.device.vendor_name == "ascend":
             name="cann",
             file=_CUBE_CPP,
             extern_func_name="cube_fixpipe_s32_deqf16",
-            pipeline={"core": "cube", "pipe": "PIPE_MTE2"},
+            pipeline={"core": "cube", "pipe": "PIPE_FIX"},
         )
         def _raw_fixpipe_s32_deqf16(*args, **kwargs): ...
 
@@ -195,7 +158,7 @@ if dialect is not None and runtime.device.vendor_name == "ascend":
             name="cann",
             file=_CUBE_CPP,
             extern_func_name="cube_fixpipe_f32_noquant",
-            pipeline={"core": "cube", "pipe": "PIPE_MTE2"},
+            pipeline={"core": "cube", "pipe": "PIPE_FIX"},
         )
         def _raw_fixpipe_f32_noquant(*args, **kwargs): ...
 
@@ -203,13 +166,69 @@ if dialect is not None and runtime.device.vendor_name == "ascend":
             name="cann",
             file=_CUBE_CPP,
             extern_func_name="cube_fixpipe_f32_to_bf16",
-            pipeline={"core": "cube", "pipe": "PIPE_MTE2"},
+            pipeline={"core": "cube", "pipe": "PIPE_FIX"},
         )
         def _raw_fixpipe_f32_to_bf16(*args, **kwargs): ...
 
         _HAS_CANN_DIALECT = True
     except (AttributeError, ImportError, RuntimeError, ValueError):
         _HAS_CANN_DIALECT = False
+
+
+def _has_ccec() -> bool:
+    if os.getenv("CCEC") and Path(os.getenv("CCEC")).is_file():
+        return True
+    if shutil.which("ccec") is not None:
+        return True
+    npu_compiler = os.getenv("TRITON_NPU_COMPILER_PATH")
+    return bool(npu_compiler and (Path(npu_compiler) / "ccec").is_file())
+
+
+def _is_dav_c220_mix_device() -> bool:
+    """Verify the active NPU is a dav-c220 (Ascend 910B) device with 1:2 AIC:AIV cores."""
+    if not runtime.torch_device_fn.is_available():
+        return False
+    try:
+        device = runtime.torch_device_fn.current_device()
+        num_cube, num_vec = get_device_core_counts(device)
+        if num_vec != 2 * num_cube:
+            return False
+        arch = ""
+        try:
+            arch = str(triton.runtime.driver.active.get_current_target().arch or "")
+        except (AttributeError, RuntimeError):
+            pass
+        if not arch:
+            props = runtime.torch_device_fn.get_device_properties(device)
+            arch = str(props.name or "")
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return False
+    # FlagTree's @dialect(name="cann") compiles Cube C++ for dav-c220-cube
+    # (Ascend 910B family) with explicit 910B L1/L0 scratchpad byte offsets.
+    return arch.startswith("Ascend910B")
+
+
+@lru_cache(maxsize=1)
+def cube_raw_ops_available() -> bool:
+    """Return True when Ascend 910B TLE raw @dialect(name='cann') Cube compilation is available."""
+    if (
+        not _HAS_CANN_DIALECT
+        or runtime.device.vendor_name != "ascend"
+        or tle is None
+        or tle_raw is None
+        or dialect is None
+    ):
+        return False
+    if not Path(_CUBE_CPP).is_file() or not _has_ccec():
+        return False
+    if not _is_dav_c220_mix_device():
+        return False
+    try:
+        if not tle.is_tle_supported(_REQUIRED_TLE_FEATURES):
+            return False
+    except AttributeError:
+        pass
+    return has_triton_tle_attrs(_REQUIRED_TLE_FEATURES)
 
 
 @triton.jit
@@ -385,35 +404,6 @@ def cube_load_l12l0b_bf16(
             _i32(if_transpose),
             _i32(repeat_times),
             _i32(num_steps),
-        ],
-        output_indices=[],
-    )
-
-
-@triton.jit
-def cube_load_l12l0b_transpose_s8(
-    l0b_byte_off,
-    l1_byte_off,
-    start_idx,
-    repeat_times,
-    src_stride,
-    dst_gap,
-    dst_frac_gap,
-    num_steps=1,
-    dst_step_bytes=0,
-):
-    tle_raw.call(
-        _raw_load_l12l0b_transpose_s8,
-        [
-            _i32(l0b_byte_off),
-            _i32(l1_byte_off),
-            _i32(start_idx),
-            _i32(repeat_times),
-            _i32(src_stride),
-            _i32(dst_gap),
-            _i32(dst_frac_gap),
-            _i32(num_steps),
-            _i32(dst_step_bytes),
         ],
         output_indices=[],
     )

@@ -31,6 +31,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.cube_raw_ops import (
     cube_nd2nz_s8,
     ensure_cube_mix_mode,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.int8_einsum import pack_int8_x
 
 _SCALE_GROUP = tl.constexpr(128)
 _L1_CHUNK_K = tl.constexpr(512)
@@ -39,60 +40,6 @@ _GROUPS_PER_CHUNK = tl.constexpr(4)
 _HOST_GROUPS_PER_CHUNK = 4
 _L0C_DB_MAX_ELEMS = 16384
 _ND2NZ_MAX_STRIDE = 65535
-
-
-@triton.jit
-def _pack_x_grouped_kernel(
-    Source,
-    Target,
-    NB,
-    TOTAL_B,
-    H: tl.constexpr,
-    R: tl.constexpr,
-    BLOCK_B: tl.constexpr,
-    BLOCK_R: tl.constexpr,
-    ALIGNED_B: tl.constexpr,
-):
-    """Repack contiguous [B, H, R] activations into [H, B, R] for 16-bit ND2NZ strides."""
-    pid = tl.program_id(0)
-    h = tl.program_id(1).to(tl.int64)
-    nr: tl.constexpr = R // BLOCK_R
-    b = (pid // nr).to(tl.int64) * BLOCK_B + tl.arange(0, BLOCK_B).to(tl.int64)
-    r = (pid % nr).to(tl.int64) * BLOCK_R + tl.arange(0, BLOCK_R).to(tl.int64)
-    src = Source + (b[:, None] * H + h) * R + r[None, :]
-    dst = Target + (h * TOTAL_B.to(tl.int64) + b[:, None]) * R + r[None, :]
-    if ALIGNED_B:
-        tl.store(dst, tl.load(src))
-    else:
-        mask = b[:, None] < NB
-        tl.store(dst, tl.load(src, mask, other=0), mask)
-
-
-def _pack_x_for_nd2nz(x: torch.Tensor) -> torch.Tensor:
-    """Pack [B, H, R] into contiguous-per-head [H, B, R] returned as a BHR view."""
-    b, h, r = x.shape
-    storage = torch.empty((h, b, r), dtype=x.dtype, device=x.device)
-    block_r = 1024 if r % 1024 == 0 else 512
-    nr = r // block_r
-    block_b = min(16, triton.next_power_of_2(b))
-    chunk_b = max(block_b, (32768 // (h * nr)) * block_b)
-    for start in range(0, b, chunk_b):
-        end = min(start + chunk_b, b)
-        nb = end - start
-        _pack_x_grouped_kernel[(triton.cdiv(nb, block_b) * nr, h)](
-            x[start:end],
-            storage[:, start:end, :],
-            nb,
-            b,
-            h,
-            r,
-            block_b,
-            block_r,
-            nb % block_b == 0,
-            num_warps=4,
-            num_stages=2,
-        )
-    return storage.permute(1, 0, 2)
 
 
 @triton.jit
@@ -451,6 +398,69 @@ def _mix_cube_stage(
 
 
 @triton.jit
+def _accum_transposed_chunk_1acc(
+    p_core,
+    scales,
+    acc,
+    sub,
+    bank: tl.constexpr,
+    g_base,
+    vn,
+    vm,
+    BM: tl.constexpr,
+    vn_size: tl.constexpr,
+    tile_elems: tl.constexpr,
+    bank_elems: tl.constexpr,
+):
+    al.sync_block_wait("cube", "vector", bank, al.PIPE.PIPE_FIX, al.PIPE.PIPE_MTE2)
+    p_bank = p_core + bank * bank_elems + sub * vn_size * BM
+    # Manually double-buffer UB loads because multibuffer=True also duplicates
+    # Cube L1/L0 buffers in Mix-CV kernels.
+    p_cur = tl.load(p_bank + vn[:, None] * BM + vm[None, :])
+    for ks in tl.static_range(3):
+        p_nxt = tl.load(p_bank + (ks + 1) * tile_elems + vn[:, None] * BM + vm[None, :])
+        scale = al.extract_slice(scales, [g_base + ks, 0], [1, BM], [1, 1])
+        acc = tl.fma(p_cur.to(tl.float32), scale, acc)
+        p_cur = p_nxt
+    scale = al.extract_slice(scales, [g_base + 3, 0], [1, BM], [1, 1])
+    acc = tl.fma(p_cur.to(tl.float32), scale, acc)
+    al.sync_block_set("vector", "cube", 2 + bank, al.PIPE.PIPE_MTE2, al.PIPE.PIPE_FIX)
+    return acc
+
+
+@triton.jit
+def _accum_transposed_chunk_2acc(
+    p_core,
+    scales,
+    acc0,
+    acc1,
+    sub,
+    bank: tl.constexpr,
+    g_base,
+    vn_h,
+    vm,
+    BM: tl.constexpr,
+    vn_size: tl.constexpr,
+    vn_half: tl.constexpr,
+    tile_elems: tl.constexpr,
+    bank_elems: tl.constexpr,
+):
+    al.sync_block_wait("cube", "vector", bank, al.PIPE.PIPE_FIX, al.PIPE.PIPE_MTE2)
+    p_bank = p_core + bank * bank_elems + sub * vn_size * BM
+    p0 = tl.load(p_bank + vn_h[:, None] * BM + vm[None, :])
+    for ks in tl.static_range(_GROUPS_PER_CHUNK):
+        ptr = p_bank + ks * tile_elems
+        p1 = tl.load(ptr + (vn_half + vn_h[:, None]) * BM + vm[None, :])
+        scale = al.extract_slice(scales, [g_base + ks, 0], [1, BM], [1, 1])
+        acc0 = tl.fma(p0.to(tl.float32), scale, acc0)
+        if ks + 1 < _GROUPS_PER_CHUNK:
+            p0 = tl.load(ptr + tile_elems + vn_h[:, None] * BM + vm[None, :])
+        acc1 = tl.fma(p1.to(tl.float32), scale, acc1)
+    al.sync_block_set("vector", "cube", 2 + bank, al.PIPE.PIPE_MTE2, al.PIPE.PIPE_FIX)
+    return acc0, acc1
+
+
+@triton.jit
 def _mix_vec_transposed(
     XS,
     YS,
@@ -527,49 +537,34 @@ def _mix_vec_transposed(
             acc = tl.zeros((vn_size, BM), tl.float32)
             for pair in range(l1_chunks // 2):
                 for bank in tl.static_range(2):
-                    al.sync_block_wait(
-                        "cube", "vector", bank, al.PIPE.PIPE_FIX, al.PIPE.PIPE_MTE2
-                    )
-                    p_bank = p_core + bank * bank_elems + sub * vn_size * BM
-                    g_base = (pair * 2 + bank) * _GROUPS_PER_CHUNK
-                    # Manually double-buffer UB loads because multibuffer=True
-                    # also duplicates Cube L1/L0 buffers in Mix-CV kernels.
-                    p_cur = tl.load(p_bank + vn[:, None] * BM + vm[None, :])
-                    for ks in tl.static_range(3):
-                        p_nxt = tl.load(
-                            p_bank
-                            + (ks + 1) * tile_elems
-                            + vn[:, None] * BM
-                            + vm[None, :]
-                        )
-                        scale = al.extract_slice(
-                            scales, [g_base + ks, 0], [1, BM], [1, 1]
-                        )
-                        acc = tl.fma(p_cur.to(tl.float32), scale, acc)
-                        p_cur = p_nxt
-                    scale = al.extract_slice(scales, [g_base + 3, 0], [1, BM], [1, 1])
-                    acc = tl.fma(p_cur.to(tl.float32), scale, acc)
-                    al.sync_block_set(
-                        "vector", "cube", 2 + bank, al.PIPE.PIPE_MTE2, al.PIPE.PIPE_FIX
+                    acc = _accum_transposed_chunk_1acc(
+                        p_core,
+                        scales,
+                        acc,
+                        sub,
+                        bank,
+                        (pair * 2 + bank) * _GROUPS_PER_CHUNK,
+                        vn,
+                        vm,
+                        BM,
+                        vn_size,
+                        tile_elems,
+                        bank_elems,
                     )
             if l1_chunks % 2 == 1:
-                al.sync_block_wait(
-                    "cube", "vector", 0, al.PIPE.PIPE_FIX, al.PIPE.PIPE_MTE2
-                )
-                p_bank = p_core + sub * vn_size * BM
-                g_base = (l1_chunks - 1) * _GROUPS_PER_CHUNK
-                p_cur = tl.load(p_bank + vn[:, None] * BM + vm[None, :])
-                for ks in tl.static_range(3):
-                    p_nxt = tl.load(
-                        p_bank + (ks + 1) * tile_elems + vn[:, None] * BM + vm[None, :]
-                    )
-                    scale = al.extract_slice(scales, [g_base + ks, 0], [1, BM], [1, 1])
-                    acc = tl.fma(p_cur.to(tl.float32), scale, acc)
-                    p_cur = p_nxt
-                scale = al.extract_slice(scales, [g_base + 3, 0], [1, BM], [1, 1])
-                acc = tl.fma(p_cur.to(tl.float32), scale, acc)
-                al.sync_block_set(
-                    "vector", "cube", 2, al.PIPE.PIPE_MTE2, al.PIPE.PIPE_FIX
+                acc = _accum_transposed_chunk_1acc(
+                    p_core,
+                    scales,
+                    acc,
+                    sub,
+                    0,
+                    (l1_chunks - 1) * _GROUPS_PER_CHUNK,
+                    vn,
+                    vm,
+                    BM,
+                    vn_size,
+                    tile_elems,
+                    bank_elems,
                 )
             tl.store(
                 Output + (m[:, None] * H + h) * N_DIM + col + vn[None, :],
@@ -585,46 +580,38 @@ def _mix_vec_transposed(
             acc1 = tl.zeros((vn_half, BM), tl.float32)
             for pair in range(l1_chunks // 2):
                 for bank in tl.static_range(2):
-                    al.sync_block_wait(
-                        "cube", "vector", bank, al.PIPE.PIPE_FIX, al.PIPE.PIPE_MTE2
-                    )
-                    p_bank = p_core + bank * bank_elems + sub * vn_size * BM
-                    g_base = (pair * 2 + bank) * _GROUPS_PER_CHUNK
-                    p0 = tl.load(p_bank + vn_h[:, None] * BM + vm[None, :])
-                    for ks in tl.static_range(_GROUPS_PER_CHUNK):
-                        ptr = p_bank + ks * tile_elems
-                        p1 = tl.load(ptr + (vn_half + vn_h[:, None]) * BM + vm[None, :])
-                        scale = al.extract_slice(
-                            scales, [g_base + ks, 0], [1, BM], [1, 1]
-                        )
-                        acc0 = tl.fma(p0.to(tl.float32), scale, acc0)
-                        if ks + 1 < _GROUPS_PER_CHUNK:
-                            p0 = tl.load(
-                                ptr + tile_elems + vn_h[:, None] * BM + vm[None, :]
-                            )
-                        acc1 = tl.fma(p1.to(tl.float32), scale, acc1)
-                    al.sync_block_set(
-                        "vector", "cube", 2 + bank, al.PIPE.PIPE_MTE2, al.PIPE.PIPE_FIX
+                    acc0, acc1 = _accum_transposed_chunk_2acc(
+                        p_core,
+                        scales,
+                        acc0,
+                        acc1,
+                        sub,
+                        bank,
+                        (pair * 2 + bank) * _GROUPS_PER_CHUNK,
+                        vn_h,
+                        vm,
+                        BM,
+                        vn_size,
+                        vn_half,
+                        tile_elems,
+                        bank_elems,
                     )
             if l1_chunks % 2 == 1:
-                al.sync_block_wait(
-                    "cube", "vector", 0, al.PIPE.PIPE_FIX, al.PIPE.PIPE_MTE2
-                )
-                p_bank = p_core + sub * vn_size * BM
-                g_base = (l1_chunks - 1) * _GROUPS_PER_CHUNK
-                p0 = tl.load(p_bank + vn_h[:, None] * BM + vm[None, :])
-                for ks in tl.static_range(_GROUPS_PER_CHUNK):
-                    ptr = p_bank + ks * tile_elems
-                    p1 = tl.load(ptr + (vn_half + vn_h[:, None]) * BM + vm[None, :])
-                    scale = al.extract_slice(scales, [g_base + ks, 0], [1, BM], [1, 1])
-                    acc0 = tl.fma(p0.to(tl.float32), scale, acc0)
-                    if ks + 1 < _GROUPS_PER_CHUNK:
-                        p0 = tl.load(
-                            ptr + tile_elems + vn_h[:, None] * BM + vm[None, :]
-                        )
-                    acc1 = tl.fma(p1.to(tl.float32), scale, acc1)
-                al.sync_block_set(
-                    "vector", "cube", 2, al.PIPE.PIPE_MTE2, al.PIPE.PIPE_FIX
+                acc0, acc1 = _accum_transposed_chunk_2acc(
+                    p_core,
+                    scales,
+                    acc0,
+                    acc1,
+                    sub,
+                    0,
+                    (l1_chunks - 1) * _GROUPS_PER_CHUNK,
+                    vn_h,
+                    vm,
+                    BM,
+                    vn_size,
+                    vn_half,
+                    tile_elems,
+                    bank_elems,
                 )
             out_base = Output + (m[:, None] * H + h) * N_DIM + col
             tl.store(out_base + vn_h[None, :], acc0.T, m[:, None] < B)
@@ -864,13 +851,16 @@ def grouped_int8_einsum(x, xs, y, ys, output):
     # ND2NZ takes a 16-bit source row stride; repack [B, H, R] into [H, B, R]
     # only when multiple rows per head exceed the 65535-element stride limit.
     if heads > 1 and batch > 1 and heads * k_dim > _ND2NZ_MAX_STRIDE:
-        x_in = _pack_x_for_nd2nz(x)
-        x_stride_b = k_dim
-        x_stride_h = batch * k_dim
+        x_in = pack_int8_x(
+            x,
+            block_b=min(16, triton.next_power_of_2(batch)),
+            block_r=1024 if k_dim % 1024 == 0 else 512,
+            num_stages=2,
+        )
     else:
         x_in = x
-        x_stride_b = k_dim if batch == 1 else heads * k_dim
-        x_stride_h = k_dim
+    x_stride_b = k_dim if batch == 1 else x_in.stride(0)
+    x_stride_h = x_in.stride(1)
 
     db_l0c = bm * bn <= _L0C_DB_MAX_ELEMS
     partial = torch.empty(

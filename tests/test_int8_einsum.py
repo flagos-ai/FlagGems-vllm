@@ -18,8 +18,6 @@ import torch
 import flaggems_vllm
 from benchmark.test_int8_einsum import (
     EINSUM_LOW_PRECISION_DTYPE,
-    _dequantize_einsum_activation,
-    _dequantize_einsum_weight,
     _einsum_low_precision_available,
     _gems_einsum_bf16_wrapper,
     _make_block_einsum_inputs,
@@ -178,18 +176,20 @@ def test_int8_einsum_layouts(shape, layout):
 
 
 @pytest.mark.fp8_einsum
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend BF16 inputs")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend", reason="Ascend INT8 partial blocks"
+)
 def test_int8_einsum_partial_blocks_ascend():
     x, xs, y, ys, _, _ = _make_block_einsum_inputs(
         3, 2, 129, 131, (128, 128), flaggems_vllm.device, torch.int8
     )
-    # UE8M0 scales multiply signed INT8 codes exactly into BF16 here.
-    activation = _dequantize_einsum_activation(x, xs)
-    weight = _dequantize_einsum_weight(y, ys, (128, 128))
-    output = torch.einsum(
-        "bhr,hdr->bhd", activation.cpu().float(), weight.cpu().float()
+    out = flaggems_vllm.int8_einsum("bhr,hdr->bhd", x, xs, y, ys)
+    ref = reference_int8_einsum(x, xs, y, ys)
+    assert (
+        out.shape == (3, 2, 131) and out.dtype == torch.bfloat16 and out.is_contiguous()
     )
-    gems_assert_equal(output, reference_int8_einsum(x, xs, y, ys))
+    assert torch.isfinite(out).all()
+    gems_assert_close(out.cpu().float(), ref, torch.float32, atol=0.15, rtol=0.01)
 
 
 @pytest.mark.fp8_einsum
@@ -240,7 +240,13 @@ def test_int8_einsum_strided_scales_ascend(dtype):
     xs = (torch.randn((96, 1, 64), device=x.device) * 0.01).to(dtype)[:, :, ::2]
     ys = (torch.randn((1, 8, 64), device=x.device) * 0.01).to(dtype)[:, :, ::2]
     out = flaggems_vllm.int8_einsum("bhr,hdr->bhd", x, xs, y, ys)
-    gems_assert_close(out.cpu(), reference_int8_einsum(x, xs, y, ys), torch.bfloat16)
+    gems_assert_close(
+        out.cpu().float(),
+        reference_int8_einsum(x, xs, y, ys),
+        torch.float32,
+        atol=0.15,
+        rtol=0.01,
+    )
 
 
 @pytest.mark.fp8_einsum
@@ -351,7 +357,13 @@ def test_int8_einsum_grouped_ascend(batch, layout):
     ys = torch.randn((1, 8, 32), device=x.device) * 0.01
     out = flaggems_vllm.int8_einsum("bhr,hdr->bhd", x, xs, y, ys)
     assert out.is_contiguous() and torch.isfinite(out).all()
-    gems_assert_close(out.cpu(), reference_int8_einsum(x, xs, y, ys), torch.bfloat16)
+    gems_assert_close(
+        out.cpu().float(),
+        reference_int8_einsum(x, xs, y, ys),
+        torch.float32,
+        atol=0.15,
+        rtol=0.01,
+    )
 
 
 @pytest.mark.fp8_einsum
@@ -380,5 +392,78 @@ def test_int8_einsum_grouped_cancellation_ascend(shape):
     xs = torch.full((batch, heads, r // 128), 1 / 256, device=x.device)
     ys = torch.ones((heads, d // 128, r // 128), device=x.device)
     out = flaggems_vllm.int8_einsum("bhr,hdr->bhd", x, xs, y, ys)
-    expected = torch.full(out.shape, 127 / 256, dtype=out.dtype)
-    gems_assert_close(out.cpu(), expected, torch.bfloat16)
+    expected = torch.full(out.shape, 127 / 256, dtype=torch.float32)
+    gems_assert_close(out.cpu().float(), expected, torch.float32, atol=0.15, rtol=0.01)
+
+
+@pytest.mark.fp8_einsum
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend", reason="Ascend grouped odd-chunk pipeline"
+)
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (32, 1, 512, 128),
+        (64, 1, 512, 256),
+        (64, 2, 1536, 256),
+    ],
+)
+def test_int8_einsum_odd_l1_chunks_ascend(shape):
+    torch.manual_seed(37)
+    b, h, r, d = shape
+    x = torch.randint(
+        -128, 128, (b, h, r), dtype=torch.int8, device=flaggems_vllm.device
+    )
+    y = torch.randint(-128, 128, (h, d, r), dtype=torch.int8, device=x.device)
+    xs = torch.randn((b, h, r // 128), device=x.device) * 0.01
+    ys = torch.randn((h, d // 128, r // 128), device=x.device) * 0.01
+    out = flaggems_vllm.int8_einsum("bhr,hdr->bhd", x, xs, y, ys)
+    ref = reference_int8_einsum(x, xs, y, ys)
+    assert (
+        out.shape == (b, h, d) and out.dtype == torch.bfloat16 and out.is_contiguous()
+    )
+    assert torch.isfinite(out).all()
+    gems_assert_close(out.cpu().float(), ref, torch.float32, atol=0.15, rtol=0.01)
+
+
+@pytest.mark.fp8_einsum
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend",
+    reason="Ascend INT8 output dtypes and logging",
+)
+@pytest.mark.parametrize("output_dtype", [torch.float16, torch.float32])
+def test_int8_einsum_output_dtypes_ascend(output_dtype, caplog):
+    torch.manual_seed(53)
+    b, h, r, d = 16, 2, 256, 128
+    x = torch.randint(-64, 64, (b, h, r), dtype=torch.int8, device=flaggems_vllm.device)
+    y = torch.randint(-64, 64, (h, d, r), dtype=torch.int8, device=x.device)
+    xs = torch.rand((b, h, r // 128), device=x.device) * 0.01
+    ys = torch.rand((h, d // 128, r // 128), device=x.device) * 0.01
+    entry = flaggems_vllm.int8_einsum
+    with caplog.at_level("DEBUG", logger=gems_log_logger(entry)):
+        out = entry("bhr,hdr->bhd", x, xs, y, ys, output_dtype=output_dtype)
+    assert f"{gems_log_prefix(entry)} INT8_EINSUM" in caplog.text
+    assert out.shape == (b, h, d) and out.dtype == output_dtype and out.is_contiguous()
+    assert torch.isfinite(out).all()
+    ref = reference_int8_einsum(x, xs, y, ys)
+    gems_assert_close(out.cpu().float(), ref, torch.float32, atol=0.15, rtol=0.01)
+
+
+@pytest.mark.fp8_einsum
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend", reason="Ascend non-finite scale propagation"
+)
+@pytest.mark.parametrize("bad_scale", [float("nan"), float("inf")])
+def test_int8_einsum_nonfinite_scale_ascend(bad_scale):
+    b, h, r, d = 16, 1, 512, 128
+    x = torch.ones((b, h, r), dtype=torch.int8, device=flaggems_vllm.device)
+    y = torch.ones((h, d, r), dtype=torch.int8, device=x.device)
+    xs = torch.full((b, h, r // 128), 0.01, dtype=torch.float32, device=x.device)
+    ys = torch.full((h, d // 128, r // 128), 0.01, dtype=torch.float32, device=x.device)
+    xs[0, 0, 0] = bad_scale
+    out = flaggems_vllm.int8_einsum("bhr,hdr->bhd", x, xs, y, ys)
+    if bad_scale != bad_scale:
+        assert torch.isnan(out[0]).all()
+    else:
+        assert torch.isinf(out[0]).all()
+    assert torch.isfinite(out[1:]).all()

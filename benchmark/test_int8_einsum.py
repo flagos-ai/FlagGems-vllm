@@ -137,6 +137,7 @@ class INT8EinsumBenchmark(base.Benchmark):
     def __init__(self, op_name, torch_op, dtypes):
         super().__init__(op_name=op_name, torch_op=torch_op, dtypes=dtypes)
         self.block_shape = DEFAULT_BLOCK_SHAPE
+        self._ascend_accuracy_verdicts = []
 
     def set_shapes(self, shape_file_path=None):
         default_shape_file = Path(__file__).with_name(self.DEFAULT_SHAPE_FILES)
@@ -194,7 +195,9 @@ class INT8EinsumBenchmark(base.Benchmark):
                 x_bf16 = _dequantize_einsum_activation(x, xs)
                 y_bf16 = _dequantize_einsum_weight(y, ys, self.block_shape)
                 y_bf16 = y_bf16.transpose(1, 2).contiguous()
-                _verify_ascend_einsum_outputs(x, xs, y, ys, x_bf16, y_bf16)
+                self._ascend_accuracy_verdicts.append(
+                    _verify_ascend_einsum_outputs(x, xs, y, ys, x_bf16, y_bf16)
+                )
             yield x, xs, y, ys, x_bf16, y_bf16
 
     def get_tflops(self, op, *args, **kwargs):
@@ -336,6 +339,10 @@ def _verify_ascend_einsum_outputs(x, xs, y, ys, x_bf16, y_bf16):
             checks[label] = "passed"
     print(f"Ascend int8_einsum {(b, h, r, d)} {checks}")
     assert all(result == "passed" for result in checks.values()), checks
+    return {
+        "candidate_correct": checks["candidate"] == "passed",
+        "baseline_correct": checks["baseline"] == "passed",
+    }
 
 
 @pytest.mark.parametrize(
@@ -387,3 +394,7 @@ def test_perf_int8_einsum(dtype):
             if baseline_name == "vllm_bf16_predequantized":
                 detail["activation_dequantization"] = "outside_timing"
                 detail["weight_dequantization"] = "outside_timing"
+                rows = detail.get("result", [])
+                if len(rows) == len(bench._ascend_accuracy_verdicts):
+                    for row, verdict in zip(rows, bench._ascend_accuracy_verdicts):
+                        row.update(verdict)

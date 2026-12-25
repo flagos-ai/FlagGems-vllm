@@ -132,12 +132,23 @@ mmad_l1_impl(int32_t l0c_byte_off, int32_t a_l1_byte_off, int32_t b_l1_byte_off,
   const int32_t m_blocks = m / 16;
   const int32_t n_blocks = n / 16;
   const int32_t k_blocks = k / kC0;
-  const int32_t max_mn = m_blocks >= n_blocks ? m_blocks : n_blocks;
-  const int32_t half_chunk = 64 / max_mn;
+  if (m_blocks <= 0 || n_blocks <= 0 || k_blocks <= 0) {
+    return;
+  }
+  const bool odd_n_transpose_s8 =
+      (sizeof(InT) == 1) && (transpose_b == 0) && ((n_blocks & 1) != 0);
+  // load_cbuf_to_cb_transpose writes 2 L0B fractals (32 cols) per repeat, so
+  // odd n_blocks (e.g. n=16, 48) transiently write one extra trailing fractal.
+  const int32_t eff_n_blocks = odd_n_transpose_s8 ? (n_blocks + 1) : n_blocks;
+  const int32_t max_mn = m_blocks >= eff_n_blocks ? m_blocks : eff_n_blocks;
+  const int32_t half_chunk = max_mn < 64 ? (64 / max_mn) : 1;
   const int32_t chunk = k_blocks < half_chunk ? k_blocks : half_chunk;
-  const int32_t steps = k_blocks / chunk;
+  const int32_t steps = (k_blocks + chunk - 1) / chunk;
 
   for (int32_t step = 0; step < steps; ++step) {
+    const int32_t k_base = step * chunk;
+    const int32_t rem = k_blocks - k_base;
+    const int32_t cur_chunk = rem < chunk ? rem : chunk;
     const int32_t gstep = start_step + step;
     const int32_t bank = gstep & 1;
     const int32_t l0_off = bank * 32768;
@@ -148,30 +159,33 @@ mmad_l1_impl(int32_t l0c_byte_off, int32_t a_l1_byte_off, int32_t b_l1_byte_off,
         wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID5);
       }
     }
-    load_l12l0a_impl<InT>(l0_off, a_l1_byte_off, step * chunk * m_blocks, 0,
-                          m_blocks, 0, chunk, m_blocks);
+    load_l12l0a_impl<InT>(l0_off, a_l1_byte_off, k_base * m_blocks, 0,
+                          m_blocks, 0, cur_chunk, m_blocks);
     if constexpr (sizeof(InT) == 1) {
       if (transpose_b != 0) {
         load_l12l0b_impl<int8_t>(l0_off, b_l1_byte_off,
-                                 step * chunk * n_blocks, 0, 1, 0,
-                                 n_blocks * chunk, 1);
+                                 k_base * n_blocks, 0, 1, 0,
+                                 n_blocks * cur_chunk, 1);
       } else {
         __cbuf__ int8_t *b_ptr = reinterpret_cast<__cbuf__ int8_t *>(
             static_cast<uint64_t>(static_cast<uint32_t>(b_l1_byte_off)));
-        for (int32_t kb = 0; kb < chunk; ++kb) {
+        const uint8_t repeat_times = static_cast<uint8_t>((n + 31) / 32);
+        for (int32_t kb = 0; kb < cur_chunk; ++kb) {
           __cb__ int8_t *dst_ptr = reinterpret_cast<__cb__ int8_t *>(
               static_cast<uint64_t>(
                   static_cast<uint32_t>(l0_off + kb * n_blocks * 512)));
           load_cbuf_to_cb_transpose(
-              dst_ptr, b_ptr, static_cast<uint16_t>(step * chunk + kb),
-              static_cast<uint8_t>(n / 32), static_cast<uint16_t>(k_blocks), 1,
-              inc, 0);
+              dst_ptr, b_ptr, static_cast<uint16_t>(k_base + kb),
+              repeat_times, static_cast<uint16_t>(k_blocks), 1, inc, 0);
+          if (odd_n_transpose_s8 && kb + 1 < cur_chunk) {
+            pipe_barrier(PIPE_MTE1);
+          }
         }
       }
     } else {
       load_l12l0b_impl<bfloat16_t>(l0_off, b_l1_byte_off,
-                                   step * chunk * n_blocks, 0, 1, 0,
-                                   n_blocks * chunk, 1);
+                                   k_base * n_blocks, 0, 1, 0,
+                                   n_blocks * cur_chunk, 1);
     }
     if (bank == 0) {
       set_flag(PIPE_MTE1, PIPE_M, EVENT_ID4);
@@ -180,7 +194,7 @@ mmad_l1_impl(int32_t l0c_byte_off, int32_t a_l1_byte_off, int32_t b_l1_byte_off,
       set_flag(PIPE_MTE1, PIPE_M, EVENT_ID5);
       wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID5);
     }
-    mmad_impl<DstT, InT>(l0c_byte_off, l0_off, l0_off, m, n, chunk * kC0,
+    mmad_impl<DstT, InT>(l0c_byte_off, l0_off, l0_off, m, n, cur_chunk * kC0,
                          (init_val != 0 && step == 0) ? 1 : 0);
     if (bank == 0) {
       set_flag(PIPE_M, PIPE_MTE1, EVENT_ID4);
@@ -271,25 +285,6 @@ _mlir_ciface_cube_load_l12l0b_bf16(int32_t l0b_byte_off, int32_t l1_byte_off,
   load_l12l0b_impl<bfloat16_t>(l0b_byte_off, l1_byte_off, start_idx, dst_gap,
                                src_stride, if_transpose, repeat_times,
                                num_steps);
-}
-
-__aicore__ __attribute__((always_inline)) void
-_mlir_ciface_cube_load_l12l0b_transpose_s8(
-    int32_t l0b_byte_off, int32_t l1_byte_off, int32_t start_idx,
-    int32_t repeat_times, int32_t src_stride, int32_t dst_gap,
-    int32_t dst_frac_gap, int32_t num_steps, int32_t dst_step_bytes) {
-  __cbuf__ int8_t *src_ptr = reinterpret_cast<__cbuf__ int8_t *>(
-      static_cast<uint64_t>(static_cast<uint32_t>(l1_byte_off)));
-  for (int32_t step = 0; step < num_steps; ++step) {
-    __cb__ int8_t *dst_ptr = reinterpret_cast<__cb__ int8_t *>(
-        static_cast<uint64_t>(static_cast<uint32_t>(
-            l0b_byte_off + step * dst_step_bytes)));
-    load_cbuf_to_cb_transpose(
-        dst_ptr, src_ptr, static_cast<uint16_t>(start_idx + step),
-        static_cast<uint8_t>(repeat_times), static_cast<uint16_t>(src_stride),
-        static_cast<uint16_t>(dst_gap), inc,
-        static_cast<uint16_t>(dst_frac_gap));
-  }
 }
 
 __aicore__ __attribute__((always_inline)) void
