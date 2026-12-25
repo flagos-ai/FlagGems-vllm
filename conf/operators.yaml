@@ -379,6 +379,22 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
+- id: chunk_gla_fwd_o_gk
+  description: |
+    Computes chunked output o = (q * scale * exp2(g)) @ h^T + tril(A) @ v for
+    Kimi Delta Attention (KDA) linear attention forward pass.
+  for:
+    - vllm.model_executor.layers.fla.ops.kda.chunk_gla_fwd_o_gk
+    - vllm.models.glm5next.nvidia.ops.third_party.kda.kernels.chunk_gla_fwd_o_gk
+    - vllm_ascend.ops.triton.kda.kda.chunk_gla_fwd_o_gk
+  labels:
+    - fused
+    - FLA
+    - vLLM
+  kind:
+    - Attention
+  stages:
+    - beta: '0.4'
 - id: chunk_kda
   description: 'Kimi Delta Attention (KDA) prefill for vLLM inference, with sequence-first
 

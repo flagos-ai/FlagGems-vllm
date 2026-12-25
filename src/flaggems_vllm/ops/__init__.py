@@ -89,6 +89,7 @@ from flaggems_vllm.ops.watermark import draft_watermarking_mask
 from flaggems_vllm.ops.DSA.bin_topk import bucket_sort_topk
 from flaggems_vllm.ops.FLA import (
     chunk_gated_delta_rule_fwd,
+    chunk_gla_fwd_o_gk,
     chunk_kda,
     chunk_kda_fwd,
     chunk_kda_fwd_with_cumulative_g,
@@ -436,6 +437,7 @@ __all__ = [
     "causal_conv1d_update",
     "chunk_gated_delta_rule",
     "chunk_gated_delta_rule_fwd",
+    "chunk_gla_fwd_o_gk",
     "chunk_kda",
     "chunk_kda_fwd",
     "chunk_kda_fwd_h",

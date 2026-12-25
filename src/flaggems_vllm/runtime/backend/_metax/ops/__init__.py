@@ -33,6 +33,9 @@ from flaggems_vllm.runtime.backend._metax.ops.bf16_paged_mqa_logits import (
 from flaggems_vllm.runtime.backend._metax.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
 )
+from flaggems_vllm.runtime.backend._metax.ops.chunk_gla_fwd_o_gk import (
+    chunk_gla_fwd_o_gk,
+)
 from flaggems_vllm.runtime.backend._metax.ops.compress_norm_mrope import (
     qwen4_compress_norm_mrope_store_groups,
 )
@@ -173,6 +176,7 @@ from flaggems_vllm.runtime.backend._metax.ops.w8a8_block_matmul import w8a8_bloc
 __all__ = [
     "bf16_paged_mqa_logits",
     "build_flashinfer_mixed_sparse_indices",
+    "chunk_gla_fwd_o_gk",
     "chunk_kda_fwd_intra",
     "compute_topk_scores",
     "cooperative_topk",
