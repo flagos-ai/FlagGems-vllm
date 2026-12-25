@@ -26,6 +26,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.causal_conv1d_update import (
 from flaggems_vllm.runtime.backend._ascend.ops.chunk_gated_delta_rule_fwd import (
     chunk_gated_delta_rule_fwd,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.chunk_gla_fwd_o_gk import (
+    chunk_gla_fwd_o_gk,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.chunk_kda_fwd_intra import (
     chunk_kda_fwd_intra,
 )
@@ -114,6 +117,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_save_compress_norm import (
     fused_save_compress_norm,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.gate_sigmoid_mul import gate_sigmoid_mul
+from flaggems_vllm.runtime.backend._ascend.ops.gather_block_tables import (
+    gather_block_tables,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.gather_conv_state import (
     gather_conv_state,
 )
@@ -171,10 +177,12 @@ from flaggems_vllm.runtime.backend._ascend.ops.kv_rmsnorm_rope_cache import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.lightning_attention import (
     lightning_attention,
-    lightning_attention_decode,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.lightning_indexer import (
     lightning_indexer,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.linear_decode_forward import (
+    linear_decode_forward,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._ascend.ops.mamba_mixer import mamba_mixer
@@ -336,6 +344,7 @@ __all__ = [
     "causal_conv1d_update",
     "chunk_gated_delta_rule_fwd",
     "chunk_gated_delta_rule_w8a16_int8",
+    "chunk_gla_fwd_o_gk",
     "chunk_kda_fwd_intra",
     "combine_topk_swa_indices",
     "compressor",
@@ -374,6 +383,7 @@ __all__ = [
     "fused_qk_rmsnorm_rope_gate",
     "fused_save_compress_norm",
     "gate_sigmoid_mul",
+    "gather_block_tables",
     "gather_conv_state",
     "gather_kda_state",
     "gather_sampler_output",
@@ -403,8 +413,8 @@ __all__ = [
     "kpool_state_compress",
     "kv_rmsnorm_rope_cache",
     "lightning_attention",
-    "lightning_attention_decode",
     "lightning_indexer",
+    "linear_decode_forward",
     "mamba_mixer",
     "marlin_gemm",
     "matmul_persistent",

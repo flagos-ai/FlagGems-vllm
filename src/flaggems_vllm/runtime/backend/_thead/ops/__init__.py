@@ -92,7 +92,9 @@ from flaggems_vllm.runtime.backend._thead.ops.input_batch import (
 from flaggems_vllm.runtime.backend._thead.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._thead.ops.lightning_attention import (
     lightning_attention,
-    lightning_attention_decode,
+)
+from flaggems_vllm.runtime.backend._thead.ops.linear_decode_forward import (
+    linear_decode_forward,
 )
 from flaggems_vllm.runtime.backend._thead.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._thead.ops.mamba_mixer2 import (
@@ -184,7 +186,7 @@ __all__ = [
     "indexer_k_quant_and_cache",
     "int8_einsum",
     "lightning_attention",
-    "lightning_attention_decode",
+    "linear_decode_forward",
     "mamba_mixer",
     "mamba_mixer2",
     "mamba_mixer2_forward",

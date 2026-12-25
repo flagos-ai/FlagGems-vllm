@@ -14,7 +14,6 @@
 
 """iHC pre schedules for Ascend vector and cube cores."""
 
-import inspect
 import logging
 import struct
 
@@ -23,29 +22,28 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.ops.ihc.ihc_pre import _ihc_pre, _launch_ihc_pre
+from flaggems_vllm.runtime.backend._ascend.ops._compiled_launch import (
+    GET_DEVICE as _npu_getDevice,
+)
+from flaggems_vllm.runtime.backend._ascend.ops._compiled_launch import (
+    GET_RAW_STREAM_NO_WAIT as _npu_getCurrentRawStreamNoWait,
+)
+from flaggems_vllm.runtime.backend._ascend.ops._compiled_launch import (
+    USE_BOUND_LAUNCH as _use_bound_launch,
+)
+from flaggems_vllm.runtime.backend._ascend.ops._compiled_launch import (
+    NPULauncher,
+    TensorGuards,
+)
+from flaggems_vllm.runtime.backend._ascend.ops._compiled_launch import (
+    address_type as _address_type,
+)
+from flaggems_vllm.runtime.backend._ascend.ops._compiled_launch import (
+    hooks_idle,
+    mark_profiler_registered,
+)
 
 logger = logging.getLogger(__name__)
-
-# Bind only the tested FlagTree launcher ABI. Other installations use the normal
-# Triton launch on every call.
-_use_bound_launch = False
-if triton.__version__ == "3.5.1":
-    try:
-        from torch._C._dynamo.guards import TensorGuards
-        from torch_npu._C import _npu_getCurrentRawStreamNoWait, _npu_getDevice
-        from triton import knobs
-        from triton.backends.ascend import utils as backend_utils
-        from triton.backends.ascend.driver import NPULauncher
-    except ImportError:
-        pass
-    else:
-        _use_bound_launch = (
-            "do_not_specialize_on_alignment" in inspect.signature(triton.jit).parameters
-            and hasattr(knobs, "HookChain")
-            and hasattr(torch._C, "_len_torch_dispatch_stack")
-            and hasattr(torch._C, "_is_torch_function_mode_enabled")
-        )
-
 
 # The cached runner can receive new tensors, including views with a different
 # storage offset. Keep pointer alignment out of these kernels' specialization.
@@ -525,18 +523,6 @@ def _project_large(
     )
 
 
-def _address_type(shape):
-    # The Ascend launcher accepts a device address. Its profiler reads size()
-    # to describe the argument even when profiling starts after compilation.
-    class Pointer(int):
-        __slots__ = ()
-
-        def size(self):
-            return shape
-
-    return Pointer
-
-
 # Only successful, fully validated calls populate this cache.
 _tensor_types = (torch.Tensor, torch.nn.Parameter)
 _launches = {}
@@ -553,8 +539,6 @@ def _bind(kernel, grid, pointers, parameters):
     )
     runner = compiled[grid]
     backend = compiled.run
-    runtime = knobs.runtime
-    hook_type = knobs.HookChain
     device = pointers[0].device.index
     function, metadata = compiled.function, compiled.packed_metadata
     instrumented = (
@@ -571,15 +555,7 @@ def _bind(kernel, grid, pointers, parameters):
 
     def launch(x, weight, scale, base, y, post):
         stream = _npu_getCurrentRawStreamNoWait(device)
-        enter, leave = runtime.launch_enter_hook, runtime.launch_exit_hook
-        if (
-            vendor_launch is not None
-            and not instrumented
-            and type(enter) is hook_type
-            and not enter.calls
-            and type(leave) is hook_type
-            and not leave.calls
-        ):
+        if vendor_launch is not None and not instrumented and hooks_idle():
             # NPULauncher forwards to this kernel-specific entry and publishes
             # its profiler flag. Hooks and instrumentation use the full runner.
             registered = vendor_launch(
@@ -600,7 +576,7 @@ def _bind(kernel, grid, pointers, parameters):
                 p_arg(post.data_ptr()),
                 *parameters,
             )
-            backend_utils.TRITON_PROFILER_REGISTERED = registered == 1
+            mark_profiler_registered(registered)
         else:
             runner(x, weight, scale, base, y, post, *parameters, stream=stream)
 

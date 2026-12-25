@@ -14,6 +14,7 @@
 
 """MetaX DeepSeek-V4.1 attention output projection."""
 
+import logging
 import weakref
 from collections import OrderedDict
 from threading import Lock
@@ -39,6 +40,9 @@ from flaggems_vllm.runtime.backend._metax.ops.deep_gemm_fp8_o_proj import (
 from flaggems_vllm.runtime.backend._metax.ops.w8a8_block_int8_bmm import (
     w8a8_block_int8_bmm,
 )
+
+logger = logging.getLogger(__name__)
+
 
 _WEIGHT_CACHE = OrderedDict()
 _WEIGHT_CACHE_LOCK = Lock()
@@ -223,6 +227,7 @@ def dsv41_o_proj(
     wo_b_proj: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
 ) -> torch.Tensor:
     """Run the grouped wo_a projection and optional wo_b callback on MetaX."""
+    logger.debug("GEMS_METAX DSV41_O_PROJ")
     device = attn_out.device
     if device.type != runtime_device.name:
         raise NotImplementedError("dsv41_o_proj requires a MetaX device")
