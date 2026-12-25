@@ -74,8 +74,11 @@ def _kkt_pack(
     g = tl.load(G + idx, mask, 0.0)
     delta = tl.where(rows[:, None] < end, g - anchor[None, :], 0.0)
     # A single outlier selects direct differences for the entire chunk.
-    # Bound both factors to [2**-32, 2**32] for the FP32 products.
-    bad = tl.max(tl.abs(delta)) > 32.0
+    # Cumulative log2 gates decay by at most one bit per token, so a 64-row
+    # chunk spans at most 63 bits.  Keep both factors normal in FP32
+    # ([2**-80, 2**80]) rather than sending every realistic fused-gate chunk
+    # to the serial per-column fallback.
+    bad = tl.max(tl.abs(delta)) > 80.0
     tl.store(Direct + pid, bad.to(tl.int32))
     if bad:
         return
@@ -116,6 +119,13 @@ def _kkt_cube(
     rows = start + rr
     d = tl.arange(0, BK)
     flag = tl.load(Direct + group * 2) | tl.load(Direct + group * 2 + 1)
+    col_split = tl.program_id(1)
+    # Only the fast cube path needs the extra column programs.  On the direct
+    # fallback the 64-column serial loop dominates, so split its columns across
+    # four programs (the shape that matters most is the fused-gate T=512
+    # benchmark, where unbounded softplus gates make every chunk take it).
+    if flag == 0 and col_split != 0:
+        return
     beta = tl.load(Beta + rows * H + h, rows < end, 0.0)
     # Preserve the causal differences when a factored exponential could
     # overflow or underflow, even if the final value is representable.
@@ -125,16 +135,19 @@ def _kkt_cube(
         q = tl.load(Q + idx, mask, 0.0).to(tl.float32)
         k = tl.load(Key + idx, mask, 0.0).to(tl.float32)
         g = tl.load(G + idx, mask, 0.0)
-        for c in range(0, tl.minimum(64, end - start)):
-            off = ((start + c) * H + h) * K + d
-            kv = tl.load(Key + off, d < K, 0.0).to(tl.float32)
-            gv = tl.load(G + off, d < K, 0.0)
-            w = kv[None, :] * tl.exp2(g - gv[None, :])
-            ka = tl.sum(k * w, 1) * beta
-            qa = tl.sum(q * w, 1) * scale
-            dst = (rows * H + h) * 64 + c
-            tl.store(A + dst, tl.where(rr > c, ka, 0.0), rows < end)
-            tl.store(Aqk + dst, tl.where(rr >= c, qa, 0.0), rows < end)
+        ncols = tl.minimum(64, end - start)
+        for dc in tl.static_range(16):
+            c = col_split * 16 + dc
+            if c < ncols:
+                off = ((start + c) * H + h) * K + d
+                kv = tl.load(Key + off, d < K, 0.0).to(tl.float32)
+                gv = tl.load(G + off, d < K, 0.0)
+                w = kv[None, :] * tl.exp2(g - gv[None, :])
+                ka = tl.sum(k * w, 1) * beta
+                qa = tl.sum(q * w, 1) * scale
+                dst = (rows * H + h) * 64 + c
+                tl.store(A + dst, tl.where(rr > c, ka, 0.0), rows < end)
+                tl.store(Aqk + dst, tl.where(rr >= c, qa, 0.0), rows < end)
         return
     p = P + group * 3 * 64 * BK
     inc = rr[:, None] * BK + d[None, :]
@@ -238,7 +251,7 @@ def chunk_kda_scaled_dot_kkt_fwd(
         num_warps=4,
         num_stages=1,
     )
-    _kkt_cube[(groups,)](
+    _kkt_cube[(groups, 4)](
         q,
         k,
         gk,

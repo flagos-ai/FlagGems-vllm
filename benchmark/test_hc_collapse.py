@@ -16,14 +16,45 @@ import pytest
 
 import flaggems_vllm
 from baseline import hc_collapse as workload
-from benchmark.hc_collapse_reference import source_reference, vendor_native
-
-from . import base
-from .conftest import Config
-from .consts import BenchMode
 
 
-class HCCollapseBenchmark(base.Benchmark):
+def source_reference(x, pre_mix):
+    # vLLM-Ascend DeepseekV41DecoderLayer.hc_collapse, 70a336fd, L857-L859.
+    return (pre_mix.unsqueeze(-1) * x.float()).sum(-2).to(x.dtype)
+
+
+def vendor_native(vendor):
+    try:
+        if vendor == "ascend":
+            from vllm_ascend.models.deepseek_v41.model import DeepseekV41DecoderLayer
+
+            op = getattr(DeepseekV41DecoderLayer, "hc_collapse", None)
+            return op if callable(op) else None
+        if vendor == "metax":
+            from vllm_metax.model_executor.kernels.mhc.torch import (
+                mhc_pre_apply_mix_ref,
+            )
+
+            def run(x, pre_mix):
+                return mhc_pre_apply_mix_ref(x, pre_mix.unsqueeze(-1))
+
+            return run
+        if vendor == "mthreads":
+            from vllm_musa.kernels.mhc_collapse import mhc_collapse
+
+            return mhc_collapse
+        if vendor in ("thead", "hygon"):
+            from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton
+
+            return hc_collapse_triton
+        if vendor == "nvidia":
+            return workload.native()
+    except (ImportError, OSError, AttributeError):
+        return None
+    return None
+
+
+class HCCollapseWorkload:
     def set_shapes(self, shape_file_path=None):
         self.shapes = [
             (*binding["shape"], int(binding["strided"]))
@@ -44,13 +75,21 @@ class HCCollapseBenchmark(base.Benchmark):
 @pytest.mark.hc_collapse
 @pytest.mark.skipif(
     (
-        flaggems_vllm.device not in ("cuda", "npu")
-        or flaggems_vllm.vendor_name not in ("nvidia", "ascend", "metax")
+        flaggems_vllm.device not in ("cuda", "npu", "musa")
+        or flaggems_vllm.vendor_name
+        not in ("nvidia", "ascend", "metax", "thead", "hygon", "mthreads")
     )
     and flaggems_vllm.vendor_name != "enflame",
-    reason="Requires NVIDIA, Ascend or MetaX",
+    reason="Requires NVIDIA, Ascend, MetaX, T-Head, Hygon, Moore Threads or Enflame",
 )
 def test_hc_collapse():
+    from . import base
+    from .conftest import Config
+    from .consts import BenchMode
+
+    class HCCollapseBenchmark(HCCollapseWorkload, base.Benchmark):
+        pass
+
     if not Config.query and Config.mode == BenchMode.CUDAGRAPH:
         pytest.skip("hc_collapse benchmark uses non-graph timing")
     native = None

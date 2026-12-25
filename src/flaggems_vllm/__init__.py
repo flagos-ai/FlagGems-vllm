@@ -50,9 +50,12 @@ for _alias, _target in _COMPAT_OP_ALIASES.items():
         globals()[_alias] = globals()[_target]
 
 __all__ = [
+    "bf16_paged_mqa_prefill_logits",
+    "chunk_kda_fwd_intra",
     "disable_symm_mem",
     "dsv4_topk",
     "enable_symm_mem",
+    "flash_mla_sparse_spatial_prefill",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "fused_minimax_m3_qknorm_rope_kv_insert",
@@ -63,6 +66,11 @@ __all__ = [
     "hc_gate_mix",
     "hc_silu",
     "insert_context_kv",
+    *(
+        ("lightning_attention", "lightning_attention_decode")
+        if "lightning_attention_decode" in globals()
+        else ()
+    ),
     "lora_expand",
     "mamba_mixer2",
     "mamba_mixer2_forward",
@@ -70,10 +78,13 @@ __all__ = [
     "moe_permute",
     "moe_unpermute",
     "MoEPermuteScratch",
+    "paged_kv_block_gather_packed",
     "ple_gate",
     "quantize_and_insert_k_cache",
     "run_kda_projection_overlap",
+    "silu_and_mul_dynamic_int8_quant",
     "SUPPORTED_FP8_DTYPE",
     "triton_reshape_and_cache_flash_per_token_head_quant",
     "use_symm_mem",
+    "vocab_parallel_embedding",
 ]

@@ -104,7 +104,7 @@ class ChunkGatedDeltaRuleFwdBenchmark(Benchmark):
 
 @pytest.mark.chunk_gated_delta_rule_fwd
 @pytest.mark.skipif(
-    not has_triton_tle(3, 6, 0),
+    flaggems_vllm.vendor_name == "hygon" or not has_triton_tle(3, 6, 0),
     reason="Triton 3.6.0 compilation error on Hopper: 'ttng.warp_group_dot' op pipeliner issue",
 )
 def test_perf_chunk_gated_delta_rule_fwd():
@@ -114,3 +114,55 @@ def test_perf_chunk_gated_delta_rule_fwd():
     )
     bench.set_gems(_optimized_gdn_fwd)
     bench.run()
+
+
+class HygonChunkGatedDeltaRuleFwdBenchmark(Benchmark):
+    """Time the complete seven-value call against the same native golden."""
+
+    DEFAULT_METRICS = ["latency_base", "latency", "speedup"]
+    DEFAULT_DTYPES = [torch.float16, torch.bfloat16]
+    DEFAULT_SHAPES = [
+        (1, 64, 8, 8),
+        (1, 128, 8, 8),
+        (1, 256, 8, 8),
+        (1, 512, 8, 8),
+        (1, 1024, 8, 8),
+        (1, 4096, 8, 8),
+        (4, 2048, 16, 16),
+        (1, 257, 4, 8),
+        (1, 1024, 4, 8),
+    ]
+    DEFAULT_SHAPE_DESC = "B,T,Hg,H; K=V=128"
+
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = self.DEFAULT_SHAPES
+
+    def get_input_iter(self, dtype):
+        for i, (b, t, hg, h) in enumerate(self.shapes):
+            torch.manual_seed(42 + i)
+            q = torch.nn.functional.normalize(
+                torch.randn(b, t, hg, 128, device=self.device), dim=-1
+            ).to(dtype)
+            k = torch.nn.functional.normalize(
+                torch.randn(b, t, hg, 128, device=self.device), dim=-1
+            ).to(dtype)
+            v = (torch.randn(b, t, h, 128, device=self.device) * 0.125).to(dtype)
+            g = (-torch.rand(b, t, h, device=self.device) * 0.1).to(dtype)
+            beta = torch.rand(b, t, h, device=self.device).to(dtype)
+            yield q, k, v, g, beta, 128**-0.5, None, True, None
+
+
+@pytest.mark.chunk_gated_delta_rule_fwd
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="targets Hygon")
+def test_perf_chunk_gated_delta_rule_fwd_hygon():
+    import importlib
+
+    native_fwd = importlib.import_module(
+        "flaggems_vllm.ops.FLA.chunk"
+    ).chunk_gated_delta_rule_fwd
+
+    HygonChunkGatedDeltaRuleFwdBenchmark(
+        op_name="chunk_gated_delta_rule_fwd",
+        torch_op=native_fwd,
+        gems_op=flaggems_vllm.chunk_gated_delta_rule_fwd,
+    ).run()
