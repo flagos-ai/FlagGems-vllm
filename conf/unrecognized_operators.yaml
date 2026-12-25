@@ -125,6 +125,8 @@ ops:
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: kpool_seed_tail_cache
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: lightning_attention_decode
+  description: Legacy Enflame export for linear_decode_forward. Remove when the GCU backend adopts the new name.
 - id: mamba_mixer2_forward
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: mega_mhc

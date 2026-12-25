@@ -295,6 +295,7 @@ def flash_mla(
     dv,
     causal,
 ):
+    logger.debug("GEMS_THEAD FLASH_MLA")
     if (
         not _force_triton_flash_mla()
         and has_aiu_tle()
