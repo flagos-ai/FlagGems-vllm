@@ -6,11 +6,10 @@ from typing import Tuple
 
 import torch
 import triton
-import triton.language as tl
 from triton.language import core
-from triton.language.extra import libdevice
 
 from flaggems_vllm import runtime
+from flaggems_vllm.utils.dynamic_bf16_quant import _dynamic_bf16_quant_kernel
 
 logger = logging.getLogger(__name__)
 
@@ -30,39 +29,8 @@ def _approximate_reciprocal(value, _semantic=None):
 
 
 @triton.jit
-def _dynamic_bf16_quant_kernel(
-    inputs,
-    codes,
-    scales,
-    input_row_stride,
-    input_col_stride,
-    WIDTH: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    cols = tl.arange(0, BLOCK)
-    valid = cols < WIDTH
-    values = tl.load(
-        inputs + row * input_row_stride + cols.to(tl.int64) * input_col_stride,
-        mask=valid,
-        other=0,
-    ).to(tl.float32)
-    maximum = tl.max(tl.abs(values), axis=0)
-
-    # Normalize subnormal denominators before taking their reciprocal.
-    adjust = tl.where(maximum < 1.1754943508222875e-38, 16777216.0, 1.0)
-    inverse = tl.where(
-        maximum > 0.0,
-        _approximate_reciprocal(maximum * adjust) * (127.0 * adjust),
-        0.0,
-    )
-    # The native converter saturates an overflowing inverse scale. Mask zero
-    # lanes before clamping so they remain zero even when other lanes saturate.
-    scaled = tl.where(values == 0.0, 0.0, values * inverse)
-    quantized = libdevice.rint(tl.minimum(127.0, tl.maximum(-127.0, scaled)))
-    scale = maximum * _approximate_reciprocal(tl.full((), 127.0, tl.float32))
-    tl.store(codes + row * WIDTH + cols, quantized.to(tl.int8), mask=valid)
-    tl.store(scales + row, scale)
+def _maca_reciprocal(value):
+    return _approximate_reciprocal(value)
 
 
 def scaled_int8_quant_dynamic_bf16(
@@ -92,6 +60,7 @@ def scaled_int8_quant_dynamic_bf16(
                 *input.stride(),
                 width,
                 triton.next_power_of_2(width),
+                RECIPROCAL=_maca_reciprocal,
                 num_warps=4 if width <= 1024 else 8,
             )
     return codes, scales

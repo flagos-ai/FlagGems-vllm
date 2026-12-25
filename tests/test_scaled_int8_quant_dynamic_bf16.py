@@ -3,8 +3,11 @@
 
 import pytest
 import torch
+import triton
+import triton.language as tl
 
 import flaggems_vllm
+from flaggems_vllm.utils.dynamic_bf16_quant import _dynamic_bf16_quant_kernel
 
 _METAX = flaggems_vllm.vendor_name == "metax" and torch.cuda.is_available()
 
@@ -127,3 +130,54 @@ def test_scaled_int8_quant_dynamic_bf16_empty_and_invalid():
 def test_scaled_int8_quant_dynamic_bf16_unsupported_backend():
     with pytest.raises(NotImplementedError, match="MetaX"):
         flaggems_vllm.scaled_int8_quant_dynamic_bf16(torch.empty((0, 256)))
+
+
+@triton.jit
+def _reference_reciprocal(value):
+    return tl.div_rn(tl.full((), 1.0, tl.float32), value)
+
+
+@pytest.mark.scaled_int8_quant_dynamic_bf16
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("metax", "nvidia")
+    or not torch.cuda.is_available(),
+    reason="requires MetaX or NVIDIA CUDA",
+)
+@pytest.mark.parametrize("width,strided", [(7, True), (256, False), (2305, True)])
+def test_dynamic_bf16_quant_portable_kernel(width, strided):
+    # Only the reciprocal is target-specific. Run the production kernel with
+    # rounded FP32 division on both GPUs, without emulating the MACA intrinsic.
+    host = torch.zeros((5, width), dtype=torch.bfloat16)
+    host[1, :7] = torch.tensor([1, -1, 0.5, -0.5, 0.25, -0.25, 0])
+    host[2, -1] = -4
+    host[2, 1] = 2
+    host[3, :3] = torch.tensor([2.0**-125, -(2.0**-128), 2.0**-129])
+    host[4, 0] = 0.75
+    host[4, -1] = -0.125
+    device = flaggems_vllm.device
+    if strided:
+        storage = torch.full((5, 2 * width + 1), 64.0, device=device, dtype=host.dtype)
+        values = storage[:, 1::2].copy_(host)
+    else:
+        values = host.to(device)
+    codes = torch.empty_like(
+        values, dtype=torch.int8, memory_format=torch.contiguous_format
+    )
+    scales = torch.empty((5, 1), dtype=torch.float32, device=device)
+    _dynamic_bf16_quant_kernel[(5,)](
+        values,
+        codes,
+        scales,
+        *values.stride(),
+        width,
+        triton.next_power_of_2(width),
+        RECIPROCAL=_reference_reciprocal,
+        num_warps=4 if width <= 1024 else 8,
+    )
+
+    peaks = host.float().abs().amax(dim=1, keepdim=True)
+    inverse = 127.0 / peaks
+    scaled = torch.where(host == 0, 0.0, host.float() * inverse)
+    expected = scaled.clamp(-127, 127).round().to(torch.int8)
+    torch.testing.assert_close(codes.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(scales.cpu(), peaks / 127.0, rtol=1e-7, atol=0)
