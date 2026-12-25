@@ -173,10 +173,12 @@ from flaggems_vllm.runtime.backend._ascend.ops.kv_rmsnorm_rope_cache import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.lightning_attention import (
     lightning_attention,
-    lightning_attention_decode,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.lightning_indexer import (
     lightning_indexer,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.linear_decode_forward import (
+    linear_decode_forward,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._ascend.ops.mamba_mixer import mamba_mixer
@@ -405,8 +407,8 @@ __all__ = [
     "kpool_state_compress",
     "kv_rmsnorm_rope_cache",
     "lightning_attention",
-    "lightning_attention_decode",
     "lightning_indexer",
+    "linear_decode_forward",
     "mamba_mixer",
     "marlin_gemm",
     "matmul_persistent",
