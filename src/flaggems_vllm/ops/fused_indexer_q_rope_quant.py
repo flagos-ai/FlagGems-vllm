@@ -317,28 +317,6 @@ def fused_indexer_q_rope_quant(
     a (values, scales) tuple (MXFP4). This matches the union type accepted
     by `SparseAttnIndexer.forward_*`.
     """
-    return _indexer_q_impl(
-        _fused_indexer_q_rope_quant_kernel,
-        positions,
-        index_q,
-        index_q_cos_sin_cache,
-        index_weights,
-        index_weights_softmax_scale,
-        index_weights_head_scale,
-        use_fp4,
-    )
-
-
-def _indexer_q_impl(
-    fp8_kernel,
-    positions,
-    index_q,
-    index_q_cos_sin_cache,
-    index_weights,
-    index_weights_softmax_scale,
-    index_weights_head_scale,
-    use_fp4,
-):
     assert positions.ndim == 1
     assert index_q.ndim == 3
     assert index_q_cos_sin_cache.ndim == 2
@@ -409,7 +387,7 @@ def _indexer_q_impl(
         ), index_weights_out
 
     index_q_fp8 = torch.empty_like(index_q, dtype=torch.float8_e4m3fn)
-    fp8_kernel[(num_tokens, num_index_q_heads)](
+    _fused_indexer_q_rope_quant_kernel[(num_tokens, num_index_q_heads)](
         positions,
         index_q,
         index_q.stride(0),

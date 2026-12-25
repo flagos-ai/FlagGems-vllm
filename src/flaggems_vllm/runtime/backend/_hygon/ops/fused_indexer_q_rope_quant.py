@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import logging
-from functools import partial
 
 import torch
 import triton
@@ -22,14 +21,16 @@ import triton.language as tl
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.fused_indexer_q_rope_quant import (
     _fused_indexer_q_rope_quant_kernel,
-    _indexer_q_impl,
+)
+from flaggems_vllm.ops.fused_indexer_q_rope_quant import (
+    fused_indexer_q_rope_quant as _generic,
 )
 from flaggems_vllm.utils import libentry, libtuner
 
 logger = logging.getLogger(__name__)
 
 # Keep the cached FP8 launch local to Hygon without changing the shared JIT kernel.
-_generic = partial(_indexer_q_impl, libentry()(_fused_indexer_q_rope_quant_kernel))
+_fp8 = libentry()(_fused_indexer_q_rope_quant_kernel)
 
 
 @triton.jit
@@ -131,9 +132,10 @@ def fused_indexer_q_rope_quant(
 ):
     """Process sixteen adjacent heads per program for long DeepSeek FP8 batches."""
     q, cache, weights = index_q, index_q_cos_sin_cache, index_weights
+    tokens = positions.numel()
     if (
         not use_fp4
-        and 512 <= (tokens := positions.numel()) < 2**18
+        and 512 <= tokens < 2**18
         and positions.ndim == 1
         and q.shape == (tokens, 64, 128)
         and weights.shape == (tokens, 64)
@@ -172,12 +174,43 @@ def fused_indexer_q_rope_quant(
                 enable_fp_fusion=False,
             )
             return out, scaled
-    return _generic(
+    if use_fp4:
+        return _generic(
+            positions,
+            q,
+            cache,
+            weights,
+            index_weights_softmax_scale,
+            index_weights_head_scale,
+            use_fp4,
+        )
+
+    # Match the generic FP8 launch contract, including non-contiguous strides.
+    assert positions.ndim == 1
+    assert q.ndim == 3
+    assert cache.ndim == 2
+    logger.debug("GEMS_HYGON FUSED_INDEXER_Q_ROPE_QUANT fallback")
+    _, heads, dim = q.shape
+    scaled = torch.empty_like(weights, dtype=torch.float32)
+    out = torch.empty_like(q, dtype=torch.float8_e4m3fn)
+    _fp8[(tokens, heads)](
         positions,
         q,
+        q.stride(0),
+        q.stride(1),
         cache,
+        cache.stride(0),
+        cache.size(-1) // 2,
+        out,
+        out.stride(0),
+        out.stride(1),
+        dim,
         weights,
+        weights.stride(0),
         index_weights_softmax_scale,
         index_weights_head_scale,
-        use_fp4,
+        scaled,
+        scaled.stride(0),
+        num_warps=1,
     )
+    return out, scaled

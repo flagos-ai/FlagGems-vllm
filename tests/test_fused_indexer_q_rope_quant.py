@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import pytest
 import torch
 
@@ -178,20 +180,7 @@ def test_fused_indexer_q_rope_quant(num_tokens, cache_dtype, use_fp4):
 @pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="Hygon dispatch")
 @pytest.mark.parametrize("tokens", [64, 511, 512, 513, 1024, 4096])
 @pytest.mark.parametrize("cache_dtype", [torch.float32, torch.bfloat16])
-def test_hygon_indexer_q(tokens, cache_dtype, monkeypatch):
-    import importlib
-
-    backend = importlib.import_module(
-        "flaggems_vllm.runtime.backend._hygon.ops.fused_indexer_q_rope_quant"
-    )
-    calls = []
-    generic = backend._generic
-
-    def fallback(*args):
-        calls.append(True)
-        return generic(*args)
-
-    monkeypatch.setattr(backend, "_generic", fallback)
+def test_hygon_indexer_q(tokens, cache_dtype, caplog):
     device = flaggems_vllm.device
     arch = torch.cuda.get_device_properties(
         torch.cuda.current_device()
@@ -208,10 +197,14 @@ def test_hygon_indexer_q(tokens, cache_dtype, monkeypatch):
     expected, scaled = _reference_fp8(
         _rotate_tail_gptj(q, positions, cache), weights, sm, hs
     )
+    caplog.set_level(logging.DEBUG, logger="flaggems_vllm")
     out, actual = flaggems_vllm.fused_indexer_q_rope_quant(
         positions, q, cache, weights, sm, hs
     )
-    assert bool(calls) == (tokens < 512 or arch not in ("gfx936", "gfx938"))
+    expected_log = "GEMS_HYGON FUSED_INDEXER_Q_ROPE_QUANT"
+    if tokens < 512 or arch not in ("gfx936", "gfx938"):
+        expected_log += " fallback"
+    assert expected_log in caplog.messages
     assert out.dtype == torch.float8_e4m3fn
     assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8))
     torch.testing.assert_close(actual, scaled, rtol=0, atol=0)
