@@ -95,7 +95,7 @@ For more examples (such as `moe_align_block_size`, `flash_attention_forward`, an
 
 ## Documentation
 
-See the [operator benchmark results](./FlagGems-vllm-performance.md) in the repository root.
+See [`FlagGems-vllm-performance.md`](./FlagGems-vllm-performance.md) in the repository root for operator benchmark results.
 
 Comprehensive documentation is available in the [docs](docs/) directory:
 
