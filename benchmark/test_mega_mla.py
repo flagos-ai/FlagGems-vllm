@@ -28,12 +28,19 @@ import os
 
 import pytest
 import torch
-import torch_npu  # noqa: F401
 
 import flaggems_vllm
 
-from . import base
-from .conftest import TEST_RESULTS
+if flaggems_vllm.vendor_name == "enflame":
+    pytest.skip(
+        "mega_mla benchmark requires Ascend torch_npu",
+        allow_module_level=True,
+    )
+
+import torch_npu  # noqa: E402,F401
+
+from . import base  # noqa: E402
+from .conftest import TEST_RESULTS  # noqa: E402
 
 HEAD_DIM = 512
 HIDDEN_DIM = 5120

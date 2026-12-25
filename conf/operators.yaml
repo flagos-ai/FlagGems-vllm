@@ -182,6 +182,19 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: bf16_paged_mqa_prefill_logits
+  description: Weighted BF16 paged MQA logits with per-query start and end
+    bounds and whole-page skipping on MetaX C550.
+  for:
+  - bf16_paged_mqa_prefill_logits
+  labels:
+  - fused
+  - Attention
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: bincount
   description: Count the frequency of each value in an array of non-negative integers.
   for:
@@ -289,10 +302,11 @@ ops:
   stages:
   - beta: '0.3'
 - id: chunk_gated_delta_rule_fwd
-  description: 'The forward case for `ChunkGatedDeltaRuleFunction` with Flash Linear
-    Attention (FLA).
-
-    '
+  description: |
+    The forward case for `ChunkGatedDeltaRuleFunction` with Flash Linear
+    Attention (FLA). On Hygon DCU (gfx936), uses a pure-Triton register-level
+    Block-Schur inverse, high-bandwidth W/U recomputation, and adaptive-BV
+    fused state/output tail with native FLA fallback for non-specialized shapes.
   for:
   - chunk_gated_delta_rule_fwd
   labels:
@@ -365,6 +379,22 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
+- id: chunk_gla_fwd_o_gk
+  description: |
+    Computes chunked output o = (q * scale * exp2(g)) @ h^T + tril(A) @ v for
+    Kimi Delta Attention (KDA) linear attention forward pass.
+  for:
+    - vllm.model_executor.layers.fla.ops.kda.chunk_gla_fwd_o_gk
+    - vllm.models.glm5next.nvidia.ops.third_party.kda.kernels.chunk_gla_fwd_o_gk
+    - vllm_ascend.ops.triton.kda.kda.chunk_gla_fwd_o_gk
+  labels:
+    - fused
+    - FLA
+    - vLLM
+  kind:
+    - Attention
+  stages:
+    - beta: '0.4'
 - id: chunk_kda
   description: 'Kimi Delta Attention (KDA) prefill for vLLM inference, with sequence-first
 
@@ -419,6 +449,17 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: chunk_kda_fwd_intra
+  description: KDA pre-WY causal QK scores and triangular inverse from cumulative log2 gates.
+  for:
+  - vllm.models.kimi_k3.nvidia.ops.third_party.kda.chunk_intra.chunk_kda_fwd_intra
+  labels:
+  - fused
+  - FLA
+  kind:
+  - Attention
+  stages:
+  - beta: '0.4.0'
 - id: chunk_kda_fwd_intra_token_parallel
   description: 'Forward-only token-parallel diagonal sub-blocks for Kimi Delta Attention.
 
@@ -857,6 +898,24 @@ ops:
   - Indexing
   stages:
   - beta: '0.3'
+- id: flash_attention_bsnd
+  description: 'Ascend BSND FlashAttention with pure Triton/TLE and custom CANN TLE
+    raw implementations (pure_tle, cann_fp32, cann_fp16_bm256).
+
+    Supports BF16/FP16, GQA, head_dim=128, non-causal and bottom-right causal
+    masking, optional per-head learnable_sink, and optional FP32 LSE output.
+    '
+  for:
+  - torch_npu.npu_fused_infer_attention_score_v2
+  labels:
+  - fused
+  - vLLM
+  - Ascend
+  - NoCPU
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '0.4.0'
 - id: flash_attention_forward
   description: Forward pass of FlashAttention computing scaled dot-product attention.
   for:
@@ -953,6 +1012,19 @@ ops:
   for:
   - flash_mla_sparse_fwd_w8a8
   - flash_mla_sparse_fwd_w8a8_int8
+  labels:
+  - fused
+  - Attention
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
+- id: flash_mla_sparse_spatial_prefill
+  description: BF16 paged sparse MLA prefill with a token union across four
+    queries and per-query TopK multiplicity on MetaX C550.
+  for:
+  - flash_mla_sparse_spatial_prefill
   labels:
   - fused
   - Attention
@@ -1245,18 +1317,18 @@ ops:
   stages:
   - beta: '5.4'
 - id: fused_kda_gate
-  description: 'KDA gate activation: softplus with the configured beta and threshold,
-    optional lower bound, scaled by the per-head A_log table and accumulated into
-    the supplied g_bias buffer. '
+  description: KDA gate activation with optional bias, softplus, and bounded sigmoid.
   for:
+  - fused_kda_gate
   - vllm.model_executor.layers.fla.ops.kda.fused_kda_gate
+  - vllm.models.glm5next.nvidia.ops.third_party.kda.kernels.fused_kda_gate
   labels:
   - fused
-  - FLA
+  - vLLM
   kind:
-  - Attention
+  - NeuralNetwork
   stages:
-  - alpha: '5.4'
+  - beta: '0.4'
 - id: fused_kda_gate_beta
   description: 'KDA gate and beta activation in one pass: softplus gate scaled by
     A_log plus the sigmoid of the raw beta logits, both written as FP32 tensors for
@@ -1748,13 +1820,11 @@ ops:
   - alpha: '5.4'
 - id: gather_kda_state
   description: |
-    Gathers KDA recurrent states from the paged cache into the [N, H, K, V]
-    layout expected by the AscendC chunk operator, zeroing slots without an
-    initial state, with the transpose folded into a single kernel.
-    Targeted at vllm-ascend versions earlier than 0.30.0. When it is later
-    than 0.30.0, the upstream has implemented its own Triton kernel.
+    Gathers selected KDA/Mamba recurrent-state rows from a paged cache [N, *S]
+    into a contiguous [B, *S] tensor matching vllm-ascend v0.32.0rc1
+    gather_initial_states, zeroing fresh sequences without reading cache rows.
   for:
-    - torch chain (gather -> clear_ssm_states -> transpose-copy)
+    - vllm-ascend gather_initial_states (Ascend) / PyTorch index_select+where (Hygon)
   labels:
     - fused
     - FLA
@@ -1902,6 +1972,20 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: get_mla_metadata
+  description: Build FlashMLA-compatible decode tile scheduler metadata and split
+    counts from per-request KV lengths.
+  for:
+  - get_mla_metadata
+  labels:
+  - fused
+  - Attention
+  - MLA
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: get_num_sampled_and_rejected
   description: Update sampled and rejected token counts per request.
   for:
@@ -1912,6 +1996,19 @@ ops:
   - Sampling
   stages:
   - beta: '0.3'
+- id: gptq_shuffle
+  description: |
+    In-place GPTQ packed-weight column shuffle matching vLLM's
+    torch.ops._C.gptq_shuffle for 2/3/4/8-bit weights (8-bit is the identity).
+  for:
+  - _C.gptq_shuffle
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: group_list_cumsum
   description: 'Computes expert token-count offsets (cumsum) for expert-parallel MoE
 
@@ -1949,6 +2046,27 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '0.3'
+- id: grouped_matmul
+  description: Grouped matrix multiplication of consecutive row groups for Ascend
+    and Hygon. X is [M, K] and holds the rows of G groups one after another, Weight
+    is [G, K, N] (or [G, N, K] when trans_weight=True), and row group i is multiplied
+    by Weight[i] into the same rows of the [M, N] output. FP16/BF16 inputs with FP32
+    accumulation; the group list is int32 or int64 and holds cumulative row boundaries
+    or row counts. One persistent kernel per call, never one launch per group. Ascend
+    (default v1 with TLE/CANN compile_hint fallback) and Hygon (default v0) backends
+    expose flaggems_vllm.grouped_matmul with v0 (plain Triton), v1 (FlagTree TLE),
+    and v2 (reserved), selected by GET_FLAGGEMS_VERSION.
+  for:
+  - torch.nn.functional.grouped_mm
+  - npu_grouped_matmul
+  labels:
+  - TLE
+  - MoE
+  - vLLM
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.5'
 - id: grouped_topk
   description: 'A specialized routing mechanism used in Mixture-of-Experts (MoE) models
     (like DeepSeek-V3/R1)
@@ -2289,6 +2407,17 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
+- id: lightning_attention
+  description: MiniMax causal linear attention prefill with FP32 KV snapshots every 256 tokens.
+  for:
+  - vllm.model_executor.layers.lightning_attn.lightning_attention
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.5'
 - id: lightning_indexer
   description: 'Triton/TLE TND Lightning Indexer for Ascend and Hygon, aligned
 
@@ -2310,6 +2439,17 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
+- id: linear_decode_forward
+  description: MiniMax single-token decode with in-place updates to the selected KV cache slots.
+  for:
+  - vllm.model_executor.layers.lightning_attn.linear_decode_forward_triton
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.5'
 - id: lora_expand
   description: Project grouped token rows through per-adapter LoRA B weights into output slices.
   for:
@@ -2451,8 +2591,9 @@ ops:
     - alpha: '5.5'
 - id: megagate
   description: |
-    Hopper TLE fusion of the BF16 router projection and model-specific
-    DeepSeek/Qwen top-k routing in one eager kernel launch.
+    Fuses BF16 router projection and model-specific DeepSeek/Qwen top-k
+    routing in one kernel launch on NVIDIA Hopper (TLE) and Moore Threads
+    MP31 (TLE).
   for:
     - None
   labels:
@@ -2468,12 +2609,13 @@ ops:
     - alpha: '5.4'
 - id: megamhc
   description: |
-    Single-kernel MegaMHC for DeepSeek-V4-Flash Normal BF16 on NVIDIA
-    Hopper (TLE) and Hygon gfx936 (FlagTree Triton). Fuses mHC post,
-    projection, pre-mix, Sinkhorn, and weighted RMSNorm.
+    BF16 MegaMHC for the DeepSeek-V4-Flash Normal post-to-pre path on
+    NVIDIA Hopper, Hygon gfx936, MThreads MP31, and T-Head PPU. Fuses mHC post,
+    projection, pre-mix, Sinkhorn, and optional weighted RMSNorm.
   for:
     - vllm.model_executor.kernels.mhc.mhc_fused_post_pre_tilelang
     - vllm.model_executor.layers.mhc.MHCFusedPostPreOp
+    - vllm_musa.deepseek_v4_mhc.mhc_fused_post_pre_musa
   labels:
     - fused
     - TLE
@@ -2517,7 +2659,7 @@ ops:
 - id: megapreattention
   description: >-
     BF16 tensor-parallel AllGather and gated QKV projection with Gemma
-    RMSNorm, interleaved MRoPE, and in-place paged KV insertion on PPU.
+    RMSNorm, interleaved MRoPE, and in-place paged KV insertion on PPU and MUSA.
   for:
   - None
   labels:
@@ -2660,6 +2802,20 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '0.4.0'
+- id: mla_prefill
+  description: Multi-head Latent Attention prefill over ragged batches with distinct
+    qk and v head dimensions.
+  for:
+  - mla_prefill
+  labels:
+  - fused
+  - Attention
+  - MLA
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: moe_align_block_size
   description: Aligns token distribution across experts to the requested block size.
   for:
@@ -2889,6 +3045,20 @@ ops:
   - Math
   stages:
   - stable: '2.2'
+- id: muse_spark_mul_tanh_soft_cap
+  description: |
+    Computes soft_cap_temp * tanh(input * multiplier / soft_cap_temp) in fp32
+    with a fused kernel, matching vLLM's
+    torch.ops._C.muse_spark_mul_tanh_soft_cap.
+  for:
+  - _C.muse_spark_mul_tanh_soft_cap
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: mv
   description: Performs a matrix-vector product of the matrix `input` and the vector
     `vec`.
@@ -2900,6 +3070,19 @@ ops:
   - BLAS
   stages:
   - stable: '2.0'
+- id: ngram_compute_n_gram_ids
+  description: |
+    Compute concatenated (offset) n-gram embedding ids for ragged prefill
+    batches, matching vLLM's torch.ops._C.ngram_compute_n_gram_ids.
+  for:
+  - _C.ngram_compute_n_gram_ids
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: outer
   description: 'Computes outer product of self and the input vector.
 
@@ -2962,6 +3145,18 @@ ops:
   - Attention
   stages:
   - beta: '3.0'
+- id: paged_kv_block_gather_packed
+  description: Gather a packed token window of BF16 indexer keys directly
+    from a paged KV cache on MetaX.
+  for:
+  - paged attention indexer prefill
+  labels:
+  - fused
+  - attention
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.4'
 - id: paged_scatter_triton
   description: 'Scatters token rows into paged caches by slot index in a single kernel,
 
@@ -3321,6 +3516,20 @@ ops:
   - Attention
   stages:
   - alpha: '0.3'
+- id: rms_norm_dynamic_per_token_quant
+  description: Fused RMSNorm, optional residual add, and dynamic per-token FP8 or
+    INT8 quantization matching vLLM's native kernel. The residual is updated in
+    place; each token gets one fp32 scale.
+  for:
+  - torch.ops._C.rms_norm_dynamic_per_token_quant
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  - Quantization
+  stages:
+  - beta: '0.4.0'
 - id: run_kda_projection_overlap
   description: |
     Kimi-K3 TP8 decode input projections on NVIDIA SM90, T-Head PPU, MThreads MUSA, MetaX, Hygon and Ascend, vLLM 0.32.0.
@@ -3443,13 +3652,11 @@ ops:
     - alpha: '5.4'
 - id: scatter_kda_state
   description: |
-    Scatters the [N, H, K, V] KDA recurrent-state output of the AscendC
-    chunk operator back into the paged [H, V, K] cache layout with the
-    transpose and dtype cast folded into a single kernel.
-    Targeted at vllm-ascend versions earlier than 0.30.0. When it is later
-    than 0.30.0, the upstream use the native op npu_scatter_nd_update_.
+    Scatters [B, *S] KDA/Mamba recurrent states in place into a paged [N, *S]
+    cache matching vllm-ascend scatter_states (torch_npu.npu_scatter_nd_update_),
+    preserving padded row strides and storage offsets without copying the pool.
   for:
-    - torch chain (transpose -> contiguous -> cast -> index_put)
+    - torch_npu.npu_scatter_nd_update_ (Ascend) / PyTorch index_copy_ (Hygon)
   labels:
     - fused
     - FLA
@@ -3491,6 +3698,19 @@ ops:
   - Activation
   stages:
   - stable: '2.0'
+- id: silu_and_mul_dynamic_int8_quant
+  description: Fuse BF16 SwiGLU and symmetric per-token INT8 quantization on MetaX.
+  for:
+  - silu_and_mul
+  - dynamic_scaled_int8_quant
+  labels:
+  - fused
+  - vLLM
+  - Quantization
+  kind:
+  - Quantization
+  stages:
+  - beta: '0.4.0'
 - id: silu_and_mul_out
   description: A variant of `silu_and_mul` with an extra `out` argument.
   for:
@@ -3626,17 +3846,16 @@ ops:
   - beta: '5.3'
 - id: sparse_flash_attention
   description: 'Ascend shared-KV MLA with the vLLM-Ascend SFA interface and tuple
-    outputs.
-
-    FP16/BF16, BSND/TND and paged caches, block sparsity and right-down causal
-
-    masking; dimensions 512+64. value must alias key; forward inference only.
-
-    '
+    outputs. Supports a three-stage TLE Cube/Vector pipeline and a pure Triton
+    implementation. FP16/BF16, BSND/TND and paged caches, block sparsity and
+    right-down causal masking, dimensions 512+64 or 512 with both RoPE tensors
+    omitted. NoPE uses the strided Triton path. Value must alias key.
+    Forward inference only.'
   for:
   - _C_ascend.npu_sparse_flash_attention
   labels:
   - fused
+  - TLE
   - vLLM
   - Ascend
   kind:
@@ -3761,24 +3980,17 @@ ops:
   stages:
   - beta: '5.3'
 - id: top_k_top_p
-  description: 'Per-row top-k / top-p filtering of [batch, vocab] sampling logits:
-    masked
-
+  description: |
+    Per-row top-k / top-p filtering of [batch, vocab] sampling logits: masked
     positions become -inf and kept positions keep their logit values.
-
     Returns a new tensor and preserves the input. The shared argument order
-
     is (logits, p=None, k=None). Ascend uses sorted top-L candidates; MetaX
-
     uses single-row integer-key tile/merge sorting and batched counting/radix
-
-    sorting for contiguous FP32 with batch <= 64 and vocab <= 262144.
-
-    Ascend launch overrides remain
-
-    backend-specific.
-
-    '
+    sorting for contiguous FP32 with batch <= 64 and vocab <= 262144; Hygon
+    uses single-CTA on-chip filtering for N <= 4096, pigeonhole tile-max
+    pruning for small K, zero-exp 1D histogram + 32-bit snapped binary search
+    for medium K up to 2048, and sorting-free exact threshold search for
+    top-p only. Optional launch overrides remain backend-specific.
   for:
   - torch_npu.npu_top_k_top_p
   labels:
@@ -3978,6 +4190,22 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: vocab_parallel_embedding
+  description: |
+    Gather the embedding rows owned by the current tensor-parallel rank and
+    write zero rows for tokens owned by other ranks, matching vLLM's
+    vocab_parallel_embedding operator. Includes a MetaX C550 tiled
+    implementation of the public operator.
+  for:
+  - _C.vocab_parallel_embedding
+  - vllm.model_executor.layers.vocab_parallel_embedding.VocabParallelEmbedding
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: w8a8_block_matmul
   description: Matrix multiplication with block-wise scaled INT8 or FP8 activations
     and weights.
