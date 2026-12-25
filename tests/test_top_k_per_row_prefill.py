@@ -212,14 +212,14 @@ def test_top_k_per_row_prefill_narrow_band(num_rows, vocab_size, top_k, width):
     ), f"FAIL: num_rows={num_rows}, vocab_size={vocab_size}, top_k={top_k}, band={width}"
 
 
-_ENFLAME_OR_METAX = pytest.mark.skipif(
+_SKIP_NEGATIVE_INFINITY_MASK_TESTS = pytest.mark.skipif(
     flaggems_vllm.vendor_name not in ("enflame", "metax"),
     reason="requires Enflame or MetaX",
 )
 
 
 @pytest.mark.top_k_per_row_prefill
-@_ENFLAME_OR_METAX
+@_SKIP_NEGATIVE_INFINITY_MASK_TESTS
 @pytest.mark.parametrize("column_stride", [1, 2])
 def test_prefill_masks_only_selected_negative_infinity(column_stride):
     prefill = flaggems_vllm.top_k_per_row_prefill
@@ -260,7 +260,7 @@ def test_prefill_masks_only_selected_negative_infinity(column_stride):
 
 
 @pytest.mark.top_k_per_row_prefill
-@_ENFLAME_OR_METAX
+@_SKIP_NEGATIVE_INFINITY_MASK_TESTS
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph required")
 def test_prefill_negative_infinity_mask_graph_replay():
     prefill = flaggems_vllm.top_k_per_row_prefill

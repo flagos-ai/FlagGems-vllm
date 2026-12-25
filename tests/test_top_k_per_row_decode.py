@@ -200,14 +200,14 @@ def test_topk_greater_than_row_len():
     assert check_topk_values_match(logits, indices, indices_ref, top_k)
 
 
-_ENFLAME_OR_METAX = pytest.mark.skipif(
+_SKIP_NEGATIVE_INFINITY_MASK_TESTS = pytest.mark.skipif(
     flaggems_vllm.vendor_name not in ("enflame", "metax"),
     reason="requires Enflame or MetaX",
 )
 
 
 @pytest.mark.top_k_per_row_decode
-@_ENFLAME_OR_METAX
+@_SKIP_NEGATIVE_INFINITY_MASK_TESTS
 @pytest.mark.parametrize("column_stride", [1, 2])
 def test_decode_masks_selected_negative_infinity(column_stride):
     decode = flaggems_vllm.top_k_per_row_decode
@@ -241,7 +241,7 @@ def test_decode_masks_selected_negative_infinity(column_stride):
 
 
 @pytest.mark.top_k_per_row_decode
-@_ENFLAME_OR_METAX
+@_SKIP_NEGATIVE_INFINITY_MASK_TESTS
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph required")
 def test_decode_negative_infinity_mask_graph_replay():
     decode = flaggems_vllm.top_k_per_row_decode
