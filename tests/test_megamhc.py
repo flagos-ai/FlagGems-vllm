@@ -2870,13 +2870,11 @@ def test_megamhc_metax_eager(metax_megamhc_op, tokens):
 
 
 def test_megamhc_metax_entry(metax_megamhc_op):
-    from flaggems_vllm.runtime.backend._metax.ops.megamhc import (
-        mega_mhc,
-        mega_mhc_prepare,
-    )
+    from flaggems_vllm.runtime.backend import get_ops
 
-    assert metax_megamhc_op is mega_mhc
-    assert flaggems_vllm.mega_mhc_prepare is mega_mhc_prepare
+    registered = dict(get_ops(flaggems_vllm.vendor_name))
+    assert metax_megamhc_op is registered["mega_mhc"]
+    assert flaggems_vllm.mega_mhc_prepare is registered["mega_mhc_prepare"]
 
 
 def test_megamhc_metax_empty(metax_megamhc_op):
@@ -2899,8 +2897,7 @@ def test_megamhc_metax_empty(metax_megamhc_op):
 def test_megamhc_metax_coop_counter_crosses_int32_boundary(
     metax_megamhc_op, monkeypatch
 ):
-    from flaggems_vllm.runtime.backend._metax.mega.megamhc import api
-
+    api = sys.modules[metax_megamhc_op.__module__]
     inputs = make_metax_inputs(1)
     block_m, splits, _, _ = api._plan(1)
     device = inputs[0].device
@@ -2930,8 +2927,7 @@ def test_megamhc_metax_coop_counter_crosses_int32_boundary(
 def test_megamhc_metax_rounds_before_rmsnorm(
     metax_megamhc_op, monkeypatch, splits, cooperative
 ):
-    from flaggems_vllm.runtime.backend._metax.mega.megamhc import api
-
+    api = sys.modules[metax_megamhc_op.__module__]
     monkeypatch.setattr(api, "_plan", lambda _: (16, splits, 128, 4))
     monkeypatch.setattr(api, "COOP_ENV", cooperative)
     inputs = make_metax_inputs(1)
