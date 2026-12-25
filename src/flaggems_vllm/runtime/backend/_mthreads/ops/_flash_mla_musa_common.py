@@ -85,7 +85,6 @@ _BF16_VEC_OPTS = {
     "local_max_vector_width": 4,
     "canonicalize_lane_shuffles": True,
     "mp31_vector_arithmetic": True,
-    # Scoped per-kernel after #1434 removed the process-wide env default.
     "enable_llc_opt": True,
 }
 

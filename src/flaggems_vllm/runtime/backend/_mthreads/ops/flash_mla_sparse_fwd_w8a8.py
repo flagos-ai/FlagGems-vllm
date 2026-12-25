@@ -6388,9 +6388,13 @@ def prepare_mixed_v32(
     *,
     loader_scale_check=None,
     tokens=None,
-    sm_count=60,
+    sm_count=None,
 ):
     rows, topk = inputs[0].shape[0], inputs[-1].shape[-1]
+    if sm_count is None:
+        sm_count = runtime.torch_device_fn.get_device_properties(
+            inputs[0].device
+        ).multi_processor_count
     plan = plan_mixed_v32(rows, topk, sm_count)
     if plan is None:
         return None
