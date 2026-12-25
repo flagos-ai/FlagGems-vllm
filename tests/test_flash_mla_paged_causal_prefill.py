@@ -2,16 +2,40 @@
 # Copyright 2026 FlagOS Contributors
 
 import math
+from inspect import getmodule
 
 import pytest
 import torch
 
 import flaggems_vllm
-from flaggems_vllm import flash_mla_paged_causal_prefill
 
 pytestmark = pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "metax", reason="requires a MetaX device"
+    flaggems_vllm.vendor_name not in ("metax", "nvidia")
+    or not torch.cuda.is_available(),
+    reason="requires MetaX or NVIDIA CUDA",
 )
+
+
+@pytest.fixture
+def prefill():
+    op = flaggems_vllm.flash_mla_paged_causal_prefill
+    if flaggems_vllm.vendor_name == "metax":
+        return op
+    if torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("BF16 dot requires SM80 or newer")
+    # NVIDIA exercises the same validation, launch and kernel as MetaX.
+    # Keep the vendor restriction on the public entry point independently tested.
+    return getmodule(op)._paged_causal_prefill
+
+
+@pytest.mark.flash_mla_paged_causal_prefill
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "nvidia", reason="NVIDIA API guard")
+def test_flash_mla_paged_causal_prefill_public_guard():
+    args = tuple(_copy_to_device(t) for t in _fixture(False))
+    with pytest.raises(NotImplementedError, match="MetaX"):
+        flaggems_vllm.flash_mla_paged_causal_prefill(
+            *args, 1 / math.sqrt(576), max_context_len=193
+        )
 
 
 def _reference(q, kv, table, query_requests, ends, scale, sink):
@@ -75,7 +99,7 @@ def _fixture(flat_cache):
 @pytest.mark.flash_mla_paged_causal_prefill
 @pytest.mark.parametrize("flat_cache", (False, True))
 @pytest.mark.parametrize("with_sink", (False, True))
-def test_flash_mla_paged_causal_prefill(flat_cache, with_sink):
+def test_flash_mla_paged_causal_prefill(prefill, flat_cache, with_sink):
     inputs = _fixture(flat_cache)
     q, kv, table, _, _, end = inputs
     sink = None
@@ -84,7 +108,7 @@ def test_flash_mla_paged_causal_prefill(flat_cache, with_sink):
     device_sink = _copy_to_device(sink) if sink is not None else None
     device_inputs = tuple(_copy_to_device(tensor) for tensor in inputs)
 
-    actual = flash_mla_paged_causal_prefill(
+    actual = prefill(
         *device_inputs, 1 / math.sqrt(576), max_context_len=193, attn_sink=device_sink
     )
     expected = _reference(
@@ -94,7 +118,7 @@ def test_flash_mla_paged_causal_prefill(flat_cache, with_sink):
 
 
 @pytest.mark.flash_mla_paged_causal_prefill
-def test_flash_mla_paged_causal_prefill_context_limit():
+def test_flash_mla_paged_causal_prefill_context_limit(prefill):
     generator = torch.Generator().manual_seed(10)
     q = (torch.randn((2, 8, 576), generator=generator) * 0.5).bfloat16()
     kv = (torch.randn((32, 64, 1, 576), generator=generator) * 0.5).bfloat16()
@@ -104,17 +128,17 @@ def test_flash_mla_paged_causal_prefill_context_limit():
     end = torch.tensor([2047, 2048], dtype=torch.int32)
     scale = 1 / math.sqrt(576)
     args = tuple(_copy_to_device(t) for t in (q, kv, table, requests, queries, end))
-    actual = flash_mla_paged_causal_prefill(*args, scale, max_context_len=2048)
+    actual = prefill(*args, scale, max_context_len=2048)
     _check(actual, _reference(q, kv, table, [0, 0], end, scale, None))
 
 
 @pytest.mark.flash_mla_paged_causal_prefill
-def test_flash_mla_paged_causal_prefill_empty_and_invalid_metadata():
+def test_flash_mla_paged_causal_prefill_empty_and_invalid_metadata(prefill):
     args = tuple(_copy_to_device(t) for t in _fixture(False))
     q, kv, table, requests, queries, end = args
     scale = 1 / math.sqrt(576)
     with pytest.raises(ValueError, match="max_context_len"):
-        flash_mla_paged_causal_prefill(*args, scale, max_context_len=2049)
+        prefill(*args, scale, max_context_len=2049)
     for invalid_scale in (
         torch.tensor(scale, device=q.device),
         float("nan"),
@@ -124,9 +148,9 @@ def test_flash_mla_paged_causal_prefill_empty_and_invalid_metadata():
         0,
     ):
         with pytest.raises(ValueError, match="sm_scale"):
-            flash_mla_paged_causal_prefill(*args, invalid_scale, max_context_len=193)
+            prefill(*args, invalid_scale, max_context_len=193)
     with pytest.raises(ValueError, match="pack_requests"):
-        flash_mla_paged_causal_prefill(
+        prefill(
             q,
             kv,
             table,
@@ -137,11 +161,11 @@ def test_flash_mla_paged_causal_prefill_empty_and_invalid_metadata():
             max_context_len=193,
         )
     with pytest.raises(ValueError, match="cover"):
-        flash_mla_paged_causal_prefill(
+        prefill(
             q, kv, table, requests[:1], queries[:1], end, scale, max_context_len=193
         )
 
-    out = flash_mla_paged_causal_prefill(
+    out = prefill(
         q[:0],
         kv,
         table[:0],
@@ -160,22 +184,20 @@ def test_flash_mla_paged_causal_prefill_empty_and_invalid_metadata():
         aliased_stat,
     )
     with pytest.raises(ValueError, match="overlap"):
-        flash_mla_paged_causal_prefill(*args, scale, max_context_len=193, out=out)
+        prefill(*args, scale, max_context_len=193, out=out)
 
 
 @pytest.mark.flash_mla_paged_causal_prefill
-def test_flash_mla_paged_causal_prefill_graph_replay():
+def test_flash_mla_paged_causal_prefill_graph_replay(prefill):
     inputs = _fixture(False)
     q, kv, table, _, _, end = inputs
     args = tuple(_copy_to_device(t) for t in inputs)
     scale = 1 / math.sqrt(576)
-    out = flash_mla_paged_causal_prefill(*args, scale, max_context_len=193)
+    out = prefill(*args, scale, max_context_len=193)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        returned = flash_mla_paged_causal_prefill(
-            *args, scale, max_context_len=193, out=out
-        )
+        returned = prefill(*args, scale, max_context_len=193, out=out)
     assert returned is out
     end[1] = 17
     args[-1].copy_(end)

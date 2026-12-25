@@ -230,6 +230,34 @@ def flash_mla_paged_causal_prefill(
     logger.debug("GEMS FLASH_MLA_PAGED_CAUSAL_PREFILL")
     if runtime.device.vendor_name != "metax" or q.device.type != "cuda":
         raise NotImplementedError("paged causal MLA prefill requires a MetaX device")
+    return _paged_causal_prefill(
+        q,
+        kv_cache,
+        block_table,
+        pack_requests,
+        pack_queries,
+        causal_end,
+        sm_scale,
+        max_context_len=max_context_len,
+        attn_sink=attn_sink,
+        out=out,
+    )
+
+
+def _paged_causal_prefill(
+    q,
+    kv_cache,
+    block_table,
+    pack_requests,
+    pack_queries,
+    causal_end,
+    sm_scale,
+    *,
+    max_context_len,
+    attn_sink=None,
+    out=None,
+):
+    """Validate the tensors and launch the shared BF16 Triton kernel."""
     if (
         q.ndim != 3
         or q.shape[1:] != (_NUM_HEADS, _KEY_DIM)
