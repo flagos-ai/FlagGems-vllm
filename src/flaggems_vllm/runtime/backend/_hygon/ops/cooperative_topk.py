@@ -16,6 +16,8 @@ That remainder uses a separate tiny tile rather than an extra full tile in
 all partitions. Otherwise the original ceiling-sized partitioning is retained.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
@@ -24,6 +26,9 @@ from flaggems_vllm import runtime
 from flaggems_vllm.ops.cooperative_topk import _cooperative_topk_impl, _ordered_key
 from flaggems_vllm.utils import libentry, libtuner
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
+
+logger = logging.getLogger(__name__)
+
 
 if has_triton_tle(3, 6, 0):
     try:
@@ -905,6 +910,7 @@ def _cooperative_topk_wide(logits, lengths, output, workspace, k, max_seq_len):
 def cooperative_topk(logits, lengths, output, workspace, k, max_seq_len):
     # Read shape only after establishing that it is a rank-two tensor;
     # the shared entry remains responsible for all argument validation.
+    logger.debug("GEMS_HYGON COOPERATIVE_TOPK")
     use_bracket = (
         _HAS_TLE
         and isinstance(logits, torch.Tensor)
