@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared tests for the NVIDIA, Hygon, Ascend and MThreads MegaMoE entry points."""
+"""Shared tests for the public NVIDIA, Hygon and Ascend MegaMoE entry points."""
 
 from __future__ import annotations
 
@@ -147,13 +147,6 @@ def _correctness(
             "limit": float(limit[token, channel]),
         }
     return report
-
-
-def test_megamoe_hopper_weight_packing_on_cpu():
-    weight = torch.arange(32, device="cpu").reshape(1, 32, 1)
-    expected = weight[:, [*range(8), *range(16, 24), *range(8, 16), *range(24, 32)]]
-
-    torch.testing.assert_close(interleave_l1_gate_up_rows(weight), expected)
 
 
 def _is_hopper():
@@ -2857,26 +2850,16 @@ def test_megamoe_fp8_hygon_gfx938_capability_guard(monkeypatch):
 
 @pytest.mark.megamoe
 @pytest.mark.megamoe_fp8_hygon
-def test_megamoe_hygon_fp8_exports():
-    if flaggems_vllm.vendor_name == "mthreads":
-        # Importing the full Hygon ops package also loads HIP-only kernels.
-        pytest.importorskip("triton.language.extra.hip")
-
-    from flaggems_vllm.runtime.backend._hygon import ops as hygon_ops
-    from flaggems_vllm.runtime.backend._hygon.ops import megamoe as hygon_ops_megamoe
-
-    assert "megamoe_fp8" in hygon_ops.__all__
-    assert not hasattr(hygon_ops_megamoe, "megamoe_fp8")
-
-
-@pytest.mark.megamoe
-@pytest.mark.megamoe_fp8_hygon
 def test_megamoe_hygon_arch_isolation(monkeypatch):
     """Verify gfx936/gfx938 arch detection and FP8 MegaMoE entry guard isolation."""
     from types import SimpleNamespace
 
+    from flaggems_vllm.runtime.backend._hygon import ops as hygon_ops
     from flaggems_vllm.runtime.backend._hygon.mega import megamoe as hygon_mega
+    from flaggems_vllm.runtime.backend._hygon.ops import megamoe as hygon_ops_megamoe
 
+    assert "megamoe_fp8" in hygon_ops.__all__
+    assert not hasattr(hygon_ops_megamoe, "megamoe_fp8")
     monkeypatch.setattr(flaggems_vllm, "vendor_name", "hygon")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared multi-rank MegaMoE benchmark for NVIDIA, Hygon, Ascend and MThreads.
+"""Shared multi-rank MegaMoE benchmark for NVIDIA, Hygon and Ascend backends.
 
 The NVIDIA worker owns distributed/NVSHMEM setup and input prepacking.  The
 Hygon worker owns the corresponding DUSHMEM lifecycle and may also compare the
@@ -43,8 +43,8 @@ Add ``--compare-vllm-eager --repeats 5`` to measure the operator and the
 included vLLM 0.18.1 native-EP eager baseline in the same ``torchrun``. That
 paired mode excludes qA1/router from both paths, keeps dynamic qA2 inside both
 timed regions, alternates trial order, and reports ``baseline / candidate``.
-Hygon INT8 graph comparison is unsupported because the caller advances
-the epoch on the host for every collective launch.
+Graph comparison is intentionally unsupported because the caller-owned epoch
+is advanced on the host for every MegaMoE collective launch.
 """
 
 from __future__ import annotations
@@ -1088,8 +1088,6 @@ def test_megamoe_mthreads(tmp_path):
 @pytest.mark.megamoe
 @pytest.mark.megamoe_fp8_hygon
 def test_megamoe():
-    if flaggems_vllm.vendor_name == "mthreads":
-        pytest.skip("use test_megamoe_mthreads on MThreads")
     if flaggems_vllm.vendor_name == "ascend":
         pytest.skip("use test_megamoe_ascend on Ascend")
     if Config.query:
