@@ -31,7 +31,7 @@ import torch
 
 import flaggems_vllm
 
-if flaggems_vllm.vendor_name == "enflame":
+if flaggems_vllm.vendor_name != "ascend":
     pytest.skip(
         "mega_mla benchmark requires Ascend torch_npu",
         allow_module_level=True,

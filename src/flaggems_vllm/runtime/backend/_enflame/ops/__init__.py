@@ -319,6 +319,12 @@ from flaggems_vllm.runtime.backend._enflame.ops.gemma4_fused_routing_kernel_trit
 from flaggems_vllm.runtime.backend._enflame.ops.gemma_rms_norm import (  # noqa: E402
     gemma_rms_norm,
 )
+from flaggems_vllm.runtime.backend._enflame.ops.get_mla_metadata import (  # noqa: E402
+    get_mla_metadata,
+)
+from flaggems_vllm.runtime.backend._enflame.ops.gptq_shuffle import (  # noqa: E402
+    gptq_shuffle,
+)
 from flaggems_vllm.runtime.backend._enflame.ops.group_list_cumsum import (  # noqa: E402
     group_list_cumsum,
 )
@@ -433,6 +439,9 @@ from flaggems_vllm.runtime.backend._enflame.ops.moe_unpermute import (  # noqa: 
 )
 from flaggems_vllm.runtime.backend._enflame.ops.mrope import mrope  # noqa: E402
 from flaggems_vllm.runtime.backend._enflame.ops.mul import mul, mul_  # noqa: E402
+from flaggems_vllm.runtime.backend._enflame.ops.muse_spark_mul_tanh_soft_cap import (  # noqa: E402
+    muse_spark_mul_tanh_soft_cap,
+)
 from flaggems_vllm.runtime.backend._enflame.ops.mv import mv  # noqa: E402
 from flaggems_vllm.runtime.backend._enflame.ops.outer import outer  # noqa: E402
 from flaggems_vllm.runtime.backend._enflame.ops.pack_seq import (  # noqa: E402
@@ -464,6 +473,9 @@ from flaggems_vllm.runtime.backend._enflame.ops.reshape_and_cache import (  # no
 )
 from flaggems_vllm.runtime.backend._enflame.ops.reshape_and_cache_flash import (  # noqa: E402
     reshape_and_cache_flash,
+)
+from flaggems_vllm.runtime.backend._enflame.ops.rms_norm_dynamic_per_token_quant import (  # noqa: E402
+    rms_norm_dynamic_per_token_quant,
 )
 from flaggems_vllm.runtime.backend._enflame.ops.rotary_embedding import (  # noqa: E402
     apply_rotary_pos_emb,
@@ -863,7 +875,9 @@ __all__ = [
     "gelu_and_mul",
     "gemma4_fused_routing_kernel_triton",
     "gemma_rms_norm",
+    "get_mla_metadata",
     "get_moe_permute_scratch",
+    "gptq_shuffle",
     "group_list_cumsum",
     "grouped_gemma_rmsnorm",
     "grouped_matmul",
@@ -924,6 +938,7 @@ __all__ = [
     "mrope",
     "mul",
     "mul_",
+    "muse_spark_mul_tanh_soft_cap",
     "mv",
     "outer",
     "outplace_fused_experts",
@@ -975,6 +990,7 @@ __all__ = [
     "reglu",
     "reshape_and_cache",
     "reshape_and_cache_flash",
+    "rms_norm_dynamic_per_token_quant",
     "router_gemm",
     "run_kda_projection_overlap",
     "rwkv_ka_fusion",
