@@ -30,6 +30,10 @@ from flaggems_vllm.runtime.backend._ascend.ops.sparse_flash_attention.common imp
 
 @triton.jit(
     do_not_specialize=[
+        "num_sparse_blocks",
+        "finite_mask_rows",
+        "num_query_heads",
+        "num_splits",
         "num_query_tokens",
         "query_seq_capacity",
         "kv_seq_capacity",
@@ -61,8 +65,8 @@ def _sfa_general(
     softmax_scale,
     REQ_LANES: tl.constexpr,
     PT_LANES: tl.constexpr,
-    NUM_QUERY_HEADS: tl.constexpr,
-    NUM_SPARSE_BLOCKS: tl.constexpr,
+    num_query_heads,
+    num_sparse_blocks,
     SPARSE_BLOCK_SIZE: tl.constexpr,
     SPARSE_BLOCK_LOG2: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
@@ -74,17 +78,17 @@ def _sfa_general(
     HAS_KV_LENGTHS: tl.constexpr,
     CAUSAL: tl.constexpr,
     RETURN_STATS: tl.constexpr,
+    finite_mask_rows,
     HEAD_BLOCK: tl.constexpr,
     KV_ROWS: tl.constexpr,
-    NUM_SPLITS: tl.constexpr,
+    num_splits,
+    WRITE_PARTIALS: tl.constexpr,
     KV_SPEC: tl.constexpr = None,
     ROPE_SPEC: tl.constexpr = None,
     USE_I64_CACHE: tl.constexpr = False,
 ):
-    HEAD_GROUPS: tl.constexpr = triton.cdiv(NUM_QUERY_HEADS, HEAD_BLOCK)
-    KV_BLOCKS: tl.constexpr = triton.cdiv(
-        NUM_SPARSE_BLOCKS * SPARSE_BLOCK_SIZE, KV_ROWS
-    )
+    head_groups = tl.cdiv(num_query_heads, HEAD_BLOCK)
+    kv_blocks = tl.cdiv(num_sparse_blocks * SPARSE_BLOCK_SIZE, KV_ROWS)
     num_cores = tl.num_programs(0)
     kv_cols = tl.arange(0, TL_KV_DIM)
     rope_cols = tl.arange(0, TL_ROPE_DIM)
@@ -97,13 +101,13 @@ def _sfa_general(
         cached_request_idx = tl.full((), -1, tl.int64)
     for task_idx in range(
         tl.program_id(0),
-        num_query_tokens * HEAD_GROUPS * NUM_SPLITS,
+        num_query_tokens * head_groups * num_splits,
         num_cores,
     ):
-        split_idx = task_idx % NUM_SPLITS
-        head_token_idx = task_idx // NUM_SPLITS
-        token_idx = (head_token_idx // HEAD_GROUPS).to(tl.int64)
-        head_group_idx = head_token_idx % HEAD_GROUPS
+        split_idx = task_idx % num_splits
+        head_token_idx = task_idx // num_splits
+        token_idx = (head_token_idx // head_groups).to(tl.int64)
+        head_group_idx = head_token_idx % head_groups
         head_indices = head_group_idx * HEAD_BLOCK + tl.arange(0, HEAD_BLOCK)
         request_idx, kv_end, kv_start = _sfa_query_meta(
             token_idx,
@@ -133,26 +137,26 @@ def _sfa_general(
                     other=-1,
                 ).to(tl.float32, bitcast=True)
                 cached_request_idx = request_idx_i64
-        query_tok_ptr = query_ptr + token_idx * NUM_QUERY_HEADS * TL_KV_DIM
-        query_rope_tok_ptr = query_rope_ptr + token_idx * NUM_QUERY_HEADS * TL_ROPE_DIM
+        query_tok_ptr = query_ptr + token_idx * num_query_heads * TL_KV_DIM
+        query_rope_tok_ptr = query_rope_ptr + token_idx * num_query_heads * TL_ROPE_DIM
         query_vals = tl.load(
             query_tok_ptr + head_indices[:, None] * TL_KV_DIM + kv_cols[None, :],
-            head_indices[:, None] < NUM_QUERY_HEADS,
+            head_indices[:, None] < num_query_heads,
             other=0,
         )
         query_rope_vals = tl.load(
             query_rope_tok_ptr
             + head_indices[:, None] * TL_ROPE_DIM
             + rope_cols[None, :],
-            head_indices[:, None] < NUM_QUERY_HEADS,
+            head_indices[:, None] < num_query_heads,
             other=0,
         )
         softmax_max = tl.full((HEAD_BLOCK,), float("-inf"), tl.float32)
         softmax_sum = tl.zeros((HEAD_BLOCK,), tl.float32)
         acc = tl.zeros((HEAD_BLOCK, TL_KV_DIM), tl.float32)
         for blk in range(
-            split_idx * KV_BLOCKS // NUM_SPLITS,
-            (split_idx + 1) * KV_BLOCKS // NUM_SPLITS,
+            split_idx * kv_blocks // num_splits,
+            (split_idx + 1) * kv_blocks // num_splits,
         ):
             sparse_positions = blk * KV_ROWS + tl.arange(0, KV_ROWS)
             rows, valid = _sfa_sparse_cache_rows(
@@ -165,7 +169,7 @@ def _sfa_general(
                 sparse_positions,
                 pages_per_request,
                 num_physical_pages,
-                NUM_SPARSE_BLOCKS,
+                num_sparse_blocks,
                 SPARSE_BLOCK_SIZE,
                 SPARSE_BLOCK_LOG2,
                 PAGED,
@@ -224,23 +228,23 @@ def _sfa_general(
                     probs.to(kv_ptr.dtype.element_ty), key_vals
                 )
                 softmax_max = next_softmax_max
-        stat_base = (token_idx * NUM_SPLITS + split_idx) * NUM_QUERY_HEADS
+        stat_base = (token_idx * num_splits + split_idx) * num_query_heads
         out_base = out_ptr + stat_base * TL_KV_DIM
-        if NUM_SPLITS > 1:
+        if WRITE_PARTIALS:
             tl.store(
                 out_base + head_indices[:, None] * TL_KV_DIM + kv_cols[None, :],
                 acc,
-                head_indices[:, None] < NUM_QUERY_HEADS,
+                head_indices[:, None] < num_query_heads,
             )
             tl.store(
                 (softmax_max_ptr + stat_base) + head_indices,
                 softmax_max,
-                head_indices < NUM_QUERY_HEADS,
+                head_indices < num_query_heads,
             )
             tl.store(
                 (softmax_sum_ptr + stat_base) + head_indices,
                 softmax_sum,
-                head_indices < NUM_QUERY_HEADS,
+                head_indices < num_query_heads,
             )
             if RETURN_STATS and head_group_idx == 0 and split_idx == 0:
                 tl.store(kv_end_ptr + token_idx, kv_end)
@@ -248,25 +252,33 @@ def _sfa_general(
             tl.store(
                 out_base + head_indices[:, None] * TL_KV_DIM + kv_cols[None, :],
                 acc / tl.where(softmax_sum > 0, softmax_sum, 1.0)[:, None],
-                head_indices[:, None] < NUM_QUERY_HEADS,
+                head_indices[:, None] < num_query_heads,
             )
             if RETURN_STATS:
-                empty_max, empty_sum = _sfa_empty_row_stats(
-                    kv_end, NUM_SPARSE_BLOCKS, SPARSE_BLOCK_SIZE
-                )
+                empty_max, empty_sum = _sfa_empty_row_stats(kv_end, finite_mask_rows)
                 tl.store(
                     (softmax_max_ptr + stat_base) + head_indices,
                     tl.where(softmax_sum > 0, softmax_max, empty_max),
-                    head_indices < NUM_QUERY_HEADS,
+                    head_indices < num_query_heads,
                 )
                 tl.store(
                     (softmax_sum_ptr + stat_base) + head_indices,
                     tl.where(softmax_sum > 0, softmax_sum, empty_sum),
-                    head_indices < NUM_QUERY_HEADS,
+                    head_indices < num_query_heads,
                 )
 
 
-@triton.jit(do_not_specialize=["token_offset", "num_query_tokens", "softmax_scale"])
+@triton.jit(
+    do_not_specialize=[
+        "token_offset",
+        "num_query_tokens",
+        "softmax_scale",
+        "num_query_heads",
+        "padded_sparse",
+        "num_splits",
+        "finite_mask_rows",
+    ]
+)
 def _sfa_tiled_attention(
     query_ptr,
     query_rope_ptr,
@@ -280,39 +292,40 @@ def _sfa_tiled_attention(
     token_offset,
     num_query_tokens,
     softmax_scale,
-    NUM_QUERY_HEADS: tl.constexpr,
-    PADDED_SPARSE: tl.constexpr,
-    NUM_SPARSE_BLOCKS: tl.constexpr,
-    SPARSE_BLOCK_SIZE: tl.constexpr,
+    num_query_heads,
+    padded_sparse,
+    num_splits,
+    FULL_HEADS: tl.constexpr,
+    WRITE_PARTIALS: tl.constexpr,
     HEAD_BLOCK: tl.constexpr,
     KV_BLOCK: tl.constexpr,
-    NUM_SPLITS: tl.constexpr,
     RETURN_STATS: tl.constexpr,
+    finite_mask_rows,
 ):
-    HEAD_GROUPS: tl.constexpr = triton.cdiv(NUM_QUERY_HEADS, HEAD_BLOCK)
-    NUM_KV_BLOCKS: tl.constexpr = PADDED_SPARSE // KV_BLOCK
+    head_groups = tl.cdiv(num_query_heads, HEAD_BLOCK)
+    num_kv_blocks = padded_sparse // KV_BLOCK
     num_cores = tl.num_programs(0)
     kv_cols = tl.arange(0, TL_KV_DIM)
     rope_cols = tl.arange(0, TL_ROPE_DIM)
     for task_idx in range(
         tl.program_id(0),
-        num_query_tokens * HEAD_GROUPS * NUM_SPLITS,
+        num_query_tokens * head_groups * num_splits,
         num_cores,
     ):
-        split_idx = task_idx % NUM_SPLITS
-        head_group_idx = (task_idx // NUM_SPLITS) % HEAD_GROUPS
-        local_token_idx = (task_idx // (NUM_SPLITS * HEAD_GROUPS)).to(tl.int64)
+        split_idx = task_idx % num_splits
+        head_group_idx = (task_idx // num_splits) % head_groups
+        local_token_idx = (task_idx // (num_splits * head_groups)).to(tl.int64)
         global_token_idx = local_token_idx + token_offset.to(tl.int64)
         head_indices = head_group_idx * HEAD_BLOCK + tl.arange(0, HEAD_BLOCK)
-        query_tok_ptr = query_ptr + global_token_idx * NUM_QUERY_HEADS * TL_KV_DIM
+        query_tok_ptr = query_ptr + global_token_idx * num_query_heads * TL_KV_DIM
         query_rope_tok_ptr = (
-            query_rope_ptr + global_token_idx * NUM_QUERY_HEADS * TL_ROPE_DIM
+            query_rope_ptr + global_token_idx * num_query_heads * TL_ROPE_DIM
         )
-        if NUM_QUERY_HEADS % HEAD_BLOCK == 0:
+        if FULL_HEADS:
             query_vals = tl.load(
                 tl.make_block_ptr(
                     query_tok_ptr,
-                    (NUM_QUERY_HEADS, TL_KV_DIM),
+                    (num_query_heads, TL_KV_DIM),
                     (TL_KV_DIM, 1),
                     (head_group_idx * HEAD_BLOCK, 0),
                     (HEAD_BLOCK, TL_KV_DIM),
@@ -322,7 +335,7 @@ def _sfa_tiled_attention(
             query_rope_vals = tl.load(
                 tl.make_block_ptr(
                     query_rope_tok_ptr,
-                    (NUM_QUERY_HEADS, TL_ROPE_DIM),
+                    (num_query_heads, TL_ROPE_DIM),
                     (TL_ROPE_DIM, 1),
                     (head_group_idx * HEAD_BLOCK, 0),
                     (HEAD_BLOCK, TL_ROPE_DIM),
@@ -332,31 +345,31 @@ def _sfa_tiled_attention(
         else:
             query_vals = tl.load(
                 query_tok_ptr + head_indices[:, None] * TL_KV_DIM + kv_cols[None, :],
-                head_indices[:, None] < NUM_QUERY_HEADS,
+                head_indices[:, None] < num_query_heads,
                 other=0,
             )
             query_rope_vals = tl.load(
                 query_rope_tok_ptr
                 + head_indices[:, None] * TL_ROPE_DIM
                 + rope_cols[None, :],
-                head_indices[:, None] < NUM_QUERY_HEADS,
+                head_indices[:, None] < num_query_heads,
                 other=0,
             )
         gathered_kv_tok_ptr = (
-            gathered_kv_ptr + local_token_idx * PADDED_SPARSE * TL_KV_DIM
+            gathered_kv_ptr + local_token_idx * padded_sparse * TL_KV_DIM
         )
         gathered_rope_tok_ptr = (
-            gathered_key_rope_ptr + local_token_idx * PADDED_SPARSE * TL_ROPE_DIM
+            gathered_key_rope_ptr + local_token_idx * padded_sparse * TL_ROPE_DIM
         )
-        mask_tok_ptr = mask_ptr + local_token_idx * PADDED_SPARSE
+        mask_tok_ptr = mask_ptr + local_token_idx * padded_sparse
         softmax_max = tl.full((HEAD_BLOCK,), float("-inf"), tl.float32)
         softmax_sum = tl.zeros((HEAD_BLOCK,), tl.float32)
         acc = tl.zeros((HEAD_BLOCK, TL_KV_DIM), tl.float32)
-        for blk in range(split_idx, NUM_KV_BLOCKS, NUM_SPLITS):
+        for blk in range(split_idx, num_kv_blocks, num_splits):
             key_vals = tl.load(
                 tl.make_block_ptr(
                     gathered_kv_tok_ptr,
-                    (PADDED_SPARSE, TL_KV_DIM),
+                    (padded_sparse, TL_KV_DIM),
                     (TL_KV_DIM, 1),
                     (blk * KV_BLOCK, 0),
                     (KV_BLOCK, TL_KV_DIM),
@@ -366,7 +379,7 @@ def _sfa_tiled_attention(
             key_rope_vals = tl.load(
                 tl.make_block_ptr(
                     gathered_rope_tok_ptr,
-                    (PADDED_SPARSE, TL_ROPE_DIM),
+                    (padded_sparse, TL_ROPE_DIM),
                     (TL_ROPE_DIM, 1),
                     (blk * KV_BLOCK, 0),
                     (KV_BLOCK, TL_ROPE_DIM),
@@ -394,11 +407,10 @@ def _sfa_tiled_attention(
                 probs.to(gathered_kv_ptr.dtype.element_ty), key_vals
             )
             softmax_max = next_softmax_max
-        out_token_idx = global_token_idx if NUM_SPLITS == 1 else local_token_idx
-        partial_stat_base = (out_token_idx * NUM_SPLITS + split_idx) * NUM_QUERY_HEADS
+        out_token_idx = global_token_idx if not WRITE_PARTIALS else local_token_idx
+        partial_stat_base = (out_token_idx * num_splits + split_idx) * num_query_heads
         partial_out_base = partial_out_ptr + partial_stat_base * TL_KV_DIM
-        FULL_HEADS: tl.constexpr = (NUM_QUERY_HEADS % HEAD_BLOCK) == 0
-        if NUM_SPLITS == 1:
+        if not WRITE_PARTIALS:
             out_val = acc / tl.where(softmax_sum > 0, softmax_sum, 1.0)[:, None]
             if FULL_HEADS:
                 tl.store(
@@ -413,22 +425,20 @@ def _sfa_tiled_attention(
                     + head_indices[:, None] * TL_KV_DIM
                     + kv_cols[None, :],
                     out_val,
-                    head_indices[:, None] < NUM_QUERY_HEADS,
+                    head_indices[:, None] < num_query_heads,
                 )
             if RETURN_STATS:
                 kv_end = tl.load(kv_end_ptr + local_token_idx)
-                empty_max, empty_sum = _sfa_empty_row_stats(
-                    kv_end, NUM_SPARSE_BLOCKS, SPARSE_BLOCK_SIZE
-                )
+                empty_max, empty_sum = _sfa_empty_row_stats(kv_end, finite_mask_rows)
                 tl.store(
                     (partial_max_ptr + partial_stat_base) + head_indices,
                     tl.where(softmax_sum > 0, softmax_max, empty_max),
-                    head_indices < NUM_QUERY_HEADS,
+                    head_indices < num_query_heads,
                 )
                 tl.store(
                     (partial_sum_ptr + partial_stat_base) + head_indices,
                     tl.where(softmax_sum > 0, softmax_sum, empty_sum),
-                    head_indices < NUM_QUERY_HEADS,
+                    head_indices < num_query_heads,
                 )
         else:
             if FULL_HEADS:
@@ -450,22 +460,24 @@ def _sfa_tiled_attention(
                     + head_indices[:, None] * TL_KV_DIM
                     + kv_cols[None, :],
                     acc,
-                    head_indices[:, None] < NUM_QUERY_HEADS,
+                    head_indices[:, None] < num_query_heads,
                 )
                 tl.store(
                     (partial_max_ptr + partial_stat_base) + head_indices,
                     softmax_max,
-                    head_indices < NUM_QUERY_HEADS,
+                    head_indices < num_query_heads,
                 )
                 tl.store(
                     (partial_sum_ptr + partial_stat_base) + head_indices,
                     softmax_sum,
-                    head_indices < NUM_QUERY_HEADS,
+                    head_indices < num_query_heads,
                 )
 
 
 @triton.jit(
     do_not_specialize=[
+        "num_sparse_blocks",
+        "main_sparse_rows",
         "num_query_tokens",
         "query_seq_capacity",
         "kv_seq_capacity",
@@ -473,6 +485,10 @@ def _sfa_tiled_attention(
         "num_requests",
         "pages_per_request",
         "softmax_scale",
+        "num_query_heads",
+        "partial_heads",
+        "num_splits",
+        "finite_mask_rows",
     ]
 )
 def _sfa_split_combine(
@@ -498,26 +514,29 @@ def _sfa_split_combine(
     num_requests,
     pages_per_request,
     softmax_scale,
-    REQ_LANES: tl.constexpr,
-    NUM_QUERY_HEADS: tl.constexpr,
-    PARTIAL_HEADS: tl.constexpr,
-    NUM_SPARSE_BLOCKS: tl.constexpr,
-    MAIN_SPARSE_ROWS: tl.constexpr,
-    SPARSE_BLOCK_SIZE: tl.constexpr,
-    SPARSE_BLOCK_LOG2: tl.constexpr,
-    TAIL_BLOCK_ROWS: tl.constexpr,
-    PAGE_SIZE: tl.constexpr,
-    PAGE_LOG2: tl.constexpr,
-    QUERY_IS_TND: tl.constexpr,
-    KV_IS_TND: tl.constexpr,
-    PAGED: tl.constexpr,
-    HAS_QUERY_LENGTHS: tl.constexpr,
-    HAS_KV_LENGTHS: tl.constexpr,
-    CAUSAL: tl.constexpr,
-    NUM_SPLITS: tl.constexpr,
-    HEAD_BLOCK: tl.constexpr,
+    num_query_heads,
+    partial_heads,
+    num_splits,
+    TWO_SPLITS: tl.constexpr,
+    FULL_HEADS: tl.constexpr,
     RETURN_STATS: tl.constexpr,
+    finite_mask_rows,
     HAS_PACKED_META: tl.constexpr = False,
+    HEAD_BLOCK: tl.constexpr = 16,
+    TAIL_BLOCK_ROWS: tl.constexpr = 0,
+    main_sparse_rows=0,
+    REQ_LANES: tl.constexpr = 1,
+    num_sparse_blocks=0,
+    SPARSE_BLOCK_SIZE: tl.constexpr = 1,
+    SPARSE_BLOCK_LOG2: tl.constexpr = 0,
+    PAGE_SIZE: tl.constexpr = 0,
+    PAGE_LOG2: tl.constexpr = -1,
+    QUERY_IS_TND: tl.constexpr = False,
+    KV_IS_TND: tl.constexpr = False,
+    PAGED: tl.constexpr = False,
+    HAS_QUERY_LENGTHS: tl.constexpr = False,
+    HAS_KV_LENGTHS: tl.constexpr = False,
+    CAUSAL: tl.constexpr = False,
     USE_I64_CACHE: tl.constexpr = False,
 ):
     """Merge FP32 split accumulators (and optional short sparse tail for any H/layout)."""
@@ -527,10 +546,10 @@ def _sfa_split_combine(
         rope_cols = tl.arange(0, TL_ROPE_DIM)
         tail_offsets = tl.arange(0, TAIL_BLOCK_ROWS)
         for task_idx in range(
-            tl.program_id(0), num_query_tokens * NUM_QUERY_HEADS, num_cores
+            tl.program_id(0), num_query_tokens * num_query_heads, num_cores
         ):
-            token_idx = (task_idx // NUM_QUERY_HEADS).to(tl.int64)
-            head_idx = task_idx % NUM_QUERY_HEADS
+            token_idx = (task_idx // num_query_heads).to(tl.int64)
+            head_idx = task_idx % num_query_heads
             request_idx, kv_end, kv_start = _sfa_query_meta(
                 token_idx,
                 query_lengths_ptr,
@@ -554,10 +573,10 @@ def _sfa_split_combine(
                 request_idx,
                 kv_end,
                 kv_start,
-                MAIN_SPARSE_ROWS + tail_offsets,
+                main_sparse_rows + tail_offsets,
                 pages_per_request,
                 num_physical_pages,
-                NUM_SPARSE_BLOCKS,
+                num_sparse_blocks,
                 SPARSE_BLOCK_SIZE,
                 SPARSE_BLOCK_LOG2,
                 PAGED,
@@ -571,7 +590,7 @@ def _sfa_split_combine(
                 other=0,
             ).to(tl.float32)
             query_vals = tl.load(
-                (query_ptr + (token_idx * NUM_QUERY_HEADS + head_idx) * TL_KV_DIM)
+                (query_ptr + (token_idx * num_query_heads + head_idx) * TL_KV_DIM)
                 + kv_cols
             ).to(tl.float32)
             rope_vals = tl.load(
@@ -582,7 +601,7 @@ def _sfa_split_combine(
             query_rope_vals = tl.load(
                 (
                     query_rope_ptr
-                    + (token_idx * NUM_QUERY_HEADS + head_idx) * TL_ROPE_DIM
+                    + (token_idx * num_query_heads + head_idx) * TL_ROPE_DIM
                 )
                 + rope_cols
             ).to(tl.float32)
@@ -596,10 +615,10 @@ def _sfa_split_combine(
                 float("-inf"),
             )
             combined_max = tl.max(tail_scores, 0)
-            for split_idx in range(NUM_SPLITS):
+            for split_idx in range(num_splits):
                 split_offset = (
-                    token_idx * NUM_SPLITS + split_idx
-                ) * PARTIAL_HEADS + head_idx
+                    token_idx * num_splits + split_idx
+                ) * partial_heads + head_idx
                 partial_max = tl.load(partial_max_ptr + split_offset)
                 partial_sum = tl.load(partial_sum_ptr + split_offset)
                 combined_max = tl.maximum(
@@ -610,10 +629,10 @@ def _sfa_split_combine(
             tail_weights = tl.exp(tail_scores - safe_max)
             denom = tl.sum(tail_weights, 0)
             acc = tl.sum(kv_vals * tail_weights[:, None], 0)
-            for split_idx in range(NUM_SPLITS):
+            for split_idx in range(num_splits):
                 split_offset = (
-                    token_idx * NUM_SPLITS + split_idx
-                ) * PARTIAL_HEADS + head_idx
+                    token_idx * num_splits + split_idx
+                ) * partial_heads + head_idx
                 partial_max = tl.load(partial_max_ptr + split_offset)
                 partial_sum = tl.load(partial_sum_ptr + split_offset)
                 split_scale = tl.where(
@@ -624,15 +643,13 @@ def _sfa_split_combine(
                     tl.load((partial_out_ptr + split_offset * TL_KV_DIM) + kv_cols)
                     * split_scale
                 )
-            out_row = token_idx * NUM_QUERY_HEADS + head_idx
+            out_row = token_idx * num_query_heads + head_idx
             tl.store(
                 (out_ptr + out_row * TL_KV_DIM) + kv_cols,
                 acc / tl.where(denom > 0, denom, 1.0),
             )
             if RETURN_STATS:
-                empty_max, empty_sum = _sfa_empty_row_stats(
-                    kv_end, NUM_SPARSE_BLOCKS, SPARSE_BLOCK_SIZE
-                )
+                empty_max, empty_sum = _sfa_empty_row_stats(kv_end, finite_mask_rows)
                 tl.store(
                     max_out_ptr + out_row,
                     tl.where(denom > 0, combined_max, empty_max),
@@ -642,19 +659,18 @@ def _sfa_split_combine(
                     tl.where(denom > 0, denom, empty_sum),
                 )
     else:
-        HEAD_GROUPS: tl.constexpr = triton.cdiv(NUM_QUERY_HEADS, HEAD_BLOCK)
-        FULL_HEADS: tl.constexpr = (NUM_QUERY_HEADS % HEAD_BLOCK) == 0
+        head_groups = tl.cdiv(num_query_heads, HEAD_BLOCK)
         for task_idx in range(
-            tl.program_id(0), num_query_tokens * HEAD_GROUPS, num_cores
+            tl.program_id(0), num_query_tokens * head_groups, num_cores
         ):
-            token_idx = (task_idx // HEAD_GROUPS).to(tl.int64)
-            head_group_idx = task_idx % HEAD_GROUPS
+            token_idx = (task_idx // head_groups).to(tl.int64)
+            head_group_idx = task_idx % head_groups
             head_indices = head_group_idx * HEAD_BLOCK + tl.arange(0, HEAD_BLOCK)
-            head_valid = head_indices < NUM_QUERY_HEADS
-            out_tok_ptr = out_ptr + token_idx * NUM_QUERY_HEADS * TL_KV_DIM
-            if NUM_SPLITS == 2:
-                split0_base = (token_idx * 2) * PARTIAL_HEADS
-                split1_base = (token_idx * 2 + 1) * PARTIAL_HEADS
+            head_valid = head_indices < num_query_heads
+            out_tok_ptr = out_ptr + token_idx * num_query_heads * TL_KV_DIM
+            if TWO_SPLITS:
+                split0_base = (token_idx * 2) * partial_heads
+                split1_base = (token_idx * 2 + 1) * partial_heads
                 max0 = (
                     tl.load((partial_max_ptr + split0_base) + head_indices)
                     if FULL_HEADS
@@ -749,8 +765,8 @@ def _sfa_split_combine(
                         )
             else:
                 softmax_max = tl.full((HEAD_BLOCK,), float("-inf"), tl.float32)
-                for split_idx in range(NUM_SPLITS):
-                    split_base = (token_idx * NUM_SPLITS + split_idx) * PARTIAL_HEADS
+                for split_idx in range(num_splits):
+                    split_base = (token_idx * num_splits + split_idx) * partial_heads
                     partial_sum = (
                         tl.load((partial_sum_ptr + split_base) + head_indices)
                         if FULL_HEADS
@@ -776,8 +792,8 @@ def _sfa_split_combine(
                 safe_max = tl.where(softmax_max == float("-inf"), 0.0, softmax_max)
                 acc = tl.zeros((HEAD_BLOCK, TL_KV_DIM), tl.float32)
                 softmax_sum = tl.zeros((HEAD_BLOCK,), tl.float32)
-                for split_idx in range(NUM_SPLITS):
-                    split_base = (token_idx * NUM_SPLITS + split_idx) * PARTIAL_HEADS
+                for split_idx in range(num_splits):
+                    split_base = (token_idx * num_splits + split_idx) * partial_heads
                     partial_max = (
                         tl.load((partial_max_ptr + split_base) + head_indices)
                         if FULL_HEADS
@@ -840,10 +856,8 @@ def _sfa_split_combine(
                     if HAS_PACKED_META
                     else tl.load(kv_end_ptr + token_idx).to(tl.int64)
                 )
-                empty_max, empty_sum = _sfa_empty_row_stats(
-                    kv_end, NUM_SPARSE_BLOCKS, SPARSE_BLOCK_SIZE
-                )
-                stat_token_base = token_idx * NUM_QUERY_HEADS
+                empty_max, empty_sum = _sfa_empty_row_stats(kv_end, finite_mask_rows)
+                stat_token_base = token_idx * num_query_heads
                 tl.store(
                     (max_out_ptr + stat_token_base) + head_indices,
                     tl.where(softmax_sum > 0, softmax_max, empty_max),
