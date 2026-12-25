@@ -287,7 +287,6 @@ def _mthreads_candidate_worker(job_path):
     import torch_musa
 
     import flaggems_vllm
-    from flaggems_vllm.runtime.backend._mthreads.mega.megamoe import kernel
     from flaggems_vllm.testing import megamoe as support
 
     torch.set_num_threads(2)
@@ -308,7 +307,7 @@ def _mthreads_candidate_worker(job_path):
         )
         fixture = support.make_mthreads_context(runtime, case)
         args = (*fixture["inputs"], fixture["context"], fixture["output"])
-        kernel.prepare_megamoe_fp8(*args)
+        path = support.prepare_mthreads_candidate(*args)
         for _ in range(job["checks"]):
             fixture["symmetric"]["partial"].fill_(float("nan"))
             torch.musa.synchronize()
@@ -336,7 +335,6 @@ def _mthreads_candidate_worker(job_path):
                 samples.append(start.elapsed_time(end) * 1000)
             runtime.barrier()
             support.assert_accuracy(case, fixture, rank, world)
-        path = Path(kernel.__file__).resolve()
         _write_mthreads_json(
             Path(job_path).parent / f"rank-{rank}.json",
             {

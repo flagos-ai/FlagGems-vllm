@@ -710,19 +710,31 @@ def fp64_oracle(
     return reference.bfloat16(), parts
 
 
+def mthreads_workspace_plan(tokens, ranks, *, pool=None):
+    """Use the same capacity calculation for the MUSA fixture and its tests."""
+    from flaggems_vllm.runtime.backend._mthreads.mega.megamoe import workspace_plan
+
+    return workspace_plan(tokens, ranks, pool=pool)
+
+
+def prepare_mthreads_candidate(*args) -> Path:
+    """Warm the chunk schedules and identify the kernel used for this run."""
+    from flaggems_vllm.runtime.backend._mthreads.mega.megamoe import kernel
+
+    kernel.prepare_megamoe_fp8(*args)
+    return Path(kernel.__file__).resolve()
+
+
 def make_mthreads_context(
     runtime: MtshmemRuntime | MusaIpcRuntime, case: Dict[str, Any]
 ) -> Dict[str, Any]:
     """Allocate worst-case chunk scratch independently of the frozen routing."""
-    from flaggems_vllm.runtime.backend._mthreads.mega.megamoe.api import (
-        MegaMoEContext,
-        workspace_plan,
-    )
+    from flaggems_vllm.runtime.backend._mthreads.mega.megamoe import MegaMoEContext
 
     t, h = case["x"].shape
     world = runtime.world
     top, intermediate, experts = 8, 512, 256 // world
-    plan = workspace_plan(t, world)
+    plan = mthreads_workspace_plan(t, world)
     cap, pool = plan.cap, plan.pool
     tensors = {}
     tables = {}

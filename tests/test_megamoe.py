@@ -3074,9 +3074,10 @@ def test_megamoe_fp8_mthreads_accuracy(tmp_path):
 
 @pytest.mark.skipif(not _is_mthreads(), reason="requires the MThreads backend")
 def test_megamoe_fp8_is_exported_on_mthreads():
-    from flaggems_vllm.runtime.backend._mthreads.ops import megamoe_fp8
+    from flaggems_vllm.runtime.backend import get_ops
 
-    assert flaggems_vllm.megamoe_fp8 is megamoe_fp8
+    registered = dict(get_ops(flaggems_vllm.vendor_name))
+    assert flaggems_vllm.megamoe_fp8 is registered["megamoe_fp8"]
 
 
 def test_mthreads_native_tp1_collectives(monkeypatch):
@@ -3190,7 +3191,7 @@ def test_mthreads_benchmark_cli_contract(tmp_path, world):
 @pytest.mark.parametrize("ranks", (1, 2, 4, 8))
 @pytest.mark.parametrize("tokens", (1, 31, 1023, 1024, 2048, 8192, 8193, 16384))
 def test_mthreads_workspace_plan(tokens, ranks):
-    from flaggems_vllm.runtime.backend._mthreads.mega.megamoe import workspace_plan
+    from flaggems_vllm.testing.megamoe import mthreads_workspace_plan as workspace_plan
 
     plan = workspace_plan(tokens, ranks)
     routes = min(tokens, 1023) * ranks * 8
@@ -3213,30 +3214,31 @@ def test_mthreads_workspace_plan(tokens, ranks):
 @pytest.mark.megamoe_fp8_mthreads
 @pytest.mark.skipif(not _is_mthreads(), reason="requires MUSA FlagTree")
 def test_mthreads_reject_unsupported_tle(monkeypatch):
-    from flaggems_vllm.runtime.backend._mthreads.mega.megamoe import kernel
+    import triton.experimental.tle as tle_api
 
     # Reject a backend that advertises every required primitive except slot.
     monkeypatch.setattr(
-        kernel.tle_api,
+        tle_api,
         "is_tle_supported",
         lambda primitives: "gpu.buffered_tensor.slot" not in primitives,
     )
     with pytest.raises(NotImplementedError, match="TLE"):
-        kernel.prepare_megamoe_fp8(*([None] * 10))
+        flaggems_vllm.megamoe_fp8(*([None] * 9), output=torch.empty(0))
 
 
 @pytest.mark.megamoe_fp8
 @pytest.mark.megamoe_fp8_mthreads
 @pytest.mark.skipif(not _is_mthreads(), reason="requires MUSA FlagTree")
-def test_mthreads_reject_short_queue_before_launch():
+def test_mthreads_reject_short_queue_before_launch(monkeypatch):
     from types import SimpleNamespace
 
-    from flaggems_vllm.runtime.backend._mthreads.mega.megamoe import (
-        kernel,
-        workspace_plan,
-    )
+    import triton.experimental.tle as tle_api
 
-    plan = workspace_plan(1024, 8)
+    from flaggems_vllm.testing.megamoe import mthreads_workspace_plan
+
+    # Reach capacity validation even on FlagTree builds missing a TLE primitive.
+    monkeypatch.setattr(tle_api, "is_tle_supported", lambda primitives: True)
+    plan = mthreads_workspace_plan(1024, 8)
     context = SimpleNamespace(
         H=2048,
         I=512,
@@ -3253,7 +3255,7 @@ def test_mthreads_reject_short_queue_before_launch():
     )
 
     def validate():
-        kernel._validate_call(torch.empty(1024, 1), *([None] * 7), context, None)
+        flaggems_vllm.megamoe_fp8(torch.empty(1024, 1), *([None] * 7), context)
 
     with pytest.raises(ValueError, match="CAP"):
         validate()
