@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+from functools import partial
 
 import torch
 import triton
@@ -20,11 +21,15 @@ import triton.language as tl
 
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.fused_indexer_q_rope_quant import (
-    fused_indexer_q_rope_quant as _generic,
+    _fused_indexer_q_rope_quant_kernel,
+    _indexer_q_impl,
 )
 from flaggems_vllm.utils import libentry, libtuner
 
 logger = logging.getLogger(__name__)
+
+# Keep the cached FP8 launch local to Hygon without changing the shared JIT kernel.
+_generic = partial(_indexer_q_impl, libentry()(_fused_indexer_q_rope_quant_kernel))
 
 
 @triton.jit

@@ -5,8 +5,6 @@ import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm.utils import libentry
-
 # MXFP4: 32 elements per block, packed 2 nibbles per byte, ue8m0 block scale.
 MXFP4_BLOCK_SIZE = 32
 
@@ -67,7 +65,6 @@ def _quantize_mxfp4_pair(x_lo, x_hi):
     return packed, ue8m0
 
 
-@libentry()
 @triton.jit
 def _fused_indexer_q_rope_quant_kernel(
     pos_ptr,
@@ -320,6 +317,28 @@ def fused_indexer_q_rope_quant(
     a (values, scales) tuple (MXFP4). This matches the union type accepted
     by `SparseAttnIndexer.forward_*`.
     """
+    return _indexer_q_impl(
+        _fused_indexer_q_rope_quant_kernel,
+        positions,
+        index_q,
+        index_q_cos_sin_cache,
+        index_weights,
+        index_weights_softmax_scale,
+        index_weights_head_scale,
+        use_fp4,
+    )
+
+
+def _indexer_q_impl(
+    fp8_kernel,
+    positions,
+    index_q,
+    index_q_cos_sin_cache,
+    index_weights,
+    index_weights_softmax_scale,
+    index_weights_head_scale,
+    use_fp4,
+):
     assert positions.ndim == 1
     assert index_q.ndim == 3
     assert index_q_cos_sin_cache.ndim == 2
@@ -390,7 +409,7 @@ def fused_indexer_q_rope_quant(
         ), index_weights_out
 
     index_q_fp8 = torch.empty_like(index_q, dtype=torch.float8_e4m3fn)
-    _fused_indexer_q_rope_quant_kernel[(num_tokens, num_index_q_heads)](
+    fp8_kernel[(num_tokens, num_index_q_heads)](
         positions,
         index_q,
         index_q.stride(0),
