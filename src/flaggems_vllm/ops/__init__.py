@@ -89,6 +89,7 @@ from flaggems_vllm.ops.watermark import draft_watermarking_mask
 from flaggems_vllm.ops.DSA.bin_topk import bucket_sort_topk
 from flaggems_vllm.ops.FLA import (
     chunk_gated_delta_rule_fwd,
+    chunk_gla_fwd_o_gk,
     chunk_kda,
     chunk_kda_fwd,
     chunk_kda_fwd_with_cumulative_g,
@@ -186,6 +187,7 @@ from flaggems_vllm.ops.gemma4_fused_routing_kernel_triton import (
     gemma4_fused_routing_kernel_triton,
 )
 from flaggems_vllm.ops.gemma_rms_norm import gemma_rms_norm
+from flaggems_vllm.ops.get_mla_metadata import get_mla_metadata
 from flaggems_vllm.ops.input_batch import get_num_sampled_and_rejected
 from flaggems_vllm.ops.grouped_topk import grouped_topk
 from flaggems_vllm.ops.hc_expand import hc_expand
@@ -286,6 +288,9 @@ from flaggems_vllm.ops.reshape_and_cache import reshape_and_cache
 from flaggems_vllm.ops.reshape_and_cache_flash import reshape_and_cache_flash
 from flaggems_vllm.ops.reshape_and_cache_flash_strided import (
     reshape_and_cache_flash_strided,
+)
+from flaggems_vllm.ops.rms_norm_dynamic_per_token_quant import (
+    rms_norm_dynamic_per_token_quant,
 )
 from flaggems_vllm.ops.triton_reshape_and_cache_flash import (
     triton_reshape_and_cache_flash,
@@ -432,6 +437,7 @@ __all__ = [
     "causal_conv1d_update",
     "chunk_gated_delta_rule",
     "chunk_gated_delta_rule_fwd",
+    "chunk_gla_fwd_o_gk",
     "chunk_kda",
     "chunk_kda_fwd",
     "chunk_kda_fwd_h",
@@ -535,6 +541,7 @@ __all__ = [
     "gemma4_fused_routing_kernel_triton",
     "gemma_rms_norm",
     "GemmReduceScatterConfig",
+    "get_mla_metadata",
     "get_moe_permute_scratch",
     "get_num_sampled_and_rejected",
     "gptq_shuffle",
@@ -647,6 +654,7 @@ __all__ = [
     "reshape_and_cache",
     "reshape_and_cache_flash",
     "reshape_and_cache_flash_strided",
+    "rms_norm_dynamic_per_token_quant",
     "router_gemm",
     "run_kda_projection_overlap",
     "rwkv_ka_fusion",
@@ -804,7 +812,10 @@ elif (
 ):
     from flaggems_vllm.runtime.backend._nvidia.hopper import ops as _lightning_ops
 
-if hasattr(_lightning_ops, "lightning_attention_decode"):
+if hasattr(_lightning_ops, "lightning_attention"):
     lightning_attention = _lightning_ops.lightning_attention
-    lightning_attention_decode = _lightning_ops.lightning_attention_decode
-    __all__ += ["lightning_attention", "lightning_attention_decode"]
+    __all__.append("lightning_attention")
+
+if hasattr(_lightning_ops, "linear_decode_forward"):
+    linear_decode_forward = _lightning_ops.linear_decode_forward
+    __all__.append("linear_decode_forward")

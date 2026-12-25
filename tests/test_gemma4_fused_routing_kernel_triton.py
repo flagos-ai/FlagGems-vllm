@@ -19,6 +19,7 @@ import flaggems_vllm
 
 pytestmark = pytest.mark.skipif(
     flaggems_vllm.vendor_name != "ascend"
+    and flaggems_vllm.vendor_name != "enflame"
     and (
         flaggems_vllm.device not in ("cuda", "musa")
         or not flaggems_vllm.runtime.torch_device_fn.is_available()

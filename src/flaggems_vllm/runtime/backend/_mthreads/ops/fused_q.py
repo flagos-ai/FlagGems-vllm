@@ -15,9 +15,14 @@
 
 """MUSA specialization of the vLLM fused_q operator."""
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
+
 
 _FP8_DTYPE = torch.float8_e4m3fn
 _FP8_MAX = 448.0
@@ -777,6 +782,7 @@ def fused_q(
     quantize_mqa: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fuse MQA/Indexer RoPE, E4M3FN quantization and index-weight scaling on MUSA."""
+    logger.debug("GEMS_MTHREADS FUSED_Q")
     if q_pe.device.type != "musa":
         raise NotImplementedError("fused_q requires a MUSA device")
     if (

@@ -379,6 +379,22 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
+- id: chunk_gla_fwd_o_gk
+  description: |
+    Computes chunked output o = (q * scale * exp2(g)) @ h^T + tril(A) @ v for
+    Kimi Delta Attention (KDA) linear attention forward pass.
+  for:
+    - vllm.model_executor.layers.fla.ops.kda.chunk_gla_fwd_o_gk
+    - vllm.models.glm5next.nvidia.ops.third_party.kda.kernels.chunk_gla_fwd_o_gk
+    - vllm_ascend.ops.triton.kda.kda.chunk_gla_fwd_o_gk
+  labels:
+    - fused
+    - FLA
+    - vLLM
+  kind:
+    - Attention
+  stages:
+    - beta: '0.4'
 - id: chunk_kda
   description: 'Kimi Delta Attention (KDA) prefill for vLLM inference, with sequence-first
 
@@ -1956,6 +1972,20 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: get_mla_metadata
+  description: Build FlashMLA-compatible decode tile scheduler metadata and split
+    counts from per-request KV lengths.
+  for:
+  - get_mla_metadata
+  labels:
+  - fused
+  - Attention
+  - MLA
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: get_num_sampled_and_rejected
   description: Update sampled and rejected token counts per request.
   for:
@@ -2388,17 +2418,6 @@ ops:
   - Attention
   stages:
   - alpha: '5.5'
-- id: lightning_attention_decode
-  description: MiniMax single-token decode with in-place updates to the selected KV cache slots.
-  for:
-  - vllm.model_executor.layers.lightning_attn.linear_decode_forward_triton
-  labels:
-  - fused
-  - vLLM
-  kind:
-  - Attention
-  stages:
-  - alpha: '5.5'
 - id: lightning_indexer
   description: 'Triton/TLE TND Lightning Indexer for Ascend and Hygon, aligned
 
@@ -2420,6 +2439,17 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
+- id: linear_decode_forward
+  description: MiniMax single-token decode with in-place updates to the selected KV cache slots.
+  for:
+  - vllm.model_executor.layers.lightning_attn.linear_decode_forward_triton
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.5'
 - id: lora_expand
   description: Project grouped token rows through per-adapter LoRA B weights into output slices.
   for:
@@ -2580,11 +2610,12 @@ ops:
 - id: megamhc
   description: |
     BF16 MegaMHC for the DeepSeek-V4-Flash Normal post-to-pre path on
-    NVIDIA Hopper, Hygon gfx936, and T-Head PPU. Fuses mHC post,
+    NVIDIA Hopper, Hygon gfx936, MThreads MP31, and T-Head PPU. Fuses mHC post,
     projection, pre-mix, Sinkhorn, and optional weighted RMSNorm.
   for:
     - vllm.model_executor.kernels.mhc.mhc_fused_post_pre_tilelang
     - vllm.model_executor.layers.mhc.MHCFusedPostPreOp
+    - vllm_musa.deepseek_v4_mhc.mhc_fused_post_pre_musa
   labels:
     - fused
     - TLE
@@ -3485,6 +3516,20 @@ ops:
   - Attention
   stages:
   - alpha: '0.3'
+- id: rms_norm_dynamic_per_token_quant
+  description: Fused RMSNorm, optional residual add, and dynamic per-token FP8 or
+    INT8 quantization matching vLLM's native kernel. The residual is updated in
+    place; each token gets one fp32 scale.
+  for:
+  - torch.ops._C.rms_norm_dynamic_per_token_quant
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  - Quantization
+  stages:
+  - beta: '0.4.0'
 - id: run_kda_projection_overlap
   description: |
     Kimi-K3 TP8 decode input projections on NVIDIA SM90, T-Head PPU, MThreads MUSA, MetaX, Hygon and Ascend, vLLM 0.32.0.

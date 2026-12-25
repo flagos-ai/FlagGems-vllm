@@ -3315,3 +3315,38 @@ muse_spark_mul_tanh_soft_cap:
   - META: {BLOCK_SIZE: 4096}
     num_warps: 8
     num_stages: 1
+
+rms_norm_dynamic_per_token_quant_whole_row:
+  - gen: true
+    param_map:
+      META:
+        PLACEHOLDER_UNUSED: placeholder
+      num_warps: warps
+      num_stages: stages
+    placeholder:
+      - 1
+    warps:
+      - 4
+      - 8
+      - 16
+    stages:
+      - 1
+
+rms_norm_dynamic_per_token_quant_tiled:
+  - gen: true
+    param_map:
+      META:
+        BLOCK_N: block_n
+      num_warps: warps
+      num_stages: stages
+    block_n:
+      - 2048
+      - 4096
+      - 8192
+    warps:
+      - 4
+      - 8
+      - 16
+    stages:
+      - 1
+      - 2
