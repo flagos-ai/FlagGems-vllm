@@ -448,14 +448,42 @@ def _sm_count(device: torch.device) -> int:
         return hit
 
 
+@triton.jit
+def _fixed_meta_kernel(
+    meta_ptr,
+    n_items,
+    per,
+    num_ctas,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    idx = (pid * BLOCK + tl.arange(0, BLOCK)).to(tl.int32)
+    mask = idx < num_ctas
+    beg = idx * per
+    end = tl.minimum(beg + (per - 1), n_items - 1)
+    zero = tl.zeros([BLOCK], dtype=tl.int32)
+    base = idx * 8
+    tl.store(meta_ptr + base + 0, beg, mask=mask)
+    tl.store(meta_ptr + base + 1, zero, mask=mask)
+    tl.store(meta_ptr + base + 2, end, mask=mask)
+    tl.store(meta_ptr + base + 3, zero, mask=mask)
+    tl.store(meta_ptr + base + 4, zero, mask=mask)
+    tl.store(meta_ptr + base + 5, zero, mask=mask)
+    tl.store(meta_ptr + base + 6, zero, mask=mask)
+    tl.store(meta_ptr + base + 7, zero, mask=mask)
+
+
 def _fixed_meta(n_items: int, num_ctas: int, device: torch.device) -> torch.Tensor:
     per = (n_items + num_ctas - 1) // num_ctas
-    meta = torch.zeros((num_ctas, 8), dtype=torch.int32, device=device)
-    parts = torch.arange(num_ctas, dtype=torch.int32, device=device)
-    beg = parts * per
-    end = torch.clamp(beg + (per - 1), max=n_items - 1)
-    meta[:, 0] = beg
-    meta[:, 2] = end
+    meta = torch.empty((num_ctas, 8), dtype=torch.int32, device=device)
+    block = 128
+    _fixed_meta_kernel[(triton.cdiv(num_ctas, block),)](
+        meta,
+        n_items,
+        per,
+        num_ctas,
+        BLOCK=block,
+    )
     return meta.view(-1)
 
 
