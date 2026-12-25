@@ -76,6 +76,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.fused_add_rms_norm import (
 from flaggems_vllm.runtime.backend._hygon.ops.fused_deepseek_v4_kv_rope_insert import (
     fused_deepseek_v4_kv_rope_insert,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.fused_indexer_q_rope_quant import (
+    fused_indexer_q_rope_quant,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.fused_indexer_weight_scale import (
     fused_indexer_weight_scale,
 )
@@ -269,6 +272,7 @@ __all__ = [
     "fused_add_rms_norm",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
+    "fused_indexer_q_rope_quant",
     "fused_indexer_weight_scale",
     "fused_kda_gate",
     "fused_kda_gate_chunk_cumsum",
