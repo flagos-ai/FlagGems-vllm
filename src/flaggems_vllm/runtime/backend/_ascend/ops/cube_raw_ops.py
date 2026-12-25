@@ -46,7 +46,14 @@ QUANT_MODE_DEQF16 = tl.constexpr(11)
 QUANT_MODE_F322BF16 = tl.constexpr(16)
 
 _CUBE_CPP = str(Path(__file__).with_name("cube_raw_ops.cpp"))
-_REQUIRED_TLE_FEATURES = (
+# Features registered in stock FlagTree's Ascend TLE capability table.
+_REGISTERED_TLE_FEATURES = (
+    "scope",
+    "dsa.alloc",
+)
+# TLE raw/pipe-sync APIs exist in stock FlagTree but are outside the default
+# is_tle_supported() registry on releases without FlagTree#1805.
+_REQUIRED_TLE_ATTRS = (
     "dsa.tile_set_flag",
     "dsa.tile_wait_flag",
     "raw.call",
@@ -224,11 +231,11 @@ def cube_raw_ops_available() -> bool:
     if not _is_dav_c220_mix_device():
         return False
     try:
-        if not tle.is_tle_supported(_REQUIRED_TLE_FEATURES):
+        if not tle.is_tle_supported(_REGISTERED_TLE_FEATURES):
             return False
     except AttributeError:
         pass
-    return has_triton_tle_attrs(_REQUIRED_TLE_FEATURES)
+    return has_triton_tle_attrs(_REQUIRED_TLE_ATTRS)
 
 
 @triton.jit
