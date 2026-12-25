@@ -3204,6 +3204,7 @@ def test_megamoe_fp8_hygon_dynamic_regimes_and_cache_reuse(monkeypatch):
             "s1",
             "w2",
             "s2",
+            "shared_base",
             "tail",
             "PE",
             "WORLD",
@@ -3258,7 +3259,7 @@ def test_megamoe_fp8_hygon_dynamic_regimes_and_cache_reuse(monkeypatch):
         _AlignedTensor(0x400, torch.int32),
         _AlignedTensor(0x500, torch.int32),
     )
-    args_main = tuple(_AlignedTensor(0x1000 + 0x100 * i) for i in range(5))
+    args_main = tuple(_AlignedTensor(0x1000 + 0x100 * i) for i in range(6))
     key = (torch.int32, False, 1.0, True)
 
     ws256 = _make_ws(256)
@@ -3288,7 +3289,7 @@ def test_megamoe_fp8_hygon_dynamic_regimes_and_cache_reuse(monkeypatch):
     assert grid365 == (365 + triton.cdiv(365 * 6, 256), 1, 1)
     assert grid256 != grid365
     tail_len_p = len(args_prep) - 4
-    tail_len_m = len(args_main) - 4
+    tail_len_m = len(args_main) - 5
     rows_idx = tail_len_p + fake_prep.arg_names.index("ROWS") - len(args_prep)
     cap_p_idx = tail_len_p + fake_prep.arg_names.index("CAP_TOKENS") - len(args_prep)
     blocks_idx = tail_len_p + fake_prep.arg_names.index("MAX_BLOCKS") - len(args_prep)
@@ -3350,10 +3351,16 @@ def test_megamoe_fp8_hygon_shared_weight_append_bitwise_equivalence():
     pw_direct = ws.prepare_weights_with_shared(
         w1_r, s1_r, w2_r, s2_r, sh_w1, sh_s1, sh_w2, sh_s2
     )
-    assert pw_appended._storage[0].shape[0] == e_loc + 1
-    assert pw_appended._storage[2].shape[0] == e_loc + 1
+    assert pw_appended.has_shared and pw_direct.has_shared
+    assert not pw_routed.has_shared
+    assert pw_appended._storage[0].shape[0] == e_loc
+    assert pw_appended._storage[2].shape[0] == e_loc
+    for a, b in zip(pw_routed._storage, pw_appended._storage):
+        assert a.data_ptr() == b.data_ptr()
     for a, b in zip(pw_direct._storage, pw_appended._storage):
         assert torch.equal(a, b)
+    assert pw_appended._shared_base.numel() == mod._SHARED_BASE_BYTES
+    assert torch.equal(pw_direct._shared_base, pw_appended._shared_base)
 
 
 if __name__ == "__main__":

@@ -49,6 +49,14 @@ _EXPERTS = 384
 _LOCAL_EXPERTS = _EXPERTS // _WORLD
 _TOP_K = 6
 _MAX_TOKENS = 1024
+_SHARED_W1_BYTES = 2 * _INTERMEDIATE * _HIDDEN  # 23,592,960 B (22.50 MiB)
+_SHARED_W2_BYTES = _HIDDEN * _INTERMEDIATE  # 11,796,480 B (11.25 MiB)
+_SHARED_S1_BYTES = 2 * _INTERMEDIATE * 4  # 18,432 B
+_SHARED_S2_BYTES = _HIDDEN * 4  # 20,480 B
+_SHARED_W2_OFF = _SHARED_W1_BYTES  # 23,592,960
+_SHARED_S1_OFF = _SHARED_W2_OFF + _SHARED_W2_BYTES  # 35,389,440
+_SHARED_S2_OFF = _SHARED_S1_OFF + _SHARED_S1_BYTES  # 35,407,872
+_SHARED_BASE_BYTES = _SHARED_S2_OFF + _SHARED_S2_BYTES  # 35,428,352 (33.79 MiB)
 # Measured on 8x BW1101 SGLang native multi-stream inference (C=1..32 with
 # shared-expert overlap and HiCache CU contention): 64M spins tolerates >24 s
 # of transient single-rank scheduling stagger without false timeouts while
@@ -471,6 +479,11 @@ class HygonFP8MegaMoEWeights:
     """Prepared FP8 expert weights with single zero-pitch MM16 W1 and 11-D MM16 W2."""
 
     _storage: tuple
+    _shared_base: Any = None
+
+    @property
+    def has_shared(self) -> bool:
+        return self._shared_base is not None
 
 
 def _pack_w2_mm16(w2):
@@ -882,49 +895,15 @@ class HygonFP8MegaMoEWorkspace:
         shared_w2,
         shared_w2_scale,
     ):
-        """Pack 48 routed + 1 shared expert into one contiguous (49, ...) layout."""
+        """Pack 48 routed experts plus 1 shared expert into zero-concat storage."""
         if self._slab is None or torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
                 "prepare_weights_with_shared requires an open workspace outside capture"
             )
-        self._validate_raw_weights(w1, w1_scale, w2, w2_scale)
-        fp8 = torch.float8_e4m3fn
-        _require_tensor(
-            shared_w1, "shared_w1", (2 * _INTERMEDIATE, _HIDDEN), fp8, self.device
+        routed = self.prepare_weights(w1, w1_scale, w2, w2_scale)
+        return self.append_shared_expert_to_packed_weights(
+            routed, shared_w1, shared_w1_scale, shared_w2, shared_w2_scale
         )
-        _require_tensor(
-            shared_w1_scale,
-            "shared_w1_scale",
-            (2 * _INTERMEDIATE,),
-            torch.float32,
-            self.device,
-        )
-        _require_tensor(
-            shared_w2, "shared_w2", (_HIDDEN, _INTERMEDIATE), fp8, self.device
-        )
-        _require_tensor(
-            shared_w2_scale,
-            "shared_w2_scale",
-            (_HIDDEN,),
-            torch.float32,
-            self.device,
-        )
-        w1_all = torch.cat((w1, shared_w1.unsqueeze(0)), dim=0).contiguous()
-        s1_all = torch.cat((w1_scale, shared_w1_scale.unsqueeze(0)), dim=0).contiguous()
-        w2_all = torch.cat((w2, shared_w2.unsqueeze(0)), dim=0).contiguous()
-        s2_all = torch.cat((w2_scale, shared_w2_scale.unsqueeze(0)), dim=0).contiguous()
-        e, output_channels, hidden = w1_all.shape
-        k, n = self._prepared_w1_k, 128
-        fragments = w1_all.view(torch.uint8).reshape(
-            e, 2, output_channels // (2 * n), 2, 4, 16, hidden // k, 2, 2, 2, 2, 8
-        )
-        packed_w1 = (
-            fragments.permute(0, 2, 6, 1, 3, 7, 4, 8, 9, 5, 10, 11)
-            .contiguous()
-            .view(w1_all.dtype)
-        )
-        packed_w2 = _pack_w2_mm16(w2_all)
-        return self._prepared_weights_class((packed_w1, s1_all, packed_w2, s2_all))
 
     def append_shared_expert_to_packed_weights(
         self,
@@ -934,7 +913,7 @@ class HygonFP8MegaMoEWorkspace:
         shared_w2,
         shared_w2_scale,
     ):
-        """Append 1 FP8 shared expert onto already-packed 48-expert MM16 weights."""
+        """Attach 1 packed FP8 shared expert (~33.8 MiB) without copying routed weights."""
         if self._slab is None or torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
                 "append_shared_expert_to_packed_weights requires an open "
@@ -943,47 +922,53 @@ class HygonFP8MegaMoEWorkspace:
         if not isinstance(packed_routed, self._prepared_weights_class):
             raise TypeError("packed_routed must be prepared by this workspace")
         pw1, ps1, pw2, ps2 = packed_routed._storage
-        if pw1.shape[0] != _LOCAL_EXPERTS:
-            raise ValueError(
-                f"Expected {_LOCAL_EXPERTS} packed routed experts, got {pw1.shape[0]}"
-            )
+        if pw1.ndim != 12 or pw1.shape[0] != _LOCAL_EXPERTS:
+            raise ValueError("packed_routed must hold 48 packed routed experts")
+        if pw2.ndim != 11 or pw2.shape[0] != _LOCAL_EXPERTS:
+            raise ValueError("packed_routed W2 must hold 48 packed routed experts")
         fp8 = torch.float8_e4m3fn
-        _require_tensor(
-            shared_w1, "shared_w1", (2 * _INTERMEDIATE, _HIDDEN), fp8, self.device
+        expected_sh = (
+            ("shared_w1", shared_w1, (2 * _INTERMEDIATE, _HIDDEN), fp8),
+            ("shared_w1_scale", shared_w1_scale, (2 * _INTERMEDIATE,), torch.float32),
+            ("shared_w2", shared_w2, (_HIDDEN, _INTERMEDIATE), fp8),
+            ("shared_w2_scale", shared_w2_scale, (_HIDDEN,), torch.float32),
         )
-        _require_tensor(
-            shared_w1_scale,
-            "shared_w1_scale",
-            (2 * _INTERMEDIATE,),
-            torch.float32,
-            self.device,
+        for name, tensor, shape, dtype in expected_sh:
+            if (
+                not isinstance(tensor, torch.Tensor)
+                or tuple(tensor.shape) != shape
+                or tensor.dtype != dtype
+                or not tensor.is_contiguous()
+                or tensor.device != self.device
+            ):
+                raise ValueError(
+                    f"{name} must be contiguous {dtype} {shape} on {self.device}"
+                )
+        n, k = 128, 128
+        shared_base = torch.empty(
+            _SHARED_BASE_BYTES, dtype=torch.uint8, device=self.device
         )
-        _require_tensor(
-            shared_w2, "shared_w2", (_HIDDEN, _INTERMEDIATE), fp8, self.device
+        sh_frag = shared_w1.view(torch.uint8).reshape(
+            2, (2 * _INTERMEDIATE) // (2 * n), 2, 4, 16, _HIDDEN // k, 2, 2, 2, 2, 8
         )
-        _require_tensor(
-            shared_w2_scale,
-            "shared_w2_scale",
-            (_HIDDEN,),
-            torch.float32,
-            self.device,
+        shared_base[:_SHARED_W1_BYTES].view(
+            (2 * _INTERMEDIATE) // (2 * n), _HIDDEN // k, 2, 2, 2, 4, 2, 2, 16, 2, 8
+        ).copy_(sh_frag.permute(1, 5, 0, 2, 6, 3, 7, 8, 4, 9, 10))
+        sh_w2_frag = shared_w2.view(torch.uint8).reshape(
+            _HIDDEN // n, 2, 4, 16, _INTERMEDIATE // k, 2, 2, 2, 2, 8
         )
-        k, n = self._prepared_w1_k, 128
-        sh_w1_3d = shared_w1.unsqueeze(0)
-        sh_frag = sh_w1_3d.view(torch.uint8).reshape(
-            1, 2, (2 * _INTERMEDIATE) // (2 * n), 2, 4, 16, _HIDDEN // k, 2, 2, 2, 2, 8
+        shared_base[_SHARED_W2_OFF:_SHARED_S1_OFF].view(
+            _HIDDEN // n, _INTERMEDIATE // k, 2, 2, 4, 2, 2, 16, 2, 8
+        ).copy_(sh_w2_frag.permute(0, 4, 1, 5, 2, 6, 7, 3, 8, 9))
+        shared_base[_SHARED_S1_OFF:_SHARED_S2_OFF].view(torch.float32).copy_(
+            shared_w1_scale.to(torch.float32)
         )
-        sh_w1_packed = (
-            sh_frag.permute(0, 2, 6, 1, 3, 7, 4, 8, 9, 5, 10, 11).contiguous().view(fp8)
+        shared_base[_SHARED_S2_OFF:_SHARED_BASE_BYTES].view(torch.float32).copy_(
+            shared_w2_scale.to(torch.float32)
         )
-        sh_w2_packed = _pack_w2_mm16(shared_w2.unsqueeze(0))
-        w1_49 = torch.cat((pw1, sh_w1_packed), dim=0).contiguous()
-        s1_49 = torch.cat((ps1, shared_w1_scale.unsqueeze(0)), dim=0).contiguous()
-        w2_49 = torch.cat((pw2, sh_w2_packed), dim=0).contiguous()
-        s2_49 = torch.cat((ps2, shared_w2_scale.unsqueeze(0)), dim=0).contiguous()
-        return self._prepared_weights_class((w1_49, s1_49, w2_49, s2_49))
-
-    _in_place_packed_attr = "_flaggems_megamoe_packed_in_place"
+        return self._prepared_weights_class(
+            (pw1, ps1, pw2, ps2), _shared_base=shared_base
+        )
 
     def prepare_weights_in_place(self, w1, w1_scale, w2, w2_scale, *, scratch=None):
         """Permute FP8 weights in-place one expert at a time using bounded temporary storage.
@@ -1122,12 +1107,18 @@ class HygonFP8MegaMoEWorkspace:
         *,
         compile_only=False,
     ):
-        w1, s1, w2, s2 = packed
+        if isinstance(packed, HygonFP8MegaMoEWeights):
+            w1, s1, w2, s2 = packed._storage
+            shared_base = packed._shared_base
+        else:
+            w1, s1, w2, s2 = packed
+            shared_base = None
         if w1.ndim != 12:
             raise ValueError("unrecognized W1 weight layout; expected 12-D MM16 tensor")
         if w2.ndim != 11:
             raise ValueError("unrecognized W2 weight layout; expected 11-D MM16 tensor")
-        has_shared = w1.shape[0] == _LOCAL_EXPERTS + 1
+        has_shared = shared_base is not None
+        shared_arg = shared_base if has_shared else w1
         key = (topk_ids.dtype, placement is not None, float(output_scale), has_shared)
         if compile_only:
             if torch.cuda.is_current_stream_capturing():
@@ -1175,6 +1166,7 @@ class HygonFP8MegaMoEWorkspace:
                 s1,
                 w2,
                 s2,
+                shared_arg,
                 peer_a,
                 peer_s,
                 peer_partial,
@@ -1201,7 +1193,6 @@ class HygonFP8MegaMoEWorkspace:
                 self._count_peers,
                 self._received,
                 self._route_inbox,
-                self._inbox_peers,
                 self._block_input_ready,
                 self._block_q2_ready,
                 self._ring_ready,
@@ -1225,6 +1216,7 @@ class HygonFP8MegaMoEWorkspace:
             | s1.data_ptr()
             | w2.data_ptr()
             | s2.data_ptr()
+            | shared_arg.data_ptr()
         ) & 15:
             raise ValueError(
                 "FP8 MegaMoE requires 16-byte-aligned input and weight bases"
@@ -1286,13 +1278,14 @@ class HygonFP8MegaMoEWorkspace:
                 s1,
                 w2,
                 s2,
+                shared_arg,
                 *main_fixed,
             )
         else:
             prep_runner(
                 hidden, topk_ids, topk_weights, place, *prep_fixed, stream=stream
             )
-            main_runner(w1, s1, w2, s2, *main_fixed, stream=stream)
+            main_runner(w1, s1, w2, s2, shared_arg, *main_fixed, stream=stream)
 
     def _warmup_persistent(self, key, args_prep, args_main):
         group = self._slab.group
@@ -1449,7 +1442,7 @@ class HygonFP8MegaMoEWorkspace:
                     prep, prep_grid, args_prep[4:], prep_param_tuple
                 ),
                 _pack_compiled_launcher(
-                    main, main_grid, args_main[4:], main_param_tuple
+                    main, main_grid, args_main[5:], main_param_tuple
                 ),
             )
         except Exception as exc:
@@ -1464,7 +1457,7 @@ class HygonFP8MegaMoEWorkspace:
                 prep,
                 main,
                 args_prep[4:],
-                args_main[4:],
+                args_main[5:],
                 prep_kernel,
                 prep_params,
                 main_params,
@@ -1505,7 +1498,7 @@ class HygonFP8MegaMoEWorkspace:
         )
         main_param_tuple = tuple(
             m_params[name]
-            for name in _persistent_fp8_megamoe.arg_names[len(main_base_args) + 4 :]
+            for name in _persistent_fp8_megamoe.arg_names[len(main_base_args) + 5 :]
         )
         main_grid = (self._persistent_sync.ncta, 1, 1)
         return (
@@ -1604,7 +1597,7 @@ def _validate_call(
         or weights._storage[0].device != device
     ):
         raise ValueError("prepared FP8 weights must match the workspace device")
-    return weights._storage
+    return weights
 
 
 def _is_gfx938(device=None) -> bool:
@@ -2535,11 +2528,14 @@ def _role_w1_panel(
     a1_scale,
     w,
     scale,
+    shared_base,
     H: tl.constexpr,
     I: tl.constexpr,
     M: tl.constexpr,
     N: tl.constexpr,
     K: tl.constexpr,
+    E_ROUTED: tl.constexpr = 48,
+    HAS_SHARED: tl.constexpr = False,
 ):
     tiles: tl.constexpr = I // N
     row_offsets = tl.arange(0, M)
@@ -2547,7 +2543,15 @@ def _role_w1_panel(
     cols = panel_id * N + tl.arange(0, N)
     kk = tl.arange(0, K)
     width: tl.constexpr = 2 * N * H
-    panel = w + (expert.to(tl.int64) * tiles + panel_id) * width
+    if HAS_SHARED:
+        is_sh = expert == E_ROUTED
+        r_off = (expert.to(tl.int64) * tiles + panel_id.to(tl.int64)) * width
+        sh_off = (
+            shared_base.to(tl.int64) - w.to(tl.int64) + panel_id.to(tl.int64) * width
+        )
+        panel = w + tl.multiple_of(tl.where(is_sh, sh_off, r_off), 16)
+    else:
+        panel = w + (expert.to(tl.int64) * tiles + panel_id) * width
     gate = tl.full((M, N), 0.0, tl.float32)
     up = tl.full((M, N), 0.0, tl.float32)
     SLAB: tl.constexpr = 128
@@ -2569,8 +2573,15 @@ def _role_w1_panel(
             gate = tl.dot(x, gate_weight, gate)
             up = tl.dot(x, up_weight, up)
     xs = tl.load(a1_scale + input_rows)
-    ws_gate = tl.load(scale + expert * (2 * I) + cols)
-    ws_up = tl.load(scale + expert * (2 * I) + I + cols)
+    if HAS_SHARED:
+        r_soff = expert.to(tl.int64) * (2 * I)
+        sh_soff = (shared_base.to(tl.int64) + 35389440 - scale.to(tl.int64)) >> 2
+        s_row = scale + tl.multiple_of(tl.where(is_sh, sh_soff, r_soff), 4)
+        ws_gate = tl.load(s_row + cols)
+        ws_up = tl.load(s_row + I + cols)
+    else:
+        ws_gate = tl.load(scale + expert * (2 * I) + cols)
+        ws_up = tl.load(scale + expert * (2 * I) + I + cols)
     gate = tl.minimum(gate * xs[:, None] * ws_gate[None, :], 10.0)
     up = tl.minimum(10.0, tl.maximum(-10.0, up * xs[:, None] * ws_up[None, :]))
     # Fast-math SwiGLU epilogue: form numerator before reciprocal multiply.
@@ -2608,6 +2619,7 @@ def _persistent_fp8_megamoe(
     s1,
     w2,
     s2,
+    shared_base,
     peer_a,
     peer_s,
     peer_partial,
@@ -2634,7 +2646,6 @@ def _persistent_fp8_megamoe(
     count_peers,
     received,
     inbox,
-    inbox_peers,
     input_ready,
     q2_ready,
     ring_ready,
@@ -3087,11 +3098,14 @@ def _persistent_fp8_megamoe(
                             a1_scale,
                             w1,
                             s1,
+                            shared_base,
                             H,
                             I,
                             M,
                             128,
                             W1K,
+                            E_ROUTED=E,
+                            HAS_SHARED=HAS_SHARED,
                         )
                         rows = block * M + tl.arange(0, M)
                         slot_rows = slot * M + tl.arange(0, M)
@@ -3201,11 +3215,14 @@ def _persistent_fp8_megamoe(
                             a1_scale,
                             w1,
                             s1,
+                            shared_base,
                             H,
                             I,
                             M,
                             128,
                             W1K,
+                            E_ROUTED=E,
+                            HAS_SHARED=HAS_SHARED,
                         )
                         peak = tl.where(valid, tl.maximum(peak, 1.0e-4), 1.0e-4)
                         rows = block * M + tl.arange(0, M)
@@ -3359,6 +3376,7 @@ def _persistent_fp8_megamoe(
                         peaks,
                         w2,
                         s2,
+                        shared_base,
                         peer_partial,
                         RANK_SLOTS,
                         H,
@@ -3385,6 +3403,7 @@ def _persistent_fp8_megamoe(
                         peaks,
                         w2,
                         s2,
+                        shared_base,
                         peer_partial,
                         RANK_SLOTS,
                         H,
@@ -3487,6 +3506,7 @@ def _w2_return_tile(
     ratios,
     w,
     w_scale,
+    shared_base,
     peers,
     RANK_SLOTS,
     H: tl.constexpr,
@@ -3513,7 +3533,18 @@ def _w2_return_tile(
     cols = tile * N + tl.arange(0, N)
     kk = tl.arange(0, K)
     a = a2 + rows[:, None] * I + kk[None, :]
-    panel = w + (expert.to(tl.int64) * tiles + tile) * (N * I)
+    if HAS_SHARED:
+        is_sh_w = expert == E_ROUTED
+        r_off = (expert.to(tl.int64) * tiles + tile.to(tl.int64)) * (N * I)
+        sh_off = (
+            shared_base.to(tl.int64)
+            + 23592960
+            - w.to(tl.int64)
+            + tile.to(tl.int64) * (N * I)
+        )
+        panel = w + tl.multiple_of(tl.where(is_sh_w, sh_off, r_off), 16)
+    else:
+        panel = w + (expert.to(tl.int64) * tiles + tile) * (N * I)
     packed_k: tl.constexpr = 128
     stride: tl.constexpr = N * packed_k
     acc = tl.full((COMPUTE_M, N), 0.0, tl.float32)
@@ -3555,7 +3586,13 @@ def _w2_return_tile(
     else:
         final_scale = tl.load(row_scales + groups - 1)
     total_acc = acc * final_scale[:, None]
-    ws = tl.load(w_scale + expert * H + cols)
+    if HAS_SHARED:
+        r_wsoff = expert.to(tl.int64) * H
+        sh_wsoff = (shared_base.to(tl.int64) + 35407872 - w_scale.to(tl.int64)) >> 2
+        ws_row = w_scale + tl.multiple_of(tl.where(is_sh_w, sh_wsoff, r_wsoff), 4)
+        ws = tl.load(ws_row + cols)
+    else:
+        ws = tl.load(w_scale + expert * H + cols)
     if HAS_SHARED:
         is_sh = expert == E_ROUTED
         r_route = tl.load(
