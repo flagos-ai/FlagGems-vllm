@@ -146,7 +146,15 @@ These checks used unquantized SiLU experts. They do not cover full checkpoints,
 distributed inference, model-specific quantization, graph replay or serving
 throughput.
 
-All 149 MegaGate tests passed. The tests cover alternating bias and strides,
+All 155 MetaX MegaGate tests passed. The Split-K regression constructs
+two distinct FP32 logits that round to the same BF16 value and checks both
+the winning ID and its weight. The graph regression covers all four profiles
+after eviction of the capture stream's eager workspace. A separate sweep
+across 50 shapes compared two replays per shape with eager execution, once
+with the original input and once with updated activations. All 100 pairs of
+routing weights and IDs matched exactly.
+
+The tests also cover alternating bias and strides,
 group selection and both normalization settings for softmax with correction bias.
 A separate two-thread test interleaved batch sizes of 1,
 33 and 1,035 on two non-default streams. All 2,048 calls across the Python and
@@ -246,102 +254,94 @@ DeepSeek V3.2 cases used 87–103 CTAs, down from 208. The compiler reported
 eight spills on the 512-expert cases at 4,434 and 4,435 tokens, up from zero.
 Their pooled ratios were 1.0020× and 1.0015×, respectively.
 
-## Eager operator latency
+## Eager and CUDA Graph operator latency
 
-The comparison uses two new optimized runs on a single MetaX C550 (104 SMs),
-PyTorch `2.13.0+metax3.10.1.3` and MACA Triton `3.6.0`. The native values are
-the two archived vLLM-MetaX Gate + Router runs on the same hardware model.
-The repository's `Benchmark.get_latency` operator timer uses a 1,000 ms warmup
-budget and a 100 ms measurement budget. Timed calls include the public API,
-fresh output allocation and the fused launch. Setup and compilation are
-excluded. Each batch ends with a device synchronization.
+We measured MetaX MegaGate and native vLLM-MetaX Gate + Router on one MetaX
+C550 with PyTorch 2.13.0+metax3.10.1.3 and Triton 3.6.0. Both implementations
+used the same 50 shapes and seeded BF16 inputs. Each ratio divides native
+latency by MegaGate latency within the same mode. A win means a ratio above
+1. Each shape has equal weight in the arithmetic and geometric means.
 
-Match on `(H, E, K, T)`. Divide mean native latency by mean optimized latency
-for each shape. The table gives each shape equal weight. Values greater than
-1 indicate faster execution. These historical comparisons do not predict
-end-to-end throughput or the cost of frequent cache misses.
+Eager timing uses the repository operator timer with a 1,000 ms warmup budget
+and a 100 ms measurement budget. It includes dispatch and output allocation.
+Graph timing uses Triton's CUDA Graph timer with a 100 ms target and reports
+the median per-call time across ten replays of a graph with repeated calls.
+Capture and compilation are excluded. These measurements cover the operator
+only. The two timers measure different costs.
 
-The measured implementation is `ee456d8`. The kernel file has SHA256
-`f40cf465ab9deb71e1155d90be65f92477116af16b6e8b2f328ca09bf6373809`.
-Mean speedup was 1.0654×, compared with 1.0605× for the previous measurements.
-The ratio of summed native to summed optimized latencies was 1.0496×.
-MegaGate was slower than native on 20 of 50 shapes. The 512-expert Qwen
-profile averaged 0.9809×, with the lowest ratio at 2,048 tokens (0.5406×).
-Measure the actual batch mix before enabling this operator for that workload.
+| Model | Eager wins | Mean | Geo. mean | Min | Graph wins | Mean | Geo. mean | Min |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| DeepSeek V4 Flash | 7/10 | 0.9918× | 0.9891× | 0.8562× | 3/10 | 0.9528× | 0.9503× | 0.8138× |
+| DeepSeek V3.2 | 7/10 | 1.0734× | 1.0694× | 0.9246× | 4/10 | 0.9891× | 0.9806× | 0.8117× |
+| Qwen3.5 35B · E256 | 7/18 | 1.0581× | 1.0383× | 0.8705× | 17/18 | 1.1174× | 1.1110× | 0.8453× |
+| Qwen3.5 397B · E512 | 7/12 | 0.9795× | 0.9623× | 0.5434× | 7/12 | 0.9922× | 0.9869× | 0.7425× |
+| Overall | 28/50 | 1.0290× | 1.0157× | 0.5434× | 31/50 | 1.0288× | 1.0208× | 0.7425× |
 
-| Model | Wins | Mean | Geometric mean | Min | Max |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| DeepSeek V4 Flash | 7/10 | 1.0551× | 1.0407× | 0.8733× | 1.5889× |
-| DeepSeek V3.2 | 8/10 | 1.1657× | 1.1474× | 0.9577× | 1.8189× |
-| Qwen3.5 35B · E256 | 8/18 | 1.0716× | 1.0502× | 0.8669× | 1.6672× |
-| Qwen3.5 397B · E512 | 7/12 | 0.9809× | 0.9633× | 0.5406× | 1.1292× |
-| Overall | 30/50 | 1.0654× | 1.0451× | 0.5406× | 1.8189× |
+Seven shapes fell below 0.9× in each mode. Qwen3.5 397B at 2,048 tokens
+had the lowest speedup in both modes. The native and MegaGate latencies were
+58.560 and 107.771 µs in eager mode, and 81.528 and 109.800 µs during replay.
 
 ### Per-shape results
 
-All latencies are in microseconds. Ratios use the unrounded values.
+Latency is in microseconds. Ratios use unrounded values.
 
-| Model | T | H | E | K | Historical native | Optimized 1 | Optimized 2 | Optimized mean | Speedup |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| DeepSeek V4 Flash | 1028 | 4096 | 256 | 6 | 91.434 | 57.457 | 57.633 | 57.545 | 1.5889× |
-| DeepSeek V4 Flash | 2048 | 4096 | 256 | 6 | 62.544 | 69.798 | 73.439 | 71.619 | 0.8733× |
-| DeepSeek V4 Flash | 3076 | 4096 | 256 | 6 | 99.076 | 88.499 | 92.822 | 90.661 | 1.0928× |
-| DeepSeek V4 Flash | 3805 | 4096 | 256 | 6 | 128.590 | 121.710 | 125.384 | 123.547 | 1.0408× |
-| DeepSeek V4 Flash | 4100 | 4096 | 256 | 6 | 110.367 | 124.015 | 127.207 | 125.611 | 0.8786× |
-| DeepSeek V4 Flash | 4835 | 4096 | 256 | 6 | 119.239 | 124.142 | 126.806 | 125.474 | 0.9503× |
-| DeepSeek V4 Flash | 7884 | 4096 | 256 | 6 | 213.695 | 200.000 | 203.546 | 201.773 | 1.0591× |
-| DeepSeek V4 Flash | 8221 | 4096 | 256 | 6 | 214.171 | 207.312 | 210.711 | 209.012 | 1.0247× |
-| DeepSeek V4 Flash | 13021 | 4096 | 256 | 6 | 253.896 | 253.006 | 253.249 | 253.127 | 1.0030× |
-| DeepSeek V4 Flash | 16384 | 4096 | 256 | 6 | 327.046 | 314.586 | 314.827 | 314.707 | 1.0392× |
-| DeepSeek V3.2 | 1028 | 7168 | 256 | 8 | 172.496 | 92.452 | 97.222 | 94.837 | 1.8189× |
-| DeepSeek V3.2 | 1756 | 7168 | 256 | 8 | 126.505 | 112.223 | 116.010 | 114.116 | 1.1086× |
-| DeepSeek V3.2 | 2048 | 7168 | 256 | 8 | 135.428 | 120.864 | 122.318 | 121.591 | 1.1138× |
-| DeepSeek V3.2 | 3076 | 7168 | 256 | 8 | 181.089 | 178.991 | 185.489 | 182.240 | 0.9937× |
-| DeepSeek V3.2 | 3805 | 7168 | 256 | 8 | 229.356 | 222.902 | 228.501 | 225.702 | 1.0162× |
-| DeepSeek V3.2 | 8276 | 7168 | 256 | 8 | 421.103 | 438.940 | 440.478 | 439.709 | 0.9577× |
-| DeepSeek V3.2 | 12292 | 7168 | 256 | 8 | 600.414 | 509.793 | 509.493 | 509.643 | 1.1781× |
-| DeepSeek V3.2 | 12372 | 7168 | 256 | 8 | 602.053 | 513.920 | 513.670 | 513.795 | 1.1718× |
-| DeepSeek V3.2 | 14305 | 7168 | 256 | 8 | 700.203 | 633.404 | 631.872 | 632.638 | 1.1068× |
-| DeepSeek V3.2 | 16384 | 7168 | 256 | 8 | 774.352 | 650.351 | 648.961 | 649.656 | 1.1919× |
-| Qwen3.5 35B · E256 | 1034 | 2048 | 256 | 8 | 45.218 | 30.125 | 30.409 | 30.267 | 1.4940× |
-| Qwen3.5 35B · E256 | 1035 | 2048 | 256 | 8 | 49.935 | 30.307 | 29.596 | 29.951 | 1.6672× |
-| Qwen3.5 35B · E256 | 1036 | 2048 | 256 | 8 | 45.438 | 30.475 | 31.129 | 30.802 | 1.4752× |
-| Qwen3.5 35B · E256 | 1352 | 2048 | 256 | 8 | 44.795 | 35.237 | 35.258 | 35.247 | 1.2709× |
-| Qwen3.5 35B · E256 | 2048 | 2048 | 256 | 8 | 44.979 | 47.244 | 47.254 | 47.249 | 0.9520× |
-| Qwen3.5 35B · E256 | 3104 | 2048 | 256 | 8 | 44.765 | 47.297 | 47.414 | 47.355 | 0.9453× |
-| Qwen3.5 35B · E256 | 4107 | 2048 | 256 | 8 | 54.602 | 62.723 | 62.813 | 62.768 | 0.8699× |
-| Qwen3.5 35B · E256 | 4108 | 2048 | 256 | 8 | 54.611 | 62.561 | 62.562 | 62.561 | 0.8729× |
-| Qwen3.5 35B · E256 | 4138 | 2048 | 256 | 8 | 54.409 | 62.757 | 62.762 | 62.759 | 0.8669× |
-| Qwen3.5 35B · E256 | 4434 | 2048 | 256 | 8 | 58.165 | 62.658 | 62.786 | 62.722 | 0.9273× |
-| Qwen3.5 35B · E256 | 4435 | 2048 | 256 | 8 | 57.996 | 62.854 | 62.852 | 62.853 | 0.9227× |
-| Qwen3.5 35B · E256 | 4436 | 2048 | 256 | 8 | 58.167 | 62.723 | 62.703 | 62.713 | 0.9275× |
-| Qwen3.5 35B · E256 | 9309 | 2048 | 256 | 8 | 108.484 | 108.819 | 109.354 | 109.087 | 0.9945× |
-| Qwen3.5 35B · E256 | 9330 | 2048 | 256 | 8 | 108.562 | 109.341 | 109.541 | 109.441 | 0.9920× |
-| Qwen3.5 35B · E256 | 11469 | 2048 | 256 | 8 | 123.561 | 117.269 | 117.314 | 117.292 | 1.0534× |
-| Qwen3.5 35B · E256 | 13421 | 2048 | 256 | 8 | 143.697 | 141.435 | 139.752 | 140.593 | 1.0221× |
-| Qwen3.5 35B · E256 | 13422 | 2048 | 256 | 8 | 143.637 | 139.629 | 139.269 | 139.449 | 1.0300× |
-| Qwen3.5 35B · E256 | 16384 | 2048 | 256 | 8 | 161.705 | 160.923 | 160.636 | 160.780 | 1.0058× |
-| Qwen3.5 397B · E512 | 1035 | 4096 | 512 | 10 | 75.796 | 71.435 | 71.327 | 71.381 | 1.0618× |
-| Qwen3.5 397B · E512 | 1036 | 4096 | 512 | 10 | 76.008 | 72.225 | 71.744 | 71.985 | 1.0559× |
-| Qwen3.5 397B · E512 | 2048 | 4096 | 512 | 10 | 58.193 | 107.668 | 107.631 | 107.650 | 0.5406× |
-| Qwen3.5 397B · E512 | 4107 | 4096 | 512 | 10 | 171.075 | 153.531 | 153.538 | 153.534 | 1.1142× |
-| Qwen3.5 397B · E512 | 4108 | 4096 | 512 | 10 | 170.735 | 154.068 | 154.147 | 154.107 | 1.1079× |
-| Qwen3.5 397B · E512 | 4434 | 4096 | 512 | 10 | 179.745 | 159.047 | 159.732 | 159.389 | 1.1277× |
-| Qwen3.5 397B · E512 | 4435 | 4096 | 512 | 10 | 180.142 | 159.551 | 159.502 | 159.526 | 1.1292× |
-| Qwen3.5 397B · E512 | 5240 | 4096 | 512 | 10 | 142.497 | 177.233 | 176.981 | 177.107 | 0.8046× |
-| Qwen3.5 397B · E512 | 8214 | 4096 | 512 | 10 | 230.393 | 215.468 | 215.282 | 215.375 | 1.0697× |
-| Qwen3.5 397B · E512 | 13421 | 4096 | 512 | 10 | 373.939 | 403.344 | 405.964 | 404.654 | 0.9241× |
-| Qwen3.5 397B · E512 | 13422 | 4096 | 512 | 10 | 374.440 | 402.871 | 402.816 | 402.844 | 0.9295× |
-| Qwen3.5 397B · E512 | 16384 | 4096 | 512 | 10 | 432.461 | 474.090 | 480.510 | 477.300 | 0.9061× |
+| Model | T | H | E | K | Eager native | Eager MegaGate | Speedup | Graph native | Graph MegaGate | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| DeepSeek V4 Flash | 1028 | 4096 | 256 | 6 | 60.375 | 57.403 | 1.0518× | 47.227 | 58.033 | 0.8138× |
+| DeepSeek V4 Flash | 2048 | 4096 | 256 | 6 | 62.835 | 73.387 | 0.8562× | 60.341 | 68.192 | 0.8849× |
+| DeepSeek V4 Flash | 3076 | 4096 | 256 | 6 | 98.351 | 91.696 | 1.0726× | 87.408 | 87.405 | 1.0000× |
+| DeepSeek V4 Flash | 3805 | 4096 | 256 | 6 | 128.341 | 126.150 | 1.0174× | 116.801 | 119.521 | 0.9772× |
+| DeepSeek V4 Flash | 4100 | 4096 | 256 | 6 | 110.936 | 126.636 | 0.8760× | 108.562 | 122.998 | 0.8826× |
+| DeepSeek V4 Flash | 4835 | 4096 | 256 | 6 | 119.880 | 127.023 | 0.9438× | 117.737 | 125.110 | 0.9411× |
+| DeepSeek V4 Flash | 7884 | 4096 | 256 | 6 | 212.921 | 204.542 | 1.0410× | 205.716 | 199.671 | 1.0303× |
+| DeepSeek V4 Flash | 8221 | 4096 | 256 | 6 | 213.791 | 211.676 | 1.0100× | 201.259 | 207.045 | 0.9721× |
+| DeepSeek V4 Flash | 13021 | 4096 | 256 | 6 | 253.513 | 252.665 | 1.0034× | 251.623 | 253.548 | 0.9924× |
+| DeepSeek V4 Flash | 16384 | 4096 | 256 | 6 | 328.449 | 314.073 | 1.0458× | 326.240 | 315.570 | 1.0338× |
+| DeepSeek V3.2 | 1028 | 7168 | 256 | 8 | 110.193 | 97.806 | 1.1266× | 73.330 | 89.876 | 0.8159× |
+| DeepSeek V3.2 | 1756 | 7168 | 256 | 8 | 124.778 | 114.016 | 1.0944× | 104.909 | 112.346 | 0.9338× |
+| DeepSeek V3.2 | 2048 | 7168 | 256 | 8 | 136.256 | 147.362 | 0.9246× | 114.533 | 141.106 | 0.8117× |
+| DeepSeek V3.2 | 3076 | 7168 | 256 | 8 | 179.067 | 182.880 | 0.9792× | 161.081 | 176.558 | 0.9123× |
+| DeepSeek V3.2 | 3805 | 7168 | 256 | 8 | 230.368 | 226.934 | 1.0151× | 210.744 | 221.606 | 0.9510× |
+| DeepSeek V3.2 | 8276 | 7168 | 256 | 8 | 420.428 | 438.926 | 0.9579× | 402.261 | 437.137 | 0.9202× |
+| DeepSeek V3.2 | 12292 | 7168 | 256 | 8 | 604.673 | 512.318 | 1.1803× | 591.199 | 515.533 | 1.1468× |
+| DeepSeek V3.2 | 12372 | 7168 | 256 | 8 | 601.773 | 515.349 | 1.1677× | 593.276 | 520.088 | 1.1407× |
+| DeepSeek V3.2 | 14305 | 7168 | 256 | 8 | 700.431 | 632.926 | 1.1067× | 688.198 | 634.909 | 1.0839× |
+| DeepSeek V3.2 | 16384 | 7168 | 256 | 8 | 772.455 | 653.685 | 1.1817× | 766.499 | 652.513 | 1.1747× |
+| Qwen3.5 35B · E256 | 1034 | 2048 | 256 | 8 | 44.017 | 30.286 | 1.4534× | 40.828 | 30.586 | 1.3349× |
+| Qwen3.5 35B · E256 | 1035 | 2048 | 256 | 8 | 49.729 | 29.983 | 1.6586× | 35.371 | 30.148 | 1.1732× |
+| Qwen3.5 35B · E256 | 1036 | 2048 | 256 | 8 | 43.697 | 30.546 | 1.4305× | 31.177 | 31.141 | 1.0012× |
+| Qwen3.5 35B · E256 | 1352 | 2048 | 256 | 8 | 42.881 | 34.921 | 1.2279× | 41.338 | 35.840 | 1.1534× |
+| Qwen3.5 35B · E256 | 2048 | 2048 | 256 | 8 | 43.050 | 45.992 | 0.9360× | 39.889 | 47.189 | 0.8453× |
+| Qwen3.5 35B · E256 | 3104 | 2048 | 256 | 8 | 42.590 | 47.260 | 0.9012× | 53.252 | 48.709 | 1.0933× |
+| Qwen3.5 35B · E256 | 4107 | 2048 | 256 | 8 | 54.622 | 62.750 | 0.8705× | 63.698 | 63.438 | 1.0041× |
+| Qwen3.5 35B · E256 | 4108 | 2048 | 256 | 8 | 54.690 | 62.564 | 0.8741× | 63.741 | 63.446 | 1.0047× |
+| Qwen3.5 35B · E256 | 4138 | 2048 | 256 | 8 | 54.772 | 62.590 | 0.8751× | 63.768 | 63.427 | 1.0054× |
+| Qwen3.5 35B · E256 | 4434 | 2048 | 256 | 8 | 58.496 | 62.677 | 0.9333× | 68.287 | 63.629 | 1.0732× |
+| Qwen3.5 35B · E256 | 4435 | 2048 | 256 | 8 | 58.121 | 62.738 | 0.9264× | 68.249 | 63.671 | 1.0719× |
+| Qwen3.5 35B · E256 | 4436 | 2048 | 256 | 8 | 58.701 | 62.574 | 0.9381× | 68.310 | 63.607 | 1.0739× |
+| Qwen3.5 35B · E256 | 9309 | 2048 | 256 | 8 | 107.503 | 109.488 | 0.9819× | 128.594 | 109.033 | 1.1794× |
+| Qwen3.5 35B · E256 | 9330 | 2048 | 256 | 8 | 106.948 | 109.178 | 0.9796× | 128.572 | 108.607 | 1.1838× |
+| Qwen3.5 35B · E256 | 11469 | 2048 | 256 | 8 | 123.745 | 119.192 | 1.0382× | 141.114 | 117.644 | 1.1995× |
+| Qwen3.5 35B · E256 | 13421 | 2048 | 256 | 8 | 142.385 | 140.633 | 1.0125× | 177.513 | 139.898 | 1.2689× |
+| Qwen3.5 35B · E256 | 13422 | 2048 | 256 | 8 | 142.332 | 140.716 | 1.0115× | 177.340 | 140.049 | 1.2663× |
+| Qwen3.5 35B · E256 | 16384 | 2048 | 256 | 8 | 160.086 | 160.493 | 0.9975× | 188.745 | 159.919 | 1.1803× |
+| Qwen3.5 397B · E512 | 1035 | 4096 | 512 | 10 | 75.446 | 72.255 | 1.0442× | 65.289 | 72.094 | 0.9056× |
+| Qwen3.5 397B · E512 | 1036 | 4096 | 512 | 10 | 75.265 | 71.910 | 1.0467× | 65.336 | 71.976 | 0.9078× |
+| Qwen3.5 397B · E512 | 2048 | 4096 | 512 | 10 | 58.560 | 107.771 | 0.5434× | 81.528 | 109.800 | 0.7425× |
+| Qwen3.5 397B · E512 | 4107 | 4096 | 512 | 10 | 170.244 | 153.253 | 1.1109× | 159.779 | 154.757 | 1.0324× |
+| Qwen3.5 397B · E512 | 4108 | 4096 | 512 | 10 | 170.652 | 153.522 | 1.1116× | 159.903 | 154.840 | 1.0327× |
+| Qwen3.5 397B · E512 | 4434 | 4096 | 512 | 10 | 179.663 | 159.401 | 1.1271× | 169.920 | 161.239 | 1.0538× |
+| Qwen3.5 397B · E512 | 4435 | 4096 | 512 | 10 | 180.030 | 159.511 | 1.1286× | 169.941 | 160.722 | 1.0574× |
+| Qwen3.5 397B · E512 | 5240 | 4096 | 512 | 10 | 142.604 | 177.426 | 0.8037× | 177.495 | 177.733 | 0.9987× |
+| Qwen3.5 397B · E512 | 8214 | 4096 | 512 | 10 | 229.272 | 215.216 | 1.0653× | 243.677 | 216.516 | 1.1254× |
+| Qwen3.5 397B · E512 | 13421 | 4096 | 512 | 10 | 375.272 | 405.390 | 0.9257× | 424.767 | 405.076 | 1.0486× |
+| Qwen3.5 397B · E512 | 13422 | 4096 | 512 | 10 | 375.235 | 403.674 | 0.9295× | 425.698 | 405.814 | 1.0490× |
+| Qwen3.5 397B · E512 | 16384 | 4096 | 512 | 10 | 432.180 | 471.211 | 0.9172× | 453.523 | 476.195 | 0.9524× |
 
 ## Repository checks
 
 ```bash
-PYTHONPATH=src python -m pytest -q tests/test_megagate.py
-PYTHONPATH=src python -m pytest -q -s benchmark/test_megagate.py --mode operator --level core
-PYTHONPATH=src python -m pytest -q -s benchmark/test_megagate.py --mode operator --level comprehensive
+PYTHONPATH=src python -m pytest -q tests/test_metax_megagate.py
+PYTHONPATH=src python -m pytest -q -s benchmark/test_metax_megagate.py --mode operator --level comprehensive --warmup 1000 --iter 100
+PYTHONPATH=src python -m pytest -q -s benchmark/test_metax_megagate.py --mode cudagraph --level comprehensive --iter 100
 ```
-
-The standard benchmark remeasures both operators. To reproduce the historical
-comparison, retain the archived native values and use only the new optimized
-latencies from two comprehensive runs.
