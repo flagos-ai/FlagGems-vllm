@@ -22,9 +22,26 @@ from triton.backends.evas.launcher import die_affinity
 
 from flaggems_vllm.runtime import torch_device_fn
 
+_FLOAT_CAST_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["size"])
+def _cast_float_contiguous_kernel(source, dest, size, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    num_programs = tl.num_programs(0)
+    step = num_programs * BLOCK
+    start = pid * BLOCK
+    offs = tl.arange(0, BLOCK)
+    for base in range(start, size, step):
+        idx = base + offs
+        valid = idx < size
+        val = tl.load(source + idx, mask=valid, other=0)
+        tl.store(dest + idx, val.to(dest.dtype.element_ty), mask=valid)
+
+
+@libentry()
+@triton.jit(do_not_specialize=["size"])
 def _cast_int64_storage(
     source,
     dest,
@@ -53,6 +70,19 @@ def _cast_local(source, dest, ignore_index):
     if source.numel() == 0:
         return
     if torch.int64 not in (source.dtype, dest.dtype):
+        if (
+            source.dtype in _FLOAT_CAST_DTYPES
+            and dest.dtype in _FLOAT_CAST_DTYPES
+            and source.is_contiguous()
+            and dest.is_contiguous()
+        ):
+            size = source.numel()
+            block = 1024
+            grid = (min(triton.cdiv(size, block), 1024),)
+            _cast_float_contiguous_kernel[grid](
+                source, dest, size, BLOCK=block, num_warps=1, num_stages=1
+            )
+            return
         if source.ndim == 0:
             _to_copy_func(source.reshape(1), out0=dest.reshape(1))
         else:

@@ -194,8 +194,10 @@ def _prepare_routes(gating_output, topk, per_expert_scale, num_warps, is_padding
         raise ValueError("topk must be an integer in [1, E]")
     if not isinstance(num_warps, int) or num_warps not in (1, 2, 4, 8, 16, 32):
         raise ValueError("num_warps must be a supported power of two")
-    if e > 1024 or gating_output.device.type != "cuda":
-        raise NotImplementedError("Gemma 4 routing supports CUDA and E <= 1024")
+    if e > 1024 or gating_output.device.type not in ("cuda", "musa"):
+        raise NotImplementedError(
+            "Gemma 4 routing requires CUDA or MUSA with E <= 1024"
+        )
     supported = (torch.float16, torch.bfloat16, torch.float32)
     if gating_output.dtype not in supported or per_expert_scale.dtype not in supported:
         raise NotImplementedError("Expected FP16, BF16 or FP32 logits and scales")

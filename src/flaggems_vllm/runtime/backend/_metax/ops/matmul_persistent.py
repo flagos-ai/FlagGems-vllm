@@ -28,6 +28,7 @@ This module exports only matmul, never global ATen overrides or unrelated
 reductions.
 """
 
+import logging
 import math
 from collections.abc import Callable
 from functools import cache
@@ -36,6 +37,9 @@ from typing import Any, NamedTuple
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
+
 
 __all__ = ["matmul_persistent"]
 
@@ -1866,6 +1870,7 @@ def matmul_persistent(a, b, *, out=None):
     and broadcast kernel whenever the device cannot hold the wide tile. No ATen
     dispatch registration is performed.
     """
+    logger.debug("GEMS_METAX MATMUL_PERSISTENT")
     shape = _validate(a, b, out)
     if torch.cuda.current_device() != a.device.index:
         with torch.cuda.device(a.device):
