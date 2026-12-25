@@ -72,10 +72,9 @@ _COMBINE_WARPS_DYN = 8
 _COMBINE_WARPS_FIXED = 4
 _COMBINE_BH_FIXED = 16
 
-# Enable mtgpu O1 + max-ilp per kernel without altering global defaults
-# (verified clean across b=1..128 direct-O and split-O fuzz with reduce_bst=True
-# and disable_mtgpu_licm=True).
-_LLC_OPTIONS = "-mtgpu-opt-level=1 -misched=mtgpu-max-ilp"
+# Enable mtgpu O1 per kernel without altering global defaults (combining O1 with
+# -misched=mtgpu-max-ilp and r2s_permute_n=True causes silent inf/nan corruption).
+_LLC_OPTIONS = "-mtgpu-opt-level=1"
 
 _COMMON_640_KWARGS = {
     "BLOCK_H": _BLOCK_H,
@@ -91,6 +90,7 @@ _COMMON_640_KWARGS = {
     "disable_mtgpu_licm": True,
     "fast_exp2": True,
     "auto_r2s_copy": True,
+    "r2s_permute_n": True,
     "tma_auto_group": True,
 }
 
@@ -270,6 +270,7 @@ def has_mthreads_mla_tle() -> bool:
             "disable_mtgpu_licm",
             "fast_exp2",
             "auto_r2s_copy",
+            "r2s_permute_n",
             "tma_auto_group",
             "llc_options",
             "enable_llc_opt",
@@ -465,14 +466,14 @@ def _build_descriptors(q: torch.Tensor, blocked_k: torch.Tensor, d: int):
         kv2d, shape=[kv2d.shape[0], d], strides=[d, 1], block_shape=[_BLOCK_N, 64]
     )
     n_pages = kv2d.shape[0] // _SUPPORTED_BLOCK_SIZE
-    vp = kv2d.view(n_pages, 8, 8, d)
+    vp = kv2d.view(n_pages, 8, 8, d).transpose(1, 2)
     vd = TensorDescriptor(
         vp,
         shape=[n_pages, 8, 8, d],
         strides=[
             kv2d.stride(0) * _SUPPORTED_BLOCK_SIZE,
-            kv2d.stride(0) * 8,
             kv2d.stride(0),
+            kv2d.stride(0) * 8,
             kv2d.stride(1),
         ],
         block_shape=[1, 8, 8, 64],
