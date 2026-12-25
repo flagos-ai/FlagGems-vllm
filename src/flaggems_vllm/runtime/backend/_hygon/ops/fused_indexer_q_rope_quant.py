@@ -128,11 +128,10 @@ def fused_indexer_q_rope_quant(
     q, cache, weights = index_q, index_q_cos_sin_cache, index_weights
     if (
         not use_fp4
-        and q.ndim == 3
-        and 512 <= q.shape[0] < 2**18
-        and q.shape[1:] == (64, 128)
-        and weights.shape == q.shape[:2]
-        and positions.shape == (q.shape[0],)
+        and 512 <= (tokens := positions.numel()) < 2**18
+        and positions.ndim == 1
+        and q.shape == (tokens, 64, 128)
+        and weights.shape == (tokens, 64)
         and cache.ndim == 2
         and cache.shape[1] == 64
         and cache.shape[0] > 0
@@ -155,7 +154,7 @@ def fused_indexer_q_rope_quant(
             scaled = torch.empty_like(weights, dtype=torch.float32)
             soft = arch == "gfx936"
             # Match the reference's separate FP32 products before BF16 rounding.
-            _block[(q.shape[0] * 4,)](
+            _block[(tokens * 4,)](
                 q,
                 positions,
                 cache,

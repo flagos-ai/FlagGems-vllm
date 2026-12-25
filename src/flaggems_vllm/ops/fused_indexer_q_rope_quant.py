@@ -5,6 +5,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.utils import libentry
+
 # MXFP4: 32 elements per block, packed 2 nibbles per byte, ue8m0 block scale.
 MXFP4_BLOCK_SIZE = 32
 
@@ -65,6 +67,7 @@ def _quantize_mxfp4_pair(x_lo, x_hi):
     return packed, ue8m0
 
 
+@libentry()
 @triton.jit
 def _fused_indexer_q_rope_quant_kernel(
     pos_ptr,
