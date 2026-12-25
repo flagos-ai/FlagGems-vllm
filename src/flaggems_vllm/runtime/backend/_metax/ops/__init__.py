@@ -116,6 +116,7 @@ from flaggems_vllm.runtime.backend._metax.ops.hc_split_sinkhorn import hc_split_
 from flaggems_vllm.runtime.backend._metax.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
+from flaggems_vllm.runtime.backend._metax.ops.insert_context_kv import insert_context_kv
 from flaggems_vllm.runtime.backend._metax.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._metax.ops.lightning_attention import (
     lightning_attention,
@@ -225,6 +226,7 @@ __all__ = [
     "hc_gate_mix",
     "hc_silu",
     "hc_split_sinkhorn",
+    "insert_context_kv",
     "int8_einsum",
     "lightning_attention",
     "linear_decode_forward",

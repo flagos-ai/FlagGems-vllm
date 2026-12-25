@@ -146,6 +146,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.indexer_epilogue import indexer_ep
 from flaggems_vllm.runtime.backend._hygon.ops.indexer_gemm_score import (
     indexer_gemm_score,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.insert_context_kv import insert_context_kv
 from flaggems_vllm.runtime.backend._hygon.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._hygon.ops.kda_gate_cumsum_triton import (
     kda_gate_cumsum_triton,
@@ -302,6 +303,7 @@ __all__ = [
     "ihc_pre",
     "indexer_epilogue",
     "indexer_gemm_score",
+    "insert_context_kv",
     "int8_einsum",
     "kda_gate_cumsum_triton",
     "kpool_state_compress",

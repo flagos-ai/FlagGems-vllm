@@ -101,6 +101,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.ihc_pre import ihc_pre, triton_ihc_pre
+from flaggems_vllm.runtime.backend._mthreads.ops.insert_context_kv import (
+    insert_context_kv,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.lightning_attention import (
     lightning_attention,
 )
@@ -259,6 +262,7 @@ __all__ = [
     "hc_gate_mix",
     "hc_silu",
     "ihc_pre",
+    "insert_context_kv",
     "lightning_attention",
     "linear_decode_forward",
     "mamba_mixer",
