@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ctypes as ct
 import functools
+import os
 import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -35,12 +36,31 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 
+
+def _resolve_tle_set_layout_flag(env_value: str | None, tlx_gpu: Any) -> bool:
+    """Return True only when explicitly opted in and TLE GPU layout APIs exist.
+
+    Upstream FlagTree main (prior to HCU TritonToTritonGPU explicit-layout
+    conversion fixes, FlagTree #2075) rejects ``tlx.gpu.set_layout`` in
+    ``_prepare_routed_dispatch`` alongside scalar reductions. Keeping it off by
+    default avoids compile failures on upstream FlagTree with zero measured
+    44-shape latency regression on gfx938 while preserving opt-in via
+    ``FLAGGEMS_MEGAMOE_ENABLE_TLE_SET_LAYOUT=1``.
+    """
+    enabled = (env_value or "").strip().lower() in ("1", "true", "yes", "on")
+    return bool(
+        enabled and hasattr(tlx_gpu, "set_layout") and hasattr(tlx_gpu, "BlockEncoding")
+    )
+
+
 try:
     import triton.experimental.tle.language as tlx
 
     _tlx_gpu = getattr(tlx, "gpu", None)
     _HAS_TLE_SET_LAYOUT = tl.constexpr(
-        hasattr(_tlx_gpu, "set_layout") and hasattr(_tlx_gpu, "BlockEncoding")
+        _resolve_tle_set_layout_flag(
+            os.environ.get("FLAGGEMS_MEGAMOE_ENABLE_TLE_SET_LAYOUT"), _tlx_gpu
+        )
     )
 except Exception:
     tlx = None
@@ -640,6 +660,31 @@ def _disable_hcu_buffer_ops():
         yield
 
 
+class _LauncherCache(dict):
+    """4-tuple launcher cache accepting legacy 3-tuple routed-only lookups.
+
+    ``origin/main`` keyed ``_persistent_launchers`` by 3-tuple
+    ``(ids_dtype, has_placement, output_scale)``. Normalizing 3-tuple queries
+    to ``has_shared=False`` keeps legacy serving adapters from falsely missing
+    and re-triggering collective ``warmup()`` on every eager Prefill layer.
+    """
+
+    @staticmethod
+    def _normalize(key):
+        if isinstance(key, tuple) and len(key) == 3:
+            return (key[0], bool(key[1]), float(key[2]), False)
+        return key
+
+    def __contains__(self, key):
+        return super().__contains__(self._normalize(key))
+
+    def __getitem__(self, key):
+        return super().__getitem__(self._normalize(key))
+
+    def get(self, key, default=None):
+        return super().get(self._normalize(key), default)
+
+
 class HygonFP8MegaMoEWorkspace:
     """Lock-free single-kernel persistent FP8 workspace for one EP8 token bucket on gfx938.
 
@@ -711,7 +756,7 @@ class HygonFP8MegaMoEWorkspace:
         self._slab = None
         self._persistent_sync = None
         self._route_slab = None
-        self._persistent_launchers = {}
+        self._persistent_launchers = _LauncherCache()
         self._dynamic_launchers = {}
         self._regime_sig = regime_signature(tokens, ncta or 256)
 

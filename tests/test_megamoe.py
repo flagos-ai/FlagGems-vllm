@@ -3705,6 +3705,67 @@ def test_megamoe_fp8_hygon_shared_weight_append_bitwise_equivalence():
     assert torch.equal(pw_direct._shared_base, pw_appended._shared_base)
 
 
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_launcher_cache_legacy_3tuple_compat():
+    """_LauncherCache accepts legacy 3-tuple lookups without confusing fused-shared."""
+    import importlib
+
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8"
+    )
+    ws = mod.HygonFP8MegaMoEWorkspace.__new__(mod.HygonFP8MegaMoEWorkspace)
+    ws._persistent_launchers = mod._LauncherCache()
+    assert isinstance(ws._persistent_launchers, dict)
+
+    routed_entry = ("routed_launchers", "routed_meta")
+    shared_entry = ("shared_launchers", "shared_meta")
+    ws._persistent_launchers[(torch.int32, False, 1.0, False)] = routed_entry
+    ws._persistent_launchers[(torch.int32, False, 2.5, True)] = shared_entry
+
+    # Legacy 3-tuple routed-only lookup (float or int scale) hits has_shared=False entry.
+    assert (torch.int32, False, 1.0) in ws._persistent_launchers
+    assert (torch.int32, False, 1) in ws._persistent_launchers
+    assert ws._persistent_launchers[(torch.int32, False, 1.0)] is routed_entry
+    assert ws._persistent_launchers.get((torch.int32, False, 1.0)) is routed_entry
+    assert ws.is_warmed(torch.int32, False, 1.0)
+    assert ws.is_warmed(torch.int32, False, 1.0, has_shared=False)
+
+    # Fused-shared-only entry must NOT satisfy legacy 3-tuple routed-only lookup.
+    assert (torch.int32, False, 2.5, True) in ws._persistent_launchers
+    assert ws.is_warmed(torch.int32, False, 2.5, has_shared=True)
+    assert (torch.int32, False, 2.5) not in ws._persistent_launchers
+    assert ws._persistent_launchers.get((torch.int32, False, 2.5)) is None
+    assert not ws.is_warmed(torch.int32, False, 2.5, has_shared=False)
+    with pytest.raises(KeyError):
+        _ = ws._persistent_launchers[(torch.int32, False, 2.5)]
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_tle_set_layout_opt_in_default_off():
+    """TLE set_layout stays off by default and honors explicit env opt-in."""
+    import importlib
+    from types import SimpleNamespace
+
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8"
+    )
+    fake_gpu_full = SimpleNamespace(set_layout=object(), BlockEncoding=object())
+    fake_gpu_partial = SimpleNamespace(set_layout=object())
+
+    assert mod._resolve_tle_set_layout_flag(None, fake_gpu_full) is False
+    assert mod._resolve_tle_set_layout_flag("", fake_gpu_full) is False
+    assert mod._resolve_tle_set_layout_flag("0", fake_gpu_full) is False
+    assert mod._resolve_tle_set_layout_flag("false", fake_gpu_full) is False
+    assert mod._resolve_tle_set_layout_flag("1", fake_gpu_full) is True
+    assert mod._resolve_tle_set_layout_flag("true", fake_gpu_full) is True
+    assert mod._resolve_tle_set_layout_flag("1", fake_gpu_partial) is False
+    assert mod._resolve_tle_set_layout_flag("1", None) is False
+    if not os.environ.get("FLAGGEMS_MEGAMOE_ENABLE_TLE_SET_LAYOUT"):
+        assert bool(mod._HAS_TLE_SET_LAYOUT.value) is False
+
+
 if __name__ == "__main__":
     if _IS_ACCURACY_WORKER:
         _run_accuracy_worker()
