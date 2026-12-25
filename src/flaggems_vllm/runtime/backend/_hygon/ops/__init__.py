@@ -37,6 +37,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.causal_conv1d_update import (  # n
 from flaggems_vllm.runtime.backend._hygon.ops.chunk_gated_delta_rule_fwd import (
     chunk_gated_delta_rule_fwd,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.chunk_gla_fwd_o_gk import (
+    chunk_gla_fwd_o_gk,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.compress_norm_mrope import (  # noqa: F401
     qwen4_compress_norm_mrope_store_groups,
 )
@@ -63,6 +66,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache import (
 )
 from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache_w8a8 import (
     flash_mla_with_kvcache_w8a8,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.flashmla_sparse import (
+    flash_mla_sparse_fwd,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.fused_add_rms_norm import (
     fused_add_rms_norm,
@@ -149,9 +155,11 @@ from flaggems_vllm.runtime.backend._hygon.ops.kpool_state_compress import (
 )
 from flaggems_vllm.runtime.backend._hygon.ops.lightning_attention import (
     lightning_attention,
-    lightning_attention_decode,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.lightning_indexer import lightning_indexer
+from flaggems_vllm.runtime.backend._hygon.ops.linear_decode_forward import (
+    linear_decode_forward,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._hygon.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._hygon.ops.marlin_gemm import marlin_gemm
@@ -244,6 +252,7 @@ __all__ = [
     "chunk_gated_delta_rule_fwd",
     "chunk_gated_delta_rule_w8a16",
     "chunk_gated_delta_rule_w8a16_int8",
+    "chunk_gla_fwd_o_gk",
     "chunk_kda_fwd_intra_token_parallel",
     "compute_slot_mappings",
     "compute_topk_scores",
@@ -252,6 +261,7 @@ __all__ = [
     "deep_gemm_fp8_o_proj",
     "dsv41_o_proj",
     "flash_mla",
+    "flash_mla_sparse_fwd",
     "flash_mla_sparse_fwd_w8a8",
     "flash_mla_sparse_fwd_w8a8_int8",
     "flash_mla_with_kvcache",
@@ -296,8 +306,8 @@ __all__ = [
     "kda_gate_cumsum_triton",
     "kpool_state_compress",
     "lightning_attention",
-    "lightning_attention_decode",
     "lightning_indexer",
+    "linear_decode_forward",
     "mamba_mixer",
     "marlin_gemm",
     "matmul_persistent",

@@ -5,6 +5,7 @@
 from flaggems_vllm.ops.FLA.bwd_preprocess import parallel_attn_bwd_preprocess
 from flaggems_vllm.ops.FLA.chunk import chunk_gated_delta_rule_fwd
 from flaggems_vllm.ops.FLA.chunk_gdn2 import chunk_gdn2
+from flaggems_vllm.ops.FLA.chunk_gla_fwd_o_gk import chunk_gla_fwd_o_gk
 from flaggems_vllm.ops.FLA.chunk_kda import (
     chunk_kda,
     chunk_kda_fwd,
@@ -49,6 +50,7 @@ __all__ = [
     "autotune_cache_kwargs",
     "chunk_gated_delta_rule_fwd",
     "chunk_gdn2",
+    "chunk_gla_fwd_o_gk",
     "chunk_kda",
     "chunk_kda_fwd",
     "chunk_kda_fwd_intra",

@@ -7,6 +7,7 @@ per tile and record the largest omitted key. A second launch merges the
 candidates and revisits tiles only when the omitted keys can change the result.
 """
 
+import logging
 from functools import lru_cache
 
 import torch
@@ -20,6 +21,9 @@ from flaggems_vllm.ops.cooperative_topk import (
     _radix_digit,
 )
 from flaggems_vllm.utils import libentry, libtuner
+
+logger = logging.getLogger(__name__)
+
 
 try:
     from triton.experimental.tle.language import gpu
@@ -532,6 +536,7 @@ def _wide_topk(logits, lengths, output, workspace, k, max_seq_len):
 
 
 def cooperative_topk(logits, lengths, output, workspace, k, max_seq_len):
+    logger.debug("GEMS_METAX COOPERATIVE_TOPK")
     c550 = logits.device.type == "cuda" and _is_c550(logits.device)
     return _cooperative_topk_impl(
         logits,

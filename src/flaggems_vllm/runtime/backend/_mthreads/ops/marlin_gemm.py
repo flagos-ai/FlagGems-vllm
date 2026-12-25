@@ -41,6 +41,7 @@ optimizations:
    with pre-bound compiled launcher caching (``compiled[grid]``).
 """
 
+import logging
 import threading
 from typing import Optional
 
@@ -51,6 +52,9 @@ import triton.language as tl
 from flaggems_vllm import runtime
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import has_triton_tle, libentry, libtuner
+
+logger = logging.getLogger(__name__)
+
 
 if has_triton_tle(3, 6, 0):
     try:
@@ -765,6 +769,7 @@ def marlin_gemm(
     zero points for AWQ. The kernel preserves FP32 accumulation with either
     reduction flag. A supplied output buffer must have independent storage.
     """
+    logger.debug("GEMS_MTHREADS MARLIN_GEMM")
     return _marlin_gemm(
         a,
         c,

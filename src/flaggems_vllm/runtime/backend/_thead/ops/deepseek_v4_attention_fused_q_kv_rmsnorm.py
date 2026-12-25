@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from typing import Tuple
 
 import torch
@@ -19,6 +20,9 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.runtime import torch_device_fn
+
+logger = logging.getLogger(__name__)
+
 
 _LARGE_N_THRESHOLD = 4096
 
@@ -554,6 +558,7 @@ def fused_q_kv_rmsnorm(
     kv_weight: torch.Tensor,
     eps: float,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    logger.debug("GEMS_THEAD FUSED_Q_KV_RMSNORM")
     _check_inputs(
         qr,
         kv,

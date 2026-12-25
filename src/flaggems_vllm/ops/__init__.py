@@ -89,6 +89,7 @@ from flaggems_vllm.ops.watermark import draft_watermarking_mask
 from flaggems_vllm.ops.DSA.bin_topk import bucket_sort_topk
 from flaggems_vllm.ops.FLA import (
     chunk_gated_delta_rule_fwd,
+    chunk_gla_fwd_o_gk,
     chunk_kda,
     chunk_kda_fwd,
     chunk_kda_fwd_with_cumulative_g,
@@ -439,6 +440,7 @@ __all__ = [
     "causal_conv1d_update",
     "chunk_gated_delta_rule",
     "chunk_gated_delta_rule_fwd",
+    "chunk_gla_fwd_o_gk",
     "chunk_kda",
     "chunk_kda_fwd",
     "chunk_kda_fwd_h",
@@ -814,7 +816,10 @@ elif (
 ):
     from flaggems_vllm.runtime.backend._nvidia.hopper import ops as _lightning_ops
 
-if hasattr(_lightning_ops, "lightning_attention_decode"):
+if hasattr(_lightning_ops, "lightning_attention"):
     lightning_attention = _lightning_ops.lightning_attention
-    lightning_attention_decode = _lightning_ops.lightning_attention_decode
-    __all__ += ["lightning_attention", "lightning_attention_decode"]
+    __all__.append("lightning_attention")
+
+if hasattr(_lightning_ops, "linear_decode_forward"):
+    linear_decode_forward = _lightning_ops.linear_decode_forward
+    __all__.append("linear_decode_forward")
