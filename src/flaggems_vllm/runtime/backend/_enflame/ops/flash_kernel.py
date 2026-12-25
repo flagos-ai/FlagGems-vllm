@@ -288,9 +288,9 @@ def keep(cfg, must_keep=None):
     #   dropout) and every plain d>=192 launch;
     #   (32, 128, 4) wins masked d>=192 launches.
     # BN=128 turns the causal masking frame into a single tile and the smaller
-    # BLOCK_M doubles CTA residency; stages 2/3 and PRE_LOAD_V=False were
-    # within noise on every probed shape, so only those survive here.
-    if cfg.num_stages not in (2, 3) or cfg.kwargs.get("PRE_LOAD_V", False):
+    # BLOCK_M doubles CTA residency; stage 2 was within noise of stage 3 on
+    # every probed shape, so only stage 3 survives here.
+    if cfg.num_stages != 3 or cfg.kwargs.get("PRE_LOAD_V", False):
         return bool(must_keep and cfg in must_keep)
     return (BM, BN, w) in ((128, 128, 8), (64, 128, 4), (32, 128, 4)) or (
         must_keep and cfg in must_keep
@@ -305,7 +305,7 @@ _FW_TILE_CONFIGS = (
             num_stages=s,
         )
         for bm, bn, w in ((128, 128, 8), (64, 128, 4), (32, 128, 4))
-        for s in (2, 3)
+        for s in (3,)
     ),
 )
 
@@ -896,7 +896,7 @@ def flash_fwd_kernel(
 # storms on the failing cards); plain-uneven launches were never observed
 # deadlocking on any tile. This second autotuner entry therefore restricts
 # the candidate tiles to the proven-safe (32, 128, 4) family;
-# flash_api.mha_fwd routes the masked-uneven d < 192 launches here. A
+# flash_api.mha_fwd routes the masked d < 192 launches here. A
 # separate entry is required because the autotuner caches one winner per
 # (d, is_dropout, is_local, is_causal) key: the first launch of the key (an
 # even-length shape in tests and the official bench) would otherwise cache
