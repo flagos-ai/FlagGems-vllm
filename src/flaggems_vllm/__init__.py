@@ -103,6 +103,3 @@ __all__ = [
     "use_symm_mem",
     "vocab_parallel_embedding",
 ]
-
-if "megagate" in globals():
-    __all__.append("megagate")
