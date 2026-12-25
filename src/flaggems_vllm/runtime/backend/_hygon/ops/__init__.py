@@ -164,7 +164,10 @@ from flaggems_vllm.runtime.backend._hygon.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._hygon.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._hygon.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._hygon.ops.matmul_persistent import matmul_persistent
-from flaggems_vllm.runtime.backend._hygon.ops.megagate import megagate
+from flaggems_vllm.runtime.backend._hygon.ops.megagate import (
+    create_megagate_context,
+    megagate,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.megamhc import (
     create_mega_mhc_workspace,
     mega_mhc,
@@ -259,6 +262,7 @@ __all__ = [
     "compute_topk_scores",
     "cooperative_topk",
     "create_mega_mhc_workspace",
+    "create_megagate_context",
     "deep_gemm_fp8_o_proj",
     "dsv41_o_proj",
     "flash_mla",

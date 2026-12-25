@@ -1713,9 +1713,7 @@ HYGON_CASES = tuple(
 
 
 def prepare_hygon_megagate(profile, x, weight, bias):
-    from flaggems_vllm.runtime.backend._hygon.ops.megagate import MegaGateContext
-
-    context = MegaGateContext(profile.name)
+    context = flaggems_vllm.create_megagate_context(profile=profile.name)
     context.prepare(x)
     return partial(
         flaggems_vllm.megagate, x, weight, bias, profile=profile.name, context=context
@@ -1941,7 +1939,8 @@ class TestHygonMegaGateContext:
     @pytest.mark.parametrize("warps", [8, 4])
     @torch.inference_mode()
     def test_qwen_routing_stays_in_tile(self, warps):
-        from flaggems_vllm.runtime.backend._hygon.mega.megagate.kernels import (
+        # The public API launches the full grid. This check isolates one tile.
+        from flaggems_vllm.runtime.backend._hygon.mega.megagate.kernels import (  # noqa: flaggems_vllm_dispatch
             _qwen_pruned_megagate,
         )
 
