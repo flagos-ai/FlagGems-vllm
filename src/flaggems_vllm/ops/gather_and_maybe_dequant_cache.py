@@ -16,12 +16,13 @@
 
 Mirrors the page-task mapping of ``gather_and_maybe_dequant_cache`` in vLLM's
 CUDA cache kernels.  A program owns a tile of consecutive output tokens: each
-row binary-searches ``cu_seq_lens`` for its request, derives the source token
-from ``seq_starts`` (when present), translates that through ``block_table``
-and copies the row from the paged cache into the contiguous output workspace.
-FP8 E4M3/E5M2 cache bytes are converted to FP32 through their storage
-interpretation, multiplied by the scalar storage scale, and rounded to the
-destination dtype (FP32, FP16 or BF16) in the same step.
+row finds its request in ``cu_seq_lens`` (validated interpolation for deep
+search, binary search otherwise), derives the source token from ``seq_starts``
+(when present), translates that through ``block_table`` and copies the row
+from the paged cache into the contiguous output workspace.  FP8 E4M3/E5M2
+cache bytes are converted to FP32 through their storage interpretation,
+multiplied by the scalar storage scale, and rounded to the destination dtype
+(FP32, FP16 or BF16) in the same step.
 
 The upstream kernel ignores ``token_to_seq``; it is accepted to keep the vLLM
 call signature and callers do not need to change.
@@ -30,6 +31,7 @@ call signature and callers do not need to change.
 from __future__ import annotations
 
 import logging
+from functools import lru_cache
 from typing import Optional
 
 import torch
@@ -51,6 +53,7 @@ _SUPPORTED_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
 _FP8_E4M3_NAMES = ("fp8", "fp8_e4m3", "fp8_ds_mla")
 _FP8_E5M2_NAMES = ("fp8_e5m2",)
+_FP8_NAMES = _FP8_E4M3_NAMES + _FP8_E5M2_NAMES
 # vLLM's unquantized cache names are auto/float16/bfloat16; float32 is not a
 # valid --kv-cache-dtype choice and must stay unsupported.
 _AUTO_NAMES = ("auto", "float16", "bfloat16")
@@ -317,7 +320,7 @@ def _kv_cache_data_type(
                 f"Unsupported output dtype for kv cache gather: {dst.dtype}"
             )
         return FP8_KV_CACHE_DATA_TYPE_AUTO
-    if kv_cache_dtype in _FP8_E4M3_NAMES:
+    if kv_cache_dtype in _FP8_NAMES:
         if src_cache.dtype != torch.uint8:
             raise NotImplementedError(
                 "FP8 KV cache must be stored as uint8 bytes; " f"got {src_cache.dtype}"
@@ -326,22 +329,18 @@ def _kv_cache_data_type(
             raise NotImplementedError(
                 f"Unsupported output dtype for kv cache dequant: {dst.dtype}"
             )
-        return FP8_KV_CACHE_DATA_TYPE_FP8E4M3
-    if kv_cache_dtype in _FP8_E5M2_NAMES:
-        if src_cache.dtype != torch.uint8:
-            raise NotImplementedError(
-                "FP8 KV cache must be stored as uint8 bytes; " f"got {src_cache.dtype}"
-            )
-        if dst.dtype not in _SUPPORTED_DTYPES:
-            raise NotImplementedError(
-                f"Unsupported output dtype for kv cache dequant: {dst.dtype}"
-            )
+        if kv_cache_dtype in _FP8_E4M3_NAMES:
+            return FP8_KV_CACHE_DATA_TYPE_FP8E4M3
         return FP8_KV_CACHE_DATA_TYPE_FP8E5M2
     raise NotImplementedError(f"Unsupported kv_cache_dtype: {kv_cache_dtype}")
 
 
+@lru_cache(maxsize=None)
 def _use_native_e4m3(device):
-    """SM89+ has native E4M3 conversion; earlier NVIDIA GPUs need software."""
+    """SM89+ has native E4M3 conversion; earlier NVIDIA GPUs need software.
+
+    The capability is fixed per device, so cache the query across launches.
+    """
     return torch.cuda.get_device_capability(device) >= (8, 9)
 
 
