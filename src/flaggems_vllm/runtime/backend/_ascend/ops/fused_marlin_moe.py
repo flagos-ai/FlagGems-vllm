@@ -455,11 +455,17 @@ def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
             )
             if batch == m:
                 preserve_w4_bm128 = bits == 4 and bm == 128
-            # Use a single chunk for small batches to avoid the prefix-sum kernel;
-            # spread larger batches across vector cores.
+            # Spread routes across vector cores when parallel raw routing is active;
+            # otherwise keep a single chunk for small batches to avoid prefix-sum overhead.
+            parallel_raw_route = (
+                supports_raw_decode()
+                and r > 128
+                and e <= 512
+                and _env_int("FLAGGEMS_ASCEND_MARLIN_RAW_ROUTE", 1) != 0
+            )
             route_block = (
                 min(1024, max(32, triton.next_power_of_2(r)))
-                if r <= 1024
+                if r <= 1024 and not parallel_raw_route
                 else min(
                     1024,
                     max(
@@ -735,6 +741,12 @@ def grouped_route_moe(
     e, _, n2 = s1.shape
     n = n2 // 2
     t = topk_ids.shape[1]
+    raw_route_en = (
+        supports_raw_decode()
+        and e <= 512
+        and _env_int("FLAGGEMS_ASCEND_MARLIN_RAW_ROUTE", 1) != 0
+    )
+    sort_limit = 128 if raw_route_en else 4096
     routes, counts, offsets, experts, inv = route_experts(
         topk_ids,
         e,
@@ -742,7 +754,7 @@ def grouped_route_moe(
         padded,
         route_block,
         need_routes,
-        use_small_m and e >= 128 and m * t <= 4096,
+        use_small_m and e >= 128 and m * t <= sort_limit,
     )
     # Gather directly into Cube L1: full 4096-wide for BM<=16, or two 32x2048
     # L1 slabs for BM=32 (128 KiB L1 + 256 KiB weight stages <= 512 KiB L1).
@@ -765,10 +777,37 @@ def grouped_route_moe(
                     counts, offsets, packed_x, e, bm, k, num_warps=1, multibuffer=False,
                     **no_auto_blockify_kwargs(),
                 )
-            scatter_token_rows[(min(m, vector_cores),)](
-                x, inv, packed_x, m, k, t, num_warps=1, multibuffer=True,
-                **no_auto_blockify_kwargs(),
+            use_raw_scatter = (
+                supports_raw_decode()
+                and x.dtype in (torch.bfloat16, torch.float16)
+                and k >= 16
+                and k % 16 == 0
+                and t <= 16
+                and x.is_contiguous()
+                and (x_ptr := tensor_data_ptr(x)) is not None
+                and x_ptr % 32 == 0
+                and (px_ptr := tensor_data_ptr(packed_x)) is not None
+                and px_ptr % 32 == 0
             )
+            if use_raw_scatter:
+                scatter_seg_raw_kernel[(min(m, vector_cores),)](
+                    x.reshape(-1).view(torch.int16),
+                    inv,
+                    packed_x.reshape(-1).view(torch.int16),
+                    m,
+                    0,
+                    padded,
+                    k,
+                    t,
+                    enable_auto_bind_sub_block=False,
+                    disable_auto_cv_work_space_manage=True,
+                    **no_auto_blockify_kwargs(),
+                )
+            else:
+                scatter_token_rows[(min(m, vector_cores),)](
+                    x, inv, packed_x, m, k, t, num_warps=1, multibuffer=True,
+                    **no_auto_blockify_kwargs(),
+                )
         else:
             pack_hidden_states(
                 x, routes, counts, offsets, experts, packed_x, bm, t, skip_pad=panel
