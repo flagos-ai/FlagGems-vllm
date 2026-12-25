@@ -46,6 +46,7 @@ same kernels run on both toolchains.
 
 from __future__ import annotations
 
+import logging
 import os
 
 import numpy as np
@@ -55,9 +56,6 @@ import triton.language as tl
 
 from flaggems_vllm.ops.FLA.chunk_delta_h import chunk_gated_delta_rule_fwd_h
 from flaggems_vllm.ops.FLA.chunk_gla import chunk_gla_fwd_o_gk
-from flaggems_vllm.ops.FLA.chunk_kda import (
-    _fused_kda_gate_beta as _fused_gate_beta_impl,
-)
 from flaggems_vllm.ops.FLA.chunk_kda import (
     _kda_gate_chunk_cumsum_kernel,
     _validate_chunk_kda_inputs,
@@ -71,20 +69,26 @@ from flaggems_vllm.ops.FLA.chunk_kda import (
     chunk_kda_with_fused_gate_fwd as _generic_chunk_kda_with_fused_gate_fwd,
 )
 from flaggems_vllm.ops.FLA.chunk_kda import fused_kda_gate as _generic_fused_kda_gate
-from flaggems_vllm.ops.FLA.chunk_kda import (
-    fused_kda_gate_beta as _generic_fused_kda_gate_beta,
-)
-from flaggems_vllm.ops.FLA.chunk_kda_scaled_dot_kkt_fwd import (
-    chunk_kda_scaled_dot_kkt_fwd,
-)
 from flaggems_vllm.ops.FLA.chunk_kda_with_fused_gate import _norm_rows
 from flaggems_vllm.ops.FLA.solve_tril import solve_tril
 from flaggems_vllm.ops.FLA.utils import tensor_cache
+from flaggems_vllm.runtime.backend._ascend.FLA.chunk_kda_scaled_dot_kkt_fwd import (
+    chunk_kda_scaled_dot_kkt_fwd,
+)
+from flaggems_vllm.runtime.backend._ascend.FLA.fused_kda_gate_beta import (
+    _fused_kda_gate_beta as _fused_gate_beta_impl,
+)
+from flaggems_vllm.runtime.backend._ascend.FLA.fused_kda_gate_beta import (
+    fused_kda_gate_beta,
+)
 from flaggems_vllm.runtime.backend._ascend.FLA.recompute_w_u_fwd import (
     recompute_w_u_fwd as _staged_recompute_w_u_fwd,
 )
 from flaggems_vllm.utils import libentry
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
+
+logger = logging.getLogger(__name__)
+
 
 # The kernels below need exactly two slice primitives. FlagTree provides them
 # as ``tle.dsa.extract_slice`` / ``insert_slice``; stock triton-ascend ships the
@@ -702,31 +706,25 @@ if HAS_TLE_KDA:
                     b_gq0 = tl.where(m_c[:, None] & in_sb0, exp2(b_reb0), 0.0)
                     b_gk0 = tl.where(m_c[:, None] & in_sb0, exp2(-b_reb0), 0.0)
                     b_gq1 = tl.where(m_c[:, None] & in_sb1, exp2(b_reb1), 0.0)
-                    b_gk1 = tl.where(m_c[:, None] & in_sb1, exp2(-b_reb1), 0.0)
-                    # Fold the band-1 -> band-0 anchor shift into the exponent.
-                    # Multiplying by exp2(a1 - a0) underflows to zero at BT=64
-                    # for saturated gates (~230 log2), dropping the cross band.
-                    b_gk0_corr = tl.where(
-                        m_c[:, None] & in_sb0, exp2(b_anchor1 - b_gc), 0.0
-                    )
-
+                    # The band-1 right factor exp2(a1 - g) is also exactly
+                    # the band-1 -> band-0 cross factor.  Keeping it
+                    # un-gated by ``in_sb1`` lets one dot cover both.
+                    b_gk1 = tl.where(m_c[:, None], exp2(b_anchor1 - b_gc), 0.0)
                     b_qg0_t = (b_qf * b_gq0).to(tl.bfloat16)
                     b_qg1_t = (b_qf * b_gq1).to(tl.bfloat16)
                     b_kg0_t = tl.trans((b_kf * b_gk0).to(tl.bfloat16))
                     b_kg1_t = tl.trans((b_kf * b_gk1).to(tl.bfloat16))
-                    b_kg0_corr_t = tl.trans((b_kf * b_gk0_corr).to(tl.bfloat16))
                     b_kq0_t = (b_kf * b_gq0).to(tl.bfloat16)
                     b_kq1_t = (b_kf * b_gq1).to(tl.bfloat16)
+
+                    b_Aqk = tl.dot(b_qg0_t, b_kg0_t, out_dtype=tl.float32)
+                    b_Aqk += tl.dot(b_qg1_t, b_kg1_t, out_dtype=tl.float32)
+                    b_Akk = tl.dot(b_kq0_t, b_kg0_t, out_dtype=tl.float32)
+                    b_Akk += tl.dot(b_kq1_t, b_kg1_t, out_dtype=tl.float32)
 
                     m_Aqk = o_i[:, None] >= o_i[None, :]
                     m_Akk = o_i[:, None] > o_i[None, :]
                     m_I = o_i[:, None] == o_i[None, :]
-                    b_Aqk = tl.dot(b_qg0_t, b_kg0_t, out_dtype=tl.float32)
-                    b_Aqk += tl.dot(b_qg1_t, b_kg1_t, out_dtype=tl.float32)
-                    b_Aqk += tl.dot(b_qg1_t, b_kg0_corr_t, out_dtype=tl.float32)
-                    b_Akk = tl.dot(b_kq0_t, b_kg0_t, out_dtype=tl.float32)
-                    b_Akk += tl.dot(b_kq1_t, b_kg1_t, out_dtype=tl.float32)
-                    b_Akk += tl.dot(b_kq1_t, b_kg0_corr_t, out_dtype=tl.float32)
 
                     b_Aqk = b_Aqk * b_q_rstd[:, None] * b_k_rstd[None, :]
                     b_Aqk = tl.where(m_Aqk, b_Aqk * scale, 0.0)
@@ -937,11 +935,42 @@ if HAS_TLE_KDA:
                     b_r11k * (b_beta1[:, None] * b_kr1[:, None] * b_kr1[None, :]),
                     0.0,
                 )
-                # NEUMANN_STAGES == 0: (I + L)^-1 = I - L exactly on the
-                # strictly-lower L (the series terminates because L is
-                # nilpotent, and ||L|| is far below the truncation bound).
-                b_i0 = diag.to(tl.float32) - b_l0
-                b_i11 = diag.to(tl.float32) - b_l11
+                # Invert the two diagonal 32x32 blocks with the same doubling
+                # series, then assemble the Schur complement exactly:
+                #   (I-L)^-1 = [[D0, 0], [D1 L10 D0, D1]].
+                # The old I-L approximation dropped every higher-order term
+                # within a band and the whole D1 L10 D0 cross term.
+                b_diag = diag.to(tl.float32)
+                b_i0 = b_diag - b_l0
+                b_l00_2 = tl.dot(
+                    b_l0.to(tl.bfloat16), b_l0.to(tl.bfloat16), out_dtype=tl.float32
+                ).to(tl.bfloat16)
+                b_i0 += tl.dot(b_i0.to(tl.bfloat16), b_l00_2, out_dtype=tl.float32)
+                b_l00_4 = tl.dot(b_l00_2, b_l00_2, out_dtype=tl.float32).to(tl.bfloat16)
+                b_i0 += tl.dot(b_i0.to(tl.bfloat16), b_l00_4, out_dtype=tl.float32)
+                b_l00_8 = tl.dot(b_l00_4, b_l00_4, out_dtype=tl.float32).to(tl.bfloat16)
+                b_i0 += tl.dot(b_i0.to(tl.bfloat16), b_l00_8, out_dtype=tl.float32)
+
+                b_i11 = b_diag - b_l11
+                b_l11_2 = tl.dot(
+                    b_l11.to(tl.bfloat16), b_l11.to(tl.bfloat16), out_dtype=tl.float32
+                ).to(tl.bfloat16)
+                b_i11 += tl.dot(b_i11.to(tl.bfloat16), b_l11_2, out_dtype=tl.float32)
+                b_l11_4 = tl.dot(b_l11_2, b_l11_2, out_dtype=tl.float32).to(tl.bfloat16)
+                b_i11 += tl.dot(b_i11.to(tl.bfloat16), b_l11_4, out_dtype=tl.float32)
+                b_l11_8 = tl.dot(b_l11_4, b_l11_4, out_dtype=tl.float32).to(tl.bfloat16)
+                b_i11 += tl.dot(b_i11.to(tl.bfloat16), b_l11_8, out_dtype=tl.float32)
+
+                b_i10 = tl.dot(
+                    b_i11.to(tl.bfloat16),
+                    b_l10.to(tl.bfloat16),
+                    out_dtype=tl.float32,
+                )
+                b_i10 = tl.dot(
+                    b_i10.to(tl.bfloat16),
+                    b_i0.to(tl.bfloat16),
+                    out_dtype=tl.float32,
+                )
 
                 st = Aqk.dtype.element_ty
                 r0 = o_h[:, None] * BT + o_h[None, :]
@@ -955,7 +984,7 @@ if HAS_TLE_KDA:
                 tl.store(p_Aqk + r1h, b_aq11.to(st), mask=m1[:, None])
                 tl.store(p_Akk + r0, b_i0.to(st), mask=m0[:, None])
                 tl.store(p_Akk + r0h, b_zero, mask=m0[:, None])
-                tl.store(p_Akk + r1, (-b_l10).to(st), mask=m1[:, None])
+                tl.store(p_Akk + r1, b_i10.to(st), mask=m1[:, None])
                 tl.store(p_Akk + r1h, b_i11.to(st), mask=m1[:, None])
 
     def _ascend_kda_fwd_intra(
@@ -1454,10 +1483,12 @@ if HAS_TLE_KDA:
         n_v = triton.cdiv(V, bv)
         total_chunks = NC if cu_seqlens is None else NC_global
         n_bh = v.shape[0] * HV if cu_seqlens is None else HV
-        grid_tc = min(total_chunks, max(1, 65535 // max(1, n_v * n_bh)))
         if cu_seqlens is None:
-            grid = (n_v, grid_tc, n_bh)
+            # One program loops over all chunks of a batch/head.  Extra time-chunk
+            # parallelism only multiplies launch/scheduling overhead on Ascend.
+            grid = (n_v, 1, n_bh)
         else:
+            grid_tc = min(total_chunks, max(1, 65535 // max(1, n_v * n_bh)))
             grid = (n_v, grid_tc, HV)
         _ascend_kda_fwd_output_kernel[grid](
             qg_ws=ws,
@@ -1639,13 +1670,6 @@ if HAS_TLE_KDA:
                 b_Ai = b_Ai + tl.dot(b_Ai.to(tl.bfloat16), b_L4, out_dtype=tl.float32)
                 b_L8 = tl.dot(b_L4, b_L4, out_dtype=tl.float32).to(tl.bfloat16)
                 b_Ai = b_Ai + tl.dot(b_Ai.to(tl.bfloat16), b_L8, out_dtype=tl.float32)
-                if BT == 32:
-                    # L is strictly lower triangular. Include powers through
-                    # L**31 to retain the full inverse for a 32-row chunk.
-                    b_L16 = tl.dot(b_L8, b_L8, out_dtype=tl.float32).to(tl.bfloat16)
-                    b_Ai = b_Ai + tl.dot(
-                        b_Ai.to(tl.bfloat16), b_L16, out_dtype=tl.float32
-                    )
 
                 tl.store(Akk + ptrs_a, b_Ai.to(Akk.dtype.element_ty))
 
@@ -1822,6 +1846,349 @@ if HAS_TLE_KDA:
                     mask=m_v[None, :],
                 )
 
+    @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
+    @triton.jit(do_not_specialize=["T", "NC"])
+    def _raw_kda_prep_vec_kernel(
+        q,
+        k,
+        g,
+        beta,
+        A_log,
+        dt_bias,
+        ws,
+        Lmat,
+        Rmat,
+        decay,
+        beta_out,
+        lower_bound,
+        g_scale,
+        l2norm_eps,
+        cu_seqlens,
+        chunk_indices,
+        T,
+        NC,
+        H: tl.constexpr,
+        HV: tl.constexpr,
+        K: tl.constexpr,
+        BT: tl.constexpr,
+        IS_VARLEN: tl.constexpr,
+    ):
+        i_tc, i_bh = tl.program_id(0), tl.program_id(1)
+        i_hv = i_bh % HV
+        i_h = i_hv // (HV // H)
+        o_i = tl.arange(0, BT)
+        o_k = tl.arange(0, K)
+        for tile in range(i_tc, NC, tl.num_programs(0)):
+            if IS_VARLEN:
+                i_n = tl.load(chunk_indices + tile * 2).to(tl.int32)
+                i_t = tl.load(chunk_indices + tile * 2 + 1).to(tl.int32)
+                bos = tl.load(cu_seqlens + i_n).to(tl.int32)
+                length = tl.load(cu_seqlens + i_n + 1).to(tl.int32) - bos
+                gid = bos // BT + i_n + i_t
+            else:
+                i_t = tile
+                bos = (i_bh // HV) * T
+                length = T
+                gid = (i_bh // HV) * NC + i_t
+            block = gid.to(tl.int64) * HV + i_hv
+            if i_t * BT < length:
+                p_q = q + (bos * H + i_h).to(tl.int64) * K
+                p_k = k + (bos * H + i_h).to(tl.int64) * K
+                p_g = g + (bos * HV + i_hv).to(tl.int64) * K
+                p_beta = beta + bos * HV + i_hv
+                o_c = i_t * BT + o_i
+                m_c = o_c < length
+                ptrs_qk = o_c[:, None] * (H * K) + o_k[None, :]
+                ptrs_g = o_c[:, None] * (HV * K) + o_k[None, :]
+                b_q = tl.load(p_q + ptrs_qk, mask=m_c[:, None], other=0.0).to(
+                    tl.float32
+                )
+                b_k = tl.load(p_k + ptrs_qk, mask=m_c[:, None], other=0.0).to(
+                    tl.float32
+                )
+                b_g = tl.load(p_g + ptrs_g, mask=m_c[:, None], other=0.0).to(tl.float32)
+                b_q_rstd = 1.0 / tl.sqrt(tl.sum(b_q * b_q, 1) + l2norm_eps)
+                b_k_rstd = 1.0 / tl.sqrt(tl.sum(b_k * b_k, 1) + l2norm_eps)
+                b_qn = b_q * b_q_rstd[:, None]
+                b_kn = b_k * b_k_rstd[:, None]
+                b_A = exp2(tl.load(A_log + i_hv).to(tl.float32) * g_scale)
+                b_bias = tl.load(dt_bias + i_hv * K + o_k).to(tl.float32)
+                b_g = (lower_bound * g_scale) * tl.sigmoid(
+                    b_A * (b_g + b_bias[None, :])
+                )
+                b_gc = tl.cumsum(tl.where(m_c[:, None], b_g, 0.0), axis=0)
+                b_gq = exp2(b_gc)
+                b_gn = tl.sum(tl.where(o_i[:, None] == BT - 1, b_gc, 0.0), 0)
+                b_piv = tl.sum(tl.where(o_i[:, None] == (BT // 2 - 1), b_gc, 0.0), 0)
+                left = exp2(b_gc - b_piv[None, :])
+                right_inv = exp2(b_piv[None, :] - b_gc)
+                tl.store(
+                    Lmat + block * 2 * BT * K + o_i[:, None] * K + o_k[None, :],
+                    (b_qn * left).to(tl.bfloat16),
+                )
+                tl.store(
+                    Lmat + block * 2 * BT * K + (BT + o_i[:, None]) * K + o_k[None, :],
+                    (b_kn * left).to(tl.bfloat16),
+                )
+                tl.store(
+                    Rmat + block * K * BT + o_k[:, None] * BT + o_i[None, :],
+                    tl.trans((b_kn * right_inv).to(tl.bfloat16)),
+                )
+                b_beta = tl.sigmoid(
+                    tl.load(p_beta + o_c * HV, mask=m_c, other=0.0).to(tl.float32)
+                )
+                tl.store(beta_out + block * BT + o_i, b_beta)
+                tl.store(decay + block * K + o_k, exp2(b_gn))
+                ptrs_ws = o_i[:, None] * K + o_k[None, :]
+                p_ws = ws + block * 3 * BT * K
+                tl.store(
+                    p_ws + ptrs_ws,
+                    (b_kn * b_beta[:, None] * b_gq).to(ws.dtype.element_ty),
+                )
+                tl.store(p_ws + BT * K + ptrs_ws, (b_qn * b_gq).to(ws.dtype.element_ty))
+                tl.store(
+                    p_ws + 2 * BT * K + ptrs_ws,
+                    (b_kn * exp2(b_gn[None, :] - b_gc)).to(ws.dtype.element_ty),
+                )
+            else:
+                zb2 = tl.zeros((2 * BT, K), dtype=tl.bfloat16)
+                tl.store(
+                    Lmat
+                    + block * 2 * BT * K
+                    + tl.arange(0, 2 * BT)[:, None] * K
+                    + o_k[None, :],
+                    zb2,
+                )
+                zbk = tl.zeros((K, BT), dtype=tl.bfloat16)
+                tl.store(Rmat + block * K * BT + o_k[:, None] * BT + o_i[None, :], zbk)
+
+    @triton.jit(do_not_specialize=["NTILES"])
+    def _raw_kda_gram_bmm_kernel(
+        Lmat,
+        Rmat,
+        Gram,
+        NTILES,
+        CPT: tl.constexpr,
+        BT: tl.constexpr,
+        K: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        o_m = tl.arange(0, 2 * BT)
+        o_n = tl.arange(0, BT)
+        o_k = tl.arange(0, K)
+        for c in range(CPT):
+            tid = pid * CPT + c
+            if tid < NTILES:
+                t64 = tid.to(tl.int64)
+                a = tl.load(Lmat + t64 * (2 * BT * K) + o_m[:, None] * K + o_k[None, :])
+                b = tl.load(Rmat + t64 * (K * BT) + o_k[:, None] * BT + o_n[None, :])
+                acc = tl.dot(a, b, out_dtype=tl.float32)
+                tl.store(
+                    Gram + t64 * (2 * BT * BT) + o_m[:, None] * BT + o_n[None, :], acc
+                )
+
+    @triton.jit(do_not_specialize=["NTILES"])
+    def _raw_kda_inv_init_kernel(
+        Gram,
+        beta_out,
+        S_buf,
+        Aqk,
+        scale,
+        NTILES,
+        CPT: tl.constexpr,
+        BT: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        o_i = tl.arange(0, BT)
+        o_j = tl.arange(0, BT)
+        idx = o_i[:, None] * BT + o_j[None, :]
+        m_Aqk = o_i[:, None] >= o_j[None, :]
+        m_L = o_i[:, None] > o_j[None, :]
+        m_I = o_i[:, None] == o_j[None, :]
+        for c in range(CPT):
+            tid = pid * CPT + c
+            if tid < NTILES:
+                t64 = tid.to(tl.int64)
+                g_base = t64 * 2 * BT * BT
+                aqk = tl.load(Gram + g_base + idx)
+                akk = tl.load(Gram + g_base + (BT + o_i[:, None]) * BT + o_j[None, :])
+                b_beta = tl.load(beta_out + t64 * BT + o_i)
+                b_aqk = tl.where(m_Aqk, aqk * scale, 0.0)
+                tl.store(Aqk + t64 * BT * BT + idx, b_aqk.to(Aqk.dtype.element_ty))
+                b_L = tl.where(m_L, akk * b_beta[:, None], 0.0)
+                tl.store(S_buf + t64 * 2 * BT * BT + idx, b_L.to(tl.bfloat16))
+                tl.store(
+                    S_buf + t64 * 2 * BT * BT + (BT + o_i[:, None]) * BT + o_j[None, :],
+                    (m_I.to(tl.float32) - b_L).to(tl.bfloat16),
+                )
+
+    @triton.jit(do_not_specialize=["NTILES"])
+    def _raw_kda_l2_bmm_kernel(
+        S_buf, C_l2, NTILES, CPT: tl.constexpr, BT: tl.constexpr
+    ):
+        pid = tl.program_id(0)
+        o_i = tl.arange(0, BT)
+        o_j = tl.arange(0, BT)
+        o_k = tl.arange(0, BT)
+        idx = o_i[:, None] * BT + o_j[None, :]
+        for c in range(CPT):
+            tid = pid * CPT + c
+            if tid < NTILES:
+                t64 = tid.to(tl.int64)
+                a = tl.load(S_buf + t64 * (2 * BT * BT) + idx)
+                b = tl.load(
+                    S_buf + t64 * (2 * BT * BT) + o_k[:, None] * BT + o_j[None, :]
+                )
+                acc = tl.dot(a, b, out_dtype=tl.float32)
+                tl.store(C_l2 + t64 * BT * BT + idx, acc)
+
+    @triton.jit(do_not_specialize=["NTILES"])
+    def _raw_kda_l2_pack_kernel(
+        C_l2, S_buf, NTILES, CPT: tl.constexpr, BT: tl.constexpr
+    ):
+        pid = tl.program_id(0)
+        offs = tl.arange(0, BT * BT)
+        for c in range(CPT):
+            tid = pid * CPT + c
+            if tid < NTILES:
+                t64 = tid.to(tl.int64)
+                r = tl.load(C_l2 + t64 * (BT * BT) + offs)
+                tl.store(S_buf + t64 * (2 * BT * BT) + offs, r.to(tl.bfloat16))
+
+    @triton.jit(do_not_specialize=["NTILES"])
+    def _raw_kda_neu_bmm_kernel(
+        S_buf, C_bmm, NTILES, CPT: tl.constexpr, BT: tl.constexpr
+    ):
+        pid = tl.program_id(0)
+        o_m = tl.arange(0, 2 * BT)
+        o_n = tl.arange(0, BT)
+        o_k = tl.arange(0, BT)
+        for c in range(CPT):
+            tid = pid * CPT + c
+            if tid < NTILES:
+                t64 = tid.to(tl.int64)
+                a = tl.load(
+                    S_buf + t64 * (2 * BT * BT) + o_m[:, None] * BT + o_k[None, :]
+                )
+                b = tl.load(
+                    S_buf + t64 * (2 * BT * BT) + o_k[:, None] * BT + o_n[None, :]
+                )
+                acc = tl.dot(a, b, out_dtype=tl.float32)
+                tl.store(
+                    C_bmm + t64 * (2 * BT * BT) + o_m[:, None] * BT + o_n[None, :], acc
+                )
+
+    @triton.jit(do_not_specialize=["NTILES"])
+    def _raw_kda_neu_acc_kernel(
+        C_bmm,
+        S_buf,
+        Akk_out,
+        NTILES,
+        LAST: tl.constexpr,
+        CPT: tl.constexpr,
+        BT: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offs = tl.arange(0, BT * BT)
+        for c in range(CPT):
+            tid = pid * CPT + c
+            if tid < NTILES:
+                t64 = tid.to(tl.int64)
+                base = t64 * (2 * BT * BT)
+                r_new = tl.load(C_bmm + base + offs)
+                prod = tl.load(C_bmm + base + BT * BT + offs)
+                s_old = tl.load(S_buf + base + BT * BT + offs).to(tl.float32)
+                s_new = s_old + prod
+                if LAST:
+                    tl.store(
+                        Akk_out + t64 * BT * BT + offs,
+                        s_new.to(Akk_out.dtype.element_ty),
+                    )
+                else:
+                    tl.store(S_buf + base + offs, r_new.to(tl.bfloat16))
+                    tl.store(S_buf + base + BT * BT + offs, s_new.to(tl.bfloat16))
+
+    def _raw_kda_intra_decomposed(
+        q,
+        k,
+        g,
+        beta,
+        ws,
+        aqk,
+        akk,
+        decay,
+        beta_out,
+        lower_bound,
+        scale,
+        A_log,
+        dt_bias,
+        cu_seqlens,
+        chunk_indices,
+        T,
+        nc,
+        slots,
+        B,
+        H,
+        HV,
+        K,
+        bt,
+    ):
+        NTILES = slots * HV
+        G_BMM = min(160, max(40, (NTILES + 15) // 16))
+        CPT_BMM = triton.cdiv(NTILES, G_BMM)
+        Lmat = q.new_empty(NTILES, 2 * bt, K, dtype=torch.bfloat16)
+        Rmat = q.new_empty(NTILES, K, bt, dtype=torch.bfloat16)
+        Gram = q.new_empty(NTILES, 2 * bt, bt, dtype=torch.float32)
+        S_buf = q.new_empty(NTILES, 2 * bt, bt, dtype=torch.bfloat16)
+        C_l2 = q.new_empty(NTILES, bt, bt, dtype=torch.float32)
+        C_bmm = q.new_empty(NTILES, 2 * bt, bt, dtype=torch.float32)
+
+        prep_grid0 = max(1, min(nc, 320 // max(1, B * HV)))
+        _raw_kda_prep_vec_kernel[(prep_grid0, B * HV)](
+            q.contiguous(),
+            k.contiguous(),
+            g.contiguous(),
+            beta.contiguous(),
+            A_log.contiguous(),
+            dt_bias.contiguous(),
+            ws,
+            Lmat,
+            Rmat,
+            decay,
+            beta_out,
+            lower_bound,
+            RCP_LN2,
+            1e-6,
+            cu_seqlens,
+            chunk_indices,
+            T,
+            nc if cu_seqlens is None else slots,
+            H=H,
+            HV=HV,
+            K=K,
+            BT=bt,
+        )
+        _raw_kda_gram_bmm_kernel[(G_BMM,)](
+            Lmat, Rmat, Gram, NTILES, CPT=CPT_BMM, BT=bt, K=K
+        )
+        _raw_kda_inv_init_kernel[(G_BMM,)](
+            Gram, beta_out, S_buf, aqk, scale, NTILES, CPT=CPT_BMM, BT=bt
+        )
+        _raw_kda_l2_bmm_kernel[(G_BMM,)](S_buf, C_l2, NTILES, CPT=CPT_BMM, BT=bt)
+        _raw_kda_l2_pack_kernel[(G_BMM,)](C_l2, S_buf, NTILES, CPT=CPT_BMM, BT=bt)
+        # Order-15 Neumann inverse: three doubling stages after L^2.
+        for _ in range(3):
+            _raw_kda_neu_bmm_kernel[(G_BMM,)](S_buf, C_bmm, NTILES, CPT=CPT_BMM, BT=bt)
+            _raw_kda_neu_acc_kernel[(G_BMM,)](
+                C_bmm,
+                S_buf,
+                akk,
+                NTILES,
+                LAST=(_ == 2),
+                CPT=CPT_BMM,
+                BT=bt,
+            )
+
     def _raw_kda_prefill(
         q,
         k,
@@ -1889,34 +2256,60 @@ if HAS_TLE_KDA:
         beta_out = q.new_empty(slots, HV, bt, dtype=torch.float32)
 
         if nc:
-            # Reuse programs across chunks to amortize mixed Cube/Vector setup.
-            programs = min(nc, max(1, MAX_GRID_BLOCKS // (B * HV)))
-            grid = (min(programs, 16) if bt == 32 else programs, B * HV)
-            _raw_kda_intra_kernel[grid](
-                q.contiguous(),
-                k.contiguous(),
-                g.contiguous(),
-                beta.contiguous(),
-                ws,
-                aqk,
-                akk,
-                decay,
-                beta_out,
-                A_log.contiguous(),
-                dt_bias.contiguous(),
-                lower_bound,
-                scale,
-                RCP_LN2,
-                1e-6,
-                cu_seqlens,
-                chunk_indices,
-                T,
-                nc,
-                H=H,
-                HV=HV,
-                K=K,
-                BT=bt,
-            )
+            if bt == 32:
+                _raw_kda_intra_decomposed(
+                    q,
+                    k,
+                    g,
+                    beta,
+                    ws,
+                    aqk,
+                    akk,
+                    decay,
+                    beta_out,
+                    lower_bound,
+                    scale,
+                    A_log,
+                    dt_bias,
+                    cu_seqlens,
+                    chunk_indices,
+                    T,
+                    nc,
+                    slots,
+                    B,
+                    H,
+                    HV,
+                    K,
+                    bt,
+                )
+            else:
+                # Reuse programs across chunks to amortize mixed Cube/Vector setup.
+                programs = min(nc, max(1, MAX_GRID_BLOCKS // (B * HV)))
+                _raw_kda_intra_kernel[(programs, B * HV)](
+                    q.contiguous(),
+                    k.contiguous(),
+                    g.contiguous(),
+                    beta.contiguous(),
+                    ws,
+                    aqk,
+                    akk,
+                    decay,
+                    beta_out,
+                    A_log.contiguous(),
+                    dt_bias.contiguous(),
+                    lower_bound,
+                    scale,
+                    RCP_LN2,
+                    1e-6,
+                    cu_seqlens,
+                    chunk_indices,
+                    T,
+                    nc,
+                    H=H,
+                    HV=HV,
+                    K=K,
+                    BT=bt,
+                )
 
         bv = 128 if bt == 32 else (64 if K <= 128 else 32)
         _raw_kda_state_output_kernel[(triton.cdiv(V, bv), N * HV)](
@@ -2132,6 +2525,7 @@ def chunk_kda(
     computed inside the kernels. Backend selection defaults to automatic and
     can be forced with ``FLAGGEMS_CHUNK_KDA_BACKEND``.
     """
+    logger.debug("GEMS_ASCEND CHUNK_KDA")
     A_log = kwargs.get("A_log")
     dt_bias = kwargs.get("dt_bias")
 
@@ -2931,10 +3325,6 @@ def chunk_kda_with_fused_gate_fwd(
     return o, (state if output_final_state else None)
 
 
-# ``fused_kda_gate``/``fused_kda_gate_beta`` are single-pass elementwise kernels
-# over ``[B, T, H, D]``: one read and one write of the gate, with no chunking,
-# tiling or matrix work that Ascend could specialise. The portable Triton
-# launch is already a pure stream, so the entries re-export it instead of
-# duplicating the kernel.
+# ``fused_kda_gate_beta`` is specialised in ``fused_kda_gate_beta.py`` above.
+# ``fused_kda_gate`` stays on the portable single-pass row kernel.
 fused_kda_gate = _generic_fused_kda_gate
-fused_kda_gate_beta = _generic_fused_kda_gate_beta

@@ -270,13 +270,78 @@ class FlashmlaSparseBenchmark(base.Benchmark):
         yield (q, kv, indices, 0.5, param.d_v, attn_sink, topk_length)
 
 
+class MetaxHq8DecodeBenchmark(base.Benchmark):
+    def __init__(self, native_sparse_fwd):
+        super().__init__("flash_mla_sparse_fwd", self._native_hq8, [torch.bfloat16])
+        self.native_sparse_fwd = native_sparse_fwd
+        self.set_gems(flaggems_vllm.flash_mla_sparse_fwd)
+
+    def set_shapes(self, shape_file_path=None):
+        self.shape_desc = "SQ, TOPK"
+        self.shapes = [(1, 2048), (7, 2048)]
+
+    def get_input_iter(self, dtype):
+        for rows, topk in self.shapes:
+            generator = torch.Generator(self.device).manual_seed(542)
+            q = torch.randn(
+                (rows, 8, 576), dtype=dtype, device=self.device, generator=generator
+            )
+            kv = torch.randn(
+                (131072, 1, 576), dtype=dtype, device=self.device, generator=generator
+            )
+            indices = torch.randint(
+                kv.shape[0],
+                (rows, 1, topk),
+                device=self.device,
+                dtype=torch.int32,
+                generator=generator,
+            )
+            length = torch.full((rows,), topk, device=self.device, dtype=torch.int32)
+            sink = torch.randn(
+                (8,), dtype=torch.float32, device=self.device, generator=generator
+            )
+            self._padded_q = torch.zeros(
+                (rows, 64, 576), dtype=dtype, device=self.device
+            )
+            self._padded_sink = torch.full(
+                (64,), -torch.inf, dtype=sink.dtype, device=self.device
+            )
+            yield q, kv, indices, 0.0625, {"attn_sink": sink, "topk_length": length}
+
+    def _native_hq8(self, q, kv, indices, sm_scale, *, attn_sink, topk_length):
+        self._padded_q[:, :8].copy_(q)
+        self._padded_sink[:8].copy_(attn_sink)
+        out, maximum, lse = self.native_sparse_fwd(
+            self._padded_q,
+            kv,
+            indices,
+            sm_scale,
+            attn_sink=self._padded_sink,
+            topk_length=topk_length,
+        )
+        return out[:, :8].contiguous(), maximum[:, :8], lse[:, :8]
+
+
 @pytest.mark.flash_mla_sparse_fwd
 @pytest.mark.skipif(
-    not HAS_VLLM_FLASHMLA_SPARSE,
+    not HAS_VLLM_FLASHMLA_SPARSE and flaggems_vllm.vendor_name != "enflame",
     reason=(
         VLLM_FLASHMLA_SPARSE_UNAVAILABLE_REASON or "vLLM sparse FlashMLA is unavailable"
     ),
 )
 def test_flash_mla_sparse_fwd():
     bench = FlashmlaSparseBenchmark()
+    bench.run()
+
+
+@pytest.mark.flash_mla_sparse_fwd
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "metax" or not torch.cuda.is_available(),
+    reason="MetaX C550 required",
+)
+def test_flash_mla_sparse_fwd_metax_hq8_decode_benchmark():
+    if "c550" not in torch.cuda.get_device_name().lower():
+        pytest.skip("MetaX C550 required")
+    native = pytest.importorskip("flash_mla.flash_mla_interface")
+    bench = MetaxHq8DecodeBenchmark(native.flash_mla_sparse_fwd)
     bench.run()

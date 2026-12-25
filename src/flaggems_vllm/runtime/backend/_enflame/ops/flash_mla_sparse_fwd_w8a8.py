@@ -14,11 +14,14 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Optional, Tuple
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -67,111 +70,127 @@ def _sparse_mla_fwd_w8a8_kernel(
     N,
     TOPK,
     SM_SCALE,
+    TOTAL,
     HAS_ROPE: tl.constexpr,
     HAS_SINK: tl.constexpr,
     HAS_LENGTH: tl.constexpr,
+    HEAD_BLOCKS: tl.constexpr,
     BH: tl.constexpr,
     BK: tl.constexpr,
 ):
-    batch = tl.program_id(0)
-    head_block = tl.program_id(1)
-    heads = head_block * BH + tl.arange(0, BH)
+    start = tl.program_id(0)
+    num_progs = tl.num_programs(0)
     offs_d = tl.arange(0, 256)
-
-    q_base = Q + batch * stride_qb + heads[:, None] * stride_qh + offs_d[None, :]
-    q_raw0 = (
-        tl.load(q_base).to(tl.float8e4nv, bitcast=True).to(tl.float32).to(tl.bfloat16)
-    )
-    q_raw1 = (
-        tl.load(q_base + 256)
-        .to(tl.float8e4nv, bitcast=True)
-        .to(tl.float32)
-        .to(tl.bfloat16)
-    )
-    q_scale = tl.load(QS + batch * stride_qsb + heads * stride_qsh) * SM_SCALE
-    if HAS_ROPE:
-        offs_r = tl.arange(0, 64)
-        qr = tl.load(
-            QR + batch * stride_qrb + heads[:, None] * stride_qrh + offs_r[None, :]
-        )
-
-    if HAS_LENGTH:
-        length = tl.load(Length + batch)
-        length = tl.minimum(tl.maximum(length, 0), TOPK)
-    else:
-        length = TOPK
-
-    max_log = tl.full([BH], float("-inf"), dtype=tl.float32)
-    sum_exp = tl.zeros([BH], dtype=tl.float32)
-    acc0 = tl.zeros([BH, 256], dtype=tl.float32)
-    acc1 = tl.zeros([BH, 256], dtype=tl.float32)
-
     offs_k = tl.arange(0, BK)
-    for block in range(tl.cdiv(length, BK)):
-        positions = block * BK + offs_k
-        in_range = positions < length
-        ids = tl.load(
-            Indices + batch * stride_ib + positions * stride_ik, in_range, other=-1
-        )
-        valid = in_range & (ids >= 0) & (ids < N)
-        ids_safe = tl.where(valid, ids, 0)
-        pages = ids_safe // 64
-        slots = ids_safe % 64
-        kv_ptrs = KV + pages[None, :] * stride_kvp + slots[None, :] * stride_kvt
-        k0 = (
-            tl.load(kv_ptrs + offs_d[:, None])
+    trips = (TOTAL - start + num_progs - 1) // num_progs
+    for trip in range(trips):
+        task = start + trip * num_progs
+        batch = task // HEAD_BLOCKS
+        head_block = task % HEAD_BLOCKS
+        heads = head_block * BH + tl.arange(0, BH)
+
+        q_base = Q + batch * stride_qb + heads[:, None] * stride_qh + offs_d[None, :]
+        q_raw0 = (
+            tl.load(q_base)
             .to(tl.float8e4nv, bitcast=True)
             .to(tl.float32)
             .to(tl.bfloat16)
         )
-        k1 = (
-            tl.load(kv_ptrs + (256 + offs_d)[:, None])
+        q_raw1 = (
+            tl.load(q_base + 256)
             .to(tl.float8e4nv, bitcast=True)
             .to(tl.float32)
             .to(tl.bfloat16)
         )
+        q_scale = tl.load(QS + batch * stride_qsb + heads * stride_qsh) * SM_SCALE
         if HAS_ROPE:
-            kr = tl.load(
-                KR
-                + pages[None, :] * stride_krp
-                + slots[None, :] * stride_krt
-                + offs_r[:, None]
+            offs_r = tl.arange(0, 64)
+            qr = tl.load(
+                QR + batch * stride_qrb + heads[:, None] * stride_qrh + offs_r[None, :]
             )
-        ks = tl.load(
-            KS + pages * stride_ksp + slots * stride_kst, mask=valid, other=0.0
+
+        if HAS_LENGTH:
+            length = tl.load(Length + batch)
+            length = tl.minimum(tl.maximum(length, 0), TOPK)
+        else:
+            length = TOPK
+
+        max_log = tl.full([BH], float("-inf"), dtype=tl.float32)
+        sum_exp = tl.zeros([BH], dtype=tl.float32)
+        acc0 = tl.zeros([BH, 256], dtype=tl.float32)
+        acc1 = tl.zeros([BH, 256], dtype=tl.float32)
+
+        for block in range(tl.cdiv(length, BK)):
+            positions = block * BK + offs_k
+            in_range = positions < length
+            ids = tl.load(
+                Indices + batch * stride_ib + positions * stride_ik, in_range, other=-1
+            )
+            valid = in_range & (ids >= 0) & (ids < N)
+            ids_safe = tl.where(valid, ids, 0)
+            pages = ids_safe // 64
+            slots = ids_safe % 64
+            kv_ptrs = KV + pages[None, :] * stride_kvp + slots[None, :] * stride_kvt
+            k0 = (
+                tl.load(kv_ptrs + offs_d[:, None])
+                .to(tl.float8e4nv, bitcast=True)
+                .to(tl.float32)
+                .to(tl.bfloat16)
+            )
+            k1 = (
+                tl.load(kv_ptrs + (256 + offs_d)[:, None])
+                .to(tl.float8e4nv, bitcast=True)
+                .to(tl.float32)
+                .to(tl.bfloat16)
+            )
+            if HAS_ROPE:
+                kr = tl.load(
+                    KR
+                    + pages[None, :] * stride_krp
+                    + slots[None, :] * stride_krt
+                    + offs_r[:, None]
+                )
+            ks = tl.load(
+                KS + pages * stride_ksp + slots * stride_kst, mask=valid, other=0.0
+            )
+
+            qk = tl.dot(q_raw0, k0, out_dtype=tl.float32)
+            qk = tl.dot(q_raw1, k1, qk, out_dtype=tl.float32)
+            if HAS_ROPE:
+                qk = tl.dot(qr, kr, qk, out_dtype=tl.float32)
+            scores = qk * q_scale[:, None] * ks[None, :]
+            scores = tl.where(valid[None, :], scores, float("-inf"))
+
+            block_max = tl.max(scores, axis=1)
+            next_max = tl.maximum(max_log, block_max)
+            safe_max = tl.where(next_max == float("-inf"), 0.0, next_max)
+            alpha = tl.exp(max_log - safe_max)
+            probabilities = tl.exp(scores - safe_max[:, None])
+            sum_exp = sum_exp * alpha + tl.sum(probabilities, axis=1)
+            weighted = (probabilities * ks[None, :]).to(tl.bfloat16)
+            acc0 = tl.dot(
+                weighted, k0.trans(), acc0 * alpha[:, None], out_dtype=tl.float32
+            )
+            acc1 = tl.dot(
+                weighted, k1.trans(), acc1 * alpha[:, None], out_dtype=tl.float32
+            )
+            max_log = next_max
+
+        valid_row = max_log != float("-inf")
+        safe_sum = tl.where(sum_exp > 0.0, sum_exp, 1.0)
+        logsum = tl.where(valid_row, max_log + tl.log(safe_sum), float("inf"))
+        inverse = tl.where(valid_row, 1.0 / safe_sum, 0.0)
+        if HAS_SINK:
+            sink = tl.load(Sink + heads)
+            inverse = inverse * tl.where(
+                sink == float("inf"), 0.0, 1.0 / (1.0 + tl.exp(sink - logsum))
+            )
+        out_base = (
+            Output + batch * stride_ob + heads[:, None] * stride_oh + offs_d[None, :]
         )
-
-        qk = tl.dot(q_raw0, k0, out_dtype=tl.float32)
-        qk = tl.dot(q_raw1, k1, qk, out_dtype=tl.float32)
-        if HAS_ROPE:
-            qk = tl.dot(qr, kr, qk, out_dtype=tl.float32)
-        scores = qk * q_scale[:, None] * ks[None, :]
-        scores = tl.where(valid[None, :], scores, float("-inf"))
-
-        block_max = tl.max(scores, axis=1)
-        next_max = tl.maximum(max_log, block_max)
-        safe_max = tl.where(next_max == float("-inf"), 0.0, next_max)
-        alpha = tl.exp(max_log - safe_max)
-        probabilities = tl.exp(scores - safe_max[:, None])
-        sum_exp = sum_exp * alpha + tl.sum(probabilities, axis=1)
-        weighted = (probabilities * ks[None, :]).to(tl.bfloat16)
-        acc0 = tl.dot(weighted, k0.trans(), acc0 * alpha[:, None], out_dtype=tl.float32)
-        acc1 = tl.dot(weighted, k1.trans(), acc1 * alpha[:, None], out_dtype=tl.float32)
-        max_log = next_max
-
-    valid_row = max_log != float("-inf")
-    safe_sum = tl.where(sum_exp > 0.0, sum_exp, 1.0)
-    logsum = tl.where(valid_row, max_log + tl.log(safe_sum), float("inf"))
-    inverse = tl.where(valid_row, 1.0 / safe_sum, 0.0)
-    if HAS_SINK:
-        sink = tl.load(Sink + heads)
-        inverse = inverse * tl.where(
-            sink == float("inf"), 0.0, 1.0 / (1.0 + tl.exp(sink - logsum))
-        )
-    out_base = Output + batch * stride_ob + heads[:, None] * stride_oh + offs_d[None, :]
-    tl.store(out_base, (acc0 * inverse[:, None]).to(tl.bfloat16))
-    tl.store(out_base + 256, (acc1 * inverse[:, None]).to(tl.bfloat16))
-    tl.store(LSE + batch * stride_lb + heads, logsum)
+        tl.store(out_base, (acc0 * inverse[:, None]).to(tl.bfloat16))
+        tl.store(out_base + 256, (acc1 * inverse[:, None]).to(tl.bfloat16))
+        tl.store(LSE + batch * stride_lb + heads, logsum)
 
 
 def flash_mla_sparse_fwd_w8a8(
@@ -187,6 +206,7 @@ def flash_mla_sparse_fwd_w8a8(
     topk_length: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Sparse FP8 MLA decode on GCU with the per-token cache format."""
+    logger.debug("GEMS_ENFLAME FLASH_MLA_SPARSE_FWD_W8A8")
     if q_nope.dtype != torch.float8_e4m3fn or k_cache_lora.dtype != torch.float8_e4m3fn:
         raise TypeError("NoPE tensors must have dtype float8_e4m3fn")
     if q_rope.dtype != torch.bfloat16 or k_cache_rope.dtype != torch.bfloat16:
@@ -268,7 +288,10 @@ def flash_mla_sparse_fwd_w8a8(
     )
     BH = 32
     BK = 32
-    grid = (batch, heads // BH)
+    head_blocks = heads // BH
+    total = batch * head_blocks
+    # GCU400 has 24 SIPs; more than one program per SIP leaks on-chip state.
+    grid = (min(total, 24),)
     _sparse_mla_fwd_w8a8_kernel[grid](
         q_nope.view(torch.uint8),
         q_rope,
@@ -301,9 +324,11 @@ def flash_mla_sparse_fwd_w8a8(
         pages * 64,
         topk,
         softmax_scale,
+        total,
         HAS_ROPE=has_rope,
         HAS_SINK=attn_sink is not None,
         HAS_LENGTH=topk_length is not None,
+        HEAD_BLOCKS=head_blocks,
         BH=BH,
         BK=BK,
     )

@@ -30,6 +30,7 @@ host-side tile/warp-only specialization as the primary optimization.
 
 from __future__ import annotations
 
+import logging
 import types
 from typing import Literal
 
@@ -38,6 +39,9 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.utils import has_triton_tle
+
+logger = logging.getLogger(__name__)
+
 
 NULL_BLOCK_ID = 0
 
@@ -555,6 +559,7 @@ def ple_conv(
     """Update state and write activated convolution into residual.
     A non-None outer_residual enables both fused residual additions.
     """
+    logger.debug("GEMS_METAX PLE_CONV")
     # Spec still uses a narrower channel tile: state is [slot, channel, window]
     # so consecutive channels are strided by the window. Decode/prefill keep
     # the wider tile. Perf now comes from TLE weight smem when available.
