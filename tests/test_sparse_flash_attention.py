@@ -1229,11 +1229,13 @@ def test_sparse_flash_attention_nope():
     inputs["query_rope"].zero_()
     inputs["key_rope"].zero_()
     expected = contract_cpu_reference(inputs)
-    inputs["query_rope"] = None
     with pytest.raises(ValueError, match="both"):
-        flaggems_vllm.sparse_flash_attention(**inputs)
-    inputs["key_rope"] = None
-    actual = flaggems_vllm.sparse_flash_attention(**inputs)
+        flaggems_vllm.sparse_flash_attention(**dict(inputs, query_rope=None))
+    actual = flaggems_vllm.sparse_flash_attention(
+        **dict(inputs, query_rope=None, key_rope=None)
+    )
+    # Some vLLM-Ascend tilers require both RoPE tensors. Zero RoPE adds
+    # nothing to the attention scores at the same scale.
     native = load_vllm_sfa()(**dict(inputs, return_softmax_lse=False))[0]
     torch.testing.assert_close(actual[0], native, atol=0.01, rtol=0.01)
     for value, reference in zip(actual, expected):
