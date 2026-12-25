@@ -65,18 +65,21 @@ DEQ_BITS_FP16 = tl.constexpr(
 )
 DEQ_INV_SCALE_FP16 = tl.constexpr(16384.0)
 
-_DSA_FEATURES = (
+# Features registered in stock FlagTree's Ascend TLE capability table.
+_REGISTERED_DSA_FEATURES = (
     "dsa.alloc",
     "dsa.subview",
     "dsa.to_buffer",
     "dsa.to_tensor",
+)
+
+# Pipe-sync, raw.call, and Ascend UB/sub_vec_id exist in stock FlagTree but
+# are outside the default is_tle_supported() registry without FlagTree#1805.
+_BASE_TLE_ATTRS = (
+    *_REGISTERED_DSA_FEATURES,
     "dsa.tile_set_flag",
     "dsa.tile_wait_flag",
     "raw.call",
-)
-
-_BASE_TLE_ATTRS = (
-    *_DSA_FEATURES,
     "dsa.ascend.UB",
     "dsa.ascend.sub_vec_id",
 )
@@ -106,7 +109,7 @@ def _has_tle_raw_mla_base() -> bool:
     ):
         return False
     try:
-        if not tle.is_tle_supported(_DSA_FEATURES):
+        if not tle.is_tle_supported(_REGISTERED_DSA_FEATURES):
             return False
     except AttributeError:
         pass
