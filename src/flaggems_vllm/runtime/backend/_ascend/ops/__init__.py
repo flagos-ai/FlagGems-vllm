@@ -14,6 +14,9 @@
 
 
 from flaggems_vllm.runtime.backend._ascend.ops.add_rms_norm import add_rms_norm
+from flaggems_vllm.runtime.backend._ascend.ops.apply_grammar_bitmask import (
+    apply_grammar_bitmask,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.bad_words import apply_bad_words
 from flaggems_vllm.runtime.backend._ascend.ops.batch_shard import gather_sampler_output
 from flaggems_vllm.runtime.backend._ascend.ops.build_flashinfer_mixed_sparse_indices import (
@@ -338,6 +341,7 @@ w8a8_block_matmul = w8a8_block_int8_matmul
 __all__ = [
     "add_rms_norm",
     "apply_bad_words",
+    "apply_grammar_bitmask",
     "apply_rotary_pos_emb",
     "apply_trace_tokens",
     "build_compressor_metadata",

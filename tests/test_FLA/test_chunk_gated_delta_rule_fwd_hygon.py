@@ -14,10 +14,11 @@ from tests.test_FLA.test_chunk_gated_delta_rule import (
     _strided_last_dim,
 )
 
-pytestmark = [
-    pytest.mark.chunk_gated_delta_rule_fwd,
-    pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="targets Hygon"),
-]
+pytestmark = pytest.mark.chunk_gated_delta_rule_fwd
+
+# Importing the Hygon kernels requires a Triton build with HIP support.
+if flaggems_vllm.vendor_name != "hygon":
+    pytest.skip("targets Hygon", allow_module_level=True)
 
 native = importlib.import_module("flaggems_vllm.ops.FLA.chunk")
 native_fwd = native.chunk_gated_delta_rule_fwd
