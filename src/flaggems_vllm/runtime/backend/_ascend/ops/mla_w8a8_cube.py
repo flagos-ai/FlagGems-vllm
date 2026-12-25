@@ -15,6 +15,7 @@
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+import triton.language.extra.cann.extension as al
 
 from flaggems_vllm.runtime.backend._ascend.ops.cube_raw_ops import (
     TILE_PIPE_FIX,
@@ -29,20 +30,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.cube_raw_ops import (
     cube_nd2nz_bf16,
     cube_nd2nz_s8,
 )
-from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_common import (  # noqa: F401
-    DEQ_BITS_FP16,
-    DEQ_INV_SCALE_FP16,
-    DEQ_SCALE_FP16,
-)
-from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_common import (  # noqa: F401
-    HAS_DENSE_MLA_OPS as HAS_PAGED_INT8_OPS,
-)
-from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_common import (  # noqa: F401
-    QUANT_MODE_DEQF16,
-    QUANT_MODE_NO_QUANT,
-    _quantize_s8_rint,
-    _quantize_s8_rint_f16,
-)
+from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_common import DEQ_BITS_FP16
 
 
 @triton.jit
@@ -370,3 +358,242 @@ def _cube_pv_single(
     tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 5)
     tle.dsa.tile_wait_flag(TILE_PIPE_FIX, TILE_PIPE_M, 0)
     tle.dsa.tile_wait_flag(TILE_PIPE_FIX, TILE_PIPE_M, 1)
+
+
+DENSE_FAST_L_SUM_THRESHOLD = tl.constexpr(12.0)
+
+
+@triton.jit
+def _vec_build_balanced_plan(
+    Lens,
+    Plan_gs,
+    Plan_ge,
+    Plan_ps,
+    Plan_meta,
+    core,
+    BATCH,
+    TASKS,
+    CORES: tl.constexpr,
+    G_TOKENS: tl.constexpr,
+    GROUPS_PER_REQ: tl.constexpr,
+):
+    PLAN_CAP: tl.constexpr = 128 * GROUPS_PER_REQ
+    offs_t = tl.arange(0, PLAN_CAP)
+    offs_8 = tl.arange(0, 8)
+    if GROUPS_PER_REQ == 1:
+        lens_v = tl.load(Lens + offs_t, mask=offs_t < BATCH, other=0)
+    else:
+        req_idx = (offs_t >> 1) if GROUPS_PER_REQ == 2 else (offs_t // GROUPS_PER_REQ)
+        lens_v = tl.load(Lens + req_idx, mask=req_idx < BATCH, other=0)
+    g_v = tl.where(
+        (offs_t < TASKS) & (lens_v > 0),
+        (lens_v + G_TOKENS - 1) // G_TOKENS,
+        0,
+    )
+    ends_v = tl.cumsum(g_v, axis=0)
+    starts_v = ends_v - g_v
+    w_total = tl.sum(g_v, axis=0)
+    w_start = (w_total * core) // CORES
+    w_end = (w_total * (core + 1)) // CORES
+    in_core = (w_start < w_end) & (g_v > 0) & (starts_v < w_end) & (ends_v > w_start)
+    gs_v = tl.where(in_core, tl.maximum(w_start - starts_v, 0), 0)
+    ge_v = tl.where(in_core, tl.minimum(w_end - starts_v, g_v), 0)
+    ps_v = tl.where(
+        (gs_v == 0) & (ge_v == g_v),
+        -1,
+        tl.where(gs_v > 0, core * 2, core * 2 + 1),
+    )
+    has_any = tl.max(in_core.to(tl.int32), axis=0) != 0
+    t_lo = tl.where(has_any, tl.min(tl.where(in_core, offs_t, PLAN_CAP), axis=0), 0)
+    t_hi_excl = tl.where(has_any, tl.max(tl.where(in_core, offs_t, -1), axis=0) + 1, 0)
+    tl.store(Plan_gs + core * PLAN_CAP + offs_t, gs_v)
+    tl.store(Plan_ge + core * PLAN_CAP + offs_t, ge_v)
+    tl.store(Plan_ps + core * PLAN_CAP + offs_t, ps_v)
+    meta = tl.where(offs_8 == 0, t_lo, tl.where(offs_8 == 1, t_hi_excl, 0))
+    tl.store(Plan_meta + core * 32 + offs_8, meta)
+
+
+@triton.jit
+def _vec_merge_one_slice(
+    PartOut,
+    PartM,
+    PartL,
+    c_first,
+    c_last,
+    w_total,
+    r_base,
+    offs_mr,
+    offs_512,
+    CORES: tl.constexpr,
+    M: tl.constexpr,
+    MERGE_R: tl.constexpr,
+):
+    m_all = tl.full((MERGE_R, 1), -float("inf"), dtype=tl.float32)
+    for c in range(c_first, c_last + 1):
+        cw0 = (w_total * c) // CORES
+        cw1 = (w_total * (c + 1)) // CORES
+        if cw0 < cw1:
+            pslot = tl.where(c == c_first, c * 2 + 1, c * 2)
+            ms = tl.load(PartM + pslot.to(tl.int64) * M + r_base + offs_mr)[:, None]
+            m_all = tl.maximum(m_all, ms, propagate_nan=tl.PropagateNan.ALL)
+
+    safe_m = tl.where(m_all > -float("inf"), m_all, 0.0)
+    denom = tl.zeros((MERGE_R, 1), dtype=tl.float32)
+    m_acc = tl.zeros((MERGE_R, 512), dtype=tl.float32)
+    for c in range(c_first, c_last + 1):
+        cw0 = (w_total * c) // CORES
+        cw1 = (w_total * (c + 1)) // CORES
+        if cw0 < cw1:
+            pslot = tl.where(c == c_first, c * 2 + 1, c * 2)
+            p_base = pslot.to(tl.int64) * M + r_base + offs_mr
+            ms = tl.load(PartM + p_base)[:, None]
+            ls = tl.load(PartL + p_base)[:, None]
+            ws = ls * tl.exp(ms - safe_m)
+            denom += ws
+            po = tl.load(PartOut + p_base[:, None] * 512 + offs_512[None, :]).to(
+                tl.float32
+            )
+            m_acc += po * ws
+
+    is_empty = denom <= 0.0
+    safe_lse = tl.where(is_empty, 0.0, safe_m + tl.log(tl.maximum(denom, 1.0e-30)))
+    lse_fin = tl.where(is_empty, float("inf"), safe_lse)
+    inv_d = tl.where(is_empty, 0.0, 1.0 / tl.maximum(denom, 1.0e-30))
+    out_bf16 = tl.where(is_empty, 0.0, m_acc * inv_d).to(tl.bfloat16)
+    return out_bf16, lse_fin
+
+
+@triton.jit
+def _vec_merge_balanced_splits(
+    Lens,
+    PartOut,
+    PartM,
+    PartL,
+    Lse_tmp,
+    Out,
+    Lse,
+    core,
+    sub_id,
+    offs_512,
+    BATCH,
+    TASKS,
+    CORES: tl.constexpr,
+    H: tl.constexpr,
+    S: tl.constexpr,
+    M: tl.constexpr,
+    G_TOKENS: tl.constexpr,
+    GROUPS_PER_REQ: tl.constexpr,
+):
+    al.sync_block_all("all_vector", 0)
+    vid = core * 2 + sub_id
+    PLAN_CAP: tl.constexpr = 128 * GROUPS_PER_REQ
+    band: tl.constexpr = M // S
+    offs_t = tl.arange(0, PLAN_CAP)
+    if GROUPS_PER_REQ == 1:
+        lens_v = tl.load(Lens + offs_t, mask=offs_t < BATCH, other=0)
+    else:
+        req_idx = (offs_t >> 1) if GROUPS_PER_REQ == 2 else (offs_t // GROUPS_PER_REQ)
+        lens_v = tl.load(Lens + req_idx, mask=req_idx < BATCH, other=0)
+    g_v = tl.where(
+        (offs_t < TASKS) & (lens_v > 0),
+        (lens_v + G_TOKENS - 1) // G_TOKENS,
+        0,
+    )
+    ends_v = tl.cumsum(g_v, axis=0)
+    starts_v = ends_v - g_v
+    w_total = tl.sum(g_v, axis=0)
+    cf_v = tl.full((PLAN_CAP,), CORES, dtype=tl.int32)
+    cl_v = tl.full((PLAN_CAP,), -1, dtype=tl.int32)
+    for c in range(CORES):
+        cw0 = (w_total * c) // CORES
+        cw1 = (w_total * (c + 1)) // CORES
+        hit = (cw0 < cw1) & (g_v > 0) & (starts_v < cw1) & (ends_v > cw0)
+        cf_v = tl.where(hit & (c < cf_v), c, cf_v)
+        cl_v = tl.where(hit & (c > cl_v), c, cl_v)
+    is_split_v = (g_v > 0) & (cf_v < cl_v)
+    split_rank = tl.cumsum(is_split_v.to(tl.int32), axis=0) - 1
+    num_splits = tl.sum(is_split_v.to(tl.int32), axis=0)
+
+    MERGE_R: tl.constexpr = 4 if M >= 128 else (8 if band >= 16 else band)
+    MERGE_GROUPS: tl.constexpr = band // MERGE_R
+    offs_mr = tl.arange(0, MERGE_R)
+    offs_2 = tl.arange(0, 2)
+
+    if num_splits > 0:
+        total_merge = num_splits * MERGE_GROUPS
+        for mt in tl.range(vid, total_merge, CORES * 2, disable_licm=True):
+            sp_idx = mt // MERGE_GROUPS
+            h_off = (mt % MERGE_GROUPS) * MERGE_R
+            match = is_split_v & (split_rank == sp_idx)
+            m_t = tl.sum(tl.where(match, offs_t, 0), axis=0)
+            m_b = m_t // GROUPS_PER_REQ
+            h_base = (m_t % GROUPS_PER_REQ) * band
+            c_first = tl.sum(tl.where(match, cf_v, 0), axis=0)
+            c_last = tl.sum(tl.where(match, cl_v, 0), axis=0)
+
+            if S == 1:
+                out0, lse0 = _vec_merge_one_slice(
+                    PartOut,
+                    PartM,
+                    PartL,
+                    c_first,
+                    c_last,
+                    w_total,
+                    h_off,
+                    offs_mr,
+                    offs_512,
+                    CORES,
+                    M,
+                    MERGE_R,
+                )
+                r0 = m_b.to(tl.int64) * H + h_base + h_off + offs_mr
+                tl.store(Out + r0[:, None] * 512 + offs_512[None, :], out0)
+                tl.store(Lse + r0, lse0.reshape(MERGE_R))
+            else:
+                lse0 = tl.zeros((MERGE_R, 1), dtype=tl.float32)
+                lse1 = tl.zeros((MERGE_R, 1), dtype=tl.float32)
+                for q in range(2):
+                    out_q, lse_q = _vec_merge_one_slice(
+                        PartOut,
+                        PartM,
+                        PartL,
+                        c_first,
+                        c_last,
+                        w_total,
+                        q * band + h_off,
+                        offs_mr,
+                        offs_512,
+                        CORES,
+                        M,
+                        MERGE_R,
+                    )
+                    r_q = (m_b.to(tl.int64) * 2 + q) * H + h_base + h_off + offs_mr
+                    tl.store(Out + r_q[:, None] * 512 + offs_512[None, :], out_q)
+                    lse0 = tl.where(q == 0, lse_q, lse0)
+                    lse1 = tl.where(q == 1, lse_q, lse1)
+                lse_pair = tl.where(offs_2[None, :] == 0, lse0, lse1)
+                tl.store(
+                    Lse
+                    + (m_b.to(tl.int64) * H + h_base + h_off + offs_mr)[:, None] * 2
+                    + offs_2[None, :],
+                    lse_pair,
+                )
+
+    if S == 2:
+        offs_band = tl.arange(0, band)
+        for t_e in tl.range(vid, TASKS, CORES * 2, disable_licm=True):
+            t_split = tl.sum(
+                tl.where(offs_t == t_e, is_split_v.to(tl.int32), 0), axis=0
+            )
+            if t_split == 0:
+                b_e = t_e // GROUPS_PER_REQ
+                h_e = (t_e % GROUPS_PER_REQ) * band
+                l0 = tl.load(Lse_tmp + (b_e.to(tl.int64) * 2) * H + h_e + offs_band)
+                l1 = tl.load(Lse_tmp + (b_e.to(tl.int64) * 2 + 1) * H + h_e + offs_band)
+                lse_blk = tl.where(offs_2[None, :] == 0, l0[:, None], l1[:, None])
+                tl.store(
+                    Lse
+                    + (b_e.to(tl.int64) * H + h_e + offs_band)[:, None] * 2
+                    + offs_2[None, :],
+                    lse_blk,
+                )

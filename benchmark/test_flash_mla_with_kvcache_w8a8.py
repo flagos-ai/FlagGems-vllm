@@ -410,6 +410,55 @@ def ascend_inputs(param, dtype):
     return (q, qr, k, kr, qs, ks, table, seq, 512), (q_bf, kv, kv), kwargs
 
 
+def _ascend_dense_fp32_reference(args):
+    """Memory-bounded independent FP32 reference for Ascend dense W8A8 MLA."""
+    q, qr, k, kr, qs, ks, table, seq, d = args
+    nq = torch.cat((q.float(), qr.float()), dim=-1) * qs
+    b, t, h, c = nq.shape
+    outs = []
+    lses = []
+    step = max(1, min(32, 262144 // (64 * table.shape[1])))
+    pos = torch.arange(table.shape[1] * 64, device=q.device)
+    for start in range(0, b, step):
+        part = slice(start, start + step)
+        indices = table[part].long().reshape(-1)
+
+        def gather(x):
+            return (
+                x.index_select(0, indices)
+                .reshape(nq[part].shape[0], -1, x.shape[-1])
+                .float()
+            )
+
+        key = torch.cat((gather(k), gather(kr)), dim=-1) * gather(ks)
+        query = nq[part].view(-1, t * h, c)
+        logits = (
+            torch.bmm(query, key.transpose(1, 2)).view(-1, t, h, len(pos)) * c**-0.5
+        )
+        end = seq[part, None] - t + 1 + torch.arange(t, device=q.device)[None, :]
+        logits.masked_fill_(
+            pos[None, None, None, :] >= end[:, :, None, None], -float("inf")
+        )
+        lses.append(logits.logsumexp(-1).transpose(1, 2).contiguous())
+        outs.append(
+            torch.bmm(
+                logits.softmax(-1).reshape(-1, t * h, len(pos)),
+                key[:, :, :d].contiguous(),
+            ).view(-1, t, h, d)
+        )
+        del key, logits
+    return torch.cat(outs), torch.cat(lses)
+
+
+def _assert_ascend_dense_fp32_close(actual, expected, label: str):
+    out, lse = actual
+    ref_out, ref_lse = expected
+    assert out.dtype == torch.bfloat16, f"{label}: expected bfloat16 output"
+    assert lse.dtype == torch.float32, f"{label}: expected float32 LSE"
+    torch.testing.assert_close(out.float(), ref_out, atol=0.15, rtol=0.01)
+    torch.testing.assert_close(lse, ref_lse, atol=2e-4, rtol=1.3e-6)
+
+
 class AscendDenseMLABenchmark(base.Benchmark):
     def __init__(self):
         import torch_npu
@@ -432,9 +481,37 @@ class AscendDenseMLABenchmark(base.Benchmark):
     def get_input_iter(self, dtype):
         torch.manual_seed(0)
         for shape in self.shapes:
-            inputs, self.native_args, self.native_kwargs = ascend_inputs(
-                TestParam(*shape), dtype
+            param = TestParam(*shape)
+            inputs, self.native_args, self.native_kwargs = ascend_inputs(param, dtype)
+            expected = _ascend_dense_fp32_reference(inputs)
+            cand_out, cand_lse = self.gems_op(*inputs, causal=True)
+            _assert_ascend_dense_fp32_close(
+                (cand_out, cand_lse), expected, f"candidate {shape}"
             )
+            base_out, base_lse = self.torch_op(*self.native_args, **self.native_kwargs)
+            if param.seq_q == 1:
+                base_out = base_out.permute(1, 2, 0, 3).contiguous()
+                base_lse = base_lse.squeeze(-1).contiguous()
+            else:
+                base_out = (
+                    base_out.transpose(0, 1)
+                    .contiguous()
+                    .view(param.batch, param.seq_q, param.h_q, 512)
+                )
+                base_lse = (
+                    base_lse.view(param.batch, param.seq_q, param.h_q)
+                    .transpose(1, 2)
+                    .contiguous()
+                )
+            try:
+                _assert_ascend_dense_fp32_close(
+                    (base_out, base_lse), expected, f"baseline {shape}"
+                )
+            except AssertionError as error:
+                raise AssertionError(
+                    f"[BASELINE_FAIL] Ascend dense MLA baseline vs FP32 ref: {error}"
+                ) from error
+            del expected, cand_out, cand_lse, base_out, base_lse
             yield (*inputs, {"causal": True})
 
     def get_latency(self, op, *args, **kwargs):

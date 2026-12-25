@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import logging
 import math
 from types import ModuleType
@@ -23,6 +24,7 @@ from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import D_CKV, D_ROPE, PAGE_SI
 from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_common import (
     MAX_AIC_CORES,
     ascend_mla_available,
+    current_npu_stream,
     has_sparse_mla_ops,
 )
 
@@ -48,7 +50,10 @@ def _cdiv(a: int, b: int) -> int:
 
 
 def _select_schedule(
-    rows: int, heads: int, topk: int, has_rope: bool
+    rows: int,
+    heads: int,
+    topk: int,
+    has_rope: bool,
 ) -> tuple[int, int, int, int, int]:
     """Choose (m, nchunks, splits, cores, max_steps_per_core)."""
     m = heads
@@ -71,9 +76,26 @@ def _select_schedule(
             if util > best_score + 0.05:
                 best_score = util
                 splits = cand
+    elif base_tasks <= 128 and total_chunks >= 24:
+        base_waves = _cdiv(base_tasks, MAX_AIC_CORES)
+        base_util = base_tasks / (base_waves * MAX_AIC_CORES)
+        if base_util < 0.85:
+            best_score = base_util
+            for cand in (2, 3, 4):
+                if total_chunks // cand < 5 or base_tasks * cand > 256:
+                    continue
+                tasks = base_tasks * cand
+                waves = _cdiv(tasks, MAX_AIC_CORES)
+                util = tasks / (waves * MAX_AIC_CORES)
+                if util > best_score + 0.08:
+                    best_score = util
+                    splits = cand
 
     chunks_per_split = _cdiv(total_chunks, splits)
-    max_nchunks = 2 if (m == 64 and not has_rope) or (m == 128 and has_rope) else 3
+    if (not has_rope) and m == 64 and chunks_per_split >= 12:
+        max_nchunks = 3
+    else:
+        max_nchunks = 2 if (m == 64 and not has_rope) or (m == 128 and has_rope) else 3
     nchunks = 1 if chunks_per_split <= 1 else max_nchunks
     total_tasks = base_tasks * splits
     cores = min(MAX_AIC_CORES, total_tasks)
@@ -82,11 +104,17 @@ def _select_schedule(
     return m, nchunks, splits, cores, max_steps_per_core
 
 
-def _window_config(m: int, nchunks: int, has_rope: bool) -> tuple[int, bool]:
+def _window_config(
+    m: int,
+    nchunks: int,
+    has_rope: bool,
+) -> tuple[int, bool]:
     """Choose the softmax row tile and whether to overlap it with the next gather."""
     if m != 64:
         return (16 if 32 <= m < 128 and nchunks < 3 else 8), False
-    # On stock FlagTree, 16 rows with RoPE or three chunks can exceed 192 KiB of UB.
+    if nchunks == 3:
+        return (16 if not has_rope else 8), True
+    # On stock FlagTree, 16 rows with RoPE can exceed 192 KiB of UB.
     row_tile = 16 if nchunks == 2 and not has_rope else 8
     return row_tile, row_tile == 16 or nchunks == 3
 
@@ -236,7 +264,7 @@ def flash_mla_sparse_fwd_w8a8(
         )
     fused = _get_fused_module()
 
-    dev_idx = device.index
+    dev_idx = device.index if device.index is not None else 0
     if pages == 0 or topk == 0:
         with torch.npu.device(dev_idx):
             total_out_rows = rows * heads
@@ -244,11 +272,18 @@ def flash_mla_sparse_fwd_w8a8(
             fused.empty_sparse_kernel[(grid,)](out, lse, total_out_rows, grid)
         return out, lse
 
+    # Invalid/OOB gathered tokens are encoded as -inf in KS_ws so arbitrary
+    # finite signed k_scale values work without a host-syncing pre-scan.
+
+    total_tokens = pages * PAGE_SIZE
     m, nchunks, splits, cores, max_steps_per_core = _select_schedule(
-        rows, heads, topk, has_rope
+        rows,
+        heads,
+        topk,
+        has_rope,
     )
     window_config = _window_config(m, nchunks, has_rope) if nchunks > 1 else ()
-    stream = fused.current_npu_stream(dev_idx)
+    stream = current_npu_stream(dev_idx)
     scratch = fused.get_sparse_scratch(
         device,
         dev_idx,
@@ -288,17 +323,20 @@ def flash_mla_sparse_fwd_w8a8(
         if nchunks == 1
         else fused.sparse_window_pipeline
     )
-    total_tokens = pages * PAGE_SIZE
     small_cache = total_tokens * D_CKV < (1 << 31)
     is_split = splits > 1
+    # Double-buffered PV accum fits comfortably on D=512; keep D=576 lean to avoid UB spill.
+    pv_db_cfg = (not has_rope,) if nchunks > 1 else ()
+    nchunk_arg = (nchunks,) if nchunks > 1 else ()
     constexpr_key = (
         heads,
         m,
-        nchunks,
+        *nchunk_arg,
         is_split,
         has_rope,
         small_cache,
         *window_config,
+        *pv_db_cfg,
     )
     tensors = (
         q_nope,
@@ -322,36 +360,30 @@ def flash_mla_sparse_fwd_w8a8(
         scale,
         heads,
         m,
-        nchunks,
+        *nchunk_arg,
         splits,
         is_split,
         has_rope,
         int(has_topk_len),
         small_cache,
         *window_config,
+        *pv_db_cfg,
     )
-    need_ctx = torch.npu.current_device() != dev_idx
-    if need_ctx:
-        with torch.npu.device(dev_idx):
-            fused.launch_sparse(
-                kernel,
-                cores,
-                dev_idx,
-                stream,
-                align_mask,
-                tensors,
-                scalars,
-                constexpr_key,
-            )
-            if has_sink:
-                total_out_rows = rows * heads
-                sink_grid = min(MAX_AIC_CORES * 2, total_out_rows)
-                fused.apply_attn_sink_kernel[(sink_grid,)](
-                    out, lse_buf, attn_sink, total_out_rows, heads, sink_grid
-                )
-    else:
+    ctx = (
+        torch.npu.device(dev_idx)
+        if torch.npu.current_device() != dev_idx
+        else contextlib.nullcontext()
+    )
+    with ctx:
         fused.launch_sparse(
-            kernel, cores, dev_idx, stream, align_mask, tensors, scalars, constexpr_key
+            kernel,
+            cores,
+            dev_idx,
+            stream,
+            align_mask,
+            tensors,
+            scalars,
+            constexpr_key,
         )
         if has_sink:
             total_out_rows = rows * heads
@@ -362,3 +394,8 @@ def flash_mla_sparse_fwd_w8a8(
     if query_length > 1:
         lse.copy_(lse_buf.view(batch, query_length, heads).transpose(1, 2))
     return out, lse
+
+
+flash_mla_sparse_fwd_w8a8.is_available = has_sparse_mla_ops
+flash_mla_sparse_fwd_w8a8.select_schedule = _select_schedule
+flash_mla_sparse_fwd_w8a8.window_config = _window_config

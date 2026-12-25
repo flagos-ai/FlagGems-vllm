@@ -110,9 +110,7 @@ class PackedKVBenchmark(base.Benchmark):
         self.shapes = CASES
 
     def get_input_iter(self, dtype):
-        from flaggems_vllm.runtime.backend._ascend.ops.sparse_attn_sharedkv_fp8 import (
-            plan,
-        )
+        plan = flaggems_vllm.sparse_attn_sharedkv_fp8.plan
 
         for case in self.shapes:
             inputs, decoded = make_inputs(case, self.device)

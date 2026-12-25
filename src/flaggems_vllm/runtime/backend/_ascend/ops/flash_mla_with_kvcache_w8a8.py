@@ -25,7 +25,7 @@ from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import (
     PAGE_SIZE,
     validate_dense_query_layout,
 )
-from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_common import (  # noqa: F401
+from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_common import (
     MAX_AIC_CORES,
     ascend_mla_available,
     has_dense_mla_ops,
@@ -231,42 +231,69 @@ def _launch_long_window_or_fallback(
         return
 
     g_tokens = 384
+    pages_per_grp = 6
     window_rows = min(128, heads * queries)
-    tasks = batch * (heads * queries // window_rows)
-    cores = min(MAX_AIC_CORES, tasks)
-    plan_stride = (
-        max(8, triton.next_power_of_2(triton.cdiv(tasks, cores))) if batch <= 128 else 0
-    )
+    groups_per_req = (heads * queries) // window_rows
+    tasks = batch * groups_per_req
+    max_groups = max(1, triton.cdiv(width, pages_per_grp))
+    split_balanced = batch <= 128 and width >= 12 and groups_per_req == 1
+    if split_balanced:
+        max_windows = tasks * max_groups
+        cores = min(MAX_AIC_CORES, max_windows)
+        plan_stride = 0
+        max_steps_per_core = triton.cdiv(max_windows, cores) + 1
+    else:
+        cores = min(MAX_AIC_CORES, tasks)
+        plan_stride = (
+            max(8, triton.next_power_of_2(triton.cdiv(tasks, cores)))
+            if batch <= 128
+            else 0
+        )
+        max_steps_per_core = triton.cdiv(tasks, cores) * max_groups
+    # Keep per-core Flags stride even so Flags size (16 i32/step) stays 128B-aligned.
+    flag_stride = max(2, ((max_steps_per_core + 1) // 2) * 2)
+    flags_words = cores * flag_stride * 16
+
     words = cores * 2 * window_rows * g_tokens
     lse_tmp_words = batch * queries * heads if queries == 2 else 0
-    c, r, p, pv = mla_w8a8.allocate_scratch(
-        device,
-        words,
-        cores * (4 * window_rows * 512 + 40 + plan_stride) + lse_tmp_words,
+    if split_balanced:
+        plan_cap = 128 * groups_per_req
+        pv_words = (
+            cores * (5 * window_rows * 512 + 4 * window_rows + 3 * plan_cap + 32)
+            + flags_words
+            + lse_tmp_words
+        )
+    else:
+        pv_words = (
+            cores * (4 * window_rows * 512 + plan_stride) + flags_words + lse_tmp_words
+        )
+
+    c, r, p, pv = mla_w8a8.allocate_scratch(device, words, pv_words)
+    kernel_tensors = (
+        q_nope,
+        q_rope,
+        k_cache_lora,
+        k_cache_rope,
+        q_scale,
+        k_scale,
+        block_table,
+        cache_seqlens,
+        c,
+        r,
+        p,
+        pv,
+        pv.view(torch.float16),
+        out,
+        lse,
     )
     mla_w8a8.launch(
         mla_w8a8_window.window_pipeline,
         cores,
-        (
-            q_nope,
-            q_rope,
-            k_cache_lora,
-            k_cache_rope,
-            q_scale,
-            k_scale,
-            block_table,
-            cache_seqlens,
-            c,
-            r,
-            p,
-            pv,
-            pv.view(torch.float16),
-            out,
-            lse,
-        ),
+        kernel_tensors,
         (
             tasks,
             width,
+            flag_stride,
             cores,
             scale,
             heads,
@@ -275,5 +302,9 @@ def _launch_long_window_or_fallback(
             window_rows,
             batch,
             plan_stride,
+            split_balanced,
         ),
     )
+
+
+flash_mla_with_kvcache_w8a8.is_available = ascend_mla_available

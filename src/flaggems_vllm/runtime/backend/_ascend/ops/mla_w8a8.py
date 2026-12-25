@@ -12,20 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections import OrderedDict
-from threading import RLock
-
 import torch
 import triton
 import triton.language as tl
-from flagtree import _flagprism
-from triton import knobs
 
 from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_common import (
     LAUNCH_OPTIONS,
     current_npu_stream,
     get_scratch_backing,
-    lru_put,
+    launch_cached,
 )
 
 
@@ -184,67 +179,9 @@ def portable_merge(
     )
 
 
-MAX_COMPILED_RUNNERS = 256
-compiled_runners = OrderedDict()
-compile_lock = RLock()
-MISSING = object()
-
-
 def launch(fn, cores, tensors, scalars):
     options = {} if fn is paged_decode else LAUNCH_OPTIONS
-    grid = (cores,)
-    device = tensors[0].device.index
-    # Components can inject options or observe a run. Keep their normal JIT
-    # behavior, including any changes between successive calls.
-    if (
-        fn.pre_run_hooks
-        or fn.debug
-        or knobs.runtime.debug
-        or _flagprism._registered_callbacks("apply_compile_options")
-    ):
-        return fn[grid](*tensors, *scalars, **options)
-
-    # Ascend specializes pointers on divisibility by 16 and runtime ints on
-    # value == 1 or divisibility by 16 unless excluded via do_not_specialize.
-    alignment = tuple(t.data_ptr() % 16 == 0 for t in tensors)
-    num_tensors = len(tensors)
-    constexpr_indices = fn.constexprs
-    non_spec = set(fn.do_not_specialize)
-    arg_names = fn.arg_names
-    scalar_entries = []
-    for idx, val in enumerate(scalars):
-        arg_idx = num_tensors + idx
-        if arg_idx in constexpr_indices:
-            scalar_entries.append((type(val), val))
-        elif arg_idx in non_spec or arg_names[arg_idx] in non_spec:
-            scalar_entries.append((type(val),))
-        elif type(val) is int:
-            scalar_entries.append((int, val == 1, val % 16 == 0))
-        else:
-            scalar_entries.append((type(val),))
-    key = (fn, device, cores, alignment, tuple(scalar_entries), tuple(options.items()))
-    runner = compiled_runners.get(key)
-    if runner is None:
-        with compile_lock:
-            runner = compiled_runners.get(key)
-            if runner is None:
-                compiled = fn[grid](*tensors, *scalars, **options)
-                if compiled is None:
-                    return
-                lru_put(
-                    compiled_runners, key, compiled[(cores, 1, 1)], MAX_COMPILED_RUNNERS
-                )
-                return
-    else:
-        with compile_lock:
-            compiled_runners.move_to_end(key)
-    for (name, _), (value, namespace) in fn.used_global_vals.items():
-        if namespace.get(name, MISSING) != value:
-            raise RuntimeError(
-                f"Global variable {name} changed since kernel compilation"
-            )
-    # The public entry point selected this device. Read the actual caller stream.
-    runner(*tensors, *scalars, stream=current_npu_stream(device))
+    launch_cached(fn, cores, tensors, scalars, options)
 
 
 def allocate_scratch(device, words, pv_words):

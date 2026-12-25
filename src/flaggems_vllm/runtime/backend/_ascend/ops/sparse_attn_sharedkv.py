@@ -36,7 +36,6 @@ Note: the pack kernels convert the shared-KV values from BF16 to FP16 while
 packing, so value magnitudes must stay inside the FP16 range for full accuracy.
 """
 
-
 from __future__ import annotations
 
 import logging

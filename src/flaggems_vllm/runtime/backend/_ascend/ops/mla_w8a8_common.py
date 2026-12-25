@@ -24,19 +24,18 @@ from threading import RLock
 import torch
 import triton
 import triton.language as tl
+from triton import knobs
 
 from flaggems_vllm import runtime
-from flaggems_vllm.runtime.backend._ascend.ops.cube_raw_ops import (  # noqa: F401
-    QUANT_MODE_DEQF16,
-    QUANT_MODE_F322BF16,
-    QUANT_MODE_NO_QUANT,
-    TILE_PIPE_FIX,
-    TILE_PIPE_M,
-    TILE_PIPE_MTE1,
-    TILE_PIPE_MTE2,
+from flaggems_vllm.runtime.backend._ascend.ops.cube_raw_ops import (
     cube_raw_ops_available,
 )
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
+
+try:
+    from flagtree import _flagprism
+except (ImportError, RuntimeError):
+    _flagprism = None
 
 try:
     import triton.experimental.tle as tle
@@ -116,12 +115,20 @@ def _has_tle_raw_mla_base() -> bool:
 
 @functools.lru_cache(maxsize=1)
 def has_dense_mla_ops() -> bool:
-    return _has_tle_raw_mla_base() and _VEC_RAW_CPP.is_file()
+    return (
+        _has_tle_raw_mla_base()
+        and _VEC_RAW_CPP.is_file()
+        and _vec_f16_to_s8_rint_2d is not None
+    )
 
 
 @functools.lru_cache(maxsize=1)
 def has_sparse_mla_ops() -> bool:
-    return _has_tle_raw_mla_base() and _VEC_RAW_CPP.is_file()
+    return (
+        _has_tle_raw_mla_base()
+        and _VEC_RAW_CPP.is_file()
+        and _vec_f16_to_s8_rint_2d is not None
+    )
 
 
 @functools.lru_cache(maxsize=1)
@@ -129,22 +136,24 @@ def has_sharedkv_fp8_ops() -> bool:
     return _has_tle_raw_mla_base() and _DEQUANT_CPP.is_file()
 
 
-HAS_DENSE_MLA_OPS = has_dense_mla_ops()
-HAS_SPARSE_MLA_OPS = has_sparse_mla_ops()
-HAS_SHAREDKV_FP8_OPS = has_sharedkv_fp8_ops()
+if (
+    dialect is not None
+    and runtime.device.vendor_name == "ascend"
+    and _VEC_RAW_CPP.is_file()
+):
+    try:
 
+        @dialect(
+            name="cann",
+            file=_VEC_RAW_CPP,
+            extern_func_name="vec_f16_to_s8_rint_2d",
+            pipeline={"core": "vector", "pipe": "PIPE_V"},
+        )
+        def _vec_f16_to_s8_rint_2d(*args, **kwargs):
+            raise NotImplementedError("CANN dialect op is only callable in Triton JIT")
 
-if dialect is not None and _VEC_RAW_CPP.is_file():
-
-    @dialect(
-        name="cann",
-        file=_VEC_RAW_CPP,
-        extern_func_name="vec_f16_to_s8_rint_2d",
-        pipeline={"core": "vector", "pipe": "PIPE_V"},
-    )
-    def _vec_f16_to_s8_rint_2d(*args, **kwargs):
-        raise NotImplementedError("CANN dialect op is only callable in Triton JIT")
-
+    except (AttributeError, ImportError, RuntimeError, ValueError):
+        _vec_f16_to_s8_rint_2d = None
 else:
     _vec_f16_to_s8_rint_2d = None
 
@@ -162,30 +171,20 @@ def _quantize_s8_rint(x_f32):
 
 
 _SCRATCH_LOCK = RLock()
-_SCRATCH_BACKING: dict[tuple[str, int, int], torch.Tensor] = {}
+_MAX_SCRATCH_BACKING = 16
+_SCRATCH_BACKING: OrderedDict[tuple[str, int, int], torch.Tensor] = OrderedDict()
+
+_RUNNER_LOCK = RLock()
+_MAX_RUNNERS = 256
+_COMPILED: OrderedDict[tuple[object, ...], object] = OrderedDict()
+_RUNNERS: OrderedDict[tuple[object, ...], object] = OrderedDict()
+_MISSING = object()
 
 
 def current_npu_stream(dev_idx: int) -> int:
     from triton.runtime.driver import driver
 
     return driver.active.get_current_stream(dev_idx)
-
-
-def get_scratch_backing(
-    namespace: str,
-    device: torch.device,
-    dev_idx: int,
-    stream: int,
-    needed_i32: int,
-) -> torch.Tensor:
-    """Return a grow-only per-(namespace, device, stream) int32 scratch buffer."""
-    key = (namespace, dev_idx, stream)
-    with _SCRATCH_LOCK:
-        backing = _SCRATCH_BACKING.get(key)
-        if backing is None or backing.numel() < needed_i32:
-            backing = torch.empty(needed_i32, dtype=torch.int32, device=device)
-            _SCRATCH_BACKING[key] = backing
-        return backing
 
 
 def lru_put(
@@ -195,3 +194,123 @@ def lru_put(
     cache.move_to_end(key)
     if len(cache) > limit:
         cache.popitem(last=False)
+
+
+def get_scratch_backing(
+    namespace: str,
+    device: torch.device,
+    dev_idx: int,
+    stream: int,
+    needed_i32: int,
+) -> torch.Tensor:
+    """Return a bounded LRU per-(namespace, device, stream) int32 scratch buffer."""
+    key = (namespace, dev_idx, stream)
+    with _SCRATCH_LOCK:
+        backing = _SCRATCH_BACKING.get(key)
+        if backing is not None and backing.numel() >= needed_i32:
+            _SCRATCH_BACKING.move_to_end(key)
+            return backing
+        backing = torch.empty(needed_i32, dtype=torch.int32, device=device)
+        lru_put(_SCRATCH_BACKING, key, backing, _MAX_SCRATCH_BACKING)
+        return backing
+
+
+def _has_compile_hooks(fn: triton.runtime.JITFunction) -> bool:
+    return bool(
+        fn.pre_run_hooks
+        or fn.debug
+        or knobs.runtime.debug
+        or (
+            _flagprism is not None
+            and _flagprism._registered_callbacks("apply_compile_options")
+        )
+    )
+
+
+def launch_cached(
+    fn: triton.runtime.JITFunction,
+    cores: int,
+    tensors: tuple[torch.Tensor, ...],
+    scalars: tuple[object, ...],
+    options: dict[str, object],
+) -> None:
+    """Launch a Triton kernel through the shared thread-safe compiled-runner cache."""
+    grid = (cores,)
+    device = tensors[0].device.index
+    if device is None:
+        device = 0
+    if _has_compile_hooks(fn):
+        fn[grid](*tensors, *scalars, **options)
+        return
+
+    # Ascend specializes pointers on divisibility by 16 and runtime ints on
+    # value == 1 or divisibility by 16 unless excluded via do_not_specialize.
+    alignment = tuple(t.data_ptr() % 16 == 0 for t in tensors)
+    num_tensors = len(tensors)
+    constexpr_indices = fn.constexprs
+    non_spec = set(fn.do_not_specialize)
+    arg_names = fn.arg_names
+    scalar_entries = []
+    for idx, val in enumerate(scalars):
+        arg_idx = num_tensors + idx
+        if arg_idx in constexpr_indices:
+            scalar_entries.append((type(val), val))
+        elif arg_idx in non_spec or arg_names[arg_idx] in non_spec:
+            scalar_entries.append((type(val),))
+        elif type(val) is int:
+            scalar_entries.append((int, val == 1, val % 16 == 0))
+        else:
+            scalar_entries.append((type(val),))
+    key = (fn, device, cores, alignment, tuple(scalar_entries), tuple(options.items()))
+    with _RUNNER_LOCK:
+        runner = _RUNNERS.get(key)
+        if runner is not None:
+            _RUNNERS.move_to_end(key)
+        else:
+            compiled = fn[grid](*tensors, *scalars, **options)
+            if compiled is None:
+                return
+            lru_put(_RUNNERS, key, compiled[(cores, 1, 1)], _MAX_RUNNERS)
+            return
+    for (name, _), (value, namespace) in fn.used_global_vals.items():
+        if namespace.get(name, _MISSING) != value:
+            raise RuntimeError(
+                f"Global variable {name} changed since kernel compilation"
+            )
+    runner(*tensors, *scalars, stream=current_npu_stream(device))
+
+
+def launch_fast_runner(
+    fn: triton.runtime.JITFunction,
+    cores: int,
+    dev_idx: int,
+    stream: int,
+    align_mask: int,
+    tensors: tuple[torch.Tensor, ...],
+    scalars: tuple[object, ...],
+    constexpr_key: tuple[object, ...],
+    options: dict[str, object] = LAUNCH_OPTIONS,
+) -> None:
+    """Thread-safe runner lookup using a caller-supplied alignment mask and constexpr key."""
+    if _has_compile_hooks(fn):
+        fn[(cores,)](*tensors, *scalars, **options)
+        return
+
+    key = (fn, dev_idx, cores, align_mask, constexpr_key)
+    with _RUNNER_LOCK:
+        runner = _RUNNERS.get(key)
+        if runner is not None:
+            _RUNNERS.move_to_end(key)
+        else:
+            comp_key = (fn, dev_idx, align_mask, constexpr_key)
+            compiled = _COMPILED.get(comp_key)
+            if compiled is None:
+                compiled = fn[(cores,)](*tensors, *scalars, **options)
+                if compiled is not None:
+                    lru_put(_COMPILED, comp_key, compiled, _MAX_RUNNERS)
+                    lru_put(_RUNNERS, key, compiled[(cores, 1, 1)], _MAX_RUNNERS)
+                return
+            _COMPILED.move_to_end(comp_key)
+            runner = compiled[(cores, 1, 1)]
+            lru_put(_RUNNERS, key, runner, _MAX_RUNNERS)
+    runner(*tensors, *scalars, stream=stream)

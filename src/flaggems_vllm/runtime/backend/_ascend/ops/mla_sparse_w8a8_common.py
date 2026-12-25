@@ -20,11 +20,13 @@ import triton
 import triton.experimental.tle as tle
 import triton.language as tl
 import triton.language.extra.cann.extension as al
-from flagtree import _flagprism
-from triton import knobs
 
 from flaggems_vllm.runtime.backend._ascend.ops.attention import PIPE
 from flaggems_vllm.runtime.backend._ascend.ops.cube_raw_ops import (
+    TILE_PIPE_FIX,
+    TILE_PIPE_M,
+    TILE_PIPE_MTE1,
+    TILE_PIPE_MTE2,
     cube_fixpipe_f32_noquant,
     cube_fixpipe_s32_deqf16,
     cube_fixpipe_s32_noquant,
@@ -33,22 +35,12 @@ from flaggems_vllm.runtime.backend._ascend.ops.cube_raw_ops import (
     cube_nd2nz_bf16,
     cube_nd2nz_s8,
 )
-from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_common import (  # noqa: F401
+from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_common import (
     ALIGN_I32,
     DEQ_BITS_FP16,
-    DEQ_INV_SCALE_FP16,
-    HAS_SPARSE_MLA_OPS,
     LAUNCH_OPTIONS,
-    QUANT_MODE_DEQF16,
-    QUANT_MODE_NO_QUANT,
-    TILE_PIPE_FIX,
-    TILE_PIPE_M,
-    TILE_PIPE_MTE1,
-    TILE_PIPE_MTE2,
-    _quantize_s8_rint,
-    _quantize_s8_rint_f16,
-    current_npu_stream,
     get_scratch_backing,
+    launch_fast_runner,
     lru_put,
 )
 
@@ -80,11 +72,6 @@ _SCRATCH_VIEWS: OrderedDict[
     tuple[torch.Tensor, ScratchTuple],
 ] = OrderedDict()
 _MAX_SCRATCH_VIEWS = 64
-
-_RUNNER_LOCK = RLock()
-_COMPILED: OrderedDict[tuple[object, ...], object] = OrderedDict()
-_RUNNERS: OrderedDict[tuple[object, ...], object] = OrderedDict()
-_MAX_RUNNERS = 256
 
 
 def _round_up_i32(words: int) -> int:
@@ -165,25 +152,6 @@ def _split_scratch_views(backing: torch.Tensor, sizes: tuple[int, ...]) -> Scrat
     )
 
 
-def allocate_sparse_scratch(
-    device: torch.device,
-    cores: int,
-    m: int,
-    nchunks: int,
-    has_rope: bool,
-    splits: int,
-    rows: int,
-    heads: int,
-    max_steps_per_core: int,
-) -> ScratchTuple:
-    """Allocate a fresh flat 128B-aligned workspace split into typed views."""
-    sizes = _scratch_sizes(
-        cores, m, nchunks, has_rope, splits, rows, heads, max_steps_per_core
-    )
-    backing = torch.empty(sum(sizes), dtype=torch.int32, device=device)
-    return _split_scratch_views(backing, sizes)
-
-
 def get_sparse_scratch(
     device: torch.device,
     dev_idx: int,
@@ -212,7 +180,14 @@ def get_sparse_scratch(
     )
     with _SCRATCH_LOCK:
         sizes = _scratch_sizes(
-            cores, m, nchunks, has_rope, splits, rows, heads, max_steps_per_core
+            cores,
+            m,
+            nchunks,
+            has_rope,
+            splits,
+            rows,
+            heads,
+            max_steps_per_core,
         )
         needed = sum(sizes)
         backing = get_scratch_backing("sparse_mla", device, dev_idx, stream, needed)
@@ -225,30 +200,6 @@ def get_sparse_scratch(
         return views
 
 
-def _get_or_compile_sparse(
-    fn: triton.runtime.JITFunction,
-    cores: int,
-    key: tuple[object, ...],
-    comp_key: tuple[object, ...],
-    tensors: tuple[torch.Tensor, ...],
-    scalars: tuple[object, ...],
-):
-    with _RUNNER_LOCK:
-        runner = _RUNNERS.get(key)
-        if runner is not None:
-            return runner
-        compiled = _COMPILED.get(comp_key)
-        if compiled is None:
-            compiled = fn[(cores,)](*tensors, *scalars, **LAUNCH_OPTIONS)
-            if compiled is not None:
-                lru_put(_COMPILED, comp_key, compiled, _MAX_RUNNERS)
-                lru_put(_RUNNERS, key, compiled[(cores, 1, 1)], _MAX_RUNNERS)
-            return None
-        runner = compiled[(cores, 1, 1)]
-        lru_put(_RUNNERS, key, runner, _MAX_RUNNERS)
-        return runner
-
-
 def launch_sparse(
     fn: triton.runtime.JITFunction,
     cores: int,
@@ -259,24 +210,18 @@ def launch_sparse(
     scalars: tuple[object, ...],
     constexpr_key: tuple[object, ...],
 ) -> None:
-    """Fast runner cache lookup bypassing per-call 22-tensor introspection."""
-    if (
-        fn.pre_run_hooks
-        or fn.debug
-        or knobs.runtime.debug
-        or _flagprism._registered_callbacks("apply_compile_options")
-    ):
-        fn[(cores,)](*tensors, *scalars, **LAUNCH_OPTIONS)
-        return
-
-    key = (fn, dev_idx, cores, align_mask, constexpr_key)
-    runner = _RUNNERS.get(key)
-    if runner is None:
-        comp_key = (fn, dev_idx, align_mask, constexpr_key)
-        runner = _get_or_compile_sparse(fn, cores, key, comp_key, tensors, scalars)
-        if runner is None:
-            return
-    runner(*tensors, *scalars, stream=stream)
+    """Fast runner cache lookup via shared thread-safe runner cache."""
+    launch_fast_runner(
+        fn,
+        cores,
+        dev_idx,
+        stream,
+        align_mask,
+        tensors,
+        scalars,
+        constexpr_key,
+        LAUNCH_OPTIONS,
+    )
 
 
 @triton.jit(do_not_specialize=["TOTAL_ROWS", "GRID"])
@@ -632,22 +577,58 @@ def _cube_qk_dispatch(
             NCHUNKS,
         )
     else:
-        _cube_qk_window_tail(
-            q_l1_off,
-            qr_l1_off,
-            k_l1_off,
-            tmp_l1_off,
-            K_ws,
-            KR_ws,
-            C,
-            R,
-            k_ws_base,
-            kr_ws_base,
-            c_base,
-            active_chunks,
-            M,
-            HAS_ROPE,
-        )
+        if NCHUNKS == 3:
+            if active_chunks == 2:
+                _cube_qk_window_n(
+                    q_l1_off,
+                    qr_l1_off,
+                    k_l1_off,
+                    tmp_l1_off,
+                    K_ws,
+                    KR_ws,
+                    C,
+                    R,
+                    k_ws_base,
+                    kr_ws_base,
+                    c_base,
+                    M,
+                    HAS_ROPE,
+                    2,
+                )
+            else:
+                _cube_qk_window_tail(
+                    q_l1_off,
+                    qr_l1_off,
+                    k_l1_off,
+                    tmp_l1_off,
+                    K_ws,
+                    KR_ws,
+                    C,
+                    R,
+                    k_ws_base,
+                    kr_ws_base,
+                    c_base,
+                    active_chunks,
+                    M,
+                    HAS_ROPE,
+                )
+        else:
+            _cube_qk_window_tail(
+                q_l1_off,
+                qr_l1_off,
+                k_l1_off,
+                tmp_l1_off,
+                K_ws,
+                KR_ws,
+                C,
+                R,
+                k_ws_base,
+                kr_ws_base,
+                c_base,
+                active_chunks,
+                M,
+                HAS_ROPE,
+            )
 
 
 @triton.jit
@@ -785,10 +766,20 @@ def _cube_pv_dispatch(
         _cube_pv_single_n(p_gm_ptr, pv_gm_ptr, v_l1_off, tmp_l1_off, M, 1)
     elif active_chunks == NCHUNKS:
         _cube_pv_single_n(p_gm_ptr, pv_gm_ptr, v_l1_off, tmp_l1_off, M, NCHUNKS)
+    elif active_chunks == 1:
+        _cube_pv_single_n(p_gm_ptr, pv_gm_ptr, v_l1_off, tmp_l1_off, M, 1)
     else:
-        _cube_pv_single_tail(
-            p_gm_ptr, pv_gm_ptr, v_l1_off, tmp_l1_off, active_chunks, M
-        )
+        if NCHUNKS == 3:
+            if active_chunks == 2:
+                _cube_pv_single_n(p_gm_ptr, pv_gm_ptr, v_l1_off, tmp_l1_off, M, 2)
+            else:
+                _cube_pv_single_tail(
+                    p_gm_ptr, pv_gm_ptr, v_l1_off, tmp_l1_off, active_chunks, M
+                )
+        else:
+            _cube_pv_single_tail(
+                p_gm_ptr, pv_gm_ptr, v_l1_off, tmp_l1_off, active_chunks, M
+            )
 
 
 @triton.jit
@@ -837,7 +828,7 @@ def _gather_block_masked(
     offs_512,
     HAS_ROPE: tl.constexpr,
 ):
-    """Bounds-checked R=64 gather encoding invalid tokens as -1.0 in KS_ws."""
+    """Bounds-checked R=64 gather encoding invalid tokens as -inf in KS_ws."""
     safe_id = tl.where(valid, raw_id, 0)
     s64 = safe_id.to(tl.int64)
     k_tile = tl.load(K + s64[:, None] * 512 + offs_512[None, :])
@@ -847,7 +838,10 @@ def _gather_block_masked(
         k_tile,
     )
     sel = _select_ks_lane(vw, safe_id, offs_8)
-    tl.store(KS_ws + ks_ws_base + ws_row_off + offs_64, tl.where(valid, sel, -1.0))
+    tl.store(
+        KS_ws + ks_ws_base + ws_row_off + offs_64,
+        tl.where(valid, sel, -float("inf")),
+    )
     if HAS_ROPE:
         kr_tile = tl.load(KR + s64[:, None] * 64 + offs_64[None, :])
         kr_tile = tl.where(
@@ -1053,7 +1047,251 @@ def _vec_gather_window(
                     )
                 tl.store(
                     KS_ws + ks_ws_base + ws_off + offs_64,
-                    tl.full((64,), -1.0, dtype=tl.float32),
+                    tl.full((64,), -float("inf"), dtype=tl.float32),
+                )
+
+
+@triton.jit
+def _gather_chunk_32(
+    K,
+    KR,
+    KS,
+    Indices,
+    K_ws,
+    KR_ws,
+    KS_ws,
+    ind_off,
+    k_ws_base,
+    kr_ws_base,
+    ks_ws_base,
+    ws_off,
+    offs_8,
+    offs_32,
+    offs_64,
+    offs_512,
+    HAS_ROPE: tl.constexpr,
+    SMALL_CACHE: tl.constexpr,
+):
+    """Stream 64 valid rows as two 32-row (16 KiB K) double-buffered halves."""
+    ia = tl.load(Indices + ind_off + offs_32)
+    ib = tl.load(Indices + ind_off + 32 + offs_32)
+    ka = _load_k64(K, ia, offs_512, SMALL_CACHE)
+    va = _load_ks64(KS, ia, offs_8, SMALL_CACHE)
+    tl.store(
+        K_ws + k_ws_base + (ws_off + offs_32)[:, None] * 512 + offs_512[None, :],
+        ka,
+    )
+    kb = _load_k64(K, ib, offs_512, SMALL_CACHE)
+    tl.store(
+        KS_ws + ks_ws_base + ws_off + offs_32,
+        _select_ks_lane(va, ia, offs_8),
+    )
+    vb = _load_ks64(KS, ib, offs_8, SMALL_CACHE)
+    tl.store(
+        K_ws + k_ws_base + (ws_off + 32 + offs_32)[:, None] * 512 + offs_512[None, :],
+        kb,
+    )
+    tl.store(
+        KS_ws + ks_ws_base + ws_off + 32 + offs_32,
+        _select_ks_lane(vb, ib, offs_8),
+    )
+    if HAS_ROPE:
+        kra = _load_kr64(KR, ia, offs_64, SMALL_CACHE)
+        tl.store(
+            KR_ws + kr_ws_base + (ws_off + offs_32)[:, None] * 64 + offs_64[None, :],
+            kra,
+        )
+        krb = _load_kr64(KR, ib, offs_64, SMALL_CACHE)
+        tl.store(
+            KR_ws
+            + kr_ws_base
+            + (ws_off + 32 + offs_32)[:, None] * 64
+            + offs_64[None, :],
+            krb,
+        )
+
+
+@triton.jit
+def _gather_block_masked_32(
+    K,
+    KR,
+    KS,
+    K_ws,
+    KR_ws,
+    KS_ws,
+    k_ws_base,
+    kr_ws_base,
+    ks_ws_base,
+    ws_row_off,
+    raw_id,
+    valid,
+    offs_8,
+    offs_32,
+    offs_64,
+    offs_512,
+    HAS_ROPE: tl.constexpr,
+):
+    """Bounds-checked R=32 gather encoding invalid tokens as -inf in KS_ws."""
+    safe_id = tl.where(valid, raw_id, 0)
+    s64 = safe_id.to(tl.int64)
+    k_tile = tl.load(K + s64[:, None] * 512 + offs_512[None, :])
+    vw = tl.load(KS + (s64 & (-8))[:, None] + offs_8[None, :])
+    tl.store(
+        K_ws + k_ws_base + (ws_row_off + offs_32)[:, None] * 512 + offs_512[None, :],
+        k_tile,
+    )
+    sel = _select_ks_lane(vw, safe_id, offs_8)
+    tl.store(
+        KS_ws + ks_ws_base + ws_row_off + offs_32,
+        tl.where(valid, sel, -float("inf")),
+    )
+    if HAS_ROPE:
+        kr_tile = tl.load(KR + s64[:, None] * 64 + offs_64[None, :])
+        kr_tile = tl.where(
+            valid[:, None],
+            kr_tile,
+            tl.full((), 0.0, dtype=tl.bfloat16),
+        )
+        tl.store(
+            KR_ws
+            + kr_ws_base
+            + (ws_row_off + offs_32)[:, None] * 64
+            + offs_64[None, :],
+            kr_tile,
+        )
+
+
+@triton.jit
+def _vec_gather_window_32(
+    K,
+    KR,
+    KS,
+    Indices,
+    K_ws,
+    KR_ws,
+    KS_ws,
+    ind_base,
+    k_ws_base,
+    kr_ws_base,
+    ks_ws_base,
+    base_pos,
+    split_end,
+    total_tokens,
+    sub_id,
+    offs_8,
+    offs_32,
+    offs_64,
+    offs_512,
+    HAS_ROPE: tl.constexpr,
+    NCHUNKS: tl.constexpr,
+    SMALL_CACHE: tl.constexpr,
+):
+    """32-row streaming AIV gather keeping K UB at 16 KiB/tile for NCHUNKS=3."""
+    G_TOKENS: tl.constexpr = NCHUNKS * 128
+    rem = split_end - base_pos
+    sub_off = sub_id * 64
+    fast_done = tl.full((), False, dtype=tl.int1)
+    if rem >= G_TOKENS:
+        i0 = tl.load(Indices + ind_base + base_pos + sub_off + offs_64)
+        lo_i = i0
+        hi_i = i0
+        if NCHUNKS >= 2:
+            i1 = tl.load(Indices + ind_base + base_pos + 128 + sub_off + offs_64)
+            lo_i = tl.minimum(lo_i, i1)
+            hi_i = tl.maximum(hi_i, i1)
+        if NCHUNKS >= 3:
+            i2 = tl.load(Indices + ind_base + base_pos + 256 + sub_off + offs_64)
+            lo_i = tl.minimum(lo_i, i2)
+            hi_i = tl.maximum(hi_i, i2)
+        if (tl.min(lo_i, axis=0) >= 0) & (tl.max(hi_i, axis=0) < total_tokens):
+            for ch in range(0, NCHUNKS):
+                _gather_chunk_32(
+                    K,
+                    KR,
+                    KS,
+                    Indices,
+                    K_ws,
+                    KR_ws,
+                    KS_ws,
+                    ind_base + base_pos + ch * 128 + sub_off,
+                    k_ws_base,
+                    kr_ws_base,
+                    ks_ws_base,
+                    ch * 128 + sub_off,
+                    offs_8,
+                    offs_32,
+                    offs_64,
+                    offs_512,
+                    HAS_ROPE,
+                    SMALL_CACHE,
+                )
+            fast_done = tl.full((), True, dtype=tl.int1)
+
+    if not fast_done:
+        active = tl.minimum(NCHUNKS, tl.cdiv(rem, 128))
+        for blk in range(0, active * 2):
+            ch = blk >> 1
+            h32 = (blk & 1) * 32
+            half_pos = base_pos + ch * 128 + sub_off + h32
+            ws_off = ch * 128 + sub_off + h32
+            if half_pos + 32 <= split_end:
+                raw32 = tl.load(Indices + ind_base + half_pos + offs_32)
+                val32 = (raw32 >= 0) & (raw32 < total_tokens)
+                _gather_block_masked_32(
+                    K,
+                    KR,
+                    KS,
+                    K_ws,
+                    KR_ws,
+                    KS_ws,
+                    k_ws_base,
+                    kr_ws_base,
+                    ks_ws_base,
+                    ws_off,
+                    raw32,
+                    val32,
+                    offs_8,
+                    offs_32,
+                    offs_64,
+                    offs_512,
+                    HAS_ROPE,
+                )
+            elif half_pos < split_end:
+                pos = half_pos + offs_32
+                in_r = pos < split_end
+                raw32 = tl.load(Indices + ind_base + pos, mask=in_r, other=-1)
+                val32 = in_r & (raw32 >= 0) & (raw32 < total_tokens)
+                _gather_block_masked_32(
+                    K,
+                    KR,
+                    KS,
+                    K_ws,
+                    KR_ws,
+                    KS_ws,
+                    k_ws_base,
+                    kr_ws_base,
+                    ks_ws_base,
+                    ws_off,
+                    raw32,
+                    val32,
+                    offs_8,
+                    offs_32,
+                    offs_64,
+                    offs_512,
+                    HAS_ROPE,
+                )
+            else:
+                if HAS_ROPE:
+                    tl.store(
+                        KR_ws
+                        + kr_ws_base
+                        + (ws_off + offs_32)[:, None] * 64
+                        + offs_64[None, :],
+                        tl.zeros((32, 64), dtype=tl.bfloat16),
+                    )
+                tl.store(
+                    KS_ws + ks_ws_base + ws_off + offs_32,
+                    tl.full((32,), -float("inf"), dtype=tl.float32),
                 )
 
 

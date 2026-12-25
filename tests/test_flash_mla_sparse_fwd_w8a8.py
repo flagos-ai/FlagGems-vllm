@@ -60,19 +60,21 @@ sparse_int8_registered = flaggems_vllm.vendor_name in (
 HYGON_INT8_MLA = flaggems_vllm.vendor_name == "hygon" and sparse_int8_registered
 METAX_INT8_MLA = flaggems_vllm.vendor_name == "metax" and sparse_int8_registered
 IS_ASCEND_SPARSE_MODULE = (
-    flaggems_vllm.flash_mla_sparse_fwd_w8a8.__module__
-    == "flaggems_vllm.runtime.backend._ascend.ops.flash_mla_sparse_fwd_w8a8"
+    flaggems_vllm.vendor_name == "ascend"
+    and "flash_mla_sparse_fwd_w8a8"
+    in dict(flaggems_vllm.runtime.backend.get_customized_ops())
 )
-if IS_ASCEND_SPARSE_MODULE:
-    from flaggems_vllm.runtime.backend._ascend.ops.flash_mla_sparse_fwd_w8a8 import (
-        _select_schedule,
-        _window_config,
-        has_sparse_mla_ops,
+ASCEND_INT8_SPARSE = (
+    IS_ASCEND_SPARSE_MODULE
+    and flaggems_vllm.runtime.torch_device_fn.is_available()
+    and bool(
+        getattr(
+            flaggems_vllm.flash_mla_sparse_fwd_w8a8,
+            "is_available",
+            lambda: False,
+        )()
     )
-
-    ASCEND_INT8_SPARSE = flaggems_vllm.vendor_name == "ascend" and has_sparse_mla_ops()
-else:
-    ASCEND_INT8_SPARSE = False
+)
 ASCEND_OUTPUT_ATOL = 1e-2
 ASCEND_LSE_ATOL = 2e-4
 
@@ -1626,18 +1628,21 @@ def assert_ascend_sparse_close(actual_out, actual_lse, ref_out, ref_lse):
 @pytest.mark.flash_mla_sparse_fwd_w8a8
 @pytest.mark.skipif(not IS_ASCEND_SPARSE_MODULE, reason="Requires Ascend dispatch")
 def test_sparse_ascend_window_config():
-    m, nchunks, *_ = _select_schedule(4, 64, 8320, has_rope=False)
-    assert (m, nchunks) == (64, 2)
-    assert _window_config(m, nchunks, has_rope=False) == (16, True)
+    select_schedule = flaggems_vllm.flash_mla_sparse_fwd_w8a8.select_schedule
+    window_config = flaggems_vllm.flash_mla_sparse_fwd_w8a8.window_config
 
-    m, nchunks, *_ = _select_schedule(12, 64, 2048, has_rope=True)
+    m, nchunks, *_ = select_schedule(4, 64, 8320, has_rope=False)
     assert (m, nchunks) == (64, 3)
-    assert _window_config(m, nchunks, has_rope=True) == (8, True)
+    assert window_config(m, nchunks, has_rope=False) == (16, True)
 
-    assert _window_config(64, 2, True) == (8, False)
-    assert _window_config(64, 3, False) == (8, True)
-    assert _window_config(32, 2, False) == (16, False)
-    assert _window_config(128, 2, False) == (8, False)
+    m, nchunks, *_ = select_schedule(12, 64, 2048, has_rope=True)
+    assert (m, nchunks) == (64, 3)
+    assert window_config(m, nchunks, has_rope=True) == (8, True)
+
+    assert window_config(64, 2, True) == (8, False)
+    assert window_config(64, 3, False) == (16, True)
+    assert window_config(32, 2, False) == (16, False)
+    assert window_config(128, 2, False) == (8, False)
 
 
 @pytest.mark.flash_mla_sparse_fwd_w8a8
@@ -1790,3 +1795,70 @@ def test_flash_mla_sparse_ascend_three_chunk_lse(scale):
         *args, indices, softmax_scale=scale
     )
     assert_ascend_sparse_close(out, lse, expected, expected_lse)
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(not ASCEND_INT8_SPARSE, reason="Requires Ascend INT8 sparse MLA")
+@pytest.mark.parametrize("batch,scale", [(1, 0.88), (24, 0.88), (24, 7.6)])
+def test_flash_mla_sparse_ascend_peaked_single_chunk_lse(batch, scale):
+    """Regression test: topk=128 single-chunk pipeline must use FP32 exp for LSE <= 2e-4."""
+    device = flaggems_vllm.device
+    heads = 64
+    q = torch.zeros((batch, 1, heads, 512), dtype=torch.int8, device=device)
+    q[..., 0] = 1
+    qr = torch.zeros((batch, 1, heads, 0), dtype=torch.bfloat16, device=device)
+    k = torch.zeros((2, 64, 1, 512), dtype=torch.int8, device=device)
+    # 1 peak token at score=scale and 127 smaller tokens at score=0 (diff=-scale)
+    # exposes FP16 exp rounding drift (~7.18e-4 >> 2e-4) if exp is computed in FP16.
+    k.view(128, 512)[1:, 0] = -1
+    kr = torch.zeros((2, 64, 1, 0), dtype=torch.bfloat16, device=device)
+    qs = torch.ones((batch, 1, heads, 1), dtype=torch.float32, device=device)
+    ks = torch.ones((2, 64, 1, 1), dtype=torch.float32, device=device)
+    indices = torch.arange(128, dtype=torch.int32, device=device).repeat(batch, 1, 1)
+
+    ref_out, ref_lse = torch_sparse_int8_reference(
+        q, qr, k, kr, qs, ks, indices, softmax_scale=scale
+    )
+    out, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(
+        q, qr, k, kr, qs, ks, indices, softmax_scale=scale
+    )
+    assert_ascend_sparse_close(out, lse, ref_out, ref_lse)
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(not ASCEND_INT8_SPARSE, reason="Requires Ascend INT8 sparse MLA")
+def test_flash_mla_sparse_ascend_negative_kscale_and_large_kscale():
+    """Verify negative/mixed-sign k_scale (no -1.0 sentinel collision) and large k_scale > 508."""
+    device = flaggems_vllm.device
+    torch.manual_seed(2026)
+    for topk, pages in ((128, 2), (512, 8)):
+        q = torch.randint(-64, 64, (2, 1, 64, 512), dtype=torch.int8, device=device)
+        qr = torch.zeros((2, 1, 64, 0), dtype=torch.bfloat16, device=device)
+        k = torch.randint(-64, 64, (pages, 64, 1, 512), dtype=torch.int8, device=device)
+        kr = torch.zeros((pages, 64, 1, 0), dtype=torch.bfloat16, device=device)
+        qs = torch.full((2, 1, 64, 1), 1e-3, dtype=torch.float32, device=device)
+        ks_signed = torch.ones((pages, 64, 1, 1), dtype=torch.float32, device=device)
+        ks_signed[:, ::2] = -0.75
+        indices = torch.arange(topk, dtype=torch.int32, device=device).repeat(2, 1, 1)
+        indices[1, 0, -5:] = -1
+        ref_out, ref_lse = torch_sparse_int8_reference(
+            q, qr, k, kr, qs, ks_signed, indices
+        )
+        out, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(
+            q, qr, k, kr, qs, ks_signed, indices
+        )
+        assert_ascend_sparse_close(out, lse, ref_out, ref_lse)
+
+    q = torch.ones((2, 1, 64, 512), dtype=torch.int8, device=device)
+    qr = torch.zeros((2, 1, 64, 0), dtype=torch.bfloat16, device=device)
+    k = torch.ones((2, 64, 1, 512), dtype=torch.int8, device=device)
+    kr = torch.zeros((2, 64, 1, 0), dtype=torch.bfloat16, device=device)
+    qs = torch.full((2, 1, 64, 1), 1e-3, dtype=torch.float32, device=device)
+    indices = torch.arange(128, dtype=torch.int32, device=device).repeat(2, 1, 1)
+    ks_large = torch.full((2, 64, 1, 1), 640.0, dtype=torch.float32, device=device)
+    ref_out, ref_lse = torch_sparse_int8_reference(q, qr, k, kr, qs, ks_large, indices)
+    out, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(
+        q, qr, k, kr, qs, ks_large, indices
+    )
+    assert torch.isfinite(out).all() and torch.isfinite(lse).all()
+    assert_ascend_sparse_close(out, lse, ref_out, ref_lse)

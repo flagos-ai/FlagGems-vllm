@@ -247,13 +247,6 @@ _IS_ASCEND = _is_ascend_npu()
 npu_only = pytest.mark.skipif(not _IS_ASCEND, reason="requires an Ascend NPU")
 
 
-def _module():
-    return __import__(
-        "flaggems_vllm.runtime.backend._ascend.ops.sparse_attn_sharedkv_fp8",
-        fromlist=["sparse_attn_sharedkv_fp8"],
-    )
-
-
 @npu_only
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.name)
 @torch.inference_mode()
@@ -281,7 +274,9 @@ def test_sparse_attn_sharedkv_fp8_window_bank_reuse():
     # Three waves with one shorter queue. Reuse both KV and probability banks.
     case = Fp8DecodeCase("window_bank_reuse", "SWA", 41, 2048)
     inputs, decoded = make_inputs(case, flaggems_vllm.device)
-    schedule = _module().plan(case.batch, inputs["seqused_kv"], 1, WINDOW)
+    schedule = flaggems_vllm.sparse_attn_sharedkv_fp8.plan(
+        case.batch, inputs["seqused_kv"], 1, WINDOW
+    )
     generator = torch.Generator().manual_seed(SEED + 1)
     for _ in range(3):
         query = torch.randn(inputs["q"].shape, generator=generator).clamp_(-1, 1)
@@ -298,10 +293,10 @@ def test_sparse_attn_sharedkv_fp8_window_bank_reuse():
 @pytest.mark.sparse_attn_sharedkv_fp8
 def test_sparse_attn_sharedkv_fp8_is_selected_by_the_cache():
     """A packed FP8 cache reaches the FP8 path through the public entry."""
-    module = _module()
+    is_packed = flaggems_vllm.sparse_attn_sharedkv_fp8.is_packed_fp8_cache
     inputs, _ = make_inputs(CASES[0], flaggems_vllm.device)
-    assert module.is_packed_fp8_cache(inputs["ori_kv"])
-    assert not module.is_packed_fp8_cache(
+    assert is_packed(inputs["ori_kv"])
+    assert not is_packed(
         torch.empty((2, 128, 1, 512), dtype=torch.bfloat16, device=flaggems_vllm.device)
     )
 
@@ -323,9 +318,8 @@ def test_pack_and_unpack_are_exact():
 @npu_only
 @pytest.mark.sparse_attn_sharedkv_fp8
 def test_sparse_attn_sharedkv_fp8_rejects_cpu():
-    module = _module()
     with pytest.raises(NotImplementedError, match="Ascend NPU"):
-        module.sparse_attn_sharedkv_fp8(
+        flaggems_vllm.sparse_attn_sharedkv_fp8(
             torch.empty((1, 64, 512), dtype=torch.bfloat16),
             ori_kv=torch.empty((1, PAGE_STRIDE), dtype=torch.uint8),
             ori_block_table=torch.zeros((1, 1), dtype=torch.int32),
@@ -350,11 +344,12 @@ def test_sparse_attn_sharedkv_fp8_schedule_must_match_decode_step():
     case = Fp8DecodeCase("cfa", "CFA", 2, 1024, 128)
     inputs, _ = make_inputs(case, flaggems_vllm.device)
     lengths = inputs["seqused_kv"]
-    window_only = _module().plan(case.batch, lengths, 1, WINDOW)
+    plan = flaggems_vllm.sparse_attn_sharedkv_fp8.plan
+    window_only = plan(case.batch, lengths, 1, WINDOW)
     with pytest.raises(ValueError, match="decode schedule"):
         flaggems_vllm.sparse_attn_sharedkv(**inputs, schedule=window_only)
 
-    schedule = _module().plan(
+    schedule = plan(
         case.batch,
         lengths,
         case.cmp_ratio,
@@ -364,7 +359,7 @@ def test_sparse_attn_sharedkv_fp8_schedule_must_match_decode_step():
     wider = dict(inputs, cmp_block_table=inputs["cmp_block_table"].repeat(1, 2))
     with pytest.raises(ValueError, match="capacity changed"):
         flaggems_vllm.sparse_attn_sharedkv(**wider, schedule=schedule)
-    wider_plan = _module().plan(
+    wider_plan = plan(
         case.batch,
         lengths,
         case.cmp_ratio,
@@ -390,7 +385,7 @@ def test_sparse_attn_sharedkv_fp8_schedule_rejects_changed_topk():
     case = Fp8DecodeCase("scfa", "SCFA", 2, 2048, 4)
     inputs, _ = make_inputs(case, flaggems_vllm.device)
     indices = inputs["cmp_sparse_indices"]
-    schedule = _module().plan(
+    schedule = flaggems_vllm.sparse_attn_sharedkv_fp8.plan(
         case.batch, inputs["seqused_kv"], case.cmp_ratio, WINDOW, indices
     )
     for replacement in (None, indices[:, :, :128].contiguous()):
@@ -527,7 +522,7 @@ def test_sparse_attn_sharedkv_fp8_schedule_reuse_across_layers(case):
     """Reusing one DecodeSchedule across layers must read live tables and SCFA indices."""
     device = flaggems_vllm.device
     inputs, decoded = make_inputs(case, device)
-    schedule = _module().plan(
+    schedule = flaggems_vllm.sparse_attn_sharedkv_fp8.plan(
         case.batch,
         inputs["seqused_kv"],
         case.cmp_ratio,

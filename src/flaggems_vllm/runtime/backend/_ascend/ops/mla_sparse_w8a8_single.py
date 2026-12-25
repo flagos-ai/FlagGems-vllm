@@ -20,7 +20,6 @@ import triton.language.extra.cann.extension as al
 from flaggems_vllm.runtime.backend._ascend.ops.attention import PIPE
 from flaggems_vllm.runtime.backend._ascend.ops.cube_raw_ops import ensure_cube_mix_mode
 from flaggems_vllm.runtime.backend._ascend.ops.mla_sparse_w8a8_common import (
-    DEQ_INV_SCALE_FP16,
     FAST_L_SUM_THRESHOLD,
     FLAG_SLOT_I32,
     FLAG_SUB_I32,
@@ -31,14 +30,49 @@ from flaggems_vllm.runtime.backend._ascend.ops.mla_sparse_w8a8_common import (
     _load_k64,
     _load_kr64,
     _load_ks64,
-    _quantize_s8_rint,
-    _quantize_s8_rint_f16,
     _select_ks_lane,
     _sync_cv,
     _sync_vc_g3,
     _sync_vc_p,
     _vec_merge_splits,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_common import (
+    DEQ_INV_SCALE_FP16,
+    _quantize_s8_rint,
+    _quantize_s8_rint_f16,
+)
+
+
+@triton.jit
+def _single_task_bounds(
+    TopkLen,
+    task_id,
+    TOPK,
+    SPLITS,
+    HAS_TOPK_LEN,
+    HEAD_GROUPS: tl.constexpr,
+    IS_SPLIT: tl.constexpr,
+):
+    if IS_SPLIT:
+        bt = task_id // SPLITS
+        sp = task_id % SPLITS
+    else:
+        bt = task_id
+        sp = 0
+    row = bt // HEAD_GROUPS
+    head = bt % HEAD_GROUPS
+    if HAS_TOPK_LEN != 0:
+        req_len = tl.minimum(tl.maximum(tl.load(TopkLen + row), 0), TOPK)
+    else:
+        req_len = TOPK
+    if IS_SPLIT:
+        ch_tot = tl.cdiv(req_len, 128)
+        s_start = tl.minimum(((ch_tot * sp) // SPLITS) * 128, req_len)
+        s_end = tl.minimum(((ch_tot * (sp + 1)) // SPLITS) * 128, req_len)
+    else:
+        s_start = 0
+        s_end = req_len
+    return row, head, s_start, s_end
 
 
 @triton.jit
@@ -172,8 +206,52 @@ def _gather_single_chunk_task(
             )
         tl.store(
             KS_ws + ks_ws_base + ws_off + offs_64,
-            tl.full((64,), -1.0, dtype=tl.float32),
+            tl.full((64,), -float("inf"), dtype=tl.float32),
         )
+
+
+@triton.jit
+def _store_single_fast_tile16(
+    Out,
+    Lse,
+    m_buf,
+    l_buf,
+    step_buf,
+    pv,
+    row_base,
+    buf_row_off,
+    offs_r,
+    offs_512,
+):
+    """Store one 16-row single-chunk tile with FP32 LSE and overflow-safe scaling."""
+    m_t = tle.dsa.to_tensor(
+        tle.dsa.subview(m_buf, [buf_row_off, 0], [16, 1], [1, 1]),
+        writable=False,
+    )
+    l_t = tle.dsa.to_tensor(
+        tle.dsa.subview(l_buf, [buf_row_off, 0], [16, 1], [1, 1]),
+        writable=False,
+    )
+    st_f32 = tle.dsa.to_tensor(
+        tle.dsa.subview(step_buf, [buf_row_off, 0], [16, 1], [1, 1]),
+        writable=False,
+    )
+    empty = l_t <= 0.0
+    lse_val = tl.where(empty, 0.0, m_t + tl.log(tl.maximum(l_t, 1.0e-30)))
+    tl.store(
+        Lse + row_base + offs_r, tl.where(empty, float("inf"), lse_val).reshape(16)
+    )
+    if tl.max(st_f32) > 65504.0:
+        need_split = st_f32 > 65504.0
+        st_lo_h = tl.where(need_split, st_f32 * (1.0 / 4096.0), st_f32).to(tl.float16)
+        st_hi_h = tl.where(need_split, 4096.0, 1.0).to(tl.float16)
+        scaled = ((pv * st_lo_h) * st_hi_h).to(tl.float32)
+    else:
+        scaled = (pv * st_f32.to(tl.float16)).to(tl.float32)
+    tl.store(
+        Out + (row_base + offs_r)[:, None] * 512 + offs_512[None, :],
+        tl.where(empty, 0.0, scaled).to(tl.bfloat16),
+    )
 
 
 @triton.jit
@@ -193,7 +271,6 @@ def _store_single_chunk_out(
     core,
     sub,
     SPLITS,
-    offs_sub,
     offs_r,
     offs_512,
     H: tl.constexpr,
@@ -225,48 +302,29 @@ def _store_single_chunk_out(
             pv1 = tl.load(
                 PV_h + pv_hi_base + (16 + offs_r)[:, None] * 512 + offs_512[None, :]
             )
-            m0 = tle.dsa.to_tensor(
-                tle.dsa.subview(m_buf, [slot * SUB_M, 0], [16, 1], [1, 1]),
-                writable=False,
+            _store_single_fast_tile16(
+                Out,
+                Lse,
+                m_buf,
+                l_buf,
+                step_buf,
+                pv0,
+                row_base,
+                slot * SUB_M,
+                offs_r,
+                offs_512,
             )
-            l0 = tle.dsa.to_tensor(
-                tle.dsa.subview(l_buf, [slot * SUB_M, 0], [16, 1], [1, 1]),
-                writable=False,
-            )
-            st0 = tle.dsa.to_tensor(
-                tle.dsa.subview(step_buf, [slot * SUB_M, 0], [16, 1], [1, 1]),
-                writable=False,
-            ).to(tl.float16)
-            e0 = l0 <= 0.0
-            s0 = tl.where(e0, 0.0, m0 + tl.log(tl.maximum(l0, 1.0e-30)))
-            tl.store(
-                Lse + row_base + offs_r, tl.where(e0, float("inf"), s0).reshape(16)
-            )
-            tl.store(
-                Out + (row_base + offs_r)[:, None] * 512 + offs_512[None, :],
-                tl.where(e0, 0.0, (pv0 * st0).to(tl.float32)).to(tl.bfloat16),
-            )
-            m1 = tle.dsa.to_tensor(
-                tle.dsa.subview(m_buf, [slot * SUB_M + 16, 0], [16, 1], [1, 1]),
-                writable=False,
-            )
-            l1 = tle.dsa.to_tensor(
-                tle.dsa.subview(l_buf, [slot * SUB_M + 16, 0], [16, 1], [1, 1]),
-                writable=False,
-            )
-            st1 = tle.dsa.to_tensor(
-                tle.dsa.subview(step_buf, [slot * SUB_M + 16, 0], [16, 1], [1, 1]),
-                writable=False,
-            ).to(tl.float16)
-            e1 = l1 <= 0.0
-            s1 = tl.where(e1, 0.0, m1 + tl.log(tl.maximum(l1, 1.0e-30)))
-            tl.store(
-                Lse + row_base + 16 + offs_r,
-                tl.where(e1, float("inf"), s1).reshape(16),
-            )
-            tl.store(
-                Out + (row_base + 16 + offs_r)[:, None] * 512 + offs_512[None, :],
-                tl.where(e1, 0.0, (pv1 * st1).to(tl.float32)).to(tl.bfloat16),
+            _store_single_fast_tile16(
+                Out,
+                Lse,
+                m_buf,
+                l_buf,
+                step_buf,
+                pv1,
+                row_base + 16,
+                slot * SUB_M + 16,
+                offs_r,
+                offs_512,
             )
             done_fast = tl.full((), True, dtype=tl.int1)
 
@@ -286,12 +344,12 @@ def _store_single_chunk_out(
                 ),
                 writable=False,
             )
-            st_h = tle.dsa.to_tensor(
+            st_f32 = tle.dsa.to_tensor(
                 tle.dsa.subview(
                     step_buf, [slot * SUB_M + t_off, 0], [ROW_TILE, 1], [1, 1]
                 ),
                 writable=False,
-            ).to(tl.float16)
+            )
             pv_off = (t_off + offs_r)[:, None] * 512 + offs_512[None, :]
             if has_lo != 0:
                 upd_h = tl.load(PV_h + pv_hi_base + pv_off) + tl.load(
@@ -299,7 +357,16 @@ def _store_single_chunk_out(
                 ) * tl.full((), 1.0 / 127.0, dtype=tl.float16)
             else:
                 upd_h = tl.load(PV_h + pv_hi_base + pv_off)
-            acc_fin_h = upd_h * st_h
+            if tl.max(st_f32) > 65504.0:
+                need_split = st_f32 > 65504.0
+                st_lo_h = tl.where(need_split, st_f32 * (1.0 / 4096.0), st_f32).to(
+                    tl.float16
+                )
+                st_hi_h = tl.where(need_split, 4096.0, 1.0).to(tl.float16)
+                acc_fin_h = (upd_h * st_lo_h) * st_hi_h
+            else:
+                acc_fin_h = upd_h * st_f32.to(tl.float16)
+            acc_fin_f32 = acc_fin_h.to(tl.float32)
             is_empty = l_t <= 0.0
 
             if IS_SPLIT:
@@ -323,7 +390,7 @@ def _store_single_chunk_out(
                 lse_t = tl.where(is_empty, float("inf"), safe_lse)
                 r_idx = row_base + t_off + offs_r
                 tl.store(Lse + r_idx, lse_t.reshape(ROW_TILE))
-                out_f = tl.where(is_empty, 0.0, acc_fin_h.to(tl.float32))
+                out_f = tl.where(is_empty, 0.0, acc_fin_f32)
                 tl.store(
                     Out + r_idx[:, None] * 512 + offs_512[None, :],
                     out_f.to(tl.bfloat16),
@@ -420,9 +487,9 @@ def _single_chunk_interleaved_softmax(
         else c_all.to(tl.float32) * (qs_all * ks_raw)
     )
     m_all = tl.max(s_all, axis=1, keep_dims=True)
-    wh_all = tl.exp((s_all - m_all).to(tl.float16))
-    p_all = _quantize_s8_rint_f16(wh_all * ks_s0)
-    l_all = tl.sum(wh_all.to(tl.float32), axis=1, keep_dims=True)
+    wf = tl.exp(s_all - m_all)
+    p_all = _quantize_s8_rint_f16(wf.to(tl.float16) * ks_s0)
+    l_all = tl.sum(wf, axis=1, keep_dims=True)
     st_all = (ks_max_s * (DEQ_INV_SCALE_FP16 / 127.0)) / tl.maximum(
         l_all, 1.0e-30, propagate_nan=tl.PropagateNan.ALL
     )
@@ -433,10 +500,8 @@ def _single_chunk_interleaved_softmax(
     sub_lo_mask = tl.full((), 0, dtype=tl.int32)
     if tl.min(l_all) < FAST_L_SUM_THRESHOLD:
         sub_lo_mask = tl.full((), 3, dtype=tl.int32)
-        wf = tl.exp(s_all - m_all)
         rf = wf * ks_raw
-        l_all = tl.sum(wf, axis=1, keep_dims=True)
-        pk = tl.max(rf, axis=1, keep_dims=True)
+        pk = tl.max(tl.abs(rf), axis=1, keep_dims=True)
         inv_pk = tl.where(pk > 0.0, 127.0 / tl.maximum(pk, 1.0e-30), 0.0)
         st_all = (pk * (DEQ_INV_SCALE_FP16 / 127.0)) / tl.maximum(
             l_all, 1.0e-30, propagate_nan=tl.PropagateNan.ALL
@@ -487,48 +552,29 @@ def _single_chunk_interleaved_softmax(
         p_row = p_task // HEAD_GROUPS
         p_h_sub = (p_task % HEAD_GROUPS) * M + sub
         p_row_base = p_row.to(tl.int64) * H + p_h_sub
-        pm0 = tle.dsa.to_tensor(
-            tle.dsa.subview(m_buf, [v_prev * SUB_M, 0], [16, 1], [1, 1]),
-            writable=False,
+        _store_single_fast_tile16(
+            Out,
+            Lse,
+            m_buf,
+            l_buf,
+            step_buf,
+            pv0,
+            p_row_base,
+            v_prev * SUB_M,
+            offs_r,
+            offs_512,
         )
-        pl0 = tle.dsa.to_tensor(
-            tle.dsa.subview(l_buf, [v_prev * SUB_M, 0], [16, 1], [1, 1]),
-            writable=False,
-        )
-        pst0 = tle.dsa.to_tensor(
-            tle.dsa.subview(step_buf, [v_prev * SUB_M, 0], [16, 1], [1, 1]),
-            writable=False,
-        ).to(tl.float16)
-        pe0 = pl0 <= 0.0
-        ps0 = tl.where(pe0, 0.0, pm0 + tl.log(tl.maximum(pl0, 1.0e-30)))
-        tl.store(
-            Lse + p_row_base + offs_r, tl.where(pe0, float("inf"), ps0).reshape(16)
-        )
-        tl.store(
-            Out + (p_row_base + offs_r)[:, None] * 512 + offs_512[None, :],
-            tl.where(pe0, 0.0, (pv0 * pst0).to(tl.float32)).to(tl.bfloat16),
-        )
-        pm1 = tle.dsa.to_tensor(
-            tle.dsa.subview(m_buf, [v_prev * SUB_M + 16, 0], [16, 1], [1, 1]),
-            writable=False,
-        )
-        pl1 = tle.dsa.to_tensor(
-            tle.dsa.subview(l_buf, [v_prev * SUB_M + 16, 0], [16, 1], [1, 1]),
-            writable=False,
-        )
-        pst1 = tle.dsa.to_tensor(
-            tle.dsa.subview(step_buf, [v_prev * SUB_M + 16, 0], [16, 1], [1, 1]),
-            writable=False,
-        ).to(tl.float16)
-        pe1 = pl1 <= 0.0
-        ps1 = tl.where(pe1, 0.0, pm1 + tl.log(tl.maximum(pl1, 1.0e-30)))
-        tl.store(
-            Lse + p_row_base + 16 + offs_r,
-            tl.where(pe1, float("inf"), ps1).reshape(16),
-        )
-        tl.store(
-            Out + (p_row_base + 16 + offs_r)[:, None] * 512 + offs_512[None, :],
-            tl.where(pe1, 0.0, (pv1 * pst1).to(tl.float32)).to(tl.bfloat16),
+        _store_single_fast_tile16(
+            Out,
+            Lse,
+            m_buf,
+            l_buf,
+            step_buf,
+            pv1,
+            p_row_base + 16,
+            v_prev * SUB_M + 16,
+            offs_r,
+            offs_512,
         )
     else:
         tl.store(
@@ -605,22 +651,20 @@ def _single_chunk_fallback_softmax(
                 c0 = c0 + tl.load(R + rc + offs_128[None, :])
             s0 = c0 * (qs_t * ks_raw)
             m_loc = tl.max(s0, axis=1, keep_dims=True)
-            wh0 = tl.exp((s0 - m_loc).to(tl.float16))
+            wf = tl.exp(s0 - m_loc)
             rp = (t_off + offs_r)[:, None] * 128
             tl.store(
                 P + p_hi_base + rp + offs_128[None, :],
-                _quantize_s8_rint_f16(wh0 * ks_s0),
+                _quantize_s8_rint_f16(wf.to(tl.float16) * ks_s0),
             )
-            l_loc = tl.sum(wh0.to(tl.float32), axis=1, keep_dims=True)
+            l_loc = tl.sum(wf, axis=1, keep_dims=True)
             step_t = (ks_max_s * (DEQ_INV_SCALE_FP16 / 127.0)) / tl.maximum(
                 l_loc, 1.0e-30, propagate_nan=tl.PropagateNan.ALL
             )
             if tl.min(l_loc) < FAST_L_SUM_THRESHOLD:
                 sub_lo_mask = sub_lo_mask | (1 << t)
-                wf = tl.exp(s0 - m_loc)
                 rf = wf * ks_raw
-                l_loc = tl.sum(wf, axis=1, keep_dims=True)
-                pk = tl.max(rf, axis=1, keep_dims=True)
+                pk = tl.max(tl.abs(rf), axis=1, keep_dims=True)
                 inv_pk = tl.where(pk > 0.0, 127.0 / tl.maximum(pk, 1.0e-30), 0.0)
                 step_t = (pk * (DEQ_INV_SCALE_FP16 / 127.0)) / tl.maximum(
                     l_loc, 1.0e-30, propagate_nan=tl.PropagateNan.ALL
@@ -651,7 +695,7 @@ def _single_chunk_fallback_softmax(
                 ),
             )
     else:
-        v0 = ks_raw >= 0.0
+        v0 = ks_raw > -float("inf")
         for t in range(NUM_TILES):
             t_off = t * ROW_TILE
             qs_t = tle.dsa.to_tensor(
@@ -675,7 +719,7 @@ def _single_chunk_fallback_softmax(
                 | (tl.max(l_loc) <= 64.0)
             )
             sub_lo_mask = sub_lo_mask | (tl.where(need_t, 1, 0).to(tl.int32) << t)
-            pk = tl.max(rf, axis=1, keep_dims=True)
+            pk = tl.max(tl.abs(rf), axis=1, keep_dims=True)
             inv_pk = tl.where(pk > 0.0, 127.0 / tl.maximum(pk, 1.0e-30), 0.0)
             inv_l = tl.where(l_loc > 0.0, 1.0 / tl.maximum(l_loc, 1.0e-30), 0.0)
             step_t = (pk * (DEQ_INV_SCALE_FP16 / 127.0)) * inv_l
@@ -751,7 +795,6 @@ def sparse_single_chunk_pipeline(
     SCALE,
     H: tl.constexpr,
     M: tl.constexpr,
-    NCHUNKS: tl.constexpr,
     SPLITS,
     IS_SPLIT: tl.constexpr,
     HAS_ROPE: tl.constexpr,
@@ -780,19 +823,21 @@ def sparse_single_chunk_pipeline(
 
         if n_my > 0:
             ct0 = core
-            cbt0 = ct0 // SPLITS if IS_SPLIT else ct0
+            c_row0, c_head0, c_s0, c_e0 = _single_task_bounds(
+                TopkLen, ct0, TOPK, SPLITS, HAS_TOPK_LEN, HEAD_GROUPS, IS_SPLIT
+            )
             _cube_load_q(
                 Q,
                 QR,
                 q_l1_off,
                 qr_l1_off,
-                (cbt0 // HEAD_GROUPS).to(tl.int64) * H + (cbt0 % HEAD_GROUPS) * M,
+                c_row0.to(tl.int64) * H + c_head0 * M,
                 M,
                 HAS_ROPE,
             )
+            cs0 = (core * 2).to(tl.int64)
             _sync_vc_g3(0, True)
             ck0 = (core * 3).to(tl.int64)
-            cs0 = (core * 2).to(tl.int64)
             _cube_qk_window_n(
                 q_l1_off,
                 qr_l1_off,
@@ -817,21 +862,22 @@ def sparse_single_chunk_pipeline(
                 if ci + 1 < n_my:
                     c_nxt = 1 - c_slot
                     ctn = core + (ci + 1) * CORES
-                    cbtn = ctn // SPLITS if IS_SPLIT else ctn
+                    c_rown, c_headn, c_sn, c_en = _single_task_bounds(
+                        TopkLen, ctn, TOPK, SPLITS, HAS_TOPK_LEN, HEAD_GROUPS, IS_SPLIT
+                    )
                     _cube_load_q(
                         Q,
                         QR,
                         q_l1_off,
                         qr_l1_off,
-                        (cbtn // HEAD_GROUPS).to(tl.int64) * H
-                        + (cbtn % HEAD_GROUPS) * M,
+                        c_rown.to(tl.int64) * H + c_headn * M,
                         M,
                         HAS_ROPE,
                     )
-                    _sync_vc_g3(c_k3_n, True)
-                    ckn = (core * 3 + c_k3_n).to(tl.int64)
                     csn = (core * 2 + c_nxt).to(tl.int64)
                     k_nxt_off = tl.where(c_slot == 0, k1_l1_off, k0_l1_off)
+                    _sync_vc_g3(c_k3_n, True)
+                    ckn = (core * 3 + c_k3_n).to(tl.int64)
                     _cube_qk_window_n(
                         q_l1_off,
                         qr_l1_off,
@@ -848,8 +894,8 @@ def sparse_single_chunk_pipeline(
                         HAS_ROPE,
                         1,
                     )
-                    _sync_cv(c_nxt, 0, False)
                     c_k3_n = tl.where(c_k3_n == 2, 0, c_k3_n + 1)
+                    _sync_cv(c_nxt, 0, False)
 
                 _sync_vc_p(c_slot, True)
                 c_f_off = (flag_core_base + ci) * FLAG_SLOT_I32
@@ -879,6 +925,7 @@ def sparse_single_chunk_pipeline(
         offs_r = tl.arange(0, ROW_TILE)
         offs_sub = tl.arange(0, SUB_M)
 
+        # Keep step_buf in FP32 so large k_scale never overflows FP16.
         qs_buf = tle.dsa.alloc([SUB_M, 1], tl.float32, tle.dsa.ascend.UB)
         m_buf = tle.dsa.alloc([2 * SUB_M, 1], tl.float32, tle.dsa.ascend.UB)
         l_buf = tle.dsa.alloc([2 * SUB_M, 1], tl.float32, tle.dsa.ascend.UB)
@@ -950,23 +997,24 @@ def sparse_single_chunk_pipeline(
                 v_task = core + vi * CORES
                 has_nxt2 = vi + 2 < n_my
 
-                vbt = v_task // SPLITS if IS_SPLIT else v_task
-                v_row = vbt // HEAD_GROUPS
-                v_h_sub = (vbt % HEAD_GROUPS) * M + sub
+                v_row, v_head, v_s_start, v_s_end = _single_task_bounds(
+                    TopkLen, v_task, TOPK, SPLITS, HAS_TOPK_LEN, HEAD_GROUPS, IS_SPLIT
+                )
+                v_h_sub = v_head * M + sub
                 qs_all = (
                     tl.load(QS + v_row.to(tl.int64) * H + v_h_sub + offs_sub) * SCALE
                 )
                 tle.dsa.to_buffer(qs_all.reshape(SUB_M, 1), bind_buffer=qs_buf)
 
                 _sync_cv(v_slot, 0, True)
-
                 ks_raw = tl.load(
                     KS_ws + (core * 4 + v_slot4).to(tl.int64) * 128 + offs_128
                 )[None, :]
-                ks_pos = tl.maximum(ks_raw, 0.0, propagate_nan=tl.PropagateNan.ALL)
-                ks_max_s = tl.max(ks_pos)
-                ks_sum_s = tl.sum(ks_pos)
-                all_valid = tl.min(ks_raw) >= 0.0
+                ks_pos = tl.where(ks_raw > -float("inf"), ks_raw, 0.0)
+                ks_abs = tl.abs(ks_pos)
+                ks_max_s = tl.max(ks_abs)
+                ks_sum_s = tl.sum(ks_abs)
+                all_valid = tl.min(ks_raw) > -float("inf")
                 ks_outlier = (ks_max_s * 128.0) > (4.0 * ks_sum_s)
 
                 vsi = (core * 2 + v_slot).to(tl.int64)
@@ -1100,7 +1148,6 @@ def sparse_single_chunk_pipeline(
                         core,
                         sub,
                         SPLITS,
-                        offs_sub,
                         offs_r,
                         offs_512,
                         H,
@@ -1112,35 +1159,35 @@ def sparse_single_chunk_pipeline(
                         IS_SPLIT,
                     )
 
+                if has_nxt2 & (not gathered_nxt2):
+                    _gather_single_chunk_task(
+                        K,
+                        KR,
+                        KS,
+                        Indices,
+                        TopkLen,
+                        K_ws,
+                        KR_ws,
+                        KS_ws,
+                        core + (vi + 2) * CORES,
+                        v_k3_n2,
+                        (vi + 2) & 3,
+                        core,
+                        sub_id,
+                        TOTAL_TOKENS,
+                        TOPK,
+                        SPLITS,
+                        HAS_TOPK_LEN,
+                        offs_8,
+                        offs_64,
+                        offs_512,
+                        HEAD_GROUPS,
+                        IS_SPLIT,
+                        HAS_ROPE,
+                        SMALL_CACHE,
+                    )
+                    _sync_vc_g3(v_k3_n2, False)
                 if has_nxt2:
-                    if not gathered_nxt2:
-                        _gather_single_chunk_task(
-                            K,
-                            KR,
-                            KS,
-                            Indices,
-                            TopkLen,
-                            K_ws,
-                            KR_ws,
-                            KS_ws,
-                            core + (vi + 2) * CORES,
-                            v_k3_n2,
-                            (vi + 2) & 3,
-                            core,
-                            sub_id,
-                            TOTAL_TOKENS,
-                            TOPK,
-                            SPLITS,
-                            HAS_TOPK_LEN,
-                            offs_8,
-                            offs_64,
-                            offs_512,
-                            HEAD_GROUPS,
-                            IS_SPLIT,
-                            HAS_ROPE,
-                            SMALL_CACHE,
-                        )
-                        _sync_vc_g3(v_k3_n2, False)
                     v_k3_n2 = tl.where(v_k3_n2 == 2, 0, v_k3_n2 + 1)
 
                 prev_lo_mask = sub_lo_mask
@@ -1163,7 +1210,6 @@ def sparse_single_chunk_pipeline(
                 core,
                 sub,
                 SPLITS,
-                offs_sub,
                 offs_r,
                 offs_512,
                 H,

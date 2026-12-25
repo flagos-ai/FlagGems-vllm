@@ -19,36 +19,46 @@ import triton.language.extra.cann.extension as al
 
 from flaggems_vllm.runtime.backend._ascend.ops.attention import PIPE
 from flaggems_vllm.runtime.backend._ascend.ops.cube_raw_ops import ensure_cube_mix_mode
-from flaggems_vllm.runtime.backend._ascend.ops.mla_sparse_w8a8_common import (  # noqa: F401
-    DEQ_INV_SCALE_FP16,
+from flaggems_vllm.runtime.backend._ascend.ops.mla_sparse_w8a8_common import (
     FAST_L_SUM_THRESHOLD,
     FLAG_SLOT_I32,
     FLAG_SUB_I32,
-    HAS_SPARSE_MLA_OPS,
     _cube_load_q,
     _cube_pv_dispatch,
     _cube_qk_dispatch,
+    _gather_chunk_32,
     _load_k64,
     _load_kr64,
     _load_ks64,
-    _quantize_s8_rint,
-    _quantize_s8_rint_f16,
     _select_ks_lane,
     _sync_cv,
     _sync_vc_g3,
     _sync_vc_p,
     _vec_gather_window,
+    _vec_gather_window_32,
     _vec_merge_splits,
-    allocate_sparse_scratch,
     apply_attn_sink_kernel,
-    current_npu_stream,
     empty_sparse_kernel,
     get_sparse_scratch,
     launch_sparse,
 )
-from flaggems_vllm.runtime.backend._ascend.ops.mla_sparse_w8a8_single import (  # noqa: F401
+from flaggems_vllm.runtime.backend._ascend.ops.mla_sparse_w8a8_single import (
     sparse_single_chunk_pipeline,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_common import (
+    DEQ_INV_SCALE_FP16,
+    _quantize_s8_rint,
+    _quantize_s8_rint_f16,
+)
+
+__all__ = [
+    "apply_attn_sink_kernel",
+    "empty_sparse_kernel",
+    "get_sparse_scratch",
+    "launch_sparse",
+    "sparse_single_chunk_pipeline",
+    "sparse_window_pipeline",
+]
 
 
 @triton.jit
@@ -56,6 +66,7 @@ def _interleaved_fast_tile(
     K,
     KR,
     KS,
+    Indices,
     K_ws,
     KR_ws,
     KS_ws,
@@ -67,7 +78,7 @@ def _interleaved_fast_tile(
     l_buf,
     alpha_buf,
     step_buf,
-    i_g,
+    ind_tile_off,
     kn2_base,
     krn2_base,
     ksn2_base,
@@ -84,6 +95,7 @@ def _interleaved_fast_tile(
     ks_s2,
     ks_max_s,
     offs_8,
+    offs_32,
     offs_64,
     offs_128,
     offs_512,
@@ -95,12 +107,17 @@ def _interleaved_fast_tile(
     NCHUNKS: tl.constexpr,
     HAS_ROPE: tl.constexpr,
     SMALL_CACHE: tl.constexpr,
+    STREAM_32: tl.constexpr = False,
+    AS_DTYPE: tl.constexpr = tl.float32,
 ):
     """Overlap a 64-row gather of window vg+2 with one fast softmax tile of vg.
 
+    When STREAM_32 is True, splits the 64-row gather into two 32-row (16 KiB K)
+    sub-tiles overlapped with score/max and exp/quantize to halve gather UB.
+
     Preconditions guaranteed by caller: window vg is full (v_active == NCHUNKS),
-    all tokens in vg are valid with no KS outlier, and all 64 indices in i_g are
-    in [0, TOTAL_TOKENS).
+    all tokens in vg are valid with no KS outlier, and all 64 indices at
+    ind_tile_off are in [0, TOTAL_TOKENS).
     """
     qs_t = tle.dsa.to_tensor(
         tle.dsa.subview(qs_buf, [t_off, 0], [ROW_TILE, 1], [1, 1]), writable=False
@@ -125,10 +142,18 @@ def _interleaved_fast_tile(
             r2 = tl.load(R + row_c_off + (2 * M * 128 + offs_128)[None, :])
 
     # Queue K and KS DMA loads for window vg+2 so PIPE_MTE2 overlaps PIPE_V softmax.
-    k_g = _load_k64(K, i_g, offs_512, SMALL_CACHE)
-    v_g = _load_ks64(KS, i_g, offs_8, SMALL_CACHE)
-    if HAS_ROPE:
-        kr_g = _load_kr64(KR, i_g, offs_64, SMALL_CACHE)
+    if STREAM_32:
+        ia_g = tl.load(Indices + ind_tile_off + offs_32)
+        ka_g = _load_k64(K, ia_g, offs_512, SMALL_CACHE)
+        va_g = _load_ks64(KS, ia_g, offs_8, SMALL_CACHE)
+        if HAS_ROPE:
+            kra_g = _load_kr64(KR, ia_g, offs_64, SMALL_CACHE)
+    else:
+        i_g = tl.load(Indices + ind_tile_off + offs_64)
+        k_g = _load_k64(K, i_g, offs_512, SMALL_CACHE)
+        v_g = _load_ks64(KS, i_g, offs_8, SMALL_CACHE)
+        if HAS_ROPE:
+            kr_g = _load_kr64(KR, i_g, offs_64, SMALL_CACHE)
 
     if HAS_ROPE:
         s0 = (c0.to(tl.float32) + r0) * (qs_t * kr0)
@@ -153,6 +178,29 @@ def _interleaved_fast_tile(
     alpha_t = tl.exp(m_prev_t - m_now)
     beta_t = tl.exp(m_local - m_now)
     l_prev_scaled = l_prev_t * alpha_t
+
+    if STREAM_32:
+        tl.store(
+            K_ws + kn2_base + (ws_off_g + offs_32)[:, None] * 512 + offs_512[None, :],
+            ka_g,
+        )
+        tl.store(
+            KS_ws + ksn2_base + ws_off_g + offs_32,
+            _select_ks_lane(va_g, ia_g, offs_8),
+        )
+        if HAS_ROPE:
+            tl.store(
+                KR_ws
+                + krn2_base
+                + (ws_off_g + offs_32)[:, None] * 64
+                + offs_64[None, :],
+                kra_g,
+            )
+        ib_g = tl.load(Indices + ind_tile_off + 32 + offs_32)
+        kb_g = _load_k64(K, ib_g, offs_512, SMALL_CACHE)
+        vb_g = _load_ks64(KS, ib_g, offs_8, SMALL_CACHE)
+        if HAS_ROPE:
+            krb_g = _load_kr64(KR, ib_g, offs_64, SMALL_CACHE)
 
     row_p_off = (t_off + offs_r)[:, None] * 128
     weight0 = tl.exp(s0 - m_local)
@@ -182,19 +230,43 @@ def _interleaved_fast_tile(
     acc_scale_t = l_prev_scaled * inv_l_now
     step_t = (ks_max_s * (DEQ_INV_SCALE_FP16 / 127.0)) * beta_t * inv_l_now
 
-    tl.store(
-        K_ws + kn2_base + (ws_off_g + offs_64)[:, None] * 512 + offs_512[None, :],
-        k_g,
-    )
-    tl.store(
-        KS_ws + ksn2_base + ws_off_g + offs_64,
-        _select_ks_lane(v_g, i_g, offs_8),
-    )
-    if HAS_ROPE:
+    if STREAM_32:
         tl.store(
-            KR_ws + krn2_base + (ws_off_g + offs_64)[:, None] * 64 + offs_64[None, :],
-            kr_g,
+            K_ws
+            + kn2_base
+            + (ws_off_g + 32 + offs_32)[:, None] * 512
+            + offs_512[None, :],
+            kb_g,
         )
+        tl.store(
+            KS_ws + ksn2_base + ws_off_g + 32 + offs_32,
+            _select_ks_lane(vb_g, ib_g, offs_8),
+        )
+        if HAS_ROPE:
+            tl.store(
+                KR_ws
+                + krn2_base
+                + (ws_off_g + 32 + offs_32)[:, None] * 64
+                + offs_64[None, :],
+                krb_g,
+            )
+    else:
+        tl.store(
+            K_ws + kn2_base + (ws_off_g + offs_64)[:, None] * 512 + offs_512[None, :],
+            k_g,
+        )
+        tl.store(
+            KS_ws + ksn2_base + ws_off_g + offs_64,
+            _select_ks_lane(v_g, i_g, offs_8),
+        )
+        if HAS_ROPE:
+            tl.store(
+                KR_ws
+                + krn2_base
+                + (ws_off_g + offs_64)[:, None] * 64
+                + offs_64[None, :],
+                kr_g,
+            )
 
     lo_hit = tl.full((), 0, dtype=tl.int32)
     if tl.min(l_now) < FAST_L_SUM_THRESHOLD:
@@ -205,7 +277,7 @@ def _interleaved_fast_tile(
         wf0 = tl.exp(sc0 * (qs_t * kr0) - m_local)
         rf0 = wf0 * kr0
         t_sum_f = wf0
-        peak_f = rf0
+        peak_f = tl.abs(rf0)
         if NCHUNKS >= 2:
             sc1 = tl.load(C + row_c_off + (M * 128 + offs_128)[None, :]).to(tl.float32)
             if HAS_ROPE:
@@ -213,7 +285,7 @@ def _interleaved_fast_tile(
             wf1 = tl.exp(sc1 * (qs_t * kr1) - m_local)
             rf1 = wf1 * kr1
             t_sum_f = t_sum_f + wf1
-            peak_f = tl.maximum(peak_f, rf1, propagate_nan=tl.PropagateNan.ALL)
+            peak_f = tl.maximum(peak_f, tl.abs(rf1), propagate_nan=tl.PropagateNan.ALL)
         if NCHUNKS >= 3:
             sc2 = tl.load(C + row_c_off + (2 * M * 128 + offs_128)[None, :]).to(
                 tl.float32
@@ -223,7 +295,7 @@ def _interleaved_fast_tile(
             wf2 = tl.exp(sc2 * (qs_t * kr2) - m_local)
             rf2 = wf2 * kr2
             t_sum_f = t_sum_f + wf2
-            peak_f = tl.maximum(peak_f, rf2, propagate_nan=tl.PropagateNan.ALL)
+            peak_f = tl.maximum(peak_f, tl.abs(rf2), propagate_nan=tl.PropagateNan.ALL)
         l_now = l_prev_scaled + tl.sum(t_sum_f, axis=1, keep_dims=True) * beta_t
         pk_t = tl.max(peak_f, axis=1, keep_dims=True)
         inv_pk = tl.where(pk_t > 0.0, 127.0 / tl.maximum(pk_t, 1.0e-30), 0.0)
@@ -261,18 +333,135 @@ def _interleaved_fast_tile(
         l_now, bind_buffer=tle.dsa.subview(l_buf, [t_off, 0], [ROW_TILE, 1], [1, 1])
     )
     tle.dsa.to_buffer(
-        acc_scale_t,
+        acc_scale_t.to(AS_DTYPE),
         bind_buffer=tle.dsa.subview(
             alpha_buf, [v_slot * SUB_M + t_off, 0], [ROW_TILE, 1], [1, 1]
         ),
     )
     tle.dsa.to_buffer(
-        step_t,
+        step_t.to(AS_DTYPE),
         bind_buffer=tle.dsa.subview(
             step_buf, [v_slot * SUB_M + t_off, 0], [ROW_TILE, 1], [1, 1]
         ),
     )
     return lo_hit
+
+
+@triton.jit
+def _vec_accum_pv_fast_db(
+    PV_h,
+    acc_buf,
+    alpha_buf,
+    step_buf,
+    pv_hi_base,
+    v_prev,
+    offs_r,
+    offs_512,
+    SUB_M: tl.constexpr,
+    ROW_TILE: tl.constexpr,
+    NUM_TILES: tl.constexpr,
+):
+    """Overlap PV_h MTE2 loads with FP16 FMA accumulation on the fast 1-digit path."""
+    if NUM_TILES == 2:
+        pv0 = tl.load(PV_h + pv_hi_base + offs_r[:, None] * 512 + offs_512[None, :])
+        pv1 = tl.load(
+            PV_h + pv_hi_base + (ROW_TILE + offs_r)[:, None] * 512 + offs_512[None, :]
+        )
+        al0 = tle.dsa.to_tensor(
+            tle.dsa.subview(alpha_buf, [v_prev * SUB_M, 0], [ROW_TILE, 1], [1, 1]),
+            writable=False,
+        ).to(tl.float16)
+        st0 = tle.dsa.to_tensor(
+            tle.dsa.subview(step_buf, [v_prev * SUB_M, 0], [ROW_TILE, 1], [1, 1]),
+            writable=False,
+        ).to(tl.float16)
+        sv0 = tle.dsa.subview(acc_buf, [0, 0], [ROW_TILE, 512], [1, 1])
+        tle.dsa.to_buffer(
+            tle.dsa.to_tensor(sv0, writable=False) * al0 + pv0 * st0, bind_buffer=sv0
+        )
+        al1 = tle.dsa.to_tensor(
+            tle.dsa.subview(
+                alpha_buf, [v_prev * SUB_M + ROW_TILE, 0], [ROW_TILE, 1], [1, 1]
+            ),
+            writable=False,
+        ).to(tl.float16)
+        st1 = tle.dsa.to_tensor(
+            tle.dsa.subview(
+                step_buf, [v_prev * SUB_M + ROW_TILE, 0], [ROW_TILE, 1], [1, 1]
+            ),
+            writable=False,
+        ).to(tl.float16)
+        sv1 = tle.dsa.subview(acc_buf, [ROW_TILE, 0], [ROW_TILE, 512], [1, 1])
+        tle.dsa.to_buffer(
+            tle.dsa.to_tensor(sv1, writable=False) * al1 + pv1 * st1, bind_buffer=sv1
+        )
+    elif NUM_TILES == 4:
+        for p in range(0, 4, 2):
+            t0 = p * ROW_TILE
+            t1 = (p + 1) * ROW_TILE
+            pv0 = tl.load(
+                PV_h + pv_hi_base + (t0 + offs_r)[:, None] * 512 + offs_512[None, :]
+            )
+            pv1 = tl.load(
+                PV_h + pv_hi_base + (t1 + offs_r)[:, None] * 512 + offs_512[None, :]
+            )
+            al0 = tle.dsa.to_tensor(
+                tle.dsa.subview(
+                    alpha_buf, [v_prev * SUB_M + t0, 0], [ROW_TILE, 1], [1, 1]
+                ),
+                writable=False,
+            ).to(tl.float16)
+            st0 = tle.dsa.to_tensor(
+                tle.dsa.subview(
+                    step_buf, [v_prev * SUB_M + t0, 0], [ROW_TILE, 1], [1, 1]
+                ),
+                writable=False,
+            ).to(tl.float16)
+            sv0 = tle.dsa.subview(acc_buf, [t0, 0], [ROW_TILE, 512], [1, 1])
+            tle.dsa.to_buffer(
+                tle.dsa.to_tensor(sv0, writable=False) * al0 + pv0 * st0,
+                bind_buffer=sv0,
+            )
+            al1 = tle.dsa.to_tensor(
+                tle.dsa.subview(
+                    alpha_buf, [v_prev * SUB_M + t1, 0], [ROW_TILE, 1], [1, 1]
+                ),
+                writable=False,
+            ).to(tl.float16)
+            st1 = tle.dsa.to_tensor(
+                tle.dsa.subview(
+                    step_buf, [v_prev * SUB_M + t1, 0], [ROW_TILE, 1], [1, 1]
+                ),
+                writable=False,
+            ).to(tl.float16)
+            sv1 = tle.dsa.subview(acc_buf, [t1, 0], [ROW_TILE, 512], [1, 1])
+            tle.dsa.to_buffer(
+                tle.dsa.to_tensor(sv1, writable=False) * al1 + pv1 * st1,
+                bind_buffer=sv1,
+            )
+    else:
+        for t in range(NUM_TILES):
+            t_off = t * ROW_TILE
+            al_h = tle.dsa.to_tensor(
+                tle.dsa.subview(
+                    alpha_buf, [v_prev * SUB_M + t_off, 0], [ROW_TILE, 1], [1, 1]
+                ),
+                writable=False,
+            ).to(tl.float16)
+            st_h = tle.dsa.to_tensor(
+                tle.dsa.subview(
+                    step_buf, [v_prev * SUB_M + t_off, 0], [ROW_TILE, 1], [1, 1]
+                ),
+                writable=False,
+            ).to(tl.float16)
+            upd_h = tl.load(
+                PV_h + pv_hi_base + (t_off + offs_r)[:, None] * 512 + offs_512[None, :]
+            )
+            acc_sv = tle.dsa.subview(acc_buf, [t_off, 0], [ROW_TILE, 512], [1, 1])
+            tle.dsa.to_buffer(
+                tle.dsa.to_tensor(acc_sv, writable=False) * al_h + upd_h * st_h,
+                bind_buffer=acc_sv,
+            )
 
 
 @triton.jit(
@@ -325,6 +514,7 @@ def sparse_window_pipeline(
     SMALL_CACHE: tl.constexpr,
     ROW_TILE: tl.constexpr,
     INTERLEAVE: tl.constexpr,
+    USE_PV_DB: tl.constexpr = False,
 ):
     G_TOKENS: tl.constexpr = NCHUNKS * 128
     HEAD_GROUPS: tl.constexpr = H // M
@@ -333,6 +523,11 @@ def sparse_window_pipeline(
     tl.static_assert(not INTERLEAVE or (M == 64 and (ROW_TILE == 8 or ROW_TILE == 16)))
     NUM_TILES: tl.constexpr = SUB_M // ROW_TILE
     OVERLAP_TILES: tl.constexpr = NCHUNKS if NCHUNKS < NUM_TILES else NUM_TILES
+    # Keep [ROW_TILE, 1] UB subviews 32B-aligned: 16*2B (fp16) or 8*4B (fp32).
+    AS_DTYPE: tl.constexpr = tl.float16 if ROW_TILE >= 16 else tl.float32
+    STREAM_32: tl.constexpr = (
+        (M == 64) and (NCHUNKS == 3) and ((not HAS_ROPE) or (ROW_TILE == 16))
+    )
 
     core = tl.program_id(0)
     base_tasks = ROWS * HEAD_GROUPS
@@ -372,19 +567,20 @@ def sparse_window_pipeline(
                 c_s_end = tl.minimum(
                     ((c_chunks * (c_split + 1)) // SPLITS) * 128, c_req_len
                 )
-                c_tokens = c_s_end - c_s_start
             else:
-                c_tokens = c_req_len
+                c_s_start = 0
+                c_s_end = c_req_len
+            c_tokens = c_s_end - c_s_start
 
             c_groups = tl.cdiv(c_tokens, G_TOKENS)
             if c_groups > 0:
                 q_row_off = c_row.to(tl.int64) * H + c_head
                 _cube_load_q(Q, QR, q_l1_off, qr_l1_off, q_row_off, M, HAS_ROPE)
 
-                _sync_vc_g3(0, True)
-                c_k0 = (core * 3).to(tl.int64)
                 c_slot0 = (core * 2).to(tl.int64)
                 active0 = tl.minimum(NCHUNKS, tl.cdiv(c_tokens, 128))
+                _sync_vc_g3(0, True)
+                c_k0 = (core * 3).to(tl.int64)
                 _cube_qk_dispatch(
                     q_l1_off,
                     qr_l1_off,
@@ -409,13 +605,13 @@ def sparse_window_pipeline(
                     c_slot = cg & 1
                     if cg + 1 < c_groups:
                         c_nxt = 1 - c_slot
-                        _sync_vc_g3(c_k3_n, True)
-                        c_kn = (core * 3 + c_k3_n).to(tl.int64)
                         c_slot_n = (core * 2 + c_nxt).to(tl.int64)
                         active_n = tl.minimum(
                             NCHUNKS, tl.cdiv(c_tokens - (cg + 1) * G_TOKENS, 128)
                         )
                         k_nxt_off = tl.where(c_slot == 0, k1_l1_off, k0_l1_off)
+                        _sync_vc_g3(c_k3_n, True)
+                        c_kn = (core * 3 + c_k3_n).to(tl.int64)
                         _cube_qk_dispatch(
                             q_l1_off,
                             qr_l1_off,
@@ -433,8 +629,8 @@ def sparse_window_pipeline(
                             HAS_ROPE,
                             NCHUNKS,
                         )
-                        _sync_cv(c_nxt, 0, False)
                         c_k3_n = tl.where(c_k3_n == 2, 0, c_k3_n + 1)
+                        _sync_cv(c_nxt, 0, False)
 
                     _sync_vc_p(c_slot, True)
                     c_f_off = (flag_core_base + c_step) * FLAG_SLOT_I32
@@ -473,6 +669,7 @@ def sparse_window_pipeline(
         sub_id = al.sub_vec_id()
         sub = sub_id * SUB_M
         offs_8 = tl.arange(0, 8)
+        offs_32 = tl.arange(0, 32)
         offs_64 = tl.arange(0, 64)
         offs_128 = tl.arange(0, 128)
         offs_512 = tl.arange(0, 512)
@@ -484,8 +681,8 @@ def sparse_window_pipeline(
         qs_buf = tle.dsa.alloc([SUB_M, 1], tl.float32, tle.dsa.ascend.UB)
         m_buf = tle.dsa.alloc([SUB_M, 1], tl.float32, tle.dsa.ascend.UB)
         l_buf = tle.dsa.alloc([SUB_M, 1], tl.float32, tle.dsa.ascend.UB)
-        alpha_buf = tle.dsa.alloc([2 * SUB_M, 1], tl.float32, tle.dsa.ascend.UB)
-        step_buf = tle.dsa.alloc([2 * SUB_M, 1], tl.float32, tle.dsa.ascend.UB)
+        alpha_buf = tle.dsa.alloc([2 * SUB_M, 1], AS_DTYPE, tle.dsa.ascend.UB)
+        step_buf = tle.dsa.alloc([2 * SUB_M, 1], AS_DTYPE, tle.dsa.ascend.UB)
 
         v_step = tl.full((), 0, dtype=tl.int64)
         for v_task in tl.range(core, total_tasks, CORES, disable_licm=True):
@@ -564,29 +761,55 @@ def sparse_window_pipeline(
                 for pg in range(0, init_g):
                     v_kp = (core * 3 + pg).to(tl.int64)
                     v_slot4_p = (core * 4 + pg).to(tl.int64)
-                    _vec_gather_window(
-                        K,
-                        KR,
-                        KS,
-                        Indices,
-                        K_ws,
-                        KR_ws,
-                        KS_ws,
-                        ind_base,
-                        v_kp * (G_TOKENS * 512),
-                        v_kp * (G_TOKENS * 64),
-                        v_slot4_p * G_TOKENS,
-                        v_s_start + pg * G_TOKENS,
-                        v_s_end,
-                        TOTAL_TOKENS,
-                        sub_id,
-                        offs_8,
-                        offs_64,
-                        offs_512,
-                        HAS_ROPE,
-                        NCHUNKS,
-                        SMALL_CACHE,
-                    )
+                    if STREAM_32:
+                        _vec_gather_window_32(
+                            K,
+                            KR,
+                            KS,
+                            Indices,
+                            K_ws,
+                            KR_ws,
+                            KS_ws,
+                            ind_base,
+                            v_kp * (G_TOKENS * 512),
+                            v_kp * (G_TOKENS * 64),
+                            v_slot4_p * G_TOKENS,
+                            v_s_start + pg * G_TOKENS,
+                            v_s_end,
+                            TOTAL_TOKENS,
+                            sub_id,
+                            offs_8,
+                            offs_32,
+                            offs_64,
+                            offs_512,
+                            HAS_ROPE,
+                            NCHUNKS,
+                            SMALL_CACHE,
+                        )
+                    else:
+                        _vec_gather_window(
+                            K,
+                            KR,
+                            KS,
+                            Indices,
+                            K_ws,
+                            KR_ws,
+                            KS_ws,
+                            ind_base,
+                            v_kp * (G_TOKENS * 512),
+                            v_kp * (G_TOKENS * 64),
+                            v_slot4_p * G_TOKENS,
+                            v_s_start + pg * G_TOKENS,
+                            v_s_end,
+                            TOTAL_TOKENS,
+                            sub_id,
+                            offs_8,
+                            offs_64,
+                            offs_512,
+                            HAS_ROPE,
+                            NCHUNKS,
+                            SMALL_CACHE,
+                        )
                     _sync_vc_g3(pg, False)
 
                 prev_lo_mask = tl.full((), 0, dtype=tl.int32)
@@ -599,14 +822,14 @@ def sparse_window_pipeline(
                     n2_pos = v_s_start + (vg + 2) * G_TOKENS
                     v_kn2 = (core * 3 + v_k3_n2).to(tl.int64)
                     v_ks4_n2 = (core * 4 + ((vg + 2) & 3)).to(tl.int64)
+                    v_active = tl.minimum(
+                        NCHUNKS, tl.cdiv(v_tokens - vg * G_TOKENS, 128)
+                    )
 
                     # Wait for Cube QK(vg); transitively guarantees Cube finished
                     # reading K_ws[(vg-1)%3] == K_ws[(vg+2)%3] into L1.
                     _sync_cv(v_slot, 0, True)
 
-                    v_active = tl.minimum(
-                        NCHUNKS, tl.cdiv(v_tokens - vg * G_TOKENS, 128)
-                    )
                     ks_ws_base = (core * 4 + v_slot4).to(tl.int64) * G_TOKENS
                     ks_max_v = tl.zeros((1, 128), dtype=tl.float32)
                     ks_min_v = tl.full((1, 128), 1.0, dtype=tl.float32)
@@ -625,24 +848,23 @@ def sparse_window_pipeline(
                             ks_min_v = tl.minimum(
                                 ks_min_v, ks_raw, propagate_nan=tl.PropagateNan.ALL
                             )
-                            ks_pos = tl.maximum(
-                                ks_raw, 0.0, propagate_nan=tl.PropagateNan.ALL
+                            ks_abs = tl.abs(
+                                tl.where(ks_raw > -float("inf"), ks_raw, 0.0)
                             )
                             ks_max_v = tl.maximum(
-                                ks_max_v, ks_pos, propagate_nan=tl.PropagateNan.ALL
+                                ks_max_v, ks_abs, propagate_nan=tl.PropagateNan.ALL
                             )
-                            ks_sum_v += ks_pos
+                            ks_sum_v += ks_abs
                         else:
                             tle.dsa.to_buffer(
-                                tl.full((1, 128), -1.0, dtype=tl.float32),
+                                tl.full((1, 128), -float("inf"), dtype=tl.float32),
                                 bind_buffer=tle.dsa.subview(
                                     ks_buf, [ch, 0], [1, 128], [1, 1]
                                 ),
                             )
-
                     ks_max_s = tl.max(ks_max_v)
                     ks_sum_s = tl.sum(ks_sum_v)
-                    all_active_valid = tl.min(ks_min_v) >= 0.0
+                    all_active_valid = tl.min(ks_min_v) > -float("inf")
                     active_tok_f = (v_active * 128).to(tl.float32)
                     ks_outlier = (ks_max_s * active_tok_f) > (4.0 * ks_sum_s)
 
@@ -715,18 +937,11 @@ def sparse_window_pipeline(
                                 # One 64-row gather per AIV per tile. Keep a dynamic
                                 # loop so BiShengIR only inlines the helper once.
                                 for it in range(OVERLAP_TILES):
-                                    ig_t = tl.load(
-                                        Indices
-                                        + ind_base
-                                        + n2_pos
-                                        + it * 128
-                                        + sub_off_g
-                                        + offs_64
-                                    )
                                     bit_t = _interleaved_fast_tile(
                                         K,
                                         KR,
                                         KS,
+                                        Indices,
                                         K_ws,
                                         KR_ws,
                                         KS_ws,
@@ -738,7 +953,7 @@ def sparse_window_pipeline(
                                         l_buf,
                                         alpha_buf,
                                         step_buf,
-                                        ig_t,
+                                        ind_base + n2_pos + it * 128 + sub_off_g,
                                         kn2_b,
                                         krn2_b,
                                         ksn2_b,
@@ -755,6 +970,7 @@ def sparse_window_pipeline(
                                         ks_s2,
                                         ks_max_s,
                                         offs_8,
+                                        offs_32,
                                         offs_64,
                                         offs_128,
                                         offs_512,
@@ -766,6 +982,8 @@ def sparse_window_pipeline(
                                         NCHUNKS,
                                         HAS_ROPE,
                                         SMALL_CACHE,
+                                        STREAM_32,
+                                        AS_DTYPE,
                                     )
                                     sub_lo_mask = sub_lo_mask | (bit_t << it)
                                 first_tile = tl.full((), OVERLAP_TILES, dtype=tl.int32)
@@ -944,7 +1162,7 @@ def sparse_window_pipeline(
                                 wf0 = tl.exp(sc0 * (qs_t * kr0) - m_local)
                                 rf0 = wf0 * kr0
                                 t_sum_f = wf0
-                                peak_f = rf0
+                                peak_f = tl.abs(rf0)
                                 if NCHUNKS >= 2:
                                     if v_active >= 2:
                                         sc1 = tl.load(
@@ -965,7 +1183,7 @@ def sparse_window_pipeline(
                                         t_sum_f = t_sum_f + wf1
                                         peak_f = tl.maximum(
                                             peak_f,
-                                            rf1,
+                                            tl.abs(rf1),
                                             propagate_nan=tl.PropagateNan.ALL,
                                         )
                                     else:
@@ -990,7 +1208,7 @@ def sparse_window_pipeline(
                                         t_sum_f = t_sum_f + wf2
                                         peak_f = tl.maximum(
                                             peak_f,
-                                            rf2,
+                                            tl.abs(rf2),
                                             propagate_nan=tl.PropagateNan.ALL,
                                         )
                                     else:
@@ -1081,7 +1299,7 @@ def sparse_window_pipeline(
                                 ),
                             )
                             tle.dsa.to_buffer(
-                                acc_scale_t,
+                                acc_scale_t.to(AS_DTYPE),
                                 bind_buffer=tle.dsa.subview(
                                     alpha_buf,
                                     [v_slot * SUB_M + t_off, 0],
@@ -1090,7 +1308,7 @@ def sparse_window_pipeline(
                                 ),
                             )
                             tle.dsa.to_buffer(
-                                step_t,
+                                step_t.to(AS_DTYPE),
                                 bind_buffer=tle.dsa.subview(
                                     step_buf,
                                     [v_slot * SUB_M + t_off, 0],
@@ -1099,13 +1317,13 @@ def sparse_window_pipeline(
                                 ),
                             )
                     elif not use_fast_win:
-                        v0 = kr0 >= 0.0
+                        v0 = kr0 > -float("inf")
                         ks0 = tl.where(v0, kr0, 0.0)
                         if NCHUNKS >= 2:
-                            v1 = kr1 >= 0.0
+                            v1 = kr1 > -float("inf")
                             ks1 = tl.where(v1, kr1, 0.0)
                         if NCHUNKS >= 3:
-                            v2 = kr2 >= 0.0
+                            v2 = kr2 > -float("inf")
                             ks2 = tl.where(v2, kr2, 0.0)
                         for t in range(NUM_TILES):
                             t_off = t * ROW_TILE
@@ -1201,20 +1419,24 @@ def sparse_window_pipeline(
                             w0 = tl.exp(s0 - safe_local)
                             t_sum = w0
                             rk0 = w0 * ks0
-                            high_t = rk0
+                            high_t = tl.abs(rk0)
                             if NCHUNKS >= 2:
                                 w1 = tl.exp(s1 - safe_local)
                                 t_sum = t_sum + w1
                                 rk1 = w1 * ks1
                                 high_t = tl.maximum(
-                                    high_t, rk1, propagate_nan=tl.PropagateNan.ALL
+                                    high_t,
+                                    tl.abs(rk1),
+                                    propagate_nan=tl.PropagateNan.ALL,
                                 )
                             if NCHUNKS >= 3:
                                 w2 = tl.exp(s2 - safe_local)
                                 t_sum = t_sum + w2
                                 rk2 = w2 * ks2
                                 high_t = tl.maximum(
-                                    high_t, rk2, propagate_nan=tl.PropagateNan.ALL
+                                    high_t,
+                                    tl.abs(rk2),
+                                    propagate_nan=tl.PropagateNan.ALL,
                                 )
 
                             local_sum = tl.sum(t_sum, axis=1, keep_dims=True)
@@ -1320,7 +1542,7 @@ def sparse_window_pipeline(
                                 ),
                             )
                             tle.dsa.to_buffer(
-                                acc_scale_t,
+                                acc_scale_t.to(AS_DTYPE),
                                 bind_buffer=tle.dsa.subview(
                                     alpha_buf,
                                     [v_slot * SUB_M + t_off, 0],
@@ -1329,7 +1551,7 @@ def sparse_window_pipeline(
                                 ),
                             )
                             tle.dsa.to_buffer(
-                                step_t,
+                                step_t.to(AS_DTYPE),
                                 bind_buffer=tle.dsa.subview(
                                     step_buf,
                                     [v_slot * SUB_M + t_off, 0],
@@ -1356,113 +1578,153 @@ def sparse_window_pipeline(
                         prev_idx = (core * 2 + v_prev).to(tl.int64)
                         pv_hi_base = prev_idx * (2 * M * 512) + sub * 512
                         pv_lo_base = pv_hi_base + M * 512
-                        for t in range(NUM_TILES):
-                            t_off = t * ROW_TILE
-                            prior_lo = (prev_lo_mask >> t) & 1
-                            al_h = tle.dsa.to_tensor(
-                                tle.dsa.subview(
-                                    alpha_buf,
-                                    [v_prev * SUB_M + t_off, 0],
-                                    [ROW_TILE, 1],
-                                    [1, 1],
-                                ),
-                                writable=False,
-                            ).to(tl.float16)
-                            st_h = tle.dsa.to_tensor(
-                                tle.dsa.subview(
-                                    step_buf,
-                                    [v_prev * SUB_M + t_off, 0],
-                                    [ROW_TILE, 1],
-                                    [1, 1],
-                                ),
-                                writable=False,
-                            ).to(tl.float16)
-                            pv_off = (t_off + offs_r)[:, None] * 512 + offs_512[None, :]
-                            if prior_lo != 0:
-                                upd_h = tl.load(PV_h + pv_hi_base + pv_off) + tl.load(
-                                    PV_h + pv_lo_base + pv_off
-                                ) * tl.full((), 1.0 / 127.0, dtype=tl.float16)
-                            else:
-                                upd_h = tl.load(PV_h + pv_hi_base + pv_off)
-                            acc_sv = tle.dsa.subview(
-                                acc_buf, [t_off, 0], [ROW_TILE, 512], [1, 1]
+                        if USE_PV_DB:
+                            use_pv_fast = (vg > 1) & (prev_lo_mask == 0)
+                        else:
+                            use_pv_fast = False
+                        if use_pv_fast:
+                            _vec_accum_pv_fast_db(
+                                PV_h,
+                                acc_buf,
+                                alpha_buf,
+                                step_buf,
+                                pv_hi_base,
+                                v_prev,
+                                offs_r,
+                                offs_512,
+                                SUB_M,
+                                ROW_TILE,
+                                NUM_TILES,
                             )
-                            if vg == 1:
-                                acc_new = upd_h * st_h
-                            else:
-                                acc_new = (
-                                    tle.dsa.to_tensor(acc_sv, writable=False) * al_h
-                                    + upd_h * st_h
+                        else:
+                            for t in range(NUM_TILES):
+                                t_off = t * ROW_TILE
+                                prior_lo = (prev_lo_mask >> t) & 1
+                                al_h = tle.dsa.to_tensor(
+                                    tle.dsa.subview(
+                                        alpha_buf,
+                                        [v_prev * SUB_M + t_off, 0],
+                                        [ROW_TILE, 1],
+                                        [1, 1],
+                                    ),
+                                    writable=False,
+                                ).to(tl.float16)
+                                st_h = tle.dsa.to_tensor(
+                                    tle.dsa.subview(
+                                        step_buf,
+                                        [v_prev * SUB_M + t_off, 0],
+                                        [ROW_TILE, 1],
+                                        [1, 1],
+                                    ),
+                                    writable=False,
+                                ).to(tl.float16)
+                                pv_off = (t_off + offs_r)[:, None] * 512 + offs_512[
+                                    None, :
+                                ]
+                                if prior_lo != 0:
+                                    upd_h = tl.load(
+                                        PV_h + pv_hi_base + pv_off
+                                    ) + tl.load(PV_h + pv_lo_base + pv_off) * tl.full(
+                                        (), 1.0 / 127.0, dtype=tl.float16
+                                    )
+                                else:
+                                    upd_h = tl.load(PV_h + pv_hi_base + pv_off)
+                                acc_sv = tle.dsa.subview(
+                                    acc_buf, [t_off, 0], [ROW_TILE, 512], [1, 1]
                                 )
-                            tle.dsa.to_buffer(acc_new, bind_buffer=acc_sv)
+                                if vg == 1:
+                                    acc_new = upd_h * st_h
+                                else:
+                                    acc_new = (
+                                        tle.dsa.to_tensor(acc_sv, writable=False) * al_h
+                                        + upd_h * st_h
+                                    )
+                                tle.dsa.to_buffer(acc_new, bind_buffer=acc_sv)
 
                     if has_nxt2:
                         if INTERLEAVE and NCHUNKS > NUM_TILES:
-                            # Two 16-row tiles leave the third gather outstanding.
+                            # Active for M=64, !has_rope, NCHUNKS=3, ROW_TILE=16 (NUM_TILES=2):
+                            # two 16-row tiles gather chunks 0 and 1, leaving chunk 2 here.
                             if first_tile != 0:
                                 sub_off_c2 = sub_id * 64
-                                ig2 = tl.load(
-                                    Indices
-                                    + ind_base
-                                    + n2_pos
-                                    + 256
-                                    + sub_off_c2
-                                    + offs_64
+                                _gather_chunk_32(
+                                    K,
+                                    KR,
+                                    KS,
+                                    Indices,
+                                    K_ws,
+                                    KR_ws,
+                                    KS_ws,
+                                    ind_base + n2_pos + 256 + sub_off_c2,
+                                    v_kn2 * (G_TOKENS * 512),
+                                    v_kn2 * (G_TOKENS * 64),
+                                    v_ks4_n2 * G_TOKENS,
+                                    256 + sub_off_c2,
+                                    offs_8,
+                                    offs_32,
+                                    offs_64,
+                                    offs_512,
+                                    HAS_ROPE,
+                                    SMALL_CACHE,
                                 )
-                                k_c2 = _load_k64(K, ig2, offs_512, SMALL_CACHE)
-                                v_c2 = _load_ks64(KS, ig2, offs_8, SMALL_CACHE)
-                                tl.store(
-                                    K_ws
-                                    + v_kn2 * (G_TOKENS * 512)
-                                    + (256 + sub_off_c2 + offs_64)[:, None] * 512
-                                    + offs_512[None, :],
-                                    k_c2,
-                                )
-                                tl.store(
-                                    KS_ws
-                                    + v_ks4_n2 * G_TOKENS
-                                    + 256
-                                    + sub_off_c2
-                                    + offs_64,
-                                    _select_ks_lane(v_c2, ig2, offs_8),
-                                )
-                                if HAS_ROPE:
-                                    kr_c2 = _load_kr64(KR, ig2, offs_64, SMALL_CACHE)
-                                    tl.store(
-                                        KR_ws
-                                        + v_kn2 * (G_TOKENS * 64)
-                                        + (256 + sub_off_c2 + offs_64)[:, None] * 64
-                                        + offs_64[None, :],
-                                        kr_c2,
-                                    )
                         if first_tile == 0:
-                            _vec_gather_window(
-                                K,
-                                KR,
-                                KS,
-                                Indices,
-                                K_ws,
-                                KR_ws,
-                                KS_ws,
-                                ind_base,
-                                v_kn2 * (G_TOKENS * 512),
-                                v_kn2 * (G_TOKENS * 64),
-                                v_ks4_n2 * G_TOKENS,
-                                n2_pos,
-                                v_s_end,
-                                TOTAL_TOKENS,
-                                sub_id,
-                                offs_8,
-                                offs_64,
-                                offs_512,
-                                HAS_ROPE,
-                                NCHUNKS,
-                                SMALL_CACHE,
-                            )
+                            if STREAM_32:  # ops-lint: ignore[DEEP_NESTING]
+                                _vec_gather_window_32(
+                                    K,
+                                    KR,
+                                    KS,
+                                    Indices,
+                                    K_ws,
+                                    KR_ws,
+                                    KS_ws,
+                                    ind_base,
+                                    v_kn2 * (G_TOKENS * 512),
+                                    v_kn2 * (G_TOKENS * 64),
+                                    v_ks4_n2 * G_TOKENS,
+                                    n2_pos,
+                                    v_s_end,
+                                    TOTAL_TOKENS,
+                                    sub_id,
+                                    offs_8,
+                                    offs_32,
+                                    offs_64,
+                                    offs_512,
+                                    HAS_ROPE,
+                                    NCHUNKS,
+                                    SMALL_CACHE,
+                                )
+                            else:
+                                _vec_gather_window(
+                                    K,
+                                    KR,
+                                    KS,
+                                    Indices,
+                                    K_ws,
+                                    KR_ws,
+                                    KS_ws,
+                                    ind_base,
+                                    v_kn2 * (G_TOKENS * 512),
+                                    v_kn2 * (G_TOKENS * 64),
+                                    v_ks4_n2 * G_TOKENS,
+                                    n2_pos,
+                                    v_s_end,
+                                    TOTAL_TOKENS,
+                                    sub_id,
+                                    offs_8,
+                                    offs_64,
+                                    offs_512,
+                                    HAS_ROPE,
+                                    NCHUNKS,
+                                    SMALL_CACHE,
+                                )
                         _sync_vc_g3(v_k3_n2, False)
                         v_k3_n2 = tl.where(v_k3_n2 == 2, 0, v_k3_n2 + 1)
 
                     prev_lo_mask = sub_lo_mask
+
+                # All QK/C/R reads for this task have finished; release Cube to start
+                # the next task's Q-load/QK while Vector drains the final PV.
+                al.sync_block_set("vector", "cube", 6, PIPE.PIPE_MTE3, PIPE.PIPE_MTE2)
 
                 # Epilogue: consume final window PV and emit outputs or split partials.
                 last = (v_groups - 1) & 1
@@ -1548,8 +1810,6 @@ def sparse_window_pipeline(
                             Out + r_idx[:, None] * 512 + offs_512[None, :],
                             out_f.to(tl.bfloat16),
                         )
-
-                al.sync_block_set("vector", "cube", 6, PIPE.PIPE_MTE3, PIPE.PIPE_MTE2)
 
         if IS_SPLIT:
             _vec_merge_splits(

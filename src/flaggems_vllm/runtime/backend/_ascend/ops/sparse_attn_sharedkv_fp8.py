@@ -61,12 +61,11 @@ from flaggems_vllm.runtime.backend._ascend.ops.sparse_attn_sharedkv_fp8_kernels 
 logger = logging.getLogger(__name__)
 
 NOPE_BYTES = 448
-ROPE_DIM = HEAD_DIM - NOPE_BYTES
 SCALE_GROUPS = 7
-PAGE_STRIDE_WORDS = PAGE_STRIDE // 8
 BLOCK_N = 128
 WIDE_BLOCK_N = 256
-DEQUANT_SCRATCH_COLS = 832
+# Per row in BF16 elements: output, scales, broadcast bias and two FP32 groups.
+DEQUANT_SCRATCH_COLS = 512 + 16 + 128 + 2 * 2 * 64
 WINDOW_DEQUANT_ROWS = 64
 PROGRAM_LIMIT = MAX_AIC_CORES
 SPLIT_K_MAX_BATCH = 32
@@ -165,7 +164,6 @@ def _schedule_tasks_kernel(
     TaskTiles,
     TaskFlags,
     TASK_STRIDE: tl.constexpr,
-    BATCH: tl.constexpr,
     TILE_BLOCK: tl.constexpr,
 ):
     """Populate each program's request-tile queue (flags: 2=first, 4=last)."""
@@ -423,7 +421,6 @@ def _setup_requests(schedule):
         offset,
         *arrays,
         TASK_STRIDE=stride,
-        BATCH=schedule.batch,
         TILE_BLOCK=triton.next_power_of_2(max(1, -(-schedule.max_tokens // tile_n))),
     )
     schedule.pipeline = "requests"
@@ -629,6 +626,7 @@ def _dispatch(
             SCRATCH_COLS=DEQUANT_SCRATCH_COLS,
             HAS_INDICES=schedule.has_indices,
             SINGLE_POOL=single_pool,
+            CFA192_OPT=True,
             **_SHAREDKV_LAUNCH_OPTIONS,
         )
         return out
@@ -636,6 +634,7 @@ def _dispatch(
     is_split = schedule.pipeline == "partition"
     single_task = is_split and schedule.task_stride == 1
     out_buf = schedule.partition_values if is_split else torch.empty_like(q)
+
     _sharedkv_fp8_requests_kernel[(schedule.programs,)](
         q,
         win_i64,
@@ -663,27 +662,23 @@ def _dispatch(
         cmp_cols,
         topk_val,
         schedule.task_stride,
+        schedule.programs,
         TILE_N=tile_n,
         DEQUANT_ROWS=dequant_rows,
         SCRATCH_COLS=DEQUANT_SCRATCH_COLS,
         HAS_INDICES=schedule.has_indices,
         IS_SPLIT=is_split,
         SINGLE_TASK=single_task,
+        CFA192_OPT=True,
         **_SHAREDKV_LAUNCH_OPTIONS,
     )
     if not is_split:
         return out_buf
 
     merged = torch.empty_like(q)
-    if schedule.batch <= 2:
-        merge_heads = 4
-    elif schedule.batch <= 5:
-        merge_heads = 8
-    elif schedule.batch <= 12:
-        merge_heads = 16
-    else:
-        merge_heads = 32
     max_parts = max(2, triton.next_power_of_2(max(1, schedule.partition_stride)))
+    merge_heads = 16 if schedule.batch <= 12 else 32
+    merge_mb = merge_heads <= 16
     _sharedkv_fp8_merge_partitions_kernel[(schedule.batch, HEADS // merge_heads)](
         schedule.partition_values,
         schedule.part_lse,
@@ -695,6 +690,7 @@ def _dispatch(
         MERGE_HEADS=merge_heads,
         enable_auto_bind_sub_block=False,
         disable_auto_cv_work_space_manage=True,
+        multibuffer=merge_mb,
     )
     return merged
 
@@ -881,3 +877,7 @@ def sparse_attn_sharedkv_fp8(
             schedule,
         )
     return out, torch.empty((0,), dtype=torch.float32, device=q.device)
+
+
+sparse_attn_sharedkv_fp8.plan = plan
+sparse_attn_sharedkv_fp8.is_packed_fp8_cache = is_packed_fp8_cache

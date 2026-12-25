@@ -600,6 +600,50 @@ def _ascend_sparse_inputs(shape, dtype):
     return gems_args, native_args, native_kwargs
 
 
+def _ascend_sparse_fp32_reference(gems_args):
+    """Memory-bounded independent FP32 reference for Ascend sparse W8A8 MLA."""
+    q, qr, k, kr, qs, ks, idx, scale = gems_args
+    has_rope = qr.shape[-1] > 0
+    if has_rope:
+        nq = torch.cat((q[:, 0].float(), qr[:, 0].float()), dim=-1) * qs[:, 0]
+    else:
+        nq = q[:, 0].float() * qs[:, 0]
+    n, h, c = nq.shape
+    top = idx.shape[-1]
+    step = max(1, 196608 // top)
+    out = torch.empty((n, 1, h, 512), device=q.device, dtype=torch.float32)
+    lse = torch.empty((n, h, 1), device=q.device, dtype=torch.float32)
+    k_flat = k.view(-1, 512)
+    ks_flat = ks.view(-1, 1)
+    kr_flat = kr.view(-1, qr.shape[-1]) if has_rope else None
+    for start in range(0, n, step):
+        part = slice(start, start + step)
+        rows = min(step, n - start)
+        positions = idx[part].reshape(-1).long()
+        valid = (positions >= 0) & (positions < k_flat.shape[0])
+        safe_pos = positions.clamp(0, k_flat.shape[0] - 1)
+        k_sel = k_flat.index_select(0, safe_pos).view(rows, top, 512).float()
+        ks_sel = ks_flat.index_select(0, safe_pos).view(rows, top, 1).float()
+        kv_nope = k_sel * ks_sel
+        if has_rope:
+            kr_sel = (
+                kr_flat.index_select(0, safe_pos).view(rows, top, qr.shape[-1]).float()
+            )
+            key = torch.cat((kv_nope, kr_sel * ks_sel), dim=-1)
+        else:
+            key = kv_nope
+        logits = torch.bmm(nq[part], key.transpose(1, 2)) * scale
+        valid_mask = valid.view(rows, 1, top)
+        logits.masked_fill_(~valid_mask, -float("inf"))
+        row_lse = logits.logsumexp(-1)
+        all_masked = ~valid_mask.any(dim=-1)
+        probs = logits.softmax(-1).masked_fill(all_masked.unsqueeze(-1), 0.0)
+        out[part, 0] = torch.bmm(probs, kv_nope)
+        lse[part, :, 0] = row_lse.masked_fill(all_masked, float("inf"))
+        del k_sel, ks_sel, kv_nope, key, logits, probs
+    return out, lse
+
+
 class AscendSparseMLABenchmark(base.Benchmark):
     def __init__(self):
         import torch_npu
@@ -620,6 +664,24 @@ class AscendSparseMLABenchmark(base.Benchmark):
             gems_args, self.native_args, self.native_kwargs = _ascend_sparse_inputs(
                 shape, dtype
             )
+            ref_out, ref_lse = _ascend_sparse_fp32_reference(gems_args)
+            cand_out, cand_lse = self.gems_op(*gems_args)
+            assert cand_out.dtype == torch.bfloat16
+            assert cand_lse.dtype == torch.float32
+            torch.testing.assert_close(cand_out.float(), ref_out, atol=0.15, rtol=0.01)
+            torch.testing.assert_close(cand_lse, ref_lse, atol=2e-4, rtol=0.0)
+            native_res = self.torch_op(*self.native_args, **self.native_kwargs)
+            base_out = native_res[0] if isinstance(native_res, tuple) else native_res
+            assert base_out.dtype == torch.bfloat16
+            try:
+                torch.testing.assert_close(
+                    base_out[:, None].float(), ref_out, atol=0.15, rtol=0.01
+                )
+            except AssertionError as error:
+                raise AssertionError(
+                    f"[BASELINE_FAIL] Ascend sparse MLA baseline vs FP32 ref: {error}"
+                ) from error
+            del ref_out, ref_lse, cand_out, cand_lse, native_res, base_out
             yield gems_args, shape
 
     def unpack_to_args_kwargs(self, input_tuple):

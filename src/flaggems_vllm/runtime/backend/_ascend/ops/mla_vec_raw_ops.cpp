@@ -21,6 +21,7 @@ _mlir_ciface_vec_f16_to_s8_rint_2d(Memref2D<__ubuf__ half> *src,
   __ubuf__ half *src_ptr = src->aligned + src->offset;
   __ubuf__ int8_t *dst_ptr = dst->aligned + dst->offset;
   const int64_t total = src->sizes[0] * src->sizes[1];
+  set_mask_norm();
   set_vector_mask(static_cast<uint64_t>(-1), static_cast<uint64_t>(-1));
   constexpr int64_t kMaxSpan = 255 * 128;
   for (int64_t off = 0; off < total; off += kMaxSpan) {
