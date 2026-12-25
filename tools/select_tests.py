@@ -89,6 +89,13 @@ FULL_BENCHMARK_TRIGGER_FILES = {
     "benchmark/performance_utils.py",
 }
 
+THEAD_MEGAMHC_SOURCES = (
+    "megamhc.py",
+    "megamhc_kernel.py",
+    "megamhc_post_async.py",
+    "megamhc_tle.py",
+)
+
 MTHREADS_MEGAGATE_SOURCES = (
     "megagate.py",
     "_megagate_tle.py",
@@ -103,9 +110,15 @@ THEAD_MEGAPREATTENTION_SOURCES = (
 )
 
 
-MTHREADS_LIGHTNING_ATTENTION_SOURCES = (
-    "src/flaggems_vllm/runtime/backend/_mthreads/ops/lightning_attention_decode.py",
-    "src/flaggems_vllm/runtime/backend/_mthreads/ops/lightning_attention_prefill.py",
+# Enflame implements both phases in one file. Other backends share helpers,
+# and decode reuses the prefill test inputs and benchmark timer.
+LIGHTNING_ATTENTION_SHARED_SOURCES = (
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/lightning_attention.py",
+    "src/flaggems_vllm/runtime/backend/_enflame/ops/lightning_attention.py",
+    "src/flaggems_vllm/runtime/backend/_nvidia/hopper/ops/lightning_attention.py",
+    "src/flaggems_vllm/runtime/backend/_thead/ops/lightning_attention.py",
+    "tests/test_lightning_attention.py",
+    "benchmark/test_lightning_attention.py",
 )
 
 MARLIN_BACKEND_SOURCES = {
@@ -132,9 +145,16 @@ MARLIN_BENCHMARKS = {
 # Some existing tests do not follow the source-stem naming convention.
 EXPLICIT_SOURCE_TO_TESTS = {
     **{
-        source: ["tests/test_lightning_attention.py"]
-        for source in MTHREADS_LIGHTNING_ATTENTION_SOURCES
+        source: [
+            "tests/test_lightning_attention.py",
+            "tests/test_linear_decode_forward.py",
+        ]
+        for source in LIGHTNING_ATTENTION_SHARED_SOURCES
     },
+    # The Ascend gate-beta override is covered by the shared KDA suite.
+    "src/flaggems_vllm/runtime/backend/_ascend/FLA/fused_kda_gate_beta.py": [
+        "tests/test_FLA/test_chunk_kda.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/_dsv41_o_proj_prefill.py": [
         "tests/test_dsv41_o_proj.py",
     ],
@@ -156,6 +176,12 @@ EXPLICIT_SOURCE_TO_TESTS = {
             "tests/test_megagate_mthreads_launches.py",
         ]
         for name in MTHREADS_MEGAGATE_SOURCES
+    },
+    **{
+        f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
+            "tests/test_megamhc.py"
+        ]
+        for name in THEAD_MEGAMHC_SOURCES
     },
     **{
         f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
@@ -319,14 +345,13 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_thead/ops/bmm_w8a8_int8.py": [
         "tests/test_bmm_w8a8.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_metax/ops/flash_attention/launcher.py": [
-        "tests/test_flash_attn_varlen_func_w8a8_int8.py",
-        "tests/test_flash_attn_varlen_func.py",
-    ],
-    "src/flaggems_vllm/runtime/backend/_metax/ops/flash_attention/direct.py": [
-        "tests/test_flash_attn_varlen_func_w8a8_int8.py",
-        "tests/test_flash_attn_varlen_func.py",
-    ],
+    **{
+        f"src/flaggems_vllm/runtime/backend/_metax/ops/flash_attention/{name}.py": [
+            "tests/test_flash_attn_varlen_func_w8a8_int8.py",
+            "tests/test_flash_attn_varlen_func.py",
+        ]
+        for name in ("common", "direct", "launcher", "splitkv")
+    },
     "src/flaggems_vllm/ops/qwen4/ple_conv.py": [
         "tests/test_ple_conv.py",
         "tests/test_ple_conv_upstream.py",
@@ -402,6 +427,10 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_glm_state_rows.py",
     ],
     "src/flaggems_vllm/runtime/backend/_thead/ops/flashmla_sparse.py": [
+        "tests/test_flash_mla_sparse_fwd.py",
+        "tests/test_glm_state_rows.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_kunlunxin/ops/flashmla_sparse.py": [
         "tests/test_flash_mla_sparse_fwd.py",
         "tests/test_glm_state_rows.py",
     ],
@@ -498,10 +527,7 @@ EXPLICIT_SOURCE_TO_TESTS = {
 
 # Same for benchmarks: keep explicit entries only for non-standard names that cannot be inferred from the source stem.
 EXPLICIT_SOURCE_TO_BENCHMARKS = {
-    **{
-        source: ["benchmark/test_lightning_attention.py"]
-        for source in MTHREADS_LIGHTNING_ATTENTION_SOURCES
-    },
+    "tests/test_linear_decode_forward.py": ["benchmark/test_linear_decode_forward.py"],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/_dsv41_o_proj_prefill.py": [
         "benchmark/test_dsv41_o_proj.py",
     ],
@@ -525,6 +551,12 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
             "benchmark/test_megagate_mthreads.py"
         ]
         for name in MTHREADS_MEGAGATE_SOURCES
+    },
+    **{
+        f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
+            "benchmark/test_megamhc.py"
+        ]
+        for name in THEAD_MEGAMHC_SOURCES
     },
     **{
         f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
@@ -660,14 +692,13 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/runtime/backend/_thead/ops/bmm_w8a8_int8.py": [
         "benchmark/test_bmm_w8a8.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_metax/ops/flash_attention/launcher.py": [
-        "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
-        "benchmark/test_flash_attn_varlen_func.py",
-    ],
-    "src/flaggems_vllm/runtime/backend/_metax/ops/flash_attention/direct.py": [
-        "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
-        "benchmark/test_flash_attn_varlen_func.py",
-    ],
+    **{
+        f"src/flaggems_vllm/runtime/backend/_metax/ops/flash_attention/{name}.py": [
+            "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
+            "benchmark/test_flash_attn_varlen_func.py",
+        ]
+        for name in ("common", "direct", "launcher", "splitkv")
+    },
     "src/flaggems_vllm/ops/qwen4/ple_conv.py": ["benchmark/test_ple_conv.py"],
     "src/flaggems_vllm/ops/qwen4/grouped_gemma_rmsnorm.py": [
         "benchmark/test_grouped_gemma_rmsnorm.py",
@@ -936,6 +967,16 @@ def tests_for_source(path: str, tests: set[str]) -> list[str]:
 
 def benchmarks_for_source(path: str, benchmarks: set[str]) -> list[str]:
     path = marlin_source(path)
+    # Keep this dependency one-way. tests_for_benchmark reverses explicit mappings.
+    if path in LIGHTNING_ATTENTION_SHARED_SOURCES:
+        return [
+            target
+            for target in (
+                "benchmark/test_lightning_attention.py",
+                "benchmark/test_linear_decode_forward.py",
+            )
+            if target in benchmarks
+        ]
     if path in EXPLICIT_SOURCE_TO_BENCHMARKS:
         return [
             benchmark

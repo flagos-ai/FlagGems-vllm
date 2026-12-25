@@ -28,9 +28,14 @@ caching or module-level tensor caches. On Hygon GPUs:
 
 from __future__ import annotations
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
+
 
 _FP8_DTYPE = torch.float8_e4m3fn
 _USE_FNUZ = False
@@ -629,6 +634,7 @@ def fused_q(
     the RoPE'd ``q_pe`` in bf16; the caller pairs it with ``ql_nope`` as the
     ``(ql_nope, q_pe)`` tuple the backend expects.
     """
+    logger.debug("GEMS_HYGON FUSED_Q")
     if not q_pe.is_cuda:
         raise NotImplementedError("fused_q requires a Hygon GPU")
 

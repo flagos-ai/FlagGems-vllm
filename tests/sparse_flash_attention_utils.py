@@ -58,6 +58,81 @@ GLM_CASES = (
 GLM_PHASES = ("prefill", "decode")
 
 
+@dataclass(frozen=True)
+class PagedSFACase:
+    name: str
+    batch: int
+    queries: int
+    kv: int
+    topk: int
+    heads: int
+    seed: int
+    distribution: str = "causal"
+
+
+# Keep the external case names. "top1" has 2048 selections and "b64"
+# means one request with 64 query tokens, not a batch of 64 requests.
+PAGED_SFA_CASES = (
+    PagedSFACase("prefill_top1", 1, 2048, 4096, 2048, 2, 42),
+    PagedSFACase("prefill_kv2048", 1, 2048, 2048, 2048, 2, 43),
+    PagedSFACase("prefill_b64_h64_kv4096", 1, 64, 4096, 2048, 64, 44),
+    PagedSFACase("prefill_b64_h64_kv2048", 1, 64, 2048, 2048, 64, 45),
+    PagedSFACase("decode_top1", 32, 2, 4096, 2048, 2, 46),
+    PagedSFACase("prefill_window_topk128_kv2048", 1, 2048, 2048, 128, 2, 47),
+    PagedSFACase("prefill_window_topk128_kv4096", 1, 2048, 4096, 128, 2, 48),
+    PagedSFACase("decode_window_topk128", 32, 2, 4096, 128, 2, 49),
+)
+
+
+def make_paged_sfa_inputs(case, device):
+    """BF16 paged MLA. Use the same Q/K, page table and seed across mask controls."""
+    b, m, n, k, h = case.batch, case.queries, case.kv, case.topk, case.heads
+    gen = torch.Generator().manual_seed(case.seed)
+
+    def random_tensor(*shape):
+        return torch.randn(shape, generator=gen).mul_(0.5).to(torch.bfloat16).to(device)
+
+    query = random_tensor(b * m, h, 512)
+    key = random_tensor(b * n, 1, 512).view(-1, 128, 1, 512)
+    query_rope = random_tensor(b * m, h, 64)
+    key_rope = random_tensor(b * n, 1, 64).view(-1, 128, 1, 64)
+    indices = torch.full((b * m, 1, k), -1, dtype=torch.int32)
+    causal_prefix = case.distribution in ("causal", "same_prefix_mode0")
+    for token in range(b * m):
+        end = n - m + token % m + 1 if causal_prefix else n
+        count = min(k, end)
+        # Recent window for TOPK=128, otherwise sample without replacement.
+        indices[token, 0, :count] = (
+            torch.arange(end - count, end)
+            if k == 128
+            else torch.randperm(end, generator=gen)[:count]
+        )
+    if case.distribution == "one_pad":
+        indices[:, :, -1] = -1
+    return dict(
+        query=query,
+        key=key,
+        value=key,
+        query_rope=query_rope,
+        key_rope=key_rope,
+        sparse_indices=indices.to(device),
+        sparse_block_size=1,
+        scale_value=1 / 24,
+        block_table=torch.arange(b * n // 128, dtype=torch.int32, device=device).view(
+            b, -1
+        ),
+        actual_seq_lengths_query=torch.arange(
+            1, b + 1, dtype=torch.int32, device=device
+        )
+        * m,
+        actual_seq_lengths_kv=torch.full((b,), n, dtype=torch.int32, device=device),
+        layout_query="TND",
+        layout_kv="PA_BSND",
+        attention_mode=2,
+        sparse_mode=3 if case.distribution == "causal" else 0,
+    )
+
+
 def make_glm_inputs(case, phase, device, dtype=torch.float16):
     """Reproduce the original GLM shapes with matched native/candidate inputs.
 
@@ -143,7 +218,6 @@ def make_glm_inputs(case, phase, device, dtype=torch.float16):
 
 
 def make_inputs(case, mode, device):
-    load_vllm_sfa()
     b, capacity, valid = case
     torch.manual_seed(20260928 + b + valid)
     gen = torch.Generator().manual_seed(20260928 + b + valid)
@@ -246,7 +320,6 @@ def make_contract_inputs(
     all_padding=False,
 ):
     """Small ragged/prefill cases, including shuffled physical pages and padding."""
-    load_vllm_sfa()
     gen = torch.Generator().manual_seed(20261012)
     b, qs = len(qlens), max(qlens)
     capacity = max(klens)

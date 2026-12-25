@@ -26,6 +26,12 @@ from flaggems_vllm.runtime.backend._ascend.ops.causal_conv1d_update import (
 from flaggems_vllm.runtime.backend._ascend.ops.chunk_gated_delta_rule_fwd import (
     chunk_gated_delta_rule_fwd,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.chunk_gla_fwd_o_gk import (
+    chunk_gla_fwd_o_gk,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.chunk_kda_fwd_intra import (
+    chunk_kda_fwd_intra,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.compress_norm_mrope import (
     qwen4_compress_norm_mrope_store_groups,
 )
@@ -111,6 +117,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_save_compress_norm import (
     fused_save_compress_norm,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.gate_sigmoid_mul import gate_sigmoid_mul
+from flaggems_vllm.runtime.backend._ascend.ops.gather_block_tables import (
+    gather_block_tables,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.gather_conv_state import (
     gather_conv_state,
 )
@@ -130,6 +139,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.group_list_cumsum import (
 from flaggems_vllm.runtime.backend._ascend.ops.grouped_gemma_rmsnorm import (
     grouped_gemma_rmsnorm,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.grouped_matmul import grouped_matmul
 from flaggems_vllm.runtime.backend._ascend.ops.grouped_topk import grouped_topk
 from flaggems_vllm.runtime.backend._ascend.ops.hc_collapse import hc_collapse
 from flaggems_vllm.runtime.backend._ascend.ops.hc_combine import hc_combine
@@ -169,10 +179,12 @@ from flaggems_vllm.runtime.backend._ascend.ops.kv_rmsnorm_rope_cache import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.lightning_attention import (
     lightning_attention,
-    lightning_attention_decode,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.lightning_indexer import (
     lightning_indexer,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.linear_decode_forward import (
+    linear_decode_forward,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._ascend.ops.mamba_mixer import mamba_mixer
@@ -284,6 +296,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.slot_mappings import (
 from flaggems_vllm.runtime.backend._ascend.ops.sparse_attn_sharedkv import (
     sparse_attn_sharedkv,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.sparse_flash_attention import (
+    sparse_flash_attention,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
     split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
 )
@@ -331,6 +346,8 @@ __all__ = [
     "causal_conv1d_update",
     "chunk_gated_delta_rule_fwd",
     "chunk_gated_delta_rule_w8a16_int8",
+    "chunk_gla_fwd_o_gk",
+    "chunk_kda_fwd_intra",
     "combine_topk_swa_indices",
     "compressor",
     "compressor_prepared",
@@ -368,6 +385,7 @@ __all__ = [
     "fused_qk_rmsnorm_rope_gate",
     "fused_save_compress_norm",
     "gate_sigmoid_mul",
+    "gather_block_tables",
     "gather_conv_state",
     "gather_kda_state",
     "gather_sampler_output",
@@ -376,6 +394,7 @@ __all__ = [
     "gemma_rms_norm",
     "group_list_cumsum",
     "grouped_gemma_rmsnorm",
+    "grouped_matmul",
     "grouped_topk",
     "hc_collapse",
     "hc_combine",
@@ -396,8 +415,8 @@ __all__ = [
     "kpool_state_compress",
     "kv_rmsnorm_rope_cache",
     "lightning_attention",
-    "lightning_attention_decode",
     "lightning_indexer",
+    "linear_decode_forward",
     "mamba_mixer",
     "marlin_gemm",
     "matmul_persistent",
@@ -446,6 +465,7 @@ __all__ = [
     "silu_mul_per_token_group_quant_fp8_colmajor",
     "skip_layer_norm",
     "sparse_attn_sharedkv",
+    "sparse_flash_attention",
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
     "swiglu",
@@ -490,18 +510,14 @@ __all__ += [
     "moe_sum",
 ]
 
-# Sparse attention and BSND FlashAttention bind the Ascend PIPE enum at import time.
+# BSND FlashAttention binds the Ascend PIPE enum at import time.
 if triton_version_utils.has_triton_tle_attrs(("dsa.ascend.PIPE",)):
     from flaggems_vllm.runtime.backend._ascend.ops.flash_attention_bsnd import (
         flash_attention_bsnd,
         flash_attention_forward,
     )
-    from flaggems_vllm.runtime.backend._ascend.ops.sparse_flash_attention import (
-        sparse_flash_attention,
-    )
 
     __all__ += [
         "flash_attention_bsnd",
         "flash_attention_forward",
-        "sparse_flash_attention",
     ]

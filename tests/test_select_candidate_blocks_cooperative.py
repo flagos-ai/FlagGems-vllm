@@ -73,7 +73,10 @@ def _torch_ref(logits, row_ends, block_size, k):
             continue
         nvalid = (end + block_size - 1) // block_size
         row = torch.full(
-            (nvalid * block_size,), float("-inf"), dtype=torch.float32, device=device
+            (nvalid * block_size,),
+            float("-inf"),
+            dtype=torch.float32,
+            device=logits.device,
         )
         row[:end] = logits[r, :end]
         blk = row.view(nvalid, block_size)
@@ -380,6 +383,98 @@ def test_ascend_candidate_sample_recovery():
     ref, scores = _torch_ref(logits, row_ends, block, k)
     _check_against_ref(out, ref, scores, row_ends, block, k)
     assert bool((out >= -1).all())
+
+
+@pytest.mark.select_candidate_blocks_cooperative
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA dispatch")
+@pytest.mark.parametrize("k", [512, 1024, 2048])
+@torch.inference_mode()
+def test_mthreads_candidate_compaction(k):
+    # Exercise direct output, bounded refinement and oversized buckets in
+    # one launch. Reuse the same scratch with different row lengths.
+    width = 16384 * 8
+    logits = torch.randn((8, width), device=device, dtype=torch.float32)
+    logits[1, :8] = -float("inf")
+    logits[3, :4096] += 100.0
+    logits[4, :4096] -= 100.0
+    logits[5] = float("inf")
+    logits[6, 8] = float("nan")
+    logits[7] = -float("inf")
+    ends = torch.tensor(
+        [0, k * 8 - 1, (k + 33) * 8, width, width, width, width - 5, width],
+        dtype=torch.int32,
+        device=device,
+    )
+    out = torch.full((8, k), -2, dtype=torch.int32, device=device)
+    workspace = torch.empty(1024 * 1024, device=device, dtype=torch.uint8)
+    for lengths in (ends, ends.flip(0)):
+        select_candidate_blocks_cooperative(logits, lengths, 8, out, workspace)
+        # MUSA amax maps an all -inf block to the minimum finite FP32 value.
+        ref, scores = _torch_ref(logits.cpu(), lengths.cpu(), 8, k)
+        got = out.cpu()
+        assert bool((got >= -1).all())
+        _check_against_ref(got, ref, scores, lengths.cpu(), 8, k)
+
+
+@pytest.mark.select_candidate_blocks_cooperative
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="Hygon dispatch")
+@pytest.mark.parametrize("bound", [None, 4, 1024])
+def test_hygon_candidate_negative_infinity(bound):
+    # Only the newest block survives, even though four blocks are in range.
+    logits = torch.full((2, 8192), -float("inf"), device=device)
+    ends = torch.tensor([32, 0], device=device, dtype=torch.int32)
+    out = torch.empty((2, 512), device=device, dtype=torch.int32)
+    select_candidate_blocks_cooperative(logits, ends, 8, out, max_seq_len=bound)
+    ref, scores = _torch_ref(logits, ends, 8, 512)
+    _check_against_ref(out, ref, scores, ends, 8, 512)
+    assert (out == -1).sum().item() == out.numel() - 1
+
+
+@pytest.mark.select_candidate_blocks_cooperative
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="Hygon dispatch")
+@pytest.mark.parametrize("rows, nblocks", [(1, 4096), (1, 131072), (64, 16384)])
+def test_hygon_candidate_oversized_threshold_bin(rows, nblocks):
+    # Distinct FP32 scores in a single coarse bin. The winning ids are at the
+    # end, so truncating a large bin before exact selection loses winners.
+    scores = 1.0 + torch.arange(nblocks, device=device, dtype=torch.float32) * 2**-23
+    logits = scores.expand(rows, -1)
+    ends = torch.full((rows,), nblocks, device=device, dtype=torch.int32)
+    ends[-1] -= 3
+    out = torch.empty((rows, 512), device=device, dtype=torch.int32)
+    select_candidate_blocks_cooperative(logits, ends, 1, out)
+    expected = ends[:, None] - 512 + torch.arange(512, device=device)
+    assert torch.equal(out.sort(dim=1).values, expected)
+
+
+@pytest.mark.select_candidate_blocks_cooperative
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="Hygon dispatch")
+def test_hygon_candidate_reused_plan():
+    # Reuse one launch plan with different pointers, live tails and workspaces.
+    width, k = 131072, 512
+    workspace = torch.empty(1024 * 1024, dtype=torch.uint8, device=device)
+    for seed, ends in enumerate(([width, 17], [4097, width - 3], [0, 65537])):
+        logits, row_ends = _make_inputs(2, width, ends, seed=seed)
+        out = torch.empty((2, k), dtype=torch.int32, device=device)
+        select_candidate_blocks_cooperative(
+            logits, row_ends, 8, out, workspace=workspace if seed else None
+        )
+        ref, scores = _torch_ref(logits, row_ends, 8, k)
+        _check_against_ref(out, ref, scores, row_ends, 8, k)
+
+
+@pytest.mark.select_candidate_blocks_cooperative
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="Hygon dispatch")
+def test_hygon_candidate_biased_sample():
+    # The first tile overestimates the cutoff on row 0 and underestimates it
+    # on row 1. Both rows must agree with exact selection after refinement.
+    bound, k = 16381, 512
+    ramp = torch.arange(16384, device=device, dtype=torch.float32)
+    logits = torch.stack((-ramp, ramp))
+    ends = torch.tensor([bound, bound - 31], device=device, dtype=torch.int32)
+    out = torch.empty((2, k), device=device, dtype=torch.int32)
+    select_candidate_blocks_cooperative(logits, ends, 1, out, max_seq_len=bound)
+    ref, scores = _torch_ref(logits, ends, 1, k)
+    _check_against_ref(out, ref, scores, ends, 1, k)
 
 
 @pytest.mark.select_candidate_blocks_cooperative

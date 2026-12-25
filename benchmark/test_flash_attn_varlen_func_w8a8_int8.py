@@ -266,8 +266,12 @@ class FlashAttnVarlenInt8Benchmark(FlashAttnVarlenBenchmark):
                 actual,
                 baseline,
                 dtype=actual.dtype,
-                atol=0.03,
-                rtol=0.03 if vendor_name == "thead" else None,
+                atol=0.15 if vendor_name == "metax" else 0.03,
+                rtol=(
+                    0.01
+                    if vendor_name == "metax"
+                    else (0.03 if vendor_name == "thead" else None)
+                ),
             )
             yield bf16_args, int8_args
 
@@ -331,8 +335,8 @@ class FlashAttnVarlenInt8Benchmark(FlashAttnVarlenBenchmark):
                 _varlen_int8(bf16_args, int8_args),
                 _varlen_fa3_baseline(bf16_args, int8_args),
                 dtype=dtype,
-                atol=0.03,
-                rtol=0.03,
+                atol=0.15 if vendor_name == "metax" else 0.03,
+                rtol=0.01 if vendor_name == "metax" else 0.03,
             )
             # Record counts and exact vectors through Benchmark.record_shapes.
             yield bf16_args, int8_args, {

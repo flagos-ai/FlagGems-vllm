@@ -23,11 +23,15 @@ the large-input E4M3FN encoder. KV NoPE always uses exact FP32 rounding.
 """
 
 import functools
+import logging
 from typing import NamedTuple
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
+
 
 _DEFAULT_VECTOR_CORES = 40
 _UNIFIED_MAX_TOKENS = 64
@@ -1159,6 +1163,9 @@ def fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert(
     apply_q_norm: bool = True,
 ):
     """Apply Q norm/RoPE and KV RoPE, then store external-scale E4M3 bytes."""
+    logger.debug(
+        "GEMS_ASCEND FUSED_DEEPSEEK_V4_QNORM_ROPE_KV_ROPE_FULL_CACHE_FP8_INSERT"
+    )
     tensors = _Tensors(
         q,
         kv,

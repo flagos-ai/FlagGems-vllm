@@ -13,10 +13,13 @@
 # limitations under the License.
 
 import inspect
+import logging
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 def _detect_launch_pdl_support():
@@ -350,6 +353,7 @@ def fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert(
     cache_block_size,
     apply_q_norm=True,
 ):
+    logger.debug("GEMS FUSED_DEEPSEEK_V4_QNORM_ROPE_KV_ROPE_FULL_CACHE_FP8_INSERT")
     head_dim = 512
     rope_dim = 64
 

@@ -40,9 +40,14 @@ Output rows are unsorted and ``-1`` padding may sit anywhere; consumers treat
 each row as a set.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
+
 
 # vLLM: vllm/model_executor/layers/indexer_topk.py
 RADIX_TOPK_WORKSPACE_SIZE = 1024 * 1024
@@ -261,6 +266,7 @@ def select_candidate_blocks_cooperative(
             ``RADIX_TOPK_WORKSPACE_SIZE`` bytes (vLLM passes the workspace
             manager's buffer). Allocated when omitted.
     """
+    logger.debug("GEMS SELECT_CANDIDATE_BLOCKS_COOPERATIVE")
     _check_inputs(logits, row_ends, block_size, out)
     rows, width = logits.shape
     k = out.shape[1]
