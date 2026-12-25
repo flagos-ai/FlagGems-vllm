@@ -4558,6 +4558,29 @@ def dispatch_fused_moe_kernel(
 
 
 @triton.jit
+def _metax_bf16_down_k128(
+    a, b, c, sorted_ids, expert_ids, padded, routes, GROUP_M: tl.constexpr
+):
+    # One K tile. Swap operands so the contiguous weight rows feed the lhs.
+    pid = tl.program_id(0)
+    tile_m = pid // (16 * GROUP_M) * GROUP_M + pid % GROUP_M
+    if tile_m * 128 >= tl.load(padded):
+        return
+    tile_n = pid // GROUP_M % 16
+    expert = tl.load(expert_ids + tile_m)
+    rows = tl.load(sorted_ids + tile_m * 128 + tl.arange(0, 128))
+    cols = tile_n * 128 + tl.arange(0, 128)
+    k = tl.arange(0, 128)
+    # Padded lanes reuse the last valid input row but never write output.
+    src = tl.minimum(rows, routes - 1)
+    x = tl.load(a + src[:, None] * 128 + k[None, :])
+    w = tl.load(b + expert * 2048 * 128 + cols[:, None] * 128 + k[None, :])
+    acc = tl.trans(tl.dot(w, tl.trans(x)))
+    dst = c + rows[:, None] * 2048 + cols[None, :]
+    tl.store(dst, acc, mask=rows[:, None] < routes)
+
+
+@triton.jit
 def _metax_qwen_int8_down_kernel(
     a,
     b,
@@ -5026,6 +5049,17 @@ def _fused_experts_impl(
         # per MoE call. For small plain-half routing tables, reuse the
         # single-kernel grouped align helper instead.
         max_num_routes = 128
+        if (
+            is_plain_half_config
+            and hidden_states.dtype == torch.bfloat16
+            and _get_device_name() == "MetaX_C550"
+        ):
+            # Single-CTA alignment unrolls both route loops. Prefer the
+            # parallel sort for longer tables and preserve sparse GEMV.
+            if curr_topk_ids.numel() * SPARSITY_FACTOR > global_num_experts:
+                max_num_routes = 16
+            elif small_m_gemv_candidate and can_use_fused_silu and w2_bias is None:
+                max_num_routes = 0
         use_small_grouped_align = (
             _METAX_MOE_SMALL_ALIGN
             and is_plain_half_config
@@ -5283,32 +5317,72 @@ def _fused_experts_impl(
                 expert_map,
             )
 
-        # 7. Dispatch GEMM2
-        dispatch_fused_moe_kernel(
-            qintermediate_cache2,
-            w2,
-            gemm2_output,
-            a2q_scale,
-            w2_scale,
-            w2_zp,
-            curr_topk_weights,
-            gemm2_sorted_token_ids,
-            gemm2_expert_ids,
-            gemm2_num_tokens_post_padded,
-            not apply_router_weight_on_input and not defer_router_weight_for_sum,
-            1,
-            gemm2_config,
-            compute_type=compute_type,
-            use_fp8_w8a8=use_fp8_w8a8,
-            use_int8_w8a8=use_int8_w8a8,
-            use_int8_w8a16=use_int8_w8a16,
-            use_int4_w4a16=use_int4_w4a16,
-            per_channel_quant=per_channel_quant,
-            block_shape=block_shape,
-            B_bias=w2_bias,
-            FUSE_SILU=False,
-            gemm_stage="gemm2",
-        )
+        # 7. Dispatch GEMM2. The contiguous local K=128 down projection
+        # fits one dot and signed 32-bit offsets, including padded rows.
+        if (
+            is_plain_half_config
+            and defer_router_weight_for_sum
+            and w2_bias is None
+            and expert_map is None
+            and global_num_experts == E == 256
+            and 4096 <= tokens_in_chunk <= 32768
+            and top_k_num == 8
+            and gemm2_sorted_token_ids is not None
+            and gemm2_config["BLOCK_SIZE_M"] == 128
+            and qintermediate_cache2.dtype == w2.dtype == torch.bfloat16
+            and w2.shape == (256, 2048, 128)
+            and w2.is_contiguous()
+            and qintermediate_cache2.is_contiguous()
+            and gemm2_output.is_contiguous()
+            and _get_device_name() == "MetaX_C550"
+        ):
+            group_m = 8
+            groups = triton.cdiv(gemm2_sorted_token_ids.numel(), 128 * group_m)
+            # CommonIR layout tuning removes the blocked<->dot operand
+            # conversions on this single-K gather/store kernel.
+            down_kernel = (
+                _metax_layout_tuned_kernel(_metax_bf16_down_k128)
+                if _metax_layout_tune_available()
+                else _metax_bf16_down_k128
+            )
+            down_kernel[(groups * group_m * 16,)](
+                qintermediate_cache2,
+                w2,
+                gemm2_output,
+                gemm2_sorted_token_ids,
+                gemm2_expert_ids,
+                gemm2_num_tokens_post_padded,
+                tokens_in_chunk * top_k_num,
+                GROUP_M=group_m,
+                num_warps=4,
+                num_stages=1,
+            )
+        else:
+            dispatch_fused_moe_kernel(
+                qintermediate_cache2,
+                w2,
+                gemm2_output,
+                a2q_scale,
+                w2_scale,
+                w2_zp,
+                curr_topk_weights,
+                gemm2_sorted_token_ids,
+                gemm2_expert_ids,
+                gemm2_num_tokens_post_padded,
+                not apply_router_weight_on_input and not defer_router_weight_for_sum,
+                1,
+                gemm2_config,
+                compute_type=compute_type,
+                use_fp8_w8a8=use_fp8_w8a8,
+                use_int8_w8a8=use_int8_w8a8,
+                use_int8_w8a16=use_int8_w8a16,
+                use_int4_w4a16=use_int4_w4a16,
+                per_channel_quant=per_channel_quant,
+                block_shape=block_shape,
+                B_bias=w2_bias,
+                FUSE_SILU=False,
+                gemm_stage="gemm2",
+            )
 
         # 8. Reduce GEMM2 top-k outputs
         moe_sum(
@@ -5317,6 +5391,14 @@ def _fused_experts_impl(
             curr_topk_weights if defer_router_weight_for_sum else None,
             curr_topk_ids,
             global_num_experts,
+            full_row=bool(
+                is_plain_half_config
+                and defer_router_weight_for_sum
+                and top_k_num == 8
+                and K == 2048
+                and tokens_in_chunk >= 1024
+                and _get_device_name() == "MetaX_C550"
+            ),
         )
 
     return out_hidden_states
