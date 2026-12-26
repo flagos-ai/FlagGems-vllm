@@ -43,8 +43,11 @@ from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache_common impo
     LN2,
     LOG2E,
     PARTS,
+    choose_tail_splits,
     combine,
+    combine_bf16_flat,
     get_or_build_schedule,
+    get_partial_bf16_scratch,
     get_partial_scratch,
     sink_factor,
 )
@@ -398,6 +401,127 @@ def _attention(
             tl.store(partial_lse + slot * TOTAL_HEADS + h, log2_sum)
 
 
+@triton.jit
+def _attention_bh128_flat(
+    q,
+    cache,
+    page_stride,
+    indices,
+    partial_bf16,
+    partial_lse,
+    out,
+    lse,
+    sink,
+    scale_log2,
+    TOPK: tl.constexpr,
+    TILES: tl.constexpr,
+    PAGE_SHIFT: tl.constexpr,
+    N_FULL: tl.constexpr,
+    K_TAIL: tl.constexpr,
+    HAS_SINK: tl.constexpr,
+    POW2_SCALES: tl.constexpr,
+):
+    """Zero-spill BH=128 V32 sparse FP8 decode: loads and dequantizes each KV
+    tile once across all 128 heads with zero-scheduler inline wave-tail split."""
+    cid = tl.program_id(0)
+    if cid < N_FULL:
+        b = cid
+        lo = 0
+        hi = TILES
+        slot = -1
+    else:
+        t_idx = cid - N_FULL
+        b = N_FULL + t_idx // K_TAIL
+        sp = t_idx % K_TAIL
+        lo = (TILES * sp) // K_TAIL
+        hi = (TILES * (sp + 1)) // K_TAIL
+        slot = t_idx
+
+    h = tl.arange(0, 128)
+    nope = tl.arange(0, NOPE_DIM)
+    rope = tl.arange(0, ROPE_DIM)
+
+    q_shared = tle.gpu.local_ptr(
+        tle.gpu.alloc(
+            [128, NOPE_DIM],
+            dtype=tl.bfloat16,
+            scope=tle.gpu.smem,
+            nv_mma_shared_layout=False,
+            layout=tle.gpu.swizzled_shared_layout(
+                8, 1, 16, [1, 0], [1, 1], [1, 1], [1, 1], [1, 0]
+            ),
+        )
+    )
+    kv_shared = tle.gpu.local_ptr(
+        tle.gpu.alloc(
+            [BLOCK_N, NOPE_DIM],
+            dtype=tl.bfloat16,
+            scope=tle.gpu.smem,
+            nv_mma_shared_layout=False,
+            layout=tle.gpu.swizzled_shared_layout(
+                8, 1, 64, [1, 0], [1, 1], [1, 1], [1, 1], [1, 0]
+            ),
+        )
+    )
+    kr_shared = tle.gpu.local_ptr(
+        tle.gpu.alloc(
+            [BLOCK_N, ROPE_DIM],
+            dtype=tl.bfloat16,
+            scope=tle.gpu.smem,
+            nv_mma_shared_layout=False,
+            layout=tle.gpu.swizzled_shared_layout(
+                8, 1, 8, [1, 0], [1, 1], [1, 1], [1, 1], [1, 0]
+            ),
+        )
+    )
+    p_shared = tle.gpu.local_ptr(
+        tle.gpu.alloc([128, BLOCK_N], dtype=tl.bfloat16, scope=tle.gpu.smem)
+    )
+
+    q_row = (b.to(tl.int64) * 128 + h[:, None]) * (NOPE_DIM + ROPE_DIM)
+    tl.store(q_shared, tl.load(q + q_row + nope[None, :]))
+    qr_reg = tl.load(q + q_row + NOPE_DIM + rope[None, :])
+
+    ids = indices + b.to(tl.int64) * TOPK
+    m_i = tl.full((128,), float("-inf"), tl.float32)
+    l_i = tl.zeros((128,), tl.float32)
+    acc = tl.zeros((128, NOPE_DIM), tl.float32)
+
+    for t in range(lo, hi):
+        token, valid = _tile_tokens(t, True, ids, TOPK)
+        raw, scales, krope = _tile_bytes(token, valid, cache, page_stride, PAGE_SHIFT)
+        tl.store(kr_shared, krope)
+        tl.store(kv_shared, _dequant(raw, scales, POW2_SCALES))
+        k = tl.load(kv_shared)
+        s = tl.dot(tl.load(q_shared), tl.trans(k))
+        s = tl.dot(qr_reg, tl.trans(tl.load(kr_shared)), acc=s) * scale_log2
+        s = tl.where(valid[None, :], s, float("-inf"))
+        m_new = tl.maximum(m_i, tl.max(s, 1))
+        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
+        p = tl.exp2(s - m_safe[:, None])
+        alpha = tl.exp2(m_i - m_safe)
+        l_i = l_i * alpha + tl.sum(p, 1)
+        tl.store(p_shared, p.to(tl.bfloat16))
+        acc = acc * alpha[:, None] + tl.dot(tl.load(p_shared), tl.load(kv_shared))
+        m_i = m_new
+
+    nonempty = l_i > 0
+    result = acc * tl.where(nonempty, 1.0 / l_i, 0.0)[:, None]
+    log2_sum = tl.where(nonempty, m_i + tl.log2(l_i), float("-inf"))
+    rows = h[:, None].to(tl.int64) * NOPE_DIM + nope[None, :]
+    if slot < 0:
+        natural = tl.where(nonempty, log2_sum * LN2, float("inf"))
+        if HAS_SINK:
+            result *= sink_factor(sink, h, natural)[:, None]
+        tl.store(lse + b.to(tl.int64) * 128 + h, natural)
+        out_ptrs = out + b.to(tl.int64) * 128 * NOPE_DIM + rows
+    else:
+        tl.store(partial_lse + slot.to(tl.int64) * 128 + h, log2_sum)
+        out_ptrs = partial_bf16 + slot.to(tl.int64) * 128 * NOPE_DIM + rows
+    # Unified BF16 store lets Triton reuse kv_shared for layout conversion (238 KB <= 256 KB).
+    tl.store(out_ptrs, result.to(tl.bfloat16))
+
+
 def can_use_v32_thead(q, kv, indices, out, lse, topk_length=None):
     """Whether this path can serve the call, the device aside (the dispatcher
     in flash_mla_with_kvcache.py checks that); callers fall back if not."""
@@ -472,11 +596,65 @@ def sparse_decode_v32_thead(
     """
     batch = q.shape[0]
     total_heads = q.shape[2]
-    head_groups = total_heads // HEADS.value
-    parts = max(1, PARTS // head_groups)
     topk = indices.shape[-1]
     tiles = topk // BLOCK_N.value
     kv = kv.view(torch.uint8)
+    sink = attn_sink if attn_sink is not None else lse
+
+    if total_heads == 128:
+        rem = batch % PARTS
+        k_tail = choose_tail_splits(rem, tiles, PARTS) if rem != 0 else 1
+        n_full = batch if k_tail == 1 else (batch - rem)
+        rem_use = batch - n_full
+        if rem_use > 0:
+            part_out, part_lse = get_partial_bf16_scratch(
+                q.device, rem_use * k_tail, 128
+            )
+        else:
+            part_out, part_lse = out, lse
+        _attention_bh128_flat[(n_full + rem_use * k_tail,)](
+            q,
+            kv,
+            kv.stride(0),
+            indices,
+            part_out,
+            part_lse,
+            out,
+            lse,
+            sink,
+            sm_scale * LOG2E,
+            topk,
+            tiles,
+            kv.shape[1].bit_length() - 1,
+            n_full,
+            k_tail,
+            attn_sink is not None,
+            pow2_kv_scales,
+            num_warps=16,
+            num_stages=1,
+        )
+        if rem_use > 0:
+            combine_bf16_flat[(rem_use, 128 // 4)](
+                part_out,
+                part_lse,
+                sink,
+                out,
+                lse,
+                128 * NOPE_DIM.value,
+                NOPE_DIM.value,
+                128,
+                1,
+                n_full,
+                k_tail,
+                128,
+                attn_sink is not None,
+                4,
+                num_warps=COMBINE_WARPS,
+            )
+        return
+
+    head_groups = total_heads // HEADS.value
+    parts = max(1, PARTS // head_groups)
     metadata, split_table = get_or_build_schedule(
         sched_meta,
         q.device,
@@ -508,7 +686,6 @@ def sparse_decode_v32_thead(
     else:
         # Each partition writes at most two split boundary requests (first/last).
         partial, partial_lse = get_partial_scratch(q.device, 2 * parts, total_heads)
-    sink = attn_sink if attn_sink is not None else lse
     _attention[(parts * head_groups,)](
         q,
         kv,

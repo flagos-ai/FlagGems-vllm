@@ -49,7 +49,10 @@ from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache_common impo
     COMBINE_HEADS,
     COMBINE_WARPS,
     PARTS,
+    choose_tail_splits,
     combine,
+    combine_bf16_flat,
+    get_partial_bf16_scratch,
     get_partial_scratch,
 )
 from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache_model1 import (
@@ -333,6 +336,198 @@ def _dense_bf16_tle_kernel(
         tl.store(PartLSE + slot.to(tl.int64) * TOTAL_HEADS + h, log2_sum)
 
 
+@triton.jit
+def _dense_bf16_bh128_flat_kernel(
+    Q,
+    KV,
+    Table,
+    Seqlens,
+    PartOut,
+    PartLSE,
+    Out,
+    LSE,
+    q_s0,
+    q_s2,
+    kv_s0,
+    kv_s1,
+    bt_s0,
+    o_s0,
+    o_s2,
+    lse_s0,
+    lse_s1,
+    scale_log2,
+    N_FULL: tl.constexpr,
+    K_TAIL: tl.constexpr,
+):
+    """Zero-spill BH=128 dense BF16 decode with register-prefetched KV, swizzled
+    QR/KR SMEM, peeled tail page, and zero-scheduler inline wave-tail split."""
+    cid = tl.program_id(0)
+    if cid < N_FULL:
+        b = cid
+        seqlen = tl.load(Seqlens + b)
+        lo = 0
+        hi = (seqlen + 63) // 64
+        slot = -1
+    else:
+        t_idx = cid - N_FULL
+        b = N_FULL + t_idx // K_TAIL
+        sp = t_idx % K_TAIL
+        seqlen = tl.load(Seqlens + b)
+        nt = (seqlen + 63) // 64
+        lo = (nt * sp) // K_TAIL
+        hi = (nt * (sp + 1)) // K_TAIL
+        slot = t_idx
+
+    h = tl.arange(0, 128)
+    d512 = tl.arange(0, 512)
+    d64 = tl.arange(0, 64)
+    rows = tl.arange(0, 64)
+
+    if lo >= hi:
+        if slot < 0:
+            tl.store(
+                Out
+                + b.to(tl.int64) * o_s0
+                + h[:, None].to(tl.int64) * o_s2
+                + d512[None, :],
+                tl.zeros([128, 512], dtype=tl.bfloat16),
+            )
+            tl.store(
+                LSE + b.to(tl.int64) * lse_s0 + h.to(tl.int64) * lse_s1,
+                tl.full([128], float("inf"), dtype=tl.float32),
+            )
+        else:
+            tl.store(
+                PartLSE + slot.to(tl.int64) * 128 + h,
+                tl.full([128], float("-inf"), dtype=tl.float32),
+            )
+        return
+
+    q_base = Q + b.to(tl.int64) * q_s0 + h[:, None].to(tl.int64) * q_s2
+    q_sm = tle.gpu.local_ptr(
+        tle.gpu.alloc(
+            [128, 512],
+            dtype=tl.bfloat16,
+            scope=tle.gpu.smem,
+            nv_mma_shared_layout=False,
+            layout=_sw_bf16_2d(32),
+        )
+    )
+    kv_sm = tle.gpu.local_ptr(
+        tle.gpu.alloc(
+            [64, 512],
+            dtype=tl.bfloat16,
+            scope=tle.gpu.smem,
+            nv_mma_shared_layout=False,
+            layout=_sw_bf16_2d(32),
+        )
+    )
+    qr_sm = tle.gpu.local_ptr(
+        tle.gpu.alloc(
+            [128, 64],
+            dtype=tl.bfloat16,
+            scope=tle.gpu.smem,
+            nv_mma_shared_layout=False,
+            layout=_sw_bf16_2d(8),
+        )
+    )
+    kr_sm = tle.gpu.local_ptr(
+        tle.gpu.alloc(
+            [64, 64],
+            dtype=tl.bfloat16,
+            scope=tle.gpu.smem,
+            nv_mma_shared_layout=False,
+            layout=_sw_bf16_2d(8),
+        )
+    )
+    p_sm = tle.gpu.local_ptr(
+        tle.gpu.alloc([128, 64], dtype=tl.bfloat16, scope=tle.gpu.smem)
+    )
+
+    tl.store(q_sm, tl.load(q_base + d512[None, :]))
+    tl.store(qr_sm, tl.load(q_base + 512 + d64[None, :]))
+
+    n_full_pages = seqlen // 64
+    full_hi = tl.minimum(hi, n_full_pages)
+    bt_base = Table + b.to(tl.int64) * bt_s0
+
+    m_i = tl.full([128], -float("inf"), dtype=tl.float32)
+    l_i = tl.zeros([128], dtype=tl.float32)
+    acc = tl.zeros([128, 512], dtype=tl.float32)
+
+    if lo < full_hi:
+        p0 = tl.load(bt_base + lo).to(tl.int64)
+        base0 = KV + p0 * kv_s0 + rows[:, None] * kv_s1
+        kv_c = tl.load(base0 + d512[None, :])
+        kr_c = tl.load(base0 + 512 + d64[None, :])
+        for step in range(lo, full_hi):
+            if step + 1 < full_hi:
+                pn = tl.load(bt_base + step + 1).to(tl.int64)
+                basen = KV + pn * kv_s0 + rows[:, None] * kv_s1
+                kv_n = tl.load(basen + d512[None, :])
+                kr_n = tl.load(basen + 512 + d64[None, :])
+            else:
+                kv_n = kv_c
+                kr_n = kr_c
+            tl.store(kv_sm, kv_c)
+            tl.store(kr_sm, kr_c)
+            k_s = tl.load(kv_sm)
+            s = tl.dot(tl.load(q_sm), tl.trans(k_s))
+            s = tl.dot(tl.load(qr_sm), tl.trans(tl.load(kr_sm)), s) * scale_log2
+            m_new = tl.maximum(m_i, tl.max(s, axis=1))
+            m_safe = tl.where(m_new == -float("inf"), 0.0, m_new)
+            p = tl.exp2(s - m_safe[:, None])
+            alpha = tl.exp2(m_i - m_safe)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            tl.store(p_sm, p.to(tl.bfloat16))
+            acc = acc * alpha[:, None] + tl.dot(tl.load(p_sm), tl.load(kv_sm))
+            m_i = m_new
+            kv_c = kv_n
+            kr_c = kr_n
+
+    if full_hi < hi:
+        pt = tl.load(bt_base + full_hi).to(tl.int64)
+        baset = KV + pt * kv_s0 + rows[:, None] * kv_s1
+        vmask = (full_hi * 64 + rows) < seqlen
+        tl.store(kv_sm, tl.load(baset + d512[None, :], mask=vmask[:, None], other=0.0))
+        tl.store(
+            kr_sm, tl.load(baset + 512 + d64[None, :], mask=vmask[:, None], other=0.0)
+        )
+        k_s = tl.load(kv_sm)
+        s = tl.dot(tl.load(q_sm), tl.trans(k_s))
+        s = tl.dot(tl.load(qr_sm), tl.trans(tl.load(kr_sm)), s) * scale_log2
+        s = tl.where(vmask[None, :], s, -float("inf"))
+        m_new = tl.maximum(m_i, tl.max(s, axis=1))
+        m_safe = tl.where(m_new == -float("inf"), 0.0, m_new)
+        p = tl.exp2(s - m_safe[:, None])
+        alpha = tl.exp2(m_i - m_safe)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        tl.store(p_sm, p.to(tl.bfloat16))
+        acc = acc * alpha[:, None] + tl.dot(tl.load(p_sm), tl.load(kv_sm))
+        m_i = m_new
+
+    nonempty = l_i > 0.0
+    inv = tl.where(nonempty, 1.0 / l_i, 0.0)
+    res_bf16 = (acc * inv[:, None]).to(tl.bfloat16)
+    if slot < 0:
+        natural = tl.where(nonempty, (m_i + tl.log2(l_i)) * LN2, float("inf"))
+        tl.store(LSE + b.to(tl.int64) * lse_s0 + h.to(tl.int64) * lse_s1, natural)
+        out_ptrs = (
+            Out + b.to(tl.int64) * o_s0 + h[:, None].to(tl.int64) * o_s2 + d512[None, :]
+        )
+    else:
+        log2_sum = tl.where(nonempty, m_i + tl.log2(l_i), float("-inf"))
+        tl.store(PartLSE + slot.to(tl.int64) * 128 + h, log2_sum)
+        out_ptrs = (
+            PartOut
+            + slot.to(tl.int64) * 128 * 512
+            + h[:, None].to(tl.int64) * 512
+            + d512[None, :]
+        )
+    # Unified BF16 store lets Triton reuse kv_sm for layout conversion (238 KB <= 256 KB).
+    tl.store(out_ptrs, res_bf16)
+
+
 def _can_use_dense_bf16_thead(
     q,
     k_cache,
@@ -383,6 +578,62 @@ def _can_use_dense_bf16_thead(
 
 def _launch_dense_bf16_thead(q, k_cache, block_table, cache_seqlens, out, lse, scale):
     batch, _, h_q, _ = q.shape
+    if h_q == 128:
+        rem = batch % PARTS
+        max_tiles = max(1, block_table.shape[1])
+        k_tail = choose_tail_splits(rem, max_tiles, PARTS) if rem != 0 else 1
+        n_full = batch if k_tail == 1 else (batch - rem)
+        rem_use = batch - n_full
+        if rem_use > 0:
+            part_out, part_lse = get_partial_bf16_scratch(
+                q.device, rem_use * k_tail, 128
+            )
+        else:
+            part_out, part_lse = out, lse
+        _dense_bf16_bh128_flat_kernel[(n_full + rem_use * k_tail,)](
+            q,
+            k_cache,
+            block_table,
+            cache_seqlens,
+            part_out,
+            part_lse,
+            out,
+            lse,
+            q.stride(0),
+            q.stride(2),
+            k_cache.stride(0),
+            k_cache.stride(1),
+            block_table.stride(0),
+            out.stride(0),
+            out.stride(2),
+            lse.stride(0),
+            lse.stride(1),
+            float(scale * LOG2E),
+            n_full,
+            k_tail,
+            num_warps=16,
+            num_stages=1,
+        )
+        if rem_use > 0:
+            combine_bf16_flat[(rem_use, 128 // 4)](
+                part_out,
+                part_lse,
+                lse,
+                out,
+                lse,
+                out.stride(0),
+                out.stride(2),
+                lse.stride(0),
+                lse.stride(1),
+                n_full,
+                k_tail,
+                128,
+                False,
+                4,
+                num_warps=COMBINE_WARPS,
+            )
+        return
+
     bh = 128 if h_q % 128 == 0 else 64
     nw = 16 if bh == 128 else 8
     conc_slots = PARTS if bh == 128 else 2 * PARTS
