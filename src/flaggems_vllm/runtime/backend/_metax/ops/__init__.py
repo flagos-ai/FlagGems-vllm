@@ -43,6 +43,7 @@ from flaggems_vllm.runtime.backend._metax.ops.cooperative_topk import cooperativ
 from flaggems_vllm.runtime.backend._metax.ops.cp_gather_indexer_k_quant_cache import (
     cp_gather_indexer_k_quant_cache,
 )
+from flaggems_vllm.runtime.backend._metax.ops.cutlass_scaled_mm import cutlass_scaled_mm
 from flaggems_vllm.runtime.backend._metax.ops.deep_gemm_fp8_o_proj import (
     deep_gemm_fp8_o_proj,
 )
@@ -188,6 +189,7 @@ __all__ = [
     "compute_topk_scores",
     "cooperative_topk",
     "cp_gather_indexer_k_quant_cache",
+    "cutlass_scaled_mm",
     "deep_gemm_fp8_o_proj",
     "dsv41_o_proj",
     "flash_mla_sparse_fwd",

@@ -253,3 +253,54 @@ def test_cutlass_scaled_mm(p):
         rtol, atol = 5e-1, 1.5e-1
 
     torch.testing.assert_close(c, output_ref, rtol=rtol, atol=atol)
+
+
+@pytest.mark.cutlass_scaled_mm
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX C550 required")
+@pytest.mark.parametrize(
+    "m,k,n",
+    [(512, 1536, 8192), (1024, 384, 7168), (1024, 2048, 7168), (1024, 7168, 2048)],
+)
+def test_metax_int8_projection(m, k, n):
+    device = flaggems_vllm.device
+    if torch.cuda.get_device_name(device) != "MetaX C550":
+        pytest.skip("Requires C550")
+    gen = torch.Generator().manual_seed(813)
+    a = torch.randint(-128, 128, (m, k), generator=gen, dtype=torch.int8)
+    w = torch.randint(-128, 128, (n, k), generator=gen, dtype=torch.int8)
+    sa = torch.rand((m, 1), generator=gen) * 0.01
+    sb = torch.rand((n, 1), generator=gen) * 0.01
+    sa[0] = 0
+    sb[-1] = 0
+    # Exact integer sums before the two FP32 scale operations.
+    expected = ((a.double() @ w.double().t()).float() * sa * sb.t()).bfloat16()
+    storage = torch.full((m + 2, n), torch.nan, device=device, dtype=torch.bfloat16)
+    out = storage[1:-1]
+    result = flaggems_vllm.cutlass_scaled_mm(
+        out, a.to(device), w.to(device).t(), sa.to(device), sb.to(device)
+    )
+    assert result is None
+    torch.testing.assert_close(out.cpu(), expected, atol=0, rtol=0)
+    assert torch.isnan(storage[0].cpu()).all()
+    assert torch.isnan(storage[-1].cpu()).all()
+
+
+@pytest.mark.cutlass_scaled_mm
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX C550 required")
+def test_metax_int8_projection_fallback(monkeypatch):
+    from inspect import getmodule
+
+    fn = flaggems_vllm.cutlass_scaled_mm
+    backend = getmodule(fn)
+    calls = []
+    monkeypatch.setattr(backend, "_generic", lambda *args: calls.append(args))
+    dev = flaggems_vllm.device
+    a = torch.empty((1024, 384), device=dev, dtype=torch.int8)
+    b = torch.empty((7168, 384), device=dev, dtype=torch.int8).t()
+    out = torch.empty((1024, 7168), device=dev, dtype=torch.bfloat16)
+    sa = torch.ones((1024,), device=dev)
+    sb = torch.ones((7168,), device=dev)
+    fn(out, a, b, sa, sb, bias=sb)
+    fn(out[:-1], a[:-1], b, sa[:-1], sb)
+    fn(out, a, b, sa[:1], sb)
+    assert len(calls) == 3
