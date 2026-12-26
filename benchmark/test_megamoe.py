@@ -22,6 +22,9 @@ expert compute, and the final combine inside the measured operator boundary.
 Ascend times the complete BF16 call with a synchronized host clock or ACL Graph
 replay with device events.
 
+Run the MThreads path with ``python benchmark/test_megamoe.py mthreads --help``.
+Use ``--verify-replay`` for untimed MUSA graph and context checks.
+
 Run the Hygon path with ``torchrun --module``::
 
     DUSHMEM_REMOTE_TRANSPORT=none PYTHONPATH=src:. \
@@ -47,6 +50,7 @@ is advanced on the host for every MegaMoE collective launch.
 from __future__ import annotations
 
 import argparse
+import csv
 import ctypes
 import hashlib
 import json
@@ -64,6 +68,555 @@ from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Callable
+
+
+def _mthreads_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(8 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+_MTHREADS_REPO_ROOT = Path(__file__).resolve().parent.parent
+_MTHREADS_SOURCE = _MTHREADS_REPO_ROOT / "src" / "flaggems_vllm"
+MTHREADS_FULL_TOKENS = (
+    1,
+    2,
+    4,
+    8,
+    16,
+    *range(24, 257, 8),
+    *range(272, 513, 16),
+    2048,
+    16384,
+)
+_MTHREADS_KERNEL = "abivalidwide"
+_MTHREADS_INPUT_NAMES = {2: "np2-perrank16384", 4: "np4-perrank16384", 8: "np8"}
+_MTHREADS_INPUT_ROOT = Path("/data/qwen36_fp8_inputs")
+_MTHREADS_MODEL = Path("/data/Qwen3.6-35B-A3B-FP8")
+
+
+def _write_mthreads_json(path, obj):
+    temp = path.with_suffix(".pending")
+    temp.write_text(json.dumps(obj, indent=2, allow_nan=False) + "\n")
+    temp.replace(path)
+
+
+def _mthreads_int_list(value):
+    try:
+        return [int(item) for item in value.split(",")]
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected comma-separated integers") from exc
+
+
+def _parse_mthreads_args(argv):
+    parser = argparse.ArgumentParser(
+        description="MThreads MegaMoE correctness, timing and native vLLM comparison.",
+        prog="test_megamoe.py mthreads",
+    )
+    parser.add_argument(
+        "--devices",
+        required=True,
+        type=_mthreads_int_list,
+        help="2, 4 or 8 distinct physical MUSA device IDs",
+    )
+    shapes = parser.add_mutually_exclusive_group()
+    shapes.add_argument(
+        "--tokens",
+        type=_mthreads_int_list,
+        help="tokens per rank, comma-separated (default: 16)",
+    )
+    shapes.add_argument(
+        "--full53", action="store_true", help="run the frozen 53-shape suite"
+    )
+    parser.add_argument(
+        "--mode", choices=("correctness", "performance", "compare"), default="compare"
+    )
+    parser.add_argument(
+        "--candidate",
+        choices=(_MTHREADS_KERNEL,),
+        default=_MTHREADS_KERNEL,
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument("--warmup", type=int, default=20)
+    parser.add_argument("--iterations", type=int, default=100)
+    parser.add_argument("--repeats", type=int, default=1)
+    parser.add_argument("--verify-replay", action="store_true")
+    parser.add_argument("--transport", choices=("ipc", "mtshmem"), default="ipc")
+    parser.add_argument(
+        "--model-dir",
+        type=Path,
+        default=os.getenv("MEGAMOE_MODEL_DIR", _MTHREADS_MODEL),
+    )
+    parser.add_argument(
+        "--input-root",
+        type=Path,
+        default=os.getenv("MEGAMOE_INPUT_ROOT", _MTHREADS_INPUT_ROOT),
+    )
+    parser.add_argument(
+        "--input-dir",
+        type=Path,
+        help="override the frozen dataset directory for this EP size",
+    )
+    parser.add_argument("--baseline-runtime", type=Path, default=None)
+    parser.add_argument(
+        "--mtshmem-shim",
+        type=Path,
+        default=os.getenv("MEGAMOE_TEST_SHIM", "libmtshmem_host_shim.so"),
+    )
+    parser.add_argument(
+        "--mtshmem-launcher",
+        type=Path,
+        default=Path("/usr/local/mtshmem/bin/nvshmrun.hydra"),
+    )
+    parser.add_argument(
+        "--timeout", type=float, default=1800, help="seconds per distributed launch"
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        required=True,
+        help="new output directory for results and raw samples",
+    )
+    args = parser.parse_args(argv)
+    if (
+        len(args.devices) not in _MTHREADS_INPUT_NAMES
+        or len(set(args.devices)) != len(args.devices)
+        or min(args.devices) < 0
+    ):
+        parser.error(
+            "--devices requires 2, 4 or 8 distinct nonnegative physical device IDs"
+        )
+    args.tokens = list(MTHREADS_FULL_TOKENS) if args.full53 else (args.tokens or [16])
+    if len(set(args.tokens)) != len(args.tokens) or not all(
+        1 <= t <= 16384 for t in args.tokens
+    ):
+        parser.error("--tokens must be distinct integers from 1 to 16384")
+    if (
+        min(args.warmup, args.iterations, args.repeats) < 1
+        or not math.isfinite(args.timeout)
+        or args.timeout <= 0
+    ):
+        parser.error("warmup, iterations, repeats and timeout must be positive")
+    if args.baseline_runtime is not None:
+        args.baseline_runtime = args.baseline_runtime.resolve()
+    args.world = len(args.devices)
+    if args.input_dir is None:
+        args.input_dir = (
+            args.input_root
+            / f"qwen36-35b-a3b-layer0-real-fp8-{_MTHREADS_INPUT_NAMES[args.world]}"
+        )
+    args.shared_path = args.input_dir / "shared.pt"
+    args.weights_path = args.model_dir / "layers-0.safetensors"
+    args.runtime_library = "libmusart.so"
+    return args
+
+
+def _summarize_mthreads_events(rank_samples, world, iterations):
+    if (
+        len(rank_samples) != world
+        or any(len(samples) != iterations for samples in rank_samples)
+        or not all(
+            math.isfinite(x) and x > 0 for samples in rank_samples for x in samples
+        )
+    ):
+        raise ValueError(
+            "expected positive finite event samples from every rank and iteration"
+        )
+    maxima = [max(sample) for sample in zip(*rank_samples)]
+    return {
+        "rank_events_us": rank_samples,
+        "iteration_max_rank_event_us": maxima,
+        "event_mean_us": statistics.fmean(maxima),
+    }
+
+
+def _launch_mthreads_processes(command, env, log_path, timeout):
+    with log_path.open("w") as log, subprocess.Popen(
+        command,
+        cwd=_MTHREADS_REPO_ROOT,
+        env=env,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    ) as child:
+        try:
+            status = child.wait(timeout=timeout)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait()
+            raise
+        if status:
+            raise RuntimeError(f"distributed launch exited {status}; see {log_path}")
+
+
+def _mthreads_candidate_worker(job_path):
+    job = json.loads(Path(job_path).read_text())
+    if job["candidate"] != _MTHREADS_KERNEL:
+        raise ValueError(f"expected {_MTHREADS_KERNEL} for every MThreads rank")
+    ipc = job["transport"] == "ipc"
+    if ipc:
+        rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
+    else:
+        rank = int(
+            os.environ.get("PMI_RANK", os.environ.get("OMPI_COMM_WORLD_RANK", "-1"))
+        )
+        world = int(
+            os.environ.get("PMI_SIZE", os.environ.get("OMPI_COMM_WORLD_SIZE", "0"))
+        )
+    if world != len(job["devices"]) or not 0 <= rank < world:
+        raise RuntimeError("Rank layout differs from the benchmark request")
+    device = job["devices"][rank]
+    os.environ.setdefault(
+        "TRITON_CACHE_DIR", str(Path(job_path).parent / "triton-cache" / f"rank{rank}")
+    )
+    device_runtime = ctypes.CDLL(job["runtime_library"], mode=ctypes.RTLD_GLOBAL)
+    if device_runtime.musaSetDevice(device) != 0:
+        raise RuntimeError(f"musaSetDevice failed for physical device {device}")
+    if not ipc:
+        lib = ctypes.CDLL(job["shim"], mode=ctypes.RTLD_GLOBAL)
+        # Match the audited MPI worker: initialize the shim before importing Torch.
+        lib.probe_nvshmem_init.restype = None
+        lib.probe_nvshmem_init()
+    sys.path.insert(0, str(_MTHREADS_SOURCE.parent))
+    import torch
+    import torch_musa
+
+    import flaggems_vllm
+    from flaggems_vllm.testing import megamoe as support
+
+    torch.set_num_threads(2)
+    torch.musa.set_device(device)
+    runtime = (
+        support.MusaIpcRuntime(device_runtime, rank, world, device)
+        if ipc
+        else support.MtshmemRuntime(lib, rank, world, device)
+    )
+    try:
+        if not ipc and (lib.probe_nvshmem_my_pe(), lib.probe_nvshmem_n_pes()) != (
+            rank,
+            world,
+        ):
+            raise RuntimeError("MT-SHMEM initialized an unexpected rank")
+        case = support.load_case(
+            job["shared"], job["weights"], rank, world, job["tokens"]
+        )
+        fixture = support.make_mthreads_context(runtime, case)
+        args = (*fixture["inputs"], fixture["context"], fixture["output"])
+        path = support.prepare_mthreads_candidate(*args)
+        for _ in range(job["checks"]):
+            fixture["symmetric"]["partial"].fill_(float("nan"))
+            torch.musa.synchronize()
+            runtime.barrier()
+            flaggems_vllm.megamoe_fp8(*args)
+            torch.musa.synchronize()
+            runtime.barrier()
+            correctness = support.assert_accuracy(case, fixture, rank, world)
+        if job["verify_replay"]:
+            support.verify_mthreads_replay(runtime, case, fixture)
+            correctness["graph_replays"] = 13
+        samples = []
+        if job["mode"] != "correctness":
+            for _ in range(job["warmup"]):
+                runtime.barrier()
+                flaggems_vllm.megamoe_fp8(*args)
+                torch.musa.synchronize()
+            for _ in range(job["iterations"]):
+                start, end = (torch.musa.Event(enable_timing=True) for _ in range(2))
+                runtime.barrier()
+                start.record()
+                flaggems_vllm.megamoe_fp8(*args)
+                end.record()
+                end.synchronize()
+                samples.append(start.elapsed_time(end) * 1000)
+            runtime.barrier()
+            support.assert_accuracy(case, fixture, rank, world)
+        _write_mthreads_json(
+            Path(job_path).parent / f"rank-{rank}.json",
+            {
+                "rank": rank,
+                "world": world,
+                "device": device,
+                "tokens": job["tokens"],
+                "candidate": _MTHREADS_KERNEL,
+                "source": str(path),
+                "source_sha256": _mthreads_sha256(path),
+                "torch_version": torch.__version__,
+                "torch_musa_version": getattr(torch_musa, "__version__", None),
+                "correctness": correctness,
+                "events_us": samples,
+            },
+        )
+    finally:
+        runtime.close()
+
+
+def _run_mthreads_candidate(args, directory, tokens, *, checks=1):
+    directory.mkdir()
+    job = directory / "job.json"
+    _write_mthreads_json(
+        job,
+        {
+            "mode": args.mode,
+            "tokens": tokens,
+            "devices": args.devices,
+            "candidate": _MTHREADS_KERNEL,
+            "warmup": args.warmup,
+            "iterations": args.iterations,
+            "transport": args.transport,
+            "shim": str(args.mtshmem_shim),
+            "shared": str(args.shared_path),
+            "weights": str(args.weights_path),
+            "runtime_library": args.runtime_library,
+            "checks": checks,
+            "verify_replay": args.verify_replay,
+        },
+    )
+    env = os.environ.copy()
+    env.pop("MUSA_VISIBLE_DEVICES", None)
+    env.update(TMPDIR="/tmp", PYTHONDONTWRITEBYTECODE="1")
+    worker = [str(Path(__file__).resolve()), "_candidate-worker", str(job)]
+    if args.transport == "ipc":
+        command = [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            "--standalone",
+            f"--nproc-per-node={args.world}",
+            *worker,
+        ]
+    else:
+        env.update(
+            LD_LIBRARY_PATH="/usr/local/mtshmem/lib:/usr/local/musa/lib:"
+            + env.get("LD_LIBRARY_PATH", ""),
+            NVSHMEM_REMOTE_TRANSPORT="none",
+        )
+        command = [
+            str(args.mtshmem_launcher),
+            "-launcher",
+            "fork",
+            "-np",
+            str(args.world),
+            sys.executable,
+            "-B",
+            "-u",
+            *worker,
+        ]
+    _launch_mthreads_processes(command, env, directory / "run.log", args.timeout)
+    raw = [directory / f"rank-{rank}.json" for rank in range(args.world)]
+    ranks = [json.loads(path.read_text()) for path in raw]
+    expected = _MTHREADS_SOURCE / "runtime/backend/_mthreads/mega/megamoe/kernel.py"
+    digest = _mthreads_sha256(expected)
+    for rank, row in enumerate(ranks):
+        if (
+            (
+                row["rank"],
+                row["world"],
+                row["device"],
+                row["tokens"],
+                row["source_sha256"],
+            )
+            != (rank, args.world, args.devices[rank], tokens, digest)
+            or Path(row["source"]) != expected.resolve()
+            or row["correctness"]["status"] != "PASS"
+        ):
+            raise RuntimeError(f"candidate rank result failed validation: {raw[rank]}")
+    report = {
+        "correctness": [row["correctness"] for row in ranks],
+        "raw": [str(path) for path in raw],
+    }
+    if args.mode != "correctness":
+        report.update(
+            _summarize_mthreads_events(
+                [row["events_us"] for row in ranks], args.world, args.iterations
+            )
+        )
+    return report
+
+
+def _run_mthreads_baseline(args, directory, tokens):
+    directory.mkdir()
+    raw = directory / "result.json"
+    env = os.environ.copy()
+    python = sys.executable
+    if args.baseline_runtime is not None:
+        env.update(json.loads((args.baseline_runtime / "launch-env.json").read_text()))
+        python = str(args.baseline_runtime / "venv/bin/python")
+    env.update(
+        MUSA_VISIBLE_DEVICES=",".join(map(str, args.devices)),
+        TMPDIR="/tmp",
+        PYTHONDONTWRITEBYTECODE="1",
+    )
+    program = _MTHREADS_REPO_ROOT / "baseline/megamoe_fp8_mthreads.py"
+    command = [
+        python,
+        "-B",
+        "-m",
+        "torch.distributed.run",
+        "--standalone",
+        f"--nproc-per-node={args.world}",
+        str(program),
+        "--model-dir",
+        str(args.model_dir),
+        "--input-dir",
+        str(args.input_dir),
+        "--tokens",
+        str(tokens),
+        "--warmup",
+        str(args.warmup),
+        "--iters",
+        str(args.iterations),
+        "--output",
+        str(raw),
+    ]
+    _launch_mthreads_processes(command, env, directory / "run.log", args.timeout)
+    data = json.loads(raw.read_text())
+    (point,) = data["results"]
+    if (
+        point["world"],
+        point["tokens"],
+        point["warmup"],
+        point["samples"],
+        point["finite"],
+    ) != (args.world, tokens, args.warmup, args.iterations, True):
+        raise RuntimeError(f"native vLLM result failed validation: {raw}")
+    events = [[event[3] * 1000 for event in rank] for rank in point["rank_samples_ms"]]
+    report = _summarize_mthreads_events(events, args.world, args.iterations)
+    if report["iteration_max_rank_event_us"] != [
+        event * 1000 for event in point["iteration_max_rank_event_ms"]
+    ]:
+        raise RuntimeError(f"native vLLM event aggregation mismatch: {raw}")
+    return {
+        **report,
+        "raw": str(raw),
+        "effective_tokens_per_rank": point["padded_tokens"],
+        "metadata": data["metadata"],
+        "source_sha256": _mthreads_sha256(program),
+    }
+
+
+def _mthreads_trial_order(mode, trial):
+    if mode != "compare":
+        return ("megamoe",)
+    return ("megamoe", "vllm") if trial % 2 == 0 else ("vllm", "megamoe")
+
+
+def _benchmark_mthreads(args):
+    for name in (
+        "input_dir",
+        "model_dir",
+        "mtshmem_shim",
+        "mtshmem_launcher",
+        "shared_path",
+        "weights_path",
+        "output_dir",
+    ):
+        setattr(args, name, getattr(args, name).resolve())
+    args.output_dir.mkdir(parents=True)
+    report = {
+        "schema_version": 1,
+        "backend": "mthreads",
+        "transport": args.transport,
+        "verify_replay": args.verify_replay,
+        "mode": args.mode,
+        "np": args.world,
+        "physical_devices": args.devices,
+        "candidate": _MTHREADS_KERNEL,
+        "tokens_per_rank": args.tokens,
+        "model_dir": str(args.model_dir),
+        "frozen_input_dir": str(args.input_dir),
+        "warmup": args.warmup,
+        "iterations": args.iterations,
+        "repeats": args.repeats,
+        "megamoe_statistic": "mean",
+        "baseline_statistic": "mean",
+        "point_timing": "device event around full expert-parallel MoE; reduce rank maxima per iteration",
+        "rows": [],
+    }
+    _write_mthreads_json(args.output_dir / "summary.json", report)
+    for tokens in args.tokens:
+        trials = []
+        for trial in range(args.repeats):
+            row = {
+                "repeat": trial + 1,
+                "order": _mthreads_trial_order(args.mode, trial),
+            }
+            for name in row["order"]:
+                directory = args.output_dir / f"t{tokens}-repeat{trial + 1}-{name}"
+                launch = (
+                    _run_mthreads_candidate
+                    if name == "megamoe"
+                    else _run_mthreads_baseline
+                )
+                row[name] = launch(args, directory, tokens)
+            trials.append(row)
+        point = {
+            "tokens_per_rank": tokens,
+            "megamoe_correctness": "PASS",
+            "trials": trials,
+        }
+        if args.mode != "correctness":
+            point["megamoe_us"] = statistics.fmean(
+                t["megamoe"]["event_mean_us"] for t in trials
+            )
+        if args.mode == "compare":
+            effective = {t["vllm"]["effective_tokens_per_rank"] for t in trials}
+            (point["vllm_effective_tokens_per_rank"],) = effective
+            point["vllm_us"] = statistics.fmean(
+                t["vllm"]["event_mean_us"] for t in trials
+            )
+            point["speedup"] = point["vllm_us"] / point["megamoe_us"]
+        report["rows"].append(point)
+        _write_mthreads_json(args.output_dir / "summary.json", report)
+        print(
+            json.dumps({key: value for key, value in point.items() if key != "trials"}),
+            flush=True,
+        )
+    if args.mode != "correctness":
+        keys = ["tokens_per_rank", "megamoe_us"]
+        if args.mode == "compare":
+            keys.extend(("vllm_us", "speedup"))
+        with (args.output_dir / "points.csv").open("w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=keys)
+            writer.writeheader()
+            writer.writerows({key: row[key] for key in keys} for row in report["rows"])
+        report["across_shapes"] = {
+            "shape_count": len(report["rows"]),
+            "megamoe_mean_us": statistics.fmean(
+                row["megamoe_us"] for row in report["rows"]
+            ),
+        }
+        if args.mode == "compare":
+            ratios = [row["speedup"] for row in report["rows"]]
+            vllm_mean = statistics.fmean(row["vllm_us"] for row in report["rows"])
+            report["across_shapes"].update(
+                vllm_mean_us=vllm_mean,
+                speedup_min=min(ratios),
+                speedup_max=max(ratios),
+                speedup_mean=statistics.fmean(ratios),
+                ratio_of_means=vllm_mean / report["across_shapes"]["megamoe_mean_us"],
+            )
+        _write_mthreads_json(args.output_dir / "summary.json", report)
+    return report
+
+
+def _mthreads_main(argv=None):
+    _benchmark_mthreads(_parse_mthreads_args(argv))
+    return 0
+
+
+# MT-SHMEM must initialize before the candidate worker imports Torch.
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["mthreads"]:
+        raise SystemExit(_mthreads_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["_candidate-worker"]:
+        _mthreads_candidate_worker(sys.argv[2])
+        raise SystemExit(0)
+
 
 # FlagTree's raw CUDA cache must be private to each worker process. Establish
 # this before importing Triton through the benchmark harness or MegaMoE module.
@@ -484,6 +1037,50 @@ def _active_benchmark():
             return HygonFP8MegaMoEBenchmark()
         return HygonMegaMoEBenchmark()
     return MegaMoEBenchmark()
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_mthreads
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="requires MUSA")
+def test_megamoe_mthreads(tmp_path):
+    if Config.query:
+        print("MThreads MegaMoE FP8 EP2/EP4/EP8, H2048/I512/E256/TopK8")
+        return
+    import torch_musa  # noqa: F401
+
+    if not torch.musa.is_available() or torch.musa.device_count() < 2:
+        pytest.skip("requires at least two MUSA devices")
+    selected = os.environ.get("FLAGGEMS_MEGAMOE_MTHREADS_DEVICES") or os.environ.get(
+        "MEGAMOE_TEST_DEVICES"
+    )
+    if selected is None:
+        visible = os.environ.get("MUSA_VISIBLE_DEVICES") or "0,1"
+        selected = ",".join(visible.split(",")[:2])
+    args = _parse_mthreads_args(
+        [
+            "--devices",
+            selected,
+            "--tokens",
+            "16",
+            "--mode",
+            "compare",
+            "--warmup",
+            str(_iteration_count("--warmup", Config.warm_up, DEFAULT_WARMUP_TIME, 2)),
+            "--iterations",
+            str(_iteration_count("--iter", Config.repetition, DEFAULT_ITER_TIME, 5)),
+            "--output-dir",
+            str(tmp_path / "mthreads-compare"),
+        ]
+    )
+    required_files = (
+        args.shared_path,
+        args.weights_path,
+        args.model_dir / "config.json",
+    )
+    for path in required_files:
+        if not path.is_file():
+            pytest.skip(f"MThreads MegaMoE benchmark requires {path}")
+    _benchmark_mthreads(args)
 
 
 @pytest.mark.megamoe

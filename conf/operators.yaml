@@ -2652,6 +2652,20 @@ ops:
   - MoE
   stages:
   - alpha: '5.5'
+- id: megamoe_fp8_mthreads
+  description: >-
+    MThreads FP8 expert-parallel MegaMoE with fused dispatch, expert
+    projections, SwiGLU, K64 activation quantization and BF16 combine.
+  for:
+  - megamoe_fp8
+  labels:
+  - fused
+  - vLLM
+  - MoE
+  kind:
+  - MoE
+  stages:
+  - alpha: '5.5'
 - id: megamoe_int8
   description: 'Fused multi-rank expert-parallel W8A8 MegaMoE for Hygon accelerators,
 

@@ -142,6 +142,15 @@ MARLIN_BENCHMARKS = {
     for precision in ("w4a16_int4", "w4a16_mxfp4", "w8a16_int8", "w8a16_fp8")
 }
 
+MEGAMOE_MTHREADS_SOURCES = (
+    "baseline/megamoe_fp8_mthreads.py",
+    "src/flaggems_vllm/runtime/backend/_mthreads/mega/__init__.py",
+    "src/flaggems_vllm/runtime/backend/_mthreads/mega/megamoe/__init__.py",
+    "src/flaggems_vllm/runtime/backend/_mthreads/mega/megamoe/api.py",
+    "src/flaggems_vllm/runtime/backend/_mthreads/mega/megamoe/kernel.py",
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/megamoe.py",
+)
+
 # Some existing tests do not follow the source-stem naming convention.
 EXPLICIT_SOURCE_TO_TESTS = {
     **{
@@ -294,6 +303,8 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/_flash_mla_v32_fp8.py": [
         "tests/test_flash_mla_with_kvcache.py",
     ],
+    **{source: ["tests/test_megamoe.py"] for source in MEGAMOE_MTHREADS_SOURCES},
+    "src/flaggems_vllm/testing/megamoe.py": ["tests/test_megamoe.py"],
     "src/flaggems_vllm/runtime/backend/_thead/ops/flash_mla_with_kvcache_common.py": [
         "tests/test_flash_mla_with_kvcache.py",
     ],
@@ -652,6 +663,8 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/_flash_mla_v32_fp8.py": [
         "benchmark/test_flash_mla_with_kvcache.py",
     ],
+    **{source: ["benchmark/test_megamoe.py"] for source in MEGAMOE_MTHREADS_SOURCES},
+    "src/flaggems_vllm/testing/megamoe.py": ["benchmark/test_megamoe.py"],
     "src/flaggems_vllm/runtime/backend/_thead/ops/flash_mla_with_kvcache_common.py": [
         "benchmark/test_flash_mla_with_kvcache.py",
     ],

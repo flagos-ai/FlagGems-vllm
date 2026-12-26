@@ -3008,6 +3008,266 @@ def test_megamoe_fp8_hygon_raise_if_sync_failed(monkeypatch):
         ws.raise_if_sync_failed()
 
 
+# ---- MUSA (MThreads) MegaMoE -------------------------------------------------
+_MTHREADS_DEVICES = [
+    value
+    for value in os.environ.get("MEGAMOE_TEST_DEVICES", "").split(",")
+    if value.strip()
+]
+_MTHREADS_ENABLED = os.environ.get("MEGAMOE_MTHREADS_TEST") == "1"
+
+
+def _is_mthreads():
+    return getattr(flaggems_vllm, "vendor_name", "") == "mthreads"
+
+
+@pytest.mark.skipif(
+    not (_MTHREADS_ENABLED and _is_mthreads() and _MTHREADS_DEVICES),
+    reason=(
+        "Opt in with MEGAMOE_MTHREADS_TEST=1 and an explicit MEGAMOE_TEST_DEVICES "
+        "list on an MTS host"
+    ),
+)
+@pytest.mark.megamoe_fp8
+@pytest.mark.megamoe_fp8_mthreads
+def test_megamoe_fp8_mthreads_accuracy(tmp_path):
+    """Validate the MUSA MegaMoE public API against the FP64 oracle."""
+    from benchmark import test_megamoe as bench
+
+    tokens = int(os.environ.get("MEGAMOE_TEST_TOKENS", "1"))
+    iterations = int(os.environ.get("MEGAMOE_TEST_ITERATIONS", "25"))
+    assert iterations >= 1
+    output_dir = tmp_path / "accuracy"
+    args = bench._parse_mthreads_args(
+        [
+            "--devices",
+            ",".join(_MTHREADS_DEVICES),
+            "--tokens",
+            str(tokens),
+            "--mode",
+            "correctness",
+            "--output-dir",
+            str(output_dir),
+        ]
+    )
+    args.verify_replay = True
+    args.transport = os.environ.get("MEGAMOE_TEST_TRANSPORT", "ipc")
+    args.mtshmem_shim = Path(
+        os.environ.get("MEGAMOE_TEST_SHIM", args.mtshmem_shim)
+    ).resolve()
+    args.shared_path = Path(
+        os.environ.get("MEGAMOE_TEST_SHARED", args.shared_path)
+    ).resolve()
+    args.weights_path = Path(
+        os.environ.get("MEGAMOE_TEST_WEIGHTS", args.weights_path)
+    ).resolve()
+    args.runtime_library = os.environ.get("MEGAMOE_TEST_MUSART", args.runtime_library)
+    records = bench._run_mthreads_candidate(
+        args, output_dir, tokens, checks=iterations
+    )["correctness"]
+    assert len(records) == len(_MTHREADS_DEVICES)
+    for record in records:
+        assert record["status"] == "PASS"
+        assert record["relative_l2"] <= 0.003
+        assert record["graph_replays"] == 13
+
+
+@pytest.mark.skipif(not _is_mthreads(), reason="requires the MThreads backend")
+def test_megamoe_fp8_is_exported_on_mthreads():
+    from flaggems_vllm.runtime.backend import get_ops
+
+    registered = dict(get_ops(flaggems_vllm.vendor_name))
+    assert flaggems_vllm.megamoe_fp8 is registered["megamoe_fp8"]
+
+
+def test_mthreads_native_tp1_collectives(monkeypatch):
+    from baseline import megamoe_fp8_mthreads as support
+
+    hidden = torch.ones((32, 16), dtype=torch.uint8)
+    scales = torch.ones((32, 1))
+    weights = torch.ones((32, 2))
+    ids = torch.zeros((32, 2), dtype=torch.int32)
+
+    class EpGroup:
+        def dispatch(self, x, w, idx, *, is_sequence_parallel, extra_tensors):
+            assert not is_sequence_parallel
+            assert extra_tensors[0] is scales
+            return (
+                x.repeat(8, 1),
+                w.repeat(8, 1),
+                idx.repeat(8, 1),
+                [scales.repeat(8, 1)],
+            )
+
+        def combine_into_output(self, x, output, *, is_sequence_parallel):
+            assert not is_sequence_parallel
+            assert x.shape == (256, 16)
+            assert output.shape == hidden.shape
+            assert output.dtype == torch.bfloat16
+            output.copy_(x.view(8, 32, 16).sum(0))
+
+    def experts(moe, x, s, w, idx):
+        assert s.shape == (256, 1)
+        assert w.shape == idx.shape == (256, 2)
+        return x.to(torch.bfloat16)
+
+    monkeypatch.setattr(support, "expert_forward", experts)
+    output = support.infer(EpGroup(), None, (hidden, scales, weights, ids), (), 3)
+    torch.testing.assert_close(output, torch.full((3, 16), 8, dtype=torch.bfloat16))
+
+
+def test_mthreads_native_event_mean():
+    from baseline.megamoe_fp8_mthreads import aggregate_rank_samples
+
+    rank0 = [[0, 0, 0, 1, 1], [0, 0, 0, 4, 4]]
+    rank1 = [[0, 0, 0, 3, 3], [0, 0, 0, 2, 2]]
+    result = aggregate_rank_samples([rank0, rank1])
+    assert result["iteration_max_rank_event_ms"] == [3, 4]
+    assert result["total_mean_ms"] == 3.5
+
+
+def test_mthreads_benchmark_compare(tmp_path, monkeypatch):
+    from benchmark import test_megamoe as bench
+
+    summarize = bench._summarize_mthreads_events
+    candidate = summarize([[1.0, 1.0, 10.0], [2.0, 2.0, 11.0]], 2, 3)
+    baseline = summarize([[3.0, 3.0, 27.0], [4.0, 4.0, 31.0]], 2, 3)
+    # Unequal repeats distinguish arithmetic means from medians on both sides.
+    candidates = iter([candidate, candidate, summarize([[11.0] * 3] * 2, 2, 3)])
+    baselines = iter([baseline, baseline, summarize([[19.0] * 3] * 2, 2, 3)])
+    monkeypatch.setattr(bench, "_run_mthreads_candidate", lambda *_: next(candidates))
+    monkeypatch.setattr(
+        bench,
+        "_run_mthreads_baseline",
+        lambda *_: dict(next(baselines), effective_tokens_per_rank=32),
+    )
+    args = bench._parse_mthreads_args(
+        [
+            "--devices",
+            "0,1",
+            "--tokens",
+            "16",
+            "--iterations",
+            "3",
+            "--repeats",
+            "3",
+            "--output-dir",
+            str(tmp_path / "compare"),
+        ]
+    )
+
+    report = bench._benchmark_mthreads(args)
+    (point,) = report["rows"]
+    assert point["megamoe_us"] == 7.0
+    assert point["vllm_us"] == 15.0
+    assert point["speedup"] == pytest.approx(15.0 / 7.0)
+    assert report["across_shapes"]["ratio_of_means"] == point["speedup"]
+    assert [trial["order"] for trial in point["trials"]] == [
+        ("megamoe", "vllm"),
+        ("vllm", "megamoe"),
+        ("megamoe", "vllm"),
+    ]
+
+
+@pytest.mark.parametrize("world", (2, 4, 8))
+def test_mthreads_benchmark_cli_contract(tmp_path, world):
+    from benchmark import test_megamoe as bench
+
+    args = bench._parse_mthreads_args(
+        [
+            "--devices",
+            ",".join(str(device) for device in range(world)),
+            "--full53",
+            "--output-dir",
+            str(tmp_path),
+        ]
+    )
+    assert (args.mode, args.candidate) == ("compare", "abivalidwide")
+    assert (args.world, len(args.tokens)) == (world, 53)
+
+
+@pytest.mark.megamoe_fp8
+@pytest.mark.megamoe_fp8_mthreads
+@pytest.mark.parametrize("ranks", (1, 2, 4, 8))
+@pytest.mark.parametrize("tokens", (1, 31, 1023, 1024, 2048, 8192, 8193, 16384))
+def test_mthreads_workspace_plan(tokens, ranks):
+    from flaggems_vllm.testing.megamoe import mthreads_workspace_plan as workspace_plan
+
+    plan = workspace_plan(tokens, ranks)
+    routes = min(tokens, 1023) * ranks * 8
+    experts = 256 // ranks
+    # All repeated IDs, and the maximum possible number of singleton tails.
+    active = min(routes, experts)
+    padded = (active - 1) * 32 + ((routes - active + 32) // 32) * 32
+    assert plan.cap == min(tokens, 8192) * ranks * 8
+    assert padded <= plan.pool * 128
+    assert plan.input_rows >= padded + (ranks * plan.chunk if ranks in (2, 4) else 0)
+    assert plan.quant_rows * 512 >= plan.pool * 128 * (512 + 4)
+    assert plan.quant_scales >= plan.pool * (128 * 8 + 32)
+    if tokens > 8192:
+        assert plan == workspace_plan(8192, ranks)
+    with pytest.raises(ValueError, match="POOL"):
+        workspace_plan(tokens, ranks, pool=plan.pool - 1)
+
+
+@pytest.mark.megamoe_fp8
+@pytest.mark.megamoe_fp8_mthreads
+@pytest.mark.skipif(not _is_mthreads(), reason="requires MUSA FlagTree")
+def test_mthreads_reject_unsupported_tle(monkeypatch):
+    import triton.experimental.tle as tle_api
+
+    # Reject a backend that advertises every required primitive except slot.
+    monkeypatch.setattr(
+        tle_api,
+        "is_tle_supported",
+        lambda primitives: "gpu.buffered_tensor.slot" not in primitives,
+    )
+    with pytest.raises(NotImplementedError, match="TLE"):
+        flaggems_vllm.megamoe_fp8(*([None] * 9), output=torch.empty(0))
+
+
+@pytest.mark.megamoe_fp8
+@pytest.mark.megamoe_fp8_mthreads
+@pytest.mark.skipif(not _is_mthreads(), reason="requires MUSA FlagTree")
+def test_mthreads_reject_short_queue_before_launch(monkeypatch):
+    from types import SimpleNamespace
+
+    import triton.experimental.tle as tle_api
+
+    from flaggems_vllm.testing.megamoe import mthreads_workspace_plan
+
+    # Reach capacity validation even on FlagTree builds missing a TLE primitive.
+    monkeypatch.setattr(tle_api, "is_tle_supported", lambda primitives: True)
+    plan = mthreads_workspace_plan(1024, 8)
+    context = SimpleNamespace(
+        H=2048,
+        I=512,
+        E=32,
+        TOP=8,
+        CTAS=60,
+        EPW=16,
+        R=8,
+        MY=0,
+        CAP=plan.cap - 1,
+        POOL=plan.pool,
+        chunk_size=1024,
+        max_tokens=1024,
+    )
+
+    def validate():
+        flaggems_vllm.megamoe_fp8(torch.empty(1024, 1), *([None] * 7), context)
+
+    with pytest.raises(ValueError, match="CAP"):
+        validate()
+    context.CAP = plan.cap
+    context.POOL -= 1
+    with pytest.raises(ValueError, match="POOL"):
+        validate()
+    context.max_tokens = 1023
+    with pytest.raises(ValueError, match="capacity"):
+        validate()
+
+
 if __name__ == "__main__":
     if _IS_ACCURACY_WORKER:
         _run_accuracy_worker()
