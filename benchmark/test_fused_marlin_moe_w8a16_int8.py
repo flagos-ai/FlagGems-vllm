@@ -591,7 +591,7 @@ def test_fused_marlin_moe_w8a16_int8():
     per-group-128 scales, in native and Marlin-repacked layouts respectively.
     """
     if flaggems_vllm.vendor_name == "ascend":
-        from .ascend_marlin_moe import AscendMarlinBenchmark
+        from .test_fused_marlin_moe_w4a16_int4 import AscendMarlinBenchmark
 
         AscendMarlinBenchmark(8, QUANT_TYPE_UINT8B128).run()
         return
