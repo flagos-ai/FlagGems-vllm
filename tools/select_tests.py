@@ -123,7 +123,7 @@ LIGHTNING_ATTENTION_SHARED_SOURCES = (
 
 MARLIN_BACKEND_SOURCES = {
     vendor: f"src/flaggems_vllm/runtime/backend/_{vendor}/ops/fused_marlin_moe.py"
-    for vendor in ("hygon", "metax", "mthreads", "nvidia", "thead")
+    for vendor in ("ascend", "hygon", "metax", "mthreads", "nvidia", "thead")
 }
 
 
@@ -323,6 +323,9 @@ EXPLICIT_SOURCE_TO_TESTS = {
     ],
     "src/flaggems_vllm/runtime/backend/_hygon/ops/megamoe.py": [
         "tests/test_megamoe.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/marlin_raw_ops.cpp": [
+        "tests/test_fused_marlin_moe.py",
     ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/attention.py": [
         "tests/test_flash_attn_varlen_func_w8a8_int8.py",
@@ -679,6 +682,14 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     ],
     "src/flaggems_vllm/runtime/backend/_hygon/ops/megamoe.py": [
         "benchmark/test_megamoe.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/marlin_raw_ops.cpp": [
+        MARLIN_BENCHMARKS["w4a16_int4"],
+        MARLIN_BENCHMARKS["w8a16_int8"],
+    ],
+    MARLIN_BACKEND_SOURCES["ascend"]: [
+        MARLIN_BENCHMARKS["w4a16_int4"],
+        MARLIN_BENCHMARKS["w8a16_int8"],
     ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/attention.py": [
         "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
