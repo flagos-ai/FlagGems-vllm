@@ -21,6 +21,7 @@ import importlib.metadata
 import importlib.util
 import json
 import os
+import shutil
 import warnings
 from dataclasses import asdict
 from functools import partial
@@ -47,6 +48,30 @@ from .conftest import Config, emit_record_logger, update_result
 from .consts import BenchLevel, BenchmarkMetrics, BenchmarkResult, BenchMode
 
 _NATIVE = None
+
+
+def _configure_deep_gemm_toolkit(monkeypatch):
+    """Find pip's CUDA toolkit before vLLM caches the DeepGEMM compiler path."""
+    if os.getenv("CUDA_HOME") or os.getenv("CUDA_PATH") or shutil.which("nvcc"):
+        return
+    if os.access("/usr/local/cuda/bin/nvcc", os.X_OK):
+        return
+    try:
+        compiler = importlib.metadata.distribution("nvidia-cuda-nvcc")
+        runtime = importlib.metadata.version("nvidia-cuda-runtime")
+    except importlib.metadata.PackageNotFoundError:
+        return
+    home = compiler.locate_file(f"nvidia/cu{compiler.version.split('.')[0]}")
+    if not os.access(home / "bin" / "nvcc", os.X_OK):
+        return
+    monkeypatch.setenv("CUDA_HOME", str(home))
+    monkeypatch.setenv("PATH", str(home / "bin"), prepend=os.pathsep)
+    # The H800 image pairs pip nvcc 13.5 with CUDA 13.0 runtime headers.
+    # Limit the CCCL workaround to that pairing and this benchmark.
+    if compiler.version.startswith("13.5.") and runtime.startswith("13.0."):
+        monkeypatch.setenv(
+            "NVCC_PREPEND_FLAGS", "-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK", prepend=" "
+        )
 
 
 def _native_operator():
@@ -112,7 +137,7 @@ class MegaMHCBenchmark(base.Benchmark):
     DEFAULT_SHAPE_DESC = "T"
     # Keep graph capture on the stream that owns the prepared MUSA context.
     fixed_graph_replay = flaggems_vllm.vendor_name == "mthreads"
-    strict_vendor_baseline = flaggems_vllm.vendor_name == "mthreads"
+    strict_vendor_baseline = flaggems_vllm.vendor_name in {"mthreads", "nvidia"}
 
     def set_shapes(self, shape_file_path=None):
         del shape_file_path
@@ -399,7 +424,7 @@ if flaggems_vllm.vendor_name == "hygon":
 
 
 @pytest.mark.megamhc
-def test_megamhc():
+def test_megamhc(monkeypatch):
     global _NATIVE
 
     if flaggems_vllm.vendor_name == "hygon":
@@ -425,6 +450,7 @@ def test_megamhc():
             pytest.skip("requires SM90")
         if not has_triton_tle(3, 6, 0):
             pytest.skip("requires FlagTree TLE >= 3.6")
+        _configure_deep_gemm_toolkit(monkeypatch)
     else:
         pytest.skip(f"MegaMHC benchmark unavailable for {flaggems_vllm.vendor_name}")
     _NATIVE = _native_operator()
