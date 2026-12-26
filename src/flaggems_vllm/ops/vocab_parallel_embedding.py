@@ -101,38 +101,16 @@ def _index(value, name):
         raise TypeError(f"{name} must be an integer") from None
 
 
-def vocab_parallel_embedding(
-    input_ids: torch.Tensor,
-    weight: torch.Tensor,
-    org_vocab_start_index: int,
-    org_vocab_end_index: int,
-    num_org_vocab_padding: int,
-    added_vocab_start_index: int,
-    added_vocab_end_index: int,
-) -> torch.Tensor:
-    """Gather this rank's embedding rows, zeroing tokens owned by other ranks.
-
-    Args:
-        input_ids: contiguous int32 or int64 token ids with any shape on the
-            active accelerator device.
-        weight: column-contiguous ``[num_rows, embedding_dim]`` shard weight
-            with the same device as ``input_ids``. Rows may be padded by an
-            arbitrary ``weight.stride(0)``.
-        org_vocab_start_index: first original-vocabulary id owned by this rank.
-        org_vocab_end_index: one past the last original-vocabulary id owned by
-            this rank.
-        num_org_vocab_padding: padding rows between the original and added
-            vocabulary shards.
-        added_vocab_start_index: first added-vocabulary (LoRA) id owned by this
-            rank.
-        added_vocab_end_index: one past the last added-vocabulary id owned by
-            this rank.
-
-    Returns:
-        A new contiguous tensor of shape ``(*input_ids.shape, weight.shape[1])``
-        with the same dtype and device as ``weight``.
-    """
-    logger.debug("GEMS VOCAB_PARALLEL_EMBEDDING")
+def _validate_vocab_parallel_embedding_inputs(
+    input_ids,
+    weight,
+    org_vocab_start_index,
+    org_vocab_end_index,
+    num_org_vocab_padding,
+    added_vocab_start_index,
+    added_vocab_end_index,
+):
+    """Validate arguments and normalize scalar vocabulary-range inputs."""
     org_vocab_start_index = _index(org_vocab_start_index, "org_vocab_start_index")
     org_vocab_end_index = _index(org_vocab_end_index, "org_vocab_end_index")
     num_org_vocab_padding = _index(num_org_vocab_padding, "num_org_vocab_padding")
@@ -169,18 +147,83 @@ def vocab_parallel_embedding(
 
     device = weight.device
     num_tokens, embedding_dim = input_ids.numel(), weight.shape[1]
-    result = torch.empty(
-        (*input_ids.shape, embedding_dim), dtype=weight.dtype, device=device
-    )
-    if result.numel() == 0:
-        return result
-
     added_row_offset = (
         org_vocab_end_index
         - org_vocab_start_index
         + num_org_vocab_padding
         - added_vocab_start_index
     )
+    return (
+        input_ids,
+        weight,
+        device,
+        num_tokens,
+        embedding_dim,
+        org_vocab_start_index,
+        org_vocab_end_index,
+        added_vocab_start_index,
+        added_vocab_end_index,
+        added_row_offset,
+    )
+
+
+def vocab_parallel_embedding(
+    input_ids: torch.Tensor,
+    weight: torch.Tensor,
+    org_vocab_start_index: int,
+    org_vocab_end_index: int,
+    num_org_vocab_padding: int,
+    added_vocab_start_index: int,
+    added_vocab_end_index: int,
+) -> torch.Tensor:
+    """Gather this rank's embedding rows, zeroing tokens owned by other ranks.
+
+    Args:
+        input_ids: contiguous int32 or int64 token ids with any shape on the
+            active accelerator device.
+        weight: column-contiguous ``[num_rows, embedding_dim]`` shard weight
+            with the same device as ``input_ids``. Rows may be padded by an
+            arbitrary ``weight.stride(0)``.
+        org_vocab_start_index: first original-vocabulary id owned by this rank.
+        org_vocab_end_index: one past the last original-vocabulary id owned by
+            this rank.
+        num_org_vocab_padding: padding rows between the original and added
+            vocabulary shards.
+        added_vocab_start_index: first added-vocabulary (LoRA) id owned by this
+            rank.
+        added_vocab_end_index: one past the last added-vocabulary id owned by
+            this rank.
+
+    Returns:
+        A new contiguous tensor of shape ``(*input_ids.shape, weight.shape[1])``
+        with the same dtype and device as ``weight``.
+    """
+    logger.debug("GEMS VOCAB_PARALLEL_EMBEDDING")
+    (
+        input_ids,
+        weight,
+        device,
+        num_tokens,
+        embedding_dim,
+        org_vocab_start_index,
+        org_vocab_end_index,
+        added_vocab_start_index,
+        added_vocab_end_index,
+        added_row_offset,
+    ) = _validate_vocab_parallel_embedding_inputs(
+        input_ids,
+        weight,
+        org_vocab_start_index,
+        org_vocab_end_index,
+        num_org_vocab_padding,
+        added_vocab_start_index,
+        added_vocab_end_index,
+    )
+    result = torch.empty(
+        (*input_ids.shape, embedding_dim), dtype=weight.dtype, device=device
+    )
+    if result.numel() == 0:
+        return result
 
     def grid(meta):
         return (num_tokens, triton.cdiv(embedding_dim, meta["BLOCK_SIZE"]))

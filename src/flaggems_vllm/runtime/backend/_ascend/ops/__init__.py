@@ -330,6 +330,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.v2_apply_penalties import (
 from flaggems_vllm.runtime.backend._ascend.ops.v2_apply_temperature import (
     v2_apply_temperature,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.vocab_parallel_embedding import (
+    vocab_parallel_embedding,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.w8a8_block_int8_matmul import (
     w8a8_block_int8_matmul,
 )
@@ -483,6 +486,7 @@ __all__ = [
     "unpack_seq_triton",
     "v2_apply_penalties",
     "v2_apply_temperature",
+    "vocab_parallel_embedding",
     "w8a8_block_int8_matmul",
     "w8a8_block_matmul",
 ]
