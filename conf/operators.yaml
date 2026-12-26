@@ -993,6 +993,19 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '3.0'
+- id: flash_mla_paged_causal_prefill
+  description: All-visible BF16 causal MLA prefill with eight query heads and a
+    shared 64-token paged KV cache on MetaX.
+  for:
+  - flash_mla_paged_causal_prefill
+  labels:
+  - fused
+  - Attention
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: flash_mla_sparse_fwd
   description: Part of the FlashMLA.
   for:
@@ -2592,8 +2605,8 @@ ops:
 - id: megagate
   description: |
     Fuses BF16 router projection and model-specific DeepSeek/Qwen top-k
-    routing in one kernel launch on NVIDIA Hopper (TLE) and Moore Threads
-    MP31 (TLE).
+    routing in one kernel launch on NVIDIA Hopper (TLE), Moore Threads
+    MP31 (TLE), and Hygon gfx936 (FlagTree Triton with CUDA Graph support).
   for:
     - None
   labels:
@@ -3631,6 +3644,18 @@ ops:
   stages:
   - stable: '4.1'
   cpp: '4.0'
+- id: scaled_int8_quant_dynamic_bf16
+  description: Per-token symmetric INT8 quantization of BF16 activations using
+    the MetaX approximate reciprocal and native-style rounding.
+  for:
+  - vllm._custom_ops.scaled_int8_quant
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Quantization
+  stages:
+  - alpha: '5.4'
 - id: scatter_conv_state
   description: |
     Restores the staged rows back into the block-strided KDA
