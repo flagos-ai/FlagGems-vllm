@@ -31,6 +31,7 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.runtime import device as _device
+from flaggems_vllm.utils.triton_version_utils import metax_flagtree_pipeline
 
 _MHC_PRE_MIX_PAD = tl.constexpr(32)
 
@@ -2001,6 +2002,9 @@ def mhc_pre(
             d_p = torch.empty(s4, num_tokens, 32, dtype=torch.float32, device=device)
             s_p = torch.empty(s4, num_tokens, dtype=torch.float32, device=device)
             _bt = _mhc_pre_fn_packed_cached(fn)
+            # The packed reader's dot loop is the kernel whose IR the MetaX
+            # flagtree pipeliner changes; the epilogue kernels have no
+            # pipelined loop and keep their MACA configuration.
             mhc_pre_packed_reader_kernel[
                 lambda meta: (triton.cdiv(num_tokens, meta["BLOCK_M"]), 1, s4)
             ](
@@ -2014,6 +2018,7 @@ def mhc_pre(
                 BLOCK_N=32,
                 MASK_M=masked_m,
                 **_LLC_OPT,
+                **metax_flagtree_pipeline(),
             )
             mhc_pre_sinkhorn_fuse_kernel[(num_tokens,)](
                 d_p,
