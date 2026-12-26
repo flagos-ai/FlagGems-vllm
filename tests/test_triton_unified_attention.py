@@ -285,3 +285,72 @@ def test_triton_unified_attention(config, dtype):
 
     atol = 2e-2 if dtype == torch.bfloat16 else 1e-2
     torch.testing.assert_close(test_out, ref_out_tensor, atol=atol, rtol=1e-2)
+
+
+@pytest.mark.parametrize(
+    "vendor,head_size,dtype,expected_stages",
+    [
+        ("hygon", 128, torch.bfloat16, 2),
+        ("hygon", 256, torch.bfloat16, 2),
+        ("hygon", 256, torch.float32, 1),
+        ("nvidia", 128, torch.bfloat16, 5),
+    ],
+)
+def test_triton_unified_attention_hygon_lds_cap(
+    monkeypatch, vendor, head_size, dtype, expected_stages
+):
+    """Hygon keeps decode at num_stages=2 (1 for >=64 KiB tiles) and skips 5-stage bump."""
+    from importlib import import_module
+    from types import SimpleNamespace
+
+    unified_mod = import_module(  # noqa: flaggems_vllm_dispatch
+        "flaggems_vllm.ops.triton_unified_attention"
+    )
+
+    launched = {}
+
+    class _StubKernel:
+        def __getitem__(self, grid):
+            def _run(*args, **kwargs):
+                launched.update(kwargs)
+
+            return _run
+
+    monkeypatch.setattr(unified_mod.runtime.device, "vendor_name", vendor)
+    monkeypatch.setattr(
+        unified_mod, "pipeline_options", lambda **options: dict(options)
+    )
+    monkeypatch.setattr(
+        unified_mod.torch_device_fn,
+        "get_device_properties",
+        lambda dev: SimpleNamespace(multi_processor_count=78),
+    )
+    monkeypatch.setattr(unified_mod, "_paged_attn_fwd", _StubKernel())
+
+    q = torch.empty((2, 8, head_size), dtype=dtype)
+    k = torch.empty((4, 16, 2, head_size), dtype=dtype)
+    v = torch.empty_like(k)
+    out = torch.empty_like(q)
+    cu_seqlens_q = torch.tensor([0, 1, 2], dtype=torch.int32)
+    seqused_k = torch.tensor([16, 16], dtype=torch.int32)
+    block_table = torch.zeros((2, 2), dtype=torch.int32)
+
+    unified_mod.triton_unified_attention(
+        q,
+        k,
+        v,
+        out,
+        cu_seqlens_q,
+        1,
+        seqused_k,
+        8192,
+        0.1,
+        True,
+        (-1, -1),
+        block_table,
+        0.0,
+        None,
+        None,
+        None,
+    )
+    assert launched["num_stages"] == expected_stages

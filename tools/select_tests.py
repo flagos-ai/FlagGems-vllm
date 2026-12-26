@@ -458,6 +458,10 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_flash_attn_varlen_func_w8a8_int8.py",
         "tests/test_scaled_dot_product_attention.py",
     ],
+    "src/flaggems_vllm/ops/flash_api.py": [
+        "tests/test_flash_attention.py",
+        "tests/test_flash_attn_varlen_func.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_hygon/ops/w8a8_block_int8_bmm.py": [
         "tests/test_int8_einsum.py",
     ],
@@ -753,6 +757,11 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/ops/attention.py": [
         "benchmark/test_flash_attn_varlen_func.py",
         "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
+    ],
+    "src/flaggems_vllm/ops/flash_api.py": [
+        "benchmark/test_flash_attention_forward.py",
+        "benchmark/test_flash_attn_varlen_func.py",
+        "benchmark/test_flash_attn_varlen_opt_init_func.py",
     ],
     "src/flaggems_vllm/runtime/backend/_hygon/ops/flash_mla_dense_int8_kernels.py": [
         "benchmark/test_flash_mla_with_kvcache_w8a8.py",
