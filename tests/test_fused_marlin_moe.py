@@ -1149,10 +1149,18 @@ def test_fused_marlin_moe_w8a16_library_tuning():
 def test_fused_marlin_moe_w8a16_fp8_down_prune():
     """Few tokens and a short K loop drop the deeper pipelines; others keep all."""
     module = importlib.import_module("flaggems_vllm.ops.fused_marlin_moe")
-    down = module._fused_moe_kernel_w8a16_down_fp8.fn
     prune = module._prune_w8a16_fp8_down_configs
-    configs = list(down.configs)
-    assert any(config.num_stages > 1 for config in configs)
+    # Exercise every stage independently of the backend production table.
+    configs = [
+        triton.Config(
+            {"BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": block_k},
+            num_warps=4,
+            num_stages=stages,
+        )
+        for block_k in (64, 128)
+        for stages in (1, 2, 3)
+    ]
+    assert {config.num_stages for config in configs} == {1, 2, 3}
 
     def kept(num_tokens, intermediate):
         return prune(configs, {"T": num_tokens, "I": intermediate})
@@ -1160,9 +1168,64 @@ def test_fused_marlin_moe_w8a16_fp8_down_prune():
     # I=256 gives at most four K iterations: only one-stage candidates stay.
     assert kept(16, 256)
     assert {config.num_stages for config in kept(16, 256)} == {1}
+    assert kept(16, 256) == [config for config in configs if config.num_stages == 1]
     # More tokens, or a longer K loop, keep every candidate.
     assert kept(17, 256) == configs
     assert kept(16, 768) == configs
+
+
+@pytest.mark.parametrize("is_hopper", [False, True])
+def test_fused_marlin_moe_w8a16_compatible_configs(is_hopper):
+    module = importlib.import_module("flaggems_vllm.ops.fused_marlin_moe")
+    configs = [
+        triton.Config({"BLOCK_SIZE_N": 64}, num_stages=stage) for stage in (1, 2, 3)
+    ]
+    name = "fused_marlin_moe_w8a16_fp8_down"
+    result = module._w8a16_compatible_configs(configs, is_hopper, name)
+    if is_hopper:
+        assert result == configs[:1]
+        with pytest.raises(NotImplementedError, match="single-stage"):
+            module._w8a16_compatible_configs(configs[1:], True, name)
+    else:
+        assert result is configs
+    assert (
+        module._w8a16_compatible_configs(
+            configs, is_hopper, "fused_marlin_moe_w8a16_fp8_gateup"
+        )
+        is configs
+    )
+    assert [config.num_stages for config in configs] == [1, 2, 3]
+
+
+def test_fused_marlin_moe_w8a16_fp8_down_stage_table():
+    from flaggems_vllm.runtime.backend import BackendArchEvent
+
+    module = importlib.import_module("flaggems_vllm.ops.fused_marlin_moe")
+    is_hopper = (
+        flaggems_vllm.vendor_name == "nvidia" and BackendArchEvent().arch == "hopper"
+    )
+    kernels = {
+        name: value.fn
+        for name, value in vars(module).items()
+        if name.startswith("_fused_moe_kernel_w8a16_")
+    }
+    assert len(kernels) == 9
+    affected = {
+        "_fused_moe_kernel_w8a16_gateup_silu_int8",
+        "_fused_moe_kernel_w8a16_unified_moe_int8",
+        "_fused_moe_kernel_w8a16_gateup_silu_fp8",
+        "_fused_moe_kernel_w8a16_down_fp8",
+        "_fused_moe_kernel_w8a16_unified_moe_fp8",
+    }
+    for name, kernel in kernels.items():
+        assert kernel.configs
+        if is_hopper and name in affected:
+            assert {config.num_stages for config in kernel.configs} == {1}
+    gateup = module._fused_moe_kernel_w8a16_gateup_fp8.fn
+    assert any(config.num_stages > 1 for config in gateup.configs)
+    if not is_hopper:
+        down = module._fused_moe_kernel_w8a16_down_fp8.fn
+        assert any(config.num_stages > 1 for config in down.configs)
 
 
 def test_fused_marlin_moe_w8a16_fp8_down_cache_version():
@@ -1225,7 +1288,7 @@ def test_fused_marlin_moe_w8a16_fp8_gateup_pipeline(num_tokens, dtype):
 
 
 @pytest.mark.skipif(not _runs_generic_impl(), reason=_GENERIC_GATE_REASON)
-@pytest.mark.parametrize("precision", ["int8", "fp8"])
+@pytest.mark.parametrize("precision", W8_PRECISIONS)
 def test_fused_marlin_moe_w8a16_empty_and_invalid(precision):
     make_inputs = (
         _make_inputs_fp8_weight if precision == "fp8" else _make_inputs_w8a16_int8
