@@ -398,6 +398,7 @@ from flaggems_vllm.ops.kpool import (
 )
 from flaggems_vllm.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.ops.mhc_pre_norm_small import mhc_pre_norm_small
+from flaggems_vllm.ops.mhc_prenorm_gemm import mhc_prenorm_gemm
 from flaggems_vllm.ops.mhc_with_norm import (
     mhc_fused_post_pre_with_norm,
     mhc_pre_with_norm,
@@ -584,6 +585,7 @@ __all__ = [
     "mhc_pre_broadcast",
     "mhc_pre_norm_small",
     "mhc_pre_with_norm",
+    "mhc_prenorm_gemm",
     "mhc_rms_norm",
     "mhc_shifted_post_pre",
     "minimax_m3_sparse_attn",
