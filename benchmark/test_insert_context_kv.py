@@ -48,10 +48,17 @@ def _chip_model(vendor, chip):
         chip = re.sub(r"\s+\d+\s*Gi?B?$", "", chip.strip(), flags=re.IGNORECASE)
     if vendor == "iluvatar" and chip.casefold() == "iluvatar bi-v150 oam":
         chip = "BI-V150"
-    model = canonical_chip(chip)
-    if vendor == "ascend" and re.fullmatch(r"9\d\d[a-z]?\d*", model):
-        return "ascend" + model
-    return model
+    if vendor == "ascend":
+        # Keep foreign vendor prefixes. Resolve the torch_npu alias before
+        # removing separators so a literal 910B41 cannot match 910B4.
+        name = re.sub(r"^huawei\s+", "", chip.strip().lower())
+        if re.fullmatch(r"(?:ascend[\s_-]*)?910b4-1", name):
+            return "ascend910b4"
+        model = re.sub(r"[\s_-]+", "", name)
+        if re.fullmatch(r"9\d\d[a-z]?\d*", model):
+            return "ascend" + model
+        return model
+    return canonical_chip(chip)
 
 
 def _target_chip(vendor, chip):
@@ -66,7 +73,7 @@ def _target_chip(vendor, chip):
         )
         return "bw1000"
     generic = {"", "n/a", "unknown", "gpu", "npu", "xpu", "bw", "ascend910b"}
-    if model not in generic:
+    if model not in generic and vendor != "ascend":
         return model
     # ops-test exports the vendor and device model from flagos-gpu-check.
     probe_vendor = os.environ.get("FLAGOS_GPU_VENDOR", "").strip().lower()
@@ -76,6 +83,9 @@ def _target_chip(vendor, chip):
     if not detected.strip() and vendor == "hygon":
         detected = os.environ.get("HYGON_CHIP_MODEL", "")
     target = _chip_model(vendor, detected)
+    if model not in generic:
+        # A concrete Ascend model must agree with any explicit optest probe.
+        return model if not detected.strip() or target == model else ""
     if model == "ascend910b" and not re.fullmatch(r"ascend910b\d+", target):
         return ""
     return "" if target in generic else target
