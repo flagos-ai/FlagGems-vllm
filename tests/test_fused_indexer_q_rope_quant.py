@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import pytest
 import torch
 
@@ -23,8 +25,18 @@ NUM_HEADS = 8
 MAX_POS = 4096
 MXFP4_BLOCK_SIZE = 32
 
+# The shared flag is for fused_inv_rope, not this operator. These Hygon
+# architectures also support the Indexer FP8 path, including software encoding.
 HAS_NATIVE_FP8 = hasattr(torch, "float8_e4m3fn") and (
     flaggems_vllm.SUPPORTED_FP8_DTYPE == torch.float8_e4m3fn
+    or (
+        flaggems_vllm.vendor_name == "hygon"
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_properties(
+            torch.cuda.current_device()
+        ).gcnArchName.split(":")[0]
+        in ("gfx936", "gfx938")
+    )
 )
 
 
@@ -162,3 +174,37 @@ def test_fused_indexer_q_rope_quant(num_tokens, cache_dtype, use_fp4):
 
     assert weights_out.dtype == torch.float32
     torch.testing.assert_close(weights_out, weights_ref, rtol=0, atol=0)
+
+
+@pytest.mark.fused_indexer_q_rope_quant
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="Hygon dispatch")
+@pytest.mark.parametrize("tokens", [64, 511, 512, 513, 1024, 4096])
+@pytest.mark.parametrize("cache_dtype", [torch.float32, torch.bfloat16])
+def test_hygon_indexer_q(tokens, cache_dtype, caplog):
+    device = flaggems_vllm.device
+    arch = torch.cuda.get_device_properties(
+        torch.cuda.current_device()
+    ).gcnArchName.split(":")[0]
+    torch.manual_seed(123 + tokens)
+    q = torch.randn(tokens, 64, HEAD_DIM, dtype=torch.bfloat16, device=device)
+    weights = torch.randn(tokens, 64, dtype=torch.bfloat16, device=device)
+    cache = _make_cos_sin_cache(MAX_POS, ROPE_DIM, device, cache_dtype)
+    positions = torch.randint(0, MAX_POS, (tokens,), device=device)
+    positions[:2] = 0
+    q[0] = 0
+    q[1] = 448
+    sm, hs = 0.0625, 0.25
+    expected, scaled = _reference_fp8(
+        _rotate_tail_gptj(q, positions, cache), weights, sm, hs
+    )
+    caplog.set_level(logging.DEBUG, logger="flaggems_vllm")
+    out, actual = flaggems_vllm.fused_indexer_q_rope_quant(
+        positions, q, cache, weights, sm, hs
+    )
+    expected_log = "GEMS_HYGON FUSED_INDEXER_Q_ROPE_QUANT"
+    if tokens < 512 or arch not in ("gfx936", "gfx938"):
+        expected_log += " fallback"
+    assert expected_log in caplog.messages
+    assert out.dtype == torch.float8_e4m3fn
+    assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8))
+    torch.testing.assert_close(actual, scaled, rtol=0, atol=0)

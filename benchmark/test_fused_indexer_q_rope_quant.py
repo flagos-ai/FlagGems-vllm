@@ -25,8 +25,18 @@ NUM_HEADS = 8
 MAX_POS = 4096
 MXFP4_BLOCK_SIZE = 32
 
+# The shared flag is for fused_inv_rope, not this operator. These Hygon
+# architectures also support the Indexer FP8 path, including software encoding.
 HAS_NATIVE_FP8 = hasattr(torch, "float8_e4m3fn") and (
     flaggems_vllm.SUPPORTED_FP8_DTYPE == torch.float8_e4m3fn
+    or (
+        flaggems_vllm.vendor_name == "hygon"
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_properties(
+            torch.cuda.current_device()
+        ).gcnArchName.split(":")[0]
+        in ("gfx936", "gfx938")
+    )
 )
 
 
@@ -147,6 +157,12 @@ class FusedIndexerQRopeQuantBenchmark(base.GenericBenchmark):
         super().init_user_config()
         if any(len(shape) != 3 for shape in self.shapes):
             self.shapes = self.DEFAULT_SHAPES
+        if flaggems_vllm.vendor_name == "hygon":
+            self.shapes = list(self.shapes)
+            for tokens in (64, 511, 512, 1024, 4096):
+                shape = (tokens, 64, False)
+                if shape not in self.shapes:
+                    self.shapes.append(shape)
         if not _supports_mxfp4_ptx():
             self.shapes = [shape for shape in self.shapes if not shape[2]]
         if not self.shapes:
