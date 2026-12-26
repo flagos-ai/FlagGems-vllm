@@ -36,20 +36,12 @@ from typing import Final
 import triton
 import triton.experimental.tle.language as tle
 import triton.language as tl
-from triton.language.extra import libdevice
 
-from . import sm90_softmax_e256_routing_helpers as _packed
-from . import sm90_softmax_e256_routing_helpers as _v370_helpers
-from .routing_primitives import ordered_score_key as _ordered_score_key
-from .routing_primitives import subwarp8_sum_f32 as _subwarp8_sum_f32
-from .routing_primitives import warp_broadcast_f32 as _warp_broadcast_f32
-from .routing_primitives import warp_max_u32 as _warp_max_u32
-from .routing_primitives import warp_min_u32 as _warp_min_u32
+from .sm90_softmax_e256_routing_helpers import route_rows
 
 HIDDEN: Final = 2048
 EXPERTS: Final = 256
 TOPK: Final = 8
-LOCAL_TOPK: Final = 8
 EXPERTS_PER_MATH: Final = 64
 BLOCK_K: Final = 128
 PIPE_STAGES: Final = 2
@@ -91,7 +83,7 @@ BLOCK_TO_FRAGMENTS: Final = {
     128: (64, 64, 8, 2),
 }
 
-assert (HIDDEN, EXPERTS, TOPK, LOCAL_TOPK) == (2048, 256, 8, 8)
+assert (HIDDEN, EXPERTS, TOPK) == (2048, 256, 8)
 assert EXPERTS == EXPERT_ATOMS * EXPERTS_PER_MATH
 assert NUM_K_TILES == 16
 assert TOTAL_THREADS == 640
@@ -105,15 +97,11 @@ assert {
 } == {72: 72, 96: 96, 112: 112, 128: 128}
 
 JIT_EXPERTS = tl.constexpr(EXPERTS)
-JIT_TOPK = tl.constexpr(TOPK)
-JIT_LOCAL_TOPK = tl.constexpr(LOCAL_TOPK)
 JIT_EXPERTS_PER_MATH = tl.constexpr(EXPERTS_PER_MATH)
 JIT_BLOCK_K = tl.constexpr(BLOCK_K)
 JIT_PIPE_STAGES = tl.constexpr(PIPE_STAGES)
 JIT_NUM_K_TILES = tl.constexpr(NUM_K_TILES)
-JIT_LOGICAL_ROLES = tl.constexpr(LOGICAL_ROLES)
 JIT_TOTAL_THREADS = tl.constexpr(TOTAL_THREADS)
-JIT_PHYSICAL_WARPS_PER_ROLE = tl.constexpr(PHYSICAL_WARPS_PER_ROLE)
 JIT_TOKENS_PER_ROUTE_ROUND = tl.constexpr(TOKENS_PER_ROUTE_ROUND)
 JIT_SINGLE_MATH_MAXNREG = tl.constexpr(SINGLE_MATH_MAXNREG)
 
@@ -272,43 +260,22 @@ def _gemm_e64_fragmented(
     token0 = token_base + tl.arange(0, FRAG0)[None, :]
     tl.store(
         logits_ptr + token0 * JIT_EXPERTS + expert,
-        accumulator0.to(tl.bfloat16).to(tl.float32),
+        accumulator0.to(tl.bfloat16),
         mask=token0 < TOKENS,
     )
     token1 = token_base + FRAG0 + tl.arange(0, FRAG1)[None, :]
     tl.store(
         logits_ptr + token1 * JIT_EXPERTS + expert,
-        accumulator1.to(tl.bfloat16).to(tl.float32),
+        accumulator1.to(tl.bfloat16),
         mask=token1 < TOKENS,
     )
     if NUM_FRAGMENTS == 3:
         token2 = token_base + FRAG0 + FRAG1 + tl.arange(0, FRAG2)[None, :]
         tl.store(
             logits_ptr + token2 * JIT_EXPERTS + expert,
-            accumulator2.to(tl.bfloat16).to(tl.float32),
+            accumulator2.to(tl.bfloat16),
             mask=token2 < TOKENS,
         )
-
-
-@triton.jit
-def _sorted_key(cursor, k0, k1, k2, k3):
-    return tl.where(
-        cursor == 0,
-        k0,
-        tl.where(
-            cursor == 1,
-            k1,
-            tl.where(
-                cursor == 2,
-                k2,
-                tl.where(
-                    cursor == 3,
-                    k3,
-                    tl.zeros((128,), dtype=tl.uint32),
-                ),
-            ),
-        ),
-    )
 
 
 @triton.jit
@@ -323,110 +290,16 @@ def _route_role_rows(
     ROLE_ID: tl.constexpr,
 ):
     tle.gpu.barrier_wait(logits_barrier)
-    route = tl.arange(0, 128)
-    routing_warp = route // 32
-    lane = route % 32
-    lane_u32 = lane.to(tl.uint32)
-    invalid_expert = tl.full((128,), 0xFFFFFFFF, dtype=tl.uint32)
-    num_route_rounds: tl.constexpr = (
-        BLOCK_TOKENS + JIT_TOKENS_PER_ROUTE_ROUND - 1
-    ) // JIT_TOKENS_PER_ROUTE_ROUND
-
-    # Four roles contribute four independent physical warps each.  Sixteen
-    # rows are finalized per round; each lane owns two sorted expert quartets.
-    for owner_round in tl.range(0, num_route_rounds, loop_unroll_factor=1):
-        local_token = (
-            ROLE_ID * JIT_PHYSICAL_WARPS_PER_ROLE
-            + routing_warp
-            + owner_round * JIT_TOKENS_PER_ROUTE_ROUND
-        )
-        token = token_base + local_token
-        valid_token = (local_token < BLOCK_TOKENS) & (token < TOKENS)
-        score_row = token * JIT_EXPERTS
-        local_expert_base = lane * 4
-
-        s0, s1, s2, s3 = _v370_helpers._load_score_float4(
-            logits_ptr + score_row + local_expert_base,
-            valid_token,
-        )
-        s4, s5, s6, s7 = _v370_helpers._load_score_float4(
-            logits_ptr + score_row + local_expert_base + 2 * JIT_EXPERTS_PER_MATH,
-            valid_token,
-        )
-        # GEMM publication already rounded each accumulator to BF16 before
-        # storing it as FP32, so repeating the BF16 round-trip here is both
-        # redundant and instruction-heavy in the routing hot loop.
-        s0 = tl.where(s0 == s0, s0, -float("inf"))
-        s1 = tl.where(s1 == s1, s1, -float("inf"))
-        s2 = tl.where(s2 == s2, s2, -float("inf"))
-        s3 = tl.where(s3 == s3, s3, -float("inf"))
-        s4 = tl.where(s4 == s4, s4, -float("inf"))
-        s5 = tl.where(s5 == s5, s5, -float("inf"))
-        s6 = tl.where(s6 == s6, s6, -float("inf"))
-        s7 = tl.where(s7 == s7, s7, -float("inf"))
-        s0, s1, s2, s3, permutation0 = _packed._sort4_pack(s0, s1, s2, s3)
-        s4, s5, s6, s7, permutation1 = _packed._sort4_pack(s4, s5, s6, s7)
-        k0 = _ordered_score_key(s0).to(tl.uint32)
-        k1 = _ordered_score_key(s1).to(tl.uint32)
-        k2 = _ordered_score_key(s2).to(tl.uint32)
-        k3 = _ordered_score_key(s3).to(tl.uint32)
-        k4 = _ordered_score_key(s4).to(tl.uint32)
-        k5 = _ordered_score_key(s5).to(tl.uint32)
-        k6 = _ordered_score_key(s6).to(tl.uint32)
-        k7 = _ordered_score_key(s7).to(tl.uint32)
-
-        cursor0 = tl.zeros((128,), dtype=tl.uint32)
-        cursor1 = tl.zeros((128,), dtype=tl.uint32)
-        selected_score = tl.zeros((128,), dtype=tl.float32)
-        selected_expert = tl.zeros((128,), dtype=tl.uint32)
-        for output_idx in tl.static_range(0, JIT_TOPK):
-            head0 = _packed._sorted_head(cursor0, s0, s1, s2, s3)
-            head1 = _packed._sorted_head(cursor1, s4, s5, s6, s7)
-            key0 = _sorted_key(cursor0, k0, k1, k2, k3)
-            key1 = _sorted_key(cursor1, k4, k5, k6, k7)
-            offset0 = (permutation0 >> (cursor0 * 2)) & 3
-            offset1 = (permutation1 >> (cursor1 * 2)) & 3
-            expert0 = (lane_u32 * 4 + offset0).to(tl.uint32)
-            expert1 = (2 * JIT_EXPERTS_PER_MATH + lane_u32 * 4 + offset1).to(tl.uint32)
-            take_second = (key1 > key0) | ((key1 == key0) & (expert1 < expert0))
-            local_head = tl.where(take_second, head1, head0)
-            local_expert = tl.where(take_second, expert1, expert0)
-            local_key = tl.where(take_second, key1, key0)
-            best_key = _warp_max_u32(local_key)
-            best_expert = _warp_min_u32(
-                tl.where(local_key == best_key, local_expert, invalid_expert)
-            )
-            source_lane = (best_expert & 127) >> 2
-            best_score = _warp_broadcast_f32(local_head, source_lane)
-            owns_output = lane == output_idx
-            selected_score = tl.where(owns_output, best_score, selected_score)
-            selected_expert = tl.where(owns_output, best_expert, selected_expert)
-            owns_best = local_expert == best_expert
-            cursor0 += (owns_best & ~take_second).to(tl.uint32)
-            cursor1 += (owns_best & take_second).to(tl.uint32)
-
-        top1 = _warp_broadcast_f32(selected_score, tl.zeros((128,), dtype=tl.uint32))
-        active_output = valid_token & (lane < JIT_TOPK)
-        selected_exp = tl.where(
-            active_output & (top1 != -float("inf")),
-            libdevice.exp(selected_score - top1),
-            0.0,
-        )
-        partial = _subwarp8_sum_f32(selected_exp)
-        denominator = (
-            _warp_broadcast_f32(partial, tl.zeros((128,), dtype=tl.uint32)) + 1.0e-20
-        )
-        output_offset = token * JIT_TOPK + lane
-        tl.store(
-            topk_indices_ptr + output_offset,
-            selected_expert.to(tl.int32),
-            mask=active_output,
-        )
-        tl.store(
-            topk_weights_ptr + output_offset,
-            selected_exp / denominator,
-            mask=active_output,
-        )
+    route_rows(
+        logits_ptr,
+        topk_indices_ptr,
+        topk_weights_ptr,
+        ROLE_ID,
+        token_base,
+        TOKENS,
+        BLOCK_TOKENS,
+        JIT_TOKENS_PER_ROUTE_ROUND,
+    )
 
 
 @triton.jit
