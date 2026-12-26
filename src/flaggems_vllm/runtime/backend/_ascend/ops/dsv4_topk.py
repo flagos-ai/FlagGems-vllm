@@ -145,6 +145,8 @@ def _topk_sort(
             logits = tl.load(x + row * E + experts, valid, 0.0)
             raw, score = _scores(logits, correction)
             score = tl.where(valid, score, -float("inf"))
+            # Keep padded loads, but sort only the real experts.
+            score = tle.dsa.extract_slice(score, offsets=[0], sizes=[E], strides=[1])
             proposals = tle.dsa.ascend.raw(
                 "sort_1d_pack",
                 score,
@@ -169,11 +171,16 @@ def _topk_sort(
             tl.store(idx + row * 6 + slots, expert_ids, slots < 6)
 
 
+@lru_cache(maxsize=32)
+def _vector_cores(device):
+    return int(torch.npu.get_device_properties(device).vector_core_num)
+
+
 def launch_dsv4_topk(x, bias, weights, ids, scale):
     tokens, experts = x.shape
     if not tokens:
         return
-    blocks = min(tokens, 48)
+    blocks = min(tokens, _vector_cores(x.device))
     return _topk_sort[(blocks,)](
         x,
         bias,

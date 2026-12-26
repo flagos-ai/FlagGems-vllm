@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""S5000: four independent rows, one warp per 128-column segment."""
+"""S5000: one row per warp, with one or four warps per block."""
 from functools import lru_cache
 
 import torch
@@ -38,7 +38,11 @@ def tile(
             (row[:, None] < T) & (c[None, :] < E),
             0.0,
         )
-        raw = tl.sqrt(tl.where(value > 20.0, value, tl.log(1.0 + tl.exp(value))))
+        y = tl.exp(value)
+        # Avoid rounding away y in 1 + y for strongly negative logits.
+        small = y * (1.0 + y * (-0.5 + y * (1.0 / 3.0)))
+        softplus = tl.where(y < 0.01, small, tl.log2(1.0 + y) * 0.6931471805599453)
+        raw = tl.sqrt(tl.where(value > 20.0, value, softplus))
         bias = tl.load(b + c, c < E, 0.0)
         scores += (tl.where(c[None, :] < E, raw + bias[None, :], -float("inf")),)
         raws += (raw,)
@@ -70,7 +74,8 @@ def tile(
 
 @lru_cache(maxsize=128)
 def _prepare(device, rows, experts, scale):
-    grid = (triton.cdiv(rows, 4), 1, 1)
+    warps = 1 if rows <= 512 else 4
+    grid = (triton.cdiv(rows, warps), 1, 1)
     with torch.musa.device(device):
         compiled = tile.warmup(
             torch.float32,
@@ -80,17 +85,17 @@ def _prepare(device, rows, experts, scale):
             rows,
             experts,
             scale,
-            4,
+            warps,
             128,
             experts // 128,
             grid=grid,
-            num_warps=4,
+            num_warps=warps,
         )
-        return compiled[grid]
+        return compiled[grid], warps
 
 
 def launch_dsv4_topk(x, bias, weights, ids, scale):
     rows, experts = x.shape
     with torch.musa.device(x.device):
-        launch = _prepare(x.device.index, rows, experts, scale)
-        launch(x, bias, weights, ids, rows, experts, scale, 4, 128, experts // 128)
+        launch, warps = _prepare(x.device.index, rows, experts, scale)
+        launch(x, bias, weights, ids, rows, experts, scale, warps, 128, experts // 128)
