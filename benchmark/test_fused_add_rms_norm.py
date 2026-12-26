@@ -259,25 +259,19 @@ def _ascend_vllm_op(x, residual, layer_shape, weight, eps):
     residual instead of modifying the original input buffers in-place.
     """
     del layer_shape
-
     if enable_custom_op():
-        out, _, residual_out = torch.ops._C_ascend.npu_add_rms_norm_bias(
-            x,
-            residual,
-            weight,
-            None,
-            eps,
-        )
-    else:
-        out, _, residual_out = torch_npu.npu_add_rms_norm(
-            x,
-            residual,
-            weight,
-            eps,
-        )
-
-    # Return the normalized output. The benchmark only needs the callable
-    # to execute the same fused operator used by vLLM-Ascend.
+        try:
+            out, _, residual_out = torch.ops._C_ascend.npu_add_rms_norm_bias(
+                x, residual, weight, None, eps
+            )
+            del residual_out
+            return out
+        except Exception as exc:
+            warnings.warn(
+                f"npu_add_rms_norm_bias failed ({exc}); "
+                "falling back to torch_npu.npu_add_rms_norm"
+            )
+    out, _, residual_out = torch_npu.npu_add_rms_norm(x, residual, weight, eps)
     del residual_out
     return out
 

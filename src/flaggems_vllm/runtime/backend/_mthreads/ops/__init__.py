@@ -37,6 +37,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.dsv41_o_proj import dsv41_o_pro
 from flaggems_vllm.runtime.backend._mthreads.ops.flash_attn_varlen_func_w8a8_fp8 import (
     flash_attn_varlen_func_w8a8_fp8,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.flash_mla import flash_mla
 from flaggems_vllm.runtime.backend._mthreads.ops.flash_mla_sparse_fwd_w8a8 import (
     flash_mla_sparse_fwd_w8a8,
 )
@@ -230,6 +231,7 @@ __all__ = [
     "draft_watermarking_mask",
     "dsv41_o_proj",
     "flash_attn_varlen_func_w8a8_fp8",
+    "flash_mla",
     "flash_mla_sparse_fwd_w8a8",
     "flash_mla_with_kvcache",
     "flash_mla_with_kvcache_w8a8",
