@@ -59,6 +59,21 @@ def _device_capability(device_index):
     return torch.musa.get_device_capability(device_index)
 
 
+@lru_cache(maxsize=None)
+def _is_s5000(device):
+    # Keep the original MP31 target. S5000 variants can expose a different
+    # SM count; the persistent loops already stride by their launch grid.
+    if _device_capability(device) != (3, 1):
+        return False
+    sms = _num_sms(device)
+    if sms == 60:
+        return True
+    name = (
+        torch.musa.get_device_name(device).upper().replace("-", " ").replace("_", " ")
+    )
+    return sms > 0 and "S5000" in name.split()
+
+
 @triton.jit
 def _tile_coords(
     tile, num_m, BATCH: tl.constexpr, NUM_N: tl.constexpr, SINGLE_M: tl.constexpr
@@ -570,7 +585,9 @@ def _prepare_launch(x, y, xs, ys, out, *, prefill=False, tail_rows=0):
     """Build fresh descriptors; only the compiled launch is cached."""
     heads, tokens, k = x.shape
     n = y.shape[1]
-    sms = _num_sms(x.device.index)
+    # The persistent prefill and decode grids were tuned for up to 60 CTAs.
+    # Extra CTAs can add a second wave to an otherwise balanced launch.
+    sms = min(_num_sms(x.device.index), 60)
     k_blocks = k // 128
     if prefill:
         bm, bn, warps, stages, limit = 256, 256, 16, 3, sms
@@ -649,8 +666,7 @@ def _einsum_record(x_bmm, xs_bmm, y, ys, z_bmm):
         return None
     device = x_bmm.device.index
     if (
-        _device_capability(device) != (3, 1)
-        or _num_sms(device) != 60
+        not _is_s5000(device)
         or not x_bmm.transpose(0, 1).is_contiguous()
         or not z_bmm.transpose(0, 1).is_contiguous()
         or not xs_bmm.is_contiguous()

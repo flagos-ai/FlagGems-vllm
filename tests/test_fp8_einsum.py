@@ -261,9 +261,41 @@ def _s5000_einsum():
         "flaggems_vllm.runtime.backend._mthreads.ops.fp8_einsum"
     )
     device = torch.musa.current_device()
-    if einsum._num_sms(device) != 60 or einsum._device_capability(device) != (3, 1):
+    name = (
+        torch.musa.get_device_name(device).upper().replace("-", " ").replace("_", " ")
+    )
+    if einsum._device_capability(device) != (3, 1) or (
+        einsum._num_sms(device) != 60 and "S5000" not in name.split()
+    ):
         pytest.skip("requires S5000 with TLE")
     return einsum
+
+
+@pytest.mark.fp8_einsum
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA dispatch")
+def test_fp8_einsum_s5000_sm_count(monkeypatch):
+    einsum = _s5000_einsum()
+    # Exercise a different grid on the same physical card without changing
+    # cached metadata for the other tests.
+    monkeypatch.setattr(einsum, "_is_s5000", einsum._is_s5000.__wrapped__)
+    monkeypatch.setattr(einsum, "_einsum_launch", einsum._einsum_launch.__wrapped__)
+    monkeypatch.setattr(einsum, "_num_sms", lambda _: 64)
+    monkeypatch.setattr(torch.musa, "get_device_name", lambda _: "MTT S5000")
+    grids = []
+    launch = einsum._launch_einsum
+
+    def track(record, kernel, grid, *args, **kwargs):
+        assert record is not None
+        grids.append(grid)
+        return launch(record, kernel, grid, *args, **kwargs)
+
+    monkeypatch.setattr(einsum, "_launch_einsum", track)
+    inputs = _make_fp8_einsum_inputs(16, 16, 7168, 1024, [128, 128], "musa")
+    result = fp8_einsum("bhr,hdr->bhd", *inputs)
+    assert grids == [(60,)]
+    ref_inputs = tuple(utils.to_reference(t) for t in inputs)
+    ref = torch_fp8_block_einsum_reference(*ref_inputs, DEFAULT_BLOCK_SHAPE)
+    utils.gems_assert_close(result, ref, result.dtype, rtol=2e-2, atol=1.0)
 
 
 @pytest.mark.fp8_einsum
@@ -292,6 +324,7 @@ def test_fp8_einsum_s5000_dispatch(monkeypatch, tokens, heads, k):
     )
 
     einsum = _s5000_einsum()
+    sms = min(einsum._num_sms(torch.musa.current_device()), 60)
     launches = []
     tails = []
     launch = einsum._launch_einsum
@@ -313,7 +346,7 @@ def test_fp8_einsum_s5000_dispatch(monkeypatch, tokens, heads, k):
     kernel, grid, options = launches[0]
     assert len(tails) == (2 if (tokens, heads) == (4096, 16) else 0)
     if tokens == 4096:
-        assert kernel is einsum._ws_einsum_prefill_256 and grid == (60,)
+        assert kernel is einsum._ws_einsum_prefill_256 and grid == (sms,)
         assert (options["BLOCK_M"], options["BLOCK_N"]) == (256, 256)
         assert options["STAGES"] == 3
         for tail, tail_grid, opts in tails:
@@ -328,7 +361,7 @@ def test_fp8_einsum_s5000_dispatch(monkeypatch, tokens, heads, k):
         assert options["num_stages"] == 1
     else:
         assert kernel is einsum._ws_einsum_decode
-        assert grid == ((64,) if heads == 8 else (60,))
+        assert grid == ((64,) if heads == 8 else (sms,))
         assert options["BLOCK_M"] == 16
         assert options["BLOCK_N"] == (128 if heads == 8 else 64)
         assert options["STAGES"] == (4 if heads == 8 else 8)
