@@ -337,51 +337,24 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_flash_mla_sparse_fwd_w8a8.py",
         "tests/test_sparse_attn_sharedkv_fp8.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_ascend/ops/dequant_e4m3_ue8m0_rows.cpp": [
-        "tests/test_sparse_attn_sharedkv_fp8.py",
-    ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/mla_vec_raw_ops.cpp": [
         "tests/test_flash_mla_with_kvcache_w8a8.py",
         "tests/test_flash_mla_sparse_fwd_w8a8.py",
+        "tests/test_sparse_attn_sharedkv_fp8.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_ascend/ops/mla_w8a8_common.py": [
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/flash_mla_with_kvcache_w8a8.py": [
         "tests/test_flash_mla_with_kvcache_w8a8.py",
         "tests/test_flash_mla_sparse_fwd_w8a8.py",
         "tests/test_sparse_attn_sharedkv_fp8.py",
     ],
-    **{
-        f"src/flaggems_vllm/runtime/backend/_ascend/ops/{name}.py": [
-            "tests/test_flash_mla_with_kvcache_w8a8.py",
-        ]
-        for name in (
-            "flash_mla_with_kvcache_w8a8",
-            "mla_w8a8",
-            "mla_w8a8_cube",
-            "mla_w8a8_window",
-        )
-    },
-    **{
-        f"src/flaggems_vllm/runtime/backend/_ascend/ops/{name}.py": [
-            "tests/test_flash_mla_sparse_fwd_w8a8.py",
-        ]
-        for name in (
-            "flash_mla_sparse_fwd_w8a8",
-            "mla_sparse_w8a8",
-            "mla_sparse_w8a8_common",
-            "mla_sparse_w8a8_single",
-        )
-    },
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/flash_mla_sparse_fwd_w8a8.py": [
+        "tests/test_flash_mla_sparse_fwd_w8a8.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_attn_sharedkv.py": [
         "tests/test_sparse_attn_sharedkv.py",
         "tests/test_sparse_attn_sharedkv_fp8.py",
     ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_attn_sharedkv_fp8.py": [
-        "tests/test_sparse_attn_sharedkv_fp8.py",
-    ],
-    "src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_attn_sharedkv_fp8_helpers.py": [
-        "tests/test_sparse_attn_sharedkv_fp8.py",
-    ],
-    "src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_attn_sharedkv_fp8_kernels.py": [
         "tests/test_sparse_attn_sharedkv_fp8.py",
     ],
     **{
@@ -750,51 +723,24 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
         "benchmark/test_sparse_attn_sharedkv_fp8_perf.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_ascend/ops/dequant_e4m3_ue8m0_rows.cpp": [
-        "benchmark/test_sparse_attn_sharedkv_fp8_perf.py",
-    ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/mla_vec_raw_ops.cpp": [
         "benchmark/test_flash_mla_with_kvcache_w8a8.py",
         "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
+        "benchmark/test_sparse_attn_sharedkv_fp8_perf.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_ascend/ops/mla_w8a8_common.py": [
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/flash_mla_with_kvcache_w8a8.py": [
         "benchmark/test_flash_mla_with_kvcache_w8a8.py",
         "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
         "benchmark/test_sparse_attn_sharedkv_fp8_perf.py",
     ],
-    **{
-        f"src/flaggems_vllm/runtime/backend/_ascend/ops/{name}.py": [
-            "benchmark/test_flash_mla_with_kvcache_w8a8.py",
-        ]
-        for name in (
-            "flash_mla_with_kvcache_w8a8",
-            "mla_w8a8",
-            "mla_w8a8_cube",
-            "mla_w8a8_window",
-        )
-    },
-    **{
-        f"src/flaggems_vllm/runtime/backend/_ascend/ops/{name}.py": [
-            "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
-        ]
-        for name in (
-            "flash_mla_sparse_fwd_w8a8",
-            "mla_sparse_w8a8",
-            "mla_sparse_w8a8_common",
-            "mla_sparse_w8a8_single",
-        )
-    },
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/flash_mla_sparse_fwd_w8a8.py": [
+        "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_attn_sharedkv.py": [
         "benchmark/test_sparse_attn_sharedkv_perf.py",
         "benchmark/test_sparse_attn_sharedkv_fp8_perf.py",
     ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_attn_sharedkv_fp8.py": [
-        "benchmark/test_sparse_attn_sharedkv_fp8_perf.py",
-    ],
-    "src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_attn_sharedkv_fp8_helpers.py": [
-        "benchmark/test_sparse_attn_sharedkv_fp8_perf.py",
-    ],
-    "src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_attn_sharedkv_fp8_kernels.py": [
         "benchmark/test_sparse_attn_sharedkv_fp8_perf.py",
     ],
     **{
