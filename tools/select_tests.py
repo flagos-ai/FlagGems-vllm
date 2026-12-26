@@ -410,6 +410,10 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/mhc_shifted_post_pre.py": [
         "tests/test_mhc_shifted_post_pre.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_hygon/_mhc_shared.py": [
+        "tests/test_megamhc_shifted.py",
+        "tests/test_mhc_shifted_post_pre.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_hygon/ops/mhc_shifted_post_pre.py": [
         "tests/test_mhc_shifted_post_pre.py",
     ],
@@ -735,6 +739,10 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/mhc_shifted_post_pre.py": [
         "benchmark/test_mhc_shifted_post_pre.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_hygon/_mhc_shared.py": [
+        "benchmark/test_megamhc_shifted.py",
+        "benchmark/test_mhc_shifted_post_pre.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_hygon/ops/mhc_shifted_post_pre.py": [
         "benchmark/test_mhc_shifted_post_pre.py",
     ],
@@ -954,6 +962,15 @@ def tests_for_source(path: str, tests: set[str]) -> list[str]:
         return ["tests/test_mhc_ops.py"] if "tests/test_mhc_ops.py" in tests else []
 
     if path.startswith(
+        "src/flaggems_vllm/runtime/backend/_hygon/mega/megamhc_shifted/"
+    ):
+        return (
+            ["tests/test_megamhc_shifted.py"]
+            if "tests/test_megamhc_shifted.py" in tests
+            else []
+        )
+
+    if path.startswith(
         "src/flaggems_vllm/runtime/backend/_nvidia/hopper/mega/megamhc/"
     ):
         return ["tests/test_megamhc.py"] if "tests/test_megamhc.py" in tests else []
@@ -1010,6 +1027,15 @@ def benchmarks_for_source(path: str, benchmarks: set[str]) -> list[str]:
     if path.startswith("src/flaggems_vllm/ops/mhc/"):
         return (
             ["benchmark/test_mhc.py"] if "benchmark/test_mhc.py" in benchmarks else []
+        )
+
+    if path.startswith(
+        "src/flaggems_vllm/runtime/backend/_hygon/mega/megamhc_shifted/"
+    ):
+        return (
+            ["benchmark/test_megamhc_shifted.py"]
+            if "benchmark/test_megamhc_shifted.py" in benchmarks
+            else []
         )
 
     if path.startswith(

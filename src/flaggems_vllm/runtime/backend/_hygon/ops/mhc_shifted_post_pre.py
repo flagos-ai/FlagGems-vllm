@@ -63,6 +63,9 @@ The public ``mhc_shifted_post_pre`` entry point below is re-exported from
 for ``flaggems_vllm.mhc_shifted_post_pre``.  It shares argument validation and
 fallback with the generic operator and runs ``mhc_shifted_post_pre_hygon`` for
 the ``hc == 4`` path.
+
+The original BW1101 SGLang import name ``mhc_shifted_post_pre_sglang``
+remains an alias for ``flaggems_vllm.mega_mhc_shifted``.
 """
 
 import logging
@@ -71,34 +74,21 @@ import weakref
 import torch
 import triton
 import triton.language as tl
-from triton.runtime import driver
 
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.mhc.mhc_shifted_post_pre import _run_mhc_shifted_post_pre
-from flaggems_vllm.utils import has_triton_tle, libentry, libtuner
+from flaggems_vllm.runtime.backend._hygon._mhc_shared import (
+    _HAS_TLE_GPU,
+    _coeff_epilogue,
+    _FastLauncher,
+    tle,
+)
+from flaggems_vllm.runtime.backend._hygon.mega.megamhc_shifted import (
+    mega_mhc_shifted as mhc_shifted_post_pre_sglang,
+)
+from flaggems_vllm.utils import libentry, libtuner
 
 logger = logging.getLogger(__name__)
-
-
-# The hcu backend whitelists exactly these TLE primitives: cumsum, gpu.alloc,
-# gpu.copy, gpu.local_ptr and extract_tile.  The wide-row norm below uses the
-# shared-memory pair (alloc/local_ptr) to stage the collapsed row across its
-# two passes; everything else stays plain Triton.
-if has_triton_tle(3, 6, 0):
-    try:
-        import triton.experimental.tle.language as tle
-
-        _HAS_TLE_GPU = (
-            hasattr(tle, "gpu")
-            and hasattr(tle.gpu, "alloc")
-            and hasattr(tle.gpu, "local_ptr")
-        )
-    except ImportError:
-        tle = None
-        _HAS_TLE_GPU = False
-else:
-    tle = None
-    _HAS_TLE_GPU = False
 
 _FN_PACK_CACHE: dict = {}
 _FN_STRIDE = 32
@@ -366,58 +356,6 @@ def _project_rows(
             ).to(tl.float32)
             comb_acc += tl.sum(comb_t * a[None, :], axis=1)
     return pre_acc, post_acc, tl.reshape(comb_acc, (HC, HC))
-
-
-@triton.jit
-def _coeff_epilogue(
-    pre_proj,
-    post_proj,
-    comb_proj,
-    ssq,
-    token,
-    scale_ptr,
-    base_ptr,
-    pre_out_ptr,
-    post_out_ptr,
-    comb_out_ptr,
-    K,
-    RSUM_EPS: tl.constexpr,
-    HC: tl.constexpr,
-    PRE_EPS: tl.constexpr,
-    SINK_EPS: tl.constexpr,
-    POST_MULT: tl.constexpr,
-    SINK_REPEAT: tl.constexpr,
-):
-    """Turn one token's projection into the three coefficient groups.
-
-    The arithmetic mirrors ``_mhc_shifted_coeff_kernel`` statement for
-    statement; only the source of the raw projection differs.
-    """
-    idx = tl.arange(0, HC)
-    comb_idx = idx[:, None] * HC + idx[None, :]
-    scale_0 = tl.load(scale_ptr + 0)
-    scale_1 = tl.load(scale_ptr + 1)
-    scale_2 = tl.load(scale_ptr + 2)
-    rms_inv = tl.rsqrt(ssq / K + RSUM_EPS)
-
-    pre_logits = pre_proj * rms_inv * scale_0
-    pre_logits += tl.load(base_ptr + idx)
-    tl.store(pre_out_ptr + token * HC + idx, tl.sigmoid(pre_logits) + PRE_EPS)
-
-    post_logits = post_proj * rms_inv
-    post_logits = post_logits * scale_1 + tl.load(base_ptr + HC + idx)
-    tl.store(post_out_ptr + token * HC + idx, tl.sigmoid(post_logits) * POST_MULT)
-
-    comb = comb_proj * rms_inv
-    comb = comb * scale_2 + tl.load(base_ptr + 2 * HC + comb_idx)
-    comb = tl.exp(comb - tl.max(comb, axis=1)[:, None])
-    comb = comb / tl.sum(comb, axis=1)[:, None]
-    comb = comb + SINK_EPS
-    comb = comb / (tl.sum(comb, axis=0)[None, :] + SINK_EPS)
-    for _ in range(SINK_REPEAT - 1):
-        comb = comb / (tl.sum(comb, axis=1)[:, None] + SINK_EPS)
-        comb = comb / (tl.sum(comb, axis=0)[None, :] + SINK_EPS)
-    tl.store(comb_out_ptr + token * HC * HC + comb_idx, comb)
 
 
 @libentry()
@@ -1121,121 +1059,6 @@ def _restore_context(aabs):
     triton.knobs.autotuning.adjust_block_size = aabs
 
 
-def _align_bits(tensors):
-    bits = 0
-    for i, tensor in enumerate(tensors):
-        if tensor.data_ptr() % 16 == 0:
-            bits |= 1 << i
-    return bits
-
-
-def _make_template(arg_names, num_args, kwargs, constexprs):
-    """Map every kernel parameter to a call-time source.
-
-    ``(0, i)`` reads positional arg ``i``, ``(1, name)`` reads ``kwargs[name]``
-    and ``(2, value)`` is a constant captured at the first launch (the tuner's
-    META and num_warps/num_stages are baked into the compiled kernel).
-    """
-    template = []
-    for i, name in enumerate(arg_names):
-        if i < num_args:
-            template.append((0, i))
-        elif name in kwargs:
-            template.append((1, name))
-        elif name in constexprs:
-            template.append((2, constexprs[name]))
-        else:
-            return None
-    return template
-
-
-class _FastLauncher:
-    """Launch the already-compiled kernel without LibEntry's per-call key work.
-
-    LibEntry rebuilds a specialization key from every argument on each call and
-    the Hygon key path additionally asks the HIP backend for a per-tensor
-    specialization; for these 15-20 argument kernels that costs 80-150 us, which
-    dwarfs the kernels themselves on decode shapes.  The kernels here are
-    fixed-shape and their tuner config is stable per key, so after the first
-    (tuning) launch the compiled kernel is invoked directly (~6 us).  The
-    fallback is the normal LibEntry path whenever the template cannot be
-    reconstructed.
-    """
-
-    def __init__(self, name, kernel):
-        self.name = name
-        self.kernel = kernel
-        self.cache: dict = {}
-        self.disabled = False
-
-    def __call__(self, scalars, grid, args, kwargs):
-        tensors = [arg for arg in args if isinstance(arg, torch.Tensor)]
-        key = (
-            self.name,
-            scalars,
-            _align_bits(tensors),
-            tuple(tensor.dtype for tensor in tensors),
-            runtime.torch_device_fn.current_device(),
-        )
-        entry = self.cache.get(key)
-        if entry is None:
-            if self.disabled:
-                self.kernel[grid](*args, **kwargs)
-                return
-            compiled, constexprs = self.kernel[grid](*args, **kwargs)
-            template = _make_template(
-                self.kernel.arg_names, len(args), kwargs, constexprs
-            )
-            if template is None:
-                self.disabled = True
-                return
-            if callable(grid):
-                meta = {
-                    **dict(zip(self.kernel.arg_names, args)),
-                    **kwargs,
-                    **constexprs,
-                }
-                resolved = grid(meta)
-            else:
-                resolved = grid
-            full_grid = tuple(resolved) + (1, 1)
-            if len(self.cache) >= 256:
-                self.cache.clear()
-            self.cache[key] = (
-                compiled,
-                template,
-                full_grid,
-            )
-            return
-        compiled, template, full_grid = entry
-        all_args = []
-        for kind, value in template:
-            if kind == 0:
-                all_args.append(args[value])
-            elif kind == 1:
-                all_args.append(kwargs[value])
-            else:
-                all_args.append(value)
-        stream = driver.active.get_current_stream(driver.active.get_current_device())
-        enter = triton.knobs.runtime.launch_enter_hook
-        exit_ = triton.knobs.runtime.launch_exit_hook
-        launch_metadata = None
-        if enter is not None:
-            launch_metadata = compiled.launch_metadata(full_grid, stream, *all_args)
-        compiled.run(
-            full_grid[0],
-            full_grid[1],
-            full_grid[2],
-            stream,
-            compiled.function,
-            compiled.packed_metadata,
-            launch_metadata,
-            enter,
-            exit_,
-            *all_args,
-        )
-
-
 _FAST_TOKEN = _FastLauncher("post_norm", _mhc_shifted_post_collapse_norm_hygon_kernel)
 _FAST_TOKEN_LOOP = _FastLauncher(
     "post_norm_loop", _mhc_shifted_post_collapse_norm_loop_hygon_kernel
@@ -1888,4 +1711,8 @@ def mhc_shifted_post_pre(
     )
 
 
-__all__ = ["mhc_shifted_post_pre", "mhc_shifted_post_pre_hygon"]
+__all__ = [
+    "mhc_shifted_post_pre",
+    "mhc_shifted_post_pre_hygon",
+    "mhc_shifted_post_pre_sglang",
+]
