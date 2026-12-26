@@ -237,6 +237,67 @@ def test_uint64_overflow_and_negative_weights():
 
 
 @pytest.mark.ngram_compute_n_gram_ids
+def test_numeric_modulo_edges():
+    # Unreduced token and positive weight larger than the modulus.
+    _check(
+        _make_case(
+            ne_n=2,
+            ne_k=1,
+            qsl=[0, 2],
+            table=[[100, -1]],
+            row_indices=[0],
+            column_starts=[0],
+            weights=torch.tensor([[[123_456_789, 1]]], dtype=torch.int32),
+            mods=torch.tensor([[97]], dtype=torch.int32),
+            sizes=torch.tensor([0, 1_000_000], dtype=torch.int32),
+        )
+    )
+
+    # Full int32 operands with the largest positive modulus.
+    _check(
+        _make_case(
+            ne_n=2,
+            ne_k=1,
+            qsl=[0, 1],
+            table=[[2_147_483_646, -1]],
+            row_indices=[0],
+            column_starts=[0],
+            weights=torch.tensor([[[2_147_483_646, 1]]], dtype=torch.int32),
+            mods=torch.tensor([[2_147_483_647]], dtype=torch.int32),
+            sizes=torch.tensor([0, 2_147_483_647], dtype=torch.int32),
+        )
+    )
+
+    # INT32_MIN weight is a valid sign-extended uint64 weight.
+    _check(
+        _make_case(
+            ne_n=2,
+            ne_k=1,
+            qsl=[0, 1],
+            table=[[3, -1]],
+            row_indices=[0],
+            column_starts=[0],
+            weights=torch.tensor([[[-2_147_483_648, 1]]], dtype=torch.int32),
+            mods=torch.tensor([[97]], dtype=torch.int32),
+            sizes=torch.tensor([0, 1_000_000], dtype=torch.int32),
+        )
+    )
+
+    # A request that overruns its row follows the flat-table reference/native
+    # contract and continues into the next row.
+    _check(
+        _make_case(
+            ne_n=3,
+            ne_k=2,
+            qsl=[0, 2],
+            table=[[1, 2, 3, 4], [5, 6, 7, 8]],
+            row_indices=[0],
+            column_starts=[3],
+        )
+    )
+
+
+@pytest.mark.ngram_compute_n_gram_ids
 def test_zero_config_and_empty_batches():
     # ne_n == 1 -> no configurations, output has zero columns.
     _check(
@@ -343,6 +404,8 @@ def test_invalid_inputs():
         (dict(ne_mods=m.reshape(1, 2, 2)), ValueError),
         (dict(ne_mods=m[:, ::2]), ValueError),
         (dict(ne_mods=None), TypeError),
+        (dict(ne_mods=torch.zeros_like(m)), ValueError),
+        (dict(ne_mods=torch.full_like(m, -5)), ValueError),
         (dict(exclusive_ne_embedder_size_sums=es.cpu()), ValueError),
         (
             dict(exclusive_ne_embedder_size_sums=es.to(torch.int64)),
