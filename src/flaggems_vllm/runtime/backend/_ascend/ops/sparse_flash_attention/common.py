@@ -14,7 +14,6 @@
 
 """Shared SFA constants, metadata, paged addressing, copy and gather kernels."""
 
-import torch
 import triton
 import triton.language as tl
 
@@ -56,7 +55,6 @@ MAX_INLINE_TAIL_ROWS = 4
 # without materializing hundreds of MiB of FP32 partials at 64/128 heads.
 MAX_TAIL_PARTIAL_BYTES = 128 * 1024 * 1024
 MAX_GATHER_WORKSPACE_BYTES = 64 * 1024 * 1024
-STRIDED_COPY_BLOCK = 1024
 SCRATCH_ALIGNMENT_BYTES = 512
 SCRATCH_PERIOD_BYTES = 64 * 1024
 SCRATCH_STEP_BYTES = 8 * 1024
@@ -65,7 +63,6 @@ TL_INT32_MAX = tl.constexpr(INT32_MAX)
 TL_KV_DIM = tl.constexpr(KV_DIM)
 TL_ROPE_DIM = tl.constexpr(ROPE_DIM)
 TL_SENTINEL = tl.constexpr(VLLM_FINITE_SOFTMAX_SENTINEL)
-TL_FINITE_MASK_MAX_BLOCK = tl.constexpr(VLLM_FINITE_MASK_MAX_BLOCK_SIZE)
 TL_PIPE_SLOTS = tl.constexpr(PIPE_SLOTS)
 TL_NUM_SUBCORES = tl.constexpr(VECTOR_SUBCORES_PER_CUBE)
 TL_STATE_ROWS = tl.constexpr(PIPE_STATE_ROWS)
@@ -93,11 +90,11 @@ def _get_core_num(device):
 
 
 def _req_lanes(num_requests: int) -> int:
-    """Power-of-2 bucket for vectorized TND request lookup (0 = binary search)."""
+    """Keep the single-request fast path and bucket masked TND lookups (0 = binary)."""
     if num_requests <= 1:
         return 1
     if num_requests <= 128:
-        return triton.next_power_of_2(num_requests)
+        return max(32, triton.next_power_of_2(num_requests))
     return 0
 
 
@@ -105,20 +102,17 @@ def _pt_lanes(paged: bool, pages_per_request: int, limit: int) -> int:
     """Power-of-2 bucket for UB-resident page-table gather (0 = direct load)."""
     if not paged or pages_per_request <= 0 or pages_per_request > limit:
         return 0
-    return 2 if pages_per_request <= 2 else triton.next_power_of_2(pages_per_request)
+    # Masked loads let the same vector cover multiple small page tables.
+    return max(64, triton.next_power_of_2(pages_per_request))
 
 
 @triton.jit
-def _sfa_empty_row_stats(
-    kv_end, NUM_SPARSE_BLOCKS: tl.constexpr, SPARSE_BLOCK_SIZE: tl.constexpr
-):
-    if SPARSE_BLOCK_SIZE <= TL_FINITE_MASK_MAX_BLOCK:
-        return (
-            tl.where(kv_end > 0, TL_SENTINEL, 0.0),
-            tl.minimum(NUM_SPARSE_BLOCKS * SPARSE_BLOCK_SIZE, kv_end).to(tl.float32),
-        )
-    else:
-        return 0.0, 0.0
+def _sfa_empty_row_stats(kv_end, finite_mask_rows):
+    # A zero limit disables the finite-mask convention. kv_end is nonnegative.
+    return (
+        tl.where((kv_end > 0) & (finite_mask_rows > 0), TL_SENTINEL, 0.0),
+        tl.minimum(finite_mask_rows, kv_end).to(tl.float32),
+    )
 
 
 @triton.jit
@@ -267,7 +261,7 @@ def _sfa_sparse_cache_rows(
     sparse_positions,
     pages_per_request,
     num_physical_pages,
-    NUM_SPARSE_BLOCKS: tl.constexpr,
+    num_sparse_blocks,
     SPARSE_BLOCK_SIZE: tl.constexpr,
     SPARSE_BLOCK_LOG2: tl.constexpr,
     PAGED: tl.constexpr,
@@ -280,8 +274,8 @@ def _sfa_sparse_cache_rows(
         if SPARSE_BLOCK_SIZE == 1
         else (sparse_positions >> SPARSE_BLOCK_LOG2)
     )
-    in_bounds = entry_pos < NUM_SPARSE_BLOCKS
-    idx_base = sparse_indices_ptr + query_token_idx * NUM_SPARSE_BLOCKS
+    in_bounds = entry_pos < num_sparse_blocks
+    idx_base = sparse_indices_ptr + query_token_idx * num_sparse_blocks
     block_indices = tl.load(
         idx_base + tl.where(in_bounds, entry_pos, 0), in_bounds, other=-1
     )
@@ -453,52 +447,15 @@ def _sfa_store_strided_rows(
                     )
 
 
-@triton.jit
-def _sfa_copy_strided(
-    input_ptr,
-    output_ptr,
-    NUM_ELEMENTS: tl.constexpr,
-    INPUT_SHAPE: tl.constexpr,
-    INPUT_STRIDES: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    for blk in range(
-        tl.program_id(0), triton.cdiv(NUM_ELEMENTS, BLOCK), tl.num_programs(0)
-    ):
-        flat = blk.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-        rem = flat
-        offs = tl.zeros((BLOCK,), tl.int64)
-        for axis in tl.static_range(len(INPUT_SHAPE) - 1, -1, -1):
-            offs += (rem % INPUT_SHAPE[axis]) * INPUT_STRIDES[axis]
-            rem = rem // INPUT_SHAPE[axis]
-        tl.store(
-            output_ptr + flat,
-            tl.load(input_ptr + offs, flat < NUM_ELEMENTS, other=0),
-            flat < NUM_ELEMENTS,
-        )
-
-
 def _sfa_make_contiguous(tensor):
-    if tensor is None or tensor.is_contiguous():
-        return tensor
-    out = torch.empty(tuple(tensor.shape), dtype=tensor.dtype, device=tensor.device)
-    num_programs = min(
-        triton.cdiv(tensor.numel(), STRIDED_COPY_BLOCK),
-        _get_core_num(tensor.device)[1],
-    )
-    _sfa_copy_strided[(num_programs,)](
-        tensor,
-        out,
-        tensor.numel(),
-        tuple(tensor.shape),
-        tuple(tensor.stride()),
-        STRIDED_COPY_BLOCK,
-    )
-    return out
+    # Layout copy only. Specializing a copy kernel on every shape and stride
+    # tuple creates new binaries even for identical attention plans.
+    return None if tensor is None else tensor.contiguous()
 
 
 @triton.jit(
     do_not_specialize=[
+        "num_sparse_blocks",
         "token_offset",
         "num_query_tokens",
         "query_seq_capacity",
@@ -528,7 +485,7 @@ def _sfa_gather_sparse_kv(
     pages_per_request,
     REQ_LANES: tl.constexpr,
     PT_LANES: tl.constexpr,
-    NUM_SPARSE_BLOCKS: tl.constexpr,
+    num_sparse_blocks,
     PADDED_SPARSE: tl.constexpr,
     SPARSE_BLOCK_SIZE: tl.constexpr,
     SPARSE_BLOCK_LOG2: tl.constexpr,
@@ -545,7 +502,12 @@ def _sfa_gather_sparse_kv(
     ROPE_SPEC: tl.constexpr = None,
     USE_I64_CACHE: tl.constexpr = False,
 ):
-    blocks_per_token: tl.constexpr = PADDED_SPARSE // GATHER_ROWS
+    BLOCKS_PER_TOKEN: tl.constexpr = PADDED_SPARSE // GATHER_ROWS
+    entries = (
+        PADDED_SPARSE // SPARSE_BLOCK_SIZE
+        if num_sparse_blocks is None
+        else num_sparse_blocks
+    )
     pid = tl.program_id(0)
     num_cores = tl.num_programs(0)
     kv_cols = tl.arange(0, TL_KV_DIM)
@@ -559,9 +521,9 @@ def _sfa_gather_sparse_kv(
         cached_request_idx = tl.full((), -1, tl.int64)
     for token_idx in range(num_query_tokens):
         first_blk = (
-            pid + num_cores - (token_idx * blocks_per_token) % num_cores
+            pid + num_cores - (token_idx * BLOCKS_PER_TOKEN) % num_cores
         ) % num_cores
-        if (first_blk < blocks_per_token) or (pid == 0):
+        if (first_blk < BLOCKS_PER_TOKEN) or (pid == 0):
             local_token_idx = token_idx.to(tl.int64)
             global_token_idx = (token_offset + token_idx).to(tl.int64)
             request_idx, kv_end, kv_start = _sfa_query_meta(
@@ -582,7 +544,7 @@ def _sfa_gather_sparse_kv(
                 kv_start = request_idx * kv_seq_capacity
             if pid == 0:
                 tl.store(kv_end_out_ptr + local_token_idx, kv_end)
-            if first_blk < blocks_per_token:
+            if first_blk < BLOCKS_PER_TOKEN:
                 if PT_LANES > 0:
                     request_idx_i64 = request_idx.to(tl.int64)
                     if request_idx_i64 != cached_request_idx:
@@ -603,7 +565,7 @@ def _sfa_gather_sparse_kv(
                     + local_token_idx * PADDED_SPARSE * TL_ROPE_DIM
                 )
                 mask_tok_ptr = additive_mask_ptr + local_token_idx * PADDED_SPARSE
-                for blk in range(first_blk, blocks_per_token, num_cores):
+                for blk in range(first_blk, BLOCKS_PER_TOKEN, num_cores):
                     blk_base = blk * GATHER_ROWS
                     sparse_positions = blk_base + tl.arange(0, GATHER_ROWS)
                     rows, valid = _sfa_sparse_cache_rows(
@@ -616,7 +578,7 @@ def _sfa_gather_sparse_kv(
                         sparse_positions,
                         pages_per_request,
                         num_physical_pages,
-                        NUM_SPARSE_BLOCKS,
+                        entries,
                         SPARSE_BLOCK_SIZE,
                         SPARSE_BLOCK_LOG2,
                         PAGED,

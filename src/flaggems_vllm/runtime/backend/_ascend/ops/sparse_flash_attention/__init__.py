@@ -443,6 +443,40 @@ def _default_tle_kernels():
         return None
 
 
+def _index_meta(ctx):
+    """Only kernels that expand sparse indices need these specializations."""
+    return dict(
+        # BSND maps tokens to requests by division, without a TND lookup.
+        REQ_LANES=_req_lanes(ctx.num_requests) if ctx.layout_query == "TND" else 1,
+        QUERY_IS_TND=ctx.layout_query == "TND",
+        KV_IS_TND=ctx.layout_kv == "TND",
+        PAGED=ctx.paged,
+        HAS_QUERY_LENGTHS=ctx.actual_seq_lengths_query is not None,
+        HAS_KV_LENGTHS=ctx.actual_seq_lengths_kv is not None,
+        CAUSAL=ctx.sparse_mode == cfg.SPARSE_MODE_CAUSAL,
+        num_sparse_blocks=ctx.num_sparse_blocks,
+        SPARSE_BLOCK_SIZE=ctx.sparse_block_size,
+        SPARSE_BLOCK_LOG2=ctx.sparse_block_size.bit_length() - 1,
+        PAGE_SIZE=ctx.page_size,
+        PAGE_LOG2=ctx.page_log2,
+    )
+
+
+def _stats_meta(ctx, *, partials_only=False):
+    # Pipeline and tiled partials always carry max/sum. The general kernel
+    # also uses RETURN_STATS to write kv_end for the reduction.
+    return_stats = ctx.return_softmax_lse and not partials_only
+    finite_mask = (
+        return_stats and ctx.sparse_block_size <= cfg.VLLM_FINITE_MASK_MAX_BLOCK_SIZE
+    )
+    return dict(
+        RETURN_STATS=return_stats,
+        finite_mask_rows=(
+            ctx.num_sparse_blocks * ctx.sparse_block_size if finite_mask else 0
+        ),
+    )
+
+
 def _launch_combine(
     ctx,
     partials,
@@ -459,15 +493,22 @@ def _launch_combine(
 ):
     if tail_rows > 0:
         num_programs = min(num_vec, ctx.num_query_tokens * ctx.num_query_heads)
-        tail_block_rows = max(2, triton.next_power_of_2(tail_rows))
+        combine_meta = dict(
+            TAIL_BLOCK_ROWS=max(2, triton.next_power_of_2(tail_rows)),
+            main_sparse_rows=main_rows,
+            USE_I64_CACHE=use_i64_cache,
+            **_index_meta(ctx),
+        )
     else:
         head_groups = triton.cdiv(ctx.num_query_heads, head_block)
         num_programs = min(num_vec, ctx.num_query_tokens * head_groups)
-        tail_block_rows = 0
+        combine_meta = dict(HEAD_BLOCK=head_block)
+    # Only a reduction without a tail reads kv_end from the producer.
+    read_kv_end = not tail_rows and ctx.return_softmax_lse
     _sfa_split_combine[(num_programs,)](
         *partials,
         *outputs,
-        kv_end,
+        kv_end if read_kv_end else None,
         ctx.query,
         ctx.query_rope,
         ctx.key,
@@ -483,27 +524,14 @@ def _launch_combine(
         ctx.num_requests,
         ctx.pages_per_request,
         ctx.scale_value,
-        REQ_LANES=_req_lanes(ctx.num_requests),
-        NUM_QUERY_HEADS=ctx.num_query_heads,
-        PARTIAL_HEADS=partial_heads,
-        NUM_SPARSE_BLOCKS=ctx.num_sparse_blocks,
-        MAIN_SPARSE_ROWS=main_rows,
-        SPARSE_BLOCK_SIZE=ctx.sparse_block_size,
-        SPARSE_BLOCK_LOG2=ctx.sparse_block_size.bit_length() - 1,
-        TAIL_BLOCK_ROWS=tail_block_rows,
-        PAGE_SIZE=ctx.page_size,
-        PAGE_LOG2=ctx.page_log2,
-        QUERY_IS_TND=ctx.layout_query == "TND",
-        KV_IS_TND=ctx.layout_kv == "TND",
-        PAGED=ctx.paged,
-        HAS_QUERY_LENGTHS=ctx.actual_seq_lengths_query is not None,
-        HAS_KV_LENGTHS=ctx.actual_seq_lengths_kv is not None,
-        CAUSAL=ctx.sparse_mode == cfg.SPARSE_MODE_CAUSAL,
-        NUM_SPLITS=splits,
-        HEAD_BLOCK=head_block,
-        RETURN_STATS=ctx.return_softmax_lse,
-        HAS_PACKED_META=packed_meta,
-        USE_I64_CACHE=use_i64_cache,
+        num_query_heads=ctx.num_query_heads,
+        partial_heads=partial_heads,
+        num_splits=splits,
+        TWO_SPLITS=not tail_rows and splits == 2,
+        FULL_HEADS=not tail_rows and ctx.num_query_heads % head_block == 0,
+        HAS_PACKED_META=read_kv_end and packed_meta,
+        **_stats_meta(ctx),
+        **combine_meta,
     )
 
 
@@ -620,7 +648,15 @@ def _run_pipeline(ctx, outputs, tle_kernels, num_vec, plan, shared_layout, row_s
     pipe_kv_rows, main_rows, tail_rows = plan.tile_rows, plan.main_rows, plan.tail_rows
     num_programs, splits = plan.programs, plan.splits
     cross_query, inline_prep = plan.cross_query, plan.inline_prep
-    allow_exact_sort = plan.allow_exact_sort
+    # Fold unreachable sort branches before constructing the JIT key.
+    # Keep the original scheduling decision for inline preparation.
+    allow_exact_sort = (
+        plan.allow_exact_sort
+        and main_rows <= 2048
+        and (main_rows & (main_rows - 1)) == 0
+        and ctx.sparse_block_size == 1
+        and ctx.num_sparse_blocks == main_rows
+    )
     large_batch = ctx.num_query_tokens >= 16 and ctx.num_query_heads >= 16
     workspace_pad = (
         1 if (large_batch and not cross_query and shared_layout is not None) else 0
@@ -642,8 +678,18 @@ def _run_pipeline(ctx, outputs, tle_kernels, num_vec, plan, shared_layout, row_s
     packed_meta = torch.empty(
         (ctx.num_query_tokens,), dtype=torch.int32, device=ctx.query.device
     )
-    block_log2 = ctx.sparse_block_size.bit_length() - 1
-    req_lanes = _req_lanes(ctx.num_requests)
+    # Pass layout and mask constants to exactly one of the two kernels.
+    prep_meta = dict(
+        PT_LANES=_pt_lanes(
+            ctx.paged, ctx.pages_per_request, 4096 if inline_prep else 8192
+        ),
+        SHARED_KV_ROW_LAYOUT=shared_layout,
+        **_index_meta(ctx),
+    )
+    # A full window already encodes the entry count in its tile shape.
+    # A tail needs the original row stride, but only padding needs a mask.
+    if main_rows == ctx.num_sparse_blocks * ctx.sparse_block_size:
+        prep_meta["num_sparse_blocks"] = None
     if not inline_prep:
         prep_cores = min(num_vec, ctx.num_query_tokens)
         prepare_kernel[(prep_cores,)](
@@ -660,24 +706,12 @@ def _run_pipeline(ctx, outputs, tle_kernels, num_vec, plan, shared_layout, row_s
             ctx.num_physical_pages,
             ctx.num_requests,
             ctx.pages_per_request,
-            REQ_LANES=req_lanes,
-            PT_LANES=_pt_lanes(ctx.paged, ctx.pages_per_request, 8192),
-            QUERY_IS_TND=ctx.layout_query == "TND",
-            KV_IS_TND=ctx.layout_kv == "TND",
-            PAGED=ctx.paged,
-            HAS_QUERY_LENGTHS=ctx.actual_seq_lengths_query is not None,
-            HAS_KV_LENGTHS=ctx.actual_seq_lengths_kv is not None,
-            CAUSAL=ctx.sparse_mode == cfg.SPARSE_MODE_CAUSAL,
-            INPUT_SPARSE_BLOCKS=ctx.num_sparse_blocks,
+            NEED_BOUNDS=main_rows > ctx.num_sparse_blocks * ctx.sparse_block_size,
             MAIN_SPARSE_ROWS=main_rows,
             CHUNK=plan.prepare_chunk,
             KV_BLOCK_ROWS=pipe_kv_rows,
-            SPARSE_BLOCK_SIZE=ctx.sparse_block_size,
-            SPARSE_BLOCK_LOG2=block_log2,
-            PAGE_SIZE=ctx.page_size,
-            PAGE_LOG2=ctx.page_log2,
             ALLOW_EXACT_SORT=allow_exact_sort,
-            SHARED_KV_ROW_LAYOUT=shared_layout,
+            **prep_meta,
         )
     workspaces = _allocate_pipeline_workspaces(
         ctx, num_programs, pipe_heads, pipe_kv_rows, cross_query, workspace_pad
@@ -738,9 +772,6 @@ def _run_pipeline(ctx, outputs, tle_kernels, num_vec, plan, shared_layout, row_s
         PIPE_HEADS=pipe_heads,
         CROSS_QUERY=cross_query,
         NUM_SPARSE_ROWS=main_rows,
-        INPUT_SPARSE_BLOCKS=ctx.num_sparse_blocks,
-        SPARSE_BLOCK_SIZE=ctx.sparse_block_size,
-        SPARSE_BLOCK_LOG2=block_log2,
         KV_BLOCK_ROWS=pipe_kv_rows,
         QK_BLOCK_COLS=min(pipe_kv_rows, 256 if large_batch else 128),
         GATHER_ROWS=32,
@@ -751,23 +782,11 @@ def _run_pipeline(ctx, outputs, tle_kernels, num_vec, plan, shared_layout, row_s
         OUT_HEADS=output_heads,
         NUM_KV_SPLITS=splits,
         WS_PAD=workspace_pad,
-        RETURN_STATS=ctx.return_softmax_lse,
-        WRITE_PARTIALS=bool(tail_rows),
+        WRITE_PARTIALS=need_partials,
         INLINE_PREP=inline_prep,
         PROLOG_CHUNK=plan.prepare_chunk if inline_prep else 0,
-        REQ_LANES=req_lanes,
-        PT_LANES=(
-            _pt_lanes(ctx.paged, ctx.pages_per_request, 4096) if inline_prep else 0
-        ),
-        QUERY_IS_TND=ctx.layout_query == "TND",
-        KV_IS_TND=ctx.layout_kv == "TND",
-        PAGED=ctx.paged,
-        HAS_QUERY_LENGTHS=ctx.actual_seq_lengths_query is not None,
-        HAS_KV_LENGTHS=ctx.actual_seq_lengths_kv is not None,
-        CAUSAL=ctx.sparse_mode == cfg.SPARSE_MODE_CAUSAL,
-        PAGE_SIZE=ctx.page_size,
-        PAGE_LOG2=ctx.page_log2,
-        SHARED_KV_ROW_LAYOUT=shared_layout,
+        **_stats_meta(ctx, partials_only=need_partials),
+        **(prep_meta if inline_prep else {}),
         disable_auto_cv_work_space_manage=True,
         disable_auto_inject_block_sync=True,
         multibuffer=False,
@@ -799,7 +818,7 @@ def _run_tiled_or_general(ctx, outputs, num_cube, num_vec, kv_spec, rope_spec):
         ctx.key.numel() > cfg.MAX_INT32_CACHE_ELEMENTS
         or ctx.key_rope.numel() > cfg.MAX_INT32_CACHE_ELEMENTS
     )
-    block_log2 = ctx.sparse_block_size.bit_length() - 1
+    index_meta = _index_meta(ctx)
     expanded_rows = ctx.num_sparse_blocks * ctx.sparse_block_size
     head_block = (
         32
@@ -900,15 +919,27 @@ def _run_tiled_or_general(ctx, outputs, num_cube, num_vec, kv_spec, rope_spec):
         # With 16 heads, another 2x split on CANN 9.2.1 leaves only four
         # FP32 rows per AIV, below the 32-byte vector alignment.
         tiled_options = {"tile_mix_vector_loop": 1} if head_block == 16 else {}
+        tiled_stats = _stats_meta(ctx, partials_only=splits > 1)
+        # Contiguous gather only moves 16-bit payloads. Alias the storage
+        # without casting so FP16 and BF16 share the same gather binary.
+        gather_key, gather_rope = ctx.key, ctx.key_rope
+        dst_key, dst_rope = gathered_kv, gathered_rope
+        if contiguous_kv:
+            gather_key = gather_key.view(torch.int16)
+            gather_rope = gather_rope.view(torch.int16)
+            dst_key = dst_key.view(torch.int16)
+            dst_rope = dst_rope.view(torch.int16)
+        if padded_sparse_rows == expanded_rows:
+            index_meta["num_sparse_blocks"] = None
         for token_start in range(0, ctx.num_query_tokens, chunk_tokens):
             cur_tokens = min(chunk_tokens, ctx.num_query_tokens - token_start)
             _sfa_gather_sparse_kv[(num_vec,)](
-                ctx.key,
-                ctx.key_rope,
+                gather_key,
+                gather_rope,
                 ctx.sparse_indices,
                 ctx.block_table if ctx.paged else ctx.sparse_indices,
-                gathered_kv,
-                gathered_rope,
+                dst_key,
+                dst_rope,
                 mask,
                 kv_end,
                 ctx.query_lengths,
@@ -920,20 +951,9 @@ def _run_tiled_or_general(ctx, outputs, num_cube, num_vec, kv_spec, rope_spec):
                 ctx.num_physical_pages,
                 ctx.num_requests,
                 ctx.pages_per_request,
-                REQ_LANES=_req_lanes(ctx.num_requests),
                 PT_LANES=_pt_lanes(ctx.paged, ctx.pages_per_request, 4096),
-                NUM_SPARSE_BLOCKS=ctx.num_sparse_blocks,
                 PADDED_SPARSE=padded_sparse_rows,
-                SPARSE_BLOCK_SIZE=ctx.sparse_block_size,
-                SPARSE_BLOCK_LOG2=block_log2,
-                PAGE_SIZE=ctx.page_size,
-                PAGE_LOG2=ctx.page_log2,
-                QUERY_IS_TND=ctx.layout_query == "TND",
-                KV_IS_TND=ctx.layout_kv == "TND",
-                PAGED=ctx.paged,
-                HAS_QUERY_LENGTHS=ctx.actual_seq_lengths_query is not None,
-                HAS_KV_LENGTHS=ctx.actual_seq_lengths_kv is not None,
-                CAUSAL=ctx.sparse_mode == cfg.SPARSE_MODE_CAUSAL,
+                **index_meta,
                 GATHER_ROWS=gather_rows,
                 KV_SPEC=kv_spec,
                 ROPE_SPEC=rope_spec,
@@ -951,14 +971,14 @@ def _run_tiled_or_general(ctx, outputs, num_cube, num_vec, kv_spec, rope_spec):
                 token_start,
                 cur_tokens,
                 ctx.scale_value,
-                NUM_QUERY_HEADS=ctx.num_query_heads,
-                PADDED_SPARSE=padded_sparse_rows,
-                NUM_SPARSE_BLOCKS=ctx.num_sparse_blocks,
-                SPARSE_BLOCK_SIZE=ctx.sparse_block_size,
+                num_query_heads=ctx.num_query_heads,
+                padded_sparse=padded_sparse_rows,
+                num_splits=splits,
+                FULL_HEADS=ctx.num_query_heads % head_block == 0,
+                WRITE_PARTIALS=splits > 1,
                 HEAD_BLOCK=head_block,
                 KV_BLOCK=tiled_kv_rows,
-                NUM_SPLITS=splits,
-                RETURN_STATS=ctx.return_softmax_lse,
+                **tiled_stats,
                 limit_auto_multi_buffer_only_for_local_buffer=False,
                 limit_auto_multi_buffer_of_local_buffer="no-limit",
                 **tiled_options,
@@ -1028,24 +1048,14 @@ def _run_tiled_or_general(ctx, outputs, num_cube, num_vec, kv_spec, rope_spec):
         ctx.num_requests,
         ctx.pages_per_request,
         ctx.scale_value,
-        REQ_LANES=_req_lanes(ctx.num_requests),
         PT_LANES=_pt_lanes(ctx.paged, ctx.pages_per_request, 4096),
-        NUM_QUERY_HEADS=ctx.num_query_heads,
-        NUM_SPARSE_BLOCKS=ctx.num_sparse_blocks,
-        SPARSE_BLOCK_SIZE=ctx.sparse_block_size,
-        SPARSE_BLOCK_LOG2=block_log2,
-        PAGE_SIZE=ctx.page_size,
-        PAGE_LOG2=ctx.page_log2,
-        QUERY_IS_TND=ctx.layout_query == "TND",
-        KV_IS_TND=ctx.layout_kv == "TND",
-        PAGED=ctx.paged,
-        HAS_QUERY_LENGTHS=ctx.actual_seq_lengths_query is not None,
-        HAS_KV_LENGTHS=ctx.actual_seq_lengths_kv is not None,
-        CAUSAL=ctx.sparse_mode == cfg.SPARSE_MODE_CAUSAL,
-        RETURN_STATS=ctx.return_softmax_lse,
+        num_query_heads=ctx.num_query_heads,
+        **index_meta,
+        **_stats_meta(ctx),
         HEAD_BLOCK=head_block,
         KV_ROWS=kv_rows,
-        NUM_SPLITS=splits,
+        num_splits=splits,
+        WRITE_PARTIALS=splits > 1,
         KV_SPEC=kv_spec,
         ROPE_SPEC=rope_spec,
         USE_I64_CACHE=use_i64_cache,

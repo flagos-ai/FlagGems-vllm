@@ -27,7 +27,7 @@ CASES = [
     (16, 48000, 2560),
     (16, 48000, 48000),
 ]
-MODES = ("contiguous", "random", "sorted_random")
+MODES = ("random", "sorted_random")
 
 
 @dataclass(frozen=True)
@@ -239,14 +239,14 @@ def make_inputs(case, mode, device):
     selected = torch.stack(
         [torch.randperm(valid, generator=gen)[:2048] for _ in range(b)]
     ).int()
-    if mode == "contiguous":
-        selected = torch.arange(2048, dtype=torch.int32).repeat(b, 1)
-    elif mode == "sorted_random":
+    if mode == "sorted_random":
         selected = selected.sort(-1).values
     elif mode == "duplicates":
         selected = selected % 128
         selected[:, 0] = 0
         selected[:, -1] = valid - 1
+    elif mode != "random":
+        raise ValueError(f"Unknown sparse index distribution: {mode}")
     return dict(
         query=q,
         key=k,

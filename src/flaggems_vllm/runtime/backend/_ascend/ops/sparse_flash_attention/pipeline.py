@@ -80,7 +80,8 @@ def _sfa_prepare_token_indices(
     HAS_QUERY_LENGTHS: tl.constexpr,
     HAS_KV_LENGTHS: tl.constexpr,
     CAUSAL: tl.constexpr,
-    INPUT_SPARSE_BLOCKS: tl.constexpr,
+    num_sparse_blocks,
+    NEED_BOUNDS: tl.constexpr,
     MAIN_SPARSE_ROWS: tl.constexpr,
     KV_BLOCK_ROWS: tl.constexpr,
     CHUNK: tl.constexpr,
@@ -92,8 +93,10 @@ def _sfa_prepare_token_indices(
 ):
     """Expand one token's sparse entries into physical KV row IDs and validity."""
     BLOCK_ENTRIES: tl.constexpr = CHUNK // SPARSE_BLOCK_SIZE
-    NEED_BOUNDS: tl.constexpr = (
-        MAIN_SPARSE_ROWS > INPUT_SPARSE_BLOCKS * SPARSE_BLOCK_SIZE
+    entries = (
+        MAIN_SPARSE_ROWS // SPARSE_BLOCK_SIZE
+        if num_sparse_blocks is None
+        else num_sparse_blocks
     )
     request_idx, kv_end, kv_start = _sfa_query_meta(
         token_idx_i64,
@@ -113,7 +116,7 @@ def _sfa_prepare_token_indices(
         kv_start = request_idx * kv_seq_capacity
     kv_end_i32 = tl.minimum(kv_end, TL_INT32_MAX).to(tl.int32)
     kv_start_i32 = kv_start.to(tl.int32)
-    sparse_indices_tok_ptr = sparse_indices_ptr + token_idx_i64 * INPUT_SPARSE_BLOCKS
+    sparse_indices_tok_ptr = sparse_indices_ptr + token_idx_i64 * entries
     physical_row_tok_ptr = physical_row_indices_ptr + token_idx_i64 * MAIN_SPARSE_ROWS
     valid_mask_tok_ptr = valid_mask_ptr + token_idx_i64 * MAIN_SPARSE_ROWS
     block_table_row_ptr = block_table_ptr + request_idx * pages_per_request
@@ -137,7 +140,7 @@ def _sfa_prepare_token_indices(
         sparse_positions = chunk_idx * CHUNK + tl.arange(0, CHUNK)
         if SPARSE_BLOCK_SIZE == 1:
             if NEED_BOUNDS:
-                entry_in_bounds = sparse_positions < INPUT_SPARSE_BLOCKS
+                entry_in_bounds = sparse_positions < num_sparse_blocks
                 block_indices = tl.load(
                     sparse_indices_tok_ptr
                     + tl.where(entry_in_bounds, sparse_positions, 0),
@@ -151,7 +154,7 @@ def _sfa_prepare_token_indices(
                 # Avoid single-element tl.gather on Ascend Triton when
                 # CHUNK == SPARSE_BLOCK_SIZE.
                 if NEED_BOUNDS:
-                    entry_in_bounds = chunk_idx < INPUT_SPARSE_BLOCKS
+                    entry_in_bounds = chunk_idx < num_sparse_blocks
                     scalar_block = tl.load(
                         sparse_indices_tok_ptr
                         + tl.where(entry_in_bounds, chunk_idx, 0),
@@ -166,7 +169,7 @@ def _sfa_prepare_token_indices(
                     0, BLOCK_ENTRIES
                 )
                 if NEED_BOUNDS:
-                    entry_in_bounds = block_entry_idx < INPUT_SPARSE_BLOCKS
+                    entry_in_bounds = block_entry_idx < num_sparse_blocks
                     raw_block_indices = tl.load(
                         sparse_indices_tok_ptr
                         + tl.where(entry_in_bounds, block_entry_idx, 0),
@@ -274,6 +277,7 @@ def _sfa_prepare_token_indices(
 
 @triton.jit(
     do_not_specialize=[
+        "num_sparse_blocks",
         "num_query_tokens",
         "query_seq_capacity",
         "kv_seq_capacity",
@@ -304,7 +308,8 @@ def _sfa_prepare_indices(
     HAS_QUERY_LENGTHS: tl.constexpr,
     HAS_KV_LENGTHS: tl.constexpr,
     CAUSAL: tl.constexpr,
-    INPUT_SPARSE_BLOCKS: tl.constexpr,
+    num_sparse_blocks,
+    NEED_BOUNDS: tl.constexpr,
     MAIN_SPARSE_ROWS: tl.constexpr,
     CHUNK: tl.constexpr,
     KV_BLOCK_ROWS: tl.constexpr,
@@ -316,7 +321,6 @@ def _sfa_prepare_indices(
     SHARED_KV_ROW_LAYOUT: tl.constexpr = None,
 ):
     """Expand sparse entries into physical KV row IDs (all layouts & block sizes)."""
-    IS_POW2: tl.constexpr = (MAIN_SPARSE_ROWS & (MAIN_SPARSE_ROWS - 1)) == 0
     tl.static_assert(MAIN_SPARSE_ROWS % CHUNK == 0)
     pid = tl.program_id(0)
     num_cores = tl.num_programs(0)
@@ -358,7 +362,8 @@ def _sfa_prepare_indices(
             HAS_QUERY_LENGTHS,
             HAS_KV_LENGTHS,
             CAUSAL,
-            INPUT_SPARSE_BLOCKS,
+            num_sparse_blocks,
+            NEED_BOUNDS,
             MAIN_SPARSE_ROWS,
             KV_BLOCK_ROWS,
             CHUNK,
@@ -368,12 +373,7 @@ def _sfa_prepare_indices(
             PAGE_LOG2,
             SHARED_KV_ROW_LAYOUT,
         )
-        if (
-            ALLOW_EXACT_SORT
-            and IS_POW2
-            and MAIN_SPARSE_ROWS <= 2048
-            and SPARSE_BLOCK_SIZE == 1
-        ):
+        if ALLOW_EXACT_SORT:
             packed_meta = tl.load(packed_query_meta_ptr + token_idx_i64).to(tl.uint32)
             kv_end_val = (packed_meta & TL_META_END_MASK).to(tl.int32)
             required_tiles: tl.constexpr = (
@@ -384,7 +384,7 @@ def _sfa_prepare_indices(
             ):
                 sparse_positions = tl.arange(0, MAIN_SPARSE_ROWS)
                 sparse_indices_tok_ptr = (
-                    sparse_indices_ptr + token_idx_i64 * INPUT_SPARSE_BLOCKS
+                    sparse_indices_ptr + token_idx_i64 * MAIN_SPARSE_ROWS
                 )
                 block_indices = tl.load(sparse_indices_tok_ptr + sparse_positions)
                 if (
@@ -420,7 +420,10 @@ def _sfa_prepare_indices(
 
 
 @triton.jit(
+    do_not_specialize_on_alignment=["kv_ptr"],
     do_not_specialize=[
+        "num_sparse_blocks",
+        "finite_mask_rows",
         "num_query_tokens",
         "cache_row_span",
         "softmax_scale",
@@ -429,7 +432,7 @@ def _sfa_prepare_indices(
         "num_physical_pages",
         "num_requests",
         "pages_per_request",
-    ]
+    ],
 )
 def _sfa_pipeline(
     query_ptr,
@@ -468,9 +471,6 @@ def _sfa_pipeline(
     PIPE_HEADS: tl.constexpr,
     CROSS_QUERY: tl.constexpr,
     NUM_SPARSE_ROWS: tl.constexpr,
-    INPUT_SPARSE_BLOCKS: tl.constexpr,
-    SPARSE_BLOCK_SIZE: tl.constexpr,
-    SPARSE_BLOCK_LOG2: tl.constexpr,
     KV_BLOCK_ROWS: tl.constexpr,
     QK_BLOCK_COLS: tl.constexpr,
     GATHER_ROWS: tl.constexpr,
@@ -482,9 +482,13 @@ def _sfa_pipeline(
     NUM_KV_SPLITS: tl.constexpr,
     WS_PAD: tl.constexpr,
     RETURN_STATS: tl.constexpr,
-    WRITE_PARTIALS: tl.constexpr = False,
+    finite_mask_rows,
+    WRITE_PARTIALS: tl.constexpr,
     INLINE_PREP: tl.constexpr = False,
     PROLOG_CHUNK: tl.constexpr = 0,
+    num_sparse_blocks=None,
+    SPARSE_BLOCK_SIZE: tl.constexpr = 1,
+    SPARSE_BLOCK_LOG2: tl.constexpr = 0,
     REQ_LANES: tl.constexpr = 1,
     PT_LANES: tl.constexpr = 0,
     QUERY_IS_TND: tl.constexpr = False,
@@ -504,9 +508,7 @@ def _sfa_pipeline(
     BLOCKS_PER_TASK: tl.constexpr = NUM_SPARSE_ROWS // KV_BLOCK_ROWS // NUM_KV_SPLITS
     tl.static_assert(TL_PV_EVENT_BASE + TL_PIPE_SLOTS <= TL_PREP_EVENT)
     tl.static_assert(TL_PIPE_SLOTS == TL_OUTPUT_LAG + 1)
-    SINGLE_BLOCK_OUTPUT: tl.constexpr = (
-        BLOCKS_PER_TASK == 1 and NUM_KV_SPLITS == 1 and not WRITE_PARTIALS
-    )
+    SINGLE_BLOCK_OUTPUT: tl.constexpr = BLOCKS_PER_TASK == 1 and not WRITE_PARTIALS
     SPLIT_ROWS: tl.constexpr = NUM_SPARSE_ROWS // NUM_KV_SPLITS
     KV_WS_STRIDE: tl.constexpr = (KV_BLOCK_ROWS + WS_PAD) * TL_KV_DIM
     ROPE_WS_STRIDE: tl.constexpr = (KV_BLOCK_ROWS + WS_PAD) * TL_ROPE_DIM
@@ -577,7 +579,8 @@ def _sfa_pipeline(
                 HAS_QUERY_LENGTHS,
                 HAS_KV_LENGTHS,
                 CAUSAL,
-                INPUT_SPARSE_BLOCKS,
+                num_sparse_blocks,
+                num_sparse_blocks is not None,
                 NUM_SPARSE_ROWS,
                 KV_BLOCK_ROWS,
                 PROLOG_CHUNK,
@@ -1081,9 +1084,7 @@ def _sfa_pipeline(
                     ASCEND_PIPE.PIPE_MTE2,
                 )
                 SKIP_SUBCORE1_OUT: tl.constexpr = (
-                    ACTUAL_HEADS <= OUT_HEADS
-                    and NUM_KV_SPLITS == 1
-                    and not WRITE_PARTIALS
+                    ACTUAL_HEADS <= OUT_HEADS and not WRITE_PARTIALS
                 )
                 if (not SKIP_SUBCORE1_OUT) or (subcore_id == 0):
                     for head_block_idx in range(
@@ -1134,7 +1135,7 @@ def _sfa_pipeline(
                                 else:
                                     acc = pv_tile
                                 if output_block_idx == BLOCKS_PER_TASK - 1:
-                                    if NUM_KV_SPLITS == 1 and not WRITE_PARTIALS:
+                                    if not WRITE_PARTIALS:
                                         tl.store(
                                             out_ptr
                                             + token_idx_i64 * ACTUAL_HEADS * TL_KV_DIM
@@ -1151,8 +1152,7 @@ def _sfa_pipeline(
                                             )
                                             empty_max, empty_sum = _sfa_empty_row_stats(
                                                 kv_end,
-                                                INPUT_SPARSE_BLOCKS,
-                                                SPARSE_BLOCK_SIZE,
+                                                finite_mask_rows,
                                             )
                                             tl.store(
                                                 softmax_max_ptr
