@@ -174,6 +174,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.megamhc import (
     mega_mhc,
     mega_mhc_prepare,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.megamhc_shifted import mega_mhc_shifted
 from flaggems_vllm.runtime.backend._hygon.ops.megamoe import (
     megamoe_int8,
     prepare_megamoe_int8,
@@ -320,6 +321,7 @@ __all__ = [
     "matmul_persistent",
     "mega_mhc",
     "mega_mhc_prepare",
+    "mega_mhc_shifted",
     "megagate",
     "megamoe_fp8",
     "megamoe_int8",

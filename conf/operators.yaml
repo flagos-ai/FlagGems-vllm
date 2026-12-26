@@ -2638,6 +2638,25 @@ ops:
   stages:
     - alpha: '5.4'
     - alpha: '5.5'
+- id: megamhc_shifted
+  description: >-
+    Hygon BW1101 MegaMHC Shifted for DeepSeek-V4.1-Flash. Dynamic row counts
+    share two- or three-kernel schedules. The carried pre-mix forms the current
+    RMSNorm input, and FP32 projection produces the next pre/post/comb coefficients.
+    On warm Eager calls, an optional C++ host adapter validates the tensors and
+    submits the same compiled kernels on the current stream. Graph capture uses Triton.
+  for:
+    - mega_mhc_shifted
+    - sglang.kernels.ops.layernorm.mhc.mhc_mega_boundary
+  labels:
+    - fused
+    - TLE
+    - SGLang
+    - DeepSeekV4
+  kind:
+    - NeuralNetwork
+  stages:
+    - alpha: '5.5'
 - id: megamoe_fp8_hygon
   description: >-
     BW1101 FP8 W8A8 expert-parallel MegaMoE with persistent CTA dispatch,
