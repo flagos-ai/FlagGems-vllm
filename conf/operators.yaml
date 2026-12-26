@@ -3712,6 +3712,17 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: selective_scan_fwd
+  description: 'Mamba selective scan forward, matching vLLM torch.ops._C.selective_scan_fwd (varlen and batched, optional D/z/delta_bias/delta_softplus). Paged ssm_states and chunked prefill are not implemented yet.'
+  for:
+  - _C.selective_scan_fwd
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '5.5'
 - id: silu_and_mul
   description: A custom operator in vLLM as activation function for SwiGLU.
   for:

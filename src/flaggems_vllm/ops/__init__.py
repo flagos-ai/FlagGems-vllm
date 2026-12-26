@@ -412,6 +412,7 @@ from flaggems_vllm.ops.mhc_with_norm import (
 from flaggems_vllm.ops.mla_prefill import mla_prefill
 from flaggems_vllm.ops.pad_indexer_heads import pad_indexer_heads
 from flaggems_vllm.ops.paged_mqa import paged_mqa_logits
+from flaggems_vllm.ops.selective_scan_fwd import selective_scan_fwd
 from flaggems_vllm.ops.topk_sigmoid import topk_sigmoid
 from flaggems_vllm.ops.vit_attention import (
     vision_flash_attn_varlen,
@@ -673,6 +674,7 @@ __all__ = [
     "scatter_decode_tokens",
     "scatter_state_rows",
     "select_candidate_blocks_cooperative",
+    "selective_scan_fwd",
     "silu_and_mul",
     "silu_and_mul_dynamic_int8_quant",
     "silu_and_mul_out",
