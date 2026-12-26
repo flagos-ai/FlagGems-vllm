@@ -121,26 +121,10 @@ if dialect is not None and runtime.device.vendor_name == "ascend":
         @dialect(
             name="cann",
             file=_MARLIN_CUBE_CPP_REL,
-            extern_func_name="marlin_nd2nz_fp16",
-            pipeline={"core": "cube", "pipe": "PIPE_MTE2"},
-        )
-        def _raw_marlin_nd2nz_fp16(*args, **kwargs): ...
-
-        @dialect(
-            name="cann",
-            file=_MARLIN_CUBE_CPP_REL,
             extern_func_name="marlin_load_l12l0a_bf16",
             pipeline={"core": "cube", "pipe": "PIPE_MTE1"},
         )
         def _raw_marlin_load_l12l0a_bf16(*args, **kwargs): ...
-
-        @dialect(
-            name="cann",
-            file=_MARLIN_CUBE_CPP_REL,
-            extern_func_name="marlin_load_l12l0a_fp16",
-            pipeline={"core": "cube", "pipe": "PIPE_MTE1"},
-        )
-        def _raw_marlin_load_l12l0a_fp16(*args, **kwargs): ...
 
         @dialect(
             name="cann",
@@ -153,14 +137,6 @@ if dialect is not None and runtime.device.vendor_name == "ascend":
         @dialect(
             name="cann",
             file=_MARLIN_CUBE_CPP_REL,
-            extern_func_name="marlin_load_l12l0b_fp16",
-            pipeline={"core": "cube", "pipe": "PIPE_MTE1"},
-        )
-        def _raw_marlin_load_l12l0b_fp16(*args, **kwargs): ...
-
-        @dialect(
-            name="cann",
-            file=_MARLIN_CUBE_CPP_REL,
             extern_func_name="marlin_mmad_bf16",
             pipeline={"core": "cube", "pipe": "PIPE_M"},
         )
@@ -169,26 +145,10 @@ if dialect is not None and runtime.device.vendor_name == "ascend":
         @dialect(
             name="cann",
             file=_MARLIN_CUBE_CPP_REL,
-            extern_func_name="marlin_mmad_fp16",
-            pipeline={"core": "cube", "pipe": "PIPE_M"},
-        )
-        def _raw_marlin_mmad_fp16(*args, **kwargs): ...
-
-        @dialect(
-            name="cann",
-            file=_MARLIN_CUBE_CPP_REL,
             extern_func_name="marlin_fixpipe_f32_to_bf16",
             pipeline={"core": "cube", "pipe": "PIPE_MTE2"},
         )
         def _raw_marlin_fixpipe_f32_to_bf16(*args, **kwargs): ...
-
-        @dialect(
-            name="cann",
-            file=_MARLIN_CUBE_CPP_REL,
-            extern_func_name="marlin_fixpipe_f32_to_fp16",
-            pipeline={"core": "cube", "pipe": "PIPE_MTE2"},
-        )
-        def _raw_marlin_fixpipe_f32_to_fp16(*args, **kwargs): ...
 
         _HAS_MARLIN_CUBE_DIALECT = True
     except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError):
@@ -390,7 +350,6 @@ def _cube_nd2nz(
     cols,
     src_stride,
     dst_nz_c0_stride,
-    IS_BF16: tl.constexpr,
 ):
     args = [
         src_ptr,
@@ -401,10 +360,7 @@ def _cube_nd2nz(
         _cube_i64(src_stride),
         _cube_i32(dst_nz_c0_stride),
     ]
-    if IS_BF16:
-        tle_raw.call(_raw_marlin_nd2nz_bf16, args, output_indices=[])
-    else:
-        tle_raw.call(_raw_marlin_nd2nz_fp16, args, output_indices=[])
+    tle_raw.call(_raw_marlin_nd2nz_bf16, args, output_indices=[])
 
 
 @triton.jit
@@ -415,7 +371,6 @@ def _cube_load_l12l0a(
     src_stride,
     repeat_times,
     num_steps,
-    IS_BF16: tl.constexpr,
 ):
     args = [
         _cube_i32(l0a_byte_off),
@@ -425,10 +380,7 @@ def _cube_load_l12l0a(
         _cube_i32(repeat_times),
         _cube_i32(num_steps),
     ]
-    if IS_BF16:
-        tle_raw.call(_raw_marlin_load_l12l0a_bf16, args, output_indices=[])
-    else:
-        tle_raw.call(_raw_marlin_load_l12l0a_fp16, args, output_indices=[])
+    tle_raw.call(_raw_marlin_load_l12l0a_bf16, args, output_indices=[])
 
 
 @triton.jit
@@ -441,7 +393,6 @@ def _cube_load_l12l0b(
     if_transpose,
     repeat_times,
     num_steps,
-    IS_BF16: tl.constexpr,
 ):
     args = [
         _cube_i32(l0b_byte_off),
@@ -453,10 +404,7 @@ def _cube_load_l12l0b(
         _cube_i32(repeat_times),
         _cube_i32(num_steps),
     ]
-    if IS_BF16:
-        tle_raw.call(_raw_marlin_load_l12l0b_bf16, args, output_indices=[])
-    else:
-        tle_raw.call(_raw_marlin_load_l12l0b_fp16, args, output_indices=[])
+    tle_raw.call(_raw_marlin_load_l12l0b_bf16, args, output_indices=[])
 
 
 @triton.jit
@@ -468,7 +416,6 @@ def _cube_mmad(
     k,
     n,
     init_c,
-    IS_BF16: tl.constexpr,
 ):
     args = [
         _cube_i32(l0c_byte_off),
@@ -479,10 +426,7 @@ def _cube_mmad(
         _cube_i32(n),
         _cube_i32(init_c),
     ]
-    if IS_BF16:
-        tle_raw.call(_raw_marlin_mmad_bf16, args, output_indices=[])
-    else:
-        tle_raw.call(_raw_marlin_mmad_fp16, args, output_indices=[])
+    tle_raw.call(_raw_marlin_mmad_bf16, args, output_indices=[])
 
 
 @triton.jit
@@ -494,7 +438,6 @@ def _cube_fixpipe(
     m_size,
     src_stride,
     dst_stride,
-    IS_BF16: tl.constexpr,
 ):
     args = [
         dst_ptr,
@@ -505,10 +448,7 @@ def _cube_fixpipe(
         _cube_i32(src_stride),
         _cube_i32(dst_stride),
     ]
-    if IS_BF16:
-        tle_raw.call(_raw_marlin_fixpipe_f32_to_bf16, args, output_indices=[])
-    else:
-        tle_raw.call(_raw_marlin_fixpipe_f32_to_fp16, args, output_indices=[])
+    tle_raw.call(_raw_marlin_fixpipe_f32_to_bf16, args, output_indices=[])
 
 
 @triton.jit
@@ -518,14 +458,13 @@ def _cube_load_b_slab_to_l1(
     l1_b_off,
     BN: tl.constexpr,
     TRANSPOSE_B: tl.constexpr,
-    IS_BF16: tl.constexpr,
 ):
     if TRANSPOSE_B != 0:
         # N-major panel slab in GM: [BN, 128], stride 128.
-        _cube_nd2nz(panel_ptr, panel_off, l1_b_off, BN, 128, 128, BN, IS_BF16)
+        _cube_nd2nz(panel_ptr, panel_off, l1_b_off, BN, 128, 128, BN)
     else:
         # K-major panel slab in GM: [128, BN], stride BN.
-        _cube_nd2nz(panel_ptr, panel_off, l1_b_off, 128, BN, BN, 128, IS_BF16)
+        _cube_nd2nz(panel_ptr, panel_off, l1_b_off, 128, BN, BN, 128)
 
 
 @triton.jit
@@ -535,10 +474,9 @@ def _cube_l1_to_l0a(
     m_pad,
     K0_BLK: tl.constexpr,
     K_SUB1: tl.constexpr,
-    IS_BF16: tl.constexpr,
 ):
     m1 = m_pad >> 4
-    _cube_load_l12l0a(l0a_off, l1_a_off, K0_BLK * m1, m1, K_SUB1, m1, IS_BF16)
+    _cube_load_l12l0a(l0a_off, l1_a_off, K0_BLK * m1, m1, K_SUB1, m1)
 
 
 @triton.jit
@@ -549,17 +487,14 @@ def _cube_l1_to_l0b_full(
     TRANSPOSE_B: tl.constexpr,
     K0_BLK: tl.constexpr,
     K_SUB1: tl.constexpr,
-    IS_BF16: tl.constexpr,
 ):
     N1: tl.constexpr = BN >> 4
     if TRANSPOSE_B != 0:
         # N-major L1 zN: fractal (n_blk, k_blk) at k_blk * N1 + n_blk (no transpose).
-        _cube_load_l12l0b(
-            l0b_off, l1_b_off, K0_BLK * N1, 0, 1, 0, K_SUB1 * N1, 1, IS_BF16
-        )
+        _cube_load_l12l0b(l0b_off, l1_b_off, K0_BLK * N1, 0, 1, 0, K_SUB1 * N1, 1)
     else:
         # K-major L1 zN: fractal (k_blk, n_blk) at n_blk * 8 + k_blk (transpose 16x16).
-        _cube_load_l12l0b(l0b_off, l1_b_off, K0_BLK, 1, 8, 1, N1, K_SUB1, IS_BF16)
+        _cube_load_l12l0b(l0b_off, l1_b_off, K0_BLK, 1, 8, 1, N1, K_SUB1)
 
 
 @triton.jit
@@ -568,14 +503,13 @@ def _cube_l1_to_l0b_half128(
     l1_b_off,
     N0_BLK: tl.constexpr,
     TRANSPOSE_B: tl.constexpr,
-    IS_BF16: tl.constexpr,
 ):
     if TRANSPOSE_B != 0:
         # N-major L1 zN: N1 = 16, K1 = 8, fractal at k_rel * 16 + N0_BLK.
-        _cube_load_l12l0b(l0b_off, l1_b_off, N0_BLK, 16, 1, 0, 8, 8, IS_BF16)
+        _cube_load_l12l0b(l0b_off, l1_b_off, N0_BLK, 16, 1, 0, 8, 8)
     else:
         # K-major L1 zN: K1 = 8, N1 = 16, fractal at N0_BLK * 8 + k_rel.
-        _cube_load_l12l0b(l0b_off, l1_b_off, N0_BLK * 8, 1, 8, 1, 8, 8, IS_BF16)
+        _cube_load_l12l0b(l0b_off, l1_b_off, N0_BLK * 8, 1, 8, 1, 8, 8)
 
 
 @triton.jit
@@ -585,7 +519,6 @@ def _cube_k128_slab_l0_pingpong(
     m_pad,
     BN: tl.constexpr,
     TRANSPOSE_B: tl.constexpr,
-    IS_BF16: tl.constexpr,
     MAY_BE_FIRST: tl.constexpr,
     is_first_k,
     wait_fix_on_first,
@@ -596,8 +529,8 @@ def _cube_k128_slab_l0_pingpong(
     """Consume one K128 slab from L1 via 2-bank L0A/L0B ping-pong (EVENT_ID4/5)."""
     # K sub-step 0 (k = 0..63) -> L0 bank 0 (EVENT_ID4).
     tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 4)
-    _cube_l1_to_l0a(L0_BANK0_OFF, l1_a_off, m_pad, 0, 4, IS_BF16)
-    _cube_l1_to_l0b_full(L0_BANK0_OFF, l1_b_off, BN, TRANSPOSE_B, 0, 4, IS_BF16)
+    _cube_l1_to_l0a(L0_BANK0_OFF, l1_a_off, m_pad, 0, 4)
+    _cube_l1_to_l0b_full(L0_BANK0_OFF, l1_b_off, BN, TRANSPOSE_B, 0, 4)
     tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, 4)
     if MAY_BE_FIRST:
         if is_first_k != 0:
@@ -612,21 +545,20 @@ def _cube_k128_slab_l0_pingpong(
         64,
         BN,
         is_first_k if MAY_BE_FIRST else 0,
-        IS_BF16,
     )
     tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 4)
 
     # K sub-step 1 (k = 64..127) -> L0 bank 1 (EVENT_ID5).
     tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 5)
-    _cube_l1_to_l0a(L0_BANK1_OFF, l1_a_off, m_pad, 4, 4, IS_BF16)
-    _cube_l1_to_l0b_full(L0_BANK1_OFF, l1_b_off, BN, TRANSPOSE_B, 4, 4, IS_BF16)
+    _cube_l1_to_l0a(L0_BANK1_OFF, l1_a_off, m_pad, 4, 4)
+    _cube_l1_to_l0b_full(L0_BANK1_OFF, l1_b_off, BN, TRANSPOSE_B, 4, 4)
     if STATIC_BANK:
         _tile_set_flag_mod4(TILE_PIPE_MTE1, TILE_PIPE_MTE2, L1_BANK_CONST)
     else:
         _set_flag_b4(TILE_PIPE_MTE1, TILE_PIPE_MTE2, l1_bank)
     tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, 5)
     tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, 5)
-    _cube_mmad(L0C_0_OFF, L0_BANK1_OFF, L0_BANK1_OFF, m_pad, 64, BN, 0, IS_BF16)
+    _cube_mmad(L0C_0_OFF, L0_BANK1_OFF, L0_BANK1_OFF, m_pad, 64, BN, 0)
     tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 5)
 
 
@@ -641,7 +573,6 @@ def _marlin_cube_panel_short_k256(
     count,
     OUT_STRIDE: tl.constexpr,
     TRANSPOSE_B: tl.constexpr,
-    IS_BF16: tl.constexpr,
     wait_prev_fix,
     drain_fix_end,
 ):
@@ -653,11 +584,9 @@ def _marlin_cube_panel_short_k256(
     #   (M<->MTE1):    0 = L0A both halves, 4 = L0B_0, 5 = L0B_1
     #   (M<->FIX):     2 = L0C_0 (cross-panel carry), 3 = L0C_1
     #   (FIX->MTE2):   0 = exit drain
+    _cube_load_b_slab_to_l1(panel_ptr, panel_off64, SHORT_L1_B0_OFF, 256, TRANSPOSE_B)
     _cube_load_b_slab_to_l1(
-        panel_ptr, panel_off64, SHORT_L1_B0_OFF, 256, TRANSPOSE_B, IS_BF16
-    )
-    _cube_load_b_slab_to_l1(
-        panel_ptr, panel_off64 + 32768, SHORT_L1_B1_OFF, 256, TRANSPOSE_B, IS_BF16
+        panel_ptr, panel_off64 + 32768, SHORT_L1_B1_OFF, 256, TRANSPOSE_B
     )
     tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
     tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
@@ -677,7 +606,7 @@ def _marlin_cube_panel_short_k256(
     vm0 = tl.minimum(count, 128)
     mp0 = ((vm0 + 15) // 16) * 16
     tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 0)
-    _cube_nd2nz(a_ptr, a_off64, SHORT_L1_A0_OFF, vm0, 256, 256, mp0, IS_BF16)
+    _cube_nd2nz(a_ptr, a_off64, SHORT_L1_A0_OFF, vm0, 256, 256, mp0)
     tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
 
     for t in range(num_tiles):
@@ -694,42 +623,40 @@ def _marlin_cube_panel_short_k256(
             nmp = ((nvm + 15) // 16) * 16
             l1_a_nxt = tl.where(nxt == 0, SHORT_L1_A0_OFF, SHORT_L1_A1_OFF)
             _wait_flag_b2(TILE_PIPE_MTE1, TILE_PIPE_MTE2, nxt, 0, 1)
-            _cube_nd2nz(
-                a_ptr, a_off64 + nstart64 * 256, l1_a_nxt, nvm, 256, 256, nmp, IS_BF16
-            )
+            _cube_nd2nz(a_ptr, a_off64 + nstart64 * 256, l1_a_nxt, nvm, 256, 256, nmp)
             _set_flag_b2(TILE_PIPE_MTE2, TILE_PIPE_MTE1, nxt, 0, 1)
 
         # Load both K-halves of A[t] into L0A_0 and L0A_1.
         _wait_flag_b2(TILE_PIPE_MTE2, TILE_PIPE_MTE1, cur, 0, 1)
         tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 0)
         l1_a_cur = tl.where(cur == 0, SHORT_L1_A0_OFF, SHORT_L1_A1_OFF)
-        _cube_l1_to_l0a(L0_BANK0_OFF, l1_a_cur, mp, 0, 8, IS_BF16)
-        _cube_l1_to_l0a(L0_BANK1_OFF, l1_a_cur, mp, 8, 8, IS_BF16)
+        _cube_l1_to_l0a(L0_BANK0_OFF, l1_a_cur, mp, 0, 8)
+        _cube_l1_to_l0a(L0_BANK1_OFF, l1_a_cur, mp, 8, 8)
         _set_flag_b2(TILE_PIPE_MTE1, TILE_PIPE_MTE2, cur, 0, 1)
         tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, 0)
 
         # Left 128 columns -> L0C_0.
         tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 4)
-        _cube_l1_to_l0b_half128(L0_BANK0_OFF, SHORT_L1_B0_OFF, 0, TRANSPOSE_B, IS_BF16)
+        _cube_l1_to_l0b_half128(L0_BANK0_OFF, SHORT_L1_B0_OFF, 0, TRANSPOSE_B)
         tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, 4)
 
         tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 5)
-        _cube_l1_to_l0b_half128(L0_BANK1_OFF, SHORT_L1_B1_OFF, 0, TRANSPOSE_B, IS_BF16)
+        _cube_l1_to_l0b_half128(L0_BANK1_OFF, SHORT_L1_B1_OFF, 0, TRANSPOSE_B)
         tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, 5)
 
         tle.dsa.tile_wait_flag(TILE_PIPE_FIX, TILE_PIPE_M, 2)
         tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, 0)
         tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, 4)
-        _cube_mmad(L0C_0_OFF, L0_BANK0_OFF, L0_BANK0_OFF, mp, 128, 128, 1, IS_BF16)
+        _cube_mmad(L0C_0_OFF, L0_BANK0_OFF, L0_BANK0_OFF, mp, 128, 128, 1)
         tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 4)
 
         # Prefetch right-128 kb=0 into L0B_0 while left-128 kb=1 executes.
         tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 4)
-        _cube_l1_to_l0b_half128(L0_BANK0_OFF, SHORT_L1_B0_OFF, 8, TRANSPOSE_B, IS_BF16)
+        _cube_l1_to_l0b_half128(L0_BANK0_OFF, SHORT_L1_B0_OFF, 8, TRANSPOSE_B)
         tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, 4)
 
         tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, 5)
-        _cube_mmad(L0C_0_OFF, L0_BANK1_OFF, L0_BANK1_OFF, mp, 128, 128, 0, IS_BF16)
+        _cube_mmad(L0C_0_OFF, L0_BANK1_OFF, L0_BANK1_OFF, mp, 128, 128, 0)
         tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 5)
         tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_FIX, 2)
 
@@ -743,22 +670,21 @@ def _marlin_cube_panel_short_k256(
             vm,
             mp,
             OUT_STRIDE,
-            IS_BF16,
         )
         tle.dsa.tile_set_flag(TILE_PIPE_FIX, TILE_PIPE_M, 2)
 
         # Right 128 columns -> L0C_1.
         tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 5)
-        _cube_l1_to_l0b_half128(L0_BANK1_OFF, SHORT_L1_B1_OFF, 8, TRANSPOSE_B, IS_BF16)
+        _cube_l1_to_l0b_half128(L0_BANK1_OFF, SHORT_L1_B1_OFF, 8, TRANSPOSE_B)
         tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, 5)
 
         tle.dsa.tile_wait_flag(TILE_PIPE_FIX, TILE_PIPE_M, 3)
         tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, 4)
-        _cube_mmad(L0C_1_OFF, L0_BANK0_OFF, L0_BANK0_OFF, mp, 128, 128, 1, IS_BF16)
+        _cube_mmad(L0C_1_OFF, L0_BANK0_OFF, L0_BANK0_OFF, mp, 128, 128, 1)
         tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 4)
 
         tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, 5)
-        _cube_mmad(L0C_1_OFF, L0_BANK1_OFF, L0_BANK1_OFF, mp, 128, 128, 0, IS_BF16)
+        _cube_mmad(L0C_1_OFF, L0_BANK1_OFF, L0_BANK1_OFF, mp, 128, 128, 0)
         tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 5)
         tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 0)
         tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_FIX, 3)
@@ -773,7 +699,6 @@ def _marlin_cube_panel_short_k256(
             vm,
             mp,
             OUT_STRIDE,
-            IS_BF16,
         )
         tle.dsa.tile_set_flag(TILE_PIPE_FIX, TILE_PIPE_M, 3)
 
@@ -800,7 +725,6 @@ def _marlin_cube_panel_short_k1024(
     count,
     OUT_STRIDE: tl.constexpr,
     TRANSPOSE_B: tl.constexpr,
-    IS_BF16: tl.constexpr,
     wait_prev_fix,
     drain_fix_end,
 ):
@@ -828,7 +752,6 @@ def _marlin_cube_panel_short_k1024(
                     128,
                     128,
                     128,
-                    IS_BF16,
                 )
             else:
                 _cube_nd2nz(
@@ -839,7 +762,6 @@ def _marlin_cube_panel_short_k1024(
                     128,
                     256,
                     128,
-                    IS_BF16,
                 )
         tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
         tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
@@ -858,7 +780,6 @@ def _marlin_cube_panel_short_k1024(
                 128,
                 1024,
                 128,
-                IS_BF16,
             )
             _tile_set_flag_mod4(TILE_PIPE_MTE2, TILE_PIPE_MTE1, p)
 
@@ -888,7 +809,6 @@ def _marlin_cube_panel_short_k1024(
                         128,
                         1024,
                         mp,
-                        IS_BF16,
                     )
                     _tile_set_flag_next4(TILE_PIPE_MTE2, TILE_PIPE_MTE1, kb)
                 else:
@@ -906,14 +826,13 @@ def _marlin_cube_panel_short_k1024(
                             128,
                             1024,
                             nmp,
-                            IS_BF16,
                         )
                         _tile_set_flag_next4(TILE_PIPE_MTE2, TILE_PIPE_MTE1, kb)
 
                 _tile_wait_flag_mod4(TILE_PIPE_MTE2, TILE_PIPE_MTE1, kb)
                 _tile_wait_flag_l0(TILE_PIPE_M, TILE_PIPE_MTE1, kb)
-                _cube_l1_to_l0a(L0_OFF, L1_A_CUR, mp, 0, 8, IS_BF16)
-                _cube_l1_to_l0b_full(L0_OFF, L1_B_CUR, 128, TRANSPOSE_B, 0, 8, IS_BF16)
+                _cube_l1_to_l0a(L0_OFF, L1_A_CUR, mp, 0, 8)
+                _cube_l1_to_l0b_full(L0_OFF, L1_B_CUR, 128, TRANSPOSE_B, 0, 8)
                 _tile_set_flag_mod4(TILE_PIPE_MTE1, TILE_PIPE_MTE2, kb)
                 _tile_set_flag_l0(TILE_PIPE_MTE1, TILE_PIPE_M, kb)
 
@@ -928,7 +847,6 @@ def _marlin_cube_panel_short_k1024(
                     128,
                     128,
                     1 if kb == 0 else 0,
-                    IS_BF16,
                 )
                 _tile_set_flag_l0(TILE_PIPE_M, TILE_PIPE_MTE1, kb)
 
@@ -942,7 +860,6 @@ def _marlin_cube_panel_short_k1024(
                 vm,
                 mp,
                 OUT_STRIDE,
-                IS_BF16,
             )
             _set_flag_b2(TILE_PIPE_FIX, TILE_PIPE_M, c_bank, 2, 3)
 
@@ -975,7 +892,6 @@ def _marlin_cube_panel_long_k(
     BN: tl.constexpr,
     OUT_STRIDE: tl.constexpr,
     TRANSPOSE_B: tl.constexpr,
-    IS_BF16: tl.constexpr,
     wait_prev_fix,
     drain_fix_end,
 ):
@@ -1008,7 +924,6 @@ def _marlin_cube_panel_long_k(
                 128,
                 K,
                 pmp0,
-                IS_BF16,
             )
             _cube_load_b_slab_to_l1(
                 panel_ptr,
@@ -1016,7 +931,6 @@ def _marlin_cube_panel_long_k(
                 p * L1_BANK_STRIDE + L1_B0_OFF,
                 BN,
                 TRANSPOSE_B,
-                IS_BF16,
             )
             _tile_set_flag_mod4(TILE_PIPE_MTE2, TILE_PIPE_MTE1, p)
 
@@ -1046,7 +960,6 @@ def _marlin_cube_panel_long_k(
                             128,
                             K,
                             mp,
-                            IS_BF16,
                         )
                         _cube_load_b_slab_to_l1(
                             panel_ptr,
@@ -1054,7 +967,6 @@ def _marlin_cube_panel_long_k(
                             L1_B_NXT,
                             BN,
                             TRANSPOSE_B,
-                            IS_BF16,
                         )
                         _tile_set_flag_next4(TILE_PIPE_MTE2, TILE_PIPE_MTE1, b)
                     else:
@@ -1075,7 +987,6 @@ def _marlin_cube_panel_long_k(
                                 128,
                                 K,
                                 nmp,
-                                IS_BF16,
                             )
                             _cube_load_b_slab_to_l1(
                                 panel_ptr,
@@ -1083,7 +994,6 @@ def _marlin_cube_panel_long_k(
                                 L1_B_NXT,
                                 BN,
                                 TRANSPOSE_B,
-                                IS_BF16,
                             )
                             _tile_set_flag_next4(TILE_PIPE_MTE2, TILE_PIPE_MTE1, b)
 
@@ -1096,7 +1006,6 @@ def _marlin_cube_panel_long_k(
                             mp,
                             BN,
                             TRANSPOSE_B,
-                            IS_BF16,
                             True,
                             is_first,
                             1,
@@ -1111,7 +1020,6 @@ def _marlin_cube_panel_long_k(
                             mp,
                             BN,
                             TRANSPOSE_B,
-                            IS_BF16,
                             False,
                             0,
                             0,
@@ -1130,7 +1038,6 @@ def _marlin_cube_panel_long_k(
                 vm,
                 mp,
                 OUT_STRIDE,
-                IS_BF16,
             )
             tle.dsa.tile_set_flag(TILE_PIPE_FIX, TILE_PIPE_M, 2)
     else:
@@ -1152,7 +1059,6 @@ def _marlin_cube_panel_long_k(
                     128,
                     K,
                     pmp,
-                    IS_BF16,
                 )
                 _cube_load_b_slab_to_l1(
                     panel_ptr,
@@ -1160,7 +1066,6 @@ def _marlin_cube_panel_long_k(
                     p * L1_BANK_STRIDE + L1_B0_OFF,
                     BN,
                     TRANSPOSE_B,
-                    IS_BF16,
                 )
                 _tile_set_flag_mod4(TILE_PIPE_MTE2, TILE_PIPE_MTE1, p)
 
@@ -1182,7 +1087,6 @@ def _marlin_cube_panel_long_k(
                     128,
                     K,
                     nmp,
-                    IS_BF16,
                 )
                 _cube_load_b_slab_to_l1(
                     panel_ptr,
@@ -1190,7 +1094,6 @@ def _marlin_cube_panel_long_k(
                     nb * L1_BANK_STRIDE + L1_B0_OFF,
                     BN,
                     TRANSPOSE_B,
-                    IS_BF16,
                 )
                 _set_flag_b4(TILE_PIPE_MTE2, TILE_PIPE_MTE1, nb)
 
@@ -1210,7 +1113,6 @@ def _marlin_cube_panel_long_k(
                 mp,
                 BN,
                 TRANSPOSE_B,
-                IS_BF16,
                 True,
                 is_first,
                 1,
@@ -1228,7 +1130,6 @@ def _marlin_cube_panel_long_k(
                     vm,
                     mp,
                     OUT_STRIDE,
-                    IS_BF16,
                 )
                 tle.dsa.tile_set_flag(TILE_PIPE_FIX, TILE_PIPE_M, 2)
 
@@ -1255,7 +1156,6 @@ def marlin_cube_panel_all_rows(
     BN: tl.constexpr,
     OUT_STRIDE: tl.constexpr,
     TRANSPOSE_B: tl.constexpr,
-    IS_BF16: tl.constexpr,
     wait_prev_fix=0,
     drain_fix_end=1,
 ):
@@ -1274,7 +1174,6 @@ def marlin_cube_panel_all_rows(
                 count,
                 OUT_STRIDE,
                 TRANSPOSE_B,
-                IS_BF16,
                 wait_prev_fix,
                 drain_fix_end,
             )
@@ -1290,7 +1189,6 @@ def marlin_cube_panel_all_rows(
                     count,
                     OUT_STRIDE,
                     TRANSPOSE_B,
-                    IS_BF16,
                     wait_prev_fix,
                     drain_fix_end,
                 )
@@ -1307,7 +1205,6 @@ def marlin_cube_panel_all_rows(
                     BN,
                     OUT_STRIDE,
                     TRANSPOSE_B,
-                    IS_BF16,
                     wait_prev_fix,
                     drain_fix_end,
                 )
@@ -1324,7 +1221,6 @@ def marlin_cube_panel_all_rows(
                 BN,
                 OUT_STRIDE,
                 TRANSPOSE_B,
-                IS_BF16,
                 wait_prev_fix,
                 drain_fix_end,
             )
@@ -1343,7 +1239,6 @@ def marlin_cube_stream_k128(
     TRANSPOSE_B: tl.constexpr,
     kb,
     K_SLABS: tl.constexpr,
-    IS_BF16: tl.constexpr,
     wait_prev_fix=0,
 ):
     """Streaming single K128 slab for FIRST_STREAM tile 0 & stream_panel_kernel."""
@@ -1354,10 +1249,8 @@ def marlin_cube_stream_k128(
     if kb_i32 >= 2:
         _wait_flag_b2(TILE_PIPE_MTE1, TILE_PIPE_MTE2, bank, 0, 1)
 
-    _cube_nd2nz(a_ptr, _cube_i64(a_off), l1_a, valid_m, 128, K_STRIDE, m_pad, IS_BF16)
-    _cube_load_b_slab_to_l1(
-        panel_kb_ptr, _cube_i64(panel_off), l1_b, BN, TRANSPOSE_B, IS_BF16
-    )
+    _cube_nd2nz(a_ptr, _cube_i64(a_off), l1_a, valid_m, 128, K_STRIDE, m_pad)
+    _cube_load_b_slab_to_l1(panel_kb_ptr, _cube_i64(panel_off), l1_b, BN, TRANSPOSE_B)
     _set_flag_b2(TILE_PIPE_MTE2, TILE_PIPE_MTE1, bank, 0, 1)
     _wait_flag_b2(TILE_PIPE_MTE2, TILE_PIPE_MTE1, bank, 0, 1)
 
@@ -1366,8 +1259,8 @@ def marlin_cube_stream_k128(
     # K sub-step 0 (k = 0..63) -> L0 bank 0 (EVENT_ID4).
     if kb_i32 >= 1:
         tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 4)
-    _cube_l1_to_l0a(L0_BANK0_OFF, l1_a, m_pad, 0, 4, IS_BF16)
-    _cube_l1_to_l0b_full(L0_BANK0_OFF, l1_b, BN, TRANSPOSE_B, 0, 4, IS_BF16)
+    _cube_l1_to_l0a(L0_BANK0_OFF, l1_a, m_pad, 0, 4)
+    _cube_l1_to_l0b_full(L0_BANK0_OFF, l1_b, BN, TRANSPOSE_B, 0, 4)
     tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, 4)
     if is_first != 0:
         if wait_prev_fix != 0:
@@ -1381,19 +1274,18 @@ def marlin_cube_stream_k128(
         64,
         BN,
         is_first,
-        IS_BF16,
     )
     tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 4)
 
     # K sub-step 1 (k = 64..127) -> L0 bank 1 (EVENT_ID5).
     if kb_i32 >= 1:
         tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 5)
-    _cube_l1_to_l0a(L0_BANK1_OFF, l1_a, m_pad, 4, 4, IS_BF16)
-    _cube_l1_to_l0b_full(L0_BANK1_OFF, l1_b, BN, TRANSPOSE_B, 4, 4, IS_BF16)
+    _cube_l1_to_l0a(L0_BANK1_OFF, l1_a, m_pad, 4, 4)
+    _cube_l1_to_l0b_full(L0_BANK1_OFF, l1_b, BN, TRANSPOSE_B, 4, 4)
     _set_flag_b2(TILE_PIPE_MTE1, TILE_PIPE_MTE2, bank, 0, 1)
     tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, 5)
     tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, 5)
-    _cube_mmad(L0C_0_OFF, L0_BANK1_OFF, L0_BANK1_OFF, m_pad, 64, BN, 0, IS_BF16)
+    _cube_mmad(L0C_0_OFF, L0_BANK1_OFF, L0_BANK1_OFF, m_pad, 64, BN, 0)
     tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 5)
 
     if kb_i32 + 1 == K_SLABS:
@@ -1417,7 +1309,6 @@ def marlin_cube_stream_chunk(
     TRANSPOSE_B: tl.constexpr,
     kb_start,
     CHUNK_K: tl.constexpr,
-    IS_BF16: tl.constexpr,
     wait_prev_fix=0,
 ):
     """Multi-slab K-chunk streaming via 4-bank L1 ring + 2-bank L0 ping-pong."""
@@ -1443,7 +1334,6 @@ def marlin_cube_stream_chunk(
                 128,
                 K_STRIDE,
                 m_pad,
-                IS_BF16,
             )
             _cube_load_b_slab_to_l1(
                 panel_ptr,
@@ -1451,7 +1341,6 @@ def marlin_cube_stream_chunk(
                 p * L1_BANK_STRIDE + L1_B0_OFF,
                 BN,
                 TRANSPOSE_B,
-                IS_BF16,
             )
             _tile_set_flag_mod4(TILE_PIPE_MTE2, TILE_PIPE_MTE1, p)
 
@@ -1474,7 +1363,6 @@ def marlin_cube_stream_chunk(
                         128,
                         K_STRIDE,
                         m_pad,
-                        IS_BF16,
                     )
                     _cube_load_b_slab_to_l1(
                         panel_ptr,
@@ -1482,7 +1370,6 @@ def marlin_cube_stream_chunk(
                         L1_B_NXT,
                         BN,
                         TRANSPOSE_B,
-                        IS_BF16,
                     )
                     _tile_set_flag_next4(TILE_PIPE_MTE2, TILE_PIPE_MTE1, b)
                 else:
@@ -1496,7 +1383,6 @@ def marlin_cube_stream_chunk(
                             128,
                             K_STRIDE,
                             m_pad,
-                            IS_BF16,
                         )
                         _cube_load_b_slab_to_l1(
                             panel_ptr,
@@ -1504,7 +1390,6 @@ def marlin_cube_stream_chunk(
                             L1_B_NXT,
                             BN,
                             TRANSPOSE_B,
-                            IS_BF16,
                         )
                         _tile_set_flag_next4(TILE_PIPE_MTE2, TILE_PIPE_MTE1, b)
 
@@ -1519,7 +1404,6 @@ def marlin_cube_stream_chunk(
                         m_pad,
                         BN,
                         TRANSPOSE_B,
-                        IS_BF16,
                         True,
                         is_first_k,
                         wait_prev_fix,
@@ -1534,7 +1418,6 @@ def marlin_cube_stream_chunk(
                         m_pad,
                         BN,
                         TRANSPOSE_B,
-                        IS_BF16,
                         False,
                         0,
                         0,
@@ -1554,7 +1437,6 @@ def marlin_cube_stream_chunk(
                     128,
                     K_STRIDE,
                     m_pad,
-                    IS_BF16,
                 )
                 _cube_load_b_slab_to_l1(
                     panel_ptr,
@@ -1562,7 +1444,6 @@ def marlin_cube_stream_chunk(
                     p * L1_BANK_STRIDE + L1_B0_OFF,
                     BN,
                     TRANSPOSE_B,
-                    IS_BF16,
                 )
                 _tile_set_flag_mod4(TILE_PIPE_MTE2, TILE_PIPE_MTE1, p)
 
@@ -1579,7 +1460,6 @@ def marlin_cube_stream_chunk(
                     128,
                     K_STRIDE,
                     m_pad,
-                    IS_BF16,
                 )
                 _cube_load_b_slab_to_l1(
                     panel_ptr,
@@ -1587,7 +1467,6 @@ def marlin_cube_stream_chunk(
                     nb * L1_BANK_STRIDE + L1_B0_OFF,
                     BN,
                     TRANSPOSE_B,
-                    IS_BF16,
                 )
                 _set_flag_b4(TILE_PIPE_MTE2, TILE_PIPE_MTE1, nb)
 
@@ -1604,7 +1483,6 @@ def marlin_cube_stream_chunk(
                 m_pad,
                 BN,
                 TRANSPOSE_B,
-                IS_BF16,
                 True,
                 is_first_k,
                 wait_prev_fix,
@@ -1626,13 +1504,12 @@ def marlin_cube_fixpipe(
     m_pad,
     BN: tl.constexpr,
     OUT_STRIDE: tl.constexpr,
-    IS_BF16: tl.constexpr,
     drain_fix_end=1,
 ):
     tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_FIX, 2)
     tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_FIX, 2)
     _cube_fixpipe(
-        out_ptr, _cube_i64(out_off), L0C_0_OFF, BN, valid_m, m_pad, OUT_STRIDE, IS_BF16
+        out_ptr, _cube_i64(out_off), L0C_0_OFF, BN, valid_m, m_pad, OUT_STRIDE
     )
     tle.dsa.tile_set_flag(TILE_PIPE_FIX, TILE_PIPE_M, 2)
     if drain_fix_end != 0:
@@ -1642,7 +1519,7 @@ def marlin_cube_fixpipe(
 
 
 @triton.jit
-def marlin_cube_drain_fix(out_ptr, IS_BF16: tl.constexpr):
+def marlin_cube_drain_fix(out_ptr):
     tle.dsa.tile_wait_flag(TILE_PIPE_FIX, TILE_PIPE_M, 2)
     tle.dsa.tile_set_flag(TILE_PIPE_FIX, TILE_PIPE_MTE2, 0)
     tle.dsa.tile_wait_flag(TILE_PIPE_FIX, TILE_PIPE_MTE2, 0)
@@ -1756,18 +1633,18 @@ def check_tle_support(bits: int) -> None:
             attrgetter("call" if name == "raw.call" else name)(namespace)
         except AttributeError as error:
             raise NotImplementedError(f"Missing TLE primitive {name}") from error
-    if bits == 4 and not supports_raw_decode():
+    if bits == 4:
         try:
             from triton.experimental.tle.language.dsa.ascend.custom_ops import (
                 cast_int4_to_fp16,
             )
         except ImportError as error:
             raise NotImplementedError(
-                "Ascend INT4 Marlin MoE requires raw decode or ascend_cast_int4_to_fp16"
+                "Ascend INT4 Marlin MoE requires ascend_cast_int4_to_fp16"
             ) from error
         if cast_int4_to_fp16 is None:
             raise NotImplementedError(
-                "Ascend INT4 Marlin MoE requires raw decode or ascend_cast_int4_to_fp16"
+                "Ascend INT4 Marlin MoE requires ascend_cast_int4_to_fp16"
             )
 
 
@@ -2034,38 +1911,11 @@ try:
     @dialect(
         name="cann",
         file="marlin_raw_ops.cpp",
-        extern_func_name="marlin_decode_64x256_bf16s_v5",
-        pipeline={"core": "vector", "pipe": "PIPE_V"},
-        extra_buffers=(tl.float32, 16768),
-    )
-    def marlin_decode_64x256_bf16s_v5(*args, **kwargs): ...
-
-    @dialect(
-        name="cann",
-        file="marlin_raw_ops.cpp",
-        extern_func_name="marlin_decode_32x256_v2",
-        pipeline={"core": "vector", "pipe": "PIPE_V"},
-        extra_buffers=(tl.float32, 16768),
-    )
-    def marlin_decode_32x256_v2(*args, **kwargs): ...
-
-    @dialect(
-        name="cann",
-        file="marlin_raw_ops.cpp",
         extern_func_name="marlin_decode_nmajor_s8_v3",
         pipeline={"core": "vector", "pipe": "PIPE_V"},
         extra_buffers=(tl.float32, 8576),
     )
     def marlin_decode_nmajor_s8_v3(*args, **kwargs): ...
-
-    @dialect(
-        name="cann",
-        file="marlin_raw_ops.cpp",
-        extern_func_name="marlin_decode_nmajor_s4_v3",
-        pipeline={"core": "vector", "pipe": "PIPE_V"},
-        extra_buffers=(tl.float32, 8576),
-    )
-    def marlin_decode_nmajor_s4_v3(*args, **kwargs): ...
 
     @dialect(
         name="cann",
@@ -2078,26 +1928,10 @@ try:
     @dialect(
         name="cann",
         file="marlin_raw_ops.cpp",
-        extern_func_name="marlin_combine_fp16_v3",
-        pipeline={"core": "vector", "pipe": "PIPE_MTE2"},
-    )
-    def marlin_combine_fp16_v3(*args, **kwargs): ...
-
-    @dialect(
-        name="cann",
-        file="marlin_raw_ops.cpp",
         extern_func_name="marlin_count_routes_v1",
         pipeline={"core": "vector", "pipe": "PIPE_MTE2"},
     )
     def marlin_count_routes_v1(*args, **kwargs): ...
-
-    @dialect(
-        name="cann",
-        file="marlin_raw_ops.cpp",
-        extern_func_name="marlin_pack_rows_v1",
-        pipeline={"core": "vector", "pipe": "PIPE_MTE2"},
-    )
-    def marlin_pack_rows_v1(*args, **kwargs): ...
 
     @dialect(
         name="cann",
@@ -2107,25 +1941,11 @@ try:
     )
     def marlin_scatter_seg_v1(*args, **kwargs): ...
 
-    @dialect(
-        name="cann",
-        file="marlin_raw_ops.cpp",
-        extern_func_name="marlin_cvt_bf16_to_f32_256_v1",
-        pipeline={"core": "vector", "pipe": "PIPE_V"},
-    )
-    def marlin_cvt_bf16_to_f32_256_v1(*args, **kwargs): ...
-
 except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError):
     marlin_decode_64x256_v5 = None
-    marlin_decode_64x256_bf16s_v5 = None
-    marlin_cvt_bf16_to_f32_256_v1 = None
-    marlin_decode_32x256_v2 = None
     marlin_decode_nmajor_s8_v3 = None
-    marlin_decode_nmajor_s4_v3 = None
     marlin_combine_bf16_v3 = None
-    marlin_combine_fp16_v3 = None
     marlin_count_routes_v1 = None
-    marlin_pack_rows_v1 = None
     marlin_scatter_seg_v1 = None
 
 
@@ -2133,15 +1953,9 @@ except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueErro
 def supports_raw_decode():
     if (
         marlin_decode_64x256_v5 is None
-        or marlin_decode_64x256_bf16s_v5 is None
-        or marlin_cvt_bf16_to_f32_256_v1 is None
-        or marlin_decode_32x256_v2 is None
         or marlin_decode_nmajor_s8_v3 is None
-        or marlin_decode_nmajor_s4_v3 is None
         or marlin_combine_bf16_v3 is None
-        or marlin_combine_fp16_v3 is None
         or marlin_count_routes_v1 is None
-        or marlin_pack_rows_v1 is None
         or marlin_scatter_seg_v1 is None
         or tle is None
         or tle_raw is None
@@ -2156,10 +1970,7 @@ def supports_raw_decode():
             not callable(tle_raw.call)
             or not has_triton_tle_attrs(("raw.call",))
             or marlin_decode_64x256_v5.extra_buffers != (tl.float32, 16768)
-            or marlin_decode_64x256_bf16s_v5.extra_buffers != (tl.float32, 16768)
-            or marlin_decode_32x256_v2.extra_buffers != (tl.float32, 16768)
             or marlin_decode_nmajor_s8_v3.extra_buffers != (tl.float32, 8576)
-            or marlin_decode_nmajor_s4_v3.extra_buffers != (tl.float32, 8576)
         ):
             return False
     except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError):
@@ -2193,53 +2004,12 @@ def decode_64x256(codes, scale):
 
 
 @triton.jit
-def decode_64x256_bf16s(codes, scale_bf16):
-    result = tle.dsa.to_tensor(
-        tle.dsa.alloc([16384], tl.bfloat16, mem_addr_space=tle.dsa.ascend.UB)
-    )
-    return tle_raw.call(
-        marlin_decode_64x256_bf16s_v5, [codes, scale_bf16, result], output_indices=[2]
-    )
-
-
-@triton.jit
-def cvt_bf16_to_f32_256(scale_bf16):
-    result = tle.dsa.to_tensor(
-        tle.dsa.alloc([256], tl.float32, mem_addr_space=tle.dsa.ascend.UB)
-    )
-    return tle_raw.call(
-        marlin_cvt_bf16_to_f32_256_v1, [scale_bf16, result], output_indices=[1]
-    )
-
-
-@triton.jit
-def decode_32x256(codes, scale):
-    result = tle.dsa.to_tensor(
-        tle.dsa.alloc([8192], tl.bfloat16, mem_addr_space=tle.dsa.ascend.UB)
-    )
-    return tle_raw.call(
-        marlin_decode_32x256_v2, [codes, scale, result], output_indices=[2]
-    )
-
-
-@triton.jit
 def decode_nmajor_s8(codes, scale, RB: tl.constexpr):
     result = tle.dsa.to_tensor(
         tle.dsa.alloc([RB * 128], tl.bfloat16, mem_addr_space=tle.dsa.ascend.UB)
     )
     out = tle_raw.call(
         marlin_decode_nmajor_s8_v3, [codes, scale, result], output_indices=[2]
-    )
-    return tl.reshape(out, (RB, 128))
-
-
-@triton.jit
-def decode_nmajor_s4(codes, scale, RB: tl.constexpr):
-    result = tle.dsa.to_tensor(
-        tle.dsa.alloc([RB * 128], tl.bfloat16, mem_addr_space=tle.dsa.ascend.UB)
-    )
-    out = tle_raw.call(
-        marlin_decode_nmajor_s4_v3, [codes, scale, result], output_indices=[2]
     )
     return tl.reshape(out, (RB, 128))
 
@@ -2257,8 +2027,8 @@ def raw_combine_rows(
     T: tl.constexpr,
     HAS_INV: tl.constexpr,
     P_DTYPE: tl.constexpr,
-    IS_BF16: tl.constexpr,
 ):
+    tl.static_assert(A.dtype.element_ty == tl.bfloat16)
     scratch_ub = tle.dsa.alloc(
         (64, 512),
         dtype=tl.float32,
@@ -2286,10 +2056,7 @@ def raw_combine_rows(
         tl.full((), P_DTYPE, tl.int64),
         scratch,
     ]
-    if IS_BF16:
-        tle_raw.call(marlin_combine_bf16_v3, args, output_indices=[])
-    else:
-        tle_raw.call(marlin_combine_fp16_v3, args, output_indices=[])
+    tle_raw.call(marlin_combine_bf16_v3, args, output_indices=[])
 
 
 @triton.jit
@@ -2339,57 +2106,6 @@ def raw_count_routes(
             tl.full((), 0, tl.int64) + BM,
             tl.full((), 0, tl.int64) + IS_I64,
             tl.full((), 0, tl.int64) + WRITE_OFFSETS,
-            scratch,
-        ],
-        output_indices=[],
-    )
-
-
-@triton.jit
-def raw_pack_rows(
-    X,
-    Routes,
-    Counts,
-    Offsets,
-    Experts,
-    Out,
-    tile_start,
-    tile_step,
-    num_tiles,
-    BM,
-    K,
-    TopK,
-):
-    scratch_ub = tle.dsa.alloc(
-        (64, 192),
-        dtype=tl.float32,
-        mem_addr_space=tle.dsa.ascend.UB,
-    )
-    head_sub = tle.dsa.subview(scratch_ub, [0, 0], [1, 16], [1, 1])
-    tle.dsa.to_buffer(tl.zeros((1, 16), dtype=tl.float32), bind_buffer=head_sub)
-    scratch = tle.dsa.to_tensor(scratch_ub)
-
-    x_bp = tl.make_block_ptr(X, (1 << 40, 1), (1, 1), (0, 0), (16, 1), (1, 0))
-    r_bp = tl.make_block_ptr(Routes, (1 << 30, 1), (1, 1), (0, 0), (16, 1), (1, 0))
-    c_bp = tl.make_block_ptr(Counts, (1 << 30, 1), (1, 1), (0, 0), (16, 1), (1, 0))
-    off_bp = tl.make_block_ptr(Offsets, (1 << 30, 1), (1, 1), (0, 0), (16, 1), (1, 0))
-    ex_bp = tl.make_block_ptr(Experts, (1 << 30, 1), (1, 1), (0, 0), (16, 1), (1, 0))
-    o_bp = tl.make_block_ptr(Out, (1 << 40, 1), (1, 1), (0, 0), (16, 1), (1, 0))
-    tle_raw.call(
-        marlin_pack_rows_v1,
-        [
-            x_bp,
-            r_bp,
-            c_bp,
-            off_bp,
-            ex_bp,
-            o_bp,
-            tl.full((), 0, tl.int64) + tile_start,
-            tl.full((), 0, tl.int64) + tile_step,
-            tl.full((), 0, tl.int64) + num_tiles,
-            tl.full((), 0, tl.int64) + BM,
-            tl.full((), 0, tl.int64) + K,
-            tl.full((), 0, tl.int64) + TopK,
             scratch,
         ],
         output_indices=[],
@@ -2456,14 +2172,13 @@ def load_weight_tile(
         return tl.trans(decoded)
     if (
         RAW_DECODE
+        and BITS == 8
         and S.dtype.element_ty == tl.bfloat16
         and (RB & (RB - 1)) == 0
         and RB <= 128
     ):
         q = tl.load(Q + base * group_bytes + tl.arange(0, RB * group_bytes))
         scales = tl.load(S + base + tl.arange(0, RB)).to(tl.float32)
-        if BITS == 4:
-            return decode_nmajor_s4(q, scales, RB)
         return decode_nmajor_s8(q, scales, RB)
     if BITS == 8 and (
         (S.dtype.element_ty == tl.float16 and RB == 256)
@@ -2554,12 +2269,8 @@ def decode_panel_k_rows(
     if GATE_STRIDE == 0:
         lanes = tl.arange(0, 16384)
         codes = tl.load(bank + sub * 16384 + lanes)
-        if S.dtype.element_ty == tl.bfloat16:
-            scale_bf16 = tl.load(S + base + n)
-            value = decode_64x256_bf16s(codes, scale_bf16)
-        else:
-            scale = tl.load(S + base + n).to(tl.float32)
-            value = decode_64x256(codes, scale)
+        scale = tl.load(S + base + n).to(tl.float32)
+        value = decode_64x256(codes, scale)
         if not FULL_PANEL and kb >= 2:
             sync_ring_wait("cube", "vector", 4)
         tl.store(Dest + sub * 16384 + lanes, value)
@@ -2570,9 +2281,7 @@ def decode_panel_k_rows(
         for strip in tl.static_range(2):
             k = sub * 64 + strip * 32 + tl.arange(0, 32)
             codes = tl.load(bank + k[:, None] * 256 + qcol[None, :])
-            value = tl.reshape(
-                decode_32x256(tl.reshape(codes, (8192,)), scale), (32, 256)
-            )
+            value = (codes.to(tl.float32) * scale[None, :]).to(Dest.dtype.element_ty)
             if not FULL_PANEL and strip == 0 and kb >= 2:
                 sync_ring_wait("cube", "vector", 4)
             tl.store(Dest + k[:, None] * 256 + n[None, :], value)
@@ -3384,10 +3093,7 @@ def dequantize_k_stages(
                 block = Q + group * 128
                 # Prefetch the second K64 half while scaling and decoding the first.
                 tle.dsa.copy(block + 16384 + lanes, q1_ub, [16384])
-                if S.dtype.element_ty == tl.bfloat16:
-                    scale = cvt_bf16_to_f32_256(tle.dsa.to_tensor(s_ub, writable=False))
-                else:
-                    scale = tle.dsa.to_tensor(s_ub, writable=False).to(tl.float32)
+                scale = tle.dsa.to_tensor(s_ub, writable=False).to(tl.float32)
                 y0 = decode_64x256(tle.dsa.to_tensor(q0_ub, writable=False), scale)
                 if iteration >= 4:
                     sync_ring_wait("cube", "vector", 3)
@@ -3427,14 +3133,8 @@ def dequantize_k_stages(
             g1 = g0 + N
             tle.dsa.copy(Q + g1 * 128 + sub_q + lanes, q1_ub, [16384])
             tle.dsa.copy(S + g1 + columns, s1_ub, [256])
-            if S.dtype.element_ty == tl.bfloat16:
-                y0 = decode_64x256_bf16s(
-                    tle.dsa.to_tensor(q0_ub, writable=False),
-                    tle.dsa.to_tensor(s0_ub, writable=False),
-                )
-            else:
-                scale0 = tle.dsa.to_tensor(s0_ub, writable=False).to(tl.float32)
-                y0 = decode_64x256(tle.dsa.to_tensor(q0_ub, writable=False), scale0)
+            scale0 = tle.dsa.to_tensor(s0_ub, writable=False).to(tl.float32)
+            y0 = decode_64x256(tle.dsa.to_tensor(q0_ub, writable=False), scale0)
             if iteration >= 4:
                 sync_ring_wait("cube", "vector", 3)
             stage0 = Work + (PID * 4 + (iteration & 3)) * 128 * 256 + sub_q
@@ -3445,14 +3145,8 @@ def dequantize_k_stages(
                 g2 = g1 + N
                 tle.dsa.copy(Q + g2 * 128 + sub_q + lanes, q0_ub, [16384])
                 tle.dsa.copy(S + g2 + columns, s0_ub, [256])
-            if S.dtype.element_ty == tl.bfloat16:
-                y1 = decode_64x256_bf16s(
-                    tle.dsa.to_tensor(q1_ub, writable=False),
-                    tle.dsa.to_tensor(s1_ub, writable=False),
-                )
-            else:
-                scale1 = tle.dsa.to_tensor(s1_ub, writable=False).to(tl.float32)
-                y1 = decode_64x256(tle.dsa.to_tensor(q1_ub, writable=False), scale1)
+            scale1 = tle.dsa.to_tensor(s1_ub, writable=False).to(tl.float32)
+            y1 = decode_64x256(tle.dsa.to_tensor(q1_ub, writable=False), scale1)
             if iteration >= 4:
                 sync_ring_wait("cube", "vector", 3)
             stage1 = Work + (PID * 4 + (iteration & 3)) * 128 * 256 + sub_q
@@ -3479,12 +3173,9 @@ def dequantize_k_stages(
     tl.static_assert((STAGES & (STAGES - 1)) == 0)
     VBN: tl.constexpr = BN // 2
     # BF16 decode widens to FP32 before scaling, so it needs more UB per row.
-    # The AscendC N-major INT4 decoder streams 32-row FP32 strips in 32 KiB UB,
-    # letting 128 INT4 rows decode in a single pass.
+    # Built-in ascend_cast_int4_to_fp16 decodes up to 64 INT4 rows within UB.
     MAX_ROWS: tl.constexpr = (
-        (256 if Work.dtype.element_ty == tl.float16 else 128)
-        if BITS == 8
-        else (128 if RAW_DECODE else 64)
+        (256 if Work.dtype.element_ty == tl.float16 else 128) if BITS == 8 else 64
     )
     CB: tl.constexpr = VBN if VBN <= MAX_ROWS else MAX_ROWS
     ns = tl.arange(0, CB)
@@ -3729,10 +3420,7 @@ def _dequantize_k_major_bn512(
     for _ in range(my_tasks * GROUPS):
         g0 = group
         tle.dsa.copy(Q + g0 * 128 + 16384 + lanes, q1_ub, [16384])
-        if S.dtype.element_ty == tl.bfloat16:
-            scale = cvt_bf16_to_f32_256(tle.dsa.to_tensor(s_ub, writable=False))
-        else:
-            scale = tle.dsa.to_tensor(s_ub, writable=False).to(tl.float32)
+        scale = tle.dsa.to_tensor(s_ub, writable=False).to(tl.float32)
         y0 = decode_64x256(tle.dsa.to_tensor(q0_ub, writable=False), scale)
         if iteration >= 4:
             sync_ring_wait("cube", "vector", 3)
@@ -3808,14 +3496,8 @@ def _dequantize_k_major_bn256(
         g1 = group + N
         tle.dsa.copy(Q + g1 * 128 + sub_q + lanes, q1_ub, [16384])
         tle.dsa.copy(S + g1 + columns, s1_ub, [256])
-        if S.dtype.element_ty == tl.bfloat16:
-            y0 = decode_64x256_bf16s(
-                tle.dsa.to_tensor(q0_ub, writable=False),
-                tle.dsa.to_tensor(s0_ub, writable=False),
-            )
-        else:
-            scale0 = tle.dsa.to_tensor(s0_ub, writable=False).to(tl.float32)
-            y0 = decode_64x256(tle.dsa.to_tensor(q0_ub, writable=False), scale0)
+        scale0 = tle.dsa.to_tensor(s0_ub, writable=False).to(tl.float32)
+        y0 = decode_64x256(tle.dsa.to_tensor(q0_ub, writable=False), scale0)
         if iteration >= 4:
             sync_ring_wait("cube", "vector", 3)
         stage0 = Work + (PID * 4 + (iteration & 3)) * 128 * 256 + sub_q
@@ -3835,14 +3517,8 @@ def _dequantize_k_major_bn256(
                 group = next_expert.to(tl.int64) * GROUPS * N + (task % COLS) * 256
                 tle.dsa.copy(Q + group * 128 + sub_q + lanes, q0_ub, [16384])
                 tle.dsa.copy(S + group + columns, s0_ub, [256])
-        if S.dtype.element_ty == tl.bfloat16:
-            y1 = decode_64x256_bf16s(
-                tle.dsa.to_tensor(q1_ub, writable=False),
-                tle.dsa.to_tensor(s1_ub, writable=False),
-            )
-        else:
-            scale1 = tle.dsa.to_tensor(s1_ub, writable=False).to(tl.float32)
-            y1 = decode_64x256(tle.dsa.to_tensor(q1_ub, writable=False), scale1)
+        scale1 = tle.dsa.to_tensor(s1_ub, writable=False).to(tl.float32)
+        y1 = decode_64x256(tle.dsa.to_tensor(q1_ub, writable=False), scale1)
         if iteration >= 4:
             sync_ring_wait("cube", "vector", 3)
         stage1 = Work + (PID * 4 + (iteration & 3)) * 128 * 256 + sub_q
@@ -4154,14 +3830,8 @@ def decode_expert_panel(
             kb1 = kb0 + 1
             tle.dsa.copy(Q + q_start + kb1 * WEIGHT_N * 128 + lanes, q1_ub, [16384])
             tle.dsa.copy(S + base0 + kb1 * WEIGHT_N + cols, s1_ub, [256])
-            if S.dtype.element_ty == tl.bfloat16:
-                y0 = decode_64x256_bf16s(
-                    tle.dsa.to_tensor(q0_ub, writable=False),
-                    tle.dsa.to_tensor(s0_ub, writable=False),
-                )
-            else:
-                sc0 = tle.dsa.to_tensor(s0_ub, writable=False).to(tl.float32)
-                y0 = decode_64x256(tle.dsa.to_tensor(q0_ub, writable=False), sc0)
+            sc0 = tle.dsa.to_tensor(s0_ub, writable=False).to(tl.float32)
+            y0 = decode_64x256(tle.dsa.to_tensor(q0_ub, writable=False), sc0)
             if not FULL_PANEL and kb0 >= 2:
                 sync_ring_wait("cube", "vector", 4)
             tl.store(Work + vector_stage + kb0 * 32768 + sub_q + lanes, y0)
@@ -4171,14 +3841,8 @@ def decode_expert_panel(
                 kb2 = kb0 + 2
                 tle.dsa.copy(Q + q_start + kb2 * WEIGHT_N * 128 + lanes, q0_ub, [16384])
                 tle.dsa.copy(S + base0 + kb2 * WEIGHT_N + cols, s0_ub, [256])
-            if S.dtype.element_ty == tl.bfloat16:
-                y1 = decode_64x256_bf16s(
-                    tle.dsa.to_tensor(q1_ub, writable=False),
-                    tle.dsa.to_tensor(s1_ub, writable=False),
-                )
-            else:
-                sc1 = tle.dsa.to_tensor(s1_ub, writable=False).to(tl.float32)
-                y1 = decode_64x256(tle.dsa.to_tensor(q1_ub, writable=False), sc1)
+            sc1 = tle.dsa.to_tensor(s1_ub, writable=False).to(tl.float32)
+            y1 = decode_64x256(tle.dsa.to_tensor(q1_ub, writable=False), sc1)
             if not FULL_PANEL and kb1 >= 2:
                 sync_ring_wait("cube", "vector", 4)
             tl.store(Work + vector_stage + kb1 * 32768 + sub_q + lanes, y1)
@@ -4267,7 +3931,7 @@ def raw_project_panel_all_rows(
     drain_fix_end=1,
 ):
     TRANSPOSE_B: tl.constexpr = 0 if K_MAJOR else 1
-    IS_BF16: tl.constexpr = A.dtype.element_ty == tl.bfloat16
+    tl.static_assert(A.dtype.element_ty == tl.bfloat16)
     row64 = row.to(tl.int64)
     panel_off64 = tl.full((), 0, tl.int64) + panel_off
     if FIRST_STREAM:
@@ -4288,7 +3952,6 @@ def raw_project_panel_all_rows(
                 TRANSPOSE_B,
                 kb,
                 K_SLABS,
-                IS_BF16,
                 wait_prev_fix,
             )
             sync_ring_set("cube", "vector", 4)
@@ -4301,7 +3964,6 @@ def raw_project_panel_all_rows(
                 m_pad0,
                 BN,
                 OUT_STRIDE,
-                IS_BF16,
                 0,
             )
             row_rest = (row + 128).to(tl.int64)
@@ -4317,7 +3979,6 @@ def raw_project_panel_all_rows(
                 BN,
                 OUT_STRIDE,
                 TRANSPOSE_B,
-                IS_BF16,
                 1,
                 drain_fix_end,
             )
@@ -4329,7 +3990,6 @@ def raw_project_panel_all_rows(
                 m_pad0,
                 BN,
                 OUT_STRIDE,
-                IS_BF16,
                 drain_fix_end,
             )
     else:
@@ -4345,7 +4005,6 @@ def raw_project_panel_all_rows(
             BN,
             OUT_STRIDE,
             TRANSPOSE_B,
-            IS_BF16,
             wait_prev_fix,
             drain_fix_end,
         )
@@ -4498,7 +4157,6 @@ def _cube_chunk_ring_expert(
     BN: tl.constexpr,
     SYNC_CHUNK: tl.constexpr,
     N_CHUNKS: tl.constexpr,
-    IS_BF16: tl.constexpr,
 ):
     num_tiles = (cube_count + 127) // 128
     row0 = cube_begin.to(tl.int64)
@@ -4521,13 +4179,10 @@ def _cube_chunk_ring_expert(
                 0,
                 kb0,
                 SYNC_CHUNK,
-                IS_BF16,
                 wait_prev,
             )
             sync_ring_set("cube", "vector", 4)
-        marlin_cube_fixpipe(
-            Output, row0 * N + cube_col, valid0, m_pad0, BN, N, IS_BF16, 0
-        )
+        marlin_cube_fixpipe(Output, row0 * N + cube_col, valid0, m_pad0, BN, N, 0)
         tile_step += 1
     else:
         # Tile 0: consume chunks as Vector decodes them; hold Work for remaining tiles.
@@ -4546,10 +4201,9 @@ def _cube_chunk_ring_expert(
                 0,
                 kb0,
                 SYNC_CHUNK,
-                IS_BF16,
                 wait_prev,
             )
-        marlin_cube_fixpipe(Output, row0 * N + cube_col, 128, 128, BN, N, IS_BF16, 0)
+        marlin_cube_fixpipe(Output, row0 * N + cube_col, 128, 128, BN, N, 0)
         tile_step += 1
         # Middle tiles 1 .. num_tiles - 2 (no Vector sync needed).
         if num_tiles >= 3:
@@ -4566,7 +4220,6 @@ def _cube_chunk_ring_expert(
                 BN,
                 N,
                 0,
-                IS_BF16,
                 1,
                 0,
             )
@@ -4590,12 +4243,11 @@ def _cube_chunk_ring_expert(
                 0,
                 kb0,
                 SYNC_CHUNK,
-                IS_BF16,
                 1,
             )
             sync_ring_set("cube", "vector", 4)
         marlin_cube_fixpipe(
-            Output, last_row * N + cube_col, last_valid, last_mpad, BN, N, IS_BF16, 0
+            Output, last_row * N + cube_col, last_valid, last_mpad, BN, N, 0
         )
         tile_step += 1
     return tile_step
@@ -4681,16 +4333,8 @@ def _vector_chunk_ring_panel(
                         [16384],
                     )
                     tle.dsa.copy(S + base0 + kb1 * WEIGHT_N + cols, s1_ub, [256])
-                    if S.dtype.element_ty == tl.bfloat16:
-                        y0 = decode_64x256_bf16s(
-                            tle.dsa.to_tensor(q0_ub, writable=False),
-                            tle.dsa.to_tensor(s0_ub, writable=False),
-                        )
-                    else:
-                        sc0 = tle.dsa.to_tensor(s0_ub, writable=False).to(tl.float32)
-                        y0 = decode_64x256(
-                            tle.dsa.to_tensor(q0_ub, writable=False), sc0
-                        )
+                    sc0 = tle.dsa.to_tensor(s0_ub, writable=False).to(tl.float32)
+                    y0 = decode_64x256(tle.dsa.to_tensor(q0_ub, writable=False), sc0)
                     if p == 0 and vector_iteration >= 1:
                         sync_ring_wait("cube", "vector", 4)
                     tl.store(Work + panel_stage + kb0 * 32768 + sub_q + lanes, y0)
@@ -4719,16 +4363,8 @@ def _vector_chunk_ring_panel(
                             WEIGHT_N,
                             BN,
                         )
-                    if S.dtype.element_ty == tl.bfloat16:
-                        y1 = decode_64x256_bf16s(
-                            tle.dsa.to_tensor(q1_ub, writable=False),
-                            tle.dsa.to_tensor(s1_ub, writable=False),
-                        )
-                    else:
-                        sc1 = tle.dsa.to_tensor(s1_ub, writable=False).to(tl.float32)
-                        y1 = decode_64x256(
-                            tle.dsa.to_tensor(q1_ub, writable=False), sc1
-                        )
+                    sc1 = tle.dsa.to_tensor(s1_ub, writable=False).to(tl.float32)
+                    y1 = decode_64x256(tle.dsa.to_tensor(q1_ub, writable=False), sc1)
                     tl.store(Work + panel_stage + kb1 * 32768 + sub_q + lanes, y1)
                 sync_ring_set("vector", "cube", 2)
             vector_iteration += 1
@@ -5084,9 +4720,9 @@ def expert_panel_kernel(
                     receiver_pipe=al.PIPE.PIPE_FIX,
                 )
         elif RAW_CUBE:
+            tl.static_assert(A.dtype.element_ty == tl.bfloat16)
             ensure_cube_mix_mode(A, Output)
             if CHUNK_RING:
-                IS_BF16: tl.constexpr = A.dtype.element_ty == tl.bfloat16
                 SYNC_CHUNK: tl.constexpr = 4 if K <= 1024 else (8 if K <= 8192 else 16)
                 N_CHUNKS: tl.constexpr = (K // 128) // SYNC_CHUNK
                 tile_step = 0
@@ -5111,10 +4747,9 @@ def expert_panel_kernel(
                             BN,
                             SYNC_CHUNK,
                             N_CHUNKS,
-                            IS_BF16,
                         )
                 if tile_step > 0:
-                    marlin_cube_drain_fix(Output, IS_BF16)
+                    marlin_cube_drain_fix(Output)
             elif PANEL_ROWS:
                 for task in range(pid, E * COLS, GRID):
                     expert = task // COLS
@@ -5194,7 +4829,7 @@ def expert_panel_kernel(
                         )
                         cube_iteration += 1
             if not CHUNK_RING and cube_iteration > 0:
-                marlin_cube_drain_fix(Output, A.dtype.element_ty == tl.bfloat16)
+                marlin_cube_drain_fix(Output)
         elif CHUNK_RING:
             SYNC_CHUNK: tl.constexpr = 4 if K <= 1024 else (8 if K <= 8192 else 16)
             N_CHUNKS: tl.constexpr = (K // 128) // SYNC_CHUNK
@@ -5619,8 +5254,8 @@ def stream_panel_kernel(
     with tle.scope(core_mode="cube"):
         iteration = 0
         if RAW_CUBE:
+            tl.static_assert(A.dtype.element_ty == tl.bfloat16)
             ensure_cube_mix_mode(A, Output)
-            IS_BF16: tl.constexpr = A.dtype.element_ty == tl.bfloat16
             K_SLABS: tl.constexpr = K // 128
             tile_step = 0
             for task in range(pid, E * COLS, GRID):
@@ -5651,7 +5286,6 @@ def stream_panel_kernel(
                                 0,
                                 kb,
                                 K_SLABS,
-                                IS_BF16,
                                 wait_prev,
                             )
                             sync_ring_set("cube", "vector", 3)
@@ -5663,12 +5297,11 @@ def stream_panel_kernel(
                             m_pad,
                             256,
                             N,
-                            IS_BF16,
                             0,
                         )
                         tile_step += 1
             if tile_step > 0:
-                marlin_cube_drain_fix(Output, IS_BF16)
+                marlin_cube_drain_fix(Output)
         else:
             for task in range(pid, E * COLS, GRID):
                 expert = task // COLS
@@ -5919,8 +5552,8 @@ def fused_expert_matrix_w2_kernel(
     Matrix_base = Matrix
     with tle.scope(core_mode="cube"):
         if RAW_CUBE:
+            tl.static_assert(A.dtype.element_ty == tl.bfloat16)
             ensure_cube_mix_mode(A, Output)
-            IS_BF16: tl.constexpr = A.dtype.element_ty == tl.bfloat16
             cube_ran = 0
             # Wait for Vector prologue to finish decoding strip 0 into Matrix[0].
             tle.dsa.ascend.sync_block_all("all", 10)
@@ -5963,14 +5596,13 @@ def fused_expert_matrix_w2_kernel(
                                 256,
                                 N,
                                 1,
-                                IS_BF16,
                                 tl.where(cube_ran > 0, 1, 0),
                                 0,
                             )
                             cube_ran += 1
                 tle.dsa.ascend.sync_block_all("all", 10)
             if cube_ran > 0:
-                marlin_cube_drain_fix(Output, IS_BF16)
+                marlin_cube_drain_fix(Output)
         else:
             tle.dsa.ascend.sync_block_all("all", 10)
             for s in range(TOTAL_STRIPS):
@@ -6353,9 +5985,7 @@ def grouped_quantized_gemm(
     raw_decode = supports_raw_decode()
     raw_cube_mode = _gemm_env_int("FLAGGEMS_ASCEND_MARLIN_RAW_CUBE", 1)
     raw_cube_avail = (
-        raw_cube_mode != 0
-        and marlin_cube_available()
-        and a.dtype in (torch.bfloat16, torch.float16)
+        raw_cube_mode != 0 and marlin_cube_available() and a.dtype == torch.bfloat16
     )
     mixtral_opt = _gemm_env_int("FLAGGEMS_ASCEND_MARLIN_MIXTRAL_OPT", 1) != 0
     contig_bn512_en = _gemm_env_int("FLAGGEMS_ASCEND_MARLIN_CONTIG_BN512", 1) != 0
@@ -7916,7 +7546,6 @@ def combine_raw_kernel(
     M,
     HAS_INV: tl.constexpr,
     P_DTYPE: tl.constexpr,
-    IS_BF16: tl.constexpr,
 ):
     pid = tl.program_id(0)
     nprogs = tl.num_programs(0)
@@ -7936,7 +7565,6 @@ def combine_raw_kernel(
         T,
         HAS_INV,
         P_DTYPE,
-        IS_BF16,
     )
 
 
@@ -8021,7 +7649,7 @@ def combine_expert_outputs(a, p, out, inv=None, b=4096, prefetch_rows=False):
         m > 0
         and _env_int("FLAGGEMS_ASCEND_MARLIN_RAW_COMBINE", 1) != 0
         and supports_raw_decode()
-        and a.dtype in (torch.bfloat16, torch.float16)
+        and a.dtype == torch.bfloat16
         and a.dtype == out.dtype
         and p.dtype in (torch.float32, torch.bfloat16, torch.float16)
         and k >= 64
@@ -8062,7 +7690,6 @@ def combine_expert_outputs(a, p, out, inv=None, b=4096, prefetch_rows=False):
             m,
             inv is not None,
             p_dtype,
-            a.dtype == torch.bfloat16,
             enable_auto_bind_sub_block=False,
             disable_auto_cv_work_space_manage=True,
             **no_auto_blockify_kwargs(),
@@ -8134,24 +7761,6 @@ def pack_kernel(
                     )
 
 
-@triton.jit(do_not_specialize=["K", "T", "TILES"])
-def pack_raw_kernel(X, R, C, Offsets, Experts, Out, K, T, BM: tl.constexpr, TILES):
-    raw_pack_rows(
-        X,
-        R,
-        C,
-        Offsets,
-        Experts,
-        Out,
-        tl.program_id(0),
-        tl.num_programs(0),
-        TILES,
-        BM,
-        K,
-        T,
-    )
-
-
 @triton.jit(do_not_specialize=["M", "SEG_START", "SEG_ROWS", "K", "T"])
 def scatter_seg_raw_kernel(X, Inv, Out, M, SEG_START, SEG_ROWS, K, T):
     pid = tl.program_id(0)
@@ -8164,46 +7773,6 @@ def scatter_seg_raw_kernel(X, Inv, Out, M, SEG_START, SEG_ROWS, K, T):
 
 
 def pack_hidden_states(x, r, c, off, e, out, bm, t, br=4, skip_pad=False):
-    if (
-        _env_int("FLAGGEMS_ASCEND_MARLIN_RAW_PACK", 1) != 0
-        and supports_raw_decode()
-        and e.numel() > 0
-        and x.dtype in (torch.bfloat16, torch.float16)
-        and out.dtype == x.dtype
-        and x.shape[1] >= 64
-        and x.shape[1] % 64 == 0
-        and x.is_contiguous()
-        and out.is_contiguous()
-        and r.is_contiguous()
-        and r.dtype == torch.int32
-        and c.is_contiguous()
-        and c.dtype == torch.int32
-        and off.is_contiguous()
-        and off.dtype == torch.int32
-        and e.is_contiguous()
-        and e.dtype == torch.int32
-        and (x_ptr := tensor_data_ptr(x)) is not None
-        and x_ptr % 32 == 0
-        and (out_ptr := tensor_data_ptr(out)) is not None
-        and out_ptr % 32 == 0
-    ):
-        grid = min(e.numel(), get_device_core_counts(x.device)[1])
-        pack_raw_kernel[(grid,)](
-            x.reshape(-1).view(torch.int16),
-            r,
-            c,
-            off,
-            e,
-            out.reshape(-1).view(torch.int16),
-            x.shape[1],
-            t,
-            bm,
-            e.numel(),
-            enable_auto_bind_sub_block=False,
-            disable_auto_cv_work_space_manage=True,
-            **no_auto_blockify_kwargs(),
-        )
-        return
     if x.shape[0] * t <= c.numel() * bm // 2:
         # Sparse routing produces mostly padding: skip input loads for zero rows.
         pack_rows_kernel[(min(e.numel(), get_device_core_counts(x.device)[1]),)](
