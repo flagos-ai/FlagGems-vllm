@@ -43,7 +43,7 @@ from pathlib import Path
 import yaml
 
 SRC = Path("src/flaggems_vllm")
-YAML_FILES = [Path("conf/operators.yaml")]
+YAML_FILES = [Path("conf/operators.yaml"), Path("conf/deprecated_operators.yaml")]
 # Exported names that are not registered in conf/operators.yaml yet. They count
 # as declared, but must not repeat an id of the registered file.
 UNRECOGNIZED_YAML = Path("conf/unrecognized_operators.yaml")
@@ -52,6 +52,7 @@ MAIN_INIT = SRC / "__init__.py"
 GENERIC_INITS = [
     MAIN_INIT,
     SRC / "ops" / "__init__.py",
+    SRC / "deprecated" / "__init__.py",
 ]
 BACKEND_ROOT = SRC / "runtime" / "backend"
 
@@ -89,11 +90,12 @@ def find_duplicate_unrecognized() -> set[str]:
 
 
 def collect_inits() -> list[Path]:
-    """Generic operator packages plus every backend ops/ package."""
+    """Generic operator packages plus every backend ops/ and deprecated/ package."""
     inits = [p for p in GENERIC_INITS if p.exists()]
     if BACKEND_ROOT.exists():
-        inits += sorted(BACKEND_ROOT.glob("**/ops/__init__.py"))
-    return inits
+        for pkg in ("ops", "deprecated"):
+            inits += sorted(BACKEND_ROOT.glob(f"**/{pkg}/__init__.py"))
+    return sorted(inits)
 
 
 def _str_elements(node: ast.AST) -> list[str]:

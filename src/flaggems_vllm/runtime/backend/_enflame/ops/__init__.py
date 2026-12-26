@@ -379,7 +379,6 @@ from flaggems_vllm.runtime.backend._enflame.ops.mamba_mixer2 import (  # noqa: E
 from flaggems_vllm.runtime.backend._enflame.ops.mhc import (  # noqa: E402
     MixLayout,
     hc_head_fused_kernel,
-    mhc_bwd,
     mhc_post,
     mhc_pre,
     mhc_shifted_post_pre,
@@ -916,7 +915,6 @@ __all__ = [
     "matmul_persistent",
     "mega_mhc",
     "megagate",
-    "mhc_bwd",
     "mhc_fused_post_pre_with_norm",
     "mhc_post",
     "mhc_pre",

@@ -57,6 +57,7 @@ class BackendState:
         self.torch_device_fn_device = None
         self.tl_extra_backend_module = None
         self.ops_module = None
+        self.deprecated_module = None
         self.heuristic_config_module = None
         self.vendor_extra_lib_imported = False
         self.device_fn_cache = {}
@@ -108,7 +109,7 @@ class TritonVersionEvent(BackendEventBase):
         dir_name = f"triton_{self.version}"
         backend_path = Path(path or _state.vendor_module.__path__[0])
         backend_path = backend_path.parent if backend_path.is_file() else backend_path
-        excluded = ("ops",)
+        excluded = ("ops", "deprecated")
         return {
             p.name: str(p)
             for p in backend_path.iterdir()
@@ -215,7 +216,7 @@ class BackendArchEvent(BackendEventBase):
     def _get_supported_archs(self, path=None):
         path = Path(path or _state.vendor_module.__path__[0])
         path = path.parent if path.is_file() else path
-        excluded = ("ops",)
+        excluded = ("ops", "deprecated")
         return {
             p.name: str(p)
             for p in path.iterdir()
@@ -297,6 +298,9 @@ def import_vendor_extra_lib(vendor_name=None):
     )
     _state.ops_module = _import_module_safe(
         f"{vendor_module_name}.ops", vendor_name, "common"
+    )
+    _state.deprecated_module = _import_module_safe(
+        f"{vendor_module_name}.deprecated", vendor_name, "deprecated"
     )
     _state.vendor_extra_lib_imported = True
 
@@ -428,6 +432,11 @@ def get_customized_ops(vendor_name=None):
     if _state.ops_module is not None:
         ops = inspect.getmembers(_state.ops_module, inspect.isfunction)
         _state.customized_ops += ops
+    if _state.deprecated_module is not None:
+        deprecated_ops = inspect.getmembers(
+            _state.deprecated_module, inspect.isfunction
+        )
+        _state.customized_ops += deprecated_ops
     ops_module = _state.ops_module
     customized_ops = _state.customized_ops
     return _state.customized_ops

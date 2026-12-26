@@ -14,7 +14,6 @@
 
 from flaggems_vllm.ops.mhc.hc_head_fused_kernel import hc_head_fused_kernel
 from flaggems_vllm.ops.mhc.hc_split_sinkhorn import hc_split_sinkhorn
-from flaggems_vllm.ops.mhc.mhc_bwd import mhc_bwd
 from flaggems_vllm.ops.mhc.mhc_post import MixLayout, mhc_post
 
 # ref functions (mhc_pre_ref, sinkhorn_normalize_ref) live in tests/test_mhc_ops.py
@@ -28,7 +27,6 @@ from flaggems_vllm.ops.mhc.mhc_shifted_post_pre import mhc_shifted_post_pre
 __all__ = [
     "hc_head_fused_kernel",
     "hc_split_sinkhorn",
-    "mhc_bwd",
     "mhc_post",
     "mhc_pre",
     "mhc_pre_broadcast",
