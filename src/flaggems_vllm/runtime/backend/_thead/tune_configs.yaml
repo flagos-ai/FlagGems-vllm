@@ -360,6 +360,15 @@ w8a8_block_int8_splitk_thead:
     num_warps: 4
     num_stages: 2
 
+# Short dense KDA assigns one warp to a tile of value rows.
+ckfg_short:
+  - META: {BV: 4}
+    num_warps: 1
+    num_stages: 1
+  - META: {BV: 8}
+    num_warps: 1
+    num_stages: 1
+
 # PPU fused-gate candidates selected from the complete core search.
 ckfg_inter:
   - META: {BK: 32}
