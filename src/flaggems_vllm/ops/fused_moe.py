@@ -28,6 +28,7 @@ from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size
 from flaggems_vllm.ops.moe_sum import moe_sum
 from flaggems_vllm.runtime import device, torch_device_fn
 from flaggems_vllm.utils import pointwise_dynamic
+from flaggems_vllm.utils.triton_lang_helper import round_to_int8
 from flaggems_vllm.utils.triton_version_utils import pipeline_options
 
 logger = logging.getLogger(__name__)
@@ -855,18 +856,8 @@ _INT8_QUANT_MAX_SINGLE_PASS_K = 8192
 
 @triton.jit
 def _round_to_int8_even(x):
-    """Portable round-to-nearest-even for the bounded INT8 quotient."""
-    # Clamp before rounding so the endpoints and Inf are handled explicitly;
-    # for finite inputs this agrees with rounding first, half-way cases
-    # included.  A NaN quotient only arises from a NaN input row, where the
-    # scale is NaN too, so the quantized value is reported as zero.
-    x = tl.where(x == x, x, 0.0)
-    x = tl.minimum(tl.maximum(x, -128.0), 127.0)
-    floor_x = tl.floor(x)
-    fraction = x - floor_x
-    odd = (floor_x.to(tl.int32) & 1) != 0
-    rounded = floor_x + ((fraction > 0.5) | ((fraction == 0.5) & odd)).to(tl.float32)
-    return rounded.to(tl.int8)
+    """Round the INT8 quotient to nearest even and map NaN to zero."""
+    return round_to_int8(tl.where(x == x, x, 0.0))
 
 
 @triton.jit
