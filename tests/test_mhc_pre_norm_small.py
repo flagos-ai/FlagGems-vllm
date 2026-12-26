@@ -27,19 +27,19 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def make_inputs(n=2, pattern="random"):
+def make_inputs(n=2, pattern="random", hidden=4096):
     torch.manual_seed(991)
-    x = torch.randn(n, 4, 4096).bfloat16()
+    x = torch.randn(n, 4, hidden).bfloat16()
     if pattern == "zero":
         x.zero_()
     if pattern == "small":
         x *= 0.001
     if pattern == "large":
         x *= 100.0
-    fn = torch.randn(24, 16384) * 0.005
+    fn = torch.randn(24, 4 * hidden) * 0.005
     scales = torch.tensor([0.1, 0.3, 0.2])
     base = torch.randn(24) * 0.1
-    gamma = (torch.randn(4096) * 0.3 + 1).bfloat16()
+    gamma = (torch.randn(hidden) * 0.3 + 1).bfloat16()
     return tuple(t.to(gems.device) for t in (x, fn, scales, base, gamma))
 
 
@@ -175,10 +175,11 @@ def test_small_rejects_unsupported(invalid):
 
 @pytest.mark.mhc_pre_norm_small
 @pytest.mark.parametrize("n", [1, 4])
-def test_small_changed_input_graph_replay(n):
+@pytest.mark.parametrize("hidden", [4096, 3584])
+def test_small_changed_input_graph_replay(n, hidden):
     if gems.vendor_name == "enflame":
         pytest.skip("enflame GCU has no torch.npu NPUGraph API")
-    args = make_inputs(n)
+    args = make_inputs(n, hidden=hidden)
     gems.mhc_pre_norm_small(*args)
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
@@ -231,3 +232,12 @@ def test_small_public_dispatch_log(caplog):
     expected = reference(*args)
     utils.gems_assert_close(actual[2].cpu(), expected[2], dtype=torch.bfloat16)
     assert_outputs(actual, expected)
+
+
+@pytest.mark.mhc_pre_norm_small
+@pytest.mark.skipif(gems.vendor_name != "ascend", reason="Ascend hidden size")
+@pytest.mark.parametrize("n", [1, 2, 3, 4])
+@pytest.mark.parametrize("pattern", ["random", "zero", "small", "large"])
+def test_small_hidden_3584(n, pattern):
+    args = make_inputs(n, pattern, hidden=3584)
+    assert_outputs(gems.mhc_pre_norm_small(*args), reference(*args))
