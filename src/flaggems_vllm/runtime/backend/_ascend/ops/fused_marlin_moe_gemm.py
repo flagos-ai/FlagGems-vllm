@@ -224,8 +224,10 @@ def fused_expert_matrix_w2_kernel(
                             seg_cnt = row_end - row_start
                             row64 = (begin + row_start).to(tl.int64)
                             panel_off = (
-                                cur.to(tl.int64) * N_PANELS + p_idx.to(tl.int64)
-                            ) * K * 256
+                                (cur.to(tl.int64) * N_PANELS + p_idx.to(tl.int64))
+                                * K
+                                * 256
+                            )
                             marlin_cube_panel_all_rows(
                                 A,
                                 Matrix_base,
@@ -647,7 +649,17 @@ def grouped_quantized_gemm(
         # so large prefills cannot request scratch for the whole logical grid.
         tiles = (out.shape[0] // bm) * (n // 64)
         int8_grouped_projection[(min(tiles, cores),)](
-            a, w, s, experts, out, tiles, n, k, bm, 64, num_warps=1,
+            a,
+            w,
+            s,
+            experts,
+            out,
+            tiles,
+            n,
+            k,
+            bm,
+            64,
+            num_warps=1,
             **no_auto_blockify_kwargs(),
         )
         return
@@ -821,8 +833,7 @@ def grouped_quantized_gemm(
             and n <= panel_grid * panel_bn
             and bits == 8
             and (
-                a.dtype == torch.float16
-                or (mixtral_opt and a.dtype == torch.bfloat16)
+                a.dtype == torch.float16 or (mixtral_opt and a.dtype == torch.bfloat16)
             )
         ):
             contig_matrix = mixtral_opt
@@ -901,12 +912,10 @@ def grouped_quantized_gemm(
                     else (k >= 512)
                 )
             )
-            sync_chunk = (
-                4 if k <= 1024 else (8 if k <= 8192 else 16)
-            )
-            chunk_ring_ok = (
-                (k // 128) % sync_chunk == 0 and (k // 128) // sync_chunk <= 8
-            )
+            sync_chunk = 4 if k <= 1024 else (8 if k <= 8192 else 16)
+            chunk_ring_ok = (k // 128) % sync_chunk == 0 and (
+                k // 128
+            ) // sync_chunk <= 8
             use_chunk_ring = (
                 panel_stages == 1
                 and not full_panel

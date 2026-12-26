@@ -15,7 +15,6 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_marlin_moe_cube import (
     marlin_cube_stream_k128,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.fused_marlin_moe_gemm_ring import (
-    cube_tile,
     cube_tile_pair,
     dequantize_k_stages,
     drain_weight_ring,
@@ -133,9 +132,7 @@ def decode_expert_panel(
                 sync_ring_set("vector", "cube", 2)
             if pair + 1 < PAIRS:
                 kb2 = kb0 + 2
-                tle.dsa.copy(
-                    Q + q_start + kb2 * WEIGHT_N * 128 + lanes, q0_ub, [16384]
-                )
+                tle.dsa.copy(Q + q_start + kb2 * WEIGHT_N * 128 + lanes, q0_ub, [16384])
                 tle.dsa.copy(S + base0 + kb2 * WEIGHT_N + cols, s0_ub, [256])
             if S.dtype.element_ty == tl.bfloat16:
                 y1 = decode_64x256_bf16s(
@@ -667,9 +664,7 @@ def _vector_chunk_ring_panel(
                             q0_ub,
                             [16384],
                         )
-                        tle.dsa.copy(
-                            S + base0 + kb2 * WEIGHT_N + cols, s0_ub, [256]
-                        )
+                        tle.dsa.copy(S + base0 + kb2 * WEIGHT_N + cols, s0_ub, [256])
                     else:
                         prefetched_next = _prefetch_next_chunk_ring(
                             Q,
@@ -770,40 +765,150 @@ def _cube_dot_chunk_ring_expert(
     if num_tiles == 1:
         if cube_count <= 32:
             _chunk_ring_dot_tile(
-                A, panel, Output, cube_begin, cube_col, end, pid, K, N, 32, BN, SYNC_CHUNK, N_CHUNKS, True, True
+                A,
+                panel,
+                Output,
+                cube_begin,
+                cube_col,
+                end,
+                pid,
+                K,
+                N,
+                32,
+                BN,
+                SYNC_CHUNK,
+                N_CHUNKS,
+                True,
+                True,
             )
         elif cube_count <= 64:
             _chunk_ring_dot_tile(
-                A, panel, Output, cube_begin, cube_col, end, pid, K, N, 64, BN, SYNC_CHUNK, N_CHUNKS, True, True
+                A,
+                panel,
+                Output,
+                cube_begin,
+                cube_col,
+                end,
+                pid,
+                K,
+                N,
+                64,
+                BN,
+                SYNC_CHUNK,
+                N_CHUNKS,
+                True,
+                True,
             )
         else:
             _chunk_ring_dot_tile(
-                A, panel, Output, cube_begin, cube_col, end, pid, K, N, 128, BN, SYNC_CHUNK, N_CHUNKS, True, True
+                A,
+                panel,
+                Output,
+                cube_begin,
+                cube_col,
+                end,
+                pid,
+                K,
+                N,
+                128,
+                BN,
+                SYNC_CHUNK,
+                N_CHUNKS,
+                True,
+                True,
             )
     else:
         # Tile 0: consume chunks as Vector decodes them; hold panel for remaining tiles.
         _chunk_ring_dot_tile(
-            A, panel, Output, cube_begin, cube_col, end, pid, K, N, 128, BN, SYNC_CHUNK, N_CHUNKS, True, False
+            A,
+            panel,
+            Output,
+            cube_begin,
+            cube_col,
+            end,
+            pid,
+            K,
+            N,
+            128,
+            BN,
+            SYNC_CHUNK,
+            N_CHUNKS,
+            True,
+            False,
         )
         # Middle tiles 1 .. num_tiles - 2 (no Vector sync needed).
         for start in range(128, (num_tiles - 1) * 128, 128):
             compact_panel_tile(
-                A, panel, Output, cube_begin + start, cube_col, pid, K, N, 128, BN, False, RowEnd=end, K_MAJOR=True
+                A,
+                panel,
+                Output,
+                cube_begin + start,
+                cube_col,
+                pid,
+                K,
+                N,
+                128,
+                BN,
+                False,
+                RowEnd=end,
+                K_MAJOR=True,
             )
         # Last tile: release each chunk immediately so Vector overlaps next panel.
         last_start = (num_tiles - 1) * 128
         last_rem = cube_count - last_start
         if last_rem <= 32:
             _chunk_ring_dot_tile(
-                A, panel, Output, cube_begin + last_start, cube_col, end, pid, K, N, 32, BN, SYNC_CHUNK, N_CHUNKS, False, True
+                A,
+                panel,
+                Output,
+                cube_begin + last_start,
+                cube_col,
+                end,
+                pid,
+                K,
+                N,
+                32,
+                BN,
+                SYNC_CHUNK,
+                N_CHUNKS,
+                False,
+                True,
             )
         elif last_rem <= 64:
             _chunk_ring_dot_tile(
-                A, panel, Output, cube_begin + last_start, cube_col, end, pid, K, N, 64, BN, SYNC_CHUNK, N_CHUNKS, False, True
+                A,
+                panel,
+                Output,
+                cube_begin + last_start,
+                cube_col,
+                end,
+                pid,
+                K,
+                N,
+                64,
+                BN,
+                SYNC_CHUNK,
+                N_CHUNKS,
+                False,
+                True,
             )
         else:
             _chunk_ring_dot_tile(
-                A, panel, Output, cube_begin + last_start, cube_col, end, pid, K, N, 128, BN, SYNC_CHUNK, N_CHUNKS, False, True
+                A,
+                panel,
+                Output,
+                cube_begin + last_start,
+                cube_col,
+                end,
+                pid,
+                K,
+                N,
+                128,
+                BN,
+                SYNC_CHUNK,
+                N_CHUNKS,
+                False,
+                True,
             )
 
 
@@ -945,9 +1050,7 @@ def expert_panel_kernel(
             ensure_cube_mix_mode(A, Output)
             if CHUNK_RING:
                 IS_BF16: tl.constexpr = A.dtype.element_ty == tl.bfloat16
-                SYNC_CHUNK: tl.constexpr = (
-                    4 if K <= 1024 else (8 if K <= 8192 else 16)
-                )
+                SYNC_CHUNK: tl.constexpr = 4 if K <= 1024 else (8 if K <= 8192 else 16)
                 N_CHUNKS: tl.constexpr = (K // 128) // SYNC_CHUNK
                 tile_step = 0
                 panel_off64 = w_base_off + pid.to(tl.int64) * BN * K
@@ -1008,8 +1111,8 @@ def expert_panel_kernel(
                         for col_idx in range(COLS):
                             cube_col = col_idx * BN
                             cube_stage = (
-                                pid * STAGES + cube_iteration % STAGES
-                            ) * BN * K
+                                (pid * STAGES + cube_iteration % STAGES) * BN * K
+                            )
                             raw_project_panel_all_rows(
                                 A,
                                 Work_base,
@@ -1056,9 +1159,7 @@ def expert_panel_kernel(
             if not CHUNK_RING and cube_iteration > 0:
                 marlin_cube_drain_fix(Output, A.dtype.element_ty == tl.bfloat16)
         elif CHUNK_RING:
-            SYNC_CHUNK: tl.constexpr = (
-                4 if K <= 1024 else (8 if K <= 8192 else 16)
-            )
+            SYNC_CHUNK: tl.constexpr = 4 if K <= 1024 else (8 if K <= 8192 else 16)
             N_CHUNKS: tl.constexpr = (K // 128) // SYNC_CHUNK
             panel = Work + pid * BN * K
             for cube_task in range(pid, E * COLS, GRID):
@@ -1129,9 +1230,9 @@ def expert_panel_kernel(
                         cube_begin = tl.load(Offsets + cube_expert)
                         for col_idx in range(COLS):
                             cube_col = col_idx * 256
-                            cube_stage = (
-                                pid * STAGES + cube_iteration % STAGES
-                            ) * (256 * 256)
+                            cube_stage = (pid * STAGES + cube_iteration % STAGES) * (
+                                256 * 256
+                            )
                             resident_down_panel(
                                 A,
                                 Work + cube_stage,
@@ -1154,9 +1255,9 @@ def expert_panel_kernel(
                     if cube_count > 0:
                         cube_begin = tl.load(Offsets + cube_expert)
                         _sync_full_panel_wait(cube_iteration, FULL_PANEL)
-                        cube_stage = (
-                            pid * STAGES + cube_iteration % STAGES
-                        ) * (256 * 256)
+                        cube_stage = (pid * STAGES + cube_iteration % STAGES) * (
+                            256 * 256
+                        )
                         resident_down_panel(
                             A,
                             Work + cube_stage,
@@ -1498,10 +1599,9 @@ def stream_panel_kernel(
                         wait_prev = tl.where(tile_step > 0, 1, 0)
                         for kb in range(K_SLABS):
                             sync_ring_wait("vector", "cube", 2)
-                            stage_off = (
-                                w_base_off
-                                + (pid.to(tl.int64) * 4 + (iteration & 3)) * (256 * 128)
-                            )
+                            stage_off = w_base_off + (
+                                pid.to(tl.int64) * 4 + (iteration & 3)
+                            ) * (256 * 128)
                             marlin_cube_stream_k128(
                                 A,
                                 Work_base,
@@ -1620,5 +1720,3 @@ def stream_panel_kernel(
                         K_MAJOR=True,
                     )
         drain_weight_ring(iteration, 4)
-
-

@@ -225,9 +225,7 @@ def dot_weight_pairs_contig512(
     if acc_r is None:
         acc_r = tl.full((BM, 256), 0, tl.float32)
     for pair in range(K // 256):
-        a0 = load_a_tile(
-            a_all, row, pair * 256, K, BM, RowEnd, USE_BLOCK_PTR, RESIDENT
-        )
+        a0 = load_a_tile(a_all, row, pair * 256, K, BM, RowEnd, USE_BLOCK_PTR, RESIDENT)
         sync_ring_wait("vector", "cube", 2)
         s0 = Work + (pid * 4 + (iteration & 3)) * 128 * 512
         b0_l = tl.load(s0 + ki[:, None] * 256 + ni256[None, :])
@@ -498,9 +496,7 @@ def direct_cube_tile_pair(
     begin = tl.load(Offsets + expert)
     count = tl.load(Counts + expert)
     SLAB_K: tl.constexpr = (
-        2048
-        if (BM >= 32 and K == 4096)
-        else (K & -K if (K & (K - 1)) != 0 else K)
+        2048 if (BM >= 32 and K == 4096) else (K & -K if (K & (K - 1)) != 0 else K)
     )
     if K_MAJOR and BN == 512 and CONTIG_BN512:
         acc_l = tl.full((BM, 256), 0, tl.float32)
@@ -749,18 +745,14 @@ def dequantize_k_stages(
                 # Prefetch the second K64 half while scaling and decoding the first.
                 tle.dsa.copy(block + 16384 + lanes, q1_ub, [16384])
                 if S.dtype.element_ty == tl.bfloat16:
-                    scale = cvt_bf16_to_f32_256(
-                        tle.dsa.to_tensor(s_ub, writable=False)
-                    )
+                    scale = cvt_bf16_to_f32_256(tle.dsa.to_tensor(s_ub, writable=False))
                 else:
                     scale = tle.dsa.to_tensor(s_ub, writable=False).to(tl.float32)
                 y0 = decode_64x256(tle.dsa.to_tensor(q0_ub, writable=False), scale)
                 if iteration >= 4:
                     sync_ring_wait("cube", "vector", 3)
                 if CONTIG_BN512:
-                    stage = (
-                        Work + (PID * 4 + (iteration & 3)) * 128 * BN + SUB * 32768
-                    )
+                    stage = Work + (PID * 4 + (iteration & 3)) * 128 * BN + SUB * 32768
                     tl.store(stage + lanes, y0)
                 else:
                     stage = Work + (PID * 4 + (iteration & 3)) * 128 * BN + SUB * 256
@@ -1091,9 +1083,7 @@ def _dequantize_k_major_bn512(
         scratch = rows[:, None] * 512 + columns[None, :]
     if my_tasks > 0:
         expert0 = tl.load(Experts + task // COLS)
-        group = (
-            expert0.to(tl.int64) * GROUPS * N + (task % COLS) * 512 + SUB * 256
-        )
+        group = expert0.to(tl.int64) * GROUPS * N + (task % COLS) * 512 + SUB * 256
         tle.dsa.copy(Q + group * 128 + lanes, q0_ub, [16384])
         tle.dsa.copy(S + group + columns, s_ub, [256])
     for _ in range(my_tasks * GROUPS):
@@ -1175,7 +1165,6 @@ def _dequantize_k_major_bn256(
         tle.dsa.copy(Q + group * 128 + sub_q + lanes, q0_ub, [16384])
         tle.dsa.copy(S + group + columns, s0_ub, [256])
     for _ in range(total_pairs):
-        g0 = group
         g1 = group + N
         tle.dsa.copy(Q + g1 * 128 + sub_q + lanes, q1_ub, [16384])
         tle.dsa.copy(S + g1 + columns, s1_ub, [256])
@@ -1440,5 +1429,3 @@ def gemm_kernel(
                 CONTIG_BN512=CONTIG_BN512,
                 CROSS_PREFETCH=CROSS_PREFETCH,
             )
-
-

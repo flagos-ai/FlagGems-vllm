@@ -40,7 +40,6 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_marlin_moe_weights import (
     marlin_scale_shapes,
     no_auto_blockify_kwargs,
     prepare_weights,
-    resolve_device_index,
     supports_cann91_pipeline,
     supports_raw_decode,
     tensor_data_ptr,
@@ -774,7 +773,14 @@ def grouped_route_moe(
             vector_cores = get_device_core_counts(x.device)[1]
             if not panel and not (bits == 8 and k == 4096 and bm in (32, 64)):
                 zero_expert_padding[(min(e, vector_cores),)](
-                    counts, offsets, packed_x, e, bm, k, num_warps=1, multibuffer=False,
+                    counts,
+                    offsets,
+                    packed_x,
+                    e,
+                    bm,
+                    k,
+                    num_warps=1,
+                    multibuffer=False,
                     **no_auto_blockify_kwargs(),
                 )
             use_raw_scatter = (
@@ -805,7 +811,14 @@ def grouped_route_moe(
                 )
             else:
                 scatter_token_rows[(min(m, vector_cores),)](
-                    x, inv, packed_x, m, k, t, num_warps=1, multibuffer=True,
+                    x,
+                    inv,
+                    packed_x,
+                    m,
+                    k,
+                    t,
+                    num_warps=1,
+                    multibuffer=True,
                     **no_auto_blockify_kwargs(),
                 )
         else:

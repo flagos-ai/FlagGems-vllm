@@ -1333,9 +1333,7 @@ def marlin_cube_stream_k128(
     if kb_i32 >= 2:
         _wait_flag_b2(TILE_PIPE_MTE1, TILE_PIPE_MTE2, bank, 0, 1)
 
-    _cube_nd2nz(
-        a_ptr, _cube_i64(a_off), l1_a, valid_m, 128, K_STRIDE, m_pad, IS_BF16
-    )
+    _cube_nd2nz(a_ptr, _cube_i64(a_off), l1_a, valid_m, 128, K_STRIDE, m_pad, IS_BF16)
     _cube_load_b_slab_to_l1(
         panel_kb_ptr, _cube_i64(panel_off), l1_b, BN, TRANSPOSE_B, IS_BF16
     )

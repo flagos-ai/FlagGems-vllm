@@ -108,9 +108,9 @@ def count_routes(
             end = tl.cumsum(padded, 0)
             tl.store(Offsets + bins, end - padded, bins < E)
             tl.store(Offsets + E, tl.sum(padded, 0))
-        rank = lane - tl.gather(
-            begin.to(tl.float32), tl.minimum(group, EP - 1), 0
-        ).to(tl.int32)
+        rank = lane - tl.gather(begin.to(tl.float32), tl.minimum(group, EP - 1), 0).to(
+            tl.int32
+        )
         # A second on-chip sort restores input order for a contiguous GM write.
         ordered = al.sort(((key % B) * B + rank).to(tl.float32), descending=False).to(
             tl.int32
@@ -190,9 +190,7 @@ def scatter_routes(
         expert = tl.load(IDs + route, route < R, other=0).to(tl.int32)
         starts = base_offsets
         if CHUNKS > 1:
-            starts = starts + tl.load(
-                ChunkStarts + chunk * E + bins, bins < E, other=0
-            )
+            starts = starts + tl.load(ChunkStarts + chunk * E + bins, bins < E, other=0)
         begin = tl.gather(starts.to(tl.float32, bitcast=True), expert, 0).to(
             tl.int32, bitcast=True
         )
@@ -386,11 +384,17 @@ def route_experts(ids, e, bm, padded, block, need_routes, sorted_routes=False):
         )
     if chunks > 1:
         prefix_route_chunks[(triton.cdiv(e, 16),)](
-            chunk_counts, counts, e, chunks, min(32, triton.next_power_of_2(chunks)),
+            chunk_counts,
+            counts,
+            e,
+            chunks,
+            min(32, triton.next_power_of_2(chunks)),
             **no_auto_blockify_kwargs(),
         )
     if not write_offsets:
-        write_expert_offsets[(1,)](counts, offsets, e, ep, bm, **no_auto_blockify_kwargs())
+        write_expert_offsets[(1,)](
+            counts, offsets, e, ep, bm, **no_auto_blockify_kwargs()
+        )
     scatter_grid = min(max(chunks, e + 1), vector_cores)
     scatter_routes[(scatter_grid,)](
         ids,
@@ -780,9 +784,7 @@ def project_route_intervals(
                     acc = tl.dot(a0, b0, acc)
                     acc = tl.dot(a1, b1, acc)
                     iteration += 2
-                tl.store(
-                    Partial + (tile + pid) * 512 + tl.arange(0, 512)[None, :], acc
-                )
+                tl.store(Partial + (tile + pid) * 512 + tl.arange(0, 512)[None, :], acc)
     if VECTOR:
         drain_weight_ring(
             iteration, 4 if K_MAJOR or Work.dtype.element_ty == tl.float16 else 2
@@ -1284,7 +1286,10 @@ def combine_expert_outputs(a, p, out, inv=None, b=4096, prefetch_rows=False):
         and out_ptr % 32 == 0
         and (p_ptr := tensor_data_ptr(p)) is not None
         and p_ptr % p.element_size() == 0
-        and (inv is None or ((inv_ptr := tensor_data_ptr(inv)) is not None and inv_ptr % 4 == 0))
+        and (
+            inv is None
+            or ((inv_ptr := tensor_data_ptr(inv)) is not None and inv_ptr % 4 == 0)
+        )
     ):
         p_dtype = (
             0 if p.dtype == torch.float32 else (1 if p.dtype == torch.bfloat16 else 2)
@@ -1378,14 +1383,14 @@ def pack_kernel(
 
 
 @triton.jit(do_not_specialize=["K", "T", "TILES"])
-def pack_raw_kernel(X, R, C, Offsets, Experts, O, K, T, BM: tl.constexpr, TILES):
+def pack_raw_kernel(X, R, C, Offsets, Experts, Out, K, T, BM: tl.constexpr, TILES):
     raw_pack_rows(
         X,
         R,
         C,
         Offsets,
         Experts,
-        O,
+        Out,
         tl.program_id(0),
         tl.num_programs(0),
         TILES,
@@ -1673,5 +1678,3 @@ def clip_expert_ranges(
     tl.store(
         LocalOffsets + E, tl.minimum(rows, tl.maximum(0, tl.load(Offsets + E) - start))
     )
-
-
