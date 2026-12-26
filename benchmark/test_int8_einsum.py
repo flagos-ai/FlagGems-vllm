@@ -24,20 +24,17 @@ import flaggems_vllm
 from . import base, conftest
 from .test_blas_perf_parallel import ParallelBenchmarkMixin
 
-# The upstream FP8 einsum shape grid and quantization structure are shared by
-# the floating and low-precision routes. Hygon, MetaX and PPU use signed INT8.
-IS_SUPPORTED_VENDOR = flaggems_vllm.vendor_name in ("hygon", "metax", "thead")
+# Hygon, MetaX, PPU, and Ascend use signed INT8 inputs with block-wise scales.
+IS_SUPPORTED_VENDOR = flaggems_vllm.vendor_name in ("hygon", "metax", "thead", "ascend")
 pytestmark = pytest.mark.skipif(
-    not IS_SUPPORTED_VENDOR, reason="requires Hygon, MetaX or PPU int8_einsum"
+    not IS_SUPPORTED_VENDOR, reason="requires an INT8 einsum backend"
 )
 EINSUM_LOW_PRECISION_DTYPE = torch.int8
 DEFAULT_BLOCK_SHAPE = (128, 128)
 
 
 def _einsum_low_precision_available():
-    if IS_SUPPORTED_VENDOR:
-        return torch.cuda.is_available()
-    return False
+    return IS_SUPPORTED_VENDOR and flaggems_vllm.runtime.torch_device_fn.is_available()
 
 
 def _cast_einsum_low_precision(x):
@@ -103,7 +100,7 @@ def _make_block_einsum_inputs(b, h, r, d, block_shape, device, dtype, seed=0):
     """Build upstream per-token x and per-block y inputs for bhr,hdr->bhd.
 
     Return x, xs, y, ys and the two original BF16 tensors used by baselines.
-    Hygon, MetaX and PPU quantized inputs are signed INT8.
+    Quantized inputs are signed INT8.
     """
     block_n, block_k = block_shape
     torch.manual_seed(seed)
@@ -129,13 +126,18 @@ def _make_block_einsum_inputs(b, h, r, d, block_shape, device, dtype, seed=0):
 
 
 class INT8EinsumBenchmark(base.Benchmark):
-    """Benchmark for block-wise INT8 ``bhr,hdr->bhd`` einsum."""
+    """Compare block-wise INT8 einsum with vendor-specific BF16 baselines.
+
+    Ascend compares against the fully pre-dequantized BF16 reference on the
+    torch_npu primitive used by vLLM-Ascend.
+    """
 
     DEFAULT_METRICS = base.consts.DEFAULT_METRICS[:] + ["tflops"]
 
     def __init__(self, op_name, torch_op, dtypes):
         super().__init__(op_name=op_name, torch_op=torch_op, dtypes=dtypes)
         self.block_shape = DEFAULT_BLOCK_SHAPE
+        self._ascend_accuracy_verdicts = []
 
     def set_shapes(self, shape_file_path=None):
         default_shape_file = Path(__file__).with_name(self.DEFAULT_SHAPE_FILES)
@@ -167,7 +169,7 @@ class INT8EinsumBenchmark(base.Benchmark):
             self.shapes = [(batch, 1, 4096, 1024) for batch in batches]
             self.shape_desc = "(b, h, r, d)"
             return
-        # Preserve the historical Hygon workload.
+        # Preserve the shared Hygon, PPU, and Ascend workload.
         batches = (1, 4, 8, 16, 32, 64, 128, 4096, 8192, 16384, 32768)
         hrd_groups = {
             "flash": (8, 4096, 1024),
@@ -180,9 +182,23 @@ class INT8EinsumBenchmark(base.Benchmark):
     def get_input_iter(self, cur_dtype):
         device = flaggems_vllm.device
         for b, h, r, d in self.shapes:
-            yield _make_block_einsum_inputs(
+            x, xs, y, ys, x_bf16, y_bf16 = _make_block_einsum_inputs(
                 b, h, r, d, self.block_shape, device, cur_dtype
             )
+            if (
+                cur_dtype == EINSUM_LOW_PRECISION_DTYPE
+                and flaggems_vllm.vendor_name == "ascend"
+                and self.torch_op is _vllm_einsum_bf16_predequantized_wrapper
+            ):
+                # The largest unquantized activation alone occupies 7 GiB.
+                del x_bf16, y_bf16
+                x_bf16 = _dequantize_einsum_activation(x, xs)
+                y_bf16 = _dequantize_einsum_weight(y, ys, self.block_shape)
+                y_bf16 = y_bf16.transpose(1, 2).contiguous()
+                self._ascend_accuracy_verdicts.append(
+                    _verify_ascend_einsum_outputs(x, xs, y, ys, x_bf16, y_bf16)
+                )
+            yield x, xs, y, ys, x_bf16, y_bf16
 
     def get_tflops(self, op, *args, **kwargs):
         x_data, _, y_data, _, _, _ = args
@@ -234,6 +250,101 @@ def _gems_einsum_bf16_wrapper(x, xs, y, ys, x_bf16, y_bf16):
     return flaggems_vllm.int8_einsum("bhr,hdr->bhd", x_bf16, None, y_bf16, None)
 
 
+def _dequantize_einsum_weight(y, ys, block_shape):
+    """Prepare static BF16 weights from the actual INT8 values and scales."""
+    block_n, block_k = block_shape
+    h, d, r = y.shape
+    weight = torch.empty(y.shape, dtype=torch.bfloat16, device=y.device)
+    padded_d = ys.shape[1] * block_n
+    padded_r = ys.shape[2] * block_k
+    for head in range(h):
+        matrix = y[head]
+        if (d, r) != (padded_d, padded_r):
+            matrix = torch.nn.functional.pad(matrix, (0, padded_r - r, 0, padded_d - d))
+        blocks = matrix.view(ys.shape[1], block_n, ys.shape[2], block_k)
+        effective = blocks.float() * ys[head, :, None, :, None]
+        weight[head].copy_(effective.reshape(padded_d, padded_r)[:d, :r])
+    return weight
+
+
+def _dequantize_einsum_activation(x, xs, block_k=128):
+    """Prepare BF16 activations without a full-size FP32 intermediate."""
+    b, h, r = x.shape
+    activation = torch.empty(x.shape, dtype=torch.bfloat16, device=x.device)
+    batch_chunk = max(1, (1 << 26) // (h * r))
+    for start in range(0, b, batch_chunk):
+        end = min(start + batch_chunk, b)
+        if r % block_k:
+            scales = xs[start:end].repeat_interleave(block_k, dim=-1)
+            torch.mul(x[start:end], scales[..., :r], out=activation[start:end])
+            continue
+        shape = (end - start, h, r // block_k, block_k)
+        blocks = x[start:end].view(shape)
+        torch.mul(
+            blocks,
+            xs[start:end, :, :, None],
+            out=activation[start:end].view(shape),
+        )
+    return activation
+
+
+def _vllm_einsum_bf16_predequantized_wrapper(x, xs, y, ys, x_bf16, y_bf16):
+    """Time only the model contraction on prepared BF16 effective inputs."""
+    import torch_npu
+
+    # vllm_ascend/attention/dsa_v1.py uses this output-projection primitive;
+    # its loader prepares static weights as contiguous [H,R,D].
+    return torch_npu.npu_transpose_batchmatmul(
+        x_bf16,
+        y_bf16,
+        bias=None,
+        scale=None,
+        perm_x1=(1, 0, 2),
+        perm_x2=(0, 1, 2),
+        perm_y=(1, 0, 2),
+        batch_split_factor=1,
+    )
+
+
+def _verify_ascend_einsum_outputs(x, xs, y, ys, x_bf16, y_bf16):
+    """Independently check candidate and BF16 baseline against an FP32 reference."""
+    from tests.accuracy_utils import gems_assert_close
+
+    b, h, r = x.shape
+    d = y.shape[1]
+    rows = torch.linspace(0, b - 1, min(b, 32), device=x.device).long()
+    cols = torch.linspace(0, d - 1, min(d, 32), device=x.device).long()
+    kk = torch.arange(r) // 128
+    xd = x[rows].cpu().float() * xs[rows].cpu()[:, :, kk]
+    yd = y[:, cols].cpu().float() * ys[:, cols // 128, :].cpu()[:, :, kk]
+    ref = torch.einsum("bhr,hdr->bhd", xd, yd)
+    ref_rms = ref.square().mean().sqrt().clamp_min(1e-12)
+    checks = {}
+    for label, fn in (
+        ("candidate", _gems_einsum_precision_wrapper),
+        ("baseline", _vllm_einsum_bf16_predequantized_wrapper),
+    ):
+        try:
+            out = fn(x, xs, y, ys, x_bf16, y_bf16)
+            assert out.shape == (b, h, d) and out.dtype == torch.bfloat16
+            assert torch.isfinite(out).all(), "non-finite output"
+            sample = out[rows][:, :, cols].cpu().float()
+            del out
+            nrms = ((sample - ref).square().mean().sqrt() / ref_rms).item()
+            assert nrms < 0.02, f"NRMS {nrms:.4f} >= 0.02"
+            gems_assert_close(sample, ref, torch.float32, atol=0.15, rtol=0.01)
+        except (AssertionError, RuntimeError) as error:
+            checks[label] = f"{type(error).__name__}: {error}"
+        else:
+            checks[label] = "passed"
+    print(f"Ascend int8_einsum {(b, h, r, d)} {checks}")
+    assert all(result == "passed" for result in checks.values()), checks
+    return {
+        "candidate_correct": checks["candidate"] == "passed",
+        "baseline_correct": checks["baseline"] == "passed",
+    }
+
+
 @pytest.mark.parametrize(
     "dtype",
     [
@@ -248,7 +359,7 @@ def _gems_einsum_bf16_wrapper(x, xs, y, ys, x_bf16, y_bf16):
 def test_perf_int8_einsum(dtype):
     low_precision = dtype == EINSUM_LOW_PRECISION_DTYPE
     if low_precision and not _einsum_low_precision_available():
-        pytest.skip("requires Hygon, MetaX or PPU INT8 support")
+        pytest.skip("requires an INT8 einsum backend")
     op_name = "fp8_einsum" if low_precision else "einsum"
     if flaggems_vllm.vendor_name == "metax":
         if not low_precision:
@@ -264,8 +375,12 @@ def test_perf_int8_einsum(dtype):
         bench.run()
         return
     baselines = [("torch_bf16", _torch_einsum_bf16_wrapper)]
-    if low_precision:
+    if low_precision and flaggems_vllm.vendor_name == "hygon":
         baselines.append(("flaggems_bf16", _gems_einsum_bf16_wrapper))
+    elif low_precision and flaggems_vllm.vendor_name == "ascend":
+        baselines = [
+            ("vllm_bf16_predequantized", _vllm_einsum_bf16_predequantized_wrapper),
+        ]
     for baseline_name, baseline in baselines:
         previous = len(conftest.TEST_RESULTS.get(op_name, {}).get("details", []))
         bench = INT8EinsumBenchmark(op_name=op_name, torch_op=baseline, dtypes=[dtype])
@@ -276,3 +391,10 @@ def test_perf_int8_einsum(dtype):
             previous:
         ]:
             detail["baseline"] = baseline_name
+            if baseline_name == "vllm_bf16_predequantized":
+                detail["activation_dequantization"] = "outside_timing"
+                detail["weight_dequantization"] = "outside_timing"
+                rows = detail.get("result", [])
+                if len(rows) == len(bench._ascend_accuracy_verdicts):
+                    for row, verdict in zip(rows, bench._ascend_accuracy_verdicts):
+                        row.update(verdict)

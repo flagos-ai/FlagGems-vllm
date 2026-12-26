@@ -430,6 +430,9 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_flash_mla_sparse_fwd.py",
         "tests/test_glm_state_rows.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/int8_einsum.py": [
+        "tests/test_int8_einsum.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_kunlunxin/ops/flashmla_sparse.py": [
         "tests/test_flash_mla_sparse_fwd.py",
         "tests/test_glm_state_rows.py",
@@ -744,6 +747,9 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/runtime/backend/_thead/ops/mhc_shifted_post_pre.py": [
         "benchmark/test_mhc_shifted_post_pre.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/int8_einsum.py": [
+        "benchmark/test_int8_einsum.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_nvidia/hopper/ops/w8a8_block_fp8_bmm.py": [
         "benchmark/test_fp8_einsum.py",
     ],
@@ -868,6 +874,18 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_fused_moe.py",
     ],
 }
+
+# Map Ascend Cube raw-op sources to int8_einsum CI targets.
+for extension in ("cpp", "py"):
+    cube_source = (
+        f"src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.{extension}"
+    )
+    EXPLICIT_SOURCE_TO_TESTS.setdefault(cube_source, []).append(
+        "tests/test_int8_einsum.py"
+    )
+    EXPLICIT_SOURCE_TO_BENCHMARKS.setdefault(cube_source, []).append(
+        "benchmark/test_int8_einsum.py"
+    )
 
 
 def normalize_path(path: str) -> str:
