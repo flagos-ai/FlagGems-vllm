@@ -236,11 +236,8 @@ def test_megagate() -> None:
             dtypes=[torch.bfloat16],
         ).run()
         return
-    if Config.mode != consts.BenchMode.OPERATOR:
-        pytest.skip(
-            "MegaGate acceptance uses eager operator timing so public dispatch "
-            "is included; CUDA Graph and GPU-only timing are excluded"
-        )
+    if Config.mode not in (consts.BenchMode.KERNEL, consts.BenchMode.OPERATOR):
+        pytest.skip("Hopper MegaGate supports kernel and operator timing")
 
     try:
         from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (

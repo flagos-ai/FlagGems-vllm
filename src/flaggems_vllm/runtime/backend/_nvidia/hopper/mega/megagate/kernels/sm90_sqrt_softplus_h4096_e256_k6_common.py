@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared machinery for the DSV4 B128 clusterless MegaGate kernels.
+"""Shared routing for the DSV4 MegaGate kernels.
 
 The score workspace is token-major FP32 ``[T, 256]`` and contains precise
 sqrt-softplus values without correction bias.  Bias participates only in the
@@ -54,7 +54,6 @@ JIT_TOPK = tl.constexpr(TOPK)
 JIT_SCALE = tl.constexpr(ROUTED_SCALING_FACTOR)
 JIT_EXPERTS_PER_CTA = tl.constexpr(EXPERTS_PER_CTA)
 JIT_LOGICAL_EXPERT_CTAS = tl.constexpr(LOGICAL_EXPERT_CTAS)
-JIT_BLOCK_TOKENS = tl.constexpr(BLOCK_TOKENS)
 JIT_BLOCK_K = tl.constexpr(BLOCK_K)
 JIT_NUM_K_TILES = tl.constexpr(NUM_K_TILES)
 JIT_PIPE_STAGES = tl.constexpr(PIPE_STAGES)
@@ -81,15 +80,18 @@ def _route_two_wave_owner_tokens(
     tokens,
     routing_warp_base: tl.constexpr,
     total_routing_warps: tl.constexpr,
-    owner_rounds: tl.constexpr,
+    block_tokens: tl.constexpr,
 ):
-    """Route disjoint B128 rows across one or more four-warp roles."""
+    """Route disjoint rows across one or more four-warp roles."""
 
     route = tl.arange(0, 128)
     routing_warp = routing_warp_base + route // 32
     lane = route % 32
     invalid_expert = tl.full((128,), 0xFFFFFFFF, dtype=tl.uint32)
 
+    owner_rounds: tl.constexpr = (
+        block_tokens + total_routing_warps - 1
+    ) // total_routing_warps
     for owner_round in tl.range(
         0,
         owner_rounds,
@@ -97,7 +99,7 @@ def _route_two_wave_owner_tokens(
     ):
         local_token = routing_warp + owner_round * total_routing_warps
         global_token = token_base + local_token
-        valid_token = (local_token < JIT_BLOCK_TOKENS) & (global_token < tokens)
+        valid_token = (local_token < block_tokens) & (global_token < tokens)
         score_row = global_token * JIT_EXPERTS
 
         expert00 = lane * 4 + 0

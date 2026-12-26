@@ -91,56 +91,6 @@ def _sorted_head(cursor, s0, s1, s2, s3):
 
 
 @triton.jit
-def _subwarp8_stable_best_expert(score_key, expert):
-    """Stable argmax in four independent width-eight segments."""
-
-    return tl.inline_asm_elementwise(
-        """
-        {
-            .reg .b32 best_key, best_expert, peer_key, peer_expert;
-            .reg .pred p_key_gt, p_idx_lt, p_tie, p_take;
-            mov.u32 best_key, $1;
-            mov.u32 best_expert, $2;
-
-            shfl.sync.down.b32 peer_key, best_key, 4, 0x1807, 0xffffffff;
-            shfl.sync.down.b32 peer_expert, best_expert, 4, 0x1807, 0xffffffff;
-            setp.gt.u32 p_key_gt, peer_key, best_key;
-            setp.lt.u32 p_idx_lt, peer_expert, best_expert;
-            setp.eq.and.u32 p_tie, peer_key, best_key, p_idx_lt;
-            or.pred p_take, p_key_gt, p_tie;
-            selp.u32 best_key, peer_key, best_key, p_take;
-            selp.u32 best_expert, peer_expert, best_expert, p_take;
-
-            shfl.sync.down.b32 peer_key, best_key, 2, 0x1807, 0xffffffff;
-            shfl.sync.down.b32 peer_expert, best_expert, 2, 0x1807, 0xffffffff;
-            setp.gt.u32 p_key_gt, peer_key, best_key;
-            setp.lt.u32 p_idx_lt, peer_expert, best_expert;
-            setp.eq.and.u32 p_tie, peer_key, best_key, p_idx_lt;
-            or.pred p_take, p_key_gt, p_tie;
-            selp.u32 best_key, peer_key, best_key, p_take;
-            selp.u32 best_expert, peer_expert, best_expert, p_take;
-
-            shfl.sync.down.b32 peer_key, best_key, 1, 0x1807, 0xffffffff;
-            shfl.sync.down.b32 peer_expert, best_expert, 1, 0x1807, 0xffffffff;
-            setp.gt.u32 p_key_gt, peer_key, best_key;
-            setp.lt.u32 p_idx_lt, peer_expert, best_expert;
-            setp.eq.and.u32 p_tie, peer_key, best_key, p_idx_lt;
-            or.pred p_take, p_key_gt, p_tie;
-            selp.u32 best_key, peer_key, best_key, p_take;
-            selp.u32 best_expert, peer_expert, best_expert, p_take;
-
-            shfl.sync.idx.b32 $0, best_expert, 0, 0x1807, 0xffffffff;
-        }
-        """,
-        "=r,r,r",
-        [score_key.to(tl.uint32), expert.to(tl.uint32)],
-        dtype=tl.uint32,
-        is_pure=True,
-        pack=1,
-    )
-
-
-@triton.jit
 def _subwarp8_broadcast_f32(value, source_lane):
     return tl.inline_asm_elementwise(
         """
@@ -160,33 +110,21 @@ def _subwarp8_broadcast_f32(value, source_lane):
 
 
 @triton.jit
-def _parallel_subwarp8_group_top2_sum_packed(
-    local_best_score,
-    local_second_score,
-    permutation,
-    lane,
-    wave_base: tl.constexpr,
-):
-    lane_u32 = lane.to(tl.uint32)
-    lane_expert_base = wave_base + lane_u32 * 4
-    local_best_expert = lane_expert_base + (permutation & 3)
-    local_second_expert = lane_expert_base + ((permutation >> 2) & 3)
-
-    best_key = _routing.ordered_score_key(local_best_score).to(tl.uint32)
-    best_expert = _subwarp8_stable_best_expert(best_key, local_best_expert)
-    best_owner_lane = (best_expert - wave_base) // 4
-    best_score = _subwarp8_broadcast_f32(local_best_score, best_owner_lane)
-
-    owns_best = local_best_expert == best_expert
-    second_candidate_score = tl.where(owns_best, local_second_score, local_best_score)
-    second_candidate_expert = tl.where(
-        owns_best, local_second_expert, local_best_expert
-    )
-    second_key = _routing.ordered_score_key(second_candidate_score).to(tl.uint32)
-    second_expert = _subwarp8_stable_best_expert(second_key, second_candidate_expert)
-    second_owner_lane = (second_expert - wave_base) // 4
-    second_score = _subwarp8_broadcast_f32(second_candidate_score, second_owner_lane)
-    return best_score + second_score
+def _group_top2_sum(best, second):
+    # Only the sum determines group selection. Merge the two sorted
+    # pairs at each butterfly stage, retaining both values on ties.
+    for i in tl.static_range(3):
+        other_best = _subwarp8_bfly_u32(best.to(tl.uint32, bitcast=True), 1 << i).to(
+            tl.float32, bitcast=True
+        )
+        other_second = _subwarp8_bfly_u32(
+            second.to(tl.uint32, bitcast=True), 1 << i
+        ).to(tl.float32, bitcast=True)
+        second = tl.maximum(
+            tl.maximum(second, other_second), tl.minimum(best, other_best)
+        )
+        best = tl.maximum(best, other_best)
+    return best + second
 
 
 @triton.jit
@@ -443,12 +381,8 @@ def route_grouped_sigmoid_warp_rows(
             logits_ptr, bias_ptr, score_row, lane, valid_token, 128
         )
 
-        wave0_group_score = _parallel_subwarp8_group_top2_sum_packed(
-            s00, s01, permutation0, lane, 0
-        )
-        wave1_group_score = _parallel_subwarp8_group_top2_sum_packed(
-            s10, s11, permutation1, lane, 128
-        )
+        wave0_group_score = _group_top2_sum(s00, s01)
+        wave1_group_score = _group_top2_sum(s10, s11)
         gathered0 = _gather_four_subwarp8_roots(wave0_group_score, lane)
         gathered1 = _gather_four_subwarp8_roots(wave1_group_score, lane)
 

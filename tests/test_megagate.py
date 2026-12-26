@@ -88,17 +88,25 @@ DSV4_EAGER_TOKENS = (
     16384,
 )
 
-# One representative exact-T case per production schedule family.  The full
+# Cover each schedule family, the short-token tiles and the B80 tails. The full
 # 50-shape performance matrix lives in the dedicated acceptance harness; this
 # smaller set makes every distinct fused leaf compile and prove its numerical
 # semantics in ordinary Hopper CI.
 SCHEDULE_FAMILY_CASES = (
     ("dsv32", 1028, "v371"),
+    ("dsv32", 1756, "v371"),
+    ("dsv32", 8276, "v371"),
     ("dsv32", 12292, "v372"),
     ("dsv32", 14305, "v435"),
     ("qwen_h2048_e256_k8", 1034, "v366"),
+    ("qwen_h2048_e256_k8", 2048, "v366"),
+    ("qwen_h2048_e256_k8", 3104, "v366"),
     ("qwen_h2048_e256_k8", 4107, "v365"),
+    # Cover each B80 tail. A bad register handoff here can poison the
+    # CUDA context before the next test gets a chance to launch.
     ("qwen_h2048_e256_k8", 4434, "v364"),
+    ("qwen_h2048_e256_k8", 4435, "v364"),
+    ("qwen_h2048_e256_k8", 4436, "v364"),
     ("qwen_h2048_e256_k8", 9309, "v363"),
     ("qwen_h2048_e256_k8", 16384, "v367"),
     ("qwen_h4096_e512_k10", 1035, "v371"),
@@ -463,7 +471,7 @@ def test_megagate_supported_token_rejects_non_cuda_abi() -> None:
         )
 
 
-@pytest.mark.parametrize("tokens", (1028, 16384))
+@pytest.mark.parametrize("tokens", (1028, 2048, 4835, 16384))
 @pytest.mark.skipif(
     not HOPPER_MEGAGATE_AVAILABLE,
     reason="MegaGate correctness requires NVIDIA SM90 and its TLE APIs",
@@ -720,6 +728,51 @@ def test_megagate_new_schedule_family_hopper_correctness(
 
 @pytest.mark.skipif(
     not HOPPER_MEGAGATE_AVAILABLE,
+    reason="MegaGate correctness requires NVIDIA SM90 and its TLE APIs",
+)
+@pytest.mark.parametrize(
+    "profile_name,tokens",
+    (
+        ("qwen_h2048_e256_k8", 1034),
+        ("qwen_h2048_e256_k8", 3104),
+        ("qwen_h2048_e256_k8", 4107),
+        ("qwen_h2048_e256_k8", 4434),
+        ("qwen_h2048_e256_k8", 9309),
+        ("qwen_h2048_e256_k8", 16384),
+        ("qwen_h4096_e512_k10", 1035),
+    ),
+)
+def test_megagate_qwen_tied_experts(profile_name, tokens):
+    """Exercise equal logits within one lane, across lanes and on a partial tile."""
+    profile = PROFILES[profile_name]
+    x = torch.zeros((tokens, profile.hidden), dtype=torch.bfloat16, device="cuda")
+    gate = torch.zeros(
+        (profile.experts, profile.hidden), dtype=x.dtype, device=x.device
+    )
+    x[::3, 0] = 1
+    x[1::3, 0] = -1
+    gate[:, 0] = -2
+    gate[::32, 0] = -1
+    gate[0, 0] = -0.5  # Unequal negative logits must decode to unequal weights.
+    context = create_megagate_context(profile=profile_name)
+    try:
+        context.prepare(x, gate)
+        for repeat in range(2):
+            if repeat:
+                # Change the winners while reusing descriptors, logits and tickets.
+                x.neg_()
+            weights, indices = megagate(x, gate, context=context)
+            expected_weights, expected_indices = _reference_non_dsv4_routing(
+                profile_name, x, gate, None
+            )
+            torch.testing.assert_close(indices, expected_indices, rtol=0, atol=0)
+            torch.testing.assert_close(weights, expected_weights, rtol=2e-4, atol=2e-4)
+    finally:
+        context.close()
+
+
+@pytest.mark.skipif(
+    not HOPPER_MEGAGATE_AVAILABLE,
     reason="MegaGate stream contract requires NVIDIA SM90 and its TLE APIs",
 )
 @pytest.mark.parametrize(
@@ -777,7 +830,7 @@ def test_megagate_requires_prepare_on_each_cuda_stream(
             context=context,
             routed_scaling_factor=profile.routed_scaling_factor,
         )
-    default_stream.wait_stream(other_stream)
+    other_stream.synchronize()
     assert tuple(weights.shape) == (tokens, profile.topk)
     assert tuple(indices.shape) == (tokens, profile.topk)
     context.close()

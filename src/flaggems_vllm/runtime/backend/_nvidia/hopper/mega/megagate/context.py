@@ -26,6 +26,15 @@ import torch
 from .errors import UnpreparedShapeError
 
 
+def e64_token_block(tokens: int) -> int:
+    """Tile four E64 shards to fill SM90 without a second wave on short inputs."""
+    if tokens <= 1056:
+        return 32
+    if tokens <= 2048:
+        return 64
+    return 128
+
+
 @dataclass(frozen=True)
 class InputContract:
     """Static tensor ABI shared by prepare and eager runtime validation."""
