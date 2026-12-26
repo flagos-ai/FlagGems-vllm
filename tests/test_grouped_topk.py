@@ -1068,3 +1068,24 @@ def test_grouped_topk_single64_nonfinite_ids_in_range(scoring_func):
     _, ids = flaggems_vllm.grouped_topk(scores, 1, 1, 4, True, 2.0, bias, scoring_func)
     assert int(ids.min()) >= 0
     assert int(ids.max()) < 64
+
+
+@pytest.mark.grouped_topk
+@pytest.mark.skipif(vendor_name != "ascend", reason="Ascend single-group path")
+@pytest.mark.parametrize("scoring_func", [0, 1])
+def test_ascend_single64_bias_precision(scoring_func):
+    scores = torch.ones(3, 64, device=device, dtype=torch.bfloat16)
+    scores[1].fill_(float("nan"))
+    scores[2, :63] = float("nan")
+    bias = torch.zeros(64, device=device, dtype=torch.float32)
+    # Smaller than one BF16 ULP, but significant for FP32 ranking.
+    bias[63] = 1e-4
+    weights, ids = flaggems_vllm.grouped_topk(
+        scores, 1, 1, 4, True, 2.0, bias, scoring_func
+    )
+    expected = torch.arange(4, dtype=torch.int32).repeat(3, 1)
+    expected[0] = torch.tensor([63, 0, 1, 2])
+    torch.testing.assert_close(ids.cpu(), expected, rtol=0, atol=0)
+    expected_weights = torch.full((3, 4), 0.25)
+    expected_weights[0] = 0.5
+    torch.testing.assert_close(weights.cpu(), expected_weights)
