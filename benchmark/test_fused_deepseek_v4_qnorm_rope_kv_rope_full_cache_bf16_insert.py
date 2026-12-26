@@ -43,6 +43,13 @@ class FullCacheBF16Benchmark(Benchmark):
                 and not report.Config.query
             ):
                 self.shapes.extend(work.EXTRA)
+                if flaggems_vllm.vendor_name == "metax":
+                    # TP8 decode and prefill, both dense and shared physical pages.
+                    self.shapes.extend(
+                        (n, n, 16, 64, True, "none", padding)
+                        for n in (16, 1024)
+                        for padding in (0, 267136 - 64 * 512)
+                    )
         if any(len(shape) != len(work.FIELDS) for shape in self.shapes):
             raise ValueError(f"expected workload fields {self.DEFAULT_SHAPE_DESC}")
 

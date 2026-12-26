@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from importlib import import_module
+from unittest.mock import Mock
+
 import pytest
 import torch
 
@@ -97,7 +100,9 @@ def assert_cache(actual_backing, expected_backing, cache_view, slots, block_size
     _assert_bits(actual, expected)
 
 
-def _case(n, heads, slots, norm, *, row_pad=0, page_pad=0, offset=0, zeros=False):
+def _case(
+    n, heads, slots, norm, *, block=4, row_pad=0, page_pad=0, offset=0, zeros=False
+):
     generator = torch.Generator().manual_seed(971)
     q = (torch.randn(n, heads, 512, generator=generator) * 3.5).bfloat16()
     kv = torch.randn(n, 512, generator=generator).bfloat16()
@@ -109,9 +114,11 @@ def _case(n, heads, slots, norm, *, row_pad=0, page_pad=0, offset=0, zeros=False
         kv.view(torch.int16)[:, :3] = torch.tensor([-32768, 32705, 32706])
         if norm is False:
             q.view(torch.int16)[:, :, :3] = kv.view(torch.int16)[:, None, :3]
+    if block == 64 and n:
+        # Keep the one-ULP FMA boundary in the grouped cache workload too.
+        kv[0, 448:450] = torch.tensor([-0.5078125, 0.54296875])
     q = q.to(DEVICE)
     kv = kv.to(DEVICE)
-    block = 4
     pages = max(2, 1 + max(slots, default=0) // block)
     row_stride = 512 + row_pad
     page_stride = block * row_stride + page_pad
@@ -125,6 +132,9 @@ def _case(n, heads, slots, norm, *, row_pad=0, page_pad=0, offset=0, zeros=False
     positions = (torch.arange(n) * 3 + 4) % 7 + 1
     angle = torch.arange(8)[:, None] * (torch.arange(32)[None, :] + 1) * 0.079
     table = torch.cat((angle.cos(), angle.sin()), 1)
+    if block == 64 and n:
+        table[positions[0], 0] = -0.749736487865448
+        table[positions[0], 32] = 0.6617364883422852
     q_before, kv_before = q.cpu().clone(), kv.cpu().clone()
     expected = backing.cpu().clone()
     expected_cache = expected.as_strided(cache.shape, cache.stride(), offset)
@@ -271,3 +281,79 @@ def test_kv_rotary_rounding_boundary():
         torch.tensor([0x3F73], dtype=torch.int16).view(torch.bfloat16),
     )
     _assert_bits(cache[0, 0, 448:452], expected[0, 0, 448:452])
+
+
+@pytest.fixture
+def tp8_backend(monkeypatch):
+    if flaggems_vllm.vendor_name != "metax":
+        pytest.skip("requires the MetaX backend")
+    fn = flaggems_vllm.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert
+    backend = import_module(fn.__module__)
+    device = torch.cuda.get_device_name(DEVICE)
+    version = backend.triton.__version__
+    if device != "MetaX C550" or version != "3.6.0":
+        pytest.skip(f"requires C550 and Triton 3.6.0, got {device}, {version}")
+    # Force fresh dispatch, then observe the actual JIT launch via the public API.
+    monkeypatch.setattr(backend._state, "plan", None, raising=False)
+    return backend
+
+
+def _watch_launch(monkeypatch, entry):
+    jit = entry.jit_function
+    launch = Mock(wraps=jit.run)
+    monkeypatch.setattr(jit, "run", launch)
+    return launch
+
+
+@pytest.mark.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert
+@pytest.mark.parametrize("n", [16, 1024])
+@pytest.mark.parametrize("page_stride", [32768, 267136])
+def test_tp8_full_cache(n, page_stride, tp8_backend, monkeypatch):
+    # Decode retains its original eight-row kernel for both physical layouts.
+    if n == 16:
+        entry, group = tp8_backend._full_cache_kernel, 8
+    else:
+        entry, group = tp8_backend._grouped_full_cache_kernel, 4
+    launch = _watch_launch(monkeypatch, entry)
+    last = max(128, n) - 1
+    slots = list(range(last, last - n, -1))
+    slots[1::2] = [-1] * (n // 2)
+    _case(n, 16, slots, True, block=64, page_pad=page_stride - 64 * 512)
+    launch.assert_called_once()
+    assert launch.call_args.kwargs["grid"] == (n * 17 // group, 1, 1)
+
+
+@pytest.mark.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert
+def test_tp8_invalid_positions_and_slots(tp8_backend, monkeypatch):
+    # The regular kernels assume that non-negative slots are in range.
+    for entry in (
+        tp8_backend._full_cache_kernel,
+        tp8_backend._large_qnorm_full_cache_kernel,
+    ):
+        monkeypatch.setattr(
+            entry.jit_function,
+            "run",
+            Mock(side_effect=AssertionError("unexpected fallback")),
+        )
+    launch = _watch_launch(monkeypatch, tp8_backend._grouped_full_cache_kernel)
+    q = torch.full((1024, 16, 512), 2.0, dtype=torch.bfloat16, device=DEVICE)
+    kv = torch.full((1024, 512), 3.0, dtype=q.dtype, device=DEVICE)
+    cache = torch.full((2, 64, 512), -5.0, dtype=q.dtype, device=DEVICE)
+    positions = torch.tensor([-1, 2] + [1] * 1022, dtype=torch.int64, device=DEVICE)
+    slots = torch.tensor(
+        [0, 1, -1, 128] + list(range(4, 16)) + [-1] * 1008,
+        dtype=torch.int64,
+        device=DEVICE,
+    )
+    table = torch.zeros((2, 64), dtype=torch.float32, device=DEVICE)
+    table[:, :32] = 1
+    fn = flaggems_vllm.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert
+    fn(q, kv, cache, slots, positions, table, EPS, 64)
+    launch.assert_called_once()
+    # Invalid positions skip both writes. Invalid slots skip only the cache.
+    expected_q = torch.ones(q.shape, dtype=q.dtype)
+    expected_q[:2] = 2
+    expected_cache = torch.full(cache.shape, -5.0, dtype=q.dtype)
+    expected_cache[0, 4:16] = 3
+    _assert_bits(q, expected_q)
+    _assert_bits(cache, expected_cache)
