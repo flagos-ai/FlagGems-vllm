@@ -68,6 +68,12 @@ from flaggems_vllm.runtime.backend._ascend.ops.dequantize_and_gather_k_cache imp
 )
 from flaggems_vllm.runtime.backend._ascend.ops.dsv41_o_proj import dsv41_o_proj
 from flaggems_vllm.runtime.backend._ascend.ops.flash_mla import flash_mla
+from flaggems_vllm.runtime.backend._ascend.ops.flash_mla_sparse_fwd_w8a8 import (
+    flash_mla_sparse_fwd_w8a8,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.flash_mla_with_kvcache_w8a8 import (
+    flash_mla_with_kvcache_w8a8,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.fused_add_rms_norm import (
     fused_add_rms_norm,
 )
@@ -299,6 +305,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.slot_mappings import (
 from flaggems_vllm.runtime.backend._ascend.ops.sparse_attn_sharedkv import (
     sparse_attn_sharedkv,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.sparse_attn_sharedkv_fp8 import (
+    sparse_attn_sharedkv_fp8,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.sparse_flash_attention import (
     sparse_flash_attention,
 )
@@ -368,6 +377,8 @@ __all__ = [
     "draft_watermarking_mask",
     "dsv41_o_proj",
     "flash_mla",
+    "flash_mla_sparse_fwd_w8a8",
+    "flash_mla_with_kvcache_w8a8",
     "fused_add_rms_norm",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
@@ -469,6 +480,7 @@ __all__ = [
     "silu_mul_per_token_group_quant_fp8_colmajor",
     "skip_layer_norm",
     "sparse_attn_sharedkv",
+    "sparse_attn_sharedkv_fp8",
     "sparse_flash_attention",
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",

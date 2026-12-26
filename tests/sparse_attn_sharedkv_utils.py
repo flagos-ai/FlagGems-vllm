@@ -204,6 +204,10 @@ def official_operator():
     if flaggems_vllm.vendor_name == "enflame":
         return _enflame_reference
     try:
+        return torch.ops._C_ascend.npu_sparse_attn_sharedkv
+    except AttributeError:
+        pass
+    try:
         import vllm_ascend.utils
 
         if not vllm_ascend.utils.enable_custom_op():
@@ -223,6 +227,10 @@ def metadata_operator():
             )
 
         return _metadata
+    try:
+        return torch.ops._C_ascend.npu_sparse_attn_sharedkv_metadata
+    except AttributeError:
+        pass
     try:
         import vllm_ascend.utils
 

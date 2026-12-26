@@ -20,7 +20,8 @@ import torch
 
 import flaggems_vllm
 
-from .accuracy_utils import gems_assert_close, to_reference
+from . import conftest as cfg
+from .accuracy_utils import gems_assert_close, gems_assert_equal, to_reference
 
 try:
     from vllm.third_party.flashmla.flash_mla_interface import (
@@ -38,6 +39,18 @@ IS_HCU = flaggems_vllm.vendor_name == "hygon"
 IS_METAX = flaggems_vllm.vendor_name == "metax"
 IS_MTHREADS = flaggems_vllm.vendor_name == "mthreads"
 IS_PPU = flaggems_vllm.vendor_name == "thead"
+IS_ASCEND_MODULE = (
+    flaggems_vllm.vendor_name == "ascend"
+    and "flash_mla_with_kvcache_w8a8"
+    in dict(flaggems_vllm.runtime.backend.get_customized_ops())
+)
+ASCEND_INT8 = (
+    IS_ASCEND_MODULE
+    and flaggems_vllm.runtime.torch_device_fn.is_available()
+    and bool(flaggems_vllm.flash_mla_with_kvcache_w8a8.is_available())
+)
+OUTPUT_ATOL = 2e-3
+WINDOW_ATOL = 1e-2
 if IS_HCU:
     from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache_w8a8 import (
         HAS_TLE,
@@ -279,17 +292,17 @@ def vllm_reference(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs)
     )
 
 
-def assert_w8a8_output_close(output, reference):
+def assert_w8a8_output_close(output, reference, *, atol=0.15):
     # vLLM tests/v1/attention/test_mla_backends.py uses this tolerance for
     # FP8 attention output. Apply it to W8A8 outputs only, never to LSE.
     assert torch.isfinite(output).all(), "Non-finite W8A8 output"
     assert torch.isfinite(reference).all(), "Non-finite W8A8 reference"
     if reference.dtype == torch.float32:
         gems_assert_close(
-            output.float(), reference, torch.float32, atol=0.15, rtol=0.01
+            output.float(), reference, torch.float32, atol=atol, rtol=0.01
         )
     else:
-        gems_assert_close(output, reference, output.dtype, atol=0.15, rtol=0.01)
+        gems_assert_close(output, reference, output.dtype, atol=atol, rtol=0.01)
 
 
 def assert_dense_w8a8_close(actual, reference):
@@ -1075,6 +1088,326 @@ def test_mthreads_dense_fp32_dequant_benchmark_distribution(varlen):
         q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=True
     )
     assert_dense_w8a8_close(actual, expected)
+
+
+def quantize_ascend_dense_int8(x, *, power_of_two=False):
+    content = x[..., :512].float()
+    scale = content.abs().amax(-1, keepdim=True).clamp_min(1e-12) / 127
+    if power_of_two:
+        scale = torch.exp2(torch.ceil(torch.log2(scale)))
+    integers = (content / scale).round().clamp(-127, 127).to(torch.int8)
+    rope = (x[..., 512:].float() / scale).to(torch.bfloat16)
+    return integers, rope, scale
+
+
+def assert_ascend_dense_close(out, lse, expected, expected_lse, *, atol=0.15):
+    assert out.dtype == torch.bfloat16
+    assert_w8a8_output_close(out.float(), to_reference(expected), atol=atol)
+    # torch.logsumexp returns -inf on empty rows. FlashMLA specifies +inf.
+    expected_lse = expected_lse.masked_fill(torch.isneginf(expected_lse), torch.inf)
+    gems_assert_close(
+        lse, to_reference(expected_lse), torch.float32, atol=2e-4, rtol=1.3e-6
+    )
+
+
+ASCEND_WINDOW_CASES = (
+    [(16, 1, True), (64, 2, True)]
+    if cfg.QUICK_MODE
+    else [
+        (16, 1, True),
+        (16, 2, False),
+        (32, 1, True),
+        (64, 1, True),
+        (64, 2, True),
+        (128, 2, True),
+    ]
+)
+SPLIT_COUNTS = [1, 4] if cfg.QUICK_MODE else [1, 2, 4, 8, 16]
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(not ASCEND_INT8, reason="Requires Ascend910B INT8 MLA backend")
+@pytest.mark.parametrize("seq_q,causal", [(1, True), (2, True), (2, False)])
+@pytest.mark.parametrize("heads", (16, 32))
+def test_dense_decode_ascend(seq_q, causal, heads):
+    torch.manual_seed(45)
+    device = flaggems_vllm.device
+    batch = 3
+    q, qr, qs = quantize_ascend_dense_int8(
+        torch.randn(batch, seq_q, heads, 576, device=device)
+    )
+    k, kr, ks = quantize_ascend_dense_int8(torch.randn(5, 64, 1, 576, device=device))
+    table = torch.tensor([[3, 0], [4, 2], [1, 0]], dtype=torch.int32, device=device)
+    lengths = torch.tensor([121, 65, 0], dtype=torch.int32, device=device)
+    kr[2, 1:] = float("nan")
+    ks[2, 1:] = float("nan")
+    actual, lse = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        q, qr, k, kr, qs, ks, table, lengths, 512, causal=causal
+    )
+    query = torch.cat((q.float(), qr.float()), -1) * qs
+    cache = torch.cat((k.float(), kr.float()), -1) * ks
+    expected, expected_lse = torch_reference(
+        query, cache, table, lengths, 512, causal=causal
+    )
+    assert_ascend_dense_close(actual, lse, expected, expected_lse, atol=OUTPUT_ATOL)
+
+    empty_table = torch.empty((batch, 0), dtype=torch.int32, device=device)
+    zero_lengths = torch.zeros((batch,), dtype=torch.int32, device=device)
+    empty_out, empty_lse = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        q, qr, k, kr, qs, ks, empty_table, zero_lengths, 512, causal=causal
+    )
+    gems_assert_close(
+        empty_out,
+        to_reference(torch.zeros_like(empty_out)),
+        empty_out.dtype,
+        atol=OUTPUT_ATOL,
+    )
+    gems_assert_equal(
+        torch.isposinf(empty_lse),
+        to_reference(torch.ones_like(empty_lse, dtype=torch.bool)),
+    )
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(not ASCEND_INT8, reason="Requires Ascend910B INT8 MLA backend")
+@pytest.mark.parametrize("heads,seq_q,causal", ASCEND_WINDOW_CASES)
+def test_dense_decode_ascend_paged_windows(heads, seq_q, causal):
+    torch.manual_seed(45)
+    device = flaggems_vllm.device
+    batch = 4 if cfg.QUICK_MODE else 25
+    q, qr, qs = quantize_ascend_dense_int8(
+        torch.randn(batch, seq_q, heads, 576, device=device)
+    )
+    k, kr, ks = quantize_ascend_dense_int8(torch.randn(32, 64, 1, 576, device=device))
+    table = torch.randint(0, 32, (batch, 13), dtype=torch.int32, device=device)
+    base_lengths = [0, 1, 385, 769]
+    host_lengths = (base_lengths * ((batch + 3) // 4))[:batch]
+    lengths = torch.tensor(host_lengths, dtype=torch.int32, device=device)
+    out = torch.empty_like(q, dtype=torch.bfloat16)
+    lse = torch.empty(batch, heads, seq_q, dtype=torch.float32, device=device)
+    actual, actual_lse = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        q, qr, k, kr, qs, ks, table, lengths, 512, causal=causal, out=out, lse=lse
+    )
+    query = torch.cat((q.float(), qr.float()), -1) * qs
+    cache = torch.cat((k.float(), kr.float()), -1) * ks
+    expected, expected_lse = torch_reference(
+        query, cache, table, lengths, 512, causal=causal
+    )
+    assert actual is out and actual_lse is lse
+    assert_ascend_dense_close(out, lse, expected, expected_lse, atol=WINDOW_ATOL)
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(not ASCEND_INT8, reason="Requires Ascend910B INT8 MLA backend")
+def test_dense_decode_ascend_peaked_and_outlier_scale():
+    device = flaggems_vllm.device
+    q = torch.zeros((1, 1, 16, 512), dtype=torch.int8, device=device)
+    qr = torch.zeros((1, 1, 16, 64), dtype=torch.bfloat16, device=device)
+    q[:, :, :, 0] = 100
+    qs = torch.ones((1, 1, 16, 1), dtype=torch.float32, device=device)
+    table = torch.arange(7, dtype=torch.int32, device=device).view(1, 7)
+    lengths = torch.tensor([384], dtype=torch.int32, device=device)
+
+    k = torch.zeros((7, 64, 1, 512), dtype=torch.int8, device=device)
+    kr = torch.zeros((7, 64, 1, 64), dtype=torch.bfloat16, device=device)
+    ks = torch.ones((7, 64, 1, 1), dtype=torch.float32, device=device)
+    k[0, 0, 0, 0] = 100
+    k[:, :, 0, 1] = 100
+    k[0, 0, 0, 1] = -100
+    actual, lse = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        q, qr, k, kr, qs, ks, table, lengths, 512, softmax_scale=0.00056, causal=True
+    )
+    expected, expected_lse = torch_reference(
+        torch.cat((q.float(), qr.float()), -1) * qs,
+        torch.cat((k.float(), kr.float()), -1) * ks,
+        table,
+        lengths,
+        512,
+        softmax_scale=0.00056,
+        causal=True,
+    )
+    assert_ascend_dense_close(actual, lse, expected, expected_lse)
+
+    k.zero_()
+    k[:, :, 0, 1] = 100
+    k[0, 0, 0, 1] = -100
+    ks.fill_(0.05)
+    ks[0, 0, 0, 0] = 20.0
+    actual_s, lse_s = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        q, qr, k, kr, qs, ks, table, lengths, 512, causal=True
+    )
+    expected_s, expected_lse_s = torch_reference(
+        torch.cat((q.float(), qr.float()), -1) * qs,
+        torch.cat((k.float(), kr.float()), -1) * ks,
+        table,
+        lengths,
+        512,
+        causal=True,
+    )
+    assert_ascend_dense_close(actual_s, lse_s, expected_s, expected_lse_s, atol=0.1)
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(not ASCEND_INT8, reason="Requires Ascend910B INT8 MLA backend")
+@pytest.mark.parametrize("splits", SPLIT_COUNTS)
+def test_dense_decode_ascend_split_kv(splits):
+    torch.manual_seed(45)
+    device = flaggems_vllm.device
+    q, qr, qs = quantize_ascend_dense_int8(torch.randn(3, 2, 16, 576, device=device))
+    k, kr, ks = quantize_ascend_dense_int8(torch.randn(7, 64, 576, device=device))
+    table = torch.tensor(
+        [[6, 1, 3, 0, 1, 5, 2]], device=device, dtype=torch.int32
+    ).repeat(3, 1)
+    lengths = torch.tensor([0, 1, 385], device=device, dtype=torch.int32)
+    out = torch.empty_like(q, dtype=torch.bfloat16)
+    lse = torch.empty(3, 16, 2, device=device)
+    result = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        q,
+        qr,
+        k,
+        kr,
+        qs,
+        ks,
+        table,
+        lengths,
+        num_splits=splits,
+        softmax_scale=0.03125,
+        causal=True,
+        out=out,
+        lse=lse,
+    )
+    expected, logs = torch_reference(
+        torch.cat((q.float(), qr.float()), -1) * qs,
+        torch.cat((k.float(), kr.float()), -1) * ks,
+        table,
+        lengths,
+        512,
+        softmax_scale=0.03125,
+        causal=True,
+    )
+    assert result[0] is out and result[1] is lse
+    assert_ascend_dense_close(out, lse, expected, logs, atol=OUTPUT_ATOL)
+
+
+def ascend_three_chunk_inputs(batch, heads, scale):
+    # Two small exponential terms round in the same direction when accumulated
+    # into 1.0 in FP16. Repeating the three chunks exposes the LSE error.
+    device = flaggems_vllm.device
+    q = torch.zeros((batch, 1, heads, 512), dtype=torch.int8)
+    q[..., 0] = 1
+    k = torch.zeros((48, 64, 1, 512), dtype=torch.int8)
+    k.view(8, 384, 512)[:, 128:, 0] = -1
+    tensors = (
+        q.to(device),
+        torch.zeros((*q.shape[:-1], 64), dtype=torch.bfloat16, device=device),
+        k.to(device),
+        torch.zeros((*k.shape[:-1], 64), dtype=torch.bfloat16, device=device),
+        torch.ones((*q.shape[:-1], 1), dtype=torch.float32, device=device),
+        torch.ones((*k.shape[:-1], 1), dtype=torch.float32, device=device),
+    )
+    mass = 2 * math.exp(-scale)
+    output = torch.zeros(q.shape, dtype=torch.float32, device=device)
+    output[..., 0] = -mass / (1 + mass)
+    lse = torch.full(
+        (batch, heads, 1),
+        math.log(1024 * (1 + mass)),
+        dtype=torch.float32,
+        device=device,
+    )
+    return tensors, output, lse
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(not ASCEND_INT8, reason="Requires Ascend INT8 dense MLA")
+@pytest.mark.parametrize("scale", [7.6, 0.88])
+def test_dense_decode_ascend_three_chunk_lse(scale):
+    args, expected, expected_lse = ascend_three_chunk_inputs(1, 128, scale)
+    table = torch.arange(48, dtype=torch.int32, device=flaggems_vllm.device).view(1, 48)
+    lengths = torch.tensor([3072], dtype=torch.int32, device=flaggems_vllm.device)
+    out, lse = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        *args, table, lengths, softmax_scale=scale
+    )
+    assert_ascend_dense_close(out, lse, expected, expected_lse)
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(not ASCEND_INT8, reason="Requires Ascend INT8 dense MLA")
+@pytest.mark.parametrize(
+    "batch,seq_q,heads,varlen",
+    [
+        (8, 1, 128, False),
+        (8, 1, 128, True),
+        (8, 2, 64, True),
+        (6, 2, 128, True),
+    ],
+)
+def test_dense_decode_ascend_long_random_varlen(batch, seq_q, heads, varlen):
+    """Randomized accuracy on n >= 3072 covering use_grp_fast, PV_DB4, S=2, varlen, and per-step Flags."""
+    torch.manual_seed(2026 + heads + seq_q)
+    device = flaggems_vllm.device
+    max_pages = 64  # 4096 tokens >= 3072
+    total_pages = batch * max_pages
+    q, qr, qs = quantize_ascend_dense_int8(
+        torch.randn(batch, seq_q, heads, 576, device=device)
+    )
+    k, kr, ks = quantize_ascend_dense_int8(
+        torch.randn(total_pages, 64, 1, 576, device=device)
+    )
+    table = torch.arange(total_pages, dtype=torch.int32, device=device).view(
+        batch, max_pages
+    )
+    if varlen:
+        base_lens = [3072, 3457, 4096, 1537, 3840, 0, 1, 3201]
+        lengths = torch.tensor(base_lens[:batch], dtype=torch.int32, device=device)
+    else:
+        lengths = torch.full((batch,), 4096, dtype=torch.int32, device=device)
+    actual, lse = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        q, qr, k, kr, qs, ks, table, lengths, 512, causal=True
+    )
+    query = torch.cat((q.float(), qr.float()), -1) * qs
+    cache = torch.cat((k.float(), kr.float()), -1) * ks
+    expected, expected_lse = torch_reference(
+        query, cache, table, lengths, 512, causal=True
+    )
+    assert_ascend_dense_close(actual, lse, expected, expected_lse, atol=WINDOW_ATOL)
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(not ASCEND_INT8, reason="Requires Ascend INT8 dense MLA")
+def test_dense_decode_ascend_late_spike_and_large_kscale():
+    """Verify use_grp_fast peaked fallback and FP32 step_t overflow guard (k_scale > 508)."""
+    device = flaggems_vllm.device
+    torch.manual_seed(77)
+    pages = 54  # 3456 tokens (9 windows of 384)
+    q, qr, qs = quantize_ascend_dense_int8(torch.randn(2, 1, 128, 576, device=device))
+    k, kr, ks = quantize_ascend_dense_int8(
+        torch.randn(pages, 64, 1, 576, device=device)
+    )
+    # Place a sharp attention spike in window 7 (after earlier flat windows enabled use_grp_fast)
+    # and scale k_scale > 600 so step_t = ks_max * 16384 / 127 exceeds FP16 max (65504).
+    k[44, 5, 0] = q[0, 0, 0]
+    kr[44, 5, 0] = qr[0, 0, 0]
+    ks.fill_(640.0)
+    k.clamp_(-2, 2)
+    kr.mul_(1e-3)
+    qs.fill_(0.02)
+    table = (
+        torch.arange(pages, dtype=torch.int32, device=device)
+        .unsqueeze(0)
+        .repeat(2, 1)
+        .contiguous()
+    )
+    lengths = torch.tensor([3456, 3200], dtype=torch.int32, device=device)
+    actual, lse = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        q, qr, k, kr, qs, ks, table, lengths, 512, causal=True
+    )
+    assert torch.isfinite(actual).all() and torch.isfinite(lse).all()
+    query = torch.cat((q.float(), qr.float()), -1) * qs
+    cache = torch.cat((k.float(), kr.float()), -1) * ks
+    expected, expected_lse = torch_reference(
+        query, cache, table, lengths, 512, causal=True
+    )
+    assert_ascend_dense_close(actual, lse, expected, expected_lse, atol=0.15)
 
 
 @pytest.mark.flash_mla_with_kvcache_w8a8
