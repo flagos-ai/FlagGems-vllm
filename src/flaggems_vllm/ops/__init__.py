@@ -383,6 +383,9 @@ from flaggems_vllm.ops.fused_q_cutedsl import (
 )
 from flaggems_vllm.ops.fused_qk_norm_rope import fused_qk_norm_rope
 from flaggems_vllm.ops.fused_qk_rmsnorm_rope_gate import fused_qk_rmsnorm_rope_gate
+from flaggems_vllm.ops.gather_and_maybe_dequant_cache import (
+    gather_and_maybe_dequant_cache,
+)
 from flaggems_vllm.ops.hc_collapse import hc_collapse
 from flaggems_vllm.ops.hc_combine_norm import hc_combine_norm
 from flaggems_vllm.ops.hc_gate_mix import hc_gate_mix
@@ -537,6 +540,7 @@ __all__ = [
     "fused_sigmoid_gating_delta_rule_update",
     "fwht128_quant_fp8",
     "gate_sigmoid_mul",
+    "gather_and_maybe_dequant_cache",
     "gather_block_tables",
     "gather_draft_sampled",
     "gather_rows",

@@ -3215,6 +3215,45 @@ gemma4_routing_select:
     num_warps: 4
     num_stages: 1
 
+gather_and_maybe_dequant_cache:
+  # One program copies a [BLOCK_T, BLOCK_D] tile of output tokens.
+  - META: {BLOCK_T: 8, BLOCK_D: 128}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_T: 8, BLOCK_D: 256}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_T: 8, BLOCK_D: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_T: 16, BLOCK_D: 64}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_T: 16, BLOCK_D: 128}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_T: 16, BLOCK_D: 128}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_T: 16, BLOCK_D: 256}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_T: 16, BLOCK_D: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_T: 32, BLOCK_D: 64}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_T: 32, BLOCK_D: 128}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_T: 32, BLOCK_D: 256}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_T: 64, BLOCK_D: 256}
+    num_warps: 8
+    num_stages: 1
+
 gemma4_routing_partial:
   - META: {}
     num_warps: 1
