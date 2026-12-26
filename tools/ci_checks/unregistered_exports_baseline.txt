@@ -6,7 +6,6 @@ GemmReduceScatterConfig
 attn_res
 chunk_gated_delta_rule
 chunk_kda_with_safe_gate
-concat_mla_q
 concat_query
 contiguous_copy
 copy_to

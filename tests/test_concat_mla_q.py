@@ -213,3 +213,45 @@ def test_concat_mla_q_uses_input_device_and_restores_current(
             assert torch.cuda.current_device() == current
             torch.cuda.synchronize(device)
             torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@gpu
+@pytest.mark.concat_mla_q
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX H4 dispatch")
+@pytest.mark.parametrize("tokens", [0, 1, 14, 32, 4096, 8192])
+def test_metax_h4_transposed_query_and_sliced_rope(tokens):
+    assert "._metax." in flaggems_vllm.concat_mla_q.__module__
+    opts = dict(device="cuda", dtype=torch.bfloat16)
+    nope = torch.randn(4, tokens, 512, **opts).transpose(0, 1)
+    rope = torch.randn(tokens, 4, 256, **opts)[..., 192:]
+    out = torch.full((tokens, 5, 576), -97, **opts)
+
+    def check():
+        expected = torch.cat((nope, rope), dim=-1)
+        torch.testing.assert_close(out[:, :4], expected, rtol=0, atol=0)
+        assert torch.all(out[:, 4] == -97)
+
+    assert flaggems_vllm.concat_mla_q(nope, rope, out) is None
+    check()
+    if tokens not in (1, 14, 32):
+        return
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        flaggems_vllm.concat_mla_q(nope, rope, out)
+    for _ in range(2):
+        nope.add_(1)
+        rope.sub_(1)
+        out.fill_(-97)
+        graph.replay()
+        check()
+
+
+@gpu
+@pytest.mark.concat_mla_q
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX H4 dispatch")
+def test_metax_h4_rejects_aliased_output_before_writing():
+    out = torch.full((14, 4, 576), -97, dtype=torch.bfloat16, device="cuda")
+    rope = torch.ones(14, 4, 64, dtype=out.dtype, device=out.device)
+    with pytest.raises(ValueError, match="alias"):
+        flaggems_vllm.concat_mla_q(out[..., :512], rope, out)
+    assert torch.all(out == -97)

@@ -49,3 +49,33 @@ def test_concat_mla_q():
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
+
+
+class MetaxH4ConcatBenchmark(base.Benchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(t, 4, 512, 64) for t in (1, 14, 32, 4096, 8192)]
+        self.shape_desc = "tokens, heads, nope_width, rope_width"
+
+    def get_input_iter(self, dtype):
+        opts = dict(dtype=dtype, device=self.device)
+        for tokens, heads, nope, rope in self.shapes:
+            yield (
+                torch.randn(heads, tokens, nope, **opts).transpose(0, 1),
+                torch.randn(tokens, heads, 256, **opts)[..., -rope:],
+                torch.empty(tokens, heads, nope + rope, **opts),
+            )
+
+
+@pytest.mark.concat_mla_q
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX H4 dispatch")
+def test_metax_h4_concat_mla_q():
+    pytest.importorskip("vllm._custom_ops")
+    if not hasattr(torch.ops._C_cache_ops, "concat_mla_q"):
+        pytest.skip("Native vLLM concat_mla_q is unavailable")
+    MetaxH4ConcatBenchmark(
+        op_name="concat_mla_q",
+        torch_op=torch.ops._C_cache_ops.concat_mla_q.default,
+        gems_op=flaggems_vllm.concat_mla_q,
+        dtypes=[torch.bfloat16],
+        is_inplace=True,
+    ).run()
