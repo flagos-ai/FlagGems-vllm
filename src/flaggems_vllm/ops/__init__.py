@@ -47,6 +47,9 @@ from flaggems_vllm.ops.cast_sigmoid import cast_sigmoid
 from flaggems_vllm.ops.chunk_gated_delta_rule import chunk_gated_delta_rule
 from flaggems_vllm.ops.chunk_kda_fwd_h import chunk_kda_fwd_h
 from flaggems_vllm.ops.concat_and_cache_mla import concat_and_cache_mla
+from flaggems_vllm.ops.concat_and_cache_mla_rope_fused import (
+    concat_and_cache_mla_rope_fused,
+)
 from flaggems_vllm.ops.concat_mla_q import concat_mla_q
 from flaggems_vllm.ops.convert_fp8 import convert_fp8
 from flaggems_vllm.ops.fused_kda_gate import fused_kda_gate
@@ -459,6 +462,7 @@ __all__ = [
     "compute_global_topk_indices_and_lens",
     "compute_topk_scores",
     "concat_and_cache_mla",
+    "concat_and_cache_mla_rope_fused",
     "concat_mla_q",
     "concat_query",
     "configure_fused_matmul_reduce_scatter",

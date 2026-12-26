@@ -925,6 +925,15 @@ ConcatAndCacheMLABenchmark:
     - [64, 8, 21, 8, 4]
     - [512, 64, 42, 16, 8]
     - [1024, 64, 84, 16, 8]
+ConcatAndCacheMLARopeFusedBenchmark:
+  shape_desc: "kv_lora_rank, rot_dim, num_tokens, block_size, num_blocks"
+  shapes:
+    - [512, 64, 42, 16, 8]
+    - [512, 64, 128, 16, 64]
+    - [512, 64, 1024, 16, 128]
+    - [512, 64, 4096, 64, 256]
+    - [1024, 64, 84, 16, 8]
+
 silu_mul_per_token_group_quant_fp8_colmajor:
   shapes:
     - [128, 256]
@@ -933,6 +942,7 @@ silu_mul_per_token_group_quant_fp8_colmajor:
     - [1024, 1792]
     - [8192, 4096]
   shape_desc: "M, packed_gate_up_N"
+
 PerTokenGroupQuantFp8Benchmark:
   shapes:
     - [7, 512, 512]
