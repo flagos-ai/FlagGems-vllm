@@ -7,7 +7,7 @@ with a :class:`LaunchSpec`.  Setup calls ``JITFunction.warmup`` once, resolves
 the bound ABI once, and retains the resulting ``CompiledKernel`` runner.
 
 The current scope is intentionally narrow: one CUDA device, non-lite FlagTree,
-one host owner, one ordered CUDA stream, and kernels without TLE node-buffer
+one host owner, one ordered CUDA stream, and kernels without TLE remote-buffer
 bindings.  Unsupported runtime features fail closed instead of silently
 bypassing their launch semantics.
 """
@@ -277,7 +277,7 @@ class LaunchSpec:
 class _RuntimeAdapters:
     current_device: Callable[[], object]
     current_stream: Callable[[object], object]
-    validate_node_launch_bindings: Callable[[object, object, object], None]
+    validate_launch_bindings: Callable[[object, object, object], None]
     device_properties: Callable[[object], Mapping[str, object]]
     cooperative_launch_supported: Callable[[object], bool]
     active_blocks_per_sm: Callable[[object, int, int], int]
@@ -418,18 +418,28 @@ def _maximum_cluster_size(
 
 def _default_runtime_adapters() -> _RuntimeAdapters:
     try:
-        from triton.runtime._distributed import validate_node_launch_bindings
+        from triton.runtime import _distributed
     except ImportError as exc:
         raise UnsupportedPreparedRuntimeError(
-            "the installed FlagTree runtime does not expose direct node-launch "
-            "binding validation; use the tested FlagTree main runtime"
+            "the installed FlagTree runtime lacks triton.runtime._distributed"
         ) from exc
+
+    # FlagTree renamed node bindings to remote bindings without changing the ABI.
+    validator = getattr(_distributed, "validate_remote_launch_bindings", None)
+    if not callable(validator):
+        validator = getattr(_distributed, "validate_node_launch_bindings", None)
+    if not callable(validator):
+        raise UnsupportedPreparedRuntimeError(
+            "FlagTree must expose validate_remote_launch_bindings or "
+            "validate_node_launch_bindings for direct prepared launch"
+        )
+
     from triton.runtime.driver import driver
 
     return _RuntimeAdapters(
         current_device=driver.active.get_current_device,
         current_stream=driver.active.get_current_stream,
-        validate_node_launch_bindings=validate_node_launch_bindings,
+        validate_launch_bindings=validator,
         device_properties=driver.active.utils.get_device_properties,
         cooperative_launch_supported=_cooperative_launch_supported,
         active_blocks_per_sm=_active_blocks_per_sm,
@@ -893,11 +903,13 @@ def prepare_launch_spec(
         )
 
     metadata = getattr(compiled, "metadata", None)
-    if getattr(metadata, "tle_node_buffer_bindings", ""):
+    if getattr(metadata, "tle_remote_buffer_bindings", "") or getattr(
+        metadata, "tle_node_buffer_bindings", ""
+    ):
         raise UnsupportedPreparedRuntimeError(
-            "direct prepared launch is unsupported for TLE node bindings"
+            "direct prepared launch is unsupported for TLE remote or node bindings"
         )
-    runtime.validate_node_launch_bindings(compiled, bound_args, specialization)
+    runtime.validate_launch_bindings(compiled, bound_args, specialization)
     grid3 = _canonical_grid(spec.grid, bound_args)
     cooperative_grid_admission = _admit_cooperative_grid(
         spec,

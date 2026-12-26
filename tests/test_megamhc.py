@@ -28,7 +28,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
@@ -1096,6 +1096,98 @@ def test_factory_missing_token_is_explicit():
     with pytest.raises(NotImplementedError, match="T=2"):
         _invoke(tensors, context)
     assert prepared.runs == []
+
+
+@pytest.fixture
+def prepared_launch_case(monkeypatch):
+    """Exercise the real preparation path without a CUDA driver or JIT."""
+    monkeypatch.delenv("FLAGTREE_LITE_DIST", raising=False)
+    distributed = SimpleNamespace()
+    monkeypatch.setitem(
+        sys.modules, "triton.runtime", SimpleNamespace(_distributed=distributed)
+    )
+    driver = Mock()
+    driver.active.get_current_device.return_value = 0
+    monkeypatch.setitem(
+        sys.modules, "triton.runtime.driver", SimpleNamespace(driver=driver)
+    )
+
+    compiled = MagicMock(spec=["metadata", "__getitem__"], metadata=SimpleNamespace())
+    values = tuple(torch.empty(1, device="cpu") for _ in range(12))
+    bound = {f"arg{i}": value for i, value in enumerate(values)}
+    specialization = [("*fp32", 16)] * len(values)
+    binder = Mock(return_value=(bound, specialization, {}))
+    jit = SimpleNamespace(
+        warmup=Mock(return_value=compiled),
+        device_caches={0: (None, None, None, None, binder)},
+    )
+    spec = prepared_launcher_module.LaunchSpec(
+        jit_function=jit,
+        grid=(1,),
+        args=values,
+        kwargs={},
+        token_count=1,
+        dynamic_bound_indices=tuple(range(8)),
+        dynamic_values=values[:8],
+        dynamic_alignments=(16,) * 8,
+        static_bound_indices=tuple(range(8, 12)),
+        static_bound_values=values[8:],
+        static_bound_alignments=(16,) * 4,
+    )
+    return distributed, spec, compiled, bound, specialization
+
+
+@pytest.mark.parametrize("api", ["remote", "node", "both"])
+def test_prepared_launch_uses_flagtree_binding_validator(prepared_launch_case, api):
+    distributed, spec, compiled, bound, specialization = prepared_launch_case
+    remote, node = Mock(), Mock()
+    if api != "node":
+        distributed.validate_remote_launch_bindings = remote
+    if api != "remote":
+        distributed.validate_node_launch_bindings = node
+
+    prepared_launcher_module.prepare_launch_spec(spec)
+    selected, unused = (node, remote) if api == "node" else (remote, node)
+    selected.assert_called_once_with(compiled, bound, specialization)
+    unused.assert_not_called()
+    compiled.__getitem__.assert_called_once_with((1, 1, 1))
+
+
+def test_prepared_launch_requires_binding_validator(prepared_launch_case):
+    distributed, spec, *_ = prepared_launch_case
+    distributed.validate_remote_launch_bindings = None
+    with pytest.raises(
+        prepared_launcher_module.UnsupportedPreparedRuntimeError,
+        match="validate_remote_launch_bindings",
+    ):
+        prepared_launcher_module.prepare_launch_spec(spec)
+    spec.jit_function.warmup.assert_not_called()
+
+
+def test_prepared_launch_propagates_validation_failure(prepared_launch_case):
+    distributed, spec, compiled, *_ = prepared_launch_case
+    distributed.validate_remote_launch_bindings = Mock(
+        side_effect=ValueError("invalid binding")
+    )
+    distributed.validate_node_launch_bindings = Mock()
+    with pytest.raises(ValueError, match="invalid binding"):
+        prepared_launcher_module.prepare_launch_spec(spec)
+    distributed.validate_node_launch_bindings.assert_not_called()
+    compiled.__getitem__.assert_not_called()
+
+
+@pytest.mark.parametrize(("remote", "node"), [("binding", ""), ("", "binding")])
+def test_prepared_launch_rejects_bound_buffers(prepared_launch_case, remote, node):
+    distributed, spec, compiled, *_ = prepared_launch_case
+    distributed.validate_remote_launch_bindings = Mock()
+    compiled.metadata.tle_remote_buffer_bindings = remote
+    compiled.metadata.tle_node_buffer_bindings = node
+    with pytest.raises(
+        prepared_launcher_module.UnsupportedPreparedRuntimeError,
+        match="TLE remote or node bindings",
+    ):
+        prepared_launcher_module.prepare_launch_spec(spec)
+    compiled.__getitem__.assert_not_called()
 
 
 def _compiled_for_admission(
