@@ -25,8 +25,9 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm import runtime
 from flaggems_vllm.runtime import torch_device_fn
-from flaggems_vllm.utils import libentry
+from flaggems_vllm.utils import libentry, libtuner
 
 logger = logging.getLogger(__name__)
 
@@ -101,7 +102,14 @@ def _scaled_fp8_to_uint8(
 
 
 @libentry()
-@triton.jit
+@libtuner(
+    configs=runtime.get_tuned_config("concat_and_cache_mla_rope_fused"),
+    key=["num_tokens", "num_q_heads", "rot_dim", "kv_lora_rank", "KV_DTYPE"],
+    strategy=["log", "default", "default", "default", "default"],
+    restore_value=["q_pe_ptr", "k_pe_ptr", "kv_cache_ptr"],
+    cache_version="concat-and-cache-mla-rope-fused-v1",
+)
+@triton.jit(do_not_specialize=["num_tokens"])
 def concat_and_cache_mla_rope_fused_kernel(
     positions_ptr,  # in,  [num_tokens]
     q_pe_ptr,  # inout, [num_tokens, num_q_heads, rot_dim]
@@ -123,6 +131,8 @@ def concat_and_cache_mla_rope_fused_kernel(
     rot_dim,
     kv_lora_rank,
     block_size,
+    # Only used as an autotune key; grid already encodes the token count.
+    num_tokens,
     # configs
     IS_NEOX: tl.constexpr,
     KV_DTYPE: tl.constexpr,
@@ -238,6 +248,11 @@ def concat_and_cache_mla_rope_fused(
 ) -> None:
     logger.debug("GEMS CONCAT_AND_CACHE_MLA_ROPE_FUSED")
 
+    if runtime.device.vendor_name != "nvidia":
+        raise NotImplementedError(
+            "concat_and_cache_mla_rope_fused is currently NVIDIA-only"
+        )
+
     if kv_cache.ndim == 4 and kv_cache.shape[2] == 1:
         kv_cache = kv_cache.squeeze(2)
 
@@ -271,10 +286,18 @@ def concat_and_cache_mla_rope_fused(
         raise ValueError("kv_cache's last dim must be kv_lora_rank + rot_dim")
     if q_pe.dtype != k_pe.dtype or k_pe.dtype != kv_c.dtype:
         raise ValueError("q_pe/k_pe/kv_c dtype mismatch")
+    if q_pe.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise NotImplementedError(f"Unsupported input dtype: {q_pe.dtype}")
     if positions.dtype != torch.long or slot_mapping.dtype != torch.long:
         raise ValueError("positions and slot_mapping must be int64")
+    if positions.stride(0) != 1 or slot_mapping.stride(0) != 1:
+        raise NotImplementedError("positions and slot_mapping must be contiguous")
     if any(t.stride(-1) != 1 for t in (q_pe, k_pe, kv_c, kv_cache)):
         raise ValueError("MLA rope cache requires contiguous feature dimensions")
+    if kv_cache.stride(1) < kv_cache.size(2):
+        raise NotImplementedError("kv_cache rows must not overlap")
+    if kv_cache.stride(0) < kv_cache.size(1) * kv_cache.stride(1):
+        raise NotImplementedError("kv_cache blocks must not overlap")
     if cos_sin_cache.ndim != 2 or cos_sin_cache.shape[1] != rot_dim:
         raise ValueError("cos_sin_cache must be [max_position, rot_dim]")
     if cos_sin_cache.dtype != q_pe.dtype:
@@ -286,6 +309,7 @@ def concat_and_cache_mla_rope_fused(
         "auto": FP8_KV_CACHE_DATA_TYPE_AUTO,
         "fp8": FP8_KV_CACHE_DATA_TYPE_FP8E4M3,
         "fp8_e4m3": FP8_KV_CACHE_DATA_TYPE_FP8E4M3,
+        "fp8_ds_mla": FP8_KV_CACHE_DATA_TYPE_FP8E4M3,
         "fp8_e5m2": FP8_KV_CACHE_DATA_TYPE_FP8E5M2,
     }
     kv_dtype = kv_dtype_map.get(kv_cache_dtype)
@@ -321,10 +345,7 @@ def concat_and_cache_mla_rope_fused(
     ) >= (8, 9)
 
     grid = (num_tokens,)
-    num_warps = 8 if num_tokens <= 128 else 4
     EMBED_BLOCK = triton.next_power_of_2(rot_dim // 2)
-    HEAD_BLOCK = triton.next_power_of_2(min(num_q_heads, 16))
-    KV_BLOCK = triton.next_power_of_2(min(kv_lora_rank, 512))
 
     with torch_device_fn.device(device):
         concat_and_cache_mla_rope_fused_kernel[grid](
@@ -346,13 +367,11 @@ def concat_and_cache_mla_rope_fused(
             rot_dim,
             kv_lora_rank,
             kv_cache.size(1),
+            num_tokens,
             IS_NEOX=is_neox,
             KV_DTYPE=kv_dtype,
             USE_NATIVE_FP8=use_native_fp8,
             EMBED_BLOCK=EMBED_BLOCK,
-            HEAD_BLOCK=HEAD_BLOCK,
-            KV_BLOCK=KV_BLOCK,
-            num_warps=num_warps,
             enable_fp_fusion=(q_pe.dtype == torch.float32),
         )
     return None

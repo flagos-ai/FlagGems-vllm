@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import random
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -21,17 +23,35 @@ import flaggems_vllm
 
 from . import accuracy_utils as utils
 
+_OP_MODULE = importlib.import_module(
+    "flaggems_vllm.ops.concat_and_cache_mla_rope_fused"
+)
+
 device = flaggems_vllm.device
 vendor_name = flaggems_vllm.vendor_name
+_IS_NVIDIA = vendor_name == "nvidia" and torch.cuda.is_available()
+_SKIP_REASON = "concat_and_cache_mla_rope_fused is currently NVIDIA-only"
 
-CUDA_DEVICES = [f"cuda:{i}" for i in range(1 if torch.cuda.device_count() == 1 else 2)]
+pytestmark = pytest.mark.skipif(not _IS_NVIDIA, reason=_SKIP_REASON)
 
-try:
-    import vllm._custom_ops  # noqa: F401
+CUDA_DEVICES = []
+if _IS_NVIDIA:
+    CUDA_DEVICES = (
+        [str(device)]
+        if torch.cuda.device_count() == 1
+        else [f"cuda:{i}" for i in range(2)]
+    )
 
-    _HAS_VLLM_FUSED = hasattr(torch.ops._C_cache_ops, "concat_and_cache_mla_rope_fused")
-except (ImportError, RuntimeError):
-    _HAS_VLLM_FUSED = False
+_HAS_VLLM_FUSED = False
+if _IS_NVIDIA:
+    try:
+        import vllm._custom_ops  # noqa: F401
+
+        _HAS_VLLM_FUSED = hasattr(
+            torch.ops._C_cache_ops, "concat_and_cache_mla_rope_fused"
+        )
+    except (ImportError, RuntimeError):
+        pass
 
 
 def _eager_rope(x, cos, sin, is_neox):
@@ -349,7 +369,9 @@ def test_cuda_graph_padded_inputs():
 
 @pytest.mark.concat_and_cache_mla_rope_fused
 @pytest.mark.parametrize("dtype", [torch.half, torch.bfloat16, torch.float])
-@pytest.mark.parametrize("kv_cache_dtype", ["fp8", "fp8_e4m3", "fp8_e5m2"])
+@pytest.mark.parametrize(
+    "kv_cache_dtype", ["fp8", "fp8_e4m3", "fp8_ds_mla", "fp8_e5m2"]
+)
 @pytest.mark.parametrize("scale_value", [0.1, 0.0001])
 @pytest.mark.parametrize("is_neox", [True, False])
 @torch.inference_mode()
@@ -359,7 +381,7 @@ def test_fp8_cache_matches_native(
     scale_value,
     is_neox,
 ):
-    if not _HAS_VLLM_FUSED or not str(device).startswith("cuda"):
+    if not _HAS_VLLM_FUSED:
         pytest.skip("The native CUDA vLLM fused operator is required")
 
     num_tokens = 42
@@ -433,3 +455,155 @@ def test_fp8_cache_matches_native(
     utils.gems_assert_equal(q_pe, utils.to_reference(ref_q))
     utils.gems_assert_equal(k_pe, utils.to_reference(ref_k))
     utils.gems_assert_equal(kv_cache, utils.to_reference(ref_cache))
+
+
+def _call_fused(inputs, is_neox=True, kv_cache_dtype="auto"):
+    (
+        positions,
+        q_pe,
+        k_pe,
+        kv_c,
+        cos_sin_cache,
+        slot_mapping,
+        kv_cache,
+        scale,
+    ) = inputs
+    return flaggems_vllm.concat_and_cache_mla_rope_fused(
+        positions,
+        q_pe,
+        k_pe,
+        kv_c,
+        cos_sin_cache,
+        is_neox,
+        slot_mapping,
+        kv_cache,
+        kv_cache_dtype,
+        scale,
+    )
+
+
+@pytest.mark.concat_and_cache_mla_rope_fused
+@torch.inference_mode()
+def test_four_dimensional_kv_cache():
+    dtype = torch.bfloat16
+    inputs = _make_inputs(4, 4, 64, 512, 4, 2, dtype, True, 0, device)
+    positions, q_pe, k_pe, kv_c, cos_sin_cache, slots, cache, scale = inputs
+
+    ref_q = q_pe.clone()
+    ref_k = k_pe.clone()
+    ref_cache = cache.clone()
+    if _HAS_VLLM_FUSED:
+        torch.ops._C_cache_ops.concat_and_cache_mla_rope_fused(
+            positions,
+            ref_q,
+            ref_k,
+            kv_c,
+            cos_sin_cache,
+            True,
+            slots,
+            ref_cache,
+            "auto",
+            scale,
+        )
+    else:
+        _eager_ref(
+            positions,
+            ref_q,
+            ref_k,
+            kv_c,
+            cos_sin_cache,
+            True,
+            slots,
+            ref_cache,
+        )
+
+    cache_4d = cache.unsqueeze(2)
+    assert cache_4d.ndim == 4 and cache_4d.shape[2] == 1
+    _call_fused((positions, q_pe, k_pe, kv_c, cos_sin_cache, slots, cache_4d, scale))
+
+    utils.gems_assert_close(
+        q_pe, utils.to_reference(ref_q), dtype, atol=0.02, rtol=0.02
+    )
+    utils.gems_assert_close(
+        k_pe, utils.to_reference(ref_k), dtype, atol=0.02, rtol=0.02
+    )
+    utils.gems_assert_close(
+        cache_4d.squeeze(2),
+        utils.to_reference(ref_cache),
+        dtype,
+        atol=0.02,
+        rtol=0.02,
+    )
+
+
+@pytest.mark.concat_and_cache_mla_rope_fused
+@torch.inference_mode()
+def test_rejects_unsupported_input_dtype():
+    inputs = _make_inputs(2, 4, 64, 512, 4, 2, torch.float64, True, 0, device)
+    with pytest.raises(NotImplementedError, match="Unsupported input dtype"):
+        _call_fused(inputs)
+
+
+@pytest.mark.concat_and_cache_mla_rope_fused
+@torch.inference_mode()
+def test_rejects_noncontiguous_token_indices():
+    inputs = _make_inputs(4, 4, 64, 512, 4, 2, torch.bfloat16, True, 0, device)
+    positions, q_pe, k_pe, kv_c, cos_sin_cache, slots, cache, scale = inputs
+
+    bad_positions = torch.arange(8, dtype=torch.long, device=device)[::2]
+    bad_slots = torch.stack((slots, slots), dim=1)[:, 0]
+    assert bad_positions.stride(0) != 1
+    assert bad_slots.stride(0) != 1
+
+    with pytest.raises(NotImplementedError, match="must be contiguous"):
+        _call_fused(
+            (bad_positions, q_pe, k_pe, kv_c, cos_sin_cache, slots, cache, scale)
+        )
+    with pytest.raises(NotImplementedError, match="must be contiguous"):
+        _call_fused(
+            (positions, q_pe, k_pe, kv_c, cos_sin_cache, bad_slots, cache, scale)
+        )
+
+
+@pytest.mark.concat_and_cache_mla_rope_fused
+@torch.inference_mode()
+def test_rejects_overlapping_kv_cache():
+    inputs = _make_inputs(2, 4, 64, 512, 4, 2, torch.bfloat16, True, 0, device)
+    positions, q_pe, k_pe, kv_c, cos_sin_cache, slots, cache, scale = inputs
+
+    row_overlap = cache.as_strided(
+        cache.shape, (cache.stride(0), cache.size(2) // 2, 1)
+    )
+    block_overlap = cache.as_strided(
+        cache.shape,
+        (cache.size(1) * cache.size(2) // 2, cache.stride(1), 1),
+    )
+
+    with pytest.raises(NotImplementedError, match="rows must not overlap"):
+        _call_fused(
+            (positions, q_pe, k_pe, kv_c, cos_sin_cache, slots, row_overlap, scale)
+        )
+    with pytest.raises(NotImplementedError, match="blocks must not overlap"):
+        _call_fused(
+            (positions, q_pe, k_pe, kv_c, cos_sin_cache, slots, block_overlap, scale)
+        )
+
+
+@pytest.mark.concat_and_cache_mla_rope_fused
+@torch.inference_mode()
+def test_non_nvidia_vendor_is_rejected(monkeypatch):
+    inputs = _make_inputs(2, 4, 64, 512, 4, 2, torch.bfloat16, True, 0, device)
+    fake_runtime = SimpleNamespace(device=SimpleNamespace(vendor_name="hygon"))
+    monkeypatch.setattr(_OP_MODULE, "runtime", fake_runtime)
+
+    with pytest.raises(NotImplementedError, match="NVIDIA-only"):
+        _call_fused(inputs)
+
+
+@pytest.mark.concat_and_cache_mla_rope_fused
+@pytest.mark.parametrize("kv_cache_dtype", ["fp8e4m3", "fp8e5m2"])
+@torch.inference_mode()
+def test_rejects_unsupported_kv_cache_dtype(kv_cache_dtype):
+    inputs = _make_inputs(2, 4, 64, 512, 4, 2, torch.bfloat16, True, 0, device)
+    with pytest.raises(ValueError, match="Unsupported kv_cache_dtype"):
+        _call_fused(inputs, kv_cache_dtype=kv_cache_dtype)
