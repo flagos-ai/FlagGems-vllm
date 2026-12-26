@@ -81,3 +81,24 @@ class TopKTopPMetaXBenchmark(base.Benchmark):
 @pytest.mark.parametrize("bf16_grid", [True, False], ids=["bf16-grid", "fp32"])
 def test_top_k_top_p_metax(bf16_grid):
     TopKTopPMetaXBenchmark(bf16_grid).run()
+
+
+class TopKOnlyBenchmark(base.Benchmark):
+    DEFAULT_SHAPE_DESC = "batch, vocab"
+
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(1, 4096), (1, 6761), (4, 6561), (16, 6761), (64, 8192)]
+
+    def get_input_iter(self, dtype):
+        for m, n in self.shapes:
+            logits = torch.randn(m, n, device=self.device, dtype=dtype)
+            k = torch.full((m,), 25, device=self.device, dtype=torch.int32)
+            yield logits, k, None
+
+
+@pytest.mark.top_k_top_p
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX implementation")
+def test_top_k_only_radix_threshold():
+    TopKOnlyBenchmark(
+        "top_k_top_p", baseline, dtypes=[torch.float32], gems_op=candidate
+    ).run()
