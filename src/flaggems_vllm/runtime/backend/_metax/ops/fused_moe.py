@@ -42,6 +42,7 @@ except Exception:  # Optional TLE builds can fail during backend initialization.
 import yaml
 from triton.language.extra import libdevice
 
+from flaggems_vllm.extensions import moe_align_block_size_small_fused
 from flaggems_vllm.ops.fused_moe import (
     _get_config_dtype_str,
     _get_config_quant_dtype,
@@ -67,6 +68,11 @@ _METAX_MOE_SMALL_ALIGN = os.environ.get("VLLM_FL_MOE_SMALL_ALIGN", "1").lower() 
     "false",
     "no",
 )
+# Route counts <= 64 are faster with the one-CTA fused histogram/scatter kernel.
+# Rollback: VLLM_FL_MOE_SMALL_FUSED_ALIGN=0 falls back to the grouped helper.
+_METAX_MOE_SMALL_FUSED_ALIGN = os.environ.get(
+    "VLLM_FL_MOE_SMALL_FUSED_ALIGN", "1"
+).lower() not in ("0", "false", "no")
 
 
 @functools.lru_cache(maxsize=1)
@@ -5026,8 +5032,17 @@ def _fused_experts_impl(
         # per MoE call. For small plain-half routing tables, reuse the
         # single-kernel grouped align helper instead.
         max_num_routes = 128
+        max_num_small_fused_routes = 64
+        use_small_fused_align = (
+            _METAX_MOE_SMALL_ALIGN
+            and _METAX_MOE_SMALL_FUSED_ALIGN
+            and is_plain_half_config
+            and expert_map is None
+            and 0 < curr_topk_ids.numel() <= max_num_small_fused_routes
+        )
         use_small_grouped_align = (
             _METAX_MOE_SMALL_ALIGN
+            and not use_small_fused_align
             and is_plain_half_config
             and expert_map is None
             and 0 < curr_topk_ids.numel() <= max_num_routes
@@ -5044,7 +5059,15 @@ def _fused_experts_impl(
         )
         use_small_m_gemv = small_m_gemv_candidate and naive_block_assignment
 
-        if use_small_grouped_align:
+        if use_small_fused_align:
+            sorted_token_ids, expert_ids, num_tokens_post_padded = (
+                moe_align_block_size_small_fused(
+                    curr_topk_ids,
+                    global_num_experts,
+                    base_config["BLOCK_SIZE_M"],
+                )
+            )
+        elif use_small_grouped_align:
             sorted_token_ids, expert_ids, num_tokens_post_padded = (
                 moe_align_block_size_small_grouped(
                     curr_topk_ids,

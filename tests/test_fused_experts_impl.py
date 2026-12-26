@@ -3619,7 +3619,7 @@ def test_metax_int8_decode_invalid_routes(monkeypatch):
 
 @pytest.mark.fused_experts_impl
 @pytest.mark.skipif(vendor_name != "metax", reason="MetaX small-route alignment")
-@pytest.mark.parametrize("tokens", [1, 8, 32, 33])
+@pytest.mark.parametrize("tokens", [1, 8, 16, 32, 33])
 def test_metax_small_grouped_align_matches_ref(tokens):
     torch.manual_seed(0)
     experts, hidden_size, intermediate_size, topk = 64, 128, 32, 4
