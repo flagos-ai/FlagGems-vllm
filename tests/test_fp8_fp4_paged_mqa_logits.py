@@ -318,3 +318,73 @@ def test_fp8_fp4_paged_mqa_logits(batch_size, next_n, avg_kv, use_fp4):
             mean_diff < 1e-3
         ), f"Mean relative diff {mean_diff:.6f} exceeds threshold 1e-3"
         assert not torch.isnan(triton_out).any(), "NaN detected in Triton output"
+
+
+@pytest.mark.fp8_fp4_paged_mqa_logits
+@pytest.mark.parametrize("rows", [1, 14, 32])
+@pytest.mark.parametrize("clean", [False, True])
+def test_metax_fp8_live_splits(rows, clean, caplog):
+    from .test_fp8_fp4_paged_mqa_logits_graph import make_inputs, reference
+
+    if flaggems_vllm.vendor_name != "metax" or not torch.cuda.is_available():
+        pytest.skip("MetaX C550 is required")
+    if torch.cuda.get_device_name() != "MetaX C550":
+        pytest.skip("MetaX C550 is required")
+
+    provider = flaggems_vllm.fp8_fp4_paged_mqa_logits
+    assert "._metax." in provider.__module__
+    torch.manual_seed(137)
+    # Exercise a partial last split, padded pages and strided lengths/tables.
+    columns = 4129
+    args = make_inputs(rows, 1, 64, False, heads=32, max_len=4160)
+    lengths = args[3] if rows != 14 else args[3][:, 0]
+    unused = torch.full((8, 2), -1, dtype=torch.int32, device=device)
+
+    def run():
+        return provider(*args[:3], lengths, args[4], unused, columns, clean)
+
+    with caplog.at_level("DEBUG"):
+        empty = run()
+    assert "GEMS_METAX scheduled FP8 paged MQA" in caplog.text
+    assert torch.all(empty == (-torch.inf if clean else 0.0))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+
+    for pattern in (
+        [1, 0, 63, 64, 65, 127, 128, 129, 255, 256, 257, 0, 4095, columns],
+        [columns, 4096, 0, 2049, 512, 1024, 4000, 1201],
+        [0],
+    ):
+        seq = [pattern[i % len(pattern)] for i in range(rows)]
+        args[3][:, 0].copy_(torch.tensor(seq, dtype=torch.int32, device=device))
+        args[4].add_(7).remainder_(args[1].shape[0])
+        args[2].neg_()
+        captured.fill_(float("nan"))
+        graph.replay()
+        expected = reference(args, columns, clean)
+        torch.testing.assert_close(captured, expected, rtol=0.001, atol=0.002)
+        torch.testing.assert_close(captured, run(), rtol=0, atol=0)
+    assert torch.all(unused == -1)
+
+
+@pytest.mark.fp8_fp4_paged_mqa_logits
+@pytest.mark.parametrize("heads", [16, 64])
+def test_metax_fp8_live_splits_other_heads(heads, monkeypatch):
+    if flaggems_vllm.vendor_name != "metax" or not torch.cuda.is_available():
+        pytest.skip("MetaX is required")
+    from .test_fp8_fp4_paged_mqa_logits_graph import make_inputs
+
+    provider = flaggems_vllm.fp8_fp4_paged_mqa_logits
+    args = make_inputs(1, 1, 64, False, heads=heads)
+    metadata = object()
+    expected = object()
+
+    def generic(*inputs):
+        assert all(a is b for a, b in zip(inputs[:5], args))
+        assert inputs[5] is metadata
+        assert inputs[6:] == (4096, True)
+        return expected
+
+    monkeypatch.setitem(provider.__globals__, "_generic", generic)
+    assert provider(*args, metadata, 4096, True) is expected
