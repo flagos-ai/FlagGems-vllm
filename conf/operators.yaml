@@ -2607,6 +2607,8 @@ ops:
     Fuses BF16 router projection and model-specific DeepSeek/Qwen top-k
     routing in one kernel launch on NVIDIA Hopper (TLE), Moore Threads
     MP31 (TLE), and Hygon gfx936 (FlagTree Triton with CUDA Graph support).
+    On MetaX, MegaGate supports eager execution and CUDA Graph replay
+    with stable expert selection, normalization and scaling.
   for:
     - None
   labels:
@@ -2614,6 +2616,7 @@ ops:
     - TLE
     - vLLM
     - MoE
+    - MetaX
     - DeepSeek
     - Qwen
   kind:

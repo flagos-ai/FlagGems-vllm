@@ -932,6 +932,12 @@ def matching_targets_for_stem(stem: str, targets: set[str], root: str) -> list[s
     return sorted(set(prefix_matches))
 
 
+MEGAGATE_SOURCE_DIRS = (
+    "src/flaggems_vllm/runtime/backend/_nvidia/hopper/mega/megagate/",
+    "src/flaggems_vllm/runtime/backend/_metax/mega/megagate/",
+)
+
+
 def tests_for_source(path: str, tests: set[str]) -> list[str]:
     path = marlin_source(path)
     if path.startswith("src/flaggems_vllm/runtime/backend/_hygon/mega/megagate/"):
@@ -945,9 +951,7 @@ def tests_for_source(path: str, tests: set[str]) -> list[str]:
         test = "tests/test_mega_mla.py"
         return [test] if test in tests else []
 
-    if path.startswith(
-        "src/flaggems_vllm/runtime/backend/_nvidia/hopper/mega/megagate/"
-    ):
+    if path.startswith(MEGAGATE_SOURCE_DIRS):
         return ["tests/test_megagate.py"] if "tests/test_megagate.py" in tests else []
 
     if path.startswith("src/flaggems_vllm/ops/mhc/"):
@@ -992,9 +996,7 @@ def benchmarks_for_source(path: str, benchmarks: set[str]) -> list[str]:
             if benchmark in benchmarks
         ]
 
-    if path.startswith(
-        "src/flaggems_vllm/runtime/backend/_nvidia/hopper/mega/megagate/"
-    ):
+    if path.startswith(MEGAGATE_SOURCE_DIRS):
         return (
             ["benchmark/test_megagate.py"]
             if "benchmark/test_megagate.py" in benchmarks
