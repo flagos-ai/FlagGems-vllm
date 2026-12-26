@@ -4083,9 +4083,7 @@ def prepare_staged_pipeline(
     tail_rows = group_rows - prefix_rows
     tail_programs = group_programs - prefix_rows * row_programs
     tail_splits = (
-        tail_programs
-        if tail_rows == 1
-        else triton.cdiv(tail_programs, tail_rows) + 1
+        tail_programs if tail_rows == 1 else triton.cdiv(tail_programs, tail_rows) + 1
     )
     splits = max(row_programs, tail_splits)
     pre = triton.next_power_of_2(triton.cdiv(rows * pages, programs) * 128)
@@ -8107,8 +8105,7 @@ def prepare_flash_mla_sparse_fwd_w8a8(
         q_nope.device
     ).multi_processor_count
     if use_v32 and (
-        96 <= rows < 128
-        or (sm_count > 0 and rows >= sm_count and rows % sm_count == 0)
+        96 <= rows < 128 or (sm_count > 0 and rows >= sm_count and rows % sm_count == 0)
     ):
         # One split gives the observed pipeline full waves without combine overhead.
         splits = 1
