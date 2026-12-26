@@ -18,6 +18,9 @@ from flaggems_vllm.runtime.backend._mthreads.FLA.chunk_kda_intra_token_parallel 
 from flaggems_vllm.runtime.backend._mthreads.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.chunk_gla_fwd_o_gk import (
+    chunk_gla_fwd_o_gk,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.compress_norm_mrope import (
     qwen4_compress_norm_mrope_store_groups,
 )
@@ -220,6 +223,7 @@ __all__ = [
     "apply_rotary_pos_emb",
     "build_flashinfer_mixed_sparse_indices",
     "chunk_gated_delta_rule_w8a16_fp8",
+    "chunk_gla_fwd_o_gk",
     "chunk_kda_fwd_intra_token_parallel",
     "compute_topk_scores",
     "cooperative_topk",
