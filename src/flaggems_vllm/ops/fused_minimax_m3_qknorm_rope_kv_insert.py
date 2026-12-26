@@ -9,6 +9,7 @@ uses no vLLM compiled extension and does not quantize query tensors.
 
 import logging
 from contextlib import nullcontext
+from threading import local
 
 import torch
 import triton
@@ -17,8 +18,10 @@ import triton.language as tl
 from flaggems_vllm.runtime import device, torch_device_fn
 from flaggems_vllm.utils import libentry
 from flaggems_vllm.utils.fp8_encode import fp8_e4m3fn_bits
+from flaggems_vllm.utils.libentry import major_version, minor_version
 
 logger = logging.getLogger(__name__)
+_GROUPED_VENDORS = ("thead", "hygon", "mthreads")
 
 
 @triton.jit
@@ -39,6 +42,7 @@ def _native_warp_sumsq(x):
     return tl.sum(tl.where(lanes == 0, sumsq, 0.0), 0)
 
 
+@libentry()
 @triton.jit
 def _fused_minimax_m3_grouped_kernel(
     qkv,
@@ -313,11 +317,7 @@ def _fused_minimax_m3_kernel(
                 tl.store(index_cache + index_slot * 128 + d, result)
 
 
-@torch.library.custom_op(
-    "flaggems_vllm::fused_minimax_m3_qknorm_rope_kv_insert",
-    mutates_args=("qkv", "kv_cache", "index_cache", "q_out", "index_q_out"),
-)
-def _fused_minimax_m3_op(
+def _launch_minimax_m3(
     qkv: torch.Tensor,
     q_norm_weight: torch.Tensor,
     k_norm_weight: torch.Tensor,
@@ -387,7 +387,7 @@ def _fused_minimax_m3_op(
         assert has_index and slot_mapping is not None and index_cache is not None
         assert slot_mapping.dtype == torch.int64 and slot_mapping.device == qkv.device
         assert slot_mapping.numel() >= qkv.shape[0] and slot_mapping.is_contiguous()
-        if device.vendor_name in ("thead", "hygon", "mthreads") and kv_cache.ndim == 4:
+        if device.vendor_name in _GROUPED_VENDORS and kv_cache.ndim == 4:
             # The vendor vLLM packs K and V along the last dimension. A metadata
             # view provides the same strides as the logical cache ABI.
             assert kv_cache.shape[1:] == (num_kv_heads, block_size, 256)
@@ -432,19 +432,15 @@ def _fused_minimax_m3_op(
     head_programs = packed_heads
     extra_meta = ()
     num_warps = 1
-    compiler_context = nullcontext()
-    if device.vendor_name in ("thead", "hygon", "mthreads"):
+    if device.vendor_name in _GROUPED_VENDORS:
         if device.vendor_name == "thead":
             from flaggems_vllm.runtime.backend._thead.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E501
                 launch_config,
             )
         elif device.vendor_name == "hygon":
             from flaggems_vllm.runtime.backend._hygon.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E501
-                flat_memory_lowering,
                 launch_config,
             )
-
-            compiler_context = flat_memory_lowering()
         else:
             from flaggems_vllm.runtime.backend._mthreads.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E501
                 launch_config,
@@ -488,38 +484,107 @@ def _fused_minimax_m3_op(
         # the same KV cache format on these devices.
         if device.vendor_name == "nvidia" and fp8_kv:
             extra_meta = (True, torch.cuda.get_device_capability(qkv.device) < (8, 9))
-    with torch_device_fn.device(qkv.device), compiler_context:
-        kernel[(qkv.shape[0], head_programs)](
-            qkv,
-            q_norm_weight,
-            k_norm_weight,
-            index_q_norm_weight if has_index else q_norm_weight,
-            index_k_norm_weight if has_index else k_norm_weight,
-            cos_sin_cache,
-            positions,
-            slot_mapping,
-            index_slot_mapping,
-            kv_cache,
-            index_cache,
-            q_out,
-            index_q_out,
-            *cache_strides,
-            num_heads,
-            num_kv_heads,
-            num_index_heads,
-            rotary_dim,
-            float(eps),
-            block_size,
-            has_index,
-            insert_kv,
-            q_out is not None,
-            index_q_out is not None,
-            fp8_kv,
-            *extra_meta,
-            # One warp per program (wave64 on MACA).
-            num_warps=num_warps,
-            enable_fp_fusion=False,
+    grid = (qkv.shape[0], head_programs)
+    tensors = (
+        qkv,
+        q_norm_weight,
+        k_norm_weight,
+        index_q_norm_weight if has_index else q_norm_weight,
+        index_k_norm_weight if has_index else k_norm_weight,
+        cos_sin_cache,
+        positions,
+        slot_mapping,
+        index_slot_mapping,
+        kv_cache,
+        index_cache,
+        q_out,
+        index_q_out,
+    )
+    meta = (
+        *cache_strides,
+        num_heads,
+        num_kv_heads,
+        num_index_heads,
+        rotary_dim,
+        float(eps),
+        block_size,
+        has_index,
+        insert_kv,
+        q_out is not None,
+        index_q_out is not None,
+        fp8_kv,
+        *extra_meta,
+    )
+    with torch_device_fn.device(qkv.device):
+        if kernel is _fused_minimax_m3_grouped_kernel:
+            return _launch_grouped(grid, tensors, meta, num_warps)
+        kernel[grid](*tensors, *meta, num_warps=num_warps, enable_fp_fusion=False)
+
+
+_grouped_launch = local()
+# Same compiled launch ABI as LibEntry.run.
+_FULL_LAUNCH_ABI = (3, 3) <= (major_version, minor_version) <= (3, 9)
+
+
+def _launch_grouped(grid, tensors, meta, num_warps):
+    # Validation fixes pointer dtypes for each cache format. Only reuse the
+    # last aligned, fully populated launch. Meta includes strides and FP8 mode.
+    # Retain no input tensors and always submit on the current stream.
+    key = None
+    kernel = _fused_minimax_m3_grouped_kernel
+    alignment = kernel.divisibility
+    if _FULL_LAUNCH_ABI and all(
+        t is not None and t.data_ptr() % alignment == 0 for t in tensors
+    ):
+        key = (tensors[0].device, grid, num_warps, meta)
+        previous = getattr(_grouped_launch, "last", None)
+        if previous is not None and previous[0] == key:
+            previous[1](*tensors, *meta)
+            return
+    if device.vendor_name == "hygon":
+        from flaggems_vllm.runtime.backend._hygon.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E501
+            flat_memory_lowering,
         )
+
+        # Buffer addressing specializes on storage size. Cache only flat
+        # kernels, for which the same layout can use a different allocation.
+        compiler_context = flat_memory_lowering()
+    else:
+        compiler_context = nullcontext(True)
+    with compiler_context as can_cache:
+        compiled, _ = kernel[grid](
+            *tensors, *meta, num_warps=num_warps, enable_fp_fusion=False
+        )
+    if can_cache and key is not None:
+        _grouped_launch.last = (key, compiled[(*grid, 1)])
+
+
+_fused_minimax_m3_op = torch.library.custom_op(
+    "flaggems_vllm::fused_minimax_m3_qknorm_rope_kv_insert",
+    _launch_minimax_m3,
+    mutates_args=("qkv", "kv_cache", "index_cache", "q_out", "index_q_out"),
+)
+
+
+def _plain_eager_inputs(tensors):
+    # Respect modes and tensor subclasses that intercept the registered op.
+    if (
+        torch._C._len_torch_dispatch_stack()
+        or torch._C._are_functorch_transforms_active()
+        or torch.autograd.forward_ad._current_level >= 0
+        or torch.overrides.has_torch_function(tensors)  # allow-torch-compute
+    ):
+        return False
+    for tensor in tensors:
+        if tensor is not None and (
+            type(tensor) not in (torch.Tensor, torch.nn.Parameter)
+            or tensor.requires_grad
+            or tensor.is_meta
+            or tensor.is_neg()
+            or torch._is_functional_tensor(tensor)
+        ):
+            return False
+    return True
 
 
 def fused_minimax_m3_qknorm_rope_kv_insert(
@@ -544,10 +609,13 @@ def fused_minimax_m3_qknorm_rope_kv_insert(
     index_q_out=None,
     kv_cache_dtype="auto",
 ):
+    is_compiling = torch.compiler.is_compiling()
+    if not is_compiling:
+        logger.debug("GEMS FUSED_MINIMAX_M3_QKNORM_ROPE_KV_INSERT")
     # Supply all arguments to the internal op. Optional mutable tensors with
     # schema defaults otherwise hit a PyTorch 2.11 version-counter bug when
     # trailing None/default arguments are omitted by dispatcher canonicalization.
-    return _fused_minimax_m3_op(
+    args = (
         qkv,
         q_norm_weight,
         k_norm_weight,
@@ -569,6 +637,23 @@ def fused_minimax_m3_qknorm_rope_kv_insert(
         index_q_out,
         kv_cache_dtype,
     )
+    if (
+        device.vendor_name in _GROUPED_VENDORS
+        and not is_compiling
+        and not torch.jit.is_tracing()
+        and _plain_eager_inputs(args[:5] + args[9:11] + args[12:16] + args[17:19])
+    ):
+        # Triton stores bypass the dispatcher. Account for all five schema
+        # mutations, including views sharing a version counter with their base.
+        mutated = [
+            t for t in (qkv, kv_cache, index_cache, q_out, index_q_out) if t is not None
+        ]
+        inference = torch.is_inference_mode_enabled()  # allow-torch-compute: mode flag
+        if inference or not any(t.is_inference() for t in mutated):
+            _launch_minimax_m3(*args)
+            torch.autograd.graph.increment_version(mutated)  # allow-torch-compute
+            return
+    return _fused_minimax_m3_op(*args)
 
 
 __all__ = ["fused_minimax_m3_qknorm_rope_kv_insert"]

@@ -304,15 +304,40 @@ def test_grouped_minimax_native_cache(tokens, heads, block, packed):
     )
     if packed:
         ga = list(ga)
+        for i in (1, 2, 9, 10):
+            ga[i] = torch.nn.Parameter(ga[i], requires_grad=False)
         logical = ga[14]
         ga[14] = logical.permute(0, 3, 2, 1, 4).view(-1, 1, block, 256)
     if original is not None:
         original(*na)
         minimax_bench.validate("Native vs CPU", no, expected)
+    versions = [tensor._version for tensor in go]
     flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert(*ga)
+    assert [tensor._version for tensor in go] == [v + 1 for v in versions]
     minimax_bench.validate("FlagGems vs CPU", go, expected)
     if original is not None:
         minimax_bench.validate("FlagGems vs native", go, tuple(x.cpu() for x in no))
+
+
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("thead", "hygon", "mthreads"),
+    reason="Grouped MiniMax launch required",
+)
+def test_grouped_minimax_rebind_cache():
+    # Keep old storage alive. A cached launch must use the new buffers and
+    # respect stride changes even when grid, block size and head counts match.
+    op = flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert
+    with torch.inference_mode():
+        for layout in ("logical", "head-major"):
+            _, _, (args, outputs), expected = minimax_bench.make_case(
+                torch, 17, 16, (8, 1, 1), flaggems_vllm.device, layout
+            )
+            scratch = list(args)
+            for i in (0, 14, 15, 17, 18):
+                scratch[i] = torch.zeros_like(args[i])
+            op(*scratch)
+            op(*args)
+            minimax_bench.validate("rebound buffers vs CPU", outputs, expected)
 
 
 def _reference_kv(qkv, heads, args):
