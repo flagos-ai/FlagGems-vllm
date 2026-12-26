@@ -345,3 +345,60 @@ def test_flash_mla_sparse_fwd_metax_hq8_decode_benchmark():
     native = pytest.importorskip("flash_mla.flash_mla_interface")
     bench = MetaxHq8DecodeBenchmark(native.flash_mla_sparse_fwd)
     bench.run()
+
+
+class MetaxH16PrefillBenchmark(base.Benchmark):
+    def __init__(self):
+        super().__init__("flash_mla_sparse_fwd", self._padded_h64, [torch.bfloat16])
+        self.strict_vendor_baseline = True
+        self.set_gems(flaggems_vllm.flash_mla_sparse_fwd)
+
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(1008, 128), (1019, 256), (1024, 1152)]
+        self.shape_desc = "queries, topk"
+
+    def record_shapes(self, *args, **kwargs):
+        return super().record_shapes(*args, baseline="FlagGems padded H64", **kwargs)
+
+    def get_input_iter(self, dtype):
+        gen = torch.Generator(self.device).manual_seed(1042)
+        for rows, topk in self.shapes:
+            q = torch.randn(
+                (rows, 16, 512), device=self.device, generator=gen, dtype=dtype
+            )
+            kv = torch.randn(
+                (8192, 1, 512), device=self.device, generator=gen, dtype=dtype
+            )
+            ids = torch.randint(
+                kv.shape[0],
+                (rows, 1, topk),
+                device=self.device,
+                generator=gen,
+                dtype=torch.int32,
+            )
+            sink = torch.randn(
+                (16,), device=self.device, generator=gen, dtype=torch.float32
+            )
+            lengths = torch.full((rows,), topk, device=self.device, dtype=torch.int32)
+            # The existing implementation accepts 64 or 128 heads. Pad once
+            # outside timing and leave the padded output in its native layout.
+            self.q64 = torch.zeros((rows, 64, 512), device=self.device, dtype=dtype)
+            self.q64[:, :16].copy_(q)
+            self.sink64 = torch.full(
+                (64,), -torch.inf, device=self.device, dtype=sink.dtype
+            )
+            self.sink64[:16].copy_(sink)
+            yield q, kv, ids, 512**-0.5, 512, sink, lengths
+
+    def _padded_h64(self, q, kv, ids, scale, d_v, sink, lengths):
+        return flaggems_vllm.flash_mla_sparse_fwd(
+            self.q64, kv, ids, scale, d_v, self.sink64, lengths
+        )
+
+
+@pytest.mark.flash_mla_sparse_fwd
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX C550 required")
+def test_flash_mla_sparse_fwd_metax_h16_prefill():
+    if "c550" not in torch.cuda.get_device_name().lower():
+        pytest.skip("Requires C550")
+    MetaxH16PrefillBenchmark().run()
