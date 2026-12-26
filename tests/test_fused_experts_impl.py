@@ -714,6 +714,79 @@ def test_fused_moe_vs_vllm(config, dtype, plain_production_baseline):
 
 
 @pytest.mark.fused_experts_impl
+@pytest.mark.parametrize("tokens", [0, 1, 3, 4, 16, 30, 31, 32, 33, 40, 64, 65])
+@pytest.mark.parametrize("down", [False, True])
+@pytest.mark.skipif(vendor_name != "mthreads", reason="MUSA MoE projections")
+def test_mthreads_decode_projections(monkeypatch, tokens, down):
+    check_mthreads_decode_projection(monkeypatch, tokens, down, experts=64)
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "mthreads", reason="MUSA launch selection")
+@pytest.mark.parametrize("tokens", [1, 3, 4, 30, 31, 32, 33, 64, 65])
+@pytest.mark.parametrize("down", [False, True])
+def test_mthreads_decode_other_expert_count(monkeypatch, tokens, down):
+    check_mthreads_decode_projection(monkeypatch, tokens, down, experts=32)
+
+
+def check_mthreads_decode_projection(monkeypatch, tokens, down, experts):
+    import triton.language as tl
+
+    torch.manual_seed(0)
+    n, k = (3584, 512) if down else (1024, 3584)
+    opts = dict(device=device, dtype=torch.bfloat16)
+    a = torch.randn((tokens * 4 if down else tokens, k), **opts)
+    b = torch.randn((experts, n, k), **opts) / k**0.5
+    logits = torch.randn(tokens, experts, device=device, dtype=torch.float32)
+    weights, ids = make_topk_routing(logits, 4, torch.bfloat16)
+    config = dict(
+        BLOCK_SIZE_M=16 if tokens <= 32 else 32,
+        BLOCK_SIZE_N=64,
+        BLOCK_SIZE_K=128,
+        GROUP_SIZE_M=1,
+        SPLIT_K=1,
+        num_warps=4,
+        num_stages=4 if tokens <= 32 else 3,
+    )
+    routing = flaggems_vllm.moe_align_block_size(ids, config["BLOCK_SIZE_M"], experts)
+
+    # Compute each routed projection in FP32 without expanding the expert weights.
+    expected = torch.empty((tokens, 4, n), **opts)
+    for expert in ids.unique().tolist():
+        rows, slots = torch.where(ids == expert)
+        x = a[rows * 4 + slots] if down else a[rows]
+        projected = x.float() @ b[expert].float().T
+        if down:
+            projected *= weights[rows, slots, None]
+        expected[rows, slots] = projected.bfloat16()
+
+    def check_projection(cfg):
+        original = cfg.copy()
+        out = torch.full_like(expected, float("nan"))
+        flaggems_vllm.invoke_fused_moe_triton_kernel(
+            a,
+            b,
+            out,
+            None,
+            None,
+            weights if down else None,
+            *routing,
+            down,
+            1 if down else 4,
+            cfg,
+            tl.bfloat16,
+        )
+        assert cfg == original
+        torch.testing.assert_close(out, expected, rtol=0.025, atol=0.03)
+
+    monkeypatch.delenv("FLAGGEMS_MUSA_MOE_TUNING", raising=False)
+    check_projection(config)
+    monkeypatch.setenv("FLAGGEMS_MUSA_MOE_TUNING", "1")
+    check_projection(config)
+    check_projection(dict(config, num_stages=2))
+
+
+@pytest.mark.fused_experts_impl
 @pytest.mark.parametrize("num_tokens", (4108, 4435))
 @pytest.mark.skipif(vendor_name != "metax", reason="MetaX FP16 overflow regression")
 def test_fused_moe_fp16_router_weight_overflow(num_tokens, plain_production_baseline):
