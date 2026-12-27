@@ -71,6 +71,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.flash_mla import flash_mla
 from flaggems_vllm.runtime.backend._ascend.ops.flash_mla_sparse_fwd_w8a8 import (
     flash_mla_sparse_fwd_w8a8,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.flash_mla_with_kvcache import (
+    flash_mla_with_kvcache,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.flash_mla_with_kvcache_w8a8 import (
     flash_mla_with_kvcache_w8a8,
 )
@@ -378,6 +381,7 @@ __all__ = [
     "dsv41_o_proj",
     "flash_mla",
     "flash_mla_sparse_fwd_w8a8",
+    "flash_mla_with_kvcache",
     "flash_mla_with_kvcache_w8a8",
     "fused_add_rms_norm",
     "fused_deepseek_v4_kv_rope_insert",
