@@ -21,6 +21,7 @@ import os
 from contextlib import contextmanager
 from dataclasses import asdict
 from functools import partial
+from importlib.util import find_spec
 from statistics import mean, median
 
 import pytest
@@ -303,14 +304,22 @@ def test_megagate() -> None:
 
 @contextmanager
 def _hygon_vllm_baseline(monkeypatch, rendezvous):
-    monkeypatch.setenv("VLLM_PLUGINS", "")
+    # Keep the native Router isolated while allowing the HCU platform and runtime.
+    has_adapter = find_spec("hcu_adapter") is not None
+    monkeypatch.setenv("VLLM_PLUGINS", "hcu_adapter" if has_adapter else "")
     vllm = pytest.importorskip("vllm")
-    import vllm.platforms as platforms
-    from vllm.platforms.rocm import RocmPlatform
+    if has_adapter:
+        from vllm.plugins import load_general_plugins
 
-    # DTK's vLLM can lack amdsmi-based ROCm detection.
-    if not platforms.current_platform.is_rocm():
-        monkeypatch.setattr(platforms, "current_platform", RocmPlatform())
+        # VllmConfig checks mHC registration before the Router is constructed.
+        load_general_plugins()
+    else:
+        import vllm.platforms as platforms
+        from vllm.platforms.rocm import RocmPlatform
+
+        # Older DTK builds can lack amdsmi-based ROCm detection.
+        if not platforms.current_platform.is_rocm():
+            monkeypatch.setattr(platforms, "current_platform", RocmPlatform())
 
     router_factory = pytest.importorskip(
         "vllm.model_executor.layers.fused_moe.router.router_factory"
