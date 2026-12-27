@@ -497,12 +497,12 @@ def chunk_fwd_h(
 
     # The chunk loop reads the decay of a chunk in two layouts and only one
     # copy is prefetched; "any" also folds the synchronous copy into the
-    # prefetched one (measured on H20, B 1-8, T 1024-16384). On a T-Head PPU
-    # the fold slows the loop down, so the kernel keeps the compiler default
-    # there (measured on PPU-ZW810E).
+    # prefetched one (measured on H20, B 1-8, T 1024-16384). On T-Head PPU and
+    # Moore Threads MTT S5000 the fold slows the loop down (0.91x on S5000 at
+    # B=4, T=4096, gk=True), so the kernel keeps the compiler default there.
     launch_options = (
         {}
-        if runtime.device.vendor_name == "thead"
+        if runtime.device.vendor_name in ("thead", "mthreads")
         else pipeline_options(pipeline_merge_loads="any")
     )
     chunk_fwd_kernel_h[grid](

@@ -16,6 +16,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm import runtime
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils.triton_version_utils import pipeline_options
 
@@ -137,6 +138,11 @@ def _pipeline_launch_options(h_padded, num_ctas, topk, device):
     (top-k <= 256) or 64+ heads per program prefer 2 stages. Thresholds
     measured on H20 (D=512, top-k 128-2048).
     """
+    # On Moore Threads MTT S5000, disabling index prefetch lowers occupancy
+    # and regresses this kernel (0.88x at 8x16x16x128, topk=2048); keep the
+    # compiler default there.
+    if runtime.device.vendor_name == "mthreads":
+        return {}
     sync_index = pipeline_options(pipeline_index_prefetch=False)
     if not sync_index:
         return {}

@@ -111,14 +111,38 @@ def _paged_kv_pipeline_thead(num_stages, block_m, block_k, num_ctas, num_sms):
     return {"num_stages": 2}
 
 
+def _paged_kv_pipeline_mthreads(num_stages, block_m, block_k, num_ctas, num_sms):
+    """Paged K/V loop pipelining for Moore Threads MTT S5000 (MP31).
+
+    On MTT S5000 (192 KiB SMEM/MP), bumping decode tiles (``block_m <= 32``)
+    from 3 to 5 stages hits the SMEM/register cliff (0.55x at q=1, kv=4096,
+    head_dim=128), so decode is capped at 3 stages (2 past load 2.5). The
+    ``block_m == 64`` prefill tile with ``head_dim <= 128`` fits 5 stages
+    cleanly and gains +15.5% (1.16x at B=4, q=512, kv=2048, head_dim=128).
+    Larger prefill tiles and ``head_dim > 128`` keep their heuristic entry.
+    """
+    if block_m <= 32:
+        if _paged_kv_load(block_k, num_ctas, num_sms) <= 2.5:
+            return {"num_stages": min(num_stages, 3)}
+        return {"num_stages": 2}
+    if block_m == 64 and block_k <= 128:
+        return {"num_stages": 5}
+    return {}
+
+
 def paged_kv_pipeline_config(num_stages, block_m, block_k, num_ctas, num_sms, kv_iters):
     """Pipelining of the paged K/V loop as launch keywords, per backend.
 
-    The T-Head rule does not take ``kv_iters``: its stage count is capped by the
-    shared-memory budget of the small tiles rather than by the loop length.
+    The T-Head and Moore Threads rules do not take ``kv_iters``: their decode
+    stage count is capped by the shared-memory budget of the small tiles rather
+    than by the loop length.
     """
     if flaggems_vllm.vendor_name == "thead":
         return _paged_kv_pipeline_thead(num_stages, block_m, block_k, num_ctas, num_sms)
+    if flaggems_vllm.vendor_name == "mthreads":
+        return _paged_kv_pipeline_mthreads(
+            num_stages, block_m, block_k, num_ctas, num_sms
+        )
     return {
         "num_stages": paged_kv_num_stages(
             num_stages, block_m, block_k, num_ctas, num_sms, kv_iters

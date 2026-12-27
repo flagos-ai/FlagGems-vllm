@@ -285,3 +285,21 @@ def test_triton_unified_attention(config, dtype):
 
     atol = 2e-2 if dtype == torch.bfloat16 else 1e-2
     torch.testing.assert_close(test_out, ref_out_tensor, atol=atol, rtol=1e-2)
+
+
+def test_mthreads_pipeline_option_guards(monkeypatch):
+    """MThreads skips H20-specific decode 5-stage and sync-index heuristics."""
+    import importlib
+
+    sparse_attention = importlib.import_module("flaggems_vllm.ops.sparse_attention")
+    tua = importlib.import_module("flaggems_vllm.ops.triton_unified_attention")
+
+    monkeypatch.setattr(tua.runtime.device, "vendor_name", "mthreads")
+    assert tua._is_mthreads() is True
+    assert tua._is_ppu() is False
+
+    monkeypatch.setattr(sparse_attention.runtime.device, "vendor_name", "mthreads")
+    monkeypatch.setattr(
+        sparse_attention, "pipeline_options", lambda **options: dict(options)
+    )
+    assert sparse_attention._pipeline_launch_options(32, 16, 2048, "cpu") == {}
