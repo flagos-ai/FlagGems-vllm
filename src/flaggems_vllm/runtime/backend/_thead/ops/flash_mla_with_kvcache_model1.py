@@ -39,8 +39,11 @@ from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache_common impo
     LN2,
     LOG2E,
     PARTS,
+    choose_tail_splits,
     combine,
+    combine_bf16_flat,
     get_or_build_schedule,
+    get_partial_bf16_scratch,
     get_partial_scratch,
     sink_factor,
 )
@@ -357,6 +360,177 @@ def _attention(
             tl.store(partial_lse + slot * TOTAL_HEADS + h, log2_sum)
 
 
+@triton.jit
+def _attention_bh128_flat(
+    q,
+    cache,
+    page_stride,
+    indices,
+    lengths,
+    extra_cache,
+    extra_page_stride,
+    extra_indices,
+    extra_lengths,
+    partial_bf16,
+    partial_lse,
+    out,
+    lse,
+    sink,
+    scale_log2,
+    TOPK: tl.constexpr,
+    PAGE_SHIFT: tl.constexpr,
+    HAS_EXTRA: tl.constexpr,
+    EXTRA_TOPK: tl.constexpr,
+    EXTRA_PAGE_SHIFT: tl.constexpr,
+    N_FULL: tl.constexpr,
+    K_TAIL: tl.constexpr,
+    HAS_SINK: tl.constexpr,
+):
+    """Zero-spill BH=128 MODEL1 sparse FP8 decode: loads and dequantizes each KV
+    tile once across all 128 heads with zero-scheduler inline wave-tail split."""
+    cid = tl.program_id(0)
+    if cid < N_FULL:
+        b = cid
+        sp = 0
+        slot = -1
+    else:
+        t_idx = cid - N_FULL
+        b = N_FULL + t_idx // K_TAIL
+        sp = t_idx % K_TAIL
+        slot = t_idx
+
+    length = tl.minimum(tl.load(lengths + b), TOPK)
+    main_tiles = (tl.maximum(length, 1) + BLOCK_N - 1) // BLOCK_N
+    tiles = main_tiles
+    extra_length = 0
+    if HAS_EXTRA:
+        extra_length = tl.minimum(tl.load(extra_lengths + b), EXTRA_TOPK)
+        tiles += (tl.maximum(extra_length, 0) + BLOCK_N - 1) // BLOCK_N
+    if slot < 0:
+        lo = 0
+        hi = tiles
+    else:
+        lo = (tiles * sp) // K_TAIL
+        hi = (tiles * (sp + 1)) // K_TAIL
+
+    h = tl.arange(0, 128)
+    d = tl.arange(0, HEAD_DIM)
+    rows = h[:, None].to(tl.int64) * HEAD_DIM + d[None, :]
+    if lo >= hi:
+        if slot >= 0:
+            tl.store(
+                partial_lse + slot.to(tl.int64) * 128 + h,
+                tl.full((128,), float("-inf"), tl.float32),
+            )
+        return
+
+    q_shared = tle.gpu.local_ptr(
+        tle.gpu.alloc(
+            [128, HEAD_DIM],
+            dtype=tl.bfloat16,
+            scope=tle.gpu.smem,
+            nv_mma_shared_layout=False,
+            layout=tle.gpu.swizzled_shared_layout(
+                8, 1, 16, [1, 0], [1, 1], [1, 1], [1, 1], [1, 0]
+            ),
+        )
+    )
+    kv_shared = tle.gpu.local_ptr(
+        tle.gpu.alloc(
+            [BLOCK_N, HEAD_DIM],
+            dtype=tl.bfloat16,
+            scope=tle.gpu.smem,
+            nv_mma_shared_layout=False,
+            layout=tle.gpu.swizzled_shared_layout(
+                8, 1, 32, [1, 0], [1, 1], [1, 1], [1, 1], [1, 0]
+            ),
+        )
+    )
+    p_shared = tle.gpu.local_ptr(
+        tle.gpu.alloc([128, BLOCK_N], dtype=tl.bfloat16, scope=tle.gpu.smem)
+    )
+
+    tl.store(q_shared, tl.load(q + b.to(tl.int64) * 128 * HEAD_DIM + rows))
+    main_ids = indices + b.to(tl.int64) * TOPK
+    extra_ids = extra_indices + b.to(tl.int64) * EXTRA_TOPK
+
+    m_i = tl.full((128,), float("-inf"), tl.float32)
+    l_i = tl.zeros((128,), tl.float32)
+    acc = tl.zeros((128, HEAD_DIM), tl.float32)
+
+    for t in range(lo, hi):
+        if not HAS_EXTRA:
+            position = t * BLOCK_N + tl.arange(0, BLOCK_N)
+            token = tl.load(main_ids + position, position < TOPK, other=-1)
+            valid = (position < length) & (token >= 0)
+            page_size = 1 << PAGE_SHIFT
+            page = (token >> PAGE_SHIFT).to(tl.int64)
+            sl_off = token & (page_size - 1)
+            row_p = cache + page * page_stride
+        else:
+            token, valid = _tile_tokens(
+                t,
+                True,
+                main_tiles,
+                main_ids,
+                extra_ids,
+                length,
+                extra_length,
+                TOPK,
+                EXTRA_TOPK,
+            )
+            is_main = t < main_tiles
+            page_size = tl.where(is_main, 1 << PAGE_SHIFT, 1 << EXTRA_PAGE_SHIFT)
+            page = (token >> tl.where(is_main, PAGE_SHIFT, EXTRA_PAGE_SHIFT)).to(
+                tl.int64
+            )
+            sl_off = token & (page_size - 1)
+            row_p = tl.where(is_main, cache, extra_cache) + page * tl.where(
+                is_main, page_stride, extra_page_stride
+            )
+        data = row_p + sl_off * TOKEN_BYTES
+        raw = tl.load(data[:, None] + d[None, :], valid[:, None], other=0)
+        rope = tl.load(
+            (data + NOPE_DIM).to(tl.pointer_type(tl.bfloat16))[:, None]
+            + tl.arange(0, 64)[None, :],
+            valid[:, None],
+            other=0.0,
+        )
+        scales = tl.load(
+            (row_p + TOKEN_BYTES * page_size + sl_off * SCALE_BYTES).to(
+                tl.pointer_type(tl.int64)
+            ),
+            valid,
+            other=0,
+        )
+        tl.store(kv_shared, _dequant(raw, rope, scales))
+        k = tl.load(kv_shared)
+        s = tl.dot(tl.load(q_shared), tl.trans(k)) * scale_log2
+        s = tl.where(valid[None, :], s, float("-inf"))
+        m_new = tl.maximum(m_i, tl.max(s, 1))
+        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
+        p = tl.exp2(s - m_safe[:, None])
+        alpha = tl.exp2(m_i - m_safe)
+        l_i = l_i * alpha + tl.sum(p, 1)
+        tl.store(p_shared, p.to(tl.bfloat16))
+        acc = acc * alpha[:, None] + tl.dot(tl.load(p_shared), tl.load(kv_shared))
+        m_i = m_new
+
+    nonempty = l_i > 0
+    result = acc * tl.where(nonempty, 1.0 / l_i, 0.0)[:, None]
+    log2_sum = tl.where(nonempty, m_i + tl.log2(l_i), float("-inf"))
+    if slot < 0:
+        natural = tl.where(nonempty, log2_sum * LN2, float("inf"))
+        if HAS_SINK:
+            result *= sink_factor(sink, h, natural)[:, None]
+        tl.store(lse + b.to(tl.int64) * 128 + h, natural)
+        out_ptrs = out + b.to(tl.int64) * 128 * HEAD_DIM + rows
+    else:
+        tl.store(partial_lse + slot.to(tl.int64) * 128 + h, log2_sum)
+        out_ptrs = partial_bf16 + slot.to(tl.int64) * 128 * HEAD_DIM + rows
+    tl.store(out_ptrs, result.to(tl.bfloat16))
+
+
 def _cache_supported(cache):
     page = cache.shape[1]
     return (
@@ -445,13 +619,80 @@ def sparse_decode_model1_thead(
     which assumes the lengths in topk_length have not changed since."""
     batch = q.shape[0]
     total_heads = q.shape[2]
-    head_groups = total_heads // HEADS.value
-    parts = max(1, PARTS // head_groups)
     has_extra = extra_kv is not None
     kv = kv.view(torch.uint8)
     extra_cache = extra_kv.view(torch.uint8) if has_extra else kv
     extra_indices = extra_indices if has_extra else indices
     extra_lengths = extra_topk_length if has_extra else topk_length
+    sink = attn_sink if attn_sink is not None else lse
+
+    if total_heads == 128:
+        max_tiles = indices.shape[-1] // BLOCK_N.value + (
+            extra_indices.shape[-1] // BLOCK_N.value if has_extra else 0
+        )
+        rem = batch % PARTS
+        # Only split tail requests when there are enough tiles to amortize combine.
+        if rem != 0 and (batch < PARTS or max_tiles >= 8):
+            k_tail = choose_tail_splits(rem, max_tiles, PARTS)
+        else:
+            k_tail = 1
+        n_full = batch if k_tail == 1 else (batch - rem)
+        rem_use = batch - n_full
+        if rem_use > 0:
+            part_out, part_lse = get_partial_bf16_scratch(
+                q.device, rem_use * k_tail, 128
+            )
+        else:
+            part_out, part_lse = out, lse
+        _attention_bh128_flat[(n_full + rem_use * k_tail,)](
+            q,
+            kv,
+            kv.stride(0),
+            indices,
+            topk_length,
+            extra_cache,
+            extra_cache.stride(0),
+            extra_indices,
+            extra_lengths,
+            part_out,
+            part_lse,
+            out,
+            lse,
+            sink,
+            sm_scale * LOG2E,
+            indices.shape[-1],
+            kv.shape[1].bit_length() - 1,
+            has_extra,
+            extra_indices.shape[-1],
+            extra_cache.shape[1].bit_length() - 1,
+            n_full,
+            k_tail,
+            attn_sink is not None,
+            num_warps=16,
+            num_stages=1,
+        )
+        if rem_use > 0:
+            combine_bf16_flat[(rem_use, 128 // 4)](
+                part_out,
+                part_lse,
+                sink,
+                out,
+                lse,
+                128 * HEAD_DIM.value,
+                HEAD_DIM.value,
+                128,
+                1,
+                n_full,
+                k_tail,
+                128,
+                attn_sink is not None,
+                4,
+                num_warps=COMBINE_WARPS,
+            )
+        return
+
+    head_groups = total_heads // HEADS.value
+    parts = max(1, PARTS // head_groups)
     # The schedule balances tiles over partitions by the lengths in
     # topk_length, so it holds for exactly the lengths it was computed from. It
     # is computed on the first call with a given sched_meta and reused after
@@ -478,7 +719,6 @@ def sparse_decode_model1_thead(
     )
     # Each partition writes at most two split boundary requests (first/last).
     partial, partial_lse = get_partial_scratch(q.device, 2 * parts, total_heads)
-    sink = attn_sink if attn_sink is not None else lse
     _attention[(parts * head_groups,)](
         q,
         kv,
