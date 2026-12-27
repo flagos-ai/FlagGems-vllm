@@ -684,33 +684,32 @@ def _ascend_gdn_baseline_l2norm(x, eps=1e-6):
 
 @lru_cache(maxsize=1)
 def ascend_gdn_native_runtime():
-    """Load Ascend's native GDN kernels (CANN torch_npu ops, or standalone fla_npu)."""
+    """Load Ascend's native GDN kernels (fla_npu when installed, else CANN torch_npu)."""
     import torch_npu
     from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
     from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
     torch_npu.npu.set_compile_mode(jit_compile=False)
     init_device_properties_triton()
-    if os.environ.get("VLLM_PLUGINS") == "":
-        try:
-            from fla_npu.ops.ascendc import (
-                chunk_gated_delta_rule_fwd,
-                recurrent_gated_delta_rule,
-            )
-            from vllm_ascend.ops.gdn_attn_builder import (
-                _build_non_spec_chunked_prefill_metadata,
-            )
+    try:
+        from fla_npu.ops.ascendc import (
+            chunk_gated_delta_rule_fwd,
+            recurrent_gated_delta_rule,
+        )
+        from vllm_ascend.ops.gdn_attn_builder import (
+            _build_non_spec_chunked_prefill_metadata,
+        )
 
-            return (
-                "fla_npu",
-                chunk_gated_delta_rule_fwd,
-                _ascend_gdn_baseline_l2norm,
-                fused_gdn_gating_patch,
-                _build_non_spec_chunked_prefill_metadata,
-                recurrent_gated_delta_rule,
-            )
-        except ImportError:
-            pass
+        return (
+            "fla_npu",
+            chunk_gated_delta_rule_fwd,
+            _ascend_gdn_baseline_l2norm,
+            fused_gdn_gating_patch,
+            _build_non_spec_chunked_prefill_metadata,
+            recurrent_gated_delta_rule,
+        )
+    except ImportError:
+        pass
     try:
         chunk_op = torch_npu.npu_chunk_gated_delta_rule
     except AttributeError:
@@ -735,7 +734,7 @@ def ascend_gdn_native_runtime():
 
 def prepare_ascend_gdn_decode_baseline(reference):
     """Native Ascend BF16 activations / FP32 state, including gating and QK norm."""
-    _, _, normalize_qk, gating, _, recurrent = ascend_gdn_native_runtime()
+    backend, _, normalize_qk, gating, _, recurrent = ascend_gdn_native_runtime()
     if recurrent is None:
         raise RuntimeError(
             "Ascend GDN decode baseline requires torch_npu.npu_recurrent_gated_delta_rule or fla_npu"
@@ -759,7 +758,12 @@ def prepare_ascend_gdn_decode_baseline(reference):
         query, key, value = (tensor.to(torch.bfloat16) for tensor in mixed)
         tokens = query.shape[1]
         value = value.squeeze(0)
-    lengths = torch.tensor([0] + [1] * tokens, device=query.device, dtype=torch.int32)
+    if backend == "fla_npu":
+        lengths = torch.tensor(
+            [0] + [1] * tokens, device=query.device, dtype=torch.int32
+        )
+    else:
+        lengths = torch.ones(tokens, device=query.device, dtype=torch.int32)
     indices = indices.to(torch.int32)
 
     def _run():
@@ -775,8 +779,8 @@ def prepare_ascend_gdn_decode_baseline(reference):
             k_norm.squeeze(0),
             value.contiguous(),
             state,
-            beta=beta.squeeze(0),
-            g=gate.squeeze(0),
+            beta=beta.squeeze(0).to(value.dtype),
+            g=gate.squeeze(0).to(torch.float32),
             scale=scale,
             actual_seq_lengths=lengths,
             ssm_state_indices=indices,
