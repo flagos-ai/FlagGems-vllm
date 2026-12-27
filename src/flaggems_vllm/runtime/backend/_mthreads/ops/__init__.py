@@ -18,6 +18,9 @@ from flaggems_vllm.runtime.backend._mthreads.FLA.chunk_kda_intra_token_parallel 
 from flaggems_vllm.runtime.backend._mthreads.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.chunk_gla_fwd_o_gk import (
+    chunk_gla_fwd_o_gk,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.compress_norm_mrope import (
     qwen4_compress_norm_mrope_store_groups,
 )
@@ -101,6 +104,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.ihc_pre import ihc_pre, triton_ihc_pre
+from flaggems_vllm.runtime.backend._mthreads.ops.insert_context_kv import (
+    insert_context_kv,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.lightning_attention import (
     lightning_attention,
 )
@@ -217,6 +223,7 @@ __all__ = [
     "apply_rotary_pos_emb",
     "build_flashinfer_mixed_sparse_indices",
     "chunk_gated_delta_rule_w8a16_fp8",
+    "chunk_gla_fwd_o_gk",
     "chunk_kda_fwd_intra_token_parallel",
     "compute_topk_scores",
     "cooperative_topk",
@@ -259,6 +266,7 @@ __all__ = [
     "hc_gate_mix",
     "hc_silu",
     "ihc_pre",
+    "insert_context_kv",
     "lightning_attention",
     "linear_decode_forward",
     "mamba_mixer",
