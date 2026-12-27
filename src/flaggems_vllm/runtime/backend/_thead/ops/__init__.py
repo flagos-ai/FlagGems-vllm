@@ -27,6 +27,9 @@ from flaggems_vllm.runtime.backend._thead.FLA.fused_sigmoid_gating_delta_rule_up
 from flaggems_vllm.runtime.backend._thead.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
 )
+from flaggems_vllm.runtime.backend._thead.ops.chunk_gla_fwd_o_gk import (
+    chunk_gla_fwd_o_gk,
+)
 from flaggems_vllm.runtime.backend._thead.ops.cooperative_topk import cooperative_topk
 from flaggems_vllm.runtime.backend._thead.ops.deep_gemm_fp8_o_proj import (
     deep_gemm_fp8_o_proj,
@@ -89,6 +92,7 @@ from flaggems_vllm.runtime.backend._thead.ops.indexer_k_quant_and_cache import (
 from flaggems_vllm.runtime.backend._thead.ops.input_batch import (
     get_num_sampled_and_rejected,
 )
+from flaggems_vllm.runtime.backend._thead.ops.insert_context_kv import insert_context_kv
 from flaggems_vllm.runtime.backend._thead.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._thead.ops.lightning_attention import (
     lightning_attention,
@@ -150,6 +154,7 @@ from flaggems_vllm.runtime.backend._thead.ops.w8a8_block_matmul import w8a8_bloc
 __all__ = [
     "build_flashinfer_mixed_sparse_indices",
     "chunk_gated_delta_rule_w8a16_int8",
+    "chunk_gla_fwd_o_gk",
     "cooperative_topk",
     "deep_gemm_fp8_o_proj",
     "dsv41_o_proj",
@@ -184,6 +189,7 @@ __all__ = [
     "hc_gate_mix",
     "hc_silu",
     "indexer_k_quant_and_cache",
+    "insert_context_kv",
     "int8_einsum",
     "lightning_attention",
     "linear_decode_forward",

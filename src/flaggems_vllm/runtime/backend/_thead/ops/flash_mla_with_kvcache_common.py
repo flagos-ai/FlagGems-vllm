@@ -43,8 +43,11 @@ __all__ = [
     "LN2",
     "LOG2E",
     "PARTS",
+    "choose_tail_splits",
     "combine",
+    "combine_bf16_flat",
     "get_or_build_schedule",
+    "get_partial_bf16_scratch",
     "get_partial_scratch",
     "sink_factor",
 ]
@@ -62,7 +65,74 @@ COMBINE_WARPS = 4
 # outputs/LSE. Bypassed during CUDA graph capture so each captured graph owns
 # private buffers; bounded to avoid unbounded stream-key growth.
 _SCRATCH_POOL: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+_BF16_SCRATCH_POOL: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 _MAX_SCRATCH_ENTRIES = 16
+
+
+def choose_tail_splits(rem: int, max_tiles: int, conc_slots: int = PARTS) -> int:
+    """Choose wave-tail split factor k_tail so rem * k_tail fills conc_slots waves."""
+    if rem <= 0 or max_tiles < 2:
+        return 1
+    if conc_slots % rem == 0:
+        cand = conc_slots // rem
+    elif (2 * conc_slots) % rem == 0:
+        cand = (2 * conc_slots) // rem
+    elif (3 * conc_slots) % rem == 0:
+        cand = (3 * conc_slots) // rem
+    else:
+        cand = (conc_slots + rem - 1) // rem
+    return max(1, min(cand, max_tiles, 8))
+
+
+@triton.jit
+def combine_bf16_flat(
+    part_out,
+    part_lse,
+    sink,
+    out,
+    lse,
+    o_s0,
+    o_s2,
+    lse_s0,
+    lse_s1,
+    N_FULL: tl.constexpr,
+    K_TAIL: tl.constexpr,
+    TOTAL_HEADS: tl.constexpr,
+    HAS_SINK: tl.constexpr,
+    GROUP: tl.constexpr,
+):
+    """Merge K_TAIL BF16 partial splits for tail requests N_FULL .. N_FULL + rem - 1."""
+    rem_idx = tl.program_id(0)
+    b = N_FULL + rem_idx
+    h = tl.program_id(1) * GROUP + tl.arange(0, GROUP)
+    d = tl.arange(0, HEAD_DIM)
+    p_rows = h[:, None].to(tl.int64) * HEAD_DIM + d[None, :]
+    maximum = tl.full((GROUP,), float("-inf"), tl.float32)
+    denominator = tl.zeros((GROUP,), tl.float32)
+    result = tl.zeros((GROUP, HEAD_DIM), tl.float32)
+    for k in range(K_TAIL):
+        slot = rem_idx * K_TAIL + k
+        value = tl.load(part_lse + slot.to(tl.int64) * TOTAL_HEADS + h)
+        new_maximum = tl.maximum(maximum, value)
+        safe = tl.where(new_maximum == float("-inf"), 0.0, new_maximum)
+        alpha = tl.exp2(maximum - safe)
+        weight = tl.exp2(value - safe)
+        part_val = tl.load(
+            part_out + slot.to(tl.int64) * TOTAL_HEADS * HEAD_DIM + p_rows
+        ).to(tl.float32)
+        result = result * alpha[:, None] + part_val * weight[:, None]
+        denominator = denominator * alpha + weight
+        maximum = new_maximum
+    valid = denominator > 0.0
+    natural = tl.where(valid, (tl.log2(denominator) + maximum) * LN2, float("inf"))
+    factor = tl.where(valid, 1.0 / denominator, 0.0)
+    if HAS_SINK:
+        factor *= sink_factor(sink, h, natural)
+    tl.store(
+        out + b.to(tl.int64) * o_s0 + h[:, None].to(tl.int64) * o_s2 + d[None, :],
+        (result * factor[:, None]).to(tl.bfloat16),
+    )
+    tl.store(lse + b.to(tl.int64) * lse_s0 + h.to(tl.int64) * lse_s1, natural)
 
 
 @triton.jit
@@ -252,6 +322,46 @@ def get_partial_scratch(
         lse_buf = torch.empty((cap,), dtype=torch.float32, device=device)
         entry = (partial_buf, lse_buf)
         _SCRATCH_POOL[key] = entry
+    partial_buf, lse_buf = entry
+    return (
+        partial_buf[: need_lse * HEAD_DIM.value].view(
+            slots, total_heads, HEAD_DIM.value
+        ),
+        lse_buf[:need_lse].view(slots, total_heads),
+    )
+
+
+def get_partial_bf16_scratch(
+    device: torch.device, slots: int, total_heads: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return reusable BF16 partial output + FP32 partial LSE scratch buffers."""
+    if torch.cuda.is_current_stream_capturing():
+        return (
+            torch.empty(
+                (slots, total_heads, HEAD_DIM.value),
+                dtype=torch.bfloat16,
+                device=device,
+            ),
+            torch.empty((slots, total_heads), dtype=torch.float32, device=device),
+        )
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream_ptr = torch.cuda.current_stream(dev_idx).cuda_stream
+    key = (dev_idx, stream_ptr)
+    need_lse = slots * total_heads
+    entry = _BF16_SCRATCH_POOL.get(key)
+    if entry is None or entry[1].numel() < need_lse:
+        if (
+            key not in _BF16_SCRATCH_POOL
+            and len(_BF16_SCRATCH_POOL) >= _MAX_SCRATCH_ENTRIES
+        ):
+            _BF16_SCRATCH_POOL.pop(next(iter(_BF16_SCRATCH_POOL)))
+        cap = max(need_lse, 3 * PARTS * 128)
+        partial_buf = torch.empty(
+            (cap * HEAD_DIM.value,), dtype=torch.bfloat16, device=device
+        )
+        lse_buf = torch.empty((cap,), dtype=torch.float32, device=device)
+        entry = (partial_buf, lse_buf)
+        _BF16_SCRATCH_POOL[key] = entry
     partial_buf, lse_buf = entry
     return (
         partial_buf[: need_lse * HEAD_DIM.value].view(

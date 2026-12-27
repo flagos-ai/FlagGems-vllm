@@ -28,6 +28,8 @@ Backend overrides live under:
   - ``flaggems_vllm.runtime.backend._ascend.ops.chunk_gla_fwd_o_gk``
   - ``flaggems_vllm.runtime.backend._hygon.ops.chunk_gla_fwd_o_gk``
   - ``flaggems_vllm.runtime.backend._metax.ops.chunk_gla_fwd_o_gk``
+  - ``flaggems_vllm.runtime.backend._mthreads.ops.chunk_gla_fwd_o_gk``
+  - ``flaggems_vllm.runtime.backend._thead.ops.chunk_gla_fwd_o_gk``
 """
 
 import logging

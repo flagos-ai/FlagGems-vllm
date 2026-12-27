@@ -116,6 +116,7 @@ from flaggems_vllm.runtime.backend._metax.ops.hc_split_sinkhorn import hc_split_
 from flaggems_vllm.runtime.backend._metax.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
+from flaggems_vllm.runtime.backend._metax.ops.insert_context_kv import insert_context_kv
 from flaggems_vllm.runtime.backend._metax.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._metax.ops.lightning_attention import (
     lightning_attention,
@@ -127,6 +128,7 @@ from flaggems_vllm.runtime.backend._metax.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._metax.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._metax.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._metax.ops.matmul_persistent import matmul_persistent
+from flaggems_vllm.runtime.backend._metax.ops.megamhc import mega_mhc, mega_mhc_prepare
 from flaggems_vllm.runtime.backend._metax.ops.megapreattention import megapreattention
 from flaggems_vllm.runtime.backend._metax.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._metax.ops.mhc_shifted_post_pre import (
@@ -224,12 +226,15 @@ __all__ = [
     "hc_gate_mix",
     "hc_silu",
     "hc_split_sinkhorn",
+    "insert_context_kv",
     "int8_einsum",
     "lightning_attention",
     "linear_decode_forward",
     "mamba_mixer",
     "marlin_gemm",
     "matmul_persistent",
+    "mega_mhc",
+    "mega_mhc_prepare",
     "megapreattention",
     "mhc_pre_broadcast",
     "mhc_shifted_post_pre",
