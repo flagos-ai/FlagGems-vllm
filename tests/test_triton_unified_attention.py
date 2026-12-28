@@ -291,8 +291,12 @@ def test_mthreads_pipeline_option_guards(monkeypatch):
     """MThreads skips H20-specific decode 5-stage and sync-index heuristics."""
     import importlib
 
-    sparse_attention = importlib.import_module("flaggems_vllm.ops.sparse_attention")
-    tua = importlib.import_module("flaggems_vllm.ops.triton_unified_attention")
+    sparse_attention = importlib.import_module(  # noqa: flaggems_vllm_dispatch
+        "flaggems_vllm.ops.sparse_attention"
+    )
+    tua = importlib.import_module(  # noqa: flaggems_vllm_dispatch
+        "flaggems_vllm.ops.triton_unified_attention"
+    )
 
     monkeypatch.setattr(tua.runtime.device, "vendor_name", "mthreads")
     assert tua._is_mthreads() is True

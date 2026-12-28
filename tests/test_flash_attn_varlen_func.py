@@ -822,7 +822,7 @@ def test_paged_kv_pipeline_thead_prefill_head_dim_rule(monkeypatch):
 @pytest.mark.flash_attn_varlen_func
 def test_paged_kv_pipeline_mthreads_rule(monkeypatch):
     """MThreads caps decode at <=3 stages and keeps 5 stages for 64-row prefill."""
-    from flaggems_vllm.ops import flash_api
+    from flaggems_vllm.ops import flash_api  # noqa: flaggems_vllm_dispatch
 
     monkeypatch.setattr(flash_api.flaggems_vllm, "vendor_name", "mthreads")
     assert flash_api.paged_kv_pipeline_config(3, 16, 128, 8, 60, 64) == {
