@@ -1861,6 +1861,19 @@ ops:
     - Attention
   stages:
     - alpha: '5.4'
+- id: gather_nvfp4_index_k_fp8
+  description: |
+    Gathers MiniMax M3 index keys from paged NVFP4 cache storage and
+    dequantizes them directly into an FP8 E4M3FN output buffer.
+  for:
+  - vllm.models.minimax_m3.nvidia.ops.gather_nvfp4_index_k.minimax_m3_gather_nvfp4_index_k_fp8
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - beta: '0.4'
 - id: gather_sampler_output
   description: Pack and restore batch-sharded tokens, counts, and logprobs around
     vLLM all-gather.

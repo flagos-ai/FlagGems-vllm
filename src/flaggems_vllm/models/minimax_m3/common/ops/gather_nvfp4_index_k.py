@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Gather MiniMax M3 NVFP4 index keys and dequantize directly into FP8."""
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
@@ -9,6 +11,8 @@ import triton.language as tl
 from flaggems_vllm.ops.fp8_storage import decode_e4m3fn, encode_e4m3fn
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils.device_info import kernel_supports_fp8_e4m3
+
+logger = logging.getLogger(__name__)
 
 _TILES_PER_PAGE = 8
 
@@ -90,6 +94,7 @@ def gather_nvfp4_index_k_fp8(
     Each uint8 [128, 72] page packs low-nibble-first E2M1 codes followed by
     one E4M3FN scale per 16 values. Unselected output pages remain unchanged.
     """
+    logger.debug("GEMS GATHER_NVFP4_INDEX_K_FP8")
     if kv_cache.shape[1:] != (128, 72) or kv_cache.dtype != torch.uint8:
         raise ValueError("kv_cache must be uint8 [blocks, 128, 72]")
     if kv_cache.stride()[1:] != (72, 1):

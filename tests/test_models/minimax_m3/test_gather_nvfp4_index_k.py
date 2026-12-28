@@ -1,12 +1,13 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+import inspect
+
 import pytest
 import torch
 
 from flaggems_vllm import device
 from flaggems_vllm.models.minimax_m3 import gather_nvfp4_index_k_fp8
-from flaggems_vllm.models.minimax_m3.common.ops import gather_nvfp4_index_k as gather
 
 
 def _reference(cache):
@@ -30,7 +31,9 @@ def _indices(values):
 @pytest.mark.parametrize("software", [False, True])
 def test_all_code_scale_pairs(monkeypatch, software):
     if software:
-        monkeypatch.setattr(gather, "kernel_supports_fp8_e4m3", lambda: False)
+        module = inspect.getmodule(gather_nvfp4_index_k_fp8)
+        assert module is not None
+        monkeypatch.setattr(module, "kernel_supports_fp8_e4m3", lambda: False)
     # Every group contains all 16 E2M1 codes, including both signed zeros.
     raw = torch.empty(9216, dtype=torch.uint8)
     raw[:8192] = torch.arange(8).mul(34).add(16).repeat(1024)
