@@ -78,6 +78,8 @@ print(ops[:10])  # First 10 operators
 > PyTorch operator replacement: callers still invoke the exported
 > `flaggems_vllm.<op>()` wrapper, which selects the implementation for the
 > active backend.
+> For these operators, package initialization binds the backend implementation
+> while preserving the shared wrapper and custom-op boundary.
 >
 > PyTorch dispatch registration for general operators is handled by the underlying FlagGems dependency. Simply call `flag_gems.enable()` to initialize the general operator foundation:
 >

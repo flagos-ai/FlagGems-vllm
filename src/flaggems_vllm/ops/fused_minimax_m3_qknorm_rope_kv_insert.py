@@ -9,14 +9,13 @@ uses no vLLM compiled extension and does not quantize query tensors.
 
 import logging
 from contextlib import nullcontext
-from functools import lru_cache
 
 import torch
 import triton
 import triton.language as tl
 
 from flaggems_vllm.runtime import device, torch_device_fn
-from flaggems_vllm.runtime.backend import SpecOpRegistrar
+from flaggems_vllm.runtime.backend import register_op_wrapper
 from flaggems_vllm.utils import libentry
 from flaggems_vllm.utils.fp8_encode import fp8_e4m3fn_bits
 
@@ -520,17 +519,6 @@ def _launch_minimax_m3(
         )
 
 
-_BACKEND_LAUNCHER_NAME = "_launch_fused_minimax_m3_qknorm_rope_kv_insert"
-
-
-@lru_cache(maxsize=1)
-def _get_minimax_m3_launcher():
-    """Resolve the vendor implementation through the repository registry."""
-    registry = {_BACKEND_LAUNCHER_NAME: _launch_minimax_m3}
-    SpecOpRegistrar(registry=registry, vendor=device.vendor_name).apply()
-    return registry[_BACKEND_LAUNCHER_NAME]
-
-
 def _fused_minimax_m3_op(
     qkv: torch.Tensor,
     q_norm_weight: torch.Tensor,
@@ -553,7 +541,7 @@ def _fused_minimax_m3_op(
     index_q_out: torch.Tensor | None,
     kv_cache_dtype: str,
 ) -> None:
-    return _get_minimax_m3_launcher()(
+    return _minimax_m3_impl.implementation(
         qkv,
         q_norm_weight,
         k_norm_weight,
@@ -631,6 +619,11 @@ def fused_minimax_m3_qknorm_rope_kv_insert(
         index_q_out,
         kv_cache_dtype,
     )
+
+
+_minimax_m3_impl = register_op_wrapper(
+    fused_minimax_m3_qknorm_rope_kv_insert, _launch_minimax_m3
+)
 
 
 __all__ = ["fused_minimax_m3_qknorm_rope_kv_insert"]

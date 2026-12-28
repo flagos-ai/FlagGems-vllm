@@ -76,6 +76,7 @@ print(ops[:10])  # 前 10 个算子
 > 部分融合算子可能在内部使用 `torch.library.custom_op`，为编译追踪和原地
 > 修改元数据提供边界。这不代表将通用 PyTorch 算子替换注册到 dispatcher；
 > 调用方仍使用导出的 `flaggems_vllm.<op>()` wrapper，由它选择当前后端实现。
+> 这类算子在包初始化期间绑定后端实现，公共 wrapper 和 custom-op 边界保持不变。
 >
 > 通用基础算子的 PyTorch 动态分发由底层依赖的 FlagGems 负责。在调用 FlagGems-vllm 算子前，只需调用 `flag_gems.enable()` 激活通用算子底座即可：
 >

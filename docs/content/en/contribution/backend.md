@@ -196,41 +196,51 @@ See benchmark results in `benchmark_results.json`.
 
 ## Compiler Support
 
-### Vendor launchers for a `torch.library.custom_op`
+### Backend implementations behind a shared `torch.library.custom_op`
 
 Some fused vLLM operators need a PyTorch custom-op boundary so `torch.compile`
-can represent their mutation and use a fake implementation. Keep that boundary
-in the shared operator module and register its fully qualified name only once.
-Do not register the same `namespace::operator` again in a vendor module:
-PyTorch custom-op registrations are process-global, while backend module
-selection only replaces Python function bindings.
+can represent their mutation and use a fake implementation. Keep the schema,
+mutation declaration, fake implementation, and public wrapper in the shared
+operator module. Register each fully qualified `namespace::operator` only once;
+backend selection replaces Python implementations, not PyTorch registrations.
 
-Put the shared implementation and a private launcher name in the registrar's
-working map. The shared implementation uses `SpecOpRegistrar` to resolve that
-launcher, and the custom-op implementation calls the resolved launcher:
+Use `register_op_wrapper` in the shared module to associate the public wrapper
+with an implementation slot. Call it after defining the wrapper, before package
+initialization applies backend overrides:
 
 ```python
-LAUNCHER_NAME = "_launch_my_fused_op"
+import torch
 
-@lru_cache(maxsize=1)
-def get_launcher():
-    registry = {LAUNCHER_NAME: launch_generic}
-    SpecOpRegistrar(registry, vendor=device.vendor_name).apply()
-    return registry[LAUNCHER_NAME]
+from flaggems_vllm.runtime.backend import register_op_wrapper
 
-def custom_op_impl(x: torch.Tensor) -> None:
-    get_launcher()(x)
+# launch_generic implements the operator without calling the public wrapper.
 
-registered_op = torch.library.custom_op(
-    "flaggems_vllm::my_fused_op", custom_op_impl, mutates_args=("x",)
-)
+@torch.library.custom_op("flaggems_vllm::my_fused_op", mutates_args=("x",))
+def _custom_op(x: torch.Tensor) -> None:
+    _implementation.implementation(x)
+
+@_custom_op.register_fake
+def _fake(x):
+    return None
+
+def my_fused_op(x):
+    return _custom_op(x)
+
+_implementation = register_op_wrapper(my_fused_op, launch_generic)
 ```
 
-The vendor `ops/__init__.py` imports its launcher under the same private name.
-The registrar can then replace the generic launcher without creating another
-PyTorch schema or fake implementation. Keep the user-facing wrapper in the
-shared module and export it through the normal FlagGems-vllm exports. Test the
-selected backend launcher, fake/compile behavior, and mutation declaration.
+A backend exports its normal `my_fused_op` function through `ops/__init__.py` and
+`__all__`, just like other operators. Its function performs the computation
+without registering another custom op or calling the shared wrapper. No private
+`_launch_*` export is needed. `SpecOpRegistrar` updates the implementation slot
+while preserving the public wrapper and the existing vendor, architecture, and
+compiler override order. Without an override, the generic implementation stays
+selected. Other operators retain the normal Python function replacement behavior.
+
+Callers continue using `flaggems_vllm.my_fused_op(...)`. Backend selection occurs
+during package initialization; there is no extra backend scan on each call.
+Test wrapper preservation, backend selection, override precedence, fake/compile
+behavior, and mutation declarations.
 
 ### OpenAI Triton
 

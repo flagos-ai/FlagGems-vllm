@@ -151,37 +151,46 @@ Runner 部署与信任模型详见 `.github/MULTI_BACKEND_CI.md`。
 
 ## 编译器选择
 
-### `torch.library.custom_op` 的厂商 launcher
+### 公共 `torch.library.custom_op` 的后端实现
 
 部分 vLLM 融合算子需要 PyTorch custom-op 边界，以便 `torch.compile` 表示
-算子副作用并使用 fake 实现。注册应放在公共算子模块中；同一个完整名称
-`namespace::operator` 只注册一次。不要在厂商模块重复注册相同名称：
-PyTorch custom-op 注册是进程级的，而后端模块选择只会替换 Python 函数绑定。
+算子副作用并使用 fake 实现。schema、mutation 声明、fake 实现和公共 wrapper
+应保留在公共算子模块中；同一完整名称 `namespace::operator` 只注册一次。
+后端派发替换 Python 实现，不重复注册 PyTorch 算子。
 
-公共模块保留 custom-op schema、fake 实现和用户调用的 wrapper。内部实现通过
-`SpecOpRegistrar` 从公共 launcher 开始解析，并允许厂商模块覆盖同名私有
-launcher：
+公共模块通过 `register_op_wrapper` 为公共 wrapper 关联一个实现槽。应在定义
+wrapper 后、包初始化执行后端覆盖前调用：
 
 ```python
-LAUNCHER_NAME = "_launch_my_fused_op"
+import torch
 
-@lru_cache(maxsize=1)
-def get_launcher():
-    registry = {LAUNCHER_NAME: launch_generic}
-    SpecOpRegistrar(registry, vendor=device.vendor_name).apply()
-    return registry[LAUNCHER_NAME]
+from flaggems_vllm.runtime.backend import register_op_wrapper
 
-def custom_op_impl(x: torch.Tensor) -> None:
-    get_launcher()(x)
+# launch_generic 直接实现计算，不调用公共 wrapper。
 
-registered_op = torch.library.custom_op(
-    "flaggems_vllm::my_fused_op", custom_op_impl, mutates_args=("x",)
-)
+@torch.library.custom_op("flaggems_vllm::my_fused_op", mutates_args=("x",))
+def _custom_op(x: torch.Tensor) -> None:
+    _implementation.implementation(x)
+
+@_custom_op.register_fake
+def _fake(x):
+    return None
+
+def my_fused_op(x):
+    return _custom_op(x)
+
+_implementation = register_op_wrapper(my_fused_op, launch_generic)
 ```
 
-厂商 `ops/__init__.py` 以相同私有名称导入对应 launcher。仓库 registrar
-随后会替换公共 launcher，无需重复创建 PyTorch schema 或 fake 实现。测试应
-覆盖目标后端选择、fake/compile 行为和 mutation 声明。
+后端与普通算子一样，在 `ops/__init__.py` 和 `__all__` 中导出同名
+`my_fused_op` 函数。该函数直接实现计算，不注册 custom-op，也不回调公共
+wrapper，无需增加私有 `_launch_*` 导出。`SpecOpRegistrar` 仅更新实现槽，
+保留公共 wrapper，并沿用厂商、架构、编译器的覆盖顺序。后端没有覆盖时，
+继续使用公共实现。其他算子的 Python 函数替换方式保持一致。
+
+用户仍通过 `flaggems_vllm.my_fused_op(...)` 调用。后端选择在包初始化期间
+完成，每次调用无需再次扫描后端。测试应覆盖 wrapper 保留、后端选择、覆盖
+优先级、fake/compile 行为和 mutation 声明。
 
 - **Triton 原生编译器**：主要支持 NVIDIA 与 AMD ROCm；
 - **FlagTree 统一编译器**：面向广大国产芯片，通过多后端统一中间表示生成芯片目标代码。

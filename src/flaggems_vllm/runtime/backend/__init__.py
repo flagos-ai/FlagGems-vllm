@@ -255,6 +255,25 @@ class BackendArchEvent(BackendEventBase):
         return arch_specialized_ops
 
 
+class _OpImplementation:
+    def __init__(self, implementation):
+        self.implementation = implementation
+
+
+def register_op_wrapper(wrapper, default_impl):
+    """Preserve a public wrapper while the registrar replaces its implementation.
+
+    Call once in the shared operator module, after defining the wrapper. The
+    returned slot starts with the generic implementation. Vendor, architecture,
+    and compiler overrides keep using the public operator name.
+    """
+    if hasattr(wrapper, "_flaggems_op_impl"):
+        raise ValueError(f"Operator wrapper already registered: {wrapper.__name__}")
+    slot = _OpImplementation(default_impl)
+    wrapper._flaggems_op_impl = slot
+    return slot
+
+
 class SpecOpRegistrar:
     def __init__(self, registry, vendor=None):
         self._globals = registry
@@ -268,7 +287,15 @@ class SpecOpRegistrar:
                 continue
             operators = event.get_ops(vendor)
             for fn_name, fn in operators:
-                self._globals[fn_name] = fn
+                current = self._globals.get(fn_name)
+                slot = getattr(current, "_flaggems_op_impl", None)
+                if isinstance(slot, _OpImplementation):
+                    # Re-exporting the public wrapper must not bind it as its
+                    # own implementation and recurse through the custom op.
+                    if fn is not current:
+                        slot.implementation = fn
+                else:
+                    self._globals[fn_name] = fn
 
     def _get_specific_events(self):
         return (_state, BackendArchEvent(), TritonVersionEvent())

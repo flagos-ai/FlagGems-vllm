@@ -280,7 +280,7 @@ def _int32_index_view(tensor):
     return view
 
 
-def _launch_fused_minimax_m3_qknorm_rope_kv_insert(
+def fused_minimax_m3_qknorm_rope_kv_insert(
     qkv: torch.Tensor,
     q_norm_weight: torch.Tensor,
     k_norm_weight: torch.Tensor,
@@ -290,19 +290,20 @@ def _launch_fused_minimax_m3_qknorm_rope_kv_insert(
     num_kv_heads: int,
     rotary_dim: int,
     eps: float,
-    index_q_norm_weight: torch.Tensor | None,
-    index_k_norm_weight: torch.Tensor | None,
-    num_index_heads: int,
-    slot_mapping: torch.Tensor | None,
-    index_slot_mapping: torch.Tensor | None,
-    kv_cache: torch.Tensor | None,
-    index_cache: torch.Tensor | None,
-    block_size: int,
-    q_out: torch.Tensor | None,
-    index_q_out: torch.Tensor | None,
-    kv_cache_dtype: str,
+    index_q_norm_weight: torch.Tensor | None = None,
+    index_k_norm_weight: torch.Tensor | None = None,
+    num_index_heads: int = 0,
+    slot_mapping: torch.Tensor | None = None,
+    index_slot_mapping: torch.Tensor | None = None,
+    kv_cache: torch.Tensor | None = None,
+    index_cache: torch.Tensor | None = None,
+    block_size: int = 0,
+    q_out: torch.Tensor | None = None,
+    index_q_out: torch.Tensor | None = None,
+    kv_cache_dtype: str = "auto",
 ) -> None:
     """Same mutation/gather contract as vLLM's MiniMax M3 fused wrapper."""
+    logger.debug("GEMS_ENFLAME FUSED_MINIMAX_M3_QKNORM_ROPE_KV_INSERT")
     # GCU: torch_gcu remaps device="cuda" to the "gcu" device type.
     if qkv.device.type not in ("cuda", "gcu") or qkv.dtype != torch.bfloat16:
         raise NotImplementedError("M3 cache writer requires CUDA BF16 QKV")
@@ -491,6 +492,9 @@ def _launch_fused_minimax_m3_qknorm_rope_kv_insert(
             num_warps=1,
             enable_fp_fusion=False,
         )
+
+
+__all__ = ["fused_minimax_m3_qknorm_rope_kv_insert"]
 
 
 # ----------------------------------------------------------------------------
