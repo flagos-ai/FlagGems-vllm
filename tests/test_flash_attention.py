@@ -923,3 +923,18 @@ def test_splitkv_mha_output_layout(monkeypatch, layout, dtype):
     )
     assert result[0].data_ptr() == out.data_ptr()
     assert_no_stray_writes(backing, occupied)
+
+
+@pytest.mark.sparse_attn_triton
+def test_sparse_attn_mthreads_pipeline_guard(monkeypatch):
+    """MThreads keeps default index prefetch instead of H20's sync-index rule."""
+    import importlib
+
+    sparse_attention = importlib.import_module(  # noqa: flaggems_vllm_dispatch
+        "flaggems_vllm.ops.sparse_attention"
+    )
+    monkeypatch.setattr(sparse_attention.runtime.device, "vendor_name", "mthreads")
+    monkeypatch.setattr(
+        sparse_attention, "pipeline_options", lambda **options: dict(options)
+    )
+    assert sparse_attention._pipeline_launch_options(32, 16, 2048, "cpu") == {}
