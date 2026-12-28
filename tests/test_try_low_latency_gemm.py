@@ -200,7 +200,9 @@ def test_padded_activation_rows_are_served():
     out = OP(x, weight)
 
     assert out is not None
-    ref = x.float() @ weight.float().t()
+    ref = (
+        utils.to_reference(x, upcast=True) @ utils.to_reference(weight, upcast=True).t()
+    )
     utils.gems_assert_close(out, ref, torch.bfloat16, reduce_dim=K)
 
 
@@ -354,8 +356,8 @@ def test_mthreads_repeated_calls_reuse_the_launcher():
 
 
 @pytest.mark.skipif(
-    VLLM_OP is None or flaggems_vllm.vendor_name != "nvidia",
-    reason="vLLM 0.32 serves these shapes on NVIDIA only",
+    VLLM_OP is None or flaggems_vllm.vendor_name != "nvidia" or not _is_sm90(),
+    reason="vLLM's table is per device capability; compare on SM90",
 )
 @pytest.mark.parametrize("num_tokens, N, K", TOKEN_CASES)
 def test_accuracy_against_vllm(num_tokens, N, K):
@@ -373,12 +375,10 @@ def test_accuracy_against_vllm(num_tokens, N, K):
 
 
 @pytest.mark.skipif(
-    VLLM_OP is None or flaggems_vllm.vendor_name != "nvidia",
-    reason="vLLM 0.32 serves these shapes on NVIDIA only",
+    VLLM_OP is None or flaggems_vllm.vendor_name != "nvidia" or not _is_sm90(),
+    reason="vLLM's table is per device capability; compare on SM90",
 )
 def test_vllm_fallback_parity():
-    if not _is_sm90():
-        pytest.skip("the vLLM table is per device capability; compare on SM90")
     for num_tokens, N, K in [(1, 768, 7168), (17, 7168, 1536), (1, 1024, 4096)]:
         x, weight = _make_inputs(num_tokens, N, K)
         assert VLLM_OP(x, weight) is None

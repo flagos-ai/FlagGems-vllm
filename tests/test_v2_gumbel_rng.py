@@ -120,9 +120,12 @@ def _cpu_draws(seed, position, vocab_size, domain=0):
 def test_v2_gumbel_rng_matches_cpu(seed, position, vocab_size):
     import torch
 
-    pytest.importorskip("torch_npu")
-    if not torch.npu.is_available():
-        pytest.skip("Ascend NPU is unavailable")
+    import flaggems_vllm
+
+    if flaggems_vllm.vendor_name != "enflame":
+        pytest.importorskip("torch_npu")
+        if not torch.npu.is_available():
+            pytest.skip("Ascend NPU is unavailable")
     import triton
     import triton.language as tl
 
@@ -140,7 +143,11 @@ def test_v2_gumbel_rng_matches_cpu(seed, position, vocab_size):
         tl.store(hashes + idx, bits.to(tl.int32), mask=idx < vocab_size)
         tl.store(uniforms + idx, uniform, mask=idx < vocab_size)
 
-    device = torch.device("npu", torch.npu.current_device())
+    device = (
+        torch.device("gcu", 0)
+        if flaggems_vllm.vendor_name == "enflame"
+        else torch.device("npu", torch.npu.current_device())
+    )
     hashes = torch.empty(vocab_size, dtype=torch.int32, device=device)
     uniforms = torch.empty(vocab_size, dtype=torch.float32, device=device)
     seed_device = torch.tensor(seed, dtype=torch.int64, device=device)

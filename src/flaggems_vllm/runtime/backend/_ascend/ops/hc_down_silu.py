@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 FlagOS Contributors
-"""Ascend launch configurations for the Qwen4 HC down projection."""
+"""Ascend kernels and launch configurations for the Qwen4 HC down projection."""
 
 import configparser
 import logging
@@ -11,10 +11,10 @@ from pathlib import Path
 
 import torch
 import triton
+import triton.language as tl
 
 from flaggems_vllm.ops.qwen4.hc_down_silu import (
     _hc_down_silu,
-    _hc_down_silu_gemm,
     _hc_down_silu_gemv,
     _hc_down_silu_wide_gemv,
 )
@@ -22,8 +22,7 @@ from flaggems_vllm.utils import libentry
 
 logger = logging.getLogger(__name__)
 
-# Reuse the projection kernels with explicit tiles and no online tile search.
-_gemm = libentry()(_hc_down_silu_gemm.jit_function)
+# Reuse the GEMV kernels with explicit tiles and no online tile search.
 _gemv = libentry()(_hc_down_silu_gemv.jit_function)
 _wide_gemv = libentry()(_hc_down_silu_wide_gemv.jit_function)
 _launchers = {}
@@ -84,6 +83,55 @@ def _gemm_tile(m, k, width, sx, sw, index):
     return 16, 32, 128
 
 
+@libentry()
+@triton.jit
+def _hc_down_silu_gemm_ascend(
+    X,
+    W,
+    O,
+    SHAPE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    M: tl.constexpr = SHAPE[0]
+    K: tl.constexpr = SHAPE[1]
+    N: tl.constexpr = SHAPE[2]
+    RANK: tl.constexpr = SHAPE[3]
+    HC: tl.constexpr = SHAPE[4]
+    SX: tl.constexpr = SHAPE[5]
+    SW: tl.constexpr = SHAPE[6]
+    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    columns = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    offsets = tl.arange(0, BLOCK_K)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+    for start in range(tl.cdiv(K, BLOCK_K)):
+        k = start * BLOCK_K + offsets
+        x = tl.load(
+            X + rows[:, None] * SX + k[None, :],
+            (rows[:, None] < M) & (k[None, :] < K),
+            other=0,
+        )
+        weight = tl.load(
+            W + columns[None, :] * SW + k[:, None],
+            (columns[None, :] < RANK + HC) & (k[:, None] < K),
+            other=0,
+        )
+        acc = tl.dot(x, weight, acc)
+
+    # HFusion can fold the FP32 -> BF16 -> FP32 cast pair after a dot.
+    # Widen the rounded BF16 bits exactly before scaling in FP32.
+    bits = acc.to(tl.bfloat16).to(tl.uint16, bitcast=True)
+    rounded = (bits.to(tl.uint32) << 16).to(tl.float32, bitcast=True)
+    z = rounded * (1.0 / HC)
+    value = tl.where(columns[None, :] < RANK, z * tl.sigmoid(z), rounded)
+    tl.store(
+        O + rows[:, None] * N + columns[None, :],
+        value,
+        (rows[:, None] < M) & (columns[None, :] < RANK + HC),
+    )
+
+
 def _launch(x, weight, output, dimensions, wide):
     key = None
     index = x.device.index
@@ -112,7 +160,7 @@ def _launch(x, weight, output, dimensions, wide):
     else:
         bm, bn, bk = _gemm_tile(m, k, width, sx, sw, index)
         grid = (triton.cdiv(m, bm), triton.cdiv(width, bn))
-        kernel = _gemm
+        kernel = _hc_down_silu_gemm_ascend
         constants = ((*dimensions, 0), bm, bn, bk)
         stages = 2
     compiled, _ = kernel[grid](

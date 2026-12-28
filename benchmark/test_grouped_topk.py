@@ -221,6 +221,11 @@ class GroupedTopKBenchmark(base.Benchmark):
             for num_tokens in [1, 8, 64, 193, 449, 16384]
         ]
 
+        if vendor_name == "ascend" and self.scoring_func == 1:
+            self.shapes.extend(
+                (n, 64, 1, 1, 4) for n in (1, 8, 16, 32, 2048, 8192, 16384)
+            )
+
     def get_input_iter(self, dtype):
         for config in self.shapes:
             yield from self.grouped_topk_input_fn(config, dtype, self.device)

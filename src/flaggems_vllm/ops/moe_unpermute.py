@@ -2,7 +2,6 @@
 # Copyright 2026 FlagOS Contributors
 """vLLM 0.32 MoE reduction, including native storage semantics."""
 
-import logging
 from contextlib import nullcontext
 from threading import RLock
 
@@ -195,6 +194,26 @@ def _unpermute(
         )
 
 
+def _launch_portable(y, w, inv, off, out, n, h, k, local, rows):
+    _unpermute.run(
+        y,
+        w,
+        inv,
+        off,
+        out,
+        n,
+        h,
+        k,
+        local,
+        off is not None,
+        rows,
+        False,
+        grid=lambda meta: (n, triton.cdiv(h, meta["B"])),
+        enable_fp_fusion=True,
+        warmup=False,
+    )
+
+
 def _available(tensor):
     return (
         tensor.untyped_storage().nbytes()
@@ -223,163 +242,29 @@ def _snapshot_if_overlap(tensor, target, output_bytes, read_bytes):
 # Cache compiled code, never tensor identities or streams. The public entry
 # checks current storage and overlaps before resolving a launcher.
 _nvidia_launchers = {}
+# Reuse a shape specialization across fresh tensors, as in repeated MoE layers.
+# The guard contains tensor metadata only. Storage and pointers are checked live.
+_last_nvidia_runner = [None, None]
+if runtime.device.vendor_name in ("nvidia", "metax", "hygon"):
+    try:
+        from torch._C._dynamo.guards import TensorGuards as _TensorGuards
+    except ImportError:
+        _TensorGuards = None
 _compile_lock = RLock()
-_host_prepare = None
 _get_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 _get_current_device = getattr(
     torch._C, "_cuda_getDevice", runtime.torch_device_fn.current_device
 )
 
 
-# CPU metadata only: no tensor compute, device allocation or kernel launch.
-# Keep the optional bridge in this module, like the existing PPU implementation.
-_HOST_SOURCE = r"""
-// SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 FlagOS Contributors
-// Host metadata only. No tensor compute or CUDA launch.
-
-#include <torch/csrc/autograd/python_variable.h>
-#include <pybind11/pybind11.h>
-#include <cstdint>
-#include <limits>
-
-namespace py = pybind11;
-
-static bool plain_tensor(py::handle obj) {
-    // Tensor subclasses can override Python metadata access. Keep their
-    // existing Python entry semantics rather than bypassing those overrides.
-    return THPVariable_CheckExact(obj.ptr());
-}
-
-static int64_t available(const at::Tensor& t) {
-    const __int128 bytes = static_cast<__int128>(t.storage().nbytes())
-        - static_cast<__int128>(t.storage_offset()) * t.element_size();
-    if (bytes < 0 || bytes > std::numeric_limits<int64_t>::max()) return -1;
-    return static_cast<int64_t>(bytes);
-}
-
-static bool readable(const at::Tensor& t, __int128 bytes) {
-    return bytes >= 0 && bytes <= available(t);
-}
-
-static py::object prepare(py::handle out_obj, py::handle y_obj,
-                          py::handle w_obj, py::handle inv_obj,
-                          py::handle off_obj) {
-    const bool ep = !off_obj.is_none();
-    if (!plain_tensor(out_obj) || !plain_tensor(y_obj)
-        || !plain_tensor(w_obj) || !plain_tensor(inv_obj)
-        || (ep && !plain_tensor(off_obj))) return py::none();
-    const auto& out = THPVariable_Unpack(out_obj.ptr());
-    const auto& y = THPVariable_Unpack(y_obj.ptr());
-    const auto& w = THPVariable_Unpack(w_obj.ptr());
-    const auto& inv = THPVariable_Unpack(inv_obj.ptr());
-    const at::Tensor* off = ep ? &THPVariable_Unpack(off_obj.ptr()) : nullptr;
-    if (!out.is_cuda() || out.dim() < 2 || y.dim() < 1 || w.dim() < 2
-        || (ep && off->dim() < 1)) return py::none();
-    for (const at::Tensor* t : {&out, &y, &w, &inv, off}) {
-        if (!t) continue;
-        if (t->device() != out.device() || t->layout() != c10::kStrided
-            || t->is_neg() || t->is_conj()) return py::none();
-    }
-    if (y.scalar_type() != out.scalar_type()) return py::none();
-    switch (out.scalar_type()) {
-        case at::ScalarType::Half:
-        case at::ScalarType::BFloat16:
-        case at::ScalarType::Float:
-        case at::ScalarType::Float8_e4m3fn:
-        case at::ScalarType::Float8_e5m2:
-        case at::ScalarType::Byte: break;
-        default: return py::none();
-    }
-    const int64_t n = out.size(0), h = out.size(1), k = w.size(1);
-    const int64_t size = out.element_size();
-    if ((static_cast<__int128>(y.size(-1)) * size) % 16 != 0
-        || n == 0 || h == 0 || h % 4 != 0) return py::none();
-    const int64_t width = h / (16 / size) * (16 / size);
-    if (width == 0) return py::none();
-    const int64_t local = ep ? off->size(0) - 1 : 0;
-    if (local < 0) return py::none();
-    const __int128 output_bytes = static_cast<__int128>(n) * h * size;
-    const __int128 route_bytes = static_cast<__int128>(n) * k * 4;
-    const __int128 offset_bytes = ep ? (static_cast<__int128>(local) + 1) * 8 : 0;
-    const int64_t y_bytes = available(y);
-    if (y_bytes < 0 || !readable(out, output_bytes)
-        || !readable(w, route_bytes) || !readable(inv, route_bytes)
-        || (ep && !readable(*off, offset_bytes))) return py::none();
-    const int64_t rows = y_bytes / (static_cast<__int128>(width) * size);
-    const uintptr_t yp = reinterpret_cast<uintptr_t>(y.const_data_ptr());
-    const uintptr_t wp = reinterpret_cast<uintptr_t>(w.const_data_ptr());
-    const uintptr_t ip = reinterpret_cast<uintptr_t>(inv.const_data_ptr());
-    const uintptr_t op = ep ? reinterpret_cast<uintptr_t>(off->const_data_ptr()) : 0;
-    const uintptr_t target = reinterpret_cast<uintptr_t>(out.const_data_ptr());
-    const __int128 end = static_cast<__int128>(target) + output_bytes;
-    auto overlaps = [&](uintptr_t ptr, __int128 bytes) {
-        return bytes > 0 && ptr < end
-            && target < static_cast<__int128>(ptr) + bytes;
-    };
-    if (overlaps(yp, y_bytes) || overlaps(wp, route_bytes)
-        || overlaps(ip, route_bytes) || overlaps(op, offset_bytes)) return py::none();
-    py::object off_address = ep ? py::object(py::int_(op)) : py::none();
-    py::object off_alignment = ep ? py::object(py::bool_(op % 16 == 0)) : py::none();
-    auto addresses = py::make_tuple(yp, wp, ip, off_address, target);
-    auto alignment = py::make_tuple(yp % 16 == 0, wp % 16 == 0, ip % 16 == 0,
-                                     off_alignment, target % 16 == 0);
-    auto key = py::make_tuple(out.device().index(), out_obj.attr("dtype"),
-                             n, h, k, local, ep, rows, alignment);
-    return py::make_tuple(key, addresses);
-}
-
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("prepare", &prepare);
-}
-"""
-
-
-def _python_metadata(*args):
-    return None
-
-
-def _initialize_host_prepare():
-    """Optional CPU metadata bridge; the existing Python path remains complete."""
-    global _host_prepare
-    with _compile_lock:
-        if _host_prepare is None:
-            try:
-                from torch.utils.cpp_extension import load_inline
-
-                _host_prepare = load_inline(
-                    name="_fg_nvidia_moe_unpermute_host",
-                    cpp_sources=_HOST_SOURCE,
-                    extra_cflags=["-O3"],
-                    with_cuda=False,
-                    no_implicit_headers=True,
-                ).prepare
-            except Exception as exc:
-                # A compiler is optional. No native/torch compute fallback.
-                logging.getLogger(__name__).warning(
-                    "NVIDIA moe_unpermute metadata bridge unavailable; "
-                    "using Python validation: %s",
-                    exc,
-                )
-                _host_prepare = _python_metadata
-
-
-def _prepare_nvidia_launcher(
-    y, w, inv, off, out, n, h, k, local, rows, addresses, key=None
-):
+def _prepare_nvidia_launcher(y, w, inv, off, out, n, h, k, local, rows, addresses):
     ep = off is not None
     # Match LibEntry's tensor pointer specialization, including raw metadata
     # with unusual storage offsets. Dtypes are normalized only on a cold call.
-    if key is None:
-        alignment = tuple(p % 16 == 0 if p is not None else None for p in addresses)
-        key = (out.device.index, out.dtype, n, h, k, local, ep, rows, alignment)
+    alignment = tuple(p % 16 == 0 if p is not None else None for p in addresses)
+    key = (out.device.index, out.dtype, n, h, k, local, ep, rows, alignment)
     runner = _nvidia_launchers.get(key)
     if runner is None:
-        if _get_current_device() != out.device.index:
-            with runtime.torch_device_fn.device(out.device):
-                return _prepare_nvidia_launcher(
-                    y, w, inv, off, out, n, h, k, local, rows, addresses, key
-                )
         with _compile_lock:
             runner = _nvidia_launchers.get(key)
             if runner is None:
@@ -415,50 +300,120 @@ def _prepare_nvidia_launcher(
                 runner.constants = (*constants, meta["B"])
                 runner.grid = grid
                 launcher = compiled.run
-                # CUDA's native launcher has a stable fast binding for plain
-                # pointer kernels. Keep the full Triton path for descriptors,
-                # scratch, instrumentation and versions with a different ABI.
-                direct = (
-                    getattr(launcher, "global_scratch_size", 1) == 0
-                    and getattr(launcher, "profile_scratch_size", 1) == 0
-                    and hasattr(launcher, "arg_annotations")
-                    and hasattr(launcher, "kernel_signature")
-                    and not any(
-                        str(s).startswith("tensordesc")
-                        for s in compiled.src.signature.values()
-                    )
-                )
-                runner.native_launch = launcher.launch if direct else None
-                runner.native_args = (
-                    compiled.function,
-                    getattr(launcher, "launch_cooperative_grid", False),
-                    getattr(launcher, "launch_pdl", False),
-                    compiled.packed_metadata,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    getattr(launcher, "arg_annotations", None),
-                    getattr(launcher, "kernel_signature", None),
-                )
+                runner.check_metadata = None
+                _configure_nvidia_launch(runner, compiled, launcher)
                 if len(_nvidia_launchers) >= 1024:
                     _nvidia_launchers.clear()
                 _nvidia_launchers[key] = runner
     return runner
 
 
+def _configure_nvidia_launch(runner, compiled, launcher):
+    from triton.backends.nvidia import driver as cuda_driver
+
+    runner.native_launch = None
+    if (
+        type(launcher) is not getattr(cuda_driver, "CudaLauncher", None)
+        or getattr(launcher, "global_scratch_size", 1) != 0
+        or getattr(launcher, "profile_scratch_size", 1) != 0
+        or any(str(s).startswith("tensordesc") for s in compiled.src.signature.values())
+    ):
+        return
+    prefix = (
+        compiled.function,
+        getattr(launcher, "launch_cooperative_grid", False),
+        getattr(launcher, "launch_pdl", False),
+    )
+    if hasattr(launcher, "arg_annotations") and hasattr(launcher, "kernel_signature"):
+        runner.packed = True
+        runner.native_args = (
+            *prefix,
+            compiled.packed_metadata,
+            None,
+            None,
+            None,
+            None,
+            None,
+            launcher.arg_annotations,
+            launcher.kernel_signature,
+        )
+    elif getattr(cuda_driver, "_BASE_ARGS_FORMAT", None) == "iiiKKppOOOOOO":
+        # FlagTree emits a launcher per signature. It takes the two scratch
+        # pointers before kernel metadata, then accepts the arguments individually.
+        runner.packed = False
+        runner.native_args = (
+            *prefix,
+            None,
+            None,
+            compiled.packed_metadata,
+            None,
+            None,
+            None,
+        )
+    else:
+        return
+    runner.native_launch = launcher.launch
+
+
 def _launch_nvidia(y, w, inv, off, out, n, h, k, local, rows, addresses):
     runner = _prepare_nvidia_launcher(
         y, w, inv, off, out, n, h, k, local, rows, addresses
     )
-    _run_prepared_nvidia(runner, addresses, out.device.index)
+    device = out.device.index
+    ep = off is not None
+    _cache_runner_metadata(runner, y, w, inv, off, out, n, h, k, local, rows, addresses)
+    if runner.check_metadata is not None:
+        _last_nvidia_runner[ep] = runner
+    _submit_nvidia(runner, addresses, device)
 
 
-def _run_prepared_nvidia(runner, addresses, device):
-    if _get_current_device() != device:
-        with runtime.torch_device_fn.device(device):
-            return _run_prepared_nvidia(runner, addresses, device)
+def _cache_runner_metadata(
+    runner, y, w, inv, off, out, n, h, k, local, rows, addresses
+):
+    if runner.check_metadata is not None or _TensorGuards is None:
+        return
+    ep = off is not None
+    # Snapshotting an overlapping raw input can produce a 1-D tensor.
+    # Only specialize metadata that also satisfies the public input contract.
+    tensors = (out, y, w, inv, off) if ep else (out, y, w, inv)
+    if (
+        k > 0
+        and rows > 0
+        and all(type(t) is torch.Tensor for t in tensors)
+        and out.shape == (n, h)
+        and y.shape[-1:] == (h,)
+        and h * out.element_size() % 16 == 0
+        and w.shape == (n, k)
+        and w.dtype == torch.float32
+        and inv.dtype == torch.int32
+        and (not ep or (off.shape == (local + 1,) and off.dtype == torch.int64))
+        and all(p is None or p % 16 == 0 for p in addresses)
+    ):
+        try:
+            check = _TensorGuards(
+                *tensors, dynamic_dims_sizes=None, dynamic_dims_strides=None
+            ).check
+        except TypeError:
+            # PyTorch versions with a different guard constructor use the
+            # regular Python validation path.
+            check = None
+        if check is not None:
+            row_bytes = h * out.element_size()
+            runner.storage_bounds = (
+                rows,
+                row_bytes,
+                n * row_bytes,
+                n * k * 4,
+                (local + 1) * 8,
+            )
+            runner.device_index = out.device.index
+            runner.guarded_launch = _make_guarded_launch(
+                check, runner.storage_bounds, runner.device_index
+            )
+            runner.check_metadata = check
+
+
+def _submit_nvidia(runner, addresses, device):
     stream = (
         _get_raw_stream(device)
         if _get_raw_stream is not None
@@ -472,9 +427,84 @@ def _run_prepared_nvidia(runner, addresses, device):
         and (enter is None or type(enter) is triton_knobs.HookChain and not enter.calls)
         and (exit is None or type(exit) is triton_knobs.HookChain and not exit.calls)
     ):
-        runner.native_launch(*runner.grid, stream, *runner.native_args, args)
+        if runner.packed:
+            runner.native_launch(*runner.grid, stream, *runner.native_args, args)
+        else:
+            runner.native_launch(*runner.grid, stream, *runner.native_args, *args)
     else:
         runner(*args, stream=stream)
+
+
+def _make_guarded_addresses(check, bounds, device, current_device):
+    rows, row_bytes, out_bytes, route_bytes, off_bytes = bounds
+    min_y_bytes = rows * row_bytes
+    max_y_bytes = min_y_bytes + row_bytes
+
+    def addresses(out, y, w, inv, off):
+        # Dispatch-key exclusions can hide a lazy negative view from PyTorch's
+        # metadata guard. Check the real tensors before reading their addresses.
+        if off is None:
+            if not check(out, y, w, inv):
+                return None
+        elif not check(out, y, w, inv, off):
+            return None
+        if (
+            out.is_neg()
+            or y.is_neg()
+            or w.is_neg()
+            or inv.is_neg()
+            or (off is not None and off.is_neg())
+            or out.storage_offset()
+            or y.storage_offset()
+            or w.storage_offset()
+            or inv.storage_offset()
+            or (off is not None and off.storage_offset())
+            or current_device() != device
+        ):
+            return None
+        # len(UntypedStorage) is its live capacity in bytes. Allow the same
+        # partial final expert row that integer division ignores on a cold call.
+        y_bytes = len(y.untyped_storage())
+        if (
+            not min_y_bytes <= y_bytes < max_y_bytes
+            or len(out.untyped_storage()) < out_bytes
+            or len(w.untyped_storage()) < route_bytes
+            or len(inv.untyped_storage()) < route_bytes
+            or (off is not None and len(off.untyped_storage()) < off_bytes)
+        ):
+            return None
+        yp, wp, ip, target = y.data_ptr(), w.data_ptr(), inv.data_ptr(), out.data_ptr()
+        op = 0 if off is None else off.data_ptr()
+        if (yp | wp | ip | op | target) & 15:
+            return None
+        end = target + out_bytes
+        if (
+            (yp < end and target < yp + y_bytes)
+            or (wp < end and target < wp + route_bytes)
+            or (ip < end and target < ip + route_bytes)
+            or (off is not None and op < end and target < op + off_bytes)
+        ):
+            return None
+        return yp, wp, ip, op if off is not None else None, target
+
+    return addresses
+
+
+def _make_guarded_launch(check, bounds, device):
+    get_addresses = _make_guarded_addresses(check, bounds, device, _get_current_device)
+
+    def launch(runner, out, y, w, inv, off, submit):
+        addresses = get_addresses(out, y, w, inv, off)
+        if addresses is None:
+            return False
+        submit(runner, addresses, device)
+        return True
+
+    return launch
+
+
+def _try_guarded_launch(runner, out, y, w, inv, off, submit):
+    return runner.guarded_launch(runner, out, y, w, inv, off, submit)
 
 
 _SUPPORTED_DTYPES = frozenset(
@@ -514,42 +544,18 @@ def _moe_unpermute(
     Native out-of-storage/cross-device accesses remain unsupported. Routing
     indices/offset values must describe valid readable storage, as in vLLM.
     """
-    if runtime.device.vendor_name == "nvidia":
-        if _host_prepare is None:
-            _initialize_host_prepare()
-        prepared = _host_prepare(
-            out,
-            permuted_hidden_states,
-            topk_weights,
-            inv_permuted_idx,
-            expert_first_token_offset,
-        )
-        if prepared is not None:
-            key, addresses = prepared
-            runner = _nvidia_launchers.get(key)
-            if runner is None:
-                runner = _prepare_nvidia_launcher(
-                    permuted_hidden_states,
-                    topk_weights,
-                    inv_permuted_idx,
-                    expert_first_token_offset,
-                    out,
-                    key[2],
-                    key[3],
-                    key[4],
-                    key[5],
-                    key[7],
-                    addresses,
-                    key,
-                )
-            _run_prepared_nvidia(runner, addresses, key[0])
-            return
     y, w, inv, off = (
         permuted_hidden_states,
         topk_weights,
         inv_permuted_idx,
         expert_first_token_offset,
     )
+    if runtime.device.vendor_name == "nvidia":
+        runner = _last_nvidia_runner[off is not None]
+        if runner is not None and _try_guarded_launch(
+            runner, out, y, w, inv, off, _submit_nvidia
+        ):
+            return
     # Keep native Python-entry order and its alignment assertion.
     k = w.size(1)
     width = y.size(-1)
@@ -660,7 +666,7 @@ def _moe_unpermute(
             else runtime.torch_device_fn.device(device)
         )
         with guard:
-            launch(y, w, inv, off, out, n, h, k, local, rows)
+            launch(y, w, inv, off, out, n, h, k, local, rows, (yp, wp, ip, op, target))
     else:
         # Native metadata dtypes need no TensorWrapper allocation. Raw-byte
         # reinterpretation remains available for the native storage edge cases.
@@ -674,23 +680,15 @@ def _moe_unpermute(
             else runtime.torch_device_fn.device(device)
         )
         with guard:
-            _unpermute.run(
-                y,
-                w,
-                inv,
-                off,
-                out,
-                n,
-                h,
-                k,
-                local,
-                off is not None,
-                rows,
-                vendor == "nvidia",
-                grid=lambda meta: (n, triton.cdiv(h, meta["B"])),
-                enable_fp_fusion=True,
-                warmup=False,
-            )
+            if vendor == "hygon":
+                from flaggems_vllm.runtime.backend._hygon.ops.moe_unpermute import (
+                    _launch_hygon,
+                )
+
+                addresses = (yp, wp, ip, op if off is not None else None, target)
+                _launch_hygon(y, w, inv, off, out, n, h, k, local, rows, addresses)
+            else:
+                _launch_portable(y, w, inv, off, out, n, h, k, local, rows)
     if out is not original_out:
         with torch.no_grad():
             original_out.copy_(out)

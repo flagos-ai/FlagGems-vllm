@@ -13,6 +13,7 @@
 # limitations under the License.
 
 """Native prepared H vs resident Triton H; milliseconds, baseline/candidate."""
+
 import pytest
 import torch
 
@@ -53,6 +54,9 @@ def inputs(shape, dtype, device):
         initial_state=torch.randn(1, h, 128, 128, device=device) * 0.1,
         cu_seqlens=[0, t],
     )
+    if gems.vendor_name == "enflame":
+        yield k, w, u, kw
+        return
     for actual, expected in zip(
         gems.chunk_kda_fwd_h(k, w, u, **kw), native(k, w, u, **kw)
     ):
@@ -61,13 +65,20 @@ def inputs(shape, dtype, device):
 
 
 @pytest.mark.chunk_kda_fwd_h
-@pytest.mark.skipif(gems.vendor_name != "ascend", reason="Ascend only")
+@pytest.mark.skipif(
+    gems.vendor_name != "ascend" and gems.vendor_name != "enflame",
+    reason="Ascend only",
+)
 def test_chunk_kda_fwd_h():
-    pytest.importorskip("fla_npu")
+    if gems.vendor_name == "enflame":
+        torch_op = None
+    else:
+        pytest.importorskip("fla_npu")
+        torch_op = native
     bench = HBenchmark(
         input_fn=inputs,
         op_name="chunk_kda_fwd_h",
-        torch_op=native,
+        torch_op=torch_op,
         dtypes=[torch.bfloat16],
     )
     bench.set_gems(gems.chunk_kda_fwd_h)

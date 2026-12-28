@@ -368,7 +368,8 @@ def weight_norm_interface(v, g, dim=0):
     v = v.contiguous()
     g = g.contiguous()
     output = torch.empty_like(v)
-    norm = torch.empty_like(g)
+    # aten returns the norm buffer in float32 regardless of the input dtype.
+    norm = torch.empty_like(g, dtype=torch.float32)
     eps = torch.finfo(torch.float32).tiny
     wide = 1 if v.numel() >= 2**31 else 0
     elem_size = v.element_size()

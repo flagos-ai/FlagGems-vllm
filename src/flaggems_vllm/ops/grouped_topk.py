@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import os
 from typing import Optional
 
 import torch
@@ -45,6 +46,12 @@ else:
 
 
 logger = logging.getLogger(__name__)
+
+# Single-warp fused path for 64-expert single-group routing (Xing4.0).
+# Rollback: VLLM_FL_GROUPED_TOPK_SINGLE64=0 restores the generic fast path.
+_GROUPED_TOPK_SINGLE64 = os.environ.get(
+    "VLLM_FL_GROUPED_TOPK_SINGLE64", "1"
+).lower() not in ("0", "false", "no")
 
 
 @triton.jit
@@ -792,6 +799,54 @@ def triton_grouped_topk_fused_small_expert_count_kernel(
         scale /= topk_sum
     tl.store(topk_values_ptr + lane, lane_unbiased * scale, mask=lane < topk)
     tl.store(topk_indices_ptr + lane, top_experts, mask=lane < topk)
+
+
+@triton.jit
+def _grouped_topk_single64_kernel(
+    scores_ptr,
+    bias_ptr,
+    topk_values_ptr,
+    topk_indices_ptr,
+    routed_scaling_factor,
+    TOPK: tl.constexpr,
+    KP: tl.constexpr,
+    SCORING_FUNC: tl.constexpr,
+    RENORMALIZE: tl.constexpr,
+):
+    token_id = tl.program_id(0)
+    offs = tl.arange(0, 64)
+    scores_row = scores_ptr + token_id * 64
+    raw = tl.load(scores_row + offs).to(tl.float32)
+    bias = tl.load(bias_ptr + offs).to(tl.float32)
+    if SCORING_FUNC == 1:
+        scores = _sigmoid(raw)
+    else:
+        scores = raw
+    keys = _pack_val_idx_fp32(scores + bias, offs)
+    winners = tl.topk(keys, KP)
+    slot = tl.arange(0, KP)
+    mask = slot < TOPK
+    _value, ids = _unpack_val_idx_fp32(winners)
+    chosen = tl.load(scores_row + ids, mask=mask, other=0.0).to(tl.float32)
+    if SCORING_FUNC == 1:
+        chosen = _sigmoid(chosen)
+    chosen = tl.where(mask, chosen, 0.0)
+    topk_sum = 1e-20
+    if RENORMALIZE:
+        topk_sum += tl.sum(chosen)
+    scale = routed_scaling_factor.to(tl.float32)
+    if RENORMALIZE:
+        scale /= topk_sum
+    tl.store(
+        topk_values_ptr + token_id * TOPK + slot,
+        chosen * scale,
+        mask=mask,
+    )
+    tl.store(
+        topk_indices_ptr + token_id * TOPK + slot,
+        ids.to(tl.int32),
+        mask=mask,
+    )
 
 
 @triton.jit
@@ -1840,6 +1895,40 @@ def grouped_topk(
                 HAS_PADDING=has_padding,
             )
         return values, indices
+
+    if (
+        _GROUPED_TOPK_SINGLE64
+        and not has_padding
+        and is_single_group
+        and num_experts == 64
+        and 1 <= topk <= 8
+        and scores.is_contiguous()
+        and bias.is_contiguous()
+    ):
+        topk_values = torch.empty(
+            (num_tokens, topk),
+            device=scores.device,
+            dtype=torch.float32,
+        )
+        topk_indices = torch.empty(
+            (num_tokens, topk),
+            device=scores.device,
+            dtype=torch.int32,
+        )
+        kp = max(2, triton.next_power_of_2(topk))
+        _grouped_topk_single64_kernel[(num_tokens,)](
+            scores,
+            bias,
+            topk_values,
+            topk_indices,
+            routed_scaling_factor,
+            TOPK=topk,
+            KP=kp,
+            SCORING_FUNC=scoring_func,
+            RENORMALIZE=renormalize,
+            num_warps=1,
+        )
+        return topk_values, topk_indices
 
     if is_single_group | is_multi_group:
         topk_values = torch.empty(

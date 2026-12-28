@@ -177,40 +177,35 @@ def _scale_weight_codes(
 ):
     # Leave products visible so gfx936 retains paired FP32 multiplies.
     if Q == 2 and DTYPE == tl.bfloat16 and SCALE_CANONICAL and FP8X4:
-        # The second result reserves scratch registers for the byte decode.
-        decoded, _ = tl.inline_asm_elementwise(
+        # Sign-extend each E4M3 byte while shifting it into the FP32 mantissa
+        # and exponent. Mask off the extra sign bits, then map both NaNs.
+        decoded = tl.inline_asm_elementwise(
             """
-            v_bfe_u32 $0, $6, 0, 7;
-            v_cmp_eq_u32_e32 vcc, 127, $0;
-            v_lshlrev_b32_e32 $0, 20, $0;
-            v_lshlrev_b32_e32 $4, 24, $6;
-            v_and_or_b32 $0, $4, $11, $0;
-            v_cndmask_b32_e32 $0, $0, $7, vcc;
-            v_bfe_u32 $1, $6, 8, 7;
-            v_cmp_eq_u32_e32 vcc, 127, $1;
-            v_lshlrev_b32_e32 $1, 20, $1;
-            v_lshlrev_b32_e32 $4, 16, $6;
-            v_and_or_b32 $1, $4, $11, $1;
-            v_cndmask_b32_e32 $1, $1, $8, vcc;
-            v_bfe_u32 $2, $6, 16, 7;
-            v_cmp_eq_u32_e32 vcc, 127, $2;
-            v_lshlrev_b32_e32 $2, 20, $2;
-            v_lshlrev_b32_e32 $4, 8, $6;
-            v_and_or_b32 $2, $4, $11, $2;
-            v_cndmask_b32_e32 $2, $2, $9, vcc;
-            v_bfe_u32 $3, $6, 24, 7;
-            v_cmp_eq_u32_e32 vcc, 127, $3;
-            v_lshlrev_b32_e32 $3, 20, $3;
-            v_and_or_b32 $3, $6, $11, $3;
-            v_cndmask_b32_e32 $3, $3, $10, vcc;
+            v_lshlrev_b32_sdwa $0, 20, sext($4) src1_sel:BYTE_0;
+            v_and_b32_e32 $0, $9, $0;
+            v_cmp_eq_f32_e64 vcc, |$0|, $13;
+            v_cndmask_b32_e32 $0, $0, $5, vcc;
+            v_lshlrev_b32_sdwa $1, 20, sext($4) src1_sel:BYTE_1;
+            v_and_b32_e32 $1, $9, $1;
+            v_cmp_eq_f32_e64 vcc, |$1|, $13;
+            v_cndmask_b32_e32 $1, $1, $6, vcc;
+            v_lshlrev_b32_sdwa $2, 20, sext($4) src1_sel:BYTE_2;
+            v_and_b32_e32 $2, $9, $2;
+            v_cmp_eq_f32_e64 vcc, |$2|, $13;
+            v_cndmask_b32_e32 $2, $2, $7, vcc;
+            v_lshlrev_b32_sdwa $3, 20, sext($4) src1_sel:BYTE_3;
+            v_and_b32_e32 $3, $9, $3;
+            v_cmp_eq_f32_e64 vcc, |$3|, $13;
+            v_cndmask_b32_e32 $3, $3, $8, vcc;
             """,
-            constraints="=&v,=&v,=&v,=&v,=&v,=&v,v,v,v,v,v,s,s,s,s,~{vcc}",
+            constraints="=&v,=&v,=&v,=&v,v,v,v,v,v,s,s,s,s,s,s,s,s,~{vcc}",
             args=[
                 q.to(tl.uint8),
                 tl.full((), 0x7FC00000, tl.uint32).to(tl.float32, bitcast=True),
-                tl.full((), 0x80000000, tl.uint32),
+                tl.full((), 0x87F00000, tl.uint32),
+                tl.full((), 0x07F00000, tl.uint32),
             ],
-            dtype=(tl.float32, tl.bfloat16),
+            dtype=tl.float32,
             is_pure=True,
             pack=4,
         )
@@ -509,8 +504,8 @@ def _prune_gemm_configs(configs, named_args, **kwargs):
         wide_w8
         or wide_w4
         or (single_k and q == QUANT_TYPE_FP8_E4M3 and bm >= 64)
-        or (dense_narrow and w8)
-        or (mxfp4 and not first and (short_down or dense_narrow))
+        or dense_narrow
+        or (mxfp4 and short_down)
     ):
         dot_layouts.add(2)
     if wide_w4:
@@ -582,7 +577,7 @@ def _prune_gemm_configs(configs, named_args, **kwargs):
                 config.num_stages,
             )
             != (2, 128, 64, 8, 2)
-            or (q == QUANT_TYPE_FP8_E4M3 and dense_narrow)
+            or (dense_narrow and (packed_w4 or q == QUANT_TYPE_FP8_E4M3))
             or wide_w4
         )
         and (
@@ -641,6 +636,7 @@ def _accumulate_gemm(
         "BM",
     ],
     prune_configs_by={"early_config_prune": _prune_gemm_configs},
+    cache_version="dense-w4-row-major-v1",
 )
 @triton.jit
 def _gemm(
@@ -1023,11 +1019,12 @@ def _finish_split(
 
 
 @triton.jit
-def _sum(C, Out, K, TOPK, B: tl.constexpr):
-    m = tl.program_id(0).to(tl.int64)
-    k = (tl.program_id(1) * B + tl.arange(0, B)).to(tl.int64)
+def _sum(C, Out, K, TOPK: tl.constexpr, B: tl.constexpr):
+    # Adjacent programs read consecutive slices of the same token's experts.
+    m = tl.program_id(1).to(tl.int64)
+    k = (tl.program_id(0) * B + tl.arange(0, B)).to(tl.int64)
     acc = tl.zeros((B,), tl.float32)
-    for t in range(TOPK):
+    for t in tl.range(TOPK, loop_unroll_factor=TOPK if TOPK <= 8 else 1):
         acc += tl.load(C + (m * TOPK + t) * K + k, k < K, other=0).to(tl.float32)
     tl.store(Out + m * K + k, acc, k < K)
 
@@ -1151,9 +1148,10 @@ def _batch_config(r, e, k, n, quant_type_id, dtype, apply_router_weight_on_input
     # Reuse expert weights when routes repeat; large banks make repeated
     # direct loads more expensive than the small route-alignment kernels.
     direct = r <= (2 if max(k, n) >= 4096 else 16)
-    small_quantized = (
+    narrow_decode = (
         dtype == torch.bfloat16
-        and quant_type_id in (QUANT_TYPE_FP8_E4M3, QUANT_TYPE_FP4_E2M1)
+        and quant_type_id
+        in (QUANT_TYPE_UINT4B8, QUANT_TYPE_FP8_E4M3, QUANT_TYPE_FP4_E2M1)
         and e >= 128
         and k >= 4096
         and n == 256
@@ -1165,7 +1163,8 @@ def _batch_config(r, e, k, n, quant_type_id, dtype, apply_router_weight_on_input
         and r <= 12
         and not apply_router_weight_on_input
     )
-    direct = direct or sparse_decode or (small_quantized and r <= 24)
+    # Narrow projections read too little per route to amortize sorting small batches.
+    direct = direct or sparse_decode or (narrow_decode and r <= 48)
     bm = 64 if r >= 32 * e else 32 if r >= 16 * e else 16
     # Dense BF16 batches can amortize each decoded weight tile over more routes.
     if dtype == torch.bfloat16 and (
@@ -1177,7 +1176,8 @@ def _batch_config(r, e, k, n, quant_type_id, dtype, apply_router_weight_on_input
             and n == 256
             and k >= 2048
             and e >= 128
-            and r >= 384 * e
+            # Avoid padding a half-full second tile for every expert.
+            and r >= 512 * e
         ):
             bm = 256
     # The shared aligner has four stages and a quadratic expert-count buffer.
@@ -1193,8 +1193,10 @@ def _batch_config(r, e, k, n, quant_type_id, dtype, apply_router_weight_on_input
     split_k = 8 if r <= 32 and not apply_router_weight_on_input and not use_gemv else 1
     gate_split = split_k if k >= 4096 else 1
     down_split = split_k if n >= 4096 else 1
-    # More gate CTAs help hide the long K reduction in sparse quantized batches.
-    if small_quantized and r <= 192:
+    # With enough direct routes, avoid writing and reducing split-K partials.
+    if narrow_decode and not sparse_decode and r <= 32:
+        gate_split = 1
+    elif narrow_decode and quant_type_id != QUANT_TYPE_UINT4B8 and r <= 192:
         gate_split = 16 if quant_type_id == QUANT_TYPE_FP4_E2M1 and r <= 6 else 8
     # Sparse routes through a narrow gate tile leave too few CTAs to hide
     # the long INT8 weight load. Partition the gate reduction only.
@@ -1329,6 +1331,8 @@ def _run_moe_batch(
                 and group_size == 128
                 and kk % 128 == 0
                 and split_k == 1
+                # A short packed down projection cannot amortize a scale pre-scan.
+                and not (packed_k == 4 and bm == 16 and not first)
                 and (r >= 256 or wide_fp8_fold)
                 else 0
             )
@@ -1336,6 +1340,7 @@ def _run_moe_batch(
                 quant_type_id == QUANT_TYPE_FP8_E4M3
                 and hidden_states.dtype == torch.bfloat16
                 and not (e >= 128 and nk == 256 and first)
+                and not (packed_k == 4 and bm >= 128)
             )
             _gemm[lambda meta: (triton.cdiv(nk, meta["BN"]), blocks, split_k)](
                 a,
@@ -1384,7 +1389,7 @@ def _run_moe_batch(
                 )
                 del partial
         sum_block, sum_warps = (1024, 8) if m >= 2048 and k >= 1024 else (256, 4)
-        _sum[(m, triton.cdiv(k, sum_block))](
+        _sum[(triton.cdiv(k, sum_block), m)](
             result, out, k, topk, sum_block, num_warps=sum_warps
         )
 

@@ -31,13 +31,14 @@ import triton.language as tl
 from flaggems_vllm.runtime import torch_device_fn
 
 from .._cast import cast_tensor
+from ._offsets import check_offsets
 from .recurrent_state import commit_recurrent_snapshots
 from .triton_ops_helper import exp
 
 logger = logging.getLogger(__name__)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T"])
 def _recurrent_gdn_kernel(
     Q,
     Kp,
@@ -51,7 +52,7 @@ def _recurrent_gdn_kernel(
     Indices,
     Accepted,
     scale,
-    T: tl.constexpr,
+    T,
     H: tl.constexpr,
     HV: tl.constexpr,
     K: tl.constexpr,
@@ -185,6 +186,15 @@ def _recurrent_gdn_kernel(
                     acc.to(Final.dtype.element_ty),
                     mask=mask,
                 )
+    else:
+        zero_out = tl.zeros((BV,), dtype=Out.dtype.element_ty)
+        for t in range(start, end):
+            token = batch * T + t
+            tl.store(
+                Out + (token * HV + hv) * V + rv,
+                zero_out,
+                mask=rv < V,
+            )
 
 
 def _as_index_int32(tensor):
@@ -207,6 +217,7 @@ def fused_recurrent_gated_delta_rule_fwd(
     ssm_state_indices=None,
     num_accepted_tokens=None,
     use_qk_l2norm_in_kernel=False,
+    assume_unique_slots=False,
 ):
     logger.debug("GEMS_EVAS FUSED_RECURRENT_GATED_DELTA_RULE_FWD")
     if q.ndim != 4 or k.shape != q.shape or v.ndim != 4:
@@ -303,7 +314,14 @@ def fused_recurrent_gated_delta_rule_fwd(
             torch.float32,
         ):
             raise ValueError("g/beta must be floating point")
-    o = torch.zeros(v.shape, dtype=v.dtype, device=v.device)
+    check_offsets(q, k, v, g, beta, initial_state, ssm_state_indices, cu_seqlens)
+    if not inplace_final_state:
+        check_offsets(sizes=(B * T * HV * V * K,))
+    o = (
+        torch.empty(v.shape, dtype=v.dtype, device=v.device)
+        if cu_seqlens is None
+        else torch.zeros(v.shape, dtype=v.dtype, device=v.device)
+    )
     final = (
         initial_state
         if inplace_final_state
@@ -329,20 +347,57 @@ def fused_recurrent_gated_delta_rule_fwd(
             return tensor.clone(memory_format=torch.contiguous_format)
         return tensor
 
+    def _can_use_direct_strided_state(tensor):
+        if tensor is None or tensor.device.type != "lpu":
+            return False
+        if not inplace_final_state or ssm_state_indices is None:
+            return False
+        if N > 1 and not assume_unique_slots:
+            return False
+        if tensor.stride(1) != V * K or tensor.stride(2) != K or tensor.stride(3) != 1:
+            return False
+        stride0 = tensor.stride(0)
+        if stride0 < HV * V * K:
+            return False
+        if (pool - 1) * stride0 + HV * V * K >= (1 << 31):
+            return False
+        try:
+            if tensor.split_dim() != -1:
+                return False
+        except AttributeError:
+            return False
+        return True
+
     q_w = _contig(q)
     k_w = _contig(k)
     v_w = _contig(v)
     g_w = _contig(g)
     beta_w = _contig(beta)
-    state_w = _contig(initial_state)
+    direct_strided_state = _can_use_direct_strided_state(initial_state)
+    if direct_strided_state:
+        stride0 = initial_state.stride(0)
+        region = (pool - 1) * stride0 + HV * V * K
+        state_w = initial_state.as_strided(
+            (region,), (1,), storage_offset=initial_state.storage_offset()
+        )
+        ss = (stride0, V * K, K, 1)
+    else:
+        state_w = _contig(initial_state)
     cu_i32 = _contig(_as_index_int32(cu_seqlens))
     idx_i32 = _contig(_as_index_int32(ssm_state_indices))
     acc_i32 = _contig(_as_index_int32(num_accepted_tokens))
     # When multiple sequences update an indexed state pool in-place, isolate
-    # snapshots from the initial state and commit deterministic last writers.
+    # snapshots from the initial state and commit deterministic last writers
+    # unless the caller guarantees unique per-sequence slots (e.g. vLLM decode).
     use_snapshot_commit = (
-        inplace_final_state and state_w is not None and idx_i32 is not None and N > 1
+        inplace_final_state
+        and state_w is not None
+        and idx_i32 is not None
+        and N > 1
+        and not assume_unique_slots
     )
+    if use_snapshot_commit:
+        check_offsets(sizes=(B * T * HV * V * K,))
     snapshots = (
         torch.zeros((B * T, HV, V, K), dtype=state_w.dtype, device=q.device)
         if use_snapshot_commit
@@ -353,7 +408,7 @@ def fused_recurrent_gated_delta_rule_fwd(
         if use_snapshot_commit
         else (state_w if inplace_final_state else final)
     )
-    if state_w is not None:
+    if state_w is not None and not direct_strided_state:
         ss = state_w.stride()
     if idx_i32 is not None:
         if idx_i32.ndim == 2:
@@ -361,7 +416,7 @@ def fused_recurrent_gated_delta_rule_fwd(
         else:
             ix = (idx_i32.stride(0), 0)
 
-    bv = 16
+    bv = 32 if V >= 32 else 16
     bs = beta_w.stride() if beta_w is not None else (0, 0, 0)
     if len(bs) == 3:
         bs = (*bs, 0)
@@ -422,7 +477,11 @@ def fused_recurrent_gated_delta_rule_fwd(
                 table=(idx_i32.ndim == 2),
                 width=width,
             )
-    if inplace_final_state and state_w is not initial_state:
+    if (
+        inplace_final_state
+        and not direct_strided_state
+        and state_w is not initial_state
+    ):
         initial_state.copy_(state_w)
     return o, final
 

@@ -19,11 +19,25 @@ import torch
 
 import flaggems_vllm as gems
 
+from . import base
 from .kda_bench_kit import GateBenchmark, _reference, _vllm_kda
 
 
 @pytest.mark.fused_kda_gate_beta
 def test_fused_kda_gate_beta():
+    if gems.vendor_name == "enflame" and getattr(
+        base.Config, "enflame_fused_kda_gate_route", False
+    ):
+        bench = GateBenchmark(
+            op_name="fused_kda_gate",
+            torch_op=None,
+            gems_op=lambda g4, raw_beta, a_log: gems.fused_kda_gate(
+                g4, a_log, g4.shape[-1], lower_bound=-5.0
+            ),
+            dtypes=[torch.float16, torch.bfloat16],
+        )
+        bench.run()
+        return
     kda = _vllm_kda()
     # ``getattr`` would trigger the namespace skip hook, which is exactly the
     # "no data" behaviour this case is meant to avoid; ask the namespace for

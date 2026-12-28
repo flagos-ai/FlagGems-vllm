@@ -501,6 +501,109 @@ def _strided_recurrent_kda(
                 )
 
 
+# Reuse a compiled grid only on the tested FlagTree launch ABI.
+_cache_enabled = False
+if triton.__version__ == "3.5.1":
+    try:
+        from torch._C._dynamo.guards import TensorGuards
+        from torch_npu._C import _npu_getCurrentRawStreamNoWait, _npu_getDevice
+        from triton import knobs
+        from triton.backends.ascend import utils as backend_utils
+        from triton.backends.ascend.driver import NPULauncher
+    except ImportError:
+        pass
+    else:
+        _cache_enabled = (
+            hasattr(knobs, "HookChain")
+            and hasattr(torch._C, "_len_torch_dispatch_stack")
+            and hasattr(torch._C, "_is_torch_function_mode_enabled")
+        )
+
+_decode_launches = {}
+
+
+@lru_cache(maxsize=128)
+def _address_type(shape):
+    # Ascend accepts an integer device pointer. Profiler registration also
+    # queries size() when profiling is enabled after compilation.
+    class Pointer(int):
+        __slots__ = ()
+
+        def size(self):
+            return shape
+
+    return Pointer
+
+
+def _bind_decode(compiled, grid, inputs, params, inplace, final_shape):
+    # Only a completed, validated launch may populate the cache. Keep the
+    # compiled kernel and grid alive. Addresses and stream are per call.
+    backend = compiled.run
+    if (
+        type(backend) is not NPULauncher
+        or getattr(backend, "compile_only", True)
+        or getattr(backend, "enable_msprof_register_tensor", True)
+        or getattr(compiled.metadata, "debug_enabled", False)
+    ):
+        return None
+    try:
+        matches = TensorGuards(
+            *inputs, dynamic_dims_sizes=None, dynamic_dims_strides=None
+        ).check
+    except (AttributeError, TypeError):
+        return None
+    device = inputs[0].device.index
+    out_shape = tuple(inputs[2].shape)
+    runtime = knobs.runtime
+    hook_type = knobs.HookChain
+    submit = backend.launch
+    q_arg, k_arg, v_arg, g_arg, beta_arg, state_arg, cu_arg, slots_arg = (
+        _address_type(tuple(x.shape)) for x in inputs
+    )
+    final_arg = state_arg if inplace else _address_type(final_shape)
+
+    def launch(q, k, v, g, beta, state, cu, slots):
+        enter, leave = runtime.launch_enter_hook, runtime.launch_exit_hook
+        if (
+            type(enter) is not hook_type
+            or enter.calls
+            or type(leave) is not hook_type
+            or leave.calls
+            or _npu_getDevice() != device
+            or not matches(q, k, v, g, beta, state, cu, slots)
+        ):
+            return None
+        out = v.new(*out_shape)
+        final = state if inplace else state.new(*final_shape)
+        # Same kernel-specific launcher and profiler flag as NPULauncher.
+        registered = submit(
+            grid[0],
+            1,
+            1,
+            _npu_getCurrentRawStreamNoWait(device),
+            compiled.function,
+            compiled.packed_metadata,
+            None,
+            None,
+            None,
+            q_arg(q.data_ptr()),
+            k_arg(k.data_ptr()),
+            v_arg(v.data_ptr()),
+            g_arg(g.data_ptr()),
+            beta_arg(beta.data_ptr()),
+            state_arg(state.data_ptr()),
+            v_arg(out.data_ptr()),
+            final_arg(final.data_ptr()),
+            cu_arg(cu.data_ptr()),
+            slots_arg(slots.data_ptr()),
+            *params,
+        )
+        backend_utils.TRITON_PROFILER_REGISTERED = registered == 1
+        return out, final
+
+    return launch
+
+
 def _input_strides(tensor, varlen):
     strides = tensor.stride()
     return (0, *strides[1:]) if varlen else strides
@@ -555,6 +658,51 @@ def fused_recurrent_kda(
         if scale is None and q.ndim == 4 and q.shape[-1] > 0
         else scale
     )
+    # Only pre-activated, indexed varlen calls have this set of eight live
+    # tensors. TensorGuards checks device, dtype, sizes and strides. Views
+    # must also preserve libentry's alignment and the state tile alignment.
+    launch_key = None
+    if (
+        _cache_enabled
+        and not kwargs
+        and A_log is None
+        and dt_bias is None
+        and num_accepted_tokens is None
+        and safe_gate is False
+        and use_beta_sigmoid_in_kernel is False
+        and type(scale) is float
+        and type(lower_bound) is float
+        and type(inplace_final_state) is bool
+        and type(use_qk_l2norm_in_kernel) is bool
+        and not torch._C._len_torch_dispatch_stack()
+        and not torch._C._is_torch_function_mode_enabled()
+    ):
+        inputs = (q, k, v, g, beta, initial_state, cu_seqlens, ssm_state_indices)
+        if (
+            all(
+                type(x) is torch.Tensor
+                and not x.requires_grad
+                and x.data_ptr() % 16 == 0
+                for x in inputs
+            )
+            and initial_state.data_ptr() % 64 == 0
+        ):
+            # This key is a lookup hint. The guard checks all eight tensors
+            # before reusing the validated parameters, even on a key hit.
+            launch_key = (
+                q.shape,
+                q.dtype,
+                scale,
+                lower_bound,
+                inplace_final_state,
+                use_qk_l2norm_in_kernel,
+            )
+            launch = _decode_launches.get(launch_key)
+            if launch is not None:
+                result = launch(*inputs)
+                if result is not None:
+                    return result
+
     n = _validate_recurrent_kda(
         q,
         k,
@@ -694,17 +842,7 @@ def fused_recurrent_kda(
         total = n * h * triton.cdiv(dv, bv)
         grid = (min(total, _vector_core_count(q.device.index)),)
         blocks, extra = divmod(total, grid[0])
-        _ascend_recurrent_kda_kernel[grid](
-            q,
-            k,
-            v,
-            g,
-            beta,
-            initial_state,
-            out,
-            final,
-            cu_seqlens,
-            ssm_state_indices,
+        params = (
             A_log,
             dt_bias,
             num_accepted_tokens,
@@ -742,10 +880,33 @@ def fused_recurrent_kda(
                 btok,
                 wide,
             ),
+        )
+        compiled, _ = _ascend_recurrent_kda_kernel[grid](
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state,
+            out,
+            final,
+            cu_seqlens,
+            ssm_state_indices,
+            *params,
             num_warps=warps,
             num_stages=stages,
             enable_fp_fusion=False,
         )
+        # Identical sizes and strides bound all relative offsets on a hit,
+        # even for aligned views of a different backing allocation.
+        if launch_key is not None and not wide and fast:
+            launch = _bind_decode(
+                compiled, grid, inputs, params, inplace_final_state, tuple(final.shape)
+            )
+            if launch is not None:
+                if len(_decode_launches) >= 128:
+                    _decode_launches.clear()
+                _decode_launches[launch_key] = launch
     return out, final
 
 
