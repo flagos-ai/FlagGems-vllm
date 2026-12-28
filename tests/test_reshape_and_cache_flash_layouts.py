@@ -296,7 +296,10 @@ def test_combined_view_graph_capture_and_replay():
 def test_combined_view_bypasses_c_extension(monkeypatch):
     import importlib
 
-    module = importlib.import_module("flaggems_vllm.ops.reshape_and_cache_flash")
+    # Monkeypatch the module decision flag to exercise combined-view wiring.
+    module = importlib.import_module(  # noqa: flaggems_vllm_dispatch
+        "flaggems_vllm.ops.reshape_and_cache_flash"
+    )
     monkeypatch.setattr(module, "use_c_extension", True)
     dtype = torch.bfloat16
     key = torch.randn(4, HEADS, HEAD_DIM, device=device, dtype=dtype)
@@ -389,7 +392,10 @@ def test_outer_strided_views_match_reference():
 def test_common_validation_runs_before_c_extension(monkeypatch):
     import importlib
 
-    module = importlib.import_module("flaggems_vllm.ops.reshape_and_cache_flash")
+    # Monkeypatch the module decision flag to exercise validation ordering.
+    module = importlib.import_module(  # noqa: flaggems_vllm_dispatch
+        "flaggems_vllm.ops.reshape_and_cache_flash"
+    )
     monkeypatch.setattr(module, "use_c_extension", True)
     dtype = torch.bfloat16
     key = torch.randn(4, HEADS, HEAD_DIM, device=device, dtype=dtype)
