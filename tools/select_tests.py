@@ -954,7 +954,12 @@ def tests_for_source(path: str, tests: set[str]) -> list[str]:
     if path.startswith(MEGAGATE_SOURCE_DIRS):
         return ["tests/test_megagate.py"] if "tests/test_megagate.py" in tests else []
 
-    if path.startswith("src/flaggems_vllm/ops/mhc/"):
+    if path.startswith(
+        ("src/flaggems_vllm/ops/mhc/", "src/flaggems_vllm/deprecated/mhc/")
+    ) or (
+        path.startswith("src/flaggems_vllm/runtime/backend/_")
+        and ("/ops/mhc/" in path or "/deprecated/mhc/" in path)
+    ):
         return ["tests/test_mhc_ops.py"] if "tests/test_mhc_ops.py" in tests else []
 
     if path.startswith(
@@ -1011,7 +1016,12 @@ def benchmarks_for_source(path: str, benchmarks: set[str]) -> list[str]:
     if path.startswith("src/flaggems_vllm/runtime/backend/_ascend/ops/mega_mla/"):
         benchmark = "benchmark/test_mega_mla.py"
         return [benchmark] if benchmark in benchmarks else []
-    if path.startswith("src/flaggems_vllm/ops/mhc/"):
+    if path.startswith(
+        ("src/flaggems_vllm/ops/mhc/", "src/flaggems_vllm/deprecated/mhc/")
+    ) or (
+        path.startswith("src/flaggems_vllm/runtime/backend/_")
+        and ("/ops/mhc/" in path or "/deprecated/mhc/" in path)
+    ):
         return (
             ["benchmark/test_mhc.py"] if "benchmark/test_mhc.py" in benchmarks else []
         )
