@@ -21,12 +21,20 @@ import flaggems_vllm
 
 from . import base, consts, utils
 
-try:
-    import vllm._custom_ops  # noqa: F401
-except (ImportError, RuntimeError):
-    pass
 
-_NATIVE_OP = getattr(torch.ops._C, "gelu_tanh_and_mul", None)
+def _resolve_native_op():
+    """Resolve vLLM's native op, or return None when it is unavailable."""
+    try:
+        import vllm._custom_ops  # noqa: F401
+    except (ImportError, RuntimeError):
+        return None
+    try:
+        return torch.ops._C.gelu_tanh_and_mul
+    except (AttributeError, RuntimeError):
+        return None
+
+
+_NATIVE_OP = _resolve_native_op()
 
 # Each shape is the full packed input (..., 2 * d).
 GELU_TANH_AND_MUL_CORE_SHAPES = [
@@ -81,15 +89,7 @@ def _output_shape(packed):
 
 def _torch_op(packed):
     out = torch.empty(_output_shape(packed), dtype=packed.dtype, device=packed.device)
-    if _NATIVE_OP is not None:
-        _NATIVE_OP(out, packed)
-        return out
-    d = packed.shape[-1] // 2
-    gate = packed[..., :d].float()
-    up = packed[..., d:].float()
-    out.copy_(
-        (torch.nn.functional.gelu(gate, approximate="tanh") * up).to(packed.dtype)
-    )
+    _NATIVE_OP(out, packed)
     return out
 
 

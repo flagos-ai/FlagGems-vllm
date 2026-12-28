@@ -119,7 +119,6 @@ def test_gelu_tanh_and_mul_invalid_inputs():
 
 
 @pytest.mark.gelu_tanh_and_mul
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.skipif(
     not _HAS_NATIVE_GELU_TANH_AND_MUL,
     reason="torch.ops._C.gelu_tanh_and_mul is not available",
@@ -130,7 +129,7 @@ def test_gelu_tanh_and_mul_invalid_inputs():
 )
 def test_gelu_tanh_and_mul_native(shape, dtype):
     """Compare against torch.ops._C.gelu_tanh_and_mul."""
-    device = torch.device("cuda:0")
+    device = flaggems_vllm.device
     inp = torch.randn(shape, dtype=dtype, device=device)
     d = shape[-1] // 2
     out = torch.empty(shape[:-1] + (d,), dtype=dtype, device=device)
