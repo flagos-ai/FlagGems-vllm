@@ -166,7 +166,7 @@ def has_sparse_mla_ops() -> bool:
 
 
 @functools.lru_cache(maxsize=1)
-def has_sharedkv_fp8_ops() -> bool:
+def has_mla_fp8_ops() -> bool:
     return _has_tle_raw_mla_base() and _VEC_RAW_CPP.is_file()
 
 

@@ -50,7 +50,7 @@ from tests.test_flash_mla_sparse_fwd_w8a8 import (
     quantize_sparse_fp8_fixture,
     sparse_int8_registered,
 )
-from tests.test_flash_mla_with_kvcache_w8a8 import quantize_ascend_dense_int8
+from tests.test_flash_mla_with_kvcache_w8a8 import quantize_dense_int8
 
 from . import base
 
@@ -235,6 +235,10 @@ class FlashmlaSparseBenchmark(base.Benchmark):
             native = prepare_mate_baseline
         elif PPU_SPARSE_SUPPORTED:
             native = prepare_ppu_sparse_baseline
+        elif ASCEND_INT8_SPARSE:
+            import torch_npu
+
+            native = torch_npu.npu_sparse_flash_attention
         elif flaggems_vllm.vendor_name == "enflame":
             # enflame has no independent sparse FP8 MLA baseline; record latency only.
             native = None
@@ -257,6 +261,9 @@ class FlashmlaSparseBenchmark(base.Benchmark):
             return
         if PPU_SPARSE_SUPPORTED:
             yield from self._get_ppu_inputs(dtype)
+            return
+        if ASCEND_INT8_SPARSE:
+            yield from self._get_ascend_inputs(dtype)
             return
         for shape in self.shapes:
             native_v4 = shape[-1] == "v4"
@@ -483,13 +490,43 @@ class FlashmlaSparseBenchmark(base.Benchmark):
     def unpack_to_args_kwargs(self, input_tuple):
         return [input_tuple], {}
 
+    def _get_ascend_inputs(self, dtype):
+        for shape in self.shapes:
+            gems_args, native_args, native_kwargs = _ascend_sparse_inputs(shape, dtype)
+            ref_out, ref_lse = _ascend_sparse_fp32_reference(gems_args)
+            gems = partial(self.gems_op, *gems_args)
+            cand_out, cand_lse = gems()
+            assert cand_out.dtype == torch.bfloat16
+            assert cand_lse.dtype == torch.float32
+            torch.testing.assert_close(cand_out.float(), ref_out, atol=0.15, rtol=0.01)
+            torch.testing.assert_close(cand_lse, ref_lse, atol=2e-4, rtol=0.0)
+            native = partial(self.torch_op, *native_args, **native_kwargs)
+            native_res = native()
+            base_out = native_res[0] if isinstance(native_res, tuple) else native_res
+            assert base_out.dtype == torch.bfloat16
+            try:
+                torch.testing.assert_close(
+                    base_out[:, None].float(), ref_out, atol=0.15, rtol=0.01
+                )
+            except AssertionError as error:
+                raise AssertionError(
+                    f"[BASELINE_FAIL] Ascend sparse MLA baseline vs FP32 ref: {error}"
+                ) from error
+            del ref_out, ref_lse, cand_out, cand_lse, native_res, base_out
+            yield native, gems, shape
+
     def record_shapes(self, input_tuple):
         return input_tuple[2]
 
     def get_latency(self, op, *args, **kwargs):
         original, packed, _ = args[0]
         selected = packed if op is self.gems_op else original
-        if MTHREADS_FP8_MLA or METAX_INT8_MLA or PPU_SPARSE_SUPPORTED:
+        if (
+            MTHREADS_FP8_MLA
+            or METAX_INT8_MLA
+            or PPU_SPARSE_SUPPORTED
+            or ASCEND_INT8_SPARSE
+        ):
             return super().get_latency(selected)
         return super().get_latency(op, *selected)
 
@@ -542,7 +579,9 @@ def _ascend_sparse_inputs(shape, dtype):
     q_raw = (torch.randn((s_q, 1, h_q, d_qk), dtype=dtype, device=device) / 10).clamp_(
         -10, 10
     )
-    q_nope, q_rope, q_scale = quantize_ascend_dense_int8(q_raw, power_of_two=True)
+    q_nope, q_rope, q_scale, _ = quantize_dense_int8(
+        q_raw, dequantize=False, power_of_two=True
+    )
 
     k_nope = torch.empty((pages, 64, 512), dtype=torch.int8, device=device)
     k_rope = torch.empty((pages, 64, rope_dim), dtype=dtype, device=device)
@@ -555,7 +594,7 @@ def _ascend_sparse_inputs(shape, dtype):
         chunk = (
             torch.randn((end - start, 64, d_qk), dtype=dtype, device=device) / 10
         ).clamp_(-10, 10)
-        kc, rc, sc = quantize_ascend_dense_int8(chunk, power_of_two=True)
+        kc, rc, sc, _ = quantize_dense_int8(chunk, dequantize=False, power_of_two=True)
         k_nope[start:end] = kc
         k_scale[start:end] = sc
         native_k[start:end, :, 0] = (kc.float() * sc).to(dtype)
@@ -644,59 +683,6 @@ def _ascend_sparse_fp32_reference(gems_args):
     return out, lse
 
 
-class AscendSparseMLABenchmark(base.Benchmark):
-    def __init__(self):
-        import torch_npu
-
-        super().__init__(
-            "flash_mla_sparse_fwd_w8a8",
-            torch_npu.npu_sparse_flash_attention,
-            [torch.bfloat16],
-        )
-        self.set_gems(flaggems_vllm.flash_mla_sparse_fwd_w8a8)
-        self.native_args: tuple[torch.Tensor | float, ...] = ()
-        self.native_kwargs: dict[str, torch.Tensor | int | str | bool] = {}
-
-    def get_input_iter(self, dtype):
-        for shape in self.shapes:
-            self.native_args = ()
-            self.native_kwargs = {}
-            gems_args, self.native_args, self.native_kwargs = _ascend_sparse_inputs(
-                shape, dtype
-            )
-            ref_out, ref_lse = _ascend_sparse_fp32_reference(gems_args)
-            cand_out, cand_lse = self.gems_op(*gems_args)
-            assert cand_out.dtype == torch.bfloat16
-            assert cand_lse.dtype == torch.float32
-            torch.testing.assert_close(cand_out.float(), ref_out, atol=0.15, rtol=0.01)
-            torch.testing.assert_close(cand_lse, ref_lse, atol=2e-4, rtol=0.0)
-            native_res = self.torch_op(*self.native_args, **self.native_kwargs)
-            base_out = native_res[0] if isinstance(native_res, tuple) else native_res
-            assert base_out.dtype == torch.bfloat16
-            try:
-                torch.testing.assert_close(
-                    base_out[:, None].float(), ref_out, atol=0.15, rtol=0.01
-                )
-            except AssertionError as error:
-                raise AssertionError(
-                    f"[BASELINE_FAIL] Ascend sparse MLA baseline vs FP32 ref: {error}"
-                ) from error
-            del ref_out, ref_lse, cand_out, cand_lse, native_res, base_out
-            yield gems_args, shape
-
-    def unpack_to_args_kwargs(self, input_tuple):
-        return [input_tuple], {}
-
-    def record_shapes(self, input_tuple):
-        return input_tuple[1]
-
-    def get_latency(self, op, *args, **kwargs):
-        gems_args, _ = args[0]
-        if op is self.torch_op:
-            return super().get_latency(op, *self.native_args, **self.native_kwargs)
-        return super().get_latency(op, *gems_args)
-
-
 @pytest.mark.flash_mla_sparse_fwd_w8a8
 @pytest.mark.skipif(
     not (
@@ -726,6 +712,4 @@ def test_flash_mla_sparse_fwd_w8a8(request, monkeypatch):
                 monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", ":".join(filtered))
             else:
                 monkeypatch.delenv("ASCEND_CUSTOM_OPP_PATH", raising=False)
-        AscendSparseMLABenchmark().run()
-    else:
-        FlashmlaSparseBenchmark().run()
+    FlashmlaSparseBenchmark().run()

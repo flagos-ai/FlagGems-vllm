@@ -73,7 +73,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.flash_mla_with_kvcache_w8a8 impor
     al,
     current_npu_stream,
     get_scratch_backing,
-    has_sharedkv_fp8_ops,
+    has_mla_fp8_ops,
     launch_fast_runner,
     lru_put,
     tle,
@@ -1138,7 +1138,7 @@ def _dispatch_dense(
 def is_available() -> bool:
     """Return True when Ascend TLE raw Cube/Vector ops are available."""
     return (
-        has_sharedkv_fp8_ops()
+        has_mla_fp8_ops()
         and _raw_dequant_v32_rows is not None
         and _raw_dequant_model1_rows is not None
     )

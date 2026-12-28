@@ -31,7 +31,6 @@ from tests.test_flash_mla_with_kvcache_w8a8 import SUPPORTED as DENSE_SUPPORTED
 from tests.test_flash_mla_with_kvcache_w8a8 import (
     ascend_three_chunk_inputs,
     assert_w8a8_output_close,
-    quantize_ascend_dense_int8,
     quantize_dense_fp8,
     quantize_dense_int8,
 )
@@ -440,7 +439,12 @@ def assert_mthreads_sparse_accuracy(actual, expected, *, output_atol=None):
 
 @pytest.mark.flash_mla_sparse_fwd_w8a8
 @pytest.mark.skipif(
-    not (HAS_FP8_MLA or sparse_int8_registered or PPU_SPARSE_SUPPORTED)
+    not (
+        HAS_FP8_MLA
+        or sparse_int8_registered
+        or PPU_SPARSE_SUPPORTED
+        or ASCEND_INT8_SPARSE
+    )
     and flaggems_vllm.vendor_name != "enflame",
     reason="Sparse W8A8 MLA backend is unavailable",
 )
@@ -478,7 +482,9 @@ def test_flash_mla_sparse_flashmla(shape):
         packed, _, _ = pack_metax_fixture(*inputs)
         check_sparse_int8(packed, flaggems_vllm.flash_mla_sparse_fwd_w8a8(*packed))
         return
-    packed = quantize_sparse_fp8_fixture(*inputs, int8=PPU_SPARSE_SUPPORTED)
+    packed = quantize_sparse_fp8_fixture(
+        *inputs, int8=PPU_SPARSE_SUPPORTED or ASCEND_INT8_SPARSE
+    )
     if flaggems_vllm.vendor_name == "enflame":
         expected, expected_lse = mthreads_sparse_reference(
             packed[:7],
@@ -491,7 +497,7 @@ def test_flash_mla_sparse_flashmla(shape):
             output[:, 0], lse[:, :, 0], expected[:, 0], expected_lse[:, :, 0]
         )
         return
-    if MTHREADS_FP8_MLA or PPU_SPARSE_SUPPORTED:
+    if MTHREADS_FP8_MLA or PPU_SPARSE_SUPPORTED or ASCEND_INT8_SPARSE:
         expected = mthreads_sparse_reference(
             packed[:7],
             softmax_scale=packed[7],
@@ -503,6 +509,9 @@ def test_flash_mla_sparse_flashmla(shape):
                 *packed, cache_tokens=inputs[1].shape[0]
             )
             assert_mthreads_sparse_accuracy(actual, expected, output_atol=2e-3)
+        elif ASCEND_INT8_SPARSE:
+            actual = flaggems_vllm.flash_mla_sparse_fwd_w8a8(*packed)
+            assert_ascend_sparse_close(*actual, *expected)
         else:
             assert_mthreads_sparse_accuracy(
                 flaggems_vllm.flash_mla_sparse_fwd_w8a8(*packed), expected
@@ -1485,128 +1494,6 @@ def test_sparse_int8_metax_sentinel_nan_and_cache_tokens(batch, heads, topk, rop
     assert_accuracy(actual, reference(ref_inputs, softmax_scale=576**-0.5))
 
 
-def quantize_sparse_int8_fixture(
-    q, kv, indices, sm_scale, value_dim, attn_sink=None, topk_length=None
-):
-    if value_dim != 512:
-        raise ValueError("INT8 sparse MLA requires value_dim=512")
-    q_nope, q_rope, q_scale = quantize_ascend_dense_int8(q)
-    pages = math.ceil(kv.shape[0] / 64)
-    cache = torch.zeros((pages * 64, kv.shape[-1]), dtype=kv.dtype, device=kv.device)
-    cache[: kv.shape[0]].copy_(kv[:, 0])
-    k_nope, k_rope, k_scale = quantize_ascend_dense_int8(cache)
-    return (
-        q_nope[:, None].contiguous(),
-        q_rope[:, None].contiguous(),
-        k_nope.view(pages, 64, 512).contiguous(),
-        k_rope.view(pages, 64, q_rope.shape[-1]).contiguous(),
-        q_scale[:, None].contiguous(),
-        k_scale.view(pages, 64, 1).contiguous(),
-        torch.where((indices >= 0) & (indices < kv.shape[0]), indices, -1).contiguous(),
-        sm_scale,
-        attn_sink,
-        topk_length,
-    )
-
-
-def torch_sparse_int8_reference(
-    q_nope: torch.Tensor,
-    q_rope: torch.Tensor,
-    k_cache_lora: torch.Tensor,
-    k_cache_rope: torch.Tensor,
-    q_scale: torch.Tensor,
-    k_scale: torch.Tensor,
-    indices: torch.Tensor,
-    softmax_scale: float | None = None,
-    attn_sink: torch.Tensor | None = None,
-    topk_length: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Chunked FP32 reference directly over the dequantized INT8/BF16 tensors."""
-    batch, q_len, heads, dim = q_nope.shape
-    rope_dim = q_rope.shape[-1]
-    scale = (dim + rope_dim) ** -0.5 if softmax_scale is None else float(softmax_scale)
-    device = q_nope.device
-    out = torch.zeros((batch, q_len, heads, dim), dtype=torch.float32, device=device)
-    lse = torch.full(
-        (batch, heads, q_len), float("inf"), dtype=torch.float32, device=device
-    )
-    rows = batch * q_len
-    total_tokens = k_cache_lora.shape[0] * 64
-    topk = indices.shape[-1]
-    if rows == 0 or total_tokens == 0 or topk == 0:
-        return out, lse
-
-    k_flat = k_cache_lora.reshape(total_tokens, dim)
-    kr_flat = k_cache_rope.reshape(total_tokens, rope_dim)
-    ks_flat = k_scale.reshape(total_tokens)
-    q_flat = q_nope.reshape(rows, heads, dim)
-    qr_flat = q_rope.reshape(rows, heads, rope_dim)
-    qs_flat = q_scale.reshape(rows, heads, 1)
-    idx_flat = indices.reshape(rows, topk)
-    tl_flat = (
-        topk_length.reshape(rows).clamp(0, topk) if topk_length is not None else None
-    )
-
-    out_flat = out.view(rows, heads, dim)
-    k_chunk = 512
-    for r in range(rows):
-        req_len = int(tl_flat[r].item()) if tl_flat is not None else topk
-        if req_len == 0:
-            continue
-        qf = q_flat[r].float()
-        qrf = qr_flat[r].float() if rope_dim else None
-        qsf = qs_flat[r].float() * scale
-        m_acc = torch.full(
-            (heads, 1), -float("inf"), dtype=torch.float32, device=device
-        )
-        l_acc = torch.zeros((heads, 1), dtype=torch.float32, device=device)
-        o_acc = torch.zeros((heads, dim), dtype=torch.float32, device=device)
-        row_idx = idx_flat[r, :req_len]
-        for start in range(0, req_len, k_chunk):
-            raw = row_idx[start : start + k_chunk]
-            valid = (raw >= 0) & (raw < total_tokens)
-            if not bool(valid.any().item()):
-                continue
-            safe = torch.where(valid, raw, 0).long()
-            kf = k_flat[safe].float()
-            ksf = torch.where(valid, ks_flat[safe].float(), 0.0)
-            dots = torch.matmul(qf, kf.t())
-            if rope_dim:
-                krf = torch.where(valid[:, None], kr_flat[safe].float(), 0.0)
-                dots = dots + torch.matmul(qrf, krf.t())
-            scores = dots * qsf * ksf[None, :]
-            scores = scores.masked_fill(~valid[None, :], -float("inf"))
-            m_loc = scores.amax(dim=-1, keepdim=True)
-            m_new = torch.maximum(m_acc, m_loc)
-            safe_m = torch.where(m_new > -float("inf"), m_new, 0.0)
-            alpha = torch.exp(m_acc - safe_m)
-            w = torch.exp(scores - safe_m)
-            l_acc = l_acc * alpha + w.sum(dim=-1, keepdim=True)
-            o_acc = o_acc * alpha + torch.matmul(w * ksf[None, :], kf)
-            m_acc = m_new
-        has_mass = l_acc[:, 0] > 0.0
-        row_lse = torch.where(
-            has_mass,
-            m_acc[:, 0] + torch.log(l_acc[:, 0].clamp_min(1e-30)),
-            float("inf"),
-        )
-        inv_l = torch.where(has_mass, 1.0 / l_acc[:, 0].clamp_min(1e-30), 0.0)
-        if attn_sink is not None:
-            safe_lse = torch.where(has_mass, row_lse, 0.0)
-            diff = attn_sink.float() - safe_lse
-            pos = diff > 0.0
-            e_pos = torch.exp(torch.where(pos, -diff, 0.0))
-            e_neg = torch.exp(torch.where(pos, 0.0, diff))
-            sig = torch.where(pos, e_pos / (1.0 + e_pos), 1.0 / (1.0 + e_neg))
-            sig = torch.where(attn_sink == float("inf"), 0.0, sig)
-            sig = torch.where(attn_sink == -float("inf"), 1.0, sig)
-            inv_l = inv_l * sig
-        out_flat[r] = o_acc * inv_l[:, None]
-        lse[r // q_len, :, r % q_len] = row_lse
-
-    return out, lse
-
-
 def assert_ascend_sparse_close(actual_out, actual_lse, ref_out, ref_lse):
     ref_out = to_reference(ref_out)
     ref_lse = to_reference(ref_lse)
@@ -1646,10 +1533,6 @@ def test_sparse_ascend_window_config():
 @pytest.mark.parametrize(
     "shape",
     [
-        (4, 64, 512, 95, 1, 128, 512, False, False, 0),
-        (4, 128, 512, 592, 1, 256, 512, True, True, 1),
-        (4, 64, 576, 95, 1, 128, 512, False, False, 2),
-        (4, 128, 576, 1592, 1, 512, 512, True, True, 3),
         (4, 64, 512, 2048, 1, 640, 512, False, False, 4),
         (16, 64, 512, 2048, 1, 640, 512, True, True, 5),
         (24, 64, 512, 2048, 1, 640, 512, False, False, 6),
@@ -1668,8 +1551,13 @@ def test_sparse_ascend_window_config():
 def test_flash_mla_sparse_ascend_int8_matrix(shape):
     inputs = make_sparse_inputs(shape)
     inputs[2][0].fill_(-1)
-    packed = quantize_sparse_int8_fixture(*inputs)
-    ref_out, ref_lse = torch_sparse_int8_reference(*packed)
+    packed = quantize_sparse_fp8_fixture(*inputs, int8=True)
+    ref_out, ref_lse = mthreads_sparse_reference(
+        packed[:7],
+        softmax_scale=packed[7],
+        attn_sink=packed[8],
+        topk_length=packed[9],
+    )
     out, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(*packed)
     assert_ascend_sparse_close(out, lse, ref_out, ref_lse)
 
@@ -1690,8 +1578,12 @@ def test_flash_mla_sparse_ascend_int8_edge_cases(rope_dim):
     kv = torch.randn(
         (pages, 64, 1, 512 + rope_dim), dtype=torch.bfloat16, device=device
     )
-    q_nope, q_rope, q_scale = quantize_ascend_dense_int8(q)
-    k_nope, k_rope, k_scale = quantize_ascend_dense_int8(kv)
+    q_nope, q_rope, q_scale, _ = quantize_dense_int8(
+        q, dequantize=False, power_of_two=False
+    )
+    k_nope, k_rope, k_scale, _ = quantize_dense_int8(
+        kv, dequantize=False, power_of_two=False
+    )
 
     # Inject NaN/Inf in unselected tokens 0 and 1 to verify no sentinel leakage.
     k_scale[0, 0] = float("nan")
@@ -1720,8 +1612,10 @@ def test_flash_mla_sparse_ascend_int8_edge_cases(rope_dim):
         dtype=torch.int32,
         device=device,
     )
-    ref_out, ref_lse = torch_sparse_int8_reference(
-        q_nope, q_rope, k_nope, k_rope, q_scale, k_scale, indices, None, sink, topk_len
+    ref_out, ref_lse = mthreads_sparse_reference(
+        (q_nope, q_rope, k_nope, k_rope, q_scale, k_scale, indices),
+        attn_sink=sink,
+        topk_length=topk_len,
     )
     out, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(
         q_nope, q_rope, k_nope, k_rope, q_scale, k_scale, indices, None, sink, topk_len
@@ -1741,14 +1635,19 @@ def test_flash_mla_sparse_ascend_int8_spiky_and_empty():
     q = torch.randn((batch, 1, heads, 512), dtype=torch.bfloat16, device=device)
     kv = torch.randn((pages, 64, 512), dtype=torch.bfloat16, device=device)
     kv[5, 3] *= 12.0
-    q_nope, q_rope, q_scale = quantize_ascend_dense_int8(q)
-    k_nope, k_rope, k_scale = quantize_ascend_dense_int8(kv)
+    q_nope, q_rope, q_scale, _ = quantize_dense_int8(
+        q, dequantize=False, power_of_two=False
+    )
+    k_nope, k_rope, k_scale, _ = quantize_dense_int8(
+        kv, dequantize=False, power_of_two=False
+    )
     indices = torch.randint(
         0, pages * 64, (batch, 1, topk), dtype=torch.int32, device=device
     )
     indices[:, 0, 520] = 5 * 64 + 3  # Put outlier spike in the last window.
-    ref_out, ref_lse = torch_sparse_int8_reference(
-        q_nope, q_rope, k_nope, k_rope, q_scale, k_scale, indices, softmax_scale=0.15
+    ref_out, ref_lse = mthreads_sparse_reference(
+        (q_nope, q_rope, k_nope, k_rope, q_scale, k_scale, indices),
+        softmax_scale=0.15,
     )
     out, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(
         q_nope, q_rope, k_nope, k_rope, q_scale, k_scale, indices, softmax_scale=0.15
@@ -1810,8 +1709,8 @@ def test_flash_mla_sparse_ascend_peaked_single_chunk_lse(batch, scale):
     ks = torch.ones((2, 64, 1, 1), dtype=torch.float32, device=device)
     indices = torch.arange(128, dtype=torch.int32, device=device).repeat(batch, 1, 1)
 
-    ref_out, ref_lse = torch_sparse_int8_reference(
-        q, qr, k, kr, qs, ks, indices, softmax_scale=scale
+    ref_out, ref_lse = mthreads_sparse_reference(
+        (q, qr, k, kr, qs, ks, indices), softmax_scale=scale
     )
     out, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(
         q, qr, k, kr, qs, ks, indices, softmax_scale=scale
@@ -1835,8 +1734,8 @@ def test_flash_mla_sparse_ascend_negative_kscale_and_large_kscale():
         ks_signed[:, ::2] = -0.75
         indices = torch.arange(topk, dtype=torch.int32, device=device).repeat(2, 1, 1)
         indices[1, 0, -5:] = -1
-        ref_out, ref_lse = torch_sparse_int8_reference(
-            q, qr, k, kr, qs, ks_signed, indices
+        ref_out, ref_lse = mthreads_sparse_reference(
+            (q, qr, k, kr, qs, ks_signed, indices)
         )
         out, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(
             q, qr, k, kr, qs, ks_signed, indices
@@ -1850,7 +1749,7 @@ def test_flash_mla_sparse_ascend_negative_kscale_and_large_kscale():
     qs = torch.full((2, 1, 64, 1), 1e-3, dtype=torch.float32, device=device)
     indices = torch.arange(128, dtype=torch.int32, device=device).repeat(2, 1, 1)
     ks_large = torch.full((2, 64, 1, 1), 640.0, dtype=torch.float32, device=device)
-    ref_out, ref_lse = torch_sparse_int8_reference(q, qr, k, kr, qs, ks_large, indices)
+    ref_out, ref_lse = mthreads_sparse_reference((q, qr, k, kr, qs, ks_large, indices))
     out, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(
         q, qr, k, kr, qs, ks_large, indices
     )

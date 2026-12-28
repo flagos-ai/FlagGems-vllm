@@ -30,7 +30,7 @@ from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import (
     prepare_flash_mla_with_kvcache_fwd_w8a8_fp8,
 )
 from tests.test_flash_mla_with_kvcache_w8a8 import (
-    ASCEND_INT8,
+    IS_ASCEND,
     IS_HCU,
     IS_METAX,
     IS_MTHREADS,
@@ -39,8 +39,8 @@ from tests.test_flash_mla_with_kvcache_w8a8 import (
     assert_dense_w8a8_close,
     metax_benchmark_reference,
     prepare_metax_benchmark,
-    quantize_ascend_dense_int8,
     quantize_dense,
+    quantize_dense_int8,
     run_metax_prepared,
     torch_reference,
 )
@@ -95,6 +95,10 @@ try:
             importlib.util.find_spec("vllm") is not None
             and importlib.util.find_spec("flash_mla") is not None
         )
+    elif IS_ASCEND:
+        import torch_npu
+
+        HAS_NATIVE_FLASHMLA = hasattr(torch_npu, "npu_fused_infer_attention_score_v2")
     else:
         from flash_mla_fp8 import flash_mla_ckv_fp8_per_token as native_flash_mla
         from flash_mla_fp8 import get_mla_metadata as native_get_mla_metadata
@@ -160,6 +164,16 @@ class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
             return
         if not HAS_NATIVE_FLASHMLA:
             raise RuntimeError("The backend-native FlashMLA baseline is required")
+        if IS_ASCEND:
+            import torch_npu
+
+            super().__init__(
+                "flash_mla_with_kvcache_w8a8",
+                torch_npu.npu_fused_infer_attention_score_v2,
+                [torch.bfloat16],
+            )
+            self.set_gems(flaggems_vllm.flash_mla_with_kvcache_w8a8)
+            return
         if IS_PPU:
             from vllm.plugins import load_general_plugins
 
@@ -177,11 +191,9 @@ class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
         self.set_gems(run_metax_prepared if IS_METAX else run_prepared)
 
     def set_more_shapes(self):
-        if (
-            IS_PPU
-            and Path(Config.shape_file).resolve()
-            == Path(self.DEFAULT_SHAPE_FILES).resolve()
-        ):
+        if (IS_PPU or IS_ASCEND) and Path(Config.shape_file).resolve() == Path(
+            self.DEFAULT_SHAPE_FILES
+        ).resolve():
             return [
                 (128, queries, length, heads, varlen)
                 for length in (4096, 8192, 16384)
@@ -191,7 +203,48 @@ class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
             ]
         return []
 
+    def _get_ascend_inputs(self, dtype):
+        torch.manual_seed(0)
+        for shape in self.shapes:
+            param = TestParam(*shape)
+            inputs, native_args, native_kwargs = ascend_inputs(param, dtype)
+            self.native_input = native_args, native_kwargs
+            self.input_shapes = super().record_shapes(*inputs, causal=True)
+            expected = _ascend_dense_fp32_reference(inputs)
+            cand_out, cand_lse = self.gems_op(*inputs, causal=True)
+            _assert_ascend_dense_fp32_close(
+                (cand_out, cand_lse), expected, f"candidate {shape}"
+            )
+            base_out, base_lse = self.torch_op(*native_args, **native_kwargs)
+            if param.seq_q == 1:
+                base_out = base_out.permute(1, 2, 0, 3).contiguous()
+                base_lse = base_lse.squeeze(-1).contiguous()
+            else:
+                base_out = (
+                    base_out.transpose(0, 1)
+                    .contiguous()
+                    .view(param.batch, param.seq_q, param.h_q, 512)
+                )
+                base_lse = (
+                    base_lse.view(param.batch, param.seq_q, param.h_q)
+                    .transpose(1, 2)
+                    .contiguous()
+                )
+            try:
+                _assert_ascend_dense_fp32_close(
+                    (base_out, base_lse), expected, f"baseline {shape}"
+                )
+            except AssertionError as error:
+                raise AssertionError(
+                    f"[BASELINE_FAIL] Ascend dense MLA baseline vs FP32 ref: {error}"
+                ) from error
+            del expected, cand_out, cand_lse, base_out, base_lse
+            yield (*inputs, {"causal": True})
+
     def get_input_iter(self, dtype):
+        if IS_ASCEND:
+            yield from self._get_ascend_inputs(dtype)
+            return
         for shape in self.shapes:
             self.gems_input = None
             self.native_input = None
@@ -295,13 +348,16 @@ class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
                     yield (*native_args, kwargs)
 
     def get_latency(self, op, *args, **kwargs):
-        if op is self.gems_op and flaggems_vllm.vendor_name != "enflame":
+        if op is self.gems_op and flaggems_vllm.vendor_name not in (
+            "enflame",
+            "ascend",
+        ):
             latency = super().get_latency(op, *self.gems_input)
             if IS_METAX:
                 handle = self.gems_input[0]
                 assert_dense_w8a8_close((handle.output, handle.lse), self.reference)
             return latency
-        if (IS_HCU or IS_MTHREADS or IS_PPU) and op is self.torch_op:
+        if (IS_HCU or IS_MTHREADS or IS_PPU or IS_ASCEND) and op is self.torch_op:
             native_args, native_kwargs = self.native_input
             return super().get_latency(op, *native_args, **native_kwargs)
         return super().get_latency(op, *args, **kwargs)
@@ -361,8 +417,9 @@ def ascend_inputs(param, dtype):
         batch, pages
     )
     seq = torch.tensor(lengths, dtype=torch.int32, device=device)
-    q, qr, qs = quantize_ascend_dense_int8(
+    q, qr, qs, _ = quantize_dense_int8(
         torch.randn(batch, queries, heads, 576, dtype=dtype, device=device),
+        dequantize=False,
         power_of_two=True,
     )
     prefix = (batch * pages, 64, 1)
@@ -375,7 +432,7 @@ def ascend_inputs(param, dtype):
     for start in range(0, batch * pages, 256):
         chunk = slice(start, start + 256)
         x = torch.randn((*k[chunk].shape[:-1], 576), device=device, dtype=dtype)
-        kc, rc, sc = quantize_ascend_dense_int8(x, power_of_two=True)
+        kc, rc, sc, _ = quantize_dense_int8(x, dequantize=False, power_of_two=True)
         k[chunk], kr[chunk], ks[chunk] = kc, rc, sc
         native_k[chunk], native_kr[chunk] = kc.float() * sc, rc.float() * sc
     q_bf = (q.float() * qs).to(dtype)
@@ -459,75 +516,10 @@ def _assert_ascend_dense_fp32_close(actual, expected, label: str):
     torch.testing.assert_close(lse, ref_lse, atol=2e-4, rtol=1.3e-6)
 
 
-class AscendDenseMLABenchmark(base.Benchmark):
-    def __init__(self):
-        import torch_npu
-
-        super().__init__(
-            "flash_mla_with_kvcache_w8a8",
-            torch_npu.npu_fused_infer_attention_score_v2,
-            [torch.bfloat16],
-        )
-        self.set_gems(flaggems_vllm.flash_mla_with_kvcache_w8a8)
-
-    def set_more_shapes(self):
-        # Complete the original dense decode matrix for comprehensive runs.
-        return list(
-            product(
-                (128,), (1, 2), (4096, 8192, 16384), (16, 32, 64, 128), (False, True)
-            )
-        )
-
-    def get_input_iter(self, dtype):
-        torch.manual_seed(0)
-        for shape in self.shapes:
-            param = TestParam(*shape)
-            inputs, self.native_args, self.native_kwargs = ascend_inputs(param, dtype)
-            expected = _ascend_dense_fp32_reference(inputs)
-            cand_out, cand_lse = self.gems_op(*inputs, causal=True)
-            _assert_ascend_dense_fp32_close(
-                (cand_out, cand_lse), expected, f"candidate {shape}"
-            )
-            base_out, base_lse = self.torch_op(*self.native_args, **self.native_kwargs)
-            if param.seq_q == 1:
-                base_out = base_out.permute(1, 2, 0, 3).contiguous()
-                base_lse = base_lse.squeeze(-1).contiguous()
-            else:
-                base_out = (
-                    base_out.transpose(0, 1)
-                    .contiguous()
-                    .view(param.batch, param.seq_q, param.h_q, 512)
-                )
-                base_lse = (
-                    base_lse.view(param.batch, param.seq_q, param.h_q)
-                    .transpose(1, 2)
-                    .contiguous()
-                )
-            try:
-                _assert_ascend_dense_fp32_close(
-                    (base_out, base_lse), expected, f"baseline {shape}"
-                )
-            except AssertionError as error:
-                raise AssertionError(
-                    f"[BASELINE_FAIL] Ascend dense MLA baseline vs FP32 ref: {error}"
-                ) from error
-            del expected, cand_out, cand_lse, base_out, base_lse
-            yield (*inputs, {"causal": True})
-
-    def get_latency(self, op, *args, **kwargs):
-        if op is self.torch_op:
-            return super().get_latency(op, *self.native_args, **self.native_kwargs)
-        return super().get_latency(op, *args, **kwargs)
-
-
 @pytest.mark.flash_mla_with_kvcache_w8a8
 @pytest.mark.skipif(
-    not (ASCEND_INT8 or (SUPPORTED and HAS_NATIVE_FLASHMLA))
-    and flaggems_vllm.vendor_name != "enflame",
+    not (SUPPORTED and HAS_NATIVE_FLASHMLA) and flaggems_vllm.vendor_name != "enflame",
     reason="W8A8 MLA benchmark requires a supported device and its native baseline",
 )
 def test_flash_mla_with_kvcache_w8a8():
-    if ASCEND_INT8:
-        AscendDenseMLABenchmark().run()
-    else:
-        FlashMLAWithKVCacheW8A8Benchmark().run()
+    FlashMLAWithKVCacheW8A8Benchmark().run()
