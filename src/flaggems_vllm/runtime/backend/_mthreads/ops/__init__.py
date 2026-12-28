@@ -124,6 +124,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.megagate import (
     create_megagate_context,
     megagate,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.megamoe import megamoe_fp8
 from flaggems_vllm.runtime.backend._mthreads.ops.megapreattention import (
     megapreattention,
 )
@@ -277,6 +278,7 @@ __all__ = [
     "matmul_persistent",
     "mega_mhc",
     "megagate",
+    "megamoe_fp8",
     "megapreattention",
     "mhc_pre_broadcast",
     "mhc_pre_with_norm",
