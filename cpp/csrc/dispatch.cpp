@@ -28,6 +28,12 @@ bool capturing(flag_gems::backend::RawStreamType stream) {
               "Cannot query MLU queue capture status");
   TORCH_CHECK(status != cnrtQueueCaptureStatusInvalidated, "Invalidated MLU capture");
   return status == cnrtQueueCaptureStatusActive;
+#elif defined(BACKEND_MUSA)
+  musaStreamCaptureStatus status{};
+  TORCH_CHECK(musaStreamIsCapturing(stream, &status) == musaSuccess,
+              "Cannot query MUSA stream capture");
+  TORCH_CHECK(status != musaStreamCaptureStatusInvalidated, "Invalidated MUSA capture");
+  return status == musaStreamCaptureStatusActive;
 #else
   return triton_jit::stream_is_capturing(reinterpret_cast<void*>(stream));
 #endif
@@ -37,13 +43,34 @@ bool capturing(flag_gems::backend::RawStreamType stream) {
 void bind(py::module_& m, const char* op, Wrapper wrapper, const char* module,
           const char* auxiliary, Input input) {
   const std::string name(op);
-  const std::string path(module ? module : op);
-  if (!m.attr("_enabled_ops").contains(py::str(name))) return;
-  auto mod = py::module_::import(("flaggems_vllm.ops." + path).c_str());
-  const Obj original = mod.attr(op);
+  if (!m.attr("_enabled_ops").contains(py::str(name)) ||
+      m.attr("_modules").contains(py::str(name)))
+    return;
+  const std::string leaf(module ? module : op);
+  const std::string shared = "flaggems_vllm.ops." + leaf;
+#if defined(BACKEND_MUSA)
+  Binding binding{shared, shared, auxiliary};
+  resolve_vendor(name, binding);
+  const auto& path = binding.entry;
+  const auto& source = binding.kernel;
+  auxiliary = binding.adapter;
+#else
+  const auto& path = shared;
+  const auto& source = shared;
+#endif
+  auto mod = py::module_::import(source.c_str());
+  const Obj original = (path == source ? mod : py::module_::import(path.c_str())).attr(op);
+#if defined(BACKEND_MUSA)
+  const Obj active = py::module_::import("flaggems_vllm").attr(op);
+  if (!original.is(active)) throw py::import_error("Mismatched vendor entry: " + name);
+#endif
   const Obj torch = py::module_::import("torch");
   const Obj compiling = torch.attr("compiler").attr("is_compiling");
   Metadata meta;
+#if defined(BACKEND_MUSA)
+  if (name == "topk_softplus_sqrt" || name == "grouped_topk")
+    meta.has_tle = mod.attr("HAS_TLE").cast<bool>();
+#endif
   meta.source = mod.attr("__file__").cast<std::string>();
   if (auxiliary)
     meta.auxiliary = py::module_::import(auxiliary).attr("__file__").cast<std::string>();
@@ -57,13 +84,20 @@ void bind(py::module_& m, const char* op, Wrapper wrapper, const char* module,
   if (name == "silu_and_mul_quant") {
     const Obj device = py::module_::import("flaggems_vllm.runtime").attr("device").attr("name");
     meta.default_dtype = mod.attr("_setup_fp8")(torch.attr("device")(device));
+#if defined(BACKEND_MUSA)
+    meta.fp8_format = mod.attr("_fp8_fmt")(meta.default_dtype).cast<py::tuple>()[0].cast<int>();
+#endif
   }
   if (name == "fused_recurrent_kda_fwd") {
     const Obj logger = mod.attr("logger");
     meta.debug_enabled = logger.attr("isEnabledFor");
     meta.debug = logger.attr("debug");
     meta.debug_level = py::module_::import("logging").attr("DEBUG");
+#if defined(BACKEND_MUSA)
+    meta.debug_message = py::str("GEMS_MTHREADS FUSED_RECURRENT_KDA_FWD");
+#else
     meta.debug_message = py::str("GEMS FUSED_RECURRENT_KDA_FWD");
+#endif
   }
   const auto inspect = py::module_::import("inspect");
   const auto sig = inspect.attr("signature")(original);
@@ -104,8 +138,12 @@ void bind(py::module_& m, const char* op, Wrapper wrapper, const char* module,
           flag_gems::backend::getCurrentStream(c.first.device()));
       // Warm launches can be recorded. Forbid JIT compilation during capture
       // even if the installed JIT cannot identify this vendor's stream.
+#if defined(BACKEND_MUSA)
+      c.capturing = capturing(c.stream);
+#else
       std::optional<triton_jit::ScopedFreeze> freeze;
       if (capturing(c.stream)) freeze.emplace();
+#endif
       auto out = wrapper(c);
       TORCH_CHECK(c.launches || !c.first.numel(), "Fast path did not launch: ", name);
       ++native_calls[name];
@@ -130,6 +168,10 @@ void bind_ops(py::module_& m) {
   const Obj enabled = dispatch.attr("ENABLED_OPS")[m.attr("backend")];
   if (!py::len(enabled)) return;
   m.attr("_enabled_ops") = enabled;
+#if defined(BACKEND_MUSA)
+  bind_vendor(m);
+  bind_gpu(m);
+#endif
   bind_cast(m);
   bind_dense(m);
   bind_sequence(m);

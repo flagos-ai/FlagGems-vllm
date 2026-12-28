@@ -24,7 +24,7 @@ from pathlib import Path
 from types import FunctionType
 
 # Also read by setup_cpp.py, without importing Torch or any device plugin.
-WRAPPER_ABI = 6
+WRAPPER_ABI = 8
 BACKENDS = {
     "nvidia": "CUDA",
     "iluvatar": "IX",
@@ -71,7 +71,7 @@ COMMON_OPS = frozenset(
         "unpack_seq_triton",
     }
 )
-MLU_ONLY_OPS = frozenset(
+MLU_SPECIALIZED_OPS = frozenset(
     {
         "grouped_topk",
         "gumbel_sample",
@@ -80,11 +80,19 @@ MLU_ONLY_OPS = frozenset(
         "fused_inv_rope_fp8_quant",
     }
 )
+# Freeze the rollout by backend.
+_FP8_E4M3 = frozenset(
+    {
+        "indexer_k_quant_and_cache",
+        "per_token_group_quant_fp8",
+        "fused_inv_rope_fp8_quant",
+    }
+)
 ENABLED_OPS = {
     "CUDA": frozenset(),
     "IX": frozenset(),
-    "MUSA": frozenset(),
-    "MLU": COMMON_OPS | MLU_ONLY_OPS,
+    "MUSA": COMMON_OPS | {"grouped_topk", "gumbel_sample"} | _FP8_E4M3,
+    "MLU": COMMON_OPS | MLU_SPECIALIZED_OPS,
     "NPU": frozenset(),
 }
 
@@ -146,12 +154,13 @@ def install_cpp_ops(namespace, vendor):
         return
     try:
         ext = _load_extension(backend)
-        # Only replace the original public entry, never a vendor override.
+        # Bind the effective package export only if the leaf still owns it.
         bindings = ext._modules
         updates = {}
         aliases = []
         for name, module in bindings.items():
-            original = getattr(import_module(f"flaggems_vllm.ops.{module}"), name)
+            # Binding metadata identifies the effective leaf, including vendor overrides.
+            original = getattr(import_module(module), name)
             if namespace.get(name) is original:
                 native = getattr(ext, name)
                 entry = _public_entry(original, native)
@@ -159,12 +168,10 @@ def install_cpp_ops(namespace, vendor):
                 aliases.append(
                     (import_module(entry.__module__), entry.__qualname__, entry)
                 )
-                # Keep package re-exports consistent, but never replace overrides.
                 parts = module.split(".")[:-1]
-                for end in range(len(parts) + 1):
-                    package = import_module(
-                        ".".join(["flaggems_vllm.ops", *parts[:end]])
-                    )
+                # Update only packages that already export this exact function.
+                for end in range(2, len(parts) + 1):
+                    package = import_module(".".join(parts[:end]))
                     if getattr(package, name, None) is original:
                         aliases.append((package, name, entry))
         if not updates:

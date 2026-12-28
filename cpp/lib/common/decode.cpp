@@ -34,8 +34,16 @@ Obj kda(Call& c) {
     c.meta.debug(c.meta.debug_message);
   auto out = at::empty_like(v);
   c.use_aux();
+#if defined(BACKEND_MUSA)
+  require(d == 64 && h == 4 && n <= 1024);
+  int bv = n >= 128 ? 64 : 16;
+  c.warps = bv == 64 ? 8 : 4;
+  c.stages = 1;
+  c.run("_kda", 64 / bv, h, n, q, k, v, g, beta, out, state, cu, idx, n, bv);
+#else
   c.run("_decode_kda", n * h * (w / 16), 1, 1, q, k, v, g, beta, out, state, cu, idx,
         float(1. / std::sqrt(d)), n, h, d, w);
+#endif
   return py::make_tuple(out, c.args[6]);
 }
 
@@ -58,6 +66,9 @@ Obj reject(Call& c) {
   auto mx = at::empty({n, blocks}, x.options().dtype(at::kFloat)), sum = at::empty_like(mx);
   auto out = at::empty({r, steps + 1}, ids.options()),
        counts = at::empty({r}, x.options().dtype(at::kInt));
+#if defined(BACKEND_MUSA)
+  c.warps = 8;
+#endif
   c.run("_compute_local_stats_kernel", n, blocks, 1, ids, mx, sum, std::nullopt, std::nullopt,
         x, v, std::nullopt, 0, 0, std::nullopt, exp, loc, t, v, n, blocks, 0, false, false,
         false, 1024);
@@ -69,8 +80,8 @@ Obj reject(Call& c) {
 
 Obj mla(Call& c) {
   auto pos = c.tensor(0, 1), q = c.tensor(1, 3), k = c.tensor(2), kv = c.tensor(3, 2),
-       cs = c.tensor(4, 2);
-  auto slots = c.tensor(6, 1), cache = c.tensor(7, 3), scale = c.tensor(9);
+       cs = c.weight(4, 2);
+  auto slots = c.tensor(6, 1), cache = c.tensor(7, 3), scale = c.weight(9, -1);
   int m = q.size(0), h = q.size(1), page = cache.size(1);
   require(narrow(q) && q.size(2) == 64 && h <= 256 && k.scalar_type() == q.scalar_type() &&
           kv.scalar_type() == q.scalar_type() && (shape(k, {m, 64}) || shape(k, {m, 1, 64})) &&
@@ -83,11 +94,22 @@ Obj mla(Call& c) {
     require(separate(q, t) && separate(k, t) && separate(cache, t));
   require(separate(q, k) && separate(cache, q) && separate(cache, k));
   bool neox = c.boolean(5);
+#if defined(BACKEND_MUSA)
+  require(h <= 128 && pos.stride(0) == 1 && slots.stride(0) == 1);
+  const int tile = std::min(16, pow2(h));
+  c.stages = 3;
+  c.run("_q_pe_rope_kernel", m, divup(h, tile), 1, pos, q, cs, 64, h * 64, 64, h, m, 32, 32,
+        tile, 1, neox);
+  c.run("_q_pe_rope_kernel", m, 1, 1, pos, k, cs, 64, 64, 64, 1, m, 32, 32, 1, 1, neox);
+  c.run("_k_pe_cache_store_kernel", m, 1, 1, kv, k, slots, cache, scale, 512, 64, page * 576,
+        576, m, 512, page, 0, 32, 32, 512, 1, true);
+#else
   c.run("_q_pe_rope_kernel", m, divup(h, 4), 1, pos, q, cs, 64, h * 64, 64, h, m, 32, 32, 4, 1,
         neox);
   c.run("_k_pe_cache_fused_kernel", m, 1, 1, pos, k, kv, cs, slots, cache, scale, 64, 64, 512,
         page * 576, 576, m, 512, page, 0, 32, 32, 512, 1, neox, false,
         q.scalar_type() == at::kHalf);
+#endif
   return py::none();
 }
 
@@ -113,9 +135,44 @@ Obj mhc(Call& c) {
     c.use_aux();
   } else
     c.number(9, 1, 1);
-  auto bf = at::empty({24, k}, x.options()), proj = at::empty({n, 24}, w.options());
   auto a = at::empty({n, 4, 1}, w.options()), mat = at::empty({n, 4, 4}, w.options()),
        y = at::empty({n, d}, x.options());
+#if defined(BACKEND_MUSA)
+  if constexpr (broadcast) {
+    require(d == 1280);
+    auto weight = w.to(at::kBFloat16).t().contiguous(),
+         product = at::empty({n, 24}, x.options());
+    auto res = at::empty({n, 4, d}, x.options());
+    c.run("bmm_kernel", divup(n, 32), 1, 1, x, weight, product, n, 24, d, 1, 32, 32, 32, 1,
+          false, false, true, false);
+    c.use_original();
+    c.warps = 16;
+    c.stages = 1;
+    if (n <= 32)
+      c.run("mhc_pre_broadcast_single_block_kernel", n, 1, 1, product, s, b, x, norm, a, mat, y,
+            res, n, d, 1, 4 * d, d, 1, d, 1, d, rms, pre, sink, post, rep, eps, 24, 2048);
+    else
+      c.run("mhc_pre_broadcast_fused_kernel_hc_mult_4", n, 1, 1, product, s, b, x, norm, a, mat,
+            y, res, n, 1, d, 1, 4 * d, d, 1, d, 1, d, rms, pre, sink, post, rep, eps, 24, 2048);
+    return py::make_tuple(res, a, mat, y);
+  }
+#endif
+#if defined(BACKEND_MUSA)
+  require(d == 1280);
+  // Match the MUSA projection layout. Packing each current weight also
+  // makes replay observe content updates to a fixed storage address.
+  auto bf = at::empty({k, 32}, x.options()), proj = at::empty({n, 24}, w.options());
+  c.run("_mhc_pack_kernel", divup(k * 32, 1024), 1, 1, w, bf, k, 24, 32, 1024);
+  int rows = n == 1 ? 1 : (n <= 8 ? 8 : 64);
+  c.warps = 8;
+  c.run("mhc_pre_proj_gemm_kernel", divup(n, rows), 1, 1, x, bf, proj, n, k, k, 32, 1, 24, rows,
+        rows == 8 ? 256 : 128, 32);
+  c.warps = 16;
+  c.stages = 1;
+  c.run("mhc_pre_mm_fuse_kernel", n, 1, 1, proj, s, b, x, a, mat, y, n, 1, k, d, 1, d, 1, d, k,
+        rms, pre, sink, post, rep, 24, 1024);
+#else
+  auto bf = at::empty({24, k}, x.options()), proj = at::empty({n, 24}, w.options());
   c.run("_mhc_cast_kernel", divup(24 * k, 1024), 1, 1, w, bf, 24, k, k, 1, 1024);
   auto p = broadcast ? at::empty({n, 24}, x.options()) : proj;
   c.run("mhc_pre_proj_gemm_kernel", divup(n, 16), 1, 1, x, bf, p, n, k, k, 1, k, 24, 16, 64,
@@ -130,6 +187,7 @@ Obj mhc(Call& c) {
   }
   c.run("mhc_pre_mm_fuse_kernel", n, 1, 1, proj, s, b, x, a, mat, y, n, 1, k, d, 1, d, 1, d, k,
         rms, pre, sink, post, rep, 24, 512);
+#endif
   return py::make_tuple(a, mat, y);
 }
 }  // namespace

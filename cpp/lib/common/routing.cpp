@@ -20,10 +20,17 @@ Obj silu(Call& c) {
   int m = x.size(0), d = x.size(1) / 2;
   require(narrow(x) && x.size(1) == 2 * d && d > 0 && s.scalar_type() == at::kFloat &&
           s.dim() <= 1 && s.numel() == 1 && c.none(2));
+#if defined(BACKEND_MUSA)
+  require(d == 1024 && m <= 1024);
+  require(c.meta.fp8_format == 0);
+  auto out = at::empty({m, d}, x.options().dtype(at::kFloat8_e4m3fn));
+  c.run("_silu_and_mul_quant_kernel", 1, m, 1, x, out, s, d, 1024, 448.f, 0, false, 1, 1, 1);
+#else
   require(c.meta.default_dtype.is(c.meta.e4m3));
   auto out = at::empty({m, d}, x.options().dtype(at::kFloat8_e4m3fn));
   c.run("_silu_and_mul_quant_kernel", divup(d, 1024), m, 1, x, out.view(at::kByte), s, d, 1024,
         448., 5, false, d % 1024 == 0, 1, 1);
+#endif
   return py::cast(out);
 }
 Obj align(Call& c) {

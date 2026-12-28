@@ -67,6 +67,10 @@ enum class Input { Dense, Pitched, ReadOnlyStrided };
 
 struct Metadata {
   std::string source, auxiliary;
+#if defined(BACKEND_MUSA)
+  bool has_tle = false;
+  int fp8_format = -1;
+#endif
   Obj tensor_type, parameter_type;
   Obj fp32, fp16, bf16, e4m3, default_dtype;
   Obj debug_enabled, debug_level, debug, debug_message;
@@ -96,6 +100,15 @@ inline bool separate(const T& x, const T& y) {
   return a < b ? b - a >= x.nbytes() : a - b >= y.nbytes();
 }
 
+#if defined(BACKEND_MUSA)
+struct GpuKernel;
+GpuKernel& lookup_gpu_kernel(const std::string& source, const char* name, bool capturing);
+const triton_jit::StaticSignature& static_signature(const GpuKernel& kernel);
+void launch_gpu(GpuKernel& kernel, flag_gems::backend::RawStreamType stream, bool capturing,
+                int device, int x, int y, int z, int warps, int stages,
+                const std::string& signature, void** args, size_t count);
+#endif
+
 struct Call {
   const Metadata& meta;
   std::array<py::handle, 32> args{};
@@ -103,6 +116,10 @@ struct Call {
   unsigned launches = 0;
   bool fuse = true;
   flag_gems::backend::RawStreamType stream{};
+#if defined(BACKEND_MUSA)
+  int warps = 4, stages = 2;
+  bool capturing = false;
+#endif
   bool auxiliary = false;
   void use_aux() { auxiliary = true; }
   void use_original() { auxiliary = false; }
@@ -147,18 +164,51 @@ struct Call {
   void run(const char* name, int x, int y, int z, Args... params) {
     require(x > 0 && x <= MaxX && y > 0 && y <= Platform::max_grid_yz && z > 0 &&
             z <= Platform::max_grid_yz);
+#if defined(BACKEND_MUSA)
+    auto& kernel = lookup_gpu_kernel(auxiliary ? meta.auxiliary : meta.source, name, capturing);
+    const auto& spec = static_signature(kernel);
+    TORCH_CHECK(spec.num_args == sizeof...(params), "GPU argument count mismatch: ", name);
+    triton_jit::ParameterBuffer buffer;
+    buffer.reserve(spec.num_args);
+    c10::SmallVector<std::string> types;
+    types.reserve(spec.num_args);
+    triton_jit::ArgHandle handler{spec, buffer, types, 0};
+    (handler.handle_arg(params), ...);
+    // The paired MUSA JIT launch ABI appends two scratch pointers.
+    handler.append_global_scratch();
+    handler.append_global_scratch();
+    auto pointers = buffer.get_ptrs();
+    ++launches;
+    launch_gpu(kernel, stream, capturing, first.device().index(), x, y, z, warps, stages,
+               triton_jit::join_sig(types), pointers.data(), pointers.size());
+#else
     const auto& kernel = triton_jit::TritonJITFunction::get_instance(
         auxiliary ? meta.auxiliary : meta.source, name);
     ++launches;
     triton_jit::CompileOptions options{1, 1, {}};
     if (!fuse) options.extra["enable_fp_fusion"] = "false";
     kernel(stream, x, y, z, options, params...);
+#endif
   }
 };
 using Wrapper = Obj (*)(Call&);
 void bind(py::module_& m, const char* op, Wrapper wrapper, const char* module = nullptr,
           const char* auxiliary = nullptr, Input input = Input::Dense);
 void bind_ops(py::module_& m);
+#if defined(BACKEND_MUSA)
+// The public Python entry can delegate to a different Triton module.
+// Resolve both once, before installing any public wrapper.
+struct Binding {
+  std::string entry;
+  std::string kernel;
+  const char* adapter;
+};
+void resolve_vendor(const std::string& name, Binding& binding);
+void bind_vendor(py::module_& m);
+void launch_moe(Call&, const T&, const T&, int, int, int);
+void launch_qkv(Call&, const T&, const T&, const T&, const T&, const T&, const T&, float);
+void bind_gpu(py::module_& m);
+#endif
 void bind_cast(py::module_& m);
 #if defined(BACKEND_MLU)
 void bind_mlu_routing(py::module_& m);

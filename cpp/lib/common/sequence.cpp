@@ -26,8 +26,15 @@ Obj topk(Call& c) {
           c.none(6) && c.none(7) && c.none(8));
   require(separate(w, idx) && separate(w, slots) && separate(idx, slots) && separate(w, a) &&
           separate(idx, a) && separate(slots, a));
+#if defined(BACKEND_MUSA)
+  require(c.meta.has_tle);
+  c.warps = c.stages = 1;
+  c.run("_fused_topk_kernel_tle", m, 1, 1, a, w, idx, slots, a, m, e, k, c.boolean(4),
+        c.scalar(5), false, pow2(e), pow2(k));
+#else
   c.run("_fused_topk_kernel", m, 1, 1, a, w, idx, slots, a, m, e, k, c.boolean(4), c.scalar(5),
         false, pow2(e));
+#endif
   return py::none();
 }
 Obj global(Call& c) {
@@ -117,9 +124,29 @@ Obj post(Call& c) {
 Obj pre(Call& c) {
   auto x = c.tensor(0, 3), w = c.weight(1, 2), s = c.weight(2, 1), b = c.weight(3, 1);
   int n = x.size(0), h = x.size(1), d = x.size(2), k = d * h;
-  require(narrow(x) && fp32(w) && fp32(s) && fp32(b) && n < 256 && h <= 8 && d <= 8192 &&
+  require(narrow(x) && fp32(w) && fp32(s) && fp32(b) && n <= 512 && h <= 8 && d <= 8192 &&
           shape(w, {2 * h, k}) && s.numel() == 2 && b.numel() == 2 * h);
   auto mag = c.scalar(4), eps = c.scalar(5), norm = c.scalar(6);
+#if defined(BACKEND_MUSA)
+  require(h == 4 && d == 2048);
+  c.stages = 3;
+  constexpr int first_prefill = 32, prefill_splits = 32, rows = 4, bk_tile = 256, pipe = 1;
+  if (n >= first_prefill) {
+    auto ss = at::empty({prefill_splits, n}, w.options()),
+         mix = at::empty({prefill_splits, n, 2 * h}, w.options());
+    auto out = at::empty({n, d}, x.options()), post = at::empty({n, h}, w.options());
+    c.warps = rows == 8 ? 1 : 4;
+    c.run("_ihc_pre_stage1", divup(n, rows), prefill_splits, 1, x, w, ss, mix, n, k,
+          k / prefill_splits, 2 * h, rows, bk_tile, prefill_splits, pipe);
+    c.warps = 4;
+    c.run("_ihc_pre_stage2", n, divup(d, 1024), 1, x, mix, ss, s, b, out, post, n, d, k, h, h,
+          2 * h, prefill_splits, prefill_splits, 1024, mag, norm, eps);
+    return py::make_tuple(out, post);
+  }
+  c.warps = 1;
+#else
+  require(n < 256);
+#endif
   int bk = n < 2 ? 128 : n < 16 ? 256 : n < 64 ? 512 : 1024;
   int splits = divup(k, bk), stride = 1 + 2 * h;
   auto tmp = at::empty({n, splits, stride}, w.options());
@@ -127,6 +154,9 @@ Obj pre(Call& c) {
   c.fuse = false;
   c.run("_ihc_pre_stage1_decode", n, splits, 1, x, w, tmp, k, 2 * h, 2 * pow2(h), splits, bk,
         stride);
+#if defined(BACKEND_MUSA)
+  c.warps = 4;
+#endif
   c.run("_ihc_pre_stage2_decode", n, divup(d, 1024), 1, x, tmp, s, b, out, post, d, k, h,
         pow2(h), 2 * h, splits, stride, pow2(splits), 1024, mag, norm, eps);
   return py::make_tuple(out, post);
@@ -142,8 +172,14 @@ Obj ple(Call& c) {
           kw.numel() == d * h && qw.numel() == d * h && cw.numel() == d * h);
   auto gated = at::empty_like(k), out = at::empty_like(k);
   c.use_aux();
+#if defined(BACKEND_MUSA)
+  require(h == 4 && d == 2560);
+  c.stages = 3;
+  c.run("_ple_gate_kernel", n * h, 1, 1, k, v, q, kw, qw, cw, gated, out, h * d, d, eps, d, h);
+#else
   c.run("_ple_gate_norm_kernel", n * h, 1, 1, k, q, v, kw, qw, cw, gated, out, d, h, eps,
         1. / std::sqrt(d), pow2(d));
+#endif
   return py::make_tuple(gated, out);
 }
 }  // namespace

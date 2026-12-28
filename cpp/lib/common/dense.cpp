@@ -21,8 +21,13 @@ Obj moe_sum(Call& c) {
   const int m = x.size(0), k = x.size(1), h = x.size(2);
   require(c.none(2) && c.none(3) && k <= 16 && floats(x) &&
           out.scalar_type() == x.scalar_type() && shape(out, {m, h}) && separate(x, out));
+#if defined(BACKEND_MUSA)
+  require(h % 128 == 0 && h <= 8192 && m <= 8192);
+  launch_moe(c, x, out, m, k, h);
+#else
   c.run("_moe_sum_pair_kernel", m, divup(h, 1024), 1, x, out, m, k, h, k * h, h, h, 1024,
         int(x.element_size()));
+#endif
   return py::none();
 }
 Obj gemma(Call& c) {
@@ -30,7 +35,14 @@ Obj gemma(Call& c) {
   require(x.dim() && floats(x) && floats(w) && w.numel() == x.size(-1) && w.numel() <= 8192);
   const int h = w.numel(), m = x.numel() / h;
   auto y = at::empty_like(x);
+#if defined(BACKEND_MUSA)
+  require(narrow(x) && w.scalar_type() == x.scalar_type() && h <= 4096 && m <= 65535);
+  c.warps = 16;
+  c.stages = 3;
   c.run("_gemma_rms_norm_kernel", m, 1, 1, x, w, y, m, h, c.scalar(2), 1, pow2(h));
+#else
+  c.run("_gemma_rms_norm_kernel", m, 1, 1, x, w, y, m, h, c.scalar(2), 1, pow2(h));
+#endif
   return py::cast(y);
 }
 Obj add_rms(Call& c) {
@@ -46,8 +58,15 @@ Obj add_rms(Call& c) {
   require(PyLong_CheckExact(size.ptr()) &&
           PyLong_AsLongAndOverflow(size.ptr(), &overflow) == w.numel() && !overflow);
   const int h = w.numel();
+#if defined(BACKEND_MUSA)
+  require(h <= 4096 && h >= 128 && x.dim() == 2 && w.scalar_type() == x.scalar_type());
+  c.stages = 3;
+  const char* kernel = "fused_add_rms_norm_kernel";
+  c.run(kernel, x.numel() / h, 1, 1, x, residual, w, h, 1, h, 1, h, c.scalar(4), pow2(h));
+#else
   c.run("fused_add_rms_norm_kernel", x.numel() / h, 1, 1, x, residual, w, h, 1, h, 1, h,
         c.scalar(4), pow2(h));
+#endif
   return py::make_tuple(c.args[0], c.args[1]);
 }
 Obj gate(Call& c) {
@@ -63,8 +82,27 @@ Obj scale(Call& c) {
   require(w.scalar_type() == at::kFloat && s.scalar_type() == at::kFloat &&
           shape(s, {w.size(0), w.size(1), 1}));
   auto y = at::empty_like(w);
+#if defined(BACKEND_MUSA)
+  int m = w.size(0), h = w.size(1), n = w.numel();
+  require(h <= 1024 && m <= 65535);
+  c.stages = 1;
+  if (n <= 32) {
+    c.warps = 1;
+    c.run("tiny_indexer_weight_scale_kernel", 1, 1, 1, w, s, y, c.scalar(2), n, pow2(n));
+  } else if (n <= 8192) {
+    int block = n <= 256 ? 32 : 256;
+    c.warps = n <= 256 ? 1 : 4;
+    c.run("dense_indexer_weight_scale_kernel", divup(n, block), 1, 1, w, s, y, n, c.scalar(2),
+          block, n % block == 0);
+  } else {
+    c.stages = 3;
+    c.run("indexer_weight_scale_kernel", divup(n, 256), 1, 1, w, s, y, n, c.scalar(2), h, h, 1,
+          h, 1, true, 256);
+  }
+#else
   c.run("_flat_kernel", divup(w.numel(), 1024), 1, 1, w, s, y, c.scalar(2), int(w.numel()),
         1024);
+#endif
   return py::cast(y);
 }
 Obj expand(Call& c) {
@@ -109,6 +147,11 @@ Obj qkv(Call& c) {
   require(m <= kMaxGridX);
   auto a = at::empty_like(q), b = at::empty_like(k);
   auto eps = c.scalar(4);
+#if defined(BACKEND_MUSA)
+  require(h <= 4096 && d <= 4096 && q.scalar_type() == w.scalar_type() &&
+          q.scalar_type() == v.scalar_type());
+  launch_qkv(c, q, k, w, v, a, b, eps);
+#else
   auto launch = [&](int rows, const T& x, const T& y, const T& u, const T& z) {
     c.run("_fused_q_kv_rmsnorm_kernel", rows, 2, 1, x, y, w, h, h, u, z, v, d, d, eps, h, d,
           pow2(std::max(h, d)));
@@ -120,6 +163,7 @@ Obj qkv(Call& c) {
   } else {
     launch(m, q, a, k, b);
   }
+#endif
   return py::make_tuple(a, b);
 }
 }  // namespace
