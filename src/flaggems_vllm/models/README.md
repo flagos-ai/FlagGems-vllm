@@ -5,11 +5,17 @@ and backend-specific overrides.
 
 ## Directory structure
 
+Each model follows the layout shown under `minimax_m3/`.
+
 ```text
 models/
 ├── __init__.py
 ├── common/ops/              # Operators shared across models
-└── minimax_m3/
+├── qwen3_6/                 # Qwen3.6-27B and Qwen3.6-35B-A3B
+├── glm5_2/                  # GLM-5.2
+├── deepseek_v4/             # DeepSeek-V4-Flash and DeepSeek-V4-Pro
+├── kimi_k3/                 # Kimi-K3
+└── minimax_m3/              # MiniMax-M3
     ├── __init__.py          # Backend selection and operator exports
     ├── common/ops/          # Common implementations
     ├── ascend/ops/          # Ascend overrides
