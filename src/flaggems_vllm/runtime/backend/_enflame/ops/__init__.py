@@ -192,6 +192,9 @@ from flaggems_vllm.runtime.backend._enflame.ops.flash_attn_varlen_func_w8a8_fp8 
     flash_attn_varlen_func_w8a8_fp8,
 )
 from flaggems_vllm.runtime.backend._enflame.ops.flash_mla import flash_mla  # noqa: E402
+from flaggems_vllm.runtime.backend._enflame.ops.flash_mla_paged_causal_prefill import (  # noqa: E402
+    flash_mla_paged_causal_prefill,
+)
 from flaggems_vllm.runtime.backend._enflame.ops.flash_mla_with_kvcache_w8a8 import (  # noqa: E402
     flash_mla_with_kvcache_w8a8,
 )
@@ -817,6 +820,7 @@ __all__ = [
     "flash_attn_varlen_func_w8a8_fp8",
     "flash_attn_varlen_opt_func",
     "flash_mla",
+    "flash_mla_paged_causal_prefill",
     "flash_mla_sparse_fwd",
     "flash_mla_sparse_fwd_w8a8",
     "flash_mla_with_kvcache",
