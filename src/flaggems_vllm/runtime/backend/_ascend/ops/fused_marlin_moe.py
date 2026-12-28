@@ -1718,6 +1718,8 @@ def prepare_packed_kernel(
                 ns[:, None] < N,
             )
         s = tl.load(S + (e * n64 + ns.to(tl.int64)) * groups64 + g, ns < N, other=0)
+        if T.dtype.element_ty != S.dtype.element_ty:
+            s = s.to(tl.float32).to(T.dtype.element_ty)
         tl.store(T + (e * groups64 + g) * n64 + ns.to(tl.int64), s, ns < N)
 
 
@@ -1820,10 +1822,98 @@ class _WeightCache:
 _WEIGHT_CACHE = _WeightCache()
 
 
+class _ScaleSafetyCache:
+    """Bounded weakref-keyed cache of FP16 scale-range safety flags (0 NPU bytes)."""
+
+    def __init__(self, max_entries: int = 64):
+        self.entries = OrderedDict()
+        self.lock = RLock()
+        self.max_entries = max_entries
+
+    def get(self, key: int, scale, meta: tuple):
+        with self.lock:
+            entry = self.entries.get(key)
+            if entry is not None and entry[0]() is scale and entry[1] == meta:
+                self.entries.move_to_end(key)
+                return entry[2]
+            self.entries.pop(key, None)
+            return None
+
+    def put(self, key: int, scale, meta: tuple, safe: bool):
+        def release(ref):
+            with self.lock:
+                cur = self.entries.get(key)
+                if cur is not None and cur[0] is ref:
+                    del self.entries[key]
+
+        s_ref = weakref.ref(scale, release)
+        with self.lock:
+            self.entries.pop(key, None)
+            while len(self.entries) >= self.max_entries:
+                self.entries.popitem(last=False)
+            self.entries[key] = (s_ref, meta, safe)
+
+
+_SCALE_SAFETY_CACHE = _ScaleSafetyCache()
+
+
+@triton.jit(do_not_specialize=["N"])
+def check_fp16_scale_safe_kernel(S, Flag, N):
+    pid = tl.program_id(0)
+    nprogs = tl.num_programs(0)
+    CHUNK: tl.constexpr = 2048
+    offs = tl.arange(0, CHUNK)
+    bad = tl.full((), 0, tl.int32)
+    for base in range(pid * CHUNK, N, nprogs * CHUNK):
+        idx = base + offs
+        mask = idx < N
+        v = tl.load(S + idx, mask, other=0.0).to(tl.float32)
+        av = tl.abs(v)
+        is_bad = mask & ((v != v) | (av > 4.0) | ((av > 0.0) & (av < 1e-4)))
+        bad = bad | (tl.sum(is_bad.to(tl.int32)) > 0).to(tl.int32)
+    tl.store(Flag + pid, bad)
+
+
+def is_fp16_scale_safe(scale):
+    """Return cached FP16 scale-range safety flag with zero steady-state host sync."""
+    if (
+        "_SCALE_SAFETY_CACHE" not in globals()
+        or scale.dtype != torch.bfloat16
+        or scale.is_inference()
+    ):
+        return False
+    try:
+        s_version = scale._version
+    except RuntimeError:
+        return False
+    key = id(scale)
+    meta = (s_version, scale.data_ptr(), tuple(scale.shape), scale.dtype)
+    cached = _SCALE_SAFETY_CACHE.get(key, scale, meta)
+    if cached is not None:
+        return cached
+    n = scale.numel()
+    if n == 0:
+        safe = True
+    else:
+        grid = min(triton.cdiv(n, 2048), get_device_core_counts(scale.device)[1])
+        flag = torch.empty((grid,), device=scale.device, dtype=torch.int32)
+        check_fp16_scale_safe_kernel[(grid,)](
+            scale, flag, n, num_warps=1, **no_auto_blockify_kwargs()
+        )
+        safe = all(v == 0 for v in flag.tolist())
+    _SCALE_SAFETY_CACHE.put(key, scale, meta, safe)
+    return safe
+
+
 def prepare_weights(
-    weight: torch.Tensor, scale: torch.Tensor, bits: int = 4, k_major: bool = False
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    bits: int = 4,
+    k_major: bool = False,
+    scale_dtype: Optional[torch.dtype] = None,
 ):
     """Repack integer weights and group scales with bounded per-device LRU caching."""
+    out_scale_dtype = scale.dtype if scale_dtype is None else scale_dtype
     cacheable = not (weight.is_inference() or scale.is_inference())
     if cacheable:
         try:
@@ -1836,10 +1926,11 @@ def prepare_weights(
         w_version = s_version = None
     dev_idx = resolve_device_index(weight.device)
     stream_id = torch.npu.current_stream(weight.device).npu_stream
-    key = (bits, k_major, id(weight), id(scale))
+    key = (bits, k_major, out_scale_dtype, id(weight), id(scale))
     meta = (
         bits,
         k_major,
+        out_scale_dtype,
         w_version,
         s_version,
         weight.data_ptr(),
@@ -1872,7 +1963,7 @@ def prepare_weights(
     grouped_scale = torch.empty(
         (expert_count, group_count, output_features),
         device=scale.device,
-        dtype=scale.dtype,
+        dtype=out_scale_dtype,
     )
     tasks = expert_count * group_count * triton.cdiv(output_features, tile_n)
     prepare_packed_kernel[(min(tasks, 1024),)](
@@ -6906,6 +6997,8 @@ def small_fused_kernel(
     RAW_DECODE: tl.constexpr = False,
     CONTIG_BN512: tl.constexpr = False,
     CROSS_PREFETCH: tl.constexpr = False,
+    XScale=None,
+    ActScale=None,
 ):
     SM: tl.constexpr = 1 if BITS == 8 else 16
     K_MAJOR: tl.constexpr = SPLITS > 1 and Q1.dtype.element_ty == tl.int8
@@ -7028,7 +7121,18 @@ def small_fused_kernel(
                 bv = tl.load(
                     h + act_row * N * 2 + act_col + N, act_col < N, other=0
                 ).to(tl.float32)
+            if XScale is not None:
+                xs = tl.load(XScale + act_row // T)
+                av = av * xs
+                bv = bv * xs
             value = silu_mul(av, bv)
+            if ActScale is not None:
+                va = tl.abs(value)
+                amax = tl.max(tl.where(act_col < N, va, 0.0))
+                has_nf = (amax != amax) | (amax > 3.3e38)
+                act_s, inv_act_s = _pow2_row_scale(amax, has_nf)
+                tl.store(ActScale + act_row, act_s)
+                value = value * inv_act_s
             tl.store(a + act_row * N + act_col, value, act_col < N)
         tle.dsa.ascend.sync_block_all("all", 10)
         dequantize_weights(
@@ -7065,7 +7169,11 @@ def small_fused_kernel(
                     z + restore_route * SM * K + combine_col, combine_col < K, other=0
                 ).to(tl.float32)
                 prob = tl.load(P + restore_route).to(tl.float32)
+                if ActScale is not None:
+                    prob = prob * tl.load(ActScale + restore_route)
                 total = total + zv * prob
+            if ActScale is not None:
+                total = tl.where(total == 0.0, 0.0, total)
             tl.store(O + combine_row * K + combine_col, total, combine_col < K)
         if SPLITS == 1:
             tle.dsa.ascend.sync_block_all("all", 10)
@@ -7218,6 +7326,9 @@ def small_route_interval_kernel(
     WEIGHT_OFFSET=0,
     RAW_DECODE: tl.constexpr = False,
     CONTIG_BN512: tl.constexpr = False,
+    XScale=None,
+    ActScale=None,
+    ActF32=None,
 ):
     routes: tl.constexpr = M * T
     with tle.scope(core_mode="cube"):
@@ -7237,6 +7348,8 @@ def small_route_interval_kernel(
             CONTIG_BN512=CONTIG_BN512,
         )
         tle.dsa.ascend.sync_block_all("all", 10)
+        if ActScale is not None:
+            tle.dsa.ascend.sync_block_all("all", 10)
         tle.dsa.ascend.sync_block_all("all", 10)
         project_route_intervals(
             Activated,
@@ -7300,7 +7413,33 @@ def small_route_interval_kernel(
                 GRID,
                 X.dtype.element_ty,
             )
-            tl.store(Activated + route * N + col + lanes, silu_mul(gate, up))
+            if XScale is not None:
+                xs = tl.load(XScale + route // T)
+                gate = gate * xs
+                up = up * xs
+            val = silu_mul(gate, up)
+            if ActF32 is not None:
+                tl.store(ActF32 + route * N + col + lanes, val)
+            else:
+                tl.store(Activated + route * N + col + lanes, val)
+        if ActScale is not None:
+            tle.dsa.ascend.sync_block_all("all", 10)
+            CHUNK: tl.constexpr = 1024
+            offs = tl.arange(0, CHUNK)
+            for route in range(vector_id, routes, 2 * GRID):
+                amax = tl.full((), 0.0, tl.float32)
+                for c0 in range(0, N, CHUNK):
+                    v = tl.load(ActF32 + route * N + c0 + offs)
+                    amax = tl.maximum(amax, tl.max(tl.abs(v)))
+                has_nf = (amax != amax) | (amax > 3.3e38)
+                act_s, inv_act_s = _pow2_row_scale(amax, has_nf)
+                tl.store(ActScale + route, act_s)
+                for c0 in range(0, N, CHUNK):
+                    v = tl.load(ActF32 + route * N + c0 + offs)
+                    tl.store(
+                        Activated + route * N + c0 + offs,
+                        (v * inv_act_s).to(tl.float16),
+                    )
         tle.dsa.ascend.sync_block_all("all", 10)
         project_route_intervals(
             Activated,
@@ -7335,7 +7474,12 @@ def small_route_interval_kernel(
                     GRID,
                     X.dtype.element_ty,
                 )
-                acc += value * tl.load(Probabilities + route).to(tl.float32)
+                prob = tl.load(Probabilities + route).to(tl.float32)
+                if ActScale is not None:
+                    prob = prob * tl.load(ActScale + route)
+                acc += value * prob
+            if ActScale is not None:
+                acc = tl.where(acc == 0.0, 0.0, acc)
             tl.store(Output + row * K + col + lanes, acc)
 
 
@@ -7356,12 +7500,12 @@ def small_route_workspace_sizes(m, k, n, t, g, bits, first_columns, second_colum
     return sizes
 
 
-def small_route_moe(x, w1, w2, s1, s2, p, ids, out, bits):
+def small_route_moe(x, w1, w2, s1, s2, p, ids, out, bits, fp16_compute=False):
     m, k = x.shape
     n = s1.shape[2] // 2
     t = ids.shape[1]
-    g = get_device_core_counts(x.device)[0]
-    fp16_int8 = bits == 8 and x.dtype == torch.float16
+    g, vector_cores = get_device_core_counts(x.device)
+    fp16_int8 = bits == 8 and (x.dtype == torch.float16 or fp16_compute)
     split_projection = bits == 8 and k == 4096 and n == 256
     wide_projection = (
         bits == 8
@@ -7381,17 +7525,32 @@ def small_route_moe(x, w1, w2, s1, s2, p, ids, out, bits):
         projected = torch.empty(
             routes * k + (g - 1) * 512, device=x.device, dtype=torch.float32
         )
-        activated = torch.empty((routes, n), device=x.device, dtype=x.dtype)
+        use_f16 = (
+            fp16_compute and s1.dtype == torch.float16 and s2.dtype == torch.float16
+        )
+        compute_dtype = torch.float16 if use_f16 else x.dtype
+        if use_f16:
+            x_in = torch.empty_like(x, dtype=torch.float16)
+            x_scale = torch.empty(m, device=x.device, dtype=torch.float32)
+            cast_bf16_to_fp16_rowscaled_kernel[(min(m, vector_cores),)](
+                x, x_in, x_scale, m, k, num_warps=1, **no_auto_blockify_kwargs()
+            )
+            act_scale = torch.empty(routes, device=x.device, dtype=torch.float32)
+            act_f32 = torch.empty((routes, n), device=x.device, dtype=torch.float32)
+        else:
+            x_in = x
+            x_scale = act_scale = act_f32 = None
+        activated = torch.empty((routes, n), device=x.device, dtype=compute_dtype)
         stages = 4 if fp16_int8 or w1.ndim == 5 else 2
         decode_buffer = torch.empty(
-            g * stages * 512 * 128, device=x.device, dtype=x.dtype
+            g * stages * 512 * 128, device=x.device, dtype=compute_dtype
         )
         contig_bn512 = (
             _env_int("FLAGGEMS_ASCEND_MARLIN_CONTIG_BN512", 1) != 0
             and w1.dtype == torch.int8
         )
         small_route_interval_kernel[(g,)](
-            x,
+            x_in,
             w1,
             s1,
             w2,
@@ -7411,6 +7570,9 @@ def small_route_moe(x, w1, w2, s1, s2, p, ids, out, bits):
             WEIGHT_OFFSET=weight_cache_offset(resolve_device_index(x.device)),
             RAW_DECODE=supports_raw_decode(),
             CONTIG_BN512=contig_bn512,
+            XScale=x_scale,
+            ActScale=act_scale,
+            ActF32=act_f32,
             disable_auto_inject_block_sync=True,
             num_warps=1,
             enable_fp_fusion=False,
@@ -7428,18 +7590,38 @@ def small_route_moe(x, w1, w2, s1, s2, p, ids, out, bits):
         m, k, n, t, g, bits, first_columns, second_columns
     )
     splits = (16 if m * t <= g else 4) if split_projection else 1
+    use_f16 = (
+        fp16_compute
+        and splits > 1
+        and s1.dtype == torch.float16
+        and s2.dtype == torch.float16
+    )
+    compute_dtype = torch.float16 if use_f16 else x.dtype
+    if use_f16:
+        x_in = torch.empty_like(x, dtype=torch.float16)
+        x_scale = torch.empty(m, device=x.device, dtype=torch.float32)
+        cast_bf16_to_fp16_rowscaled_kernel[(min(m, vector_cores),)](
+            x, x_in, x_scale, m, k, num_warps=1, **no_auto_blockify_kwargs()
+        )
+        act_scale = torch.empty(m * t, device=x.device, dtype=torch.float32)
+    else:
+        x_in = x
+        x_scale = act_scale = None
     if splits > 1:
         meta = ids
         buffers = [
-            x,
+            x_in,
             torch.empty((m * t, splits, 2 * n), device=x.device, dtype=torch.float32),
         ]
         buffers.extend(
-            torch.empty(size, device=x.device, dtype=x.dtype) for size in sizes[2:]
+            torch.empty(size, device=x.device, dtype=compute_dtype)
+            for size in sizes[2:]
         )
     else:
         meta = torch.empty(m * t, device=x.device, dtype=torch.int32)
-        buffers = [torch.empty(size, device=x.device, dtype=x.dtype) for size in sizes]
+        buffers = [
+            torch.empty(size, device=x.device, dtype=compute_dtype) for size in sizes
+        ]
     contig_bn512 = (
         splits > 1
         and _env_int("FLAGGEMS_ASCEND_MARLIN_CONTIG_BN512", 1) != 0
@@ -7447,7 +7629,7 @@ def small_route_moe(x, w1, w2, s1, s2, p, ids, out, bits):
     )
     cross_prefetch = False
     small_fused_kernel[(g,)](
-        x,
+        x_in,
         w1,
         s1,
         w2,
@@ -7470,12 +7652,240 @@ def small_route_moe(x, w1, w2, s1, s2, p, ids, out, bits):
         RAW_DECODE=supports_raw_decode(),
         CONTIG_BN512=contig_bn512,
         CROSS_PREFETCH=cross_prefetch,
+        XScale=x_scale,
+        ActScale=act_scale,
         disable_auto_inject_block_sync=True,
         num_warps=1,
         enable_fp_fusion=False,
         multibuffer=False,
         **no_auto_blockify_kwargs(),
     )
+
+
+@triton.jit
+def _pow2_row_scale(amax, has_nf):
+    """Exact power-of-2 row scale keeping values in FP16 range without host sync."""
+    need = (~has_nf) & (amax > 0.0) & ((amax < 0.0625) | (amax > 64.0))
+    clamped = tl.where(need, tl.maximum(tl.minimum(amax, 1.3e36), 1.0e-35), 1.0)
+    exp_bits = clamped.to(tl.int32, bitcast=True) & 0x7F800000
+    scale = tl.where(need, exp_bits.to(tl.float32, bitcast=True), 1.0)
+    inv_bits = 0x7F000000 - exp_bits
+    inv_scale = tl.where(need, inv_bits.to(tl.float32, bitcast=True), 1.0)
+    return scale, inv_scale
+
+
+@triton.jit(do_not_specialize=["M"])
+def cast_bf16_to_fp16_rowscaled_kernel(X, Out, RowScale, M, K: tl.constexpr):
+    pid = tl.program_id(0)
+    nprogs = tl.num_programs(0)
+    if K <= 4096:
+        PK: tl.constexpr = triton.next_power_of_2(K)
+        cols = tl.arange(0, PK)
+        mask = cols < K
+        for row in range(pid, M, nprogs):
+            r64 = row.to(tl.int64)
+            v = tl.load(X + r64 * K + cols, mask, other=0.0).to(tl.float32)
+            amax = tl.max(tl.where(mask, tl.abs(v), 0.0))
+            has_nf = (amax != amax) | (amax > 3.3e38)
+            scale, inv_scale = _pow2_row_scale(amax, has_nf)
+            tl.store(RowScale + row, scale)
+            tl.store(Out + r64 * K + cols, (v * inv_scale).to(tl.float16), mask)
+    else:
+        CHUNK: tl.constexpr = 2048
+        offs = tl.arange(0, CHUNK)
+        for row in range(pid, M, nprogs):
+            r64 = row.to(tl.int64)
+            amax = tl.full((), 0.0, tl.float32)
+            for c0 in range(0, K, CHUNK):
+                cols = c0 + offs
+                mask = cols < K
+                v = tl.load(X + r64 * K + cols, mask, other=0.0).to(tl.float32)
+                amax = tl.maximum(amax, tl.max(tl.where(mask, tl.abs(v), 0.0)))
+                tl.store(Out + r64 * K + cols, v.to(tl.float16), mask)
+            has_nf = (amax != amax) | (amax > 3.3e38)
+            scale, inv_scale = _pow2_row_scale(amax, has_nf)
+            tl.store(RowScale + row, scale)
+            if scale != 1.0:
+                for c0 in range(0, K, CHUNK):
+                    cols = c0 + offs
+                    mask = cols < K
+                    v = tl.load(X + r64 * K + cols, mask, other=0.0).to(tl.float32)
+                    tl.store(Out + r64 * K + cols, (v * inv_scale).to(tl.float16), mask)
+
+
+@triton.jit(do_not_specialize=["R", "T"])
+def scatter_row_scales_kernel(XScale, Inv, RowXScale, R, T):
+    pid = tl.program_id(0)
+    nprogs = tl.num_programs(0)
+    offs = tl.arange(0, 256)
+    for base in range(pid * 256, R, nprogs * 256):
+        idx = base + offs
+        mask = idx < R
+        pos = tl.load(Inv + idx, mask, other=0)
+        s = tl.load(XScale + idx // T, mask, other=1.0)
+        tl.store(RowXScale + pos, s, mask)
+
+
+@triton.jit(do_not_specialize=["TOTAL", "E"])
+def silu_rowscaled_fp16_kernel(
+    H,
+    Offsets,
+    Counts,
+    O,
+    RowXScale,
+    RowActScale,
+    TOTAL,
+    E,
+    N: tl.constexpr,
+    TileExperts=None,
+    BM: tl.constexpr = 128,
+    EXPERT_LOOP: tl.constexpr = False,
+):
+    pid = tl.program_id(0)
+    nprogs = tl.num_programs(0)
+    if N <= 2048 and EXPERT_LOOP:
+        PN: tl.constexpr = triton.next_power_of_2(N)
+        RB: tl.constexpr = 16 if PN <= 256 else (8 if PN <= 1024 else 4)
+        rlane = tl.arange(0, RB)
+        cols = tl.arange(0, PN)
+        cmask = cols < N
+        for ex in range(pid, E, nprogs):
+            begin = tl.load(Offsets + ex)
+            count = tl.load(Counts + ex)
+            end = begin + count
+            for row0 in range(begin, end, RB):
+                rows = row0 + rlane
+                rmask = rows < end
+                mask = rmask[:, None] & cmask[None, :]
+                r64 = rows.to(tl.int64)[:, None]
+                xs = tl.load(RowXScale + rows, rmask, other=1.0)[:, None]
+                gate = (
+                    tl.load(H + r64 * (2 * N) + cols[None, :], mask, other=0.0).to(
+                        tl.float32
+                    )
+                    * xs
+                )
+                up = (
+                    tl.load(H + r64 * (2 * N) + N + cols[None, :], mask, other=0.0).to(
+                        tl.float32
+                    )
+                    * xs
+                )
+                act = silu_mul(gate, up)
+                amax = tl.max(tl.abs(act), axis=1)
+                has_nf = (amax != amax) | (amax > 3.3e38)
+                act_s, inv_act_s = _pow2_row_scale(amax, has_nf)
+                tl.store(RowActScale + rows, act_s, rmask)
+                tl.store(
+                    O + r64 * N + cols[None, :],
+                    (act * inv_act_s[:, None]).to(tl.float16),
+                    mask,
+                )
+    elif N <= 2048:
+        active = TOTAL // N
+        if Offsets is not None:
+            active = tl.load(Offsets + E)
+        PN: tl.constexpr = triton.next_power_of_2(N)
+        RB: tl.constexpr = (
+            BM
+            if BM < (16 if PN <= 256 else (8 if PN <= 1024 else 4))
+            else (16 if PN <= 256 else (8 if PN <= 1024 else 4))
+        )
+        rlane = tl.arange(0, RB)
+        cols = tl.arange(0, PN)
+        cmask = cols < N
+        nblocks = tl.cdiv(active, RB)
+        for blk in range(pid, nblocks, nprogs):
+            row0 = blk * RB
+            valid_end = active
+            if TileExperts is not None:
+                expert = tl.load(TileExperts + row0 // BM)
+                valid_end = tl.load(Offsets + expert) + tl.load(Counts + expert)
+            if row0 < valid_end:
+                rows = row0 + rlane
+                rmask = rows < valid_end
+                mask = rmask[:, None] & cmask[None, :]
+                r64 = rows.to(tl.int64)[:, None]
+                xs = tl.load(RowXScale + rows, rmask, other=1.0)[:, None]
+                gate = (
+                    tl.load(H + r64 * (2 * N) + cols[None, :], mask, other=0.0).to(
+                        tl.float32
+                    )
+                    * xs
+                )
+                up = (
+                    tl.load(H + r64 * (2 * N) + N + cols[None, :], mask, other=0.0).to(
+                        tl.float32
+                    )
+                    * xs
+                )
+                act = silu_mul(gate, up)
+                amax = tl.max(tl.abs(act), axis=1)
+                has_nf = (amax != amax) | (amax > 3.3e38)
+                act_s, inv_act_s = _pow2_row_scale(amax, has_nf)
+                tl.store(RowActScale + rows, act_s, rmask)
+                tl.store(
+                    O + r64 * N + cols[None, :],
+                    (act * inv_act_s[:, None]).to(tl.float16),
+                    mask,
+                )
+    else:
+        active = TOTAL // N
+        if Offsets is not None:
+            active = tl.load(Offsets + E)
+        CHUNK: tl.constexpr = 2048
+        offs = tl.arange(0, CHUNK)
+        for row in range(pid, active, nprogs):
+            valid = True
+            if TileExperts is not None:
+                expert = tl.load(TileExperts + row // BM)
+                valid_end = tl.load(Offsets + expert) + tl.load(Counts + expert)
+                valid = row < valid_end
+            if valid:
+                r64 = row.to(tl.int64)
+                xs = tl.load(RowXScale + row)
+                amax = tl.full((), 0.0, tl.float32)
+                for c0 in range(0, N, CHUNK):
+                    cols = c0 + offs
+                    mask = cols < N
+                    g = (
+                        tl.load(H + r64 * (2 * N) + cols, mask, other=0.0).to(
+                            tl.float32
+                        )
+                        * xs
+                    )
+                    u = (
+                        tl.load(H + r64 * (2 * N) + N + cols, mask, other=0.0).to(
+                            tl.float32
+                        )
+                        * xs
+                    )
+                    act = silu_mul(g, u)
+                    amax = tl.maximum(amax, tl.max(tl.abs(act)))
+                    tl.store(O + r64 * N + cols, act.to(tl.float16), mask)
+                has_nf = (amax != amax) | (amax > 3.3e38)
+                act_s, inv_act_s = _pow2_row_scale(amax, has_nf)
+                tl.store(RowActScale + row, act_s)
+                if act_s != 1.0:
+                    for c0 in range(0, N, CHUNK):
+                        cols = c0 + offs
+                        mask = cols < N
+                        g = (
+                            tl.load(H + r64 * (2 * N) + cols, mask, other=0.0).to(
+                                tl.float32
+                            )
+                            * xs
+                        )
+                        u = (
+                            tl.load(H + r64 * (2 * N) + N + cols, mask, other=0.0).to(
+                                tl.float32
+                            )
+                            * xs
+                        )
+                        act = silu_mul(g, u)
+                        tl.store(
+                            O + r64 * N + cols, (act * inv_act_s).to(tl.float16), mask
+                        )
 
 
 @triton.jit(do_not_specialize=["N", "TOTAL", "E"])
@@ -7581,19 +7991,25 @@ def combine_kernel(
     B: tl.constexpr,
     HAS_INV: tl.constexpr,
     PREFETCH_ROWS: tl.constexpr = False,
+    RowActScale=None,
 ):
     if PREFETCH_ROWS:
-        # Queue the indirect BF16 loads before the ordered FP32 reduction.
+        # Queue the indirect loads before the ordered FP32 reduction.
         tl.static_assert(HAS_INV and B <= 4096 and T <= 10)
         cols = tl.arange(0, B)
         for row in range(tl.program_id(0), M, tl.num_programs(0)):
             values = ()
+            scales = ()
             for t in tl.static_range(T):
                 pos = tl.load(Inv + row * T + t)
                 values += (tl.load(A + pos * B + cols),)
+                if RowActScale is not None:
+                    scales += (tl.load(RowActScale + pos),)
             total = tl.full((B,), 0, tl.float32)
             for t in tl.static_range(T):
                 prob = tl.load(P + row * T + t).to(tl.float32)
+                if RowActScale is not None:
+                    prob = prob * scales[t]
                 total += values[t].to(tl.float32) * prob
             # Static unrolling may fold away the initial +0 and leave a -0.
             total = tl.where(total == 0.0, 0.0, total)
@@ -7613,10 +8029,14 @@ def combine_kernel(
             if HAS_INV:
                 pos = tl.load(Inv + route)
             prob = tl.load(P + route).to(tl.float32)
+            if RowActScale is not None:
+                prob = prob * tl.load(RowActScale + pos)
             a = tl.load(A + pos.to(tl.int64) * k64 + cols, cols < K, other=0).to(
                 tl.float32
             )
             acc += a * prob
+        if RowActScale is not None:
+            acc = tl.where(acc == 0.0, 0.0, acc)
         tl.store(O + row.to(tl.int64) * os64 + cols, acc, cols < K)
 
 
@@ -7642,11 +8062,14 @@ def apply_swiglu(
     )
 
 
-def combine_expert_outputs(a, p, out, inv=None, b=4096, prefetch_rows=False):
+def combine_expert_outputs(
+    a, p, out, inv=None, b=4096, prefetch_rows=False, row_act_scale=None
+):
     m, k = out.shape
     topk = p.shape[1]
     if (
         m > 0
+        and row_act_scale is None
         and _env_int("FLAGGEMS_ASCEND_MARLIN_RAW_COMBINE", 1) != 0
         and supports_raw_decode()
         and a.dtype == torch.bfloat16
@@ -7707,6 +8130,7 @@ def combine_expert_outputs(a, p, out, inv=None, b=4096, prefetch_rows=False):
         min(b, triton.next_power_of_2(k)),
         inv is not None,
         PREFETCH_ROWS=prefetch_rows,
+        RowActScale=row_act_scale,
         num_warps=1,
         multibuffer=True,
         enable_fp_fusion=False,
@@ -8375,10 +8799,32 @@ def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
         small_routes = 0
     if n > 4096:
         small_routes = min(small_routes, max(e - 1, 1))
-    # Keep N-major storage for large-M expansion layers (faster panel Cube MTE1),
-    # while using K-major for decode/mid batches where weight decode dominates.
+    # For decode/mid-batch BF16 W8A16 where weights are FP16-range-safe,
+    # compute in N-major FP16 with exact power-of-2 row scaling to avoid the
+    # BF16 s8->f16->f32->bf16 PIPE_V decode ceiling while preserving full
+    # BF16 activation range and improving mantissa precision (10-bit vs 7-bit).
+    fp16_compute = (
+        bits == 8
+        and x.dtype == torch.bfloat16
+        and supports_cann91_pipeline()
+        and _env_int("FLAGGEMS_ASCEND_MARLIN_FP16_COMPUTE", 1) != 0
+        and (
+            (
+                k % 1024 == 0
+                and n % 1024 == 0
+                and (m * t < 64 * e or (n > 4096 and m <= 512))
+            )
+            or (k == 4096 and n == 256 and m * t <= 3 * e)
+        )
+        and is_fp16_scale_safe(s1)
+        and is_fp16_scale_safe(s2)
+    )
+    compute_dtype = torch.float16 if fp16_compute else x.dtype
+    # Keep N-major storage for FP16 compute and large-M expansion layers,
+    # while using K-major for large-M BF16 panel/segmented batches.
     k_major = (
         bits == 8
+        and not fp16_compute
         and x.dtype == torch.bfloat16
         and k % 512 == 0
         and n % 256 == 0
@@ -8386,8 +8832,12 @@ def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
         and supports_cann91_pipeline()
         and supports_raw_decode()
     )
-    w1, s1 = prepare_weights(w1, s1, bits, k_major)
-    w2, s2 = prepare_weights(w2, s2, bits, k_major)
+    if fp16_compute:
+        w1, s1 = prepare_weights(w1, s1, bits, False, scale_dtype=torch.float16)
+        w2, s2 = prepare_weights(w2, s2, bits, False, scale_dtype=torch.float16)
+    else:
+        w1, s1 = prepare_weights(w1, s1, bits, k_major)
+        w2, s2 = prepare_weights(w2, s2, bits, k_major)
     start = 0
     batch = m
     preserve_w4_bm128 = False
@@ -8396,7 +8846,7 @@ def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
         r = batch * t
         if r > small_routes:
             bm, use_small_m = grouped_route_geometry(
-                batch, t, e, k, n, bits, x.dtype, portable_int8
+                batch, t, e, k, n, bits, compute_dtype, portable_int8
             )
             if batch == m:
                 preserve_w4_bm128 = bits == 4 and bm == 128
@@ -8420,7 +8870,7 @@ def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
                 )
             )
             route_chunks = triton.cdiv(r, route_block)
-            panel = use_expert_panel(bits, x.dtype, k, n, bm, r, e, cores)
+            panel = use_expert_panel(bits, compute_dtype, k, n, bm, r, e, cores)
             need_routes = use_small_m or (bits != 8 and not panel) or k != 4096
             if panel and n > 256 and r >= e * 128:
                 bm = 32
@@ -8436,7 +8886,7 @@ def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
             # These schedules require both layer widths to be aligned. Panel
             # buffering is selected separately for each GEMM below.
             aligned_panel = panel and k % 1024 == 0 and n % 1024 == 0
-            fuse_up = aligned_panel and bm == 32 and r >= e * 256
+            fuse_up = aligned_panel and bm == 32 and r >= e * 256 and not fp16_compute
             panel_rows = 0
             if aligned_panel and k > 2 * n:
                 # Bound the first tile to avoid rereading a 64 + 32 tail.
@@ -8453,7 +8903,7 @@ def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
                 fixed_bytes += cores * 2 * 128 * 256 * 2
             if (
                 bits == 8
-                and (x.dtype == torch.float16 or panel)
+                and (compute_dtype == torch.float16 or panel)
                 and k % 1024 == 0
                 and (2 * n) % 1024 == 0
             ):
@@ -8490,6 +8940,8 @@ def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
                     + padded * k * 2
                     + 4 * ((padded if need_routes else 0) + padded // bm)
                 )
+                if fp16_compute:
+                    workspace += batch * k * 2 + 4 * (batch + 2 * padded)
                 if workspace <= GROUPED_WORKSPACE_BYTES:
                     break
             else:
@@ -8498,6 +8950,7 @@ def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
                     and batch == m
                     and aligned_panel
                     and e >= cores
+                    and not fp16_compute
                     and segmented_expert_moe(
                         x, w1, w2, s1, s2, topk_weights, topk_ids, out, cores
                     )
@@ -8522,6 +8975,7 @@ def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
                 ids,
                 out[start:end],
                 bits,
+                fp16_compute=fp16_compute,
             )
         else:
             grouped_route_moe(
@@ -8543,6 +8997,7 @@ def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
                 fuse_up,
                 panel_rows=panel_rows,
                 portable_int8=portable_int8,
+                fp16_compute=fp16_compute,
             )
         del ids
         start = end
@@ -8681,6 +9136,7 @@ def grouped_route_moe(
     fuse_up,
     portable_int8=False,
     panel_rows=0,
+    fp16_compute=False,
 ):
     m, k = x.shape
     e, _, n2 = s1.shape
@@ -8701,6 +9157,42 @@ def grouped_route_moe(
         need_routes,
         use_small_m and e >= 128 and m * t <= sort_limit,
     )
+    use_f16 = (
+        fp16_compute
+        and not fuse_up
+        and s1.dtype == torch.float16
+        and s2.dtype == torch.float16
+    )
+    compute_dtype = torch.float16 if use_f16 else x.dtype
+    vector_cores = get_device_core_counts(x.device)[1]
+    if use_f16:
+        x_in = torch.empty_like(x, dtype=torch.float16)
+        x_scale = torch.empty(m, device=x.device, dtype=torch.float32)
+        cast_bf16_to_fp16_rowscaled_kernel[(min(m, vector_cores),)](
+            x,
+            x_in,
+            x_scale,
+            m,
+            k,
+            num_warps=1,
+            multibuffer=True,
+            **no_auto_blockify_kwargs(),
+        )
+        row_x_scale = torch.empty(padded, device=x.device, dtype=torch.float32)
+        r_total = m * t
+        scatter_row_scales_kernel[(min(triton.cdiv(r_total, 256), vector_cores),)](
+            x_scale,
+            inv,
+            row_x_scale,
+            r_total,
+            t,
+            num_warps=1,
+            **no_auto_blockify_kwargs(),
+        )
+        del x_scale
+    else:
+        x_in = x
+        row_x_scale = None
     # Gather directly into Cube L1: full 4096-wide for BM<=16, or two 32x2048
     # L1 slabs for BM=32 (128 KiB L1 + 256 KiB weight stages <= 512 KiB L1).
     gather_l1 = use_small_m and (
@@ -8712,11 +9204,12 @@ def grouped_route_moe(
         )
     )
     packed_x = (
-        None if gather_l1 else torch.empty((padded, k), device=x.device, dtype=x.dtype)
+        None
+        if gather_l1
+        else torch.empty((padded, k), device=x.device, dtype=compute_dtype)
     )
     if not gather_l1:
         if (bits == 8 or panel) and k % 128 == 0 and k <= 8192 and 1 <= t <= 10:
-            vector_cores = get_device_core_counts(x.device)[1]
             if not panel and not (bits == 8 and k == 4096 and bm in (32, 64)):
                 zero_expert_padding[(min(e, vector_cores),)](
                     counts,
@@ -8731,19 +9224,19 @@ def grouped_route_moe(
                 )
             use_raw_scatter = (
                 supports_raw_decode()
-                and x.dtype in (torch.bfloat16, torch.float16)
+                and x_in.dtype in (torch.bfloat16, torch.float16)
                 and k >= 16
                 and k % 16 == 0
                 and t <= 16
-                and x.is_contiguous()
-                and (x_ptr := tensor_data_ptr(x)) is not None
+                and x_in.is_contiguous()
+                and (x_ptr := tensor_data_ptr(x_in)) is not None
                 and x_ptr % 32 == 0
                 and (px_ptr := tensor_data_ptr(packed_x)) is not None
                 and px_ptr % 32 == 0
             )
             if use_raw_scatter:
                 scatter_seg_raw_kernel[(min(m, vector_cores),)](
-                    x.reshape(-1).view(torch.int16),
+                    x_in.reshape(-1).view(torch.int16),
                     inv,
                     packed_x.reshape(-1).view(torch.int16),
                     m,
@@ -8757,7 +9250,7 @@ def grouped_route_moe(
                 )
             else:
                 scatter_token_rows[(min(m, vector_cores),)](
-                    x,
+                    x_in,
                     inv,
                     packed_x,
                     m,
@@ -8769,9 +9262,11 @@ def grouped_route_moe(
                 )
         else:
             pack_hidden_states(
-                x, routes, counts, offsets, experts, packed_x, bm, t, skip_pad=panel
+                x_in, routes, counts, offsets, experts, packed_x, bm, t, skip_pad=panel
             )
-    h = torch.empty((padded, n if fuse_up else 2 * n), device=x.device, dtype=x.dtype)
+    h = torch.empty(
+        (padded, n if fuse_up else 2 * n), device=x.device, dtype=compute_dtype
+    )
     stream_ratio = _env_int("FLAGGEMS_ASCEND_MARLIN_STREAM_RATIO", 104)
     wide_stream = _env_int("FLAGGEMS_ASCEND_MARLIN_WIDE_STREAM", 0) != 0
     stream_w1 = (
@@ -8791,7 +9286,7 @@ def grouped_route_moe(
     )
     if gather_l1:
         grouped_quantized_gemm(
-            x,
+            x_in,
             w1,
             s1,
             experts,
@@ -8845,11 +9340,39 @@ def grouped_route_moe(
             offsets=offsets,
             portable_int8=portable_int8,
         )
+    if use_f16:
+        del x_in
     del routes
     if fuse_up:
         a = h
+        row_act_scale = None
+    elif use_f16:
+        a = torch.empty((padded, n), device=x.device, dtype=torch.float16)
+        row_act_scale = torch.empty(padded, device=x.device, dtype=torch.float32)
+        skip_pad = panel or bm in (32, 64)
+        expert_loop = n <= 2048 and e >= vector_cores
+        silu_rowscaled_fp16_kernel[(vector_cores,)](
+            h,
+            offsets,
+            counts,
+            a,
+            row_x_scale,
+            row_act_scale,
+            a.numel(),
+            e,
+            n,
+            experts if skip_pad else None,
+            bm,
+            EXPERT_LOOP=expert_loop,
+            num_warps=1,
+            multibuffer=False,
+            enable_fp_fusion=False,
+            **no_auto_blockify_kwargs(),
+        )
+        del row_x_scale
     else:
         a = torch.empty((padded, n), device=x.device, dtype=x.dtype)
+        row_act_scale = None
         skip_pad = panel or bm in (32, 64)
         apply_swiglu(
             h,
@@ -8865,7 +9388,7 @@ def grouped_route_moe(
     z = (
         packed_x
         if packed_x is not None
-        else torch.empty((padded, k), device=x.device, dtype=x.dtype)
+        else torch.empty((padded, k), device=x.device, dtype=compute_dtype)
     )
     grouped_quantized_gemm(
         a,
@@ -8882,9 +9405,21 @@ def grouped_route_moe(
         stream_panel=stream_w2,
     )
     del a
-    # Full-width, contiguous rows fit 32-bit offsets within the batch budget.
-    prefetch = k == 4096 and x.dtype == torch.bfloat16 and 1 < t <= 10
-    combine_expert_outputs(z, topk_weights, out, inv, prefetch_rows=prefetch)
+    if use_f16:
+        prefetch = k == 4096 and 1 < t <= 10
+        combine_expert_outputs(
+            z,
+            topk_weights,
+            out,
+            inv,
+            prefetch_rows=prefetch,
+            row_act_scale=row_act_scale,
+        )
+        del row_act_scale
+    else:
+        # Full-width, contiguous rows fit 32-bit offsets within the batch budget.
+        prefetch = k == 4096 and x.dtype == torch.bfloat16 and 1 < t <= 10
+        combine_expert_outputs(z, topk_weights, out, inv, prefetch_rows=prefetch)
 
 
 def fused_marlin_moe(
