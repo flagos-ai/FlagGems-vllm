@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import importlib
 import random
 from types import SimpleNamespace
 
@@ -22,10 +21,6 @@ import torch
 import flaggems_vllm
 
 from . import accuracy_utils as utils
-
-_OP_MODULE = importlib.import_module(
-    "flaggems_vllm.ops.concat_and_cache_mla_rope_fused"
-)
 
 device = flaggems_vllm.device
 vendor_name = flaggems_vllm.vendor_name
@@ -594,7 +589,11 @@ def test_rejects_overlapping_kv_cache():
 def test_non_nvidia_vendor_is_rejected(monkeypatch):
     inputs = _make_inputs(2, 4, 64, 512, 4, 2, torch.bfloat16, True, 0, device)
     fake_runtime = SimpleNamespace(device=SimpleNamespace(vendor_name="hygon"))
-    monkeypatch.setattr(_OP_MODULE, "runtime", fake_runtime)
+    monkeypatch.setitem(
+        flaggems_vllm.concat_and_cache_mla_rope_fused.__globals__,
+        "runtime",
+        fake_runtime,
+    )
 
     with pytest.raises(NotImplementedError, match="NVIDIA-only"):
         _call_fused(inputs)
