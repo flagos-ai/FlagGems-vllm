@@ -93,6 +93,10 @@ jobs:
         if: github.event_name != 'pull_request'
         run: pre-commit run --all-files --show-diff-on-failure --color=always
 
+      - name: Test optional C++ wheel configuration
+        working-directory: cpp
+        run: python -m unittest discover -s tests -v
+
       - name: Test ci selection helpers
         run: python -m unittest discover -s tools -p 'test_ci_*.py'
 
