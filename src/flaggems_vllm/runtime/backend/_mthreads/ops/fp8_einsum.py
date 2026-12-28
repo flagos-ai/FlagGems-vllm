@@ -24,6 +24,7 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 
 from flaggems_vllm.runtime.backend._mthreads.ops import w8a8_block_fp8_bmm as bmm
 from flaggems_vllm.runtime.backend._mthreads.ops._dsv41_o_proj_prefill import (
+    _HAS_SQMMA_ABI,
     prepare_prefill_bmm,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.deep_gemm_fp8_o_proj import (
@@ -624,8 +625,9 @@ def _prepare_launch(x, y, xs, ys, out, *, prefill=False, tail_rows=0):
         llc_options=_EINSUM_PREFILL_LLC_OPTIONS,
         extern_libs=_extern_libs(),
         enable_backend_opt=True,
-        sqmma_descriptor_abi="native_mp31_sg16",
     )
+    if _HAS_SQMMA_ABI:
+        options["sqmma_descriptor_abi"] = "native_mp31_sg16"
     if prefill:
         kernel = _ws_einsum_prefill_256
         options.update(
@@ -818,7 +820,13 @@ def _einsum_bmm(x, xs, y, ys, out):
     elif (
         k == 0
         or (tokens == 1 and k <= 4096)
-        or (tokens > 512 and bmm._has_tile_config(tokens, y.shape[1], k // 128, heads))
+        # Legacy MUSA builds without the ABI option can time out in the
+        # block BMM autotuner. Use the strided kernel for large M there.
+        or (
+            tokens > 512
+            and _HAS_SQMMA_ABI
+            and bmm._has_tile_config(tokens, y.shape[1], k // 128, heads)
+        )
     ):
         bmm.w8a8_block_fp8_bmm(
             x, y, xs, ys, block_size=(128, 128), z=z, output_dtype=out.dtype

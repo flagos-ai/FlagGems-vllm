@@ -319,6 +319,8 @@ def test_fp8_einsum_s5000_single_head(tokens):
 )
 def test_fp8_einsum_s5000_dispatch(monkeypatch, tokens, heads, k):
     """Inspect the actual launch and verify that a second call uses fresh buffers."""
+    from triton.backends.mthreads.compiler import MUSAOptions
+
     from flaggems_vllm.runtime.backend._mthreads.ops._dsv41_o_proj_prefill import (
         _prefill_kernel,
     )
@@ -345,6 +347,12 @@ def test_fp8_einsum_s5000_dispatch(monkeypatch, tokens, heads, k):
     assert len(launches) == 2
     kernel, grid, options = launches[0]
     assert len(tails) == (2 if (tokens, heads) == (4096, 16) else 0)
+    has_abi = "sqmma_descriptor_abi" in MUSAOptions.__dataclass_fields__
+    for entry, _, opts in launches + tails:
+        if has_abi and entry is not einsum._o_proj_bmm_kernel:
+            assert opts["sqmma_descriptor_abi"] == "native_mp31_sg16"
+        else:
+            assert "sqmma_descriptor_abi" not in opts
     if tokens == 4096:
         assert kernel is einsum._ws_einsum_prefill_256 and grid == (sms,)
         assert (options["BLOCK_M"], options["BLOCK_N"]) == (256, 256)
@@ -406,6 +414,25 @@ def test_fp8_einsum_fallback_zero_scale_blocks(monkeypatch, heads):
     # Exercise the fallback even on the 60-SM S5000 with a dedicated prefill.
     monkeypatch.setattr(einsum, "_einsum_record", lambda *args: None)
     _check_zero_scale_blocks(1537, heads, 4096)
+
+
+@pytest.mark.fp8_einsum
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA block BMM")
+def test_fp8_einsum_legacy_fallback(monkeypatch):
+    import importlib
+
+    einsum = importlib.import_module(
+        "flaggems_vllm.runtime.backend._mthreads.ops.fp8_einsum"
+    )
+    monkeypatch.setattr(einsum, "_einsum_record", lambda *args: None)
+    monkeypatch.setattr(einsum, "_HAS_SQMMA_ABI", False)
+    monkeypatch.setattr(einsum.bmm, "_has_tile_config", lambda *args: True)
+
+    def reject_autotune(*args, **kwargs):
+        pytest.fail("Legacy MUSA must not tune the block BMM for the partial tile")
+
+    monkeypatch.setattr(einsum.bmm, "w8a8_block_fp8_bmm", reject_autotune)
+    _check_zero_scale_blocks(1537, 1, 4096)
 
 
 def _check_zero_scale_blocks(b, h, r):
