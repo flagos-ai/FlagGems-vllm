@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from typing import Tuple
 
 import torch
@@ -34,6 +35,9 @@ else:
 
 
 from flaggems_vllm.runtime import torch_device_fn
+
+logger = logging.getLogger(__name__)
+
 
 # Routing: tokens <= 1024 narrow -> one task-axis launch (uni); otherwise q
 # and kv launch separately, each narrow (whole-tile single pass) or wide
@@ -500,6 +504,7 @@ def fused_q_kv_rmsnorm(
     kv_weight: torch.Tensor,
     eps: float,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    logger.debug("GEMS_ASCEND FUSED_Q_KV_RMSNORM")
     _check_inputs(qr, kv, q_weight, kv_weight)
 
     num_tokens = qr.shape[0]

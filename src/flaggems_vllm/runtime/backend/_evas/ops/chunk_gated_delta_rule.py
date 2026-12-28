@@ -49,6 +49,7 @@ from ..FLA.chunk_delta_h import chunk_gated_delta_rule_fwd_h
 from ..FLA.chunk_o import chunk_fwd_o
 from ..FLA.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
 from ..FLA.cumsum import chunk_local_cumsum
+from ..FLA.index import prepare_chunk_metadata
 from ..FLA.nonfinite_recurrence import recover_nonfinite_outputs
 from ..FLA.solve_tril import solve_tril
 from ..FLA.wy_fast import recompute_w_u_fwd
@@ -112,6 +113,8 @@ def chunk_gated_delta_rule_fwd(
     initial_state: torch.Tensor | None,
     output_final_state: bool,
     cu_seqlens: torch.LongTensor | None = None,
+    chunk_indices: torch.Tensor | None = None,
+    chunk_offsets: torch.Tensor | None = None,
 ):
     """Forward of the gated delta rule, chunked parallel form.
 
@@ -152,6 +155,21 @@ def chunk_gated_delta_rule_fwd(
     output_dtype = v.dtype
     matrix_dtype = k.dtype
     with torch_device_fn.device(q.device):
+        if cu_seqlens is not None:
+            if chunk_indices is not None:
+                if not chunk_indices.is_contiguous():
+                    chunk_indices = chunk_indices.contiguous()
+                chunk_indices = cast_tensor(chunk_indices, torch.int32)
+            if chunk_offsets is not None:
+                if not chunk_offsets.is_contiguous():
+                    chunk_offsets = chunk_offsets.contiguous()
+                chunk_offsets = cast_tensor(chunk_offsets, torch.int32)
+            chunk_indices, chunk_offsets = prepare_chunk_metadata(
+                cu_seqlens, chunk_size, chunk_indices, chunk_offsets
+            )
+        else:
+            chunk_indices = None
+            chunk_offsets = None
         # Preserve low-precision input values while keeping the triangular
         # inverse, transformed values and recurrent state products in FP32.
         # Rounding these intermediates can amplify error along the recurrence.
@@ -166,6 +184,7 @@ def chunk_gated_delta_rule_fwd(
             chunk_size=chunk_size,
             cu_seqlens=cu_seqlens,
             output_dtype=torch.float32,
+            chunk_indices=chunk_indices,
         )
         A = chunk_scaled_dot_kkt_fwd(
             k=k,
@@ -174,6 +193,7 @@ def chunk_gated_delta_rule_fwd(
             cu_seqlens=cu_seqlens,
             chunk_size=chunk_size,
             output_dtype=torch.float32,
+            chunk_indices=chunk_indices,
         )
         # Matrix products consume the compute dtype, so promoted inputs keep
         # the FP32 inverse until the public return.
@@ -181,6 +201,7 @@ def chunk_gated_delta_rule_fwd(
             A=A,
             cu_seqlens=cu_seqlens,
             output_dtype=torch.float32,
+            chunk_indices=chunk_indices,
         )
         A = cast_tensor(A, k.dtype)
         w, u = recompute_w_u_fwd(
@@ -190,6 +211,7 @@ def chunk_gated_delta_rule_fwd(
             g_cumsum=g_cumsum,
             A=A,
             cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
         )
         h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
             k=k,
@@ -200,6 +222,8 @@ def chunk_gated_delta_rule_fwd(
             output_final_state=output_final_state,
             chunk_size=chunk_size,
             cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            chunk_offsets=chunk_offsets,
         )
         o = chunk_fwd_o(
             q=q,
@@ -210,6 +234,7 @@ def chunk_gated_delta_rule_fwd(
             scale=scale,
             cu_seqlens=cu_seqlens,
             chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
         )
 
         o, final_state = recover_nonfinite_outputs(

@@ -29,7 +29,6 @@ from flaggems_vllm.runtime.backend._enflame.ops.flash_kernel import (
     flash_fwd_splitkv_combine_kernel,
     flash_fwd_splitkv_kernel,
     flash_varlen_fwd_kernel,
-    is_even_mn,
 )
 from flaggems_vllm.utils.random_utils import philox_backend_seed_offset
 
@@ -1335,25 +1334,15 @@ def mha_fwd(
                 grid_z,
             )
             # GCU400 device-deadlock workaround (2026-11-19, TCC-2579): the
-            # (64, 128, 4) tile intermittently deadlocks on device for
-            # masked (sliding-window or causal) launches whose lengths are
-            # not tile-aligned for it (IS_EVEN_MN == 0 for that tile, e.g.
-            # the (8, 32, 17, 1030) and (8, 32, 96, 384) sliding-window
-            # shapes and the (4, 8, 17, 1030) causal bench rows, single- and
-            # multi-m-block alike); route those through the dedicated
-            # (32, 128, 4)-only autotuner entry. The check mirrors what
-            # prune_fwd_configs selects for the main entry, so even-length
-            # masked launches keep the (64, 128, 4) tile (measured ~51%
-            # faster than (32, 128, 4) on the contiguous BSHD (8, 32, 1024,
-            # 1024) bench shapes) and plain launches are untouched (never
-            # observed deadlocking on any tile). d >= 192 masked launches
-            # already use (32, 128, 4) in the main entry's prune (DSM
-            # budget guard).
-            if (
-                (is_local or is_causal)
-                and D < 192
-                and not is_even_mn(Q, K, 64, 128, window_size_left, window_size_right)
-            ):
+            # (64, 128, 4) tile intermittently deadlocks on device for masked
+            # (sliding-window or causal) launches, including back-to-back
+            # async launch queues on tile-aligned lengths; route every masked
+            # d < 192 launch through the dedicated (32, 128, 4)-only
+            # autotuner entry, whose tile survived the launch-queue probes on
+            # the affected cards. Plain launches never deadlocked on any
+            # tile; d >= 192 masked launches already use (32, 128, 4) in the
+            # main entry's prune (DSM budget guard).
+            if (is_local or is_causal) and D < 192:
                 kernel = flash_fwd_kernel_local_uneven[grid]
             else:
                 kernel = flash_fwd_kernel[grid]

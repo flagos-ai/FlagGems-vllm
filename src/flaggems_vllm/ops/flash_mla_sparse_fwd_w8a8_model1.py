@@ -117,12 +117,12 @@ else:
     .reg .b16 xlo,xhi;
     .reg .b64 address,ptr,src,pg;
     mov.u32 tid,%tid.x;
-    and.b32 tid,tid,{warps*32-1};
+    and.b32 tid,tid,{warps * 32 - 1};
     shr.u32 warp,tid,5;
     and.b32 lane,tid,31;
-    shr.u32 row,lane,{lanes.bit_length()-1};
+    shr.u32 row,lane,{lanes.bit_length() - 1};
     mad.lo.u32 row,warp,{rows},row;
-    and.b32 chunk,lane,{lanes-1};
+    and.b32 chunk,lane,{lanes - 1};
     add.u32 pos,$8,row;
     setp.lt.u32 ok,pos,$9;
     mov.u32 id,-1;
@@ -166,7 +166,7 @@ else:
                 adr = g * 64 + seg * lanes * 16
                 if g < 7:
                     group_copy += f"xor.b32 kdst,kbase,{column_offset};\n"
-                    group_copy += f"cp.async.cg.shared.global [kdst+{(g//2)*panel_rows*128}],[src+{adr}],16,sz;\n"
+                    group_copy += f"cp.async.cg.shared.global [kdst+{(g // 2) * panel_rows * 128}],[src+{adr}],16,sz;\n"
                 else:
                     column_offset = (g - 7) * 64 + seg * lanes * 16
                     group_copy += (
@@ -218,9 +218,9 @@ else:
     xor.b32 kdst,kbase,tmp;
     shr.u32 tmp,group,1;
     """
-        asm += f"mad.lo.u32 kdst,tmp,{panel_rows*128},kdst;\n"
+        asm += f"mad.lo.u32 kdst,tmp,{panel_rows * 128},kdst;\n"
         for seg in range(4 // lanes):
-            asm += f"xor.b32 rdst,kdst,{seg*lanes*16};\nld.shared.v4.b32 {{a,b,c,d}},[rdst];\n"
+            asm += f"xor.b32 rdst,kdst,{seg * lanes * 16};\nld.shared.v4.b32 {{a,b,c,d}},[rdst];\n"
             asm += rescale_fp8_registers()
             asm += "st.shared.v4.b32 [rdst],{a,b,c,d};\n"
         return (

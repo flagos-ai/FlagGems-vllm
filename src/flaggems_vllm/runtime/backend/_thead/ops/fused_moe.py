@@ -17,14 +17,22 @@ import logging
 from enum import Enum
 from typing import Any, Optional
 
+import flag_gems
 import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size_no_tle
+from flaggems_vllm.ops.fused_moe import (
+    _silu_and_mul_kernel,
+    get_moe_wna16_block_config,
+    write_zeros_to_output,
+)
+from flaggems_vllm.ops.moe_align_block_size import (
+    moe_align_block_size_no_tle,
+    zero_invalid_route_slots,
+)
 from flaggems_vllm.ops.moe_sum import moe_sum
 from flaggems_vllm.runtime import device, torch_device_fn
-from flaggems_vllm.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
 
@@ -118,66 +126,6 @@ def _get_config_quant_dtype(
         return torch.int8
 
     return None
-
-
-def get_moe_wna16_block_config(
-    config: dict[str, int],
-    use_moe_wna16_cuda: bool,
-    num_valid_tokens: int,
-    size_k: int,
-    size_n: int,
-    num_experts: int,
-    group_size: int,
-    real_top_k: int,
-    block_size_m: int,
-):
-    if "BLOCK_SIZE_N" in config and "BLOCK_SIZE_K" in config:
-        return {}
-    if not use_moe_wna16_cuda:
-        if num_valid_tokens // real_top_k == 1:
-            return {"BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 64}
-        else:
-            return {"BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32}
-    else:
-        block_size_n = 128
-        block_size_k = 128
-        if block_size_k <= group_size:
-            block_size_k = group_size
-
-        num_n_blocks = size_k // block_size_k
-        num_k_blocks = size_n // block_size_k
-        num_m_blocks = (
-            num_valid_tokens + block_size_m - 1
-        ) / block_size_m + num_experts
-        if num_valid_tokens // real_top_k <= block_size_m:
-            num_m_blocks = min(num_m_blocks, num_valid_tokens)
-        num_blocks = num_m_blocks * num_n_blocks * num_k_blocks
-
-        if size_k % 256 == 0 and num_blocks >= 256 and block_size_k < 256:
-            block_size_k = 256
-            num_blocks = num_blocks // (256 // block_size_k)
-
-        if (
-            num_m_blocks <= 16
-            and size_k % (block_size_k * 2) == 0
-            and size_k % (block_size_k * 2) == 0
-            and block_size_k <= 512
-            and num_blocks >= 512
-        ):
-            block_size_k = block_size_k * 2
-            num_blocks = num_blocks // 2
-
-        if num_blocks > 1024:
-            block_size_n = 256
-            num_n_blocks = num_n_blocks // 2
-            num_blocks = num_blocks // 2
-
-        if size_n <= 1024 and num_blocks >= 1024:
-            block_size_n = 1024
-
-        block_size_k = _ensure_block_size_k_divisible(size_k, block_size_k, group_size)
-
-        return {"BLOCK_SIZE_N": block_size_n, "BLOCK_SIZE_K": block_size_k}
 
 
 def get_default_config(
@@ -364,53 +312,6 @@ def moe_kernel_quantize_input(
         return _int8_quantize(A, A_scale, per_act_token_quant, block_shape)
     else:
         return A, A_scale
-
-
-def _ensure_block_size_k_divisible(
-    size_k: int, block_size_k: int, group_size: int
-) -> int:
-    """Find largest block_size_k that divides size_k and is divisible by group_size."""
-    if size_k % block_size_k == 0 and block_size_k % group_size == 0:
-        return block_size_k
-
-    max_search = min(block_size_k, size_k)
-    start = (max_search // group_size) * group_size
-    for candidate in range(start, group_size - 1, -group_size):
-        if size_k % candidate == 0:
-            return candidate
-
-    if size_k % group_size == 0:
-        return group_size
-
-    return size_k
-
-
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def _silu_and_mul_kernel(x, y):
-    x_fp32 = x.to(tl.float32)
-    x_silu = tl.fdiv(x_fp32, (1.0 + tl.exp(-x_fp32)))
-    return x_silu * y
-
-
-@triton.jit
-def write_zeros_to_output(
-    c_ptr,
-    stride_cm,
-    stride_cn,
-    pid_n,
-    N,
-    offs_token,
-    token_mask,
-    BLOCK_SIZE_M,
-    BLOCK_SIZE_N,
-    compute_type,
-):
-    accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=compute_type)
-    offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    c_ptrs = c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_cn[None, :]
-    c_mask = token_mask[:, None] & (offs_cn[None, :] < N)
-    tl.store(c_ptrs, accumulator, mask=c_mask)
 
 
 @triton.jit
@@ -1736,11 +1637,20 @@ def _grouped_int8_layout_ok(x, w1, w2, w1_scale, w2_scale, weights, ids):
 
 
 def _can_read_padded_rows():
-    # When capture status is unknown prefer the device-counted fallback.
+    """Backward-compatible name: whether host row-count reads are allowed."""
+    return not _stream_is_capturing()
+
+
+def _stream_is_capturing() -> bool:
+    """Whether the current stream is being captured into a device graph."""
+    probe = getattr(torch_device_fn, "is_current_stream_capturing", None)
+    if probe is None:
+        return True
     try:
-        return not torch_device_fn.is_current_stream_capturing()
+        return bool(probe())
     except (AttributeError, RuntimeError, NotImplementedError):
-        return False
+        # With no reliable capture status, prefer the no-host-read path.
+        return True
 
 
 def _run_grouped_int8(
@@ -2046,7 +1956,7 @@ def _fused_experts_impl(
                 curr_topk_weights,
                 curr_topk_ids,
             )
-            and _can_read_padded_rows()
+            and global_num_experts == E
         )
         _align_bm = base_config["BLOCK_SIZE_M"]
         if not naive_block_assignment:
@@ -2058,6 +1968,7 @@ def _fused_experts_impl(
                     _align_bm,
                     global_num_experts,
                     expert_map,
+                    pad_sorted_ids=grouped,
                     # ignore_invalid_experts=True,
                 )
             )
@@ -2086,6 +1997,14 @@ def _fused_experts_impl(
                 top_k_num,
                 intermediate_cache3.view(-1, K),
                 align_bm=_align_bm,
+            )
+            # Alignment skips padding/invalid routes; their output slots are
+            # not written by grouped GEMM2 and must not leak stale or
+            # uninitialised values into moe_sum (including graph replays).
+            zero_invalid_route_slots(
+                curr_topk_ids.reshape(-1),
+                intermediate_cache3.view(-1, K),
+                E,
             )
             moe_sum(
                 intermediate_cache3,
@@ -2522,6 +2441,7 @@ def group_gemm_i8_kernel(
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
+    NUM_EXPERTS: tl.constexpr,
     USE_TLE: tl.constexpr,
     EXPERT_RATIO: tl.constexpr,
     SWIZZLE_M: tl.constexpr,
@@ -2531,6 +2451,8 @@ def group_gemm_i8_kernel(
     if pid_m * BM >= num_padded:
         return
     e = tl.load(expert_ids + pid_m // EXPERT_RATIO).to(tl.int64)
+    if (e < 0) | (e >= NUM_EXPERTS):
+        return
     a_bp = tl.make_block_ptr(
         a_q + pid_m.to(tl.int64) * BM * K, (BM, K), (K, 1), (0, 0), (BM, BK), (1, 0)
     )
@@ -2557,8 +2479,13 @@ def group_gemm_i8_kernel(
 
 
 @triton.jit
-def silu_mul_quant_i8_kernel(x, out, scale, INTERMEDIATE_SIZE: tl.constexpr):
+def silu_mul_quant_i8_kernel(
+    x, out, scale, num_padded_ptr, INTERMEDIATE_SIZE: tl.constexpr
+):
     row = tl.program_id(0).to(tl.int64)
+    padded = tl.load(num_padded_ptr)
+    if row >= padded:
+        return
     offs = tl.arange(0, INTERMEDIATE_SIZE)
     g = tl.load(x + row * 2 * INTERMEDIATE_SIZE + offs).to(tl.float32)
     u = tl.load(x + row * 2 * INTERMEDIATE_SIZE + INTERMEDIATE_SIZE + offs).to(
@@ -2589,6 +2516,7 @@ def group_gemm2_i8_kernel(
     BN: tl.constexpr,
     BK: tl.constexpr,
     TOPK: tl.constexpr,
+    NUM_EXPERTS: tl.constexpr,
     USE_TLE: tl.constexpr,
     EXPERT_RATIO: tl.constexpr,
     SWIZZLE_M: tl.constexpr,
@@ -2598,6 +2526,8 @@ def group_gemm2_i8_kernel(
     if pid_m * BM >= num_padded:
         return
     e = tl.load(expert_ids + pid_m // EXPERT_RATIO).to(tl.int64)
+    if (e < 0) | (e >= NUM_EXPERTS):
+        return
     a_bp = tl.make_block_ptr(
         a_q + pid_m.to(tl.int64) * BM * K, (BM, K), (K, 1), (0, 0), (BM, BK), (1, 0)
     )
@@ -2646,6 +2576,7 @@ def group_gemm_i8_direct_kernel(
     BN: tl.constexpr,
     BK: tl.constexpr,
     TOPK: tl.constexpr,
+    NUM_EXPERTS: tl.constexpr,
     USE_TLE: tl.constexpr,
     EXPERT_RATIO: tl.constexpr,
     SWIZZLE_M: tl.constexpr,
@@ -2656,6 +2587,8 @@ def group_gemm_i8_direct_kernel(
     if pid_m * BM >= num_padded:
         return
     e = tl.load(expert_ids + pid_m // EXPERT_RATIO).to(tl.int64)
+    if (e < 0) | (e >= NUM_EXPERTS):
+        return
     rows = (pid_m * BM + tl.arange(0, BM)).to(tl.int64)
     tid = tl.load(sorted_ids + rows)
     valid = tid < num_valid
@@ -2719,8 +2652,16 @@ def run_int8_grouped(
     H = w2.shape[1]
     intermediate_size = N1 // 2
     BM = cfg["BLOCK_SIZE_M"]
-    padded = int(num_tokens_post_padded.item())
-    padded = ((padded + BM - 1) // BM) * BM
+    if _stream_is_capturing():
+        # Fixed worst-case capacity: the padded row count stays on the device
+        # and the shared alignment already filled tail expert IDs with -1.
+        padded = sorted_token_ids.numel()
+    else:
+        padded = int(num_tokens_post_padded.item())
+        if padded == 0:
+            flag_gems.zero_(out)
+            return out
+        padded = ((padded + BM - 1) // BM) * BM
     expert_ratio = align_bm // BM if align_bm >= BM else 1
     num_valid = num_tokens * top_k
     dev = a_q.device
@@ -2750,6 +2691,7 @@ def run_int8_grouped(
             bn1,
             bk1,
             top_k,
+            E,
             use_tle,
             expert_ratio,
             swizzle,
@@ -2785,6 +2727,7 @@ def run_int8_grouped(
             BM,
             bn1,
             bk1,
+            E,
             use_tle,
             expert_ratio,
             swizzle,
@@ -2795,7 +2738,13 @@ def run_int8_grouped(
     act_q = torch.empty((padded, intermediate_size), dtype=torch.int8, device=dev)
     act_s = torch.empty((padded,), dtype=torch.float32, device=dev)
     silu_mul_quant_i8_kernel[(padded,)](
-        gate_up, act_q, act_s, intermediate_size, num_warps=4, num_stages=2
+        gate_up,
+        act_q,
+        act_s,
+        num_tokens_post_padded,
+        intermediate_size,
+        num_warps=4,
+        num_stages=2,
     )
     group_gemm2_i8_kernel[((padded // BM) * (H // bn2),)](
         act_q,
@@ -2814,6 +2763,7 @@ def run_int8_grouped(
         bn2,
         bk2,
         top_k,
+        E,
         use_tle,
         expert_ratio,
         swizzle,

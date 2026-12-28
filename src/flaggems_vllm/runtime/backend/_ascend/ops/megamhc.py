@@ -897,9 +897,7 @@ def _write_projection(fn, planes):
     # The validated width is a multiple of 512, including padded heads.
     width = fn.shape[1]
     block = 2048
-    _pack_weights_kernel[(32 * width // block,)](
-        fn, planes, width, block, use_bytecode=False
-    )
+    _pack_weights_kernel[(32 * width // block,)](fn, planes, width, block)
     # Publish the complete projection before a different stream can use it.
     torch.npu.current_stream().synchronize()
 
@@ -1192,7 +1190,6 @@ def _launch_config(tokens, hidden, shifted, cores, vector_cores):
         disable_auto_inject_block_sync=True,
         enable_reduce_sum_strength=explicit_vector and tokens > cores * 8,
         enable_preload=True if medium_tile else None,
-        use_bytecode=False,
     )
     return (workers,), cube_rows, options
 
