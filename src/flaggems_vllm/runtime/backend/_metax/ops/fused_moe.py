@@ -42,7 +42,7 @@ except Exception:  # Optional TLE builds can fail during backend initialization.
 import yaml
 from triton.language.extra import libdevice
 
-from flaggems_vllm.models.common.ops import moe_align_block_size_small_fused
+from flaggems_vllm.models.common import moe_align_block_size_small_fused
 from flaggems_vllm.ops.fused_moe import (
     _get_config_dtype_str,
     _get_config_quant_dtype,

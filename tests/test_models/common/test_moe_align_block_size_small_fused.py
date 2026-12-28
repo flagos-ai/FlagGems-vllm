@@ -16,7 +16,7 @@ import pytest
 import torch
 
 import flaggems_vllm
-from flaggems_vllm.models.common.ops import moe_align_block_size_small_fused
+from flaggems_vllm.models.common import moe_align_block_size_small_fused
 
 
 # Modified from: https://github.com/vllm-project/vllm/blob/main/tests/kernels/moe/test_moe_align_block_size.py
