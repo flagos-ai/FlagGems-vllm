@@ -17,27 +17,21 @@
 import triton
 import triton.language as tl
 
-from flaggems_vllm.utils import has_triton_tle
+from flaggems_vllm.utils.triton_version_utils import supports_tle_primitives
 
-# The wide-row norm uses TLE shared memory. The gfx938 SGLang epilogue
-# also uses extract_tile when the compiler provides it.
-if has_triton_tle(3, 6, 0):
-    try:
-        import triton.experimental.tle.language as tle
+# Probe the wide-row norm and the SGLang epilogue independently. Also check
+# the symbols since is_tle_supported can ignore unregistered primitive names.
+_SHARED_MEMORY_OPS = ("gpu.alloc", "gpu.local_ptr")
+_EXTRACT_TILE_OPS = ("extract_tile",)
+_HAS_TLE_GPU = supports_tle_primitives(
+    _SHARED_MEMORY_OPS, symbols=(*_SHARED_MEMORY_OPS, "gpu.smem")
+)
+_HAS_TLE_EXTRACT = supports_tle_primitives(_EXTRACT_TILE_OPS, symbols=_EXTRACT_TILE_OPS)
 
-        _HAS_TLE_GPU = (
-            hasattr(tle, "gpu")
-            and hasattr(tle.gpu, "alloc")
-            and hasattr(tle.gpu, "local_ptr")
-        )
-    except ImportError:
-        tle = None
-        _HAS_TLE_GPU = False
+if _HAS_TLE_GPU or _HAS_TLE_EXTRACT:
+    import triton.experimental.tle.language as tle
 else:
     tle = None
-    _HAS_TLE_GPU = False
-
-_HAS_TLE_EXTRACT = tle is not None and hasattr(tle, "extract_tile")
 
 
 @triton.jit

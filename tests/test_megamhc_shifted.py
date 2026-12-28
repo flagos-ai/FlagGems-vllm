@@ -51,6 +51,36 @@ def test_megamhc_shifted_export(shifted_modules):
     assert gems.mhc_shifted_post_pre is not gems.mega_mhc_shifted
 
 
+@pytest.mark.megamhc_shifted
+@pytest.mark.parametrize(
+    "supported, expected",
+    [
+        (set(), (False, False)),
+        ({"gpu.alloc", "gpu.local_ptr"}, (True, False)),
+        ({"gpu.alloc", "extract_tile"}, (False, True)),
+        ({"gpu.alloc", "gpu.local_ptr", "extract_tile"}, (True, True)),
+    ],
+)
+def test_megamhc_shifted_tle_paths(monkeypatch, supported, expected):
+    from importlib import util
+
+    import triton
+
+    from .test_tle_capabilities import _fake_tle, _language
+
+    # Re-evaluate the import-time checks without changing the live kernels.
+    spec = util.find_spec("flaggems_vllm.runtime.backend._hygon._mhc_shared")
+    module = util.module_from_spec(spec)
+    monkeypatch.setattr(triton, "__version__", "3.6.0")
+    package = _fake_tle(monkeypatch)
+    package.language.gpu = _language().gpu
+    package.language.extract_tile = object()
+    package.is_tle_supported = supported.issuperset
+    spec.loader.exec_module(module)
+
+    assert (module._HAS_TLE_GPU, module._HAS_TLE_EXTRACT) == expected
+
+
 @pytest.fixture
 def mega_mhc_shifted():
     if not torch.cuda.is_available() or (
