@@ -190,7 +190,7 @@ def check(backend, first):
         check_stream(before, ext._current_stream(x))
     if not torch.equal(y, x):
         raise RuntimeError("Triton copy returned incorrect data")
-    if backend in ("MLU", "MUSA"):
+    if backend in ("MLU", "MUSA", "IX"):
         from flaggems_vllm_cpp.dispatch import ENABLED_OPS, WRAPPER_ABI
 
         assert info["wrapper_abi"] == ext._wrapper_abi == WRAPPER_ABI

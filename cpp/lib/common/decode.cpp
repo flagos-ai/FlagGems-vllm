@@ -66,7 +66,7 @@ Obj reject(Call& c) {
   auto mx = at::empty({n, blocks}, x.options().dtype(at::kFloat)), sum = at::empty_like(mx);
   auto out = at::empty({r, steps + 1}, ids.options()),
        counts = at::empty({r}, x.options().dtype(at::kInt));
-#if defined(BACKEND_MUSA)
+#if defined(BACKEND_MUSA) || defined(BACKEND_IX)
   c.warps = 8;
 #endif
   c.run("_compute_local_stats_kernel", n, blocks, 1, ids, mx, sum, std::nullopt, std::nullopt,
@@ -94,7 +94,7 @@ Obj mla(Call& c) {
     require(separate(q, t) && separate(k, t) && separate(cache, t));
   require(separate(q, k) && separate(cache, q) && separate(cache, k));
   bool neox = c.boolean(5);
-#if defined(BACKEND_MUSA)
+#if defined(BACKEND_IX) || defined(BACKEND_MUSA)
   require(h <= 128 && pos.stride(0) == 1 && slots.stride(0) == 1);
   const int tile = std::min(16, pow2(h));
   c.stages = 3;

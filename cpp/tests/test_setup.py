@@ -265,7 +265,26 @@ class BuildTest(unittest.TestCase):
                         "flaggems_vllm_cpp.mlu" in packages, backend == "MLU"
                     )
                     self.assertEqual("FGV_WITH_WRAPPERS" in macros, bool(ops))
-                    self.assertEqual(len(ops), 40 if backend in {"MLU", "MUSA"} else 0)
+                    self.assertEqual(
+                        len(ops), 40 if backend in {"MLU", "IX", "MUSA"} else 0
+                    )
+                    if backend == "IX":
+                        self.assertEqual(
+                            ops - enabled["MLU"],
+                            {
+                                "fused_indexer_k_norm",
+                                "mhc_post",
+                                "per_token_quant_int8",
+                            },
+                        )
+                        self.assertEqual(
+                            enabled["MLU"] - ops,
+                            {
+                                "indexer_k_quant_and_cache",
+                                "per_token_group_quant_fp8",
+                                "fused_inv_rope_fp8_quant",
+                            },
+                        )
                     if backend == "MUSA":
                         self.assertEqual(ops, enabled["MLU"])
                     self.assertEqual(
@@ -278,7 +297,7 @@ class BuildTest(unittest.TestCase):
                     for directory, expected in [
                         ("common", bool(ops)),
                         ("mlu", backend == "MLU"),
-                        ("ix", False),
+                        ("ix", backend == "IX"),
                         ("musa", backend == "MUSA"),
                         ("npu", False),
                     ]:
@@ -303,7 +322,7 @@ class BuildTest(unittest.TestCase):
         self.assertIs(wrapped.__wrapped__, original)
         self.assertIs(wrapped.__cpp_impl__, native)
         self.assertEqual(wrapped(4, scale=2), 9)
-        for vendor in ("nvidia", "iluvatar", "ascend", "unknown"):
+        for vendor in ("nvidia", "ascend", "unknown"):
             namespace = {"cast_sigmoid": original}
             with patch.dict(
                 registry["install_cpp_ops"].__globals__,

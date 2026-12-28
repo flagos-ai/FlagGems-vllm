@@ -21,7 +21,7 @@ Obj moe_sum(Call& c) {
   const int m = x.size(0), k = x.size(1), h = x.size(2);
   require(c.none(2) && c.none(3) && k <= 16 && floats(x) &&
           out.scalar_type() == x.scalar_type() && shape(out, {m, h}) && separate(x, out));
-#if defined(BACKEND_MUSA)
+#if defined(BACKEND_IX) || defined(BACKEND_MUSA)
   require(h % 128 == 0 && h <= 8192 && m <= 8192);
   launch_moe(c, x, out, m, k, h);
 #else
@@ -35,7 +35,7 @@ Obj gemma(Call& c) {
   require(x.dim() && floats(x) && floats(w) && w.numel() == x.size(-1) && w.numel() <= 8192);
   const int h = w.numel(), m = x.numel() / h;
   auto y = at::empty_like(x);
-#if defined(BACKEND_MUSA)
+#if defined(BACKEND_IX) || defined(BACKEND_MUSA)
   require(narrow(x) && w.scalar_type() == x.scalar_type() && h <= 4096 && m <= 65535);
   c.warps = 16;
   c.stages = 3;
@@ -58,10 +58,14 @@ Obj add_rms(Call& c) {
   require(PyLong_CheckExact(size.ptr()) &&
           PyLong_AsLongAndOverflow(size.ptr(), &overflow) == w.numel() && !overflow);
   const int h = w.numel();
-#if defined(BACKEND_MUSA)
+#if defined(BACKEND_IX) || defined(BACKEND_MUSA)
   require(h <= 4096 && h >= 128 && x.dim() == 2 && w.scalar_type() == x.scalar_type());
   c.stages = 3;
+#if defined(BACKEND_IX)
+  const char* kernel = "_fused_add_rms_norm_whole_row_kernel";
+#else
   const char* kernel = "fused_add_rms_norm_kernel";
+#endif
   c.run(kernel, x.numel() / h, 1, 1, x, residual, w, h, 1, h, 1, h, c.scalar(4), pow2(h));
 #else
   c.run("fused_add_rms_norm_kernel", x.numel() / h, 1, 1, x, residual, w, h, 1, h, 1, h,
@@ -147,7 +151,7 @@ Obj qkv(Call& c) {
   require(m <= kMaxGridX);
   auto a = at::empty_like(q), b = at::empty_like(k);
   auto eps = c.scalar(4);
-#if defined(BACKEND_MUSA)
+#if defined(BACKEND_IX) || defined(BACKEND_MUSA)
   require(h <= 4096 && d <= 4096 && q.scalar_type() == w.scalar_type() &&
           q.scalar_type() == v.scalar_type());
   launch_qkv(c, q, k, w, v, a, b, eps);

@@ -28,6 +28,12 @@ bool capturing(flag_gems::backend::RawStreamType stream) {
               "Cannot query MLU queue capture status");
   TORCH_CHECK(status != cnrtQueueCaptureStatusInvalidated, "Invalidated MLU capture");
   return status == cnrtQueueCaptureStatusActive;
+#elif defined(BACKEND_IX)
+  cudaStreamCaptureStatus status{};
+  TORCH_CHECK(cudaStreamIsCapturing(stream, &status) == cudaSuccess,
+              "Cannot query IX stream capture");
+  TORCH_CHECK(status != cudaStreamCaptureStatusInvalidated, "Invalidated IX capture");
+  return status == cudaStreamCaptureStatusActive;
 #elif defined(BACKEND_MUSA)
   musaStreamCaptureStatus status{};
   TORCH_CHECK(musaStreamIsCapturing(stream, &status) == musaSuccess,
@@ -48,7 +54,7 @@ void bind(py::module_& m, const char* op, Wrapper wrapper, const char* module,
     return;
   const std::string leaf(module ? module : op);
   const std::string shared = "flaggems_vllm.ops." + leaf;
-#if defined(BACKEND_MUSA)
+#if defined(BACKEND_IX) || defined(BACKEND_MUSA)
   Binding binding{shared, shared, auxiliary};
   resolve_vendor(name, binding);
   const auto& path = binding.entry;
@@ -60,14 +66,14 @@ void bind(py::module_& m, const char* op, Wrapper wrapper, const char* module,
 #endif
   auto mod = py::module_::import(source.c_str());
   const Obj original = (path == source ? mod : py::module_::import(path.c_str())).attr(op);
-#if defined(BACKEND_MUSA)
+#if defined(BACKEND_IX) || defined(BACKEND_MUSA)
   const Obj active = py::module_::import("flaggems_vllm").attr(op);
   if (!original.is(active)) throw py::import_error("Mismatched vendor entry: " + name);
 #endif
   const Obj torch = py::module_::import("torch");
   const Obj compiling = torch.attr("compiler").attr("is_compiling");
   Metadata meta;
-#if defined(BACKEND_MUSA)
+#if defined(BACKEND_MUSA) || defined(BACKEND_IX)
   if (name == "topk_softplus_sqrt" || name == "grouped_topk")
     meta.has_tle = mod.attr("HAS_TLE").cast<bool>();
 #endif
@@ -84,7 +90,7 @@ void bind(py::module_& m, const char* op, Wrapper wrapper, const char* module,
   if (name == "silu_and_mul_quant") {
     const Obj device = py::module_::import("flaggems_vllm.runtime").attr("device").attr("name");
     meta.default_dtype = mod.attr("_setup_fp8")(torch.attr("device")(device));
-#if defined(BACKEND_MUSA)
+#if defined(BACKEND_MUSA) || defined(BACKEND_IX)
     meta.fp8_format = mod.attr("_fp8_fmt")(meta.default_dtype).cast<py::tuple>()[0].cast<int>();
 #endif
   }
@@ -113,7 +119,7 @@ void bind(py::module_& m, const char* op, Wrapper wrapper, const char* module,
   TORCH_CHECK(keys.size() <= 32 && positional, "Invalid operator signature: ", name);
   m.attr("_modules")[py::str(name)] = py::str(path);
   m.def(op, [=](py::args args, py::kwargs kw) -> Obj {
-    Call c{meta};
+    Call c{meta, defaults};
     try {
       require(args.size() <= positional);
       for (size_t i = 0; i < args.size(); ++i) c.args[i] = args[i];
@@ -138,7 +144,7 @@ void bind(py::module_& m, const char* op, Wrapper wrapper, const char* module,
           flag_gems::backend::getCurrentStream(c.first.device()));
       // Warm launches can be recorded. Forbid JIT compilation during capture
       // even if the installed JIT cannot identify this vendor's stream.
-#if defined(BACKEND_MUSA)
+#if defined(BACKEND_IX) || defined(BACKEND_MUSA)
       c.capturing = capturing(c.stream);
 #else
       std::optional<triton_jit::ScopedFreeze> freeze;
@@ -168,7 +174,7 @@ void bind_ops(py::module_& m) {
   const Obj enabled = dispatch.attr("ENABLED_OPS")[m.attr("backend")];
   if (!py::len(enabled)) return;
   m.attr("_enabled_ops") = enabled;
-#if defined(BACKEND_MUSA)
+#if defined(BACKEND_IX) || defined(BACKEND_MUSA)
   bind_vendor(m);
   bind_gpu(m);
 #endif

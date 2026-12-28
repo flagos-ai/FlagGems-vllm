@@ -67,7 +67,7 @@ enum class Input { Dense, Pitched, ReadOnlyStrided };
 
 struct Metadata {
   std::string source, auxiliary;
-#if defined(BACKEND_MUSA)
+#if defined(BACKEND_MUSA) || defined(BACKEND_IX)
   bool has_tle = false;
   int fp8_format = -1;
 #endif
@@ -100,7 +100,7 @@ inline bool separate(const T& x, const T& y) {
   return a < b ? b - a >= x.nbytes() : a - b >= y.nbytes();
 }
 
-#if defined(BACKEND_MUSA)
+#if defined(BACKEND_MUSA) || defined(BACKEND_IX)
 struct GpuKernel;
 GpuKernel& lookup_gpu_kernel(const std::string& source, const char* name, bool capturing);
 const triton_jit::StaticSignature& static_signature(const GpuKernel& kernel);
@@ -111,12 +111,13 @@ void launch_gpu(GpuKernel& kernel, flag_gems::backend::RawStreamType stream, boo
 
 struct Call {
   const Metadata& meta;
+  const std::vector<Obj>& defaults;
   std::array<py::handle, 32> args{};
   T first;
   unsigned launches = 0;
   bool fuse = true;
   flag_gems::backend::RawStreamType stream{};
-#if defined(BACKEND_MUSA)
+#if defined(BACKEND_IX) || defined(BACKEND_MUSA)
   int warps = 4, stages = 2;
   bool capturing = false;
 #endif
@@ -164,7 +165,7 @@ struct Call {
   void run(const char* name, int x, int y, int z, Args... params) {
     require(x > 0 && x <= MaxX && y > 0 && y <= Platform::max_grid_yz && z > 0 &&
             z <= Platform::max_grid_yz);
-#if defined(BACKEND_MUSA)
+#if defined(BACKEND_IX) || defined(BACKEND_MUSA)
     auto& kernel = lookup_gpu_kernel(auxiliary ? meta.auxiliary : meta.source, name, capturing);
     const auto& spec = static_signature(kernel);
     TORCH_CHECK(spec.num_args == sizeof...(params), "GPU argument count mismatch: ", name);
@@ -174,7 +175,7 @@ struct Call {
     types.reserve(spec.num_args);
     triton_jit::ArgHandle handler{spec, buffer, types, 0};
     (handler.handle_arg(params), ...);
-    // The paired MUSA JIT launch ABI appends two scratch pointers.
+    // The paired IX and MUSA JIT launch ABI appends two scratch pointers.
     handler.append_global_scratch();
     handler.append_global_scratch();
     auto pointers = buffer.get_ptrs();
@@ -195,7 +196,7 @@ using Wrapper = Obj (*)(Call&);
 void bind(py::module_& m, const char* op, Wrapper wrapper, const char* module = nullptr,
           const char* auxiliary = nullptr, Input input = Input::Dense);
 void bind_ops(py::module_& m);
-#if defined(BACKEND_MUSA)
+#if defined(BACKEND_IX) || defined(BACKEND_MUSA)
 // The public Python entry can delegate to a different Triton module.
 // Resolve both once, before installing any public wrapper.
 struct Binding {

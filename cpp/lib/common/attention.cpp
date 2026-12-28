@@ -66,7 +66,7 @@ Obj rope(Call& c) {
             c.none(13));
     auto out = at::empty({m, q * d}, x.options()), ko = at::empty_like(key),
          g = at::empty_like(out);
-#if defined(BACKEND_MUSA)
+#if defined(BACKEND_MUSA) || defined(BACKEND_IX)
     require(d == 128 && r == 64 && q == 8 && k == 2);
     c.warps = 2;
 #endif
@@ -77,7 +77,7 @@ Obj rope(Call& c) {
     int v = c.number(3, 0, 256);
     require(x.size(1) == (q + k + v) * d && c.number(11, -1, -1) == -1 && separate(x, qw) &&
             separate(x, kw) && separate(x, cache) && separate(x, pos));
-#if defined(BACKEND_MUSA)
+#if defined(BACKEND_MUSA) || defined(BACKEND_IX)
     require(d == 128 && r == 64 && q == 8 && k == 2 && v == 2 && c.boolean(9));
 #endif
     c.run("_rope", m, divup(q + k, 4), 1, x, qw, kw, cache, pos, eps, q, k, v, d, r,
@@ -105,7 +105,7 @@ Obj kimi(Call& c) {
   for (const auto& input : {x, a, b, d, slots})
     require(separate(y, input) && separate(cache, input));
   require(separate(y, cache));
-#if defined(BACKEND_MUSA)
+#if defined(BACKEND_MUSA) || defined(BACKEND_IX)
   c.stages = prefill ? 3 : 1;
 #endif
   if constexpr (prefill && ds) {

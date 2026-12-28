@@ -26,7 +26,7 @@ Obj topk(Call& c) {
           c.none(6) && c.none(7) && c.none(8));
   require(separate(w, idx) && separate(w, slots) && separate(idx, slots) && separate(w, a) &&
           separate(idx, a) && separate(slots, a));
-#if defined(BACKEND_MUSA)
+#if defined(BACKEND_IX) || defined(BACKEND_MUSA)
   require(c.meta.has_tle);
   c.warps = c.stages = 1;
   c.run("_fused_topk_kernel_tle", m, 1, 1, a, w, idx, slots, a, m, e, k, c.boolean(4),
@@ -127,10 +127,14 @@ Obj pre(Call& c) {
   require(narrow(x) && fp32(w) && fp32(s) && fp32(b) && n <= 512 && h <= 8 && d <= 8192 &&
           shape(w, {2 * h, k}) && s.numel() == 2 && b.numel() == 2 * h);
   auto mag = c.scalar(4), eps = c.scalar(5), norm = c.scalar(6);
-#if defined(BACKEND_MUSA)
+#if defined(BACKEND_MUSA) || defined(BACKEND_IX)
   require(h == 4 && d == 2048);
   c.stages = 3;
+#if defined(BACKEND_IX)
+  constexpr int first_prefill = 256, prefill_splits = 8, rows = 8, bk_tile = 128, pipe = 3;
+#else
   constexpr int first_prefill = 32, prefill_splits = 32, rows = 4, bk_tile = 256, pipe = 1;
+#endif
   if (n >= first_prefill) {
     auto ss = at::empty({prefill_splits, n}, w.options()),
          mix = at::empty({prefill_splits, n, 2 * h}, w.options());
@@ -154,7 +158,7 @@ Obj pre(Call& c) {
   c.fuse = false;
   c.run("_ihc_pre_stage1_decode", n, splits, 1, x, w, tmp, k, 2 * h, 2 * pow2(h), splits, bk,
         stride);
-#if defined(BACKEND_MUSA)
+#if defined(BACKEND_MUSA) || defined(BACKEND_IX)
   c.warps = 4;
 #endif
   c.run("_ihc_pre_stage2_decode", n, divup(d, 1024), 1, x, tmp, s, b, out, post, d, k, h,

@@ -16,7 +16,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-#if defined(BACKEND_MUSA)
+#if defined(BACKEND_MUSA) || defined(BACKEND_IX)
 namespace fgv {
 // This libtriton_jit version does not have ScopedFreeze. Refuse a cold
 // function before get_instance and a cold binary before launch_with_raw_args.

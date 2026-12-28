@@ -14,7 +14,7 @@
 
 #include "dispatch.h"
 
-#if defined(BACKEND_MUSA)
+#if defined(BACKEND_MUSA) || defined(BACKEND_IX)
 namespace fgv {
 namespace {
 Obj sample(Call& c) {
@@ -55,11 +55,20 @@ Obj grouped(Call& c) {
   float scale = c.scalar(5);
   int score = c.number(7, 0, 1);
   c.stages = 3;
+#if defined(BACKEND_MUSA)
   require(c.meta.has_tle);
   c.warps = 8;
   c.run("triton_grouped_topk_fused_small_expert_count_kernel", divup(m, 8), 1, 1, x, w, ids,
         bias, m, groups, keep, k, e, width, norm, scale, e, std::nullopt, std::nullopt, score,
         true, groups, width, pow2(k), true, true, 8);
+#else
+  require(c.none(8));
+  c.warps = 1;
+  auto scores = at::empty_like(x), biased = at::empty_like(x);
+  c.run("triton_grouped_topk_fused_small_expert_count_kernel", m, 1, 1, x, w, ids, bias, m,
+        groups, keep, k, e, width, norm, scale, e, scores, biased, score, false, groups, width,
+        true, true, std::nullopt, false, false);
+#endif
   return py::make_tuple(w, ids);
 }
 }  // namespace

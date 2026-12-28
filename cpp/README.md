@@ -8,7 +8,7 @@ FlagGems JIT. Python dispatch remains the default. The legacy
 | FLAGGEMS_VLLM_CPP_BACKEND | SDK root | Device | Required native wheel | Enabled wrappers |
 | --- | --- | --- | --- | ---: |
 | CUDA | CUDA_HOME or CUDA_PATH | cuda | flag-gems-cpp-cuda | 0 |
-| IX | COREX_HOME | cuda | flag-gems-cpp-ix | 0 |
+| IX | COREX_HOME | cuda | flag-gems-cpp-ix | 40 |
 | MUSA | MUSA_HOME | musa | flag-gems-cpp-musa | 40 |
 | MLU | NEUWARE_HOME | mlu | flag-gems-cpp-mlu | 40 |
 | NPU | ASCEND_HOME_PATH or ASCEND_TOOLKIT_HOME | npu | flag-gems-cpp-npu | 0 |
@@ -25,7 +25,7 @@ and install them into the same site-packages directory.
 
 ```bash
 # From the repository root, with the selected SDK environment loaded
-export FLAGGEMS_VLLM_CPP_BACKEND=MUSA  # or IX, MLU, CUDA, NPU
+export FLAGGEMS_VLLM_CPP_BACKEND=IX  # or MUSA, MLU, CUDA, NPU
 python -m pip install --no-build-isolation --no-deps .
 python -m pip install --no-build-isolation --no-deps ./cpp
 python cpp/tests/smoke.py "$FLAGGEMS_VLLM_CPP_BACKEND"
@@ -41,8 +41,8 @@ from `cpp/`.
 ## Dispatch and graphs
 
 [dispatch.py](python/flaggems_vllm_cpp/dispatch.py) selects bindings by
-vendor and verifies the manifest and compiled ABI. The MUSA
-registry resolves each public entry independently of the kernel source.
+vendor and verifies the manifest and compiled ABI. The IX and MUSA
+registries resolve each public entry independently of the kernel source.
 This keeps the original vendor launcher available for unsupported layouts,
 arguments and dtypes. A native call increments the calling thread's
 `flaggems_vllm._cpp_ops._native_calls(name)` counter. Verify the delta for
@@ -50,7 +50,7 @@ the workload of interest. The counts above refer to distinct operator names.
 The five MLU-specific implementations remain in `lib/mlu` and
 `python/flaggems_vllm_cpp/mlu`.
 
-### Native coverage on MUSA
+### Native coverage on MUSA and IX
 
 Only a subset of each public signature is accelerated. For example,
 `fused_q_kv_rmsnorm` requires Q and KV widths of 2048 and 512.
@@ -59,6 +59,16 @@ Only a subset of each public signature is accelerated. For example,
 requires FP32 logits and a vocabulary strictly between 1024 and 32768.
 These are necessary conditions. Check the native counter for each input
 layout and dtype, especially for large vocabularies and tensor parallelism.
+
+The IX wheel targets BI-V150 with CoreX 4.4.0. The compiler does not support
+`fp8e4nv` for three of the quantization paths. `per_token_group_quant_fp8`,
+`fused_inv_rope_fp8_quant` and `indexer_k_quant_and_cache` retain their
+Python implementations and their existing device restrictions.
+The IX selection shares 37 operators with MLU and MUSA. Its three additional
+wrappers call the existing Triton kernels for `fused_indexer_k_norm`
+(128-wide keys and FP32 affine parameters), `mhc_post` (four BF16 residual
+streams and the default transposed mix layout) and `per_token_quant_int8`
+(contiguous 2D inputs with width 128–8192 divisible by 16).
 
 For MUSA, use S5000 with the MUSA 5.2 stack and the dependencies from the
 mthreads backend profile, including torchada. Each wheel contains the
@@ -70,7 +80,7 @@ a missing `translate_llvmir_to_mubin` API during cold compilation.
 
 ### Graph capture
 
-For MUSA, warm each specialization on the same host thread and
+For IX and MUSA, warm each specialization on the same host thread and
 device before capture. The host checks the current stream using the vendor
 runtime. It rejects cold kernel lookups and unseen JIT signatures during
 capture. Discard a failed capture and warm up outside the graph. Keep the

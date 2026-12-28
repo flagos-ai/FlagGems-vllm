@@ -80,7 +80,7 @@ MLU_SPECIALIZED_OPS = frozenset(
         "fused_inv_rope_fp8_quant",
     }
 )
-# Freeze the rollout by backend.
+# Freeze the rollout by backend. BI-V150 cannot compile fp8e4nv pointers.
 _FP8_E4M3 = frozenset(
     {
         "indexer_k_quant_and_cache",
@@ -90,7 +90,14 @@ _FP8_E4M3 = frozenset(
 )
 ENABLED_OPS = {
     "CUDA": frozenset(),
-    "IX": frozenset(),
+    "IX": COMMON_OPS
+    | {
+        "grouped_topk",
+        "gumbel_sample",
+        "fused_indexer_k_norm",
+        "mhc_post",
+        "per_token_quant_int8",
+    },
     "MUSA": COMMON_OPS | {"grouped_topk", "gumbel_sample"} | _FP8_E4M3,
     "MLU": COMMON_OPS | MLU_SPECIALIZED_OPS,
     "NPU": frozenset(),
