@@ -9,9 +9,8 @@ from pathlib import Path
 import pytest
 import torch
 
+from benchmark import base
 from flaggems_vllm.models.minimax_m3 import gather_nvfp4_index_k_fp8
-
-from ... import base
 
 
 def _vllm_reference():
@@ -47,6 +46,7 @@ def _inputs(shape, dtype, device):
     yield cache.view(blocks, 128, 72), table, pages, offsets, width, out
 
 
+@pytest.mark.gather_nvfp4_index_k_fp8
 def test_gather_nvfp4_index_k_fp8():
     GatherBenchmark(
         op_name="gather_nvfp4_index_k_fp8",

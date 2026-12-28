@@ -26,6 +26,7 @@ def _indices(values):
     return torch.tensor(values, dtype=torch.int32, device=device)
 
 
+@pytest.mark.gather_nvfp4_index_k_fp8
 @pytest.mark.parametrize("software", [False, True])
 def test_all_code_scale_pairs(monkeypatch, software):
     if software:
@@ -43,6 +44,7 @@ def test_all_code_scale_pairs(monkeypatch, software):
     assert torch.equal(out.view(torch.uint8).cpu(), _reference(cache))
 
 
+@pytest.mark.gather_nvfp4_index_k_fp8
 @pytest.mark.parametrize("pad", [0, 32])
 def test_ragged_pages(pad):
     rng = torch.Generator().manual_seed(42)
@@ -68,6 +70,7 @@ def test_ragged_pages(pad):
         assert torch.equal(out.view(torch.uint8).cpu(), expected)
 
 
+@pytest.mark.gather_nvfp4_index_k_fp8
 @pytest.mark.parametrize("requests, bound", [(0, 1), (2, 0), (2, 1)])
 def test_empty(requests, bound):
     cache = torch.empty((1, 128, 72), device=device, dtype=torch.uint8)
@@ -79,6 +82,7 @@ def test_empty(requests, bound):
     assert (buf.cpu() == 42).all()
 
 
+@pytest.mark.gather_nvfp4_index_k_fp8
 def test_invalid_inputs():
     buf = torch.empty((1, 128, 128), device=device, dtype=torch.uint8)
     cache = buf[:, :72].view(1, 128, 72)
@@ -96,6 +100,7 @@ def test_invalid_inputs():
         gather_nvfp4_index_k_fp8(cache, meta[0].long(), *meta[1:], out)
 
 
+@pytest.mark.gather_nvfp4_index_k_fp8
 def test_invalid_page_ids_do_not_write():
     cache = torch.zeros((1, 128, 72), device=device, dtype=torch.uint8)
     buf = torch.full((3, 128, 128), 42, device=device, dtype=torch.uint8)
