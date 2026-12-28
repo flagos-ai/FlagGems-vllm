@@ -77,6 +77,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.flash_mla_with_kvcache import (
 from flaggems_vllm.runtime.backend._ascend.ops.flash_mla_with_kvcache_w8a8 import (
     flash_mla_with_kvcache_w8a8,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.from_logits import from_logits
 from flaggems_vllm.runtime.backend._ascend.ops.fused_add_rms_norm import (
     fused_add_rms_norm,
 )
@@ -220,6 +221,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.mhc_shifted_post_pre import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.minimax_qknorm_rope_cache import (
     minimax_qknorm_rope_cache,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.ngram_compute_n_gram_ids import (
+    ngram_compute_n_gram_ids,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.pack_seq import pack_seq_triton
 from flaggems_vllm.runtime.backend._ascend.ops.pad_indexer_heads import (
@@ -383,6 +387,7 @@ __all__ = [
     "flash_mla_sparse_fwd_w8a8",
     "flash_mla_with_kvcache",
     "flash_mla_with_kvcache_w8a8",
+    "from_logits",
     "fused_add_rms_norm",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
@@ -446,6 +451,7 @@ __all__ = [
     "mhc_pre_broadcast",
     "mhc_shifted_post_pre",
     "minimax_qknorm_rope_cache",
+    "ngram_compute_n_gram_ids",
     "npu_mhc_pre_clamp_sinkhorn",
     "pack_seq_triton",
     "pad_indexer_heads",

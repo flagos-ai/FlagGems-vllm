@@ -166,29 +166,44 @@ if flaggems_vllm.vendor_name == "hygon":
     EAGER_TRIALS = 3
     EAGER_WARMUP_MS = 100
     EAGER_MEASURE_MS = 300
-    VLLM_VERSION = "0.29.0"
-    AITER_VERSION = "0.1.5+dtk2604.torch2110.2608272215.g561f76"
-    TORCH_VERSION = "2.11.0+das.opt1.dtk2604.2608241728.gfb4aa7"
-    BASELINE_IMAGE = (
-        "harbor.sourcefind.cn:5443/dcu/admin/base/custom:"
-        "vllm0.29.0-ubuntu22.04-dtk26.04-py3.10-20260831-qwen3.8flashnext"
-    )
 
-    def frozen_baseline():
+    def _hygon_versions():
+        version = importlib.metadata.version
+        packages = importlib.metadata.packages_distributions()
+        flagtree = packages.get("flagtree", ["flagtree"])[0]
+        return {
+            "vllm": version("vllm"),
+            "aiter": version("aiter"),
+            "torch": version("torch"),
+            "flagtree_package": flagtree,
+            "flagtree": version(flagtree),
+        }
+
+    def _configure_aiter(env, arch, versions):
+        import sys
+
+        if arch != "gfx936" or "dtk2610" not in versions["aiter"]:
+            return
+
+        # DTK 26.10 ships V6 binaries that older gfx936 drivers cannot load.
+        # AITER resolves its JIT directory on first import, before warmup.
+        cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+        cache = cache / "flaggems_vllm" / "megamhc" / f"{arch}-v5"
+        cache /= sys.implementation.cache_tag
+        cache /= f"{versions['torch']}-{versions['aiter']}"
+        env.setenv("GPU_ARCHS", arch)
+        env.setenv("AITER_CODE_OBJECT_VERSION", "5")
+        env.setenv("CK_CODE_OBJECT_VERSION", "5")
+        env.setenv("AITER_JIT_DIR", str(cache))
+        # The default AITER 0.1.9 Pre kernel gives incorrect comb_mix at T=1.
+        env.setenv("AITER_MHC_PRE_KERNEL", "tlstyle")
+        if "MAX_JOBS" not in os.environ:
+            env.setenv("MAX_JOBS", "48")
+
+    def _hygon_baseline():
         from aiter.ops.mhc import mhc_pre
         from vllm._aiter_ops import rocm_aiter_ops
         from vllm.model_executor.kernels.mhc import mhc_post_aiter
-
-        for package, expected in (
-            ("vllm", VLLM_VERSION),
-            ("aiter", AITER_VERSION),
-            ("torch", TORCH_VERSION),
-        ):
-            installed = importlib.metadata.version(package)
-            if installed != expected:
-                raise RuntimeError(
-                    f"Expected {package} {expected} from {BASELINE_IMAGE}, got {installed}"
-                )
 
         def vendor_megamhc(
             x,
@@ -332,70 +347,69 @@ if flaggems_vllm.vendor_name == "hygon":
             "flagtree_trials_us": samples[1],
         }
 
-    class HygonMegaMHCBenchmark:
-        def __init__(self, baseline, candidate, prepare=None):
-            self.baseline = baseline
-            self.candidate = candidate
-            self.prepare = prepare
+    @torch.inference_mode()
+    def _benchmark_hygon(baseline, prepare, versions):
+        graph = Config.mode is BenchMode.CUDAGRAPH
+        runner = compare if graph else compare_eager
+        rows = []
+        for tokens in CORE_TOKENS:
+            row = runner(baseline, flaggems_vllm.mega_mhc, tokens, prepare=prepare)
+            # The repository report stores latency in milliseconds.
+            row["shape_detail"] = (tokens,)
+            row["latency_base"] = row.pop("baseline_us") / 1000
+            row["latency"] = row.pop("flagtree_us") / 1000
+            rows.append(row)
 
-        @torch.inference_mode()
-        def run(self, selected_mode):
-            runners = {"graph": compare, "eager": compare_eager}
-            modes = runners if selected_mode == "both" else (selected_mode,)
-            results = {mode: [] for mode in modes}
-            for tokens in CORE_TOKENS:
-                for mode in modes:
-                    row = runners[mode](
-                        self.baseline, self.candidate, tokens, prepare=self.prepare
-                    )
-                    # The repository report stores latency in milliseconds.
-                    row["shape_detail"] = (tokens,)
-                    row["latency_base"] = row.pop("baseline_us") / 1000
-                    row["latency"] = row.pop("flagtree_us") / 1000
-                    results[mode].append(row)
-
-            for mode, rows in results.items():
-                speedups = [row["speedup"] for row in rows]
-                report = {
-                    "op_name": "megamhc",
-                    "dtype": str(torch.bfloat16),
-                    "level": BenchLevel.CORE.value,
-                    "mode": mode,
-                    "variant": "prepared" if self.prepare else "raw",
-                    "device": torch.cuda.get_device_properties(0).gcnArchName,
-                    "baseline": "Hygon vLLM image: AITER post + pre + weighted RMSNorm",
-                    "baseline_image": BASELINE_IMAGE,
-                    "vllm": VLLM_VERSION,
-                    "aiter": AITER_VERSION,
-                    "torch": TORCH_VERSION,
-                    "flagtree": importlib.metadata.version("flagtree"),
-                    "graph_calls": GRAPH_CALLS,
-                    "graph_warmup": GRAPH_WARMUP,
-                    "samples": SAMPLES,
-                    "eager_trials": EAGER_TRIALS,
-                    "eager_warmup_ms": EAGER_WARMUP_MS,
-                    "eager_measure_ms": EAGER_MEASURE_MS,
-                    "arithmetic_mean_speedup": mean(speedups),
-                    "wins": sum(value > 1 for value in speedups),
-                    "result": rows,
-                }
-                update_result("megamhc", report)
-                emit_record_logger(json.dumps(report))
+        speedups = [row["speedup"] for row in rows]
+        report = {
+            "op_name": "megamhc",
+            "dtype": str(torch.bfloat16),
+            "level": BenchLevel.CORE.value,
+            "mode": Config.mode.value,
+            "variant": "prepared" if prepare else "raw",
+            "device": torch.cuda.get_device_properties(0).gcnArchName,
+            "baseline": "Hygon vLLM image: AITER post + pre + weighted RMSNorm",
+            "baseline_image": os.environ.get("MEGAMHC_BASELINE_IMAGE"),
+            "aiter_mhc_pre_kernel": os.environ.get("AITER_MHC_PRE_KERNEL", "auto"),
+            "aiter_jit_code_object_version": (
+                os.environ.get("AITER_CODE_OBJECT_VERSION")
+                if os.environ.get("AITER_JIT_DIR")
+                else None
+            ),
+            **versions,
+            "arithmetic_mean_speedup": mean(speedups),
+            "wins": sum(value > 1 for value in speedups),
+            "result": rows,
+        }
+        if graph:
+            report.update(
+                graph_calls=GRAPH_CALLS, graph_warmup=GRAPH_WARMUP, samples=SAMPLES
+            )
+        else:
+            report.update(
+                eager_trials=EAGER_TRIALS,
+                eager_warmup_ms=EAGER_WARMUP_MS,
+                eager_measure_ms=EAGER_MEASURE_MS,
+            )
+        update_result("megamhc", report)
+        emit_record_logger(json.dumps(report))
 
     def _run_hygon():
+        if Config.mode not in (BenchMode.KERNEL, BenchMode.CUDAGRAPH):
+            pytest.skip("MegaMHC supports --mode kernel and --mode cudagraph")
         if any(importlib.util.find_spec(name) is None for name in ("vllm", "aiter")):
-            pytest.skip(f"requires AITER bundled in {BASELINE_IMAGE}")
+            pytest.skip("Hygon MegaMHC requires vLLM and AITER")
         if torch.cuda.device_count() != 1:
             pytest.fail("Expose one Hygon DCU via HIP_VISIBLE_DEVICES")
-        mode = os.environ.get("MEGAMHC_MODE", "both")
-        if mode not in {"graph", "eager", "both"}:
-            pytest.fail("MEGAMHC_MODE must be graph, eager, or both")
-        baseline = frozen_baseline()
         variant = os.environ.get("MEGAMHC_VARIANT", "raw")
         if variant not in {"raw", "prepared"}:
             pytest.fail("MEGAMHC_VARIANT must be raw or prepared")
         prepare = flaggems_vllm.mega_mhc_prepare if variant == "prepared" else None
-        HygonMegaMHCBenchmark(baseline, flaggems_vllm.mega_mhc, prepare).run(mode)
+        versions = _hygon_versions()
+        arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+        with pytest.MonkeyPatch.context() as env:
+            _configure_aiter(env, arch, versions)
+            _benchmark_hygon(_hygon_baseline(), prepare, versions)
 
 
 @pytest.mark.megamhc

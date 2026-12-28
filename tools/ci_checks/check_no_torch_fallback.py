@@ -17,8 +17,8 @@
 """Static check for NO_TORCH_COMPUTE_FALLBACK in production operator code.
 
 Flags calls to torch compute APIs (torch.<op>, torch.nn.functional.*,
-torch.ops.aten.*) under src/flaggems_vllm/ops and the vendor ops/fused/FLA
-directories. Memory/creation/metadata helpers are allowed. A line may opt out
+torch.ops.aten.*) under src/flaggems_vllm/{ops,deprecated} and the vendor
+ops/deprecated/FLA directories. Memory/creation/metadata helpers are allowed. A line may opt out
 with a trailing '# allow-torch-compute' comment, which reviewers should question.
 """
 
@@ -150,7 +150,7 @@ ALLOWED_ATEN_CALLS = {
     "torch.ops.aten.is_non_overlapping_and_dense",
 }
 PRAGMA = "allow-torch-compute"
-VENDOR_SUBDIRS = ("ops", "fused", "FLA")
+VENDOR_SUBDIRS = ("ops", "deprecated", "FLA")
 
 # Per-file exemptions for torch compute calls that dispatch to a vendor-native
 # kernel rather than falling back to CPU/CUDA.  Key: path suffix (posix);
@@ -234,7 +234,7 @@ def check_file(path: Path) -> list[str]:
 
 def default_files(root: Path) -> list[Path]:
     pkg = root / "src" / "flaggems_vllm"
-    files = set((pkg / "ops").rglob("*.py"))
+    files = set((pkg / "ops").rglob("*.py")) | set((pkg / "deprecated").rglob("*.py"))
     for vendor in (pkg / "runtime" / "backend").glob("_*"):
         for sub in VENDOR_SUBDIRS:
             files.update((vendor / sub).rglob("*.py"))
@@ -243,7 +243,7 @@ def default_files(root: Path) -> list[Path]:
 
 def in_scope(path: Path) -> bool:
     posix = path.as_posix()
-    if "src/flaggems_vllm/ops/" in posix:
+    if "src/flaggems_vllm/ops/" in posix or "src/flaggems_vllm/deprecated/" in posix:
         return True
     if "src/flaggems_vllm/runtime/backend/_" in posix:
         return any(f"/{sub}/" in posix for sub in VENDOR_SUBDIRS)

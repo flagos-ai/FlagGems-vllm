@@ -167,6 +167,7 @@ elif _runtime.device.vendor_name == "mthreads":
 
 elif _runtime.device.vendor_name == "thead":
     from flaggems_vllm.runtime.backend._thead.FLA import (  # noqa: F811
+        chunk_kda_with_fused_gate,
         fused_recurrent_kda_fwd,
         fused_recurrent_kda_packed_decode,
         fused_sigmoid_gating_delta_rule_update,
