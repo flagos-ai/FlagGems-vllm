@@ -15,16 +15,16 @@
 from flaggems_vllm.ops.FLA.fused_recurrent_gated_delta_rule import (
     fused_recurrent_gated_delta_rule_fwd,
 )
-from flaggems_vllm.runtime.backend._metax.FLA.chunk_kda_fwd_intra import (
+from flaggems_vllm.runtime.backend._metax.ops.FLA.chunk_kda_fwd_intra import (
     chunk_kda_fwd_intra,
 )
-from flaggems_vllm.runtime.backend._metax.FLA.fused_recurrent_kda_fwd import (
+from flaggems_vllm.runtime.backend._metax.ops.FLA.fused_recurrent_kda_fwd import (
     fused_recurrent_kda_fwd,
 )
-from flaggems_vllm.runtime.backend._metax.FLA.fused_recurrent_kda_packed_decode import (
+from flaggems_vllm.runtime.backend._metax.ops.FLA.fused_recurrent_kda_packed_decode import (
     fused_recurrent_kda_packed_decode,
 )
-from flaggems_vllm.runtime.backend._metax.FLA.fused_sigmoid_gating_delta_rule_update import (
+from flaggems_vllm.runtime.backend._metax.ops.FLA.fused_sigmoid_gating_delta_rule_update import (
     fused_sigmoid_gating_delta_rule_update,
 )
 from flaggems_vllm.runtime.backend._metax.ops.bf16_paged_mqa_logits import (

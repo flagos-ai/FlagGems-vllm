@@ -153,9 +153,15 @@ class RuleCheckRangesTest(unittest.TestCase):
             if call['tool'] != 'pre-commit':
                 # Only the formatter is stubbed. Run the production checkers
                 # against the synthetic merge checkout's files and Git history.
+                if args[:2] == ['-m', 'unittest']:
+                    repo_root = Path(os.environ['CI_RULE_CHECKS']).parents[1]
+                    raise SystemExit(subprocess.call(
+                        [os.environ['CI_RULE_PYTHON'], *args], cwd=repo_root
+                    ))
                 target = Path(os.environ['CI_RULE_CHECKS']) / Path(args[0]).name
                 assert target.name in [
-                    'check_no_torch_fallback.py', 'derive_changed_operators.py', 'check_api_logs.py',
+                    'check_no_torch_fallback.py', 'derive_changed_operators.py',
+                    'check_api_logs.py', 'check_operator_paths.py',
                 ]
                 raise SystemExit(subprocess.call([os.environ['CI_RULE_PYTHON'], str(target), *args[1:]]))
             """
@@ -273,7 +279,7 @@ class RuleCheckRangesTest(unittest.TestCase):
         self.assertEqual(self.captured("python")["args"][1:], [self.pr_file])
 
     def run_fla_logging_check(self, *, with_logs):
-        self.pr_file = "src/flaggems_vllm/runtime/backend/_metax/FLA/chunk_kda.py"
+        self.pr_file = "src/flaggems_vllm/runtime/backend/_metax/ops/FLA/chunk_kda.py"
         source = (
             "import logging\n\n"
             "logger = logging.getLogger(__name__)\n\n"
@@ -306,6 +312,12 @@ class RuleCheckRangesTest(unittest.TestCase):
 
         result, self.outputs = self.run_step("Resolve pull request check range")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        step = "Check operator source paths"
+        self.assertEqual(self.steps[step]["if"], "github.event_name == 'pull_request'")
+        path_result, _ = self.run_step(step)
+        self.assertEqual(
+            path_result.returncode, 0, path_result.stdout + path_result.stderr
+        )
         step = "Check API logging convention"
         self.assertEqual(self.steps[step]["if"], "github.event_name == 'pull_request'")
         result, _ = self.run_step(step)

@@ -56,10 +56,10 @@ from flaggems_vllm.ops.FLA.chunk_kda import (
     fused_kda_gate_beta as _generic_fused_kda_gate_beta,
 )
 from flaggems_vllm.ops.FLA.index import prepare_chunk_indices
-from flaggems_vllm.runtime.backend._metax.FLA.kda_ho_seg import (
+from flaggems_vllm.runtime.backend._metax.ops.FLA.kda_ho_seg import (
     _kda_fwd_h_o_triton_metax,
 )
-from flaggems_vllm.runtime.backend._metax.FLA.kda_intra import (
+from flaggems_vllm.runtime.backend._metax.ops.FLA.kda_intra import (
     _kda_fwd_intra_triton_metax,
 )
 
@@ -303,7 +303,7 @@ def chunk_kda_fwd_with_cumulative_g(
 # ``A_log``/``dt_bias``, activates the gate itself and already picks its intra
 # form from ``lower_bound`` analytically, so the new entries have nothing to
 # teach it -- and this module must not hand it the pre-activated contract.
-# It is re-exported here only so ``from ..._metax.FLA import chunk_kda`` keeps
+# It is re-exported here only so ``from ..._metax.ops.FLA import chunk_kda`` keeps
 # resolving to a callable on this backend, exactly as before this module was
 # added.
 chunk_kda = _generic_chunk_kda

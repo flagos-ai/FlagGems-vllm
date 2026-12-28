@@ -253,6 +253,19 @@ jobs:
             --base "${PR_TARGET_BASE}" \
             --head "${PR_HEAD_SHA}"
 
+      - name: Check operator source paths
+        id: check-operator-paths
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          PR_TARGET_BASE: ${{ steps.pr-range.outputs.target_base }}
+          PR_HEAD_SHA: ${{ steps.pr-range.outputs.head }}
+        run: |
+          python3 -m unittest discover -s tools/ci_checks -p 'test_check_operator_paths.py'
+          python3 tools/ci_checks/check_operator_paths.py \
+            --base "${PR_TARGET_BASE}" \
+            --head "${PR_HEAD_SHA}"
+
       - name: Check operator test files and markers
         id: check-operator-markers
         if: github.event_name == 'pull_request' && steps.derive.outputs.has_changes == 'true'
@@ -285,7 +298,7 @@ jobs:
           STEPS_JSON: ${{ toJSON(steps) }}
         run: |
           failed=0
-          for step_id in check-operators-yaml check-init-exports check-exported-ops-registered check-exported-symbols check-direct-ops-imports check-api-logs check-operator-markers check-aten-operators check-no-vllm-import; do
+          for step_id in check-operators-yaml check-init-exports check-exported-ops-registered check-exported-symbols check-direct-ops-imports check-api-logs check-operator-paths check-operator-markers check-aten-operators check-no-vllm-import; do
             result=$(echo "$STEPS_JSON" | jq -r --arg id "$step_id" '.[$id].outcome // "skipped"')
             echo "$step_id: $result"
             if [ "$result" = "failure" ]; then
