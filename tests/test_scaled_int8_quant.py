@@ -17,6 +17,7 @@ import torch
 
 import flaggems_vllm
 
+from .accuracy_utils import gems_assert_equal, to_reference
 from .conftest import QUICK_MODE
 
 device = flaggems_vllm.device
@@ -212,3 +213,58 @@ def test_dynamic_scaled_int8_azp_quant_constant_row(value):
     assert torch.isfinite(ops_scale).all()
     assert torch.isfinite(ops_azp.float()).all()
     assert torch.isfinite(ops_out.float()).all()
+
+
+@pytest.mark.scaled_int8_quant
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend row masks")
+@pytest.mark.parametrize("width", [17, 4097])
+def test_ascend_azp_excludes_padding(width):
+    # Both rows have scale 1. A padded zero would change one extremum per row.
+    x = torch.ones((2, width), device=device, dtype=torch.float32)
+    x[:, -1] = 256
+    x[1].neg_()
+    result = flaggems_vllm.scaled_int8_quant(x, symmetric=False)
+    for actual, expected in zip(result, _ref_dynamic_asymmetric(to_reference(x))):
+        gems_assert_equal(actual, expected)
+
+
+@pytest.mark.scaled_int8_quant
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend wide rows")
+@pytest.mark.parametrize("width", [14336, 14337, 16384])
+def test_ascend_scaled_int8_quant_last_column(width):
+    x = torch.ones((1, 2, width * 2), device=device, dtype=torch.float32)[..., ::2]
+    x[..., -1] = 127
+    q, scale, azp = flaggems_vllm.scaled_int8_quant(x)
+    assert azp is None
+    ref = to_reference(x)
+    gems_assert_equal(q, ref.to(torch.int8))
+    gems_assert_equal(scale, torch.ones((2, 1), device=ref.device, dtype=torch.float32))
+
+
+@pytest.mark.scaled_int8_quant
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend static AZP")
+def test_ascend_static_azp_rounds_before_offset():
+    x = torch.tensor(
+        [[-2.5, -1.5, -0.5, 0.5, 1.5, 2.5]], device=device, dtype=torch.float32
+    )
+    scale = torch.ones(1, device=device, dtype=torch.float32)
+    with pytest.raises(ValueError, match="azp"):
+        flaggems_vllm.scaled_int8_quant(x, scale, symmetric=False)
+    azp = torch.ones(1, device=device, dtype=torch.int32)
+    q, s, z = flaggems_vllm.scaled_int8_quant(x, scale, azp, symmetric=False)
+    assert s is scale and z is azp
+    gems_assert_equal(q, (to_reference(x).round() + 1).to(torch.int8))
+
+
+@pytest.mark.scaled_int8_quant
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend static INT8")
+def test_ascend_static_per_tensor_metadata():
+    x = torch.ones((2, 16), device=device)
+    scale = torch.tensor([1.0, 2.0], device=device)
+    azp = torch.tensor([0, 1], device=device, dtype=torch.int32)
+    with pytest.raises(ValueError, match="scale"):
+        flaggems_vllm.scaled_int8_quant(x, scale)
+    with pytest.raises(ValueError, match="azp"):
+        flaggems_vllm.scaled_int8_quant(x, scale[:1], azp, symmetric=False)
+    with pytest.raises(ValueError, match="azp"):
+        flaggems_vllm.scaled_int8_quant(x, scale[:1], azp[:1], symmetric=True)
