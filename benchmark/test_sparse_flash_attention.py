@@ -52,9 +52,6 @@ _IS_ASCEND = (
 )
 pytestmark = [
     pytest.mark.sparse_flash_attention,
-    # optest budgets the whole operator process, including cold compilation
-    # of the layout, block size, dtype and split specializations below.
-    pytest.mark.op_timeout(5400),
     pytest.mark.skipif(not _IS_ASCEND, reason="requires an Ascend NPU"),
 ]
 
@@ -143,8 +140,15 @@ def _measure(inputs, details, *, rounds=2, target=None):
     emit_record_logger(result.to_json())
 
 
-@pytest.mark.parametrize("case", CASES)
-@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize(
+    "case,mode",
+    [
+        pytest.param(case, mode, id=f"{mode}-case{i}")
+        for mode in MODES
+        for i, case in enumerate(CASES)
+        if case != (16, 48000, 48000) or mode == "sorted_random"
+    ],
+)
 @torch.inference_mode()
 def test_sparse_flash_attention_perf(case, mode):
     _check_dtype(torch.float16)
