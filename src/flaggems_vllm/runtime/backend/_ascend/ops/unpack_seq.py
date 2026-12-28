@@ -196,6 +196,7 @@ def _unpack_seq_generic(packed, lengths_i32, block_t, block_d, B, Lmax, D, N):
         LAST_CORE_ROWS=last_core,
         GRID_T=grid_t,
         GRID_D=grid_d,
+        enable_auto_blockify=False,
     )
     return out
 
@@ -326,6 +327,7 @@ if HAS_TENSORVIEW:
             PER_CORE_TILES=per_core,
             LAST_CORE_TILES=last_core,
             SERIAL_PREFIX=serial_prefix,
+            enable_auto_blockify=False,
         )
         return out
 

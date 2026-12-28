@@ -465,7 +465,7 @@ class _PackedPrefill:
             or heads * max(q.stride(1), self.tensors[1].stride(1)) >= 2**31
             or not all(_word_aligned(self.tensors[i]) for i in (0, 1, 2, 4, 5))
         ):
-            return default, {}
+            return default, {"enable_auto_blockify": False}
         # Use complete tiles. A larger tile reuses one phase lookup
         # across more heads. Limit the tile to 32 queries plus a key
         # to bound local storage for the software FMA. Keep whole
@@ -479,7 +479,7 @@ class _PackedPrefill:
         # The generic dispatcher counts one extra cache task per token and
         # splits large grids. Leave split launches to the original kernel.
         if work + tokens > 65535:
-            return default, {}
+            return default, {"enable_auto_blockify": False}
         # Batch adjacent tokens only when the projection rows can
         # be traversed as one longer sequence of heads.
         nope = self.tensors[1]
@@ -501,6 +501,7 @@ class _PackedPrefill:
             "enable_fp_fusion": False,
             "num_stages": 1,
             "multibuffer": False,
+            "enable_auto_blockify": False,
         }
 
     def __getitem__(self, grid):

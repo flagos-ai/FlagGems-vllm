@@ -57,6 +57,7 @@ where t_k = threshold digit of step k, f_k = cumulative found after step k,
 cnt/base/found = per-block per-class counts, prefix bases and totals used by
 the two light write kernels."""
 
+import logging
 import os
 import warnings
 
@@ -65,6 +66,8 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _G = 40
@@ -604,9 +607,16 @@ def _persistent_topk_segmerge(
         SEG=_SEGMERGE_SEG,
         TMP_SZ=tmp_sz,
         SORT_IMPL=sort_impl,
+        enable_auto_blockify=False,
     )
     _segmerge_merge_unpack[(num_rows,)](
-        seq_lens, props, output, next_n, TOPK=k, SEGS=segs
+        seq_lens,
+        props,
+        output,
+        next_n,
+        TOPK=k,
+        SEGS=segs,
+        enable_auto_blockify=False,
     )
 
 
@@ -856,6 +866,7 @@ def _merge_segments(props, counts, output, k, filter_padding=False, retry_length
             retry_lengths=retry_lengths,
             RETRY_ROWS=num_rows if retry_lengths is not None else 0,
             multibuffer=False,
+            enable_auto_blockify=False,
         )
         cur, nv_cur, nsrc, use_a = dst, nv_dst, ngrp, not use_a
     _psegmerge_merge_level[(grid,)](
@@ -873,6 +884,7 @@ def _merge_segments(props, counts, output, k, filter_padding=False, retry_length
         retry_lengths=retry_lengths,
         RETRY_ROWS=num_rows if retry_lengths is not None else 0,
         multibuffer=False,
+        enable_auto_blockify=False,
     )
 
 
@@ -915,6 +927,7 @@ def _persistent_topk_segmerge_persistent_half(
         GRID=_PSEGMERGE_GRID_HALF,
         TMP_SZ=tmp_sz,
         SORT_IMPL=sort_impl,
+        enable_auto_blockify=False,
     )
     _psegmerge_merge_level[(_PSEGMERGE_GRID_HALF,)](
         props,
@@ -928,6 +941,7 @@ def _persistent_topk_segmerge_persistent_half(
         GRID=_PSEGMERGE_GRID_HALF,
         FANOUT=2,
         multibuffer=False,
+        enable_auto_blockify=False,
     )
     _merge_segments(seg_props, nv_seg, output, k)
 
@@ -968,6 +982,7 @@ def _persistent_topk_segmerge_persistent(
         GRID=grid,
         TMP_SZ=tmp_sz,
         SORT_IMPL=sort_impl,
+        enable_auto_blockify=False,
     )
     _merge_segments(props, nv_props, output, k)
 
@@ -980,6 +995,7 @@ def persistent_topk(
     k: int = 512,
     max_seq_len: int | None = None,
 ) -> None:
+    logger.debug("GEMS_ASCEND PERSISTENT_TOPK")
     # --- metadata-only host: asserts, views, kernel launches ---
     assert logits.device.type == "npu", "persistent_topk: logits must be NPU tensor"
     assert lengths.device.type == "npu", "persistent_topk: lengths must be NPU tensor"
@@ -1005,7 +1021,14 @@ def persistent_topk(
 
     # trivial rows (effective length <= k): direct write, decided in-kernel
     _radix_hist_trivial_all[(min(num_rows, 65535),)](
-        seq_lens, output, num_rows, stride, next_n, TOPK=k, BLOCK=_BLOCK
+        seq_lens,
+        output,
+        num_rows,
+        stride,
+        next_n,
+        TOPK=k,
+        BLOCK=_BLOCK,
+        enable_auto_blockify=False,
     )
 
     # --- route `segmerge`: segment sort + k-way merge, short rows ---
@@ -1116,7 +1139,7 @@ def persistent_topk(
 
         # step 1: hist (top-11 bits) -> threshold t1 / cumulative f1
         _radix_hist_clear[((hist_slots + _BLOCK - 1) // _BLOCK,)](
-            hist_b, hist_slots, BLOCK=_BLOCK
+            hist_b, hist_slots, BLOCK=_BLOCK, enable_auto_blockify=False
         )
         _radix_hist_hist[(b, G)](
             logits_b,
@@ -1136,14 +1159,23 @@ def persistent_topk(
             PREF_MASK=0,
             G=G,
             BLOCK=_BLOCK,
+            enable_auto_blockify=False,
         )
         _radix_hist_threshold[(b,)](
-            hist_b, t1b, f1b, t1b, STEP=1, NUM_BINS=4096, TOPK=k, BLOCK=_BLOCK
+            hist_b,
+            t1b,
+            f1b,
+            t1b,
+            STEP=1,
+            NUM_BINS=4096,
+            TOPK=k,
+            BLOCK=_BLOCK,
+            enable_auto_blockify=False,
         )
 
         # step 2: hist (top11 == t1, next 11 bits) -> t2 / f2 (base = f1)
         _radix_hist_clear[((hist_slots + _BLOCK - 1) // _BLOCK,)](
-            hist_b, hist_slots, BLOCK=_BLOCK
+            hist_b, hist_slots, BLOCK=_BLOCK, enable_auto_blockify=False
         )
         _radix_hist_hist[(b, G)](
             logits_b,
@@ -1163,14 +1195,23 @@ def persistent_topk(
             PREF_MASK=0x7FF,
             G=G,
             BLOCK=_BLOCK,
+            enable_auto_blockify=False,
         )
         _radix_hist_threshold[(b,)](
-            hist_b, t2b, f2b, f1b, STEP=2, NUM_BINS=4096, TOPK=k, BLOCK=_BLOCK
+            hist_b,
+            t2b,
+            f2b,
+            f1b,
+            STEP=2,
+            NUM_BINS=4096,
+            TOPK=k,
+            BLOCK=_BLOCK,
+            enable_auto_blockify=False,
         )
 
         # step 3: hist (top21 == p21, low 10 bits) -> t3 / f3 (base = f2)
         _radix_hist_clear[((hist_slots + _BLOCK - 1) // _BLOCK,)](
-            hist_b, hist_slots, BLOCK=_BLOCK
+            hist_b, hist_slots, BLOCK=_BLOCK, enable_auto_blockify=False
         )
         _radix_hist_hist[(b, G)](
             logits_b,
@@ -1190,9 +1231,18 @@ def persistent_topk(
             PREF_MASK=0x3FFFFF,
             G=G,
             BLOCK=_BLOCK,
+            enable_auto_blockify=False,
         )
         _radix_hist_threshold[(b,)](
-            hist_b, t3b, f3b, f2b, STEP=3, NUM_BINS=2048, TOPK=k, BLOCK=_BLOCK
+            hist_b,
+            t3b,
+            f3b,
+            f2b,
+            STEP=3,
+            NUM_BINS=2048,
+            TOPK=k,
+            BLOCK=_BLOCK,
+            enable_auto_blockify=False,
         )
 
         # output: count (guaranteed/final) -> prefix -> two light writes
@@ -1209,8 +1259,11 @@ def persistent_topk(
             k,
             BLOCK=_BLOCK,
             G=G,
+            enable_auto_blockify=False,
         )
-        _radix_hist_prefix[(b,)](cnt_b, base_b, found_b, G=G, BLOCK=_BLOCK)
+        _radix_hist_prefix[(b,)](
+            cnt_b, base_b, found_b, G=G, BLOCK=_BLOCK, enable_auto_blockify=False
+        )
         _radix_hist_write_guar[(b, G)](
             logits_b,
             seq_b,
@@ -1225,6 +1278,7 @@ def persistent_topk(
             k,
             BLOCK=_BLOCK,
             G=G,
+            enable_auto_blockify=False,
         )
         _radix_hist_write_final[(b, G)](
             logits_b,
@@ -1241,4 +1295,5 @@ def persistent_topk(
             k,
             BLOCK=_BLOCK,
             G=G,
+            enable_auto_blockify=False,
         )

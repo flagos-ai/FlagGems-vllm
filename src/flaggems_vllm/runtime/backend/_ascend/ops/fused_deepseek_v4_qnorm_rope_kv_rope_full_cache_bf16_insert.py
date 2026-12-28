@@ -531,7 +531,9 @@ def _first_launch(grid, tensors, scalars):
         except RuntimeError as exc:
             logger.warning("Building BF16 cache launcher synchronously: %s", exc)
             pending = None
-        compiled, _ = _full_cache_kernel[grid](*tensors, *scalars, multibuffer=False)
+        compiled, _ = _full_cache_kernel[grid](
+            *tensors, *scalars, multibuffer=False, enable_auto_blockify=False
+        )
         if pending is not None:
             pending.result()
     return compiled
@@ -668,7 +670,9 @@ def _launch(query, kv, cache, slots, positions, table, eps, block_size, norm):
     ):
         compiled = _first_launch(grid, tensors, scalars)
     else:
-        compiled, _ = _full_cache_kernel[grid](*tensors, *scalars, multibuffer=False)
+        compiled, _ = _full_cache_kernel[grid](
+            *tensors, *scalars, multibuffer=False, enable_auto_blockify=False
+        )
     # A hook or graph capture must not replace a working plan with a
     # permanently disabled submitter after tracing ends.
     if reusable and _plain_launch():

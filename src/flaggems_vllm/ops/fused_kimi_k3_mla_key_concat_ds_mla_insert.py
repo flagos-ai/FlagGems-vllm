@@ -355,6 +355,8 @@ _launch_options = {}
 if runtime.device.vendor_name == "nvidia":
     (_config,) = runtime.get_tuned_config("fused_kimi_k3_mla_key_concat_ds_mla_insert")
     _launch_options = {"num_warps": _config.num_warps, "num_stages": _config.num_stages}
+elif runtime.device.vendor_name == "ascend":
+    _launch_options = {"enable_auto_blockify": False}
 
 
 # Reuse the loaded SM90 module across calls with matching tensor metadata.

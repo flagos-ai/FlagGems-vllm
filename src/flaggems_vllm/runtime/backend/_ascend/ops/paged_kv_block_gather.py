@@ -93,6 +93,7 @@ if HAS_TENSORVIEW:
                 BLOCK_SIZE=block_size,
                 HEAD_DIM=head_dim,
                 BLOCKS_PER_SEQ=blocks_per_seq,
+                enable_auto_blockify=False,
             )
         return out
 

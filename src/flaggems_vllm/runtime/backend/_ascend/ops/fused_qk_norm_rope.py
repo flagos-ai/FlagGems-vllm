@@ -34,7 +34,6 @@ The public signature is identical to the generic function.
 """
 
 import logging
-import os
 from typing import NamedTuple, Optional
 
 import torch
@@ -45,24 +44,6 @@ from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import tunables
 
 logger = logging.getLogger(__name__)
-
-
-# Reused scratch buffers for the Ascend + TRITON_ALL_BLOCKS_PARALLEL=1 path.
-# The buffer only ever backs one launch at a time (same stream, launch then
-# copy back), so reusing it avoids paying an allocation + first-touch page
-# fault on every call.  Keyed by (shape, dtype, device index); a differently
-# shaped call gets its own buffer.
-_SCRATCH_CACHE = {}
-
-
-def _scratch_for(ref):
-    key = (tuple(ref.shape), ref.dtype, ref.device.index)
-    buf = _SCRATCH_CACHE.get(key)
-    if buf is None:
-        buf = torch.empty_like(ref)
-        _SCRATCH_CACHE[key] = buf
-    return buf
-
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
 
@@ -522,6 +503,7 @@ def _launch_paired(
             STRIDE_ALIGN=plan.stride_align,
             num_warps=plan.num_warps,
             num_stages=plan.num_stages,
+            enable_auto_blockify=False,
         )
 
 
@@ -560,6 +542,7 @@ def _launch_generic(
             STRIDE_ALIGN=plan.stride_align,
             num_warps=plan.num_warps,
             num_stages=plan.num_stages,
+            enable_auto_blockify=False,
         )
 
 
@@ -576,37 +559,10 @@ def _launch(
 ) -> None:
     """Launch the portable path: NeoX paired kernel, else the generic kernel.
 
-    Ascend / TRITON_ALL_BLOCKS_PARALLEL note
-    ----------------------------------------
-    ``flag_gems`` exports ``TRITON_ALL_BLOCKS_PARALLEL=1`` when it is imported
-    (``flag_gems.runtime.backend._ascend.ops.sparse_attention``), and the
-    production ``vllm-plugin-fl`` path always imports it, so Ascend runs keep
-    that variable set.  Under it, an in-place kernel that reads and writes the
-    same buffer across a large grid (96+ programs) leaves token 0's q rows
-    unwritten on Ascend -- deterministically, and ``tl.debug_barrier()`` does
-    not help; writing to a separate output buffer does.  We therefore launch
-    the NeoX kernel into a scratch buffer on Ascend and copy back only the
-    q/k region.  The gate is deliberately narrow (npu + the variable set):
-    NVIDIA/MUSA/Hygon are correct in-place, and this module must not change
-    global env state.  Cost: one ``empty_like(qkv)`` allocation and a q/k-sized
-    copy per call, Ascend + ABP=1 only.
+    Both kernels pass ``enable_auto_blockify=False`` on Ascend, so in-place
+    updates remain safe and free of scratch-copy overhead even when
+    ``TRITON_ALL_BLOCKS_PARALLEL=1`` is active.
     """
-    needs_scratch = (
-        qkv.device.type == "npu"
-        and os.environ.get("TRITON_ALL_BLOCKS_PARALLEL", "0") == "1"
-    )
-    logger.debug(
-        "fused_qk_norm_rope: device=%s abp=%r scratch=%s",
-        qkv.device.type,
-        os.environ.get("TRITON_ALL_BLOCKS_PARALLEL"),
-        needs_scratch,
-    )
-    scratch = None
-    if needs_scratch and plan.is_neox and plan.rotary_dim > 0:
-        # Reused buffer: the kernel writes every q/k element it loads (masks
-        # only trim rows beyond nq+nk), and only that region is copied back,
-        # so stale bytes from a previous call cannot reach the result.
-        scratch = _scratch_for(qkv)
     if plan.is_neox and plan.rotary_dim > 0:
         _launch_paired(
             plan,
@@ -619,14 +575,7 @@ def _launch(
             num_heads_q,
             num_heads_k,
             head_dim,
-            out_qkv=scratch,
         )
-        if scratch is not None:
-            # v is not written by this kernel; copying the whole qkv would
-            # publish uninitialised rows.
-            qkv[:, : (num_heads_q + num_heads_k) * head_dim].copy_(
-                scratch[:, : (num_heads_q + num_heads_k) * head_dim]
-            )
         return
     _launch_generic(
         plan,
@@ -764,6 +713,7 @@ def fused_qk_norm_rope(
     Same contract as the portable ``fused_qk_norm_rope``; only the interleaved
     (GPT-J) route differs -- see the module docstring.
     """
+    logger.debug("GEMS_ASCEND FUSED_QK_NORM_ROPE")
     plan = _validate_and_plan(
         qkv,
         num_heads_q,
@@ -785,29 +735,8 @@ def fused_qk_norm_rope(
         and plan.rotary_dim > 0
         and (plan.half_rotary & (plan.half_rotary - 1)) == 0
     ):
-        import os as _os
-
-        # Ascend + TRITON_ALL_BLOCKS_PARALLEL=1 miscompiles an in-place kernel
-        # that reads and writes one buffer across a large grid: token 0's q
-        # rows stay unwritten, deterministically.  tl.debug_barrier() does not
-        # help; a separate output buffer does.  flag_gems exports that variable
-        # on import, so production Ascend runs always have it.  Write through a
-        # scratch buffer and copy back only q/k -- v is not written here, so a
-        # whole-tensor copy would publish uninitialised rows.  Cost: one
-        # empty_like(qkv) + a q/k-sized copy, npu + ABP=1 only.
-        needs_scratch = (
-            qkv.device.type == "npu"
-            and _os.environ.get("TRITON_ALL_BLOCKS_PARALLEL", "0") == "1"
-        )
-        logger.debug(
-            "fused_qk_norm_rope(intl): device=%s abp=%r scratch=%s",
-            qkv.device.type,
-            _os.environ.get("TRITON_ALL_BLOCKS_PARALLEL"),
-            needs_scratch,
-        )
-        # Reused buffer; only the q/k region is copied back, and the kernel
-        # writes that whole region (masks trim rows beyond nq+nk).
-        scratch = _scratch_for(qkv) if needs_scratch else None
+        # _launch_paired sets enable_auto_blockify=False, keeping in-place
+        # updates safe without a scratch buffer copy on Ascend.
         _launch_paired(
             plan,
             _fused_qk_norm_rope_intl_kernel,
@@ -819,12 +748,7 @@ def fused_qk_norm_rope(
             num_heads_q,
             num_heads_k,
             head_dim,
-            out_qkv=scratch,
         )
-        if scratch is not None:
-            qkv[:, : (num_heads_q + num_heads_k) * head_dim].copy_(
-                scratch[:, : (num_heads_q + num_heads_k) * head_dim]
-            )
         return
     _launch(
         plan,

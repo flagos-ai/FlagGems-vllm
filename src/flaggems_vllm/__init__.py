@@ -34,6 +34,13 @@ device = runtime.device.name
 vendor_name = runtime.device.vendor_name
 runtime.replace_customized_ops(globals())
 
+if vendor_name == "ascend":
+    from flaggems_vllm.runtime.backend._ascend.auto_blockify import (
+        apply_auto_blockify_whitelist as _apply_auto_blockify_whitelist,
+    )
+
+    _apply_auto_blockify_whitelist(globals())
+
 # Enflame registers its combined implementation under the original decode name.
 if (
     vendor_name == "enflame"

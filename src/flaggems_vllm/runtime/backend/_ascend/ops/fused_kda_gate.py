@@ -224,6 +224,7 @@ def fused_kda_gate(
                 BT=4,
                 STEPS=steps,
                 multibuffer=False,
+                enable_auto_blockify=False,
             )
             return output
         aligned_head = head_k_dim <= 256 and head_k_dim % 16 == 0
@@ -247,7 +248,16 @@ def fused_kda_gate(
         )
         grid = (blocks,)
         _fused_kda_gate_ascend_kernel[grid](
-            g, A, g_bias, output, *constants, BT=bt, BH=bh, BD=bd, BLOCK=block
+            g,
+            A,
+            g_bias,
+            output,
+            *constants,
+            BT=bt,
+            BH=bh,
+            BD=bd,
+            BLOCK=block,
+            enable_auto_blockify=False,
         )
     return output
 

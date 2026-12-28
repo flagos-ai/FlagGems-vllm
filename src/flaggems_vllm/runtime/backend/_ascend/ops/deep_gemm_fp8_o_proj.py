@@ -80,34 +80,18 @@ _RUNNERS = {}
 _RUNNER_LIMIT = 256
 
 
-def _disable_all_blocks_parallel():
-    """Turn off Ascend's ``TRITON_ALL_BLOCKS_PARALLEL`` compile mode.
-
-    ``flag_gems`` exports ``TRITON_ALL_BLOCKS_PARALLEL=1`` on import, and with
-    that knob this FlagTree build miscompiles every kernel below (measured:
-    NaN activations from the weight decode and a GEMM that drops part of the K
-    loop). The knob is read when a kernel is compiled, so clearing it before
-    each first launch is enough; correctness comes first here.
-    """
-    os.environ.pop("TRITON_ALL_BLOCKS_PARALLEL", None)
-
-
-_disable_all_blocks_parallel()
-
-
 def _launch(tag, jit_fn, grid, args, key_extra, launch_kwargs=None):
     """Launch a Triton kernel, reusing its bound CompiledKernel when possible."""
     launch_kwargs = launch_kwargs or {}
     if not _LEAN_LAUNCH:
-        jit_fn[grid](*args, **launch_kwargs)
+        jit_fn[grid](*args, **launch_kwargs, enable_auto_blockify=False)
         return
     key = (tag, tuple(grid), key_extra, tuple(sorted(launch_kwargs.items())))
     runner = _RUNNERS.get(key)
     if runner is not None:
         runner(*args)
         return
-    _disable_all_blocks_parallel()
-    compiled = jit_fn[grid](*args, **launch_kwargs)
+    compiled = jit_fn[grid](*args, **launch_kwargs, enable_auto_blockify=False)
     try:
         if len(_RUNNERS) >= _RUNNER_LIMIT:
             _RUNNERS.clear()
@@ -706,32 +690,17 @@ def _bmm_kernel(
     )
 
 
-def _multi_stage_allowed() -> bool:
-    """Ascend's ``TRITON_ALL_BLOCKS_PARALLEL`` knob breaks multi-stage pipelining.
-
-    ``flag_gems`` exports ``TRITON_ALL_BLOCKS_PARALLEL=1`` on import, and with
-    that knob a ``num_stages >= 2`` GEMM silently drops part of the K loop
-    (measured: 0.94 relative error, while ``num_stages=1`` is exact). Read the
-    environment on every call because the flag can be set after this module is
-    imported.
-    """
-    return os.environ.get("TRITON_ALL_BLOCKS_PARALLEL", "0").lower() not in (
-        "1",
-        "true",
-        "yes",
-    )
-
-
 def _bmm_tile(m: int):
     """Per-M tiles measured on Ascend910B4 for the rank-1 INT8 GEMM.
 
     Decode sizes are bound by streaming ``wo_a`` (16 MB of INT8 per 8 groups),
     so they want a narrow M tile and the widest N tile that fits; from ``m == 128``
     on, one 128-row / 256-column tile per output block is 1.8x faster than
-    splitting the rows (measured 53.6 us against 98.5 us at 128/g=8). Two-stage
-    pipelining is dropped when the backend's all-blocks-parallel knob is active.
+    splitting the rows (measured 53.6 us against 98.5 us at 128/g=8).
+    Two-stage pipelining stays safe because ``_launch`` passes
+    ``enable_auto_blockify=False``.
     """
-    stages = 2 if _multi_stage_allowed() else 1
+    stages = 2
     if m <= 32:
         return (16, 512, 256, 8, stages)
     if m <= 64:
@@ -830,9 +799,6 @@ def deep_gemm_fp8_o_proj(
 ) -> torch.Tensor:
     """DeepSeek-V4 output projection on Ascend (INT8 tensor-core transport)."""
     logger.debug("GEMS DEEP GEMM FP8 O PROJ (ASCEND)")
-    # Read the knob before picking the tiles: ``flag_gems`` sets it on import,
-    # and a multi-stage GEMM compiled with it drops part of the K loop.
-    _disable_all_blocks_parallel()
 
     if tuple(einsum_recipe) != _SUPPORTED_RECIPE or tma_aligned_scales:
         raise NotImplementedError(

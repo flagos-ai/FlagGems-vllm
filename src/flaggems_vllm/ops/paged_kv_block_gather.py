@@ -14,11 +14,20 @@
 
 """Materialize paged KV blocks in block-table order for attention consumers."""
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.runtime import device as _runtime_device
 from flaggems_vllm.runtime import torch_device_fn
+
+logger = logging.getLogger(__name__)
+
+_LAUNCH_OPTIONS = (
+    {"enable_auto_blockify": False} if _runtime_device.vendor_name == "ascend" else {}
+)
 
 
 @triton.jit
@@ -62,6 +71,7 @@ def paged_kv_block_gather(
     cache: torch.Tensor, block_table: torch.Tensor
 ) -> torch.Tensor:
     """Return [seqs, blocks/seq, block_size, head_dim]; invalid ids yield zeros."""
+    logger.debug("GEMS PAGED_KV_BLOCK_GATHER")
     if cache.ndim != 3 or block_table.ndim != 2:
         raise ValueError("Expected cache [blocks, size, dim], table [seqs, blocks/seq]")
     if cache.device != block_table.device:
@@ -98,5 +108,6 @@ def paged_kv_block_gather(
             HEAD_DIM=head_dim,
             BLOCK_ELEMS=block_elems,
             TILE=tile,
+            **_LAUNCH_OPTIONS,
         )
     return out
