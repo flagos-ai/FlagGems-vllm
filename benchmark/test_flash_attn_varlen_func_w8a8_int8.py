@@ -25,6 +25,7 @@ import flaggems_vllm
 from tests.accuracy_utils import gems_assert_close
 from tools.benchmark_metax_int8_real_shapes import build, read_captured_shape
 
+from . import base
 from . import conftest as benchmark_config
 from .consts import BenchLevel
 from .test_flash_attn_varlen_func import FlashAttnVarlenBenchmark
@@ -51,6 +52,12 @@ class FlashAttnVarlenInt8Benchmark(FlashAttnVarlenBenchmark):
     """Standard workloads and captured INT8 requests using the benchmark runner."""
 
     DEFAULT_SHAPE_FILES = str(Path(__file__).with_name("core_shapes.yaml"))
+
+    def get_latency(self, op, *args, **kwargs):
+        # Inherit the shared per-call NPU profiler timer from base.Benchmark
+        # rather than FlashAttnVarlenBenchmark's host-event do_bench override,
+        # which includes Python/ACL launch gaps on short INT8 attention calls.
+        return base.Benchmark.get_latency(self, op, *args, **kwargs)
 
     def set_shapes(self, shape_file_path=None):
         self.captured_shapes = []

@@ -53,7 +53,7 @@ import sys
 from pathlib import Path
 
 TESTS_DIR = Path("tests")
-PACKAGES = ("ops",)
+PACKAGES = ("ops", "deprecated")
 BACKEND_ROOT = "flaggems_vllm.runtime.backend"
 MODULE_RE = re.compile(
     r"^flaggems_vllm\.(?:ops(?:\.|$)|runtime\.backend\._[^.]*(?:\.|$))"

@@ -210,7 +210,6 @@ from flaggems_vllm.ops.mhc import (
     MixLayout,
     hc_head_fused_kernel,
     hc_split_sinkhorn,
-    mhc_bwd,
     mhc_post,
     mhc_pre,
     mhc_pre_broadcast,
@@ -584,7 +583,6 @@ __all__ = [
     "mamba_mixer2_forward",
     "marlin_gemm",
     "matmul_persistent",
-    "mhc_bwd",
     "mhc_fused_post_pre_with_norm",
     "mhc_post",
     "mhc_pre",
@@ -793,7 +791,8 @@ elif _runtime.device.vendor_name == "ascend":
     )
     flash_attn_varlen_func = ascend_attention.flash_attn_varlen_func  # noqa: F811
     flash_attn_varlen_func_w8a8 = ascend_attention.flash_attn_varlen_func_w8a8
-    __all__.append("flash_attn_varlen_func_w8a8")
+    int8_einsum = ascend_ops.int8_einsum  # noqa: F811
+    __all__ += ["flash_attn_varlen_func_w8a8", "int8_einsum"]
 
     from flaggems_vllm.runtime.backend._ascend.ops.mega_mla import (  # noqa: F401
         mega_mla,
