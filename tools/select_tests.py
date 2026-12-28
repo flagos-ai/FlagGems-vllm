@@ -932,6 +932,12 @@ def matching_targets_for_stem(stem: str, targets: set[str], root: str) -> list[s
     return sorted(set(prefix_matches))
 
 
+MEGAGATE_SOURCE_DIRS = (
+    "src/flaggems_vllm/runtime/backend/_nvidia/hopper/mega/megagate/",
+    "src/flaggems_vllm/runtime/backend/_metax/mega/megagate/",
+)
+
+
 def tests_for_source(path: str, tests: set[str]) -> list[str]:
     path = marlin_source(path)
     if path.startswith("src/flaggems_vllm/runtime/backend/_hygon/mega/megagate/"):
@@ -945,12 +951,15 @@ def tests_for_source(path: str, tests: set[str]) -> list[str]:
         test = "tests/test_mega_mla.py"
         return [test] if test in tests else []
 
-    if path.startswith(
-        "src/flaggems_vllm/runtime/backend/_nvidia/hopper/mega/megagate/"
-    ):
+    if path.startswith(MEGAGATE_SOURCE_DIRS):
         return ["tests/test_megagate.py"] if "tests/test_megagate.py" in tests else []
 
-    if path.startswith("src/flaggems_vllm/ops/mhc/"):
+    if path.startswith(
+        ("src/flaggems_vllm/ops/mhc/", "src/flaggems_vllm/deprecated/mhc/")
+    ) or (
+        path.startswith("src/flaggems_vllm/runtime/backend/_")
+        and ("/ops/mhc/" in path or "/deprecated/mhc/" in path)
+    ):
         return ["tests/test_mhc_ops.py"] if "tests/test_mhc_ops.py" in tests else []
 
     if path.startswith(
@@ -958,9 +967,11 @@ def tests_for_source(path: str, tests: set[str]) -> list[str]:
     ):
         return ["tests/test_megamhc.py"] if "tests/test_megamhc.py" in tests else []
 
-    is_shared_operator = path.startswith("src/flaggems_vllm/ops/")
+    is_shared_operator = path.startswith(
+        ("src/flaggems_vllm/ops/", "src/flaggems_vllm/deprecated/")
+    )
     is_backend_operator = path.startswith("src/flaggems_vllm/runtime/backend/_") and (
-        "/ops/" in path or "/fused/" in path or "/FLA/" in path
+        "/ops/" in path or "/deprecated/" in path or "/FLA/" in path
     )
     if not (is_shared_operator or is_backend_operator) or not path.endswith(".py"):
         return []
@@ -992,9 +1003,7 @@ def benchmarks_for_source(path: str, benchmarks: set[str]) -> list[str]:
             if benchmark in benchmarks
         ]
 
-    if path.startswith(
-        "src/flaggems_vllm/runtime/backend/_nvidia/hopper/mega/megagate/"
-    ):
+    if path.startswith(MEGAGATE_SOURCE_DIRS):
         return (
             ["benchmark/test_megagate.py"]
             if "benchmark/test_megagate.py" in benchmarks
@@ -1007,7 +1016,12 @@ def benchmarks_for_source(path: str, benchmarks: set[str]) -> list[str]:
     if path.startswith("src/flaggems_vllm/runtime/backend/_ascend/ops/mega_mla/"):
         benchmark = "benchmark/test_mega_mla.py"
         return [benchmark] if benchmark in benchmarks else []
-    if path.startswith("src/flaggems_vllm/ops/mhc/"):
+    if path.startswith(
+        ("src/flaggems_vllm/ops/mhc/", "src/flaggems_vllm/deprecated/mhc/")
+    ) or (
+        path.startswith("src/flaggems_vllm/runtime/backend/_")
+        and ("/ops/mhc/" in path or "/deprecated/mhc/" in path)
+    ):
         return (
             ["benchmark/test_mhc.py"] if "benchmark/test_mhc.py" in benchmarks else []
         )
@@ -1021,9 +1035,11 @@ def benchmarks_for_source(path: str, benchmarks: set[str]) -> list[str]:
             else []
         )
 
-    is_shared_operator = path.startswith("src/flaggems_vllm/ops/")
+    is_shared_operator = path.startswith(
+        ("src/flaggems_vllm/ops/", "src/flaggems_vllm/deprecated/")
+    )
     is_backend_operator = path.startswith("src/flaggems_vllm/runtime/backend/_") and (
-        "/ops/" in path or "/fused/" in path or "/FLA/" in path
+        "/ops/" in path or "/deprecated/" in path or "/FLA/" in path
     )
     if not (is_shared_operator or is_backend_operator) or not path.endswith(".py"):
         return []
@@ -1065,12 +1081,12 @@ def _is_operator_implementation(path: str) -> bool:
         return False
 
     # Shared operator implementations.
-    if path.startswith("src/flaggems_vllm/ops/"):
+    if path.startswith(("src/flaggems_vllm/ops/", "src/flaggems_vllm/deprecated/")):
         return True
 
-    # Vendor-specific operator / fused-kernel implementations.
+    # Vendor-specific operator implementations.
     if path.startswith("src/flaggems_vllm/runtime/backend/_") and (
-        "/ops/" in path or "/fused/" in path or "/FLA/" in path
+        "/ops/" in path or "/deprecated/" in path or "/FLA/" in path
     ):
         return True
 

@@ -63,19 +63,24 @@ BACKEND_DIR = Path("src/flaggems_vllm/runtime/backend")
 
 
 def load_operators_yaml() -> dict[str, dict]:
-    """Load operator metadata from conf/operators.yaml, keyed by operator ID."""
+    """Load operator metadata from active and deprecated yaml files, keyed by ID."""
     if not OPERATORS_YAML.exists():
         print(f"::error::Cannot find {OPERATORS_YAML}", file=sys.stderr)
         sys.exit(2)
-    with open(OPERATORS_YAML, encoding="utf-8") as handle:
-        data = yaml.safe_load(handle) or {}
     operators: dict[str, dict] = {}
-    for op in data.get("ops", []):
-        if "id" in op:
-            if op["id"] in operators:
-                print(f"::error::Duplicate operator ID: {op['id']}", file=sys.stderr)
-                sys.exit(2)
-            operators[op["id"]] = op
+    for path in (OPERATORS_YAML, Path("conf/deprecated_operators.yaml")):
+        if not path.exists():
+            continue
+        with open(path, encoding="utf-8") as handle:
+            data = yaml.safe_load(handle) or {}
+        for op in data.get("ops", []):
+            if "id" in op:
+                if op["id"] in operators:
+                    print(
+                        f"::error::Duplicate operator ID: {op['id']}", file=sys.stderr
+                    )
+                    sys.exit(2)
+                operators[op["id"]] = op
     return operators
 
 

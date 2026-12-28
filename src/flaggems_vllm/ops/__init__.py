@@ -120,6 +120,9 @@ from flaggems_vllm.ops.flash_attn_varlen_func_w8a8_fp8 import (
     flash_attn_varlen_func_w8a8_fp8,
 )
 from flaggems_vllm.ops.flash_mla import flash_mla
+from flaggems_vllm.ops.flash_mla_paged_causal_prefill import (
+    flash_mla_paged_causal_prefill,
+)
 from flaggems_vllm.ops.flash_mla_sparse_fwd_w8a8 import (
     flash_mla_sparse_fwd_w8a8,
 )
@@ -207,7 +210,6 @@ from flaggems_vllm.ops.mhc import (
     MixLayout,
     hc_head_fused_kernel,
     hc_split_sinkhorn,
-    mhc_bwd,
     mhc_post,
     mhc_pre,
     mhc_pre_broadcast,
@@ -303,6 +305,9 @@ from flaggems_vllm.ops.router_gemm import router_gemm
 from flaggems_vllm.ops.rwkv_ka_fusion import rwkv_ka_fusion
 from flaggems_vllm.ops.rwkv_mm_sparsity import rwkv_mm_sparsity
 from flaggems_vllm.ops.scaled_int8_quant import scaled_int8_quant
+from flaggems_vllm.ops.scaled_int8_quant_dynamic_bf16 import (
+    scaled_int8_quant_dynamic_bf16,
+)
 from flaggems_vllm.ops.select_candidate_blocks_cooperative import (
     select_candidate_blocks_cooperative,
 )
@@ -478,6 +483,7 @@ __all__ = [
     "flash_attn_varlen_func_w8a8_fp8",
     "flash_attn_varlen_opt_func",
     "flash_mla",
+    "flash_mla_paged_causal_prefill",
     "flash_mla_sparse_fwd",
     "flash_mla_sparse_fwd_w8a8",
     "flash_mla_sparse_spatial_prefill",
@@ -577,7 +583,6 @@ __all__ = [
     "mamba_mixer2_forward",
     "marlin_gemm",
     "matmul_persistent",
-    "mhc_bwd",
     "mhc_fused_post_pre_with_norm",
     "mhc_post",
     "mhc_pre",
@@ -662,6 +667,7 @@ __all__ = [
     "safe_kda_gate",
     "safe_kda_gate_chunk_cumsum",
     "scaled_int8_quant",
+    "scaled_int8_quant_dynamic_bf16",
     "scatter_decode_tokens",
     "scatter_state_rows",
     "select_candidate_blocks_cooperative",

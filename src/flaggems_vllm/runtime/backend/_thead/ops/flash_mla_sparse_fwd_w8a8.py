@@ -1,14 +1,16 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pure Triton / FlagTree TLE sparse W8A8 FlashMLA for T-Head PPU.
+"""FlagTree TLE sparse W8A8 FlashMLA for T-Head PPU.
 
-Zero external C++ device code, zero LLVM IR / extern_libs, and zero inline ASM.
+Zero external C++ device code and zero LLVM IR / extern_libs.
 The fast path uses a single-512 FlagTree TLE double-buffered async-copy ring
-(`k_buf [2, 64, 512]` + `q_sm [64, 512]` with optional RoPE buffers, 2 CTAs/SM,
-0 spills), outside-loop Tile-0 scalar anchor calibration, fixed-anchor INT8
-accumulation with analytical L1 error certification, and a single fused
-zero-overhead exact FP32 repair pass for any head outside the certified bound.
+(`k_buf [2, 64, 512]` + `ks_buf [2, 64]` + `q_sm [BH, 512]` with optional RoPE
+buffers, 2 CTAs/SM, 0 spills), outside-loop Tile-0 scalar anchor calibration,
+a localized 4-wide elementwise PPU inline-asm softmax + INT8-quantize +
+overflow-certification helper (`_ppu_softmax_pq_*_p4`, leaving QK/PV MMA,
+async DMAs, swizzles, barriers, and epilogue in pure TLE), and exact FP32
+repair (inlined for `BH=32` and fused into merge / check passes for `BH=64`).
 """
 
 from __future__ import annotations
@@ -45,7 +47,10 @@ _MAX_SCRATCH_ENTRIES = 16
 
 
 def _get_sparse_scratch(
-    device: torch.device, rows: int, splits: int
+    device: torch.device,
+    rows: int,
+    splits: int,
+    part_dtype: torch.dtype = torch.float32,
 ) -> tuple[torch.Tensor, ...]:
     """Return stream-scoped reusable scratch (fresh tensors during graph capture)."""
     heads = 64
@@ -54,7 +59,7 @@ def _get_sparse_scratch(
     if torch.cuda.is_current_stream_capturing():
         return (
             torch.empty((need_err,), dtype=torch.float32, device=device),
-            torch.empty((need_part, HEAD_DIM_NOPE), dtype=torch.float32, device=device),
+            torch.empty((need_part, HEAD_DIM_NOPE), dtype=part_dtype, device=device),
             torch.empty((need_part,), dtype=torch.float32, device=device),
             torch.empty((need_part,), dtype=torch.float32, device=device),
         )
@@ -72,19 +77,103 @@ def _get_sparse_scratch(
         pool["err"] = torch.empty(
             (max(need_err, 65536),), dtype=torch.float32, device=device
         )
-    if "part_o" not in pool or pool["part_o"].shape[0] < need_part:
+    part_key = "part_o_bf16" if part_dtype == torch.bfloat16 else "part_o_f32"
+    if part_key not in pool or pool[part_key].shape[0] < need_part:
         cap_p = max(need_part, 4096) if splits > 1 else 1
-        pool["part_o"] = torch.empty(
-            (cap_p, HEAD_DIM_NOPE), dtype=torch.float32, device=device
+        pool[part_key] = torch.empty(
+            (cap_p, HEAD_DIM_NOPE), dtype=part_dtype, device=device
         )
+    if "part_m" not in pool or pool["part_m"].shape[0] < need_part:
+        cap_p = max(need_part, 4096) if splits > 1 else 1
         pool["part_m"] = torch.empty((cap_p,), dtype=torch.float32, device=device)
         pool["part_d"] = torch.empty((cap_p,), dtype=torch.float32, device=device)
 
     return (
         pool["err"][:need_err],
-        pool["part_o"][:need_part],
+        pool[part_key][:need_part],
         pool["part_m"][:need_part],
         pool["part_d"][:need_part],
+    )
+
+
+@triton.jit
+def _ppu_softmax_pq_f32_p4(qk, qs, ks, neg_m, den, kinv):
+    """4-wide elementwise PPU softmax + INT8 quantize + overflow certification.
+
+    Fuses logit scaling, ks>0 validity masking (NaN-safe for masked rows),
+    exp2, running denominator update, FMA bias-rounding to INT8, and ordered
+    <=127.0 overflow poisoning into one tight pack=4 atom, eliminating the 16
+    live w/predicate registers that otherwise spill on PPU (+5.3%..+7.6% over
+    best pure TLE). Does not touch QK or PV MMA dots.
+    """
+    return tl.inline_asm_elementwise(
+        """{
+        .reg .f32 t0,t1,t2,t3, s0,s1,s2,s3, p0,p1,p2,p3, wb0,wb1,wb2,wb3, d0,d1,d2,d3;
+        .reg .pred v0,v1,v2,v3, ok0,ok1,ok2,ok3;
+        ppu.mul.f32 t0,$8,$12; ppu.mul.f32 t1,$9,$13;
+        ppu.mul.f32 t2,$10,$14; ppu.mul.f32 t3,$11,$15;
+        ppu.fma.rn.f32 s0,t0,$16,$20; ppu.fma.rn.f32 s1,t1,$17,$21;
+        ppu.fma.rn.f32 s2,t2,$18,$22; ppu.fma.rn.f32 s3,t3,$19,$23;
+        ppu.setp.gt.f32 v0,$16,0f00000000; ppu.setp.gt.f32 v1,$17,0f00000000;
+        ppu.setp.gt.f32 v2,$18,0f00000000; ppu.setp.gt.f32 v3,$19,0f00000000;
+        ppu.selp.f32 s0,s0,0fFF800000,v0; ppu.selp.f32 s1,s1,0fFF800000,v1;
+        ppu.selp.f32 s2,s2,0fFF800000,v2; ppu.selp.f32 s3,s3,0fFF800000,v3;
+        ppu.ex2.approx.ftz.f32 p0,s0; ppu.ex2.approx.ftz.f32 p1,s1;
+        ppu.ex2.approx.ftz.f32 p2,s2; ppu.ex2.approx.ftz.f32 p3,s3;
+        ppu.add.f32 d0,$24,p0; ppu.add.f32 d1,$25,p1;
+        ppu.add.f32 d2,$26,p2; ppu.add.f32 d3,$27,p3;
+        ppu.fma.rn.f32 wb0,p0,$28,0f4B400000; ppu.fma.rn.f32 wb1,p1,$29,0f4B400000;
+        ppu.fma.rn.f32 wb2,p2,$30,0f4B400000; ppu.fma.rn.f32 wb3,p3,$31,0f4B400000;
+        ppu.setp.le.f32 ok0,wb0,0f4B40007F; ppu.setp.le.f32 ok1,wb1,0f4B40007F;
+        ppu.setp.le.f32 ok2,wb2,0f4B40007F; ppu.setp.le.f32 ok3,wb3,0f4B40007F;
+        ppu.selp.f32 $0,d0,0f7FC00000,ok0; ppu.selp.f32 $1,d1,0f7FC00000,ok1;
+        ppu.selp.f32 $2,d2,0f7FC00000,ok2; ppu.selp.f32 $3,d3,0f7FC00000,ok3;
+        ppu.mov.b32 $4,wb0; ppu.mov.b32 $5,wb1;
+        ppu.mov.b32 $6,wb2; ppu.mov.b32 $7,wb3;
+        }""",
+        "=f,=f,=f,=f,=r,=r,=r,=r,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f",
+        [qk, qs, ks, neg_m, den, kinv],
+        dtype=(tl.float32, tl.int32),
+        is_pure=True,
+        pack=4,
+    )
+
+
+@triton.jit
+def _ppu_softmax_pq_i32_p4(qk_i32, qs, ks, neg_m, den, kinv):
+    """NoPE variant of _ppu_softmax_pq_f32_p4 fusing INT32->FP32 QK conversion."""
+    return tl.inline_asm_elementwise(
+        """{
+        .reg .f32 q0,q1,q2,q3, t0,t1,t2,t3, s0,s1,s2,s3, p0,p1,p2,p3, wb0,wb1,wb2,wb3, d0,d1,d2,d3;
+        .reg .pred v0,v1,v2,v3, ok0,ok1,ok2,ok3;
+        ppu.cvt.rn.f32.s32 q0,$8; ppu.cvt.rn.f32.s32 q1,$9;
+        ppu.cvt.rn.f32.s32 q2,$10; ppu.cvt.rn.f32.s32 q3,$11;
+        ppu.mul.f32 t0,q0,$12; ppu.mul.f32 t1,q1,$13;
+        ppu.mul.f32 t2,q2,$14; ppu.mul.f32 t3,q3,$15;
+        ppu.fma.rn.f32 s0,t0,$16,$20; ppu.fma.rn.f32 s1,t1,$17,$21;
+        ppu.fma.rn.f32 s2,t2,$18,$22; ppu.fma.rn.f32 s3,t3,$19,$23;
+        ppu.setp.gt.f32 v0,$16,0f00000000; ppu.setp.gt.f32 v1,$17,0f00000000;
+        ppu.setp.gt.f32 v2,$18,0f00000000; ppu.setp.gt.f32 v3,$19,0f00000000;
+        ppu.selp.f32 s0,s0,0fFF800000,v0; ppu.selp.f32 s1,s1,0fFF800000,v1;
+        ppu.selp.f32 s2,s2,0fFF800000,v2; ppu.selp.f32 s3,s3,0fFF800000,v3;
+        ppu.ex2.approx.ftz.f32 p0,s0; ppu.ex2.approx.ftz.f32 p1,s1;
+        ppu.ex2.approx.ftz.f32 p2,s2; ppu.ex2.approx.ftz.f32 p3,s3;
+        ppu.add.f32 d0,$24,p0; ppu.add.f32 d1,$25,p1;
+        ppu.add.f32 d2,$26,p2; ppu.add.f32 d3,$27,p3;
+        ppu.fma.rn.f32 wb0,p0,$28,0f4B400000; ppu.fma.rn.f32 wb1,p1,$29,0f4B400000;
+        ppu.fma.rn.f32 wb2,p2,$30,0f4B400000; ppu.fma.rn.f32 wb3,p3,$31,0f4B400000;
+        ppu.setp.le.f32 ok0,wb0,0f4B40007F; ppu.setp.le.f32 ok1,wb1,0f4B40007F;
+        ppu.setp.le.f32 ok2,wb2,0f4B40007F; ppu.setp.le.f32 ok3,wb3,0f4B40007F;
+        ppu.selp.f32 $0,d0,0f7FC00000,ok0; ppu.selp.f32 $1,d1,0f7FC00000,ok1;
+        ppu.selp.f32 $2,d2,0f7FC00000,ok2; ppu.selp.f32 $3,d3,0f7FC00000,ok3;
+        ppu.mov.b32 $4,wb0; ppu.mov.b32 $5,wb1;
+        ppu.mov.b32 $6,wb2; ppu.mov.b32 $7,wb3;
+        }""",
+        "=f,=f,=f,=f,=r,=r,=r,=r,r,r,r,r,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f",
+        [qk_i32, qs, ks, neg_m, den, kinv],
+        dtype=(tl.float32, tl.int32),
+        is_pure=True,
+        pack=4,
     )
 
 
@@ -173,8 +262,9 @@ def _sparse_tle_single512(
     L1_THRESH: tl.constexpr,
     N_FULL: tl.constexpr = 0,
     BH: tl.constexpr = 64,
+    PART_BF16: tl.constexpr = False,
 ):
-    """Zero-spill pure FlagTree TLE single-512 sparse W8A8 decode kernel."""
+    """Zero-spill FlagTree TLE single-512 sparse W8A8 decode kernel."""
     USE_TAIL_SPLIT: tl.constexpr = N_FULL > 0
     USE_HEAD_SPLIT: tl.constexpr = BH < 64
     if USE_TAIL_SPLIT:
@@ -229,6 +319,7 @@ def _sparse_tle_single512(
         kr_buf = tle.gpu.alloc(
             [2, 64, 64], dtype=OUT_DTYPE, scope=tle.gpu.smem, layout=swizzled_3d(8, 8)
         )
+    ks_buf = tle.gpu.alloc([2, 64], dtype=tl.float32, scope=tle.gpu.smem)
 
     NTILES_ALL: tl.constexpr = (K + 63) // 64
     K_ALIGNED: tl.constexpr = (K % 64) == 0
@@ -250,11 +341,15 @@ def _sparse_tle_single512(
         hi = (NTILES_ALL * (sp + 1)) // SPLITS
         n_tiles = hi - lo
     ids_base = Ids + row.to(tl.int64) * K
+    tok_u32 = tokens.to(tl.uint32)
 
     if (not USE_TAIL_SPLIT) and (SPLITS > 1):
         if n_tiles <= 0:
             p_off = (sp * ROWS + row).to(tl.int64) * 64 + h
-            tl.store(PartAcc + p_off[:, None] * 512 + d512[None, :], 0.0)
+            zero_val = tl.zeros(
+                [BH, 512], dtype=tl.bfloat16 if PART_BF16 else tl.float32
+            )
+            tl.store(PartAcc + p_off[:, None] * 512 + d512[None, :], zero_val)
             tl.store(PartM + p_off, -float("inf"))
             tl.store(PartDen + p_off, 0.0)
             return
@@ -266,7 +361,7 @@ def _sparse_tle_single512(
         if K_ALIGNED
         else tl.load(ids_base + c0, mask=c0 < K, other=-1)
     )
-    v0 = (id0 >= 0) & (id0 < tokens)
+    v0 = id0.to(tl.uint32) < tok_u32
     idx0 = tl.where(v0, id0, 0)
     if LARGE_CACHE:
         idx0 = idx0.to(tl.int64)
@@ -306,7 +401,7 @@ def _sparse_tle_single512(
     inv_ps = tl.where(has_valid0, 126.0 / (ks0_max * 1.5), 1.0)
 
     p0 = tl.exp2(s0 - m_shift)
-    w0 = p0 * (ks_c[None, :] * inv_ps)
+    w0 = p0 * (ks_c * inv_ps)[None, :]
     den_2d = tl.where(w0 <= 127.0, p0, float("nan"))
     pq0 = ((w0 + 12582912.0).to(tl.int32, bitcast=True)).to(tl.int8)
     acc = tl.dot(pq0, k0, out_dtype=tl.int32)
@@ -318,11 +413,11 @@ def _sparse_tle_single512(
             if K_ALIGNED
             else tl.load(ids_base + c1, mask=c1 < K, other=-1)
         )
-        v_c = (id1 >= 0) & (id1 < tokens)
-        idx1 = tl.where(v_c, id1, 0)
+        v1 = id1.to(tl.uint32) < tok_u32
+        idx1 = tl.where(v1, id1, 0)
         if LARGE_CACHE:
             idx1 = idx1.to(tl.int64)
-        ks_c = tl.load(KS + idx1, mask=v_c, other=0.0)
+        tle.gpu.copy(KS + idx1, ks_buf.slot(1), [64], mask=v1, other=0.0, is_async=True)
         tle.gpu.copy(
             KV + idx1[:, None] * 512 + d512[None, :],
             k_buf.slot(1),
@@ -338,6 +433,9 @@ def _sparse_tle_single512(
             )
         tle.gpu.async_commit_group()
 
+        qs_2d = tl.broadcast_to(qs[:, None], [BH, 64])
+        nm_2d = tl.full([BH, 64], -m_shift, tl.float32)
+
         for step in range(1, n_tiles):
             cur = step % 2
             nxt = (step + 1) % 2
@@ -348,11 +446,18 @@ def _sparse_tle_single512(
                     if K_ALIGNED
                     else tl.load(ids_base + cn, mask=cn < K, other=-1)
                 )
-                v_n = (idn >= 0) & (idn < tokens)
+                v_n = idn.to(tl.uint32) < tok_u32
                 idxn = tl.where(v_n, idn, 0)
                 if LARGE_CACHE:
                     idxn = idxn.to(tl.int64)
-                ks_n = tl.load(KS + idxn, mask=v_n, other=0.0)
+                tle.gpu.copy(
+                    KS + idxn,
+                    ks_buf.slot(nxt),
+                    [64],
+                    mask=v_n,
+                    other=0.0,
+                    is_async=True,
+                )
                 tle.gpu.copy(
                     KV + idxn[:, None] * 512 + d512[None, :],
                     k_buf.slot(nxt),
@@ -369,59 +474,115 @@ def _sparse_tle_single512(
                 tle.gpu.async_commit_group()
                 tle.gpu.async_wait_group(1)
             else:
-                v_n = v_c
-                ks_n = ks_c
                 tle.gpu.async_wait_group(0)
 
             k = tl.load(tle.gpu.local_ptr(k_buf.slot(cur)))
-            qk = tl.dot(
+            qk_i = tl.dot(
                 tl.load(tle.gpu.local_ptr(q_sm)), tl.trans(k), out_dtype=tl.int32
-            ).to(tl.float32)
+            )
+            ks_l = tl.load(tle.gpu.local_ptr(ks_buf.slot(cur)))
+            ks_2d = tl.broadcast_to(ks_l[None, :], [BH, 64])
+            kinv_2d = tl.broadcast_to((ks_l * inv_ps)[None, :], [BH, 64])
             if HAS_ROPE:
                 kr = tl.load(tle.gpu.local_ptr(kr_buf.slot(cur)))
                 qk = tl.dot(
                     tl.load(tle.gpu.local_ptr(qr_sm)),
                     tl.trans(kr),
-                    qk,
+                    qk_i.to(tl.float32),
                     out_dtype=tl.float32,
                 )
-            s = tl.where(
-                v_c[None, :], qk * qs[:, None] * ks_c[None, :] - m_shift, -float("inf")
-            )
-            p = tl.exp2(s)
-            w = p * (ks_c[None, :] * inv_ps)
-            den_2d += tl.where(w <= 127.0, p, float("nan"))
-            pq = ((w + 12582912.0).to(tl.int32, bitcast=True)).to(tl.int8)
-            acc = tl.dot(pq, k, acc, out_dtype=tl.int32)
-            v_c = v_n
-            ks_c = ks_n
+                den_2d, pq_i = _ppu_softmax_pq_f32_p4(
+                    qk, qs_2d, ks_2d, nm_2d, den_2d, kinv_2d
+                )
+            else:
+                den_2d, pq_i = _ppu_softmax_pq_i32_p4(
+                    qk_i, qs_2d, ks_2d, nm_2d, den_2d, kinv_2d
+                )
+            acc = tl.dot(pq_i.to(tl.int8), k, acc, out_dtype=tl.int32)
 
     den = tl.sum(den_2d, axis=1)
     k_span = tl.minimum(hi * 64, K) - lo * 64
     inv = tl.where(den > 0.0, (1.0 / inv_ps) / den, 0.0)
     l1_bound = (63.5 * k_span.to(tl.float32)) * inv
-    # Empty rows (den == 0) are exact; empty-prefix non-empty rows trigger repair.
-    is_ok = (den == 0.0) | ((den > 0.0) & has_valid0 & (l1_bound <= L1_THRESH))
+    # Truly empty partitions have no valid Tile-0 token and den == 0; if Tile 0
+    # had valid tokens yet den underflowed to 0 (huge inter-head logit spread),
+    # mark uncertified so exact FP32 repair runs.
+    is_ok = ((~has_valid0) & (den == 0.0)) | (
+        (den > 0.0) & has_valid0 & (l1_bound <= L1_THRESH)
+    )
 
     if USE_TAIL_SPLIT:
-        if not is_split:
+        p_off = (sp * (ROWS - N_FULL) + (row - N_FULL)).to(tl.int64) * 64 + h
+        if PART_BF16:
+            # Single unified BF16 store for both full and split CTAs keeps V32
+            # shared memory <= 128 KB (2 CTAs/SM).
+            dst_base = tl.where(is_split, PartAcc, Out)
+            dst_row = tl.where(is_split, p_off, qrow)
             tl.store(
-                Out + qrow[:, None] * 512 + d512[None, :],
+                dst_base + dst_row[:, None] * 512 + d512[None, :],
                 (acc.to(tl.float32) * inv[:, None]).to(OUT_DTYPE),
             )
-            tl.store(
-                LSE + qrow,
-                tl.where(den > 0.0, (m_shift + tl.log2(den)) * LN_2, float("inf")),
-            )
-            tl.store(ErrBuf + qrow, tl.where(is_ok, 0.0, float("inf")))
+            if not is_split:
+                tl.store(
+                    LSE + qrow,
+                    tl.where(den > 0.0, (m_shift + tl.log2(den)) * LN_2, float("inf")),
+                )
+                tl.store(ErrBuf + qrow, tl.where(is_ok, 0.0, float("inf")))
+            else:
+                tl.store(PartM + p_off, tl.where(den > 0.0, m_shift, -float("inf")))
+                tl.store(PartDen + p_off, tl.where(is_ok, den, float("nan")))
         else:
-            p_off = (sp * (ROWS - N_FULL) + (row - N_FULL)).to(tl.int64) * 64 + h
-            tl.store(
-                PartAcc + p_off[:, None] * 512 + d512[None, :],
-                acc.to(tl.float32) * (1.0 / inv_ps),
-            )
-            tl.store(PartM + p_off, tl.where(den > 0.0, m_shift, -float("inf")))
-            tl.store(PartDen + p_off, tl.where(is_ok, den, float("nan")))
+            if not is_split:
+                tl.store(
+                    Out + qrow[:, None] * 512 + d512[None, :],
+                    (acc.to(tl.float32) * inv[:, None]).to(OUT_DTYPE),
+                )
+                tl.store(
+                    LSE + qrow,
+                    tl.where(den > 0.0, (m_shift + tl.log2(den)) * LN_2, float("inf")),
+                )
+                tl.store(ErrBuf + qrow, tl.where(is_ok, 0.0, float("inf")))
+            else:
+                tl.store(
+                    PartAcc + p_off[:, None] * 512 + d512[None, :],
+                    acc.to(tl.float32) * (1.0 / inv_ps),
+                )
+                tl.store(PartM + p_off, tl.where(den > 0.0, m_shift, -float("inf")))
+                tl.store(PartDen + p_off, tl.where(is_ok, den, float("nan")))
+    elif USE_HEAD_SPLIT:
+        tl.store(
+            Out + qrow[:, None] * 512 + d512[None, :],
+            (acc.to(tl.float32) * inv[:, None]).to(OUT_DTYPE),
+        )
+        tl.store(
+            LSE + qrow,
+            tl.where(den > 0.0, (m_shift + tl.log2(den)) * LN_2, float("inf")),
+        )
+        bad_mask = tl.sum(
+            tl.where(~is_ok, (1 << tl.arange(0, BH).to(tl.int32)), 0), axis=0
+        )
+        if bad_mask != 0:
+            for hi_idx in range(BH):
+                if ((bad_mask >> hi_idx) & 1) != 0:
+                    _exact_fp32_head_repair(
+                        Q,
+                        QR,
+                        KV,
+                        KR,
+                        QS,
+                        KS,
+                        Ids,
+                        Out,
+                        LSE,
+                        row,
+                        hg * BH + hi_idx,
+                        tokens,
+                        scale_log2,
+                        K,
+                        LARGE_CACHE,
+                        HAS_ROPE,
+                        OUT_DTYPE,
+                    )
     elif SPLITS == 1:
         tl.store(
             Out + qrow[:, None] * 512 + d512[None, :],
@@ -434,10 +595,16 @@ def _sparse_tle_single512(
         tl.store(ErrBuf + qrow, tl.where(is_ok, 0.0, float("inf")))
     else:
         p_off = (sp * ROWS + row).to(tl.int64) * 64 + h
-        tl.store(
-            PartAcc + p_off[:, None] * 512 + d512[None, :],
-            acc.to(tl.float32) * (1.0 / inv_ps),
-        )
+        if PART_BF16:
+            tl.store(
+                PartAcc + p_off[:, None] * 512 + d512[None, :],
+                (acc.to(tl.float32) * inv[:, None]).to(tl.bfloat16),
+            )
+        else:
+            tl.store(
+                PartAcc + p_off[:, None] * 512 + d512[None, :],
+                acc.to(tl.float32) * (1.0 / inv_ps),
+            )
         tl.store(PartM + p_off, tl.where(den > 0.0, m_shift, -float("inf")))
         tl.store(PartDen + p_off, tl.where(is_ok, den, float("nan")))
 
@@ -466,6 +633,7 @@ def _merge_and_repair_sparse_tle(
     SPLITS_POW2: tl.constexpr,
     OUT_DTYPE: tl.constexpr,
     ROW_OFFSET: tl.constexpr = 0,
+    PART_BF16: tl.constexpr = False,
 ):
     """Merge Split-K partitions and inline exact FP32 repair for any bad head."""
     local_row = tl.program_id(0)
@@ -510,7 +678,10 @@ def _merge_and_repair_sparse_tle(
         off_sp = (sp * ROWS + local_row).to(tl.int64) * 64 + h
         m_sp = tl.load(PartM + off_sp)
         if m_sp > -1e29:
-            acc += tl.exp2(m_sp - m_safe) * tl.load(PartAcc + off_sp * 512 + d512)
+            w_sp = tl.exp2(m_sp - m_safe)
+            if PART_BF16:
+                w_sp = w_sp * tl.load(PartDen + off_sp)
+            acc += w_sp * tl.load(PartAcc + off_sp * 512 + d512).to(tl.float32)
     inv = tl.where(den > 0.0, 1.0 / den, 0.0)
     qrow = row.to(tl.int64) * 64 + h
     tl.store(Out + qrow * 512 + d512, (acc * inv).to(OUT_DTYPE))
@@ -682,7 +853,8 @@ def _select_tle_tail_split(batch: int, topk: int, splits: int) -> tuple[int, int
     rem = batch % 40
     if rem == 0 or rem > 24 or n_tiles < 16:
         return 0, 1
-    return batch - rem, 4
+    k_tail = 3 if rem > 16 else 5
+    return batch - rem, k_tail
 
 
 def _run_sparse_tle_fast(
@@ -703,14 +875,20 @@ def _run_sparse_tle_fast(
     topk = indices.shape[-1]
     has_rope = q_rope.shape[-1] == HEAD_DIM_ROPE
     out_tl_dtype = tl.bfloat16 if q_rope.dtype == torch.bfloat16 else tl.float16
+    part_bf16 = q_rope.dtype == torch.bfloat16
+    part_torch_dtype = torch.bfloat16 if part_bf16 else torch.float32
     scale_log2 = float(scale * LOG2_E.value)
     kr_arg = k_cache_rope if has_rope else q_nope
     qr_arg = q_rope if has_rope else q_nope
+    tokens_i32 = min(tokens, 0x7FFFFFFF)
 
     # For medium-small SQ (9..20) and L2-resident topk (<=1024), splitting along
-    # the 64 heads (BH=32, 2 CTAs/row) avoids the Split-K merge kernel completely.
+    # the 64 heads (BH=32, 2 CTAs/row) with inline exact FP32 repair eliminates
+    # both the Split-K merge and the check-and-repair kernel launch.
     if (not has_rope) and 8 < batch <= 20 and topk <= 1024:
-        err_buf, part_o, part_m, part_d = _get_sparse_scratch(q_nope.device, batch, 1)
+        err_buf, part_o, part_m, part_d = _get_sparse_scratch(
+            q_nope.device, batch, 1, part_torch_dtype
+        )
         _sparse_tle_single512[(batch, 2)](
             q_nope,
             qr_arg,
@@ -725,7 +903,7 @@ def _run_sparse_tle_fast(
             part_o,
             part_m,
             part_d,
-            tokens,
+            tokens_i32,
             scale_log2,
             batch,
             topk,
@@ -736,28 +914,9 @@ def _run_sparse_tle_fast(
             _SPARSE_L1_THRESH,
             0,
             32,
+            False,
             num_warps=8,
             num_stages=1,
-        )
-        _check_and_repair_sparse_tle[(batch,)](
-            q_nope,
-            qr_arg,
-            k_cache_lora,
-            kr_arg,
-            q_scale,
-            k_scale,
-            indices,
-            out,
-            lse,
-            err_buf,
-            tokens,
-            scale_log2,
-            topk,
-            large_cache,
-            False,
-            out_tl_dtype,
-            _SPARSE_L1_THRESH,
-            num_warps=1,
         )
         return
 
@@ -766,8 +925,12 @@ def _run_sparse_tle_fast(
 
     if n_full > 0:
         rem = batch - n_full
-        err_buf, _, _, _ = _get_sparse_scratch(q_nope.device, n_full, 1)
-        _, part_o, part_m, part_d = _get_sparse_scratch(q_nope.device, rem, k_tail)
+        err_buf, _, _, _ = _get_sparse_scratch(
+            q_nope.device, n_full, 1, part_torch_dtype
+        )
+        _, part_o, part_m, part_d = _get_sparse_scratch(
+            q_nope.device, rem, k_tail, part_torch_dtype
+        )
         _sparse_tle_single512[(n_full + rem * k_tail,)](
             q_nope,
             qr_arg,
@@ -782,7 +945,7 @@ def _run_sparse_tle_fast(
             part_o,
             part_m,
             part_d,
-            tokens,
+            tokens_i32,
             scale_log2,
             batch,
             topk,
@@ -792,6 +955,8 @@ def _run_sparse_tle_fast(
             k_tail,
             _SPARSE_L1_THRESH,
             n_full,
+            64,
+            part_bf16,
             num_warps=8,
             num_stages=1,
         )
@@ -808,7 +973,7 @@ def _run_sparse_tle_fast(
             indices,
             out,
             lse,
-            tokens,
+            tokens_i32,
             scale_log2,
             rem,
             topk,
@@ -818,6 +983,7 @@ def _run_sparse_tle_fast(
             triton.next_power_of_2(k_tail),
             out_tl_dtype,
             n_full,
+            part_bf16,
             num_warps=4,
         )
         _check_and_repair_sparse_tle[(n_full,)](
@@ -831,7 +997,7 @@ def _run_sparse_tle_fast(
             out,
             lse,
             err_buf,
-            tokens,
+            tokens_i32,
             scale_log2,
             topk,
             large_cache,
@@ -842,7 +1008,9 @@ def _run_sparse_tle_fast(
         )
         return
 
-    err_buf, part_o, part_m, part_d = _get_sparse_scratch(q_nope.device, batch, splits)
+    err_buf, part_o, part_m, part_d = _get_sparse_scratch(
+        q_nope.device, batch, splits, part_torch_dtype
+    )
     _sparse_tle_single512[(batch, splits)](
         q_nope,
         qr_arg,
@@ -857,7 +1025,7 @@ def _run_sparse_tle_fast(
         part_o,
         part_m,
         part_d,
-        tokens,
+        tokens_i32,
         scale_log2,
         batch,
         topk,
@@ -867,6 +1035,8 @@ def _run_sparse_tle_fast(
         splits,
         _SPARSE_L1_THRESH,
         0,
+        64,
+        part_bf16,
         num_warps=8,
         num_stages=1,
     )
@@ -884,7 +1054,7 @@ def _run_sparse_tle_fast(
             indices,
             out,
             lse,
-            tokens,
+            tokens_i32,
             scale_log2,
             batch,
             topk,
@@ -894,6 +1064,7 @@ def _run_sparse_tle_fast(
             triton.next_power_of_2(splits),
             out_tl_dtype,
             0,
+            part_bf16,
             num_warps=4,
         )
     else:
@@ -908,7 +1079,7 @@ def _run_sparse_tle_fast(
             out,
             lse,
             err_buf,
-            tokens,
+            tokens_i32,
             scale_log2,
             topk,
             large_cache,

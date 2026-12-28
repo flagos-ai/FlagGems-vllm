@@ -21,6 +21,7 @@ from importlib.metadata import version as _metadata_version
 
 from flaggems_vllm import testing  # noqa: F401
 from flaggems_vllm import runtime
+from flaggems_vllm.deprecated import *  # noqa: F401,F403
 from flaggems_vllm.ops import *  # noqa: F401,F403
 from flaggems_vllm.runtime import flagtune  # noqa: F401
 from flaggems_vllm.runtime.symm_mem import (
@@ -68,6 +69,7 @@ __all__ = [
     "disable_symm_mem",
     "dsv4_topk",
     "enable_symm_mem",
+    "flash_mla_paged_causal_prefill",
     "flash_mla_sparse_spatial_prefill",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
@@ -97,6 +99,7 @@ __all__ = [
     "ple_gate",
     "quantize_and_insert_k_cache",
     "run_kda_projection_overlap",
+    "scaled_int8_quant_dynamic_bf16",
     "silu_and_mul_dynamic_int8_quant",
     "SUPPORTED_FP8_DTYPE",
     "triton_reshape_and_cache_flash_per_token_head_quant",
