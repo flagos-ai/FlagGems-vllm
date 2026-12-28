@@ -616,8 +616,8 @@ from flaggems_vllm.runtime.backend._enflame.ops.data_movement import (  # noqa: 
 from flaggems_vllm.runtime.backend._enflame.ops.fp32_router_gemm import (  # noqa: E402
     fp32_router_gemm,
 )
-from flaggems_vllm.runtime.backend._enflame.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E402
-    fused_minimax_m3_qknorm_rope_kv_insert,
+from flaggems_vllm.runtime.backend._enflame.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E402, F401
+    _launch_fused_minimax_m3_qknorm_rope_kv_insert,
 )
 from flaggems_vllm.runtime.backend._enflame.ops.gather_kda_state import (  # noqa: E402
     gather_kda_state,
@@ -849,7 +849,6 @@ __all__ = [
     "fused_kimi_k3_mla_kv_concat",
     "fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "fused_marlin_moe",
-    "fused_minimax_m3_qknorm_rope_kv_insert",
     "fused_mla_kv_concat",
     "fused_moe_lora",
     "fused_norm_rope",

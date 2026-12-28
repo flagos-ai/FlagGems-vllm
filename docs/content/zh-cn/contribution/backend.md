@@ -151,6 +151,38 @@ Runner 部署与信任模型详见 `.github/MULTI_BACKEND_CI.md`。
 
 ## 编译器选择
 
+### `torch.library.custom_op` 的厂商 launcher
+
+部分 vLLM 融合算子需要 PyTorch custom-op 边界，以便 `torch.compile` 表示
+算子副作用并使用 fake 实现。注册应放在公共算子模块中；同一个完整名称
+`namespace::operator` 只注册一次。不要在厂商模块重复注册相同名称：
+PyTorch custom-op 注册是进程级的，而后端模块选择只会替换 Python 函数绑定。
+
+公共模块保留 custom-op schema、fake 实现和用户调用的 wrapper。内部实现通过
+`SpecOpRegistrar` 从公共 launcher 开始解析，并允许厂商模块覆盖同名私有
+launcher：
+
+```python
+LAUNCHER_NAME = "_launch_my_fused_op"
+
+@lru_cache(maxsize=1)
+def get_launcher():
+    registry = {LAUNCHER_NAME: launch_generic}
+    SpecOpRegistrar(registry, vendor=device.vendor_name).apply()
+    return registry[LAUNCHER_NAME]
+
+def custom_op_impl(x: torch.Tensor) -> None:
+    get_launcher()(x)
+
+registered_op = torch.library.custom_op(
+    "flaggems_vllm::my_fused_op", custom_op_impl, mutates_args=("x",)
+)
+```
+
+厂商 `ops/__init__.py` 以相同私有名称导入对应 launcher。仓库 registrar
+随后会替换公共 launcher，无需重复创建 PyTorch schema 或 fake 实现。测试应
+覆盖目标后端选择、fake/compile 行为和 mutation 声明。
+
 - **Triton 原生编译器**：主要支持 NVIDIA 与 AMD ROCm；
 - **FlagTree 统一编译器**：面向广大国产芯片，通过多后端统一中间表示生成芯片目标代码。
 

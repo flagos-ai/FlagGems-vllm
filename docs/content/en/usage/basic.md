@@ -73,6 +73,12 @@ print(ops[:10])  # First 10 operators
 > [!IMPORTANT]
 > **Design Note**: FlagGems-vllm is designed exclusively for vLLM specialized and fused operators. **It only supports direct invocation (`flaggems_vllm.<op>()`); it does NOT support PyTorch dispatch registration, nor does it support `flaggems_vllm.use_gems`**.
 >
+> Some fused operators may use an internal `torch.library.custom_op` boundary
+> for compiler tracing and mutation metadata. This does not register a general
+> PyTorch operator replacement: callers still invoke the exported
+> `flaggems_vllm.<op>()` wrapper, which selects the implementation for the
+> active backend.
+>
 > PyTorch dispatch registration for general operators is handled by the underlying FlagGems dependency. Simply call `flag_gems.enable()` to initialize the general operator foundation:
 >
 > ```python

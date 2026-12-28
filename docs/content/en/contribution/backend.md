@@ -196,6 +196,42 @@ See benchmark results in `benchmark_results.json`.
 
 ## Compiler Support
 
+### Vendor launchers for a `torch.library.custom_op`
+
+Some fused vLLM operators need a PyTorch custom-op boundary so `torch.compile`
+can represent their mutation and use a fake implementation. Keep that boundary
+in the shared operator module and register its fully qualified name only once.
+Do not register the same `namespace::operator` again in a vendor module:
+PyTorch custom-op registrations are process-global, while backend module
+selection only replaces Python function bindings.
+
+Put the shared implementation and a private launcher name in the registrar's
+working map. The shared implementation uses `SpecOpRegistrar` to resolve that
+launcher, and the custom-op implementation calls the resolved launcher:
+
+```python
+LAUNCHER_NAME = "_launch_my_fused_op"
+
+@lru_cache(maxsize=1)
+def get_launcher():
+    registry = {LAUNCHER_NAME: launch_generic}
+    SpecOpRegistrar(registry, vendor=device.vendor_name).apply()
+    return registry[LAUNCHER_NAME]
+
+def custom_op_impl(x: torch.Tensor) -> None:
+    get_launcher()(x)
+
+registered_op = torch.library.custom_op(
+    "flaggems_vllm::my_fused_op", custom_op_impl, mutates_args=("x",)
+)
+```
+
+The vendor `ops/__init__.py` imports its launcher under the same private name.
+The registrar can then replace the generic launcher without creating another
+PyTorch schema or fake implementation. Keep the user-facing wrapper in the
+shared module and export it through the normal FlagGems-vllm exports. Test the
+selected backend launcher, fake/compile behavior, and mutation declaration.
+
 ### OpenAI Triton
 
 Works on NVIDIA and AMD (ROCm). If your backend has Triton support:
