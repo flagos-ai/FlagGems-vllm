@@ -2683,7 +2683,7 @@ ops:
 - id: mhc_pre_with_norm
   description: mHC preprocessing with optional RMSNorm of the BF16 weighted residual.
   for:
-  - vllm.model_executor.layers.mhc.MHCPreOp.forward_cuda
+  - torch.ops.vllm.mhc_pre_tilelang
   labels:
   - fused
   - vLLM
