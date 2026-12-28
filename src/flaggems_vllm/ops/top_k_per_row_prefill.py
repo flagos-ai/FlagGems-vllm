@@ -1786,7 +1786,9 @@ def _sampled_top_k_long(
 
 # MThreads compiles the long-row body more efficiently as a separate function.
 # Keep the default helper inlinable; only MThreads forces the outlined call.
-_sampled_top_k_long_outlined = triton.jit(_sampled_top_k_long.fn, noinline=True)
+_sampled_top_k_long_outlined = _sampled_top_k_long
+if runtime.device.name == "musa":
+    _sampled_top_k_long_outlined = triton.jit(_sampled_top_k_long.fn, noinline=True)
 
 
 @triton.jit
