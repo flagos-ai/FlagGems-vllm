@@ -226,6 +226,89 @@ class SelectCiBackendsTest(unittest.TestCase):
         self.assertEqual(run(False, all_enabled=True), ["hygon"])
         self.assertEqual(run(True, all_enabled=True), ["a100", "hygon"])
 
+    def test_targeted_selection_skips_defaults_for_backend_only_or_labeled_prs(self):
+        platforms = select_ci_backends.load_platforms(self.labelled_config())
+        platforms["nvidia"]["run_by_default"] = True
+        platforms["hygon"]["run_by_default"] = True
+        platforms["metax"]["run_by_default"] = True
+
+        def run(paths=(), labels=(), all_enabled=False, include_defaults=True):
+            selected = select_ci_backends.select_platforms(
+                platforms,
+                set(),
+                set(labels),
+                all_enabled,
+                set(paths),
+                include_defaults=include_defaults,
+            )
+            return [entry["platform"] for entry in selected]
+
+        # PR #2121 style: changing only one vendor backend runs only that backend.
+        self.assertEqual(
+            run(["src/flaggems_vllm/runtime/backend/_hygon/ops/persistent_topk.py"]),
+            ["hygon"],
+        )
+        # Multiple vendor-only files run only those vendors.
+        self.assertEqual(
+            run(
+                [
+                    "src/flaggems_vllm/runtime/backend/_hygon/ops/a.py",
+                    "src/flaggems_vllm/runtime/backend/_metax/ops/b.py",
+                ]
+            ),
+            ["hygon", "metax"],
+        )
+        # Unknown/unconfigured vendor-only file does not fall back to all defaults.
+        self.assertEqual(
+            run(["src/flaggems_vllm/runtime/backend/_enflame/ops/a.py"]),
+            [],
+        )
+        # Touching tests or shared code runs all default platforms.
+        self.assertEqual(
+            run(
+                [
+                    "src/flaggems_vllm/runtime/backend/_hygon/ops/persistent_topk.py",
+                    "tests/test_persistent_topk.py",
+                ]
+            ),
+            ["hygon", "metax", "nvidia"],
+        )
+        self.assertEqual(
+            run(["src/flaggems_vllm/ops/grouped_topk.py"]),
+            ["hygon", "metax", "nvidia"],
+        )
+        self.assertEqual(
+            run(["src/flaggems_vllm/runtime/backend/__init__.py"]),
+            ["hygon", "metax", "nvidia"],
+        )
+        # Explicit vendor/* label narrows selection to the labeled platform(s).
+        self.assertEqual(
+            run(["src/flaggems_vllm/ops/grouped_topk.py"], labels=["vendor/Hygon"]),
+            ["hygon"],
+        )
+        self.assertEqual(
+            run(
+                ["src/flaggems_vllm/runtime/backend/_hygon/ops/a.py"],
+                labels=["vendor/NVIDIA"],
+            ),
+            ["hygon", "nvidia"],
+        )
+        # Unrelated non-vendor label does not suppress defaults.
+        self.assertEqual(
+            run(
+                ["src/flaggems_vllm/ops/grouped_topk.py"], labels=["ops", "size/Small"]
+            ),
+            ["hygon", "metax", "nvidia"],
+        )
+        # ci/all-vendors still selects all enabled defaults plus non-NVIDIA platforms.
+        self.assertEqual(
+            run(
+                ["src/flaggems_vllm/runtime/backend/_hygon/ops/a.py"],
+                all_enabled=True,
+            ),
+            ["hygon", "metax", "nvidia"],
+        )
+
     def test_non_boolean_run_by_default_is_rejected(self):
         path = self.write_config(
             """

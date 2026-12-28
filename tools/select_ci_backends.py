@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,14 @@ REQUIRED_FIELDS = (
     "container_image",
     "gpu_check_script",
 )
+_VENDOR_DIR_RE = re.compile(r"^src/flaggems_vllm/runtime/backend/_[^_][^/]*/")
+
+
+def _is_backend_only_change(changed_files: set[str]) -> bool:
+    """Return True when every changed file lives under a vendor backend dir."""
+    return bool(changed_files) and all(
+        _VENDOR_DIR_RE.match(path) for path in changed_files
+    )
 
 
 def load_platforms(path: Path) -> dict[str, dict[str, Any]]:
@@ -104,7 +113,12 @@ def select_platforms(
       - its `label` is in `labels` (a manual request);
       - `all_enabled` is set; or
       - `include_defaults` is set and the platform has `run_by_default: true`
-        (the caller sets it only when tests were selected).
+        (the caller sets it only when tests were selected). Default platforms
+        are skipped when an explicit `vendor/*` label matches an enabled
+        platform or when every changed file lives under a vendor backend
+        directory (`runtime/backend/_<vendor>/`), keeping single-backend and
+        manually labeled PRs targeted unless `all_enabled` (`ci/all-vendors`)
+        is also requested.
     NVIDIA platforms are never selected by path or by "all"; they run by label
     or by default. With no request, nothing is selected.
     """
@@ -113,6 +127,17 @@ def select_platforms(
     unknown = only - set(platforms)
     if unknown:
         raise ValueError(f"unknown platforms requested: {', '.join(sorted(unknown))}")
+
+    explicit_label_match = any(
+        entry.get("enabled", True)
+        and bool(entry.get("label"))
+        and entry["label"] in labels
+        for entry in platforms.values()
+    )
+    allow_defaults = include_defaults and (
+        all_enabled
+        or (not explicit_label_match and not _is_backend_only_change(changed_files))
+    )
 
     selected = []
     for name, entry in platforms.items():
@@ -128,7 +153,7 @@ def select_platforms(
             non_nvidia = not entry["backend"].startswith("nvidia")
             by_all = all_enabled and non_nvidia
             by_path = non_nvidia and backend_changed(entry["backend"], changed_files)
-            by_default = include_defaults and entry.get("run_by_default", False)
+            by_default = allow_defaults and entry.get("run_by_default", False)
             if not (by_label or by_all or by_path or by_default):
                 continue
 
