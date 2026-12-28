@@ -85,7 +85,7 @@ def gelu_tanh_and_mul(out: torch.Tensor, input: torch.Tensor) -> None:
     float16, bfloat16 and float32. ``out`` is written in place and None is
     returned, matching ``torch.ops._C.gelu_tanh_and_mul``.
     """
-    logger.debug("GEMS GELU TANH AND MUL")
+    logger.debug("GEMS GELU_TANH_AND_MUL")
     if not isinstance(out, torch.Tensor) or not isinstance(input, torch.Tensor):
         raise TypeError("out and input must be torch.Tensor")
     if input.dim() < 1:
