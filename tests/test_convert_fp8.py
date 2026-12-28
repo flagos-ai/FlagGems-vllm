@@ -95,25 +95,34 @@ def _generator(seed):
 
 
 def _quant_reference(src, scale):
-    ref = utils.to_reference(src).to(torch.float32)
+    # Compute on CPU: NPU has no torch.float8_e4m3fn cast kernel.
+    ref = src.detach().cpu().to(torch.float32)
     # Divide by an explicit float32 tensor: PyTorch CUDA lowers tensor / Python
     # float to reciprocal multiplication, while vLLM's kernel uses IEEE division.
     ratio = ref / _scale_tensor(scale, ref.device)
     ratio = torch.where(torch.isnan(ratio), torch.full_like(ratio, float("nan")), ratio)
     bits = ratio.clamp(-448.0, 448.0).to(FP8_E4M3FN).view(torch.uint8)
-    return torch.where((bits & 0x7F) == 0x7F, torch.full_like(bits, 0x7F), bits)
+    bits = torch.where((bits & 0x7F) == 0x7F, torch.full_like(bits, 0x7F), bits)
+    return bits.to(src.device)
 
 
 def _dequant_reference(bits, dtype, scale):
-    ref_bits = utils.to_reference(bits).contiguous()
+    ref_bits = bits.detach().cpu().contiguous()
     values = ref_bits.view(FP8_E4M3FN).float()
-    return (values * _scale_tensor(scale, values.device)).to(dtype)
+    result = (values * _scale_tensor(scale, values.device)).to(dtype)
+    return result.to(bits.device)
 
 
 def _as_storage(bits, storage_dtype):
     if storage_dtype == torch.uint8:
         return bits
     return bits.view(storage_dtype)
+
+
+def _zeros(shape, dtype):
+    if dtype == FP8_E4M3FN:
+        return torch.zeros(shape, dtype=torch.uint8, device=DEVICE).view(dtype)
+    return torch.zeros(shape, dtype=dtype, device=DEVICE)
 
 
 def _random_float(shape, dtype, generator):
@@ -285,8 +294,8 @@ BAD_DTYPE_PAIRS = [
 @pytest.mark.convert_fp8
 @pytest.mark.parametrize("in_dtype, out_dtype", BAD_DTYPE_PAIRS)
 def test_rejects_unsupported_dtype_pairs(in_dtype, out_dtype):
-    src = torch.zeros(8, dtype=in_dtype, device=DEVICE)
-    dst = torch.zeros(8, dtype=out_dtype, device=DEVICE)
+    src = _zeros(8, in_dtype)
+    dst = _zeros(8, out_dtype)
     with pytest.raises(NotImplementedError, match="supports float16/bfloat16/float32"):
         flaggems_vllm.convert_fp8(dst, src)
 
