@@ -19,6 +19,12 @@ int32 word are packed into bits [0, 16) and odd-indexed fields into [16, 32).
 Packing with masks and shifts removes the per-field loop used by the generic
 kernel. Programs stride over blocks persistently to amortize block launch
 overhead on large weight matrices.
+
+Autotune exemption: this Ascend path deliberately uses fixed, shape-derived
+block sizes instead of @libtuner. The 2/4-bit kernel is bandwidth-bound and
+the 3-bit block is capped at 2048 by the 192 KiB unified-buffer limit, so a
+per-shape tuning search adds compile/benchmark overhead without meaningful
+headroom. The generic NVIDIA path keeps its libtuner configuration.
 """
 
 import logging
@@ -40,20 +46,6 @@ logger = logging.getLogger(__name__)
 _BLOCK_4096 = 4096
 _BLOCK_8192 = 8192
 _LARGE_WORDS_THRESHOLD = 1_500_000
-_VECTOR_CORES_CACHE = {}
-
-
-def _get_vector_core_num(device) -> int:
-    idx = 0 if device.index is None else int(device.index)
-    cached = _VECTOR_CORES_CACHE.get(idx)
-    if cached is not None:
-        return cached
-    try:
-        _, cores = get_device_core_counts(device)
-    except RuntimeError:
-        return 0
-    _VECTOR_CORES_CACHE[idx] = cores
-    return cores
 
 
 def _select_block_size(num_words: int) -> int:
@@ -111,7 +103,10 @@ def gptq_shuffle(q_weight: torch.Tensor, bit: int) -> None:
             num_words = rows * cols
             block_size = _select_block_size(num_words)
             num_chunks = (num_words + block_size - 1) // block_size
-            vector_cores = _get_vector_core_num(device)
+            try:
+                _, vector_cores = get_device_core_counts(device)
+            except RuntimeError:
+                vector_cores = 0
             programs = min(num_chunks, vector_cores) if vector_cores > 0 else num_chunks
             _gptq_shuffle_2_4_ascend_kernel[(programs,)](
                 q_weight,

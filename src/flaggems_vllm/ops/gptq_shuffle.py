@@ -95,8 +95,10 @@ def _gptq_shuffle_3bit_tile(
     qd = (qc >> 26) & 0x3F
     # Mask the shifted-out top bits explicitly: Ascend lowers >> on uint32
     # with sign extension, so unmasked sign fill would corrupt the OR below.
-    qc = ((qc << 4) | ((qb >> 28) & 0xF)) & 0xFFFFFFFF
-    qb = ((qb << 2) | ((qa >> 30) & 0x3)) & 0xFFFFFFFF
+    # Keep the value arithmetic in uint32: 0xFFFFFFFF is an int64 literal in
+    # Triton and would widen the whole 3-bit shuffle to int64.
+    qc = ((qc << 4) | ((qb >> 28) & 0xF)).to(tl.uint32)
+    qb = ((qb << 2) | ((qa >> 30) & 0x3)).to(tl.uint32)
 
     za = _shuffle_3bit_word(qa)
     zb = _shuffle_3bit_word(qb)
