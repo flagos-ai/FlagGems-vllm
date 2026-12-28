@@ -404,7 +404,7 @@ mega_mhc:
     - [v41-flash-shifted, 16, 5120, true]
 
 mega_mhc_shifted:
-  # BW1101 SGLang. The in-layer Mega mHC reference only runs during prefill.
+  # BW1101 in-layer workloads. Decode and prefill can have the same row count.
   shape_desc: "N, H"
   shapes:
     - [1, 5120]
@@ -415,15 +415,21 @@ mega_mhc_shifted:
     - [16, 5120]
     - [24, 5120]
     - [32, 5120]
-    - [113, 5120]
-    - [617, 5120]
-    - [1024, 5120]
   mega_shapes:
     - [16, 5120]
     - [32, 5120]
     - [113, 5120]
     - [617, 5120]
     - [1024, 5120]
+  # Additional prefill rows from the CP8 trace for --level comprehensive.
+  extra_mega_rows: [
+    186, 188, 190, 192, 212, 220, 226, 229, 231, 233, 235, 237,
+    239, 241, 244, 246, 248, 350, 374, 384, 482, 487, 495, 497,
+    500, 504, 602, 604, 606, 608, 613, 615, 619, 621, 623, 625,
+    628, 630, 632, 738, 794, 796, 798, 800, 871, 873, 875, 877,
+    879, 881, 884, 886, 888, 994, 997, 999, 1001, 1003, 1005, 1007,
+    1009, 1012, 1014, 1016, 1018, 1020, 1022,
+  ]
 
 megapreattention:
   shape_desc: "global tokens, TP, hidden, Q heads, KV heads, head_dim, rotary_dim"

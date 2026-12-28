@@ -46,13 +46,8 @@ def shifted_modules():
 
 @pytest.mark.megamhc_shifted
 def test_megamhc_shifted_export(shifted_modules):
-    from flaggems_vllm.runtime.backend._hygon.ops.mhc_shifted_post_pre import (  # noqa: flaggems_vllm_dispatch
-        mhc_shifted_post_pre_sglang,
-    )
-
     api, _, _ = shifted_modules
     assert gems.mega_mhc_shifted is api.mega_mhc_shifted
-    assert mhc_shifted_post_pre_sglang is gems.mega_mhc_shifted
     assert gems.mhc_shifted_post_pre is not gems.mega_mhc_shifted
 
 
@@ -155,70 +150,38 @@ def test_megamhc_shifted_fp32(mega_mhc_shifted, n):
         torch.testing.assert_close(first, second, rtol=0, atol=0)
 
 
+# Include unpadded rows around the graph sizes and overlapping rows in both modes.
+_DECODE_ROWS = [1, 4, 16] if QUICK_MODE else [1, 2, 3, 4, 8, 9, 12, 16, 17, 24, 31, 32]
+_PREFILL_ROWS = (
+    [16, 113, 617]
+    if QUICK_MODE
+    else [16, 17, 32, 33, 113, 127, 128, 129, 232, 256, 257, 512, 617, 1024]
+)
+
+
 @pytest.mark.megamhc_shifted
 @pytest.mark.parametrize(
-    "n",
-    (
-        [8, 16, 128]
-        if QUICK_MODE
-        else [3, 8, 9, 16, 24, 31, 32, 33, 113, 127, 128, 617, 1024]
-    ),
+    "n,mega_boundary",
+    [(n, False) for n in _DECODE_ROWS] + [(n, True) for n in _PREFILL_ROWS],
 )
-@pytest.mark.parametrize("mega_boundary", [False, True], ids=["split", "mega"])
 def test_megamhc_shifted_native_boundary(mega_mhc_shifted, n, mega_boundary):
-    """The same number of rows can use either native rounding contract."""
-    native = pytest.importorskip("sglang.kernels.ops.layernorm.mhc")
-    a = _sglang_inputs(n)
-    x, r = a["x"], a["residual"]
-    pre, post, comb = a["pre_mix"], a["post_layer_mix"], a["comb_res_mix"]
-    fn, scale, base = a["fn"], a["hc_scale"], a["hc_base"]
-    norm = a["norm_weight"]
-    if mega_boundary:
-        backend = native.hcu_mega_mhc_backend()
-        if backend is None:
-            pytest.skip("requires HCU Mega mHC")
-        ref_r, ref_y, triplet = native.mhc_mega_boundary(
-            x,
-            r,
-            pre,
-            post,
-            comb,
-            fn,
-            scale,
-            base,
-            norm,
-            1e-20,
-            1e-6,
-            1e-20,
-            20,
-            fn_packed=backend.mega_mhc_prepare_fn(fn),
-        )
-    else:
-        light = pytest.importorskip("lightop")
-        mhc_post = pytest.importorskip("aiter.ops.mhc").mhc_post
-        envs = pytest.importorskip("sglang.srt.environ").envs
-        ref_r = torch.empty_like(r)
-        mhc_post(ref_r, x, r, post, comb)
-        y = native.hc_combine(ref_r.flatten(1), pre, 4, r.dtype)
-        ref_y = torch.empty_like(y)
-        light.op.rms_norm_opt(ref_y, y, norm, 1e-20)
-        if envs.SGLANG_DSV4_HC_BF16X3_MIN_ROWS.get() <= n <= 65536:
-            parts = light.split_bf16_hc_weight(fn)
-            stats = light.hc_mix_stats_sinkhorn_bf16x3
-        else:
-            parts = light.split_tf32_hc_weight(fn)
-            stats = light.hc_mix_stats_sinkhorn_deepgemm
-        triplet = stats(ref_r.flatten(1), parts, scale, base, 20, 1e-20, 1e-6)
+    """Compare the in-layer outputs with SGLang's native decode or prefill."""
+    from benchmark.test_megamhc_shifted import InLayerReference
 
-    result = mega_mhc_shifted(**a, mega_boundary=mega_boundary)
-    ref_pre, ref_post, ref_comb = triplet
-    assert result[0].dtype == ref_r.dtype
-    assert torch.equal(result[0].view(torch.int16), ref_r.view(torch.int16))
-    torch.testing.assert_close(result[3], ref_y, rtol=1e-2, atol=1e-2)
-    for i, ref in [(1, ref_post.unsqueeze(-1)), (2, ref_comb), (4, ref_pre)]:
-        torch.testing.assert_close(result[i], ref, rtol=1e-4, atol=1e-4)
-    assert result[5].shape == (0, 5120) and result[5].dtype == x.dtype
-    assert all(t.is_contiguous() and t.device == x.device for t in result)
+    args = _sglang_inputs(n)
+    reference = InLayerReference(mega_boundary)
+    reference.prepare(args["fn"])
+    expected = reference(**args, mega_boundary=mega_boundary)
+    actual = mega_mhc_shifted(**args, mega_boundary=mega_boundary)
+    assert len(actual) == len(expected) == 6
+    for out, ref in zip(actual, expected):
+        assert out.is_contiguous() and out.device == ref.device
+        assert out.shape == ref.shape and out.dtype == ref.dtype
+    assert torch.equal(actual[0].view(torch.int16), expected[0].view(torch.int16))
+    torch.testing.assert_close(actual[3], expected[3], rtol=1e-2, atol=1e-2)
+    for i in (1, 2, 4):
+        torch.testing.assert_close(actual[i], expected[i], rtol=1e-4, atol=1e-4)
+    assert actual[5].shape == (0, 5120)
 
 
 @pytest.mark.megamhc_shifted
@@ -512,11 +475,11 @@ def _match_mega_bits(actual, expected):
 
 
 @pytest.mark.megamhc_shifted
-@pytest.mark.parametrize("mega,rows", [(True, (16, 17)), (False, (617, 641))])
+@pytest.mark.parametrize("rows,has_project", [((16, 17), False), ((617, 641), True)])
 def test_megamhc_shifted_cpp_rebind(
-    mega_mhc_shifted, monkeypatch, mega, rows, shifted_modules
+    mega_mhc_shifted, monkeypatch, rows, has_project, shifted_modules
 ):
-    """A hot call must use the live pointers, N, tensor metadata and stream."""
+    """Both prefill schedules must use live pointers, N, metadata and stream."""
     api, _, _host = shifted_modules
 
     if not _host.ENABLED or _host.extension() is None:
@@ -525,19 +488,19 @@ def test_megamhc_shifted_cpp_rebind(
     a, b = (_sglang_inputs(n) for n in rows)
     b["fn"] = torch.nn.Parameter(b["fn"], requires_grad=False)
     b["post_layer_mix"] = b["post_layer_mix"].unsqueeze(-1)
-    first = mega_mhc_shifted(**a, mega_boundary=mega)
+    first = mega_mhc_shifted(**a, mega_boundary=True)
     with monkeypatch.context() as disabled:
         disabled.setattr(_host, "ENABLED", False)
-        expected = mega_mhc_shifted(**b, mega_boundary=mega)
+        expected = mega_mhc_shifted(**b, mega_boundary=True)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        result = mega_mhc_shifted(**b, mega_boundary=mega)
-        again = mega_mhc_shifted(**a, mega_boundary=mega)
+        result = mega_mhc_shifted(**b, mega_boundary=True)
+        again = mega_mhc_shifted(**a, mega_boundary=True)
     torch.cuda.current_stream().wait_stream(stream)
     (plan,) = api._PLANS.values()
     assert plan.submit.calls == 2
-    assert (plan.project is None) == mega
+    assert (plan.project is not None) == has_project
     _match_mega_bits(result, expected)
     _match_mega_bits(again, first)
     for x, y in zip(first[:5], again[:5]):
@@ -553,7 +516,7 @@ def test_megamhc_shifted_cpp_rebind(
         ({"comb_res_mix": a["comb_res_mix"].transpose(1, 2)}, NotImplementedError),
     ):
         with pytest.raises(error):
-            mega_mhc_shifted(**{**a, **changed}, mega_boundary=mega)
+            mega_mhc_shifted(**{**a, **changed}, mega_boundary=True)
     assert plan.submit.calls == 2
 
 

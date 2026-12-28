@@ -12,14 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Launch caching, TLE capabilities and coefficient math shared by Hygon shifted mHC paths."""
+"""Alignment, TLE support and coefficient math shared by Hygon shifted mHC paths."""
 
-import torch
 import triton
 import triton.language as tl
-from triton.runtime import driver
 
-from flaggems_vllm import runtime
 from flaggems_vllm.utils import has_triton_tle
 
 # The wide-row norm uses TLE shared memory. The gfx938 SGLang epilogue
@@ -173,127 +170,3 @@ def _align_bits(tensors):
         if tensor.data_ptr() % 16 == 0:
             bits |= 1 << i
     return bits
-
-
-def _make_template(arg_names, num_args, kwargs, constexprs):
-    """Map every kernel parameter to a call-time source.
-
-    ``(0, i)`` reads positional arg ``i``, ``(1, name)`` reads ``kwargs[name]``
-    and ``(2, value)`` is a constant captured at the first launch (the tuner's
-    META and num_warps/num_stages are baked into the compiled kernel).
-    """
-    template = []
-    for i, name in enumerate(arg_names):
-        if i < num_args:
-            template.append((0, i))
-        elif name in kwargs:
-            template.append((1, name))
-        elif name in constexprs:
-            template.append((2, constexprs[name]))
-        else:
-            return None
-    return template
-
-
-class _FastLauncher:
-    """Launch the already-compiled kernel without LibEntry's per-call key work.
-
-    LibEntry rebuilds a specialization key from every argument on each call and
-    the Hygon key path additionally asks the HIP backend for a per-tensor
-    specialization; for these 15-20 argument kernels that costs 80-150 us, which
-    dwarfs the kernels themselves on decode shapes.  The kernels here are
-    fixed-shape and their tuner config is stable per key, so after the first
-    (tuning) launch the compiled kernel is invoked directly (~6 us).  The
-    fallback is the normal LibEntry path whenever the template cannot be
-    reconstructed.
-    """
-
-    def __init__(self, name, kernel):
-        self.name = name
-        self.kernel = kernel
-        self.cache: dict = {}
-        self.disabled = False
-
-    def __call__(self, scalars, grid, args, kwargs, *, fixed_context=None):
-        if fixed_context is not None:
-            # The SGLang kernels take a validated, fixed set of dtypes.
-            # Tensor arguments precede the optional run-time row count.
-            device, stream = fixed_context
-            tensors = args if isinstance(args[-1], torch.Tensor) else args[:-1]
-            key = (device, scalars, _align_bits(tensors))
-        else:
-            tensors = [arg for arg in args if isinstance(arg, torch.Tensor)]
-            key = (
-                self.name,
-                scalars,
-                _align_bits(tensors),
-                tuple(tensor.dtype for tensor in tensors),
-                runtime.torch_device_fn.current_device(),
-            )
-        entry = self.cache.get(key)
-        if entry is None:
-            if self.disabled:
-                self.kernel[grid](*args, **kwargs)
-                return
-            compiled, constexprs = self.kernel[grid](*args, **kwargs)
-            if fixed_context is not None:
-                # Fixed SGLang kernels have only constexpr kwargs after args.
-                tail = self.kernel.arg_names[len(args) :]
-                template = tuple(kwargs[name] for name in tail)
-            else:
-                template = _make_template(
-                    self.kernel.arg_names, len(args), kwargs, constexprs
-                )
-                if template is None:
-                    self.disabled = True
-                    return
-            if callable(grid):
-                meta = {
-                    **dict(zip(self.kernel.arg_names, args)),
-                    **kwargs,
-                    **constexprs,
-                }
-                resolved = grid(meta)
-            else:
-                resolved = grid
-            full_grid = tuple(resolved) + (1, 1)
-            if len(self.cache) >= 256:
-                self.cache.clear()
-            self.cache[key] = (
-                compiled,
-                template,
-                full_grid,
-            )
-            return
-        compiled, template, full_grid = entry
-        if fixed_context is not None:
-            all_args = args + template
-        else:
-            all_args = []
-            for kind, value in template:
-                if kind == 0:
-                    all_args.append(args[value])
-                elif kind == 1:
-                    all_args.append(kwargs[value])
-                else:
-                    all_args.append(value)
-            stream = driver.active.get_current_stream(
-                driver.active.get_current_device()
-            )
-        enter = triton.knobs.runtime.launch_enter_hook
-        exit_ = triton.knobs.runtime.launch_exit_hook
-        launch_metadata = None
-        if enter is not None:
-            launch_metadata = compiled.launch_metadata(full_grid, stream, *all_args)
-        compiled.run(
-            full_grid[0],
-            full_grid[1],
-            full_grid[2],
-            stream,
-            compiled.function,
-            compiled.packed_metadata,
-            launch_metadata,
-            enter,
-            exit_,
-            *all_args,
-        )
