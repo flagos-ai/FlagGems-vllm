@@ -1168,25 +1168,36 @@ def _mhc_pre_reader_s4(num_tokens, block_m, block_k, hc_hidden_size, target_ctas
     return s
 
 
+_MHC_PRE_PACKED_READER_CONFIGS = [
+    triton.Config({"BLOCK_M": 32, "BLOCK_K": 32}, num_warps=4, num_stages=2),
+    triton.Config({"BLOCK_M": 32, "BLOCK_K": 32}, num_warps=4, num_stages=3),
+    triton.Config({"BLOCK_M": 64, "BLOCK_K": 32}, num_warps=4, num_stages=2),
+    triton.Config({"BLOCK_M": 64, "BLOCK_K": 32}, num_warps=4, num_stages=3),
+    triton.Config({"BLOCK_M": 64, "BLOCK_K": 32}, num_warps=8, num_stages=3),
+    triton.Config({"BLOCK_M": 64, "BLOCK_K": 64}, num_warps=4, num_stages=2),
+    triton.Config({"BLOCK_M": 64, "BLOCK_K": 64}, num_warps=8, num_stages=2),
+    triton.Config({"BLOCK_M": 128, "BLOCK_K": 32}, num_warps=4, num_stages=3),
+    triton.Config({"BLOCK_M": 128, "BLOCK_K": 64}, num_warps=8, num_stages=2),
+    triton.Config({"BLOCK_M": 128, "BLOCK_K": 128}, num_warps=8, num_stages=2),
+    triton.Config({"BLOCK_M": 32, "BLOCK_K": 64}, num_warps=4, num_stages=2),
+    triton.Config({"BLOCK_M": 32, "BLOCK_K": 64}, num_warps=8, num_stages=3),
+    triton.Config({"BLOCK_M": 32, "BLOCK_K": 128}, num_warps=8, num_stages=2),
+    triton.Config({"BLOCK_M": 16, "BLOCK_K": 64}, num_warps=4, num_stages=2),
+    triton.Config({"BLOCK_M": 16, "BLOCK_K": 128}, num_warps=4, num_stages=2),
+    triton.Config({"BLOCK_M": 16, "BLOCK_K": 128}, num_warps=8, num_stages=3),
+]
+if _VENDOR == "iluvatar":
+    # FlagTree >= 57fc27467 UpdateAsyncWaitCount overcounts SME G2S ops on
+    # warps excluded from partial tiles when num_stages >= 3 (g2scnt > 0),
+    # leaving loads in flight across the barrier. Keep num_stages <= 2 so
+    # async_wait always drains G2S (g2scnt(0)).
+    _MHC_PRE_PACKED_READER_CONFIGS = [
+        cfg for cfg in _MHC_PRE_PACKED_READER_CONFIGS if cfg.num_stages <= 2
+    ]
+
+
 @triton.autotune(
-    configs=[
-        triton.Config({"BLOCK_M": 32, "BLOCK_K": 32}, num_warps=4, num_stages=2),
-        triton.Config({"BLOCK_M": 32, "BLOCK_K": 32}, num_warps=4, num_stages=3),
-        triton.Config({"BLOCK_M": 64, "BLOCK_K": 32}, num_warps=4, num_stages=2),
-        triton.Config({"BLOCK_M": 64, "BLOCK_K": 32}, num_warps=4, num_stages=3),
-        triton.Config({"BLOCK_M": 64, "BLOCK_K": 32}, num_warps=8, num_stages=3),
-        triton.Config({"BLOCK_M": 64, "BLOCK_K": 64}, num_warps=4, num_stages=2),
-        triton.Config({"BLOCK_M": 64, "BLOCK_K": 64}, num_warps=8, num_stages=2),
-        triton.Config({"BLOCK_M": 128, "BLOCK_K": 32}, num_warps=4, num_stages=3),
-        triton.Config({"BLOCK_M": 128, "BLOCK_K": 64}, num_warps=8, num_stages=2),
-        triton.Config({"BLOCK_M": 128, "BLOCK_K": 128}, num_warps=8, num_stages=2),
-        triton.Config({"BLOCK_M": 32, "BLOCK_K": 64}, num_warps=4, num_stages=2),
-        triton.Config({"BLOCK_M": 32, "BLOCK_K": 64}, num_warps=8, num_stages=3),
-        triton.Config({"BLOCK_M": 32, "BLOCK_K": 128}, num_warps=8, num_stages=2),
-        triton.Config({"BLOCK_M": 16, "BLOCK_K": 64}, num_warps=4, num_stages=2),
-        triton.Config({"BLOCK_M": 16, "BLOCK_K": 128}, num_warps=4, num_stages=2),
-        triton.Config({"BLOCK_M": 16, "BLOCK_K": 128}, num_warps=8, num_stages=3),
-    ],
+    configs=_MHC_PRE_PACKED_READER_CONFIGS,
     key=["M", "stride_am"],
 )
 @triton.jit
