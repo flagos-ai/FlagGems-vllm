@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import importlib
-
 import pytest
 import torch
 
@@ -22,9 +20,6 @@ from baseline import gather_and_maybe_dequant_cache as baseline
 
 from . import accuracy_utils as utils
 
-_GATHER_MODULE = importlib.import_module(
-    "flaggems_vllm.ops.gather_and_maybe_dequant_cache"
-)
 device = flaggems_vllm.device
 vendor_name = flaggems_vllm.vendor_name
 _SKIP_REASON = "gather_and_maybe_dequant_cache is currently NVIDIA-only"
@@ -234,7 +229,11 @@ def test_fp8_all_byte_patterns_bitwise(kv_cache_dtype, dtype):
 def test_fp8_e4m3_software_decode_all_byte_patterns(dtype, monkeypatch):
     if not _HAS_NATIVE:
         pytest.skip("vLLM native op is required as the FP8 truth table reference")
-    monkeypatch.setattr(_GATHER_MODULE, "_use_native_e4m3", lambda device: False)
+    monkeypatch.setitem(
+        flaggems_vllm.gather_and_maybe_dequant_cache.__globals__,
+        "_use_native_e4m3",
+        lambda device: False,
+    )
     entry_size = 576
     rows = torch.arange(256, dtype=torch.uint8, device=device)[:, None, None]
     src = rows.expand(256, 1, entry_size).contiguous()
