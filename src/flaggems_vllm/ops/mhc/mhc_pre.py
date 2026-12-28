@@ -1189,10 +1189,16 @@ _MHC_PRE_PACKED_READER_CONFIGS = [
 if _VENDOR == "iluvatar":
     # FlagTree >= 57fc27467 UpdateAsyncWaitCount overcounts SME G2S ops on
     # warps excluded from partial tiles when num_stages >= 3 (g2scnt > 0),
-    # leaving loads in flight across the barrier. Keep num_stages <= 2 so
-    # async_wait always drains G2S (g2scnt(0)).
+    # leaving loads in flight across the barrier. Keep all num_stages <= 2
+    # configs (always g2scnt(0)) plus balanced num_stages >= 3 configs whose
+    # A and B tiles cover the exact same active warps and wait count.
     _MHC_PRE_PACKED_READER_CONFIGS = [
         cfg for cfg in _MHC_PRE_PACKED_READER_CONFIGS if cfg.num_stages <= 2
+    ] + [
+        triton.Config({"BLOCK_M": 32, "BLOCK_K": 32}, num_warps=4, num_stages=3),
+        triton.Config({"BLOCK_M": 32, "BLOCK_K": 32}, num_warps=4, num_stages=4),
+        triton.Config({"BLOCK_M": 32, "BLOCK_K": 64}, num_warps=4, num_stages=3),
+        triton.Config({"BLOCK_M": 64, "BLOCK_K": 32}, num_warps=2, num_stages=4),
     ]
 
 
