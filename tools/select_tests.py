@@ -288,6 +288,9 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_metax/ops/flash_mla_fp8_v32.py": [
         "tests/test_flash_mla_with_kvcache.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/_flash_mla_dense_tle.py": [
+        "tests/test_flash_mla.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/_flash_mla_musa_common.py": [
         "tests/test_flash_mla_with_kvcache.py",
     ],
@@ -651,6 +654,9 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     ],
     "src/flaggems_vllm/runtime/backend/_metax/ops/flash_mla_fp8_v32.py": [
         "benchmark/test_flash_mla_with_kvcache.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/_flash_mla_dense_tle.py": [
+        "benchmark/test_flash_mla.py",
     ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/_flash_mla_musa_common.py": [
         "benchmark/test_flash_mla_with_kvcache.py",
