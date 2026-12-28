@@ -34,7 +34,8 @@ def v2_apply_penalties(
     matrices with contiguous columns. Integer token metadata uses the same
     flattened request/position convention as vLLM's V2 batch. For draft rows,
     prior draft tokens contribute to output counts only for that row. Counts,
-    masks and metadata are read-only. All operands are on the same Ascend
-    device. Empty logits need no launch.
+    masks and metadata are read-only. All operands are on the same supported
+    device. Empty logits need no launch. On Kunlunxin, invoke this outside
+    model graph capture.
     """
-    raise NotImplementedError("v2_apply_penalties is supported on Ascend")
+    raise NotImplementedError("v2_apply_penalties requires Ascend or Kunlunxin")

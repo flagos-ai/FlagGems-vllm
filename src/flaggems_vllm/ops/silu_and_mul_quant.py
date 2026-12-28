@@ -318,6 +318,36 @@ def _silu_and_mul_rows_kernel(
 
 
 @triton.jit
+def _silu_and_mul_quant_tile2d_kernel(
+    x_ptr,
+    out_ptr,
+    scale_ptr,
+    D,
+    BLOCK: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    """One 2-D tile of rows per program, for narrow rows without a row loop.
+
+    On the 910B the 1-D narrow row loop keeps only 256 lanes busy per step,
+    while a ``[ROWS, BLOCK]`` tile compiles to one vector op over ``ROWS *
+    BLOCK`` elements.  ``BLOCK`` must equal ``D`` so no column mask is needed;
+    the backend selects this kernel only for matched shapes and storage format
+    through :func:`set_tile2d_plan`, and the generic kernel remains the
+    fallback for every other shape.
+    """
+    pid = tl.program_id(0)
+    rows = pid * ROWS + tl.arange(0, ROWS)
+    cols = tl.arange(0, BLOCK)
+    inv = 1.0 / tl.load(scale_ptr)
+    off = rows[:, None] * (2 * D) + cols[None, :]
+    fa = tl.load(x_ptr + off).to(tl.float32)
+    fb = tl.load(x_ptr + off + D).to(tl.float32)
+    y = fa / (1.0 + tl.exp2(-1.4426950408889634 * fa)) * fb * inv
+    val = _quant_int8_sat(y)
+    tl.store(out_ptr + rows[:, None] * D + cols[None, :], val)
+
+
+@triton.jit
 def _silu_and_mul_scaled_kernel(
     x_ptr,
     out_ptr,
@@ -452,6 +482,8 @@ _CONFIG_PROVIDER = None
 _VENDOR_PLAN = []
 _ROWS_PLAN = None
 _ROWS_RUN = {}
+_TILE2D_PLAN = None
+_TILE2D_RUN = {}
 
 
 def set_fp8_mode(modes):
@@ -718,6 +750,27 @@ def set_rows_plan(plan):
     _ROWS_RUN.clear()
 
 
+def set_tile2d_plan(plan):
+    """Install a 2-D narrow-row tile plan for this backend, ``None`` to disable.
+
+    ``plan`` is ``(rows, block, warps, fmt)``: each program handles a
+    ``[rows, block]`` tile, every row is ``block`` elements wide with no tail
+    (so the plan only applies when ``d == block`` and ``m`` divides by
+    ``rows``), and ``fmt`` is the storage format the tile was tuned for (a fmt
+    id or a tuple of accepted ids).  The plan applies only when the shape and
+    the storage format both match; everything else keeps using the generic
+    heuristic or the row walking plan.  Installing a plan drops the cached
+    launchers so subsequent calls pick up the new tile.
+    """
+    global _TILE2D_PLAN
+    _TILE2D_PLAN = None if plan is None else tuple(plan)
+    _LAUNCH.clear()
+    _RUN.clear()
+    _CALL.clear()
+    _ROWS_RUN.clear()
+    _TILE2D_RUN.clear()
+
+
 def _plan_rows(m, d, out_dtype):
     plan = _ROWS_PLAN
     if not plan:
@@ -743,6 +796,19 @@ def _plan_rows(m, d, out_dtype):
         return None
     fast8 = 1 if (_cann_libdevice is not None and fmt == 7) else 0
     return (rows, full, d // full, half, fmt, limit, warps, stages, fast8)
+
+
+def _plan_tile2d(m, d, out_dtype):
+    plan = _TILE2D_PLAN
+    if not plan:
+        return None
+    rows, block, warps, want = plan[:4]
+    if rows < 1 or block <= 0 or d != block or m % rows:
+        return None
+    fmt, _limit = _fp8_fmt(out_dtype)
+    if fmt not in (want if isinstance(want, tuple) else (want,)):
+        return None
+    return (rows, block, warps, fmt)
 
 
 def silu_and_mul_quant(x, scale, out=None):
@@ -804,6 +870,10 @@ def silu_and_mul_quant(x, scale, out=None):
         out = torch.empty(x_c.shape[:-1] + (d,), dtype=default_dtype, device=x_c.device)
     elif not out.is_contiguous():
         out = out.contiguous()
+
+    tile2d_plan = _plan_tile2d(m, d, out.dtype)
+    if tile2d_plan is not None:
+        return _run_tile2d(x_c, out, scale, m, d, tile2d_plan)
 
     rows_plan = _plan_rows(m, d, out.dtype)
     if rows_plan is not None:
@@ -881,6 +951,30 @@ def _run_rows(x, out, scale, m, d, plan):
             )
 
         _ROWS_RUN[key] = launch
+    launch(x, out, scale, d)
+    return out
+
+
+def _run_tile2d(x, out, scale, m, d, plan):
+    """Launch the narrow-row 2-D tile kernel."""
+    rows, block, warps, fmt = plan
+    key = (m, d, x.dtype, out.dtype, x.device.index)
+    launch = _TILE2D_RUN.get(key)
+    if launch is None:
+        grid = (m // rows,)
+
+        def launch(xs, os_, ss, dd, _grid=grid, _p=plan):
+            _silu_and_mul_quant_tile2d_kernel[_grid](
+                xs.view(-1, 2 * dd),
+                os_.view(-1, dd),
+                ss,
+                dd,
+                _p[1],
+                _p[0],
+                num_warps=_p[2],
+            )
+
+        _TILE2D_RUN[key] = launch
     launch(x, out, scale, d)
     return out
 

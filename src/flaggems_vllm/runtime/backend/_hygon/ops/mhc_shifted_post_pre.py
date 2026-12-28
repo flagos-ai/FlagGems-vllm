@@ -58,11 +58,14 @@ The post fma chain, the collapse weighting and the coefficient arithmetic are
 copied verbatim from ``mhc_post`` and ``_mhc_shifted_coeff_kernel``: the post
 output has to stay bitwise equal to ``mhc_post``.
 
-This module is intentionally *not* re-exported from ``_hygon.ops.__init__``:
-``SpecOpRegistrar`` would then replace the public operator with this private
-launcher.  ``flaggems_vllm.ops.mhc.mhc_shifted_post_pre`` imports it lazily.
+The public ``mhc_shifted_post_pre`` entry point below is re-exported from
+``_hygon.ops.__init__`` so ``SpecOpRegistrar`` installs it as the Hygon override
+for ``flaggems_vllm.mhc_shifted_post_pre``.  It shares argument validation and
+fallback with the generic operator and runs ``mhc_shifted_post_pre_hygon`` for
+the ``hc == 4`` path.
 """
 
+import logging
 import weakref
 
 import torch
@@ -71,7 +74,11 @@ import triton.language as tl
 from triton.runtime import driver
 
 from flaggems_vllm import runtime
+from flaggems_vllm.ops.mhc.mhc_shifted_post_pre import _run_mhc_shifted_post_pre
 from flaggems_vllm.utils import has_triton_tle, libentry, libtuner
+
+logger = logging.getLogger(__name__)
+
 
 # The hcu backend whitelists exactly these TLE primitives: cumsum, gpu.alloc,
 # gpu.copy, gpu.local_ptr and extract_tile.  The wide-row norm below uses the
@@ -1831,4 +1838,54 @@ def _mhc_shifted_post_pre_staged(
     return residual_cur, post_mix, comb_mix, layer_input, next_pre, aux
 
 
-__all__ = ["mhc_shifted_post_pre_hygon"]
+def mhc_shifted_post_pre(
+    x,
+    residual,
+    post_layer_mix,
+    comb_res_mix,
+    fn,
+    hc_scale,
+    hc_base,
+    rms_eps,
+    hc_pre_eps,
+    hc_sinkhorn_eps,
+    hc_post_mult_value,
+    sinkhorn_repeat,
+    pre_mix=None,
+    norm_weight=None,
+    norm_eps=1e-6,
+    capture_aux=False,
+    *,
+    stream=None,
+    reduce_results=False,
+):
+    """Registered Hygon entry point for ``flaggems_vllm.mhc_shifted_post_pre``.
+
+    Shares validation, empty-batch handling and the non-``hc == 4`` generic
+    fallback with the generic operator; ``hc == 4`` runs the Hygon boundary.
+    """
+    logger.debug("GEMS_HYGON MHC_SHIFTED_POST_PRE")
+    return _run_mhc_shifted_post_pre(
+        mhc_shifted_post_pre_hygon,
+        x,
+        residual,
+        post_layer_mix,
+        comb_res_mix,
+        fn,
+        hc_scale,
+        hc_base,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        pre_mix,
+        norm_weight,
+        norm_eps,
+        capture_aux,
+        stream=stream,
+        reduce_results=reduce_results,
+    )
+
+
+__all__ = ["mhc_shifted_post_pre", "mhc_shifted_post_pre_hygon"]

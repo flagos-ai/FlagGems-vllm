@@ -33,8 +33,14 @@ except ImportError:
 
 
 @pytest.mark.dgeglu
-@pytest.mark.skipif(not TE_AVAILABLE, reason="TransformerEngine not installed")
-@pytest.mark.skipif(TE_OP is None, reason="'dgeglu' not found in TransformerEngine")
+@pytest.mark.skipif(
+    not TE_AVAILABLE and flaggems_vllm.vendor_name != "enflame",
+    reason="TransformerEngine not installed",
+)
+@pytest.mark.skipif(
+    TE_OP is None and flaggems_vllm.vendor_name != "enflame",
+    reason="'dgeglu' not found in TransformerEngine",
+)
 def test_dgeglu():
     bench = base.TexGluBackwardBenchmark(
         op_name="dgeglu",

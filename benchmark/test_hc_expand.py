@@ -23,6 +23,8 @@ if flaggems_vllm.vendor_name == "ascend":
     PERFORMANCE_BASELINE = torch_reference
 else:
     PERFORMANCE_BASELINE = native()
+if flaggems_vllm.vendor_name == "enflame" and PERFORMANCE_BASELINE is None:
+    PERFORMANCE_BASELINE = torch_reference
 
 pytestmark = [
     pytest.mark.hc_expand,

@@ -1,24 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 FlagOS Contributors
-"""Native vLLM KDA RecoverSSM speculative-verify workloads and signatures.
+"""NV baseline contract for KDA RecoverSSM speculative-verify workloads."""
 
-Hygon vLLM 0.28.1+dtk2604 and MetaX 0.29 ship the same ``recoverssm.py``
-as upstream v0.28.1rc0 and v0.29.0. Their verify kernel and the Moore Threads
-0.32 verify kernel write ``correction_cache`` and ``kg_cache`` by physical
-checkpoint block. Upstream v0.33.0 and v0.34.0 write ``records`` by speculative
-batch row. Tests and benchmarks select the layout from the installed signature.
-"""
-
-import importlib.util
+import importlib
 import inspect
 import math
-import sys
-from contextlib import nullcontext
 from functools import lru_cache
-from pathlib import Path
 from types import SimpleNamespace
 from typing import NamedTuple, Optional
-from unittest.mock import patch
 
 import torch
 
@@ -27,56 +16,35 @@ DTYPES = [torch.float16, torch.bfloat16]
 IS_INPLACE = False
 INPUT_SEED = 20261118
 NULL_BLOCK_ID = 0  # vLLM's reserved block for requests without a checkpoint.
+NATIVE_UNAVAILABLE_REASON = None
 
 
 @lru_cache(maxsize=1)
 def _native_module():
-    from vllm.platforms import current_platform
-
-    if current_platform.device_type == "npu":
-        return importlib.import_module("vllm_ascend.ops.triton.kda.recoverssm")
-
-    if type(current_platform).__module__.split(".")[0] == "vllm_metax":
-        import vllm
-
-        # Importing kimi_k3 as a package pulls in the model and registers
-        # mcoplib schemas that can already exist in the pytest process.
-        path = Path(vllm.__path__[0]) / "models/kimi_k3/nvidia/ops/recoverssm.py"
-        name = "_fgv_metax_native_kda_recoverssm"
-        spec = importlib.util.spec_from_file_location(name, path)
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module
-        try:
-            spec.loader.exec_module(module)
-        except BaseException:
-            del sys.modules[name]
-            raise
-        return module
-
-    capability_probe = nullcontext()
-    if hasattr(type(current_platform), "is_ppu") and current_platform.is_ppu():
-        from vllm.platforms.interface import DeviceCapability
-
-        @classmethod
-        def get_device_capability(cls, device_id=0):
-            major, minor = torch.cuda.get_device_capability(device_id)
-            return DeviceCapability(major=major, minor=minor)
-
-        # Kimi K3 probes device capability while importing the model on PPU.
-        capability_probe = patch.object(
-            type(current_platform), "get_device_capability", get_device_capability
-        )
-
-    with capability_probe:
-        return importlib.import_module("vllm.models.kimi_k3.nvidia.ops.recoverssm")
+    return importlib.import_module("vllm.models.kimi_k3.nvidia.ops.recoverssm")
 
 
 def native():
-    return _native_module().kda_recoverssm_verify
+    """Resolve the NV vLLM native callable, or return None with the reason."""
+    global NATIVE_UNAVAILABLE_REASON
+
+    try:
+        op = _native_module().kda_recoverssm_verify
+    except Exception as exc:
+        NATIVE_UNAVAILABLE_REASON = f"{type(exc).__name__}: {exc}"
+        return None
+    if not callable(op):
+        NATIVE_UNAVAILABLE_REASON = "native kda_recoverssm_verify is not callable"
+        return None
+    NATIVE_UNAVAILABLE_REASON = None
+    return op
 
 
 def _uses_block_cache():
-    params = inspect.signature(native()).parameters
+    op = native()
+    if op is None:
+        return False
+    params = inspect.signature(op).parameters
     if "records" in params:
         return False
     if {"correction_cache", "kg_cache"} <= params.keys():
@@ -89,14 +57,15 @@ def _record_kwargs(inputs, *, for_native):
     heads, key_dim = k.shape[2:]
     batch = inputs["state_indices"].numel()
     window = inputs["spec_query_len"]
-    if for_native and _uses_block_cache():
+    native_op = native() if for_native else None
+    if native_op is not None and _uses_block_cache():
         rows = inputs["checkpoint_state"].shape[0]
         shape = (rows, heads, window)
         return dict(
             correction_cache=v.new_empty((*shape, v.shape[-1]), dtype=torch.float32),
             kg_cache=k.new_empty((*shape, 2 * key_dim)),
         )
-    if for_native:
+    if native_op is not None:
         records = _native_module().KDARecoverSSMRecords.allocate(
             batch, heads, window, key_dim, k.dtype, k.device
         )

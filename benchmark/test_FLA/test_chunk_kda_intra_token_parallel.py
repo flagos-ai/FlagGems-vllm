@@ -12,7 +12,7 @@ import torch
 from benchmark.base import Benchmark
 from benchmark.conftest import Config, update_result
 from flaggems_vllm.ops.FLA import chunk_kda_fwd_intra_token_parallel
-from tests.test_FLA.test_chunk_kda_intra_token_parallel import TOLERANCES
+from tests.test_FLA.test_chunk_kda_intra_token_parallel import TOLERANCES, _reference
 
 spec = importlib.util.spec_from_file_location(
     "kda_intra_workload",
@@ -58,7 +58,7 @@ class ChunkKDAIntraTokenBenchmark(Benchmark):
         self.native_reason = (
             "native timing disabled by --metrics" if gems_only else None
         )
-        if not gems_only:
+        if not gems_only and not Config.query:
             try:
                 self.native_op = workload.native()
                 self.native_reason = workload.NATIVE_UNAVAILABLE_REASON
@@ -81,6 +81,19 @@ class ChunkKDAIntraTokenBenchmark(Benchmark):
             args, kwargs = workload.build_inputs(binding, dtype, self.device)
             self.baseline_key = workload.key_shape(binding)
             self.row_native_reason = self.native_reason
+            # This Kimi port autotunes BH=1, launching B*T*HV programs.
+            # A rejected NPU grid poisons later device events in this process.
+            if (
+                args[0].device.type == "npu"
+                and getattr(self.native_op, "__module__", "").startswith(
+                    "vllm.models.kimi_k3."
+                )
+                and batch * sum(lengths) * heads > 65535
+            ):
+                self.row_native_reason = (
+                    "Kimi K3 BH=1 grid exceeds the NPU coreDim limit"
+                )
+            self.lengths = lengths if len(lengths) > 1 else lengths * batch
             yield (*args, kwargs)
             if self.row_native_reason:
                 misses.append(
@@ -104,18 +117,31 @@ class ChunkKDAIntraTokenBenchmark(Benchmark):
     def get_latency(self, op, *args, **kwargs):
         if op is not self.torch_op:
             return super().get_latency(op, *args, **kwargs)
-        if self.native_op is None:
+        if self.native_op is None or self.row_native_reason:
             return None
 
-        expected_args = (*args[:4], args[4].clone(), args[5].clone(), *args[6:])
-        self.gems_op(*expected_args, **kwargs)
+        expected = _reference(
+            args[:6],
+            self.lengths,
+            kwargs["cu_seqlens"] is not None,
+            kwargs["chunk_size"],
+            kwargs["sub_chunk_size"],
+            args[6],
+        )[:2]
+        native_args = (*(x.clone() for x in args[:6]), *args[6:])
+        native_kwargs = dict(kwargs)
+        if kwargs["cu_seqlens"] is not None:
+            native_kwargs["cu_seqlens"] = kwargs["cu_seqlens"].clone()
         try:
-            native_args = (*args[:4], args[4].clone(), args[5].clone(), *args[6:])
-            self.native_op(*native_args, **kwargs)
-            for got, want in zip(native_args[4:6], expected_args[4:6]):
-                rtol, atol = TOLERANCES[want.dtype]
-                torch.testing.assert_close(got, want, rtol=rtol, atol=atol)
-            latency = super().get_latency(self.native_op, *native_args, **kwargs)
+            self.native_op(*native_args, **native_kwargs)
+            for got, want in zip(native_args[4:6], expected):
+                rtol, atol = TOLERANCES[got.dtype]
+                torch.testing.assert_close(
+                    got.cpu(), want.to(got.dtype), rtol=rtol, atol=atol
+                )
+            torch.testing.assert_close(native_args[:4], args[:4], rtol=0, atol=0)
+            torch.testing.assert_close(native_kwargs, kwargs, rtol=0, atol=0)
+            latency = super().get_latency(self.native_op, *native_args, **native_kwargs)
             if not math.isfinite(latency) or latency <= 0:
                 raise ValueError(f"invalid native latency: {latency}")
         except Exception as error:

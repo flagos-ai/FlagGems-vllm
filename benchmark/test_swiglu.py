@@ -43,6 +43,18 @@ except ImportError:
     GEMS_OP = None
 
 
+def _torch_swiglu_forward(input_tensor, quantizer=None):
+    x1, x2 = input_tensor.chunk(2, dim=-1)
+    return torch.nn.functional.silu(x1) * x2
+
+
+if flaggems_vllm.vendor_name == "enflame" and not TE_AVAILABLE:
+    # TransformerEngine is absent on GCU; fall back to the eager torch reference.
+    TE_OP = _torch_swiglu_forward
+    TE_AVAILABLE = True
+    GEMS_OP = getattr(flaggems_vllm, "swiglu", None)
+
+
 @pytest.mark.swiglu
 def test_swiglu():
     if TE_AVAILABLE and TE_OP is not None and GEMS_OP is not None:

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from typing import Tuple
 
 import torch
@@ -19,6 +20,8 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.runtime import torch_device_fn
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit(do_not_specialize=["eps"])
@@ -69,6 +72,7 @@ def fused_q_kv_rmsnorm(
     kv_weight: torch.Tensor,
     eps: float,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    logger.debug("GEMS FUSED_Q_KV_RMSNORM")
     assert qr.ndim == 2 and kv.ndim == 2
     assert qr.shape[0] == kv.shape[0]
     assert qr.stride(-1) == 1 and kv.stride(-1) == 1

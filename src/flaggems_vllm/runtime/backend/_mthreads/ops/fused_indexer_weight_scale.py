@@ -61,7 +61,8 @@ def dense_indexer_weight_scale_kernel(
     BLOCK: tl.constexpr,
     FULL_BLOCKS: tl.constexpr,
 ):
-    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    # Only the bounded dense path (at most 8192 elements) uses this kernel.
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = True if FULL_BLOCKS else offsets < total
     weights = tl.load(weights_ptr + offsets, mask=mask, other=0)
     query_scale = tl.load(query_scale_ptr + offsets, mask=mask, other=0)

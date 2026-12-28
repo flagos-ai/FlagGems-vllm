@@ -321,7 +321,7 @@ class FusedMarlinMoEW8A16FP8Benchmark(base.Benchmark):
 
     def __init__(self, op_name, torch_op, dtypes):
         super().__init__(op_name=op_name, torch_op=torch_op, dtypes=dtypes)
-        if not HAS_REQUIRED_VLLM:
+        if not HAS_REQUIRED_VLLM or flaggems_vllm.vendor_name == "enflame":
             # Without the vLLM baseline, time the FlagGems kernel only.
             self.metrics = ["latency"]
         self._weight_cache = {}
@@ -457,7 +457,7 @@ class FusedMarlinMoEW8A16FP8Benchmark(base.Benchmark):
         )
         w1_q_fp8, w1_scale_fp8 = _quantize_per_expert_fp8(w1_fp)
         w2_q_fp8, w2_scale_fp8 = _quantize_per_expert_fp8(w2_fp)
-        if not HAS_REQUIRED_VLLM:
+        if not HAS_REQUIRED_VLLM or flaggems_vllm.vendor_name == "enflame":
             # Latency-only run: no baseline weights are needed.
             w1_q_marlin = w1_scale_marlin = w2_q_marlin = w2_scale_marlin = None
         elif flaggems_vllm.vendor_name in ("metax", "mthreads"):
@@ -775,7 +775,8 @@ class _PpuMarlinFP8Benchmark(base.Benchmark):
 
 @pytest.mark.fused_marlin_moe_w8a16
 @pytest.mark.skipif(
-    not SUPPORTED_DEVICE, reason="requires Hopper or a registered FP8 Marlin backend"
+    not SUPPORTED_DEVICE and flaggems_vllm.vendor_name != "enflame",
+    reason="requires Hopper or a registered FP8 Marlin backend",
 )
 def test_fused_marlin_moe_w8a16_fp8():
     """Compare identical E4M3 weights and per-group-128 scales; on Hygon the
@@ -787,7 +788,9 @@ def test_fused_marlin_moe_w8a16_fp8():
         print("required vLLM baseline is unavailable; recording latency only")
     bench = FusedMarlinMoEW8A16FP8Benchmark(
         op_name="fused_marlin_moe_w8a16",
-        torch_op=_vllm_baseline_fp8,
+        torch_op=(
+            None if flaggems_vllm.vendor_name == "enflame" else _vllm_baseline_fp8
+        ),
         dtypes=[torch.bfloat16],
     )
     bench.base_variant = "fp8"

@@ -29,14 +29,12 @@ logger = logging.getLogger(__name__)
 
 _ACTIVE_DEVICE_TYPE = runtime.device.name
 _ACTIVE_ACCELERATOR = _ACTIVE_DEVICE_TYPE not in ("cpu", "meta")
-_IS_METAX = runtime.device.vendor_name == "metax"
-
-# Bound live vectors, rather than rejecting larger groups. Other backends start
-# with a smaller tile and a single conservative launch, not NVIDIA's candidates.
+# Keep a complete group live when it fits the backend's tile budget. Larger
+# groups use the bounded two-pass kernel instead of rejecting the input.
+_WIDE_TILES = runtime.device.vendor_name in ("hygon", "metax")
 _MAX_BLOCK_SIZE = 16384 if runtime.device.vendor_name == "nvidia" else 1024
-_METAX_FP32_PREFILL_MIN_ROWS = 128
-_METAX_FP32_PREFILL_MIN_GROUP_DIM = 2048
-_METAX_FP32_PREFILL_MAX_BLOCK_SIZE = 8192
+if _WIDE_TILES:
+    _MAX_BLOCK_SIZE = 8192
 _CONFIGS = (
     runtime.get_tuned_config("grouped_gemma_rmsnorm")
     if runtime.device.vendor_name == "nvidia"
@@ -184,27 +182,13 @@ def grouped_gemma_rmsnorm(
     output = x.new_empty((n, dim))
     if n == 0:
         return output
-    if runtime.device.vendor_name == "ascend":
-        from flaggems_vllm.runtime.backend._ascend.ops.grouped_gemma_rmsnorm import (
-            _launch_grouped_gemma_rmsnorm,
-        )
-
-        _launch_grouped_gemma_rmsnorm(x, weight, output, eps, num_groups)
-        return output
     x_device = x.device
     group_dim = dim // num_groups
-    row_stride = x.stride(0)
+    # With one row, the row stride is unused. A padded stride can otherwise
+    # prevent vector loads even though the entire row is contiguous.
+    row_stride = dim if n == 1 and _WIDE_TILES else x.stride(0)
     weight_numel = weight.numel()
-    # C550 trials favor larger tiles for FP32 prefill; BF16 did not benefit.
-    max_block_size = _MAX_BLOCK_SIZE
-    if (
-        _IS_METAX
-        and x.dtype == torch.float32
-        and (n >= _METAX_FP32_PREFILL_MIN_ROWS)
-        and (group_dim >= _METAX_FP32_PREFILL_MIN_GROUP_DIM)
-    ):
-        max_block_size = _METAX_FP32_PREFILL_MAX_BLOCK_SIZE
-    block_size = min(triton.next_power_of_2(group_dim), max_block_size)
+    block_size = min(triton.next_power_of_2(group_dim), _MAX_BLOCK_SIZE)
     if runtime.torch_device_fn.current_device() == x_device.index:
         _grouped_gemma_rmsnorm_kernel.run(
             X=x,
