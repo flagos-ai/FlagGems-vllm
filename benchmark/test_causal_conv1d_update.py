@@ -25,7 +25,7 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("triton")
 import flaggems_vllm  # noqa: E402
 
-if flaggems_vllm.vendor_name != "enflame":
+if flaggems_vllm.vendor_name == "ascend":
     pytest.importorskip("torch_npu")
 import torch.nn.functional as F  # noqa: E402
 
@@ -217,9 +217,13 @@ def _causal_conv1d_update_native(
     The AscendC kernel takes vLLM's kernel layouts: ``x`` is
     ``[batch, seqlen, channels]``, ``weight`` is ``[width, channels]`` and
     ``conv_state`` is ``[cache, state_len, channels]``. It marks an unused
-    slot with ``null_block_id`` rather than a ``pad_slot_id`` argument. Every
-    other entry takes the operator layouts directly.
+    slot with ``null_block_id``. The vllm-ascend Python entry also takes
+    ``x`` as ``[batch, seqlen, channels]`` and uses ``pad_slot_id``.
     """
+    if NATIVE_UPDATE_SOURCE == "vllm_ascend.ops.causal_conv1d":
+        return _causal_conv1d_update_vllm_ascend(
+            x, conv_states, weight, bias, cache_indices, state_indices, activation
+        )
     _ = state_indices
     if NATIVE_UPDATE_SOURCE == "fla_npu.ops.ascendc":
         return NATIVE_UPDATE(

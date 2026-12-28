@@ -1948,11 +1948,23 @@ def invoke_fused_moe_triton_kernel(
         and not (use_fp8_w8a8 or use_int8_w8a8 or use_int8_w8a16 or use_int4_w4a16)
     ):
         from flaggems_vllm.runtime.backend._mthreads.moe_tuning import (
+            use_prefill_bf16_tiles,
             use_small_batch_bf16_tiles,
         )
 
-        if use_small_batch_bf16_tiles(
-            A, B, C, top_k, mul_routed_weight, config, _get_device_name(A.device.index)
+        device_name = _get_device_name(A.device.index)
+        if use_prefill_bf16_tiles(
+            A, B, C, top_k, mul_routed_weight, config, device_name
+        ):
+            # Keep the M tile used to align expert rows before this launch.
+            config.update(
+                BLOCK_SIZE_K=32 if C.shape[0] <= 3072 else 64,
+                GROUP_SIZE_M=32,
+                num_warps=16,
+                num_stages=1,
+            )
+        elif use_small_batch_bf16_tiles(
+            A, B, C, top_k, mul_routed_weight, config, device_name
         ):
             config.update(BLOCK_SIZE_K=64, num_stages=1)
             # Down has four routed rows per token. Keep the original operand

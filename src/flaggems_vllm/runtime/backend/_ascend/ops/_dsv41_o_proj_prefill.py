@@ -70,8 +70,7 @@ def prefill_o_proj(o, positions, table, weight, out):
         8,
         cores,
         False,
-        0,
-        0,
+        False,
     )
     gemm_meta = (size, groups, rank, k, *weight.stride(), bm, bn, bk)
     for i in range(chunks):

@@ -142,3 +142,18 @@ per_token_quant_int8:
   - META: {BLOCK_M: 16, VEC_SIZE: 8, ROW_TILES: 1, CONTIGUOUS_ROWS: false, REDUCE_GROUP: 0, QUANT_PARTS: 1}
     num_warps: 2
     num_stages: 1
+
+gemma4_routing_select:
+  - META: {BLOCK_T: 1}
+    num_warps: 1
+    num_stages: 1
+
+gemma4_routing_partial:
+  - META: {}
+    num_warps: 1
+    num_stages: 1
+
+muse_spark_mul_tanh_soft_cap:
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 4
+    num_stages: 1

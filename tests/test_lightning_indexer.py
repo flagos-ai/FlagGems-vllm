@@ -342,8 +342,8 @@ def test_lightning_indexer_ascend_short_rows_are_sorted(
 
 @pytest.mark.lightning_indexer
 @pytest.mark.skipif(
-    not _IS_ASCEND and flaggems_vllm.vendor_name != "enflame",
-    reason="requires an Ascend NPU",
+    flaggems_vllm.vendor_name != "enflame",
+    reason="requires an Enflame GCU",
 )
 def test_lightning_indexer_rejects_unsupported_layout():
     assert callable(_LIGHTNING_INDEXER)

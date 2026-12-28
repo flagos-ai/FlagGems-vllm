@@ -30,6 +30,9 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("triton")
 import flaggems_vllm  # noqa: E402
+
+if flaggems_vllm.vendor_name == "ascend":
+    pytest.importorskip("torch_npu")
 import torch.nn.functional as F  # noqa: E402
 
 from baseline import native_api  # noqa: E402
@@ -49,7 +52,11 @@ _IS_ASCEND = (
     and torch.npu.is_available()
 )
 _IS_HYGON = flaggems_vllm.vendor_name == "hygon" and torch.cuda.is_available()
-_IS_ENFLAME = flaggems_vllm.vendor_name == "enflame"
+
+pytestmark = pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "enflame" and not _IS_ASCEND and not _IS_HYGON,
+    reason="causal_conv1d_update requires an Ascend NPU or Hygon DCU",
+)
 
 device = "npu" if _IS_ASCEND else flaggems_vllm.device
 PAD_SLOT_ID = -1
@@ -139,15 +146,17 @@ def _load_vllm_ascend_ref():
 VLLM_ASCEND_UPDATE = _load_vllm_ascend_ref()
 # Platform-isolated: AscendC/vllm-ascend on Ascend, vLLM's own op elsewhere.
 NATIVE_UPDATE, NATIVE_UPDATE_SOURCE = (
-    native_api.causal_conv1d_update() if _IS_ASCEND or _IS_ENFLAME else (None, None)
+    native_api.causal_conv1d_update()
+    if _IS_ASCEND or flaggems_vllm.vendor_name == "enflame"
+    else (None, None)
 )
 REF_SOURCES = ["torch"] + (["native"] if NATIVE_UPDATE is not None else [])
 
 
 @pytest.mark.causal_conv1d_update
 @pytest.mark.skipif(
-    not (_IS_ASCEND or _IS_ENFLAME),
-    reason="causal_conv1d_update Ascend test requires an Ascend NPU or GCU",
+    not _IS_ASCEND and flaggems_vllm.vendor_name != "enflame",
+    reason="causal_conv1d_update Ascend test requires an Ascend NPU",
 )
 @pytest.mark.parametrize("ref_source", REF_SOURCES)
 @pytest.mark.parametrize("itype", ITYPES)
@@ -227,9 +236,22 @@ def test_causal_conv1d_update_with_batch_gather(
     if ref_source == "native":
         if NATIVE_UPDATE_SOURCE == "fla_npu.ops.ascendc":
             # AscendC kernel layouts: x [batch, seqlen, channels], weight
-            # [width, channels], conv_state [cache, state_len, channels]; an
-            # unused slot is marked by null_block_id, not a pad_slot_id arg.
-            native_states = native_state.transpose(1, 2).contiguous()
+            # [width, channels], conv_state [cache, state_len, channels].
+            # AscendC UPDATE does not recognize PAD_SLOT_ID (-1): a negative
+            # null_block_id disables its null-block check and lets padded rows
+            # index conv_state at -1. Reserve a non-negative dummy slot at the
+            # end and remap PAD_SLOT_ID entries to it (matching vllm-ascend).
+            null_block_id = total_entries
+            native_states = torch.empty(
+                (total_entries + 1, width - 1, dim),
+                device=device,
+                dtype=itype,
+            )
+            native_states[:total_entries].copy_(native_state.transpose(1, 2))
+            native_states[null_block_id].zero_()
+            native_state_indices = padded_state_indices.masked_fill(
+                padded_state_indices == PAD_SLOT_ID, null_block_id
+            )
             try:
                 out_ref = NATIVE_UPDATE(
                     native_x,
@@ -237,12 +259,12 @@ def test_causal_conv1d_update_with_batch_gather(
                     weight.transpose(0, 1).contiguous(),
                     bias,
                     activation=activation,
-                    conv_state_indices=padded_state_indices,
-                    null_block_id=PAD_SLOT_ID,
+                    conv_state_indices=native_state_indices,
+                    null_block_id=null_block_id,
                 ).transpose(1, 2)[:batch_size]
             except RuntimeError as exc:
                 pytest.skip(f"vendor causal_conv1d rejects this case: {exc}")
-            native_state = native_states.transpose(1, 2)
+            native_state = native_states[:total_entries].transpose(1, 2)
         elif flaggems_vllm.vendor_name == "enflame":
             # vLLM's Triton update expects x as (batch, dim, seqlen) and skips
             # padded entries equal to null_block_id.

@@ -27,6 +27,9 @@ from flaggems_vllm.runtime.backend._thead.FLA.fused_sigmoid_gating_delta_rule_up
 from flaggems_vllm.runtime.backend._thead.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
 )
+from flaggems_vllm.runtime.backend._thead.ops.chunk_gla_fwd_o_gk import (
+    chunk_gla_fwd_o_gk,
+)
 from flaggems_vllm.runtime.backend._thead.ops.cooperative_topk import cooperative_topk
 from flaggems_vllm.runtime.backend._thead.ops.deep_gemm_fp8_o_proj import (
     deep_gemm_fp8_o_proj,
@@ -36,8 +39,14 @@ from flaggems_vllm.runtime.backend._thead.ops.deepseek_v4_attention_fused_q_kv_r
 )
 from flaggems_vllm.runtime.backend._thead.ops.dsv41_o_proj import dsv41_o_proj
 from flaggems_vllm.runtime.backend._thead.ops.flash_mla import flash_mla
+from flaggems_vllm.runtime.backend._thead.ops.flash_mla_sparse_fwd_w8a8 import (
+    flash_mla_sparse_fwd_w8a8,
+)
 from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache import (
     flash_mla_with_kvcache,
+)
+from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache_w8a8 import (
+    flash_mla_with_kvcache_w8a8,
 )
 from flaggems_vllm.runtime.backend._thead.ops.fused_deepseek_v4_kv_rope_insert import (
     fused_deepseek_v4_kv_rope_insert,
@@ -45,6 +54,7 @@ from flaggems_vllm.runtime.backend._thead.ops.fused_deepseek_v4_kv_rope_insert i
 from flaggems_vllm.runtime.backend._thead.ops.fused_indexer_weight_scale import (
     fused_indexer_weight_scale,
 )
+from flaggems_vllm.runtime.backend._thead.ops.fused_kda_gate import fused_kda_gate
 from flaggems_vllm.runtime.backend._thead.ops.fused_kimi_k3_mla_decode_q_concat_kv_cache_insert import (
     fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
 )
@@ -82,7 +92,14 @@ from flaggems_vllm.runtime.backend._thead.ops.indexer_k_quant_and_cache import (
 from flaggems_vllm.runtime.backend._thead.ops.input_batch import (
     get_num_sampled_and_rejected,
 )
+from flaggems_vllm.runtime.backend._thead.ops.insert_context_kv import insert_context_kv
 from flaggems_vllm.runtime.backend._thead.ops.int8_einsum import int8_einsum
+from flaggems_vllm.runtime.backend._thead.ops.lightning_attention import (
+    lightning_attention,
+)
+from flaggems_vllm.runtime.backend._thead.ops.linear_decode_forward import (
+    linear_decode_forward,
+)
 from flaggems_vllm.runtime.backend._thead.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._thead.ops.mamba_mixer2 import (
     mamba_mixer2,
@@ -91,6 +108,10 @@ from flaggems_vllm.runtime.backend._thead.ops.mamba_mixer2 import (
 from flaggems_vllm.runtime.backend._thead.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._thead.ops.matmul_persistent import matmul_persistent
 from flaggems_vllm.runtime.backend._thead.ops.megagate import megagate
+from flaggems_vllm.runtime.backend._thead.ops.megamhc import (
+    mega_mhc,
+    pack_mega_mhc_weights,
+)
 from flaggems_vllm.runtime.backend._thead.ops.megapreattention import megapreattention
 from flaggems_vllm.runtime.backend._thead.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._thead.ops.mhc_shifted_post_pre import (
@@ -114,6 +135,9 @@ from flaggems_vllm.runtime.backend._thead.ops.run_kda_projection_overlap import 
 from flaggems_vllm.runtime.backend._thead.ops.select_candidate_blocks_cooperative import (
     select_candidate_blocks_cooperative,
 )
+from flaggems_vllm.runtime.backend._thead.ops.silu_mul_per_token_group_quant_fp8_colmajor import (
+    silu_mul_per_token_group_quant_fp8_colmajor,
+)
 from flaggems_vllm.runtime.backend._thead.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
     split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
 )
@@ -131,14 +155,18 @@ from flaggems_vllm.runtime.backend._thead.ops.w8a8_block_matmul import w8a8_bloc
 __all__ = [
     "build_flashinfer_mixed_sparse_indices",
     "chunk_gated_delta_rule_w8a16_int8",
+    "chunk_gla_fwd_o_gk",
     "cooperative_topk",
     "deep_gemm_fp8_o_proj",
     "dsv41_o_proj",
     "flash_mla",
+    "flash_mla_sparse_fwd_w8a8",
     "flash_mla_with_kvcache",
+    "flash_mla_with_kvcache_w8a8",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
+    "fused_kda_gate",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
     "fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
@@ -156,23 +184,29 @@ __all__ = [
     "gemma_rms_norm",
     "get_num_sampled_and_rejected",
     "grouped_gemma_rmsnorm",
+    "hc_collapse",
     "hc_combine",
     "hc_combine_norm",
     "hc_gate_mix",
     "hc_silu",
     "indexer_k_quant_and_cache",
+    "insert_context_kv",
     "int8_einsum",
+    "lightning_attention",
+    "linear_decode_forward",
     "mamba_mixer",
     "mamba_mixer2",
     "mamba_mixer2_forward",
     "marlin_gemm",
     "matmul_persistent",
+    "mega_mhc",
     "megagate",
     "megapreattention",
     "mhc_pre_broadcast",
     "mhc_shifted_post_pre",
     "moe_permute",
     "moe_unpermute",
+    "pack_mega_mhc_weights",
     "per_token_group_quant_fp8",
     "persistent_topk",
     "ple_conv",
@@ -184,6 +218,7 @@ __all__ = [
     "select_candidate_blocks_cooperative",
     "silu_and_mul_quant",
     "silu_and_mul_quant_out",
+    "silu_mul_per_token_group_quant_fp8_colmajor",
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
     "topk_softplus_sqrt",
@@ -218,6 +253,7 @@ from flaggems_vllm.runtime.backend._thead.ops.fused_inv_rope_fp8_quant import ( 
 from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe import (  # noqa: E402
     fused_marlin_moe,
 )
+from flaggems_vllm.runtime.backend._thead.ops.hc_collapse import hc_collapse
 from flaggems_vllm.runtime.backend._thead.ops.hc_combine import hc_combine
 from flaggems_vllm.runtime.backend._thead.ops.hc_combine_norm import hc_combine_norm
 from flaggems_vllm.runtime.backend._thead.ops.hc_gate_mix import hc_gate_mix

@@ -1994,6 +1994,7 @@ def _ascend_topk_seg_sort_kernel(
     PADW: tl.constexpr,  # == SEGS * SEG_LEN
     TMP_SZ: tl.constexpr,
     SORT_IMPL: tl.constexpr,
+    NOPAD: tl.constexpr = 0,
 ):
     # One CTA per (row, segment): sort the SEG_LEN-wide segment, emit TOPK
     # proposals.  seg_off as index_offset makes proposals carry
@@ -2003,7 +2004,9 @@ def _ascend_topk_seg_sort_kernel(
     # row n-3 and earlier stay in bounds); those rows read from the
     # -inf-padded scratch written by the pad kernel instead (a tl.where
     # address clamp here would scalarize the load and slow the whole
-    # kernel ~40x, msprof).
+    # kernel ~40x, msprof).  NOPAD avoids the separate pad launch: only the
+    # final row's partial segment needs a clamped load, while all other
+    # segments stay on the dense path.
     for pid in range(tl.program_id(0), num_rows * SEGS, tl.num_programs(0)):
         seg = pid % SEGS
         row_id = pid // SEGS
@@ -2015,23 +2018,43 @@ def _ascend_topk_seg_sort_kernel(
                 lane = tl.arange(0, SEG_LEN)
                 offs = seg_off + lane
                 m = offs < row_len
-                if row_id >= num_rows - pad_rows:
-                    # Pointer phis across runtime branches miscompile on this
-                    # backend; the load stays inside the branch so the phi is on
-                    # the loaded tensor.
-                    x = tl.load(
-                        pad_ptr + (row_id - (num_rows - pad_rows)) * PADW + offs,
-                        mask=m,
-                        other=float("-inf"),
-                    )
-                else:
-                    x = _nan_as_inf(
-                        tl.load(
-                            logits_ptr + row_id * stride0 + row_start + offs,
+                if NOPAD:
+                    base_ptr = logits_ptr + row_id * stride0 + row_start
+                    if (row_id == num_rows - 1) & (seg_off + SEG_LEN > row_len):
+                        # Only the final row's partial segment can cross the
+                        # allocation end.  Clamp inactive lanes to a known-safe
+                        # offset; every other row keeps dense addressing.
+                        src_offs = tl.where(m, offs, 0)
+                        x = tl.load(
+                            base_ptr + src_offs,
                             mask=m,
                             other=float("-inf"),
                         )
-                    )
+                    else:
+                        x = tl.load(
+                            base_ptr + offs,
+                            mask=m,
+                            other=float("-inf"),
+                        )
+                    x = _nan_as_inf(x)
+                else:
+                    if row_id >= num_rows - pad_rows:
+                        # Pointer phis across runtime branches miscompile on this
+                        # backend; the load stays inside the branch so the phi is on
+                        # the loaded tensor.
+                        x = tl.load(
+                            pad_ptr + (row_id - (num_rows - pad_rows)) * PADW + offs,
+                            mask=m,
+                            other=float("-inf"),
+                        )
+                    else:
+                        x = _nan_as_inf(
+                            tl.load(
+                                logits_ptr + row_id * stride0 + row_start + offs,
+                                mask=m,
+                                other=float("-inf"),
+                            )
+                        )
                 src_ub = tle.dsa.to_buffer(x, space=tle.dsa.ascend.UB)
                 tmp = tl.zeros([TMP_SZ], dtype=tl.float32)
                 props = tl.zeros([TOPK * 2], dtype=tl.float32)
@@ -2688,25 +2711,30 @@ def _run_segsort_route(
     # SEGS == 8 third stage reuses slot 0 + way 7.
     slots = segs + (1 if segs > 4 else 0)
     padw = segs * seg_len
-    pad_rows = min(2, num_rows)
+    nopad = stride0 >= seg_len and num_rows > 1
     seg_sort_impl = (
         1 if seg_len == 2 * SEGSORT_SEG and top_k <= 1024 else _SORT_IMPL_BASE
     )
-    pad = torch.empty((pad_rows, padw), device=logits.device, dtype=torch.float32)
     props = _props_buffer(num_rows, slots, top_k, logits.device)
-    _ascend_topk_seg_pad_kernel[(pad_rows, triton.cdiv(padw, SEGSORT_PAD_BLOCK))](
-        logits,
-        row_starts,
-        row_ends,
-        pad,
-        stride0,
-        num_rows,
-        pad_rows,
-        PADW=padw,
-        BLOCK=SEGSORT_PAD_BLOCK,
-        num_warps=SEGSORT_PAD_NUM_WARPS,
-        num_stages=SEGSORT_PAD_NUM_STAGES,
-    )
+    if nopad:
+        pad = logits  # dummy: NOPAD removes the pad read at compile time
+        pad_rows = 0
+    else:
+        pad_rows = min(2, num_rows)
+        pad = torch.empty((pad_rows, padw), device=logits.device, dtype=torch.float32)
+        _ascend_topk_seg_pad_kernel[(pad_rows, triton.cdiv(padw, SEGSORT_PAD_BLOCK))](
+            logits,
+            row_starts,
+            row_ends,
+            pad,
+            stride0,
+            num_rows,
+            pad_rows,
+            PADW=padw,
+            BLOCK=SEGSORT_PAD_BLOCK,
+            num_warps=SEGSORT_PAD_NUM_WARPS,
+            num_stages=SEGSORT_PAD_NUM_STAGES,
+        )
     _ascend_topk_seg_sort_kernel[(min(num_rows * segs, 65535),)](
         logits,
         row_starts,
@@ -2723,6 +2751,7 @@ def _run_segsort_route(
         PADW=padw,
         TMP_SZ=seg_len * SORT_TMP_MUL,
         SORT_IMPL=seg_sort_impl,
+        NOPAD=nopad,
         num_warps=SEGSORT_SORT_NUM_WARPS,
         num_stages=SEGSORT_SORT_NUM_STAGES,
     )

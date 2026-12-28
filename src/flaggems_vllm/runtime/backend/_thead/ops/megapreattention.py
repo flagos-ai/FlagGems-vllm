@@ -3,6 +3,7 @@
 
 """PPU MegaPreAttention with native sailSHMEM and tile-level CTA scheduling."""
 
+import logging
 import math
 from functools import lru_cache
 
@@ -10,6 +11,8 @@ import torch
 
 from flaggems_vllm.runtime import device as runtime_device
 from flaggems_vllm.runtime import torch_device_fn
+
+logger = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=64)
@@ -74,6 +77,7 @@ def megapreattention(
     before capture. Workspace addresses remain valid across shapes until
     clear_megapreattention_cache is called collectively after resetting graphs.
     """
+    logger.debug("GEMS_THEAD MEGAPREATTENTION")
     if runtime_device.vendor_name != "thead" or hidden.device.type != "cuda":
         raise NotImplementedError("MegaPreAttention requires T-Head PPU")
     tp = group.size()

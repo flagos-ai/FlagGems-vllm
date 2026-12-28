@@ -43,8 +43,8 @@ from . import base
 pytestmark = [
     pytest.mark.quant_lightning_indexer,
     pytest.mark.skipif(
-        flaggems_vllm.vendor_name not in ("ascend", "enflame"),
-        reason="Requires Ascend",
+        flaggems_vllm.vendor_name != "enflame",
+        reason="legacy C4 paged benchmark targets Enflame; Ascend/Hygon use test_quant_lightning_indexer_perf.py",
     ),
 ]
 

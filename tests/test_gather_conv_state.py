@@ -35,15 +35,19 @@ OP_NAME = "gather_conv_state"
 PAD_SLOT_ID = -1
 ON_ASCEND = flaggems_vllm.vendor_name == "ascend"
 ON_HYGON = flaggems_vllm.vendor_name == "hygon"
-ON_ENFLAME = flaggems_vllm.vendor_name == "enflame"
 if ON_ASCEND:
     torch_npu = pytest.importorskip("torch_npu")
-_DEVICE = "gcu" if ON_ENFLAME else "npu"
-_SYNC_MOD = torch.gcu if ON_ENFLAME else getattr(torch, "npu", None)
+
+_DEVICE = "gcu" if flaggems_vllm.vendor_name == "enflame" else "npu"
+_SYNC_MOD = getattr(torch, "npu", None)
+if flaggems_vllm.vendor_name == "enflame":
+    _SYNC_MOD = torch.gcu
 
 pytestmark = pytest.mark.skipif(
-    not (ON_ASCEND or ON_HYGON or ON_ENFLAME),
-    reason="gather_conv_state targets Ascend, Hygon and Enflame",
+    flaggems_vllm.vendor_name != "ascend"
+    and flaggems_vllm.vendor_name != "hygon"
+    and flaggems_vllm.vendor_name != "enflame",
+    reason="gather_conv_state targets Ascend and Hygon",
 )
 
 CASES = (FULL_CASES[0], FULL_CASES[1]) if QUICK_MODE else FULL_CASES
@@ -76,8 +80,8 @@ def _ref_gather(conv_state, cache_indices):
 
 @pytest.mark.gather_conv_state
 @pytest.mark.skipif(
-    not (ON_ASCEND or ON_ENFLAME),
-    reason="the Ascend NPU test runs on Ascend and Enflame devices",
+    not (ON_ASCEND or flaggems_vllm.vendor_name == "enflame"),
+    reason="the Ascend NPU test runs on Ascend devices",
 )
 @pytest.mark.parametrize("case", CASES)
 @pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float32))

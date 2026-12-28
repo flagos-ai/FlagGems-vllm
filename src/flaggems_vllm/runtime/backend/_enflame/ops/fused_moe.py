@@ -1734,6 +1734,14 @@ def fused_moe_kernel(
             pair_bias = tl.load(pair_bias_ptrs, mask=offs_pair_bn < N, other=0.0)
             pair_acc += pair_bias[None, :]
 
+        if MUL_ROUTED_WEIGHT:
+            moe_weight = tl.load(
+                topk_weights_ptr + offs_token,
+                mask=token_mask,
+                other=0,
+            )
+            pair_acc = pair_acc * moe_weight[:, None].to(tl.float32)
+
         gate_up = tl.trans(
             tl.reshape(pair_acc, (BLOCK_SIZE_M, 2, BLOCK_SIZE_N)),
             (0, 2, 1),
@@ -1907,6 +1915,14 @@ def fused_moe_kernel(
                 acc_up = acc_up * a_scale * b_scale_up
 
         # SiLU activation fusion
+        if MUL_ROUTED_WEIGHT:
+            moe_weight = tl.load(
+                topk_weights_ptr + offs_token,
+                mask=token_mask,
+                other=0,
+            )
+            acc_gate = acc_gate * moe_weight[:, None].to(tl.float32)
+            acc_up = acc_up * moe_weight[:, None].to(tl.float32)
         accumulator = tl.fdiv(acc_gate, (1.0 + tl.exp(-acc_gate))) * acc_up
 
     else:
@@ -2073,7 +2089,7 @@ def fused_moe_kernel(
             accumulator += bias[None, :]
 
     # Router weight multiplication (must be in fp32)
-    if MUL_ROUTED_WEIGHT:
+    if MUL_ROUTED_WEIGHT and not FUSE_SILU:
         moe_weight = tl.load(
             topk_weights_ptr + offs_token,
             mask=token_mask,

@@ -20,6 +20,7 @@ contains one 16x64 (K, N) weight tile. Scales have shape (num_groups, N)
 and follow the layout's group permutation.
 """
 
+import logging
 from typing import Optional
 
 import torch
@@ -28,6 +29,9 @@ import triton.language as tl
 
 from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry, libtuner
+
+logger = logging.getLogger(__name__)
+
 
 # vLLM scalar type IDs for unsigned INT4 and bias-8 UINT4.
 UINT4_ID = (4 << 8) | (1 << 50)
@@ -418,6 +422,7 @@ def marlin_gemm(
     zero points for AWQ. The kernel preserves FP32 accumulation with either
     reduction flag. A supplied output buffer must have independent storage.
     """
+    logger.debug("GEMS MARLIN_GEMM")
     return _marlin_gemm(
         a,
         c,

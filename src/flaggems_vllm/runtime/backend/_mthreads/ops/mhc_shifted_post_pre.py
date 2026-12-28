@@ -57,6 +57,7 @@ validation and fallback with the generic operator and runs
 ``mhc_shifted_post_pre_mthreads`` for the ``hc == 4`` path.
 """
 
+import logging
 import weakref
 
 import torch
@@ -66,6 +67,9 @@ import triton.language as tl
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.mhc.mhc_shifted_post_pre import _run_mhc_shifted_post_pre
 from flaggems_vllm.utils import libentry, libtuner
+
+logger = logging.getLogger(__name__)
+
 
 _FN_PACK_CACHE: dict = {}
 _FN_STRIDE = 32
@@ -1332,6 +1336,7 @@ def mhc_shifted_post_pre(
     Shares validation, empty-batch handling and the non-``hc == 4`` generic
     fallback with the generic operator; ``hc == 4`` runs the MThreads boundary.
     """
+    logger.debug("GEMS_MTHREADS MHC_SHIFTED_POST_PRE")
     return _run_mhc_shifted_post_pre(
         mhc_shifted_post_pre_mthreads,
         x,

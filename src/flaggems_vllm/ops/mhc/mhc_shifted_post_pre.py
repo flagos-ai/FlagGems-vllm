@@ -40,6 +40,7 @@ and a rewritten tile that is not a config field cannot be persisted, which is
 how ``mhc_rms_norm`` breaks for non-power-of-two hidden sizes.
 """
 
+import logging
 import weakref
 
 import torch
@@ -49,6 +50,9 @@ import triton.language as tl
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.mhc.mhc_post import MixLayout, mhc_post
 from flaggems_vllm.utils import libentry, libtuner
+
+logger = logging.getLogger(__name__)
+
 
 _FN_BF16_CACHE: dict = {}
 
@@ -578,6 +582,7 @@ def mhc_shifted_post_pre(
         ``(N, hc, hc) fp32``, ``(N, H) bf16``, ``(N, hc) fp32`` and either
         ``(N, H) bf16`` (``capture_aux``) or an empty ``(0, H)`` tensor.
     """
+    logger.debug("GEMS MHC_SHIFTED_POST_PRE")
     return _run_mhc_shifted_post_pre(
         None,
         x,

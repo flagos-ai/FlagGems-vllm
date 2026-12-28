@@ -20,6 +20,8 @@ PyTorch reference, and (when the vLLM build exposes the DeepGEMM path) against
 vLLM's own ``deep_gemm_fp8_o_proj``.
 """
 
+import sys
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -375,7 +377,29 @@ def test_accuracy_deep_gemm_fp8_o_proj_prequantized(config):
     utils.gems_assert_close(out, ref, torch.bfloat16, atol=atol)
 
 
-def _vllm_native_op():
+def _prefer_vendored_deep_gemm():
+    """Make vLLM resolve ``deep_gemm`` to the copy vendored in its wheel.
+
+    vLLM's ``utils.deep_gemm`` prefers an externally installed ``deep_gemm``
+    package, whose JIT ``_C`` extension can come from a different DeepGEMM
+    version than the CUDA headers under ``vllm/third_party/deep_gemm/include``.
+    nvcc then rejects the generated kernel with "cannot determine which
+    instance of function template sm90_fp8_gemm_1d2d_impl is intended".
+    Registering the vendored module under the ``deep_gemm`` name keeps the JIT
+    extension and its template headers from the same build.
+    """
+    try:
+        from vllm.third_party import deep_gemm as vendored
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("vllm", "vllm.third_party", "vllm.third_party.deep_gemm"):
+            raise
+        return
+    sys.modules["deep_gemm"] = vendored
+
+
+def vllm_native_op():
+    """Return vLLM's ``deep_gemm_fp8_o_proj`` and recipe helper, or ``(None, None)``."""
+    _prefer_vendored_deep_gemm()
     try:
         from vllm.models.deepseek_v4.nvidia.ops.o_proj import compute_fp8_einsum_recipe
         from vllm.models.deepseek_v4.nvidia.ops.o_proj import (
@@ -392,7 +416,7 @@ if is_hopper_available():
     @pytest.mark.parametrize("config", CONFIGS)
     def test_deep_gemm_fp8_o_proj_matches_vllm_native(config):
         """Cross-check against vLLM's DeepGEMM implementation when it is runnable."""
-        native_op, recipe_fn = _vllm_native_op()
+        native_op, recipe_fn = vllm_native_op()
         if native_op is None:
             pytest.skip("vLLM build has no deepseek_v4 deep_gemm_fp8_o_proj")
 

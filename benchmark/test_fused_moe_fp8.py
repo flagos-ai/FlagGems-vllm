@@ -247,10 +247,22 @@ def _run_layer(
                 else:
                     # The benchmark weights/scales are already FP8; skip the offline
                     # per-tensor requantization (which needs CUDA-only ops on MUSA).
-                    experts.w13_weight_scale.data.copy_(
-                        w1_scale.unsqueeze(-1).expand(num_experts, 2)
-                    )
-                    experts.w2_weight_scale.data.copy_(w2_scale)
+                    # The canonical load path collapses the per-shard (E, 2)
+                    # scales to one scale per expert with
+                    # process_fp8_weight_tensor_strategy_moe(). Skipping that
+                    # step leaves (E, 2) contiguous, but the TRITON per-tensor
+                    # kernel indexes ``b_scale_ptr + off_experts`` directly, so
+                    # experts >= 1 would read the wrong flat scale. The
+                    # benchmark supplies one scale per expert that already
+                    # quantized both shards, so install the canonical (E,)
+                    # layout directly instead of requantizing.
+                    if w1_scale.numel() != num_experts:
+                        raise ValueError(
+                            "per-tensor production baseline requires one weight "
+                            "scale per expert"
+                        )
+                    experts.w13_weight_scale.data = w1_scale.reshape(num_experts)
+                    experts.w2_weight_scale.data = w2_scale.reshape(num_experts)
                     with weights_already_processed():
                         experts.quant_method.process_weights_after_loading(experts)
                 if hasattr(experts, "ensure_moe_quant_config_init"):
@@ -424,6 +436,11 @@ def _gems_fused_moe_fp8_wrapper(
     )
 
 
+def fp8_baseline_op(vendor_name):
+    """Return the FP8 baseline used by both the benchmark and accuracy checks."""
+    return production_fp8_moe_op(vendor_name) or _vllm_fused_moe_fp8_wrapper
+
+
 @pytest.mark.fused_experts_impl
 @pytest.mark.skipif(
     not (HAS_VLLM_FUSED_MOE and _SUPPORTS_FP8) or not RUN_FP8_MODES,
@@ -435,10 +452,7 @@ def test_fused_moe_fp8():
     """
     bench = FusedMoEFP8Benchmark(
         op_name="fused_experts_impl",
-        torch_op=(
-            production_fp8_moe_op(flaggems_vllm.vendor_name)
-            or _vllm_fused_moe_fp8_wrapper
-        ),
+        torch_op=fp8_baseline_op(flaggems_vllm.vendor_name),
         dtypes=[torch.bfloat16],
     )
     bench.set_gems(_gems_fused_moe_fp8_wrapper)

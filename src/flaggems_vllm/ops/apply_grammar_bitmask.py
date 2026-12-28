@@ -22,6 +22,7 @@ launch) while accepting only tensors and scalars: the request ids are
 tensorised into ``grammar_req_indices`` by the caller.
 """
 
+import logging
 import operator
 
 import torch
@@ -30,6 +31,8 @@ import triton.language as tl
 
 from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry, libtuner
+
+logger = logging.getLogger(__name__)
 
 
 @libentry()
@@ -91,50 +94,19 @@ def _apply_grammar_bitmask_kernel(
         )
 
 
-def apply_grammar_bitmask(
-    logits: torch.Tensor,
-    grammar_req_indices: torch.Tensor,
-    cu_num_logits: torch.Tensor,
-    grammar_bitmask: torch.Tensor,
-    mask_stride: int,
-    logits_indices: torch.Tensor,
-    bitmask: torch.Tensor,
-) -> None:
-    """Apply a grammar bitmask to ``logits`` in place.
+def _validate_apply_grammar_bitmask_args(
+    logits,
+    grammar_req_indices,
+    cu_num_logits,
+    grammar_bitmask,
+    mask_stride,
+    logits_indices,
+    bitmask,
+):
+    """Validate shared ``apply_grammar_bitmask`` arguments.
 
-    Performs the Python-layer work of vLLM's
-    ``StructuredOutputsWorker.apply_grammar_bitmask``: builds the bitmask-row
-    to (request, position) mapping, stages it and the packed bitmask into the
-    two workspaces, and launches the masking kernel.
-
-    Args:
-        logits: ``[num_logits, vocab_size]`` floating-point logits on the
-            active accelerator device. The row stride must be at least
-            ``vocab_size`` (a larger row stride is allowed); only the first
-            ``vocab_size`` columns are written. For float8 logits the kernel
-            stores ``-inf`` exactly like vLLM's kernel, so Triton saturates it
-            to the format's finite minimum (-448 for e4m3fn, -57344 for e5m2).
-            CPU logits are unsupported and raise ``NotImplementedError``;
-            vllm-plugin-FL routes them to vLLM's native CPU worker.
-        grammar_req_indices: int32 CPU ``[num_grammar_reqs]``; index of each
-            grammar request inside the current batch (``cu_num_logits``).
-        cu_num_logits: contiguous int32 ``[num_reqs + 1]`` prefix sums of the
-            number of logits each request contributes.
-        grammar_bitmask: int32 ``[num_masks, ceil(vocab_size / 32)]`` packed
-            per-token allowed bits (1 = allowed); CPU or the logits device.
-            ``num_masks`` must equal ``len(grammar_req_indices) * mask_stride``:
-            each grammar request owns a fixed block of ``mask_stride`` rows
-            (vLLM master layout).
-        mask_stride: number of bitmask rows owned by each grammar request (one
-            per verification position); vLLM's ``self.mask_stride``.
-        logits_indices: contiguous int32 ``[>= num_masks]`` workspace on the
-            logits device; receives the encoded (request, position) mapping.
-        bitmask: int32 ``[>= num_masks, >= ceil(vocab_size / 32)]`` workspace
-            on the logits device, with unit column stride and non-overlapping
-            rows.
-
-    Returns:
-        None. ``logits`` is modified in place.
+    Returns normalized ``(mask_stride, vocab_size, num_masks, words,
+    req_indices)`` or ``None`` for a valid no-op call.
     """
     mask_stride = operator.index(mask_stride)
     if mask_stride < 0:
@@ -153,7 +125,7 @@ def apply_grammar_bitmask(
         raise NotImplementedError("apply_grammar_bitmask requires accelerator logits")
     # vLLM returns immediately when no request uses the grammar.
     if grammar_req_indices.numel() == 0:
-        return
+        return None
 
     if logits.dim() != 2:
         raise ValueError(f"logits must be 2D, got {logits.dim()}D")
@@ -163,7 +135,7 @@ def apply_grammar_bitmask(
         raise ValueError("apply_grammar_bitmask requires unit logits column stride")
     num_logits, vocab_size = logits.shape
     if num_logits == 0 or vocab_size == 0:
-        return
+        return None
     if num_logits > 1 and logits.stride(0) < vocab_size:
         raise ValueError(
             f"logits rows must not overlap: row stride ({logits.stride(0)}) "
@@ -245,27 +217,112 @@ def apply_grammar_bitmask(
             f"({bitmask.stride(0)}) must be at least {words}"
         )
     if num_masks == 0:
-        return
+        return None
+    return mask_stride, vocab_size, num_masks, words, req_indices
 
-    # Stage the mapping and the packed bitmask (vLLM's copy_to_uva step).
-    # Use synchronous copies on the caller's current stream so temporary CPU
-    # tensors and caller-owned inputs stay valid until the copy completes and
-    # the staging path has no cross-stream/device lifetime assumptions.
+
+def _stage_bitmask_workspaces(
+    grammar_req_indices,
+    grammar_bitmask,
+    mask_stride,
+    req_indices,
+    logits_indices,
+    bitmask,
+    num_masks,
+    words,
+):
+    """Stage the mapping and packed bitmask (vLLM's copy_to_uva step).
+
+    Callers must hold the logits device context active. The copies are
+    synchronous on the caller's current stream so temporary CPU tensors and
+    caller-owned inputs stay valid until the copy completes.
+    """
+    bitmask[:num_masks, :words].copy_(grammar_bitmask)
+    if mask_stride == 1:
+        # mapping == grammar_req_indices in this common case: skip the Python
+        # list expansion and the temporary CPU tensor entirely.
+        logits_indices[:num_masks].copy_(grammar_req_indices)
+    else:
+        mapping = [
+            req_idx * mask_stride + position
+            for req_idx in req_indices
+            for position in range(mask_stride)
+        ]
+        logits_indices[:num_masks].copy_(
+            torch.tensor(mapping, dtype=torch.int32, device="cpu")
+        )
+
+
+def apply_grammar_bitmask(
+    logits: torch.Tensor,
+    grammar_req_indices: torch.Tensor,
+    cu_num_logits: torch.Tensor,
+    grammar_bitmask: torch.Tensor,
+    mask_stride: int,
+    logits_indices: torch.Tensor,
+    bitmask: torch.Tensor,
+) -> None:
+    """Apply a grammar bitmask to ``logits`` in place.
+
+    Performs the Python-layer work of vLLM's
+    ``StructuredOutputsWorker.apply_grammar_bitmask``: builds the bitmask-row
+    to (request, position) mapping, stages it and the packed bitmask into the
+    two workspaces, and launches the masking kernel.
+
+    Args:
+        logits: ``[num_logits, vocab_size]`` floating-point logits on the
+            active accelerator device. The row stride must be at least
+            ``vocab_size`` (a larger row stride is allowed); only the first
+            ``vocab_size`` columns are written. For float8 logits the kernel
+            stores ``-inf`` exactly like vLLM's kernel, so Triton saturates it
+            to the format's finite minimum (-448 for e4m3fn, -57344 for e5m2).
+            CPU logits are unsupported and raise ``NotImplementedError``;
+            vllm-plugin-FL routes them to vLLM's native CPU worker.
+        grammar_req_indices: int32 CPU ``[num_grammar_reqs]``; index of each
+            grammar request inside the current batch (``cu_num_logits``).
+        cu_num_logits: contiguous int32 ``[num_reqs + 1]`` prefix sums of the
+            number of logits each request contributes.
+        grammar_bitmask: int32 ``[num_masks, ceil(vocab_size / 32)]`` packed
+            per-token allowed bits (1 = allowed); CPU or the logits device.
+            ``num_masks`` must equal ``len(grammar_req_indices) * mask_stride``:
+            each grammar request owns a fixed block of ``mask_stride`` rows
+            (vLLM master layout).
+        mask_stride: number of bitmask rows owned by each grammar request (one
+            per verification position); vLLM's ``self.mask_stride``.
+        logits_indices: contiguous int32 ``[>= num_masks]`` workspace on the
+            logits device; receives the encoded (request, position) mapping.
+        bitmask: int32 ``[>= num_masks, >= ceil(vocab_size / 32)]`` workspace
+            on the logits device, with unit column stride and non-overlapping
+            rows.
+
+    Returns:
+        None. ``logits`` is modified in place.
+    """
+    logger.debug("GEMS APPLY_GRAMMAR_BITMASK")
+    validated = _validate_apply_grammar_bitmask_args(
+        logits,
+        grammar_req_indices,
+        cu_num_logits,
+        grammar_bitmask,
+        mask_stride,
+        logits_indices,
+        bitmask,
+    )
+    if validated is None:
+        return
+    mask_stride, vocab_size, num_masks, words, req_indices = validated
+
     with runtime.torch_device_fn.device(logits.device):
-        bitmask[:num_masks, :words].copy_(grammar_bitmask)
-        if mask_stride == 1:
-            # mapping == grammar_req_indices in this common case: skip the
-            # Python list expansion and the temporary CPU tensor entirely.
-            logits_indices[:num_masks].copy_(grammar_req_indices)
-        else:
-            mapping = [
-                req_idx * mask_stride + position
-                for req_idx in req_indices
-                for position in range(mask_stride)
-            ]
-            logits_indices[:num_masks].copy_(
-                torch.tensor(mapping, dtype=torch.int32, device="cpu")
-            )
+        _stage_bitmask_workspaces(
+            grammar_req_indices,
+            grammar_bitmask,
+            mask_stride,
+            req_indices,
+            logits_indices,
+            bitmask,
+            num_masks,
+            words,
+        )
         grid = lambda meta: (num_masks, triton.cdiv(vocab_size, meta["BLOCK_SIZE"]))
         _apply_grammar_bitmask_kernel[grid](
             logits,

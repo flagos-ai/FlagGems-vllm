@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
 """Moore Threads coarse selection with exact compacted-bucket refinement."""
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
@@ -10,6 +12,9 @@ from flaggems_vllm import runtime
 from flaggems_vllm.ops.cooperative_topk import _cooperative_topk_impl, _ordered_key
 from flaggems_vllm.utils import libentry, libtuner
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
+
+logger = logging.getLogger(__name__)
+
 
 if has_triton_tle(3, 6, 0):
     try:
@@ -828,6 +833,7 @@ else:
 
 
 def cooperative_topk(logits, lengths, output, workspace, k, max_seq_len):
+    logger.debug("GEMS_MTHREADS COOPERATIVE_TOPK")
     return _cooperative_topk_impl(
         logits,
         lengths,

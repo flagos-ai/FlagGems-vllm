@@ -1,6 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+import logging
 import math
 
 import torch
@@ -8,6 +9,8 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.runtime import torch_device_fn
+
+logger = logging.getLogger(__name__)
 
 try:
     import triton.experimental.tle as tle_api
@@ -485,6 +488,7 @@ def megagate(
     a BF16 GateLinear output. Output tensors and scratch are per call,
     including during CUDA Graph capture.
     """
+    logger.debug("GEMS_THEAD MEGAGATE")
     if not x.is_cuda:
         raise NotImplementedError("MegaGate requires T-Head PPU tensors")
     if (

@@ -16,6 +16,9 @@ from flaggems_vllm.runtime.backend._enflame.ops.FLA.chunk_kda import (
     chunk_kda_fwd_with_cumulative_g,
     chunk_kda_with_fused_gate_fwd,
 )
+from flaggems_vllm.runtime.backend._enflame.ops.FLA.chunk_kda_fwd_intra import (
+    chunk_kda_fwd_intra,
+)
 from flaggems_vllm.runtime.backend._enflame.ops.FLA.chunk_kda_intra_token_parallel import (
     chunk_kda_fwd_intra_token_parallel,
 )
@@ -64,6 +67,7 @@ __all__ = [
     "chunk_gla",
     "chunk_kda",
     "chunk_kda_fwd",
+    "chunk_kda_fwd_intra",
     "chunk_kda_fwd_intra_token_parallel",
     "chunk_kda_fwd_with_cumulative_g",
     "chunk_kda_scaled_dot_kkt_fwd",
