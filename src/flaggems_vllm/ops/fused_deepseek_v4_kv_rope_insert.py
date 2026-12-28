@@ -183,6 +183,7 @@ def _insert_kv_gpu_tile(
     PRESERVE_ZERO: tl.constexpr,
     FUSE_ODD_SINE: tl.constexpr,
     DIVIDE_ABSMAX: tl.constexpr,
+    INLINE_MXFP8_SCALE: tl.constexpr,
 ):
     tokens = tl.program_id(0) * BLOCK_TOKENS + tl.arange(0, BLOCK_TOKENS)
     if SCALAR_SLOT_CHECK and BLOCK_TOKENS == 1:
@@ -285,10 +286,14 @@ def _insert_kv_gpu_tile(
             payload, codes = _quantize_gpu_groups(
                 rounded, BLOCK_TOKENS, 32, ENCODE_FP8, PRESERVE_ZERO, DIVIDE_ABSMAX
             )
-            dst = page + offsets[:, None] * 512 + dims[None, :]
-            tl.store(dst, payload, live[:, None])
+            if INLINE_MXFP8_SCALE:
+                token_base = page + offsets[:, None] * 528
+                scale = token_base + 512
+            else:
+                token_base = page + offsets[:, None] * 512
+                scale = page + CACHE_BLOCK_SIZE * 512 + offsets[:, None] * 16
+            tl.store(token_base + dims[None, :], payload, live[:, None])
             scale_dims = tl.arange(0, 16)
-            scale = page + CACHE_BLOCK_SIZE * 512 + offsets[:, None] * 16
             tl.store(scale + scale_dims[None, :], codes, live[:, None])
 
 
@@ -390,7 +395,9 @@ def fused_deepseek_v4_kv_rope_insert(
     KV is read-only contiguous BF16 [N,512]; process M<=N unique live slots.
     Negative slots are padding. Cache widths are 512 for BF16/per-tensor
     E4M3, 584 for packed V4, and 528 for packed MXFP8 (kv_mxfp8=True).
-    Packed pages store all token payloads before their scale records.
+    Packed V4 stores scales at the end of each page. MXFP8 uses page-tail
+    scales except on Hygon and THead, which store 16 scale bytes immediately
+    after each token's 512 payload bytes.
 
     The NVIDIA path retains PR #1083's fixed one-warp/token mapping and
     explicit no-autotune exemption. Ascend supplies a backend override.

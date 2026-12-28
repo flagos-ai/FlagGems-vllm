@@ -60,7 +60,7 @@ class RecomputeWUFwdBenchmark(Benchmark):
 
     def record_shapes(self, *args, **kwargs):
         if self._current_shape is not None:
-            return self._current_shape
+            return {"baseline_key": str(self._current_shape)}
         return super().record_shapes(*args, **kwargs)
 
 

@@ -351,7 +351,10 @@ class RepositoryCiBackendsConfigTest(unittest.TestCase):
             json.loads(by_platform["mthreads"]["test_env"]),
             {"FLAGTREE_BACKEND": "mthreads"},
         )
-        self.assertEqual(json.loads(by_platform["hygon"]["test_env"]), {})
+        self.assertEqual(
+            json.loads(by_platform["hygon"]["test_env"]),
+            {"AMDGCN_USE_BUFFER_OPS": "0"},
+        )
 
     def test_every_platform_has_a_vendor_label(self):
         # Without a label a platform could only run through `ci/all-vendors`.
@@ -370,13 +373,23 @@ class RepositoryCiBackendsConfigTest(unittest.TestCase):
             with self.subTest(platform=name):
                 self.assertTrue(directory.is_dir(), directory)
 
-    def test_only_the_a100_platform_runs_by_default(self):
+    def test_all_primary_platforms_run_by_default(self):
         defaults = [
             name
             for name, entry in self.platforms.items()
             if entry.get("run_by_default")
         ]
-        self.assertEqual(defaults, ["nvidia"])
+        self.assertEqual(
+            defaults,
+            ["hygon", "thead", "ascend", "iluvatar", "metax", "mthreads", "nvidia"],
+        )
+
+    def test_capability_smoke_test_paths_exist(self):
+        capabilities = json.loads(CAPABILITIES_PATH.read_text(encoding="utf-8"))
+        for backend, entry in capabilities["backends"].items():
+            for path in (*entry.get("smoke_tests", []), *entry.get("tests_allow", [])):
+                with self.subTest(backend=backend, path=path):
+                    self.assertTrue((REPO_ROOT / path).is_file(), path)
 
     def test_container_images_have_no_embedded_whitespace(self):
         for entry in self.selected:

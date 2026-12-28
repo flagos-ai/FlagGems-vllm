@@ -36,6 +36,10 @@ if flaggems_vllm.vendor_name != "ascend":
     except (ImportError, TypeError):
         pass
 
+_NVIDIA_FP8_UNSUPPORTED = flaggems_vllm.vendor_name == "nvidia" and (
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9)
+)
+
 
 def _f32_to_fp8_e4m3fn(y):
     """Bit-exact f32 -> e4m3fn conversion (RNE); `y` must be finite and
@@ -112,6 +116,10 @@ def native_per_token_group_quant_fp8(
 
 
 @pytest.mark.per_token_group_quant_fp8
+@pytest.mark.skipif(
+    _NVIDIA_FP8_UNSUPPORTED,
+    reason="FP8 requires NVIDIA compute capability 8.9+",
+)
 @pytest.mark.parametrize(
     "output_dtype",
     [None, torch.float8_e4m3fn] if flaggems_vllm.vendor_name == "thead" else [None],
@@ -136,6 +144,20 @@ def test_per_token_group_quant_fp8(
     output_dtype,
     column_major_scales,
 ):
+    if (
+        flaggems_vllm.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and _HAS_VLLM_FP8_REF
+        and not column_major_scales
+        and (_VLLM_FP8_HAS_UE8M0 or not scale_ue8m0)
+        and num_tokens * d // group_size > 65535
+    ):
+        pytest.skip(
+            "enflame GCU rejects the vLLM Triton reference kernel "
+            "_per_token_group_quant_fp8 with grid=(M,) when M > 65535; "
+            "--ref cpu reaches the native torch reference"
+        )
+
     torch.manual_seed(seed)
 
     x = torch.rand(num_tokens, d, dtype=dtype, device=flaggems_vllm.device)

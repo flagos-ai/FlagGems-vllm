@@ -12,32 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
-"""Shared SFA metadata, paged addressing, allocation-copy kernels and constants."""
+"""Shared SFA constants, metadata, paged addressing, copy and gather kernels."""
 
 import torch
 import triton
-import triton.experimental.tle as tle
 import triton.language as tl
-from triton.language.extra.cann.extension import sort as ascend_sort
 
 from flaggems_vllm.runtime.backend._ascend.device import get_device_core_counts
 
-INT32_MAX = 2**31 - 1
-# Triton requires constexpr globals; keep host comparisons as plain Python ints.
-TRITON_INT32_MAX = tl.constexpr(INT32_MAX)
 
-# Input contracts and numeric bounds.
+class _TLEUnavailable(RuntimeError):
+    """Optional Ascend pipeline dependencies are missing."""
+
+
+INT32_MAX = 2**31 - 1
 INT64_MAX = 2**63 - 1
 KV_DIM = 512
 ROPE_DIM = 64
-FAST_QUERY_HEADS = 128
-FAST_SPARSE_ENTRIES = 2048
-FAST_PAGE_SIZE = 128
-FAST_PAGE_OFFSET_MASK = FAST_PAGE_SIZE - 1
-FAST_PAGE_SIZE_LOG2 = FAST_PAGE_SIZE.bit_length() - 1
-TND_TENSOR_RANK = 3
-BATCHED_TENSOR_RANK = 4
 SUPPORTED_QUERY_HEADS = (1, 2, 4, 8, 16, 32, 64, 128)
 SUPPORTED_SPARSE_BLOCK_SIZES = (1, 2, 4, 8, 16, 32, 64, 128)
 MAX_SUPPORTED_PAGE_SIZE = 1024
@@ -45,855 +36,752 @@ PAGE_SIZE_ALIGNMENT = 16
 MLA_ABSORB_ATTENTION_MODE = 2
 SPARSE_MODE_ALL = 0
 SPARSE_MODE_CAUSAL = 3
-INVALID_SPARSE_INDEX = -1
-# Preserve the installed vLLM template's finite initial/empty-row maximum.
 VLLM_FINITE_SOFTMAX_SENTINEL = -2.0e38
 VLLM_FINITE_MASK_MAX_BLOCK_SIZE = 4
-# Numeric float32 sorting must preserve every integer physical row index.
 FP32_EXACT_INT_LIMIT = 2**24
-FP32_ELEMENT_BYTES = 4
-INT64_ELEMENT_BYTES = 8
-FP16_BF16_ELEMENT_BYTES = 2
-# Retain the existing 2-GiB cache-span guard; the tested path uses 2-byte elements.
-MAX_CACHE_BYTES_FOR_INT32_OFFSETS = 2**31
-MAX_CACHE_ELEMENTS_FOR_INT32_OFFSETS = (
-    MAX_CACHE_BYTES_FOR_INT32_OFFSETS // FP16_BF16_ELEMENT_BYTES
-)
-CACHE_SPEC_INT64_OFFSETS_INDEX = 4
-
-# Pipeline state layout and producer/consumer event ranges.
+MAX_INT32_CACHE_ELEMENTS = 2**30  # 2 GiB in FP16/BF16 elements
 VECTOR_SUBCORES_PER_CUBE = 2
-NUM_PIPELINE_SLOTS = 3
-OUTPUT_STAGE_LAG = NUM_PIPELINE_SLOTS - 1
-# State rows 0/1 hold max/sum; subsequent rows hold alpha for each ring slot.
-SOFTMAX_ALPHA_STATE_BASE = 2
-SOFTMAX_STATE_ROWS = SOFTMAX_ALPHA_STATE_BASE + NUM_PIPELINE_SLOTS
-PV_SYNC_EVENT_BASE = NUM_PIPELINE_SLOTS
-COMBINE_TWO_SPLITS = 2
+PIPE_SLOTS = 3
+PIPE_STATE_ROWS = 2 + PIPE_SLOTS  # max, sum, then one alpha per ring slot
+PIPE_KV_ROWS = 512
+TILED_KV_ROWS = 256
+# Ascend 910B UB/L1 tile budgets: keep each FP32 softmax tile <= 32 KiB
+# (8192 elements), each FP32 output accumulator tile <= 16 KiB (4096 elements),
+# and full 512-col value tiles when the BF16/FP16 weight tile is <= 8 KiB.
+SOFTMAX_UB_ELEMENTS = 8192
+OUTPUT_UB_ELEMENTS = 4096
+VALUE_L1_FULL_WEIGHT_ELEMENTS = 4096
+MAX_INLINE_TAIL_ROWS = 4
+# Keep the short-tail path for 2048 tokens at 16 padded heads (~64 MiB)
+# without materializing hundreds of MiB of FP32 partials at 64/128 heads.
+MAX_TAIL_PARTIAL_BYTES = 128 * 1024 * 1024
+MAX_GATHER_WORKSPACE_BYTES = 64 * 1024 * 1024
+STRIDED_COPY_BLOCK = 1024
+SCRATCH_ALIGNMENT_BYTES = 512
+SCRATCH_PERIOD_BYTES = 64 * 1024
+SCRATCH_STEP_BYTES = 8 * 1024
 
-# Ascend schedules coordinate Cube and Vector stages explicitly. These fixed
-# schedules are validated on 910B; they do not modify NVIDIA autotune configs.
-SMALL_QUERY_MAX_TOKENS = 16
-SMALL_QUERY_HEAD_BLOCK = 16
-SMALL_QUERY_KV_BLOCK = 256
-SMALL_QUERY_MIN_SPARSE_ENTRIES = 256
-SMALL_QUERY_MAX_SPARSE_ENTRIES = 4096
-SMALL_PIPELINE_VECTOR_HEADS = 8
-
-# Existing fixed scheduling choices; their optimality is not established here.
-# The original commit couples the >=16-token choices; no threshold sweep
-# is recorded. Preserve the existing schedule instead of claiming a hardware rule.
-LARGE_QUERY_BATCH_THRESHOLD = 16
-LARGE_BATCH_WORKSPACE_PADDING = 1
-SINGLE_QUERY_KV_SPLITS = 4
-PIPELINE_FOUR_QUERY_SPLITS = 4
-PIPELINE_EIGHT_QUERY_SPLITS = 2
-GENERAL_HEAD_BLOCK_SIZE = 16
-GENERAL_WIDE_OFFSET_KV_ROWS = 4
-GENERAL_STRIDED_KV_ROWS = 8
-GENERAL_CONTIGUOUS_KV_ROWS = 32
-GENERAL_MIN_GATHER_ROWS = 256
-GENERAL_MAX_GATHER_WORKSPACE_BYTES = 64 * 1024 * 1024
-GENERAL_GATHERED_HEAD_BLOCK = 32
-GATHERED_HEADS_PER_GROUP = 32
-GATHERED_HEAD_GROUPS = FAST_QUERY_HEADS // GATHERED_HEADS_PER_GROUP
-GATHERED_KV_BLOCK_ROWS = 256
-PIPELINE_KV_BLOCK_ROWS = 512
-WIDE_OFFSET_GATHER_ROWS = 4
-STRIDED_GATHER_ROWS = 16
-MASKED_GATHER_ROWS = 16
-CONTIGUOUS_GATHER_ROWS = 32
-SMALL_BATCH_GATHER_ROWS = 64
-LARGE_BATCH_QK_COLUMNS = 256
-SMALL_BATCH_QK_COLUMNS = 128
-PIPELINE_SOFTMAX_HEADS = 16
-PIPELINE_VALUE_COLUMNS = 256
-LARGE_BATCH_OUTPUT_COLUMNS = 256
-SMALL_BATCH_OUTPUT_COLUMNS = KV_DIM
-LARGE_BATCH_OUTPUT_HEADS = 32
-SMALL_BATCH_OUTPUT_HEADS = 16
-COMBINE_HEADS_PER_PROGRAM = 16
-COMBINE_PROGRAMS_PER_QUERY = FAST_QUERY_HEADS // COMBINE_HEADS_PER_PROGRAM
-COMBINE_TWO_HEADS_PER_PROGRAM = 32
-COMBINE_TWO_PROGRAMS_PER_QUERY = FAST_QUERY_HEADS // COMBINE_TWO_HEADS_PER_PROGRAM
-COMBINE_TWO_VALUE_COLUMNS = 256
-COMBINE_TWO_VALUE_TILES = KV_DIM // COMBINE_TWO_VALUE_COLUMNS
-SORT_MIN_LOGICAL_SPAN = 4096
-STRIDED_COPY_BLOCK_ELEMENTS = 1024
-
-# Scratch start-address offsets modulo a period; not buffer sizes or alignment guarantees.
-# Hardware motivation for this address pattern remains unverified.
-SCRATCH_ADDRESS_PERIOD_BYTES = 64 * 1024
-SCRATCH_ADDRESS_STEP_BYTES = 8 * 1024
-KV_WORKSPACE_ADDRESS_OFFSET_BYTES = SCRATCH_ADDRESS_STEP_BYTES
-ROPE_WORKSPACE_ADDRESS_OFFSET_BYTES = 2 * SCRATCH_ADDRESS_STEP_BYTES
-SCORE_WORKSPACE_ADDRESS_OFFSET_BYTES = 3 * SCRATCH_ADDRESS_STEP_BYTES
-WEIGHTS_WORKSPACE_ADDRESS_OFFSET_BYTES = 4 * SCRATCH_ADDRESS_STEP_BYTES
-PV_WORKSPACE_ADDRESS_OFFSET_BYTES = 5 * SCRATCH_ADDRESS_STEP_BYTES
-SOFTMAX_WORKSPACE_ADDRESS_OFFSET_BYTES = 6 * SCRATCH_ADDRESS_STEP_BYTES
-OUTPUT_WORKSPACE_ADDRESS_OFFSET_BYTES = 7 * SCRATCH_ADDRESS_STEP_BYTES
-
-# TL_* are Triton constexpr views; host comparisons and shapes use Python values.
+TL_INT32_MAX = tl.constexpr(INT32_MAX)
 TL_KV_DIM = tl.constexpr(KV_DIM)
 TL_ROPE_DIM = tl.constexpr(ROPE_DIM)
-TL_FAST_QUERY_HEADS = tl.constexpr(FAST_QUERY_HEADS)
-TL_FAST_SPARSE_ENTRIES = tl.constexpr(FAST_SPARSE_ENTRIES)
-TL_FAST_PAGE_SIZE = tl.constexpr(FAST_PAGE_SIZE)
-TL_FAST_PAGE_OFFSET_MASK = tl.constexpr(FAST_PAGE_OFFSET_MASK)
-TL_FAST_PAGE_SIZE_LOG2 = tl.constexpr(FAST_PAGE_SIZE_LOG2)
-TL_INVALID_SPARSE_INDEX = tl.constexpr(INVALID_SPARSE_INDEX)
-TL_VLLM_FINITE_SOFTMAX_SENTINEL = tl.constexpr(VLLM_FINITE_SOFTMAX_SENTINEL)
-TL_VLLM_FINITE_MASK_MAX_BLOCK_SIZE = tl.constexpr(VLLM_FINITE_MASK_MAX_BLOCK_SIZE)
-TL_CACHE_SPEC_INT64_OFFSETS_INDEX = tl.constexpr(CACHE_SPEC_INT64_OFFSETS_INDEX)
-TL_VECTOR_SUBCORES_PER_CUBE = tl.constexpr(VECTOR_SUBCORES_PER_CUBE)
-TL_NUM_PIPELINE_SLOTS = tl.constexpr(NUM_PIPELINE_SLOTS)
-TL_OUTPUT_STAGE_LAG = tl.constexpr(OUTPUT_STAGE_LAG)
-TL_SOFTMAX_ALPHA_STATE_BASE = tl.constexpr(SOFTMAX_ALPHA_STATE_BASE)
-TL_SOFTMAX_STATE_ROWS = tl.constexpr(SOFTMAX_STATE_ROWS)
-TL_PV_SYNC_EVENT_BASE = tl.constexpr(PV_SYNC_EVENT_BASE)
-TL_COMBINE_TWO_SPLITS = tl.constexpr(COMBINE_TWO_SPLITS)
-TL_GATHERED_HEADS_PER_GROUP = tl.constexpr(GATHERED_HEADS_PER_GROUP)
-TL_GATHERED_KV_BLOCK_ROWS = tl.constexpr(GATHERED_KV_BLOCK_ROWS)
-TL_WIDE_OFFSET_GATHER_ROWS = tl.constexpr(WIDE_OFFSET_GATHER_ROWS)
-TL_MASKED_GATHER_ROWS = tl.constexpr(MASKED_GATHER_ROWS)
-TL_COMBINE_HEADS_PER_PROGRAM = tl.constexpr(COMBINE_HEADS_PER_PROGRAM)
-TL_COMBINE_PROGRAMS_PER_QUERY = tl.constexpr(COMBINE_PROGRAMS_PER_QUERY)
-TL_COMBINE_TWO_HEADS_PER_PROGRAM = tl.constexpr(COMBINE_TWO_HEADS_PER_PROGRAM)
-TL_COMBINE_TWO_PROGRAMS_PER_QUERY = tl.constexpr(COMBINE_TWO_PROGRAMS_PER_QUERY)
-TL_COMBINE_TWO_VALUE_COLUMNS = tl.constexpr(COMBINE_TWO_VALUE_COLUMNS)
-TL_COMBINE_TWO_VALUE_TILES = tl.constexpr(COMBINE_TWO_VALUE_TILES)
-TL_SORT_MIN_LOGICAL_SPAN = tl.constexpr(SORT_MIN_LOGICAL_SPAN)
-
-ASCEND_PIPE = tle.dsa.ascend.PIPE
+TL_SENTINEL = tl.constexpr(VLLM_FINITE_SOFTMAX_SENTINEL)
+TL_FINITE_MASK_MAX_BLOCK = tl.constexpr(VLLM_FINITE_MASK_MAX_BLOCK_SIZE)
+TL_PIPE_SLOTS = tl.constexpr(PIPE_SLOTS)
+TL_NUM_SUBCORES = tl.constexpr(VECTOR_SUBCORES_PER_CUBE)
+TL_STATE_ROWS = tl.constexpr(PIPE_STATE_ROWS)
+# QK uses events 0..2, PV uses 3..5 and the inline prologue reserves 7.
+TL_PV_EVENT_BASE = tl.constexpr(PIPE_SLOTS)
+TL_PREP_EVENT = tl.constexpr(7)
+TL_SORT_MIN_SPAN = tl.constexpr(4096)
+# Bits 0..14 hold a clipped KV end for short-window stats and sorting.
+# Bit 15 proves that all visible positions are present. Bits 16..23 mark
+# full tiles and 24..31 mark nonempty tiles (at most eight per launch).
+TL_META_END_MASK = tl.constexpr(32767)
+TL_META_PREFIX = tl.constexpr(32768)
+TL_META_FULL_SHIFT = tl.constexpr(16)
+TL_META_LIVE_SHIFT = tl.constexpr(24)
 
 
 def _get_core_num(device):
-    """Return physical cores for the input device; this schedule needs 1:2 C/V."""
-    num_cube_cores, num_vector_cores = get_device_core_counts(device)
-    if num_vector_cores != VECTOR_SUBCORES_PER_CUBE * num_cube_cores:
+    """Return physical (cube, vector) core counts; schedule requires 1:2 C/V."""
+    num_cube, num_vec = get_device_core_counts(device)
+    if num_vec != VECTOR_SUBCORES_PER_CUBE * num_cube:
         raise NotImplementedError(
             "sparse_flash_attention requires 1:2 Cube/Vector cores"
         )
-    return num_cube_cores, num_vector_cores
+    return num_cube, num_vec
+
+
+def _req_lanes(num_requests: int) -> int:
+    """Power-of-2 bucket for vectorized TND request lookup (0 = binary search)."""
+    if num_requests <= 1:
+        return 1
+    if num_requests <= 128:
+        return triton.next_power_of_2(num_requests)
+    return 0
+
+
+def _pt_lanes(paged: bool, pages_per_request: int, limit: int) -> int:
+    """Power-of-2 bucket for UB-resident page-table gather (0 = direct load)."""
+    if not paged or pages_per_request <= 0 or pages_per_request > limit:
+        return 0
+    return 2 if pages_per_request <= 2 else triton.next_power_of_2(pages_per_request)
+
+
+@triton.jit
+def _sfa_empty_row_stats(
+    kv_end, NUM_SPARSE_BLOCKS: tl.constexpr, SPARSE_BLOCK_SIZE: tl.constexpr
+):
+    if SPARSE_BLOCK_SIZE <= TL_FINITE_MASK_MAX_BLOCK:
+        return (
+            tl.where(kv_end > 0, TL_SENTINEL, 0.0),
+            tl.minimum(NUM_SPARSE_BLOCKS * SPARSE_BLOCK_SIZE, kv_end).to(tl.float32),
+        )
+    else:
+        return 0.0, 0.0
 
 
 @triton.jit
 def _sfa_query_meta(
     query_token_idx,
-    QUERY_LENGTHS,
-    KV_LENGTHS,
-    NUM_REQUESTS: tl.constexpr,
-    QUERY_SEQ_CAPACITY: tl.constexpr,
-    KV_SEQ_CAPACITY: tl.constexpr,
+    query_lengths_ptr,
+    kv_lengths_ptr,
+    num_requests,
+    query_seq_capacity,
+    kv_seq_capacity,
+    REQ_LANES: tl.constexpr,
     QUERY_IS_TND: tl.constexpr,
     KV_IS_TND: tl.constexpr,
     HAS_QUERY_LENGTHS: tl.constexpr,
     HAS_KV_LENGTHS: tl.constexpr,
     CAUSAL: tl.constexpr,
 ):
-    # Equal token/request counts do not imply one query per request:
-    # individual query lengths can include zero and two.
     if QUERY_IS_TND:
-        request_indices = tl.arange(0, triton.next_power_of_2(NUM_REQUESTS))
-        query_end_offsets = tl.load(
-            QUERY_LENGTHS + request_indices,
-            request_indices < NUM_REQUESTS,
-            other=TRITON_INT32_MAX,
-        )
-        one_query_per_request = (
-            tl.sum(
-                (
-                    (query_end_offsets == request_indices + 1)
-                    & (request_indices < NUM_REQUESTS)
-                ).to(tl.int32),
-                0,
+        if REQ_LANES == 1:
+            request_idx = tl.full((), 0, tl.int32)
+            query_length = tl.load(query_lengths_ptr)
+            query_position = query_token_idx.to(tl.int64)
+        elif REQ_LANES > 1:
+            req_ids = tl.arange(0, REQ_LANES)
+            ends = tl.load(
+                query_lengths_ptr + req_ids,
+                req_ids < num_requests,
+                other=TL_INT32_MAX,
             )
-            == NUM_REQUESTS
-        )
-        if one_query_per_request & (query_token_idx < NUM_REQUESTS):
-            request_idx = query_token_idx.to(tl.int32)
-            query_length = tl.full((), 1, tl.int32)
-            query_position = tl.full((), 0, tl.int64)
-        else:
             request_idx = tl.minimum(
-                tl.sum((query_token_idx >= query_end_offsets).to(tl.int32), 0),
-                NUM_REQUESTS - 1,
+                tl.sum((query_token_idx >= ends).to(tl.int32), 0),
+                num_requests - 1,
             )
-            query_start_offset = tl.load(
-                QUERY_LENGTHS + request_idx - 1, request_idx > 0, other=0
+            query_start = tl.load(
+                query_lengths_ptr + tl.maximum(request_idx - 1, 0),
+                request_idx > 0,
+                other=0,
             )
-            query_end_offset = tl.load(QUERY_LENGTHS + request_idx)
-            query_length = query_end_offset - query_start_offset
-            query_position = query_token_idx.to(tl.int64) - query_start_offset
+            query_end = tl.load(query_lengths_ptr + request_idx)
+            query_length = query_end - query_start
+            query_position = query_token_idx.to(tl.int64) - query_start
+        else:
+            left = tl.full((), 0, tl.int32)
+            right = (num_requests - 1).to(tl.int32)
+            while left < right:
+                mid = left + (right - left) // 2
+                end = tl.load(query_lengths_ptr + mid)
+                left = tl.where(end <= query_token_idx, mid + 1, left)
+                right = tl.where(end > query_token_idx, mid, right)
+            request_idx = left
+            query_start = tl.load(
+                query_lengths_ptr + tl.maximum(request_idx - 1, 0),
+                request_idx > 0,
+                other=0,
+            )
+            query_end = tl.load(query_lengths_ptr + request_idx)
+            query_length = query_end - query_start
+            query_position = query_token_idx.to(tl.int64) - query_start
     else:
-        request_idx = query_token_idx // QUERY_SEQ_CAPACITY
-        query_position = query_token_idx % QUERY_SEQ_CAPACITY
-        query_length = QUERY_SEQ_CAPACITY
-        if HAS_QUERY_LENGTHS:
-            query_length = tl.load(QUERY_LENGTHS + request_idx)
-    query_position_valid = (query_position >= 0) & (query_position < query_length)
-    kv_start_offset = 0
-    kv_length = KV_SEQ_CAPACITY
-    if not HAS_KV_LENGTHS and KV_SEQ_CAPACITY > TRITON_INT32_MAX:
-        # Large constexpr capacities otherwise infer uint32, which cannot be
-        # mixed with the signed sparse-block divisor in address calculations.
-        kv_length = tl.full((), KV_SEQ_CAPACITY, tl.int64)
-    if HAS_KV_LENGTHS:
-        kv_length = tl.load(KV_LENGTHS + request_idx)
-        if KV_IS_TND:
-            kv_start_offset = tl.load(
-                KV_LENGTHS + request_idx - 1, request_idx > 0, other=0
-            )
-            kv_length -= kv_start_offset
-    kv_end_exclusive = kv_length
-    if CAUSAL:
-        kv_end_exclusive = tl.minimum(
-            kv_length, kv_length - query_length + query_position + 1
+        request_idx = (query_token_idx // query_seq_capacity).to(tl.int32)
+        query_position = (query_token_idx % query_seq_capacity).to(tl.int64)
+        query_length = (
+            tl.load(query_lengths_ptr + request_idx)
+            if HAS_QUERY_LENGTHS
+            else query_seq_capacity
         )
-    kv_end_exclusive = tl.where(
-        query_position_valid, tl.maximum(kv_end_exclusive, 0), 0
+
+    query_valid = (query_position >= 0) & (query_position < query_length)
+    kv_start = tl.full((), 0, tl.int64)
+    if HAS_KV_LENGTHS:
+        kv_len = tl.load(kv_lengths_ptr + request_idx).to(tl.int64)
+        if KV_IS_TND:
+            # Use the high-water mark of previous ends. A decreasing or
+            # negative cumulative end must never expose earlier KV rows again.
+            if REQ_LANES > 1:
+                lanes = tl.arange(0, REQ_LANES)
+                prev = tl.load(kv_lengths_ptr + lanes, lanes < request_idx, other=0)
+                kv_start = tl.max(prev, 0).to(tl.int64)
+            elif REQ_LANES == 0:
+                for offset in range(0, request_idx, 128):
+                    lanes = offset + tl.arange(0, 128)
+                    prev = tl.load(kv_lengths_ptr + lanes, lanes < request_idx, other=0)
+                    kv_start = tl.maximum(kv_start, tl.max(prev, 0).to(tl.int64))
+            kv_start = tl.minimum(kv_start, kv_seq_capacity)
+            kv_len = tl.maximum(tl.minimum(kv_len, kv_seq_capacity) - kv_start, 0)
+        else:
+            # Paged caches have no dense per-request capacity (zero sentinel).
+            kv_len = tl.where(
+                kv_seq_capacity > 0, tl.minimum(kv_len, kv_seq_capacity), kv_len
+            )
+    else:
+        kv_len = tl.full((), 0, tl.int64) + kv_seq_capacity
+    kv_end = (
+        tl.minimum(kv_len, kv_len - query_length + query_position + 1)
+        if CAUSAL
+        else kv_len
     )
-    return request_idx.to(tl.int64), kv_end_exclusive, kv_start_offset.to(tl.int64)
+    kv_end = tl.where(query_valid, tl.maximum(kv_end, 0), 0)
+    return request_idx.to(tl.int64), kv_end, kv_start
+
+
+@triton.jit
+def _sfa_logical_rows(
+    block_indices,
+    sparse_positions,
+    entry_pos,
+    in_bounds,
+    kv_end_i32,
+    SPARSE_BLOCK_SIZE: tl.constexpr,
+    SPARSE_BLOCK_LOG2: tl.constexpr,
+):
+    """Apply the entry-prefix limit before expanding blocks and clipping rows."""
+    if SPARSE_BLOCK_SIZE == 1:
+        logical_row = block_indices
+        valid = (
+            in_bounds
+            & (block_indices >= 0)
+            & (sparse_positions < kv_end_i32)
+            & (block_indices < kv_end_i32)
+        )
+    else:
+        max_valid_blocks = tl.cdiv(kv_end_i32, SPARSE_BLOCK_SIZE)
+        block_valid = (
+            in_bounds
+            & (block_indices >= 0)
+            & (entry_pos < max_valid_blocks)
+            & (block_indices < max_valid_blocks)
+            & (block_indices <= (TL_INT32_MAX >> SPARSE_BLOCK_LOG2))
+        )
+        safe_block_idx = tl.where(block_valid, block_indices, 0)
+        logical_row = (safe_block_idx << SPARSE_BLOCK_LOG2) | (
+            sparse_positions & (SPARSE_BLOCK_SIZE - 1)
+        )
+        valid = block_valid & (logical_row < kv_end_i32)
+    return logical_row, valid
 
 
 @triton.jit
 def _sfa_sparse_cache_rows(
-    SPARSE_INDICES,
-    BLOCK_TABLE,
+    sparse_indices_ptr,
+    block_table_ptr,
     query_token_idx,
     request_idx,
-    kv_end_exclusive,
-    kv_start_offset,
+    kv_end,
+    kv_start,
     sparse_positions,
+    pages_per_request,
+    num_physical_pages,
     NUM_SPARSE_BLOCKS: tl.constexpr,
     SPARSE_BLOCK_SIZE: tl.constexpr,
+    SPARSE_BLOCK_LOG2: tl.constexpr,
     PAGED: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
-    PAGES_PER_REQUEST: tl.constexpr,
+    PAGE_LOG2: tl.constexpr,
+    page_table_buf=None,
 ):
-    """Expand global sparse positions and resolve their masked cache row addresses."""
-    sparse_entry_positions = sparse_positions // SPARSE_BLOCK_SIZE
-    logical_sparse_blocks = tl.load(
-        SPARSE_INDICES + query_token_idx * NUM_SPARSE_BLOCKS + sparse_entry_positions,
-        sparse_entry_positions < NUM_SPARSE_BLOCKS,
-        other=TL_INVALID_SPARSE_INDEX,
+    entry_pos = (
+        sparse_positions
+        if SPARSE_BLOCK_SIZE == 1
+        else (sparse_positions >> SPARSE_BLOCK_LOG2)
     )
-    logical_kv_indices = (
-        logical_sparse_blocks.to(tl.int64) * SPARSE_BLOCK_SIZE
-        + sparse_positions % SPARSE_BLOCK_SIZE
+    in_bounds = entry_pos < NUM_SPARSE_BLOCKS
+    idx_base = sparse_indices_ptr + query_token_idx * NUM_SPARSE_BLOCKS
+    block_indices = tl.load(
+        idx_base + tl.where(in_bounds, entry_pos, 0), in_bounds, other=-1
     )
-    valid_kv_mask = (
-        (sparse_entry_positions < NUM_SPARSE_BLOCKS)
-        & (sparse_entry_positions < tl.cdiv(kv_end_exclusive, SPARSE_BLOCK_SIZE))
-        & (logical_sparse_blocks >= 0)
-        & (logical_kv_indices < kv_end_exclusive)
+    kv_end_i32 = tl.minimum(kv_end, TL_INT32_MAX).to(tl.int32)
+    logical_row, valid = _sfa_logical_rows(
+        block_indices,
+        sparse_positions,
+        entry_pos,
+        in_bounds,
+        kv_end_i32,
+        SPARSE_BLOCK_SIZE,
+        SPARSE_BLOCK_LOG2,
     )
     if PAGED:
-        valid_kv_mask &= logical_kv_indices // PAGE_SIZE < PAGES_PER_REQUEST
-    logical_kv_indices = tl.where(valid_kv_mask, logical_kv_indices, 0)
-    if PAGED:
-        physical_page_ids = tl.load(
-            BLOCK_TABLE
-            + request_idx * PAGES_PER_REQUEST
-            + logical_kv_indices // PAGE_SIZE,
-            valid_kv_mask,
-            other=0,
+        logical_page = (
+            (logical_row >> PAGE_LOG2) if PAGE_LOG2 >= 0 else (logical_row // PAGE_SIZE)
         )
-        cache_row_indices = (
-            physical_page_ids.to(tl.int64) * PAGE_SIZE + logical_kv_indices % PAGE_SIZE
+        page_offset = (
+            (logical_row & (PAGE_SIZE - 1))
+            if PAGE_LOG2 >= 0
+            else (logical_row % PAGE_SIZE)
         )
+        valid &= logical_page < pages_per_request
+        safe_logical_page = tl.where(valid, logical_page, 0)
+        if page_table_buf is not None:
+            physical_page = tl.gather(page_table_buf, safe_logical_page, 0).to(
+                tl.int32, bitcast=True
+            )
+        else:
+            block_table_row_ptr = block_table_ptr + request_idx * pages_per_request
+            physical_page = tl.load(
+                block_table_row_ptr + safe_logical_page, valid, other=-1
+            )
+        valid &= (physical_page >= 0) & (
+            physical_page < num_physical_pages.to(tl.int32)
+        )
+        rows = tl.where(valid, physical_page * PAGE_SIZE + page_offset, 0)
     else:
-        cache_row_indices = kv_start_offset + logical_kv_indices
-    return cache_row_indices, valid_kv_mask
+        rows = tl.where(valid, kv_start.to(tl.int32) + logical_row, 0)
+    return rows, valid
 
 
 @triton.jit
 def _sfa_load_cache(
-    CACHE,
+    cache_ptr,
     row_indices,
-    column_indices,
+    col_indices,
     ROW_WIDTH: tl.constexpr,
-    CACHE_ACCESS_SPEC: tl.constexpr,
-    valid_row_mask=None,
+    SPEC: tl.constexpr,
+    mask=None,
+    USE_I64_CACHE: tl.constexpr = False,
 ):
-    if CACHE_ACCESS_SPEC is None:
-        if valid_row_mask is None:
-            return tl.load(
-                CACHE + row_indices[:, None] * ROW_WIDTH + column_indices[None, :]
-            )
-        else:
-            return tl.load(
-                CACHE + row_indices[:, None] * ROW_WIDTH + column_indices[None, :],
-                valid_row_mask[:, None],
-                other=0,
-            )
+    if SPEC is None:
+        row_addr = row_indices.to(tl.int64) if USE_I64_CACHE else row_indices
+        ptrs = cache_ptr + row_addr[:, None] * ROW_WIDTH + col_indices[None, :]
+        return tl.load(ptrs) if mask is None else tl.load(ptrs, mask[:, None], other=0)
+    elif SPEC[1] == 0 and SPEC[2] == 0 and SPEC[3] == 0:
+        value = tl.load(cache_ptr)
+        values = tl.full(
+            (row_indices.shape[0], col_indices.shape[0]),
+            value,
+            cache_ptr.dtype.element_ty,
+        )
+        return (
+            values
+            if mask is None
+            else tl.where(mask[:, None], values, 0.0).to(cache_ptr.dtype.element_ty)
+        )
     else:
-        rows_per_group: tl.constexpr = CACHE_ACCESS_SPEC[0]
-        group_stride_elems: tl.constexpr = CACHE_ACCESS_SPEC[1]
-        row_stride_elems: tl.constexpr = CACHE_ACCESS_SPEC[2]
-        column_stride_elems: tl.constexpr = CACHE_ACCESS_SPEC[3]
-        requires_int64_element_offsets: tl.constexpr = CACHE_ACCESS_SPEC[
-            TL_CACHE_SPEC_INT64_OFFSETS_INDEX
-        ]
-        address_row_indices = row_indices.to(
-            tl.int64 if requires_int64_element_offsets else tl.int32
+        rows_per_group: tl.constexpr = SPEC[0]
+        group_stride: tl.constexpr = SPEC[1]
+        row_stride: tl.constexpr = SPEC[2]
+        col_stride: tl.constexpr = SPEC[3]
+        use_i64: tl.constexpr = SPEC[4]
+        idx = row_indices.to(tl.int64 if use_i64 else tl.int32)
+        base = (idx // rows_per_group) * group_stride + (
+            idx % rows_per_group
+        ) * row_stride
+        offs = (
+            base[:, None]
+            + col_indices[None, :].to(tl.int64 if use_i64 else tl.int32) * col_stride
         )
-        row_base_offsets = (
-            address_row_indices // rows_per_group
-        ) * group_stride_elems + (
-            address_row_indices % rows_per_group
-        ) * row_stride_elems
-        element_offsets = (
-            row_base_offsets[:, None]
-            + column_indices[None, :].to(
-                tl.int64 if requires_int64_element_offsets else tl.int32
-            )
-            * column_stride_elems
-        )
-        flat_element_offsets = tl.reshape(
-            element_offsets, (row_indices.shape[0] * column_indices.shape[0],)
-        )
-        if valid_row_mask is None:
-            cache_values = tl.load(CACHE + flat_element_offsets)
+        flat = tl.reshape(offs, (row_indices.shape[0] * col_indices.shape[0],))
+        if mask is None:
+            vals = tl.load(cache_ptr + flat)
         else:
-            flat_valid_mask = tl.reshape(
-                tl.broadcast_to(valid_row_mask[:, None], element_offsets.shape),
-                flat_element_offsets.shape,
+            flat_mask = tl.reshape(
+                tl.broadcast_to(mask[:, None], offs.shape), flat.shape
             )
-            cache_values = tl.load(
-                CACHE + flat_element_offsets, flat_valid_mask, other=0
-            )
-        return tl.reshape(cache_values, element_offsets.shape)
+            vals = tl.load(cache_ptr + flat, flat_mask, other=0)
+        return tl.reshape(vals, offs.shape)
 
 
 @triton.jit
-def _sfa_load_cache_rowblock(
-    CACHE,
+def _sfa_store_strided_rows(
+    cache_ptr,
+    dst_tok_ptr,
     row_indices,
-    column_indices,
+    dst_base,
+    col_indices,
     ROW_WIDTH: tl.constexpr,
-    CACHE_ACCESS_SPEC: tl.constexpr,
-    valid_row_mask=None,
+    SPEC: tl.constexpr,
+    valid_mask,
+    ALL_VALID: tl.constexpr,
 ):
-    if CACHE_ACCESS_SPEC is None:
-        if valid_row_mask is None:
-            return tl.load(
-                CACHE + row_indices[:, None] * ROW_WIDTH + column_indices[None, :]
-            )
-        else:
-            return tl.load(
-                CACHE + row_indices[:, None] * ROW_WIDTH + column_indices[None, :],
-                valid_row_mask[:, None],
-                other=0,
-            )
-    else:
-        rows_per_group: tl.constexpr = CACHE_ACCESS_SPEC[0]
-        group_stride_elems: tl.constexpr = CACHE_ACCESS_SPEC[1]
-        row_stride_elems: tl.constexpr = CACHE_ACCESS_SPEC[2]
-        column_stride_elems: tl.constexpr = CACHE_ACCESS_SPEC[3]
-        requires_int64_element_offsets: tl.constexpr = CACHE_ACCESS_SPEC[
-            TL_CACHE_SPEC_INT64_OFFSETS_INDEX
-        ]
-        address_row_indices = row_indices.to(
-            tl.int64 if requires_int64_element_offsets else tl.int32
+    """Gather strided cache rows directly into dst_tok_ptr without an O(R^2) UB rebuild."""
+    rows_per_group: tl.constexpr = SPEC[0]
+    group_stride: tl.constexpr = SPEC[1]
+    row_stride: tl.constexpr = SPEC[2]
+    col_stride: tl.constexpr = SPEC[3]
+    use_i64: tl.constexpr = SPEC[4]
+    idx = row_indices.to(tl.int64 if use_i64 else tl.int32)
+    bases = (idx // rows_per_group) * group_stride + (idx % rows_per_group) * row_stride
+    if group_stride == 0 and row_stride == 0 and col_stride == 0:
+        # A scalar broadcast (including NoPE) must stay a scalar load.
+        # Ascend cannot lower a vector of identical zero-stride pointers.
+        value = tl.load(cache_ptr)
+        dst_rows = dst_base + tl.arange(0, row_indices.shape[0])
+        values = tl.full(
+            (row_indices.shape[0], ROW_WIDTH), value, cache_ptr.dtype.element_ty
         )
-        row_base_offsets = (
-            address_row_indices // rows_per_group
-        ) * group_stride_elems + (
-            address_row_indices % rows_per_group
-        ) * row_stride_elems
-        if column_stride_elems == 0:
-            if valid_row_mask is None:
-                cache_values = tl.load(CACHE + row_base_offsets)
+        tl.store(
+            dst_tok_ptr + dst_rows[:, None] * ROW_WIDTH + col_indices[None, :],
+            values if ALL_VALID else tl.where(valid_mask[:, None], values, 0.0),
+        )
+    elif col_stride == 0:
+        vals = (
+            tl.load(cache_ptr + bases)
+            if ALL_VALID
+            else tl.load(cache_ptr + bases, valid_mask, other=0)
+        )
+        dst_rows = dst_base + tl.arange(0, row_indices.shape[0])
+        tl.store(
+            dst_tok_ptr + dst_rows[:, None] * ROW_WIDTH + col_indices[None, :],
+            tl.broadcast_to(vals[:, None], (row_indices.shape[0], ROW_WIDTH)),
+        )
+    else:
+        pos = tl.arange(0, row_indices.shape[0])
+        for row_idx in range(row_indices.shape[0]):
+            sel = pos == row_idx
+            dst_ptr = dst_tok_ptr + (dst_base + row_idx) * ROW_WIDTH + col_indices
+            if ALL_VALID:
+                row_off = tl.sum(tl.where(sel, bases, 0), 0)
+                row_block_ptr = tl.make_block_ptr(
+                    cache_ptr + row_off,
+                    (ROW_WIDTH,),
+                    (col_stride,),
+                    (0,),
+                    (ROW_WIDTH,),
+                    (0,),
+                )
+                tl.store(dst_ptr, tl.load(row_block_ptr))
             else:
-                cache_values = tl.load(
-                    CACHE + row_base_offsets, valid_row_mask, other=0
-                )
-            return tl.broadcast_to(
-                cache_values[:, None], (row_indices.shape[0], ROW_WIDTH)
-            )
-        else:
-            row_positions = tl.arange(0, row_indices.shape[0])
-            cache_tile = tl.full(
-                (row_indices.shape[0], ROW_WIDTH), 0, CACHE.dtype.element_ty
-            )
-            for row_position in range(row_indices.shape[0]):
-                row_base_offset = tl.sum(
-                    tl.where(row_positions == row_position, row_base_offsets, 0), 0
-                )
-                row_is_valid = True
-                if valid_row_mask is not None:
-                    row_is_valid = (
-                        tl.sum(
-                            ((row_positions == row_position) & valid_row_mask).to(
-                                tl.int32
-                            ),
-                            0,
-                        )
-                        > 0
-                    )
-                if row_is_valid:
-                    cache_row_ptr = tl.make_block_ptr(
-                        CACHE + row_base_offset,
+                if tl.sum((sel & valid_mask).to(tl.int32), 0) > 0:
+                    row_off = tl.sum(tl.where(sel, bases, 0), 0)
+                    row_block_ptr = tl.make_block_ptr(
+                        cache_ptr + row_off,
                         (ROW_WIDTH,),
-                        (column_stride_elems,),
+                        (col_stride,),
                         (0,),
                         (ROW_WIDTH,),
                         (0,),
                     )
-                    cache_values = tl.load(cache_row_ptr)
-                    cache_tile = tl.where(
-                        row_positions[:, None] == row_position,
-                        cache_values[None, :],
-                        cache_tile,
+                    tl.store(dst_ptr, tl.load(row_block_ptr))
+                else:
+                    tl.store(
+                        dst_ptr,
+                        tl.zeros((ROW_WIDTH,), cache_ptr.dtype.element_ty),
                     )
-            return cache_tile
 
 
 @triton.jit
 def _sfa_copy_strided(
-    INPUT,
-    OUTPUT,
+    input_ptr,
+    output_ptr,
     NUM_ELEMENTS: tl.constexpr,
     INPUT_SHAPE: tl.constexpr,
     INPUT_STRIDES: tl.constexpr,
-    COPY_BLOCK_ELEMENTS: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
-    for copy_block_idx in range(
-        tl.program_id(0),
-        triton.cdiv(NUM_ELEMENTS, COPY_BLOCK_ELEMENTS),
-        tl.num_programs(0),
+    for blk in range(
+        tl.program_id(0), triton.cdiv(NUM_ELEMENTS, BLOCK), tl.num_programs(0)
     ):
-        flat_indices = copy_block_idx.to(tl.int64) * COPY_BLOCK_ELEMENTS + tl.arange(
-            0, COPY_BLOCK_ELEMENTS
-        ).to(tl.int64)
-        remaining_indices = flat_indices
-        input_element_offsets = tl.full((COPY_BLOCK_ELEMENTS,), 0, tl.int64)
+        flat = blk.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        rem = flat
+        offs = tl.zeros((BLOCK,), tl.int64)
         for axis in tl.static_range(len(INPUT_SHAPE) - 1, -1, -1):
-            input_element_offsets += (
-                remaining_indices % INPUT_SHAPE[axis]
-            ) * INPUT_STRIDES[axis]
-            remaining_indices = remaining_indices // INPUT_SHAPE[axis]
+            offs += (rem % INPUT_SHAPE[axis]) * INPUT_STRIDES[axis]
+            rem = rem // INPUT_SHAPE[axis]
         tl.store(
-            OUTPUT + flat_indices,
-            tl.load(
-                INPUT + input_element_offsets, flat_indices < NUM_ELEMENTS, other=0
-            ),
-            flat_indices < NUM_ELEMENTS,
+            output_ptr + flat,
+            tl.load(input_ptr + offs, flat < NUM_ELEMENTS, other=0),
+            flat < NUM_ELEMENTS,
         )
 
 
 def _sfa_make_contiguous(tensor):
     if tensor is None or tensor.is_contiguous():
         return tensor
-    contiguous_tensor = torch.empty(
-        tuple(tensor.shape), dtype=tensor.dtype, device=tensor.device
-    )
+    out = torch.empty(tuple(tensor.shape), dtype=tensor.dtype, device=tensor.device)
     num_programs = min(
-        triton.cdiv(tensor.numel(), STRIDED_COPY_BLOCK_ELEMENTS),
+        triton.cdiv(tensor.numel(), STRIDED_COPY_BLOCK),
         _get_core_num(tensor.device)[1],
     )
     _sfa_copy_strided[(num_programs,)](
         tensor,
-        contiguous_tensor,
+        out,
         tensor.numel(),
         tuple(tensor.shape),
         tuple(tensor.stride()),
-        STRIDED_COPY_BLOCK_ELEMENTS,
+        STRIDED_COPY_BLOCK,
     )
-    return contiguous_tensor
+    return out
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "token_offset",
+        "num_query_tokens",
+        "query_seq_capacity",
+        "kv_seq_capacity",
+        "num_physical_pages",
+        "num_requests",
+        "pages_per_request",
+    ]
+)
 def _sfa_gather_sparse_kv(
-    KV,
-    KEY_ROPE,
-    SPARSE_INDICES,
-    BLOCK_TABLE,
-    GATHERED_KV,
-    GATHERED_KEY_ROPE,
-    ADDITIVE_ATTENTION_MASK,
-    KV_END_EXCLUSIVE,
-    QUERY_LENGTHS,
-    KV_LENGTHS,
+    kv_ptr,
+    key_rope_ptr,
+    sparse_indices_ptr,
+    block_table_ptr,
+    gathered_kv_ptr,
+    gathered_key_rope_ptr,
+    additive_mask_ptr,
+    kv_end_out_ptr,
+    query_lengths_ptr,
+    kv_lengths_ptr,
+    token_offset,
+    num_query_tokens,
+    query_seq_capacity,
+    kv_seq_capacity,
+    num_physical_pages,
+    num_requests,
+    pages_per_request,
+    REQ_LANES: tl.constexpr,
+    PT_LANES: tl.constexpr,
     NUM_SPARSE_BLOCKS: tl.constexpr,
-    PADDED_SPARSE_BLOCKS: tl.constexpr,
+    PADDED_SPARSE: tl.constexpr,
+    SPARSE_BLOCK_SIZE: tl.constexpr,
+    SPARSE_BLOCK_LOG2: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
-    NUM_QUERY_TOKENS: tl.constexpr,
-    NUM_REQUESTS: tl.constexpr,
-    QUERY_SEQ_CAPACITY: tl.constexpr,
+    PAGE_LOG2: tl.constexpr,
     QUERY_IS_TND: tl.constexpr,
+    KV_IS_TND: tl.constexpr,
+    PAGED: tl.constexpr,
     HAS_QUERY_LENGTHS: tl.constexpr,
+    HAS_KV_LENGTHS: tl.constexpr,
     CAUSAL: tl.constexpr,
-    PAGES_PER_REQUEST: tl.constexpr,
-    GATHER_BLOCK_ROWS: tl.constexpr,
-    NUM_CORES: tl.constexpr,
-    KV_ACCESS_SPEC: tl.constexpr = None,
-    KEY_ROPE_ACCESS_SPEC: tl.constexpr = None,
-    GENERAL: tl.constexpr = False,
-    SPARSE_BLOCK_SIZE: tl.constexpr = 1,
-    PAGED: tl.constexpr = True,
-    KV_IS_TND: tl.constexpr = False,
-    KV_SEQ_CAPACITY: tl.constexpr = 0,
-    HAS_KV_LENGTHS: tl.constexpr = True,
+    GATHER_ROWS: tl.constexpr,
+    KV_SPEC: tl.constexpr = None,
+    ROPE_SPEC: tl.constexpr = None,
+    USE_I64_CACHE: tl.constexpr = False,
 ):
-    MASKED_GATHER_BLOCK_ROWS: tl.constexpr = (
-        TL_WIDE_OFFSET_GATHER_ROWS
-        if GATHER_BLOCK_ROWS == TL_WIDE_OFFSET_GATHER_ROWS
-        else TL_MASKED_GATHER_ROWS
-    )
-    program_id = tl.program_id(0)
-    for token_idx in range(NUM_QUERY_TOKENS):
-        query_token_idx = token_idx.to(tl.int64)
-        request_idx, kv_end_exclusive, kv_start_offset = _sfa_query_meta(
-            query_token_idx,
-            QUERY_LENGTHS,
-            KV_LENGTHS,
-            NUM_REQUESTS,
-            QUERY_SEQ_CAPACITY,
-            KV_SEQ_CAPACITY,
-            QUERY_IS_TND,
-            KV_IS_TND,
-            HAS_QUERY_LENGTHS,
-            HAS_KV_LENGTHS,
-            CAUSAL,
-        )
-        if not PAGED and not KV_IS_TND:
-            kv_start_offset = request_idx * KV_SEQ_CAPACITY
-        if not GENERAL:
-            page_table_indices = tl.arange(0, triton.next_power_of_2(PAGES_PER_REQUEST))
-            request_page_table = tl.load(
-                BLOCK_TABLE + request_idx * PAGES_PER_REQUEST + page_table_indices,
-                mask=page_table_indices < PAGES_PER_REQUEST,
-                other=0,
+    blocks_per_token: tl.constexpr = PADDED_SPARSE // GATHER_ROWS
+    pid = tl.program_id(0)
+    num_cores = tl.num_programs(0)
+    kv_cols = tl.arange(0, TL_KV_DIM)
+    rope_cols = tl.arange(0, TL_ROPE_DIM)
+    if PT_LANES > 0:
+        page_table_idx = tl.arange(0, PT_LANES)
+        page_table_buf = tl.full((PT_LANES,), -1, tl.int32).to(tl.float32, bitcast=True)
+        cached_request_idx = tl.full((), -1, tl.int64)
+    else:
+        page_table_buf = None
+        cached_request_idx = tl.full((), -1, tl.int64)
+    for token_idx in range(num_query_tokens):
+        first_blk = (
+            pid + num_cores - (token_idx * blocks_per_token) % num_cores
+        ) % num_cores
+        if (first_blk < blocks_per_token) or (pid == 0):
+            local_token_idx = token_idx.to(tl.int64)
+            global_token_idx = (token_offset + token_idx).to(tl.int64)
+            request_idx, kv_end, kv_start = _sfa_query_meta(
+                global_token_idx,
+                query_lengths_ptr,
+                kv_lengths_ptr,
+                num_requests,
+                query_seq_capacity,
+                kv_seq_capacity,
+                REQ_LANES,
+                QUERY_IS_TND,
+                KV_IS_TND,
+                HAS_QUERY_LENGTHS,
+                HAS_KV_LENGTHS,
+                CAUSAL,
             )
-        if program_id == 0:
-            tl.store(KV_END_EXCLUSIVE + query_token_idx, kv_end_exclusive)
-        first_gather_block = (
-            program_id
-            + NUM_CORES
-            - (token_idx * (PADDED_SPARSE_BLOCKS // GATHER_BLOCK_ROWS)) % NUM_CORES
-        ) % NUM_CORES
-        for gather_block_idx in range(
-            first_gather_block, PADDED_SPARSE_BLOCKS // GATHER_BLOCK_ROWS, NUM_CORES
-        ):
-            sparse_positions = gather_block_idx * GATHER_BLOCK_ROWS + tl.arange(
-                0, GATHER_BLOCK_ROWS
-            )
-            if GENERAL:
-                physical_row_indices, valid_kv_mask = _sfa_sparse_cache_rows(
-                    SPARSE_INDICES,
-                    BLOCK_TABLE,
-                    query_token_idx,
-                    request_idx,
-                    kv_end_exclusive,
-                    kv_start_offset,
-                    sparse_positions,
-                    NUM_SPARSE_BLOCKS,
-                    SPARSE_BLOCK_SIZE,
-                    PAGED,
-                    PAGE_SIZE,
-                    PAGES_PER_REQUEST,
-                )
-            else:
-                logical_kv_indices = tl.load(
-                    SPARSE_INDICES
-                    + query_token_idx * NUM_SPARSE_BLOCKS
-                    + sparse_positions,
-                    sparse_positions < NUM_SPARSE_BLOCKS,
-                    other=-1,
-                )
-                valid_kv_mask = (
-                    (logical_kv_indices >= 0)
-                    & (logical_kv_indices < kv_end_exclusive)
-                    & (sparse_positions < kv_end_exclusive)
-                )
-                valid_kv_mask &= logical_kv_indices // PAGE_SIZE < PAGES_PER_REQUEST
-            tl.store(
-                ADDITIVE_ATTENTION_MASK
-                + query_token_idx * PADDED_SPARSE_BLOCKS
-                + sparse_positions,
-                tl.where(valid_kv_mask, 0.0, float("-inf")),
-            )
-            if not GENERAL:
-                logical_kv_indices = tl.where(valid_kv_mask, logical_kv_indices, 0)
-                # Preserve int32 page-ID bits through float32 gather; this is
-                # not a numeric cast. The original lowering rationale is unverified.
-                physical_page_ids = tl.gather(
-                    request_page_table.to(tl.float32, bitcast=True),
-                    logical_kv_indices // PAGE_SIZE,
-                    0,
-                ).to(tl.int32, bitcast=True)
-                physical_row_indices = (
-                    physical_page_ids.to(tl.int64) * PAGE_SIZE
-                    + logical_kv_indices % PAGE_SIZE
-                )
-            kv_columns = tl.arange(0, TL_KV_DIM)
-            rope_columns = tl.arange(0, TL_ROPE_DIM)
-            valid_rows = tl.sum(valid_kv_mask.to(tl.int32), 0)
-            if GENERAL and valid_rows == 0:
-                tl.store(
-                    GATHERED_KV
-                    + (
-                        query_token_idx * PADDED_SPARSE_BLOCKS
-                        + sparse_positions[:, None]
-                    )
-                    * TL_KV_DIM
-                    + kv_columns[None, :],
-                    0.0,
-                )
-                tl.store(
-                    GATHERED_KEY_ROPE
-                    + (
-                        query_token_idx * PADDED_SPARSE_BLOCKS
-                        + sparse_positions[:, None]
-                    )
-                    * TL_ROPE_DIM
-                    + rope_columns[None, :],
-                    0.0,
-                )
-            elif valid_rows == GATHER_BLOCK_ROWS:
-                kv_tile = _sfa_load_cache_rowblock(
-                    KV, physical_row_indices, kv_columns, TL_KV_DIM, KV_ACCESS_SPEC
-                )
-                key_rope_tile = _sfa_load_cache_rowblock(
-                    KEY_ROPE,
-                    physical_row_indices,
-                    rope_columns,
-                    TL_ROPE_DIM,
-                    KEY_ROPE_ACCESS_SPEC,
-                )
-                tl.store(
-                    GATHERED_KV
-                    + (
-                        query_token_idx * PADDED_SPARSE_BLOCKS
-                        + sparse_positions[:, None]
-                    )
-                    * TL_KV_DIM
-                    + kv_columns[None, :],
-                    kv_tile,
-                )
-                tl.store(
-                    GATHERED_KEY_ROPE
-                    + (
-                        query_token_idx * PADDED_SPARSE_BLOCKS
-                        + sparse_positions[:, None]
-                    )
-                    * TL_ROPE_DIM
-                    + rope_columns[None, :],
-                    key_rope_tile,
-                )
-
-            else:
-                for subblock_idx in range(
-                    GATHER_BLOCK_ROWS // MASKED_GATHER_BLOCK_ROWS
-                ):
-                    subblock_sparse_positions = (
-                        gather_block_idx * GATHER_BLOCK_ROWS
-                        + subblock_idx * MASKED_GATHER_BLOCK_ROWS
-                        + tl.arange(0, MASKED_GATHER_BLOCK_ROWS)
-                    )
-                    if GENERAL:
-                        subblock_physical_row_indices, subblock_valid_kv_mask = (
-                            _sfa_sparse_cache_rows(
-                                SPARSE_INDICES,
-                                BLOCK_TABLE,
-                                query_token_idx,
-                                request_idx,
-                                kv_end_exclusive,
-                                kv_start_offset,
-                                subblock_sparse_positions,
-                                NUM_SPARSE_BLOCKS,
-                                SPARSE_BLOCK_SIZE,
-                                PAGED,
-                                PAGE_SIZE,
-                                PAGES_PER_REQUEST,
-                            )
+            if not PAGED and not KV_IS_TND:
+                kv_start = request_idx * kv_seq_capacity
+            if pid == 0:
+                tl.store(kv_end_out_ptr + local_token_idx, kv_end)
+            if first_blk < blocks_per_token:
+                if PT_LANES > 0:
+                    request_idx_i64 = request_idx.to(tl.int64)
+                    if request_idx_i64 != cached_request_idx:
+                        block_table_row_ptr = (
+                            block_table_ptr + request_idx_i64 * pages_per_request
                         )
-                    else:
-                        subblock_logical_kv_indices = tl.load(
-                            SPARSE_INDICES
-                            + query_token_idx * NUM_SPARSE_BLOCKS
-                            + subblock_sparse_positions,
-                            subblock_sparse_positions < NUM_SPARSE_BLOCKS,
+                        page_table_buf = tl.load(
+                            block_table_row_ptr + page_table_idx,
+                            page_table_idx < pages_per_request,
                             other=-1,
-                        )
-                        subblock_valid_kv_mask = (
-                            (subblock_logical_kv_indices >= 0)
-                            & (subblock_logical_kv_indices < kv_end_exclusive)
-                            & (subblock_sparse_positions < kv_end_exclusive)
-                        )
-                        subblock_valid_kv_mask &= (
-                            subblock_logical_kv_indices // PAGE_SIZE < PAGES_PER_REQUEST
-                        )
-                    if not GENERAL:
-                        subblock_logical_kv_indices = tl.where(
-                            subblock_valid_kv_mask, subblock_logical_kv_indices, 0
-                        )
-                        # Preserve int32 page-ID bits through float32 gather; this is
-                        # not a numeric cast. The original lowering rationale is unverified.
-                        subblock_physical_page_ids = tl.gather(
-                            request_page_table.to(tl.float32, bitcast=True),
-                            subblock_logical_kv_indices // PAGE_SIZE,
-                            0,
-                        ).to(tl.int32, bitcast=True)
-                        subblock_physical_row_indices = (
-                            subblock_physical_page_ids.to(tl.int64) * PAGE_SIZE
-                            + subblock_logical_kv_indices % PAGE_SIZE
-                        )
-                    subblock_kv_tile = _sfa_load_cache_rowblock(
-                        KV,
-                        subblock_physical_row_indices,
-                        kv_columns,
-                        TL_KV_DIM,
-                        KV_ACCESS_SPEC,
-                        subblock_valid_kv_mask,
-                    )
-                    tl.store(
-                        GATHERED_KV
-                        + (
-                            query_token_idx * PADDED_SPARSE_BLOCKS
-                            + subblock_sparse_positions[:, None]
-                        )
-                        * TL_KV_DIM
-                        + kv_columns[None, :],
-                        subblock_kv_tile,
-                    )
-                    subblock_key_rope_tile = _sfa_load_cache_rowblock(
-                        KEY_ROPE,
-                        subblock_physical_row_indices,
-                        rope_columns,
-                        TL_ROPE_DIM,
-                        KEY_ROPE_ACCESS_SPEC,
-                        subblock_valid_kv_mask,
-                    )
-                    tl.store(
-                        GATHERED_KEY_ROPE
-                        + (
-                            query_token_idx * PADDED_SPARSE_BLOCKS
-                            + subblock_sparse_positions[:, None]
-                        )
-                        * TL_ROPE_DIM
-                        + rope_columns[None, :],
-                        subblock_key_rope_tile,
-                    )
-
-
-@triton.jit
-def _sfa_prepare_indices(
-    SPARSE_INDICES,
-    BLOCK_TABLE,
-    QUERY_LENGTHS,
-    KV_LENGTHS,
-    PHYSICAL_ROW_INDICES,
-    PACKED_QUERY_META,
-    PAGES_PER_REQUEST: tl.constexpr,
-    NUM_QUERY_TOKENS: tl.constexpr,
-    NUM_REQUESTS: tl.constexpr,
-    QUERY_SEQ_CAPACITY: tl.constexpr,
-    QUERY_IS_TND: tl.constexpr,
-    HAS_QUERY_LENGTHS: tl.constexpr,
-    CAUSAL: tl.constexpr,
-    NUM_CORES: tl.constexpr,
-    ALLOW_EXACT_SORT: tl.constexpr = False,
-    SHARED_KV_ROW_LAYOUT: tl.constexpr = None,
-):
-    program_id = tl.program_id(0)
-    for query_token_idx in range(program_id, NUM_QUERY_TOKENS, NUM_CORES):
-        request_idx, kv_end_exclusive, _ = _sfa_query_meta(
-            query_token_idx,
-            QUERY_LENGTHS,
-            KV_LENGTHS,
-            NUM_REQUESTS,
-            QUERY_SEQ_CAPACITY,
-            0,
-            QUERY_IS_TND,
-            False,
-            HAS_QUERY_LENGTHS,
-            True,
-            CAUSAL,
-        )
-        kv_end_exclusive = kv_end_exclusive.to(tl.int32)
-        sparse_positions = tl.arange(0, TL_FAST_SPARSE_ENTRIES)
-        logical_kv_indices = tl.load(
-            SPARSE_INDICES + query_token_idx * TL_FAST_SPARSE_ENTRIES + sparse_positions
-        )
-        valid_kv_mask = (
-            (logical_kv_indices >= 0)
-            & (logical_kv_indices < kv_end_exclusive)
-            & (sparse_positions < kv_end_exclusive)
-        )
-        valid_kv_mask &= logical_kv_indices // TL_FAST_PAGE_SIZE < PAGES_PER_REQUEST
-        all_sparse_entries_valid = (
-            tl.sum(valid_kv_mask.to(tl.int32), 0) == TL_FAST_SPARSE_ENTRIES
-        )
-        page_table_indices = tl.arange(0, triton.next_power_of_2(PAGES_PER_REQUEST))
-        request_page_table = tl.load(
-            BLOCK_TABLE + request_idx * PAGES_PER_REQUEST + page_table_indices,
-            page_table_indices < PAGES_PER_REQUEST,
-            other=0,
-        )
-        safe_logical_kv_indices = tl.where(valid_kv_mask, logical_kv_indices, 0)
-        # Preserve int32 page-ID bits through float32 gather; this is
-        # not a numeric cast. The original lowering rationale is unverified.
-        physical_page_ids = tl.gather(
-            request_page_table.to(tl.float32, bitcast=True),
-            safe_logical_kv_indices >> TL_FAST_PAGE_SIZE_LOG2,
-            0,
-        ).to(tl.int32, bitcast=True)
-        physical_row_indices = physical_page_ids * TL_FAST_PAGE_SIZE + (
-            safe_logical_kv_indices & TL_FAST_PAGE_OFFSET_MASK
-        )
-        if SHARED_KV_ROW_LAYOUT is not None:
-            rows_per_page: tl.constexpr = SHARED_KV_ROW_LAYOUT[0]
-            page_stride_rows: tl.constexpr = SHARED_KV_ROW_LAYOUT[1]
-            row_stride_rows: tl.constexpr = SHARED_KV_ROW_LAYOUT[2]
-            physical_row_indices = (
-                physical_row_indices // rows_per_page
-            ) * page_stride_rows + (
-                physical_row_indices % rows_per_page
-            ) * row_stride_rows
-        prepared_row_indices = tl.where(
-            valid_kv_mask, physical_row_indices, TL_INVALID_SPARSE_INDEX
-        )
-        if ALLOW_EXACT_SORT:
-            # Only full, widely scattered selections benefit from reordering.
-            # Short windows and already ordered selections retain their order.
-            if (kv_end_exclusive > TL_SORT_MIN_LOGICAL_SPAN) & all_sparse_entries_valid:
-                logical_index_span = tl.max(safe_logical_kv_indices, 0) - tl.min(
-                    safe_logical_kv_indices, 0
+                        ).to(tl.float32, bitcast=True)
+                        cached_request_idx = request_idx_i64
+                gathered_kv_tok_ptr = (
+                    gathered_kv_ptr + local_token_idx * PADDED_SPARSE * TL_KV_DIM
                 )
-                if logical_index_span > TL_SORT_MIN_LOGICAL_SPAN:
-                    previous_logical_kv_indices = tl.load(
-                        SPARSE_INDICES
-                        + query_token_idx * TL_FAST_SPARSE_ENTRIES
-                        + sparse_positions
-                        - 1,
-                        sparse_positions > 0,
-                        other=TL_INVALID_SPARSE_INDEX,
+                gathered_rope_tok_ptr = (
+                    gathered_key_rope_ptr
+                    + local_token_idx * PADDED_SPARSE * TL_ROPE_DIM
+                )
+                mask_tok_ptr = additive_mask_ptr + local_token_idx * PADDED_SPARSE
+                for blk in range(first_blk, blocks_per_token, num_cores):
+                    blk_base = blk * GATHER_ROWS
+                    sparse_positions = blk_base + tl.arange(0, GATHER_ROWS)
+                    rows, valid = _sfa_sparse_cache_rows(
+                        sparse_indices_ptr,
+                        block_table_ptr,
+                        global_token_idx,
+                        request_idx,
+                        kv_end,
+                        kv_start,
+                        sparse_positions,
+                        pages_per_request,
+                        num_physical_pages,
+                        NUM_SPARSE_BLOCKS,
+                        SPARSE_BLOCK_SIZE,
+                        SPARSE_BLOCK_LOG2,
+                        PAGED,
+                        PAGE_SIZE,
+                        PAGE_LOG2,
+                        page_table_buf,
                     )
-                    indices_are_sorted = (
-                        tl.sum(
-                            (
-                                (sparse_positions > 0)
-                                & (logical_kv_indices < previous_logical_kv_indices)
-                            ).to(tl.int32),
-                            0,
+                    tl.store(
+                        mask_tok_ptr + sparse_positions,
+                        tl.where(valid, 0.0, float("-inf")),
+                    )
+                    num_valid = tl.sum(valid.to(tl.int32), 0)
+                    if num_valid == 0:
+                        tl.store(
+                            gathered_kv_tok_ptr
+                            + sparse_positions[:, None] * TL_KV_DIM
+                            + kv_cols[None, :],
+                            0.0,
                         )
-                        == 0
-                    )
-                    if not indices_are_sorted:
-                        prepared_row_indices = ascend_sort(
-                            physical_row_indices.to(tl.float32), descending=False
-                        ).to(tl.int32)
-        tl.store(
-            PHYSICAL_ROW_INDICES
-            + query_token_idx * TL_FAST_SPARSE_ENTRIES
-            + sparse_positions,
-            prepared_row_indices,
-        )
-        # Bits 31:1 hold the exclusive KV end; bit 0 marks a full valid selection.
-        packed_query_meta = (
-            kv_end_exclusive.to(tl.uint32) << 1
-        ) | all_sparse_entries_valid.to(tl.uint32)
-        tl.store(PACKED_QUERY_META + query_token_idx, packed_query_meta)
+                        tl.store(
+                            gathered_rope_tok_ptr
+                            + sparse_positions[:, None] * TL_ROPE_DIM
+                            + rope_cols[None, :],
+                            0.0,
+                        )
+                    elif KV_SPEC is not None or ROPE_SPEC is not None:
+                        if num_valid == GATHER_ROWS:
+                            if KV_SPEC is None:
+                                tl.store(
+                                    gathered_kv_tok_ptr
+                                    + sparse_positions[:, None] * TL_KV_DIM
+                                    + kv_cols[None, :],
+                                    _sfa_load_cache(
+                                        kv_ptr,
+                                        rows,
+                                        kv_cols,
+                                        TL_KV_DIM,
+                                        None,
+                                        None,
+                                        USE_I64_CACHE,
+                                    ),
+                                )
+                            else:
+                                _sfa_store_strided_rows(
+                                    kv_ptr,
+                                    gathered_kv_tok_ptr,
+                                    rows,
+                                    blk_base,
+                                    kv_cols,
+                                    TL_KV_DIM,
+                                    KV_SPEC,
+                                    valid,
+                                    True,
+                                )
+                            if ROPE_SPEC is None:
+                                tl.store(
+                                    gathered_rope_tok_ptr
+                                    + sparse_positions[:, None] * TL_ROPE_DIM
+                                    + rope_cols[None, :],
+                                    _sfa_load_cache(
+                                        key_rope_ptr,
+                                        rows,
+                                        rope_cols,
+                                        TL_ROPE_DIM,
+                                        None,
+                                        None,
+                                        USE_I64_CACHE,
+                                    ),
+                                )
+                            else:
+                                _sfa_store_strided_rows(
+                                    key_rope_ptr,
+                                    gathered_rope_tok_ptr,
+                                    rows,
+                                    blk_base,
+                                    rope_cols,
+                                    TL_ROPE_DIM,
+                                    ROPE_SPEC,
+                                    valid,
+                                    True,
+                                )
+                        else:
+                            if KV_SPEC is None:
+                                tl.store(
+                                    gathered_kv_tok_ptr
+                                    + sparse_positions[:, None] * TL_KV_DIM
+                                    + kv_cols[None, :],
+                                    _sfa_load_cache(
+                                        kv_ptr,
+                                        rows,
+                                        kv_cols,
+                                        TL_KV_DIM,
+                                        None,
+                                        valid,
+                                        USE_I64_CACHE,
+                                    ),
+                                )
+                            else:
+                                _sfa_store_strided_rows(
+                                    kv_ptr,
+                                    gathered_kv_tok_ptr,
+                                    rows,
+                                    blk_base,
+                                    kv_cols,
+                                    TL_KV_DIM,
+                                    KV_SPEC,
+                                    valid,
+                                    False,
+                                )
+                            if ROPE_SPEC is None:
+                                tl.store(
+                                    gathered_rope_tok_ptr
+                                    + sparse_positions[:, None] * TL_ROPE_DIM
+                                    + rope_cols[None, :],
+                                    _sfa_load_cache(
+                                        key_rope_ptr,
+                                        rows,
+                                        rope_cols,
+                                        TL_ROPE_DIM,
+                                        None,
+                                        valid,
+                                        USE_I64_CACHE,
+                                    ),
+                                )
+                            else:
+                                _sfa_store_strided_rows(
+                                    key_rope_ptr,
+                                    gathered_rope_tok_ptr,
+                                    rows,
+                                    blk_base,
+                                    rope_cols,
+                                    TL_ROPE_DIM,
+                                    ROPE_SPEC,
+                                    valid,
+                                    False,
+                                )
+                    else:
+                        if num_valid < GATHER_ROWS:
+                            fallback_row = tl.max(tl.where(valid, rows, -1), 0)
+                            rows = tl.where(valid, rows, tl.maximum(fallback_row, 0))
+                        tl.store(
+                            gathered_kv_tok_ptr
+                            + sparse_positions[:, None] * TL_KV_DIM
+                            + kv_cols[None, :],
+                            _sfa_load_cache(
+                                kv_ptr,
+                                rows,
+                                kv_cols,
+                                TL_KV_DIM,
+                                None,
+                                None,
+                                USE_I64_CACHE,
+                            ),
+                        )
+                        tl.store(
+                            gathered_rope_tok_ptr
+                            + sparse_positions[:, None] * TL_ROPE_DIM
+                            + rope_cols[None, :],
+                            _sfa_load_cache(
+                                key_rope_ptr,
+                                rows,
+                                rope_cols,
+                                TL_ROPE_DIM,
+                                None,
+                                None,
+                                USE_I64_CACHE,
+                            ),
+                        )

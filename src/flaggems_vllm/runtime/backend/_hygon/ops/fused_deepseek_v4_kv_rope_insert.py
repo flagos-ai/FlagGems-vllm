@@ -85,6 +85,7 @@ def _fused_deepseek_v4_kv_rope_insert_kernel(
         PRESERVE_ZERO=False,
         FUSE_ODD_SINE=False,
         DIVIDE_ABSMAX=False,
+        INLINE_MXFP8_SCALE=True,
     )
 
 
@@ -102,6 +103,7 @@ def fused_deepseek_v4_kv_rope_insert(
 
     The Hygon backend tunes tokens per program and warp count together.
     All four formats use the cosine-FMA order of the gfx936 LightOp build.
+    MXFP8 uses the vLLM 0.33 layout with 16 scale bytes after each payload.
     Live slots must be unique and in range; their positions must be valid.
     """
     logger.debug("GEMS_HYGON FUSED_DEEPSEEK_V4_KV_ROPE_INSERT")

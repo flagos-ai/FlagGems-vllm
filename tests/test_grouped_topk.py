@@ -880,7 +880,10 @@ def test_grouped_topk_generic_sigmoid_precision(
     scores = torch.randn(9, experts, device=device, dtype=dtype)
     bias = torch.randn(experts, device=device, dtype=dtype)
     args = (scores, groups, keep, topk, renormalize, 2.5, bias, 1)
-    expected = _torch_padding_routing_reference(*args)
+    if vendor_name == "ascend":
+        expected = ref_grouped_topk(*args)
+    else:
+        expected = _torch_padding_routing_reference(*args)
     actual = flaggems_vllm.grouped_topk(*args)
     torch.testing.assert_close(actual[1], expected[1], rtol=0, atol=0)
     torch.testing.assert_close(actual[0], expected[0], rtol=2e-6, atol=2e-6)
@@ -1001,3 +1004,67 @@ def test_grouped_topk_generic_nonfinite(dtype, pattern):
     weights, ids = flaggems_vllm.grouped_topk(scores, 3, 2, 4, False, 1.0, bias, 0)
     torch.testing.assert_close(ids, expected_ids, rtol=0, atol=0)
     torch.testing.assert_close(weights, expected_weights, rtol=0, atol=0)
+
+
+@pytest.mark.grouped_topk
+@pytest.mark.skipif(
+    vendor_name == "nvidia", reason="NVIDIA uses the register-select grouped_topk path"
+)
+@pytest.mark.parametrize("num_tokens", [1, 8, 64])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("scoring_func", [0, 1])
+@pytest.mark.parametrize("renormalize", [True, False])
+def test_grouped_topk_single64_fast_path_matches_reference(
+    num_tokens, dtype, scoring_func, renormalize
+):
+    torch.manual_seed(20261221)
+    scores = torch.randn((num_tokens, 64), device=device, dtype=dtype)
+    bias = torch.randn(64, device=device, dtype=torch.float32) * 0.1
+    weights, ids = flaggems_vllm.grouped_topk(
+        scores, 1, 1, 4, renormalize, 2.0, bias, scoring_func
+    )
+    if vendor_name == "ascend":
+        ref_weights, ref_ids = ref_grouped_topk(
+            scores, 1, 1, 4, renormalize, 2.0, bias, scoring_func
+        )
+    else:
+        ref_weights, ref_ids = _torch_padding_routing_reference(
+            scores, 1, 1, 4, renormalize, 2.0, bias, scoring_func
+        )
+    torch.testing.assert_close(ids, ref_ids, rtol=0, atol=0)
+    atol, rtol = get_tolerance(dtype, scoring_func, renormalize)
+    torch.testing.assert_close(weights, ref_weights, atol=atol, rtol=rtol)
+
+
+@pytest.mark.grouped_topk
+@pytest.mark.skipif(
+    vendor_name == "nvidia", reason="NVIDIA uses the register-select grouped_topk path"
+)
+@pytest.mark.parametrize("topk", [1, 8])
+def test_grouped_topk_single64_topk_matches_reference(topk):
+    torch.manual_seed(7)
+    scores = torch.randn((8, 64), device=device, dtype=torch.bfloat16)
+    bias = torch.randn(64, device=device, dtype=torch.float32) * 0.1
+    weights, ids = flaggems_vllm.grouped_topk(scores, 1, 1, topk, True, 2.0, bias, 1)
+    if vendor_name == "ascend":
+        ref_weights, ref_ids = ref_grouped_topk(scores, 1, 1, topk, True, 2.0, bias, 1)
+    else:
+        ref_weights, ref_ids = _torch_padding_routing_reference(
+            scores, 1, 1, topk, True, 2.0, bias, 1
+        )
+    torch.testing.assert_close(ids, ref_ids, rtol=0, atol=0)
+    atol, rtol = get_tolerance(torch.bfloat16, 1, True)
+    torch.testing.assert_close(weights, ref_weights, atol=atol, rtol=rtol)
+
+
+@pytest.mark.grouped_topk
+@pytest.mark.skipif(
+    vendor_name == "nvidia", reason="NVIDIA uses the register-select grouped_topk path"
+)
+@pytest.mark.parametrize("scoring_func", [0, 1])
+def test_grouped_topk_single64_nonfinite_ids_in_range(scoring_func):
+    scores = torch.full((4, 64), float("nan"), device=device, dtype=torch.bfloat16)
+    bias = torch.zeros(64, device=device, dtype=torch.float32)
+    _, ids = flaggems_vllm.grouped_topk(scores, 1, 1, 4, True, 2.0, bias, scoring_func)
+    assert int(ids.min()) >= 0
+    assert int(ids.max()) < 64

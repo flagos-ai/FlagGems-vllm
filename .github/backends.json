@@ -4,7 +4,7 @@
     "runner_label": "cann850",
     "label": "vendor/Ascend",
     "gpu_check": "tools/gpu_check_ascend.sh",
-    "enabled": true
+    "enabled": false
   },
   {
     "backend": "cambricon-neuware472",

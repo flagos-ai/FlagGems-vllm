@@ -835,6 +835,144 @@ def test_chunk_kda_matches_torch_reference(case, ref_source):
         assert expected_final is None
 
 
+def _use_ascend_raw_gate(monkeypatch):
+    from flaggems_vllm.runtime.backend import BackendArchEvent
+    from flaggems_vllm.runtime.backend._ascend.FLA.chunk_kda import HAS_TLE_KDA
+
+    if BackendArchEvent().arch == "a5" or not HAS_TLE_KDA:
+        pytest.skip("Requires the 910 Ascend KDA slice primitives")
+    monkeypatch.setenv("FLAGGEMS_CHUNK_KDA_BACKEND", "tle")
+    for name in ("BT", "NEUMANN_STAGES", "FUSED_STATE", "H_BUDGET_MB"):
+        monkeypatch.delenv(f"FLAGGEMS_ASCEND_KDA_{name}", raising=False)
+
+
+@pytest.mark.chunk_kda
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend dispatch")
+def test_chunk_kda_ascend_public_dispatch():
+    from flaggems_vllm.runtime.backend import BackendArchEvent
+
+    if BackendArchEvent().arch == "a5":
+        from flaggems_vllm.runtime.backend._ascend.a5.FLA import (
+            chunk_kda as ascend_chunk_kda,
+        )
+    else:
+        from flaggems_vllm.runtime.backend._ascend.FLA import (
+            chunk_kda as ascend_chunk_kda,
+        )
+
+    assert flaggems_vllm.chunk_kda is ascend_chunk_kda
+    assert flaggems_vllm.ops.chunk_kda is ascend_chunk_kda
+
+
+@pytest.mark.chunk_kda
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend KDA prefill")
+@torch.inference_mode()
+@pytest.mark.parametrize("packed", [False, True])
+def test_chunk_kda_ascend_wide_prefill(packed, monkeypatch):
+    _use_ascend_raw_gate(monkeypatch)
+    # Include tails around both the public and internal chunk boundaries.
+    torch.manual_seed(47)
+    lengths = [0, 1, 15, 16, 17, 31, 32, 33, 1903, 0] if packed else [257]
+    args, kwargs = _make_inputs(
+        seq_lens=lengths,
+        H=2,
+        HV=2,
+        D=128,
+        scale=128**-0.5,
+        dtype=torch.bfloat16,
+        state_v_first=True,
+        normal_inputs=True,
+        use_initial_state=True,
+        output_final_state=True,
+    )
+    if not packed:
+        # Exercise a non-contiguous projection and saturated gates. An
+        # unshifted BF16 inverse decay would overflow in a 32-token chunk.
+        q, k, v, g, beta = args
+        q = torch.cat([q, k], dim=2)[:, :, :2]
+        assert not q.is_contiguous()
+        g[:, :, 0].fill_(32.0)
+        args = q, k, v, g, beta
+    cu = kwargs["cu_seqlens"]
+    # Avoid launching thousands of per-token reference kernels on the NPU.
+    expected, ref_ht = _reference_chunk_kda(
+        *(x.cpu() for x in args),
+        scale=kwargs["scale"],
+        initial_state=kwargs["initial_state"].cpu(),
+        output_final_state=True,
+        A_log=kwargs["A_log"].cpu(),
+        dt_bias=kwargs["dt_bias"].cpu(),
+        state_v_first=True,
+        cu_seqlens=cu.cpu() if packed else None,
+    )
+    tables = [None]
+    if packed:
+        # The external table still numbers 16-token chunks.
+        tables.append(
+            torch.tensor(
+                [(n, i) for n, t in enumerate(lengths) for i in range((t + 15) // 16)],
+                device=cu.device,
+                dtype=torch.long,
+            )
+        )
+    for table in tables:
+        actual, ht = flaggems_vllm.chunk_kda(*args, chunk_indices=table, **kwargs)
+        assert _err_ratio(expected.float(), actual.cpu().float()) < ASSERT_RATIO
+        assert _err_ratio(ref_ht, ht.cpu()) < ASSERT_RATIO
+
+
+@pytest.mark.chunk_kda
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend KDA prefill")
+@torch.inference_mode()
+def test_chunk_kda_ascend_packed_indices(monkeypatch):
+    _use_ascend_raw_gate(monkeypatch)
+    # Includes empty sequences and a partial V tile. Externally supplied
+    # indices are compact, while internally generated ones can have gaps.
+    torch.manual_seed(13)
+    lengths = [0, 1, 15, 16, 0, 17, 31, 32, 33, 0]
+    args, kwargs = _make_inputs(
+        seq_lens=lengths,
+        H=1,
+        HV=2,
+        D=64,
+        scale=0.125,
+        dtype=torch.bfloat16,
+        state_v_first=False,
+        normal_inputs=True,
+        use_initial_state=True,
+        output_final_state=True,
+    )
+    q, k, _, g, beta = args
+    v = torch.randn((1, sum(lengths), 2, 80), device=q.device, dtype=q.dtype)
+    kwargs["initial_state"] = torch.randn(len(lengths), 2, 64, 80, device=q.device)
+    expected, ref_ht = _reference_chunk_kda(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale=kwargs["scale"],
+        initial_state=kwargs["initial_state"],
+        output_final_state=True,
+        A_log=kwargs["A_log"],
+        dt_bias=kwargs["dt_bias"],
+        state_v_first=False,
+        cu_seqlens=kwargs["cu_seqlens"],
+    )
+    indices = torch.tensor(
+        [(n, i) for n, t in enumerate(lengths) for i in range((t + 15) // 16)],
+        device=q.device,
+        dtype=torch.long,
+    )
+    for table in (None, indices):
+        out, ht = chunk_kda(q, k, v, g, beta, chunk_indices=table, **kwargs)
+        assert _err_ratio(expected.float(), out.float()) < ASSERT_RATIO
+        assert _err_ratio(ref_ht, ht) < ASSERT_RATIO
+        for n, t in enumerate(lengths):
+            if t == 0:
+                assert torch.equal(ht[n], kwargs["initial_state"][n])
+
+
 @torch.inference_mode()
 def test_chunk_kda_batch_items_are_independent(monkeypatch):
     """Batch item ``b`` must read its own rows, not item 0's.
@@ -888,6 +1026,13 @@ def test_chunk_kda_batch_items_are_independent(monkeypatch):
 _FWD_CASES = (
     pytest.param(([512], 4, 4, 64, torch.float16), id="dense_512"),
     pytest.param(([8192], 8, 8, 64, torch.bfloat16), id="prod_tp16_8192_k64"),
+    # [new][acceptance] 512-token K=V=128 row: benchmark shape and the Ascend
+    # staged BT64 forward path.
+    pytest.param(([512], 8, 8, 128, torch.float16), id="dense_512_k128_fp16"),
+    pytest.param(([512], 8, 8, 128, torch.bfloat16), id="dense_512_k128_bf16"),
+    # [new][boundary] 256-token K=V=128 staged-path row (four 64-token chunks).
+    pytest.param(([256], 8, 8, 128, torch.float16), id="dense_256_k128_fp16"),
+    pytest.param(([256], 8, 8, 128, torch.bfloat16), id="dense_256_k128_bf16"),
     pytest.param(([8192], 8, 8, 128, torch.bfloat16), id="prod_tp16_8192_k128"),
     pytest.param(([4096], 8, 8, 64, torch.float16), id="prod_tp16_4096_k64"),
     pytest.param(([2048], 32, 32, 64, torch.bfloat16), id="prod_ep32_2048_k64"),
@@ -915,7 +1060,12 @@ _FWD_CASES = (
     ),
     # [new][P1][repo] Kimi-K3 TP1 32K long prefill (T=32768 is a multiple of 64).
     pytest.param(
-        ([32768], 96, 96, 128, torch.bfloat16), id="prod_k3_tp1_32768_k128_bf16"
+        ([32768], 96, 96, 128, torch.bfloat16),
+        id="prod_k3_tp1_32768_k128_bf16",
+        marks=pytest.mark.skipif(
+            flaggems_vllm.vendor_name == "ascend",
+            reason="Ascend non-exclusive machines time out on 32K prefill.",
+        ),
     ),
 )
 if cfg.QUICK_MODE:
@@ -1041,6 +1191,13 @@ _CUMG_CASES = (
     pytest.param(([512], 4, 4, 64, torch.float16), id="dense_512_fp16"),
     pytest.param(([512], 4, 4, 64, torch.bfloat16), id="dense_512_bf16"),
     pytest.param(([8192], 8, 8, 64, torch.bfloat16), id="prod_tp16_8192_k64_bf16"),
+    # [new][acceptance] 512-token K=V=128 row: benchmark shape and the Ascend
+    # staged BT64 cumulative-g rebase path.
+    pytest.param(([512], 8, 8, 128, torch.float16), id="dense_512_k128_fp16"),
+    pytest.param(([512], 8, 8, 128, torch.bfloat16), id="dense_512_k128_bf16"),
+    # [new][boundary] 256-token K=V=128 staged-path row (four 64-token chunks).
+    pytest.param(([256], 8, 8, 128, torch.float16), id="dense_256_k128_fp16"),
+    pytest.param(([256], 8, 8, 128, torch.bfloat16), id="dense_256_k128_bf16"),
     pytest.param(([8192], 8, 8, 64, torch.float16), id="prod_tp16_8192_k64_fp16"),
     pytest.param(([8192], 8, 8, 128, torch.bfloat16), id="prod_tp16_8192_k128_bf16"),
     pytest.param(
@@ -1199,6 +1356,13 @@ FUSED_GATE_KDA_CASES = [
     (64, 8, 64, 64, torch.float16),
     (64, 8, 64, 64, torch.bfloat16),
     (1024, 8, 64, 64, torch.bfloat16),
+    # [new][acceptance] 512-token K=V=128 benchmark row and the Ascend staged
+    # BT64 path in both input dtypes.
+    (512, 8, 128, 128, torch.float16),
+    (512, 8, 128, 128, torch.bfloat16),
+    # [new][boundary] 256-token K=V=128 staged-path row.
+    (256, 8, 128, 128, torch.float16),
+    (256, 8, 128, 128, torch.bfloat16),
     (8192, 8, 64, 64, torch.bfloat16),
     (8192, 8, 128, 128, torch.bfloat16),
     (4096, 8, 64, 64, torch.float16),

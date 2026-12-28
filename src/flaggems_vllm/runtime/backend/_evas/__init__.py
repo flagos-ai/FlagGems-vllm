@@ -122,6 +122,10 @@ def _install_ops_overrides(exports: dict[str, object]) -> None:
         canon_mod = sys.modules.get(generic_mod_name)
         if canon_mod is not None and getattr(canon_mod, name, None) is generic_fn:
             setattr(canon_mod, name, evas_fn)
+        if generic_mod_name.startswith("flaggems_vllm.ops.FLA."):
+            fla_pkg = sys.modules.get("flaggems_vllm.ops.FLA")
+            if fla_pkg is not None and getattr(fla_pkg, name, None) is generic_fn:
+                setattr(fla_pkg, name, evas_fn)
 
 
 __all__ = ["vendor_info", "CUSTOMIZED_UNUSED_OPS"]

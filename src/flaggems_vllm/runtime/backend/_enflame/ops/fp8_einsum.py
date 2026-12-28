@@ -16,8 +16,80 @@ import logging
 from typing import Optional, Sequence
 
 import torch
+import triton
+import triton.language as tl
+
+from flaggems_vllm.runtime import device as runtime_device
+from flaggems_vllm.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
+
+_GCU_GRID_X_LIMIT = 65535
+_GCU_GRID_YZ_LIMIT = 255
+_BLOCK_N = 128
+_BLOCK_K = 128
+
+
+@triton.jit
+def _fp8_einsum_bhr_kernel(
+    X,
+    Y,
+    XS,
+    YS,
+    OUT,
+    B,
+    R,
+    stride_xb,
+    stride_xh,
+    stride_yh,
+    stride_yd,
+    stride_xsb,
+    stride_xsh,
+    stride_xsk,
+    stride_ysh,
+    stride_ysd,
+    stride_ysk,
+    stride_ob,
+    stride_oh,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    tl.static_assert(BLOCK_N == 128)
+    tl.static_assert(BLOCK_K == 128)
+
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    pid_h = tl.program_id(2)
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    masks_m = offs_m < B
+
+    x_base = X + pid_h * stride_xh + offs_m * stride_xb
+    y_base = Y + pid_h * stride_yh + offs_n * stride_yd
+    xs_base = XS + pid_h * stride_xsh + offs_m * stride_xsb
+    ys_base = YS + pid_h * stride_ysh + pid_n * stride_ysd
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for kb in range(0, tl.cdiv(R, BLOCK_K)):
+        k_offs = kb * BLOCK_K + offs_k
+        a = tl.load(x_base[:, None] + k_offs[None, :], mask=masks_m[:, None])
+        b = tl.load(y_base[None, :] + k_offs[:, None])
+        a_s = tl.load(xs_base + kb * stride_xsk, mask=masks_m)
+        b_s = tl.load(ys_base + kb * stride_ysk)
+        acc += tl.dot(a, b) * (a_s * b_s)[:, None]
+
+    if OUT.dtype.element_ty == tl.bfloat16:
+        c = acc.to(tl.bfloat16)
+    elif OUT.dtype.element_ty == tl.float16:
+        c = acc.to(tl.float16)
+    else:
+        c = acc.to(tl.float32)
+
+    out_ptrs = OUT + pid_h * stride_oh + offs_m[:, None] * stride_ob + offs_n[None, :]
+    tl.store(out_ptrs, c, mask=masks_m[:, None])
 
 
 def fp8_einsum(
@@ -31,7 +103,7 @@ def fp8_einsum(
     *,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Compute block-scaled FP8 ``bhr,hdr->bhd`` on NVIDIA Hopper or MThreads PH1.
+    """Compute block-scaled FP8 ``bhr,hdr->bhd`` on Enflame GCU.
 
     ``x[b,h,r]`` and ``y[h,d,r]`` contain E4M3 data. FP32 scales have shapes
     ``xs[b,h,r/128]`` and ``ys[h,d/128,r/128]``. The reduction and output
@@ -52,12 +124,8 @@ def fp8_einsum(
         raise ValueError("inputs must be strided rank-3 tensors")
     if any(t.device != x.device for t in inputs):
         raise ValueError("all inputs must be on the same device")
-    on_musa = x.device.type == "musa"
-    if not on_musa:
-        if x.device.type != "cuda" or torch.version.hip is not None:
-            raise NotImplementedError("fp8_einsum requires an NVIDIA Hopper GPU")
-        if torch.cuda.get_device_capability(x.device)[0] != 9:
-            raise NotImplementedError("fp8_einsum requires an NVIDIA Hopper GPU")
+    if x.device.type != runtime_device.name:
+        raise NotImplementedError("fp8_einsum requires an Enflame GCU device")
     if x.dtype != torch.float8_e4m3fn or y.dtype != torch.float8_e4m3fn:
         raise NotImplementedError("x and y must have dtype float8_e4m3fn")
     if xs.dtype != torch.float32 or ys.dtype != torch.float32:
@@ -104,22 +172,43 @@ def fp8_einsum(
     if out.numel() == 0:
         return out
 
-    if on_musa:
-        from flaggems_vllm.runtime.backend._mthreads.ops.w8a8_block_fp8_bmm import (
-            w8a8_block_fp8_bmm,
-        )
-    else:
-        from flaggems_vllm.runtime.backend._nvidia.hopper.ops.w8a8_block_fp8_bmm import (
-            w8a8_block_fp8_bmm,
+    block_m = 16 if b <= 16 else (32 if b <= 64 else 64)
+    num_pid_m = triton.cdiv(b, block_m)
+    num_pid_n = d // _BLOCK_N
+    if (
+        num_pid_m > _GCU_GRID_X_LIMIT
+        or num_pid_n > _GCU_GRID_YZ_LIMIT
+        or h > _GCU_GRID_YZ_LIMIT
+    ):
+        raise NotImplementedError(
+            f"fp8_einsum: GCU grid limits exceeded for b={b}, h={h}, d={d}"
         )
 
-    w8a8_block_fp8_bmm(
-        x.permute(1, 0, 2),
-        y,
-        xs.permute(1, 0, 2),
-        ys,
-        block_size=block_size,
-        z=out.permute(1, 0, 2),
-        output_dtype=output_dtype,
-    )
+    with torch_device_fn.device(x.device):
+        _fp8_einsum_bhr_kernel[(num_pid_m, num_pid_n, h)](
+            x,
+            y,
+            xs,
+            ys,
+            out,
+            b,
+            r,
+            x.stride(0),
+            x.stride(1),
+            y.stride(0),
+            y.stride(1),
+            xs.stride(0),
+            xs.stride(1),
+            xs.stride(2),
+            ys.stride(0),
+            ys.stride(1),
+            ys.stride(2),
+            out.stride(0),
+            out.stride(1),
+            BLOCK_M=block_m,
+            BLOCK_N=_BLOCK_N,
+            BLOCK_K=_BLOCK_K,
+            num_warps=4,
+            num_stages=2,
+        )
     return out

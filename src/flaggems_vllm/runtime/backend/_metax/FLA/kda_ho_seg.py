@@ -38,7 +38,9 @@ from flaggems_vllm.ops.FLA.chunk_kda import (
 # process had already run ``1/2048/8/64/64``).
 @triton.autotune(
     configs=_HO_TUNED_CONFIGS,
-    key=["HV", "K", "V", "BT", "UNROLL"],
+    # T in the key: C550 T=1024 picks a different config than T=8192; reusing
+    # the long-row choice cost ~6% on the T=1024 cumulative-g row.
+    key=["HV", "K", "V", "BT", "UNROLL", "T"],
 )
 @triton.jit(do_not_specialize=["T"])
 def _kda_fwd_h_o_triton_kernel(

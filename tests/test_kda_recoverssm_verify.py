@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """KDA RecoverSSM speculative verify: native baseline and Gems parity.
 
-The native vLLM baseline is resolved through
-``baseline/kda_recoverssm_verify.py`` and checked against an independent fp64
-torch oracle (allowed in tests only); the FlagGems-vllm implementation is
+The native vLLM baseline is resolved through the benchmark module and checked
+against an independent fp64 torch oracle (allowed in tests only); the
+FlagGems-vllm implementation is
 then checked against the native outputs on Kimi K3 production shapes and
 against the interface contract of the vLLM kernel.
 """
@@ -11,21 +11,57 @@ against the interface contract of the vLLM kernel.
 import multiprocessing
 import types
 from functools import partial
+from typing import NamedTuple, Optional
 
 import pytest
 import torch
 import torch.nn.functional as F
 
 import flaggems_vllm as gems
-from baseline import kda_recoverssm_verify as baseline
-from baseline.kda_recoverssm_verify import PERF_CASES, Case
+from benchmark import test_kda_recoverssm_verify as bench_module
 from flaggems_vllm.runtime import torch_device_fn
+
+
+class Case(NamedTuple):
+    name: str
+    lengths: list  # speculative tokens per request, each <= window
+    window: int = 2  # spec_query_len = 1 + num_spec (K3 MTP window: 2..8)
+    heads: int = 12  # per-rank KDA heads (K3: 96 global -> 96/24/48/12 at TP1/2/4/8)
+    head_dim: int = 128  # KDA: keys = values = head_dim (K3 config: 128)
+    lower_bound: Optional[float] = -5.0  # K3 gate_lower_bound; None = softplus path
+    null_requests: tuple = ()  # requests without a checkpoint (NULL_BLOCK_ID)
+
+
+PRODUCTION_CASES = [
+    # Kimi K3 production shapes: window = 1 + num_spec (MTP-1 -> 2, spec-3 -> 4,
+    # max 8), per-rank heads = 96/TP, decode batch up to 256, head_dim 128,
+    # gate_lower_bound -5.0.
+    Case("k3_tp8_mtp1_bs32", [2] * 32, window=2, heads=12),
+    Case("k3_tp8_mtp1_bs128", [2] * 128, window=2, heads=12),
+    Case("k3_tp8_mtp1_bs256", [2] * 256, window=2, heads=12),
+    Case("k3_tp8_spec3_bs32", [4] * 32, window=4, heads=12),
+    Case("k3_tp8_spec3_bs128", [4] * 128, window=4, heads=12),
+    Case("k3_tp8_win8_bs32", [8] * 32, window=8, heads=12),
+    Case("k3_tp4_mtp1_bs64", [2] * 64, window=2, heads=24),
+    Case("k3_tp2_mtp1_bs64", [2] * 64, window=2, heads=48),
+    Case("k3_tp1_mtp1_bs8", [2] * 8, window=2, heads=96),
+    Case("k3_tp1_spec3_bs16", [4] * 16, window=4, heads=96),
+]
+
+EDGE_CASES = [
+    # Functional edge cases, excluded from production performance aggregation.
+    Case("ragged", [8, 3, 6, 1, 8], window=8, heads=12),
+    Case("null_ckpt", [4] * 4, window=4, heads=12, null_requests=(1, 3)),
+    Case("lb_none_small", [2] * 4, window=2, heads=4, lower_bound=None),
+]
+
+PERF_CASES = PRODUCTION_CASES + EDGE_CASES
 
 pytestmark = pytest.mark.skipif(
     not torch_device_fn.is_available(), reason="Accelerator required"
 )
 
-build = partial(baseline.build, vendor=gems.vendor_name)
+build = partial(bench_module._build_inputs, vendor=gems.vendor_name)
 DTYPES = [torch.float16, torch.bfloat16]
 PRECISIONS = [
     pytest.param(torch.bfloat16, torch.float32, id="bf16_activation_fp32_state"),
@@ -122,14 +158,26 @@ def assert_records_match(case, inputs, records, ref_corr, written):
             assert torch.equal(records.key_gate[b, :, off, d:], inputs["raw_g"][0, t])
 
 
+def _native_op_or_skip():
+    op = bench_module._vllm_native_op()
+    if op is None:
+        pytest.skip("native baseline unavailable")
+    return op
+
+
 @pytest.mark.kda_recoverssm_verify
 @pytest.mark.parametrize("case", PERF_CASES, ids=[c.name for c in PERF_CASES])
 @pytest.mark.parametrize("dtype,state_dtype", PRECISIONS)
 def test_native_against_torch_oracle(case, dtype, state_dtype):
+    if gems.vendor_name == "enflame" and case.name == "k3_tp8_mtp1_bs256":
+        pytest.skip(
+            "enflame GCU grid.y hardware limit 255: vLLM native "
+            "kda_recoverssm_verify launches batch rows on grid.y"
+        )
     inputs = build(case, dtype, gems.device, state_dtype, for_native=True)
     checkpoint_before = inputs["checkpoint_state"].clone()
 
-    out = baseline.native()(**inputs)
+    out = _native_op_or_skip()(**inputs)
     torch_device_fn.synchronize()
 
     ref_out, ref_corr, written = reference(case, inputs)
@@ -149,11 +197,16 @@ def test_native_against_torch_oracle(case, dtype, state_dtype):
 @pytest.mark.parametrize("case", PERF_CASES, ids=[c.name for c in PERF_CASES])
 @pytest.mark.parametrize("dtype,state_dtype", PRECISIONS)
 def test_gems_matches_native(case, dtype, state_dtype):
+    if gems.vendor_name == "enflame" and case.name == "k3_tp8_mtp1_bs256":
+        pytest.skip(
+            "enflame GCU grid.y hardware limit 255: vLLM native "
+            "kda_recoverssm_verify launches batch rows on grid.y"
+        )
     gems_inputs = build(case, dtype, gems.device, state_dtype, for_native=True)
-    native_inputs = baseline.native_inputs(gems_inputs)
+    native_inputs = bench_module._native_inputs(gems_inputs)
     checkpoint_before = gems_inputs["checkpoint_state"].clone()
 
-    native_out = baseline.native()(**native_inputs)
+    native_out = _native_op_or_skip()(**native_inputs)
     gems_out = gems.kda_recoverssm_verify(**gems_inputs)
     torch_device_fn.synchronize()
 
@@ -176,6 +229,50 @@ def test_gems_matches_native(case, dtype, state_dtype):
         gems_kg = gems_records.key_gate[b, :, :length]
         assert torch.equal(gems_kg, native_kg)
     assert torch.equal(gems_inputs["checkpoint_state"], checkpoint_before)
+
+
+@pytest.mark.kda_recoverssm_verify
+@pytest.mark.parametrize(
+    "case", PRODUCTION_CASES, ids=[c.name for c in PRODUCTION_CASES]
+)
+def test_benchmark_preallocated_out_reference(case):
+    """Match the old benchmark accuracy path on production workloads."""
+    if gems.vendor_name == "enflame" and case.name == "k3_tp8_mtp1_bs256":
+        pytest.skip(
+            "enflame GCU grid.y hardware limit 255: vLLM native "
+            "kda_recoverssm_verify launches batch rows on grid.y"
+        )
+    dtype = torch.bfloat16
+    inputs = build(case, dtype, gems.device, for_native=True)
+    expected, ref_corr, written = reference(case, inputs)
+
+    native_kwargs = bench_module._native_inputs(inputs)
+    native_kwargs["out"] = torch.empty_like(native_kwargs["v"])
+    native_out = _native_op_or_skip()(**native_kwargs)
+    torch_device_fn.synchronize()
+    torch.testing.assert_close(
+        native_out.to(expected.device).to(expected.dtype),
+        expected,
+        rtol=OUT_TOL[dtype],
+        atol=OUT_TOL[dtype],
+    )
+    assert_records_match(
+        case, native_kwargs, records_by_request(native_kwargs), ref_corr, written
+    )
+
+    gems_kwargs = dict(inputs)
+    gems_kwargs["out"] = torch.empty_like(gems_kwargs["v"])
+    gems_out = gems.kda_recoverssm_verify(**gems_kwargs)
+    torch_device_fn.synchronize()
+    torch.testing.assert_close(
+        gems_out.to(expected.device).to(expected.dtype),
+        expected,
+        rtol=OUT_TOL[dtype],
+        atol=OUT_TOL[dtype],
+    )
+    assert_records_match(
+        case, gems_kwargs, records_by_request(gems_kwargs), ref_corr, written
+    )
 
 
 @pytest.mark.kda_recoverssm_verify

@@ -85,6 +85,7 @@ def _fused_deepseek_v4_kv_rope_insert_kernel(
         PRESERVE_ZERO=True,
         FUSE_ODD_SINE=False,
         DIVIDE_ABSMAX=True,
+        INLINE_MXFP8_SCALE=False,
     )
 
 
@@ -102,6 +103,7 @@ def fused_deepseek_v4_kv_rope_insert(
 
     The MetaX backend tunes the token tile and warp count together, instead
     of assuming NVIDIA's one-warp/token launch maps to the 64-lane device.
+    MXFP8 stores scales at the end of each page.
     Live slots must be unique and in range; their positions must be valid.
     """
     logger.debug("GEMS_METAX FUSED_DEEPSEEK_V4_KV_ROPE_INSERT")

@@ -8,6 +8,9 @@ import triton.language as tl
 from flaggems_vllm.runtime import device, torch_device_fn
 from flaggems_vllm.utils import libentry
 
+_DECODE_HEADS = 32
+_DECODE_MAX_TOKENS = 128
+
 
 @libentry()
 @triton.jit(do_not_specialize=["scale"])
@@ -23,10 +26,18 @@ def fused_indexer_weight_scale_kernel(
     QUERY_STRIDE_T: tl.constexpr,
     QUERY_STRIDE_H: tl.constexpr,
     DENSE: tl.constexpr,
+    ROW_TILE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < total
+    # Each decode program covers exactly one row, with no tail or input reuse.
+    cache: tl.constexpr = ".cg" if ROW_TILE else ""
+    if ROW_TILE:
+        mask = None
+        fill = None
+    else:
+        mask = offsets < total
+        fill = 0
     if DENSE:
         weight_offsets = offsets
         query_offsets = offsets
@@ -35,11 +46,13 @@ def fused_indexer_weight_scale_kernel(
         head = offsets % HEADS
         weight_offsets = token * WEIGHT_STRIDE_T + head * WEIGHT_STRIDE_H
         query_offsets = token * QUERY_STRIDE_T + head * QUERY_STRIDE_H
-    weight = tl.load(weights + weight_offsets, mask, other=0).to(tl.float32)
-    query = tl.load(query_scale + query_offsets, mask, other=0)
+    weight = tl.load(
+        weights + weight_offsets, mask, other=fill, cache_modifier=cache
+    ).to(tl.float32)
+    query = tl.load(query_scale + query_offsets, mask, other=fill, cache_modifier=cache)
     # Preserve the native FP32 intermediate and the order of the two products.
     result = (weight * query) * scale
-    tl.store(output + offsets, result, mask)
+    tl.store(output + offsets, result, mask, cache_modifier=cache)
 
 
 def fused_indexer_weight_scale(
@@ -69,9 +82,15 @@ def fused_indexer_weight_scale(
     total = tokens * heads
     if total == 0:
         return output
-    # This pointwise kernel has no reduction or shared-memory tuning dimension.
-    # Use an explicit launch policy instead of tuning every decode token count.
-    block_size = 256
+    # Spread short decode batches across programs without tuning each token count.
+    dense = weights.is_contiguous() and q_scale.is_contiguous()
+    row_tile = (
+        dense
+        and weights.dtype == torch.float32
+        and heads == _DECODE_HEADS
+        and tokens <= _DECODE_MAX_TOKENS
+    )
+    block_size, num_warps = (heads, 1) if row_tile else (256, 4)
     with torch_device_fn.device(weights.device):
         fused_indexer_weight_scale_kernel[(triton.cdiv(total, block_size),)](
             weights,
@@ -84,9 +103,10 @@ def fused_indexer_weight_scale(
             weights.stride(1),
             q_scale.stride(0),
             q_scale.stride(1),
-            weights.is_contiguous() and q_scale.is_contiguous(),
+            dense,
+            row_tile,
             block_size,
-            num_warps=4,
+            num_warps=num_warps,
             enable_fp_fusion=False,
         )
     return output

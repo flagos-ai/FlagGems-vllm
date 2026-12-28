@@ -134,12 +134,43 @@ def pytest_terminal_summary(terminalreporter):
     terminalreporter.stats.pop("warnings", None)
 
 
+def _require_musa_vllm():
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        installed = version("vllm")
+    except PackageNotFoundError:
+        pytest.fail("MThreads reference requires vLLM 0.32.0+musa", pytrace=False)
+    if installed != "0.32.0+musa":
+        pytest.fail(f"Expected vLLM 0.32.0+musa, found {installed}", pytrace=False)
+
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_musa():
+        pytest.fail(
+            f"Expected vLLM MUSA platform, found {current_platform}", pytrace=False
+        )
+
+
+def _require_thead_vllm():
+    from vllm.platforms import current_platform
+
+    if not getattr(current_platform, "is_ppu", lambda: False)():
+        pytest.fail(
+            f"Expected a vLLM PPU platform, found {current_platform}", pytrace=False
+        )
+
+
 @pytest.fixture(scope="module")
 def require_mamba_mixer2_accelerator():
     import flaggems_vllm as gems
 
     if gems.device == "cpu" or not gems.runtime.torch_device_fn.is_available():
         pytest.fail("mamba_mixer2 requires an available accelerator", pytrace=False)
+    if gems.vendor_name == "mthreads":
+        _require_musa_vllm()
+    elif gems.vendor_name == "thead":
+        _require_thead_vllm()
 
 
 @pytest.fixture(scope="module")
@@ -173,6 +204,10 @@ def require_quantize_and_insert_k_cache_accelerator():
         pytest.fail(
             f"quantize_and_insert_k_cache requires an available {gems.vendor_name} accelerator"
         )
+    if gems.vendor_name == "mthreads":
+        _require_musa_vllm()
+    elif gems.vendor_name == "thead":
+        _require_thead_vllm()
 
 
 def _cleanup_tle():

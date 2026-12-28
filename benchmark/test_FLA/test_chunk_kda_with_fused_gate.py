@@ -80,6 +80,14 @@ def _latency(fn, args, kwargs, original):
 
 
 def _resolve_native():
+    if flaggems_vllm.vendor_name == "ascend":
+        # Use the NPU provider with activated beta. Never fall through to
+        # generic FLA on Ascend (cold autotune timeouts and accuracy failures).
+        from vllm_ascend.ops.triton.kda.kda import chunk_kda_with_fused_gate
+
+        if chunk_kda_with_fused_gate.__module__ != "vllm_ascend.ops.triton.kda.kda":
+            raise ValueError("Ascend KDA entry is redirected")
+        return chunk_kda_with_fused_gate
     native = workload.native()
     if native is None:
         raise ImportError(workload.NATIVE_UNAVAILABLE_REASON)
@@ -165,13 +173,6 @@ def _native_tuning_scope(native, shape=None, dtype=None):
 
 def _measure(shape, dtype, gems, args, kwargs, measure_native):
     native_skip_reason = "native timing disabled by --metrics"
-    if measure_native and flaggems_vllm.vendor_name == "ascend":
-        # Skip before resolving vLLM; retain every Gems case and its CPU oracle.
-        measure_native = False
-        native_skip_reason = (
-            "Ascend native disabled: known cold-autotune timeouts and "
-            "independent accuracy failures"
-        )
     saved = args[2].clone()
     expected = reference(args, kwargs)
     result = gems(*args, **kwargs)
@@ -206,6 +207,12 @@ def _measure(shape, dtype, gems, args, kwargs, measure_native):
                 out, final_state = native_result
                 if out.data_ptr() != args[2].data_ptr() or out.dtype != dtype:
                     raise ValueError("native output must overwrite the value input")
+                if flaggems_vllm.vendor_name == "ascend" and (
+                    out.device != args[2].device or final_state.device != out.device
+                ):
+                    raise ValueError(
+                        "native output and final state must stay on the NPU"
+                    )
                 if final_state.dtype != torch.float32:
                     raise ValueError("native final state must be float32")
                 check(out, expected[0], dtype)

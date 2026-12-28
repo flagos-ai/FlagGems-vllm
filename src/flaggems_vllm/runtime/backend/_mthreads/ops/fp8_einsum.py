@@ -641,7 +641,7 @@ def _einsum_launch(device, batch, m, k, strides):
 
 def _einsum_record(x_bmm, xs_bmm, y, ys, z_bmm):
     batch, m, k = x_bmm.shape
-    supported_shape = (batch, k) == (1, 4096) or (
+    supported_shape = (batch == 1 and k in (4096, 7168)) or (
         (batch, k) in ((8, 4096), (16, 7168))
         and (1 <= m <= 64 or m == 128 or m >= 1536)
     )

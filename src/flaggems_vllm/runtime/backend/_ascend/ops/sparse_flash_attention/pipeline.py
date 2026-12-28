@@ -12,433 +12,800 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
-"""Fused SFA Cube/Vector pipeline, including independent cross-query states."""
+"""Unified Ascend TLE Cube/Vector 3-stage pipeline and physical-row preparer."""
 
 import triton
-import triton.experimental.tle as tle
 import triton.language as tl
 
 from flaggems_vllm.runtime.backend._ascend.ops.sparse_flash_attention.common import (
-    ASCEND_PIPE,
-    TL_FAST_PAGE_OFFSET_MASK,
-    TL_FAST_PAGE_SIZE_LOG2,
-    TL_FAST_SPARSE_ENTRIES,
+    TL_INT32_MAX,
     TL_KV_DIM,
-    TL_MASKED_GATHER_ROWS,
-    TL_NUM_PIPELINE_SLOTS,
-    TL_OUTPUT_STAGE_LAG,
-    TL_PV_SYNC_EVENT_BASE,
+    TL_META_END_MASK,
+    TL_META_FULL_SHIFT,
+    TL_META_LIVE_SHIFT,
+    TL_META_PREFIX,
+    TL_NUM_SUBCORES,
+    TL_PIPE_SLOTS,
+    TL_PREP_EVENT,
+    TL_PV_EVENT_BASE,
     TL_ROPE_DIM,
-    TL_SOFTMAX_ALPHA_STATE_BASE,
-    TL_SOFTMAX_STATE_ROWS,
-    TL_VECTOR_SUBCORES_PER_CUBE,
-    TL_VLLM_FINITE_SOFTMAX_SENTINEL,
+    TL_SENTINEL,
+    TL_SORT_MIN_SPAN,
+    TL_STATE_ROWS,
+    _sfa_empty_row_stats,
+    _sfa_logical_rows,
     _sfa_query_meta,
+    _TLEUnavailable,
 )
+
+# Keep the optional-dependency boundary narrow. Errors in kernel definitions
+# below must propagate even when no implementation was explicitly requested.
+try:
+    import triton.experimental.tle as tle
+    from triton.language.extra.cann.extension import sort as ascend_sort
+
+    ASCEND_PIPE = tle.dsa.ascend.PIPE
+except (ImportError, AttributeError, OSError) as exc:
+    raise _TLEUnavailable(
+        "Sparse flash attention v1 requires FlagTree Ascend TLE PIPE and CANN sort"
+    ) from exc
+
+TL_OUTPUT_LAG = tl.constexpr(2)
+TL_ALPHA_BASE = tl.constexpr(2)
 
 
 @triton.jit
-def _sfa_pipeline(
-    QUERY,
-    ACTUAL_QUERY_HEADS: tl.constexpr,
-    PIPELINE_HEADS: tl.constexpr,
-    CROSS_QUERY_PIPELINE: tl.constexpr,
-    QUERY_ROPE,
-    KV,
-    KEY_ROPE,
-    LOGICAL_SPARSE_INDICES,
-    PHYSICAL_ROW_INDICES,
-    BLOCK_TABLE,
-    KV_WORKSPACE,
-    ROPE_WORKSPACE,
-    SCORE_WORKSPACE,
-    UNNORMALIZED_WEIGHTS_WORKSPACE,
-    BLOCK_WEIGHTED_VALUE_SUM_WORKSPACE,
-    SOFTMAX_STATE_WORKSPACE,
-    OUTPUT_ACCUMULATOR_WORKSPACE,
-    OUT,
-    SPLIT_WEIGHTED_VALUE_SUM,
-    SPLIT_SOFTMAX_MAX,
-    SPLIT_SOFTMAX_SUM,
-    QUERY_LENGTHS,
-    PACKED_QUERY_META,
-    KV_LENGTHS,
-    SOFTMAX_MAX,
-    SOFTMAX_SUM,
-    USE_PREPARED_PHYSICAL_INDICES: tl.constexpr,
-    CACHE_STORAGE_ROW_SPAN: tl.constexpr,
-    NUM_QUERY_TOKENS: tl.constexpr,
-    NUM_REQUESTS: tl.constexpr,
-    QUERY_SEQ_CAPACITY: tl.constexpr,
+def _sfa_prepare_token_indices(
+    token_idx_i64,
+    sparse_indices_ptr,
+    block_table_ptr,
+    query_lengths_ptr,
+    kv_lengths_ptr,
+    physical_row_indices_ptr,
+    valid_mask_ptr,
+    packed_query_meta_ptr,
+    query_seq_capacity,
+    kv_seq_capacity,
+    num_physical_pages_i32,
+    num_requests,
+    pages_per_request,
+    page_table_idx,
+    page_table_buf,
+    cached_request_idx,
+    REQ_LANES: tl.constexpr,
+    PT_LANES: tl.constexpr,
     QUERY_IS_TND: tl.constexpr,
+    KV_IS_TND: tl.constexpr,
+    PAGED: tl.constexpr,
     HAS_QUERY_LENGTHS: tl.constexpr,
+    HAS_KV_LENGTHS: tl.constexpr,
     CAUSAL: tl.constexpr,
-    RETURN_SOFTMAX_STATS: tl.constexpr,
-    NUM_SPARSE_BLOCKS: tl.constexpr,
-    PAGE_SIZE: tl.constexpr,
-    PAGES_PER_REQUEST: tl.constexpr,
-    SOFTMAX_SCALE: tl.constexpr,
+    INPUT_SPARSE_BLOCKS: tl.constexpr,
+    MAIN_SPARSE_ROWS: tl.constexpr,
     KV_BLOCK_ROWS: tl.constexpr,
-    QK_BLOCK_COLUMNS: tl.constexpr,
-    GATHER_BLOCK_ROWS: tl.constexpr,
-    USE_INT32_OFFSETS: tl.constexpr,
-    SOFTMAX_BLOCK_HEADS: tl.constexpr,
-    VALUE_BLOCK_COLUMNS: tl.constexpr,
-    NUM_CORES: tl.constexpr,
-    OUTPUT_BLOCK_COLUMNS: tl.constexpr,
-    OUTPUT_BLOCK_HEADS: tl.constexpr,
-    NUM_KV_SPLITS: tl.constexpr,
-    WORKSPACE_PADDING: tl.constexpr,
+    CHUNK: tl.constexpr,
+    SPARSE_BLOCK_SIZE: tl.constexpr,
+    SPARSE_BLOCK_LOG2: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    PAGE_LOG2: tl.constexpr,
+    SHARED_KV_ROW_LAYOUT: tl.constexpr,
 ):
-    # Three generations overlap gather/QK, softmax/PV and output update.
-    # Each producer signals after its stores; the consumer waits before loads.
-    # The ordinary schedule drains after each query. The cross-query schedule
-    # drains once per core, keeping gather/QK, softmax/PV and output busy across
-    # query boundaries. Each stage reads its own query's metadata. Two state
-    # buffers isolate the next query's softmax from the current query's output.
-    # Prepared indices address physical storage rows; otherwise indices name
-    # logical KV rows. Keep both inputs separate from the query-length tensor.
-    if USE_PREPARED_PHYSICAL_INDICES:
-        selected_row_indices = PHYSICAL_ROW_INDICES
-    else:
-        selected_row_indices = LOGICAL_SPARSE_INDICES
-    # The host requires two Vector subcores per Cube; synchronization is explicit.
-    NUM_VECTOR_SUBCORES: tl.constexpr = TL_VECTOR_SUBCORES_PER_CUBE
-    program_id = tl.program_id(0)
-    vector_subcore_id = tle.dsa.ascend.sub_vec_id()
-    BLOCKS_PER_QUERY: tl.constexpr = NUM_SPARSE_BLOCKS // KV_BLOCK_ROWS // NUM_KV_SPLITS
-    if CROSS_QUERY_PIPELINE:
-        tl.static_assert(USE_PREPARED_PHYSICAL_INDICES)
-        tl.static_assert(NUM_KV_SPLITS == 1)
-        num_query_tasks = tl.cdiv(NUM_QUERY_TOKENS - program_id, NUM_CORES)
-        total_blocks = num_query_tasks * BLOCKS_PER_QUERY
-    else:
-        total_blocks = BLOCKS_PER_QUERY
-    for task_idx in range(
-        program_id,
-        program_id + 1 if CROSS_QUERY_PIPELINE else NUM_QUERY_TOKENS * NUM_KV_SPLITS,
-        NUM_CORES,
-    ):
-        if CROSS_QUERY_PIPELINE:
-            kv_split_idx = 0
-        else:
-            query_token_idx = (task_idx // NUM_KV_SPLITS).to(tl.int64)
-            kv_split_idx = task_idx % NUM_KV_SPLITS
-            if USE_PREPARED_PHYSICAL_INDICES:
-                packed_query_meta = tl.load(PACKED_QUERY_META + query_token_idx).to(
-                    tl.uint32
+    """Expand one token's sparse entries into physical KV row IDs and validity."""
+    BLOCK_ENTRIES: tl.constexpr = CHUNK // SPARSE_BLOCK_SIZE
+    NEED_BOUNDS: tl.constexpr = (
+        MAIN_SPARSE_ROWS > INPUT_SPARSE_BLOCKS * SPARSE_BLOCK_SIZE
+    )
+    request_idx, kv_end, kv_start = _sfa_query_meta(
+        token_idx_i64,
+        query_lengths_ptr,
+        kv_lengths_ptr,
+        num_requests,
+        query_seq_capacity,
+        kv_seq_capacity,
+        REQ_LANES,
+        QUERY_IS_TND,
+        KV_IS_TND,
+        HAS_QUERY_LENGTHS,
+        HAS_KV_LENGTHS,
+        CAUSAL,
+    )
+    if not PAGED and not KV_IS_TND:
+        kv_start = request_idx * kv_seq_capacity
+    kv_end_i32 = tl.minimum(kv_end, TL_INT32_MAX).to(tl.int32)
+    kv_start_i32 = kv_start.to(tl.int32)
+    sparse_indices_tok_ptr = sparse_indices_ptr + token_idx_i64 * INPUT_SPARSE_BLOCKS
+    physical_row_tok_ptr = physical_row_indices_ptr + token_idx_i64 * MAIN_SPARSE_ROWS
+    valid_mask_tok_ptr = valid_mask_ptr + token_idx_i64 * MAIN_SPARSE_ROWS
+    block_table_row_ptr = block_table_ptr + request_idx * pages_per_request
+    if PT_LANES > 0:
+        request_idx_i64 = request_idx.to(tl.int64)
+        if request_idx_i64 != cached_request_idx:
+            page_table_buf = tl.load(
+                block_table_row_ptr + page_table_idx,
+                page_table_idx < pages_per_request,
+                other=-1,
+            ).to(tl.float32, bitcast=True)
+            cached_request_idx = request_idx_i64
+    TILES_PER_CHUNK: tl.constexpr = CHUNK // KV_BLOCK_ROWS
+    tl.static_assert(CHUNK % KV_BLOCK_ROWS == 0)
+    tl.static_assert(MAIN_SPARSE_ROWS // KV_BLOCK_ROWS <= 8)
+    tl.static_assert(MAIN_SPARSE_ROWS <= TL_META_END_MASK)
+    prefix_flag = tl.full((), 0, tl.int32)
+    full_tiles = tl.full((), 0, tl.int32)
+    live_tiles = tl.full((), 0, tl.int32)
+    for chunk_idx in range(MAIN_SPARSE_ROWS // CHUNK):
+        sparse_positions = chunk_idx * CHUNK + tl.arange(0, CHUNK)
+        if SPARSE_BLOCK_SIZE == 1:
+            if NEED_BOUNDS:
+                entry_in_bounds = sparse_positions < INPUT_SPARSE_BLOCKS
+                block_indices = tl.load(
+                    sparse_indices_tok_ptr
+                    + tl.where(entry_in_bounds, sparse_positions, 0),
+                    entry_in_bounds,
+                    other=-1,
                 )
-                kv_end_exclusive = (packed_query_meta >> 1).to(tl.int32)
-                all_sparse_entries_valid = (packed_query_meta & 1) != 0
             else:
-                request_idx, kv_end_exclusive, _ = _sfa_query_meta(
-                    query_token_idx,
-                    QUERY_LENGTHS,
-                    KV_LENGTHS,
-                    NUM_REQUESTS,
-                    QUERY_SEQ_CAPACITY,
-                    0,
-                    QUERY_IS_TND,
-                    False,
-                    HAS_QUERY_LENGTHS,
-                    True,
-                    CAUSAL,
-                )
-                selection_positions = tl.arange(0, TL_FAST_SPARSE_ENTRIES)
-                logical_indices_to_check = tl.load(
-                    selected_row_indices
-                    + query_token_idx * TL_FAST_SPARSE_ENTRIES
-                    + selection_positions
-                )
-                all_sparse_entries_valid = (
-                    (kv_end_exclusive >= TL_FAST_SPARSE_ENTRIES)
-                    & (tl.min(logical_indices_to_check, 0) >= 0)
-                    & (tl.max(logical_indices_to_check, 0) < kv_end_exclusive)
-                    & (
-                        tl.max(logical_indices_to_check, 0) // PAGE_SIZE
-                        < PAGES_PER_REQUEST
+                block_indices = tl.load(sparse_indices_tok_ptr + sparse_positions)
+        else:
+            if BLOCK_ENTRIES == 1:
+                # Avoid single-element tl.gather on Ascend Triton when
+                # CHUNK == SPARSE_BLOCK_SIZE.
+                if NEED_BOUNDS:
+                    entry_in_bounds = chunk_idx < INPUT_SPARSE_BLOCKS
+                    scalar_block = tl.load(
+                        sparse_indices_tok_ptr
+                        + tl.where(entry_in_bounds, chunk_idx, 0),
+                        entry_in_bounds,
+                        other=-1,
                     )
+                else:
+                    scalar_block = tl.load(sparse_indices_tok_ptr + chunk_idx)
+                block_indices = tl.full((CHUNK,), scalar_block, tl.int32)
+            else:
+                block_entry_idx = chunk_idx * BLOCK_ENTRIES + tl.arange(
+                    0, BLOCK_ENTRIES
                 )
-            if not USE_PREPARED_PHYSICAL_INDICES:
-                page_table_indices = tl.arange(
-                    0, triton.next_power_of_2(PAGES_PER_REQUEST)
+                if NEED_BOUNDS:
+                    entry_in_bounds = block_entry_idx < INPUT_SPARSE_BLOCKS
+                    raw_block_indices = tl.load(
+                        sparse_indices_tok_ptr
+                        + tl.where(entry_in_bounds, block_entry_idx, 0),
+                        entry_in_bounds,
+                        other=-1,
+                    ).to(tl.float32, bitcast=True)
+                else:
+                    raw_block_indices = tl.load(
+                        sparse_indices_tok_ptr + block_entry_idx
+                    ).to(tl.float32, bitcast=True)
+                block_indices = tl.gather(
+                    raw_block_indices, tl.arange(0, CHUNK) >> SPARSE_BLOCK_LOG2, 0
+                ).to(tl.int32, bitcast=True)
+        entry_pos = sparse_positions >> SPARSE_BLOCK_LOG2
+        # Out-of-range loads above already produce -1 for padded entries.
+        logical_row, valid = _sfa_logical_rows(
+            block_indices,
+            sparse_positions,
+            entry_pos,
+            True,
+            kv_end_i32,
+            SPARSE_BLOCK_SIZE,
+            SPARSE_BLOCK_LOG2,
+        )
+        if PAGED:
+            logical_page = (
+                (logical_row >> PAGE_LOG2)
+                if PAGE_LOG2 >= 0
+                else (logical_row // PAGE_SIZE)
+            )
+            page_offset = (
+                (logical_row & (PAGE_SIZE - 1))
+                if PAGE_LOG2 >= 0
+                else (logical_row % PAGE_SIZE)
+            )
+            valid &= logical_page < pages_per_request
+            safe_logical_page = tl.where(valid, logical_page, 0)
+            if PT_LANES > 0:
+                physical_page = tl.gather(page_table_buf, safe_logical_page, 0).to(
+                    tl.int32, bitcast=True
                 )
-                request_page_table = tl.load(
-                    BLOCK_TABLE + request_idx * PAGES_PER_REQUEST + page_table_indices,
-                    mask=page_table_indices < PAGES_PER_REQUEST,
-                    other=0,
+            else:
+                physical_page = tl.load(
+                    block_table_row_ptr + safe_logical_page, valid, other=-1
                 )
-        for pipeline_tick in range(total_blocks + TL_OUTPUT_STAGE_LAG):
-            gather_slot = pipeline_tick % TL_NUM_PIPELINE_SLOTS
-            if pipeline_tick < total_blocks:
-                if CROSS_QUERY_PIPELINE:
-                    query_task = pipeline_tick // BLOCKS_PER_QUERY
-                    query_token_idx = (program_id + query_task * NUM_CORES).to(tl.int64)
-                    state_program_id = program_id * 2 + query_task % 2
-                    packed_query_meta = tl.load(PACKED_QUERY_META + query_token_idx).to(
+            valid &= (physical_page >= 0) & (physical_page < num_physical_pages_i32)
+            safe_physical_page = tl.where(valid, physical_page, 0)
+            safe_page_offset = tl.where(valid, page_offset, 0)
+            if SHARED_KV_ROW_LAYOUT is not None:
+                physical_row = (
+                    safe_physical_page * SHARED_KV_ROW_LAYOUT[1]
+                    + safe_page_offset * SHARED_KV_ROW_LAYOUT[2]
+                )
+            else:
+                physical_row = safe_physical_page * PAGE_SIZE + safe_page_offset
+        else:
+            physical_row = kv_start_i32 + logical_row
+        # A padding entry only affects its own tile. Keep holes and duplicates
+        # in place. Mixed tiles still use the exact element mask in softmax.
+        count = tl.sum(valid.to(tl.int32), 0)
+        chunk_all_valid = count == CHUNK
+        # A short, single-tile window can also contain a complete causal
+        # prefix. Check it before selecting the generic single-tile mask.
+        if chunk_all_valid:
+            full = tl.full((), (1 << TILES_PER_CHUNK) - 1, tl.int32)
+            live = full
+        elif (CHUNK == MAIN_SPARSE_ROWS and SPARSE_BLOCK_SIZE == 1) and (
+            count == kv_end_i32
+        ):
+            # Validity already includes position < kv_end. Equal counts
+            # therefore prove that the entire visible prefix is present.
+            prefix_flag = tl.full((), TL_META_PREFIX, tl.int32)
+            full = (1 << (count // KV_BLOCK_ROWS)) - 1
+            live = (1 << tl.cdiv(count, KV_BLOCK_ROWS)) - 1
+        elif TILES_PER_CHUNK == 1:
+            full = tl.full((), 0, tl.int32)
+            live = (count > 0).to(tl.int32)
+        else:
+            counts = tl.sum(
+                tl.reshape(valid.to(tl.int32), (TILES_PER_CHUNK, KV_BLOCK_ROWS)), 1
+            )
+            bits = 1 << tl.arange(0, TILES_PER_CHUNK)
+            full = tl.sum(tl.where(counts == KV_BLOCK_ROWS, bits, 0), 0)
+            live = tl.sum(tl.where(counts > 0, bits, 0), 0)
+        full_tiles = full_tiles | (full << (chunk_idx * TILES_PER_CHUNK))
+        live_tiles = live_tiles | (live << (chunk_idx * TILES_PER_CHUNK))
+        if chunk_all_valid:
+            out_rows = physical_row
+        else:
+            fallback_row = tl.max(tl.where(valid, physical_row, -1), 0)
+            out_rows = tl.where(valid, physical_row, tl.maximum(fallback_row, 0))
+        tl.store(physical_row_tok_ptr + sparse_positions, out_rows)
+        if (not chunk_all_valid) & (prefix_flag == 0):
+            tl.store(valid_mask_tok_ptr + sparse_positions, valid.to(tl.int8))
+    kv_end_packed = tl.minimum(kv_end_i32, TL_META_END_MASK).to(tl.uint32)
+    tl.store(
+        packed_query_meta_ptr + token_idx_i64,
+        kv_end_packed
+        | prefix_flag.to(tl.uint32)
+        | (full_tiles.to(tl.uint32) << TL_META_FULL_SHIFT)
+        | (live_tiles.to(tl.uint32) << TL_META_LIVE_SHIFT),
+    )
+    return page_table_buf, cached_request_idx
+
+
+@triton.jit(
+    do_not_specialize=[
+        "num_query_tokens",
+        "query_seq_capacity",
+        "kv_seq_capacity",
+        "num_physical_pages",
+        "num_requests",
+        "pages_per_request",
+    ]
+)
+def _sfa_prepare_indices(
+    sparse_indices_ptr,
+    block_table_ptr,
+    query_lengths_ptr,
+    kv_lengths_ptr,
+    physical_row_indices_ptr,
+    valid_mask_ptr,
+    packed_query_meta_ptr,
+    num_query_tokens,
+    query_seq_capacity,
+    kv_seq_capacity,
+    num_physical_pages,
+    num_requests,
+    pages_per_request,
+    REQ_LANES: tl.constexpr,
+    PT_LANES: tl.constexpr,
+    QUERY_IS_TND: tl.constexpr,
+    KV_IS_TND: tl.constexpr,
+    PAGED: tl.constexpr,
+    HAS_QUERY_LENGTHS: tl.constexpr,
+    HAS_KV_LENGTHS: tl.constexpr,
+    CAUSAL: tl.constexpr,
+    INPUT_SPARSE_BLOCKS: tl.constexpr,
+    MAIN_SPARSE_ROWS: tl.constexpr,
+    CHUNK: tl.constexpr,
+    KV_BLOCK_ROWS: tl.constexpr,
+    SPARSE_BLOCK_SIZE: tl.constexpr,
+    SPARSE_BLOCK_LOG2: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    PAGE_LOG2: tl.constexpr,
+    ALLOW_EXACT_SORT: tl.constexpr = False,
+    SHARED_KV_ROW_LAYOUT: tl.constexpr = None,
+):
+    """Expand sparse entries into physical KV row IDs (all layouts & block sizes)."""
+    IS_POW2: tl.constexpr = (MAIN_SPARSE_ROWS & (MAIN_SPARSE_ROWS - 1)) == 0
+    tl.static_assert(MAIN_SPARSE_ROWS % CHUNK == 0)
+    pid = tl.program_id(0)
+    num_cores = tl.num_programs(0)
+    num_physical_pages_i32 = num_physical_pages.to(tl.int32)
+    tokens_per_core = tl.cdiv(num_query_tokens, num_cores)
+    token_start = pid * tokens_per_core
+    token_end = tl.minimum(token_start + tokens_per_core, num_query_tokens)
+    if PT_LANES > 0:
+        page_table_idx = tl.arange(0, PT_LANES)
+        page_table_buf = tl.full((PT_LANES,), -1, tl.int32).to(tl.float32, bitcast=True)
+    else:
+        page_table_idx = tl.arange(0, 1)
+        page_table_buf = tl.zeros((1,), tl.float32)
+    cached_request_idx = tl.full((), -1, tl.int64)
+    for token_idx in range(token_start, token_end):
+        token_idx_i64 = token_idx.to(tl.int64)
+        page_table_buf, cached_request_idx = _sfa_prepare_token_indices(
+            token_idx_i64,
+            sparse_indices_ptr,
+            block_table_ptr,
+            query_lengths_ptr,
+            kv_lengths_ptr,
+            physical_row_indices_ptr,
+            valid_mask_ptr,
+            packed_query_meta_ptr,
+            query_seq_capacity,
+            kv_seq_capacity,
+            num_physical_pages_i32,
+            num_requests,
+            pages_per_request,
+            page_table_idx,
+            page_table_buf,
+            cached_request_idx,
+            REQ_LANES,
+            PT_LANES,
+            QUERY_IS_TND,
+            KV_IS_TND,
+            PAGED,
+            HAS_QUERY_LENGTHS,
+            HAS_KV_LENGTHS,
+            CAUSAL,
+            INPUT_SPARSE_BLOCKS,
+            MAIN_SPARSE_ROWS,
+            KV_BLOCK_ROWS,
+            CHUNK,
+            SPARSE_BLOCK_SIZE,
+            SPARSE_BLOCK_LOG2,
+            PAGE_SIZE,
+            PAGE_LOG2,
+            SHARED_KV_ROW_LAYOUT,
+        )
+        if (
+            ALLOW_EXACT_SORT
+            and IS_POW2
+            and MAIN_SPARSE_ROWS <= 2048
+            and SPARSE_BLOCK_SIZE == 1
+        ):
+            packed_meta = tl.load(packed_query_meta_ptr + token_idx_i64).to(tl.uint32)
+            kv_end_val = (packed_meta & TL_META_END_MASK).to(tl.int32)
+            required_tiles: tl.constexpr = (
+                1 << (MAIN_SPARSE_ROWS // KV_BLOCK_ROWS)
+            ) - 1
+            if (kv_end_val > TL_SORT_MIN_SPAN) & (
+                ((packed_meta >> TL_META_FULL_SHIFT) & required_tiles) == required_tiles
+            ):
+                sparse_positions = tl.arange(0, MAIN_SPARSE_ROWS)
+                sparse_indices_tok_ptr = (
+                    sparse_indices_ptr + token_idx_i64 * INPUT_SPARSE_BLOCKS
+                )
+                block_indices = tl.load(sparse_indices_tok_ptr + sparse_positions)
+                if (
+                    tl.max(block_indices, 0) - tl.min(block_indices, 0)
+                    > TL_SORT_MIN_SPAN
+                ):
+                    prev_block_idx = tl.gather(
+                        block_indices.to(tl.float32, bitcast=True),
+                        tl.maximum(sparse_positions - 1, 0),
+                        0,
+                    ).to(tl.int32, bitcast=True)
+                    is_unsorted = (
+                        tl.sum(
+                            (
+                                (sparse_positions > 0)
+                                & (block_indices < prev_block_idx)
+                            ).to(tl.int32),
+                            0,
+                        )
+                        != 0
+                    )
+                    if is_unsorted:
+                        physical_row_tok_ptr = (
+                            physical_row_indices_ptr + token_idx_i64 * MAIN_SPARSE_ROWS
+                        )
+                        physical_rows = tl.load(physical_row_tok_ptr + sparse_positions)
+                        tl.store(
+                            physical_row_tok_ptr + sparse_positions,
+                            ascend_sort(
+                                physical_rows.to(tl.float32), descending=False
+                            ).to(tl.int32),
+                        )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "num_query_tokens",
+        "cache_row_span",
+        "softmax_scale",
+        "query_seq_capacity",
+        "kv_seq_capacity",
+        "num_physical_pages",
+        "num_requests",
+        "pages_per_request",
+    ]
+)
+def _sfa_pipeline(
+    query_ptr,
+    query_rope_ptr,
+    kv_ptr,
+    key_rope_ptr,
+    sparse_indices_ptr,
+    block_table_ptr,
+    query_lengths_ptr,
+    kv_lengths_ptr,
+    physical_row_indices_ptr,
+    valid_mask_ptr,
+    packed_query_meta_ptr,
+    kv_ws_ptr,
+    rope_ws_ptr,
+    score_ws_ptr,
+    weights_ws_ptr,
+    pv_ws_ptr,
+    state_ws_ptr,
+    acc_ws_ptr,
+    out_ptr,
+    split_out_ptr,
+    split_max_ptr,
+    split_sum_ptr,
+    softmax_max_ptr,
+    softmax_sum_ptr,
+    num_query_tokens,
+    cache_row_span,
+    softmax_scale,
+    query_seq_capacity,
+    kv_seq_capacity,
+    num_physical_pages,
+    num_requests,
+    pages_per_request,
+    ACTUAL_HEADS: tl.constexpr,
+    PIPE_HEADS: tl.constexpr,
+    CROSS_QUERY: tl.constexpr,
+    NUM_SPARSE_ROWS: tl.constexpr,
+    INPUT_SPARSE_BLOCKS: tl.constexpr,
+    SPARSE_BLOCK_SIZE: tl.constexpr,
+    SPARSE_BLOCK_LOG2: tl.constexpr,
+    KV_BLOCK_ROWS: tl.constexpr,
+    QK_BLOCK_COLS: tl.constexpr,
+    GATHER_ROWS: tl.constexpr,
+    USE_GATHER_RAW: tl.constexpr,
+    SOFTMAX_HEADS: tl.constexpr,
+    VALUE_COLS: tl.constexpr,
+    OUT_COLS: tl.constexpr,
+    OUT_HEADS: tl.constexpr,
+    NUM_KV_SPLITS: tl.constexpr,
+    WS_PAD: tl.constexpr,
+    RETURN_STATS: tl.constexpr,
+    WRITE_PARTIALS: tl.constexpr = False,
+    INLINE_PREP: tl.constexpr = False,
+    PROLOG_CHUNK: tl.constexpr = 0,
+    REQ_LANES: tl.constexpr = 1,
+    PT_LANES: tl.constexpr = 0,
+    QUERY_IS_TND: tl.constexpr = False,
+    KV_IS_TND: tl.constexpr = False,
+    PAGED: tl.constexpr = False,
+    HAS_QUERY_LENGTHS: tl.constexpr = False,
+    HAS_KV_LENGTHS: tl.constexpr = False,
+    CAUSAL: tl.constexpr = False,
+    PAGE_SIZE: tl.constexpr = 0,
+    PAGE_LOG2: tl.constexpr = -1,
+    SHARED_KV_ROW_LAYOUT: tl.constexpr = None,
+):
+    """Three-stage Cube/Vector ring pipeline overlapping Gather/QK, Softmax/PV, and Output."""
+    pid = tl.program_id(0)
+    num_cores = tl.num_programs(0)
+    subcore_id = tle.dsa.ascend.sub_vec_id()
+    BLOCKS_PER_TASK: tl.constexpr = NUM_SPARSE_ROWS // KV_BLOCK_ROWS // NUM_KV_SPLITS
+    tl.static_assert(TL_PV_EVENT_BASE + TL_PIPE_SLOTS <= TL_PREP_EVENT)
+    tl.static_assert(TL_PIPE_SLOTS == TL_OUTPUT_LAG + 1)
+    SINGLE_BLOCK_OUTPUT: tl.constexpr = (
+        BLOCKS_PER_TASK == 1 and NUM_KV_SPLITS == 1 and not WRITE_PARTIALS
+    )
+    SPLIT_ROWS: tl.constexpr = NUM_SPARSE_ROWS // NUM_KV_SPLITS
+    KV_WS_STRIDE: tl.constexpr = (KV_BLOCK_ROWS + WS_PAD) * TL_KV_DIM
+    ROPE_WS_STRIDE: tl.constexpr = (KV_BLOCK_ROWS + WS_PAD) * TL_ROPE_DIM
+    SCORE_WS_STRIDE: tl.constexpr = PIPE_HEADS * (KV_BLOCK_ROWS + WS_PAD)
+    PV_WS_STRIDE: tl.constexpr = PIPE_HEADS * (TL_KV_DIM + WS_PAD)
+    STATE_WS_STRIDE: tl.constexpr = (TL_STATE_ROWS + WS_PAD) * PIPE_HEADS
+    kv_cols = tl.arange(0, TL_KV_DIM)
+    rope_cols = tl.arange(0, TL_ROPE_DIM)
+
+    if CROSS_QUERY:
+        tl.static_assert(NUM_KV_SPLITS == 1)
+        base_queries = num_query_tokens // num_cores
+        rem_queries = num_query_tokens % num_cores
+        query_start = pid * base_queries + tl.minimum(pid, rem_queries)
+        num_query_tasks = base_queries + (1 if pid < rem_queries else 0)
+        total_blocks = num_query_tasks * BLOCKS_PER_TASK
+        num_tasks = pid + 1
+    else:
+        query_start = pid
+        num_query_tasks = 0
+        total_blocks = BLOCKS_PER_TASK
+        num_tasks = num_query_tokens * NUM_KV_SPLITS
+
+    if INLINE_PREP:
+        tl.static_assert(NUM_KV_SPLITS == 1)
+        tl.static_assert(NUM_SPARSE_ROWS % PROLOG_CHUNK == 0)
+        num_physical_pages_i32 = num_physical_pages.to(tl.int32)
+        if PT_LANES > 0:
+            page_table_idx = tl.arange(0, PT_LANES)
+            page_table_buf = tl.full((PT_LANES,), -1, tl.int32).to(
+                tl.float32, bitcast=True
+            )
+        else:
+            page_table_idx = tl.arange(0, 1)
+            page_table_buf = tl.zeros((1,), tl.float32)
+        cached_request_idx = tl.full((), -1, tl.int64)
+        num_prep_tokens = (
+            num_query_tasks if CROSS_QUERY else tl.cdiv(num_tasks - pid, num_cores)
+        )
+        for prep_idx in range(subcore_id, num_prep_tokens, TL_NUM_SUBCORES):
+            prep_token_idx = (
+                (query_start + prep_idx)
+                if CROSS_QUERY
+                else (pid + prep_idx * num_cores)
+            )
+            page_table_buf, cached_request_idx = _sfa_prepare_token_indices(
+                prep_token_idx.to(tl.int64),
+                sparse_indices_ptr,
+                block_table_ptr,
+                query_lengths_ptr,
+                kv_lengths_ptr,
+                physical_row_indices_ptr,
+                valid_mask_ptr,
+                packed_query_meta_ptr,
+                query_seq_capacity,
+                kv_seq_capacity,
+                num_physical_pages_i32,
+                num_requests,
+                pages_per_request,
+                page_table_idx,
+                page_table_buf,
+                cached_request_idx,
+                REQ_LANES,
+                PT_LANES,
+                QUERY_IS_TND,
+                KV_IS_TND,
+                PAGED,
+                HAS_QUERY_LENGTHS,
+                HAS_KV_LENGTHS,
+                CAUSAL,
+                INPUT_SPARSE_BLOCKS,
+                NUM_SPARSE_ROWS,
+                KV_BLOCK_ROWS,
+                PROLOG_CHUNK,
+                SPARSE_BLOCK_SIZE,
+                SPARSE_BLOCK_LOG2,
+                PAGE_SIZE,
+                PAGE_LOG2,
+                SHARED_KV_ROW_LAYOUT,
+            )
+        tle.dsa.ascend.sync_block_set(
+            "vector",
+            "cube",
+            TL_PREP_EVENT,
+            ASCEND_PIPE.PIPE_MTE3,
+            ASCEND_PIPE.PIPE_MTE2,
+        )
+        tle.dsa.ascend.sync_block_wait(
+            "vector",
+            "cube",
+            TL_PREP_EVENT,
+            ASCEND_PIPE.PIPE_MTE3,
+            ASCEND_PIPE.PIPE_MTE2,
+        )
+        tle.dsa.ascend.sync_block_set(
+            "cube",
+            "vector",
+            TL_PREP_EVENT,
+            ASCEND_PIPE.PIPE_MTE2,
+            ASCEND_PIPE.PIPE_MTE2,
+        )
+        tle.dsa.ascend.sync_block_wait(
+            "cube",
+            "vector",
+            TL_PREP_EVENT,
+            ASCEND_PIPE.PIPE_MTE2,
+            ASCEND_PIPE.PIPE_MTE2,
+        )
+
+    for task_idx in range(pid, num_tasks, num_cores):
+        if CROSS_QUERY:
+            kv_split = 0
+        else:
+            token_idx_i64 = (task_idx // NUM_KV_SPLITS).to(tl.int64)
+            kv_split = task_idx % NUM_KV_SPLITS
+            packed_meta = tl.load(packed_query_meta_ptr + token_idx_i64).to(tl.uint32)
+            kv_end = (packed_meta & TL_META_END_MASK).to(tl.int32)
+
+        for tick in range(total_blocks + TL_OUTPUT_LAG):
+            # --- Stage 0: Vector Gather + Cube QK ---
+            gather_slot = tick % TL_PIPE_SLOTS
+            if tick < total_blocks:
+                if CROSS_QUERY:
+                    query_task_idx = tick // BLOCKS_PER_TASK
+                    token_idx_i64 = (query_start + query_task_idx).to(tl.int64)
+                    packed_meta = tl.load(packed_query_meta_ptr + token_idx_i64).to(
                         tl.uint32
                     )
-                    kv_end_exclusive = (packed_query_meta >> 1).to(tl.int32)
-                    all_sparse_entries_valid = (packed_query_meta & 1) != 0
-                gather_block = (
-                    pipeline_tick % BLOCKS_PER_QUERY
-                    if CROSS_QUERY_PIPELINE
-                    else pipeline_tick
-                )
-                if all_sparse_entries_valid:
-                    for gather_group_idx in range(
-                        KV_BLOCK_ROWS // GATHER_BLOCK_ROWS // NUM_VECTOR_SUBCORES
-                    ):
-                        kv_feature_indices = tl.arange(0, TL_KV_DIM)
-                        rope_feature_indices = tl.arange(0, TL_ROPE_DIM)
-                        if USE_PREPARED_PHYSICAL_INDICES:
-                            selection_start = (
-                                kv_split_idx * (NUM_SPARSE_BLOCKS // NUM_KV_SPLITS)
-                                + gather_block * KV_BLOCK_ROWS
-                                + (
-                                    gather_group_idx * NUM_VECTOR_SUBCORES
-                                    + vector_subcore_id
-                                )
-                                * GATHER_BLOCK_ROWS
-                            )
-                            physical_indices_block_ptr = tl.make_block_ptr(
-                                selected_row_indices
-                                + query_token_idx * NUM_SPARSE_BLOCKS,
-                                (NUM_SPARSE_BLOCKS, 1),
+                    kv_end = (packed_meta & TL_META_END_MASK).to(tl.int32)
+                gather_block_idx = (tick % BLOCKS_PER_TASK) if CROSS_QUERY else tick
+                slot_idx = pid * TL_PIPE_SLOTS + gather_slot
+                # A hole only affects the containing tile. For a mixed tile
+                # reduce the validity mask once. Skip empty groups so a long
+                # padding suffix never gathers the same replacement row repeatedly.
+                tile_id = kv_split * BLOCKS_PER_TASK + gather_block_idx
+                GROUPS: tl.constexpr = KV_BLOCK_ROWS // GATHER_ROWS
+                if ((packed_meta >> TL_META_FULL_SHIFT) & (1 << tile_id)) != 0:
+                    group_mask = tl.full((), (1 << GROUPS) - 1, tl.int32)
+                elif ((packed_meta >> TL_META_LIVE_SHIFT) & (1 << tile_id)) == 0:
+                    group_mask = tl.full((), 0, tl.int32)
+                elif (packed_meta & TL_META_PREFIX) != 0:
+                    group_mask = (
+                        1 << tl.cdiv(kv_end - tile_id * KV_BLOCK_ROWS, GATHER_ROWS)
+                    ) - 1
+                else:
+                    valid_flags = tl.load(
+                        valid_mask_ptr
+                        + token_idx_i64 * NUM_SPARSE_ROWS
+                        + tile_id * KV_BLOCK_ROWS
+                        + tl.arange(0, KV_BLOCK_ROWS)
+                    )
+                    group_counts = tl.sum(
+                        tl.reshape(valid_flags.to(tl.int32), (GROUPS, GATHER_ROWS)), 1
+                    )
+                    group_mask = tl.sum(
+                        tl.where(group_counts > 0, 1 << tl.arange(0, GROUPS), 0), 0
+                    )
+                for gather_group_idx in range(
+                    KV_BLOCK_ROWS // GATHER_ROWS // TL_NUM_SUBCORES
+                ):
+                    row_offset = (
+                        gather_group_idx * TL_NUM_SUBCORES + subcore_id
+                    ) * GATHER_ROWS
+                    sel_start = (
+                        kv_split * SPLIT_ROWS
+                        + gather_block_idx * KV_BLOCK_ROWS
+                        + row_offset
+                    )
+                    workspace_rows = (
+                        slot_idx * (KV_BLOCK_ROWS + WS_PAD)
+                        + row_offset
+                        + tl.arange(0, GATHER_ROWS)
+                    )
+                    group = gather_group_idx * TL_NUM_SUBCORES + subcore_id
+                    if (group_mask & (1 << group)) == 0:
+                        tl.store(
+                            kv_ws_ptr
+                            + workspace_rows[:, None] * TL_KV_DIM
+                            + kv_cols[None, :],
+                            tl.zeros(
+                                (GATHER_ROWS, TL_KV_DIM),
+                                dtype=kv_ptr.dtype.element_ty,
+                            ),
+                        )
+                        tl.store(
+                            rope_ws_ptr
+                            + workspace_rows[:, None] * TL_ROPE_DIM
+                            + rope_cols[None, :],
+                            tl.zeros(
+                                (GATHER_ROWS, TL_ROPE_DIM),
+                                dtype=kv_ptr.dtype.element_ty,
+                            ),
+                        )
+                    else:
+                        if USE_GATHER_RAW:
+                            idx_block_ptr = tl.make_block_ptr(
+                                physical_row_indices_ptr
+                                + token_idx_i64 * NUM_SPARSE_ROWS,
+                                (NUM_SPARSE_ROWS, 1),
                                 (1, 1),
-                                (selection_start.to(tl.int32), 0),
-                                (GATHER_BLOCK_ROWS, 1),
+                                (sel_start.to(tl.int32), 0),
+                                (GATHER_ROWS, 1),
                                 (1, 0),
                             )
-                            kv_cache_block_ptr = tl.make_block_ptr(
-                                KV,
-                                (CACHE_STORAGE_ROW_SPAN, TL_KV_DIM),
+                            kv_block_ptr = tl.make_block_ptr(
+                                kv_ptr,
+                                (cache_row_span, TL_KV_DIM),
                                 (TL_KV_DIM, 1),
                                 (0, 0),
-                                (GATHER_BLOCK_ROWS, TL_KV_DIM),
+                                (GATHER_ROWS, TL_KV_DIM),
                                 (1, 0),
                             )
-                            rope_cache_block_ptr = tl.make_block_ptr(
-                                KEY_ROPE,
-                                (CACHE_STORAGE_ROW_SPAN, TL_ROPE_DIM),
+                            rope_block_ptr = tl.make_block_ptr(
+                                key_rope_ptr,
+                                (cache_row_span, TL_ROPE_DIM),
                                 (TL_ROPE_DIM, 1),
                                 (0, 0),
-                                (GATHER_BLOCK_ROWS, TL_ROPE_DIM),
+                                (GATHER_ROWS, TL_ROPE_DIM),
                                 (1, 0),
                             )
-                            gathered_kv_tile = tl.full(
-                                (GATHER_BLOCK_ROWS, TL_KV_DIM), 0, KV.dtype.element_ty
-                            )
-                            gathered_rope_tile = tl.full(
-                                (GATHER_BLOCK_ROWS, TL_ROPE_DIM), 0, KV.dtype.element_ty
-                            )
-                            gathered_kv_tile = tle.dsa.ascend.raw(
+                            gathered_kv = tle.dsa.ascend.raw(
                                 "gather_gm_to_ub",
-                                kv_cache_block_ptr,
-                                physical_indices_block_ptr,
-                                GATHER_BLOCK_ROWS,
+                                kv_block_ptr,
+                                idx_block_ptr,
+                                GATHER_ROWS,
                                 TL_KV_DIM,
-                                out=gathered_kv_tile,
+                                out=tl.full(
+                                    (GATHER_ROWS, TL_KV_DIM),
+                                    0,
+                                    kv_ptr.dtype.element_ty,
+                                ),
                             )
-                            gathered_rope_tile = tle.dsa.ascend.raw(
+                            gathered_rope = tle.dsa.ascend.raw(
                                 "gather_gm_to_ub",
-                                rope_cache_block_ptr,
-                                physical_indices_block_ptr,
-                                GATHER_BLOCK_ROWS,
+                                rope_block_ptr,
+                                idx_block_ptr,
+                                GATHER_ROWS,
                                 TL_ROPE_DIM,
-                                out=gathered_rope_tile,
+                                out=tl.full(
+                                    (GATHER_ROWS, TL_ROPE_DIM),
+                                    0,
+                                    kv_ptr.dtype.element_ty,
+                                ),
                             )
                         else:
-                            sparse_positions = (
-                                kv_split_idx * (NUM_SPARSE_BLOCKS // NUM_KV_SPLITS)
-                                + gather_block * KV_BLOCK_ROWS
-                                + (
-                                    gather_group_idx * NUM_VECTOR_SUBCORES
-                                    + vector_subcore_id
-                                )
-                                * GATHER_BLOCK_ROWS
-                                + tl.arange(0, GATHER_BLOCK_ROWS)
+                            physical_rows = tl.load(
+                                physical_row_indices_ptr
+                                + token_idx_i64 * NUM_SPARSE_ROWS
+                                + sel_start
+                                + tl.arange(0, GATHER_ROWS)
+                            ).to(tl.int64)
+                            gathered_kv = tl.load(
+                                kv_ptr
+                                + physical_rows[:, None] * TL_KV_DIM
+                                + kv_cols[None, :]
                             )
-                            selected_indices = tl.load(
-                                selected_row_indices
-                                + query_token_idx * NUM_SPARSE_BLOCKS
-                                + sparse_positions
+                            gathered_rope = tl.load(
+                                key_rope_ptr
+                                + physical_rows[:, None] * TL_ROPE_DIM
+                                + rope_cols[None, :]
                             )
-                            # Preserve int32 page-ID bits through float32 gather; this is
-                            # not a numeric cast. The original lowering rationale is unverified.
-                            physical_page_ids = tl.gather(
-                                request_page_table.to(tl.float32, bitcast=True),
-                                selected_indices >> TL_FAST_PAGE_SIZE_LOG2,
-                                0,
-                            ).to(tl.int32, bitcast=True)
-                            physical_row_indices = physical_page_ids.to(
-                                tl.int32 if USE_INT32_OFFSETS else tl.int64
-                            ) * PAGE_SIZE + (
-                                selected_indices & TL_FAST_PAGE_OFFSET_MASK
-                            )
-                            gathered_kv_tile = tl.load(
-                                KV
-                                + physical_row_indices[:, None] * TL_KV_DIM
-                                + kv_feature_indices[None, :]
-                            )
-                            gathered_rope_tile = tl.load(
-                                KEY_ROPE
-                                + physical_row_indices[:, None] * TL_ROPE_DIM
-                                + rope_feature_indices[None, :]
-                            )
-                        workspace_row_indices = (
-                            (program_id * TL_NUM_PIPELINE_SLOTS + gather_slot)
-                            * (KV_BLOCK_ROWS + WORKSPACE_PADDING)
-                            + (
-                                gather_group_idx * NUM_VECTOR_SUBCORES
-                                + vector_subcore_id
-                            )
-                            * GATHER_BLOCK_ROWS
-                            + tl.arange(0, GATHER_BLOCK_ROWS)
+                        tl.store(
+                            kv_ws_ptr
+                            + workspace_rows[:, None] * TL_KV_DIM
+                            + kv_cols[None, :],
+                            gathered_kv,
                         )
                         tl.store(
-                            KV_WORKSPACE
-                            + workspace_row_indices[:, None] * TL_KV_DIM
-                            + kv_feature_indices[None, :],
-                            gathered_kv_tile,
+                            rope_ws_ptr
+                            + workspace_rows[:, None] * TL_ROPE_DIM
+                            + rope_cols[None, :],
+                            gathered_rope,
                         )
-                        tl.store(
-                            ROPE_WORKSPACE
-                            + workspace_row_indices[:, None] * TL_ROPE_DIM
-                            + rope_feature_indices[None, :],
-                            gathered_rope_tile,
-                        )
-                else:
-                    for gather_group_idx in range(
-                        KV_BLOCK_ROWS // TL_MASKED_GATHER_ROWS // NUM_VECTOR_SUBCORES
-                    ):
-                        sparse_positions = (
-                            kv_split_idx * (NUM_SPARSE_BLOCKS // NUM_KV_SPLITS)
-                            + gather_block * KV_BLOCK_ROWS
-                            + (
-                                gather_group_idx * NUM_VECTOR_SUBCORES
-                                + vector_subcore_id
-                            )
-                            * TL_MASKED_GATHER_ROWS
-                            + tl.arange(0, TL_MASKED_GATHER_ROWS)
-                        )
-                        selected_indices = tl.load(
-                            selected_row_indices
-                            + query_token_idx * NUM_SPARSE_BLOCKS
-                            + sparse_positions
-                        )
-                        valid_kv_mask = (selected_indices >= 0) & (
-                            sparse_positions < kv_end_exclusive
-                        )
-                        if not USE_PREPARED_PHYSICAL_INDICES:
-                            valid_kv_mask &= (selected_indices < kv_end_exclusive) & (
-                                selected_indices // PAGE_SIZE < PAGES_PER_REQUEST
-                            )
-                        selected_indices = tl.where(valid_kv_mask, selected_indices, 0)
-                        if USE_PREPARED_PHYSICAL_INDICES:
-                            physical_row_indices = selected_indices.to(
-                                tl.int32 if USE_INT32_OFFSETS else tl.int64
-                            )
-                        else:
-                            # Preserve int32 page-ID bits through float32 gather; this is
-                            # not a numeric cast. The original lowering rationale is unverified.
-                            physical_page_ids = tl.gather(
-                                request_page_table.to(tl.float32, bitcast=True),
-                                selected_indices >> TL_FAST_PAGE_SIZE_LOG2,
-                                0,
-                            ).to(tl.int32, bitcast=True)
-                            physical_row_indices = physical_page_ids.to(
-                                tl.int32 if USE_INT32_OFFSETS else tl.int64
-                            ) * PAGE_SIZE + (
-                                selected_indices & TL_FAST_PAGE_OFFSET_MASK
-                            )
-                        kv_feature_indices = tl.arange(0, TL_KV_DIM)
-                        rope_feature_indices = tl.arange(0, TL_ROPE_DIM)
-                        gathered_kv_tile = tl.load(
-                            KV
-                            + physical_row_indices[:, None] * TL_KV_DIM
-                            + kv_feature_indices[None, :],
-                            valid_kv_mask[:, None],
-                            other=0,
-                        )
-                        gathered_rope_tile = tl.load(
-                            KEY_ROPE
-                            + physical_row_indices[:, None] * TL_ROPE_DIM
-                            + rope_feature_indices[None, :],
-                            valid_kv_mask[:, None],
-                            other=0,
-                        )
-                        workspace_row_indices = (
-                            (program_id * TL_NUM_PIPELINE_SLOTS + gather_slot)
-                            * (KV_BLOCK_ROWS + WORKSPACE_PADDING)
-                            + (
-                                gather_group_idx * NUM_VECTOR_SUBCORES
-                                + vector_subcore_id
-                            )
-                            * TL_MASKED_GATHER_ROWS
-                            + tl.arange(0, TL_MASKED_GATHER_ROWS)
-                        )
-                        tl.store(
-                            KV_WORKSPACE
-                            + workspace_row_indices[:, None] * TL_KV_DIM
-                            + kv_feature_indices[None, :],
-                            gathered_kv_tile,
-                        )
-                        tl.store(
-                            ROPE_WORKSPACE
-                            + workspace_row_indices[:, None] * TL_ROPE_DIM
-                            + rope_feature_indices[None, :],
-                            gathered_rope_tile,
-                        )
-                if ACTUAL_QUERY_HEADS == PIPELINE_HEADS:
-                    query_tile = tl.load(
-                        tl.make_block_ptr(
-                            QUERY + query_token_idx * PIPELINE_HEADS * TL_KV_DIM,
-                            (PIPELINE_HEADS, TL_KV_DIM),
-                            (TL_KV_DIM, 1),
-                            (0, 0),
-                            (PIPELINE_HEADS, TL_KV_DIM),
-                            (1, 0),
-                        )
-                    )
+
+                query_block_ptr = tl.make_block_ptr(
+                    query_ptr + token_idx_i64 * ACTUAL_HEADS * TL_KV_DIM,
+                    (ACTUAL_HEADS, TL_KV_DIM),
+                    (TL_KV_DIM, 1),
+                    (0, 0),
+                    (PIPE_HEADS, TL_KV_DIM),
+                    (1, 0),
+                )
+                query_rope_block_ptr = tl.make_block_ptr(
+                    query_rope_ptr + token_idx_i64 * ACTUAL_HEADS * TL_ROPE_DIM,
+                    (ACTUAL_HEADS, TL_ROPE_DIM),
+                    (TL_ROPE_DIM, 1),
+                    (0, 0),
+                    (PIPE_HEADS, TL_ROPE_DIM),
+                    (1, 0),
+                )
+                if ACTUAL_HEADS == PIPE_HEADS:
+                    query_tile = tl.load(query_block_ptr)
+                    query_rope_tile = tl.load(query_rope_block_ptr)
                 else:
                     query_tile = tl.load(
-                        tl.make_block_ptr(
-                            QUERY + query_token_idx * ACTUAL_QUERY_HEADS * TL_KV_DIM,
-                            (ACTUAL_QUERY_HEADS, TL_KV_DIM),
-                            (TL_KV_DIM, 1),
-                            (0, 0),
-                            (PIPELINE_HEADS, TL_KV_DIM),
-                            (1, 0),
-                        ),
-                        boundary_check=(0,),
-                        padding_option="zero",
+                        query_block_ptr, boundary_check=(0,), padding_option="zero"
                     )
-                if ACTUAL_QUERY_HEADS == PIPELINE_HEADS:
                     query_rope_tile = tl.load(
-                        tl.make_block_ptr(
-                            QUERY_ROPE + query_token_idx * PIPELINE_HEADS * TL_ROPE_DIM,
-                            (PIPELINE_HEADS, TL_ROPE_DIM),
-                            (TL_ROPE_DIM, 1),
-                            (0, 0),
-                            (PIPELINE_HEADS, TL_ROPE_DIM),
-                            (1, 0),
-                        )
-                    )
-                else:
-                    query_rope_tile = tl.load(
-                        tl.make_block_ptr(
-                            QUERY_ROPE
-                            + query_token_idx * ACTUAL_QUERY_HEADS * TL_ROPE_DIM,
-                            (ACTUAL_QUERY_HEADS, TL_ROPE_DIM),
-                            (TL_ROPE_DIM, 1),
-                            (0, 0),
-                            (PIPELINE_HEADS, TL_ROPE_DIM),
-                            (1, 0),
-                        ),
-                        boundary_check=(0,),
-                        padding_option="zero",
+                        query_rope_block_ptr, boundary_check=(0,), padding_option="zero"
                     )
                 tle.dsa.ascend.sync_block_set(
                     "vector",
@@ -454,52 +821,42 @@ def _sfa_pipeline(
                     ASCEND_PIPE.PIPE_MTE3,
                     ASCEND_PIPE.PIPE_MTE2,
                 )
-                for qk_block_idx in range(KV_BLOCK_ROWS // QK_BLOCK_COLUMNS):
-                    kv_tile = tl.load(
+                for qk_chunk_idx in range(KV_BLOCK_ROWS // QK_BLOCK_COLS):
+                    key_tile = tl.load(
                         tl.make_block_ptr(
-                            KV_WORKSPACE
-                            + (program_id * TL_NUM_PIPELINE_SLOTS + gather_slot)
-                            * (KV_BLOCK_ROWS + WORKSPACE_PADDING)
-                            * TL_KV_DIM,
+                            kv_ws_ptr + slot_idx * KV_WS_STRIDE,
                             (KV_BLOCK_ROWS, TL_KV_DIM),
                             (TL_KV_DIM, 1),
-                            (qk_block_idx * QK_BLOCK_COLUMNS, 0),
-                            (QK_BLOCK_COLUMNS, TL_KV_DIM),
+                            (qk_chunk_idx * QK_BLOCK_COLS, 0),
+                            (QK_BLOCK_COLS, TL_KV_DIM),
                             (1, 0),
                         )
                     )
                     key_rope_tile = tl.load(
                         tl.make_block_ptr(
-                            ROPE_WORKSPACE
-                            + (program_id * TL_NUM_PIPELINE_SLOTS + gather_slot)
-                            * (KV_BLOCK_ROWS + WORKSPACE_PADDING)
-                            * TL_ROPE_DIM,
+                            rope_ws_ptr + slot_idx * ROPE_WS_STRIDE,
                             (KV_BLOCK_ROWS, TL_ROPE_DIM),
                             (TL_ROPE_DIM, 1),
-                            (qk_block_idx * QK_BLOCK_COLUMNS, 0),
-                            (QK_BLOCK_COLUMNS, TL_ROPE_DIM),
+                            (qk_chunk_idx * QK_BLOCK_COLS, 0),
+                            (QK_BLOCK_COLS, TL_ROPE_DIM),
                             (1, 0),
                         )
                     )
-                    attention_scores = tl.dot(query_tile, tl.trans(kv_tile))
-                    attention_scores = tl.dot(
-                        query_rope_tile, tl.trans(key_rope_tile), attention_scores
+                    scores = tl.dot(
+                        query_rope_tile,
+                        tl.trans(key_rope_tile),
+                        tl.dot(query_tile, tl.trans(key_tile)),
                     )
                     tl.store(
                         tl.make_block_ptr(
-                            SCORE_WORKSPACE
-                            + (program_id * TL_NUM_PIPELINE_SLOTS + gather_slot)
-                            * (
-                                PIPELINE_HEADS * KV_BLOCK_ROWS
-                                + WORKSPACE_PADDING * PIPELINE_HEADS
-                            ),
-                            (PIPELINE_HEADS, KV_BLOCK_ROWS),
+                            score_ws_ptr + slot_idx * SCORE_WS_STRIDE,
+                            (PIPE_HEADS, KV_BLOCK_ROWS),
                             (KV_BLOCK_ROWS, 1),
-                            (0, qk_block_idx * QK_BLOCK_COLUMNS),
-                            (PIPELINE_HEADS, QK_BLOCK_COLUMNS),
+                            (0, qk_chunk_idx * QK_BLOCK_COLS),
+                            (PIPE_HEADS, QK_BLOCK_COLS),
                             (1, 0),
                         ),
-                        attention_scores,
+                        scores,
                     )
                 tle.dsa.ascend.sync_block_set(
                     "cube",
@@ -508,24 +865,23 @@ def _sfa_pipeline(
                     ASCEND_PIPE.PIPE_FIX,
                     ASCEND_PIPE.PIPE_MTE2,
                 )
-            if pipeline_tick >= 1 and pipeline_tick < total_blocks + 1:
-                if CROSS_QUERY_PIPELINE:
-                    query_task = (pipeline_tick - 1) // BLOCKS_PER_QUERY
-                    query_token_idx = (program_id + query_task * NUM_CORES).to(tl.int64)
-                    state_program_id = program_id * 2 + query_task % 2
-                    packed_query_meta = tl.load(PACKED_QUERY_META + query_token_idx).to(
+
+            # --- Stage 1: Vector Online Softmax + Cube PV ---
+            if tick >= 1 and tick < total_blocks + 1:
+                if CROSS_QUERY:
+                    query_task_idx = (tick - 1) // BLOCKS_PER_TASK
+                    token_idx_i64 = (query_start + query_task_idx).to(tl.int64)
+                    state_slot_idx = pid * 2 + query_task_idx % 2
+                    packed_meta = tl.load(packed_query_meta_ptr + token_idx_i64).to(
                         tl.uint32
                     )
-                    kv_end_exclusive = (packed_query_meta >> 1).to(tl.int32)
-                    all_sparse_entries_valid = (packed_query_meta & 1) != 0
                 else:
-                    state_program_id = program_id
-                softmax_block = (
-                    (pipeline_tick - 1) % BLOCKS_PER_QUERY
-                    if CROSS_QUERY_PIPELINE
-                    else pipeline_tick - 1
+                    state_slot_idx = pid
+                softmax_block_idx = (
+                    ((tick - 1) % BLOCKS_PER_TASK) if CROSS_QUERY else (tick - 1)
                 )
-                softmax_slot = (pipeline_tick - 1) % TL_NUM_PIPELINE_SLOTS
+                softmax_slot = (tick - 1) % TL_PIPE_SLOTS
+                slot_idx = pid * TL_PIPE_SLOTS + softmax_slot
                 tle.dsa.ascend.sync_block_wait(
                     "cube",
                     "vector",
@@ -533,356 +889,320 @@ def _sfa_pipeline(
                     ASCEND_PIPE.PIPE_FIX,
                     ASCEND_PIPE.PIPE_MTE2,
                 )
-                additive_attention_mask = tl.full((KV_BLOCK_ROWS,), 0.0, tl.float32)
-                if not all_sparse_entries_valid:
-                    mask_block_positions = tl.arange(0, KV_BLOCK_ROWS)
-                    mask_sparse_positions = (
-                        kv_split_idx * (NUM_SPARSE_BLOCKS // NUM_KV_SPLITS)
-                        + softmax_block * KV_BLOCK_ROWS
-                        + mask_block_positions
-                    )
-                    mask_selected_indices = tl.load(
-                        selected_row_indices
-                        + query_token_idx * NUM_SPARSE_BLOCKS
-                        + mask_sparse_positions
-                    )
-                    valid_kv_mask = (mask_selected_indices >= 0) & (
-                        mask_sparse_positions < kv_end_exclusive
-                    )
-                    if not USE_PREPARED_PHYSICAL_INDICES:
-                        valid_kv_mask &= (mask_selected_indices < kv_end_exclusive) & (
-                            mask_selected_indices // PAGE_SIZE < PAGES_PER_REQUEST
-                        )
-                    additive_attention_mask = tl.where(
-                        valid_kv_mask, 0.0, float("-inf")
-                    )
+                block_positions = tl.arange(0, KV_BLOCK_ROWS)
                 for head_block_idx in range(
-                    PIPELINE_HEADS // SOFTMAX_BLOCK_HEADS // NUM_VECTOR_SUBCORES
+                    PIPE_HEADS // SOFTMAX_HEADS // TL_NUM_SUBCORES
                 ):
                     head_indices = (
-                        head_block_idx * NUM_VECTOR_SUBCORES + vector_subcore_id
-                    ) * SOFTMAX_BLOCK_HEADS + tl.arange(0, SOFTMAX_BLOCK_HEADS)
-                    sparse_positions = tl.arange(0, KV_BLOCK_ROWS)
-                    scaled_attention_scores = (
+                        head_block_idx * TL_NUM_SUBCORES + subcore_id
+                    ) * SOFTMAX_HEADS + tl.arange(0, SOFTMAX_HEADS)
+                    scores = (
                         tl.load(
-                            SCORE_WORKSPACE
-                            + (program_id * TL_NUM_PIPELINE_SLOTS + softmax_slot)
-                            * (
-                                PIPELINE_HEADS * KV_BLOCK_ROWS
-                                + WORKSPACE_PADDING * PIPELINE_HEADS
-                            )
+                            score_ws_ptr
+                            + slot_idx * SCORE_WS_STRIDE
                             + head_indices[:, None] * KV_BLOCK_ROWS
-                            + sparse_positions[None, :]
+                            + block_positions[None, :]
                         )
-                        * SOFTMAX_SCALE
+                        * softmax_scale
                     )
-                    previous_softmax_max = tl.full(
-                        (SOFTMAX_BLOCK_HEADS,),
-                        TL_VLLM_FINITE_SOFTMAX_SENTINEL,
-                        tl.float32,
-                    )
-                    previous_softmax_sum = tl.zeros((SOFTMAX_BLOCK_HEADS,), tl.float32)
-                    if softmax_block > 0:
-                        previous_softmax_max = tl.load(
-                            SOFTMAX_STATE_WORKSPACE
-                            + state_program_id
-                            * (TL_SOFTMAX_STATE_ROWS + WORKSPACE_PADDING)
-                            * PIPELINE_HEADS
-                            + head_indices
+                    tile_id = kv_split * BLOCKS_PER_TASK + softmax_block_idx
+                    if ((packed_meta >> TL_META_FULL_SHIFT) & (1 << tile_id)) == 0:
+                        mask_positions = (
+                            kv_split * SPLIT_ROWS
+                            + softmax_block_idx * KV_BLOCK_ROWS
+                            + block_positions
                         )
-                        previous_softmax_sum = tl.load(
-                            SOFTMAX_STATE_WORKSPACE
-                            + state_program_id
-                            * (TL_SOFTMAX_STATE_ROWS + WORKSPACE_PADDING)
-                            * PIPELINE_HEADS
-                            + PIPELINE_HEADS
-                            + head_indices
+                        if (packed_meta & TL_META_PREFIX) != 0:
+                            mask_valid = mask_positions < (
+                                packed_meta & TL_META_END_MASK
+                            ).to(tl.int32)
+                        else:
+                            mask_valid = (
+                                tl.load(
+                                    valid_mask_ptr
+                                    + token_idx_i64 * NUM_SPARSE_ROWS
+                                    + mask_positions
+                                )
+                                != 0
+                            )
+                        scores = (
+                            scores + tl.where(mask_valid, 0.0, float("-inf"))[None, :]
                         )
-                    if not all_sparse_entries_valid:
-                        scaled_attention_scores = (
-                            scaled_attention_scores + additive_attention_mask[None, :]
+                    if SINGLE_BLOCK_OUTPUT:
+                        next_max = tl.maximum(
+                            tl.full((SOFTMAX_HEADS,), TL_SENTINEL, tl.float32),
+                            tl.max(scores, 1),
                         )
-                    next_softmax_max = tl.maximum(
-                        previous_softmax_max, tl.max(scaled_attention_scores, 1)
-                    )
-                    previous_state_scale = tl.exp(
-                        previous_softmax_max - next_softmax_max
-                    )
-                    unnormalized_weights = tl.exp(
-                        scaled_attention_scores - next_softmax_max[:, None]
-                    )
-                    next_softmax_sum = (
-                        previous_softmax_sum * previous_state_scale
-                        + tl.sum(unnormalized_weights, 1)
-                    )
+                        probs = tl.exp(scores - next_max[:, None])
+                        next_sum = tl.sum(probs, 1)
+                        if RETURN_STATS:
+                            tl.store(
+                                state_ws_ptr
+                                + state_slot_idx * STATE_WS_STRIDE
+                                + head_indices,
+                                next_max,
+                            )
+                        tl.store(
+                            state_ws_ptr
+                            + state_slot_idx * STATE_WS_STRIDE
+                            + PIPE_HEADS
+                            + head_indices,
+                            next_sum,
+                        )
+                    else:
+                        if softmax_block_idx > 0:
+                            prev_max = tl.load(
+                                state_ws_ptr
+                                + state_slot_idx * STATE_WS_STRIDE
+                                + head_indices
+                            )
+                            prev_sum = tl.load(
+                                state_ws_ptr
+                                + state_slot_idx * STATE_WS_STRIDE
+                                + PIPE_HEADS
+                                + head_indices
+                            )
+                        else:
+                            prev_max = tl.full(
+                                (SOFTMAX_HEADS,), TL_SENTINEL, tl.float32
+                            )
+                            prev_sum = tl.zeros((SOFTMAX_HEADS,), tl.float32)
+                        next_max = tl.maximum(prev_max, tl.max(scores, 1))
+                        alpha = tl.exp(prev_max - next_max)
+                        probs = tl.exp(scores - next_max[:, None])
+                        next_sum = prev_sum * alpha + tl.sum(probs, 1)
+                        tl.store(
+                            state_ws_ptr
+                            + state_slot_idx * STATE_WS_STRIDE
+                            + head_indices,
+                            next_max,
+                        )
+                        tl.store(
+                            state_ws_ptr
+                            + state_slot_idx * STATE_WS_STRIDE
+                            + PIPE_HEADS
+                            + head_indices,
+                            next_sum,
+                        )
+                        tl.store(
+                            state_ws_ptr
+                            + state_slot_idx * STATE_WS_STRIDE
+                            + (TL_ALPHA_BASE + softmax_slot) * PIPE_HEADS
+                            + head_indices,
+                            alpha,
+                        )
                     tl.store(
-                        SOFTMAX_STATE_WORKSPACE
-                        + state_program_id
-                        * (TL_SOFTMAX_STATE_ROWS + WORKSPACE_PADDING)
-                        * PIPELINE_HEADS
-                        + head_indices,
-                        next_softmax_max,
-                    )
-                    tl.store(
-                        SOFTMAX_STATE_WORKSPACE
-                        + state_program_id
-                        * (TL_SOFTMAX_STATE_ROWS + WORKSPACE_PADDING)
-                        * PIPELINE_HEADS
-                        + PIPELINE_HEADS
-                        + head_indices,
-                        next_softmax_sum,
-                    )
-                    tl.store(
-                        SOFTMAX_STATE_WORKSPACE
-                        + state_program_id
-                        * (TL_SOFTMAX_STATE_ROWS + WORKSPACE_PADDING)
-                        * PIPELINE_HEADS
-                        + (TL_SOFTMAX_ALPHA_STATE_BASE + softmax_slot) * PIPELINE_HEADS
-                        + head_indices,
-                        previous_state_scale,
-                    )
-                    tl.store(
-                        UNNORMALIZED_WEIGHTS_WORKSPACE
-                        + (program_id * TL_NUM_PIPELINE_SLOTS + softmax_slot)
-                        * (
-                            PIPELINE_HEADS * KV_BLOCK_ROWS
-                            + WORKSPACE_PADDING * PIPELINE_HEADS
-                        )
+                        weights_ws_ptr
+                        + slot_idx * SCORE_WS_STRIDE
                         + head_indices[:, None] * KV_BLOCK_ROWS
-                        + sparse_positions[None, :],
-                        unnormalized_weights.to(KV.dtype.element_ty),
+                        + block_positions[None, :],
+                        probs.to(kv_ptr.dtype.element_ty),
                     )
                 tle.dsa.ascend.sync_block_set(
                     "vector",
                     "cube",
-                    softmax_slot + TL_PV_SYNC_EVENT_BASE,
+                    softmax_slot + TL_PV_EVENT_BASE,
                     ASCEND_PIPE.PIPE_MTE3,
                     ASCEND_PIPE.PIPE_MTE2,
                 )
                 tle.dsa.ascend.sync_block_wait(
                     "vector",
                     "cube",
-                    softmax_slot + TL_PV_SYNC_EVENT_BASE,
+                    softmax_slot + TL_PV_EVENT_BASE,
                     ASCEND_PIPE.PIPE_MTE3,
                     ASCEND_PIPE.PIPE_MTE2,
                 )
                 weights_tile = tl.load(
                     tl.make_block_ptr(
-                        UNNORMALIZED_WEIGHTS_WORKSPACE
-                        + (program_id * TL_NUM_PIPELINE_SLOTS + softmax_slot)
-                        * (
-                            PIPELINE_HEADS * KV_BLOCK_ROWS
-                            + WORKSPACE_PADDING * PIPELINE_HEADS
-                        ),
-                        (PIPELINE_HEADS, KV_BLOCK_ROWS),
+                        weights_ws_ptr + slot_idx * SCORE_WS_STRIDE,
+                        (PIPE_HEADS, KV_BLOCK_ROWS),
                         (KV_BLOCK_ROWS, 1),
                         (0, 0),
-                        (PIPELINE_HEADS, KV_BLOCK_ROWS),
+                        (PIPE_HEADS, KV_BLOCK_ROWS),
                         (1, 0),
                     )
                 )
-                for value_block_idx in range(TL_KV_DIM // VALUE_BLOCK_COLUMNS):
+                for value_chunk_idx in range(TL_KV_DIM // VALUE_COLS):
                     value_tile = tl.load(
                         tl.make_block_ptr(
-                            KV_WORKSPACE
-                            + (program_id * TL_NUM_PIPELINE_SLOTS + softmax_slot)
-                            * (KV_BLOCK_ROWS + WORKSPACE_PADDING)
-                            * TL_KV_DIM,
+                            kv_ws_ptr + slot_idx * KV_WS_STRIDE,
                             (KV_BLOCK_ROWS, TL_KV_DIM),
                             (TL_KV_DIM, 1),
-                            (0, value_block_idx * VALUE_BLOCK_COLUMNS),
-                            (KV_BLOCK_ROWS, VALUE_BLOCK_COLUMNS),
+                            (0, value_chunk_idx * VALUE_COLS),
+                            (KV_BLOCK_ROWS, VALUE_COLS),
                             (1, 0),
                         )
                     )
-                    block_weighted_value_sum = tl.dot(weights_tile, value_tile)
+                    pv_tile = tl.dot(weights_tile, value_tile)
                     tl.store(
                         tl.make_block_ptr(
-                            BLOCK_WEIGHTED_VALUE_SUM_WORKSPACE
-                            + (program_id * TL_NUM_PIPELINE_SLOTS + softmax_slot)
-                            * (
-                                PIPELINE_HEADS * TL_KV_DIM
-                                + WORKSPACE_PADDING * PIPELINE_HEADS
-                            ),
-                            (PIPELINE_HEADS, TL_KV_DIM),
+                            pv_ws_ptr + slot_idx * PV_WS_STRIDE,
+                            (PIPE_HEADS, TL_KV_DIM),
                             (TL_KV_DIM, 1),
-                            (0, value_block_idx * VALUE_BLOCK_COLUMNS),
-                            (PIPELINE_HEADS, VALUE_BLOCK_COLUMNS),
+                            (0, value_chunk_idx * VALUE_COLS),
+                            (PIPE_HEADS, VALUE_COLS),
                             (1, 0),
                         ),
-                        block_weighted_value_sum,
+                        pv_tile,
                     )
                 tle.dsa.ascend.sync_block_set(
                     "cube",
                     "vector",
-                    softmax_slot + TL_PV_SYNC_EVENT_BASE,
+                    softmax_slot + TL_PV_EVENT_BASE,
                     ASCEND_PIPE.PIPE_FIX,
                     ASCEND_PIPE.PIPE_MTE2,
                 )
-            if pipeline_tick >= TL_OUTPUT_STAGE_LAG:
-                if CROSS_QUERY_PIPELINE:
-                    query_task = (
-                        pipeline_tick - TL_OUTPUT_STAGE_LAG
-                    ) // BLOCKS_PER_QUERY
-                    query_token_idx = (program_id + query_task * NUM_CORES).to(tl.int64)
-                    state_program_id = program_id * 2 + query_task % 2
-                    packed_query_meta = tl.load(PACKED_QUERY_META + query_token_idx).to(
-                        tl.uint32
-                    )
-                    kv_end_exclusive = (packed_query_meta >> 1).to(tl.int32)
-                    all_sparse_entries_valid = (packed_query_meta & 1) != 0
+
+            # --- Stage 2: Vector Rescale Accumulator + Final Writeback ---
+            if tick >= TL_OUTPUT_LAG:
+                if CROSS_QUERY:
+                    query_task_idx = (tick - TL_OUTPUT_LAG) // BLOCKS_PER_TASK
+                    token_idx_i64 = (query_start + query_task_idx).to(tl.int64)
+                    state_slot_idx = pid * 2 + query_task_idx % 2
+                    if RETURN_STATS:
+                        packed_meta = tl.load(packed_query_meta_ptr + token_idx_i64).to(
+                            tl.uint32
+                        )
+                        kv_end = (packed_meta & TL_META_END_MASK).to(tl.int32)
                 else:
-                    state_program_id = program_id
-                output_block = (
-                    (pipeline_tick - TL_OUTPUT_STAGE_LAG) % BLOCKS_PER_QUERY
-                    if CROSS_QUERY_PIPELINE
-                    else pipeline_tick - TL_OUTPUT_STAGE_LAG
+                    state_slot_idx = pid
+                output_block_idx = (
+                    ((tick - TL_OUTPUT_LAG) % BLOCKS_PER_TASK)
+                    if CROSS_QUERY
+                    else (tick - TL_OUTPUT_LAG)
                 )
-                output_slot = (
-                    pipeline_tick - TL_OUTPUT_STAGE_LAG
-                ) % TL_NUM_PIPELINE_SLOTS
+                output_slot = (tick - TL_OUTPUT_LAG) % TL_PIPE_SLOTS
+                slot_idx = pid * TL_PIPE_SLOTS + output_slot
                 tle.dsa.ascend.sync_block_wait(
                     "cube",
                     "vector",
-                    output_slot + TL_PV_SYNC_EVENT_BASE,
+                    output_slot + TL_PV_EVENT_BASE,
                     ASCEND_PIPE.PIPE_FIX,
                     ASCEND_PIPE.PIPE_MTE2,
                 )
-                for head_block_idx in range(
-                    PIPELINE_HEADS // OUTPUT_BLOCK_HEADS // NUM_VECTOR_SUBCORES
-                ):
-                    head_indices = (
-                        head_block_idx * NUM_VECTOR_SUBCORES + vector_subcore_id
-                    ) * OUTPUT_BLOCK_HEADS + tl.arange(0, OUTPUT_BLOCK_HEADS)
-                    previous_state_scale = tl.load(
-                        SOFTMAX_STATE_WORKSPACE
-                        + state_program_id
-                        * (TL_SOFTMAX_STATE_ROWS + WORKSPACE_PADDING)
-                        * PIPELINE_HEADS
-                        + (TL_SOFTMAX_ALPHA_STATE_BASE + output_slot) * PIPELINE_HEADS
-                        + head_indices
-                    )
-                    softmax_sum = tl.load(
-                        SOFTMAX_STATE_WORKSPACE
-                        + state_program_id
-                        * (TL_SOFTMAX_STATE_ROWS + WORKSPACE_PADDING)
-                        * PIPELINE_HEADS
-                        + PIPELINE_HEADS
-                        + head_indices
-                    )
-                    inverse_softmax_sum = 1.0 / tl.where(
-                        softmax_sum > 0, softmax_sum, 1.0
-                    )
-                    for value_block_idx in range(TL_KV_DIM // OUTPUT_BLOCK_COLUMNS):
-                        kv_columns = value_block_idx * OUTPUT_BLOCK_COLUMNS + tl.arange(
-                            0, OUTPUT_BLOCK_COLUMNS
+                SKIP_SUBCORE1_OUT: tl.constexpr = (
+                    ACTUAL_HEADS <= OUT_HEADS
+                    and NUM_KV_SPLITS == 1
+                    and not WRITE_PARTIALS
+                )
+                if (not SKIP_SUBCORE1_OUT) or (subcore_id == 0):
+                    for head_block_idx in range(
+                        PIPE_HEADS // OUT_HEADS // TL_NUM_SUBCORES
+                    ):
+                        head_indices = (
+                            head_block_idx * TL_NUM_SUBCORES + subcore_id
+                        ) * OUT_HEADS + tl.arange(0, OUT_HEADS)
+                        softmax_sum = tl.load(
+                            state_ws_ptr
+                            + state_slot_idx * STATE_WS_STRIDE
+                            + PIPE_HEADS
+                            + head_indices
                         )
-                        previous_weighted_value_sum = tl.zeros(
-                            (OUTPUT_BLOCK_HEADS, OUTPUT_BLOCK_COLUMNS), tl.float32
+                        inv_softmax_sum = 1.0 / tl.where(
+                            softmax_sum > 0, softmax_sum, 1.0
                         )
-                        if output_block > 0:
-                            previous_weighted_value_sum = tl.load(
-                                OUTPUT_ACCUMULATOR_WORKSPACE
-                                + state_program_id
-                                * PIPELINE_HEADS
-                                * (TL_KV_DIM + WORKSPACE_PADDING)
+                        if BLOCKS_PER_TASK > 1:
+                            alpha = tl.load(
+                                state_ws_ptr
+                                + state_slot_idx * STATE_WS_STRIDE
+                                + (TL_ALPHA_BASE + output_slot) * PIPE_HEADS
+                                + head_indices
+                            )
+                        for value_chunk_idx in range(TL_KV_DIM // OUT_COLS):
+                            value_cols = value_chunk_idx * OUT_COLS + tl.arange(
+                                0, OUT_COLS
+                            )
+                            pv_tile = tl.load(
+                                pv_ws_ptr
+                                + slot_idx * PV_WS_STRIDE
                                 + head_indices[:, None] * TL_KV_DIM
-                                + kv_columns[None, :]
+                                + value_cols[None, :]
                             )
-                        block_weighted_value_sum = tl.load(
-                            BLOCK_WEIGHTED_VALUE_SUM_WORKSPACE
-                            + (program_id * TL_NUM_PIPELINE_SLOTS + output_slot)
-                            * (
-                                PIPELINE_HEADS * TL_KV_DIM
-                                + WORKSPACE_PADDING * PIPELINE_HEADS
+                            acc_ptr = (
+                                acc_ws_ptr
+                                + state_slot_idx * PV_WS_STRIDE
+                                + head_indices[:, None] * TL_KV_DIM
+                                + value_cols[None, :]
                             )
-                            + head_indices[:, None] * TL_KV_DIM
-                            + kv_columns[None, :]
-                        )
-                        weighted_value_sum = (
-                            previous_weighted_value_sum * previous_state_scale[:, None]
-                            + block_weighted_value_sum
-                        )
-                        if output_block == BLOCKS_PER_QUERY - 1:
-                            if NUM_KV_SPLITS == 1:
-                                tl.store(
-                                    OUT
-                                    + query_token_idx * ACTUAL_QUERY_HEADS * TL_KV_DIM
-                                    + head_indices[:, None] * TL_KV_DIM
-                                    + kv_columns[None, :],
-                                    weighted_value_sum * inverse_softmax_sum[:, None],
-                                    head_indices[:, None] < ACTUAL_QUERY_HEADS,
-                                )
-                                if RETURN_SOFTMAX_STATS:
-                                    softmax_max = tl.load(
-                                        SOFTMAX_STATE_WORKSPACE
-                                        + state_program_id
-                                        * (TL_SOFTMAX_STATE_ROWS + WORKSPACE_PADDING)
-                                        * PIPELINE_HEADS
-                                        + head_indices
-                                    )
-                                    tl.store(
-                                        SOFTMAX_MAX
-                                        + query_token_idx * ACTUAL_QUERY_HEADS
-                                        + head_indices,
-                                        tl.where(
-                                            softmax_sum > 0,
-                                            softmax_max,
-                                            tl.where(
-                                                kv_end_exclusive > 0,
-                                                TL_VLLM_FINITE_SOFTMAX_SENTINEL,
-                                                0.0,
-                                            ),
-                                        ),
-                                        head_indices < ACTUAL_QUERY_HEADS,
-                                    )
-                                    tl.store(
-                                        SOFTMAX_SUM
-                                        + query_token_idx * ACTUAL_QUERY_HEADS
-                                        + head_indices,
-                                        tl.where(
-                                            softmax_sum > 0,
-                                            softmax_sum,
-                                            tl.minimum(
-                                                NUM_SPARSE_BLOCKS, kv_end_exclusive
-                                            ).to(tl.float32),
-                                        ),
-                                        head_indices < ACTUAL_QUERY_HEADS,
-                                    )
+                            # Store the first tile directly. Yielding a zero tile
+                            # from a runtime branch adds a UB copy on CANN 9.2.1.
+                            if BLOCKS_PER_TASK > 1 and output_block_idx == 0:
+                                tl.store(acc_ptr, pv_tile)
                             else:
-                                tl.store(
-                                    SPLIT_WEIGHTED_VALUE_SUM
-                                    + task_idx * PIPELINE_HEADS * TL_KV_DIM
-                                    + head_indices[:, None] * TL_KV_DIM
-                                    + kv_columns[None, :],
-                                    weighted_value_sum,
-                                )
-                                softmax_max = tl.load(
-                                    SOFTMAX_STATE_WORKSPACE
-                                    + state_program_id
-                                    * (TL_SOFTMAX_STATE_ROWS + WORKSPACE_PADDING)
-                                    * PIPELINE_HEADS
-                                    + head_indices
-                                )
-                                tl.store(
-                                    SPLIT_SOFTMAX_MAX
-                                    + task_idx * PIPELINE_HEADS
-                                    + head_indices,
-                                    softmax_max,
-                                )
-                                tl.store(
-                                    SPLIT_SOFTMAX_SUM
-                                    + task_idx * PIPELINE_HEADS
-                                    + head_indices,
-                                    softmax_sum,
-                                )
-                        else:
-                            tl.store(
-                                OUTPUT_ACCUMULATOR_WORKSPACE
-                                + state_program_id
-                                * PIPELINE_HEADS
-                                * (TL_KV_DIM + WORKSPACE_PADDING)
-                                + head_indices[:, None] * TL_KV_DIM
-                                + kv_columns[None, :],
-                                weighted_value_sum,
-                            )
+                                if BLOCKS_PER_TASK > 1:
+                                    acc = tl.load(acc_ptr) * alpha[:, None] + pv_tile
+                                else:
+                                    acc = pv_tile
+                                if output_block_idx == BLOCKS_PER_TASK - 1:
+                                    if NUM_KV_SPLITS == 1 and not WRITE_PARTIALS:
+                                        tl.store(
+                                            out_ptr
+                                            + token_idx_i64 * ACTUAL_HEADS * TL_KV_DIM
+                                            + head_indices[:, None] * TL_KV_DIM
+                                            + value_cols[None, :],
+                                            acc * inv_softmax_sum[:, None],
+                                            head_indices[:, None] < ACTUAL_HEADS,
+                                        )
+                                        if RETURN_STATS and value_chunk_idx == 0:
+                                            softmax_max = tl.load(
+                                                state_ws_ptr
+                                                + state_slot_idx * STATE_WS_STRIDE
+                                                + head_indices
+                                            )
+                                            empty_max, empty_sum = _sfa_empty_row_stats(
+                                                kv_end,
+                                                INPUT_SPARSE_BLOCKS,
+                                                SPARSE_BLOCK_SIZE,
+                                            )
+                                            tl.store(
+                                                softmax_max_ptr
+                                                + token_idx_i64 * ACTUAL_HEADS
+                                                + head_indices,
+                                                tl.where(
+                                                    softmax_sum > 0,
+                                                    softmax_max,
+                                                    empty_max,
+                                                ),
+                                                head_indices < ACTUAL_HEADS,
+                                            )
+                                            tl.store(
+                                                softmax_sum_ptr
+                                                + token_idx_i64 * ACTUAL_HEADS
+                                                + head_indices,
+                                                tl.where(
+                                                    softmax_sum > 0,
+                                                    softmax_sum,
+                                                    empty_sum,
+                                                ),
+                                                head_indices < ACTUAL_HEADS,
+                                            )
+                                    else:
+                                        tl.store(
+                                            split_out_ptr
+                                            + task_idx.to(tl.int64)
+                                            * PIPE_HEADS
+                                            * TL_KV_DIM
+                                            + head_indices[:, None] * TL_KV_DIM
+                                            + value_cols[None, :],
+                                            acc,
+                                        )
+                                        if value_chunk_idx == 0:
+                                            softmax_max = tl.load(
+                                                state_ws_ptr
+                                                + state_slot_idx * STATE_WS_STRIDE
+                                                + head_indices
+                                            )
+                                            tl.store(
+                                                split_max_ptr
+                                                + task_idx.to(tl.int64) * PIPE_HEADS
+                                                + head_indices,
+                                                softmax_max,
+                                            )
+                                            tl.store(
+                                                split_sum_ptr
+                                                + task_idx.to(tl.int64) * PIPE_HEADS
+                                                + head_indices,
+                                                softmax_sum,
+                                            )
+                                else:
+                                    tl.store(acc_ptr, acc)

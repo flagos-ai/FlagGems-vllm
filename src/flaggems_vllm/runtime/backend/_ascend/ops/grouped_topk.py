@@ -47,6 +47,7 @@ logger = logging.getLogger(__name__)
 @triton.jit
 def group_idx_and_topk_triton(
     scores_ptr,
+    scores_processed_ptr,
     ranked_scores_ptr,
     topk_values_ptr,
     topk_indices_ptr,
@@ -55,6 +56,7 @@ def group_idx_and_topk_triton(
     num_experts,
     routed_scaling_factor,
     stride_scores_token,
+    stride_scores_processed_token,
     stride_ranked_scores_token,
     stride_out_token,
     N_GROUP: tl.constexpr,
@@ -67,6 +69,7 @@ def group_idx_and_topk_triton(
     INPUT_DTYPE: tl.constexpr,
     INPUT_DTYPE_CODE: tl.constexpr,
     renormalize: tl.constexpr,
+    STORE_UNBIASED: tl.constexpr,
 ):
     pid = tl.program_id(0)
     if pid >= num_tokens:
@@ -88,7 +91,7 @@ def group_idx_and_topk_triton(
             + lane,
             mask=valid_lane,
             other=neg_inf,
-        ).to(tl.float32)
+        )
         group_scores = tl.where(group_scores == group_scores, group_scores, neg_inf)
         max1 = tl.max(group_scores, axis=0)
         is_max1 = (group_scores == max1) & valid_lane
@@ -168,12 +171,20 @@ def group_idx_and_topk_triton(
         candidate_idx = tl.where(is_max, expert_offsets, num_experts + 1)
         selected_idx = tl.min(candidate_idx, axis=0)
 
-        selected_score = tl.load(
-            scores_ptr + pid * stride_scores_token + selected_idx,
-            mask=selected_idx < num_experts,
-            other=neg_inf,
-        )
-        selected_score = selected_score.to(tl.float32)
+        if STORE_UNBIASED:
+            selected_score = tl.load(
+                scores_processed_ptr
+                + pid * stride_scores_processed_token
+                + selected_idx,
+                mask=selected_idx < num_experts,
+                other=neg_inf,
+            )
+        else:
+            selected_score = tl.load(
+                scores_ptr + pid * stride_scores_token + selected_idx,
+                mask=selected_idx < num_experts,
+                other=neg_inf,
+            ).to(tl.float32)
 
         topk_vals = tl.where(pos_range == i, selected_score, topk_vals)
         topk_idx = tl.where(pos_range == i, selected_idx.to(tl.int32), topk_idx)
@@ -238,27 +249,16 @@ def _prepare_generic_scores_kernel(
         scores_ptr + token * stride_scores_token + expert * stride_scores_expert,
         mask=valid,
         other=0.0,
-    )
+    ).to(tl.float32)
     if SCORING_FUNC == 1:
-        if INPUT_DTYPE_CODE == 1:
-            half = (x.to(tl.float32) * 0.5).to(tl.float16)
-            t = tl_extra_shim.tanh(half.to(tl.float32)).to(tl.float16)
-            half_t = (t.to(tl.float32) * 0.5).to(tl.float16)
-            unbiased = (half_t.to(tl.float32) + 0.5).to(tl.float16)
-        elif INPUT_DTYPE_CODE == 2:
-            half = (x.to(tl.float32) * 0.5).to(tl.bfloat16)
-            t = tl_extra_shim.tanh(half.to(tl.float32)).to(tl.bfloat16)
-            half_t = (t.to(tl.float32) * 0.5).to(tl.bfloat16)
-            unbiased = (half_t.to(tl.float32) + 0.5).to(tl.bfloat16)
-        else:
-            unbiased = tl_extra_shim.tanh(x * 0.5) * 0.5 + 0.5
+        unbiased = _sigmoid(x)
     else:
         unbiased = x
 
     if STORE_UNBIASED:
         tl.store(unbiased_out_ptr + offsets, unbiased, mask=valid)
 
-    bias = tl.load(bias_ptr + expert, mask=valid, other=0.0)
+    bias = tl.load(bias_ptr + expert, mask=valid, other=0.0).to(tl.float32)
     tl.store(ranked_out_ptr + offsets, unbiased + bias, mask=valid)
 
 
@@ -830,7 +830,7 @@ def grouped_topk(
     bias: torch.Tensor,
     scoring_func: int = 0,
 ):
-    logger.debug("GEMS_ASCEND GROUPED TOPK")
+    logger.debug("GEMS_ASCEND GROUPED_TOPK")
     if scores.ndim != 2:
         raise ValueError("scores must be a 2D Tensor")
     num_tokens, num_experts = scores.shape
@@ -973,17 +973,17 @@ def grouped_topk(
         scores_processed = torch.empty(
             scores.shape,
             device=scores.device,
-            dtype=scores.dtype,
+            dtype=torch.float32,
         )
         store_unbiased = True
     else:
-        scores_processed = scores
+        scores_processed = None
         store_unbiased = False
 
     ranked_scores = torch.empty(
         scores.shape,
         device=scores.device,
-        dtype=scores.dtype,
+        dtype=torch.float32,
     )
     n_elements = num_tokens * num_experts
     BLOCK_SIZE = 256
@@ -1008,6 +1008,7 @@ def grouped_topk(
     grid2 = (num_tokens,)
 
     group_idx_and_topk_triton[grid2](
+        scores,
         scores_processed,
         ranked_scores,
         topk_values,
@@ -1016,7 +1017,8 @@ def grouped_topk(
         topk,
         num_experts,
         routed_scaling_factor,
-        scores_processed.stride(0),
+        scores.stride(0),
+        scores_processed.stride(0) if store_unbiased else 0,
         ranked_scores.stride(0),
         topk_values.stride(0),
         N_GROUP=n_group,
@@ -1029,6 +1031,7 @@ def grouped_topk(
         INPUT_DTYPE=INPUT_DTYPE,
         INPUT_DTYPE_CODE=INPUT_DTYPE_CODE,
         renormalize=int(renormalize),
+        STORE_UNBIASED=store_unbiased,
     )
 
     return topk_values, topk_indices

@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm import runtime
 from flaggems_vllm.ops.FLA.index import prepare_chunk_offsets
 from flaggems_vllm.ops.FLA.utils import check_shared_mem
 from flaggems_vllm.utils.triton_version_utils import pipeline_options
@@ -496,8 +497,14 @@ def chunk_fwd_h(
 
     # The chunk loop reads the decay of a chunk in two layouts and only one
     # copy is prefetched; "any" also folds the synchronous copy into the
-    # prefetched one (measured on H20, B 1-8, T 1024-16384).
-    launch_options = pipeline_options(pipeline_merge_loads="any")
+    # prefetched one (measured on H20, B 1-8, T 1024-16384). On a T-Head PPU
+    # the fold slows the loop down, so the kernel keeps the compiler default
+    # there (measured on PPU-ZW810E).
+    launch_options = (
+        {}
+        if runtime.device.vendor_name == "thead"
+        else pipeline_options(pipeline_merge_loads="any")
+    )
     chunk_fwd_kernel_h[grid](
         k=k,
         v=v,

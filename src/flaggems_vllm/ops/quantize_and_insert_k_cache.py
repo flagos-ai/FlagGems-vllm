@@ -25,10 +25,14 @@ _CHECK_CUDA_FP8 = tl.constexpr(
 
 
 @triton.jit
-def _cache_bytes(value):
+def _cache_bytes(scaled, fp8_max: tl.constexpr):
     if _CHECK_CUDA_FP8 and not tl.target_info.cuda_capability_geq(8, 9):
-        return encode_e4m3fn(value)
+        # SM80 clamp maps NaN (including inf / inf) to -448. Match the
+        # native NVIDIA writer's +448 before the saturating software conversion.
+        scaled = tl.where(scaled != scaled, fp8_max, scaled)
+        return encode_e4m3fn(scaled)
     else:
+        value = tl.clamp(scaled, -fp8_max, fp8_max)
         return value.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
 
 
@@ -125,13 +129,13 @@ def quantize_and_insert_k_kernel(
 
             # Quantize to fp8: fp8_value = bf16_value / scale
             x_scaled = x / scale
-            x_clamped = tl.clamp(x_scaled, -fp8_max, fp8_max)
 
             # Convert to fp8 (FNUZ on gfx942, OCP elsewhere), then bitcast to uint8.
             if use_fnuz:
+                x_clamped = tl.clamp(x_scaled, -fp8_max, fp8_max)
                 x_uint8 = x_clamped.to(tl.float8e4b8).to(tl.uint8, bitcast=True)
             else:
-                x_uint8 = _cache_bytes(x_clamped)
+                x_uint8 = _cache_bytes(x_scaled, fp8_max)
 
             # Store as uint8 (1 byte each)
             tl.store(token_fp8_ptr + offsets, x_uint8, mask=mask)
@@ -165,8 +169,7 @@ def _quantize_group_tile(row, data, scales, FIRST: tl.constexpr, ROWS: tl.conste
     amax = tl.maximum(tl.max(tl.abs(values), axis=1), 1e-4)
     exponent = tl.ceil(tl.log2(amax / 448.0))
     scale = tl.exp2(exponent)
-    quantized = tl.clamp(values / scale[:, None], -448.0, 448.0)
-    payload = _cache_bytes(quantized)
+    payload = _cache_bytes(values / scale[:, None], 448.0)
     tl.store(data + group[:, None] * 64 + columns[None, :], payload)
     code = tl.clamp(exponent + 127.0, 0.0, 255.0).to(tl.uint8)
     tl.store(scales + group, code)
