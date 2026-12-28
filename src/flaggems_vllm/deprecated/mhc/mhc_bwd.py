@@ -32,7 +32,6 @@ import triton
 import triton.language as tl
 
 EPS = 1e-10
-_DEPRECATION_WARNED = False
 
 
 def _get_autotune_configs():
@@ -366,14 +365,11 @@ def mhc_bwd(
     Returns:
         Gradient w.r.t. pre-Sinkhorn input, same shape as out.
     """
-    global _DEPRECATION_WARNED
-    if not _DEPRECATION_WARNED:
-        _DEPRECATION_WARNED = True
-        warnings.warn(
-            "This API is deprecated and will be removed in a future release.",
-            FutureWarning,
-            stacklevel=2,
-        )
+    warnings.warn(
+        "This API is deprecated and will be removed in a future release.",
+        FutureWarning,
+        stacklevel=2,
+    )
     assert out.shape == dout.shape, "out and dout must have same shape"
     assert out.ndim == 3, "Expected 3D tensors (seqlen, n_stream, n_stream)"
     assert out.shape[1] == out.shape[2], "n_stream dimensions must match"
