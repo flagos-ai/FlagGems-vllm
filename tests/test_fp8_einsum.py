@@ -402,10 +402,7 @@ def test_fp8_einsum_zero_scale_blocks(b, h, r):
     _check_zero_scale_blocks(b, h, r)
 
 
-@pytest.mark.fp8_einsum
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA block BMM")
-@pytest.mark.parametrize("heads", [1, 8])
-def test_fp8_einsum_fallback_zero_scale_blocks(monkeypatch, heads):
+def _force_einsum_fallback(monkeypatch):
     import importlib
 
     einsum = importlib.import_module(
@@ -413,18 +410,21 @@ def test_fp8_einsum_fallback_zero_scale_blocks(monkeypatch, heads):
     )
     # Exercise the fallback even on the 60-SM S5000 with a dedicated prefill.
     monkeypatch.setattr(einsum, "_einsum_record", lambda *args: None)
+    return einsum
+
+
+@pytest.mark.fp8_einsum
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA block BMM")
+@pytest.mark.parametrize("heads", [1, 8])
+def test_fp8_einsum_fallback_zero_scale_blocks(monkeypatch, heads):
+    _force_einsum_fallback(monkeypatch)
     _check_zero_scale_blocks(1537, heads, 4096)
 
 
 @pytest.mark.fp8_einsum
 @pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA block BMM")
 def test_fp8_einsum_legacy_fallback(monkeypatch):
-    import importlib
-
-    einsum = importlib.import_module(
-        "flaggems_vllm.runtime.backend._mthreads.ops.fp8_einsum"
-    )
-    monkeypatch.setattr(einsum, "_einsum_record", lambda *args: None)
+    einsum = _force_einsum_fallback(monkeypatch)
     monkeypatch.setattr(einsum, "_HAS_SQMMA_ABI", False)
     monkeypatch.setattr(einsum.bmm, "_has_tile_config", lambda *args: True)
 
