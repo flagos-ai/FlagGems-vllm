@@ -213,6 +213,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.mhc_shifted_post_pre import (
 from flaggems_vllm.runtime.backend._ascend.ops.minimax_qknorm_rope_cache import (
     minimax_qknorm_rope_cache,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.muse_spark_mul_tanh_soft_cap import (
+    muse_spark_mul_tanh_soft_cap,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.ngram_compute_n_gram_ids import (
     ngram_compute_n_gram_ids,
 )
@@ -436,6 +439,7 @@ __all__ = [
     "mhc_pre_broadcast",
     "mhc_shifted_post_pre",
     "minimax_qknorm_rope_cache",
+    "muse_spark_mul_tanh_soft_cap",
     "ngram_compute_n_gram_ids",
     "npu_mhc_pre_clamp_sinkhorn",
     "pack_seq_triton",
