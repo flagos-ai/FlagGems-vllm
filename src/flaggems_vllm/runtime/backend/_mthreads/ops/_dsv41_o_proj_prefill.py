@@ -17,7 +17,6 @@
 import triton
 import triton.experimental.tle.language as tle
 import triton.language as tl
-from triton.backends.mthreads.compiler import MUSAOptions
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 from flaggems_vllm.runtime.backend._mthreads.ops.deep_gemm_fp8_o_proj import (
@@ -30,10 +29,6 @@ from flaggems_vllm.runtime.backend._mthreads.ops.w8a8_block_fp8_bmm import (
     sqmma_layout,
     tid_x,
 )
-
-# Older MUSA compilers use their default SQMMA descriptor representation and
-# reject the ABI keyword before compilation. Both interleaved paths use MP31.
-_HAS_SQMMA_ABI = "sqmma_descriptor_abi" in MUSAOptions.__dataclass_fields__
 
 
 @triton.jit
@@ -347,7 +342,9 @@ def prepare_prefill_bmm(
         **common,
     )
     if interleaved:
-        args.update(INTERLEAVED=True, enable_backend_opt=True)
-        if _HAS_SQMMA_ABI:
-            args["sqmma_descriptor_abi"] = "native_mp31_sg16"
+        args.update(
+            INTERLEAVED=True,
+            enable_backend_opt=True,
+            sqmma_descriptor_abi="native_mp31_sg16",
+        )
     return _prefill_kernel, (grid,), (x, w, act_scale, weight_scale, output), args

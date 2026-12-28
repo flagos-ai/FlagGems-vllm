@@ -107,12 +107,7 @@ def _probe_tensorview():
 
     missing = []
     for name, required in _REQUIRED_TLE.items():
-        # FlagTree lazily resolves backend extensions and can raise instead
-        # of returning the default for an unavailable primitive.
-        try:
-            entry = getattr(module, name, None)
-        except RuntimeError as exc:
-            return None, f"cannot resolve {name} ({exc})"
+        entry = getattr(module, name, None)
         if entry is None:
             missing.append(name)
             continue

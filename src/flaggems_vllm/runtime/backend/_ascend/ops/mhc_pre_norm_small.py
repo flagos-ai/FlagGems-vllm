@@ -13,8 +13,6 @@
 # limitations under the License.
 
 """Three-vector-kernel decode path with FP32 projection and BF16 premix."""
-
-import logging
 import math
 from numbers import Integral, Real
 from operator import index
@@ -23,8 +21,6 @@ import torch
 import torch_npu
 import triton
 import triton.language as tl
-
-logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -133,20 +129,19 @@ def mhc_pre_norm_small(
     hc_post_mult_value=2.0,
     sinkhorn_repeat=20,
 ):
-    logger.debug("GEMS_ASCEND MHC_PRE_NORM_SMALL")
-    if x.ndim != 3 or x.shape[1:] not in ((4, 3584), (4, 4096)):
-        raise ValueError("residual must be [N,4,D] with D in {3584, 4096}")
-    b, _, hidden = x.shape
+    if x.ndim != 3 or x.shape[1:] != (4, 4096):
+        raise ValueError("residual must be [N,4,4096]")
+    b = x.shape[0]
     if b > 4:
         raise NotImplementedError("small-row path requires N <= 4")
     if x.device.type != "npu":
         raise NotImplementedError("only Ascend is supported")
     specs = (
         (x, x.shape, torch.bfloat16),
-        (fn, (24, 4 * hidden), torch.float32),
+        (fn, (24, 16384), torch.float32),
         (scale, (3,), torch.float32),
         (base, (24,), torch.float32),
-        (gamma, (hidden,), torch.bfloat16),
+        (gamma, (4096,), torch.bfloat16),
     )
     for tensor, shape, dtype in specs:
         if tensor.shape != shape or tensor.device != x.device:
@@ -172,11 +167,10 @@ def mhc_pre_norm_small(
     )
     post = torch.empty((b, 4), device=x.device, dtype=torch.float32)
     comb = torch.empty((b, 4, 4), device=x.device, dtype=torch.float32)
-    out = torch.empty((b, hidden), device=x.device, dtype=torch.bfloat16)
+    out = torch.empty((b, 4096), device=x.device, dtype=torch.bfloat16)
     if b:
         # Autotune exemption: Ascend-only, fixed validated tiles; no NVIDIA path.
-        k, bk, bg = 4 * hidden, 1024, 4
-        splits = k // bk
+        k, bk, bg, splits = 16384, 1024, 4, 16
         partial = torch.empty((b, 25, splits), device=x.device, dtype=torch.float32)
         pre = torch.empty_like(post)
         _project[(b, 6, splits)](
@@ -191,7 +185,7 @@ def mhc_pre_norm_small(
             comb,
             k,
             splits,
-            triton.next_power_of_2(splits),
+            splits,
             iters,
             rms_eps,
             hc_pre_eps,
@@ -200,6 +194,6 @@ def mhc_pre_norm_small(
             enable_fp_fusion=False,
         )
         _premix_norm[(b,)](
-            x, pre, gamma, out, hidden, 4096, norm_eps, enable_fp_fusion=False
+            x, pre, gamma, out, 4096, 4096, norm_eps, enable_fp_fusion=False
         )
     return post.view(b, 4, 1), comb, out

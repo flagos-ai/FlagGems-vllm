@@ -57,9 +57,6 @@ SUBPKG_OPS_FILE_RE = re.compile(
 BACKEND_OPS_FILE_RE = re.compile(
     r"^src/flaggems_vllm/runtime/backend/_[^/]+/(?:[^/]+/)*(?:ops|deprecated)/(.+)\.py$"
 )
-BACKEND_FLA_OPS_FILE_RE = re.compile(
-    r"^src/flaggems_vllm/runtime/backend/_[^/]+/(?:[^/]+/)*ops/FLA/([^/]+)\.py$"
-)
 
 # Test files: tests/test_<name>.py or tests/test_<subdir>/test_<name>.py
 TEST_FILE_RE = re.compile(r"^tests/test_(.+)\.py$")
@@ -155,15 +152,7 @@ def derive_operators(changed_files: list[str], all_operators: dict) -> list[str]
                     changed_ops.add(stem)
             continue
 
-        # Case 4: backend FLA operators use the filename within ops/FLA.
-        m = BACKEND_FLA_OPS_FILE_RE.match(filepath)
-        if m:
-            stem = m.group(1)
-            if stem != "__init__":
-                changed_ops.add(stem)
-            continue
-
-        # Case 5: backend ops (src/flaggems_vllm/runtime/backend/_<vendor>/[arch/]ops/<name>.py)
+        # Case 4: backend ops (src/flaggems_vllm/runtime/backend/_<vendor>/[arch/]ops/<name>.py)
         m = BACKEND_OPS_FILE_RE.match(filepath)
         if m:
             stem = m.group(1)
@@ -175,7 +164,7 @@ def derive_operators(changed_files: list[str], all_operators: dict) -> list[str]
                 changed_ops.add(stem)
             continue
 
-        # Case 6: test file changed (tests/test_<name>.py)
+        # Case 5: test file changed (tests/test_<name>.py)
         m = TEST_FILE_RE.match(filepath)
         if m:
             stem = m.group(1)
@@ -185,7 +174,7 @@ def derive_operators(changed_files: list[str], all_operators: dict) -> list[str]
                 changed_ops.add(stem)
             continue
 
-        # Case 7: subdirectory test file (tests/<subdir>/test_<name>.py)
+        # Case 6: subdirectory test file (tests/<subdir>/test_<name>.py)
         m = TEST_SUBDIR_FILE_RE.match(filepath)
         if m:
             stem = m.group(1)
@@ -195,7 +184,7 @@ def derive_operators(changed_files: list[str], all_operators: dict) -> list[str]
                 changed_ops.add(stem)
             continue
 
-        # Case 8: benchmark file changed
+        # Case 7: benchmark file changed
         m = BENCHMARK_FILE_RE.match(filepath)
         if m:
             stem = m.group(1)
@@ -206,7 +195,7 @@ def derive_operators(changed_files: list[str], all_operators: dict) -> list[str]
                 changed_ops.add(stem)
             continue
 
-        # Case 9: main __init__.py or ops __init__.py changed
+        # Case 8: main __init__.py or ops __init__.py changed
         if filepath in (INIT_FILE, OPS_INIT_FILE):
             changed_ops.add("__init_changed__")
             continue

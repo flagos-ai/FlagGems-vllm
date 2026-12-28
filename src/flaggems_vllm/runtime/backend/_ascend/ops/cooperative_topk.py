@@ -673,15 +673,9 @@ def _run(logits, lengths, output, workspace, k, max_seq_len):
         return _cooperative_topk_ascend_sorted_impl(
             logits, lengths, output, workspace, k, max_seq_len
         )
-    # For K=512 each segment keeps a full top-k. Use smaller segments when
-    # they fit in one wave and each row still needs just one four-way merge.
-    max_grid = 40
-    use_2k_segments = (k == 2048 and width < 16384) or (
-        k == 512 and width <= 8192 and rows * triton.cdiv(width, 2048) <= max_grid
-    )
-    seg = 2048 if use_2k_segments else 4096
+    seg = 2048 if k == 2048 and width < 16384 else 4096
     segs = triton.cdiv(width, seg)
-    grid = min(max_grid, rows * segs)
+    grid = min(40, rows * segs)
     props = torch.empty((rows, segs, 2 * k), dtype=torch.float32, device=logits.device)
     counts = torch.empty((rows, segs), dtype=torch.int32, device=logits.device)
     flags = torch.empty_like(counts)
@@ -714,12 +708,10 @@ def _run(logits, lengths, output, workspace, k, max_seq_len):
     scratch = torch.empty((rows, 10 * k), dtype=torch.float32, device=logits.device)
     current, nv, nsrc, use_a = props, counts, segs, True
     load_cap = local if k == 2048 else k
-    # Keep select analysis off in both merge stages. On CANN 9.2.1 it can
-    # undercount the merged prefix and force a full-row radix repair.
     while nsrc > 16:
         ngrp = triton.cdiv(nsrc, 4)
         dst, ndst = (buf_a, count_a) if use_a else (buf_b, count_b)
-        _merge_level[(max_grid,)](
+        _merge_level[(40,)](
             current,
             nv,
             dst,
@@ -729,9 +721,8 @@ def _run(logits, lengths, output, workspace, k, max_seq_len):
             rows * ngrp,
             TOPK=k,
             LOAD_CAP=load_cap,
-            GRID=max_grid,
+            GRID=40,
             multibuffer=False,
-            enable_select_analysis=False,
         )
         current, nv, nsrc, use_a = dst, ndst, ngrp, not use_a
         load_cap = k
@@ -752,7 +743,6 @@ def _run(logits, lengths, output, workspace, k, max_seq_len):
         nsrc,
         triton.next_power_of_2(segs),
         multibuffer=False,
-        enable_select_analysis=False,
     )
 
 

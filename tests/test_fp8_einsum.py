@@ -261,41 +261,9 @@ def _s5000_einsum():
         "flaggems_vllm.runtime.backend._mthreads.ops.fp8_einsum"
     )
     device = torch.musa.current_device()
-    name = (
-        torch.musa.get_device_name(device).upper().replace("-", " ").replace("_", " ")
-    )
-    if einsum._device_capability(device) != (3, 1) or (
-        einsum._num_sms(device) != 60 and "S5000" not in name.split()
-    ):
+    if einsum._num_sms(device) != 60 or einsum._device_capability(device) != (3, 1):
         pytest.skip("requires S5000 with TLE")
     return einsum
-
-
-@pytest.mark.fp8_einsum
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA dispatch")
-def test_fp8_einsum_s5000_sm_count(monkeypatch):
-    einsum = _s5000_einsum()
-    # Exercise a different grid on the same physical card without changing
-    # cached metadata for the other tests.
-    monkeypatch.setattr(einsum, "_is_s5000", einsum._is_s5000.__wrapped__)
-    monkeypatch.setattr(einsum, "_einsum_launch", einsum._einsum_launch.__wrapped__)
-    monkeypatch.setattr(einsum, "_num_sms", lambda _: 64)
-    monkeypatch.setattr(torch.musa, "get_device_name", lambda _: "MTT S5000")
-    grids = []
-    launch = einsum._launch_einsum
-
-    def track(record, kernel, grid, *args, **kwargs):
-        assert record is not None
-        grids.append(grid)
-        return launch(record, kernel, grid, *args, **kwargs)
-
-    monkeypatch.setattr(einsum, "_launch_einsum", track)
-    inputs = _make_fp8_einsum_inputs(16, 16, 7168, 1024, [128, 128], "musa")
-    result = fp8_einsum("bhr,hdr->bhd", *inputs)
-    assert grids == [(60,)]
-    ref_inputs = tuple(utils.to_reference(t) for t in inputs)
-    ref = torch_fp8_block_einsum_reference(*ref_inputs, DEFAULT_BLOCK_SHAPE)
-    utils.gems_assert_close(result, ref, result.dtype, rtol=2e-2, atol=1.0)
 
 
 @pytest.mark.fp8_einsum
@@ -319,14 +287,11 @@ def test_fp8_einsum_s5000_single_head(tokens):
 )
 def test_fp8_einsum_s5000_dispatch(monkeypatch, tokens, heads, k):
     """Inspect the actual launch and verify that a second call uses fresh buffers."""
-    from triton.backends.mthreads.compiler import MUSAOptions
-
     from flaggems_vllm.runtime.backend._mthreads.ops._dsv41_o_proj_prefill import (
         _prefill_kernel,
     )
 
     einsum = _s5000_einsum()
-    sms = min(einsum._num_sms(torch.musa.current_device()), 60)
     launches = []
     tails = []
     launch = einsum._launch_einsum
@@ -347,14 +312,8 @@ def test_fp8_einsum_s5000_dispatch(monkeypatch, tokens, heads, k):
     assert len(launches) == 2
     kernel, grid, options = launches[0]
     assert len(tails) == (2 if (tokens, heads) == (4096, 16) else 0)
-    has_abi = "sqmma_descriptor_abi" in MUSAOptions.__dataclass_fields__
-    for entry, _, opts in launches + tails:
-        if has_abi and entry is not einsum._o_proj_bmm_kernel:
-            assert opts["sqmma_descriptor_abi"] == "native_mp31_sg16"
-        else:
-            assert "sqmma_descriptor_abi" not in opts
     if tokens == 4096:
-        assert kernel is einsum._ws_einsum_prefill_256 and grid == (sms,)
+        assert kernel is einsum._ws_einsum_prefill_256 and grid == (60,)
         assert (options["BLOCK_M"], options["BLOCK_N"]) == (256, 256)
         assert options["STAGES"] == 3
         for tail, tail_grid, opts in tails:
@@ -369,7 +328,7 @@ def test_fp8_einsum_s5000_dispatch(monkeypatch, tokens, heads, k):
         assert options["num_stages"] == 1
     else:
         assert kernel is einsum._ws_einsum_decode
-        assert grid == ((64,) if heads == 8 else (sms,))
+        assert grid == ((64,) if heads == 8 else (60,))
         assert options["BLOCK_M"] == 16
         assert options["BLOCK_N"] == (128 if heads == 8 else 64)
         assert options["STAGES"] == (4 if heads == 8 else 8)
@@ -402,7 +361,10 @@ def test_fp8_einsum_zero_scale_blocks(b, h, r):
     _check_zero_scale_blocks(b, h, r)
 
 
-def _force_einsum_fallback(monkeypatch):
+@pytest.mark.fp8_einsum
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA block BMM")
+@pytest.mark.parametrize("heads", [1, 8])
+def test_fp8_einsum_fallback_zero_scale_blocks(monkeypatch, heads):
     import importlib
 
     einsum = importlib.import_module(
@@ -410,29 +372,7 @@ def _force_einsum_fallback(monkeypatch):
     )
     # Exercise the fallback even on the 60-SM S5000 with a dedicated prefill.
     monkeypatch.setattr(einsum, "_einsum_record", lambda *args: None)
-    return einsum
-
-
-@pytest.mark.fp8_einsum
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA block BMM")
-@pytest.mark.parametrize("heads", [1, 8])
-def test_fp8_einsum_fallback_zero_scale_blocks(monkeypatch, heads):
-    _force_einsum_fallback(monkeypatch)
     _check_zero_scale_blocks(1537, heads, 4096)
-
-
-@pytest.mark.fp8_einsum
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA block BMM")
-def test_fp8_einsum_legacy_fallback(monkeypatch):
-    einsum = _force_einsum_fallback(monkeypatch)
-    monkeypatch.setattr(einsum, "_HAS_SQMMA_ABI", False)
-    monkeypatch.setattr(einsum.bmm, "_has_tile_config", lambda *args: True)
-
-    def reject_autotune(*args, **kwargs):
-        pytest.fail("Legacy MUSA must not tune the block BMM for the partial tile")
-
-    monkeypatch.setattr(einsum.bmm, "w8a8_block_fp8_bmm", reject_autotune)
-    _check_zero_scale_blocks(1537, 1, 4096)
 
 
 def _check_zero_scale_blocks(b, h, r):

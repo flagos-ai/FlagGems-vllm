@@ -24,7 +24,6 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 
 from flaggems_vllm.runtime.backend._mthreads.ops import w8a8_block_fp8_bmm as bmm
 from flaggems_vllm.runtime.backend._mthreads.ops._dsv41_o_proj_prefill import (
-    _HAS_SQMMA_ABI,
     prepare_prefill_bmm,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.deep_gemm_fp8_o_proj import (
@@ -58,21 +57,6 @@ _EINSUM_PREFILL_LLC_OPTIONS = (
 @lru_cache(maxsize=None)
 def _device_capability(device_index):
     return torch.musa.get_device_capability(device_index)
-
-
-@lru_cache(maxsize=None)
-def _is_s5000(device):
-    # Keep the original MP31 target. S5000 variants can expose a different
-    # SM count; the persistent loops already stride by their launch grid.
-    if _device_capability(device) != (3, 1):
-        return False
-    sms = _num_sms(device)
-    if sms == 60:
-        return True
-    name = (
-        torch.musa.get_device_name(device).upper().replace("-", " ").replace("_", " ")
-    )
-    return sms > 0 and "S5000" in name.split()
 
 
 @triton.jit
@@ -586,9 +570,7 @@ def _prepare_launch(x, y, xs, ys, out, *, prefill=False, tail_rows=0):
     """Build fresh descriptors; only the compiled launch is cached."""
     heads, tokens, k = x.shape
     n = y.shape[1]
-    # The persistent prefill and decode grids were tuned for up to 60 CTAs.
-    # Extra CTAs can add a second wave to an otherwise balanced launch.
-    sms = min(_num_sms(x.device.index), 60)
+    sms = _num_sms(x.device.index)
     k_blocks = k // 128
     if prefill:
         bm, bn, warps, stages, limit = 256, 256, 16, 3, sms
@@ -625,9 +607,8 @@ def _prepare_launch(x, y, xs, ys, out, *, prefill=False, tail_rows=0):
         llc_options=_EINSUM_PREFILL_LLC_OPTIONS,
         extern_libs=_extern_libs(),
         enable_backend_opt=True,
+        sqmma_descriptor_abi="native_mp31_sg16",
     )
-    if _HAS_SQMMA_ABI:
-        options["sqmma_descriptor_abi"] = "native_mp31_sg16"
     if prefill:
         kernel = _ws_einsum_prefill_256
         options.update(
@@ -668,7 +649,8 @@ def _einsum_record(x_bmm, xs_bmm, y, ys, z_bmm):
         return None
     device = x_bmm.device.index
     if (
-        not _is_s5000(device)
+        _device_capability(device) != (3, 1)
+        or _num_sms(device) != 60
         or not x_bmm.transpose(0, 1).is_contiguous()
         or not z_bmm.transpose(0, 1).is_contiguous()
         or not xs_bmm.is_contiguous()
@@ -820,13 +802,7 @@ def _einsum_bmm(x, xs, y, ys, out):
     elif (
         k == 0
         or (tokens == 1 and k <= 4096)
-        # Legacy MUSA builds without the ABI option can time out in the
-        # block BMM autotuner. Use the strided kernel for large M there.
-        or (
-            tokens > 512
-            and _HAS_SQMMA_ABI
-            and bmm._has_tile_config(tokens, y.shape[1], k // 128, heads)
-        )
+        or (tokens > 512 and bmm._has_tile_config(tokens, y.shape[1], k // 128, heads))
     ):
         bmm.w8a8_block_fp8_bmm(
             x, y, xs, ys, block_size=(128, 128), z=z, output_dtype=out.dtype

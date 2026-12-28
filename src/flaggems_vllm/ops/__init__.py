@@ -382,9 +382,6 @@ from flaggems_vllm.ops.fused_q_cutedsl import (
 )
 from flaggems_vllm.ops.fused_qk_norm_rope import fused_qk_norm_rope
 from flaggems_vllm.ops.fused_qk_rmsnorm_rope_gate import fused_qk_rmsnorm_rope_gate
-from flaggems_vllm.ops.gather_and_maybe_dequant_cache import (
-    gather_and_maybe_dequant_cache,
-)
 from flaggems_vllm.ops.hc_collapse import hc_collapse
 from flaggems_vllm.ops.hc_combine_norm import hc_combine_norm
 from flaggems_vllm.ops.hc_gate_mix import hc_gate_mix
@@ -539,7 +536,6 @@ __all__ = [
     "fused_sigmoid_gating_delta_rule_update",
     "fwht128_quant_fp8",
     "gate_sigmoid_mul",
-    "gather_and_maybe_dequant_cache",
     "gather_block_tables",
     "gather_draft_sampled",
     "gather_rows",
@@ -795,8 +791,7 @@ elif _runtime.device.vendor_name == "ascend":
     )
     flash_attn_varlen_func = ascend_attention.flash_attn_varlen_func  # noqa: F811
     flash_attn_varlen_func_w8a8 = ascend_attention.flash_attn_varlen_func_w8a8
-    int8_einsum = ascend_ops.int8_einsum  # noqa: F811
-    __all__ += ["flash_attn_varlen_func_w8a8", "int8_einsum"]
+    __all__.append("flash_attn_varlen_func_w8a8")
 
     from flaggems_vllm.runtime.backend._ascend.ops.mega_mla import (  # noqa: F401
         mega_mla,
