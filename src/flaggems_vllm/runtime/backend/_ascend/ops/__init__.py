@@ -338,6 +338,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.w8a8_block_int8_matmul import (
     w8a8_block_int8_matmul,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.watermark import draft_watermarking_mask
+from flaggems_vllm.runtime.backend._ascend.ops.zero_block_ids import zero_block_ids
 from flaggems_vllm.utils import triton_version_utils
 
 w8a8_block_matmul = w8a8_block_int8_matmul
@@ -491,6 +492,7 @@ __all__ = [
     "v2_apply_temperature",
     "w8a8_block_int8_matmul",
     "w8a8_block_matmul",
+    "zero_block_ids",
 ]
 
 # Former `fused` package exports, now living directly under the vendor package.
