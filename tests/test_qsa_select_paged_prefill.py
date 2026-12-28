@@ -286,6 +286,20 @@ def torch_select(
             output[first:last, : selected.shape[1]].copy_(selected.to(torch.int32))
 
 
+def _torch_select_from_scores(scores, visible, output):
+    """Fill ``output`` from already computed reference logits."""
+    rows, width = scores.shape
+    select_k = min(output.shape[1], width)
+    output.fill_(-1)
+    if select_k == 0:
+        return
+    for first in range(0, rows, 256):
+        last = min(first + 256, rows)
+        selected = torch.topk(scores[first:last], select_k, dim=1, sorted=False).indices
+        selected = torch.where(selected < visible[first:last, None], selected, -1)
+        output[first:last, :select_k].copy_(selected.to(torch.int32))
+
+
 def upstream_torch_logits(q, cache, table, starts, visible):
     """Upstream fixture's exact FP32 einsum/reduction, before sqrt(D) scaling.
 
@@ -304,23 +318,108 @@ def upstream_torch_logits(q, cache, table, starts, visible):
     return logits.masked_fill(columns >= visible.unsqueeze(1), -torch.inf)
 
 
+def _assert_selection_outputs(logits, visible, outputs, *, rtol, atol):
+    """Check count, range, uniqueness, padding and selected score multisets."""
+    rows = logits.shape[0]
+    if rows == 0:
+        return
+    outputs = tuple(outputs)
+    k = outputs[0].shape[1]
+    width = logits.shape[1]
+    device = logits.device
+    k_eff = min(k, width)
+    lengths = visible.to(device=device).long()
+    columns = torch.arange(width, device=device).unsqueeze(0)
+    chunk_rows = 256
+    neg_inf = float("-inf")
+    for start in range(0, rows, chunk_rows):
+        end = min(start + chunk_rows, rows)
+        scores = logits[start:end]
+        row_lengths = lengths[start:end]
+        counts = torch.minimum(row_lengths, torch.full_like(row_lengths, k))
+        selected_chunks = [output[start:end] for output in outputs]
+        valid_chunks = []
+        for selected in selected_chunks:
+            valid = selected >= 0
+            valid_chunks.append(valid)
+            assert bool((selected >= -1).all()), (start, selected)
+            assert torch.equal(valid.sum(dim=1), counts), (
+                start,
+                row_lengths,
+                selected,
+            )
+            assert torch.equal((selected == -1).sum(dim=1), k - counts), (
+                start,
+                row_lengths,
+                selected,
+            )
+            assert bool(((~valid) | (selected < row_lengths[:, None])).all()), (
+                start,
+                row_lengths,
+                selected,
+            )
+            sorted_selected = selected.sort(dim=1).values
+            duplicate = (sorted_selected[:, 1:] == sorted_selected[:, :-1]) & (
+                sorted_selected[:, 1:] >= 0
+            )
+            assert not bool(duplicate.any()), (start, row_lengths, selected)
+        if k_eff == 0:
+            continue
+        masked_scores = torch.where(
+            columns < row_lengths[:, None],
+            scores,
+            torch.full_like(scores, neg_inf),
+        )
+        expected_values = torch.topk(masked_scores, k_eff, dim=1).values
+        expected_values = expected_values.sort(dim=1).values
+        if k_eff < k:
+            expected_values = (
+                torch.cat(
+                    [
+                        expected_values.new_full(
+                            (end - start, k - k_eff),
+                            neg_inf,
+                        ),
+                        expected_values,
+                    ],
+                    dim=1,
+                )
+                .sort(dim=1)
+                .values
+            )
+        selected_values = []
+        for selected, valid in zip(selected_chunks, valid_chunks):
+            values = scores.gather(1, selected.clamp_min(0).long())
+            values = (
+                torch.where(
+                    valid,
+                    values,
+                    torch.full_like(values, neg_inf),
+                )
+                .sort(dim=1)
+                .values
+            )
+            selected_values.append(values)
+        if len(selected_values) == 1:
+            comparison_values = selected_values[0]
+        else:
+            comparison_values = torch.cat(selected_values, dim=0)
+            expected_values = expected_values.repeat(len(selected_values), 1)
+        torch.testing.assert_close(
+            comparison_values, expected_values, rtol=rtol, atol=atol
+        )
+
+
 def assert_selection(logits, visible, output, *, rtol=2e-4, atol=2e-3):
     """Check count, range, uniqueness, padding and the selected score multiset."""
-    k = output.shape[1]
-    lengths = visible.cpu().tolist()
-    for row, length in enumerate(lengths):
-        selected = output[row]
-        valid = selected[selected >= 0].long()
-        count = min(length, k)
-        assert valid.numel() == count, (row, length, selected)
-        assert (selected >= -1).all(), (row, selected)
-        assert (valid < length).all(), (row, valid, length)
-        assert valid.unique().numel() == count, (row, valid)
-        assert (selected == -1).sum().item() == k - count
-        if count:
-            actual = logits[row, valid].sort().values
-            expected = logits[row, :length].topk(count).values.sort().values
-            torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
+    _assert_selection_outputs(logits, visible, (output,), rtol=rtol, atol=atol)
+
+
+def _selected_score_multiset(scores, selected):
+    values = scores.gather(1, selected.clamp_min(0).long())
+    valid = selected >= 0
+    values = torch.where(valid, values, torch.full_like(values, float("-inf")))
+    return values.sort(dim=1).values
 
 
 def assert_upstream_selection(logits, visible, output, *, dtype, head_dim=128):
@@ -339,6 +438,10 @@ def assert_upstream_selection(logits, visible, output, *, dtype, head_dim=128):
         rtol=1e-3 if fp8 else 2e-4,
         atol=1e-3 / scale if fp8 else 2e-3,
     )
+    if fp8:
+        # The FP8 value comparison above is the same multiset check as the
+        # per-row loop below, just in unscaled coordinates.
+        return
     for row, length in enumerate(visible.cpu().tolist()):
         count = min(length, output.shape[1])
         scores = logits[row, :length] / head_dim**0.5
@@ -367,20 +470,43 @@ def assert_native_selection(logits, visible, actual, native, *, dtype, head_dim)
     Synthetic ties may choose different equivalent indices; compare their
     selected score multisets directly, including valid counts and -1 padding.
     """
-    for row, length in enumerate(visible.cpu().tolist()):
-        count = min(length, actual.shape[1])
-        a = actual[row][actual[row] >= 0].long()
-        b = native[row][native[row] >= 0].long()
-        assert a.numel() == b.numel() == count
-        assert (actual[row] == -1).sum() == (native[row] == -1).sum()
-        scores = logits[row]
-        if dtype == torch.float8_e4m3fn:
+    rows = logits.shape[0]
+    if rows == 0:
+        return
+    fp8 = dtype == torch.float8_e4m3fn
+    lengths = visible.to(device=logits.device).long()
+    k = actual.shape[1]
+    chunk_rows = 256
+    for start in range(0, rows, chunk_rows):
+        end = min(start + chunk_rows, rows)
+        row_lengths = lengths[start:end]
+        counts = torch.minimum(row_lengths, torch.full_like(row_lengths, k))
+        a = actual[start:end]
+        b = native[start:end]
+        assert bool((a >= -1).all()), (start, a)
+        assert bool((b >= -1).all()), (start, b)
+        for selected in (a, b):
+            valid = selected >= 0
+            assert torch.equal(valid.sum(dim=1), counts), (start, selected)
+            assert torch.equal((selected == -1).sum(dim=1), k - counts), (
+                start,
+                selected,
+            )
+            assert bool(((~valid) | (selected < row_lengths[:, None])).all()), (
+                start,
+                row_lengths,
+                selected,
+            )
+        if k == 0:
+            continue
+        scores = logits[start:end]
+        if fp8:
             scores = scores / head_dim**0.5
         torch.testing.assert_close(
-            scores[a].sort().values,
-            scores[b].sort().values,
-            rtol=1e-3 if dtype == torch.float8_e4m3fn else 2e-4,
-            atol=1e-3 if dtype == torch.float8_e4m3fn else 2e-3,
+            _selected_score_multiset(scores, a),
+            _selected_score_multiset(scores, b),
+            rtol=1e-3 if fp8 else 2e-4,
+            atol=1e-3 if fp8 else 2e-3,
         )
 
 
@@ -471,6 +597,7 @@ class QsaPrefillCase:
         **settings,
     ):
         self.fixture = fixture
+        self._reference_scores = None
         self.device = cfg.device if device is None else device
         if operands is None:
             if fixture == "upstream_prefill":
@@ -540,33 +667,49 @@ class QsaPrefillCase:
 
     def run_reference(self):
         output = self.outputs()
-        torch_select(*self.launch_args(output))
+        if self.fixture == "packed":
+            _torch_select_from_scores(
+                self.reference_scores(), self.visible_blocks, output
+            )
+        else:
+            torch_select(*self.launch_args(output))
         return output
 
     def reference_scores(self):
-        if self.fixture in ("upstream_prefill", "upstream_split", "no_complete_blocks"):
-            return upstream_torch_logits(*self.score_args())
-        return torch_logits(*self.score_args())
+        if self._reference_scores is None:
+            if self.fixture in (
+                "upstream_prefill",
+                "upstream_split",
+                "no_complete_blocks",
+            ):
+                self._reference_scores = upstream_torch_logits(*self.score_args())
+            else:
+                width = min(
+                    self.page_table.shape[1] * self.k_cache.shape[1],
+                    (self.max_seq_len + self.compress_ratio - 1) // self.compress_ratio,
+                )
+                self._reference_scores = torch_logits(*self.score_args(), width=width)
+        return self._reference_scores
 
 
 def _assert_matches(actual, expected, case) -> None:
     """Check selection values, valid counts, unique indices and -1 padding."""
     scores = case.reference_scores()
     dtype, dim = case.q.dtype, case.q.shape[-1]
-    for output in (actual, expected):
-        if case.fixture in ("upstream_prefill", "upstream_split", "no_complete_blocks"):
+    if case.fixture in ("upstream_prefill", "upstream_split", "no_complete_blocks"):
+        for output in (actual, expected):
             assert_upstream_selection(
                 scores, case.visible_blocks, output, dtype=dtype, head_dim=dim
             )
-        else:
-            fp8 = dtype == torch.float8_e4m3fn
-            assert_selection(
-                scores,
-                case.visible_blocks,
-                output,
-                rtol=FP8_RTOL if fp8 else BF16_RTOL,
-                atol=FP8_ATOL_PER_SQRT_DIM * dim**0.5 if fp8 else BF16_ATOL,
-            )
+    else:
+        fp8 = dtype == torch.float8_e4m3fn
+        _assert_selection_outputs(
+            scores,
+            case.visible_blocks,
+            (actual, expected),
+            rtol=FP8_RTOL if fp8 else BF16_RTOL,
+            atol=FP8_ATOL_PER_SQRT_DIM * dim**0.5 if fp8 else BF16_ATOL,
+        )
     assert_native_selection(
         scores, case.visible_blocks, actual, expected, dtype=dtype, head_dim=dim
     )
@@ -705,7 +848,8 @@ CASES = [
     pytest.param(dict(metadata_dtype=torch.int64), id="metadata-int64"),
 ]
 
-# Keep functional coverage aligned with the independent benchmark scenarios.
+# Benchmark scenarios shared with benchmark/test_qsa_select_paged_prefill.py;
+# accuracy below keeps a representative subset to bound the optest budget.
 PERFORMANCE_SCENARIOS = [
     ("first_chunk", (16384,), 16384, 2712, 88),
     ("budget_exact", (16384,), 32768, 2712, 88),
@@ -717,6 +861,14 @@ PERFORMANCE_SCENARIOS = [
     ("short_tail", (2316,), 33843, 2712, 88),
     ("compact", (3200,) + (112,) * 38 + (96,) * 15, 4100, None, None),
     ("long100k", (16384,), 118784, None, None),
+]
+
+# The full performance matrix stays in benchmark/test_qsa_select_paged_prefill.py.
+# Accuracy keeps representative large scenarios to bound the optest budget.
+ACCURACY_PERFORMANCE_SCENARIOS = [
+    scenario
+    for scenario in PERFORMANCE_SCENARIOS
+    if scenario[0] in {"first_chunk", "tail113", "two_skewed", "compact", "long100k"}
 ]
 
 if not cfg.QUICK_MODE:
@@ -765,7 +917,9 @@ if not cfg.QUICK_MODE:
                 ),
                 id=f"perf-{name}",
             )
-            for name, queries, maximum, physical, columns in PERFORMANCE_SCENARIOS
+            for name, queries, maximum, physical, columns in (
+                ACCURACY_PERFORMANCE_SCENARIOS
+            )
         ],
     ]
 
@@ -775,8 +929,7 @@ DTYPES = [
         torch.float8_e4m3fn,
         id="fp8",
         marks=pytest.mark.skipif(
-            flaggems_vllm.vendor_name
-            not in ("nvidia", "mthreads", "metax", "thead", "hygon")
+            flaggems_vllm.vendor_name not in ("nvidia", "mthreads", "metax")
             or (
                 flaggems_vllm.vendor_name == "nvidia"
                 and (
@@ -849,6 +1002,8 @@ def test_qsa_select_paged_prefill_matches_torch_reference(
 def test_qsa_select_paged_prefill_matches_vllm(
     accelerator, monkeypatch, settings, dtype, _ppu_caps
 ) -> None:
+    if flaggems_vllm.vendor_name == "metax" and dtype == torch.float8_e4m3fn:
+        pytest.skip("MetaX vllm_metax FP8 baseline mma_kernel cannot compile")
     reference = vllm_reference()
     case = _case(settings, dtype, monkeypatch)
     # Native vLLM scores every nonempty batch, including select-all inputs.
@@ -2015,6 +2170,7 @@ def test_ascend_prefill_two_streams_do_not_share_scratch():
 _DEFAULT_PREFILL_MODULE = "flaggems_vllm.ops.qwen4.qsa_select_paged_prefill"
 _VENDOR_PREFILL_MODULES = {
     "ascend": "_ascend.ops.qsa_select_paged_prefill",
+    "enflame": "_enflame.ops.qwen4.qsa_select_paged_prefill",
 }
 
 

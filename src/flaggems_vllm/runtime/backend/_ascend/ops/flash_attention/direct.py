@@ -15,7 +15,7 @@
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
-from triton.experimental.tle.language.dsa import extract_slice
+from triton.experimental.tle.language.dsa import extract_slice, insert_slice
 from triton.experimental.tle.language.dsa.ascend import (
     PIPE,
     sub_vec_id,
@@ -856,26 +856,19 @@ def _attention_task_direct(
     if ALIBI is not None:
         slopes = tl.load(ALIBI + batch * ALIBI_BATCH_STRIDE + head, validq, 0.0)
     dd = tl.arange(0, BD)
-    if D == BD:
-        q = tl.load(
-            Q
-            + qbase
-            + row[:, None].to(tl.int64) * QR
-            + head[:, None] * QH
-            + dd[None, :],
-            validq[:, None],
-            0,
-        )
-    else:
-        q = tl.load(
-            Q
-            + qbase
-            + row[:, None].to(tl.int64) * QR
-            + head[:, None] * QH
-            + dd[None, :],
-            validq[:, None] & (dd[None, :] < D),
-            0,
-        )
+    # Guard the row before loading Q so padding never reads another head.
+    q = tl.zeros((BM, BD), Q.dtype.element_ty)
+    for r in range(BM):
+        combined = sub * BM + r
+        token = qt * 128 + combined % qs
+        local_head = headstart + combined // qs
+        if combined < qs * head_rows and local_head < group and token < qlen:
+            qptr = Q + qbase + token.to(tl.int64) * QR + (kh * group + local_head) * QH
+            if D == BD:
+                qrow = tl.load(qptr + dd)
+            else:
+                qrow = tl.load(qptr + dd, dd < D, 0)
+            q = insert_slice(q, tl.reshape(qrow, (1, BD)), (r, 0), (1, BD), (1, 1))
     sm_offsets = tl.arange(0, BM)[:, None] * BS + tl.arange(0, SM_WIDTH)[None, :]
     pv_offsets = tl.arange(0, BM)[:, None] * BD + dd[None, :]
     scratch = SCORES + worker * BM * BS
@@ -987,34 +980,39 @@ def _attention_task_direct(
     safe_l = tl.where(normalizer > 0, normalizer, 1.0)
     result = acc / safe_l[:, None]
     lse = tl.where(normalizer > 0, m + tl.log(safe_l), -float("inf"))
-    # Scalar row bases retain affine contiguous stores in the Ascend lowering.
-    for r in range(BM):
-        combined = sub * BM + r
-        token = qt * 128 + combined % qs
-        local_head = headstart + combined // qs
-        if combined < qs * head_rows and local_head < group and token < qlen:
-            output_head = kh * group + local_head
-            values = extract_slice(result, (r, 0), (1, BD), (1, 1))
-            if D == BD:
-                tl.store(
-                    O + obase + token.to(tl.int64) * OR + output_head * OH + dd,
-                    tl.reshape(values, (BD,)),
-                )
-            else:
+    # For narrower heads, keep each O row contiguous. A 2D masked store
+    # lowers to individual element stores for these grouped row offsets.
+    if D < 256:
+        for r in range(BM):
+            combined = sub * BM + r
+            token = qt * 128 + combined % qs
+            local_head = headstart + combined // qs
+            if combined < qs * head_rows and local_head < group and token < qlen:
+                output_head = kh * group + local_head
+                values = extract_slice(result, (r, 0), (1, BD), (1, 1))
                 tl.store(
                     O + obase + token.to(tl.int64) * OR + output_head * OH + dd,
                     tl.reshape(values, (BD,)),
                     dd < D,
                 )
-            row_lse = extract_slice(lse, (r,), (1,), (1,))
-            tl.store(
-                LSE
-                + split.to(tl.int64) * H * TOTAL_Q
-                + output_head.to(tl.int64) * TOTAL_Q
-                + qstart
-                + token,
-                tl.reshape(row_lse, ()),
-            )
+    else:
+        offsets = obase + row.to(tl.int64) * OR + head * OH
+        tl.store(
+            O + offsets[:, None] + dd[None, :],
+            result,
+            validq[:, None] & (dd[None, :] < D),
+        )
+    # Keep LSE separate from the O loop to avoid corrupting the first
+    # output row of a GQA tile on Ascend.
+    tl.store(
+        LSE
+        + split.to(tl.int64) * H * TOTAL_Q
+        + head.to(tl.int64) * TOTAL_Q
+        + qstart
+        + row,
+        lse,
+        validq,
+    )
 
 
 # ---- direct ----

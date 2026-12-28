@@ -14,6 +14,8 @@
 
 """Ascend decode candidate selection over the live prefix of padded rows."""
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
@@ -36,6 +38,8 @@ from flaggems_vllm.runtime.backend._ascend.ops.persistent_topk import (
     persistent_topk,
     tle,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -326,6 +330,7 @@ def select_candidate_blocks_cooperative(
     max_seq_len: int | None = None,
 ) -> None:
     """Select decode blocks on Ascend. max_seq_len bounds the prefix in blocks."""
+    logger.debug("GEMS_ASCEND SELECT_CANDIDATE_BLOCKS_COOPERATIVE")
     _check_inputs(logits, row_ends, block_size, out)
     rows, width = logits.shape
     k = out.shape[1]

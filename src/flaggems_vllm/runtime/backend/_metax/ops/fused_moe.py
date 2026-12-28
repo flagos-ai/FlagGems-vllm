@@ -43,15 +43,30 @@ import yaml
 from triton.language.extra import libdevice
 
 from flaggems_vllm.ops.fused_moe import (
+    _get_config_dtype_str,
+    _get_config_quant_dtype,
     _int8_quantize_per_token_triton,
     _round_to_int8_even,
+    _silu_and_mul_kernel,
+    get_moe_wna16_block_config,
+    write_zeros_to_output,
 )
-from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size_no_tle
+from flaggems_vllm.ops.moe_align_block_size import (
+    moe_align_block_size_no_tle,
+    moe_align_block_size_small_grouped,
+)
 from flaggems_vllm.runtime import device, torch_device_fn
 from flaggems_vllm.runtime.backend._metax.ops.moe_sum import moe_sum
-from flaggems_vllm.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
+
+# Small-route single-kernel alignment for plain half MetaX MoE. Rollback:
+# VLLM_FL_MOE_SMALL_ALIGN=0 restores the 4-stage alignment path.
+_METAX_MOE_SMALL_ALIGN = os.environ.get("VLLM_FL_MOE_SMALL_ALIGN", "1").lower() not in (
+    "0",
+    "false",
+    "no",
+)
 
 
 @functools.lru_cache(maxsize=1)
@@ -2057,91 +2072,6 @@ def try_get_optimal_moe_config(
     return config
 
 
-def _get_config_quant_dtype(
-    use_fp8_w8a8: bool,
-    use_int8_w8a8: bool,
-    ocp_mx_scheme: str | None,
-) -> None | torch.dtype | str:
-    """Map quantization flags to the corresponding dtype."""
-    if use_fp8_w8a8:
-        return torch.float8_e4m3fn
-    elif use_int8_w8a8:
-        return torch.int8
-    elif ocp_mx_scheme == "w_mxfp4_a_mxfp4":
-        return "mxfp4"
-    elif ocp_mx_scheme in {"w_mxfp4_a_mxfp6_e3m2", "w_mxfp6_e3m2_a_mxfp6_e3m2"}:
-        return "mxfp6_e3m2"
-    elif ocp_mx_scheme in {"w_mxfp4_a_mxfp6_e2m3", "w_mxfp6_e2m3_a_mxfp6_e2m3"}:
-        return "mxfp6_e2m3"
-    elif ocp_mx_scheme in {"w_mxfp4", "w_mxfp6_e3m2", "w_mxfp6_e2m3"}:
-        return torch.bfloat16
-    elif ocp_mx_scheme in {"w_mxfp4_a_fp8", "w_mxfp6_e3m2_a_fp8", "w_mxfp6_e2m3_a_fp8"}:
-        return torch.float8_e4m3fn
-
-    return None
-
-
-def get_moe_wna16_block_config(
-    config: dict[str, int],
-    use_moe_wna16_cuda: bool,
-    num_valid_tokens: int,
-    size_k: int,
-    size_n: int,
-    num_experts: int,
-    group_size: int,
-    real_top_k: int,
-    block_size_m: int,
-):
-    if "BLOCK_SIZE_N" in config and "BLOCK_SIZE_K" in config:
-        return {}
-    if not use_moe_wna16_cuda:
-        if num_valid_tokens // real_top_k == 1:
-            return {"BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 64}
-        else:
-            return {"BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32}
-    else:
-        block_size_n = 128
-        block_size_k = 128
-        if block_size_k <= group_size:
-            block_size_k = group_size
-
-        num_n_blocks = size_k // block_size_k
-        num_k_blocks = size_n // block_size_k
-        num_m_blocks = (
-            num_valid_tokens + block_size_m - 1
-        ) / block_size_m + num_experts
-        if num_valid_tokens // real_top_k <= block_size_m:
-            num_m_blocks = min(num_m_blocks, num_valid_tokens)
-        num_blocks = num_m_blocks * num_n_blocks * num_k_blocks
-
-        if size_k % 256 == 0 and num_blocks >= 256 and block_size_k < 256:
-            block_size_k = 256
-            num_blocks = num_blocks // (256 // block_size_k)
-
-        if (
-            num_m_blocks <= 16
-            and size_k % (block_size_k * 2) == 0
-            and size_k % (block_size_k * 2) == 0
-            and block_size_k <= 512
-            and num_blocks >= 512
-        ):
-            block_size_k = block_size_k * 2
-            num_blocks = num_blocks // 2
-
-        if num_blocks > 1024:
-            block_size_n = 256
-            num_n_blocks = num_n_blocks // 2
-            num_blocks = num_blocks // 2
-
-        if size_n <= 1024 and num_blocks >= 1024:
-            block_size_n = 1024
-
-        block_size_k = _ensure_block_size_k_divisible(size_k, block_size_k, group_size)
-
-        return {"BLOCK_SIZE_N": block_size_n, "BLOCK_SIZE_K": block_size_k}
-
-
-# Measured C550 INT8 W8A8 stage configs: M, E, N, K, topk, GEMM stage.
 _METAX_INT8_CONFIGS = {
     (1036, 256, 256, 2048, 8, "gemm1"): (128, 128, 4, 4, 4, "cpasync", False),
     (1036, 256, 2048, 128, 8, "gemm2"): (128, 64, 4, 4, 4, "cpasync", False),
@@ -2409,40 +2339,6 @@ def _generic_get_default_config(
     if dtype == "int8_w8a8":
         config.update(_get_metax_int8_config(M, E, N, K, topk, gemm_stage))
     return config
-
-
-def _get_config_dtype_str(
-    dtype: Optional[torch.dtype] = None,
-    use_fp8_w8a8: bool = False,
-    use_fp8_w8a16: bool = False,
-    use_int8_w8a8: bool = False,
-    use_int8_w8a16: bool = False,
-    use_int4_w4a16: bool = False,
-    ocp_mx_scheme: str | None = None,
-) -> str | None:
-    """Return dtype string for kernel config lookup."""
-    if use_fp8_w8a8:
-        return "fp8_w8a8"
-    elif use_fp8_w8a16:
-        return "fp8_w8a16"
-    elif use_int8_w8a8:
-        return "int8_w8a8"
-    elif use_int8_w8a16:
-        return "int8_w8a16"
-    elif use_int4_w4a16:
-        return "int4_w4a16"
-    elif ocp_mx_scheme is not None:
-        return None
-    elif dtype == torch.float16:
-        return "fp16"
-    elif dtype == torch.bfloat16:
-        return "bf16"
-    elif dtype == torch.float:
-        return "float32"
-    return None
-
-
-# MoE activation enum
 
 
 class MoEActivation(Enum):
@@ -2756,25 +2652,6 @@ def moe_kernel_quantize_input(
         return A, A_scale
 
 
-def _ensure_block_size_k_divisible(
-    size_k: int, block_size_k: int, group_size: int
-) -> int:
-    """Find largest block_size_k that divides size_k and is divisible by group_size."""
-    if size_k % block_size_k == 0 and block_size_k % group_size == 0:
-        return block_size_k
-
-    max_search = min(block_size_k, size_k)
-    start = (max_search // group_size) * group_size
-    for candidate in range(start, group_size - 1, -group_size):
-        if size_k % candidate == 0:
-            return candidate
-
-    if size_k % group_size == 0:
-        return group_size
-
-    return size_k
-
-
 def _resize_workspace(x: torch.Tensor, shape: tuple[int, ...]) -> torch.Tensor:
     """View the leading elements of a flat buffer as ``shape``, no copy."""
     size = math.prod(shape)
@@ -2816,34 +2693,6 @@ def _normalize_expert_ids(ids: torch.Tensor, num_experts: int) -> torch.Tensor:
             ids, out, numel, num_experts, BLOCK=256, num_warps=4
         )
     return out
-
-
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def _silu_and_mul_kernel(x, y):
-    x_fp32 = x.to(tl.float32)
-    x_silu = tl.fdiv(x_fp32, (1.0 + tl.exp(-x_fp32)))
-    return x_silu * y
-
-
-@triton.jit
-def write_zeros_to_output(
-    c_ptr,
-    stride_cm,
-    stride_cn,
-    pid_n,
-    N,
-    offs_token,
-    token_mask,
-    BLOCK_SIZE_M,
-    BLOCK_SIZE_N,
-    compute_type,
-):
-    accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=compute_type)
-    offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    c_ptrs = c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_cn[None, :]
-    c_mask = token_mask[:, None] & (offs_cn[None, :] < N)
-    tl.store(c_ptrs, accumulator, mask=c_mask)
 
 
 @triton.jit
@@ -4709,6 +4558,29 @@ def dispatch_fused_moe_kernel(
 
 
 @triton.jit
+def _metax_bf16_down_k128(
+    a, b, c, sorted_ids, expert_ids, padded, routes, GROUP_M: tl.constexpr
+):
+    # One K tile. Swap operands so the contiguous weight rows feed the lhs.
+    pid = tl.program_id(0)
+    tile_m = pid // (16 * GROUP_M) * GROUP_M + pid % GROUP_M
+    if tile_m * 128 >= tl.load(padded):
+        return
+    tile_n = pid // GROUP_M % 16
+    expert = tl.load(expert_ids + tile_m)
+    rows = tl.load(sorted_ids + tile_m * 128 + tl.arange(0, 128))
+    cols = tile_n * 128 + tl.arange(0, 128)
+    k = tl.arange(0, 128)
+    # Padded lanes reuse the last valid input row but never write output.
+    src = tl.minimum(rows, routes - 1)
+    x = tl.load(a + src[:, None] * 128 + k[None, :])
+    w = tl.load(b + expert * 2048 * 128 + cols[:, None] * 128 + k[None, :])
+    acc = tl.trans(tl.dot(w, tl.trans(x)))
+    dst = c + rows[:, None] * 2048 + cols[None, :]
+    tl.store(dst, acc, mask=rows[:, None] < routes)
+
+
+@triton.jit
 def _metax_qwen_int8_down_kernel(
     a,
     b,
@@ -5173,8 +5045,30 @@ def _fused_experts_impl(
             and quant_dtype is None
             and activation_out_dim >= 1024
         )
+        # On MetaX, the generic 4-stage align path launches four kernels
+        # per MoE call. For small plain-half routing tables, reuse the
+        # single-kernel grouped align helper instead.
+        max_num_routes = 128
+        if (
+            is_plain_half_config
+            and hidden_states.dtype == torch.bfloat16
+            and _get_device_name() == "MetaX_C550"
+        ):
+            # Single-CTA alignment unrolls both route loops. Prefer the
+            # parallel sort for longer tables and preserve sparse GEMV.
+            if curr_topk_ids.numel() * SPARSITY_FACTOR > global_num_experts:
+                max_num_routes = 16
+            elif small_m_gemv_candidate and can_use_fused_silu and w2_bias is None:
+                max_num_routes = 0
+        use_small_grouped_align = (
+            _METAX_MOE_SMALL_ALIGN
+            and is_plain_half_config
+            and expert_map is None
+            and 0 < curr_topk_ids.numel() <= max_num_routes
+        )
         naive_block_assignment = (
             expert_map is None
+            and not use_small_grouped_align
             and tokens_in_chunk * top_k_num * SPARSITY_FACTOR <= global_num_experts
             and not (
                 (use_int8_w8a16 or use_int4_w4a16)
@@ -5184,7 +5078,15 @@ def _fused_experts_impl(
         )
         use_small_m_gemv = small_m_gemv_candidate and naive_block_assignment
 
-        if not naive_block_assignment:
+        if use_small_grouped_align:
+            sorted_token_ids, expert_ids, num_tokens_post_padded = (
+                moe_align_block_size_small_grouped(
+                    curr_topk_ids,
+                    global_num_experts,
+                    base_config["BLOCK_SIZE_M"],
+                )
+            )
+        elif not naive_block_assignment:
             sorted_token_ids, expert_ids, num_tokens_post_padded = (
                 moe_align_block_size_no_tle(
                     curr_topk_ids,
@@ -5415,32 +5317,72 @@ def _fused_experts_impl(
                 expert_map,
             )
 
-        # 7. Dispatch GEMM2
-        dispatch_fused_moe_kernel(
-            qintermediate_cache2,
-            w2,
-            gemm2_output,
-            a2q_scale,
-            w2_scale,
-            w2_zp,
-            curr_topk_weights,
-            gemm2_sorted_token_ids,
-            gemm2_expert_ids,
-            gemm2_num_tokens_post_padded,
-            not apply_router_weight_on_input and not defer_router_weight_for_sum,
-            1,
-            gemm2_config,
-            compute_type=compute_type,
-            use_fp8_w8a8=use_fp8_w8a8,
-            use_int8_w8a8=use_int8_w8a8,
-            use_int8_w8a16=use_int8_w8a16,
-            use_int4_w4a16=use_int4_w4a16,
-            per_channel_quant=per_channel_quant,
-            block_shape=block_shape,
-            B_bias=w2_bias,
-            FUSE_SILU=False,
-            gemm_stage="gemm2",
-        )
+        # 7. Dispatch GEMM2. The contiguous local K=128 down projection
+        # fits one dot and signed 32-bit offsets, including padded rows.
+        if (
+            is_plain_half_config
+            and defer_router_weight_for_sum
+            and w2_bias is None
+            and expert_map is None
+            and global_num_experts == E == 256
+            and 4096 <= tokens_in_chunk <= 32768
+            and top_k_num == 8
+            and gemm2_sorted_token_ids is not None
+            and gemm2_config["BLOCK_SIZE_M"] == 128
+            and qintermediate_cache2.dtype == w2.dtype == torch.bfloat16
+            and w2.shape == (256, 2048, 128)
+            and w2.is_contiguous()
+            and qintermediate_cache2.is_contiguous()
+            and gemm2_output.is_contiguous()
+            and _get_device_name() == "MetaX_C550"
+        ):
+            group_m = 8
+            groups = triton.cdiv(gemm2_sorted_token_ids.numel(), 128 * group_m)
+            # CommonIR layout tuning removes the blocked<->dot operand
+            # conversions on this single-K gather/store kernel.
+            down_kernel = (
+                _metax_layout_tuned_kernel(_metax_bf16_down_k128)
+                if _metax_layout_tune_available()
+                else _metax_bf16_down_k128
+            )
+            down_kernel[(groups * group_m * 16,)](
+                qintermediate_cache2,
+                w2,
+                gemm2_output,
+                gemm2_sorted_token_ids,
+                gemm2_expert_ids,
+                gemm2_num_tokens_post_padded,
+                tokens_in_chunk * top_k_num,
+                GROUP_M=group_m,
+                num_warps=4,
+                num_stages=1,
+            )
+        else:
+            dispatch_fused_moe_kernel(
+                qintermediate_cache2,
+                w2,
+                gemm2_output,
+                a2q_scale,
+                w2_scale,
+                w2_zp,
+                curr_topk_weights,
+                gemm2_sorted_token_ids,
+                gemm2_expert_ids,
+                gemm2_num_tokens_post_padded,
+                not apply_router_weight_on_input and not defer_router_weight_for_sum,
+                1,
+                gemm2_config,
+                compute_type=compute_type,
+                use_fp8_w8a8=use_fp8_w8a8,
+                use_int8_w8a8=use_int8_w8a8,
+                use_int8_w8a16=use_int8_w8a16,
+                use_int4_w4a16=use_int4_w4a16,
+                per_channel_quant=per_channel_quant,
+                block_shape=block_shape,
+                B_bias=w2_bias,
+                FUSE_SILU=False,
+                gemm_stage="gemm2",
+            )
 
         # 8. Reduce GEMM2 top-k outputs
         moe_sum(
@@ -5449,6 +5391,14 @@ def _fused_experts_impl(
             curr_topk_weights if defer_router_weight_for_sum else None,
             curr_topk_ids,
             global_num_experts,
+            full_row=bool(
+                is_plain_half_config
+                and defer_router_weight_for_sum
+                and top_k_num == 8
+                and K == 2048
+                and tokens_in_chunk >= 1024
+                and _get_device_name() == "MetaX_C550"
+            ),
         )
 
     return out_hidden_states

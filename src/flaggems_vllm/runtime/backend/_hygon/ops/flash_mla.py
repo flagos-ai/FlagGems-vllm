@@ -593,6 +593,7 @@ def flash_mla(
     causal,
 ):
     """Hygon HCU MLA decode entry point with generic Triton fallback."""
+    logger.debug("GEMS_HYGON FLASH_MLA")
     if not _force_triton_flash_mla() and _supports_hygon_splitk(
         q,
         block_table,

@@ -85,6 +85,7 @@ MTHREADS_PREFILL_POLICY = SamplingPolicy(
 # loses at 61).
 _WIDE_BLOCK = 1024
 _WIDE_MAX_ROWS = None
+EXACT_FINAL_ITEMS = 256
 
 
 def _wide_max_rows():
@@ -118,6 +119,7 @@ def _generic_at_block(
     vocab_size = logits.shape[1]
     topkp = triton.next_power_of_2(top_k)
     use_radix_final = _use_radix_final_for_prefill(vocab_size)
+    first_step_drop_bits = 6 if block == 1024 and vocab_size <= 2048 else 5
     n_insert = 0 if use_radix_final else num_rows
     nw = _num_warps(block) if nw is None else nw
 
@@ -132,7 +134,10 @@ def _generic_at_block(
             vocab_size,
             TOPK=top_k,
             TOPKP=topkp,
+            NUM_FINAL_ITEMS=EXACT_FINAL_ITEMS,
             BLOCK_SIZE=block,
+            THRESHOLD_SCAN_SIZE=1024,
+            FIRST_STEP_DROP_BITS=first_step_drop_bits,
             USE_RADIX_FINAL=False,
             ROW_OFFSET=0,
             VEC=1,
@@ -150,7 +155,10 @@ def _generic_at_block(
             vocab_size,
             TOPK=top_k,
             TOPKP=topkp,
+            NUM_FINAL_ITEMS=EXACT_FINAL_ITEMS,
             BLOCK_SIZE=block,
+            THRESHOLD_SCAN_SIZE=1024,
+            FIRST_STEP_DROP_BITS=first_step_drop_bits,
             USE_RADIX_FINAL=True,
             ROW_OFFSET=n_insert,
             VEC=1,

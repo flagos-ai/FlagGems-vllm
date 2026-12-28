@@ -16,6 +16,8 @@ import triton
 
 from flaggems_vllm.utils import triton_version_utils as _triton_version_utils
 
+from .gemma4_fused_routing_kernel_triton import gemma4_fused_routing_kernel_triton
+
 if triton.__version__ >= "3.4":
     from flaggems_vllm.runtime.backend._nvidia.hopper.ops.deep_gemm_fp8_o_proj import (  # noqa: F401
         deep_gemm_fp8_o_proj,
@@ -39,6 +41,7 @@ from flaggems_vllm.runtime.backend._nvidia.hopper.ops.hc_silu import hc_silu
 __all__ = [
     "deep_gemm_fp8_o_proj",
     "fused_norm_rope",
+    "gemma4_fused_routing_kernel_triton",
     "hc_combine_norm",
     "hc_gate_mix",
     "hc_silu",
@@ -83,3 +86,16 @@ if _triton_version_utils.has_triton_tle(3, 6, 0):
         )
 
         __all__.extend(["create_megagate_context", "megagate"])
+
+    if _triton_version_utils.supports_tle_primitives(
+        ("gpu.alloc", "gpu.wgmma", "gpu.wgmma_wait", "gpu.set_layout"),
+        ("gpu.BlockEncoding", "gpu.smem"),
+    ):
+        from flaggems_vllm.runtime.backend._nvidia.hopper.ops.lightning_attention import (
+            lightning_attention,
+        )
+        from flaggems_vllm.runtime.backend._nvidia.hopper.ops.linear_decode_forward import (
+            linear_decode_forward,
+        )
+
+        __all__ += ["lightning_attention", "linear_decode_forward"]

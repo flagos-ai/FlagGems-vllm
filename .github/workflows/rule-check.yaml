@@ -213,6 +213,47 @@ jobs:
         continue-on-error: true
         run: python3 tools/ci_checks/check_exported_ops_registered.py
 
+      # Ported from FlagGems: checks __all__ (including +=, extend, append)
+      # across top-level, ops/, and all runtime/backend/**/ops/__init__.py.
+      - name: Check exported symbols are declared in operator yaml
+        id: check-exported-symbols
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: python3 tools/ci_checks/check_exported_symbols.py
+
+      # Ported from FlagGems: tests and benchmarks must reach ops via
+      # flaggems_vllm.<name> so backend overrides are not bypassed.
+      # Checked incrementally against PR added lines (no default allowlist).
+      # Opt out per line with '# noqa: flaggems_vllm_dispatch'.
+      - name: Check tests and benchmarks for direct ops imports
+        id: check-direct-ops-imports
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          PR_TARGET_BASE: ${{ steps.pr-range.outputs.target_base }}
+          PR_HEAD_SHA: ${{ steps.pr-range.outputs.head }}
+        run: |
+          python3 tools/ci_checks/check_direct_ops_imports.py \
+            --benchmark-dir benchmark \
+            --base "${PR_TARGET_BASE}" \
+            --head "${PR_HEAD_SHA}"
+
+      # Ported from FlagGems: only operator functions touched by the PR must
+      # have logger.debug("GEMS[_VENDOR[_MODEL]] <OP_ID>"); legacy ops without
+      # logs are not flagged.
+      - name: Check API logging convention
+        id: check-api-logs
+        if: github.event_name == 'pull_request' && steps.derive.outputs.has_changes == 'true'
+        continue-on-error: true
+        env:
+          PR_TARGET_BASE: ${{ steps.pr-range.outputs.target_base }}
+          PR_HEAD_SHA: ${{ steps.pr-range.outputs.head }}
+        run: |
+          python3 tools/ci_checks/check_api_logs.py \
+            --operators '${{ steps.derive.outputs.changed_operators }}' \
+            --base "${PR_TARGET_BASE}" \
+            --head "${PR_HEAD_SHA}"
+
       - name: Check operator test files and markers
         id: check-operator-markers
         if: github.event_name == 'pull_request' && steps.derive.outputs.has_changes == 'true'
@@ -245,7 +286,7 @@ jobs:
           STEPS_JSON: ${{ toJSON(steps) }}
         run: |
           failed=0
-          for step_id in check-operators-yaml check-init-exports check-exported-ops-registered check-operator-markers check-aten-operators check-no-vllm-import; do
+          for step_id in check-operators-yaml check-init-exports check-exported-ops-registered check-exported-symbols check-direct-ops-imports check-api-logs check-operator-markers check-aten-operators check-no-vllm-import; do
             result=$(echo "$STEPS_JSON" | jq -r --arg id "$step_id" '.[$id].outcome // "skipped"')
             echo "$step_id: $result"
             if [ "$result" = "failure" ]; then

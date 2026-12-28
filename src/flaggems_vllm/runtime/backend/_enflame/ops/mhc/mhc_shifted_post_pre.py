@@ -114,14 +114,19 @@ def _mhc_shifted_project_kernel(
     BLOCK_N: tl.constexpr,
 ):
     """``a @ fn^T`` with the row sum of squares folded into the same K loop."""
-    offs_m = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_n = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    # FlagTree AABS reshapes BLOCK_M/BLOCK_N to the tensor size and can drop
+    # them below the GCU tl.dot tile floor; private aliases keep AABS off them.
+    BM: tl.constexpr = max(BLOCK_M, 16)
+    BK: tl.constexpr = BLOCK_K
+    BN: tl.constexpr = max(BLOCK_N, 16)
+    offs_m = tl.program_id(0) * BM + tl.arange(0, BM)
+    offs_n = tl.program_id(1) * BN + tl.arange(0, BN)
     m_mask = offs_m < num_tokens
     n_mask = offs_n < mix_size
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    ssq = tl.zeros((BLOCK_M,), dtype=tl.float32)
-    for k0 in range(0, hc_hidden_size, BLOCK_K):
-        offs_k = k0 + tl.arange(0, BLOCK_K)
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    ssq = tl.zeros((BM,), dtype=tl.float32)
+    for k0 in range(0, hc_hidden_size, BK):
+        offs_k = k0 + tl.arange(0, BK)
         k_mask = offs_k < hc_hidden_size
         a = tl.load(
             a_ptr + offs_m[:, None] * a_stride_n + offs_k[None, :],
@@ -137,7 +142,7 @@ def _mhc_shifted_project_kernel(
         b = tl.where(
             k_mask[:, None] & n_mask[None, :],
             b,
-            tl.zeros((BLOCK_K, BLOCK_N), dtype=tl.bfloat16),
+            tl.zeros((BK, BN), dtype=tl.bfloat16),
         )
         acc += tl.dot(a, b)
         # Keep the reduction after the dot and num_stages at 1 (see the tuner

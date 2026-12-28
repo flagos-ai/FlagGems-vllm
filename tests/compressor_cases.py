@@ -23,10 +23,12 @@ production code.
 
 from __future__ import annotations
 
+import importlib.metadata
 from itertools import accumulate
 from typing import Iterable, Optional
 
 import torch
+from packaging.version import Version
 
 # ---------------------------------------------------------------------------
 # Case registry
@@ -130,11 +132,27 @@ def _full_block_table(batch, maximum_position, block_size):
     return table, batch * max_blocks + 1
 
 
-def make_inputs(case_name, device="npu", seed=42):
+# vllm-ascend reworked compressor AscendC op in v0.28.0rc1 (PR #15845):
+# norm_weight/rope_sin/rope_cos must be fp32, while earlier releases only
+# accepted bf16/fp16 there
+def ascendc_norm_rope_dtype():
+    """dtype for norm_weight/rope_sin/rope_cos that _C_ascend.compressor accepts."""
+    try:
+        installed = importlib.metadata.version("vllm-ascend")
+    except importlib.metadata.PackageNotFoundError:
+        return torch.bfloat16  # no vllm-ascend: the AscendC cases skip anyway
+    if Version(installed) >= Version("0.28.0rc1"):
+        return torch.float32
+    return torch.bfloat16
+
+
+def make_inputs(case_name, device="npu", seed=42, norm_rope_dtype=None):
     batch, hidden, seq_lens, head_dim, block_size, rope_dim, ratio, coff, starts = (
         case_layout(case_name)
     )
     dtype = torch.bfloat16
+    if norm_rope_dtype is None:
+        norm_rope_dtype = torch.bfloat16
     total_tokens = sum(seq_lens)
     projection_dim = coff * head_dim
     torch.manual_seed(seed)
@@ -151,8 +169,8 @@ def make_inputs(case_name, device="npu", seed=42):
     )
 
     x = _uniform((total_tokens, hidden), -10, 10, dtype, device)
-    rope_sin = _uniform((rope_rows, rope_dim), -1, 1, dtype, device)
-    rope_cos = _uniform((rope_rows, rope_dim), -1, 1, dtype, device)
+    rope_sin = _uniform((rope_rows, rope_dim), -1, 1, norm_rope_dtype, device)
+    rope_cos = _uniform((rope_rows, rope_dim), -1, 1, norm_rope_dtype, device)
     if rank3:
         x = x.reshape(batch, seq_lens[0], hidden)
         rope_sin = rope_sin.reshape(batch, out_per_batch, rope_dim)
@@ -170,7 +188,7 @@ def make_inputs(case_name, device="npu", seed=42):
             device,
         ),
         "ape": _uniform((ratio, projection_dim), -10, 10, torch.float32, device),
-        "norm_weight": _uniform((head_dim,), -10, 10, dtype, device),
+        "norm_weight": _uniform((head_dim,), -10, 10, norm_rope_dtype, device),
         "rope_sin": rope_sin,
         "rope_cos": rope_cos,
         "state_block_table": block_table.to(device=device),
@@ -184,6 +202,31 @@ def make_inputs(case_name, device="npu", seed=42):
         "rotary_mode": 2,
         "cache_mode": 1,
     }
+
+
+def ascendc_th_inputs(inputs):
+    """Use the TH-only AscendC binary for the full, aligned BSH test cases."""
+    x = inputs["x"]
+    if x.ndim != 3:
+        return inputs
+    batch, length, hidden = x.shape
+    ratio = inputs["cmp_ratio"]
+    if length % ratio or inputs["seqused"] is not None:
+        raise ValueError("TH comparison requires full, group-aligned sequences")
+
+    # Keep request boundaries and the same state_cache. TH reserves up to
+    # one extra output row per request at the end of the packed buffer.
+    tokens = batch * length
+    rows = min(tokens, tokens // ratio + batch)
+    packed = dict(inputs)
+    packed["x"] = x.view(tokens, hidden)
+    packed["cu_seqlens"] = torch.tensor(
+        [i * length for i in range(batch + 1)], dtype=torch.int32, device=x.device
+    )
+    for key in ("rope_sin", "rope_cos"):
+        rope = inputs[key].flatten(0, 1)
+        packed[key] = torch.nn.functional.pad(rope, (0, 0, 0, rows - rope.shape[0]))
+    return packed
 
 
 def split_operator_inputs(inputs):

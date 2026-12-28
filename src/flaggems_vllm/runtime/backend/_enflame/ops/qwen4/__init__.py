@@ -58,6 +58,9 @@ from flaggems_vllm.runtime.backend._enflame.ops.qwen4.qsa_prepare import qsa_pre
 from flaggems_vllm.runtime.backend._enflame.ops.qwen4.qsa_select_paged_decode import (
     qsa_select_paged_decode,
 )
+from flaggems_vllm.runtime.backend._enflame.ops.qwen4.qsa_select_paged_prefill import (  # noqa: E501
+    qsa_select_paged_prefill,
+)
 from flaggems_vllm.runtime.backend._enflame.ops.qwen4.qsa_sparse_paged_attention import (
     qsa_sparse_paged_attention,
 )
@@ -94,4 +97,5 @@ __all__ = [
     "qwen4_vendor_store_qsa_rows",
     "qsa_prepare",
     "qsa_select_paged_decode",
+    "qsa_select_paged_prefill",
 ]

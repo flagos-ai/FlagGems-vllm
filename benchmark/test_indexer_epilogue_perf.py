@@ -12,6 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Performance of indexer_epilogue on Ascend and Hygon.
+
+The operator's id in conf/operators.yaml is indexer_epilogue, so that is the
+marker and the name the record is stored under. The shapes live in this file,
+once, for both vendors. On Hygon the benchmark measures the version
+GET_FLAGGEMS_VERSION selects, v1 by default, as the operator does.
+"""
+
+import os
 from typing import Generator
 
 import pytest
@@ -23,8 +32,19 @@ from tests.test_indexer_epilogue import _official_epilogue as _ref_epilogue
 
 from . import base
 
-if flaggems_vllm.vendor_name != "enflame":
+ON_ASCEND = flaggems_vllm.vendor_name == "ascend"
+ON_ENFLAME = flaggems_vllm.vendor_name == "enflame"
+ON_HYGON = flaggems_vllm.vendor_name == "hygon"
+if ON_ASCEND:
     torch_npu = pytest.importorskip("torch_npu")
+
+pytestmark = [
+    pytest.mark.indexer_epilogue,
+    pytest.mark.skipif(
+        not (ON_ASCEND or ON_ENFLAME or ON_HYGON),
+        reason="indexer_epilogue targets Ascend, Enflame, and Hygon",
+    ),
+]
 
 # Production context: GLM-5.3-Flash-W8A8 serving profile (random 16k-in /
 # 1k-out @ 4-way concurrency, TP16 + EP16, MTP spec=3).  Shape source:
@@ -55,15 +75,24 @@ class IndexerEpilogueBenchmark(base.Benchmark):
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
         self.shape_desc = "rows,pools"
+        self._current_shape = None
 
     def set_shapes(self, shape_file_path=None):
         self.shapes = SHAPES
 
     def get_input_iter(self, dtype) -> Generator:
-        for rows, pools in self.shapes:
+        for i, (rows, pools) in enumerate(self.shapes):
+            if ON_HYGON:
+                torch.manual_seed(1000 + i)
+            self._current_shape = (rows, pools)
             tv, pid = _make_topk(rows, pools)
             positions = torch.arange(rows, dtype=torch.int64, device=self.device)
             yield tv, pid, positions, 0, POOL_TOPK, KPOOL
+
+    def record_shapes(self, *args, **kwargs):
+        if not ON_HYGON:
+            return super().record_shapes(*args, **kwargs)
+        return self._current_shape
 
 
 def _torch(tv, pid, positions, ts, pt, kp):
@@ -71,13 +100,15 @@ def _torch(tv, pid, positions, ts, pt, kp):
 
 
 @pytest.mark.indexer_epilogue
-@pytest.mark.skipif(
-    flaggems_vllm.vendor_name not in ("ascend", "enflame"), reason="targets Ascend"
-)
 def test_indexer_epilogue_perf():
-    IndexerEpilogueBenchmark(
+    benchmark = IndexerEpilogueBenchmark(
         op_name="indexer_epilogue",
         torch_op=_torch,
         gems_op=flaggems_vllm.indexer_epilogue,
         dtypes=[torch.float32],
-    ).run()
+    )
+    if ON_HYGON:
+        benchmark.shape_desc += (
+            f" at GET_FLAGGEMS_VERSION={os.environ.get('GET_FLAGGEMS_VERSION', 'v1')}"
+        )
+    benchmark.run()

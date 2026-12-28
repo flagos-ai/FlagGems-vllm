@@ -19,8 +19,9 @@ from enum import Enum
 from functools import cached_property
 from itertools import starmap
 from pathlib import Path
+from threading import Lock
 from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2] / "src/flaggems_vllm"
 spec = importlib.util.spec_from_file_location(
@@ -325,6 +326,50 @@ class PortTests(unittest.TestCase):
         os.environ["USE_FLAGTUNE"] = "bad"
         with self.assertRaises(ValueError):
             runtime.resolve_tuning_mode("x")
+
+    def test_bound_entry_reuses_tuned_launch_with_runtime_scalars(self):
+        config = Config({"BLOCK": 16})
+        jit = JIT()
+        jit.arg_names = ["X", "CLAMP", "GROUP_SIZE", "BLOCK"]
+        jit.params = [
+            SimpleNamespace(
+                name=name,
+                num=index,
+                is_constexpr=index >= 2,
+                do_not_specialize=index == 1,
+            )
+            for index, name in enumerate(jit.arg_names)
+        ]
+        jit.signature = inspect.Signature(
+            [
+                inspect.Parameter(name, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                for name in jit.arg_names
+            ]
+        )
+        launch_kernel = Mock()
+        get_runner = Mock(return_value=launch_kernel)
+
+        class Compiled:
+            def __getitem__(self, grid):
+                return get_runner(grid)
+
+        jit.run = Mock(return_value=Compiled())
+        tuner = ns["libtuner"](configs=[config], key=["GROUP_SIZE"])(jit)
+        with patch.object(multiprocessing, "Lock", Lock):
+            entry = ns["LibEntry"](tuner)
+        launch = entry.bind(
+            lambda meta: (meta["GROUP_SIZE"] // meta["BLOCK"],),
+            tensor_arg_count=1,
+        )
+        x = Tensor("float16")
+        x.data_ptr = lambda: 16
+
+        launch(x, 0.5, 64)
+        launch(x, 1.5, 64)
+
+        self.assertEqual(jit.run.call_count, 1)
+        get_runner.assert_called_once_with((4, 1, 1))
+        launch_kernel.assert_called_once_with(x, 1.5, 64, 16)
 
     def test_old_and_native_policy_signatures(self):
         @Tuner.register_policy("old_four")

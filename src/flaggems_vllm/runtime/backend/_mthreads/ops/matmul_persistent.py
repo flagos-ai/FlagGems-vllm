@@ -15,6 +15,7 @@
 
 """Batch-invariant matmul for Moore Threads MUSA devices."""
 
+import logging
 import math
 from collections.abc import Callable
 from functools import lru_cache
@@ -23,6 +24,8 @@ from typing import Any
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 def _matmul_launch_metadata(
@@ -690,6 +693,7 @@ def _matmul(a, b, shape):
 
 
 def matmul_persistent(a, b, *, out=None):
+    logger.debug("GEMS_MTHREADS MATMUL_PERSISTENT")
     shape = _validate(a, b, out)
     with torch.musa.device(a.device):
         result = _matmul(a, b, shape)

@@ -6,7 +6,7 @@ import flaggems_vllm as gems
 
 
 @pytest.mark.dsv4_topk
-@pytest.mark.parametrize("rows", [32, 64, 128, 256, 512, 1024, 2048, 4096, 8192])
+@pytest.mark.parametrize("rows", [32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 65536])
 @pytest.mark.parametrize("experts", [256, 384])
 def test_dsv4_topk(rows, experts):
     generator = torch.Generator().manual_seed(17)
