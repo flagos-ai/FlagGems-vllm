@@ -28,9 +28,7 @@ __all__ = [
     "hc_head_fused_kernel",
     "hc_split_sinkhorn",
     "mhc_post",
-    "mhc_post_ref",
     "mhc_pre",
-    "mhc_pre_ref",
     "mhc_shifted_post_pre",
     "MixLayout",
 ]
