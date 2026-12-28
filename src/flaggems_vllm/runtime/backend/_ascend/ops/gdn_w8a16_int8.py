@@ -2,31 +2,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # INT8 state arithmetic follows the public contracts from PRs #1037 and #1040.
 
-import hashlib
 import logging
 import math
 import shutil
-import subprocess
-import tempfile
 from functools import lru_cache
-from pathlib import Path
 
 import torch
 import triton
 import triton.language as tl
-import triton.language.extra.cann.extension as al
 from triton.backends.ascend.driver import NPUUtils
-from triton.runtime.cache import get_cache_manager
 
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.runtime.backend._ascend.ops.chunk_gated_delta_rule_fwd import (
-    SINGLE_KERNEL_MAX_TOTAL_CHUNKS,
     _chunk_gated_delta_rule_fwd_stage5_6_with_intermediates,
     _get_aic_num,
     _map_flattened_varlen_block,
     _transpose_gate_beta_kernel,
     chunk_gated_delta_rule_fwd_stage0_4,
     chunk_local_cumsum,
+    chunk_scaled_dot_kkt_fwd_kernel,
     merge_pair_16x16_to_64x64_inverse_kernel,
     safe_exp,
     solve_tril_16x16_kernel,
@@ -35,8 +29,15 @@ from flaggems_vllm.runtime.backend._ascend.ops.chunk_gated_delta_rule_fwd import
 
 try:
     import triton.experimental.tle.language as tle
-except ImportError:
+    import triton.experimental.tle.language.raw as tle_raw
+    from triton.experimental.tle.raw import dialect
+
+    _HAS_RAW_CAST = tle.dsa.ascend.UB is not None
+except (AttributeError, ImportError):
     tle = None
+    tle_raw = None
+    dialect = None
+    _HAS_RAW_CAST = False
 
 
 logger = logging.getLogger(__name__)
@@ -216,118 +217,40 @@ def cast_integral_half_to_int8(value, _semantic=None):
     return tl.tensor(handle, dtype)
 
 
-# The generic integer cast preserves overflow with several extra vector passes.
-# This private conversion only receives rounded integers in [-127,127].
-_GDN_CAST_SOURCE = r"""
-// Copyright 2026 FlagOS Contributors
-// SPDX-License-Identifier: Apache-2.0
-#include <stdint.h>
-using namespace __cce_scalar;
-
-template <typename T> struct MemRef1D {
-  T *allocated;
-  T *aligned;
-  int64_t offset;
-  int64_t sizes[1];
-  int64_t strides[1];
-};
-
-// Input values are integral FP16 values in [-127,127].
-extern "C" __aicore__ __attribute__((always_inline)) void
-_mlir_ciface_gdn_bounded_fp16_to_words(MemRef1D<__ubuf__ half> *src,
-                                    int32_t count,
-                                    MemRef1D<__ubuf__ uint32_t> *dst) {
-  set_mask_count();
-  set_vector_mask(0, static_cast<uint64_t>(count));
-  auto *bytes = reinterpret_cast<__ubuf__ int8_t *>(dst->aligned + dst->offset);
-  vconv_f162s8z(bytes, src->aligned + src->offset, 1, 1, 1, 4, 8);
-  set_mask_norm();
-  set_vector_mask(static_cast<uint64_t>(-1), static_cast<uint64_t>(-1));
-}
-"""
-_GDN_CAST_FLAGS = (
-    "-O2",
-    "-x",
-    "cce",
-    "--cce-auto-sync=off",
-    "--cce-aicore-only",
-    "--cce-generic-addrspace=off",
-    "-mllvm",
-    "-disable-llvm-optzns",
-    "--cce-aicore-arch=dav-c220-vec",
-    "-std=c++17",
-    "-emit-llvm",
-    "-c",
-)
-_GDN_CAST_DIGEST = tl.constexpr(
-    hashlib.sha256((_GDN_CAST_SOURCE + repr(_GDN_CAST_FLAGS)).encode()).hexdigest()
-)
-
-
 @lru_cache(maxsize=1)
 def native_word_cast_available():
     return (
-        tle is not None
+        _HAS_RAW_CAST
         and NPUUtils().get_arch().startswith("Ascend910B")
         and shutil.which("ccec") is not None
     )
 
 
-@lru_cache(maxsize=1)
-def native_word_cast_bitcode():
-    compiler = shutil.which("ccec")
-    if compiler is None:
-        raise NotImplementedError("The native GDN cast requires the CANN ccec compiler")
-    version = subprocess.check_output([compiler, "--version"], stderr=subprocess.STDOUT)
-    key = hashlib.sha256(
-        _GDN_CAST_DIGEST.value.encode() + compiler.encode() + version
-    ).hexdigest()
-    cache = get_cache_manager(key)
-    filename = "gdn_bounded_int8_words.bc"
-    cached = cache.get_file(filename)
-    if cached:
-        return cached
-    with tempfile.TemporaryDirectory(prefix="gdn-int8-cast-") as directory:
-        source = Path(directory) / "cast.cpp"
-        output = Path(directory) / filename
-        source.write_text(_GDN_CAST_SOURCE)
-        try:
-            subprocess.run(
-                [compiler, *_GDN_CAST_FLAGS, str(source), "-o", str(output)],
-                check=True,
-                capture_output=True,
-            )
-        except subprocess.CalledProcessError as error:
-            raise RuntimeError(error.stderr.decode(errors="replace")) from error
-        return cache.put(output.read_bytes(), filename, binary=True)
+if _HAS_RAW_CAST:
 
-
-@al.register_custom_op
-class _GdnBoundedInt8Words:
-    core = al.CORE.VECTOR
-    pipe = al.PIPE.PIPE_V
-    mode = al.MODE.SIMD
-
-    def __init__(self, source, count, out=None):
-        assert out is not None
-        self.symbol = "gdn_bounded_fp16_to_words"
-        self.bitcode = native_word_cast_bitcode()
-
-
-if tle is not None:
+    @dialect(
+        name="cann",
+        file="gdn_w8a16_int8.cpp",
+        extern_func_name="gdn_bounded_fp16_to_words",
+        pipeline={"core": "vector", "pipe": "PIPE_V"},
+    )
+    def _gdn_bounded_fp16_to_words(*args, **kwargs): ...
 
     @triton.jit
     def bounded_int8_words(value):
         tl.static_assert(value.dtype == tl.float16 and value.numel % 4 == 0)
-        # Include native source changes in the enclosing Triton kernel cache key.
-        tl.static_assert(_GDN_CAST_DIGEST != "")
         # The conversion writes every output byte, so initialization is unnecessary.
-        target = tle.dsa.alloc([value.numel // 4], tl.uint32, tle.dsa.ascend.UB)
-        return al.custom(
-            "_GdnBoundedInt8Words",
-            tl.reshape(value, (value.numel,)),
-            value.numel,
-            out=tle.dsa.to_tensor(target),
+        target = tle.dsa.to_tensor(
+            tle.dsa.alloc([value.numel // 4], tl.uint32, tle.dsa.ascend.UB)
+        )
+        return tle_raw.call(
+            _gdn_bounded_fp16_to_words,
+            [
+                tl.reshape(value, (value.numel,)),
+                tl.full((), value.numel, tl.int32),
+                target,
+            ],
+            output_indices=[2],
         )
 
 else:
@@ -765,17 +688,15 @@ def _int8_prefill_kkt_kernel(
 def _int8_prefill_stage0_4(k, v, g, beta, cu_seqlens):
     _, tokens, query_heads, reduction = k.shape
     heads = v.shape[2]
-    sequences = 1 if cu_seqlens is None else cu_seqlens.numel() - 1
-    chunks = triton.cdiv(tokens, 64) + sequences - 1
-    if (
-        cu_seqlens is None
-        or heads != 2 * query_heads
-        or _get_aic_num() != 20
-        or chunks <= SINGLE_KERNEL_MAX_TOTAL_CHUNKS
-    ):
+    if cu_seqlens is None:
         return chunk_gated_delta_rule_fwd_stage0_4(
-            k, v, g, beta, cu_seqlens=cu_seqlens, chunk_size=64
+            k, v, g, beta, cu_seqlens=None, chunk_size=64
         )
+    # Always use the staged pipeline for packed varlen prefill on CANN 9.2.1 /
+    # FlagTree 0.7.2+ instead of falling into chunk_gated_delta_rule_fwd's fused
+    # single MIX kernel (which corrupts short-sequence prefill rows >= 24).
+    sequences = cu_seqlens.numel() - 1
+    chunks = triton.cdiv(tokens, 64) + sequences - 1
     g_cumsum = chunk_local_cumsum(
         g, chunk_size=64, cu_seqlens=cu_seqlens, output_dtype=torch.float32
     )
@@ -794,7 +715,12 @@ def _int8_prefill_stage0_4(k, v, g, beta, cu_seqlens):
         num_stages=1,
     )
     a = torch.empty((1, tokens, heads, 64), device=k.device, dtype=torch.float32)
-    _int8_prefill_kkt_kernel[(chunks, 1)](
+    kkt_kernel = (
+        _int8_prefill_kkt_kernel
+        if heads == 2 * query_heads and _get_aic_num() == 20
+        else chunk_scaled_dot_kkt_fwd_kernel
+    )
+    kkt_kernel[(chunks, 1)](
         k,
         beta_perm,
         g_perm,

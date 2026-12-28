@@ -24,8 +24,9 @@ from . import base
 
 class SmallBenchmark(base.GenericBenchmark):
     def set_shapes(self, shape_file_path=None):
-        self.shapes = [(1,), (2,), (3,), (4,)]
-        self.shape_desc = "tokens; HC=4,hidden=4096"
+        widths = (4096, 3584) if gems.vendor_name == "ascend" else (4096,)
+        self.shapes = [(n, d) for d in widths for n in (1, 2, 3, 4)]
+        self.shape_desc = "tokens, hidden; HC=4"
 
 
 def native(x, fn, scale, bias, gamma):
@@ -36,13 +37,13 @@ def native(x, fn, scale, bias, gamma):
 
 
 def inputs(shape, dtype, device):
-    n = shape[0]
+    n, hidden = shape
     args = (
-        torch.randn(n, 4, 4096, device=device, dtype=dtype),
-        torch.randn(24, 16384, device=device) * 0.005,
+        torch.randn(n, 4, hidden, device=device, dtype=dtype),
+        torch.randn(24, 4 * hidden, device=device) * 0.005,
         torch.tensor([0.1, 0.3, 0.2], device=device),
         torch.randn(24, device=device) * 0.1,
-        torch.ones(4096, device=device, dtype=dtype),
+        torch.ones(hidden, device=device, dtype=dtype),
     )
     if gems.vendor_name != "enflame":
         for actual, expected in zip(gems.mhc_pre_norm_small(*args), native(*args)):

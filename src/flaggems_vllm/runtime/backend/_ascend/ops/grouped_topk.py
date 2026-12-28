@@ -227,6 +227,60 @@ def _sigmoid(x):
 
 
 @triton.jit
+def _single64_topk(
+    scores,
+    bias,
+    weights,
+    ids,
+    scale,
+    TOPK: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    SIGMOID: tl.constexpr,
+    RENORM: tl.constexpr,
+):
+    # Keep the ranking key in FP32. Rounding score + bias to BF16 can
+    # turn two distinct keys into a tie and change the selected expert.
+    row = tl.program_id(0)
+    lane = tl.arange(0, 64)
+    raw = tl.load(scores + row * 64 + lane).to(tl.float32)
+    if SIGMOID:
+        values = _sigmoid(raw)
+    else:
+        values = raw
+    ranked = values + tl.load(bias + lane)
+    neg_inf = -float("inf")
+    ranked = tl.where(ranked == ranked, ranked, neg_inf)
+    ranked = tl.where(ranked == 0.0, 0.0, ranked)
+
+    # A single group needs no group selection, but still requires two
+    # valid experts for the generic path's finite group-score check.
+    best = tl.max(ranked, 0)
+    first = tl.min(tl.where(ranked == best, lane, 64), 0)
+    second = tl.max(tl.where(lane == first, neg_inf, ranked), 0)
+    valid = tl.abs(best + second) < float("inf")
+
+    slot = tl.arange(0, BLOCK_K)
+    out_idx = tl.full([BLOCK_K], 0, tl.int32)
+    out_val = tl.full([BLOCK_K], 0.0, tl.float32)
+    for i in tl.static_range(TOPK):
+        peak = tl.max(ranked, 0)
+        idx = tl.min(tl.where(ranked == peak, lane, 64), 0)
+        chosen = tl.sum(tl.where(lane == idx, values, 0.0), 0)
+        out_idx = tl.where(slot == i, idx, out_idx)
+        out_val = tl.where(slot == i, chosen, out_val)
+        ranked = tl.where(lane == idx, neg_inf, ranked)
+    if RENORM:
+        factor = scale / (tl.sum(out_val, 0) + 1e-20)
+    else:
+        factor = scale
+    offset = row * TOPK + slot
+    tl.store(
+        weights + offset, tl.where(valid, out_val * factor, 1.0 / TOPK), slot < TOPK
+    )
+    tl.store(ids + offset, tl.where(valid, out_idx, slot), slot < TOPK)
+
+
+@triton.jit
 def _prepare_generic_scores_kernel(
     scores_ptr,
     bias_ptr,
@@ -884,6 +938,29 @@ def grouped_topk(
         device=scores.device,
         dtype=torch.int32,
     )
+
+    if (
+        num_tokens > 0
+        and n_group == topk_group == 1
+        and num_experts == 64
+        and 1 <= topk <= 8
+        and scores.dtype == torch.bfloat16
+        and bias.dtype == torch.float32
+        and scores.is_contiguous()
+        and bias.is_contiguous()
+    ):
+        _single64_topk[(num_tokens,)](
+            scores,
+            bias,
+            topk_values,
+            topk_indices,
+            routed_scaling_factor,
+            TOPK=topk,
+            BLOCK_K=max(2, triton.next_power_of_2(topk)),
+            SIGMOID=scoring_func == 1,
+            RENORM=bool(renormalize),
+        )
+        return topk_values, topk_indices
 
     if _has_required_raw_ops() & scores.is_contiguous() & bias.is_contiguous():
         topk_pad = triton.next_power_of_2(topk)
