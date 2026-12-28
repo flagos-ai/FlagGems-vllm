@@ -20,6 +20,7 @@ deterministic grid. FLAG_GEMS_PPU_FUSED_Q_TLE selects automatic detection
 (auto), required TLE loads (1), or plain Triton (0) on the measured shapes.
 """
 
+import inspect
 import logging
 import os
 from functools import cache
@@ -72,16 +73,46 @@ _INDEXER_TLE_SHAPES = frozenset(
 
 
 def _supports_tle_load():
-    if not callable(getattr(tle, "load", None)):
+    tle_load = getattr(tle, "load", None)
+    if not callable(tle_load):
         return False
-    # Older FlagTree wheels expose load without the backend capability API.
-    supported = getattr(triton.experimental.tle, "is_tle_supported", None)
-    if supported is None:
-        return True
     try:
-        return supported("load")
-    except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError):
+        params = inspect.signature(tle_load).parameters
+    except (TypeError, ValueError):
         return False
+    is_async_param = params.get("is_async")
+    accepts_is_async = (
+        is_async_param is not None
+        and is_async_param.kind is not inspect.Parameter.POSITIONAL_ONLY
+    ) or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if not accepts_is_async:
+        return False
+
+    capability_errors = (
+        AttributeError,
+        ImportError,
+        OSError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+    )
+    tle_api = getattr(getattr(triton, "experimental", None), "tle", None)
+    supported = getattr(tle_api, "is_tle_supported", None)
+    if supported is not None:
+        try:
+            return bool(supported("load"))
+        except capability_errors:
+            return False
+
+    legacy_supported = getattr(tle_api, "is_primitive_supported", None)
+    if legacy_supported is not None:
+        try:
+            return bool(legacy_supported("ppu", "load"))
+        except capability_errors:
+            return False
+
+    # Older FlagTree wheels expose tle.load(..., is_async=...) without query APIs.
+    return True
 
 
 _TLE_MODE = os.getenv("FLAG_GEMS_PPU_FUSED_Q_TLE", "auto").strip().lower()
