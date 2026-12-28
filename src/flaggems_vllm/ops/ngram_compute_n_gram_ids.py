@@ -45,6 +45,7 @@ logger = logging.getLogger(__name__)
 @triton.jit(
     do_not_specialize=[
         "max_context_len",
+        "table_numel",
         "batch_size",
     ]
 )
@@ -59,6 +60,7 @@ def _ngram_compute_n_gram_ids_kernel(
     n_gram_ids_ptr,
     token_num,
     max_context_len,
+    table_numel,
     num_configs,
     batch_size,
     NE_N: tl.constexpr,
@@ -118,7 +120,7 @@ def _ngram_compute_n_gram_ids_kernel(
     for j in tl.static_range(NE_N):
         step_active = active & (j < num_terms)
         pos = table_idx - j
-        in_req = pos >= req_table_start
+        in_req = (pos >= req_table_start) & (pos >= 0) & (pos < table_numel)
         step_active = step_active & in_req
         safe_pos = tl.where(step_active, pos, req_table_start)
         tok = tl.load(ne_token_table_ptr + safe_pos, mask=step_active, other=-1).to(
@@ -162,43 +164,19 @@ def _check_tensor(name, tensor, dtype, device, ndim, shape=None):
         raise ValueError(f"{name} must be contiguous")
 
 
-def ngram_compute_n_gram_ids(
-    ne_n: int,
-    ne_k: int,
-    ne_weights: torch.Tensor,
-    ne_mods: torch.Tensor,
-    exclusive_ne_embedder_size_sums: torch.Tensor,
-    exclusive_req_len_sums: torch.Tensor,
-    ne_token_table: torch.Tensor,
-    row_indices: torch.Tensor,
-    column_starts: torch.Tensor,
-    n_gram_ids: torch.Tensor,
-) -> None:
-    """Compute concatenated (offset) n-gram embedding ids in place.
-
-    Args:
-        ne_n: number of n-gram neighbor positions (including the current
-            token); matches vLLM's ``emb_neighbor_num``.
-        ne_k: number of embedding splits; matches vLLM's ``emb_split_num``.
-        ne_weights: contiguous int32 ``[ne_n - 1, ne_k, ne_n]`` weights.
-        ne_mods: contiguous int32 ``[ne_n - 1, ne_k]`` moduli.
-        exclusive_ne_embedder_size_sums: contiguous int32
-            ``[(ne_n - 1) * ne_k + 1]`` exclusive prefix sums of embedder
-            table sizes.
-        exclusive_req_len_sums: contiguous int32 ``[batch_size + 1]`` prefix
-            sums of per-request token counts.
-        ne_token_table: contiguous int32 ``[num_table_rows, max_context_len]``
-            token table; negative entries stop the backward n-gram walk.
-        row_indices: contiguous int64 ``[batch_size]`` table row per request.
-        column_starts: contiguous int32 ``[batch_size]`` starting column of
-            each request's current tokens in its table row.
-        n_gram_ids: contiguous int32 ``[token_num, (ne_n - 1) * ne_k]`` output
-            buffer.
-
-    Returns:
-        None. ``n_gram_ids`` is modified in place.
-    """
-    logger.debug("GEMS NGRAM_COMPUTE_N_GRAM_IDS")
+def _validate_ngram_compute_inputs(
+    ne_n,
+    ne_k,
+    ne_weights,
+    ne_mods,
+    exclusive_ne_embedder_size_sums,
+    exclusive_req_len_sums,
+    ne_token_table,
+    row_indices,
+    column_starts,
+    n_gram_ids,
+):
+    """Validate arguments and normalize scalar n-gram configuration inputs."""
     ne_n = _index(ne_n, "ne_n")
     ne_k = _index(ne_k, "ne_k")
     if ne_n < 1:
@@ -228,6 +206,14 @@ def ngram_compute_n_gram_ids(
         shape=(ne_n - 1, ne_k, ne_n),
     )
     _check_tensor("ne_mods", ne_mods, torch.int32, device, 2, shape=(ne_n - 1, ne_k))
+    mods_min = 1
+    mods_max = 1
+    if ne_mods.numel():
+        mods_values = ne_mods.detach().cpu().reshape(-1).tolist()
+        mods_min = min(mods_values)
+        if mods_min <= 0:
+            raise ValueError("ne_mods must contain only positive values")
+        mods_max = max(mods_values)
     _check_tensor(
         "exclusive_ne_embedder_size_sums",
         exclusive_ne_embedder_size_sums,
@@ -270,6 +256,60 @@ def ngram_compute_n_gram_ids(
             f"n_gram_ids must have {num_configs} columns, got {n_gram_ids.shape[1]}"
         )
     token_num = n_gram_ids.shape[0]
+    return ne_n, ne_k, num_configs, batch_size, token_num, device, mods_min, mods_max
+
+
+def ngram_compute_n_gram_ids(
+    ne_n: int,
+    ne_k: int,
+    ne_weights: torch.Tensor,
+    ne_mods: torch.Tensor,
+    exclusive_ne_embedder_size_sums: torch.Tensor,
+    exclusive_req_len_sums: torch.Tensor,
+    ne_token_table: torch.Tensor,
+    row_indices: torch.Tensor,
+    column_starts: torch.Tensor,
+    n_gram_ids: torch.Tensor,
+) -> None:
+    """Compute concatenated (offset) n-gram embedding ids in place.
+
+    Args:
+        ne_n: number of n-gram neighbor positions (including the current
+            token); matches vLLM's ``emb_neighbor_num``.
+        ne_k: number of embedding splits; matches vLLM's ``emb_split_num``.
+        ne_weights: contiguous int32 ``[ne_n - 1, ne_k, ne_n]`` weights.
+        ne_mods: contiguous int32 ``[ne_n - 1, ne_k]`` moduli.
+        exclusive_ne_embedder_size_sums: contiguous int32
+            ``[(ne_n - 1) * ne_k + 1]`` exclusive prefix sums of embedder
+            table sizes.
+        exclusive_req_len_sums: contiguous int32 ``[batch_size + 1]`` prefix
+            sums of per-request token counts.
+        ne_token_table: contiguous int32 ``[num_table_rows, max_context_len]``
+            token table; negative entries stop the backward n-gram walk.
+        row_indices: contiguous int64 ``[batch_size]`` table row per request.
+        column_starts: contiguous int32 ``[batch_size]`` starting column of
+            each request's current tokens in its table row.
+        n_gram_ids: contiguous int32 ``[token_num, (ne_n - 1) * ne_k]`` output
+            buffer.
+
+    Returns:
+        None. ``n_gram_ids`` is modified in place.
+    """
+    logger.debug("GEMS NGRAM_COMPUTE_N_GRAM_IDS")
+    ne_n, ne_k, num_configs, batch_size, token_num, device, _mods_min, _mods_max = (
+        _validate_ngram_compute_inputs(
+            ne_n,
+            ne_k,
+            ne_weights,
+            ne_mods,
+            exclusive_ne_embedder_size_sums,
+            exclusive_req_len_sums,
+            ne_token_table,
+            row_indices,
+            column_starts,
+            n_gram_ids,
+        )
+    )
     if token_num == 0 or num_configs == 0 or batch_size == 0:
         return
 
@@ -290,6 +330,7 @@ def ngram_compute_n_gram_ids(
             n_gram_ids,
             token_num,
             ne_token_table.shape[1],
+            ne_token_table.numel(),
             num_configs,
             batch_size,
             NE_N=ne_n,
