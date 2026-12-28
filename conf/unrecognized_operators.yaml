@@ -139,8 +139,6 @@ ops:
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: mhc_fused_post_pre_with_norm
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
-- id: mhc_pre_with_norm
-  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: mhc_rms_norm
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: MixLayout
