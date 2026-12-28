@@ -178,6 +178,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.indexer_k_quant_and_cache import 
 from flaggems_vllm.runtime.backend._ascend.ops.insert_context_kv import (
     insert_context_kv,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._ascend.ops.kda_gate_cumsum import (
     kda_gate_cumsum_triton,
 )
@@ -343,6 +344,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.v2_apply_penalties import (
 from flaggems_vllm.runtime.backend._ascend.ops.v2_apply_temperature import (
     v2_apply_temperature,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.vocab_parallel_embedding import (
+    vocab_parallel_embedding,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.w8a8_block_int8_matmul import (
     w8a8_block_int8_matmul,
 )
@@ -430,6 +434,7 @@ __all__ = [
     "indexer_gemm_score",
     "indexer_k_quant_and_cache",
     "insert_context_kv",
+    "int8_einsum",
     "invoke_fused_moe_triton_kernel",
     "kda_gate_cumsum_triton",
     "kda_recoverssm_verify",
@@ -501,6 +506,7 @@ __all__ = [
     "unpack_seq_triton",
     "v2_apply_penalties",
     "v2_apply_temperature",
+    "vocab_parallel_embedding",
     "w8a8_block_int8_matmul",
     "w8a8_block_matmul",
 ]

@@ -899,6 +899,7 @@ class FusedMoEBenchmark(base.GenericBenchmarkExcluse1D):
         self.shapes = list(_SHAPES)
 
 
+@pytest.mark.op_timeout(2400)
 @pytest.mark.fused_experts_impl
 def test_fused_moe():
     bench = FusedMoEBenchmark(

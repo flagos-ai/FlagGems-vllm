@@ -456,6 +456,9 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_flash_mla_sparse_fwd.py",
         "tests/test_glm_state_rows.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/int8_einsum.py": [
+        "tests/test_int8_einsum.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_kunlunxin/ops/flashmla_sparse.py": [
         "tests/test_flash_mla_sparse_fwd.py",
         "tests/test_glm_state_rows.py",
@@ -796,6 +799,9 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/runtime/backend/_thead/ops/mhc_shifted_post_pre.py": [
         "benchmark/test_mhc_shifted_post_pre.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/int8_einsum.py": [
+        "benchmark/test_int8_einsum.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_nvidia/hopper/ops/w8a8_block_fp8_bmm.py": [
         "benchmark/test_fp8_einsum.py",
     ],
@@ -921,6 +927,18 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     ],
 }
 
+# Map Ascend Cube raw-op sources to int8_einsum CI targets.
+for extension in ("cpp", "py"):
+    cube_source = (
+        f"src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.{extension}"
+    )
+    EXPLICIT_SOURCE_TO_TESTS.setdefault(cube_source, []).append(
+        "tests/test_int8_einsum.py"
+    )
+    EXPLICIT_SOURCE_TO_BENCHMARKS.setdefault(cube_source, []).append(
+        "benchmark/test_int8_einsum.py"
+    )
+
 
 def normalize_path(path: str) -> str:
     return path.replace("\\", "/")
@@ -1006,7 +1024,12 @@ def tests_for_source(path: str, tests: set[str]) -> list[str]:
     if path.startswith(MEGAGATE_SOURCE_DIRS):
         return ["tests/test_megagate.py"] if "tests/test_megagate.py" in tests else []
 
-    if path.startswith("src/flaggems_vllm/ops/mhc/"):
+    if path.startswith(
+        ("src/flaggems_vllm/ops/mhc/", "src/flaggems_vllm/deprecated/mhc/")
+    ) or (
+        path.startswith("src/flaggems_vllm/runtime/backend/_")
+        and ("/ops/mhc/" in path or "/deprecated/mhc/" in path)
+    ):
         return ["tests/test_mhc_ops.py"] if "tests/test_mhc_ops.py" in tests else []
 
     if path.startswith(
@@ -1063,7 +1086,12 @@ def benchmarks_for_source(path: str, benchmarks: set[str]) -> list[str]:
     if path.startswith("src/flaggems_vllm/runtime/backend/_ascend/ops/mega_mla/"):
         benchmark = "benchmark/test_mega_mla.py"
         return [benchmark] if benchmark in benchmarks else []
-    if path.startswith("src/flaggems_vllm/ops/mhc/"):
+    if path.startswith(
+        ("src/flaggems_vllm/ops/mhc/", "src/flaggems_vllm/deprecated/mhc/")
+    ) or (
+        path.startswith("src/flaggems_vllm/runtime/backend/_")
+        and ("/ops/mhc/" in path or "/deprecated/mhc/" in path)
+    ):
         return (
             ["benchmark/test_mhc.py"] if "benchmark/test_mhc.py" in benchmarks else []
         )
