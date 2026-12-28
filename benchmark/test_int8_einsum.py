@@ -374,13 +374,14 @@ def test_perf_int8_einsum(dtype):
         bench.set_gems(_gems_einsum_precision_wrapper)
         bench.run()
         return
-    baselines = [("torch_bf16", _torch_einsum_bf16_wrapper)]
-    if low_precision and flaggems_vllm.vendor_name == "hygon":
-        baselines.append(("flaggems_bf16", _gems_einsum_bf16_wrapper))
-    elif low_precision and flaggems_vllm.vendor_name == "ascend":
+    if low_precision and flaggems_vllm.vendor_name == "ascend":
         baselines = [
             ("vllm_bf16_predequantized", _vllm_einsum_bf16_predequantized_wrapper),
         ]
+    else:
+        baselines = [("torch_bf16", _torch_einsum_bf16_wrapper)]
+        if low_precision:
+            baselines.append(("flaggems_bf16", _gems_einsum_bf16_wrapper))
     for baseline_name, baseline in baselines:
         previous = len(conftest.TEST_RESULTS.get(op_name, {}).get("details", []))
         bench = INT8EinsumBenchmark(op_name=op_name, torch_op=baseline, dtypes=[dtype])
