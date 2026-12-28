@@ -38,6 +38,7 @@ routes every entry back to the generic implementation so the two can be
 compared in place.
 """
 
+import logging
 import os
 
 import torch
@@ -62,6 +63,8 @@ from flaggems_vllm.runtime.backend._metax.ops.FLA.kda_ho_seg import (
 from flaggems_vllm.runtime.backend._metax.ops.FLA.kda_intra import (
     _kda_fwd_intra_triton_metax,
 )
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "chunk_kda",
@@ -175,6 +178,7 @@ def chunk_kda_fwd(
     that the kernel cumsums before the RCP_LN2 rescale, ``beta`` is already
     sigmoid-ed, and ``initial_state``/``ht`` are V-first (``[N, H, V, K]``).
     """
+    logger.debug("GEMS_METAX CHUNK_KDA_FWD")
     if _forced_generic():
         return _generic_chunk_kda_fwd(
             q,
@@ -230,6 +234,7 @@ def chunk_kda_fwd_with_cumulative_g(
     ``safe_gate`` is accepted for signature parity: with a cumulative ``g`` the
     activation already happened, so it cannot change the result.
     """
+    logger.debug("GEMS_METAX CHUNK_KDA_FWD_WITH_CUMULATIVE_G")
     if any(
         t is not None and t.requires_grad for t in (q, k, v, g, beta, initial_state)
     ):
@@ -339,6 +344,7 @@ def chunk_kda_with_fused_gate_fwd(
     composed call through its own forward.  Everything else (validation, the
     generic escape hatch, ``out`` handling) mirrors the tree entry.
     """
+    logger.debug("GEMS_METAX CHUNK_KDA_WITH_FUSED_GATE_FWD")
     if _forced_generic():
         return _generic_chunk_kda_with_fused_gate_fwd(
             q,

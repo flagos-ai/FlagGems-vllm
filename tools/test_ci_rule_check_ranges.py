@@ -312,6 +312,9 @@ class RuleCheckRangesTest(unittest.TestCase):
 
         result, self.outputs = self.run_step("Resolve pull request check range")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        derive, operators = self.run_step("Derive changed operators")
+        self.assertEqual(derive.returncode, 0, derive.stdout + derive.stderr)
+        self.assertEqual(json.loads(operators["changed_operators"]), ["chunk_kda"])
         step = "Check operator source paths"
         self.assertEqual(self.steps[step]["if"], "github.event_name == 'pull_request'")
         path_result, _ = self.run_step(step)

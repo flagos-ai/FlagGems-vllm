@@ -182,7 +182,7 @@ def test_intra_invalid_shape():
 def test_metax_grouped_packed_fast_path(monkeypatch, chunk_size, k, lengths):
     import importlib
 
-    backend = importlib.import_module(
+    backend = importlib.import_module(  # noqa: flaggems_vllm_dispatch
         "flaggems_vllm.runtime.backend._metax.ops.FLA.chunk_kda_fwd_intra"
     )
     assert gems.chunk_kda_fwd_intra is backend.chunk_kda_fwd_intra
