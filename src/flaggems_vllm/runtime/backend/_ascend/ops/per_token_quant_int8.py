@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import shutil
 from functools import lru_cache
 
@@ -36,25 +37,33 @@ _TILE_ELEMENTS = 16384
 _HALF_TILE_ELEMENTS = 32768
 _CAST_SPAN = 8192
 
-if _HAS_RAW_QUANTIZE:
+# Some FlagTree builds expose UB and raw TLE but register no CANN dialect.
+try:
+    if _HAS_RAW_QUANTIZE:
 
-    @dialect(
-        name="cann",
-        file="per_token_quant_int8.cpp",
-        extern_func_name="per_token_quant_tile",
-        pipeline={"core": "vector", "pipe": "PIPE_V"},
-        extra_buffers=(tl.float16, _CAST_SPAN),
-    )
-    def _quantize_tile(*args, **kwargs): ...
+        @dialect(
+            name="cann",
+            file="per_token_quant_int8.cpp",
+            extern_func_name="per_token_quant_tile",
+            pipeline={"core": "vector", "pipe": "PIPE_V"},
+            extra_buffers=(tl.float16, _CAST_SPAN),
+        )
+        def _quantize_tile(*args, **kwargs): ...
 
-    @dialect(
-        name="cann",
-        file="per_token_quant_int8.cpp",
-        extern_func_name="per_token_quant_half_tile",
-        pipeline={"core": "vector", "pipe": "PIPE_V"},
-        extra_buffers=[(tl.float32, _CAST_SPAN), (tl.float16, _CAST_SPAN)],
-    )
-    def _quantize_half_tile(*args, **kwargs): ...
+        @dialect(
+            name="cann",
+            file="per_token_quant_int8.cpp",
+            extern_func_name="per_token_quant_half_tile",
+            pipeline={"core": "vector", "pipe": "PIPE_V"},
+            extra_buffers=[(tl.float32, _CAST_SPAN), (tl.float16, _CAST_SPAN)],
+        )
+        def _quantize_half_tile(*args, **kwargs): ...
+
+except KeyError as exc:
+    if exc.args != ("cann",):
+        raise
+    _HAS_RAW_QUANTIZE = False
+    logging.getLogger(__name__).info("CANN raw TLE unavailable, using Triton quantize")
 
 
 @triton.jit
