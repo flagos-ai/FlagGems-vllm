@@ -47,6 +47,7 @@ from .test_flash_mla_sparse_fwd_w8a8 import HAS_FP8_MLA, FlashmlaSparseBenchmark
 from .test_w8a8_block_matmul import (
     W8A8BlockMatmulBenchmark,
     rand_quantized_tensor,
+    torch_w8a8_block_matmul,
     vllm_w8a8_triton_block_scaled_mm,
 )
 
@@ -955,7 +956,7 @@ class ParallelW8A8BlockMatmulBenchmark(
         "w8a8_block_matmul",
         (
             "w8a8_block_int8_matmul"
-            if flaggems_vllm.vendor_name in ("thead", "metax", "hygon")
+            if flaggems_vllm.vendor_name in ("thead", "metax", "hygon", "ascend")
             else "w8a8_block_fp8_matmul"
         ),
         "BlasBenchmark",
@@ -1283,7 +1284,8 @@ def test_blas_benchmark(op_name, torch_op, input_fn, bench_cls):
 
 @pytest.mark.w8a8_block_matmul
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name not in ("thead", "metax", "hygon", "nvidia", "mthreads"),
+    flaggems_vllm.vendor_name
+    not in ("thead", "metax", "hygon", "nvidia", "mthreads", "ascend"),
     reason="No W8A8 block matmul backend",
 )
 def test_perf_w8a8_block_matmul():
@@ -1292,10 +1294,15 @@ def test_perf_w8a8_block_matmul():
     if flaggems_vllm.vendor_name == "mthreads":
         import torchada  # noqa: F401
 
-    if vllm_w8a8_triton_block_scaled_mm is None:
+    torch_op = (
+        torch_w8a8_block_matmul
+        if flaggems_vllm.vendor_name == "ascend"
+        else vllm_w8a8_triton_block_scaled_mm
+    )
+    if torch_op is None:
         pytest.skip("W8A8 block matmul benchmark requires the vLLM Triton baseline")
 
-    if flaggems_vllm.vendor_name in ("thead", "metax", "hygon"):
+    if flaggems_vllm.vendor_name in ("thead", "metax", "hygon", "ascend"):
         dtypes = [torch.int8]
     else:
         if not consts.FP8_DTYPES:
@@ -1304,7 +1311,7 @@ def test_perf_w8a8_block_matmul():
 
     bench = ParallelW8A8BlockMatmulBenchmark(
         op_name="w8a8_block_matmul",
-        torch_op=vllm_w8a8_triton_block_scaled_mm,
+        torch_op=torch_op,
         gems_op=flaggems_vllm.w8a8_block_matmul,
         dtypes=dtypes,
     )
