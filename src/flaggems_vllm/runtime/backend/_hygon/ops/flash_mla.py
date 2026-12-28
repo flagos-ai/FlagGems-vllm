@@ -20,12 +20,16 @@ VGPR register spills, and folds softmax rescales with a lazy reference-max updat
 When the HCU compiler provides ``triton.language.extra.hip`` direct-LDS primitives
 and ``HIPOptions`` compile options, QK and KPE loads use swizzled direct-to-LDS
 addressing; otherwise it runs standard ``block_ptr`` loads or falls back to the
-generic kernel for unsupported shapes.
+generic kernel for unsupported shapes. The split-KV hot path enables the HCU
+in-thread-transpose lowering when the environment does not override it, which
+moves the K transpose out of shared memory and cuts most VGPR spills.
 """
 
+import contextlib
 import functools
 import logging
 import math
+import os
 
 import torch
 import triton
@@ -127,7 +131,7 @@ def flash_mla_splitk_attn_kernel(
     USE_LANE_ANY: tl.constexpr,
 ):
     m_id = tl.program_id(0)
-    b_id = tl.program_id(1)
+    b_id = tl.num_programs(1) - 1 - tl.program_id(1)
     s_id = tl.program_id(2)
 
     HALF_DV: tl.constexpr = HEAD_DIM_V // 2
@@ -461,6 +465,22 @@ def _supports_hygon_splitk(
     return blocked_k.shape[-1] == d
 
 
+@contextlib.contextmanager
+def _hygon_in_thread_transpose():
+    """Enable the HCU in-thread-transpose lowering for the split-KV launch."""
+    key = "TRITON_HIP_USE_IN_THREAD_TRANSPOSE"
+    prev = os.environ.get(key)
+    if prev is None:
+        os.environ[key] = "1"
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = prev
+
+
 def _run_hygon_splitk(
     q: torch.Tensor,
     block_table: torch.Tensor,
@@ -512,39 +532,40 @@ def _run_hygon_splitk(
     if use_direct_lds and "schedule_hint" in opt_names:
         extra_opts["schedule_hint"] = "memory-bound-attention"
 
-    flash_mla_splitk_attn_kernel[grid_attn](
-        q_flat,
-        kv_flat,
-        block_table_c,
-        cache_seqlens_c,
-        o_accum,
-        lse_accum,
-        sm_scale,
-        split_len,
-        q_flat.stride(0),
-        q_flat.stride(1),
-        kv_flat.stride(-2),
-        block_table_c.stride(0),
-        o_accum.stride(0),
-        o_accum.stride(1),
-        o_accum.stride(2),
-        lse_accum.stride(0),
-        lse_accum.stride(1),
-        h_q,
-        BLOCK_H=_BLOCK_H,
-        BLOCK_N=_BLOCK_N,
-        PAGE_SIZE=block_size,
-        HEAD_DIM_V=dv,
-        HEAD_DIM=d,
-        CACHE_MOD=cache_mod,
-        KV_ROWS=kv_rows,
-        RESCALE_TOL=_RESCALE_TOL,
-        USE_DIRECT_LDS=use_direct_lds,
-        USE_LANE_ANY=use_lane_any,
-        num_warps=_NUM_WARPS,
-        num_stages=_NUM_STAGES,
-        **extra_opts,
-    )
+    with _hygon_in_thread_transpose():
+        flash_mla_splitk_attn_kernel[grid_attn](
+            q_flat,
+            kv_flat,
+            block_table_c,
+            cache_seqlens_c,
+            o_accum,
+            lse_accum,
+            sm_scale,
+            split_len,
+            q_flat.stride(0),
+            q_flat.stride(1),
+            kv_flat.stride(-2),
+            block_table_c.stride(0),
+            o_accum.stride(0),
+            o_accum.stride(1),
+            o_accum.stride(2),
+            lse_accum.stride(0),
+            lse_accum.stride(1),
+            h_q,
+            BLOCK_H=_BLOCK_H,
+            BLOCK_N=_BLOCK_N,
+            PAGE_SIZE=block_size,
+            HEAD_DIM_V=dv,
+            HEAD_DIM=d,
+            CACHE_MOD=cache_mod,
+            KV_ROWS=kv_rows,
+            RESCALE_TOL=_RESCALE_TOL,
+            USE_DIRECT_LDS=use_direct_lds,
+            USE_LANE_ANY=use_lane_any,
+            num_warps=_NUM_WARPS,
+            num_stages=_NUM_STAGES,
+            **extra_opts,
+        )
 
     if num_splits == 1:
         return o_accum.view([b, s_q, h_q, dv])
