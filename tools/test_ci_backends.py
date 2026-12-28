@@ -180,6 +180,10 @@ class SelectCiBackendsTest(unittest.TestCase):
             run(f"{base}/_metax/ops/x.py", f"{base}/_hygon/y"), ["hygon", "metax"]
         )
         self.assertEqual(run("src/flaggems_vllm/ops/add.py", "README.md"), [])
+        model = "src/flaggems_vllm/models/minimax_m3"
+        self.assertEqual(run(f"{model}/metax/ops/x.py"), ["metax"])
+        self.assertEqual(run(f"{model}/common/ops/x.py"), [])
+        self.assertEqual(run(f"{model}/common/ops/hygon/x.py"), [])
         # NVIDIA is label-only, and a disabled platform never runs.
         self.assertEqual(run(f"{base}/_nvidia/ops/x.py"), [])
         self.assertEqual(run(f"{base}/_pending/ops/x.py"), [])

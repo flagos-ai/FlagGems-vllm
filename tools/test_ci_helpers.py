@@ -46,6 +46,84 @@ class TemporaryRepositoryTestCase(unittest.TestCase):
 
 
 class SelectTestsTest(TemporaryRepositoryTestCase):
+    def test_model_operator_selection_is_scoped_to_its_model(self):
+        op = "gather_nvfp4_index_k"
+        model = "test_models/minimax_m3"
+        for root in ("tests", "benchmark"):
+            for directory in (root, f"{root}/{model}", f"{root}/test_models/other"):
+                self.make_file(f"{directory}/test_{op}.py")
+            self.make_file(f"{root}/{model}/test_unrelated.py")
+
+        expected = (
+            "selected",
+            [f"tests/{model}/test_{op}.py"],
+            [f"benchmark/{model}/test_{op}.py"],
+        )
+        for backend in ("common", "ascend", "hygon", "metax", "mthreads", "thead"):
+            with self.subTest(backend=backend):
+                path = f"src/flaggems_vllm/models/minimax_m3/{backend}/ops/{op}.py"
+                self.assertEqual(
+                    select_tests.select_targets(self.repo_root, [path]), expected
+                )
+        self.assertEqual(
+            select_tests.select_targets(self.repo_root, expected[2]), expected
+        )
+        for path in (f"src/flaggems_vllm/ops/{op}.py", f"benchmark/test_{op}.py"):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    select_tests.select_targets(self.repo_root, [path]),
+                    ("selected", [f"tests/test_{op}.py"], [f"benchmark/test_{op}.py"]),
+                )
+
+    def test_model_exports_and_shared_code_select_affected_suites(self):
+        files = ["m1/test_x.py", "m1/test_y.py", "m2/test_x.py"]
+        for root in ("tests", "benchmark"):
+            self.make_file(f"{root}/test_legacy.py")
+            for name in files:
+                self.make_file(f"{root}/test_models/{name}")
+
+        for path, affected in (
+            ("m1/__init__.py", files[:2]),
+            ("m1/common/ops/__init__.py", files[:2]),
+            ("m1/ascend/ops/helpers.py", files[:2]),
+            ("common/ops/shared.py", files),
+            ("__init__.py", files),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    select_tests.select_targets(
+                        self.repo_root, [f"src/flaggems_vllm/models/{path}"]
+                    ),
+                    (
+                        "selected",
+                        [f"tests/test_models/{name}" for name in affected],
+                        [f"benchmark/test_models/{name}" for name in affected],
+                    ),
+                )
+
+    def test_model_tuning_key_uses_source_model_scope(self):
+        path = "src/flaggems_vllm/models/m1/common/ops/x.py"
+        self.make_file(path)
+        (self.repo_root / path).write_text(
+            'get_tuned_config("x_key")', encoding="utf-8"
+        )
+        for root in ("tests", "benchmark"):
+            self.make_file(f"{root}/test_x.py")
+            self.make_file(f"{root}/test_models/m1/test_x.py")
+        self.assertEqual(
+            select_tests._targets_for_tuning_keys(
+                self.repo_root,
+                {"x_key"},
+                set(select_tests.existing_tests(self.repo_root)),
+                set(select_tests.existing_benchmarks(self.repo_root)),
+            ),
+            (
+                {"tests/test_models/m1/test_x.py"},
+                {"benchmark/test_models/m1/test_x.py"},
+                set(),
+            ),
+        )
+
     def test_lightning_attention_and_linear_decode_select_separate_suites(self):
         prefill, decode = "lightning_attention", "linear_decode_forward"
         for op in (prefill, decode):
@@ -295,6 +373,7 @@ class SelectTestsTest(TemporaryRepositoryTestCase):
     def test_benchmark_changes_keep_functional_tests_without_benchmarks(self):
         cases = (
             ("deep/nested/test_mul.py", "tests/deep/nested/test_mul.py"),
+            ("test_models/m1/test_mul.py", "tests/test_models/m1/test_mul.py"),
             ("test_fused_marlin_moe_w8a16_fp8.py", "tests/test_fused_marlin_moe.py"),
             ("test_fused_marlin_moe_w8a16_int8.py", "tests/test_fused_marlin_moe.py"),
         )

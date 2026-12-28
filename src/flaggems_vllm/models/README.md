@@ -1,41 +1,50 @@
 # Model operators
 
-The first directory names the model. Only `common/` is shared across models.
+`models/` groups operators by model and supports both common implementations
+and backend-specific overrides.
+
+## Directory structure
 
 ```text
 models/
-  common/ops/                   operators shared by multiple models
-  minimax_m3/
-    common/ops/                 MiniMax M3 operators shared across devices
-    thead/ops/                  T-Head overrides
-    ascend/ops/                 Ascend overrides
-    metax/ops/                  MetaX overrides
-    hygon/ops/                  Hygon overrides
-    mthreads/ops/               Moore Threads overrides
+├── __init__.py
+├── common/ops/              # Operators shared across models
+└── minimax_m3/
+    ├── __init__.py          # Backend selection and operator exports
+    ├── common/ops/          # Common implementations
+    ├── ascend/ops/          # Ascend overrides
+    ├── hygon/ops/           # Hygon overrides
+    ├── metax/ops/           # MetaX overrides
+    ├── mthreads/ops/        # MThreads overrides
+    └── thead/ops/           # T-Head overrides
 ```
 
-## How imports select an implementation
+## How imports work
 
-Importing `flaggems_vllm.models.minimax_m3` loads its `common.ops` package and
-selects one vendor package using `runtime.device.vendor_name`. The model exports
-the names listed in each package's `__all__`. A vendor function replaces the
-shared function of the same name within this model. Other shared functions
-remain available. Vendors without a matching branch use the shared package.
+The model's `__init__.py` selects the backend using `runtime.device.vendor_name`.
+Each operator uses the backend override if available and the common
+implementation otherwise.
+
+```python
+from flaggems_vllm.models.minimax_m3 import gather_nvfp4_index_k_fp8
+```
 
 ## Adding an operator
 
-1. Add the implementation under `minimax_m3/common/ops/` or under the relevant
-   vendor's `ops/` directory. For code shared across models, import it explicitly
-   from `flaggems_vllm.models.common.ops`.
-2. Import the function in the corresponding `ops/__init__.py` and include its
-   name in `__all__`. Use the same public name for a vendor override.
-3. Callers import the function directly from `flaggems_vllm.models.minimax_m3`.
-   For example, a future `index_topk` would use
-   `from flaggems_vllm.models.minimax_m3 import index_topk`.
+1. Add the implementation under the model's `common/ops/` or `<vendor>/ops/`.
+2. Import the function in the corresponding `ops/__init__.py` and add its name
+   to `__all__`.
+3. For an override, match the common implementation's filename, function name
+   and signature.
+4. Add an accuracy test and a benchmark using the implementation's filename.
 
-These packages reserve locations for future implementations. Importing
-`flaggems_vllm.models` does not load models or change existing operator
-registrations. Existing implementations and their tests remain in place.
+```text
+tests/test_models/<model>/test_<op>.py
+benchmark/test_models/<model>/test_<op>.py
+```
 
-Put new model tests under `tests/test_models/<model>/` and new performance
-tests under `benchmark/test_models/<model>/`. Add backend packages as needed.
+## CI test selection
+
+- Changes to an operator select the matching tests for that model.
+- Changes to a model's exports select all tests for that model.
+- Changes to code shared across models select tests for all models.

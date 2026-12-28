@@ -109,7 +109,15 @@ def read_changed_files(path: Path | None) -> set[str]:
 def backend_changed(backend: str, changed_files: set[str]) -> bool:
     vendor = backend.split("-", maxsplit=1)[0]
     prefix = f"{BACKEND_SOURCE_ROOT}/_{vendor}/"
-    return any(path.startswith(prefix) for path in changed_files)
+    for path in changed_files:
+        if path.startswith(prefix):
+            return True
+        # Model overrides live under models/<model>/<vendor>/ without "_".
+        if path.startswith("src/flaggems_vllm/models/"):
+            parts = path.split("/", 5)
+            if len(parts) == 6 and parts[4] == vendor:
+                return True
+    return False
 
 
 def select_backends(
