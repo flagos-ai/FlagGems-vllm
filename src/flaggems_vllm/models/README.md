@@ -35,6 +35,12 @@ implementation otherwise.
 from flaggems_vllm.models.minimax_m3 import gather_nvfp4_index_k_fp8
 ```
 
+Import operators shared across models directly from `models.common.ops`.
+
+```python
+from flaggems_vllm.models.common.ops import moe_align_block_size_small_fused
+```
+
 ## Adding an operator
 
 1. Add the implementation under the model's `common/ops/` or `<vendor>/ops/`.

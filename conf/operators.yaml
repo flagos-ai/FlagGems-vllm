@@ -1785,6 +1785,22 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '0.3'
+- id: gather_and_maybe_dequant_cache
+  description: 'Gathers MLA KV-cache pages selected by a request block table and,
+    for FP8 storage (E4M3/E5M2), dequantizes them with the scalar cache scale
+    into FP32, FP16, or BF16 output in one pass.
+
+    '
+  for:
+  - _C_cache_ops.gather_and_maybe_dequant_cache
+  labels:
+  - fused
+  - vLLM
+  - MLA
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.4'
 - id: gather_block_tables
   description: |
     Gathers per-request block-table rows selected by an index mapping into
@@ -2607,6 +2623,8 @@ ops:
     Fuses BF16 router projection and model-specific DeepSeek/Qwen top-k
     routing in one kernel launch on NVIDIA Hopper (TLE), Moore Threads
     MP31 (TLE), and Hygon gfx936 (FlagTree Triton with CUDA Graph support).
+    On MetaX, MegaGate supports eager execution and CUDA Graph replay
+    with stable expert selection, normalization and scaling.
   for:
     - None
   labels:
@@ -2614,6 +2632,7 @@ ops:
     - TLE
     - vLLM
     - MoE
+    - MetaX
     - DeepSeek
     - Qwen
   kind:
@@ -2729,6 +2748,17 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: mhc_pre_with_norm
+  description: mHC preprocessing with optional RMSNorm of the BF16 weighted residual.
+  for:
+  - torch.ops.vllm.mhc_pre_tilelang
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: mhc_shifted_post_pre
   description: 'DSV4.1 shifted mHC boundary: applies the previous sublayer''s post/comb
 
@@ -2815,6 +2845,17 @@ ops:
   description: Aligns token distribution across experts to the requested block size.
   for:
   - moe_align_block_size
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - MoE
+  stages:
+  - beta: '0.4'
+- id: moe_align_block_size_small_fused
+  description: Aligns small MoE routing tables into block-sized expert slots in one kernel.
+  for:
+  - None
   labels:
   - fused
   - vLLM

@@ -100,6 +100,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_kimi_k3_mla_key_concat_kv_c
 from flaggems_vllm.runtime.backend._ascend.ops.fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
     fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.fused_marlin_moe import fused_marlin_moe
 from flaggems_vllm.runtime.backend._ascend.ops.fused_mla_kv_concat import (
     fused_mla_kv_concat,
 )
@@ -169,6 +170,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.indexer_k_quant_and_cache import 
 from flaggems_vllm.runtime.backend._ascend.ops.insert_context_kv import (
     insert_context_kv,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._ascend.ops.kda_gate_cumsum import (
     kda_gate_cumsum_triton,
 )
@@ -334,6 +336,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.v2_apply_penalties import (
 from flaggems_vllm.runtime.backend._ascend.ops.v2_apply_temperature import (
     v2_apply_temperature,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.vocab_parallel_embedding import (
+    vocab_parallel_embedding,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.w8a8_block_int8_matmul import (
     w8a8_block_int8_matmul,
 )
@@ -385,6 +390,7 @@ __all__ = [
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
     "fused_kimi_k3_mla_key_concat_kv_cache_insert",
     "fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
+    "fused_marlin_moe",
     "fused_mla_kv_concat",
     "fused_norm_rope",
     "fused_q",
@@ -418,6 +424,7 @@ __all__ = [
     "indexer_gemm_score",
     "indexer_k_quant_and_cache",
     "insert_context_kv",
+    "int8_einsum",
     "invoke_fused_moe_triton_kernel",
     "kda_gate_cumsum_triton",
     "kda_recoverssm_verify",
@@ -489,6 +496,7 @@ __all__ = [
     "unpack_seq_triton",
     "v2_apply_penalties",
     "v2_apply_temperature",
+    "vocab_parallel_embedding",
     "w8a8_block_int8_matmul",
     "w8a8_block_matmul",
 ]
