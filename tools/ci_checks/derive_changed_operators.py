@@ -35,6 +35,11 @@ from pathlib import Path
 
 import yaml
 
+if __package__:
+    from .model_paths import MODELS_ROOT, model_operator_ids
+else:
+    from model_paths import MODELS_ROOT, model_operator_ids
+
 # Paths relative to repo root
 OPERATORS_YAML = "conf/operators.yaml"
 DEPRECATED_OPERATORS_YAML = "conf/deprecated_operators.yaml"
@@ -120,6 +125,13 @@ def derive_operators(changed_files: list[str], all_operators: dict) -> list[str]
         # Case 1: operators.yaml itself changed -> flag for full check
         if filepath in (OPERATORS_YAML, DEPRECATED_OPERATORS_YAML):
             changed_ops.add("__operators_yaml_changed__")
+            continue
+
+        path = Path(filepath)
+        if MODELS_ROOT in path.parents or filepath.startswith(
+            ("tests/test_models/", "benchmark/test_models/")
+        ):
+            changed_ops.update(model_operator_ids(path))
             continue
 
         # Case 2: generic ops source file (src/flaggems_vllm/ops/<name>.py)

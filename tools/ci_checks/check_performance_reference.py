@@ -37,6 +37,11 @@ from pathlib import Path
 
 import yaml
 
+if __package__:
+    from .model_paths import model_test_path
+else:
+    from model_paths import model_test_path
+
 OPERATORS_YAML = Path("conf/operators.yaml")
 BENCHMARK_DIR = Path("benchmark")
 
@@ -60,6 +65,10 @@ def load_operators_yaml() -> dict[str, dict]:
 
 def find_benchmark_file(op_id: str) -> Path | None:
     """Find the benchmark file for an operator."""
+    model_test = model_test_path(BENCHMARK_DIR, op_id)
+    if model_test:
+        return model_test if model_test.is_file() else None
+
     direct = BENCHMARK_DIR / f"test_{op_id}.py"
     if direct.exists():
         return direct
@@ -75,7 +84,7 @@ def find_benchmark_file(op_id: str) -> Path | None:
     if perf.exists():
         return perf
 
-    return None
+    return next(BENCHMARK_DIR.glob(f"test_models/*/test_{op_id}.py"), None)
 
 
 def check_benchmark_content(filepath: Path) -> bool:
@@ -143,9 +152,12 @@ def main():
     for op_id in sorted(ops_to_check):
         benchmark_file = find_benchmark_file(op_id)
         if benchmark_file is None:
+            expected = (
+                model_test_path(BENCHMARK_DIR, op_id)
+                or BENCHMARK_DIR / f"test_{op_id}.py"
+            )
             all_warnings.append(
-                f"Operator '{op_id}': no benchmark file found "
-                f"(expected benchmark/test_{op_id}.py)"
+                f"Operator '{op_id}': no benchmark file found " f"(expected {expected})"
             )
             continue
 

@@ -90,11 +90,12 @@ def find_duplicate_unrecognized() -> set[str]:
 
 
 def collect_inits() -> list[Path]:
-    """Generic operator packages plus every backend ops/ and deprecated/ package."""
+    """Generic, model and backend operator packages."""
     inits = [p for p in GENERIC_INITS if p.exists()]
     if BACKEND_ROOT.exists():
         for pkg in ("ops", "deprecated"):
             inits += sorted(BACKEND_ROOT.glob(f"**/{pkg}/__init__.py"))
+    inits.extend((SRC / "models").rglob("__init__.py"))
     return sorted(inits)
 
 
