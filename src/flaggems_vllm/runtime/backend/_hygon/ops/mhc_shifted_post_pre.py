@@ -75,7 +75,7 @@ from triton.runtime import driver
 
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.mhc.mhc_shifted_post_pre import _run_mhc_shifted_post_pre
-from flaggems_vllm.runtime.backend._hygon._mhc_shared import (
+from flaggems_vllm.runtime.backend._hygon.mega.megamhc_shifted._mhc_shared import (
     _HAS_TLE_GPU,
     _align_bits,
     _coeff_epilogue,

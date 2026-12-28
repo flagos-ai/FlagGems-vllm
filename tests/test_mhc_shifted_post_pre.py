@@ -652,7 +652,8 @@ def test_production_path_has_no_torch_compute():
         root
         / "src/flaggems_vllm/runtime/backend/_mthreads/ops/mhc_shifted_post_pre.py",
         root / "src/flaggems_vllm/runtime/backend/_hygon/ops/mhc_shifted_post_pre.py",
-        root / "src/flaggems_vllm/runtime/backend/_hygon/_mhc_shared.py",
+        root
+        / "src/flaggems_vllm/runtime/backend/_hygon/mega/megamhc_shifted/_mhc_shared.py",
         root / "src/flaggems_vllm/runtime/backend/_hygon/mega/megamhc_shifted/api.py",
         root
         / "src/flaggems_vllm/runtime/backend/_hygon/mega/megamhc_shifted/kernel.py",

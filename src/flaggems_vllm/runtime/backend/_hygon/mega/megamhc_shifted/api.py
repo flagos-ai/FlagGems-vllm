@@ -23,17 +23,14 @@ import triton
 from triton.runtime import driver
 
 from flaggems_vllm.ops.mhc.mhc_shifted_post_pre import _check_common
-from flaggems_vllm.runtime.backend._hygon._mhc_shared import (
-    _HAS_TLE_EXTRACT,
-    _align_bits,
-)
-from flaggems_vllm.runtime.backend._hygon.mega.megamhc_shifted.kernel import (
+
+from . import _host
+from ._mhc_shared import _HAS_TLE_EXTRACT, _align_bits
+from .kernel import (
     _mega_mhc_shifted_mix_kernel,
     _mega_mhc_shifted_post_norm_kernel,
     _mega_mhc_shifted_project_kernel,
 )
-
-from . import _host
 
 __all__ = ["mega_mhc_shifted"]
 

@@ -14,8 +14,6 @@
 
 """Hygon MegaMHC Shifted."""
 
-from flaggems_vllm.runtime.backend._hygon.mega.megamhc_shifted.api import (
-    mega_mhc_shifted,
-)
+from .api import mega_mhc_shifted
 
 __all__ = ["mega_mhc_shifted"]

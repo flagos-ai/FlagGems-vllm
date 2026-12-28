@@ -24,6 +24,7 @@ from flaggems_vllm.runtime.backend._hygon.FLA.fused_recurrent_kda_packed_decode 
 from flaggems_vllm.runtime.backend._hygon.FLA.fused_sigmoid_gating_delta_rule_update import (
     fused_sigmoid_gating_delta_rule_update,
 )
+from flaggems_vllm.runtime.backend._hygon.mega.megamhc_shifted import mega_mhc_shifted
 from flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8 import megamoe_fp8
 from flaggems_vllm.runtime.backend._hygon.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
@@ -174,7 +175,6 @@ from flaggems_vllm.runtime.backend._hygon.ops.megamhc import (
     mega_mhc,
     mega_mhc_prepare,
 )
-from flaggems_vllm.runtime.backend._hygon.ops.megamhc_shifted import mega_mhc_shifted
 from flaggems_vllm.runtime.backend._hygon.ops.megamoe import (
     megamoe_int8,
     prepare_megamoe_int8,

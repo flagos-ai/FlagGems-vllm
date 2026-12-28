@@ -47,6 +47,8 @@ def shifted_modules():
 @pytest.mark.megamhc_shifted
 def test_megamhc_shifted_export(shifted_modules):
     api, _, _ = shifted_modules
+    registered = dict(gems.runtime.backend.get_customized_ops())
+    assert registered["mega_mhc_shifted"] is api.mega_mhc_shifted
     assert gems.mega_mhc_shifted is api.mega_mhc_shifted
     assert gems.mhc_shifted_post_pre is not gems.mega_mhc_shifted
 
@@ -69,7 +71,9 @@ def test_megamhc_shifted_tle_paths(monkeypatch, supported, expected):
     from .test_tle_capabilities import _fake_tle, _language
 
     # Re-evaluate the import-time checks without changing the live kernels.
-    spec = util.find_spec("flaggems_vllm.runtime.backend._hygon._mhc_shared")
+    spec = util.find_spec(
+        "flaggems_vllm.runtime.backend._hygon.mega.megamhc_shifted._mhc_shared"
+    )
     module = util.module_from_spec(spec)
     monkeypatch.setattr(triton, "__version__", "3.6.0")
     package = _fake_tle(monkeypatch)

@@ -410,7 +410,7 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/mhc_shifted_post_pre.py": [
         "tests/test_mhc_shifted_post_pre.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_hygon/_mhc_shared.py": [
+    "src/flaggems_vllm/runtime/backend/_hygon/mega/megamhc_shifted/_mhc_shared.py": [
         "tests/test_megamhc_shifted.py",
         "tests/test_mhc_shifted_post_pre.py",
     ],
@@ -742,7 +742,7 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/mhc_shifted_post_pre.py": [
         "benchmark/test_mhc_shifted_post_pre.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_hygon/_mhc_shared.py": [
+    "src/flaggems_vllm/runtime/backend/_hygon/mega/megamhc_shifted/_mhc_shared.py": [
         "benchmark/test_megamhc_shifted.py",
         "benchmark/test_mhc_shifted_post_pre.py",
     ],

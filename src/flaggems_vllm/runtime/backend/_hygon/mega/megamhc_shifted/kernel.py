@@ -17,13 +17,9 @@
 import triton
 import triton.language as tl
 
-from flaggems_vllm.runtime.backend._hygon._mhc_shared import (
-    _coeff_epilogue,
-    _store_comb,
-    _store_pre_post,
-    tle,
-)
 from flaggems_vllm.utils import libentry
+
+from ._mhc_shared import _coeff_epilogue, _store_comb, _store_pre_post, tle
 
 
 @triton.jit
