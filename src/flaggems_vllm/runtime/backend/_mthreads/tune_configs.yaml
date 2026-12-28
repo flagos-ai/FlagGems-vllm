@@ -12,6 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+flash_mla_mthreads:
+- META:
+    BLOCK_H: 64
+    BLOCK_N: 32
+  num_warps: 8
+  num_stages: 1
+- META:
+    BLOCK_H: 32
+    BLOCK_N: 64
+  num_warps: 8
+  num_stages: 1
+
 cooperative_topk_mthreads_compact:
 - META:
     TILE: 8192
