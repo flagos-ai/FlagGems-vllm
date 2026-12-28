@@ -32,6 +32,84 @@ from flaggems_vllm.utils import libentry, libtuner
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
+def _gptq_shuffle_2_4_word(qa, BIT: tl.constexpr):
+    """Pack even-indexed fields into [0, 16) and odd-indexed ones into [16, 32)."""
+    if BIT == 4:
+        even = qa & 0x0F0F0F0F
+        even = (even | (even >> 4)) & 0x00FF00FF
+        even = (even | (even >> 8)) & 0xFFFF
+        odd = (qa >> 4) & 0x0F0F0F0F
+        odd = (odd | (odd >> 4)) & 0x00FF00FF
+        odd = (odd | (odd >> 8)) & 0xFFFF
+    else:
+        even = qa & 0x33333333
+        even = (even | (even >> 2)) & 0x0F0F0F0F
+        even = (even | (even >> 4)) & 0x00FF00FF
+        even = (even | (even >> 8)) & 0xFFFF
+        odd = (qa >> 2) & 0x33333333
+        odd = (odd | (odd >> 2)) & 0x0F0F0F0F
+        odd = (odd | (odd >> 4)) & 0x00FF00FF
+        odd = (odd | (odd >> 8)) & 0xFFFF
+    return even | (odd << 16)
+
+
+@triton.jit
+def _gptq_shuffle_2_4_block(q_weight_ptr, offsets, mask, BIT: tl.constexpr):
+    qa = tl.load(q_weight_ptr + offsets, mask=mask, other=0).to(tl.uint32)
+    qb = _gptq_shuffle_2_4_word(qa, BIT)
+    tl.store(q_weight_ptr + offsets, qb.to(tl.int32), mask=mask)
+
+
+@triton.jit
+def _shuffle_3bit_word(x):
+    return (
+        (x & 0x7)
+        | ((x >> 3) & 0x38)
+        | ((x >> 6) & 0x1C0)
+        | ((x >> 9) & 0xE00)
+        | ((x >> 12) & 0x7000)
+        | ((x << 13) & 0x70000)
+        | ((x << 10) & 0x380000)
+        | ((x << 7) & 0x1C00000)
+        | ((x << 4) & 0xE000000)
+        | ((x << 1) & 0x70000000)
+    )
+
+
+@triton.jit
+def _gptq_shuffle_3bit_tile(
+    q_weight_ptr,
+    cols,
+    col_block,
+    group,
+    BLOCK_SIZE: tl.constexpr,
+):
+    col = col_block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = col < cols
+    base = group.to(tl.int64) * (3 * cols) + col
+    qa = tl.load(q_weight_ptr + base, mask=mask, other=0).to(tl.uint32)
+    qb = tl.load(q_weight_ptr + base + cols, mask=mask, other=0).to(tl.uint32)
+    qc = tl.load(q_weight_ptr + base + 2 * cols, mask=mask, other=0).to(tl.uint32)
+
+    qd = (qc >> 26) & 0x3F
+    # Mask the shifted-out top bits explicitly: Ascend lowers >> on uint32
+    # with sign extension, so unmasked sign fill would corrupt the OR below.
+    qc = ((qc << 4) | ((qb >> 28) & 0xF)) & 0xFFFFFFFF
+    qb = ((qb << 2) | ((qa >> 30) & 0x3)) & 0xFFFFFFFF
+
+    za = _shuffle_3bit_word(qa)
+    zb = _shuffle_3bit_word(qb)
+    zc = _shuffle_3bit_word(qc)
+    za = za | (((qd >> 0) & 1) << 15) | (((qd >> 3) & 1) << 31)
+    zb = zb | (((qd >> 1) & 1) << 15) | (((qd >> 4) & 1) << 31)
+    zc = zc | (((qd >> 2) & 1) << 15) | (((qd >> 5) & 1) << 31)
+
+    tl.store(q_weight_ptr + base, za.to(tl.int32), mask=mask)
+    tl.store(q_weight_ptr + base + cols, zb.to(tl.int32), mask=mask)
+    tl.store(q_weight_ptr + base + 2 * cols, zc.to(tl.int32), mask=mask)
+
+
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("gptq_shuffle"),
@@ -51,23 +129,7 @@ def _gptq_shuffle_2_4_kernel(
 ):
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < num_words
-    qa = tl.load(q_weight_ptr + offsets, mask=mask, other=0).to(tl.uint32)
-    qb = tl.zeros([BLOCK_SIZE], dtype=tl.uint32)
-    if BIT == 4:
-        for i in tl.static_range(4):
-            qa0 = qa & 0xF
-            qa1 = (qa >> 4) & 0xF
-            qa = qa >> 8
-            qb |= qa0 << (i * 4)
-            qb |= qa1 << (i * 4 + 16)
-    else:
-        for i in tl.static_range(8):
-            qa0 = qa & 0x3
-            qa1 = (qa >> 2) & 0x3
-            qa = qa >> 4
-            qb |= qa0 << (i * 2)
-            qb |= qa1 << (i * 2 + 16)
-    tl.store(q_weight_ptr + offsets, qb.to(tl.int32), mask=mask)
+    _gptq_shuffle_2_4_block(q_weight_ptr, offsets, mask, BIT)
 
 
 @libentry()
@@ -87,45 +149,13 @@ def _gptq_shuffle_3bit_kernel(
     total_items,
     BLOCK_SIZE: tl.constexpr,
 ):
-    col = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    group = tl.program_id(1)
-    mask = col < cols
-    base = group.to(tl.int64) * (3 * cols) + col
-    qa = tl.load(q_weight_ptr + base, mask=mask, other=0).to(tl.uint32)
-    qb = tl.load(q_weight_ptr + base + cols, mask=mask, other=0).to(tl.uint32)
-    qc = tl.load(q_weight_ptr + base + 2 * cols, mask=mask, other=0).to(tl.uint32)
-
-    qd = qc >> 26
-    qc = (qc << 4) | (qb >> 28)
-    qb = (qb << 2) | (qa >> 30)
-
-    za = tl.zeros([BLOCK_SIZE], dtype=tl.uint32)
-    zb = tl.zeros([BLOCK_SIZE], dtype=tl.uint32)
-    zc = tl.zeros([BLOCK_SIZE], dtype=tl.uint32)
-    for i in tl.static_range(5):
-        t0 = qa & 0x7
-        t1 = (qa >> 3) & 0x7
-        qa = qa >> 6
-        za |= (t0 << (i * 3)) | (t1 << (i * 3 + 16))
-        t0 = qb & 0x7
-        t1 = (qb >> 3) & 0x7
-        qb = qb >> 6
-        zb |= (t0 << (i * 3)) | (t1 << (i * 3 + 16))
-        t0 = qc & 0x7
-        t1 = (qc >> 3) & 0x7
-        qc = qc >> 6
-        zc |= (t0 << (i * 3)) | (t1 << (i * 3 + 16))
-
-    za |= ((qd & 0x1) >> 0) << 15
-    zb |= ((qd & 0x2) >> 1) << 15
-    zc |= ((qd & 0x4) >> 2) << 15
-    za |= ((qd & 0x8) >> 3) << 31
-    zb |= ((qd & 0x10) >> 4) << 31
-    zc |= ((qd & 0x20) >> 5) << 31
-
-    tl.store(q_weight_ptr + base, za.to(tl.int32), mask=mask)
-    tl.store(q_weight_ptr + base + cols, zb.to(tl.int32), mask=mask)
-    tl.store(q_weight_ptr + base + 2 * cols, zc.to(tl.int32), mask=mask)
+    _gptq_shuffle_3bit_tile(
+        q_weight_ptr,
+        cols,
+        tl.program_id(0),
+        tl.program_id(1),
+        BLOCK_SIZE,
+    )
 
 
 def _index(value, name):
@@ -135,19 +165,8 @@ def _index(value, name):
         raise TypeError(f"{name} must be an integer") from None
 
 
-def gptq_shuffle(q_weight: torch.Tensor, bit: int) -> None:
-    """Shuffle a contiguous int32 GPTQ weight tensor in place.
-
-    Args:
-        q_weight: contiguous 2D int32 ``[words_per_col, size_n]`` packed weight
-            on the active accelerator device.
-        bit: quantization bit width; one of 2, 3, 4, or 8. For 3-bit packing,
-            the number of int32 rows must be divisible by 3.
-
-    Returns:
-        None. ``q_weight`` is modified in place.
-    """
-    logger.debug("GEMS GPTQ_SHUFFLE")
+def _validate_gptq_shuffle_inputs(q_weight, bit):
+    """Validate gptq_shuffle arguments and return normalized metadata."""
     bit = _index(bit, "bit")
     if not isinstance(q_weight, torch.Tensor):
         raise TypeError("q_weight must be a torch.Tensor")
@@ -169,10 +188,26 @@ def gptq_shuffle(q_weight: torch.Tensor, bit: int) -> None:
         raise ValueError(
             f"bit=3 shuffle requires q_weight rows divisible by 3, got {rows}"
         )
+    return q_weight, bit, rows, cols, q_weight.device
+
+
+def gptq_shuffle(q_weight: torch.Tensor, bit: int) -> None:
+    """Shuffle a contiguous int32 GPTQ weight tensor in place.
+
+    Args:
+        q_weight: contiguous 2D int32 ``[words_per_col, size_n]`` packed weight
+            on the active accelerator device.
+        bit: quantization bit width; one of 2, 3, 4, or 8. For 3-bit packing,
+            the number of int32 rows must be divisible by 3.
+
+    Returns:
+        None. ``q_weight`` is modified in place.
+    """
+    logger.debug("GEMS GPTQ_SHUFFLE")
+    q_weight, bit, rows, cols, device = _validate_gptq_shuffle_inputs(q_weight, bit)
     if rows == 0 or cols == 0 or bit == 8:
         return
 
-    device = q_weight.device
     with runtime.torch_device_fn.device(device):
         if bit in (2, 4):
             num_words = rows * cols

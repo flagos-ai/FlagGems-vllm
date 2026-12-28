@@ -127,6 +127,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.gemma4_fused_routing_kernel_trito
     gemma4_fused_routing_kernel_triton,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.gemma_rms_norm import gemma_rms_norm
+from flaggems_vllm.runtime.backend._ascend.ops.gptq_shuffle import gptq_shuffle
 from flaggems_vllm.runtime.backend._ascend.ops.group_list_cumsum import (
     group_list_cumsum,
 )
@@ -379,6 +380,7 @@ __all__ = [
     "gdn_w8a16_int8",
     "gemma4_fused_routing_kernel_triton",
     "gemma_rms_norm",
+    "gptq_shuffle",
     "group_list_cumsum",
     "grouped_gemma_rmsnorm",
     "grouped_matmul",
