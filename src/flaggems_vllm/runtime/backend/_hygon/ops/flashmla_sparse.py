@@ -38,7 +38,11 @@ what BW1101 (64 CU, 64 KiB LDS, 256 VGPR/thread, wave64,
 
 import collections
 import functools
+import hashlib
+import logging
+import os
 import sys
+from pathlib import Path
 from types import BuiltinFunctionType
 from typing import NamedTuple, Optional, Tuple
 
@@ -920,6 +924,68 @@ def _plan(
     return block_k, BLOCK_D, triton.cdiv(nblk, chunk), chunk
 
 
+# A negative cache entry (e.g. unsupported launcher ABI) must not trigger a
+# host build. Record the owner only after capturing a usable launch plan.
+_REPLAY_PID = None
+
+
+@functools.lru_cache(maxsize=1)
+def _host_extension():
+    """Build once per source revision, only after a replayable HCU launch."""
+    try:
+        from torch.utils.cpp_extension import load
+
+        source = Path(__file__).with_name("flashmla_sparse_host.cpp")
+        version = hashlib.sha256(source.read_bytes()).hexdigest()[:16]
+        return load(
+            name=f"_fgv_hygon_sparse_{version}",
+            sources=[str(source)],
+            with_cuda=False,
+            extra_cflags=["-O3"],
+        )
+    except Exception as exc:
+        logging.getLogger(__name__).debug("Sparse host build unavailable: %s", exc)
+        return None
+
+
+def _lookup_replay(device, sq, hq, topk, dqk, skv, sink, length, bits):
+    if hq not in (64, 128) or dqk not in (512, 576):
+        return None
+    bk, bd, splits, chunk = _plan(sq, hq, topk, dqk, _cu_count(device))
+    key = (device, sq, hq, topk, dqk, skv, splits, chunk, bk, bd, sink, length, bits)
+    entry = _LAUNCH_CACHE.get(key)
+    if not entry or (entry[1] is not None) != (splits > 1):
+        return None
+    return entry, splits
+
+
+def _try_host_replay(q, kv, indices, sm_scale, d_v, attn_sink, topk_length):
+    if (
+        type(q) is not torch.Tensor
+        or not q.is_cuda
+        or type(sm_scale) is not float
+        or type(d_v) is not int
+        or d_v != 512
+        or _raw_stream is None
+        or not _replay_allowed()
+        or q.device.index != torch_device_fn.current_device()
+        or torch_device_fn.is_current_stream_capturing()
+    ):
+        return None
+    extension = _host_extension()
+    if extension is None:
+        return None
+    device = q.device.index
+    return extension.replay(
+        (q, kv, indices, attn_sink, topk_length),
+        sm_scale * LOG2E,
+        device,
+        _raw_stream(device),
+        _lookup_replay,
+        _split_workspace,
+    )
+
+
 def flash_mla_sparse_fwd(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -930,6 +996,12 @@ def flash_mla_sparse_fwd(
     topk_length: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sparse attention prefill kernel; see flaggems_vllm.ops.flashmla_sparse."""
+    global _REPLAY_PID
+    if _REPLAY_PID == os.getpid() and _LAUNCH_CACHE:
+        result = _try_host_replay(q, kv, indices, sm_scale, d_v, attn_sink, topk_length)
+        if result is not None:
+            return result
+
     assert q.is_contiguous() and kv.is_contiguous() and indices.is_contiguous()
     assert (
         q.dtype == torch.bfloat16
@@ -1156,6 +1228,8 @@ def flash_mla_sparse_fwd(
         _LAUNCH_CACHE[key] = (
             (fwd, cmb) if fwd is not None and (nsplit == 1 or cmb) else False
         )
+        if _LAUNCH_CACHE[key] and _REPLAY_PID is None:
+            _REPLAY_PID = os.getpid()
         return output, max_logits, lse
 
     if entry is False:  # portable path

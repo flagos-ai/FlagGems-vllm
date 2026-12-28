@@ -750,6 +750,95 @@ def test_flash_mla_sparse_repeated_launch(d_qk, s_q, monkeypatch):
 
 
 @pytest.mark.flash_mla_sparse_fwd
+@pytest.mark.parametrize(
+    "rows,d_qk,sink,length",
+    [
+        (16, 512, True, True),
+        (16, 576, False, True),
+        (256, 512, False, False),
+        (256, 576, True, False),
+    ],
+)
+def test_flash_mla_sparse_hygon_host_replay(rows, d_qk, sink, length, monkeypatch):
+    if flaggems_vllm.vendor_name != "hygon":
+        pytest.skip("Requires Hygon backend")
+    from flaggems_vllm.runtime.backend._hygon.ops import (  # noqa: flaggems_vllm_dispatch
+        flashmla_sparse as op,
+    )
+
+    monkeypatch.setattr(
+        sys.modules[__name__], "_flashmla_sparse_counter", _flashmla_sparse_counter
+    )
+    monkeypatch.setattr(op, "_LAUNCH_CACHE", {})
+    param = Flashmla_Sparse_Test_Param(
+        rows, 4096, 640, h_q=64, d_qk=d_qk, have_attn_sink=sink, have_topk_length=length
+    )
+    q, kv, idx, attn, lengths = FlashmlaSparseTestKit.make_input_flashmla(param)
+    fn = flaggems_vllm.flash_mla_sparse_fwd
+    fn(q, kv, idx, 0.5, 512, attn, lengths)
+    if not any(op._LAUNCH_CACHE.values()):
+        pytest.skip("Launcher ABI does not support replay")
+    args = (q, kv, idx, 0.375, 512, attn, lengths)
+    with monkeypatch.context() as patch:
+        patch.setattr(op, "_host_extension", lambda: None)
+        expected = fn(*args)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        with monkeypatch.context() as patch:
+            patch.setattr(op, "_replay", lambda *_: pytest.fail("missed host replay"))
+            actual = fn(*args)
+    torch.cuda.current_stream().wait_stream(stream)
+    for x, y in zip(expected, actual):
+        assert torch.equal(x.view(torch.uint8), y.view(torch.uint8))
+
+    # Changing the pointer specialization must miss before any submission.
+    buf = torch.empty(q.numel() + 1, device=q.device, dtype=q.dtype)
+    assert op._try_host_replay(buf[1:].view_as(q), *args[1:]) is None
+    assert op._try_host_replay(q, kv[:-1], *args[2:]) is None
+    with monkeypatch.context() as patch:
+        patch.setattr(op.torch_device_fn, "is_current_stream_capturing", lambda: True)
+        assert op._try_host_replay(*args) is None
+    with monkeypatch.context() as patch:
+        patch.setattr(op, "_replay_allowed", lambda: False)
+        assert op._try_host_replay(*args) is None
+
+
+@pytest.mark.flash_mla_sparse_fwd
+def test_flash_mla_sparse_hygon_combine_error(monkeypatch):
+    if flaggems_vllm.vendor_name != "hygon":
+        pytest.skip("Requires Hygon backend")
+    from flaggems_vllm.runtime.backend._hygon.ops import (  # noqa: flaggems_vllm_dispatch
+        flashmla_sparse as op,
+    )
+
+    monkeypatch.setattr(op, "_LAUNCH_CACHE", {})
+    q, kv, idx = FlashmlaSparseTestKit.make_input(
+        Flashmla_Sparse_Test_Param(8, 1024, 640, h_q=64)
+    )
+    args = (q, kv, idx, 0.5)
+    flaggems_vllm.flash_mla_sparse_fwd(*args)
+    if not any(op._LAUNCH_CACHE.values()):
+        pytest.skip("Launcher ABI does not support replay")
+    key, (fwd, combine) = next(iter(op._LAUNCH_CACHE.items()))
+    calls = []
+
+    def fail(*_):
+        calls.append("combine")
+        raise RuntimeError("combine failed")
+
+    op._LAUNCH_CACHE[key] = (
+        fwd._replace(launch=lambda *_: calls.append("forward")),
+        combine._replace(launch=fail),
+    )
+    monkeypatch.setattr(op, "_replay", lambda *_: pytest.fail("unexpected retry"))
+    with pytest.raises(RuntimeError, match="combine failed"):
+        flaggems_vllm.flash_mla_sparse_fwd(*args)
+    assert calls == ["forward", "combine"]
+
+
+@pytest.mark.flash_mla_sparse_fwd
 def test_flash_mla_sparse_tle_fallback(monkeypatch):
     if flaggems_vllm.vendor_name != "hygon":
         pytest.skip("Requires Hygon backend")
