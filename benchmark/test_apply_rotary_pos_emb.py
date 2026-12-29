@@ -22,6 +22,20 @@ from . import base, consts
 
 def _native_op():
     """Resolve a native kernel without loading an inference framework."""
+    if flaggems_vllm.vendor_name == "thead":
+        try:
+            from flash_attn.layers.rotary import apply_rotary_emb
+        except (ImportError, OSError, RuntimeError, AttributeError):
+            return None
+
+        def flash_rope(q, k, cos, sin, interleaved):
+            return (
+                apply_rotary_emb(q, cos, sin, interleaved=interleaved),
+                apply_rotary_emb(k, cos, sin, interleaved=interleaved),
+            )
+
+        return flash_rope
+
     if flaggems_vllm.vendor_name == "mthreads":
         # Importing the optional MUSA extension registers its PyTorch ops.
         try:
@@ -48,7 +62,16 @@ def _native_op():
 
 
 def _native_inputs(op, q, k, cos, sin, position_ids=None, rotary_interleaved=False):
-    # Both native kernels rotate Q/K in place. Give them private buffers so the
+    if flaggems_vllm.vendor_name == "thead":
+        # FlashAttention expects batched inputs and a shared table in token order.
+        if position_ids is not None:
+            positions = position_ids.flatten()
+            cos, sin = cos[positions], sin[positions]
+            q = q.reshape(1, -1, *q.shape[-2:])
+            k = k.reshape(1, -1, *k.shape[-2:])
+        return q, k, cos.contiguous(), sin.contiguous(), rotary_interleaved
+
+    # The remaining kernels rotate Q/K in place. Give them private buffers so the
     # FlagGems measurement still sees the original inputs and their strides.
     if position_ids is None:
         batch, seq_len = q.shape[:2]
