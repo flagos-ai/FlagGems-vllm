@@ -15,6 +15,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -225,6 +227,116 @@ class SelectCiBackendsTest(unittest.TestCase):
         # "all" still never picks NVIDIA; defaults add it back.
         self.assertEqual(run(False, all_enabled=True), ["hygon"])
         self.assertEqual(run(True, all_enabled=True), ["a100", "hygon"])
+
+    def test_targeted_selection_skips_defaults_for_backend_only_or_labeled_prs(self):
+        platforms = select_ci_backends.load_platforms(self.labelled_config())
+        platforms["nvidia"]["run_by_default"] = True
+        platforms["hygon"]["run_by_default"] = True
+        platforms["metax"]["run_by_default"] = True
+
+        def run(paths=(), labels=(), all_enabled=False, include_defaults=True):
+            selected = select_ci_backends.select_platforms(
+                platforms,
+                set(),
+                set(labels),
+                all_enabled,
+                set(paths),
+                include_defaults=include_defaults,
+            )
+            return [entry["platform"] for entry in selected]
+
+        # PR #2121 style: changing only one vendor backend runs only that backend.
+        self.assertEqual(
+            run(["src/flaggems_vllm/runtime/backend/_hygon/ops/persistent_topk.py"]),
+            ["hygon"],
+        )
+        # Multiple vendor-only files run only those vendors.
+        self.assertEqual(
+            run(
+                [
+                    "src/flaggems_vllm/runtime/backend/_hygon/ops/a.py",
+                    "src/flaggems_vllm/runtime/backend/_metax/ops/b.py",
+                ]
+            ),
+            ["hygon", "metax"],
+        )
+        # Unknown/unconfigured vendor-only file does not fall back to all defaults.
+        self.assertEqual(
+            run(["src/flaggems_vllm/runtime/backend/_enflame/ops/a.py"]),
+            [],
+        )
+        # Touching tests or shared code runs all default platforms.
+        self.assertEqual(
+            run(
+                [
+                    "src/flaggems_vllm/runtime/backend/_hygon/ops/persistent_topk.py",
+                    "tests/test_persistent_topk.py",
+                ]
+            ),
+            ["hygon", "metax", "nvidia"],
+        )
+        self.assertEqual(
+            run(["src/flaggems_vllm/ops/grouped_topk.py"]),
+            ["hygon", "metax", "nvidia"],
+        )
+        self.assertEqual(
+            run(["src/flaggems_vllm/runtime/backend/__init__.py"]),
+            ["hygon", "metax", "nvidia"],
+        )
+        # Explicit vendor/* label narrows selection to the labeled platform(s).
+        self.assertEqual(
+            run(["src/flaggems_vllm/ops/grouped_topk.py"], labels=["vendor/Hygon"]),
+            ["hygon"],
+        )
+        self.assertEqual(
+            run(
+                ["src/flaggems_vllm/runtime/backend/_hygon/ops/a.py"],
+                labels=["vendor/NVIDIA"],
+            ),
+            ["hygon", "nvidia"],
+        )
+        # Unrelated non-vendor label does not suppress defaults.
+        self.assertEqual(
+            run(
+                ["src/flaggems_vllm/ops/grouped_topk.py"], labels=["ops", "size/Small"]
+            ),
+            ["hygon", "metax", "nvidia"],
+        )
+        # ci/all-vendors still selects all enabled defaults plus non-NVIDIA platforms.
+        self.assertEqual(
+            run(
+                ["src/flaggems_vllm/runtime/backend/_hygon/ops/a.py"],
+                all_enabled=True,
+            ),
+            ["hygon", "metax", "nvidia"],
+        )
+
+    def test_cli_emits_diagnostic_when_backend_only_matches_no_platform(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            changed_file = Path(tmpdir) / "changed.txt"
+            changed_file.write_text(
+                "src/flaggems_vllm/runtime/backend/_enflame/ops/a.py\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "tools" / "select_ci_backends.py"),
+                    "--config",
+                    str(self.labelled_config()),
+                    "--changed-files",
+                    str(changed_file),
+                    "--include-defaults",
+                    "--format",
+                    "json",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        self.assertEqual(json.loads(proc.stdout), {"include": []})
+        self.assertIn("_enflame", proc.stderr)
+        self.assertIn("no container jobs scheduled", proc.stderr)
 
     def test_non_boolean_run_by_default_is_rejected(self):
         path = self.write_config(
