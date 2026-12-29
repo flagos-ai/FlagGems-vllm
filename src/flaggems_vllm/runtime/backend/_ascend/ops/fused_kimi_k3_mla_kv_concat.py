@@ -6,6 +6,7 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
+from flaggems_vllm.runtime.backend._ascend.device import get_device_core_counts
 from flaggems_vllm.utils import libentry, libtuner
 
 
@@ -19,25 +20,36 @@ from flaggems_vllm.utils import libentry, libtuner
 def _kv_concat_ascend_kernel(
     N, P, OUT, T, H: tl.constexpr, NS0, NS1, PS0, HEADS_PER_PROGRAM: tl.constexpr
 ):
-    token = tl.program_id(1).to(tl.int64)
-    head = tl.program_id(0) * HEADS_PER_PROGRAM + tl.arange(0, HEADS_PER_PROGRAM)
+    head_tiles: tl.constexpr = triton.cdiv(H, HEADS_PER_PROGRAM)
+    head_lane = tl.arange(0, HEADS_PER_PROGRAM)
     dim = tl.arange(0, 256)
-    # Only small, power-of-two tile indices are vectors. All global address
-    # arithmetic stays int64, with no large per-element integer division.
-    n_offset = token * NS0 + head[:, None].to(tl.int64) * NS1 + dim[None, :]
-    n = tl.load(N + n_offset, (head[:, None] < H) & (dim[None, :] < 128), other=0)
-    p = tl.load(P + token * PS0 + dim - 128, (dim >= 128) & (dim < 192), other=0)
-    value = tl.where(dim[None, :] < 128, n, p[None, :])
-    out_offset = token * H * 192 + head[:, None].to(tl.int64) * 192 + dim[None, :]
-    tl.store(OUT + out_offset, value, (head[:, None] < H) & (dim[None, :] < 192))
+    # Ascend flattens the launch grid into coreDim (at most 65535).
+    # Distribute all logical token/head tiles over the resident vector cores.
+    for tile in range(
+        tl.program_id(0).to(tl.int64),
+        tl.cast(T, tl.int64) * head_tiles,
+        tl.num_programs(0),
+    ):
+        token = tile // head_tiles
+        head = (tile % head_tiles) * HEADS_PER_PROGRAM + head_lane
+        n_offset = token * NS0 + head[:, None] * NS1 + dim[None, :]
+        n = tl.load(N + n_offset, (head[:, None] < H) & (dim[None, :] < 128), other=0)
+        p = tl.load(P + token * PS0 + dim - 128, (dim >= 128) & (dim < 192), other=0)
+        value = tl.where(dim[None, :] < 128, n, p[None, :])
+        out_offset = token * H * 192 + head[:, None] * 192 + dim[None, :]
+        tl.store(OUT + out_offset, value, (head[:, None] < H) & (dim[None, :] < 192))
 
 
 def _launch_ascend(k_nope, k_pe, k_out):
     """Internal launcher; the shared public entry validates and guards devices."""
     tokens, heads, _ = k_nope.shape
-    _kv_concat_ascend_kernel[
-        lambda meta: (triton.cdiv(heads, meta["HEADS_PER_PROGRAM"]), tokens)
-    ](
+    _, vector_cores = get_device_core_counts(k_nope.device)
+
+    def grid(meta):
+        tiles = tokens * triton.cdiv(heads, meta["HEADS_PER_PROGRAM"])
+        return (min(tiles, vector_cores),)
+
+    _kv_concat_ascend_kernel[grid](
         k_nope,
         k_pe,
         k_out,

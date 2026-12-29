@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import runpy
 import sys
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_ROOT = REPO_ROOT / "src/flaggems_vllm"
@@ -48,18 +50,26 @@ def repository_module_names() -> set[str]:
     return names
 
 
+def package_depth_for(path: Path) -> int:
+    """Return the maximum relative-import level that stays within flaggems_vllm."""
+    return len(path.relative_to(PACKAGE_ROOT).parts)
+
+
 def non_absolute_internal_imports(
     source: str,
     internal_names: set[str],
+    *,
+    package_depth: int | None = None,
 ) -> list[tuple[int, str]]:
-    """Find relative imports and bare imports that match repository modules."""
+    """Find bare internal imports and relative imports escaping flaggems_vllm."""
     lines = source.splitlines()
     violations = []
     for node in ast.walk(ast.parse(source)):
         imported_modules: list[str]
         if isinstance(node, ast.ImportFrom):
             if node.level:
-                violations.append((node.lineno, lines[node.lineno - 1].strip()))
+                if package_depth is not None and node.level > package_depth:
+                    violations.append((node.lineno, lines[node.lineno - 1].strip()))
                 continue
             imported_modules = [node.module or ""]
         elif isinstance(node, ast.Import):
@@ -85,7 +95,9 @@ class AbsoluteOperatorImportTest(unittest.TestCase):
         for path in production_operator_files():
             source = path.read_text(encoding="utf-8")
             for line_number, statement in non_absolute_internal_imports(
-                source, internal_names
+                source,
+                internal_names,
+                package_depth=package_depth_for(path),
             ):
                 relative_path = path.relative_to(REPO_ROOT)
                 violations.append(f"{relative_path}:{line_number}: {statement}")
@@ -93,15 +105,17 @@ class AbsoluteOperatorImportTest(unittest.TestCase):
         self.assertEqual(
             violations,
             [],
-            "Production operators must use absolute 'flaggems_vllm.*' imports:\n"
-            + "\n".join(violations),
+            "Production operators must use package-qualified 'flaggems_vllm.*' "
+            "or in-package relative imports:\n" + "\n".join(violations),
         )
 
-    def test_scanner_rejects_relative_and_bare_repository_imports(self):
+    def test_scanner_allows_relative_and_rejects_bare_repository_imports(self):
         source = "\n".join(
             (
                 "from .scaled_int8_quant import scaled_int8_quant",
+                "from ..common import vendors",
                 "from backend_utils import VendorDescriptor",
+                "import backend_utils",
                 "import flaggems_vllm.ops",
                 "import torch",
             )
@@ -110,13 +124,72 @@ class AbsoluteOperatorImportTest(unittest.TestCase):
         self.assertEqual(
             non_absolute_internal_imports(
                 source,
-                {"backend_utils", "scaled_int8_quant"},
+                {"backend_utils", "scaled_int8_quant", "common"},
+                package_depth=2,
             ),
             [
-                (1, "from .scaled_int8_quant import scaled_int8_quant"),
-                (2, "from backend_utils import VendorDescriptor"),
+                (3, "from backend_utils import VendorDescriptor"),
+                (4, "import backend_utils"),
             ],
         )
+
+    def test_scanner_rejects_relative_import_beyond_package_root(self):
+        source = "\n".join(
+            (
+                "from .helper import foo",
+                "from ..utils import bar",
+                "from ...outside import baz",
+            )
+        )
+
+        self.assertEqual(
+            non_absolute_internal_imports(
+                source,
+                {"helper", "utils"},
+                package_depth=2,
+            ),
+            [
+                (3, "from ...outside import baz"),
+            ],
+        )
+
+    def test_package_depth_for_paths_within_package(self):
+        self.assertEqual(package_depth_for(PACKAGE_ROOT / "ops_moe_mxq.py"), 1)
+        self.assertEqual(
+            package_depth_for(
+                BACKEND_ROOT / "_thead/ops/megapreattention.py",
+            ),
+            5,
+        )
+
+
+class THeadAttentionImportTest(unittest.TestCase):
+    def test_shared_attention_does_not_require_the_aiu_bmm(self):
+        # Import the real package initializer without loading accelerator kernels.
+        root = BACKEND_ROOT / "_thead"
+        prefix = "flaggems_vllm.runtime.backend._thead"
+        modules = {
+            f"{prefix}.{folder}.{path.stem}": Mock()
+            for folder in ("FLA", "ops")
+            for path in (root / folder).glob("*.py")
+        }
+        attention = modules[f"{prefix}.ops.attention"].flash_attn_varlen_func_w8a8_int8
+        bmm = f"{prefix}.ops.bmm_w8a8_int8"
+        for vendor in ("metax", "nvidia", "thead"):
+            for has_mm in (False, True):
+                with self.subTest(vendor=vendor, has_mm=has_mm):
+                    gems = types.SimpleNamespace(vendor_name=vendor)
+                    if has_mm:
+                        gems.mm_w8a8_int8 = object()
+                    enabled = vendor == "thead" and has_mm
+                    modules["flag_gems"] = gems
+                    # A None entry makes even an attempted import fail.
+                    modules[bmm] = Mock() if enabled else None
+                    with patch.dict(sys.modules, modules):
+                        ops = runpy.run_path(str(root / "ops/__init__.py"))
+                    self.assertIs(ops["flash_attn_varlen_func_w8a8_int8"], attention)
+                    self.assertEqual("bmm_w8a8_int8" in ops["__all__"], enabled)
+                    self.assertEqual("bmm_w8a8_int8" in ops, enabled)
 
 
 class CanonicalBackendLoaderTest(unittest.TestCase):

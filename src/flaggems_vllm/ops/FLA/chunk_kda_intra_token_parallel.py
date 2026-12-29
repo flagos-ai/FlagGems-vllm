@@ -45,24 +45,7 @@ logger = logging.getLogger(__name__)
 __all__ = ["chunk_kda_fwd_intra_token_parallel"]
 
 
-def _prune_ascend_head_tiles(configs, named_args, **kwargs):
-    heads = kwargs["HV"]
-    if heads <= 2:
-        head_tiles = (1,)
-    elif heads <= 8:
-        head_tiles = (2,)
-    else:
-        # The narrow tile wins on short dense inputs. Packed and wider-head
-        # inputs also need the wider tile. Four and eight warps time similarly.
-        head_tiles = (2, 8)
-    return [
-        config
-        for config in configs
-        if config.kwargs["BH"] in head_tiles and config.num_warps == 4
-    ] or configs
-
-
-@triton.jit(do_not_specialize=["T", "N"])
+@triton.jit(do_not_specialize=["T", "N", "tile_base"])
 def _chunk_kda_intra_token_parallel_kernel(
     Q,
     K_ptr,
@@ -82,9 +65,17 @@ def _chunk_kda_intra_token_parallel_kernel(
     BK: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     BH: tl.constexpr,
+    tile_base=None,
 ):
     token = tl.program_id(0).to(tl.int64)
-    heads = tl.program_id(1).to(tl.int64) * BH + tl.arange(0, BH)
+    head_tile = tl.program_id(1).to(tl.int64)
+    if tile_base is not None:
+        # Ascend paginates oversized grids in flattened token/head-tile order.
+        tile = tile_base + token
+        head_tiles = tl.cdiv(HV, BH)
+        token = tile // head_tiles
+        head_tile = tile % head_tiles
+    heads = head_tile * BH + tl.arange(0, BH)
     if IS_VARLEN:
         # Upper-bound search also handles empty sequences between real tokens.
         if token >= tl.load(Cu + N).to(tl.int64):
@@ -128,11 +119,10 @@ def _chunk_kda_intra_token_parallel_kernel(
         tl.store(Akk + (token * HV + heads) * BC + j - sub_begin, kk, heads < HV)
 
 
-def _tune_intra_kernel(configs, key, prune_configs_by=None):
+def _tune_intra_kernel(configs, key):
     tuner = libtuner(
         configs=configs,
         key=key,
-        prune_configs_by=prune_configs_by,
         use_cuda_graph=False,
     )
     return libentry()(tuner(_chunk_kda_intra_token_parallel_kernel))
@@ -151,11 +141,105 @@ if _vendor == "metax":
     _metax_short_dense_kernel = _tune_intra_kernel(
         _configs + _short_dense_configs, [*_tune_keys, "T"]
     )
-_intra_kernel = _tune_intra_kernel(
-    _configs,
-    _tune_keys,
-    {"early_config_prune": _prune_ascend_head_tiles} if _vendor == "ascend" else None,
-)
+_intra_kernel = _tune_intra_kernel(_configs, _tune_keys)
+
+
+if _vendor == "nvidia":
+
+    @libentry()
+    @libtuner(
+        configs=runtime.get_tuned_config("chunk_kda_fwd_intra_token_parallel_aligned"),
+        key=["H", "K", "BT", "BC", "IS_VARLEN", "ROWS"],
+        use_cuda_graph=False,
+    )
+    @triton.jit(do_not_specialize=["T", "N"])
+    def _chunk_kda_intra_aligned_kernel(
+        Q,
+        K_ptr,
+        G,
+        Beta,
+        Aqk,
+        Akk,
+        Cu,
+        scale,
+        T,
+        N,
+        H: tl.constexpr,
+        K: tl.constexpr,
+        BT: tl.constexpr,
+        BC: tl.constexpr,
+        IS_VARLEN: tl.constexpr,
+        ROWS: tl.constexpr,
+        BH: tl.constexpr,
+    ):
+        token = tl.program_id(0) * ROWS
+        rows = token * H + tl.program_id(1) * BH + tl.arange(0, BH)
+        offsets = rows[:, None] * K + tl.arange(0, K)[None, :]
+        q = tl.load(Q + offsets).to(tl.float32)
+        k = tl.load(K_ptr + offsets).to(tl.float32)
+        gate = tl.load(G + offsets).to(tl.float32)
+        k_beta = k * tl.load(Beta + rows).to(tl.float32)[:, None]
+        if IS_VARLEN:
+            # Taking the latest valid start also handles repeated offsets.
+            seq = tl.arange(0, 16)
+            starts = tl.load(Cu + seq, seq < N, 0).to(tl.int32)
+            local = token - tl.max(tl.where(starts <= token, starts, 0), axis=0)
+        else:
+            local = token % T
+        col = local % BC
+        if ROWS == 2:
+            # The second row shares the prefix unless it starts a sequence
+            # or sub-block. Its diagonal is always computed separately.
+            if IS_VARLEN:
+                local1 = token + 1 - tl.max(tl.where(starts <= token + 1, starts, 0), 0)
+            else:
+                local1 = (token + 1) % T
+            col1 = local1 % BC
+            q1 = tl.load(Q + offsets + H * K).to(tl.float32)
+            k1 = tl.load(K_ptr + offsets + H * K).to(tl.float32)
+            gate1 = tl.load(G + offsets + H * K).to(tl.float32)
+            kb1 = k1 * tl.load(Beta + rows + H).to(tl.float32)[:, None]
+            diag1 = k1 * tl.exp2(gate1 - gate1)
+            qk1 = tl.sum(q1 * diag1, axis=1) * scale
+            kk1 = tl.sum(kb1 * diag1, axis=1) * 0.0
+            tl.store(Aqk + (rows + H) * BT + local1 % BT, qk1)
+            tl.store(Akk + (rows + H) * BC + col1, kk1)
+
+        for distance in tl.static_range(0, BC):
+            if distance == 0:
+                key = k
+                g = gate
+            else:
+                # Single rows can overlap two loads per loop bound check.
+                if ROWS == 2 or distance % 2 == 0:
+                    if distance > col:
+                        return
+                other = offsets - distance * (H * K)
+                if ROWS == 2:
+                    key = tl.load(K_ptr + other).to(tl.float32)
+                    g = tl.load(G + other).to(tl.float32)
+                else:
+                    key = tl.load(K_ptr + other, distance <= col, 0).to(tl.float32)
+                    g = tl.load(G + other, distance <= col, 0).to(tl.float32)
+            weighted = key * tl.exp2(gate - g)
+            qk = tl.sum(q * weighted, axis=1) * scale
+            kk = tl.sum(k_beta * weighted, axis=1)
+            if distance == 0:
+                # Keep NaNs from invalid products on the diagonal.
+                kk *= 0.0
+            dest_q = rows * BT + local % BT - distance
+            dest_k = rows * BC + col - distance
+            if ROWS == 2:
+                w1 = key * tl.exp2(gate1 - g)
+                qk1 = tl.sum(q1 * w1, axis=1) * scale
+                kk1 = tl.sum(kb1 * w1, axis=1)
+                tl.store(Aqk + dest_q, qk)
+                tl.store(Akk + dest_k, kk)
+                tl.store(Aqk + dest_q + H * BT, qk1, col1 != 0)
+                tl.store(Akk + dest_k + H * BC, kk1, col1 != 0)
+            else:
+                tl.store(Aqk + dest_q, qk, distance <= col)
+                tl.store(Akk + dest_k, kk, distance <= col)
 
 
 def chunk_kda_fwd_intra_token_parallel(
@@ -290,7 +374,55 @@ def chunk_kda_fwd_intra_token_parallel(
     ):
         kernel = _metax_short_dense_kernel
     with torch_device_fn.device(q.device):
-        kernel[grid](
+        # Both head tiles must divide H, with all offsets in signed int32.
+        if (
+            _vendor == "nvidia"
+            and H == HV
+            and H % 4 == 0
+            and K == 128
+            and BT == 64
+            and BC == 16
+            and q.dtype in (torch.float16, torch.bfloat16)
+            and (cu_seqlens is None or N <= 16)
+            and B * T * H * K < 2**31
+            and H <= 65535
+        ):
+            # Pair tokens only when even the wider tile leaves 8192 programs.
+            rows = 2 if B * T % 2 == 0 and B * T * H >= 65536 else 1
+
+            def aligned_grid(meta):
+                return (B * T // rows, H // meta["BH"])
+
+            _chunk_kda_intra_aligned_kernel[aligned_grid](
+                q,
+                k,
+                gk,
+                beta,
+                Aqk,
+                Akk,
+                cu_seqlens,
+                float(scale),
+                T=T,
+                N=N,
+                H=H,
+                K=K,
+                BT=BT,
+                BC=BC,
+                ROWS=rows,
+                IS_VARLEN=cu_seqlens is not None,
+            )
+            return Aqk, Akk
+        if _vendor == "ascend":
+            from flaggems_vllm.runtime.backend._ascend.FLA.chunk_kda_intra_token_parallel import (
+                get_intra_launch,
+            )
+
+            launch = get_intra_launch(
+                kernel, B * T, triton.cdiv(HV, _configs[0].kwargs["BH"])
+            )
+        else:
+            launch = kernel[grid]
+        launch(
             q,
             k,
             gk,

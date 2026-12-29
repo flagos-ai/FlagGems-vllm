@@ -44,13 +44,20 @@ ALIASES_FILE = Path("conf/ci_test_aliases.yaml")
 
 
 def load_operators_yaml() -> dict[str, dict]:
-    """Load operators.yaml and return dict keyed by id."""
+    """Load active and deprecated operators yaml and return dict keyed by id."""
     if not OPERATORS_YAML.exists():
         print(f"::error::Cannot find {OPERATORS_YAML}", file=sys.stderr)
         sys.exit(2)
-    with open(OPERATORS_YAML) as f:
-        data = yaml.safe_load(f)
-    return {op["id"]: op for op in data.get("ops", []) if "id" in op}
+    operators: dict[str, dict] = {}
+    for path in (OPERATORS_YAML, Path("conf/deprecated_operators.yaml")):
+        if not path.exists():
+            continue
+        with open(path, encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+        for op in data.get("ops", []):
+            if "id" in op:
+                operators[op["id"]] = op
+    return operators
 
 
 def load_aliases() -> dict[str, str]:

@@ -696,8 +696,8 @@ def launch_tail_split(
     """Split bounded prefix/tail rows per request and merge FP32 partials."""
     if prefix_only and peel_q:
         raise ValueError("Prefix Split-KV must retain the original Q base and length")
-    if params.q_ptr.dtype != torch.bfloat16:
-        raise ValueError("Async-TN tail Split-KV requires BF16 Q/K/V")
+    if params.q_ptr.dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError("Async-TN tail Split-KV requires BF16 or FP16 Q/K/V")
     if not params.is_paged or params.block_size not in (16, 32) or params.d != 256:
         raise ValueError(
             "Async-TN tail Split-KV requires paged D256 with page size 16 or 32"

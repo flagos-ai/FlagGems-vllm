@@ -58,14 +58,16 @@ jobs:
       should_run: ${{ steps.select.outputs.should_run }}
       pr_id: ${{ steps.get-pr-id.outputs.PR_ID }}
       labels: ${{ steps.get-labels.outputs.labels }}
-      non_nvidia_matrix: ${{ steps.select-backends.outputs.matrix }}
-      has_non_nvidia_backends: ${{ steps.select-backends.outputs.has_backends }}
-      container_matrix: ${{ steps.select-ci-backends.outputs.matrix }}
-      has_container_backends: ${{ steps.select-ci-backends.outputs.has_backends }}
-    # actions: read lets wait-for-triage list workflow runs; the label lookup
-    # needs pull-requests: read. Fork PR tokens are read-only either way.
+      backend_matrix: ${{ steps.merge-backend-matrix.outputs.matrix }}
+      has_backends: ${{ steps.merge-backend-matrix.outputs.has_backends }}
+      triton_runner_labels_json: ${{ steps.resolve-triton-test.outputs.runner_labels_json }}
+      triton_container_json: ${{ steps.resolve-triton-test.outputs.container_json }}
+      triton_install_with_setup_sh: ${{ steps.resolve-triton-test.outputs.install_with_setup_sh }}
+      triton_test_env: ${{ steps.resolve-triton-test.outputs.test_env }}
+      triton_gpu_check_script: ${{ steps.resolve-triton-test.outputs.gpu_check_script }}
+    # The label lookup and base-branch config fetch use pull-requests: read
+    # and contents: read. Fork PR tokens are read-only either way.
     permissions:
-      actions: read
       contents: read
       pull-requests: read
     env:
@@ -104,6 +106,14 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Resolve pull request check range
+        id: pr-range
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash tools/resolve-ci-pr-range.sh
+
       - name: create selector python environment
         shell: bash
         run: |
@@ -120,11 +130,13 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_TARGET_BASE: ${{ steps.pr-range.outputs.target_base }}
+          PR_HEAD_SHA: ${{ steps.pr-range.outputs.head }}
           BEFORE_SHA: ${{ github.event.before }}
         run: |
+          set -euo pipefail
           if [[ "${EVENT_NAME}" == "pull_request" ]]; then
-            git diff --name-only -z "${PR_BASE_SHA}" "${GITHUB_SHA}" > changed_files.bin
+            git diff --name-only -z "${PR_TARGET_BASE}...${PR_HEAD_SHA}" > changed_files.bin
           elif [[ -n "${BEFORE_SHA}" && "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]]; then
             git diff --name-only -z "${BEFORE_SHA}" "${GITHUB_SHA}" > changed_files.bin
           else
@@ -154,18 +166,12 @@ jobs:
           echo "PR_ID=${PR_ID}" >> "${GITHUB_OUTPUT}"
           echo "PR_ID: ${PR_ID:-n/a}"
 
-      # The path labels are applied by triage.yaml (pull_request_target) in
-      # parallel with this run, so the labels in the event payload can be stale.
-      # Wait for the triage run on this commit, then read the labels from the API.
-      # If the wait fails, the run continues with whatever labels are present.
-      - id: wait-for-triage
-        name: wait for triage
-        if: github.event_name == 'pull_request'
-        uses: ArcticLampyrid/action-wait-for-workflow@ff297b23789206858260877c4b83026d90c6db8c  # v1.3.0
-        with:
-          workflow: .github/workflows/triage.yaml
-        continue-on-error: true
-
+      # Labels the triage workflow would assign are computed locally from the
+      # base branch's labeler.yml instead of waiting for the asynchronous
+      # triage workflow_run (which hangs waiting on the PR head SHA). Manually
+      # added labels (e.g. vendor/*, triton-test) are read from the PR. Both
+      # files are fetched from the PR's base commit through the API, never
+      # from the PR head, so a PR cannot change its own gating.
       - id: get-labels
         name: get pr labels
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
@@ -177,18 +183,50 @@ jobs:
               core.setOutput('labels', '[]');
               return;
             }
-            let names;
+            const fs = require('fs');
+            const path = require('path');
+            const { owner, repo } = context.repo;
+            const baseSha = context.payload.pull_request.base.sha;
+            let computed = [];
+            try {
+              const dir = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP, 'base-'));
+              const fetchBase = async name => {
+                const { data } = await github.rest.repos.getContent({
+                  owner,
+                  repo,
+                  path: name,
+                  ref: baseSha,
+                  mediaType: { format: 'raw' },
+                });
+                const file = path.join(dir, path.basename(name));
+                fs.writeFileSync(file, data);
+                return file;
+              };
+              const { computeLabels } = require(await fetchBase('.github/scripts/compute_labels.cjs'));
+              const labelerConfig = fs.readFileSync(await fetchBase('.github/labeler.yml'), 'utf8');
+              const changed = fs.readFileSync('changed_files.bin', 'utf8').split('\0').filter(Boolean);
+              computed = computeLabels(labelerConfig, changed);
+            } catch (error) {
+              if (error.status === 404) {
+                core.warning(`Base-branch label helper not found at ${baseSha}; using PR labels only.`);
+              } else {
+                throw error;
+              }
+            }
+            let existing;
             try {
               const { data } = await github.rest.issues.listLabelsOnIssue({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
+                owner,
+                repo,
                 issue_number: context.payload.pull_request.number,
               });
-              names = data.map(label => label.name);
+              existing = data.map(label => label.name);
             } catch (error) {
               core.warning(`Label lookup failed, using the event payload: ${error.message}`);
-              names = JSON.parse(process.env.PAYLOAD_LABELS_JSON || '[]') || [];
+              existing = JSON.parse(process.env.PAYLOAD_LABELS_JSON || '[]') || [];
             }
+            const names = [...new Set([...computed, ...existing])];
+            console.log('Computed labels:', computed);
             console.log('Labels:', names);
             core.setOutput('labels', JSON.stringify(names));
 
@@ -196,6 +234,10 @@ jobs:
         name: select tests and benchmarks
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_TARGET_BASE: ${{ steps.pr-range.outputs.target_base }}
+          PR_HEAD_SHA: ${{ steps.pr-range.outputs.head }}
+          BEFORE_SHA: ${{ github.event.before }}
           RUN_ALL: ${{ github.event_name == 'workflow_dispatch' && inputs.run_all == true }}
           FORCE_SMOKE: ${{ github.event_name == 'workflow_dispatch' && inputs.run_non_nvidia == true }}
           RUN_BENCHMARKS: >-
@@ -207,6 +249,11 @@ jobs:
             --changed-files changed_files.bin
             --format github
           )
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            args+=(--diff-range "${PR_TARGET_BASE}...${PR_HEAD_SHA}")
+          elif [[ -n "${BEFORE_SHA}" && "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]]; then
+            args+=(--diff-range "${BEFORE_SHA}..${GITHUB_SHA}")
+          fi
           if [[ "${RUN_ALL}" == "true" ]]; then
             args+=(--all-tests)
           fi
@@ -219,12 +266,42 @@ jobs:
 
           python tools/select_tests.py "${args[@]}" | tee -a "${GITHUB_OUTPUT}"
 
-      # The backend registry lives in this repository (.github/backends.json).
+      # Resolve the A100 NGC container config for `triton-test` from
+      # ci-backends.yaml (`platforms.nvidia`, disabled for vendor backend-tests
+      # so it is never mixed into backend-tests).
+      - id: resolve-triton-test
+        name: resolve triton-test container config
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tools/select_ci_backends.py \
+            --config .github/configs/ci-backends.yaml \
+            --only nvidia \
+            --format json > triton_config.json
+          python3 - <<'PY' >> "${GITHUB_OUTPUT}"
+          import json
+          from pathlib import Path
+
+          entries = json.loads(Path("triton_config.json").read_text(encoding="utf-8"))["include"]
+          if len(entries) != 1:
+              raise SystemExit(f"expected 1 nvidia triton-test entry, got {len(entries)}")
+          entry = entries[0]
+          print(f"runner_labels_json={entry['runner_labels_json']}")
+          print(f"container_json={entry['container_json']}")
+          print(f"install_with_setup_sh={'true' if entry.get('install_with_setup_sh') else 'false'}")
+          print(f"test_env={entry.get('test_env') or '{}'}")
+          print(f"gpu_check_script={entry.get('gpu_check_script', '')}")
+          PY
+
+      # The bare-runner backend registry lives in this repository
+      # (.github/backends.json), including NVIDIA H20 (`nvidia-cuda133`,
+      # `run_by_default: true`).
       - id: select-backends
-        name: select non-NVIDIA backends
+        name: select bare-runner backends
         shell: bash
         env:
           PR_LABELS_JSON: ${{ steps.get-labels.outputs.labels }}
+          SHOULD_RUN: ${{ steps.select.outputs.should_run }}
           # During backend bring-up, a main push must not fan out to every
           # enabled accelerator. Use an explicit dispatch or PR label instead.
           ALL_ENABLED: >-
@@ -242,11 +319,16 @@ jobs:
           if [[ "${ALL_ENABLED}" == "true" ]]; then
             args+=(--all-enabled)
           fi
+          # Default bare backends (NVIDIA H20 `nvidia-cuda133`) only run when
+          # tests were selected, so a docs-only change does not occupy H20.
+          if [[ "${SHOULD_RUN}" == "true" ]]; then
+            args+=(--include-defaults)
+          fi
           python tools/select_backends.py "${args[@]}" | tee -a "${GITHUB_OUTPUT}"
 
       # Separate from select-backends above: that step routes backends whose
       # environment tools/setup.sh builds on a bare runner, while this one
-      # resolves backends that run inside a vendor-provided vLLM image.
+      # resolves vendor backends that run inside a vendor-provided vLLM image.
       - id: select-ci-backends
         name: select container ci backends
         shell: bash
@@ -267,151 +349,112 @@ jobs:
           if [[ "${ALL_ENABLED}" == "true" ]]; then
             args+=(--all-enabled)
           fi
-          # Default platforms (the A100) only run when tests were selected, so
-          # a docs-only change does not occupy them.
+          # Default vendor container platforms only run when tests were
+          # selected, so a docs-only change does not occupy them.
           if [[ "${SHOULD_RUN}" == "true" ]]; then
             args+=(--include-defaults)
           fi
           python tools/select_ci_backends.py "${args[@]}" | tee -a "${GITHUB_OUTPUT}"
 
-  python-op:
-    name: python-op (nvidia tests and benchmarks)
+      # Merge bare-runner backends (including NVIDIA H20 `nvidia-cuda133`) and
+      # container-based vendor platforms into one unified matrix so
+      # unittest.yaml runs a single `backend-tests` job, matching FlagGems'
+      # naming and keeping A100 upstream Triton separate in `triton-test`.
+      - id: merge-backend-matrix
+        name: merge unified backend matrix
+        shell: bash
+        env:
+          BARE_MATRIX: ${{ steps.select-backends.outputs.matrix }}
+          CONTAINER_MATRIX: ${{ steps.select-ci-backends.outputs.matrix }}
+        run: |
+          python3 - <<'PY' >> "${GITHUB_OUTPUT}"
+          import json, os
+
+          bare = json.loads(os.environ.get("BARE_MATRIX") or '{"include":[]}')
+          cont = json.loads(os.environ.get("CONTAINER_MATRIX") or '{"include":[]}')
+          include = []
+          for entry in bare.get("include", []):
+              include.append(
+                  {
+                      "platform": "",
+                      "backend": entry["backend"],
+                      "runner_labels_json": json.dumps([entry["runner_label"]], separators=(",", ":")),
+                      "container_json": '""',
+                      "install_with_setup_sh": False,
+                      "test_env": "{}",
+                      "gpu_check_script": entry.get("gpu_check", ""),
+                      "test_script": "tools/run-multi-backend-tests.sh",
+                      "timeout_minutes": int(entry.get("timeout_minutes", 120)),
+                      "uv_refresh": str(entry.get("uv_refresh", "")),
+                      "observe_only": False,
+                  }
+              )
+          for entry in cont.get("include", []):
+              include.append(
+                  {
+                      "platform": entry["platform"],
+                      "backend": entry["backend"],
+                      "runner_labels_json": entry["runner_labels_json"],
+                      "container_json": entry["container_json"],
+                      "install_with_setup_sh": bool(entry.get("install_with_setup_sh", False)),
+                      "test_env": entry.get("test_env") or "{}",
+                      "gpu_check_script": entry.get("gpu_check_script", ""),
+                      "test_script": "tools/run-multi-backend-tests.sh",
+                      "timeout_minutes": 60,
+                      "uv_refresh": "",
+                      "observe_only": True,
+                  }
+              )
+          print(f"matrix={json.dumps({'include': include}, separators=(',', ':'))}")
+          print(f"has_backends={'true' if include else 'false'}")
+          PY
+
+  # Upstream Triton compatibility check on A100 inside the official NGC vLLM
+  # image (COMPILER=triton, without FlagTree/TLE). Mirrors FlagGems'
+  # `triton-test` lane and is kept separate from vendor `backend-tests`, where
+  # H20 executes the NVIDIA backend (`nvidia-cuda133`).
+  triton-test:
+    name: triton-test
     needs: preprocess
-    # Default: never execute fork-controlled code on the persistent H20 runner.
-    # Maintainers may opt in a fork PR with the write-gated `ci/nvidia` label
-    # (same trust model as `ci/all-vendors`).
     if: >-
-      needs.preprocess.outputs.should_run == 'true'
+      (needs.preprocess.outputs.should_run == 'true'
+       || (github.event_name == 'pull_request'
+           && contains(fromJSON(needs.preprocess.outputs.labels), 'triton-test')))
       && (github.event_name != 'pull_request'
-          || (github.event.pull_request.user.login != 'dependabot[bot]'
-              && (github.event.pull_request.head.repo.full_name == github.repository
-                  || contains(fromJSON(needs.preprocess.outputs.labels), 'ci/nvidia'))))
+          || github.event.pull_request.user.login != 'dependabot[bot]')
     uses: ./.github/workflows/backend-test.yaml
     with:
+      platform: nvidia
       backend: nvidia-cuda133
-      runner_label: h20
-      gpu_check_script: tools/gpu_check_nvidia.sh
+      runner_labels_json: ${{ needs.preprocess.outputs.triton_runner_labels_json }}
+      container_json: ${{ needs.preprocess.outputs.triton_container_json }}
+      install_with_setup_sh: ${{ needs.preprocess.outputs.triton_install_with_setup_sh == 'true' }}
+      test_env_json: ${{ needs.preprocess.outputs.triton_test_env }}
+      gpu_check_script: ${{ needs.preprocess.outputs.triton_gpu_check_script }}
       changed_files: ${{ needs.preprocess.outputs.targets }}
       pr_id: ${{ needs.preprocess.outputs.pr_id }}
       timeout_minutes: 60
-      # h20 is a persistent, non-ephemeral runner (see backend-test.yaml).
-      uv_refresh: "1"
+      observe_only: true
 
+  # Unified backend tests (bare-runner backends including NVIDIA H20
+  # `nvidia-cuda133`, plus containerized vendor platforms) routed through
+  # backend-test-matrix.yaml, matching FlagGems' layout. Fork pull requests are
+  # allowed (gated by repository GitHub Actions fork-approval settings);
+  # dependabot[bot] remains excluded.
   backend-tests:
-    name: backend-tests (${{ matrix.backend }})
+    name: backend-tests
     needs: preprocess
-    # Non-NVIDIA CI intentionally accepts fork pull requests. The checked-out
-    # setup and test code is therefore untrusted; these runner groups must be
-    # dedicated to public CI and contain no secrets or persistent sensitive
-    # state. NVIDIA/H20 keeps the stricter same-repository guard above.
     if: >-
-      needs.preprocess.outputs.has_non_nvidia_backends == 'true'
+      needs.preprocess.outputs.has_backends == 'true'
       && (needs.preprocess.outputs.should_run == 'true'
           || github.event_name == 'pull_request')
       && (github.event_name != 'pull_request'
           || github.event.pull_request.user.login != 'dependabot[bot]')
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.preprocess.outputs.non_nvidia_matrix) }}
-    uses: ./.github/workflows/backend-test.yaml
+    uses: ./.github/workflows/backend-test-matrix.yaml
     with:
-      backend: ${{ matrix.backend }}
-      runner_label: ${{ matrix.runner_label }}
-      gpu_check_script: ${{ matrix.gpu_check }}
+      matrix_json: ${{ needs.preprocess.outputs.backend_matrix }}
       changed_files: ${{ needs.preprocess.outputs.targets }}
       pr_id: ${{ needs.preprocess.outputs.pr_id }}
-      test_script: tools/run-multi-backend-tests.sh
-
-  # Container-based PR smoke tests for self-hosted vendor runners that ship a
-  # vendor-provided vLLM base image instead of going through tools/setup.sh.
-  # The runner/image pairings live in
-  # `.github/configs/ci-backends.yaml` (schema mirrored from FlagOps'
-  # resource_map.yaml) rather than in `.github/backends.json`, because those
-  # vendor images do not fit that registry's "run tools/setup.sh on a bare
-  # runner" contract. The H20 host deliberately stays out of this lane and
-  # keeps running via `python-op` (backend-test.yaml); the `nvidia` platform
-  # here is the A100 runner with the NGC vLLM image.
-  #
-  # Scheduling: a platform runs when the pull request changes its backend
-  # directory (runtime/backend/_<vendor>/), or when a maintainer adds its
-  # `vendor/*` label (or `ci/all-vendors` / the `run_non_nvidia` dispatch).
-  # Same rule as the bare-runner lane. The `nvidia` (A100) platform is marked
-  # `run_by_default` and runs whenever tests are selected; it is never chosen
-  # by path or by "all".
-  #
-  # Bring-up status: observation period. Each platform is still proving out
-  # its runner and image, so this job is intentionally excluded from
-  # unittest-required's needs: and every step tolerates failure
-  # (continue-on-error) so a flaky or unready runner cannot block a PR.
-  # Promote a platform into the required summary path only after it has been
-  # green for a sustained period.
-  vendor-container-tests:
-    name: ${{ matrix.platform }} container smoke test
-    needs: preprocess
-    if: >-
-      needs.preprocess.outputs.has_container_backends == 'true'
-      && (needs.preprocess.outputs.should_run == 'true'
-          || github.event_name == 'pull_request')
-      && (github.event_name != 'pull_request'
-          || github.event.pull_request.user.login != 'dependabot[bot]')
-    continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.preprocess.outputs.container_matrix) }}
-    runs-on: ${{ matrix.runner_labels }}
-    timeout-minutes: 60
-    container:
-      image: ${{ matrix.container_image }}
-      options: ${{ matrix.container_options }}
-      volumes: ${{ matrix.container_volumes }}
-    env:
-      FLAGGEMS_VENDOR: ${{ matrix.platform }}
-      PYTHONPATH: ${{ github.workspace }}/src
-      BACKEND: ${{ matrix.backend }}
-      CI_TARGETS_JSON: ${{ needs.preprocess.outputs.targets }}
-    steps:
-      - name: check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-        continue-on-error: true
-
-      - name: install FlagGems-vllm into the vendor image
-        shell: bash
-        continue-on-error: true
-        env:
-          INSTALL_WITH_SETUP_SH: ${{ matrix.install_with_setup_sh }}
-        run: |
-          set -euo pipefail
-          python3 --version
-          if [[ "${INSTALL_WITH_SETUP_SH}" == "true" ]]; then
-            # The image has no flag-gems. --no-venv keeps its torch, Triton
-            # and vLLM and only adds flag-gems, this repository and the test
-            # dependencies.
-            bash tools/setup.sh --no-venv "${BACKEND}"
-          else
-            # The image already ships a vendor-patched torch/triton/vLLM stack
-            # and flag-gems. Install this repository only, so pip cannot pull
-            # a generic PyPI torch over the vendor build.
-            python3 -m pip install --no-build-isolation --no-deps -e .
-            python3 -m pip install --no-build-isolation pytest einops
-          fi
-
-      - name: check gpu availability
-        shell: bash
-        continue-on-error: true
-        env:
-          GPU_CHECK_SCRIPT: ${{ matrix.gpu_check_script }}
-        run: bash "${GPU_CHECK_SCRIPT}"
-
-      - name: run selected tests
-        shell: bash
-        continue-on-error: true
-        env: ${{ fromJSON(matrix.test_env) }}
-        run: |
-          python3 tools/run_ci_targets.py \
-            --backend "${BACKEND}" \
-            --capabilities .github/backend-capabilities.json
 
   # Gate job: the only check that should be required in branch protection.
   # Individual jobs above are skipped for many PRs (label- and path-gated), so
@@ -425,7 +468,7 @@ jobs:
     if: always()
     needs:
       - preprocess
-      - python-op
+      - triton-test
       - backend-tests
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -434,18 +477,15 @@ jobs:
         shell: bash
         env:
           PREPROCESS_RESULT: ${{ needs.preprocess.result }}
-          NVIDIA_RESULT: ${{ needs.python-op.result }}
-          NON_NVIDIA_RESULT: ${{ needs.backend-tests.result }}
+          TRITON_RESULT: ${{ needs.triton-test.result }}
+          BACKEND_RESULT: ${{ needs.backend-tests.result }}
           SHOULD_RUN: ${{ needs.preprocess.outputs.should_run }}
-          HAS_NON_NVIDIA_BACKENDS: >-
-            ${{ needs.preprocess.outputs.has_non_nvidia_backends }}
+          HAS_BACKENDS: ${{ needs.preprocess.outputs.has_backends }}
+          TRITON_LABELED: >-
+            ${{ github.event_name == 'pull_request'
+                && contains(fromJSON(needs.preprocess.outputs.labels), 'triton-test') }}
           EVENT_NAME: ${{ github.event_name }}
-          NVIDIA_RUN_ALLOWED: >-
-            ${{ github.event_name != 'pull_request'
-                || (github.event.pull_request.user.login != 'dependabot[bot]'
-                    && (github.event.pull_request.head.repo.full_name == github.repository
-                        || contains(fromJSON(needs.preprocess.outputs.labels), 'ci/nvidia'))) }}
-          NON_NVIDIA_RUN_ALLOWED: >-
+          RUN_ALLOWED: >-
             ${{ github.event_name != 'pull_request'
                 || github.event.pull_request.user.login != 'dependabot[bot]' }}
         run: |
@@ -456,14 +496,16 @@ jobs:
             exit 1
           fi
 
-          expect_nvidia=false
-          expect_non_nvidia=false
-          if [[ "${NVIDIA_RUN_ALLOWED}" == "true" && "${SHOULD_RUN}" == "true" ]]; then
-            expect_nvidia=true
-          fi
-          if [[ "${NON_NVIDIA_RUN_ALLOWED}" == "true" && "${HAS_NON_NVIDIA_BACKENDS}" == "true" ]]; then
-            if [[ "${SHOULD_RUN}" == "true" || "${EVENT_NAME}" == "pull_request" ]]; then
-              expect_non_nvidia=true
+          expect_triton=false
+          expect_backends=false
+          if [[ "${RUN_ALLOWED}" == "true" ]]; then
+            if [[ "${SHOULD_RUN}" == "true" || "${TRITON_LABELED}" == "true" ]]; then
+              expect_triton=true
+            fi
+            if [[ "${HAS_BACKENDS}" == "true" ]]; then
+              if [[ "${SHOULD_RUN}" == "true" || "${EVENT_NAME}" == "pull_request" ]]; then
+                expect_backends=true
+              fi
             fi
           fi
 
@@ -481,5 +523,5 @@ jobs:
             fi
           }
 
-          check_lane_result python-op "${expect_nvidia}" "${NVIDIA_RESULT}"
-          check_lane_result backend-tests "${expect_non_nvidia}" "${NON_NVIDIA_RESULT}"
+          check_lane_result triton-test "${expect_triton}" "${TRITON_RESULT}"
+          check_lane_result backend-tests "${expect_backends}" "${BACKEND_RESULT}"

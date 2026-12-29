@@ -146,3 +146,54 @@ def test_bf16_paged_mqa_logits():
         dtypes=[torch.bfloat16],
     )
     bench.run()
+
+
+class MetaxScheduledBf16MqaBenchmark(base.Benchmark):
+    DEFAULT_SHAPE_DESC = "batch_size, capacity, context_len"
+
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [
+            (8, 66560, 4096),
+            (32, 66560, 16384),
+            (64, 66560, 4096),
+            (64, 66560, 65536),
+        ]
+
+    def get_input_iter(self, dtype):
+        for rows, capacity, context in self.shapes:
+            q = torch.randn(rows, 1, 32, HEAD_DIM, device=self.device, dtype=dtype)
+            cache = torch.randn(
+                2048, BLOCK_SIZE, 1, HEAD_DIM, device=self.device, dtype=dtype
+            )
+            weights = torch.rand(rows, 32, device=self.device, dtype=torch.float32)
+            lengths = torch.full(
+                (rows, 1), context, device=self.device, dtype=torch.int32
+            )
+            lengths[::2].sub_(min(255, context))
+            pages = (
+                torch.arange(
+                    rows * _ceil_div(capacity, BLOCK_SIZE),
+                    device=self.device,
+                    dtype=torch.int32,
+                ).reshape(rows, -1)
+                % cache.shape[0]
+            )
+            yield q, cache, weights, lengths, pages, None, capacity, {
+                "clean_logits": True
+            }
+
+
+@pytest.mark.bf16_paged_mqa_logits
+def test_metax_scheduled_bf16_paged_mqa_logits():
+    import flaggems_vllm
+
+    if flaggems_vllm.vendor_name != "metax" or not torch.cuda.is_available():
+        pytest.skip("MetaX C550 is required")
+    if torch.cuda.get_device_name() != "MetaX C550":
+        pytest.skip("MetaX C550 is required")
+    MetaxScheduledBf16MqaBenchmark(
+        op_name="bf16_paged_mqa_logits",
+        torch_op=bf16_paged_mqa_logits,
+        gems_op=flaggems_vllm.bf16_paged_mqa_logits,
+        dtypes=[torch.bfloat16],
+    ).run()

@@ -22,7 +22,7 @@ hand-written ``cann.scope``/``sync_block_*`` schedule. On an idle 950DT
 0.786x and up to 413 TFLOPS (95% of cube peak), max error 1.95e-03.
 
 Distinct from the varlen/paged ``flash_attn_varlen_func`` in
-``_ascend/fused/attention.py``: this is a dense BNSD interface,
+``_ascend/ops/attention.py``: this is a dense BNSD interface,
 ``q[B, Hq, S, D]``, ``k/v[B, Hkv, S, D]``, fp16, ``D in (64, 128)``, ``Hq % Hkv == 0``,
 ``Sq == Skv``.
 

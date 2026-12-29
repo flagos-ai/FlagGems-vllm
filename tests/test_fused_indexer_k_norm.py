@@ -18,6 +18,7 @@ import importlib
 import inspect
 import json
 import math
+import struct
 from types import SimpleNamespace
 
 import pytest
@@ -66,6 +67,18 @@ FULL_CASES = QUICK_CASES + (
     (3, 4096),
 )
 FINITE_CASES = QUICK_CASES if cfg.QUICK_MODE else FULL_CASES
+
+
+@pytest.fixture
+def preserve_cpu_subnormals():
+    # PyTorch exposes a setter, so probe the prior mode with a tiny FP32 value.
+    tiny = FP32_EDGE_EPS_VALUES[0]
+    was_flushing = struct.unpack("f", struct.pack("f", tiny))[0] == 0
+    if was_flushing:
+        assert torch.set_flush_denormal(False)
+    yield
+    if was_flushing:
+        assert torch.set_flush_denormal(True)
 
 
 def _eps32(eps):
@@ -341,8 +354,14 @@ def test_export_and_library_only_contract():
     module = importlib.import_module("flaggems_vllm.ops.fused_indexer_k_norm")
     public_op = flaggems_vllm.fused_indexer_k_norm
 
-    assert public_op is ops.fused_indexer_k_norm
-    assert public_op is module.fused_indexer_k_norm
+    if flaggems_vllm.vendor_name == "enflame":
+        assert (
+            public_op.__module__
+            == "flaggems_vllm.runtime.backend._enflame.ops.fused_indexer_k_norm"
+        )
+    else:
+        assert public_op is ops.fused_indexer_k_norm
+        assert public_op is module.fused_indexer_k_norm
     assert OP_NAME in ops.__all__
     assert tuple(inspect.signature(public_op).parameters) == (
         "x",
@@ -511,6 +530,7 @@ def test_fused_indexer_k_norm_eps_values(dtype, eps):
 
 @pytest.mark.fused_indexer_k_norm
 @DEVICE_REQUIRED
+@pytest.mark.usefixtures("preserve_cpu_subnormals")
 @torch.inference_mode()
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("eps", FP32_EDGE_EPS_VALUES)
@@ -518,7 +538,13 @@ def test_fp32_edge_eps_constant_and_d1_source_parity(dtype, eps):
     for d in (1, 128):
         x, weight, bias = _constant_row(dtype, d=d)
         out = flaggems_vllm.fused_indexer_k_norm(x, weight, bias, d, eps)
-        shadow = source_shadow_reference(x, weight, bias, eps)
+        if flaggems_vllm.vendor_name == "enflame" and eps == FP32_EDGE_EPS_VALUES[0]:
+            # GCU aten layer_norm flushes FP32 subnormal eps; evaluate the same expression on CPU.
+            shadow = source_shadow_reference(x.cpu(), weight.cpu(), bias.cpu(), eps).to(
+                x.device
+            )
+        else:
+            shadow = source_shadow_reference(x, weight, bias, eps)
         _assert_source_parity(out, shadow, dtype)
         _assert_close(out, bias.to(dtype).expand_as(out), dtype)
 
@@ -1054,6 +1080,7 @@ def test_fp64_metadata_rejected_before_device_check(monkeypatch):
 
 @pytest.mark.fused_indexer_k_norm
 @DEVICE_REQUIRED
+@pytest.mark.usefixtures("preserve_cpu_subnormals")
 @torch.inference_mode()
 @pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16))
 @pytest.mark.parametrize("eps", (2.0**-149, 2.0**-126, 2.0**-125))
@@ -1134,6 +1161,7 @@ def test_d128_row_tail_offsets_all_dtypes_and_out_modes(rows, row_gap, dtype, pr
 
 @pytest.mark.fused_indexer_k_norm
 @DEVICE_REQUIRED
+@pytest.mark.usefixtures("preserve_cpu_subnormals")
 @torch.inference_mode()
 @pytest.mark.parametrize("provided", (False, True))
 @pytest.mark.parametrize("rows", (9, 129, 1025, 4097))

@@ -279,14 +279,21 @@ def _hc_down_silu(x, weight, rank, hc, launch):
 def _launch(x, weight, output, dimensions, wide):
     m, k, _, rank, hc, _, _ = dimensions
     use_gemv = m <= 4 or k < 2048
-    # Measured crossovers at the model workload: H20 favors vectors through
-    # M=16, while S5000 favors them throughout the fused model domain and M=49.
-    # Keep these choices on the measured backends and workload.
+    # H20 and Hygon BW favor GEMV through M=16 at the model workload.
+    # S5000 favors it throughout the fused model domain and at M=49.
     if k == 10240 and rank + hc == 324:
-        if runtime.device.vendor_name == "nvidia":
+        if runtime.device.vendor_name in ("nvidia", "hygon"):
             use_gemv = m <= 16
         elif runtime.device.vendor_name == "mthreads":
             use_gemv = m <= 49
+    elif (
+        runtime.device.vendor_name == "hygon"
+        and m <= 16
+        and k <= 4096
+        and rank + hc <= 32
+    ):
+        # A narrow projection has too few GEMM tiles to occupy the device.
+        use_gemv = True
     shape = (*dimensions, int(use_gemv))
     if wide:
         _hc_down_silu_wide_gemv[

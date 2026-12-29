@@ -29,6 +29,8 @@ torch_device_fn = flaggems_vllm.runtime.torch_device_fn
 SUPPORTED_VENDORS = frozenset(
     {"nvidia", "mthreads", "hygon", "metax", "thead", "ascend"}
 )
+if flaggems_vllm.vendor_name == "enflame":
+    SUPPORTED_VENDORS = SUPPORTED_VENDORS | frozenset({"enflame"})
 
 OP_NAME = "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert"
 VENDOR = flaggems_vllm.vendor_name
@@ -118,7 +120,7 @@ def _resolve_gems_op():
     global _GEMS_OP_ERROR
     try:
         module = importlib.import_module(
-            f"flaggems_vllm.runtime.backend._{VENDOR}.fused.{OP_NAME}"
+            f"flaggems_vllm.runtime.backend._{VENDOR}.ops.{OP_NAME}"
         )
     except ModuleNotFoundError:
         try:

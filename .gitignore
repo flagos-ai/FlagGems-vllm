@@ -24,6 +24,7 @@ dist/
 # An auxiliary product of unittests
 /*.json
 tests/*.json
+logs/
 
 # Executables
 *.swf

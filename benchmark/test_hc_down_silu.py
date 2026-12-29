@@ -6,11 +6,14 @@ import math
 from pathlib import Path
 
 import pytest
+import triton
 
 import flaggems_vllm as gems
 from baseline import hc_down_silu as workload
 from benchmark.base import Benchmark
 from benchmark.conftest import Config, update_result
+from benchmark.consts import BenchMode, _chip_matches
+from flaggems_vllm.runtime import torch_device_fn
 from tests.test_hc_down_silu import assert_result, reference
 
 
@@ -32,10 +35,19 @@ class HCDownSiluBenchmark(Benchmark):
     def run(self):
         data = Config.base_data
         entry = (data or {}).get(self.op_name, {})
+        self.offline_miss = None
+        if gems.vendor_name == "ascend" and entry:
+            device = torch_device_fn.get_device_name()
+            chips = data.get("_scaling_factors", {}).get("chips", [])
+            if not any(
+                c["vendor"] == "ascend" and _chip_matches(c["chip"], device)
+                for c in chips
+            ):
+                self.offline_miss = f"no Ascend scaling factor for {device}"
         # The first tensor shape is identical for dense and row-padded inputs.
         # Give the base class one variant per full collector key.
         with pytest.MonkeyPatch.context() as patch:
-            if Config.user_desired_metrics == ["latency"]:
+            if self.offline_miss or Config.user_desired_metrics == ["latency"]:
                 patch.setattr(Config, "base_data", None)
             elif "shapes" in entry and "variants" not in entry:
                 variants = {
@@ -73,6 +85,8 @@ class HCDownSiluBenchmark(Benchmark):
                 native_reason=reason or workload.unsupported_reason(binding, dtype),
                 native_status="N/A",
             )
+            if self.offline_miss:
+                self.detail["offline_baseline_skip_reason"] = self.offline_miss
             yield (*args, kwargs)
             if self.detail["native_reason"]:
                 misses.append(
@@ -101,9 +115,25 @@ class HCDownSiluBenchmark(Benchmark):
             op = self.native
         try:
             assert_result(op(*args, **kwargs), self.expected, *args)
-            latency = super().get_latency(op, *args, **kwargs)
-            # The NPU profiler reports zero device time when M=0 launches no kernel.
-            invalid_zero = latency == 0 and (is_native or args[0].shape[0] != 0)
+            use_events = (
+                gems.vendor_name == "ascend"
+                and Config.mode == BenchMode.KERNEL
+                and args[0].shape[0] == 0
+            )
+            if use_events:
+                # No device kernels are launched. Measure the public call between
+                # device events with the non-mutating H800 collector's protocol.
+                latency = triton.testing.do_bench(
+                    lambda: op(*args, **kwargs),
+                    warmup=25,
+                    rep=100,
+                    return_mode="median",
+                )
+            else:
+                latency = super().get_latency(op, *args, **kwargs)
+            invalid_zero = latency == 0 and (
+                use_events or is_native or args[0].shape[0] != 0
+            )
             if not math.isfinite(latency) or latency < 0 or invalid_zero:
                 raise ValueError(f"invalid latency: {latency!r}")
         except Exception as exc:

@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import warnings
+
 import pytest
 import torch
 
@@ -54,6 +56,18 @@ class IndexerWeightScaleBenchmark(ParallelBenchmarkMixin, base.GenericBenchmark)
     reason="backend has no indexer weight scaling",
 )
 def test_fused_indexer_weight_scale(native_weight_scale):
+    if (
+        flaggems_vllm.vendor_name == "metax"
+        and native_weight_scale is indexer_tests._reference_weight_scale
+    ):
+        warnings.warn(
+            "MetaX vLLM has no glm5next indexer. Using the torch.compile "
+            "reference expression as the benchmark baseline.",
+            stacklevel=2,
+        )
+        native_weight_scale = torch.compile(
+            native_weight_scale, dynamic=True, fullgraph=True
+        )
     bench = IndexerWeightScaleBenchmark(
         op_name="fused_indexer_weight_scale",
         torch_op=native_weight_scale,

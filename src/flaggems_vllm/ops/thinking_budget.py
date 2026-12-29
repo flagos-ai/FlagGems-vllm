@@ -35,7 +35,8 @@ def _use_tle(device):
         return False
     if runtime.torch_device_fn.get_device_capability(device) != (9, 0):
         return False
-    return tle_api.is_tle_supported("gpu.set_layout")
+    is_tle_supported = getattr(tle_api, "is_tle_supported", None)
+    return callable(is_tle_supported) and bool(is_tle_supported("gpu.set_layout"))
 
 
 @triton.jit
@@ -49,12 +50,12 @@ def _load_effective_token(
     pos,
 ):
     if pos < total_len:
-        return tl.load(all_token_ids_ptr + req_state_idx * all_token_ids_stride + pos)
-    # In decode/spec-decode, input_ids at local position 0 is the already
-    # committed last sampled token. Effective draft-prefix positions start at
-    # local position 1.
-    input_pos = cur_req_first_pos + pos - total_len + 1
-    return tl.load(input_ids_ptr + input_pos)
+        token = tl.load(all_token_ids_ptr + req_state_idx * all_token_ids_stride + pos)
+    else:
+        # Draft-prefix position 1 follows the repeated last committed token.
+        input_pos = cur_req_first_pos + pos - total_len + 1
+        token = tl.load(input_ids_ptr + input_pos)
+    return token
 
 
 @triton.jit

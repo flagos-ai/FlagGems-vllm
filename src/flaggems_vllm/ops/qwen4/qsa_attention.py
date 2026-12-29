@@ -27,11 +27,14 @@ def qsa_sparse_triton_launch_config(
 ) -> tuple[int, int, int]:
     """Return the measured sparse-QSA config, guarded by GPU architecture.
 
-    ``(64, 8, 3)`` is validated on SM90 H100/H200 shapes.  Every other
-    NVIDIA architecture and every non-NVIDIA accelerator keeps the original
-    conservative Triton configuration until it has its own benchmark.
+    ``(64, 8, 3)`` is validated on SM90 H100/H200 shapes and ``(32, 4, 2)``
+    on T-Head PPU-ZW810E.  Every other NVIDIA architecture and every
+    non-NVIDIA accelerator keeps the original conservative Triton
+    configuration until it has its own benchmark.
     """
 
+    if runtime_device.vendor_name == "thead":
+        return 32, 4, 2
     if runtime_device.vendor_name != "nvidia" or device.type != "cuda":
         return 16, 4, 2
     try:
@@ -43,7 +46,12 @@ def qsa_sparse_triton_launch_config(
     return 16, 4, 2
 
 
-def qsa_sparse_pipeline_launch(num_stages: int) -> dict:
+# Largest SPLIT_TOPK (tokens per split) of the split kernel for which a T-Head
+# PPU keeps the merged token-id loads; see qsa_sparse_pipeline_launch().
+_QSA_PPU_SPLIT_MERGE_MAX_TOKENS = 128
+
+
+def qsa_sparse_pipeline_launch(num_stages: int, split_topk: int | None = None) -> dict:
     """Launch options of the sparse-QSA kernels for the FlagTree pipeliner.
 
     The token ids of the top-k loop are read in three layouts and only one copy
@@ -51,7 +59,22 @@ def qsa_sparse_pipeline_launch(num_stages: int) -> dict:
     (``pipeline_merge_loads="any"``) removes two global reads per iteration
     (measured on H20, B 1-256, top-k 256/2048). Only the measured
     configuration (``num_stages == 3``) is changed.
+
+    A T-Head PPU runs this kernel at ``num_stages == 2`` and the merge pays for
+    itself there as well: on PPU-ZW810E the single-CTA kernel is 7.5-16.3%
+    faster on every measured shape, and the split kernel is 30-47% faster at
+    top-k 513 (split_topk 65). A long split loop (split_topk 257, top-k 2051)
+    loses 4-7% when 1-8 rows leave the device latency-bound, so the split
+    kernel keeps the compiler default past ``split_topk`` 128. ``split_topk``
+    is ``None`` for the single-CTA kernel.
     """
+    if runtime_device.vendor_name == "thead":
+        if split_topk is not None and split_topk > _QSA_PPU_SPLIT_MERGE_MAX_TOKENS:
+            return dict(num_stages=num_stages)
+        return dict(
+            num_stages=num_stages,
+            **pipeline_options(pipeline_merge_loads="any"),
+        )
     if num_stages == 3:
         options = pipeline_options(pipeline_merge_loads="any")
         if options:
@@ -138,6 +161,7 @@ def _qsa_sparse_paged_gqa_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
     APPLY_GATE: tl.constexpr,
+    SKIP_EMPTY_TILES: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
@@ -176,48 +200,54 @@ def _qsa_sparse_paged_gqa_kernel(
             & (logical_token >= 0)
             & (logical_page < PAGE_TABLE_WIDTH)
         )
-        physical_page = tl.load(
-            block_table_ptr
-            + tl.minimum(tl.maximum(request, 0), num_requests - 1) * stride_table_req
-            + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1) * stride_table_page,
-            mask=valid,
-            other=-1,
-        )
-        valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
-        # physical_page * block stride can overflow int32 for large caches.
-        safe_page = tl.maximum(physical_page, 0).to(tl.int64)
-        keys = tl.load(
-            k_cache_ptr
-            + safe_page[None, :] * stride_k_block
-            + page_offset[None, :] * stride_k_token
-            + kv_head * stride_k_head
-            + dim_offsets[:, None] * stride_k_dim,
-            mask=(dim_offsets[:, None] < HEAD_DIM) & valid[None, :],
-            other=0.0,
-        )
-        values = tl.load(
-            v_cache_ptr
-            + safe_page[:, None] * stride_v_block
-            + page_offset[:, None] * stride_v_token
-            + kv_head * stride_v_head
-            + dim_offsets[None, :] * stride_v_dim,
-            mask=valid[:, None] & (dim_offsets[None, :] < HEAD_DIM),
-            other=0.0,
-        )
-        scores = tl.dot(query, keys)
-        scores = tl.where(valid[None, :], scores, -1.0e20)
-        next_max = tl.maximum(max_value, tl.max(scores, axis=1))
-        alpha = tl.math.exp2(max_value - next_max)
-        probabilities = tl.where(
-            valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
-        )
-        accumulator = tl.dot(
-            probabilities.to(values.dtype),
-            values,
-            acc=accumulator * alpha[:, None],
-        )
-        normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
-        max_value = next_max
+        # Rows shorter than the indexer budget leave whole tiles unselected.
+        # Those contribute nothing to the softmax, so skipping them avoids the
+        # page lookup, both cache reads and both dots. The test costs a reduce
+        # per tile, so the host enables it only when such tiles can exist.
+        if (not SKIP_EMPTY_TILES) or tl.sum(valid.to(tl.int32)) > 0:
+            physical_page = tl.load(
+                block_table_ptr
+                + tl.minimum(tl.maximum(request, 0), num_requests - 1)
+                * stride_table_req
+                + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1) * stride_table_page,
+                mask=valid,
+                other=-1,
+            )
+            valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
+            # physical_page * block stride can overflow int32 for large caches.
+            safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+            keys = tl.load(
+                k_cache_ptr
+                + safe_page[None, :] * stride_k_block
+                + page_offset[None, :] * stride_k_token
+                + kv_head * stride_k_head
+                + dim_offsets[:, None] * stride_k_dim,
+                mask=(dim_offsets[:, None] < HEAD_DIM) & valid[None, :],
+                other=0.0,
+            )
+            values = tl.load(
+                v_cache_ptr
+                + safe_page[:, None] * stride_v_block
+                + page_offset[:, None] * stride_v_token
+                + kv_head * stride_v_head
+                + dim_offsets[None, :] * stride_v_dim,
+                mask=valid[:, None] & (dim_offsets[None, :] < HEAD_DIM),
+                other=0.0,
+            )
+            scores = tl.dot(query, keys)
+            scores = tl.where(valid[None, :], scores, -1.0e20)
+            next_max = tl.maximum(max_value, tl.max(scores, axis=1))
+            alpha = tl.math.exp2(max_value - next_max)
+            probabilities = tl.where(
+                valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
+            )
+            accumulator = tl.dot(
+                probabilities.to(values.dtype),
+                values,
+                acc=accumulator * alpha[:, None],
+            )
+            normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
+            max_value = next_max
 
     output = tl.where(
         normalizer[:, None] > 0,
@@ -305,6 +335,7 @@ def _qsa_sparse_paged_gqa_split_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    SKIP_EMPTY_TILES: tl.constexpr,
 ) -> None:
     """Compute one contiguous TopK split into FP32 partials.
 
@@ -355,49 +386,51 @@ def _qsa_sparse_paged_gqa_split_kernel(
             & (logical_token >= 0)
             & (logical_page < PAGE_TABLE_WIDTH)
         )
-        safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
-        safe_logical_page = tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1)
-        physical_page = tl.load(
-            block_table_ptr
-            + safe_request * stride_table_req
-            + safe_logical_page * stride_table_page,
-            mask=valid,
-            other=-1,
-        )
-        valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
-        safe_page = tl.maximum(physical_page, 0).to(tl.int64)
-        keys = tl.load(
-            k_cache_ptr
-            + safe_page[None, :] * stride_k_block
-            + page_offset[None, :] * stride_k_token
-            + kv_head * stride_k_head
-            + dim_offsets[:, None] * stride_k_dim,
-            mask=(dim_offsets[:, None] < HEAD_DIM) & valid[None, :],
-            other=0.0,
-        )
-        values = tl.load(
-            v_cache_ptr
-            + safe_page[:, None] * stride_v_block
-            + page_offset[:, None] * stride_v_token
-            + kv_head * stride_v_head
-            + dim_offsets[None, :] * stride_v_dim,
-            mask=valid[:, None] & (dim_offsets[None, :] < HEAD_DIM),
-            other=0.0,
-        )
-        scores = tl.dot(query, keys)
-        scores = tl.where(valid[None, :], scores, -1.0e20)
-        next_max = tl.maximum(max_value, tl.max(scores, axis=1))
-        alpha = tl.math.exp2(max_value - next_max)
-        probabilities = tl.where(
-            valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
-        )
-        accumulator = tl.dot(
-            probabilities.to(values.dtype),
-            values,
-            acc=accumulator * alpha[:, None],
-        )
-        normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
-        max_value = next_max
+        # Skip tiles that hold no selection; see the single-CTA kernel.
+        if (not SKIP_EMPTY_TILES) or tl.sum(valid.to(tl.int32)) > 0:
+            safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+            safe_logical_page = tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1)
+            physical_page = tl.load(
+                block_table_ptr
+                + safe_request * stride_table_req
+                + safe_logical_page * stride_table_page,
+                mask=valid,
+                other=-1,
+            )
+            valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
+            safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+            keys = tl.load(
+                k_cache_ptr
+                + safe_page[None, :] * stride_k_block
+                + page_offset[None, :] * stride_k_token
+                + kv_head * stride_k_head
+                + dim_offsets[:, None] * stride_k_dim,
+                mask=(dim_offsets[:, None] < HEAD_DIM) & valid[None, :],
+                other=0.0,
+            )
+            values = tl.load(
+                v_cache_ptr
+                + safe_page[:, None] * stride_v_block
+                + page_offset[:, None] * stride_v_token
+                + kv_head * stride_v_head
+                + dim_offsets[None, :] * stride_v_dim,
+                mask=valid[:, None] & (dim_offsets[None, :] < HEAD_DIM),
+                other=0.0,
+            )
+            scores = tl.dot(query, keys)
+            scores = tl.where(valid[None, :], scores, -1.0e20)
+            next_max = tl.maximum(max_value, tl.max(scores, axis=1))
+            alpha = tl.math.exp2(max_value - next_max)
+            probabilities = tl.where(
+                valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
+            )
+            accumulator = tl.dot(
+                probabilities.to(values.dtype),
+                values,
+                acc=accumulator * alpha[:, None],
+            )
+            normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
+            max_value = next_max
 
     query_heads = first_head + head_offsets
     max_offsets = (
@@ -519,6 +552,22 @@ def _qsa_sparse_paged_gqa_split_reduce_kernel(
     )
 
 
+def _qsa_skip_empty_tiles(
+    logical_indices: torch.Tensor,
+    k_cache: torch.Tensor,
+    block_table: torch.Tensor,
+) -> bool:
+    """Whether the selection array can hold tiles with no valid token.
+
+    The indexer sizes that array from its token budget, so a request whose KV
+    capacity falls short of the array width leaves trailing columns unset. The
+    per-tile test that skips them costs a reduce, which does not pay back once
+    the cache can fill every column, so gate it on the shapes already at hand.
+    """
+    capacity = block_table.shape[1] * k_cache.shape[1]
+    return capacity < logical_indices.shape[1]
+
+
 def _qsa_sparse_paged_attention_split(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -612,8 +661,9 @@ def _qsa_sparse_paged_attention_split(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_D=block_d,
+        SKIP_EMPTY_TILES=_qsa_skip_empty_tiles(logical_indices, k_cache, block_table),
         num_warps=num_warps,
-        **qsa_sparse_pipeline_launch(num_stages),
+        **qsa_sparse_pipeline_launch(num_stages, split_topk=split_topk),
     )
     _qsa_sparse_paged_gqa_split_reduce_kernel[(q.shape[0], q.shape[1])](
         partial_output,
@@ -768,6 +818,7 @@ def _qsa_sparse_paged_attention(
         BLOCK_N=block_n,
         BLOCK_D=block_d,
         APPLY_GATE=gate is not None,
+        SKIP_EMPTY_TILES=_qsa_skip_empty_tiles(logical_indices, k_cache, block_table),
         num_warps=num_warps,
         **qsa_sparse_pipeline_launch(num_stages),
     )

@@ -40,8 +40,20 @@ def CHECK_DEVICE(x):
     assert x.device.type == flaggems_vllm.device
 
 
+def _paged_kv_load(block_k, num_ctas, num_sms):
+    """CTAs per SM of the paged K/V loop, weighted by the K/V tile size.
+
+    A head_dim of 128 counts once. Both backend rules below split on the same
+    value of this quantity, so they share the expression.
+    """
+    return num_ctas * max(block_k, 64) / 128 / max(num_sms, 1)
+
+
 def paged_kv_num_stages(num_stages, block_m, block_k, num_ctas, num_sms, kv_iters):
     """Prefetch depth of the paged K/V loop of flash_varlen_fwd_kernel.
+
+    This is the rule for backends other than a T-Head PPU; use
+    paged_kv_pipeline_config() to select the rule of the running backend.
 
     Few resident CTAs per SM leave the loop latency-bound, so a deeper prefetch
     (5 stages) wins; many CTAs per SM are better served by occupancy (2 stages).
@@ -56,7 +68,7 @@ def paged_kv_num_stages(num_stages, block_m, block_k, num_ctas, num_sms, kv_iter
     two, and with a head_dim above 128 they leave one CTA per SM, so past
     ``load`` 2 the launch takes another wave (0.6-0.8x).
     """
-    load = num_ctas * max(block_k, 64) / 128 / max(num_sms, 1)
+    load = _paged_kv_load(block_k, num_ctas, num_sms)
     if block_m <= 32:
         deep = kv_iters >= 16 and load <= (2.0 if block_k > 128 else 2.5)
         return 5 if deep else 2
@@ -65,6 +77,53 @@ def paged_kv_num_stages(num_stages, block_m, block_k, num_ctas, num_sms, kv_iter
     if block_m == 64 or load <= 2.5:
         return 5
     return num_stages
+
+
+def _paged_kv_pipeline_thead(num_stages, block_m, block_k, num_ctas, num_sms):
+    """The same decision for a T-Head PPU, which wants different values.
+
+    A latency-bound loop (few resident CTAs) gains from reading the page ids
+    synchronously and leaving the whole prefetch depth to the K/V rows, while a
+    loop with enough CTAs per SM prefers a 2-stage prefetch. Deepening the
+    prefetch past 3 does not pay here, and 5 stages run out of shared memory on
+    the small tiles, hence the cap. Thresholds measured on PPU-ZW810E over the
+    recorded launches of flash_varlen_fwd_kernel (head_dim 256, page 256); the
+    2.5 boundary is the one of the rule above, which separates the measured
+    groups. The tiles and the head_dim that were not measured keep the stage
+    count of their heuristic entry instead of the depth tuned on H20.
+
+    A prefill tile (``block_m > 32``) with a head_dim up to 128 reads the page
+    ids synchronously and leaves the whole prefetch depth to the K/V rows, as
+    the small decode tiles do (measured on PPU-ZW810E, head_dim 128, page 16:
+    q 512 / kv 512 is 10.5-12.8% faster). Larger head_dim prefill tiles keep
+    the heuristic entry: at head_dim 256 the same option slows them down by
+    24-37%.
+    """
+    if block_m > 32:
+        if block_k <= 128:
+            return pipeline_options(pipeline_index_prefetch=False)
+        return {}
+    if _paged_kv_load(block_k, num_ctas, num_sms) <= 2.5:
+        return {
+            "num_stages": min(num_stages, 3),
+            **pipeline_options(pipeline_index_prefetch=False),
+        }
+    return {"num_stages": 2}
+
+
+def paged_kv_pipeline_config(num_stages, block_m, block_k, num_ctas, num_sms, kv_iters):
+    """Pipelining of the paged K/V loop as launch keywords, per backend.
+
+    The T-Head rule does not take ``kv_iters``: its stage count is capped by the
+    shared-memory budget of the small tiles rather than by the loop length.
+    """
+    if flaggems_vllm.vendor_name == "thead":
+        return _paged_kv_pipeline_thead(num_stages, block_m, block_k, num_ctas, num_sms)
+    return {
+        "num_stages": paged_kv_num_stages(
+            num_stages, block_m, block_k, num_ctas, num_sms, kv_iters
+        )
+    }
 
 
 def heuristic_pipeline_options(cfg, args):
@@ -316,6 +375,7 @@ def mha_varlan_fwd(
     num_splits=0,
 ):
     is_metax = runtime.device.vendor_name == "metax"
+    is_ascend = runtime.device.vendor_name == "ascend"
     if is_metax:
         if p_dropout != 0 or return_softmax:
             raise NotImplementedError(
@@ -329,6 +389,17 @@ def mha_varlan_fwd(
             fill_tensor,
             reshape_view_or_copy,
             view_tensor,
+        )
+    elif is_ascend:
+        if p_dropout != 0 or return_softmax:
+            raise NotImplementedError(
+                "Ascend varlen attention supports inference without dropout"
+            )
+        from flaggems_vllm.runtime.backend._ascend.ops.flash_attention import (
+            launch_attention as launch_ascend_attention,
+        )
+        from flaggems_vllm.runtime.backend._ascend.ops.flash_attention.common import (
+            fill_tensor,
         )
     elif num_splits > 0:
         raise RuntimeError("num_splits > 0 is not implemented in GEMS.")
@@ -348,8 +419,11 @@ def mha_varlan_fwd(
     assert cu_seqlens_q.dtype == torch.int32
     assert cu_seqlens_q.is_contiguous()
 
-    assert cu_seqlens_k.dtype == torch.int32
-    assert cu_seqlens_k.is_contiguous()
+    if not is_ascend or cu_seqlens_k is not None:
+        assert cu_seqlens_k.dtype == torch.int32
+        assert cu_seqlens_k.is_contiguous()
+    else:
+        assert seqused_k is not None
 
     is_paged = page_table is not None
     if not is_paged:
@@ -372,7 +446,8 @@ def mha_varlan_fwd(
 
     assert k.size() == v.size()
     assert cu_seqlens_q.size() == (batch_size + 1,)
-    assert cu_seqlens_k.size() == (batch_size + 1,)
+    if cu_seqlens_k is not None:
+        assert cu_seqlens_k.size() == (batch_size + 1,)
 
     # Check output shape
     if out is not None:
@@ -393,8 +468,12 @@ def mha_varlan_fwd(
     # check disable swa
     if window_size_left >= max_seqlen_k:
         window_size_left = -1
-    if window_size_right >= (max_seqlen_q if is_metax else max_seqlen_k):
-        window_size_right = -1
+    if is_ascend:
+        if window_size_right >= max_seqlen_q:
+            window_size_right = -1
+    else:
+        if window_size_right >= (max_seqlen_q if is_metax else max_seqlen_k):
+            window_size_right = -1
 
     is_local = window_size_left >= 0
     if is_metax:
@@ -404,6 +483,34 @@ def mha_varlan_fwd(
                 window_size_left = max_seqlen_k
             if window_size_right < 0:
                 window_size_right = max_seqlen_q
+    elif is_ascend:
+        is_local = is_local or (window_size_right >= 0 and not is_causal)
+        if is_local:
+            if window_size_left < 0:
+                window_size_left = max_seqlen_k
+            if window_size_right < 0:
+                window_size_right = max_seqlen_q
+
+    if (
+        is_metax
+        and is_paged
+        and max_seqlen_q == max_seqlen_k == 1
+        and num_splits == 0
+        and seqused_k is not None
+        and alibi_slopes is None
+        and leftpad_k is None
+        and not is_local
+        and softcap <= 0
+    ):
+        from flaggems_vllm.runtime.backend._metax.ops.flash_attention.splitkv import (
+            try_page32_single_kv_decode,
+        )
+
+        result = try_page32_single_kv_decode(
+            q, k, v, out, seqused_k, page_table, batch_size, softmax_scale
+        )
+        if result is not None:
+            return result
 
     # Optimize all single-query sequences by swapping the query-group and sequence dimensions
     seqlenq_ngroups_swapped = (
@@ -415,6 +522,8 @@ def mha_varlan_fwd(
         and window_size_right < 0
         and p_dropout == 0
     )
+    if is_ascend:
+        seqlenq_ngroups_swapped = False
     q_groups = num_heads // num_heads_k
     if seqlenq_ngroups_swapped:
         logger.debug("Swapping query groups and sequence dimensions")
@@ -524,7 +633,11 @@ def mha_varlan_fwd(
             )
         else:
             is_dropout = False
-            philox_args = torch.empty((2,), dtype=torch.int64, device=q_device)
+            philox_args = (
+                None
+                if is_ascend
+                else torch.empty((2,), dtype=torch.int64, device=q_device)
+            )
 
         p_dropout = 1 - p_dropout
         p_dropout_in_uint8_t = math.floor(p_dropout * 255.0)
@@ -537,10 +650,13 @@ def mha_varlan_fwd(
                 device=q_device,
             )
         else:
-            p = torch.empty((), device=q_device)
+            p = None if is_ascend else torch.empty((), device=q_device)
 
         if zero_tensors:
             if is_metax:
+                fill_tensor(out, 0.0)
+                fill_tensor(lse, float("-inf"))
+            elif is_ascend:
                 fill_tensor(out, 0.0)
                 fill_tensor(lse, float("-inf"))
             else:
@@ -617,6 +733,8 @@ def mha_varlan_fwd(
 
         if is_metax:
             launch_attention(params, num_splits=num_splits)
+        elif is_ascend:
+            launch_ascend_attention(params, num_splits=num_splits)
         else:
             if flaggems_vllm.vendor_name == "iluvatar":
                 params.k_ptr = k.view(k.shape[0], k.shape[1], -1)
@@ -660,15 +778,17 @@ def mha_varlan_fwd(
                 "num_stages": 1 if not is_paged else cfg["num_stages"](args),
             }
             if is_paged and pipeline_options(pipeline_merge_loads="all"):
-                cfg_params["num_stages"] = paged_kv_num_stages(
-                    cfg_params["num_stages"],
-                    cfg_params["BLOCK_M"],
-                    cfg_params["BLOCK_K"],
-                    triton.cdiv(max_seqlen_q, cfg_params["BLOCK_M"])
-                    * batch_size
-                    * num_heads,
-                    num_sms,
-                    triton.cdiv(max_seqlen_k, cfg_params["BLOCK_N"]),
+                cfg_params.update(
+                    paged_kv_pipeline_config(
+                        cfg_params["num_stages"],
+                        cfg_params["BLOCK_M"],
+                        cfg_params["BLOCK_K"],
+                        triton.cdiv(max_seqlen_q, cfg_params["BLOCK_M"])
+                        * batch_size
+                        * num_heads,
+                        num_sms,
+                        triton.cdiv(max_seqlen_k, cfg_params["BLOCK_N"]),
+                    )
                 )
             cfg_params.update(heuristic_pipeline_options(cfg, args))
 
@@ -710,7 +830,9 @@ def mha_varlan_fwd(
                     out = out.reshape(batch_size, num_heads_k * max_seqlen_q, head_size)
                 lse = lse.reshape(num_heads_k, batch_size, max_seqlen_q)
                 lse = lse.reshape(num_heads_k * max_seqlen_q, batch_size)
-        unused = torch.empty((), dtype=torch.int64, device=q_device)
+        unused = (
+            None if is_ascend else torch.empty((), dtype=torch.int64, device=q_device)
+        )
     return out, q, k, v, lse, philox_args, unused, p
 
 
@@ -1045,17 +1167,26 @@ def mha_varlan_fwd_opt(
             "num_stages": 1 if not is_paged else cfg["num_stages"](args),
         }
         if is_paged and pipeline_options(pipeline_merge_loads="all"):
-            cfg_params["num_stages"] = paged_kv_num_stages(
-                cfg_params["num_stages"],
-                cfg_params["BLOCK_M"],
-                cfg_params["BLOCK_K"],
-                triton.cdiv(max_seqlen_q, cfg_params["BLOCK_M"])
-                * batch_size
-                * num_heads,
-                num_sms,
-                triton.cdiv(max_seqlen_k, cfg_params["BLOCK_N"]),
+            cfg_params.update(
+                paged_kv_pipeline_config(
+                    cfg_params["num_stages"],
+                    cfg_params["BLOCK_M"],
+                    cfg_params["BLOCK_K"],
+                    triton.cdiv(max_seqlen_q, cfg_params["BLOCK_M"])
+                    * batch_size
+                    * num_heads,
+                    num_sms,
+                    triton.cdiv(max_seqlen_k, cfg_params["BLOCK_N"]),
+                )
             )
 
+        # D192 also pads to 256. A 64-row tile exceeds the 910B unified buffer.
+        if (
+            flaggems_vllm.vendor_name == "ascend"
+            and is_paged
+            and head_size in (192, 256)
+        ):
+            cfg_params["BLOCK_M"] = min(cfg_params["BLOCK_M"], 32)
         cfg_params.update(heuristic_pipeline_options(cfg, args))
 
         logger.debug("Running flash_varlen_fwd_kernel with config: %s", cfg_params)

@@ -17,6 +17,7 @@ from flaggems_vllm.utils import libentry, libtuner
 logger = logging.getLogger(__name__)
 
 _STORAGE_TYPES = {1: tl.int8, 2: tl.int16, 4: tl.int32, 8: tl.int64}
+_ASCEND_STORAGE_TYPES = {1: torch.int8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
 # Keep these values in the tuning key, without generating Ascend binaries for
 # incidental scalar divisibility/one-value specializations.
 _DYNAMIC_INDEX_DIMS = (
@@ -27,7 +28,7 @@ _DYNAMIC_INDEX_DIMS = (
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("pad_indexer_heads"),
-    key=["T", "H", "PAD", "TAIL", "ITEMSIZE", "CONTIGUOUS"],
+    key=["T", "H", "PAD", "TAIL", "ITEMSIZE", "CONTIGUOUS", "GRID_LIMIT"],
 )
 @triton.jit(do_not_specialize=_DYNAMIC_INDEX_DIMS)
 def _pad_indexer_heads_kernel(
@@ -40,6 +41,7 @@ def _pad_indexer_heads_kernel(
     ITEMSIZE: tl.constexpr,
     CONTIGUOUS: tl.constexpr,
     LAYOUT: tl.constexpr,
+    GRID_LIMIT: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     SHAPE: tl.constexpr = LAYOUT[0]
@@ -47,43 +49,53 @@ def _pad_indexer_heads_kernel(
     UNITS: tl.constexpr = LAYOUT[2]
     STATIC_HEADS: tl.constexpr = LAYOUT[3]
     HAS_INPUT: tl.constexpr = LAYOUT[4]
-    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     width = TAIL * UNITS
-    heads = STATIC_HEADS if STATIC_HEADS else H + PAD
-    head = i // width % heads
-    token = i // (width * heads)
-    tail = i % width
-    if CONTIGUOUS:
-        source = (token * H + head) * width + tail
+    pid = tl.program_id(0).to(tl.int64)
+    if GRID_LIMIT:
+        heads = H.to(tl.int64) + PAD
+        real_width = H.to(tl.int64) * width
+        total = T.to(tl.int64) * heads * width
+        # The caller bounds the launch grid. Each program owns tiles separated
+        # by that grid size, including the final partial tile.
+        programs = tl.num_programs(0)
+        steps = tl.cdiv(tl.cdiv(total, BLOCK) - pid, programs)
     else:
-        source = (token * STRIDES[0] + head * STRIDES[1]) * UNITS
-        source += tail % UNITS
-        remaining = tail // UNITS
-        for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
-            source += remaining % SHAPE[axis] * STRIDES[axis + 2] * UNITS
-            remaining //= SHAPE[axis]
-    valid = i < T * heads * width
-    # X/Y have integer pointer types: no FP8 conversion or float canonicalization.
-    # Bound the flattened source-head span, rather than the head coordinate.
-    # FlagTree AABS otherwise mistakes H for the flat tile's extent and shrinks
-    # a 1024-element copy tile to 16 elements for the real GLM5Next workload.
-    if HAS_INPUT:
-        real_head = i % (heads * width) < H * width
-        value = tl.load(X + source, valid & real_head, other=0)
-    else:
-        # CANN can validate even a fully masked null input address. Eliminate
-        # the load at compile time for zero-head inputs with nonempty padding.
-        value = tl.full((BLOCK,), 0, tl.int32)
-    tl.store(Y + i, value, valid)
+        heads = STATIC_HEADS if STATIC_HEADS else H + PAD
+        real_width = H * width
+        total = T * heads * width
+        programs = 1
+        steps = 1
+    for step in range(steps):
+        i = (pid + step * programs) * BLOCK + tl.arange(0, BLOCK)
+        head = i // width % heads
+        token = i // (width * heads)
+        tail = i % width
+        if CONTIGUOUS:
+            source = (token * H + head) * width + tail
+        else:
+            source = (token * STRIDES[0] + head * STRIDES[1]) * UNITS
+            source += tail % UNITS
+            remaining = tail // UNITS
+            for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
+                source += remaining % SHAPE[axis] * STRIDES[axis + 2] * UNITS
+                remaining //= SHAPE[axis]
+        valid = i < total
+        # X/Y have integer pointer types: no FP8 conversion or float canonicalization.
+        # Bound the flattened source-head span, rather than the head coordinate.
+        # FlagTree AABS otherwise mistakes H for the flat tile's extent and shrinks
+        # a 1024-element copy tile to 16 elements for the real GLM5Next workload.
+        if HAS_INPUT:
+            real_head = i % (heads * width) < real_width
+            value = tl.load(X + source, valid & real_head, other=0)
+        else:
+            # CANN can validate even a fully masked null input address. Eliminate
+            # the load at compile time for zero-head inputs with nonempty padding.
+            value = tl.full((BLOCK,), 0, tl.int32)
+        tl.store(Y + i, value, valid)
 
 
-def pad_indexer_heads(x: torch.Tensor, pad: int) -> torch.Tensor:
-    """Append ``pad`` zero heads to ``[T,H,*tail]`` in fresh contiguous storage.
-
-    All strided layouts with nonnegative strides, including broadcast views,
-    are read directly. The inference API preserves storage bits, not autograd.
-    """
-    logger.debug("GEMS PAD_INDEXER_HEADS")
+def _prepare_pad_indexer_heads(x: torch.Tensor, pad: int):
+    """Validate the shared interface and allocate fresh output storage."""
     pad = operator.index(pad)
     sizes = tuple(x.shape)
     if len(sizes) == 0:
@@ -110,12 +122,34 @@ def pad_indexer_heads(x: torch.Tensor, pad: int) -> torch.Tensor:
     if itemsize not in (1, 2, 4, 8, 16):
         raise NotImplementedError("pad_indexer_heads requires byte-addressable storage")
     shape = (sizes[0], sizes[1] + pad, *sizes[2:])
-    out = torch.empty(shape, dtype=x.dtype, device=device)
+    return torch.empty(shape, dtype=x.dtype, device=device), pad
+
+
+def _storage_view(x, unit_size):
+    if runtime.device.vendor_name != "ascend":
+        return triton.reinterpret(x, _STORAGE_TYPES[unit_size])
+    # Ascend's profiler calls size() on pointer arguments. TensorWrapper lacks it.
+    if x.element_size() > unit_size:
+        # Split complex128 into two int64 lanes even when the last stride is not 1.
+        x = x.unsqueeze(-1)
+    return x.view(_ASCEND_STORAGE_TYPES[unit_size])
+
+
+def _launch_pad_indexer_heads(x, out, pad, grid_limit=None):
+    """Launch the shared copy, optionally looping over a bounded grid."""
+    if grid_limit is not None:
+        grid_limit = operator.index(grid_limit)
+        if grid_limit <= 0:
+            raise ValueError("grid_limit must be positive")
+    sizes = tuple(x.shape)
+    strides = tuple(x.stride())
+    itemsize = x.element_size()
+    device = x.device
+    shape = tuple(out.shape)
     count = out.numel()
     if count == 0:
         return out
     unit_size = min(itemsize, 8)
-    storage_type = _STORAGE_TYPES[unit_size]
     units = itemsize // unit_size
     contiguous = x.is_contiguous()
     guard = (
@@ -125,10 +159,16 @@ def pad_indexer_heads(x: torch.Tensor, pad: int) -> torch.Tensor:
     )
     with guard:
         _pad_indexer_heads_kernel[
-            lambda meta: (triton.cdiv(count * units, meta["BLOCK"]),)
+            lambda meta: (
+                (
+                    min(grid_limit, triton.cdiv(count * units, meta["BLOCK"]))
+                    if grid_limit is not None
+                    else triton.cdiv(count * units, meta["BLOCK"])
+                ),
+            )
         ](
-            triton.reinterpret(x, storage_type),
-            triton.reinterpret(out, storage_type),
+            _storage_view(x, unit_size),
+            _storage_view(out, unit_size),
             sizes[0],
             sizes[1],
             pad,
@@ -142,5 +182,17 @@ def pad_indexer_heads(x: torch.Tensor, pad: int) -> torch.Tensor:
                 0 if runtime.device.vendor_name == "ascend" else shape[1],
                 sizes[1] != 0,
             ),
+            grid_limit or 0,
         )
     return out
+
+
+def pad_indexer_heads(x: torch.Tensor, pad: int) -> torch.Tensor:
+    """Append ``pad`` zero heads to ``[T,H,*tail]`` in fresh contiguous storage.
+
+    All strided layouts with nonnegative strides, including broadcast views,
+    are read directly. The inference API preserves storage bits, not autograd.
+    """
+    logger.debug("GEMS PAD_INDEXER_HEADS")
+    out, pad = _prepare_pad_indexer_heads(x, pad)
+    return _launch_pad_indexer_heads(x, out, pad)

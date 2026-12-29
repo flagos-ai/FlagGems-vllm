@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +41,25 @@ REQUIRED_FIELDS = (
     "container_image",
     "gpu_check_script",
 )
+_VENDOR_DIR_RE = re.compile(r"^src/flaggems_vllm/runtime/backend/(_[^_][^/]*)/")
+
+
+def _is_backend_only_change(changed_files: set[str]) -> bool:
+    """Return True when every changed file lives under a vendor backend dir."""
+    return bool(changed_files) and all(
+        _VENDOR_DIR_RE.match(path) for path in changed_files
+    )
+
+
+def _backend_only_vendors(changed_files: set[str]) -> list[str]:
+    """Return sorted vendor directory names for a backend-only change set."""
+    return sorted(
+        {
+            match.group(1)
+            for path in changed_files
+            if (match := _VENDOR_DIR_RE.match(path))
+        }
+    )
 
 
 def load_platforms(path: Path) -> dict[str, dict[str, Any]]:
@@ -104,7 +125,12 @@ def select_platforms(
       - its `label` is in `labels` (a manual request);
       - `all_enabled` is set; or
       - `include_defaults` is set and the platform has `run_by_default: true`
-        (the caller sets it only when tests were selected).
+        (the caller sets it only when tests were selected). Default platforms
+        are skipped when an explicit `vendor/*` label matches an enabled
+        platform or when every changed file lives under a vendor backend
+        directory (`runtime/backend/_<vendor>/`), keeping single-backend and
+        manually labeled PRs targeted unless `all_enabled` (`ci/all-vendors`)
+        is also requested.
     NVIDIA platforms are never selected by path or by "all"; they run by label
     or by default. With no request, nothing is selected.
     """
@@ -113,6 +139,17 @@ def select_platforms(
     unknown = only - set(platforms)
     if unknown:
         raise ValueError(f"unknown platforms requested: {', '.join(sorted(unknown))}")
+
+    explicit_label_match = any(
+        entry.get("enabled", True)
+        and bool(entry.get("label"))
+        and entry["label"] in labels
+        for entry in platforms.values()
+    )
+    allow_defaults = include_defaults and (
+        all_enabled
+        or (not explicit_label_match and not _is_backend_only_change(changed_files))
+    )
 
     selected = []
     for name, entry in platforms.items():
@@ -128,22 +165,41 @@ def select_platforms(
             non_nvidia = not entry["backend"].startswith("nvidia")
             by_all = all_enabled and non_nvidia
             by_path = non_nvidia and backend_changed(entry["backend"], changed_files)
-            by_default = include_defaults and entry.get("run_by_default", False)
+            by_default = allow_defaults and entry.get("run_by_default", False)
             if not (by_label or by_all or by_path or by_default):
                 continue
 
+        container_image = " ".join(entry["container_image"].split())
+        container_options = " ".join((entry.get("container_options") or "").split())
+        container_volumes = entry.get("container_volumes") or []
+        runner_labels = entry["runner_labels"]
         selected.append(
             {
                 "platform": name,
                 "backend": entry["backend"],
-                "runner_labels": entry["runner_labels"],
-                "container_image": " ".join(entry["container_image"].split()),
-                "container_options": " ".join(
-                    (entry.get("container_options") or "").split()
+                "runner_labels": runner_labels,
+                "runner_labels_json": json.dumps(
+                    (
+                        runner_labels
+                        if isinstance(runner_labels, list)
+                        else [runner_labels]
+                    ),
+                    separators=(",", ":"),
                 ),
+                "container_image": container_image,
+                "container_options": container_options,
                 # Kept as a real list so `container.volumes` can consume it
                 # directly, matching how ops-test.yaml passes volumes.
-                "container_volumes": entry.get("container_volumes") or [],
+                "container_volumes": container_volumes,
+                # JSON-encoded object consumed by backend-test.yaml's `container:`.
+                "container_json": json.dumps(
+                    {
+                        "image": container_image,
+                        "options": container_options,
+                        "volumes": container_volumes,
+                    },
+                    separators=(",", ":"),
+                ),
                 # JSON-encoded so the workflow can fromJSON it into `env:`,
                 # matching how ops-test.yaml passes test_env.
                 "test_env": json.dumps(
@@ -195,14 +251,31 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    platforms = load_platforms(args.config)
+    only = parse_only(args.only)
+    labels = parse_labels(args.labels_json)
+    changed_files = read_changed_files(args.changed_files)
     selected = select_platforms(
-        load_platforms(args.config),
-        parse_only(args.only),
-        parse_labels(args.labels_json),
+        platforms,
+        only,
+        labels,
         args.all_enabled,
-        read_changed_files(args.changed_files),
+        changed_files,
         args.include_defaults,
     )
+    if (
+        not selected
+        and not only
+        and not args.all_enabled
+        and _is_backend_only_change(changed_files)
+    ):
+        vendors = ", ".join(_backend_only_vendors(changed_files))
+        print(
+            "::notice::Backend-only change under "
+            f"{vendors} matches no enabled container platform in "
+            f"{args.config.as_posix()}; no container jobs scheduled.",
+            file=sys.stderr,
+        )
     matrix = {"include": selected}
 
     if args.format == "github":

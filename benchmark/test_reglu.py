@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import pytest
+import torch
 
 import flaggems_vllm
 
@@ -28,6 +29,16 @@ try:
     TE_OP = getattr(tex, "reglu")
 except ImportError:
     TE_OP = None
+
+
+def _torch_reglu_forward(input_tensor, quantizer=None):
+    x1, x2 = input_tensor.chunk(2, dim=-1)
+    return torch.relu(x1) * x2
+
+
+if flaggems_vllm.vendor_name == "enflame" and TE_OP is None:
+    # TransformerEngine is absent on GCU; fall back to the eager torch reference.
+    TE_OP = _torch_reglu_forward
 
 
 @pytest.mark.reglu

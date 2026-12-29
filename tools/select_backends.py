@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Select non-NVIDIA CI backends from .github/backends.json."""
+"""Select bare-runner CI backends from .github/backends.json."""
 
 from __future__ import annotations
 
@@ -49,6 +49,19 @@ def load_registry(path: Path) -> list[dict[str, Any]]:
         if not isinstance(entry["enabled"], bool):
             raise ValueError(
                 f"backend registry entry {index}.enabled must be a boolean"
+            )
+        if not isinstance(entry.get("run_by_default", False), bool):
+            raise ValueError(
+                f"backend registry entry {index}.run_by_default must be a boolean"
+            )
+        timeout = entry.get("timeout_minutes", 120)
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+            raise ValueError(
+                f"backend registry entry {index}.timeout_minutes must be a positive integer"
+            )
+        if not isinstance(entry.get("uv_refresh", ""), str):
+            raise ValueError(
+                f"backend registry entry {index}.uv_refresh must be a string"
             )
         if entry["backend"] in seen_backends:
             raise ValueError(f"duplicate backend name: {entry['backend']!r}")
@@ -119,7 +132,8 @@ def select_backends(
     changed_files: set[str] | None = None,
     *,
     auto_selected_backends: set[str],
-) -> list[dict[str, str]]:
+    include_defaults: bool = False,
+) -> list[dict[str, Any]]:
     changed_files = changed_files or set()
     registry_backends = {entry["backend"] for entry in registry}
     unknown_backends = auto_selected_backends - registry_backends
@@ -130,13 +144,14 @@ def select_backends(
     selected = []
     for entry in registry:
         backend = entry["backend"]
-        if not entry["enabled"] or backend.startswith("nvidia"):
+        if not entry["enabled"]:
             continue
         explicitly_selected = all_enabled or entry["label"] in labels
         automatically_selected = backend_changed(backend, changed_files) and (
             backend in auto_selected_backends
         )
-        if not explicitly_selected and not automatically_selected:
+        default_selected = include_defaults and entry.get("run_by_default", False)
+        if not (explicitly_selected or automatically_selected or default_selected):
             continue
 
         selected.append(
@@ -144,6 +159,8 @@ def select_backends(
                 "backend": backend,
                 "runner_label": entry["runner_label"],
                 "gpu_check": entry["gpu_check"],
+                "timeout_minutes": entry.get("timeout_minutes", 120),
+                "uv_refresh": entry.get("uv_refresh", ""),
             }
         )
     return selected
@@ -156,6 +173,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--changed-files", type=Path)
     parser.add_argument("--capabilities", required=True, type=Path)
     parser.add_argument("--all-enabled", action="store_true")
+    parser.add_argument(
+        "--include-defaults",
+        action="store_true",
+        help="also select enabled backends marked run_by_default",
+    )
     parser.add_argument("--format", choices=("github", "json", "list"), default="list")
     return parser.parse_args()
 
@@ -169,6 +191,7 @@ def main() -> int:
         args.all_enabled,
         read_changed_files(args.changed_files),
         auto_selected_backends=auto_selected_backends,
+        include_defaults=args.include_defaults,
     )
     matrix = {"include": selected}
 

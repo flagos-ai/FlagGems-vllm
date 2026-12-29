@@ -198,6 +198,7 @@ def _w8a8_block_int8_gemv_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     WIDE_OFFSETS: tl.constexpr,
+    MIN_DOT_M: tl.constexpr = 1,
 ):
     pid_n = tl.program_id(0)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -220,7 +221,14 @@ def _w8a8_block_int8_gemv_kernel(
             mask=(offs_k[:, None] < remaining) & mask_n[None, :],
             other=0,
         )
-        partial = tl.dot(a[None, :], b, out_dtype=tl.int32)
+        if MIN_DOT_M == 1:
+            partial = tl.reshape(tl.dot(a[None, :], b, out_dtype=tl.int32), (BLOCK_N,))
+        else:
+            # Ascend's Cube requires at least 16 rows in this dot.
+            rows = tl.arange(0, MIN_DOT_M)
+            matrix = tl.broadcast_to(a[None, :], (MIN_DOT_M, BLOCK_K))
+            partial = tl.dot(matrix, b, out_dtype=tl.int32)
+            partial = tl.sum(tl.where(rows[:, None] == 0, partial, 0), axis=0)
         a_scale = tl.load(As + k_tile * BLOCK_K // GROUP_K * stride_ask)
         b_scale = tl.load(
             Bs
@@ -229,7 +237,7 @@ def _w8a8_block_int8_gemv_kernel(
             mask=mask_n,
             other=0.0,
         )
-        acc += tl.reshape(partial, (BLOCK_N,)).to(tl.float32) * a_scale * b_scale
+        acc += partial.to(tl.float32) * a_scale * b_scale
     if C.dtype.element_ty == tl.float16:
         result = acc.to(tl.float16)
     elif C.dtype.element_ty == tl.bfloat16:

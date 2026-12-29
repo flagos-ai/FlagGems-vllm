@@ -15,6 +15,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -226,6 +228,116 @@ class SelectCiBackendsTest(unittest.TestCase):
         self.assertEqual(run(False, all_enabled=True), ["hygon"])
         self.assertEqual(run(True, all_enabled=True), ["a100", "hygon"])
 
+    def test_targeted_selection_skips_defaults_for_backend_only_or_labeled_prs(self):
+        platforms = select_ci_backends.load_platforms(self.labelled_config())
+        platforms["nvidia"]["run_by_default"] = True
+        platforms["hygon"]["run_by_default"] = True
+        platforms["metax"]["run_by_default"] = True
+
+        def run(paths=(), labels=(), all_enabled=False, include_defaults=True):
+            selected = select_ci_backends.select_platforms(
+                platforms,
+                set(),
+                set(labels),
+                all_enabled,
+                set(paths),
+                include_defaults=include_defaults,
+            )
+            return [entry["platform"] for entry in selected]
+
+        # PR #2121 style: changing only one vendor backend runs only that backend.
+        self.assertEqual(
+            run(["src/flaggems_vllm/runtime/backend/_hygon/ops/persistent_topk.py"]),
+            ["hygon"],
+        )
+        # Multiple vendor-only files run only those vendors.
+        self.assertEqual(
+            run(
+                [
+                    "src/flaggems_vllm/runtime/backend/_hygon/ops/a.py",
+                    "src/flaggems_vllm/runtime/backend/_metax/ops/b.py",
+                ]
+            ),
+            ["hygon", "metax"],
+        )
+        # Unknown/unconfigured vendor-only file does not fall back to all defaults.
+        self.assertEqual(
+            run(["src/flaggems_vllm/runtime/backend/_enflame/ops/a.py"]),
+            [],
+        )
+        # Touching tests or shared code runs all default platforms.
+        self.assertEqual(
+            run(
+                [
+                    "src/flaggems_vllm/runtime/backend/_hygon/ops/persistent_topk.py",
+                    "tests/test_persistent_topk.py",
+                ]
+            ),
+            ["hygon", "metax", "nvidia"],
+        )
+        self.assertEqual(
+            run(["src/flaggems_vllm/ops/grouped_topk.py"]),
+            ["hygon", "metax", "nvidia"],
+        )
+        self.assertEqual(
+            run(["src/flaggems_vllm/runtime/backend/__init__.py"]),
+            ["hygon", "metax", "nvidia"],
+        )
+        # Explicit vendor/* label narrows selection to the labeled platform(s).
+        self.assertEqual(
+            run(["src/flaggems_vllm/ops/grouped_topk.py"], labels=["vendor/Hygon"]),
+            ["hygon"],
+        )
+        self.assertEqual(
+            run(
+                ["src/flaggems_vllm/runtime/backend/_hygon/ops/a.py"],
+                labels=["vendor/NVIDIA"],
+            ),
+            ["hygon", "nvidia"],
+        )
+        # Unrelated non-vendor label does not suppress defaults.
+        self.assertEqual(
+            run(
+                ["src/flaggems_vllm/ops/grouped_topk.py"], labels=["ops", "size/Small"]
+            ),
+            ["hygon", "metax", "nvidia"],
+        )
+        # ci/all-vendors still selects all enabled defaults plus non-NVIDIA platforms.
+        self.assertEqual(
+            run(
+                ["src/flaggems_vllm/runtime/backend/_hygon/ops/a.py"],
+                all_enabled=True,
+            ),
+            ["hygon", "metax", "nvidia"],
+        )
+
+    def test_cli_emits_diagnostic_when_backend_only_matches_no_platform(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            changed_file = Path(tmpdir) / "changed.txt"
+            changed_file.write_text(
+                "src/flaggems_vllm/runtime/backend/_enflame/ops/a.py\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "tools" / "select_ci_backends.py"),
+                    "--config",
+                    str(self.labelled_config()),
+                    "--changed-files",
+                    str(changed_file),
+                    "--include-defaults",
+                    "--format",
+                    "json",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        self.assertEqual(json.loads(proc.stdout), {"include": []})
+        self.assertIn("_enflame", proc.stderr)
+        self.assertIn("no container jobs scheduled", proc.stderr)
+
     def test_non_boolean_run_by_default_is_rejected(self):
         path = self.write_config(
             """
@@ -337,7 +449,7 @@ class RepositoryCiBackendsConfigTest(unittest.TestCase):
     def test_config_loads_and_selects_the_enabled_platforms(self):
         self.assertEqual(
             [entry["platform"] for entry in self.selected],
-            ["hygon", "ascend", "iluvatar", "metax", "mthreads", "nvidia"],
+            ["hygon", "thead", "ascend", "iluvatar", "metax", "mthreads", "nvidia"],
         )
 
     def test_test_env_round_trips_as_json(self):
@@ -351,13 +463,24 @@ class RepositoryCiBackendsConfigTest(unittest.TestCase):
             json.loads(by_platform["mthreads"]["test_env"]),
             {"FLAGTREE_BACKEND": "mthreads"},
         )
-        self.assertEqual(json.loads(by_platform["hygon"]["test_env"]), {})
+        self.assertEqual(
+            json.loads(by_platform["hygon"]["test_env"]),
+            {"AMDGCN_USE_BUFFER_OPS": "0"},
+        )
 
     def test_every_platform_has_a_vendor_label(self):
-        # Without a label a platform could only run through `ci/all-vendors`.
+        # Every enabled vendor platform needs a vendor/* label so it can be
+        # scheduled by hand without `ci/all-vendors`. The disabled `nvidia`
+        # A100 entry is reserved for `triton-test` and must not carry
+        # `vendor/NVIDIA` (which belongs to H20 in `.github/backends.json`).
         for name, entry in self.platforms.items():
             with self.subTest(platform=name):
-                self.assertTrue(entry.get("label", "").startswith("vendor/"))
+                if name == "nvidia":
+                    self.assertFalse(entry.get("enabled", True))
+                    self.assertFalse(entry.get("run_by_default", False))
+                    self.assertEqual(entry.get("label", ""), "")
+                else:
+                    self.assertTrue(entry.get("label", "").startswith("vendor/"))
 
     def test_each_platform_maps_to_an_existing_backend_directory(self):
         # Path routing keys on the vendor prefix of `backend`; a typo would
@@ -370,25 +493,51 @@ class RepositoryCiBackendsConfigTest(unittest.TestCase):
             with self.subTest(platform=name):
                 self.assertTrue(directory.is_dir(), directory)
 
-    def test_only_the_a100_platform_runs_by_default(self):
+    def test_all_primary_platforms_run_by_default(self):
         defaults = [
             name
             for name, entry in self.platforms.items()
             if entry.get("run_by_default")
         ]
-        self.assertEqual(defaults, ["nvidia"])
+        self.assertEqual(
+            defaults,
+            ["hygon", "thead", "ascend", "iluvatar", "metax", "mthreads"],
+        )
+
+    def test_nvidia_a100_is_excluded_from_vendor_backend_tests(self):
+        selected_default = select_ci_backends.select_platforms(
+            self.platforms,
+            set(),
+            labels={"vendor/NVIDIA"},
+            all_enabled=True,
+            changed_files={"src/flaggems_vllm/runtime/backend/_nvidia/ops/x.py"},
+            include_defaults=True,
+        )
+        self.assertNotIn("nvidia", [entry["platform"] for entry in selected_default])
+        # Explicit `--only nvidia` still resolves the A100 container for
+        # `triton-test` and `random-test.yaml`.
+        selected_only = select_ci_backends.select_platforms(self.platforms, {"nvidia"})
+        self.assertEqual([entry["platform"] for entry in selected_only], ["nvidia"])
+
+    def test_capability_smoke_test_paths_exist(self):
+        capabilities = json.loads(CAPABILITIES_PATH.read_text(encoding="utf-8"))
+        for backend, entry in capabilities["backends"].items():
+            for path in (*entry.get("smoke_tests", []), *entry.get("tests_allow", [])):
+                with self.subTest(backend=backend, path=path):
+                    self.assertTrue((REPO_ROOT / path).is_file(), path)
 
     def test_container_images_have_no_embedded_whitespace(self):
         for entry in self.selected:
             with self.subTest(platform=entry["platform"]):
                 self.assertNotIn(" ", entry["container_image"])
 
-    def test_no_platform_declares_container_volumes(self):
-        # The ARC `k8s-novolume` hook backing these runners cannot bind-mount
-        # host paths; it mkdirs each mount point and fails when the target
-        # exists as a file. Run 42145278734 failed on exactly the platforms
-        # that declared a volume.
+    def test_arc_platforms_do_not_declare_container_volumes(self):
+        # The ARC `k8s-novolume` hook cannot bind-mount host paths. Ascend's
+        # flagcicd-910c runner uses Docker and needs host driver/tool mounts
+        # (run 49428839513), so the ARC restriction does not apply to it.
         for name, entry in self.platforms.items():
+            if name == "ascend":
+                continue
             with self.subTest(platform=name):
                 self.assertEqual(entry.get("container_volumes") or [], [])
 
@@ -411,11 +560,14 @@ class RepositoryCiBackendsConfigTest(unittest.TestCase):
         nvidia = by_platform["nvidia"]
         self.assertEqual(nvidia["runner_labels"], "nvidia-a100-1")
         self.assertEqual(nvidia["container_image"], "nvcr.io/nvidia/vllm:26.10-py3")
-        self.assertTrue(nvidia["install_with_setup_sh"])
-        # Vendor images already ship flag-gems; only the NGC image needs setup.sh.
+        # Platforms that install through setup.sh --no-venv (FlagTree or Triton);
+        # iluvatar keeps the image's compiler and only gets an editable install.
+        expected_setup_sh = {"nvidia", "hygon", "thead", "ascend", "metax", "mthreads"}
         for name, entry in by_platform.items():
-            if name != "nvidia":
-                with self.subTest(platform=name):
+            with self.subTest(platform=name):
+                if name in expected_setup_sh:
+                    self.assertTrue(entry["install_with_setup_sh"])
+                else:
                     self.assertFalse(entry["install_with_setup_sh"])
 
 

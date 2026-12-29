@@ -9,6 +9,7 @@ import torch
 import flaggems_vllm
 from benchmark.test_bmm_w8a8 import make_channel_int8_bmm_inputs
 
+from . import conftest as cfg
 from .accuracy_utils import gems_assert_close
 
 CONTRACT_SHAPES = [
@@ -42,9 +43,19 @@ def test_channel_int8_bmm(shape, dtype, scale_rank, use_out):
     activation, weight, activation_scale, weight_scale = make_channel_int8_bmm_inputs(
         shape, flaggems_vllm.device
     )
-    reference = torch.bmm(activation.float(), weight.float())
-    reference *= activation_scale[:, :, None]
-    reference *= weight_scale[:, None, :]
+    if flaggems_vllm.vendor_name == "enflame" and cfg.TO_CPU:
+        reference_activation = activation.cpu()
+        reference_weight = weight.cpu()
+        reference_activation_scale = activation_scale.cpu()
+        reference_weight_scale = weight_scale.cpu()
+    else:
+        reference_activation = activation
+        reference_weight = weight
+        reference_activation_scale = activation_scale
+        reference_weight_scale = weight_scale
+    reference = torch.bmm(reference_activation.float(), reference_weight.float())
+    reference *= reference_activation_scale[:, :, None]
+    reference *= reference_weight_scale[:, None, :]
     activation_scale = (
         activation_scale[:, :, None] if scale_rank == 3 else activation_scale
     )
@@ -86,8 +97,13 @@ def test_channel_int8_bmm_empty(shape, use_out):
     actual = flaggems_vllm.bmm_w8a8_int8(
         activation, weight, activation_scale, weight_scale, out=output
     )
+    reference_device = (
+        "cpu"
+        if flaggems_vllm.vendor_name == "enflame" and cfg.TO_CPU
+        else activation.device
+    )
     reference = torch.zeros(
-        (batch, rows, columns), device=activation.device, dtype=torch.bfloat16
+        (batch, rows, columns), device=reference_device, dtype=torch.bfloat16
     )
     gems_assert_close(actual, reference, torch.bfloat16)
 

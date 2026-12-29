@@ -33,7 +33,7 @@ REQUIRES = (
     "mthreads-ml-py>=2.4.1",
     "openai>=2.24.0",
     "ray<=2.48.0,>=2.47.1",
-    "torchada>=0.1.76",
+    "torchada==0.1.113",
 )
 CHECKOUT = pathlib.Path("~/.cache/flaggems/src/vllm-musa").expanduser()
 # vllm-musa imports these while it generates its metadata. ``tvm_ffi`` is the
@@ -42,7 +42,7 @@ CHECKOUT = pathlib.Path("~/.cache/flaggems/src/vllm-musa").expanduser()
 # where it would capture the package for every other vendor.
 VENDOR_INDEX = "https://dl.mthreads.com/repo/api/pypi/pypi/simple"
 BUILD_PREREQS = {
-    "torchada": ("torchada>=0.1.76", None),
+    "torchada": ("torchada==0.1.113", None),
     "tvm_ffi": ("apache-tvm-ffi==0.1.9.post3+musa.1", VENDOR_INDEX),
 }
 

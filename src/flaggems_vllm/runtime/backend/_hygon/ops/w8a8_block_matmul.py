@@ -31,6 +31,10 @@ from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import libentry, libtuner
 
 
+def _ceil_div(value, divisor):
+    return (value + divisor - 1) // divisor
+
+
 def _device_context(device):
     """Avoid an exchange_device call on the common already-current path."""
     device_index = device.index
@@ -936,11 +940,10 @@ def _splitk_matmul(A, B, As, Bs, C, M, N, K, group_n, group_k):
     # Keep capacity valid for every legal candidate, including policy/protocol
     # changes and forced offline collection. Public dispatch bounds this FP32
     # workspace to 16 MiB (64 splits * 65536 output elements).
-    _w8a8_block_int8_kernel_splitk._apply_flagtune()
     capacity = _MAX_SPLITS.value
     P = torch.empty((capacity * M * N + 1,), device=A.device, dtype=torch.float32)
     grid = lambda meta: (
-        triton.cdiv(M, meta["BLOCK_M"]) * triton.cdiv(N, meta["BLOCK_N"]),
+        _ceil_div(M, meta["BLOCK_M"]) * _ceil_div(N, meta["BLOCK_N"]),
         meta["SPLITS"],
     )
     with _device_context(A.device):
@@ -960,7 +963,7 @@ def _splitk_matmul(A, B, As, Bs, C, M, N, K, group_n, group_k):
         )
         splits = meta["SPLITS"]
         if splits > 1:
-            _w8a8_block_int8_reduce_splitk[(triton.cdiv(M * N, 64),)](
+            _w8a8_block_int8_reduce_splitk[(_ceil_div(M * N, 64),)](
                 P, C, M, N, 64, SPLITS=splits, CAPACITY=capacity, num_warps=4
             )
     return C
@@ -977,7 +980,8 @@ def w8a8_block_matmul(
     """Compute ``A @ B.T`` for block-scaled INT8 inputs on Hygon DCU."""
     if A.ndim < 2 or B.ndim != 2 or As.ndim != A.ndim or Bs.ndim != 2:
         raise ValueError("A must be rank >= 2, B/Bs rank 2, and As match A rank")
-    if any(t.device != A.device for t in (B, As, Bs)) or A.device.type != "cuda":
+    device = A.device
+    if any(t.device != device for t in (B, As, Bs)) or device.type != "cuda":
         raise ValueError("all inputs must be on the same Hygon device")
     if As.requires_grad or Bs.requires_grad:
         raise NotImplementedError("w8a8_block_int8_matmul is inference-only")
@@ -1003,28 +1007,27 @@ def w8a8_block_matmul(
     for dim in A.shape[:-1]:
         M *= dim
     N = B.shape[0]
-    groups_k = triton.cdiv(K, group_k)
+    groups_k = _ceil_div(K, group_k)
     if B.shape[1] != K or As.shape != A.shape[:-1] + (groups_k,):
         raise ValueError("A/B or activation scale shape mismatch")
-    if Bs.shape != (triton.cdiv(N, group_n), groups_k):
+    if Bs.shape != (_ceil_div(N, group_n), groups_k):
         raise ValueError("weight scale shape mismatch")
-    C = torch.empty(A.shape[:-1] + (N,), dtype=output_dtype, device=A.device)
+    C = torch.empty(A.shape[:-1] + (N,), dtype=output_dtype, device=device)
     if M == 0 or N == 0:
         return C
 
     # Split K only when spatial tiling provides limited parallelism, and
     # bound the FP32 workspace to 16 MiB.  LibTuner selects the split count
     # and dot layout using complete GEMM + reduction timings.
-    spatial_tiles = triton.cdiv(M, 16) * triton.cdiv(N, 64)
-    if K >= 4096 and M * N <= 65536 and spatial_tiles <= 128:
+    if K >= 4096 and M * N <= 65536 and _ceil_div(M, 16) * _ceil_div(N, 64) <= 128:
         return _splitk_matmul(A, B, As, Bs, C, M, N, K, group_n, group_k)
 
     # A single activation row is a GEMV.  Dispatching the vector layout avoids
     # carrying masked M lanes through every INT8 dot and mirrors the dedicated
     # small-M paths used by the other backends.
     if M == 1:
-        gemv_grid = lambda meta: (triton.cdiv(N, meta["BLOCK_N"]),)
-        with _device_context(A.device):
+        gemv_grid = lambda meta: (_ceil_div(N, meta["BLOCK_N"]),)
+        with _device_context(device):
             _w8a8_block_int8_gemv_kernel[gemv_grid](
                 A,
                 B,
@@ -1045,8 +1048,8 @@ def w8a8_block_matmul(
         return C
 
     if N == 1:
-        grid = lambda meta: (triton.cdiv(M, meta["BLOCK_N"]),)
-        with _device_context(A.device):
+        grid = lambda meta: (_ceil_div(M, meta["BLOCK_N"]),)
+        with _device_context(device):
             _w8a8_block_int8_gemv_kernel[grid](
                 B,
                 A,
@@ -1068,12 +1071,12 @@ def w8a8_block_matmul(
 
     grid = lambda meta: (
         (
-            triton.cdiv(M, 2) * triton.cdiv(N, 8 if meta["SCHEDULE"] == 2 else 16)
+            _ceil_div(M, 2) * _ceil_div(N, 8 if meta["SCHEDULE"] == 2 else 16)
             if meta["SCHEDULE"] >= 2
-            else triton.cdiv(M, meta["BLOCK_M"]) * triton.cdiv(N, meta["BLOCK_N"])
+            else _ceil_div(M, meta["BLOCK_M"]) * _ceil_div(N, meta["BLOCK_N"])
         ),
     )
-    with _device_context(A.device):
+    with _device_context(device):
         _w8a8_block_int8_matmul_kernel[grid](
             A,
             B,
