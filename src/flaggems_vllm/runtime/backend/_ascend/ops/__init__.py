@@ -47,6 +47,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.compressor import (
 from flaggems_vllm.runtime.backend._ascend.ops.concat_and_cache_mla import (
     concat_and_cache_mla,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.convert_fp8 import convert_fp8
 from flaggems_vllm.runtime.backend._ascend.ops.cooperative_topk import cooperative_topk
 from flaggems_vllm.runtime.backend._ascend.ops.cp_gather_indexer_k_quant_cache import (
     cp_gather_indexer_k_quant_cache,
@@ -147,6 +148,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.gemma4_fused_routing_kernel_trito
     gemma4_fused_routing_kernel_triton,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.gemma_rms_norm import gemma_rms_norm
+from flaggems_vllm.runtime.backend._ascend.ops.gptq_shuffle import gptq_shuffle
 from flaggems_vllm.runtime.backend._ascend.ops.group_list_cumsum import (
     group_list_cumsum,
 )
@@ -223,6 +225,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.mhc_shifted_post_pre import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.minimax_qknorm_rope_cache import (
     minimax_qknorm_rope_cache,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.muse_spark_mul_tanh_soft_cap import (
+    muse_spark_mul_tanh_soft_cap,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.ngram_compute_n_gram_ids import (
     ngram_compute_n_gram_ids,
@@ -377,6 +382,7 @@ __all__ = [
     "compute_slot_mappings",
     "compute_topk_scores",
     "concat_and_cache_mla",
+    "convert_fp8",
     "cooperative_topk",
     "cp_gather_indexer_k_quant_cache",
     "create_mega_mhc_context",
@@ -419,6 +425,7 @@ __all__ = [
     "gdn_w8a16_int8",
     "gemma4_fused_routing_kernel_triton",
     "gemma_rms_norm",
+    "gptq_shuffle",
     "group_list_cumsum",
     "grouped_gemma_rmsnorm",
     "grouped_matmul",
@@ -455,6 +462,7 @@ __all__ = [
     "mhc_pre_broadcast",
     "mhc_shifted_post_pre",
     "minimax_qknorm_rope_cache",
+    "muse_spark_mul_tanh_soft_cap",
     "ngram_compute_n_gram_ids",
     "npu_mhc_pre_clamp_sinkhorn",
     "pack_seq_triton",

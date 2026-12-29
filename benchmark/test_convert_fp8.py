@@ -138,7 +138,7 @@ class ConvertFp8Benchmark(base.Benchmark):
         gems_assert_equal(bits.cpu(), _quant_reference(values.cpu(), scale))
 
         # Dequantize every finite E4M3FN byte image and check both storage views.
-        raw = torch.arange(256, dtype=torch.uint8, device=device)
+        raw = torch.arange(256, dtype=torch.int32, device=device).to(torch.uint8)
         raw = torch.where((raw & 0x7F) == 0x7F, torch.zeros_like(raw), raw)
         expected = _dequant_reference(raw.cpu(), dtype, scale, device).view(torch.uint8)
         out = torch.empty(256, dtype=dtype, device=device)

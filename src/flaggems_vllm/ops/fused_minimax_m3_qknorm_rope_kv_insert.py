@@ -9,6 +9,7 @@ uses no vLLM compiled extension and does not quantize query tensors.
 
 import logging
 from contextlib import nullcontext
+from threading import local
 
 import torch
 import triton
@@ -18,6 +19,7 @@ from flaggems_vllm.runtime import device, torch_device_fn
 from flaggems_vllm.runtime.backend import register_op_wrapper
 from flaggems_vllm.utils import libentry
 from flaggems_vllm.utils.fp8_encode import fp8_e4m3fn_bits
+from flaggems_vllm.utils.libentry import major_version, minor_version
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +45,7 @@ def _native_warp_sumsq(x):
     return tl.sum(tl.where(lanes == 0, sumsq, 0.0), 0)
 
 
+@libentry()
 @triton.jit
 def _fused_minimax_m3_grouped_kernel(
     qkv,
@@ -445,7 +448,6 @@ def _launch_minimax_m3(
     head_programs = packed_heads
     extra_meta = ()
     num_warps = 1
-    compiler_context = nullcontext()
     if device.vendor_name in ("thead", "hygon", "mthreads"):
         if device.vendor_name == "thead":
             from flaggems_vllm.runtime.backend._thead.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E501
@@ -453,11 +455,8 @@ def _launch_minimax_m3(
             )
         elif device.vendor_name == "hygon":
             from flaggems_vllm.runtime.backend._hygon.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E501
-                flat_memory_lowering,
                 launch_config,
             )
-
-            compiler_context = flat_memory_lowering()
         else:
             from flaggems_vllm.runtime.backend._mthreads.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E501
                 launch_config,
@@ -501,7 +500,38 @@ def _launch_minimax_m3(
         # the same KV cache format on these devices.
         if device.vendor_name == "nvidia" and fp8_kv:
             extra_meta = (True, torch.cuda.get_device_capability(qkv.device) < (8, 9))
-    with torch_device_fn.device(qkv.device), compiler_context:
+    grid = (qkv.shape[0], head_programs)
+    tensors = (
+        qkv,
+        q_norm_weight,
+        k_norm_weight,
+        index_q_norm_weight if has_index else q_norm_weight,
+        index_k_norm_weight if has_index else k_norm_weight,
+        cos_sin_cache,
+        positions,
+        slot_mapping,
+        index_slot_mapping,
+        kv_cache,
+        index_cache,
+        q_out,
+        index_q_out,
+    )
+    meta = (
+        *cache_strides,
+        num_heads,
+        num_kv_heads,
+        num_index_heads,
+        rotary_dim,
+        float(eps),
+        block_size,
+        has_index,
+        insert_kv,
+        q_out is not None,
+        index_q_out is not None,
+        fp8_kv,
+        *extra_meta,
+    )
+    with torch_device_fn.device(qkv.device):
         if ascend_main and (
             not qkv.is_contiguous() or qkv.shape[0] > _ASCEND_SINGLE_ROW_MAX_TOKENS
         ):
@@ -522,37 +552,47 @@ def _launch_minimax_m3(
                 q_out,
             )
             return
-        kernel[(qkv.shape[0], head_programs)](
-            qkv,
-            q_norm_weight,
-            k_norm_weight,
-            index_q_norm_weight if has_index else q_norm_weight,
-            index_k_norm_weight if has_index else k_norm_weight,
-            cos_sin_cache,
-            positions,
-            slot_mapping,
-            index_slot_mapping,
-            kv_cache,
-            index_cache,
-            q_out,
-            index_q_out,
-            *cache_strides,
-            num_heads,
-            num_kv_heads,
-            num_index_heads,
-            rotary_dim,
-            float(eps),
-            block_size,
-            has_index,
-            insert_kv,
-            q_out is not None,
-            index_q_out is not None,
-            fp8_kv,
-            *extra_meta,
-            # One warp per program (wave64 on MACA).
-            num_warps=num_warps,
-            enable_fp_fusion=False,
+        if kernel is _fused_minimax_m3_grouped_kernel:
+            return _launch_grouped(grid, tensors, meta, num_warps)
+        kernel[grid](*tensors, *meta, num_warps=num_warps, enable_fp_fusion=False)
+
+
+_grouped_launch = local()
+# Same compiled launch ABI as LibEntry.run.
+_FULL_LAUNCH_ABI = (3, 3) <= (major_version, minor_version) <= (3, 9)
+
+
+def _launch_grouped(grid, tensors, meta, num_warps):
+    # Validation fixes pointer dtypes for each cache format. Only reuse the
+    # last aligned, fully populated launch. Meta includes strides and FP8 mode.
+    # Retain no input tensors and always submit on the current stream.
+    key = None
+    kernel = _fused_minimax_m3_grouped_kernel
+    alignment = kernel.divisibility
+    if _FULL_LAUNCH_ABI and all(
+        t is not None and t.data_ptr() % alignment == 0 for t in tensors
+    ):
+        key = (tensors[0].device, grid, num_warps, meta)
+        previous = getattr(_grouped_launch, "last", None)
+        if previous is not None and previous[0] == key:
+            previous[1](*tensors, *meta)
+            return
+    if device.vendor_name == "hygon":
+        from flaggems_vllm.runtime.backend._hygon.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E501
+            flat_memory_lowering,
         )
+
+        # Buffer addressing specializes on storage size. Cache only flat
+        # kernels, for which the same layout can use a different allocation.
+        compiler_context = flat_memory_lowering()
+    else:
+        compiler_context = nullcontext(True)
+    with compiler_context as can_cache:
+        compiled, _ = kernel[grid](
+            *tensors, *meta, num_warps=num_warps, enable_fp_fusion=False
+        )
+    if can_cache and key is not None:
+        _grouped_launch.last = (key, compiled[(*grid, 1)])
 
 
 def _fused_minimax_m3_op(
