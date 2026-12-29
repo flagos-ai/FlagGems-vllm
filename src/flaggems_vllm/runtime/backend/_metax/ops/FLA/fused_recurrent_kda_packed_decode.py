@@ -29,9 +29,164 @@ from flaggems_vllm.ops.FLA.fused_recurrent_kda_packed_decode import (
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import libentry
 
+try:
+    import triton.experimental.tle.language as tle
+except ImportError:
+    tle = None
+
 logger = logging.getLogger(__name__)
 
 _MAX_GRID_YZ = 65535
+
+
+@lru_cache(maxsize=1)
+def _metax_tle_kda_decode_available() -> bool:
+    if tle is None or not hasattr(triton, "layout_tune"):
+        return False
+    try:
+        from triton._common_ir import ENABLED as common_ir_enabled
+    except ImportError:
+        return False
+    if not common_ir_enabled:
+        return False
+    gpu = getattr(tle, "gpu", None)
+    metax = getattr(gpu, "metax", None)
+    return (
+        gpu is not None
+        and metax is not None
+        and hasattr(gpu, "set_layout")
+        and hasattr(gpu, "BlockEncoding")
+        and hasattr(metax, "iglp")
+    )
+
+
+if tle is not None:
+
+    @triton.jit(do_not_specialize=["scale", "lower_bound"])
+    def _metax_tle_packed_decode_kernel(
+        mixed_qkv,
+        raw_g,
+        raw_beta,
+        A_log,
+        dt_bias,
+        out,
+        state,
+        state_indices,
+        scale,
+        lower_bound,
+        stride_mixed_token,
+        stride_g_token,
+        stride_beta_token,
+        stride_out_token,
+        stride_state_token,
+        stride_state_indices,
+        H,
+        POOL,
+        K: tl.constexpr,
+        V: tl.constexpr,
+        BK: tl.constexpr,
+        BV: tl.constexpr,
+        USE_LOWER_BOUND: tl.constexpr,
+        ALIGNED: tl.constexpr,
+        H_ENC: tl.constexpr,
+    ):
+        i_v = tl.program_id(0).to(tl.int64)
+        i_nh = tl.program_id(1).to(tl.int64)
+        i_n = i_nh // H
+        i_h = i_nh % H
+
+        o_k = tl.arange(0, BK)
+        o_v = i_v * BV + tl.arange(0, BV)
+
+        state_idx = tl.load(state_indices + i_n * stride_state_indices).to(tl.int64)
+        p_out = out + i_n * stride_out_token + i_h * V + o_v
+        if (state_idx <= 0) | (state_idx >= POOL):
+            zero_v = tl.zeros([BV], dtype=out.dtype.element_ty)
+            if ALIGNED:
+                tl.store(p_out, zero_v)
+            else:
+                tl.store(p_out, zero_v, mask=o_v < V)
+            return
+
+        p_state = (
+            state
+            + state_idx * stride_state_token
+            + i_h * (V * K)
+            + o_v[:, None] * K
+            + o_k[None, :]
+        )
+        p_mixed = mixed_qkv + i_n * stride_mixed_token
+        o_k2 = o_k[None, :]
+
+        if ALIGNED:
+            b_q = tl.load(p_mixed + i_h * K + o_k).to(tl.float32)
+            b_k = tl.load(p_mixed + (H * K) + i_h * K + o_k).to(tl.float32)
+            b_v = tl.load(p_mixed + (2 * H * K) + i_h * V + o_v).to(tl.float32)
+            b_g = tl.load(raw_g + i_n * stride_g_token + i_h * K + o_k2).to(tl.float32)
+            b_bias = tl.load(dt_bias + i_h * K + o_k2).to(tl.float32)
+        else:
+            mask_k = o_k < K
+            mask_k2 = o_k2 < K
+            mask_v = o_v < V
+            b_q = tl.load(p_mixed + i_h * K + o_k, mask=mask_k, other=0.0).to(
+                tl.float32
+            )
+            b_k = tl.load(p_mixed + (H * K) + i_h * K + o_k, mask=mask_k, other=0.0).to(
+                tl.float32
+            )
+            b_v = tl.load(
+                p_mixed + (2 * H * K) + i_h * V + o_v, mask=mask_v, other=0.0
+            ).to(tl.float32)
+            b_g = tl.load(
+                raw_g + i_n * stride_g_token + i_h * K + o_k2, mask=mask_k2, other=0.0
+            ).to(tl.float32)
+            b_bias = tl.load(dt_bias + i_h * K + o_k2, mask=mask_k2, other=0.0).to(
+                tl.float32
+            )
+
+        b_q = (b_q * tl.rsqrt(tl.sum(b_q * b_q) + 1e-6)) * scale
+        b_k = b_k * tl.rsqrt(tl.sum(b_k * b_k) + 1e-6)
+
+        b_a = tl.exp(tl.load(A_log + i_h).to(tl.float32))
+        x = b_g + b_bias
+        if USE_LOWER_BOUND:
+            b_gate = lower_bound * tl.sigmoid(b_a * x)
+        else:
+            xc = tl.minimum(x, 20.0)
+            m_sp = tl.maximum(xc, 0.0)
+            sp_val = m_sp + tl.log(tl.exp(-m_sp) + tl.exp(xc - m_sp))
+            b_softplus = tl.where(x > 20.0, x, sp_val)
+            b_gate = -b_a * b_softplus
+
+        if ALIGNED:
+            b_state = tl.load(p_state).to(tl.float32)
+        else:
+            mask_state = (o_v < V)[:, None] & (o_k < K)[None, :]
+            b_state = tl.load(p_state, mask=mask_state, other=0.0).to(tl.float32)
+        b_state = tle.gpu.set_layout(b_state, H_ENC)
+        b_state *= tl.exp(b_gate)
+        b_beta = tl.sigmoid(
+            tl.load(raw_beta + i_n * stride_beta_token + i_h).to(tl.float32)
+        )
+        b_v = (b_v - tl.sum(b_state * b_k[None, :], 1)) * b_beta
+        b_state += b_v[:, None] * b_k[None, :]
+        b_out = tl.sum(b_state * b_q[None, :], 1)
+
+        if ALIGNED:
+            tl.store(p_out, b_out.to(out.dtype.element_ty))
+            tl.store(p_state, b_state.to(state.dtype.element_ty))
+        else:
+            mask_k = o_k < K
+            mask_v = o_v < V
+            mask_state = mask_v[:, None] & mask_k[None, :]
+            tl.store(p_out, b_out.to(out.dtype.element_ty), mask=mask_v)
+            tl.store(p_state, b_state.to(state.dtype.element_ty), mask=mask_state)
+        tle.gpu.metax.iglp(config_2=2, config_5=1, config_6=2)
+
+
+@lru_cache(maxsize=1)
+def _tuned_tle_packed_decode_kernel():
+    return triton.layout_tune()(_metax_tle_packed_decode_kernel)
 
 
 @libentry()
@@ -292,6 +447,23 @@ def _resolve_metax_packed_decode_plan(
     )
 
 
+def _can_use_metax_tle_kda_decode(
+    B: int, H: int, K: int, V: int, state_dtype: torch.dtype
+) -> bool:
+    if not _metax_tle_kda_decode_available():
+        return False
+    # Measured on C550: TLE BlockEncoding+iglp (BV=16, 1 warp) beats the generic
+    # MetaX kernel on half-precision state with K=128 and >=32 (B*H) heads,
+    # while FP32 state and tiny batches prefer smaller BV in the existing path.
+    if state_dtype not in (torch.float16, torch.bfloat16):
+        return False
+    if K != 128 or V < 16:
+        return False
+    if not (32 <= B * H <= _MAX_GRID_YZ):
+        return False
+    return True
+
+
 def fused_recurrent_kda_packed_decode(
     mixed_qkv: torch.Tensor,
     raw_g: torch.Tensor,
@@ -370,6 +542,44 @@ def fused_recurrent_kda_packed_decode(
     if out is None:
         out = torch.empty(out_shape, dtype=out_dtype, device=dev)
     if is_empty:
+        return out, initial_state
+
+    H, K, V = metax_meta[0], metax_meta[1], metax_meta[2]
+    B = mixed_qkv.shape[0]
+    if _can_use_metax_tle_kda_decode(B, H, K, V, initial_state.dtype):
+        bk = max(triton.next_power_of_2(K), 64)
+        bv = 16
+        nw = 1
+        nv = triton.cdiv(V, bv)
+        with torch_device_fn.device(dev):
+            _tuned_tle_packed_decode_kernel()[(nv, B * H)](
+                mixed_qkv,
+                raw_g,
+                raw_beta,
+                A_log,
+                dt_bias,
+                out,
+                initial_state,
+                state_indices,
+                scale_f,
+                lb_f,
+                metax_meta[5],
+                metax_meta[6],
+                metax_meta[15],
+                metax_meta[7],
+                metax_meta[8],
+                metax_meta[16],
+                H,
+                metax_meta[14],
+                K=K,
+                V=V,
+                BK=bk,
+                BV=bv,
+                USE_LOWER_BOUND=bool(metax_meta[9]),
+                ALIGNED=(K == bk and V % bv == 0),
+                H_ENC=tle.gpu.BlockEncoding([1, 1], [4, 16], [nw, 1], [1, 0]),
+                num_warps=nw,
+            )
         return out, initial_state
 
     with torch_device_fn.device(dev):
