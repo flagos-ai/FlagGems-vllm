@@ -129,6 +129,50 @@ def test_fused_minimax_m3_cache(tokens, rotary, fp8, gather):
     assert bool((cache[3] == 11).all()) and bool((index[63] == 11).all())
 
 
+@pytest.mark.parametrize("compiler", ["capture", "aot_eager"])
+def test_fused_minimax_m3_compile(compiler):
+    device = flaggems_vllm.device
+    x = torch.randn((3, 8 * 128), device=device, dtype=torch.bfloat16)
+    original = x.clone().view(3, 8, 128)
+    w = torch.zeros((128,), device=device, dtype=torch.bfloat16)
+    cs = torch.randn((16, 64), device=device, dtype=torch.bfloat16)
+    pos = torch.arange(3, device=device, dtype=torch.int64)
+    out = torch.empty((3, 4, 128), device=device, dtype=torch.bfloat16)
+    graphs = []
+
+    def capture(graph, inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    def run(qkv, weight, table, positions, q_out):
+        flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert(
+            qkv, weight, weight, table, positions, 4, 2, 64, 1e-6, q_out=q_out
+        )
+
+    compiled = torch.compile(
+        run, backend=capture if compiler == "capture" else compiler, fullgraph=True
+    )
+    compiled(x, w, cs, pos, out)
+    torch.testing.assert_close(
+        out,
+        minimax_bench.literal_norm_rope(original[:, :4], w, cs, pos, 64).bfloat16(),
+        atol=0.016,
+        rtol=0.008,
+    )
+    torch.testing.assert_close(
+        x.view(3, 8, 128)[:, 4:6],
+        minimax_bench.literal_norm_rope(original[:, 4:6], w, cs, pos, 64).bfloat16(),
+        atol=0.016,
+        rtol=0.008,
+    )
+    assert torch.equal(x.view(3, 8, 128)[:, :4], original[:, :4])
+    assert torch.equal(x.view(3, 8, 128)[:, 6:], original[:, 6:])
+    if compiler == "capture":
+        target = torch.ops.flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert.default
+        assert len(graphs) == 1
+        assert sum(node.target == target for node in graphs[0].graph.nodes) == 1
+
+
 @pytest.mark.skipif(
     flaggems_vllm.device not in ("cuda", "musa"), reason="Device graph required"
 )
