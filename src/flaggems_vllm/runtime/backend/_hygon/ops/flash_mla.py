@@ -12,19 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Hygon HCU (gfx936, BW1000) dense MLA decode via FlagTree TLE raw mmac kernels.
+"""Hygon HCU (gfx936, BW1000) dense MLA decode with a compact TLE raw mmac kernel.
 
 Fast path (bf16, d=576, dv=512, s_q=1, h_kv=1, causal=True, block_size multiple of 64):
-- TLE raw HIP ``__device__`` fragment compiled by DTK clang and inlined into a
-  Triton launcher: direct global-to-LDS ``buffer_load ... lds`` DMA slices for K,
-  LDS-staged ``v_mmac_f32_16x16x16_bf16`` QK, shuffle-reduced online softmax with
-  fixed-period (P=8) accumulator rescaling, and matrix-LDS-read PV with V DMA.
-- Optional split-KV selected by a calibrated cost model with a Triton combine
-  kernel; direct output when ``num_splits == 1``.
+- The main mmac loop stays in one compact TLE raw HIP ``__device__`` kernel (~250
+  lines, down from ~585) because non-raw TLE / pure Triton ``tl.dot`` alternatives
+  were measured at ~0.23-0.30x of vendor-native latency on this FlagTree HCU build
+  due to LDS layout-conversion barriers and register spills. The raw body uses
+  direct global-to-LDS ``buffer_load ... lds`` DMA for K and V, ``v_mmac`` QK/PV from
+  LDS, and periodic-rescale online softmax; host split-KV selection and the combine
+  kernel remain plain Triton/Python.
 Other shapes/dtypes or unavailable TLE raw fall back to ``flash_mla_generic``
 (Triton implementation, no torch compute fallback).
 """
-
 import functools
 import hashlib
 import logging
@@ -57,146 +57,219 @@ _COMBINE_WARPS_LARGE = 8
 # Portions of the low-level DMA/mmac inline-assembly helpers in _HIP_SRC are adapted
 # from flashmla-das (MIT license, Hygon), with a custom softmax and host pipeline.
 _HIP_SRC = r"""
-struct PtrWrapper { uint32_t former; uint32_t latter; };
-constexpr int kBlockN = 64;
-#define GM __attribute__((address_space(1)))
+// Compact MLA mmac/DMA device kernel; K and V share a 20 KiB LDS staging buffer.
+#include <stdint.h>
+typedef __bf16 bf16_t;
 typedef float v4f __attribute__((ext_vector_type(4)));
-typedef long long index_t;
 typedef unsigned short u16;
-// uint32_t from stdint
-typedef unsigned int uint32x4_t __attribute__((ext_vector_type(4)));
-typedef unsigned int uint32x2_t __attribute__((ext_vector_type(2)));
-typedef __bf16 Element;
-    typedef  __bf16  __fp16x8_t __attribute__((ext_vector_type(8)));
-    typedef  __bf16  __fp16x4_t __attribute__((ext_vector_type(4)));
-    typedef  __bf16  __fp16x2_t __attribute__((ext_vector_type(2)));
+typedef unsigned int u32;
+typedef uint32_t u32x2 __attribute__((ext_vector_type(2)));
+typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
+typedef bf16_t bf16x8 __attribute__((ext_vector_type(8)));
+typedef bf16_t bf16x4 __attribute__((ext_vector_type(4)));
+#define GM __attribute__((address_space(1)))
+#define AS3 __attribute__((address_space(3)))
 
-    union Bf16_storage {
-        __fp16x8_t data_128;
-        __fp16x4_t data_64[2];
-        __fp16x2_t data_32[4];
-        uint16_t data_array[8];
-    };
-    union Bf16_storage_x4 {
-        __fp16x4_t data_64;
-        __fp16x2_t data_32[2];
-        uint16_t data[4];
-    };
+static __shared__ bf16_t kv_lds[10240]; // 20 KiB: 5 K slots or 4 V slots
 
-namespace flash {
-template<typename Element, int k_idx, int k_mod = 4>
-__forceinline__ __device__ void qk_gemm(const __fp16x8_t& q_data, Element* k_lds_read_ptr, v4f* accs_f32)
+union Bf16x8 { bf16x8 v8; bf16x4 v4[2]; u16 u[8]; };
+union Bf16x4 { bf16x4 v4; u16 u[4]; };
+
+__device__ __forceinline__ void qk_gemm(const Bf16x8& q, bf16_t* k_lds_rd, int slot_k, v4f* acc) {
+    bf16_t* base = k_lds_rd + slot_k * (64 * 32);
+    #pragma unroll
+    for (int n = 0; n < 4; ++n) {
+        Bf16x8 kr;
+        kr.v8 = *reinterpret_cast<bf16x8*>(base + n * (16 * 32));
+        acc[n] = __builtin_amdgcn_mmac_f32_16x16x16bf16(q.v4[0], kr.v4[0], acc[n]);
+        acc[n] = __builtin_amdgcn_mmac_f32_16x16x16bf16(q.v4[1], kr.v4[1], acc[n]);
+    }
+}
+
+template<int k_idx, int n_idx>
+__device__ __forceinline__ void pv_gemm(bf16x4 p, int v_lds_ptr, v4f* acco) {
+    Bf16x8 vr;
+    vr.v8 = __builtin_amdgcn_ds_read_m32x16f16_alt(
+        (__fp16 AS3*)(size_t)v_lds_ptr, k_idx * (16 * 128 * 2) + (n_idx % 4) * (16 * 32 * 2));
+    acco[n_idx * 2]     = __builtin_amdgcn_mmac_f32_16x16x16bf16(p, vr.v4[0], acco[n_idx * 2]);
+    acco[n_idx * 2 + 1] = __builtin_amdgcn_mmac_f32_16x16x16bf16(p, vr.v4[1], acco[n_idx * 2 + 1]);
+}
+#define PV_ROW(K, NB) \
+    pv_gemm<K, NB * 4 + 0>(p[K].v4, v_lds_rd, acco); \
+    pv_gemm<K, NB * 4 + 1>(p[K].v4, v_lds_rd, acco); \
+    pv_gemm<K, NB * 4 + 2>(p[K].v4, v_lds_rd, acco); \
+    pv_gemm<K, NB * 4 + 3>(p[K].v4, v_lds_rd, acco);
+// Direct global-to-LDS DMA of one 8-bf16 slice per lane (m0 selects LDS slot).
+__device__ __forceinline__ void dma_slice(
+    u32 lds_byte_addr, u32 row_idx, u32 col_byte, GM const bf16_t* tile_kv,
+    int row_stride_b, u32 soff, int num_rows)
 {
-    typedef  __bf16  __fp16x8_t __attribute__((ext_vector_type(8)));
-    typedef  __bf16  __fp16x4_t __attribute__((ext_vector_type(4)));
-    union Bf16_storage {
-        __fp16x8_t data_128;
-        __fp16x4_t data_64[2];
-        uint16_t data_array[8];
-    };
-    constexpr int k_idx_even = k_idx % k_mod;
-    constexpr int n_offset = 16 * 32;
-    constexpr int k_offset = k_idx_even * 64 * 32;
-    Bf16_storage q_reg;
-    Bf16_storage k_reg;
-    q_reg.data_128 = q_data;
-    k_reg.data_128 = *reinterpret_cast<__fp16x8_t*>(k_lds_read_ptr + k_offset);
-    accs_f32[0] = __builtin_amdgcn_mmac_f32_16x16x16bf16(q_reg.data_64[0], k_reg.data_64[0], accs_f32[0]);
-    accs_f32[0] = __builtin_amdgcn_mmac_f32_16x16x16bf16(q_reg.data_64[1], k_reg.data_64[1], accs_f32[0]);
-
-    k_reg.data_128 = *reinterpret_cast<__fp16x8_t*>(k_lds_read_ptr + k_offset + 1 * n_offset);
-    accs_f32[1] = __builtin_amdgcn_mmac_f32_16x16x16bf16(q_reg.data_64[0], k_reg.data_64[0], accs_f32[1]);
-    accs_f32[1] = __builtin_amdgcn_mmac_f32_16x16x16bf16(q_reg.data_64[1], k_reg.data_64[1], accs_f32[1]);
-
-
-    k_reg.data_128 = *reinterpret_cast<__fp16x8_t*>(k_lds_read_ptr + k_offset + 2 * n_offset);
-    accs_f32[2] = __builtin_amdgcn_mmac_f32_16x16x16bf16(q_reg.data_64[0], k_reg.data_64[0], accs_f32[2]);
-    accs_f32[2] = __builtin_amdgcn_mmac_f32_16x16x16bf16(q_reg.data_64[1], k_reg.data_64[1], accs_f32[2]);
-    k_reg.data_128 = *reinterpret_cast<__fp16x8_t*>(k_lds_read_ptr + k_offset + 3 * n_offset);
-    accs_f32[3] = __builtin_amdgcn_mmac_f32_16x16x16bf16(q_reg.data_64[0], k_reg.data_64[0], accs_f32[3]);
-    accs_f32[3] = __builtin_amdgcn_mmac_f32_16x16x16bf16(q_reg.data_64[1], k_reg.data_64[1], accs_f32[3]);
+    struct { u32 lo, hi; } pw;
+    *(uint64_t*)&pw = reinterpret_cast<uint64_t>(tile_kv);
+    pw.hi |= ((u32)row_stride_b << 16) | 0x40000000u;
+    u32x4 rsrc = {(u32)__builtin_amdgcn_readfirstlane(pw.lo),
+                  (u32)__builtin_amdgcn_readfirstlane(pw.hi), (u32)num_rows, 0x00020000u};
+    u32x2 vaddr = {row_idx, col_byte};
+    asm volatile(
+        "s_mov_b32 m0, %1 \n\t"
+        "s_nop 0 \n\t"
+        "buffer_load_dwordx4 %0, %2, %3 , idxen offen  offset:0, lds \n"
+        :: "v"(vaddr), "s"(lds_byte_addr), "s"(rsrc), "s"(soff) :);
 }
+#define WAIT_VMCNT(N) asm volatile("s_waitcnt vmcnt(" #N ") \n\t s_barrier\n\t" ::: "memory")
 
-typedef  __bf16  __fp16x4_t __attribute__((ext_vector_type(4)));
-
-template<int k_idx, int n_idx_val>
-__forceinline__ __device__ void pv_gemm(const __fp16x4_t& p, int v_lds_read_ptr, v4f* acco_f32)
-{
-    constexpr int k_idx_even = k_idx;
-    constexpr int n_offset = 16 * 32 * 2;
-    typedef  __bf16  __fp16x8_t __attribute__((ext_vector_type(8)));
-    union Bf16_storage {
-        __fp16x8_t data_128;
-        __fp16x4_t data_64[2];
-        uint16_t data_array[8];
-    };
-    constexpr int k_offset = k_idx_even * 16 * 128 * 2;
-    // #if 1
-    Bf16_storage v_reg;
-
-    v_reg.data_128 = __builtin_amdgcn_ds_read_m32x16f16_alt((__attribute__((address_space(3)))
-        __fp16*)(v_lds_read_ptr), k_offset + (n_idx_val % 4) * n_offset);
-    acco_f32[n_idx_val * 2] = __builtin_amdgcn_mmac_f32_16x16x16bf16(p, v_reg.data_64[0], acco_f32[n_idx_val * 2]);
-    acco_f32[n_idx_val * 2 + 1] = __builtin_amdgcn_mmac_f32_16x16x16bf16(p, v_reg.data_64[1], acco_f32[n_idx_val *
-        2 + 1]);
-}
-}
-using namespace flash;
-struct ParamsShim {
-    __attribute__((address_space(1))) const Element *k_ptr;
-    int k_row_stride;
-    long long k_batch_stride;
-    int q_head_per_hk;
-    int q_seq_per_hk;
-    float scale_softmax_log2;
-};
-static __shared__ __bf16 kv_lds[10240]; // 20 KB LDS (native 5-slot K / V staging buffer)
-__device__ __forceinline__ float xor_shfl16(float v, int lane) {
-    int r = __builtin_amdgcn_ds_bpermute(((lane ^ 16) & 63) << 2, __builtin_bit_cast(int, v));
-    return __builtin_bit_cast(float, r);
-}
-__device__ __forceinline__ float xor_shfl32(float v, int lane) {
-    int r = __builtin_amdgcn_ds_bpermute(((lane ^ 32) & 63) << 2, __builtin_bit_cast(int, v));
+__device__ __forceinline__ float shfl_xor(float v, int lane, int m) {
+    int r = __builtin_amdgcn_ds_bpermute(((lane ^ m) & 63) << 2, __builtin_bit_cast(int, v));
     return __builtin_bit_cast(float, r);
 }
 __device__ __forceinline__ u16 rne_bf16(float x) {
     unsigned u = __builtin_bit_cast(unsigned, x);
-    u = u + 0x7fffu + ((u >> 16) & 1u);
-    return (u16)(u >> 16);
+    return (u16)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
 
-struct ScoresArr {
-    float v[16];
-    __device__ float &operator()(int, int i) { return v[i]; }
-};
-
-__device__ void MlaRawV2(
-    GM const u16 *Q, GM const u16 *Kv, GM const int *BT, GM const int *LENS,
+__device__ void MlaDenseMmac(
+    GM const u16 *Q, GM const u16 *Kv_raw, GM const int *BT, GM const int *LENS,
     GM u16 *O, GM float *LSE,
     float scale_log2e, int split_len, int h_q, int d, int dv, int ps,
     int sq_b, int sq_h, int sbt_b, int so_s, int so_b, int so_h, int sl_s, int sl_b,
     int num_splits, int out_direct)
 {
-    const int m_id = blockIdx.x;
-    const int b_id = blockIdx.y;
-    const int s_id = blockIdx.z;
-    const int tid = threadIdx.x;
-    const int lane_idx = tid & 63;
-    const int warp_idx = tid >> 6;
-    const int m_local = lane_idx & 15;
-    const int g = lane_idx >> 4;
-    const int m_row = warp_idx * 16 + m_local; // 0..63 head index in group
-    const int h_glob = m_id * 64 + m_row;
+    (void)dv; (void)num_splits;
+    const int m_id = blockIdx.x, b_id = blockIdx.y, s_id = blockIdx.z;
+    const int tid = threadIdx.x, lane = tid & 63, warp = tid >> 6;
+    const int m_local = lane & 15, g = lane >> 4;
+    const int h_glob = m_id * 64 + warp * 16 + m_local;
+    const int lds_base = (u32)(size_t)kv_lds;
+    GM const bf16_t* kv_base = (GM const bf16_t*)Kv_raw;
 
-    __bf16 *k_lds = kv_lds;
-    __bf16 *v_lds = kv_lds;
-    ParamsShim params;
-    params.k_ptr = reinterpret_cast<GM const Element *>(Kv);
-    params.k_row_stride = d; // 576 elements
-    params.k_batch_stride = d;
-    params.q_head_per_hk = h_q;
-    params.q_seq_per_hk = 128;
-    params.scale_softmax_log2 = scale_log2e;
+    // Per-lane K LDS read pointer (swizzled) and K/V DMA coordinates.
+    const int k_row = lane % 16;
+    bf16_t* k_lds_rd = kv_lds + k_row * 32 + ((((k_row / 2) ^ (lane / 16)) & 3) * 8);
+    const int k_row_dma = (lane / 4) * 4 + warp;
+    const int k_col_dma_b = (((lane / 8) ^ (lane % 8)) % 4) * 16;
+    const int v_lds_rd = (int)(size_t)(kv_lds + lane * 8);
+    const int v_col_dma_b = ((lane % 4) * 8 + warp * 32) * 2;
+
+    // Preload Q into mmac A fragments (18 chunks x 32 columns).
+    Bf16x8 q_frag[18];
+    GM const bf16_t* qbase = (GM const bf16_t*)Q + (long long)b_id * sq_b + (long long)h_glob * sq_h;
+    #pragma unroll
+    for (int i = 0; i < 18; ++i) {
+        if (h_glob < h_q) q_frag[i].v8 = *reinterpret_cast<GM const bf16x8*>(qbase + (lane / 16) * 8 + i * 32);
+        else { for (int e = 0; e < 8; ++e) q_frag[i].u[e] = 0; }
+    }
+
+    v4f acco[32];
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) acco[i] = (v4f){0.f, 0.f, 0.f, 0.f};
+    float m_ref = -INFINITY, l_i = 0.f, l_local = 0.f, m_since = -INFINITY;
+
+    auto run_block = [&](int cur_row0, int rem_rows_bound, bool is_tail, bool is_boundary) {
+        GM const bf16_t* tile_kv = kv_base + (long long)cur_row0 * d;
+        // K chunk -> LDS slot (k_chunk % 5); V batch n_batch reads 128 V columns per batch.
+        auto load_k = [&](int k_chunk) {
+            u32 lds = (u32)lds_base + warp * 1024 + (k_chunk % 5) * 4096;
+            dma_slice(lds, k_row_dma, k_col_dma_b, tile_kv, d * 2, k_chunk * 64, rem_rows_bound);
+        };
+        auto load_v = [&](int k_sub, int n_batch) {
+            u32 lds = (u32)lds_base + warp * 1024 + k_sub * 4096;
+            dma_slice(lds, (lane / 4) + k_sub * 16, v_col_dma_b, tile_kv, d * 2, n_batch * 256, rem_rows_bound);
+        };
+
+        v4f accq[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) accq[i] = (v4f){0.f, 0.f, 0.f, 0.f};
+
+        // QK software pipeline over 18 column chunks (17..0), 5 LDS slots.
+        #pragma unroll
+        for (int c = 17; c >= 13; --c) load_k(c);
+        WAIT_VMCNT(4);
+        qk_gemm(q_frag[17], k_lds_rd, 2, accq);
+        WAIT_VMCNT(3);
+        #pragma unroll
+        for (int c = 16; c >= 4; --c) {
+            load_k(c - 4);
+            qk_gemm(q_frag[c], k_lds_rd, c % 5, accq);
+            WAIT_VMCNT(3);
+        }
+        qk_gemm(q_frag[3], k_lds_rd, 3, accq);
+        WAIT_VMCNT(2);
+        qk_gemm(q_frag[2], k_lds_rd, 2, accq);
+        WAIT_VMCNT(1);
+        qk_gemm(q_frag[1], k_lds_rd, 1, accq);
+        WAIT_VMCNT(0);
+        qk_gemm(q_frag[0], k_lds_rd, 0, accq);
+        asm volatile("s_barrier");
+
+        // Online softmax (fixed rescale cadence P=8) and bf16 P fragments.
+        float svals[16];
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            int col = (i & 3) + g * 4 + (i >> 2) * 16;
+            float sv = (is_tail && col >= rem_rows_bound) ? -INFINITY : (accq[i & 3][i >> 2] * scale_log2e);
+            svals[i] = sv;
+            m_since = fmaxf(m_since, sv);
+        }
+        if (is_boundary || m_ref == -INFINITY) {
+            l_local += shfl_xor(l_local, lane, 16);
+            l_local += shfl_xor(l_local, lane, 32);
+            float rmax = fmaxf(m_since, shfl_xor(m_since, lane, 16));
+            rmax = fmaxf(rmax, shfl_xor(rmax, lane, 32));
+            float m_new = fmaxf(m_ref, rmax);
+            float alpha = (m_ref == -INFINITY) ? 0.f : __builtin_amdgcn_exp2f(m_ref - m_new);
+            l_i = (l_i + l_local) * alpha;
+            #pragma unroll
+            for (int i = 0; i < 32; ++i) {
+                acco[i].x *= alpha; acco[i].y *= alpha; acco[i].z *= alpha; acco[i].w *= alpha;
+            }
+            m_ref = m_new;
+            l_local = 0.f;
+            m_since = -INFINITY;
+        }
+        Bf16x4 p[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float pv = __builtin_amdgcn_exp2f(svals[k * 4 + j] - m_ref);
+                l_local += pv;
+                p[k].u[j] = (u16)(__builtin_bit_cast(unsigned, pv) >> 16);
+            }
+        }
+
+        // PV pipeline: V in 4 batches of 128 columns (4 x 4 KiB k-subslots).
+        auto pv_sync = [&](int n) {
+            __builtin_amdgcn_sched_barrier(0);
+            if (n == 3) asm volatile("s_waitcnt vmcnt(3) \n\t s_barrier\n\t");
+            else asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");
+            __builtin_amdgcn_sched_barrier(0);
+        };
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) load_v(k, 0);
+        pv_sync(3);
+        PV_ROW(0, 0)
+        pv_sync(2); load_v(0, 1); PV_ROW(1, 0)
+        pv_sync(2); load_v(1, 1); PV_ROW(2, 0)
+        pv_sync(2); load_v(2, 1); PV_ROW(3, 0)
+        pv_sync(2); load_v(3, 1);
+#define PV_K_STEP(K, NB, NEXT) PV_ROW(K, NB) pv_sync(2); load_v(K, NEXT);
+#define PV_STEPPED(NB, NEXT) PV_K_STEP(0, NB, NEXT) PV_K_STEP(1, NB, NEXT) PV_K_STEP(2, NB, NEXT) PV_K_STEP(3, NB, NEXT)
+        PV_STEPPED(1, 2)
+        PV_STEPPED(2, 3)
+        PV_ROW(0, 3)
+        pv_sync(2);
+        PV_ROW(1, 3)
+        __builtin_amdgcn_sched_barrier(0);
+        asm volatile("s_waitcnt vmcnt(1) \n\t s_barrier\n\t");
+        __builtin_amdgcn_sched_barrier(0);
+        PV_ROW(2, 3)
+        __builtin_amdgcn_sched_barrier(0);
+        asm volatile("s_waitcnt vmcnt(0) \n\t s_barrier\n\t");
+        __builtin_amdgcn_sched_barrier(0);
+        PV_ROW(3, 3)
+        asm volatile("s_barrier\n\t");
+        __builtin_amdgcn_sched_barrier(0);
+    };
 
     const int seq_len = LENS[b_id];
     const int kv_start = s_id * split_len;
@@ -207,437 +280,40 @@ __device__ void MlaRawV2(
     const int rem = n_tok & 63;
     const int bt_row = b_id * sbt_b;
 
-    GM const u16 *qrow = Q + (long long)b_id * sq_b + (long long)h_glob * sq_h + (lane_idx / 16) * 8;
-    Bf16_storage q_reg[18];
-    if (h_glob < h_q) {
-        #pragma unroll
-        for (int i = 0; i < 18; ++i) {
-            q_reg[i].data_128 = *reinterpret_cast<GM const __fp16x8_t *>(qrow + i * 32);
-        }
-    } else {
-        #pragma unroll
-        for (int i = 0; i < 18; ++i) {
-            #pragma unroll
-            for (int e = 0; e < 8; ++e) q_reg[i].data_array[e] = 0;
-        }
-    }
-
-    v4f acco_f32[32];
-    #pragma unroll
-    for (int i = 0; i < 32; ++i) acco_f32[i] = (v4f){0.f, 0.f, 0.f, 0.f};
-    float m_ref = -INFINITY, l_i = 0.f, l_local = 0.f, m_since = -INFINITY;
-
-    auto run_block = [&](int block_idx_dummy, int cur_row0, int rem_rows_bound, bool is_tail, bool is_boundary) {
-        (void)block_idx_dummy;
-    int virtual_row_ = lane_idx / 8;//0
-    int virtual_col_ = lane_idx % 8;//0
-    int swizzle_col_ = virtual_row_ ^ virtual_col_;
-    int row_ = lane_idx / 4;//0
-    // 8->9 9->8
-    // row_ = (row_ >= 8 ) ^ row_;
-    int col_ = swizzle_col_ % 4;
-
-    auto calc_row_and_col_k = [&]() -> std::tuple<int, int> {
-        constexpr int elements_per_thread = 8;
-            int row_offset = row_ * 4 + warp_idx;
-            int col_offset = col_ * 8;
-        return {row_offset, col_offset};
-    };
-
-    auto buffer_load_lds_k = [&](int row_offset, int col, int k_idx, int block_idx, index_t offset_k) {
-        constexpr int element_size = 2;
-        PtrWrapper glob_ptr_k;
-        *(uint64_t*)&glob_ptr_k = reinterpret_cast<uint64_t>(params.k_ptr) + offset_k * 2;
-        glob_ptr_k.latter |= ((params.k_row_stride * 2) << 16);
-        glob_ptr_k.latter |= 0x40000000;
-        uint32x4_t global_addr_k = {0};
-        global_addr_k[0] = __builtin_amdgcn_readfirstlane(glob_ptr_k.former);
-        global_addr_k[1] = __builtin_amdgcn_readfirstlane(glob_ptr_k.latter);
-        global_addr_k[2] = rem_rows_bound;
-        global_addr_k[3] = 0x00020000;
-
-        constexpr int elements_per_thread = 8;
-        int col_offset = col;
-        int offset_v = col_offset * 2;
-
-        int ldsAddrPerWave = reinterpret_cast<size_t>(k_lds) + warp_idx * 16 * 32 * 2 + (k_idx % 5) * 64 * 32 * 2;
-        typedef uint32_t uint32x2_t __attribute__((ext_vector_type(2)));
-        uint32x2_t index_offset = {0};
-        index_offset[0] = row_offset;
-        index_offset[1] = offset_v;
-        const int offset_s = k_idx * 32 * 2;
-
-
-        asm volatile(
-            "s_mov_b32 m0, %1 \n\t"
-            "s_nop 0 \n\t"
-            "buffer_load_dwordx4 %0, %2, %3 , idxen offen  offset:0, lds \n" ::"v"(index_offset),
-            "s"(ldsAddrPerWave), "s"(global_addr_k), "s"(offset_s)
-        :);
-
-
-    };
-
-    auto k_lds_read_offset = [&] () -> int {
-        int row = lane_idx % 16;
-        int col = lane_idx / 16;
-        col = (row / 2) ^ col;
-        col = col % 4;
-        // row = (row >= 8) ^ row;
-        const auto lds_offset = row * 32 + col * 8;
-        // #endif
-        return lds_offset;
-    };
-
-    auto calc_row_and_col_v = [&](int i) -> int {
-        int row = lane_idx / 4;
-        // int col = lane_idx % 4;
-        int row_offset = row + i * 16;
-        // int col_offset = col * 8 + warp_idx * 32;
-        return row_offset;
-    };
-    const int v_lds_read_ptr = reinterpret_cast<size_t>(v_lds + lane_idx * 8);
-    Element* k_lds_read_ptr = (k_lds + k_lds_read_offset());
-    int col_offset_v = (lane_idx % 4) * 8 + warp_idx * 32;
-    auto buffer_load_lds_v = [&](int row_offset, int col, int k_idx, int n_idx, int block_idx, index_t offset_k) {
-        constexpr int element_size = 2;
-        PtrWrapper glob_ptr_k;
-        *(uint64_t*)&glob_ptr_k = reinterpret_cast<uint64_t>(params.k_ptr) + offset_k * 2;
-        glob_ptr_k.latter |= ((params.k_row_stride * 2) << 16);
-        glob_ptr_k.latter |= 0x40000000;
-        uint32x4_t global_addr_k = {0};
-        global_addr_k[0] = __builtin_amdgcn_readfirstlane(glob_ptr_k.former);
-        global_addr_k[1] = __builtin_amdgcn_readfirstlane(glob_ptr_k.latter);
-        global_addr_k[2] = rem_rows_bound;
-        global_addr_k[3] = 0x00020000;
-        constexpr int elements_per_thread = 8;
-        int col_offset = col;
-        // int v_idx = row_offset;
-        int offset_v = col_offset * 2;
-
-        int ldsAddrPerWave = reinterpret_cast<size_t>(v_lds) + warp_idx * 16 * 32 * 2 + (k_idx) * 128 * 16 * 2;
-
-        typedef uint32_t uint32x2_t __attribute__((ext_vector_type(2)));
-        uint32x2_t index_offset = {0};
-        index_offset[0] = row_offset;
-        index_offset[1] = offset_v;
-        const int offset_s = n_idx * 128 * 2;
-
-        asm volatile(
-            "s_mov_b32 m0, %1 \n\t"
-            "s_nop 0 \n\t"
-            "buffer_load_dwordx4 %0, %2, %3 , idxen offen  offset:0, lds \n" ::"v"(index_offset),
-            "s"(ldsAddrPerWave), "s"(global_addr_k), "s"(offset_s)
-        :);
-
-
-
-    };
-
-        const int block_idx = 0;
-        // QK body (uses block_idx for calls; set outer block_idx to 0 so rem_rows_bound applies)
-        int cur_block_table = cur_row0;
-
-        v4f accs_f32[4];
-        for (int i = 0; i < 4; i++)
-        {
-            accs_f32[i].x = 0.0f;
-            accs_f32[i].y = 0.0f;
-            accs_f32[i].z = 0.0f;
-            accs_f32[i].w = 0.0f;
-        }
-        index_t offset_k = (index_t)(cur_block_table) * params.k_batch_stride;
-        auto [row_offset, col] = calc_row_and_col_k();
-        #define LOAD_K_AND_QK_GEMM(k)     \
-        { \
-            constexpr int k_val = (k);  \
-            buffer_load_lds_k(row_offset, col, k_val - 4, block_idx, offset_k); \
-            flash::qk_gemm<Element, k_val, 5>(q_reg[k_val].data_128, k_lds_read_ptr, accs_f32); \
-                                      \
-            asm volatile("s_waitcnt vmcnt(3) \n\t s_barrier\n\t");       \
-                              \
-        }
-
-        {
-            constexpr int k_val = (17);
-            buffer_load_lds_k(row_offset, col, k_val, block_idx, offset_k);
-            buffer_load_lds_k(row_offset, col, k_val - 1, block_idx, offset_k);
-            buffer_load_lds_k(row_offset, col, k_val - 2, block_idx, offset_k);
-            buffer_load_lds_k(row_offset, col, k_val - 3, block_idx, offset_k);
-            buffer_load_lds_k(row_offset, col, k_val - 4, block_idx, offset_k);
-
-            asm volatile("s_waitcnt vmcnt(4) \n\t s_barrier\n\t");
-
-            flash::qk_gemm<Element, k_val, 5>(q_reg[k_val].data_128, k_lds_read_ptr, accs_f32);
-
-            asm volatile("s_waitcnt vmcnt(3) \n\t s_barrier\n\t");
-
-
-            LOAD_K_AND_QK_GEMM(16);
-            LOAD_K_AND_QK_GEMM(15);
-            LOAD_K_AND_QK_GEMM(14);
-            LOAD_K_AND_QK_GEMM(13);
-            LOAD_K_AND_QK_GEMM(12);
-            LOAD_K_AND_QK_GEMM(11);
-            LOAD_K_AND_QK_GEMM(10);
-            LOAD_K_AND_QK_GEMM(9);
-            LOAD_K_AND_QK_GEMM(8);
-            LOAD_K_AND_QK_GEMM(7);
-            LOAD_K_AND_QK_GEMM(6);
-            LOAD_K_AND_QK_GEMM(5);
-            LOAD_K_AND_QK_GEMM(4);
-            // LOAD_K_AND_QK_GEMM(3);
-
-            flash::qk_gemm<Element, k_val - 14, 5>(q_reg[k_val - 14].data_128, k_lds_read_ptr, accs_f32);
-
-            asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");
-
-
-            flash::qk_gemm<Element, k_val - 15, 5>(q_reg[k_val - 15].data_128, k_lds_read_ptr, accs_f32);
-
-            asm volatile("s_waitcnt vmcnt(1) \n\t s_barrier\n\t");
-
-
-            flash::qk_gemm<Element, k_val - 16, 5>(q_reg[k_val - 16].data_128, k_lds_read_ptr, accs_f32);
-
-            asm volatile("s_waitcnt vmcnt(0) \n\t s_barrier\n\t");
-
-
-            flash::qk_gemm<Element, k_val - 17, 5>(q_reg[k_val - 17].data_128, k_lds_read_ptr, accs_f32);
-
-            asm volatile("s_barrier\n\t");
-
-        }
-
-        ScoresArr scores;
-        float lmax = -INFINITY;
-        #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            int col = (i & 3) + g * 4 + (i >> 2) * 16;
-            float sv = (is_tail && col >= rem_rows_bound) ? -INFINITY : (accs_f32[i & 3][i >> 2] * scale_log2e);
-            scores(0, i) = sv;
-            lmax = fmaxf(lmax, sv);
-            m_since = fmaxf(m_since, sv);
-        }
-        if (is_boundary || m_ref == -INFINITY) {
-            float l_add_prev = l_local;
-            l_add_prev = l_add_prev + xor_shfl16(l_add_prev, lane_idx);
-            l_add_prev = l_add_prev + xor_shfl32(l_add_prev, lane_idx);
-            float rmax = fmaxf(m_since, xor_shfl16(m_since, lane_idx));
-            rmax = fmaxf(rmax, xor_shfl32(rmax, lane_idx));
-            float m_new_ref = fmaxf(m_ref, rmax);
-            float alpha = (m_ref == -INFINITY) ? 0.f : __builtin_amdgcn_exp2f(m_ref - m_new_ref);
-            l_i = (l_i + l_add_prev) * alpha;
-            #pragma unroll
-            for (int i = 0; i < 32; ++i) {
-                acco_f32[i].x *= alpha; acco_f32[i].y *= alpha; acco_f32[i].z *= alpha; acco_f32[i].w *= alpha;
-            }
-            m_ref = m_new_ref;
-            l_local = 0.f;
-            m_since = -INFINITY;
-        }
-        #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            float pv = __builtin_amdgcn_exp2f(scores(0, i) - m_ref);
-            scores(0, i) = pv;
-            l_local += pv;
-        }
-        auto float2bf16 = [] (float s) -> uint16_t { uint32_t x = __builtin_bit_cast(unsigned, s); return
-        (uint16_t)(x >> 16); };
-        const index_t offset_kv_tile = (index_t)cur_row0 * (long long)d;
-        Bf16_storage_x4 p[4];
-        for (int i = 0; i < 4; i++)
-        {
-            p[i].data[0] = float2bf16(scores(0, i * 4));
-            p[i].data[1] = float2bf16(scores(0, i * 4 + 1));
-            p[i].data[2] = float2bf16(scores(0, i * 4 + 2));
-            p[i].data[3] = float2bf16(scores(0, i * 4 + 3));
-        }
-        int row_offset_v[4];
-        for (int i = 0; i < 4; i++)
-        {
-            row_offset_v[i] = calc_row_and_col_v(i);
-        }
-        // __syncthreads();
-        // #if 1
-        {
-            constexpr int k_val = (0);
-            buffer_load_lds_v(row_offset_v[k_val], col_offset_v, k_val, 0, block_idx, offset_k);
-            buffer_load_lds_v(row_offset_v[k_val + 1], col_offset_v, k_val + 1, 0, block_idx, offset_k);
-            buffer_load_lds_v(row_offset_v[k_val + 2], col_offset_v, k_val + 2, 0, block_idx, offset_k);
-            buffer_load_lds_v(row_offset_v[k_val + 3], col_offset_v, k_val + 3, 0, block_idx, offset_k);
-                            __builtin_amdgcn_sched_barrier(0);
-            asm volatile("s_waitcnt vmcnt(3) \n\t s_barrier\n\t");
-                __builtin_amdgcn_sched_barrier(0);
-            flash::pv_gemm<k_val, 0>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);
-            flash::pv_gemm<k_val, 1>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);
-            flash::pv_gemm<k_val, 2>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);
-            flash::pv_gemm<k_val, 3>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);
-                            __builtin_amdgcn_sched_barrier(0);
-            asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");
-                __builtin_amdgcn_sched_barrier(0);
-            buffer_load_lds_v(row_offset_v[k_val], col_offset_v, k_val, 1, block_idx, offset_k);
-
-            flash::pv_gemm<k_val + 1, 0>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);
-            flash::pv_gemm<k_val + 1, 1>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);
-            flash::pv_gemm<k_val + 1, 2>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);
-            flash::pv_gemm<k_val + 1, 3>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);
-                __builtin_amdgcn_sched_barrier(0);
-            asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");
-                __builtin_amdgcn_sched_barrier(0);
-            buffer_load_lds_v(row_offset_v[k_val + 1], col_offset_v, k_val + 1, 1, block_idx, offset_k);
-
-            flash::pv_gemm<k_val + 2, 0>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);
-            flash::pv_gemm<k_val + 2, 1>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);
-            flash::pv_gemm<k_val + 2, 2>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);
-            flash::pv_gemm<k_val + 2, 3>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);
-                __builtin_amdgcn_sched_barrier(0);
-            asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");
-                __builtin_amdgcn_sched_barrier(0);
-            buffer_load_lds_v(row_offset_v[k_val + 2], col_offset_v, k_val + 2, 1, block_idx, offset_k);
-
-            flash::pv_gemm<k_val + 3, 0>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);
-            flash::pv_gemm<k_val + 3, 1>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);
-            flash::pv_gemm<k_val + 3, 2>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);
-            flash::pv_gemm<k_val + 3, 3>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);
-                __builtin_amdgcn_sched_barrier(0);
-            asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");
-                __builtin_amdgcn_sched_barrier(0);
-            buffer_load_lds_v(row_offset_v[k_val + 3], col_offset_v, k_val + 3, 1, block_idx, offset_k);
-
-        }
-        #define LOAD_V_AND_PV_GEMM(n) \
-        {                                   \
-            constexpr int k_val = (0);   \
-            constexpr int n_val = (n);   \
-            flash::pv_gemm<k_val, n_val * 4>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val, n_val * 4 + 1>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val, n_val * 4 + 2>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val, n_val * 4 + 3>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
-                __builtin_amdgcn_sched_barrier(0); \
-            asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");  \
-                __builtin_amdgcn_sched_barrier(0); \
-            buffer_load_lds_v(row_offset_v[k_val], col_offset_v, k_val, n_val + 1, block_idx, offset_k); \
-            flash::pv_gemm<k_val + 1, n_val * 4>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val + 1, n_val * 4 + 1>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val + 1, n_val * 4 + 2>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val + 1, n_val * 4 + 3>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);  \
-                __builtin_amdgcn_sched_barrier(0); \
-            asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");  \
-                __builtin_amdgcn_sched_barrier(0); \
-                buffer_load_lds_v(row_offset_v[k_val + 1], col_offset_v, k_val + 1, n_val + 1, block_idx, offset_k); \
-            flash::pv_gemm<k_val + 2, n_val * 4>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val + 2, n_val * 4 + 1>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val + 2, n_val * 4 + 2>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val + 2, n_val * 4 + 3>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);  \
-                __builtin_amdgcn_sched_barrier(0); \
-            asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");  \
-                __builtin_amdgcn_sched_barrier(0); \
-        buffer_load_lds_v(row_offset_v[k_val + 2], col_offset_v, k_val + 2, n_val + 1, block_idx, offset_k); \
-            flash::pv_gemm<k_val + 3, n_val * 4>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val + 3, n_val * 4 + 1>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val + 3, n_val * 4 + 2>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val + 3, n_val * 4 + 3>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);  \
-                __builtin_amdgcn_sched_barrier(0); \
-            asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");  \
-                __builtin_amdgcn_sched_barrier(0); \
-            buffer_load_lds_v(row_offset_v[k_val + 3], col_offset_v, k_val + 3, n_val + 1, block_idx, offset_k); \
-        }
-        LOAD_V_AND_PV_GEMM(1);
-        LOAD_V_AND_PV_GEMM(2);
-        {
-            constexpr int n_val = (3);
-            flash::pv_gemm<0, 12>(p[0].data_64, v_lds_read_ptr, acco_f32);
-            flash::pv_gemm<0, 13>(p[0].data_64, v_lds_read_ptr, acco_f32);
-            flash::pv_gemm<0, 14>(p[0].data_64, v_lds_read_ptr, acco_f32);
-            flash::pv_gemm<0, 15>(p[0].data_64, v_lds_read_ptr, acco_f32);
-                __builtin_amdgcn_sched_barrier(0);
-            asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");
-                __builtin_amdgcn_sched_barrier(0);
-
-            flash::pv_gemm<1, 12>(p[1].data_64, v_lds_read_ptr, acco_f32);
-            flash::pv_gemm<1, 13>(p[1].data_64, v_lds_read_ptr, acco_f32);
-            flash::pv_gemm<1, 14>(p[1].data_64, v_lds_read_ptr, acco_f32);
-            flash::pv_gemm<1, 15>(p[1].data_64, v_lds_read_ptr, acco_f32);
-                __builtin_amdgcn_sched_barrier(0);
-            asm volatile("s_waitcnt vmcnt(1) \n\t s_barrier\n\t");
-                __builtin_amdgcn_sched_barrier(0);
-
-            flash::pv_gemm<2, 12>(p[2].data_64, v_lds_read_ptr, acco_f32);
-            flash::pv_gemm<2, 13>(p[2].data_64, v_lds_read_ptr, acco_f32);
-            flash::pv_gemm<2, 14>(p[2].data_64, v_lds_read_ptr, acco_f32);
-            flash::pv_gemm<2, 15>(p[2].data_64, v_lds_read_ptr, acco_f32);
-                __builtin_amdgcn_sched_barrier(0);
-            asm volatile("s_waitcnt vmcnt(0) \n\t s_barrier\n\t");
-                __builtin_amdgcn_sched_barrier(0);
-
-            flash::pv_gemm<3, 12>(p[3].data_64, v_lds_read_ptr, acco_f32);
-            flash::pv_gemm<3, 13>(p[3].data_64, v_lds_read_ptr, acco_f32);
-            flash::pv_gemm<3, 14>(p[3].data_64, v_lds_read_ptr, acco_f32);
-            flash::pv_gemm<3, 15>(p[3].data_64, v_lds_read_ptr, acco_f32);
-                __builtin_amdgcn_sched_barrier(0);
-            asm volatile("s_barrier\n\t");
-                __builtin_amdgcn_sched_barrier(0);
-        }
-
-
-
-    };
-
     for (int tile = 0; tile < n_full; ++tile) {
         const int tok_base = kv_start + tile * 64;
-        const int page_id = BT[bt_row + tok_base / ps];
-        const int cur_row0 = page_id * ps + (tok_base % ps);
-        run_block(0, cur_row0, seq_len - tok_base, false, (tile % 8) == 0);
+        const int cur_row0 = BT[bt_row + tok_base / ps] * ps + (tok_base % ps);
+        run_block(cur_row0, seq_len - tok_base, false, (tile % 8) == 0);
     }
-
     if (rem > 0) {
         const int tok_base = kv_start + n_full * 64;
-        // Zero LDS staging so masked rows never contribute NaN bits to PV (0 * x).
-        __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-        for (int idx = tid; idx < 10240; idx += 256) kv_lds[idx] = (__bf16)0;
-        __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-        const int page_id = BT[bt_row + tok_base / ps];
-        const int cur_row0 = page_id * ps + (tok_base % ps);
-        run_block(0, cur_row0, rem, true, true);
+        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+        for (int i = tid; i < 10240; i += 256) kv_lds[i] = (bf16_t)0;
+        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+        const int cur_row0 = BT[bt_row + tok_base / ps] * ps + (tok_base % ps);
+        run_block(cur_row0, rem, true, true);
     }
 
-    l_local = l_local + xor_shfl16(l_local, lane_idx);
-    l_local = l_local + xor_shfl32(l_local, lane_idx);
+    l_local += shfl_xor(l_local, lane, 16);
+    l_local += shfl_xor(l_local, lane, 32);
     l_i += l_local;
     const float inv_l = l_i > 0.f ? (1.f / l_i) : 0.f;
-    const int out_h = h_glob;
-    if (out_h < h_q) {
-        if (out_direct) {
-            GM u16 *obase = O + (long long)b_id * so_b + (long long)out_h * so_h;
+    if (h_glob < h_q) {
+        long long row_off = out_direct ? ((long long)b_id * so_b + (long long)h_glob * so_h)
+                                       : ((long long)s_id * so_s + (long long)b_id * so_b + (long long)h_glob * so_h);
+        GM u16* obase = O + row_off;
+        #pragma unroll
+        for (int ni = 0; ni < 16; ++ni) {
             #pragma unroll
-            for (int ni = 0; ni < 16; ++ni) {
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    int col = ni * 32 + g * 2 + j * 8;
-                    u16 e0 = rne_bf16(acco_f32[ni * 2][j] * inv_l);
-                    u16 e1 = rne_bf16(acco_f32[ni * 2 + 1][j] * inv_l);
-                    unsigned packed = (unsigned)e0 | ((unsigned)e1 << 16);
-                    *reinterpret_cast<GM unsigned *>(obase + col) = packed;
-                }
+            for (int j = 0; j < 4; ++j) {
+                int col = ni * 32 + g * 2 + j * 8;
+                u16 e0 = rne_bf16(acco[ni * 2][j] * inv_l);
+                u16 e1 = rne_bf16(acco[ni * 2 + 1][j] * inv_l);
+                *reinterpret_cast<GM unsigned*>(obase + col) = (unsigned)e0 | ((unsigned)e1 << 16);
             }
-        } else {
-            GM u16 *obase = O + (long long)s_id * so_s + (long long)b_id * so_b + (long long)out_h * so_h;
-            #pragma unroll
-            for (int ni = 0; ni < 16; ++ni) {
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    int col = ni * 32 + g * 2 + j * 8;
-                    u16 e0 = rne_bf16(acco_f32[ni * 2][j] * inv_l);
-                    u16 e1 = rne_bf16(acco_f32[ni * 2 + 1][j] * inv_l);
-                    unsigned packed = (unsigned)e0 | ((unsigned)e1 << 16);
-                    *reinterpret_cast<GM unsigned *>(obase + col) = packed;
-                }
-            }
-            if (g == 0) {
-                float lse = (l_i > 0.f) ? (__builtin_log2f(l_i) + m_ref) : -INFINITY;
-                LSE[s_id * sl_s + b_id * sl_b + out_h] = lse;
-            }
+        }
+        if (!out_direct && g == 0) {
+            LSE[s_id * sl_s + b_id * sl_b + h_glob] = (l_i > 0.f) ? (__builtin_log2f(l_i) + m_ref) : -INFINITY;
         }
     }
 }
@@ -692,7 +368,7 @@ if _TLE_RAW is not None:
     @_TLE_DIALECT(
         name="hip",
         file=_HIP_FRAGMENT_PATH,
-        extern_func_name="MlaRawV2",
+        extern_func_name="MlaDenseMmac",
     )
     def _mla_raw_fragment(*_args): ...
 
