@@ -133,8 +133,6 @@ ops:
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: mega_mhc_prepare
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
-- id: megamoe
-  description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: megamoe_fp8
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: mhc_fused_post_pre_with_norm

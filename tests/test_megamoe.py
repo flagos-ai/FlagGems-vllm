@@ -3017,7 +3017,9 @@ def test_megamoe_fp8_hygon_raise_if_sync_failed(monkeypatch):
 def _ppu_api():
     if flaggems_vllm.vendor_name != "thead":
         pytest.skip("requires the PPU backend")
-    return importlib.import_module("flaggems_vllm.runtime.backend._thead.ops.megamoe")
+    from flaggems_vllm.testing.megamoe_ppu import api
+
+    return api
 
 
 def _require_ppu_device():
@@ -3029,12 +3031,13 @@ def _require_ppu_device():
 
 @pytest.mark.megamoe
 def test_megamoe_is_exported_on_ppu():
-    api = _ppu_api()
-    assert callable(api.megamoe)
-    assert flaggems_vllm.megamoe is api.megamoe
-    package = importlib.import_module(
-        "flaggems_vllm.runtime.backend._thead.mega.megamoe"
+    package = _ppu_api()
+    # Check that the public dispatcher, backend export and package share one API.
+    api = importlib.import_module(  # noqa: flaggems_vllm_dispatch
+        "flaggems_vllm.runtime.backend._thead.ops.megamoe"
     )
+    assert callable(flaggems_vllm.megamoe)
+    assert flaggems_vllm.megamoe is api.megamoe
     assert package.megamoe is api.megamoe
     assert package.pack_gate_up_rows is api.pack_gate_up_rows
     assert package.peer_buffer_sizes is api.peer_buffer_sizes
@@ -3292,18 +3295,13 @@ def _run_ppu_fused_worker(ep, sizes):
     """
     from types import SimpleNamespace
 
-    from flaggems_vllm.runtime.backend._thead.ops.megamoe import (
-        MegaMoEConfig,
-        MegaMoEContext,
-        megamoe,
-        pack_gate_up_rows,
-    )
+    api = _ppu_api()
 
     with StandaloneSailshmem(SimpleNamespace(num_ranks=ep)) as runtime:
         rank, dev = runtime.rank, runtime.device
         epr = 256 // ep
-        configs = [MegaMoEConfig(t, 2048, 512, 256, 8, ep, rank) for t in sizes]
-        sizes_by_t = [MegaMoEContext.peer_buffer_sizes(c) for c in configs]
+        configs = [api.MegaMoEConfig(t, 2048, 512, 256, 8, ep, rank) for t in sizes]
+        sizes_by_t = [api.MegaMoEContext.peer_buffer_sizes(c) for c in configs]
         tables = runtime.allocate(
             {name: max(row[name] for row in sizes_by_t) for name in sizes_by_t[0]}
         )
@@ -3314,7 +3312,7 @@ def _run_ppu_fused_worker(ep, sizes):
         w2[:, 1024:].fill_(-1)
         s1 = torch.ones((epr, 1024, 1), dtype=torch.float32) / 2048
         s1[:, :512] *= 64
-        s1 = pack_gate_up_rows(s1.to(dev))
+        s1 = api.pack_gate_up_rows(s1.to(dev))
         experts = torch.arange(256)
         code = 1 + (3 * (experts // epr) + 5 * experts) % 8
         s2 = (
@@ -3339,7 +3337,7 @@ def _run_ppu_fused_worker(ep, sizes):
             )
 
             def run(hidden=x, scales=input_scales, first=w1p, context=ctx, routes=ids):
-                return megamoe(
+                return flaggems_vllm.megamoe(
                     hidden,
                     scales,
                     first,

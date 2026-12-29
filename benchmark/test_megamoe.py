@@ -1796,18 +1796,13 @@ def test_megamoe_hygon_benchmark_arch_isolation(monkeypatch):
 
 
 def _run_ppu_worker(config: _BenchmarkConfig):
-    from flaggems_vllm.runtime.backend._thead.ops.megamoe import (
-        MegaMoEConfig,
-        megamoe,
-        pack_gate_up_rows,
-    )
     from flaggems_vllm.testing import megamoe_ppu as ppu
 
     if config.warmup < 0 or config.iterations < 1:
         raise ValueError("Expected nonnegative warmup and positive iterations")
     with ppu.StandaloneSailshmem(config) as runtime:
         rank, device = runtime.rank, runtime.device
-        shape = MegaMoEConfig(
+        shape = ppu.api.MegaMoEConfig(
             config.tokens,
             config.hidden,
             config.intermediate,
@@ -1822,16 +1817,17 @@ def _run_ppu_worker(config: _BenchmarkConfig):
         local = slice(rank * epr, (rank + 1) * epr)
         x, ids, router = [cpu[name][rank].to(device) for name in ("x", "ids", "router")]
         w1, w2 = context.pack_weights(
-            pack_gate_up_rows(cpu["w1"][local].to(device)), cpu["w2"][local].to(device)
+            ppu.api.pack_gate_up_rows(cpu["w1"][local].to(device)),
+            cpu["w2"][local].to(device),
         )
-        s1 = pack_gate_up_rows(cpu["s1"][local].to(device))
+        s1 = ppu.api.pack_gate_up_rows(cpu["s1"][local].to(device))
         s2 = cpu["s2"][local].to(device)
         quantized, scales, routes = ppu.ppu_input_views(context)
         operands = (quantized, scales, w1, s1, w2, s2, router, routes)
 
         if config.validate:
             ppu.pre_dispatch(context, x, ids, quantized)
-            actual = megamoe(*operands, context=context)
+            actual = flaggems_vllm.megamoe(*operands, context=context)
             runtime.synchronize()
             reference = ppu.reference_int8_moe(
                 quantized.cpu(),
@@ -1850,7 +1846,7 @@ def _run_ppu_worker(config: _BenchmarkConfig):
         end = torch.cuda.Event(enable_timing=True, external=True)
         ppu.pre_dispatch(context, x, ids, quantized)
         start.record()
-        megamoe(*operands, context=context)
+        flaggems_vllm.megamoe(*operands, context=context)
         end.record()
         runtime.synchronize()
 
@@ -1858,7 +1854,7 @@ def _run_ppu_worker(config: _BenchmarkConfig):
         with torch.cuda.graph(graph, stream=torch.cuda.Stream()):
             ppu.pre_dispatch(context, x, ids, quantized)
             start.record()
-            output = megamoe(*operands, context=context)
+            output = flaggems_vllm.megamoe(*operands, context=context)
             end.record()
         # Ensure validation reads a new result even with zero warmup replays.
         output.fill_(float("nan"))

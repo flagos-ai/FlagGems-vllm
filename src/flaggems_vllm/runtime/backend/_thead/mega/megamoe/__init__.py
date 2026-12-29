@@ -14,14 +14,17 @@
 
 """PPU INT8 MegaMoE with caller-owned workspace and dynamic routing."""
 
+from . import api
 from .api import (
     FusedMegaMoEContext,
     MegaMoEConfig,
     MegaMoEContext,
-    megamoe,
     pack_gate_up_rows,
     peer_buffer_sizes,
 )
+
+# Keep the same lazy megamoe export as the context module.
+__getattr__ = api.__getattr__
 
 __all__ = [
     "FusedMegaMoEContext",

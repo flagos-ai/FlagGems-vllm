@@ -30,6 +30,8 @@ import flaggems_vllm
 if flaggems_vllm.vendor_name == "thead":
     from triton.language.extra.cuda import libdevice
 
+    from flaggems_vllm.runtime.backend._thead.mega import megamoe as api
+
 
 class _SailshmemUniqueId(ctypes.Structure):
     _fields_ = [
@@ -258,13 +260,11 @@ def make_ppu_cpu_inputs(config):
 
 def make_ppu_context(config, runtime, peer_tables=None):
     """Create a collective context with optional caller-owned symmetric tables."""
-    from flaggems_vllm.runtime.backend._thead.ops.megamoe import MegaMoEContext
-
     if (config.rank, config.num_ranks) != (runtime.rank, runtime.world_size):
         raise ValueError("MegaMoE rank or world size does not match sailSHMEM")
     if peer_tables is None:
-        peer_tables = runtime.allocate(MegaMoEContext.peer_buffer_sizes(config))
-    return MegaMoEContext(config, runtime.device, peer_tables, runtime.barrier)
+        peer_tables = runtime.allocate(api.MegaMoEContext.peer_buffer_sizes(config))
+    return api.MegaMoEContext(config, runtime.device, peer_tables, runtime.barrier)
 
 
 def assert_relative_l2(actual, reference):
