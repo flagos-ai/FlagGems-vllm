@@ -25,7 +25,8 @@ vendor_name = flaggems_vllm.vendor_name
 _SKIP_REASON = "gather_and_maybe_dequant_cache is currently NVIDIA-only"
 
 pytestmark = pytest.mark.skipif(
-    vendor_name != "nvidia" or not torch.cuda.is_available(),
+    (vendor_name != "nvidia" and vendor_name != "enflame")
+    or not torch.cuda.is_available(),
     reason=_SKIP_REASON,
 )
 
@@ -44,6 +45,8 @@ def _bits(tensor):
 
 
 def _assert_close(actual, expected):
+    if vendor_name == "enflame":
+        expected = utils.to_reference(expected)
     if actual.dtype in (torch.float16, torch.bfloat16, torch.float32):
         actual_bits = _bits(actual)
         expected_bits = _bits(expected)
@@ -100,6 +103,8 @@ def test_gather_and_maybe_dequant_cache_matches_reference(
     flaggems_vllm.gather_and_maybe_dequant_cache(
         src, actual, bt, cu, tts, total, kv_cache_dtype, scale, seq_starts
     )
+    if vendor_name == "enflame":
+        expected = utils.to_reference(expected)
     utils.gems_assert_equal(actual, expected)
     if _HAS_NATIVE:
         native = init.clone()

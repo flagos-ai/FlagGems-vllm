@@ -30,7 +30,9 @@ def _separate_pre_norm(*args):
 
 
 @pytest.mark.mhc_pre_with_norm
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MThreads only")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("mthreads", "enflame"), reason="MThreads only"
+)
 def test_mthreads_mhc_pre_with_norm():
     bench = MThreadsPreNormBenchmark(
         op_name="mhc_pre_with_norm",
