@@ -43,7 +43,10 @@ import os
 
 import torch
 
-from flaggems_vllm.ops.FLA.chunk_kda import _fused_kda_gate_beta
+from flaggems_vllm.ops.FLA.chunk_kda import (
+    _fused_kda_gate_beta,
+    _validate_chunk_kda_inputs,
+)
 from flaggems_vllm.ops.FLA.chunk_kda import chunk_kda as _generic_chunk_kda
 from flaggems_vllm.ops.FLA.chunk_kda import chunk_kda_fwd as _generic_chunk_kda_fwd
 from flaggems_vllm.ops.FLA.chunk_kda import (
@@ -62,6 +65,10 @@ from flaggems_vllm.runtime.backend._metax.ops.FLA.kda_ho_seg import (
 )
 from flaggems_vllm.runtime.backend._metax.ops.FLA.kda_intra import (
     _kda_fwd_intra_triton_metax,
+)
+from flaggems_vllm.runtime.backend._metax.ops.FLA.kda_prefill_tle import (
+    can_use_metax_tle_kda_prefill,
+    chunk_kda_prefill_tle_metax,
 )
 
 logger = logging.getLogger(__name__)
@@ -304,14 +311,102 @@ def chunk_kda_fwd_with_cumulative_g(
     return o, final_state
 
 
-# The old raw-gate entry is unchanged on MetaX: it takes the raw gate plus
-# ``A_log``/``dt_bias``, activates the gate itself and already picks its intra
-# form from ``lower_bound`` analytically, so the new entries have nothing to
-# teach it -- and this module must not hand it the pre-activated contract.
-# It is re-exported here only so ``from ..._metax.ops.FLA import chunk_kda`` keeps
-# resolving to a callable on this backend, exactly as before this module was
-# added.
-chunk_kda = _generic_chunk_kda
+def chunk_kda(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    use_qk_l2norm_in_kernel: bool = True,
+    use_gate_in_kernel: bool = True,
+    use_beta_sigmoid_in_kernel: bool = True,
+    allow_neg_eigval: bool = False,
+    safe_gate: bool = True,
+    lower_bound: float | None = None,
+    state_v_first: bool = False,
+    cu_seqlens: torch.LongTensor | None = None,
+    chunk_size: int = 16,
+    **kwargs,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """MetaX raw-gate KDA prefill with CommonIR/TLE fast path."""
+    logger.debug("GEMS_METAX CHUNK_KDA")
+    A_log = kwargs.get("A_log")
+    dt_bias = kwargs.get("dt_bias")
+    if not _forced_generic() and can_use_metax_tle_kda_prefill(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        A_log,
+        dt_bias,
+        lower_bound,
+        cu_seqlens,
+        chunk_size,
+        use_gate_in_kernel=use_gate_in_kernel,
+        safe_gate=safe_gate,
+        allow_neg_eigval=allow_neg_eigval,
+        max_t_k64=None,
+    ):
+        _validate_chunk_kda_inputs(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            initial_state=initial_state,
+            cu_seqlens=cu_seqlens,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            chunk_size=chunk_size,
+            state_v_first=state_v_first,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            use_gate_in_kernel=use_gate_in_kernel,
+            use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
+            allow_neg_eigval=allow_neg_eigval,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
+        )
+        return chunk_kda_prefill_tle_metax(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            A_log,
+            dt_bias,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            lower_bound=float(lower_bound),
+            state_v_first=state_v_first,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            apply_sigmoid_beta=use_beta_sigmoid_in_kernel,
+            chunk_size=chunk_size,
+        )
+    return _generic_chunk_kda(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale=scale,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        use_gate_in_kernel=use_gate_in_kernel,
+        use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
+        allow_neg_eigval=allow_neg_eigval,
+        safe_gate=safe_gate,
+        lower_bound=lower_bound,
+        state_v_first=state_v_first,
+        cu_seqlens=cu_seqlens,
+        chunk_size=chunk_size,
+        **kwargs,
+    )
 
 
 def chunk_kda_with_fused_gate_fwd(
@@ -380,30 +475,61 @@ def chunk_kda_with_fused_gate_fwd(
         raise NotImplementedError(
             "chunk_kda_with_fused_gate_fwd requires chunk_size=16, got " f"{chunk_size}"
         )
-    gate, beta = _fused_kda_gate_beta(
+    if can_use_metax_tle_kda_prefill(
+        q,
+        k,
+        v,
         raw_g,
         raw_beta,
         A_log,
         g_bias,
         lower_bound,
-        out_dtype=q.dtype,
-        beta_dtype=q.dtype,
-    )
-    o, final_state = _metax_fwd(
-        q,
-        k,
-        v,
-        gate,
-        beta,
-        scale,
-        initial_state,
-        output_final_state,
         cu_seqlens,
-        None,
-        use_qk_l2norm_in_kernel,
-        False,
-        state_v_first,
-    )
+        chunk_size,
+        max_t_k64=1024,
+    ):
+        o, final_state = chunk_kda_prefill_tle_metax(
+            q,
+            k,
+            v,
+            raw_g,
+            raw_beta,
+            A_log,
+            g_bias,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            lower_bound=float(lower_bound),
+            state_v_first=state_v_first,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            apply_sigmoid_beta=True,
+            chunk_size=chunk_size,
+        )
+    else:
+        gate, beta = _fused_kda_gate_beta(
+            raw_g,
+            raw_beta,
+            A_log,
+            g_bias,
+            lower_bound,
+            out_dtype=q.dtype,
+            beta_dtype=q.dtype,
+        )
+        o, final_state = _metax_fwd(
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            scale,
+            initial_state,
+            output_final_state,
+            cu_seqlens,
+            None,
+            use_qk_l2norm_in_kernel,
+            False,
+            state_v_first,
+        )
     if out is not None:
         out.copy_(o)
         o = out

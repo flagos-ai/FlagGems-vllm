@@ -12,9 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from flaggems_vllm.ops.FLA.fused_recurrent_gated_delta_rule import (
-    fused_recurrent_gated_delta_rule_fwd,
-)
 from flaggems_vllm.runtime.backend._metax.ops.bf16_paged_mqa_logits import (
     bf16_paged_mqa_logits,
 )
@@ -37,6 +34,9 @@ from flaggems_vllm.runtime.backend._metax.ops.deep_gemm_fp8_o_proj import (
 from flaggems_vllm.runtime.backend._metax.ops.dsv41_o_proj import dsv41_o_proj
 from flaggems_vllm.runtime.backend._metax.ops.FLA.chunk_kda_fwd_intra import (
     chunk_kda_fwd_intra,
+)
+from flaggems_vllm.runtime.backend._metax.ops.FLA.fused_recurrent_gated_delta_rule import (
+    fused_recurrent_gated_delta_rule_fwd,
 )
 from flaggems_vllm.runtime.backend._metax.ops.FLA.fused_recurrent_kda_fwd import (
     fused_recurrent_kda_fwd,
