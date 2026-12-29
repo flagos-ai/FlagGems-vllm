@@ -63,6 +63,9 @@ SMALL_WORKLOADS = (
     Workload("small_k4096_n11008", "small", 512, 11008, 4, 2),
     Workload("small_k4096_n14336", "small", 512, 14336, 4, 3),
     Workload("small_k4096_n32000", "small", 512, 32000, 4, 4),
+    Workload("small_k2048_n4096_2bit", "small", 256, 4096, 2, 14),
+    Workload("small_k768_n4096_3bit", "small", 96, 4096, 3, 15),
+    Workload("small_k2048_n4096_8bit", "small", 256, 4096, 8, 16),
 )
 
 MEDIUM_WORKLOADS = (
@@ -72,6 +75,8 @@ MEDIUM_WORKLOADS = (
     Workload("medium_k16384_n4096", "medium", 2048, 4096, 4, 7),
     Workload("medium_k8192_n8192", "medium", 1024, 8192, 4, 8),
     Workload("medium_k8192_n11008", "medium", 1024, 11008, 4, 9),
+    Workload("medium_k8192_n4096_2bit", "medium", 1024, 4096, 2, 17),
+    Workload("medium_k6144_n11008_3bit", "medium", 768, 11008, 3, 18),
 )
 
 LARGE_WORKLOADS = (
@@ -80,6 +85,9 @@ LARGE_WORKLOADS = (
     Workload("large_k16384_n8192", "large", 2048, 8192, 4, 11),
     Workload("large_k11008_n11008", "large", 1376, 11008, 4, 12),
     Workload("large_k16384_n11008", "large", 2048, 11008, 4, 13),
+    Workload("large_k32768_n4096_2bit", "large", 4096, 4096, 2, 19),
+    Workload("large_k24576_n4096_3bit", "large", 3072, 4096, 3, 20),
+    Workload("large_k32768_n4096_8bit", "large", 4096, 4096, 8, 21),
 )
 
 WORKLOADS = SMALL_WORKLOADS + MEDIUM_WORKLOADS + LARGE_WORKLOADS
