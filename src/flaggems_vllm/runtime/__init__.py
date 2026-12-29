@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+import warnings
 from contextlib import contextmanager
 
 from . import backend, error
@@ -77,6 +79,17 @@ def replace_customized_ops(_globals):
         SpecOpRegistrar(registry=_globals, vendor=device.vendor_name).apply()
     except RuntimeError as e:
         error.customized_op_replace_error(e)
+
+    # Bind against the final vendor exports before the package defines aliases.
+    if os.environ.get("FLAGGEMS_VLLM_USE_CPP") == "1":
+        try:
+            from flaggems_vllm_cpp.dispatch import install_cpp_ops
+        except ImportError as exc:
+            warnings.warn(
+                f"FlagGems-vllm C++ disabled: {exc}", RuntimeWarning, stacklevel=3
+            )
+        else:
+            install_cpp_ops(_globals, device.vendor_name)
 
 
 def get_expand_config(op_name, yaml_path=None):
