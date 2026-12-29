@@ -23,6 +23,9 @@ from flaggems_vllm import runtime
 from flaggems_vllm.ops.muse_spark_mul_tanh_soft_cap import (
     _validate_muse_spark_mul_tanh_soft_cap,
 )
+from flaggems_vllm.ops.muse_spark_mul_tanh_soft_cap import (
+    muse_spark_mul_tanh_soft_cap as _generic_muse_spark_mul_tanh_soft_cap,
+)
 from flaggems_vllm.runtime.backend._ascend.device import get_device_core_counts
 from flaggems_vllm.utils import tl_extra_shim
 
@@ -32,30 +35,6 @@ tanh = tl_extra_shim.tanh
 _BLOCK_SIZE_SMALL = 8192
 _BLOCK_SIZE_LARGE = 16384
 _LARGE_ITEMS_THRESHOLD = 2_000_000
-_MAX_PROGRAMS = 65535
-_VECTOR_CORES_CACHE = {}
-
-
-def _get_vector_core_num(device) -> int:
-    index = device.index
-    if index is None:
-        index = runtime.torch_device_fn.current_device()
-    index = int(index)
-    cached = _VECTOR_CORES_CACHE.get(index)
-    if cached is not None:
-        return cached
-    try:
-        _, cores = get_device_core_counts(torch.device(device.type, index))
-    except RuntimeError:
-        logger.warning(
-            "muse_spark_mul_tanh_soft_cap: unable to query Ascend vector core "
-            "count for device %s; falling back to %d programs",
-            index,
-            _MAX_PROGRAMS,
-        )
-        return 0
-    _VECTOR_CORES_CACHE[index] = cores
-    return cores
 
 
 @triton.jit(do_not_specialize=["total_items", "multiplier", "soft_cap_temp"])
@@ -101,8 +80,12 @@ def muse_spark_mul_tanh_soft_cap(
 
     block_size = _select_block_size(total_items)
     num_tiles = triton.cdiv(total_items, block_size)
-    vector_cores = _get_vector_core_num(out.device)
-    programs = min(num_tiles, vector_cores or _MAX_PROGRAMS, _MAX_PROGRAMS)
+    try:
+        _, vector_cores = get_device_core_counts(out.device)
+    except RuntimeError:
+        _generic_muse_spark_mul_tanh_soft_cap(out, input, multiplier, soft_cap_temp)
+        return
+    programs = min(num_tiles, vector_cores)
 
     with runtime.torch_device_fn.device(out.device):
         _muse_spark_mul_tanh_soft_cap_ascend_kernel[(programs,)](
