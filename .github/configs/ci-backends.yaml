@@ -31,10 +31,11 @@
 #
 # Scheduling (tools/select_ci_backends.py):
 # every primary platform below (`hygon`, `thead`, `ascend`, `iluvatar`,
-# `metax`, `mthreads`, `nvidia`) sets `run_by_default: true`, so all seven
-# platforms run automatically whenever a change selects tests or smoke
-# (`include_defaults`). Platforms can also still be targeted via `vendor/*`
-# labels or `ci/all-vendors`.
+# `metax`, `mthreads`, `nvidia`) sets `run_by_default: true`. Default platforms
+# run for shared/test/common changes (`include_defaults`), while PRs that only
+# touch vendor backend directories (`runtime/backend/_<vendor>/`) or carry an
+# explicit `vendor/*` label run only the targeted platform(s) unless
+# `ci/all-vendors` is also set.
 #
 # Schema: intentionally mirrors FlagOps' `flagos-user-tests/resource_map.yaml`
 # (`platforms.<name>` -> runner labels + container image + container options)
