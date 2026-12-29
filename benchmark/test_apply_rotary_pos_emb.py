@@ -22,6 +22,14 @@ from . import base, consts
 
 def _native_op():
     """Resolve a native kernel without loading an inference framework."""
+    if flaggems_vllm.vendor_name == "iluvatar":
+        # ixformer exposes the same in-place Q/K interface without importing vLLM.
+        try:
+            from ixformer import vllm_rotary_embedding
+        except (ImportError, OSError, RuntimeError, AttributeError):
+            return None
+        return vllm_rotary_embedding
+
     if flaggems_vllm.vendor_name == "thead":
         try:
             from flash_attn.layers.rotary import apply_rotary_emb
