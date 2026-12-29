@@ -266,3 +266,37 @@ def test_mhc_post_validation():
 
     with pytest.raises(ValueError):
         flaggems_vllm.mhc_post(residual, residual, post_layer_mix, comb_res_mix)
+
+
+@pytest.mark.mhc_post
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX C588 dispatch")
+@pytest.mark.parametrize("n", [1, 4, 5, 65, 513, 1024, 1025])
+def test_mhc_post_c588(n, monkeypatch):
+    import inspect
+
+    mod = inspect.getmodule(flaggems_vllm.mhc_post)
+    assert mod.__name__.endswith("._metax.ops.mhc_post")
+    x, residual, post, mix = _make_generic_data(n, 4, 3584)
+    if not mod._is_c588(x.device.index):
+        pytest.skip("requires C588")
+
+    calls = []
+    generic = mod._generic_mhc_post
+
+    def record(*args, **kwargs):
+        calls.append(True)
+        return generic(*args, **kwargs)
+
+    monkeypatch.setattr(mod, "_generic_mhc_post", record)
+    ref = (
+        post * x.float().unsqueeze(1) + torch.matmul(mix.mT, residual.float())
+    ).bfloat16()
+    for layout, matrix in ((MixLayout.TRANSPOSED, mix), (MixLayout.NATURAL, mix.mT)):
+        actual = flaggems_vllm.mhc_post(
+            x, residual, post.squeeze(-1), matrix, mix_layout=layout
+        )
+        if n <= 1024:
+            torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+        else:
+            torch.testing.assert_close(actual, ref, rtol=1e-2, atol=0.03125)
+    assert len(calls) == (0 if n <= 1024 else 2)

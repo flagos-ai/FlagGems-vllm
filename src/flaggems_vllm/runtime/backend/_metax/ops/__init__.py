@@ -131,6 +131,7 @@ from flaggems_vllm.runtime.backend._metax.ops.matmul_persistent import matmul_pe
 from flaggems_vllm.runtime.backend._metax.ops.megagate import megagate
 from flaggems_vllm.runtime.backend._metax.ops.megamhc import mega_mhc, mega_mhc_prepare
 from flaggems_vllm.runtime.backend._metax.ops.megapreattention import megapreattention
+from flaggems_vllm.runtime.backend._metax.ops.mhc_post import mhc_post
 from flaggems_vllm.runtime.backend._metax.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._metax.ops.mhc_shifted_post_pre import (
     mhc_shifted_post_pre,
@@ -238,6 +239,7 @@ __all__ = [
     "mega_mhc_prepare",
     "megagate",
     "megapreattention",
+    "mhc_post",
     "mhc_pre_broadcast",
     "mhc_shifted_post_pre",
     "moe_permute",
