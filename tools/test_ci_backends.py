@@ -357,10 +357,18 @@ class RepositoryCiBackendsConfigTest(unittest.TestCase):
         )
 
     def test_every_platform_has_a_vendor_label(self):
-        # Without a label a platform could only run through `ci/all-vendors`.
+        # Every enabled vendor platform needs a vendor/* label so it can be
+        # scheduled by hand without `ci/all-vendors`. The disabled `nvidia`
+        # A100 entry is reserved for `triton-test` and must not carry
+        # `vendor/NVIDIA` (which belongs to H20 in `.github/backends.json`).
         for name, entry in self.platforms.items():
             with self.subTest(platform=name):
-                self.assertTrue(entry.get("label", "").startswith("vendor/"))
+                if name == "nvidia":
+                    self.assertFalse(entry.get("enabled", True))
+                    self.assertFalse(entry.get("run_by_default", False))
+                    self.assertEqual(entry.get("label", ""), "")
+                else:
+                    self.assertTrue(entry.get("label", "").startswith("vendor/"))
 
     def test_each_platform_maps_to_an_existing_backend_directory(self):
         # Path routing keys on the vendor prefix of `backend`; a typo would
@@ -381,8 +389,23 @@ class RepositoryCiBackendsConfigTest(unittest.TestCase):
         ]
         self.assertEqual(
             defaults,
-            ["hygon", "thead", "ascend", "iluvatar", "metax", "mthreads", "nvidia"],
+            ["hygon", "thead", "ascend", "iluvatar", "metax", "mthreads"],
         )
+
+    def test_nvidia_a100_is_excluded_from_vendor_backend_tests(self):
+        selected_default = select_ci_backends.select_platforms(
+            self.platforms,
+            set(),
+            labels={"vendor/NVIDIA"},
+            all_enabled=True,
+            changed_files={"src/flaggems_vllm/runtime/backend/_nvidia/ops/x.py"},
+            include_defaults=True,
+        )
+        self.assertNotIn("nvidia", [entry["platform"] for entry in selected_default])
+        # Explicit `--only nvidia` still resolves the A100 container for
+        # `triton-test` and `random-test.yaml`.
+        selected_only = select_ci_backends.select_platforms(self.platforms, {"nvidia"})
+        self.assertEqual([entry["platform"] for entry in selected_only], ["nvidia"])
 
     def test_capability_smoke_test_paths_exist(self):
         capabilities = json.loads(CAPABILITIES_PATH.read_text(encoding="utf-8"))

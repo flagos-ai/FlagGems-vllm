@@ -12,35 +12,26 @@ benchmark merely because FlagGems can create its vendor environment.
   Triage applies the path labels in a separate `pull_request_target` run, so
   the labels in the event payload can be stale. If the wait or the lookup
   fails, the job falls back to the payload labels.
-- The `python-op`, `backend-tests` and `vendor-container-tests` jobs decide in
-  their own `if:` whether to run, from the `preprocess` outputs (`should_run`,
-  the backend matrices and the fresh `labels`). The trust rules are written
-  there and checked by `CiWorkflowPolicyTest` in `tools/test_ci_helpers.py`.
-- Pull requests select a non-NVIDIA backend either through the exact `label`
-  values in `.github/backends.json` or by changing a path
-  under `src/flaggems_vllm/runtime/backend/_<vendor>/`. Automatic path
-  inference is limited to profiles with `auto_select: true` in the local
-  capability policy, so a runner/profile must pass explicit bring-up before
-  becoming an automatic required check. An exact vendor label still schedules
-  an unvalidated profile for an explicit bring-up or revalidation run.
-- `ci/all-vendors` selects every enabled non-NVIDIA backend. Use it only for a
-  deliberate maintainer-approved validation run.
+- The `triton-test` and `backend-tests` jobs decide in their own `if:` whether
+  to run, from the `preprocess` outputs (`should_run`, the backend matrix, and
+  the fresh `labels`). The trust rules are written there and checked by
+  `CiWorkflowPolicyTest` in `tools/test_ci_helpers.py`.
+- `triton-test` runs upstream Triton (`COMPILER=triton`) on the A100 container
+  runner (`nvidia-a100-1`, `nvcr.io/nvidia/vllm`), matching FlagGems'
+  `triton-test` lane. It is never mixed into vendor `backend-tests`.
+- `backend-tests` runs bare-runner backends from `.github/backends.json`
+  (including NVIDIA H20 `nvidia-cuda133`, marked `run_by_default: true`) and
+  enabled vendor container platforms from `.github/configs/ci-backends.yaml`
+  (`hygon`, `thead`, `ascend`, `iluvatar`, `metax`, `mthreads`).
+- Pull requests select backends by default when tests are selected
+  (`should_run == 'true'`), or explicitly through `vendor/*` labels,
+  `ci/all-vendors`, or changes under `src/flaggems_vllm/runtime/backend/_<vendor>/`.
 - Pull requests run correctness tests only. Selected core benchmarks run on
   `main` pushes or when `run_benchmarks` is selected in `workflow_dispatch`.
-- `ci/nvidia` opts a fork pull request into the persistent H20 nvidia lane.
-  Only repository collaborators with write access can add the label; treat it
-  as an explicit maintainer trust decision before running fork-controlled
-  code on H20. Same-repository pull requests do not need this label.
-- `workflow_dispatch` can select all non-NVIDIA backends with
-  `run_non_nvidia`; it also runs the H20 preflight/baseline so the result has
-  a known reference lane.
-- During backend bring-up, a `main` push does not automatically select every
-  non-NVIDIA backend. Enable that fan-out only after every production runner
-  has passed its individual validation.
-- Fork pull requests may enter selected non-NVIDIA self-hosted jobs without a
-  per-run maintainer gate. H20 remains restricted to same-repository pull
-  requests by default, or to fork pull requests labeled `ci/nvidia`.
-  Dependabot pull requests remain excluded.
+- Fork pull requests are allowed to run both `triton-test` (A100) and
+  `backend-tests` (including H20 `nvidia-cuda133`), gated by repository-level
+  GitHub Actions fork-approval settings. Dependabot pull requests remain
+  excluded.
 - Treat every file in a fork checkout as arbitrary code, including workflow
   files, local actions, package build hooks, setup scripts, and tests. Every
   non-NVIDIA runner exposed to this public repository must therefore be a
@@ -422,14 +413,13 @@ successfully first, then add it to the ruleset.
 
 `unittest-required` runs with `if: always()`. Unlike FlagGems, which accepts
 any `success` or `skipped` result, it works out from `preprocess` (the
-`should_run` and backend flags, the fresh labels, the event, the PR author and
-head repository) which lanes were expected to run. `python-op` and
-`backend-tests` must be `success` when expected and `skipped` otherwise, so a
-broken `if:` that skips a lane by mistake fails the gate instead of passing it.
-For a fork pull request that selects a non-NVIDIA backend, `backend-tests` must
-succeed while `python-op` is expected to skip unless a maintainer added
-`ci/nvidia`. `vendor-container-tests` is not part of the gate while it is in
-its observation period (`continue-on-error: true`).
+`should_run` and backend flags, the fresh labels, the event, and the PR author)
+which lanes were expected to run. `triton-test` (A100 upstream Triton) and
+`backend-tests` (including H20 `nvidia-cuda133` plus vendor platforms) must be
+`success` when expected and `skipped` otherwise, so a broken `if:` that skips a
+lane by mistake fails the gate instead of passing it. Fork pull requests run
+both `triton-test` and `backend-tests` (including H20), while `dependabot[bot]`
+remains excluded.
 
 If the repository enables merge queue, add and validate a `merge_group`
 trigger before requiring this check for the queue. The current workflow does
@@ -536,24 +526,25 @@ reserve every non-NVIDIA runner.
 - Repository Actions policy and fork approvals:
   https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository
 
-## NVIDIA A100 / NGC vLLM image
+## NVIDIA A100 / NGC vLLM image (`triton-test`)
 
-The `nvidia` platform in `.github/configs/ci-backends.yaml` runs through the
-normal `vendor-container-tests` job on the `nvidia-a100-1` runner, inside
-`nvcr.io/nvidia/vllm`. It checks the code against the torch, Triton and vLLM
-builds that ship with that image.
+The `nvidia` platform in `.github/configs/ci-backends.yaml` (`enabled: false`,
+`run_by_default: false`) holds the container configuration for the dedicated
+`triton-test` job on the `nvidia-a100-1` runner inside `nvcr.io/nvidia/vllm`
+(and for `random-test.yaml`). It checks the code against upstream Triton
+(`COMPILER=triton`) shipped with that image and is never mixed into vendor
+`backend-tests`, where NVIDIA backend testing runs on H20 (`nvidia-cuda133` in
+`.github/backends.json`).
 
 The NGC image does not ship flag-gems, so the platform sets
 `install_with_setup_sh: true`: the job runs `tools/setup.sh --no-venv
-nvidia-cuda133`, which keeps the image's torch, Triton and vLLM and adds only
-flag-gems, this repository and the test dependencies. Other vendor images
-can leave the flag unset and install the project directly. Both paths use the
-same installer for the pinned flag-gems wheel from the FlagOS daily index,
-even when the image ships a preinstalled version.
+nvidia-cuda133` with `COMPILER=triton`, which keeps the image's torch, Triton
+and vLLM and adds only flag-gems, this repository and the test dependencies.
 
 The runner is an ARC pod on a K8s node (`k8s-novolume` hook), so the platform
-declares no container volumes and GPU access comes from the pod. It follows the
-rest of the container lane: it runs by default whenever tests are selected
-(`run_by_default: true`; `vendor/NVIDIA` is only needed to force a run), observation
-period, not part of `unittest-required`, and no `ci/nvidia` fork gate. This config stays
-separate from `.github/configs/backends/*.yaml`, which drives `ops-test.yaml`.
+declares no container volumes and GPU access comes from the pod. `triton-test`
+reuses `.github/workflows/backend-test.yaml` directly (avoiding local composite
+actions under `k8s-novolume`) with `observe_only: true`, runs whenever tests
+are selected or the `triton-test` label is applied, and is tracked by
+`unittest-required`. This config stays separate from
+`.github/configs/backends/*.yaml`, which drives `ops-test.yaml`.
