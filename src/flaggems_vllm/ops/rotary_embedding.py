@@ -97,6 +97,25 @@ def _rope_head(
     )
 
 
+@triton.jit
+def _rope_half_heads(
+    src, dst, src_stride_h, dst_stride_h, cos, sin, HEADS: tl.constexpr
+):
+    # One lane owns both outputs of a pair. Tile the heads together so a
+    # narrow head does not require a separate iteration of the head loop.
+    heads = tl.arange(0, triton.next_power_of_2(HEADS))[:, None]
+    pair = tl.arange(0, 32)[None, :]
+    valid = heads < HEADS
+    src_cols = heads * src_stride_h + pair
+    dst_cols = heads * dst_stride_h + pair
+    x = tl.load(src + src_cols, valid, other=0.0)
+    y = tl.load(src + src_cols + 32, valid, other=0.0)
+    first = _rope_multiply_add(x, cos, y, -sin)
+    second = _rope_multiply_add(y, cos, x, sin)
+    tl.store(dst + dst_cols, first, valid)
+    tl.store(dst + dst_cols + 32, second, valid)
+
+
 @libentry()
 @triton.jit
 def apply_rotary_pos_emb_kernel(
@@ -130,6 +149,7 @@ def apply_rotary_pos_emb_kernel(
     ROTARY_INTERLEAVED: tl.constexpr,
     MAX_POSITION_EMBEDDINGS: tl.constexpr,
     REORDER_HEAD_LOOP: tl.constexpr,
+    PAIRED_HEADS: tl.constexpr,
 ):
     s_id = ext.program_id(0)
 
@@ -143,6 +163,30 @@ def apply_rotary_pos_emb_kernel(
 
     # note: set TRITON_DEBUG=1 to enable this check
     tl.device_assert(pos_id < MAX_POSITION_EMBEDDINGS, "position id out of bound")
+
+    if PAIRED_HEADS:
+        pair = tl.arange(0, 32)[None, :]
+        c = tl.load(cos_ptr + pair).to(tl.float32)
+        s = tl.load(sin_ptr + pair).to(tl.float32)
+        _rope_half_heads(
+            q_ptr + s_id * q_stride_s,
+            oq_ptr + s_id * oq_stride_s,
+            q_stride_h,
+            oq_stride_h,
+            c,
+            s,
+            NUM_Q_HEADS,
+        )
+        _rope_half_heads(
+            k_ptr + s_id * k_stride_s,
+            ok_ptr + s_id * ok_stride_s,
+            k_stride_h,
+            ok_stride_h,
+            c,
+            s,
+            NUM_K_HEADS,
+        )
+        return
 
     ordered_block = tl.arange(0, PADDED_HEAD_DIM)
     mask = ordered_block < HEAD_DIM
@@ -488,6 +532,23 @@ def apply_rotary_pos_emb(
     else:
         q_embed = torch.empty_like(q)
         k_embed = torch.empty_like(k)
+        # Bound each tile to 256 pairs and preserve strided head/token views.
+        paired_heads = (
+            device.vendor_name in ("mthreads", "thead")
+            and not rotary_interleaved
+            and head_dim == 64
+            and q.dtype == k.dtype
+            and q.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and 0 < q_heads <= 8
+            and 0 < k.shape[-2] <= 8
+            and q.stride(-1) == k.stride(-1) == 1
+            and q_embed.stride(-1) == k_embed.stride(-1) == 1
+            # The original head loop wins back throughput on long FP32 inputs.
+            and (
+                q.dtype != torch.float32
+                or n_tokens <= (1536 if device.vendor_name == "thead" else 8192)
+            )
+        )
 
         grid = (n_tokens,)
         with torch_device_fn.device(q_embed.device):
@@ -522,6 +583,7 @@ def apply_rotary_pos_emb(
                 rotary_interleaved,
                 MAX_POSITION_EMBEDDINGS=cos.shape[0],
                 REORDER_HEAD_LOOP=_HAS_REORDER_LOOP_LOADS,
+                PAIRED_HEADS=paired_heads,
                 **launch_options,
             )
         q_embed = q_embed.view(q_shape)

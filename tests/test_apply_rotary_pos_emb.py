@@ -151,6 +151,24 @@ def test_apply_rotary_pos_emb(
     utils.gems_assert_close(k_embed_out, k_embed_ref, dtype)
 
 
+@pytest.mark.apply_rotary_pos_emb
+def test_apply_rotary_pos_emb_noninterleaved_views():
+    # Padded head tiles must respect distinct Q/K input and output strides.
+    device = flaggems_vllm.device
+    dtype = torch.float32
+    q = torch.randn((17, 6, 96), device=device, dtype=dtype)[..., 32:]
+    k = torch.randn((17, 3, 128), device=device, dtype=dtype)[..., :64]
+    cache = torch.randn((23, 64), device=device, dtype=dtype)
+    cos, sin = cache.chunk(2, dim=-1)
+    positions = torch.arange(34, device=device)[::2] % 23
+    expected = _torch_apply_rotary_pos_emb(
+        *(utils.to_reference(t) for t in (q, k, cos, sin, positions))
+    )
+    actual = flaggems_vllm.apply_rotary_pos_emb(q, k, cos, sin, positions)
+    for out, ref in zip(actual, expected):
+        utils.gems_assert_close(out, ref, dtype)
+
+
 def _rope_inputs(n_tokens, q_heads, k_heads, head_dim, dtype, max_position=4096):
     device = flaggems_vllm.device
     q = torch.randn((n_tokens, q_heads, head_dim), dtype=dtype, device=device)
