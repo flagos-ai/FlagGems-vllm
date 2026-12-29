@@ -15,6 +15,7 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.runtime import device, torch_device_fn
+from flaggems_vllm.runtime.backend import register_op_wrapper
 from flaggems_vllm.utils import libentry
 from flaggems_vllm.utils.fp8_encode import fp8_e4m3fn_bits
 
@@ -313,11 +314,7 @@ def _fused_minimax_m3_kernel(
                 tl.store(index_cache + index_slot * 128 + d, result)
 
 
-@torch.library.custom_op(
-    "flaggems_vllm::fused_minimax_m3_qknorm_rope_kv_insert",
-    mutates_args=("qkv", "kv_cache", "index_cache", "q_out", "index_q_out"),
-)
-def _fused_minimax_m3_op(
+def _launch_minimax_m3(
     qkv: torch.Tensor,
     q_norm_weight: torch.Tensor,
     k_norm_weight: torch.Tensor,
@@ -522,6 +519,59 @@ def _fused_minimax_m3_op(
         )
 
 
+def _fused_minimax_m3_op(
+    qkv: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    k_norm_weight: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    num_heads: int,
+    num_kv_heads: int,
+    rotary_dim: int,
+    eps: float,
+    index_q_norm_weight: torch.Tensor | None,
+    index_k_norm_weight: torch.Tensor | None,
+    num_index_heads: int,
+    slot_mapping: torch.Tensor | None,
+    index_slot_mapping: torch.Tensor | None,
+    kv_cache: torch.Tensor | None,
+    index_cache: torch.Tensor | None,
+    block_size: int,
+    q_out: torch.Tensor | None,
+    index_q_out: torch.Tensor | None,
+    kv_cache_dtype: str,
+) -> None:
+    return _minimax_m3_impl.implementation(
+        qkv,
+        q_norm_weight,
+        k_norm_weight,
+        cos_sin_cache,
+        positions,
+        num_heads,
+        num_kv_heads,
+        rotary_dim,
+        eps,
+        index_q_norm_weight,
+        index_k_norm_weight,
+        num_index_heads,
+        slot_mapping,
+        index_slot_mapping,
+        kv_cache,
+        index_cache,
+        block_size,
+        q_out,
+        index_q_out,
+        kv_cache_dtype,
+    )
+
+
+_fused_minimax_m3_op = torch.library.custom_op(
+    "flaggems_vllm::fused_minimax_m3_qknorm_rope_kv_insert",
+    _fused_minimax_m3_op,
+    mutates_args=("qkv", "kv_cache", "index_cache", "q_out", "index_q_out"),
+)
+
+
 def fused_minimax_m3_qknorm_rope_kv_insert(
     qkv,
     q_norm_weight,
@@ -569,6 +619,11 @@ def fused_minimax_m3_qknorm_rope_kv_insert(
         index_q_out,
         kv_cache_dtype,
     )
+
+
+_minimax_m3_impl = register_op_wrapper(
+    fused_minimax_m3_qknorm_rope_kv_insert, _launch_minimax_m3
+)
 
 
 __all__ = ["fused_minimax_m3_qknorm_rope_kv_insert"]
