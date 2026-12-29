@@ -27,23 +27,45 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
-from flaggems_vllm.utils import tl_extra_shim
+from flaggems_vllm.utils import libentry, libtuner, tl_extra_shim
 
 logger = logging.getLogger(__name__)
 tanh = tl_extra_shim.tanh
 
-_MAX_BLOCK_SIZE = 1024
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+_TOKEN_BUCKET_TINY = 4
+_TOKEN_BUCKET_SMALL = 128
+_TOKEN_BUCKET_LARGE = 2048
 
 
+def _token_bucket(num_tokens: int) -> int:
+    """Share tuned configs between shapes with similar token counts."""
+    if num_tokens < _TOKEN_BUCKET_TINY:
+        return 0
+    if num_tokens < _TOKEN_BUCKET_SMALL:
+        return 1
+    if num_tokens < _TOKEN_BUCKET_LARGE:
+        return 2
+    return 3
+
+
+@libentry()
+@libtuner(
+    configs=runtime.get_tuned_config("gelu_tanh_and_mul"),
+    key=["d", "token_bucket"],
+    warmup=5,
+    rep=20,
+    use_cuda_graph=False,
+)
 @triton.jit
 def _gelu_tanh_and_mul_kernel(
     out_ptr,
     in_ptr,
     d,
-    blocks_per_token,
+    token_bucket,
     BLOCK_SIZE: tl.constexpr,
 ):
+    blocks_per_token = tl.cdiv(d, BLOCK_SIZE)
     pid = tl.program_id(0)
     token = pid // blocks_per_token
     block = pid - token * blocks_per_token
@@ -60,17 +82,14 @@ def _gelu_tanh_and_mul_kernel(
 
 
 def _launch(out, input, d, num_tokens):
-    block_size = min(_MAX_BLOCK_SIZE, triton.next_power_of_2(max(d, 1)))
-    blocks_per_token = triton.cdiv(d, block_size)
-    grid = (num_tokens * blocks_per_token,)
+    token_bucket = _token_bucket(num_tokens)
+    grid = lambda meta: (num_tokens * triton.cdiv(d, meta["BLOCK_SIZE"]),)
     with runtime.torch_device_fn.device(out.device):
         _gelu_tanh_and_mul_kernel[grid](
             out,
             input,
             d,
-            blocks_per_token,
-            BLOCK_SIZE=block_size,
-            num_warps=4,
+            token_bucket,
         )
 
 
