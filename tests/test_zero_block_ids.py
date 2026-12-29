@@ -562,19 +562,17 @@ def test_rejects_bad_launch_arguments(name, value, message):
 @pytest.mark.zero_block_ids
 @pytest.mark.zero_block_ids
 @pytest.mark.parametrize(
-    "ids, message",
+    "values, dtype, device, message",
     [
-        ([0.0, 1.0], "must be integers"),
-        (torch.tensor([0.0, 1.0]), "integer tensor"),
-        (torch.tensor([True, False], dtype=torch.bool), "integer tensor"),
-        (
-            torch.tensor([0.0, 1.0], dtype=torch.float16, device=DEVICE),
-            "integer tensor",
-        ),
+        ([0.0, 1.0], None, None, "must be integers"),
+        ([0.0, 1.0], None, "cpu", "integer tensor"),
+        ([True, False], torch.bool, "cpu", "integer tensor"),
+        ([0.0, 1.0], torch.float16, DEVICE, "integer tensor"),
     ],
 )
-def test_rejects_non_integer_block_ids(ids, message):
+def test_rejects_non_integer_block_ids(values, dtype, device, message):
     """A typed conversion would silently truncate float or bool IDs."""
+    ids = values if device is None else torch.tensor(values, dtype=dtype, device=device)
     kwargs = _valid_kwargs(_valid_case())
     kwargs["block_ids"] = ids
     with pytest.raises(ValueError, match=message):

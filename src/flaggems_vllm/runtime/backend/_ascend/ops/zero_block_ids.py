@@ -25,17 +25,15 @@ from threading import RLock
 
 import triton
 import triton.language as tl
-import triton.runtime.driver as triton_driver
 
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.zero_block_ids import _prepare_zero_block_ids
+from flaggems_vllm.ops.zero_block_ids import zero_block_ids as _generic_zero_block_ids
+from flaggems_vllm.runtime.backend._ascend.device import get_device_core_counts
 
 logger = logging.getLogger(__name__)
 
 _BLOCK_SIZE = 8192
-_MAX_PROGRAMS = 65535
-_VECTOR_CORES_CACHE = {}
-_FALLBACK_WARNED = set()
 _ALL_BLOCKS_PARALLEL_LOCK = RLock()
 
 
@@ -49,37 +47,6 @@ def _without_all_blocks_parallel():
         finally:
             if previous is not None:
                 os.environ["TRITON_ALL_BLOCKS_PARALLEL"] = previous
-
-
-def _device_index(device) -> int:
-    index = device.index
-    if index is None:
-        index = runtime.torch_device_fn.current_device()
-    return int(index)
-
-
-def _get_vector_core_num(device) -> int:
-    index = _device_index(device)
-    cached = _VECTOR_CORES_CACHE.get(index)
-    if cached is not None:
-        return cached
-    try:
-        props = triton_driver.active.utils.get_device_properties(index)
-        cores = int(props["num_vectorcore"])
-        if cores > 0:
-            _VECTOR_CORES_CACHE[index] = cores
-            return cores
-    except Exception:  # noqa: BLE001 - try the torch property query next
-        pass
-    try:
-        props = runtime.torch_device_fn.get_device_properties(index)
-        cores = int(getattr(props, "vector_core_num", 0) or 0)
-        if cores > 0:
-            _VECTOR_CORES_CACHE[index] = cores
-            return cores
-    except Exception:  # noqa: BLE001 - fall back to a single program
-        pass
-    return 0
 
 
 @triton.jit(do_not_specialize=["num_tasks", "n_segments", "max_chunks", "blk_size"])
@@ -146,20 +113,19 @@ def zero_block_ids(
         blk_size,
     ) = prepared
     num_tasks = ids.numel() * n_segments
-    vector_cores = _get_vector_core_num(seg_addrs.device)
-    if vector_cores > 0:
-        programs = min(num_tasks, vector_cores, _MAX_PROGRAMS)
-    else:
-        programs = 1
-        index = _device_index(seg_addrs.device)
-        if index not in _FALLBACK_WARNED:
-            logger.warning(
-                "zero_block_ids: unable to query Ascend vector core count for "
-                "device %s; falling back to %d program",
-                index,
-                programs,
-            )
-            _FALLBACK_WARNED.add(index)
+    try:
+        _, vector_cores = get_device_core_counts(seg_addrs.device)
+    except RuntimeError:
+        _generic_zero_block_ids(
+            seg_addrs,
+            seg_block_strides,
+            seg_page_sizes,
+            block_ids,
+            max_chunks,
+            blk_size,
+        )
+        return
+    programs = min(num_tasks, vector_cores)
 
     with runtime.torch_device_fn.device(seg_addrs.device):
         with _without_all_blocks_parallel():
