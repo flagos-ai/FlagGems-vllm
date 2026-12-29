@@ -28,10 +28,11 @@ from threading import RLock
 import torch
 import triton
 import triton.language as tl
-import triton.runtime.driver as triton_driver
 
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.convert_fp8 import _prepare_convert_fp8
+from flaggems_vllm.ops.convert_fp8 import convert_fp8 as _generic_convert_fp8
+from flaggems_vllm.runtime.backend._ascend.device import get_device_core_counts
 
 try:
     from triton.backends.ascend.compiler import NPUOptions
@@ -41,9 +42,6 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 _BLOCK_SIZE = 4096
-_MAX_PROGRAMS = 65535
-_VECTOR_CORES_CACHE = {}
-_FALLBACK_WARNED = set()
 _ALL_BLOCKS_PARALLEL_LOCK = RLock()
 _AUTO_BLOCKIFY_OPTION = (
     {"enable_auto_blockify": False}
@@ -62,42 +60,6 @@ def _without_all_blocks_parallel():
         finally:
             if previous is not None:
                 os.environ["TRITON_ALL_BLOCKS_PARALLEL"] = previous
-
-
-def _device_index(device) -> int:
-    index = device.index
-    if index is None:
-        index = runtime.torch_device_fn.current_device()
-    return int(index)
-
-
-def _get_vector_core_num(device) -> int:
-    index = _device_index(device)
-    if index in _VECTOR_CORES_CACHE:
-        return _VECTOR_CORES_CACHE[index]
-    cores = 0
-    try:
-        import torch_npu  # noqa: F401
-
-        with torch.npu.device(index):
-            cores = int(torch.npu.get_device_limit(index)["vector_core_num"])
-    except Exception:  # noqa: BLE001 - try Triton driver properties next
-        cores = 0
-    if cores <= 0:
-        try:
-            props = triton_driver.active.utils.get_device_properties(index)
-            cores = int(props["num_vectorcore"])
-        except Exception:  # noqa: BLE001 - try torch device properties next
-            cores = 0
-    if cores <= 0:
-        try:
-            props = runtime.torch_device_fn.get_device_properties(index)
-            cores = int(getattr(props, "vector_core_num", 0) or 0)
-        except Exception:  # noqa: BLE001 - fall back to a single program
-            cores = 0
-    cores = max(cores, 0)
-    _VECTOR_CORES_CACHE[index] = cores
-    return cores
 
 
 @triton.jit
@@ -185,20 +147,12 @@ def convert_fp8(
         return
     quantize, in_arg, out_arg, n, scale_f32, device = prepared
     num_tiles = triton.cdiv(n, _BLOCK_SIZE)
-    vector_cores = _get_vector_core_num(device)
-    if vector_cores > 0:
-        programs = min(num_tiles, vector_cores, _MAX_PROGRAMS)
-    else:
-        programs = 1
-        index = _device_index(device)
-        if index not in _FALLBACK_WARNED:
-            logger.warning(
-                "convert_fp8: unable to query Ascend vector core count for "
-                "device %s; falling back to %d program",
-                index,
-                programs,
-            )
-            _FALLBACK_WARNED.add(index)
+    try:
+        _, vector_cores = get_device_core_counts(device)
+    except RuntimeError:
+        _generic_convert_fp8(output, input, scale, kv_dtype)
+        return
+    programs = min(num_tiles, vector_cores)
 
     launch_options = {
         "num_warps": 4,

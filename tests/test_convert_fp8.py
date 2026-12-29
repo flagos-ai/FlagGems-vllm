@@ -94,6 +94,10 @@ def _generator(seed):
     return torch.Generator(device=DEVICE).manual_seed(seed)
 
 
+def _reference_device(src):
+    return torch.device("cpu") if utils.TO_CPU else src.device
+
+
 def _quant_reference(src, scale):
     # Compute on CPU: NPU has no torch.float8_e4m3fn cast kernel.
     ref = src.detach().cpu().to(torch.float32)
@@ -103,14 +107,14 @@ def _quant_reference(src, scale):
     ratio = torch.where(torch.isnan(ratio), torch.full_like(ratio, float("nan")), ratio)
     bits = ratio.clamp(-448.0, 448.0).to(FP8_E4M3FN).view(torch.uint8)
     bits = torch.where((bits & 0x7F) == 0x7F, torch.full_like(bits, 0x7F), bits)
-    return bits.to(src.device)
+    return bits.to(_reference_device(src))
 
 
 def _dequant_reference(bits, dtype, scale):
     ref_bits = bits.detach().cpu().contiguous()
     values = ref_bits.view(FP8_E4M3FN).float()
     result = (values * _scale_tensor(scale, values.device)).to(dtype)
-    return result.to(bits.device)
+    return result.to(_reference_device(bits))
 
 
 def _as_storage(bits, storage_dtype):
