@@ -41,6 +41,32 @@ def widths(h, channels, cap=1024):
 
 
 @triton.jit
+def _hc4_dense_kernel(X, P, Y, T, H: tl.constexpr, N: tl.constexpr):
+    col = tl.arange(0, H)
+    for row in range(tl.program_id(0), T, N):
+        x = X + row * (4 * H) + col
+        p = P + row * 4
+        a = tl.load(x).to(tl.float32) * tl.load(p)
+        b = tl.load(x + H).to(tl.float32) * tl.load(p + 1)
+        c = tl.load(x + 2 * H).to(tl.float32) * tl.load(p + 2)
+        d = tl.load(x + 3 * H).to(tl.float32) * tl.load(p + 3)
+        tl.store(Y + row * H + col, (a + b + c + d).to(tl.bfloat16))
+
+
+def _use_dense_hc4(x, pre_mix):
+    t, hc, h = x.shape
+    return (
+        hc == 4
+        and t >= 1024
+        and 3072 <= h <= 4096
+        and h % 512 == 0
+        and x.numel() < 2**31
+        and x.is_contiguous()
+        and pre_mix.is_contiguous()
+    )
+
+
+@triton.jit
 def _hc_generic_tv(
     X,
     P,
@@ -297,6 +323,11 @@ def hc_collapse(x, pre_mix):
             return x.new_empty((t, h))
         if not hc:
             return x.new_zeros((t, h))
+        if _use_dense_hc4(x, pre_mix):
+            # Read one whole row per iteration without a separate tail tile.
+            y = x.new_empty((t, h))
+            _hc4_dense_kernel[(40,)](x, pre_mix, y, t, h, 40, enable_fp_fusion=False)
+            return y
         launch = _hc4 if dispatch_path(x) == "hc4" else _general
         if x.stride(2) != 1:
             return launch(x, pre_mix, False)

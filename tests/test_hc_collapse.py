@@ -132,3 +132,31 @@ def test_hc_collapse_without_tensorview(shape, monkeypatch):
     torch.testing.assert_close(
         flaggems_vllm.hc_collapse(x, p), source_reference(x, p), atol=0.016, rtol=0.01
     )
+
+
+@pytest.mark.hc_collapse
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend required")
+@pytest.mark.parametrize(
+    "t,h,strided,exact",
+    [
+        (1024, 3072, False, True),
+        (1025, 3584, False, True),
+        (1537, 4096, False, True),
+        (1023, 3584, False, False),
+        (1024, 3584, True, False),
+        (1024, 3585, False, False),
+    ],
+)
+def test_hc_collapse_ascend_dense(t, h, strided, exact):
+    (x, p), _ = build_inputs(
+        {"shape": (t, 4, h), "strided": strided},
+        torch.bfloat16,
+        flaggems_vllm.device,
+    )
+    assert "._ascend." in flaggems_vllm.hc_collapse.__module__
+    result = flaggems_vllm.hc_collapse(x, p)
+    assert result.is_contiguous()
+    if exact:
+        torch.testing.assert_close(result, source_reference(x, p), atol=0, rtol=0)
+        return
+    torch.testing.assert_close(result, source_reference(x, p), atol=0.016, rtol=0.01)
