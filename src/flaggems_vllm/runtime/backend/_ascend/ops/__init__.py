@@ -47,6 +47,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.compressor import (
 from flaggems_vllm.runtime.backend._ascend.ops.concat_and_cache_mla import (
     concat_and_cache_mla,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.convert_fp8 import convert_fp8
 from flaggems_vllm.runtime.backend._ascend.ops.cooperative_topk import cooperative_topk
 from flaggems_vllm.runtime.backend._ascend.ops.cp_gather_indexer_k_quant_cache import (
     cp_gather_indexer_k_quant_cache,
@@ -381,6 +382,7 @@ __all__ = [
     "compute_slot_mappings",
     "compute_topk_scores",
     "concat_and_cache_mla",
+    "convert_fp8",
     "cooperative_topk",
     "cp_gather_indexer_k_quant_cache",
     "create_mega_mhc_context",
