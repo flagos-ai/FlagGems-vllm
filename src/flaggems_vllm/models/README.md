@@ -53,7 +53,7 @@ the shared default.
    `common/<vendor>/ops/` for overrides. For model-specific operators, use
    `<model>/common/ops/` and `<model>/<vendor>/ops/`.
 2. Import the function in the corresponding `ops/__init__.py` and add its name
-   to `__all__`.
+   to `__all__`. Register new operators in `conf/operators.yaml`.
 3. For an override, match the default implementation's filename, function name
    and signature.
 4. Add an accuracy test and a benchmark using the implementation's filename.
