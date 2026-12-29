@@ -174,29 +174,43 @@ def test_intra_invalid_shape():
 
 
 @pytest.mark.chunk_kda_fwd_intra
-@pytest.mark.skipif(gems.vendor_name != "metax", reason="MetaX specialized path")
+@pytest.mark.skipif(
+    gems.vendor_name not in ("metax", "hygon", "mthreads", "thead"),
+    reason="GPU specialized path",
+)
 @pytest.mark.parametrize(
-    "chunk_size,k,lengths", [(64, 128, [31, 65, 53]), (32, 60, [31, 65, 64])]
+    "chunk_size,k,lengths,beta",
+    [
+        (64, 128, [31, 65, 53], 1.0),
+        (32, 60, [31, 65, 64], 1.0),
+        (32, 60, [1, 32, 33], 0.01),
+        (64, 256, [63, 1, 65], 0.01),
+    ],
 )
 @torch.inference_mode()
-def test_metax_grouped_packed_fast_path(monkeypatch, chunk_size, k, lengths):
+def test_gpu_grouped_packed_fast_path(monkeypatch, chunk_size, k, lengths, beta):
     import importlib
 
     backend = importlib.import_module(  # noqa: flaggems_vllm_dispatch
-        "flaggems_vllm.runtime.backend._metax.ops.FLA.chunk_kda_fwd_intra"
+        f"flaggems_vllm.runtime.backend._{gems.vendor_name}.ops.FLA.chunk_kda_fwd_intra"
     )
     assert gems.chunk_kda_fwd_intra is backend.chunk_kda_fwd_intra
 
     def unexpected_fallback(*args, **kwargs):
-        pytest.fail("supported MetaX workload reached the portable path")
+        pytest.fail("supported GPU workload reached the portable path")
 
-    monkeypatch.setattr(backend, "portable_kda_intra", unexpected_fallback)
+    dispatch = (
+        backend
+        if gems.vendor_name == "metax"
+        else importlib.import_module("flaggems_vllm.utils.kda_intra_gpu")
+    )
+    monkeypatch.setattr(dispatch, "portable_kda_intra", unexpected_fallback)
     args, kwargs = make_inputs(
         1, sum(lengths), 2, 4, k, torch.bfloat16, chunk_size, lengths
     )
-    # Exercise automatic packed metadata construction and high-row-norm solve.
+    # Exercise automatic metadata construction and both inverse norm branches.
     kwargs.pop("chunk_indices")
-    args[3].fill_(1.0)
+    args[3].fill_(beta)
     actual = gems.chunk_kda_fwd_intra(*args, **kwargs)
     for out in actual:
         assert out.dtype == torch.bfloat16

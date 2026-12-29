@@ -38,6 +38,9 @@ from flaggems_vllm.runtime.backend._thead.ops.deepseek_v4_attention_fused_q_kv_r
     fused_q_kv_rmsnorm,
 )
 from flaggems_vllm.runtime.backend._thead.ops.dsv41_o_proj import dsv41_o_proj
+from flaggems_vllm.runtime.backend._thead.ops.FLA.chunk_kda_fwd_intra import (
+    chunk_kda_fwd_intra,
+)
 from flaggems_vllm.runtime.backend._thead.ops.flash_mla import flash_mla
 from flaggems_vllm.runtime.backend._thead.ops.flash_mla_sparse_fwd_w8a8 import (
     flash_mla_sparse_fwd_w8a8,
@@ -155,6 +158,7 @@ __all__ = [
     "build_flashinfer_mixed_sparse_indices",
     "chunk_gated_delta_rule_w8a16_int8",
     "chunk_gla_fwd_o_gk",
+    "chunk_kda_fwd_intra",
     "cooperative_topk",
     "deep_gemm_fp8_o_proj",
     "dsv41_o_proj",
