@@ -82,9 +82,9 @@ from flaggems_vllm.testing.megamoe import (  # noqa: E402
     shmem_rendezvous,
 )
 from flaggems_vllm.testing.megamoe_ppu import (  # noqa: E402
-    StandaloneSailshmem,
     assert_relative_l2,
     make_ppu_context,
+    ppu_runtime,
 )
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle  # noqa: E402
 
@@ -3269,6 +3269,19 @@ def test_megamoe_fused_graph_reuse(ep, sizes):
     _require_ppu_device()
     if torch.cuda.device_count() < ep or torch.cuda.get_device_name() != "PPU-ZW810E":
         pytest.skip(f"requires {ep} PPU-ZW810E devices")
+    from flaggems_vllm.testing.megamoe import run_workers
+    from flaggems_vllm.testing.megamoe_ppu import has_sailshmem
+
+    if not has_sailshmem():
+        run_workers(
+            ep,
+            "-m",
+            "tests.test_megamoe",
+            "--ppu-fused-worker",
+            *map(str, sizes),
+            timeout=300,
+        )
+        return
     command = ["mpirun", "--bind-to", "none", "-np", str(ep)]
     if os.geteuid() == 0:
         command.append("--allow-run-as-root")
@@ -3297,7 +3310,7 @@ def _run_ppu_fused_worker(ep, sizes):
 
     api = _ppu_api()
 
-    with StandaloneSailshmem(SimpleNamespace(num_ranks=ep)) as runtime:
+    with ppu_runtime(SimpleNamespace(num_ranks=ep)) as runtime:
         rank, dev = runtime.rank, runtime.device
         epr = 256 // ep
         configs = [api.MegaMoEConfig(t, 2048, 512, 256, 8, ep, rank) for t in sizes]
@@ -3522,5 +3535,6 @@ if __name__ == "__main__":
         _run_ascend_accuracy_worker(sys.argv[-1])
     elif "--ppu-fused-worker" in sys.argv:
         _run_ppu_fused_worker(
-            int(os.environ["OMPI_COMM_WORLD_SIZE"]), [int(t) for t in sys.argv[2:]]
+            int(os.environ.get("OMPI_COMM_WORLD_SIZE") or os.environ["WORLD_SIZE"]),
+            [int(t) for t in sys.argv[2:]],
         )
