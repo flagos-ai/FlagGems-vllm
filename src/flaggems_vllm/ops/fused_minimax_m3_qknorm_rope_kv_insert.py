@@ -21,6 +21,9 @@ from flaggems_vllm.utils.fp8_encode import fp8_e4m3fn_bits
 
 logger = logging.getLogger(__name__)
 
+# Short contiguous batches benefit from one program per head and token.
+_ASCEND_SINGLE_ROW_MAX_TOKENS = 64
+
 
 @triton.jit
 def _native_warp_sumsq(x):
@@ -499,7 +502,9 @@ def _launch_minimax_m3(
         if device.vendor_name == "nvidia" and fp8_kv:
             extra_meta = (True, torch.cuda.get_device_capability(qkv.device) < (8, 9))
     with torch_device_fn.device(qkv.device), compiler_context:
-        if ascend_main:
+        if ascend_main and (
+            not qkv.is_contiguous() or qkv.shape[0] > _ASCEND_SINGLE_ROW_MAX_TOKENS
+        ):
             from flaggems_vllm.runtime.backend._ascend.ops.minimax_m3_qknorm_rope import (
                 main_qk_norm_rope,
             )

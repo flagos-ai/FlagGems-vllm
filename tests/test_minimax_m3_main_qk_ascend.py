@@ -37,7 +37,7 @@ def test_main_qk(rotary_dim, gather):
     pos = torch.tensor([11, 2, 18, 0, 2, 9, 6])
     # A sparse layer appends index Q/K to each projected row.
     storage = torch.full((7, 10 * 128), 17, dtype=qkv.dtype, device="npu")
-    packed = storage[:, : 8 * 128] if gather else qkv.flatten(1).to("npu")
+    packed = storage[:, : 8 * 128]
     packed.copy_(qkv.flatten(1))
     out = (
         torch.full((7, 4, 128), float("nan"), dtype=qkv.dtype, device="npu")
@@ -77,16 +77,17 @@ def test_main_qk(rotary_dim, gather):
     gems_assert_equal(got[:, 6:], qkv[:, 6:])
     if gather:
         gems_assert_equal(got[:, :4], qkv[:, :4])
-        assert (storage[:, 8 * 128 :] == 17).all().item()
+    assert (storage[:, 8 * 128 :] == 17).all().item()
 
 
-def test_replay_main_qk():
-    packed = torch.zeros(3, 6 * 128, dtype=torch.bfloat16, device="npu")
+@pytest.mark.parametrize("tokens", [3, 64, 65])
+def test_replay_main_qk(tokens):
+    packed = torch.zeros(tokens, 6 * 128, dtype=torch.bfloat16, device="npu")
     out = torch.empty_like(packed[:, :512]).contiguous()
     qw = torch.zeros(128, dtype=packed.dtype, device="npu")
     kw = torch.full_like(qw, -0.25)
     phase = torch.randn(9, 64, dtype=packed.dtype, device="npu")
-    positions = torch.zeros(3, dtype=torch.int64, device="npu")
+    positions = torch.zeros(tokens, dtype=torch.int64, device="npu")
 
     def run(**kwargs):
         return flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert(
@@ -99,10 +100,11 @@ def test_replay_main_qk():
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
         run()
-    for pos in ([1, 7, 2], [8, 0, 3]):
-        original = torch.randn(3, 6, 128, dtype=packed.dtype)
+    for offset in (1, 7):
+        pos = (torch.arange(tokens) + offset) % phase.shape[0]
+        original = torch.randn(tokens, 6, 128, dtype=packed.dtype)
         packed.copy_(original.flatten(1))
-        positions.copy_(torch.tensor(pos))
+        positions.copy_(pos)
         out.fill_(float("nan"))
         graph.replay()
         expected_q = reference(original[:, :4], qw.cpu(), phase.cpu()[pos], 64)
