@@ -320,11 +320,36 @@ def _capture_musa_graph(call, stream, calls=1):
 # Exercise both modes for the entire benchmark matrix and ragged tile sizes.
 @pytest.mark.parametrize(
     "tokens",
-    (*COMPREHENSIVE_TOKENS, 3, 6, 7, 9, 17, 129, 161, 353, 511, 513, 1029, 4101),
+    (
+        *COMPREHENSIVE_TOKENS,
+        3,
+        6,
+        7,
+        9,
+        17,
+        63,
+        65,
+        129,
+        161,
+        353,
+        511,
+        513,
+        1029,
+        2880,
+        2881,
+        4101,
+        5760,
+        5761,
+        6720,
+        6721,
+    ),
 )
 def test_megamhc_musa_matrix(tokens, pytestconfig):
     device = _require_mp31()
-    if pytestconfig.getoption("--quick", default=False) and tokens not in CORE_TOKENS:
+    if pytestconfig.getoption("--quick", default=False) and tokens not in (
+        *CORE_TOKENS,
+        5761,
+    ):
         pytest.skip("use the core MegaMHC matrix in quick mode")
     stream = torch.musa.Stream(device=device)
     with torch.musa.stream(stream):
@@ -403,7 +428,7 @@ def _assert_single_kernel(call, stream, activity):
     assert len(names) == 1, f"expected one device kernel, got {names}"
 
 
-@pytest.mark.parametrize("tokens", (1, 16, 24, 128, 464, 2048, 13021))
+@pytest.mark.parametrize("tokens", (1, 16, 24, 128, 464, 2048, 3076, 13021))
 def test_megamhc_musa_single_kernel(tokens):
     device = _require_mp31()
     activities = torch.profiler.ProfilerActivity
@@ -471,6 +496,37 @@ def test_megamhc_musa_llc_option(monkeypatch, tokens, override, expected):
     else:
         assert warmup.call_args.kwargs["enable_llc_opt"] is expected
     assert os.environ.get(key) == override
+
+
+@pytest.mark.parametrize(
+    ("tokens", "splits", "group"),
+    [
+        (1152, 4, 2),
+        (1153, 2, 4),
+        (2304, 2, 4),
+        (2305, 2, 1),
+        (2688, 2, 1),
+        (2689, 2, 4),
+        (4576, 2, 4),
+        (4608, 2, 2),
+        (4609, 2, 1),
+        (5377, 2, 2),
+    ],
+)
+def test_megamhc_musa_projection_schedule(monkeypatch, tokens, splits, group):
+    inputs = _make_inputs(tokens, _require_mp31())
+    from triton.runtime import JITFunction
+
+    # Use a different SM count to catch hard-coded S5000 wave boundaries.
+    properties = SimpleNamespace(major=3, minor=1, multi_processor_count=24)
+    monkeypatch.setattr(torch.musa, "get_device_properties", lambda device: properties)
+    warmup = Mock()
+    monkeypatch.setattr(JITFunction, "warmup", warmup)
+    ctx = flaggems_vllm.create_mega_mhc_context(*inputs.values())
+    warmup.assert_called_once()
+    assert ctx._scratch[0].shape[2] == splits
+    assert warmup.call_args.kwargs["grid"] == (((tokens + 31) // 32) * splits,)
+    assert warmup.call_args.args[-1] == group
 
 
 def test_megamhc_musa_rejects_empty_input():
