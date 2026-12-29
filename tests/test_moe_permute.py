@@ -40,8 +40,6 @@ _device_fn = gems.runtime.torch_device_fn
 _NATIVE_BUILD_INPUTS = workload.build_inputs
 _NATIVE_BUILD_VLLM_INPUTS = workload.build_vllm_inputs
 
-pytestmark = pytest.mark.moe_permute
-
 
 @pytest.fixture(scope="module", autouse=True)
 def _require_accuracy_dependencies():
@@ -609,8 +607,9 @@ def _platform_reference_adapters(monkeypatch):
     yield
 
 
-# optest reads a function marker for the whole accuracy subprocess.
+# optest looks for op_timeout and the operator marker on the same function.
 @pytest.mark.op_timeout(12600)
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("custom_model", [False, True])
 def test_baseline_benchmark_coverage(monkeypatch, tmp_path, custom_model):
     """Every benchmark point must resolve its own complete baseline config."""
@@ -1018,6 +1017,7 @@ def test_baseline_benchmark_coverage(monkeypatch, tmp_path, custom_model):
             moe_bench._equivalent_environment.cache_clear()
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("reuse", [False, True])
 @pytest.mark.parametrize(
     "suite", ["legacy", "test_matrix", "auto", "fp8_w8a8", "int8_w8a16"]
@@ -1081,6 +1081,7 @@ def test_baseline_benchmark_inputs(suite, reuse, monkeypatch):
         )
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("inplace", [False, True])
 def test_baseline_ncu_warmup_state(monkeypatch, inplace):
     """NCU samples warmed scratch but restores genuinely mutated inputs."""
@@ -1117,6 +1118,7 @@ def test_baseline_ncu_warmup_state(monkeypatch, inplace):
     assert len(made) == (5 if inplace else 1)
 
 
+@pytest.mark.moe_permute
 def test_baseline_dtype_selector_compatibility():
     from types import SimpleNamespace
 
@@ -1131,6 +1133,7 @@ def test_baseline_dtype_selector_compatibility():
         _binding_dtypes(module, {})
 
 
+@pytest.mark.moe_permute
 def test_baseline_collector_profile_rows(monkeypatch):
     """The collection loop must respect suite dtype profiles, not their product."""
     from types import SimpleNamespace
@@ -1246,6 +1249,7 @@ def check(data, got, expected=None):
             torch.testing.assert_close(scale, expected[1], rtol=0, atol=0)
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize(
     "case,dtype",
     [
@@ -1263,6 +1267,7 @@ def test_native_and_reference(case, dtype):
     check(data, moe_permute(**data), native(**data))
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("t", [0, 1, 33, 513, 1024])
 @pytest.mark.parametrize("id_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("scale_kind", ["none", "scalar", "vector", "block", "rank3"])
@@ -1286,6 +1291,7 @@ def test_edges(t, id_dtype, scale_kind):
         check(data, result, _reference_op()(**data))
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("tokens,vllm_scratch", [(33, False), (33, True), (2048, True)])
 def test_scratch_graph_and_growth(vllm_scratch, tokens):
     if vllm_scratch:
@@ -1315,6 +1321,7 @@ def test_scratch_graph_and_growth(vllm_scratch, tokens):
         assert [v.data_ptr() for v in result[2:]] == pointers
 
 
+@pytest.mark.moe_permute
 def test_unpermute_composition():
     moe_unpermute = _reference_module().moe_unpermute
 
@@ -1330,6 +1337,7 @@ def test_unpermute_composition():
     torch.testing.assert_close(out, expected, rtol=0.01, atol=0.01)
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("kind", ["dtype", "alignment", "output", "scratch"])
 def test_invalid(kind):
     _, data = _build_inputs({"case": workload.CASES[0]}, torch.bfloat16, _TEST_DEVICE)
@@ -1347,6 +1355,7 @@ def test_invalid(kind):
         moe_permute(**data)
 
 
+@pytest.mark.moe_permute
 def test_native_scratch_public_buffers_and_lock(monkeypatch):
     workspace = _workspace()
     NativeScratch = _reference_module().MoEPermuteScratch
@@ -1373,6 +1382,7 @@ def test_native_scratch_public_buffers_and_lock(monkeypatch):
         moe_permute(**larger)
 
 
+@pytest.mark.moe_permute
 def test_bit_preservation_and_scale_dtype():
     _, data = _build_inputs({"case": workload.CASES[0]}, torch.float32, _TEST_DEVICE)
     bits = data["hidden_states"].view(torch.int32)
@@ -1389,6 +1399,7 @@ def test_bit_preservation_and_scale_dtype():
     check(data, moe_permute(**data))
 
 
+@pytest.mark.moe_permute
 def test_scratch_unspecified_cuda_index_and_empty():
     ws = MoEPermuteScratch(64, 64, _TEST_DEVICE)
     ws.reserve(1)
@@ -1402,6 +1413,7 @@ def test_scratch_unspecified_cuda_index_and_empty():
         check(data, moe_permute(**data))
 
 
+@pytest.mark.moe_permute
 def test_allocate_graph():
     _, data = _build_inputs({"case": workload.CASES[0]}, torch.float16, _TEST_DEVICE)
     moe_permute(**data)
@@ -1412,6 +1424,7 @@ def test_allocate_graph():
     check(data, result)
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("experts", [1, 1024])
 def test_expert_count_limits(experts):
     _, data = _build_inputs(
@@ -1448,6 +1461,7 @@ def _same_outputs(actual, expected, valid=None):
             )
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("experts", [1025, 2048, 4096])
 @pytest.mark.parametrize("tokens", [7, 1031])
 @pytest.mark.parametrize("ep", [1, 4])
@@ -1490,6 +1504,7 @@ SCALE_DTYPES = [
 ]
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize(
     "dtype,tokens",
     [(dtype, 33) for dtype in SCALE_DTYPES]
@@ -1513,6 +1528,7 @@ def test_scale_dtype_native_matrix(dtype, tokens):
     _same_outputs(moe_permute(**data), native, native[2][-1].item())
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize(
     "layout", ["transpose", "slice", "broadcast", "conjugate", "negative", "extra_rows"]
 )
@@ -1550,6 +1566,7 @@ def test_scale_layouts(layout):
     _same_outputs(moe_permute(**data), _reference_op()(**data))
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("dtype", [torch.uint16, torch.uint32, torch.uint64])
 def test_scale_unsupported_dtype_matches_native(dtype):
     _, data = _build_inputs({"case": workload.CASES[0]}, torch.bfloat16, _TEST_DEVICE)
@@ -1562,6 +1579,7 @@ def test_scale_unsupported_dtype_matches_native(dtype):
     assert str(candidate.value) == str(native.value)
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("shape", [(), (3,), (2, 3)])
 def test_passthrough_scale_cpu_and_strides(shape):
     _, data = _build_inputs({"case": workload.CASES[0]}, torch.bfloat16, _TEST_DEVICE)
@@ -1578,6 +1596,7 @@ def test_passthrough_scale_cpu_and_strides(shape):
         assert a[1] is b[1] is scale
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize(
     "layout",
     [
@@ -1628,6 +1647,7 @@ def test_native_raw_storage_layouts(layout):
     _same_outputs(moe_permute(**data), _reference_op()(**data))
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize(
     "dtype", [torch.int32, torch.int64, torch.float32, torch.float16, torch.bool]
 )
@@ -1660,6 +1680,7 @@ def test_route_cast_layouts(dtype, layout, ep, use_scratch):
     _same_outputs(actual, expected)
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize(
     "tokens,hidden,topk", [(0, 16, 2), (3, 0, 2), (3, 16, 0), (0, 0, 0)]
 )
@@ -1702,6 +1723,7 @@ def test_empty_dimensions_native(tokens, hidden, topk, scratch_kind):
         _same_outputs(actual, expected)
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize(
     "kind",
     [
@@ -1745,6 +1767,7 @@ def test_exception_classes_native(kind):
         assert "data type dispatch fail" in str(candidate.value)
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("ep", [1, 4])
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("tokens", [33, 1031, 5001])
@@ -1808,6 +1831,7 @@ def test_scratch_public_state_native(ep, dtype, tokens):
     )
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("initial", ["native", "triton"])
 def test_scratch_backend_switch_after_lock(initial, monkeypatch):
     workspace = _workspace()
@@ -1836,6 +1860,7 @@ def test_scratch_backend_switch_after_lock(initial, monkeypatch):
     assert str(got.value) == str(ref.value)
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64, torch.float32])
 def test_scratch_prepare_topk_ids(dtype):
     NativeScratch = _reference_module().MoEPermuteScratch
@@ -1853,6 +1878,7 @@ def test_scratch_prepare_topk_ids(dtype):
         assert a.data_ptr() == candidate.topk_ids_int32.data_ptr()
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("native_first", [False, True])
 def test_shared_workspace_resource_and_lanes(native_first, monkeypatch):
     workspace = _workspace()
@@ -1906,6 +1932,7 @@ def test_shared_workspace_resource_and_lanes(native_first, monkeypatch):
         gems_get(num_experts=16, num_local_experts=16, device=_indexed_device())
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("local", [0, 1, 2, 5])
 @pytest.mark.parametrize("tokens", [3, 1031, 5001])
 def test_no_map_local_count_native(local, tokens):
@@ -1919,6 +1946,7 @@ def test_no_map_local_count_native(local, tokens):
     _same_outputs(moe_permute(**data), _reference_op()(**data))
 
 
+@pytest.mark.moe_permute
 def test_identity_alias_native():
     x = torch.randn(3, 16, device=_TEST_DEVICE)
     y = x.clone()
@@ -1929,6 +1957,7 @@ def test_identity_alias_native():
     _same_outputs(actual, expected)
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize(
     "dtype",
     [
@@ -1968,6 +1997,7 @@ def test_additional_route_dtypes(dtype):
     _same_outputs(moe_permute(**data), _reference_op()(**data))
 
 
+@pytest.mark.moe_permute
 def test_no_native_compute_fallback(monkeypatch):
     _, data = _build_inputs({"case": workload.CASES[2]}, torch.bfloat16, _TEST_DEVICE)
     expected = _snapshot(_reference_op()(**data))
@@ -2029,6 +2059,7 @@ def test_no_native_compute_fallback(monkeypatch):
         _same_outputs(actual, target, target[2][-1].item())
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("tokens,topk", [(3, 2), (1, 1), (1, 2), (0, 2), (3, 0)])
 @pytest.mark.parametrize("tail", [(2, 4), (1, 4), (4, 1), (0, 4), (2, 0), (2, 3, 4)])
 def test_scale_output_strides_native(tokens, topk, tail):
@@ -2053,6 +2084,7 @@ def test_scale_output_strides_native(tokens, topk, tail):
             _same_outputs(a, b)
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_activation_all_16bit_payloads(dtype):
     # Includes every NaN payload, infinity, subnormal and both signed zeros.
@@ -2067,6 +2099,7 @@ def test_activation_all_16bit_payloads(dtype):
     _same_outputs(moe_permute(x, None, ids, 8), expected)
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("leading", [0, 1, 6, 7, 8])
 @pytest.mark.parametrize(
     "tail,use_scratch,ep",
@@ -2124,6 +2157,7 @@ def _vllm032_scratch(experts=16, local=None):
     )
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize(
     "tokens,hidden,experts,topk,ep,use_scratch",
     [
@@ -2190,6 +2224,7 @@ def test_vllm032_routing_cases(
     torch.testing.assert_close(out, ref, atol=2e-2, rtol=0)
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("tokens", [1, 33, 128])
 @pytest.mark.parametrize("topk", [1, 6, 8])
@@ -2215,6 +2250,7 @@ def test_vllm032_scratch_reuses_buffers(dtype, tokens, topk, vllm032_workspace):
     assert second[4].data_ptr() == scratch.permuted_idx.data_ptr()
 
 
+@pytest.mark.moe_permute
 def test_vllm032_scratch_across_graph_sizes(vllm032_workspace):
     scratch = _vllm032_scratch()
     scratch.reserve(128 * 6)
@@ -2234,6 +2270,7 @@ def test_vllm032_scratch_across_graph_sizes(vllm032_workspace):
         _same_outputs(output, _reference_op()(**data))
 
 
+@pytest.mark.moe_permute
 def test_vllm032_execution_slots(monkeypatch):
     workspace = _workspace()
 
@@ -2270,6 +2307,7 @@ def test_vllm032_execution_slots(monkeypatch):
             _same_outputs(output, _reference_op()(**data))
 
 
+@pytest.mark.moe_permute
 def test_vllm032_without_workspace_manager(monkeypatch):
     workspace = _workspace()
 
@@ -2287,6 +2325,7 @@ def test_vllm032_without_workspace_manager(monkeypatch):
         )
 
 
+@pytest.mark.moe_permute
 def test_vllm032_invalid_experts_with_scratch(vllm032_workspace):
     moe_unpermute = _reference_module().moe_unpermute
 
@@ -2310,6 +2349,7 @@ def test_vllm032_invalid_experts_with_scratch(vllm032_workspace):
     # moe_prepare_scatter is a separate native operator, not implemented here.
 
 
+@pytest.mark.moe_permute
 def test_vllm032_scratch_growth_until_lock(vllm032_workspace):
     scratch = _vllm032_scratch()
 
@@ -2329,6 +2369,7 @@ def test_vllm032_scratch_growth_until_lock(vllm032_workspace):
     assert _vllm032_scratch().max_expanded_rows == 384
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("routes", ["mixed", "all_local", "all_remote"])
 @pytest.mark.parametrize("use_scratch", [False, True])
 @pytest.mark.parametrize("scale_kind", ["none", "scalar", "empty"])
@@ -2385,6 +2426,7 @@ def test_sparse_ep_copy_bitwise_and_tail(routes, use_scratch, scale_kind):
             )
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("hidden,ep", [(2048, 1), (2048, 4), (4112, 16)])
 @pytest.mark.parametrize("id_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("layout", ["contiguous", "transpose", "slice"])
@@ -2420,6 +2462,7 @@ def test_direct_plan_layouts_and_bits(hidden, ep, id_dtype, layout):
     _same_outputs(moe_permute(**data), expected)
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("id_dtype", [torch.int32, torch.int64])
 def test_direct_plan_public_scratch_switch(id_dtype):
     NativeScratch = _reference_module().MoEPermuteScratch
@@ -2451,6 +2494,7 @@ def test_direct_plan_public_scratch_switch(id_dtype):
         _same_outputs(_reference_op()(**data, scratch=scratch), expected, valid)
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("dtype", workload.DTYPES)
 @pytest.mark.parametrize("use_scratch", [False, True])
 @pytest.mark.parametrize(
@@ -2492,6 +2536,7 @@ def test_narrow_copy_payload_scale_and_tail(dtype, use_scratch, hidden, routes):
     _same_outputs(moe_permute(**data), expected)
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize(
     "dtype,experts,layout",
     [
@@ -2522,6 +2567,7 @@ def _torch_reference_example_inputs():
     )
 
 
+@pytest.mark.moe_permute
 def test_reference_stable_order_and_weighted_composition():
     x, ids = _torch_reference_example_inputs()
     y, scale, offsets, inverse, forward = torch_reference.moe_permute(x, None, ids, 3)
@@ -2536,6 +2582,7 @@ def test_reference_stable_order_and_weighted_composition():
     torch.testing.assert_close(out, x * torch.tensor([[1], [3], [1]]))
 
 
+@pytest.mark.moe_permute
 def test_reference_ep_invalid_routes_scale_and_untouched_tail():
     x, _ = _torch_reference_example_inputs()
     ids = torch.tensor([[0, 2], [1, -1], [3, 99]])
@@ -2557,6 +2604,7 @@ def test_reference_ep_invalid_routes_scale_and_untouched_tail():
     torch.testing.assert_close(out, torch.stack((2 * x[0], x[1] * 0, x[2] * 0)))
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("local", [0, 1, 2, 5])
 def test_reference_without_map_keeps_all_forward_indices(local):
     x, ids = _torch_reference_example_inputs()
@@ -2565,6 +2613,7 @@ def test_reference_without_map_keeps_all_forward_indices(local):
     assert output[2].tolist() == [0, 3, 5, 6, 6, 6][: local + 1]
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float8_e4m3fn])
 def test_reference_preserves_payload_bytes(dtype):
     width = 16 // torch.empty((), dtype=dtype).element_size()
@@ -2587,6 +2636,7 @@ def test_reference_preserves_payload_bytes(dtype):
     )
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("layout", ["activation", "output", "output_dtype", "map"])
 def test_reference_native_raw_storage(layout):
     x = torch.arange(3 * 8, dtype=torch.float32).reshape(3, 8)[:, ::2]
@@ -2614,6 +2664,7 @@ def test_reference_native_raw_storage(layout):
         torch.testing.assert_close(y, expected, rtol=0, atol=0)
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("dtype", [torch.float64, torch.complex128, torch.float8_e5m2])
 def test_reference_scale_layout_and_payload(dtype):
     x, ids = _torch_reference_example_inputs()
@@ -2627,6 +2678,7 @@ def test_reference_scale_layout_and_payload(dtype):
     torch.testing.assert_close(result.contiguous().view(torch.uint8), expected)
 
 
+@pytest.mark.moe_permute
 def test_reference_empty_scratch_capacity_aliases_and_lock(monkeypatch):
     manager = torch_reference.workspace.WorkspaceManager(torch.device("cpu"))
     monkeypatch.setattr(torch_reference.workspace, "_manager", manager)
@@ -2654,6 +2706,7 @@ def test_reference_empty_scratch_capacity_aliases_and_lock(monkeypatch):
         scratch.reserve(10)
 
 
+@pytest.mark.moe_permute
 def test_reference_input_constructor_routing_and_ep():
     data, weights = torch_reference.build_vllm_inputs(33, 16, 64, 6, 4)
     assert data["hidden_states"].shape == (33, 16)

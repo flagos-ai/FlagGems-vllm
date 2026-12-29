@@ -50,8 +50,6 @@ REPORT_ONLY_THRESHOLDS = {
 EQUIVALENT_VENDORS = ("mthreads", "thead", "metax", "hygon", "ascend")
 HYGON_TARGET = "BW1000"
 
-pytestmark = pytest.mark.moe_permute
-
 
 @pytest.fixture(scope="module", autouse=True)
 def _require_accelerator():
@@ -523,7 +521,9 @@ def _run_benchmark(bench):
         pytest.fail("MoE equivalent performance requires a measured Gems latency")
 
 
+# optest looks for op_timeout and the operator marker on the same function.
 @pytest.mark.op_timeout(12600)
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("reuse", [False, True], ids=["allocate", "scratch"])
 def test_moe_permute(reuse):
     if gems.vendor_name == "enflame":
@@ -562,6 +562,7 @@ class VLLM032MoEPermuteBenchmark(MoEPermuteBenchmark):
         )
 
 
+@pytest.mark.moe_permute
 @pytest.mark.parametrize("reuse", [False, True], ids=["allocate", "scratch"])
 @pytest.mark.parametrize("suite", ["test_matrix", "auto", "fp8_w8a8", "int8_w8a16"])
 def test_moe_permute_vllm032(reuse, suite, request):

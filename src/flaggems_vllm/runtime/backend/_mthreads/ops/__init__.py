@@ -40,6 +40,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.dsv41_o_proj import dsv41_o_pro
 from flaggems_vllm.runtime.backend._mthreads.ops.flash_attn_varlen_func_w8a8_fp8 import (
     flash_attn_varlen_func_w8a8_fp8,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.flash_mla import flash_mla
 from flaggems_vllm.runtime.backend._mthreads.ops.flash_mla_sparse_fwd_w8a8 import (
     flash_mla_sparse_fwd_w8a8,
 )
@@ -132,6 +133,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.mhc_pre_broadcast import (
 from flaggems_vllm.runtime.backend._mthreads.ops.mhc_shifted_post_pre import (
     mhc_shifted_post_pre,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.mhc_with_norm import mhc_pre_with_norm
 from flaggems_vllm.runtime.backend._mthreads.ops.moe_permute import moe_permute
 from flaggems_vllm.runtime.backend._mthreads.ops.moe_unpermute import moe_unpermute
 from flaggems_vllm.runtime.backend._mthreads.ops.per_token_group_quant_fp8 import (
@@ -234,6 +236,7 @@ __all__ = [
     "draft_watermarking_mask",
     "dsv41_o_proj",
     "flash_attn_varlen_func_w8a8_fp8",
+    "flash_mla",
     "flash_mla_sparse_fwd_w8a8",
     "flash_mla_with_kvcache",
     "flash_mla_with_kvcache_w8a8",
@@ -276,6 +279,7 @@ __all__ = [
     "megagate",
     "megapreattention",
     "mhc_pre_broadcast",
+    "mhc_pre_with_norm",
     "mhc_shifted_post_pre",
     "moe_permute",
     "moe_unpermute",

@@ -42,6 +42,7 @@ except Exception:  # Optional TLE builds can fail during backend initialization.
 import yaml
 from triton.language.extra import libdevice
 
+from flaggems_vllm.extensions import moe_align_block_size_small_fused
 from flaggems_vllm.ops.fused_moe import (
     _get_config_dtype_str,
     _get_config_quant_dtype,
@@ -67,6 +68,11 @@ _METAX_MOE_SMALL_ALIGN = os.environ.get("VLLM_FL_MOE_SMALL_ALIGN", "1").lower() 
     "false",
     "no",
 )
+# Route counts <= 64 are faster with the one-CTA fused histogram/scatter kernel.
+# Rollback: VLLM_FL_MOE_SMALL_FUSED_ALIGN=0 falls back to the grouped helper.
+_METAX_MOE_SMALL_FUSED_ALIGN = os.environ.get(
+    "VLLM_FL_MOE_SMALL_FUSED_ALIGN", "1"
+).lower() not in ("0", "false", "no")
 
 
 @functools.lru_cache(maxsize=1)
@@ -5045,30 +5051,43 @@ def _fused_experts_impl(
             and quant_dtype is None
             and activation_out_dim >= 1024
         )
-        # On MetaX, the generic 4-stage align path launches four kernels
-        # per MoE call. For small plain-half routing tables, reuse the
-        # single-kernel grouped align helper instead.
-        max_num_routes = 128
+        # On MetaX, moe_align_block_size_small_grouped scales linearly with the
+        # number of routes (0.019ms at 8 routes vs 0.206ms at 128 routes), while
+        # moe_align_block_size_no_tle stays flat at ~0.025ms. Use small_grouped
+        # only up to 16 routes, preserve the sparse GEMV fast path for
+        # small_m_gemv_candidate on C550 BF16, and keep sorted token ids for
+        # plain-half decode instead of falling into slower naive_block_assignment.
+        max_num_routes = 16
+        max_num_small_fused_routes = 32
         if (
             is_plain_half_config
             and hidden_states.dtype == torch.bfloat16
             and _get_device_name() == "MetaX_C550"
+            and small_m_gemv_candidate
+            and can_use_fused_silu
+            and w2_bias is None
         ):
-            # Single-CTA alignment unrolls both route loops. Prefer the
-            # parallel sort for longer tables and preserve sparse GEMV.
-            if curr_topk_ids.numel() * SPARSITY_FACTOR > global_num_experts:
-                max_num_routes = 16
-            elif small_m_gemv_candidate and can_use_fused_silu and w2_bias is None:
-                max_num_routes = 0
+            max_num_routes = 0
+            max_num_small_fused_routes = 0
+        use_small_fused_align = (
+            _METAX_MOE_SMALL_ALIGN
+            and _METAX_MOE_SMALL_FUSED_ALIGN
+            and is_plain_half_config
+            and expert_map is None
+            and 0 < curr_topk_ids.numel() <= max_num_small_fused_routes
+        )
         use_small_grouped_align = (
             _METAX_MOE_SMALL_ALIGN
+            and not use_small_fused_align
             and is_plain_half_config
             and expert_map is None
             and 0 < curr_topk_ids.numel() <= max_num_routes
         )
         naive_block_assignment = (
             expert_map is None
+            and not use_small_fused_align
             and not use_small_grouped_align
+            and (not is_plain_half_config or small_m_gemv_candidate)
             and tokens_in_chunk * top_k_num * SPARSITY_FACTOR <= global_num_experts
             and not (
                 (use_int8_w8a16 or use_int4_w4a16)
@@ -5078,7 +5097,15 @@ def _fused_experts_impl(
         )
         use_small_m_gemv = small_m_gemv_candidate and naive_block_assignment
 
-        if use_small_grouped_align:
+        if use_small_fused_align:
+            sorted_token_ids, expert_ids, num_tokens_post_padded = (
+                moe_align_block_size_small_fused(
+                    curr_topk_ids,
+                    global_num_experts,
+                    base_config["BLOCK_SIZE_M"],
+                )
+            )
+        elif use_small_grouped_align:
             sorted_token_ids, expert_ids, num_tokens_post_padded = (
                 moe_align_block_size_small_grouped(
                     curr_topk_ids,
