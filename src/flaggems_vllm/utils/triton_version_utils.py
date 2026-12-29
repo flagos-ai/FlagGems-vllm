@@ -76,6 +76,21 @@ def has_triton_tle_attrs(
     return True
 
 
+def supports_tle_primitives(
+    primitives: tuple[str, ...], symbols: tuple[str, ...] = ()
+) -> bool:
+    """Check one backend route for the complete set of required TLE primitives."""
+    # Layout types and memory scopes have no entry in the primitive registry.
+    if not has_triton_tle_attrs(symbols, major=3, minor=6):
+        return False
+    try:
+        import triton.experimental.tle as tle_api
+
+        return bool(tle_api.is_tle_supported(primitives))
+    except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
 @functools.lru_cache(maxsize=None)
 def has_tle_range_reorder(major: int = 0, minor: int = 0, patch: int = 0) -> bool:
     """Whether ``tle.range`` takes the FlagTree ``reorder`` hint on this backend.
@@ -94,6 +109,20 @@ def has_tle_range_reorder(major: int = 0, minor: int = 0, patch: int = 0) -> boo
 
         params = inspect.signature(tle.range.__init__).parameters
         return "reorder" in params and tle_api.is_tle_supported("range")
+    except Exception:
+        return False
+
+
+@functools.lru_cache(maxsize=None)
+def has_tle_range_loop_vectorize() -> bool:
+    """Whether ``tle.range`` supports loop vectorization on this backend."""
+    try:
+        import triton.experimental.tle as tle_api
+        import triton.experimental.tle.language as tle
+
+        if not tle_api.is_tle_supported("range"):
+            return False
+        return "loop_vectorize_factor" in inspect.signature(tle.range).parameters
     except Exception:
         return False
 

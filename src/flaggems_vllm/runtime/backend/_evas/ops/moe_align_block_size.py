@@ -430,6 +430,14 @@ def moe_align_block_size_triton(
         )
     )
     if already_die0:
+        if topk_ids.dtype != torch.int32 or not topk_ids.is_contiguous():
+            if is_double_die_enabled():
+                import torch_lpu
+
+                with torch_lpu.lpu.SingleDieMode(die_affinity=0):
+                    topk_ids = cast_tensor(topk_ids, torch.int32).contiguous()
+            else:
+                topk_ids = cast_tensor(topk_ids, torch.int32).contiguous()
         _launch_single(
             topk_ids,
             num_experts,
@@ -443,6 +451,8 @@ def moe_align_block_size_triton(
 
     with torch.lpu.SingleDieMode(die_affinity=0):  # allow-torch-compute
         local_topk_ids = copy_to_die(topk_ids, die=0)
+        if local_topk_ids.dtype != torch.int32 or not local_topk_ids.is_contiguous():
+            local_topk_ids = cast_tensor(local_topk_ids, torch.int32).contiguous()
         local_sorted_token_ids = torch.empty(
             sorted_token_ids.shape,
             dtype=sorted_token_ids.dtype,

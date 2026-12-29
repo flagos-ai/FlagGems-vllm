@@ -58,6 +58,8 @@ from flaggems_vllm.extensions._registry import (
     resolve,
 )
 
+moe_align_block_size_small_fused = make_dispatcher("moe_align_block_size_small_fused")
+
 __all__ = [
     "EXTENSION_REGISTRY",
     "ExtensionEntry",
@@ -65,6 +67,7 @@ __all__ = [
     "current_vendor",
     "list_extensions",
     "make_dispatcher",
+    "moe_align_block_size_small_fused",
     "register_backend_impl",
     "register_extension",
     "resolve",

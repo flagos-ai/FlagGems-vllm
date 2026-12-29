@@ -93,7 +93,7 @@ def test_replay_main_qk():
             packed, qw, kw, phase, positions, 4, 1, 64, 1e-6, q_out=out, **kwargs
         )
 
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(AssertionError):
         run(num_index_heads=1)
     run()
     graph = torch.npu.NPUGraph()
@@ -130,8 +130,8 @@ def test_main_qk_write_contract(tokens):
     positions = torch.zeros(tokens, dtype=torch.int64, device=packed.device)
     args = (packed, weight, weight, phase, positions, 4, 1, 64, 1e-6)
     op = flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert
-    with pytest.raises(NotImplementedError, match="main BF16"):
-        op(*args, slot_mapping=positions)
+    with pytest.raises(NotImplementedError, match="BF16 KV cache only"):
+        op(*args, kv_cache_dtype="fp8")
     if tokens:
         with pytest.raises(ValueError, match="share storage"):
             op(*args, q_out=packed[:, :512])

@@ -21,14 +21,16 @@ from enum import Enum
 from typing import Any, Optional
 
 import torch
-import torch.nn.functional as F
 import triton
 import triton.language as tl
 import yaml
 
 from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size
 from flaggems_vllm.runtime import device, torch_device_fn
-from flaggems_vllm.utils import pointwise_dynamic
+from flaggems_vllm.runtime.backend._enflame.ops.silu_and_mul import silu_and_mul_out
+from flaggems_vllm.utils import pointwise_dynamic, tl_extra_shim
+
+erf = tl_extra_shim.erf
 
 logger = logging.getLogger(__name__)
 
@@ -535,7 +537,11 @@ def get_default_config(
             "num_warps": num_warps,
             "num_stages": num_stages,
         }
-        if use_gemm1_fast_path:
+        # GCU400 DSM (896KB) overflows at a 128x128 pair gate/up dot tile (1152KB).
+        if (
+            use_gemm1_fast_path
+            and block_m * block_n <= _HALF_GEMM_TILE_M * _HALF_GEMM_TILE_K
+        ):
             config["PAIR_GATE_UP_DOT"] = True
     else:
         tokens_per_expert = M // max(E, 1)
@@ -757,6 +763,83 @@ def _swigluoai_uninterleave_kernel(
     )
 
 
+@triton.jit
+def _moe_activation_kernel(
+    input_ptr,
+    output_ptr,
+    n_elements,
+    n_out,
+    stride_im,
+    stride_in,
+    stride_om,
+    stride_on,
+    MODE: tl.constexpr,
+    GATED: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elements
+    row = offs // n_out
+    col = offs % n_out
+    x = tl.load(input_ptr + row * stride_im + col * stride_in, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    if MODE == 0:
+        act = 0.5 * x * (1.0 + erf(x * 0.7071067811865476))
+    elif MODE == 1:
+        act = tl.sigmoid(x)
+    elif MODE == 3:
+        act = x * tl.sigmoid(x)
+    else:
+        act = tl.maximum(x, 0.0)
+        act = act * act
+    if GATED:
+        act = act.to(input_ptr.dtype.element_ty).to(tl.float32)
+        up = tl.load(
+            input_ptr + row * stride_im + (n_out + col) * stride_in,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        act = act * up
+    tl.store(
+        output_ptr + row * stride_om + col * stride_on,
+        act.to(output_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+_MOE_ACTIVATION_MODES = {
+    MoEActivation.GELU: (0, True),
+    MoEActivation.GELU_NO_MUL: (0, False),
+    MoEActivation.SWIGLUSTEP: (1, True),
+    MoEActivation.SILU_NO_MUL: (3, False),
+    MoEActivation.RELU2: (2, True),
+    MoEActivation.RELU2_NO_MUL: (2, False),
+}
+
+
+def _launch_moe_activation(activation, output, input):
+    mode, gated = _MOE_ACTIVATION_MODES[activation]
+    n_elements = output.numel()
+    if n_elements == 0:
+        return
+    block = 256
+    _moe_activation_kernel[(triton.cdiv(n_elements, block),)](
+        input,
+        output,
+        n_elements,
+        output.size(-1),
+        input.stride(0),
+        input.stride(1),
+        output.stride(0),
+        output.stride(1),
+        MODE=mode,
+        GATED=gated,
+        BLOCK=block,
+        num_warps=4,
+    )
+
+
 def apply_moe_activation(
     activation: MoEActivation,
     output: torch.Tensor,
@@ -783,7 +866,7 @@ def apply_moe_activation(
     if activation in (MoEActivation.SILU, MoEActivation.SWIGLUOAI):
         N = output.size(-1)
         x, y = input[:, :N], input[:, N:]
-        _silu_and_mul_kernel(x, y, out0=output)
+        silu_and_mul_out(x, y, output)
     elif activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE:
         alpha, beta, limit = _validate_swigluoai_uninterleave_params(
             gemm1_alpha, gemm1_beta, gemm1_clamp_limit
@@ -808,26 +891,15 @@ def apply_moe_activation(
             limit,
             BLOCK_I=block_i,
         )
-    elif activation == MoEActivation.GELU:
-        N = output.size(-1)
-        gate, up = input[:, :N], input[:, N:]
-        output.copy_(F.gelu(gate) * up)
-    elif activation == MoEActivation.SWIGLUSTEP:
-        N = output.size(-1)
-        gate, up = input[:, :N], input[:, N:]
-        output.copy_(torch.sigmoid(gate) * up)
-    elif activation == MoEActivation.RELU2:
-        N = output.size(-1)
-        gate, up = input[:, :N], input[:, N:]
-        output.copy_(F.relu(gate).square() * up)
-
-    elif activation == MoEActivation.SILU_NO_MUL:
-        output.copy_(F.silu(input))
-    elif activation == MoEActivation.GELU_NO_MUL:
-        output.copy_(F.gelu(input))
-    elif activation == MoEActivation.RELU2_NO_MUL:
-        F.relu(input, inplace=True)
-        torch.square(input, out=output)
+    elif activation in (
+        MoEActivation.GELU,
+        MoEActivation.SWIGLUSTEP,
+        MoEActivation.RELU2,
+        MoEActivation.SILU_NO_MUL,
+        MoEActivation.GELU_NO_MUL,
+        MoEActivation.RELU2_NO_MUL,
+    ):
+        _launch_moe_activation(activation, output, input)
     else:
         raise ValueError(f"Unsupported FusedMoe activation: {activation}")
 
@@ -1662,6 +1734,14 @@ def fused_moe_kernel(
             pair_bias = tl.load(pair_bias_ptrs, mask=offs_pair_bn < N, other=0.0)
             pair_acc += pair_bias[None, :]
 
+        if MUL_ROUTED_WEIGHT:
+            moe_weight = tl.load(
+                topk_weights_ptr + offs_token,
+                mask=token_mask,
+                other=0,
+            )
+            pair_acc = pair_acc * moe_weight[:, None].to(tl.float32)
+
         gate_up = tl.trans(
             tl.reshape(pair_acc, (BLOCK_SIZE_M, 2, BLOCK_SIZE_N)),
             (0, 2, 1),
@@ -1835,6 +1915,14 @@ def fused_moe_kernel(
                 acc_up = acc_up * a_scale * b_scale_up
 
         # SiLU activation fusion
+        if MUL_ROUTED_WEIGHT:
+            moe_weight = tl.load(
+                topk_weights_ptr + offs_token,
+                mask=token_mask,
+                other=0,
+            )
+            acc_gate = acc_gate * moe_weight[:, None].to(tl.float32)
+            acc_up = acc_up * moe_weight[:, None].to(tl.float32)
         accumulator = tl.fdiv(acc_gate, (1.0 + tl.exp(-acc_gate))) * acc_up
 
     else:
@@ -2001,7 +2089,7 @@ def fused_moe_kernel(
             accumulator += bias[None, :]
 
     # Router weight multiplication (must be in fp32)
-    if MUL_ROUTED_WEIGHT:
+    if MUL_ROUTED_WEIGHT and not FUSE_SILU:
         moe_weight = tl.load(
             topk_weights_ptr + offs_token,
             mask=token_mask,
@@ -2999,9 +3087,10 @@ def _install():
 try:
     _install()
 except Exception:
-    # Under pytest assertion-rewrite, locating @triton.jit sources may fail
-    # (triggered by dynamically touching generic modules during collection); skipping wiring does not affect op routing
-    # (guaranteed by SpecOpRegistrar); direct-import wiring is covered by the runtime retry fallback.
+    # @triton.jit source lookup may fail in pytest assertion-rewrite mode
+    # (triggered by touching generic modules during collection); skipping the
+    # wiring does not affect op routing (SpecOpRegistrar), and direct-import
+    # wiring falls back to a runtime retry.
     pass
 
 

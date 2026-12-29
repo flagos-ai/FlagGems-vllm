@@ -37,23 +37,28 @@ import yaml
 
 # Paths relative to repo root
 OPERATORS_YAML = "conf/operators.yaml"
+DEPRECATED_OPERATORS_YAML = "conf/deprecated_operators.yaml"
 OPS_DIR = "src/flaggems_vllm/ops"
 TESTS_DIR = "tests"
 INIT_FILE = "src/flaggems_vllm/__init__.py"
 OPS_INIT_FILE = "src/flaggems_vllm/ops/__init__.py"
 
-# Generic ops file: src/flaggems_vllm/ops/<name>.py
-OPS_FILE_RE = re.compile(r"^src/flaggems_vllm/ops/([^/]+)\.py$")
+# Generic ops / deprecated file: src/flaggems_vllm/{ops,deprecated}/<name>.py
+OPS_FILE_RE = re.compile(r"^src/flaggems_vllm/(?:ops|deprecated)/([^/]+)\.py$")
 
-# Subpackage ops file: src/flaggems_vllm/ops/<subpkg>/<name>.py
-# e.g. ops/FLA/chunk_kda.py, ops/DSA/bin_topk.py, ops/mhc/mhc_post.py, ops/qwen4/qsa.py
-SUBPKG_OPS_FILE_RE = re.compile(r"^src/flaggems_vllm/ops/([^/]+)/([^/]+)\.py$")
+# Subpackage ops / deprecated file: src/flaggems_vllm/{ops,deprecated}/<subpkg>/<name>.py
+SUBPKG_OPS_FILE_RE = re.compile(
+    r"^src/flaggems_vllm/(?:ops|deprecated)/([^/]+)/([^/]+)\.py$"
+)
 
 # Backend operator implementations, e.g.
 #   src/flaggems_vllm/runtime/backend/_nvidia/ops/xxx.py
-#   src/flaggems_vllm/runtime/backend/_nvidia/hopper/ops/xxx.py
+#   src/flaggems_vllm/runtime/backend/_enflame/deprecated/mhc/mhc_bwd.py
 BACKEND_OPS_FILE_RE = re.compile(
-    r"^src/flaggems_vllm/runtime/backend/_[^/]+/(?:[^/]+/)*ops/(.+)\.py$"
+    r"^src/flaggems_vllm/runtime/backend/_[^/]+/(?:[^/]+/)*(?:ops|deprecated)/(.+)\.py$"
+)
+BACKEND_FLA_OPS_FILE_RE = re.compile(
+    r"^src/flaggems_vllm/runtime/backend/_[^/]+/(?:[^/]+/)*ops/FLA/([^/]+)\.py$"
 )
 
 # Test files: tests/test_<name>.py or tests/test_<subdir>/test_<name>.py
@@ -90,15 +95,21 @@ def get_diff_files(base_sha: str, head_sha: str) -> list[str]:
 
 
 def load_operators_yaml() -> dict[str, dict]:
-    """Load operators.yaml and return a dict keyed by operator id."""
+    """Load active and deprecated operators yaml and return dict keyed by id."""
     yaml_path = Path(OPERATORS_YAML)
     if not yaml_path.exists():
         print(f"::error::Cannot find {OPERATORS_YAML}", file=sys.stderr)
         sys.exit(2)
-    with open(yaml_path) as f:
-        data = yaml.safe_load(f)
-    ops = data.get("ops", [])
-    return {op["id"]: op for op in ops if "id" in op}
+    operators: dict[str, dict] = {}
+    for path in (yaml_path, Path(DEPRECATED_OPERATORS_YAML)):
+        if not path.exists():
+            continue
+        with open(path, encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+        for op in data.get("ops", []):
+            if "id" in op:
+                operators[op["id"]] = op
+    return operators
 
 
 def derive_operators(changed_files: list[str], all_operators: dict) -> list[str]:
@@ -107,7 +118,7 @@ def derive_operators(changed_files: list[str], all_operators: dict) -> list[str]
 
     for filepath in changed_files:
         # Case 1: operators.yaml itself changed -> flag for full check
-        if filepath == OPERATORS_YAML:
+        if filepath in (OPERATORS_YAML, DEPRECATED_OPERATORS_YAML):
             changed_ops.add("__operators_yaml_changed__")
             continue
 
@@ -144,7 +155,15 @@ def derive_operators(changed_files: list[str], all_operators: dict) -> list[str]
                     changed_ops.add(stem)
             continue
 
-        # Case 4: backend ops (src/flaggems_vllm/runtime/backend/_<vendor>/[arch/]ops/<name>.py)
+        # Case 4: backend FLA operators use the filename within ops/FLA.
+        m = BACKEND_FLA_OPS_FILE_RE.match(filepath)
+        if m:
+            stem = m.group(1)
+            if stem != "__init__":
+                changed_ops.add(stem)
+            continue
+
+        # Case 5: backend ops (src/flaggems_vllm/runtime/backend/_<vendor>/[arch/]ops/<name>.py)
         m = BACKEND_OPS_FILE_RE.match(filepath)
         if m:
             stem = m.group(1)
@@ -156,7 +175,7 @@ def derive_operators(changed_files: list[str], all_operators: dict) -> list[str]
                 changed_ops.add(stem)
             continue
 
-        # Case 5: test file changed (tests/test_<name>.py)
+        # Case 6: test file changed (tests/test_<name>.py)
         m = TEST_FILE_RE.match(filepath)
         if m:
             stem = m.group(1)
@@ -166,7 +185,7 @@ def derive_operators(changed_files: list[str], all_operators: dict) -> list[str]
                 changed_ops.add(stem)
             continue
 
-        # Case 6: subdirectory test file (tests/<subdir>/test_<name>.py)
+        # Case 7: subdirectory test file (tests/<subdir>/test_<name>.py)
         m = TEST_SUBDIR_FILE_RE.match(filepath)
         if m:
             stem = m.group(1)
@@ -176,7 +195,7 @@ def derive_operators(changed_files: list[str], all_operators: dict) -> list[str]
                 changed_ops.add(stem)
             continue
 
-        # Case 7: benchmark file changed
+        # Case 8: benchmark file changed
         m = BENCHMARK_FILE_RE.match(filepath)
         if m:
             stem = m.group(1)
@@ -187,7 +206,7 @@ def derive_operators(changed_files: list[str], all_operators: dict) -> list[str]
                 changed_ops.add(stem)
             continue
 
-        # Case 8: main __init__.py or ops __init__.py changed
+        # Case 9: main __init__.py or ops __init__.py changed
         if filepath in (INIT_FILE, OPS_INIT_FILE):
             changed_ops.add("__init_changed__")
             continue

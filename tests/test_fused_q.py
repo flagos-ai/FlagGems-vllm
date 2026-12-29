@@ -48,17 +48,22 @@ def operator(record_testsuite_property):
             pytest.fail(message)
         pytest.skip(message)
 
-    if not torch.cuda.is_available() or torch.version.hip is not None:
-        unavailable("fused_q requires NVIDIA CUDA")
-    if os.environ.get("FUSED_Q_DEVICE"):
-        torch.cuda.set_device(os.environ["FUSED_Q_DEVICE"])
-    if torch.cuda.get_device_capability() < (8, 9):
-        unavailable("fused_q requires SM89+ OCP FP8 support")
     import flaggems_vllm as gems
 
-    if gems.vendor_name != "nvidia":
-        unavailable("This implementation targets NVIDIA")
-    module = importlib.import_module("flaggems_vllm.ops.fused_q")
+    if gems.vendor_name == "enflame":
+        module = importlib.import_module(
+            "flaggems_vllm.runtime.backend._enflame.ops.fused_q"
+        )
+    else:
+        if not torch.cuda.is_available() or torch.version.hip is not None:
+            unavailable("fused_q requires NVIDIA CUDA")
+        if os.environ.get("FUSED_Q_DEVICE"):
+            torch.cuda.set_device(os.environ["FUSED_Q_DEVICE"])
+        if torch.cuda.get_device_capability() < (8, 9):
+            unavailable("fused_q requires SM89+ OCP FP8 support")
+        if gems.vendor_name != "nvidia":
+            unavailable("This implementation targets NVIDIA")
+        module = importlib.import_module("flaggems_vllm.ops.fused_q")
     assert (
         gems.fused_q is module.fused_q
     ), "Public export is missing or routes elsewhere"

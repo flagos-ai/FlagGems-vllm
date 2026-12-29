@@ -219,8 +219,15 @@ def test_baseline_perf_cases(case_name: str, dtype: torch.dtype, caplog) -> None
     actual_saved = _clone_outputs(actual)
 
     native_op = baseline.native()
-    if native_op is not None and set(kwargs).issubset(
-        inspect.signature(native_op).parameters
+    # enflame GCU caps grid.y at 255 while vLLM native launches grid.y = B * H.
+    native_grid_overflow = (
+        flaggems_vllm.vendor_name == "enflame"
+        and kwargs["mixed_qkv"].shape[0] * kwargs["initial_state"].shape[1] > 255
+    )
+    if (
+        native_op is not None
+        and not native_grid_overflow
+        and set(kwargs).issubset(inspect.signature(native_op).parameters)
     ):
         kwargs["initial_state"].copy_(state0)
         if kwargs["out"] is not None:
@@ -508,8 +515,15 @@ def test_nn_parameter_weights_in_inference_mode_and_grad_guard(
         assert_outputs_close(actual, expected)
 
     native_op = baseline.native()
-    if native_op is not None and set(kwargs).issubset(
-        inspect.signature(native_op).parameters
+    # enflame GCU caps grid.y at 255 while vLLM native launches grid.y = B * H.
+    native_grid_overflow = (
+        flaggems_vllm.vendor_name == "enflame"
+        and kwargs["mixed_qkv"].shape[0] * kwargs["initial_state"].shape[1] > 255
+    )
+    if (
+        native_op is not None
+        and not native_grid_overflow
+        and set(kwargs).issubset(inspect.signature(native_op).parameters)
     ):
         actual_saved = _clone_outputs(actual)
         kwargs["initial_state"].copy_(state0)

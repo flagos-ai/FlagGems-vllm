@@ -34,8 +34,14 @@ from .conftest import QUICK_MODE
 
 ON_ASCEND = flaggems_vllm.vendor_name == "ascend"
 ON_HYGON = flaggems_vllm.vendor_name == "hygon"
+ON_ENFLAME = flaggems_vllm.vendor_name == "enflame"
 if ON_ASCEND:
     torch_npu = pytest.importorskip("torch_npu")
+
+_DEVICE = "gcu" if flaggems_vllm.vendor_name == "enflame" else "npu"
+_SYNC_MOD = getattr(torch, "npu", None)
+if flaggems_vllm.vendor_name == "enflame":
+    _SYNC_MOD = torch.gcu
 
 CHUNK = 64
 # H=4 is the production per-rank head count ([1,T,4,128] with A_log[4] /
@@ -72,7 +78,9 @@ FULL_CASES = (
 CASES = (FULL_CASES[0], FULL_CASES[1], FULL_CASES[4]) if QUICK_MODE else FULL_CASES
 
 pytestmark = pytest.mark.skipif(
-    not (ON_ASCEND or ON_HYGON),
+    flaggems_vllm.vendor_name != "ascend"
+    and flaggems_vllm.vendor_name != "hygon"
+    and flaggems_vllm.vendor_name != "enflame",
     reason="the optimized KDA gate cumsum targets Ascend and Hygon",
 )
 
@@ -110,11 +118,11 @@ def _make_inputs(lens, dtype=torch.bfloat16, H=4):
     cu_host = [0]
     for n in lens:
         cu_host.append(cu_host[-1] + n)
-    cu_dev = torch.tensor(cu_host, dtype=torch.int64, device="npu")
-    chunk_indices = _chunk_indices_host(cu_host, CHUNK).to("npu")
-    g = (torch.rand(1, T, H, D, dtype=torch.float32, device="npu") * 6 - 3).to(dtype)
-    A_log = torch.rand(H, dtype=torch.float32, device="npu") - 2.0
-    dt_bias = torch.rand(H * D, dtype=torch.float32, device="npu") * 0.4 - 0.2
+    cu_dev = torch.tensor(cu_host, dtype=torch.int64, device=_DEVICE)
+    chunk_indices = _chunk_indices_host(cu_host, CHUNK).to(_DEVICE)
+    g = (torch.rand(1, T, H, D, dtype=torch.float32, device=_DEVICE) * 6 - 3).to(dtype)
+    A_log = torch.rand(H, dtype=torch.float32, device=_DEVICE) - 2.0
+    dt_bias = torch.rand(H * D, dtype=torch.float32, device=_DEVICE) * 0.4 - 0.2
     return g, A_log, dt_bias, cu_dev, chunk_indices, cu_host
 
 
@@ -167,7 +175,9 @@ def _ascendc(g, A_log, dt_bias, cu_dev, chunk_indices, lower_bound, chunk):
 
 
 @pytest.mark.kda_gate_cumsum_triton
-@pytest.mark.skipif(not ON_ASCEND, reason="Ascend test path uses npu tensors")
+@pytest.mark.skipif(
+    not ON_ASCEND and not ON_ENFLAME, reason="Ascend test path uses npu tensors"
+)
 @pytest.mark.parametrize("lens", CASES)
 @pytest.mark.parametrize("H", HEAD_COUNTS)
 @pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float32))
@@ -177,12 +187,14 @@ def test_kda_gate_cumsum_accuracy(lens, H, dtype):
     actual = flaggems_vllm.kda_gate_cumsum_triton(
         g, A_log, dt_bias, cu_dev, chunk_indices, LOWER_BOUND, CHUNK
     )
-    torch.npu.synchronize()
+    _SYNC_MOD.synchronize()
     torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
 
 
 @pytest.mark.kda_gate_cumsum_triton
-@pytest.mark.skipif(not ON_ASCEND, reason="Ascend test path uses npu tensors")
+@pytest.mark.skipif(
+    not ON_ASCEND and not ON_ENFLAME, reason="Ascend test path uses npu tensors"
+)
 def test_kda_gate_cumsum_empty_batch():
     g, A_log, dt_bias, cu_dev, chunk_indices, cu_host = _make_inputs([0])
     out = flaggems_vllm.kda_gate_cumsum_triton(
@@ -202,7 +214,7 @@ def test_kda_gate_cumsum_matches_ascendc(lens, H):
     actual = flaggems_vllm.kda_gate_cumsum_triton(
         g, A_log, dt_bias, cu_dev, chunk_indices, LOWER_BOUND, CHUNK
     )
-    torch.npu.synchronize()
+    _SYNC_MOD.synchronize()
     torch.testing.assert_close(actual, ref, rtol=1e-4, atol=1e-5)
 
 
@@ -403,7 +415,9 @@ def run_case(op, case):
 
 
 @pytest.mark.kda_gate_cumsum_triton
-@pytest.mark.skipif(not ON_HYGON, reason="Hygon backend accuracy suite")
+@pytest.mark.skipif(
+    not ON_HYGON and not ON_ENFLAME, reason="Hygon backend accuracy suite"
+)
 @pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize("case", HYGON_CASES, ids=[c["id"] for c in HYGON_CASES])
 def test_kda_gate_cumsum_triton_hygon(monkeypatch, version, case):
@@ -521,7 +535,8 @@ UNSUPPORTED = [
 
 @pytest.mark.kda_gate_cumsum_triton
 @pytest.mark.skipif(
-    not ON_HYGON, reason="only the Hygon backend reads GET_FLAGGEMS_VERSION"
+    not ON_HYGON and not ON_ENFLAME,
+    reason="only the Hygon backend reads GET_FLAGGEMS_VERSION",
 )
 @pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize(

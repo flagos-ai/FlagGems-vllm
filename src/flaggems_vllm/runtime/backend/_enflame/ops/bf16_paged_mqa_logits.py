@@ -49,6 +49,9 @@ import triton.language as tl
 from flaggems_vllm.ops.bf16_paged_mqa_logits import (
     bf16_paged_mqa_logits as _general_bf16_paged_mqa_logits,
 )
+from flaggems_vllm.ops.bf16_paged_mqa_logits import (
+    bf16_paged_mqa_prefill_logits as _general_bf16_paged_mqa_prefill_logits,
+)
 from flaggems_vllm.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -67,9 +70,58 @@ def _kernel_H32_D128(
     next_n,
     max_ctx,
     stride_bt,
+    context_starts_ptr=None,
+    physical_pages=0,
+    HAS_RANGE: tl.constexpr = False,
 ):
     pid_row = tl.program_id(0)
     pid_blk = tl.program_id(1)
+
+    if HAS_RANGE:
+        # Step the block axis by 255 since the GCU launcher caps grid.y at 255.
+        ctx_len_r = tl.minimum(tl.load(context_lens_ptr + pid_row), max_ctx)
+        ctx_start_r = tl.maximum(tl.load(context_starts_ptr + pid_row), 0)
+        num_blocks_r = (max_ctx + 63) // 64
+        h_range_r = tl.arange(0, 32)
+        d_range_r = tl.arange(0, 128)
+        pos_range_r = tl.arange(0, 64)
+        q_base_r = pid_row * (32 * 128)
+        q_offs_r = q_base_r + h_range_r[:, None] * 128 + d_range_r[None, :]
+        q_block_r = tl.load(q_ptr + q_offs_r, eviction_policy="evict_last")
+        q_t_r = tl.trans(q_block_r)
+        w_r = tl.load(
+            weights_ptr + pid_row * 32 + h_range_r, eviction_policy="evict_last"
+        )
+        for blk in range(pid_blk, num_blocks_r, 255):
+            kv_pos_r = blk * 64
+            positions_r = kv_pos_r + pos_range_r
+            in_window_r = (
+                (positions_r >= ctx_start_r)
+                & (positions_r < ctx_len_r)
+                & (positions_r < max_ctx)
+            )
+            phys_blk_r = tl.load(
+                block_table_ptr + (pid_row // next_n) * stride_bt + blk
+            )
+            page_valid_r = (phys_blk_r >= 0) & (phys_blk_r < physical_pages)
+            safe_page_r = tl.minimum(tl.maximum(phys_blk_r, 0), physical_pages - 1)
+            k_offs_r = (
+                safe_page_r * (64 * 128)
+                + pos_range_r[:, None] * 128
+                + d_range_r[None, :]
+            )
+            k_block_r = tl.load(kv_cache_ptr + k_offs_r, eviction_policy="evict_first")
+            scores_r = tl.dot(k_block_r, q_t_r)
+            scores_r = tl.maximum(scores_r, scores_r * 0.0)
+            logits_val_r = tl.sum(scores_r * w_r[None, :], axis=1)
+            value_r = tl.where(in_window_r & page_valid_r, logits_val_r, -float("inf"))
+            tl.store(
+                logits_ptr + pid_row * max_ctx + kv_pos_r + pos_range_r,
+                value_r,
+                mask=positions_r < max_ctx,
+                eviction_policy="evict_first",
+            )
+        return
 
     ctx_len = tl.load(context_lens_ptr + pid_row)
     # block_size=64 hardcoded for H=32 specialization
@@ -618,6 +670,86 @@ def bf16_paged_mqa_logits(
     return logits
 
 
+def bf16_paged_mqa_prefill_logits(
+    q,
+    kv_cache,
+    weights,
+    context_starts,
+    context_lens,
+    block_table,
+    max_context_len,
+):
+    """Compute BF16 paged MQA scores for paired prefill bounds.
+
+    Q has shape [batch, queries, 32, 128], weights [batch * queries, 32],
+    KV [pages, 64, 1, 128] and both INT32 bounds [batch, queries].
+    context_starts and context_lens are the inclusive start and exclusive
+    end. Bounds are clipped to [0, max_context_len]. The INT32 block table
+    maps each batch row's logical pages and may share rows with zero stride.
+
+    Returns contiguous FP32 [batch * queries, max_context_len] logits with
+    negative infinity for empty ranges, positions outside each range and
+    invalid physical pages.
+    """
+    logger.debug("GEMS_ENFLAME BF16_PAGED_MQA_PREFILL_LOGITS")
+
+    if q.ndim != 4 or q.shape[2:] != (32, 128):
+        raise ValueError("Expected BF16 prefill queries [batch, queries, 32, 128]")
+    batch, queries = q.shape[:2]
+    rows = batch * queries
+    if not (
+        kv_cache.ndim == 4
+        and kv_cache.shape[1:] == (64, 1, 128)
+        and weights.shape == (rows, 32)
+        and context_starts.shape == context_lens.shape == (batch, queries)
+        and block_table.ndim == 2
+        and block_table.shape[0] == batch
+        and type(max_context_len) is int
+        and 0 <= max_context_len <= block_table.shape[1] * 64
+    ):
+        raise ValueError("Invalid BF16 paged prefill MQA shapes or context bound")
+
+    contiguous = q, kv_cache, weights, context_starts, context_lens
+    if not (
+        q.dtype == kv_cache.dtype == torch.bfloat16
+        and weights.dtype == torch.float32
+        and context_starts.dtype
+        == context_lens.dtype
+        == block_table.dtype
+        == torch.int32
+        and all(t.is_contiguous() and t.device == q.device for t in contiguous)
+        and block_table.device == q.device
+        and block_table.stride(1) == 1
+    ):
+        raise ValueError("Invalid BF16 paged prefill MQA dtype, device or layout")
+
+    logits = torch.empty((rows, max_context_len), dtype=torch.float32, device=q.device)
+    if rows and max_context_len:
+        num_blocks = (max_context_len + 63) >> 6
+        num_phys = kv_cache.shape[0]
+        if num_phys == 0:
+            logits.fill_(float("-inf"))
+            return logits
+        grid = (rows, min(num_blocks, 255))
+        _kernel_H32_D128[grid](
+            q,
+            kv_cache,
+            weights,
+            context_lens,
+            block_table,
+            logits,
+            queries,
+            max_context_len,
+            block_table.stride(0),
+            context_starts,
+            num_phys,
+            HAS_RANGE=True,
+            num_warps=4,
+            num_stages=1,
+        )
+    return logits
+
+
 def _install():
     """Wire the GCU implementation into the direct-import entrypoints.
 
@@ -634,12 +766,16 @@ def _install():
         cur = getattr(mod, "bf16_paged_mqa_logits", None)
         if cur is _general_bf16_paged_mqa_logits:
             mod.bf16_paged_mqa_logits = bf16_paged_mqa_logits
+        cur_prefill = getattr(mod, "bf16_paged_mqa_prefill_logits", None)
+        if cur_prefill is _general_bf16_paged_mqa_prefill_logits:
+            mod.bf16_paged_mqa_prefill_logits = bf16_paged_mqa_prefill_logits
 
 
 try:
     _install()
 except Exception:
-    # Under pytest assertion-rewrite, locating @triton.jit sources may fail
-    # (triggered by dynamically touching generic modules during collection); skipping wiring does not affect op routing
-    # (guaranteed by SpecOpRegistrar); direct-import wiring is covered by the runtime retry fallback.
+    # @triton.jit source lookup may fail in pytest assertion-rewrite mode
+    # (triggered by touching generic modules during collection); skipping the
+    # wiring does not affect op routing (SpecOpRegistrar), and direct-import
+    # wiring falls back to a runtime retry.
     pass

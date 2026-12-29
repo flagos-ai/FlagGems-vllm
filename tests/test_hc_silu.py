@@ -92,6 +92,8 @@ def _reference(x, hc_count):
 
 @pytest.fixture(scope="module")
 def workload_native():
+    if gems.vendor_name == "enflame":
+        return None
     return baseline.native()
 
 
@@ -156,6 +158,10 @@ def _check(args, implementation, reference):
 def test_native_dtypes(dtype, implementation, reference):
     if not hasattr(torch, dtype):
         pytest.skip(f"installed Torch does not expose {dtype}")
+    if gems.vendor_name == "enflame" and dtype == "float64":
+        pytest.skip(
+            "enflame GCU has no native FP64 arithmetic; float64 kernels and storage are unsupported"
+        )
     args, _ = baseline.build_inputs(
         baseline.binding(3, 17, dtype, row_gap=11), device=gems.device
     )
@@ -174,6 +180,14 @@ def test_workloads(case, dtype, implementation, workload_native):
 @pytest.mark.parametrize("shape", [(0, 0), (0, 17), (3, 0), (1, 1), (7, 513)])
 @pytest.mark.parametrize("dtype", _FLOAT_DTYPES)
 def test_boundary_shapes(shape, dtype, implementation, native, reference):
+    if (
+        gems.vendor_name == "enflame"
+        and dtype == "float64"
+        and shape[0] * shape[1] != 0
+    ):
+        pytest.skip(
+            "enflame GCU has no native FP64 arithmetic; float64 kernels and storage are unsupported"
+        )
     args, _ = baseline.build_inputs(baseline.binding(*shape, dtype), device=gems.device)
     if shape[1] == 0:
         if native is not None:
@@ -205,6 +219,10 @@ def test_row_layouts(layout, implementation, reference):
 
 @pytest.mark.parametrize("dtype", [getattr(torch, dtype) for dtype in _FLOAT_DTYPES])
 def test_nonfinite_and_signed_zero(dtype, implementation, reference):
+    if gems.vendor_name == "enflame" and dtype == torch.float64:
+        pytest.skip(
+            "enflame GCU has no native FP64 arithmetic; float64 kernels and storage are unsupported"
+        )
     x = torch.tensor(
         [[float("nan"), float("inf"), -float("inf"), 0.0, -0.0, -80.0, 80.0]],
         dtype=dtype,
@@ -266,6 +284,10 @@ def test_rejected_arguments(kind, implementation, native):
 def test_unsupported_dtypes(dtype, shape, implementation, native):
     if not hasattr(torch, dtype):
         pytest.skip(f"installed Torch does not expose {dtype}")
+    if gems.vendor_name == "enflame" and dtype == "float8_e8m0fnu":
+        pytest.skip(
+            "enflame GCU tensor constructor silently replaces float8_e8m0fnu with uint8"
+        )
     args, _ = baseline.build_inputs(baseline.binding(*shape, dtype), device=gems.device)
     if native is not None:
         if dtype in ("complex64", "complex128", "float8_e8m0fnu"):

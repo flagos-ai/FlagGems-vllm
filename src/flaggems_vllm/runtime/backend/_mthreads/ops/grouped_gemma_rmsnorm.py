@@ -11,12 +11,6 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
-from flaggems_vllm.ops.qwen4.grouped_gemma_rmsnorm import (
-    _validate_grouped_gemma_rmsnorm_inputs,
-)
-from flaggems_vllm.ops.qwen4.grouped_gemma_rmsnorm import (
-    grouped_gemma_rmsnorm as _generic,
-)
 from flaggems_vllm.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -51,6 +45,11 @@ def grouped_gemma_rmsnorm(
 ) -> torch.Tensor:
     """Keep each dense group in registers through normalization and affine."""
     logger.debug("GEMS_MTHREADS GROUPED_GEMMA_RMSNORM")
+    # Loading Qwen4 during backend registration would re-enter this module.
+    from flaggems_vllm.ops.qwen4.grouped_gemma_rmsnorm import (
+        _validate_grouped_gemma_rmsnorm_inputs,
+    )
+
     eps, num_groups = _validate_grouped_gemma_rmsnorm_inputs(x, weight, eps, num_groups)
     n, dim = x.shape
     group_dim = dim // num_groups
@@ -62,6 +61,10 @@ def grouped_gemma_rmsnorm(
         or block_size > 8192
         or x.numel() - group_dim + block_size > 2**31
     ):
+        from flaggems_vllm.ops.qwen4.grouped_gemma_rmsnorm import (
+            grouped_gemma_rmsnorm as _generic,
+        )
+
         return _generic(x, weight, eps, num_groups)
 
     output = x.new_empty((n, dim))

@@ -51,7 +51,7 @@ import logging
 
 import torch
 import triton
-import triton.language as tl  # noqa: F401
+import triton.language as tl
 
 from flaggems_vllm.utils.code_cache import code_cache_dir
 from flaggems_vllm.utils.code_utils import write_atomic
@@ -133,6 +133,28 @@ def grouped_topk(
 
     num_experts_per_group = num_experts // n_group
 
+    if scores.dtype == torch.float32:
+        input_dtype = tl.float32
+    elif scores.dtype == torch.float16:
+        input_dtype = tl.float16
+    else:
+        input_dtype = tl.bfloat16
+
+    is_single_group = (
+        n_group == 1 and topk_group == 1 and num_experts <= 256 and topk <= 8
+    )
+    is_multi_group = (
+        n_group > 1
+        and n_group <= 32
+        and num_experts <= 256
+        and num_experts_per_group <= 32
+        and num_experts_per_group * topk_group <= 128
+        and topk <= 8
+        and topk_group <= 4
+    )
+    # Legacy generic routing rounds pointwise values to the input dtype.
+    legacy_path = not (is_single_group or is_multi_group)
+
     if not scores.is_contiguous():
         scores = scores.contiguous()
     if not bias.is_contiguous():
@@ -177,6 +199,8 @@ def grouped_topk(
         TOPK_PAD=triton.next_power_of_2(topk),
         RENORMALIZE=int(renormalize),
         SCORING_FUNC=scoring_func,
+        INPUT_DTYPE=input_dtype,
+        LEGACY_PATH=int(legacy_path),
         num_warps=1,
     )
 
@@ -217,6 +241,14 @@ def _emit_rows_kernel_source(rows_per_prog):
     w("")
     w("")
     w("@triton.jit")
+    w("def _legacy_sigmoid(x, dtype: tl.constexpr):")
+    w("    half = (x.to(tl.float32) * 0.5).to(dtype)")
+    w("    t = tl_extra_shim.tanh(half.to(tl.float32)).to(dtype)")
+    w("    half_t = (t.to(tl.float32) * 0.5).to(dtype)")
+    w("    return (half_t.to(tl.float32) + 0.5).to(dtype)")
+    w("")
+    w("")
+    w("@triton.jit")
     w(f"def gcu_grouped_topk_kernel_rows{u_count}(")
     w("    scores_ptr,")
     w("    bias_ptr,")
@@ -238,6 +270,8 @@ def _emit_rows_kernel_source(rows_per_prog):
     w("    TOPK_PAD: tl.constexpr,")
     w("    RENORMALIZE: tl.constexpr,")
     w("    SCORING_FUNC: tl.constexpr,")
+    w("    INPUT_DTYPE: tl.constexpr,")
+    w("    LEGACY_PATH: tl.constexpr,")
     w("):")
     w("    # Recombine the 3-D launch grid into a flat program id (grid.x is")
     w("    # capped at 65535 on the GCU, grid.y/z at 255).")
@@ -257,6 +291,10 @@ def _emit_rows_kernel_source(rows_per_prog):
     w("    bias_val = tl.load(")
     w("        bias_ptr + expert_lane, mask=valid_expert, other=0.0")
     w("    ).to(tl.float32)")
+    w("    if LEGACY_PATH:")
+    w("        bias_use = bias_val.to(INPUT_DTYPE).to(tl.float32)")
+    w("    else:")
+    w("        bias_use = bias_val")
     w("")
     w("    # -- staged loads: bias once, then all U score rows ---------------")
     for u in tokens:
@@ -272,14 +310,34 @@ def _emit_rows_kernel_source(rows_per_prog):
     w("")
     w("    # -- elementwise prep (invalid lanes stay at -inf) ----------------")
     w("    if SCORING_FUNC == 1:")
+    w("        if LEGACY_PATH:")
     for u in tokens:
-        w(f"        base_score{u} = _sigmoid(score{u})")
+        w(
+            f"            base_score{u} = _legacy_sigmoid("
+            f"score{u}.to(INPUT_DTYPE), INPUT_DTYPE).to(tl.float32)"
+        )
+    w("        else:")
+    for u in tokens:
+        w(f"            base_score{u} = _sigmoid(score{u})")
     w("    else:")
     for u in tokens:
         w(f"        base_score{u} = score{u}")
     for u in tokens:
         w(f"    base_score{u} = tl.where(valid_expert, base_score{u}, neg_inf)")
-        w(f"    biased{u} = tl.where(valid_expert, base_score{u} + bias_val, neg_inf)")
+    w("    if LEGACY_PATH:")
+    for u in tokens:
+        w(
+            f"        biased{u} = tl.where("
+            f"valid_expert, "
+            f"(base_score{u} + bias_use).to(INPUT_DTYPE).to(tl.float32), "
+            f"neg_inf)"
+        )
+    w("    else:")
+    for u in tokens:
+        w(
+            f"        biased{u} = tl.where("
+            f"valid_expert, base_score{u} + bias_use, neg_inf)"
+        )
     _emit_step1(w, tokens)
     _emit_step2(w, tokens)
     _emit_step3(w, tokens)
@@ -312,10 +370,16 @@ def _emit_step1(w, tokens):
         w(f"        gsel{u} = tl.where(expert_lane == i1_{u}, neg_inf, gsel{u})")
     for u in tokens:
         w(f"        m2_{u} = tl.max(gsel{u}, axis=0)")
+    w("        if LEGACY_PATH:")
+    for u in tokens:
+        w(f"            gsum{u} = (m1_{u} + m2_{u}).to(INPUT_DTYPE).to(tl.float32)")
+    w("        else:")
+    for u in tokens:
+        w(f"            gsum{u} = m1_{u} + m2_{u}")
     for u in tokens:
         w(
             f"        group_scores{u} = tl.where("
-            f"group_lane == g, m1_{u} + m2_{u}, group_scores{u})"
+            f"group_lane == g, gsum{u}, group_scores{u})"
         )
 
 
@@ -323,6 +387,14 @@ def _emit_step2(w, tokens):
     """Pick the top ``TOPK_GROUP`` groups (ties -> lowest group id)."""
     w("")
     w("    # -- step 2: pick top TOPK_GROUP groups --------------------------")
+    w("    if LEGACY_PATH:")
+    for u in tokens:
+        w(
+            f"        group_scores{u} = tl.where("
+            f"(group_scores{u} == group_scores{u}) "
+            f"& (group_scores{u} != float('inf')), "
+            f"group_scores{u}, neg_inf)"
+        )
     for u in tokens:
         w(f"    expert_selected{u} = expert_lane < 0")
         w(f"    group_cand{u} = group_scores{u}")
@@ -372,9 +444,11 @@ def _emit_step3(w, tokens):
         )
     for u in tokens:
         w(
-            f"        w{u} = tl.sum("
-            f"tl.where(expert_lane == midx{u}, base_score{u}, 0.0), axis=0)"
+            f"        wbits{u} = tl.sum("
+            f"tl.where(expert_lane == midx{u}, "
+            f"base_score{u}.to(tl.int32, bitcast=True), 0), axis=0)"
         )
+        w(f"        w{u} = wbits{u}.to(tl.int32).to(tl.float32, bitcast=True)")
     for u in tokens:
         w(f"        out_idx{u} = tl.where(pos == i, midx{u}.to(tl.int32), out_idx{u})")
         w(f"        out_w{u} = tl.where(pos == i, w{u}, out_w{u})")
@@ -488,4 +562,5 @@ if not hasattr(torch.ops._moe_C, "grouped_topk"):
         "int topk, bool renormalize, float routed_scaling_factor, Tensor bias, "
         "int scoring_func=0) -> (Tensor topk_weights, Tensor topk_ids)"
     )
-    _moe_c_lib.impl("grouped_topk", grouped_topk)
+    # CompositeImplicitAutograd would make vllm._custom_ops reject its Meta fake kernel.
+    _moe_c_lib.impl("grouped_topk", grouped_topk, "CompositeExplicitAutograd")

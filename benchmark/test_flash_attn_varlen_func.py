@@ -737,19 +737,8 @@ def test_flash_attn_varlen_func(monkeypatch):
     elif vendor_name == "ascend":
         flash_attn_varlen_func = flash_attn_varlen_ascend
     elif vendor_name == "enflame":
-        # vLLM 0.20.0's flash-attn extensions are CUDA-only and cannot be
-        # imported on GCU. No independent native reference exists on this
-        # backend (the flash_attn package is absent and the naive torch
-        # paged-attention reference from the accuracy tests OOMs on the
-        # long-context core shapes), so per the skip-preferred reference-leg
-        # policy the benchmark is skipped instead of timing a
-        # self-referential leg.
-        pytest.skip(
-            "enflame GCU has no runnable independent reference: vLLM native"
-            " flash-attn extensions are CUDA-only, the flash_attn package is"
-            " absent, and the naive torch reference OOMs on long-context core"
-            " shapes."
-        )
+        # enflame GCU has no vLLM CUDA flash-attn reference; record latency only.
+        flash_attn_varlen_func = None
     else:
         from vllm.vllm_flash_attn.flash_attn_interface import flash_attn_varlen_func
 

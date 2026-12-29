@@ -195,17 +195,20 @@ def build_auto_inputs(case, request_lengths, phases, device):
     )
 
 
-def reference_sample(inputs, rows):
+def reference_sample(inputs, rows, *, group_size=4, group_count=512):
     q, k, v, compact, table, request, position, lengths = inputs
     expected = []
     for row in rows:
         req = int(request[row].item())
         visible = min(int(position[row].item()) + 1, int(lengths[req].item()))
-        group = compact[row, :512].cpu().long()
-        group = group[(group >= 0) & (group < visible // 4)]
-        tokens = (group[:, None] * 4 + torch.arange(4)).flatten()
-        if visible % 4:
-            tokens = torch.cat((tokens, torch.arange(visible // 4 * 4, visible)))
+        full_groups = visible // group_size
+        group = compact[row, :group_count].cpu().long()
+        group = group[(group >= 0) & (group < full_groups)]
+        tokens = (group[:, None] * group_size + torch.arange(group_size)).flatten()
+        if visible % group_size:
+            tokens = torch.cat(
+                (tokens, torch.arange(full_groups * group_size, visible))
+            )
         if not len(tokens):
             expected.append(torch.zeros(q.shape[1:], dtype=torch.float32))
             continue
@@ -350,11 +353,6 @@ def metax_vendor_entry():
     return getattr(module, qsa_baseline.OP_NAME, None)
 
 
-def metax_uses_small_interface(op):
-    parameters = inspect.signature(op).parameters
-    return {"compress_ratio", "selection_count_hint"} <= parameters.keys()
-
-
 def _vendor_native(vendor):
     """Resolve the installed QSA baseline for the selected backend."""
     if vendor == "thead":
@@ -419,6 +417,10 @@ class _RecordedQSABenchmark(base.Benchmark):
     DEFAULT_SHAPE_FILES = str(Path(__file__).with_name("core_shapes.yaml"))
     DEFAULT_SHAPES = ()
     DEFAULT_SHAPE_DESC = "query rows, physical KV pages, requests, recorded call count"
+
+    def record_result(self, data):
+        # optest reads details from the pytest mark and expects one group per dtype.
+        base.update_result(qsa_baseline.OP_NAME, data, merge_by_dtype=True)
 
     def set_shapes(self, shape_file_path=None):
         super().set_shapes(shape_file_path or self.DEFAULT_SHAPE_FILES)
@@ -502,27 +504,33 @@ def _check_metax_compiler():
 
 
 class MetaXQSABenchmark(_RecordedQSABenchmark):
-    def __init__(self, vendor, candidate, prefill):
+    def __init__(self, vendor, candidate, prefill, *, packed):
         self.prefill = prefill
+        self.packed = packed
+        dtypes = [torch.bfloat16]
+        if packed:
+            dtypes.append(torch.float8_e4m3fn)
+        interface = "packed" if packed else "small"
         super().__init__(
-            f"{qsa_baseline.OP_NAME}_metax_small",
+            f"{qsa_baseline.OP_NAME}_metax_{interface}",
             vendor,
-            [torch.bfloat16],
+            dtypes,
             gems_op=candidate,
         )
 
     def get_input_iter(self, dtype):
         for record in self.shapes:
             args, kwargs = build_inputs(
-                record, dtype, self.device, prefill=self.prefill, grouped=True
+                record,
+                dtype,
+                self.device,
+                prefill=self.prefill,
+                grouped=not self.packed,
             )
-            # The synthetic workload uses four-token groups. The v0.29 model
-            # supplies a compression ratio and leaves the count hint unset.
-            kwargs = dict(
-                use_prefill_config=kwargs["use_prefill_config"],
-                compress_ratio=4,
-                out=torch.empty_like(args[0]),
-            )
+            if not self.packed:
+                # The v0.29 model supplies a compression ratio and leaves the hint unset.
+                kwargs = dict(use_prefill_config=self.prefill, compress_ratio=4)
+            kwargs["out"] = torch.empty_like(args[0])
             baseline_kwargs = dict(kwargs, out=torch.empty_like(args[0]))
             expected = self.torch_op(*args, **baseline_kwargs)
             actual = self.gems_op(*args, **kwargs)
@@ -536,17 +544,27 @@ class MetaXQSABenchmark(_RecordedQSABenchmark):
 @torch.inference_mode()
 def test_qsa_metax_small_benchmark(prefill):
     vendor = metax_vendor_entry()
-    if not callable(vendor) or not metax_uses_small_interface(vendor):
-        pytest.skip("Install the MetaX v0.29/v0.30 BF16 QSA baseline")
+    if not callable(vendor):
+        pytest.skip("Install the vLLM-MetaX QSA baseline")
+    parameters = inspect.signature(vendor).parameters.keys()
+    packed = {"k_scale", "v_scale", "output_gate"} <= parameters
+    if not packed and not {"compress_ratio", "selection_count_hint"} <= parameters:
+        pytest.skip("Unsupported vLLM-MetaX QSA baseline signature")
     if not base.Config.query:
         _check_metax_compiler()
-        assert (
-            base.Config.mode == base.consts.BenchMode.CUDAGRAPH
-        ), "Use --mode cudagraph"
+        if not packed:
+            assert (
+                base.Config.mode == base.consts.BenchMode.CUDAGRAPH
+            ), "Use --mode cudagraph for the legacy MetaX QSA baseline"
     backend = import_module(
         "flaggems_vllm.runtime.backend._metax.ops.qsa_sparse_paged_attention"
     )
-    MetaXQSABenchmark(vendor, backend.qsa_sparse_paged_attention, prefill).run()
+    candidate = (
+        backend.qsa_sparse_paged_attention_vllm
+        if packed
+        else backend.qsa_sparse_paged_attention
+    )
+    MetaXQSABenchmark(vendor, candidate, prefill, packed=packed).run()
 
 
 @pytest.mark.qsa_sparse_paged_attention
@@ -666,6 +684,119 @@ def _ascend_vendor_dispatch(dispatch, inputs, starts, phases, kv_lengths):
     return apply
 
 
+def _ascend_full_page_decode(case_id, shape, device):
+    from vllm_ascend.ops import gbsa
+
+    rows, old_blocks, requests, _ = shape
+    assert rows == requests
+    head_dim = page_size = 128
+    query_heads, selected_pages = 6, 16
+    visible_pages, table_width = 512, 539
+    cache_pages = old_blocks * 784 // page_size
+    seed = 2026 + case_id
+    torch.manual_seed(seed)
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    q = torch.randn((rows, query_heads, head_dim), generator=generator).to(
+        device, dtype=torch.bfloat16
+    )
+    k = torch.randn((cache_pages, page_size, 1, head_dim), dtype=q.dtype, device=device)
+    v = torch.randn_like(k)
+    request_cpu = torch.arange(rows, dtype=torch.int32, device="cpu")
+    slots = torch.arange(table_width, dtype=torch.int32, device="cpu")
+    table = ((request_cpu[:, None] * table_width + slots) % cache_pages).to(device)
+    slots = torch.arange(selected_pages, dtype=torch.int32, device="cpu")
+    pages = (request_cpu[:, None] * 37 + slots * 31) % visible_pages
+    pages = pages.sort(dim=1).values.to(device)
+    request = request_cpu.to(device)
+    tokens = (
+        pages[:, :, None] * page_size
+        + torch.arange(page_size, dtype=torch.int32, device=device)
+    ).flatten(1)
+    packed = torch.cat((tokens, torch.full_like(tokens[:, :1], tokens.shape[1])), dim=1)
+    visible = torch.full_like(request, visible_pages * page_size)
+    counts = torch.full((1, rows), selected_pages, dtype=torch.int32, device=device)
+    sparse = pages.unsqueeze(0)
+    block_shape = [1, page_size]
+    gate = torch.zeros(q.shape, dtype=torch.float32, device=device)
+    vendor_args = dict(
+        cu_seqlens_q=torch.arange(rows + 1, dtype=torch.int64, device=device),
+        seqused_kv=visible,
+        layout_q="TND",
+        layout_kv="PA_BBND",
+        layout_sparse_pattern=4,
+        mask_mode=1,
+        quant_mode=0,
+        softmax_precision=0,
+        residual_block_mode=0,
+        is_consistent_topk=False,
+    )
+
+    def vendor_attention():
+        vendor_metadata = gbsa.generic_block_sparse_attention_metadata(
+            sparse,
+            counts,
+            query_heads,
+            1,
+            head_dim,
+            block_shape,
+            max_seqlen_q=1,
+            max_seqlen_kv=table_width * page_size,
+            **vendor_args,
+        )
+        result, _ = gbsa.generic_block_sparse_attention(
+            q,
+            k,
+            v,
+            sparse,
+            counts,
+            block_shape,
+            metadata=vendor_metadata,
+            block_table=table,
+            softmax_scale=head_dim**-0.5,
+            **vendor_args,
+        )
+        return result
+
+    def vendor(_out):
+        return (vendor_attention().float() * gate.sigmoid()).to(q.dtype)
+
+    def candidate(out):
+        return flaggems_vllm.qsa_sparse_paged_attention(
+            q,
+            k,
+            v,
+            packed,
+            table,
+            request,
+            False,
+            out=out,
+            output_gate=gate,
+            logical_pages=pages,
+        )
+
+    samples = sorted({0, rows // 2, rows - 1})
+    independent = reference_sample(
+        (q, k, v, pages, table, request, visible - 1, visible),
+        samples,
+        group_size=page_size,
+        group_count=selected_pages,
+    )
+    tolerance = dict(atol=0.02, rtol=0.016)
+    reference = vendor_attention()
+    torch.testing.assert_close(
+        reference[samples].cpu().float(), independent, **tolerance
+    )
+    output = torch.empty_like(q)
+    actual = candidate(output)
+    torch.testing.assert_close(
+        actual[samples].cpu().float(), independent * 0.5, **tolerance
+    )
+    torch.testing.assert_close(
+        actual, (reference.float() * gate.sigmoid()).to(q.dtype), **tolerance
+    )
+    return output, {"vendor": vendor, "candidate": candidate}
+
+
 class AscendQSAAutoBenchmark(_RecordedQSABenchmark):
     def __init__(self, dispatch):
         self.dispatch = dispatch
@@ -689,6 +820,21 @@ class AscendQSAAutoBenchmark(_RecordedQSABenchmark):
         for case_id, shape in enumerate(self.shapes, 1):
             rows, blocks, requests, calls = shape
             phases = (rows != requests,) * requests
+            self.current_case = {
+                "case": case_id,
+                "T": rows,
+                "requests": requests,
+                "old_blocks": blocks,
+                "calls": calls,
+                "phase": "prefill" if any(phases) else "decode",
+                "page_size": 128,
+                "head_dim": 256,
+                "block_shape_y": 4,
+                "gate": False,
+                "prefill_requests": sum(phases),
+                "correctness": "matched_vendor_and_fp32_sample",
+                "timing_boundary": "device_preparation_attention_and_merge",
+            }
             inputs, q_lengths, kv_lengths = build_auto_inputs(
                 (case_id, *shape), None, phases, self.device
             )
@@ -716,7 +862,36 @@ class AscendQSAAutoBenchmark(_RecordedQSABenchmark):
 
             reference = torch.full_like(q, float("nan"))
             output = torch.full_like(q, float("nan"))
-            vendor(reference)
+            fallback_reason = None
+            try:
+                vendor(reference)
+            except RuntimeError as exc:
+                # On 910B4 with the optest CANN 9.2.1 image, vendor GBSA metadata
+                # accepts D128/G128 Decode and can reject the D256/G4 inputs here.
+                message = str(exc)
+                known_gbsa_limit = (
+                    "aclnnGenericBlockSparseAttentionMetadata" in message
+                    and (
+                        "headDim currently only supports 128, but got 256" in message
+                        or "blockShapeY currently only supports 128, but got 4"
+                        in message
+                    )
+                )
+                if any(phases) or not known_gbsa_limit:
+                    raise
+                fallback_reason = message
+            if fallback_reason is not None:
+                self.current_case.update(
+                    head_dim=128,
+                    block_shape_y=128,
+                    gate=True,
+                    selected_pages=16,
+                    candidate_route="full_page_decode",
+                    timing_boundary="metadata_attention_and_gate_from_prebuilt_indices",
+                    fallback_reason=fallback_reason.strip(),
+                )
+                yield _ascend_full_page_decode(case_id, shape, self.device)
+                continue
             assert candidate(output) == rows
             torch.testing.assert_close(output, reference, atol=0.02, rtol=0.016)
             indices = sorted({0, rows // 2, rows - 1})
@@ -726,18 +901,6 @@ class AscendQSAAutoBenchmark(_RecordedQSABenchmark):
                     actual[indices].cpu().float(), independent, atol=0.02, rtol=0.016
                 )
 
-            self.current_case = {
-                "case": case_id,
-                "T": rows,
-                "requests": requests,
-                "old_blocks": blocks,
-                "calls": calls,
-                "page_size": 128,
-                "gate": False,
-                "prefill_requests": sum(phases),
-                "correctness": "matched_vendor_and_fp32_sample",
-                "timing_boundary": "device_preparation_attention_and_merge",
-            }
             yield output, {"vendor": vendor, "candidate": candidate}
 
 

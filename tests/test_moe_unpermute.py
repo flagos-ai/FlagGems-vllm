@@ -180,6 +180,8 @@ def _torch_reference_device_api(device_fn, is_nvidia):
         return _TorchReferenceNamespaceProxy(device_fn, CUDAGraph=device_fn.MUSAGraph)
     if hasattr(device_fn, "NPUGraph"):
         return _TorchReferenceNamespaceProxy(device_fn, CUDAGraph=device_fn.NPUGraph)
+    if gems.vendor_name == "enflame" and hasattr(device_fn, "GCUGraph"):
+        return _TorchReferenceNamespaceProxy(device_fn, CUDAGraph=device_fn.GCUGraph)
     return device_fn
 
 
@@ -564,10 +566,7 @@ _TEST_DEVICE = gems.device
 _device_fn = _torch_reference_device_api(gems.runtime.torch_device_fn, _IS_NVIDIA)
 _NATIVE_BUILD_INPUTS = workload.build_inputs
 
-pytestmark = [
-    pytest.mark.moe_unpermute,
-    pytest.mark.usefixtures("require_moe_unpermute_accelerator"),
-]
+pytestmark = pytest.mark.usefixtures("require_moe_unpermute_accelerator")
 
 
 def _indexed_device():
@@ -575,6 +574,12 @@ def _indexed_device():
 
 
 def _filled_activation(shape, value, dtype):
+    if gems.vendor_name == "enflame" and dtype in (
+        torch.float8_e4m3fn,
+        torch.float8_e5m2,
+    ):
+        # GCU fill_ has no FP8 kernel; materialize on CPU then copy.
+        return torch.full(shape, value, dtype=dtype, device="cpu").to(_TEST_DEVICE)
     device = (
         "cpu"
         if gems.vendor_name == "ascend"
@@ -610,6 +615,24 @@ def _platform_reference_adapters(monkeypatch):
             permute_workload, "_uses_portable_inputs", lambda device: True
         )
     _torch_reference_install_input_fixtures(monkeypatch)
+    if gems.vendor_name == "enflame":
+        # Build upstream routing fixtures on CPU; GCU has no CUDA vLLM path.
+        from baseline import moe_permute as permute_workload
+
+        monkeypatch.setattr(
+            permute_workload, "_uses_portable_inputs", lambda device: True
+        )
+        # Use the CPU permutation reference for fixtures; the unpermute
+        # candidate stays live.
+        monkeypatch.setattr(gems, "moe_permute", _torch_moe_permute_reference)
+        monkeypatch.setattr(
+            sys.modules[__name__], "moe_permute", _torch_moe_permute_reference
+        )
+        monkeypatch.setattr(
+            gems,
+            "MoEPermuteScratch",
+            _TorchReferenceTypes.MoEPermuteScratch,
+        )
     if gems.vendor_name in ("metax", "hygon"):
         # Use CPU permutation to build expert-output fixtures independently
         # of the accelerator permute kernel. The unpermute candidate stays live.
@@ -693,6 +716,7 @@ def _assert_reference_close(actual, expected):
     )
 
 
+@pytest.mark.moe_unpermute
 @pytest.mark.parametrize("dtype", workload.DTYPES)
 @pytest.mark.parametrize(
     "shape",
@@ -707,6 +731,7 @@ def test_native_and_reference(dtype, shape):
     _check(data)
 
 
+@pytest.mark.moe_unpermute
 @pytest.mark.parametrize("dtype", workload.DTYPES)
 @pytest.mark.parametrize("topk", [1, 3] if cfg.QUICK_MODE else [1, 3, 6, 8])
 @pytest.mark.parametrize("routes", ["all_local", "mixed", "all_remote"])
@@ -728,7 +753,10 @@ def test_permute_expert_unpermute(dtype, topk, routes):
     y, _, offsets, inv, _ = moe_permute(x, None, ids, 16, 4, mapping)
     # A simple token-wise expert transformation; poison unread remote rows.
     valid = offsets[-1].item()
-    if gems.vendor_name == "ascend":
+    if gems.vendor_name == "ascend" or (
+        gems.vendor_name == "enflame"
+        and dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+    ):
         y_cpu = y.cpu()
         y_cpu[:valid] = (y_cpu[:valid].float() * 0.5 + 1).to(dtype)
         y_cpu[valid:] = 0 if dtype == torch.uint8 else float("nan")
@@ -766,12 +794,14 @@ def test_permute_expert_unpermute(dtype, topk, routes):
     )
 
 
+@pytest.mark.moe_unpermute
 @pytest.mark.parametrize("shape", [(0, 16, 2, 1), (3, 0, 2, 1), (3, 16, 0, 1)])
 def test_empty(shape):
     _, data = workload.build_inputs(dict(shape=shape), torch.float32, _TEST_DEVICE)
     _check(data, native=False)
 
 
+@pytest.mark.moe_unpermute
 def test_graph_replay():
     _, data = workload.build_inputs(
         dict(shape=(33, 144, 3, 4)), torch.bfloat16, _TEST_DEVICE
@@ -791,6 +821,7 @@ def test_graph_replay():
         )
 
 
+@pytest.mark.moe_unpermute
 @pytest.mark.parametrize(
     "kind",
     [
@@ -833,6 +864,7 @@ def test_rejected_inputs(kind):
         moe_unpermute(**data)
 
 
+@pytest.mark.moe_unpermute
 def test_special_values_and_matrix_inverse():
     _, data = workload.build_inputs(
         dict(shape=(7, 16, 3, 1)), torch.float32, _TEST_DEVICE
@@ -845,6 +877,7 @@ def test_special_values_and_matrix_inverse():
     _check(data)
 
 
+@pytest.mark.moe_unpermute
 def test_no_compute_fallback(monkeypatch):
     _, data = workload.build_inputs(
         dict(shape=(7, 16, 3, 4)), torch.float32, _TEST_DEVICE
@@ -888,6 +921,7 @@ def _compare_native_storage(data):
         )
 
 
+@pytest.mark.moe_unpermute
 @pytest.mark.parametrize("dtype", workload.DTYPES)
 def test_output_conversion_extremes(dtype):
     weights = torch.tensor(
@@ -930,6 +964,7 @@ def test_output_conversion_extremes(dtype):
     )
 
 
+@pytest.mark.moe_unpermute
 @pytest.mark.parametrize("dtype", workload.DTYPES)
 @pytest.mark.parametrize("layout", ["transpose", "slice", "broadcast", "offset"])
 def test_physical_layouts(dtype, layout):
@@ -974,6 +1009,7 @@ def test_physical_layouts(dtype, layout):
     _compare_native_storage(data)
 
 
+@pytest.mark.moe_unpermute
 @pytest.mark.parametrize("dtype", workload.DTYPES)
 @pytest.mark.parametrize(
     "mode", ["compact_ep", "disjoint", "inplace", "grad", "metadata"]
@@ -1020,6 +1056,7 @@ def test_relaxed_restrictions(dtype, mode):
     _compare_native_storage(data)
 
 
+@pytest.mark.moe_unpermute
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
 def test_all_fp8_bit_patterns(dtype):
     source_device = "cpu" if gems.vendor_name == "ascend" else _TEST_DEVICE
@@ -1060,7 +1097,9 @@ def _upstream_routing_cases():
             )
 
 
+# optest looks for op_timeout and the operator marker on the same function.
 @pytest.mark.op_timeout(12600)
+@pytest.mark.moe_unpermute
 @pytest.mark.parametrize("shape,use_scratch", _upstream_routing_cases())
 def test_upstream_full_matrix(shape, use_scratch):
     from flaggems_vllm import MoEPermuteScratch
@@ -1088,6 +1127,7 @@ def test_upstream_full_matrix(shape, use_scratch):
     )
 
 
+@pytest.mark.moe_unpermute
 @pytest.mark.parametrize("dtype", workload.DTYPES)
 def test_empty_physical_ep_buffer(dtype):
     _compare_native_storage(
@@ -1103,6 +1143,7 @@ def test_empty_physical_ep_buffer(dtype):
     )
 
 
+@pytest.mark.moe_unpermute
 @pytest.mark.parametrize("dtype", workload.DTYPES)
 @pytest.mark.parametrize("hidden", [4, 12, 20, 36])
 def test_native_output_width_metadata(dtype, hidden):
@@ -1118,6 +1159,7 @@ def test_native_output_width_metadata(dtype, hidden):
     )
 
 
+@pytest.mark.moe_unpermute
 @pytest.mark.parametrize("read", ["weights", "inverse", "offsets"])
 def test_overlapping_metadata_snapshot(read):
     _, data = workload.build_inputs(
@@ -1138,6 +1180,7 @@ def test_overlapping_metadata_snapshot(read):
     _compare_native_storage(data)
 
 
+@pytest.mark.moe_unpermute
 def test_overlapping_negative_view_is_physical():
     _, data = workload.build_inputs(
         dict(shape=(7, 32, 1, 1)), torch.float32, _TEST_DEVICE
@@ -1148,6 +1191,7 @@ def test_overlapping_negative_view_is_physical():
     _compare_native_storage(data)
 
 
+@pytest.mark.moe_unpermute
 @pytest.mark.parametrize(
     "kind", ["negative_slice", "negative_transpose", "conjugate_weights"]
 )
@@ -1168,6 +1212,7 @@ def test_native_view_bit_dispatch(kind):
     _compare_native_storage(data)
 
 
+@pytest.mark.moe_unpermute
 def test_native_negative_output_dispatch():
     _, data = workload.build_inputs(
         dict(shape=(7, 32, 3, 1)), torch.float32, _TEST_DEVICE
@@ -1187,6 +1232,7 @@ def test_native_negative_output_dispatch():
     _assert_reference_close(gems_base, native_base)
 
 
+@pytest.mark.moe_unpermute
 @pytest.mark.parametrize("kind", ["slice", "transpose", "output"])
 def test_negative_view_after_cache_warmup(kind, monkeypatch):
     n, h, k = 7, 32, 3
@@ -1227,6 +1273,7 @@ def test_negative_view_after_cache_warmup(kind, monkeypatch):
     torch.testing.assert_close(out.cpu(), -physical[::k], rtol=0, atol=0)
 
 
+@pytest.mark.moe_unpermute
 @pytest.mark.parametrize("profile", workload.UPSTREAM_MODES)
 @pytest.mark.parametrize("custom_model", [False, True])
 def test_upstream_benchmark_model_sweep(profile, custom_model, tmp_path, monkeypatch):
@@ -1294,6 +1341,7 @@ def test_upstream_benchmark_model_sweep(profile, custom_model, tmp_path, monkeyp
         benchmark.set_shapes()
 
 
+@pytest.mark.moe_unpermute
 def test_upstream_fixed_event_timing_protocol(monkeypatch):
     from contextlib import nullcontext
 
@@ -1330,6 +1378,7 @@ def test_upstream_fixed_event_timing_protocol(monkeypatch):
     assert resets == [saved] * 61
 
 
+@pytest.mark.moe_unpermute
 @pytest.mark.parametrize("profile", workload.UPSTREAM_MODES)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_upstream_native_input_preparation(profile, dtype, monkeypatch):
@@ -1378,6 +1427,7 @@ def test_upstream_native_input_preparation(profile, dtype, monkeypatch):
     _compare_native_storage(data)
 
 
+@pytest.mark.moe_unpermute
 def test_upstream_int8_profile_matches_native_noop():
     binding = dict(shape=(7, 128, 2, 1), experts=8, model="test", dtype="bfloat16")
     auto = workload.build_upstream_inputs(
@@ -1391,6 +1441,7 @@ def test_upstream_int8_profile_matches_native_noop():
             torch.testing.assert_close(auto[name], int8[name], rtol=0, atol=0)
 
 
+@pytest.mark.moe_unpermute
 @pytest.mark.parametrize("custom_model", [False, True])
 def test_acceptance_grid_contract_and_matching(custom_model, tmp_path, monkeypatch):
     import json
@@ -1422,7 +1473,13 @@ def test_acceptance_grid_contract_and_matching(custom_model, tmp_path, monkeypat
     bindings = workload.grid(path)
     assert len(bindings) == 3 + (54 if custom_model else 12)
     assert bindings == workload.grid()  # CLI/environment and direct use agree.
-    with open("benchmark/core_shapes.yaml") as stream:
+    shapes_path = "benchmark/core_shapes.yaml"
+    if gems.vendor_name == "enflame":
+        # run_tests.py invokes pytest from tests/; resolve the repo-root file.
+        shapes_path = str(
+            Path(__file__).resolve().parents[1] / "benchmark/core_shapes.yaml"
+        )
+    with open(shapes_path) as stream:
         shapes = yaml.safe_load(stream)["moe_unpermute"]["shapes"]
     assert [list(b["shape"]) for b in bindings if "mode" not in b] == shapes
     expected_rows = Counter()
@@ -1708,6 +1765,7 @@ def test_acceptance_grid_contract_and_matching(custom_model, tmp_path, monkeypat
     assert "moe_unpermute" in dict(_discover_ops())
 
 
+@pytest.mark.moe_unpermute
 @pytest.mark.parametrize(
     "binding",
     [
@@ -1749,6 +1807,7 @@ def test_acceptance_config_matches_real_inputs(binding):
     _compare_native_storage(portable)
 
 
+@pytest.mark.moe_unpermute
 def test_acceptance_no_graph_protocol(monkeypatch):
     from types import SimpleNamespace
 
@@ -1875,6 +1934,7 @@ def test_acceptance_no_graph_protocol(monkeypatch):
     assert torch.count_nonzero(data["out"]).item() == 0
 
 
+@pytest.mark.moe_unpermute
 @pytest.mark.parametrize(
     "unit,value",
     [
@@ -1905,6 +1965,7 @@ def test_ncu_time_units_and_rate_units(unit, value):
     assert rates["tensor_tflops"] == 0
 
 
+@pytest.mark.moe_unpermute
 def test_event_timing_includes_device_idle_while_host_delays():
     import time
 
@@ -1923,6 +1984,7 @@ def test_event_timing_includes_device_idle_while_host_delays():
     assert torch.count_nonzero(out).item() == 0
 
 
+@pytest.mark.moe_unpermute
 def test_kernel_benchmark_uses_live_native_only(monkeypatch):
     from benchmark import test_moe_unpermute as bench
 
@@ -1943,6 +2005,7 @@ def test_kernel_benchmark_uses_live_native_only(monkeypatch):
     assert config["baseline_key"].endswith("-event-mean-live")
 
 
+@pytest.mark.moe_unpermute
 def test_live_native_collection_never_loads_baseline(monkeypatch):
     from types import SimpleNamespace
 
@@ -1962,6 +2025,7 @@ def test_live_native_collection_never_loads_baseline(monkeypatch):
     assert state.base_data is None
 
 
+@pytest.mark.moe_unpermute
 def test_other_benchmark_keeps_baseline_loading(monkeypatch):
     from types import SimpleNamespace
 
@@ -1978,6 +2042,7 @@ def test_other_benchmark_keeps_baseline_loading(monkeypatch):
     assert state.base_data is loaded
 
 
+@pytest.mark.moe_unpermute
 @pytest.mark.parametrize("vendor", ["ascend", "hygon", "metax", "mthreads", "thead"])
 @pytest.mark.parametrize("override", ["none", "public", "partial"])
 def test_mixed_operator_baseline_selection(monkeypatch, tmp_path, vendor, override):
@@ -2034,6 +2099,7 @@ def test_mixed_operator_baseline_selection(monkeypatch, tmp_path, vendor, overri
     assert state.base_data == shared
 
 
+@pytest.mark.moe_unpermute
 def test_event_timing_restores_output_after_timed_error():
     from benchmark.test_moe_unpermute import event_latency
 
@@ -2053,6 +2119,7 @@ def test_event_timing_restores_output_after_timed_error():
     assert torch.count_nonzero(out).item() == 0
 
 
+@pytest.mark.moe_unpermute
 @pytest.mark.parametrize("shape", [(7, 32, 3, 1), (7, 2048, 2, 1)])
 def test_dispatch_rechecks_aliases_and_respects_current_stream(shape):
     # Warm the same specialization first, then change storage and stream. A
@@ -2075,6 +2142,7 @@ def test_dispatch_rechecks_aliases_and_respects_current_stream(shape):
     _assert_reference_close(actual, expected)
 
 
+@pytest.mark.moe_unpermute
 @pytest.mark.parametrize(
     "name", ["out", "topk_weights", "inv_permuted_idx", "expert_first_token_offset"]
 )
@@ -2094,6 +2162,7 @@ def test_cached_dispatch_rechecks_resized_storage(name):
         moe_unpermute(**data)
 
 
+@pytest.mark.moe_unpermute
 def test_cached_dispatch_accepts_changed_metadata_alignment():
     _, data = workload.build_inputs(
         dict(shape=(7, 32, 3, 1)), torch.float32, _TEST_DEVICE
@@ -2109,6 +2178,7 @@ def test_cached_dispatch_accepts_changed_metadata_alignment():
     _compare_native_storage(data)
 
 
+@pytest.mark.moe_unpermute
 def test_dispatch_rejects_overflowing_offset_extent():
     _, data = workload.build_inputs(
         dict(shape=(7, 32, 3, 1)), torch.float32, _TEST_DEVICE
@@ -2121,6 +2191,7 @@ def test_dispatch_rejects_overflowing_offset_extent():
         moe_unpermute(**data)
 
 
+@pytest.mark.moe_unpermute
 class TestEquivalentPerformanceContract:
     """Check performance protocols without the correctness reference adapters."""
 

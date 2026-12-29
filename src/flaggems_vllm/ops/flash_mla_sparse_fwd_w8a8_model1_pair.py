@@ -383,16 +383,16 @@ else:
             for group in range(4):
                 k = 32 + group * 8
                 for j, reg in enumerate(("a", "b", "c", "d")):
-                    code += f"cvt.rn.bf16x2.f32 {reg}, ${k+4+j}, ${k+j};"
+                    code += f"cvt.rn.bf16x2.f32 {reg}, ${k + 4 + j}, ${k + j};"
                 code += (
-                    f"st.global.cs.v2.b32 [addr+{group*32}],{{a,b}}; "
-                    f"st.global.cs.v2.b32 [addr+{8192+group*32}],{{c,d}};"
+                    f"st.global.cs.v2.b32 [addr+{group * 32}],{{a,b}}; "
+                    f"st.global.cs.v2.b32 [addr+{8192 + group * 32}],{{c,d}};"
                 )
         else:
             for group in range(8):
                 k = 32 + group * 4
-                code += f"cvt.rn.bf16x2.f32 a,${k+1},${k}; cvt.rn.bf16x2.f32 b,${k+3},${k+2};"
-                code += f"st.global.cs.b32 [addr+{group*16}],a; st.global.cs.b32 [addr+{8192+group*16}],b;"
+                code += f"cvt.rn.bf16x2.f32 a,${k + 1},${k}; cvt.rn.bf16x2.f32 b,${k + 3},${k + 2};"
+                code += f"st.global.cs.b32 [addr+{group * 16}],a; st.global.cs.b32 [addr+{8192 + group * 16}],b;"
         return code + "mov.u32 $0,0; }"
 
     MODEL1_STORE64_CONSTRAINTS = tl.constexpr(

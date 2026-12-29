@@ -14,6 +14,7 @@
 
 import dataclasses
 import math
+import os
 import random
 from functools import partial
 from typing import Optional
@@ -35,11 +36,44 @@ triton_flash_mla = flaggems_vllm.flash_mla_with_kvcache
 FP8_MAX = 448.0
 
 
+def _to_fp8_u8(tensor: torch.Tensor) -> torch.Tensor:
+    """Convert float tensor to float8_e4m3fn bytes (via CPU on Ascend NPU)."""
+    if tensor.device.type == "npu":
+        return tensor.cpu().to(torch.float8_e4m3fn).view(torch.uint8).to(tensor.device)
+    return tensor.to(torch.float8_e4m3fn).view(torch.uint8)
+
+
+def _ascend_native_get_mla_metadata(*args, **kwargs):
+    return None, None
+
+
+def _ascend_native_flash_mla(*args, **kwargs):
+    raise NotImplementedError("Use _prepare_native() for Ascend native FlashMLA.")
+
+
 def _native_api():
-    if flaggems_vllm.vendor_name == "mthreads":
+    if flaggems_vllm.vendor_name == "ascend":
+        import torch_npu
+
+        try:
+            _ = torch_npu.npu_sparse_flash_attention
+            _ = torch_npu.npu_fused_infer_attention_score_v2
+        except AttributeError as exc:
+            raise ImportError("torch_npu native MLA ops are unavailable") from exc
+        return _ascend_native_flash_mla, _ascend_native_get_mla_metadata
+    elif flaggems_vllm.vendor_name == "mthreads":
         from mate.flashmla import flash_mla_with_kvcache, get_mla_metadata
     elif flaggems_vllm.vendor_name in ("metax", "hygon"):
         from flash_mla import flash_mla_with_kvcache, get_mla_metadata
+    elif flaggems_vllm.vendor_name == "thead":
+        from vllm.plugins import load_general_plugins
+
+        # Bind the PPU native provider before importing the vLLM wrapper.
+        load_general_plugins()
+        from vllm.v1.attention.ops.flashmla import (
+            flash_mla_with_kvcache,
+            get_mla_metadata,
+        )
     else:
         from vllm.v1.attention.ops.flashmla import (
             flash_mla_with_kvcache,
@@ -57,7 +91,7 @@ except ImportError:
 def _native_available(mode):
     if not HAS_CUDA_FLASHMLA:
         return False
-    if flaggems_vllm.vendor_name in ("hygon", "metax", "mthreads"):
+    if flaggems_vllm.vendor_name in ("ascend", "hygon", "metax", "mthreads"):
         return True
     # Some vLLM wheels expose stubs when the extension is missing.
     from vllm.v1.attention.ops import flashmla
@@ -71,16 +105,19 @@ def _native_available(mode):
 
 def _decode_fp8_cache(cache, dim):
     """Build the equivalent BF16 input for native implementations that require it."""
+    orig_device = cache.device
     pages, tokens = cache.shape[:2]
-    raw = cache.view(torch.uint8)
+    work = cache.contiguous().view(torch.uint8)
+    if orig_device.type == "npu":
+        work = work.cpu()
     if dim == 512:
-        paged = raw.reshape(pages, -1)
+        paged = work.reshape(pages, -1)
         data = paged[:, : tokens * 576].reshape(pages, tokens, 576)
         exponents = paged[:, tokens * 576 :].reshape(pages, tokens, 8)[..., :7]
         scales = torch.exp2(exponents.float() - 127)
         nope_dim, group, rope_offset = 448, 64, 448
     else:
-        data = raw[:, :, 0, :]
+        data = work[:, :, 0, :]
         scales = data[..., 512:528].contiguous().view(torch.float32)
         nope_dim, group, rope_offset = 512, 128, 528
     nope = data[..., :nope_dim].contiguous().view(torch.float8_e4m3fn)
@@ -88,13 +125,161 @@ def _decode_fp8_cache(cache, dim):
         -2
     )
     rope = data[..., rope_offset : rope_offset + 128].contiguous().view(torch.bfloat16)
-    return torch.cat((nope.to(torch.bfloat16), rope), dim=-1).unsqueeze(2)
+    decoded = torch.cat((nope.to(torch.bfloat16), rope), dim=-1).unsqueeze(2)
+    if orig_device.type == "npu":
+        decoded = decoded.to(orig_device)
+    return decoded
+
+
+def _prepare_ascend_native(q, cache, block_table, lengths, head_dim_v, **kwargs):
+    """Prepare native CANN BF16 sparse/dense MLA baseline outside timing."""
+    import torch_npu
+
+    batch, seq_q, h_q, d_qk = q.shape
+    scale = float(kwargs.get("softmax_scale") or (d_qk**-0.5))
+    indices = kwargs.get("indices")
+    out_buf = kwargs.get("out")
+
+    if indices is not None:
+        if kwargs.get("is_fp8_kvcache"):
+            cache_bf16 = _decode_fp8_cache(cache, d_qk)
+        else:
+            cache_bf16 = cache
+        k_flat = cache_bf16.reshape(-1, 1, d_qk)
+        if d_qk == 576:
+            k_nope = k_flat[..., :512].contiguous()
+            k_rope = k_flat[..., 512:].contiguous()
+            q_flat = q.reshape(-1, h_q, 576)
+            q_nope = q_flat[..., :512].contiguous()
+            q_rope = q_flat[..., 512:].contiguous()
+        else:
+            k_nope = k_flat.contiguous()
+            k_rope = torch.zeros(
+                (k_flat.shape[0], 1, 64), dtype=q.dtype, device=q.device
+            )
+            q_nope = q.reshape(-1, h_q, 512).contiguous()
+            q_rope = torch.zeros(
+                (q_nope.shape[0], h_q, 64), dtype=q.dtype, device=q.device
+            )
+
+        idx = indices.reshape(batch * seq_q, 1, -1).contiguous()
+        topk_length = kwargs.get("topk_length")
+        if topk_length is not None:
+            pos = torch.arange(idx.shape[-1], device=q.device, dtype=torch.int32)
+            valid = (
+                pos[None, None, :] < topk_length.repeat_interleave(seq_q)[:, None, None]
+            )
+            idx = torch.where(valid, idx, torch.full_like(idx, -1))
+        extra_cache = kwargs.get("extra_k_cache")
+        if extra_cache is not None:
+            extra_bf16 = _decode_fp8_cache(extra_cache, d_qk).reshape(-1, 1, d_qk)
+            base_tokens = k_nope.shape[0]
+            k_nope = torch.cat((k_nope, extra_bf16), dim=0).contiguous()
+            k_rope = torch.zeros(
+                (k_nope.shape[0], 1, 64), dtype=q.dtype, device=q.device
+            )
+            extra_idx = (
+                kwargs["extra_indices_in_kvcache"]
+                .reshape(batch * seq_q, 1, -1)
+                .contiguous()
+            )
+            extra_len = kwargs.get("extra_topk_length")
+            if extra_len is not None:
+                epos = torch.arange(
+                    extra_idx.shape[-1], device=q.device, dtype=torch.int32
+                )
+                evalid = (
+                    epos[None, None, :]
+                    < extra_len.repeat_interleave(seq_q)[:, None, None]
+                )
+                extra_idx = torch.where(
+                    evalid, extra_idx, torch.full_like(extra_idx, -1)
+                )
+            extra_idx = torch.where(extra_idx >= 0, extra_idx + base_tokens, extra_idx)
+            idx = torch.cat((idx, extra_idx), dim=-1).contiguous()
+
+        sq = torch.tensor([batch * seq_q], dtype=torch.int32, device=q.device)
+        skv = torch.tensor([k_nope.shape[0]], dtype=torch.int32, device=q.device)
+        attn_sink = kwargs.get("attn_sink")
+
+        def _run_sparse():
+            res_out, s_max, s_sum = torch_npu.npu_sparse_flash_attention(
+                q_nope,
+                k_nope,
+                k_nope,
+                idx,
+                scale,
+                actual_seq_lengths_query=sq,
+                actual_seq_lengths_kv=skv,
+                query_rope=q_rope,
+                key_rope=k_rope,
+                sparse_block_size=1,
+                layout_query="TND",
+                layout_kv="TND",
+                sparse_mode=0,
+                attention_mode=2,
+                return_softmax_lse=True,
+            )
+            lse = s_max[0] + s_sum[0].log()
+            if attn_sink is not None:
+                factor = torch.where(
+                    torch.isposinf(attn_sink),
+                    torch.zeros_like(lse),
+                    torch.reciprocal(
+                        1.0 + torch.exp(torch.clamp(attn_sink - lse, max=88.0))
+                    ),
+                )
+                res_out = (res_out.float() * factor.unsqueeze(-1)).to(res_out.dtype)
+            res_out = res_out.view(batch, seq_q, h_q, head_dim_v)
+            if out_buf is not None:
+                out_buf.copy_(res_out)
+                res_out = out_buf
+            res_lse = lse.view(batch, seq_q, h_q).transpose(1, 2).contiguous()
+            return res_out, res_lse
+
+        return _run_sparse
+
+    k_nope = cache[..., :head_dim_v].transpose(1, 2).contiguous()
+    k_rope = cache[..., head_dim_v:].transpose(1, 2).contiguous()
+    q_nope = q[..., :head_dim_v].transpose(1, 2).contiguous()
+    q_rope = q[..., head_dim_v:].transpose(1, 2).contiguous()
+    kv_lens = lengths.tolist()
+    bt = block_table.contiguous()
+    block_size = cache.shape[1]
+
+    def _run_dense():
+        res_out, res_lse = torch_npu.npu_fused_infer_attention_score_v2(
+            q_nope,
+            k_nope,
+            k_nope,
+            query_rope=q_rope,
+            key_rope=k_rope,
+            actual_seq_kvlen=kv_lens,
+            block_table=bt,
+            block_size=block_size,
+            num_query_heads=h_q,
+            num_key_value_heads=1,
+            softmax_scale=scale,
+            input_layout="BNSD_NBSD",
+            return_softmax_lse=True,
+        )
+        res_out = res_out.permute(1, 2, 0, 3).contiguous()
+        if out_buf is not None:
+            out_buf.copy_(res_out)
+            res_out = out_buf
+        return res_out, res_lse.squeeze(-1).contiguous()
+
+    return _run_dense
 
 
 def _prepare_native(q, cache, block_table, lengths, head_dim_v, **kwargs):
     """Return the native call with equivalent inputs and metadata ready for timing."""
-    native, metadata = _native_api()
     vendor = flaggems_vllm.vendor_name
+    if vendor == "ascend":
+        return _prepare_ascend_native(
+            q, cache, block_table, lengths, head_dim_v, **kwargs
+        )
+    native, metadata = _native_api()
     indices = kwargs.get("indices")
     if vendor == "metax" and indices is not None and kwargs.get("is_fp8_kvcache"):
         # C550 native sparse decode accepts a BF16 cache. Convert before timing.
@@ -183,7 +368,7 @@ def generate_v32_fp8_kv_cache(
     scales = groups.float().abs().amax(dim=-1) / FP8_MAX
     scales = scales.clamp(min=1e-12)
     quantized = (groups.float() / scales[:, :, None]).clamp(-FP8_MAX, FP8_MAX)
-    fp8_data = quantized.reshape(-1, d_nope).to(torch.float8_e4m3fn)
+    fp8_u8 = _to_fp8_u8(quantized.reshape(-1, d_nope))
 
     rope_data = (
         torch.randn(total_tokens, h_kv, d_rope, dtype=torch.bfloat16, device=device)
@@ -193,9 +378,7 @@ def generate_v32_fp8_kv_cache(
     kv_cache = torch.zeros(
         num_pages, page_block_size, h_kv, 656, dtype=torch.uint8, device=device
     )
-    kv_cache[:, :, :, :512] = fp8_data.view(torch.uint8).reshape(
-        num_pages, page_block_size, h_kv, 512
-    )
+    kv_cache[:, :, :, :512] = fp8_u8.reshape(num_pages, page_block_size, h_kv, 512)
     kv_cache[:, :, :, 512:528] = (
         scales.reshape(num_pages, page_block_size, h_kv, 4)
         .to(torch.float32)
@@ -226,10 +409,10 @@ def generate_model1_fp8_kv_cache(
     block_max = torch.clamp(groups.abs().amax(dim=-1), min=1e-4)
     exponent = torch.ceil(torch.log2(block_max / FP8_MAX))
     scales = torch.exp2(exponent)
-    fp8_data = (
-        torch.clamp(groups / scales[:, :, None], -FP8_MAX, FP8_MAX)
-        .reshape(total_tokens, d_nope)
-        .to(torch.float8_e4m3fn)
+    fp8_u8 = _to_fp8_u8(
+        torch.clamp(groups / scales[:, :, None], -FP8_MAX, FP8_MAX).reshape(
+            total_tokens, d_nope
+        )
     )
     rope_data = (
         torch.randn(total_tokens, d_rope, dtype=torch.bfloat16, device=device) * 0.1
@@ -238,7 +421,7 @@ def generate_model1_fp8_kv_cache(
     data_bytes = torch.empty(
         total_tokens, token_data_bytes, dtype=torch.uint8, device=device
     )
-    data_bytes[:, :d_nope] = fp8_data.view(torch.uint8).reshape(total_tokens, d_nope)
+    data_bytes[:, :d_nope] = fp8_u8.reshape(total_tokens, d_nope)
     data_bytes[:, d_nope:] = rope_data.view(torch.uint8).reshape(total_tokens, 128)
 
     encoded_scales = torch.zeros(
@@ -307,7 +490,7 @@ class FlashMLAWithKVCacheBenchmark(base.Benchmark):
     @staticmethod
     def get_performance_test_params():
         if (
-            flaggems_vllm.vendor_name in ("mthreads", "metax", "hygon")
+            flaggems_vllm.vendor_name in ("ascend", "mthreads", "metax", "hygon")
             and Config.bench_level == consts.BenchLevel.CORE
         ):
             # FlagOSTune f24bc0f3: 20 V32 shapes tie at 11,232 calls each;
@@ -575,7 +758,19 @@ class FlashMLAWithKVCacheBenchmark(base.Benchmark):
     not (_native_available("sparse") or _native_available("dense")),
     reason="Native FlashMLA not available",
 )
-def test_flash_mla_with_kvcache():
+def test_flash_mla_with_kvcache(monkeypatch):
+    if flaggems_vllm.vendor_name == "ascend":
+        opp_path = os.environ.get("ASCEND_CUSTOM_OPP_PATH")
+        if opp_path is not None:
+            filtered = [
+                entry
+                for entry in opp_path.split(":")
+                if entry and "vllm_ascend" not in entry and "vllm-ascend" not in entry
+            ]
+            if filtered:
+                monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", ":".join(filtered))
+            else:
+                monkeypatch.delenv("ASCEND_CUSTOM_OPP_PATH", raising=False)
     bench = FlashMLAWithKVCacheBenchmark()
     bench.run()
 

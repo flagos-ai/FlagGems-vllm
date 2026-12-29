@@ -26,8 +26,10 @@ import flaggems_vllm
 from benchmark.base import do_bench_cudagraph
 from benchmark.test_flash_mla_with_kvcache import (
     HAS_CUDA_FLASHMLA,
+    _decode_fp8_cache,
     _native_available,
     _prepare_native,
+    _to_fp8_u8,
     bw1101_model1_params,
     make_bw1101_model1_input,
 )
@@ -75,7 +77,7 @@ def generate_v32_fp8_kv_cache(
     if scale_fmt == "ue8m0":
         scales = torch.exp2(torch.ceil(torch.log2(scales)))
     quantized = (groups.float() / scales[:, :, None]).clamp(-FP8_MAX, FP8_MAX)
-    fp8_data = quantized.reshape(-1, d_nope).to(torch.float8_e4m3fn)
+    fp8_u8 = _to_fp8_u8(quantized.reshape(-1, d_nope))
 
     rope_data = (
         torch.randn(total_tokens, h_k, d_rope, dtype=torch.bfloat16, device=device)
@@ -85,9 +87,7 @@ def generate_v32_fp8_kv_cache(
     kv_cache = torch.zeros(
         num_pages, page_block_size, h_k, 656, dtype=torch.uint8, device=device
     )
-    kv_cache[:, :, :, :512] = fp8_data.view(torch.uint8).reshape(
-        num_pages, page_block_size, h_k, 512
-    )
+    kv_cache[:, :, :, :512] = fp8_u8.reshape(num_pages, page_block_size, h_k, 512)
     kv_cache[:, :, :, 512:528] = (
         scales.reshape(num_pages, page_block_size, h_k, 4)
         .to(torch.float32)
@@ -118,10 +118,10 @@ def generate_model1_fp8_kv_cache(
     block_max = torch.clamp(groups.abs().amax(dim=-1), min=1e-4)
     exponent = torch.ceil(torch.log2(block_max / FP8_MAX))
     scales = torch.exp2(exponent)
-    fp8_data = (
-        torch.clamp(groups / scales[:, :, None], -FP8_MAX, FP8_MAX)
-        .reshape(total_tokens, d_nope)
-        .to(torch.float8_e4m3fn)
+    fp8_u8 = _to_fp8_u8(
+        torch.clamp(groups / scales[:, :, None], -FP8_MAX, FP8_MAX).reshape(
+            total_tokens, d_nope
+        )
     )
 
     rope_data = (
@@ -130,7 +130,7 @@ def generate_model1_fp8_kv_cache(
     data_bytes = torch.empty(
         total_tokens, token_data_bytes, dtype=torch.uint8, device=device
     )
-    data_bytes[:, :d_nope] = fp8_data.view(torch.uint8).reshape(total_tokens, d_nope)
+    data_bytes[:, :d_nope] = fp8_u8.reshape(total_tokens, d_nope)
     data_bytes[:, d_nope:] = rope_data.view(torch.uint8).reshape(total_tokens, 128)
 
     encoded_scales = torch.zeros(
@@ -165,7 +165,120 @@ def check_close(triton_out, cuda_out, name, cos_threshold=0.99):
     assert cos_sim > cos_threshold, f"{name} cosine similarity too low: {cos_sim}"
 
 
+def _ascend_fp32_reference(
+    q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs
+):
+    """Independent pure-PyTorch FP32 reference for Ascend accuracy tests."""
+    batch, seq_q, h_q, d_qk = q.shape
+    scale = float(kwargs.get("softmax_scale") or (d_qk**-0.5))
+    indices = kwargs.get("indices")
+    out_buf = kwargs.get("out")
+    out = (
+        out_buf
+        if out_buf is not None
+        else torch.empty(
+            (batch, seq_q, h_q, head_dim_v), dtype=q.dtype, device=q.device
+        )
+    )
+    lse = torch.empty((batch, h_q, seq_q), dtype=torch.float32, device=q.device)
+
+    if indices is not None:
+        if kwargs.get("is_fp8_kvcache"):
+            k_full = _decode_fp8_cache(k_cache, d_qk).reshape(-1, d_qk).float()
+        else:
+            k_full = k_cache.reshape(-1, d_qk).float()
+        total_main = k_full.shape[0]
+        extra_cache = kwargs.get("extra_k_cache")
+        if extra_cache is not None:
+            ek_full = _decode_fp8_cache(extra_cache, d_qk).reshape(-1, d_qk).float()
+            total_extra = ek_full.shape[0]
+            extra_indices = kwargs["extra_indices_in_kvcache"]
+            extra_topk_len = kwargs.get("extra_topk_length")
+        else:
+            ek_full = None
+            total_extra = 0
+            extra_indices = None
+            extra_topk_len = None
+        topk_len = kwargs.get("topk_length")
+        attn_sink = kwargs.get("attn_sink")
+
+        qf = q.float()
+        for b in range(batch):
+            for s in range(seq_q):
+                idx = indices[b, s].long()
+                mlen = int(topk_len[b].item()) if topk_len is not None else idx.numel()
+                pos = torch.arange(idx.numel(), device=q.device)
+                valid = (pos < mlen) & (idx >= 0) & (idx < total_main)
+                safe_idx = idx.clamp(0, max(total_main - 1, 0))
+                k_sel = k_full.index_select(0, safe_idx)
+                v_sel = k_sel[:, :head_dim_v]
+                if ek_full is not None:
+                    eidx = extra_indices[b, s].long()
+                    elen = (
+                        int(extra_topk_len[b].item())
+                        if extra_topk_len is not None
+                        else eidx.numel()
+                    )
+                    epos = torch.arange(eidx.numel(), device=q.device)
+                    evalid = (epos < elen) & (eidx >= 0) & (eidx < total_extra)
+                    esafe = eidx.clamp(0, max(total_extra - 1, 0))
+                    ek_sel = ek_full.index_select(0, esafe)
+                    k_sel = torch.cat((k_sel, ek_sel), dim=0)
+                    v_sel = torch.cat((v_sel, ek_sel[:, :head_dim_v]), dim=0)
+                    valid = torch.cat((valid, evalid), dim=0)
+                logits = (qf[b, s] @ k_sel.T) * scale
+                logits.masked_fill_(~valid[None, :], -float("inf"))
+                has_any = valid.any()
+                if not has_any:
+                    out[b, s].zero_()
+                    lse[b, :, s] = float("inf")
+                else:
+                    row_lse = logits.logsumexp(-1)
+                    probs = logits.softmax(-1)
+                    acc = probs @ v_sel
+                    if attn_sink is not None:
+                        factor = torch.where(
+                            torch.isposinf(attn_sink),
+                            torch.zeros_like(row_lse),
+                            torch.reciprocal(
+                                1.0
+                                + torch.exp(torch.clamp(attn_sink - row_lse, max=88.0))
+                            ),
+                        )
+                        acc = acc * factor[:, None]
+                    out[b, s].copy_(acc.to(out.dtype))
+                    lse[b, :, s] = row_lse
+        return out, lse
+
+    # Dense BF16 reference
+    page_size = k_cache.shape[1]
+    k_flat = k_cache.reshape(-1, d_qk).float()
+    qf = q.float()
+    for b in range(batch):
+        slen = int(cache_seqlens[b].item())
+        if slen == 0:
+            out[b].zero_()
+            lse[b].fill_(float("inf"))
+            continue
+        pos = torch.arange(slen, device=q.device)
+        pages = block_table[b, pos // page_size].long()
+        toks = pages * page_size + (pos % page_size)
+        k_sel = k_flat.index_select(0, toks)
+        v_sel = k_sel[:, :head_dim_v]
+        for s in range(seq_q):
+            logits = (qf[b, s] @ k_sel.T) * scale
+            row_lse = logits.logsumexp(-1)
+            probs = logits.softmax(-1)
+            out[b, s].copy_((probs @ v_sel).to(out.dtype))
+            lse[b, :, s] = row_lse
+    return out, lse
+
+
 def _run_cuda(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
+    if flaggems_vllm.vendor_name == "ascend":
+        return _ascend_fp32_reference(
+            q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs
+        )
     return _prepare_native(
         q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs
     )()
@@ -200,7 +313,8 @@ requires_fp8_kvcache_decoder = pytest.mark.skipif(
     not (
         CUDA_AVAILABLE
         and NVIDIA_HOPPER_SUPPORTED
-        and flaggems_vllm.vendor_name in ("nvidia", "mthreads", "hygon", "metax")
+        and flaggems_vllm.vendor_name
+        in ("ascend", "nvidia", "mthreads", "hygon", "metax")
     ),
     reason="Requires FP8 KV-cache FlashMLA decoder (Hopper SM90 on NVIDIA)",
 )
@@ -274,6 +388,11 @@ def test_sparse_decode_v32_fp8(batch, h_q, topk, page_block_size, num_pages, sca
     and scale_fmt is passed along, so a backend that dequantizes a power of two
     differently is checked against the same reference.
     """
+    if flaggems_vllm.vendor_name == "enflame":
+        pytest.skip(
+            "enflame backend cannot run the CUDA FlashMLA reference: "
+            "vllm._flashmla_C is unavailable"
+        )
     print("\n=== test_sparse_decode_v32_fp8 ===")
     seq_q, d_qk = 1, 576
     head_dim_v = 512
@@ -331,6 +450,11 @@ def test_sparse_decode_v32_fp8(batch, h_q, topk, page_block_size, num_pages, sca
 @requires_cuda_reference("sparse")
 def test_sparse_decode_model1(batch, h_q, topk, extra_topk, extra_page_block_size):
     """MODEL1: 584-byte cache, dynamic topk_length, attn_sink, out, extra cache."""
+    if flaggems_vllm.vendor_name == "enflame":
+        pytest.skip(
+            "enflame backend cannot run the CUDA FlashMLA reference: "
+            "vllm._flashmla_C is unavailable"
+        )
     print("\n=== test_sparse_decode_model1 ===")
     seq_q, d_qk = 1, 512
     head_dim_v = 512
@@ -519,6 +643,11 @@ def test_model1_e8m0_zero_exponent():
 @requires_cuda_reference("dense")
 def test_dense_decode_seq_q1():
     """Dense decode is covered only for seq_q=1 in the Triton implementation."""
+    if flaggems_vllm.vendor_name == "enflame":
+        pytest.skip(
+            "enflame backend cannot run the CUDA FlashMLA reference: "
+            "vllm._flashmla_C is unavailable"
+        )
     print("\n=== test_dense_decode_seq_q1 ===")
     batch, seq_q, h_q, d_qk = 4, 1, 128, 576
     h_k = 1
@@ -930,7 +1059,7 @@ def _bw1101_prefill_case(batch, empty=False):
     indices[:, :, 1] = -1
     extra_indices[:, :, -1] = -1
     sink = torch.randn((64,), dtype=torch.float32, device="cuda")
-    (sink[0], sink[1]) = (-float("inf"), float("inf"))
+    sink[0], sink[1] = (-float("inf"), float("inf"))
     return dict(
         q=q,
         k_cache=generate_model1_fp8_kv_cache(2, 256, device="cuda"),
@@ -1109,7 +1238,7 @@ def test_bw1101_model1_masks_out_of_range_kv_indices(batch, main_topk, has_extra
         out_of_range[index_key] = ids
         args[index_key] = ids.masked_fill(ids >= capacity, -1)
 
-    (meta, _) = triton_get_mla_metadata()
+    meta, _ = triton_get_mla_metadata()
     expected = triton_flash_mla(**args, tile_scheduler_metadata=meta)
     actual = _check_bw1101_replays(
         lambda: triton_flash_mla(**args, tile_scheduler_metadata=meta),
@@ -1149,7 +1278,7 @@ def test_bw1101_model1_prefill_row_boundaries_match_native(batch):
             [0, 1, 127, 128, 129, 255, 511, 512], device="cuda", dtype=torch.int32
         )[pattern]
     )
-    (cm, _) = triton_get_mla_metadata()
+    cm, _ = triton_get_mla_metadata()
     actual = flaggems_vllm.flash_mla_with_kvcache(**args, tile_scheduler_metadata=cm)
     expected = _run_cuda(**args)
     _bw1101_prefill_compare(actual, expected)
@@ -1167,7 +1296,7 @@ def test_bw1101_model1_prefill_graph_dynamic_lengths_and_poisoned_outputs(
     batch, start_empty
 ):
     args = _bw1101_prefill_case(batch, start_empty)
-    (cm, _) = triton_get_mla_metadata()
+    cm, _ = triton_get_mla_metadata()
     inputs = [args["topk_length"], args["extra_topk_length"]]
     initial = [x.clone() for x in inputs]
     cases = []

@@ -9,7 +9,8 @@ import flaggems_vllm
 
 @pytest.mark.v2_apply_grammar_bitmask
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "kunlunxin", reason="Kunlunxin required"
+    flaggems_vllm.vendor_name != "kunlunxin" and flaggems_vllm.vendor_name != "enflame",
+    reason="Kunlunxin required",
 )
 @pytest.mark.parametrize(
     "vocab,dtype", [(167, torch.float32), (151939, torch.bfloat16)]

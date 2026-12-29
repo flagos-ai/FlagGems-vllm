@@ -44,7 +44,8 @@ class V2GrammarBitmaskBenchmark(base.Benchmark):
 
 @pytest.mark.v2_apply_grammar_bitmask
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "kunlunxin", reason="Kunlunxin required"
+    flaggems_vllm.vendor_name != "kunlunxin" and flaggems_vllm.vendor_name != "enflame",
+    reason="Kunlunxin required",
 )
 def test_v2_apply_grammar_bitmask():
     benchmark = V2GrammarBitmaskBenchmark(

@@ -30,6 +30,8 @@ _device_fn = gems.runtime.torch_device_fn
 def _new_graph():
     if gems.vendor_name == "ascend":
         return _device_fn.NPUGraph()
+    if gems.vendor_name == "enflame":
+        return _device_fn.GCUGraph()
     return (
         _device_fn.MUSAGraph()
         if gems.vendor_name == "mthreads"
@@ -37,10 +39,7 @@ def _new_graph():
     )
 
 
-pytestmark = [
-    pytest.mark.quantize_and_insert_k_cache,
-    pytest.mark.usefixtures("require_quantize_and_insert_k_cache_accelerator"),
-]
+pytestmark = pytest.mark.usefixtures("require_quantize_and_insert_k_cache_accelerator")
 
 
 # Test-only CPU PyTorch composition for the vLLM 0.32 paged K-cache contract.
@@ -243,7 +242,9 @@ def native():
     return op
 
 
+# optest looks for op_timeout and the operator marker on the same function.
 @pytest.mark.op_timeout(12600)
+@pytest.mark.quantize_and_insert_k_cache
 @pytest.mark.parametrize("binding", workload.synthetic_grid(), ids=workload.key_shape)
 def test_native_bytes(binding, native):
     _, data = workload.build_inputs(binding, torch.bfloat16, _TEST_DEVICE)
@@ -256,6 +257,7 @@ def test_native_bytes(binding, native):
     torch.testing.assert_close(data["slot_mapping"], slots_before, rtol=0, atol=0)
 
 
+@pytest.mark.quantize_and_insert_k_cache
 @pytest.mark.parametrize(
     "profile", ["zero", "boundary", "special", "all_invalid", "empty", "stride"]
 )
@@ -299,6 +301,7 @@ def test_edges(profile, native):
         torch.testing.assert_close(storage, ref_storage, rtol=0, atol=0)
 
 
+@pytest.mark.quantize_and_insert_k_cache
 @pytest.mark.parametrize("bad", ["dtype", "ue8m0", "fnuz"])
 def test_reject(bad, request):
     _, data = workload.build_inputs(
@@ -329,6 +332,7 @@ def test_export():
         )
 
 
+@pytest.mark.quantize_and_insert_k_cache
 def test_mathematical_reference_and_roundtrip(request):
     binding = dict(n=65, block_size=64, random=False)
     _, data = workload.build_inputs(binding, torch.bfloat16, _TEST_DEVICE)
@@ -401,6 +405,7 @@ def test_mathematical_reference_and_roundtrip(request):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.quantize_and_insert_k_cache
 @pytest.mark.parametrize("layout", ["column_step", "transpose", "expanded", "offset"])
 def test_native_physical_views(layout, native):
     n = 17
@@ -426,6 +431,7 @@ def test_native_physical_views(layout, native):
     torch.testing.assert_close(data["k_cache"], expected, rtol=0, atol=0)
 
 
+@pytest.mark.quantize_and_insert_k_cache
 @pytest.mark.parametrize("cache_first", [False, True])
 def test_disjoint_shared_storage(cache_first, native):
     cache_bytes = 64 * 584
@@ -457,6 +463,7 @@ def test_disjoint_shared_storage(cache_first, native):
         torch.testing.assert_close(storage[:1032], before[:1032], rtol=0, atol=0)
 
 
+@pytest.mark.quantize_and_insert_k_cache
 @pytest.mark.parametrize("case", ["k_overlap", "slots_overlap", "unused_cache_row"])
 def test_alias_native_single_launch(case, native, monkeypatch):
     import importlib
@@ -503,6 +510,7 @@ def test_alias_native_single_launch(case, native, monkeypatch):
     torch.testing.assert_close(backing, expected, rtol=0, atol=0)
 
 
+@pytest.mark.quantize_and_insert_k_cache
 @pytest.mark.parametrize(
     "case",
     [
@@ -539,6 +547,7 @@ def test_native_without_extra_checks(case, native):
     torch.testing.assert_close(backing, expected, rtol=0, atol=0)
 
 
+@pytest.mark.quantize_and_insert_k_cache
 @pytest.mark.parametrize("binding", workload.upstream_cases(), ids=workload.key_shape)
 def test_vllm032_input_matrix(binding, native):
     """Upstream V4 roundtrip, magnitude, gather and fused-reference K inputs."""
@@ -636,6 +645,7 @@ def _check_cache_roundtrip(binding, data, native):
         start += length
 
 
+@pytest.mark.quantize_and_insert_k_cache
 @pytest.mark.parametrize("block_size", [1, 2, 3, 7, 32, 128, 256])
 def test_additional_block_sizes(block_size, native):
     for n in (max(1, block_size - 1), block_size, block_size + 1):
@@ -648,6 +658,7 @@ def test_additional_block_sizes(block_size, native):
         torch.testing.assert_close(data["k_cache"], expected, rtol=0, atol=0)
 
 
+@pytest.mark.quantize_and_insert_k_cache
 def test_large_cache_offset(native):
     # First write starts beyond signed int32 range; allocate only the two
     # touched rows as reference. The 2 GiB hole is never copied or initialized.
@@ -671,6 +682,7 @@ def test_large_cache_offset(native):
     torch.testing.assert_close(cache, ref, rtol=0, atol=0)
 
 
+@pytest.mark.quantize_and_insert_k_cache
 @pytest.mark.parametrize("alias", [False, True])
 def test_cuda_graph_warm_replay(alias, native):
     width = 64 * 584
@@ -702,6 +714,7 @@ def test_cuda_graph_warm_replay(alias, native):
         torch.testing.assert_close(cache, expected, rtol=0, atol=0)
 
 
+@pytest.mark.quantize_and_insert_k_cache
 def test_cuda_graph_cold_dispatch(native, monkeypatch):
     import importlib
 
@@ -729,6 +742,7 @@ def test_cuda_graph_cold_dispatch(native, monkeypatch):
     torch.testing.assert_close(data["k_cache"], expected, rtol=0, atol=0)
 
 
+@pytest.mark.quantize_and_insert_k_cache
 def test_nondefault_stream(native):
     stream = _device_fn.Stream()
     stream.wait_stream(_device_fn.current_stream())

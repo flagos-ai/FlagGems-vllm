@@ -293,11 +293,14 @@ Reading order for op work: `workflow.md` → `optimization.md` → `deep_opt.md`
    relevant `tests/`/`benchmark/` targets (edits to `pyproject.toml`,
    `pytest.ini`, `tools/setup.sh`, or the CI file trigger an env smoke set).
    Runs independently of `rule-check-required`.
-3. **nvidia tests** — H20 runs through the same reusable
-   `.github/workflows/backend-test.yaml` as the other backends (setup via
-   `tools/setup.sh`, GPU check, preflight), after select targets:
+3. **triton-test & backend-tests** — A100 runs upstream Triton (`COMPILER=triton`)
+   in the NGC vLLM container under `triton-test`, separate from vendor
+   `backend-tests`. NVIDIA H20 (`nvidia-cuda133`) runs inside `backend-tests`
+   through `.github/workflows/backend-test-matrix.yaml` -> `backend-test.yaml`
+   (setup via `tools/setup.sh`, GPU check, preflight), after select targets:
    `pytest -q <selected> --quick` and `pytest -q <benchmarks> --level core`.
-   Fork PRs only reach H20 with the `ci/nvidia` label.
+   Fork PRs (excluding `dependabot[bot]`) run both `triton-test` and
+   `backend-tests` (including H20) by default when tests are selected.
 4. **unittest-required** — gate job (named as in FlagGems) that fails when an
    expected accelerator job failed or was skipped. Require this one in branch
    protection, not the individual jobs. `tools/ci_checks/check_workflow_policy.py`

@@ -57,6 +57,18 @@ def ple_gate(
             from flaggems_vllm.runtime.backend._metax.ops.ple_gate import (
                 launch_ple_gate,
             )
+        elif vendor == "hygon" and key.device.type == runtime.device.name:
+            from flaggems_vllm.runtime.backend._hygon.ops.ple_gate import (
+                launch_ple_gate,
+            )
+        elif vendor == "mthreads" and key.device.type == runtime.device.name:
+            from flaggems_vllm.runtime.backend._mthreads.ops.ple_gate import (
+                launch_ple_gate,
+            )
+        elif vendor == "thead" and key.device.type == runtime.device.name:
+            from flaggems_vllm.runtime.backend._thead.ops.ple_gate import (
+                launch_ple_gate,
+            )
         else:
             launch_ple_gate = None
         if launch_ple_gate is not None:

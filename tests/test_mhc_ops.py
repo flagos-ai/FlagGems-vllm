@@ -965,3 +965,37 @@ def test_mhc_pre_metax_masked_packed_reader_dispatch(monkeypatch):
     assert len(spy.calls) == 1
     assert mod._MHC_PRE_VARIANT_CACHE[(8, 3584, 4 * 3584)] == mod._MhcVariant.MM_FUSE
     mod._MHC_PRE_VARIANT_CACHE.clear()
+
+
+@pytest.mark.mhc_post
+@pytest.mark.parametrize("n", [1, 64, 65, 512, 513])
+def test_mhc_post_token_bucket_boundaries(n):
+    data = generate_mhc_post_data(n, 256, hc_mult=4)
+    out_triton = mhc_post(**data)
+    data_cpu = {k: v.cpu() for k, v in data.items()}
+    out_ref = mhc_post_ref(**data_cpu)
+    torch.testing.assert_close(out_triton.cpu(), out_ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.mhc_post
+@pytest.mark.skipif(
+    getattr(flaggems_vllm, "vendor_name", None) != "metax",
+    reason="MetaX contiguous transposed-view fast path",
+)
+@pytest.mark.parametrize("n", [1, 8, 64, 65, 512])
+def test_mhc_post_metax_transposed_view_fast_path(n):
+    """Zero-copy transposed views match the reference across batch sizes."""
+    data = generate_mhc_post_data(n, 3584, hc_mult=4)
+    view = data["comb_res_mix"].transpose(-1, -2)
+    assert view.stride() == (16, 1, 4)
+    out_triton = mhc_post(
+        x=data["x"],
+        residual=data["residual"],
+        post_layer_mix=data["post_layer_mix"],
+        comb_res_mix=view,
+        mix_layout=MixLayout.TRANSPOSED,
+    )
+    data_cpu = {k: v.cpu() for k, v in data.items() if k != "comb_res_mix"}
+    data_cpu["comb_res_mix"] = view.cpu()
+    ref = mhc_post_ref(**data_cpu, mix_layout=MixLayout.TRANSPOSED)
+    torch.testing.assert_close(out_triton.cpu(), ref, rtol=1e-2, atol=0.03125)

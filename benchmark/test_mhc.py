@@ -44,6 +44,7 @@ mhc_post = flaggems_vllm.mhc_post
 # The PyTorch references live in the functional tests now (production code must
 # not fall back to torch compute), so the benchmark imports them from there.
 from tests.test_mhc_ops import (  # noqa: E402 - grouped with the aliases above
+    hc_head_fused_kernel_ref,
     mhc_bwd_ref,
     mhc_split_sinkhorn_torch_ref,
     sinkhorn_forward_ref,
@@ -730,6 +731,18 @@ class HCHeadFusedBenchmark(base.Benchmark):
 def _hc_head_fused_kernel_ref(
     hs_flat, fn, hc_scale, hc_base, out, hidden_size, rms_eps, hc_eps, hc_mult
 ):
+    if VENDOR == "enflame" and not HAS_VLLM:
+        return hc_head_fused_kernel_ref(
+            hs_flat,
+            fn,
+            hc_scale,
+            hc_base,
+            out,
+            hidden_size,
+            rms_eps,
+            hc_eps,
+            hc_mult,
+        )
     _vllm_hc_head_fused(
         hs_flat,
         fn,
@@ -745,7 +758,7 @@ def _hc_head_fused_kernel_ref(
 
 
 @pytest.mark.hc_head_fused_kernel
-@pytest.mark.skipif(not HAS_VLLM, reason="vLLM not available")
+@pytest.mark.skipif(not HAS_VLLM and VENDOR != "enflame", reason="vLLM not available")
 def test_hc_head_fused_kernel():
     bench = HCHeadFusedBenchmark(
         op_name="hc_head_fused_kernel",

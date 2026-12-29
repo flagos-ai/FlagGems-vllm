@@ -371,7 +371,9 @@ def _pack_w_interleave(w: torch.Tensor, block_size_k: int) -> torch.Tensor:
         we = w[e]  # (N_out, K//2) uint8
         low = (we & 0xF).to(torch.uint8)
         high = ((we >> 4) & 0xF).to(torch.uint8)
-        unpacked = torch.stack([low, high], dim=-1).reshape(N_out, K)
+        unpacked = torch.stack([low, high], dim=-1).reshape(  # allow-torch-compute
+            N_out, K
+        )
         tiled = unpacked.reshape(N_out, num_groups, 8, B).transpose(-1, -2)
         # (N_out, num_groups, B, 8)
         packed = (tiled.to(torch.int32) << shifts).sum(dim=-1, dtype=torch.int32)
@@ -438,7 +440,8 @@ def w4a16_int4_pack(
 def _pack_scale_e8m0(s: torch.Tensor, compute_dtype: torch.dtype) -> torch.Tensor:
     # E8M0 (value = 2^(byte-127)) -> compute_dtype, transposed to (E, K/gs, N).
     s_u8 = s.view(torch.uint8) if s.dtype != torch.uint8 else s
-    scale = torch.exp2((s_u8.to(torch.int32) - 127).to(torch.float32)).to(compute_dtype)
+    scale_i32 = (s_u8.to(torch.int32) - 127).to(torch.float32)
+    scale = torch.exp2(scale_i32).to(compute_dtype)  # allow-torch-compute
     return scale.transpose(-2, -1).contiguous()
 
 
@@ -463,7 +466,8 @@ def _pack_scale_e8m0_fold(s: torch.Tensor, compute_dtype: torch.dtype) -> torch.
     bias_exp = _FP4_BIAS_EXP[compute_dtype]
     s_u8 = s.view(torch.uint8) if s.dtype != torch.uint8 else s
     exp = s_u8.to(torch.int32) - 127 + bias_exp
-    combined = torch.exp2(exp.to(torch.float32)).to(compute_dtype)
+    combined_f32 = exp.to(torch.float32)
+    combined = torch.exp2(combined_f32).to(compute_dtype)  # allow-torch-compute
     combined = combined.transpose(-2, -1).contiguous()
     bits = combined.view(torch.int16).to(torch.int32) & 0xFFFF
     return ((bits << 16) | bits).contiguous()
@@ -4259,16 +4263,20 @@ def _gcu_moe_wna16_gemv_kernel(
     QUANT: tl.constexpr,
     SCALE_E8M0: tl.constexpr,
     BK: tl.constexpr,
+    BLOCK_J: tl.constexpr,
 ):
+    n_jb = (n_out + BLOCK_J - 1) // BLOCK_J
     flat = (
         tl.program_id(2).to(tl.int64) * tl.num_programs(1) * tl.num_programs(0)
         + tl.program_id(1).to(tl.int64) * tl.num_programs(0)
         + tl.program_id(0).to(tl.int64)
     )
-    total = routes.to(tl.int64) * n_out
+    total = routes.to(tl.int64) * n_jb
     if flat < total:
-        r = (flat // n_out).to(tl.int32)
-        j = (flat % n_out).to(tl.int32)
+        r = (flat // n_jb).to(tl.int32)
+        jb = (flat % n_jb).to(tl.int32)
+        j = jb * BLOCK_J + tl.arange(0, BLOCK_J)
+        jmask = j < n_out
         e = tl.load(ids_ptr + r).to(tl.int32).to(tl.int64)
         tw_v = tl.load(tw_ptr + r).to(tl.float32)
         if A_BY_TOKEN:
@@ -4285,24 +4293,36 @@ def _gcu_moe_wna16_gemv_kernel(
             if FUSED_SWIGLU:
                 base_u = (e_rows + row_u) * k_half
                 srow_u = (e_rows + row_u) * ngroups
-            acc_g = 0.0
-            acc_u = 0.0
+            acc_g = tl.zeros((BLOCK_J,), tl.float32)
+            acc_u = tl.zeros((BLOCK_J,), tl.float32)
             for k0 in range(0, k_half, BK // 2):
                 offs = k0 + tl.arange(0, BK // 2)
                 mask = offs < k_half
                 kk = (offs * 2).to(tl.int32)
                 smask = mask & (kk < k_dim)
+                wmask = jmask[:, None] & mask[None, :]
+                smask2 = jmask[:, None] & smask[None, :]
                 xe = tl.load(a_ptr + a_row + kk, mask=smask, other=0.0).to(tl.float32)
                 xo = tl.load(a_ptr + a_row + kk + 1, mask=smask, other=0.0).to(
                     tl.float32
                 )
-                pg = tl.load(w_ptr + base_g + offs, mask=mask, other=0)
+                pg = tl.load(
+                    w_ptr + base_g[:, None] + offs[None, :], mask=wmask, other=0
+                )
                 se = _gcu_scale_to_f32(
-                    tl.load(s_ptr + srow_g + kk // group, mask=smask, other=0.0),
+                    tl.load(
+                        s_ptr + srow_g[:, None] + (kk // group)[None, :],
+                        mask=smask2,
+                        other=0.0,
+                    ),
                     SCALE_E8M0,
                 )
                 so = _gcu_scale_to_f32(
-                    tl.load(s_ptr + srow_g + (kk + 1) // group, mask=smask, other=0.0),
+                    tl.load(
+                        s_ptr + srow_g[:, None] + ((kk + 1) // group)[None, :],
+                        mask=smask2,
+                        other=0.0,
+                    ),
                     SCALE_E8M0,
                 )
                 if QUANT == 0:  # _GCU_QUANT_INT4
@@ -4311,17 +4331,23 @@ def _gcu_moe_wna16_gemv_kernel(
                 else:
                     wge = _gcu_e2m1_to_f32(pg & 15)
                     wgo = _gcu_e2m1_to_f32(pg >> 4)
-                acc_g += tl.sum(wge * se * xe + wgo * so * xo, 0)
+                acc_g += tl.sum(wge * se * xe[None, :] + wgo * so * xo[None, :], axis=1)
                 if FUSED_SWIGLU:
-                    pu = tl.load(w_ptr + base_u + offs, mask=mask, other=0)
+                    pu = tl.load(
+                        w_ptr + base_u[:, None] + offs[None, :], mask=wmask, other=0
+                    )
                     seu = _gcu_scale_to_f32(
-                        tl.load(s_ptr + srow_u + kk // group, mask=smask, other=0.0),
+                        tl.load(
+                            s_ptr + srow_u[:, None] + (kk // group)[None, :],
+                            mask=smask2,
+                            other=0.0,
+                        ),
                         SCALE_E8M0,
                     )
                     sou = _gcu_scale_to_f32(
                         tl.load(
-                            s_ptr + srow_u + (kk + 1) // group,
-                            mask=smask,
+                            s_ptr + srow_u[:, None] + ((kk + 1) // group)[None, :],
+                            mask=smask2,
                             other=0.0,
                         ),
                         SCALE_E8M0,
@@ -4332,40 +4358,55 @@ def _gcu_moe_wna16_gemv_kernel(
                     else:
                         wue = _gcu_e2m1_to_f32(pu & 15)
                         wuo = _gcu_e2m1_to_f32(pu >> 4)
-                    acc_u += tl.sum(wue * seu * xe + wuo * sou * xo, 0)
+                    acc_u += tl.sum(
+                        wue * seu * xe[None, :] + wuo * sou * xo[None, :], axis=1
+                    )
         else:
             base_g = (e_rows + row_g) * k_dim
             srow_g = (e_rows + row_g) * ngroups
             if FUSED_SWIGLU:
                 base_u = (e_rows + row_u) * k_dim
                 srow_u = (e_rows + row_u) * ngroups
-            acc_g = 0.0
-            acc_u = 0.0
+            acc_g = tl.zeros((BLOCK_J,), tl.float32)
+            acc_u = tl.zeros((BLOCK_J,), tl.float32)
             for k0 in range(0, k_dim, BK):
                 offs = k0 + tl.arange(0, BK)
                 mask = offs < k_dim
+                wmask = jmask[:, None] & mask[None, :]
                 xv = tl.load(a_ptr + a_row + offs, mask=mask, other=0.0).to(tl.float32)
-                pg = tl.load(w_ptr + base_g + offs, mask=mask, other=0)
+                pg = tl.load(
+                    w_ptr + base_g[:, None] + offs[None, :], mask=wmask, other=0
+                )
                 se = _gcu_scale_to_f32(
-                    tl.load(s_ptr + srow_g + offs // group, mask=mask, other=0.0),
+                    tl.load(
+                        s_ptr + srow_g[:, None] + (offs // group)[None, :],
+                        mask=wmask,
+                        other=0.0,
+                    ),
                     SCALE_E8M0,
                 )
                 if QUANT == 1:  # _GCU_QUANT_INT8
                     wg = pg.to(tl.float32) - 128.0
                 else:
                     wg = _gcu_e4m3_to_f32(pg)
-                acc_g += tl.sum(wg * se * xv, 0)
+                acc_g += tl.sum(wg * se * xv[None, :], axis=1)
                 if FUSED_SWIGLU:
-                    pu = tl.load(w_ptr + base_u + offs, mask=mask, other=0)
+                    pu = tl.load(
+                        w_ptr + base_u[:, None] + offs[None, :], mask=wmask, other=0
+                    )
                     seu = _gcu_scale_to_f32(
-                        tl.load(s_ptr + srow_u + offs // group, mask=mask, other=0.0),
+                        tl.load(
+                            s_ptr + srow_u[:, None] + (offs // group)[None, :],
+                            mask=wmask,
+                            other=0.0,
+                        ),
                         SCALE_E8M0,
                     )
                     if QUANT == 1:  # _GCU_QUANT_INT8
                         wu = pu.to(tl.float32) - 128.0
                     else:
                         wu = _gcu_e4m3_to_f32(pu)
-                    acc_u += tl.sum(wu * seu * xv, 0)
+                    acc_u += tl.sum(wu * seu * xv[None, :], axis=1)
         if FUSED_SWIGLU:
             if mul_routed != 0:
                 acc_g = acc_g * tw_v
@@ -4375,7 +4416,11 @@ def _gcu_moe_wna16_gemv_kernel(
             val = acc_g
             if mul_routed != 0:
                 val = val * tw_v
-        tl.store(out_ptr + r.to(tl.int64) * n_out + j, val.to(out_ptr.dtype.element_ty))
+        tl.store(
+            out_ptr + r.to(tl.int64) * n_out + j,
+            val.to(out_ptr.dtype.element_ty),
+            mask=jmask,
+        )
 
 
 def _gcu_ids_to_int32(topk_ids: torch.Tensor) -> torch.Tensor:
@@ -4417,7 +4462,9 @@ def _gcu_launch_gemv(
     mul_routed,
 ):
     routes = ids32.numel()
-    total = routes * n_out
+    block_j = 32
+    n_jb = triton.cdiv(n_out, block_j)
+    total = routes * n_jb
     if total == 0:
         return
     grid_x = min(total, 65535)
@@ -4449,6 +4496,7 @@ def _gcu_launch_gemv(
         QUANT=quant,
         SCALE_E8M0=scale_e8m0,
         BK=64,
+        BLOCK_J=block_j,
         num_warps=1,
     )
 
