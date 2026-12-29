@@ -58,10 +58,6 @@ jobs:
       should_run: ${{ steps.select.outputs.should_run }}
       pr_id: ${{ steps.get-pr-id.outputs.PR_ID }}
       labels: ${{ steps.get-labels.outputs.labels }}
-      non_nvidia_matrix: ${{ steps.select-backends.outputs.matrix }}
-      has_non_nvidia_backends: ${{ steps.select-backends.outputs.has_backends }}
-      container_matrix: ${{ steps.select-ci-backends.outputs.matrix }}
-      has_container_backends: ${{ steps.select-ci-backends.outputs.has_backends }}
       backend_matrix: ${{ steps.merge-backend-matrix.outputs.matrix }}
       has_backends: ${{ steps.merge-backend-matrix.outputs.has_backends }}
       triton_runner_labels_json: ${{ steps.resolve-triton-test.outputs.runner_labels_json }}
