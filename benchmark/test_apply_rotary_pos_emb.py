@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Optional
-
 import pytest
 import torch
 
@@ -22,11 +20,61 @@ import flaggems_vllm
 from . import base, consts
 
 
+def _native_op():
+    """Resolve a native kernel without loading an inference framework."""
+    if flaggems_vllm.vendor_name == "mthreads":
+        # Importing the optional MUSA extension registers its PyTorch ops.
+        try:
+            import torchada  # noqa: F401
+        except (ImportError, OSError, RuntimeError):
+            pass
+
+    try:
+        key = torch._C._dispatch_key_for_device(torch.device(flaggems_vllm.device).type)
+        if flaggems_vllm.vendor_name == "mthreads":
+            op = getattr(torch.ops.torchada, "apply_rope_inplace", None)
+            if op is not None and torch._C._dispatch_has_kernel_for_dispatch_key(
+                "torchada::apply_rope_inplace", key
+            ):
+                return op
+        op = getattr(torch.ops._C, "rotary_embedding", None)
+        if op is not None and torch._C._dispatch_has_kernel_for_dispatch_key(
+            "_C::rotary_embedding", key
+        ):
+            return op
+    except (AttributeError, RuntimeError):
+        return None
+    return None
+
+
+def _native_inputs(op, q, k, cos, sin, position_ids=None, rotary_interleaved=False):
+    # Both native kernels rotate Q/K in place. Give them private buffers so the
+    # FlagGems measurement still sees the original inputs and their strides.
+    if position_ids is None:
+        batch, seq_len = q.shape[:2]
+        position_ids = torch.arange(seq_len, device=q.device).repeat(batch)
+    positions = position_ids.flatten()
+    cache = torch.cat((cos, sin), dim=-1)
+    query = q.clone(memory_format=torch.contiguous_format).view(positions.numel(), -1)
+    key = k.clone(memory_format=torch.contiguous_format).view(positions.numel(), -1)
+    dim = q.size(-1)
+    if op is getattr(torch.ops.torchada, "apply_rope_inplace", None):
+        query = query.view(-1, q.size(-2), dim)
+        key = key.view(-1, k.size(-2), dim)
+        return query, key, cache, positions, not rotary_interleaved, dim
+    return positions, query, key, dim, cache, not rotary_interleaved
+
+
 class RopeBenchmark(base.GenericBenchmark):
     def set_more_shapes(self):
-        # self.shapes is a list of tuples, each containing three elements:
-        # (batch, num_heads, seq_len, head_size).
         return []
+
+    def get_latency(self, op, *args, **kwargs):
+        # Exclude cache packing, position generation and copies from kernel time.
+        if op is self.torch_op:
+            args = _native_inputs(op, *args, **kwargs)
+            return super().get_latency(op, *args)
+        return super().get_latency(op, *args, **kwargs)
 
 
 def get_rope_cos_sin(max_seq_len, dim, dtype, base=10000, device=flaggems_vllm.device):
@@ -55,42 +103,12 @@ def rope_input_fn(shape, dtype, device):
     yield q, k, cos, sin
 
 
-# Copied from transformers.models.llama.modeling_llama.rotate_half
-# https://github.com/huggingface/transformers/blob/main/src/transformers/models/llama/modeling_llama.py
-def rotate_fn(x):
-    """Rotates half the hidden dims of the input."""
-    x1 = x[..., : x.shape[-1] // 2]
-    x2 = x[..., x.shape[-1] // 2 :]
-    return torch.cat((-x2, x1), dim=-1)
-
-
-def torch_apply_rotary_pos_emb(
-    q,
-    k,
-    cos,
-    sin,
-    position_ids: Optional[torch.Tensor] = None,
-    rotary_interleaved: bool = False,
-):
-    q = q.float()
-    k = k.float()
-    cos = cos[None, : q.size(-3), None, :]
-    sin = sin[None, : q.size(-3), None, :]
-    cos = torch.repeat_interleave(cos, 2, dim=-1)  # [bs, seq_len, 1, dim]
-    sin = torch.repeat_interleave(sin, 2, dim=-1)  # [bs, seq_len, 1, dim]
-
-    q_embed = (q * cos) + (rotate_fn(q) * sin)
-    k_embed = (k * cos) + (rotate_fn(k) * sin)
-
-    return q_embed, k_embed
-
-
 @pytest.mark.apply_rotary_pos_emb
 def test_apply_rotary_pos_emb():
     bench = RopeBenchmark(
         input_fn=rope_input_fn,
         op_name="apply_rotary_pos_emb",
-        torch_op=torch_apply_rotary_pos_emb,
+        torch_op=_native_op(),
         gems_op=flaggems_vllm.apply_rotary_pos_emb,
         dtypes=consts.FLOAT_DTYPES,
     )
@@ -112,27 +130,12 @@ def interleaved_inputs(shape, dtype, device):
     yield q, k, cos, sin, positions, True
 
 
-def torch_interleaved(q, k, cos, sin, position_ids, rotary_interleaved):
-    c = cos[position_ids].float().unsqueeze(1)
-    s = sin[position_ids].float().unsqueeze(1)
-
-    def rotate(x):
-        even, odd = x.float().unflatten(-1, (-1, 2)).unbind(-1)
-        return (
-            torch.stack((even * c - odd * s, odd * c + even * s), -1)
-            .flatten(-2)
-            .to(x.dtype)
-        )
-
-    return rotate(q), rotate(k)
-
-
 @pytest.mark.apply_rotary_pos_emb
 def test_apply_rotary_pos_emb_interleaved_views():
     bench = InterleavedViewsBenchmark(
         input_fn=interleaved_inputs,
         op_name="apply_rotary_pos_emb",
-        torch_op=torch_interleaved,
+        torch_op=_native_op(),
         gems_op=flaggems_vllm.apply_rotary_pos_emb,
         dtypes=[torch.bfloat16],
     )
