@@ -22,6 +22,7 @@ import triton.language as tl
 from flaggems_vllm.ops.rotary_embedding import _rope_multiply_add
 from flaggems_vllm.ops.rotary_embedding import apply_rotary_pos_emb as _generic_rope
 from flaggems_vllm.runtime import torch_device_fn
+from flaggems_vllm.runtime.backend.rope_half_heads import try_paired_rope
 from flaggems_vllm.utils import libentry
 from flaggems_vllm.utils import triton_lang_extension as ext
 
@@ -74,7 +75,12 @@ def apply_rotary_pos_emb(
     rotary_interleaved: bool = False,
     inplace: bool = False,
 ):
-    logger.debug("GEMS_MTHREADS ROTARY_POS_EMBEDDING")
+    logger.debug("GEMS_MTHREADS APPLY_ROTARY_POS_EMB")
+    if not inplace and not rotary_interleaved:
+        result = try_paired_rope(q, k, cos, sin, position_ids, max_fp32_tokens=8192)
+        if result is not None:
+            return result
+
     # Long sequences already have enough parallelism in the generic head loop.
     if (
         not inplace
