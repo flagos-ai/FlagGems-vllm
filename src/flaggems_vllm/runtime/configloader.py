@@ -62,6 +62,11 @@ class ConfigLoader(object):
             }
             if self.device.vendor_name == "hygon":
                 self.triton_config_default["num_ldmatrixes"] = 0
+            self._ascend_use_auto_blockify = False
+            if self.device.vendor_name == "ascend":
+                from .backend._ascend import SUPPORTS_PER_KERNEL_AUTO_BLOCKIFY
+
+                self._ascend_use_auto_blockify = SUPPORTS_PER_KERNEL_AUTO_BLOCKIFY
             self.expand_config_registry = self._build_expand_registry()
             self.load_all()
 
@@ -85,6 +90,15 @@ class ConfigLoader(object):
                 return config[op_name]
         return []
 
+    def _filter_meta(self, meta):
+        if (
+            self.device.vendor_name == "ascend"
+            and "enable_auto_blockify" in meta
+            and not self._ascend_use_auto_blockify
+        ):
+            return {k: v for k, v in meta.items() if k != "enable_auto_blockify"}
+        return meta
+
     def _create_triton_config(self, single_config, current_config):
         """Create a triton.Config with appropriate parameters."""
         kwargs = {
@@ -99,7 +113,7 @@ class ConfigLoader(object):
             and "num_ldmatrixes" in inspect.signature(triton.Config).parameters
         ):
             kwargs["num_ldmatrixes"] = current_config["num_ldmatrixes"]
-        return triton.Config(single_config["META"], **kwargs)
+        return triton.Config(self._filter_meta(single_config["META"]), **kwargs)
 
     def _build_configs_by_op(self, op_name, ranges, pre_hook=None):
         if op_name in (
@@ -883,7 +897,8 @@ class ConfigLoader(object):
                 }
                 if "maxnreg" in cur_config:
                     triton_kwargs["maxnreg"] = cur_config["maxnreg"]
-                all_configs.append(triton.Config(cur_config["META"], **triton_kwargs))
+                meta = self._filter_meta(cur_config["META"])
+                all_configs.append(triton.Config(meta, **triton_kwargs))
             else:
                 cur_entry = iteration_plan[current_step]
                 cur_key = cur_entry["key"]

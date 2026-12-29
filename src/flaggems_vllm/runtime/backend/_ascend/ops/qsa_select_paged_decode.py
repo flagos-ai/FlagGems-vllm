@@ -79,6 +79,7 @@ import triton.language.extra.cann.libdevice as libdevice
 
 from flaggems_vllm.ops.qwen4.qsa_select_paged_decode import _MAX_BLOCK_TOPK
 from flaggems_vllm.runtime import torch_device_fn
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
 from flaggems_vllm.runtime.backend._ascend.ops.persistent_topk import persistent_topk
 from flaggems_vllm.runtime.backend._ascend.ops.top_k_per_row_prefill import (
     _SORT_IMPL_BASE,
@@ -665,6 +666,7 @@ def _run_segsort_nopad(logits, visible, out, rows, columns, topk, geometry) -> N
         PADW=padw,
         TMP_SZ=seg_len * SORT_TMP_MUL,
         SORT_IMPL=_SORT_IMPL_BASE,
+        **DISABLE_AUTO_BLOCKIFY,
     )
     _ascend_topk_seg_merge_kernel[(rows,)](
         starts,
@@ -676,6 +678,7 @@ def _run_segsort_nopad(logits, visible, out, rows, columns, topk, geometry) -> N
         SEGS=segs,
         SLOTS=slots,
         SEG_LEN=seg_len,
+        **DISABLE_AUTO_BLOCKIFY,
     )
 
 
@@ -1365,6 +1368,7 @@ def _run_grouped_score_select(
             num_stages=_GROUPED_NUM_STAGES,
             multibuffer=_GROUPED_MULTIBUFFER,
             disable_auto_inject_block_sync=manual_sync,
+            **DISABLE_AUTO_BLOCKIFY,
             **_GROUPED_COMPILE_OPTS,
         )
 
@@ -1428,6 +1432,7 @@ def _run_grouped_score_select(
             SEG_LEN=group_cols,
             N_REST=groups - _GROUPED_MIN_GROUPS,
             GRID=merge_grid,
+            **DISABLE_AUTO_BLOCKIFY,
         )
         return
     _qsa_grouped_merge_pairs_kernel[(merge_grid,)](
@@ -1441,6 +1446,7 @@ def _run_grouped_score_select(
         SLOTS=slots,
         SEG_LEN=group_cols,
         GRID=merge_grid,
+        **DISABLE_AUTO_BLOCKIFY,
     )
     _qsa_grouped_merge_final_kernel[(merge_grid,)](
         row_starts,
@@ -1455,6 +1461,7 @@ def _run_grouped_score_select(
         SEG_LEN=group_cols,
         N_REST=groups - _GROUPED_MIN_GROUPS,
         GRID=merge_grid,
+        **DISABLE_AUTO_BLOCKIFY,
     )
 
 
@@ -1601,6 +1608,7 @@ def qsa_select_paged_decode(
                 block_indices,
                 TOPK=block_topk,
                 BLOCK=_FILL_BLOCK,
+                **DISABLE_AUTO_BLOCKIFY,
             )
             return
         # One segment of slack after the last row lets the seg-sort read its
@@ -1746,6 +1754,7 @@ def qsa_select_paged_decode(
             INTERIOR_UNMASKED=interior_unmasked,
             num_warps=_SCORE_NUM_WARPS,
             num_stages=_SCORE_NUM_STAGES,
+            **DISABLE_AUTO_BLOCKIFY,
         )
         _select_topk(
             logits,

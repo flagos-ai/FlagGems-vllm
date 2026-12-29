@@ -30,6 +30,7 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
 from flaggems_vllm.utils import libentry, libtuner
 
 logger = logging.getLogger(__name__)
@@ -365,6 +366,7 @@ def from_logits(
             max_num_kept,
             num_output_rows,
             ROWS_PER_REQUEST=rows_per_request,
+            **DISABLE_AUTO_BLOCKIFY,
         )
 
 

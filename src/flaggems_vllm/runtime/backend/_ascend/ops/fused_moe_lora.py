@@ -10,6 +10,7 @@ import triton.language as tl
 
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.fused_moe_lora import _GEMV_LAUNCH, _gemv, _tp_exchange
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
 from flaggems_vllm.utils.libentry import major_version, minor_version
 
 try:
@@ -143,7 +144,12 @@ def _launch_tiles(kernel, count, pointers, constants):
     # per launch, including all dimensions of a multidimensional grid.
     for base in range(0, count, 65535):
         kernel[(min(count - base, 65535),)](
-            *pointers, base, *constants, num_warps=4, num_stages=1
+            *pointers,
+            base,
+            *constants,
+            num_warps=4,
+            num_stages=1,
+            **DISABLE_AUTO_BLOCKIFY,
         )
 
 
@@ -174,7 +180,9 @@ _COMPILED_LAUNCH_HAS_CONSTEXPRS = (
     and hasattr(_gemv, "_launch_options_key")
 )
 _DECODE_KEY = (
-    _gemv._launch_options_key({"num_warps": 4, "num_stages": 1})
+    _gemv._launch_options_key(
+        {"num_warps": 4, "num_stages": 1, **DISABLE_AUTO_BLOCKIFY}
+    )
     if _COMPILED_LAUNCH_HAS_CONSTEXPRS
     else ()
 )
@@ -241,7 +249,9 @@ def _decode_single(output, x, a, b, weights, experts, mapping, enabled, weighted
         64,
     )
     grid = (1, triton.cdiv(n, 128), 1)
-    _gemv[grid](*pointers, *constants, num_warps=4, num_stages=1)
+    _gemv[grid](
+        *pointers, *constants, num_warps=4, num_stages=1, **DISABLE_AUTO_BLOCKIFY
+    )
     entry_key = _gemv.key(pointers, (), list(constants)) + _DECODE_KEY
     compiled = _gemv.kernel_cache[device].get(entry_key)
     if compiled is not None and len(_single_launchers) < 128:
@@ -299,7 +309,7 @@ def _decode(
                 entry[0][grid](*pointers, *constants, 64, 64)
                 offset += n
                 continue
-        _gemv[grid](*pointers, *constants, **_GEMV_LAUNCH)
+        _gemv[grid](*pointers, *constants, **_GEMV_LAUNCH, **DISABLE_AUTO_BLOCKIFY)
         offset += n
 
 
@@ -768,6 +778,7 @@ def _launch_mixed(
         num_warps=4,
         num_stages=1,
         enable_auto_bind_sub_block=False,
+        **DISABLE_AUTO_BLOCKIFY,
     )
 
 
@@ -824,7 +835,7 @@ def _launch_cube(
     groups = active * blocks
     rows = groups * bm
     dev = output.device
-    opts = dict(num_warps=4, num_stages=1)
+    opts = dict(num_warps=4, num_stages=1, **DISABLE_AUTO_BLOCKIFY)
     codes = torch.empty((groups + active, 4), dtype=torch.int64, device=dev)
     pairs = torch.empty(rows, dtype=torch.int64, device=dev)
     packed = torch.empty((rows, k), dtype=x.dtype, device=dev)

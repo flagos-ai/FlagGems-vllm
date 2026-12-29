@@ -41,6 +41,8 @@ except ModuleNotFoundError:
 import triton.language as tl
 import triton.language.math as math
 
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
+
 logger = logging.getLogger(__name__)
 
 _CACHED_CORE_NUM = None
@@ -145,5 +147,6 @@ def swiglu(input_tensor: torch.Tensor, quantizer: Optional[Any] = None) -> torch
         TILE_SIZE_H=TILE_SIZE_H,
         multibuffer=True,
         limit_auto_multi_buffer_of_local_buffer="no-limit",
+        **DISABLE_AUTO_BLOCKIFY,
     )
     return output_2d.view(*shape[:-1], H)

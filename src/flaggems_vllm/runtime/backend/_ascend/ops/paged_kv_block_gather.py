@@ -20,6 +20,7 @@ import triton.language as tl
 
 from flaggems_vllm.ops.paged_kv_block_gather import paged_kv_block_gather as _generic
 from flaggems_vllm.runtime import torch_device_fn
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
 from flaggems_vllm.runtime.backend._ascend.tensorview import (
     HAS_TENSORVIEW,
     UB_BYTES,
@@ -93,6 +94,7 @@ if HAS_TENSORVIEW:
                 BLOCK_SIZE=block_size,
                 HEAD_DIM=head_dim,
                 BLOCKS_PER_SEQ=blocks_per_seq,
+                **DISABLE_AUTO_BLOCKIFY,
             )
         return out
 

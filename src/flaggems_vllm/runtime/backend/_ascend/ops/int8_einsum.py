@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.runtime import torch_device_fn
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
 from flaggems_vllm.runtime.backend._ascend.device import get_device_core_counts
 from flaggems_vllm.runtime.backend._ascend.ops.cube_raw_ops import (
     TILE_PIPE_FIX,
@@ -161,6 +162,7 @@ def pack_int8_x(
             nb % block_b == 0 and r % block_r == 0,
             num_warps=4,
             num_stages=num_stages,
+            **DISABLE_AUTO_BLOCKIFY,
         )
     return storage.permute(1, 0, 2)
 
@@ -1023,6 +1025,7 @@ def grouped_int8_einsum(x, xs, y, ys, output):
             disable_auto_cv_work_space_manage=True,
             enable_legacy_insert_load_store_for_mix_cv=True,
             multibuffer=False,
+            **DISABLE_AUTO_BLOCKIFY,
         )
         _split_vec_kernel[(vec_cores,)](
             xs,
@@ -1036,6 +1039,7 @@ def grouped_int8_einsum(x, xs, y, ys, output):
             BN=bn,
             AIV_CORES=vec_cores,
             multibuffer=True,
+            **DISABLE_AUTO_BLOCKIFY,
         )
         return
 
@@ -1084,6 +1088,7 @@ def grouped_int8_einsum(x, xs, y, ys, output):
         disable_auto_cv_work_space_manage=True,
         enable_legacy_insert_load_store_for_mix_cv=True,
         multibuffer=False,
+        **DISABLE_AUTO_BLOCKIFY,
     )
 
 
@@ -1222,6 +1227,7 @@ def int8_einsum(
                     ALIGNED=aligned,
                     num_warps=4,
                     num_stages=2 if aligned else 1,
+                    **DISABLE_AUTO_BLOCKIFY,
                 )
             else:
                 _ascend_float_einsum_kernel[grid](
@@ -1237,5 +1243,6 @@ def int8_einsum(
                     BLOCK_M=bm,
                     BLOCK_N=bn,
                     num_stages=1,
+                    **DISABLE_AUTO_BLOCKIFY,
                 )
     return out

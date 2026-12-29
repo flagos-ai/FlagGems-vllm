@@ -16,6 +16,7 @@
 flaggems_vllm - DNN operations implemented with Triton
 """
 
+import os
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _metadata_version
 
@@ -32,6 +33,11 @@ from flaggems_vllm.runtime.symm_mem import (
 
 device = runtime.device.name
 vendor_name = runtime.device.vendor_name
+if vendor_name == "ascend":
+    from flaggems_vllm.runtime.backend._ascend import ENABLE_AUTO_BLOCKIFY_BY_DEFAULT
+
+    if ENABLE_AUTO_BLOCKIFY_BY_DEFAULT:
+        os.environ.setdefault("TRITON_ALL_BLOCKS_PARALLEL", "1")
 runtime.replace_customized_ops(globals())
 
 from flaggems_vllm import ops as _ops  # noqa: E402

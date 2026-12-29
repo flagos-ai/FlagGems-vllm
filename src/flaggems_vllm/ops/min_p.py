@@ -3,6 +3,7 @@
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
 """In-place min-p filtering aligned with vLLM's GPU sampler."""
 
+import logging
 from functools import lru_cache
 
 import torch
@@ -10,7 +11,10 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
 from flaggems_vllm.utils import libentry, libtuner
+
+logger = logging.getLogger(__name__)
 
 tle_api = None
 tle = None
@@ -127,6 +131,7 @@ def apply_min_p(
     logits: torch.Tensor, expanded_idx_mapping: torch.Tensor, min_p: torch.Tensor
 ) -> None:
     """Apply vLLM min-p filtering in place; logits columns must be contiguous."""
+    logger.debug("GEMS APPLY_MIN_P")
     if logits.device.type == "cpu":
         raise NotImplementedError("apply_min_p requires the active accelerator")
     num_tokens, vocab_size = logits.shape
@@ -143,6 +148,7 @@ def apply_min_p(
     if runtime.device.vendor_name != "nvidia":
         launch_args.setdefault("BLOCK_SIZE", 1024)
         launch_args.update(WARPS=4, ELEMENTS=1, num_warps=4, num_stages=1)
+    launch_args.update(DISABLE_AUTO_BLOCKIFY)
     with runtime.torch_device_fn.device(logits.device):
         entry[(num_tokens,)](
             logits,

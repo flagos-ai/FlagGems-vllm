@@ -48,6 +48,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
+
 __all__ = [
     "npu_mhc_pre_clamp_sinkhorn",
     "mhc_pre_ascend_proj_kernel",
@@ -893,6 +895,7 @@ def _mhc_pre_tle_4(
         BLOCK_M=block_m,
         BLOCK_K=_TLE_PROJ_BLOCK_K,
         BLOCK_K_SQ=_TLE_PROJ_BLOCK_K_SQ,
+        **DISABLE_AUTO_BLOCKIFY,
     )
 
     pre_t = torch.empty(4, mix_stride, dtype=torch.float32, device=device)
@@ -919,6 +922,7 @@ def _mhc_pre_tle_4(
         NC=_TLE_NC,
         BLOCK_T=block_t,
         CLAMP_LOGITS=clamp_logits,
+        **DISABLE_AUTO_BLOCKIFY,
     )
 
     if hin_out is None:
@@ -937,6 +941,7 @@ def _mhc_pre_tle_4(
         residual_flat.stride(1),
         BLOCK_T=reduce_block_t,
         BLOCK_D=_TLE_REDUCE_BLOCK_D,
+        **DISABLE_AUTO_BLOCKIFY,
     )
 
     return post_out, comb_out, hin_out
@@ -1063,7 +1068,9 @@ def npu_mhc_pre_clamp_sinkhorn(
         sinkhorn_repeat=sinkhorn_repeat,
         clamp_logits=True,  # model contract, always on for this operator
     )
-    mhc_pre_generic_clamped_kernel[(num_tokens,)](*common, HC=hc_mult, **kwargs)
+    mhc_pre_generic_clamped_kernel[(num_tokens,)](
+        *common, HC=hc_mult, **DISABLE_AUTO_BLOCKIFY, **kwargs
+    )
 
     post_mix = post_mix.view(*outer_shape, hc_mult, 1)
     comb_mix = comb_mix.view(*outer_shape, hc_mult, hc_mult)

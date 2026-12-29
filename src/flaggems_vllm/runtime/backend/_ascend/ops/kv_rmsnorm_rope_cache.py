@@ -47,7 +47,10 @@ except ModuleNotFoundError:
     tle = _MissingTLE()
 import triton.language as tl
 
-from flaggems_vllm.runtime.backend._ascend import IS_ASCEND_910_TRITON_35
+from flaggems_vllm.runtime.backend._ascend import (
+    DISABLE_AUTO_BLOCKIFY,
+    IS_ASCEND_910_TRITON_35,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -192,6 +195,7 @@ def _apply_rotary_pos_emb_kernel(
 
 def apply_rotary_pos_emb(q, cos, sin, cache_mode, index, k_cache):
     """Apply rotary position embedding to the RoPE part and update k_cache."""
+    logger.debug("GEMS_ASCEND APPLY_ROTARY_POS_EMB")
     assert (
         cos.shape[-1] == sin.shape[-1]
     ), f"cos and sin must have the same last dimension, got {cos.shape} and {sin.shape}"
@@ -227,6 +231,7 @@ def apply_rotary_pos_emb(q, cos, sin, cache_mode, index, k_cache):
         n_tokens,
         BLOCK_SIZE_TOKEN,
         IS_ALIGNED,
+        **DISABLE_AUTO_BLOCKIFY,
     )
     return q_embed
 
@@ -349,6 +354,7 @@ def rms_norm(x, weight, index, ckv_cache, cache_mode, eps=1e-5):
         BLOCK_SIZE_TOKEN_PER,
         BLOCK_LOOP_SIZE,
         IS_ALIGNED,
+        **DISABLE_AUTO_BLOCKIFY,
     )
 
     return y

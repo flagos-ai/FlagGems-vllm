@@ -22,6 +22,7 @@ Key optimizations:
 """
 
 import enum
+import logging
 import os
 import warnings
 import weakref
@@ -31,6 +32,9 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.runtime import device as _device
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
+
+logger = logging.getLogger(__name__)
 
 _MHC_PRE_MIX_PAD = tl.constexpr(32)
 
@@ -173,6 +177,7 @@ def _mhc_project(x_flat, fn, num_tokens, hc_hidden_size, hc_mult3, device):
         HC_MULT3=hc_mult3,
         BLOCK_N=block_n,
         **_LLC_OPT,
+        **DISABLE_AUTO_BLOCKIFY,
     )
     return out
 
@@ -1028,7 +1033,14 @@ def _mhc_copy_as(x: torch.Tensor, dtype) -> torch.Tensor:
     n0, n1 = x.shape
     if x.numel():
         _mhc_cast_kernel[lambda meta: (triton.cdiv(x.numel(), meta["BLOCK"]),)](
-            x, out, n0, n1, x.stride(0), x.stride(1), BLOCK=1024
+            x,
+            out,
+            n0,
+            n1,
+            x.stride(0),
+            x.stride(1),
+            BLOCK=1024,
+            **DISABLE_AUTO_BLOCKIFY,
         )
     return out
 
@@ -1070,7 +1082,7 @@ def _mhc_copy_to_3d(x: torch.Tensor, hc_mult: int, hidden_size: int) -> torch.Te
         sizes = tuple(x.size(d) for d in range(dims)) + (1,) * pad
         strides = tuple(x.stride(d) for d in range(dims)) + (0,) * pad
         _mhc_copy_nd_kernel[lambda meta: (triton.cdiv(x.numel(), meta["BLOCK"]),)](
-            x, out, *sizes, *strides, BLOCK=1024
+            x, out, *sizes, *strides, BLOCK=1024, **DISABLE_AUTO_BLOCKIFY
         )
     return out
 
@@ -1078,7 +1090,7 @@ def _mhc_copy_to_3d(x: torch.Tensor, hc_mult: int, hidden_size: int) -> torch.Te
 def _mhc_zero_(x: torch.Tensor) -> torch.Tensor:
     if x.numel():
         _mhc_fill_kernel[lambda meta: (triton.cdiv(x.numel(), meta["BLOCK"]),)](
-            x, x.numel(), 0, BLOCK=1024
+            x, x.numel(), 0, BLOCK=1024, **DISABLE_AUTO_BLOCKIFY
         )
     return x
 
@@ -1111,6 +1123,7 @@ def _mhc_pack_fn(fn: torch.Tensor) -> torch.Tensor:
         NZ=fn.shape[0],
         W=_MHC_PRE_MIX_PAD,
         BLOCK=1024,
+        **DISABLE_AUTO_BLOCKIFY,
     )
     return packed
 
@@ -1927,6 +1940,7 @@ def mhc_pre(
       ``_mhc_pre_default_variant``)
     - hc_mult != 4: generic Triton kernel aligned to reference math
     """
+    logger.debug("GEMS MHC_PRE")
     assert residual.dtype == torch.bfloat16
     assert fn.dtype == torch.float32
     assert hc_scale.dtype == torch.float32 and hc_base.dtype == torch.float32
@@ -2166,6 +2180,7 @@ def mhc_pre(
                 BLOCK_N=block_n,
                 # Padded weight: skipping the column mask is worth 3.5x at large K.
                 BT_PADDED=fn.shape[0] <= _MHC_PRE_MIX_PAD.value,
+                **DISABLE_AUTO_BLOCKIFY,
             )
             mhc_pre_ascend_mix_kernel[
                 lambda meta: (triton.cdiv(num_tokens, meta["BLOCK_N"]),)
@@ -2184,6 +2199,7 @@ def mhc_pre(
                 hc_post_mult_value=hc_post_mult_value,
                 sinkhorn_repeat=sinkhorn_repeat,
                 HC=hc_mult,
+                **DISABLE_AUTO_BLOCKIFY,
             )
             mhc_pre_ascend_reduce_kernel[
                 lambda meta: (triton.cdiv(num_tokens, meta["BLOCK_T"]),)
@@ -2206,6 +2222,7 @@ def mhc_pre(
                 rms_eps=rms_eps,
                 hc_pre_eps=hc_pre_eps,
                 HC=hc_mult,
+                **DISABLE_AUTO_BLOCKIFY,
             )
         elif variant == _MhcVariant.MM_FUSE_TILED:
 
@@ -2298,6 +2315,7 @@ def mhc_pre(
             sinkhorn_repeat=sinkhorn_repeat,
             HC=hc_mult,
             **_LLC_OPT,
+            **DISABLE_AUTO_BLOCKIFY,
         )
 
     else:

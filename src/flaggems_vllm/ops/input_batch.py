@@ -2,9 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
+
+logger = logging.getLogger(__name__)
 
 _BLOCK_SIZE = 128
 _NUM_WARPS = 4
@@ -45,6 +51,7 @@ def get_num_sampled_and_rejected(
     idx_mapping: torch.Tensor,
     prefill_len: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    logger.debug("GEMS GET_NUM_SAMPLED_AND_REJECTED")
     num_reqs = idx_mapping.shape[0]
     num_rejected = torch.empty_like(num_sampled)
     _get_num_sampled_and_rejected_kernel[(triton.cdiv(num_reqs, _BLOCK_SIZE),)](
@@ -57,5 +64,6 @@ def get_num_sampled_and_rejected(
         num_reqs,
         BLOCK_SIZE=_BLOCK_SIZE,
         num_warps=_NUM_WARPS,
+        **DISABLE_AUTO_BLOCKIFY,
     )
     return num_sampled, num_rejected

@@ -12,12 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
 from flaggems_vllm.utils import libentry
 from flaggems_vllm.utils.triton_version_utils import HAS_TLE
+
+logger = logging.getLogger(__name__)
 
 if HAS_TLE:
     from triton.experimental.tle import language as tle
@@ -152,6 +157,7 @@ def fused_indexer_weight_scale(
     FP16/BF16 weights are promoted to FP32. The new contiguous output is
     FP32 [T,H]. Supports ordinary strides and inference forward only.
     """
+    logger.debug("GEMS_ASCEND FUSED_INDEXER_WEIGHT_SCALE")
     if weights.ndim != 2:
         raise ValueError("weights must have shape [tokens, heads]")
     tokens, heads = weights.shape
@@ -199,6 +205,7 @@ def fused_indexer_weight_scale(
                     total,
                     scale,
                     block,
+                    **DISABLE_AUTO_BLOCKIFY,
                 )
                 return output
             fused_indexer_weight_scale_tle_kernel[(grid,)](
@@ -210,6 +217,7 @@ def fused_indexer_weight_scale(
                 block,
                 total % block != 0,
                 is_pipelined,
+                **DISABLE_AUTO_BLOCKIFY,
             )
         else:
             indexer_scale_dense_kernel[(triton.cdiv(total, block),)](
@@ -219,6 +227,7 @@ def fused_indexer_weight_scale(
                 total,
                 scale,
                 block,
+                **DISABLE_AUTO_BLOCKIFY,
             )
         return output
     block = min(8192 if is_dense else 1024, triton.next_power_of_2(total))
@@ -235,5 +244,6 @@ def fused_indexer_weight_scale(
         q_scale.stride(1),
         is_dense,
         block,
+        **DISABLE_AUTO_BLOCKIFY,
     )
     return output

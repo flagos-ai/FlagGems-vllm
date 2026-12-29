@@ -29,6 +29,7 @@ from flaggems_vllm.ops.flash_kernel import (
     flash_varlen_fwd_kernel,
 )
 from flaggems_vllm.runtime import torch_device_fn
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
 from flaggems_vllm.utils.random_utils import philox_backend_seed_offset
 from flaggems_vllm.utils.triton_version_utils import pipeline_options
 
@@ -1181,12 +1182,10 @@ def mha_varlan_fwd_opt(
             )
 
         # D192 also pads to 256. A 64-row tile exceeds the 910B unified buffer.
-        if (
-            flaggems_vllm.vendor_name == "ascend"
-            and is_paged
-            and head_size in (192, 256)
-        ):
-            cfg_params["BLOCK_M"] = min(cfg_params["BLOCK_M"], 32)
+        if flaggems_vllm.vendor_name == "ascend":
+            if is_paged and head_size in (192, 256):
+                cfg_params["BLOCK_M"] = min(cfg_params["BLOCK_M"], 32)
+            cfg_params.update(DISABLE_AUTO_BLOCKIFY)
         cfg_params.update(heuristic_pipeline_options(cfg, args))
 
         logger.debug("Running flash_varlen_fwd_kernel with config: %s", cfg_params)
