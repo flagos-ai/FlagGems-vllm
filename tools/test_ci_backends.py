@@ -15,6 +15,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -308,6 +310,33 @@ class SelectCiBackendsTest(unittest.TestCase):
             ),
             ["hygon", "metax", "nvidia"],
         )
+
+    def test_cli_emits_diagnostic_when_backend_only_matches_no_platform(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            changed_file = Path(tmpdir) / "changed.txt"
+            changed_file.write_text(
+                "src/flaggems_vllm/runtime/backend/_enflame/ops/a.py\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "tools" / "select_ci_backends.py"),
+                    "--config",
+                    str(self.labelled_config()),
+                    "--changed-files",
+                    str(changed_file),
+                    "--include-defaults",
+                    "--format",
+                    "json",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        self.assertEqual(json.loads(proc.stdout), {"include": []})
+        self.assertIn("_enflame", proc.stderr)
+        self.assertIn("no container jobs scheduled", proc.stderr)
 
     def test_non_boolean_run_by_default_is_rejected(self):
         path = self.write_config(

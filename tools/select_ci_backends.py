@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -40,13 +41,24 @@ REQUIRED_FIELDS = (
     "container_image",
     "gpu_check_script",
 )
-_VENDOR_DIR_RE = re.compile(r"^src/flaggems_vllm/runtime/backend/_[^_][^/]*/")
+_VENDOR_DIR_RE = re.compile(r"^src/flaggems_vllm/runtime/backend/(_[^_][^/]*)/")
 
 
 def _is_backend_only_change(changed_files: set[str]) -> bool:
     """Return True when every changed file lives under a vendor backend dir."""
     return bool(changed_files) and all(
         _VENDOR_DIR_RE.match(path) for path in changed_files
+    )
+
+
+def _backend_only_vendors(changed_files: set[str]) -> list[str]:
+    """Return sorted vendor directory names for a backend-only change set."""
+    return sorted(
+        {
+            match.group(1)
+            for path in changed_files
+            if (match := _VENDOR_DIR_RE.match(path))
+        }
     )
 
 
@@ -239,14 +251,31 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    platforms = load_platforms(args.config)
+    only = parse_only(args.only)
+    labels = parse_labels(args.labels_json)
+    changed_files = read_changed_files(args.changed_files)
     selected = select_platforms(
-        load_platforms(args.config),
-        parse_only(args.only),
-        parse_labels(args.labels_json),
+        platforms,
+        only,
+        labels,
         args.all_enabled,
-        read_changed_files(args.changed_files),
+        changed_files,
         args.include_defaults,
     )
+    if (
+        not selected
+        and not only
+        and not args.all_enabled
+        and _is_backend_only_change(changed_files)
+    ):
+        vendors = ", ".join(_backend_only_vendors(changed_files))
+        print(
+            "::notice::Backend-only change under "
+            f"{vendors} matches no enabled container platform in "
+            f"{args.config.as_posix()}; no container jobs scheduled.",
+            file=sys.stderr,
+        )
     matrix = {"include": selected}
 
     if args.format == "github":
