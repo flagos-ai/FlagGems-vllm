@@ -794,15 +794,19 @@ def _choose_num_splits(
         math.ceil(max_seqlen_pad / align) * align,
         float("inf"),
     )
-    for ns in range(1, 17):
+    for ns in range(1, 65):
         split_len = math.ceil(math.ceil(max_seqlen_pad / ns) / align) * align
         nse = max(1, math.ceil(max_seqlen_pad / split_len))
-        if nse > 16:
+        if nse > 64:
             continue
         tiles_per_split = math.ceil(split_len / 64)
-        waves = math.ceil((base_ctas * nse) / wave_slots)
-        overhead = 0 if nse == 1 else 100 * nse
-        cost = 8 * tiles_per_split * waves + overhead
+        n_ctas = base_ctas * nse
+        if n_ctas < wave_slots:
+            waves = (wave_slots / n_ctas) ** 1.5
+        else:
+            waves = math.ceil(n_ctas / wave_slots)
+        overhead = 0 if nse == 1 else 12 * nse
+        cost = tiles_per_split * waves + overhead
         if cost < best_cost:
             best_ns, best_len, best_cost = nse, split_len, cost
     return best_ns, best_len
@@ -843,7 +847,8 @@ def _supports_raw(
         and blocked_k.device == q.device
         and block_table.device == q.device
         and cache_seqlens.device == q.device
-        and blocked_k.numel() < 2**31
+        and blocked_k.numel() // d < 2**31
+        and block_table.numel() < 2**31
     ):
         return False
     if q.dim() == 4:
