@@ -19,9 +19,9 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import os
+from pathlib import Path
 
 import torch
-import torch.distributed as dist
 import triton
 import triton.language as tl
 
@@ -59,82 +59,32 @@ class _SailshmemInitAttr(ctypes.Structure):
     ]
 
 
-def has_sailshmem():
-    """Prefer the native SDK. An installed but broken library must still fail."""
-    if ctypes.util.find_library("nvshmem_host"):
-        return True
+def _load_sailshmem():
+    """Locate the PPU SDK or system installation without changing the process environment."""
+    sdk = Path(os.environ.get("PPU_SDK", "/usr/local/PPU_SDK"))
+    roots = [
+        Path(os.environ[key])
+        for key in ("SAILSHMEM_HOME", "SAILSHMEM_DIR", "NVSHMEM_DIR")
+        if os.environ.get(key)
+    ]
+    roots.append(sdk / "sailSHMEM")
+    # The SDK bundles the MPI bootstrap plugin next to the host library.
+    for root in roots:
+        for subdir in ("lib", "lib64", "lib/x86_64-linux-gnu"):
+            for soname in ("libnvshmem_host.so", "libnvshmem_host.so.2"):
+                path = root / subdir / soname
+                if path.is_file():
+                    return ctypes.CDLL(str(path), mode=ctypes.RTLD_GLOBAL)
+
+    name = ctypes.util.find_library("nvshmem_host") or "libnvshmem_host.so"
     try:
-        ctypes.CDLL("libnvshmem_host.so")
+        return ctypes.CDLL(name, mode=ctypes.RTLD_GLOBAL)
     except OSError as exc:
-        if str(exc).startswith(
-            "libnvshmem_host.so: cannot open shared object file: No such file"
-        ):
-            return False
-        raise
-    return True
-
-
-def ppu_runtime(config):
-    """MPI workers use sailSHMEM. torchrun workers use PyTorch peer mappings."""
-    if "OMPI_COMM_WORLD_RANK" in os.environ:
-        return StandaloneSailshmem(config)
-    return _SymmetricWorkspace(config)
-
-
-class _SymmetricWorkspace:
-    """Single-node PPU workspace for images without the sailSHMEM host library."""
-
-    def __init__(self, config):
-        self.device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
-        torch.cuda.set_device(self.device)
-        self.rank = int(os.environ["RANK"])
-        self.world_size = int(os.environ["WORLD_SIZE"])
-        if self.world_size != config.num_ranks:
-            raise ValueError("torchrun world size does not match --num-ranks")
-        self.buffers = []
-        dist.init_process_group("gloo")
-
-    def allocate(self, sizes):
-        import torch.distributed._symmetric_memory as symm
-
-        # One rendezvous per workspace. Hold both the allocation and its peer
-        # mappings until every rank has finished replaying the captured graph.
-        offsets = {}
-        total = 0
-        for name, size in sizes.items():
-            offsets[name] = total
-            total += (size + 255) // 256 * 256
-        buf = symm.empty(total, dtype=torch.uint8, device=self.device)
-        handle = symm.rendezvous(buf, group=dist.group.WORLD)
-        self.buffers.append((buf, handle))
-        peers = handle.buffer_ptrs
-        if len(peers) != self.world_size or not all(peers):
-            raise RuntimeError("all EP peers must be directly addressable")
-        return {
-            name: torch.tensor(
-                [base + offset for base in peers], device=self.device, dtype=torch.int64
-            )
-            for name, offset in offsets.items()
-        }
-
-    def synchronize(self):
-        torch.cuda.synchronize(self.device)
-        dist.barrier()
-
-    def barrier(self, stream):
-        # Context creation only, outside capture and the timed kernel.
-        self.synchronize()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_value, traceback):
-        try:
-            if exc_type is None:
-                self.synchronize()
-        finally:
-            self.buffers.clear()
-            dist.destroy_process_group()
+        raise RuntimeError(
+            "PPU MegaMoE requires sailSHMEM with MPI bootstrap. Install "
+            "eic-sailshmem or set SAILSHMEM_HOME to the SDK's sailSHMEM "
+            f"directory. Could not load {name}: {exc}"
+        ) from exc
 
 
 class StandaloneSailshmem:
@@ -152,8 +102,7 @@ class StandaloneSailshmem:
         self.allocations = []
         if self.world_size == 1:
             return
-        name = ctypes.util.find_library("nvshmem_host") or "libnvshmem_host.so"
-        self.library = ctypes.CDLL(name, mode=ctypes.RTLD_GLOBAL)
+        self.library = _load_sailshmem()
         signatures = {
             "nvshmemx_hostlib_init_attr": (
                 [ctypes.c_uint, ctypes.c_void_p],

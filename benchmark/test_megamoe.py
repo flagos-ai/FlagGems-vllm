@@ -14,10 +14,9 @@
 
 """Shared multi-rank MegaMoE benchmark for NVIDIA, Hygon, Ascend and PPU backends.
 
-On PPU, workers allocate peer buffers through sailSHMEM or PyTorch symmetric
-memory and pack INT8 weights once. They prepare INT8 tokens, scales and routes
-before every start event. The timed kernel receives INT8 activations and FP32
-scales and returns BF16 output.
+On PPU, the worker allocates sailSHMEM buffers and packs INT8 weights once.
+It prepares INT8 tokens, scales and routes before every start event. The timed
+kernel receives INT8 activations and FP32 scales and returns BF16 output.
 
 The NVIDIA worker owns distributed/NVSHMEM setup and input prepacking.  The
 Hygon worker owns the corresponding DUSHMEM lifecycle and may also compare the
@@ -78,9 +77,9 @@ _IS_WORKER = "--worker" in sys.argv
 _IS_FP8_HYGON_WORKER = "--fp8-hygon-worker" in sys.argv
 _IS_PPU_WORKER = _IS_WORKER and "--ppu" in sys.argv
 if _IS_WORKER:
-    _local_rank = os.environ.get("LOCAL_RANK", "0")
-    if _IS_PPU_WORKER:
-        _local_rank = os.environ.get("OMPI_COMM_WORLD_LOCAL_RANK", _local_rank)
+    _local_rank = os.environ.get(
+        "OMPI_COMM_WORLD_LOCAL_RANK" if _IS_PPU_WORKER else "LOCAL_RANK", "0"
+    )
     if not _IS_PPU_WORKER:
         _cache_root = Path(
             os.environ.get("TRITON_CACHE_DIR", Path.home() / ".triton" / "cache")
@@ -1801,7 +1800,7 @@ def _run_ppu_worker(config: _BenchmarkConfig):
 
     if config.warmup < 0 or config.iterations < 1:
         raise ValueError("Expected nonnegative warmup and positive iterations")
-    with ppu.ppu_runtime(config) as runtime:
+    with ppu.StandaloneSailshmem(config) as runtime:
         rank, device = runtime.rank, runtime.device
         shape = ppu.api.MegaMoEConfig(
             config.tokens,
@@ -1906,17 +1905,6 @@ def _parse_rank_latencies(stdout, num_ranks):
 
 
 def _launch_ppu_megamoe(config: _BenchmarkConfig) -> float:
-    from flaggems_vllm.testing.megamoe_ppu import has_sailshmem
-
-    if not has_sailshmem():
-        stdout = run_workers(
-            config.num_ranks,
-            "-m",
-            "benchmark.test_megamoe",
-            *_worker_arguments(config, ppu=True),
-            timeout=config.timeout,
-        )
-        return max(_parse_rank_latencies(stdout, config.num_ranks))
     worker = [
         sys.executable,
         "-m",
