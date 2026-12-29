@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Literal
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -648,6 +651,7 @@ def ple_conv(
     """Update state and write activated convolution into residual.
     A non-None outer_residual enables both fused residual additions.
     """
+    logger.debug("GEMS PLE_CONV")
     BLOCK_C = 512
     kernel_spec_query_len = spec_query_len if mode == "spec" else 1
     T, C = inputs.shape

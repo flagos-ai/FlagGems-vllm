@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MegaGate contract and correctness tests for Hopper and Ascend."""
+"""MegaGate contract and correctness tests for Hopper, Ascend, Hygon and MetaX."""
 
 from __future__ import annotations
 
+import ctypes
 import importlib
 import inspect
+import math
 import os
 import sys
 from contextlib import nullcontext
@@ -359,34 +361,19 @@ def test_megagate_context_close_releases_host_state() -> None:
 def test_megagate_prepares_exact_plans_and_caches_device_capability(
     monkeypatch,
 ) -> None:
-    if flaggems_vllm.vendor_name == "enflame":
-
-        class Device:
-            type = "cuda"
-            index = 0
-
-            def __hash__(self):
-                return hash((self.type, self.index))
-
-            def __eq__(self, other):
-                return isinstance(other, Device) and (self.type, self.index) == (
-                    other.type,
-                    other.index,
-                )
-
-            def __repr__(self):
-                return "device(type='cuda', index=0)"
+    # Backend adapters can remap torch.device("cuda", 0) to a non-CUDA device.
+    # This host-only Hopper test needs a stable, hashable CUDA key.
+    @dataclass(frozen=True)
+    class Device:
+        type: str = "cuda"
+        index: int = 0
 
     class Tensor:
         def __init__(self, shape):
             self.shape = shape
             self.ndim = len(shape)
             self.dtype = torch.bfloat16
-            self.device = (
-                Device()
-                if flaggems_vllm.vendor_name == "enflame"
-                else torch.device("cuda", 0)
-            )
+            self.device = Device()
 
     capability_queries = []
     plans = []
@@ -1626,3 +1613,1166 @@ def test_megagate_prepared_fp32_topk():
         fn(x.new_empty((64, 8192))[:, ::2], weight, bias)
     with pytest.raises(AssertionError, match="bias"):
         fn(x, weight, bias[:-1])
+
+
+HYGON_MEGAGATE_AVAILABLE = (
+    flaggems_vllm.vendor_name == "hygon"
+    and torch.cuda.is_available()
+    and torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx936")
+)
+
+
+@dataclass(frozen=True)
+class HygonMegaGateProfile:
+    name: str
+    hidden: int
+    experts: int
+    topk: int
+    scale: float
+    routing: str
+    tokens: tuple[int, ...]
+
+
+# Exact supported shapes in FlagGems-vllm PR #1196 at ac152112.
+HYGON_PROFILES = (
+    HygonMegaGateProfile(
+        "dsv4_flash",
+        4096,
+        256,
+        6,
+        1.5,
+        "sqrtsoftplus",
+        (1028, 2048, 3076, 3805, 4100, 4835, 7884, 8221, 13021, 16384),
+    ),
+    HygonMegaGateProfile(
+        "dsv32",
+        7168,
+        256,
+        8,
+        2.5,
+        "grouped_sigmoid",
+        (1028, 1756, 2048, 3076, 3805, 8276, 12292, 12372, 14305, 16384),
+    ),
+    HygonMegaGateProfile(
+        "qwen_h2048_e256_k8",
+        2048,
+        256,
+        8,
+        1.0,
+        "softmax",
+        (
+            1034,
+            1035,
+            1036,
+            1352,
+            2048,
+            3104,
+            4107,
+            4108,
+            4138,
+            4434,
+            4435,
+            4436,
+            9309,
+            9330,
+            11469,
+            13421,
+            13422,
+            16384,
+        ),
+    ),
+    HygonMegaGateProfile(
+        "qwen_h4096_e512_k10",
+        4096,
+        512,
+        10,
+        1.0,
+        "softmax",
+        (1035, 1036, 2048, 4107, 4108, 4434, 4435, 5240, 8214, 13421, 13422, 16384),
+    ),
+)
+
+
+HYGON_CASES = tuple(
+    (profile, tokens) for profile in HYGON_PROFILES for tokens in profile.tokens
+)
+
+
+def prepare_hygon_megagate(profile, x, weight, bias):
+    context = flaggems_vllm.create_megagate_context(profile=profile.name)
+    context.prepare(x)
+    return partial(
+        flaggems_vllm.megagate, x, weight, bias, profile=profile.name, context=context
+    )
+
+
+def make_hygon_inputs(profile, tokens):
+    generator = torch.Generator(device="cuda").manual_seed(20261112 + tokens)
+    x = torch.randn(
+        (tokens, profile.hidden),
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=generator,
+    )
+    weight = torch.randn(
+        (profile.experts, profile.hidden),
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=generator,
+    ).mul_(profile.hidden**-0.5)
+    bias = None
+    if profile.routing != "softmax":
+        bias = torch.randn(
+            (profile.experts,), device="cuda", dtype=torch.float32, generator=generator
+        ).mul_(0.01)
+    return x, weight, bias
+
+
+def _hygon_project(profile, x, weight):
+    if profile.routing == "sqrtsoftplus":
+        return torch.mm(x, weight.T, out_dtype=torch.float32)
+    return torch.mm(x, weight.T)
+
+
+def capture_hygon_graph(run, calls):
+    for _ in range(5):
+        run()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(graph):
+        for _ in range(calls):
+            result = run()
+    graph.replay()
+    return graph, result
+
+
+def _count_hygon_kernel_nodes(graph):
+    hip = ctypes.CDLL("libgalaxyhip.so.5")
+    handle = ctypes.c_void_p(graph.raw_cuda_graph())
+    node_count = ctypes.c_size_t()
+    byref = ctypes.byref
+    if hip.hipGraphGetNodes(handle, None, byref(node_count)):
+        raise RuntimeError("hipGraphGetNodes failed")
+    nodes = (ctypes.c_void_p * node_count.value)()
+    if hip.hipGraphGetNodes(handle, nodes, byref(node_count)):
+        raise RuntimeError("hipGraphGetNodes failed")
+    kernels = 0
+    for node in nodes:
+        kind = ctypes.c_int()
+        if hip.hipGraphNodeGetType(ctypes.c_void_p(node), byref(kind)):
+            raise RuntimeError("hipGraphNodeGetType failed")
+        # The DTK runtime reports native kernel nodes as type 200.
+        if kind.value == 4:
+            raise RuntimeError("Nested graph nodes require separate launch accounting")
+        kernels += kind.value in (0, 200)
+    return kernels
+
+
+def _check_hygon_routing(profile, logits, bias, result):
+    weights, indices = result
+    expected_shape = (logits.shape[0], profile.topk)
+    index_dtype = torch.int64 if profile.routing == "sqrtsoftplus" else torch.int32
+    assert weights.shape == indices.shape == expected_shape
+    assert weights.dtype == torch.float32 and indices.dtype == index_dtype
+    ids = indices.long()
+    sorted_ids = ids.sort(dim=-1).values
+    assert (sorted_ids[:, 1:] != sorted_ids[:, :-1]).all()
+
+    logits = logits.float()
+    if profile.routing == "softmax":
+        # Renormalizing the selected full-softmax weights is equivalent to this.
+        ranking = logits
+        expected_weights = logits.gather(1, ids).softmax(dim=-1)
+    else:
+        scores = (
+            F.softplus(logits).sqrt()
+            if profile.routing == "sqrtsoftplus"
+            else logits.sigmoid()
+        )
+        ranking = scores + bias
+        if profile.routing == "grouped_sigmoid":
+            grouped = ranking.view(-1, 8, 32)
+            group_scores = grouped.topk(2, dim=-1).values.sum(dim=-1)
+            group_ids = group_scores.topk(4, dim=-1).indices
+            mask = torch.zeros_like(group_scores, dtype=torch.bool)
+            mask.scatter_(1, group_ids, True)
+            ranking = grouped.masked_fill(~mask.unsqueeze(-1), -torch.inf).flatten(1)
+        selected = scores.gather(1, ids)
+        expected_weights = selected / selected.sum(dim=-1, keepdim=True) * profile.scale
+
+    # Compare ranking values to allow equivalent expert ids at exact score ties.
+    selected_ranks = ranking.gather(1, ids).sort(dim=-1, descending=True).values
+    expected_ranks = ranking.topk(profile.topk, dim=-1).values
+    torch.testing.assert_close(selected_ranks, expected_ranks, rtol=0, atol=2e-6)
+    torch.testing.assert_close(weights, expected_weights, rtol=5e-3, atol=5e-4)
+
+
+def _check_bf16_softmax_boundary(exact_logits, result):
+    weights, indices = result
+    assert weights.shape == indices.shape and indices.dtype == torch.int32
+    assert weights.dtype == torch.float32
+    ids = indices.long()
+    ordered = ids.sort(dim=-1).values
+    assert (ordered[:, 1:] != ordered[:, :-1]).all()
+
+    # Bound FP32 accumulation error before rounding each logit to BF16.
+    # Only values within this interval of a BF16 midpoint can round differently.
+    lower = (exact_logits - 1e-5).to(torch.bfloat16).float()
+    upper = (exact_logits + 1e-5).to(torch.bfloat16).float()
+    low_selected = lower.gather(1, ids)
+    high_selected = upper.gather(1, ids)
+    max_excluded = lower.scatter(1, ids, -torch.inf).amax(dim=1)
+    assert (high_selected.amin(dim=1) >= max_excluded).all()
+
+    low_exp = low_selected.exp()
+    high_exp = high_selected.exp()
+    weight_min = low_exp / (low_exp + high_exp.sum(dim=1, keepdim=True) - high_exp)
+    weight_max = high_exp / (high_exp + low_exp.sum(dim=1, keepdim=True) - low_exp)
+    assert ((weights >= weight_min - 5e-5) & (weights <= weight_max + 5e-5)).all()
+    torch.testing.assert_close(weights.sum(dim=1), torch.ones_like(max_excluded))
+
+
+def _check_hygon_megagate(profile, logits, x, weight, bias, result):
+    assert result[0].shape == result[1].shape == (x.shape[0], profile.topk)
+    try:
+        _check_hygon_routing(profile, logits, bias, result)
+    except AssertionError:
+        if logits.dtype != torch.bfloat16:
+            raise
+        # Independent wide accumulation adjudicates BF16 rounding boundaries.
+        exact_logits = x.double() @ weight.T.double()
+        if profile.routing == "softmax":
+            _check_bf16_softmax_boundary(exact_logits, result)
+        else:
+            try:
+                _check_hygon_routing(
+                    profile, exact_logits.to(torch.bfloat16), bias, result
+                )
+            except AssertionError:
+                # Require a complete grouped routing match to an attainable
+                # BF16 projection on either side of an FP32 rounding boundary.
+                for offset in (-1e-5, 1e-5):
+                    rounded = (exact_logits + offset).to(torch.bfloat16)
+                    try:
+                        _check_hygon_routing(profile, rounded, bias, result)
+                    except AssertionError:
+                        continue
+                    return True
+                raise
+
+
+@pytest.mark.skipif(not HYGON_MEGAGATE_AVAILABLE, reason="Requires Hygon gfx936")
+@pytest.mark.parametrize(
+    "profile,tokens",
+    [pytest.param(p, t, id=f"{p.name}-T{t}") for p, t in HYGON_CASES],
+)
+@torch.inference_mode()
+def test_megagate_hygon(profile, tokens):
+    x, weight, bias = make_hygon_inputs(profile, tokens)
+    run = prepare_hygon_megagate(profile, x, weight, bias)
+    graph, result = capture_hygon_graph(run, 1)
+    assert _count_hygon_kernel_nodes(graph) == 1
+    _check_hygon_megagate(
+        profile, _hygon_project(profile, x, weight), x, weight, bias, result
+    )
+
+    # Changing the input between replays checks reuse of the prepared workspace.
+    x.neg_()
+    graph.replay()
+    _check_hygon_megagate(
+        profile, _hygon_project(profile, x, weight), x, weight, bias, result
+    )
+
+
+@pytest.mark.skipif(not HYGON_MEGAGATE_AVAILABLE, reason="Requires Hygon gfx936")
+class TestHygonMegaGateContext:
+    @pytest.mark.parametrize("profile", HYGON_PROFILES, ids=lambda p: p.name)
+    @torch.inference_mode()
+    def test_short_and_direct(self, profile):
+        x, weight, bias = make_hygon_inputs(profile, 17)
+        run = prepare_hygon_megagate(profile, x, weight, bias)
+        logits = _hygon_project(profile, x, weight)
+        graph, result = capture_hygon_graph(run, 1)
+        assert _count_hygon_kernel_nodes(graph) == 1
+        _check_hygon_megagate(profile, logits, x, weight, bias, result)
+        direct = flaggems_vllm.megagate(x, weight, bias, profile=profile.name)
+        _check_hygon_megagate(profile, logits, x, weight, bias, direct)
+
+    @pytest.mark.parametrize("profile", HYGON_PROFILES[2:], ids=lambda p: p.name)
+    @torch.inference_mode()
+    def test_qwen_topk_ties(self, profile):
+        # Leave a single valid row in the last 16-row extension on Qwen 397B.
+        tokens = 35 * 144 + 129 if profile.experts == 512 else 1025
+        x, weight, bias = make_hygon_inputs(profile, tokens)
+        # Sixteen equal winners span all four expert blocks. A tie at the
+        # cutoff favors lower expert IDs.
+        stride = profile.experts // 16
+        weight.zero_()
+        weight[::stride, 0] = 1
+        x[:, 0] = 1
+        run = prepare_hygon_megagate(profile, x, weight, bias)
+        graph, (weights, indices) = capture_hygon_graph(run, 1)
+        assert _count_hygon_kernel_nodes(graph) == 1
+        expected = torch.arange(profile.topk, device=x.device, dtype=indices.dtype)
+        assert torch.equal(indices, (expected * stride).expand_as(indices))
+        torch.testing.assert_close(weights, torch.full_like(weights, 1 / profile.topk))
+
+        x[:, 0] = -1
+        graph.replay()
+        assert torch.equal(indices, (expected + 1).expand_as(indices))
+        torch.testing.assert_close(weights, torch.full_like(weights, 1 / profile.topk))
+
+    @pytest.mark.parametrize("warps", [8, 4])
+    @torch.inference_mode()
+    def test_qwen_routing_stays_in_tile(self, warps):
+        # The public API launches the full grid. This check isolates one tile.
+        from flaggems_vllm.runtime.backend._hygon.mega.megagate.kernels import (  # noqa: flaggems_vllm_dispatch
+            _qwen_pruned_megagate,
+        )
+
+        # Launch only the first tile's four expert blocks. The next tile must
+        # keep its sentinels even when the final batch has 48 or 16 spare rows.
+        tokens, tile_rows = 192, 144
+        profile = HYGON_PROFILES[-1]
+        x, weight, _ = make_hygon_inputs(profile, tokens)
+        partial = torch.zeros((tokens, 4 * 16), dtype=torch.int32, device=x.device)
+        arrivals = partial.new_zeros(1)
+        ids = partial.new_full((tokens, profile.topk), -1)
+        weights = ids.float()
+        _qwen_pruned_megagate[(4,)](
+            x,
+            weight,
+            partial,
+            arrivals,
+            weights,
+            ids,
+            tokens,
+            H=profile.hidden,
+            E=profile.experts,
+            TOPK=profile.topk,
+            SCALE=profile.scale,
+            BM=128,
+            BN=128,
+            TRANSPOSE=True,
+            ROWS=8 * warps,
+            BK=64,
+            GROUP_M=0,
+            WARPS=warps,
+            TOKEN_ROWS=tile_rows,
+            UNROLL=warps,
+            ACTIVATION_ORDER=None,
+            num_warps=warps,
+            num_stages=1,
+            matrix_instr_nonkdim=16,
+            kpack=2,
+            num_ldmatrixes=0,
+        )
+        assert (ids[:tile_rows] >= 0).all()
+        assert (weights[:tile_rows] >= 0).all()
+        assert (ids[tile_rows:] == -1).all()
+        assert (weights[tile_rows:] == -1).all()
+
+    @torch.inference_mode()
+    def test_stream_and_graph_ownership(self):
+        profile = HYGON_PROFILES[1]
+        x, weight, bias = make_hygon_inputs(profile, 1028)
+        other = x.neg()
+        first = prepare_hygon_megagate(profile, x, weight, bias)
+        second = prepare_hygon_megagate(profile, other, weight, bias)
+        first()
+        second()
+        streams = [torch.cuda.Stream() for _ in range(2)]
+        with torch.cuda.stream(streams[0]), pytest.raises(
+            RuntimeError, match="eager stream"
+        ):
+            first()
+
+        # Capture twice on the same stream. Stream identity alone cannot
+        # distinguish these two graphs when they are replayed concurrently.
+        graphs = [torch.cuda.CUDAGraph(keep_graph=True) for _ in range(2)]
+        with torch.cuda.graph(graphs[0], stream=streams[0]):
+            a = first()
+        with torch.cuda.graph(graphs[1], stream=streams[0]):
+            with pytest.raises(RuntimeError, match="graph capture"):
+                first()
+            b = second()
+        for graph in graphs:
+            assert _count_hygon_kernel_nodes(graph) == 1
+
+        for _ in range(4):
+            for stream, graph in zip(streams, graphs):
+                with torch.cuda.stream(stream):
+                    graph.replay()
+            # The eager stream has separate counters, even for a captured plan.
+            eager = first()
+        torch.cuda.synchronize()
+        for inp, result in ((x, a), (other, b), (x, eager)):
+            _check_hygon_megagate(
+                profile, _hygon_project(profile, inp, weight), inp, weight, bias, result
+            )
+
+    @torch.inference_mode()
+    def test_serial_graph_pool(self):
+        profile = HYGON_PROFILES[-1]
+        pool = torch.cuda.graph_pool_handle()
+        captures = []
+        for tokens in (5240, 2048):
+            x, weight, bias = make_hygon_inputs(profile, tokens)
+            run = prepare_hygon_megagate(profile, x, weight, bias)
+            run()
+            graph = torch.cuda.CUDAGraph(keep_graph=True)
+            with torch.cuda.graph(graph, pool=pool):
+                result = run()
+            captures.append((run, graph, result))
+        for _ in range(2):
+            for run, graph, result in captures:
+                x, weight, bias = run.args
+                x.neg_()
+                graph.replay()
+                _check_hygon_megagate(
+                    profile, _hygon_project(profile, x, weight), x, weight, bias, result
+                )
+
+
+# MetaX uses the same model shapes as Hopper, with a prepared context per stream.
+requires_metax = pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "metax" or not torch.cuda.is_available(),
+    reason="Requires MetaX GPU",
+)
+
+
+def _metax_kernels():
+    # Only the configuration types and launcher wiring are backend-specific.
+    # Exercise the operator itself through flaggems_vllm.megagate.
+    from flaggems_vllm.runtime.backend._metax.mega.megagate import (  # noqa: flaggems_vllm_dispatch
+        kernels,
+    )
+
+    return kernels
+
+
+def metax_case(profile, tokens):
+    scoring = {
+        "sqrt_softplus_bias": "sqrtsoftplus",
+        "grouped_sigmoid_bias": "sigmoid",
+        "softmax": "softmax",
+    }[profile.routing]
+    return GateCase(
+        profile.name,
+        tokens,
+        profile.hidden,
+        profile.experts,
+        profile.topk,
+        scoring,
+        groups=profile.expert_group_count or 1,
+        top_groups=profile.topk_group or 1,
+        scale=profile.routed_scaling_factor,
+    )
+
+
+METAX_CASES = tuple(
+    metax_case(profile, tokens)
+    for profile in PROFILES.values()
+    for tokens in profile.supported_tokens
+)
+
+
+def metax_spec(case):
+    fp32 = case.scoring == "sqrtsoftplus"
+    return _metax_kernels().GateSpec(
+        top_k=case.topk,
+        scoring=case.scoring,
+        logit_dtype=torch.float32 if fp32 else torch.bfloat16,
+        groups=case.groups,
+        top_groups=case.top_groups,
+        scale=case.scale,
+        index_dtype=torch.int64 if fp32 else torch.int32,
+    )
+
+
+def _metax_inputs(profile):
+    tokens = profile.tokens
+    generator = torch.Generator(device="cuda").manual_seed(20261112 + tokens)
+    options = dict(device="cuda", dtype=torch.bfloat16, generator=generator)
+    x = torch.randn((tokens, profile.hidden), **options)
+    w = torch.randn((profile.experts, profile.hidden), **options).mul_(
+        profile.hidden**-0.5
+    )
+    bias = None
+    if profile.scoring != "softmax":
+        bias = torch.randn(profile.experts, device="cuda", generator=generator).mul_(
+            0.01
+        )
+    return x, w, bias
+
+
+def prepare_metax_megagate(x, w, bias, spec):
+    context = _metax_kernels().MegaGateContext(spec)
+    context.prepare(x, w.shape[0])
+    return partial(flaggems_vllm.megagate, x, w, bias, spec=spec, context=context)
+
+
+def assert_eager_launch_count(run, count=1):
+    # Initialize any one-time driver state and compile outside the trace.
+    run()
+    torch.cuda.synchronize()
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CUDA]
+    ) as prof:
+        result = run()
+        torch.cuda.synchronize()
+    kernels = [
+        event.name
+        for event in prof.events()
+        if event.device_type == torch.autograd.DeviceType.CUDA
+    ]
+    assert len(kernels) == count, kernels
+    if count:
+        assert all("megagate" in name for name in kernels), kernels
+    return result
+
+
+def _check_routes(spec, logits, bias, result):
+    weights, ids = result
+    assert weights.shape == ids.shape == (logits.shape[0], spec.top_k)
+    assert weights.dtype == torch.float32 and ids.dtype == spec.index_dtype
+    ids = ids.long()
+    assert ((ids >= 0) & (ids < logits.shape[1])).all()
+    ordered = ids.sort(dim=1).values
+    assert (ordered[:, 1:] != ordered[:, :-1]).all()
+
+    logits = logits.float()
+    if spec.scoring == "softmax":
+        scores = logits.softmax(dim=-1)
+        ranking = logits if bias is None and spec.groups == 1 else scores
+    elif spec.scoring == "sigmoid":
+        scores = logits.sigmoid()
+        ranking = scores
+    else:
+        scores = F.softplus(logits).sqrt()
+        ranking = scores
+    if bias is not None:
+        ranking = ranking + bias
+    if spec.top_groups < spec.groups:
+        grouped = ranking.reshape(
+            logits.shape[0], spec.groups, logits.shape[1] // spec.groups
+        )
+        group_scores = grouped.topk(
+            min(2 if bias is not None else 1, grouped.shape[-1]), dim=-1
+        ).values.sum(-1)
+        group_ids = group_scores.argsort(descending=True, stable=True)[
+            :, : spec.top_groups
+        ]
+        mask = torch.zeros_like(group_scores, dtype=torch.bool).scatter_(
+            1, group_ids, True
+        )
+        ranking = grouped.masked_fill(~mask.unsqueeze(-1), -torch.inf).flatten(1)
+    expected_ranks = ranking.topk(spec.top_k, dim=-1).values
+    selected_ranks = ranking.gather(1, ids).sort(dim=-1, descending=True).values
+    torch.testing.assert_close(selected_ranks, expected_ranks, rtol=0, atol=4e-6)
+    expected = scores.gather(1, ids)
+    if spec.renormalize:
+        total = expected.sum(dim=-1, keepdim=True)
+        expected = expected / torch.where(total > 0, total, 1.0)
+    torch.testing.assert_close(weights, expected * spec.scale, rtol=5e-3, atol=5e-4)
+
+
+def check_projection(spec, x, w, bias, result, context=None):
+    logits = x.float() @ w.float().T
+    try:
+        _check_routes(spec, logits.to(spec.logit_dtype), bias, result)
+    except AssertionError:
+        if spec.logit_dtype != torch.bfloat16 or context is None:
+            raise
+        # Bound the FP32 summation error before BF16 rounding. Check every
+        # projected element, then check the full routing against that projection.
+        exact = x.double() @ w.double().T
+        lower = (exact - 1e-5).bfloat16()
+        upper = (exact + 1e-5).bfloat16()
+        actual = context._workspace[1][:, : w.shape[0]]
+        assert ((lower <= actual) & (actual <= upper)).all()
+        _check_routes(spec, actual, bias, result)
+
+
+@requires_metax
+@pytest.mark.parametrize("profile", METAX_CASES, ids=lambda case: case.id)
+@torch.inference_mode()
+def test_megagate_metax(profile):
+    x, w, bias = _metax_inputs(profile)
+    spec = metax_spec(profile)
+    run = prepare_metax_megagate(x, w, bias, spec)
+    context = run.keywords["context"]
+    eager_result = assert_eager_launch_count(run)
+    check_projection(spec, x, w, bias, eager_result, context)
+    result = run()
+    check_projection(spec, x, w, bias, result, context)
+
+    # Reuse the prepared context with modified input storage.
+    x.neg_()
+    w.mul_(0.75)
+    if bias is not None:
+        bias.neg_()
+    result = run()
+    check_projection(spec, x, w, bias, result, context)
+
+
+@requires_metax
+@pytest.mark.parametrize(
+    "tokens,hidden,experts,top_k,scoring,groups,top_groups,normalize",
+    [
+        (0, 37, 11, 3, "softmax", 1, 1, True),
+        (1, 127, 1, 1, "sigmoid", 1, 1, False),
+        (19, 197, 70, 13, "softmax", 1, 1, False),
+        (87, 257, 45, 7, "sigmoid", 9, 3, True),
+        (257, 333, 69, 9, "sqrtsoftplus", 3, 2, True),
+        (1039, 2071, 129, 5, "softmax", 1, 1, True),
+    ],
+)
+@torch.inference_mode()
+def test_megagate_general_shapes(
+    tokens, hidden, experts, top_k, scoring, groups, top_groups, normalize
+):
+    spec = _metax_kernels().GateSpec(
+        top_k, scoring, torch.float32, groups, top_groups, normalize, 1.25
+    )
+    options = dict(device="cuda", dtype=torch.bfloat16)
+    x = torch.randn((hidden, tokens), **options).T
+    w = torch.randn((experts, hidden * 2), **options)[:, ::2].mul_(hidden**-0.5)
+    bias = torch.randn(experts, device="cuda") * 0.01
+    result = assert_eager_launch_count(
+        partial(flaggems_vllm.megagate, x, w, bias, spec=spec), int(tokens > 0)
+    )
+    check_projection(spec, x, w, bias, result)
+
+
+@requires_metax
+@pytest.mark.parametrize("python_only", [False, True])
+@pytest.mark.parametrize(
+    "profile",
+    [metax_case(PROFILES[name], 1035) for name in ("dsv4_flash", "qwen_h2048_e256_k8")],
+    ids=lambda case: case.id,
+)
+@torch.inference_mode()
+def test_megagate_stream_and_batch_reuse(profile, python_only, monkeypatch):
+    kernels = _metax_kernels()
+
+    if python_only:
+        monkeypatch.setattr(kernels, "_native_launcher", lambda: None)
+    spec = metax_spec(profile)
+    x, weight, bias = _metax_inputs(profile)
+    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    batches = [x, -x]
+    for stream in streams:
+        stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(streams[0]):
+        context = kernels.MegaGateContext(spec)
+        context.prepare(x, weight.shape[0])
+    pending = []
+    for tokens in (1035, 1, 1035, 1, 1035, 33, 1, 1035):
+        for stream, batch in zip(streams, batches):
+            with torch.cuda.stream(stream):
+                view = batch[:tokens]
+                result = flaggems_vllm.megagate(
+                    view, weight, bias, spec=spec, context=context
+                )
+                pending.append((view, result))
+    for stream in streams:
+        torch.cuda.current_stream().wait_stream(stream)
+    assert len(context._variants) == 3
+    assert len({v.data_ptr() for _, pair in pending for v in pair}) == 2 * len(pending)
+    # Check each input against an independent serial execution, including the
+    # bounded BF16 projection error check used by the model-shape tests.
+    for view, result in pending:
+        serial = prepare_metax_megagate(view, weight, bias, spec)
+        expected = serial()
+        check_projection(spec, view, weight, bias, expected, serial.keywords["context"])
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+    if python_only:
+        assert context._compiled and not context._native
+    elif kernels._native_launcher() is not None:
+        assert context._native
+
+
+@requires_metax
+@pytest.mark.parametrize(
+    "profile",
+    [
+        GateCase("softmax_e512", 3867, 1536, 512, 10, "softmax", scale=1.0),
+        GateCase("softmax_e512_split", 1793, 1536, 512, 10, "softmax", scale=1.0),
+        GateCase("softmax_e512_single_wave", 2191, 2560, 512, 10, "softmax", scale=1.0),
+        GateCase("sqrtsoftplus_e256", 6501, 2048, 256, 7, "sqrtsoftplus", scale=1.7),
+    ],
+    ids=lambda case: case.id,
+)
+@torch.inference_mode()
+def test_megagate_prepared_geometry(profile):
+    x, weight, bias = _metax_inputs(profile)
+    x[0].zero_()
+    spec = metax_spec(profile)
+    run = prepare_metax_megagate(x, weight, bias, spec)
+    result = assert_eager_launch_count(run)
+    check_projection(spec, x, weight, bias, result, run.keywords["context"])
+    if spec.scoring == "softmax":
+        ids = result[1]
+        expected = torch.arange(spec.top_k, device=x.device, dtype=ids.dtype)
+        torch.testing.assert_close(ids[0], expected)
+
+
+@requires_metax
+@pytest.mark.parametrize("height", [112, 272])
+@torch.inference_mode()
+def test_megagate_full_height_pair_tiles(height):
+    processors = torch.cuda.get_device_properties(0).multi_processor_count
+    tokens = height * (processors // 2)
+    x = torch.randn((tokens, 512), device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn((512, 512), device=x.device, dtype=x.dtype).mul_(512**-0.5)
+    spec = _metax_kernels().GateSpec(top_k=10)
+    run = prepare_metax_megagate(x, weight, None, spec)
+    result = assert_eager_launch_count(run)
+    check_projection(spec, x, weight, None, result, run.keywords["context"])
+
+
+@requires_metax
+@torch.inference_mode()
+def test_megagate_dual_projection_without_bias():
+    processors = torch.cuda.get_device_properties(0).multi_processor_count
+    tokens = 139 * processors + 1
+    x = torch.randn((tokens, 1024), device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn((256, 1024), device=x.device, dtype=x.dtype).mul_(1024**-0.5)
+    spec = _metax_kernels().GateSpec(
+        top_k=7, scoring="sqrtsoftplus", logit_dtype=torch.float32, renormalize=False
+    )
+    run = prepare_metax_megagate(x, weight, None, spec)
+    result = assert_eager_launch_count(run)
+    check_projection(spec, x, weight, None, result, run.keywords["context"])
+
+
+@requires_metax
+@torch.inference_mode()
+def test_megagate_compact_ties():
+    options = dict(device="cuda", dtype=torch.bfloat16)
+    x = torch.randn((33, 193), **options)
+    w = torch.zeros((137, 193), **options)
+    spec = _metax_kernels().GateSpec(top_k=11)
+    weights, ids = flaggems_vllm.megagate(x, w, spec=spec)
+    expected_ids = torch.arange(11, device="cuda", dtype=torch.int32).expand_as(ids)
+    torch.testing.assert_close(ids, expected_ids)
+    torch.testing.assert_close(weights, torch.full_like(weights, 1 / 11))
+
+
+@requires_metax
+@pytest.mark.parametrize(
+    "groups,top_groups,normalize", [(1, 1, False), (5, 2, True), (5, 2, False)]
+)
+@torch.inference_mode()
+def test_megagate_softmax_bias_and_groups(groups, top_groups, normalize):
+    """Rank with bias, then gather unbiased scores using the full denominator."""
+    spec = _metax_kernels().GateSpec(
+        7, groups=groups, top_groups=top_groups, renormalize=normalize, scale=1.25
+    )
+    options = dict(device="cuda", dtype=torch.bfloat16)
+    # Exactly representable logits remove any ambiguity from BF16 rounding.
+    x = torch.zeros((67, 1024), **options)
+    x[:, 0] = 1
+    weight = torch.zeros((145, 1024), **options)
+    weight[:, 0] = torch.arange(145, device="cuda") / 64
+    bias = torch.zeros(145, device="cuda")
+    bias[:2] = 1
+    run = prepare_metax_megagate(x, weight, bias, spec)
+    for correction in (1.0, -1.0, 1.0):
+        bias[:2] = correction
+        weights, ids = run()
+        _check_routes(spec, weight[:, 0].expand(x.shape[0], -1), bias, (weights, ids))
+        assert (ids[:, 0] == (1 if correction > 0 else 144)).all()
+
+
+@requires_metax
+@torch.inference_mode()
+def test_megagate_prepared_launch_hook():
+    import triton
+
+    options = dict(device="cuda", dtype=torch.bfloat16)
+    x = torch.randn((19, 128), **options)
+    w = torch.randn((64, 128), **options)
+    run = prepare_metax_megagate(x, w, None, _metax_kernels().GateSpec(top_k=4))
+    run()
+    observed = []
+    hook = observed.append
+    chain = triton.knobs.runtime.launch_enter_hook
+    if not hasattr(chain, "add"):
+        pytest.skip("Triton launch hook chains are unavailable")
+    chain.add(hook)
+    try:
+        assert_eager_launch_count(run)
+    finally:
+        chain.remove(hook)
+    assert len(observed) == 2
+
+
+@requires_metax
+@torch.inference_mode()
+def test_megagate_sqrt_rank_window():
+    x = torch.zeros((17, 512), device="cuda", dtype=torch.bfloat16)
+    weight = torch.zeros((256, 512), device=x.device, dtype=x.dtype)
+    bias = torch.zeros(256, device=x.device, dtype=torch.float32)
+    bias[241] = 1e12
+    bias[6] = bias[32] = 0.25
+    spec = _metax_kernels().GateSpec(
+        top_k=6, scoring="sqrtsoftplus", logit_dtype=torch.float32
+    )
+    run = prepare_metax_megagate(x, weight, bias, spec)
+    values, ids = assert_eager_launch_count(run)
+    expected = torch.tensor([241, 6, 32, 0, 1, 2], device=x.device, dtype=ids.dtype)
+    torch.testing.assert_close(ids, expected.expand_as(ids))
+    torch.testing.assert_close(values, torch.full_like(values, 1 / 6))
+
+    bias[241] = 0.125
+    values, ids = run()
+    expected = torch.tensor([6, 32, 241, 0, 1, 2], device=x.device, dtype=ids.dtype)
+    torch.testing.assert_close(ids, expected.expand_as(ids))
+    torch.testing.assert_close(values, torch.full_like(values, 1 / 6))
+
+
+@requires_metax
+@pytest.mark.parametrize(
+    "profile",
+    [metax_case(p, p.supported_tokens[0]) for p in PROFILES.values()],
+    ids=lambda case: case.id,
+)
+@torch.inference_mode()
+def test_megagate_prepared_graph_capture_replay(profile):
+    x, weight, bias = _metax_inputs(profile)
+    spec = metax_spec(profile)
+    run = prepare_metax_megagate(x, weight, bias, spec)
+    context = run.keywords["context"]
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured = run()
+
+    # Evict the capture stream's eager workspace before replay.
+    for tokens in (1, 2, 3):
+        context._for_input(x[:tokens])
+    assert all(state._key[1] != x.shape[0] for state in context._variants.values())
+    for replay in range(2):
+        if replay:
+            x.normal_()
+        graph.replay()
+        eager = run()
+        torch.testing.assert_close(captured[0], eager[0], rtol=0, atol=0)
+        torch.testing.assert_close(captured[1], eager[1], rtol=0, atol=0)
+
+
+@requires_metax
+@torch.inference_mode()
+def test_megagate_sqrt_bf16_rounding_tie_split_k():
+    x = torch.ones((1039, 1024), device="cuda", dtype=torch.bfloat16)
+    weight = torch.zeros((64, 1024), device=x.device, dtype=x.dtype)
+    weight[0, :256] = 0.001953125
+    weight[1, :257] = 0.001953125
+    spec = _metax_kernels().GateSpec(
+        top_k=1,
+        scoring="sqrtsoftplus",
+        logit_dtype=torch.bfloat16,
+        renormalize=False,
+    )
+    run = prepare_metax_megagate(x, weight, None, spec)
+    context = run.keywords["context"]
+    assert context._workspace[0][3] > 1
+    weights, ids = run()
+    expected = torch.zeros((1039, 1), device=x.device, dtype=ids.dtype)
+    torch.testing.assert_close(ids, expected, rtol=0, atol=0)
+    expected_weight = (0.5 + math.log1p(math.exp(-0.5))) ** 0.5
+    torch.testing.assert_close(
+        weights, torch.full_like(weights, expected_weight), rtol=0, atol=1e-7
+    )
+
+
+@requires_metax
+@pytest.mark.parametrize("prepared", [False, True])
+@torch.inference_mode()
+def test_megagate_deterministic_allocation_launch_count(prepared):
+    x = torch.ones((19, 128), device="cuda", dtype=torch.bfloat16)
+    weight = torch.zeros((64, 128), device=x.device, dtype=x.dtype)
+    spec = _metax_kernels().GateSpec(top_k=4)
+    if prepared:
+        run = prepare_metax_megagate(x, weight, None, spec)
+    else:
+        run = partial(flaggems_vllm.megagate, x, weight, spec=spec)
+
+    enabled = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    fill = torch.utils.deterministic.fill_uninitialized_memory
+    try:
+        torch.use_deterministic_algorithms(True)
+        torch.utils.deterministic.fill_uninitialized_memory = True
+        values, ids = assert_eager_launch_count(run)
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
+        torch.utils.deterministic.fill_uninitialized_memory = fill
+    expected = torch.arange(4, device=x.device, dtype=ids.dtype)
+    torch.testing.assert_close(ids, expected.expand_as(ids))
+    torch.testing.assert_close(values, torch.full_like(values, 0.25))
+
+
+@requires_metax
+@pytest.mark.parametrize(
+    "hidden,tokens",
+    [(1536, 1039), (2048, 2049), (2560, 1039), (2560, 2049), (2560, 4109)],
+)
+@pytest.mark.parametrize("top_k,scale", [(5, 1.0), (6, 1.7), (7, 0.75), (8, 1.25)])
+@torch.inference_mode()
+def test_megagate_eight_slot_parameters(hidden, tokens, top_k, scale):
+    spec = _metax_kernels().GateSpec(top_k=top_k, scale=scale)
+    options = dict(device="cuda", dtype=torch.bfloat16)
+    x = torch.empty((tokens, hidden), **options)
+    weight = torch.empty((256, hidden), **options)
+    run = prepare_metax_megagate(x, weight, None, spec)
+    context = run.keywords["context"]
+    if hidden <= 2048:
+        assert context._panels is None and context._workspace[5]
+        assert context._workspace[0][2] == 128
+    else:
+        assert context._panels is not None
+    # Four fixed input sets reuse the same prepared context and input storage.
+    for seed_index, seed in enumerate(
+        (20261112 + tokens, 11, 12, 20261112 + tokens + 70001)
+    ):
+        generator = torch.Generator(device="cuda").manual_seed(seed)
+        x.normal_(generator=generator)
+        weight.normal_(generator=generator).mul_(hidden**-0.5)
+        x[0].zero_()
+        if seed_index == 0:
+            result = assert_eager_launch_count(run)
+        else:
+            result = run()
+        check_projection(spec, x, weight, None, result, context)
+        expected = torch.arange(top_k, device=x.device, dtype=result[1].dtype)
+        torch.testing.assert_close(result[1][0], expected)
+        torch.testing.assert_close(
+            result[0][0], torch.full_like(result[0][0], scale / top_k)
+        )
+        for _ in range(3):
+            repeat = run()
+            torch.testing.assert_close(result[0], repeat[0], rtol=0, atol=0)
+            torch.testing.assert_close(result[1], repeat[1], rtol=0, atol=0)
+
+
+@requires_metax
+@pytest.mark.parametrize("hidden", [2048, 2560])
+@torch.inference_mode()
+def test_megagate_alternating_publication_modes(hidden):
+    # A strided activation forces the generic split-K schedule even when
+    # contiguous rows use a panel plan. Bias switches to whole-row routing.
+    spec = _metax_kernels().GateSpec(top_k=8)
+    padded = torch.zeros((1039, hidden + 8), device="cuda", dtype=torch.bfloat16)
+    strided = padded[:, :hidden]
+    x = strided.contiguous()
+    weight = torch.zeros((256, hidden), device=x.device, dtype=x.dtype)
+    bias = torch.arange(256, device=x.device, dtype=torch.float32)
+    context = prepare_metax_megagate(x, weight, None, spec).keywords["context"]
+    first = torch.arange(8, device=x.device, dtype=spec.index_dtype)
+    for _ in range(3):
+        for activations, correction in (
+            (x, None),
+            (strided, None),
+            (x, bias),
+            (strided, bias),
+        ):
+            weights, ids = flaggems_vllm.megagate(
+                activations, weight, correction, spec=spec, context=context
+            )
+            expected = first if correction is None else 255 - first
+            torch.testing.assert_close(ids, expected.expand_as(ids), rtol=0, atol=0)
+            torch.testing.assert_close(weights, torch.full_like(weights, 0.125))
+
+
+_GENERALIZED_CASES = (
+    tuple(
+        GateCase(
+            f"sqrt_e{experts}",
+            tokens,
+            hidden,
+            experts,
+            top_k,
+            "sqrtsoftplus",
+            scale=1.3,
+        )
+        for experts in (64, 512)
+        for tokens, hidden, top_k in ((1039, 512, 7), (4109, 1024, 5), (6501, 1536, 8))
+    )
+    + tuple(
+        GateCase("softmax_e128", tokens, hidden, 128, top_k, "softmax", scale=scale)
+        for tokens, hidden in ((1039, 1536), (2049, 2048), (3105, 1024), (4109, 2560))
+        for top_k, scale in ((5, 1.0), (6, 1.25), (7, 1.7), (8, 0.75))
+    )
+    + tuple(
+        GateCase("softmax_pair", tokens, 1536, 512, top_k, "softmax", scale=scale)
+        for tokens in (1039, 2049, 4109, 4437, 5241, 8215, 13423, 16383)
+        for top_k, scale in ((9, 1.0), (10, 1.25))
+    )
+)
+
+
+@requires_metax
+@pytest.mark.parametrize(
+    "profile",
+    _GENERALIZED_CASES,
+    ids=lambda p: f"{p.profile}-T{p.tokens}-K{p.topk}-S{p.scale}",
+)
+@torch.inference_mode()
+def test_megagate_generalized_paths(profile):
+    tokens = profile.tokens
+    spec = metax_spec(profile)
+    options = dict(device="cuda", dtype=torch.bfloat16)
+    x = torch.empty((tokens, profile.hidden), **options)
+    weight = torch.empty((profile.experts, profile.hidden), **options)
+    bias = (
+        torch.empty(profile.experts, device="cuda")
+        if profile.scoring == "sqrtsoftplus"
+        else None
+    )
+    run = prepare_metax_megagate(x, weight, bias, spec)
+    context = run.keywords["context"]
+    for seed_index, seed in enumerate(
+        (20261112 + tokens, 11, 12, 20261112 + tokens + 70001)
+    ):
+        generator = torch.Generator(device="cuda").manual_seed(seed)
+        x.normal_(generator=generator)
+        weight.normal_(generator=generator).mul_(profile.hidden**-0.5)
+        if bias is not None:
+            bias.normal_(generator=generator).mul_(0.01)
+        x[0].zero_()
+        if seed_index == 0:
+            result = assert_eager_launch_count(run)
+        else:
+            result = run()
+        check_projection(spec, x, weight, bias, result, context)
+        for _ in range(3):
+            repeat = run()
+            torch.testing.assert_close(result[0], repeat[0], rtol=0, atol=0)
+            torch.testing.assert_close(result[1], repeat[1], rtol=0, atol=0)
+        torch.testing.assert_close(
+            result[0].sum(-1),
+            torch.full((tokens,), spec.scale, device=x.device),
+            rtol=0,
+            atol=2e-3,
+        )
+        if bias is None:
+            expected = torch.arange(spec.top_k, device=x.device, dtype=result[1].dtype)
+            torch.testing.assert_close(result[1][0], expected)
+            torch.testing.assert_close(
+                result[0][0], torch.full_like(result[0][0], spec.scale / spec.top_k)
+            )
+
+
+@requires_metax
+@pytest.mark.parametrize(
+    "experts,normalize",
+    [(64, True), (64, False), (512, True), (512, False), (257, True)],
+)
+@torch.inference_mode()
+def test_megagate_generalized_rank_window_boundary(experts, normalize):
+    x = torch.zeros((19, 512), device="cuda", dtype=torch.bfloat16)
+    weight = torch.zeros((experts, 512), device=x.device, dtype=x.dtype)
+    bias = torch.zeros(experts, device=x.device)
+    bias[-1] = 1e12
+    bias[3] = bias[7] = 0.25
+    spec = _metax_kernels().GateSpec(
+        top_k=7,
+        scoring="sqrtsoftplus",
+        logit_dtype=torch.float32,
+        renormalize=normalize,
+        scale=1.3,
+    )
+    run = prepare_metax_megagate(x, weight, bias, spec)
+    result = assert_eager_launch_count(run)
+    check_projection(spec, x, weight, bias, result, run.keywords["context"])
+    bias[-1] = -1e12
+    captured = run()
+    check_projection(spec, x, weight, bias, captured, run.keywords["context"])
+    expected = torch.tensor(
+        [3, 7, 0, 1, 2, 4, 5], device=x.device, dtype=captured[1].dtype
+    )
+    torch.testing.assert_close(captured[1], expected.expand_as(captured[1]))
+
+
+def test_megagate_native_launcher_include_paths(tmp_path, monkeypatch):
+    import subprocess
+
+    from torch.utils import cpp_extension
+
+    kernels = _metax_kernels()
+    sdk = tmp_path / "maca"
+    (sdk / "lib").mkdir(parents=True)
+    (sdk / "lib/libmcruntime.so").touch()
+    includes = [str(tmp_path / "torch include")]
+    monkeypatch.setenv("MACA_PATH", str(sdk))
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(cpp_extension, "include_paths", lambda: includes)
+    monkeypatch.setattr(cpp_extension, "library_paths", lambda: [])
+    commands = []
+
+    def check_compile(command, **kwargs):
+        commands.append(command)
+        expected = [
+            kernels.sysconfig.get_path("include"),
+            *includes,
+            sdk / "include",
+            sdk / "tools/cu-bridge/include",
+        ]
+        assert all(f"-I{directory}" in command for directory in expected)
+        # Exercise the supported compiler-failure fallback without building.
+        raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(kernels.subprocess, "run", check_compile)
+    assert kernels._native_launcher.__wrapped__() is None
+    assert len(commands) == 1
+
+
+def test_megagate_ci_source_selection():
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location(
+        "megagate_ci_selection", root / "tools/select_tests.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    folder = root / "src/flaggems_vllm/runtime/backend/_metax/mega/megagate"
+    entry = folder.parents[1] / "ops/megagate.py"
+    for path in (entry, *folder.rglob("*")):
+        if path.suffix not in (".py", ".cpp"):
+            continue
+        source = path.relative_to(root).as_posix()
+        assert module.tests_for_source(source, {"tests/test_megagate.py"}) == [
+            "tests/test_megagate.py"
+        ]
+        assert module.benchmarks_for_source(source, {"benchmark/test_megagate.py"}) == [
+            "benchmark/test_megagate.py"
+        ]
+
+
+_WAVE_CASES = tuple(
+    GateCase("eight_wave", t, h, 256, k, "softmax", scale=1.3)
+    for t, h, k in (
+        (1153, 512, 6),
+        (1281, 1024, 5),
+        (1409, 1536, 7),
+        (1601, 2560, 8),
+        (1664, 4096, 6),
+        (1665, 2048, 8),
+        (1088, 2048, 5),
+        (1089, 2048, 7),
+    )
+)
+
+
+@requires_metax
+@pytest.mark.parametrize(
+    "profile", _WAVE_CASES, ids=lambda p: f"T{p.tokens}-H{p.hidden}-K{p.topk}"
+)
+def test_megagate_eight_wave_parameters(profile):
+    # Reuse the four-input oracle, fresh-output, single-launch and repeat checks.
+    test_megagate_generalized_paths(profile)

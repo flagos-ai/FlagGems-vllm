@@ -381,7 +381,7 @@ def test_fused_indexer_weight_scale_unsupported(weights_shape, q_scale_shape):
     q_scale = torch.empty(q_scale_shape, device=flaggems_vllm.device)
     expected_error = (
         ValueError
-        if flaggems_vllm.vendor_name in ("hygon", "metax", "mthreads")
+        if flaggems_vllm.vendor_name in ("ascend", "hygon", "metax", "mthreads")
         else NotImplementedError
     )
     with pytest.raises(expected_error):
@@ -394,7 +394,7 @@ def test_fused_indexer_weight_scale_unsupported_dtype():
     q_scale = torch.ones((4, 32, 1), device=flaggems_vllm.device)
     expected_error = (
         TypeError
-        if flaggems_vllm.vendor_name in ("hygon", "metax", "mthreads")
+        if flaggems_vllm.vendor_name in ("ascend", "hygon", "metax", "mthreads")
         else NotImplementedError
     )
     with pytest.raises(expected_error):

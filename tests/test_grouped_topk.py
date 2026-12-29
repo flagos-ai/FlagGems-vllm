@@ -880,7 +880,10 @@ def test_grouped_topk_generic_sigmoid_precision(
     scores = torch.randn(9, experts, device=device, dtype=dtype)
     bias = torch.randn(experts, device=device, dtype=dtype)
     args = (scores, groups, keep, topk, renormalize, 2.5, bias, 1)
-    expected = _torch_padding_routing_reference(*args)
+    if vendor_name == "ascend":
+        expected = ref_grouped_topk(*args)
+    else:
+        expected = _torch_padding_routing_reference(*args)
     actual = flaggems_vllm.grouped_topk(*args)
     torch.testing.assert_close(actual[1], expected[1], rtol=0, atol=0)
     torch.testing.assert_close(actual[0], expected[0], rtol=2e-6, atol=2e-6)
@@ -1020,9 +1023,14 @@ def test_grouped_topk_single64_fast_path_matches_reference(
     weights, ids = flaggems_vllm.grouped_topk(
         scores, 1, 1, 4, renormalize, 2.0, bias, scoring_func
     )
-    ref_weights, ref_ids = _torch_padding_routing_reference(
-        scores, 1, 1, 4, renormalize, 2.0, bias, scoring_func
-    )
+    if vendor_name == "ascend":
+        ref_weights, ref_ids = ref_grouped_topk(
+            scores, 1, 1, 4, renormalize, 2.0, bias, scoring_func
+        )
+    else:
+        ref_weights, ref_ids = _torch_padding_routing_reference(
+            scores, 1, 1, 4, renormalize, 2.0, bias, scoring_func
+        )
     torch.testing.assert_close(ids, ref_ids, rtol=0, atol=0)
     atol, rtol = get_tolerance(dtype, scoring_func, renormalize)
     torch.testing.assert_close(weights, ref_weights, atol=atol, rtol=rtol)
@@ -1038,9 +1046,12 @@ def test_grouped_topk_single64_topk_matches_reference(topk):
     scores = torch.randn((8, 64), device=device, dtype=torch.bfloat16)
     bias = torch.randn(64, device=device, dtype=torch.float32) * 0.1
     weights, ids = flaggems_vllm.grouped_topk(scores, 1, 1, topk, True, 2.0, bias, 1)
-    ref_weights, ref_ids = _torch_padding_routing_reference(
-        scores, 1, 1, topk, True, 2.0, bias, 1
-    )
+    if vendor_name == "ascend":
+        ref_weights, ref_ids = ref_grouped_topk(scores, 1, 1, topk, True, 2.0, bias, 1)
+    else:
+        ref_weights, ref_ids = _torch_padding_routing_reference(
+            scores, 1, 1, topk, True, 2.0, bias, 1
+        )
     torch.testing.assert_close(ids, ref_ids, rtol=0, atol=0)
     atol, rtol = get_tolerance(torch.bfloat16, 1, True)
     torch.testing.assert_close(weights, ref_weights, atol=atol, rtol=rtol)
@@ -1057,3 +1068,24 @@ def test_grouped_topk_single64_nonfinite_ids_in_range(scoring_func):
     _, ids = flaggems_vllm.grouped_topk(scores, 1, 1, 4, True, 2.0, bias, scoring_func)
     assert int(ids.min()) >= 0
     assert int(ids.max()) < 64
+
+
+@pytest.mark.grouped_topk
+@pytest.mark.skipif(vendor_name != "ascend", reason="Ascend single-group path")
+@pytest.mark.parametrize("scoring_func", [0, 1])
+def test_ascend_single64_bias_precision(scoring_func):
+    scores = torch.ones(3, 64, device=device, dtype=torch.bfloat16)
+    scores[1].fill_(float("nan"))
+    scores[2, :63] = float("nan")
+    bias = torch.zeros(64, device=device, dtype=torch.float32)
+    # Smaller than one BF16 ULP, but significant for FP32 ranking.
+    bias[63] = 1e-4
+    weights, ids = flaggems_vllm.grouped_topk(
+        scores, 1, 1, 4, True, 2.0, bias, scoring_func
+    )
+    expected = torch.arange(4, dtype=torch.int32).repeat(3, 1)
+    expected[0] = torch.tensor([63, 0, 1, 2])
+    torch.testing.assert_close(ids.cpu(), expected, rtol=0, atol=0)
+    expected_weights = torch.full((3, 4), 0.25)
+    expected_weights[0] = 0.5
+    torch.testing.assert_close(weights.cpu(), expected_weights)

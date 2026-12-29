@@ -371,10 +371,13 @@ def _topk_merge_threshold_kernel(
 @libentry()
 @triton.jit
 def _topk_merge_select_kernel(
+    logits_ptr,
     cand_key_ptr,
     cand_idx_ptr,
     seq_lens_ptr,
     next_n,
+    stride0,
+    stride1,
     thr_ptr,
     out_indices_ptr,
     eq_scratch_ptr,
@@ -382,12 +385,14 @@ def _topk_merge_select_kernel(
     n_cand,
     TOPK: tl.constexpr,
     BLOCK: tl.constexpr,
+    MASK_NEGATIVE_INFINITY: tl.constexpr,
 ):
     row_id = tl.program_id(0)
     row_len = _row_len(seq_lens_ptr, next_n, row_id, vocab)
     out_indices_ptr += row_id * TOPK
     eq_scratch_ptr += row_id * TOPK
     thr_ptr += row_id
+    row_logits_ptr = logits_ptr + row_id * stride0
     lane = tl.arange(0, BLOCK)
 
     if row_len <= TOPK:
@@ -396,9 +401,21 @@ def _topk_merge_select_kernel(
         for chunk in tl.range(0, pad_chunks):
             pos = chunk * BLOCK + lane
             take_row = pos < row_len
-            tl.store(out_indices_ptr + pos, pos.to(tl.int32), mask=take_row)
             take_pad = (pos >= row_len) & (pos < TOPK)
-            tl.store(out_indices_ptr + pos, -1, mask=take_pad)
+            if MASK_NEGATIVE_INFINITY:
+                score = tl.load(
+                    row_logits_ptr + pos * stride1, mask=take_row, other=0.0
+                )
+                take_inf = take_row & (score == -float("inf"))
+                tl.store(
+                    out_indices_ptr + pos,
+                    pos.to(tl.int32),
+                    mask=take_row & (~take_inf),
+                )
+                tl.store(out_indices_ptr + pos, -1, mask=take_inf | take_pad)
+            else:
+                tl.store(out_indices_ptr + pos, pos.to(tl.int32), mask=take_row)
+                tl.store(out_indices_ptr + pos, -1, mask=take_pad)
         return
 
     threshold = tl.load(thr_ptr).to(tl.uint32, bitcast=True)
@@ -419,7 +436,17 @@ def _topk_merge_select_kernel(
         # inside each chunk — globally ascending among threshold-equal keys —
         # so the cumsum fill picks the lowest original indices on ties.
         pos_gt = gt_count + tl.cumsum(gt.to(tl.int32), axis=0) - 1
-        tl.store(out_indices_ptr + pos_gt, idx, mask=gt)
+        if MASK_NEGATIVE_INFINITY:
+            score = tl.load(
+                row_logits_ptr + idx * stride1, mask=gt & (idx >= 0), other=0.0
+            )
+            tl.store(
+                out_indices_ptr + pos_gt,
+                tl.where(score == -float("inf"), -1, idx),
+                mask=gt,
+            )
+        else:
+            tl.store(out_indices_ptr + pos_gt, idx, mask=gt)
         pos_eq = eq_count + tl.cumsum(eq.to(tl.int32), axis=0) - 1
         tl.store(eq_scratch_ptr + pos_eq, idx, mask=eq & (pos_eq < TOPK))
         # One packed sum carries both running totals (independent tl.sum
@@ -436,11 +463,27 @@ def _topk_merge_select_kernel(
         valid = idx < (TOPK - gt_count)
         eq_idx = tl.load(eq_scratch_ptr + idx, mask=valid)
         eq_idx = tl.where(valid, eq_idx, 0)
+        if MASK_NEGATIVE_INFINITY:
+            score = tl.load(
+                row_logits_ptr + eq_idx * stride1,
+                mask=valid & (eq_idx >= 0),
+                other=0.0,
+            )
+            eq_idx = tl.where(score == -float("inf"), -1, eq_idx)
         tl.store(out_indices_ptr + gt_count + idx, eq_idx, mask=valid)
 
 
 def top_k_per_row_decode(
-    logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
+    logits,
+    next_n,
+    seq_lens,
+    indices,
+    num_rows,
+    stride0,
+    stride1,
+    top_k,
+    *,
+    mask_negative_infinity=False,
 ):
     """Top-K per row for decode phase of DeepSeek V4.
 
@@ -462,6 +505,7 @@ def top_k_per_row_decode(
         stride0: logits.stride(0).
         stride1: logits.stride(1).
         top_k: number of top elements to select.
+        mask_negative_infinity: replace selected -inf entries with -1.
     """
     logger.debug("GEMS_ENFLAME TOP_K_PER_ROW_DECODE")
 
@@ -541,10 +585,13 @@ def top_k_per_row_decode(
         num_warps=8,
     )
     _topk_merge_select_kernel[(num_rows,)](
+        logits,
         cand_key,
         cand_idx,
         seq_lens,
         next_n,
+        stride0,
+        stride1,
         thresholds,
         indices,
         eq_scratch,
@@ -552,5 +599,6 @@ def top_k_per_row_decode(
         n_cand,
         TOPK=top_k,
         BLOCK=SELECT_BLOCK,
+        MASK_NEGATIVE_INFINITY=mask_negative_infinity,
         num_warps=1,
     )

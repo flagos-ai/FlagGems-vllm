@@ -13,6 +13,9 @@
 # limitations under the License.
 
 import inspect
+import signal
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -72,6 +75,10 @@ try:
         except ImportError:
             pass
         HAS_VLLM = hasattr(getattr(torch.ops, "_C", None), "persistent_topk")
+    elif vendor_name == "hygon":
+        # Registration alone does not guarantee the native kernel can run.
+        # Defer the functional check to the isolated cross-agreement fixture.
+        HAS_VLLM = hasattr(torch.ops._C, "persistent_topk")
     else:
         # `vllm._custom_ops` may import cleanly even when the compiled C++
         # extension is missing, in which case the native op raises
@@ -184,6 +191,37 @@ def _gems_decode(logits, seq_lens, top_k, max_seq_len=None):
     return indices
 
 
+@pytest.fixture(scope="module")
+def _check_native_topk():
+    if vendor_name != "hygon":
+        return
+    # Some BW1000 images abort inside the registered vLLM op. Keep that
+    # probe out of pytest so the independent torch comparisons can still run.
+    probe = """
+import sys
+import torch
+import vllm._custom_ops
+
+device = sys.argv[1]
+logits = torch.zeros(1, 4102, dtype=torch.float32, device=device)
+lengths = torch.tensor([4102], dtype=torch.int32, device=device)
+indices = torch.empty((1, 512), dtype=torch.int32, device=device)
+workspace = torch.empty(2 * 1024 * 1024, dtype=torch.uint8, device=device)
+try:
+    torch.ops._C.persistent_topk(logits, lengths, indices, workspace, 512, 4102)
+    torch.cuda.synchronize(device)
+except (NotImplementedError, RuntimeError):
+    sys.exit(77)
+"""
+    result = subprocess.run([sys.executable, "-c", probe, str(device)], timeout=120)
+    if result.returncode == -signal.SIGABRT:
+        pytest.skip("Hygon vLLM persistent_topk probe aborted (SIGABRT)")
+    if result.returncode == 77:
+        pytest.skip("Hygon vLLM persistent_topk kernel unavailable")
+    result.check_returncode()
+
+
+@pytest.mark.usefixtures("_check_native_topk")
 @pytest.mark.persistent_topk
 @pytest.mark.skipif(not HAS_VLLM, reason="vLLM native op unavailable")
 @pytest.mark.parametrize("num_rows, seq_len, max_seq_len", SHAPES)
@@ -267,6 +305,30 @@ def test_persistent_topk_heterogeneous(max_seq_len, lengths_list, case_id):
     vals_g = _selected_values(logits, indices)
     vals_t = _selected_values(logits, ref)
     torch.testing.assert_close(vals_g, vals_t, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.persistent_topk
+@pytest.mark.parametrize("k", [512, 1024, 2048])
+@torch.inference_mode()
+@_needs_histogram
+def test_persistent_topk_histogram_boundary_bucket(k):
+    # More than 32 rows exercise the 4096-bin path on BW1000. Each row has
+    # distinct FP32 scores in one FP16 bin straddling the kth position.
+    rows, width = 64, 4096
+    counts = torch.tensor([2, 31, 32, 33, 46, 63, 64, 65], device=device).repeat(8)
+    above = k - counts[:, None] // 2
+    col = torch.arange(width, device=device)
+    rank = (col * 127 + torch.arange(rows, device=device)[:, None] * 37) % width
+    boundary = 1.0 + (rank - above).float() * 2**-23
+    logits = torch.where(
+        rank < above, 2.0, torch.where(rank < above + counts[:, None], boundary, 0.0)
+    )
+    lengths = torch.full((rows,), width, dtype=torch.int32, device=device)
+    ws = torch.empty(2 * 1024 * 1024, dtype=torch.uint8, device=device)
+    expected = logits.topk(k, dim=1).indices.sort(dim=1).values
+    out = torch.full((rows, k), -1, dtype=torch.int32, device=device)
+    persistent_topk(logits, lengths, out, ws, k=k, max_seq_len=width)
+    torch.testing.assert_close(out.long().sort(dim=1).values, expected, rtol=0, atol=0)
 
 
 @pytest.mark.persistent_topk
