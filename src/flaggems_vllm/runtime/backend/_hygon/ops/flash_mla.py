@@ -12,35 +12,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Hygon HCU (gfx936) split-KV dense MLA decode with tiered fallback.
+"""Hygon HCU (gfx936, BW1000) dense MLA decode via FlagTree TLE raw mmac kernels.
 
-Dispatch order for supported single-token causal BF16/FP16 decode shapes:
-1. Direct-LDS split-KV kernel (``flash_mla_splitk_dlds_kernel``) using pure
-   public ``tle.gpu.shared_linear_layout`` allocations over plain unswizzled KV
-   cache (no env vars, no caller pre-swizzling). Gated by public TLE API
-   availability and a one-time cached compile probe keyed by shape-critical
-   parameters (probe skipped during CUDA graph capture; OOM and unrelated
-   errors are re-raised).
-2. Stock pure-Triton rotated-prefetch split-KV kernel
-   (``flash_mla_splitk_attn_kernel``) with ``tl.exp2``, ``k_pe``-first
-   prefetch rotation, page-id reuse across tiles in a page, vectorized raw 2D
-   KV pointers, and wave-quantized ``num_splits``.
-3. Portable ``flash_mla_generic`` fallback for unsupported shapes, dtypes, or
-   compile/API incompatibilities.
+Fast path (bf16, d=576, dv=512, s_q=1, h_kv=1, causal=True, block_size multiple of 64):
+- TLE raw HIP ``__device__`` fragment compiled by DTK clang and inlined into a
+  Triton launcher: direct global-to-LDS ``buffer_load ... lds`` DMA slices for K,
+  LDS-staged ``v_mmac_f32_16x16x16_bf16`` QK, shuffle-reduced online softmax with
+  fixed-period (P=8) accumulator rescaling, and matrix-LDS-read PV with V DMA.
+- Optional split-KV selected by a calibrated cost model with a Triton combine
+  kernel; direct output when ``num_splits == 1``.
+Other shapes/dtypes or unavailable TLE raw fall back to ``flash_mla_generic``
+(Triton implementation, no torch compute fallback).
 """
 
 import functools
+import hashlib
 import logging
 import math
+import os
+import tempfile
+from pathlib import Path
 
 import torch
 import triton
 import triton.language as tl
-
-try:
-    import triton.experimental.tle.language.gpu as tle_gpu
-except Exception:
-    tle_gpu = None
 
 from flaggems_vllm.ops.flash_mla import _force_triton_flash_mla
 from flaggems_vllm.ops.flash_mla import flash_mla as flash_mla_generic
@@ -50,15 +45,8 @@ logger = logging.getLogger(__name__)
 
 _LOG2E = 1.4426950408889634
 _BLOCK_H = 64
-_BLOCK_N = 16
 _NUM_WARPS = 4
-_NUM_STAGES = 1
-_MIN_SPLITS = 1
-_MAX_SPLITS = 16
-_KPACK = 4
-_DEFAULT_NUM_CUS = 80
-_CTAS_PER_CU = 2
-_DLDS_RESCALE_TOL = 6.0
+
 _COMBINE_BLOCK_H_SMALL = 64
 _COMBINE_BLOCK_D_SMALL = 256
 _COMBINE_WARPS_SMALL = 4
@@ -66,96 +54,712 @@ _COMBINE_BLOCK_H_LARGE = 128
 _COMBINE_BLOCK_D_LARGE = 128
 _COMBINE_WARPS_LARGE = 8
 
-# Canonical direct-LDS caller-swizzle bases for [16, 256] (sw3) and [16, 64] (kpe).
-_SW3_256_BASES = (
-    (0, 1),
-    (0, 2),
-    (0, 4),
-    (0, 8),
-    (0, 16),
-    (4, 0),
-    (8, 0),
-    (1, 8),
-    (2, 16),
-    (0, 32),
-    (0, 64),
-    (0, 128),
-)
-_KPE_64_BASES = (
-    (0, 1),
-    (0, 2),
-    (0, 4),
-    (0, 8),
-    (0, 16),
-    (0, 32),
-    (1, 8),
-    (2, 0),
-    (4, 0),
-    (8, 0),
-)
+# Portions of the low-level DMA/mmac inline-assembly helpers in _HIP_SRC are adapted
+# from flashmla-das (MIT license, Hygon), with a custom softmax and host pipeline.
+_HIP_SRC = r"""
+struct PtrWrapper { uint32_t former; uint32_t latter; };
+constexpr int kBlockN = 64;
+#define GM __attribute__((address_space(1)))
+typedef float v4f __attribute__((ext_vector_type(4)));
+typedef long long index_t;
+typedef unsigned short u16;
+// uint32_t from stdint
+typedef unsigned int uint32x4_t __attribute__((ext_vector_type(4)));
+typedef unsigned int uint32x2_t __attribute__((ext_vector_type(2)));
+typedef __bf16 Element;
+    typedef  __bf16  __fp16x8_t __attribute__((ext_vector_type(8)));
+    typedef  __bf16  __fp16x4_t __attribute__((ext_vector_type(4)));
+    typedef  __bf16  __fp16x2_t __attribute__((ext_vector_type(2)));
 
-_NUM_CUS_CACHE: dict[int, int] = {}
-_DIRECT_LDS_PROBE_CACHE: dict[tuple[int, torch.dtype, int, int, int, bool], bool] = {}
+    union Bf16_storage {
+        __fp16x8_t data_128;
+        __fp16x4_t data_64[2];
+        __fp16x2_t data_32[4];
+        uint16_t data_array[8];
+    };
+    union Bf16_storage_x4 {
+        __fp16x4_t data_64;
+        __fp16x2_t data_32[2];
+        uint16_t data[4];
+    };
+
+namespace flash {
+template<typename Element, int k_idx, int k_mod = 4>
+__forceinline__ __device__ void qk_gemm(const __fp16x8_t& q_data, Element* k_lds_read_ptr, v4f* accs_f32)
+{
+    typedef  __bf16  __fp16x8_t __attribute__((ext_vector_type(8)));
+    typedef  __bf16  __fp16x4_t __attribute__((ext_vector_type(4)));
+    union Bf16_storage {
+        __fp16x8_t data_128;
+        __fp16x4_t data_64[2];
+        uint16_t data_array[8];
+    };
+    constexpr int k_idx_even = k_idx % k_mod;
+    constexpr int n_offset = 16 * 32;
+    constexpr int k_offset = k_idx_even * 64 * 32;
+    Bf16_storage q_reg;
+    Bf16_storage k_reg;
+    q_reg.data_128 = q_data;
+    k_reg.data_128 = *reinterpret_cast<__fp16x8_t*>(k_lds_read_ptr + k_offset);
+    accs_f32[0] = __builtin_amdgcn_mmac_f32_16x16x16bf16(q_reg.data_64[0], k_reg.data_64[0], accs_f32[0]);
+    accs_f32[0] = __builtin_amdgcn_mmac_f32_16x16x16bf16(q_reg.data_64[1], k_reg.data_64[1], accs_f32[0]);
+
+    k_reg.data_128 = *reinterpret_cast<__fp16x8_t*>(k_lds_read_ptr + k_offset + 1 * n_offset);
+    accs_f32[1] = __builtin_amdgcn_mmac_f32_16x16x16bf16(q_reg.data_64[0], k_reg.data_64[0], accs_f32[1]);
+    accs_f32[1] = __builtin_amdgcn_mmac_f32_16x16x16bf16(q_reg.data_64[1], k_reg.data_64[1], accs_f32[1]);
 
 
-@functools.lru_cache(maxsize=1)
-def _has_direct_lds_api() -> bool:
-    """True when public TLE exposes ``shared_linear_layout`` smem primitives.
+    k_reg.data_128 = *reinterpret_cast<__fp16x8_t*>(k_lds_read_ptr + k_offset + 2 * n_offset);
+    accs_f32[2] = __builtin_amdgcn_mmac_f32_16x16x16bf16(q_reg.data_64[0], k_reg.data_64[0], accs_f32[2]);
+    accs_f32[2] = __builtin_amdgcn_mmac_f32_16x16x16bf16(q_reg.data_64[1], k_reg.data_64[1], accs_f32[2]);
+    k_reg.data_128 = *reinterpret_cast<__fp16x8_t*>(k_lds_read_ptr + k_offset + 3 * n_offset);
+    accs_f32[3] = __builtin_amdgcn_mmac_f32_16x16x16bf16(q_reg.data_64[0], k_reg.data_64[0], accs_f32[3]);
+    accs_f32[3] = __builtin_amdgcn_mmac_f32_16x16x16bf16(q_reg.data_64[1], k_reg.data_64[1], accs_f32[3]);
+}
 
-    Uses only public TLE API checks (no private pass/option/version probes);
-    actual compiler/arch support is validated once by a cached compile probe.
-    """
-    if tle_gpu is None:
-        return False
-    return all(
-        hasattr(tle_gpu, name)
-        for name in ("shared_linear_layout", "alloc", "local_ptr", "smem")
-    )
+typedef  __bf16  __fp16x4_t __attribute__((ext_vector_type(4)));
+
+template<int k_idx, int n_idx_val>
+__forceinline__ __device__ void pv_gemm(const __fp16x4_t& p, int v_lds_read_ptr, v4f* acco_f32)
+{
+    constexpr int k_idx_even = k_idx;
+    constexpr int n_offset = 16 * 32 * 2;
+    typedef  __bf16  __fp16x8_t __attribute__((ext_vector_type(8)));
+    union Bf16_storage {
+        __fp16x8_t data_128;
+        __fp16x4_t data_64[2];
+        uint16_t data_array[8];
+    };
+    constexpr int k_offset = k_idx_even * 16 * 128 * 2;
+    // #if 1
+    Bf16_storage v_reg;
+
+    v_reg.data_128 = __builtin_amdgcn_ds_read_m32x16f16_alt((__attribute__((address_space(3)))
+        __fp16*)(v_lds_read_ptr), k_offset + (n_idx_val % 4) * n_offset);
+    acco_f32[n_idx_val * 2] = __builtin_amdgcn_mmac_f32_16x16x16bf16(p, v_reg.data_64[0], acco_f32[n_idx_val * 2]);
+    acco_f32[n_idx_val * 2 + 1] = __builtin_amdgcn_mmac_f32_16x16x16bf16(p, v_reg.data_64[1], acco_f32[n_idx_val *
+        2 + 1]);
+}
+}
+using namespace flash;
+struct ParamsShim {
+    __attribute__((address_space(1))) const Element *k_ptr;
+    int k_row_stride;
+    long long k_batch_stride;
+    int q_head_per_hk;
+    int q_seq_per_hk;
+    float scale_softmax_log2;
+};
+static __shared__ __bf16 kv_lds[10240]; // 20 KB LDS (native 5-slot K / V staging buffer)
+__device__ __forceinline__ float xor_shfl16(float v, int lane) {
+    int r = __builtin_amdgcn_ds_bpermute(((lane ^ 16) & 63) << 2, __builtin_bit_cast(int, v));
+    return __builtin_bit_cast(float, r);
+}
+__device__ __forceinline__ float xor_shfl32(float v, int lane) {
+    int r = __builtin_amdgcn_ds_bpermute(((lane ^ 32) & 63) << 2, __builtin_bit_cast(int, v));
+    return __builtin_bit_cast(float, r);
+}
+__device__ __forceinline__ u16 rne_bf16(float x) {
+    unsigned u = __builtin_bit_cast(unsigned, x);
+    u = u + 0x7fffu + ((u >> 16) & 1u);
+    return (u16)(u >> 16);
+}
+
+struct ScoresArr {
+    float v[16];
+    __device__ float &operator()(int, int i) { return v[i]; }
+};
+
+__device__ void MlaRawV2(
+    GM const u16 *Q, GM const u16 *Kv, GM const int *BT, GM const int *LENS,
+    GM u16 *O, GM float *LSE,
+    float scale_log2e, int split_len, int h_q, int d, int dv, int ps,
+    int sq_b, int sq_h, int sbt_b, int so_s, int so_b, int so_h, int sl_s, int sl_b,
+    int num_splits, int out_direct)
+{
+    const int m_id = blockIdx.x;
+    const int b_id = blockIdx.y;
+    const int s_id = blockIdx.z;
+    const int tid = threadIdx.x;
+    const int lane_idx = tid & 63;
+    const int warp_idx = tid >> 6;
+    const int m_local = lane_idx & 15;
+    const int g = lane_idx >> 4;
+    const int m_row = warp_idx * 16 + m_local; // 0..63 head index in group
+    const int h_glob = m_id * 64 + m_row;
+
+    __bf16 *k_lds = kv_lds;
+    __bf16 *v_lds = kv_lds;
+    ParamsShim params;
+    params.k_ptr = reinterpret_cast<GM const Element *>(Kv);
+    params.k_row_stride = d; // 576 elements
+    params.k_batch_stride = d;
+    params.q_head_per_hk = h_q;
+    params.q_seq_per_hk = 128;
+    params.scale_softmax_log2 = scale_log2e;
+
+    const int seq_len = LENS[b_id];
+    const int kv_start = s_id * split_len;
+    int kv_end = kv_start + split_len;
+    if (kv_end > seq_len) kv_end = seq_len;
+    const int n_tok = kv_end > kv_start ? (kv_end - kv_start) : 0;
+    const int n_full = n_tok >> 6;
+    const int rem = n_tok & 63;
+    const int bt_row = b_id * sbt_b;
+
+    GM const u16 *qrow = Q + (long long)b_id * sq_b + (long long)h_glob * sq_h + (lane_idx / 16) * 8;
+    Bf16_storage q_reg[18];
+    if (h_glob < h_q) {
+        #pragma unroll
+        for (int i = 0; i < 18; ++i) {
+            q_reg[i].data_128 = *reinterpret_cast<GM const __fp16x8_t *>(qrow + i * 32);
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 18; ++i) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) q_reg[i].data_array[e] = 0;
+        }
+    }
+
+    v4f acco_f32[32];
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) acco_f32[i] = (v4f){0.f, 0.f, 0.f, 0.f};
+    float m_ref = -INFINITY, l_i = 0.f, l_local = 0.f, m_since = -INFINITY;
+
+    auto run_block = [&](int block_idx_dummy, int cur_row0, int rem_rows_bound, bool is_tail, bool is_boundary) {
+        (void)block_idx_dummy;
+    int virtual_row_ = lane_idx / 8;//0
+    int virtual_col_ = lane_idx % 8;//0
+    int swizzle_col_ = virtual_row_ ^ virtual_col_;
+    int row_ = lane_idx / 4;//0
+    // 8->9 9->8
+    // row_ = (row_ >= 8 ) ^ row_;
+    int col_ = swizzle_col_ % 4;
+
+    auto calc_row_and_col_k = [&]() -> std::tuple<int, int> {
+        constexpr int elements_per_thread = 8;
+            int row_offset = row_ * 4 + warp_idx;
+            int col_offset = col_ * 8;
+        return {row_offset, col_offset};
+    };
+
+    auto buffer_load_lds_k = [&](int row_offset, int col, int k_idx, int block_idx, index_t offset_k) {
+        constexpr int element_size = 2;
+        PtrWrapper glob_ptr_k;
+        *(uint64_t*)&glob_ptr_k = reinterpret_cast<uint64_t>(params.k_ptr) + offset_k * 2;
+        glob_ptr_k.latter |= ((params.k_row_stride * 2) << 16);
+        glob_ptr_k.latter |= 0x40000000;
+        uint32x4_t global_addr_k = {0};
+        global_addr_k[0] = __builtin_amdgcn_readfirstlane(glob_ptr_k.former);
+        global_addr_k[1] = __builtin_amdgcn_readfirstlane(glob_ptr_k.latter);
+        global_addr_k[2] = rem_rows_bound;
+        global_addr_k[3] = 0x00020000;
+
+        constexpr int elements_per_thread = 8;
+        int col_offset = col;
+        int offset_v = col_offset * 2;
+
+        int ldsAddrPerWave = reinterpret_cast<size_t>(k_lds) + warp_idx * 16 * 32 * 2 + (k_idx % 5) * 64 * 32 * 2;
+        typedef uint32_t uint32x2_t __attribute__((ext_vector_type(2)));
+        uint32x2_t index_offset = {0};
+        index_offset[0] = row_offset;
+        index_offset[1] = offset_v;
+        const int offset_s = k_idx * 32 * 2;
 
 
-@functools.lru_cache(maxsize=1)
-def _hcu_compile_option_names() -> frozenset[str]:
-    """Return supported HIPOptions field names on the active HCU backend."""
+        asm volatile(
+            "s_mov_b32 m0, %1 \n\t"
+            "s_nop 0 \n\t"
+            "buffer_load_dwordx4 %0, %2, %3 , idxen offen  offset:0, lds \n" ::"v"(index_offset),
+            "s"(ldsAddrPerWave), "s"(global_addr_k), "s"(offset_s)
+        :);
+
+
+    };
+
+    auto k_lds_read_offset = [&] () -> int {
+        int row = lane_idx % 16;
+        int col = lane_idx / 16;
+        col = (row / 2) ^ col;
+        col = col % 4;
+        // row = (row >= 8) ^ row;
+        const auto lds_offset = row * 32 + col * 8;
+        // #endif
+        return lds_offset;
+    };
+
+    auto calc_row_and_col_v = [&](int i) -> int {
+        int row = lane_idx / 4;
+        // int col = lane_idx % 4;
+        int row_offset = row + i * 16;
+        // int col_offset = col * 8 + warp_idx * 32;
+        return row_offset;
+    };
+    const int v_lds_read_ptr = reinterpret_cast<size_t>(v_lds + lane_idx * 8);
+    Element* k_lds_read_ptr = (k_lds + k_lds_read_offset());
+    int col_offset_v = (lane_idx % 4) * 8 + warp_idx * 32;
+    auto buffer_load_lds_v = [&](int row_offset, int col, int k_idx, int n_idx, int block_idx, index_t offset_k) {
+        constexpr int element_size = 2;
+        PtrWrapper glob_ptr_k;
+        *(uint64_t*)&glob_ptr_k = reinterpret_cast<uint64_t>(params.k_ptr) + offset_k * 2;
+        glob_ptr_k.latter |= ((params.k_row_stride * 2) << 16);
+        glob_ptr_k.latter |= 0x40000000;
+        uint32x4_t global_addr_k = {0};
+        global_addr_k[0] = __builtin_amdgcn_readfirstlane(glob_ptr_k.former);
+        global_addr_k[1] = __builtin_amdgcn_readfirstlane(glob_ptr_k.latter);
+        global_addr_k[2] = rem_rows_bound;
+        global_addr_k[3] = 0x00020000;
+        constexpr int elements_per_thread = 8;
+        int col_offset = col;
+        // int v_idx = row_offset;
+        int offset_v = col_offset * 2;
+
+        int ldsAddrPerWave = reinterpret_cast<size_t>(v_lds) + warp_idx * 16 * 32 * 2 + (k_idx) * 128 * 16 * 2;
+
+        typedef uint32_t uint32x2_t __attribute__((ext_vector_type(2)));
+        uint32x2_t index_offset = {0};
+        index_offset[0] = row_offset;
+        index_offset[1] = offset_v;
+        const int offset_s = n_idx * 128 * 2;
+
+        asm volatile(
+            "s_mov_b32 m0, %1 \n\t"
+            "s_nop 0 \n\t"
+            "buffer_load_dwordx4 %0, %2, %3 , idxen offen  offset:0, lds \n" ::"v"(index_offset),
+            "s"(ldsAddrPerWave), "s"(global_addr_k), "s"(offset_s)
+        :);
+
+
+
+    };
+
+        const int block_idx = 0;
+        // QK body (uses block_idx for calls; set outer block_idx to 0 so rem_rows_bound applies)
+        int cur_block_table = cur_row0;
+
+        v4f accs_f32[4];
+        for (int i = 0; i < 4; i++)
+        {
+            accs_f32[i].x = 0.0f;
+            accs_f32[i].y = 0.0f;
+            accs_f32[i].z = 0.0f;
+            accs_f32[i].w = 0.0f;
+        }
+        index_t offset_k = (index_t)(cur_block_table) * params.k_batch_stride;
+        auto [row_offset, col] = calc_row_and_col_k();
+        #define LOAD_K_AND_QK_GEMM(k)     \
+        { \
+            constexpr int k_val = (k);  \
+            buffer_load_lds_k(row_offset, col, k_val - 4, block_idx, offset_k); \
+            flash::qk_gemm<Element, k_val, 5>(q_reg[k_val].data_128, k_lds_read_ptr, accs_f32); \
+                                      \
+            asm volatile("s_waitcnt vmcnt(3) \n\t s_barrier\n\t");       \
+                              \
+        }
+
+        {
+            constexpr int k_val = (17);
+            buffer_load_lds_k(row_offset, col, k_val, block_idx, offset_k);
+            buffer_load_lds_k(row_offset, col, k_val - 1, block_idx, offset_k);
+            buffer_load_lds_k(row_offset, col, k_val - 2, block_idx, offset_k);
+            buffer_load_lds_k(row_offset, col, k_val - 3, block_idx, offset_k);
+            buffer_load_lds_k(row_offset, col, k_val - 4, block_idx, offset_k);
+
+            asm volatile("s_waitcnt vmcnt(4) \n\t s_barrier\n\t");
+
+            flash::qk_gemm<Element, k_val, 5>(q_reg[k_val].data_128, k_lds_read_ptr, accs_f32);
+
+            asm volatile("s_waitcnt vmcnt(3) \n\t s_barrier\n\t");
+
+
+            LOAD_K_AND_QK_GEMM(16);
+            LOAD_K_AND_QK_GEMM(15);
+            LOAD_K_AND_QK_GEMM(14);
+            LOAD_K_AND_QK_GEMM(13);
+            LOAD_K_AND_QK_GEMM(12);
+            LOAD_K_AND_QK_GEMM(11);
+            LOAD_K_AND_QK_GEMM(10);
+            LOAD_K_AND_QK_GEMM(9);
+            LOAD_K_AND_QK_GEMM(8);
+            LOAD_K_AND_QK_GEMM(7);
+            LOAD_K_AND_QK_GEMM(6);
+            LOAD_K_AND_QK_GEMM(5);
+            LOAD_K_AND_QK_GEMM(4);
+            // LOAD_K_AND_QK_GEMM(3);
+
+            flash::qk_gemm<Element, k_val - 14, 5>(q_reg[k_val - 14].data_128, k_lds_read_ptr, accs_f32);
+
+            asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");
+
+
+            flash::qk_gemm<Element, k_val - 15, 5>(q_reg[k_val - 15].data_128, k_lds_read_ptr, accs_f32);
+
+            asm volatile("s_waitcnt vmcnt(1) \n\t s_barrier\n\t");
+
+
+            flash::qk_gemm<Element, k_val - 16, 5>(q_reg[k_val - 16].data_128, k_lds_read_ptr, accs_f32);
+
+            asm volatile("s_waitcnt vmcnt(0) \n\t s_barrier\n\t");
+
+
+            flash::qk_gemm<Element, k_val - 17, 5>(q_reg[k_val - 17].data_128, k_lds_read_ptr, accs_f32);
+
+            asm volatile("s_barrier\n\t");
+
+        }
+
+        ScoresArr scores;
+        float lmax = -INFINITY;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            int col = (i & 3) + g * 4 + (i >> 2) * 16;
+            float sv = (is_tail && col >= rem_rows_bound) ? -INFINITY : (accs_f32[i & 3][i >> 2] * scale_log2e);
+            scores(0, i) = sv;
+            lmax = fmaxf(lmax, sv);
+            m_since = fmaxf(m_since, sv);
+        }
+        if (is_boundary || m_ref == -INFINITY) {
+            float l_add_prev = l_local;
+            l_add_prev = l_add_prev + xor_shfl16(l_add_prev, lane_idx);
+            l_add_prev = l_add_prev + xor_shfl32(l_add_prev, lane_idx);
+            float rmax = fmaxf(m_since, xor_shfl16(m_since, lane_idx));
+            rmax = fmaxf(rmax, xor_shfl32(rmax, lane_idx));
+            float m_new_ref = fmaxf(m_ref, rmax);
+            float alpha = (m_ref == -INFINITY) ? 0.f : __builtin_amdgcn_exp2f(m_ref - m_new_ref);
+            l_i = (l_i + l_add_prev) * alpha;
+            #pragma unroll
+            for (int i = 0; i < 32; ++i) {
+                acco_f32[i].x *= alpha; acco_f32[i].y *= alpha; acco_f32[i].z *= alpha; acco_f32[i].w *= alpha;
+            }
+            m_ref = m_new_ref;
+            l_local = 0.f;
+            m_since = -INFINITY;
+        }
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            float pv = __builtin_amdgcn_exp2f(scores(0, i) - m_ref);
+            scores(0, i) = pv;
+            l_local += pv;
+        }
+        auto float2bf16 = [] (float s) -> uint16_t { uint32_t x = __builtin_bit_cast(unsigned, s); return
+        (uint16_t)(x >> 16); };
+        const index_t offset_kv_tile = (index_t)cur_row0 * (long long)d;
+        Bf16_storage_x4 p[4];
+        for (int i = 0; i < 4; i++)
+        {
+            p[i].data[0] = float2bf16(scores(0, i * 4));
+            p[i].data[1] = float2bf16(scores(0, i * 4 + 1));
+            p[i].data[2] = float2bf16(scores(0, i * 4 + 2));
+            p[i].data[3] = float2bf16(scores(0, i * 4 + 3));
+        }
+        int row_offset_v[4];
+        for (int i = 0; i < 4; i++)
+        {
+            row_offset_v[i] = calc_row_and_col_v(i);
+        }
+        // __syncthreads();
+        // #if 1
+        {
+            constexpr int k_val = (0);
+            buffer_load_lds_v(row_offset_v[k_val], col_offset_v, k_val, 0, block_idx, offset_k);
+            buffer_load_lds_v(row_offset_v[k_val + 1], col_offset_v, k_val + 1, 0, block_idx, offset_k);
+            buffer_load_lds_v(row_offset_v[k_val + 2], col_offset_v, k_val + 2, 0, block_idx, offset_k);
+            buffer_load_lds_v(row_offset_v[k_val + 3], col_offset_v, k_val + 3, 0, block_idx, offset_k);
+                            __builtin_amdgcn_sched_barrier(0);
+            asm volatile("s_waitcnt vmcnt(3) \n\t s_barrier\n\t");
+                __builtin_amdgcn_sched_barrier(0);
+            flash::pv_gemm<k_val, 0>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);
+            flash::pv_gemm<k_val, 1>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);
+            flash::pv_gemm<k_val, 2>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);
+            flash::pv_gemm<k_val, 3>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);
+                            __builtin_amdgcn_sched_barrier(0);
+            asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");
+                __builtin_amdgcn_sched_barrier(0);
+            buffer_load_lds_v(row_offset_v[k_val], col_offset_v, k_val, 1, block_idx, offset_k);
+
+            flash::pv_gemm<k_val + 1, 0>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);
+            flash::pv_gemm<k_val + 1, 1>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);
+            flash::pv_gemm<k_val + 1, 2>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);
+            flash::pv_gemm<k_val + 1, 3>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);
+                __builtin_amdgcn_sched_barrier(0);
+            asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");
+                __builtin_amdgcn_sched_barrier(0);
+            buffer_load_lds_v(row_offset_v[k_val + 1], col_offset_v, k_val + 1, 1, block_idx, offset_k);
+
+            flash::pv_gemm<k_val + 2, 0>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);
+            flash::pv_gemm<k_val + 2, 1>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);
+            flash::pv_gemm<k_val + 2, 2>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);
+            flash::pv_gemm<k_val + 2, 3>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);
+                __builtin_amdgcn_sched_barrier(0);
+            asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");
+                __builtin_amdgcn_sched_barrier(0);
+            buffer_load_lds_v(row_offset_v[k_val + 2], col_offset_v, k_val + 2, 1, block_idx, offset_k);
+
+            flash::pv_gemm<k_val + 3, 0>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);
+            flash::pv_gemm<k_val + 3, 1>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);
+            flash::pv_gemm<k_val + 3, 2>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);
+            flash::pv_gemm<k_val + 3, 3>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);
+                __builtin_amdgcn_sched_barrier(0);
+            asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");
+                __builtin_amdgcn_sched_barrier(0);
+            buffer_load_lds_v(row_offset_v[k_val + 3], col_offset_v, k_val + 3, 1, block_idx, offset_k);
+
+        }
+        #define LOAD_V_AND_PV_GEMM(n) \
+        {                                   \
+            constexpr int k_val = (0);   \
+            constexpr int n_val = (n);   \
+            flash::pv_gemm<k_val, n_val * 4>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
+            flash::pv_gemm<k_val, n_val * 4 + 1>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
+            flash::pv_gemm<k_val, n_val * 4 + 2>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
+            flash::pv_gemm<k_val, n_val * 4 + 3>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
+                __builtin_amdgcn_sched_barrier(0); \
+            asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");  \
+                __builtin_amdgcn_sched_barrier(0); \
+            buffer_load_lds_v(row_offset_v[k_val], col_offset_v, k_val, n_val + 1, block_idx, offset_k); \
+            flash::pv_gemm<k_val + 1, n_val * 4>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);  \
+            flash::pv_gemm<k_val + 1, n_val * 4 + 1>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);  \
+            flash::pv_gemm<k_val + 1, n_val * 4 + 2>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);  \
+            flash::pv_gemm<k_val + 1, n_val * 4 + 3>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);  \
+                __builtin_amdgcn_sched_barrier(0); \
+            asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");  \
+                __builtin_amdgcn_sched_barrier(0); \
+                buffer_load_lds_v(row_offset_v[k_val + 1], col_offset_v, k_val + 1, n_val + 1, block_idx, offset_k); \
+            flash::pv_gemm<k_val + 2, n_val * 4>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);  \
+            flash::pv_gemm<k_val + 2, n_val * 4 + 1>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);  \
+            flash::pv_gemm<k_val + 2, n_val * 4 + 2>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);  \
+            flash::pv_gemm<k_val + 2, n_val * 4 + 3>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);  \
+                __builtin_amdgcn_sched_barrier(0); \
+            asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");  \
+                __builtin_amdgcn_sched_barrier(0); \
+        buffer_load_lds_v(row_offset_v[k_val + 2], col_offset_v, k_val + 2, n_val + 1, block_idx, offset_k); \
+            flash::pv_gemm<k_val + 3, n_val * 4>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);  \
+            flash::pv_gemm<k_val + 3, n_val * 4 + 1>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);  \
+            flash::pv_gemm<k_val + 3, n_val * 4 + 2>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);  \
+            flash::pv_gemm<k_val + 3, n_val * 4 + 3>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);  \
+                __builtin_amdgcn_sched_barrier(0); \
+            asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");  \
+                __builtin_amdgcn_sched_barrier(0); \
+            buffer_load_lds_v(row_offset_v[k_val + 3], col_offset_v, k_val + 3, n_val + 1, block_idx, offset_k); \
+        }
+        LOAD_V_AND_PV_GEMM(1);
+        LOAD_V_AND_PV_GEMM(2);
+        {
+            constexpr int n_val = (3);
+            flash::pv_gemm<0, 12>(p[0].data_64, v_lds_read_ptr, acco_f32);
+            flash::pv_gemm<0, 13>(p[0].data_64, v_lds_read_ptr, acco_f32);
+            flash::pv_gemm<0, 14>(p[0].data_64, v_lds_read_ptr, acco_f32);
+            flash::pv_gemm<0, 15>(p[0].data_64, v_lds_read_ptr, acco_f32);
+                __builtin_amdgcn_sched_barrier(0);
+            asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");
+                __builtin_amdgcn_sched_barrier(0);
+
+            flash::pv_gemm<1, 12>(p[1].data_64, v_lds_read_ptr, acco_f32);
+            flash::pv_gemm<1, 13>(p[1].data_64, v_lds_read_ptr, acco_f32);
+            flash::pv_gemm<1, 14>(p[1].data_64, v_lds_read_ptr, acco_f32);
+            flash::pv_gemm<1, 15>(p[1].data_64, v_lds_read_ptr, acco_f32);
+                __builtin_amdgcn_sched_barrier(0);
+            asm volatile("s_waitcnt vmcnt(1) \n\t s_barrier\n\t");
+                __builtin_amdgcn_sched_barrier(0);
+
+            flash::pv_gemm<2, 12>(p[2].data_64, v_lds_read_ptr, acco_f32);
+            flash::pv_gemm<2, 13>(p[2].data_64, v_lds_read_ptr, acco_f32);
+            flash::pv_gemm<2, 14>(p[2].data_64, v_lds_read_ptr, acco_f32);
+            flash::pv_gemm<2, 15>(p[2].data_64, v_lds_read_ptr, acco_f32);
+                __builtin_amdgcn_sched_barrier(0);
+            asm volatile("s_waitcnt vmcnt(0) \n\t s_barrier\n\t");
+                __builtin_amdgcn_sched_barrier(0);
+
+            flash::pv_gemm<3, 12>(p[3].data_64, v_lds_read_ptr, acco_f32);
+            flash::pv_gemm<3, 13>(p[3].data_64, v_lds_read_ptr, acco_f32);
+            flash::pv_gemm<3, 14>(p[3].data_64, v_lds_read_ptr, acco_f32);
+            flash::pv_gemm<3, 15>(p[3].data_64, v_lds_read_ptr, acco_f32);
+                __builtin_amdgcn_sched_barrier(0);
+            asm volatile("s_barrier\n\t");
+                __builtin_amdgcn_sched_barrier(0);
+        }
+
+
+
+    };
+
+    for (int tile = 0; tile < n_full; ++tile) {
+        const int tok_base = kv_start + tile * 64;
+        const int page_id = BT[bt_row + tok_base / ps];
+        const int cur_row0 = page_id * ps + (tok_base % ps);
+        run_block(0, cur_row0, seq_len - tok_base, false, (tile % 8) == 0);
+    }
+
+    if (rem > 0) {
+        const int tok_base = kv_start + n_full * 64;
+        // Zero LDS staging so masked rows never contribute NaN bits to PV (0 * x).
+        __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+        for (int idx = tid; idx < 10240; idx += 256) kv_lds[idx] = (__bf16)0;
+        __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+        const int page_id = BT[bt_row + tok_base / ps];
+        const int cur_row0 = page_id * ps + (tok_base % ps);
+        run_block(0, cur_row0, rem, true, true);
+    }
+
+    l_local = l_local + xor_shfl16(l_local, lane_idx);
+    l_local = l_local + xor_shfl32(l_local, lane_idx);
+    l_i += l_local;
+    const float inv_l = l_i > 0.f ? (1.f / l_i) : 0.f;
+    const int out_h = h_glob;
+    if (out_h < h_q) {
+        if (out_direct) {
+            GM u16 *obase = O + (long long)b_id * so_b + (long long)out_h * so_h;
+            #pragma unroll
+            for (int ni = 0; ni < 16; ++ni) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    int col = ni * 32 + g * 2 + j * 8;
+                    u16 e0 = rne_bf16(acco_f32[ni * 2][j] * inv_l);
+                    u16 e1 = rne_bf16(acco_f32[ni * 2 + 1][j] * inv_l);
+                    unsigned packed = (unsigned)e0 | ((unsigned)e1 << 16);
+                    *reinterpret_cast<GM unsigned *>(obase + col) = packed;
+                }
+            }
+        } else {
+            GM u16 *obase = O + (long long)s_id * so_s + (long long)b_id * so_b + (long long)out_h * so_h;
+            #pragma unroll
+            for (int ni = 0; ni < 16; ++ni) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    int col = ni * 32 + g * 2 + j * 8;
+                    u16 e0 = rne_bf16(acco_f32[ni * 2][j] * inv_l);
+                    u16 e1 = rne_bf16(acco_f32[ni * 2 + 1][j] * inv_l);
+                    unsigned packed = (unsigned)e0 | ((unsigned)e1 << 16);
+                    *reinterpret_cast<GM unsigned *>(obase + col) = packed;
+                }
+            }
+            if (g == 0) {
+                float lse = (l_i > 0.f) ? (__builtin_log2f(l_i) + m_ref) : -INFINITY;
+                LSE[s_id * sl_s + b_id * sl_b + out_h] = lse;
+            }
+        }
+    }
+}
+"""
+
+
+def _load_tle_raw_modules():
     try:
-        from triton.backends import backends
+        from triton._flagtree_backend import FLAGTREE_BACKEND
 
-        opts_cls = getattr(backends["hcu"].compiler, "HIPOptions", None)
+        if FLAGTREE_BACKEND != "hcu":
+            return None, None
+        import triton.experimental.tle as tle_pkg
+        import triton.experimental.tle.language.raw as tle_raw
+        from triton.experimental.tle.raw import dialect as tle_dialect
+        from triton.experimental.tle.raw.hcu.runtime import HCUJITFunction  # noqa: F401
+
+        if not tle_pkg.is_tle_supported(("raw.call",)) or not callable(tle_raw.call):
+            return None, None
+        return tle_raw, tle_dialect
     except Exception:
-        opts_cls = None
-    if opts_cls is None:
+        return None, None
+
+
+_TLE_RAW, _TLE_DIALECT = _load_tle_raw_modules()
+_raw_main_kernel = None
+
+
+def _materialize_hip_source() -> Path:
+    digest = hashlib.sha256(_HIP_SRC.encode("utf-8")).hexdigest()[:16]
+    candidates = (
+        Path.home() / ".flaggems" / "tle_raw",
+        Path(tempfile.gettempdir()) / "flaggems_vllm_tle_raw",
+    )
+    for cache_dir in candidates:
         try:
-            from triton.backends.hcu.compiler import HIPOptions as opts_cls
-        except Exception:
-            opts_cls = None
-    fields = getattr(opts_cls, "__dataclass_fields__", None)
-    return frozenset(fields) if fields else frozenset()
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            hip_path = cache_dir / f"flash_mla_raw_{digest}.hip"
+            if not hip_path.exists():
+                tmp_path = cache_dir / f".flash_mla_raw_{digest}_{os.getpid()}.tmp"
+                tmp_path.write_text(_HIP_SRC, encoding="utf-8")
+                os.replace(tmp_path, hip_path)
+            return hip_path
+        except OSError:
+            continue
+    raise RuntimeError("Unable to materialize flash_mla TLE raw HIP fragment")
 
 
-def _is_compile_or_api_error(exc: BaseException) -> bool:
-    """True for compile/API incompatibility errors safe to fall back from."""
-    if isinstance(exc, torch.OutOfMemoryError):
-        return False
-    comp_err = getattr(triton, "CompilationError", None)
-    if comp_err is not None and isinstance(exc, comp_err):
-        return True
-    if isinstance(exc, (TypeError, AttributeError, ValueError)):
-        return True
-    if isinstance(exc, RuntimeError):
-        msg = str(exc)
-        return any(
-            tok in msg
-            for tok in (
-                "direct-LDS",
-                "shared_linear_layout",
-                "PassManager",
-                "CompilationError",
-                "pv_fast",
-                "unsupported",
-                "HSACO",
-                "mlir",
-            )
+if _TLE_RAW is not None:
+    _HIP_FRAGMENT_PATH = _materialize_hip_source()
+
+    @_TLE_DIALECT(
+        name="hip",
+        file=_HIP_FRAGMENT_PATH,
+        extern_func_name="MlaRawV2",
+    )
+    def _mla_raw_fragment(*_args): ...
+
+    @triton.jit
+    def _mla_raw_launcher(
+        Q,
+        Kv,
+        BT,
+        LENS,
+        O,
+        LSE,
+        scale_log2e,
+        split_len,
+        h_q,
+        d,
+        dv,
+        ps,
+        sq_b,
+        sq_h,
+        sbt_b,
+        so_s,
+        so_b,
+        so_h,
+        sl_s,
+        sl_b,
+        num_splits,
+        out_direct,
+    ):
+        _TLE_RAW.call(
+            _mla_raw_fragment,
+            [
+                Q,
+                Kv,
+                BT,
+                LENS,
+                O,
+                LSE,
+                scale_log2e,
+                split_len,
+                h_q,
+                d,
+                dv,
+                ps,
+                sq_b,
+                sq_h,
+                sbt_b,
+                so_s,
+                so_b,
+                so_h,
+                sl_s,
+                sl_b,
+                num_splits,
+                out_direct,
+            ],
         )
-    return False
+
+    _raw_main_kernel = _mla_raw_launcher
+
+
+@functools.lru_cache(maxsize=None)
+def _is_gfx936(device_index: int) -> bool:
+    try:
+        props = torch.cuda.get_device_properties(device_index)
+        arch = getattr(props, "gcnArchName", "") or ""
+        return "gfx936" in str(arch)
+    except Exception:
+        return False
 
 
 def _get_device_index(device: torch.device) -> int:
@@ -164,25 +768,14 @@ def _get_device_index(device: torch.device) -> int:
     )
 
 
-def _is_stream_capturing() -> bool:
+@functools.lru_cache(maxsize=None)
+def _get_num_cus(device_index: int) -> int:
     try:
-        return bool(torch.cuda.is_current_stream_capturing())
+        return max(
+            1, int(torch.cuda.get_device_properties(device_index).multi_processor_count)
+        )
     except Exception:
-        return False
-
-
-def _get_num_cus(device: torch.device) -> int:
-    dev_idx = _get_device_index(device)
-    cached = _NUM_CUS_CACHE.get(dev_idx)
-    if cached is not None:
-        return cached
-    try:
-        num_cus = int(torch.cuda.get_device_properties(dev_idx).multi_processor_count)
-    except Exception:
-        num_cus = _DEFAULT_NUM_CUS
-    num_cus = max(1, num_cus)
-    _NUM_CUS_CACHE[dev_idx] = num_cus
-    return num_cus
+        return 80
 
 
 def _choose_num_splits(
@@ -191,389 +784,81 @@ def _choose_num_splits(
     max_seqlen_pad: int,
     block_size: int,
     device: torch.device,
-    *,
-    is_direct_lds: bool,
 ) -> tuple[int, int]:
-    """Select split count via a wave-quantization cost model.
-
-    Minimizes ``waves * tiles_per_split + combine_overhead`` across candidate
-    split counts while keeping ``split_len`` page-aligned to
-    ``lcm(_BLOCK_N, block_size)``.
-    """
-    page_align = math.lcm(_BLOCK_N, block_size)
-    wave_ctas = _CTAS_PER_CU * _get_num_cus(device)
+    align = math.lcm(64, block_size)
+    # Calibrated cost model for the 4-warp BH=64 TLE raw kernel (~3 CTAs resident per CU).
+    wave_slots = max(1, 3 * _get_num_cus(_get_device_index(device)))
     base_ctas = max(1, n_head_groups * b)
-    base_overhead = 50 if is_direct_lds else 25
-    per_split_overhead = 10 if is_direct_lds else 6
-
-    best_ns = 1
-    best_split_len = math.ceil(max_seqlen_pad / page_align) * page_align
-    best_cost = float("inf")
-
-    for ns in range(_MIN_SPLITS, _MAX_SPLITS + 1):
-        split_len = math.ceil(math.ceil(max_seqlen_pad / ns) / page_align) * page_align
-        tiles_per_split = math.ceil(split_len / _BLOCK_N)
-        waves = math.ceil((base_ctas * ns) / wave_ctas)
-        overhead = 0 if ns == 1 else (base_overhead + per_split_overhead * ns)
-        cost = waves * tiles_per_split + overhead
+    best_ns, best_len, best_cost = (
+        1,
+        math.ceil(max_seqlen_pad / align) * align,
+        float("inf"),
+    )
+    for ns in range(1, 17):
+        split_len = math.ceil(math.ceil(max_seqlen_pad / ns) / align) * align
+        nse = max(1, math.ceil(max_seqlen_pad / split_len))
+        if nse > 16:
+            continue
+        tiles_per_split = math.ceil(split_len / 64)
+        waves = math.ceil((base_ctas * nse) / wave_slots)
+        overhead = 0 if nse == 1 else 100 * nse
+        cost = 8 * tiles_per_split * waves + overhead
         if cost < best_cost:
-            best_cost = cost
-            best_ns = ns
-            best_split_len = split_len
-
-    return best_ns, best_split_len
+            best_ns, best_len, best_cost = nse, split_len, cost
+    return best_ns, best_len
 
 
-@triton.jit
-def flash_mla_splitk_dlds_kernel(
-    Q,
-    Kv_cache,
-    Req_to_tokens,
-    B_seq_len,
-    O_accum,
-    LSE_accum,
-    sm_scale_log2e,
-    split_len,
-    stride_q_b,
-    stride_q_h,
-    stride_bt_b,
-    stride_oa_split,
-    stride_oa_b,
-    stride_oa_h,
-    stride_lse_split,
-    stride_lse_b,
-    head_num,
-    BLOCK_H: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    PAGE_SIZE: tl.constexpr,
-    HEAD_DIM_V: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
-    RESCALE_TOL: tl.constexpr,
-    OUT_DIRECT: tl.constexpr,
-    SW3_BASES: tl.constexpr,
-    KPE_BASES: tl.constexpr,
-):
-    """Tier 1: plain-KV direct-LDS kernel with kPE-first overlap and safe tail."""
-    m_id = tl.program_id(0)
-    b_id = tl.program_id(1)
-    s_id = tl.program_id(2)
-
-    HALF_DV: tl.constexpr = HEAD_DIM_V // 2
-    ROPE_DIM: tl.constexpr = HEAD_DIM - HEAD_DIM_V
-    offs_h = m_id * BLOCK_H + tl.arange(0, BLOCK_H)
-    mask_h = offs_h < head_num
-
-    seq_len = tl.load(B_seq_len + b_id)
-    kv_start = s_id * split_len
-    kv_end = tl.minimum(kv_start + split_len, seq_len)
-    n_tok = tl.maximum(kv_end - kv_start, 0)
-    n_full = n_tok // BLOCK_N
-    rem = n_tok - n_full * BLOCK_N
-
-    offs_n = tl.arange(0, BLOCK_N)
-    offs_half = tl.arange(0, HALF_DV)
-    offs_kpe = tl.arange(0, ROPE_DIM)
-
-    q_row = b_id * stride_q_b + offs_h[:, None] * stride_q_h
-    q0 = tl.load(Q + q_row + offs_half[None, :], mask=mask_h[:, None], other=0.0)
-    q1 = tl.load(
-        Q + q_row + (HALF_DV + offs_half)[None, :], mask=mask_h[:, None], other=0.0
-    )
-    q_pe = tl.load(
-        Q + q_row + (HEAD_DIM_V + offs_kpe)[None, :], mask=mask_h[:, None], other=0.0
-    )
-
-    # Bijective sw3/kpe read permutation over plain [16, 256] / [16, 64] tiles.
-    r_qk = offs_n[:, None]
-    c_qk = offs_half[None, :]
-    rr_qk = (c_qk // 128) + ((r_qk % 2) * 2) + (((c_qk // 32) % 4) * 4)
-    c07_qk = c_qk % 8
-    c3_qk = (c_qk // 8) % 2
-    c4_qk = (c_qk // 16) % 2
-    c7_qk = (c_qk // 128) % 2
-    r0_qk = r_qk % 2
-    c3n_qk = c3_qk + c7_qk - 2 * c3_qk * c7_qk
-    c4n_qk = c4_qk + r0_qk - 2 * c4_qk * r0_qk
-    cc_qk = c07_qk + c3n_qk * 8 + c4n_qk * 16 + (r_qk // 2) * 32
-    qk_off = rr_qk * HEAD_DIM + cc_qk
-
-    pe_c07 = (offs_kpe % 8)[None, :]
-    pe_c3 = ((offs_kpe // 8) % 2)[None, :]
-    pe_r0 = (offs_n % 2)[:, None]
-    pe_c3n = pe_c3 + pe_r0 - 2 * pe_c3 * pe_r0
-    pe_col = pe_c07 + pe_c3n * 8 + (offs_kpe // 16)[None, :] * 16
-    pe_off = tl.max_contiguous(
-        tl.multiple_of(offs_n[:, None] * HEAD_DIM + pe_col, [1, 4]), [1, 4]
-    )
-
-    sw3_layout: tl.constexpr = tle_gpu.shared_linear_layout(offset_bases=SW3_BASES)
-    kpe_layout: tl.constexpr = tle_gpu.shared_linear_layout(offset_bases=KPE_BASES)
-    sA = tle_gpu.alloc(
-        (BLOCK_N, HALF_DV), q0.dtype, scope=tle_gpu.smem, layout=sw3_layout
-    )
-    sB = tle_gpu.alloc(
-        (BLOCK_N, HALF_DV), q0.dtype, scope=tle_gpu.smem, layout=sw3_layout
-    )
-    sPE = tle_gpu.alloc(
-        (BLOCK_N, ROPE_DIM), q0.dtype, scope=tle_gpu.smem, layout=kpe_layout
-    )
-
-    e_max = tl.full([BLOCK_H], value=float("-inf"), dtype=tl.float32)
-    e_sum = tl.zeros([BLOCK_H], dtype=tl.float32)
-    acc0 = tl.zeros([BLOCK_H, HALF_DV], dtype=tl.float32)
-    acc1 = tl.zeros([BLOCK_H, HALF_DV], dtype=tl.float32)
-    bt_base = Req_to_tokens + b_id * stride_bt_b
-
-    # Hot loop: strictly full tiles [0, n_full), unmasked direct-to-LDS loads.
-    for tile in tl.range(0, n_full, num_stages=1):
-        tok = kv_start + tile * BLOCK_N
-        page_id = tl.load(bt_base + tok // PAGE_SIZE)
-        row_start = page_id * PAGE_SIZE + (tok % PAGE_SIZE)
-        kv_row_base = Kv_cache + row_start * HEAD_DIM
-
-        kPE_raw = tl.load(kv_row_base + HEAD_DIM_V + pe_off, cache_modifier=".cg")
-        tl.store(tle_gpu.local_ptr(sPE), kPE_raw)
-        kA_raw = tl.load(kv_row_base + qk_off, cache_modifier=".ca")
-        tl.store(tle_gpu.local_ptr(sA), kA_raw)
-        kB_raw = tl.load(kv_row_base + qk_off + HALF_DV, cache_modifier=".ca")
-        tl.store(tle_gpu.local_ptr(sB), kB_raw)
-
-        kPE = tl.load(tle_gpu.local_ptr(sPE))
-        qk = tl.dot(q_pe, tl.trans(kPE))
-        kA = tl.load(tle_gpu.local_ptr(sA))
-        kB = tl.load(tle_gpu.local_ptr(sB))
-        qk = tl.dot(q0, tl.trans(kA), acc=qk)
-        qk = tl.dot(q1, tl.trans(kB), acc=qk)
-
-        qk = qk * sm_scale_log2e
-        local_max = tl.max(qk, axis=1)
-        new_max = tl.where(local_max > e_max + RESCALE_TOL, local_max, e_max)
-        re_scale = tl.exp2(e_max - new_max)
-        p = tl.exp2(qk - new_max[:, None])
-        e_sum = e_sum * re_scale + tl.sum(p, axis=1)
-        if tl.max(new_max - e_max) > 0.0:
-            acc0 = acc0 * re_scale[:, None]
-            acc1 = acc1 * re_scale[:, None]
-        e_max = new_max
-        p_bf16 = p.to(kA.dtype, fp_downcast_rounding="rtz")
-        acc0 = tl.dot(p_bf16, kA, acc=acc0)
-        acc1 = tl.dot(p_bf16, kB, acc=acc1)
-
-    # Tail tile: masked raw load so NaN-poisoned or unmapped tail rows are never read.
-    if rem > 0:
-        tok = kv_start + n_full * BLOCK_N
-        valid_n = offs_n < rem
-        page_id = tl.load(bt_base + tok // PAGE_SIZE)
-        row_start = page_id * PAGE_SIZE + (tok % PAGE_SIZE)
-        tail_row_ptr = Kv_cache + (row_start + offs_n[:, None]) * HEAD_DIM
-        tail_mask = valid_n[:, None]
-        k0_t = tl.load(tail_row_ptr + offs_half[None, :], mask=tail_mask, other=0.0)
-        k1_t = tl.load(
-            tail_row_ptr + (HALF_DV + offs_half)[None, :], mask=tail_mask, other=0.0
-        )
-        kpe_t = tl.load(
-            tail_row_ptr + (HEAD_DIM_V + offs_kpe)[None, :], mask=tail_mask, other=0.0
-        )
-        qk = tl.dot(q0, tl.trans(k0_t))
-        qk = tl.dot(q1, tl.trans(k1_t), acc=qk)
-        qk = tl.dot(q_pe, tl.trans(kpe_t), acc=qk)
-        qk = qk * sm_scale_log2e
-        qk = tl.where(valid_n[None, :], qk, float("-inf"))
-        local_max = tl.max(qk, axis=1)
-        new_max = tl.maximum(e_max, local_max)
-        re_scale = tl.exp2(e_max - new_max)
-        p = tl.exp2(qk - new_max[:, None])
-        e_sum = e_sum * re_scale + tl.sum(p, axis=1)
-        acc0 = acc0 * re_scale[:, None]
-        acc1 = acc1 * re_scale[:, None]
-        e_max = new_max
-        p_bf16 = p.to(k0_t.dtype, fp_downcast_rounding="rtz")
-        acc0 = tl.dot(p_bf16, k0_t, acc=acc0)
-        acc1 = tl.dot(p_bf16, k1_t, acc=acc1)
-
-    valid_rows = e_sum > 0.0
-    safe_sum = tl.where(valid_rows, e_sum, 1.0)
-    inv = (1.0 / safe_sum)[:, None]
-    oa_base = (
-        O_accum
-        + s_id * stride_oa_split
-        + b_id * stride_oa_b
-        + offs_h[:, None] * stride_oa_h
-    )
-    tl.store(
-        oa_base + offs_half[None, :],
-        (acc0 * inv).to(O_accum.dtype.element_ty),
-        mask=mask_h[:, None],
-    )
-    tl.store(
-        oa_base + (HALF_DV + offs_half)[None, :],
-        (acc1 * inv).to(O_accum.dtype.element_ty),
-        mask=mask_h[:, None],
-    )
-    if not OUT_DIRECT:
-        lse = tl.where(valid_rows, tl.log2(safe_sum) + e_max, float("-inf"))
-        tl.store(
-            LSE_accum + s_id * stride_lse_split + b_id * stride_lse_b + offs_h,
-            lse,
-            mask=mask_h,
-        )
-
-
-@triton.jit
-def flash_mla_splitk_attn_kernel(
-    Q,
-    Kv_cache,
-    Req_to_tokens,
-    B_seq_len,
-    O_accum,
-    LSE_accum,
-    sm_scale_log2e,
-    split_len,
-    stride_q_b,
-    stride_q_h,
-    stride_bt_b,
-    stride_oa_split,
-    stride_oa_b,
-    stride_oa_h,
-    stride_lse_split,
-    stride_lse_b,
-    head_num,
-    BLOCK_H: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    PAGE_SIZE: tl.constexpr,
-    HEAD_DIM_V: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
-    OUT_DIRECT: tl.constexpr,
-):
-    """Tier 2: stock pure-Triton rotated-prefetch split-KV kernel with safe tail."""
-    m_id = tl.program_id(0)
-    b_id = tl.program_id(1)
-    s_id = tl.program_id(2)
-
-    HALF_DV: tl.constexpr = HEAD_DIM_V // 2
-    ROPE_DIM: tl.constexpr = HEAD_DIM - HEAD_DIM_V
-    offs_h = m_id * BLOCK_H + tl.arange(0, BLOCK_H)
-    mask_h = offs_h < head_num
-
-    seq_len = tl.load(B_seq_len + b_id)
-    kv_start = s_id * split_len
-    kv_end = tl.minimum(kv_start + split_len, seq_len)
-    n_tok = tl.maximum(kv_end - kv_start, 0)
-    n_full = n_tok // BLOCK_N
-    rem = n_tok - n_full * BLOCK_N
-
-    offs_c = tl.arange(0, HALF_DV)
-    offs_kpe = tl.arange(0, ROPE_DIM)
-    offs_n = tl.arange(0, BLOCK_N)
-    c0 = tl.max_contiguous(tl.multiple_of(offs_c, 8), 8)[None, :]
-    c1 = tl.max_contiguous(tl.multiple_of(HALF_DV + offs_c, 8), 8)[None, :]
-    cp = tl.max_contiguous(tl.multiple_of(HEAD_DIM_V + offs_kpe, 8), 8)[None, :]
-
-    q_row = b_id * stride_q_b + offs_h[:, None] * stride_q_h
-    q0 = tl.load(Q + q_row + offs_c[None, :], mask=mask_h[:, None], other=0.0)
-    q1 = tl.load(
-        Q + q_row + (HALF_DV + offs_c)[None, :], mask=mask_h[:, None], other=0.0
-    )
-    q_pe = tl.load(
-        Q + q_row + (HEAD_DIM_V + offs_kpe)[None, :], mask=mask_h[:, None], other=0.0
-    )
-
-    e_max = tl.full([BLOCK_H], value=float("-inf"), dtype=tl.float32)
-    e_sum = tl.zeros([BLOCK_H], dtype=tl.float32)
-    acc0 = tl.zeros([BLOCK_H, HALF_DV], dtype=tl.float32)
-    acc1 = tl.zeros([BLOCK_H, HALF_DV], dtype=tl.float32)
-    bt_base = Req_to_tokens + b_id * stride_bt_b
-
-    # Software-rotated prefetch loop: overlap next-tile HBM loads (k_pe first)
-    # with the loop back-edge and avoid reloading page_id within a page.
-    if n_full > 0:
-        page_cur = tl.load(bt_base + kv_start // PAGE_SIZE)
-        r0 = page_cur * PAGE_SIZE + (kv_start % PAGE_SIZE)
-        rp0 = Kv_cache + (r0 + offs_n[:, None]) * HEAD_DIM
-        kp_cur = tl.load(rp0 + cp)
-        k0_cur = tl.load(rp0 + c0)
-        k1_cur = tl.load(rp0 + c1)
-        for tile in tl.range(0, n_full, num_stages=1):
-            qk = tl.dot(q0, tl.trans(k0_cur))
-            qk = tl.dot(q1, tl.trans(k1_cur), acc=qk)
-            qk = tl.dot(q_pe, tl.trans(kp_cur), acc=qk)
-            qk = qk * sm_scale_log2e
-
-            local_max = tl.max(qk, axis=1)
-            new_max = tl.maximum(e_max, local_max)
-            re_scale = tl.exp2(e_max - new_max)
-            p = tl.exp2(qk - new_max[:, None])
-            e_sum = e_sum * re_scale + tl.sum(p, axis=1)
-            acc0 = acc0 * re_scale[:, None]
-            acc1 = acc1 * re_scale[:, None]
-            e_max = new_max
-            p_bf16 = p.to(k0_cur.dtype, fp_downcast_rounding="rtz")
-            acc0 = tl.dot(p_bf16, k0_cur, acc=acc0)
-            acc1 = tl.dot(p_bf16, k1_cur, acc=acc1)
-
-            if tile + 1 < n_full:
-                tok_n = kv_start + (tile + 1) * BLOCK_N
-                if (tok_n % PAGE_SIZE) == 0:
-                    page_cur = tl.load(bt_base + tok_n // PAGE_SIZE)
-                rn = page_cur * PAGE_SIZE + (tok_n % PAGE_SIZE)
-                rpn = Kv_cache + (rn + offs_n[:, None]) * HEAD_DIM
-                kp_cur = tl.load(rpn + cp)
-                k0_cur = tl.load(rpn + c0)
-                k1_cur = tl.load(rpn + c1)
-
-    if rem > 0:
-        tok = kv_start + n_full * BLOCK_N
-        valid_n = offs_n < rem
-        page_id = tl.load(bt_base + tok // PAGE_SIZE)
-        row_start = page_id * PAGE_SIZE + (tok % PAGE_SIZE)
-        tail_row_ptr = Kv_cache + (row_start + offs_n[:, None]) * HEAD_DIM
-        tail_mask = valid_n[:, None]
-        k0 = tl.load(tail_row_ptr + c0, mask=tail_mask, other=0.0)
-        k1 = tl.load(tail_row_ptr + c1, mask=tail_mask, other=0.0)
-        k_pe = tl.load(tail_row_ptr + cp, mask=tail_mask, other=0.0)
-        qk = tl.dot(q0, tl.trans(k0))
-        qk = tl.dot(q1, tl.trans(k1), acc=qk)
-        qk = tl.dot(q_pe, tl.trans(k_pe), acc=qk)
-        qk = qk * sm_scale_log2e
-        qk = tl.where(valid_n[None, :], qk, float("-inf"))
-        local_max = tl.max(qk, axis=1)
-        new_max = tl.maximum(e_max, local_max)
-        re_scale = tl.exp2(e_max - new_max)
-        p = tl.exp2(qk - new_max[:, None])
-        e_sum = e_sum * re_scale + tl.sum(p, axis=1)
-        acc0 = acc0 * re_scale[:, None]
-        acc1 = acc1 * re_scale[:, None]
-        e_max = new_max
-        p_bf16 = p.to(k0.dtype, fp_downcast_rounding="rtz")
-        acc0 = tl.dot(p_bf16, k0, acc=acc0)
-        acc1 = tl.dot(p_bf16, k1, acc=acc1)
-
-    valid_rows = e_sum > 0.0
-    safe_sum = tl.where(valid_rows, e_sum, 1.0)
-    inv = (1.0 / safe_sum)[:, None]
-    oa_base = (
-        O_accum
-        + s_id * stride_oa_split
-        + b_id * stride_oa_b
-        + offs_h[:, None] * stride_oa_h
-    )
-    tl.store(
-        oa_base + offs_c[None, :],
-        (acc0 * inv).to(O_accum.dtype.element_ty),
-        mask=mask_h[:, None],
-    )
-    tl.store(
-        oa_base + (HALF_DV + offs_c)[None, :],
-        (acc1 * inv).to(O_accum.dtype.element_ty),
-        mask=mask_h[:, None],
-    )
-    if not OUT_DIRECT:
-        lse = tl.where(valid_rows, tl.log2(safe_sum) + e_max, float("-inf"))
-        tl.store(
-            LSE_accum + s_id * stride_lse_split + b_id * stride_lse_b + offs_h,
-            lse,
-            mask=mask_h,
-        )
+def _supports_raw(
+    q,
+    block_table,
+    blocked_k,
+    max_seqlen_pad,
+    block_size,
+    b,
+    s_q,
+    cache_seqlens,
+    h_q,
+    h_kv,
+    d,
+    dv,
+    causal,
+) -> bool:
+    if not (
+        _raw_main_kernel is not None
+        and causal is True
+        and s_q == 1
+        and h_kv == 1
+        and d == 576
+        and dv == 512
+        and b > 0
+        and h_q > 0
+        and max_seqlen_pad > 0
+        and block_size >= 64
+        and (block_size % 64) == 0
+        and q.dtype == torch.bfloat16
+        and blocked_k.dtype == q.dtype
+        and block_table.dtype == torch.int32
+        and cache_seqlens.dtype == torch.int32
+        and q.device.type == "cuda"
+        and blocked_k.device == q.device
+        and block_table.device == q.device
+        and cache_seqlens.device == q.device
+        and blocked_k.numel() < 2**31
+    ):
+        return False
+    if q.dim() == 4:
+        if tuple(q.shape) != (b, s_q, h_q, d):
+            return False
+    elif q.dim() == 3:
+        if tuple(q.shape) != (b * s_q, h_q, d):
+            return False
+    else:
+        return False
+    if block_table.dim() != 2 or block_table.shape[0] != b or block_table.shape[1] < 1:
+        return False
+    if cache_seqlens.dim() != 1 or cache_seqlens.shape[0] != b:
+        return False
+    return blocked_k.shape[-1] == d and blocked_k.shape[-2] == h_kv
 
 
 @triton.jit
@@ -645,84 +930,21 @@ def flash_mla_splitk_combine_kernel(
     )
 
 
-def _supports_hygon_splitk(
-    q: torch.Tensor,
-    block_table: torch.Tensor,
-    blocked_k: torch.Tensor,
-    max_seqlen_pad: int,
-    block_size: int,
-    b: int,
-    s_q: int,
-    cache_seqlens: torch.Tensor,
-    h_q: int,
-    h_kv: int,
-    d: int,
-    dv: int,
-    causal: bool,
-) -> bool:
-    half_dv = dv // 2
-    rope_dim = d - dv
-    if not (
-        causal is True
-        and s_q == 1
-        and b > 0
-        and h_q > 0
-        and h_kv == 1
-        and d > dv > 0
-        and (dv % 2) == 0
-        and half_dv >= 16
-        and (half_dv & (half_dv - 1)) == 0
-        and rope_dim >= 16
-        and (rope_dim & (rope_dim - 1)) == 0
-        and max_seqlen_pad > 0
-        and block_size >= _BLOCK_N
-        and (block_size % _BLOCK_N) == 0
-        and q.device.type == "cuda"
-        and blocked_k.device == q.device
-        and block_table.device == q.device
-        and cache_seqlens.device == q.device
-        and q.dtype in (torch.bfloat16, torch.float16)
-        and blocked_k.dtype == q.dtype
-        and blocked_k.numel() < 2**31
-    ):
-        return False
-    if (
-        q.dim() not in (3, 4)
-        or q.shape[0] != b
-        or q.shape[-2] != h_q
-        or q.shape[-1] != d
-    ):
-        return False
-    if q.dim() == 4 and q.shape[1] != s_q:
-        return False
-    if block_table.dim() != 2 or block_table.shape[0] != b or block_table.shape[1] < 1:
-        return False
-    if cache_seqlens.dim() != 1 or cache_seqlens.shape[0] != b:
-        return False
-    return blocked_k.shape[-1] == d
-
-
-def _launch_combine(
-    o_accum: torch.Tensor,
-    lse_accum: torch.Tensor,
-    b: int,
-    s_q: int,
-    h_q: int,
-    dv: int,
-    num_splits: int,
-) -> torch.Tensor:
+def _launch_combine(o_accum, lse_accum, b, s_q, h_q, dv, num_splits):
     if num_splits == 1:
         return o_accum.view([b, s_q, h_q, dv])
-
     if num_splits <= 3:
-        cbh = _COMBINE_BLOCK_H_SMALL
-        cbd = _COMBINE_BLOCK_D_SMALL
-        cnw = _COMBINE_WARPS_SMALL
+        cbh, cbd, cnw = (
+            _COMBINE_BLOCK_H_SMALL,
+            _COMBINE_BLOCK_D_SMALL,
+            _COMBINE_WARPS_SMALL,
+        )
     else:
-        cbh = _COMBINE_BLOCK_H_LARGE
-        cbd = _COMBINE_BLOCK_D_LARGE
-        cnw = _COMBINE_WARPS_LARGE
-
+        cbh, cbd, cnw = (
+            _COMBINE_BLOCK_H_LARGE,
+            _COMBINE_BLOCK_D_LARGE,
+            _COMBINE_WARPS_LARGE,
+        )
     o = torch.empty([b * s_q, h_q, dv], dtype=o_accum.dtype, device=o_accum.device)
     grid_combine = (b, triton.cdiv(h_q, cbh), triton.cdiv(dv, cbd))
     flash_mla_splitk_combine_kernel[grid_combine](
@@ -747,267 +969,66 @@ def _launch_combine(
     return o.view([b, s_q, h_q, dv])
 
 
-def _run_hygon_direct_lds(
-    q_flat: torch.Tensor,
-    kv_flat: torch.Tensor,
-    block_table_c: torch.Tensor,
-    cache_seqlens_c: torch.Tensor,
-    max_seqlen_pad: int,
-    block_size: int,
-    b: int,
-    s_q: int,
-    h_q: int,
-    d: int,
-    dv: int,
-    n_head_groups: int,
-    sm_scale_log2e: float,
-    opt_names: frozenset[str],
-    num_splits: int,
-    split_len: int,
-) -> torch.Tensor:
-    o_accum = torch.empty(
-        [num_splits, b, h_q, dv], dtype=q_flat.dtype, device=q_flat.device
-    )
-    if num_splits == 1:
-        lse_accum = torch.empty([1], dtype=torch.float32, device=q_flat.device)
-        stride_lse_split = 0
-        stride_lse_b = 0
-    else:
-        lse_accum = torch.empty(
-            [num_splits, b, h_q], dtype=torch.float32, device=q_flat.device
-        )
-        stride_lse_split = lse_accum.stride(0)
-        stride_lse_b = lse_accum.stride(1)
-
-    extra_opts = {}
-    if "kpack" in opt_names:
-        extra_opts["kpack"] = _KPACK
-    if "waves_per_eu" in opt_names:
-        extra_opts["waves_per_eu"] = 0
-
-    grid_attn = (n_head_groups, b, num_splits)
-    flash_mla_splitk_dlds_kernel[grid_attn](
-        q_flat,
-        kv_flat,
-        block_table_c,
-        cache_seqlens_c,
-        o_accum,
-        lse_accum,
-        sm_scale_log2e,
-        split_len,
-        q_flat.stride(0),
-        q_flat.stride(1),
-        block_table_c.stride(0),
-        o_accum.stride(0),
-        o_accum.stride(1),
-        o_accum.stride(2),
-        stride_lse_split,
-        stride_lse_b,
-        h_q,
-        BLOCK_H=_BLOCK_H,
-        BLOCK_N=_BLOCK_N,
-        PAGE_SIZE=block_size,
-        HEAD_DIM_V=dv,
-        HEAD_DIM=d,
-        RESCALE_TOL=_DLDS_RESCALE_TOL,
-        OUT_DIRECT=(num_splits == 1),
-        SW3_BASES=_SW3_256_BASES,
-        KPE_BASES=_KPE_64_BASES,
-        num_warps=_NUM_WARPS,
-        num_stages=_NUM_STAGES,
-        **extra_opts,
-    )
-    return _launch_combine(o_accum, lse_accum, b, s_q, h_q, dv, num_splits)
-
-
-def _run_hygon_bp2(
-    q_flat: torch.Tensor,
-    kv_flat: torch.Tensor,
-    block_table_c: torch.Tensor,
-    cache_seqlens_c: torch.Tensor,
-    max_seqlen_pad: int,
-    block_size: int,
-    b: int,
-    s_q: int,
-    h_q: int,
-    d: int,
-    dv: int,
-    n_head_groups: int,
-    sm_scale_log2e: float,
-    opt_names: frozenset[str],
-) -> torch.Tensor:
-    num_splits, split_len = _choose_num_splits(
-        n_head_groups,
-        b,
-        max_seqlen_pad,
-        block_size,
-        q_flat.device,
-        is_direct_lds=False,
-    )
-    o_accum = torch.empty(
-        [num_splits, b, h_q, dv], dtype=q_flat.dtype, device=q_flat.device
-    )
-    if num_splits == 1:
-        lse_accum = torch.empty([1], dtype=torch.float32, device=q_flat.device)
-        stride_lse_split = 0
-        stride_lse_b = 0
-    else:
-        lse_accum = torch.empty(
-            [num_splits, b, h_q], dtype=torch.float32, device=q_flat.device
-        )
-        stride_lse_split = lse_accum.stride(0)
-        stride_lse_b = lse_accum.stride(1)
-
-    extra_opts = {}
-    if "kpack" in opt_names:
-        extra_opts["kpack"] = _KPACK
-    if "waves_per_eu" in opt_names:
-        extra_opts["waves_per_eu"] = 1
-
-    grid_attn = (n_head_groups, b, num_splits)
-    flash_mla_splitk_attn_kernel[grid_attn](
-        q_flat,
-        kv_flat,
-        block_table_c,
-        cache_seqlens_c,
-        o_accum,
-        lse_accum,
-        sm_scale_log2e,
-        split_len,
-        q_flat.stride(0),
-        q_flat.stride(1),
-        block_table_c.stride(0),
-        o_accum.stride(0),
-        o_accum.stride(1),
-        o_accum.stride(2),
-        stride_lse_split,
-        stride_lse_b,
-        h_q,
-        BLOCK_H=_BLOCK_H,
-        BLOCK_N=_BLOCK_N,
-        PAGE_SIZE=block_size,
-        HEAD_DIM_V=dv,
-        HEAD_DIM=d,
-        OUT_DIRECT=(num_splits == 1),
-        num_warps=_NUM_WARPS,
-        num_stages=_NUM_STAGES,
-        **extra_opts,
-    )
-    return _launch_combine(o_accum, lse_accum, b, s_q, h_q, dv, num_splits)
-
-
-def _run_hygon_splitk(
-    q: torch.Tensor,
-    block_table: torch.Tensor,
-    blocked_k: torch.Tensor,
-    max_seqlen_pad: int,
-    block_size: int,
-    b: int,
-    s_q: int,
-    cache_seqlens: torch.Tensor,
-    h_q: int,
-    h_kv: int,
-    d: int,
-    dv: int,
-) -> torch.Tensor:
-    _ = h_kv
-    opt_names = _hcu_compile_option_names()
-    n_head_groups = triton.cdiv(h_q, _BLOCK_H)
-    sm_scale_log2e = (1.0 / math.sqrt(d)) * _LOG2E
-
+def _run_raw(
+    q,
+    block_table,
+    blocked_k,
+    max_seqlen_pad,
+    block_size,
+    b,
+    s_q,
+    cache_seqlens,
+    h_q,
+    d,
+    dv,
+):
     q_flat = q.contiguous().view([-1, h_q, d])
     kv_flat = blocked_k.contiguous().view([-1, d])
-    block_table_c = block_table.contiguous()
-    cache_seqlens_c = cache_seqlens.contiguous()
+    bt_c = block_table.contiguous()
+    lens_c = cache_seqlens.contiguous()
 
-    # Tier 1: pure public TLE direct-LDS over plain KV cache.
-    if _has_direct_lds_api() and d == 576 and dv == 512:
-        ns_dlds, split_len_dlds = _choose_num_splits(
-            n_head_groups,
-            b,
-            max_seqlen_pad,
-            block_size,
-            q.device,
-            is_direct_lds=True,
-        )
-        probe_key = (
-            _get_device_index(q.device),
-            q.dtype,
-            d,
-            dv,
-            block_size,
-            ns_dlds > 1,
-        )
-        cached = _DIRECT_LDS_PROBE_CACHE.get(probe_key)
-        if cached is True:
-            return _run_hygon_direct_lds(
-                q_flat,
-                kv_flat,
-                block_table_c,
-                cache_seqlens_c,
-                max_seqlen_pad,
-                block_size,
-                b,
-                s_q,
-                h_q,
-                d,
-                dv,
-                n_head_groups,
-                sm_scale_log2e,
-                opt_names,
-                ns_dlds,
-                split_len_dlds,
-            )
-        if cached is None and not _is_stream_capturing():
-            try:
-                out = _run_hygon_direct_lds(
-                    q_flat,
-                    kv_flat,
-                    block_table_c,
-                    cache_seqlens_c,
-                    max_seqlen_pad,
-                    block_size,
-                    b,
-                    s_q,
-                    h_q,
-                    d,
-                    dv,
-                    n_head_groups,
-                    sm_scale_log2e,
-                    opt_names,
-                    ns_dlds,
-                    split_len_dlds,
-                )
-            except Exception as exc:
-                if not _is_compile_or_api_error(exc):
-                    raise
-                logger.warning(
-                    "flash_mla: hygon direct-LDS path unavailable (%s); "
-                    "falling back to stock split-kv kernel",
-                    exc,
-                )
-                _DIRECT_LDS_PROBE_CACHE[probe_key] = False
-            else:
-                _DIRECT_LDS_PROBE_CACHE[probe_key] = True
-                return out
+    n_head_groups = triton.cdiv(h_q, _BLOCK_H)
+    num_splits, split_len = _choose_num_splits(
+        n_head_groups, b, max_seqlen_pad, block_size, q.device
+    )
 
-    # Tier 2: stock pure-Triton rotated-prefetch split-KV kernel.
-    return _run_hygon_bp2(
+    o_accum = torch.empty([num_splits, b, h_q, dv], dtype=q.dtype, device=q.device)
+    lse_accum = torch.empty([num_splits, b, h_q], dtype=torch.float32, device=q.device)
+    out = torch.empty([b * s_q, h_q, dv], dtype=q.dtype, device=q.device)
+    direct = 1 if num_splits == 1 else 0
+    o_ptr = out if direct else o_accum
+    so_b = out.stride(0) if direct else o_accum.stride(1)
+
+    sm_scale_log2e = (1.0 / math.sqrt(d)) * _LOG2E
+    _raw_main_kernel[(n_head_groups, b, num_splits)](
         q_flat,
         kv_flat,
-        block_table_c,
-        cache_seqlens_c,
-        max_seqlen_pad,
-        block_size,
-        b,
-        s_q,
+        bt_c,
+        lens_c,
+        o_ptr,
+        lse_accum,
+        sm_scale_log2e,
+        split_len,
         h_q,
         d,
         dv,
-        n_head_groups,
-        sm_scale_log2e,
-        opt_names,
+        block_size,
+        q_flat.stride(0),
+        q_flat.stride(1),
+        bt_c.stride(0),
+        o_accum.stride(0),
+        so_b,
+        dv,
+        lse_accum.stride(0),
+        lse_accum.stride(1),
+        num_splits,
+        direct,
+        num_warps=_NUM_WARPS,
+        num_stages=1,
     )
+    if direct:
+        return out.view([b, s_q, h_q, dv])
+    return _launch_combine(o_accum, lse_accum, b, s_q, h_q, dv, num_splits)
 
 
 def flash_mla(
@@ -1025,9 +1046,8 @@ def flash_mla(
     dv,
     causal,
 ):
-    """Hygon HCU MLA decode entry point with tiered split-KV and generic fallback."""
-    logger.debug("GEMS_HYGON FLASH_MLA")
-    if not _force_triton_flash_mla() and _supports_hygon_splitk(
+    """Hygon HCU MLA decode entry point."""
+    if not _force_triton_flash_mla() and _supports_raw(
         q,
         block_table,
         blocked_k,
@@ -1042,32 +1062,29 @@ def flash_mla(
         dv,
         causal,
     ):
-        try:
-            with torch_device_fn.device(q.device):
-                return _run_hygon_splitk(
-                    q,
-                    block_table,
-                    blocked_k,
-                    max_seqlen_pad,
-                    block_size,
-                    b,
-                    s_q,
-                    cache_seqlens,
-                    h_q,
-                    h_kv,
-                    d,
-                    dv,
-                )
-        except Exception as exc:
-            if not _is_compile_or_api_error(exc):
-                raise
-            logger.warning(
-                "flash_mla: hygon split-kv path unavailable (%s); "
-                "falling back to generic kernel",
-                exc,
-            )
+        with torch_device_fn.device(q.device):
+            if _is_gfx936(_get_device_index(q.device)):
+                try:
+                    return _run_raw(
+                        q,
+                        block_table,
+                        blocked_k,
+                        max_seqlen_pad,
+                        block_size,
+                        b,
+                        s_q,
+                        cache_seqlens,
+                        h_q,
+                        d,
+                        dv,
+                    )
+                except Exception as exc:
+                    if isinstance(exc, torch.OutOfMemoryError):
+                        raise
+                    logger.warning(
+                        "flash_mla TLE raw path failed, using generic: %s", exc
+                    )
 
-    # Tier 3: portable generic Triton implementation.
     return flash_mla_generic(
         q,
         block_table,
