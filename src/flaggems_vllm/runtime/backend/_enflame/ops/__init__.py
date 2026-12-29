@@ -307,6 +307,9 @@ from flaggems_vllm.runtime.backend._enflame.ops.geglu import dgeglu, geglu  # no
 from flaggems_vllm.runtime.backend._enflame.ops.gelu_and_mul import (  # noqa: E402
     gelu_and_mul,
 )
+from flaggems_vllm.runtime.backend._enflame.ops.gather_and_maybe_dequant_cache import (  # noqa: E402
+    gather_and_maybe_dequant_cache,
+)
 from flaggems_vllm.runtime.backend._enflame.ops.gather_block_tables import (  # noqa: E402
     gather_block_tables,
 )
@@ -867,6 +870,7 @@ __all__ = [
     "fused_sigmoid_gating_delta_rule_update",
     "fwht128_quant_fp8",
     "gate_sigmoid_mul",
+    "gather_and_maybe_dequant_cache",
     "gather_block_tables",
     "gather_conv_state",
     "gather_kda_state",
