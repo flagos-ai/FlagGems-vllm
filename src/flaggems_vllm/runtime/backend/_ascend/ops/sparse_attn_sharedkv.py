@@ -39,6 +39,7 @@ packing, so value magnitudes must stay inside the FP16 range for full accuracy.
 
 from __future__ import annotations
 
+import logging
 import math
 from functools import lru_cache
 from typing import Callable, Optional, Sequence
@@ -50,6 +51,8 @@ import triton.language as tl
 import triton.language.extra.cann.extension as cann_ext
 from triton.language.extra.cann import libdevice as cann_libdevice
 from triton.runtime.libentry import libentry
+
+logger = logging.getLogger(__name__)
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
 
@@ -9270,6 +9273,7 @@ def sparse_attn_sharedkv(
     In this path, omitted softmax_scale defaults to dim**-0.5; an explicit zero
     is a zero scale. Host sequence metadata cannot be combined with this path.
     """
+    logger.debug("GEMS_ASCEND SPARSE_ATTN_SHAREDKV")
     explicit_metadata = (request_ids, positions, ori_lengths, cmp_lengths, value_dim)
     if any(value is not None for value in explicit_metadata):
         if request_ids is None or positions is None or ori_lengths is None:

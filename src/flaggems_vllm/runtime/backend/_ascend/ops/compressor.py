@@ -39,6 +39,7 @@ The public API is kept unchanged from the source implementation.
 from __future__ import annotations
 
 import configparser
+import logging
 import os
 import re
 from dataclasses import dataclass
@@ -50,6 +51,8 @@ import torch
 import triton
 import triton.language as tl
 from triton.language.extra.cann import libdevice
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Ascend NPU hardware query helpers
@@ -3484,6 +3487,7 @@ def compressor(
     Device metadata remains live during graph replay; the caller owns cache and
     graph lifetimes. Existing positional arguments retain their legacy behavior.
     """
+    logger.debug("GEMS_ASCEND COMPRESSOR")
     explicit = (
         positions,
         slot_mapping,
