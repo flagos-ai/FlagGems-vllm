@@ -81,13 +81,13 @@ def _eager_ref(
     block_size = kv_cache.shape[1]
     for t in range(slot_mapping.numel()):
         slot = slot_mapping[t].item()
-        if slot < 0:
-            continue  # padded token: no rope, no cache write
         pos = positions[t].item()
         cos = cs[pos, :embed]
         sin = cs[pos, embed:]
         q_pe[t] = _eager_rope(q_pe[t].float(), cos, sin, is_neox).to(q_pe.dtype)
         k_pe[t] = _eager_rope(k_pe[t].float(), cos, sin, is_neox).to(k_pe.dtype)
+        if slot < 0:
+            continue  # DCP/padded token: RoPE is applied, cache store is skipped
         block = slot // block_size
         off = slot % block_size
         kv_cache[block, off, :rank] = kv_c[t]
@@ -229,7 +229,7 @@ def test_concat_and_cache_mla_rope_fused(
 
 @pytest.mark.concat_and_cache_mla_rope_fused
 @torch.inference_mode()
-def test_negative_slot_skips_rope_and_cache():
+def test_negative_slot_skips_cache_only():
     dtype = torch.bfloat16
     rank, rot_dim, heads, tokens = 512, 64, 4, 4
     torch.manual_seed(0)
@@ -240,9 +240,20 @@ def test_negative_slot_skips_rope_and_cache():
     positions = torch.arange(tokens, dtype=torch.long, device=device)
     slots = torch.tensor([3, -1, 6, 0], dtype=torch.long, device=device)
     cache = torch.full((3, 4, rank + rot_dim), -17, dtype=dtype, device=device)
-    q_orig = q_pe.clone()
-    k_orig = k_pe.clone()
+    ref_q = q_pe.clone()
+    ref_k = k_pe.clone()
+    ref_cache = cache.clone()
 
+    _eager_ref(
+        positions,
+        ref_q,
+        ref_k,
+        kv_c,
+        cos_sin_cache,
+        True,
+        slots,
+        ref_cache,
+    )
     flaggems_vllm.concat_and_cache_mla_rope_fused(
         positions,
         q_pe,
@@ -256,9 +267,16 @@ def test_negative_slot_skips_rope_and_cache():
         torch.ones((), device=device),
     )
 
-    # Token 1 has slot -1: neither its rope nor the cache may be touched.
-    utils.gems_assert_equal(q_pe[1], utils.to_reference(q_orig[1]))
-    utils.gems_assert_equal(k_pe[1], utils.to_reference(k_orig[1]))
+    # Token 1 has slot -1: Q/K still receive RoPE, but no cache entry is written.
+    utils.gems_assert_close(
+        q_pe, utils.to_reference(ref_q), dtype, atol=0.02, rtol=0.02
+    )
+    utils.gems_assert_close(
+        k_pe, utils.to_reference(ref_k), dtype, atol=0.02, rtol=0.02
+    )
+    utils.gems_assert_close(
+        cache, utils.to_reference(ref_cache), dtype, atol=0.02, rtol=0.02
+    )
     flat = cache.view(-1, rank + rot_dim)
     for slot in range(12):
         if slot not in (0, 3, 6):
@@ -606,3 +624,54 @@ def test_rejects_unsupported_kv_cache_dtype(kv_cache_dtype):
     inputs = _make_inputs(2, 4, 64, 512, 4, 2, torch.bfloat16, True, 0, device)
     with pytest.raises(ValueError, match="Unsupported kv_cache_dtype"):
         _call_fused(inputs, kv_cache_dtype=kv_cache_dtype)
+
+
+@pytest.mark.concat_and_cache_mla_rope_fused
+@pytest.mark.parametrize(
+    ("kv_cache_dtype", "dtype"),
+    [("float16", torch.float16), ("bfloat16", torch.bfloat16)],
+)
+@torch.inference_mode()
+def test_explicit_unquantized_kv_cache_dtype(kv_cache_dtype, dtype):
+    inputs = _make_inputs(4, 4, 64, 512, 4, 2, dtype, True, 0, device)
+    positions, q_pe, k_pe, kv_c, cos_sin_cache, slots, cache, scale = inputs
+    ref_q = q_pe.clone()
+    ref_k = k_pe.clone()
+    ref_cache = cache.clone()
+
+    if _HAS_VLLM_FUSED:
+        torch.ops._C_cache_ops.concat_and_cache_mla_rope_fused(
+            positions,
+            ref_q,
+            ref_k,
+            kv_c,
+            cos_sin_cache,
+            True,
+            slots,
+            ref_cache,
+            kv_cache_dtype,
+            scale,
+        )
+    else:
+        _eager_ref(
+            positions,
+            ref_q,
+            ref_k,
+            kv_c,
+            cos_sin_cache,
+            True,
+            slots,
+            ref_cache,
+        )
+
+    _call_fused(inputs, kv_cache_dtype=kv_cache_dtype)
+
+    utils.gems_assert_close(
+        q_pe, utils.to_reference(ref_q), dtype, atol=0.02, rtol=0.02
+    )
+    utils.gems_assert_close(
+        k_pe, utils.to_reference(ref_k), dtype, atol=0.02, rtol=0.02
+    )
+    utils.gems_assert_close(
+        cache, utils.to_reference(ref_cache), dtype, atol=0.02, rtol=0.02
+    )

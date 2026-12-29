@@ -143,9 +143,8 @@ def concat_and_cache_mla_rope_fused_kernel(
 ):
     token_idx = tl.program_id(0)
     slot_idx = tl.load(slot_mapping_ptr + token_idx)
-    # Skip padded tokens
-    if slot_idx < 0:
-        return
+    # DCP/padded tokens still apply RoPE; only their cache store is skipped.
+    store_kv = slot_idx >= 0
 
     pos = tl.load(positions_ptr + token_idx)
     embed_dim = rot_dim // 2
@@ -206,6 +205,9 @@ def concat_and_cache_mla_rope_fused_kernel(
     ky_out = ky_dst.to(k_pe_ptr.dtype.element_ty)
     tl.store(k_base + x_off, kx_out, mask=pair_mask)
     tl.store(k_base + y_off, ky_out, mask=pair_mask)
+
+    if not store_kv:
+        return
 
     # ---- Paged cache position ----
     block_id = slot_idx // block_size
@@ -305,8 +307,11 @@ def concat_and_cache_mla_rope_fused(
     if not cos_sin_cache.is_contiguous():
         raise ValueError("cos_sin_cache must be contiguous")
 
+    is_auto = kv_cache_dtype in ("auto", "float16", "bfloat16")
     kv_dtype_map = {
         "auto": FP8_KV_CACHE_DATA_TYPE_AUTO,
+        "float16": FP8_KV_CACHE_DATA_TYPE_AUTO,
+        "bfloat16": FP8_KV_CACHE_DATA_TYPE_AUTO,
         "fp8": FP8_KV_CACHE_DATA_TYPE_FP8E4M3,
         "fp8_e4m3": FP8_KV_CACHE_DATA_TYPE_FP8E4M3,
         "fp8_ds_mla": FP8_KV_CACHE_DATA_TYPE_FP8E4M3,
@@ -316,10 +321,10 @@ def concat_and_cache_mla_rope_fused(
     if kv_dtype is None:
         raise ValueError(f"Unsupported kv_cache_dtype: {kv_cache_dtype}")
     kv_dtype = int(kv_dtype)
-    if kv_cache_dtype != "auto" and kv_cache.dtype != torch.uint8:
+    if not is_auto and kv_cache.dtype != torch.uint8:
         raise ValueError("For FP8 kv_cache must be uint8 dtype")
-    if kv_cache_dtype == "auto" and kv_cache.dtype != kv_c.dtype:
-        raise ValueError("For auto mode kv_cache must match input dtype")
+    if is_auto and kv_cache.dtype != kv_c.dtype:
+        raise ValueError("For unquantized mode kv_cache must match input dtype")
     if kv_cache_scale.numel() != 1:
         raise ValueError("kv_cache_scale must be scalar")
     if kv_cache_scale.dtype != torch.float32:
