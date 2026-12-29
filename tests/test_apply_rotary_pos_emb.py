@@ -23,9 +23,41 @@ import flaggems_vllm
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
-from .rope_reference import vllm_apply_rotary_pos_emb as _torch_apply_rotary_pos_emb
 
 random.seed(time.time() // 100)
+
+
+def _torch_apply_rotary_pos_emb(
+    q, k, cos, sin, position_ids=None, rotary_interleaved=False
+):
+    # Adapted from vLLM's ApplyRotaryEmb.forward_static (Apache-2.0).
+    # Keep the accuracy reference usable without vLLM or a vendor extension.
+    if position_ids is None:
+        seq_len = q.size(-3)
+        cos, sin = cos[:seq_len], sin[:seq_len]
+    else:
+        cos, sin = cos[position_ids], sin[position_ids]
+
+    cos = cos.unsqueeze(-2).float()
+    sin = sin.unsqueeze(-2).float()
+
+    def rotate(x):
+        dtype = x.dtype
+        x = x.float()
+        if rotary_interleaved:
+            x1, x2 = x[..., ::2], x[..., 1::2]
+        else:
+            x1, x2 = x.chunk(2, dim=-1)
+
+        out1 = x1 * cos - x2 * sin
+        out2 = x2 * cos + x1 * sin
+        if rotary_interleaved:
+            out = torch.stack((out1, out2), dim=-1).flatten(-2)
+        else:
+            out = torch.cat((out1, out2), dim=-1)
+        return out.to(dtype)
+
+    return rotate(q), rotate(k)
 
 
 def _get_rope_cos_sin(max_seq_len, dim, dtype, base=10000, device=flaggems_vllm.device):
