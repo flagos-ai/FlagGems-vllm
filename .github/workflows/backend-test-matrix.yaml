@@ -58,4 +58,5 @@ jobs:
       pr_id: ${{ inputs.pr_id }}
       test_script: ${{ matrix.test_script }}
       timeout_minutes: ${{ matrix.timeout_minutes }}
+      uv_refresh: ${{ matrix.uv_refresh }}
       observe_only: ${{ matrix.observe_only }}
