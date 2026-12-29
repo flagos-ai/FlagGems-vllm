@@ -21,6 +21,8 @@
 ops:
 - id: attn_res
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: bf16_sparse_attn_decode
+  description: Hygon drop-in replacement for vllm_hcu deepseek_v4_bf16_cache.bf16_sparse_attn_decode (vllm-plugin-das), exported for the tests and benchmark; pending registration in conf/operators.yaml.
 - id: bmm_w8a8_int8
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: build_compressor_metadata
@@ -47,6 +49,8 @@ ops:
   description: Hygon two-stage C128 compress_norm_rope_store entry matching the vLLM-DAS signature, exported for the tests and benchmark; pending registration in conf/operators.yaml.
 - id: compressor_prepared
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: compute_global_topk_ragged_indices_and_indptr
+  description: Hygon helper packing global compressed top-k slots into CSR ragged buffers, exported for the tests and benchmark; pending registration in conf/operators.yaml.
 - id: concat_mla_q
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: concat_query
@@ -65,6 +69,8 @@ ops:
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: deepseek_v4_compressor
   description: Hygon end-to-end fused DeepSeek-V4 compressor aligned with vLLM-DAS, exported for the tests and benchmark; pending registration in conf/operators.yaml.
+- id: deepseek_v4_sparse_attn_prefill
+  description: Hygon end-to-end fused paged sparse-attention prefill for DeepSeek-V4, exported for the tests and benchmark; pending registration in conf/operators.yaml.
 - id: flash_attention_fwd
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: flash_attn_varlen_func_w8a8_fp8
@@ -101,6 +107,8 @@ ops:
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: gated_delta_rule_decode_w8a16_fp8
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: gather_bf16_k_cache
+  description: Hygon helper gathering the tail of each paged BF16/FP16 sequence, exported for the tests and benchmark; pending registration in conf/operators.yaml.
 - id: gather_rows
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: gather_state_rows
@@ -233,6 +241,10 @@ ops:
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: recurrent_kda
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: rocm_sparse_attn_decode
+  description: Hygon drop-in replacement for vllm.models.deepseek_v4.amd.rocm.rocm_sparse_attn_decode, exported for the tests and benchmark; pending registration in conf/operators.yaml.
+- id: rocm_sparse_attn_prefill
+  description: Hygon drop-in replacement for vllm.models.deepseek_v4.amd.rocm.rocm_sparse_attn_prefill, exported for the tests and benchmark; pending registration in conf/operators.yaml.
 - id: router_gemm
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: safe_kda_gate
