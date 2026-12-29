@@ -82,7 +82,7 @@ def _paired_rope_kernel(
     _rope_half_heads(K + row * ks, OK + row * oks, kh, okh, cos, sin, K_HEADS)
 
 
-def try_paired_rope(q, k, cos, sin, position_ids, *, max_fp32_tokens):
+def try_paired_rope(q, k, cos, sin, position_ids, *, max_fp32_tokens, num_warps=None):
     """Return None for inputs that need the generic checks or head loop."""
     if not (
         q.ndim in (3, 4)
@@ -121,8 +121,9 @@ def try_paired_rope(q, k, cos, sin, position_ids, *, max_fp32_tokens):
     oq, ok = torch.empty_like(q_flat), torch.empty_like(k_flat)
     if oq.stride(-1) != 1 or ok.stride(-1) != 1:
         return None
-    warps = _head_loop_warps(tokens, 64)
-    options = {} if warps is None else {"num_warps": warps}
+    if num_warps is None:
+        num_warps = _head_loop_warps(tokens, 64)
+    options = {} if num_warps is None else {"num_warps": num_warps}
     with torch_device_fn.device(q.device):
         _paired_rope_kernel[(tokens,)](
             q_flat,
