@@ -326,7 +326,11 @@ def _capture_musa_graph(call, stream, calls=1):
         6,
         7,
         9,
+        10,
+        11,
         17,
+        20,
+        21,
         63,
         65,
         129,
@@ -348,6 +352,7 @@ def test_megamhc_musa_matrix(tokens, pytestconfig):
     device = _require_mp31()
     if pytestconfig.getoption("--quick", default=False) and tokens not in (
         *CORE_TOKENS,
+        16,
         5761,
     ):
         pytest.skip("use the core MegaMHC matrix in quick mode")
@@ -470,7 +475,13 @@ def test_megamhc_musa_single_kernel(tokens):
         (8, None, True),
         (8, "0", None),
         (8, "1", None),
-        (9, None, False),
+        (9, None, True),
+        (10, None, True),
+        (10, "0", None),
+        (11, None, True),
+        (20, None, True),
+        (20, "1", None),
+        (21, None, False),
         (512, None, False),
         (512, "1", False),
         (513, None, True),
@@ -487,6 +498,8 @@ def test_megamhc_musa_llc_option(monkeypatch, tokens, override, expected):
     inputs = _make_inputs(tokens, _require_mp31())
     from triton.runtime import JITFunction
 
+    properties = SimpleNamespace(major=3, minor=1, multi_processor_count=60)
+    monkeypatch.setattr(torch.musa, "get_device_properties", lambda device: properties)
     key = "TRITON_MUSA_ENABLE_LLC_OPT"
     if override is None:
         monkeypatch.delenv(key, raising=False)
@@ -501,6 +514,23 @@ def test_megamhc_musa_llc_option(monkeypatch, tokens, override, expected):
     else:
         assert warmup.call_args.kwargs["enable_llc_opt"] is expected
     assert os.environ.get(key) == override
+
+
+@pytest.mark.parametrize(
+    ("sms", "grid"),
+    [(29, (128,)), (30, (1, 10, 3)), (59, (1, 10, 3)), (60, (1, 10, 6))],
+)
+def test_megamhc_musa_vector_wave(monkeypatch, sms, grid):
+    inputs = _make_inputs(10, _require_mp31())
+    from triton.runtime import JITFunction
+
+    properties = SimpleNamespace(major=3, minor=1, multi_processor_count=sms)
+    monkeypatch.setattr(torch.musa, "get_device_properties", lambda device: properties)
+    warmup = Mock()
+    monkeypatch.setattr(JITFunction, "warmup", warmup)
+    flaggems_vllm.create_mega_mhc_context(*inputs.values())
+    warmup.assert_called_once()
+    assert warmup.call_args.kwargs["grid"] == grid
 
 
 @pytest.mark.parametrize(

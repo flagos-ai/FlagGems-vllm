@@ -211,12 +211,26 @@ def _megamhc_kernel(
     tl.static_assert(4096 % (SPLITS * K) == 0)
     pid = tl.program_id(0)
     tile = pid // SPLITS
+    split = pid % SPLITS
+    if SPLITS <= 8 and GROUP > 1:
+        # Adjacent tiles reuse the same weight panel. Interleave complete
+        # pairs and leave an unpaired final tile in its original order.
+        # The single-stream path needs its registers for weight prefetch.
+        pair = pid // (2 * SPLITS)
+        if pair < tl.num_programs(0) // (2 * SPLITS):
+            tile = pair * 2 + pid % 2
+            split = (pid // 2) % SPLITS
     if WIDE:
         # A residual row spans 16384 elements. Widen before offset arithmetic.
         tile = tile.to(tl.int64)
-    split = pid % SPLITS
     rows = tile * M + tl.arange(0, M)
-    src = rows if FULL else tl.minimum(rows, tokens - 1)
+    if FULL:
+        src = rows
+    elif SPLITS == 128:
+        # For a single tile, use a fixed valid row for masked lanes.
+        src = tl.where(rows < tokens, rows, 0)
+    else:
+        src = tl.minimum(rows, tokens - 1)
     heads = tl.arange(0, 32)
     # For longer projections the weight-major dot gives a better SQMMA
     # schedule. Restore the row-major layout once before publishing.
@@ -412,7 +426,9 @@ def _small_kernel(
     r3 = tl.load(R + t * 16384 + 12288 + h).to(tl.float32)
     acc = tl.zeros((HEADS, K), tl.float32)
     ssq = tl.zeros((K,), tl.float32)
-    for j in tl.static_range(4):
+    # Keep the loop rolled. Unrolling all four weight loads spills registers
+    # when a single CTA projects eight heads.
+    for j in range(4):
         q = x * tl.load(Post + t * 4 + j)
         q += r0 * tl.load(Comb + t * 16 + j)
         q += r1 * tl.load(Comb + t * 16 + 4 + j)
@@ -579,18 +595,25 @@ def create_mega_mhc_context(
         stream = torch.musa.current_stream(device).musa_stream
         # MP31 schedules measured offline. Split count determines scratch shape and
         # synchronization, so freeze it before capture and skip runtime tuning.
-        if tokens <= 8:
+        # HEADS must be a power of two dividing both 8 and 16.
+        if tokens <= 2:
+            splits, heads = 2, 1
+        else:
+            splits, heads = 1, 2 if tokens <= 4 else 4
+        use_vector = tokens <= 8
+        if 8 < tokens <= 32:
+            # One 32-warp CTA fits per SM. Double the heads per CTA when
+            # six blocks per token no longer fit in one wave.
+            sms = torch.musa.get_device_properties(device).multi_processor_count
+            heads = 4 if tokens * (_HEADS // 4) <= sms else 8
+            use_vector = tokens * (_HEADS // heads) <= sms
+        if use_vector:
             warps = 32
-            # HEADS must be a power of two dividing both 8 and 16.
-            if tokens <= 2:
-                splits, heads = 2, 1
-            else:
-                splits, heads = 1, 2 if tokens <= 4 else 4
             scratch = (
                 torch.empty((tokens, splits, 32), dtype=torch.float32, device=device),
                 torch.zeros((tokens, 2), dtype=torch.int32, device=device),
             )
-            grid = (splits, tokens, 24 // heads)
+            grid = (splits, tokens, _HEADS // heads)
             kernel = _small_kernel
             args = (splits, heads)
         else:
@@ -631,7 +654,7 @@ def create_mega_mhc_context(
         # The vector kernel and long grouped projections benefit from LLC
         # scheduling. Keep it off only for the short tiled projections.
         options = dict(num_warps=warps, num_stages=1)
-        if 8 < tokens <= 512:
+        if not use_vector and tokens <= 512:
             options["enable_llc_opt"] = False
         elif "TRITON_MUSA_ENABLE_LLC_OPT" not in os.environ:
             options["enable_llc_opt"] = True
