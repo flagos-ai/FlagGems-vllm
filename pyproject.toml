@@ -19,7 +19,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flaggems_vllm"
-version = "0.3.0-dev1"
+version = "0.3.0rc1"
 description = "FlagGems-vllm is a deep neural network function library written in Triton."
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.8.0"
@@ -175,8 +175,9 @@ where = ["src"]
 "flaggems_vllm.flagtune.offline.contracts" = ["configs/*.yaml"]
 "flaggems_vllm" = ["backends.yaml"]
 "flaggems_vllm.runtime" = ["*/**/*.yaml"]
+"flaggems_vllm.runtime.backend._metax.mega.megagate" = ["launcher.cpp"]
 "flaggems_vllm.runtime.backend._ascend.mega.megamoe" = ["*.cpp", "*.h"]
-"flaggems_vllm.runtime.backend._ascend.ops" = ["per_token_quant_int8.cpp"]
+"flaggems_vllm.runtime.backend._ascend.ops" = ["*.cpp"]
 "flaggems_vllm.runtime.backend._nvidia.hopper.mega.megamoe" = ["*.cu"]
 "flaggems_vllm.runtime.backend._ascend.ops.flash_attention_bsnd" = ["kernels/*.cpp"]
 "flaggems_vllm.runtime.backend._thead.ops._sailshmem" = ["*.cpp", "*.cu"]

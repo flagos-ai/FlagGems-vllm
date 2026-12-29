@@ -50,16 +50,18 @@ KDA_SHAPES = (
     (1, 512, 8, 128, 128),
 )
 
-# Ascend 910B rows for the plain and cumulative-gated forward benchmarks.
-# Besides the production K=V=64 tiles, keep one K=V=128 tile so both head
-# dimensions are covered.  The other KDA rows stay available to platforms whose
-# vLLM baseline can benchmark them reliably.
+# Ascend 910B rows for the plain, cumulative-gated and fused-gate forward
+# benchmarks.  Compare against the Huawei vLLM-Ascend implementation that runs
+# on this NPU, on large prefills where both baselines produce finite outputs;
+# the 64/256-token and K=V=128, T=512 tiny rows are intentionally omitted there.
 _ASCEND_FWD_CUMG_SHAPES = (
     (1, 8192, 8, 64, 64),
+    (1, 16384, 8, 64, 64),
     (1, 4096, 8, 64, 64),
     (1, 2048, 8, 64, 64),
-    (1, 256, 8, 64, 64),
-    (1, 512, 8, 128, 128),
+    (1, 8192, 32, 64, 64),
+    (1, 4096, 8, 128, 128),
+    (1, 8192, 8, 128, 128),
 )
 
 
@@ -158,6 +160,188 @@ class _VllmKdaNamespace:
 _HAS_VLLM_KDA = None
 
 
+class _AscendVllmKda:
+    """Expose vLLM-Ascend's KDA path with vLLM's cross-vendor spellings.
+
+    On Ascend the generic vLLM FLA modules either do not apply or cannot emit
+    kernel details with torch_npu's profiler.  The shipped Huawei path lives in
+    ``vllm_ascend.ops.triton.kda``.  Keep this adapter in the benchmark so the
+    Ascend rows are compared with the implementation that actually serves the
+    model on NPU, rather than with the H100 latency ruler in ``base.py``.
+    """
+
+    def __init__(self):
+        import vllm_ascend.ops.triton.kda.kda as va
+
+        self._va = va
+
+    def __repr__(self):
+        return "<vllm-ascend KDA from vllm_ascend.ops.triton.kda.kda>"
+
+    def get(self, name, default=None):
+        return getattr(self, name, default)
+
+    def chunk_kda_fwd(
+        self,
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale,
+        initial_state,
+        output_final_state,
+        cu_seqlens=None,
+    ):
+        return self._va.chunk_kda(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=True,
+            cu_seqlens=cu_seqlens,
+        )
+
+    chunk_kda = chunk_kda_fwd
+
+    def _chunk_kda_fwd_with_cumulative_g(
+        self,
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale,
+        initial_state,
+        output_final_state,
+        cu_seqlens=None,
+        chunk_size=OFFICIAL_CHUNK,
+    ):
+        """Huawei's chunk-KDA core with the caller's cumulative gate.
+
+        ``vllm_ascend``'s public ``chunk_kda`` always runs
+        ``chunk_local_cumsum`` first.  This entry point receives the already
+        cumulative, log2-scaled gate, so mirror the remaining calls from
+        ``vllm_ascend.ops.triton.kda.kda.chunk_kda_fwd`` without repeating the
+        cumsum.  The normalisation, intra-chunk matrices, triangular solve,
+        state scan and output are all Huawei's own Triton kernels.
+        """
+        va = self._va
+        if cu_seqlens is not None:
+            raise NotImplementedError("dense benchmark rows only")
+        if chunk_size != OFFICIAL_CHUNK:
+            raise ValueError(f"vLLM-Ascend uses {OFFICIAL_CHUNK}-token chunks")
+        q = va.l2norm_fwd(q.contiguous(), use_tiled_kernel=True)
+        k = va.l2norm_fwd(k.contiguous(), use_tiled_kernel=True)
+        v = v.contiguous()
+        beta = beta.contiguous()
+        g = g.contiguous()
+        initial_state = initial_state.contiguous()
+        a, aqk = va.chunk_kda_scaled_dot_kkt_fwd(
+            q=q,
+            k=k,
+            gk=g,
+            beta=beta,
+            scale=scale,
+            cu_seqlens=None,
+            chunk_indices=None,
+            chunk_size=va.FLA_CHUNK_SIZE,
+            output_dtype=torch.float32,
+        )
+        a = va.solve_tril_kda(
+            A=a,
+            cu_seqlens=None,
+            chunk_indices=None,
+            output_dtype=k.dtype,
+        )
+        w, u, _, kg = va.recompute_w_u_fwd(
+            k=k,
+            v=v,
+            beta=beta,
+            A=a,
+            gk=g,
+            cu_seqlens=None,
+            chunk_indices=None,
+        )
+        h, v_new, final_state = va.chunk_gated_delta_rule_fwd_h_kda(
+            k=kg,
+            w=w,
+            u=u,
+            gk=g,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=None,
+            chunk_indices=None,
+            chunk_offsets=None,
+        )
+        o = va.chunk_gla_fwd_o_gk(
+            q=q,
+            v=v_new,
+            g=g,
+            A=aqk,
+            h=h,
+            o=v,
+            scale=scale,
+            cu_seqlens=None,
+            chunk_indices=None,
+            chunk_size=va.FLA_CHUNK_SIZE,
+        )
+        return o, final_state
+
+    chunk_kda_fwd_with_cumulative_g = _chunk_kda_fwd_with_cumulative_g
+
+    def chunk_kda_with_fused_gate_fwd(
+        self,
+        q,
+        k,
+        v,
+        raw_g,
+        raw_beta,
+        a_log,
+        g_bias,
+        scale,
+        initial_state,
+        output_final_state,
+        cu_seqlens=None,
+        lower_bound=-5.0,
+    ):
+        # vLLM-Ascend's fused-gate entry expands the bounded gate on the host
+        # and expects the caller to have applied the beta sigmoid.
+        return self._va.chunk_kda_with_fused_gate(
+            q=q,
+            k=k,
+            v=v,
+            raw_g=raw_g,
+            beta=torch.sigmoid(raw_beta),
+            A_log=a_log,
+            g_bias=g_bias,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=True,
+            cu_seqlens=cu_seqlens,
+            safe_gate=True,
+            lower_bound=lower_bound,
+        )
+
+    def fused_kda_gate(self, g, A, head_k_dim, g_bias=None, beta=1.0, threshold=20.0):
+        return self._va.fused_kda_gate(
+            g, A, head_k_dim, g_bias=g_bias, beta=beta, threshold=threshold
+        )
+
+    def _fused_kda_gate_beta(self, g, raw_beta, a_log, g_bias=None, lower_bound=-5.0):
+        # The Triton fallback has separate bounded-gate and beta primitives;
+        # this is the pair a model layer executes on this Huawei stack.
+        gate = self._va.apply_kda_gate(
+            g, a_log, g_bias, safe_gate=True, lower_bound=lower_bound
+        )
+        return gate, torch.sigmoid(raw_beta)
+
+
 def _vllm_kda():
     required = (
         "chunk_kda_fwd",
@@ -168,6 +352,19 @@ def _vllm_kda():
         "fused_kda_gate",
         "_fused_kda_gate_beta",
     )
+    global _HAS_VLLM_KDA
+    if base.vendor_name == "ascend":
+        try:
+            kda = _AscendVllmKda()
+        except Exception as exc:  # noqa: BLE001
+            print(
+                "chunk_kda benchmark: vLLM-Ascend KDA import failed "
+                f"({type(exc).__name__}: {exc}); recording FlagGems latency only"
+            )
+            _HAS_VLLM_KDA = False
+            return None
+        _HAS_VLLM_KDA = True
+        return kda
     found = []
     seen = []
     errors = []
@@ -186,7 +383,6 @@ def _vllm_kda():
             seen.append(candidate)
             if any(hasattr(module, attr) for attr in required):
                 found.append(module)
-    global _HAS_VLLM_KDA
     _HAS_VLLM_KDA = bool(found)
     if found:
         return _VllmKdaNamespace(found)
@@ -255,12 +451,7 @@ def _reference(fn):
     the reference up front for devices whose vLLM baseline cannot run at all.
     """
 
-    if GEMS_ONLY or base.vendor_name == "ascend":
-        # On Ascend 910B the vLLM 0.32 reference fails in its Triton
-        # autotuner (torch_npu Event error 507000) and leaves the profiler
-        # unable to emit kernel_details.csv for FlagGems.  Time FlagGems
-        # directly and use the existing cross-vendor baseline ruler instead;
-        # a contaminated profiler otherwise records a false zero latency.
+    if GEMS_ONLY:
         return None
     return fn
 
@@ -438,6 +629,8 @@ class CumulativeBenchmark(KdaBenchmark):
 
 
 class FusedGateBenchmark(KdaBenchmark):
+    _ascend_shapes = _ASCEND_FWD_CUMG_SHAPES
+
     def get_input_iter(self, dtype):
         for shape in self.shapes:
             q, k, v, _, _ = _chunk_inputs(shape, dtype, self.device)

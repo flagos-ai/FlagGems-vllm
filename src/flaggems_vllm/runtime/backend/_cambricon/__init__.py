@@ -25,3 +25,12 @@ vendor_info = VendorDescriptor(
 CUSTOMIZED_UNUSED_OPS = ()
 
 __all__ = ["*"]
+
+
+def __getattr__(name):
+    # Vendor discovery imports every descriptor, including on non-MLU hosts.
+    if name == "TOTAL_CORE_NUM":
+        from flag_gems.runtime.backend._cambricon.utils import TOTAL_CORE_NUM
+
+        return TOTAL_CORE_NUM
+    raise AttributeError(name)

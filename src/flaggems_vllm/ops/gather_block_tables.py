@@ -23,6 +23,7 @@ source/destination block-table base pointers and row strides, the per-group
 
 from __future__ import annotations
 
+import logging
 import operator
 
 import torch
@@ -31,6 +32,8 @@ import triton.language as tl
 
 from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry, libtuner
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -192,54 +195,23 @@ if _FAST_LAUNCH:
     _gather_block_tables_kernel = _CompiledLauncher(_gather_block_tables_kernel)
 
 
-def gather_block_tables(
-    idx_mapping: torch.Tensor,
-    src_block_table_ptrs: torch.Tensor,
-    dst_block_table_ptrs: torch.Tensor,
-    block_table_strides: torch.Tensor,
-    num_blocks: torch.Tensor,
-    num_reqs_padded: int,
-    sliding_window_reach: torch.Tensor,
-    block_sizes: torch.Tensor,
-    num_computed_tokens: torch.Tensor | None = None,
-    max_num_blocks_hint: int = 0,
-    has_sliding_window_groups: bool = True,
-) -> None:
-    """Gather block-table rows for a batch into destination tables.
+def _validate_gather_block_tables_inputs(
+    idx_mapping,
+    src_block_table_ptrs,
+    dst_block_table_ptrs,
+    block_table_strides,
+    num_blocks,
+    num_reqs_padded,
+    sliding_window_reach,
+    block_sizes,
+    num_computed_tokens,
+    max_num_blocks_hint,
+):
+    """Validate gather_block_tables inputs and normalize scalar arguments.
 
-    Args:
-        idx_mapping: 1D int32/int64 ``[num_reqs]`` accelerator tensor mapping
-            each batch row to its request-state (block-table) row.
-        src_block_table_ptrs: uint64 ``[num_groups]`` device tensor holding the
-            base device pointers of the source block tables (one per KV-cache
-            group).
-        dst_block_table_ptrs: uint64 ``[num_groups]`` device tensor holding the
-            base device pointers of the destination block tables.
-        block_table_strides: int64 ``[num_groups]`` device tensor of per-group
-            row strides. vLLM uses the row stride as ``max_num_blocks`` for
-            each group.
-        num_blocks: int32 ``[num_groups, max_num_reqs]`` device tensor of
-            written block counts per request slot and group.
-        num_reqs_padded: non-negative number of output rows to process. Rows
-            at or above ``idx_mapping.shape[0]`` are zeroed.
-        sliding_window_reach: int32 ``[num_groups]`` device tensor of tokens
-            below the first scheduled position that attention may read (0
-            disables masking for the group).
-        block_sizes: int32 ``[num_groups]`` device tensor of KV cache block
-            sizes.
-        num_computed_tokens: optional int32 ``[max_num_reqs]`` device tensor
-            indexed by request-state slot. When provided, sliding-window
-            groups null leading blocks wholly below the window.
-        max_num_blocks_hint: host-side maximum row width across groups, used
-            as part of the autotune key (the kernel itself reads per-group
-            strides from ``block_table_strides``).
-        has_sliding_window_groups: whether any group uses sliding-window
-            masking. When false, ``num_computed_tokens`` is ignored and the
-            masking branch is not compiled (matching vLLM's
-            ``mask_sliding_window`` guard).
-
-    Returns:
-        None. Destination block-table rows are modified in place.
+    Returns None for an empty launch, otherwise
+    (num_reqs, num_groups, blocks_stride0, num_reqs_padded,
+     max_num_blocks_hint, device).
     """
     if type(num_reqs_padded) is not int:
         num_reqs_padded = operator.index(num_reqs_padded)
@@ -379,6 +351,88 @@ def gather_block_tables(
 
     if num_groups == 0 or num_reqs_padded == 0:
         return None
+    return (
+        num_reqs,
+        num_groups,
+        blocks_stride0,
+        num_reqs_padded,
+        max_num_blocks_hint,
+        device,
+    )
+
+
+def gather_block_tables(
+    idx_mapping: torch.Tensor,
+    src_block_table_ptrs: torch.Tensor,
+    dst_block_table_ptrs: torch.Tensor,
+    block_table_strides: torch.Tensor,
+    num_blocks: torch.Tensor,
+    num_reqs_padded: int,
+    sliding_window_reach: torch.Tensor,
+    block_sizes: torch.Tensor,
+    num_computed_tokens: torch.Tensor | None = None,
+    max_num_blocks_hint: int = 0,
+    has_sliding_window_groups: bool = True,
+) -> None:
+    """Gather block-table rows for a batch into destination tables.
+
+    Args:
+        idx_mapping: 1D int32/int64 ``[num_reqs]`` accelerator tensor mapping
+            each batch row to its request-state (block-table) row.
+        src_block_table_ptrs: uint64 ``[num_groups]`` device tensor holding the
+            base device pointers of the source block tables (one per KV-cache
+            group).
+        dst_block_table_ptrs: uint64 ``[num_groups]`` device tensor holding the
+            base device pointers of the destination block tables.
+        block_table_strides: int64 ``[num_groups]`` device tensor of per-group
+            row strides. vLLM uses the row stride as ``max_num_blocks`` for
+            each group.
+        num_blocks: int32 ``[num_groups, max_num_reqs]`` device tensor of
+            written block counts per request slot and group.
+        num_reqs_padded: non-negative number of output rows to process. Rows
+            at or above ``idx_mapping.shape[0]`` are zeroed.
+        sliding_window_reach: int32 ``[num_groups]`` device tensor of tokens
+            below the first scheduled position that attention may read (0
+            disables masking for the group).
+        block_sizes: int32 ``[num_groups]`` device tensor of KV cache block
+            sizes.
+        num_computed_tokens: optional int32 ``[max_num_reqs]`` device tensor
+            indexed by request-state slot. When provided, sliding-window
+            groups null leading blocks wholly below the window.
+        max_num_blocks_hint: host-side maximum row width across groups, used
+            as part of the autotune key (the kernel itself reads per-group
+            strides from ``block_table_strides``).
+        has_sliding_window_groups: whether any group uses sliding-window
+            masking. When false, ``num_computed_tokens`` is ignored and the
+            masking branch is not compiled (matching vLLM's
+            ``mask_sliding_window`` guard).
+
+    Returns:
+        None. Destination block-table rows are modified in place.
+    """
+    logger.debug("GEMS GATHER_BLOCK_TABLES")
+    validated = _validate_gather_block_tables_inputs(
+        idx_mapping,
+        src_block_table_ptrs,
+        dst_block_table_ptrs,
+        block_table_strides,
+        num_blocks,
+        num_reqs_padded,
+        sliding_window_reach,
+        block_sizes,
+        num_computed_tokens,
+        max_num_blocks_hint,
+    )
+    if validated is None:
+        return None
+    (
+        num_reqs,
+        num_groups,
+        blocks_stride0,
+        num_reqs_padded,
+        max_num_blocks_hint,
+        device,
+    ) = validated
 
     mask_sliding_window = num_computed_tokens is not None and bool(
         has_sliding_window_groups

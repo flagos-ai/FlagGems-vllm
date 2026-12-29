@@ -31,9 +31,6 @@ from tests.test_indexer_gemm_score import (
 from . import base, consts
 from .conftest import Config
 
-if flaggems_vllm.vendor_name != "ascend" and flaggems_vllm.vendor_name != "enflame":
-    pytest.skip("indexer_gemm_score requires Ascend", allow_module_level=True)
-
 try:
     import torch_npu  # noqa: F401
 
@@ -41,18 +38,15 @@ try:
 except (ImportError, AttributeError):
     _NPU_AVAILABLE = False
 
-if not _NPU_AVAILABLE and flaggems_vllm.vendor_name != "enflame":
-    pytest.skip("indexer_gemm_score requires an Ascend NPU", allow_module_level=True)
-
-_IS_DUAL_VENDOR = (
+_IS_SUPPORTED_VENDOR = (
     (flaggems_vllm.vendor_name == "ascend" and _NPU_AVAILABLE)
     or (flaggems_vllm.vendor_name == "hygon" and torch.cuda.is_available())
     or flaggems_vllm.vendor_name == "enflame"
 )
 
 pytestmark = pytest.mark.skipif(
-    not _IS_DUAL_VENDOR,
-    reason="indexer_gemm_score benchmark requires Ascend or Hygon",
+    not _IS_SUPPORTED_VENDOR,
+    reason="indexer_gemm_score benchmark requires Ascend, Hygon, or Enflame",
 )
 
 _CASE_MAP = {case["name"]: case for case in PERFORMANCE_CASES}

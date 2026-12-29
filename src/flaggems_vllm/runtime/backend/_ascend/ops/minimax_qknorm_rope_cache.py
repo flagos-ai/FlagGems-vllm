@@ -15,24 +15,34 @@ import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm.ops.minimax_qknorm_rope_cache import _validate_minimax_inputs
+from flaggems_vllm.ops.minimax_qknorm_rope_cache import (
+    _minimax_bf16_kernel,
+    _validate_minimax_inputs,
+)
+from flaggems_vllm.runtime.backend._ascend.tensorview import (
+    HAS_TENSORVIEW,
+    tensorview_call,
+)
 from flaggems_vllm.utils import HAS_TLE, has_triton_tle_attrs
 
 logger = logging.getLogger(__name__)
-_HAS_MINIMAX_TLE = HAS_TLE and has_triton_tle_attrs(
-    (
-        "dsa.tile_store",
-        "dsa.tile_alloc",
-        "dsa.to_buffer",
-        "dsa.tile_to_tensor",
-        "dsa.ascend.UB",
-        "load",
-        "make_gather_scatter_view",
+_HAS_MINIMAX_TLE = (
+    HAS_TENSORVIEW
+    and HAS_TLE
+    and has_triton_tle_attrs(
+        (
+            "dsa.tile_alloc",
+            "dsa.to_buffer",
+            "dsa.tile_to_tensor",
+            "dsa.ascend.UB",
+            "load",
+            "make_gather_scatter_view",
+        )
     )
 )
 if _HAS_MINIMAX_TLE:
     import triton.experimental.tle.language as tle
-    from triton.experimental.tle.language.dsa import tile_store
+    from triton.experimental.tle import tile_store
 
     try:
         from triton.language.extra.cann.extension import extract_slice, insert_slice
@@ -268,10 +278,6 @@ def minimax_qknorm_rope_cache(
     The caller owns cache lifetime and orders cache readers after this call.
     """
     logger.debug("GEMS_ASCEND MINIMAX_QKNORM_ROPE_CACHE")
-    if not _HAS_MINIMAX_TLE:
-        raise NotImplementedError(
-            "Ascend MiniMax requires FlagTree TLE tile and slice operations"
-        )
     index_packed, index_offset = _validate_minimax_inputs(
         packed,
         cos_sin_cache,
@@ -303,29 +309,51 @@ def minimax_qknorm_rope_cache(
     )
     if num_tokens == 0:
         return query, index_query
-    with torch.npu.device(packed.device):
+    args = (
+        packed,
+        index_packed,
+        cos_sin_cache,
+        positions,
+        q_weight,
+        k_weight,
+        index_q_weight,
+        index_k_weight,
+        query,
+        index_query,
+        key_cache,
+        value_cache,
+        index_cache,
+        slot_mapping,
+        index_slot_mapping,
+        num_actual_tokens,
+    )
+    key_capacity = key_cache.shape[0] * key_cache.shape[1]
+    index_capacity = index_cache.shape[0] * index_cache.shape[1]
+
+    def generic():
+        _minimax_bf16_kernel[(num_tokens, num_q_heads + 4)](
+            *args,
+            key_capacity,
+            index_capacity,
+            num_q_heads,
+            packed.stride(0),
+            index_packed.stride(0),
+            index_offset,
+            cos_sin_cache.stride(0),
+            positions.stride(0),
+            eps,
+            num_warps=1,
+            enable_fp_fusion=False,
+        )
+
+    def fast():
         # Each program owns tokens congruent to its id modulo this grid.
         num_programs = min(num_tokens, get_vectorcore_num())
         _minimax_qknorm_rope_cache_kernel[(num_programs,)](
-            packed,
-            index_packed,
-            cos_sin_cache,
-            positions,
-            q_weight,
-            k_weight,
-            index_q_weight,
-            index_k_weight,
-            query,
-            index_query,
-            key_cache,
-            value_cache,
-            index_cache,
-            slot_mapping,
-            index_slot_mapping,
-            num_actual_tokens,
+            *args,
             num_tokens,
-            key_cache.shape[0] * key_cache.shape[1],
-            index_cache.shape[0] * index_cache.shape[1],
+            key_capacity,
+            index_capacity,
             num_q_heads,
             num_kv_heads,
             num_index_heads,
@@ -347,4 +375,10 @@ def minimax_qknorm_rope_cache(
             FP8_E4M3_MAX=FP8_E4M3_MAX,
             enable_fp_fusion=False,
         )
+
+    with torch.npu.device(packed.device):
+        if _HAS_MINIMAX_TLE:
+            tensorview_call("MINIMAX_QKNORM_ROPE_CACHE", fast, generic)
+        else:
+            generic()
     return query, index_query

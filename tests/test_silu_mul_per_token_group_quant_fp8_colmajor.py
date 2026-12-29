@@ -34,7 +34,8 @@ SUPPORTED_VENDORS = ("ascend", "nvidia", "metax", "thead", "mthreads", "hygon")
 
 @pytest.mark.silu_mul_per_token_group_quant_fp8_colmajor
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name not in SUPPORTED_VENDORS,
+    flaggems_vllm.vendor_name not in SUPPORTED_VENDORS
+    and flaggems_vllm.vendor_name != "enflame",
     reason="this backend has no validated fused FP8 implementation",
 )
 @pytest.mark.parametrize(
@@ -68,7 +69,8 @@ def test_silu_mul_per_token_group_quant_fp8_colmajor(
 
 @pytest.mark.silu_mul_per_token_group_quant_fp8_colmajor
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name not in SUPPORTED_VENDORS,
+    flaggems_vllm.vendor_name not in SUPPORTED_VENDORS
+    and flaggems_vllm.vendor_name != "enflame",
     reason="this backend has no validated fused FP8 implementation",
 )
 @pytest.mark.parametrize(
@@ -101,7 +103,8 @@ def test_silu_mul_per_token_group_quant_fp8_colmajor_activation(
 
 @pytest.mark.silu_mul_per_token_group_quant_fp8_colmajor
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name not in SUPPORTED_VENDORS,
+    flaggems_vllm.vendor_name not in SUPPORTED_VENDORS
+    and flaggems_vllm.vendor_name != "enflame",
     reason="this backend has no validated fused FP8 implementation",
 )
 def test_silu_mul_per_token_group_quant_fp8_colmajor_defaults():

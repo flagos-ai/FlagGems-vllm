@@ -12,15 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Benchmark for top_k_top_p (Ascend sampling-filter kernel).
+"""Benchmark for top_k_top_p (Ascend / Enflame / Hygon sampling-filter kernel).
 
 Production sampling profile: vocab=129280 fp32 logits at temperature 0.6,
 top-p=0.95 with and without a top-k=20 pre-filter, across decode batch sizes.
-The baseline is torch_npu's native npu_top_k_top_p, falling back to the
-pure-PyTorch reference when that op is absent.  Each shape is additionally
-verified against the baseline before it is timed (mask positions must match
-to within a 1e-3 position error rate and kept values to 1e-5, matching the
-original operator's acceptance thresholds).
+On Ascend, the baseline is torch_npu's native npu_top_k_top_p, falling back to
+the pure-PyTorch reference when that op is absent. On Hygon, HYGON-AI/lightop
+provides sampling-from-probs ops rather than logits-filtering top_k_top_p, so
+the baseline is the non-mutating PyTorch reference matching
+tests/test_top_k_top_p.py::top_k_top_p_ref.
 """
 
 from typing import Generator
@@ -32,10 +32,12 @@ import flaggems_vllm
 
 from . import base
 
-if flaggems_vllm.vendor_name != "ascend" and flaggems_vllm.vendor_name != "enflame":
-    pytest.skip("top_k_top_p requires Ascend", allow_module_level=True)
+if flaggems_vllm.vendor_name not in ("ascend", "enflame", "hygon"):
+    pytest.skip(
+        "top_k_top_p requires Ascend, Enflame, or Hygon", allow_module_level=True
+    )
 
-if flaggems_vllm.vendor_name == "enflame":
+if flaggems_vllm.vendor_name in ("enflame", "hygon"):
     torch_npu = None
 else:
     torch_npu = pytest.importorskip("torch_npu")
@@ -52,6 +54,24 @@ HAS_NATIVE_OP = hasattr(torch_npu, "npu_top_k_top_p")
 
 def _native_top_k_top_p(logits, p, k, **_):
     return torch_npu.npu_top_k_top_p(logits, k=k, p=p)
+
+
+def _ref_top_k_top_p(logits, p, k, **_):
+    # Non-mutating equivalent of tests.test_top_k_top_p.top_k_top_p_ref so
+    # repeated kernel-mode benchmark iterations see unchanged input logits.
+    logits_sort, logits_idx = logits.sort(dim=-1, descending=False)
+    if k is not None:
+        top_k_mask = logits_sort.size(1) - k.to(torch.long)
+        top_k_mask = logits_sort.gather(1, top_k_mask.unsqueeze(dim=1))
+        top_k_mask = logits_sort < top_k_mask
+        logits_sort.masked_fill_(top_k_mask, -float("inf"))
+    if p is not None:
+        probs_sort = logits_sort.softmax(dim=-1)
+        probs_sum = torch.cumsum(probs_sort, dim=-1, out=probs_sort)
+        top_p_mask = probs_sum <= 1 - p.unsqueeze(dim=1)
+        top_p_mask[:, -1] = False
+        logits_sort.masked_fill_(top_p_mask, -float("inf"))
+    return torch.empty_like(logits).scatter_(dim=-1, index=logits_idx, src=logits_sort)
 
 
 class TopKTopPBenchmark(base.Benchmark):
@@ -86,6 +106,8 @@ class TopKTopPBenchmark(base.Benchmark):
 def test_top_k_top_p_perf():
     if flaggems_vllm.vendor_name == "enflame":
         from flaggems_vllm.runtime.backend._enflame.ops.top_k_top_p import top_k_top_p
+    elif flaggems_vllm.vendor_name == "hygon":
+        from flaggems_vllm.runtime.backend._hygon.ops.top_k_top_p import top_k_top_p
     else:
         from flaggems_vllm.runtime.backend._ascend.ops.top_k_top_p import top_k_top_p
 
@@ -95,6 +117,9 @@ def test_top_k_top_p_perf():
     if HAS_NATIVE_OP:
         # the replaced operator: torch_npu.npu_top_k_top_p
         torch_op = _native_top_k_top_p
+        op_name = "top_k_top_p"
+    elif flaggems_vllm.vendor_name == "hygon":
+        torch_op = _ref_top_k_top_p
         op_name = "top_k_top_p"
     else:
         # extension-free environments: torch-chain reference instead

@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
 import logging
-import os
-from pathlib import Path
 
 import torch
 import triton
@@ -40,6 +38,18 @@ def dsv4_topk(logits, bias, scale=1.0):
                 )
 
                 launch = launch_dsv4_topk
+            elif vendor == "hygon":
+                from flaggems_vllm.runtime.backend._hygon.ops.dsv4_topk import (
+                    launch_dsv4_topk,
+                )
+
+                launch = launch_dsv4_topk
+            elif vendor == "mthreads":
+                from flaggems_vllm.runtime.backend._mthreads.ops.dsv4_topk import (
+                    launch_dsv4_topk,
+                )
+
+                launch = launch_dsv4_topk
             elif vendor == "thead":
                 from flaggems_vllm.runtime.backend._thead.ops.dsv4_topk import (
                     launch_dsv4_topk,
@@ -47,13 +57,11 @@ def dsv4_topk(logits, bias, scale=1.0):
 
                 launch = launch_dsv4_topk
             elif vendor == "ascend":
-                bitcode = os.environ.get("FLAGGEMS_DSV4_TOPK_ASCEND_BITCODE")
-                if bitcode and Path(bitcode).is_file():
-                    from flaggems_vllm.runtime.backend._ascend.ops.dsv4_topk import (
-                        launch_dsv4_topk,
-                    )
+                from flaggems_vllm.runtime.backend._ascend.ops.dsv4_topk import (
+                    get_launcher,
+                )
 
-                    launch = launch_dsv4_topk
+                launch = get_launcher()
         except ImportError:
             logger.debug("Optional dsv4_topk backend unavailable", exc_info=True)
     if launch is None:
@@ -127,6 +135,13 @@ def _topk(
 
 def _launch_generic(logits, bias, weights, ids, scale):
     rows, experts = logits.shape
+    # CANN limits coreDim to 65535. Use aligned chunks so every launch
+    # keeps the same pointer alignment and writes its own output rows.
+    if logits.device.type == "npu" and rows > 65535:
+        for start in range(0, rows, 32768):
+            part = slice(start, start + 32768)
+            _launch_generic(logits[part], bias, weights[part], ids[part], scale)
+        return
     _topk[(rows,)](
         logits,
         bias,

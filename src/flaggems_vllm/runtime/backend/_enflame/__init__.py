@@ -24,6 +24,8 @@ vendor_info = VendorDescriptor(
     tle_enabled=True,
 )
 
-CUSTOMIZED_UNUSED_OPS = ()
+CUSTOMIZED_UNUSED_OPS = ("mega_mla",)
+
+TORCH_NPU_AVAILABLE = False
 
 __all__ = ["*"]

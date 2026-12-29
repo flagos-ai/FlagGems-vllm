@@ -54,6 +54,14 @@ except ImportError:
             code = code | (sign.to(torch.uint8) << 3)
             return code.view(torch.int8)
 
+        def per_custom_dims_cast_to_fp8(x, dims, use_ue8m0):  # noqa: F811
+            excluded_dims = tuple([i for i in range(x.dim()) if i not in set(dims)])
+            x_amax = x.abs().float().amax(dim=excluded_dims, keepdim=True).clamp(1e-4)
+            sf = x_amax / 448.0
+            sf = _ceil_to_ue8m0(sf) if use_ue8m0 else sf
+            x_scaled = (x * (1.0 / sf)).to(torch.float8_e4m3fn)
+            return x_scaled, sf.squeeze()
+
         def per_token_cast_to_fp4(x, use_ue8m0, gran_k=128):
             m, n = x.shape
             assert n % 2 == 0
@@ -244,7 +252,7 @@ def _build_inputs(M, N, device, use_fp4=False):
     reason="requires CUDA with Hopper architecture (SM90+)",
 )
 @pytest.mark.skipif(
-    not VLLM_AVAILABLE,
+    not (VLLM_AVAILABLE or flaggems_vllm.vendor_name == "enflame"),
     reason="requires vLLM with DeepGEMM and FP8 quantization support",
 )
 @pytest.mark.parametrize(
@@ -255,6 +263,8 @@ def _build_inputs(M, N, device, use_fp4=False):
 @pytest.mark.parametrize("clean_logits", [True, False])
 @pytest.mark.parametrize("use_fp4", [False, True])
 def test_fp8_fp4_mqa_logits(M, N, clean_logits, use_fp4):
+    if flaggems_vllm.vendor_name == "enflame" and not use_fp4:
+        pytest.skip("enflame GCU has no vLLM DeepGEMM reference for the FP8 Q path")
     q_values, q_scale, k_fp8, k_scale, weights, ks, ke = _build_inputs(
         M, N, device, use_fp4=use_fp4
     )

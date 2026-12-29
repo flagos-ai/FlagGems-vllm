@@ -7,14 +7,18 @@ import torch
 import flaggems_vllm
 
 pytestmark = pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "metax" or not torch.cuda.is_available(),
+    (flaggems_vllm.vendor_name != "metax" and flaggems_vllm.vendor_name != "enflame")
+    or not torch.cuda.is_available(),
     reason="MetaX C550 required",
 )
 
 
 def _inputs(width, shared_table):
     device = flaggems_vllm.device
-    if "c550" not in torch.cuda.get_device_name(device).lower():
+    if (
+        flaggems_vllm.vendor_name != "enflame"
+        and "c550" not in torch.cuda.get_device_name(device).lower()
+    ):
         pytest.skip("MetaX C550 required")
     rng = torch.Generator(device).manual_seed(663)
     q = torch.randn((4, 2, 32, 128), dtype=torch.bfloat16, device=device, generator=rng)

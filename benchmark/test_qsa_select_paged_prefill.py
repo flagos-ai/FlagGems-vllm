@@ -274,6 +274,10 @@ def test_qsa_select_paged_prefill_perf_bf16():
     flaggems_vllm.vendor_name == "hygon",
     reason="Hygon FP8 QSA prefill benchmark is skipped",
 )
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name == "thead",
+    reason="T-Head PPU has no FP8 QSA prefill tests",
+)
 def test_qsa_select_paged_prefill_perf_fp8():
     bench = QsaSelectPagedPrefillBenchmark(
         op_name="qsa_select_paged_prefill",
@@ -546,7 +550,7 @@ def _ascend_inputs(config, dtype, device):
     )
 
 
-class QSAPrefillAscendBenchmark(QsaSelectPagedPrefillBenchmark):
+class QsaSelectPagedPrefillAscendBenchmark(QsaSelectPagedPrefillBenchmark):
     page_size = ASCEND_PAGE_SIZE
 
     def set_shapes(self, shape_file_path=None):
@@ -569,9 +573,9 @@ class QSAPrefillAscendBenchmark(QsaSelectPagedPrefillBenchmark):
 
 @pytest.mark.qsa_select_paged_prefill
 @pytest.mark.skipif(flaggems_vllm.device != "npu", reason="Ascend NPU required")
-def test_ascend_prefill_vs_cann_bf16():
-    bench = QSAPrefillAscendBenchmark(
-        op_name="qsa_select_paged_prefill_ascend_bf16",
+def test_qsa_select_paged_prefill_ascend_perf_bf16():
+    bench = QsaSelectPagedPrefillAscendBenchmark(
+        op_name="qsa_select_paged_prefill",
         torch_op=cann_qsa_select_paged_prefill,
         dtypes=[torch.bfloat16],
     )
@@ -581,9 +585,9 @@ def test_ascend_prefill_vs_cann_bf16():
 
 @pytest.mark.qsa_select_paged_prefill
 @pytest.mark.skipif(flaggems_vllm.device != "npu", reason="Ascend NPU required")
-def test_ascend_prefill_vs_cann_int8():
-    bench = QSAPrefillAscendBenchmark(
-        op_name="qsa_select_paged_prefill_ascend_int8",
+def test_qsa_select_paged_prefill_ascend_perf_int8():
+    bench = QsaSelectPagedPrefillAscendBenchmark(
+        op_name="qsa_select_paged_prefill",
         torch_op=cann_qsa_select_paged_prefill,
         dtypes=[torch.int8],
     )

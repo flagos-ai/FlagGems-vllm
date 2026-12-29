@@ -24,8 +24,12 @@ _install_evas_pointwise_compat()
 del _install_evas_pointwise_compat
 
 from ..FLA.fused_recurrent import fused_recurrent_gated_delta_rule_fwd  # noqa: E402
+from ..FLA.fused_recurrent_packed_decode import (  # noqa: E402
+    fused_recurrent_gated_delta_rule_packed_decode,
+)
 from .act_quant import act_quant_triton  # noqa: E402
 from .add_rms_norm import add_rms_norm  # noqa: E402
+from .apply_repetition_penalties import apply_repetition_penalties  # noqa: E402
 from .attention import (  # noqa: E402
     flash_attention_forward,
     flash_attn_varlen_func,
@@ -72,6 +76,7 @@ from .fused_moe import (  # noqa: E402
 )
 from .geglu import dgeglu, geglu  # noqa: E402
 from .gelu_and_mul import gelu_and_mul  # noqa: E402
+from .gemma_rms_norm import gemma_rms_norm  # noqa: E402
 from .grouped_topk import grouped_topk  # noqa: E402
 from .hc_head_fused_kernel import hc_head_fused_kernel  # noqa: E402
 from .hc_split_sinkhorn import hc_split_sinkhorn  # noqa: E402
@@ -93,7 +98,10 @@ from .per_token_group_quant_fp8 import per_token_group_quant_fp8  # noqa: E402
 from .post_conv_prep import fused_post_conv_prep_triton  # noqa: E402
 from .reglu import dreglu, reglu  # noqa: E402
 from .reshape_and_cache import reshape_and_cache  # noqa: E402
-from .reshape_and_cache_flash import reshape_and_cache_flash  # noqa: E402
+from .reshape_and_cache_flash import (  # noqa: E402
+    reshape_and_cache_flash,
+    reshape_and_cache_flash_strided,
+)
 from .rotary_embedding import apply_rotary_pos_emb  # noqa: E402
 from .router_gemm import router_gemm  # noqa: E402
 from .rwkv_mm_sparsity import rwkv_mm_sparsity  # noqa: E402
@@ -109,6 +117,10 @@ from .top_k_per_row import top_k_per_row_decode, top_k_per_row_prefill  # noqa: 
 from .topk_softmax import topk_softmax  # noqa: E402
 from .topk_softplus_sqrt import topk_softplus_sqrt  # noqa: E402
 from .unpack_seq import unpack_seq_triton  # noqa: E402
+from .vit_attention import (  # noqa: E402
+    vision_flash_attn_varlen,
+    vit_flash_attn_wrapper,
+)
 from .w8a8_block_fp8_bmm import w8a8_block_fp8_bmm  # noqa: E402
 
 # Align package-level SUPPORTED_FP8_DTYPE with EVAS's native float8_e4m3fn
@@ -128,6 +140,7 @@ if _runtime_device.vendor_name == "evas" and _EVAS_SUPPORTED_FP8_DTYPE == getatt
 __all__ = [
     "act_quant_triton",
     "add_rms_norm",
+    "apply_repetition_penalties",
     "apply_rotary_pos_emb",
     "bincount",
     "causal_conv1d_fn",
@@ -163,9 +176,11 @@ __all__ = [
     "fused_post_conv_prep_triton",
     "fused_q_kv_rmsnorm",
     "fused_recurrent_gated_delta_rule_fwd",
+    "fused_recurrent_gated_delta_rule_packed_decode",
     "fused_sigmoid_gating_delta_rule_update",
     "geglu",
     "gelu_and_mul",
+    "gemma_rms_norm",
     "grouped_topk",
     "hc_head_fused_kernel",
     "hc_split_sinkhorn",
@@ -184,6 +199,7 @@ __all__ = [
     "reglu",
     "reshape_and_cache",
     "reshape_and_cache_flash",
+    "reshape_and_cache_flash_strided",
     "router_gemm",
     "rwkv_mm_sparsity",
     "silu_and_mul",
@@ -198,6 +214,8 @@ __all__ = [
     "topk_softplus_sqrt",
     "triton_sparse_mla_fwd_interface",
     "unpack_seq_triton",
+    "vision_flash_attn_varlen",
+    "vit_flash_attn_wrapper",
     "w8a8_block_fp8_bmm",
 ]
 

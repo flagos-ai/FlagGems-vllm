@@ -46,6 +46,58 @@ class TemporaryRepositoryTestCase(unittest.TestCase):
 
 
 class SelectTestsTest(TemporaryRepositoryTestCase):
+    def test_lightning_attention_and_linear_decode_select_separate_suites(self):
+        prefill, decode = "lightning_attention", "linear_decode_forward"
+        for op in (prefill, decode):
+            self.make_file(f"tests/test_{op}.py")
+            self.make_file(f"benchmark/test_{op}.py")
+
+        def check(source, *expected):
+            with self.subTest(source=source):
+                _, tests, benchmarks = select_tests.select_targets(
+                    self.repo_root, [source]
+                )
+                self.assertEqual(tests, [f"tests/test_{op}.py" for op in expected])
+                self.assertEqual(
+                    benchmarks, [f"benchmark/test_{op}.py" for op in expected]
+                )
+
+        root = "src/flaggems_vllm/runtime/backend"
+        check(f"{root}/_enflame/ops/{prefill}.py", prefill, decode)
+        for op in (prefill, decode):
+            check(f"src/flaggems_vllm/ops/{op}.py", op)
+            for backend in ("_hygon", "_metax", "_mthreads"):
+                check(f"{root}/{backend}/ops/{op}.py", op)
+
+            # These prefill files also define helpers used by decode.
+            affected = (prefill, decode) if op == prefill else (decode,)
+            check(f"tests/test_{op}.py", *affected)
+            check(f"benchmark/test_{op}.py", *affected)
+            for backend in ("_ascend", "_nvidia/hopper", "_thead"):
+                check(f"{root}/{backend}/ops/{op}.py", *affected)
+
+    def test_megamhc_helpers_select_operator_tests_and_benchmarks(self):
+        self.make_file("tests/test_megamhc.py")
+        self.make_file("benchmark/test_megamhc.py")
+        for source in (
+            "megamhc.py",
+            "megamhc_kernel.py",
+            "megamhc_post_async.py",
+            "megamhc_tle.py",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(
+                    select_tests.select_targets(
+                        self.repo_root,
+                        [f"src/flaggems_vllm/runtime/backend/_thead/ops/{source}"],
+                    ),
+                    (
+                        "smoke",
+                        ["tests/test_megamhc.py"],
+                        ["benchmark/test_megamhc.py"],
+                    ),
+                )
+
     def test_environment_and_operator_changes_are_combined(self):
         self.make_file("tests/test_mul.py")
 
