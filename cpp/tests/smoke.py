@@ -190,7 +190,7 @@ def check(backend, first):
         check_stream(before, ext._current_stream(x))
     if not torch.equal(y, x):
         raise RuntimeError("Triton copy returned incorrect data")
-    if backend == "MLU":
+    if backend in ("MLU", "NPU"):
         from flaggems_vllm_cpp.dispatch import ENABLED_OPS, WRAPPER_ABI
 
         assert info["wrapper_abi"] == ext._wrapper_abi == WRAPPER_ABI
@@ -198,6 +198,10 @@ def check(backend, first):
         for name in ext._modules:
             entry = getattr(flaggems_vllm, name)
             assert entry.__cpp_impl__ is getattr(ext, name)
+            assert entry.__wrapped__ is getattr(
+                importlib.import_module(ext._modules[name]), name
+            )
+            assert entry.__globals__ is entry.__wrapped__.__globals__
             assert inspect.signature(entry) == inspect.signature(entry.__wrapped__)
             assert pickle.loads(pickle.dumps(entry)) is entry
         weight = torch.nn.Parameter(x, requires_grad=False)
@@ -205,9 +209,12 @@ def check(backend, first):
         with api.stream(other):
             result = flaggems_vllm.cast_sigmoid(weight)
         other.synchronize()
-        torch.testing.assert_close(result.cpu(), x.cpu().sigmoid())
+        torch.testing.assert_close(
+            result.cpu(), x.cpu().sigmoid(), rtol=2e-5, atol=2e-6
+        )
         assert ext._native_calls("cast_sigmoid") == before_cast + 1
-        check_mlu_weights(torch, flaggems_vllm, ext)
+        if backend == "MLU":
+            check_mlu_weights(torch, flaggems_vllm, ext)
     print(
         "PASS",
         backend,

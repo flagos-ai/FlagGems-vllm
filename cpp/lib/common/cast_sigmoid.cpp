@@ -31,8 +31,26 @@ Obj cast_sigmoid(Call& c) {
       throw Unsupported{};
   }
 
+#if defined(BACKEND_NPU)
+  require(x.numel() < (1LL << 30));
+#endif
   auto y = at::empty(x.sizes(), x.options().dtype(dtype));
   if (x.numel() == 0) return py::cast(y);
+#if defined(BACKEND_NPU)
+  const auto input = x.contiguous();
+  if (!x.is_contiguous()) c.after_copy();
+  constexpr int block = 4096;
+  const int n = x.numel();
+  c.warps = 8;
+  c.stages = 1;
+  if (divup(n, block) > c.cores()) {
+    c.use_aux();
+    c.run("_cast_grid_stride", c.cores(), 1, 1, input, y, n, block, c.cores());
+  } else {
+    c.run("_cast_sigmoid_kernel", divup(n, block), 1, 1, input, y, n, block);
+  }
+  return py::cast(y);
+#else
   constexpr int block = 8192;
   constexpr int64_t limit = std::min<int64_t>(int64_t(Platform::max_grid_x(1)) * block,
                                               std::numeric_limits<int>::max());
@@ -52,9 +70,15 @@ Obj cast_sigmoid(Call& c) {
     launch(src.narrow(0, i, n), dst.narrow(0, i, n), n);
   }
   return py::cast(y);
+#endif
 }
 }  // namespace
 void bind_cast(py::module_& m) {
-  bind(m, "cast_sigmoid", cast_sigmoid, nullptr, nullptr, Input::ReadOnlyStrided);
+#if defined(BACKEND_NPU)
+  constexpr auto auxiliary = "flaggems_vllm_cpp.npu.adapters";
+#else
+  constexpr auto auxiliary = nullptr;
+#endif
+  bind(m, "cast_sigmoid", cast_sigmoid, nullptr, auxiliary, Input::ReadOnlyStrided);
 }
 }  // namespace fgv

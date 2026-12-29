@@ -67,6 +67,11 @@ enum class Input { Dense, Pitched, ReadOnlyStrided };
 
 struct Metadata {
   std::string source, auxiliary;
+#if defined(BACKEND_NPU)
+  int vector_cores = 0;
+  bool raw_quant = false;
+  bool has_tle = false, pipeline = false, tensorview = false, int8_trunc = false;
+#endif
   Obj tensor_type, parameter_type;
   Obj fp32, fp16, bf16, e4m3, default_dtype;
   Obj debug_enabled, debug_level, debug, debug_message;
@@ -96,6 +101,15 @@ inline bool separate(const T& x, const T& y) {
   return a < b ? b - a >= x.nbytes() : a - b >= y.nbytes();
 }
 
+#if defined(BACKEND_NPU)
+struct NpuKernel;
+NpuKernel& lookup_npu_kernel(const std::string& source, const char* name, bool capturing);
+const triton_jit::StaticSignature& static_signature(const NpuKernel& kernel);
+void launch_npu(NpuKernel& kernel, flag_gems::backend::RawStreamType stream, bool capturing,
+                int device, int x, int y, int z, int warps, int stages,
+                const std::string& signature, void** args, size_t count);
+#endif
+
 struct Call {
   const Metadata& meta;
   std::array<py::handle, 32> args{};
@@ -103,6 +117,17 @@ struct Call {
   unsigned launches = 0;
   bool fuse = true;
   flag_gems::backend::RawStreamType stream{};
+#if defined(BACKEND_NPU)
+  bool capturing = false;
+  int warps = 32, stages = 2;
+  int cores() const { return meta.vector_cores; }
+  // torch_npu can queue a layout copy on the host after the device guard.
+  // Flush the task queue before directly submitting the dependent kernel.
+  void after_copy() {
+    stream =
+        flag_gems::backend::getRawStream(flag_gems::backend::getCurrentStream(first.device()));
+  }
+#endif
   bool auxiliary = false;
   void use_aux() { auxiliary = true; }
   void use_original() { auxiliary = false; }
@@ -147,18 +172,39 @@ struct Call {
   void run(const char* name, int x, int y, int z, Args... params) {
     require(x > 0 && x <= MaxX && y > 0 && y <= Platform::max_grid_yz && z > 0 &&
             z <= Platform::max_grid_yz);
+#if defined(BACKEND_NPU)
+    require(int64_t(x) * y * z <= Platform::max_grid_yz);
+    // CANN 9.2.1's paired libtriton_jit uses the raw signature API.
+    auto& kernel = lookup_npu_kernel(auxiliary ? meta.auxiliary : meta.source, name, capturing);
+    const auto& spec = static_signature(kernel);
+    TORCH_CHECK(spec.num_args == sizeof...(params), "NPU argument count mismatch: ", name);
+    triton_jit::ParameterBuffer buffer;
+    buffer.reserve(spec.num_args);
+    c10::SmallVector<std::string> types;
+    types.reserve(spec.num_args);
+    triton_jit::ArgHandle handler{spec, buffer, types, 0};
+    (handler.handle_arg(params), ...);
+    auto pointers = buffer.get_ptrs();
+    ++launches;
+    launch_npu(kernel, stream, capturing, first.device().index(), x, y, z, warps, stages,
+               triton_jit::join_sig(types), pointers.data(), pointers.size());
+#else
     const auto& kernel = triton_jit::TritonJITFunction::get_instance(
         auxiliary ? meta.auxiliary : meta.source, name);
     ++launches;
     triton_jit::CompileOptions options{1, 1, {}};
     if (!fuse) options.extra["enable_fp_fusion"] = "false";
     kernel(stream, x, y, z, options, params...);
+#endif
   }
 };
 using Wrapper = Obj (*)(Call&);
 void bind(py::module_& m, const char* op, Wrapper wrapper, const char* module = nullptr,
           const char* auxiliary = nullptr, Input input = Input::Dense);
 void bind_ops(py::module_& m);
+#if defined(BACKEND_NPU)
+void bind_npu(py::module_& m);
+#endif
 void bind_cast(py::module_& m);
 #if defined(BACKEND_MLU)
 void bind_mlu_routing(py::module_& m);

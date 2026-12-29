@@ -265,13 +265,49 @@ class BuildTest(unittest.TestCase):
                         "flaggems_vllm_cpp.mlu" in packages, backend == "MLU"
                     )
                     self.assertEqual("FGV_WITH_WRAPPERS" in macros, bool(ops))
-                    self.assertEqual(len(ops), 40 if backend == "MLU" else 0)
+                    self.assertEqual(
+                        "flaggems_vllm_cpp.npu" in packages, backend == "NPU"
+                    )
+                    if backend == "NPU":
+                        self.assertEqual(len(ops), 40)
+                        self.assertLessEqual(
+                            {
+                                "fused_kda_gate_chunk_cumsum",
+                                "rejection_sample",
+                                "triton_ihc_post",
+                            },
+                            ops,
+                        )
+                        self.assertIn("cast_sigmoid", ops)
+                        self.assertEqual(
+                            ops - enabled["MLU"],
+                            {
+                                "add_rms_norm",
+                                "group_list_cumsum",
+                                "hc_gate_mix",
+                                "indexer_epilogue",
+                                "per_token_quant_int8",
+                            },
+                        )
+                        self.assertEqual(
+                            enabled["MLU"] - ops,
+                            {
+                                "mhc_pre_broadcast",
+                                "triton_ihc_pre",
+                                "fused_inv_rope_fp8_quant",
+                                "gumbel_sample",
+                                "moe_align_block_size",
+                            },
+                        )
+                    else:
+                        self.assertEqual(len(ops), 40 if backend == "MLU" else 0)
                     self.assertEqual(
                         "csrc/dispatch.cpp" in config["sources"], bool(ops)
                     )
                     for directory, expected in [
                         ("common", bool(ops)),
                         ("mlu", backend == "MLU"),
+                        ("npu", backend == "NPU"),
                     ]:
                         self.assertEqual(
                             any(
@@ -294,7 +330,7 @@ class BuildTest(unittest.TestCase):
         self.assertIs(wrapped.__wrapped__, original)
         self.assertIs(wrapped.__cpp_impl__, native)
         self.assertEqual(wrapped(4, scale=2), 9)
-        for vendor in ("nvidia", "iluvatar", "mthreads", "ascend", "unknown"):
+        for vendor in ("nvidia", "iluvatar", "mthreads", "unknown"):
             namespace = {"cast_sigmoid": original}
             with patch.dict(
                 registry["install_cpp_ops"].__globals__,
@@ -342,3 +378,43 @@ class BuildTest(unittest.TestCase):
                 manifest.write_text(json.dumps(dict(info, wrapper_abi=abi - 1)))
                 with self.assertRaisesRegex(ImportError, "native build"):
                     load("MLU")
+
+    def test_effective_vendor_entry(self):
+        def original(x, *, scale=2):
+            return x * scale
+
+        def native(x, **kw):
+            return original(x, **kw)
+
+        install = setup_cpp._REGISTRY["install_cpp_ops"]
+        path = "flaggems_vllm.runtime.backend._ascend.ops.moe_sum"
+        name = "moe_sum"
+        ext = types.SimpleNamespace(_modules={name: path}, moe_sum=native)
+        package = types.SimpleNamespace(moe_sum=original)
+        leaf = types.SimpleNamespace(moe_sum=original)
+        aliases = types.SimpleNamespace()
+
+        def module(key):
+            if key == path:
+                return leaf
+            if key == original.__module__:
+                return aliases
+            if key == path.rsplit(".", 1)[0]:
+                return package
+            return types.SimpleNamespace()
+
+        with patch.dict(
+            install.__globals__, _load_extension=lambda _: ext, import_module=module
+        ):
+            other = object()
+            namespace = {name: other}
+            install(namespace, "ascend")
+            self.assertIs(namespace[name], other)
+            namespace[name] = original
+            install(namespace, "ascend")
+            entry = namespace[name]
+            self.assertIs(entry.__wrapped__, original)
+            self.assertIs(entry.__globals__, original.__globals__)
+            self.assertIs(leaf.moe_sum, original)
+            self.assertIs(package.moe_sum, entry)
+            self.assertEqual(entry(3, scale=5), 15)

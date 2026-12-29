@@ -28,6 +28,13 @@ bool capturing(flag_gems::backend::RawStreamType stream) {
               "Cannot query MLU queue capture status");
   TORCH_CHECK(status != cnrtQueueCaptureStatusInvalidated, "Invalidated MLU capture");
   return status == cnrtQueueCaptureStatusActive;
+#elif defined(BACKEND_NPU)
+  aclmdlRICaptureStatus status{};
+  aclmdlRI graph = nullptr;
+  TORCH_CHECK(aclmdlRICaptureGetInfo(stream, &status, &graph) == ACL_SUCCESS,
+              "Cannot query Ascend stream capture status");
+  TORCH_CHECK(status != ACL_MODEL_RI_CAPTURE_STATUS_INVALIDATED, "Invalidated NPU capture");
+  return status == ACL_MODEL_RI_CAPTURE_STATUS_ACTIVE;
 #else
   return triton_jit::stream_is_capturing(reinterpret_cast<void*>(stream));
 #endif
@@ -37,10 +44,19 @@ bool capturing(flag_gems::backend::RawStreamType stream) {
 void bind(py::module_& m, const char* op, Wrapper wrapper, const char* module,
           const char* auxiliary, Input input) {
   const std::string name(op);
-  const std::string path(module ? module : op);
-  if (!m.attr("_enabled_ops").contains(py::str(name))) return;
-  auto mod = py::module_::import(("flaggems_vllm.ops." + path).c_str());
+  if (!m.attr("_enabled_ops").contains(py::str(name)) ||
+      m.attr("_modules").contains(py::str(name)))
+    return;
+  const std::string leaf(module ? module : op);
+  const std::string path =
+      leaf.starts_with("flaggems_vllm.") ? leaf : "flaggems_vllm.ops." + leaf;
+  auto mod = py::module_::import(path.c_str());
   const Obj original = mod.attr(op);
+#if defined(BACKEND_NPU)
+  // Never install a generic launcher over an active vendor or version override.
+  const Obj current = py::module_::import("flaggems_vllm").attr(op);
+  if (!current.is(original)) return;
+#endif
   const Obj torch = py::module_::import("torch");
   const Obj compiling = torch.attr("compiler").attr("is_compiling");
   Metadata meta;
@@ -54,16 +70,42 @@ void bind(py::module_& m, const char* op, Wrapper wrapper, const char* module,
   meta.bf16 = torch.attr("bfloat16");
   meta.e4m3 = torch.attr("float8_e4m3fn");
   if (name == "per_token_group_quant_fp8") meta.default_dtype = mod.attr("SUPPORTED_FP8_DTYPE");
+#if defined(BACKEND_NPU)
+  meta.vector_cores = m.attr("_vector_cores").cast<int>();
+  const char* feature = name == "gemma_rms_norm" ? "_HAS_TLE_RANGE_LOOP_VECTORIZE"
+                        : name == "moe_sum"      ? "HAS_TLE_LOAD"
+                        : name == "mhc_pre"      ? "_HAS_TLE"
+                                                 : "HAS_TLE";
+  meta.has_tle = py::getattr(mod, feature, py::bool_(false)).cast<bool>();
+  if (name == "add_rms_norm")
+    meta.has_tle = mod.attr("_HAS_TLE_RANGE_LOOP_VECTORIZE").cast<bool>();
+  if (name == "per_token_quant_int8")
+    meta.raw_quant = mod.attr("_supports_row_tiles")(torch.attr("device")("npu")).cast<bool>();
+  meta.pipeline = py::getattr(mod, "HAS_TLE_PIPELINE", py::bool_(false)).cast<bool>();
+  meta.tensorview = py::getattr(mod, "HAS_TENSORVIEW", py::bool_(false)).cast<bool>();
+  if (name == "silu_and_mul_quant") {
+    // The vendor selects a signed, truncating int8 format on 910B.
+    const auto ops = py::module_::import("flaggems_vllm.ops.silu_and_mul_quant");
+    const Obj dtype = ops.attr("fp8_dtype")("npu");
+    const auto fmt = ops.attr("_fp8_fmt")(dtype).cast<py::tuple>();
+    meta.int8_trunc = dtype.is(torch.attr("int8")) && fmt[0].cast<int>() == 8;
+  }
+#else
   if (name == "silu_and_mul_quant") {
     const Obj device = py::module_::import("flaggems_vllm.runtime").attr("device").attr("name");
     meta.default_dtype = mod.attr("_setup_fp8")(torch.attr("device")(device));
   }
+#endif
   if (name == "fused_recurrent_kda_fwd") {
     const Obj logger = mod.attr("logger");
     meta.debug_enabled = logger.attr("isEnabledFor");
     meta.debug = logger.attr("debug");
     meta.debug_level = py::module_::import("logging").attr("DEBUG");
+#if defined(BACKEND_NPU)
+    meta.debug_message = py::str("GEMS_ASCEND FUSED_RECURRENT_KDA_FWD");
+#else
     meta.debug_message = py::str("GEMS FUSED_RECURRENT_KDA_FWD");
+#endif
   }
   const auto inspect = py::module_::import("inspect");
   const auto sig = inspect.attr("signature")(original);
@@ -104,8 +146,12 @@ void bind(py::module_& m, const char* op, Wrapper wrapper, const char* module,
           flag_gems::backend::getCurrentStream(c.first.device()));
       // Warm launches can be recorded. Forbid JIT compilation during capture
       // even if the installed JIT cannot identify this vendor's stream.
+#if defined(BACKEND_NPU)
+      c.capturing = capturing(c.stream);
+#else
       std::optional<triton_jit::ScopedFreeze> freeze;
       if (capturing(c.stream)) freeze.emplace();
+#endif
       auto out = wrapper(c);
       TORCH_CHECK(c.launches || !c.first.numel(), "Fast path did not launch: ", name);
       ++native_calls[name];
@@ -130,6 +176,19 @@ void bind_ops(py::module_& m) {
   const Obj enabled = dispatch.attr("ENABLED_OPS")[m.attr("backend")];
   if (!py::len(enabled)) return;
   m.attr("_enabled_ops") = enabled;
+#if defined(BACKEND_NPU)
+  const auto triton = py::module_::import("triton");
+  const int cores = triton.attr("runtime")
+                        .attr("driver")
+                        .attr("active")
+                        .attr("utils")
+                        .attr("get_aivector_core_num")()
+                        .cast<int>();
+  TORCH_CHECK(cores > 0 && cores <= 65535, "Invalid Ascend vector core count");
+  m.attr("_vector_cores") = cores;
+  // The vendor implementation owns a name before common registration.
+  bind_npu(m);
+#endif
   bind_cast(m);
   bind_dense(m);
   bind_sequence(m);

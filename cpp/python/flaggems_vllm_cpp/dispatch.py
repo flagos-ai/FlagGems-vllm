@@ -24,7 +24,7 @@ from pathlib import Path
 from types import FunctionType
 
 # Also read by setup_cpp.py, without importing Torch or any device plugin.
-WRAPPER_ABI = 6
+WRAPPER_ABI = 9
 BACKENDS = {
     "nvidia": "CUDA",
     "iluvatar": "IX",
@@ -85,7 +85,50 @@ ENABLED_OPS = {
     "IX": frozenset(),
     "MUSA": frozenset(),
     "MLU": COMMON_OPS | MLU_ONLY_OPS,
-    "NPU": frozenset(),
+    "NPU": frozenset(
+        {
+            "add_rms_norm",
+            "cast_sigmoid",
+            "combine_topk_swa_indices",
+            "compute_global_topk_indices_and_lens",
+            "expand_pools_and_append_tail",
+            "fused_add_rms_norm",
+            "fused_indexer_weight_scale",
+            "fused_kda_gate_chunk_cumsum",
+            "fused_kimi_k3_mla_decode_q_concat_ds_mla_insert",
+            "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
+            "fused_kimi_k3_mla_key_concat_ds_mla_insert",
+            "fused_kimi_k3_mla_key_concat_kv_cache_insert",
+            "fused_kimi_k3_mla_kv_concat",
+            "fused_mla_kv_concat",
+            "fused_q_kv_rmsnorm",
+            "fused_qk_norm_rope",
+            "fused_qk_rmsnorm_rope_gate",
+            "fused_recurrent_kda_fwd",
+            "gate_sigmoid_mul",
+            "gemma_rms_norm",
+            "group_list_cumsum",
+            "grouped_topk",
+            "hc_combine",
+            "hc_expand",
+            "hc_gate_mix",
+            "indexer_epilogue",
+            "indexer_k_quant_and_cache",
+            "mhc_pre",
+            "moe_sum",
+            "pack_seq_triton",
+            "pad_indexer_heads",
+            "per_token_group_quant_fp8",
+            "per_token_quant_int8",
+            "ple_gate",
+            "rejection_sample",
+            "silu_and_mul_quant",
+            "silu_and_mul_with_clamp",
+            "topk_softplus_sqrt",
+            "triton_ihc_post",
+            "unpack_seq_triton",
+        }
+    ),
 }
 
 
@@ -109,6 +152,13 @@ def _load_extension(backend):
     }
     if not isinstance(info, dict) or any(info.get(k) != v for k, v in expected.items()):
         raise ImportError(f"incompatible native build: {info!r}, expected {expected!r}")
+    if backend == "NPU":
+        # Other compiler versions select different vendor kernels (e.g. Gumbel
+        # on 3.5.1). Keep their original launchers until validated separately.
+        chip = torch.npu.get_device_name(torch.npu.current_device())
+        triton_version = import_module("triton").__version__.split("+", 1)[0]
+        if not chip.startswith("Ascend910B") or triton_version != "3.6.0":
+            raise ImportError(f"unverified NPU stack: {chip}, Triton {triton_version}")
     ext = import_module(module)
     if ext.backend != backend or ext.cxx11_abi != expected["cxx11_abi"]:
         raise ImportError("native backend or Torch ABI mismatch")
@@ -146,12 +196,13 @@ def install_cpp_ops(namespace, vendor):
         return
     try:
         ext = _load_extension(backend)
-        # Only replace the original public entry, never a vendor override.
+        # Bind the effective package export only if the leaf still owns it.
         bindings = ext._modules
         updates = {}
         aliases = []
         for name, module in bindings.items():
-            original = getattr(import_module(f"flaggems_vllm.ops.{module}"), name)
+            # Binding metadata identifies the effective leaf, including vendor overrides.
+            original = getattr(import_module(module), name)
             if namespace.get(name) is original:
                 native = getattr(ext, name)
                 entry = _public_entry(original, native)
@@ -161,10 +212,9 @@ def install_cpp_ops(namespace, vendor):
                 )
                 # Keep package re-exports consistent, but never replace overrides.
                 parts = module.split(".")[:-1]
-                for end in range(len(parts) + 1):
-                    package = import_module(
-                        ".".join(["flaggems_vllm.ops", *parts[:end]])
-                    )
+                # Update only packages that already export this exact function.
+                for end in range(2, len(parts) + 1):
+                    package = import_module(".".join(parts[:end]))
                     if getattr(package, name, None) is original:
                         aliases.append((package, name, entry))
         if not updates:
