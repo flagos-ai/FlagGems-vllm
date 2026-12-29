@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared PyTorch reference for apply_rotary_pos_emb tests and benchmarks."""
+"""vLLM PyTorch reference for apply_rotary_pos_emb accuracy tests."""
 
 from functools import lru_cache
 

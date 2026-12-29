@@ -16,18 +16,50 @@ import pytest
 import torch
 
 import flaggems_vllm
-from tests.rope_reference import vllm_apply_rotary_pos_emb
 
 from . import base, consts
 
 
-class RopeBenchmark(base.GenericBenchmark):
-    strict_vendor_baseline = True
+def _native_op():
+    """Only time vLLM's registered rotary kernel on the active device."""
+    try:
+        from vllm import _custom_ops as ops
 
+        op = getattr(ops, "rotary_embedding", None)
+        key = torch._C._dispatch_key_for_device(torch.device(flaggems_vllm.device).type)
+        if callable(op) and torch._C._dispatch_has_kernel_for_dispatch_key(
+            "_C::rotary_embedding", key
+        ):
+            return op
+    except (ImportError, AttributeError, OSError, RuntimeError):
+        # The Python wrapper can be installed without the vendor extension.
+        pass
+    return None
+
+
+def _native_inputs(q, k, cos, sin, position_ids=None, rotary_interleaved=False):
+    # vLLM rotates flattened Q/K in place. Give it private buffers so the
+    # FlagGems measurement still sees the original inputs and their strides.
+    if position_ids is None:
+        batch, seq_len = q.shape[:2]
+        position_ids = torch.arange(seq_len, device=q.device).repeat(batch)
+    positions = position_ids.flatten()
+    cache = torch.cat((cos, sin), dim=-1)
+    query = q.clone(memory_format=torch.contiguous_format).view(positions.numel(), -1)
+    key = k.clone(memory_format=torch.contiguous_format).view(positions.numel(), -1)
+    return positions, query, key, q.size(-1), cache, not rotary_interleaved
+
+
+class RopeBenchmark(base.GenericBenchmark):
     def set_more_shapes(self):
-        # self.shapes is a list of tuples, each containing three elements:
-        # (batch, num_heads, seq_len, head_size).
         return []
+
+    def get_latency(self, op, *args, **kwargs):
+        # Exclude cache packing, position generation and copies from kernel time.
+        if op is self.torch_op:
+            args = _native_inputs(*args, **kwargs)
+            return super().get_latency(op, *args)
+        return super().get_latency(op, *args, **kwargs)
 
 
 def get_rope_cos_sin(max_seq_len, dim, dtype, base=10000, device=flaggems_vllm.device):
@@ -61,7 +93,7 @@ def test_apply_rotary_pos_emb():
     bench = RopeBenchmark(
         input_fn=rope_input_fn,
         op_name="apply_rotary_pos_emb",
-        torch_op=vllm_apply_rotary_pos_emb,
+        torch_op=_native_op(),
         gems_op=flaggems_vllm.apply_rotary_pos_emb,
         dtypes=consts.FLOAT_DTYPES,
     )
@@ -88,7 +120,7 @@ def test_apply_rotary_pos_emb_interleaved_views():
     bench = InterleavedViewsBenchmark(
         input_fn=interleaved_inputs,
         op_name="apply_rotary_pos_emb",
-        torch_op=vllm_apply_rotary_pos_emb,
+        torch_op=_native_op(),
         gems_op=flaggems_vllm.apply_rotary_pos_emb,
         dtypes=[torch.bfloat16],
     )
