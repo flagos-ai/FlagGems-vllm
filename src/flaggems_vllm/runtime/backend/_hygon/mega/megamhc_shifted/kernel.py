@@ -160,12 +160,12 @@ def _mega_mhc_shifted_post_norm_kernel(
         tl.store(stats + (2 * row + 1) * TILES + tile, tl.sum(layer_sq, 0))
 
 
-@libentry()
-@triton.jit(do_not_specialize=["n"])
-def _mega_mhc_shifted_project_kernel(
+@triton.jit
+def _project_tiles(
     Updated,
     Fn,
     Partials,
+    Sq,
     n,
     WIDE_OFFSETS: tl.constexpr,
     K: tl.constexpr,
@@ -189,17 +189,44 @@ def _mega_mhc_shifted_project_kernel(
     rows = tile * BLOCK_M + tl.arange(0, BLOCK_M)
     cols = tl.arange(0, 32)
     acc = tl.full((BLOCK_M, 32), 0.0, tl.float32)
+    if Sq is not None:
+        sums = tl.zeros((BLOCK_M,), tl.float32)
     for offset in range(0, K // SPLITS, BLOCK_K):
         k = split * (K // SPLITS) + offset + tl.arange(0, BLOCK_K)
         a = tl.load(
             Updated + rows[:, None] * K + k[None, :], rows[:, None] < n, other=0.0
         )
         w = tl.load(Fn + cols[:, None] * K + k[None, :], cols[:, None] < 24, other=0.0)
-        acc = tl.dot(a.to(tl.float32), tl.trans(w), acc, input_precision="ieee")
+        af = a.to(tl.float32)
+        if Sq is not None:
+            # Deferred Post reuses the GEMM operand for the matching K split.
+            sums += tl.sum(af * af, 1)
+        acc = tl.dot(af, tl.trans(w), acc, input_precision="ieee")
+    if Sq is not None:
+        tl.store(Sq + split * n + rows, sums, rows < n)
     tl.store(
         Partials + (split * n + rows[:, None]) * 24 + cols[None, :],
         acc,
         (rows[:, None] < n) & (cols[None, :] < 24),
+    )
+
+
+@libentry()
+@triton.jit(do_not_specialize=["n"])
+def _mega_mhc_shifted_project_kernel(
+    Updated,
+    Fn,
+    Partials,
+    n,
+    WIDE_OFFSETS: tl.constexpr,
+    K: tl.constexpr,
+    SPLITS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    # Keep the existing launcher ABI. This path produces squares in Post.
+    _project_tiles(
+        Updated, Fn, Partials, None, n, WIDE_OFFSETS, K, SPLITS, BLOCK_M, BLOCK_K
     )
 
 

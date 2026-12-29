@@ -16,6 +16,7 @@
 
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 from flaggems_vllm.utils.triton_version_utils import supports_tle_primitives
 
@@ -35,8 +36,12 @@ else:
 
 
 @triton.jit
-def _normalize_mix(values, total, USE_RECIPROCAL: tl.constexpr):
+def _normalize_mix(values, total, USE_RECIPROCAL: tl.constexpr, FAST_RCP: tl.constexpr):
     if USE_RECIPROCAL:
+        if FAST_RCP:
+            # The deferred V4.1 boundary guarantees strictly positive sums.
+            # Reuse one HCU reciprocal across each Sinkhorn row or column.
+            return values * libdevice.fast_dividef(1.0, total)
         # Sinkhorn totals are positive. Reuse a squared reciprocal square
         # root per row/column to avoid the HCU FP32 division fixup sequence.
         inv_sqrt = tl.rsqrt(total)
@@ -83,6 +88,7 @@ def _store_comb(
     SINK_REPEAT: tl.constexpr,
     USE_RECIPROCAL: tl.constexpr,
     UNROLL: tl.constexpr,
+    FAST_RCP: tl.constexpr = False,
 ):
     idx = tl.arange(0, HC)
     comb_idx = idx[:, None] * HC + idx[None, :]
@@ -90,18 +96,18 @@ def _store_comb(
     comb = comb_proj * rms_inv
     comb = comb * scale_2 + tl.load(base_ptr + 2 * HC + comb_idx)
     comb = tl.exp(comb - tl.max(comb, axis=1)[:, None])
-    comb = _normalize_mix(comb, tl.sum(comb, axis=1)[:, None], USE_RECIPROCAL)
+    comb = _normalize_mix(comb, tl.sum(comb, axis=1)[:, None], USE_RECIPROCAL, FAST_RCP)
     comb = comb + SINK_EPS
     comb = _normalize_mix(
-        comb, tl.sum(comb, axis=0)[None, :] + SINK_EPS, USE_RECIPROCAL
+        comb, tl.sum(comb, axis=0)[None, :] + SINK_EPS, USE_RECIPROCAL, FAST_RCP
     )
     # Only fixed, measured specializations opt into unrolling.
     for _ in tl.range(SINK_REPEAT - 1, loop_unroll_factor=UNROLL):
         comb = _normalize_mix(
-            comb, tl.sum(comb, axis=1)[:, None] + SINK_EPS, USE_RECIPROCAL
+            comb, tl.sum(comb, axis=1)[:, None] + SINK_EPS, USE_RECIPROCAL, FAST_RCP
         )
         comb = _normalize_mix(
-            comb, tl.sum(comb, axis=0)[None, :] + SINK_EPS, USE_RECIPROCAL
+            comb, tl.sum(comb, axis=0)[None, :] + SINK_EPS, USE_RECIPROCAL, FAST_RCP
         )
     tl.store(comb_out_ptr + token * HC * HC + comb_idx, comb)
 

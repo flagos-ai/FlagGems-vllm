@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Benchmark the in-layer attention to FFN boundary on Hygon BW1101.
+"""Benchmark the local and deferred shifted mHC boundaries on Hygon BW1101.
 
 Use cudagraph mode for AITER + LightOp decode and operator mode for
-DeepGEMM Mega mHC prefill. Both use the incoming pre-mix.
+DeepGEMM Mega mHC prefill. The deferred Decode benchmark includes FP8 output.
 """
 
 from pathlib import Path
@@ -111,6 +111,44 @@ class InLayerReference:
         return r, post.unsqueeze(-1), comb, normed, pre, r.new_empty(0, 5120)
 
 
+class DeferredReference:
+    """Complete SGLang HIP boundary, including all pending coefficient work."""
+
+    def __init__(self, quantize=True):
+        self.hip = pytest.importorskip("sglang.kernels.ops.layernorm.mhc_boundary_hip")
+        if not hasattr(self.hip, "rmsnorm_per_token_fp8_with_sinkhorn"):
+            pytest.skip("requires the SGLang HCU deferred mHC boundary")
+        self.quantize = quantize
+
+    def __call__(self, x, r, post, comb, pre, fn, scale, base, weight):
+        updated, y, c = self.hip.hc_boundary_fused_deferred(
+            x, r, post, comb, pre, fn, scale, base, 4, 20, 1e-20, 1e-6
+        )
+        if self.quantize:
+            (q, sf, _), norm = self.hip.rmsnorm_per_token_fp8_with_sinkhorn(
+                y, weight, 1e-20, c
+            )
+        else:
+            _, norm = self.hip.rmsnorm_with_sinkhorn(
+                y, weight, 1e-20, c, fake_quant=False
+            )
+            q = sf = None
+        return updated, y, norm, q, sf, *c.tensors()
+
+
+def run_deferred(x, r, post, comb, pre, fn, scale, base, weight, *, quantize=True):
+    updated, y, mix, sq = flaggems_vllm.mega_mhc_shifted_partials(
+        x, r, post, comb, pre, fn
+    )
+    return (
+        updated,
+        y,
+        *flaggems_vllm.mega_mhc_shifted_norm(
+            y, weight, mix, sq, scale, base, quantize=quantize
+        ),
+    )
+
+
 class MegaMHCShiftedBenchmark(base.Benchmark):
     """Measure both implementations with the same activations and FP32 weights."""
 
@@ -118,16 +156,19 @@ class MegaMHCShiftedBenchmark(base.Benchmark):
     DEFAULT_DTYPES = [torch.bfloat16]
     DEFAULT_SHAPE_DESC = "N, H"
 
-    def __init__(self, *, mega_boundary):
+    def __init__(self, *, mega_boundary, deferred=False):
         if not torch.cuda.is_available() or (
             torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx938"
         ):
             pytest.skip("requires gfx938")
         self.mega_boundary = mega_boundary
+        self.deferred = deferred
         super().__init__(
             op_name="megamhc_shifted",
-            torch_op=InLayerReference(mega_boundary),
-            gems_op=flaggems_vllm.mega_mhc_shifted,
+            torch_op=(
+                DeferredReference() if deferred else InLayerReference(mega_boundary)
+            ),
+            gems_op=run_deferred if deferred else flaggems_vllm.mega_mhc_shifted,
         )
 
     strict_vendor_baseline = True
@@ -161,6 +202,20 @@ class MegaMHCShiftedBenchmark(base.Benchmark):
         for n, h in self.shapes:
             args, kwargs = _build_inputs(n, h, dtype, self.device)
             x, residual, post, comb, fn, scale, base = args[:7]
+            if self.deferred:
+                yield (
+                    x,
+                    residual,
+                    post.squeeze(-1),
+                    comb,
+                    kwargs["pre_mix"],
+                    fn,
+                    scale,
+                    base,
+                    kwargs["norm_weight"],
+                    {},
+                )
+                continue
             self.torch_op.prepare(fn)
             kwargs.update(
                 norm_eps=1e-20, capture_aux=False, mega_boundary=self.mega_boundary
@@ -196,3 +251,11 @@ def test_megamhc_shifted_prefill_mega():
     if base.Config.mode == base.consts.BenchMode.CUDAGRAPH:
         pytest.skip("HCU CP8 only uses Mega mHC in eager prefill")
     MegaMHCShiftedBenchmark(mega_boundary=True).run()
+
+
+@pytest.mark.megamhc_shifted
+def test_megamhc_shifted_deferred():
+    """Decode with the native HIP fused boundary and per-token FP8."""
+    if base.Config.mode == base.consts.BenchMode.OPERATOR:
+        pytest.skip("HCU CP8 uses graph replay for decode")
+    MegaMHCShiftedBenchmark(mega_boundary=False, deferred=True).run()

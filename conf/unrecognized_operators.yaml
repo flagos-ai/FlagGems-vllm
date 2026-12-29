@@ -135,6 +135,10 @@ ops:
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: mega_mhc_shifted
   description: Hygon Python entry point for megamhc_shifted in conf/operators.yaml.
+- id: mega_mhc_shifted_norm
+  description: Hygon deferred norm and coefficient stage for megamhc_shifted.
+- id: mega_mhc_shifted_partials
+  description: Hygon deferred projection stage for megamhc_shifted.
 - id: megamoe
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: megamoe_fp8

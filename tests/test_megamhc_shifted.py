@@ -612,3 +612,163 @@ def test_megamhc_shifted_cpp_fallback(mega_mhc_shifted, monkeypatch, shifted_mod
     api._PLANS[key] = plan._replace(submit=submit_error)
     with pytest.raises(RuntimeError, match="HIP submission error"):
         mega_mhc_shifted(**args)
+
+
+def _deferred_args(n):
+    a = _sglang_inputs(n)
+    return tuple(
+        a[k]
+        for k in (
+            "x",
+            "residual",
+            "post_layer_mix",
+            "comb_res_mix",
+            "pre_mix",
+            "fn",
+            "hc_scale",
+            "hc_base",
+            "norm_weight",
+        )
+    )
+
+
+def _check_deferred(outputs, reference):
+    assert len(outputs) == len(reference) == 8
+    for i, (out, ref) in enumerate(zip(outputs, reference)):
+        if ref is None:
+            assert out is None
+            continue
+        assert out.shape == ref.shape and out.dtype == ref.dtype
+        assert out.device == ref.device and out.is_contiguous()
+        if i < 5:
+            # Residual, pre-norm combine, norm, FP8 codes and scales.
+            assert torch.equal(out.view(torch.uint8), ref.view(torch.uint8))
+        else:
+            torch.testing.assert_close(out, ref, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.megamhc_shifted
+@pytest.mark.parametrize("quantize", [False, True])
+@pytest.mark.parametrize(
+    "n",
+    (
+        [1, 16, 33]
+        if QUICK_MODE
+        else [1, 2, 4, 7, 8, 11, 12, 16, 24, 31, 32, 33, 129, 257, 1025]
+    ),
+)
+def test_megamhc_shifted_deferred_native(mega_mhc_shifted, n, quantize):
+    from benchmark.test_megamhc_shifted import DeferredReference, run_deferred
+
+    args = _deferred_args(n)
+    expected = DeferredReference(quantize)(*args)
+    _check_deferred(run_deferred(*args, quantize=quantize), expected)
+
+
+@pytest.mark.megamhc_shifted
+def test_megamhc_shifted_deferred_outputs(mega_mhc_shifted, monkeypatch):
+    from flaggems_vllm.runtime.backend._hygon.mega.megamhc_shifted import (  # noqa: flaggems_vllm_dispatch
+        boundary,
+        boundary_kernel,
+    )
+
+    # Portable Triton must work when the backend rejects extract_tile.
+    for jit in (
+        boundary_kernel._boundary_project_kernel,
+        boundary_kernel._boundary_norm_mix_kernel,
+    ):
+        n_arg = next(p for p in jit.jit_function.params if p.name == "n")
+        assert not n_arg.is_constexpr and n_arg.do_not_specialize
+        assert n_arg.num in jit.do_not_specialize_indices
+    from benchmark.test_megamhc_shifted import run_deferred
+
+    args = _deferred_args(9)
+    reference = run_deferred(*args)
+    monkeypatch.setattr(boundary, "_HAS_TLE_EXTRACT", False)
+    _check_deferred(run_deferred(*args), reference)
+    x, r, p, c, old, fn, s, b, g = args
+    x.zero_()
+    r.zero_()
+    rows = (torch.empty_like(r), torch.empty_like(x))
+    u, y, mix, sq = gems.mega_mhc_shifted_partials(
+        x, r, p.unsqueeze(-1), c, old, fn, out=rows
+    )
+    assert u is rows[0] and y is rows[1]
+    dest = (torch.empty_like(old), torch.empty_like(p), torch.empty_like(c))
+    norm, q, sf, pre, post, comb = gems.mega_mhc_shifted_norm(
+        y, g, mix, sq, s, b, mix_out=dest
+    )
+    assert pre is dest[0] and post is dest[1] and comb is dest[2]
+    assert torch.count_nonzero(q.float()) == 0
+    assert torch.count_nonzero(norm) == 0
+    torch.testing.assert_close(
+        sf, torch.full_like(sf, 1.0 / (448.0 * 512.0)), rtol=0, atol=0
+    )
+    assert torch.isfinite(comb).all()
+    with pytest.raises(ValueError, match="overlap"):
+        gems.mega_mhc_shifted_partials(x, r, p, c, old, fn, out=(r, y))
+    with pytest.raises(ValueError, match="overlap"):
+        gems.mega_mhc_shifted_norm(y, g, mix, sq, s, b, mix_out=(pre, pre, comb))
+    with pytest.raises(ValueError, match="part_mix"):
+        gems.mega_mhc_shifted_norm(y, g, mix[:-1], sq, s, b)
+    with pytest.raises(ValueError, match="pre_mix"):
+        gems.mega_mhc_shifted_partials(x, r, p, c, None, fn)
+    with pytest.raises(TypeError, match="quantize"):
+        gems.mega_mhc_shifted_norm(y, g, mix, sq, s, b, quantize="true")
+    u, y, mix, sq = gems.mega_mhc_shifted_partials(
+        x[:0], r[:0], p[:0], c[:0], old[:0], fn
+    )
+    assert mix.shape[1:] == (0, 24) and sq.shape == (mix.shape[0], 0)
+    assert [v.shape for v in gems.mega_mhc_shifted_norm(y, g, mix, sq, s, b)] == [
+        (0, 5120),
+        (0, 5120),
+        (0, 1),
+        (0, 4),
+        (0, 4),
+        (0, 4, 4),
+    ]
+
+
+@pytest.mark.megamhc_shifted
+def test_megamhc_shifted_deferred_replay(mega_mhc_shifted):
+    from benchmark.test_megamhc_shifted import DeferredReference, run_deferred
+
+    ref = DeferredReference()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for n in [3, 24]:
+            args = _deferred_args(n)
+            run_deferred(*args)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                result = run_deferred(*args)
+            args[0].neg_()
+            graph.replay()
+            _check_deferred(result, ref(*args))
+    torch.cuda.current_stream().wait_stream(stream)
+
+
+@pytest.mark.megamhc_shifted
+def test_megamhc_shifted_deferred_quantization(mega_mhc_shifted):
+    from benchmark.test_megamhc_shifted import DeferredReference, run_deferred
+
+    # Collapse to all ones, making each BF16 norm value equal to its weight.
+    # Include negative zero and both sides of FP8 rounding boundaries.
+    args = _deferred_args(1)
+    x, r, p, c, pre, _, _, _, weight = args
+    x.fill_(1)
+    r.zero_()
+    p.fill_(1)
+    c.zero_()
+    pre.fill_(0.25)
+    idx = torch.arange(weight.numel() // 2, device=x.device)
+    values = torch.ldexp((128 + idx % 128).float(), -(idx // 128) - 7)
+    values[0] = 0
+    ref = DeferredReference()
+    for peak in (1.0, 1.125, 1.75):
+        pos = values.clamp_max(peak)
+        weight.copy_(torch.cat((pos, -pos)))
+        expected = ref(*args)
+        assert expected[3].view(torch.uint8)[0, len(pos)].item() == 128
+        _check_deferred(run_deferred(*args), expected)
