@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from typing import Callable, Tuple
 
@@ -520,13 +521,19 @@ def create_mega_mhc_context(
             grid = (tiles * splits,)
             kernel = _megamhc_kernel
             wide = residual.numel() > 2**31
-            args = (tokens, splits, 32, 32, rows, tokens % 32 == 0, wide)
+            full = tokens % 32 == 0
+            args = (tokens, splits, 32, 32, rows, full, wide)
             warps = 4
-        # Override the MHC module's global LLC setting locally. Enabling
-        # it increases latency for these short MP31 kernels.
+        # Keep the MP31 LLC scheduling choice local to this kernel. Short
+        # launches are faster without it. For larger inputs, respect explicit
+        # FlagTree overrides and use the measured default otherwise.
         options = dict(num_warps=warps, num_stages=1)
         if tokens <= 512:
             options["enable_llc_opt"] = False
+        elif "TRITON_MUSA_ENABLE_LLC_OPT" not in os.environ:
+            # With eight splits the full-tile kernel loses its gain above
+            # 28 tiles. The masked tail kernel still benefits there.
+            options["enable_llc_opt"] = not (splits == 8 and full and tiles > 28)
         # Specialize with the validated output dtypes/alignment without launching.
         templates = (residual, post_layer_mix, comb_res_mix, x)
         kernel.warmup(

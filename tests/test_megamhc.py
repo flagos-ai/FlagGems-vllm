@@ -438,6 +438,41 @@ def test_megamhc_musa_single_kernel(tokens):
         _assert_single_kernel(replay, stream, activity)
 
 
+@pytest.mark.parametrize(
+    ("tokens", "override", "expected"),
+    [
+        (512, None, False),
+        (512, "1", False),
+        (513, None, True),
+        (513, "0", None),
+        (513, "1", None),
+        (896, None, True),
+        (928, None, False),
+        (1024, None, False),
+        (1028, None, True),
+        (1056, None, True),
+    ],
+)
+def test_megamhc_musa_llc_option(monkeypatch, tokens, override, expected):
+    inputs = _make_inputs(tokens, _require_mp31())
+    from triton.runtime import JITFunction
+
+    key = "TRITON_MUSA_ENABLE_LLC_OPT"
+    if override is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, override)
+    warmup = Mock()
+    monkeypatch.setattr(JITFunction, "warmup", warmup)
+    flaggems_vllm.create_mega_mhc_context(*inputs.values())
+    warmup.assert_called_once()
+    if expected is None:
+        assert "enable_llc_opt" not in warmup.call_args.kwargs
+    else:
+        assert warmup.call_args.kwargs["enable_llc_opt"] is expected
+    assert os.environ.get(key) == override
+
+
 def test_megamhc_musa_rejects_empty_input():
     inputs = _make_inputs(0, _require_mp31())
     with pytest.raises(NotImplementedError):
