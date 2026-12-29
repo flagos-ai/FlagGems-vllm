@@ -48,11 +48,12 @@ def _muse_spark_mul_tanh_soft_cap_kernel(
 ):
     pid = tl.program_id(0)
     num_progs = tl.num_programs(0)
-    num_tiles = (total_items + BLOCK_SIZE - 1) // BLOCK_SIZE
+    total_items_i64 = total_items.to(tl.int64)
+    num_tiles = (total_items_i64 + BLOCK_SIZE - 1) // BLOCK_SIZE
     # GCU caps grid.x at 65535, so tiles are grid-strided for large tensors.
     for tile_id in range(pid, num_tiles, num_progs):
         offsets = tile_id.to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        mask = offsets < total_items
+        mask = offsets < total_items_i64
         x = tl.load(input_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
         y = soft_cap_temp * tanh((x * multiplier) / soft_cap_temp)
         tl.store(out_ptr + offsets, y, mask=mask)

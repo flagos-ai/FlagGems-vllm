@@ -38,10 +38,7 @@ SAME_DEVICE_VENDORS = ("mthreads", "thead")
 NATIVE_VENDORS = ("nvidia", *SAME_DEVICE_VENDORS)
 
 
-pytestmark = [
-    pytest.mark.mamba_mixer2,
-    pytest.mark.usefixtures("require_mamba_mixer2_accelerator"),
-]
+pytestmark = pytest.mark.usefixtures("require_mamba_mixer2_accelerator")
 
 
 def pytest_generate_tests(metafunc):
@@ -692,11 +689,14 @@ def _run_case(case):
         _record_performance_summary(case, bench._details)
 
 
+# optest looks for op_timeout and the operator marker on the same function.
 @pytest.mark.op_timeout(12600)
+@pytest.mark.mamba_mixer2
 def test_mamba_mixer2(case):
     _run_case(case)
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize(
     "modern_case",
     workload.modern_cases(),
