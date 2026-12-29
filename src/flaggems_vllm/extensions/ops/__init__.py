@@ -19,4 +19,8 @@ compiler, so it runs on any backend. Vendor specializations belong under
 ``extensions/backends/_<vendor>[/<arch>]/ops/`` instead.
 """
 
-__all__ = []
+from flaggems_vllm.extensions.ops.moe_align_block_size_small_fused import (
+    moe_align_block_size_small_fused,
+)
+
+__all__ = ["moe_align_block_size_small_fused"]

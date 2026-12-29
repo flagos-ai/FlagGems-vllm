@@ -90,6 +90,8 @@ def moe_sum(
     router_weights: torch.Tensor | None = None,
     topk_ids: torch.Tensor | None = None,
     num_experts: int | None = None,
+    *,
+    full_row: bool = False,
 ):
     """Use a statically-unrolled reduction for contiguous Qwen MoE outputs.
 
@@ -97,6 +99,7 @@ def moe_sum(
     ``route >= num_experts``) so uninitialized GEMM2 slots for skipped routes
     never enter the reduction, even when they contain NaN.
     """
+    logger.debug("GEMS_METAX MOE_SUM")
     num_tokens, topk, hidden_size = input.shape
     if topk_ids is not None:
         if topk_ids.shape != input.shape[:2]:
@@ -133,8 +136,11 @@ def moe_sum(
     logger.debug("GEMS_METAX QWEN MOE SUM")
     use_qwen3_5_launch = topk == 10
     block_size = 256 if use_qwen3_5_launch else _metax_moe_sum_block_size(hidden_size)
+    # One full row per CTA avoids loading the same IDs and weights twice.
+    if full_row:
+        block_size = 2048
     grid = (num_tokens, triton.cdiv(hidden_size, block_size))
-    launch_kwargs = {"num_warps": 4 if use_qwen3_5_launch else 8}
+    launch_kwargs = {"num_warps": 4 if use_qwen3_5_launch or full_row else 8}
     if use_qwen3_5_launch:
         launch_kwargs["num_stages"] = 1
     _qwen_moe_sum_kernel[grid](
