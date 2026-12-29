@@ -12,17 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Optional
-
 import pytest
 import torch
 
 import flaggems_vllm
+from tests.rope_reference import vllm_apply_rotary_pos_emb
 
 from . import base, consts
 
 
 class RopeBenchmark(base.GenericBenchmark):
+    strict_vendor_baseline = True
+
     def set_more_shapes(self):
         # self.shapes is a list of tuples, each containing three elements:
         # (batch, num_heads, seq_len, head_size).
@@ -55,42 +56,12 @@ def rope_input_fn(shape, dtype, device):
     yield q, k, cos, sin
 
 
-# Copied from transformers.models.llama.modeling_llama.rotate_half
-# https://github.com/huggingface/transformers/blob/main/src/transformers/models/llama/modeling_llama.py
-def rotate_fn(x):
-    """Rotates half the hidden dims of the input."""
-    x1 = x[..., : x.shape[-1] // 2]
-    x2 = x[..., x.shape[-1] // 2 :]
-    return torch.cat((-x2, x1), dim=-1)
-
-
-def torch_apply_rotary_pos_emb(
-    q,
-    k,
-    cos,
-    sin,
-    position_ids: Optional[torch.Tensor] = None,
-    rotary_interleaved: bool = False,
-):
-    q = q.float()
-    k = k.float()
-    cos = cos[None, : q.size(-3), None, :]
-    sin = sin[None, : q.size(-3), None, :]
-    cos = torch.repeat_interleave(cos, 2, dim=-1)  # [bs, seq_len, 1, dim]
-    sin = torch.repeat_interleave(sin, 2, dim=-1)  # [bs, seq_len, 1, dim]
-
-    q_embed = (q * cos) + (rotate_fn(q) * sin)
-    k_embed = (k * cos) + (rotate_fn(k) * sin)
-
-    return q_embed, k_embed
-
-
 @pytest.mark.apply_rotary_pos_emb
 def test_apply_rotary_pos_emb():
     bench = RopeBenchmark(
         input_fn=rope_input_fn,
         op_name="apply_rotary_pos_emb",
-        torch_op=torch_apply_rotary_pos_emb,
+        torch_op=vllm_apply_rotary_pos_emb,
         gems_op=flaggems_vllm.apply_rotary_pos_emb,
         dtypes=consts.FLOAT_DTYPES,
     )
@@ -112,27 +83,12 @@ def interleaved_inputs(shape, dtype, device):
     yield q, k, cos, sin, positions, True
 
 
-def torch_interleaved(q, k, cos, sin, position_ids, rotary_interleaved):
-    c = cos[position_ids].float().unsqueeze(1)
-    s = sin[position_ids].float().unsqueeze(1)
-
-    def rotate(x):
-        even, odd = x.float().unflatten(-1, (-1, 2)).unbind(-1)
-        return (
-            torch.stack((even * c - odd * s, odd * c + even * s), -1)
-            .flatten(-2)
-            .to(x.dtype)
-        )
-
-    return rotate(q), rotate(k)
-
-
 @pytest.mark.apply_rotary_pos_emb
 def test_apply_rotary_pos_emb_interleaved_views():
     bench = InterleavedViewsBenchmark(
         input_fn=interleaved_inputs,
         op_name="apply_rotary_pos_emb",
-        torch_op=torch_interleaved,
+        torch_op=vllm_apply_rotary_pos_emb,
         gems_op=flaggems_vllm.apply_rotary_pos_emb,
         dtypes=[torch.bfloat16],
     )
