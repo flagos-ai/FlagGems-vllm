@@ -181,10 +181,9 @@ def _launch(input, router_weight, *, block_m, block_k, num_warps):
     return output
 
 
-@torch.library.custom_op("flaggems_vllm::fp32_router_gemm", mutates_args=())
-def _fp32_router_gemm_op(
-    input: torch.Tensor, router_weight: torch.Tensor
-) -> torch.Tensor:
+def fp32_router_gemm(input: torch.Tensor, router_weight: torch.Tensor) -> torch.Tensor:
+    """Fresh FP32 [M,128] logits for input [M,6144], weight [128,6144]."""
+    logger.debug("GEMS_ENFLAME FP32_ROUTER_GEMM")
     _check(input, router_weight)
     if input.shape[0] == 0:
         return torch.empty(
@@ -211,18 +210,3 @@ def _fp32_router_gemm_op(
         block_m = 32
     block_k = 2048 if m <= 16 else 1024
     return _launch(input, router_weight, block_m=block_m, block_k=block_k, num_warps=1)
-
-
-@_fp32_router_gemm_op.register_fake
-def _fp32_router_gemm_fake(input, router_weight):
-    _check(input, router_weight)
-    return torch.empty(
-        (input.shape[0], router_weight.shape[0]),
-        dtype=torch.float32,
-        device=input.device,
-    )
-
-
-def fp32_router_gemm(input, router_weight):
-    """Fresh FP32 [M,128] logits for input [M,6144], weight [128,6144]."""
-    return _fp32_router_gemm_op(input, router_weight)
