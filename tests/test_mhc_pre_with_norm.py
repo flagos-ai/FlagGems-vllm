@@ -6,7 +6,9 @@ import flaggems_vllm as gems
 
 
 @pytest.mark.mhc_pre_with_norm
-@pytest.mark.skipif(gems.vendor_name != "mthreads", reason="MThreads only")
+@pytest.mark.skipif(
+    gems.vendor_name not in ("mthreads", "enflame"), reason="MThreads only"
+)
 @pytest.mark.parametrize("tokens", [1, 7, 8, 16, 32, 63, 64, 65])
 @pytest.mark.parametrize("variant", ["weighted", "no_norm", "strided"])
 def test_mhc_pre_with_norm(tokens, variant):
