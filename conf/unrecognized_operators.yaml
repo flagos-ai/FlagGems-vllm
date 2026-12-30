@@ -39,6 +39,12 @@ ops:
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: clear_fused_matmul_reduce_scatter_cache
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: compress_norm_rope_store_bf16
+  description: Hygon compressor building block matching vllm_hcu compress_norm_rope_store_bf16 (vllm-plugin-das), exported for the tests and benchmark; pending registration in conf/operators.yaml.
+- id: compress_norm_rope_store_triton
+  description: Hygon compressor building block matching the vLLM-DAS compress_norm_rope_store_triton signature, exported for the tests and benchmark; pending registration in conf/operators.yaml.
+- id: compress_norm_rope_store_two_stage_triton
+  description: Hygon two-stage C128 compress_norm_rope_store entry matching the vLLM-DAS signature, exported for the tests and benchmark; pending registration in conf/operators.yaml.
 - id: compressor_prepared
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: concat_mla_q
@@ -57,6 +63,8 @@ ops:
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: create_megagate_context
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: deepseek_v4_compressor
+  description: Hygon end-to-end fused DeepSeek-V4 compressor aligned with vLLM-DAS, exported for the tests and benchmark; pending registration in conf/operators.yaml.
 - id: flash_attention_fwd
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: flash_attn_varlen_func_w8a8_fp8
@@ -107,6 +115,8 @@ ops:
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: hadamard128
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: hcu_linear_bf16_fp32
+  description: Hygon BF16/FP16 to FP32 projection matching torch.ops.vllm.hcu_linear_bf16_fp32, exported for the tests and benchmark; pending registration in conf/operators.yaml.
 - id: ihc_post
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: ihc_pre
@@ -229,6 +239,8 @@ ops:
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: safe_kda_gate_chunk_cumsum
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: save_partial_states
+  description: Hygon save_partial_states matching the vLLM-DAS signature, exported for the tests and benchmark; pending registration in conf/operators.yaml.
 - id: scaled_int8_quant
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: scatter_decode_tokens
