@@ -14,7 +14,12 @@
 
 """Hygon MegaMHC Shifted."""
 
-from .api import mega_mhc_shifted
+from .api import mega_mhc_shifted, prepare_jit
 from .boundary import mega_mhc_shifted_norm, mega_mhc_shifted_partials
 
-__all__ = ["mega_mhc_shifted", "mega_mhc_shifted_norm", "mega_mhc_shifted_partials"]
+__all__ = [
+    "mega_mhc_shifted",
+    "mega_mhc_shifted_norm",
+    "mega_mhc_shifted_partials",
+    "prepare_jit",
+]

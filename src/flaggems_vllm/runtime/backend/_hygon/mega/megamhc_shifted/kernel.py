@@ -17,9 +17,14 @@
 import triton
 import triton.language as tl
 
+# libtriton_jit imports this file by path, outside its package context.
+from flaggems_vllm.runtime.backend._hygon.mega.megamhc_shifted._mhc_shared import (
+    _coeff_epilogue,
+    _store_comb,
+    _store_pre_post,
+    tle,
+)
 from flaggems_vllm.utils import libentry
-
-from ._mhc_shared import _coeff_epilogue, _store_comb, _store_pre_post, tle
 
 
 @triton.jit

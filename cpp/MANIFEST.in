@@ -1,1 +1,2 @@
 include setup_cpp.py
+recursive-include csrc/hcu *.cpp *.h

@@ -50,6 +50,7 @@ def test_megamhc_shifted_export(shifted_modules):
     registered = dict(gems.runtime.backend.get_customized_ops())
     assert registered["mega_mhc_shifted"] is api.mega_mhc_shifted
     assert gems.mega_mhc_shifted is api.mega_mhc_shifted
+    assert gems.megamhc_shifted is gems.mega_mhc_shifted
     assert gems.mhc_shifted_post_pre is not gems.mega_mhc_shifted
 
 
@@ -424,7 +425,9 @@ def test_megamhc_shifted_dynamic_grid(
     mega_mhc_shifted, monkeypatch, mega_boundary, shifted_modules
 ):
     """Reuse dynamic plans across more distinct row counts than the old cache held."""
-    api, kernel, _ = shifted_modules
+    api, kernel, _host = shifted_modules
+    # Exercise the Python grid cache independently of the HCU extension.
+    monkeypatch.setattr(_host, "ENABLED", False)
 
     capacity = 257
     rows = range(512, 512 + capacity)
@@ -518,7 +521,9 @@ def test_megamhc_shifted_cpp_rebind(
 
     if not _host.ENABLED or _host.extension() is None:
         pytest.skip("optional HCU host extension unavailable")
-    monkeypatch.setattr(api, "_PLANS", {})
+    assert api.prepare_jit() > 0
+    runner = api._get_runner(torch.cuda.current_device())
+    start, projected = runner.calls, runner.projected
     a, b = (_sglang_inputs(n) for n in rows)
     b["fn"] = torch.nn.Parameter(b["fn"], requires_grad=False)
     b["post_layer_mix"] = b["post_layer_mix"].unsqueeze(-1)
@@ -532,9 +537,8 @@ def test_megamhc_shifted_cpp_rebind(
         result = mega_mhc_shifted(**b, mega_boundary=True)
         again = mega_mhc_shifted(**a, mega_boundary=True)
     torch.cuda.current_stream().wait_stream(stream)
-    (plan,) = api._PLANS.values()
-    assert plan.submit.calls == 2
-    assert (plan.project is not None) == has_project
+    assert runner.calls - start == 3
+    assert runner.projected - projected == (3 if has_project else 0)
     _match_mega_bits(result, expected)
     _match_mega_bits(again, first)
     for x, y in zip(first[:5], again[:5]):
@@ -551,7 +555,7 @@ def test_megamhc_shifted_cpp_rebind(
     ):
         with pytest.raises(error):
             mega_mhc_shifted(**{**a, **changed}, mega_boundary=True)
-    assert plan.submit.calls == 2
+    assert runner.calls - start == 3
 
 
 @pytest.mark.megamhc_shifted
@@ -560,30 +564,34 @@ def test_megamhc_shifted_cpp_capture(mega_mhc_shifted, monkeypatch, shifted_modu
 
     if not _host.ENABLED or _host.extension() is None:
         pytest.skip("optional HCU host extension unavailable")
-    monkeypatch.setattr(api, "_PLANS", {})
     args = _sglang_inputs(16)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        expected = mega_mhc_shifted(**args)
-        # First capture may not build a C++ extension. A later eligible
-        # Eager hit must still bind the host plan.
+        with monkeypatch.context() as disabled:
+            disabled.setattr(_host, "ENABLED", False)
+            expected = mega_mhc_shifted(**args)
+        # A cold capture must not initialize a C++ launcher. A subsequent
+        # warm capture must still use the ordinary Triton graph path.
+        monkeypatch.setattr(api, "_RUNNERS", {})
+        monkeypatch.setattr(api, "_ACTIVE", None)
         pre = torch.cuda.CUDAGraph()
         with torch.cuda.graph(pre, stream=stream):
             a = mega_mhc_shifted(**args)
         pre.replay()
         _match_mega_bits(a, expected)
+        assert not api._RUNNERS
         _match_mega_bits(mega_mhc_shifted(**args), expected)
-        (plan,) = api._PLANS.values()
-        assert plan.submit.calls == 1
+        runner = api._get_runner(torch.cuda.current_device())
+        start = runner.calls
         post = torch.cuda.CUDAGraph()
         with torch.cuda.graph(post, stream=stream):
             b = mega_mhc_shifted(**args)
         args["x"].add_(0.125)
         post.replay()
-        assert plan.submit.calls == 1
+        assert runner.calls == start
         _match_mega_bits(mega_mhc_shifted(**args), b)
-        assert plan.submit.calls == 2
+        assert runner.calls == start + 1
     torch.cuda.current_stream().wait_stream(stream)
 
 
@@ -591,27 +599,102 @@ def test_megamhc_shifted_cpp_capture(mega_mhc_shifted, monkeypatch, shifted_modu
 def test_megamhc_shifted_cpp_fallback(mega_mhc_shifted, monkeypatch, shifted_modules):
     api, _, _host = shifted_modules
 
-    monkeypatch.setattr(api, "_PLANS", {})
+    monkeypatch.setattr(api, "_RUNNERS", {})
+    monkeypatch.setattr(api, "_ACTIVE", None)
     monkeypatch.setattr(_host, "ENABLED", True)
     monkeypatch.setattr(_host, "extension", lambda: None)
+    assert api.prepare_jit() == 0
     args = _sglang_inputs(16)
     base = mega_mhc_shifted(**args)
     _match_mega_bits(mega_mhc_shifted(**args), base)
-    ((key, plan),) = api._PLANS.items()
-    assert plan.submit is None
-    assert _host._abi(plan.post, _host._MIX) is None
+    _check_sglang(args, base)
 
-    # Pre-submit rejection is safe. A driver error must propagate and
-    # must never retry the same chain through the Triton runner.
-    api._PLANS[key] = plan._replace(submit=lambda inputs: None)
+    # A pre-submit rejection may take the Python path. A submission error
+    # must propagate without repeating any of the kernels.
+    def decline(inputs, mega):
+        return None
+
+    decline.device = args["x"].device.index
+    monkeypatch.setattr(_host, "extension", lambda: object())
+    monkeypatch.setattr(api, "_ACTIVE", decline)
     _match_mega_bits(mega_mhc_shifted(**args), base)
 
-    def submit_error(inputs):
+    def submit_error(inputs, mega):
         raise RuntimeError("HIP submission error")
 
-    api._PLANS[key] = plan._replace(submit=submit_error)
+    monkeypatch.setattr(api, "_ACTIVE", submit_error)
     with pytest.raises(RuntimeError, match="HIP submission error"):
         mega_mhc_shifted(**args)
+
+
+@pytest.mark.megamhc_shifted
+def test_megamhc_shifted_cpp_preload(mega_mhc_shifted, monkeypatch, shifted_modules):
+    api, _, host = shifted_modules
+    if not host.ENABLED or host.extension() is None:
+        pytest.skip("optional HCU host extension unavailable")
+    count = api.prepare_jit()
+    assert count > 0
+    runner = api._get_runner(torch.cuda.current_device())
+    initial = runner.calls
+    # Use both sides of every work-per-CU transition. Include nearby
+    # unprofiled shapes and a range with more than 256 distinct row counts.
+    ns = {1, 7, 39, 63, 113, 257, 641, 1025}
+    cu = api._check_device(torch.cuda.current_device())
+    for mega in (False, True):
+        table = api._jit_table(cu, mega)
+        for end, *_ in table[:-1]:
+            ns.update([end, end + 1])
+    if not QUICK_MODE:
+        ns.update(range(512, 769))
+    args = _sglang_inputs(max(ns))
+    src = ("x", "residual", "post_layer_mix", "comb_res_mix", "pre_mix")
+    tests = []
+    with monkeypatch.context() as disabled:
+        disabled.setattr(host, "ENABLED", False)
+        for n in sorted(ns):
+            a = {**args, **{name: args[name][:n] for name in src}}
+            for mega in (True, False):
+                ref = (
+                    mega_mhc_shifted(**a, mega_boundary=mega)
+                    if not 512 < n < 768
+                    else None
+                )
+                tests.append((a, mega, ref))
+    guard = host.extension()._ScopedFreeze()
+    try:
+        assert api.prepare_jit() == count
+        for a, mega, ref in reversed(tests):
+            value = mega_mhc_shifted(**a, mega_boundary=mega)
+            if ref is not None:
+                _match_mega_bits(value, ref)
+    finally:
+        del guard
+    assert runner.calls - initial == len(tests)
+
+
+@pytest.mark.megamhc_shifted
+def test_megamhc_shifted_cpp_preload_failure(
+    mega_mhc_shifted, shifted_modules, monkeypatch
+):
+    api, _, host = shifted_modules
+    if not host.ENABLED or host.extension() is None:
+        pytest.skip("optional HCU host extension unavailable")
+    monkeypatch.setattr(api, "_ACTIVE", None)
+    monkeypatch.setattr(api, "_RUNNERS", {})
+    guard = host.extension()._ScopedFreeze()
+    try:
+        with pytest.raises(RuntimeError, match="unfrozen"):
+            api.prepare_jit()
+    finally:
+        del guard
+    assert api._ACTIVE is None and not api._RUNNERS
+    assert api.prepare_jit() > 0
+    runner = api._ACTIVE
+    start = runner.calls
+    a = _sglang_inputs(19)
+    a["norm_eps"] = 1e-6
+    _check_sglang(a, mega_mhc_shifted(**a))
+    assert runner.calls == start
 
 
 def _deferred_args(n):

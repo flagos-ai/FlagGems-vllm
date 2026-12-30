@@ -254,6 +254,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.w8a8_block_int8_bmm import (
 )
 from flaggems_vllm.runtime.backend._hygon.ops.w8a8_block_matmul import w8a8_block_matmul
 
+# Also expose the operator registry ID alongside the original public spelling.
+megamhc_shifted = mega_mhc_shifted
+
 __all__ = [
     "apply_thinking_budget",
     "build_flashinfer_mixed_sparse_indices",
@@ -329,6 +332,7 @@ __all__ = [
     "mega_mhc_shifted_norm",
     "mega_mhc_shifted_partials",
     "megagate",
+    "megamhc_shifted",
     "megamoe_fp8",
     "megamoe_int8",
     "megapreattention",

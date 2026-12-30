@@ -1027,6 +1027,12 @@ def matching_targets_for_stem(stem: str, targets: set[str], root: str) -> list[s
     return sorted(set(prefix_matches))
 
 
+HCU_MHC_SHIFTED_DIRS = (
+    "src/flaggems_vllm/runtime/backend/_hygon/mega/megamhc_shifted/",
+    "cpp/csrc/hcu/mega/megamhc_shifted/",
+)
+
+
 MEGAGATE_SOURCE_DIRS = (
     "src/flaggems_vllm/runtime/backend/_nvidia/hopper/mega/megagate/",
     "src/flaggems_vllm/runtime/backend/_metax/mega/megagate/",
@@ -1057,9 +1063,7 @@ def tests_for_source(path: str, tests: set[str]) -> list[str]:
     ):
         return ["tests/test_mhc_ops.py"] if "tests/test_mhc_ops.py" in tests else []
 
-    if path.startswith(
-        "src/flaggems_vllm/runtime/backend/_hygon/mega/megamhc_shifted/"
-    ):
+    if path.startswith(HCU_MHC_SHIFTED_DIRS) or path == "cpp/csrc/hcu/jit.h":
         return (
             ["tests/test_megamhc_shifted.py"]
             if "tests/test_megamhc_shifted.py" in tests
@@ -1130,9 +1134,7 @@ def benchmarks_for_source(path: str, benchmarks: set[str]) -> list[str]:
             ["benchmark/test_mhc.py"] if "benchmark/test_mhc.py" in benchmarks else []
         )
 
-    if path.startswith(
-        "src/flaggems_vllm/runtime/backend/_hygon/mega/megamhc_shifted/"
-    ):
+    if path.startswith(HCU_MHC_SHIFTED_DIRS) or path == "cpp/csrc/hcu/jit.h":
         return (
             ["benchmark/test_megamhc_shifted.py"]
             if "benchmark/test_megamhc_shifted.py" in benchmarks

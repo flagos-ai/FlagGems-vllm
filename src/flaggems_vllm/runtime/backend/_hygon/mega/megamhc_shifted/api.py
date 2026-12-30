@@ -16,6 +16,8 @@
 
 from contextlib import nullcontext
 from functools import lru_cache
+from itertools import groupby
+from threading import RLock
 from typing import NamedTuple, Optional
 
 import torch
@@ -24,7 +26,7 @@ from triton.runtime import driver
 
 from flaggems_vllm.ops.mhc.mhc_shifted_post_pre import _check_common
 
-from . import _host
+from . import _host, kernel
 from ._mhc_shared import _HAS_TLE_EXTRACT, _align_bits
 from .kernel import (
     _mega_mhc_shifted_mix_kernel,
@@ -32,9 +34,9 @@ from .kernel import (
     _mega_mhc_shifted_project_kernel,
 )
 
-__all__ = ["mega_mhc_shifted"]
+__all__ = ["mega_mhc_shifted", "prepare_jit"]
 
-_DEFERRED = object()
+_STANDARD = (1e-20, 1e-6, 1e-6, 2.0, 20, 1e-20)
 _ENTRIES = (
     _mega_mhc_shifted_post_norm_kernel,
     _mega_mhc_shifted_project_kernel,
@@ -46,7 +48,6 @@ class _Plan(NamedTuple):
     post: tuple
     project: Optional[tuple]
     mix: tuple
-    submit: object
 
 
 # Y and Z are fixed by the schedule. Supply the current X dimension,
@@ -221,6 +222,76 @@ def _reduction_block(splits):
     return triton.next_power_of_2(splits)
 
 
+def _jit_table(cu, mega):
+    # Any larger BF16 residual exceeds the HCU 32-bit storage range.
+    # Keep one interval per schedule, never an exact-N dispatch table.
+    last = (2**31 - 1) // (2 * _K)
+
+    def select(n):
+        return _schedule(n, cu, mega, _HAS_TLE_EXTRACT)
+
+    rows = []
+    for (tiles, splits, split, gemm), group in groupby(range(1, last + 1), select):
+        rows.append(
+            (
+                max(group),
+                tiles,
+                splits,
+                _reduction_block(splits),
+                triton.next_power_of_2(tiles),
+                *(gemm or (0, 0, 0)),
+                split,
+            )
+        )
+    return rows
+
+
+_RUNNERS = {}
+_INIT_LOCK = RLock()
+_ACTIVE = None
+
+
+def _get_runner(device):
+    """Publish only fully prepared tables. Do not build anything in capture."""
+    global _ACTIVE
+    if device in _RUNNERS:
+        runner = _RUNNERS[device]
+        _ACTIVE = runner
+        return runner
+    ext = _host.extension()
+    if (
+        ext is None
+        or torch.cuda.is_current_stream_capturing()
+        or device != torch.cuda.current_device()
+    ):
+        return None
+    with _INIT_LOCK:
+        if device not in _RUNNERS:
+            cu = _check_device(device)
+            tables = tuple(_jit_table(cu, mega) for mega in (False, True))
+            runner = ext._MegaMHCShifted(
+                kernel.__file__, device, _HAS_TLE_EXTRACT, tables
+            )
+            runner.prepare()
+            _RUNNERS[device] = runner
+        runner = _RUNNERS[device]
+        _ACTIVE = runner
+    return runner
+
+
+def prepare_jit():
+    """Preload both regular V4.1 eager schedules on the current BW1101.
+
+    Call after selecting the worker device, before capture. Returns the
+    number of distinct signatures, or zero without the optional extension.
+    """
+    if not _host.ENABLED or not _HAS_TLE_EXTRACT or _host.extension() is None:
+        return 0
+    if not _can_submit() or torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("Prepare mHC outside graph capture and instrumentation")
+    return _get_runner(torch.cuda.current_device()).prepare()
+
+
 def mega_mhc_shifted(
     x,
     residual,
@@ -254,7 +325,8 @@ def mega_mhc_shifted(
 
     Row counts are runtime values. The Post kernel can also perform
     the FP32 projection. Larger workloads use a separate tiled GEMM.
-    Eligible warm Eager calls submit the same kernels from C++. Set
+    The optional HCU extension uses libtriton_jit for V4.1 eager calls.
+    Use prepare_jit() to preload it before serving, or allow lazy JIT. Set
     FLAGGEMS_MEGAMHC_SHIFTED_CPP=0 before import to use Triton launches.
 
     Set mega_boundary=True for the native Mega mHC prefill boundary
@@ -267,63 +339,52 @@ def mega_mhc_shifted(
         raise NotImplementedError(
             "MegaMHC Shifted requires reduced inputs, no auxiliary output and the current stream"
         )
-    settings = (
-        norm_eps,
-        mega_boundary,
-        rms_eps,
-        hc_pre_eps,
-        hc_sinkhorn_eps,
-        hc_post_mult_value,
-        sinkhorn_repeat,
-        _HAS_TLE_EXTRACT,
-    )
-    # Speculate only on the normal aligned, narrow-offset plan. Its C++
-    # launcher validates every live tensor and the stream before allocating.
-    # A miss goes through the original checks (including error semantics).
+    # The C++ path checks the current stream and every input on each call.
+    # Use the Python path for instrumentation, capture and other numerics.
     if (
-        _PLANS
-        and _can_submit()
-        and isinstance(x, torch.Tensor)
-        and x.is_cuda
-        and x.ndim == 2
-        and x.size(0) > 0
-        and sinkhorn_repeat >= 1
-        and norm_eps >= 0
-    ):
-        index = x.device.index
-        schedule = _schedule(
-            x.size(0), _check_device(index), mega_boundary, _HAS_TLE_EXTRACT
+        _host.ENABLED
+        and _HAS_TLE_EXTRACT
+        and _host.extension() is not None
+        and (
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            norm_eps,
         )
-        buffers = getattr(_HCU_KNOBS, "use_buffer_ops", True)
-        key = (index, False, schedule, *settings, buffers)
-        cached = _PLANS.get(key)
-        submit = cached.submit if cached is not None else None
-        if submit is _DEFERRED:
-            # Cold calls may be captured or instrumented. Wait for a normal
-            # Eager hit before compiling the host extension, once per build.
-            submit = None
-            if not torch.cuda.is_current_stream_capturing():
-                submit = _host.bind(
-                    cached.post, cached.project, cached.mix, index, schedule
-                )
-                if _PLANS.get(key) is cached:
-                    _PLANS[key] = cached._replace(submit=submit)
+        == _STANDARD
+        and _empty_hooks()
+        and _host.hooks_clear(_ENTRIES)
+    ):
+        submit = _ACTIVE
+        if submit is None and isinstance(x, torch.Tensor) and x.is_cuda:
+            submit = _get_runner(x.device.index)
         if submit is not None:
-            result = submit(
-                (
-                    x,
-                    residual,
-                    post_layer_mix,
-                    comb_res_mix,
-                    pre_mix,
-                    norm_weight,
-                    fn,
-                    hc_scale,
-                    hc_base,
-                )
+            tensors = (
+                x,
+                residual,
+                post_layer_mix,
+                comb_res_mix,
+                pre_mix,
+                norm_weight,
+                fn,
+                hc_scale,
+                hc_base,
             )
+            result = submit(tensors, mega_boundary)
             if result is not None:
                 return result
+            if (
+                isinstance(x, torch.Tensor)
+                and x.is_cuda
+                and x.device.index != submit.device
+            ):
+                other = _get_runner(x.device.index)
+                if other is not None:
+                    result = other(tensors, mega_boundary)
+                    if result is not None:
+                        return result
 
     n, hc, h, _ = _check_common(
         x,
@@ -384,6 +445,16 @@ def mega_mhc_shifted(
     # or [n, 2, tiles] sums for both projection and layer normalization.
     stats_width = 1 if tiles == 1 else 2 * tiles
     scratch = pre_mix.new_empty((n * (splits * _LOGITS + stats_width),))
+    settings = (
+        norm_eps,
+        mega_boundary,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        _HAS_TLE_EXTRACT,
+    )
     context = (
         _EMPTY
         if torch.cuda.current_device() == device.index
@@ -495,9 +566,7 @@ def mega_mhc_shifted(
             # constants or input layouts beyond the common set.
             if len(_PLANS) >= _MAX_PLANS:
                 _PLANS.pop(next(iter(_PLANS)), None)
-            # Only the ordinary specialization can be looked up speculatively.
-            submit = _DEFERRED if not wide_offsets and type(key[-1]) is bool else None
-            _PLANS[key] = _Plan(first, second, third, submit)
+            _PLANS[key] = _Plan(first, second, third)
         else:
             fast = _empty_hooks()
             _launch(plan.post, n, post_args, stream, fast)
