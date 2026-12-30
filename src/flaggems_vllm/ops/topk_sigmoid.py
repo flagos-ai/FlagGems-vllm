@@ -7,6 +7,7 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.runtime import torch_device_fn
+from flaggems_vllm.runtime.backend import register_op_wrapper
 from flaggems_vllm.utils import libentry
 
 
@@ -158,11 +159,7 @@ def _launch_topk_routing(
         )
 
 
-@torch.library.custom_op(
-    "flaggems_vllm::topk_sigmoid",
-    mutates_args=("topk_weights", "topk_indices", "token_expert_indices"),
-)
-def _topk_sigmoid_op(
+def _launch_topk_sigmoid(
     topk_weights: torch.Tensor,
     topk_indices: torch.Tensor,
     token_expert_indices: torch.Tensor,
@@ -182,6 +179,32 @@ def _topk_sigmoid_op(
         is_padding,
         sigmoid=True,
         scale=routed_scaling_factor,
+    )
+
+
+@torch.library.custom_op(
+    "flaggems_vllm::topk_sigmoid",
+    mutates_args=("topk_weights", "topk_indices", "token_expert_indices"),
+)
+def _topk_sigmoid_op(
+    topk_weights: torch.Tensor,
+    topk_indices: torch.Tensor,
+    token_expert_indices: torch.Tensor,
+    gating_output: torch.Tensor,
+    renormalize: bool = False,
+    e_score_correction_bias: torch.Tensor | None = None,
+    routed_scaling_factor: float = 1.0,
+    is_padding: torch.Tensor | None = None,
+) -> None:
+    _topk_sigmoid_impl.implementation(
+        topk_weights,
+        topk_indices,
+        token_expert_indices,
+        gating_output,
+        renormalize,
+        e_score_correction_bias,
+        routed_scaling_factor,
+        is_padding,
     )
 
 
@@ -224,3 +247,6 @@ def topk_sigmoid(
         routed_scaling_factor,
         is_padding,
     )
+
+
+_topk_sigmoid_impl = register_op_wrapper(topk_sigmoid, _launch_topk_sigmoid)

@@ -10,7 +10,10 @@ import torch
 import flaggems_vllm
 
 pytestmark = pytest.mark.skipif(
-    flaggems_vllm.vendor_name not in ("metax", "nvidia")
+    (
+        flaggems_vllm.vendor_name not in ("metax", "nvidia")
+        and flaggems_vllm.vendor_name != "enflame"
+    )
     or not torch.cuda.is_available(),
     reason="requires MetaX or NVIDIA CUDA",
 )
@@ -20,6 +23,8 @@ pytestmark = pytest.mark.skipif(
 def prefill():
     op = flaggems_vllm.flash_mla_paged_causal_prefill
     if flaggems_vllm.vendor_name == "metax":
+        return op
+    if flaggems_vllm.vendor_name == "enflame":
         return op
     if torch.cuda.get_device_capability()[0] < 8:
         pytest.skip("BF16 dot requires SM80 or newer")

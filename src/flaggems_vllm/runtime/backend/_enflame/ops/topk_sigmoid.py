@@ -236,11 +236,7 @@ def _gcu_int64_enabled():
     )
 
 
-@torch.library.custom_op(
-    "flaggems_vllm::topk_sigmoid",
-    mutates_args=("topk_weights", "topk_indices", "token_expert_indices"),
-)
-def _topk_sigmoid_op(
+def topk_sigmoid(
     topk_weights: torch.Tensor,
     topk_indices: torch.Tensor,
     token_expert_indices: torch.Tensor,
@@ -250,6 +246,7 @@ def _topk_sigmoid_op(
     routed_scaling_factor: float = 1.0,
     is_padding: torch.Tensor | None = None,
 ) -> None:
+    logger.debug("GEMS_ENFLAME TOPK_SIGMOID")
     assert gating_output.ndim == 2 and topk_weights.ndim == 2
     if gating_output.device.type != runtime.device.name:
         raise NotImplementedError(
@@ -362,39 +359,3 @@ def _topk_sigmoid_op(
                 num_warps=num_warps,
                 enable_fp_fusion=False,
             )
-
-
-@_topk_sigmoid_op.register_fake
-def _topk_sigmoid_fake(
-    topk_weights,
-    topk_indices,
-    token_expert_indices,
-    gating_output,
-    renormalize=False,
-    e_score_correction_bias=None,
-    routed_scaling_factor=1.0,
-    is_padding=None,
-):
-    return None
-
-
-def topk_sigmoid(
-    topk_weights: torch.Tensor,
-    topk_indices: torch.Tensor,
-    token_expert_indices: torch.Tensor,
-    gating_output: torch.Tensor,
-    renormalize: bool = False,
-    e_score_correction_bias: torch.Tensor | None = None,
-    routed_scaling_factor: float = 1.0,
-    is_padding: torch.Tensor | None = None,
-) -> None:
-    _topk_sigmoid_op(
-        topk_weights,
-        topk_indices,
-        token_expert_indices,
-        gating_output,
-        renormalize,
-        e_score_correction_bias,
-        routed_scaling_factor,
-        is_padding,
-    )

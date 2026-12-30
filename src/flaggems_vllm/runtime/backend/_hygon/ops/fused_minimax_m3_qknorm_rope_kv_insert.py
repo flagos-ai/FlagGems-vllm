@@ -12,13 +12,13 @@ def flat_memory_lowering():
     """Use flat accesses instead of the gfx936 clang-18 buffer lowering."""
     hcu = getattr(getattr(triton, "knobs", None), "hcu", None)
     if hcu is None or not hasattr(hcu, "use_buffer_ops"):
-        yield
+        yield False
         return
     # Match MegaMoE's workaround for malformed make.buffer.rsrc IR. Restore
     # the runtime knob after this operator's JIT launch.
     with hcu.scope():
         hcu.use_buffer_ops = False
-        yield
+        yield True
 
 
 def launch_config(tokens: int, heads: int) -> tuple[int, int]:
