@@ -10,5 +10,4 @@
 - hc_split_sinkhorn_forward
 - megamhc
 - megamoe_fp8_hygon
-- moe_align_block_size_small_fused
 - sparse_mla_fwd_interface

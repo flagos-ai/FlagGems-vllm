@@ -22,10 +22,10 @@ are not registered there yet; they are accepted, but each should be reviewed and
 moved over.
 
 Every name listed in ``__all__`` of the operator packages (top-level
-``flaggems_vllm``, ``ops``, ``deprecated``, and every backend ``ops/`` and
-``deprecated/`` package) must be an ``id`` in one of these files. The top-level
-``flaggems_vllm`` package may additionally export the public helpers in
-``PUBLIC_API``.
+``flaggems_vllm``, ``ops``, ``deprecated``, model packages, and backend
+``ops/`` and ``deprecated/`` packages) must be an ``id`` in one of these files.
+The top-level ``flaggems_vllm`` package may additionally export the public
+helpers in ``PUBLIC_API``.
 
 Every ``id`` in ``conf/operators.yaml`` must also appear by its exact name in
 one of those export lists. ``conf/operators_without_exports.yaml`` tracks the
@@ -66,6 +66,7 @@ GENERIC_INITS = [
     SRC / "deprecated" / "__init__.py",
 ]
 BACKEND_ROOT = SRC / "runtime" / "backend"
+MODELS_ROOT = SRC / "models"
 
 # ``__all__ = ["*"]`` in a backend package means "everything in the module".
 WILDCARD = "*"
@@ -102,6 +103,8 @@ def read_missing_export_ids() -> set[str]:
 
 
 def is_operator_init(path: Path) -> bool:
+    if path.is_relative_to(MODELS_ROOT):
+        return path.name == "__init__.py"
     return path in GENERIC_INITS or (
         path.is_relative_to(BACKEND_ROOT)
         and path.parent.name in ("ops", "deprecated")
@@ -110,12 +113,13 @@ def is_operator_init(path: Path) -> bool:
 
 
 def collect_inits() -> list[Path]:
-    """Generic operator packages plus every backend ops/ and deprecated/ package."""
+    """Generic, model and backend operator packages."""
     inits = [p for p in GENERIC_INITS if p.exists()]
     if BACKEND_ROOT.exists():
         inits += sorted(
             path for path in BACKEND_ROOT.rglob("__init__.py") if is_operator_init(path)
         )
+    inits.extend(MODELS_ROOT.rglob("__init__.py"))
     return sorted(inits)
 
 
