@@ -5,10 +5,10 @@ import pytest
 import torch
 
 import flaggems_vllm
+from flaggems_vllm.models import minimax_m3
 from tests.accuracy_utils import gems_assert_close, gems_assert_equal
 
 pytestmark = [
-    pytest.mark.fused_minimax_m3_qknorm_rope_kv_insert,
     pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="requires Ascend"),
 ]
 
@@ -26,6 +26,7 @@ def reference(x, weight, phase, rotary_dim):
 
 @pytest.mark.parametrize("rotary_dim", [8, 16, 32, 64, 128])
 @pytest.mark.parametrize("gather", [False, True])
+@pytest.mark.fused_minimax_m3_qknorm_rope_kv_insert
 def test_main_qk(rotary_dim, gather):
     gen = torch.Generator().manual_seed(53)
 
@@ -45,7 +46,7 @@ def test_main_qk(rotary_dim, gather):
         else None
     )
     assert (
-        flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert(
+        minimax_m3.fused_minimax_m3_qknorm_rope_kv_insert(
             packed,
             qw.npu(),
             kw.npu(),
@@ -81,6 +82,7 @@ def test_main_qk(rotary_dim, gather):
 
 
 @pytest.mark.parametrize("tokens", [3, 64, 65])
+@pytest.mark.fused_minimax_m3_qknorm_rope_kv_insert
 def test_replay_main_qk(tokens):
     packed = torch.zeros(tokens, 6 * 128, dtype=torch.bfloat16, device="npu")
     out = torch.empty_like(packed[:, :512]).contiguous()
@@ -90,7 +92,7 @@ def test_replay_main_qk(tokens):
     positions = torch.zeros(tokens, dtype=torch.int64, device="npu")
 
     def run(**kwargs):
-        return flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert(
+        return minimax_m3.fused_minimax_m3_qknorm_rope_kv_insert(
             packed, qw, kw, phase, positions, 4, 1, 64, 1e-6, q_out=out, **kwargs
         )
 
@@ -125,13 +127,14 @@ def test_replay_main_qk(tokens):
 
 
 @pytest.mark.parametrize("tokens", [0, 1])
+@pytest.mark.fused_minimax_m3_qknorm_rope_kv_insert
 def test_main_qk_write_contract(tokens):
     packed = torch.ones(tokens, 768, dtype=torch.bfloat16, device="npu")
     weight = torch.zeros(128, dtype=packed.dtype, device=packed.device)
     phase = torch.ones(1, 64, dtype=packed.dtype, device=packed.device)
     positions = torch.zeros(tokens, dtype=torch.int64, device=packed.device)
     args = (packed, weight, weight, phase, positions, 4, 1, 64, 1e-6)
-    op = flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert
+    op = minimax_m3.fused_minimax_m3_qknorm_rope_kv_insert
     with pytest.raises(NotImplementedError, match="BF16 KV cache only"):
         op(*args, kv_cache_dtype="fp8")
     if tokens:

@@ -535,11 +535,11 @@ def _launch_minimax_m3(
         if ascend_main and (
             not qkv.is_contiguous() or qkv.shape[0] > _ASCEND_SINGLE_ROW_MAX_TOKENS
         ):
-            from flaggems_vllm.runtime.backend._ascend.ops.minimax_m3_qknorm_rope import (
-                main_qk_norm_rope,
+            from flaggems_vllm.models.minimax_m3.ascend.ops.fused_minimax_m3_qknorm_rope_kv_insert import (
+                _main_qk_norm_rope,
             )
 
-            main_qk_norm_rope(
+            _main_qk_norm_rope(
                 qkv,
                 q_norm_weight,
                 k_norm_weight,

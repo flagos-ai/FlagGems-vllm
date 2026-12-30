@@ -115,7 +115,7 @@ def _main_qk_kernel(
         tl.store(Packed + addr + half, second, valid[:, None])
 
 
-def main_qk_norm_rope(qkv, qw, kw, phase, positions, nq, nkv, rot, eps, q_out):
+def _main_qk_norm_rope(qkv, qw, kw, phase, positions, nq, nkv, rot, eps, q_out):
     rows = min(16, triton.next_power_of_2(qkv.shape[0]))
     _main_qk_kernel[(triton.cdiv(qkv.shape[0], rows), nq + nkv)](
         qkv,
