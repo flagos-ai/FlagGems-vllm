@@ -259,6 +259,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.rejection_sampler import rejectio
 from flaggems_vllm.runtime.backend._ascend.ops.reshape_and_cache_flash import (
     reshape_and_cache_flash,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.rms_norm_dynamic_per_token_quant import (
+    rms_norm_dynamic_per_token_quant,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.rotary_embedding import (
     apply_rotary_pos_emb,
 )
@@ -463,6 +466,7 @@ __all__ = [
     "qwen4_store_qsa_kv_rows",
     "rejection_sample",
     "reshape_and_cache_flash",
+    "rms_norm_dynamic_per_token_quant",
     "run_kda_projection_overlap",
     "scaled_int8_quant",
     "scatter_conv_state",

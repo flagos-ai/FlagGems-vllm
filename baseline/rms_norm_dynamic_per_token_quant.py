@@ -59,35 +59,50 @@ SHAPES = [
 ]
 
 
+# Torch FP8 e4m3 dtypes and the Triton element type each lowers to.
+_TORCH_TO_TRITON_FP8 = {
+    "float8_e4m3fn": "fp8e4nv",
+    "float8_e4m3fnuz": "fp8e4b8",
+}
+
+
+def _triton_supported_fp8_dtypes():
+    """Return the FP8 element types the active Triton backend can compile."""
+    try:
+        from triton.compiler.compiler import make_backend
+        from triton.runtime.driver import driver
+
+        backend = make_backend(driver.active.get_current_target())
+        options = backend.parse_options({})
+    except Exception:
+        return None
+    supported = getattr(options, "supported_fp8_dtypes", None)
+    return set(supported) if supported is not None else None
+
+
 def _fp8_quant_dtype():
     """Return the FP8 e4m3 dtype usable by this backend, or None.
 
-    FP8 is only skipped when the runtime has no FP8 dtype or the current
-    device cannot host it. ROCm-family runtimes prefer float8_e4m3fnuz;
-    NVIDIA needs sm89+ for Triton's in-kernel FP8 cast/store.
+    FP8 is only skipped when the runtime has no FP8 dtype. ROCm-family
+    runtimes prefer float8_e4m3fnuz; the active Triton backend's supported FP8
+    element types take precedence over the runtime family heuristic (e.g.
+    legacy Hygon HCU accepts fp8e4nv/fp8e5 but not fp8e4b8).
     """
     e4m3fn = getattr(torch, "float8_e4m3fn", None)
     e4m3fnuz = getattr(torch, "float8_e4m3fnuz", None)
     if getattr(torch.version, "hip", None) is not None:
-        dtype = e4m3fnuz or e4m3fn
+        candidates = [e4m3fnuz, e4m3fn]
     else:
-        dtype = e4m3fn or e4m3fnuz
-    if dtype is None:
-        return None
-    try:
-        import flaggems_vllm
-        from flaggems_vllm.utils.device_info import get_device_capability
-    except Exception:
-        return None
-    if flaggems_vllm.vendor_name == "nvidia":
-        major, minor = get_device_capability()
-        if major * 10 + minor < 89:
-            return None
-    try:
-        torch.empty(1, dtype=dtype, device=flaggems_vllm.device)
-    except Exception:
-        return None
-    return dtype
+        candidates = [e4m3fn, e4m3fnuz]
+    supported = _triton_supported_fp8_dtypes()
+    if supported is not None:
+        candidates = [
+            dtype
+            for dtype in candidates
+            if dtype is not None
+            and _TORCH_TO_TRITON_FP8.get(str(dtype).split(".")[-1]) in supported
+        ]
+    return next((dtype for dtype in candidates if dtype is not None), None)
 
 
 def _quant_dtype(binding):
@@ -141,11 +156,11 @@ def native(backend=None):
 
 
 def grid():
-    """Measured variants: shape x quant dtype (FP8 only where supported)."""
-    variants = [("int8", None)]
-    fp8_dtype = _fp8_quant_dtype()
-    if fp8_dtype is not None:
-        variants.append((str(fp8_dtype).split(".")[-1], FP8_SCALE_UB))
+    """Measured variants: shape x quant dtype (int8 and FP8 e4m3)."""
+    # Enumerate both variants directly: NVIDIA baseline collection has no
+    # flaggems_vllm installed and targets H800, so no runtime capability probe
+    # belongs in the collection path.
+    variants = [("int8", None), ("float8_e4m3fn", FP8_SCALE_UB)]
     bindings = []
     for tokens, hidden_size in SHAPES:
         for quant_dtype, scale_ub in variants:

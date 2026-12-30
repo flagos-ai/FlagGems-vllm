@@ -603,3 +603,16 @@ silu_mul_quant_fp8_ascend:
   - META: {BR: 32, BG: 1}
     num_warps: 4
     num_stages: 1
+
+rms_norm_dynamic_per_token_quant_ascend_whole_row:
+  - META: {}
+    num_warps: 4
+    num_stages: 1
+
+rms_norm_dynamic_per_token_quant_ascend_tiled:
+  - META: {BLOCK_N: 2048}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_N: 4096}
+    num_warps: 4
+    num_stages: 1

@@ -76,6 +76,32 @@ def _ref_quant_params(quant_dtype):
     return qmin, qmax, 1.0 / (qmax * 512.0)
 
 
+def _f32_to_fp8_e4m3fn(y):
+    """Bit-exact f32 -> e4m3fn conversion (RNE); `y` must be finite and
+    pre-clamped to [-448, 448].
+
+    torch_npu cannot cast fp32 -> float8_e4m3fn on device, so mirror in torch
+    the branchless integer sequence the Ascend Triton kernel uses and return
+    the fp8 tensor via a uint8 bitcast.
+    """
+    b = y.view(torch.int32)
+    a = b & 0x7FFFFFFF
+    t = a - 0x3C000000
+    t += 0x0007FFFF + ((t >> 20) & 1)
+    r_norm = t >> 20
+    r_sub = (a.view(torch.float32) * 512.0 + 8388608.0).view(torch.int32) - 0x4B000000
+    r = torch.where(a >= 0x3C800000, r_norm, r_sub)
+    return (r | ((b >> 24) & 0x80)).to(torch.uint8).view(torch.float8_e4m3fn)
+
+
+def _fp8_to_float32(t):
+    """Upcast fp8 for comparison; torch_npu has no on-device fp8 -> fp32 cast
+    either, so route the cast through the host."""
+    if t.dtype == torch.float8_e4m3fn and t.device.type == "npu":
+        return t.cpu().to(torch.float32)
+    return t.to(torch.float32)
+
+
 def _reference(x, weight, eps, quant_dtype, scale_ub=None, residual=None):
     """Torch replica of vLLM's fused kernel, including residual mutation."""
     qmin, qmax, min_scale = _ref_quant_params(quant_dtype)
@@ -96,7 +122,11 @@ def _reference(x, weight, eps, quant_dtype, scale_ub=None, residual=None):
     y = x_norm / scale
     if quant_dtype == torch.int8:
         y = y.round()
-    y = y.clamp(qmin, qmax).to(quant_dtype)
+    y = y.clamp(qmin, qmax)
+    if quant_dtype == torch.float8_e4m3fn and y.device.type == "npu":
+        y = _f32_to_fp8_e4m3fn(y)
+    else:
+        y = y.to(quant_dtype)
     return y, scale.reshape(-1, 1)
 
 
@@ -147,8 +177,8 @@ def test_rms_norm_dynamic_per_token_quant(
         utils.gems_assert_close(out, ref_out, torch.int8, rtol=0.0, atol=1.0)
     else:
         utils.gems_assert_close(
-            out.to(torch.float32),
-            ref_out.to(torch.float32),
+            _fp8_to_float32(out),
+            _fp8_to_float32(ref_out),
             torch.float32,
             rtol=0.125,
             atol=2**-9,
@@ -217,8 +247,8 @@ def test_rms_norm_dynamic_per_token_quant_row_strided_input(
         utils.gems_assert_close(out, ref_out, torch.int8, rtol=0.0, atol=1.0)
     else:
         utils.gems_assert_close(
-            out.to(torch.float32),
-            ref_out.to(torch.float32),
+            _fp8_to_float32(out),
+            _fp8_to_float32(ref_out),
             torch.float32,
             rtol=0.15,
             atol=2**-9,
@@ -235,7 +265,7 @@ def test_rms_norm_dynamic_per_token_quant_row_strided_input(
         scale_ub=scale_ub,
         residual=residual_init.clone(),
     )
-    if flaggems_vllm.vendor_name == "enflame" and cfg.TO_CPU:
+    if cfg.TO_CPU:
         scale_c = scale_c.to("cpu")
         out_c = out_c.to("cpu")
     utils.gems_assert_equal(scale, scale_c)
@@ -258,6 +288,13 @@ def test_reference_matches_vllm_native(
     shape, dtype, quant_dtype, scale_ub_value, use_residual
 ):
     """Validate the torch _reference itself against vLLM's native op."""
+    # mcoplib 0.4.6 (MACA 3.7.2 / torch 2.8) produces saturated int8 output
+    # with flipped signs for this op; newer mcoplib requires MACA 3.8+.
+    if flaggems_vllm.vendor_name == "metax" and quant_dtype == torch.int8:
+        pytest.skip(
+            "MetaX mcoplib 0.4.6 native rms_norm_dynamic_per_token_quant "
+            "int8 path returns saturated values with flipped signs"
+        )
     torch.manual_seed(0)
     hidden_size = shape[-1]
     eps = 1e-6
