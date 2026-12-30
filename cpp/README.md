@@ -1,83 +1,87 @@
 # Optional FlagGems-vllm C++ extension
 
-The Python package works on its own. This separate Linux wheel adds
-`flaggems_vllm._cpp_ops` for one backend. Its diagnostics exercise a small
-Triton copy kernel. Existing operator dispatch and `USE_C_EXTENSION` stay
-unchanged.
+Install one `flaggems-vllm-cpp-<backend>` Linux wheel per environment.
+All five wheels provide `flaggems_vllm._cpp_ops` and reuse the matching
+FlagGems JIT. Python dispatch remains the default. The legacy
+`USE_C_EXTENSION` switch is independent.
 
-## Build
+| FLAGGEMS_VLLM_CPP_BACKEND | SDK root | Device | Required native wheel | Enabled wrappers |
+| --- | --- | --- | --- | ---: |
+| CUDA | CUDA_HOME or CUDA_PATH | cuda | flag-gems-cpp-cuda | 0 |
+| IX | COREX_HOME | cuda | flag-gems-cpp-ix | 0 |
+| MUSA | MUSA_HOME | musa | flag-gems-cpp-musa | 40 |
+| MLU | NEUWARE_HOME | mlu | flag-gems-cpp-mlu | 40 |
+| NPU | ASCEND_HOME_PATH or ASCEND_TOOLKIT_HOME | npu | flag-gems-cpp-npu | 0 |
 
-Use the target environment with the vendor SDK, compiler, Torch, its device
-plugin where applicable, Triton, setuptools and wheel already installed.
-Install matching `flag-gems` and `flag-gems-cpp-<backend>` wheels. The native
-wheel must supply `backend_utils.h`, JIT and fmt headers, `libtriton_jit.so`
-and compiler scripts in the same `flag_gems` tree. For MLU use a wheel built
-with a JIT release that supports MLU.
+## Build and run
 
-| FLAGGEMS_VLLM_CPP_BACKEND | SDK root | Torch device | Native dependency |
-| --- | --- | --- | --- |
-| CUDA | CUDA_HOME (or CUDA_PATH) | cuda | flag-gems-cpp-cuda |
-| IX | COREX_HOME | cuda | flag-gems-cpp-ix |
-| MUSA | MUSA_HOME | musa | flag-gems-cpp-musa |
-| MLU | NEUWARE_HOME | mlu | flag-gems-cpp-mlu |
-| NPU | ASCEND_HOME_PATH (or ASCEND_TOOLKIT_HOME) | npu | flag-gems-cpp-npu |
-
-Run from the repository root. Select one backend per environment. All native
-wheels install the same module path. Use a fresh build directory when switching
-toolchains. The example assumes all dependencies are present.
+Use the vendor SDK, a C++20 compiler, Torch and its device plugin, Triton,
+setuptools, wheel, `flag-gems` and the native dependency above. On IX use
+CoreX clang and clang++. On CUDA provide matching toolkit or Triton
+headers and runtime libraries. The FlagGems native wheel supplies the JIT,
+headers, fmt and compiler scripts. MLU wrappers require a JIT with
+`triton_jit::ScopedFreeze`. Build both packages from the same checkout
+and install them into the same site-packages directory.
 
 ```bash
-export FLAGGEMS_VLLM_CPP_BACKEND=CUDA
-export CUDA_HOME=/usr/local/cuda
+# From the repository root, with the selected SDK environment loaded
+export FLAGGEMS_VLLM_CPP_BACKEND=MUSA  # or IX, MLU, CUDA, NPU
 python -m pip install --no-build-isolation --no-deps .
-python -m pip wheel --no-build-isolation --no-deps -w dist ./cpp
-python -m pip install --no-deps dist/flaggems_vllm_cpp_cuda-*.whl
+python -m pip install --no-build-isolation --no-deps ./cpp
 python cpp/tests/smoke.py "$FLAGGEMS_VLLM_CPP_BACKEND"
+export FLAGGEMS_VLLM_USE_CPP=1
 ```
 
-For IX, MUSA, MLU and NPU select the SDK, compiler and wheel filename for
-that backend. For example, on IX use `CC="$COREX_HOME/bin/clang"` and
-`CXX="$COREX_HOME/bin/clang++"`. Use regular installs of the Python package,
-the native extension and FlagGems in the same site-packages directory.
-An editable source tree may shadow the extension.
+Set the switch before importing `flaggems_vllm`. Rebuild after changing
+Torch, the JIT or ABI. Check `LD_LIBRARY_PATH` for libraries shadowing
+`$ORIGIN/../flag_gems/lib`. The smoke test checks both load orders and a
+non-default stream. For host tests, run `python -m unittest discover -s tests -v`
+from `cpp/`.
 
-### CUDA toolkit and runtime images
+## Dispatch and graphs
 
-The build prefers a complete CUDA toolkit. If the SDK lacks `cuda.h`,
-`cuda_runtime_api.h` or `crt/host_defines.h`, it looks for a complete set
-under Triton's `backends/nvidia/include`, including the FlagOS image layout
-under `/opt/triton`. Use headers compatible with your runtime. On CUDA 13
-images that only ship versioned libraries, the linker can use
-`libcudart.so.13` and `libcuda.so.1` directly. No temporary linker symlinks
-or extra `CPATH` are needed. Driver stubs are for linking only. The process
-still needs a working driver and any required CUDA compatibility libraries.
+[dispatch.py](python/flaggems_vllm_cpp/dispatch.py) selects bindings by
+vendor and verifies the manifest and compiled ABI. The MUSA
+registry resolves each public entry independently of the kernel source.
+This keeps the original vendor launcher available for unsupported layouts,
+arguments and dtypes. A native call increments the calling thread's
+`flaggems_vllm._cpp_ops._native_calls(name)` counter. Verify the delta for
+the workload of interest. The counts above refer to distinct operator names.
+The five MLU-specific implementations remain in `lib/mlu` and
+`python/flaggems_vllm_cpp/mlu`.
 
-### Package compatibility
+### Native coverage on MUSA
 
-The extension pins the complete Python and FlagGems native package versions,
-including local build labels. Keep the image-provided Torch installation.
-The wheel records the Torch distribution version, C++11 ABI, backend and
-package identities in `flaggems_vllm/_cpp_build.json`. Rebuild after changing
-any of these. Use the Python wheel from the same source revision.
+Only a subset of each public signature is accelerated. For example,
+`fused_q_kv_rmsnorm` requires Q and KV widths of 2048 and 512.
+`silu_and_mul_quant` requires an output width of 1024 and at most 1024 rows.
+`grouped_topk` requires FP32 scores and bias. The `gumbel_sample` wrapper
+requires FP32 logits and a vocabulary strictly between 1024 and 32768.
+These are necessary conditions. Check the native counter for each input
+layout and dtype, especially for large vocabularies and tensor parallelism.
 
-## Verify
+For MUSA, use S5000 with the MUSA 5.2 stack and the dependencies from the
+mthreads backend profile, including torchada. Each wheel contains the
+common Python modules and only its own platform adapters, if needed.
+The MUSA adapter uses the FlagGems mthreads BMM kernel. Verify that the
+installed `flag-gems` package exports this kernel and that the JIT matches
+the installed Triton. Some combinations produce a MUBIN but also report
+a missing `translate_llvmir_to_mubin` API during cold compilation.
 
-The smoke test starts two fresh processes outside the source directory.
-Each checks the installed versions and Torch ABI against the manifest before
-loading native code. One loads the extension shared object first. The other
-imports `flag_gems.c_operators` first. Module initialization also checks the
-compiled C++ ABI against Torch.
+### Graph capture
 
-Both processes verify the compiler scripts and a single JIT library from
-the expected wheel using `/proc/self/maps`. A non-default stream waits for
-the stream that initialized the tensors. The smoke test compares the requested
-stream with the raw handle passed to the JIT, waits for the copy to complete,
-and checks the output and restoration of the original stream.
+For MUSA, warm each specialization on the same host thread and
+device before capture. The host checks the current stream using the vendor
+runtime. It rejects cold kernel lookups and unseen JIT signatures during
+capture. Discard a failed capture and warm up outside the graph. Keep the
+input and output storage alive across replays. The Python fallback retains
+the original implementation's graph limitations.
 
-The extension's only JIT search path in the binary is
-`$ORIGIN/../flag_gems/lib`. An older JIT in `LD_LIBRARY_PATH` can take
-precedence. Remove the conflicting entry for the test process and restart it.
-Keep vendor runtime and Torch plugin library paths available.
-
-To run configuration and validation tests without a device, use
-`python -m unittest discover -s tests -v` from this directory.
+For MLU graph capture, warm the exact specialization on the selected
+device first. Keep input and output storage alive and copy new inputs
+into the captured buffers before replay. A supported native call increments
+`_native_calls(name)` during capture. Replay runs recorded device work
+without re-entering the host wrapper. The JIT freeze guard during capture
+is process-wide. Avoid concurrent cold compilation. A cold miss raises an
+error. Unsupported arguments use the original Python path before launch
+and inherit its graph limitations.
