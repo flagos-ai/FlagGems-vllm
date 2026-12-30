@@ -106,3 +106,14 @@ __all__ = [
     "use_symm_mem",
     "vocab_parallel_embedding",
 ]
+
+# Bind the registered ID to the implementation selected by backend dispatch.
+# Keep backend ops.megamhc modules available under their original names.
+if "mega_mhc" in globals():
+    from flaggems_vllm import ops as _ops
+
+    megamhc = mega_mhc
+    __all__.append("megamhc")
+    _ops.megamhc = megamhc
+    if "megamhc" not in _ops.__all__:
+        _ops.__all__.append("megamhc")
