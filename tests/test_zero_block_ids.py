@@ -184,6 +184,21 @@ def test_partial_tail_chunk_is_masked(dtype, page_words):
 
 @pytest.mark.zero_block_ids
 @pytest.mark.parametrize("dtype", workloads.DTYPES)
+@pytest.mark.parametrize("page_words", [8192, 8193, 20000])
+def test_wide_pages_span_multiple_tiles(dtype, page_words):
+    """Pages wider than one Ascend tile take multiple chunk iterations."""
+    case = workloads.build_case(
+        dtype,
+        _repeat(2, 3, _elems(page_words, dtype)),
+        [0, 2],
+        DEVICE,
+    )
+    _zero(case)
+    _assert_matches_reference(case)
+
+
+@pytest.mark.zero_block_ids
+@pytest.mark.parametrize("dtype", workloads.DTYPES)
 @pytest.mark.parametrize("blk_size", [16, 128, 256])
 def test_small_chunk_widths(dtype, blk_size):
     case = workloads.build_case(
@@ -547,19 +562,17 @@ def test_rejects_bad_launch_arguments(name, value, message):
 @pytest.mark.zero_block_ids
 @pytest.mark.zero_block_ids
 @pytest.mark.parametrize(
-    "ids, message",
+    "values, dtype, device, message",
     [
-        ([0.0, 1.0], "must be integers"),
-        (torch.tensor([0.0, 1.0]), "integer tensor"),
-        (torch.tensor([True, False], dtype=torch.bool), "integer tensor"),
-        (
-            torch.tensor([0.0, 1.0], dtype=torch.float16, device=DEVICE),
-            "integer tensor",
-        ),
+        ([0.0, 1.0], None, None, "must be integers"),
+        ([0.0, 1.0], None, "cpu", "integer tensor"),
+        ([True, False], torch.bool, "cpu", "integer tensor"),
+        ([0.0, 1.0], torch.float16, DEVICE, "integer tensor"),
     ],
 )
-def test_rejects_non_integer_block_ids(ids, message):
+def test_rejects_non_integer_block_ids(values, dtype, device, message):
     """A typed conversion would silently truncate float or bool IDs."""
+    ids = values if device is None else torch.tensor(values, dtype=dtype, device=device)
     kwargs = _valid_kwargs(_valid_case())
     kwargs["block_ids"] = ids
     with pytest.raises(ValueError, match=message):
@@ -572,6 +585,24 @@ def test_rejects_negative_block_ids():
     kwargs["block_ids"] = [-1, 0]
     with pytest.raises(ValueError, match="non-negative"):
         flaggems_vllm.zero_block_ids(**kwargs)
+
+
+@pytest.mark.zero_block_ids
+def test_rejects_inconsistent_segment_tables():
+    case = _valid_case()
+    kwargs = _valid_kwargs(case)
+    with pytest.raises(ValueError, match="same length"):
+        flaggems_vllm.zero_block_ids(
+            **{**kwargs, "seg_block_strides": case.seg_block_strides[:1]}
+        )
+    with pytest.raises(ValueError, match="integer tensor"):
+        flaggems_vllm.zero_block_ids(
+            **{**kwargs, "seg_page_sizes": case.seg_page_sizes.float()}
+        )
+    with pytest.raises(ValueError, match="same device"):
+        flaggems_vllm.zero_block_ids(
+            **{**kwargs, "seg_block_strides": case.seg_block_strides.cpu()}
+        )
 
 
 # ---------------------------------------------------------------------------
