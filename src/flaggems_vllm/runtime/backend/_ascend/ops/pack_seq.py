@@ -214,6 +214,7 @@ def _pack_seq_generic(
         LAST_CORE_ROWS=last_core,
         GRID_T=grid_t,
         GRID_D=grid_d,
+        enable_auto_blockify=False,
     )
     return out
 
@@ -480,6 +481,7 @@ if HAS_TENSORVIEW:
                 PAD_VALUE=pad_constexpr,
                 BLOCK_T=tile_t,
                 BLOCK_D=tile_d,
+                enable_auto_blockify=False,
             )
             _pack_seq_tv_bytes_kernel[(programs,)](
                 x,
@@ -495,6 +497,7 @@ if HAS_TENSORVIEW:
                 PER_CORE_TILES=per_core,
                 LAST_CORE_TILES=last_core,
                 SERIAL_PREFIX=serial_prefix,
+                enable_auto_blockify=False,
             )
             return out
         _pack_seq_tv_kernel[(programs,)](
@@ -512,6 +515,7 @@ if HAS_TENSORVIEW:
             PER_CORE_TILES=per_core,
             LAST_CORE_TILES=last_core,
             SERIAL_PREFIX=serial_prefix,
+            enable_auto_blockify=False,
         )
         return out
 

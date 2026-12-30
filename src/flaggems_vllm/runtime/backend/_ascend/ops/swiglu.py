@@ -145,5 +145,6 @@ def swiglu(input_tensor: torch.Tensor, quantizer: Optional[Any] = None) -> torch
         TILE_SIZE_H=TILE_SIZE_H,
         multibuffer=True,
         limit_auto_multi_buffer_of_local_buffer="no-limit",
+        enable_auto_blockify=False,
     )
     return output_2d.view(*shape[:-1], H)

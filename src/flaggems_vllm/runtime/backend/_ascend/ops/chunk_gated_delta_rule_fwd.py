@@ -232,6 +232,7 @@ def chunk_local_cumsum_scalar(
         REVERSE=reverse,
         num_warps=8,
         num_stages=3,
+        enable_auto_blockify=False,
     )
     return g
 
@@ -751,6 +752,7 @@ def solve_tril(
         LARGE_BLOCK_T=LARGE_BLOCK_T,
         num_warps=1,
         num_stages=4,
+        enable_auto_blockify=False,
     )
 
     if BT == 16:
@@ -773,6 +775,7 @@ def solve_tril(
         BT=BT,
         num_warps=4,
         num_stages=3,
+        enable_auto_blockify=False,
     )
     return Ai
 
@@ -1041,6 +1044,7 @@ def solve_tril_pair_merge(
         LARGE_BLOCK_T=large_block_t,
         num_warps=1,
         num_stages=4,
+        enable_auto_blockify=False,
     )
 
     num_pairs = (
@@ -1060,6 +1064,7 @@ def solve_tril_pair_merge(
         BT=BT,
         num_warps=8,
         num_stages=1,
+        enable_auto_blockify=False,
     )
     return result
 
@@ -1398,6 +1403,7 @@ def stage4_chunk_pair_combined128(
         NUM_WORKERS=num_workers,
         num_warps=8,
         num_stages=1,
+        enable_auto_blockify=False,
     )
     return w, u
 
@@ -2020,6 +2026,7 @@ def chunk_gated_delta_rule_fwd_stage0_4(
             BLOCK_T=transpose_block_t,
             num_warps=4,
             num_stages=1,
+            enable_auto_blockify=False,
         )
 
         num_chunks = max_total_chunks
@@ -2041,6 +2048,7 @@ def chunk_gated_delta_rule_fwd_stage0_4(
             num_warps=8,
             num_stages=3,
             multibuffer=True,
+            enable_auto_blockify=False,
         )
 
         num_pairs = (
@@ -2090,6 +2098,7 @@ def chunk_gated_delta_rule_fwd_stage0_4(
         BLOCK_T=transpose_block_t,
         num_warps=4,
         num_stages=1,
+        enable_auto_blockify=False,
     )
 
     # 可选：chunk 内 cumsum 后的 g 输出。dtype 固定 fp32，对齐 chunk_local_cumsum 的
@@ -2138,6 +2147,7 @@ def chunk_gated_delta_rule_fwd_stage0_4(
             JOINT_UW=K == 128 and V == 128,
             num_warps=8,
             num_stages=1,
+            enable_auto_blockify=False,
         )
     g_cumsum = torch.empty_like(g, dtype=torch.float32)
     _transpose_cumsum_output_kernel[(triton.cdiv(T, transpose_block_t), B)](
@@ -2149,6 +2159,7 @@ def chunk_gated_delta_rule_fwd_stage0_4(
         BLOCK_T=transpose_block_t,
         num_warps=4,
         num_stages=1,
+        enable_auto_blockify=False,
     )
     return w, u, g_cumsum
 
@@ -3647,6 +3658,7 @@ def _chunk_gated_delta_rule_fwd_stage5_6_with_intermediates(
         enable_sync_block_lock=True,
         multibuffer=False,
         disable_auto_inject_block_sync=True,
+        enable_auto_blockify=False,
     )
     return o, final_state, h, v_new
 

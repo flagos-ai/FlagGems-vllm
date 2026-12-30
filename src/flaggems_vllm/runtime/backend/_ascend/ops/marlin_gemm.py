@@ -42,7 +42,6 @@ Ascend 910B4 (Da Vinci architecture: 20 Cube / 40 Vector cores, 192 KB UB,
 """
 
 import logging
-import os
 import threading
 from typing import Optional
 
@@ -87,14 +86,6 @@ _DEQ_SCRATCH: dict[tuple[int, int, torch.dtype], tuple[torch.Tensor, torch.Tenso
 _PARTIAL_SCRATCH: dict[tuple[int, int], torch.Tensor] = {}
 _LAUNCH_CACHE: dict[tuple, tuple] = {}
 _LAUNCH_CACHE_LOCK = threading.Lock()
-
-
-def _disable_all_blocks_parallel() -> None:
-    """Clear ``TRITON_ALL_BLOCKS_PARALLEL`` before compiling Ascend kernels."""
-    os.environ.pop("TRITON_ALL_BLOCKS_PARALLEL", None)
-
-
-_disable_all_blocks_parallel()
 
 
 def _current_device_and_stream(device: torch.device) -> tuple[int, int]:
@@ -1058,9 +1049,15 @@ def _marlin_gemm(
             runner, tail = cached
             runner(a, b_q_weight, b_scales, bias_ptr, zp_ptr, out_ptr, *tail)
         else:
-            _disable_all_blocks_parallel()
             compiled = _marlin_gemm_group128_gemv_tle[gemv_grid](
-                a, b_q_weight, b_scales, bias_ptr, zp_ptr, out_ptr, *gemv_tail
+                a,
+                b_q_weight,
+                b_scales,
+                bias_ptr,
+                zp_ptr,
+                out_ptr,
+                *gemv_tail,
+                enable_auto_blockify=False,
             )
             try:
                 _store_launch_cache(cache_key, (compiled[gemv_grid], gemv_tail))
@@ -1088,9 +1085,12 @@ def _marlin_gemm(
                 runner, tail = red_cached
                 runner(out_ptr, bias_ptr, c, *tail)
             else:
-                _disable_all_blocks_parallel()
                 compiled = _marlin_gemm_gemv_reduce_kernel[red_grid](
-                    out_ptr, bias_ptr, c, *red_tail
+                    out_ptr,
+                    bias_ptr,
+                    c,
+                    *red_tail,
+                    enable_auto_blockify=False,
                 )
                 try:
                     _store_launch_cache(red_key, (compiled[red_grid], red_tail))
@@ -1166,7 +1166,6 @@ def _marlin_gemm(
                 *const_tail,
             )
         else:
-            _disable_all_blocks_parallel()
             const_tail = vec_tail[3:]
             compiled = _marlin_gemm_dequant_pack_a_tle[vec_grid](
                 a,
@@ -1181,6 +1180,7 @@ def _marlin_gemm(
                 size_k,
                 stride_am,
                 *const_tail,
+                enable_auto_blockify=False,
             )
             try:
                 _store_launch_cache(vec_key, (compiled[vec_grid], const_tail))
@@ -1214,9 +1214,16 @@ def _marlin_gemm(
             runner, const_tail = cube_cached
             runner(a_perm, b_deq, bias_ptr, c, size_m, size_n, size_k, *const_tail)
         else:
-            _disable_all_blocks_parallel()
             compiled = _marlin_gemm_cube_tle[cube_grid](
-                a_perm, b_deq, bias_ptr, c, size_m, size_n, size_k, *cube_const
+                a_perm,
+                b_deq,
+                bias_ptr,
+                c,
+                size_m,
+                size_n,
+                size_k,
+                *cube_const,
+                enable_auto_blockify=False,
             )
             try:
                 _store_launch_cache(cube_key, (compiled[cube_grid], cube_const))
@@ -1226,7 +1233,6 @@ def _marlin_gemm(
 
     # Path 3: General decoupled pure-Triton fallback (non-128 group sizes,
     # partial groups, gigantic matrices, or environments without TLE).
-    _disable_all_blocks_parallel()
     b_elems = size_k * size_n
     a_elems = size_m * size_k if act_order else 1
     if b_elems <= _MAX_L2_DEQ_ELEMS:
@@ -1254,6 +1260,7 @@ def _marlin_gemm(
         HAS_ZP=has_zp,
         INDEXED_GROUPS=indexed_groups,
         NUM_PROGS=deq_progs,
+        enable_auto_blockify=False,
     )
 
     if act_order:
@@ -1271,6 +1278,7 @@ def _marlin_gemm(
             a.stride(0),
             BLOCK_M=16,
             BLOCK_K=64,
+            enable_auto_blockify=False,
         )
     else:
         a_in = a
@@ -1293,5 +1301,6 @@ def _marlin_gemm(
         BM=bm,
         BN=bn,
         BK=bk,
+        enable_auto_blockify=False,
     )
     return c
