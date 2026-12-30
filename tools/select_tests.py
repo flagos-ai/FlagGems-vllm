@@ -143,6 +143,15 @@ MARLIN_BENCHMARKS = {
 }
 
 # Some existing tests do not follow the source-stem naming convention.
+ROTARY_EMBEDDING_SOURCES = (
+    "src/flaggems_vllm/ops/rotary_embedding.py",
+    "src/flaggems_vllm/runtime/backend/rope_half_heads.py",
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/rotary_embedding.py",
+    "src/flaggems_vllm/runtime/backend/_iluvatar/ops/rotary_embedding.py",
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/rotary_embedding.py",
+    "src/flaggems_vllm/runtime/backend/_thead/ops/rotary_embedding.py",
+)
+
 EXPLICIT_SOURCE_TO_TESTS = {
     **{
         source: [
@@ -503,7 +512,10 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_int8_einsum.py",
         "tests/test_bmm_w8a8.py",
     ],
-    "src/flaggems_vllm/ops/rotary_embedding.py": ["tests/test_apply_rotary_pos_emb.py"],
+    **{
+        path: ["tests/test_apply_rotary_pos_emb.py"]
+        for path in ROTARY_EMBEDDING_SOURCES
+    },
     "src/flaggems_vllm/ops/fused_moe.py": ["tests/test_fused_experts_impl.py"],
     **{
         path: ["tests/test_fused_marlin_moe.py"]
@@ -852,9 +864,10 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_int8_einsum.py",
         "benchmark/test_bmm_w8a8.py",
     ],
-    "src/flaggems_vllm/ops/rotary_embedding.py": [
-        "benchmark/test_apply_rotary_pos_emb.py"
-    ],
+    **{
+        path: ["benchmark/test_apply_rotary_pos_emb.py"]
+        for path in ROTARY_EMBEDDING_SOURCES
+    },
     "src/flaggems_vllm/ops/flashmla_sparse.py": [
         "benchmark/test_flash_mla_sparse_fwd.py"
     ],
