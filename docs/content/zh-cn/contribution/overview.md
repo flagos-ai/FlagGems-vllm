@@ -70,6 +70,15 @@ FlagGems-vllm 在 `conf/operators.yaml` 中维护所有算子的元数据清单�
 | `kind` | array of string 或 string | 算子的主要功能类别 | 例如 `MoE`, `NeuralNetwork`, `Quantization`, `Normalization` 等 |
 | `stages` | array of key-value pairs | 记录算子的成熟度演化历史（非空列表） | 键为成熟度阶段（`alpha`, `beta`, `stable`, `removed`），值为引入/晋升的版本号（如 `'0.2'`、`'0.3'`） |
 
+### 无直接对标算子的 API 文档要求
+
+当算子在 `conf/operators.yaml` 中登记为 `for: [None]` 时，必须在其公开 API 函数的文档字符串（docstring）中详细说明以下内容：
+
+- 算子的功能及适用场景
+- 各输入参数的含义，以及输入张量的形状和数据类型
+- 返回值及其含义
+- 使用限制和注意事项
+
 ### 算子成熟度生命周期
 
 算子成熟度的阶段定义如下：
@@ -111,7 +120,7 @@ python3 tools/ci_checks/check_operators_yaml.py
 
 在着手开发新算子之前，首先应查阅 `conf/operators.yaml` 确认是否已有同类实现。
 
-`src/flaggems_vllm/models/` 下的算子按[新增模型算子](#model-operators)中的规范选择实现路径、导出入口和测试目录。
+`src/flaggems_vllm/models/` 下的算子按[新增模型定制算子](#model-operators)中的规范选择实现路径、导出入口和测试目录。
 
 > [!IMPORTANT]
 > **仅限 vLLM 算子，不接受通用 PyTorch 算子**：
@@ -167,20 +176,24 @@ python3 tools/ci_checks/check_operators_yaml.py
 | 模块导出 | `src/flaggems_vllm/ops/__init__.py` | 模块内部导出并加入 `__all__` |
 | 顶层导出 | `src/flaggems_vllm/__init__.py` | 包级别对外公开接口直接导出 |
 
-### 新增模型算子 {#model-operators}
+### 新增模型定制算子 {#model-operators}
 
-按算子的适用范围，在 `src/flaggems_vllm/models/` 下选择实现目录。
+**模型定制算子**是指针对某个模型或一类模型的网络结构、数据布局或推理流程设计的算子。判断依据是算子的输入输出约定或计算逻辑是否依赖这些模型特征。算子是否融合、vLLM 中是否已有直接对标的实现，均不影响这一判断。
+
+例如，`gather_nvfp4_index_k_fp8` 按 MiniMax M3 特有的缓存布局读取索引键，属于单个模型专用的算子。`moe_align_block_size_small_fused` 针对 MoE 模型小批量解码时的路由对齐需求设计，可由多个模型共享。
+
+新增模型定制算子时，按适用范围在 `src/flaggems_vllm/models/` 下选择实现目录。通用 vLLM 算子放在 `src/flaggems_vllm/ops/` 下。
 
 | 适用范围 | 公版实现 | 后端特化实现 |
 | --- | --- | --- |
 | 跨模型共享 | `common/ops/` | `common/<vendor>/ops/` |
-| 单个模型专用 | `<model>/common/ops/` | `<model>/<vendor>/ops/` |
+| 单个模型专用 | `<model>/ops/` | `<model>/<vendor>/ops/` |
 
-`<model>` 使用模型目录名（如 `minimax_m3`）。`<vendor>` 使用 `ascend`、`hygon`、`metax`、`mthreads` 或 `thead`，不加前导下划线。
+`common/` 与各模型目录同级，目录结构一致。`<model>` 使用模型目录名（如 `minimax_m3`）。`<vendor>` 使用 `ascend`、`hygon`、`metax`、`mthreads` 或 `thead`，不加前导下划线。
 
 1. 在 `conf/operators.yaml` 中登记新算子。在对应的 `ops/__init__.py` 中导入函数并将函数名加入 `__all__`，导出名须与算子 `id` 完全一致。
 2. 后端特化实现须与公版保持相同的文件名、函数名和函数签名，并在对应后端的 `ops/__init__.py` 中同名导出。
-3. 在 `tests/test_models/<scope>/test_<file>.py` 中添加精度测试，在 `benchmark/test_models/<scope>/test_<file>.py` 中添加性能测试。`<scope>` 使用 `common` 或模型目录名，`<file>` 使用去掉 `.py` 后缀的实现文件名。两类测试都使用导出的算子 ID 作为标记。
+3. 在 `tests/test_model_ops/<scope>/test_<file>.py` 中添加精度测试，在 `benchmark/test_model_ops/<scope>/test_<file>.py` 中添加性能测试。`<scope>` 使用 `common` 或模型目录名，`<file>` 使用去掉 `.py` 后缀的实现文件名。两类测试都使用导出的算子 ID 作为标记。
 
 ## 6. 算子 Host 函数与日志规范 {#operator-host-function-conventions}
 

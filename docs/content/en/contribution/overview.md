@@ -70,6 +70,15 @@ FlagGems-vllm maintains an operator inventory in `conf/operators.yaml`. CI valid
 | `kind` | array of string or string | Major category of the operator | e.g., `MoE`, `NeuralNetwork`, `Quantization`, `Normalization` |
 | `stages` | array of key-value pairs | Records the maturity evolution history (non-empty list) | Keys are stage names (`alpha`, `beta`, `stable`, `removed`), values are versions (e.g., `'0.2'`, `'0.3'`) |
 
+### API documentation for operators without a direct counterpart
+
+If an operator has `for: [None]` in `conf/operators.yaml`, its public API docstring must cover these four points in detail.
+
+- What the operator does and when to use it
+- What each input means, including tensor shapes and dtypes
+- What each return value represents
+- Usage restrictions and precautions
+
 ### Operator Maturity Lifecycle
 
 Maturity stages are defined as follows:
@@ -111,7 +120,7 @@ python3 tools/ci_checks/check_operators_yaml.py
 
 Before developing a new operator, check `conf/operators.yaml` to ensure it does not duplicate an existing operator.
 
-For operators under `src/flaggems_vllm/models/`, follow [Adding model operators](#model-operators) for implementation paths, public exports, and test locations.
+For operators under `src/flaggems_vllm/models/`, follow [Adding model-specific operators](#model-operators) for implementation paths, public exports, and test locations.
 
 > [!IMPORTANT]
 > **vLLM Operators Only — No PyTorch Operators Accepted**:
@@ -167,20 +176,24 @@ For operators under `src/flaggems_vllm/models/`, follow [Adding model operators]
 | Internal Module Export | `src/flaggems_vllm/ops/__init__.py` | Export and add to `__all__` |
 | Package-level Export | `src/flaggems_vllm/__init__.py` | Top-level direct public package export |
 
-### Adding model operators {#model-operators}
+### Adding model-specific operators {#model-operators}
 
-Choose a directory under `src/flaggems_vllm/models/` based on which models use the operator.
+**Model-specific operators** depend on the architecture, data layout, or inference workflow of a model or model family. Check whether those features determine the operator's inputs, outputs, or computation. This definition covers both fused and non-fused operators, with or without a direct vLLM counterpart.
+
+For example, `gather_nvfp4_index_k_fp8` is specific to MiniMax M3 because it reads index keys using that model’s cache layout. Several MoE models can share `moe_align_block_size_small_fused` to align routes for small decode batches.
+
+Choose a directory under `src/flaggems_vllm/models/` based on which models share the operator. Place general vLLM operators in `src/flaggems_vllm/ops/`.
 
 | Scope | Default implementation | Backend override |
 | --- | --- | --- |
 | Shared across models | `common/ops/` | `common/<vendor>/ops/` |
-| Specific to one model | `<model>/common/ops/` | `<model>/<vendor>/ops/` |
+| Specific to one model | `<model>/ops/` | `<model>/<vendor>/ops/` |
 
-For `<model>`, use the model directory name (for example, `minimax_m3`). For `<vendor>`, use `ascend`, `hygon`, `metax`, `mthreads`, or `thead` without a leading underscore.
+The `common/` directory sits alongside the model directories and uses the same layout. For `<model>`, use the model directory name (for example, `minimax_m3`). For `<vendor>`, use `ascend`, `hygon`, `metax`, `mthreads`, or `thead` without a leading underscore.
 
 1. Register each new operator in `conf/operators.yaml`. In the corresponding `ops/__init__.py`, import the function and add its name to `__all__`. The exported name must match the operator `id` exactly.
 2. For a backend override, keep the default implementation's filename, function name, and signature. Export it from the backend's `ops/__init__.py` under the same name.
-3. Add an accuracy test at `tests/test_models/<scope>/test_<file>.py` and a benchmark at `benchmark/test_models/<scope>/test_<file>.py`. Use `common` or the model directory name for `<scope>`. Match `<file>` to the implementation filename without `.py`. Mark both with the exported operator ID.
+3. Add an accuracy test at `tests/test_model_ops/<scope>/test_<file>.py` and a benchmark at `benchmark/test_model_ops/<scope>/test_<file>.py`. Use `common` or the model directory name for `<scope>`. Match `<file>` to the implementation filename without `.py`. Mark both with the exported operator ID.
 
 ## 6. Host Dispatch and Logging Conventions {#operator-host-function-conventions}
 

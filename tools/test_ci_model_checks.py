@@ -51,7 +51,7 @@ class ModelChecksTest(unittest.TestCase):
             f'from flaggems_vllm.models.common.ops.{op} import {op}\n__all__ = ["{op}"]',
         )
         test = self.write(
-            Path(f"tests/test_models/common/test_{op}.py"),
+            Path(f"tests/test_model_ops/common/test_{op}.py"),
             f"@pytest.mark.{op}\ndef test_op(): pass",
         )
         for path in (source, test):
@@ -79,7 +79,7 @@ class ModelChecksTest(unittest.TestCase):
         for subdir in (
             "common",
             "common/metax/ops",
-            "demo/common/ops",
+            "demo/ops",
             "demo/ascend/ops",
         ):
             pkg = MODELS_ROOT / subdir
@@ -102,13 +102,13 @@ class ModelChecksTest(unittest.TestCase):
 
     def test_model_uses_exported_id_but_tests_follow_filename(self):
         self.write(
-            MODELS_ROOT / "demo/common/ops/__init__.py",
+            MODELS_ROOT / "demo/ops/__init__.py",
             'from .gather import gather_fp8\n__all__ = ["gather_fp8"]',
         )
-        test = self.write(Path("tests/test_models/demo/test_gather.py"), "")
-        bench = self.write(Path("benchmark/test_models/demo/test_gather.py"), "")
+        test = self.write(Path("tests/test_model_ops/demo/test_gather.py"), "")
+        bench = self.write(Path("benchmark/test_model_ops/demo/test_gather.py"), "")
         for path in (
-            MODELS_ROOT / "demo/common/ops/gather.py",
+            MODELS_ROOT / "demo/ops/gather.py",
             MODELS_ROOT / "demo/metax/ops/gather.py",
             test,
             bench,
@@ -124,8 +124,8 @@ class ModelChecksTest(unittest.TestCase):
         self.assertEqual(
             derive_changed_operators.derive_operators(
                 [
-                    "tests/test_models/demo/__init__.py",
-                    "benchmark/test_models/README.md",
+                    "tests/test_model_ops/demo/__init__.py",
+                    "benchmark/test_model_ops/README.md",
                 ],
                 {},
             ),
@@ -136,7 +136,7 @@ class ModelChecksTest(unittest.TestCase):
         for subdir, prefix in (
             ("common/ops", "GEMS"),
             ("common/metax/ops", "GEMS_METAX"),
-            ("demo/common/ops", "GEMS"),
+            ("demo/ops", "GEMS"),
             ("demo/ascend/ops", "GEMS_ASCEND"),
         ):
             path = MODELS_ROOT / subdir / "foo.py"
@@ -144,7 +144,7 @@ class ModelChecksTest(unittest.TestCase):
             self.assertTrue(check_api_logs.is_op_source(path))
             self.assertEqual(check_api_logs.expected_log_prefix(path), prefix)
         for subdir in (
-            "demo/ops",
+            "demo/common/ops",
             "common/metax",
             "demo/_metax/ops",
             "common/common/ops",
@@ -155,11 +155,11 @@ class ModelChecksTest(unittest.TestCase):
 
     def test_model_imports_go_through_public_packages(self):
         test = self.write(
-            Path("tests/test_models/demo/test_foo.py"),
+            Path("tests/test_model_ops/demo/test_foo.py"),
             "from flaggems_vllm.models.common import foo\n"
             "from flaggems_vllm.models.demo import bar\n"
             "from flaggems_vllm.models.common.ops import foo\n"
-            "from flaggems_vllm.models.demo.common import ops\n"
+            "from flaggems_vllm.models.demo import ops\n"
             "importlib.import_module('flaggems_vllm.models.demo.metax.ops.bar')\n",
         )
         violations = check_direct_ops_imports._scan_file(test)

@@ -79,7 +79,7 @@ def find_test_file(op_id: str, aliases: dict[str, str]) -> Path | None:
 
     Tries in order:
       1. Alias mapping from ci_test_aliases.yaml
-      2. tests/test_models/<model_or_common>/test_<implementation>.py
+      2. tests/test_model_ops/<model_or_common>/test_<implementation>.py
       3. tests/test_<id>.py (direct match)
       4. tests/test_<id without trailing _>.py (inplace variants)
       5. tests/**/test_<id>.py (subdirectory search for subpackage operators)

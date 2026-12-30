@@ -15,7 +15,7 @@ FlagGems-vllm provides optimized operators designed for vLLM inference workloads
 
 ## Direct Operator Invocation
 
-All operators are exported from the `flaggems_vllm` package. The recommended invocation pattern is:
+Import the following operators from `flaggems_vllm`. For model-specific imports, see [Calling Model-Specific Operators](#model-operators).
 
 ```python
 import torch
@@ -56,27 +56,56 @@ weight = torch.randn((4096,), device='cuda', dtype=torch.float16)
 output = flaggems_vllm.fused_add_rms_norm(hidden, residual, weight, eps=1e-6)
 ```
 
+## Calling Model-Specific Operators {#model-operators}
+
+Import `common` from `flaggems_vllm.models` for shared operators or the corresponding model package for model-specific operators. Each package selects the implementation for the active backend.
+
+```python
+import torch
+import flag_gems
+from flaggems_vllm.models import common, minimax_m3
+
+flag_gems.enable()
+
+# 1. Align MoE routes for small batches (up to 64 routes and 64 experts, block size 16)
+topk_ids = torch.tensor([[0, 1], [1, 2]], device="cuda", dtype=torch.int32)
+sorted_ids, expert_ids, num_tokens = common.moe_align_block_size_small_fused(
+    topk_ids, num_experts=8, block_size=16
+)
+
+# 2. Gather one page of MiniMax M3 NVFP4 index keys and dequantize it into FP8
+kv_cache = torch.zeros((1, 128, 72), device="cuda", dtype=torch.uint8)
+block_table = torch.tensor([[0]], device="cuda", dtype=torch.int32)
+num_pages = torch.tensor([1], device="cuda", dtype=torch.int32)
+page_offsets = torch.tensor([0], device="cuda", dtype=torch.int32)
+out = torch.empty((1, 128, 128), device="cuda", dtype=torch.float8_e4m3fn)
+output = minimax_m3.gather_nvfp4_index_k_fp8(
+    kv_cache, block_table, num_pages, page_offsets, max_num_pages=1, out=out
+)
+```
+
 ## Operator Discovery
 
-Inspect all exported specialized operators directly via `flaggems_vllm.ops.__all__`:
+Inspect each package's `__all__` to see the operators it exports.
 
 ```python
 import flaggems_vllm
+from flaggems_vllm.models import common, minimax_m3
 
-ops = flaggems_vllm.ops.__all__
-print(f"Available operators: {len(ops)}")
-print(ops[:10])  # First 10 operators
+print(flaggems_vllm.ops.__all__)
+print(common.__all__)
+print(minimax_m3.__all__)
 ```
 
 ## Direct Invocation Only
 
 > [!IMPORTANT]
-> **Design Note**: FlagGems-vllm is designed exclusively for vLLM specialized and fused operators. **It only supports direct invocation (`flaggems_vllm.<op>()`); it does NOT support PyTorch dispatch registration, nor does it support `flaggems_vllm.use_gems`**.
+> **Design Note**: FlagGems-vllm is designed exclusively for vLLM specialized and fused operators. **Call public functions directly. FlagGems-vllm does not support PyTorch dispatch registration or `flaggems_vllm.use_gems`**.
 >
 > Some fused operators use an internal `torch.library.custom_op` boundary
 > for `torch.compile` tracing and mutation metadata. This does not register a
 > general PyTorch operator replacement; callers should always invoke the
-> exported `flaggems_vllm.<op>()` wrapper (rather than `torch.ops` directly),
+> public function exported by the package (rather than `torch.ops` directly),
 > which dispatches to the implementation bound for the active backend during
 > package initialization while preserving the shared wrapper and custom-op
 > boundary.

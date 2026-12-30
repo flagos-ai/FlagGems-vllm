@@ -129,7 +129,7 @@ def derive_operators(changed_files: list[str], all_operators: dict) -> list[str]
 
         path = Path(filepath)
         if MODELS_ROOT in path.parents or filepath.startswith(
-            ("tests/test_models/", "benchmark/test_models/")
+            ("tests/test_model_ops/", "benchmark/test_model_ops/")
         ):
             changed_ops.update(model_operator_ids(path))
             continue

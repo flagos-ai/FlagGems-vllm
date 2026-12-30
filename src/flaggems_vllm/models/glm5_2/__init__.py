@@ -15,7 +15,7 @@
 """Expose shared GLM-5.2 operators with overrides for the active vendor."""
 
 from flaggems_vllm import runtime as _runtime
-from flaggems_vllm.models.glm5_2.common import ops as _common_ops
+from flaggems_vllm.models.glm5_2 import ops as _common_ops
 
 _vendor = _runtime.device.vendor_name
 if _vendor == "thead":

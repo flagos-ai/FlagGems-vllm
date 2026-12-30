@@ -90,7 +90,7 @@ def find_benchmark_file(op_id: str) -> Path | None:
     if perf.exists():
         return perf
 
-    return next(BENCHMARK_DIR.glob(f"test_models/*/test_{op_id}.py"), None)
+    return next(BENCHMARK_DIR.glob(f"test_model_ops/*/test_{op_id}.py"), None)
 
 
 def check_benchmark_content(filepath: Path) -> bool:

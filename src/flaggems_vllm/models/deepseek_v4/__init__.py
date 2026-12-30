@@ -15,7 +15,7 @@
 """Expose shared DeepSeek-V4 operators with overrides for the active vendor."""
 
 from flaggems_vllm import runtime as _runtime
-from flaggems_vllm.models.deepseek_v4.common import ops as _common_ops
+from flaggems_vllm.models.deepseek_v4 import ops as _common_ops
 
 _vendor = _runtime.device.vendor_name
 if _vendor == "thead":
