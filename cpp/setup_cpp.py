@@ -47,7 +47,8 @@ WRAPPER_ABI = _REGISTRY["WRAPPER_ABI"]
 
 def wrapper_packages(backend):
     packages = ["flaggems_vllm_cpp"]
-    if (_CPP / "python/flaggems_vllm_cpp" / backend.lower()).is_dir():
+    # A previous checkout may leave an empty directory with only __pycache__.
+    if any((_CPP / "python/flaggems_vllm_cpp" / backend.lower()).glob("*.py")):
         packages.append(f"flaggems_vllm_cpp.{backend.lower()}")
     return packages
 

@@ -33,22 +33,35 @@ Obj gemma(Call& c) {
   c.run("_gemma_rms_norm_kernel", m, 1, 1, x, w, y, m, h, c.scalar(2), 1, pow2(h));
   return py::cast(y);
 }
-Obj add_rms(Call& c) {
-  const auto x = c.first, residual = c.tensor(1), w = c.weight(3, 1);
+int norm_width(Call& c, const T& residual, const T& w, int limit) {
+  const auto& x = c.first;
   auto dims = c.args[2];
   require((PyTuple_CheckExact(dims.ptr()) || PyList_CheckExact(dims.ptr())) &&
           py::len(dims) == 1 && x.dim() && floats(x) && floats(w) && w.numel() == x.size(-1) &&
-          w.numel() <= 8192 && shape(residual, x.sizes()) &&
-          residual.scalar_type() == x.scalar_type() && separate(x, residual) &&
-          separate(w, x) && separate(w, residual));
+          w.numel() <= limit && shape(residual, x.sizes()) &&
+          residual.scalar_type() == x.scalar_type());
   auto size = dims[py::int_(0)];
   int overflow = 0;
   require(PyLong_CheckExact(size.ptr()) &&
           PyLong_AsLongAndOverflow(size.ptr(), &overflow) == w.numel() && !overflow);
-  const int h = w.numel();
+  return w.numel();
+}
+Obj add_rms(Call& c) {
+  const auto x = c.first, residual = c.tensor(1), w = c.weight(3, 1);
+  const int h = norm_width(c, residual, w, 8192);
+  require(separate(x, residual) && separate(w, x) && separate(w, residual));
   c.run("fused_add_rms_norm_kernel", x.numel() / h, 1, 1, x, residual, w, h, 1, h, 1, h,
         c.scalar(4), pow2(h));
   return py::make_tuple(c.args[0], c.args[1]);
+}
+Obj add_rms_out_of_place(Call& c) {
+  const auto x = c.first, residual = c.tensor(1), w = c.weight(3, 1);
+  // Larger widths use the Python launcher's separate autotuned loop kernel.
+  const int h = norm_width(c, residual, w, 4096);
+  auto out = at::empty_like(x);
+  c.run("add_rms_norm_kernel", x.numel() / h, 1, 1, out, x, residual, w,
+        h, 1, h, 1, h, 1, h, c.scalar(4), pow2(h));
+  return py::cast(out);
 }
 Obj gate(Call& c) {
   const auto x = c.first, g = c.tensor(1);
@@ -127,6 +140,7 @@ void bind_dense(py::module_& m) {
   bind(m, "moe_sum", moe_sum);
   bind(m, "gemma_rms_norm", gemma);
   bind(m, "fused_add_rms_norm", add_rms);
+  bind(m, "add_rms_norm", add_rms_out_of_place);
   bind(m, "gate_sigmoid_mul", gate);
   bind(m, "fused_indexer_weight_scale", scale);
   bind(m, "hc_expand", expand);

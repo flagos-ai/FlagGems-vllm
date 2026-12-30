@@ -80,6 +80,92 @@ def check_jit(root):
     print("JIT", expected, flush=True)
 
 
+def check_mlu_add_rms_norm(torch, gems, ext):
+    assert not hasattr(gems.grouped_topk, "__cpp_impl__")
+    assert gems.ops_add_rms_norm is gems.fused_add_rms_norm
+    for dtype in (torch.bfloat16, torch.float16, torch.float32):
+        x, residual = torch.randn(2, 7, 513, dtype=dtype)
+        weight = torch.randn(513, dtype=dtype)
+        total = x.float() + residual.float()
+        expected = total * torch.rsqrt(total.square().mean(-1, keepdim=True) + 1e-5)
+        expected = (expected * weight.float()).to(dtype)
+        a, b = x.to("mlu"), residual.to("mlu")
+        w = torch.nn.Parameter(weight.to("mlu"), requires_grad=False)
+        before = ext._native_calls("add_rms_norm")
+        out = gems.add_rms_norm(a, b, [513], weight=w)
+        assert ext._native_calls("add_rms_norm") == before + 1
+        torch.testing.assert_close(out.cpu(), expected)
+        torch.testing.assert_close(a.cpu(), x, rtol=0, atol=0)
+        torch.testing.assert_close(b.cpu(), residual, rtol=0, atol=0)
+
+        # A non-contiguous view must use the original Python launcher.
+        view = a.T.contiguous().T
+        assert not view.is_contiguous()
+        fallback = gems.add_rms_norm(view, b, [513], weight=w)
+        assert ext._native_calls("add_rms_norm") == before + 1
+        torch.testing.assert_close(fallback.cpu(), expected)
+
+
+def check_mlu_direct(torch, gems, ext):
+    """Exercise existing Triton kernels and reject a silent Python fallback."""
+
+    def call(name, *args):
+        before = ext._native_calls(name)
+        result = getattr(gems, name)(*args)
+        assert ext._native_calls(name) == before + 1, name
+        return result
+
+    # A quarter turn in split-half layout, with different Q/K head counts.
+    q = torch.randn(3, 4, 64, dtype=torch.bfloat16)
+    k = torch.randn(3, 2, 64, dtype=torch.bfloat16)
+    cos = torch.zeros(3, 32, device="mlu")
+    sin = torch.ones_like(cos)
+    pos = torch.arange(3, device="mlu")
+    oq, ok = call("apply_rotary_pos_emb", q.to("mlu"), k.to("mlu"), cos, sin, pos)
+    for src, dst in ((q, oq), (k, ok)):
+        left, right = src.chunk(2, -1)
+        torch.testing.assert_close(dst.cpu(), torch.cat((-right, left), -1))
+
+    # Two cache pages in reversed order. Scales follow all key bytes within a page.
+    cache = torch.randint(256, (2, 16, 132), dtype=torch.uint8)
+    pages = cache.view(2, -1)
+    pages[:, 2048:].view(torch.float32).copy_(torch.arange(32).view(2, 16))
+    keys = torch.empty(2, 128, dtype=torch.uint8, device="mlu")
+    scales = torch.empty(2, 4, dtype=torch.uint8, device="mlu")
+    table = torch.tensor([[1], [0]], dtype=torch.int32, device="mlu")
+    cu = torch.tensor([0, 1, 2], dtype=torch.int32, device="mlu")
+    assert (
+        call(
+            "cp_gather_indexer_k_quant_cache", cache.to("mlu"), keys, scales, table, cu
+        )
+        is None
+    )
+    torch.testing.assert_close(keys.cpu(), pages.flip(0)[:, :128])
+    torch.testing.assert_close(scales.cpu(), pages.flip(0)[:, 2048:2052])
+
+    # BF16 insert with identity rotation. The negative slot must not write.
+    query = torch.ones(2, 4, 512, dtype=torch.bfloat16, device="mlu")
+    kv = torch.randn(2, 512, dtype=query.dtype, device="mlu")
+    dst = torch.zeros(1, 16, 512, dtype=query.dtype, device="mlu")
+    slots = torch.tensor([3, -1], device="mlu")
+    freq = torch.cat((torch.ones(2, 32), torch.zeros(2, 32)), dim=1).to("mlu")
+    name = "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert"
+    assert call(name, query, kv, dst, slots, pos[:2], freq, 3.0, 16) is None
+    torch.testing.assert_close(query.cpu(), torch.full_like(query.cpu(), 0.5))
+    expected = torch.zeros_like(dst.cpu())
+    expected[0, 3] = kv[0].cpu()
+    torch.testing.assert_close(dst.cpu(), expected)
+
+    gate = torch.randn(7, 256, dtype=torch.bfloat16)
+    a = torch.randn(4) * 0.1
+    bias = torch.randn(256) * 0.125
+    out = call("fused_kda_gate", gate.to("mlu"), a.to("mlu"), 64, bias.to("mlu"))
+    ref = -a.exp().view(1, 4, 1) * torch.nn.functional.softplus(
+        gate.float() + bias
+    ).view(7, 4, 64)
+    torch.testing.assert_close(out.cpu(), ref, rtol=2e-4, atol=2e-5)
+
+
 def check_mlu_weights(torch, gems, ext):
     def sample(*shape, dtype=torch.float32):
         return torch.randn(*shape, dtype=dtype, device="mlu")
@@ -207,6 +293,8 @@ def check(backend, first):
         other.synchronize()
         torch.testing.assert_close(result.cpu(), x.cpu().sigmoid())
         assert ext._native_calls("cast_sigmoid") == before_cast + 1
+        check_mlu_add_rms_norm(torch, flaggems_vllm, ext)
+        check_mlu_direct(torch, flaggems_vllm, ext)
         check_mlu_weights(torch, flaggems_vllm, ext)
     print(
         "PASS",

@@ -46,6 +46,31 @@ Obj align(Call& c) {
         block, n, tile, true);
   return py::make_tuple(sorted, exp, total);
 }
+// Flat KDA forward path. The original launcher handles unflattened legacy
+// layouts, positional numeric bounds, and the large tiled path.
+Obj kda_gate(Call& c) {
+  const auto g = c.first, a = c.weight(1, -1);
+  const int d = c.number(2, 1, 256), heads = a.numel();
+  require((g.dim() == 2 || g.dim() == 3) && floats(g) && floats(a) &&
+          heads <= 256 && g.size(-1) == heads * d && g.numel() < 4 * 1024 * 1024);
+  const bool has_bias = !c.none(3);
+  const auto bias = has_bias ? c.weight(3, -1) : g;
+  require(!has_bias || (bias.numel() == heads * d && floats(bias)));
+  const float beta = c.scalar(4), threshold = c.scalar(5);
+  require(beta > 0);
+  const bool safe = c.none(6) ? !c.none(7) : c.boolean(6);
+  const float bound = c.none(7) ? -5.0f : c.scalar(7);
+  auto sizes = g.sizes().vec();
+  sizes.back() = heads;
+  sizes.push_back(d);
+  auto out = at::empty(sizes, g.options().dtype(at::kFloat));
+  const int tokens = g.numel() / (heads * d);
+  // A 256-element tile keeps decode grids wide on MLU590.
+  constexpr int block = 256;
+  c.run("_fused_kda_gate_kernel", divup(g.numel(), block), 1, 1, g, a, bias, out,
+        tokens, pow2(tokens), heads, d, beta, threshold, safe, bound, has_bias, block, false);
+  return py::cast(out);
+}
 Obj scan(Call& c) {
   auto g = c.tensor(0, 4), a = c.weight(1, -1), bias = c.weight(2, -1);
   int b = g.size(0), t = g.size(1), h = g.size(2), d = g.size(3), bt = c.number(7, 64, 64);
@@ -62,6 +87,7 @@ Obj scan(Call& c) {
 }
 }  // namespace
 void bind_routing(py::module_& m) {
+  bind(m, "fused_kda_gate", kda_gate);
   bind(m, "moe_align_block_size", align);
   bind(m, "fused_kda_gate_chunk_cumsum", scan);
   bind(m, "silu_and_mul_quant", silu);

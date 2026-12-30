@@ -216,6 +216,16 @@ class BuildTest(unittest.TestCase):
                     )
                     self.assertIn(cann_rt, includes)
 
+    def test_stale_backend_cache_is_not_a_package(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            package = root / "python/flaggems_vllm_cpp/mlu"
+            (package / "__pycache__").mkdir(parents=True)
+            with patch.object(setup_cpp, "_CPP", root):
+                self.assertEqual(
+                    setup_cpp.wrapper_packages("MLU"), ["flaggems_vllm_cpp"]
+                )
+
     def test_backend_matrix(self):
         # Exercise the real source, macro and package selection without an SDK.
         stub = types.SimpleNamespace
@@ -232,16 +242,15 @@ class BuildTest(unittest.TestCase):
         enabled = registry["ENABLED_OPS"]
         self.assertEqual(set(enabled), {"CUDA", "IX", "MUSA", "MLU", "NPU"})
         self.assertEqual(set(registry["BACKENDS"].values()), set(enabled))
-        self.assertEqual(len(registry["COMMON_OPS"]), 35)
-        self.assertEqual(
-            registry["MLU_ONLY_OPS"],
+        self.assertEqual(enabled["MLU"], registry["COMMON_OPS"])
+        self.assertTrue(
             {
-                "grouped_topk",
-                "gumbel_sample",
-                "per_token_group_quant_fp8",
-                "indexer_k_quant_and_cache",
-                "fused_inv_rope_fp8_quant",
-            },
+                "add_rms_norm",
+                "apply_rotary_pos_emb",
+                "cp_gather_indexer_k_quant_cache",
+                "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert",
+                "fused_kda_gate",
+            }.issubset(enabled["MLU"])
         )
         paths = (Path("."), [Path("jit"), Path("sdk")], [], "$ORIGIN/../flag_gems/lib")
         with patch.dict(sys.modules, modules), patch.object(
@@ -261,9 +270,7 @@ class BuildTest(unittest.TestCase):
                     self.assertIn("triton_jit", config["libraries"])
                     packages = setup_cpp.wrapper_packages(backend)
                     self.assertIn("flaggems_vllm_cpp", packages)
-                    self.assertEqual(
-                        "flaggems_vllm_cpp.mlu" in packages, backend == "MLU"
-                    )
+                    self.assertNotIn("flaggems_vllm_cpp.mlu", packages)
                     self.assertEqual("FGV_WITH_WRAPPERS" in macros, bool(ops))
                     self.assertEqual(len(ops), 40 if backend == "MLU" else 0)
                     self.assertEqual(
@@ -271,7 +278,7 @@ class BuildTest(unittest.TestCase):
                     )
                     for directory, expected in [
                         ("common", bool(ops)),
-                        ("mlu", backend == "MLU"),
+                        ("mlu", False),
                     ]:
                         self.assertEqual(
                             any(

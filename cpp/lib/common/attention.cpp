@@ -79,6 +79,68 @@ Obj rope(Call& c) {
   }
 }
 
+// Explicit positions, out of place. Implicit positions and in-place updates
+// retain the original launcher's separate layout and alias handling.
+Obj rotary(Call& c) {
+  const auto q = c.tensor(0, 3), k = c.tensor(1, 3), cos = c.tensor(2, 2),
+             sin = c.tensor(3, 2), pos = c.tensor(4, 1);
+  const int m = q.size(0), qh = q.size(1), kh = k.size(1), d = q.size(2);
+  require(!c.boolean(6) && floats(q) && k.scalar_type() == q.scalar_type() &&
+          shape(k, {m, kh, d}) && qh <= 256 && kh <= 256 && d <= 256 && d % 2 == 0 &&
+          floats(cos) && sin.scalar_type() == cos.scalar_type() && shape(sin, cos.sizes()) &&
+          cos.size(1) == d / 2 && index_type(pos) && pos.numel() == m);
+  auto oq = at::empty_like(q), ok = at::empty_like(k);
+  c.run("apply_rotary_pos_emb_kernel", m, 1, 1, oq, ok, q, k, cos, sin, pos,
+        qh * d, d, 1, kh * d, d, 1, qh * d, d, 1, kh * d, d, 1,
+        1, d / 2, d / 2, std::nullopt, qh, kh, d, std::max(16, pow2(d)),
+        c.boolean(5), int(cos.size(0)), false);
+  return py::make_tuple(oq, ok);
+}
+
+// The cache stores all key bytes first, then all FP32 scales within each page.
+Obj gather_indexer(Call& c) {
+  const auto cache = c.tensor(0, 3), keys = c.tensor(1, 2), scales = c.tensor(2, 2),
+             table = c.tensor(3, 2), cu = c.tensor(4, 1);
+  const int n = keys.size(0), d = keys.size(1), batch = table.size(0), page = cache.size(1);
+  require(cache.scalar_type() == at::kByte &&
+          (keys.scalar_type() == at::kByte || keys.scalar_type() == at::kFloat8_e4m3fn) &&
+          scales.scalar_type() == at::kByte && table.scalar_type() == at::kInt &&
+          cu.scalar_type() == at::kInt && cu.numel() == batch + 1 && batch <= 1024 &&
+          (d == 128 || d == 256 || d == 512) && scales.size(0) == n &&
+          scales.size(1) == 4 * (d / 128) && cache.size(2) == d + scales.size(1) &&
+          cache.storage_offset() % 4 == 0 && scales.storage_offset() % 4 == 0);
+  for (const auto& input : {cache, table, cu})
+    require(separate(keys, input) && separate(scales, input));
+  require(separate(keys, scales));
+  const int groups = d / 128;
+  const int block = n < 32 ? 1 : n < 64 ? 2 : n < 128 ? 4 : n < 256 ? 8 : n < 512 ? 16 : 32;
+  auto flat = cache.view({cache.size(0), -1});
+  auto src_scales = flat.narrow(1, page * d, page * 4 * groups).view(at::kFloat);
+  c.run("_cp_gather_indexer_quant_cache_kernel", divup(n, block), groups, 1, flat,
+        src_scales, keys.view(at::kByte), scales.view(at::kFloat), table, cu,
+        page, int(table.size(1)), int(flat.size(1)), int(src_scales.stride(0)), d, groups,
+        batch, d, 128, block, batch <= 16 ? pow2(batch) : 1, int(std::bit_width(unsigned(batch + 1))));
+  return py::none();
+}
+
+Obj full_cache_bf16(Call& c) {
+  const auto q = c.tensor(0, 3), kv = c.tensor(1, 2), cache = c.tensor(2, 3),
+             slots = c.tensor(3, 1), pos = c.tensor(4, 1), table = c.tensor(5, 2);
+  const int n = q.size(0), h = q.size(1), page = c.number(7, 1, 4096);
+  require(q.scalar_type() == at::kBFloat16 && q.size(2) == 512 &&
+          kv.scalar_type() == at::kBFloat16 && shape(kv, {n, 512}) &&
+          cache.scalar_type() == at::kBFloat16 && cache.size(1) == page && cache.size(2) == 512 &&
+          slots.scalar_type() == at::kLong && slots.numel() <= n &&
+          pos.scalar_type() == at::kLong && pos.numel() == n &&
+          table.scalar_type() == at::kFloat && table.size(1) == 64 && separate(q, cache));
+  for (const auto& input : {kv, slots, pos, table})
+    require(separate(q, input) && separate(cache, input));
+  const int queries = n * divup(h, 8), count = slots.numel();
+  c.run("_full_cache_kernel", queries + divup(count, 8), 1, 1, q, kv, cache, slots,
+        pos, table, c.scalar(6), queries, count, page * 512, 512, h, page, c.boolean(8));
+  return py::none();
+}
+
 // Kimi copy-only path. RoPE and packed projection views retain the original launcher.
 template <bool prefill, bool ds>
 Obj kimi(Call& c) {
@@ -118,6 +180,9 @@ Obj kimi(Call& c) {
 }
 }  // namespace
 void bind_attention(py::module_& m) {
+  bind(m, "apply_rotary_pos_emb", rotary, "rotary_embedding");
+  bind(m, "cp_gather_indexer_k_quant_cache", gather_indexer);
+  bind(m, "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert", full_cache_bf16);
   bind(m, "hc_combine", combine, "qwen4.hc_combine", kAdapters);
   bind(m, "pad_indexer_heads", pad, nullptr, kAdapters);
   bind(m, "fused_qk_norm_rope", rope<false>, nullptr, kAdapters);

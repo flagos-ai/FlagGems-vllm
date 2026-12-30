@@ -53,7 +53,6 @@ void bind(py::module_& m, const char* op, Wrapper wrapper, const char* module,
   meta.fp16 = torch.attr("float16");
   meta.bf16 = torch.attr("bfloat16");
   meta.e4m3 = torch.attr("float8_e4m3fn");
-  if (name == "per_token_group_quant_fp8") meta.default_dtype = mod.attr("SUPPORTED_FP8_DTYPE");
   if (name == "silu_and_mul_quant") {
     const Obj device = py::module_::import("flaggems_vllm.runtime").attr("device").attr("name");
     meta.default_dtype = mod.attr("_setup_fp8")(torch.attr("device")(device));
@@ -136,10 +135,6 @@ void bind_ops(py::module_& m) {
   bind_decode(m);
   bind_routing(m);
   bind_attention(m);
-#if defined(BACKEND_MLU)
-  bind_mlu_routing(m);
-  bind_mlu_sampling(m);
-#endif
   py::delattr(m, "_enabled_ops");
 }
 }  // namespace fgv

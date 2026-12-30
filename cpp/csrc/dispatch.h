@@ -63,7 +63,7 @@ struct Platform {
 // Some kernels can be promoted to a four-warp launch.
 inline constexpr int kMaxGridX = Platform::max_grid_x(4);
 inline constexpr const char* kAdapters = "flaggems_vllm_cpp.adapters";
-enum class Input { Dense, Pitched, ReadOnlyStrided };
+enum class Input { Dense, ReadOnlyStrided };
 
 struct Metadata {
   std::string source, auxiliary;
@@ -137,10 +137,7 @@ struct Call {
             !t.is_conj() && t.dim() <= 8 && (rank < 0 || rank == t.dim()));
     if (input == Input::ReadOnlyStrided) return t;
     require(t.numel() > 0 && t.numel() < (1LL << 30));
-    // Only grouped routing passes the row pitch to its read-only score load.
-    require(t.is_contiguous() ||
-            (input == Input::Pitched && t.dim() == 2 && t.stride(1) == 1 &&
-             t.stride(0) >= t.size(1) && t.stride(0) <= (1LL << 30) / t.size(0)));
+    require(t.is_contiguous());
     return t;
   }
   template <int MaxX = kMaxGridX, typename... Args>
@@ -160,10 +157,6 @@ void bind(py::module_& m, const char* op, Wrapper wrapper, const char* module = 
           const char* auxiliary = nullptr, Input input = Input::Dense);
 void bind_ops(py::module_& m);
 void bind_cast(py::module_& m);
-#if defined(BACKEND_MLU)
-void bind_mlu_routing(py::module_& m);
-void bind_mlu_sampling(py::module_& m);
-#endif
 void bind_attention(py::module_& m);
 void bind_routing(py::module_& m);
 void bind_decode(py::module_& m);

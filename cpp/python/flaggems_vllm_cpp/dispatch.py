@@ -24,7 +24,7 @@ from pathlib import Path
 from types import FunctionType
 
 # Also read by setup_cpp.py, without importing Torch or any device plugin.
-WRAPPER_ABI = 6
+WRAPPER_ABI = 8
 BACKENDS = {
     "nvidia": "CUDA",
     "iluvatar": "IX",
@@ -34,12 +34,17 @@ BACKENDS = {
 }
 COMMON_OPS = frozenset(
     {
+        "add_rms_norm",
+        "apply_rotary_pos_emb",
         "cast_sigmoid",
         "combine_topk_swa_indices",
         "compute_global_topk_indices_and_lens",
+        "cp_gather_indexer_k_quant_cache",
         "expand_pools_and_append_tail",
         "fused_add_rms_norm",
+        "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert",
         "fused_indexer_weight_scale",
+        "fused_kda_gate",
         "fused_kda_gate_chunk_cumsum",
         "fused_kimi_k3_mla_decode_q_concat_ds_mla_insert",
         "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
@@ -71,20 +76,11 @@ COMMON_OPS = frozenset(
         "unpack_seq_triton",
     }
 )
-MLU_ONLY_OPS = frozenset(
-    {
-        "grouped_topk",
-        "gumbel_sample",
-        "per_token_group_quant_fp8",
-        "indexer_k_quant_and_cache",
-        "fused_inv_rope_fp8_quant",
-    }
-)
 ENABLED_OPS = {
     "CUDA": frozenset(),
     "IX": frozenset(),
     "MUSA": frozenset(),
-    "MLU": COMMON_OPS | MLU_ONLY_OPS,
+    "MLU": COMMON_OPS,
     "NPU": frozenset(),
 }
 

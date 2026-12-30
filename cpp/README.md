@@ -41,11 +41,28 @@ from `cpp/`.
 ## Dispatch and graphs
 
 [dispatch.py](python/flaggems_vllm_cpp/dispatch.py) selects bindings by
-vendor and verifies the manifest and compiled ABI. Of 35 shared wrappers,
-29 launch original kernels directly and six use [argument adapters](python/flaggems_vllm_cpp/adapters.py).
-Only the MLU wheel includes the five compatibility operators in
-`lib/mlu` and `python/flaggems_vllm_cpp/mlu`. Enable additional backends
-in `ENABLED_OPS` after validating their device policies and kernels.
+vendor and verifies the manifest and compiled ABI. Rebuild the extension for
+wrapper ABI 8. The MLU wheel enables 40 shared bindings. Of these, 34 launch
+existing Triton kernels directly and six use [argument adapters](python/flaggems_vllm_cpp/adapters.py).
+There are no MLU-specific compute kernels in the extension.
+
+The following paths require dense inference inputs. Other layouts, shapes and
+options use the original Python launchers with their existing device limits.
+
+| Operator | Native path |
+| --- | --- |
+| `add_rms_norm` | One normalized dimension up to 4096. Returns a fresh tensor. The separate `fused_add_rms_norm` entry retains its in-place behavior. |
+| `apply_rotary_pos_emb` | Rank-3 Q and K with explicit positions and head dimensions up to 256. Both split-half and interleaved rotation are out of place. |
+| `cp_gather_indexer_k_quant_cache` | Packed byte pages with 128, 256 or 512 key bytes and four scale bytes per 128 key bytes. The caller supplies the destination tensors. |
+| `fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert` | BF16 query and KV rows of width 512. Optional query normalization, in-place query rotation and paged cache writes. |
+| `fused_kda_gate` | Flattened 2-D or 3-D inputs below the tiled threshold of 4,194,304 elements. Supports optional bias and both softplus and bounded gates. |
+
+The original Python entries remain in use for `grouped_topk`, `gumbel_sample`,
+`per_token_group_quant_fp8`, `indexer_k_quant_and_cache` and
+`fused_inv_rope_fp8_quant`. Their MLU compatibility limitations still apply.
+
+Enable additional backends in `ENABLED_OPS` after validating their device
+policies and kernels.
 
 For MLU graph capture, warm the exact specialization on the selected
 device first. Keep input and output storage alive and copy new inputs
