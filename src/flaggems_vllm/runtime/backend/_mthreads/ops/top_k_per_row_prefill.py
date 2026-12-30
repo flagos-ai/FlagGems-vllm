@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from dataclasses import replace
 from importlib import import_module
 
@@ -21,7 +22,7 @@ from flaggems_vllm import runtime
 from flaggems_vllm.ops.top_k_per_row_prefill import (
     NUM_BINS,
     NUM_FILNAL_ITEMS,
-    NUM_THREADS_PER_BLOCK,
+    NUM_THREADS_PER_BLOCK_MANY_ROWS,
     SamplingPolicy,
     _num_warps,
     _use_radix_final_for_prefill,
@@ -65,6 +66,9 @@ if HAS_TLE and runtime.device.vendor_name == "mthreads":
     _common_prefill.HAS_TLE = True
 
 
+logger = logging.getLogger(__name__)
+
+
 # Shorter rows are fixed-cost dominated and lose with sampling (S5000: vocab
 # 8193 0.875 -> 0.706, vocab 16385 0.765 -> 0.835).
 MIN_SPAN = 16384
@@ -85,7 +89,7 @@ MTHREADS_PREFILL_POLICY = SamplingPolicy(
 # loses at 61).
 _WIDE_BLOCK = 1024
 _WIDE_MAX_ROWS = None
-EXACT_FINAL_ITEMS = 256
+EXACT_FINAL_ITEMS = 128
 
 
 def _wide_max_rows():
@@ -119,7 +123,16 @@ def _generic_at_block(
     vocab_size = logits.shape[1]
     topkp = triton.next_power_of_2(top_k)
     use_radix_final = _use_radix_final_for_prefill(vocab_size)
-    first_step_drop_bits = 6 if block == 1024 and vocab_size <= 2048 else 5
+    short_row = block == 1024 and vocab_size <= 2048
+    first_step_drop_bits = 7 if short_row else 5
+    threshold_scan_size = 512 if short_row else 1024
+    hist_vec = (
+        4
+        if block == NUM_THREADS_PER_BLOCK_MANY_ROWS
+        and stride1 == 1
+        and stride0 % 4 == 0
+        else 0
+    )
     n_insert = 0 if use_radix_final else num_rows
     nw = _num_warps(block) if nw is None else nw
 
@@ -136,8 +149,9 @@ def _generic_at_block(
             TOPKP=topkp,
             NUM_FINAL_ITEMS=EXACT_FINAL_ITEMS,
             BLOCK_SIZE=block,
-            THRESHOLD_SCAN_SIZE=1024,
+            THRESHOLD_SCAN_SIZE=threshold_scan_size,
             FIRST_STEP_DROP_BITS=first_step_drop_bits,
+            HIST_VEC=hist_vec,
             USE_RADIX_FINAL=False,
             ROW_OFFSET=0,
             VEC=1,
@@ -157,8 +171,9 @@ def _generic_at_block(
             TOPKP=topkp,
             NUM_FINAL_ITEMS=EXACT_FINAL_ITEMS,
             BLOCK_SIZE=block,
-            THRESHOLD_SCAN_SIZE=1024,
+            THRESHOLD_SCAN_SIZE=threshold_scan_size,
             FIRST_STEP_DROP_BITS=first_step_drop_bits,
+            HIST_VEC=hist_vec,
             USE_RADIX_FINAL=True,
             ROW_OFFSET=n_insert,
             VEC=1,
@@ -171,6 +186,7 @@ def top_k_per_row_prefill(
     logits, row_starts, row_ends, indices, num_rows, stride0, stride1, top_k
 ):
     """Top-K per row for DeepSeek V4 prefill with a sampled threshold."""
+    logger.debug("GEMS_MTHREADS TOP_K_PER_ROW_PREFILL")
     vocab_size = logits.shape[1]
     if not should_sample(
         MTHREADS_PREFILL_POLICY,
@@ -205,17 +221,24 @@ def top_k_per_row_prefill(
         )
 
     sample_stride = 32 if top_k >= 2048 else 16
+    sample_key_drop_bits = 7 if top_k in (512, 2048) else 5
     policy = replace(
         MTHREADS_PREFILL_POLICY,
         sample_stride=sample_stride,
+        sample_bins=1 << (16 - sample_key_drop_bits),
+        key_drop_bits=sample_key_drop_bits,
     )
     n_final = candidate_capacity(policy, top_k)
-    # Same wide-block gate as the non-sampled path; see _WIDE_BLOCK.
-    block = (
-        _WIDE_BLOCK
-        if 0 < num_rows <= max(_wide_max_rows(), 64)
-        else NUM_THREADS_PER_BLOCK
-    )
+    if top_k >= 2048:
+        target_rank = 2400
+    elif top_k == 512:
+        target_rank = 832
+    else:
+        target_rank = None
+    # Large batches benefit from the wider tile without paying for 32 warps.
+    wide_batch = 0 < num_rows <= max(_wide_max_rows(), 64)
+    block = _WIDE_BLOCK
+    sample_warps = _num_warps(block) if wide_batch else 16
     top_k_per_row_sampled(
         logits,
         indices,
@@ -225,8 +248,10 @@ def top_k_per_row_prefill(
         policy=policy,
         capacity=n_final,
         block_size=block,
-        num_warps=_num_warps(block),
+        num_warps=sample_warps,
         outline_long_path=True,
         enable_llc_opt=HAS_LLC_OPT,
         read_back_candidate_values=True,
+        direct_global_output=num_rows >= 64,
+        target_rank=target_rank,
     )
