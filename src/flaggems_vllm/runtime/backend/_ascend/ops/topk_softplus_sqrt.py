@@ -651,7 +651,7 @@ def topk_softplus_sqrt(
             effect if `triton.experimental.tle` is not importable (falls back
             to the tiled kernel, e.g. on non-Ascend backends).
     """
-    logger.debug("GEMS TOPK_SOFTPLUS_SQRT")
+    logger.debug("GEMS_ASCEND TOPK_SOFTPLUS_SQRT")
     num_tokens, num_experts = gating_output.shape
     topk = topk_weights.shape[1]
 
