@@ -584,7 +584,7 @@ def _gems_call_fp8(
     topk_weights,
     topk_ids,
 ):
-    return flaggems_vllm.fused_marlin_moe(
+    return flaggems_vllm.fused_marlin_moe_w8a16(
         bias1=None,
         bias2=None,
         quant_type_id=QUANT_TYPE_FP8_E4M3,
@@ -644,7 +644,7 @@ class _PpuMarlinFP8Benchmark(base.Benchmark):
 
     @staticmethod
     def gems_apply(x, w1, w2, s1, s2, routing, ids, **kwargs):
-        return flaggems_vllm.fused_marlin_moe(
+        return flaggems_vllm.fused_marlin_moe_w8a16(
             x,
             w1,
             w2,

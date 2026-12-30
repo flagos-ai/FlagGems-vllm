@@ -542,7 +542,7 @@ def _gems_call_mxfp4(
     topk_ids,
 ):
     """FlagGems' Triton MXFP4 fused_marlin_moe."""
-    return flaggems_vllm.fused_marlin_moe(
+    return flaggems_vllm.fused_marlin_moe_w4a16(
         hidden_states=hidden_states,
         w1=w1_q_fg,
         w2=w2_q_fg,
@@ -603,7 +603,7 @@ class _PpuMarlinMXFP4Benchmark(base.Benchmark):
 
     @staticmethod
     def gems_apply(x, w1, w2, s1, s2, routing, ids, **kwargs):
-        return flaggems_vllm.fused_marlin_moe(
+        return flaggems_vllm.fused_marlin_moe_w4a16(
             x,
             w1,
             w2,

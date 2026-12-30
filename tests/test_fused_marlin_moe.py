@@ -66,6 +66,15 @@ def _is_hopper():
 
 @pytest.mark.fused_marlin_moe_w4a16
 @pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.parametrize("name", ["fused_marlin_moe_w4a16", "fused_marlin_moe_w8a16"])
+def test_fused_marlin_moe_exports(name):
+    for module in (flaggems_vllm, flaggems_vllm.ops):
+        assert name in module.__all__
+        assert getattr(module, name) is flaggems_vllm.fused_marlin_moe
+
+
+@pytest.mark.fused_marlin_moe_w4a16
+@pytest.mark.fused_marlin_moe_w8a16
 @pytest.mark.skipif(
     flaggems_vllm.vendor_name
     not in ("ascend", "hygon", "metax", "mthreads", "nvidia", "thead"),
@@ -755,7 +764,7 @@ def _reference_w8a16_grouped(
 def _check_w4a16_int4(inputs, apply_router_weight_on_input):
     """Compare fused_marlin_moe (packed INT4) against PyTorch reference (dequant)."""
     hs, w1_q, w2_q, w1_ref, w2_ref, tw, ti, w1s, w2s = inputs
-    result = flaggems_vllm.fused_marlin_moe(
+    result = flaggems_vllm.fused_marlin_moe_w4a16(
         hidden_states=hs,
         w1=w1_q,
         w2=w2_q,
@@ -854,7 +863,7 @@ def test_fused_marlin_moe_w8a16_output(precision, dtype, output_mode, shape):
     ref = _reference_swiglu_moe(hs, w1_ref, w2_ref, tw, ti)
     destination = torch.empty_like(hs) if output_mode == "out" else hs
     options = {"inplace": True} if output_mode == "inplace" else {"output": destination}
-    result = flaggems_vllm.fused_marlin_moe(
+    result = flaggems_vllm.fused_marlin_moe_w8a16(
         hs,
         w1,
         w2,
