@@ -25,6 +25,8 @@ import shlex
 import subprocess
 from pathlib import Path
 
+MODEL_SOURCE_ROOT = "src/flaggems_vllm/models/"
+
 NON_TEST_PREFIXES = ("docs/",)
 
 NON_TEST_FILES = {
@@ -123,7 +125,7 @@ LIGHTNING_ATTENTION_SHARED_SOURCES = (
 
 MARLIN_BACKEND_SOURCES = {
     vendor: f"src/flaggems_vllm/runtime/backend/_{vendor}/ops/fused_marlin_moe.py"
-    for vendor in ("hygon", "metax", "mthreads", "nvidia", "thead")
+    for vendor in ("ascend", "hygon", "metax", "mthreads", "nvidia", "thead")
 }
 
 
@@ -288,6 +290,9 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_metax/ops/flash_mla_fp8_v32.py": [
         "tests/test_flash_mla_with_kvcache.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/_flash_mla_dense_tle.py": [
+        "tests/test_flash_mla.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/_flash_mla_musa_common.py": [
         "tests/test_flash_mla_with_kvcache.py",
     ],
@@ -324,8 +329,37 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_hygon/ops/megamoe.py": [
         "tests/test_megamoe.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/marlin_raw_ops.cpp": [
+        "tests/test_fused_marlin_moe.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/attention.py": [
         "tests/test_flash_attn_varlen_func_w8a8_int8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.cpp": [
+        "tests/test_flash_mla_with_kvcache.py",
+        "tests/test_flash_mla_with_kvcache_w8a8.py",
+        "tests/test_flash_mla_sparse_fwd_w8a8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.py": [
+        "tests/test_flash_mla_with_kvcache.py",
+        "tests/test_flash_mla_with_kvcache_w8a8.py",
+        "tests/test_flash_mla_sparse_fwd_w8a8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/_flash_mla_kvcache_kernels.py": [
+        "tests/test_flash_mla_with_kvcache.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/mla_vec_raw_ops.cpp": [
+        "tests/test_flash_mla_with_kvcache.py",
+        "tests/test_flash_mla_with_kvcache_w8a8.py",
+        "tests/test_flash_mla_sparse_fwd_w8a8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/flash_mla_with_kvcache_w8a8.py": [
+        "tests/test_flash_mla_with_kvcache.py",
+        "tests/test_flash_mla_with_kvcache_w8a8.py",
+        "tests/test_flash_mla_sparse_fwd_w8a8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/flash_mla_sparse_fwd_w8a8.py": [
+        "tests/test_flash_mla_sparse_fwd_w8a8.py",
     ],
     **{
         f"src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_flash_attention/{name}.py": [
@@ -408,6 +442,10 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_mhc_shifted_post_pre.py",
     ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/mhc_shifted_post_pre.py": [
+        "tests/test_mhc_shifted_post_pre.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_hygon/mega/megamhc_shifted/_mhc_shared.py": [
+        "tests/test_megamhc_shifted.py",
         "tests/test_mhc_shifted_post_pre.py",
     ],
     "src/flaggems_vllm/runtime/backend/_hygon/ops/mhc_shifted_post_pre.py": [
@@ -649,6 +687,9 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/runtime/backend/_metax/ops/flash_mla_fp8_v32.py": [
         "benchmark/test_flash_mla_with_kvcache.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/_flash_mla_dense_tle.py": [
+        "benchmark/test_flash_mla.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/_flash_mla_musa_common.py": [
         "benchmark/test_flash_mla_with_kvcache.py",
     ],
@@ -683,8 +724,42 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/runtime/backend/_hygon/ops/megamoe.py": [
         "benchmark/test_megamoe.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/marlin_raw_ops.cpp": [
+        MARLIN_BENCHMARKS["w4a16_int4"],
+        MARLIN_BENCHMARKS["w8a16_int8"],
+    ],
+    MARLIN_BACKEND_SOURCES["ascend"]: [
+        MARLIN_BENCHMARKS["w4a16_int4"],
+        MARLIN_BENCHMARKS["w8a16_int8"],
+    ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/attention.py": [
         "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.cpp": [
+        "benchmark/test_flash_mla_with_kvcache.py",
+        "benchmark/test_flash_mla_with_kvcache_w8a8.py",
+        "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.py": [
+        "benchmark/test_flash_mla_with_kvcache.py",
+        "benchmark/test_flash_mla_with_kvcache_w8a8.py",
+        "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/_flash_mla_kvcache_kernels.py": [
+        "benchmark/test_flash_mla_with_kvcache.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/mla_vec_raw_ops.cpp": [
+        "benchmark/test_flash_mla_with_kvcache.py",
+        "benchmark/test_flash_mla_with_kvcache_w8a8.py",
+        "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/flash_mla_with_kvcache_w8a8.py": [
+        "benchmark/test_flash_mla_with_kvcache.py",
+        "benchmark/test_flash_mla_with_kvcache_w8a8.py",
+        "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/flash_mla_sparse_fwd_w8a8.py": [
+        "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
     ],
     **{
         f"src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_flash_attention/{name}.py": [
@@ -736,6 +811,10 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_mhc_shifted_post_pre.py",
     ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/mhc_shifted_post_pre.py": [
+        "benchmark/test_mhc_shifted_post_pre.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_hygon/mega/megamhc_shifted/_mhc_shared.py": [
+        "benchmark/test_megamhc_shifted.py",
         "benchmark/test_mhc_shifted_post_pre.py",
     ],
     "src/flaggems_vllm/runtime/backend/_hygon/ops/mhc_shifted_post_pre.py": [
@@ -925,13 +1004,21 @@ def source_name_variants(stem: str) -> list[str]:
     return list(dict.fromkeys(variants))
 
 
+def _in_target_scope(target: str, root: str) -> bool:
+    # A legacy op and a model op may share a filename. Model targets require
+    # an explicit model scope, including when resolving tuning keys.
+    return target.startswith(f"{root}/") and not target.startswith(
+        f"{root}/test_models/"
+    )
+
+
 def matching_targets_for_stem(stem: str, targets: set[str], root: str) -> list[str]:
     variants = set(source_name_variants(stem))
     exact_matches: list[str] = []
     prefix_matches: list[str] = []
 
     for target in targets:
-        if not target.startswith(f"{root}/"):
+        if not _in_target_scope(target, root):
             continue
 
         target_stem = Path(target).stem
@@ -950,10 +1037,34 @@ def matching_targets_for_stem(stem: str, targets: set[str], root: str) -> list[s
     return sorted(set(prefix_matches))
 
 
+HCU_MHC_SHIFTED_DIRS = (
+    "src/flaggems_vllm/runtime/backend/_hygon/mega/megamhc_shifted/",
+    "cpp/csrc/hcu/mega/megamhc_shifted/",
+)
+
+
 MEGAGATE_SOURCE_DIRS = (
     "src/flaggems_vllm/runtime/backend/_nvidia/hopper/mega/megagate/",
     "src/flaggems_vllm/runtime/backend/_metax/mega/megagate/",
 )
+
+
+def _model_targets(path: str, targets: set[str], root: str) -> list[str]:
+    """Match common and vendor ops within one model, regardless of backend."""
+    if not path.endswith(".py"):
+        return []
+    model, _, relative = path.removeprefix(MODEL_SOURCE_ROOT).partition("/")
+    scope = f"{root}/test_models"
+    if relative and model != "common":
+        scope = f"{scope}/{model}"
+        if "/ops/" in relative and not relative.endswith("/__init__.py"):
+            matches = matching_targets_for_stem(Path(path).stem, targets, scope)
+            if matches:
+                return matches
+
+    # Exports and helpers can affect the entire model. Code shared across
+    # models can affect every model, even when its filename matches one op.
+    return sorted(target for target in targets if target.startswith(f"{scope}/"))
 
 
 def tests_for_source(path: str, tests: set[str]) -> list[str]:
@@ -980,10 +1091,20 @@ def tests_for_source(path: str, tests: set[str]) -> list[str]:
     ):
         return ["tests/test_mhc_ops.py"] if "tests/test_mhc_ops.py" in tests else []
 
+    if path.startswith(HCU_MHC_SHIFTED_DIRS):
+        return (
+            ["tests/test_megamhc_shifted.py"]
+            if "tests/test_megamhc_shifted.py" in tests
+            else []
+        )
+
     if path.startswith(
         "src/flaggems_vllm/runtime/backend/_nvidia/hopper/mega/megamhc/"
     ):
         return ["tests/test_megamhc.py"] if "tests/test_megamhc.py" in tests else []
+
+    if path.startswith(MODEL_SOURCE_ROOT):
+        return _model_targets(path, tests, "tests")
 
     is_shared_operator = path.startswith(
         ("src/flaggems_vllm/ops/", "src/flaggems_vllm/deprecated/")
@@ -1044,6 +1165,13 @@ def benchmarks_for_source(path: str, benchmarks: set[str]) -> list[str]:
             ["benchmark/test_mhc.py"] if "benchmark/test_mhc.py" in benchmarks else []
         )
 
+    if path.startswith(HCU_MHC_SHIFTED_DIRS):
+        return (
+            ["benchmark/test_megamhc_shifted.py"]
+            if "benchmark/test_megamhc_shifted.py" in benchmarks
+            else []
+        )
+
     if path.startswith(
         "src/flaggems_vllm/runtime/backend/_nvidia/hopper/mega/megamhc/"
     ):
@@ -1052,6 +1180,9 @@ def benchmarks_for_source(path: str, benchmarks: set[str]) -> list[str]:
             if "benchmark/test_megamhc.py" in benchmarks
             else []
         )
+
+    if path.startswith(MODEL_SOURCE_ROOT):
+        return _model_targets(path, benchmarks, "benchmark")
 
     is_shared_operator = path.startswith(
         ("src/flaggems_vllm/ops/", "src/flaggems_vllm/deprecated/")
@@ -1068,7 +1199,10 @@ def benchmarks_for_source(path: str, benchmarks: set[str]) -> list[str]:
 
 def tests_for_benchmark(path: str, tests: set[str]) -> list[str]:
     stem = Path(path).stem.removeprefix("test_")
-    targets = set(matching_targets_for_stem(stem, tests, "tests"))
+    root = "tests"
+    if path.startswith("benchmark/test_models/"):
+        root = f"tests/test_models/{path.split('/')[2]}"
+    targets = set(matching_targets_for_stem(stem, tests, root))
     # Reuse existing dependencies when benchmark and functional names differ.
     for source, benchmarks in EXPLICIT_SOURCE_TO_BENCHMARKS.items():
         if path in benchmarks:
@@ -1097,6 +1231,9 @@ def _is_operator_implementation(path: str) -> bool:
     # __init__.py files are package markers, never standalone operators.
     if path.endswith("/__init__.py"):
         return False
+
+    if path.startswith(MODEL_SOURCE_ROOT) and "/ops/" in path:
+        return True
 
     # Shared operator implementations.
     if path.startswith(("src/flaggems_vllm/ops/", "src/flaggems_vllm/deprecated/")):
@@ -1273,6 +1410,7 @@ def _tuning_source_texts(repo_root: Path) -> list[tuple[str, str]]:
     entries: list[tuple[str, str]] = []
     for root_rel in (
         "src/flaggems_vllm/ops",
+        MODEL_SOURCE_ROOT,
         "src/flaggems_vllm/runtime/backend/_nvidia",
     ):
         root = repo_root / root_rel
@@ -1293,7 +1431,7 @@ def _longest_prefix_targets(key: str, targets: set[str], root: str) -> list[str]
     best_len = 0
     best_matches: list[str] = []
     for target in targets:
-        if not target.startswith(f"{root}/"):
+        if not _in_target_scope(target, root):
             continue
         stem = Path(target).stem
         if not stem.startswith("test_"):

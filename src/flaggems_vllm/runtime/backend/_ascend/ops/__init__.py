@@ -47,6 +47,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.compressor import (
 from flaggems_vllm.runtime.backend._ascend.ops.concat_and_cache_mla import (
     concat_and_cache_mla,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.convert_fp8 import convert_fp8
 from flaggems_vllm.runtime.backend._ascend.ops.cooperative_topk import cooperative_topk
 from flaggems_vllm.runtime.backend._ascend.ops.cp_gather_indexer_k_quant_cache import (
     cp_gather_indexer_k_quant_cache,
@@ -68,6 +69,15 @@ from flaggems_vllm.runtime.backend._ascend.ops.dequantize_and_gather_k_cache imp
 )
 from flaggems_vllm.runtime.backend._ascend.ops.dsv41_o_proj import dsv41_o_proj
 from flaggems_vllm.runtime.backend._ascend.ops.flash_mla import flash_mla
+from flaggems_vllm.runtime.backend._ascend.ops.flash_mla_sparse_fwd_w8a8 import (
+    flash_mla_sparse_fwd_w8a8,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.flash_mla_with_kvcache import (
+    flash_mla_with_kvcache,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.flash_mla_with_kvcache_w8a8 import (
+    flash_mla_with_kvcache_w8a8,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.from_logits import from_logits
 from flaggems_vllm.runtime.backend._ascend.ops.fused_add_rms_norm import (
     fused_add_rms_norm,
@@ -100,6 +110,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_kimi_k3_mla_key_concat_kv_c
 from flaggems_vllm.runtime.backend._ascend.ops.fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
     fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.fused_marlin_moe import fused_marlin_moe
 from flaggems_vllm.runtime.backend._ascend.ops.fused_mla_kv_concat import (
     fused_mla_kv_concat,
 )
@@ -137,6 +148,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.gemma4_fused_routing_kernel_trito
     gemma4_fused_routing_kernel_triton,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.gemma_rms_norm import gemma_rms_norm
+from flaggems_vllm.runtime.backend._ascend.ops.gptq_shuffle import gptq_shuffle
 from flaggems_vllm.runtime.backend._ascend.ops.group_list_cumsum import (
     group_list_cumsum,
 )
@@ -213,6 +225,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.mhc_shifted_post_pre import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.minimax_qknorm_rope_cache import (
     minimax_qknorm_rope_cache,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.muse_spark_mul_tanh_soft_cap import (
+    muse_spark_mul_tanh_soft_cap,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.ngram_compute_n_gram_ids import (
     ngram_compute_n_gram_ids,
@@ -342,6 +357,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.w8a8_block_int8_matmul import (
     w8a8_block_int8_matmul,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.watermark import draft_watermarking_mask
+from flaggems_vllm.runtime.backend._ascend.ops.zero_block_ids import zero_block_ids
 from flaggems_vllm.utils import triton_version_utils
 
 w8a8_block_matmul = w8a8_block_int8_matmul
@@ -367,6 +383,7 @@ __all__ = [
     "compute_slot_mappings",
     "compute_topk_scores",
     "concat_and_cache_mla",
+    "convert_fp8",
     "cooperative_topk",
     "cp_gather_indexer_k_quant_cache",
     "create_mega_mhc_context",
@@ -376,6 +393,9 @@ __all__ = [
     "draft_watermarking_mask",
     "dsv41_o_proj",
     "flash_mla",
+    "flash_mla_sparse_fwd_w8a8",
+    "flash_mla_with_kvcache",
+    "flash_mla_with_kvcache_w8a8",
     "from_logits",
     "fused_add_rms_norm",
     "fused_deepseek_v4_kv_rope_insert",
@@ -389,6 +409,7 @@ __all__ = [
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
     "fused_kimi_k3_mla_key_concat_kv_cache_insert",
     "fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
+    "fused_marlin_moe",
     "fused_mla_kv_concat",
     "fused_norm_rope",
     "fused_q",
@@ -405,6 +426,7 @@ __all__ = [
     "gdn_w8a16_int8",
     "gemma4_fused_routing_kernel_triton",
     "gemma_rms_norm",
+    "gptq_shuffle",
     "group_list_cumsum",
     "grouped_gemma_rmsnorm",
     "grouped_matmul",
@@ -441,6 +463,7 @@ __all__ = [
     "mhc_pre_broadcast",
     "mhc_shifted_post_pre",
     "minimax_qknorm_rope_cache",
+    "muse_spark_mul_tanh_soft_cap",
     "ngram_compute_n_gram_ids",
     "npu_mhc_pre_clamp_sinkhorn",
     "pack_seq_triton",
@@ -497,6 +520,7 @@ __all__ = [
     "vocab_parallel_embedding",
     "w8a8_block_int8_matmul",
     "w8a8_block_matmul",
+    "zero_block_ids",
 ]
 
 # Former `fused` package exports, now living directly under the vendor package.

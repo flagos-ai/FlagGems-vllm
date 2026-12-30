@@ -192,6 +192,9 @@ from flaggems_vllm.runtime.backend._enflame.ops.flash_attn_varlen_func_w8a8_fp8 
     flash_attn_varlen_func_w8a8_fp8,
 )
 from flaggems_vllm.runtime.backend._enflame.ops.flash_mla import flash_mla  # noqa: E402
+from flaggems_vllm.runtime.backend._enflame.ops.flash_mla_paged_causal_prefill import (  # noqa: E402
+    flash_mla_paged_causal_prefill,
+)
 from flaggems_vllm.runtime.backend._enflame.ops.flash_mla_with_kvcache_w8a8 import (  # noqa: E402
     flash_mla_with_kvcache_w8a8,
 )
@@ -303,6 +306,9 @@ from flaggems_vllm.runtime.backend._enflame.ops.fused_q import fused_q  # noqa: 
 from flaggems_vllm.runtime.backend._enflame.ops.geglu import dgeglu, geglu  # noqa: E402
 from flaggems_vllm.runtime.backend._enflame.ops.gelu_and_mul import (  # noqa: E402
     gelu_and_mul,
+)
+from flaggems_vllm.runtime.backend._enflame.ops.gather_and_maybe_dequant_cache import (  # noqa: E402
+    gather_and_maybe_dequant_cache,
 )
 from flaggems_vllm.runtime.backend._enflame.ops.gather_block_tables import (  # noqa: E402
     gather_block_tables,
@@ -817,6 +823,7 @@ __all__ = [
     "flash_attn_varlen_func_w8a8_fp8",
     "flash_attn_varlen_opt_func",
     "flash_mla",
+    "flash_mla_paged_causal_prefill",
     "flash_mla_sparse_fwd",
     "flash_mla_sparse_fwd_w8a8",
     "flash_mla_with_kvcache",
@@ -863,6 +870,7 @@ __all__ = [
     "fused_sigmoid_gating_delta_rule_update",
     "fwht128_quant_fp8",
     "gate_sigmoid_mul",
+    "gather_and_maybe_dequant_cache",
     "gather_block_tables",
     "gather_conv_state",
     "gather_kda_state",

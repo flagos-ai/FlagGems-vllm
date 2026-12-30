@@ -17,7 +17,8 @@
 
 Generic operators belong under ``ops/``. Backend operators belong under a
 vendor's ``ops/`` or ``deprecated/`` package. FLA backend overrides also use
-the vendor's ``ops/FLA/`` package.
+the vendor's ``ops/FLA/`` package. Model operators use the shared or per-model
+ops/ package, optionally under a vendor.
 """
 
 from __future__ import annotations
@@ -29,6 +30,11 @@ import sys
 from pathlib import Path
 
 import yaml
+
+if __package__:
+    from .model_paths import MODELS_ROOT, model_backend
+else:
+    from model_paths import MODELS_ROOT, model_backend
 
 OPS_ROOT = Path("src/flaggems_vllm/ops")
 BACKEND_ROOT = Path("src/flaggems_vllm/runtime/backend")
@@ -56,6 +62,7 @@ def changed_python_files(base: str, head: str) -> list[Path]:
             "--",
             OPS_ROOT.as_posix(),
             BACKEND_ROOT.as_posix(),
+            MODELS_ROOT.as_posix(),
         ]
     )
     return [
@@ -79,6 +86,8 @@ def declared_functions(source: str, operator_ids: set[str]) -> set[str]:
 
 
 def valid_operator_path(path: Path) -> bool:
+    if MODELS_ROOT in path.parents:
+        return model_backend(path) is not None
     if OPS_ROOT in path.parents:
         return True
     try:
@@ -98,16 +107,20 @@ def check_paths(base: str, head: str, repo_root: Path) -> list[str]:
     operator_ids = load_operator_ids()
     violations = []
     for path in changed_python_files(base, head):
-        if BACKEND_ROOT in path.parents and not valid_operator_path(path):
+        if not valid_operator_path(path):
             source = subprocess.check_output(
                 ["git", "show", f"{head}:{path.as_posix()}"], cwd=repo_root
             ).decode("utf-8")
             functions = declared_functions(source, operator_ids)
             if functions:
                 names = ", ".join(sorted(functions))
+                expected = (
+                    "models/common/ops/ or models/<model_or_common>/<backend>/ops/"
+                    if MODELS_ROOT in path.parents
+                    else "ops/, deprecated/, or ops/FLA/"
+                )
                 violations.append(
-                    f"{path}: registered operator(s) {names} must live under "
-                    "ops/, deprecated/, or ops/FLA/"
+                    f"{path}: registered operator(s) {names} must live under {expected}"
                 )
     return violations
 

@@ -11,6 +11,7 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.runtime import torch_device_fn
+from flaggems_vllm.runtime.backend import register_op_wrapper
 from flaggems_vllm.utils import libentry
 from flaggems_vllm.utils.triton_version_utils import has_tle_range_reorder
 
@@ -223,8 +224,7 @@ def _loop_schedule(m, dtype):
     return 3, 0
 
 
-@torch.library.custom_op("flaggems_vllm::fp32_router_gemm", mutates_args=())
-def _fp32_router_gemm_op(
+def _launch_fp32_router_gemm(
     input: torch.Tensor, router_weight: torch.Tensor
 ) -> torch.Tensor:
     _check(input, router_weight)
@@ -258,6 +258,13 @@ def _fp32_router_gemm_op(
     )
 
 
+@torch.library.custom_op("flaggems_vllm::fp32_router_gemm", mutates_args=())
+def _fp32_router_gemm_op(
+    input: torch.Tensor, router_weight: torch.Tensor
+) -> torch.Tensor:
+    return _fp32_router_gemm_impl.implementation(input, router_weight)
+
+
 @_fp32_router_gemm_op.register_fake
 def _fp32_router_gemm_fake(input, router_weight):
     _check(input, router_weight)
@@ -271,3 +278,6 @@ def _fp32_router_gemm_fake(input, router_weight):
 def fp32_router_gemm(input, router_weight):
     """Fresh FP32 [M,128] logits for input [M,6144], weight [128,6144]."""
     return _fp32_router_gemm_op(input, router_weight)
+
+
+_fp32_router_gemm_impl = register_op_wrapper(fp32_router_gemm, _launch_fp32_router_gemm)

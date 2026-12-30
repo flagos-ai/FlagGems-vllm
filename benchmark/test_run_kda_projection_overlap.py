@@ -44,7 +44,6 @@ IS_MUSA = gems.vendor_name == "mthreads"
 DEVICE_FN = gems.runtime.torch_device_fn
 
 pytestmark = [
-    pytest.mark.run_kda_projection_overlap,
     pytest.mark.skipif(
         gems.vendor_name not in ("nvidia", *EQUIVALENT_VENDORS)
         or not DEVICE_FN.is_available()
@@ -443,7 +442,9 @@ class ProjectionBenchmark(Benchmark):
         update_result(self.op_name, data, merge_by_dtype=True)
 
 
+# optest looks for op_timeout and the operator marker on the same function.
 @pytest.mark.op_timeout(12600)
+@pytest.mark.run_kda_projection_overlap
 @pytest.mark.parametrize("m", kda_benchmark_cases())
 def test_run_kda_projection_overlap(m, request):
     baseline_file = (

@@ -27,6 +27,7 @@ from types import FunctionType
 WRAPPER_ABI = 8
 BACKENDS = {
     "nvidia": "CUDA",
+    "hygon": "HCU",
     "iluvatar": "IX",
     "mthreads": "MUSA",
     "cambricon": "MLU",
@@ -78,6 +79,8 @@ COMMON_OPS = frozenset(
 )
 ENABLED_OPS = {
     "CUDA": frozenset(),
+    # MegaMHC Shifted uses its own host binding and opt-in policy.
+    "HCU": frozenset(),
     "IX": frozenset(),
     "MUSA": frozenset(),
     "MLU": COMMON_OPS,

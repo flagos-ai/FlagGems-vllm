@@ -44,7 +44,7 @@ def _muse_spark_mul_tanh_soft_cap_kernel(
     soft_cap_temp,
     BLOCK_SIZE: tl.constexpr,
 ):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < total_items
     x = tl.load(input_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
     y = soft_cap_temp * tanh((x * multiplier) / soft_cap_temp)
@@ -57,25 +57,8 @@ def _float(value, name):
     return float(value)
 
 
-def muse_spark_mul_tanh_soft_cap(
-    out: torch.Tensor,
-    input: torch.Tensor,
-    multiplier: float,
-    soft_cap_temp: float,
-) -> None:
-    """Compute ``soft_cap_temp * tanh(input * multiplier / soft_cap_temp)``.
-
-    Args:
-        out: contiguous float32 output tensor on the active accelerator.
-        input: contiguous float32, float16, or bfloat16 tensor with the same
-            number of elements as ``out`` and the same device.
-        multiplier: input scaling factor.
-        soft_cap_temp: nonzero soft-cap temperature.
-
-    Returns:
-        None. ``out`` is modified in place.
-    """
-    logger.debug("GEMS MUSE_SPARK_MUL_TANH_SOFT_CAP")
+def _validate_muse_spark_mul_tanh_soft_cap(out, input, multiplier, soft_cap_temp):
+    """Validate arguments and return normalized scalars plus ``total_items``."""
     if not isinstance(out, torch.Tensor):
         raise TypeError("out must be a torch.Tensor")
     if not isinstance(input, torch.Tensor):
@@ -115,9 +98,41 @@ def muse_spark_mul_tanh_soft_cap(
             "out and input must have the same number of elements, got "
             f"{out.numel()} and {input.numel()}"
         )
+    out_start = out.data_ptr()
+    out_end = out_start + out.numel() * out.element_size()
+    input_start = input.data_ptr()
+    input_end = input_start + input.numel() * input.element_size()
+    overlaps = input_start < out_end and out_start < input_end
+    same_region = out_start == input_start and out_end == input_end
+    if overlaps and not same_region:
+        raise ValueError("out and input must not partially overlap in memory")
     if soft_cap_temp == 0.0:
         raise ValueError("soft_cap_temp must be nonzero")
-    total_items = input.numel()
+    return multiplier, soft_cap_temp, input.numel()
+
+
+def muse_spark_mul_tanh_soft_cap(
+    out: torch.Tensor,
+    input: torch.Tensor,
+    multiplier: float,
+    soft_cap_temp: float,
+) -> None:
+    """Compute ``soft_cap_temp * tanh(input * multiplier / soft_cap_temp)``.
+
+    Args:
+        out: contiguous float32 output tensor on the active accelerator.
+        input: contiguous float32, float16, or bfloat16 tensor with the same
+            number of elements as ``out`` and the same device.
+        multiplier: input scaling factor.
+        soft_cap_temp: nonzero soft-cap temperature.
+
+    Returns:
+        None. ``out`` is modified in place.
+    """
+    logger.debug("GEMS MUSE_SPARK_MUL_TANH_SOFT_CAP")
+    multiplier, soft_cap_temp, total_items = _validate_muse_spark_mul_tanh_soft_cap(
+        out, input, multiplier, soft_cap_temp
+    )
     if total_items == 0:
         return
 

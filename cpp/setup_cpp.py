@@ -30,6 +30,11 @@ _BACKENDS = {
         "lib64",
         ["c10_cuda", "torch_cuda"],
     ),
+    "HCU": (
+        ("DTK_PATH", "ROCM_PATH", "HIP_PATH"),
+        "lib",
+        ["c10_hip", "torch_hip", "amdhip64"],
+    ),
     "IX": (("COREX_HOME",), "lib64", ["c10_cuda", "torch_cuda", "cudart", "cuda"]),
     "MUSA": (("MUSA_HOME",), "lib", ["musa_python", "musart", "musa"]),
     "MLU": (("NEUWARE_HOME",), "lib64", ["torch_mlu", "cnrt", "cndrv"]),
@@ -55,6 +60,8 @@ def wrapper_packages(backend):
 
 def wrapper_sources(backend):
     sources = ["csrc/bindings.cpp"]
+    if backend == "HCU":
+        sources.append("csrc/hcu/mega/megamhc_shifted/host.cpp")
     if _REGISTRY["ENABLED_OPS"][backend]:
         sources.append("csrc/dispatch.cpp")
         for directory in ("common", backend.lower()):
@@ -116,6 +123,10 @@ def native_package(backend):
         "lib/libtriton_jit.so",
         "share/triton_jit/scripts/standalone_compile.py",
     ]
+    if backend == "HCU":
+        required.extend(
+            ["include/triton_jit/freeze.h", "share/triton_jit/scripts/gen_ssig.py"]
+        )
     missing = [item for item in required if not (root / item).is_file()]
     if missing:
         raise RuntimeError(f"{name} at {root} is missing {', '.join(missing)}")
@@ -171,7 +182,13 @@ def resolve_build_paths(backend, root):
         sdk_lib = sdk / "lib"
     libraries = [root / "lib", sdk_lib]
 
-    if backend not in ("CUDA", "IX"):
+    if backend == "HCU":
+        # DTK uses the HIP build of torch with the torch.cuda device API.
+        if not (headers / "hip/hip_runtime.h").is_file():
+            raise RuntimeError(f"Missing HIP headers under {headers}")
+        if not (sdk_lib / "libamdhip64.so").is_file():
+            raise RuntimeError(f"Missing libamdhip64.so under {sdk_lib}")
+    elif backend not in ("CUDA", "IX"):
         plugin = f"torch_{backend.lower()}"
         spec = find_spec(plugin)
         if spec is None or not spec.origin:
@@ -231,6 +248,12 @@ def build_extension(backend, root):
         (f"BACKEND_{backend}", "1"),
         ("FMT_HEADER_ONLY", "1"),
     ]
+    if backend == "HCU":
+        if not torch.version.hip:
+            raise RuntimeError("HCU backend requires a HIP-enabled Torch build")
+        # HcuBackend emits an INFO message for every kernel submission.
+        # Elide that formatting in this extension while retaining warnings.
+        macros.extend([("__HIP_PLATFORM_AMD__", "1"), ("CAFFE2_LOG_THRESHOLD", "1")])
     if _REGISTRY["ENABLED_OPS"][backend]:
         macros.append(("FGV_WITH_WRAPPERS", "1"))
     macros.append(("FGV_WRAPPER_ABI", str(WRAPPER_ABI)))

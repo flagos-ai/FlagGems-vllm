@@ -295,6 +295,7 @@ def discover_init_files() -> list[Path]:
                 if arch_ops_init.exists():
                     files.append(arch_ops_init)
 
+    files.extend((root / "models").rglob("__init__.py"))
     return sorted(files)
 
 

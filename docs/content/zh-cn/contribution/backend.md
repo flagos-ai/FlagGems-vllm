@@ -149,6 +149,73 @@ Pull Request 如何触发后端 CI：
 
 Runner 部署与信任模型详见 `.github/MULTI_BACKEND_CI.md`。
 
+## 公共 `torch.library.custom_op` 的后端算子覆盖
+
+部分 vLLM 融合算子需要 PyTorch custom-op 边界，以便 `torch.compile` 通过 fake
+实现进行追踪并用 `mutates_args` 表示原地修改。由于 `torch.library.custom_op`
+会在 PyTorch 进程全局 dispatcher 中注册完整的 `namespace::operator`，在公共模块
+与后端模块中重复注册同名算子会导致冲突或报错；而如果直接用 `SpecOpRegistrar`
+替换顶层 Python 符号，又会绕过 `custom_op` 边界，并使 `flaggems_vllm.ops.<op>`
+仍指向旧 wrapper。
+
+因此，schema、`mutates_args` 声明、`@_custom_op.register_fake` 实现以及公共
+wrapper 应保留在公共算子模块（`src/flaggems_vllm/ops/<op>.py`）中，并通过
+`register_op_wrapper` 为公共 wrapper 关联一个可变实现槽。应在定义 wrapper 后、
+包初始化执行后端覆盖前调用一次（对同一 wrapper 重复调用会抛出 `ValueError`）：
+
+```python
+import torch
+
+from flaggems_vllm.runtime.backend import register_op_wrapper
+
+# launch_generic 直接实现计算，不调用公共 wrapper。
+
+@torch.library.custom_op("flaggems_vllm::my_fused_op", mutates_args=("x",))
+def _custom_op(x: torch.Tensor) -> None:
+    _implementation.implementation(x)
+
+@_custom_op.register_fake
+def _fake(x):
+    return None
+
+def my_fused_op(x):
+    # 若 schema 包含带默认值的可选原地修改张量，应显式传入全部参数，
+    # 以避免 dispatcher 默认参数规范化引发的异常。
+    return _custom_op(x)
+
+_implementation = register_op_wrapper(my_fused_op, launch_generic)
+```
+
+后端模块需遵循以下约定：
+
+- **导出常规算子名**：与普通算子一样，在
+  `src/flaggems_vllm/runtime/backend/_<vendor>/ops/__init__.py` 和 `__all__`
+  （或对应的 `<arch>/ops`、`triton_<ver>` 模块）中导出同名 `my_fused_op` 函数，
+  无需增加私有 `_launch_*` 导出。
+- **对齐公共 schema 契约**：`_custom_op` 会直接调用
+  `_implementation.implementation(...)`，因此后端函数必须接受一致的参数签名，并
+  返回与 `_fake` 一致的结果类型。
+- **禁止重复注册或递归回调**：后端函数直接实现计算，不得再次注册同名的
+  `torch.library.custom_op`、不得调用 `register_op_wrapper`，也不得回调或重新
+  导出公共 `my_fused_op` wrapper（`SpecOpRegistrar` 也会拦截将 wrapper 绑定为
+  自身实现的情况以防递归）。
+- **不支持路径显式报错**：遵循 `NO_TORCH_COMPUTE_FALLBACK` 规范，遇到不支持的
+  dtype、layout 或配置时抛出 `NotImplementedError`；后端实现抛错时，
+  `SpecOpRegistrar` 不会回退到 `launch_generic`。
+
+包初始化期间，`SpecOpRegistrar` 会识别该实现槽并原地更新
+`_implementation.implementation`，同时保留公共 wrapper 对象本身（从而保证
+`flaggems_vllm.my_fused_op` 和 `flaggems_vllm.ops.my_fused_op` 均经过
+`custom_op` 边界），并沿用 厂商（`_state`）→ 架构（`BackendArchEvent`）→
+编译器（`TritonVersionEvent`）的覆盖优先级。若后端未提供覆盖，则继续使用
+`launch_generic`。未使用 `register_op_wrapper` 的其他算子仍保持原有的 Python
+函数替换行为。
+
+用户仍通过 `flaggems_vllm.my_fused_op(...)` 调用，每次调用无需重新扫描后端。
+测试应覆盖进程全局单次 `custom_op` 注册、wrapper 保留、后端选择、覆盖优先级、
+`NotImplementedError` 透传、`register_fake` / `torch.compile`（`fullgraph=True`）
+行为以及 `mutates_args` 声明。
+
 ## 编译器选择
 
 - **Triton 原生编译器**：主要支持 NVIDIA 与 AMD ROCm；

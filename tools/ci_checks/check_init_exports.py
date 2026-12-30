@@ -38,6 +38,7 @@ def discover_init_files() -> list[Path]:
 
     Returns __init__.py files from:
       - Generic ops: src/flaggems_vllm/ops/__init__.py
+      - Model packages: src/flaggems_vllm/models/**/__init__.py
       - Backend ops: src/flaggems_vllm/runtime/backend/_<vendor>/ops/__init__.py
     """
     root = Path("src/flaggems_vllm")
@@ -73,6 +74,7 @@ def discover_init_files() -> list[Path]:
                     if arch_pkg_init.exists():
                         files.append(arch_pkg_init)
 
+    files.extend((root / "models").rglob("__init__.py"))
     return sorted(files)
 
 

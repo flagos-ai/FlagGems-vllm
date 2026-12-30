@@ -1,17 +1,22 @@
 # Optional FlagGems-vllm C++ extension
 
 Install one `flaggems-vllm-cpp-<backend>` Linux wheel per environment.
-All five wheels provide `flaggems_vllm._cpp_ops` and reuse the matching
+All six wheels provide `flaggems_vllm._cpp_ops` and reuse the matching
 FlagGems JIT. Python dispatch remains the default. The legacy
 `USE_C_EXTENSION` switch is independent.
 
 | FLAGGEMS_VLLM_CPP_BACKEND | SDK root | Device | Required native wheel | Enabled wrappers |
 | --- | --- | --- | --- | ---: |
 | CUDA | CUDA_HOME or CUDA_PATH | cuda | flag-gems-cpp-cuda | 0 |
+| HCU | DTK_PATH, ROCM_PATH or HIP_PATH | cuda (HIP) | flag-gems-cpp-hcu | 0 |
 | IX | COREX_HOME | cuda | flag-gems-cpp-ix | 0 |
 | MUSA | MUSA_HOME | musa | flag-gems-cpp-musa | 0 |
 | MLU | NEUWARE_HOME | mlu | flag-gems-cpp-mlu | 40 |
 | NPU | ASCEND_HOME_PATH or ASCEND_TOOLKIT_HOME | npu | flag-gems-cpp-npu | 0 |
+
+The count covers the optional operator registry only. HCU requires a HIP-enabled
+Torch build and retains its separate MegaMHC Shifted host binding, controlled
+by `FLAGGEMS_MEGAMHC_SHIFTED_CPP` (enabled by default).
 
 ## Build and run
 

@@ -11,6 +11,9 @@ from flaggems_vllm.runtime.backend._metax.ops.FLA.chunk_kda import (
 from flaggems_vllm.runtime.backend._metax.ops.FLA.chunk_kda_with_fused_gate import (
     chunk_kda_with_fused_gate,
 )
+from flaggems_vllm.runtime.backend._metax.ops.FLA.fused_recurrent_gated_delta_rule import (
+    fused_recurrent_gated_delta_rule_fwd,
+)
 from flaggems_vllm.runtime.backend._metax.ops.FLA.fused_recurrent_kda_fwd import (
     fused_recurrent_kda_fwd,
 )
@@ -31,6 +34,7 @@ __all__ = [
     "chunk_kda_with_fused_gate",
     "fused_kda_gate",
     "fused_kda_gate_beta",
+    "fused_recurrent_gated_delta_rule_fwd",
     "fused_recurrent_kda_fwd",
     "fused_recurrent_kda_packed_decode",
     "fused_sigmoid_gating_delta_rule_update",

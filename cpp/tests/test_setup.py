@@ -216,6 +216,60 @@ class BuildTest(unittest.TestCase):
                     )
                     self.assertIn(cann_rt, includes)
 
+    def test_hcu_uses_dtk_and_the_hip_torch_build(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            sdk = root / "dtk"
+            (root / "include").mkdir()
+            (root / "lib").mkdir()
+            (sdk / "include/hip").mkdir(parents=True)
+            (sdk / "lib").mkdir()
+            env = {"DTK_PATH": str(sdk), "FLAGGEMS_VLLM_CPP_BACKEND": "hcu"}
+            with patch.dict(os.environ, env, clear=True):
+                self.assertEqual(setup_cpp.selected_backend(), "HCU")
+                with self.assertRaisesRegex(RuntimeError, "HIP headers"):
+                    setup_cpp.resolve_build_paths("HCU", root)
+                (sdk / "include/hip/hip_runtime.h").touch()
+                with self.assertRaisesRegex(RuntimeError, "libamdhip64"):
+                    setup_cpp.resolve_build_paths("HCU", root)
+                (sdk / "lib/libamdhip64.so").touch()
+                with patch.object(setup_cpp, "find_spec") as find:
+                    actual = setup_cpp.resolve_build_paths("HCU", root)
+                    find.assert_not_called()
+                self.assertEqual(
+                    actual,
+                    (
+                        sdk,
+                        [root / "include", sdk / "include"],
+                        [root / "lib", sdk / "lib"],
+                        "$ORIGIN/../flag_gems/lib",
+                    ),
+                )
+                self.assertEqual(smoke._DEVICES["HCU"], ("cuda", "hygon"))
+            for name in ("ROCM_PATH", "HIP_PATH"):
+                with patch.dict(os.environ, {name: str(sdk)}, clear=True):
+                    self.assertEqual(setup_cpp.resolve_build_paths("HCU", root)[0], sdk)
+
+    def test_hcu_checks_native_jit_support(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve() / "flag_gems"
+            _populate_jit_tree(root, "HCU")
+            (root / "include/flag_gems").mkdir()
+            (root / "include/flag_gems/backend_utils.h").touch()
+            with patch.object(metadata, "distribution") as lookup:
+                lookup.return_value.locate_file.return_value = root
+                lookup.return_value.version = "1.2.3"
+                for item in (
+                    "include/triton_jit/freeze.h",
+                    "share/triton_jit/scripts/gen_ssig.py",
+                ):
+                    with self.assertRaisesRegex(RuntimeError, Path(item).name):
+                        setup_cpp.native_package("HCU")
+                    (root / item).touch()
+                self.assertEqual(
+                    setup_cpp.native_package("HCU"), (root, "flag-gems-cpp-hcu==1.2.3")
+                )
+
     def test_stale_backend_cache_is_not_a_package(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -231,7 +285,7 @@ class BuildTest(unittest.TestCase):
         stub = types.SimpleNamespace
         modules = {
             "torch": stub(
-                version=stub(cuda="13.0"),
+                version=stub(cuda="13.0", hip="6.0"),
                 __version__="mock",
                 _C=stub(_GLIBCXX_USE_CXX11_ABI=True),
             ),
@@ -240,7 +294,9 @@ class BuildTest(unittest.TestCase):
         }
         registry = setup_cpp._REGISTRY
         enabled = registry["ENABLED_OPS"]
-        self.assertEqual(set(enabled), {"CUDA", "IX", "MUSA", "MLU", "NPU"})
+        self.assertEqual(set(enabled), set(setup_cpp._BACKENDS))
+        self.assertEqual(set(enabled), set(smoke._DEVICES))
+        self.assertEqual(registry["BACKENDS"]["hygon"], "HCU")
         self.assertEqual(set(registry["BACKENDS"].values()), set(enabled))
         self.assertEqual(enabled["MLU"], registry["COMMON_OPS"])
         self.assertTrue(
@@ -267,6 +323,20 @@ class BuildTest(unittest.TestCase):
                     self.assertIn(f"BACKEND_{backend}", macros)
                     self.assertIn(f"FLAGGEMS_USE_{backend}", macros)
                     self.assertIn("csrc/bindings.cpp", config["sources"])
+                    hcu_source = "csrc/hcu/mega/megamhc_shifted/host.cpp"
+                    self.assertEqual(
+                        config["sources"].count(hcu_source), int(backend == "HCU")
+                    )
+                    self.assertEqual("__HIP_PLATFORM_AMD__" in macros, backend == "HCU")
+                    self.assertEqual("CAFFE2_LOG_THRESHOLD" in macros, backend == "HCU")
+                    if backend == "HCU":
+                        self.assertEqual(
+                            config["sources"], ["csrc/bindings.cpp", hcu_source]
+                        )
+                        self.assertIn("torch_hip", config["libraries"])
+                        with patch.object(modules["torch"].version, "hip", None):
+                            with self.assertRaisesRegex(RuntimeError, "HIP-enabled"):
+                                setup_cpp.build_extension(backend, Path("."))
                     self.assertIn("triton_jit", config["libraries"])
                     packages = setup_cpp.wrapper_packages(backend)
                     self.assertIn("flaggems_vllm_cpp", packages)
@@ -301,7 +371,7 @@ class BuildTest(unittest.TestCase):
         self.assertIs(wrapped.__wrapped__, original)
         self.assertIs(wrapped.__cpp_impl__, native)
         self.assertEqual(wrapped(4, scale=2), 9)
-        for vendor in ("nvidia", "iluvatar", "mthreads", "ascend", "unknown"):
+        for vendor in ("nvidia", "hygon", "iluvatar", "mthreads", "ascend", "unknown"):
             namespace = {"cast_sigmoid": original}
             with patch.dict(
                 registry["install_cpp_ops"].__globals__,

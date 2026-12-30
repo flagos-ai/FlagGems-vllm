@@ -17,7 +17,7 @@
 """Static check for NO_TORCH_COMPUTE_FALLBACK in production operator code.
 
 Flags calls to torch compute APIs (torch.<op>, torch.nn.functional.*,
-torch.ops.aten.*) under src/flaggems_vllm/{ops,deprecated} and the vendor
+torch.ops.aten.*) under src/flaggems_vllm/{ops,deprecated,models} and the vendor
 ops/deprecated/FLA directories. Memory/creation/metadata helpers are allowed. A line may opt out
 with a trailing '# allow-torch-compute' comment, which reviewers should question.
 """
@@ -235,6 +235,7 @@ def check_file(path: Path) -> list[str]:
 def default_files(root: Path) -> list[Path]:
     pkg = root / "src" / "flaggems_vllm"
     files = set((pkg / "ops").rglob("*.py")) | set((pkg / "deprecated").rglob("*.py"))
+    files.update((pkg / "models").rglob("*.py"))
     for vendor in (pkg / "runtime" / "backend").glob("_*"):
         for sub in VENDOR_SUBDIRS:
             files.update((vendor / sub).rglob("*.py"))
@@ -243,7 +244,9 @@ def default_files(root: Path) -> list[Path]:
 
 def in_scope(path: Path) -> bool:
     posix = path.as_posix()
-    if "src/flaggems_vllm/ops/" in posix or "src/flaggems_vllm/deprecated/" in posix:
+    if any(
+        f"src/flaggems_vllm/{pkg}/" in posix for pkg in ("ops", "deprecated", "models")
+    ):
         return True
     if "src/flaggems_vllm/runtime/backend/_" in posix:
         return any(f"/{sub}/" in posix for sub in VENDOR_SUBDIRS)

@@ -25,6 +25,8 @@ Given R = Sinkhorn(M) and upstream gradient dR, we solve for dM using:
 3. Result: dM = (dR - x1 - x2) * R
 """
 
+import warnings
+
 import torch
 import triton
 import triton.language as tl
@@ -363,6 +365,11 @@ def mhc_bwd(
     Returns:
         Gradient w.r.t. pre-Sinkhorn input, same shape as out.
     """
+    warnings.warn(
+        "This API is deprecated and will be removed in a future release.",
+        FutureWarning,
+        stacklevel=2,
+    )
     assert out.shape == dout.shape, "out and dout must have same shape"
     assert out.ndim == 3, "Expected 3D tensors (seqlen, n_stream, n_stream)"
     assert out.shape[1] == out.shape[2], "n_stream dimensions must match"

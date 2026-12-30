@@ -42,7 +42,7 @@ except Exception:  # Optional TLE builds can fail during backend initialization.
 import yaml
 from triton.language.extra import libdevice
 
-from flaggems_vllm.extensions import moe_align_block_size_small_fused
+from flaggems_vllm.models.common import moe_align_block_size_small_fused
 from flaggems_vllm.ops.fused_moe import (
     _get_config_dtype_str,
     _get_config_quant_dtype,
@@ -5051,24 +5051,24 @@ def _fused_experts_impl(
             and quant_dtype is None
             and activation_out_dim >= 1024
         )
-        # On MetaX, the generic 4-stage align path launches four kernels
-        # per MoE call. For small plain-half routing tables, reuse the
-        # single-kernel grouped align helper instead.
-        max_num_routes = 128
+        # On MetaX, moe_align_block_size_small_grouped scales linearly with the
+        # number of routes (0.019ms at 8 routes vs 0.206ms at 128 routes), while
+        # moe_align_block_size_no_tle stays flat at ~0.025ms. Use small_grouped
+        # only up to 16 routes, preserve the sparse GEMV fast path for
+        # small_m_gemv_candidate on C550 BF16, and keep sorted token ids for
+        # plain-half decode instead of falling into slower naive_block_assignment.
+        max_num_routes = 16
+        max_num_small_fused_routes = 32
         if (
             is_plain_half_config
             and hidden_states.dtype == torch.bfloat16
             and _get_device_name() == "MetaX_C550"
+            and small_m_gemv_candidate
+            and can_use_fused_silu
+            and w2_bias is None
         ):
-            # Single-CTA alignment unrolls both route loops. Prefer the
-            # parallel sort for longer tables and preserve sparse GEMV.
-            if curr_topk_ids.numel() * SPARSITY_FACTOR > global_num_experts:
-                max_num_routes = 16
-            elif small_m_gemv_candidate and can_use_fused_silu and w2_bias is None:
-                max_num_routes = 0
-        # Respect the C550 route limits above before choosing the one-CTA
-        # fused sort over the grouped helper.
-        max_num_small_fused_routes = min(64, max_num_routes)
+            max_num_routes = 0
+            max_num_small_fused_routes = 0
         use_small_fused_align = (
             _METAX_MOE_SMALL_ALIGN
             and _METAX_MOE_SMALL_FUSED_ALIGN
@@ -5085,7 +5085,9 @@ def _fused_experts_impl(
         )
         naive_block_assignment = (
             expert_map is None
+            and not use_small_fused_align
             and not use_small_grouped_align
+            and (not is_plain_half_config or small_m_gemv_candidate)
             and tokens_in_chunk * top_k_num * SPARSITY_FACTOR <= global_num_experts
             and not (
                 (use_int8_w8a16 or use_int4_w4a16)

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from typing import Callable, Tuple
 
@@ -66,26 +67,49 @@ def _routing(
 
 @triton.jit
 def _norm_row(
-    res_out, post_out, y_out, scale, bias, norm, part, t, SPLITS: tl.constexpr
+    res_out,
+    post_out,
+    y_out,
+    scale,
+    bias,
+    norm,
+    part,
+    t,
+    SPLITS: tl.constexpr,
+    EARLY: tl.constexpr = False,
 ):
-    # One CTA keeps the rounded BF16 row live until RMSNorm completes.
-    off = part + (t * SPLITS + tl.arange(0, SPLITS)) * 32
-    idx = tl.arange(0, 4)
-    rms = tl.rsqrt(tl.sum(tl.load(off + 24), 0) * (1.0 / 16384) + 1e-6)
-    post = tl.sum(tl.load(off[:, None] + 4 + idx[None, :]), 0)
-    post = tl.sigmoid(post * rms * tl.load(scale + 1) + tl.load(bias + 4 + idx))
-    tl.store(post_out + t * 4 + idx, post * 2)
-    pre = ()
-    for j in tl.static_range(4):
-        z = tl.sum(tl.load(off + j), 0)
-        pre += (tl.sigmoid(z * rms * tl.load(scale) + tl.load(bias + j)) + 1e-6,)
+    # With many short splits, overlap loading the row with the projection
+    # reduction. Longer projections need those registers for the dot product.
     h = tl.arange(0, 4096)
+    if EARLY:
+        norm_w = tl.load(norm + h)
+        residuals = ()
+        for j in tl.static_range(4):
+            residuals += (tl.load(res_out + t * 16384 + j * 4096 + h),)
+    off = part + (t * SPLITS + tl.arange(0, SPLITS)) * 32
+    rms = tl.rsqrt(tl.sum(tl.load(off + 24), 0) * (1.0 / 16384) + 1e-6)
+    # Reduce the pre and post projections together, then apply their scales.
+    cols = tl.arange(0, 8)
+    mix = tl.sum(tl.load(off[:, None] + cols[None, :]), 0)
+    shifted = tl.sigmoid(mix * rms * tl.load(scale + cols // 4) + tl.load(bias + cols))
+    pre, post = tl.split(tl.trans(tl.reshape(shifted, (2, 4))))
+    tl.store(post_out + t * 4 + tl.arange(0, 4), post * 2)
+    p02, p13 = tl.split(tl.reshape(pre + 1e-6, (1, 2, 2)))
+    p0, p2 = tl.split(p02)
+    p1, p3 = tl.split(p13)
+    coeffs = (p0, p1, p2, p3)
     layer = tl.full((4096,), 0, tl.float32)
     for j in tl.static_range(4):
-        layer += tl.load(res_out + t * 16384 + j * 4096 + h).to(tl.float32) * pre[j]
+        if EARLY:
+            v = residuals[j]
+        else:
+            v = tl.load(res_out + t * 16384 + j * 4096 + h)
+        layer += v.to(tl.float32) * coeffs[j]
     y = layer.to(tl.bfloat16).to(tl.float32)
     inv = tl.rsqrt(tl.sum(y * y, 0) / 4096.0 + 1e-6)
-    tl.store(y_out + t * 4096 + h, y * inv * tl.load(norm + h).to(tl.float32))
+    if not EARLY:
+        norm_w = tl.load(norm + h)
+    tl.store(y_out + t * 4096 + h, y * inv * norm_w.to(tl.float32))
 
 
 @triton.jit
@@ -180,17 +204,38 @@ def _megamhc_kernel(
     ROWS: tl.constexpr,
     FULL: tl.constexpr,
     WIDE: tl.constexpr,
+    EARLY_NORM: tl.constexpr,
+    GROUP: tl.constexpr,
 ):
+    tl.static_assert(4 % GROUP == 0)
+    tl.static_assert(4096 % (SPLITS * K) == 0)
     pid = tl.program_id(0)
     tile = pid // SPLITS
+    split = pid % SPLITS
+    if SPLITS <= 8 and GROUP > 1:
+        # Adjacent tiles reuse the same weight panel. Interleave complete
+        # pairs and leave an unpaired final tile in its original order.
+        # The single-stream path needs its registers for weight prefetch.
+        pair = pid // (2 * SPLITS)
+        if pair < tl.num_programs(0) // (2 * SPLITS):
+            tile = pair * 2 + pid % 2
+            split = (pid // 2) % SPLITS
     if WIDE:
         # A residual row spans 16384 elements. Widen before offset arithmetic.
         tile = tile.to(tl.int64)
-    split = pid % SPLITS
     rows = tile * M + tl.arange(0, M)
-    src = rows if FULL else tl.minimum(rows, tokens - 1)
+    if FULL:
+        src = rows
+    elif SPLITS == 128:
+        # For a single tile, use a fixed valid row for masked lanes.
+        src = tl.where(rows < tokens, rows, 0)
+    else:
+        src = tl.minimum(rows, tokens - 1)
     heads = tl.arange(0, 32)
-    acc = tl.full((M, 32), 0, tl.float32)
+    # For longer projections the weight-major dot gives a better SQMMA
+    # schedule. Restore the row-major layout once before publishing.
+    TRANSPOSE: tl.constexpr = SPLITS <= 8 and GROUP == 2
+    acc = tl.full((32, M) if TRANSPOSE else (M, 32), 0, tl.float32)
     sq = tl.full((M, K), 0, tl.float32)
     # Each program owns disjoint columns of all four streams. Round
     # before both the projection and the norm. The unused eight columns
@@ -204,26 +249,66 @@ def _megamhc_kernel(
             mix_weights += (tl.load(comb + src * 16 + k * 4 + j),)
     for i in range(4096 // SPLITS // K):
         h = (i * SPLITS + split) * K + tl.arange(0, K)
+        if GROUP == 1:
+            # Issue the four weight loads ahead of the residual computation.
+            weights = ()
+            for j in tl.static_range(4):
+                weights += (
+                    tl.load(fn + (heads % 24)[:, None] * 16384 + j * 4096 + h[None, :]),
+                )
         xv = tl.load(x + src[:, None] * 4096 + h[None, :]).to(tl.float32)
         r = residual + src[:, None] * 16384 + h[None, :]
         a = tl.load(r).to(tl.float32)
         b = tl.load(r + 4096).to(tl.float32)
         c = tl.load(r + 8192).to(tl.float32)
         d = tl.load(r + 12288).to(tl.float32)
-        for dest in tl.static_range(4):
-            v = xv * post_weights[dest][:, None]
-            for k in tl.static_range(4):
-                v += (a, b, c, d)[k] * mix_weights[dest * 4 + k][:, None]
-            q = v.to(tl.bfloat16)
-            out = res_out + rows[:, None] * 16384 + dest * 4096 + h[None, :]
-            if FULL:
-                tl.store(out, q)
+        if GROUP > 1:
+            z = tl.arange(0, GROUP * K)
+            panel = (z // K) * 4096 + (i * SPLITS + split) * K + z % K
+        for group in tl.static_range(4 // GROUP):
+            pieces = ()
+            for dest in tl.static_range(group * GROUP, (group + 1) * GROUP):
+                v = xv * post_weights[dest][:, None]
+                for k in tl.static_range(4):
+                    v += (a, b, c, d)[k] * mix_weights[dest * 4 + k][:, None]
+                q = v.to(tl.bfloat16)
+                out = res_out + rows[:, None] * 16384 + dest * 4096 + h[None, :]
+                if FULL:
+                    tl.store(out, q)
+                else:
+                    tl.store(out, q, mask=rows[:, None] < tokens)
+                qf = q.to(tl.float32)
+                sq += qf * qf
+                pieces += (q,)
+            if GROUP == 1:
+                w = weights[group]
             else:
-                tl.store(out, q, mask=rows[:, None] < tokens)
-            qf = q.to(tl.float32)
-            sq += qf * qf
-            w = tl.load(fn + (heads % 24)[:, None] * 16384 + dest * 4096 + h[None, :])
-            acc = tl.dot(qf, tl.trans(w), acc, input_precision="tf32")
+                # Pack the rounded residuals in the same stream-major order
+                # as the projection weights. Keep both TF32 operands in FP32.
+                if GROUP == 2:
+                    joined = tl.join(pieces[0], pieces[1])
+                else:
+                    joined = tl.reshape(
+                        tl.join(
+                            tl.join(pieces[0], pieces[2]), tl.join(pieces[1], pieces[3])
+                        ),
+                        (M, K, 4),
+                    )
+                qf = tl.reshape(tl.permute(joined, (0, 2, 1)), (M, GROUP * K)).to(
+                    tl.float32
+                )
+                w = tl.load(
+                    fn
+                    + (heads % 24)[:, None] * 16384
+                    + group * (GROUP * 4096)
+                    + panel[None, :]
+                )
+            if TRANSPOSE:
+                acc = tl.dot(w, tl.trans(qf), acc, input_precision="tf32")
+            else:
+                acc = tl.dot(qf, tl.trans(w), acc, input_precision="tf32")
+    if TRANSPOSE:
+        acc = tl.trans(acc)
     ptr = part + (rows * SPLITS + split) * 32
     tl.store(ptr[:, None] + heads[None, :], acc, mask=heads[None, :] < 24)
     tl.store(ptr + 24, tl.sum(sq, 1))
@@ -259,8 +344,10 @@ def _megamhc_kernel(
             # Only valid rows need independent RMSNorm jobs.
             routing_jobs = tl.cdiv(size, ROWS)
             while job < size + routing_jobs:
-                if job < routing_jobs:
-                    tokens_idx = tile * M + job * ROWS + tl.arange(0, ROWS)
+                # Interleave the two independent tails, so both can start
+                # as soon as the first workers observe a complete tile.
+                if (job < 2 * routing_jobs) & (job % 2 == 0):
+                    tokens_idx = tile * M + (job // 2) * ROWS + tl.arange(0, ROWS)
                     offsets = (
                         tokens_idx[:, None] * SPLITS + tl.arange(0, SPLITS)[None, :]
                     )
@@ -268,9 +355,20 @@ def _megamhc_kernel(
                     rms = tl.rsqrt(tl.sum(tl.load(base + 24), 1) * (1.0 / 16384) + 1e-6)
                     _routing(comb_out, scale, bias, tokens_idx, base, rms, tokens, ROWS)
                 else:
-                    t = tile * M + job - routing_jobs
+                    t = tile * M + tl.where(
+                        job < 2 * routing_jobs, job // 2, job - routing_jobs
+                    )
                     _norm_row(
-                        res_out, post_out, y_out, scale, bias, norm, part, t, SPLITS
+                        res_out,
+                        post_out,
+                        y_out,
+                        scale,
+                        bias,
+                        norm,
+                        part,
+                        t,
+                        SPLITS,
+                        EARLY_NORM,
                     )
                 job = tl.atomic_add(queue, 1, sem="relaxed", scope="gpu")
         else:
@@ -328,7 +426,9 @@ def _small_kernel(
     r3 = tl.load(R + t * 16384 + 12288 + h).to(tl.float32)
     acc = tl.zeros((HEADS, K), tl.float32)
     ssq = tl.zeros((K,), tl.float32)
-    for j in tl.static_range(4):
+    # Keep the loop rolled. Unrolling all four weight loads spills registers
+    # when a single CTA projects eight heads.
+    for j in range(4):
         q = x * tl.load(Post + t * 4 + j)
         q += r0 * tl.load(Comb + t * 16 + j)
         q += r1 * tl.load(Comb + t * 16 + 4 + j)
@@ -432,6 +532,24 @@ def _validate_inputs(inputs: TensorTuple, tokens: int, device: torch.device) -> 
         _validate_tensor(name, tensor, device, shape, dtype)
 
 
+def _projection_schedule(tiles: int, sms: int) -> Tuple[int, int]:
+    """Return (K splits, streams per dot) for long MP31 projections."""
+    # On S5000 the grouped projection fits six CTAs per SM. Halve the
+    # split count when four splits would start a second wave.
+    if tiles * 4 <= sms * 6:
+        return 4, 2
+    blocks = tiles * 2
+    # Prefetching the weights and projecting one stream at a time fits seven
+    # resident CTAs. Use that schedule only if it removes an entire wave.
+    if triton.cdiv(blocks, sms * 7) < triton.cdiv(blocks, sms * 6):
+        return 2, 1
+    # At the same wave count the transposed two-stream dot wins once
+    # the grouped schedule can fill two complete waves.
+    if blocks >= sms * 12:
+        return 2, 2
+    return 2, 4
+
+
 def create_mega_mhc_context(
     x: torch.Tensor,
     residual: torch.Tensor,
@@ -477,24 +595,32 @@ def create_mega_mhc_context(
         stream = torch.musa.current_stream(device).musa_stream
         # MP31 schedules measured offline. Split count determines scratch shape and
         # synchronization, so freeze it before capture and skip runtime tuning.
-        if tokens <= 8:
+        # HEADS must be a power of two dividing both 8 and 16.
+        if tokens <= 2:
+            splits, heads = 2, 1
+        else:
+            splits, heads = 1, 2 if tokens <= 4 else 4
+        use_vector = tokens <= 8
+        if 8 < tokens <= 32:
+            # One 32-warp CTA fits per SM. Double the heads per CTA when
+            # six blocks per token no longer fit in one wave.
+            sms = torch.musa.get_device_properties(device).multi_processor_count
+            heads = 4 if tokens * (_HEADS // 4) <= sms else 8
+            use_vector = tokens * (_HEADS // heads) <= sms
+        if use_vector:
             warps = 32
-            # HEADS must be a power of two dividing both 8 and 16.
-            if tokens <= 2:
-                splits, heads = 2, 1
-            else:
-                splits, heads = 1, 2 if tokens <= 4 else 4
             scratch = (
                 torch.empty((tokens, splits, 32), dtype=torch.float32, device=device),
                 torch.zeros((tokens, 2), dtype=torch.int32, device=device),
             )
-            grid = (splits, tokens, 24 // heads)
+            grid = (splits, tokens, _HEADS // heads)
             kernel = _small_kernel
             args = (splits, heads)
         else:
             tiles = triton.cdiv(tokens, 32)
             # Keep enough projection CTAs resident to share a tile's tail.
             # Beyond 128 tokens, grouping two routing rows reduces pressure.
+            group = 2
             if tokens <= 32:
                 splits, rows = 128, 1
             elif tokens <= 128:
@@ -507,10 +633,10 @@ def create_mega_mhc_context(
                 splits, rows = 16, 2
             elif tokens <= 1028:
                 splits, rows = 8, 4
-            elif tokens <= 4100:
-                splits, rows = 4, 4
             else:
-                splits, rows = 2, 4
+                sms = torch.musa.get_device_properties(device).multi_processor_count
+                splits, group = _projection_schedule(tiles, sms)
+                rows = 4
             scratch = (
                 torch.empty(
                     (tiles, 32, splits, 32), dtype=torch.float32, device=device
@@ -520,13 +646,18 @@ def create_mega_mhc_context(
             grid = (tiles * splits,)
             kernel = _megamhc_kernel
             wide = residual.numel() > 2**31
-            args = (tokens, splits, 32, 32, rows, tokens % 32 == 0, wide)
+            # A single masked variant for four streams avoids a slower
+            # full-tile specialization at the same register footprint.
+            full = tokens % 32 == 0 and group != 4
+            args = (tokens, splits, 32, 32, rows, full, wide, tokens <= 64, group)
             warps = 4
-        # Override the MHC module's global LLC setting locally. Enabling
-        # it increases latency for these short MP31 kernels.
+        # The vector kernel and long grouped projections benefit from LLC
+        # scheduling. Keep it off only for the short tiled projections.
         options = dict(num_warps=warps, num_stages=1)
-        if tokens <= 512:
+        if not use_vector and tokens <= 512:
             options["enable_llc_opt"] = False
+        elif "TRITON_MUSA_ENABLE_LLC_OPT" not in os.environ:
+            options["enable_llc_opt"] = True
         # Specialize with the validated output dtypes/alignment without launching.
         templates = (residual, post_layer_mix, comb_res_mix, x)
         kernel.warmup(
