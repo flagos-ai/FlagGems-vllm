@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from dataclasses import replace
 from importlib import import_module
 
@@ -63,6 +64,9 @@ if HAS_TLE and runtime.device.vendor_name == "mthreads":
     # is_tle_supported probe used by the generic module.
     _common_prefill.tle = tle
     _common_prefill.HAS_TLE = True
+
+
+logger = logging.getLogger(__name__)
 
 
 # Shorter rows are fixed-cost dominated and lose with sampling (S5000: vocab
@@ -182,6 +186,7 @@ def top_k_per_row_prefill(
     logits, row_starts, row_ends, indices, num_rows, stride0, stride1, top_k
 ):
     """Top-K per row for DeepSeek V4 prefill with a sampled threshold."""
+    logger.debug("GEMS_MTHREADS TOP_K_PER_ROW_PREFILL")
     vocab_size = logits.shape[1]
     if not should_sample(
         MTHREADS_PREFILL_POLICY,
