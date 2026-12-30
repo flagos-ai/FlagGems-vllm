@@ -64,6 +64,17 @@ CORE_TOKENS = (1, 24, 64, 128, 512, 1028, 2048, 3076, 16384)
 COMPREHENSIVE_TOKENS = (*GRAPH_TOKENS, *EAGER_TOKENS)
 
 
+def test_megamhc_registered_export():
+    for package in (flaggems_vllm, flaggems_vllm.ops):
+        if hasattr(flaggems_vllm, "mega_mhc"):
+            assert package.megamhc is flaggems_vllm.mega_mhc
+            assert callable(package.megamhc)
+            assert package.__all__.count("megamhc") == 1
+        else:
+            assert not hasattr(package, "megamhc")
+            assert "megamhc" not in package.__all__
+
+
 def _is_hopper() -> bool:
     return (
         flaggems_vllm.vendor_name == "nvidia"

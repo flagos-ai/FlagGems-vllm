@@ -122,3 +122,12 @@ if "bmm_w8a8_int8" in globals():
     if "bmm_w8a8" not in _ops.__all__:
         _ops.__all__.append("bmm_w8a8")
     __all__.append("bmm_w8a8")
+
+# Bind the registered ID to the implementation selected by backend dispatch.
+# Keep backend ops.megamhc modules available under their original names.
+if "mega_mhc" in globals():
+    megamhc = mega_mhc
+    __all__.append("megamhc")
+    _ops.megamhc = megamhc
+    if "megamhc" not in _ops.__all__:
+        _ops.__all__.append("megamhc")

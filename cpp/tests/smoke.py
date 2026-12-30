@@ -26,6 +26,7 @@ from pathlib import Path
 
 _DEVICES = {
     "CUDA": ("cuda", "nvidia"),
+    "HCU": ("cuda", "hygon"),
     "IX": ("cuda", "iluvatar"),
     "MLU": ("mlu", "cambricon"),
     "MUSA": ("musa", "mthreads"),
