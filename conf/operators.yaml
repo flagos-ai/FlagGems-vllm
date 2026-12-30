@@ -2638,8 +2638,9 @@ ops:
     MP31 (TLE), and Hygon gfx936 (FlagTree Triton with CUDA Graph support).
     On MetaX, MegaGate supports eager execution and CUDA Graph replay
     with stable expert selection, normalization and scaling.
+    Ascend and T-Head PPU also support fused BF16 projection and routing.
   for:
-    - None
+    - vllm.utils.deep_gemm.bf16_mega_gate
   labels:
     - fused
     - TLE
