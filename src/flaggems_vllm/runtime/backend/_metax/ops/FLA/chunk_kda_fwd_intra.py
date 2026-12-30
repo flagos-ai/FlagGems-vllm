@@ -4,15 +4,16 @@
 """MetaX C550 pre-WY KDA scores and triangular inverse."""
 
 import logging
+from typing import Optional, Tuple
 
 import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.ops.FLA.chunk_kda_fwd_intra import _launch_score, _score_config
 from flaggems_vllm.ops.FLA.index import prepare_chunk_indices
 from flaggems_vllm.ops.FLA.solve_tril import solve_tril
 from flaggems_vllm.utils.kda_intra import portable_kda_intra, validate_kda_intra
-from flaggems_vllm.utils.kda_intra_gpu import _launch_score
 
 logger = logging.getLogger(__name__)
 
@@ -158,16 +159,16 @@ def _launch_inverse_block(a, cu=None, ci=None, warps=4, dtype=torch.bfloat16):
 
 
 def chunk_kda_fwd_intra(
-    q,
-    k,
-    gk=None,
-    beta=None,
-    scale=None,
-    cu_seqlens=None,
-    chunk_size=64,
-    chunk_indices=None,
-    safe_gate=False,
-):
+    q: torch.Tensor,
+    k: torch.Tensor,
+    gk: Optional[torch.Tensor] = None,
+    beta: Optional[torch.Tensor] = None,
+    scale: Optional[float] = None,
+    cu_seqlens: Optional[torch.Tensor] = None,
+    chunk_size: int = 64,
+    chunk_indices: Optional[torch.Tensor] = None,
+    safe_gate: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
     """MetaX fast path for the shared pre-WY API (both outputs in q.dtype)."""
     logger.debug("GEMS_METAX CHUNK_KDA_FWD_INTRA")
     hv = validate_kda_intra(
@@ -202,15 +203,26 @@ def chunk_kda_fwd_intra(
             chunk_size == 64 and cu_seqlens is not None and t * hv <= 4096 and dk == 128
         )
         # Fixed configurations measured on C550 (MACA 3.7.2/3.8.2).
-        if chunk_size == 32:
-            m, bk, warps = 32, 64, 8
-        elif cu_seqlens is not None and t <= 1024 and dk == 128 and not small_packed:
-            m, bk, warps = 32, 64, 8
+        if chunk_size == 32 or (
+            cu_seqlens is not None and t <= 1024 and dk == 128 and not small_packed
+        ):
+            bk, warps, stages = _score_config("short")
         else:
-            m, bk, warps = 32, 128 if dk == 128 else 64, 4
+            bk, warps, stages = _score_config("wide" if dk == 128 else "default")
         logger.debug("GEMS_METAX KDA INTRA")
         a, aq = _launch_score(
-            q, k, gk, beta, scale, cu_seqlens, chunk_indices, chunk_size, m, bk, warps
+            q,
+            k,
+            gk,
+            beta,
+            scale,
+            cu_seqlens,
+            chunk_indices,
+            chunk_size,
+            32,
+            bk,
+            warps,
+            num_stages=stages,
         )
         if small_packed:
             # For small packed workloads the existing 16-row solve has a

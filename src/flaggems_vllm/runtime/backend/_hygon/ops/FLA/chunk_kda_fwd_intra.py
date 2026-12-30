@@ -2,30 +2,33 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
+from typing import Optional, Tuple
 
-from flaggems_vllm.utils.kda_intra_gpu import gpu_kda_intra
+import torch
+
+from flaggems_vllm.ops.FLA.chunk_kda_fwd_intra import _gpu_kda_intra, _score_config
 
 logger = logging.getLogger(__name__)
 
 
-def _config(dk, chunk, work):
-    # BW1000 Wave64. Limit the feature panel to 128 columns.
-    return 128 if dk >= 128 else 64, 4
+def _config(dk: int, chunk: int, work: int) -> Tuple[int, int, int]:
+    # BW1000 Wave64: choose the measured panel profile by feature dimension.
+    return _score_config("wide" if dk >= 128 else "default")
 
 
 def chunk_kda_fwd_intra(
-    q,
-    k,
-    gk=None,
-    beta=None,
-    scale=None,
-    cu_seqlens=None,
-    chunk_size=64,
-    chunk_indices=None,
-    safe_gate=False,
-):
+    q: torch.Tensor,
+    k: torch.Tensor,
+    gk: Optional[torch.Tensor] = None,
+    beta: Optional[torch.Tensor] = None,
+    scale: Optional[float] = None,
+    cu_seqlens: Optional[torch.Tensor] = None,
+    chunk_size: int = 64,
+    chunk_indices: Optional[torch.Tensor] = None,
+    safe_gate: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
     logger.debug("GEMS_HYGON CHUNK_KDA_FWD_INTRA")
-    return gpu_kda_intra(
+    return _gpu_kda_intra(
         q,
         k,
         gk,

@@ -1158,3 +1158,17 @@ gemma4_routing_metax:
   - META: {BLOCK_T: 8}
     num_warps: 4
     num_stages: 1
+
+# KDA intra score: fixed, offline-selected launch profiles.
+chunk_kda_intra_score_default:
+  - META: {BK: 64}
+    num_warps: 4
+    num_stages: 1
+chunk_kda_intra_score_wide:
+  - META: {BK: 128}
+    num_warps: 4
+    num_stages: 1
+chunk_kda_intra_score_short:
+  - META: {BK: 64}
+    num_warps: 8
+    num_stages: 1

@@ -202,7 +202,9 @@ def test_gpu_grouped_packed_fast_path(monkeypatch, chunk_size, k, lengths, beta)
     dispatch = (
         backend
         if gems.vendor_name == "metax"
-        else importlib.import_module("flaggems_vllm.utils.kda_intra_gpu")
+        else importlib.import_module(  # noqa: flaggems_vllm_dispatch
+            "flaggems_vllm.ops.FLA.chunk_kda_fwd_intra"
+        )
     )
     monkeypatch.setattr(dispatch, "portable_kda_intra", unexpected_fallback)
     args, kwargs = make_inputs(
@@ -216,3 +218,31 @@ def test_gpu_grouped_packed_fast_path(monkeypatch, chunk_size, k, lengths, beta)
         assert out.dtype == torch.bfloat16
         assert torch.isfinite(out).all()
     reference_tiles(args, kwargs, actual)
+
+
+@pytest.mark.chunk_kda_fwd_intra
+@pytest.mark.skipif(
+    gems.vendor_name not in ("hygon", "mthreads", "thead"),
+    reason="GPU backend score profiles",
+)
+@pytest.mark.parametrize(
+    "dk,chunk,work,expected",
+    [
+        (60, 32, 128, ((64, 4), (64, 8), (64, 8))),
+        (64, 64, 64, ((64, 4), (64, 8), (64, 4))),
+        (128, 32, 8192, ((128, 4), (64, 8), (64, 8))),
+        (128, 64, 4096, ((128, 4), (64, 8), (128, 8))),
+        (128, 64, 4097, ((128, 4), (64, 8), (128, 4))),
+        (256, 64, 8192, ((128, 4), (64, 8), (64, 4))),
+    ],
+)
+def test_gpu_score_launch_profiles(dk, chunk, work, expected):
+    import importlib
+
+    # Verify the backend's YAML launch policy, not just the output accuracy.
+    backend = importlib.import_module(  # noqa: flaggems_vllm_dispatch
+        f"flaggems_vllm.runtime.backend._{gems.vendor_name}.ops.FLA.chunk_kda_fwd_intra"
+    )
+    assert gems.chunk_kda_fwd_intra is backend.chunk_kda_fwd_intra
+    vendor_index = ("hygon", "mthreads", "thead").index(gems.vendor_name)
+    assert backend._config(dk, chunk, work) == (*expected[vendor_index], 1)
