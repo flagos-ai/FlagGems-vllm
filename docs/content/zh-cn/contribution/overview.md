@@ -111,6 +111,8 @@ python3 tools/ci_checks/check_operators_yaml.py
 
 在着手开发新算子之前，首先应查阅 `conf/operators.yaml` 确认是否已有同类实现。
 
+`src/flaggems_vllm/models/` 下的算子按[新增模型算子](#model-operators)中的规范选择实现路径、导出入口和测试目录。
+
 > [!IMPORTANT]
 > **仅限 vLLM 算子，不接受通用 PyTorch 算子**：
 > FlagGems-vllm 专为存放 vLLM 仓库特化与融合算子而设立，**不接受通用 PyTorch 算子**（通用 PyTorch 算子请向 [FlagGems](https://github.com/flagos-ai/FlagGems) 贡献）。因此，开发算子**不需要对齐 PyTorch** 原生算子语义，只需对齐 vLLM 仓库现有算子、原生 CUDA/C++ 扩展或模型推理参考实现。
@@ -164,6 +166,21 @@ python3 tools/ci_checks/check_operators_yaml.py
 | 核心测试形状 | `benchmark/core_shapes.yaml` | 评测的核心输入形状列表 |
 | 模块导出 | `src/flaggems_vllm/ops/__init__.py` | 模块内部导出并加入 `__all__` |
 | 顶层导出 | `src/flaggems_vllm/__init__.py` | 包级别对外公开接口直接导出 |
+
+### 新增模型算子 {#model-operators}
+
+按算子的适用范围，在 `src/flaggems_vllm/models/` 下选择实现目录。
+
+| 适用范围 | 公版实现 | 后端特化实现 |
+| --- | --- | --- |
+| 跨模型共享 | `common/ops/` | `common/<vendor>/ops/` |
+| 单个模型专用 | `<model>/common/ops/` | `<model>/<vendor>/ops/` |
+
+`<model>` 使用模型目录名（如 `minimax_m3`）。`<vendor>` 使用 `ascend`、`hygon`、`metax`、`mthreads` 或 `thead`，不加前导下划线。
+
+1. 在 `conf/operators.yaml` 中登记新算子。在对应的 `ops/__init__.py` 中导入函数并将函数名加入 `__all__`，导出名须与算子 `id` 完全一致。
+2. 后端特化实现须与公版保持相同的文件名、函数名和函数签名，并在对应后端的 `ops/__init__.py` 中同名导出。
+3. 在 `tests/test_models/<scope>/test_<file>.py` 中添加精度测试，在 `benchmark/test_models/<scope>/test_<file>.py` 中添加性能测试。`<scope>` 使用 `common` 或模型目录名，`<file>` 使用去掉 `.py` 后缀的实现文件名。两类测试都使用导出的算子 ID 作为标记。
 
 ## 6. 算子 Host 函数与日志规范 {#operator-host-function-conventions}
 

@@ -111,6 +111,8 @@ python3 tools/ci_checks/check_operators_yaml.py
 
 Before developing a new operator, check `conf/operators.yaml` to ensure it does not duplicate an existing operator.
 
+For operators under `src/flaggems_vllm/models/`, follow [Adding model operators](#model-operators) for implementation paths, public exports, and test locations.
+
 > [!IMPORTANT]
 > **vLLM Operators Only — No PyTorch Operators Accepted**:
 > FlagGems-vllm is dedicated to vLLM-specialized and fused operators and **does not accept general PyTorch operators** (general PyTorch ops belong in [FlagGems](https://github.com/flagos-ai/FlagGems)). Consequently, new operators **do not need to align with PyTorch** ATen semantics; they only need to align with vLLM repository operators, native CUDA/C++ kernels, or model reference implementations.
@@ -164,6 +166,21 @@ Before developing a new operator, check `conf/operators.yaml` to ensure it does 
 | Core Benchmark Shapes | `benchmark/core_shapes.yaml` | List of primary shapes for acceptance |
 | Internal Module Export | `src/flaggems_vllm/ops/__init__.py` | Export and add to `__all__` |
 | Package-level Export | `src/flaggems_vllm/__init__.py` | Top-level direct public package export |
+
+### Adding model operators {#model-operators}
+
+Choose a directory under `src/flaggems_vllm/models/` based on which models use the operator.
+
+| Scope | Default implementation | Backend override |
+| --- | --- | --- |
+| Shared across models | `common/ops/` | `common/<vendor>/ops/` |
+| Specific to one model | `<model>/common/ops/` | `<model>/<vendor>/ops/` |
+
+For `<model>`, use the model directory name (for example, `minimax_m3`). For `<vendor>`, use `ascend`, `hygon`, `metax`, `mthreads`, or `thead` without a leading underscore.
+
+1. Register each new operator in `conf/operators.yaml`. In the corresponding `ops/__init__.py`, import the function and add its name to `__all__`. The exported name must match the operator `id` exactly.
+2. For a backend override, keep the default implementation's filename, function name, and signature. Export it from the backend's `ops/__init__.py` under the same name.
+3. Add an accuracy test at `tests/test_models/<scope>/test_<file>.py` and a benchmark at `benchmark/test_models/<scope>/test_<file>.py`. Use `common` or the model directory name for `<scope>`. Match `<file>` to the implementation filename without `.py`. Mark both with the exported operator ID.
 
 ## 6. Host Dispatch and Logging Conventions {#operator-host-function-conventions}
 
