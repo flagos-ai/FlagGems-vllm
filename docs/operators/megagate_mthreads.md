@@ -54,7 +54,7 @@ counts listed below. The output weights are FP32.
 
 ## Operator-library benchmark
 
-[Benchmark at 0fe3e544](../../benchmark/test_megagate_mthreads.py) on one MTT S5000 with MUSA 5.3, Torch-MUSA 2.13, vLLM 0.32.0+musa and FlagTree 0.7.1.dev20261207. The baseline runs vLLM GateLinear followed by the corresponding vLLM-MUSA router. Each graph replay runs one operator call. The benchmark alternates baseline and candidate, taking the median of ten event samples of 100 calls each after warmup. Speedup is baseline time divided by MegaGate time. Each shape contributes equally to the arithmetic mean.
+The results below were measured at commit `0fe3e544` on one MTT S5000 with MUSA 5.3, Torch-MUSA 2.13, vLLM 0.32.0+musa and FlagTree 0.7.1.dev20261207. The baseline runs vLLM GateLinear followed by the corresponding vLLM-MUSA router. Each graph replay runs one operator call. That revision alternated the baseline and candidate, taking the median of ten event samples of 100 calls each after warmup. Speedup is baseline time divided by MegaGate time. Each shape contributes equally to the arithmetic mean.
 
 | Profile | Shapes | Graph | Eager | Graph repeat |
 |---|---:|---:|---:|---:|
@@ -68,10 +68,18 @@ Graph and eager use seed 2026. The independent graph repeat uses seed 42. The Qw
 
 Four graph cases fell below 0.90× with seed 2026. They were DeepSeek V4 Flash T=16384 (0.896×), DeepSeek V3.2 T=16384 (0.815×), Qwen H4096 T=5240 (0.894×), and Qwen H4096 T=16384 (0.864×).
 
+The [shared MegaGate benchmark](../../benchmark/test_megagate.py) now uses
+`Benchmark.get_latency` for both vLLM-MUSA and MegaGate. In `kernel` mode,
+Triton measures eager calls and reports the median. In `cudagraph` mode,
+the library captures one call per graph and reports the mean replay latency.
+`--warmup` and `--iter` set time budgets in milliseconds for `kernel` and
+replay counts for `cudagraph`. The second command records the eager
+results in `performance.json`.
+
 ```sh
-MEGAGATE_BENCH_SEED=2026 python -m pytest -q -s benchmark/test_megagate_mthreads.py --mode cudagraph
-MEGAGATE_BENCH_SEED=2026 python -m pytest -q -s benchmark/test_megagate_mthreads.py
-MEGAGATE_BENCH_SEED=42 python -m pytest -q -s benchmark/test_megagate_mthreads.py --mode cudagraph
+MEGAGATE_BENCH_SEED=2026 python -m pytest -q -s benchmark/test_megagate.py --mode cudagraph
+MEGAGATE_BENCH_SEED=2026 python -m pytest -q -s benchmark/test_megagate.py --level core --record json --output performance.json
+MEGAGATE_BENCH_SEED=42 python -m pytest -q -s benchmark/test_megagate.py --mode cudagraph
 ```
 
 ## Real model-inference shapes

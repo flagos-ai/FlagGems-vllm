@@ -26,6 +26,9 @@ shared by both sides.
 """
 
 import importlib
+import math
+import os
+import types
 from types import SimpleNamespace
 
 import pytest
@@ -64,7 +67,8 @@ def _is_hopper():
 @pytest.mark.fused_marlin_moe_w4a16
 @pytest.mark.fused_marlin_moe_w8a16
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name not in ("hygon", "metax", "mthreads", "nvidia", "thead"),
+    flaggems_vllm.vendor_name
+    not in ("ascend", "hygon", "metax", "mthreads", "nvidia", "thead"),
     reason="requires a registered Marlin MoE implementation",
 )
 def test_fused_marlin_moe_backend_registration():
@@ -713,9 +717,21 @@ def _expert_routes(ids, num_experts):
 
 
 def _reference_w8a16_grouped(
-    hs, w1_ref, w2_ref, tw, ti, apply_router_weight_on_input=False
+    hs, w1_ref, w2_ref, tw, ti, apply_router_weight_on_input=False, group128=None
 ):
     """FP32 MoE reference with one weight conversion per active expert."""
+
+    def decode_weight(bank, expert, layer):
+        codes = bank[expert]
+        if group128 is None:
+            return codes.float()
+        # Dequantize integer codes directly in FP32 without BF16/FP16 rounding.
+        bits, scales = group128
+        if bits == 4:
+            codes = torch.stack((codes & 15, codes >> 4), dim=-1).flatten(-2)
+        signed = codes.float().unflatten(-1, (-1, 128)) - (1 << (bits - 1))
+        return (signed * scales[layer][expert].float().unsqueeze(-1)).flatten(-2)
+
     ref = torch.zeros_like(hs, dtype=torch.float32)
     for expert, tokens, slots in _expert_routes(ti, w1_ref.shape[0]):
         if flaggems_vllm.vendor_name == "mthreads":
@@ -725,8 +741,10 @@ def _reference_w8a16_grouped(
         route_input = (
             route_input * route_weight if apply_router_weight_on_input else route_input
         )
-        gate, up = (route_input @ w1_ref[expert].float().T).chunk(2, dim=-1)
-        values = (torch.nn.functional.silu(gate) * up) @ w2_ref[expert].float().T
+        gate, up = (route_input @ decode_weight(w1_ref, expert, 0).T).chunk(2, dim=-1)
+        values = (torch.nn.functional.silu(gate) * up) @ decode_weight(
+            w2_ref, expert, 1
+        ).T
         if apply_router_weight_on_input:
             ref.index_add_(0, tokens, values)
         else:
@@ -750,19 +768,30 @@ def _check_w4a16_int4(inputs, apply_router_weight_on_input):
         quant_type_id=QUANT_TYPE_UINT4B8,
         apply_router_weight_on_input=apply_router_weight_on_input,
     )
-    reference = (
-        _reference_w8a16_grouped
-        if flaggems_vllm.vendor_name == "nvidia"
-        else _reference_swiglu_moe
-    )
-    ref = reference(
-        hs,
-        w1_ref,
-        w2_ref,
-        tw,
-        ti,
-        apply_router_weight_on_input=apply_router_weight_on_input,
-    )
+    if flaggems_vllm.vendor_name == "ascend":
+        ref = _reference_w8a16_grouped(
+            hs,
+            w1_q,
+            w2_q,
+            tw,
+            ti,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+            group128=(4, (w1s, w2s)),
+        )
+    else:
+        reference = (
+            _reference_w8a16_grouped
+            if flaggems_vllm.vendor_name == "nvidia"
+            else _reference_swiglu_moe
+        )
+        ref = reference(
+            hs,
+            w1_ref,
+            w2_ref,
+            tw,
+            ti,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+        )
     torch_device_fn.synchronize()
 
     max_diff = compute_max_diff(result.float(), ref)
@@ -814,6 +843,8 @@ def _check_w4a16_int4(inputs, apply_router_weight_on_input):
     ],
 )
 def test_fused_marlin_moe_w8a16_output(precision, dtype, output_mode, shape):
+    if flaggems_vllm.vendor_name == "ascend":
+        pytest.skip("Ascend requires an internally allocated output")
     make_inputs = (
         _make_inputs_fp8_weight if precision == "fp8" else _make_inputs_w8a16_int8
     )
@@ -1485,7 +1516,10 @@ def _check_w8a16_int8(config, dtype):
         topk_weights=tw,
         topk_ids=ti,
     )
-    ref = _reference_w8a16_grouped(hs, w1_ref, w2_ref, tw, ti)
+    if flaggems_vllm.vendor_name == "ascend":
+        ref = _reference_w8a16_grouped(hs, w1_q, w2_q, tw, ti, group128=(8, (w1s, w2s)))
+    else:
+        ref = _reference_w8a16_grouped(hs, w1_ref, w2_ref, tw, ti)
     torch_device_fn.synchronize()
     # INT8 should be tighter than INT4; same vLLM Marlin metric.
     max_diff = compute_max_diff(result.float(), ref)
@@ -1591,6 +1625,8 @@ def _check_w8a16_fp8(
     """Compare W(FP8)A16 against a dequantized PyTorch MoE reference."""
     num_tokens, num_experts, hidden_size, intermediate_size, topk = config
     device = flaggems_vllm.device
+    if flaggems_vllm.vendor_name == "ascend":
+        pytest.skip("Ascend does not support FP8 weights")
     hs, w1_q, w2_q, w1_ref, w2_ref, tw, ti, w1s, w2s = _make_inputs_fp8_weight(
         num_tokens,
         num_experts,
@@ -1783,6 +1819,8 @@ def test_fused_marlin_moe_hopper_pack_updates(quant, tokens, inference):
 def test_fused_marlin_moe_w8a16_inference_updates(
     precision, num_tokens, updated_tensor
 ):
+    if precision == "fp8" and flaggems_vllm.vendor_name == "ascend":
+        pytest.skip("Ascend does not support FP8 weights")
     with torch.inference_mode():
         if precision == "int8":
             args = _make_inputs_w8a16_int8(
@@ -2777,6 +2815,23 @@ _W8A16_CASES += [
 ]
 
 
+_W8A16_CASES += _cases(
+    "int8",
+    [
+        (1, 8, 1024, 1024, 2),  # wide column tiles on both small-route projections
+        (1, 8, 4096, 256, 2),  # split the first projection across K
+        (67, 129, 4096, 256, 2),  # stable routing with empty experts
+        (513, 8, 256, 512, 2),  # dense experts with a partial final tile
+        (33, 8, 384, 256, 2),  # odd number of K128 groups
+    ],
+    marks=pytest.mark.skipif(
+        flaggems_vllm.vendor_name != "ascend",
+        reason="Ascend group128 projection coverage",
+    ),
+    id_prefix="ascend-",
+)
+
+
 def _nvidia_w4_projection(experts, out_dim, in_dim, precision, dtype, device):
     """Sample the stored W4 representation and independently decode its BF16/FP16 oracle."""
     packed = torch.randint(
@@ -2869,6 +2924,11 @@ def test_fused_marlin_moe_w4a16(
     w4_test_weights,
     w4_mxfp4_test_config,
 ):
+    if flaggems_vllm.vendor_name == "ascend":
+        if precision == "mxfp4":
+            pytest.skip("Ascend does not support MXFP4 weights")
+        if dtype != torch.bfloat16 or apply_router_weight_on_input:
+            pytest.skip("Ascend W4A16 accuracy is BF16 with output-side router weights")
     make_inputs = (
         _make_inputs_w4a16_int4 if precision == "int4" else _make_inputs_w4a16_mxfp4
     )
@@ -2917,3 +2977,485 @@ def test_fused_marlin_moe_w8a16(precision, config, dtype, _unused):
         _check_w8a16_fp8(config, dtype)
     else:
         _check_w8a16_int8(config, dtype)
+
+
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend", reason="Ascend split-K projection"
+)
+@pytest.mark.parametrize(
+    ("tokens", "experts", "k", "n", "topk", "expected"),
+    [
+        (1, 1, 4096, 256, 1, 4096),
+        (1, 1, 4096, 1024, 1, 4096),
+        (4608, 32, 1024, 1024, 2, 131072),
+    ],
+    ids=["split_k", "wide_interval", "dense_experts"],
+)
+def test_fused_marlin_moe_bf16_split_range(tokens, experts, k, n, topk, expected):
+    device = flaggems_vllm.device
+    x = torch.ones((tokens, k), dtype=torch.bfloat16, device=device)
+    w1 = torch.full((experts, 2 * n, k), 129, dtype=torch.uint8, device=device)
+    w2 = torch.full((experts, k, n), 129, dtype=torch.uint8, device=device)
+    s1 = torch.full(
+        (experts, 2 * n, k // 128), 1 / (32 * k), dtype=x.dtype, device=device
+    )
+    s1[:, :n] = 131072 / k
+    s2 = torch.full(
+        (experts, k, n // 128), expected / (4096 * n), dtype=x.dtype, device=device
+    )
+    rows = torch.arange(tokens, dtype=torch.int32, device=device)
+    ids = torch.stack([(rows + slot) % min(experts, 7) for slot in range(topk)], dim=1)
+    probs = torch.full((tokens, topk), 1 / topk, dtype=torch.float32, device=device)
+    actual = flaggems_vllm.fused_marlin_moe(
+        x, w1, w2, None, None, s1, s2, probs, ids, QUANT_TYPE_UINT8B128
+    )
+    # The gate is 131072 and the up projection is 1/32. The dense case also
+    # exceeds the FP16 range in the down projection and leaves most experts empty.
+    gems_assert_equal(actual, to_reference(torch.full_like(x, expected)))
+
+
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend", reason="Ascend FP16 INT8 projections"
+)
+@pytest.mark.parametrize(("tokens", "n"), [(1, 1024), (513, 1024), (1025, 8192)])
+def test_fused_marlin_moe_w8a16_projection_cancellation(tokens, n):
+    device = flaggems_vllm.device
+    k = 1024
+    experts = 4
+    x = torch.full((tokens, k), 2, device=device, dtype=torch.float16)
+    # Opposite K halves exceed FP16 range separately. Their sums are 10 and
+    # 4, so SwiGLU rounds to 40 at the FP16 activation boundary.
+    w1 = torch.full((experts, 2 * n, k), 28, device=device, dtype=torch.uint8)
+    w1[:, :, : k // 2] = 228
+    w1[:, :n, -1] = 33
+    w1[:, n:, -1] = 30
+    w2 = torch.full((experts, k, n), 64, device=device, dtype=torch.uint8)
+    w2[:, :, : n // 2] = 192
+    for expert in range(experts):
+        w2[expert, :, -1] = 65 + expert
+    s1 = torch.ones((experts, 2 * n, k // 128), device=device, dtype=x.dtype)
+    s2 = torch.ones((experts, k, n // 128), device=device, dtype=x.dtype)
+    ids = torch.tensor([[1, 0, 1]], device=device, dtype=torch.int64).repeat(tokens, 1)
+    weights = torch.tensor(
+        [[0.25, 0.5, 0.25]], device=device, dtype=torch.float32
+    ).repeat(tokens, 1)
+    if tokens > 1:
+        # A seven-row tail, repeated routes, and an empty fourth expert.
+        ids[:7, 2] = 2
+    actual = flaggems_vllm.fused_marlin_moe(
+        x, w1, w2, None, None, s1, s2, weights, ids, QUANT_TYPE_UINT8B128
+    )
+    expected = (
+        (40 * ((ids + 1) * weights).sum(dim=1, keepdim=True))
+        .to(x.dtype)
+        .expand_as(actual)
+    )
+    gems_assert_equal(actual, to_reference(expected))
+
+
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend", reason="Ascend streaming weight reads"
+)
+@pytest.mark.parametrize("tokens", [1, 33])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_fused_marlin_moe_w8a16_streaming_weight_updates(tokens, dtype):
+    hs, w1, w2, _, _, probs, ids, s1, s2 = _make_inputs_w8a16_int8(
+        tokens, 4, 1024, 1024, 2, dtype, flaggems_vllm.device
+    )
+    args = hs, w1, w2, None, None, s1, s2, probs, ids, QUANT_TYPE_UINT8B128
+    flaggems_vllm.fused_marlin_moe(*args)
+    # An in-place update must be visible through the read alias after repacking.
+    w2[..., 512:].fill_(128)
+    actual = flaggems_vllm.fused_marlin_moe(*args)
+    expected = _reference_w8a16_grouped(hs, w1, w2, probs, ids, group128=(8, (s1, s2)))
+    error = compute_max_diff(actual.float(), expected)
+    gems_assert_close(
+        error, to_reference(torch.zeros_like(error)), torch.float32, atol=0.04
+    )
+
+
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend", reason="Ascend rectangular expert panels"
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_fused_marlin_moe_w8a16_rectangular_panels(dtype):
+    hs, w1, w2, _, _, probs, ids, s1, s2 = _make_inputs_w8a16_int8(
+        256, 8, 3072, 1024, 4, dtype, flaggems_vllm.device
+    )
+    # Exercise short and multi-panel experts plus the final 32 columns of the
+    # 2048-column gate/up matrix. One expert has no routes.
+    ids = (
+        torch.arange(ids.numel(), device=ids.device, dtype=torch.int64).reshape_as(ids)
+        % 8
+    )
+    ids[ids == 7] = 0
+    ids[:160] = torch.where(ids[:160] == 1, 0, ids[:160])
+    actual = flaggems_vllm.fused_marlin_moe(
+        hs, w1, w2, None, None, s1, s2, probs, ids, QUANT_TYPE_UINT8B128
+    )
+    expected = _reference_w8a16_grouped(hs, w1, w2, probs, ids, group128=(8, (s1, s2)))
+    error = compute_max_diff(actual.float(), expected)
+    gems_assert_close(
+        error, to_reference(torch.zeros_like(error)), torch.float32, atol=0.04
+    )
+
+
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend", reason="Ascend workspace bound"
+)
+@pytest.mark.parametrize(("hidden_size", "workspace_mib"), [(1024, 24), (2048, 40)])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_fused_marlin_moe_w8a16_segmented_experts(
+    monkeypatch, hidden_size, workspace_mib, dtype
+):
+    # The hot expert spans several workspace segments. Other experts can be empty.
+    backend = importlib.import_module(flaggems_vllm.fused_marlin_moe.__module__)
+    # With the wider output, the down projection needs several column strips.
+    monkeypatch.setattr(backend, "GROUPED_WORKSPACE_BYTES", workspace_mib << 20)
+    hs, w1, w2, _, _, probs, ids, s1, s2 = _make_inputs_w8a16_int8(
+        1057, 32, hidden_size, 1024, 4, dtype, flaggems_vllm.device
+    )
+    ids = ids.to(torch.int64) % 16
+    ids[:, 0] = 0
+    actual = flaggems_vllm.fused_marlin_moe(
+        hs, w1, w2, None, None, s1, s2, probs, ids, QUANT_TYPE_UINT8B128
+    )
+    expected = _reference_w8a16_grouped(hs, w1, w2, probs, ids, group128=(8, (s1, s2)))
+    error = compute_max_diff(actual.float(), expected)
+    gems_assert_close(
+        error, to_reference(torch.zeros_like(error)), torch.float32, atol=0.04
+    )
+
+
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend true W8A16")
+@pytest.mark.parametrize("outlier", ["input", "swiglu"])
+def test_fused_marlin_moe_bf16_activation_range_ascend(outlier):
+    # A 512:1 channel ratio is exact in BF16. Dynamic INT8 activation quantization
+    # within a 128-channel group would round the selected unit lane to zero.
+    device = flaggems_vllm.device
+    k = n = 1024
+    x = torch.zeros((1, k), dtype=torch.bfloat16, device=device)
+    x[:, 1] = 1
+    w1 = torch.full((1, 2 * n, k), 128, dtype=torch.uint8, device=device)
+    w1[:, :n, 1] = 160
+    w1[:, n:, 1] = 129
+    w2 = torch.full((1, k, n), 128, dtype=torch.uint8, device=device)
+    w2[:, :, 1] = 129
+    s1 = torch.ones((1, 2 * n, k // 128), dtype=x.dtype, device=device)
+    s2 = torch.ones((1, k, n // 128), dtype=x.dtype, device=device)
+    if outlier == "input":
+        x[:, 0] = 512
+    else:
+        s1[:, n, 0] = 512
+    probs = torch.ones((1, 1), dtype=torch.float32, device=device)
+    ids = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    actual = flaggems_vllm.fused_marlin_moe(
+        x, w1, w2, None, None, s1, s2, probs, ids, QUANT_TYPE_UINT8B128
+    )
+    gems_assert_equal(actual, to_reference(torch.full_like(x, 32)))
+
+
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend true W8A16")
+def test_fused_marlin_moe_bf16_batch_transitions_ascend():
+    # Reuse one integer weight bank across decode, grouped routing, and prefill.
+    e, k, n = 32, 4096, 256
+    device = flaggems_vllm.device
+    w1 = torch.full((e, 2 * n, k), 128, device=device, dtype=torch.uint8)
+    w2 = torch.full((e, k, n), 128, device=device, dtype=torch.uint8)
+    s1 = torch.ones((e, 2 * n, k // 128), device=device, dtype=torch.bfloat16)
+    s2 = torch.ones((e, k, n // 128), device=device, dtype=torch.bfloat16)
+    w1[:, :n, 1] = 160
+    w1[:, n:, 1] = 129
+    s1[:, n, 0] = 512
+    w2[:, :, 1] = 129
+    w2[:, :, 129] = 127
+    s2[:, :, 1] = 0.5
+    for m in (1, 64, 1536, 1):
+        x = torch.zeros((m, k), device=device, dtype=torch.bfloat16)
+        x[:, 0] = 512
+        x[:, 1] = 1
+        ids = torch.arange(2 * m, device=device, dtype=torch.int32).view(m, 2) % e
+        p = torch.full((m, 2), 0.5, device=device, dtype=torch.float32)
+        args = x, w1, w2, None, None, s1, s2, p, ids, QUANT_TYPE_UINT8B128
+        actual = flaggems_vllm.fused_marlin_moe(*args)
+        gems_assert_equal(actual, to_reference(torch.full_like(x, 16)))
+        if m == 64:
+            # Negative expert outputs scaled by zero routing weights must
+            # preserve +0.0 from the FP32 accumulator.
+            s2[:, :, 1] = 2
+            p.zero_()
+            muted = flaggems_vllm.fused_marlin_moe(*args)
+            bits = muted.view(torch.int16)
+            gems_assert_equal(bits, to_reference(torch.zeros_like(bits)))
+            s2[:, :, 1] = 0.5
+    s2[:, :, 1] = 0.25
+    updated = flaggems_vllm.fused_marlin_moe(*args)
+    gems_assert_equal(updated, to_reference(torch.full_like(x, 24)))
+
+
+@pytest.mark.fused_marlin_moe_w4a16
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend empty batch")
+@pytest.mark.parametrize(
+    ("quant_type_id", "dtype", "pack"),
+    [
+        (QUANT_TYPE_UINT4B8, torch.bfloat16, 2),
+        (QUANT_TYPE_UINT8B128, torch.bfloat16, 1),
+        (QUANT_TYPE_UINT8B128, torch.float16, 1),
+    ],
+)
+def test_fused_marlin_moe_empty_batch_ascend(quant_type_id, dtype, pack):
+    device = flaggems_vllm.device
+    e, k, n, topk = 4, 256, 256, 2
+    x = torch.empty((0, k), device=device, dtype=dtype)
+    w1 = torch.full((e, 2 * n, k // pack), 128, device=device, dtype=torch.uint8)
+    w2 = torch.full((e, k, n // pack), 128, device=device, dtype=torch.uint8)
+    s1 = torch.ones((e, 2 * n, k // 128), device=device, dtype=dtype)
+    s2 = torch.ones((e, k, n // 128), device=device, dtype=dtype)
+    probs = torch.empty((0, topk), device=device, dtype=torch.float32)
+    ids = torch.empty((0, topk), device=device, dtype=torch.int32)
+    out = flaggems_vllm.fused_marlin_moe(
+        x, w1, w2, None, None, s1, s2, probs, ids, quant_type_id
+    )
+    assert out.shape == (0, k) and out.dtype == dtype
+
+
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend nonfinite")
+def test_fused_marlin_moe_nonfinite_ascend():
+    device = flaggems_vllm.device
+    e, k, n = 4, 512, 256
+    w1 = torch.full((e, 2 * n, k), 129, device=device, dtype=torch.uint8)
+    w2 = torch.full((e, k, n), 129, device=device, dtype=torch.uint8)
+    s1 = torch.full((e, 2 * n, k // 128), 1.0 / k, device=device, dtype=torch.bfloat16)
+    s2 = torch.full((e, k, n // 128), 1.0 / n, device=device, dtype=torch.bfloat16)
+    # Poison an unselected expert with NaN and Inf scales; active output must stay finite.
+    s1[3].fill_(float("nan"))
+    s2[3].fill_(float("inf"))
+    x = torch.ones((4, k), device=device, dtype=torch.bfloat16)
+    ids = torch.zeros((4, 2), device=device, dtype=torch.int32)
+    ids[:, 1] = 1
+    probs = torch.full((4, 2), 0.5, device=device, dtype=torch.float32)
+    out = flaggems_vllm.fused_marlin_moe(
+        x, w1, w2, None, None, s1, s2, probs, ids, QUANT_TYPE_UINT8B128
+    )
+    assert torch.isfinite(out).all().item()
+    # Nonfinite activation propagates cleanly to the corresponding row without hanging.
+    x_nan = x.clone()
+    x_nan[0, 0] = float("nan")
+    x_nan[1, 0] = float("inf")
+    out_nf = flaggems_vllm.fused_marlin_moe(
+        x_nan, w1, w2, None, None, s1, s2, probs, ids, QUANT_TYPE_UINT8B128
+    )
+    assert torch.isnan(out_nf[0]).any().item()
+    assert not torch.isfinite(out_nf[1]).all().item()
+    assert torch.isfinite(out_nf[2:]).all().item()
+
+
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend weight cache")
+def test_fused_marlin_moe_weight_cache_eviction_ascend(monkeypatch):
+    backend = importlib.import_module(flaggems_vllm.fused_marlin_moe.__module__)
+    weights_mod = importlib.import_module(backend.prepare_weights.__module__)
+    weights_mod._WEIGHT_CACHE.clear()
+    device = flaggems_vllm.device
+    hs, w1, w2, _, _, probs, ids, s1, s2 = _make_inputs_w8a16_int8(
+        4, 4, 512, 256, 2, torch.bfloat16, device
+    )
+    # Cap cache below w1 + w2 so inserting w2 evicts w1 while keeping accuracy intact.
+    cap = w1.nbytes + s1.nbytes + 1024
+    monkeypatch.setattr(weights_mod._WEIGHT_CACHE, "max_bytes", cap)
+    actual = flaggems_vllm.fused_marlin_moe(
+        hs, w1, w2, None, None, s1, s2, probs, ids, QUANT_TYPE_UINT8B128
+    )
+    dev_idx = backend.resolve_device_index(hs.device)
+    cached_bytes = sum(
+        e.nbytes for e in weights_mod._WEIGHT_CACHE.banks[dev_idx].values()
+    )
+    assert cached_bytes <= cap
+    expected = _reference_w8a16_grouped(hs, w1, w2, probs, ids, group128=(8, (s1, s2)))
+    error = compute_max_diff(actual.float(), expected)
+    gems_assert_close(
+        error, to_reference(torch.zeros_like(error)), torch.float32, atol=0.02
+    )
+    weights_mod._WEIGHT_CACHE.clear()
+
+
+class _WorkspaceStubTensor:
+    """Shape and dtype only. No tensor storage is allocated."""
+
+    device = types.SimpleNamespace(type="npu", index=0)
+    requires_grad = False
+
+    def __init__(self, shape, dtype="bf16"):
+        self.shape = (shape,) if isinstance(shape, int) else shape
+        self.ndim = len(self.shape)
+        self.dtype = dtype
+
+    def is_contiguous(self):
+        return True
+
+    def numel(self):
+        return math.prod(self.shape)
+
+    def stride(self, dim):
+        return math.prod(self.shape[dim + 1 :])
+
+    def __getitem__(self, rows):
+        return _WorkspaceStubTensor(
+            (rows.stop - rows.start, *self.shape[1:]), self.dtype
+        )
+
+
+class _WorkspaceStubKernel:
+    def __getitem__(self, grid):
+        return lambda *args, **kwargs: None
+
+
+def _load_ascend_marlin_host_functions():
+    # Load the production planners and launchers without importing CANN or Triton.
+    import ast
+    from pathlib import Path
+
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "src/flaggems_vllm/runtime/backend/_ascend/ops/fused_marlin_moe.py"
+    )
+    host = {
+        "os": os,
+        "torch": types.SimpleNamespace(device=object),
+        "tl": types.SimpleNamespace(constexpr=lambda value: value),
+    }
+    tree = ast.parse(path.read_text())
+    nodes = []
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id.isupper()
+            and not node.targets[0].id.startswith("_")
+        ):
+            nodes.append(node)
+        if isinstance(node, ast.FunctionDef):
+            if node.decorator_list:
+                host[node.name] = _WorkspaceStubKernel()
+            elif node.name not in ("prepare_weights", "fused_marlin_moe"):
+                nodes.append(node)
+    tree.body = nodes
+    exec(compile(tree, str(path), "exec"), host)
+    return host
+
+
+@pytest.mark.fused_marlin_moe_w4a16
+@pytest.mark.fused_marlin_moe_w8a16
+def test_fused_marlin_moe_workspace():
+    from weakref import WeakKeyDictionary
+
+    host = _load_ascend_marlin_host_functions()
+    assert host["GROUPED_WORKSPACE_BYTES"] == 1 << 30
+    # Entries disappear when the launcher releases its last reference. Reusing
+    # packed_x as the down-projection output does not allocate another tensor.
+    live = WeakKeyDictionary()
+    plans = []
+    peaks = []
+
+    class Budget(int):
+        def __ge__(self, estimate):
+            # Observe the planner's accepted batches at the workspace comparison.
+            if estimate > int(self):
+                return False
+            assert not live
+            plans.append(estimate)
+            peaks.append(0)
+            return True
+
+    def empty(shape, *, device, dtype):
+        tensor = _WorkspaceStubTensor(shape, dtype)
+        live[tensor] = tensor.numel() * {"bf16": 2, "i32": 4}[dtype]
+        peaks[-1] = max(peaks[-1], sum(live.values()))
+        assert peaks[-1] <= plans[-1] <= 1 << 30
+        return tensor
+
+    def prepare_weights(weight, scale, bits, k_major=False):
+        # Prepared weights and the final output are outside the batch workspace.
+        e, width, groups = scale.shape
+        packed_group = 128 // (8 // bits)
+        if k_major:
+            return _WorkspaceStubTensor(
+                (e, groups, width // 256, 128, 256), "i8"
+            ), _WorkspaceStubTensor((e, groups, width))
+        return _WorkspaceStubTensor(
+            (e, groups, width, packed_group), "u8"
+        ), _WorkspaceStubTensor((e, groups, width))
+
+    host.update(
+        torch=types.SimpleNamespace(
+            empty=empty,
+            empty_like=lambda x: (
+                _WorkspaceStubTensor(x.shape)
+                if x is inputs
+                else empty(x.shape, device=x.device, dtype=x.dtype)
+            ),
+            bfloat16="bf16",
+            float16="fp16",
+            float32="f32",
+            int32="i32",
+            int64="i64",
+            uint8="u8",
+        ),
+        triton=types.SimpleNamespace(
+            cdiv=lambda x, y: (x + y - 1) // y,
+            next_power_of_2=lambda x: 1 << (x - 1).bit_length(),
+        ),
+        get_device_core_counts=lambda device: (20, 40),
+        supports_cann91_pipeline=lambda: True,
+        supports_raw_decode=lambda: True,
+        marlin_cube_available=lambda: True,
+        no_auto_blockify_kwargs=lambda: {},
+        resolve_device_index=lambda device: 0 if device.index is None else device.index,
+        weight_cache_offset=lambda index: 1,  # Include the per-core padding.
+        prepare_weights=prepare_weights,
+        GROUPED_WORKSPACE_BYTES=Budget(1 << 30),
+    )
+    # BM128 needs two 70 MiB panels even though I=512. BM32 needs just one.
+    decode = host["panel_decode_bytes"]
+    assert decode(7168, 512, 128, 256, 20) == 140 << 20
+    assert decode(7168, 512, 32, 256, 20) == 70 << 20
+    # The down projection can dominate, or be the only double-buffered GEMM.
+    assert decode(1024, 4096, 128, 256, 20) == 80 << 20
+    assert decode(4096, 1024, 128, 256, 20, wide_input=True) == 40 << 20
+    assert host["expert_panel_stages"](512, 7168, 128, 256, 20) == (2, True, False)
+    for bits, m, e, topk, k, n in (
+        (8, 16384, 256, 6, 4096, 256),  # Single batch via lifecycle-aware accounting.
+        (8, 13021, 256, 6, 4096, 256),
+        (8, 4096, 256, 6, 7168, 512),
+        (8, 2048, 128, 6, 7168, 512),  # Both two-stage GEMMs fit at BM128.
+        (4, 13021, 256, 6, 4096, 256),
+        (4, 16384, 256, 6, 4096, 256),
+        (8, 4096, 512, 10, 4096, 1024),
+        (8, 4096, 256, 6, 4096, 2048),
+        (8, 4096, 512, 6, 4096, 1024),  # 48 routes/expert stays weight-only.
+    ):
+        plans.clear()
+        peaks.clear()
+        pack = 8 // bits
+        inputs = _WorkspaceStubTensor((m, k))
+        host["run_quantized_moe"](
+            inputs,
+            _WorkspaceStubTensor((e, 2 * n, k // pack), "u8"),
+            _WorkspaceStubTensor((e, k, n // pack), "u8"),
+            _WorkspaceStubTensor((e, 2 * n, k // 128)),
+            _WorkspaceStubTensor((e, k, n // 128)),
+            _WorkspaceStubTensor((m, topk), "f32"),
+            _WorkspaceStubTensor((m, topk), "i32"),
+            bits,
+        )
+        assert len(plans) == 1 and plans[0] <= 1 << 30, (bits, m, e, plans)
+        assert all(peaks) and not live

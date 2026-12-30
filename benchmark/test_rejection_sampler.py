@@ -462,9 +462,7 @@ class RejectionSampleBenchmark(base.Benchmark):
                 and Path(shape_file).resolve()
                 == Path(__file__)
                 .resolve()
-                .parent.parent.joinpath(
-                    "src/flaggems_vllm/runtime/backend/_enflame/core_shapes.yaml"
-                )
+                .parent.parent.joinpath("benchmark/platform_shapes/_enflame.yaml")
                 .resolve()
             )
             if not enflame_shape_file:

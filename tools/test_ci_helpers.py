@@ -46,6 +46,136 @@ class TemporaryRepositoryTestCase(unittest.TestCase):
 
 
 class SelectTestsTest(TemporaryRepositoryTestCase):
+    def test_model_operator_selection_is_scoped_to_its_model(self):
+        op = "gather_nvfp4_index_k"
+        model = "test_models/minimax_m3"
+        for root in ("tests", "benchmark"):
+            for directory in (root, f"{root}/{model}", f"{root}/test_models/other"):
+                self.make_file(f"{directory}/test_{op}.py")
+            self.make_file(f"{root}/{model}/test_unrelated.py")
+
+        expected = (
+            "selected",
+            [f"tests/{model}/test_{op}.py"],
+            [f"benchmark/{model}/test_{op}.py"],
+        )
+        for backend in ("common", "ascend", "hygon", "metax", "mthreads", "thead"):
+            with self.subTest(backend=backend):
+                path = f"src/flaggems_vllm/models/minimax_m3/{backend}/ops/{op}.py"
+                self.assertEqual(
+                    select_tests.select_targets(self.repo_root, [path]), expected
+                )
+        self.assertEqual(
+            select_tests.select_targets(self.repo_root, expected[2]), expected
+        )
+        for path in (f"src/flaggems_vllm/ops/{op}.py", f"benchmark/test_{op}.py"):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    select_tests.select_targets(self.repo_root, [path]),
+                    ("selected", [f"tests/test_{op}.py"], [f"benchmark/test_{op}.py"]),
+                )
+
+    def test_model_exports_and_shared_code_select_affected_suites(self):
+        files = ["m1/test_x.py", "m1/test_y.py", "m2/test_x.py"]
+        for root in ("tests", "benchmark"):
+            self.make_file(f"{root}/test_legacy.py")
+            for name in files:
+                self.make_file(f"{root}/test_models/{name}")
+
+        for path, affected in (
+            ("m1/__init__.py", files[:2]),
+            ("m1/common/ops/__init__.py", files[:2]),
+            ("m1/ascend/ops/helpers.py", files[:2]),
+            ("common/ops/shared.py", files),
+            ("__init__.py", files),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    select_tests.select_targets(
+                        self.repo_root, [f"src/flaggems_vllm/models/{path}"]
+                    ),
+                    (
+                        "selected",
+                        [f"tests/test_models/{name}" for name in affected],
+                        [f"benchmark/test_models/{name}" for name in affected],
+                    ),
+                )
+
+    def test_model_tuning_key_uses_source_model_scope(self):
+        path = "src/flaggems_vllm/models/m1/common/ops/x.py"
+        self.make_file(path)
+        (self.repo_root / path).write_text(
+            'get_tuned_config("x_key")', encoding="utf-8"
+        )
+        for root in ("tests", "benchmark"):
+            self.make_file(f"{root}/test_x.py")
+            self.make_file(f"{root}/test_models/m1/test_x.py")
+        self.assertEqual(
+            select_tests._targets_for_tuning_keys(
+                self.repo_root,
+                {"x_key"},
+                set(select_tests.existing_tests(self.repo_root)),
+                set(select_tests.existing_benchmarks(self.repo_root)),
+            ),
+            (
+                {"tests/test_models/m1/test_x.py"},
+                {"benchmark/test_models/m1/test_x.py"},
+                set(),
+            ),
+        )
+
+    def test_lightning_attention_and_linear_decode_select_separate_suites(self):
+        prefill, decode = "lightning_attention", "linear_decode_forward"
+        for op in (prefill, decode):
+            self.make_file(f"tests/test_{op}.py")
+            self.make_file(f"benchmark/test_{op}.py")
+
+        def check(source, *expected):
+            with self.subTest(source=source):
+                _, tests, benchmarks = select_tests.select_targets(
+                    self.repo_root, [source]
+                )
+                self.assertEqual(tests, [f"tests/test_{op}.py" for op in expected])
+                self.assertEqual(
+                    benchmarks, [f"benchmark/test_{op}.py" for op in expected]
+                )
+
+        root = "src/flaggems_vllm/runtime/backend"
+        check(f"{root}/_enflame/ops/{prefill}.py", prefill, decode)
+        for op in (prefill, decode):
+            check(f"src/flaggems_vllm/ops/{op}.py", op)
+            for backend in ("_hygon", "_metax", "_mthreads"):
+                check(f"{root}/{backend}/ops/{op}.py", op)
+
+            # These prefill files also define helpers used by decode.
+            affected = (prefill, decode) if op == prefill else (decode,)
+            check(f"tests/test_{op}.py", *affected)
+            check(f"benchmark/test_{op}.py", *affected)
+            for backend in ("_ascend", "_nvidia/hopper", "_thead"):
+                check(f"{root}/{backend}/ops/{op}.py", *affected)
+
+    def test_megamhc_helpers_select_operator_tests_and_benchmarks(self):
+        self.make_file("tests/test_megamhc.py")
+        self.make_file("benchmark/test_megamhc.py")
+        for source in (
+            "megamhc.py",
+            "megamhc_kernel.py",
+            "megamhc_post_async.py",
+            "megamhc_tle.py",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(
+                    select_tests.select_targets(
+                        self.repo_root,
+                        [f"src/flaggems_vllm/runtime/backend/_thead/ops/{source}"],
+                    ),
+                    (
+                        "smoke",
+                        ["tests/test_megamhc.py"],
+                        ["benchmark/test_megamhc.py"],
+                    ),
+                )
+
     def test_environment_and_operator_changes_are_combined(self):
         self.make_file("tests/test_mul.py")
 
@@ -243,6 +373,7 @@ class SelectTestsTest(TemporaryRepositoryTestCase):
     def test_benchmark_changes_keep_functional_tests_without_benchmarks(self):
         cases = (
             ("deep/nested/test_mul.py", "tests/deep/nested/test_mul.py"),
+            ("test_models/m1/test_mul.py", "tests/test_models/m1/test_mul.py"),
             ("test_fused_marlin_moe_w8a16_fp8.py", "tests/test_fused_marlin_moe.py"),
             ("test_fused_marlin_moe_w8a16_int8.py", "tests/test_fused_marlin_moe.py"),
         )
@@ -467,6 +598,9 @@ class SelectBackendsTest(unittest.TestCase):
             "label": "vendor/NVIDIA",
             "gpu_check": "tools/gpu_check_nvidia.sh",
             "enabled": True,
+            "run_by_default": True,
+            "timeout_minutes": 60,
+            "uv_refresh": "1",
         },
     ]
 
@@ -479,7 +613,7 @@ class SelectBackendsTest(unittest.TestCase):
         )
         self.assertEqual([entry["backend"] for entry in selected], ["ascend-cann900"])
 
-    def test_all_enabled_still_excludes_nvidia(self):
+    def test_all_enabled_includes_nvidia_h20(self):
         selected = select_backends.select_backends(
             self.registry,
             set(),
@@ -488,7 +622,37 @@ class SelectBackendsTest(unittest.TestCase):
         )
         self.assertEqual(
             [entry["backend"] for entry in selected],
-            ["ascend-cann900", "kunlunxin"],
+            ["ascend-cann900", "kunlunxin", "nvidia-cuda133"],
+        )
+
+    def test_include_defaults_selects_run_by_default_backends(self):
+        selected_without_defaults = select_backends.select_backends(
+            self.registry,
+            set(),
+            all_enabled=False,
+            auto_selected_backends=set(),
+            include_defaults=False,
+        )
+        self.assertEqual(selected_without_defaults, [])
+
+        selected = select_backends.select_backends(
+            self.registry,
+            set(),
+            all_enabled=False,
+            auto_selected_backends=set(),
+            include_defaults=True,
+        )
+        self.assertEqual(
+            selected,
+            [
+                {
+                    "backend": "nvidia-cuda133",
+                    "runner_label": "h20",
+                    "gpu_check": "tools/gpu_check_nvidia.sh",
+                    "timeout_minutes": 60,
+                    "uv_refresh": "1",
+                }
+            ],
         )
 
     def test_backend_source_change_selects_vendor_without_a_label(self):
@@ -541,7 +705,7 @@ class SelectBackendsTest(unittest.TestCase):
         )
         self.assertEqual(
             [entry["backend"] for entry in selected],
-            ["ascend-cann900", "kunlunxin"],
+            ["ascend-cann900", "kunlunxin", "nvidia-cuda133"],
         )
 
     def test_loads_auto_selected_backends_from_capabilities(self):
@@ -606,7 +770,7 @@ class SelectBackendsTest(unittest.TestCase):
                 auto_selected_backends={"misspelled-backend"},
             )
 
-    def test_explicit_selection_cannot_enable_disabled_or_nvidia_backends(self):
+    def test_explicit_selection_cannot_enable_disabled_backends(self):
         registry = [
             {
                 "backend": "disabled-vendor",
@@ -614,6 +778,7 @@ class SelectBackendsTest(unittest.TestCase):
                 "label": "vendor/Disabled",
                 "gpu_check": "",
                 "enabled": False,
+                "run_by_default": True,
             },
             self.registry[2],
         ]
@@ -622,8 +787,35 @@ class SelectBackendsTest(unittest.TestCase):
             {"vendor/Disabled", "vendor/NVIDIA"},
             all_enabled=True,
             auto_selected_backends=set(),
+            include_defaults=True,
         )
-        self.assertEqual(selected, [])
+        self.assertEqual([entry["backend"] for entry in selected], ["nvidia-cuda133"])
+
+    def test_repository_registry_selects_h20_by_default(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        registry = select_backends.load_registry(repo_root / ".github/backends.json")
+        capabilities = select_backends.load_auto_selected_backends(
+            repo_root / ".github/backend-capabilities.json"
+        )
+        selected = select_backends.select_backends(
+            registry,
+            set(),
+            all_enabled=False,
+            auto_selected_backends=capabilities,
+            include_defaults=True,
+        )
+        self.assertEqual(
+            selected,
+            [
+                {
+                    "backend": "nvidia-cuda133",
+                    "runner_label": "h20",
+                    "gpu_check": "tools/gpu_check_nvidia.sh",
+                    "timeout_minutes": 60,
+                    "uv_refresh": "1",
+                }
+            ],
+        )
 
     def test_unrelated_source_change_does_not_select_a_vendor(self):
         selected = select_backends.select_backends(
@@ -871,12 +1063,14 @@ class NoFlagGemsSourceDependencyTest(unittest.TestCase):
         platforms = yaml.safe_load(
             (repo_root / ".github/configs/ci-backends.yaml").read_text(encoding="utf-8")
         )["platforms"]
-        # The H20 bare host (nvidia-cuda133) is recorded for reference only;
-        # select_backends never routes NVIDIA entries.
+        # Enabled container platforms must not overlap with bare-runner
+        # backends. `platforms.nvidia` (A100 NGC image) is `enabled: false` and
+        # used only by `triton-test`, while H20 (`nvidia-cuda133`) runs on the
+        # bare runner lane in `backends.json`.
         containerized = {
             entry["backend"]
             for entry in platforms.values()
-            if not entry["backend"].startswith("nvidia")
+            if entry.get("enabled", True)
         }
         bare = {entry["backend"] for entry in registry}
         self.assertEqual(containerized & bare, set())
@@ -1192,31 +1386,38 @@ class CiWorkflowPolicyTest(unittest.TestCase):
         self.assertIn("inputs.run_non_nvidia == true", all_enabled)
         self.assertIn("'ci/all-vendors'", all_enabled)
 
-    def test_forks_are_allowed_only_on_the_non_nvidia_lane(self):
+    def test_triton_test_on_a100_and_h20_backend_allow_forks(self):
         repo_root = Path(__file__).resolve().parents[1]
         workflow = (repo_root / ".github/workflows/unittest.yaml").read_text(
             encoding="utf-8"
         )
+        matrix_workflow = (
+            repo_root / ".github/workflows/backend-test-matrix.yaml"
+        ).read_text(encoding="utf-8")
         author_guard = "github.event.pull_request.user.login != 'dependabot[bot]'"
         repository_guard = (
             "github.event.pull_request.head.repo.full_name == github.repository"
         )
-        nvidia_label_opt_in = (
-            "contains(fromJSON(needs.preprocess.outputs.labels), 'ci/nvidia')"
-        )
-        nvidia_job = workflow.split("  python-op:", maxsplit=1)[1].split(
+
+        # H20 must not live under `python-op` or skip fork PRs without `ci/nvidia`.
+        self.assertNotIn("  python-op:", workflow)
+        self.assertNotIn(repository_guard, workflow)
+        self.assertNotIn("ci/nvidia", workflow)
+
+        triton_job = workflow.split("  triton-test:", maxsplit=1)[1].split(
             "  backend-tests:", maxsplit=1
         )[0]
-        non_nvidia_job = workflow.split("  backend-tests:", maxsplit=1)[1].split(
+        backend_job = workflow.split("  backend-tests:", maxsplit=1)[1].split(
             "  unittest-required:", maxsplit=1
         )[0]
 
-        self.assertIn(repository_guard, nvidia_job)
-        self.assertIn(nvidia_label_opt_in, nvidia_job)
-        self.assertNotIn(repository_guard, non_nvidia_job)
-        self.assertNotIn("ci/nvidia", non_nvidia_job)
-        self.assertIn(author_guard, nvidia_job)
-        self.assertIn(author_guard, non_nvidia_job)
+        self.assertIn(author_guard, triton_job)
+        self.assertIn(author_guard, backend_job)
+        self.assertIn("triton_runner_labels_json", triton_job)
+        self.assertIn("triton_container_json", triton_job)
+        self.assertIn("uses: ./.github/workflows/backend-test.yaml", triton_job)
+        self.assertIn("uses: ./.github/workflows/backend-test-matrix.yaml", backend_job)
+        self.assertIn("uv_refresh: ${{ matrix.uv_refresh }}", matrix_workflow)
         self.assertNotIn("github.actor != 'dependabot[bot]'", workflow)
 
     def test_labels_are_computed_from_base_and_api_without_waiting(self):
@@ -1248,13 +1449,13 @@ class CiSummaryTest(unittest.TestCase):
     def run_summary(self, **overrides):
         values = {
             "PREPROCESS_RESULT": "success",
-            "NVIDIA_RESULT": "skipped",
-            "NON_NVIDIA_RESULT": "skipped",
+            "TRITON_RESULT": "skipped",
+            "BACKEND_RESULT": "skipped",
             "SHOULD_RUN": "false",
-            "HAS_NON_NVIDIA_BACKENDS": "false",
+            "HAS_BACKENDS": "false",
+            "TRITON_LABELED": "false",
             "EVENT_NAME": "push",
-            "NVIDIA_RUN_ALLOWED": "true",
-            "NON_NVIDIA_RUN_ALLOWED": "true",
+            "RUN_ALLOWED": "true",
         }
         values.update(overrides)
         return subprocess.run(
@@ -1267,34 +1468,34 @@ class CiSummaryTest(unittest.TestCase):
 
     def test_expected_results_succeed(self):
         cases = {
-            "trusted_nvidia_only": {
-                "SHOULD_RUN": "true",
-                "NVIDIA_RESULT": "success",
+            "triton_only_by_label": {
+                "EVENT_NAME": "pull_request",
+                "TRITON_LABELED": "true",
+                "TRITON_RESULT": "success",
             },
-            "trusted_full_matrix": {
+            "full_matrix_including_h20": {
                 "SHOULD_RUN": "true",
-                "HAS_NON_NVIDIA_BACKENDS": "true",
-                "NVIDIA_RESULT": "success",
-                "NON_NVIDIA_RESULT": "success",
+                "HAS_BACKENDS": "true",
+                "TRITON_RESULT": "success",
+                "BACKEND_RESULT": "success",
+            },
+            "fork_pr_runs_triton_and_h20_backends": {
+                "SHOULD_RUN": "true",
+                "HAS_BACKENDS": "true",
+                "EVENT_NAME": "pull_request",
+                "TRITON_RESULT": "success",
+                "BACKEND_RESULT": "success",
             },
             "pr_backend_preflight_only": {
-                "HAS_NON_NVIDIA_BACKENDS": "true",
+                "HAS_BACKENDS": "true",
                 "EVENT_NAME": "pull_request",
-                "NON_NVIDIA_RESULT": "success",
-            },
-            "untrusted_fork": {
-                "SHOULD_RUN": "true",
-                "HAS_NON_NVIDIA_BACKENDS": "true",
-                "EVENT_NAME": "pull_request",
-                "NVIDIA_RUN_ALLOWED": "false",
-                "NON_NVIDIA_RESULT": "success",
+                "BACKEND_RESULT": "success",
             },
             "dependabot_fork": {
                 "SHOULD_RUN": "true",
-                "HAS_NON_NVIDIA_BACKENDS": "true",
+                "HAS_BACKENDS": "true",
                 "EVENT_NAME": "pull_request",
-                "NVIDIA_RUN_ALLOWED": "false",
-                "NON_NVIDIA_RUN_ALLOWED": "false",
+                "RUN_ALLOWED": "false",
             },
             "no_targets": {},
         }
@@ -1307,18 +1508,24 @@ class CiSummaryTest(unittest.TestCase):
     def test_missing_or_unexpected_results_fail(self):
         cases = {
             "preparation_failed": {"PREPROCESS_RESULT": "failure"},
-            "expected_nvidia_skipped": {
+            "expected_triton_skipped": {
                 "SHOULD_RUN": "true",
-                "NVIDIA_RESULT": "skipped",
+                "TRITON_RESULT": "skipped",
+            },
+            "expected_backend_skipped": {
+                "SHOULD_RUN": "true",
+                "HAS_BACKENDS": "true",
+                "TRITON_RESULT": "success",
+                "BACKEND_RESULT": "skipped",
             },
             "expected_backend_failed": {
                 "SHOULD_RUN": "true",
-                "HAS_NON_NVIDIA_BACKENDS": "true",
-                "NVIDIA_RESULT": "success",
-                "NON_NVIDIA_RESULT": "failure",
+                "HAS_BACKENDS": "true",
+                "TRITON_RESULT": "success",
+                "BACKEND_RESULT": "failure",
             },
-            "unexpected_backend_run": {"NON_NVIDIA_RESULT": "success"},
-            "unexpected_nvidia_run": {"NVIDIA_RESULT": "success"},
+            "unexpected_backend_run": {"BACKEND_RESULT": "success"},
+            "unexpected_triton_run": {"TRITON_RESULT": "success"},
         }
 
         for name, values in cases.items():

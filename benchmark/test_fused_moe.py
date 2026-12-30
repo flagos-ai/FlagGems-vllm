@@ -897,8 +897,11 @@ class FusedMoEBenchmark(base.GenericBenchmarkExcluse1D):
     def set_shapes(self, shape_file_path=None):
         _ = shape_file_path
         self.shapes = list(_SHAPES)
+        if VENDOR == "mthreads":
+            self.shapes.append((1, 64, 3584, 512, 4))
 
 
+@pytest.mark.op_timeout(2400)
 @pytest.mark.fused_experts_impl
 def test_fused_moe():
     bench = FusedMoEBenchmark(

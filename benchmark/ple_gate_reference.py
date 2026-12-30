@@ -102,8 +102,8 @@ def ple_gate_original(
 
 
 def vendor_native(vendor):
-    """Resolve ple_gate from the installed Ascend or MetaX vLLM distribution."""
-    if vendor not in ("ascend", "metax"):
+    """Resolve ple_gate from the installed vLLM distribution."""
+    if vendor not in ("ascend", "metax", "hygon", "mthreads", "thead"):
         return None
     # vLLM-Ascend uses the upstream PLE API when present. vLLM-MetaX
     # ships its adapted implementation under the same vllm namespace.

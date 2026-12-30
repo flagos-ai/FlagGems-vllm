@@ -13,20 +13,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Check that exported symbols are declared in the operator yaml files.
+"""Check that operator YAML declarations and exported symbols agree.
 
 Ported from FlagGems ``tools/ci_checks/check_exported_symbols.py``.
-``conf/operators.yaml`` is the operator API of the repository.
-``conf/unrecognized_operators.yaml`` lists exports that are not registered
-there yet; they are accepted, but each should be reviewed and moved over.
+``conf/operators.yaml`` and ``conf/deprecated_operators.yaml`` are the operator
+API of the repository. ``conf/unrecognized_operators.yaml`` lists exports that
+are not registered there yet; they are accepted, but each should be reviewed and
+moved over.
 
 Every name listed in ``__all__`` of the operator packages (top-level
-``flaggems_vllm``, ``ops``, and every backend ``ops/`` package) must be an
-``id`` in one of these files. The top-level ``flaggems_vllm`` package may
-additionally export the public helpers in ``PUBLIC_API``.
+``flaggems_vllm``, ``ops``, ``deprecated``, model packages, and backend
+``ops/`` and ``deprecated/`` packages) must be an ``id`` in one of these files.
+The top-level ``flaggems_vllm`` package may additionally export the public
+helpers in ``PUBLIC_API``.
 
-Fix a violation by adding the operator to ``conf/operators.yaml``, or by not
-exporting the symbol (import it from its submodule where it is needed).
+Every ``id`` in ``conf/operators.yaml`` must also appear by its exact name in
+one of those export lists. ``conf/operators_without_exports.yaml`` tracks the
+existing exceptions. With ``--base``, the check examines all missing IDs outside
+that list and still reports listed IDs when the PR changes their metadata,
+touches their operators, or removes their last export.
 
 Exit codes:
   0 - all checks pass
@@ -36,24 +41,32 @@ Exit codes:
 
 from __future__ import annotations
 
+import argparse
 import ast
+import json
+import subprocess
 import sys
 from pathlib import Path
 
 import yaml
 
+SAFE_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 SRC = Path("src/flaggems_vllm")
-YAML_FILES = [Path("conf/operators.yaml")]
-# Exported names that are not registered in conf/operators.yaml yet. They count
-# as declared, but must not repeat an id of the registered file.
+OPERATORS_YAML = Path("conf/operators.yaml")
+DEPRECATED_YAML = Path("conf/deprecated_operators.yaml")
+MISSING_EXPORTS_YAML = Path("conf/operators_without_exports.yaml")
+# Exported names that are not registered in the two files above yet. They count
+# as declared, but must not repeat an id of the registered files.
 UNRECOGNIZED_YAML = Path("conf/unrecognized_operators.yaml")
 
 MAIN_INIT = SRC / "__init__.py"
 GENERIC_INITS = [
     MAIN_INIT,
     SRC / "ops" / "__init__.py",
+    SRC / "deprecated" / "__init__.py",
 ]
 BACKEND_ROOT = SRC / "runtime" / "backend"
+MODELS_ROOT = SRC / "models"
 
 # ``__all__ = ["*"]`` in a backend package means "everything in the module".
 WILDCARD = "*"
@@ -66,34 +79,48 @@ PUBLIC_API = {
 }
 
 
+def read_operators(source: str) -> dict[str, dict]:
+    data = yaml.load(source, Loader=SAFE_YAML_LOADER) or {}
+    return {op["id"]: op for op in data.get("ops", []) if "id" in op}
+
+
 def _read_ids(path: Path) -> set[str]:
     if not path.exists():
         return set()
-    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    return {op["id"] for op in data.get("ops", []) if "id" in op}
+    return set(read_operators(path.read_text(encoding="utf-8")))
 
 
-def load_yaml_ids() -> set[str]:
-    """Ids of the registered operator yaml file and of the unrecognized list."""
-    ids: set[str] = set()
-    for path in YAML_FILES:
-        ids |= _read_ids(path)
-    return ids | _read_ids(UNRECOGNIZED_YAML)
+def read_missing_export_ids() -> set[str]:
+    ids = yaml.load(
+        MISSING_EXPORTS_YAML.read_text(encoding="utf-8"), Loader=SAFE_YAML_LOADER
+    )
+    if not isinstance(ids, list) or not all(isinstance(op_id, str) for op_id in ids):
+        raise ValueError(f"{MISSING_EXPORTS_YAML} must contain a list of IDs")
+    unique_ids = set(ids)
+    if len(unique_ids) != len(ids):
+        raise ValueError(f"{MISSING_EXPORTS_YAML} contains duplicate IDs")
+    return unique_ids
 
 
-def find_duplicate_unrecognized() -> set[str]:
-    registered: set[str] = set()
-    for path in YAML_FILES:
-        registered |= _read_ids(path)
-    return _read_ids(UNRECOGNIZED_YAML) & registered
+def is_operator_init(path: Path) -> bool:
+    if path.is_relative_to(MODELS_ROOT):
+        return path.name == "__init__.py"
+    return path in GENERIC_INITS or (
+        path.is_relative_to(BACKEND_ROOT)
+        and path.parent.name in ("ops", "deprecated")
+        and path.name == "__init__.py"
+    )
 
 
 def collect_inits() -> list[Path]:
-    """Generic operator packages plus every backend ops/ package."""
+    """Generic, model and backend operator packages."""
     inits = [p for p in GENERIC_INITS if p.exists()]
     if BACKEND_ROOT.exists():
-        inits += sorted(BACKEND_ROOT.glob("**/ops/__init__.py"))
-    return inits
+        inits += sorted(
+            path for path in BACKEND_ROOT.rglob("__init__.py") if is_operator_init(path)
+        )
+    inits.extend(MODELS_ROOT.rglob("__init__.py"))
+    return sorted(inits)
 
 
 def _str_elements(node: ast.AST) -> list[str]:
@@ -106,15 +133,14 @@ def _str_elements(node: ast.AST) -> list[str]:
     return []
 
 
-def read_all(path: Path) -> list[tuple[str, int]]:
+def read_all(source: str) -> list[tuple[str, int]]:
     """Return (name, line) for every literal name added to ``__all__``.
 
     Handles ``__all__ = [...]``, ``__all__ += [...]``, ``__all__.extend([...])``
     and ``__all__.append("x")``, including inside ``if``/``try`` blocks.
     """
     names: list[tuple[str, int]] = []
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    for node in ast.walk(tree):
+    for node in ast.walk(ast.parse(source)):
         values: list[str] = []
         if isinstance(node, ast.Assign) and any(
             isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets
@@ -142,44 +168,143 @@ def read_all(path: Path) -> list[tuple[str, int]]:
     return names
 
 
-def find_violations(ids: set[str]) -> list[tuple[Path, str, int]]:
+def find_violations(
+    exports: dict[Path, list[tuple[str, int]]], ids: set[str]
+) -> list[tuple[Path, str, int]]:
     violations: list[tuple[Path, str, int]] = []
-    for init in collect_inits():
+    for init, names in exports.items():
         allowed = ids | {WILDCARD}
         if init == MAIN_INIT:
             allowed |= PUBLIC_API
-        for name, line in read_all(init):
+        for name, line in names:
             if name not in allowed:
                 violations.append((init, name, line))
     return violations
 
 
+def git(*args: str) -> str:
+    return subprocess.run(
+        ["git", *args],
+        capture_output=True,
+        check=True,
+        text=True,
+        encoding="utf-8",
+    ).stdout
+
+
+def find_changed_missing_exports(
+    operators: dict[str, dict],
+    missing: set[str],
+    base: str,
+    changed_ids: set[str],
+) -> set[str]:
+    if not missing:
+        return set()
+
+    base_operators = read_operators(git("show", f"{base}:{OPERATORS_YAML.as_posix()}"))
+    base_exports: set[str] = set()
+    # A name missing in the current checkout could only have been exported
+    # in the base by an initializer that changed or was deleted.
+    changed_paths = git(
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--diff-filter=DMT",
+        base,
+        "--",
+        SRC.as_posix(),
+    )
+    for name in changed_paths.split("\0"):
+        if not name:
+            continue
+        path = Path(name)
+        if is_operator_init(path):
+            base_exports.update(
+                symbol
+                for symbol, _ in read_all(git("show", f"{base}:{path.as_posix()}"))
+            )
+    return {
+        op_id
+        for op_id in missing
+        if op_id in changed_ids
+        or op_id in base_exports
+        or operators[op_id] != base_operators.get(op_id)
+    }
+
+
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base", help="PR base commit for comparing missing exports")
+    parser.add_argument(
+        "--operators", default="[]", help="JSON list of changed operator IDs"
+    )
+    args = parser.parse_args()
     try:
-        violations = find_violations(load_yaml_ids())
-        duplicates = sorted(find_duplicate_unrecognized())
-    except (OSError, yaml.YAMLError, SyntaxError, KeyError) as exc:
+        changed_ids = json.loads(args.operators)
+    except json.JSONDecodeError as exc:
+        parser.error(f"invalid --operators JSON: {exc}")
+    if not isinstance(changed_ids, list) or not all(
+        isinstance(op_id, str) for op_id in changed_ids
+    ):
+        parser.error("--operators must be a JSON list of operator IDs")
+
+    try:
+        operators = read_operators(OPERATORS_YAML.read_text(encoding="utf-8"))
+        registered = operators.keys() | _read_ids(DEPRECATED_YAML)
+        unrecognized = _read_ids(UNRECOGNIZED_YAML)
+        inits = collect_inits()
+        exports = {init: read_all(init.read_text(encoding="utf-8")) for init in inits}
+        violations = find_violations(exports, registered | unrecognized)
+        exported_names = {name for names in exports.values() for name, _ in names}
+        missing = operators.keys() - exported_names
+        known_missing = read_missing_export_ids()
+        stale = known_missing - missing
+        if args.base:
+            missing = (missing - known_missing) | find_changed_missing_exports(
+                operators, missing & known_missing, args.base, set(changed_ids)
+            )
+    except subprocess.CalledProcessError as exc:
+        print(
+            f"::error::check_exported_symbols failed: {exc.stderr.strip()}",
+            file=sys.stderr,
+        )
+        return 2
+    except (OSError, yaml.YAMLError, SyntaxError, KeyError, ValueError) as exc:
         print(f"::error::check_exported_symbols failed: {exc}", file=sys.stderr)
         return 2
 
+    duplicates = sorted(unrecognized & registered)
     for name in duplicates:
         print(
             f"::error file={UNRECOGNIZED_YAML.as_posix()}::'{name}' is already "
-            "registered in conf/operators.yaml, delete it from the unrecognized list"
+            "registered in conf/operators.yaml or conf/deprecated_operators.yaml, "
+            "delete it from the unrecognized list"
         )
     for init, name, line in violations:
         print(
             f"::error file={init.as_posix()},line={line}::'{name}' is exported in "
-            "__all__ but is not an id in conf/operators.yaml or "
-            "conf/unrecognized_operators.yaml"
+            "__all__ but is not an id in conf/operators.yaml, "
+            "conf/deprecated_operators.yaml or conf/unrecognized_operators.yaml"
         )
-    if duplicates or violations:
+    for op_id in sorted(missing):
         print(
-            f"\n{len(duplicates)} duplicate id(s), {len(violations)} violation(s). "
-            "Add the operator to the yaml, or stop exporting the symbol."
+            f"::error file={OPERATORS_YAML.as_posix()}::Operator id '{op_id}' "
+            "has no same-named __all__ export under src/flaggems_vllm"
+        )
+    for op_id in sorted(stale):
+        print(
+            f"::error file={MISSING_EXPORTS_YAML.as_posix()}::Remove '{op_id}' "
+            f"from {MISSING_EXPORTS_YAML.as_posix()}; it is no longer an active ID missing an export"
+        )
+    if duplicates or violations or missing or stale:
+        print(
+            f"\n{len(duplicates)} duplicate id(s), {len(violations)} undeclared export(s), "
+            f"{len(missing)} operator id(s) without an export, "
+            f"{len(stale)} stale missing-export id(s)."
         )
         return 1
-    print(f"check_exported_symbols: OK ({len(collect_inits())} __init__.py files)")
+    print(f"check_exported_symbols: OK ({len(inits)} __init__.py files)")
     return 0
 
 

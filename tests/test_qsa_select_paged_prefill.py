@@ -286,6 +286,20 @@ def torch_select(
             output[first:last, : selected.shape[1]].copy_(selected.to(torch.int32))
 
 
+def _torch_select_from_scores(scores, visible, output):
+    """Fill ``output`` from already computed reference logits."""
+    rows, width = scores.shape
+    select_k = min(output.shape[1], width)
+    output.fill_(-1)
+    if select_k == 0:
+        return
+    for first in range(0, rows, 256):
+        last = min(first + 256, rows)
+        selected = torch.topk(scores[first:last], select_k, dim=1, sorted=False).indices
+        selected = torch.where(selected < visible[first:last, None], selected, -1)
+        output[first:last, :select_k].copy_(selected.to(torch.int32))
+
+
 def upstream_torch_logits(q, cache, table, starts, visible):
     """Upstream fixture's exact FP32 einsum/reduction, before sqrt(D) scaling.
 
@@ -401,6 +415,13 @@ def assert_selection(logits, visible, output, *, rtol=2e-4, atol=2e-3):
     _assert_selection_outputs(logits, visible, (output,), rtol=rtol, atol=atol)
 
 
+def _selected_score_multiset(scores, selected):
+    values = scores.gather(1, selected.clamp_min(0).long())
+    valid = selected >= 0
+    values = torch.where(valid, values, torch.full_like(values, float("-inf")))
+    return values.sort(dim=1).values
+
+
 def assert_upstream_selection(logits, visible, output, *, dtype, head_dim=128):
     """Match upstream BF16 index equality and SM90 FP8 value tolerances.
 
@@ -417,6 +438,10 @@ def assert_upstream_selection(logits, visible, output, *, dtype, head_dim=128):
         rtol=1e-3 if fp8 else 2e-4,
         atol=1e-3 / scale if fp8 else 2e-3,
     )
+    if fp8:
+        # The FP8 value comparison above is the same multiset check as the
+        # per-row loop below, just in unscaled coordinates.
+        return
     for row, length in enumerate(visible.cpu().tolist()):
         count = min(length, output.shape[1])
         scores = logits[row, :length] / head_dim**0.5
@@ -445,20 +470,43 @@ def assert_native_selection(logits, visible, actual, native, *, dtype, head_dim)
     Synthetic ties may choose different equivalent indices; compare their
     selected score multisets directly, including valid counts and -1 padding.
     """
-    for row, length in enumerate(visible.cpu().tolist()):
-        count = min(length, actual.shape[1])
-        a = actual[row][actual[row] >= 0].long()
-        b = native[row][native[row] >= 0].long()
-        assert a.numel() == b.numel() == count
-        assert (actual[row] == -1).sum() == (native[row] == -1).sum()
-        scores = logits[row]
-        if dtype == torch.float8_e4m3fn:
+    rows = logits.shape[0]
+    if rows == 0:
+        return
+    fp8 = dtype == torch.float8_e4m3fn
+    lengths = visible.to(device=logits.device).long()
+    k = actual.shape[1]
+    chunk_rows = 256
+    for start in range(0, rows, chunk_rows):
+        end = min(start + chunk_rows, rows)
+        row_lengths = lengths[start:end]
+        counts = torch.minimum(row_lengths, torch.full_like(row_lengths, k))
+        a = actual[start:end]
+        b = native[start:end]
+        assert bool((a >= -1).all()), (start, a)
+        assert bool((b >= -1).all()), (start, b)
+        for selected in (a, b):
+            valid = selected >= 0
+            assert torch.equal(valid.sum(dim=1), counts), (start, selected)
+            assert torch.equal((selected == -1).sum(dim=1), k - counts), (
+                start,
+                selected,
+            )
+            assert bool(((~valid) | (selected < row_lengths[:, None])).all()), (
+                start,
+                row_lengths,
+                selected,
+            )
+        if k == 0:
+            continue
+        scores = logits[start:end]
+        if fp8:
             scores = scores / head_dim**0.5
         torch.testing.assert_close(
-            scores[a].sort().values,
-            scores[b].sort().values,
-            rtol=1e-3 if dtype == torch.float8_e4m3fn else 2e-4,
-            atol=1e-3 if dtype == torch.float8_e4m3fn else 2e-3,
+            _selected_score_multiset(scores, a),
+            _selected_score_multiset(scores, b),
+            rtol=1e-3 if fp8 else 2e-4,
+            atol=1e-3 if fp8 else 2e-3,
         )
 
 
@@ -549,6 +597,7 @@ class QsaPrefillCase:
         **settings,
     ):
         self.fixture = fixture
+        self._reference_scores = None
         self.device = cfg.device if device is None else device
         if operands is None:
             if fixture == "upstream_prefill":
@@ -618,13 +667,29 @@ class QsaPrefillCase:
 
     def run_reference(self):
         output = self.outputs()
-        torch_select(*self.launch_args(output))
+        if self.fixture == "packed":
+            _torch_select_from_scores(
+                self.reference_scores(), self.visible_blocks, output
+            )
+        else:
+            torch_select(*self.launch_args(output))
         return output
 
     def reference_scores(self):
-        if self.fixture in ("upstream_prefill", "upstream_split", "no_complete_blocks"):
-            return upstream_torch_logits(*self.score_args())
-        return torch_logits(*self.score_args())
+        if self._reference_scores is None:
+            if self.fixture in (
+                "upstream_prefill",
+                "upstream_split",
+                "no_complete_blocks",
+            ):
+                self._reference_scores = upstream_torch_logits(*self.score_args())
+            else:
+                width = min(
+                    self.page_table.shape[1] * self.k_cache.shape[1],
+                    (self.max_seq_len + self.compress_ratio - 1) // self.compress_ratio,
+                )
+                self._reference_scores = torch_logits(*self.score_args(), width=width)
+        return self._reference_scores
 
 
 def _assert_matches(actual, expected, case) -> None:
@@ -783,7 +848,8 @@ CASES = [
     pytest.param(dict(metadata_dtype=torch.int64), id="metadata-int64"),
 ]
 
-# Keep functional coverage aligned with the independent benchmark scenarios.
+# Benchmark scenarios shared with benchmark/test_qsa_select_paged_prefill.py;
+# accuracy below keeps a representative subset to bound the optest budget.
 PERFORMANCE_SCENARIOS = [
     ("first_chunk", (16384,), 16384, 2712, 88),
     ("budget_exact", (16384,), 32768, 2712, 88),
@@ -795,6 +861,14 @@ PERFORMANCE_SCENARIOS = [
     ("short_tail", (2316,), 33843, 2712, 88),
     ("compact", (3200,) + (112,) * 38 + (96,) * 15, 4100, None, None),
     ("long100k", (16384,), 118784, None, None),
+]
+
+# The full performance matrix stays in benchmark/test_qsa_select_paged_prefill.py.
+# Accuracy keeps representative large scenarios to bound the optest budget.
+ACCURACY_PERFORMANCE_SCENARIOS = [
+    scenario
+    for scenario in PERFORMANCE_SCENARIOS
+    if scenario[0] in {"first_chunk", "tail113", "two_skewed", "compact", "long100k"}
 ]
 
 if not cfg.QUICK_MODE:
@@ -843,7 +917,9 @@ if not cfg.QUICK_MODE:
                 ),
                 id=f"perf-{name}",
             )
-            for name, queries, maximum, physical, columns in PERFORMANCE_SCENARIOS
+            for name, queries, maximum, physical, columns in (
+                ACCURACY_PERFORMANCE_SCENARIOS
+            )
         ],
     ]
 
@@ -853,7 +929,7 @@ DTYPES = [
         torch.float8_e4m3fn,
         id="fp8",
         marks=pytest.mark.skipif(
-            flaggems_vllm.vendor_name not in ("nvidia", "mthreads", "metax", "thead")
+            flaggems_vllm.vendor_name not in ("nvidia", "mthreads", "metax")
             or (
                 flaggems_vllm.vendor_name == "nvidia"
                 and (

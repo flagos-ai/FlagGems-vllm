@@ -24,7 +24,6 @@ import triton.language as tl
 from flaggems_vllm.ops.lightning_attention import (
     _HISTORY_BLOCK,
     _final_snapshot,
-    _launch_decode,
     _prepare_prefix,
 )
 
@@ -370,40 +369,3 @@ def lightning_attention(q, k, v, ed, block_size=256, kv_history=None):
             num_warps=4,
         )
     return out, history
-
-
-def lightning_attention_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_SIZE=32):
-    """Update one distinct cache slot per live row and return [B,H*D] output.
-
-    Slots outside the cache range produce zero output and skip the update.
-    The caller must supply a writable cache with non-overlapping elements.
-    """
-    logger.debug("GEMS_THEAD LIGHTNING_ATTENTION_DECODE")
-    _check_qkv(q, k, v, slope_rate)
-    b, h, t, d = q.shape
-    if t != 1 or v.shape != q.shape:
-        raise ValueError("expected Q, K and V [B,H,1,D] for decode")
-    if (
-        kv_caches.ndim != 4
-        or kv_caches.shape[1:] != (h, d, d)
-        or kv_caches.device != q.device
-        or kv_caches.dtype not in _STATE_DTYPES
-    ):
-        raise ValueError("expected FP32 or BF16 cache [slots,H,D,D] on the same PPU")
-    if any(
-        size > 1 and stride == 0
-        for size, stride in zip(kv_caches.shape, kv_caches.stride())
-    ):
-        raise ValueError("cache must not be broadcast")
-    if (
-        slot_idx.shape != (b,)
-        or slot_idx.device != q.device
-        or slot_idx.dtype not in (torch.int32, torch.int64)
-    ):
-        raise ValueError("expected one integer slot per batch row on the same PPU")
-    if BLOCK_SIZE <= 0 or BLOCK_SIZE > d or BLOCK_SIZE & (BLOCK_SIZE - 1):
-        raise ValueError("BLOCK_SIZE must be a power of two within the head dimension")
-
-    width = min(BLOCK_SIZE, 16 if b * h < 64 else 32)
-    with _device_guard(q.device):
-        return _launch_decode(q, k, v, kv_caches, slope_rate, slot_idx, width, 4)

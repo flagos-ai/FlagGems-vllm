@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Hopper TLE kernels for MiniMax Lightning Attention (prefill and decode).
+"""Hopper TLE kernels for MiniMax Lightning Attention prefill.
 
 Prefill decomposes causal linear attention with exponential decay into:
 1. Per-chunk state summaries via TF32 WGMMA / warp MMA (_chunk_summary).
@@ -23,13 +23,8 @@ Prefill decomposes causal linear attention with exponential decay into:
 Single-chunk prefixes (num_chunks == 1) fuse summary and output into one launch;
 T <= 1 uses a direct single-step kernel (_prefix_tiny_kernel).
 
-Decode updates active [slots, H, D, D] cache rows in-place using TLE
-BlockEncoding layouts matched to cache strides and SM wave occupancy.
-
-Autotune exemption: prefill orchestrates a multi-kernel pipeline and decode
-mutates persistent KV caches in-place (~2-5 us per call). Host dispatch derives
-tile and wave geometry directly from Hopper hardware properties without online
-autotuning.
+Autotune exemption: the prefill pipeline chooses tile and wave geometry for
+multiple kernels together using Hopper hardware properties.
 """
 
 from __future__ import annotations
@@ -45,10 +40,8 @@ import triton.language as tl
 from flaggems_vllm.ops.lightning_attention import (
     _chunk_summary,
     _final_snapshot,
-    _launch_decode,
     _prepare_prefix,
     _scan_chunks,
-    _validate_decode,
     _validate_prefix,
 )
 
@@ -71,16 +64,6 @@ _SCAN_TILE_D = 16
 _SCAN_TILE_V = 32
 _SCAN_WINDOW = 16
 _EMPIRICAL_SCAN_CHUNKS = 3 * _SCAN_WINDOW
-
-# TLE register/thread layouts for [D, BV] state tiles:
-# - _SMALL_LAYOUT:      1 warp,  [4, 8] threads x [1, 2] elems -> [4, 16] per step
-# - _NARROW_LAYOUT:     2 warps, [4, 8] threads x [1, 2] elems -> [8, 16] per step
-# - _WIDE_LAYOUT:       4 warps, [4, 8] threads x [1, 4] elems -> [16, 32] per step
-# - _TRANSPOSED_LAYOUT: 1 warp, [16, 2] threads x [2, 1] elems -> [32, 2] (D-contiguous)
-_SMALL_LAYOUT = tle.gpu.BlockEncoding([1, 2], [4, 8], [1, 1], [1, 0])
-_NARROW_LAYOUT = tle.gpu.BlockEncoding([1, 2], [4, 8], [2, 1], [1, 0])
-_WIDE_LAYOUT = tle.gpu.BlockEncoding([1, 4], [4, 8], [4, 1], [1, 0])
-_TRANSPOSED_LAYOUT = tle.gpu.BlockEncoding([2, 1], [16, 2], [1, 1], [0, 1])
 
 
 @lru_cache(maxsize=8)
@@ -374,35 +357,6 @@ def _select_prefix_plan(
     return chunk_size, value_tile, num_warps, overlap_q, scan_width
 
 
-def _select_decode_plan(
-    b: int,
-    h: int,
-    d: int,
-    kv_caches: torch.Tensor,
-    block_size: int,
-    device: torch.device,
-) -> tuple[int, int, tle.gpu.BlockEncoding]:
-    num_sms, _ = _device_arch(device)
-    bh = b * h
-
-    # Align thread layout with the contiguous axis of the [slots, H, D, D] cache.
-    if kv_caches.stride(2) == 1:
-        return min(block_size, 8 if d == 64 else 4), 1, _TRANSPOSED_LAYOUT
-    if kv_caches.stride(3) != 1:
-        return min(block_size, 16), 2, _NARROW_LAYOUT
-    if d == 64:
-        return min(block_size, 32), 1, _SMALL_LAYOUT
-
-    # D == 128 contiguous row-major state:
-    # _WIDE_LAYOUT spans 8 threads x 4 contiguous cols = 32 cols per warp row (64B
-    # BF16 / 128B FP32 coalesced sectors). When wide tiles launch < 0.5 SM wave (or
-    # caller requests block_size < 32), split to 16-col 2-warp CTAs to fill SMs.
-    wide_tile = min(block_size, 64)
-    if wide_tile < 32 or 2 * bh * triton.cdiv(d, wide_tile) < num_sms:
-        return min(block_size, 16), 2, _NARROW_LAYOUT
-    return wide_tile, 4, _WIDE_LAYOUT
-
-
 def lightning_attention(q, k, v, ed, block_size=256, kv_history=None):
     """Compute [B, H, T, E] Lightning Attention output and FP32 256-token states."""
     logger.debug("GEMS_NVIDIA_HOPPER LIGHTNING_ATTENTION")
@@ -504,33 +458,3 @@ def lightning_attention(q, k, v, ed, block_size=256, kv_history=None):
             num_warps=num_warps,
         )
     return y, hist
-
-
-def lightning_attention_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_SIZE=32):
-    """Update active [slots, H, D, D] cache slots in-place and return [B, H * D]."""
-    logger.debug("GEMS_NVIDIA_HOPPER LIGHTNING_ATTENTION_DECODE")
-    _validate_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_SIZE, "cuda")
-    b, h, _, d = q.shape
-    if BLOCK_SIZE & (BLOCK_SIZE - 1):
-        raise ValueError("BLOCK_SIZE must be a power of two")
-    if d not in (64, 128):
-        raise NotImplementedError(
-            f"Hopper Lightning Attention supports head dim 64 or 128, got {d}"
-        )
-
-    tile, num_warps, layout = _select_decode_plan(
-        b, h, d, kv_caches, BLOCK_SIZE, q.device
-    )
-    with torch.cuda.device(q.device):
-        return _launch_decode(
-            q,
-            k,
-            v,
-            kv_caches,
-            slope_rate,
-            slot_idx,
-            tile,
-            num_warps,
-            layout,
-            tle.gpu.set_layout,
-        )

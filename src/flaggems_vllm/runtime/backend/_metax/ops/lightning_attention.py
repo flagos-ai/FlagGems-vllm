@@ -16,8 +16,7 @@
 
 Prefill splits the head dimension to limit shared memory per projection.
 The summary, carry scan and projection share one chunk schedule. Select the
-tiles offline since tuning these stages independently changes the workspace
-and repeated decode trials would update the same cache multiple times.
+tiles offline since tuning these stages independently changes the workspace.
 """
 
 import logging
@@ -29,10 +28,8 @@ import triton.language as tl
 from flaggems_vllm.ops.lightning_attention import (
     _chunk_summary,
     _final_snapshot,
-    _launch_decode,
     _prepare_prefix,
     _scan_chunks,
-    _validate_decode,
     _validate_prefix,
 )
 
@@ -221,27 +218,3 @@ def lightning_attention(q, k, v, ed, block_size=256, kv_history=None):
             num_stages=1,
         )
     return y, hist
-
-
-def lightning_attention_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_SIZE=32):
-    """Update active slots in place and return contiguous [B, H * D] output."""
-    logger.debug("GEMS_METAX LIGHTNING_ATTENTION_DECODE")
-    _validate_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_SIZE, "cuda")
-    b, h, _, d = q.shape
-    if BLOCK_SIZE & (BLOCK_SIZE - 1):
-        raise ValueError("BLOCK_SIZE must be a power of two")
-    if d not in (64, 128):
-        raise NotImplementedError(
-            f"MetaX Lightning Attention supports head dim 64 or 128, got {d}"
-        )
-
-    # A single wave handles short batches. With four or more waves of
-    # 64-column CTAs, pair adjacent 32-column tiles for full cache lines.
-    sms = torch.cuda.get_device_properties(q.device).multi_processor_count
-    if d == 128 and BLOCK_SIZE >= 32 and b * h * (d // 64) >= 4 * sms:
-        tile, num_warps = 64, 4
-    else:
-        tile = min(BLOCK_SIZE, 16 if b * h * (d // 32) < sms else 32)
-        num_warps = 1
-    with torch.cuda.device(q.device):
-        return _launch_decode(q, k, v, kv_caches, slope_rate, slot_idx, tile, num_warps)

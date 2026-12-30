@@ -440,6 +440,7 @@ def _process_histogram_step(
     VEC: tl.constexpr,
     THRESHOLD_SCAN_SIZE: tl.constexpr,
     FIRST_STEP_DROP_BITS: tl.constexpr,
+    HIST_VEC: tl.constexpr = 0,
 ):
     RADIX11_SIZE: tl.constexpr = 2048
     RADIX11_MASK: tl.constexpr = 0x7FF
@@ -449,6 +450,9 @@ def _process_histogram_step(
     lane = tl.arange(0, BLOCK_SIZE)
     scan_lane = tl.arange(0, THRESHOLD_SCAN_SIZE)
     scan_zeros = tl.zeros([THRESHOLD_SCAN_SIZE], dtype=tl.int32)
+    HIST_VEC_SIZE: tl.constexpr = VEC if HIST_VEC == 0 else HIST_VEC
+    hist_vec = tl.arange(0, HIST_VEC_SIZE)
+    hist_ones_vec_2d = tl.full([BLOCK_SIZE, HIST_VEC_SIZE], 1, tl.int32)
     vec = tl.arange(0, VEC)
     ones = tl.full([BLOCK_SIZE], 1, tl.int32)
     ones_vec_2d = tl.full([BLOCK_SIZE, VEC], 1, tl.int32)
@@ -464,9 +468,13 @@ def _process_histogram_step(
             else RADIX11_SIZE // THRESHOLD_SCAN_SIZE
         )
     )
-    for clear_round in tl.static_range(0, threshold_rounds):
-        clear_bins = clear_round * THRESHOLD_SCAN_SIZE + scan_lane
-        tl.store(s_histogram_ptr + clear_bins, 0)
+    if THRESHOLD_SCAN_SIZE != BLOCK_SIZE:
+        all_bins = tl.arange(0, RADIX11_SIZE)
+        tl.store(s_histogram_ptr + all_bins, 0)
+    else:
+        for clear_round in tl.static_range(0, threshold_rounds):
+            clear_bins = clear_round * THRESHOLD_SCAN_SIZE + scan_lane
+            tl.store(s_histogram_ptr + clear_bins, 0)
     tl.debug_barrier()
 
     if STEP == 2:
@@ -476,23 +484,23 @@ def _process_histogram_step(
 
     if assume_aligned:
         n_tiles = tl.cdiv(vocab_size, BLOCK_SIZE)
-        n_vec_full = vocab_size // (BLOCK_SIZE * VEC)
-        rem_tiles = (vocab_size - n_vec_full * BLOCK_SIZE * VEC) // BLOCK_SIZE
+        n_vec_full = vocab_size // (BLOCK_SIZE * HIST_VEC_SIZE)
+        rem_tiles = (vocab_size - n_vec_full * BLOCK_SIZE * HIST_VEC_SIZE) // BLOCK_SIZE
         for t in tl.range(0, n_vec_full):
-            base = t * BLOCK_SIZE * VEC + lane * VEC
-            offs = base[:, None] + vec[None, :]
+            base = t * BLOCK_SIZE * HIST_VEC_SIZE + lane * HIST_VEC_SIZE
+            offs = base[:, None] + hist_vec[None, :]
             x_vec = tl.load(logits_ptr + offs)
             _distribute_to_bins(
                 x_vec,
                 True,
-                ones_vec_2d,
+                hist_ones_vec_2d,
                 logit_pattern,
                 s_histogram_ptr,
                 STEP=STEP,
                 FIRST_STEP_DROP_BITS=FIRST_STEP_DROP_BITS,
             )
         for t in tl.range(0, rem_tiles):
-            offs = (n_vec_full * VEC + t) * BLOCK_SIZE + lane
+            offs = (n_vec_full * HIST_VEC_SIZE + t) * BLOCK_SIZE + lane
             x = tl.load(logits_ptr + offs)
             _distribute_to_bins(
                 x,
@@ -503,27 +511,32 @@ def _process_histogram_step(
                 STEP=STEP,
                 FIRST_STEP_DROP_BITS=FIRST_STEP_DROP_BITS,
             )
-    elif stride1 == 1:
-        aligned_row_ptr = tl.multiple_of(logits_ptr + row_start + skip_elems, VEC * 4)
+    elif (stride1 == 1) & (
+        (HIST_VEC_SIZE == VEC) | (((row_start + skip_elems) % HIST_VEC_SIZE) == 0)
+    ):
+        aligned_row_ptr = tl.multiple_of(
+            logits_ptr + row_start + skip_elems,
+            HIST_VEC_SIZE * 4,
+        )
         row_len = row_end - row_start - skip_elems
-        n_vec_full = row_len // (BLOCK_SIZE * VEC)
-        rem_tiles = (row_len - n_vec_full * BLOCK_SIZE * VEC) // BLOCK_SIZE
+        n_vec_full = row_len // (BLOCK_SIZE * HIST_VEC_SIZE)
+        rem_tiles = (row_len - n_vec_full * BLOCK_SIZE * HIST_VEC_SIZE) // BLOCK_SIZE
         rem_elems = row_len % BLOCK_SIZE
         for t in tl.range(0, n_vec_full):
-            base = t * BLOCK_SIZE * VEC + lane * VEC
-            offs = base[:, None] + vec[None, :]
+            base = t * BLOCK_SIZE * HIST_VEC_SIZE + lane * HIST_VEC_SIZE
+            offs = base[:, None] + hist_vec[None, :]
             x_vec = tl.load(aligned_row_ptr + offs)
             _distribute_to_bins(
                 x_vec,
                 True,
-                ones_vec_2d,
+                hist_ones_vec_2d,
                 logit_pattern,
                 s_histogram_ptr,
                 STEP=STEP,
                 FIRST_STEP_DROP_BITS=FIRST_STEP_DROP_BITS,
             )
         for t in tl.range(0, rem_tiles):
-            offs = (n_vec_full * VEC + t) * BLOCK_SIZE + lane
+            offs = (n_vec_full * HIST_VEC_SIZE + t) * BLOCK_SIZE + lane
             x = tl.load(aligned_row_ptr + offs)
             _distribute_to_bins(
                 x,
@@ -550,7 +563,7 @@ def _process_histogram_step(
                 FIRST_STEP_DROP_BITS=FIRST_STEP_DROP_BITS,
             )
         if rem_elems > 0:
-            offs = (n_vec_full * VEC + rem_tiles) * BLOCK_SIZE + lane
+            offs = (n_vec_full * HIST_VEC_SIZE + rem_tiles) * BLOCK_SIZE + lane
             in_range = lane < rem_elems
             x = tl.load(aligned_row_ptr + offs, mask=in_range, other=float("-inf"))
             _distribute_to_bins(
@@ -569,7 +582,7 @@ def _process_histogram_step(
             offs = t * BLOCK_SIZE + lane
             in_range = offs < row_len
             x = tl.load(
-                logits_ptr + row_start + offs * stride1,
+                logits_ptr + (row_start + offs) * stride1,
                 mask=in_range,
                 other=float("-inf"),
             )
@@ -812,7 +825,7 @@ def _process_histogram_step(
             offs = t * BLOCK_SIZE + lane
             in_range = offs < row_len
             x = tl.load(
-                logits_ptr + row_start + offs * stride1,
+                logits_ptr + (row_start + offs) * stride1,
                 mask=in_range,
                 other=float("-inf"),
             )
@@ -1078,6 +1091,7 @@ def _top_k_per_row_job(
     FINAL_SELECT_MODE: tl.constexpr = FINAL_SELECT_RADIX,
     THRESHOLD_SCAN_SIZE: tl.constexpr = 0,
     FIRST_STEP_DROP_BITS: tl.constexpr = 5,
+    HIST_VEC: tl.constexpr = 0,
 ):
     assume_aligned = (
         (row_start == 0)
@@ -1162,6 +1176,7 @@ def _top_k_per_row_job(
                     BLOCK_SIZE if THRESHOLD_SCAN_SIZE == 0 else THRESHOLD_SCAN_SIZE
                 ),
                 FIRST_STEP_DROP_BITS=FIRST_STEP_DROP_BITS,
+                HIST_VEC=HIST_VEC,
             )
 
     if not continue_to_next_step:
@@ -1260,6 +1275,7 @@ def tle_top_k_per_row_prefill(
     FINAL_SELECT_MODE: tl.constexpr = FINAL_SELECT_RADIX,
     THRESHOLD_SCAN_SIZE: tl.constexpr = 0,
     FIRST_STEP_DROP_BITS: tl.constexpr = 5,
+    HIST_VEC: tl.constexpr = 0,
 ):
     NUM_BINS: tl.constexpr = 2048
 
@@ -1361,6 +1377,7 @@ def tle_top_k_per_row_prefill(
             BLOCK_SIZE if THRESHOLD_SCAN_SIZE == 0 else THRESHOLD_SCAN_SIZE
         ),
         FIRST_STEP_DROP_BITS=FIRST_STEP_DROP_BITS,
+        HIST_VEC=HIST_VEC,
     )
 
 
@@ -1385,6 +1402,7 @@ def non_tle_top_k_per_row_prefill(
     ROW_OFFSET: tl.constexpr,
     VEC: tl.constexpr,
     FINAL_SELECT_MODE: tl.constexpr = FINAL_SELECT_RADIX,
+    MASK_NEGATIVE_INFINITY: tl.constexpr = False,
 ):
     NUM_BINS: tl.constexpr = 2048
     row_id = tl.program_id(0) + ROW_OFFSET
@@ -1432,7 +1450,26 @@ def non_tle_top_k_per_row_prefill(
         FINAL_SELECT_MODE=FINAL_SELECT_MODE,
         THRESHOLD_SCAN_SIZE=BLOCK_SIZE,
         FIRST_STEP_DROP_BITS=5,
+        HIST_VEC=0,
     )
+
+    if MASK_NEGATIVE_INFINITY:
+        # The selector writes one row per CTA, including short and empty rows.
+        tl.debug_barrier()
+        lanes = tl.arange(0, BLOCK_SIZE)
+        for begin in tl.range(0, TOPK, BLOCK_SIZE):
+            positions = begin + lanes
+            index = tl.load(
+                out_indices_ptr + positions, mask=positions < TOPK, other=-1
+            )
+            valid = (index >= 0) & (index < row_end - row_start)
+            absolute = row_start.to(tl.int64) + index
+            score = tl.load(logits_ptr + absolute * stride1, mask=valid, other=0.0)
+            tl.store(
+                out_indices_ptr + positions,
+                -1,
+                mask=valid & (score == -float("inf")),
+            )
 
 
 @triton.jit
@@ -1467,6 +1504,7 @@ def _sampled_top_k_long(
     TARGET_RANK: tl.constexpr,
     TILED_SAMPLE: tl.constexpr,
     READ_BACK_CANDIDATE_VALUES: tl.constexpr,
+    DIRECT_GLOBAL_OUTPUT: tl.constexpr,
 ):
     """Long-row body of the shared sampled-threshold Top-K route.
 
@@ -1498,8 +1536,9 @@ def _sampled_top_k_long(
         scope=tle.gpu.smem,
         nv_mma_shared_layout=False,
     )
+    OUT_ITEMS: tl.constexpr = 1 if DIRECT_GLOBAL_OUTPUT else TOPKP
     out_smem = tle.gpu.alloc(
-        [TOPKP],
+        [OUT_ITEMS],
         dtype=tl.int32,
         layout=None,
         scope=tle.gpu.smem,
@@ -1739,35 +1778,52 @@ def _sampled_top_k_long(
             tl.store(cand_val_ptr + pos, candidate_val, mask=valid)
         tl.debug_barrier()
 
-    _final_select_radix(
-        cand_idx_ptr,
-        cand_val_ptr,
-        count_ptr,
-        found_ptr,
-        out_smem_ptr,
-        None,
-        TOPK=TOPK,
-        BLOCK_SIZE=BLOCK,
-        MULTIPLE_BLOCKS_PER_ROW=False,
-        NUM_FINAL_ITEMS=CAP,
-    )
+    if DIRECT_GLOBAL_OUTPUT:
+        _final_select_radix(
+            cand_idx_ptr,
+            cand_val_ptr,
+            count_ptr,
+            found_ptr,
+            out_ptr,
+            None,
+            TOPK=TOPK,
+            BLOCK_SIZE=BLOCK,
+            MULTIPLE_BLOCKS_PER_ROW=False,
+            NUM_FINAL_ITEMS=CAP,
+        )
+    else:
+        _final_select_radix(
+            cand_idx_ptr,
+            cand_val_ptr,
+            count_ptr,
+            found_ptr,
+            out_smem_ptr,
+            None,
+            TOPK=TOPK,
+            BLOCK_SIZE=BLOCK,
+            MULTIPLE_BLOCKS_PER_ROW=False,
+            NUM_FINAL_ITEMS=CAP,
+        )
     tl.debug_barrier()
 
-    n_have = tl.minimum(tl.load(count_ptr), TOPK)
-    for z in tl.range(0, TOPK, BLOCK):
-        out_pos = z + lane
-        mask = out_pos < TOPK
-        value = tl.load(
-            out_smem_ptr + out_pos,
-            mask=mask & (out_pos < n_have),
-            other=-1,
-        )
-        tl.store(out_ptr + out_pos, value, mask=mask)
+    if not DIRECT_GLOBAL_OUTPUT:
+        n_have = tl.minimum(tl.load(count_ptr), TOPK)
+        for z in tl.range(0, TOPK, BLOCK):
+            out_pos = z + lane
+            mask = out_pos < TOPK
+            value = tl.load(
+                out_smem_ptr + out_pos,
+                mask=mask & (out_pos < n_have),
+                other=-1,
+            )
+            tl.store(out_ptr + out_pos, value, mask=mask)
 
 
 # MThreads compiles the long-row body more efficiently as a separate function.
 # Keep the default helper inlinable; only MThreads forces the outlined call.
-_sampled_top_k_long_outlined = triton.jit(_sampled_top_k_long.fn, noinline=True)
+_sampled_top_k_long_outlined = _sampled_top_k_long
+if runtime.device.name == "musa":
+    _sampled_top_k_long_outlined = triton.jit(_sampled_top_k_long.fn, noinline=True)
 
 
 @triton.jit
@@ -1796,6 +1852,7 @@ def _sampled_top_k_per_row_kernel(
     TILED_SAMPLE: tl.constexpr,
     OUTLINE_LONG: tl.constexpr,
     READ_BACK_CANDIDATE_VALUES: tl.constexpr,
+    DIRECT_GLOBAL_OUTPUT: tl.constexpr,
 ):
     row_id = tl.program_id(0)
     if DECODE:
@@ -1841,6 +1898,7 @@ def _sampled_top_k_per_row_kernel(
             TARGET_RANK=TARGET_RANK,
             TILED_SAMPLE=TILED_SAMPLE,
             READ_BACK_CANDIDATE_VALUES=READ_BACK_CANDIDATE_VALUES,
+            DIRECT_GLOBAL_OUTPUT=DIRECT_GLOBAL_OUTPUT,
         )
     else:
         _sampled_top_k_long(
@@ -1865,6 +1923,7 @@ def _sampled_top_k_per_row_kernel(
             TARGET_RANK=TARGET_RANK,
             TILED_SAMPLE=TILED_SAMPLE,
             READ_BACK_CANDIDATE_VALUES=READ_BACK_CANDIDATE_VALUES,
+            DIRECT_GLOBAL_OUTPUT=DIRECT_GLOBAL_OUTPUT,
         )
 
 
@@ -1884,6 +1943,8 @@ def top_k_per_row_sampled(
     outline_long_path=False,
     enable_llc_opt=False,
     read_back_candidate_values=False,
+    direct_global_output=False,
+    target_rank=None,
 ):
     """Launch the shared sampled-threshold Top-K route."""
     if not HAS_TLE:
@@ -1904,6 +1965,9 @@ def top_k_per_row_sampled(
     cap = candidate_capacity(policy, top_k) if capacity is None else capacity
     block = NUM_THREADS_PER_BLOCK if block_size is None else block_size
     warps = _num_warps(block) if num_warps is None else num_warps
+    target_rank = (
+        sampling_target_rank(policy, top_k) if target_rank is None else target_rank
+    )
     llc_options = {}
     if enable_llc_opt:
         llc_options["enable_llc_opt"] = True
@@ -1927,11 +1991,12 @@ def top_k_per_row_sampled(
         KEY_DROP_BITS=policy.key_drop_bits,
         LOW_WATERMARK_NUM=policy.low_watermark_num,
         LOW_WATERMARK_DEN=policy.low_watermark_den,
-        TARGET_RANK=sampling_target_rank(policy, top_k),
+        TARGET_RANK=target_rank,
         DECODE=decode,
         TILED_SAMPLE=policy.tiled_sample,
         OUTLINE_LONG=outline_long_path,
         READ_BACK_CANDIDATE_VALUES=read_back_candidate_values,
+        DIRECT_GLOBAL_OUTPUT=direct_global_output,
         num_warps=warps,
         **llc_options,
     )
@@ -1951,6 +2016,7 @@ def top_k_per_row_prefill(
     many_rows_block_size=None,
     num_final_items=None,
     final_select_mode=None,
+    mask_negative_infinity=False,
 ):
     """Top-K per row for prefill phase of DeepSeek V4 sparse attention.
 
@@ -1967,6 +2033,8 @@ def top_k_per_row_prefill(
         stride0: logits.stride(0), typically == vocab_size for contiguous tensor.
         stride1: logits.stride(1), typically == 1 for contiguous tensor.
         top_k: number of top elements per row.
+        mask_negative_infinity: On the generic and MetaX paths, use the non-TLE
+            selector and replace selected -inf indices with -1 for sparse attention.
     """
     logger.debug("GEMS TOP_K_PER_ROW_PREFILL")
 
@@ -1976,7 +2044,7 @@ def top_k_per_row_prefill(
     final_select_mode = (
         FINAL_SELECT_RADIX if final_select_mode is None else final_select_mode
     )
-    if HAS_TLE:
+    if HAS_TLE and not mask_negative_infinity:
         topkp = triton.next_power_of_2(top_k)
         vec = _prefill_vec()
         block_size, num_warps = _prefill_launch_config(
@@ -2068,5 +2136,6 @@ def top_k_per_row_prefill(
             ROW_OFFSET=0,
             VEC=vec,
             FINAL_SELECT_MODE=final_select_mode,
+            MASK_NEGATIVE_INFINITY=mask_negative_infinity,
             num_warps=_num_warps(block_size),
         )

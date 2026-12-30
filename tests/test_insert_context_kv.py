@@ -211,10 +211,13 @@ def _reference(case, initial=None):
 
 
 def _bytes(tensor):
+    # Ascend ViewCopy cannot transfer a strided FP8 cache. Preserve its raw bits.
+    if tensor.dtype == torch.float8_e4m3fn:
+        tensor = tensor.view(torch.uint8)
     return tensor.detach().cpu().contiguous().view(torch.uint8).clone()
 
 
-def _run_and_check(actual, expected):
+def _run_and_check(actual, expected, *, op=None):
     inputs = {
         name: _bytes(getattr(actual, name))
         for name in ("kv", "positions", "slots", "table", "kv_scale", "q_scale_inv")
@@ -225,9 +228,9 @@ def _run_and_check(actual, expected):
     storage_pointer = cache.untyped_storage().data_ptr()
     layout = (cache.shape, cache.stride(), cache.storage_offset())
     dtype = cache.dtype
-    result = flaggems_vllm.insert_context_kv(
-        actual.attn, actual.kv, actual.positions, actual.slots
-    )
+    if op is None:
+        op = flaggems_vllm.insert_context_kv
+    result = op(actual.attn, actual.kv, actual.positions, actual.slots)
     assert result is None
     assert actual.attn.swa_cache_layer.kv_cache is cache
     assert cache.data_ptr() == pointer
@@ -336,14 +339,12 @@ def test_insert_context_kv_empty_is_noop(cache_format, monkeypatch):
 def test_insert_context_kv_public_dispatch(cache_format, vendor, monkeypatch):
     actual = _to_device(_make_case(cache_format, 3, 16, 8, "none"), "cpu")
     calls = []
-    allocations = []
     expected_dtype = actual.cache.dtype
     if cache_format == "fp8" and vendor in {"hygon", "metax", "thead", "ascend"}:
         expected_dtype = torch.uint8
 
-    def zeros(shape, *, dtype, device):
-        allocations.append((tuple(shape), dtype, device))
-        return torch.zeros(shape, dtype=dtype, device=device)
+    def zeros(*args, **kwargs):
+        pytest.fail("KV insertion must not zero-fill discarded queries")
 
     def unexpected(*args, **kwargs):
         pytest.fail("called a fused operator for the wrong cache format")
@@ -352,15 +353,15 @@ def test_insert_context_kv_public_dispatch(cache_format, vendor, monkeypatch):
         calls.append(args)
         assert not kwargs
         q, kv = args[:2]
-        assert q.shape == (3, 8, HEAD_DIM)
+        assert q.shape == (3, 0, HEAD_DIM)
         assert q.dtype == actual.kv.dtype and q.device == actual.kv.device
-        assert torch.count_nonzero(q).item() == 0
+        assert q.untyped_storage().nbytes() == 0
         assert kv is actual.kv
         if cache_format == "fp8":
             q_fp8 = args[2]
             assert q_fp8.shape == q.shape and q_fp8.device == q.device
             assert q_fp8.dtype == expected_dtype
-            assert torch.count_nonzero(q_fp8.view(torch.uint8)).item() == 0
+            assert q_fp8.untyped_storage().nbytes() == 0
             cache, slots, positions, table = args[3:7]
             assert args[7] is actual.kv_scale
             assert args[8] is actual.q_scale_inv
@@ -369,7 +370,7 @@ def test_insert_context_kv_public_dispatch(cache_format, vendor, monkeypatch):
             cache, slots, positions, table = args[2:6]
             tail = (actual.attn.eps, actual.block_size)
             if cache_format == "v4":
-                tail = (actual.attn.padded_heads,) + tail
+                tail = (0,) + tail
             assert args[6:] == tail
         assert slots is actual.slots and positions is actual.positions
         assert table is actual.table
@@ -391,10 +392,12 @@ def test_insert_context_kv_public_dispatch(cache_format, vendor, monkeypatch):
     for name in LEAVES.values():
         monkeypatch.setattr(flaggems_vllm, name, unexpected)
     monkeypatch.setattr(flaggems_vllm, LEAVES[cache_format], leaf)
-    _run_and_check(actual, actual.backing.clone())
+    # This CPU-only wiring test checks the generic wrapper for a simulated vendor.
+    # Device cases above exercise the public, backend-dispatched entry.
+    _run_and_check(
+        actual, actual.backing.clone(), op=flaggems_vllm.ops.insert_context_kv
+    )
     assert len(calls) == 1
-    assert len(allocations) == (2 if cache_format == "fp8" else 1)
-    assert allocations[0] == ((3, 8, HEAD_DIM), torch.bfloat16, torch.device("cpu"))
 
 
 @pytest.mark.insert_context_kv

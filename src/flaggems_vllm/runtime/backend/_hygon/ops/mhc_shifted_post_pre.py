@@ -65,6 +65,7 @@ fallback with the generic operator and runs ``mhc_shifted_post_pre_hygon`` for
 the ``hc == 4`` path.
 """
 
+import logging
 import weakref
 
 import torch
@@ -74,27 +75,15 @@ from triton.runtime import driver
 
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.mhc.mhc_shifted_post_pre import _run_mhc_shifted_post_pre
-from flaggems_vllm.utils import has_triton_tle, libentry, libtuner
+from flaggems_vllm.runtime.backend._hygon.mega.megamhc_shifted._mhc_shared import (
+    _HAS_TLE_GPU,
+    _align_bits,
+    _coeff_epilogue,
+    tle,
+)
+from flaggems_vllm.utils import libentry, libtuner
 
-# The hcu backend whitelists exactly these TLE primitives: cumsum, gpu.alloc,
-# gpu.copy, gpu.local_ptr and extract_tile.  The wide-row norm below uses the
-# shared-memory pair (alloc/local_ptr) to stage the collapsed row across its
-# two passes; everything else stays plain Triton.
-if has_triton_tle(3, 6, 0):
-    try:
-        import triton.experimental.tle.language as tle
-
-        _HAS_TLE_GPU = (
-            hasattr(tle, "gpu")
-            and hasattr(tle.gpu, "alloc")
-            and hasattr(tle.gpu, "local_ptr")
-        )
-    except ImportError:
-        tle = None
-        _HAS_TLE_GPU = False
-else:
-    tle = None
-    _HAS_TLE_GPU = False
+logger = logging.getLogger(__name__)
 
 _FN_PACK_CACHE: dict = {}
 _FN_STRIDE = 32
@@ -362,58 +351,6 @@ def _project_rows(
             ).to(tl.float32)
             comb_acc += tl.sum(comb_t * a[None, :], axis=1)
     return pre_acc, post_acc, tl.reshape(comb_acc, (HC, HC))
-
-
-@triton.jit
-def _coeff_epilogue(
-    pre_proj,
-    post_proj,
-    comb_proj,
-    ssq,
-    token,
-    scale_ptr,
-    base_ptr,
-    pre_out_ptr,
-    post_out_ptr,
-    comb_out_ptr,
-    K,
-    RSUM_EPS: tl.constexpr,
-    HC: tl.constexpr,
-    PRE_EPS: tl.constexpr,
-    SINK_EPS: tl.constexpr,
-    POST_MULT: tl.constexpr,
-    SINK_REPEAT: tl.constexpr,
-):
-    """Turn one token's projection into the three coefficient groups.
-
-    The arithmetic mirrors ``_mhc_shifted_coeff_kernel`` statement for
-    statement; only the source of the raw projection differs.
-    """
-    idx = tl.arange(0, HC)
-    comb_idx = idx[:, None] * HC + idx[None, :]
-    scale_0 = tl.load(scale_ptr + 0)
-    scale_1 = tl.load(scale_ptr + 1)
-    scale_2 = tl.load(scale_ptr + 2)
-    rms_inv = tl.rsqrt(ssq / K + RSUM_EPS)
-
-    pre_logits = pre_proj * rms_inv * scale_0
-    pre_logits += tl.load(base_ptr + idx)
-    tl.store(pre_out_ptr + token * HC + idx, tl.sigmoid(pre_logits) + PRE_EPS)
-
-    post_logits = post_proj * rms_inv
-    post_logits = post_logits * scale_1 + tl.load(base_ptr + HC + idx)
-    tl.store(post_out_ptr + token * HC + idx, tl.sigmoid(post_logits) * POST_MULT)
-
-    comb = comb_proj * rms_inv
-    comb = comb * scale_2 + tl.load(base_ptr + 2 * HC + comb_idx)
-    comb = tl.exp(comb - tl.max(comb, axis=1)[:, None])
-    comb = comb / tl.sum(comb, axis=1)[:, None]
-    comb = comb + SINK_EPS
-    comb = comb / (tl.sum(comb, axis=0)[None, :] + SINK_EPS)
-    for _ in range(SINK_REPEAT - 1):
-        comb = comb / (tl.sum(comb, axis=1)[:, None] + SINK_EPS)
-        comb = comb / (tl.sum(comb, axis=0)[None, :] + SINK_EPS)
-    tl.store(comb_out_ptr + token * HC * HC + comb_idx, comb)
 
 
 @libentry()
@@ -1115,14 +1052,6 @@ def _launch_context():
 
 def _restore_context(aabs):
     triton.knobs.autotuning.adjust_block_size = aabs
-
-
-def _align_bits(tensors):
-    bits = 0
-    for i, tensor in enumerate(tensors):
-        if tensor.data_ptr() % 16 == 0:
-            bits |= 1 << i
-    return bits
 
 
 def _make_template(arg_names, num_args, kwargs, constexprs):
@@ -1860,6 +1789,7 @@ def mhc_shifted_post_pre(
     Shares validation, empty-batch handling and the non-``hc == 4`` generic
     fallback with the generic operator; ``hc == 4`` runs the Hygon boundary.
     """
+    logger.debug("GEMS_HYGON MHC_SHIFTED_POST_PRE")
     return _run_mhc_shifted_post_pre(
         mhc_shifted_post_pre_hygon,
         x,
