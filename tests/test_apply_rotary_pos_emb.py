@@ -45,7 +45,9 @@ def _torch_apply_rotary_pos_emb(
         dtype = x.dtype
         x = x.float()
         if rotary_interleaved:
-            x1, x2 = x[..., ::2], x[..., 1::2]
+            # MetaX can miscompute broadcast products on stride-2 single-head views.
+            x1 = x[..., ::2].contiguous()
+            x2 = x[..., 1::2].contiguous()
         else:
             x1, x2 = x.chunk(2, dim=-1)
 
