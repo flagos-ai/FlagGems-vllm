@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 import gc
 import inspect
 from itertools import groupby
@@ -163,6 +164,15 @@ HAS_REQUIRED_VLLM = (
 )
 
 GROUP_SIZE = 128
+
+if flaggems_vllm.vendor_name == "ascend":
+    from importlib.util import find_spec
+
+    HAS_REQUIRED_VLLM = find_spec("vllm_ascend") is not None
+    SUPPORTED_DEVICE = (
+        flaggems_vllm.fused_marlin_moe is not gems_fused_marlin_moe
+        and HAS_REQUIRED_VLLM
+    )
 
 # -----------------------------------------------------------------------------
 # Hygon path helpers. The Hygon backend consumes plain output-major uint4b8
@@ -731,7 +741,7 @@ def _gems_call(
 @pytest.mark.fused_marlin_moe_w4a16
 @pytest.mark.skipif(
     not SUPPORTED_DEVICE,
-    reason="requires NVIDIA Hopper, Hygon, MetaX, or Moore Threads",
+    reason="requires NVIDIA Hopper, Ascend, Hygon, MetaX, or Moore Threads",
 )
 def test_fused_marlin_moe_w4a16_int4():
     """
@@ -739,6 +749,9 @@ def test_fused_marlin_moe_w4a16_int4():
     (CUDA Marlin) on Hopper, or vs vLLM native BF16 fused_experts on Hygon.
     Both run GPTQ uint4b8 + per-group-128 W4A16 GEMM.
     """
+    if flaggems_vllm.vendor_name == "ascend":
+        AscendMarlinBenchmark(4, QUANT_TYPE_UINT4B8).run()
+        return
     bench = FusedMarlinMoEW4A16INT4Benchmark(
         op_name="fused_marlin_moe_w4a16",
         torch_op=_vllm_baseline,
@@ -747,3 +760,381 @@ def test_fused_marlin_moe_w4a16_int4():
     bench.base_variant = "int4"
     bench.set_gems(_gems_call)
     bench.run()
+
+
+# -----------------------------------------------------------------------------
+# Ascend native single-device vLLM-Ascend MoE baselines for W4A16 & W8A16.
+# -----------------------------------------------------------------------------
+
+
+def _ascend_core_shapes(tokens):
+    # Mixtral-8x7B, DeepSeek-V3 TP8, Qwen3.5-397B, and DeepSeek-V4-Flash.
+    return [
+        (m, *geometry)
+        for geometry in (
+            (8, 4096, 14336, 2),
+            (256, 7168, 2048, 8),
+            (512, 4096, 1024, 10),
+            (256, 4096, 2048, 6),
+        )
+        for m in tokens
+    ]
+
+
+def _ascend_vllm_runtime():
+    from vllm_ascend.ops.fused_moe import moe_mlp
+    from vllm_ascend.ops.fused_moe.token_dispatcher import TokenDispatcherWithAllGather
+    from vllm_ascend.quantization.quant_type import QuantType
+
+    try:
+        from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp
+    except ImportError:
+        apply_moe_mlp = None
+
+    if apply_moe_mlp is not None:
+        from vllm_ascend.ops.fused_moe.dataclass.fused_experts import (
+            build_fused_experts_input,
+        )
+        from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import build_mlp_compute_input
+        from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
+            build_token_dispatch_input,
+        )
+    else:
+        from vllm_ascend.ops.fused_moe.moe_runtime_args import (
+            build_fused_experts_input,
+            build_mlp_compute_input,
+            build_token_dispatch_input,
+        )
+    return (
+        moe_mlp,
+        TokenDispatcherWithAllGather,
+        QuantType,
+        apply_moe_mlp,
+        build_fused_experts_input,
+        build_mlp_compute_input,
+        build_token_dispatch_input,
+    )
+
+
+@functools.lru_cache(maxsize=16)
+def _ascend_dispatcher(experts, topk):
+    from vllm_ascend.utils import enable_custom_op
+
+    _, TokenDispatcherWithAllGather, *_ = _ascend_vllm_runtime()
+    # Register the plugin extension when available. The native 0.32 MoE
+    # also supports the torch_npu kernels when this returns False.
+    enable_custom_op()
+    return TokenDispatcherWithAllGather(
+        num_experts=experts, num_local_experts=experts, top_k=topk
+    )
+
+
+@functools.lru_cache(maxsize=2)
+def _ascend_quant_method(quant_type):
+    from types import SimpleNamespace
+
+    _, _, QuantType, *_ = _ascend_vllm_runtime()
+    # Initialize only the inference hooks used by apply_moe_mlp. The normal
+    # constructors also require a model runner and its global vLLM config.
+    if quant_type == QuantType.W4A16:
+        from vllm_ascend.quantization.methods.wna16.w4a16 import (
+            AscendW4A16FusedMoEMethod,
+        )
+
+        method = object.__new__(AscendW4A16FusedMoEMethod)
+        method.num_bits = 4
+        method.pack_factor = 8
+        method.group_size = 128
+    else:
+        from vllm_ascend.ops.fused_moe.routed_experts import (
+            AscendUnquantizedFusedMoEMethod,
+        )
+
+        method = object.__new__(AscendUnquantizedFusedMoEMethod)
+        method.moe = SimpleNamespace(has_bias=False)
+        method.lora_context = None
+        method._lora_routing = None
+    method.dynamic_eplb = False
+    return method
+
+
+def _ascend_native_moe(
+    x, w1, w2, probabilities, ids, s1=None, s2=None, z1=None, z2=None
+):
+    from types import SimpleNamespace
+
+    (
+        moe_mlp,
+        _,
+        QuantType,
+        apply_moe_mlp,
+        build_fused_experts_input,
+        build_mlp_compute_input,
+        build_token_dispatch_input,
+    ) = _ascend_vllm_runtime()
+    routing = _ascend_dispatcher(w1.shape[0], ids.shape[1])
+    quant_type = QuantType.NONE if s1 is None else QuantType.W4A16
+    kwargs = {}
+    if s1 is not None:
+        kwargs.update(w1_scale=s1, w2_scale=s2, w1_offset=z1, w2_offset=z2)
+    if apply_moe_mlp is not None:
+        kwargs["layer"] = SimpleNamespace(
+            w13_weight=w1,
+            w2_weight=w2,
+            w13_weight_packed=w1,
+            w2_weight_packed=w2,
+            w13_weight_scale=s1,
+            w2_weight_scale=s2,
+            w13_weight_offset=z1,
+            w2_weight_offset=z2,
+        )
+    inputs = build_fused_experts_input(
+        hidden_states=x,
+        topk_weights=probabilities,
+        topk_ids=ids,
+        w1=w1,
+        w2=w2,
+        quant_type=quant_type,
+        dynamic_eplb=False,
+        need_trans=False,
+        **kwargs,
+    )
+    routed = routing.token_dispatch(
+        build_token_dispatch_input(fused_experts_input=inputs)
+    )
+    mlp = build_mlp_compute_input(
+        fused_experts_input=inputs, token_dispatch_output=routed, use_fusion_ops=False
+    )
+    if apply_moe_mlp is not None:
+        projected, _ = apply_moe_mlp(mlp, _ascend_quant_method(quant_type))
+    else:
+        from vllm import forward_context
+
+        # vllm-ascend 0.26 quant_apply_mlp reads fields on the active forward context.
+        prev_context = forward_context._forward_context
+        if prev_context is None:
+            forward_context._forward_context = SimpleNamespace(
+                moe_comm_type=None,
+                mc2_mask=None,
+                padded_num_tokens=None,
+                in_profile_run=False,
+                with_quant=True,
+                flash_comm_v1_enabled=False,
+                in_piecewise_cudagraph=False,
+            )
+        try:
+            projected = moe_mlp.unified_apply_mlp(mlp_compute_input=mlp)
+        finally:
+            if prev_context is None:
+                forward_context._forward_context = None
+        if isinstance(projected, tuple):
+            projected, _ = projected
+    return routing.token_combine(projected, routed.combine_metadata)
+
+
+def _ascend_make_weights(experts, output_size, input_size, dtype, bits):
+    """Prepare candidate and vendor layouts outside the timed call, one expert at a time."""
+    from tests.test_fused_marlin_moe import (
+        _gptq_quantize_uint4b8,
+        _gptq_quantize_uint8b128,
+    )
+
+    device = flaggems_vllm.device
+    codes = torch.empty(
+        (experts, output_size, input_size // (8 // bits)),
+        device=device,
+        dtype=torch.uint8,
+    )
+    scales = torch.empty(
+        (experts, output_size, input_size // 128), device=device, dtype=dtype
+    )
+    if bits == 4:
+        try:
+            from vllm_ascend.quantization.methods.wna16.w4a16 import pack_to_int32
+        except ModuleNotFoundError:
+            from vllm_ascend.quantization.methods.w4a16 import pack_to_int32
+
+        native = torch.empty(
+            (experts, input_size, output_size // 8), device=device, dtype=torch.int32
+        )
+    else:
+        native = torch.empty(
+            (experts, input_size, output_size), device=device, dtype=torch.bfloat16
+        )
+    for expert in range(experts):
+        source = (
+            torch.randn((output_size, input_size), device=device, dtype=dtype) / 10.0
+        )
+        if bits == 4:
+            _, nibbles, scale = _gptq_quantize_uint4b8(source, 128)
+            codes[expert] = nibbles[:, ::2] | (nibbles[:, 1::2] << 4)
+            signed = (nibbles.to(torch.int32) - 8).T.contiguous()
+            native[expert] = pack_to_int32(signed[None])[0]
+        else:
+            ref, codes[expert], scale = _gptq_quantize_uint8b128(source, 128)
+            native[expert].copy_(ref.T)
+        scales[expert] = scale
+    return codes, scales, native
+
+
+class AscendMarlinBenchmark(base.Benchmark):
+    DEFAULT_SHAPE_DESC = "M, E, K, N, topk"
+
+    def __init__(self, bits, quant_type_id):
+        self.bits = bits
+        self.quant_type_id = quant_type_id
+        self.verdicts = []
+        if bits == 4:
+            tokens = (1, 4, 8, 16, 32, 64, 128, 256)
+        else:
+            tokens = (1, 16, 64, 256, 1024, 4096, 16384)
+        super().__init__(
+            f"fused_marlin_moe_w{bits}a16", self.native_apply, dtypes=[torch.bfloat16]
+        )
+        self.base_variant = "int4" if bits == 4 else "bf16"
+        self.DEFAULT_SHAPES = _ascend_core_shapes(tokens)
+        self.set_gems(self.gems_apply)
+
+    def set_shapes(self, shape_file_path=None):
+        from pathlib import Path
+
+        if (
+            shape_file_path
+            and Path(shape_file_path).resolve()
+            != Path(__file__).with_name("core_shapes.yaml").resolve()
+        ):
+            return super().set_shapes(shape_file_path)
+        self.shapes = self.DEFAULT_SHAPES.copy()
+        self.shape_desc = self.DEFAULT_SHAPE_DESC
+
+    def native_apply(
+        self, x, w1, w2, s1, s2, native1, native2, ns1, ns2, probs, ids, *offsets
+    ):
+        if self.bits == 4:
+            return _ascend_native_moe(
+                x, native1, native2, probs, ids, ns1, ns2, *offsets
+            )
+        return _ascend_native_moe(x, native1, native2, probs, ids)
+
+    def gems_apply(
+        self, x, w1, w2, s1, s2, native1, native2, ns1, ns2, probs, ids, *offsets
+    ):
+        return flaggems_vllm.fused_marlin_moe(
+            x, w1, w2, None, None, s1, s2, probs, ids, self.quant_type_id
+        )
+
+    def get_input_iter(self, dtype):
+        from itertools import groupby
+        from operator import itemgetter
+
+        for geometry, cases in groupby(self.shapes, key=itemgetter(1, 2, 3)):
+            if self.bits == 4:
+                yield from self.int4_inputs(cases, geometry, dtype)
+            else:
+                yield from self.int8_inputs(cases, geometry, dtype)
+
+    def verify(self, inputs):
+        import json
+
+        from tests.test_fused_marlin_moe import (
+            _reference_w8a16_grouped,
+            compute_max_diff,
+        )
+
+        x, w1, w2, s1, s2, _, _, _, _, probs, ids, *_ = inputs
+        # Compute FP32 ground truth directly from quantized integer codes and
+        # scales without BF16/FP16 intermediate weight rounding.
+        expected = _reference_w8a16_grouped(
+            x, w1, w2, probs, ids, group128=(self.bits, (s1, s2))
+        )
+        tol = 0.02 if self.bits == 8 else 0.04
+        errors = {}
+        passed = {}
+        for label, op in (
+            ("candidate", self.gems_apply),
+            ("baseline", self.native_apply),
+        ):
+            output = op(*inputs)
+            assert output.shape == x.shape and output.dtype == x.dtype, label
+            err = compute_max_diff(output.float(), expected).item()
+            errors[label] = err
+            passed[label] = bool(torch.isfinite(output).all().item() and err < tol)
+        shape = [
+            x.shape[0],
+            w1.shape[0],
+            x.shape[1],
+            w2.shape[-1] * (8 // self.bits),
+            ids.shape[1],
+        ]
+        verdict = {
+            "bits": self.bits,
+            "shape": shape,
+            "dtype": str(x.dtype),
+            "tol": tol,
+            "candidate_error": round(errors["candidate"], 6),
+            "baseline_error": round(errors["baseline"], 6),
+            "candidate_passed": passed["candidate"],
+            "baseline_passed": passed["baseline"],
+        }
+        self.verdicts.append(verdict)
+        print(f"ASCEND_VERIFY {json.dumps(verdict, sort_keys=True)}", flush=True)
+        assert passed["candidate"], f"candidate failed FP32 check: {verdict}"
+        assert passed["baseline"], f"baseline failed FP32 check: {verdict}"
+
+    def int4_inputs(self, cases, geometry, dtype):
+        device = flaggems_vllm.device
+        e, k, n = geometry
+        torch.manual_seed(0)
+        w1, s1, native1 = _ascend_make_weights(e, 2 * n, k, dtype, 4)
+        w2, s2, native2 = _ascend_make_weights(e, k, n, dtype, 4)
+        ns1, ns2 = (
+            s1.transpose(1, 2).contiguous(),
+            s2.transpose(1, 2).contiguous(),
+        )
+        z1, z2 = torch.zeros_like(ns1), torch.zeros_like(ns2)
+        for m, _, _, _, t in cases:
+            torch.manual_seed(m)
+            x = torch.randn((m, k), device=device, dtype=dtype) / 10.0
+            p, ids = torch.softmax(torch.randn((m, e), device=device), dim=-1).topk(t)
+            # Pre-cast probabilities outside the timed region so candidate and
+            # baseline share identical input tensors and timing boundaries.
+            p = (p / p.sum(dim=-1, keepdim=True)).to(dtype)
+            ids = ids.int()
+            inputs = (x, w1, w2, s1, s2, native1, native2, ns1, ns2, p, ids, z1, z2)
+            self.verify(inputs)
+            yield inputs
+
+    def int8_inputs(self, shapes, geometry, dtype):
+        experts, hidden, intermediate = geometry
+        torch.manual_seed(0)
+        w1, s1, baseline1 = _ascend_make_weights(
+            experts, 2 * intermediate, hidden, dtype, 8
+        )
+        w2, s2, baseline2 = _ascend_make_weights(
+            experts, hidden, intermediate, dtype, 8
+        )
+        for num_tokens, _, _, _, topk in shapes:
+            torch.manual_seed(num_tokens)
+            hidden_states = torch.randn(
+                (num_tokens, hidden), device=flaggems_vllm.device, dtype=dtype
+            )
+            probabilities, ids = torch.randn(
+                (num_tokens, experts), device=flaggems_vllm.device
+            ).topk(topk)
+            probabilities = torch.softmax(probabilities, dim=-1).to(dtype)
+            ids = ids.to(torch.int32)
+            inputs = (
+                hidden_states,
+                w1,
+                w2,
+                s1,
+                s2,
+                baseline1,
+                baseline2,
+                None,
+                None,
+                probabilities,
+                ids,
+            )
+            self.verify(inputs)
+            yield inputs

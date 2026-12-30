@@ -42,10 +42,7 @@ _USE_NATIVE_REFERENCE = gems.vendor_name in ("mthreads", "thead") or (
 )
 _TEST_DEVICE = gems.device
 _device_fn = gems.runtime.torch_device_fn
-pytestmark = [
-    pytest.mark.mamba_mixer2,
-    pytest.mark.usefixtures("require_mamba_mixer2_accelerator"),
-]
+pytestmark = pytest.mark.usefixtures("require_mamba_mixer2_accelerator")
 
 
 def require_modern_vllm():
@@ -100,8 +97,9 @@ def check_modern_native(data, context_entry=False):
         )
 
 
-# optest reads a function marker to set the timeout for the entire accuracy run.
+# optest looks for op_timeout and the operator marker on the same function.
 @pytest.mark.op_timeout(12600)
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize("case", workload.modern_cases(), ids=lambda case: case.name)
 def test_mamba_mixer2_032_shared_case(case):
     """Use the exact performance/collector geometry for native state parity."""
@@ -121,6 +119,7 @@ def test_mamba_mixer2_032_shared_case(case):
     check_modern_native(data)
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("layout", ["DS", "SD"])
 @pytest.mark.parametrize("num_spec", [0, 3])
@@ -157,6 +156,7 @@ def test_mamba_mixer2_032_align_checkpoint(dtype, layout, num_spec):
     check_modern_native(follow)
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize(
     "dtype,layout,window",
     [
@@ -188,6 +188,7 @@ def test_mamba_mixer2_032_replayssm_triton(dtype, layout, window):
         check_modern_native(data, context_entry=True)
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_mamba_mixer2_032_replayssm_mixed_prefill(dtype):
     require_modern_vllm()
@@ -205,6 +206,7 @@ def test_mamba_mixer2_032_replayssm_mixed_prefill(dtype):
     check_modern_native(data, context_entry=True)
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize("layout", ["DS", "SD"])
 def test_mamba_mixer2_032_shared_pages(layout):
     require_modern_vllm()
@@ -234,6 +236,7 @@ def test_mamba_mixer2_032_shared_pages(layout):
     )
 
 
+@pytest.mark.mamba_mixer2
 def test_mamba_mixer2_032_prefill_resets_ring_trackers():
     require_modern_vllm()
     data = _build_inputs(
@@ -340,6 +343,7 @@ if not cfg.QUICK_MODE:
     ]
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize("nd,lengths,dtype,initial", NATIVE_CASES)
 def test_mamba_mixer2_native_matrix(nd, lengths, dtype, initial):
     data = _build_inputs(nd, lengths, dtype=dtype, initial=initial, padding=2)
@@ -365,6 +369,7 @@ def test_mamba_mixer2_native_matrix(nd, lengths, dtype, initial):
     )
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize("nd,lengths", [(1, []), (0, [33, 65]), (3, [17, 65])])
 @pytest.mark.parametrize("dtype", TEST_DTYPES)
 @pytest.mark.parametrize("layout", TEST_LAYOUTS)
@@ -379,6 +384,7 @@ def test_mamba_mixer2_native(nd, lengths, dtype, layout):
     assert_result(data, expected, dtype)
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize("dtype", TEST_DTYPES)
 def test_mamba_mixer2_low_precision_caches_and_optional_bias(dtype):
     for nd, lengths in ((2, []), (0, [17, 65])):
@@ -399,6 +405,7 @@ def test_mamba_mixer2_low_precision_caches_and_optional_bias(dtype):
         assert_result(data, expected, dtype)
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize("width,chunk", [(2, 16), (3, 64), (4, 128), (4, 256)])
 def test_mamba_mixer2_chunk_and_convolution_boundaries(width, chunk):
     data = _build_inputs(
@@ -409,6 +416,7 @@ def test_mamba_mixer2_chunk_and_convolution_boundaries(width, chunk):
     assert_result(data, expected, torch.float32)
 
 
+@pytest.mark.mamba_mixer2
 def test_mamba_mixer2_null_decode_slots():
     data = _build_inputs(3, [])
     data["metadata"].state_indices_tensor_d[0] = 0
@@ -420,6 +428,7 @@ def test_mamba_mixer2_null_decode_slots():
     torch.testing.assert_close(data["output"][:2], before["output"][:2], rtol=0, atol=0)
 
 
+@pytest.mark.mamba_mixer2
 def test_mamba_mixer2_strided_state_indices():
     data = _build_inputs(3, [17, 65], conv_layout="SD")
     for suffix in ("d", "p"):
@@ -437,6 +446,7 @@ def test_mamba_mixer2_strided_state_indices():
     assert_result(data, expected, torch.float32)
 
 
+@pytest.mark.mamba_mixer2
 def test_mamba_mixer2_nonfinite_decode():
     data = _build_inputs(3, [])
     data["projected_states"][:, -4:] = torch.tensor(
@@ -450,6 +460,7 @@ def test_mamba_mixer2_nonfinite_decode():
         )
 
 
+@pytest.mark.mamba_mixer2
 def test_mamba_mixer2_prefill_then_decode():
     data = _build_inputs(0, [17, 65], dtype=torch.float32)
     expected = native_expected(data)
@@ -468,6 +479,7 @@ def test_mamba_mixer2_prefill_then_decode():
         assert_result(next_data, expected, torch.float32)
 
 
+@pytest.mark.mamba_mixer2
 def test_mamba_mixer2_context_entry(monkeypatch):
     data = _build_inputs(2, [17])
     expected = native_expected(data)
@@ -556,6 +568,7 @@ def assert_untouched(data, before):
     )
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize("case", upstream_supported_cases())
 def test_mamba_mixer2_upstream_supported(case, native_mixer):
     """Every supported binding used by the upstream-derived benchmark matrix."""
@@ -634,6 +647,7 @@ def check_prefill_partition(rounds, native_mixer, **parameters):
     assert_result(full, expected, full["output"].dtype)
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize("case,layout", continuous_prefill_cases())
 def test_mamba_mixer2_upstream_continuous_prefill(case, layout, native_mixer):
     dtype, h, p, chunk, rounds = case
@@ -683,6 +697,7 @@ def split_prefill_cases():
     ]
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize("layout,initial,dtype,case", split_prefill_cases())
 def test_mamba_mixer2_prefill_split_equivalence(
     case, dtype, initial, layout, native_mixer
@@ -769,6 +784,7 @@ def convolution_cases():
     return cases
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize("case,layout", convolution_cases())
 def test_mamba_mixer2_upstream_convolution(case, layout):
     name, params = case
@@ -888,6 +904,7 @@ def _speculative_mixed_cases():
                 yield dtype, state, conv, layout, mode, spec
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize(
     "dtype,state_dtype,conv_dtype,layout,cache_mode,num_spec",
     list(_speculative_mixed_cases()),
@@ -923,6 +940,7 @@ def test_mamba_mixer2_speculative_mixed(
     check_extended(data, native_mixer)
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize("cache_mode", ["none", "align"])
 @pytest.mark.parametrize("dtype", TEST_DTYPES)
 @pytest.mark.parametrize("layout", TEST_LAYOUTS)
@@ -976,6 +994,7 @@ def test_mamba_mixer2_speculative_acceptance_rounds(
         previous = data
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize("mode,num_spec", [("none", 3), ("align", 0), ("align", 3)])
 def test_mamba_mixer2_extended_cuda_graph(mode, num_spec, native_mixer):
     data = _build_inputs(
@@ -1008,6 +1027,7 @@ def test_mamba_mixer2_extended_cuda_graph(mode, num_spec, native_mixer):
         assert_result(data, expected, torch.float32)
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize("dtype", TEST_DTYPES)
 @pytest.mark.parametrize("layout", TEST_LAYOUTS)
 @pytest.mark.parametrize("num_spec,mode", [(0, "align"), (3, "align"), (3, "none")])
@@ -1033,6 +1053,7 @@ def test_mamba_mixer2_single_token_with_wide_block_table(
     check_native(data, native_mixer)
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize(
     "size,dtype", [(1, torch.float32), (1, torch.bfloat16), (256, torch.float32)]
 )
@@ -1058,6 +1079,7 @@ def test_mamba_mixer2_extended_dimension_limits(size, dtype, mode, native_mixer)
     check_extended(data, native_mixer)
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize("mode", ["none", "align"])
 def test_mamba_mixer2_empty_speculative_batch(mode):
     data = _build_inputs(
@@ -1092,6 +1114,7 @@ def _shared_paged_cases():
                 yield dtype, state, layout, spec, mode
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize(
     "dtype,state_dtype,layout,num_spec,mode", list(_shared_paged_cases())
 )
@@ -1130,6 +1153,7 @@ def test_mamba_mixer2_shared_paged_cache(
         )
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize("chunk", [8, 256])
 @pytest.mark.parametrize(
     "dtype,initial,mode",
@@ -1218,6 +1242,7 @@ def _large_prefill_cases():
     return cases
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize("p,n,chunk,dtype,initial,mode", _large_prefill_cases())
 def test_mamba_mixer2_large_parameter_prefill(p, n, chunk, dtype, initial, mode):
     # Exercise full and partial chunks, zero-length rows, a misaligned APC
@@ -1263,6 +1288,7 @@ def test_mamba_mixer2_large_parameter_prefill(p, n, chunk, dtype, initial, mode)
         )
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize(
     "p,n,dtype,route,layout",
     (
@@ -1306,6 +1332,7 @@ def test_mamba_mixer2_large_parameter_decode(p, n, dtype, route, layout, native_
     check_extended(data, native_mixer)
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize(
     "dtype", [torch.bfloat16] if cfg.QUICK_MODE else [torch.float32, torch.bfloat16]
 )
@@ -1323,6 +1350,7 @@ def test_mamba_mixer2_large_decode_null_slots(dtype):
     torch.testing.assert_close(data["output"][:2], before["output"][:2], rtol=0, atol=0)
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize(
     "p,n,chunk,dtype",
     # Both states exceed the safe BF16 limit, including in quick mode.
@@ -1397,6 +1425,7 @@ def test_mamba_mixer2_large_prefill_partition(p, n, chunk, dtype):
     assert_result(full, final, dtype)
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize(
     "case", workload.large_parameter_cases(), ids=lambda case: case.name
 )
@@ -1405,6 +1434,7 @@ def test_mamba_mixer2_large_parameter_native(case, native_mixer):
     check_extended(data, native_mixer)
 
 
+@pytest.mark.mamba_mixer2
 @pytest.mark.parametrize("num_spec", [0, 3])
 def test_mamba_mixer2_decode_many_state_tiles(num_spec):
     # More than 32 partial sums exercises the bounded second-stage reduction.
@@ -1426,6 +1456,7 @@ def test_mamba_mixer2_decode_many_state_tiles(num_spec):
     assert_untouched(data, before)
 
 
+@pytest.mark.mamba_mixer2
 def test_mamba_mixer2_large_decode_cuda_graph():
     data = _build_inputs(
         2,
@@ -1459,6 +1490,7 @@ def test_mamba_mixer2_large_decode_cuda_graph():
         assert_untouched(data, before)
 
 
+@pytest.mark.mamba_mixer2
 def test_mamba_mixer2_frozen_workloads_without_checkout(monkeypatch):
     monkeypatch.setenv("MAMBA2_VLLM_SOURCE", "/nonexistent/vllm-checkout")
     workload._fixture.cache_clear()
@@ -1502,6 +1534,7 @@ def test_mamba_mixer2_frozen_workloads_without_checkout(monkeypatch):
     assert_result(data, expected, torch.float32)
 
 
+@pytest.mark.mamba_mixer2
 def test_mamba_mixer2_native_reference_keeps_candidate_empty_rows():
     # Preserve empty candidate rows while filtering the native scheduler rows.
     for chunk in (1, 2, 8):

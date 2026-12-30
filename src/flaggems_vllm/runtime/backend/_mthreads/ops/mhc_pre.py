@@ -82,6 +82,85 @@ def _prune_stage2(configs, named_args, **kwargs):
     return configs
 
 
+@triton.jit
+def _sinkhorn(cmv, norm, Scale, Bias, EPS: tl.constexpr, REPEAT: tl.constexpr):
+    j16 = tl.arange(0, 16)
+    # Reduce comb logits and run the vectorized 4x4 Sinkhorn fixpoint.
+    a = tl.reshape(cmv * norm * tl.load(Scale + 2) + tl.load(Bias + 8 + j16), (4, 4))
+    a = tl.exp(a - tl.max(a, 1)[:, None])
+    # Multiply by reciprocals to reduce division instructions.
+    a = a * (1.0 / tl.sum(a, 1)[:, None]) + EPS
+    a = a * (1.0 / (tl.sum(a, 0)[None, :] + EPS))
+    for _ in range(REPEAT - 1):
+        a = a * (1.0 / tl.sum(a, 1)[:, None]) + EPS
+        a = a * (1.0 / (tl.sum(a, 0)[None, :] + EPS))
+    return a
+
+
+@triton.jit
+def _mix_norm(
+    D,
+    S,
+    X,
+    Scale,
+    Bias,
+    Post,
+    Comb,
+    Out,
+    G,
+    M,
+    PARTS: tl.constexpr,
+    P: tl.constexpr,
+    RMS: tl.constexpr,
+    PRE_EPS: tl.constexpr,
+    EPS: tl.constexpr,
+    MULT: tl.constexpr,
+    REPEAT: tl.constexpr,
+    NORM: tl.constexpr,
+):
+    # Both programs read the packed split-K buffers from the shared projection.
+    t = tl.program_id(0)
+    p = tl.arange(0, P)
+    mask = p < PARTS
+    row = (p * M + t) * 32
+    sq = tl.sum(tl.load(S + p * M + t, mask, 0.0), 0)
+    norm = tl.rsqrt(sq / 14336 + RMS)
+    if tl.program_id(1) == 0:
+        i4 = tl.arange(0, 4)
+        j16 = tl.arange(0, 16)
+        post = (
+            tl.sum(tl.load(D + row[:, None] + 4 + i4[None, :], mask[:, None], 0.0), 0)
+            * norm
+        )
+        cmv = tl.sum(
+            tl.load(D + row[:, None] + 8 + j16[None, :], mask[:, None], 0.0), 0
+        )
+        a = _sinkhorn(cmv, norm, Scale, Bias, EPS, REPEAT)
+        tl.store(
+            Post + t * 4 + i4,
+            tl.sigmoid(post * tl.load(Scale + 1) + tl.load(Bias + 4 + i4)) * MULT,
+        )
+        tl.store(Comb + t * 16 + j16, tl.reshape(a, (16,)))
+    else:
+        # Aggregate all four streams while the other program runs Sinkhorn.
+        i = tl.arange(0, 4096)
+        v = tl.full((4096,), 0, tl.float32)
+        for j in tl.static_range(4):
+            pre = tl.sum(tl.load(D + row + j, mask, 0.0), 0) * norm
+            gate = tl.sigmoid(pre * tl.load(Scale) + tl.load(Bias + j)) + PRE_EPS
+            v += gate * tl.load(X + (t * 4 + j) * 3584 + i, i < 3584, 0.0).to(
+                tl.float32
+            )
+        # Preserve the rounding boundary before RMSNorm.
+        z = v.to(tl.bfloat16).to(tl.float32)
+        w = tl.load(G + i, i < 3584, 0.0).to(tl.float32)
+        tl.store(
+            Out + t * 3584 + i,
+            z * tl.rsqrt(tl.sum(z * z, 0) / 3584 + NORM) * w,
+            i < 3584,
+        )
+
+
 @triton.autotune(
     configs=[
         triton.Config({"BH": bh}, num_warps=w, num_stages=s)
@@ -156,15 +235,7 @@ def _sinkhorn_aggregate_fuse(
         ).to(tl.float32)
         acc = tl.sum(pre_b[:, None] * xv, axis=0)
         tl.store(Out + t * H + hc, acc.to(tl.bfloat16), mask=cmask)
-    # Reduce comb logits and run the vectorized 4x4 Sinkhorn fixpoint.
-    a = tl.reshape(cmv * norm * tl.load(Scale + 2) + tl.load(Bias + 8 + j16), (4, 4))
-    a = tl.exp(a - tl.max(a, 1)[:, None])
-    # Multiply by reciprocals to reduce division instructions.
-    a = a * (1.0 / tl.sum(a, 1)[:, None]) + EPS
-    a = a * (1.0 / (tl.sum(a, 0)[None, :] + EPS))
-    for _ in range(REPEAT - 1):
-        a = a * (1.0 / tl.sum(a, 1)[:, None]) + EPS
-        a = a * (1.0 / (tl.sum(a, 0)[None, :] + EPS))
+    a = _sinkhorn(cmv, norm, Scale, Bias, EPS, REPEAT)
     # Only hidden tile 0 stores the token-local post/comb outputs.
     if tl.program_id(1) == 0:
         tl.store(Post + t * 4 + i4, post_b)
@@ -202,6 +273,8 @@ def mhc_pre_split(
     hc_sinkhorn_eps,
     hc_post_mult_value,
     sinkhorn_repeat,
+    norm_weight=None,
+    norm_eps=0.0,
 ):
     # Split-K packed reader followed by fused Sinkhorn and residual aggregate.
     m, _, h = residual.shape
@@ -249,6 +322,30 @@ def mhc_pre_split(
             mhc_pre_packed_reader_kernel[
                 lambda meta: (triton.cdiv(m, meta["BLOCK_M"]), 1, parts)
             ](x_flat, bt, d_p, s_p, m, k, **reader_kwargs)
+        if norm_weight is not None:
+            _mix_norm[(m, 2)](
+                d_p,
+                s_p,
+                residual,
+                hc_scale,
+                hc_base,
+                post,
+                comb,
+                out,
+                norm_weight,
+                m,
+                parts,
+                p_next,
+                rms_eps,
+                hc_pre_eps,
+                hc_sinkhorn_eps,
+                hc_post_mult_value,
+                sinkhorn_repeat,
+                norm_eps,
+                num_warps=8,
+                num_stages=1,
+            )
+            return post, comb, out
         _sinkhorn_aggregate_fuse[lambda meta: (m, triton.cdiv(h, meta["BH"]))](
             d_p,
             s_p,
