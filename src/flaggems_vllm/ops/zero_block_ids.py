@@ -117,6 +117,84 @@ def _stage_block_ids(block_ids, device):
     return ids.to(device, non_blocking=True)
 
 
+def _prepare_zero_block_ids(
+    seg_addrs,
+    seg_block_strides,
+    seg_page_sizes,
+    block_ids,
+    max_chunks,
+    blk_size,
+):
+    """Validate launch arguments and stage block IDs; return None for no-op."""
+    if seg_addrs.dtype not in (torch.int64, torch.uint64):
+        # Anything narrower truncates store addresses silently.
+        raise ValueError(f"seg_addrs must be int64 or uint64, got {seg_addrs.dtype}")
+    for name, table in (
+        ("seg_block_strides", seg_block_strides),
+        ("seg_page_sizes", seg_page_sizes),
+    ):
+        if (
+            table.dtype.is_floating_point
+            or table.dtype.is_complex
+            or table.dtype == torch.bool
+        ):
+            raise ValueError(f"{name} must be an integer tensor, got {table.dtype}")
+    if (
+        seg_block_strides.device != seg_addrs.device
+        or seg_page_sizes.device != seg_addrs.device
+    ):
+        raise ValueError(
+            "seg_addrs, seg_block_strides and seg_page_sizes must be on the "
+            "same device"
+        )
+    n_segments = seg_addrs.numel()
+    if seg_block_strides.numel() != n_segments or seg_page_sizes.numel() != n_segments:
+        raise ValueError(
+            "seg_addrs, seg_block_strides and seg_page_sizes must have the "
+            f"same length, got {n_segments}, "
+            f"{seg_block_strides.numel()} and {seg_page_sizes.numel()}"
+        )
+    seg_addrs = seg_addrs if seg_addrs.is_contiguous() else seg_addrs.contiguous()
+    seg_block_strides = (
+        seg_block_strides
+        if seg_block_strides.is_contiguous()
+        else seg_block_strides.contiguous()
+    )
+    seg_page_sizes = (
+        seg_page_sizes
+        if seg_page_sizes.is_contiguous()
+        else seg_page_sizes.contiguous()
+    )
+    if (
+        not isinstance(blk_size, int)
+        or isinstance(blk_size, bool)
+        or blk_size <= 0
+        or blk_size & (blk_size - 1)
+    ):
+        raise ValueError(f"blk_size must be a positive power of two, got {blk_size!r}")
+    if (
+        not isinstance(max_chunks, int)
+        or isinstance(max_chunks, bool)
+        or max_chunks < 1
+    ):
+        raise ValueError(f"max_chunks must be a positive int, got {max_chunks!r}")
+
+    if n_segments == 0:
+        return None
+    ids = _stage_block_ids(block_ids, seg_addrs.device)
+    if ids is None or ids.numel() == 0:
+        return None
+    return (
+        seg_addrs,
+        seg_block_strides,
+        seg_page_sizes,
+        n_segments,
+        ids,
+        max_chunks,
+        blk_size,
+    )
+
+
 def zero_block_ids(
     seg_addrs,
     seg_block_strides,
@@ -143,29 +221,25 @@ def zero_block_ids(
     The call returns without launching when there is nothing to clear.
     """
     logger.debug("GEMS ZERO_BLOCK_IDS")
-    if seg_addrs.dtype not in (torch.int64, torch.uint64):
-        # Anything narrower truncates store addresses silently.
-        raise ValueError(f"seg_addrs must be int64 or uint64, got {seg_addrs.dtype}")
-    if (
-        not isinstance(blk_size, int)
-        or isinstance(blk_size, bool)
-        or blk_size <= 0
-        or blk_size & (blk_size - 1)
-    ):
-        raise ValueError(f"blk_size must be a positive power of two, got {blk_size!r}")
-    if (
-        not isinstance(max_chunks, int)
-        or isinstance(max_chunks, bool)
-        or max_chunks < 1
-    ):
-        raise ValueError(f"max_chunks must be a positive int, got {max_chunks!r}")
-
-    n_segments = seg_addrs.numel()
-    if n_segments == 0:
+    prepared = _prepare_zero_block_ids(
+        seg_addrs,
+        seg_block_strides,
+        seg_page_sizes,
+        block_ids,
+        max_chunks,
+        blk_size,
+    )
+    if prepared is None:
         return
-    ids = _stage_block_ids(block_ids, seg_addrs.device)
-    if ids is None or ids.numel() == 0:
-        return
+    (
+        seg_addrs,
+        seg_block_strides,
+        seg_page_sizes,
+        n_segments,
+        ids,
+        max_chunks,
+        blk_size,
+    ) = prepared
 
     _zero_block_ids_kernel[(ids.numel(), n_segments, max_chunks)](
         seg_addrs,

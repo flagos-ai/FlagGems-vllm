@@ -192,7 +192,7 @@ class ZeroBlockIdsBenchmark(base.Benchmark):
     def record_shapes(self, *args, **kwargs):
         binding = self.binding
         block_ids = binding.get("block_ids") or list(range(binding["num_blocks"]))
-        return dict(
+        detail = dict(
             case=binding["case"],
             segments=binding["num_segments"],
             blocks=len(block_ids),
@@ -200,6 +200,9 @@ class ZeroBlockIdsBenchmark(base.Benchmark):
             pad_words=binding.get("pad_words", 0),
             block_ids=block_ids,
         )
+        if conftest.Config.base_data is not None:
+            detail["baseline_key"] = workloads.key_shape(binding)
+        return detail
 
     def _bytes_written(self):
         binding = self.binding
