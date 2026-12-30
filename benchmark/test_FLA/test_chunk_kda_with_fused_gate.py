@@ -251,7 +251,10 @@ class ChunkKDAFusedGateBenchmark(Benchmark):
 
     def set_shapes(self, shape_file_path=None):
         path = Path(shape_file_path or self.DEFAULT_SHAPE_FILES)
-        if path.parent.name in {"_kunlunxin", "_enflame"}:
+        if path.parent.name == "platform_shapes" and path.stem in {
+            "_kunlunxin",
+            "_enflame",
+        }:
             path = Path(self.DEFAULT_SHAPE_FILES)
         super().set_shapes(path)
 

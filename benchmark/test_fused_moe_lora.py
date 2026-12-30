@@ -140,10 +140,10 @@ class FusedMoELoRABenchmark(Benchmark):
             self.DEFAULT_SHAPE_FILES
         )
         if gems.vendor_name == "enflame":
-            # Enflame redirects Config.shape_file to the vendor core_shapes.yaml.
+            # Enflame redirects Config.shape_file to the platform shape override.
             enflame_shapes = (
                 Path(__file__).resolve().parents[1]
-                / "src/flaggems_vllm/runtime/backend/_enflame/core_shapes.yaml"
+                / "benchmark/platform_shapes/_enflame.yaml"
             )
             default_shapes = default_shapes or (
                 Path(shape_file_path).resolve() == enflame_shapes
