@@ -169,11 +169,12 @@ class THeadAttentionImportTest(unittest.TestCase):
         root = BACKEND_ROOT / "_thead"
         prefix = "flaggems_vllm.runtime.backend._thead"
         modules = {
-            f"{prefix}.{folder}.{path.stem}": Mock()
+            f"{prefix}.{'.'.join(path.relative_to(root).with_suffix('').parts)}": Mock()
             for folder in ("FLA", "ops")
-            for path in (root / folder).glob("*.py")
+            for path in (root / folder).rglob("*.py")
         }
         attention = modules[f"{prefix}.ops.attention"].flash_attn_varlen_func_w8a8_int8
+        kda = modules[f"{prefix}.ops.FLA.chunk_kda_fwd_intra"].chunk_kda_fwd_intra
         bmm = f"{prefix}.ops.bmm_w8a8_int8"
         for vendor in ("metax", "nvidia", "thead"):
             for has_mm in (False, True):
@@ -188,6 +189,8 @@ class THeadAttentionImportTest(unittest.TestCase):
                     with patch.dict(sys.modules, modules):
                         ops = runpy.run_path(str(root / "ops/__init__.py"))
                     self.assertIs(ops["flash_attn_varlen_func_w8a8_int8"], attention)
+                    self.assertIs(ops["chunk_kda_fwd_intra"], kda)
+                    self.assertIn("chunk_kda_fwd_intra", ops["__all__"])
                     self.assertEqual("bmm_w8a8_int8" in ops["__all__"], enabled)
                     self.assertEqual("bmm_w8a8_int8" in ops, enabled)
 
