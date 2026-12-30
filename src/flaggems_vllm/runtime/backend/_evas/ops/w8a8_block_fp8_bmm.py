@@ -67,11 +67,12 @@ def w8a8_block_fp8_bmm_kernel(
     pid_m = tl.program_id(1)
     batch_id = tl.program_id(2)
 
-    X_batch = X + batch_id * stride_xb
-    Y_batch = Y + batch_id * stride_yb
-    XS_batch = XS + batch_id * stride_xsb
-    YS_batch = YS + batch_id * stride_ysb
-    Z_batch = Z + batch_id * stride_zb
+    batch_id64 = batch_id.to(tl.int64)
+    X_batch = X + batch_id64 * stride_xb
+    Y_batch = Y + batch_id64 * stride_yb
+    XS_batch = XS + batch_id64 * stride_xsb
+    YS_batch = YS + batch_id64 * stride_ysb
+    Z_batch = Z + batch_id64 * stride_zb
 
     offs_m = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int32)
     offs_n = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int32)

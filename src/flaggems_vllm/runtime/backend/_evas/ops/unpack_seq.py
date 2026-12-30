@@ -19,10 +19,6 @@ from itertools import accumulate
 import torch
 import triton
 import triton.language as tl
-from flag_gems.runtime.backend._evas.utils.double_die import (
-    copy_to_die,
-    is_double_die_enabled,
-)
 from flag_gems.runtime.backend._evas.utils.entry import libentry
 
 from flaggems_vllm.runtime import torch_device_fn
@@ -117,14 +113,15 @@ def unpack_seq_triton(
     num_tokens = packed_tokens if total_tokens is None else int(total_tokens)
     output_shape = (num_tokens,) + tuple(packed_tensor.shape[2:])
     features = math.prod(packed_tensor.shape[2:])
+    out = torch.ops.lpu.empty_with_format(
+        output_shape,
+        dtype=packed_tensor.dtype,
+        device=packed_tensor.device,
+        split_dim=len(output_shape) - 1,
+    )
     if num_tokens == 0 or features == 0:
-        return torch.empty(
-            output_shape,
-            dtype=packed_tensor.dtype,
-            device=packed_tensor.device,
-        )
+        return out
 
-    packed_flat = packed_tensor.reshape(batch_size, max_length, features)
     starts_cpu = torch.tensor(
         list(accumulate(sequence_lengths[:-1], initial=0)), dtype=torch.int32
     )
@@ -134,52 +131,17 @@ def unpack_seq_triton(
         triton.cdiv(max_length, block_t),
         triton.cdiv(features, block_d),
     )
-    if is_double_die_enabled():
-        with torch.lpu.SingleDieMode(die_affinity=0):  # allow-torch-compute
-            local_packed = copy_to_die(packed_tensor, die=0).reshape(
-                batch_size, max_length, features
-            )
-            local_out = torch.empty(
-                (num_tokens, features),
-                dtype=packed_tensor.dtype,
-                device=packed_tensor.device,
-            )
-            starts_device = starts_cpu.to(packed_tensor.device)
-            lengths_device = lengths_cpu.to(packed_tensor.device)
-            with torch_device_fn.device(packed_tensor.device):
-                _unpack_seq_kernel[grid](
-                    local_packed,
-                    local_out,
-                    starts_device,
-                    lengths_device,
-                    local_packed.stride(0),
-                    local_packed.stride(1),
-                    local_out.stride(0),
-                    features,
-                    MAX_LENGTH=max_length,
-                    BLOCK_T=block_t,
-                    BLOCK_D=block_d,
-                    num_warps=1,
-                    num_stages=1,
-                )
-        return local_out.reshape(output_shape)
-
-    out_flat = torch.empty(
-        (num_tokens, features),
-        dtype=packed_tensor.dtype,
-        device=packed_tensor.device,
-    )
     starts_device = starts_cpu.to(packed_tensor.device)
     lengths_device = lengths_cpu.to(packed_tensor.device)
     with torch_device_fn.device(packed_tensor.device):
         _unpack_seq_kernel[grid](
-            packed_flat,
-            out_flat,
+            packed_tensor,
+            out,
             starts_device,
             lengths_device,
-            packed_flat.stride(0),
-            packed_flat.stride(1),
-            out_flat.stride(0),
+            packed_tensor.stride(0),
+            packed_tensor.stride(1),
+            out.stride(0),
             features,
             MAX_LENGTH=max_length,
             BLOCK_T=block_t,
@@ -187,7 +149,7 @@ def unpack_seq_triton(
             num_warps=1,
             num_stages=1,
         )
-    return out_flat.reshape(output_shape)
+    return out
 
 
 __all__ = ["unpack_seq_triton"]

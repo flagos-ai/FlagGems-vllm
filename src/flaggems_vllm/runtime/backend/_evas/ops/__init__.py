@@ -50,6 +50,9 @@ from .deepseek_v4_attention_combine_topk_swa_indices import (  # noqa: E402
 from .deepseek_v4_attention_compute_global_topk_indices_and_lens import (  # noqa: E402
     compute_global_topk_indices_and_lens,
 )
+from .deepseek_v4_attention_compute_prefill_metadata import (  # noqa: E402
+    compute_prefill_metadata,
+)
 from .deepseek_v4_attention_dequantize_and_gather_k_cache import (  # noqa: E402
     dequantize_and_gather_k_cache,
 )
@@ -149,6 +152,7 @@ __all__ = [
     "chunk_gated_delta_rule_fwd",
     "combine_topk_swa_indices",
     "compute_global_topk_indices_and_lens",
+    "compute_prefill_metadata",
     "concat_and_cache_mla",
     "cp_gather_indexer_k_quant_cache",
     "cross_entropy_loss",
