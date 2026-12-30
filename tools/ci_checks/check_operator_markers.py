@@ -38,6 +38,11 @@ from pathlib import Path
 
 import yaml
 
+if __package__:
+    from .model_paths import model_test_path
+else:
+    from model_paths import model_test_path
+
 OPERATORS_YAML = Path("conf/operators.yaml")
 TESTS_DIR = Path("tests")
 ALIASES_FILE = Path("conf/ci_test_aliases.yaml")
@@ -74,9 +79,10 @@ def find_test_file(op_id: str, aliases: dict[str, str]) -> Path | None:
 
     Tries in order:
       1. Alias mapping from ci_test_aliases.yaml
-      2. tests/test_<id>.py (direct match)
-      3. tests/test_<id without trailing _>.py (inplace variants)
-      4. tests/**/test_<id>.py (subdirectory search for subpackage operators)
+      2. tests/test_models/<model_or_common>/test_<implementation>.py
+      3. tests/test_<id>.py (direct match)
+      4. tests/test_<id without trailing _>.py (inplace variants)
+      5. tests/**/test_<id>.py (subdirectory search for subpackage operators)
     """
     # Check alias first
     if op_id in aliases:
@@ -88,6 +94,10 @@ def find_test_file(op_id: str, aliases: dict[str, str]) -> Path | None:
         alias_path = TESTS_DIR / f"{alias_stem}.py"
         if alias_path.exists():
             return alias_path
+
+    model_test = model_test_path(TESTS_DIR, op_id)
+    if model_test:
+        return model_test if model_test.is_file() else None
 
     # Direct match
     direct = TESTS_DIR / f"test_{op_id}.py"
@@ -208,9 +218,12 @@ def main():
         # Rule 1: Test file must exist
         test_file = find_test_file(op_id, aliases)
         if test_file is None:
+            expected = (
+                model_test_path(TESTS_DIR, op_id) or TESTS_DIR / f"test_{op_id}.py"
+            )
             errors.append(
                 f"Operator '{op_id}': no test file found "
-                f"(expected tests/test_{op_id}.py or an alias in {ALIASES_FILE})"
+                f"(expected {expected} or an alias in {ALIASES_FILE})"
             )
             continue
 

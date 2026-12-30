@@ -218,12 +218,20 @@ jobs:
         run: python3 tools/ci_checks/check_exported_ops_registered.py
 
       # Ported from FlagGems: checks __all__ (including +=, extend, append)
-      # across top-level, ops/, and all runtime/backend/**/ops/__init__.py.
+      # across top-level, ops/, deprecated/, and all runtime/backend/**/ops|deprecated/__init__.py,
+      # and verifies every conf/operators.yaml id has a same-named export.
       - name: Check exported symbols are declared in operator yaml
         id: check-exported-symbols
         if: github.event_name == 'pull_request'
         continue-on-error: true
-        run: python3 tools/ci_checks/check_exported_symbols.py
+        env:
+          PR_TARGET_BASE: ${{ steps.pr-range.outputs.target_base }}
+          CHANGED_OPERATORS: ${{ steps.derive.outputs.changed_operators }}
+        run: |
+          python3 -m unittest discover -s tools/ci_checks -p 'test_check_exported_symbols.py'
+          python3 tools/ci_checks/check_exported_symbols.py \
+            --base "${PR_TARGET_BASE}" \
+            --operators "$CHANGED_OPERATORS"
 
       # Ported from FlagGems: tests and benchmarks must reach ops via
       # flaggems_vllm.<name> so backend overrides are not bypassed.

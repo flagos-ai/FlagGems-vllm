@@ -19,7 +19,7 @@ workflow.md requires: "An op is not 'done' until it is exported and
 documented in conf/operators.yaml." The existing rule-check.yaml pipeline
 (check_operators_yaml.py, check_operator_markers.py, check_aten_operators.py)
 only validates operators that are *already present* in operators.yaml; an
-operator exported from src/flaggems_vllm/ops/__init__.py's static __all__
+operator exported from a generic or model ops/__init__.py's static __all__
 but never added to operators.yaml passes all of those checks silently,
 because each one filters its input down to `op_id in all_operators` first.
 This script closes that gap by comparing __all__ directly against the
@@ -107,6 +107,8 @@ def main() -> int:
 
     try:
         exported = set(static_all(OPS_INIT))
+        for init in (OPS_INIT.parents[1] / "models").glob("**/ops/__init__.py"):
+            exported.update(static_all(init))
     except ValueError as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 2
@@ -139,7 +141,8 @@ def main() -> int:
         print("Exported ops missing from conf/operators.yaml:")
         for name in new_gaps:
             print(
-                f"::error::'{name}' is exported from ops/__init__.py but not registered in conf/operators.yaml"
+                f"::error::'{name}' is exported from an ops/__init__.py "
+                "but not registered in conf/operators.yaml"
             )
             print(f"  • {name}")
         print(

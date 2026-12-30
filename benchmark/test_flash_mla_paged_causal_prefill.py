@@ -15,7 +15,8 @@ import flaggems_vllm
 from . import base
 
 pytestmark = pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "metax", reason="requires a MetaX device"
+    flaggems_vllm.vendor_name != "metax" and flaggems_vllm.vendor_name != "enflame",
+    reason="requires a MetaX device",
 )
 
 

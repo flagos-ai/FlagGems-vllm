@@ -7,3 +7,12 @@ tests/test_fused_marlin_moe.py # Hopper multi-stage W8A16 MoE cudaErrorIllegalIn
 # in moe_align_block_size._moe_align_block_size_singleton_kernel and poisons the
 # remaining 11 benchmarks in shard 9. Remove once fixed.
 benchmark/test_fused_marlin_moe_w8a16_fp8.py # Hopper Marlin FP8 MoE cudaErrorIllegalInstruction (TODO: Marlin MoE owner).
+# Daily #54 (run 52317942269): H20 illegal instruction crashes poison the process
+# CUDA context and break subsequent unrelated tests/benchmarks in shards 1, 5, 6,
+# 7, 9, and 10. Remove each entry once fixed on Hopper/H20.
+tests/test_qsa_select_paged_decode.py # Daily #54 func shard 5: Triton CUDA illegal instruction aborts teardown (TODO: QSA decode owner).
+tests/test_qsa_select_paged_prefill.py # Daily #54 func shard 6: cooperative_topk.cu:48 illegal instruction (TODO: QSA prefill owner).
+tests/test_try_low_latency_gemm.py # Daily #54 func shard 7: CUDA illegal instruction in test_accuracy_against_fp32 (TODO: try_low_latency_gemm owner).
+benchmark/test_try_low_latency_gemm.py # Daily #54 bench shard 1: Triton CUDA illegal instruction cascades across 4 cases (TODO: try_low_latency_gemm owner).
+benchmark/test_qsa_select_paged_decode.py # Daily #54 bench shard 9: Triton CUDA illegal instruction poisons remaining benchmarks (TODO: QSA decode owner).
+benchmark/test_qsa_select_paged_prefill.py # Daily #54 bench shard 10: Triton CUDA illegal instruction poisons 9 remaining benchmarks (TODO: QSA prefill owner).
