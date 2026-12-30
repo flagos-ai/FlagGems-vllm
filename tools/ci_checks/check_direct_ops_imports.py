@@ -23,6 +23,7 @@ are disallowed by default.
 Forbidden patterns under the scanned directories:
 - Static imports of ``flaggems_vllm.ops`` (or submodules) and
   ``flaggems_vllm.runtime.backend._<vendor>`` (or submodules).
+- Model implementation packages below ``flaggems_vllm.models.<model_or_common>``.
 - Dynamic imports (``import_module``, ``importlib.import_module``,
   ``__import__``, ``find_spec``, ``importlib.util.find_spec``, ``find_loader``,
   ``pkgutil.find_loader``, including simple import aliases) targeting those
@@ -56,7 +57,8 @@ TESTS_DIR = Path("tests")
 PACKAGES = ("ops", "deprecated")
 BACKEND_ROOT = "flaggems_vllm.runtime.backend"
 MODULE_RE = re.compile(
-    r"^flaggems_vllm\.(?:ops(?:\.|$)|runtime\.backend\._[^.]*(?:\.|$))"
+    r"^flaggems_vllm\.(?:ops|runtime\.backend\._[^.]*|"
+    r"models\.[^.]+\.(?:[^.]+\.)?ops)(?:\.|$)"
 )
 PREFIX_RE = re.compile(r"^flaggems_vllm\.(?:ops\.|runtime\.backend\._)")
 NOQA_RE = re.compile(r"#\s*noqa:.*flaggems_vllm_dispatch", re.IGNORECASE)
@@ -284,6 +286,12 @@ def _scan_file(
                 names = [alias.name for alias in node.names]
             elif node.level == 0 and module == "flaggems_vllm":
                 names = [a.name for a in node.names if a.name in PACKAGES]
+            elif node.level == 0 and module.startswith("flaggems_vllm.models."):
+                names = [
+                    a.name
+                    for a in node.names
+                    if _is_forbidden_module(f"{module}.{a.name}")
+                ]
             elif node.level == 0 and module == BACKEND_ROOT:
                 names = [a.name for a in node.names if a.name.startswith("_")]
             else:
@@ -325,7 +333,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Check tests/benchmarks for direct or dynamic imports from "
-            "flaggems_vllm.ops or flaggems_vllm.runtime.backend._<vendor>."
+            "generic, backend or model implementation packages."
         )
     )
     parser.add_argument(
@@ -379,7 +387,8 @@ def main() -> int:
     for path, lineno, name, src_line in violations:
         print(
             f"::error file={path.as_posix()},line={lineno}::'{name}' bypasses "
-            "flaggems_vllm top-level dispatch, use flaggems_vllm.<op> instead",
+            "backend dispatch, use flaggems_vllm.<op> or "
+            "flaggems_vllm.models.<model_or_common>.<op> instead",
             file=sys.stderr,
         )
         print(f"    {src_line.strip()}", file=sys.stderr)
@@ -387,9 +396,8 @@ def main() -> int:
     if violations:
         print(
             f"\n{len(violations)} violation(s).\n"
-            "Tests must reference operators via flaggems_vllm.<name>; importing\n"
-            "flaggems_vllm.ops or flaggems_vllm.runtime.backend._<vendor>\n"
-            "(directly or dynamically) bypasses backend overrides.",
+            "Import operators from flaggems_vllm or flaggems_vllm.models.<model_or_common> "
+            "to use backend overrides.",
             file=sys.stderr,
         )
         return 1

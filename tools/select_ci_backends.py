@@ -120,8 +120,8 @@ def select_platforms(
     `only` names platforms explicitly and overrides `enabled`. Otherwise an
     enabled platform is selected when
       - a changed file is under its backend directory
-        (`runtime/backend/_<vendor>/`), the same rule the bare-runner lane
-        uses;
+        (`runtime/backend/_<vendor>/` or `models/<model>/<vendor>/`), the
+        same rule the bare-runner lane uses;
       - its `label` is in `labels` (a manual request);
       - `all_enabled` is set; or
       - `include_defaults` is set and the platform has `run_by_default: true`
