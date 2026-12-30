@@ -1063,7 +1063,7 @@ def tests_for_source(path: str, tests: set[str]) -> list[str]:
     ):
         return ["tests/test_mhc_ops.py"] if "tests/test_mhc_ops.py" in tests else []
 
-    if path.startswith(HCU_MHC_SHIFTED_DIRS) or path == "cpp/csrc/hcu/jit.h":
+    if path.startswith(HCU_MHC_SHIFTED_DIRS):
         return (
             ["tests/test_megamhc_shifted.py"]
             if "tests/test_megamhc_shifted.py" in tests
@@ -1134,7 +1134,7 @@ def benchmarks_for_source(path: str, benchmarks: set[str]) -> list[str]:
             ["benchmark/test_mhc.py"] if "benchmark/test_mhc.py" in benchmarks else []
         )
 
-    if path.startswith(HCU_MHC_SHIFTED_DIRS) or path == "cpp/csrc/hcu/jit.h":
+    if path.startswith(HCU_MHC_SHIFTED_DIRS):
         return (
             ["benchmark/test_megamhc_shifted.py"]
             if "benchmark/test_megamhc_shifted.py" in benchmarks

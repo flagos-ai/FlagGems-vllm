@@ -12,22 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "../../jit.h"
 #include <ATen/hip/EmptyTensor.h>
-
+#include <flag_gems/backend_utils.h>
 #include <pybind11/stl.h>
 #include <torch/csrc/autograd/python_variable.h>
+#include <triton_jit/triton_jit_function.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <cstdint>
+#include <set>
+#include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 namespace py = pybind11;
 namespace flaggems_vllm::hcu {
 namespace {
+using triton_jit::CompileOptions;
+using triton_jit::TritonJITFunction;
 
 constexpr int64_t H = 5120;
 constexpr int64_t HC = 4;
@@ -70,16 +76,48 @@ bool validate(const py::tuple& tensors, int device, Inputs& in) {
 
 // Row intervals come from the same work-per-CU policy as the Python path.
 struct Schedule {
-  int end, tiles, splits, block_s, block_t, bm, bk, warps;
+  int end, tiles, splits, block_s, block_t, bm, bk;
   bool split_outputs;
-  Kernel post, project, mix;
+  CompileOptions projection;
 };
+
+// Deduplicate signatures only during preparation. TritonJITFunction owns
+// compiled kernels and binds live arguments on the current stream.
+struct Preload {
+  int device;
+  std::set<
+      std::tuple<const TritonJITFunction*, std::string, int, int, decltype(CompileOptions::extra)>>
+      seen;
+};
+
+template <typename... Args>
+void invoke(Preload* preload, const TritonJITFunction& fn, hipStream_t stream, unsigned x, unsigned y,
+            unsigned z, const CompileOptions& opts, const Args&... args) {
+  if (!preload) {
+    fn(stream, x, y, z, opts, args...);
+    return;
+  }
+
+  const auto& sig = fn.get_static_sig();
+  TORCH_CHECK(sig.num_args == int(sizeof...(Args)), "HCU kernel signature mismatch");
+  triton_jit::ParameterBuffer buf;
+  c10::SmallVector<std::string> tokens;
+  triton_jit::ArgHandle handler{sig, buf, tokens, 0};
+  (handler.handle_arg(args), ...);
+  auto key = triton_jit::join_sig(tokens);
+  if (preload->seen.emplace(&fn, key, opts.num_warps, opts.num_stages, opts.extra).second) {
+    fn.prepare(key, opts, preload->device, stream);
+    TORCH_CHECK(fn.is_prepared(key, opts, preload->device), "HCU kernel preload failed");
+  }
+}
 
 struct Runner {
   const pid_t pid = getpid();
   const int device;
   const bool tle;
-  const std::string file;
+  const TritonJITFunction& post;
+  const TritonJITFunction& project;
+  const TritonJITFunction& mix;
   size_t prepared = 0;
   std::array<std::vector<Schedule>, 2> schedules;
   // Observed from Python under the GIL. Count only complete submissions.
@@ -87,8 +125,17 @@ struct Runner {
   uint64_t projected = 0;
   uint64_t mega_calls = 0;
 
+  static const TritonJITFunction& lookup(const std::string& file, const char* name) {
+    TORCH_CHECK(!triton_jit::is_frozen(), "HCU JIT preparation requires an unfrozen runtime");
+    return TritonJITFunction::get_instance(file, name);
+  }
+
   Runner(const std::string& file, int device, bool tle, const py::tuple& tables)
-      : device(device), tle(tle), file(file) {
+      : device(device),
+        tle(tle),
+        post(lookup(file, "_mega_mhc_shifted_post_norm_kernel")),
+        project(lookup(file, "_mega_mhc_shifted_project_kernel")),
+        mix(lookup(file, "_mega_mhc_shifted_mix_kernel")) {
     TORCH_CHECK(tables.size() == schedules.size(), "Expected both mHC rounding modes");
     for (size_t i = 0; i < schedules.size(); ++i) {
       for (auto row : tables[i]) {
@@ -100,9 +147,36 @@ struct Runner {
                 (bm ? (bm > 0 && bk > 0 && warps > 0 && K % splits == 0 && (K / splits) % bk == 0)
                     : tiles == splits),
             "Invalid mHC schedule");
-        schedules[i].push_back({end, tiles, splits, bs, bt, bm, bk, warps, bool(split)});
+        schedules[i].push_back({end, tiles, splits, bs, bt, bm, bk, bool(split),
+                                CompileOptions{warps, 1, {{"kpack", "2"}}}});
       }
     }
+  }
+
+  // Share one argument list between prepare and submit. The placeholders
+  // used during preparation match the dtype, alignment and range of live tensors.
+  void dispatch(Preload* prep, hipStream_t stream, const Schedule& p, bool mega, int n,
+                const Inputs& in, const at::Tensor& updated, const at::Tensor& layer,
+                const at::Tensor& scratch, const at::Tensor& next_pre, const at::Tensor& post_out,
+                const at::Tensor& comb_out) const {
+    const auto& [x, r, po, c, pre, weight, fn, scale, base] = in;
+    const bool direct = !p.bm;
+    const int norm_block = 512;
+    const int block = p.tiles > 1 ? H / p.tiles : 1024;
+    const int norm_tiles = p.tiles > 1 ? H / norm_block : 0;
+    static const CompileOptions mix_opts{1, 1, {}};
+    static const CompileOptions tiled{1, 1, {{"enable_fp_fusion", "false"}}};
+    static const CompileOptions full{8, 1, {{"enable_fp_fusion", "false"}}};
+    invoke(prep, post, stream, n, p.tiles, direct ? 3 : 1, p.tiles > 1 ? tiled : full, *x, *r, *po, *c,
+           *pre, *weight, updated, layer, scratch, *fn, int(p.splits * LOGITS), false, H, direct,
+           1e-20, block, mega, p.tiles);
+    if (!direct) {
+      invoke(prep, project, stream, 1 + (n - 1) / p.bm, p.splits, 1, p.projection, updated, *fn,
+             scratch, n, false, K, p.splits, p.bm, p.bk);
+    }
+    invoke(prep, mix, stream, n, (p.split_outputs ? 2 : 1) + norm_tiles, 1, mix_opts, scratch, *scale,
+           *base, next_pre, post_out, comb_out, layer, *weight, n, false, K, p.splits, p.block_s,
+           1e-20, 1e-6, 1e-6, 2.0, 20, tle, p.split_outputs, p.tiles, p.block_t, norm_block, 1e-20);
   }
 
   size_t prepare() {
@@ -110,31 +184,18 @@ struct Runner {
                 "Select the worker device before preparing mHC");
     if (prepared) return prepared;
     auto stream = flag_gems::backend::getRawStream(flag_gems::backend::getCurrentStream());
-    Preload prep(file, device, stream);
+    TORCH_CHECK(!triton_jit::is_frozen() && !triton_jit::stream_is_capturing(stream),
+                "HCU JIT preparation requires an unfrozen, non-capturing stream");
     const auto opts = at::TensorOptions().device(at::kCUDA, device);
     auto b = at::empty({1}, opts.dtype(at::kBFloat16));
     auto f = at::empty({1}, opts.dtype(at::kFloat));
     TORCH_CHECK(supported(b) && supported(f), "Unsupported mHC placeholder storage");
-    // All runtime integers are do_not_specialize. Placeholder tensors
-    // carry only the dtype, alignment and storage range of eligible calls.
-    for (int mode = 0; mode < 2; ++mode) {
-      for (auto& p : schedules[mode]) {
-        const bool direct = !p.bm;
-        const int block = p.tiles > 1 ? H / p.tiles : 1024;
-        p.post = prep.bind("_mega_mhc_shifted_post_norm_kernel",
-                           {p.tiles > 1 ? 1 : 8, 1, {{"enable_fp_fusion", "false"}}}, b, b, f, f, f, b,
-                           b, b, f, f, int(p.splits * LOGITS), false, H, direct, 1e-20, block,
-                           bool(mode), p.tiles);
-        if (!direct) {
-          p.project = prep.bind("_mega_mhc_shifted_project_kernel", {p.warps, 1, {{"kpack", "2"}}}, b,
-                                f, f, p.end, false, K, p.splits, p.bm, p.bk);
-        }
-        p.mix = prep.bind("_mega_mhc_shifted_mix_kernel", {1, 1, {}}, f, f, f, f, f, f, b, b, p.end,
-                          false, K, p.splits, p.block_s, 1e-20, 1e-6, 1e-6, 2.0, 20, tle,
-                          p.split_outputs, p.tiles, p.block_t, 512, 1e-20);
-      }
-    }
-    prepared = prep.size();
+    Inputs in{&b, &b, &f, &f, &f, &b, &f, &f, &f};
+    Preload prep{device, {}};
+    for (int mega = 0; mega < 2; ++mega)
+      for (const auto& p : schedules[mega])
+        dispatch(&prep, stream, p, mega, p.end, in, b, b, f, f, f, f);
+    prepared = prep.seen.size();
     return prepared;
   }
 
@@ -173,15 +234,8 @@ struct Runner {
       if (!supported(*t)) return py::none();
 
     // A launch error must propagate. Retrying after Post would run it twice.
-    const auto& [x, r, po, c, pre, weight, fn, scale, base] = in;
-    p.post->launch(stream, rows, p.tiles, p.bm ? 1 : 3, *x, *r, *po, *c, *pre, *weight, updated, layer,
-                   scratch, *fn, int(width));
-    if (p.project) {
-      p.project->launch(stream, 1 + (rows - 1) / p.bm, p.splits, 1, updated, *fn, scratch, rows);
-    }
-    const int groups = (p.split_outputs ? 2 : 1) + (p.tiles > 1 ? H / 512 : 0);
-    p.mix->launch(stream, rows, groups, 1, scratch, *scale, *base, next_pre, post_out, comb_out, layer,
-                  *weight, rows);
+    dispatch(nullptr, stream, p, mega, rows, in, updated, layer, scratch, next_pre, post_out,
+             comb_out);
     projected += (p.bm != 0);
     mega_calls += mega;
     ++calls;
