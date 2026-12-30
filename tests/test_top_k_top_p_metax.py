@@ -539,3 +539,25 @@ def test_top_k_only_radix_threshold(n, dtype):
     assert torch.equal(torch.signbit(actual.cpu()[1]), torch.signbit(expected[1]))
     assert_exact(logits, original)
     assert torch.equal(k, original_k)
+
+
+def test_top_k_only_radix_graph_changed_k():
+    # Top-k alone at the lower radix boundary, with a unique cutoff for each k.
+    n = 4096
+    logits = torch.arange(n, dtype=torch.float32, device=flaggems_vllm.device)[None, :]
+    original = logits.clone()
+    k = torch.tensor([25], dtype=torch.int32, device=logits.device)
+    flaggems_vllm.top_k_top_p(logits, k=k)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = flaggems_vllm.top_k_top_p(logits, k=k)
+
+    for rank in (1, n, 17):
+        k.fill_(rank)
+        result.fill_(float("nan"))  # A replay must overwrite the output.
+        graph.replay()
+        torch.cuda.synchronize()
+        expected = original.masked_fill(original < n - rank, -float("inf"))
+        assert_exact(result, expected)
+        assert_exact(logits, original)
