@@ -308,7 +308,7 @@ class Benchmark:
         if vendor_name == "kunlunxin":
             Config.shape_file = os.path.join(
                 os.path.dirname(__file__),
-                "../src/flaggems_vllm/runtime/backend/_kunlunxin/core_shapes.yaml",
+                "platform_shapes/_kunlunxin.yaml",
             )  # Speed Up Benchmark Test, Big Shape Will Cause Timeout
         self.set_shapes(Config.shape_file)
 
