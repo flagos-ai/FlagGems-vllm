@@ -15,11 +15,13 @@ pytestmark = pytest.mark.skipif(
 
 def _generate(shape, dtype, device):
     n = shape[0]
-    yield torch.zeros(n,1040,device=device,dtype=dtype), torch.arange(n,device=device,dtype=dtype).flip(0), torch.empty(n,1040,device=device,dtype=dtype)
+    yield torch.zeros(n, 1040, device=device, dtype=dtype), torch.arange(
+        n, device=device, dtype=dtype
+    ).flip(0), torch.empty(n, 1040, device=device, dtype=dtype)
 
 
 def _reference(storage, slots, out):
-    torch.index_select(storage,0,slots,out=out)
+    torch.index_select(storage, 0, slots, out=out)
 
 
 class MiMoBenchmark(base.GenericBenchmark):

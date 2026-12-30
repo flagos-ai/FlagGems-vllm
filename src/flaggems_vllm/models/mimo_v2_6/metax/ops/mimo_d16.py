@@ -14,14 +14,12 @@ from .._attention_helpers import (
     cdiv_fn,
     compute_kv_seq_mask,
     compute_tile_loop_bounds,
-    find_seq_idx,
     init_softmax_M,
     resolve_seq_and_query_len,
     softmax_step,
     store_segm_reduce_scalars,
 )
 from .._checks import _diffkv
-
 
 logger = logging.getLogger(__name__)
 
@@ -202,8 +200,8 @@ def kernel_unified_attention_diffkv_D192PS(
         physical = tl.load(block_tables_ptr + block_table_offset + j // 2).to(tl.int32)
         tile_base = physical * 20480 + (j % 2) * 10240
         address = tile_base + offs_t * 320
-        v_offset = address[:,None] + offs_d_v[None,:]
-        k_offset0 = address[None,:] + offs_d_qk0[:,None]
+        v_offset = address[:, None] + offs_d_v[None, :]
+        k_offset0 = address[None, :] + offs_d_qk0[:, None]
         # K0 : (HEAD_SIZE_QK_PADDED, TILE_SIZE)
         K_load0 = tl.load(
             key_cache_ptr + k_offset0,
@@ -211,7 +209,7 @@ def kernel_unified_attention_diffkv_D192PS(
             other=0.0,
         )
         K0 = K_load0.to(Q0.dtype)
-        k_offset1 = address[None,:] + offs_d_qk1[:,None]
+        k_offset1 = address[None, :] + offs_d_qk1[:, None]
         # K1 : (HEAD_SIZE_QK_PADDED, TILE_SIZE)
         K_load1 = tl.load(
             key_cache_ptr + k_offset1,
@@ -219,7 +217,7 @@ def kernel_unified_attention_diffkv_D192PS(
             other=0.0,
         )
         K1 = K_load1.to(Q0.dtype)
-        k_offset2 = address[None,:] + offs_d_qk2[:,None]
+        k_offset2 = address[None, :] + offs_d_qk2[:, None]
         # K2 : (HEAD_SIZE_QK_PADDED, TILE_SIZE)
         K_load2 = tl.load(
             key_cache_ptr + k_offset2,

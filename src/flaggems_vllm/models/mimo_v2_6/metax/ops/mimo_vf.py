@@ -14,14 +14,12 @@ from .._attention_helpers import (
     cdiv_fn,
     compute_kv_seq_mask,
     compute_tile_loop_bounds,
-    find_seq_idx,
     init_softmax_M,
     resolve_seq_and_query_len,
     softmax_step,
     store_segm_reduce_scalars,
 )
 from .._checks import _diffkv
-
 
 logger = logging.getLogger(__name__)
 
@@ -196,7 +194,9 @@ def kernel_unified_attention_diffkv_swz_VF(
     tl.static_assert(BLOCK_SIZE == 64 and TILE_SIZE == 32)
     tl.static_assert(SLIDING_WINDOW == 0 and not USE_SINKS)
     tl.static_assert(not USE_ALIBI_SLOPES and not USE_SOFTCAP)
-    bulk = tl.minimum(loop_hi, (context_len + q_block_local_idx * BLOCK_Q + 1) // TILE_SIZE)
+    bulk = tl.minimum(
+        loop_hi, (context_len + q_block_local_idx * BLOCK_Q + 1) // TILE_SIZE
+    )
     for j in range(loop_lo, bulk):
         seq_offset = j * TILE_SIZE + offs_t
 
@@ -204,8 +204,9 @@ def kernel_unified_attention_diffkv_swz_VF(
             block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE
         ).to(tl.int64)
 
-        v_offset = ((seq_idx * 2080 + j) * 4096
-            + offs_d_v[None, :] * 32 + offs_t[:, None])
+        v_offset = (
+            (seq_idx * 2080 + j) * 4096 + offs_d_v[None, :] * 32 + offs_t[:, None]
+        )
         k_offset0 = (
             physical_block_idx[None, :] * stride_k_cache_0
             + kv_head_idx * stride_k_cache_2
@@ -255,9 +256,7 @@ def kernel_unified_attention_diffkv_swz_VF(
         if USE_SOFTCAP:
             S = apply_softcap(S, softcap)
 
-        S = tl.where(
-            query_mask_1[:, None] & query_mask_0[:, None], S, float("-inf")
-        )
+        S = tl.where(query_mask_1[:, None] & query_mask_0[:, None], S, float("-inf"))
 
         if USE_ALIBI_SLOPES:
             S = apply_alibi_to_score(
@@ -284,8 +283,9 @@ def kernel_unified_attention_diffkv_swz_VF(
             block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE
         ).to(tl.int64)
 
-        v_offset = ((seq_idx * 2080 + j) * 4096
-            + offs_d_v[None, :] * 32 + offs_t[:, None])
+        v_offset = (
+            (seq_idx * 2080 + j) * 4096 + offs_d_v[None, :] * 32 + offs_t[:, None]
+        )
         k_offset0 = (
             physical_block_idx[None, :] * stride_k_cache_0
             + kv_head_idx * stride_k_cache_2

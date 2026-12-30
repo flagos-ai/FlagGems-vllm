@@ -39,26 +39,51 @@ def _inputs(rows, length):
     for field, size in (("output", (128,)), ("max", ()), ("expsum", ())):
         buf["segm_" + field + "_ptr"] = (
             torch.full((1, 8, 16) + size, torch.nan, device=device, dtype=torch.float32)
-            if decode else None
+            if decode
+            else None
         )
     kw = dict(
-        output_ptr=out, query_ptr=q, key_cache_ptr=key, value_cache_ptr=v,
+        output_ptr=out,
+        query_ptr=q,
+        key_cache_ptr=key,
+        value_cache_ptr=v,
         sink_ptr=torch.zeros(8, device=device, dtype=data.dtype) if window else None,
-        block_tables_ptr=table, seq_lens_ptr=ends, alibi_slopes_ptr=None,
-        scale=192**-0.5, softcap=0.0, num_query_heads=8, num_queries_per_kv=8,
-        block_table_stride=table.stride(0), query_start_len_ptr=offsets,
-        BLOCK_SIZE=64, TILE_SIZE=32, HEAD_SIZE_QK=192, HEAD_SIZE_QK_PADDED=256,
-        HEAD_SIZE_V=128, HEAD_SIZE_V_PADDED=128, USE_ALIBI_SLOPES=False,
-        USE_ALIBI_SQRT=False, USE_SOFTCAP=False, USE_SINKS=window,
-        SLIDING_WINDOW=128 if window else 0, BLOCK_Q=block_q, num_seqs=1,
-        BLOCK_M=block_q*8, NUM_SEGMENTS_PER_SEQ=segments, IS_3D=decode,
-        num_warps={"vf": 8, "swas": 4, "d16": 2}[MODE], num_stages=1, **buf,
+        block_tables_ptr=table,
+        seq_lens_ptr=ends,
+        alibi_slopes_ptr=None,
+        scale=192**-0.5,
+        softcap=0.0,
+        num_query_heads=8,
+        num_queries_per_kv=8,
+        block_table_stride=table.stride(0),
+        query_start_len_ptr=offsets,
+        BLOCK_SIZE=64,
+        TILE_SIZE=32,
+        HEAD_SIZE_QK=192,
+        HEAD_SIZE_QK_PADDED=256,
+        HEAD_SIZE_V=128,
+        HEAD_SIZE_V_PADDED=128,
+        USE_ALIBI_SLOPES=False,
+        USE_ALIBI_SQRT=False,
+        USE_SOFTCAP=False,
+        USE_SINKS=window,
+        SLIDING_WINDOW=128 if window else 0,
+        BLOCK_Q=block_q,
+        num_seqs=1,
+        BLOCK_M=block_q * 8,
+        NUM_SEGMENTS_PER_SEQ=segments,
+        IS_3D=decode,
+        num_warps={"vf": 8, "swas": 4, "d16": 2}[MODE],
+        num_stages=1,
+        **buf,
     )
     if MODE == "vf":
         kw["scenario"] = "mla"
     for prefix, tensor, count in (
-        ("query_stride_", q, 2), ("output_stride_", out, 2),
-        ("stride_k_cache_", key, 4), ("stride_v_cache_", value, 4),
+        ("query_stride_", q, 2),
+        ("output_stride_", out, 2),
+        ("stride_k_cache_", key, 4),
+        ("stride_v_cache_", value, 4),
     ):
         for i in range(count):
             kw[prefix + str(i)] = tensor.stride(i)

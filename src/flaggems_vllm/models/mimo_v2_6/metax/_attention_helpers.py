@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Adapted from the vLLM 0.24 DiffKV helpers for MiMo. Shared ``@triton.jit`` helpers used by the unified attention kernel
+"""Adapted from the vLLM 0.24 DiffKV helpers for MiMo.
+
+Shared ``@triton.jit`` helpers used by the unified attention kernel
 and ``reduce_segments``.
 
 These are plain attention-loop helpers — mask building, ALiBi / QQ-bias
@@ -374,8 +376,6 @@ def apply_alibi_to_score(
     else:
         alibi_offset = seq_offset - context_len
     return S + alibi_slope[:, None] * alibi_offset
-
-
 
 
 @triton.jit

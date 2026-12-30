@@ -9,7 +9,6 @@ import triton.language as tl
 
 from .._checks import _check
 
-
 logger = logging.getLogger(__name__)
 
 
@@ -19,7 +18,7 @@ def _merge_identity_8(D, W, Y, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     token = pid // (4096 // BLOCK)
     c = pid % (4096 // BLOCK) * BLOCK + tl.arange(0, BLOCK)
-    acc = tl.full((BLOCK,), 0., tl.float32)
+    acc = tl.full((BLOCK,), 0.0, tl.float32)
     for i in tl.static_range(8):
         row = token * 8 + i
         v = tl.load(D + row * 4096 + c)
@@ -35,9 +34,13 @@ def mimo_merge_out(down, weights, out):
     n = out.shape[0]
     if not 8192 <= n <= 16384:
         raise ValueError("Unsupported prefill length")
-    _check([
-        (down, torch.bfloat16, (n * 8, 4096), None),
-        (weights, torch.float32, (n, 8), None),
-        (out, torch.bfloat16, (n, 4096), None),
-    ])
-    return _merge_identity_8[(n * 4,)](down, weights, out, 1024, num_warps=4, num_stages=1)
+    _check(
+        [
+            (down, torch.bfloat16, (n * 8, 4096), None),
+            (weights, torch.float32, (n, 8), None),
+            (out, torch.bfloat16, (n, 4096), None),
+        ]
+    )
+    return _merge_identity_8[(n * 4,)](
+        down, weights, out, 1024, num_warps=4, num_stages=1
+    )

@@ -4,7 +4,6 @@ import torch
 
 from flaggems_vllm.models import mimo_v2_6 as fgv
 
-
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or "c550" not in torch.cuda.get_device_name().lower(),
     reason="MetaX C550",

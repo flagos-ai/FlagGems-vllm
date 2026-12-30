@@ -15,13 +15,15 @@ pytestmark = pytest.mark.skipif(
 
 def _generate(shape, dtype, device):
     n = shape[0]
-    idx = torch.arange(n+1,device=device,dtype=dtype)
-    yield torch.zeros(n,32,device=device,dtype=dtype), idx[:-1].flip(0), idx*32, idx[:-1]*0, torch.empty(n*32,device=device,dtype=dtype)
+    idx = torch.arange(n + 1, device=device, dtype=dtype)
+    yield torch.zeros(n, 32, device=device, dtype=dtype), idx[:-1].flip(
+        0
+    ), idx * 32, idx[:-1] * 0, torch.empty(n * 32, device=device, dtype=dtype)
 
 
 def _reference(storage, slots, starts, offsets, out):
     # Fixed 32-token rows and zero offsets in this benchmark.
-    torch.index_select(storage,0,slots,out=out.view_as(storage))
+    torch.index_select(storage, 0, slots, out=out.view_as(storage))
 
 
 class MiMoBenchmark(base.GenericBenchmark):

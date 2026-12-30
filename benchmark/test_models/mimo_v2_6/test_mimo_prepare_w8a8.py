@@ -14,14 +14,17 @@ pytestmark = pytest.mark.skipif(
 
 
 def _generate(shape, dtype, device):
-    n = shape[0]
     yield (torch.device("cuda", torch.cuda.current_device()),)
 
 
 def _reference(device):
     from mctlassEx.FusedMoeGEMM import FusedMoeGEMM
+
     with torch.cuda.device(device):
-        return ((FusedMoeGEMM(), FusedMoeGEMM()), torch.arange(512,device=device,dtype=torch.int32)), (FusedMoeGEMM(), FusedMoeGEMM())
+        return (
+            (FusedMoeGEMM(), FusedMoeGEMM()),
+            torch.arange(512, device=device, dtype=torch.int32),
+        ), (FusedMoeGEMM(), FusedMoeGEMM())
 
 
 class MiMoBenchmark(base.GenericBenchmark):

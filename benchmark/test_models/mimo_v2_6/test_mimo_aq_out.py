@@ -15,9 +15,15 @@ pytestmark = pytest.mark.skipif(
 
 def _generate(shape, dtype, device):
     n = shape[0]
+
     def alloc(*shape, dtype=torch.bfloat16):
         return torch.zeros(shape, device=device, dtype=dtype)
-    args = (alloc(8*n,512),alloc(8*n,256,dtype=torch.int8),alloc(8*n,1,dtype=torch.float32))
+
+    args = (
+        alloc(8 * n, 512),
+        alloc(8 * n, 256, dtype=torch.int8),
+        alloc(8 * n, 1, dtype=torch.float32),
+    )
 
     yield args
 

@@ -9,23 +9,22 @@ import triton.language as tl
 
 from .._checks import _check
 
-
 logger = logging.getLogger(__name__)
 
 
 @triton.jit
-def vt32(V, E, BT, Y, STEP:tl.constexpr):
-    j=tl.program_id(0)
-    sid=tl.program_id(1)
-    end=tl.load(E+sid)
-    if j*32>=end:
+def vt32(V, E, BT, Y, STEP: tl.constexpr):
+    j = tl.program_id(0)
+    sid = tl.program_id(1)
+    end = tl.load(E + sid)
+    if j * 32 >= end:
         return
-    page=tl.load(BT+sid*STEP+j//2)
-    tok=tl.arange(0,32)
-    col=tl.arange(0,128)
-    pos=page*20480+((j%2)*32+tok[:,None])*320+col[None,:]
-    vv=tl.load(V+pos,mask=(j*32+tok[:,None])<end,other=0.)
-    tl.store(Y+(sid*2080+j)*4096+tok[:,None]+col[None,:]*32,vv)
+    page = tl.load(BT + sid * STEP + j // 2)
+    tok = tl.arange(0, 32)
+    col = tl.arange(0, 128)
+    pos = page * 20480 + ((j % 2) * 32 + tok[:, None]) * 320 + col[None, :]
+    vv = tl.load(V + pos, mask=(j * 32 + tok[:, None]) < end, other=0.0)
+    tl.store(Y + (sid * 2080 + j) * 4096 + tok[:, None] + col[None, :] * 32, vv)
 
 
 def mimo_pack_v_out(value, ends, table, out):
@@ -44,10 +43,12 @@ def mimo_pack_v_out(value, ends, table, out):
     step = table.stride(0)
     if n * step >= 2**31:
         raise ValueError("Index overflow")
-    _check([
-        (value, torch.bfloat16, (pages, 64, 1, 128), (20480, 320, 320, 1)),
-        (ends, torch.int32, (n,), None),
-        (table, torch.int32, (n, table.shape[1]), (step, 1)),
-        (out, torch.bfloat16, (n, 2080, 128, 32), None),
-    ])
+    _check(
+        [
+            (value, torch.bfloat16, (pages, 64, 1, 128), (20480, 320, 320, 1)),
+            (ends, torch.int32, (n,), None),
+            (table, torch.int32, (n, table.shape[1]), (step, 1)),
+            (out, torch.bfloat16, (n, 2080, 128, 32), None),
+        ]
+    )
     return vt32[(2080, n)](value, ends, table, out, step, num_warps=4)

@@ -15,9 +15,11 @@ pytestmark = pytest.mark.skipif(
 
 def _generate(shape, dtype, device):
     n = shape[0]
+
     def alloc(*shape, dtype=torch.bfloat16):
         return torch.zeros(shape, device=device, dtype=dtype)
-    args = (alloc(8*n,4096),alloc(n,8,dtype=torch.float32),alloc(n,4096))
+
+    args = (alloc(8 * n, 4096), alloc(n, 8, dtype=torch.float32), alloc(n, 4096))
 
     yield args
 
@@ -25,7 +27,7 @@ def _generate(shape, dtype, device):
 def _reference(down, weights, out):
     acc = torch.zeros_like(out, dtype=torch.float32)
     for i in range(8):
-        acc.add_((down[i::8].float() * weights[:, i:i+1]).bfloat16().float())
+        acc.add_((down[i::8].float() * weights[:, i : i + 1]).bfloat16().float())
     out.copy_(acc)
 
 

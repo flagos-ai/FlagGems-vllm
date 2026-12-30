@@ -14,14 +14,12 @@ from .._attention_helpers import (
     cdiv_fn,
     compute_kv_seq_mask,
     compute_tile_loop_bounds,
-    find_seq_idx,
     init_softmax_M,
     resolve_seq_and_query_len,
     softmax_step,
     store_segm_reduce_scalars,
 )
 from .._checks import _diffkv
-
 
 logger = logging.getLogger(__name__)
 

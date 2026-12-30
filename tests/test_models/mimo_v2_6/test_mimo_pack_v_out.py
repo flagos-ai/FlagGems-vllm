@@ -4,7 +4,6 @@ import torch
 
 from flaggems_vllm.models import mimo_v2_6 as fgv
 
-
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or "c550" not in torch.cuda.get_device_name().lower(),
     reason="MetaX C550",
@@ -23,7 +22,7 @@ def test_pack_real_layout():
     for row, n in enumerate(ends.tolist()):
         observed = out[row].transpose(-1, -2).reshape(-1, 128)
         assert torch.equal(observed[:n], ref[:n])
-        assert torch.count_nonzero(observed[n:((n+31)//32)*32]) == 0
-        assert torch.all(observed[((n+31)//32)*32:] == -11)
+        assert torch.count_nonzero(observed[n : ((n + 31) // 32) * 32]) == 0
+        assert torch.all(observed[((n + 31) // 32) * 32 :] == -11)
     with pytest.raises(ValueError):
         fgv.mimo_pack_v_out(values, ends, table[:, :-1], out)
