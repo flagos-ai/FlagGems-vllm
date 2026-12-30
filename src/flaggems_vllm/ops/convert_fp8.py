@@ -134,28 +134,8 @@ def _fp8_view(tensor):
     return tensor.view(torch.uint8)
 
 
-def convert_fp8(
-    output: torch.Tensor,
-    input: torch.Tensor,
-    scale: float = 1.0,
-    kv_dtype: str = "fp8",
-) -> None:
-    """Convert between FP16/BF16/FP32 and FP8 (E4M3) storage in place.
-
-    Quantizes when ``input`` is floating point and ``output`` is 1-byte fp8
-    storage (``uint8`` or ``float8_e4m3fn``); dequantizes in the opposite
-    direction. ``scale`` follows vLLM's convention: quantization computes
-    ``input / scale`` and dequantization computes ``fp8 * scale``. ``kv_dtype``
-    selects the fp8 format and must be ``"fp8"`` or ``"fp8_e4m3"`` (E4M3 with
-    satfinite rounding).
-
-    Args:
-        output: destination tensor, same shape/device as ``input``, contiguous.
-        input: source tensor, contiguous.
-        scale: scalar scale factor (default 1.0).
-        kv_dtype: fp8 cache dtype name (default "fp8").
-    """
-    logger.debug("GEMS CONVERT_FP8")
+def _prepare_convert_fp8(output, input, scale, kv_dtype):
+    """Validate arguments and return normalized launch operands, or None."""
     if not isinstance(output, torch.Tensor) or not isinstance(input, torch.Tensor):
         raise TypeError("output and input must be torch.Tensors")
     if not isinstance(scale, (int, float)):
@@ -187,17 +167,45 @@ def convert_fp8(
 
     n = input.numel()
     if n == 0:
-        return
-
+        return None
     in_arg = _fp8_view(input) if dequantize else input
     out_arg = _fp8_view(output) if quantize else output
+    return quantize, in_arg, out_arg, n, float(scale), input.device
+
+
+def convert_fp8(
+    output: torch.Tensor,
+    input: torch.Tensor,
+    scale: float = 1.0,
+    kv_dtype: str = "fp8",
+) -> None:
+    """Convert between FP16/BF16/FP32 and FP8 (E4M3) storage in place.
+
+    Quantizes when ``input`` is floating point and ``output`` is 1-byte fp8
+    storage (``uint8`` or ``float8_e4m3fn``); dequantizes in the opposite
+    direction. ``scale`` follows vLLM's convention: quantization computes
+    ``input / scale`` and dequantization computes ``fp8 * scale``. ``kv_dtype``
+    selects the fp8 format and must be ``"fp8"`` or ``"fp8_e4m3"`` (E4M3 with
+    satfinite rounding).
+
+    Args:
+        output: destination tensor, same shape/device as ``input``, contiguous.
+        input: source tensor, contiguous.
+        scale: scalar scale factor (default 1.0).
+        kv_dtype: fp8 cache dtype name (default "fp8").
+    """
+    logger.debug("GEMS CONVERT_FP8")
+    prepared = _prepare_convert_fp8(output, input, scale, kv_dtype)
+    if prepared is None:
+        return
+    quantize, in_arg, out_arg, n, scale_f32, device = prepared
     grid = lambda meta: (triton.cdiv(n, meta["BLOCK_SIZE"]),)
-    with runtime.torch_device_fn.device(input.device):
+    with runtime.torch_device_fn.device(device):
         _convert_fp8_kernel[grid](
             in_arg,
             out_arg,
             n,
-            float(scale),
+            scale_f32,
             IS_QUANT=quantize,
             SOFTWARE_FP8=_software_fp8_encode(),
         )
