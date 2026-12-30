@@ -15,13 +15,15 @@ from flaggems_vllm.utils.device_info import kernel_supports_fp8_e4m3
 logger = logging.getLogger(__name__)
 
 _TILES_PER_PAGE = 8
+# Software FP8 conversion expands both nibbles to FP32 in the Ascend UB.
+_ASCEND_CHUNKS_PER_TILE = 8
 
 
 @triton.jit
 def _e2m1_to_f32(code):
     # Align the single mantissa bit with bit 22 of FP32. Adding 2*(127-1)
     # rebiases normals. The only smaller magnitudes are 0 and 0.5.
-    code = code.to(tl.uint32)
+    code = code.to(tl.int32)
     mag = code & 7
     payload = tl.where(mag < 2, mag * 252, mag + 252)
     sign = (code & 8) << 28
@@ -41,6 +43,7 @@ def _gather_kernel(
     out_pages,
     TILES_PER_PAGE: tl.constexpr,
     NATIVE_FP8: tl.constexpr,
+    CHUNKS: tl.constexpr,
 ):
     PAGE_ELEMENTS: tl.constexpr = 128 * 128
     CODE_BYTES: tl.constexpr = PAGE_ELEMENTS // 2
@@ -58,24 +61,39 @@ def _gather_kernel(
     # The page stores all 8192 code bytes before the 1024 scale bytes.
     page = cache + src * cache_stride
     start = (tile % TILES_PER_PAGE) * TILE_BYTES
-    byte = start + tl.arange(0, TILE_BYTES)
-    packed = tl.load(page + byte)
-    bits = tl.load(page + CODE_BYTES + byte // 8)
-    if NATIVE_FP8:
-        scales = bits.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-    else:
-        scales = decode_e4m3fn(bits)
-
-    low = _e2m1_to_f32(packed & 15) * scales
-    high = _e2m1_to_f32(packed >> 4) * scales
-    values = tl.interleave(low, high)
-    values = tl.minimum(tl.maximum(values, -448.0), 448.0)
-    if NATIVE_FP8:
-        result = values.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
-    else:
-        result = encode_e4m3fn(values)
-    dest = out + dst * PAGE_ELEMENTS + 2 * start
-    tl.store(dest + tl.arange(0, 2 * TILE_BYTES), result)
+    CHUNK_BYTES: tl.constexpr = TILE_BYTES // CHUNKS
+    for i in range(CHUNKS):
+        offset = start + i * CHUNK_BYTES
+        if CHUNKS > 1:
+            # Contiguous reads for eight code bytes and one scale per group.
+            groups = tl.arange(0, CHUNK_BYTES // 8)
+            packed = tl.load(page + offset + tl.arange(0, CHUNK_BYTES))
+            packed = tl.reshape(packed, (CHUNK_BYTES // 8, 8))
+            bits = tl.load(page + CODE_BYTES + offset // 8 + groups)
+            shifts = tl.arange(0, 2) * 4
+            code = (packed.to(tl.int32)[:, :, None] >> shifts[None, None, :]) & 15
+            scales = decode_e4m3fn(bits)
+            values = _e2m1_to_f32(code) * scales[:, None, None]
+            values = tl.where(((bits & 127) == 127)[:, None, None], -448.0, values)
+            values = tl.reshape(values, (2 * CHUNK_BYTES,))
+        else:
+            byte = offset + tl.arange(0, CHUNK_BYTES)
+            packed = tl.load(page + byte)
+            bits = tl.load(page + CODE_BYTES + byte // 8)
+            if NATIVE_FP8:
+                scales = bits.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+            else:
+                scales = decode_e4m3fn(bits)
+            low = _e2m1_to_f32(packed & 15) * scales
+            high = _e2m1_to_f32(packed >> 4) * scales
+            values = tl.interleave(low, high)
+        values = tl.minimum(tl.maximum(values, -448.0), 448.0)
+        if NATIVE_FP8:
+            result = values.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+        else:
+            result = encode_e4m3fn(values)
+        dest = out + dst * PAGE_ELEMENTS + 2 * offset
+        tl.store(dest + tl.arange(0, 2 * CHUNK_BYTES), result)
 
 
 def gather_nvfp4_index_k_fp8(
@@ -126,6 +144,7 @@ def gather_nvfp4_index_k_fp8(
     if any(t.untyped_storage().data_ptr() == out_storage for t in (kv_cache, *indices)):
         raise ValueError("out must not share storage with the inputs")
 
+    ascend = out.device.type == "npu"
     with torch_device_fn.device(out.device):
         _gather_kernel[(pages * _TILES_PER_PAGE, nreq)](
             kv_cache,
@@ -138,6 +157,8 @@ def gather_nvfp4_index_k_fp8(
             kv_cache.shape[0],
             out.shape[0],
             TILES_PER_PAGE=_TILES_PER_PAGE,
+            CHUNKS=_ASCEND_CHUNKS_PER_TILE if ascend else 1,
             NATIVE_FP8=kernel_supports_fp8_e4m3(),
+            **({"multibuffer": False} if ascend else {}),
         )
     return out
