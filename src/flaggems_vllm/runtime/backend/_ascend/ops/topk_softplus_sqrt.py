@@ -12,7 +12,7 @@
 
 Two implementations share this module:
 
-1. **Hardware-sort path (default on 910B, needs TLE)** 鈥? ``_tle_sort_topk_kernel``
+1. **Hardware-sort path (default on 910B, needs TLE)** — ``_tle_sort_topk_kernel``
    computes ``sqrt(softplus(x)) [+ bias]`` in UB and hands each row directly to
    the Ascend sort engine (``tle.dsa`` ``sort_1d_pack``/``unpack_sort``) without
    materialising an intermediate HBM score buffer.  Per-block results are
@@ -21,7 +21,7 @@ Two implementations share this module:
    and tiny stores.  ``_tle_sort_path`` sizes ``BLOCK_M`` to keep small token
    batches spread across vector cores.
 
-2. **Reduction fallback** 鈥? the original fused persistent-tiled kernel.  Each
+2. **Reduction fallback** — the original fused persistent-tiled kernel.  Each
    program owns ``BLOCK_M`` rows: one wide ``tl.load`` plus vector softplus/
    sqrt/bias over ``[BLOCK_M, BLOCK_E]``, then a per-rank max + masked integer
    ``min`` to recover the winner index ("smallest expert id wins a tie").  It
