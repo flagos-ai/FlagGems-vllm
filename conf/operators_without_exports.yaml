@@ -1,0 +1,13 @@
+# Existing IDs in conf/operators.yaml without an exact __all__ export.
+# Remove an ID when it gains a same-named export or leaves operators.yaml.
+- bmm_w8a8
+- chunk_gated_delta_rule_fwd_intra_npu
+- fused_marlin_moe_w4a16
+- fused_marlin_moe_w8a16
+- fused_moe
+- fused_recurrent_gated_delta_rule
+- gdn_950dt_triton_ascend
+- hc_split_sinkhorn_forward
+- megamhc
+- megamoe_fp8_hygon
+- sparse_mla_fwd_interface

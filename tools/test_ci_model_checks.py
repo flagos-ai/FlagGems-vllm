@@ -64,10 +64,41 @@ class ModelChecksTest(unittest.TestCase):
         self.assertEqual(len(check_no_torch_fallback.check_file(source)), 1)
         self.assertIn(init, check_init_exports.discover_init_files())
         self.assertIn(init, sort_exports.discover_init_files())
-        self.assertEqual(check_exported_symbols.find_violations(set()), [(init, op, 2)])
-        self.assertEqual(check_exported_symbols.find_violations({op}), [])
+        exports = {
+            path: check_exported_symbols.read_all(path.read_text(encoding="utf-8"))
+            for path in check_exported_symbols.collect_inits()
+        }
+        self.assertEqual(
+            check_exported_symbols.find_violations(exports, set()), [(init, op, 2)]
+        )
+        self.assertEqual(check_exported_symbols.find_violations(exports, {op}), [])
         self.assertEqual(check_operator_markers.find_test_file(op, {}), test)
         self.assertTrue(check_operator_markers.check_marker_in_file(test, op))
+
+    def test_model_export_paths_are_recognized_even_after_deletion(self):
+        for subdir in (
+            "common",
+            "common/metax/ops",
+            "demo/common/ops",
+            "demo/ascend/ops",
+        ):
+            pkg = MODELS_ROOT / subdir
+            self.assertTrue(
+                check_exported_symbols.is_operator_init(pkg / "__init__.py")
+            )
+            self.assertFalse(check_exported_symbols.is_operator_init(pkg / "foo.py"))
+
+    def test_metax_moe_uses_exported_operator_id(self):
+        path = "src/flaggems_vllm/runtime/backend/_metax/ops/fused_moe.py"
+        operators = {"fused_moe": {}, "fused_experts_impl": {}}
+        self.assertEqual(
+            derive_changed_operators.derive_operators([path], operators),
+            ["fused_experts_impl"],
+        )
+        bench = self.write(Path("benchmark/test_fused_moe.py"), "")
+        self.assertEqual(
+            check_performance_reference.find_benchmark_file("fused_experts_impl"), bench
+        )
 
     def test_model_uses_exported_id_but_tests_follow_filename(self):
         self.write(

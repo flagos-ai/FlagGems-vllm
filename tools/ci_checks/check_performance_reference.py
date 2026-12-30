@@ -73,6 +73,12 @@ def find_benchmark_file(op_id: str) -> Path | None:
     if direct.exists():
         return direct
 
+    # test_fused_moe.py benchmarks the public fused_experts_impl entry point.
+    if op_id == "fused_experts_impl":
+        moe = BENCHMARK_DIR / "test_fused_moe.py"
+        if moe.exists():
+            return moe
+
     # Inplace variant shares benchmark with base
     if op_id.endswith("_"):
         base = BENCHMARK_DIR / f"test_{op_id[:-1]}.py"

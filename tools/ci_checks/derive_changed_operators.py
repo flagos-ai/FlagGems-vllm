@@ -181,10 +181,11 @@ def derive_operators(changed_files: list[str], all_operators: dict) -> list[str]
             stem = m.group(1)
             if stem == "__init__":
                 continue
-            if stem in all_operators:
-                changed_ops.add(stem)
-            else:
-                changed_ops.add(stem)
+            # The MetaX module exports fused_experts_impl, matching the
+            # accuracy test selected for this path in tools/select_tests.py.
+            if filepath == "src/flaggems_vllm/runtime/backend/_metax/ops/fused_moe.py":
+                stem = "fused_experts_impl"
+            changed_ops.add(stem)
             continue
 
         # Case 6: test file changed (tests/test_<name>.py)

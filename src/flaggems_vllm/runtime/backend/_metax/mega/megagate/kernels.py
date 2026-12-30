@@ -486,9 +486,15 @@ def _project(
                 w = _load_operand(W, ex + BN, h, SW0, SW1, 0, 0, False)
             for i in tl.static_range(len(rows)):
                 prev = acc[half * len(rows) + i]
-                updated += (
-                    tl.dot(xs[i], w, prev) if X_FIRST else tl.dot(w, xs[i], prev),
-                )
+                lhs, rhs = (xs[i], w) if X_FIRST else (w, xs[i])
+                if BLOCKS * BK > 4096:
+                    # Long MMA chains can cross a BF16 rounding midpoint on C550.
+                    # Keep the FP32 sum outside the dot. A plain add can be
+                    # folded back into the MMA accumulator by the compiler.
+                    value = tl.fma(tl.dot(lhs, rhs), 1.0, prev)
+                else:
+                    value = tl.dot(lhs, rhs, prev)
+                updated += (value,)
         acc = updated
     if DIRECT:
         return acc[0], acc[1]
