@@ -15,14 +15,22 @@
 import dataclasses
 import math
 import random
+import statistics
+from dataclasses import asdict
 from typing import List
 
 import pytest
 import torch
 
 import flaggems_vllm
+from tests.sparse_flash_attention_utils import (
+    HYGON_SPARSE_FWD_SHAPES,
+    make_hygon_indices,
+)
 
 from . import base
+from .conftest import Config, emit_record_logger, update_result
+from .consts import BenchmarkMetrics, BenchmarkResult, BenchMode
 
 
 def _get_vllm_flashmla_sparse_reference():
@@ -345,3 +353,150 @@ def test_flash_mla_sparse_fwd_metax_hq8_decode_benchmark():
     native = pytest.importorskip("flash_mla.flash_mla_interface")
     bench = MetaxHq8DecodeBenchmark(native.flash_mla_sparse_fwd)
     bench.run()
+
+
+def _load_hygon_flashmla_baseline():
+    try:
+        import flash_mla.flash_mla_interface as das_fm
+
+        return das_fm, "flash_mla.flash_mla_interface"
+    except ImportError:
+        pass
+    if HAS_VLLM_FLASHMLA_SPARSE:
+        return vllm_flash_mla_sparse_fwd, "vllm.v1.attention.ops.flashmla"
+    return None, None
+
+
+class HygonFlashmlaSparseBenchmark:
+    """Paired cold-L2 benchmark for Hygon DCU flash_mla_sparse_fwd."""
+
+    def __init__(self, device=None):
+        self.device = device or flaggems_vllm.device
+        self.baseline_mod, self.baseline_name = _load_hygon_flashmla_baseline()
+        self.l2_flush = None
+
+    def _bench_ms(self, fn, warmup=8, iters=20):
+        for _ in range(warmup):
+            fn()
+        torch.cuda.synchronize()
+        times = []
+        for _ in range(iters):
+            self.l2_flush.zero_()
+            ev0 = torch.cuda.Event(enable_timing=True)
+            ev1 = torch.cuda.Event(enable_timing=True)
+            ev0.record()
+            fn()
+            ev1.record()
+            torch.cuda.synchronize()
+            times.append(ev0.elapsed_time(ev1))
+        return statistics.median(times)
+
+    def _paired_bench(self, candidate_fn, baseline_fn, warmup, iters):
+        samples = []
+        for rep in range(2):
+            funcs = (
+                (candidate_fn, baseline_fn) if rep == 0 else (baseline_fn, candidate_fn)
+            )
+            pair = [self._bench_ms(fn, warmup=warmup, iters=iters) for fn in funcs]
+            samples.append(pair if rep == 0 else pair[::-1])
+        ours = statistics.median(x[0] for x in samples)
+        ref = statistics.median(x[1] for x in samples)
+        assert math.isfinite(ours) and ours > 0, "invalid candidate timing"
+        assert math.isfinite(ref) and ref > 0, "invalid baseline timing"
+        return ours, ref
+
+    @torch.inference_mode()
+    def run(self):
+        if self.baseline_mod is None:
+            pytest.skip(
+                "Hygon FlashMLA baseline (flash_mla / vllm flashmla) is unavailable"
+            )
+        baseline_fn = (
+            self.baseline_mod.flash_mla_sparse_fwd
+            if hasattr(self.baseline_mod, "flash_mla_sparse_fwd")
+            else self.baseline_mod
+        )
+        self.l2_flush = torch.empty(
+            64 * 1024 * 1024, dtype=torch.int32, device=self.device
+        )
+        kv_pool = {}
+        for group, s_q, h_q, d_qk, s_kv, topk, has_sink in HYGON_SPARSE_FWD_SHAPES:
+            torch.manual_seed(42)
+            key = (s_kv, d_qk)
+            if key not in kv_pool:
+                kv_pool.clear()
+                torch.cuda.empty_cache()
+                kv_pool[key] = (
+                    torch.randn(s_kv, 1, d_qk, device=self.device, dtype=torch.bfloat16)
+                    * 0.1
+                )
+            kv = kv_pool[key]
+            q = (
+                torch.randn(s_q, h_q, d_qk, device=self.device, dtype=torch.bfloat16)
+                * 0.1
+            )
+            idx = make_hygon_indices(s_q, s_kv, topk, self.device)
+            sink = (
+                torch.randn(h_q, device=self.device, dtype=torch.float32)
+                if has_sink
+                else None
+            )
+            scale = d_qk**-0.5
+
+            def candidate():
+                return flaggems_vllm.flash_mla_sparse_fwd(
+                    q, kv, idx, scale, 512, sink, None
+                )[0]
+
+            def baseline():
+                return baseline_fn(q, kv, idx, scale, 512, sink, None)[0]
+
+            max_err = (candidate().float() - baseline().float()).abs().max().item()
+            assert max_err <= 0.015, f"Accuracy mismatch {max_err}"
+
+            iters = 10 if s_q * topk >= 8_000_000 else 25
+            warmup = 4 if iters == 10 else 8
+            ours_ms, ref_ms = self._paired_bench(candidate, baseline, warmup, iters)
+            name = f"{group}_q{s_q}_h{h_q}_d{d_qk}_k{topk}"
+            print(
+                f"FLASHMLA_HYGON_RESULT case={name} baseline={self.baseline_name} "
+                f"candidate_ms={ours_ms:.4f} baseline_ms={ref_ms:.4f} "
+                f"speedup={ref_ms / ours_ms:.4f} max_err={max_err:.5f}"
+            )
+            metrics = BenchmarkMetrics(
+                shape_detail={
+                    "case": name,
+                    "op": "flash_mla_sparse_fwd",
+                    "q": (s_q, h_q, d_qk),
+                    "s_kv": s_kv,
+                    "topk": topk,
+                    "baseline": self.baseline_name,
+                },
+                latency_base=ref_ms,
+                latency=ours_ms,
+                speedup=ref_ms / ours_ms,
+            )
+            result = BenchmarkResult(
+                op_name="flash_mla_sparse_fwd",
+                dtype=str(torch.bfloat16),
+                mode=BenchMode.KERNEL.value,
+                level=Config.bench_level.value,
+                result=[metrics],
+            )
+            update_result(result.op_name, asdict(result), merge_by_dtype=True)
+            emit_record_logger(result.to_json())
+        kv_pool.clear()
+        torch.cuda.empty_cache()
+
+
+@pytest.mark.flash_mla_sparse_fwd
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "hygon"
+    or not torch.cuda.is_available()
+    or torch.version.hip is None,
+    reason="requires a Hygon DCU",
+)
+def test_flash_mla_sparse_fwd_hygon_perf():
+    if Config.user_desired_dtypes and torch.bfloat16 not in Config.user_desired_dtypes:
+        pytest.skip("torch.bfloat16 is not in --dtypes")
+    HygonFlashmlaSparseBenchmark().run()

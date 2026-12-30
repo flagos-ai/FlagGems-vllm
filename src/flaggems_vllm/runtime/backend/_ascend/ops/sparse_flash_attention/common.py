@@ -44,11 +44,11 @@ PIPE_SLOTS = 3
 PIPE_STATE_ROWS = 2 + PIPE_SLOTS  # max, sum, then one alpha per ring slot
 PIPE_KV_ROWS = 512
 TILED_KV_ROWS = 256
-# Ascend 910B UB/L1 tile budgets: keep each FP32 softmax tile <= 32 KiB
-# (8192 elements), each FP32 output accumulator tile <= 16 KiB (4096 elements),
-# and full 512-col value tiles when the BF16/FP16 weight tile is <= 8 KiB.
+# Ascend 910B UB/L1 tile budgets: keep each FP32 softmax and output accumulator
+# tile <= 32 KiB (8192 elements), and full 512-col value tiles when the
+# BF16/FP16 weight tile is <= 8 KiB.
 SOFTMAX_UB_ELEMENTS = 8192
-OUTPUT_UB_ELEMENTS = 4096
+OUTPUT_UB_ELEMENTS = 8192
 VALUE_L1_FULL_WEIGHT_ELEMENTS = 4096
 MAX_INLINE_TAIL_ROWS = 4
 # Keep the short-tail path for 2048 tokens at 16 padded heads (~64 MiB)
