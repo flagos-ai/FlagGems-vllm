@@ -431,7 +431,7 @@ def moe_sum(
     expert_map: torch.Tensor | None = None,
 ):
     """Sum routed outputs, optionally excluding padding and nonlocal experts."""
-    logger.debug("GEMS_ILUVATAR MOE SUM")
+    logger.debug("GEMS_ILUVATAR MOE_SUM")
     _check_moe_sum_inputs(input, output)
     num_tokens, topk, hidden_size = input.shape
     if topk_ids is not None and (
