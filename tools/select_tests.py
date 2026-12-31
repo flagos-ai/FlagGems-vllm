@@ -1008,7 +1008,7 @@ def _in_target_scope(target: str, root: str) -> bool:
     # A legacy op and a model op may share a filename. Model targets require
     # an explicit model scope, including when resolving tuning keys.
     return target.startswith(f"{root}/") and not target.startswith(
-        f"{root}/test_models/"
+        f"{root}/test_model_ops/"
     )
 
 
@@ -1050,14 +1050,14 @@ MEGAGATE_SOURCE_DIRS = (
 
 
 def _model_targets(path: str, targets: set[str], root: str) -> list[str]:
-    """Match common and vendor ops within one model, regardless of backend."""
+    """Match default and vendor ops within one model, regardless of backend."""
     if not path.endswith(".py"):
         return []
     model, _, relative = path.removeprefix(MODEL_SOURCE_ROOT).partition("/")
-    scope = f"{root}/test_models"
+    scope = f"{root}/test_model_ops"
     if relative and model != "common":
         scope = f"{scope}/{model}"
-        if "/ops/" in relative and not relative.endswith("/__init__.py"):
+        if "/ops/" in path and not path.endswith("/__init__.py"):
             matches = matching_targets_for_stem(Path(path).stem, targets, scope)
             if matches:
                 return matches
@@ -1200,8 +1200,8 @@ def benchmarks_for_source(path: str, benchmarks: set[str]) -> list[str]:
 def tests_for_benchmark(path: str, tests: set[str]) -> list[str]:
     stem = Path(path).stem.removeprefix("test_")
     root = "tests"
-    if path.startswith("benchmark/test_models/"):
-        root = f"tests/test_models/{path.split('/')[2]}"
+    if path.startswith("benchmark/test_model_ops/"):
+        root = f"tests/test_model_ops/{path.split('/')[2]}"
     targets = set(matching_targets_for_stem(stem, tests, root))
     # Reuse existing dependencies when benchmark and functional names differ.
     for source, benchmarks in EXPLICIT_SOURCE_TO_BENCHMARKS.items():

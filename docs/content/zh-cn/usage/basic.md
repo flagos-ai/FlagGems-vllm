@@ -15,7 +15,7 @@ FlagGems-vllm 提供了面向 vLLM 大模型推理的高性能特化算子。**F
 
 ## 直接调用算子
 
-所有特化算子均可直接从 `flaggems_vllm` 包导入调用。推荐的使用模式如下：
+以下算子可直接从 `flaggems_vllm` 导入。模型定制算子的导入方式见[调用模型定制算子](#model-operators)。
 
 ```python
 import torch
@@ -56,26 +56,55 @@ weight = torch.randn((4096,), device='cuda', dtype=torch.float16)
 output = flaggems_vllm.fused_add_rms_norm(hidden, residual, weight, eps=1e-6)
 ```
 
+## 调用模型定制算子 {#model-operators}
+
+从 `flaggems_vllm.models` 导入 `common` 调用跨模型共享算子，或导入对应的模型包调用专用算子。各包会自动选择当前后端的实现。
+
+```python
+import torch
+import flag_gems
+from flaggems_vllm.models import common, minimax_m3
+
+flag_gems.enable()
+
+# 1. 小批量 MoE 路由对齐（最多 64 条路由、64 个专家，块大小为 16）
+topk_ids = torch.tensor([[0, 1], [1, 2]], device="cuda", dtype=torch.int32)
+sorted_ids, expert_ids, num_tokens = common.moe_align_block_size_small_fused(
+    topk_ids, num_experts=8, block_size=16
+)
+
+# 2. MiniMax M3 读取一页 NVFP4 索引键并反量化到 FP8 缓冲区
+kv_cache = torch.zeros((1, 128, 72), device="cuda", dtype=torch.uint8)
+block_table = torch.tensor([[0]], device="cuda", dtype=torch.int32)
+num_pages = torch.tensor([1], device="cuda", dtype=torch.int32)
+page_offsets = torch.tensor([0], device="cuda", dtype=torch.int32)
+out = torch.empty((1, 128, 128), device="cuda", dtype=torch.float8_e4m3fn)
+output = minimax_m3.gather_nvfp4_index_k_fp8(
+    kv_cache, block_table, num_pages, page_offsets, max_num_pages=1, out=out
+)
+```
+
 ## 查询可用算子
 
-直接从 `flaggems_vllm.ops.__all__` 获取已导出的全部可用特化算子列表：
+通过各包的 `__all__` 查看该包导出的算子。
 
 ```python
 import flaggems_vllm
+from flaggems_vllm.models import common, minimax_m3
 
-ops = flaggems_vllm.ops.__all__
-print(f"可用算子总数: {len(ops)}")
-print(ops[:10])  # 前 10 个算子
+print(flaggems_vllm.ops.__all__)
+print(common.__all__)
+print(minimax_m3.__all__)
 ```
 
 ## 仅支持直接调用机制
 
 > [!IMPORTANT]
-> **设计说明**：FlagGems-vllm 专为 vLLM 专用特化与融合算子设立，**只支持直接调用方式（`flaggems_vllm.<op>()`），不支持向 PyTorch 注册分发**，亦不支持 `flaggems_vllm.use_gems`。
+> **设计说明**：FlagGems-vllm 专为 vLLM 专用特化与融合算子设立，**只支持直接调用公开 API，不支持向 PyTorch 注册分发**，亦不支持 `flaggems_vllm.use_gems`。
 >
 > 部分融合算子在内部使用 `torch.library.custom_op`，为 `torch.compile` 编译追踪
 > 和原地修改元数据提供边界。这不代表将通用 PyTorch 算子替换注册到 dispatcher；
-> 调用方仍应始终调用导出的 `flaggems_vllm.<op>()` wrapper（而非直接调用
+> 调用方应使用相应包导出的公开函数（而非直接调用
 > `torch.ops`），它会在保留公共 wrapper 和 custom-op 边界的前提下，分派到包
 > 初始化时为当前后端绑定的实现。
 >

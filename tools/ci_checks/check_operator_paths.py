@@ -115,7 +115,8 @@ def check_paths(base: str, head: str, repo_root: Path) -> list[str]:
             if functions:
                 names = ", ".join(sorted(functions))
                 expected = (
-                    "models/common/ops/ or models/<model_or_common>/<backend>/ops/"
+                    "models/<model_or_common>/ops/ or "
+                    "models/<model_or_common>/<backend>/ops/"
                     if MODELS_ROOT in path.parents
                     else "ops/, deprecated/, or ops/FLA/"
                 )

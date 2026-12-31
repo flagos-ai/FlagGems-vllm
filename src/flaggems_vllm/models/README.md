@@ -24,7 +24,7 @@ models/
 ├── kimi_k3/                 # Kimi-K3
 └── minimax_m3/              # MiniMax-M3
     ├── __init__.py          # Backend selection and exports
-    ├── common/ops/          # Default implementations for MiniMax M3
+    ├── ops/                 # Default implementations for MiniMax M3
     ├── ascend/ops/
     ├── hygon/ops/
     ├── metax/ops/
@@ -49,19 +49,19 @@ the shared default.
 
 ## Adding an operator
 
-1. For shared operators, use `common/ops/` for defaults and
-   `common/<vendor>/ops/` for overrides. For model-specific operators, use
-   `<model>/common/ops/` and `<model>/<vendor>/ops/`.
+1. Use `<scope>/ops/` for defaults and `<scope>/<vendor>/ops/` for overrides.
+   Set `<scope>` to `common` for shared operators or the model directory name
+   for model-specific operators.
 2. Import the function in the corresponding `ops/__init__.py` and add its name
    to `__all__`. Register new operators in `conf/operators.yaml`.
 3. For an override, match the default implementation's filename, function name
    and signature.
-4. Add an accuracy test and a benchmark using the implementation's filename.
-   Use `common` for shared operators and the model directory name otherwise.
+4. Use the implementation filename without `.py` for `<file>` in both test
+   paths. Mark both tests with the exported operator ID.
 
 ```text
-tests/test_models/<model_or_common>/test_<op>.py
-benchmark/test_models/<model_or_common>/test_<op>.py
+tests/test_model_ops/<scope>/test_<file>.py
+benchmark/test_model_ops/<scope>/test_<file>.py
 ```
 
 ## CI test selection

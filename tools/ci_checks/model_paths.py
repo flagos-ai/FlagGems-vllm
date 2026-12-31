@@ -33,11 +33,11 @@ def model_backend(path: Path) -> str | None:
     if MODELS_ROOT not in path.parents:
         return None
     parts = path.relative_to(MODELS_ROOT).parts
-    if len(parts) >= 3 and parts[:2] == ("common", "ops"):
+    if len(parts) >= 3 and parts[1] == "ops":
         return "common"
     if len(parts) >= 4 and parts[2] == "ops":
-        model, backend = parts[:2]
-        if model == backend == "common" or backend.startswith("_"):
+        backend = parts[1]
+        if backend == "common" or backend.startswith("_"):
             return None
         return backend
     return None
@@ -75,7 +75,7 @@ def model_operator_ids(path: Path) -> set[str]:
     elif (
         len(path.parts) == 4
         and path.parts[0] in ("tests", "benchmark")
-        and path.parts[1] == "test_models"
+        and path.parts[1] == "test_model_ops"
         and path.stem.startswith("test_")
     ):
         model = path.parts[2]
@@ -89,5 +89,5 @@ def model_test_path(root: Path, op_id: str) -> Path | None:
     """Model tests and benchmarks use the implementation stem, not always the ID."""
     for (model, stem), names in _model_exports(MODELS_ROOT.resolve()).items():
         if op_id in names:
-            return root / "test_models" / model / f"test_{stem}.py"
+            return root / "test_model_ops" / model / f"test_{stem}.py"
     return None
