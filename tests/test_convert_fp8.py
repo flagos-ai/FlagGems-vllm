@@ -45,6 +45,7 @@ STORAGE_DTYPES = [torch.uint8, FP8_E4M3FN]
 
 _NATIVE_OP = None
 _NATIVE_RESOLVED = False
+_NATIVE_NONFINITE_MATCH = None
 
 
 def _native_op():
@@ -53,6 +54,33 @@ def _native_op():
         _NATIVE_OP = workloads.usable_native(DEVICE)
         _NATIVE_RESOLVED = True
     return _NATIVE_OP
+
+
+def _native_nonfinite_matches_reference():
+    """Whether vLLM's native op encodes non-finite inputs like the reference.
+
+    Some backends differ here: Hygon's native kernel converts +/-inf to signed
+    NaN and keeps the NaN sign, while CUDA/CPU satfinite emits +/-448 and
+    canonicalizes NaN to 0x7f. Detect the behavior once and skip non-finite
+    values in the native differential test only where it diverges.
+    """
+    global _NATIVE_NONFINITE_MATCH
+    if _NATIVE_NONFINITE_MATCH is None:
+        native = _native_op()
+        if native is None:
+            return True
+        src = torch.tensor(
+            [float("inf"), float("-inf"), float("nan"), -float("nan")],
+            dtype=torch.float32,
+            device=DEVICE,
+        )
+        out = torch.empty(src.shape, dtype=torch.uint8, device=DEVICE)
+        native(out, src, 1.0, "fp8")
+        _SYNC()
+        _NATIVE_NONFINITE_MATCH = torch.equal(
+            utils.to_reference(out), utils.to_reference(_quant_reference(src, 1.0))
+        )
+    return _NATIVE_NONFINITE_MATCH
 
 
 SMALL_SHAPES = ((), (7,), (33, 5), (1, 256))
@@ -381,6 +409,11 @@ def test_matches_vllm_native_quantize(dtype, scale):
     values.view(-1)[: len(SPECIAL_VALUES)] = torch.tensor(
         SPECIAL_VALUES, dtype=dtype, device=DEVICE
     )
+    # When the native kernel does not share the reference's non-finite
+    # encoding, still compare the finite values bit-for-bit; non-finite
+    # encoding stays covered by test_special_values_and_saturation.
+    compare_nonfinite = _native_nonfinite_matches_reference()
+    finite = utils.to_reference(torch.isfinite(values))
     for storage_dtype in STORAGE_DTYPES:
         ours_bits = torch.empty(values.shape, dtype=torch.uint8, device=DEVICE)
         theirs_bits = torch.empty(values.shape, dtype=torch.uint8, device=DEVICE)
@@ -389,7 +422,12 @@ def test_matches_vllm_native_quantize(dtype, scale):
         )
         native(_as_storage(theirs_bits, storage_dtype), values, scale, "fp8")
         _SYNC()
-        utils.gems_assert_equal(ours_bits, utils.to_reference(theirs_bits))
+        ours_ref = utils.to_reference(ours_bits)
+        theirs_ref = utils.to_reference(theirs_bits)
+        if not compare_nonfinite:
+            ours_ref = ours_ref[finite]
+            theirs_ref = theirs_ref[finite]
+        utils.gems_assert_equal(ours_ref, theirs_ref)
 
 
 @pytest.mark.convert_fp8
