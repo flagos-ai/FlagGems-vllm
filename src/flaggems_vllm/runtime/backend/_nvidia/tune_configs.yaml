@@ -3270,6 +3270,33 @@ gemma4_routing_partial:
     num_warps: 4
     num_stages: 1
 
+concat_and_cache_mla_rope_fused:
+  # One program applies RoPE and writes the cache for one token.
+  - META: {HEAD_BLOCK: 4, KV_BLOCK: 128}
+    num_warps: 4
+    num_stages: 1
+  - META: {HEAD_BLOCK: 8, KV_BLOCK: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {HEAD_BLOCK: 16, KV_BLOCK: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {HEAD_BLOCK: 16, KV_BLOCK: 512}
+    num_warps: 1
+    num_stages: 1
+  - META: {HEAD_BLOCK: 16, KV_BLOCK: 512}
+    num_warps: 2
+    num_stages: 1
+  - META: {HEAD_BLOCK: 16, KV_BLOCK: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {HEAD_BLOCK: 16, KV_BLOCK: 512}
+    num_warps: 8
+    num_stages: 1
+  - META: {HEAD_BLOCK: 8, KV_BLOCK: 512}
+    num_warps: 4
+    num_stages: 1
+
 ngram_compute_n_gram_ids:
   # BLOCK_SIZE is the flattened (token, config) tile per program.
   - META: {BLOCK_SIZE: 64}
