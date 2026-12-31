@@ -198,7 +198,10 @@ if _MEGAMOE_BACKEND == "metax":
     from benchmark.test_megamoe import create_workspace
     from flaggems_vllm import megamoe
     from flaggems_vllm.runtime import device
-    from flaggems_vllm.runtime.backend._metax.mega.megamoe.kernel import (
+
+    # These probes exercise individual JIT helpers and the workspace planner.
+    # All full forwards go through the public megamoe entry point.
+    from flaggems_vllm.runtime.backend._metax.mega.megamoe.kernel import (  # noqa: flaggems_vllm_dispatch
         _return_packet,
         _symmetric_int8,
         plan_workspace,
@@ -216,11 +219,47 @@ if _MEGAMOE_BACKEND == "metax":
     ]
 
     @pytest.fixture(scope="module")
-    def shmem():
+    def bridge(tmp_path_factory):
+        # Use the same explicit build as the benchmark, once per pytest process.
+        # Keep the adapters out of the source tree and out of other tests' env.
+        host = os.environ.get("MEGAMOE_HOST_LIB")
+        device_lib = os.environ.get("MEGAMOE_DEVICE_LIB")
+        sdk = Path(os.environ.get("MACA_PATH", "/opt/maca"))
+        shmem_lib = os.environ.get("MXSHMEM_DEVICE_LIB")
+        if not host or not device_lib:
+            output = tmp_path_factory.mktemp("megamoe") / "bridge"
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "benchmark.test_megamoe",
+                    "--prepare",
+                    "build",
+                    "--sdk",
+                    str(sdk),
+                    # Use the mxSHMEM archive target validated on MACA 3.8 C550.
+                    # With "native" the adapter crashes during initialization.
+                    "--arch",
+                    "xcore1000",
+                    "--output",
+                    str(output),
+                ],
+                check=True,
+                timeout=600,
+            )
+            host = str(output / "megamoe_host.so")
+            device_lib = str(output / "megamoe_sync.bc")
+        return host, (
+            ("megamoe_sync", device_lib),
+            ("mxshmem", shmem_lib or str(sdk / "lib/libmxshmem_device.bc")),
+        )
+
+    @pytest.fixture(scope="module")
+    def shmem(bridge):
         # Even a local SDK device call requires an initialized SHMEM device state.
         torch.empty(1, device="cuda")
-        importlib.import_module("vllm._custom_ops")
-        library = ctypes.CDLL(os.environ["MEGAMOE_HOST_LIB"])
+        host, _ = bridge
+        library = ctypes.CDLL(host)
         library.mxshmem_broadcast_bytes_wrapper.argtypes = [
             ctypes.c_void_p,
             ctypes.c_size_t,
@@ -228,18 +267,28 @@ if _MEGAMOE_BACKEND == "metax":
         ]
         library.mxshmem_all_success_wrapper.argtypes = [ctypes.c_int]
         library.mxshmem_all_success_wrapper.restype = ctypes.c_int
-        library.mxshmem_init_wrapper()
-        yield library
-        torch.cuda.synchronize()
-        library.mxshmem_finalize_wrapper()
+        with pytest.MonkeyPatch.context() as env:
+            if "MXSHMEM_BOOTSTRAP" not in os.environ:
+                env.setenv("MXSHMEM_BOOTSTRAP", "MPI")
+            if "MXSHMEM_SYMMETRIC_SIZE" not in os.environ:
+                env.setenv("MXSHMEM_SYMMETRIC_SIZE", "2G")
+            library.mxshmem_init_wrapper()
+            try:
+                yield library
+            finally:
+                torch.cuda.synchronize()
+                library.mxshmem_finalize_wrapper()
 
     @pytest.fixture
-    def workspace(shmem):
+    def workspace(shmem, bridge):
+        _, extern_libs = bridge
         with ExitStack() as stack:
 
             def build(*args, **kwargs):
                 return stack.enter_context(
-                    create_workspace(*args, shmem=shmem, **kwargs)
+                    create_workspace(
+                        *args, shmem=shmem, extern_libs=extern_libs, **kwargs
+                    )
                 )
 
             yield build
@@ -470,7 +519,7 @@ if _MEGAMOE_BACKEND == "metax":
 
     def test_public_backend_exports(workspace):
         import flaggems_vllm
-        from flaggems_vllm.runtime.backend._metax.ops.megamoe import (
+        from flaggems_vllm.runtime.backend._metax.ops.megamoe import (  # noqa: flaggems_vllm_dispatch
             megamoe as backend_entry,
         )
 
@@ -994,9 +1043,39 @@ if _MEGAMOE_BACKEND == "metax":
         with pytest.raises(AssertionError):
             assert_moe_output(expected.float(), expected)
 
+    def _cpu_block_reference(
+        pool, scales, weights, w1, s1, w2, s2, experts, blocks, block_m
+    ):
+        """Evaluate the packed expert rows without requiring vendor vLLM extensions."""
+        rows = blocks * block_m
+        x = pool[:rows].cpu().int().view(blocks, block_m, -1)
+        ids = experts.cpu().long()
+        # The oracle packs gate and up in alternating groups of eight channels.
+        gu = torch.bmm(x, w1.cpu().int()[ids].transpose(1, 2)).float()
+        gu = gu * scales[:rows].cpu().view(blocks, block_m, 1) * s1.cpu()[ids]
+        gu = gu.bfloat16().view(rows, -1, 2, 8).transpose(1, 2).reshape(rows, -1)
+        gate, up = gu.float().chunk(2, dim=1)
+        silu = (gate / (1 + torch.exp(-gate))).bfloat16()
+        act = (silu.float() * up).bfloat16()
+        amax = act.float().abs().amax(dim=1, keepdim=True)
+        scale = torch.where(amax > 0, torch.div(amax, 127.0), 1.0)
+        q = (act.float() / scale).round().clamp(-127, 127).to(torch.int8)
+        partial = torch.bmm(
+            q.int().view(blocks, block_m, -1), w2.cpu().int()[ids].transpose(1, 2)
+        ).float()
+        partial = partial * scale.view(blocks, block_m, 1) * s2.cpu()[ids]
+        partial = partial.reshape(rows, -1) * weights[:rows].cpu().view(rows, 1)
+        return (
+            q.to(pool.device),
+            scale.to(pool.device),
+            partial.bfloat16().to(pool.device),
+            act,
+            gu,
+        )
+
     @pytest.mark.parametrize("rank_reduce", [False, True])
     def test_strict_formula_and_dispatch_graph(workspace, shmem, rank_reduce):
-        # Run the migrated full53 oracle on fresh data, not recorded PASS summaries.
+        # Use the benchmark's exact checks with independent CPU intermediates.
         x, xs, w1, w2, s1, s2, routes, weights = make_inputs(17, 128, 128, 4, 2)
         ws = workspace(
             x,
@@ -1039,7 +1118,7 @@ if _MEGAMOE_BACKEND == "metax":
                 shmem,
                 True,
                 phase,
-                formula_reference=benchmark_module.formula_numerical_reference,
+                formula_reference=_cpu_block_reference,
             )
 
         run()
@@ -1388,12 +1467,6 @@ else:
     from baseline import megamoe_fp8 as _fp8_baseline  # noqa: E402
 
     _IS_ASCEND = flaggems_vllm.vendor_name == "ascend"
-    if flaggems_vllm.vendor_name == "nvidia":
-        from flaggems_vllm.runtime.backend._nvidia.hopper.ops import (  # noqa: E402
-            megamoe as hopper_megamoe,
-        )
-    else:
-        hopper_megamoe = None
     from flaggems_vllm.testing.megamoe import StandaloneNvshmem  # noqa: E402
     from flaggems_vllm.testing.megamoe import (  # noqa: E402
         ascend_reference,
@@ -1472,6 +1545,10 @@ else:
         reason="requires Hopper with FlagTree TLE",
     )
     def test_megamoe_fp8_is_exported_on_hopper():
+        from flaggems_vllm.runtime.backend._nvidia.hopper.ops import (  # noqa: flaggems_vllm_dispatch
+            megamoe as hopper_megamoe,
+        )
+
         assert callable(hopper_megamoe.megamoe_fp8)
         assert flaggems_vllm.megamoe_fp8 is hopper_megamoe.megamoe_fp8
 
@@ -1684,7 +1761,7 @@ else:
             )
             pool_size = pool_tokens(topk_all, config)
             context = make_context(config, runtime, pool_size)
-            output = hopper_megamoe.megamoe_fp8(
+            output = flaggems_vllm.megamoe_fp8(
                 *operands,
                 context,
                 stages=config.stages,
@@ -1775,7 +1852,7 @@ else:
                 args.tokens,
             )
             dist.barrier()
-            output = megamoe_int8(
+            output = flaggems_vllm.megamoe_int8(
                 input_int8,
                 input_scales,
                 topk_ids,
@@ -1828,17 +1905,35 @@ else:
         )
 
     from flaggems_vllm.runtime import device  # noqa: E402
-    from flaggems_vllm.runtime.backend._hygon.mega.megamoe.api import (  # noqa: E402
+
+    # The Hygon contract tests inspect the original signatures, JIT parameters
+    # and synchronization primitives even on hosts without Hygon dispatch.
+    from flaggems_vllm.runtime.backend import (  # noqa: E402, flaggems_vllm_dispatch
+        _hygon,
+    )
+    from flaggems_vllm.runtime.backend._hygon.mega.megamoe import (  # noqa: E402, flaggems_vllm_dispatch
+        HygonFP8MegaMoELocalScratchPool,
+        HygonFP8MegaMoEWeights,
+        HygonFP8MegaMoEWorkspace,
         MegaMoEContext,
         MegaMoETileConfig,
         MegaMoEWeights,
         default_tile_config,
+        kernel,
+        megamoe_fp8,
         megamoe_int8,
+        prepare_hidden,
         prepare_megamoe_int8,
     )
-    from flaggems_vllm.runtime.backend._hygon.mega.megamoe.kernel import (  # noqa: E402
-        _local_epoch_barrier,
+    from flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8 import (  # noqa: E402, flaggems_vllm_dispatch
+        _bucket_geometry,
+        _disable_hcu_buffer_ops,
+        _persistent_fp8_megamoe,
+        _prepare_bitmap_dispatch,
+        _prepare_routed_dispatch,
     )
+
+    _local_epoch_barrier = kernel._local_epoch_barrier
 
     # The native EP baseline is written against the HCU vLLM build, so it is only
     # imported on Hygon. Other vLLM versions do not provide the classes it extends.
@@ -1964,8 +2059,6 @@ else:
 
     @pytest.mark.megamoe_int8
     def test_hygon_barrier_uses_cooperative_fail_closed_launch():
-        from flaggems_vllm.runtime.backend._hygon.mega.megamoe import kernel
-
         assert "prepare_megamoe_int8" in inspect.getsource(megamoe_int8)
         launch_source = inspect.getsource(prepare_megamoe_int8)
         publish_source = kernel._publish_epoch.src
@@ -2168,6 +2261,15 @@ else:
                 top_k=8,
             )
 
+    def _hygon_exports():
+        # Keep the ops import lazy. The export test isolates unrelated TLE/HIP
+        # dependencies when running on another vendor.
+        from flaggems_vllm.runtime.backend._hygon import (  # noqa: flaggems_vllm_dispatch
+            ops,
+        )
+
+        return ops, ops.megamoe
+
     @pytest.mark.megamoe
     @pytest.mark.megamoe_int8
     def test_hygon_public_export_smoke():
@@ -2176,8 +2278,7 @@ else:
         if device.vendor_name != "hygon":
             pytest.skip("public MegaMoE dispatch is installed only on Hygon")
 
-        import flaggems_vllm
-        from flaggems_vllm.runtime.backend._hygon.ops import megamoe as backend
+        _, backend = _hygon_exports()
 
         assert callable(backend.megamoe_int8)
         assert backend.prepare_megamoe_int8 is prepare_megamoe_int8
@@ -2215,7 +2316,7 @@ else:
     def test_megamoe_is_exported():
         require_ascend(1)
         import flaggems_vllm as fg
-        from flaggems_vllm.runtime.backend._ascend.ops.megamoe import (
+        from flaggems_vllm.runtime.backend._ascend.ops.megamoe import (  # noqa: flaggems_vllm_dispatch
             megamoe,
             prepare_megamoe,
         )
@@ -2843,9 +2944,6 @@ else:
         dist.init_process_group("gloo", timeout=timedelta(seconds=120))
         try:
             import flaggems_vllm
-            from flaggems_vllm.runtime.backend._hygon.mega import (
-                megamoe as _hygon_fp8_backend,
-            )
 
             device = torch.device("cuda", rank)
             weights = tuple(_fp8_hygon_random_weights(device, 387223 + rank))
@@ -2866,16 +2964,14 @@ else:
                     "deepgemm_native" if native_baseline is not None else "torch_fp32"
                 )
                 try:
-                    local_pool = _hygon_fp8_backend.HygonFP8MegaMoELocalScratchPool(
-                        1024, device=device
-                    )
+                    local_pool = HygonFP8MegaMoELocalScratchPool(1024, device=device)
                     pool = torch.randperm(
                         384, generator=torch.Generator().manual_seed(4201)
                     )[:12]
                     w1_in = weights[0].clone()
                     w2_in = weights[2].clone()
                     w1_ptr, w2_ptr = w1_in.data_ptr(), w2_in.data_ptr()
-                    with _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(
+                    with HygonFP8MegaMoEWorkspace(
                         8, local_scratch_pool=local_pool
                     ) as pack_ws:
                         shared_packed = pack_ws.prepare_weights_in_place(
@@ -2934,7 +3030,7 @@ else:
                                 )
                                 for batch in (original, alternate)
                             )
-                        with _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(
+                        with HygonFP8MegaMoEWorkspace(
                             tokens, local_scratch_pool=local_pool
                         ) as workspace:
                             assert workspace._persistent_sync.ncta == 256
@@ -3043,9 +3139,7 @@ else:
             with ExitStack() as workspaces:
                 cases = []
                 local_pool = (
-                    _hygon_fp8_backend.HygonFP8MegaMoELocalScratchPool(
-                        max(suite_tokens), device=device
-                    )
+                    HygonFP8MegaMoELocalScratchPool(max(suite_tokens), device=device)
                     if shared_pool
                     else None
                 )
@@ -3057,9 +3151,7 @@ else:
                         )
                     inputs = frozen[tokens][0]
                     workspace = workspaces.enter_context(
-                        _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(
-                            tokens, local_scratch_pool=local_pool
-                        )
+                        HygonFP8MegaMoEWorkspace(tokens, local_scratch_pool=local_pool)
                     )
                     assert workspace._persistent_sync.ncta == 256
                     if tokens in (42, 43):
@@ -3425,11 +3517,6 @@ else:
     @pytest.mark.megamoe_fp8_hygon
     @pytest.mark.skipif(not _is_hygon_gfx938(), reason="requires one gfx938 device")
     def test_megamoe_fp8_hygon_workspace_limits():
-        from flaggems_vllm.runtime.backend._hygon.mega.megamoe import (
-            HygonFP8MegaMoELocalScratchPool,
-            HygonFP8MegaMoEWorkspace,
-        )
-
         with pytest.raises(ValueError, match="rows per rank"):
             HygonFP8MegaMoEWorkspace(0)
         with pytest.raises(ValueError, match="rows per rank"):
@@ -3497,7 +3584,6 @@ else:
         inputs = hidden, ids.to(route_dtype), weights
         outputs = _fp8_hygon_prep_outputs(*inputs)
         placement = torch.arange(383, -1, -1, device="cuda") if remap else None
-        from flaggems_vllm.runtime.backend._hygon.mega.megamoe import prepare_hidden
 
         prepare_hidden(*inputs, *outputs, placement=placement)
         _fp8_hygon_prep_check(inputs, outputs, placement)
@@ -3513,8 +3599,6 @@ else:
         status = torch.zeros_like(epoch)
 
         def prepare():
-            from flaggems_vllm.runtime.backend._hygon.mega.megamoe import prepare_hidden
-
             prepare_hidden(
                 *inputs,
                 *outputs,
@@ -3558,18 +3642,11 @@ else:
         dist.init_process_group("gloo", timeout=timedelta(seconds=300))
         try:
             import flaggems_vllm
-            from flaggems_vllm.runtime.backend._hygon.mega import (
-                megamoe as _hygon_fp8_backend,
-            )
 
             device = torch.device("cuda", rank)
             weights = tuple(_fp8_hygon_random_weights(device, 487223 + rank))
-            pool = _hygon_fp8_backend.HygonFP8MegaMoELocalScratchPool(
-                1024, device=device
-            )
-            with _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(
-                8, local_scratch_pool=pool
-            ) as ws0:
+            pool = HygonFP8MegaMoELocalScratchPool(1024, device=device)
+            with HygonFP8MegaMoEWorkspace(8, local_scratch_pool=pool) as ws0:
                 packed = ws0.prepare_weights(*weights)
                 # 1. prepare_weights_in_place bitwise parity & scratch reuse
                 w1_c, w2_c = weights[0].clone(), weights[2].clone()
@@ -3615,9 +3692,7 @@ else:
                     256,
                     257,
                 ):
-                    with _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(
-                        tok, local_scratch_pool=pool
-                    ) as ws:
+                    with HygonFP8MegaMoEWorkspace(tok, local_scratch_pool=pool) as ws:
                         h, ids, w = _fp8_hygon_inputs(tok, 15001 + tok * 17 + rank)
                         # Cross-rank placement permutation
                         ws.warmup(h, ids, w, packed, placement=perm)
@@ -3711,9 +3786,7 @@ else:
                     with ExitStack() as st_ctx:
                         wss = [
                             st_ctx.enter_context(
-                                _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(
-                                    tok, local_scratch_pool=pool
-                                )
+                                HygonFP8MegaMoEWorkspace(tok, local_scratch_pool=pool)
                             )
                             for _ in range(4)
                         ]
@@ -3783,9 +3856,7 @@ else:
 
                 # 2. output_scale in {0.0, -1.5, 1.5} bitwise contract
                 for tok in (8, 256):
-                    with _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(
-                        tok, local_scratch_pool=pool
-                    ) as ws:
+                    with HygonFP8MegaMoEWorkspace(tok, local_scratch_pool=pool) as ws:
                         inp = _fp8_hygon_inputs(tok, 31001 + tok + rank)
                         ws.warmup(*inp, packed, output_scale=1.0)
                         base_y = flaggems_vllm.megamoe_fp8(
@@ -3814,9 +3885,7 @@ else:
 
                 # 3. Epoch overflow guard (0x3FFFFFFD -> valid -> 0x3FFFFFFE -> sync_status=1 + all NaN)
                 for tok in (8, 256):
-                    with _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(
-                        tok, local_scratch_pool=pool
-                    ) as ws:
+                    with HygonFP8MegaMoEWorkspace(tok, local_scratch_pool=pool) as ws:
                         inp = _fp8_hygon_inputs(tok, 33001 + tok + rank)
                         ws.warmup(*inp, packed)
                         ref = _fp8_hygon_reference(inp, weights, rank)
@@ -3842,9 +3911,7 @@ else:
                         )
 
                 # 4. Negative API guards
-                with _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(
-                    8, local_scratch_pool=pool
-                ) as ws:
+                with HygonFP8MegaMoEWorkspace(8, local_scratch_pool=pool) as ws:
                     h, ids, w = _fp8_hygon_inputs(8, 35001 + rank)
                     ws.warmup(h, ids, w, packed)
                     for bad_sc in (float("nan"), float("inf"), float("-inf")):
@@ -3882,9 +3949,7 @@ else:
             elif args.mode == "determinism_pathological_lifecycle":
                 # 1. Run-to-run bitwise determinism (Decode G=128 & Prefill G=384 skew)
                 for tok in (32, 256):
-                    with _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(
-                        tok, local_scratch_pool=pool
-                    ) as ws:
+                    with HygonFP8MegaMoEWorkspace(tok, local_scratch_pool=pool) as ws:
                         h, ids, w = _fp8_hygon_inputs(tok, 41001 + tok * 13 + rank)
                         ids = (ids % 6) * 8 + (ids // 6) % 2
                         ws.warmup(h, ids, w, packed, output_scale=1.5)
@@ -3914,9 +3979,7 @@ else:
                 # 2. Pathological IEEE-754 regimes (neg-gate exp(+inf), subnormals,
                 #    signed +/-0.0, canceling +/-50 weights, +/-448 saturation)
                 for tok in (32, 256):
-                    with _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(
-                        tok, local_scratch_pool=pool
-                    ) as ws:
+                    with HygonFP8MegaMoEWorkspace(tok, local_scratch_pool=pool) as ws:
                         h0, ids0, w0 = _fp8_hygon_inputs(tok, 43001 + tok * 19 + rank)
                         ws.warmup(h0, ids0, w0, packed, output_scale=1.0)
                         cases = [
@@ -3995,7 +4058,7 @@ else:
                 alloc_c1 = None
                 for cyc in range(6):
                     for tok in (32, 256):
-                        with _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(
+                        with HygonFP8MegaMoEWorkspace(
                             tok, local_scratch_pool=pool
                         ) as ws:
                             h, ids, w = _fp8_hygon_inputs(
@@ -4083,12 +4146,7 @@ else:
         """Export only megamoe_fp8 via _hygon/ops and reject non-gfx938 calls."""
         from types import SimpleNamespace
 
-        from flaggems_vllm.runtime.backend import _hygon
-        from flaggems_vllm.runtime.backend._hygon import ops as hygon_ops
-        from flaggems_vllm.runtime.backend._hygon.mega import megamoe as hygon_fp8_pkg
-        from flaggems_vllm.runtime.backend._hygon.ops import (
-            megamoe as hygon_ops_megamoe,
-        )
+        hygon_ops, hygon_ops_megamoe = _hygon_exports()
 
         assert not hasattr(_hygon, "ARCH_MAP")
         assert flaggems_vllm.megamoe_fp8 is hygon_ops.megamoe_fp8
@@ -4098,7 +4156,7 @@ else:
         assert "HygonFP8MegaMoEWorkspace" not in hygon_ops.__all__
         assert "HygonFP8MegaMoELocalScratchPool" not in hygon_ops.__all__
         assert not hasattr(hygon_ops_megamoe, "megamoe_fp8")
-        assert hasattr(hygon_fp8_pkg.HygonFP8MegaMoEWorkspace, "raise_if_sync_failed")
+        assert hasattr(HygonFP8MegaMoEWorkspace, "raise_if_sync_failed")
 
         monkeypatch.setattr(
             torch.cuda,
@@ -4114,9 +4172,6 @@ else:
     @pytest.mark.megamoe_fp8_hygon
     def test_megamoe_hygon_fp8_exports():
         from unittest.mock import patch
-
-        from flaggems_vllm.runtime.backend import _hygon
-        from flaggems_vllm.runtime.backend._hygon.mega import megamoe as hygon_mega
 
         # Hygon ops eagerly imports unrelated kernels that need TLE or HIP.
         # Always exercise the real package on Hygon and the real MegaMoE exports.
@@ -4136,20 +4191,16 @@ else:
                 imports.enter_context(patch.dict(sys.modules, stubs))
                 imports.enter_context(patch.dict(vars(_hygon)))
 
-            from flaggems_vllm.runtime.backend._hygon import ops as hygon_ops
-            from flaggems_vllm.runtime.backend._hygon.ops import (
-                megamoe as hygon_ops_megamoe,
-            )
+            hygon_ops, hygon_ops_megamoe = _hygon_exports()
 
             assert "megamoe_fp8" in hygon_ops.__all__
-            assert hygon_ops.megamoe_fp8 is hygon_mega.megamoe_fp8
+            assert hygon_ops.megamoe_fp8 is megamoe_fp8
             assert not hasattr(hygon_ops_megamoe, "megamoe_fp8")
 
     @pytest.mark.megamoe
     @pytest.mark.megamoe_fp8_hygon
     def test_megamoe_hygon_arch_isolation(monkeypatch):
         """Verify gfx936/gfx938 arch detection and FP8 MegaMoE entry guard isolation."""
-        from flaggems_vllm.runtime.backend._hygon.mega import megamoe as hygon_mega
 
         monkeypatch.setattr(flaggems_vllm, "vendor_name", "hygon")
         monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -4166,7 +4217,7 @@ else:
         )
         assert _is_hygon_gfx936() and not _is_hygon_gfx938()
         with pytest.raises(NotImplementedError, match="gfx938"):
-            hygon_mega.megamoe_fp8(None, None, None, None, None)
+            megamoe_fp8(None, None, None, None, None)
 
         # Simulate gfx938: architecture helper classifies as gfx938, not gfx936.
         monkeypatch.setattr(
@@ -4196,10 +4247,6 @@ else:
         ],
     )
     def test_megamoe_fp8_hygon_bucket_geometry(tokens, expected):
-        from flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8 import (
-            _bucket_geometry,
-        )
-
         _, _, quant_group, block_m, _, _, compact, _, _, needs_act, needs_ratios = (
             _bucket_geometry(tokens)
         )
@@ -4209,18 +4256,12 @@ else:
     @pytest.mark.megamoe_fp8_hygon
     def test_megamoe_fp8_hygon_dynamic_token_parameters():
         """Exact lengths must not specialize the JIT on value or alignment."""
-        from flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8 import (
-            _persistent_fp8_megamoe,
-            _prepare_bitmap_dispatch,
-            _prepare_routed_dispatch,
-        )
-
-        for kernel, lengths in (
+        for probe, lengths in (
             (_prepare_bitmap_dispatch, ("ROWS", "MAX_BLOCKS")),
             (_prepare_routed_dispatch, ("ROWS", "MAX_BLOCKS")),
             (_persistent_fp8_megamoe, ("TOKENS",)),
         ):
-            params = {p.name: p for p in kernel.params}
+            params = {p.name: p for p in probe.params}
             for name in lengths:
                 param = params[name]
                 assert not param.is_constexpr
@@ -4236,10 +4277,6 @@ else:
     @pytest.mark.megamoe
     @pytest.mark.megamoe_fp8_hygon
     def test_megamoe_fp8_hygon_weights_descriptor_is_frozen():
-        from flaggems_vllm.runtime.backend._hygon.mega.megamoe import (
-            HygonFP8MegaMoEWeights,
-        )
-
         weights = HygonFP8MegaMoEWeights(_storage=())
         with pytest.raises(FrozenInstanceError):
             weights._storage = ()
@@ -4247,12 +4284,6 @@ else:
     @pytest.mark.megamoe
     @pytest.mark.megamoe_fp8_hygon
     def test_megamoe_fp8_hygon_scopes_use_buffer_ops():
-        import importlib
-
-        mod = importlib.import_module(
-            "flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8"
-        )
-
         hcu_knobs = getattr(knobs, "hcu", None)
         if hcu_knobs is None or not hasattr(hcu_knobs, "use_buffer_ops"):
             pytest.skip("requires FlagTree HCU knobs.hcu.use_buffer_ops")
@@ -4260,12 +4291,12 @@ else:
         with hcu_knobs.scope():
             hcu_knobs.use_buffer_ops = True
             assert hcu_knobs.use_buffer_ops is True
-            with mod._disable_hcu_buffer_ops():
+            with _disable_hcu_buffer_ops():
                 assert hcu_knobs.use_buffer_ops is False
             assert hcu_knobs.use_buffer_ops is True
 
             with pytest.raises(RuntimeError, match="sentinel"):
-                with mod._disable_hcu_buffer_ops():
+                with _disable_hcu_buffer_ops():
                     assert hcu_knobs.use_buffer_ops is False
                     raise RuntimeError("sentinel")
             assert hcu_knobs.use_buffer_ops is True
@@ -4274,10 +4305,6 @@ else:
     @pytest.mark.megamoe_fp8_hygon
     def test_megamoe_fp8_hygon_raise_if_sync_failed(monkeypatch):
         """raise_if_sync_failed must report self._epoch and raise RuntimeError, not AttributeError."""
-        from flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8 import (
-            HygonFP8MegaMoEWorkspace,
-        )
-
         monkeypatch.setattr(torch.cuda, "synchronize", lambda _dev=None: None)
         ws = object.__new__(HygonFP8MegaMoEWorkspace)
         ws.device = torch.device("cpu")

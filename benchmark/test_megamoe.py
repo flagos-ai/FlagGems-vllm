@@ -1299,10 +1299,8 @@ if _MEGAMOE_BACKEND == "metax":
                 import inspect
 
                 manifest = json.loads((args.out.parent / "manifest.json").read_text())
-                kernel = importlib.import_module(
-                    "flaggems_vllm.runtime.backend._metax.mega.megamoe.kernel"
-                )
                 benchmark = importlib.import_module("benchmark.test_megamoe")
+                _, kernel = benchmark._metax_workspace_components()
                 paths = {
                     "kernel": Path(inspect.getsourcefile(kernel._megamoe.fn)).resolve(),
                     "launch_args": Path(
@@ -1440,6 +1438,8 @@ if _MEGAMOE_BACKEND == "metax":
                     f"-I{sdk / 'ompi/include'}",
                     f"-L{sdk / 'lib'}",
                     f"-L{sdk / 'ompi/lib'}",
+                    f"-Wl,-rpath,{sdk / 'lib'}",
+                    f"-Wl,-rpath,{sdk / 'ompi/lib'}",
                     "-",
                     "-lmxshmem_host",
                     "-lmxshmem",
@@ -1578,6 +1578,16 @@ if _MEGAMOE_BACKEND == "metax":
         tl.store(state + tl.arange(0, 32), 0)
         tl.store(epoch_counter, 0)
 
+    def _metax_workspace_components():
+        # Keep the candidate kernel out of the vendor worker. Only source
+        # verification and workspace preparation need these private interfaces.
+        from flaggems_vllm.runtime.backend._metax.mega.megamoe import (  # noqa: flaggems_vllm_dispatch
+            MegaMoEContext,
+            kernel,
+        )
+
+        return MegaMoEContext, kernel
+
     @lru_cache(maxsize=1)
     def _occupancy_query():
         # PyTorch/FlagTree has already loaded the platform runtime.
@@ -1684,23 +1694,14 @@ if _MEGAMOE_BACKEND == "metax":
         it; all grid CTAs must reside simultaneously because the kernel spin-waits.
         Each EP rank must construct matching symmetric layouts/capacities in order.
         """
-        from flaggems_vllm.runtime.backend._metax.mega.megamoe.api import MegaMoEContext
-        from flaggems_vllm.runtime.backend._metax.mega.megamoe.kernel import (
-            _launch_args,
-            _megamoe,
-        )
-
+        MegaMoEContext, kernel = _metax_workspace_components()
         capacity = max(hidden_states.shape[0], 1) if max_tokens is None else max_tokens
         top_k = topk_ids.shape[1]
         e, _, h = w1.shape
         i = w2.shape[2]
         sms = torch.cuda.get_device_properties(w1.device).multi_processor_count
-        from flaggems_vllm.runtime.backend._metax.mega.megamoe.kernel import (
-            plan_scratch,
-            plan_workspace,
-        )
 
-        selection = plan_workspace(
+        selection = kernel.plan_workspace(
             capacity=capacity,
             top_k=top_k,
             local_experts=e,
@@ -1736,7 +1737,7 @@ if _MEGAMOE_BACKEND == "metax":
         roff = align(soff + capacity * 4)
         woff = align(roff + capacity * top_k * 4)
         layout = (align(woff + capacity * top_k * 4), xoff, soff, roff, woff)
-        pool_rows, partial_rows, window = plan_scratch(
+        pool_rows, partial_rows, window = kernel.plan_scratch(
             selection,
             capacity,
             top_k,
@@ -1843,7 +1844,7 @@ if _MEGAMOE_BACKEND == "metax":
             )
             with torch.cuda.device(w1.device):
                 while True:
-                    _, args, options = _launch_args(
+                    _, args, options = kernel._launch_args(
                         hidden_states,
                         w1,
                         w2,
@@ -1856,7 +1857,9 @@ if _MEGAMOE_BACKEND == "metax":
                         expert_map=expert_map,
                         out=out,
                     )
-                    compiled = _megamoe.warmup(*args, grid=(ws.workers,), **options)
+                    compiled = kernel._megamoe.warmup(
+                        *args, grid=(ws.workers,), **options
+                    )
                     compiled._init_handles()
                     limit = sms * resident_blocks(
                         compiled.function,
@@ -4572,7 +4575,7 @@ else:
         )
 
     def _run_worker(config: _BenchmarkConfig) -> None:
-        from flaggems_vllm.runtime.backend._nvidia.hopper.ops.megamoe import megamoe_fp8
+        from flaggems_vllm import megamoe_fp8
 
         assert config.num_experts % config.num_ranks == 0
         with StandaloneNvshmem() as runtime:
@@ -5102,9 +5105,7 @@ else:
                 shared_cpu["topk_weights"][rank, : args.tokens].contiguous().to(device)
             )
 
-            from flaggems_vllm.runtime.backend._hygon.mega.megamoe.api import (
-                megamoe_int8,
-            )
+            from flaggems_vllm import megamoe_int8
 
             dist.barrier()
             for _ in range(args.warmup):
@@ -5294,7 +5295,7 @@ else:
             reset_workspace_manager,
         )
 
-        from flaggems_vllm.runtime.backend._hygon.mega.megamoe.api import megamoe_int8
+        from flaggems_vllm import megamoe_int8
         from flaggems_vllm.testing.megamoe_hygon_baseline import (
             HcuNativeEpInt8Baseline,
             NativeEpContract,
@@ -5645,14 +5646,21 @@ else:
         with pytest.raises(ValueError):
             _aggregate_rank_samples(rank_samples)
 
+    def _hygon_fp8_resources():
+        # The caller owns Hygon scratch and input preparation. Only the full
+        # forward is exported as flaggems_vllm.megamoe_fp8.
+        from flaggems_vllm.runtime.backend._hygon.mega import (  # noqa: flaggems_vllm_dispatch
+            megamoe,
+        )
+
+        return megamoe
+
     class HygonFP8InputPreparationBenchmark(base.Benchmark):
         def __init__(self, native_preprocess):
-            from flaggems_vllm.runtime.backend._hygon.mega.megamoe import prepare_hidden
-
             super().__init__(
                 op_name="megamoe_fp8_hygon_preprocess",
                 torch_op=native_preprocess,
-                gems_op=prepare_hidden,
+                gems_op=_hygon_fp8_resources().prepare_hidden,
                 dtypes=[torch.bfloat16],
             )
 
@@ -5810,9 +5818,7 @@ else:
         torch.backends.cuda.matmul.allow_tf32 = False
         dist.init_process_group("gloo", timeout=timedelta(seconds=300))
         try:
-            from flaggems_vllm.runtime.backend._hygon.mega import (
-                megamoe as _hygon_fp8_backend,
-            )
+            _hygon_fp8_backend = _hygon_fp8_resources()
 
             device = torch.device("cuda", rank)
             weights = _hygon_fp8_bench_weights(device, 387223 + rank)
