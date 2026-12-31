@@ -44,6 +44,7 @@ mhc_post = flaggems_vllm.mhc_post
 # The PyTorch references live in the functional tests now (production code must
 # not fall back to torch compute), so the benchmark imports them from there.
 from tests.test_mhc_ops import (  # noqa: E402 - grouped with the aliases above
+    hc_head_fused_kernel_ref,
     mhc_bwd_ref,
     mhc_split_sinkhorn_torch_ref,
     sinkhorn_forward_ref,
@@ -534,6 +535,10 @@ class MHCPreBenchmark(base.Benchmark):
             (8192, 2560),
             (8192, 4096),
         ]
+        if VENDOR == "mthreads":
+            self.shapes.extend((n, 3584) for n in (1, 4, 10, 16, 20, 30, 40, 48, 64))
+        elif VENDOR == "metax":
+            self.shapes.extend((n, 3584) for n in (1, 4, 8, 16, 32, 64, 65, 128))
 
     def get_input_iter(self, dtype):
         for n, hidden_size in self.shapes:
@@ -592,7 +597,7 @@ class MHCSplitSinkhornBenchmark(base.Benchmark):
         super().__init__(*args, **kwargs)
 
     def set_shapes(self, shape_file_path=None):
-        self.shapes = [
+        shapes = [
             (8, 16, 4),
             (32, 64, 4),
             (128, 128, 4),
@@ -602,6 +607,18 @@ class MHCSplitSinkhornBenchmark(base.Benchmark):
             (128, 128, 2),
             (256, 256, 2),
         ]
+        if flaggems_vllm.vendor_name == "ascend":
+            # The _ascend override implements only hc_mult == 4 (the generic
+            # kernel's same-address comb store->load round-trip is not
+            # reliable on Ascend), so the hc_mult == 2 shapes have no
+            # implementation to benchmark there.
+            shapes = [s for s in shapes if s[2] == 4]
+        elif (
+            flaggems_vllm.vendor_name == "metax"
+            and "C588" in torch.cuda.get_device_name()
+        ):
+            shapes[:0] = [(1, tokens, 4) for tokens in (1, 4, 17, 32, 64, 129)]
+        self.shapes = shapes
 
     def get_input_iter(self, dtype):
         for batch, seqlen, hc_mult in self.shapes:
@@ -714,6 +731,18 @@ class HCHeadFusedBenchmark(base.Benchmark):
 def _hc_head_fused_kernel_ref(
     hs_flat, fn, hc_scale, hc_base, out, hidden_size, rms_eps, hc_eps, hc_mult
 ):
+    if VENDOR == "enflame" and not HAS_VLLM:
+        return hc_head_fused_kernel_ref(
+            hs_flat,
+            fn,
+            hc_scale,
+            hc_base,
+            out,
+            hidden_size,
+            rms_eps,
+            hc_eps,
+            hc_mult,
+        )
     _vllm_hc_head_fused(
         hs_flat,
         fn,
@@ -729,7 +758,7 @@ def _hc_head_fused_kernel_ref(
 
 
 @pytest.mark.hc_head_fused_kernel
-@pytest.mark.skipif(not HAS_VLLM, reason="vLLM not available")
+@pytest.mark.skipif(not HAS_VLLM and VENDOR != "enflame", reason="vLLM not available")
 def test_hc_head_fused_kernel():
     bench = HCHeadFusedBenchmark(
         op_name="hc_head_fused_kernel",

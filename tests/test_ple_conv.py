@@ -5,7 +5,23 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from flaggems_vllm import ple_short_conv_
+from flaggems_vllm import device as DEVICE
+from flaggems_vllm import ple_short_conv_, runtime
+
+_HAS_ACCEL = DEVICE != "cpu" and runtime.torch_device_fn.is_available()
+_DEVICE_MOD = getattr(torch, DEVICE, None)
+_HAS_CUDA_GRAPH = (
+    DEVICE == "cuda"
+    and hasattr(torch, "cuda")
+    and torch.cuda.is_available()
+    and hasattr(torch.cuda, "CUDAGraph")
+)
+requires_accel = pytest.mark.skipif(
+    not _HAS_ACCEL, reason="requires the active accelerator"
+)
+requires_cuda_graph = pytest.mark.skipif(
+    not _HAS_CUDA_GRAPH, reason="CUDAGraph required"
+)
 
 pytestmark = pytest.mark.ple_fusion
 
@@ -67,7 +83,9 @@ def reference(
                 state[index, :, :count].copy_(history[:, 1 : count + 1])
 
 
-def inputs(mode, dtype, channels=33, rows=4, device="cuda"):
+def inputs(mode, dtype, channels=33, rows=4, device=None):
+    if device is None:
+        device = DEVICE
     dilation, width, max_query = 3, 4, 4
     state = torch.randn(rows + 2, 12, channels, dtype=dtype, device=device).transpose(
         1, 2
@@ -123,7 +141,7 @@ def check(args, kwargs):
     torch.testing.assert_close(state, expected_state, atol=0, rtol=0)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@requires_accel
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize("mode", ["decode", "prefill", "spec", "profile"])
 def test_ple_conv_and_strided_cache_match_native(mode, dtype):
@@ -132,7 +150,7 @@ def test_ple_conv_and_strided_cache_match_native(mode, dtype):
     check(args, kwargs)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@requires_cuda_graph
 @pytest.mark.parametrize("mode", ["decode", "prefill", "spec"])
 def test_ple_conv_graph_refreshes_inputs_and_state(mode):
     args, kwargs = inputs(mode, torch.bfloat16)
@@ -157,7 +175,7 @@ def test_ple_conv_graph_refreshes_inputs_and_state(mode):
     expected = torch.empty_like(output)
     reference(x, expected, expected_state, weight, indices, **kwargs)
     graph.replay()
-    torch.cuda.synchronize()
+    runtime.torch_device_fn.synchronize()
     torch.testing.assert_close(output, expected, atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(state, expected_state, atol=0, rtol=0)
 
@@ -168,14 +186,14 @@ def test_ple_conv_rejects_cpu_before_launch():
         ple_short_conv_(*args, **kwargs)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@requires_accel
 @pytest.mark.parametrize("mode", ["decode", "prefill", "spec"])
 def test_ple_conv_production_channels(mode):
     args, kwargs = inputs(mode, torch.bfloat16, channels=10240)
     check(args, kwargs)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@requires_accel
 def test_ple_conv_empty_and_single_tap_preserve_cache():
     args, kwargs = inputs("decode", torch.float32)
     x, output, state, weight, indices = args
@@ -230,18 +248,22 @@ def _reference(x, weight, histories, indices, lengths, initial, accepted, rows):
     return out, expected
 
 
+@requires_accel
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize("mode", ["decode", "prefill", "spec"])
 def test_ple_large_state_rows_and_changed_index_graph(dtype, mode):
-    if not torch.cuda.is_available():
-        pytest.skip("requires a Triton accelerator")
     rows, channels, stride, guard = 12003, 129, 204800, 128
     capacity = 11 if mode == "spec" else 9
     n = (rows - 1) * stride + channels * capacity + 2 * guard
     required = n * torch.empty((), dtype=dtype).element_size()
-    if torch.cuda.mem_get_info()[0] < required + 1024**3:
+    free_bytes = None
+    if _DEVICE_MOD is not None and hasattr(_DEVICE_MOD, "mem_get_info"):
+        free_bytes = _DEVICE_MOD.mem_get_info()[0]
+    elif hasattr(torch, "cuda") and torch.cuda.is_available():
+        free_bytes = torch.cuda.mem_get_info()[0]
+    if free_bytes is not None and free_bytes < required + 1024**3:
         pytest.skip("large-row regression needs space for its real strided allocation")
-    backing = torch.full((n,), -17.0, device="cuda", dtype=dtype)
+    backing = torch.full((n,), -17.0, device=DEVICE, dtype=dtype)
     state = torch.as_strided(
         backing, (rows, channels, capacity), (stride, 1, channels), guard
     )
@@ -255,19 +277,19 @@ def test_ple_large_state_rows_and_changed_index_graph(dtype, mode):
         .to(dtype)
     )
     weight_cpu = torch.full((channels, 4), 0.25, dtype=dtype)
-    x, weight = x_cpu.cuda(), weight_cpu.cuda()
+    x, weight = x_cpu.to(DEVICE), weight_cpu.to(DEVICE)
     out = torch.empty_like(x)
     initial_cpu = [True, True, True, True, True, True, False, True]
-    initial = torch.tensor(initial_cpu, device="cuda", dtype=torch.bool)
+    initial = torch.tensor(initial_cpu, device=DEVICE, dtype=torch.bool)
     accepted_cpu = [1, 2, 1, 1, 1, 1, 3, 2] if mode == "spec" else None
     accepted = (
-        torch.tensor(accepted_cpu, device="cuda", dtype=torch.int32)
+        torch.tensor(accepted_cpu, device=DEVICE, dtype=torch.int32)
         if accepted_cpu is not None
         else None
     )
-    starts = torch.tensor(starts_cpu, device="cuda", dtype=torch.int32)
+    starts = torch.tensor(starts_cpu, device=DEVICE, dtype=torch.int32)
     # int32 is intentional: it is the production index dtype, not pointer width.
-    indices = torch.empty(8, device="cuda", dtype=torch.int32)
+    indices = torch.empty(8, device=DEVICE, dtype=torch.int32)
     batches = [
         [10485, 10486, 11242, 0, -1, rows, 12000, 7],
         [12000, 11242, 10486, 0, -1, rows, 10485, 8],
@@ -284,7 +306,7 @@ def test_ple_large_state_rows_and_changed_index_graph(dtype, mode):
         backing.fill_(-17)
         for row, value in histories.items():
             state[row].copy_(value)
-        indices.copy_(torch.tensor(batch, device="cuda", dtype=torch.int32))
+        indices.copy_(torch.tensor(batch, device=DEVICE, dtype=torch.int32))
 
     def invoke():
         ple_short_conv_(
@@ -328,33 +350,36 @@ def test_ple_large_state_rows_and_changed_index_graph(dtype, mode):
         assert bool((backing[:guard] == -17).all())
         assert bool((backing[-guard:] == -17).all())
 
-    reset(batches[0])
-    invoke()
-    torch.cuda.synchronize()
-    verify(batches[0])
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        invoke()
     for batch in batches:
         reset(batch)
-        graph.replay()
-        torch.cuda.synchronize()
+        invoke()
+        runtime.torch_device_fn.synchronize()
         verify(batch)
+    if _HAS_CUDA_GRAPH:
+        reset(batches[0])
+        invoke()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            invoke()
+        for batch in batches:
+            reset(batch)
+            graph.replay()
+            runtime.torch_device_fn.synchronize()
+            verify(batch)
 
 
+@requires_accel
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
 def test_ple_empty_input_does_not_write_state(index_dtype):
-    if not torch.cuda.is_available():
-        pytest.skip("requires a Triton accelerator")
-    state = torch.full((4, 17, 9), 3, device="cuda", dtype=torch.bfloat16)
-    x = torch.empty((0, 17), device="cuda", dtype=torch.bfloat16)
-    weight = torch.ones((17, 4), device="cuda", dtype=torch.bfloat16)
+    state = torch.full((4, 17, 9), 3, device=DEVICE, dtype=torch.bfloat16)
+    x = torch.empty((0, 17), device=DEVICE, dtype=torch.bfloat16)
+    weight = torch.ones((17, 4), device=DEVICE, dtype=torch.bfloat16)
     ple_short_conv_(
         x,
         torch.empty_like(x),
         state,
         weight,
-        torch.empty(0, device="cuda", dtype=index_dtype),
+        torch.empty(0, device=DEVICE, dtype=index_dtype),
         dilation=3,
     )
     assert bool((state == 3).all())
@@ -416,24 +441,26 @@ def state_on_device(initial, layout):
     rows, channels, capacity = initial.shape
     if layout == "channel-contiguous":
         state = torch.empty(
-            (rows, capacity, channels), device="cuda", dtype=initial.dtype
+            (rows, capacity, channels), device=DEVICE, dtype=initial.dtype
         ).transpose(1, 2)
     else:
         state = torch.empty_like(
-            initial, device="cuda", memory_format=torch.contiguous_format
+            initial, device=DEVICE, memory_format=torch.contiguous_format
         )
     state.copy_(initial)
     return state
 
 
 def execute(x_cpu, initial_cpu, weight_cpu, ids_cpu, kw_cpu, layout, eager_repeats):
-    x, weight = x_cpu.cuda(), weight_cpu.cuda()
+    x, weight = x_cpu.to(DEVICE), weight_cpu.to(DEVICE)
     state = state_on_device(initial_cpu, layout)
     pristine = state.clone()
     indices = torch.tensor(
-        ids_cpu, device="cuda", dtype=kw_cpu.pop("index_dtype", torch.int32)
+        ids_cpu, device=DEVICE, dtype=kw_cpu.pop("index_dtype", torch.int32)
     )
-    kw = {k: v.cuda() if isinstance(v, torch.Tensor) else v for k, v in kw_cpu.items()}
+    kw = {
+        k: v.to(DEVICE) if isinstance(v, torch.Tensor) else v for k, v in kw_cpu.items()
+    }
     output = torch.empty_like(x)
     tol = {torch.bfloat16: 2e-2, torch.float16: 3e-3, torch.float32: 2e-5}[x.dtype]
 
@@ -443,7 +470,7 @@ def execute(x_cpu, initial_cpu, weight_cpu, ids_cpu, kw_cpu, layout, eager_repea
         valid = sorted({r for r in ids_cpu if r > 0 and r < initial_cpu.shape[0]})
         mapping = {r: valid[(i + phase) % len(valid)] for i, r in enumerate(valid)}
         ids = [mapping.get(r, r) for r in ids_cpu]
-        indices.copy_(torch.tensor(ids, device="cuda", dtype=indices.dtype))
+        indices.copy_(torch.tensor(ids, device=DEVICE, dtype=indices.dtype))
         flags = kw_cpu.get("has_initial_state")
         if flags is not None:
             kw["has_initial_state"].copy_(~flags if phase % 2 else flags)
@@ -454,7 +481,7 @@ def execute(x_cpu, initial_cpu, weight_cpu, ids_cpu, kw_cpu, layout, eager_repea
         ple_short_conv_(x, output, state, weight, indices, **kw)
 
     def verify(ids):
-        torch.cuda.synchronize()
+        runtime.torch_device_fn.synchronize()
         current_kw = {
             k: v.cpu() if isinstance(v, torch.Tensor) else v for k, v in kw.items()
         }
@@ -468,6 +495,8 @@ def execute(x_cpu, initial_cpu, weight_cpu, ids_cpu, kw_cpu, layout, eager_repea
         ids = reset(0)
         invoke()
         verify(ids)
+    if not _HAS_CUDA_GRAPH:
+        return
     reset(0)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -478,7 +507,7 @@ def execute(x_cpu, initial_cpu, weight_cpu, ids_cpu, kw_cpu, layout, eager_repea
         verify(ids)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton accelerator required")
+@requires_accel
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("width", range(1, 9))
@@ -532,7 +561,7 @@ def test_all_widths_dilations_dtype_modes(dtype, mode, width, dilation):
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton accelerator required")
+@requires_accel
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])

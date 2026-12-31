@@ -6,6 +6,9 @@ import pytest
 import torch
 
 from benchmark import base
+from benchmark.conftest import Config
+from benchmark.consts import BenchMode
+from benchmark.utils import ascend_profiler_latency
 from flaggems_vllm import device as DEVICE
 from flaggems_vllm import runtime
 
@@ -151,6 +154,11 @@ def make_inputs(shape, seed=20261107, device=None, dtype=None):
 class GatherDraftSampledBenchmark(base.Benchmark):
     DEFAULT_SHAPES = SHAPES
     DEFAULT_SHAPE_DESC = "requests, drafts_per_request, token_layout, phase, state_storage, optional_state_capacity"
+
+    def get_latency(self, op, *args, **kwargs):
+        if runtime.device.vendor_name == "ascend" and Config.mode == BenchMode.KERNEL:
+            return ascend_profiler_latency(lambda: op(*args, **kwargs))
+        return super().get_latency(op, *args, **kwargs)
 
     def set_shapes(self, shape_file_path=None):
         self.shapes = self.DEFAULT_SHAPES

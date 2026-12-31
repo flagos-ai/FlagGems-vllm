@@ -3,6 +3,7 @@
 
 """PPU MegaPreAttention with native sailSHMEM and tile-level CTA scheduling."""
 
+import logging
 import math
 from functools import lru_cache
 
@@ -10,6 +11,8 @@ import torch
 
 from flaggems_vllm.runtime import device as runtime_device
 from flaggems_vllm.runtime import torch_device_fn
+
+logger = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=64)
@@ -74,6 +77,7 @@ def megapreattention(
     before capture. Workspace addresses remain valid across shapes until
     clear_megapreattention_cache is called collectively after resetting graphs.
     """
+    logger.debug("GEMS_THEAD MEGAPREATTENTION")
     if runtime_device.vendor_name != "thead" or hidden.device.type != "cuda":
         raise NotImplementedError("MegaPreAttention requires T-Head PPU")
     tp = group.size()
@@ -154,8 +158,10 @@ def megapreattention(
     ):
         raise ValueError("invalid KV cache shape or last-axis stride")
 
-    from ._sailshmem import runtime_for
-    from .megapreattention_kernel import megapreattention_kernel
+    from flaggems_vllm.runtime.backend._thead.ops._sailshmem import runtime_for
+    from flaggems_vllm.runtime.backend._thead.ops.megapreattention_kernel import (
+        megapreattention_kernel,
+    )
 
     block_m, block_k, stages = 64, 64, 3
     # Keep CTAs using the same weight tile adjacent when there are fewer heads
@@ -239,6 +245,6 @@ def megapreattention(
 
 def clear_megapreattention_cache():
     """Collectively free native workspace after all dependent graphs are reset."""
-    from ._sailshmem import clear_workspace
+    from flaggems_vllm.runtime.backend._thead.ops._sailshmem import clear_workspace
 
     clear_workspace()

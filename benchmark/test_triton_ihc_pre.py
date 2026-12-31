@@ -76,7 +76,8 @@ def _offline_status(data, key, dtype, detail):
         "timing_scope",
     )
     latency = record.get("latency_ms")
-    protocol = record.get("timing_protocol")
+    entry = data[workload.OP_NAME]
+    protocol = record.get("timing_protocol", entry.get("timing_protocol"))
     if not isinstance(reference, dict) or any(
         reference.get(f) != detail["config"][f] for f in fields
     ):
@@ -94,6 +95,8 @@ def _offline_status(data, key, dtype, detail):
         reason = "offline NVIDIA record lacks a positive finite latency"
     elif (data.get("_scaling_factors") or {}).get("reference_chip") != "H800":
         reason = "missing or incompatible H800 reference chip"
+    elif "timing_protocol" in entry and protocol != entry["timing_protocol"]:
+        reason = "conflicting offline timing protocols"
     elif protocol != _H800_PROTOCOL:
         reason = f"offline NVIDIA timing protocol {protocol!r} does not match {_H800_PROTOCOL!r}"
     else:
@@ -136,7 +139,7 @@ class TritonIhcPreBenchmark(Benchmark):
             variants = {
                 key: {"shapes": {key: rows}} for key, rows in entry["shapes"].items()
             }
-            self.offline_data = {**data, self.op_name: {"variants": variants}}
+            self.offline_data = {**data, self.op_name: {**entry, "variants": variants}}
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(Config, "base_data", None)
             super().run()

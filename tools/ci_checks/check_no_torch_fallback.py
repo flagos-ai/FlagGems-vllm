@@ -17,8 +17,8 @@
 """Static check for NO_TORCH_COMPUTE_FALLBACK in production operator code.
 
 Flags calls to torch compute APIs (torch.<op>, torch.nn.functional.*,
-torch.ops.aten.*) under src/flaggems_vllm/ops and the vendor ops/fused/FLA
-directories. Memory/creation/metadata helpers are allowed. A line may opt out
+torch.ops.aten.*) under src/flaggems_vllm/{ops,deprecated,models} and the vendor
+ops/deprecated/FLA directories. Memory/creation/metadata helpers are allowed. A line may opt out
 with a trailing '# allow-torch-compute' comment, which reviewers should question.
 """
 
@@ -145,8 +145,12 @@ ALLOWED_TORCH_NAMESPACES = {
     "gcu",
     "ixuca",
 }
+# torch.ops.aten.* calls that only read metadata and launch no kernel.
+ALLOWED_ATEN_CALLS = {
+    "torch.ops.aten.is_non_overlapping_and_dense",
+}
 PRAGMA = "allow-torch-compute"
-VENDOR_SUBDIRS = ("ops", "fused", "FLA")
+VENDOR_SUBDIRS = ("ops", "deprecated", "FLA")
 
 # Per-file exemptions for torch compute calls that dispatch to a vendor-native
 # kernel rather than falling back to CPU/CUDA.  Key: path suffix (posix);
@@ -188,6 +192,8 @@ def classify(name: str, aliases: set[str]) -> bool:
         return False
     if name.startswith("torch.nn.functional."):
         return True
+    if name in ALLOWED_ATEN_CALLS:
+        return False
     if name.startswith("torch.ops.aten."):
         return True
     if parts[1] in ALLOWED_TORCH_NAMESPACES or parts[1] in ALLOWED_TORCH_CALLS:
@@ -228,7 +234,8 @@ def check_file(path: Path) -> list[str]:
 
 def default_files(root: Path) -> list[Path]:
     pkg = root / "src" / "flaggems_vllm"
-    files = set((pkg / "ops").rglob("*.py"))
+    files = set((pkg / "ops").rglob("*.py")) | set((pkg / "deprecated").rglob("*.py"))
+    files.update((pkg / "models").rglob("*.py"))
     for vendor in (pkg / "runtime" / "backend").glob("_*"):
         for sub in VENDOR_SUBDIRS:
             files.update((vendor / sub).rglob("*.py"))
@@ -237,7 +244,9 @@ def default_files(root: Path) -> list[Path]:
 
 def in_scope(path: Path) -> bool:
     posix = path.as_posix()
-    if "src/flaggems_vllm/ops/" in posix:
+    if any(
+        f"src/flaggems_vllm/{pkg}/" in posix for pkg in ("ops", "deprecated", "models")
+    ):
         return True
     if "src/flaggems_vllm/runtime/backend/_" in posix:
         return any(f"/{sub}/" in posix for sub in VENDOR_SUBDIRS)

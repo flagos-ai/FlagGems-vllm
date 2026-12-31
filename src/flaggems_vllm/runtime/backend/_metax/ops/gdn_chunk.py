@@ -1254,7 +1254,7 @@ def chunk_gated_delta_rule_fwd(
     the legacy tuning readback.
     """
     _validate_skew_hint(chunk_skew_bucket)
-    logger.debug("METAX GDN CHUNK FWD (V-major, fused cumsum+kkt+solve_tril)")
+    logger.debug("GEMS_METAX CHUNK_GATED_DELTA_RULE_FWD")
     # Ensure contiguity.
     if not q.is_contiguous():
         q = q.contiguous()

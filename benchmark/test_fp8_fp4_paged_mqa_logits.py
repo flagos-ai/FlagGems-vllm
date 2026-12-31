@@ -171,6 +171,11 @@ class Fp8Fp4PagedMqaLogitsBenchmark(base.Benchmark):
                 _make_inputs(batch_size, next_n, avg_kv, device, use_fp4=use_fp4)
             )
             num_sms = torch.cuda.get_device_properties(0).multi_processor_count
+            if base.vendor_name == "enflame":
+                # deep_gemm metadata API on GCU requires num_sms == deep_gemm.get_num_sms()
+                from vllm.utils.deep_gemm import get_num_sms
+
+                num_sms = get_num_sms()
             schedule_meta = _vllm_get_metadata(context_lens, BLOCK_KV, num_sms)
             # Vendor gate (enflame): the vLLM DeepGEMM reference on this stack
             # is the FP8-only torch-native shim (deep_gemm/attention.py raises

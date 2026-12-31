@@ -15,11 +15,10 @@ finite temporary inputs and mutually exclusive exact refinement for exceptions.
 """
 
 import importlib
+import logging
 
 import torch
 import triton
-import triton.experimental.tle as tle
-import triton.experimental.tle.language.dsa.ascend.custom_ops
 import triton.language as tl
 
 from flaggems_vllm import runtime
@@ -33,7 +32,12 @@ from flaggems_vllm.ops.cooperative_topk import (
 )
 from flaggems_vllm.utils import libentry, libtuner
 
+logger = logging.getLogger(__name__)
+
+
 _ascend_topk = importlib.import_module("flaggems_vllm.runtime.backend._ascend.ops.topk")
+# The sorted top-k kernels already probe TLE and register the Ascend custom ops.
+tle = _ascend_topk.tle
 
 
 @libentry()
@@ -665,15 +669,19 @@ def _cooperative_topk_ascend_sorted_impl(
 
 def _run(logits, lengths, output, workspace, k, max_seq_len):
     rows, width = logits.shape
-    if width > 1048577:
-        raise NotImplementedError("Ascend cooperative_topk supports width <= 1048577")
     if k == 2048 and rows <= 8 and 65536 < width <= 131072:
         return _cooperative_topk_ascend_sorted_impl(
             logits, lengths, output, workspace, k, max_seq_len
         )
-    seg = 2048 if k == 2048 and width < 16384 else 4096
+    # For K=512 each segment keeps a full top-k. Use smaller segments when
+    # they fit in one wave and each row still needs just one four-way merge.
+    max_grid = 40
+    use_2k_segments = (k == 2048 and width < 16384) or (
+        k == 512 and width <= 8192 and rows * triton.cdiv(width, 2048) <= max_grid
+    )
+    seg = 2048 if use_2k_segments else 4096
     segs = triton.cdiv(width, seg)
-    grid = min(40, rows * segs)
+    grid = min(max_grid, rows * segs)
     props = torch.empty((rows, segs, 2 * k), dtype=torch.float32, device=logits.device)
     counts = torch.empty((rows, segs), dtype=torch.int32, device=logits.device)
     flags = torch.empty_like(counts)
@@ -706,10 +714,12 @@ def _run(logits, lengths, output, workspace, k, max_seq_len):
     scratch = torch.empty((rows, 10 * k), dtype=torch.float32, device=logits.device)
     current, nv, nsrc, use_a = props, counts, segs, True
     load_cap = local if k == 2048 else k
+    # Keep select analysis off in both merge stages. On CANN 9.2.1 it can
+    # undercount the merged prefix and force a full-row radix repair.
     while nsrc > 16:
         ngrp = triton.cdiv(nsrc, 4)
         dst, ndst = (buf_a, count_a) if use_a else (buf_b, count_b)
-        _merge_level[(40,)](
+        _merge_level[(max_grid,)](
             current,
             nv,
             dst,
@@ -719,8 +729,9 @@ def _run(logits, lengths, output, workspace, k, max_seq_len):
             rows * ngrp,
             TOPK=k,
             LOAD_CAP=load_cap,
-            GRID=40,
+            GRID=max_grid,
             multibuffer=False,
+            enable_select_analysis=False,
         )
         current, nv, nsrc, use_a = dst, ndst, ngrp, not use_a
         load_cap = k
@@ -741,6 +752,7 @@ def _run(logits, lengths, output, workspace, k, max_seq_len):
         nsrc,
         triton.next_power_of_2(segs),
         multibuffer=False,
+        enable_select_analysis=False,
     )
 
 
@@ -760,6 +772,7 @@ _small_launcher = _SmallLauncher()
 
 
 def cooperative_topk(logits, lengths, output, workspace, k, max_seq_len):
+    logger.debug("GEMS_ASCEND COOPERATIVE_TOPK")
     return _cooperative_topk_impl(
         logits,
         lengths,
@@ -767,6 +780,6 @@ def cooperative_topk(logits, lengths, output, workspace, k, max_seq_len):
         workspace,
         k,
         max_seq_len,
-        small_kernel=_small_launcher,
-        wide_kernel=_run,
+        small_kernel=_small_launcher if tle is not None else None,
+        wide_kernel=_run if tle is not None else None,
     )

@@ -9,6 +9,7 @@ import torch
 import flaggems_vllm
 from benchmark.test_bmm_w8a8 import make_channel_int8_bmm_inputs
 
+from . import conftest as cfg
 from .accuracy_utils import gems_assert_close
 
 CONTRACT_SHAPES = [
@@ -28,6 +29,16 @@ BMM_CASES = list(
 )
 
 
+@pytest.mark.bmm_w8a8
+def test_bmm_w8a8_export():
+    supported = hasattr(flaggems_vllm, "bmm_w8a8_int8")
+    for module in (flaggems_vllm, flaggems_vllm.ops):
+        assert ("bmm_w8a8" in module.__all__) == supported
+        assert hasattr(module, "bmm_w8a8") == supported
+        if supported:
+            assert module.bmm_w8a8 is flaggems_vllm.bmm_w8a8_int8
+
+
 requires_channel_int8_bmm = pytest.mark.skipif(
     "bmm_w8a8_int8" not in vars(flaggems_vllm),
     reason="backend does not export channel-wise INT8 BMM",
@@ -42,9 +53,19 @@ def test_channel_int8_bmm(shape, dtype, scale_rank, use_out):
     activation, weight, activation_scale, weight_scale = make_channel_int8_bmm_inputs(
         shape, flaggems_vllm.device
     )
-    reference = torch.bmm(activation.float(), weight.float())
-    reference *= activation_scale[:, :, None]
-    reference *= weight_scale[:, None, :]
+    if flaggems_vllm.vendor_name == "enflame" and cfg.TO_CPU:
+        reference_activation = activation.cpu()
+        reference_weight = weight.cpu()
+        reference_activation_scale = activation_scale.cpu()
+        reference_weight_scale = weight_scale.cpu()
+    else:
+        reference_activation = activation
+        reference_weight = weight
+        reference_activation_scale = activation_scale
+        reference_weight_scale = weight_scale
+    reference = torch.bmm(reference_activation.float(), reference_weight.float())
+    reference *= reference_activation_scale[:, :, None]
+    reference *= reference_weight_scale[:, None, :]
     activation_scale = (
         activation_scale[:, :, None] if scale_rank == 3 else activation_scale
     )
@@ -54,7 +75,7 @@ def test_channel_int8_bmm(shape, dtype, scale_rank, use_out):
         if use_out
         else None
     )
-    actual = flaggems_vllm.bmm_w8a8_int8(
+    actual = flaggems_vllm.bmm_w8a8(
         activation, weight, activation_scale, weight_scale, out_dtype=dtype, out=output
     )
     gems_assert_close(actual, reference.to(dtype), dtype, reduce_dim=reduction)
@@ -83,11 +104,16 @@ def test_channel_int8_bmm_empty(shape, use_out):
         if use_out
         else None
     )
-    actual = flaggems_vllm.bmm_w8a8_int8(
+    actual = flaggems_vllm.bmm_w8a8(
         activation, weight, activation_scale, weight_scale, out=output
     )
+    reference_device = (
+        "cpu"
+        if flaggems_vllm.vendor_name == "enflame" and cfg.TO_CPU
+        else activation.device
+    )
     reference = torch.zeros(
-        (batch, rows, columns), device=activation.device, dtype=torch.bfloat16
+        (batch, rows, columns), device=reference_device, dtype=torch.bfloat16
     )
     gems_assert_close(actual, reference, torch.bfloat16)
 
@@ -115,4 +141,4 @@ def test_channel_int8_bmm_input_contract(invalid_input):
         weight_scale = weight_scale.to(torch.int8)
         error_type = TypeError
     with pytest.raises(error_type):
-        flaggems_vllm.bmm_w8a8_int8(activation, weight, activation_scale, weight_scale)
+        flaggems_vllm.bmm_w8a8(activation, weight, activation_scale, weight_scale)

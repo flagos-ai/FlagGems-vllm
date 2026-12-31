@@ -489,18 +489,18 @@ def flash_attn_varlen_thead(*args, **kwargs):
         max_kv_len,
         cu_seqlens_k,
         seqused_k,
-        _,
+        q_v,
         dropout_p,
         scale,
         causal,
         window_size,
         soft_cap,
         alibi_slopes,
-        _,
+        deterministic,
         return_attn_probs,
         block_tables,
         return_softmax_lse,
-        _,
+        out,
         *_,
     ) = args
 
@@ -511,24 +511,40 @@ def flash_attn_varlen_thead(*args, **kwargs):
             "PPU native benchmark requires inference without ALiBi"
         )
 
-    from flash_attn_interface import flash_attn_with_kvcache
+    from vllm_sail.attention.flash_attn.flash_attn_interface import (
+        flash_attn_varlen_func,
+    )
 
-    return flash_attn_with_kvcache(
+    kwargs["fa_version"] = 3
+    kwargs["num_splits"] = 0
+    return flash_attn_varlen_func(
         query,
         key_cache,
         value_cache,
-        cache_seqlens=seqused_k,
-        page_table=block_tables,
+        seqused_k=seqused_k,
+        block_table=block_tables,
         cu_seqlens_q=cu_query_lens,
+        cu_seqlens_k=cu_seqlens_k,
         max_seqlen_q=max_query_len,
         max_seqlen_k=max_kv_len,
+        q_v=q_v,
         softmax_scale=scale,
         causal=causal,
         window_size=tuple(window_size),
         softcap=soft_cap,
-        num_splits=0,
+        deterministic=deterministic,
         return_softmax_lse=return_softmax_lse,
+        out=out,
+        **kwargs,
     )
+
+
+@lru_cache(maxsize=1)
+def _hygon_native_flash_attn():
+    from flash_attn.flash_attn_interface import hg_flash_attn_varlen_func
+
+    parameters = inspect.signature(hg_flash_attn_varlen_func).parameters
+    return hg_flash_attn_varlen_func, "is_bf16_output" in parameters
 
 
 def flash_attn_varlen_hygon(*args, **kwargs):
@@ -556,11 +572,13 @@ def flash_attn_varlen_hygon(*args, **kwargs):
         *_,
     ) = args
 
-    from flash_attn.flash_attn_interface import hg_flash_attn_varlen_func
-
+    native_op, accepts_output_flag = _hygon_native_flash_attn()
+    output_kwargs = (
+        {"is_bf16_output": query.dtype == torch.bfloat16} if accepts_output_flag else {}
+    )
     if return_softmax_lse and max_query_len > 16:
         max_query_len = query.shape[0]
-    return hg_flash_attn_varlen_func(
+    return native_op(
         q=query,
         k=key_cache,
         v=value_cache,
@@ -583,7 +601,7 @@ def flash_attn_varlen_hygon(*args, **kwargs):
         return_softmax_lse=return_softmax_lse,
         num_splits=1,
         fa_version=2,
-        is_bf16_output=query.dtype == torch.bfloat16,
+        **output_kwargs,
     )
 
 
@@ -598,12 +616,12 @@ def flash_attn_varlen_mthreads(*args, **kwargs):
         cu_seqlens_k,
         seqused_k,
         q_v,
-        _,
+        dropout_p,
         scale,
         causal,
         window_size,
         soft_cap,
-        _,
+        alibi_slopes,
         deterministic,
         return_attn_probs,
         block_tables,
@@ -612,9 +630,15 @@ def flash_attn_varlen_mthreads(*args, **kwargs):
         *_,
     ) = args
 
-    from flash_attn_interface import flash_attn_varlen_func
+    if dropout_p or return_attn_probs or alibi_slopes is not None:
+        raise NotImplementedError(
+            "MATE native benchmark requires inference without ALiBi"
+        )
+
+    from mate.mha_interface import flash_attn_varlen_func
 
     kwargs.pop("fa_version", None)
+    kwargs["learnable_sink"] = kwargs.pop("s_aux", None)
     return flash_attn_varlen_func(
         query,
         key_cache,
@@ -630,8 +654,7 @@ def flash_attn_varlen_mthreads(*args, **kwargs):
         window_size=window_size,
         softcap=soft_cap,
         deterministic=deterministic,
-        return_attn_probs=return_attn_probs,
-        block_table=block_tables,
+        page_table=block_tables,
         return_softmax_lse=return_softmax_lse,
         out=out,
         **kwargs,
@@ -714,19 +737,8 @@ def test_flash_attn_varlen_func(monkeypatch):
     elif vendor_name == "ascend":
         flash_attn_varlen_func = flash_attn_varlen_ascend
     elif vendor_name == "enflame":
-        # vLLM 0.20.0's flash-attn extensions are CUDA-only and cannot be
-        # imported on GCU. No independent native reference exists on this
-        # backend (the flash_attn package is absent and the naive torch
-        # paged-attention reference from the accuracy tests OOMs on the
-        # long-context core shapes), so per the skip-preferred reference-leg
-        # policy the benchmark is skipped instead of timing a
-        # self-referential leg.
-        pytest.skip(
-            "enflame GCU has no runnable independent reference: vLLM native"
-            " flash-attn extensions are CUDA-only, the flash_attn package is"
-            " absent, and the naive torch reference OOMs on long-context core"
-            " shapes."
-        )
+        # enflame GCU has no vLLM CUDA flash-attn reference; record latency only.
+        flash_attn_varlen_func = None
     else:
         from vllm.vllm_flash_attn.flash_attn_interface import flash_attn_varlen_func
 

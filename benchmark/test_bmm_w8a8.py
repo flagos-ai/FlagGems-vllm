@@ -47,9 +47,7 @@ def channel_int8_bmm(
     baseline_activation: torch.Tensor,
     baseline_weight: torch.Tensor,
 ) -> torch.Tensor:
-    return flaggems_vllm.bmm_w8a8_int8(
-        activation, weight, activation_scale, weight_scale
-    )
+    return flaggems_vllm.bmm_w8a8(activation, weight, activation_scale, weight_scale)
 
 
 class ChannelInt8BmmBenchmark(base.Benchmark):

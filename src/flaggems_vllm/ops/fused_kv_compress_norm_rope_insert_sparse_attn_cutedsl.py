@@ -5,22 +5,18 @@ from __future__ import annotations
 
 import logging
 import math
+import sys
+from functools import reduce
+from operator import or_
 
 import torch
 import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
+from flaggems_vllm.ops.fp8_storage import encode_e4m3fn as _encode
 
 logger = logging.getLogger(__name__)
-_ASCEND = runtime.device.vendor_name == "ascend"
-
-if _ASCEND:
-    from flaggems_vllm.runtime.backend._ascend.ops.per_token_group_quant_fp8 import (
-        _f32_to_fp8_e4m3fn as _encode,
-    )
-else:
-    from flaggems_vllm.ops.fp8_storage import encode_e4m3fn as _encode
 
 
 @triton.jit
@@ -291,6 +287,104 @@ def fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl(
     )
 
 
+class _C4LaunchCache:
+    """Reuse one validated C4 specialization without retaining input tensors."""
+
+    def __init__(self, *, pointer_range_32=False):
+        self.plan = None
+        self.pointer_range_32 = pointer_range_32
+        self.pointer_attrs = {("tt.divisibility", 16)}
+        if pointer_range_32:
+            self.pointer_attrs.add(("tt.pointer_range", 32))
+        self.guards = getattr(
+            getattr(getattr(torch._C, "_dynamo", None), "guards", None),
+            "TensorGuards",
+            None,
+        )
+
+    def enabled(self):
+        knobs = getattr(triton, "knobs", None)
+        hooks = getattr(knobs, "runtime", None)
+        prism = sys.modules.get("flagtree._flagprism")
+        return (
+            self.guards is not None
+            and (prism is None or not getattr(prism, "_components", True))
+            and not getattr(_fused_c4_kernel, "pre_run_hooks", True)
+            and not getattr(_fused_c4_kernel, "debug", True)
+            and not getattr(hooks, "debug", True)
+            and not getattr(hooks, "jit_cache_hook", True)
+            and not getattr(hooks, "jit_post_compile_hook", True)
+            and not getattr(hooks, "add_stages_inspection_hook", True)
+            and not getattr(
+                getattr(knobs, "compilation", None), "instrumentation_mode", True
+            )
+            and not getattr(getattr(hooks, "launch_enter_hook", None), "calls", True)
+            and not getattr(getattr(hooks, "launch_exit_hook", None), "calls", True)
+        )
+
+    def try_launch(self, tensors, options):
+        plan = self.plan
+        if plan is None:
+            return False
+        saved_options, guard, device, launch, args = plan
+        if options != saved_options or not guard(*tensors):
+            return False
+        if runtime.torch_device_fn.current_device() != device:
+            return False
+        # Shape and stride guards do not cover pointer alignment after slicing.
+        pointers = tuple(map(torch.Tensor.data_ptr, tensors))
+        if reduce(or_, pointers) % 16:
+            return False
+        # A narrow HCU address calculation also specializes on storage size.
+        if self.pointer_range_32 and any(
+            t.untyped_storage().nbytes() >= 2**31 for t in tensors
+        ):
+            return False
+        if len(pointers) == 9:
+            pointers += (pointers[0],)
+        launch(*pointers, *args)
+        return True
+
+    def remember(self, tensors, options, compiled, grid, args):
+        src = getattr(compiled, "src", None)
+        signature = getattr(src, "signature", {})
+        if (
+            tuple(signature) != tuple(_fused_c4_kernel.arg_names)
+            or signature["FP8_MAX"] != "constexpr"
+        ):
+            return
+        attrs = getattr(src, "attrs", None)
+        if not isinstance(attrs, dict) or any(
+            not isinstance(index, tuple)
+            or len(index) != 1
+            or type(index[0]) is not int
+            or (
+                index[0] < 10
+                and any(tuple(attr) not in self.pointer_attrs for attr in values)
+            )
+            for index, values in attrs.items()
+        ):
+            return
+        if any(t.data_ptr() % 16 for t in tensors):
+            return
+        try:
+            guard = self.guards(
+                *tensors,
+                dynamic_dims_sizes=[list(t.shape) for t in tensors],
+                dynamic_dims_strides=[list(t.stride()) for t in tensors],
+            ).check
+            if guard(*tensors):
+                self.plan = (
+                    options,
+                    guard,
+                    tensors[0].get_device(),
+                    compiled[(grid, 1, 1)],
+                    args,
+                )
+        except (AttributeError, TypeError, RuntimeError):
+            return
+
+
 def _dispatch_c4(
     state_cache,
     token_to_req_indices,
@@ -319,10 +413,51 @@ def _dispatch_c4(
     *,
     packed_launcher=None,
     tuned_kernel=None,
+    launch_cache=None,
 ):
     if positions.numel() == 0:
         return
     has_scale = store_full_fp8 and fp8_scale is not None
+    cacheable = False
+    if launch_cache is not None and launch_cache.enabled():
+        tensors = (
+            state_cache,
+            token_to_req_indices,
+            positions,
+            slot_mapping,
+            block_table,
+            rms_norm_weight,
+            cos_sin_cache,
+            k_cache,
+            kv_slot_mapping,
+        )
+        if has_scale:
+            tensors += (fp8_scale,)
+        options = (
+            block_size,
+            rms_norm_eps,
+            kv_cache_block_size,
+            head_size,
+            state_width,
+            rope_head_dim,
+            fp8_max,
+            quant_block,
+            token_stride,
+            scale_dim,
+            compress_ratio,
+            overlap,
+            store_full_kv,
+            store_full_fp8,
+            has_scale,
+        )
+        types = tuple(map(type, options))
+        cacheable = all(t in (int, float, bool) for t in types) and all(
+            type(t) is torch.Tensor for t in tensors
+        )
+        if cacheable:
+            options = (types, options)
+            if launch_cache.try_launch(tensors, options):
+                return
     if (compress_ratio, overlap, head_size, state_width) != (4, True, 512, 1024):
         raise ValueError(
             "C4 requires compress_ratio=4, overlap=True, head_size=512 and state_width=1024"
@@ -464,7 +599,6 @@ def _dispatch_c4(
         )
         return
 
-    grid = min(n, 65535) if _ASCEND else n
     kernel = tuned_kernel if tuned_kernel is not None else _fused_c4
     opts = {} if tuned_kernel is not None else {"num_warps": 4, "num_stages": 1}
     kernel_args = (
@@ -493,7 +627,7 @@ def _dispatch_c4(
         fp8_max,
     )
     with runtime.torch_device_fn.device(device):
-        launch = kernel[(grid,)](
+        launch = kernel[(n,)](
             state_cache,
             token_to_req_indices,
             positions,
@@ -507,8 +641,10 @@ def _dispatch_c4(
             *kernel_args,
             **opts,
         )
+    if cacheable:
+        launch_cache.remember(tensors, options, launch, n, kernel_args)
     if tuned_kernel is not None:
-        return launch, grid, kernel_args
+        return launch, n, kernel_args
 
 
 __all__ = ["fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl"]

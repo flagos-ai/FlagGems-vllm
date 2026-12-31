@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import importlib
+import inspect
 
 import numpy as np
 import pytest
@@ -106,8 +106,12 @@ def naive_chunk_gated_delta_rule_fwd(
 
 @pytest.mark.chunk_gated_delta_rule_fwd
 @pytest.mark.skipif(
-    not (flaggems_vllm.device == "cuda" and has_triton_tle(3, 6, 0)),
-    reason="Triton 3.6.0 compilation error on Hopper: 'ttng.warp_group_dot' op pipeliner issue",
+    flaggems_vllm.vendor_name == "hygon"
+    or not (flaggems_vllm.device == "cuda" and has_triton_tle(3, 6, 0)),
+    reason=(
+        "Hygon uses tests/test_FLA/test_chunk_gated_delta_rule_fwd_hygon.py; "
+        "Triton 3.6.0 compilation error on Hopper: 'ttng.warp_group_dot' op pipeliner issue"
+    ),
 )
 @pytest.mark.parametrize("B", [1, 2])
 @pytest.mark.parametrize("T", [64, 128])
@@ -154,8 +158,12 @@ def test_chunk_gated_delta_rule_fwd_accuracy(B, T, H, K, V, dtype):
 
 @pytest.mark.chunk_gated_delta_rule_fwd
 @pytest.mark.skipif(
-    not (flaggems_vllm.device == "cuda" and has_triton_tle(3, 6, 0)),
-    reason="Triton 3.6.0 compilation error on Hopper: 'ttng.warp_group_dot' op pipeliner issue",
+    flaggems_vllm.vendor_name == "hygon"
+    or not (flaggems_vllm.device == "cuda" and has_triton_tle(3, 6, 0)),
+    reason=(
+        "Hygon uses tests/test_FLA/test_chunk_gated_delta_rule_fwd_hygon.py; "
+        "Triton 3.6.0 compilation error on Hopper: 'ttng.warp_group_dot' op pipeliner issue"
+    ),
 )
 @pytest.mark.parametrize("T", [64, 128, 256])
 def test_chunk_gated_delta_rule_fwd_no_initial_state(T):
@@ -191,8 +199,12 @@ def test_chunk_gated_delta_rule_fwd_no_initial_state(T):
 
 @pytest.mark.chunk_gated_delta_rule_fwd
 @pytest.mark.skipif(
-    not (flaggems_vllm.device == "cuda" and has_triton_tle(3, 6, 0)),
-    reason="Triton 3.6.0 compilation error on Hopper: 'ttng.warp_group_dot' op pipeliner issue",
+    flaggems_vllm.vendor_name == "hygon"
+    or not (flaggems_vllm.device == "cuda" and has_triton_tle(3, 6, 0)),
+    reason=(
+        "Hygon uses tests/test_FLA/test_chunk_gated_delta_rule_fwd_hygon.py; "
+        "Triton 3.6.0 compilation error on Hopper: 'ttng.warp_group_dot' op pipeliner issue"
+    ),
 )
 @pytest.mark.parametrize("T", [64, 128])
 def test_chunk_gated_delta_rule_fwd_with_cu_seqlens(T):
@@ -637,9 +649,10 @@ metax_only = pytest.mark.skipif(
 @pytest.mark.chunk_gated_delta_rule_fwd
 @metax_only
 def test_caller_metadata_preserves_output_and_state(monkeypatch, lengths, hint, dtype):
-    op = importlib.import_module("flaggems_vllm.runtime.backend._metax.ops.gdn_chunk")
-    wy = importlib.import_module("flaggems_vllm.ops.FLA.wy_fast")
-    index = importlib.import_module("flaggems_vllm.ops.FLA.index")
+    fwd = flaggems_vllm.chunk_gated_delta_rule_fwd
+    # Patch helpers on the selected backend to catch any metadata rebuild.
+    op = inspect.getmodule(fwd)
+    wy = inspect.getmodule(op.recompute_w_u_fwd)
     t = sum(lengths)
     cu = torch.tensor(
         [0] + list(torch.tensor(lengths).cumsum(0).tolist()),
@@ -655,8 +668,8 @@ def test_caller_metadata_preserves_output_and_state(monkeypatch, lengths, hint, 
         torch.randn(len(lengths), 6, 128, 128, device="cuda", dtype=torch.float32)
         * 0.01
     )
-    ci = index.prepare_chunk_indices(cu, 64)
-    co = index.prepare_chunk_offsets(cu, 64)
+    ci = op.prepare_chunk_indices(cu, 64)
+    co = op.prepare_chunk_offsets(cu, 64)
     args = dict(
         q=q,
         k=k,
@@ -670,9 +683,7 @@ def test_caller_metadata_preserves_output_and_state(monkeypatch, lengths, hint, 
         chunk_indices=ci,
         chunk_offsets=co,
     )
-    expected = op.chunk_gated_delta_rule_fwd(
-        **dict(args, chunk_indices=None, chunk_offsets=None)
-    )
+    expected = fwd(**dict(args, chunk_indices=None, chunk_offsets=None))
 
     def forbidden(*a, **kw):
         raise AssertionError("caller metadata was recomputed or device skew read back")
@@ -681,7 +692,7 @@ def test_caller_metadata_preserves_output_and_state(monkeypatch, lengths, hint, 
     monkeypatch.setattr(op, "prepare_chunk_indices", forbidden)
     monkeypatch.setattr(op, "prepare_chunk_offsets", forbidden)
     monkeypatch.setattr(op, "_skew_bucket", forbidden)
-    actual = op.chunk_gated_delta_rule_fwd(**args, chunk_skew_bucket=hint)
+    actual = fwd(**args, chunk_skew_bucket=hint)
     for i in [0, 1, 2, 3]:
         if isinstance(expected[i], torch.Tensor):
             gems_assert_equal(actual[i], to_reference(expected[i]))
@@ -689,13 +700,13 @@ def test_caller_metadata_preserves_output_and_state(monkeypatch, lengths, hint, 
     if dtype == torch.bfloat16 and hint == 1:
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            captured = op.chunk_gated_delta_rule_fwd(**args, chunk_skew_bucket=hint)
+            captured = fwd(**args, chunk_skew_bucket=hint)
         # Change the partition and reuse the same allocations during replay.
         cu[1] = 64
         co[1] = 1
         ci.copy_(torch.tensor([[0, 0], [1, 0], [1, 1]], device=ci.device))
         v.mul_(0.5)
-        expected = op.chunk_gated_delta_rule_fwd(**args, chunk_skew_bucket=hint)
+        expected = fwd(**args, chunk_skew_bucket=hint)
         captured[1].fill_(float("nan"))
         captured[3].fill_(float("nan"))
         graph.replay()
@@ -707,7 +718,7 @@ def test_caller_metadata_preserves_output_and_state(monkeypatch, lengths, hint, 
 @pytest.mark.chunk_gated_delta_rule_fwd
 @metax_only
 def test_invalid_hint_is_rejected(hint):
-    op = importlib.import_module("flaggems_vllm.runtime.backend._metax.ops.gdn_chunk")
+    op = inspect.getmodule(flaggems_vllm.chunk_gated_delta_rule_fwd)
     q = torch.zeros(1, 64, 1, 128, device="cuda", dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="chunk_skew_bucket"):
         op.chunk_gated_delta_rule_fwd_h_vmajor(
@@ -718,10 +729,8 @@ def test_invalid_hint_is_rejected(hint):
 @pytest.mark.chunk_gated_delta_rule_fwd
 @metax_only
 def test_metax_chunk_mapping_validation():
-    from flaggems_vllm.runtime.backend._metax.ops.gdn_chunk import (
-        _valid_chunk_metadata,
-        _validate_chunks,
-    )
+    op = inspect.getmodule(flaggems_vllm.chunk_gated_delta_rule_fwd)
+    _valid_chunk_metadata = op._valid_chunk_metadata
 
     # Inspect the same device predicate without triggering a fatal device assert.
     @triton.jit
@@ -742,11 +751,11 @@ def test_metax_chunk_mapping_validation():
     cu[1] = 64  # Same total token count, but only two chunks are needed.
     k = torch.empty((1, 128), device="cuda")
     with pytest.raises(ValueError, match="count does not match"):
-        _validate_chunks(
+        op._validate_chunks(
             k, cu, pairs, offsets, torch.tensor([0, 64, 128], device="cpu")
         )
     with pytest.raises(ValueError, match="matching CPU integer vector"):
-        _validate_chunks(k, cu, pairs, offsets, cu)
+        op._validate_chunks(k, cu, pairs, offsets, cu)
     check(0)
     cu[1] = 63  # Three chunks again, but the first request now has one.
     check(0)
@@ -754,4 +763,4 @@ def test_metax_chunk_mapping_validation():
     pairs[1, 0] = 2
     check(0)
     with pytest.raises(ValueError, match="maximum packed chunk count"):
-        _validate_chunks(torch.empty((1, 64), device="cuda"), cu, pairs, offsets)
+        op._validate_chunks(torch.empty((1, 64), device="cuda"), cu, pairs, offsets)

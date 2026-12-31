@@ -12,11 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Reusable job for one backend (non-NVIDIA lanes and the H20 python-op job)
-# on a bare self-hosted runner. The
-# vendor environment is built by this repository's tools/setup.sh from
-# src/flaggems_vllm/backends.yaml, so nothing is fetched from the FlagGems
-# repository.
+# Unified reusable job for one backend (bare-metal runner via tools/setup.sh
+# or containerized vendor vLLM base image) so checkout, environment setup,
+# diff-selected operator tests, and smoke tests share a single job and runner
+# preparation.
+#
+# Mirrors FlagGems' backend-test.yaml convention: passing an empty JSON string
+# (`""`, the default) for `container_json` disables the job container on bare
+# runners.
 
 name: Backend Test
 
@@ -28,9 +31,37 @@ on:
         required: true
         type: string
       runner_label:
-        description: 'GitHub Actions runner label'
-        required: true
+        description: 'GitHub Actions runner label (single string)'
+        required: false
         type: string
+        default: ''
+      runner_labels_json:
+        description: 'Optional JSON array of runner labels (overrides runner_label)'
+        required: false
+        type: string
+        default: ''
+      platform:
+        description: 'Optional container platform name (e.g. hygon, thead, ascend, nvidia)'
+        required: false
+        type: string
+        default: ''
+      container_json:
+        description: >-
+          JSON-encoded container config ({image, options, volumes}).
+          Leave as empty JSON string ("") to run on a bare runner.
+        required: false
+        type: string
+        default: '""'
+      install_with_setup_sh:
+        description: 'In container mode, run tools/setup.sh --no-venv --skip-smoke'
+        required: false
+        type: boolean
+        default: false
+      test_env_json:
+        description: 'Optional JSON object of extra env vars for container test execution'
+        required: false
+        type: string
+        default: '{}'
       gpu_check_script:
         description: 'Path to the accelerator check script (empty to skip)'
         required: false
@@ -47,7 +78,7 @@ on:
         type: string
         default: ''
       test_script:
-        description: 'Script that runs the selected targets'
+        description: 'Bare-runner script that runs the selected targets'
         required: false
         type: string
         default: 'tools/run-multi-backend-tests.sh'
@@ -65,33 +96,212 @@ on:
         required: false
         type: string
         default: ''
+      observe_only:
+        description: >-
+          When true, tolerate failures in container setup/test steps so
+          observation-period platforms do not block unittest-required.
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   test:
-    runs-on: ${{ inputs.runner_label }}
+    runs-on: ${{ inputs.runner_labels_json != '' && fromJSON(inputs.runner_labels_json) || inputs.runner_label }}
+    # An empty string disables the job container on native bare runners.
+    container: ${{ fromJSON(inputs.container_json) }}
     timeout-minutes: ${{ inputs.timeout_minutes }}
     env:
       UV_REFRESH: ${{ inputs.uv_refresh }}
+      CONTAINERIZED: ${{ inputs.container_json != '""' && 'true' || 'false' }}
     concurrency:
       group: >-
-        backend-test-${{ inputs.backend }}-${{ github.event.pull_request.number || github.ref }}
+        backend-test-${{ inputs.platform || inputs.backend }}-${{ inputs.backend }}-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: true
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
         continue-on-error: true
-      - uses: ./.github/actions/checkout-retry
+
+      - name: retry checkout (bare runner)
+        if: inputs.container_json == '""'
+        uses: ./.github/actions/checkout-retry
+
+      # --- Bare-runner setup ---
       - uses: ./.github/actions/setup-flaggems
+        if: inputs.container_json == '""'
         with:
           backend: ${{ inputs.backend }}
           gpu_check_script: ${{ inputs.gpu_check_script }}
 
+      # --- Container setup & execution (diff + smoke in one job) ---
+      - name: Copy root profile to GitHub Actions home
+        if: inputs.container_json != '""'
+        continue-on-error: ${{ inputs.observe_only }}
+        shell: bash --noprofile --norc -e -o pipefail {0}
+        env:
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          for f in /root/.bash_profile /root/.profile /root/.bashrc; do
+            [ -f "$f" ] && cp -f "$f" "$HOME/" || true
+          done
+          if [ ! -f "$HOME/.bash_profile" ]; then
+            if [ -f "$HOME/.profile" ]; then
+              printf '[ -f "$HOME/.profile" ] && . "$HOME/.profile"\n' > "$HOME/.bash_profile"
+            elif [ -f "$HOME/.bashrc" ]; then
+              printf '[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"\n' > "$HOME/.bash_profile"
+            fi
+          fi
+          if [ -f /root/.bashrc ]; then
+            grep -E '(conda\.sh|conda activate|set_env\.sh|\.local/bin/env)' /root/.bashrc \
+              | sed 's#\$HOME\/\.local#/root\/\.local#g' >> "$HOME/.bash_profile" || true
+          fi
+          if [ -d /flagos/bin ]; then
+            echo 'case ":$PATH:" in *":/flagos/bin:"*) ;; *) export PATH="/flagos/bin:$PATH";; esac' >> "$HOME/.bash_profile"
+          fi
+          if [ "${PLATFORM}" = "ascend" ]; then
+            ASCEND_WORK_PATH="${ASCEND_WORK_PATH:-/tmp/ascend_work/${GITHUB_RUN_ID:-manual}}"
+            mkdir -p "$ASCEND_WORK_PATH"
+            echo "ASCEND_WORK_PATH=$ASCEND_WORK_PATH" >> "$GITHUB_ENV"
+            {
+              echo 'export ASCEND_WORK_PATH="${ASCEND_WORK_PATH:-/tmp/ascend_work/${GITHUB_RUN_ID:-manual}}"'
+              echo 'mkdir -p "$ASCEND_WORK_PATH"'
+              for env_script in /usr/local/Ascend/ascend-toolkit/set_env.sh /usr/local/Ascend/nnal/atb/set_env.sh; do
+                [ -f "$env_script" ] && echo "source \"$env_script\" || true"
+              done
+              [ -f "$HOME/.bash_profile" ] && cat "$HOME/.bash_profile"
+            } > "$HOME/.bash_profile.tmp"
+            mv "$HOME/.bash_profile.tmp" "$HOME/.bash_profile"
+          fi
+
+      - name: Fix git safe directory
+        if: inputs.container_json != '""'
+        continue-on-error: ${{ inputs.observe_only }}
+        shell: bash --login -e -o pipefail {0}
+        run: |
+          if command -v git >/dev/null 2>&1; then
+            git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+          fi
+
+      - name: install FlagGems-vllm into the vendor image
+        if: inputs.container_json != '""'
+        continue-on-error: ${{ inputs.observe_only }}
+        shell: bash --login -e -o pipefail {0}
+        env:
+          BACKEND: ${{ inputs.backend }}
+          INSTALL_WITH_SETUP_SH: ${{ inputs.install_with_setup_sh }}
+          COMPILER: ${{ inputs.platform == 'nvidia' && 'triton' || inputs.platform == 'iluvatar' && 'keep' || 'flagtree' }}
+          SKIP_BACKEND_TEST_DEPS: "1"
+        run: |
+          python3 --version
+          command -v python3
+          if [[ -n "${https_proxy:-}${HTTPS_PROXY:-}${http_proxy:-}${HTTP_PROXY:-}" ]]; then
+            if ! python3 -c 'import urllib.request; urllib.request.urlopen("https://pypi.tuna.tsinghua.edu.cn/simple", timeout=3).close()' >/dev/null 2>&1 \
+                && env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
+                   python3 -c 'import urllib.request; urllib.request.urlopen("https://pypi.tuna.tsinghua.edu.cn/simple", timeout=3).close()' >/dev/null 2>&1; then
+              echo "[WARN] Configured HTTP(S) proxy is unreachable; unsetting proxy env for package install"
+              unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+            fi
+          fi
+          best_index="$(python3 - <<'PY'
+          import urllib.request
+
+          for url in (
+              "https://pypi.tuna.tsinghua.edu.cn/simple",
+              "https://mirrors.aliyun.com/pypi/simple/",
+              "https://pypi.org/simple",
+          ):
+              try:
+                  urllib.request.urlopen(url, timeout=3).close()
+                  print(url)
+                  break
+              except Exception:
+                  pass
+          PY
+          )"
+          if [[ -n "${best_index}" ]]; then
+            export PIP_INDEX_URL="${best_index}"
+          fi
+          if [[ "${INSTALL_WITH_SETUP_SH}" == "true" ]]; then
+            bash tools/setup.sh --no-venv --skip-smoke "${BACKEND}"
+          else
+            pip_flags=(--disable-pip-version-check --no-build-isolation)
+            if [[ -n "${best_index}" ]]; then
+              pip_flags+=(--extra-index-url "${best_index}")
+            fi
+            system_pip_flags=()
+            if [ "$(python3 -c 'import os, sys, sysconfig; print(int(sys.prefix == getattr(sys, "base_prefix", sys.prefix) and os.path.exists(os.path.join(sysconfig.get_path("stdlib"), "EXTERNALLY-MANAGED"))))')" = "1" ]; then
+              system_pip_flags=(--break-system-packages)
+            fi
+            pip_flags+=("${system_pip_flags[@]}")
+            if ! python3 -c 'import setuptools.build_meta as m; assert hasattr(m, "build_editable")' >/dev/null 2>&1; then
+              python3 -m pip install "${pip_flags[@]}" "setuptools>=64,<82" wheel packaging
+            fi
+            bash tools/install_flag_gems.sh pip python3 "${system_pip_flags[@]}"
+            python3 -m pip install "${pip_flags[@]}" --no-deps -e .
+            missing_deps=()
+            while IFS= read -r pkg; do
+              [ -n "$pkg" ] && missing_deps+=("$pkg")
+            done < <(python3 - <<'PY'
+          import importlib.util
+
+          checks = [
+              ("packaging", "packaging"),
+              ("pybind11", "pybind11"),
+              ("yaml", "PyYAML>=6.0"),
+              ("sqlalchemy", "sqlalchemy>=1.4.31,<2.1"),
+              ("pytest", "pytest>=7.1.0"),
+              ("scipy", "scipy>=1.14,<1.18.0"),
+              ("einops", "einops>=0.6"),
+              ("distro", "distro>=1.9.0"),
+          ]
+          for mod, spec in checks:
+              if importlib.util.find_spec(mod) is None:
+                  print(spec)
+          PY
+            )
+            if [ "${#missing_deps[@]}" -gt 0 ]; then
+              python3 -m pip install "${pip_flags[@]}" "${missing_deps[@]}"
+            fi
+          fi
+
+      - name: check gpu availability
+        if: inputs.container_json != '""' && inputs.gpu_check_script != ''
+        continue-on-error: ${{ inputs.observe_only }}
+        shell: bash --login -e -o pipefail {0}
+        env:
+          GPU_CHECK_SCRIPT: ${{ inputs.gpu_check_script }}
+        run: bash "${GPU_CHECK_SCRIPT}"
+
       - name: Run selected tests
+        continue-on-error: ${{ inputs.observe_only }}
         shell: bash
         env:
+          PLATFORM: ${{ inputs.platform }}
+          BACKEND: ${{ inputs.backend }}
           CHANGED_FILES: ${{ inputs.changed_files }}
-        run: bash "${{ inputs.test_script }}" "${{ inputs.backend }}" "${{ inputs.pr_id }}"
+          PR_ID: ${{ inputs.pr_id }}
+          TEST_SCRIPT: ${{ inputs.test_script }}
+          TEST_ENV_JSON: ${{ inputs.test_env_json }}
+          CONTAINERIZED: ${{ inputs.container_json != '""' && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          if [[ "${CONTAINERIZED}" == "true" ]]; then
+            export FLAGGEMS_VENDOR="${PLATFORM}"
+            export PYTHONPATH="${GITHUB_WORKSPACE}/src"
+            export CI_TARGETS_JSON="${CHANGED_FILES}"
+            exec bash --login -e -o pipefail -s <<'EOF'
+          while IFS='=' read -r k v; do
+            [ -n "$k" ] && export "$k=$v"
+          done < <(python3 -c 'import json, os; d = json.loads(os.environ.get("TEST_ENV_JSON") or "{}"); assert isinstance(d, dict), "test_env_json must be a JSON object"; [print(f"{k}={v}") for k, v in d.items()]')
+          python3 tools/run_ci_targets.py \
+            --backend "${BACKEND}" \
+            --capabilities .github/backend-capabilities.json
+          EOF
+          else
+            bash "${TEST_SCRIPT}" "${BACKEND}" "${PR_ID}"
+          fi

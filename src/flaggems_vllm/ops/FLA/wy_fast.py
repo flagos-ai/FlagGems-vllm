@@ -5,15 +5,19 @@
 
 # ruff: noqa: E501
 
+import logging
 import os
 
 import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm import runtime
 from flaggems_vllm.ops.FLA.index import prepare_chunk_indices
 from flaggems_vllm.utils import libentry, libtuner
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
+
+logger = logging.getLogger(__name__)
 
 if has_triton_tle_attrs(("load",), 3, 6, 0):
     try:
@@ -29,6 +33,9 @@ else:
 
 
 def _use_tle_recompute_w_u(cu_seqlens: torch.Tensor | None) -> bool:
+    # HCU exposes the TLE namespace but cannot lower its async load primitive.
+    if runtime.device.vendor_name == "hygon":
+        return False
     value = os.environ.get("FLAGGEMS_CHUNK_GDR_RECOMPUTE_TLE", "1").lower()
     return (
         HAS_TLE_RECOMPUTE_W_U
@@ -268,6 +275,7 @@ def recompute_w_u_fwd(
     The MetaX GDN entry validates the supplied packed chunk mapping before
     any of the forward kernels consume it.
     """
+    logger.debug("GEMS RECOMPUTE_W_U_FWD")
     B, T, Hg, K, V = *k.shape, v.shape[-1]
     H = v.shape[-2]
     BT = A.shape[-1]

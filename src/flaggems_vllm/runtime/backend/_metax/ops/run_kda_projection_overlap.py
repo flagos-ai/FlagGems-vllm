@@ -8,11 +8,8 @@ reduction for odd batches. The gate rounds F_A to BF16 before F_B.
 """
 
 import ctypes
-import logging
-import os
 from contextlib import nullcontext
 from functools import lru_cache
-from pathlib import Path
 
 import torch
 import triton
@@ -217,30 +214,6 @@ def _real_projection(x, weight):
             f"KDA mcblasGemmEx failed for {x.dtype} with status {status}"
         )
     return out
-
-
-@lru_cache(None)
-def autocast_cache():
-    # A zero-element token tracks the native cache lifetime. Only copies and
-    # allocations are involved; no target input is computed by PyTorch.
-    from torch.utils.cpp_extension import load_inline
-
-    return load_inline(
-        name="_fg_kda_metax_cache",
-        cpp_sources=r"""
-#include <ATen/autocast_mode.h>
-#include <ATen/core/Tensor.h>
-#include <torch/csrc/utils/pybind.h>
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("cache_token", [](const at::Tensor& t) {
-        TORCH_CHECK(t.numel() == 0 && t.is_cuda());
-        return at::autocast::cached_cast(at::autocast::get_autocast_dtype(at::kCUDA), t);
-    });
-}
-""",
-        no_implicit_headers=True,
-        extra_cflags=["-O0"],
-    )
 
 
 @libentry()
@@ -696,138 +669,106 @@ def _launchers(device, m):
     return q, gate, finish
 
 
-@lru_cache(maxsize=1)
-def _host():
+_ONE = ctypes.pointer(ctypes.c_float(1))
+_ZERO = ctypes.pointer(ctypes.c_float(0))
+
+
+def _decode_gemm(m, n, x_ptr, w_ptr, out):
+    # Column-major mcBLAS computes out.T = weight @ x.T with FP32 accumulation.
+    status = _mcblas_gemm()(
+        torch.cuda.current_blas_handle(),
+        1,  # MCBLAS_OP_T
+        0,  # MCBLAS_OP_N
+        n,
+        m,
+        7168,
+        _ONE,
+        w_ptr,
+        14,  # MACA_R_16BF
+        7168,
+        x_ptr,
+        14,
+        7168,
+        _ZERO,
+        out.data_ptr(),
+        14,
+        n,
+        68,  # MCBLAS_COMPUTE_32F
+        -1,  # MCBLAS_GEMM_DEFAULT
+    )
+    if status:
+        raise RuntimeError(f"KDA BF16 mcblasGemmEx failed with status {status}")
+
+
+def _packed_decode(x, w, fb, aux, start, done):
+    # Raw pointers omit the PyTorch negative bit. The separate projections
+    # apply it only on branches where native KDA reads logical values.
+    can_read_storage = all(
+        t.layout == torch.strided
+        and t.is_contiguous()
+        and not t.is_neg()
+        and t.data_ptr() % 16 == 0
+        for t in (x, w, fb)
+    )
+    if not can_read_storage or x.stride(0) % 8:
+        return _separate_projections(x, w, fb, aux, start, done)
+
+    m = x.size(0)
+    run_q, run_gate, finish = _launchers(x.device.index, m)
+    stride = 140 if m == 1 else 144
+    # Allocate gate buffers on the caller before recording the fork event.
+    # The join protects them, including split-K scratch, through the last read.
+    fa = x.new_empty((m, stride))
+    g = x.new_empty((m, 1536))
+    split = 1 < m <= 14 and m % 2 == 0
+    partial = x.new_empty((14 * m, 144), dtype=torch.float32) if split else fa
+    x_ptr, w_ptr = x.data_ptr(), w.data_ptr()
+    gate_weights = w_ptr + 6144 * 7168 * 2
+    caller = torch.cuda.current_stream(x.device.index)
+    gate = caller if aux is None else aux
+    if m == 1:
+        # F_A is produced together with Q, so record the fork after this launch.
+        q = x.new_empty((m, 6144))
+        run_q(caller.cuda_stream, x_ptr, w_ptr, q.data_ptr(), fa.data_ptr())
+    if aux is not None:
+        start.record(caller)
     try:
-        from torch.utils.cpp_extension import load_inline
-
-        root = Path(os.environ.get("MACA_PATH", "/opt/maca"))
-        return load_inline(
-            name="_flaggems_metax_kda",
-            cpp_sources=_HOST_SOURCE,
-            no_implicit_headers=True,
-            with_cuda=False,
-            extra_include_paths=[
-                str(root / "tools/cu-bridge/include"),
-                str(root / "include"),
-            ],
-            extra_cflags=["-O2"],
-            extra_ldflags=[
-                "-lc10_cuda",
-                "-ltorch_cuda",
-                f"-L{root / 'lib'}",
-                "-lmcblas",
-                "-lmcruntime",
-            ],
+        if split:
+            # Q is longer than the split-K producer. Launch it before the gate.
+            q = x.new_empty((m, 6144))
+            if m == 2:
+                run_q(caller.cuda_stream, x_ptr, w_ptr, q.data_ptr())
+            else:
+                _decode_gemm(m, 6144, x_ptr, w_ptr, q)
+        if aux is not None:
+            start.wait(aux)
+        if run_gate is not None:
+            run_gate(gate.cuda_stream, x_ptr, gate_weights, partial.data_ptr())
+        elif m > 14:
+            # Get a handle bound to the gate stream for its narrow GEMM.
+            if aux is not None:
+                torch.cuda.set_stream(aux)
+            try:
+                _decode_gemm(m, 144, x_ptr, gate_weights, fa)
+            finally:
+                if aux is not None:
+                    torch.cuda.set_stream(caller)
+        if m > 1 and not split:
+            # Overlap Q with the ordered small-M reduction or the gate GEMM.
+            q = x.new_empty((m, 6144))
+            _decode_gemm(m, 6144, x_ptr, w_ptr, q)
+        finish(
+            gate.cuda_stream,
+            partial.data_ptr(),
+            fb.data_ptr(),
+            g.data_ptr(),
+            fa.data_ptr(),
         )
-    except (ImportError, OSError, RuntimeError) as error:
-        logging.getLogger(__name__).warning(
-            "MetaX KDA host launcher unavailable: %s", error
-        )
-        return None
-
-
-def decode(x, w, fb, aux, events):
-    host = _host()
-    if host is not None:
-        return host.decode(x, w, fb, aux, events, _launchers)
-    return None
-
-
-_HOST_SOURCE = r"""
-#include <ATen/Context.h>
-#include <ATen/core/Tensor.h>
-#include <ATen/core/grad_mode.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <ATen/cuda/EmptyTensor.h>
-#include <torch/csrc/utils/pybind.h>
-#include <torch/csrc/cuda/Event.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <mcblas/mcblas.h>
-namespace py = pybind11;
-
-static PyTypeObject* event_type = nullptr;
-
-static py::object decode(const at::Tensor& x, const at::Tensor& w, const at::Tensor& fb,
-                        py::object aux, py::sequence events, py::object prepare) {
-    if (!x.is_cuda() || x.dim() != 2 || x.size(0) < 1 || x.size(0) > 128 || x.size(1) != 7168 ||
-        w.sizes() != at::IntArrayRef({6288, 7168}) || fb.sizes() != at::IntArrayRef({1536, 128}) ||
-        events.size() != 2 || (!aux.is_none() && (Py_TYPE(events[0].ptr()) != event_type ||
-                                                  Py_TYPE(events[1].ptr()) != event_type)))
-        return py::none();
-    for (const auto* t : {&x, &w, &fb}) {
-        if (t->device() != x.device() || t->layout() != at::kStrided ||
-            t->scalar_type() != at::kBFloat16 || !t->is_contiguous() || t->is_neg() ||
-            reinterpret_cast<uintptr_t>(t->data_ptr()) % 16 ||
-            (at::GradMode::is_enabled() && t->requires_grad())) return py::none();
-    }
-    if (x.stride(0) % 8) return py::none();
-    const int m = x.size(0), stride = m == 1 ? 140 : 144;
-    // Skinny GEMMs follow the caller's FP32 BLAS precision and backend selection.
-    if (m <= 14 && (at::globalContext().allowTF32CuBLAS() ||
-                   at::globalContext().blasPreferredBackend() == at::BlasBackend::Cublaslt))
-        return py::none();
-    const c10::cuda::CUDAGuard device_guard(x.device());
-    const auto kernels = prepare(x.get_device(), m).cast<py::tuple>();
-    auto q_kernel = kernels[0], gate_kernel = kernels[1], finish = kernels[2];
-    const bool split = m > 1 && m <= 14 && m % 2 == 0;
-    const auto allocate = [&](int width, at::ScalarType dtype, int height) {
-        return at::Tensor(at::detail::empty_cuda({height, width}, dtype, x.device(),
-                                                c10::MemoryFormat::Contiguous));
-    };
-    auto q = allocate(6144, at::kBFloat16, m);
-    auto fa = allocate(stride, at::kBFloat16, m);
-    auto g = allocate(1536, at::kBFloat16, m);
-    auto p = split ? allocate(144, at::kFloat, 14 * m) : fa;
-    const auto caller = c10::cuda::getCurrentCUDAStream(x.get_device());
-    const auto gate = aux.is_none() ? caller : c10::cuda::getStreamFromExternal(
-        reinterpret_cast<cudaStream_t>(aux.attr("cuda_stream").cast<uintptr_t>()), x.get_device());
-    const auto raw = [](const at::Tensor& t) { return reinterpret_cast<uintptr_t>(t.data_ptr()); };
-    const auto main_stream = reinterpret_cast<uintptr_t>(caller.stream());
-    const auto gate_stream = reinterpret_cast<uintptr_t>(gate.stream());
-    const auto gates = raw(w) + 2LL * 6144 * 7168;
-    auto gemm = [&](int n, uintptr_t weight, const at::Tensor& out) {
-        const float one = 1, zero = 0;
-        auto handle = reinterpret_cast<mcblasHandle_t>(at::cuda::getCurrentCUDABlasHandle());
-        auto status = mcblasGemmEx(handle, MCBLAS_OP_T, MCBLAS_OP_N, n, m, 7168, &one,
-            reinterpret_cast<void*>(weight), MACA_R_16BF, 7168, x.const_data_ptr(), MACA_R_16BF,
-            7168, &zero, out.data_ptr(), MACA_R_16BF, n, MCBLAS_COMPUTE_32F, MCBLAS_GEMM_DEFAULT);
-        TORCH_CHECK(status == MCBLAS_STATUS_SUCCESS, "KDA mcblasGemmEx failed: ", int(status));
-    };
-    if (m == 1) q_kernel(main_stream, raw(x), raw(w), raw(q), raw(fa));
-    at::cuda::CUDAEvent *done = nullptr;
-    if (!aux.is_none()) {
-        auto& start = reinterpret_cast<THCPEvent*>(events[0].ptr())->cuda_event;
-        done = &reinterpret_cast<THCPEvent*>(events[1].ptr())->cuda_event;
-        start.record(caller);
-        start.block(gate);
-    }
-    try {
-        // Enqueue both independent first projections before issuing the gate consumer.
-        if (m == 2) q_kernel(main_stream, raw(x), raw(w), raw(q));
-        if (m > 2 && m <= 14) gemm(6144, raw(w), q);
-        if (m > 1 && m <= 14) {
-            gate_kernel(gate_stream, raw(x), gates, raw(p));
-        } else if (m > 14) {
-            const c10::cuda::CUDAStreamGuard guard(gate);
-            gemm(144, gates, fa);
-        }
-        if (m > 14) gemm(6144, raw(w), q);
-        finish(gate_stream, raw(p), raw(fb), raw(g), raw(fa));
-    } catch (...) {
-        if (done) { done->record(gate); done->block(caller); }
-        throw;
-    }
-    if (done) { done->record(gate); done->block(caller); }
-    return py::make_tuple(q, g, fa.as_strided({m, 12}, {stride, 1}, 128));
-}
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
-    auto type = py::module_::import("torch").attr("cuda").attr("Event");
-    event_type = reinterpret_cast<PyTypeObject*>(type.ptr());
-    module.attr("_event_class") = type;
-    module.def("decode", &decode);
-}
-"""
+    finally:
+        if aux is not None:
+            done.record(aux)
+            done.wait(caller)
+    return q, g, fa.as_strided((m, 12), (stride, 1), 128)
 
 
 def run_kda_projection_overlap(
@@ -847,23 +788,52 @@ def run_kda_projection_overlap(
     ):
         raise ValueError("aux_stream must belong to the input device")
     m = x.size(0)
+    guard = nullcontext()
     if (
         not torch.compiler.is_compiling()
-        and 1 <= m <= 128
-        and x.size(1) == 7168
-        and type(x) is torch.Tensor
-        and type(weight) is torch.Tensor
-        and type(fb) is torch.Tensor
-        and x.dtype == torch.bfloat16
-        and not torch.jit.is_tracing()
-        and not torch._C._are_functorch_transforms_active()
-        and not torch._C._len_torch_dispatch_stack()
-        and torch.autograd.forward_ad._current_level < 0
-        and not torch.is_autocast_enabled("cuda")  # allow-torch-compute
+        and torch.cuda.current_device() != x.device.index
     ):
-        result = decode(x, weight, fb, aux_stream, events)
-        if result is not None:
-            return result
+        guard = torch.cuda.device(x.device)
+    with guard:
+        start, done = events
+        if (
+            not torch.compiler.is_compiling()
+            and 1 <= m <= 128
+            and x.size(1) == 7168
+            and type(x) is torch.Tensor
+            and type(weight) is torch.Tensor
+            and type(fb) is torch.Tensor
+            and x.dtype == weight.dtype == fb.dtype == torch.bfloat16
+            and weight.shape == (6288, 7168)
+            and fb.shape == (1536, 128)
+            and not torch.jit.is_tracing()
+            and not torch._C._are_functorch_transforms_active()
+            and not torch._C._len_torch_dispatch_stack()
+            and torch.autograd.forward_ad._current_level < 0
+            and not torch.is_autocast_enabled("cuda")  # allow-torch-compute
+            and (
+                aux_stream is None
+                or (type(start) is torch.cuda.Event and type(done) is torch.cuda.Event)
+            )
+            and not (
+                torch.is_grad_enabled()
+                and (x.requires_grad or weight.requires_grad or fb.requires_grad)
+            )
+            and (
+                m > 14
+                or (
+                    not torch.backends.cuda.matmul.allow_tf32
+                    and torch.backends.cuda.preferred_blas_library()  # allow-torch-compute
+                    != torch._C._BlasBackend.Cublaslt
+                )
+            )
+        ):
+            return _packed_decode(x, weight, fb, aux_stream, start, done)
+        return _separate_projections(x, weight, fb, aux_stream, start, done)
+
+
+def _separate_projections(x, weight, fb, aux_stream, start, done):
+    m = x.size(0)
     if m == 0:
         raise ValueError("skinny-N requires a positive token count")
     if weight.layout != torch.strided or isinstance(weight, SparseSemiStructuredTensor):
@@ -887,32 +857,24 @@ def run_kda_projection_overlap(
             a, b = _autocast_operand(a, dtype), _autocast_operand(b.mT, dtype).mT
         return _mm_projection(a, b)
 
-    guard = nullcontext()
-    if (
-        not torch.compiler.is_compiling()
-        and torch.cuda.current_device() != x.device.index
-    ):
-        guard = torch.cuda.device(x.device)
-    with guard:
-        start, done = events
-        if aux_stream is not None:
-            start.record()
-        q = _skinny(x, weight[:6144]) if m <= 2 else project(x, weight[:6144])
-        with _gate_stream(aux_stream, start, done):
-            if m == 1:
-                fab = _skinny(x, weight[6144:6284])
-                if fab.size(1) != 140 or fb.shape != (1536, 128):
-                    raise ValueError("Invalid single-token KDA gate geometry")
-                g = _fp32_projection(fab[:, :128], fb, physical=False)
-            elif m <= 14:
-                if weight.size(0) != 6288 or fb.shape != (1536, 128):
-                    raise ValueError("Invalid small-M KDA gate geometry")
-                fab = _skinny(x, weight[6144:])
-                g = _fp32_projection(fab[:, :128], fb)
-            else:
-                fab = project(x, weight[6144:])
-                g = project(fab[:, :128], fb)
-        if aux_stream is not None:
-            for value in (fab, g):
-                _record_projection_stream(value)
-        return q, g, fab[:, 128:140]
+    if aux_stream is not None:
+        start.record()
+    q = _skinny(x, weight[:6144]) if m <= 2 else project(x, weight[:6144])
+    with _gate_stream(aux_stream, start, done):
+        if m == 1:
+            fab = _skinny(x, weight[6144:6284])
+            if fab.size(1) != 140 or fb.shape != (1536, 128):
+                raise ValueError("Invalid single-token KDA gate geometry")
+            g = _fp32_projection(fab[:, :128], fb, physical=False)
+        elif m <= 14:
+            if weight.size(0) != 6288 or fb.shape != (1536, 128):
+                raise ValueError("Invalid small-M KDA gate geometry")
+            fab = _skinny(x, weight[6144:])
+            g = _fp32_projection(fab[:, :128], fb)
+        else:
+            fab = project(x, weight[6144:])
+            g = project(fab[:, :128], fb)
+    if aux_stream is not None:
+        for value in (fab, g):
+            _record_projection_stream(value)
+    return q, g, fab[:, 128:140]

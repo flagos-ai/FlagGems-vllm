@@ -82,6 +82,33 @@ def test_dynamic_scaled_int8_quant(num_tokens, hidden_size, dtype):
 
 
 @pytest.mark.scaled_int8_quant
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX FP32 overflow")
+@pytest.mark.parametrize("hidden_size", [256, 6144])
+@torch.inference_mode()
+def test_dynamic_scaled_int8_quant_metax_inverse_scale_overflow(hidden_size):
+    # Positive BF16 bit patterns spanning zero, subnormals, and tiny
+    # normal inputs whose FP32 inverse scale also overflows.
+    peaks = torch.tensor([0, 1, 4, 63, 127, 128, 640], dtype=torch.int16).view(
+        torch.bfloat16
+    )
+    x = torch.zeros((peaks.numel(), hidden_size), dtype=torch.bfloat16)
+    x[:, 0] = peaks
+    x[:, 1] = -peaks
+    x[:, 2] = peaks.float() * 0.5
+    x[:, 3] = -x[:, 2]
+    # Match the native vLLM conversion when the inverse scale is infinite.
+    expected = torch.sign(x.float()).to(torch.int8) * 127
+
+    quant, scale, azp = flaggems_vllm.scaled_int8_quant(x.to(device), None, None, True)
+
+    assert azp is None
+    torch.testing.assert_close(quant.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(
+        scale.cpu().flatten(), peaks.float() / 127, rtol=0, atol=2.0**-149
+    )
+
+
+@pytest.mark.scaled_int8_quant
 @pytest.mark.skipif(
     flaggems_vllm.vendor_name == "mthreads",
     reason="Issue #636: scaled_int8_quant API is incompatible on mthreads",

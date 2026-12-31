@@ -973,6 +973,9 @@ def _launch_dimension_direct(params, plan):
         kv_stack,
         D=params.d,
         BD=block_d,
+        ALIBI=params.alibi_slopes_ptr,
+        ALIBI_BATCH_STRIDE=params.alibi_slopes_batch_stride,
+        SOFTCAP_SCALE=params.softcap if params.is_softcap else None,
         enable_fp_fusion=False,
         multibuffer=False,
     )
@@ -994,12 +997,13 @@ def launch_attention(params, *, num_splits=0):
             params.cu_seqlens_q_ptr,
             params.seqused_k_ptr,
             params.page_table_ptr,
+            params.alibi_slopes_ptr,
         )
         if x is not None and x.numel()
     ):
         raise ValueError("attention output must not alias inputs or metadata")
     with torch_device_fn.device(params.q_ptr.device):
-        if params.d in (128, 192):
+        if params.d in (128, 192) or params.is_alibi or params.is_softcap:
             _launch_dimension_direct(params, plan)
             return
         workers = torch.npu.get_device_limit(params.q_ptr.device.index)["cube_core_num"]
@@ -1324,9 +1328,14 @@ def launch_attention(params, *, num_splits=0):
                 residual_merge=None if split_q1_4k else q1_partials,
                 workspace=workspace,
                 shared_body_scratch=shared_body_scratch,
+                # The wide task queue and the residual reduction exceed UB
+                # together. Stream the body tiles when merging a residual wave.
                 body_task_pipeline=(
-                    (params.h // params.hk == 8 and params.seqlen_k <= 2304)
-                    or (params.h // params.hk == 4 and params.seqlen_k <= 1536)
+                    q1_partials is None
+                    and (
+                        (params.h // params.hk == 8 and params.seqlen_k <= 2304)
+                        or (params.h // params.hk == 4 and params.seqlen_k <= 1536)
+                    )
                 ),
             )
             if split_q1_4k:

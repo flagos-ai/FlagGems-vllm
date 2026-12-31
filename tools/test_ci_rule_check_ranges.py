@@ -151,10 +151,18 @@ class RuleCheckRangesTest(unittest.TestCase):
             with open(os.environ['CI_RULE_CALLS'], 'a') as handle:
                 handle.write(json.dumps(call) + '\\n')
             if call['tool'] != 'pre-commit':
-                # Only the formatter is stubbed. Run both real production checkers
+                # Only the formatter is stubbed. Run the production checkers
                 # against the synthetic merge checkout's files and Git history.
+                if args[:2] == ['-m', 'unittest']:
+                    repo_root = Path(os.environ['CI_RULE_CHECKS']).parents[1]
+                    raise SystemExit(subprocess.call(
+                        [os.environ['CI_RULE_PYTHON'], *args], cwd=repo_root
+                    ))
                 target = Path(os.environ['CI_RULE_CHECKS']) / Path(args[0]).name
-                assert target.name in ['check_no_torch_fallback.py', 'derive_changed_operators.py']
+                assert target.name in [
+                    'check_no_torch_fallback.py', 'derive_changed_operators.py',
+                    'check_api_logs.py', 'check_operator_paths.py',
+                ]
                 raise SystemExit(subprocess.call([os.environ['CI_RULE_PYTHON'], str(target), *args[1:]]))
             """
         )
@@ -269,6 +277,65 @@ class RuleCheckRangesTest(unittest.TestCase):
             fallback.stdout,
         )
         self.assertEqual(self.captured("python")["args"][1:], [self.pr_file])
+
+    def run_fla_logging_check(self, *, with_logs):
+        self.pr_file = "src/flaggems_vllm/runtime/backend/_metax/ops/FLA/chunk_kda.py"
+        source = (
+            "import logging\n\n"
+            "logger = logging.getLogger(__name__)\n\n"
+            "def legacy_kda():\n    pass\n"
+        )
+        self.write(self.pr_file, source)
+        self.write(
+            "conf/operators.yaml",
+            "ops:\n- id: chunk_kda\n- id: chunk_kda_fwd\n- id: legacy_kda\n",
+        )
+        self.write(
+            "tools/resolve-ci-pr-range.sh",
+            (self.ROOT / "tools/resolve-ci-pr-range.sh").read_text(encoding="utf-8"),
+        )
+        self.stale_base = self.commit("Register KDA operators")
+        self.git("branch", "pr")
+        self.write(self.pr_file, "# Main-only comment\n" * 20 + source)
+        self.target = self.commit("Shift line numbers in the merge checkout")
+        self.git("checkout", "-q", "pr")
+        for name in ("chunk_kda", "chunk_kda_fwd"):
+            source += f"\n\ndef {name}():\n"
+            if with_logs:
+                source += f'    logger.debug("GEMS_METAX {name.upper()}")\n'
+            source += "    pass\n"
+        self.write(self.pr_file, source)
+        self.head = self.commit("Add MetaX KDA entries")
+        self.git("checkout", "-q", "main")
+        self.git("merge", "--no-ff", "-m", "Synthetic PR merge", self.head)
+        self.merge = self.git("rev-parse", "HEAD")
+
+        result, self.outputs = self.run_step("Resolve pull request check range")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        derive, operators = self.run_step("Derive changed operators")
+        self.assertEqual(derive.returncode, 0, derive.stdout + derive.stderr)
+        self.assertEqual(json.loads(operators["changed_operators"]), ["chunk_kda"])
+        step = "Check operator source paths"
+        self.assertEqual(self.steps[step]["if"], "github.event_name == 'pull_request'")
+        path_result, _ = self.run_step(step)
+        self.assertEqual(
+            path_result.returncode, 0, path_result.stdout + path_result.stderr
+        )
+        step = "Check API logging convention"
+        self.assertEqual(self.steps[step]["if"], "github.event_name == 'pull_request'")
+        result, _ = self.run_step(step)
+        return result
+
+    def test_pr_logging_checks_all_touched_registered_functions_in_backend_fla(self):
+        result = self.run_fla_logging_check(with_logs=False)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        for op in ("CHUNK_KDA", "CHUNK_KDA_FWD"):
+            self.assertIn(f'missing logger.debug("GEMS_METAX {op}")', result.stdout)
+        self.assertNotIn("LEGACY_KDA", result.stdout)
+
+    def test_pr_logging_accepts_backend_fla_logs_and_ignores_untouched_legacy_op(self):
+        result = self.run_fla_logging_check(with_logs=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_selected_file_is_checked_in_merged_checkout(self):
         self.history("shared")

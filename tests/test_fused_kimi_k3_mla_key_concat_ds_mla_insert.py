@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
 
+from importlib import import_module
+from unittest.mock import Mock
+
 import pytest
 import torch
 
@@ -338,3 +341,70 @@ def test_rebound_input_views(rope):
             expected[key][::2] = expected[key][::2].roll(1)
             actual[key].copy_(expected[key])
         _check(expected, actual, layout)
+
+
+@pytest.mark.skipif(gems.vendor_name != "hygon", reason="requires the HCU launcher")
+def test_hygon_triton_fallback_and_hook_replacement(monkeypatch):
+    backend = import_module(gems.fused_kimi_k3_mla_key_concat_ds_mla_insert.__module__)
+    if backend._tensor_guards is None or backend._hooks_active():
+        pytest.skip("requires HCU tensor guards and an uninstrumented launch")
+    monkeypatch.setattr(backend, "_plans", {})
+    monkeypatch.setattr(backend, "_host_adapter", lambda: None)
+    prefill = Mock(wraps=backend._prefill)
+    monkeypatch.setattr(backend, "_prefill", prefill)
+    layout = 4, 4, False, True
+    expected = _buffers(4, 4, [0, -1, 5], False, True, torch.bfloat16)
+    actual = _to_device(expected)
+
+    # Only the first call should need full dispatch when the extension is absent.
+    _check(expected, actual, layout)
+    _check(expected, actual, layout)
+    assert prefill.call_count == 1
+
+    seen = []
+    with monkeypatch.context() as patch:
+        patch.setattr(backend._hooks, "launch_enter_hook", lambda meta: seen.append(1))
+        _check(expected, actual, layout)
+        assert prefill.call_count == 2
+        assert seen == [1]
+        patch.setattr(backend._hooks, "launch_enter_hook", None)
+        _check(expected, actual, layout)
+    _check(expected, actual, layout)
+
+
+@pytest.mark.skipif(gems.vendor_name != "metax", reason="requires the MACA launcher")
+@pytest.mark.parametrize("failure", ["pointer-attrs", "stream-query"])
+def test_metax_records_after_a_single_write(monkeypatch, failure):
+    backend = import_module(gems.fused_kimi_k3_mla_key_concat_ds_mla_insert.__module__)
+    if backend._guard is None or not backend._can_reuse():
+        pytest.skip("requires the uninstrumented MACA launch cache")
+    monkeypatch.setattr(backend._state, "plan", None, raising=False)
+    record = backend._remember
+
+    def record_with_failure(compiled, *args):
+        with monkeypatch.context() as patch:
+            if failure == "pointer-attrs":
+                patch.setattr(compiled.src, "attrs", {(0,): None})
+            else:
+                patch.setattr(
+                    backend,
+                    "_get_stream",
+                    Mock(side_effect=RuntimeError("stream query")),
+                )
+            return record(compiled, *args)
+
+    spy = Mock(side_effect=record_with_failure)
+    monkeypatch.setattr(backend, "_remember", spy)
+    layout = 4, 4, False, True
+    expected = _buffers(4, 4, [0, -1, 5], False, True, torch.bfloat16)
+    actual = _to_device(expected)
+    # RoPE changes Q on each call, so the CPU oracle detects any replay.
+    _check(expected, actual, layout)
+    spy.assert_called_once()
+    assert backend._state.plan is None
+    spy.side_effect = record
+    _check(expected, actual, layout)
+    assert spy.call_count == 2
+    assert backend._state.plan is not None
+    _check(expected, actual, layout)
+    assert spy.call_count == 2
