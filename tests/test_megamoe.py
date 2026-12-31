@@ -3113,8 +3113,15 @@ def _run_hygon_fp8_deep_worker(args):
                         ref_r = _fp8_hygon_reference(
                             inp, weights, rank, output_scale=1.5
                         )
-                        ref_sh = ref_r + _shared_fp32_ref(
-                            inp[0], sw1_a, ss1_a, sw2_a, ss2_a, dense=dense
+                        ref_sh = (
+                            (
+                                ref_r
+                                + _shared_fp32_ref(
+                                    inp[0], sw1_a, ss1_a, sw2_a, ss2_a, dense=dense
+                                )
+                            )
+                            .bfloat16()
+                            .float()
                         )
                         _fp8_hygon_assert_error(
                             _fp8_hygon_measure_error(y_r, ref_r, 1.5), tok, 1.5
@@ -3136,12 +3143,13 @@ def _run_hygon_fp8_deep_worker(args):
                 h_m, ids_m, w_m = _fp8_hygon_inputs(32, 76001 + rank)
                 ids_masked = torch.full_like(ids_m, -1)
                 w_zero = torch.zeros_like(w_m)
-                ws.warmup(
-                    *_fp8_hygon_inputs(42, 76100 + rank), packed_sh_a, output_scale=0.0
-                )
-                ws.warmup(
-                    *_fp8_hygon_inputs(42, 76100 + rank), packed_sh_a, output_scale=1.5
-                )
+                scale_suite = (0.0, 0.125, 1.0, 1.5, -1.5)
+                warm_42 = _fp8_hygon_inputs(42, 76100 + rank)
+                ws.warmup(*warm_42, packed, output_scale=1.0)
+                for sc in scale_suite:
+                    ws.warmup(*warm_42, packed_sh_a, output_scale=sc)
+
+                # Boundary check: all-masked routing with output_scale=0.0 returns shared only.
                 y_masked_s0 = flaggems_vllm.megamoe_fp8(
                     h_m, ids_masked, w_zero, packed_sh_a, ws, output_scale=0.0
                 ).clone()
@@ -3156,9 +3164,58 @@ def _run_hygon_fp8_deep_worker(args):
                     _fp8_hygon_measure_error(y_masked_s0, ref_sh_only, 1.0), 32, 1.0
                 )
 
-                ea = flaggems_vllm.megamoe_fp8(
-                    h_m, ids_m, w_m, packed_sh_a, ws, output_scale=1.5
+                # Active valid-routing shared fusion output_scale contract (Eager + HIP Graph):
+                # verify routed experts are strictly active, output_scale=0 leaves only shared,
+                # positive/fractional/negative scales scale ONLY routed (not shared) with
+                # BF16(BF16(BF16(routed_fp32) * output_scale) + BF16(shared_fp32)) rounding.
+                assert bool((ids_m >= 0).all()) and int(torch.count_nonzero(w_m)) > 0
+                y_routed_1 = flaggems_vllm.megamoe_fp8(
+                    h_m, ids_m, w_m, packed, ws, output_scale=1.0
                 ).clone()
+                torch.cuda.synchronize()
+                dist.barrier()
+                assert int(torch.count_nonzero(y_routed_1)) > 0
+
+                eager_by_scale = {}
+                for sc in scale_suite:
+                    y_sc = flaggems_vllm.megamoe_fp8(
+                        h_m, ids_m, w_m, packed_sh_a, ws, output_scale=sc
+                    ).clone()
+                    torch.cuda.synchronize()
+                    dist.barrier()
+                    assert int(ws.sync_status.item()) == 0
+                    eager_by_scale[sc] = y_sc
+                    if sc == 0.0:
+                        assert torch.equal(y_sc, y_masked_s0)
+                        _fp8_hygon_assert_error(
+                            _fp8_hygon_measure_error(y_sc, ref_sh_only, 1.0), 32, 1.0
+                        )
+                    else:
+                        ref_r_sc = _fp8_hygon_reference(
+                            (h_m, ids_m, w_m), weights, rank, output_scale=sc
+                        )
+                        ref_sc = (ref_r_sc + ref_sh_only).bfloat16().float()
+                        err_scale = max(1.0, abs(sc))
+                        _fp8_hygon_assert_error(
+                            _fp8_hygon_measure_error(y_sc, ref_sc, err_scale),
+                            32,
+                            err_scale,
+                        )
+
+                # Confirm output_scale scales only routed experts (not shared):
+                # (y(+1.5) + y(-1.5)) / 2 cancels routed and recovers unscaled shared.
+                assert not torch.equal(eager_by_scale[0.0], eager_by_scale[1.0])
+                assert not torch.equal(eager_by_scale[1.5], eager_by_scale[-1.5])
+                shared_recovered = (
+                    (eager_by_scale[1.5].float() + eager_by_scale[-1.5].float()) * 0.5
+                ).bfloat16()
+                _fp8_hygon_assert_error(
+                    _fp8_hygon_measure_error(shared_recovered, ref_sh_only, 1.0),
+                    32,
+                    1.0,
+                )
+
+                ea = eager_by_scale[1.5]
                 eb = flaggems_vllm.megamoe_fp8(
                     h_m, ids_m, w_m, packed_sh_b, ws, output_scale=1.5
                 ).clone()
@@ -3166,9 +3223,10 @@ def _run_hygon_fp8_deep_worker(args):
                 cap_stream = torch.cuda.Stream(device=device)
                 cap_stream.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(cap_stream):
-                    flaggems_vllm.megamoe_fp8(
-                        h_m, ids_m, w_m, packed_sh_a, ws, output_scale=1.5
-                    )
+                    for sc in scale_suite:
+                        flaggems_vllm.megamoe_fp8(
+                            h_m, ids_m, w_m, packed_sh_a, ws, output_scale=sc
+                        )
                     flaggems_vllm.megamoe_fp8(
                         h_m, ids_m, w_m, packed_sh_b, ws, output_scale=1.5
                     )
@@ -3176,14 +3234,15 @@ def _run_hygon_fp8_deep_worker(args):
                 torch.cuda.synchronize()
                 dist.barrier()
                 gr = torch.cuda.CUDAGraph()
-                ga = torch.empty_like(ea)
+                g_by_scale = {sc: torch.empty_like(ea) for sc in scale_suite}
                 gb = torch.empty_like(eb)
                 with torch.cuda.graph(gr, stream=cap_stream):
-                    ga.copy_(
-                        flaggems_vllm.megamoe_fp8(
-                            h_m, ids_m, w_m, packed_sh_a, ws, output_scale=1.5
+                    for sc in scale_suite:
+                        g_by_scale[sc].copy_(
+                            flaggems_vllm.megamoe_fp8(
+                                h_m, ids_m, w_m, packed_sh_a, ws, output_scale=sc
+                            )
                         )
-                    )
                     gb.copy_(
                         flaggems_vllm.megamoe_fp8(
                             h_m, ids_m, w_m, packed_sh_b, ws, output_scale=1.5
@@ -3194,11 +3253,16 @@ def _run_hygon_fp8_deep_worker(args):
                 gr.replay()
                 torch.cuda.synchronize()
                 dist.barrier()
-                assert torch.equal(ga, ea) and torch.equal(gb, eb)
+                for sc in scale_suite:
+                    assert torch.equal(g_by_scale[sc], eager_by_scale[sc])
+                assert torch.equal(gb, eb)
                 assert int(ws.sync_status.item()) == 0
                 del gr
                 out_summary["checks"].append(
-                    {"case": "shared_scale0_and_multilayer_graph_T32_cap42", "ok": True}
+                    {
+                        "case": "shared_scale_suite_and_multilayer_graph_T32_cap42",
+                        "ok": True,
+                    }
                 )
 
         (args.output / f"{args.mode}-rank{rank}.json").write_text(
@@ -3702,7 +3766,7 @@ def test_megamoe_fp8_hygon_dynamic_regimes_and_cache_reuse(monkeypatch):
     assert mod.get_compile_counts() == {"prep": 1, "main": 1}
     assert len(fake_prep.warmups) == 1 and len(fake_main.warmups) == 1
     assert fake_main.warmups[0][1]["waves_per_eu"] == 2
-    assert fake_main.warmups[0][1]["sanitize_overflow"] is False
+    assert "sanitize_overflow" not in fake_main.warmups[0][1]
 
     ((p256_run, _, p256_fix), (_, _, m256_fix)), meta256 = ws256._persistent_launchers[
         key
@@ -7037,6 +7101,233 @@ def test_megamoe_fp8_hygon_host_plan_last_launch_stream_attr():
     assert plan.last_launch_stream == 0
     with pytest.raises(AttributeError):
         plan.last_launch_stream = 123
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_tle_is_tle_supported_gate(monkeypatch):
+    """Verify TLE capability detection honors tle.is_tle_supported('gpu.set_layout')."""
+    import importlib
+    import types
+
+    mod = importlib.import_module(  # noqa: flaggems_vllm_dispatch
+        "flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8"
+    )
+    fake_lang = types.SimpleNamespace(
+        gpu=types.SimpleNamespace(
+            set_layout=object(),
+            BlockEncoding=object(),
+            SlicedEncoding=object(),
+        )
+    )
+    seen_queries = []
+
+    def _supported(name):
+        seen_queries.append(name)
+        return True
+
+    monkeypatch.setattr(mod, "tle", fake_lang)
+    monkeypatch.setattr(
+        mod, "tle_api", types.SimpleNamespace(is_tle_supported=_supported)
+    )
+    assert mod._detect_tle_set_layout_support() is True
+    assert seen_queries == ["gpu.set_layout"]
+
+    monkeypatch.setattr(
+        mod,
+        "tle_api",
+        types.SimpleNamespace(is_tle_supported=lambda _name: False),
+    )
+    assert mod._detect_tle_set_layout_support() is False
+
+    def _boom(_name):
+        raise RuntimeError("backend query failed")
+
+    monkeypatch.setattr(mod, "tle_api", types.SimpleNamespace(is_tle_supported=_boom))
+    assert mod._detect_tle_set_layout_support() is False
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_close_sync_before_clear_ordering(monkeypatch):
+    """Verify close() keeps non-IPC views/buffers alive until after Phase 1 synchronize."""
+    import contextlib
+    import ctypes as ct
+    import importlib
+    import types
+
+    mod = importlib.import_module(  # noqa: flaggems_vllm_dispatch
+        "flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8"
+    )
+    pg = object()
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda _g=None: 8)
+    monkeypatch.setattr(mod, "_resolve_ep8_group_identity", lambda _g: (pg, True))
+    monkeypatch.setattr(torch.cuda, "device", lambda _d: contextlib.nullcontext())
+
+    def _make_slab(base_addr):
+        slab = object.__new__(mod._HipIpcSlab)
+        slab.device = torch.device("cpu")
+        slab.group = pg
+        slab._group_identity = (pg, True)
+        slab.base = ct.c_void_p(base_addr)
+        slab._mapped = [ct.c_void_p(base_addr + 0x10)]
+        slab.peer_bases = [base_addr, base_addr + 0x10]
+        return slab
+
+    def _make_sync(base_addr, trace):
+        sync = object.__new__(mod._PersistentSyncState)
+        sync._slab = _make_slab(base_addr)
+        sync.flags = torch.zeros(4, dtype=torch.int32)
+        sync.flag_peers = torch.zeros(8, dtype=torch.int64)
+        sync.token_arrived = torch.zeros(4, dtype=torch.int32)
+        sync.token_arrived_peers = torch.zeros(8, dtype=torch.int64)
+        sync.released = torch.zeros(4, dtype=torch.int32)
+        sync.rank_released = torch.zeros(1, dtype=torch.int32)
+        orig_clear = sync._clear_views
+
+        def _traced_clear():
+            trace.append("sync_clear_views")
+            orig_clear()
+
+        sync._clear_views = _traced_clear
+        return sync
+
+    # 1. Normal workspace close: synchronize + Phase 1 consensus MUST finish before
+    #    _clear_views() / launcher clearing, and before Phase 2 hipIpcCloseMemHandle.
+    trace = []
+    ws, key = _make_fake_host_plan_workspace(
+        mod, cap_tokens=16, block_m=16, is_bitmap=True, has_shared=False
+    )
+    ws._group_identity = (pg, True)
+    ws._slab = _make_slab(0x1000)
+    ws._route_slab = _make_slab(0x2000)
+    ws._persistent_sync = _make_sync(0x3000, trace)
+    ws._partials = torch.zeros(4, dtype=torch.bfloat16)
+    ws._staging = (torch.zeros(4, dtype=torch.int64),)
+    ws._peers = (torch.zeros(8, dtype=torch.int64),)
+    ws._output_orig = ws._output
+    ws._persistent_launchers[key] = (
+        (
+            mod._CompiledLauncher(lambda *_a, **_kw: None, None, ()),
+            mod._CompiledLauncher(lambda *_a, **_kw: None, None, ()),
+        ),
+        None,
+    )
+    ws._host_plans[key] = types.SimpleNamespace(marker="live")
+
+    def _sync_check(_d=None):
+        trace.append("cuda_synchronize")
+        assert ws._persistent_sync is not None
+        assert ws._persistent_sync.flag_peers is not None
+        assert ws._persistent_sync.released is not None
+        assert ws._slab is not None and ws._partials is not None
+        assert len(ws._persistent_launchers) == 1
+        assert key in ws._host_plans
+        assert ws._output_orig is not None
+
+    phase = {"n": 0}
+
+    def _gather_check(out, local_obj, group=None):
+        del group
+        phase["n"] += 1
+        trace.append(f"gather_p{phase['n']}")
+        if phase["n"] == 1:
+            assert ws._persistent_sync is not None
+            assert ws._persistent_sync.flag_peers is not None
+            assert key in ws._host_plans
+        for i in range(len(out)):
+            out[i] = local_obj
+
+    def _hip_check(name, *_a):
+        trace.append(name)
+
+    monkeypatch.setattr(torch.cuda, "synchronize", _sync_check)
+    monkeypatch.setattr(dist, "all_gather_object", _gather_check)
+    monkeypatch.setattr(mod, "_hip_call", _hip_check)
+
+    ws.close()
+    assert ws._slab is None and ws._route_slab is None and ws._persistent_sync is None
+    assert len(ws._persistent_launchers) == 0 and len(ws._host_plans) == 0
+    assert ws._output_orig is None
+    assert trace.index("cuda_synchronize") < trace.index("gather_p1")
+    assert trace.index("gather_p1") < trace.index("sync_clear_views")
+    assert trace.index("sync_clear_views") < trace.index("hipIpcCloseMemHandle")
+    assert trace.index("hipIpcCloseMemHandle") < trace.index("hipFree")
+
+    # 2. Phase 1 synchronize failure: workspace detaches handles (poisoned, _slab=None)
+    #    while pinning non-IPC tensors in _abandoned_device_refs to prevent reclamation.
+    trace_fail = []
+    ws_fail, _ = _make_fake_host_plan_workspace(
+        mod, cap_tokens=16, block_m=16, is_bitmap=True, has_shared=False
+    )
+    ws_fail._group_identity = (pg, True)
+    ws_fail._slab = _make_slab(0x4000)
+    ws_fail._route_slab = _make_slab(0x5000)
+    ws_fail._persistent_sync = _make_sync(0x6000, trace_fail)
+    flag_peers_ref = ws_fail._persistent_sync.flag_peers
+    released_ref = ws_fail._persistent_sync.released
+    output_ref = ws_fail._output
+    ws_fail._output_orig = output_ref
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "synchronize",
+        lambda _d=None: (_ for _ in ()).throw(RuntimeError("synthetic sync fail")),
+    )
+
+    def _gather_fail(out, local_obj, group=None):
+        del group
+        assert ws_fail._persistent_sync is not None
+        assert ws_fail._persistent_sync.flag_peers is not None
+        for i in range(len(out)):
+            out[i] = local_obj
+
+    monkeypatch.setattr(dist, "all_gather_object", _gather_fail)
+    with pytest.warns(UserWarning, match="Phase 1 synchronize failed"):
+        with pytest.raises(RuntimeError, match="Phase 1 synchronize failed"):
+            ws_fail.close()
+    assert ws_fail._poisoned is True and ws_fail._slab is None
+    assert ws_fail._persistent_sync is None
+    abandoned_ids = {id(t) for t in ws_fail._abandoned_device_refs}
+    assert id(flag_peers_ref) in abandoned_ids
+    assert id(released_ref) in abandoned_ids
+    assert id(output_ref) in abandoned_ids
+
+    # 3. Standalone _PersistentSyncState.close() honors sync-before-clear ordering.
+    sync_trace = []
+    sync_only = _make_sync(0x7000, sync_trace)
+    monkeypatch.setattr(
+        torch.cuda,
+        "synchronize",
+        lambda _d=None: (
+            sync_trace.append("cuda_synchronize"),
+            assert_non_none(sync_only.flag_peers),
+        ),
+    )
+
+    def assert_non_none(obj):
+        assert obj is not None
+
+    phase["n"] = 0
+
+    def _gather_sync_only(out, local_obj, group=None):
+        del group
+        phase["n"] += 1
+        sync_trace.append(f"gather_p{phase['n']}")
+        for i in range(len(out)):
+            out[i] = local_obj
+
+    monkeypatch.setattr(dist, "all_gather_object", _gather_sync_only)
+    monkeypatch.setattr(mod, "_hip_call", lambda name, *_a: sync_trace.append(name))
+    sync_only.close()
+    assert sync_only._slab is None and sync_only.flag_peers is None
+    assert sync_trace.index("cuda_synchronize") < sync_trace.index("gather_p1")
+    assert sync_trace.index("gather_p1") < sync_trace.index("sync_clear_views")
+    assert sync_trace.index("sync_clear_views") < sync_trace.index(
+        "hipIpcCloseMemHandle"
+    )
 
 
 @pytest.mark.skipif(not _is_hygon_gfx938(), reason="requires one gfx938 device")

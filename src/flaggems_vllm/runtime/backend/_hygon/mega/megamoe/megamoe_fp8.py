@@ -40,17 +40,32 @@ import triton.language as tl
 from . import _host
 
 try:
+    import triton.experimental.tle as tle_api
     import triton.experimental.tle.language as tle
 except ImportError:
+    tle_api = None
     tle = None
 
-_HAS_TLE_SET_LAYOUT_HOST = (
-    tle is not None
-    and hasattr(tle, "gpu")
-    and hasattr(tle.gpu, "set_layout")
-    and hasattr(tle.gpu, "BlockEncoding")
-    and hasattr(tle.gpu, "SlicedEncoding")
-)
+
+def _detect_tle_set_layout_support() -> bool:
+    if tle is None:
+        return False
+    is_supported = getattr(tle_api, "is_tle_supported", None)
+    if callable(is_supported):
+        try:
+            if not is_supported("gpu.set_layout"):
+                return False
+        except Exception:
+            return False
+    return (
+        hasattr(tle, "gpu")
+        and hasattr(tle.gpu, "set_layout")
+        and hasattr(tle.gpu, "BlockEncoding")
+        and hasattr(tle.gpu, "SlicedEncoding")
+    )
+
+
+_HAS_TLE_SET_LAYOUT_HOST = _detect_tle_set_layout_support()
 _HAS_TLE_SET_LAYOUT = tl.constexpr(_HAS_TLE_SET_LAYOUT_HOST)
 _WARNED_BAD_TLE_ENV: set[str] = set()
 
@@ -471,12 +486,30 @@ class _HipIpcSlab:
         _close_ipc_slabs_collectively([self], force_local_abort=force_local_abort)
 
 
+_ABANDONED_DEVICE_REFS: list[Any] = []
+
+
+def _retain_abandoned_device_refs(refs: tuple[Any, ...]) -> tuple[Any, ...]:
+    """Pin live non-IPC GPU tensors when Phase 1 synchronize did not complete.
+
+    Prevents PyTorch's caching allocator from reclaiming non-IPC device buffers
+    while an asynchronous kernel could still be in flight after an aborted or
+    failed Phase 1 teardown.
+    """
+    kept = tuple(ref for ref in refs if ref is not None)
+    for ref in kept:
+        if isinstance(ref, torch.Tensor) and ref.is_cuda:
+            _ABANDONED_DEVICE_REFS.append(ref)
+    return kept
+
+
 def _close_ipc_slabs_collectively(
     slabs: list[_HipIpcSlab],
     *,
     force_local_abort: bool = False,
     poisoned: bool = False,
     on_poisoned: Callable[[], None] | None = None,
+    on_phase1_synced: Callable[[], None] | None = None,
     group_identity: tuple[object | None, bool] | None = None,
 ) -> None:
     """Three-phase collective IPC teardown preventing deadlock and cross-rank UAF.
@@ -620,6 +653,12 @@ def _close_ipc_slabs_collectively(
             stacklevel=3,
         )
         raise RuntimeError(f"EP8 IPC close Phase 1 synchronize failed: {sync_failures}")
+
+    # Phase 1 device synchronize + 8-rank consensus succeeded: all in-flight
+    # kernels referencing non-IPC workspace tensors or views have finished, so
+    # callers may safely release Python references before Phase 2 IPC unmap.
+    if on_phase1_synced is not None:
+        on_phase1_synced()
 
     # Phase 2: Close all remote IPC mappings across all slabs + 8-rank consensus.
     # Wrap torch.cuda.device(device) itself so context entry/exit failures cannot
@@ -963,6 +1002,16 @@ class _PersistentSyncState:
             self._slab = None
             raise RuntimeError(f"persistent state allocation failed: {errors}")
 
+    def _non_ipc_refs(self) -> tuple[Any, ...]:
+        return (
+            self.flags,
+            self.flag_peers,
+            self.token_arrived,
+            self.token_arrived_peers,
+            self.released,
+            self.rank_released,
+        )
+
     def _clear_views(self):
         self._slab = None
         self.flags = self.flag_peers = None
@@ -971,9 +1020,32 @@ class _PersistentSyncState:
 
     def close(self, *, force_local_abort: bool = False):
         slab = self._slab
-        self._clear_views()
-        if slab is not None:
-            slab.close(force_local_abort=force_local_abort)
+        if slab is None or (slab.base.value is None and not bool(slab._mapped)):
+            if force_local_abort:
+                self._abandoned_device_refs = _retain_abandoned_device_refs(
+                    self._non_ipc_refs()
+                )
+            self._clear_views()
+            return
+        cleared = False
+
+        def _on_phase1_synced():
+            nonlocal cleared
+            self._clear_views()
+            cleared = True
+
+        try:
+            _close_ipc_slabs_collectively(
+                [slab],
+                force_local_abort=force_local_abort,
+                on_phase1_synced=_on_phase1_synced,
+            )
+        finally:
+            if not cleared:
+                self._abandoned_device_refs = _retain_abandoned_device_refs(
+                    self._non_ipc_refs()
+                )
+                self._clear_views()
 
 
 @contextmanager
@@ -1771,22 +1843,99 @@ class HygonFP8MegaMoEWorkspace:
         _mark_storage_packed_in_place(w2)
         return self._prepared_weights_class((packed_w1, w1_scale, packed_w2, w2_scale))
 
+    def _collect_abandoned_device_refs(self) -> tuple[Any, ...]:
+        refs: list[Any] = []
+        sync = getattr(self, "_persistent_sync", None)
+        if sync is not None and hasattr(sync, "_non_ipc_refs"):
+            refs.extend(sync._non_ipc_refs())
+        elif sync is not None:
+            for attr in (
+                "flags",
+                "flag_peers",
+                "token_arrived",
+                "token_arrived_peers",
+                "released",
+                "rank_released",
+            ):
+                refs.append(getattr(sync, attr, None))
+        for seq_attr in ("_staging", "_peers"):
+            seq = getattr(self, seq_attr, ())
+            if isinstance(seq, (tuple, list)):
+                refs.extend(seq)
+        for attr in (
+            "_partials",
+            "_output_orig",
+            "_output",
+            "_epoch",
+            "sync_status",
+            "_counts",
+            "_ends",
+            "_tickets",
+            "_routes",
+            "_a1",
+            "_a1_scale",
+            "_a2",
+            "_a2_scale",
+            "_activation",
+            "_w1_piece_peaks",
+            "_activation_peaks",
+            "_ring_ready",
+            "_ring_retired",
+            "_block_input_ready",
+            "_block_q2_ready",
+            "_w1_piece_mask",
+            "_w1_mask",
+            "_w2_block_done",
+            "_block_retired",
+            "_received",
+            "_send_counts",
+            "_count_peers",
+            "_route_bits",
+            "_prep_completion",
+            "_route_inbox",
+            "_inbox_peers",
+        ):
+            refs.append(getattr(self, attr, None))
+        return tuple(refs)
+
+    def _clear_local_resources(self, *, close_custom_sync: bool = True) -> None:
+        self._route_slab = None
+        if self._persistent_sync is not None:
+            if hasattr(self._persistent_sync, "_clear_views"):
+                self._persistent_sync._clear_views()
+            elif close_custom_sync:
+                self._persistent_sync.close()
+            self._persistent_sync = None
+        self._slab = self._partials = None
+        self._staging = self._peers = ()
+        self._persistent_launchers.clear()
+        self._dynamic_launchers.clear()
+        getattr(self, "_warmed_tle_requests", {}).clear()
+        getattr(self, "_host_plans", {}).clear()
+        getattr(self, "_failed_host_plan_keys", set()).clear()
+        self._fast_host_plan = None
+        self._fast_host_plan_tle = None
+        self._output_orig = None
+
     def close(self, *, force_local_abort: bool = False):
         """Collectively release HIP IPC mappings via three-phase 8-rank consensus.
 
         Default ``force_local_abort=False`` runs one workspace-wide three-phase
-        consensus across all IPC slabs (Phase 1 device sync consensus -> Phase 2
-        remote IPC unmap consensus -> Phase 3 local ``hipFree`` + error exchange)
-        verified against the exact original EP8 ``ProcessGroup`` identity. Any
-        sync or unmap failure—or a destroyed/replaced ``ProcessGroup``—poisons
-        all 8 ranks and skips ``hipFree`` to prevent cross-rank UAF. If Phase 3
+        consensus across all IPC slabs (Phase 1 device sync consensus -> release
+        local views/buffers -> Phase 2 remote IPC unmap consensus -> Phase 3
+        local ``hipFree`` + error exchange) verified against the exact original
+        EP8 ``ProcessGroup`` identity. Any sync or unmap failure—or a
+        destroyed/replaced ``ProcessGroup``—poisons all 8 ranks, retains live
+        non-IPC device tensors when Phase 1 did not finish, and skips ``hipFree``
+        to prevent cross-rank or async-stream UAF. If Phase 3
         ``all_gather_object`` fails asymmetrically after local ``hipFree`` on a
         degraded transport link, the failing rank poisons and raises while the
         outer worker supervisor must terminate and recreate the EP8 worker group.
 
         Pass ``force_local_abort=True`` only during emergency worker-group exit
         when a peer process crashed and cannot reach a collective: it marks the
-        workspace poisoned, warns, skips all collectives, and omits ``hipFree``.
+        workspace poisoned, warns, skips all collectives, pins live non-IPC
+        device tensors, and omits ``hipFree``.
         """
         if force_local_abort:
             self._poisoned = True
@@ -1798,39 +1947,49 @@ class HygonFP8MegaMoEWorkspace:
         slabs: list[_HipIpcSlab] = []
         if self._route_slab is not None:
             slabs.append(self._route_slab)
-            self._route_slab = None
         if self._persistent_sync is not None:
             sync_slab = getattr(self._persistent_sync, "_slab", None)
             if sync_slab is not None:
                 slabs.append(sync_slab)
-            if hasattr(self._persistent_sync, "_clear_views"):
-                self._persistent_sync._clear_views()
-            else:
-                self._persistent_sync.close()
-            self._persistent_sync = None
         if self._slab is not None:
             slabs.append(self._slab)
-            self._slab = self._partials = None
-            self._staging = self._peers = ()
-        self._persistent_launchers.clear()
-        self._dynamic_launchers.clear()
-        getattr(self, "_warmed_tle_requests", {}).clear()
-        getattr(self, "_host_plans", {}).clear()
-        getattr(self, "_failed_host_plan_keys", set()).clear()
-        self._fast_host_plan = None
-        self._fast_host_plan_tle = None
-        self._output_orig = None
+
+        live_slabs = [s for s in slabs if s.base.value is not None or bool(s._mapped)]
+        if not live_slabs:
+            if force_local_abort:
+                self._abandoned_device_refs = _retain_abandoned_device_refs(
+                    self._collect_abandoned_device_refs()
+                )
+                self._clear_local_resources(close_custom_sync=False)
+            else:
+                self._clear_local_resources(close_custom_sync=True)
+            return
+
+        local_cleared = False
 
         def _mark_poisoned():
             self._poisoned = True
 
-        _close_ipc_slabs_collectively(
-            slabs,
-            force_local_abort=force_local_abort,
-            poisoned=bool(getattr(self, "_poisoned", False)),
-            on_poisoned=_mark_poisoned,
-            group_identity=getattr(self, "_group_identity", None),
-        )
+        def _on_phase1_synced():
+            nonlocal local_cleared
+            self._clear_local_resources(close_custom_sync=True)
+            local_cleared = True
+
+        try:
+            _close_ipc_slabs_collectively(
+                live_slabs,
+                force_local_abort=force_local_abort,
+                poisoned=bool(getattr(self, "_poisoned", False)),
+                on_poisoned=_mark_poisoned,
+                on_phase1_synced=_on_phase1_synced,
+                group_identity=getattr(self, "_group_identity", None),
+            )
+        finally:
+            if not local_cleared:
+                self._abandoned_device_refs = _retain_abandoned_device_refs(
+                    self._collect_abandoned_device_refs()
+                )
+                self._clear_local_resources(close_custom_sync=False)
 
     def _tle_mode_matches(self, key) -> bool:
         norm = _LauncherCache._normalize(key)
@@ -2578,7 +2737,6 @@ class HygonFP8MegaMoEWorkspace:
                         sched_latency=(
                             "mmac5-ds100" if self._block_m >= 32 else "mmac5-ds10"
                         ),
-                        sanitize_overflow=False,
                         **main_params,
                     )
                     if hasattr(main, "result"):
