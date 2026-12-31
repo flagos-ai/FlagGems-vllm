@@ -20,8 +20,25 @@ import triton.language as tl
 
 from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry, libtuner
+from flaggems_vllm.utils.triton_version_utils import (
+    has_triton_tle,
+    supports_tle_primitives,
+)
 
 logger = logging.getLogger(__name__)
+
+_HAS_TLE = has_triton_tle(3, 6, 0) and supports_tle_primitives(("load",))
+
+if _HAS_TLE:
+    import triton.experimental.tle.language as tle
+
+
+@triton.jit
+def _moe_sum_load(ptrs, mask, USE_TLE: tl.constexpr):
+    if USE_TLE:
+        return tle.load(ptrs, mask=mask, other=0.0, is_async=True)
+    else:
+        return tl.load(ptrs, mask=mask, other=0.0)
 
 
 @libentry()
@@ -41,6 +58,7 @@ def _thead_moe_sum_pair_kernel(
     output_stride_token,
     BLOCK_SIZE: tl.constexpr,
     ELEM_SIZE: tl.constexpr,
+    USE_TLE: tl.constexpr,
 ):
     token_idx = tl.program_id(0).to(tl.int64)
     block_idx = tl.program_id(1)
@@ -58,16 +76,16 @@ def _thead_moe_sum_pair_kernel(
     input_base = input_ptr + token_idx * input_stride_token + hidden_offsets
 
     for expert_idx in tl.static_range(0, topk, 2):
-        expert_data0 = tl.load(
+        expert_data0 = _moe_sum_load(
             input_base + expert_idx * input_stride_topk,
-            mask=hidden_mask,
-            other=0.0,
+            hidden_mask,
+            USE_TLE,
         )
         if expert_idx + 1 < topk:
-            expert_data1 = tl.load(
+            expert_data1 = _moe_sum_load(
                 input_base + (expert_idx + 1) * input_stride_topk,
-                mask=hidden_mask,
-                other=0.0,
+                hidden_mask,
+                USE_TLE,
             )
             acc += expert_data0.to(tl.float32) + expert_data1.to(tl.float32)
         else:
@@ -100,6 +118,7 @@ def _thead_moe_sum_mt_kernel(
     TOKENS: tl.constexpr,
     BLOCK_H: tl.constexpr,
     ELEM_SIZE: tl.constexpr,
+    USE_TLE: tl.constexpr,
 ):
     block_idx = tl.program_id(0)
     token_idx = tl.program_id(1)
@@ -122,8 +141,10 @@ def _thead_moe_sum_mt_kernel(
         + hidden_offsets[None, :]
     )
     for expert_idx in tl.static_range(topk):
-        expert_data = tl.load(
-            input_base + expert_idx * input_stride_topk, mask=mask, other=0.0
+        expert_data = _moe_sum_load(
+            input_base + expert_idx * input_stride_topk,
+            mask,
+            USE_TLE,
         )
         acc += expert_data.to(tl.float32)
 
@@ -165,6 +186,7 @@ def _thead_moe_sum_general_kernel(
     HAS_EXPERT_MAP: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     ELEM_SIZE: tl.constexpr,
+    USE_TLE: tl.constexpr,
 ):
     token_idx = tl.program_id(0).to(tl.int64)
     block_idx = tl.program_id(1)
@@ -192,10 +214,10 @@ def _thead_moe_sum_general_kernel(
                 local = tl.load(expert_map + route, mask=valid, other=-1)
                 valid &= local >= 0
             mask &= valid
-        expert_data = tl.load(
+        expert_data = _moe_sum_load(
             input_base + expert_idx * input_stride_topk,
-            mask=mask,
-            other=0.0,
+            mask,
+            USE_TLE,
         )
         acc += expert_data.to(tl.float32)
 
@@ -303,6 +325,7 @@ def moe_sum(
             _token_bucket(num_tokens),
             topk,
             ELEM_SIZE=elem_size,
+            USE_TLE=_HAS_TLE,
         )
     elif topk_ids is None and contiguous and topk <= 16 and num_tokens < 128:
         grid = lambda meta: (num_tokens, triton.cdiv(hidden_size, meta["BLOCK_SIZE"]))
@@ -316,9 +339,16 @@ def moe_sum(
             input_stride[1],
             output_stride[0],
             ELEM_SIZE=elem_size,
+            USE_TLE=_HAS_TLE,
         )
     else:
         grid = lambda meta: (num_tokens, triton.cdiv(hidden_size, meta["BLOCK_SIZE"]))
+        use_general_tle = (
+            _HAS_TLE
+            and input_stride[2] == 1
+            and output_stride[1] == 1
+            and (input_stride[0] * elem_size) % 4 == 0
+        )
         _thead_moe_sum_general_kernel[grid](
             input,
             output,
@@ -338,4 +368,5 @@ def moe_sum(
             topk_ids is not None,
             expert_map is not None,
             ELEM_SIZE=elem_size,
+            USE_TLE=use_general_tle,
         )
