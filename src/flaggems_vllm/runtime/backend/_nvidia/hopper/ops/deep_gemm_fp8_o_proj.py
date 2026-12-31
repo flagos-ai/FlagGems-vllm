@@ -27,8 +27,12 @@ goes straight to a grouped FP8 BMM with a preallocated output, so the per-call
 Python of ``fp8_einsum`` and ``LibEntry.run`` is skipped. The GEMM runs on the
 TMA + warp-specialized kernel further down (one producer warp issuing TMA
 copies, wgmma consumers), which measured faster than the masked-load kernel at
-every core shape; ``FLAGGEMS_O_PROJ_WS_BMM=0`` selects the older kernel. The
-scales, layouts and math are identical to the generic composition.
+every core shape; ``FLAGGEMS_O_PROJ_WS_BMM=0`` selects the older kernel. Its
+K loop issues two wgmma groups per iteration so the block-scale promotion FMA
+overlaps the next wgmma, and for single-wave decode/mid shapes the quant kernel
+signals PDL so the GEMM can prefetch its first weight stages while the
+activation is still being quantized (``FLAGGEMS_O_PROJ_PDL=0`` disables it).
+The scales, layouts and math are identical to the generic composition.
 
 ``FLAGGEMS_O_PROJ_FUSED_DECODE=1`` additionally enables the experimental
 single-kernel path (inverse RoPE + quant fused into the GEMM K loop) for
@@ -254,6 +258,85 @@ _ALLOCATOR_READY = False
 _FAST_QUANT = os.environ.get("FLAGGEMS_O_PROJ_FAST_QUANT", "1") == "1"
 _FAST_QUANT_MIN_TOKENS = 256
 
+# Programmatic dependent launch (PDL): the quant kernel allows the GEMM grid to
+# launch before it retires, the GEMM prefetches its first weight stages and then
+# waits for the activation. Decode launches save the inter-kernel gap and part
+# of the weight read (measured 1.1-2.2 us at T<=16, 0.4-1.4 us at T=128 on
+# H100). ``FLAGGEMS_O_PROJ_PDL=0`` disables it. Each quant CTA pays ~80 ns for
+# the trigger instruction, so decode shapes trigger from every CTA while the
+# 128-token shapes (thousands of quant CTAs) trigger from one CTA.
+try:
+    from triton.backends.nvidia.compiler import CUDAOptions as _CUDAOptions
+
+    _HAS_PDL_OPTION = "launch_pdl" in getattr(_CUDAOptions, "__dataclass_fields__", {})
+except Exception:  # pragma: no cover - non-NVIDIA or older Triton build
+    _HAS_PDL_OPTION = False
+
+_ENABLE_PDL = (
+    os.environ.get("FLAGGEMS_O_PROJ_PDL", "1") == "1"
+    and _HAS_PDL_OPTION
+    and _FAST_QUANT
+)
+_PDL_MAX_TOKENS = 128
+_PDL_ALL_TRIGGER_TOKENS = 16
+_NUM_SMS = {}
+
+
+@triton.jit
+def _gdc_wait(dummy):
+    return tl.inline_asm_elementwise(
+        "griddepcontrol.wait; mov.u32 $0, 0;",
+        "=r,r",
+        [dummy],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def _gdc_launch(dummy):
+    return tl.inline_asm_elementwise(
+        "griddepcontrol.launch_dependents; mov.u32 $0, 0;",
+        "=r,r",
+        [dummy],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+def _num_sms(device):
+    num_sms = _NUM_SMS.get(device.index)
+    if num_sms is None:
+        num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+        _NUM_SMS[device.index] = num_sms
+    return num_sms
+
+
+def _pdl_mode(num_tokens, n_groups, o_lora_rank, weight, weight_scale, device):
+    """Return the PDL signal mode (0 off, 1 single CTA, 2 every CTA).
+
+    The prefetched weight stages use the same barrier phases as the first tile,
+    so PDL is restricted to shapes whose tile grid is a single wave: then every
+    CTA processes exactly one tile and the prologue phase assumption holds.
+    """
+    if not _ENABLE_PDL or num_tokens > _PDL_MAX_TOKENS:
+        return 0
+    if not (
+        _ENABLE_WS_BMM
+        and _HAS_WS_BMM
+        and weight.is_contiguous()
+        and weight_scale.is_contiguous()
+    ):
+        return 0
+    block_m, block_n, _, _, _ = _ws_tile(num_tokens, n_groups)
+    m_aligned = triton.cdiv(num_tokens, block_m) * block_m
+    tiles = n_groups * (m_aligned // block_m) * (o_lora_rank // block_n)
+    if tiles > _num_sms(device):
+        return 0
+    return 2 if num_tokens <= _PDL_ALL_TRIGGER_TOKENS else 1
+
 
 def _ws_tile(m, b):
     """Return ``(BLOCK_M, BLOCK_N, stages, warps, swap_ab)`` for this shape.
@@ -262,14 +345,17 @@ def _ws_tile(m, b):
     N/BLOCK_N <= 132``): every tile re-reads its ``BLOCK_N x K`` weight slice, so
     a BLOCK_M smaller than the token count multiplies the weight traffic. That
     made ``T=64`` read the weights 4-8x and cost 4x the T=128 time until the
-    16-row tile was confined to ``T <= 16``.
+    16-row tile was confined to ``T <= 16``. Decode uses 128-column tiles (one
+    wave at ``G=16``, 64 tiles at ``G=8`` where the larger tile beats splitting
+    N) and the 64-row tile only where it keeps the grid at 128 CTAs; stages 8
+    is used wherever shared memory allows it.
     """
     if m <= 16:
-        return 16, 64, 8, 4, True
+        return 16, 128, (8 if b <= 8 else 4), 4, True
     if m <= 64:
-        return (64, 64, 4, 4, True) if b <= 8 else (128, 128, 4, 8, False)
+        return (64, 64, 8, 4, False) if b <= 8 else (64, 128, 4, 4, False)
     if m <= 128 and b <= 8:
-        return 128, 64, 4, 4, False
+        return 128, 64, 8, 8, False
     return 128, 128, 4, 8, False
 
 
@@ -330,8 +416,13 @@ def _ws_bmm_compute(
     SWAP_AB: tl.constexpr,
     NUM_STAGES: tl.constexpr,
     num_sms: tl.constexpr,
+    PREFETCH_PDL: tl.constexpr,
 ):
     start_pid = tl.program_id(0)
+    if PREFETCH_PDL:
+        # Wait for the producer quant kernel before reading its activation; the
+        # weight prefetch in the load partition overlaps that wait.
+        start_pid = start_pid + _gdc_wait(start_pid) * 0
     num_m_tiles: tl.constexpr = M_aligned // BLOCK_M
     num_n_tiles: tl.constexpr = N // BLOCK_N
     num_k_blocks: tl.constexpr = K // BLOCK_K
@@ -356,18 +447,79 @@ def _ws_bmm_compute(
         else:
             acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
-        for k_block in range(0, num_k_blocks):
+        # Two k-blocks per iteration: both wgmma groups are issued before the
+        # first is waited, so its scale FMA runs while the second wgmma is still
+        # on the tensor pipe. The single-block wait-every-step loop leaves the
+        # tensor pipe idle during each FMA (measured 1.23-1.35x slower on H100).
+        for k_block in range(0, num_k_blocks, 2):
+            i0 = k_block % NUM_STAGES
+            p0 = k_block // NUM_STAGES
+            i1 = (k_block + 1) % NUM_STAGES
+            p1 = (k_block + 1) // NUM_STAGES
+
+            x_slot0 = x_smem.slot(i0).slot(0)
+            y_slot0 = y_smem.slot(i0)
+            tle.gpu.barrier_wait(full_x[i0], phaseIdx=p0)
+            tle.gpu.barrier_wait(full_y[i0], phaseIdx=p0)
+            x_s0 = tl.load(xs_ptr + xs_row + k_block * xs_sKb, mask=xs_mask, other=0.0)
+            y_s0 = tl.load(ys_ptr + ys_base + k_block)
+            if SWAP_AB:
+                partial0 = tle.gpu.wgmma(
+                    y_slot0, x_slot0, out_dtype=tl.float32, trans_b=True
+                )
+            else:
+                partial0 = tle.gpu.wgmma(
+                    x_slot0, y_slot0, out_dtype=tl.float32, trans_b=True
+                )
+
+            x_slot1 = x_smem.slot(i1).slot(0)
+            y_slot1 = y_smem.slot(i1)
+            tle.gpu.barrier_wait(full_x[i1], phaseIdx=p1)
+            tle.gpu.barrier_wait(full_y[i1], phaseIdx=p1)
+            x_s1 = tl.load(
+                xs_ptr + xs_row + (k_block + 1) * xs_sKb, mask=xs_mask, other=0.0
+            )
+            y_s1 = tl.load(ys_ptr + ys_base + k_block + 1)
+            if SWAP_AB:
+                partial1 = tle.gpu.wgmma(
+                    y_slot1, x_slot1, out_dtype=tl.float32, trans_b=True
+                )
+            else:
+                partial1 = tle.gpu.wgmma(
+                    x_slot1, y_slot1, out_dtype=tl.float32, trans_b=True
+                )
+
+            # ``partial0`` is the older wgmma group: with one group still
+            # allowed pending it is complete, so its FMA overlaps ``partial1``.
+            first = tle.gpu.wgmma_wait(1, partial0)
+            tle.gpu.barrier_arrive(empty_x[i0], phaseIdx=p0)
+            tle.gpu.barrier_arrive(empty_y[i0], phaseIdx=p0)
+            xy_s0 = x_s0 * y_s0
+            if SWAP_AB:
+                acc = acc + first * xy_s0[None, :]
+            else:
+                acc = acc + first * xy_s0[:, None]
+
+            second = tle.gpu.wgmma_wait(0, partial1)
+            tle.gpu.barrier_arrive(empty_x[i1], phaseIdx=p1)
+            tle.gpu.barrier_arrive(empty_y[i1], phaseIdx=p1)
+            xy_s1 = x_s1 * y_s1
+            if SWAP_AB:
+                acc = acc + second * xy_s1[None, :]
+            else:
+                acc = acc + second * xy_s1[:, None]
+
+        if num_k_blocks % 2 == 1:
+            k_block = num_k_blocks - 1
             index = k_block % NUM_STAGES
             phase = k_block // NUM_STAGES
             x_slot = x_smem.slot(index).slot(0)
             y_slot = y_smem.slot(index)
             tle.gpu.barrier_wait(full_x[index], phaseIdx=phase)
             tle.gpu.barrier_wait(full_y[index], phaseIdx=phase)
-
             x_s = tl.load(xs_ptr + xs_row + k_block * xs_sKb, mask=xs_mask, other=0.0)
             y_s = tl.load(ys_ptr + ys_base + k_block)
             xy_s = x_s * y_s
-
             if SWAP_AB:
                 partial = tle.gpu.wgmma(
                     y_slot, x_slot, out_dtype=tl.float32, trans_b=True
@@ -380,7 +532,6 @@ def _ws_bmm_compute(
                 )
                 partial = tle.gpu.wgmma_wait(0, partial)
                 acc = acc + partial * xy_s[:, None]
-
             tle.gpu.barrier_arrive(empty_x[index], phaseIdx=phase)
             tle.gpu.barrier_arrive(empty_y[index], phaseIdx=phase)
 
@@ -413,6 +564,7 @@ def _ws_bmm_load(
     BLOCK_K: tl.constexpr,
     NUM_STAGES: tl.constexpr,
     num_sms: tl.constexpr,
+    PREFETCH_PDL: tl.constexpr,
 ):
     start_pid = tl.program_id(0)
     num_m_tiles: tl.constexpr = M_aligned // BLOCK_M
@@ -429,6 +581,20 @@ def _ws_bmm_load(
         # ``y`` is viewed as (B*N, K); rows outside [batch*N, batch*N+N) are OOB.
         y_row = batch_id * N + n_start
 
+        if PREFETCH_PDL:
+            # The weight does not depend on the quantized activation: prefetch
+            # the first stages before waiting on the producer kernel.
+            for ks in tl.static_range(0, NUM_STAGES):
+                tle.gpu.barrier_wait(empty_y[ks], phaseIdx=0)
+                tle.gpu.copy(
+                    y_desc,
+                    y_smem.slot(ks),
+                    [BLOCK_N, BLOCK_K],
+                    [y_row, ks * BLOCK_K],
+                    barrier=full_y[ks],
+                )
+            start_pid = start_pid + _gdc_wait(start_pid) * 0
+
         for k_block in range(0, K // BLOCK_K):
             index = k_block % NUM_STAGES
             phase = k_block // NUM_STAGES
@@ -441,14 +607,25 @@ def _ws_bmm_load(
                 [batch_id, m_start, k_start],
                 barrier=full_x[index],
             )
-            tle.gpu.barrier_wait(empty_y[index], phaseIdx=phase)
-            tle.gpu.copy(
-                y_desc,
-                y_smem.slot(index),
-                [BLOCK_N, BLOCK_K],
-                [y_row, k_start],
-                barrier=full_y[index],
-            )
+            if PREFETCH_PDL:
+                if k_block >= NUM_STAGES:
+                    tle.gpu.barrier_wait(empty_y[index], phaseIdx=phase)
+                    tle.gpu.copy(
+                        y_desc,
+                        y_smem.slot(index),
+                        [BLOCK_N, BLOCK_K],
+                        [y_row, k_start],
+                        barrier=full_y[index],
+                    )
+            else:
+                tle.gpu.barrier_wait(empty_y[index], phaseIdx=phase)
+                tle.gpu.copy(
+                    y_desc,
+                    y_smem.slot(index),
+                    [BLOCK_N, BLOCK_K],
+                    [y_row, k_start],
+                    barrier=full_y[index],
+                )
 
 
 @triton.jit
@@ -479,6 +656,7 @@ def _ws_bmm_kernel(
     LOAD_WARPS: tl.constexpr,
     LOAD_REGS: tl.constexpr,
     num_sms: tl.constexpr,
+    PREFETCH_PDL: tl.constexpr,
 ):
     x_smem = tle.gpu.alloc(
         [NUM_STAGES, 1, BLOCK_M, BLOCK_K],
@@ -540,6 +718,7 @@ def _ws_bmm_kernel(
                     SWAP_AB,
                     NUM_STAGES,
                     num_sms,
+                    PREFETCH_PDL,
                 ),
             ),
             (
@@ -563,6 +742,7 @@ def _ws_bmm_kernel(
                     BLOCK_K,
                     NUM_STAGES,
                     num_sms,
+                    PREFETCH_PDL,
                 ),
             ),
         ],
@@ -592,7 +772,7 @@ def _ws_bmm_supported(x, xs, weight, weight_scale) -> bool:
     return True
 
 
-def _ws_block_fp8_bmm(x, xs, weight, weight_scale, out):
+def _ws_block_fp8_bmm(x, xs, weight, weight_scale, out, pdl=False):
     """Run the grouped FP8 BMM on the TMA + warp-specialized kernel."""
     _ensure_tma_allocator(x.device)
     z = out.permute(1, 0, 2)
@@ -620,7 +800,7 @@ def _ws_block_fp8_bmm(x, xs, weight, weight_scale, out):
     x_desc, y_desc = descs
 
     num_tiles = b * (m_aligned // block_m) * (n // block_n)
-    num_sms = torch.cuda.get_device_properties(x.device).multi_processor_count
+    num_sms = _num_sms(x.device)
     grid = (min(num_sms, num_tiles), 1, 1)
     positional = (
         x_desc,
@@ -649,6 +829,7 @@ def _ws_block_fp8_bmm(x, xs, weight, weight_scale, out):
         1,
         24,
         grid[0],
+        pdl,
     )
     # Descriptors are not hashable and their pointers change with the scratch
     # buffers, so key the runner on the launch shape plus pointer alignment.
@@ -659,6 +840,7 @@ def _ws_block_fp8_bmm(x, xs, weight, weight_scale, out):
         block_n,
         stages,
         swap_ab,
+        pdl,
         b,
         m,
         n,
@@ -670,12 +852,15 @@ def _ws_block_fp8_bmm(x, xs, weight, weight_scale, out):
         tuple(xs.stride()),
         tuple(z.stride()),
     )
+    launch_options = {"num_warps": warps}
+    if pdl:
+        launch_options["launch_pdl"] = True
     _launch_compiled(
         "ws_block_fp8_bmm",
         _ws_bmm_kernel,
         grid,
         positional,
-        {"num_warps": warps},
+        launch_options,
         key=key,
     )
 
@@ -919,6 +1104,7 @@ def _inv_rope_quant_fast_kernel(
     ROPE_START: tl.constexpr,
     HALF_ROPE: tl.constexpr,
     TMA_ALIGNED_SCALES: tl.constexpr,
+    SIGNAL_PDL: tl.constexpr,
 ):
     """Inverse RoPE + FP8 quant, one (token, head) per CTA, cheaper math.
 
@@ -933,6 +1119,11 @@ def _inv_rope_quant_fast_kernel(
     g = pid_gh // heads_per_group
     head_in_group = pid_gh % heads_per_group
     qb_start = head_in_group * CHUNKS_PER_HEAD
+    if SIGNAL_PDL == 2:
+        pid_gh = pid_gh + _gdc_launch(pid_gh) * 0
+    elif SIGNAL_PDL == 1:
+        if pid_token + pid_gh == 0:
+            pid_gh = pid_gh + _gdc_launch(pid_gh) * 0
 
     if pid_token >= num_tokens:
         if TMA_ALIGNED_SCALES:
@@ -1026,6 +1217,7 @@ def _quant_lean(
     nope_dim: int,
     rope_dim: int,
     eps: float = 1e-10,
+    signal_pdl: int = 0,
 ) -> tuple:
     """Inverse RoPE + FP8 quant, emitted in the BMM's ``[groups, tokens, k]``."""
     num_tokens, _, head_dim = o.shape
@@ -1080,7 +1272,9 @@ def _quant_lean(
         rope_dim // 2,
         False,
     )
-    use_fast = _FAST_QUANT and num_tokens >= _FAST_QUANT_MIN_TOKENS
+    use_fast = _FAST_QUANT and (num_tokens >= _FAST_QUANT_MIN_TOKENS or signal_pdl != 0)
+    if use_fast:
+        positional = positional + (signal_pdl,)
     _launch_compiled(
         "inv_rope_fp8_quant_fast" if use_fast else "inv_rope_fp8_quant",
         _inv_rope_quant_fast_kernel if use_fast else _fused_inv_rope_fp8_quant_per_head,
@@ -1099,6 +1293,7 @@ def _lean_gemm(
     wo_b,
     n_groups: int,
     o_lora_rank: int,
+    pdl: bool = False,
 ) -> torch.Tensor:
     """Grouped FP8 GEMM into a preallocated output, without the host wrappers.
 
@@ -1110,7 +1305,7 @@ def _lean_gemm(
         dtype=torch.bfloat16,
     )
     if _ws_bmm_supported(x, x_scale, weight, weight_scale):
-        _ws_block_fp8_bmm(x, x_scale, weight, weight_scale, out)
+        _ws_block_fp8_bmm(x, x_scale, weight, weight_scale, out, pdl=pdl)
     elif _DIRECT_BMM_KERNEL is not None:
         _direct_block_fp8_bmm(x, x_scale, weight, weight_scale, out)
     else:
@@ -1140,10 +1335,29 @@ def _lean_decode(
     o_lora_rank: int,
 ) -> torch.Tensor:
     """Same kernels as the generic path, without the two host wrappers."""
-    o_fp8, o_scale = _quant_lean(
-        o, positions, cos_sin_cache, n_groups, heads_per_group, nope_dim, rope_dim
+    pdl_mode = _pdl_mode(
+        o.shape[0], n_groups, o_lora_rank, weight, weight_scale, o.device
     )
-    return _lean_gemm(o_fp8, o_scale, weight, weight_scale, wo_b, n_groups, o_lora_rank)
+    o_fp8, o_scale = _quant_lean(
+        o,
+        positions,
+        cos_sin_cache,
+        n_groups,
+        heads_per_group,
+        nope_dim,
+        rope_dim,
+        signal_pdl=pdl_mode,
+    )
+    return _lean_gemm(
+        o_fp8,
+        o_scale,
+        weight,
+        weight_scale,
+        wo_b,
+        n_groups,
+        o_lora_rank,
+        pdl=pdl_mode != 0,
+    )
 
 
 def _fused_decode(
