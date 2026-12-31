@@ -384,6 +384,10 @@ class MambaMixer2Benchmark(Benchmark):
         # bindings at collection rather than expanding each into unrelated dtypes.
         self.to_bench_dtypes = [self.case.dtype]
 
+    def record_result(self, data):
+        # Each pytest case runs separately, but optest reads one group per dtype.
+        update_result(self.op_name, data, merge_by_dtype=True)
+
     def unpack_to_args_kwargs(self, input_tuple):
         return input_tuple, {}
 
@@ -673,7 +677,15 @@ def _run_case(case):
             performance_status="ERROR",
             error_msg=str(exc),
         )
-        update_result("mamba_mixer2", details)
+        bench.record_result(
+            dict(
+                op_name=bench.op_name,
+                dtype=str(case.dtype),
+                mode=Config.mode.value,
+                level=Config.bench_level.value,
+                result=[dict(shape_detail=details, error_msg=str(exc))],
+            )
+        )
         raise
     if gems.vendor_name in SAME_DEVICE_VENDORS:
         _record_performance_summary(
