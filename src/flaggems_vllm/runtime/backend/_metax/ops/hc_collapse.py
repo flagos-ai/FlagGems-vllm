@@ -17,6 +17,28 @@ logger = logging.getLogger(__name__)
 
 
 @triton.jit
+def _hc4_wide_kernel(
+    X, P, Y, H: tl.constexpr, BLOCK: tl.constexpr, SINGLE: tl.constexpr
+):
+    row = tl.program_id(1)
+    col = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    x = X + row * (4 * H) + col
+    p = P + row * 4
+    # Round each product before summing, as in the model.
+    # On MACA, disabling FP fusion alone can still contract a multiply-add.
+    a = tl.fma(tl.load(x).to(tl.float32), tl.load(p), 0.0)
+    b = tl.fma(tl.load(x + H).to(tl.float32), tl.load(p + 1), 0.0)
+    c = tl.fma(tl.load(x + 2 * H).to(tl.float32), tl.load(p + 2), 0.0)
+    d = tl.fma(tl.load(x + 3 * H).to(tl.float32), tl.load(p + 3), 0.0)
+    # On C588, the source reduction pairs even and odd channels for a single row.
+    if SINGLE:
+        acc = (a + c) + (b + d)
+    else:
+        acc = a + b + c + d
+    tl.store(Y + row * H + col, acc.to(tl.bfloat16))
+
+
+@triton.jit
 def _hc4_wave64_kernel(
     X,
     P,
@@ -115,6 +137,19 @@ def _launch_config(t: int, hc: int, h: int) -> tuple[int, int, int]:
     return block_t, block_c, block_h
 
 
+def _use_wide_hc4(x, pre_mix):
+    t, hc, h = x.shape
+    return (
+        hc == 4
+        and 2048 <= h <= 8192
+        and h % 512 == 0
+        and 0 < t <= 65535
+        and x.numel() < 2**31
+        and x.is_contiguous()
+        and pre_mix.is_contiguous()
+    )
+
+
 def _use_wave64(shape):
     t, hc, h = shape
     return hc == 4 and t >= 4096 and 0 < h <= 128 and t * h < 2**31
@@ -139,11 +174,27 @@ def _launch(x, pre_mix, *, block_t_override=None, wave64=False):
 
     if t * h >= 2**31:
         raise NotImplementedError("hc_collapse output exceeds int32 indexing")
+    out = x.new_empty((t, h))
+    if wave64 and _use_wide_hc4(x, pre_mix):
+        # One wave owns a full hidden tile and shares four scalar weights.
+        with torch_device_fn.device(x.device):
+            _hc4_wide_kernel[(h // 512, t)](
+                x,
+                pre_mix,
+                out,
+                h,
+                512,
+                t == 1,
+                num_warps=1,
+                num_stages=1,
+                enable_fp_fusion=False,
+            )
+        return out
+
     max_x_offset = sum((size - 1) * stride for size, stride in zip(x.shape, x.stride()))
     max_p_offset = sum(
         (size - 1) * stride for size, stride in zip(pre_mix.shape, pre_mix.stride())
     )
-    out = x.new_empty((t, h))
     if wave64 and _use_wave64(x.shape):
         block = 256
         with torch_device_fn.device(x.device):

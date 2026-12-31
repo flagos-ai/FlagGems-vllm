@@ -120,6 +120,46 @@ def test_hc_collapse_wave64(strided):
 
 
 @pytest.mark.hc_collapse
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX required")
+@pytest.mark.parametrize(
+    "t,h,strided,exact",
+    [
+        (1, 2048, False, True),
+        (33, 3584, False, True),
+        (128, 5120, False, True),
+        (5, 8192, False, True),
+        (17, 3584, True, False),
+        (17, 3585, False, False),
+    ],
+)
+def test_hc_collapse_metax_dense(t, h, strided, exact):
+    (x, p), _ = build_inputs(
+        {"shape": (t, 4, h), "strided": strided},
+        torch.bfloat16,
+        flaggems_vllm.device,
+    )
+    assert "._metax." in flaggems_vllm.hc_collapse.__module__
+    result = flaggems_vllm.hc_collapse(x, p)
+    assert result.is_contiguous()
+    if exact:
+        torch.testing.assert_close(result, source_reference(x, p), atol=0, rtol=0)
+        return
+    torch.testing.assert_close(result, source_reference(x, p), atol=0.016, rtol=0.01)
+
+
+@pytest.mark.hc_collapse
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX required")
+@pytest.mark.parametrize("t", [1, 2])
+def test_hc_collapse_metax_cancellation(t):
+    x = torch.ones((t, 4, 3584), device=flaggems_vllm.device, dtype=torch.bfloat16)
+    p = torch.tensor([1.0, 1e-8, -1.0, 1e-8], device=x.device, dtype=torch.float32)
+    p = p.repeat(t, 1)
+    torch.testing.assert_close(
+        flaggems_vllm.hc_collapse(x, p), source_reference(x, p), atol=0, rtol=0
+    )
+
+
+@pytest.mark.hc_collapse
 @pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend required")
 @pytest.mark.parametrize("shape", [(3, 3, 17), (33, 4, 5137)])
 def test_hc_collapse_without_tensorview(shape, monkeypatch):
