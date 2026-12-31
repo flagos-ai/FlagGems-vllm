@@ -4,7 +4,12 @@ import pytest
 import torch
 
 import flaggems_vllm as fgv
-from flaggems_vllm.ops.fused_moe import MoEActivation, apply_moe_activation
+
+# These activation internals are exercised directly by the FL adapter, without a public alias.
+from flaggems_vllm.ops.fused_moe import (  # noqa: flaggems_vllm_dispatch
+    MoEActivation,
+    apply_moe_activation,
+)
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
 

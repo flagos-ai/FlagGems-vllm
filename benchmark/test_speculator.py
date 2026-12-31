@@ -11,6 +11,9 @@ import triton
 import triton.language as tl
 
 from benchmark import base
+from benchmark.conftest import Config
+from benchmark.consts import BenchMode
+from benchmark.utils import ascend_profiler_latency
 from flaggems_vllm import device as DEVICE
 from flaggems_vllm import pad_trailing_draft_slots, runtime
 from flaggems_vllm.ops import speculator as impl
@@ -121,14 +124,25 @@ def make_case(
 def run_reference(case):
     slots, query, last, n = case.args
     if slots.shape[0] and n:
-        _pad_trailing_draft_slots_kernel[(slots.shape[0], n)](
-            slots,
-            slots.stride(0),
-            query,
-            last,
-            -1,
-            BLOCK_SIZE=256,
-        )
+        if runtime.device.vendor_name == "enflame" and n > 255:
+            for start in range(0, n, 255):
+                _pad_trailing_draft_slots_kernel[(slots.shape[0], min(255, n - start))](
+                    slots,
+                    slots.stride(0),
+                    query[start:],
+                    last[start:],
+                    -1,
+                    BLOCK_SIZE=256,
+                )
+        else:
+            _pad_trailing_draft_slots_kernel[(slots.shape[0], n)](
+                slots,
+                slots.stride(0),
+                query,
+                last,
+                -1,
+                BLOCK_SIZE=256,
+            )
 
 
 def run_candidate(case, config=None):
@@ -156,6 +170,11 @@ def check_case(case):
 
 
 class TrailingSlotsBenchmark(base.Benchmark):
+    def get_latency(self, op, *args, **kwargs):
+        if runtime.device.vendor_name == "ascend" and Config.mode == BenchMode.KERNEL:
+            return ascend_profiler_latency(lambda: op(*args, **kwargs))
+        return super().get_latency(op, *args, **kwargs)
+
     def set_shapes(self, shape_file_path=None):
         self.shapes = PRIMARY_SHAPES + EXTRA_SHAPES
 

@@ -76,10 +76,13 @@ GCU-specific adaptations (2026-11-07 toolchain, perf retune 2026-11-11):
 """
 
 import logging
+from numbers import Real
 
 import torch
 import triton
 import triton.language as tl
+
+from flaggems_vllm import runtime
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +201,7 @@ def _ihc_pre_stage2(
     HIDDEN_SIZE: tl.constexpr,
     K_TOTAL: tl.constexpr,
     HC_MULT: tl.constexpr,
+    HC_POW2: tl.constexpr,
     TWO_HC: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
     PARTIAL_STRIDE: tl.constexpr,
@@ -215,7 +219,8 @@ def _ihc_pre_stage2(
     # stream, 4 independent sigmoids). This removed 10 redundant scalar
     # loads + 4 scalar sigmoids per token (stage2 -50% at N=8192).
     NUM_HB: tl.constexpr = (HIDDEN_SIZE + BLOCK_D - 1) // BLOCK_D
-    j_offs = tl.arange(0, HC_MULT)
+    hc_idx = tl.arange(0, HC_POW2)
+    hc_mask = hc_idx < HC_MULT
     pre_scale = tl.load(scale_ptr)
     post_scale = tl.load(scale_ptr + 1)
     base_pre = ()
@@ -223,12 +228,14 @@ def _ihc_pre_stage2(
     for j in tl.static_range(HC_MULT):
         base_pre = base_pre + (tl.load(base_ptr + j),)
         base_post_j = base_post_j + (tl.load(base_ptr + HC_MULT + j),)
-    base_post = tl.load(base_ptr + HC_MULT + j_offs)
+    base_post = tl.load(base_ptr + HC_MULT + hc_idx, mask=hc_mask, other=0.0)
     for token in range(tl.program_id(0), num_tokens, tl.num_programs(0)):
         slot_base = partial_ptr + token * NUM_SPLITS * PARTIAL_STRIDE
         if NUM_SPLITS == 1:
             sqrsum = tl.load(slot_base)
-            mixes_post = tl.load(slot_base + 1 + HC_MULT + j_offs)
+            mixes_post = tl.load(
+                slot_base + 1 + HC_MULT + hc_idx, mask=hc_mask, other=0.0
+            )
             # Reduce the split slots in index order (fixed reduction order,
             # no atomics); prefill has a single split, read it directly.
             reciprocal_rms = tl.rsqrt(sqrsum * INV_K + NORM_EPS)
@@ -237,7 +244,7 @@ def _ihc_pre_stage2(
                 * tl.sigmoid(mixes_post * (reciprocal_rms * post_scale) + base_post)
                 + HC_EPS
             )
-            tl.store(post_ptr + token * HC_MULT + j_offs, post_gates)
+            tl.store(post_ptr + token * HC_MULT + hc_idx, post_gates, mask=hc_mask)
             x_row = x_ptr + token * K_TOTAL
             outputs = ()
             for hb in tl.static_range(NUM_HB):
@@ -338,6 +345,49 @@ def _ihc_pre_stage2(
             )
 
 
+def _validate_ihc_pre_inputs(x, weight, scale, base, magnitude, hc_eps, norm_eps):
+    if not (
+        isinstance(x, torch.Tensor)
+        and isinstance(weight, torch.Tensor)
+        and isinstance(scale, torch.Tensor)
+        and isinstance(base, torch.Tensor)
+    ):
+        raise TypeError("x, weight, scale and base must be tensors")
+    if x.ndim != 3:
+        raise ValueError("x must be [num_tokens, hc_mult, hidden_size]")
+    hc_mult = x.shape[1]
+    hidden_size = x.shape[2]
+    if hc_mult <= 0 or hidden_size <= 0:
+        raise ValueError("HC and D must be positive")
+    k_total = hc_mult * hidden_size
+    if weight.shape != (2 * hc_mult, k_total):
+        raise ValueError("weight must have shape [2*HC, HC*D]")
+    if scale.shape != (2,) or base.shape != (2 * hc_mult,):
+        raise ValueError("scale must have shape [2] and base shape [2*HC]")
+    if x.dtype not in (torch.float16, torch.bfloat16):
+        raise TypeError("x must have dtype float16 or bfloat16")
+    if (
+        weight.dtype != torch.float32
+        or scale.dtype != torch.float32
+        or base.dtype != torch.float32
+    ):
+        raise TypeError("weight, scale and base must have dtype float32")
+    device = x.device
+    if weight.device != device or scale.device != device or base.device != device:
+        raise ValueError("all inputs must be on the same device")
+    if device.type != runtime.device.name or device.type == "cpu":
+        raise ValueError("inputs must be on the active accelerator device")
+    if not weight.is_contiguous():
+        raise ValueError("weight must be contiguous")
+    if not (
+        (type(magnitude) in (float, int) or isinstance(magnitude, Real))
+        and (type(hc_eps) in (float, int) or isinstance(hc_eps, Real))
+        and (type(norm_eps) in (float, int) or isinstance(norm_eps, Real))
+    ):
+        raise TypeError("magnitude, hc_eps and norm_eps must be real scalars")
+    return k_total
+
+
 def ihc_pre(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -362,20 +412,15 @@ def ihc_pre(
         (y, post): y is [num_tokens, hidden_size] (x.dtype), post is
         [num_tokens, hc_mult] (float32).
     """
-    assert x.dim() == 3, "x must be [num_tokens, hc_mult, hidden_size]"
-    assert x.is_cuda and weight.is_cuda and scale.is_cuda and base.is_cuda
-    assert weight.dtype == torch.float32
-    assert scale.dtype == torch.float32 and base.dtype == torch.float32
+    k_total = _validate_ihc_pre_inputs(
+        x, weight, scale, base, magnitude, hc_eps, norm_eps
+    )
+    magnitude, hc_eps, norm_eps = float(magnitude), float(hc_eps), float(norm_eps)
 
+    num_tokens, hc_mult, hidden_size = x.shape
     x = x.contiguous()
-    assert weight.is_contiguous()
     scale = scale.contiguous()
     base = base.contiguous()
-    num_tokens, hc_mult, hidden_size = x.shape
-    k_total = hc_mult * hidden_size
-    assert weight.shape == (2 * hc_mult, k_total)
-    assert scale.shape == (2,)
-    assert base.shape == (2 * hc_mult,)
 
     if num_tokens == 0:
         return (
@@ -431,6 +476,7 @@ def ihc_pre(
         HIDDEN_SIZE=hidden_size,
         K_TOTAL=k_total,
         HC_MULT=hc_mult,
+        HC_POW2=triton.next_power_of_2(hc_mult),
         TWO_HC=two_hc,
         NUM_SPLITS=num_splits,
         PARTIAL_STRIDE=partial_stride,
@@ -445,7 +491,7 @@ def ihc_pre(
     return output, post
 
 
-def ihc_pre_ref(
+def triton_ihc_pre(
     x: torch.Tensor,
     weight: torch.Tensor,
     scale: torch.Tensor,
@@ -454,16 +500,5 @@ def ihc_pre_ref(
     hc_eps: float,
     norm_eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """PyTorch reference (test/benchmark only; never imported by production)."""
-    import torch.nn.functional as F
-
-    num_tokens, hc_mult, hidden_size = x.shape
-    x_flat = x.flatten(1).float()
-    reciprocal_rms = torch.rsqrt(x_flat.square().mean(-1, keepdim=True) + norm_eps)
-    mixes = F.linear(x_flat, weight) * reciprocal_rms
-    pre = torch.sigmoid(mixes[:, :hc_mult] * scale[0] + base[:hc_mult])
-    post = torch.sigmoid(mixes[:, hc_mult:] * scale[1] + base[hc_mult:])
-    pre = pre + hc_eps
-    post = magnitude * post + hc_eps
-    output = torch.sum(pre.unsqueeze(-1) * x.float(), dim=1)
-    return output.to(x.dtype).reshape(num_tokens, hidden_size), post
+    """Compatibility entry for :func:`ihc_pre`."""
+    return ihc_pre(x, weight, scale, base, magnitude, hc_eps, norm_eps)

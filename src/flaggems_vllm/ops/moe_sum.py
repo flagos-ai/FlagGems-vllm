@@ -294,7 +294,7 @@ def moe_sum(
     """Sum routed outputs with optional route masking and MetaX sequential order."""
     if reduction not in ("native", "sequential"):
         raise ValueError("Unknown expert reduction order")
-    logger.debug("GEMS MOE SUM")
+    logger.debug("GEMS MOE_SUM")
     _check_moe_sum_inputs(input, output)
     if reduction == "sequential":
         if device.vendor_name != "metax":

@@ -19,6 +19,9 @@ from flaggems_vllm.runtime.backend._ascend.FLA.chunk_kda import (
     fused_kda_gate,
     fused_kda_gate_beta,
 )
+from flaggems_vllm.runtime.backend._ascend.FLA.chunk_kda_scaled_dot_kkt_fwd import (
+    chunk_kda_scaled_dot_kkt_fwd,
+)
 from flaggems_vllm.runtime.backend._ascend.FLA.chunk_kda_with_fused_gate import (
     chunk_kda_with_fused_gate,
 )
@@ -48,6 +51,7 @@ __all__ = [
     "chunk_kda",
     "chunk_kda_fwd",
     "chunk_kda_fwd_with_cumulative_g",
+    "chunk_kda_scaled_dot_kkt_fwd",
     "chunk_kda_with_fused_gate",
     "fused_kda_gate",
     "fused_kda_gate_beta",

@@ -10,7 +10,13 @@ import torch
 import torch.nn.functional as F
 
 import flaggems_vllm as fgv
-from flaggems_vllm.ops.fused_moe import MoEActivation, apply_moe_activation
+
+# Test the common activation contract; the MetaX expert override has a different interface.
+from flaggems_vllm.ops.fused_moe import (  # noqa: flaggems_vllm_dispatch
+    MoEActivation,
+    apply_moe_activation,
+    fused_experts_impl,
+)
 from flaggems_vllm.runtime import device
 
 pytestmark = pytest.mark.skipif(
@@ -41,6 +47,20 @@ class UnexpectedKernel:
         raise AssertionError("Default path entered a MetaX numerical mode")
 
 
+def numerical_backend():
+    # Spy on the kernels reached via the public SwiGLU and reduction entry points.
+    return importlib.import_module(  # noqa: flaggems_vllm_dispatch
+        "flaggems_vllm.runtime.backend._metax.ops.numerical_modes"
+    )
+
+
+def qkv_backend():
+    # Verify the actual per-head launch metadata for both public QKV modes.
+    return importlib.import_module(  # noqa: flaggems_vllm_dispatch
+        "flaggems_vllm.runtime.backend._metax.ops.fused_minimax_m3_qknorm_rope_kv_insert"
+    )
+
+
 def qkv_args(m=3):
     x = torch.randn(m, 768, device="cuda", dtype=torch.bfloat16)
     w = torch.ones(128, device="cuda", dtype=x.dtype)
@@ -50,19 +70,17 @@ def qkv_args(m=3):
 
 
 def test_public_modes_reach_metax_implementation():
-    backend = importlib.import_module(
-        "flaggems_vllm.runtime.backend._metax.ops.numerical_modes"
-    )
+    backend = numerical_backend()
     x = torch.randn(3, 384, device="cuda", dtype=torch.bfloat16)
     out = torch.empty(3, 192, device="cuda", dtype=x.dtype)
     summands = torch.randn(3, 8, 192, device="cuda", dtype=x.dtype)
     sw = KernelSpy(backend._swigluoai_division_flat_kernel)
     sm = KernelSpy(backend._moe_sum_general_kernel)
-    qk = KernelSpy(backend._staged_minimax_m3_kernel)
+    qk = KernelSpy(qkv_backend()._fused_minimax_m3_kernel)
     with (
         patch.object(backend, "_swigluoai_division_flat_kernel", sw),
         patch.object(backend, "_moe_sum_general_kernel", sm),
-        patch.object(backend, "_staged_minimax_m3_kernel", qk),
+        patch.object(qkv_backend(), "_fused_minimax_m3_kernel", qk),
     ):
         apply_moe_activation(
             MoEActivation.SWIGLUOAI_UNINTERLEAVE,
@@ -78,20 +96,19 @@ def test_public_modes_reach_metax_implementation():
         torch.cuda.synchronize()
         assert (len(sw.calls), len(sm.calls), len(qk.calls)) == (1, 1, 2)
         assert sm.calls[0][1]["USE_INT64_INDEX"] is False
-        assert all(meta["num_warps"] == 4 for _, meta in qk.calls)
+        assert all(meta["STAGED"] and meta["num_warps"] == 4 for _, meta in qk.calls)
 
 
 def test_default_paths_do_not_call_metax_modes():
-    backend = importlib.import_module(
-        "flaggems_vllm.runtime.backend._metax.ops.numerical_modes"
-    )
+    assert fgv.fused_moe is fgv.fused_experts_impl
+    backend = numerical_backend()
     x = torch.randn(3, 384, device="cuda", dtype=torch.bfloat16)
     out = torch.empty(3, 192, device="cuda", dtype=x.dtype)
 
     with (
         patch.object(backend, "_swigluoai_division_flat_kernel", UnexpectedKernel()),
         patch.object(backend, "_moe_sum_general_kernel", UnexpectedKernel()),
-        patch.object(backend, "_staged_minimax_m3_kernel", UnexpectedKernel()),
+        patch.object(qkv_backend(), "launch_staged_qkv", side_effect=AssertionError),
     ):
         apply_moe_activation(
             MoEActivation.SWIGLUOAI_UNINTERLEAVE,
@@ -102,15 +119,10 @@ def test_default_paths_do_not_call_metax_modes():
             gemm1_clamp_limit=7.0,
         )
         fgv.moe_sum(x.view(3, 2, 192), out)
-        # The native CUDA warp-shuffle kernel is not executable on MetaX.
-        # Check its real public launch selection without claiming GPU numerics.
-        common = importlib.import_module(
-            "flaggems_vllm.ops.fused_minimax_m3_qknorm_rope_kv_insert"
-        )
-        with patch.object(common, "_fused_minimax_m3_kernel") as kernel:
+        qk = KernelSpy(qkv_backend()._fused_minimax_m3_kernel)
+        with patch.object(qkv_backend(), "_fused_minimax_m3_kernel", qk):
             fgv.fused_minimax_m3_qknorm_rope_kv_insert(*qkv_args())
-            kwargs = kernel.__getitem__.return_value.call_args.kwargs
-            assert kwargs == {"num_warps": 1, "enable_fp_fusion": False}
+            assert qk.calls == [((3, 4), {"num_warps": 1, "enable_fp_fusion": False})]
         torch.cuda.synchronize()
 
 
@@ -139,9 +151,7 @@ def test_other_vendor_rejects_before_writes(monkeypatch):
 
 
 def test_launch_failure_is_not_retried():
-    backend = importlib.import_module(
-        "flaggems_vllm.runtime.backend._metax.ops.numerical_modes"
-    )
+    backend = numerical_backend()
     x = torch.randn(3, 384, device="cuda", dtype=torch.bfloat16)
     out = torch.zeros(3, 192, device="cuda", dtype=x.dtype)
     calls = []
@@ -172,23 +182,18 @@ def test_launch_failure_is_not_retried():
 
 
 def test_empty_staged_qkv_does_not_launch():
-    backend = importlib.import_module(
-        "flaggems_vllm.runtime.backend._metax.ops.numerical_modes"
-    )
-    with patch.object(backend, "launch_staged_qkv") as launch:
+    with patch.object(qkv_backend(), "launch_staged_qkv") as launch:
         fgv.fused_minimax_m3_qknorm_rope_kv_insert(*qkv_args(0), numerics="bf16_staged")
         launch.assert_not_called()
 
 
 @pytest.mark.parametrize("tokens,wide", [(43690, False), (43691, True)])
 def test_sequential_sum_index_range_boundary(tokens, wide):
-    backend = importlib.import_module(
-        "flaggems_vllm.runtime.backend._metax.ops.numerical_modes"
-    )
+    backend = numerical_backend()
     x = torch.empty(tokens, 8, 6144, device="meta", dtype=torch.bfloat16)
     out = torch.empty(tokens, 6144, device="meta", dtype=x.dtype)
     with patch.object(backend, "_moe_sum_general_kernel") as kernel:
-        backend.sequential_moe_sum(x, out)
+        fgv.moe_sum(x, out, reduction="sequential")
         assert (
             kernel.__getitem__.return_value.call_args.kwargs["USE_INT64_INDEX"] is wide
         )
@@ -196,9 +201,7 @@ def test_sequential_sum_index_range_boundary(tokens, wide):
 
 @pytest.mark.parametrize("strided", ["input", "output"])
 def test_sequential_sum_large_stride_uses_wide_index(strided):
-    backend = importlib.import_module(
-        "flaggems_vllm.runtime.backend._metax.ops.numerical_modes"
-    )
+    backend = numerical_backend()
     x = torch.empty_strided(
         (2, 8, 4),
         (2**31, 4, 1) if strided == "input" else (32, 4, 1),
@@ -212,7 +215,7 @@ def test_sequential_sum_large_stride_uses_wide_index(strided):
         dtype=x.dtype,
     )
     with patch.object(backend, "_moe_sum_general_kernel") as kernel:
-        backend.sequential_moe_sum(x, out)
+        fgv.moe_sum(x, out, reduction="sequential")
         assert (
             kernel.__getitem__.return_value.call_args.kwargs["USE_INT64_INDEX"] is True
         )
@@ -318,7 +321,6 @@ def test_custom_clamped_swiglu_parameters(sigmoid_mode, dtype):
 
 @pytest.mark.parametrize("activation", ["silu", "swigluoai_uninterleave"])
 def test_common_moe_preserves_activation_parameters(activation):
-    common = importlib.import_module("flaggems_vllm.ops.fused_moe")
     torch.manual_seed(718)
     x = torch.randn(7, 128, device="cuda", dtype=torch.bfloat16) * 0.2
     w1 = torch.randn(4, 128, 128, device=x.device, dtype=x.dtype) * 0.2
@@ -330,7 +332,7 @@ def test_common_moe_preserves_activation_parameters(activation):
         if activation == "swigluoai_uninterleave"
         else {}
     )
-    actual = common.fused_experts_impl(
+    actual = fused_experts_impl(
         x, w1, w2, weights, ids, activation=activation, **params
     )
     expected = torch.zeros(7, 128)

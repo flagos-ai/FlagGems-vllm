@@ -3,17 +3,26 @@
 """FlagGems/Triton MiniMax M3 preprocessing and paged KV insertion.
 
 The main FP8 cache has identity scale, matching MiniMax M3 sparse attention's
-reader. Native mode keeps norm and RoPE in FP32 until the final BF16/FP8 store.
-The MetaX bf16_staged mode materializes norm rounding before RoPE. This module
+reader. Native mode keeps Norm and RoPE in FP32 until the final store.
+MetaX bf16_staged rounds the norm to BF16 before rotation. This module
 uses no vLLM compiled extension and does not quantize query tensors.
 """
+
+import logging
+from contextlib import nullcontext
+from threading import local
 
 import torch
 import triton
 import triton.language as tl
 
 from flaggems_vllm.runtime import device, torch_device_fn
+from flaggems_vllm.runtime.backend import register_op_wrapper
 from flaggems_vllm.utils import libentry
+from flaggems_vllm.utils.fp8_encode import fp8_e4m3fn_bits
+from flaggems_vllm.utils.libentry import major_version, minor_version
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -34,31 +43,9 @@ def _native_warp_sumsq(x):
     return tl.sum(tl.where(lanes == 0, sumsq, 0.0), 0)
 
 
+@libentry()
 @triton.jit
-def _native_normalize(x, weights, EPS: tl.constexpr, DTYPE: tl.constexpr):
-    rms = tl.rsqrt(_native_warp_sumsq(x) / 128.0 + EPS)
-    return (x * rms) * (1.0 + weights)
-
-
-@triton.jit
-def _native_rotate(normalized, partner, c, s, d, ROT: tl.constexpr):
-    first = tl.fma(normalized, c, -partner * s)
-    second = tl.fma(normalized, c, partner * s)
-    return tl.where(d < ROT, tl.where(d < ROT // 2, first, second), normalized)
-
-
-@triton.jit
-def _contiguous_index_offset(
-    slot,
-    BLOCK_STRIDE: tl.constexpr,
-    TOKEN_STRIDE: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-):
-    return slot * 128
-
-
-@triton.jit
-def _fused_minimax_m3_body(
+def _fused_minimax_m3_grouped_kernel(
     qkv,
     q_weight,
     k_weight,
@@ -87,104 +74,132 @@ def _fused_minimax_m3_body(
     HAS_Q_OUT: tl.constexpr,
     HAS_IQ_OUT: tl.constexpr,
     FP8_KV: tl.constexpr,
-    NORMALIZE: tl.constexpr = _native_normalize,
-    ROTATE: tl.constexpr = _native_rotate,
-    INDEX_OFFSET: tl.constexpr = _contiguous_index_offset,
-    INDEX_BLOCK_STRIDE: tl.constexpr = 0,
-    INDEX_TOKEN_STRIDE: tl.constexpr = 0,
-    INDEX_BLOCK_SIZE: tl.constexpr = 1,
-    HEAD_CLASS: tl.constexpr = 0,
+    BLOCK_HEAD: tl.constexpr,
+    ROUND_FP32: tl.constexpr,
+    PRESERVE_ROPE_ZERO_SIGN: tl.constexpr,
 ):
-    token = tl.program_id(0)
-    head = tl.program_id(1)
-    if HEAD_CLASS == 2:
-        head += NQ
-    elif HEAD_CLASS == 3:
-        head += NQ + 2 * NKV
-    elif HEAD_CLASS == 4:
-        head += NQ + 2 * NKV + NIQ
+    token = tl.program_id(0).to(tl.int64)
+    first_head = tl.program_id(1) * BLOCK_HEAD
+    head = first_head + tl.arange(0, BLOCK_HEAD)
     d = tl.arange(0, 128)
-    packed_heads: tl.constexpr = NQ + 2 * NKV + (NIQ + 1 if HAS_INDEX else 0)
-    src = qkv + token.to(tl.int64) * packed_heads * 128 + head * 128 + d
-    x = tl.load(src).to(tl.float32)
-    if HEAD_CLASS:
-        is_v = False
-    else:
-        is_v = (head >= NQ + NKV) & (head < NQ + 2 * NKV)
+    V_END: tl.constexpr = NQ + 2 * NKV
+    IQ_END: tl.constexpr = V_END + NIQ
+    HEADS: tl.constexpr = IQ_END + 1 if HAS_INDEX else V_END
+    valid = head < HEADS
+    src_base = qkv + token * HEADS * 128 + head[:, None] * 128
+    x = tl.load(src_base + d[None, :], valid[:, None], other=0).to(tl.float32)
+    is_q = head < NQ
+    is_k = (head >= NQ) & (head < NQ + NKV)
+    is_v = (head >= NQ + NKV) & (head < V_END)
+    is_iq = (head >= V_END) & (head < IQ_END)
+    is_ik = head == IQ_END
 
-    if is_v:
-        result = x
+    # The groups reuse one position, RoPE row and each participating weight.
+    qw = tl.load(q_weight + d, first_head < NQ, other=0).to(tl.float32)
+    kw = tl.load(
+        k_weight + d,
+        (first_head < NQ + NKV) & (first_head + BLOCK_HEAD > NQ),
+        other=0,
+    ).to(tl.float32)
+    weights = tl.where(is_q[:, None], qw[None, :], kw[None, :])
+    if HAS_INDEX:
+        iqw = tl.load(
+            iq_weight + d,
+            (first_head < IQ_END) & (first_head + BLOCK_HEAD > V_END),
+            other=0,
+        ).to(tl.float32)
+        ikw = tl.load(
+            ik_weight + d,
+            (first_head <= IQ_END) & (first_head + BLOCK_HEAD > IQ_END),
+            other=0,
+        ).to(tl.float32)
+        weights = tl.where(is_iq[:, None], iqw[None, :], weights)
+        weights = tl.where(is_ik[:, None], ikw[None, :], weights)
+    variance = tl.sum(x * x, axis=1) / 128.0 + EPS
+    if ROUND_FP32:
+        # Approximate reciprocal square root can cross an E4M3 rounding
+        # midpoint. Match the CPU reference's separate FP32 sqrt and divide.
+        rms = tl.div_rn(1.0, tl.sqrt_rn(variance))
     else:
-        if HEAD_CLASS == 1:
-            weight_ptr = q_weight
-        elif HEAD_CLASS == 2:
-            weight_ptr = k_weight
-        elif HEAD_CLASS == 3:
-            weight_ptr = iq_weight
-        elif HEAD_CLASS == 4:
-            weight_ptr = ik_weight
-        elif head < NQ:
-            weight_ptr = q_weight
-        elif head < NQ + NKV:
-            weight_ptr = k_weight
-        elif HAS_INDEX and head < NQ + 2 * NKV + NIQ:
-            weight_ptr = iq_weight
+        rms = tl.rsqrt(variance)
+    norm = (x * rms[:, None]) * (1.0 + weights)
+    partner_d = tl.where(d < ROT, d ^ (ROT // 2), d)
+    partner = tl.gather(
+        norm, tl.broadcast_to(partner_d[None, :], (BLOCK_HEAD, 128)), axis=1
+    )
+    pos = tl.load(positions + token)
+    phase = d % (ROT // 2)
+    c = tl.load(cos_sin + pos * ROT + phase, d < ROT, other=1).to(tl.float32)
+    s = tl.load(cos_sin + pos * ROT + ROT // 2 + phase, d < ROT, other=0).to(tl.float32)
+    if ROUND_FP32:
+        first = norm * c[None, :] - partner * s[None, :]
+        second = norm * c[None, :] + partner * s[None, :]
+    else:
+        if PRESERVE_ROPE_ZERO_SIGN:
+            # Avoid lowering negation to +0.0 - x on HCU and PPU. That
+            # maps +0.0 to +0.0 instead of flipping its sign before the FMA.
+            partner_bits = partner.to(tl.uint32, bitcast=True)
+            neg_partner = (partner_bits ^ 0x80000000).to(tl.float32, bitcast=True)
         else:
-            weight_ptr = ik_weight
-        weights = tl.load(weight_ptr + d).to(tl.float32)
-        normalized = NORMALIZE(x, weights, EPS, qkv.dtype.element_ty)
+            neg_partner = -partner
+        first = tl.fma(norm, c[None, :], neg_partner * s[None, :])
+        second = tl.fma(norm, c[None, :], partner * s[None, :])
+    result = tl.where(
+        d[None, :] < ROT, tl.where(d[None, :] < ROT // 2, first, second), norm
+    )
+    result = tl.where(is_v[:, None], x, result)
 
-        # NeoX pairs the two halves of the rotary prefix. The remaining
-        # dimensions retain their RMSNorm values.
-        partner_d = tl.where(d < ROT, d ^ (ROT // 2), d)
-        partner = tl.gather(normalized, partner_d, 0)
-        pos = tl.load(positions + token)
-        phase_d = d % (ROT // 2)
-        c = tl.load(cos_sin + pos * ROT + phase_d, mask=d < ROT, other=1).to(tl.float32)
-        s = tl.load(cos_sin + pos * ROT + ROT // 2 + phase_d, mask=d < ROT, other=0).to(
-            tl.float32
+    store_qkv = valid & ~is_v
+    if HAS_Q_OUT:
+        tl.store(
+            q_out + token * NQ * 128 + head[:, None] * 128 + d[None, :],
+            result,
+            is_q[:, None],
         )
-        result = ROTATE(normalized, partner, c, s, d, ROT)
-
-        if HAS_Q_OUT and head < NQ:
-            tl.store(q_out + token.to(tl.int64) * NQ * 128 + head * 128 + d, result)
-        elif HAS_IQ_OUT and head >= NQ + 2 * NKV and head < NQ + 2 * NKV + NIQ:
-            index_head = head - NQ - 2 * NKV
-            tl.store(
-                iq_out + token.to(tl.int64) * NIQ * 128 + index_head * 128 + d, result
-            )
-        else:
-            tl.store(src, result)
+        store_qkv &= ~is_q
+    if HAS_IQ_OUT:
+        tl.store(
+            iq_out + token * NIQ * 128 + (head[:, None] - V_END) * 128 + d[None, :],
+            result,
+            is_iq[:, None],
+        )
+        store_qkv &= ~is_iq
+    tl.store(src_base + d[None, :], result, store_qkv[:, None])
 
     if INSERT_KV:
-        if head >= NQ and head < NQ + 2 * NKV:
+        # Only groups intersecting a cache-writing head need to read slots or
+        # encode E4M3 bytes. Most Q-only groups can finish at the query store.
+        if (first_head < V_END) & (first_head + BLOCK_HEAD > NQ):
             slot = tl.load(slot_mapping + token).to(tl.int64)
             if slot >= 0:
-                is_key = head < NQ + NKV
-                kv_head = tl.where(is_key, head - NQ, head - NQ - NKV)
-                kind = tl.where(is_key, 0, 1)
-                target = (
+                kv_head = tl.where(is_k, head - NQ, head - (NQ + NKV))
+                kind = tl.where(is_k, 0, 1)
+                offset = (
                     (slot // BLOCK_SIZE) * KV_BLOCK_STRIDE
                     + kind * KV_KIND_STRIDE
                     + (slot % BLOCK_SIZE) * KV_TOKEN_STRIDE
                     + kv_head * KV_HEAD_STRIDE
-                    + d
                 )
                 if FP8_KV:
-                    encoded = result.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
-                    tl.store(kv_cache + target, encoded)
+                    cached = fp8_e4m3fn_bits(result).to(tl.uint8)
                 else:
-                    tl.store(kv_cache + target, result)
-        elif HAS_INDEX and head == NQ + 2 * NKV + NIQ:
-            index_slot = tl.load(index_slot_mapping + token).to(tl.int64)
-            if index_slot >= 0:
-                offset = INDEX_OFFSET(
-                    index_slot,
-                    INDEX_BLOCK_STRIDE,
-                    INDEX_TOKEN_STRIDE,
-                    INDEX_BLOCK_SIZE,
+                    cached = result
+                tl.store(
+                    kv_cache + offset[:, None] + d[None, :],
+                    cached,
+                    (is_k | is_v)[:, None],
                 )
-                tl.store(index_cache + offset + d, result)
+        if HAS_INDEX:
+            if (first_head <= IQ_END) & (first_head + BLOCK_HEAD > IQ_END):
+                index_slot = tl.load(index_slot_mapping + token).to(tl.int64)
+                if index_slot >= 0:
+                    tl.store(
+                        index_cache
+                        + index_slot * 128
+                        + tl.broadcast_to(d[None, :], (BLOCK_HEAD, 128)),
+                        result,
+                        is_ik[:, None],
+                    )
 
 
 @libentry()
@@ -218,47 +233,92 @@ def _fused_minimax_m3_kernel(
     HAS_Q_OUT: tl.constexpr,
     HAS_IQ_OUT: tl.constexpr,
     FP8_KV: tl.constexpr,
+    NATIVE_WARP_REDUCTION: tl.constexpr = True,
+    SOFTWARE_FP8: tl.constexpr = False,
 ):
-    _fused_minimax_m3_body(
-        qkv,
-        q_weight,
-        k_weight,
-        iq_weight,
-        ik_weight,
-        cos_sin,
-        positions,
-        slot_mapping,
-        index_slot_mapping,
-        kv_cache,
-        index_cache,
-        q_out,
-        iq_out,
-        KV_BLOCK_STRIDE,
-        KV_KIND_STRIDE,
-        KV_TOKEN_STRIDE,
-        KV_HEAD_STRIDE,
-        NQ,
-        NKV,
-        NIQ,
-        ROT,
-        EPS,
-        BLOCK_SIZE,
-        HAS_INDEX,
-        INSERT_KV,
-        HAS_Q_OUT,
-        HAS_IQ_OUT,
-        FP8_KV,
-        NORMALIZE=_native_normalize,
-        ROTATE=_native_rotate,
-        INDEX_OFFSET=_contiguous_index_offset,
-    )
+    token = tl.program_id(0)
+    head = tl.program_id(1)
+    d = tl.arange(0, 128)
+    packed_heads: tl.constexpr = NQ + 2 * NKV + (NIQ + 1 if HAS_INDEX else 0)
+    src = qkv + token.to(tl.int64) * packed_heads * 128 + head * 128 + d
+    x = tl.load(src).to(tl.float32)
+    is_v = (head >= NQ + NKV) & (head < NQ + 2 * NKV)
+
+    if is_v:
+        result = x
+    else:
+        # Load within each branch: Ascend's lowering cannot merge pointers
+        # with different base allocations across this control flow.
+        if head < NQ:
+            weights = tl.load(q_weight + d)
+        elif head < NQ + NKV:
+            weights = tl.load(k_weight + d)
+        elif HAS_INDEX and head < NQ + 2 * NKV + NIQ:
+            weights = tl.load(iq_weight + d)
+        else:
+            weights = tl.load(ik_weight + d)
+        weights = weights.to(tl.float32)
+        if NATIVE_WARP_REDUCTION:
+            sumsq = _native_warp_sumsq(x)
+        else:
+            sumsq = tl.sum(x * x, axis=0)
+        rms = tl.rsqrt(sumsq / 128.0 + EPS)
+        normalized = (x * rms) * (1.0 + weights)
+
+        # NeoX pairs the two halves of the rotary prefix. The remaining
+        # dimensions retain their RMSNorm values.
+        partner_d = tl.where(d < ROT, d ^ (ROT // 2), d)
+        partner = tl.gather(normalized, partner_d, 0)
+        pos = tl.load(positions + token)
+        phase_d = d % (ROT // 2)
+        c = tl.load(cos_sin + pos * ROT + phase_d, mask=d < ROT, other=1).to(tl.float32)
+        s = tl.load(cos_sin + pos * ROT + ROT // 2 + phase_d, mask=d < ROT, other=0).to(
+            tl.float32
+        )
+        # Explicit FMA preserves the native fused-RoPE rounding order.
+        first = tl.fma(normalized, c, -partner * s)
+        second = tl.fma(normalized, c, partner * s)
+        result = tl.where(d < ROT, tl.where(d < ROT // 2, first, second), normalized)
+
+        if HAS_Q_OUT and head < NQ:
+            tl.store(q_out + token.to(tl.int64) * NQ * 128 + head * 128 + d, result)
+        elif HAS_IQ_OUT and head >= NQ + 2 * NKV and head < NQ + 2 * NKV + NIQ:
+            index_head = head - NQ - 2 * NKV
+            tl.store(
+                iq_out + token.to(tl.int64) * NIQ * 128 + index_head * 128 + d, result
+            )
+        else:
+            tl.store(src, result)
+
+    if INSERT_KV:
+        if head >= NQ and head < NQ + 2 * NKV:
+            slot = tl.load(slot_mapping + token).to(tl.int64)
+            if slot >= 0:
+                is_key = head < NQ + NKV
+                kv_head = tl.where(is_key, head - NQ, head - NQ - NKV)
+                kind = tl.where(is_key, 0, 1)
+                target = (
+                    (slot // BLOCK_SIZE) * KV_BLOCK_STRIDE
+                    + kind * KV_KIND_STRIDE
+                    + (slot % BLOCK_SIZE) * KV_TOKEN_STRIDE
+                    + kv_head * KV_HEAD_STRIDE
+                    + d
+                )
+                if FP8_KV:
+                    if SOFTWARE_FP8:
+                        encoded = fp8_e4m3fn_bits(result).to(tl.uint8)
+                    else:
+                        encoded = result.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+                    tl.store(kv_cache + target, encoded)
+                else:
+                    tl.store(kv_cache + target, result)
+        elif HAS_INDEX and head == NQ + 2 * NKV + NIQ:
+            index_slot = tl.load(index_slot_mapping + token).to(tl.int64)
+            if index_slot >= 0:
+                tl.store(index_cache + index_slot * 128 + d, result)
 
 
-@torch.library.custom_op(
-    "flaggems_vllm::fused_minimax_m3_qknorm_rope_kv_insert",
-    mutates_args=("qkv", "kv_cache", "index_cache", "q_out", "index_q_out"),
-)
-def _fused_minimax_m3_op(
+def _launch_minimax_m3(
     qkv: torch.Tensor,
     q_norm_weight: torch.Tensor,
     k_norm_weight: torch.Tensor,
@@ -282,17 +342,13 @@ def _fused_minimax_m3_op(
     numerics: str = "native",
 ) -> None:
     """Same mutation/gather contract as vLLM's MiniMax M3 fused wrapper."""
-    if numerics not in ("native", "bf16_staged"):
-        raise ValueError("Unknown MiniMax numerical mode")
     staged = numerics == "bf16_staged"
-    if staged and device.vendor_name != "metax":
-        raise NotImplementedError(
-            "Staged BF16 numerical mode is supported on MetaX only"
-        )
     if staged and (rotary_dim != 64 or kv_cache_dtype not in ("auto", "bfloat16")):
         raise NotImplementedError("Staged BF16 mode requires rotary64 and BF16 cache")
-    if qkv.device.type != "cuda" or qkv.dtype != torch.bfloat16:
-        raise NotImplementedError("M3 cache writer requires CUDA BF16 QKV")
+    if qkv.device.type not in ("cuda", "npu", "musa") or qkv.dtype != torch.bfloat16:
+        raise NotImplementedError(
+            "M3 cache writer requires CUDA, Ascend or MUSA BF16 QKV"
+        )
     assert num_heads > 0 and num_kv_heads > 0 and num_index_heads >= 0
     assert eps >= 0
     assert qkv.is_contiguous()
@@ -329,11 +385,21 @@ def _fused_minimax_m3_op(
         raise NotImplementedError(
             "MiniMax M3 FlagGems supports BF16 or FP8 E4M3 main KV only"
         )
+    if qkv.device.type == "npu" and fp8_kv:
+        raise NotImplementedError("Ascend MiniMax supports BF16 KV cache only")
     if insert_kv:
         assert block_size > 0
         assert has_index and slot_mapping is not None and index_cache is not None
         assert slot_mapping.dtype == torch.int64 and slot_mapping.device == qkv.device
         assert slot_mapping.numel() >= qkv.shape[0] and slot_mapping.is_contiguous()
+        if device.vendor_name in ("thead", "hygon", "mthreads") and kv_cache.ndim == 4:
+            # The vendor vLLM packs K and V along the last dimension. A metadata
+            # view provides the same strides as the logical cache ABI.
+            assert kv_cache.shape[1:] == (num_kv_heads, block_size, 256)
+            assert kv_cache.stride(-1) == 1
+            kv_cache = kv_cache.view(
+                kv_cache.shape[0], num_kv_heads, block_size, 2, 128
+            ).permute(0, 3, 2, 1, 4)
         assert kv_cache.ndim == 5 and kv_cache.shape[1] == 2
         assert (
             kv_cache.shape[2:] == (block_size, num_kv_heads, 128)
@@ -371,67 +437,205 @@ def _fused_minimax_m3_op(
         assert has_index
     if qkv.shape[0] == 0:
         return
-    with torch_device_fn.device(qkv.device):
-        if staged:
-            from flaggems_vllm.runtime.backend._metax.ops.numerical_modes import (
-                launch_staged_qkv,
+    kernel = _fused_minimax_m3_kernel
+    head_programs = packed_heads
+    extra_meta = ()
+    num_warps = 1
+    if device.vendor_name in ("thead", "hygon", "mthreads"):
+        if device.vendor_name == "thead":
+            from flaggems_vllm.runtime.backend._thead.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E501
+                launch_config,
             )
-
-            launch_staged_qkv(
-                qkv,
-                q_norm_weight,
-                k_norm_weight,
-                index_q_norm_weight if has_index else q_norm_weight,
-                index_k_norm_weight if has_index else k_norm_weight,
-                cos_sin_cache,
-                positions,
-                slot_mapping,
-                index_slot_mapping,
-                kv_cache,
-                index_cache,
-                q_out,
-                index_q_out,
-                cache_strides,
-                num_heads,
-                num_kv_heads,
-                num_index_heads,
-                rotary_dim,
-                float(eps),
-                block_size,
-                has_index,
-                insert_kv,
-                fp8_kv,
+        elif device.vendor_name == "hygon":
+            from flaggems_vllm.runtime.backend._hygon.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E501
+                launch_config,
             )
         else:
-            _fused_minimax_m3_kernel[(qkv.shape[0], packed_heads)](
-                qkv,
-                q_norm_weight,
-                k_norm_weight,
-                index_q_norm_weight if has_index else q_norm_weight,
-                index_k_norm_weight if has_index else k_norm_weight,
-                cos_sin_cache,
-                positions,
-                slot_mapping,
-                index_slot_mapping,
-                kv_cache,
-                index_cache,
-                q_out,
-                index_q_out,
-                *cache_strides,
+            from flaggems_vllm.runtime.backend._mthreads.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E501
+                launch_config,
+            )
+
+        block_head, num_warps = launch_config(qkv.shape[0], packed_heads)
+        head_programs = triton.cdiv(packed_heads, block_head)
+        kernel = _fused_minimax_m3_grouped_kernel
+        extra_meta = (
+            block_head,
+            device.vendor_name == "mthreads" and fp8_kv,
+            device.vendor_name in ("hygon", "thead"),
+        )
+        logger.debug(
+            "GEMS_%s FUSED_MINIMAX_M3_QKNORM_ROPE_KV_INSERT",
+            device.vendor_name.upper(),
+        )
+    elif device.vendor_name == "metax":
+        # Reuse the public mutation schema and validation; only the kernel
+        # launch is vendor-specific. Avoid registering a second custom op.
+        from flaggems_vllm.runtime.backend._metax.ops import (
+            fused_minimax_m3_qknorm_rope_kv_insert as metax,
+        )
+
+        group_q = not staged and metax.use_dual_q(num_heads, fp8_kv)
+        logger.debug("GEMS_METAX MINIMAX_M3 %s", "DUAL_Q" if group_q else "SINGLE_Q")
+        kernel = metax._fused_minimax_m3_kernel
+        head_programs -= num_heads // 2 if group_q else 0
+        extra_meta = (group_q,)
+    elif qkv.device.type == "npu":
+        logger.debug("GEMS_ASCEND FUSED_MINIMAX_M3_QKNORM_ROPE_KV_INSERT")
+        # Ascend has no CUDA warp; use a vector reduction while preserving the
+        # packed ABI's FP32 norm/RoPE and final BF16 store.
+        extra_meta = (False,)
+    else:
+        logger.debug("GEMS FUSED_MINIMAX_M3_QKNORM_ROPE_KV_INSERT")
+        # Ampere cannot lower a native E4M3 cast. The byte encoder preserves
+        # the same KV cache format on these devices.
+        if device.vendor_name == "nvidia" and fp8_kv:
+            extra_meta = (True, torch.cuda.get_device_capability(qkv.device) < (8, 9))
+    grid = (qkv.shape[0], head_programs)
+    tensors = (
+        qkv,
+        q_norm_weight,
+        k_norm_weight,
+        index_q_norm_weight if has_index else q_norm_weight,
+        index_k_norm_weight if has_index else k_norm_weight,
+        cos_sin_cache,
+        positions,
+        slot_mapping,
+        index_slot_mapping,
+        kv_cache,
+        index_cache,
+        q_out,
+        index_q_out,
+    )
+    meta = (
+        *cache_strides,
+        num_heads,
+        num_kv_heads,
+        num_index_heads,
+        rotary_dim,
+        float(eps),
+        block_size,
+        has_index,
+        insert_kv,
+        q_out is not None,
+        index_q_out is not None,
+        fp8_kv,
+        *extra_meta,
+    )
+    with torch_device_fn.device(qkv.device):
+        if staged:
+            return metax.launch_staged_qkv(
+                tensors,
+                meta,
+                grid,
                 num_heads,
                 num_kv_heads,
                 num_index_heads,
-                rotary_dim,
-                float(eps),
-                block_size,
-                has_index,
-                insert_kv,
-                q_out is not None,
-                index_q_out is not None,
-                fp8_kv,
-                num_warps=1,
-                enable_fp_fusion=False,
+                index_cache if insert_kv else None,
             )
+        if kernel is _fused_minimax_m3_grouped_kernel:
+            return _launch_grouped(grid, tensors, meta, num_warps)
+        kernel[grid](*tensors, *meta, num_warps=num_warps, enable_fp_fusion=False)
+
+
+_grouped_launch = local()
+# Same compiled launch ABI as LibEntry.run.
+_FULL_LAUNCH_ABI = (3, 3) <= (major_version, minor_version) <= (3, 9)
+
+
+def _launch_grouped(grid, tensors, meta, num_warps):
+    # Validation fixes pointer dtypes for each cache format. Only reuse the
+    # last aligned, fully populated launch. Meta includes strides and FP8 mode.
+    # Retain no input tensors and always submit on the current stream.
+    key = None
+    kernel = _fused_minimax_m3_grouped_kernel
+    alignment = kernel.divisibility
+    if _FULL_LAUNCH_ABI and all(
+        t is not None and t.data_ptr() % alignment == 0 for t in tensors
+    ):
+        key = (tensors[0].device, grid, num_warps, meta)
+        previous = getattr(_grouped_launch, "last", None)
+        if previous is not None and previous[0] == key:
+            previous[1](*tensors, *meta)
+            return
+    if device.vendor_name == "hygon":
+        from flaggems_vllm.runtime.backend._hygon.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E501
+            flat_memory_lowering,
+        )
+
+        # Buffer addressing specializes on storage size. Cache only flat
+        # kernels, for which the same layout can use a different allocation.
+        compiler_context = flat_memory_lowering()
+    else:
+        compiler_context = nullcontext(True)
+    with compiler_context as can_cache:
+        compiled, _ = kernel[grid](
+            *tensors, *meta, num_warps=num_warps, enable_fp_fusion=False
+        )
+    if can_cache and key is not None:
+        _grouped_launch.last = (key, compiled[(*grid, 1)])
+
+
+def _fused_minimax_m3_op(
+    qkv: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    k_norm_weight: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    num_heads: int,
+    num_kv_heads: int,
+    rotary_dim: int,
+    eps: float,
+    index_q_norm_weight: torch.Tensor | None,
+    index_k_norm_weight: torch.Tensor | None,
+    num_index_heads: int,
+    slot_mapping: torch.Tensor | None,
+    index_slot_mapping: torch.Tensor | None,
+    kv_cache: torch.Tensor | None,
+    index_cache: torch.Tensor | None,
+    block_size: int,
+    q_out: torch.Tensor | None,
+    index_q_out: torch.Tensor | None,
+    kv_cache_dtype: str,
+    numerics: str = "native",
+) -> None:
+    if numerics not in ("native", "bf16_staged"):
+        raise ValueError("Unknown MiniMax numerical mode")
+    if numerics == "bf16_staged" and device.vendor_name != "metax":
+        raise NotImplementedError(
+            "Staged BF16 numerical mode is supported on MetaX only"
+        )
+    # Existing vendor overrides take the original positional arguments.
+    options = {} if numerics == "native" else {"numerics": numerics}
+    return _minimax_m3_impl.implementation(
+        qkv,
+        q_norm_weight,
+        k_norm_weight,
+        cos_sin_cache,
+        positions,
+        num_heads,
+        num_kv_heads,
+        rotary_dim,
+        eps,
+        index_q_norm_weight,
+        index_k_norm_weight,
+        num_index_heads,
+        slot_mapping,
+        index_slot_mapping,
+        kv_cache,
+        index_cache,
+        block_size,
+        q_out,
+        index_q_out,
+        kv_cache_dtype,
+        **options,
+    )
+
+
+_fused_minimax_m3_op = torch.library.custom_op(
+    "flaggems_vllm::fused_minimax_m3_qknorm_rope_kv_insert",
+    _fused_minimax_m3_op,
+    mutates_args=("qkv", "kv_cache", "index_cache", "q_out", "index_q_out"),
+)
 
 
 def fused_minimax_m3_qknorm_rope_kv_insert(
@@ -458,6 +662,8 @@ def fused_minimax_m3_qknorm_rope_kv_insert(
     *,
     numerics="native",
 ):
+    if not torch.compiler.is_compiling():
+        logger.debug("GEMS FUSED_MINIMAX_M3_QKNORM_ROPE_KV_INSERT")
     # Supply all arguments to the internal op. Optional mutable tensors with
     # schema defaults otherwise hit a PyTorch 2.11 version-counter bug when
     # trailing None/default arguments are omitted by dispatcher canonicalization.
@@ -484,6 +690,11 @@ def fused_minimax_m3_qknorm_rope_kv_insert(
         kv_cache_dtype,
         numerics,
     )
+
+
+_minimax_m3_impl = register_op_wrapper(
+    fused_minimax_m3_qknorm_rope_kv_insert, _launch_minimax_m3
+)
 
 
 __all__ = ["fused_minimax_m3_qknorm_rope_kv_insert"]

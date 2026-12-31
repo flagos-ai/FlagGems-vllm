@@ -18,11 +18,21 @@ from benchmark.conftest import Config
 from flaggems_vllm import apply_thinking_budget, runtime
 
 try:
-    from vllm.v1.worker.gpu.sample.thinking_budget import (
-        apply_thinking_budget as vllm_reference,
-    )
+    from vllm.v1.worker.gpu.sample import thinking_budget as _thinking_budget_mod
 except ImportError:
     vllm_reference = None
+else:
+    if runtime.device.vendor_name == "ascend":
+        from vllm_ascend.ops.triton.v2.sample.thinking_budget import (
+            _load_effective_token_ascend,
+            _update_committed_marker_cache_kernel_ascend,
+        )
+
+        _thinking_budget_mod._load_effective_token = _load_effective_token_ascend
+        _thinking_budget_mod._update_committed_marker_cache_kernel = (
+            _update_committed_marker_cache_kernel_ascend
+        )
+    vllm_reference = _thinking_budget_mod.apply_thinking_budget
 
 pytestmark = [
     pytest.mark.apply_thinking_budget,

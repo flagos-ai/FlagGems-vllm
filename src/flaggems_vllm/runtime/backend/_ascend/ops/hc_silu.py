@@ -72,6 +72,16 @@ def _hc_silu_ascend_kernel(
         _store_f32(Y, output_offsets, y, mask, DTYPE)
 
 
+@libentry()
+@triton.jit
+def _hc_silu_row_kernel(X, Y, H: tl.constexpr, SX: tl.constexpr, HC: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, H)
+    x = tl.load(X + row * SX + cols).to(tl.float32)
+    scaled = x / HC
+    tl.store(Y + row * H + cols, scaled * tl.sigmoid(scaled))
+
+
 def hc_silu(x: torch.Tensor, hc_count: int) -> torch.Tensor:
     output, spec, hc_count = _prepare_hc_silu(x, hc_count)
     if (
@@ -84,6 +94,15 @@ def hc_silu(x: torch.Tensor, hc_count: int) -> torch.Tensor:
     dtype = {torch.float64: tl.float64, torch.uint64: tl.uint64}.get(x.dtype)
     with runtime.torch_device_fn.device(x.device):
         cores = runtime.torch_device_fn.get_device_properties(x.device).vector_core_num
+        n, width, stride = spec
+        if (
+            x.dtype == torch.bfloat16
+            and n <= cores // 2
+            and width <= 4096
+            and width % 16 == 0
+        ):
+            _hc_silu_row_kernel[(n,)](x, output, width, stride, hc_count)
+            return output
         if spec[1] == spec[2]:
             grid = lambda meta: (
                 min(cores, triton.cdiv(spec[0] * spec[1], meta["BLOCK_SIZE"])),

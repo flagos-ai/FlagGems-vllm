@@ -28,6 +28,11 @@ SCALE_BLOCK_K, SCALE_BLOCK_N = 128, 128
 
 
 def get_sm_version_num():
+    from flaggems_vllm.runtime import device as runtime_device
+
+    if runtime_device.vendor_name == "enflame":
+        # GCU reports its own capability scale; route to the implemented path.
+        return 90
     major, minor = get_device_capability()
     return major * 10 + minor
 

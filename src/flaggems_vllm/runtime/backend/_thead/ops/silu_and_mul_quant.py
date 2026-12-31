@@ -27,12 +27,14 @@ import importlib
 _KERNEL = importlib.import_module("flaggems_vllm.ops.silu_and_mul_quant")
 
 _TILES = (
-    # hidden >= 12288: (4096, 14336) 150 us at 2 warps vs 175 us at 4.
-    # The device is ALU bound here, so the wider per-lane body of a two warp
-    # block pipelines the fp32 chain better than the extra parallelism does.
-    (12288, 2048, 2, 3),
-    # hidden >= 4096: (4096, 8192) 90 us, parity with the 1024 wide block.
-    (4096, 2048, 2, 3),
+    # hidden >= 12288: four warps, not two.  Re-measured with the benchmark
+    # itself (core shapes, fp16/bf16): (4096, 28672) 175.4 us -> 174.7 us.
+    (12288, 2048, 4, 3),
+    # hidden >= 4096 (after the fused halving, i.e. inputs 8192..24576 wide):
+    # four warps.  (1024, 16384) 46.6 us -> 40.5 us, (2048, 16384) 75.6 ->
+    # 70.2, (4096, 16384) 115.2 -> 111.6.  The old two-warp entry came from a
+    # different fp8 conversion path and no longer holds.
+    (4096, 2048, 4, 3),
     # hidden >= 2048: (4096, 2048) 16.2 us vs 17.2 us.
     (2048, 4096, 4, 3),
     # hidden >= 512: (65536, 512) 215 us vs 216 us.

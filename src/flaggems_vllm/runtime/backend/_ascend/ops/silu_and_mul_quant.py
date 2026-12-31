@@ -73,7 +73,7 @@ def silu_and_mul_quant(x, scale, out=None):
 
 
 def silu_and_mul_quant_out(x, scale, out):
-    return _KERNEL.silu_and_mul_quant_out(x, scale, out)
+    return silu_and_mul_quant(x, scale, out)
 
 
 # The row walking kernel keeps a few hundred programs resident instead of one
@@ -88,10 +88,17 @@ def silu_and_mul_quant_out(x, scale, out):
 # rows); 8192 and 2048 keep it because their rows do fill the wide block.
 _ROWS_PLAN = (8, 4096, 2048, (8, 7), 4, 3, (8192, 2048))
 
+# Narrow 256-element rows leave the vector unit mostly idle when one row is
+# walked per program; a [4, 256] 2-D tile per program brings (32768, 512) from
+# the generic path's time to the 2.1-2.4x row above.  The tile kernel lives in
+# the shared module; this backend only selects the plan.
+_TILE2D_PLAN = (4, 256, 4, 8)
+
 
 # Only int8 works on this device, so do not spend a failed fp8 probe on it.
 _KERNEL.set_fp8_mode((8, 7))
 _KERNEL.set_config_provider(_config)
 _KERNEL.set_rows_plan(_ROWS_PLAN)
+_KERNEL.set_tile2d_plan(_TILE2D_PLAN)
 
 __all__ = ["silu_and_mul_quant", "silu_and_mul_quant_out"]

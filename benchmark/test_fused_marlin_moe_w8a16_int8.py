@@ -84,6 +84,14 @@ HAS_REQUIRED_VLLM = (
 
 GROUP_SIZE = 128
 
+if flaggems_vllm.vendor_name == "ascend":
+    from importlib.util import find_spec
+
+    HAS_REQUIRED_VLLM = find_spec("vllm_ascend") is not None
+    SUPPORTED_DEVICE = (
+        flaggems_vllm.fused_marlin_moe is not fused_marlin_moe and HAS_REQUIRED_VLLM
+    )
+
 # -----------------------------------------------------------------------------
 # Hygon path helpers. The Hygon backend consumes plain output-major uint8b128
 # weights; the baseline is vLLM's native INT8 W8A16 Triton fused_experts on
@@ -546,7 +554,7 @@ def _gems_call_int8(
     topk_ids,
 ):
     """FlagGems' Triton wna16 fused_marlin_moe W8A16."""
-    return flaggems_vllm.fused_marlin_moe(
+    return flaggems_vllm.fused_marlin_moe_w8a16(
         bias1=None,
         bias2=None,
         quant_type_id=QUANT_TYPE_UINT8B128,
@@ -562,17 +570,18 @@ def _gems_call_int8(
 
 @pytest.mark.fused_marlin_moe_w8a16
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name == "nvidia",
+    flaggems_vllm.vendor_name in ("nvidia", "hygon"),
     reason=(
-        "NVIDIA reports FP8 only for fused_marlin_moe_w8a16 so INT8 does not "
-        "overwrite the shared BF16 summary record"
+        "NVIDIA and Hygon report FP8 only for fused_marlin_moe_w8a16 so INT8 "
+        "does not overwrite the shared BF16 summary record or exceed the "
+        "per-op timeout"
     ),
 )
 @pytest.mark.skipif(
     not HAS_REQUIRED_VLLM, reason="required vLLM baseline is unavailable"
 )
 @pytest.mark.skipif(
-    not SUPPORTED_DEVICE, reason="requires NVIDIA Hopper or a Hygon device"
+    not SUPPORTED_DEVICE, reason="requires NVIDIA Hopper, Ascend, or a Hygon device"
 )
 def test_fused_marlin_moe_w8a16_int8():
     """
@@ -581,6 +590,11 @@ def test_fused_marlin_moe_w8a16_int8():
     W8A16 fused_experts on Hygon. Both use the same UINT8 codes and
     per-group-128 scales, in native and Marlin-repacked layouts respectively.
     """
+    if flaggems_vllm.vendor_name == "ascend":
+        from .test_fused_marlin_moe_w4a16_int4 import AscendMarlinBenchmark
+
+        AscendMarlinBenchmark(8, QUANT_TYPE_UINT8B128).run()
+        return
     bench = FusedMarlinMoEW8A16INT8Benchmark(
         op_name="fused_marlin_moe_w8a16",
         torch_op=_vllm_baseline_int8,

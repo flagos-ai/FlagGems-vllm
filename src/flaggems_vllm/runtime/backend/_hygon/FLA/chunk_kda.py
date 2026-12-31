@@ -39,6 +39,7 @@ that the gate bound is known from the contract instead of read back from ``g``
 
 from __future__ import annotations
 
+import logging
 import os
 
 import torch
@@ -70,6 +71,9 @@ from flaggems_vllm.ops.FLA.chunk_kda import (
 from flaggems_vllm.ops.FLA.index import prepare_chunk_indices
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
+logger = logging.getLogger(__name__)
+
+
 if has_triton_tle(3, 6, 0):
     try:
         import triton.experimental.tle.language as tle
@@ -90,6 +94,7 @@ __all__ = [
     "fused_kda_gate",
     "fused_kda_gate_beta",
 ]
+
 
 # =============================================================================
 # Shared helpers
@@ -1131,11 +1136,16 @@ def _ho_segment_count(
     n_chunks = q.shape[1] // chunk_size
     if n_chunks < 128:
         return 1
-    sm = _kda_sm_count()
-    cta0 = max(1, bh * triton.cdiv(v.shape[-1], 16))
-    wanted = (
-        int(raw) if raw.isdigit() else min(n_chunks // 16, max(1, (16 * sm) // cta0))
-    )
+    # Automatic splitting is off: the segmented pass1/scan/pass2 compose is not
+    # numerically sound yet on this part.  With the split on, the cumulative-g
+    # row drifts from T>=4096 (BW1000, K=V=64, fp16: the first bad row is 2052,
+    # o ratio 0.24 at T=4096 and 0.15 at T=8192); pinning FG_KDA_HO_SEG=off
+    # makes every one of those rows pass, so the serial scan is the correct
+    # baseline here.  An explicit integer still pins a segment count for
+    # benchmarking experiments.
+    if not raw.isdigit():
+        return 1
+    wanted = int(raw)
     if wanted <= 1:
         return 1
     # Every segment has to hold a whole number of chunks and enough of them for
@@ -1233,6 +1243,9 @@ def _hygon_fwd_h_o_segments(
         NSEG=n_seg,
         PASS1=False,
         SEG_CHUNKS=seg_chunks,
+        DTYPE_ID=(
+            0 if kg.dtype == torch.float16 else (1 if kg.dtype == torch.bfloat16 else 2)
+        ),
         BV=16,
         IS_VARLEN=False,
         USE_INITIAL_STATE=False,
@@ -1495,6 +1508,7 @@ def chunk_kda(
     computed inside the kernels. Backend selection defaults to automatic and
     can be forced with ``FLAGGEMS_CHUNK_KDA_BACKEND``.
     """
+    logger.debug("GEMS_HYGON CHUNK_KDA")
     A_log = kwargs.get("A_log")
     dt_bias = kwargs.get("dt_bias")
 

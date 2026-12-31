@@ -73,6 +73,12 @@ print(ops[:10])  # 前 10 个算子
 > [!IMPORTANT]
 > **设计说明**：FlagGems-vllm 专为 vLLM 专用特化与融合算子设立，**只支持直接调用方式（`flaggems_vllm.<op>()`），不支持向 PyTorch 注册分发**，亦不支持 `flaggems_vllm.use_gems`。
 >
+> 部分融合算子在内部使用 `torch.library.custom_op`，为 `torch.compile` 编译追踪
+> 和原地修改元数据提供边界。这不代表将通用 PyTorch 算子替换注册到 dispatcher；
+> 调用方仍应始终调用导出的 `flaggems_vllm.<op>()` wrapper（而非直接调用
+> `torch.ops`），它会在保留公共 wrapper 和 custom-op 边界的前提下，分派到包
+> 初始化时为当前后端绑定的实现。
+>
 > 通用基础算子的 PyTorch 动态分发由底层依赖的 FlagGems 负责。在调用 FlagGems-vllm 算子前，只需调用 `flag_gems.enable()` 激活通用算子底座即可：
 >
 > ```python
