@@ -2818,6 +2818,149 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '0.2'
+- id: mimo_align_routes
+  description: "Align global top-8 expert routes via the existing no-TLE implementation."
+  for:
+  - None
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - MoE
+  stages:
+  - beta: '0.4'
+- id: mimo_aq_out
+  description: "Write per-token INT8 and FP32 scale for all physical rows in order."
+  for:
+  - None
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - MoE
+  stages:
+  - beta: '0.4'
+- id: mimo_d16
+  description: "Launch D16 using validated vLLM 0.24 DiffKV arguments and caller-owned outputs."
+  for:
+  - None
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - beta: '0.4'
+- id: mimo_gather
+  description: "Gather live rows into caller-owned contiguous output."
+  for:
+  - None
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Others
+  stages:
+  - beta: '0.4'
+- id: mimo_merge_out
+  description: "Eight dense physical routes per row, in identity order, no overflow bank."
+  for:
+  - None
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - MoE
+  stages:
+  - beta: '0.4'
+- id: mimo_pack_v_out
+  description: "Pack active 32-row tiles only. Unused tiles are undefined."
+  for:
+  - None
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - beta: '0.4'
+- id: mimo_prepare_w8a8
+  description: "Create a per-worker pair of decode and prefill SDK resources."
+  for:
+  - None
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - MoE
+  stages:
+  - beta: '0.4'
+- id: mimo_publish
+  description: "Publish host-validated, disjoint intervals into persistent worker storage."
+  for:
+  - None
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Others
+  stages:
+  - beta: '0.4'
+- id: mimo_read_tokens
+  description: "Read validated prompt spans from resident token rows."
+  for:
+  - None
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Others
+  stages:
+  - beta: '0.4'
+- id: mimo_restore_sample_and_logits
+  description: "Restore sampled IDs using worker-provided previous rows and token offsets."
+  for:
+  - None
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Others
+  stages:
+  - beta: '0.4'
+- id: mimo_swas
+  description: "Launch SWAS using validated vLLM 0.24 DiffKV arguments and caller-owned outputs."
+  for:
+  - None
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - beta: '0.4'
+- id: mimo_vf
+  description: "Launch VF using validated vLLM 0.24 DiffKV arguments and caller-owned outputs."
+  for:
+  - None
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - beta: '0.4'
+- id: mimo_w8a8_forward
+  description: "Run native per-channel W8A8 MoE with worker-owned resources and per-rank scales."
+  for:
+  - None
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - MoE
+  stages:
+  - beta: '0.4'
 - id: minimax_m3_sparse_attn
   description: 'MiniMax M3 block-sparse GQA prefill attention over packed paged KV
 
