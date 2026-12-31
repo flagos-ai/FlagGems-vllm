@@ -21,17 +21,18 @@ logger = logging.getLogger(__name__)
 
 _generic = import_module("flaggems_vllm.ops.top_k_per_row_prefill")
 
-# C550 TLE tile and final-bin sizing tuned against FlagTree 12-dsa_bucket_topk:
-# - Short rows (< 8192) finish in fewer tiles with block_size=1024 (1.21-1.31x).
-# - Mid/wide rows favor block_size=512 (8 warps on 64-lane C550, higher CTA
-#   residency), except ultra-long 128K rows with few rows (<= 256) where 1024
-#   better saturates the device.
-# - Vocab >= 65536 needs a larger final-bin capacity (1024 vs 256) to avoid
-#   overflowing the threshold bin into a second full-row scan (2.03x at 128K).
+# C550 TLE tile and final-bin sizing:
+# - Short rows (< 8192) keep block_size=256 for high CTA residency across large
+#   prefill batches (e.g. 4K-16K rows).
+# - Wide rows (>= 8192) with small batches (<= 128 rows, under-subscribing C550
+#   CUs) use block_size=1024 to saturate per-row scan throughput.
+# - Wide rows (>= 8192) with larger batches (> 128 rows) use block_size=512
+#   (8 warps on 64-lane C550) for higher CTA occupancy (1.10-1.32x over 1024).
+# - Vocab >= 65536 uses a larger final-bin capacity (1024 vs 256) to avoid
+#   overflowing the threshold bin into a second full-row scan (2.4-2.8x at 128K).
 MEDIUM_TILE_VOCAB = 8192
 LONG_CONTEXT_VOCAB = 65536
-ULTRA_LONG_VOCAB = 131072
-ULTRA_LONG_SMALL_ROWS = 256
+SMALL_BATCH_ROWS = 128
 METAX_FINAL_ITEMS = 256
 METAX_LONG_FINAL_ITEMS = 1024
 
@@ -54,8 +55,8 @@ def top_k_per_row_prefill(
     if not mask_negative_infinity and ensure_tle():
         vocab_size = logits.shape[1]
         if vocab_size < MEDIUM_TILE_VOCAB:
-            block_size = 1024
-        elif vocab_size >= ULTRA_LONG_VOCAB and num_rows <= ULTRA_LONG_SMALL_ROWS:
+            block_size = 256
+        elif num_rows <= SMALL_BATCH_ROWS:
             block_size = 1024
         else:
             block_size = 512
