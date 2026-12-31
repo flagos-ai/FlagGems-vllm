@@ -40,6 +40,7 @@ from .capabilities import require_megagate_tle
 from .context import (
     HostContext,
     InputContract,
+    e64_token_block,
     validate_prepare_inputs,
     validate_runtime_inputs,
 )
@@ -65,7 +66,6 @@ HIDDEN: Final = 7168
 EXPERTS: Final = 256
 TOPK: Final = 8
 ROUTED_SCALING_FACTOR: Final = 2.5
-BLOCK_TOKENS: Final = 128
 BLOCK_K: Final = 128
 _INPUT_CONTRACT: Final = InputContract(
     name="functional DSV32 eager10",
@@ -95,6 +95,7 @@ class _CompiledLeaf:
 
 @dataclass
 class _Workspace:
+    block_tokens: int
     logits: torch.Tensor
     state: torch.Tensor | None
     x_descriptor_entry: (
@@ -153,8 +154,10 @@ class MegaGateContext(HostContext[_CompiledLeaf, _Workspace]):
     def _allocate_workspace(
         tokens: int, device: torch.device, *, requires_state: bool
     ) -> _Workspace:
-        token_tiles = (tokens + BLOCK_TOKENS - 1) // BLOCK_TOKENS
+        block_tokens = e64_token_block(tokens)
+        token_tiles = (tokens + block_tokens - 1) // block_tokens
         return _Workspace(
+            block_tokens=block_tokens,
             logits=torch.empty((tokens, EXPERTS), device=device, dtype=torch.bfloat16),
             state=(
                 torch.zeros(
@@ -219,7 +222,7 @@ class MegaGateContext(HostContext[_CompiledLeaf, _Workspace]):
             x,
             shape=[tokens, HIDDEN],
             strides=[HIDDEN, 1],
-            block_shape=[BLOCK_TOKENS, BLOCK_K],
+            block_shape=[workspace.block_tokens, BLOCK_K],
         )
         with self._lock:
             workspace.x_descriptor_entry = (key, descriptor)
@@ -311,7 +314,9 @@ class MegaGateContext(HostContext[_CompiledLeaf, _Workspace]):
                 (tokens, TOPK), device=device, dtype=torch.float32
             )
             topk_indices = torch.empty((tokens, TOPK), device=device, dtype=torch.int32)
-            token_tiles = (tokens + BLOCK_TOKENS - 1) // BLOCK_TOKENS
+            token_tiles = (
+                tokens + workspace.block_tokens - 1
+            ) // workspace.block_tokens
             grid = (token_tiles * logical_expert_ctas,)
             if requires_state:
                 state = workspace.state

@@ -600,7 +600,11 @@ class MegaGateContext(HostContext[_CompiledLeaf, _Workspace]):
                     descriptor.logical_block_shape = [logical_tokens, 128]
                 x_descriptors.append(descriptor)
 
-            logits = torch.empty((tokens, EXPERTS), device=device, dtype=torch.float32)
+            # The small cluster leaf publishes BF16 logits before routing.
+            logits_dtype = (
+                torch.bfloat16 if definition.name == "v371" else torch.float32
+            )
+            logits = torch.empty((tokens, EXPERTS), device=device, dtype=logits_dtype)
             if definition.candidate_producers:
                 candidate_scratch = torch.empty(
                     (

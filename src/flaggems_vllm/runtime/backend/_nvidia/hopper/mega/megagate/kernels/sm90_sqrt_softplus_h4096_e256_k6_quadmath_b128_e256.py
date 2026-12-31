@@ -87,7 +87,6 @@ JIT_PIPE_STAGES = tl.constexpr(PIPE_STAGES)
 JIT_TOTAL_THREADS = tl.constexpr(TOTAL_THREADS)
 JIT_SINGLE_MATH_MAXNREG = tl.constexpr(SINGLE_MATH_MAXNREG)
 JIT_TOTAL_ROUTING_WARPS = tl.constexpr(TOTAL_ROUTING_WARPS)
-JIT_OWNER_ROUNDS = tl.constexpr(OWNER_ROUNDS)
 
 
 @triton.jit
@@ -109,7 +108,7 @@ def _route(
         tokens,
         ROUTING_WARP_BASE,
         JIT_TOTAL_ROUTING_WARPS,
-        JIT_OWNER_ROUNDS,
+        JIT_BLOCK_TOKENS,
     )
 
 

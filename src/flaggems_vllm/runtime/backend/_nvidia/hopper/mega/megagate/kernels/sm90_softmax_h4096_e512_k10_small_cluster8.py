@@ -21,35 +21,9 @@ import triton.experimental.tle.language as tle
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from .routing_primitives import ordered_score_key as routing__ordered_score_key
 from .routing_primitives import subwarp8_sum_f32 as routing__subwarp8_sum_f32
+from .routing_primitives import warp_bf16_topk
 from .routing_primitives import warp_broadcast_f32 as routing__warp_broadcast_f32
-from .routing_primitives import warp_max_u32 as routing__warp_max_u32
-from .routing_primitives import warp_min_u32 as routing__warp_min_u32
-from .sm90_softmax_e512_routing_helpers import sort4_pack as v166__sort4_pack
-from .sm90_softmax_e512_routing_helpers import sorted_head as v166__sorted_head
-
-
-@triton.jit
-def cluster8_common__load_ranked_wave(
-    logits_ptr, score_row, lane, wave_base: tl.constexpr
-):
-    """Load native BF16 logits and retain v172's packed local sort4."""
-    expert_base = wave_base + lane * 4
-    e0 = expert_base + 0
-    e1 = expert_base + 1
-    e2 = expert_base + 2
-    e3 = expert_base + 3
-    s0 = tl.load(logits_ptr + score_row + e0).to(tl.float32)
-    s1 = tl.load(logits_ptr + score_row + e1).to(tl.float32)
-    s2 = tl.load(logits_ptr + score_row + e2).to(tl.float32)
-    s3 = tl.load(logits_ptr + score_row + e3).to(tl.float32)
-    s0 = tl.where(s0 == s0, s0, -float("inf"))
-    s1 = tl.where(s1 == s1, s1, -float("inf"))
-    s2 = tl.where(s2 == s2, s2, -float("inf"))
-    s3 = tl.where(s3 == s3, s3, -float("inf"))
-    return v166__sort4_pack(s0, s1, s2, s3)
-
 
 large_common__HIDDEN = 4096
 large_common__EXPERTS_PER_CTA = 64
@@ -62,7 +36,17 @@ large_common__JIT_NUM_K_TILES = tl.constexpr(large_common__NUM_K_TILES)
 
 @triton.jit
 def large_common__stage4_loader_role(
-    writer, weight_desc, x_desc, expert_base, token_base, block_tokens: tl.constexpr
+    writer,
+    weight_desc,
+    x_desc,
+    expert_base,
+    token_base,
+    block_tokens: tl.constexpr,
+    logits_ptr,
+    topk_indices_ptr,
+    topk_weights_ptr,
+    rank,
+    tokens: tl.constexpr,
 ):
     """v164/v196 serial loader specialized from H5120 to H4096."""
     for ticket in tl.range(0, large_common__JIT_NUM_K_TILES):
@@ -82,6 +66,16 @@ def large_common__stage4_loader_role(
         )
         writer.commit(ticket)
     tle.distributed_barrier()
+    # Both warpgroups see the same published rows. The loader takes
+    # the second half of each round after it retires the final TMA.
+    v371__v014_route_packed_runtime_owner_masked(
+        logits_ptr,
+        topk_indices_ptr,
+        topk_weights_ptr,
+        token_base,
+        rank + v371__JIT_V014_CLUSTER_SIZE,
+        tokens,
+    )
 
 
 v371__EXPERTS = 512
@@ -95,7 +89,9 @@ v371__V014_CLUSTER_SIZE = 8
 v371__V014_MATH_MAXNREG = 240
 v371__V014_KERNEL_MAXNREG = v371__V014_MATH_MAXNREG
 v371__V014_ROUTING_WARPS = 4
-v371__V014_TOKENS_PER_OWNER_ROUND = v371__V014_CLUSTER_SIZE * v371__V014_ROUTING_WARPS
+v371__V014_TOKENS_PER_OWNER_ROUND = (
+    2 * v371__V014_CLUSTER_SIZE * v371__V014_ROUTING_WARPS
+)
 v371__V014_OWNER_ROUNDS = v371__BLOCK_TOKENS // v371__V014_TOKENS_PER_OWNER_ROUND
 v371__JIT_EXPERTS = tl.constexpr(v371__EXPERTS)
 v371__JIT_TOPK = tl.constexpr(v371__TOPK)
@@ -124,9 +120,6 @@ def v371__v014_route_packed_runtime_owner_masked(
     route = tl.arange(0, 128)
     routing_warp = route // 32
     lane = route % 32
-    lane_u32 = lane.to(tl.uint32)
-    invalid_expert = tl.full((128,), 4294967295, dtype=tl.uint32)
-    one = tl.full((128,), 1, dtype=tl.uint32)
     first_owned_token = token_base + rank * v371__JIT_V014_ROUTING_WARPS
     remaining_owned_tokens = tl.maximum(tokens - first_owned_token, 0)
     active_owner_rounds = tl.minimum(
@@ -144,72 +137,10 @@ def v371__v014_route_packed_runtime_owner_masked(
         valid_token = global_token < tokens
         safe_token = tl.where(valid_token, global_token, token_base)
         score_row = safe_token * v371__JIT_EXPERTS
-        s00, s01, s02, s03, permutation0 = cluster8_common__load_ranked_wave(
-            logits_ptr, score_row, lane, 0
+        selected_for_lane, selected_logit = warp_bf16_topk(
+            logits_ptr + score_row, lane, v371__JIT_EXPERTS, v371__JIT_TOPK
         )
-        s10, s11, s12, s13, permutation1 = cluster8_common__load_ranked_wave(
-            logits_ptr, score_row, lane, 128
-        )
-        s20, s21, s22, s23, permutation2 = cluster8_common__load_ranked_wave(
-            logits_ptr, score_row, lane, 256
-        )
-        s30, s31, s32, s33, permutation3 = cluster8_common__load_ranked_wave(
-            logits_ptr, score_row, lane, 384
-        )
-        packed_cursors = tl.zeros((128,), dtype=tl.uint32)
-        selected_for_lane = tl.zeros((128,), dtype=tl.int32)
-        lane_expert_base = lane_u32 * 4
-        for output_idx in tl.static_range(0, v371__JIT_TOPK):
-            cursor0 = packed_cursors & 7
-            cursor1 = packed_cursors >> 3 & 7
-            cursor2 = packed_cursors >> 6 & 7
-            cursor3 = packed_cursors >> 9 & 7
-            head0 = v166__sorted_head(cursor0, s00, s01, s02, s03)
-            head1 = v166__sorted_head(cursor1, s10, s11, s12, s13)
-            head2 = v166__sorted_head(cursor2, s20, s21, s22, s23)
-            head3 = v166__sorted_head(cursor3, s30, s31, s32, s33)
-            offset0 = permutation0 >> cursor0 * 2 & 3
-            offset1 = permutation1 >> cursor1 * 2 & 3
-            offset2 = permutation2 >> cursor2 * 2 & 3
-            offset3 = permutation3 >> cursor3 * 2 & 3
-            expert0 = lane_expert_base + offset0
-            expert1 = lane_expert_base + offset1 + 128
-            expert2 = lane_expert_base + offset2 + 256
-            expert3 = lane_expert_base + offset3 + 384
-            take1 = head1 > head0
-            local_score = tl.where(take1, head1, head0)
-            local_expert = tl.where(take1, expert1, expert0)
-            local_wave = tl.where(take1, 1, 0).to(tl.uint32)
-            take2 = head2 > local_score
-            local_score = tl.where(take2, head2, local_score)
-            local_expert = tl.where(take2, expert2, local_expert)
-            local_wave = tl.where(take2, 2, local_wave).to(tl.uint32)
-            take3 = head3 > local_score
-            local_score = tl.where(take3, head3, local_score)
-            local_expert = tl.where(take3, expert3, local_expert)
-            local_wave = tl.where(take3, 3, local_wave).to(tl.uint32)
-            local_key = routing__ordered_score_key(local_score).to(tl.uint32)
-            best_key = routing__warp_max_u32(local_key)
-            best_expert = routing__warp_min_u32(
-                tl.where(local_key == best_key, local_expert, invalid_expert)
-            )
-            owns_best = local_expert == best_expert
-            packed_cursors += tl.where(
-                owns_best, one << local_wave * 3, tl.zeros((128,), dtype=tl.uint32)
-            )
-            selected_for_lane = tl.where(
-                lane == output_idx, best_expert.to(tl.int32), selected_for_lane
-            )
         valid_output = lane < v371__JIT_TOPK
-        selected_expert = tl.where(valid_output, selected_for_lane, 0)
-        selected_logit = tl.load(
-            logits_ptr + score_row + selected_expert,
-            mask=valid_output,
-            other=-float("inf"),
-        ).to(tl.float32)
-        selected_logit = tl.where(
-            selected_logit == selected_logit, selected_logit, -float("inf")
-        )
         top1 = routing__warp_broadcast_f32(
             selected_logit, tl.zeros((128,), dtype=tl.uint32)
         )
@@ -246,7 +177,7 @@ def v371__v014_math_and_route_role(
     rank,
     tokens: tl.constexpr,
 ):
-    """Retain the v014 B128/E64 producer and 32-warp cluster router."""
+    """Retain the v014 B128/E64 producer and share routing with the loader."""
     accumulator = tl.zeros(
         (v371__JIT_EXPERTS_PER_CTA, v371__JIT_BLOCK_TOKENS), dtype=tl.float32
     )
@@ -265,7 +196,7 @@ def v371__v014_math_and_route_role(
     reader.release(v371__JIT_NUM_K_TILES - 1)
     token = token_base + tl.arange(0, v371__JIT_BLOCK_TOKENS)[:, None]
     expert = expert_base + tl.arange(0, v371__JIT_EXPERTS_PER_CTA)[None, :]
-    bounded = tl.trans(accumulator).to(tl.bfloat16).to(tl.float32)
+    bounded = tl.trans(accumulator).to(tl.bfloat16)
     tl.store(
         logits_ptr + token * v371__JIT_EXPERTS + expert, bounded, mask=token < tokens
     )
@@ -321,6 +252,11 @@ def v371__fused_qwen_h4096_b128_e64_v014_cluster8_kernel(
                     expert_base,
                     token_base,
                     v371__JIT_BLOCK_TOKENS,
+                    logits_ptr,
+                    topk_indices_ptr,
+                    topk_weights_ptr,
+                    rank,
+                    tokens,
                 ),
             ),
             (

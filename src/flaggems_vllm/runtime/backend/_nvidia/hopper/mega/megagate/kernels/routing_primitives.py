@@ -112,3 +112,37 @@ def warp_broadcast_f32(value, source_lane):
         is_pure=True,
         pack=1,
     )
+
+
+@triton.jit
+def warp_bf16_topk(row_ptr, lane, EXPERTS: tl.constexpr, TOPK: tl.constexpr):
+    """Rank a row by BF16 logit, breaking ties in favor of smaller IDs."""
+    tl.static_assert(EXPERTS % 32 == 0 and EXPERTS <= 65536)
+    tl.static_assert(TOPK > 0 and TOPK <= 32)
+    # BF16 scores occupy the high half of an ordered FP32 key. The low
+    # half holds an inverted expert ID, so a single unsigned max is stable.
+    keys = ()
+    for i in tl.static_range(EXPERTS // 32):
+        expert = lane + i * 32
+        score = tl.load(row_ptr + expert).to(tl.bfloat16).to(tl.float32)
+        rank = ordered_score_key(score).to(tl.uint32)
+        key = (rank & 0xFFFF0000) | (0xFFFF - expert).to(tl.uint32)
+        keys += (key.to(tl.uint32),)
+
+    selected = tl.full(lane.shape, 0, tl.uint32)
+    for output in tl.static_range(TOPK):
+        local = keys[0]
+        for i in tl.static_range(1, EXPERTS // 32):
+            local = tl.maximum(local, keys[i])
+        winner = warp_max_u32(local)
+        selected = tl.where(lane == output, winner, selected).to(tl.uint32)
+        # Zero is below the key for -inf, including masked NaNs.
+        remaining = ()
+        for i in tl.static_range(EXPERTS // 32):
+            remaining += (tl.where(keys[i] == winner, 0, keys[i]).to(tl.uint32),)
+        keys = remaining
+
+    index = (0xFFFF - (selected & 0xFFFF)).to(tl.int32)
+    bits = tl.where((selected & 0x80000000) != 0, selected ^ 0x80000000, ~selected)
+    score = (bits & 0xFFFF0000).to(tl.uint32).to(tl.float32, bitcast=True)
+    return index, score

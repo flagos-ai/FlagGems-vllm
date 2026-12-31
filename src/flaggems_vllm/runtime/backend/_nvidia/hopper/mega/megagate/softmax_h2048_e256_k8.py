@@ -21,7 +21,7 @@ required by FlagGems operator-mode benchmarking: JIT compilation is done by
 current X and weight storage, allocates fresh semantic outputs, and submits
 exactly one fused kernel on the current CUDA stream.
 
-Internal logits, tickets, candidate lists, and compiler global scratch are
+Internal BF16 logits, tickets, and compiler global scratch are
 owned per device, stream, and exact T.  The v364 lowering's global scratch is
 preallocated per stream and passed to an unbound low-level runner, avoiding
 both fixed user tensor addresses and a hot-path allocator round trip.  There
@@ -105,7 +105,6 @@ class _CompiledLeaf:
 class _Workspace:
     logits: torch.Tensor
     state: torch.Tensor | None
-    candidate_scratch: torch.Tensor | None
     global_scratch: torch.Tensor | None = None
     x_descriptor_entries: dict[
         int, tuple[tuple[int, tuple[int, ...], tuple[int, ...]], Any]
@@ -151,6 +150,11 @@ def _compiled_abi_arg_names(compiled: Any) -> tuple[str, ...]:
     return names
 
 
+def _small_token_block(tokens: int) -> int:
+    """Use compact cluster tiles for the four shortest v366 inputs."""
+    return 32 if tokens <= 1352 else 128
+
+
 class MegaGateContext(HostContext[_CompiledLeaf, _Workspace]):
     """Exact compiled leaves plus per-device/per-stream internal storage."""
 
@@ -172,30 +176,21 @@ class MegaGateContext(HostContext[_CompiledLeaf, _Workspace]):
         if family == "v364":
             block_tokens = 80
             state_dtype = torch.int32
-            candidate_shape = (tokens, 2, 32)
         elif family == "v365":
             block_tokens = 128
             state_dtype = torch.int64
-            candidate_shape = (tokens, 4, 16)
         elif family == "v366":
-            block_tokens = 128
+            block_tokens = _small_token_block(tokens)
             state_dtype = torch.int64
-            candidate_shape = None
         else:
             block_tokens = 128
             state_dtype = None
-            candidate_shape = None
         token_tiles = (tokens + block_tokens - 1) // block_tokens
         return _Workspace(
-            logits=torch.empty((tokens, EXPERTS), device=device, dtype=torch.float32),
+            logits=torch.empty((tokens, EXPERTS), device=device, dtype=torch.bfloat16),
             state=(
                 torch.zeros((token_tiles, 16), device=device, dtype=state_dtype)
                 if state_dtype is not None
-                else None
-            ),
-            candidate_scratch=(
-                torch.empty(candidate_shape, device=device, dtype=torch.float32)
-                if candidate_shape is not None
                 else None
             ),
         )
@@ -345,7 +340,7 @@ class MegaGateContext(HostContext[_CompiledLeaf, _Workspace]):
 
             if family == "v366":
                 weight_block = module.EXPERTS_PER_CTA
-                x_blocks = (module.BLOCK_TOKENS,)
+                x_blocks = (_small_token_block(tokens),)
                 weight_desc = self._weight_desc(
                     gate_weight,
                     block_experts=weight_block,
@@ -360,7 +355,7 @@ class MegaGateContext(HostContext[_CompiledLeaf, _Workspace]):
                 state = workspace.state
                 if state is None:
                     raise RuntimeError("v366 workspace has no ticket state")
-                token_tiles = (tokens + module.BLOCK_TOKENS - 1) // module.BLOCK_TOKENS
+                token_tiles = (tokens + x_blocks[0] - 1) // x_blocks[0]
                 grid = (token_tiles,)
                 kernel = (
                     module._fused_qwen_h2048_v014c_direct_kernel
@@ -397,15 +392,14 @@ class MegaGateContext(HostContext[_CompiledLeaf, _Workspace]):
                     tokens=tokens,
                     block_tokens=x_blocks[0],
                 )
-                if workspace.state is None or workspace.candidate_scratch is None:
+                if workspace.state is None:
                     raise RuntimeError("v365 workspace is incomplete")
                 token_tiles = (tokens + module.BLOCK_TOKENS - 1) // module.BLOCK_TOKENS
                 grid = (token_tiles * module.LOGICAL_EXPERT_CTAS,)
-                compiled = module._fused_qwen_h2048_v018_v036_single_list_kernel.warmup(
+                compiled = module._fused_qwen_h2048_b128_e64_clusterless_kernel.warmup(
                     weight_desc,
                     x_desc,
                     workspace.logits,
-                    workspace.candidate_scratch,
                     workspace.state,
                     topk_indices,
                     topk_weights,
@@ -415,7 +409,7 @@ class MegaGateContext(HostContext[_CompiledLeaf, _Workspace]):
                     num_warps=4,
                     maxnreg=module.KERNEL_MAXNREG,
                 )
-                expected_argument_count = 8
+                expected_argument_count = 7
             elif family == "v364":
                 weight_block = module.EXPERTS_PER_CTA
                 x_blocks = ()
@@ -424,7 +418,7 @@ class MegaGateContext(HostContext[_CompiledLeaf, _Workspace]):
                     block_experts=weight_block,
                     device_index=device_index,
                 )
-                if workspace.state is None or workspace.candidate_scratch is None:
+                if workspace.state is None:
                     raise RuntimeError("v364 workspace is incomplete")
                 token_tiles = (tokens + module.BLOCK_TOKENS - 1) // module.BLOCK_TOKENS
                 grid = (token_tiles * module.LOGICAL_EXPERT_CTAS,)
@@ -432,7 +426,6 @@ class MegaGateContext(HostContext[_CompiledLeaf, _Workspace]):
                     weight_desc,
                     x,
                     workspace.logits,
-                    workspace.candidate_scratch,
                     workspace.state,
                     topk_indices,
                     topk_weights,
@@ -442,7 +435,7 @@ class MegaGateContext(HostContext[_CompiledLeaf, _Workspace]):
                     num_warps=4,
                     maxnreg=module.KERNEL_MAXNREG,
                 )
-                expected_argument_count = 8
+                expected_argument_count = 7
             elif family == "v363":
                 weight_block = module.EXPERTS
                 block_tokens = module.TOKEN_TO_BLOCK[tokens]
@@ -623,7 +616,7 @@ class MegaGateContext(HostContext[_CompiledLeaf, _Workspace]):
                 tokens,
             )
         elif leaf.family == "v365":
-            if workspace.state is None or workspace.candidate_scratch is None:
+            if workspace.state is None:
                 raise RuntimeError("v365 workspace is incomplete")
             x_desc = self._x_desc(
                 workspace,
@@ -635,20 +628,18 @@ class MegaGateContext(HostContext[_CompiledLeaf, _Workspace]):
                 weight_desc,
                 x_desc,
                 workspace.logits,
-                workspace.candidate_scratch,
                 workspace.state,
                 topk_indices,
                 topk_weights,
                 tokens,
             )
         elif leaf.family == "v364":
-            if workspace.state is None or workspace.candidate_scratch is None:
+            if workspace.state is None:
                 raise RuntimeError("v364 workspace is incomplete")
             launch_args = (
                 weight_desc,
                 x,
                 workspace.logits,
-                workspace.candidate_scratch,
                 workspace.state,
                 topk_indices,
                 topk_weights,
