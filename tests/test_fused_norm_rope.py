@@ -48,6 +48,38 @@ try:
 except Exception:  # pragma: no cover - vLLM without DeepSeek-V3.2 kernels
     vllm_fused_norm_rope = None
 
+
+def _triton_accepts_launch_pdl() -> bool:
+    """Whether the active Triton backend exposes ``launch_pdl`` as an option."""
+    try:
+        from triton.compiler import make_backend
+        from triton.runtime import driver
+
+        options = make_backend(driver.active.get_current_target()).parse_options({})
+    except Exception:
+        return False
+    return hasattr(options, "launch_pdl")
+
+
+@pytest.fixture
+def _vllm_reference_without_pdl(monkeypatch):
+    """Keep vLLM's reference launchable where Triton rejects ``launch_pdl``.
+
+    vLLM 0.32 launches the fused kernel with ``launch_pdl=True`` whenever its
+    platform reports PDL support, but a Triton backend that does not model PDL
+    (MetaX's FlagTree ``MACAOptions``) rejects the kwarg in
+    ``JITFunction._pack_args`` before the kernel is built. Dropping the hint
+    only disables programmatic dependent launch; the values are unchanged.
+    """
+    if _triton_accepts_launch_pdl():
+        return
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(
+        current_platform, "is_arch_support_pdl", lambda *args, **kwargs: False
+    )
+
+
 _HYGON_MODULE = "flaggems_vllm.runtime.backend._hygon.ops.fused_norm_rope"
 
 
@@ -850,7 +882,9 @@ def test_fused_norm_rope_empty_and_unsupported():
 @pytest.mark.parametrize("num_tokens", [1, 17] if QUICK_MODE else [1, 17, 512])
 @pytest.mark.parametrize("mla_dtype", ["bfloat16", "fp8"])
 @pytest.mark.parametrize("index_interleave", [True, False])
-def test_fused_norm_rope_matches_vllm(num_tokens, mla_dtype, index_interleave, cfg):
+def test_fused_norm_rope_matches_vllm(
+    num_tokens, mla_dtype, index_interleave, cfg, _vllm_reference_without_pdl
+):
     gems_case = _build_case(
         cfg, num_tokens, mla_dtype=mla_dtype, index_interleave=index_interleave
     )
