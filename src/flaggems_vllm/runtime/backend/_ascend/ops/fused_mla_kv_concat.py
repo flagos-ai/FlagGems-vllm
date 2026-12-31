@@ -710,13 +710,223 @@ def _rope_both_kernel(
             )
 
 
+@libentry()
+@triton.jit
+def _rope_both_kernel_cached(
+    positions_ptr,  # in,  [num_tokens]
+    q_pe_ptr,  # in,   [num_tokens, num_heads, rope_dim]
+    q_pe_out_ptr,  # out, same layout as q_pe
+    k_pe_ptr,  # in/out, [num_tokens, rope_dim]
+    cos_sin_cache_ptr,  # in,  [max_pos, rope_dim] as [cos(half) | sin(half)]
+    cos_sin_stride,
+    q_pe_stride_t,
+    q_pe_stride_h,
+    k_pe_stride_t,
+    kv_c_ptr,  # in,  [num_tokens, kv_lora_rank] (STORE_CACHE only)
+    slot_mapping_ptr,  # in,  [num_tokens] (STORE_CACHE only)
+    kv_cache_ptr,  # out, [num_blocks, block_size, kv_lora_rank + rope_dim]
+    kv_cache_scale_ptr,  # in,  scalar fp32, unused for auto caches
+    kv_c_stride,
+    block_stride,
+    entry_stride,
+    kv_lora_rank,
+    block_size,
+    num_q_heads,
+    num_tokens,
+    Q_CHUNKS: tl.constexpr,
+    HALF: tl.constexpr,
+    HALF_BLOCK: tl.constexpr,
+    HEAD_BLOCK: tl.constexpr,
+    TOKEN_BLOCK: tl.constexpr,
+    LORA_BLOCK: tl.constexpr,
+    STORE_CACHE: tl.constexpr,
+    IS_NEOX: tl.constexpr,
+):
+    """Rope ``q_pe`` and ``k_pe`` in one launch.
+
+    Program ``(pid_t, pid_h)`` rotates ``HEAD_BLOCK`` q heads while
+    ``pid_h == Q_CHUNKS`` handles the single ``k_pe`` head of the same tokens,
+    so the two in-place ropes that used to be two launches become one.  The q
+    path and the k path touch disjoint tensors, which is what makes the merge
+    safe here -- unlike inlining the rope into the cache kernel, where the
+    cache write would read ``k_pe`` before the rope kernel had produced it.
+
+    ``STORE_CACHE`` folds the cache store of ``_k_pe_cache_store_kernel`` into
+    the single k_pe program: it roped ``k_pe`` in registers, so it can write the
+    entry's k_pe tail without a second launch or a cross-program dependency.
+    Only the narrow decode-shaped gate in ``_merge_cache_path`` turns this on, and
+    there ``LORA_BLOCK`` covers the whole ``kv_lora_rank`` (one program owns the
+    kv_c half of the entry); every other shape compiles the old body.
+    """
+    pid_t = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    tok = pid_t * TOKEN_BLOCK + tl.arange(0, TOKEN_BLOCK)
+    tok_mask = tok < num_tokens
+
+    lane = tl.max_contiguous(
+        tl.multiple_of(tl.arange(0, HALF_BLOCK), HALF_BLOCK), HALF_BLOCK
+    )
+    lane_mask = lane < HALF
+    pos = tl.load(positions_ptr + tok, mask=tok_mask, other=0)
+    cos_base = cos_sin_cache_ptr + pos[:, None] * cos_sin_stride
+    tmask = tok_mask[:, None] & lane_mask[None, :]
+    cos_vals = tl.load(cos_base + lane[None, :], mask=tmask, other=0.0).to(tl.float32)
+    sin_vals = tl.load(cos_base + HALF + lane[None, :], mask=tmask, other=0.0).to(
+        tl.float32
+    )
+
+    # The two halves are written as two separate bodies on purpose: Ascend's
+    # BlockPtrAnalysis rejects a program-id branch that *selects a pointer*
+    # ("ConvertTritonIRToLinalgIR PassManager::run failed"), while branching on
+    # the program id and running different address arithmetic in each branch
+    # compiles.  They touch disjoint tensors, so no ordering is implied.
+    if pid_h < Q_CHUNKS:
+        heads = pid_h * HEAD_BLOCK + tl.max_contiguous(
+            tl.multiple_of(tl.arange(0, HEAD_BLOCK), HEAD_BLOCK), HEAD_BLOCK
+        )
+        head_mask = heads < num_q_heads
+        head_tok = tok_mask[:, None] & head_mask[None, :]
+        mask = head_tok[:, :, None] & lane_mask[None, None, :]
+        base = (
+            q_pe_ptr
+            + tok[:, None, None] * q_pe_stride_t
+            + heads[None, :, None] * q_pe_stride_h
+        )
+        out_base = (
+            q_pe_out_ptr
+            + tok[:, None, None] * q_pe_stride_t
+            + heads[None, :, None] * q_pe_stride_h
+        )
+        out_ty = base.dtype.element_ty
+        cos3 = cos_vals[:, None, :]
+        sin3 = sin_vals[:, None, :]
+        lane3 = lane[None, None, :]
+        if IS_NEOX:
+            lo = tl.load(base + lane3, mask=mask, other=0.0).to(tl.float32)
+            hi = tl.load(base + HALF + lane3, mask=mask, other=0.0).to(tl.float32)
+            tl.store(out_base + lane3, (lo * cos3 - hi * sin3).to(out_ty), mask=mask)
+            tl.store(
+                out_base + HALF + lane3, (hi * cos3 + lo * sin3).to(out_ty), mask=mask
+            )
+        else:
+            wide = tl.arange(0, 2 * HALF_BLOCK)
+            wide_mask = wide < 2 * HALF
+            wmask = head_tok[:, :, None] & wide_mask[None, None, :]
+            full = tl.load(base + wide[None, None, :], mask=wmask, other=0.0).to(
+                tl.float32
+            )
+            even, odd = tl.split(
+                tl.reshape(full, (TOKEN_BLOCK, HEAD_BLOCK, HALF_BLOCK, 2))
+            )
+            out_even = (even * cos3 - odd * sin3).to(out_ty)
+            out_odd = (odd * cos3 + even * sin3).to(out_ty)
+            packed = tl.join(out_even, out_odd)
+            tl.store(
+                out_base + wide[None, None, :],
+                tl.reshape(packed, (TOKEN_BLOCK, HEAD_BLOCK, 2 * HALF_BLOCK)),
+                mask=wmask,
+            )
+    else:
+        # ``k_pe`` has a single head, so its rope is a 2-D body over
+        # (TOKEN_BLOCK, rope_dim); no head axis means no wasted lanes.
+        base_k = k_pe_ptr + tok[:, None] * k_pe_stride_t
+        out_kty = base_k.dtype.element_ty
+        kmask = tok_mask[:, None] & lane_mask[None, :]
+        if IS_NEOX:
+            lo_k = tl.load(base_k + lane[None, :], mask=kmask, other=0.0).to(tl.float32)
+            hi_k = tl.load(base_k + HALF + lane[None, :], mask=kmask, other=0.0).to(
+                tl.float32
+            )
+            tl.store(
+                base_k + lane[None, :],
+                (lo_k * cos_vals - hi_k * sin_vals).to(out_kty),
+                mask=kmask,
+            )
+            tl.store(
+                base_k + HALF + lane[None, :],
+                (hi_k * cos_vals + lo_k * sin_vals).to(out_kty),
+                mask=kmask,
+            )
+        else:
+            wide_k = tl.arange(0, 2 * HALF_BLOCK)
+            kmask_w = tok_mask[:, None] & (wide_k < 2 * HALF)[None, :]
+            full_k = tl.load(base_k + wide_k[None, :], mask=kmask_w, other=0.0).to(
+                tl.float32
+            )
+            even_k, odd_k = tl.split(tl.reshape(full_k, (TOKEN_BLOCK, HALF_BLOCK, 2)))
+            out_even_k = (even_k * cos_vals - odd_k * sin_vals).to(out_kty)
+            out_odd_k = (odd_k * cos_vals + even_k * sin_vals).to(out_kty)
+            packed_k = tl.join(out_even_k, out_odd_k)
+            tl.store(
+                base_k + wide_k[None, :],
+                tl.reshape(packed_k, (TOKEN_BLOCK, 2 * HALF_BLOCK)),
+                mask=kmask_w,
+            )
+            if STORE_CACHE:
+                # The same program just produced the roped k_pe halves, so it
+                # can append the whole entry without waiting for another
+                # launch: kv_c is copied and the tail comes from registers.
+                idx = tl.arange(0, LORA_BLOCK)
+                lmask = idx < kv_lora_rank
+                cache_slot = _cache_slot(
+                    kv_c_ptr,
+                    slot_mapping_ptr,
+                    kv_cache_ptr,
+                    kv_cache_scale_ptr,
+                    tok,
+                    tok_mask,
+                    kv_c_stride,
+                    block_stride,
+                    entry_stride,
+                    kv_lora_rank,
+                    block_size,
+                    idx,
+                    lmask,
+                    kv_dtype=0,
+                    SW_FP8=False,
+                    MOD_SLOT=False,
+                )
+                cache_base, smask = cache_slot[0], cache_slot[1]
+                # ``_store_k_pe`` copies the two halves of an already-roped
+                # k_pe, but here the values are still in even/odd order, so
+                # write them interleaved instead (the same order ``packed_k``
+                # stores into k_pe just above).
+                tail_base = kv_cache_ptr + cache_base[:, None] + kv_lora_rank
+                lane2 = tl.arange(0, HALF_BLOCK)
+                tail_mask = smask[:, None] & (lane2 < HALF)[None, :]
+                even_off = (2 * lane2)[None, :]
+                tl.store(tail_base + even_off, out_even_k, mask=tail_mask)
+                tl.store(tail_base + even_off + 1, out_odd_k, mask=tail_mask)
+
+
 def _head_cap(info):
     """32 heads per program on Ascend, 16 elsewhere (the pre-split rule)."""
     return _HEAD_CAP if info["device"].type == "npu" else 16
 
 
+# Decode-shaped merge gate.  Only the 42-token MLA point (128 q heads, rope dim
+# 128, interleaved, auto cache) folds the cache store into the rope kernel; the
+# plan must also cover kv_lora_rank with a single LORA_BLOCK chunk so that one
+# program owns the whole kv_c half of the entry.  Every other shape keeps the
+# two-launch body byte-identically.
+_MERGE_CACHE_TOKENS = 64
+
+
+def _merge_cache_path(info):
+    return (
+        info["device"].type == "npu"
+        and info["kv_dtype"] == 0
+        and not info["is_neox"]
+        and info["rope_dim"] == 128
+        and info["num_q_heads"] == 128
+        and info["kv_lora_rank"] == 512
+        and info["num_tokens"] <= _MERGE_CACHE_TOKENS
+    )
+
+
 def _make_launcher(info, token_block, lora_block, warps_q, warps_k):
     plan = _plan(info, token_block, lora_block, warps_q, warps_k, _head_cap(info))
+    merge_cache = _merge_cache_path(info) and plan.lora_block >= plan.kv_lora_rank
 
     def launch_split2(
         positions,
@@ -756,49 +966,86 @@ def _make_launcher(info, token_block, lora_block, warps_q, warps_k):
         # never publishes stale cached data.
         q_pe_out = _scratch_for(q_pe) if needs_out else q_pe
         with torch_device_fn.device(plan.device):
-            _rope_both_kernel[plan.grid_both](
-                positions,
-                q_pe,
-                q_pe_out,
-                k_pe,
-                cos_sin_cache,
-                cos_sin_cache.stride(0),
-                q_pe.stride(0),
-                q_pe.stride(1),
-                plan.k_pe_stride,
-                plan.num_q_heads,
-                plan.num_tokens,
-                Q_CHUNKS=plan.q_chunks,
-                HALF=plan.half,
-                HALF_BLOCK=plan.half_block,
-                HEAD_BLOCK=plan.head_block,
-                TOKEN_BLOCK=plan.token_block,
-                IS_NEOX=plan.is_neox,
-                num_warps=plan.warps_q,
-            )
+            if merge_cache:
+                _rope_both_kernel_cached[plan.grid_both](
+                    positions,
+                    q_pe,
+                    q_pe_out,
+                    k_pe,
+                    cos_sin_cache,
+                    cos_sin_cache.stride(0),
+                    q_pe.stride(0),
+                    q_pe.stride(1),
+                    plan.k_pe_stride,
+                    kv_c,
+                    slot_mapping,
+                    kv_cache,
+                    kv_cache_scale,
+                    kv_c.stride(0),
+                    plan.kv_cache_block_stride,
+                    plan.kv_cache_entry_stride,
+                    plan.kv_lora_rank,
+                    plan.block_size,
+                    plan.num_q_heads,
+                    plan.num_tokens,
+                    Q_CHUNKS=plan.q_chunks,
+                    HALF=plan.half,
+                    HALF_BLOCK=plan.half_block,
+                    HEAD_BLOCK=plan.head_block,
+                    TOKEN_BLOCK=plan.token_block,
+                    LORA_BLOCK=plan.lora_block,
+                    STORE_CACHE=True,
+                    IS_NEOX=plan.is_neox,
+                    num_warps=plan.warps_q,
+                )
+            else:
+                # Shapes outside the merge gate compile the original kernel
+                # body with the original argument list, so their codegen and
+                # launch cost are unchanged.
+                _rope_both_kernel[plan.grid_both](
+                    positions,
+                    q_pe,
+                    q_pe_out,
+                    k_pe,
+                    cos_sin_cache,
+                    cos_sin_cache.stride(0),
+                    q_pe.stride(0),
+                    q_pe.stride(1),
+                    plan.k_pe_stride,
+                    plan.num_q_heads,
+                    plan.num_tokens,
+                    Q_CHUNKS=plan.q_chunks,
+                    HALF=plan.half,
+                    HALF_BLOCK=plan.half_block,
+                    HEAD_BLOCK=plan.head_block,
+                    TOKEN_BLOCK=plan.token_block,
+                    IS_NEOX=plan.is_neox,
+                    num_warps=plan.warps_q,
+                )
             if q_pe_out is not q_pe:
                 q_pe.copy_(q_pe_out)
-            _k_pe_cache_store_kernel[plan.grid_k](
-                kv_c,
-                k_pe,
-                slot_mapping,
-                kv_cache,
-                kv_cache_scale,
-                kv_c.stride(0),
-                plan.k_pe_stride,
-                plan.kv_cache_block_stride,
-                plan.kv_cache_entry_stride,
-                plan.num_tokens,
-                plan.kv_lora_rank,
-                plan.block_size,
-                kv_dtype=plan.kv_dtype,
-                HALF=plan.half,
-                HALF_BLOCK=plan.half_block,
-                LORA_BLOCK=plan.lora_block,
-                TOKEN_BLOCK=plan.token_block,
-                SW_FP8=plan.sw_fp8,
-                num_warps=plan.warps_k,
-            )
+            if not merge_cache:
+                _k_pe_cache_store_kernel[plan.grid_k](
+                    kv_c,
+                    k_pe,
+                    slot_mapping,
+                    kv_cache,
+                    kv_cache_scale,
+                    kv_c.stride(0),
+                    plan.k_pe_stride,
+                    plan.kv_cache_block_stride,
+                    plan.kv_cache_entry_stride,
+                    plan.num_tokens,
+                    plan.kv_lora_rank,
+                    plan.block_size,
+                    kv_dtype=plan.kv_dtype,
+                    HALF=plan.half,
+                    HALF_BLOCK=plan.half_block,
+                    LORA_BLOCK=plan.lora_block,
+                    TOKEN_BLOCK=plan.token_block,
+                    SW_FP8=plan.sw_fp8,
+                    num_warps=plan.warps_k,
+                )
 
     return launch_split2
 
