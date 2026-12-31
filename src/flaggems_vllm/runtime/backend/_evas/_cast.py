@@ -139,6 +139,27 @@ def _cast_tensor_impl(source, dtype, *, ignore_index=None):
         torch.int64,
     }:
         raise NotImplementedError("EVAS int64 casts support int32 conversion only")
+    if (
+        not getattr(_cast_tensor_impl, "_warned_int64_to_i32", False)
+        and source.dtype == torch.int64
+        and dtype == torch.int32
+    ):
+        _cast_tensor_impl._warned_int64_to_i32 = True
+        import logging
+
+        banner = "=" * 88
+        logging.getLogger("flaggems_vllm.runtime.backend._evas._cast").warning(
+            "\n".join(
+                [
+                    banner,
+                    "WARNING [EVAS] int64 input detected: casting torch.int64 -> torch.int32",
+                    "  - EVAS kernels recommend int32 metadata inputs.",
+                    "  - Values must fit in signed int32; out-of-range values will be truncated.",
+                    "  - Pass int32 tensors to avoid this extra cast.",
+                    banner,
+                ]
+            )
+        )
     if source.ndim == 0:
         affinity = source.die_affinity()
         with torch_device_fn.device(source.device), die_affinity(affinity):

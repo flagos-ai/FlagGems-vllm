@@ -593,6 +593,19 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '0.2'
+- id: compute_prefill_metadata
+  description: Compute sliding-window gather lengths for DeepSeek V4 prefill requests on EVAS.
+  for:
+  - compute_prefill_metadata
+  labels:
+  - fused
+  - Attention
+  - vLLM
+  - DeepSeekV4
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '0.4.0'
 - id: compute_slot_mappings
   description: 'Parallel slot-mapping computation for paged KV caches with Context
     Parallelism interleaving and trailing pad fill. Includes an Ascend 2D block

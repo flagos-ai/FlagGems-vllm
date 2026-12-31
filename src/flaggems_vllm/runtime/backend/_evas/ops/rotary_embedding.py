@@ -20,6 +20,10 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from flag_gems.runtime.backend._evas.utils.double_die import (
+    is_double_die_enabled,
+    is_stream_capturing,
+)
 from flag_gems.runtime.backend._evas.utils.entry import libentry
 from flag_gems.runtime.backend._evas.utils.readonly_data import prepare_shared_readonly
 
@@ -66,11 +70,18 @@ def _rotary_body(
     HAS_POSITIONS: tl.constexpr,
     ROTARY_INTERLEAVED: tl.constexpr,
     HEADS_PER_PROG: tl.constexpr = 1,
+    WRAP_POSITION: tl.constexpr = True,
 ):
     if HAS_POSITIONS:
         position = tl.load(pos_ptr + token * pos_stride)
-    else:
+    elif WRAP_POSITION:
         position = global_token % seq_len
+    else:
+        # One sequence per launch: token < seq_len, so the modulo is the
+        # identity. Dropping it keeps the index affine, which is what lets
+        # the launcher hand each die a local window instead of staging
+        # every input across the die link.
+        position = global_token
     tl.device_assert(position < MAX_POSITIONS, "position id out of bound")
 
     HALF_DIM: tl.constexpr = HEAD_DIM // 2
@@ -208,6 +219,7 @@ def _apply_rotary_pos_emb_kernel(
     HAS_POSITIONS: tl.constexpr,
     ROTARY_INTERLEAVED: tl.constexpr,
     HEADS_PER_PROG: tl.constexpr = 1,
+    WRAP_POSITION: tl.constexpr = True,
 ):
     head = tl.program_id(0)
     token = tl.program_id(1)
@@ -246,7 +258,16 @@ def _apply_rotary_pos_emb_kernel(
         HAS_POSITIONS,
         ROTARY_INTERLEAVED,
         HEADS_PER_PROG,
+        WRAP_POSITION,
     )
+
+
+def _split_flat_tokens(x: torch.Tensor, flat: torch.Tensor) -> torch.Tensor:
+    # Flattening [1, S, H, D] preserves the batch split on die 0. A native
+    # [S, H, D] split lets the launcher borrow both dies' token windows.
+    if x.split_dim() == 0 and x.is_contiguous() and not flat.is_contiguous():
+        return torch.ops.lpu.clone_with_split_dim(flat, split_dim=0)
+    return flat
 
 
 def apply_rotary_pos_emb(
@@ -285,8 +306,26 @@ def apply_rotary_pos_emb(
 
     q_flat = q.reshape(-1, *q.shape[-2:])
     k_flat = k.reshape(-1, *k.shape[-2:])
+    # Allocate before resharding so empty_like preserves the caller's layout.
     oq = q_flat if inplace else torch.empty_like(q_flat)
     ok = k_flat if inplace else torch.empty_like(k_flat)
+
+    max_heads = max(q.shape[-2], k.shape[-2])
+    all_heads = max_heads >= 8 and q_flat.shape[0] >= 32
+    if (
+        all_heads
+        and not inplace
+        and not rotary_interleaved
+        and position_ids is None
+        and q.shape[0] == 1
+        and q.shape[-1] == 128
+        and q.dtype == k.dtype == torch.bfloat16
+        and is_double_die_enabled()
+        and not is_stream_capturing(q.device)
+    ):
+        q_flat = _split_flat_tokens(q, q_flat)
+        k_flat = _split_flat_tokens(k, k_flat)
+
     positions = position_ids.reshape(-1) if position_ids is not None else q_flat
     head_dim = q.shape[-1]
     strides = (
@@ -299,8 +338,11 @@ def apply_rotary_pos_emb(
         sin.stride(0),
     )
     if q_flat.shape[0]:
-        max_heads = max(q.shape[-2], k.shape[-2])
-        heads_per_prog = 8 if (max_heads >= 8 and q_flat.shape[0] >= 32) else 1
+        # One program covers every head, so the grid collapses to
+        # (1, tokens): all programs become identical, and the auto
+        # dual-die PID stride (cluster * 4 + evamind) can no longer
+        # pin the k-bearing head block onto EVAMIND0.
+        heads_per_prog = max_heads if all_heads else 1
         with torch_device_fn.device(q.device):
             _apply_rotary_pos_emb_kernel[
                 (triton.cdiv(max_heads, heads_per_prog), q_flat.shape[0])
@@ -322,6 +364,7 @@ def apply_rotary_pos_emb(
                 HAS_POSITIONS=position_ids is not None,
                 ROTARY_INTERLEAVED=rotary_interleaved,
                 HEADS_PER_PROG=heads_per_prog,
+                WRAP_POSITION=(q_flat.shape[0] != seq_len),
             )
     if inplace:
         # Flattening an incompatible token layout may require a temporary.
