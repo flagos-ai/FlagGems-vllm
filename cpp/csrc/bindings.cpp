@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#ifdef FGV_WITH_WRAPPERS
+#include "dispatch.h"
+#endif
 #include <flag_gems/backend_utils.h>
 #include <torch/extension.h>
 #include <triton_jit/triton_jit_function.h>
@@ -92,6 +95,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     throw pybind11::import_error("FlagGems-vllm extension and Torch C++ ABI mismatch");
   }
   m.attr("cxx11_abi") = abi;
+#endif
+#ifdef FGV_WITH_WRAPPERS
+  fgv::bind_ops(m);
 #endif
   m.def("_jit_script_dir", [] { return triton_jit::get_script_dir().string(); });
   m.def("_current_stream", &current_stream, pybind11::arg("input"));

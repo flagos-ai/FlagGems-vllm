@@ -20,6 +20,7 @@ import re
 from importlib import metadata
 from importlib.util import find_spec
 from pathlib import Path
+from runpy import run_path
 
 # Candidate SDK environment variables, primary SDK library directory, and
 # required device/driver libraries.
@@ -43,6 +44,35 @@ _BACKENDS = {
         ["torch_npu", "ascendcl", "runtime"],
     ),
 }
+
+_CPP = Path(__file__).resolve().parent
+_REGISTRY = run_path(str(_CPP / "python/flaggems_vllm_cpp/dispatch.py"))
+WRAPPER_ABI = _REGISTRY["WRAPPER_ABI"]
+
+
+def wrapper_packages(backend):
+    packages = ["flaggems_vllm_cpp"]
+    # A previous checkout may leave an empty directory with only __pycache__.
+    if any((_CPP / "python/flaggems_vllm_cpp" / backend.lower()).glob("*.py")):
+        packages.append(f"flaggems_vllm_cpp.{backend.lower()}")
+    return packages
+
+
+def wrapper_sources(backend):
+    sources = ["csrc/bindings.cpp"]
+    if backend == "HCU":
+        sources.append("csrc/hcu/mega/megamhc_shifted/host.cpp")
+    if _REGISTRY["ENABLED_OPS"][backend]:
+        sources.append("csrc/dispatch.cpp")
+        for directory in ("common", backend.lower()):
+            sources.extend(
+                sorted(
+                    str(p.relative_to(_CPP))
+                    for p in (_CPP / "lib" / directory).glob("*.cpp")
+                )
+            )
+    return sources
+
 
 _VERSION_RE = re.compile(r"^\s*(\d+)\.(\d+)")
 
@@ -213,7 +243,6 @@ def build_extension(backend, root):
             raise RuntimeError("CUDA backend requires a CUDA-enabled Torch build")
         libs = libs + _cuda_libraries(sdk, libraries, torch.version.cuda)
 
-    sources = ["csrc/bindings.cpp"]
     macros = [
         (f"FLAGGEMS_USE_{backend}", "1"),
         (f"BACKEND_{backend}", "1"),
@@ -225,7 +254,9 @@ def build_extension(backend, root):
         # HcuBackend emits an INFO message for every kernel submission.
         # Elide that formatting in this extension while retaining warnings.
         macros.extend([("__HIP_PLATFORM_AMD__", "1"), ("CAFFE2_LOG_THRESHOLD", "1")])
-        sources.append("csrc/hcu/mega/megamhc_shifted/host.cpp")
+    if _REGISTRY["ENABLED_OPS"][backend]:
+        macros.append(("FGV_WITH_WRAPPERS", "1"))
+    macros.append(("FGV_WRAPPER_ABI", str(WRAPPER_ABI)))
     if triton_ge_3p5(triton.__version__):
         macros.append(("TRITON_GE_3P5", "1"))
     print(
@@ -235,12 +266,12 @@ def build_extension(backend, root):
     )
     return CppExtension(
         "flaggems_vllm._cpp_ops",
-        sources=sources,
-        include_dirs=list(map(str, includes)),
+        sources=wrapper_sources(backend),
+        include_dirs=[str(_CPP / "csrc"), *map(str, includes)],
         library_dirs=list(map(str, libraries)),
         libraries=["triton_jit", *libs],
         define_macros=macros,
-        extra_compile_args=["-std=c++20", "-O2", "-g0"],
+        extra_compile_args=["-std=c++20", "-O2", "-g0", "-fvisibility=hidden"],
         extra_link_args=[f"-Wl,-rpath,{rpath}"],
     )
 

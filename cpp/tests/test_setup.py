@@ -14,8 +14,11 @@
 
 """Packaging checks that run without an accelerator or an installed Torch."""
 
+import inspect
+import json
 import os
 import platform
+import sys
 import tempfile
 import types
 import unittest
@@ -249,7 +252,7 @@ class BuildTest(unittest.TestCase):
 
     def test_hcu_checks_native_jit_support(self):
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder) / "flag_gems"
+            root = Path(folder).resolve() / "flag_gems"
             _populate_jit_tree(root, "HCU")
             (root / "include/flag_gems").mkdir()
             (root / "include/flag_gems/backend_utils.h").touch()
@@ -266,3 +269,153 @@ class BuildTest(unittest.TestCase):
                 self.assertEqual(
                     setup_cpp.native_package("HCU"), (root, "flag-gems-cpp-hcu==1.2.3")
                 )
+
+    def test_stale_backend_cache_is_not_a_package(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            package = root / "python/flaggems_vllm_cpp/mlu"
+            (package / "__pycache__").mkdir(parents=True)
+            with patch.object(setup_cpp, "_CPP", root):
+                self.assertEqual(
+                    setup_cpp.wrapper_packages("MLU"), ["flaggems_vllm_cpp"]
+                )
+
+    def test_backend_matrix(self):
+        # Exercise the real source, macro and package selection without an SDK.
+        stub = types.SimpleNamespace
+        modules = {
+            "torch": stub(
+                version=stub(cuda="13.0", hip="6.0"),
+                __version__="mock",
+                _C=stub(_GLIBCXX_USE_CXX11_ABI=True),
+            ),
+            "torch.utils.cpp_extension": stub(CppExtension=lambda name, **kw: kw),
+            "triton": stub(__version__="3.5.0"),
+        }
+        registry = setup_cpp._REGISTRY
+        enabled = registry["ENABLED_OPS"]
+        self.assertEqual(set(enabled), set(setup_cpp._BACKENDS))
+        self.assertEqual(set(enabled), set(smoke._DEVICES))
+        self.assertEqual(registry["BACKENDS"]["hygon"], "HCU")
+        self.assertEqual(set(registry["BACKENDS"].values()), set(enabled))
+        self.assertEqual(enabled["MLU"], registry["COMMON_OPS"])
+        self.assertTrue(
+            {
+                "add_rms_norm",
+                "apply_rotary_pos_emb",
+                "cp_gather_indexer_k_quant_cache",
+                "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert",
+                "fused_kda_gate",
+            }.issubset(enabled["MLU"])
+        )
+        paths = (Path("."), [Path("jit"), Path("sdk")], [], "$ORIGIN/../flag_gems/lib")
+        with patch.dict(sys.modules, modules), patch.object(
+            setup_cpp, "resolve_build_paths", return_value=paths
+        ), patch.object(setup_cpp, "_cuda_libraries", return_value=["cudart", "cuda"]):
+            for backend, ops in enabled.items():
+                with self.subTest(backend=backend), patch.dict(
+                    os.environ, FLAGGEMS_VLLM_CPP_BACKEND=backend
+                ):
+                    config = setup_cpp.build_extension(
+                        setup_cpp.selected_backend(), Path(".")
+                    )
+                    macros = dict(config["define_macros"])
+                    self.assertIn(f"BACKEND_{backend}", macros)
+                    self.assertIn(f"FLAGGEMS_USE_{backend}", macros)
+                    self.assertIn("csrc/bindings.cpp", config["sources"])
+                    hcu_source = "csrc/hcu/mega/megamhc_shifted/host.cpp"
+                    self.assertEqual(
+                        config["sources"].count(hcu_source), int(backend == "HCU")
+                    )
+                    self.assertEqual("__HIP_PLATFORM_AMD__" in macros, backend == "HCU")
+                    self.assertEqual("CAFFE2_LOG_THRESHOLD" in macros, backend == "HCU")
+                    if backend == "HCU":
+                        self.assertEqual(
+                            config["sources"], ["csrc/bindings.cpp", hcu_source]
+                        )
+                        self.assertIn("torch_hip", config["libraries"])
+                        with patch.object(modules["torch"].version, "hip", None):
+                            with self.assertRaisesRegex(RuntimeError, "HIP-enabled"):
+                                setup_cpp.build_extension(backend, Path("."))
+                    self.assertIn("triton_jit", config["libraries"])
+                    packages = setup_cpp.wrapper_packages(backend)
+                    self.assertIn("flaggems_vllm_cpp", packages)
+                    self.assertNotIn("flaggems_vllm_cpp.mlu", packages)
+                    self.assertEqual("FGV_WITH_WRAPPERS" in macros, bool(ops))
+                    self.assertEqual(len(ops), 40 if backend == "MLU" else 0)
+                    self.assertEqual(
+                        "csrc/dispatch.cpp" in config["sources"], bool(ops)
+                    )
+                    for directory, expected in [
+                        ("common", bool(ops)),
+                        ("mlu", False),
+                    ]:
+                        self.assertEqual(
+                            any(
+                                p.startswith(f"lib/{directory}/")
+                                for p in config["sources"]
+                            ),
+                            expected,
+                        )
+
+    def test_public_wrapper_contract(self):
+        def original(x, scale=1):
+            return x * scale
+
+        def native(x, scale=1):
+            return x * scale + 1
+
+        registry = setup_cpp._REGISTRY
+        wrapped = registry["_public_entry"](original, native)
+        self.assertEqual(inspect.signature(wrapped), inspect.signature(original))
+        self.assertIs(wrapped.__wrapped__, original)
+        self.assertIs(wrapped.__cpp_impl__, native)
+        self.assertEqual(wrapped(4, scale=2), 9)
+        for vendor in ("nvidia", "hygon", "iluvatar", "mthreads", "ascend", "unknown"):
+            namespace = {"cast_sigmoid": original}
+            with patch.dict(
+                registry["install_cpp_ops"].__globals__,
+                _load_extension=lambda *_: self.fail("unexpected load"),
+            ):
+                registry["install_cpp_ops"](namespace, vendor)
+            self.assertEqual(namespace, {"cast_sigmoid": original})
+
+    def test_extension_manifest_and_operator_set(self):
+        load = setup_cpp._REGISTRY["_load_extension"]
+        torch = types.SimpleNamespace(
+            _C=types.SimpleNamespace(_GLIBCXX_USE_CXX11_ABI=True)
+        )
+        abi = setup_cpp.WRAPPER_ABI
+        names = setup_cpp._REGISTRY["ENABLED_OPS"]["MLU"]
+        ext = types.SimpleNamespace(
+            backend="MLU",
+            cxx11_abi=1,
+            _wrapper_abi=abi,
+            _modules=dict.fromkeys(names),
+            **dict.fromkeys(names, lambda: None),
+        )
+        info = dict(
+            backend="MLU",
+            wrapper_abi=abi,
+            torch="1",
+            cxx11_abi=1,
+            native="flag-gems-cpp-mlu==1",
+            flaggems_vllm="1",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = types.SimpleNamespace(origin=str(Path(tmp) / "_cpp_ops.so"))
+            manifest = Path(tmp) / "_cpp_build.json"
+            with patch.dict(sys.modules, torch=torch), patch.dict(
+                load.__globals__,
+                find_spec=lambda _: spec,
+                version=lambda _: "1",
+                import_module=lambda _: ext,
+            ):
+                manifest.write_text(json.dumps(info))
+                self.assertIs(load("MLU"), ext)
+                del ext.cast_sigmoid
+                with self.assertRaisesRegex(ImportError, "operator bindings"):
+                    load("MLU")
+                manifest.write_text(json.dumps(dict(info, wrapper_abi=abi - 1)))
+                with self.assertRaisesRegex(ImportError, "native build"):
+                    load("MLU")
