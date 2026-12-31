@@ -266,3 +266,48 @@ class BuildTest(unittest.TestCase):
                 self.assertEqual(
                     setup_cpp.native_package("HCU"), (root, "flag-gems-cpp-hcu==1.2.3")
                 )
+
+    def test_hcu_build_includes_megamhc_and_megamoe_sources(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            sdk = root / "dtk"
+            (root / "include").mkdir()
+            (root / "lib").mkdir()
+            (sdk / "include/hip").mkdir(parents=True)
+            (sdk / "lib").mkdir()
+            (sdk / "include/hip/hip_runtime.h").touch()
+            (sdk / "lib/libamdhip64.so").touch()
+
+            captured = {}
+
+            def fake_cpp_ext(name, **kwargs):
+                captured["name"] = name
+                captured.update(kwargs)
+                return captured
+
+            fake_torch = types.SimpleNamespace(
+                __version__="2.11.0+hip",
+                version=types.SimpleNamespace(hip="6.0", cuda=None),
+                _C=types.SimpleNamespace(_GLIBCXX_USE_CXX11_ABI=1),
+                utils=types.SimpleNamespace(
+                    cpp_extension=types.SimpleNamespace(CppExtension=fake_cpp_ext)
+                ),
+            )
+            fake_triton = types.SimpleNamespace(__version__="3.6.0")
+            with patch.dict(os.environ, {"DTK_PATH": str(sdk)}, clear=True):
+                with patch.dict(
+                    "sys.modules",
+                    {
+                        "torch": fake_torch,
+                        "torch.utils": fake_torch.utils,
+                        "torch.utils.cpp_extension": fake_torch.utils.cpp_extension,
+                        "triton": fake_triton,
+                    },
+                ):
+                    ext = setup_cpp.build_extension("HCU", root)
+
+            self.assertEqual(ext["name"], "flaggems_vllm._cpp_ops")
+            self.assertIn("csrc/hcu/mega/megamhc_shifted/host.cpp", ext["sources"])
+            self.assertIn("csrc/hcu/mega/megamoe/host.cpp", ext["sources"])
+            self.assertIn("triton_jit", ext["libraries"])
+            self.assertIn("amdhip64", ext["libraries"])
