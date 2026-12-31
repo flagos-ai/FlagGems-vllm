@@ -29,6 +29,16 @@ BMM_CASES = list(
 )
 
 
+@pytest.mark.bmm_w8a8
+def test_bmm_w8a8_export():
+    supported = hasattr(flaggems_vllm, "bmm_w8a8_int8")
+    for module in (flaggems_vllm, flaggems_vllm.ops):
+        assert ("bmm_w8a8" in module.__all__) == supported
+        assert hasattr(module, "bmm_w8a8") == supported
+        if supported:
+            assert module.bmm_w8a8 is flaggems_vllm.bmm_w8a8_int8
+
+
 requires_channel_int8_bmm = pytest.mark.skipif(
     "bmm_w8a8_int8" not in vars(flaggems_vllm),
     reason="backend does not export channel-wise INT8 BMM",
@@ -65,7 +75,7 @@ def test_channel_int8_bmm(shape, dtype, scale_rank, use_out):
         if use_out
         else None
     )
-    actual = flaggems_vllm.bmm_w8a8_int8(
+    actual = flaggems_vllm.bmm_w8a8(
         activation, weight, activation_scale, weight_scale, out_dtype=dtype, out=output
     )
     gems_assert_close(actual, reference.to(dtype), dtype, reduce_dim=reduction)
@@ -94,7 +104,7 @@ def test_channel_int8_bmm_empty(shape, use_out):
         if use_out
         else None
     )
-    actual = flaggems_vllm.bmm_w8a8_int8(
+    actual = flaggems_vllm.bmm_w8a8(
         activation, weight, activation_scale, weight_scale, out=output
     )
     reference_device = (
@@ -131,4 +141,4 @@ def test_channel_int8_bmm_input_contract(invalid_input):
         weight_scale = weight_scale.to(torch.int8)
         error_type = TypeError
     with pytest.raises(error_type):
-        flaggems_vllm.bmm_w8a8_int8(activation, weight, activation_scale, weight_scale)
+        flaggems_vllm.bmm_w8a8(activation, weight, activation_scale, weight_scale)

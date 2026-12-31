@@ -554,7 +554,7 @@ def _gems_call_int8(
     topk_ids,
 ):
     """FlagGems' Triton wna16 fused_marlin_moe W8A16."""
-    return flaggems_vllm.fused_marlin_moe(
+    return flaggems_vllm.fused_marlin_moe_w8a16(
         bias1=None,
         bias2=None,
         quant_type_id=QUANT_TYPE_UINT8B128,
