@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import math
 import os
@@ -48,6 +49,9 @@ MORE_SHAPES = [
 ]
 
 
+SHAPES = CORE_SHAPES + MORE_SHAPES
+
+
 def _parameters(hidden_size: int) -> dict:
     """Keep the benchmark's Mamba-1 shape and optional-feature defaults."""
     return {
@@ -62,9 +66,9 @@ def _parameters(hidden_size: int) -> dict:
 
 
 def grid() -> list[dict]:
-    shapes = list(CORE_SHAPES)
-    if os.getenv("MAMBA_BASELINE_COMPREHENSIVE", "0") == "1":
-        shapes.extend(MORE_SHAPES)
+    shapes = (
+        CORE_SHAPES if os.getenv("MAMBA_BASELINE_CORE_ONLY", "0") == "1" else SHAPES
+    )
     return [{"shape": shape} for shape in shapes]
 
 
@@ -192,9 +196,10 @@ def _make_layer(shape, dtype, device, opts):
 
 
 def _make_metadata(mode, batch, seq_len, cache_indices, device):
-    """Native vLLM 0.24.x Mamba1AttentionMetadata for pure prefill/decode."""
+    """Native vLLM (0.24.x / 0.32.x) Mamba1AttentionMetadata for pure prefill/decode."""
     from vllm.v1.attention.backends.mamba1_attn import Mamba1AttentionMetadata
 
+    valid_fields = {f.name for f in dataclasses.fields(Mamba1AttentionMetadata)}
     common = dict(
         num_reqs=batch,
         num_accepted_tokens=None,
@@ -210,7 +215,7 @@ def _make_metadata(mode, batch, seq_len, cache_indices, device):
         nums_dict, batch_ptr, token_chunk_offset_ptr = compute_causal_conv1d_metadata(
             loc_cpu, device=device
         )
-        return Mamba1AttentionMetadata(
+        kwargs = dict(
             **common,
             num_prefills=batch,
             num_prefill_tokens=batch * seq_len,
@@ -222,24 +227,32 @@ def _make_metadata(mode, batch, seq_len, cache_indices, device):
             state_indices_tensor_p=cache_indices,
             state_indices_tensor_d=None,
             query_start_loc_d=None,
+            cu_chunk_seqlen_p=None,
+            last_chunk_indices_p=None,
             seq_lens=torch.full((batch,), seq_len, dtype=torch.int32, device=device),
             nums_dict=nums_dict,
             batch_ptr=batch_ptr,
             token_chunk_offset_ptr=token_chunk_offset_ptr,
         )
+    else:
+        kwargs = dict(
+            **common,
+            num_prefills=0,
+            num_prefill_tokens=0,
+            num_decodes=batch,
+            num_decode_tokens=batch,
+            has_initial_states_p=None,
+            query_start_loc_p=None,
+            num_computed_tokens_p=None,
+            state_indices_tensor_p=None,
+            state_indices_tensor_d=cache_indices[:, None].contiguous(),
+            query_start_loc_d=None,
+            cu_chunk_seqlen_p=None,
+            last_chunk_indices_p=None,
+            seq_lens=torch.full((batch,), 512, dtype=torch.int32, device=device),
+        )
     return Mamba1AttentionMetadata(
-        **common,
-        num_prefills=0,
-        num_prefill_tokens=0,
-        num_decodes=batch,
-        num_decode_tokens=batch,
-        has_initial_states_p=None,
-        query_start_loc_p=None,
-        num_computed_tokens_p=None,
-        state_indices_tensor_p=None,
-        state_indices_tensor_d=cache_indices[:, None].contiguous(),
-        query_start_loc_d=None,
-        seq_lens=torch.full((batch,), 512, dtype=torch.int32, device=device),
+        **{k: v for k, v in kwargs.items() if k in valid_fields}
     )
 
 
@@ -319,6 +332,10 @@ def _native_forward(
     """Invoke the actual vLLM Mamba-1 forward_impl under its native metadata."""
     old_context = mixer_module.get_forward_context
     old_ssu = mixer_module.selective_state_update
+    old_allow_tf32 = None
+    if hidden_states.dtype == torch.float32 and hidden_states.is_cuda:
+        old_allow_tf32 = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = False
     mixer_module.get_forward_context = lambda: SimpleNamespace(
         attn_metadata={layer.prefix: metadata}
     )
@@ -329,6 +346,8 @@ def _native_forward(
         with torch.inference_mode():
             layer.forward_impl(hidden_states, output)
     finally:
+        if old_allow_tf32 is not None:
+            torch.backends.cuda.matmul.allow_tf32 = old_allow_tf32
         mixer_module.get_forward_context = old_context
         mixer_module.selective_state_update = old_ssu
     return output

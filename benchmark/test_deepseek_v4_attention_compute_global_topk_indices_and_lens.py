@@ -12,91 +12,117 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Benchmark FlagGems-vllm compute_global_topk_indices_and_lens against vLLM."""
+
 import pytest
 import torch
 
 import flaggems_vllm
-from flaggems_vllm.ops.deepseek_v4_attention_compute_global_topk_indices_and_lens import (
-    compute_global_topk_indices_and_lens,
-)
-
-try:
-    from vllm.models.deepseek_v4.common.ops import (
-        compute_global_topk_indices_and_lens as vllm_compute_global_topk_indices_and_lens,
-    )
-
-    _HAS_VLLM_COMPUTE_GLOBAL_TOPK_INDICES_AND_LENS = True
-except Exception:
-    vllm_compute_global_topk_indices_and_lens = None
-    _HAS_VLLM_COMPUTE_GLOBAL_TOPK_INDICES_AND_LENS = False
 
 from . import base
 
-_device = flaggems_vllm.device
-_device_module = getattr(torch, _device, None)
-_HAS_DEVICE = _device_module is not None and _device_module.is_available()
-if not _HAS_DEVICE:
-    _HAS_DEVICE = bool(flaggems_vllm.runtime.torch_device_fn.device_count())
+VENDOR = flaggems_vllm.vendor_name
 
+# Vendors whose vLLM build ships the native compute_global_topk_indices_and_lens
+# implementation in vllm.models.deepseek_v4.common.ops.
+VLLM_NATIVE_VENDORS = {
+    "nvidia",
+    "mthreads",
+    "hygon",
+    "thead",
+    "ascend",
+}
 
-class ComputeGlobalTopkIndicesAndLensBenchmark(base.Benchmark):
-    def __init__(self):
-        super().__init__(
-            "compute_global_topk_indices_and_lens",
-            vllm_compute_global_topk_indices_and_lens,
-            [torch.int32],
-            gems_op=compute_global_topk_indices_and_lens,
+if VENDOR in VLLM_NATIVE_VENDORS:
+    try:
+        from vllm.models.deepseek_v4.common.ops import (
+            compute_global_topk_indices_and_lens as _vllm_native_op,
         )
+    except Exception:
+        _vllm_native_op = None
+else:
+    _vllm_native_op = None
+
+
+_SHAPES = [
+    (5, 4, 2, 4, 64),
+    (128, 32, 1, 64, 64),
+    (512, 64, 2, 128, 64),
+    (4096, 128, 1, 640, 64),
+    (4096, 128, 4, 640, 64),
+    (8192, 128, 8, 1280, 64),
+]
+
+
+def _get_supported_dtypes():
+    return [torch.int32]
+
+
+def _input_fn(shape, dtype, device):
+    _ = dtype
+    (
+        num_tokens,
+        topk,
+        num_reqs,
+        blocks_per_req,
+        block_size,
+    ) = shape
+    topk_indices = torch.randint(
+        -1,
+        blocks_per_req * block_size,
+        (num_tokens, topk),
+        device=device,
+        dtype=torch.int32,
+    )
+    token_to_req_indices = (
+        torch.arange(num_tokens, device=device, dtype=torch.int32) % num_reqs
+    )
+    block_table = torch.arange(
+        num_reqs * blocks_per_req, device=device, dtype=torch.int32
+    ).view(num_reqs, blocks_per_req)
+    is_valid_token = torch.ones((num_tokens,), device=device, dtype=torch.int32)
+    yield (
+        topk_indices,
+        token_to_req_indices,
+        block_table,
+        block_size,
+        is_valid_token,
+    )
+
+
+def _get_baseline_op():
+    if VENDOR in VLLM_NATIVE_VENDORS and _vllm_native_op is not None:
+        return _vllm_native_op
+    return None
+
+
+class ComputeGlobalTopkIndicesAndLensBenchmark(base.GenericBenchmarkExcluse1D):
+    DEFAULT_SHAPE_DESC = "num_tokens, topk, num_reqs, blocks_per_req, block_size"
+
+    def init_user_config(self):
+        super().init_user_config()
+        if self.torch_op is None:
+            self.to_bench_metrics = [
+                metric
+                for metric in self.to_bench_metrics
+                if metric not in ("latency_base", "speedup")
+            ]
 
     def set_shapes(self, shape_file_path=None):
         _ = shape_file_path
-        self.shapes = [
-            (5, 4, 2, 4, 64),
-            (128, 32, 1, 64, 64),
-            (512, 64, 2, 128, 64),
-            (4096, 128, 1, 640, 64),
-            (4096, 128, 4, 640, 64),
-            (8192, 128, 8, 1280, 64),
-        ]
-
-    def get_input_iter(self, dtype):
-        _ = dtype
-        for (
-            num_tokens,
-            topk,
-            num_reqs,
-            blocks_per_req,
-            block_size,
-        ) in self.shapes:
-            topk_indices = torch.randint(
-                -1,
-                blocks_per_req * block_size,
-                (num_tokens, topk),
-                device=_device,
-                dtype=torch.int32,
-            )
-            token_to_req_indices = (
-                torch.arange(num_tokens, device=_device, dtype=torch.int32) % num_reqs
-            )
-            block_table = torch.arange(
-                num_reqs * blocks_per_req, device=_device, dtype=torch.int32
-            ).view(num_reqs, blocks_per_req)
-            is_valid_token = torch.ones(
-                (num_tokens,), device=_device, dtype=torch.int32
-            )
-            yield (
-                topk_indices,
-                token_to_req_indices,
-                block_table,
-                block_size,
-                is_valid_token,
-            )
+        self.shapes = list(_SHAPES)
 
 
 @pytest.mark.compute_global_topk_indices_and_lens
-@pytest.mark.skipif(
-    (not _HAS_DEVICE) or (not _HAS_VLLM_COMPUTE_GLOBAL_TOPK_INDICES_AND_LENS),
-    reason="requires an accelerator and vllm compute_global_topk_indices_and_lens",
-)
 def test_compute_global_topk_indices_and_lens_benchmark():
-    ComputeGlobalTopkIndicesAndLensBenchmark().run()
+    baseline_op = _get_baseline_op()
+
+    bench = ComputeGlobalTopkIndicesAndLensBenchmark(
+        input_fn=_input_fn,
+        op_name="compute_global_topk_indices_and_lens",
+        torch_op=baseline_op,
+        gems_op=flaggems_vllm.compute_global_topk_indices_and_lens,
+        dtypes=_get_supported_dtypes(),
+    )
+
+    bench.run()

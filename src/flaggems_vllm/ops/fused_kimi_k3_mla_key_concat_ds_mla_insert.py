@@ -357,9 +357,9 @@ if runtime.device.vendor_name == "nvidia":
     _launch_options = {"num_warps": _config.num_warps, "num_stages": _config.num_stages}
 
 
-# Reuse the loaded module on H20 between calls with matching metadata. Only
-# the Triton 3.6 NVIDIA launcher and Torch 2.13 tensor-guard ABI were tested.
-_h20_plans = {}
+# Reuse the loaded SM90 module across calls with matching tensor metadata.
+# The launcher ABI and tensor guards below were verified on H20.
+_hopper_plans = {}
 _guard_factory = None
 if (
     runtime.device.vendor_name == "nvidia"
@@ -376,7 +376,7 @@ if (
     _stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 
 
-class _H20Launch(NamedTuple):
+class _HopperLaunch(NamedTuple):
     check: object
     device: int
     alignment: int
@@ -393,7 +393,7 @@ def _hooks_active():
     ) or getattr(getattr(_hooks, "launch_exit_hook", None), "calls", True)
 
 
-def _record_h20(compiled, programs, tensors, scalars, page, rope):
+def _record_hopper(compiled, programs, tensors, scalars, page, rope):
     if (
         not (_device and _stream)
         or _hooks_active()
@@ -401,10 +401,18 @@ def _record_h20(compiled, programs, tensors, scalars, page, rope):
             type(t) is not torch.Tensor or t.data_ptr() % _fixed_kernel.divisibility
             for t in tensors
         )
-        or "H20" not in torch.cuda.get_device_name(tensors[0].device)
+        or torch.cuda.get_device_capability(tensors[0].device) != (9, 0)
     ):
         return
-    run = compiled.run
+    metadata = getattr(compiled, "metadata", None)
+    # Instrumented launchers may allocate state and append hidden arguments per call.
+    if (
+        metadata is None
+        or getattr(metadata, "debug_enabled", False)
+        or getattr(metadata, "debug_launch_hidden_arg", False)
+    ):
+        return
+    run = getattr(compiled, "run", None)
     if not (
         type(run).__name__ == "CudaLauncher"
         and type(run).__module__ == "triton.backends.nvidia.driver"
@@ -425,6 +433,9 @@ def _record_h20(compiled, programs, tensors, scalars, page, rope):
         probe = copy(run)
         if probe is run or not check(*tensors):
             return
+        # Nine pointers (including optional placeholders) precede the scalar args.
+        # Probe their positions so only invariant launcher metadata is retained.
+        markers = tuple(object() for _ in range(9 + len(scalars)))
         seen = []
         probe.launch = lambda *args: seen.append(args)
         probe(
@@ -437,27 +448,33 @@ def _record_h20(compiled, programs, tensors, scalars, page, rope):
             None,
             None,
             None,
+            *markers,
         )
     except (AttributeError, TypeError, RuntimeError):
         return
     if len(seen) != 1 or seen[0][:4] != (programs, 1, 1, None):
         return
-    if len(_h20_plans) >= 64:
-        _h20_plans.clear()
-    _h20_plans[tensors[0].numel(), page, rope] = _H20Launch(
+    prefix = seen[0][4 : -len(markers)]
+    if seen[0][-len(markers) :] != markers or any(
+        value is marker for value in prefix for marker in markers
+    ):
+        return
+    if len(_hopper_plans) >= 64:
+        _hopper_plans.clear()
+    _hopper_plans[tensors[0].numel(), page, rope] = _HopperLaunch(
         check,
         tensors[0].device.index,
         _fixed_kernel.divisibility,
         tuple(map(type, tensors)),
         compiled,
         partial(run.launch, programs, 1, 1),
-        seen[0][4:],
+        prefix,
         scalars,
     )
 
 
-def _launch_h20(tensors, page, rope):
-    plan = _h20_plans.get((tensors[0].numel(), page, rope))
+def _launch_hopper(tensors, page, rope):
+    plan = _hopper_plans.get((tensors[0].numel(), page, rope))
     if (
         plan is None
         or tuple(map(type, tensors)) != plan.tensor_types
@@ -504,13 +521,15 @@ def fused_kimi_k3_mla_key_concat_ds_mla_insert(
     if rope:
         tensors += (position_ids, cos_sin_cache)
     if (
-        _h20_plans
+        _hopper_plans
         and type(q) is torch.Tensor
         and type(cache_block_size) is int
-        and _launch_h20(tensors, cache_block_size, rope)
+        and _launch_hopper(tensors, cache_block_size, rope)
     ):
         return
-    _prefill(tensors, cache_block_size, rope, _record_h20 if _guard_factory else None)
+    _prefill(
+        tensors, cache_block_size, rope, _record_hopper if _guard_factory else None
+    )
 
 
 def _prefill(

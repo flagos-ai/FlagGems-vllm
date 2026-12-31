@@ -18,11 +18,15 @@ import math
 import triton
 import triton.language as tl
 
+from flaggems_vllm import runtime
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import libentry
 from flaggems_vllm.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
+
+# FlagTree/Ascend only supports tl.range(num_stages <= 2).
+_IS_ASCEND = runtime.device.vendor_name == "ascend"
 
 
 # -----------------------------------------------------------------------------
@@ -111,6 +115,7 @@ def _get_tiled_autotune_configs():
     # intentional: tl.range(num_stages=...) controls software pipelining for
     # loads in this non-dot reduction loop, while Config.num_stages is also
     # supplied as the normal Triton compilation option.
+    num_stages_candidates = (1, 2) if _IS_ASCEND else (1, 2, 3)
     return [
         triton.Config(
             {
@@ -122,7 +127,7 @@ def _get_tiled_autotune_configs():
         )
         for tile_size in (256, 512, 1024, 2048)
         for num_warps in (2, 4, 8)
-        for num_stages in (1, 2, 3)
+        for num_stages in num_stages_candidates
     ]
 
 

@@ -12,21 +12,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from typing import Tuple
 
 import torch
 import triton
 import triton.language as tl
 
-try:
-    import triton.experimental.tle as tle
+from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
-    _HAS_TLE = True
-except ImportError:
+if has_triton_tle(3, 5, 0):
+    try:
+        import triton.experimental.tle as tle
+
+        HAS_TLE = True
+    except ImportError:
+        tle = None
+        HAS_TLE = False
+else:
     tle = None
-    _HAS_TLE = False
+    HAS_TLE = False
+
 
 from flaggems_vllm.runtime import torch_device_fn
+
+logger = logging.getLogger(__name__)
+
 
 # Routing: tokens <= 1024 narrow -> one task-axis launch (uni); otherwise q
 # and kv launch separately, each narrow (whole-tile single pass) or wide
@@ -50,6 +61,10 @@ def _core_num() -> int:
         except Exception:
             _CORE_NUM = 24
     return _CORE_NUM
+
+
+def _tle_usable(dtype: torch.dtype) -> bool:
+    return HAS_TLE and dtype != torch.float32
 
 
 def _sp_feasible(n_pad2: int, esz: int) -> bool:
@@ -406,7 +421,8 @@ def _uni_launch(qr, kv, q_weight, kv_weight, eps, q_out, kv_out):
     )
     num_tile_m = triton.cdiv(num_tokens, tile_m)
     grid = (num_tile_m, 2)
-    kernel = _rmsnorm_uni_sp_wub_kernel if _HAS_TLE else _rmsnorm_uni_sp_kernel
+    use_tle = _tle_usable(q_weight.dtype) and _tle_usable(kv_weight.dtype)
+    kernel = _rmsnorm_uni_sp_wub_kernel if use_tle else _rmsnorm_uni_sp_kernel
     with torch_device_fn.device(qr.device):
         kernel[grid](
             qr,
@@ -443,7 +459,9 @@ def _sep_launch(qr, kv, q_weight, kv_weight, eps, q_out, kv_out):
                 num_tile_m = triton.cdiv(num_tokens, tile_m)
                 grid = (num_tile_m,)
                 kernel = (
-                    _rmsnorm_sep_sp_wub_kernel if _HAS_TLE else _rmsnorm_sep_sp_kernel
+                    _rmsnorm_sep_sp_wub_kernel
+                    if _tle_usable(w.dtype)
+                    else _rmsnorm_sep_sp_kernel
                 )
                 kernel[grid](
                     x,
@@ -486,6 +504,7 @@ def fused_q_kv_rmsnorm(
     kv_weight: torch.Tensor,
     eps: float,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    logger.debug("GEMS_ASCEND FUSED_Q_KV_RMSNORM")
     _check_inputs(qr, kv, q_weight, kv_weight)
 
     num_tokens = qr.shape[0]

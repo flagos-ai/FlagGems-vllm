@@ -43,3 +43,24 @@ def decode_e4m3fn(bits):
     value = tl.where((bits & 0x7F) == 0x7F, float("nan"), value)
     signed_bits = value.to(tl.uint32, bitcast=True) | ((bits & 0x80) << 24)
     return signed_bits.to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def e4m3fn_ue8m0_scale(absmax, DIVIDE_ABSMAX: tl.constexpr = False):
+    """Return the scale code and reciprocal for a finite E4M3FN group.
+
+    The caller applies the scale floor to its FP32 absmax. With a 1e-4
+    floor and finite BF16-origin inputs, the code is in [105, 247], so
+    its reciprocal is a normal FP32 power of two. Non-finite groups are
+    outside this bit construction's domain. DIVIDE_ABSMAX retains the
+    scale arithmetic of callers that originally extracted bits after division.
+    """
+    if DIVIDE_ABSMAX:
+        bits = (absmax / 448.0).to(tl.int32, bitcast=True)
+        code = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+    else:
+        bits = absmax.to(tl.int32, bitcast=True)
+        # 448 = 1.75 * 2**8. Round the scale up when the mantissa exceeds 0.75.
+        code = (bits >> 23) - 8 + ((bits & 0x7FFFFF) > 0x600000).to(tl.int32)
+    inverse = ((254 - code) << 23).to(tl.float32, bitcast=True)
+    return code, inverse

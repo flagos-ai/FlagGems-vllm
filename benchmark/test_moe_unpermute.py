@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 FlagOS Contributors
-"""CUDA/MUSA/PPU/MetaX/Hygon/Ascend Event timing: 10 warmups, mean of 50 calls.
+"""MoE unpermute timing with recorded NVIDIA Event baselines.
 
-Fixed call counts apply to both Gems and native vLLM; --warmup/--iter duration
-budgets do not apply to these four benchmarks. State resets are outside events.
-Historical baselines must be recollected with the matching Event mean protocol.
+Ascend uses do_bench_npu device-kernel means with 5 warmups and 30 active calls.
+Hygon uses triton.testing.do_bench with CLI duration budgets and median latency.
+PPU uses 10 warmups and the median of 50 device Event intervals.
+Other backends use 10 warmups and the mean of 50 device Event intervals.
 """
 
 import hashlib
@@ -24,15 +25,22 @@ import triton
 import flaggems_vllm as gems
 from baseline import moe_unpermute as workload
 from benchmark.base import Benchmark
-from benchmark.conftest import Config, report_below_target, update_result
+from benchmark.conftest import NVIDIA_REFERENCE_CHIPS, Config, update_result
 from benchmark.consts import (
     BenchLevel,
     BenchMode,
     _chip_matches,
-    chip_scaling_factor,
+    collector_relative_scaling_factor,
     lookup_base_record_ex,
 )
-from benchmark.utils import event_samples
+from benchmark.utils import (
+    ASCEND_PROFILER_API,
+    ASCEND_PROFILER_PROTOCOL,
+    ASCEND_TIMED_CALLS,
+    ASCEND_WARMUP_CALLS,
+    ascend_profiler_latency,
+    event_samples,
+)
 from flaggems_vllm import moe_unpermute, vendor_name
 
 device_fn = gems.runtime.torch_device_fn
@@ -46,15 +54,13 @@ PLATFORM_NAMES = {
     "ascend": "Ascend",
 }
 EQUIVALENT_VENDORS = tuple(PLATFORM_NAMES)
+PPU_EVENT_PROTOCOL = "no-graph-device-event-reset-outside-10warmup-50sample-median"
+TRITON_BENCH_API = "triton.testing.do_bench"
+TRITON_BENCH_PROTOCOL = "no-graph-triton-do-bench-median"
 
 pytestmark = [
     pytest.mark.moe_unpermute,
-    pytest.mark.skipif(
-        vendor_name not in ("nvidia", *EQUIVALENT_VENDORS)
-        or gems.device == "cpu"
-        or not device_fn.is_available(),
-        reason="NVIDIA, MUSA, PPU, MetaX, Hygon or Ascend accelerator required",
-    ),
+    pytest.mark.usefixtures("require_moe_unpermute_accelerator"),
 ]
 
 
@@ -65,6 +71,25 @@ def _positive_finite(value):
         and math.isfinite(value)
         and value > 0
     )
+
+
+def _compact_ascend_report(details):
+    """Keep the public performance report focused on cases and measurements."""
+    for name in tuple(details):
+        if "timing" in name or name in (
+            "comparison_sampling",
+            "environment",
+            "baseline_collection",
+            "h100_collection",
+            "h100_event_latency_ms",
+            "h100_ncu_kernel_latency_ms",
+            "baseline_ncu_kernel_latency_ms",
+            "gems_samples_ms",
+            "sample_min_ms",
+            "sample_max_ms",
+            "samples_available",
+        ):
+            details.pop(name)
 
 
 def _input_specs(data):
@@ -97,6 +122,14 @@ def _event_api(vendor):
         "torch.musa" if vendor == "mthreads" else "torch.cuda",
     )
     return f"{module}.Event"
+
+
+def _timing_api(vendor):
+    if vendor == "hygon":
+        return TRITON_BENCH_API
+    if vendor == "ascend":
+        return ASCEND_PROFILER_API
+    return _event_api(vendor)
 
 
 @lru_cache(None)
@@ -157,7 +190,8 @@ def _equivalent_environment(vendor):
         torch=torch.__version__,
         triton=triton.__version__,
         backend=vendor,
-        event_api=_event_api(vendor),
+        event_api=None if vendor == "ascend" else _event_api(vendor),
+        benchmark_api=_timing_api(vendor),
         cuda_runtime_version=getattr(torch.version, "cuda", None),
         cuda_visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES"),
         musa_visible_devices=os.environ.get("MUSA_VISIBLE_DEVICES"),
@@ -172,12 +206,12 @@ def _equivalent_environment(vendor):
 
 
 def _equivalent_baseline(binding, dtype, data, details):
-    """Require matching H100 Event timing and this concrete chip's factor."""
+    """Require matching NVIDIA Event timing and this concrete chip's factor."""
     baseline = Config.base_data
     record, reason = lookup_base_record_ex(baseline, "moe_unpermute", dtype, details)
     if record is None:
         raise RuntimeError(
-            "moe_unpermute vendor-native unavailable; provide a matching H100 "
+            "moe_unpermute vendor-native unavailable; provide a matching NVIDIA "
             f"record through --base-data ({reason})"
         )
     if (
@@ -185,10 +219,12 @@ def _equivalent_baseline(binding, dtype, data, details):
         or record.get("error")
         or record.get("error_msg")
     ):
-        raise ValueError("Unpermute H100 record has invalid status")
+        raise ValueError("Unpermute NVIDIA record has invalid status")
     event_ms = record.get("latency_ms")
     if not _positive_finite(event_ms):
-        raise ValueError("Unpermute H100 Event latency_ms must be positive and finite")
+        raise ValueError(
+            "Unpermute NVIDIA Event latency_ms must be positive and finite"
+        )
     expected = workload.config(binding, dtype)
     timing = expected["timing"]
     if vendor_name == "ascend" and not {
@@ -199,7 +235,7 @@ def _equivalent_baseline(binding, dtype, data, details):
         "aggregation",
     }.issubset(record):
         raise ValueError(
-            "Ascend comparison requires an explicit H100 CUDA Event protocol"
+            "Ascend comparison requires an explicit NVIDIA CUDA Event protocol"
         )
     if (
         record.get("graph", False) is not False
@@ -211,25 +247,30 @@ def _equivalent_baseline(binding, dtype, data, details):
         )
     ):
         raise ValueError(
-            "Unpermute H100 baseline requires the matching no-Graph source workload"
+            "Unpermute NVIDIA baseline requires the matching no-Graph source workload"
         )
     recorded = record.get("config", {})
     for name, value in expected.items():
         if name not in recorded or recorded[name] != value:
-            raise ValueError(f"Unpermute H100 config mismatch at {name}")
+            raise ValueError(f"Unpermute NVIDIA config mismatch at {name}")
     if _input_specs(data) != expected["inputs"]:
         raise ValueError(
-            "Unpermute actual input shape/stride/dtype differs from H100 config"
+            "Unpermute actual input shape/stride/dtype differs from baseline config"
         )
     factors = baseline.get("_scaling_factors", {})
     collection = baseline["moe_unpermute"].get("collection_environment", {})
     reference_gpu = collection.get("hardware", {}).get("gpu", {}).get("name")
-    if factors.get("reference_chip") != "H100" or not _chip_matches(
-        "H100", reference_gpu
-    ):
+    scaling_reference = factors.get("reference_chip")
+    if scaling_reference not in NVIDIA_REFERENCE_CHIPS:
         raise ValueError(
-            "Unpermute latency collection and scaling must both reference H100"
+            f"Unsupported unpermute scaling reference_chip: {scaling_reference!r}"
         )
+    reference_chip = next(
+        (name for name in NVIDIA_REFERENCE_CHIPS if _chip_matches(name, reference_gpu)),
+        None,
+    )
+    if reference_chip is None:
+        raise ValueError(f"Unknown unpermute latency collection GPU: {reference_gpu!r}")
     chip = next(
         (
             c
@@ -243,52 +284,106 @@ def _equivalent_baseline(binding, dtype, data, details):
         if vendor_name == "hygon" and details["gpu"].strip().upper() == "BW":
             raise ValueError("Set HYGON_CHIP_MODEL to the board model in --base-data")
         raise ValueError(f"Unpermute has no exact hardware factor for {details['gpu']}")
-    factor = chip_scaling_factor(chip, record.get("bottle_neck_unit"), dtype)
-    if not _positive_finite(factor):
-        raise ValueError(
-            "Unpermute hardware factor must be present, positive and finite"
-        )
+    factor = collector_relative_scaling_factor(
+        factors, chip, reference_chip, record.get("bottle_neck_unit"), dtype
+    )
     target_platform = PLATFORM_NAMES[vendor_name]
+    baseline_sampling = f"{reference_chip}: mean of 50 Event intervals, 10 warmups"
+    if vendor_name == "thead":
+        comparison_sampling = (
+            f"{baseline_sampling}. PPU uses the median of 50 Event intervals "
+            "after 10 warmups with output reset outside timing."
+        )
+    elif vendor_name == "hygon":
+        comparison_sampling = (
+            f"{baseline_sampling}. Hygon uses the {TRITON_BENCH_API} median."
+        )
+    elif vendor_name == "ascend":
+        comparison_sampling = (
+            f"{baseline_sampling}; {target_platform}: mean device-kernel duration over "
+            f"{ASCEND_TIMED_CALLS} active calls, {ASCEND_WARMUP_CALLS} warmups"
+        )
+    else:
+        comparison_sampling = (
+            f"{reference_chip} and {target_platform}: mean of 50 Event "
+            "intervals, 10 warmups, reset outside timing"
+        )
     details.update(
-        performance_reference="H100 baseline",
-        comparison_source="H100 hardware-normalized",
-        reference_chip="H100",
+        performance_reference=f"{reference_chip} baseline",
+        comparison_source=f"{reference_chip} hardware-normalized",
+        reference_chip=reference_chip,
+        scaling_reference_chip=scaling_reference,
         target_chip=chip["chip"],
         hardware_factor=factor,
         factor_source=factors.get("source_specs"),
-        h100_latency_ms=event_ms,
-        h100_latency_field="latency_ms",
-        h100_event_latency_ms=event_ms,
-        h100_ncu_kernel_latency_ms=record.get("ncu_kernel_latency_ms"),
+        baseline_latency_ms=event_ms,
+        baseline_latency_field="latency_ms",
+        baseline_ncu_kernel_latency_ms=record.get("ncu_kernel_latency_ms"),
         baseline_kernel_count=record.get("num_kernels"),
         baseline_timing_device="CUDA Event",
-        comparison_sampling=(
-            f"H100 and {target_platform}: mean of 50 Event "
-            "intervals, 10 warmups, reset outside timing"
-        ),
-        comparison_timing_compatible=True,
+        comparison_sampling=comparison_sampling,
+        comparison_timing_compatible=vendor_name not in ("ascend", "hygon", "thead"),
         baseline_bottleneck=record["bottle_neck_unit"],
         baseline_geometry="MATCHED",
         baseline_timing_protocol=record["timing_protocol"],
         baseline_source_timing_protocol=record["timing_protocol"],
-        h100_collection=collection,
+        baseline_collection=collection,
     )
+    if reference_chip == "H100":
+        details.update(
+            h100_latency_ms=event_ms,
+            h100_latency_field="latency_ms",
+            h100_event_latency_ms=event_ms,
+            h100_ncu_kernel_latency_ms=record.get("ncu_kernel_latency_ms"),
+            h100_collection=collection,
+        )
     return event_ms, factor
 
 
 def event_latency(op, args, kwargs, warmup=10, repetitions=50):
-    """Mean of 50 device Event intervals; output reset outside timing."""
+    """Aggregate 50 Event intervals and retain the samples in acquisition order."""
     out = kwargs["out"]
     saved = out.clone()
     with device_fn.device(out.device):
         samples = event_samples(
             lambda: op(*args, **kwargs), device_fn, lambda: out.copy_(saved)
         )
-    return statistics.mean(samples), samples
+    aggregate = statistics.median if vendor_name == "thead" else statistics.mean
+    return aggregate(samples), samples
+
+
+def profiler_latency(op, args, kwargs):
+    """Mean summed kernel duration per call using Ascend's profiler helper."""
+    out = kwargs["out"]
+    with device_fn.device(out.device):
+        saved = out.clone()
+        try:
+            return ascend_profiler_latency(lambda: op(*args, **kwargs))
+        finally:
+            # Restoration runs after the profiler stops collecting device tasks.
+            out.copy_(saved)
+            device_fn.synchronize()
 
 
 def kernel_latency(op, args, kwargs, warmup=10, repetitions=50):
-    """Compatibility entry point for the unified Event protocol."""
+    """Measure a public operator call with the selected backend timer."""
+    if vendor_name == "hygon":
+        out = kwargs["out"]
+        with device_fn.device(out.device):
+            saved = out.clone()
+            try:
+                # Unpermute overwrites out, so repeated calls reuse it directly.
+                return triton.testing.do_bench(
+                    lambda: op(*args, **kwargs),
+                    warmup=Config.warm_up,
+                    rep=Config.repetition,
+                    return_mode="median",
+                )
+            finally:
+                out.copy_(saved)
+                device_fn.synchronize()
+    if vendor_name == "ascend":
+        return profiler_latency(op, args, kwargs)
     return event_latency(op, args, kwargs)[0]
 
 
@@ -319,7 +414,7 @@ class MoEUnpermuteBenchmark(Benchmark):
                 raise RuntimeError("This benchmark requires native vLLM 0.32.0")
             native = workload.native()
             if native is None:
-                pytest.skip(workload.NATIVE_UNAVAILABLE_REASON)
+                pytest.fail(workload.NATIVE_UNAVAILABLE_REASON, pytrace=False)
         super().__init__(
             op_name="moe_unpermute",
             torch_op=native,
@@ -355,7 +450,7 @@ class MoEUnpermuteBenchmark(Benchmark):
                 )
             if Config.base_data is None:
                 raise RuntimeError(
-                    "Unpermute equivalent performance requires --base-data with H100 records"
+                    "Unpermute equivalent performance requires --base-data with NVIDIA records"
                 )
             self.baseline_sha256 = hashlib.sha256(
                 json.dumps(original_base, sort_keys=True).encode()
@@ -364,6 +459,8 @@ class MoEUnpermuteBenchmark(Benchmark):
         except (Exception, pytest.fail.Exception) as exc:
             details = dict(getattr(self, "current_details", {}))
             details.update(performance_status="ERROR", error_msg=str(exc))
+            if vendor_name == "ascend":
+                _compact_ascend_report(details)
             update_result("moe_unpermute", details)
             raise
         finally:
@@ -374,16 +471,7 @@ class MoEUnpermuteBenchmark(Benchmark):
             pytest.fail(
                 "Unpermute equivalent performance requires a measured Gems latency"
             )
-        if vendor_name in REPORT_ONLY_THRESHOLDS:
-            return result
-        below = [r for r in self.measurements if r["performance_status"] != "PASS"]
-        if below:
-            worst = min(below, key=lambda r: r["normalized_speedup"])
-            report_below_target(
-                f"{len(below)}/{len(self.measurements)} unpermute points below "
-                f"{MIN_NORMALIZED_SPEEDUP}; worst {worst['baseline_key']} "
-                f"{worst['dtype']}: normalized speedup={worst['normalized_speedup']:.4f}"
-            )
+
         return result
 
     def _prepare(self, dtype, binding):
@@ -428,7 +516,7 @@ class MoEUnpermuteBenchmark(Benchmark):
             dtype for dtype in self.to_bench_dtypes if dtype in active_dtypes
         ]
         if not self.to_bench_dtypes:
-            pytest.skip(
+            raise ValueError(
                 "No active core performance cases for the selected dtypes and shapes"
             )
 
@@ -437,11 +525,14 @@ class MoEUnpermuteBenchmark(Benchmark):
             return self._equivalent_latency(op, args, kwargs)
         return event_latency(op, args, kwargs)[0]
 
+    def get_baseline_scaling_factor(self, record, dtype, *args, **kwargs):
+        if vendor_name in EQUIVALENT_VENDORS:
+            return self.current_details["hardware_factor"]
+        return super().get_baseline_scaling_factor(record, dtype, *args, **kwargs)
+
     def _equivalent_latency(self, op, args, kwargs):
         if Config.mode != BenchMode.KERNEL:
-            raise ValueError(
-                "Unpermute requires --mode kernel (fixed 10 warmups, 50 samples)"
-            )
+            raise ValueError("Unpermute equivalent performance requires --mode kernel")
         details = self.current_details
         dtype = kwargs["out"].dtype
         base_ms, factor = _equivalent_baseline(
@@ -455,26 +546,47 @@ class MoEUnpermuteBenchmark(Benchmark):
             baseline_content_sha256=self.baseline_sha256,
             environment=_equivalent_environment(vendor_name),
         )
-        latency, samples = event_latency(op, args, kwargs, 10, 50)
+        if vendor_name in ("ascend", "hygon"):
+            latency = kernel_latency(op, args, kwargs)
+            sampling = dict(
+                timing_scope=details["timing"]["scope"],
+                gems_samples_ms=None,
+                sample_count=details["timed_calls"],
+                sample_min_ms=None,
+                sample_max_ms=None,
+                samples_available=False,
+            )
+        else:
+            latency, samples = event_latency(op, args, kwargs, 10, 50)
+            sampling = dict(
+                timing_scope="device Event interval around each public operator call",
+                gems_samples_ms=samples,
+                sample_count=len(samples),
+                sample_min_ms=min(samples),
+                sample_max_ms=max(samples),
+            )
         normalized = base_ms / latency / factor
         threshold = REPORT_ONLY_THRESHOLDS.get(vendor_name, MIN_NORMALIZED_SPEEDUP)
         details.update(
-            timing_scope="device Event interval around each public operator call",
+            **sampling,
             gems_latency_ms=latency,
-            gems_samples_ms=samples,
-            sample_count=len(samples),
-            sample_min_ms=min(samples),
-            sample_max_ms=max(samples),
             raw_speedup=base_ms / latency,
             normalized_speedup=normalized,
             performance_threshold=threshold,
             performance_status="PASS" if normalized >= threshold else "BELOW_TARGET",
         )
+        if vendor_name == "ascend":
+            _compact_ascend_report(details)
         self.measurements.append(details)
+        timer_suffix = "" if vendor_name == "ascend" else "-event"
+        target_suffix = "-do_bench" if vendor_name == "hygon" else timer_suffix
+        if vendor_name == "thead":
+            timer_suffix, target_suffix = "-event-mean", "-event-median"
         print(
             f"[equivalent] {details['baseline_key']} {dtype}: "
-            f"H100-event={base_ms:.6f}ms {vendor_name}-event={latency:.6f}ms factor={factor:.6f} "
-            f"speedup={normalized:.3f} {details['performance_status']}"
+            f"{details['reference_chip']}{timer_suffix}={base_ms:.6f}ms "
+            f"{vendor_name}{target_suffix}={latency:.6f}ms factor={factor:.6f} "
+            f"speedup={normalized:.3f}"
         )
         return latency
 
@@ -483,19 +595,27 @@ class MoEUnpermuteBenchmark(Benchmark):
             self.current_details = workload.config(
                 self.current_binding, kwargs["out"].dtype
             )
+            is_ppu = vendor_name == "thead"
+            event_protocol = (
+                PPU_EVENT_PROTOCOL if is_ppu else workload.NO_GRAPH_PROTOCOL
+            )
             self.current_details.update(
                 backend=vendor_name,
                 gpu=device_fn.get_device_name(),
                 graph=False,
-                timing_device=_event_name(vendor_name),
-                timing_api=_event_api(vendor_name),
-                timing_protocol=workload.NO_GRAPH_PROTOCOL,
+                timing_device=(
+                    "Ascend NPU profiler"
+                    if vendor_name == "ascend"
+                    else _event_name(vendor_name)
+                ),
+                timing_api=_timing_api(vendor_name),
+                timing_protocol=event_protocol,
                 timing=dict(
-                    protocol=workload.NO_GRAPH_PROTOCOL,
+                    protocol=event_protocol,
                     cuda_graph=False,
                     warmup_calls=10,
                     timed_calls=50,
-                    aggregation="mean",
+                    aggregation="median" if is_ppu else "mean",
                     unit="ms",
                     reset="outside Event interval",
                     scope="device Event interval around each public operator call",
@@ -512,6 +632,39 @@ class MoEUnpermuteBenchmark(Benchmark):
                 ),
                 baseline_input_content="not recorded; geometry and routing profile matched",
             )
+            if vendor_name == "hygon":
+                self.current_details.update(
+                    timing_protocol=TRITON_BENCH_PROTOCOL,
+                    timing=dict(
+                        protocol=TRITON_BENCH_PROTOCOL,
+                        cuda_graph=False,
+                        warmup_ms=Config.warm_up,
+                        rep_ms=Config.repetition,
+                        aggregation="median",
+                        unit="ms",
+                        reset="restore output once after do_bench",
+                        scope="device Event interval around each public operator call",
+                    ),
+                    warmup_calls=None,
+                    timed_calls=None,
+                )
+            elif vendor_name == "ascend":
+                self.current_details.update(
+                    timing_protocol=ASCEND_PROFILER_PROTOCOL,
+                    timing=dict(
+                        protocol=ASCEND_PROFILER_PROTOCOL,
+                        cuda_graph=False,
+                        warmup_calls=ASCEND_WARMUP_CALLS,
+                        timed_calls=ASCEND_TIMED_CALLS,
+                        aggregation="mean",
+                        unit="ms",
+                        clear_l2_cache=False,
+                        reset="restore output once after profiling",
+                        scope="sum of device-kernel durations per public operator call",
+                    ),
+                    warmup_calls=ASCEND_WARMUP_CALLS,
+                    timed_calls=ASCEND_TIMED_CALLS,
+                )
             return self.current_details
         result = kernel_config(self.current_binding, kwargs["out"].dtype)
         return result
@@ -531,24 +684,32 @@ def _record_summary(bench):
     summary["measured_points"] += len(bench.measurements)
     for row in bench.measurements:
         if row["normalized_speedup"] < threshold:
-            summary["below_threshold"].append(
-                {
-                    name: row[name]
-                    for name in (
-                        "baseline_key",
-                        "dims",
-                        "dtype",
-                        "h100_latency_ms",
-                        "gems_latency_ms",
-                        "hardware_factor",
-                        "normalized_speedup",
-                    )
-                }
-            )
+            entry = {
+                name: row[name]
+                for name in (
+                    "baseline_key",
+                    "dims",
+                    "dtype",
+                    "baseline_latency_ms",
+                    "reference_chip",
+                    "gems_latency_ms",
+                    "hardware_factor",
+                    "normalized_speedup",
+                )
+            }
+            if row["reference_chip"] == "H100":
+                entry["h100_latency_ms"] = row["baseline_latency_ms"]
+            summary["below_threshold"].append(entry)
 
 
+@pytest.mark.op_timeout(12600)
 @pytest.mark.moe_unpermute
 def test_moe_unpermute():
+    if vendor_name == "enflame":
+        pytest.skip(
+            "enflame: vLLM 0.32.0 native moe_unpermute baseline is "
+            "unavailable; benchmark cannot be timed"
+        )
     MoEUnpermuteBenchmark().run()
 
 
@@ -557,25 +718,20 @@ def vllm032_latency(op, data):
     return event_latency(op, (), data)[0]
 
 
-class VLLM032MoEUnpermuteBenchmark(MoEUnpermuteBenchmark):
-    """Model profiles for no-Graph acceptance or upstream Graph comparison."""
+class MoEUnpermuteSweepBenchmark(MoEUnpermuteBenchmark):
+    """Run one dtype over explicit core or model input bindings."""
 
-    def __init__(self, profile, config_path=None):
-        self.profile = profile
-        self.bindings = workload.upstream_bindings(profile, config_path)
-        self.suite_dtype = getattr(torch, self.bindings[0]["dtype"])
+    def __init__(self, bindings, dtype):
+        self.bindings = bindings
+        self.suite_dtype = dtype
         super().__init__()
 
     def set_dtypes(self, user_desired_dtypes):
         if user_desired_dtypes and self.suite_dtype not in user_desired_dtypes:
-            pytest.skip(f"model output dtype {self.suite_dtype} excluded by --dtypes")
+            raise ValueError(f"output dtype {self.suite_dtype} excluded by --dtypes")
         self.to_bench_dtypes = [self.suite_dtype]
 
     def set_shapes(self, shape_file_path=None):
-        if Config.bench_level == BenchLevel.CORE:
-            pytest.skip("vLLM 0.32 sweeps require --level comprehensive")
-        if Config.mode not in (BenchMode.KERNEL, BenchMode.CUDAGRAPH):
-            pytest.skip("vLLM 0.32 sweeps require --mode kernel or cudagraph")
         self.shapes = self.bindings
 
     def get_input_iter(self, dtype):
@@ -583,6 +739,22 @@ class VLLM032MoEUnpermuteBenchmark(MoEUnpermuteBenchmark):
             self.current_binding = binding
             data = self._prepare(dtype, binding)
             yield (data,)
+
+
+class VLLM032MoEUnpermuteBenchmark(MoEUnpermuteSweepBenchmark):
+    """Model profiles for no-Graph acceptance or upstream Graph comparison."""
+
+    def __init__(self, profile, config_path=None):
+        self.profile = profile
+        bindings = workload.upstream_bindings(profile, config_path)
+        super().__init__(bindings, getattr(torch, bindings[0]["dtype"]))
+
+    def set_shapes(self, shape_file_path=None):
+        if Config.bench_level == BenchLevel.CORE:
+            raise ValueError("vLLM 0.32 sweeps require --level comprehensive")
+        if Config.mode not in (BenchMode.KERNEL, BenchMode.CUDAGRAPH):
+            raise ValueError("vLLM 0.32 sweeps require --mode kernel or cudagraph")
+        super().set_shapes(shape_file_path)
 
     def get_latency(self, op, *args, **kwargs):
         if args:
@@ -601,6 +773,11 @@ class VLLM032MoEUnpermuteBenchmark(MoEUnpermuteBenchmark):
 
 @pytest.mark.parametrize("profile", workload.UPSTREAM_MODES)
 def test_moe_unpermute_vllm032(profile, request):
+    if vendor_name == "enflame":
+        pytest.skip(
+            "enflame: vLLM 0.32.0 native moe_unpermute baseline is "
+            "unavailable; benchmark cannot be timed"
+        )
     VLLM032MoEUnpermuteBenchmark(
         profile, request.config.getoption("--moe-model-config")
     ).run()

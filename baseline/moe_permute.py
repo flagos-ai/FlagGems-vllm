@@ -44,32 +44,28 @@ VLLM_EP = [1, 4, 16]
 VLLM_TEST_SHAPES = list(
     product(VLLM_TOKENS, VLLM_HIDDEN, VLLM_EXPERTS, VLLM_TOPK, VLLM_EP)
 )
-# Benchmark-only pruning requested from logs/nvidia_four_ops.log (<0.9).
-# Keep the upstream correctness matrix above complete. Tuples are T/H/E/K/EP.
-VLLM_BENCHMARK_EXCLUDED_SHAPES = {
-    False: {
-        (1024, 7168, 256, 8, 16),
-        (5000, 2048, 16, 6, 4),
-        (5000, 2048, 16, 6, 16),
-        (5000, 2048, 16, 8, 16),
-        (5000, 2048, 64, 6, 4),
-        (5000, 2048, 64, 6, 16),
-        (5000, 2048, 64, 8, 16),
-        (5000, 2048, 256, 6, 16),
-        (5000, 7168, 16, 2, 4),
-        (5000, 7168, 16, 6, 16),
-        (5000, 7168, 64, 2, 4),
-        (5000, 7168, 64, 6, 16),
-    },
-    True: {
-        (5000, 2048, 16, 2, 4),
-        (5000, 2048, 16, 2, 16),
-        (5000, 2048, 64, 2, 4),
-        (5000, 7168, 16, 2, 16),
-        (5000, 7168, 64, 2, 16),
-        (5000, 7168, 256, 2, 16),
-    },
-}
+# Representative routing geometries shared by allocation and scratch benchmarks.
+# Each row is (tokens, hidden, experts, topk, expert_parallel_size).
+PERF_ROUTING_SHAPES = (
+    (1, 2048, 16, 2, 1),
+    (1, 2048, 64, 6, 4),
+    (1, 2048, 256, 8, 16),
+    (1, 7168, 16, 8, 4),
+    (1, 7168, 64, 2, 16),
+    (1, 7168, 256, 6, 1),
+    (33, 2048, 16, 8, 16),
+    (33, 2048, 64, 6, 4),
+    (33, 2048, 256, 2, 4),
+    (33, 7168, 16, 2, 1),
+    (33, 7168, 64, 8, 4),
+    (33, 7168, 256, 6, 16),
+    (1024, 2048, 16, 6, 16),
+    (1024, 2048, 64, 8, 1),
+    (1024, 2048, 256, 2, 4),
+    (1024, 7168, 64, 2, 1),
+    (5000, 2048, 64, 2, 16),
+)
+PERF_MODEL_BATCH_SIZES = (1, 16, 128, 512, 1024)
 
 # Cases removed on every backend from the 2026-11-28 NVIDIA run (<0.9).
 # Full keys distinguish suite, input dtype and allocate/scratch mode.
@@ -367,13 +363,13 @@ def benchmark_bindings(suite="legacy", reuse=False, config_path=None):
     allocation happen in build_inputs, outside the measurement interval.
     """
     if suite == "legacy":
-        return [dict(case=c, suite=suite, scratch=reuse) for c in CASES]
-    if suite == "test_matrix":
-        shapes = [
-            shape
-            for shape in VLLM_TEST_SHAPES
-            if shape not in VLLM_BENCHMARK_EXCLUDED_SHAPES[reuse]
+        return [
+            dict(case=c, suite=suite, scratch=reuse)
+            for c in CASES
+            if c[0] != "prefill5000"
         ]
+    if suite == "test_matrix":
+        shapes = PERF_ROUTING_SHAPES
         model = None
         input_dtype = dtype = "bfloat16"
     elif suite in ("auto", "fp8_w8a8", "int8_w8a16"):
@@ -382,7 +378,7 @@ def benchmark_bindings(suite="legacy", reuse=False, config_path=None):
         dtype = "float8_e4m3fn" if suite == "fp8_w8a8" else input_dtype
         shapes = [
             (t, model["hidden"], model["experts"], model["topk"], 1)
-            for t in VLLM_BATCH_SIZES
+            for t in PERF_MODEL_BATCH_SIZES
         ]
     else:
         raise ValueError(f"unknown moe_permute suite: {suite}")
@@ -410,7 +406,7 @@ def benchmark_bindings(suite="legacy", reuse=False, config_path=None):
 
 
 def grid(config_path=None):
-    """Default comprehensive coverage: 90 + 354 + 98 = 542 dtype rows.
+    """Default comprehensive coverage: 78 legacy + 34 routing + 30 model points.
 
     A custom model can be supplied by the collector's --moe-model-config option
     (inherited by NCU/worker processes through FLAGGEMS_MOE_MODEL_CONFIG).

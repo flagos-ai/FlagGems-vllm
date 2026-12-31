@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 # Only enable cached launchers for the backend ABIs with verified stream,
 # pointer-specialization and launch-hook behavior.
+_PPU_LAUNCHER = ("triton.backends.ppu.driver", "HggcLauncher")
 _vendor = runtime.device.vendor_name
 _triton_version = triton.__version__.split(".")[:2]
 _npu_launch = _vendor == "ascend" and _triton_version == ["3", "5"]
@@ -27,7 +28,9 @@ _hygon_launch = _vendor == "hygon"
 _hcu_within_2gb = None
 _launch_plans = {}
 _tensor_guards = None
-if _npu_launch or (_vendor in ("nvidia", "hygon") and _triton_version == ["3", "6"]):
+if _npu_launch or (
+    _vendor in ("nvidia", "hygon", "thead") and _triton_version == ["3", "6"]
+):
     from triton import knobs
 
     if _hygon_launch and hasattr(triton.backends, "hcu"):
@@ -465,8 +468,11 @@ def _cuda_launcher(kernel, programs):
     run = kernel.run
     launch_metadata = (kernel.function, kernel.packed_metadata, None, None, None)
     if (
-        type(run).__module__ == "triton.backends.nvidia.driver"
-        and type(run).__name__ == "CudaLauncher"
+        (type(run).__module__, type(run).__name__)
+        in (
+            ("triton.backends.nvidia.driver", "CudaLauncher"),
+            _PPU_LAUNCHER,
+        )
         and getattr(run, "global_scratch_size", -1) == 0
         and getattr(run, "profile_scratch_size", -1) == 0
         and not getattr(run, "launch_cooperative_grid", True)
@@ -474,7 +480,7 @@ def _cuda_launcher(kernel, programs):
         and getattr(getattr(run, "launch", None), "__module__", None)
         == "__triton_launcher"
     ):
-        # For a zero-scratch CUDA kernel this wrapper only forwards launch
+        # The CUDA and PPU zero-scratch wrappers only forward launch
         # flags, scratch placeholders and metadata to the C entry. Capture the
         # driver's actual prefix with a copy so concurrent launchers and hooks
         # remain untouched. Never retain tensors, addresses or the stream.
@@ -495,6 +501,10 @@ def _cuda_launcher(kernel, programs):
 
 
 def _remember_launch(kernel, programs, tensors, scalars, page, rope):
+    if _vendor == "thead":
+        launcher = type(kernel.run)
+        if (launcher.__module__, launcher.__name__) != _PPU_LAUNCHER:
+            return
     if not (_current_device and (_npu_launch or _current_stream)) or any(
         type(t) is not torch.Tensor or t.data_ptr() % _decode_kernel.divisibility
         for t in tensors
@@ -596,6 +606,14 @@ def fused_kimi_k3_mla_decode_q_concat_ds_mla_insert(
     ):
         if _launch_if_cached(tensors, cache_block_size, rope):
             return
+    _decode_checked(tensors, cache_block_size, rope, _launch_decode)
+
+
+def _decode_checked(tensors, cache_block_size, rope, launch):
+    """Validate all buffers before dispatching a single decode operation."""
+    ql_nope, q_pe, kv_c_normed, k_pe, mqa_q, k_cache, slot_mapping = tensors[:7]
+    if rope:
+        position_ids, cos_sin_cache = tensors[7:]
     payload = tensors[:5]
     if any(not isinstance(t, torch.Tensor) for t in tensors):
         raise TypeError("expected tensor inputs and outputs")
@@ -645,24 +663,7 @@ def fused_kimi_k3_mla_decode_q_concat_ds_mla_insert(
         raise NotImplementedError("an active accelerator device is required")
     if batch == 0:
         return
-    vendor = runtime.device.vendor_name
     query_strides = (*ql_nope.stride()[:2], *q_pe.stride()[:2])
-    head_tile = 1
-    tile, minimum_heads = (8, 512) if vendor == "hygon" else (4, 4096)
-    if (
-        vendor in ("nvidia", "hygon")
-        and heads % tile == 0
-        and batch * heads >= minimum_heads
-        and all(stride % 8 == 0 for stride in query_strides)
-    ):
-        head_tile = tile
-    # Share the phase row and vector FMA across heads. Preserve enough independent
-    # programs on small batches to occupy the 910B vector cores.
-    if vendor == "ascend" and rope and heads % 4 == 0 and batch * heads >= 256:
-        head_tile = 8 if heads % 8 == 0 and batch * heads > 2048 else 4
-    total = batch * (heads // head_tile + 1)
-    # Ascend limits the number of programs in a launch to 65535.
-    limit = 65535 if vendor == "ascend" else 2**31 - 1
     pointers = (
         ql_nope,
         q_pe,
@@ -684,18 +685,39 @@ def fused_kimi_k3_mla_decode_q_concat_ds_mla_insert(
         heads,
         cache_block_size,
         rope,
-        head_tile,
     )
-    launch = _grouped_decode_kernel if head_tile > 1 else _decode_kernel
     with torch_device_fn.device(device):
-        for base in range(0, total, limit):
-            programs = min(total - base, limit)
-            scalars = (*metadata, base)
-            kernel, _ = launch[(programs,)](*pointers, *scalars)
-            if _tensor_guards and total <= limit:
-                _remember_launch(
-                    kernel, programs, tensors, scalars, cache_block_size, rope
-                )
+        launch(tensors, pointers, metadata)
+
+
+def _launch_decode(tensors, pointers, metadata):
+    batch = tensors[0].shape[0]
+    heads, cache_block_size, rope = metadata[9:]
+    query_strides = metadata[:4]
+    vendor = runtime.device.vendor_name
+    head_tile = 1
+    tile, minimum_heads = (8, 512) if vendor == "hygon" else (4, 4096)
+    if (
+        vendor in ("nvidia", "hygon", "thead")
+        and heads % tile == 0
+        and batch * heads >= minimum_heads
+        and all(stride % 8 == 0 for stride in query_strides)
+    ):
+        head_tile = tile
+    # Share the phase row and vector FMA across heads. Preserve enough independent
+    # programs on small batches to occupy the 910B vector cores.
+    if vendor == "ascend" and rope and heads % 4 == 0 and batch * heads >= 256:
+        head_tile = 8 if heads % 8 == 0 and batch * heads > 2048 else 4
+    total = batch * (heads // head_tile + 1)
+    # Ascend limits the number of programs in a launch to 65535.
+    limit = 65535 if vendor == "ascend" else 2**31 - 1
+    launch = _grouped_decode_kernel if head_tile > 1 else _decode_kernel
+    for base in range(0, total, limit):
+        programs = min(total - base, limit)
+        scalars = (*metadata, head_tile, base)
+        kernel, _ = launch[(programs,)](*pointers, *scalars)
+        if _tensor_guards and total <= limit:
+            _remember_launch(kernel, programs, tensors, scalars, cache_block_size, rope)
 
 
 __all__ = ["fused_kimi_k3_mla_decode_q_concat_ds_mla_insert"]

@@ -22,7 +22,7 @@ import triton.language as tl
 
 from flaggems_vllm.ops import logprob as _common
 from flaggems_vllm.ops.logprob import LogprobsTensors, LogprobTokenIdsState
-from flaggems_vllm.runtime.backend._metax.fused.top_k_per_row_prefill import (
+from flaggems_vllm.runtime.backend._metax.ops.top_k_per_row_prefill import (
     top_k_per_row_prefill,
 )
 

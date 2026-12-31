@@ -87,7 +87,16 @@ def grouped_gemma_rmsnorm(
     # unused row stride has padding or would require a 64-bit scalar.
     contiguous_rows = n == 1 or row_stride == dim
     weight_stride = 0 if weight.numel() == group_dim else group_dim
-    block_size = min(triton.next_power_of_2(group_dim), 1024)
+    # On small grids, spread a wide reduction across more warps and keep x
+    # live for the affine. Large grids favor the smaller two-pass tile.
+    programs = n * num_groups
+    wide_tile = programs <= 128 and 1024 < group_dim <= 8192
+    if wide_tile:
+        block_size = triton.next_power_of_2(group_dim)
+        num_warps = 16 if block_size > 4096 else 8
+    else:
+        block_size = min(triton.next_power_of_2(group_dim), 1024)
+        num_warps = 4
     device = runtime.torch_device_fn
     context = (
         nullcontext()
@@ -106,9 +115,9 @@ def grouped_gemma_rmsnorm(
             group_dim,
             block_size,
             contiguous_rows,
-            grid=(n * num_groups,),
+            grid=(programs,),
             warmup=False,
-            num_warps=4,
+            num_warps=num_warps,
             num_stages=1,
         )
     return output

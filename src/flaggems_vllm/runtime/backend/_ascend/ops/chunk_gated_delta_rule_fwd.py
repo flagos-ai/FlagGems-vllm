@@ -1453,7 +1453,11 @@ def _transpose_gate_beta_kernel(
     gate_tile = tl.load(input_g, boundary_check=(0,))
     beta_tile = tl.load(input_beta, boundary_check=(0,))
     tl.store(output_g, tl.trans(gate_tile), boundary_check=(1,))
-    tl.store(output_beta, tl.trans(beta_tile), boundary_check=(1,))
+    tl.store(
+        output_beta,
+        tl.trans(beta_tile).to(beta_transposed.dtype.element_ty),
+        boundary_check=(1,),
+    )
 
 
 @triton.jit
@@ -1642,7 +1646,6 @@ def _chunk_gated_delta_rule_fwd_stage0_4_one_tile(
     # 处理单个 (序列, head, chunk) tile —— 与原实现逐 tile 的计算完全一致，只是抽成
     # helper 供 chunk-parallel grid 调用，且不改动内部数值逻辑。
     o_t = tl.arange(0, BT)
-    o_t_f = o_t.to(tl.float32)
     global_t = i_t * BT + o_t
     mask_t = global_t < T_local
 
@@ -1686,21 +1689,13 @@ def _chunk_gated_delta_rule_fwd_stage0_4_one_tile(
             (BT, BK),
             (1, 0),
         )
-        b_k = tl.load(p_k, boundary_check=(0, 1))
+        # Zero tail rows before KKT so padded entries cannot pollute the inverse.
+        b_k = tl.load(p_k, boundary_check=(0, 1), padding_option="zero")
         b_A += tl.dot(b_k, tl.trans(b_k))
 
     if USE_G:
         b_A *= safe_exp(b_g[:, None] - b_g[None, :])
     b_A *= b_beta[:, None]
-    # Strictly-lower AND both indices in-range. The validity mask (mask_t) is
-    # essential: on tail chunks the b_k boundary padding can be garbage/NaN,
-    # so dot(b_k, b_kᵀ) leaves NaN in padded rows; without zeroing them here
-    # the NaN would propagate through the triangular inverse into valid rows.
-    b_A = tl.where(
-        (o_t_f[:, None] > o_t_f[None, :]) & mask_t[:, None] & mask_t[None, :],
-        b_A,
-        0.0,
-    )
 
     # -------------------------------------------------------------- #
     # Stage 4: A_inv = (I + A)^-1 via 16x16-blocked triangular inversion.
@@ -1708,7 +1703,7 @@ def _chunk_gated_delta_rule_fwd_stage0_4_one_tile(
     BC: tl.constexpr = 16
     NB: tl.constexpr = BT // BC
 
-    # (a) gather the NB strictly-lower 16x16 diagonal blocks of A
+    # (a) gather the NB 16x16 diagonal blocks of A
     b_D = tl.zeros([NB, BC, BC], dtype=tl.float32)
     for bi in range(NB):
         d_blk = tle.dsa.extract_slice(b_A, (bi * BC, bi * BC), (BC, BC), (1, 1))
@@ -1720,13 +1715,17 @@ def _chunk_gated_delta_rule_fwd_stage0_4_one_tile(
             strides=[1, 1, 1],
         )
 
-    # batched forward substitution: T = (I + A_bb)^-1 for every diagonal block
+    # Mask after slicing. On Ascend, slicing an arange-based mask can turn
+    # every index into the slice offset. The off-diagonal blocks used below
+    # are already strictly below the diagonal.
     o_c = tl.arange(0, BC).to(tl.float32)
-    is_lower = (o_c[:, None] > o_c[None, :]).to(tl.float32)
+    is_lower = o_c[:, None] > o_c[None, :]
+    b_D = tl.where(is_lower[None, :, :], -b_D, 0.0)
+
+    # batched forward substitution: T = (I + A_bb)^-1 for every diagonal block
     local_ori = tl.reshape(tl.trans(b_D, (1, 0, 2)), (BC, BC * NB))
-    b_D = -b_D * is_lower[None, :, :]
     for i in range(1, BC):
-        row_i = -tle.dsa.extract_slice(local_ori, (i, 0), (1, BC * NB), (BC * NB, 1))
+        row_i = tle.dsa.extract_slice(local_ori, (i, 0), (1, BC * NB), (BC * NB, 1))
         b_a = tl.reshape(row_i, (NB, BC))
         dot_i = tl.sum(tl.trans(b_a[:, :, None] * b_D, (1, 0, 2)), 0)
         b_a = b_a + dot_i
@@ -2076,7 +2075,9 @@ def chunk_gated_delta_rule_fwd_stage0_4(
 
     # Produce both contiguous [H, B, T] inputs in one vector-kernel launch.
     g_perm = torch.empty((H, B, T), device=g.device, dtype=g.dtype)
-    beta_perm = torch.empty((H, B, T), device=beta.device, dtype=beta.dtype)
+    # The fused inverse slices KKT into 16-row blocks. Widen beta here so
+    # Ascend cannot move those slices ahead of the BF16-to-FP32 conversion.
+    beta_perm = torch.empty((H, B, T), device=beta.device, dtype=torch.float32)
     transpose_block_t = 128
     _transpose_gate_beta_kernel[(triton.cdiv(T, transpose_block_t), B)](
         g,

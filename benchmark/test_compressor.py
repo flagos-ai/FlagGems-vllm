@@ -16,7 +16,12 @@ import pytest
 import torch
 
 import flaggems_vllm
-from tests.compressor_cases import PRODUCTION_CASES, make_inputs
+from tests.compressor_cases import (
+    PRODUCTION_CASES,
+    ascendc_norm_rope_dtype,
+    ascendc_th_inputs,
+    make_inputs,
+)
 
 from . import base
 
@@ -30,11 +35,28 @@ except ImportError:
 
 
 def _input_fn(case_name, dtype, device):
-    inputs = make_inputs(case_name, device=device, seed=42)
+    inputs = make_inputs(
+        case_name,
+        device=device,
+        seed=42,
+        norm_rope_dtype=ascendc_norm_rope_dtype(),
+    )
     yield (inputs,)
 
 
 class CompressorBenchmark(base.GenericBenchmark):
+    def get_latency(self, op, *args, **kwargs):
+        # Prepare the TH reference outside the timed region. Keep Gems in BSH.
+        if op is self.torch_op:
+            kwargs = ascendc_th_inputs(kwargs)
+        return super().get_latency(op, *args, **kwargs)
+
+    def record_shapes(self, *args, **kwargs):
+        shapes = super().record_shapes(*args, **kwargs)
+        if kwargs["x"].ndim == 3:
+            shapes["layout"] = "AscendC TH vs FlagGems BSH"
+        return shapes
+
     def set_shapes(self, shape_file_path=None):
         # Each "shape" is a production case name; the concrete layout comes
         # from the shared case registry (see tests/compressor_cases.py).
@@ -47,13 +69,18 @@ class CompressorBenchmark(base.GenericBenchmark):
 
 @pytest.mark.compressor
 @pytest.mark.skipif(
-    not HAS_VLLM_ASCEND or flaggems_vllm.vendor_name != "ascend",
+    flaggems_vllm.vendor_name != "enflame"
+    and (not HAS_VLLM_ASCEND or flaggems_vllm.vendor_name != "ascend"),
     reason="compressor benchmark needs the ascend vendor and the vllm-ascend AscendC baseline",
 )
 def test_compressor():
-    if not vllm_ascend_utils.enable_custom_op():
-        pytest.skip("vllm-ascend custom operators are unavailable")
-    baseline = torch.ops._C_ascend.compressor
+    if flaggems_vllm.vendor_name == "enflame":
+        # enflame has no vllm-ascend AscendC baseline; measure FlagGems latency only.
+        baseline = None
+    else:
+        if not vllm_ascend_utils.enable_custom_op():
+            pytest.skip("vllm-ascend custom operators are unavailable")
+        baseline = torch.ops._C_ascend.compressor
 
     bench = CompressorBenchmark(
         op_name="compressor",

@@ -15,14 +15,21 @@
 import pytest
 import torch
 
-from flaggems_vllm.ops.stage_deepseek_v4_mega_moe_inputs import (
-    stage_deepseek_v4_mega_moe_inputs,
-)
+import flaggems_vllm
+
+if flaggems_vllm.vendor_name == "enflame":
+    stage_deepseek_v4_mega_moe_inputs = flaggems_vllm.stage_deepseek_v4_mega_moe_inputs
+else:
+    from flaggems_vllm.ops.stage_deepseek_v4_mega_moe_inputs import (
+        stage_deepseek_v4_mega_moe_inputs,
+    )
 
 from . import base
 
 
 def _supports_fp8e4nv():
+    if flaggems_vllm.vendor_name == "enflame":
+        return True
     if not torch.cuda.is_available():
         return False
     major, _ = torch.cuda.get_device_capability()

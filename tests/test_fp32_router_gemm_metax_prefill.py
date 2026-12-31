@@ -6,6 +6,8 @@ import torch
 import flaggems_vllm as fgv
 from flaggems_vllm.runtime import device
 
+from . import accuracy_utils as utils
+
 pytestmark = pytest.mark.skipif(
     device.vendor_name != "metax", reason="MetaX prefill path"
 )
@@ -74,6 +76,7 @@ def test_prefill_graph_changed_inputs():
     with torch.cuda.graph(graph):
         result = fgv.fp32_router_gemm(x, w)
     x.mul_(0.25)
+    result.fill_(float("nan"))
     graph.replay()
     torch.cuda.synchronize()
     check(result, torch.nn.functional.linear(x.cpu().float(), w.cpu()))
@@ -87,7 +90,8 @@ def test_prefill_nonfinite_and_input_preservation():
     result = fgv.fp32_router_gemm(x, w)
     assert torch.isnan(result[0]).all()
     assert torch.isposinf(result[1]).all()
-    assert torch.equal(result[2:], torch.zeros_like(result[2:]))
+    expected = utils.to_reference(torch.zeros_like(result[2:]))
+    utils.gems_assert_equal(result[2:], expected)
     assert torch.isnan(x[0, 0]) and torch.isposinf(x[1, 0])
 
 

@@ -2,6 +2,7 @@
 # Copyright 2026 FlagOS Contributors
 """Native recurrent GDN workloads; preserve the benchmark's strided inputs."""
 
+import importlib
 import math
 
 import torch
@@ -27,18 +28,24 @@ PERF_CASES = [
 def native():
     """The native name differs from this repository's public `_fwd` export."""
     global NATIVE_UNAVAILABLE_REASON
-    try:
-        from vllm.model_executor.layers.fla.ops.fused_recurrent import (
-            fused_recurrent_gated_delta_rule,
-        )
-    except (ImportError, AttributeError) as exc:
-        NATIVE_UNAVAILABLE_REASON = repr(exc)
-        return None
-    op = fused_recurrent_gated_delta_rule
-    NATIVE_UNAVAILABLE_REASON = (
-        None if callable(op) else "Native recurrent GDN entry is not callable"
-    )
-    return op if callable(op) else None
+    errors = []
+    for module in (
+        "vllm.third_party.flash_linear_attention.ops.fused_recurrent",
+        "vllm.model_executor.layers.fla.ops.fused_recurrent",
+    ):
+        try:
+            op = getattr(importlib.import_module(module), OP_NAME)
+        except (ImportError, AttributeError) as exc:
+            errors.append(f"{module}: {exc!r}")
+            continue
+        if callable(op) and not getattr(op, "__module__", "").startswith(
+            "flaggems_vllm"
+        ):
+            NATIVE_UNAVAILABLE_REASON = None
+            return op
+        errors.append(f"{module}.{OP_NAME} has no independent native callable")
+    NATIVE_UNAVAILABLE_REASON = "; ".join(errors)
+    return None
 
 
 def grid():
@@ -62,6 +69,10 @@ def unsupported_reason(binding, dtype):
             "has stride=2 (previously caused illegal device access). "
             "Retained as an unsupported row pending native stride support."
         )
+    if case[8]:
+        # The NV kernel takes only the state pool's row stride and addresses
+        # [head, value, key] as dense, even when Q/K/V are made contiguous.
+        return "Native vLLM assumes dense inner state dimensions; state has stride 2."
     return None
 
 

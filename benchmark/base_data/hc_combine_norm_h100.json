@@ -1,0 +1,2425 @@
+{
+  "_environment": {
+    "hardware": {
+      "gpu": {
+        "name": "NVIDIA H100 80GB HBM3",
+        "total_memory_bytes": 84942979072,
+        "total_memory_gib": 79.11,
+        "compute_capability": "9.0",
+        "multiprocessor_count": 132,
+        "driver_version": "535.183.06"
+      },
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8558",
+      "cpu_architecture": "x86_64",
+      "cpu_socket_count": 2,
+      "physical_cpu_core_count": 96,
+      "logical_cpu_count": 192,
+      "cpu_threads_per_core": 2,
+      "numa_node_count": 2,
+      "process_cpu_affinity_count": 192,
+      "hypervisor_vendor": null
+    },
+    "software": {
+      "os": "Linux",
+      "os_release": "5.15.0-105-generic",
+      "machine": "x86_64",
+      "python": "3.12.13",
+      "packages": {
+        "torch": "2.13.0",
+        "triton": "3.6.0",
+        "vllm": "0.32.0",
+        "sglang": null
+      },
+      "torch_cuda_version": "13.0",
+      "nvcc_version": null,
+      "ncu_version": "NVIDIA (R) Nsight Compute Command Line Profiler\nCopyright (c) 2018-2026 NVIDIA Corporation\nVersion 2026.3.1.0 (build 38829034) (public-release)"
+    },
+    "environment_variables": {
+      "CUDA_DEVICE_ORDER": null
+    },
+    "reference_chip": "H100"
+  },
+  "_scaling_factors": {
+    "reference_chip": "H100",
+    "source_specs": "hardware_specs.json",
+    "chips": [
+      {
+        "vendor": "nvidia",
+        "chip": "H800",
+        "measured": {
+          "bandwidth_gbps": 1.0,
+          "tensor": {
+            "bf16": 1.0,
+            "fp16": 0.95861,
+            "fp32": 1.0,
+            "tf32": 1.037078,
+            "int8": 1.012001,
+            "fp64": 0.016979,
+            "fp8": 0.953978
+          },
+          "vector": {
+            "bf16": 1.00015,
+            "fp16": 1.00015,
+            "fp32": 1.007437,
+            "int8": 0.9997,
+            "fp64": 0.034124,
+            "fp8": null
+          }
+        }
+      },
+      {
+        "vendor": "nvidia",
+        "chip": "H100",
+        "measured": {
+          "bandwidth_gbps": 1.0,
+          "tensor": {
+            "bf16": 1.0,
+            "fp16": 1.0,
+            "fp32": 1.0,
+            "tf32": 1.0,
+            "int8": 1.0,
+            "fp64": 1.0,
+            "fp8": 1.0
+          },
+          "vector": {
+            "bf16": 1.0,
+            "fp16": 1.0,
+            "fp32": 1.0,
+            "int8": 1.0,
+            "fp64": 1.0,
+            "fp8": null
+          }
+        }
+      },
+      {
+        "vendor": "thead",
+        "chip": "PPU-ZW810E",
+        "measured": {
+          "bandwidth_gbps": 0.66226,
+          "tensor": {
+            "bf16": 0.133197,
+            "fp16": 0.136763,
+            "fp32": 0.561111,
+            "tf32": 0.124446,
+            "int8": 0.114325,
+            "fp64": 0.112063,
+            "fp8": null
+          },
+          "vector": {
+            "bf16": 0.818645,
+            "fp16": 0.829287,
+            "fp32": 0.420094,
+            "int8": 0.198592,
+            "fp64": 0.208645,
+            "fp8": null
+          }
+        }
+      },
+      {
+        "vendor": "enflame",
+        "chip": "S60",
+        "measured": {
+          "bandwidth_gbps": 0.150341,
+          "tensor": {
+            "bf16": 0.135387,
+            "fp16": 0.138772,
+            "fp32": 0.672634,
+            "tf32": null,
+            "int8": 0.136002,
+            "fp64": null,
+            "fp8": null
+          },
+          "vector": {
+            "bf16": 0.026229,
+            "fp16": 0.026229,
+            "fp32": 0.029747,
+            "int8": 0.013334,
+            "fp64": null,
+            "fp8": null
+          }
+        }
+      },
+      {
+        "vendor": "ascend",
+        "chip": "Ascend910B4",
+        "measured": {
+          "bandwidth_gbps": 0.389412,
+          "tensor": {
+            "bf16": 0.035172,
+            "fp16": 0.035917,
+            "fp32": 0.416872,
+            "tf32": null,
+            "int8": 0.035266,
+            "fp64": null,
+            "fp8": null
+          },
+          "vector": {
+            "bf16": 0.02488,
+            "fp16": 0.031175,
+            "fp32": 0.025194,
+            "int8": 0.004719,
+            "fp64": null,
+            "fp8": null
+          }
+        }
+      },
+      {
+        "vendor": "metax",
+        "chip": "C550",
+        "measured": {
+          "bandwidth_gbps": 0.472539,
+          "tensor": {
+            "bf16": 0.285784,
+            "fp16": 0.285786,
+            "fp32": 0.816461,
+            "tf32": 0.275671,
+            "int8": 0.294509,
+            "fp64": null,
+            "fp8": null
+          },
+          "vector": {
+            "bf16": 0.041667,
+            "fp16": 0.136091,
+            "fp32": 0.546062,
+            "int8": 0.06802,
+            "fp64": 0.073448,
+            "fp8": null
+          }
+        }
+      },
+      {
+        "vendor": "kunlunxin",
+        "chip": "P800",
+        "measured": {
+          "bandwidth_gbps": 0.206687,
+          "tensor": {
+            "bf16": 0.032282,
+            "fp16": 0.033095,
+            "fp32": null,
+            "tf32": 0.064397,
+            "int8": null,
+            "fp64": null,
+            "fp8": null
+          },
+          "vector": {
+            "bf16": 0.017536,
+            "fp16": 0.036571,
+            "fp32": 0.038549,
+            "int8": 0.000899,
+            "fp64": null,
+            "fp8": null
+          }
+        }
+      },
+      {
+        "vendor": "mthreads",
+        "chip": "MTT-S5000",
+        "measured": {
+          "bandwidth_gbps": 0.42387,
+          "tensor": {
+            "bf16": 0.46863,
+            "fp16": 0.479161,
+            "fp32": 0.585391,
+            "tf32": 0.46622,
+            "int8": 0.469014,
+            "fp64": 0.229787,
+            "fp8": 0.481298
+          },
+          "vector": {
+            "bf16": 0.285072,
+            "fp16": 0.284922,
+            "fp32": 0.257247,
+            "int8": 0.094988,
+            "fp64": null,
+            "fp8": null
+          }
+        }
+      },
+      {
+        "vendor": "hygon",
+        "chip": "BW1000",
+        "measured": {
+          "bandwidth_gbps": 0.473529,
+          "tensor": {
+            "bf16": 0.494279,
+            "fp16": 0.504655,
+            "fp32": 1.253704,
+            "tf32": 0.492998,
+            "int8": 0.496474,
+            "fp64": 0.492561,
+            "fp8": 0.256008
+          },
+          "vector": {
+            "bf16": 0.110012,
+            "fp16": 0.454736,
+            "fp32": 0.230536,
+            "int8": 0.114091,
+            "fp64": 0.492038,
+            "fp8": null
+          }
+        }
+      },
+      {
+        "vendor": "iluvatar",
+        "chip": "BI-V150",
+        "measured": {
+          "bandwidth_gbps": 0.184332,
+          "tensor": {
+            "bf16": 0.123002,
+            "fp16": 0.130986,
+            "fp32": 0.672428,
+            "tf32": null,
+            "int8": 0.18882,
+            "fp64": null,
+            "fp8": 0.055436
+          },
+          "vector": {
+            "bf16": 0.461301,
+            "fp16": 0.469409,
+            "fp32": 0.232448,
+            "int8": 0.119837,
+            "fp64": null,
+            "fp8": null
+          }
+        }
+      }
+    ]
+  },
+  "hc_combine_norm": {
+    "label": {
+      "vllm": "0.32.0",
+      "torch": "2.13.0"
+    },
+    "native_api": "ops.hc_combine_norm",
+    "_collection": {
+      "reference_chip": "H100",
+      "source_sha256": "86ca77bcd407b28df112ce4fff4fe5d20320030ff5f029400abb7033deaf229b",
+      "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median",
+      "graph": false,
+      "environment": {
+        "hardware": {
+          "gpu": {
+            "name": "NVIDIA H100 80GB HBM3",
+            "total_memory_bytes": 84942979072,
+            "total_memory_gib": 79.11,
+            "compute_capability": "9.0",
+            "multiprocessor_count": 132,
+            "driver_version": "535.183.06"
+          },
+          "cpu_model": "INTEL(R) XEON(R) PLATINUM 8558",
+          "cpu_architecture": "x86_64",
+          "cpu_socket_count": 2,
+          "physical_cpu_core_count": 96,
+          "logical_cpu_count": 192,
+          "cpu_threads_per_core": 2,
+          "numa_node_count": 2,
+          "process_cpu_affinity_count": 192,
+          "hypervisor_vendor": null
+        },
+        "software": {
+          "os": "Linux",
+          "os_release": "5.15.0-105-generic",
+          "machine": "x86_64",
+          "python": "3.12.13",
+          "packages": {
+            "torch": "2.13.0",
+            "triton": "3.6.0",
+            "vllm": "0.32.0",
+            "sglang": null
+          },
+          "torch_cuda_version": "13.0",
+          "nvcc_version": null,
+          "ncu_version": "NVIDIA (R) Nsight Compute Command Line Profiler\nCopyright (c) 2018-2026 NVIDIA Corporation\nVersion 2026.3.1.0 (build 38829034) (public-release)"
+        },
+        "environment_variables": {
+          "CUDA_DEVICE_ORDER": null
+        },
+        "reference_chip": "H100"
+      }
+    },
+    "shapes": {
+      "[2, 4, 2560, 1]": {
+        "torch.bfloat16": {
+          "config": {
+            "case_id": "n2_hc4_h2560",
+            "native_api": "vllm.models.qwen4_exp.nvidia.ops.hc.hc_combine_norm",
+            "native_version": "0.32.0",
+            "binding": {
+              "n": 2,
+              "has_logits": true,
+              "hc": 4,
+              "h": 2560,
+              "shared": false,
+              "layout": "dense",
+              "weight_rank": 1,
+              "eps": 1e-06,
+              "seed": 0,
+              "source_kind": "upstream-test",
+              "scenario": "upstream",
+              "source_url": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/tests/models/qwen4_exp/test_hc_ops.py#L71-L94",
+              "dtype": "bfloat16",
+              "block_dtype": "bfloat16",
+              "logits_dtype": "bfloat16",
+              "weight_dtype": "bfloat16"
+            },
+            "workload_source": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/tests/models/qwen4_exp/test_hc_ops.py#L71-L94",
+            "workload_source_kind": "upstream-test",
+            "workload_scenario": "upstream",
+            "model_config_reference": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/models/qwen4_exp/config.py#L28-L67",
+            "is_model_trace": false,
+            "inputs": {
+              "residual": {
+                "shape": [
+                  2,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              },
+              "block_output": {
+                "shape": [
+                  2,
+                  2560
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  2560,
+                  1
+                ]
+              },
+              "injection_logits": {
+                "shape": [
+                  2,
+                  4
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  4,
+                  1
+                ]
+              },
+              "norm_weight": {
+                "shape": [
+                  10240
+                ],
+                "dtype": "torch.bfloat16"
+              },
+              "eps": {
+                "scalar": 1e-06
+              },
+              "hc_count": {
+                "scalar": 4
+              }
+            },
+            "outputs": {
+              "combined": {
+                "shape": [
+                  2,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              },
+              "normalized": {
+                "shape": [
+                  2,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              }
+            },
+            "graph": false,
+            "compute_dtype": "float32",
+            "rounding_boundary": "combine -> residual dtype -> float32 normalization",
+            "mutated_inputs": [],
+            "alias": "two fresh independent outputs; neither aliases an input"
+          },
+          "T_us": 6.752000190317631,
+          "latency_ms": 0.006752000190317631,
+          "F_cuda": 226304.0,
+          "F_tensor": 0.0,
+          "B_mem": 82688.0,
+          "U_cuda": 0.165452,
+          "U_tensor": 0.0032129999999999997,
+          "U_mem": 0.518426,
+          "U_bottle_neck": 0.518426,
+          "bottle_neck_unit": "mem",
+          "num_kernels": 1,
+          "per_kernel": [
+            {
+              "name": "_hc_combine_norm_kernel",
+              "F_cuda": 226304.0,
+              "F_tensor": 0.0,
+              "B_mem": 82688.0,
+              "U_cuda": 0.165452,
+              "U_tensor": 0.003213,
+              "U_mem": 0.518426,
+              "T_us": 6.752000190317631
+            }
+          ],
+          "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+        }
+      },
+      "[1, 4, 2048, 1]": {
+        "torch.bfloat16": {
+          "config": {
+            "case_id": "n1_hc4_h2048",
+            "native_api": "vllm.models.qwen4_exp.nvidia.ops.hc.hc_combine_norm",
+            "native_version": "0.32.0",
+            "binding": {
+              "n": 1,
+              "has_logits": true,
+              "hc": 4,
+              "h": 2048,
+              "shared": false,
+              "layout": "dense",
+              "weight_rank": 1,
+              "eps": 1e-06,
+              "seed": 0,
+              "source_kind": "synthetic-coverage",
+              "scenario": "decode",
+              "source_url": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/transformers_utils/configs/qwen3_next.py#L189-L197",
+              "dtype": "bfloat16",
+              "block_dtype": "bfloat16",
+              "logits_dtype": "bfloat16",
+              "weight_dtype": "bfloat16"
+            },
+            "workload_source": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/transformers_utils/configs/qwen3_next.py#L189-L197",
+            "workload_source_kind": "synthetic-coverage",
+            "workload_scenario": "decode",
+            "model_config_reference": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/models/qwen4_exp/config.py#L28-L67",
+            "is_model_trace": false,
+            "inputs": {
+              "residual": {
+                "shape": [
+                  1,
+                  8192
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  8192,
+                  1
+                ]
+              },
+              "block_output": {
+                "shape": [
+                  1,
+                  2048
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  2048,
+                  1
+                ]
+              },
+              "injection_logits": {
+                "shape": [
+                  1,
+                  4
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  4,
+                  1
+                ]
+              },
+              "norm_weight": {
+                "shape": [
+                  8192
+                ],
+                "dtype": "torch.bfloat16"
+              },
+              "eps": {
+                "scalar": 1e-06
+              },
+              "hc_count": {
+                "scalar": 4
+              }
+            },
+            "outputs": {
+              "combined": {
+                "shape": [
+                  1,
+                  8192
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  8192,
+                  1
+                ]
+              },
+              "normalized": {
+                "shape": [
+                  1,
+                  8192
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  8192,
+                  1
+                ]
+              }
+            },
+            "graph": false,
+            "compute_dtype": "float32",
+            "rounding_boundary": "combine -> residual dtype -> float32 normalization",
+            "mutated_inputs": [],
+            "alias": "two fresh independent outputs; neither aliases an input"
+          },
+          "T_us": 6.591999903321266,
+          "latency_ms": 0.006591999903321266,
+          "F_cuda": 70144.0,
+          "F_tensor": 0.0,
+          "B_mem": 45824.0,
+          "U_cuda": 0.05928,
+          "U_tensor": 0.00177,
+          "U_mem": 0.316299,
+          "U_bottle_neck": 0.316299,
+          "bottle_neck_unit": "mem",
+          "num_kernels": 1,
+          "per_kernel": [
+            {
+              "name": "_hc_combine_norm_kernel",
+              "F_cuda": 70144.0,
+              "F_tensor": 0.0,
+              "B_mem": 45824.0,
+              "U_cuda": 0.05928,
+              "U_tensor": 0.00177,
+              "U_mem": 0.316299,
+              "T_us": 6.591999903321266
+            }
+          ],
+          "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+        }
+      },
+      "[8, 4, 2048, 1]": {
+        "torch.bfloat16": {
+          "config": {
+            "case_id": "n8_hc4_h2048",
+            "native_api": "vllm.models.qwen4_exp.nvidia.ops.hc.hc_combine_norm",
+            "native_version": "0.32.0",
+            "binding": {
+              "n": 8,
+              "has_logits": true,
+              "hc": 4,
+              "h": 2048,
+              "shared": false,
+              "layout": "dense",
+              "weight_rank": 1,
+              "eps": 1e-06,
+              "seed": 0,
+              "source_kind": "synthetic-coverage",
+              "scenario": "decode",
+              "source_url": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/transformers_utils/configs/qwen3_next.py#L189-L197",
+              "dtype": "bfloat16",
+              "block_dtype": "bfloat16",
+              "logits_dtype": "bfloat16",
+              "weight_dtype": "bfloat16"
+            },
+            "workload_source": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/transformers_utils/configs/qwen3_next.py#L189-L197",
+            "workload_source_kind": "synthetic-coverage",
+            "workload_scenario": "decode",
+            "model_config_reference": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/models/qwen4_exp/config.py#L28-L67",
+            "is_model_trace": false,
+            "inputs": {
+              "residual": {
+                "shape": [
+                  8,
+                  8192
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  8192,
+                  1
+                ]
+              },
+              "block_output": {
+                "shape": [
+                  8,
+                  2048
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  2048,
+                  1
+                ]
+              },
+              "injection_logits": {
+                "shape": [
+                  8,
+                  4
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  4,
+                  1
+                ]
+              },
+              "norm_weight": {
+                "shape": [
+                  8192
+                ],
+                "dtype": "torch.bfloat16"
+              },
+              "eps": {
+                "scalar": 1e-06
+              },
+              "hc_count": {
+                "scalar": 4
+              }
+            },
+            "outputs": {
+              "combined": {
+                "shape": [
+                  8,
+                  8192
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  8192,
+                  1
+                ]
+              },
+              "normalized": {
+                "shape": [
+                  8,
+                  8192
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  8192,
+                  1
+                ]
+              }
+            },
+            "graph": false,
+            "compute_dtype": "float32",
+            "rounding_boundary": "combine -> residual dtype -> float32 normalization",
+            "mutated_inputs": [],
+            "alias": "two fresh independent outputs; neither aliases an input"
+          },
+          "T_us": 6.463999859988689,
+          "latency_ms": 0.006463999859988689,
+          "F_cuda": 561152.0,
+          "F_tensor": 0.0,
+          "B_mem": 188672.0,
+          "U_cuda": 0.463895,
+          "U_tensor": 0.013848,
+          "U_mem": 1.278094,
+          "U_bottle_neck": 1.278094,
+          "bottle_neck_unit": "mem",
+          "num_kernels": 1,
+          "per_kernel": [
+            {
+              "name": "_hc_combine_norm_kernel",
+              "F_cuda": 561152.0,
+              "F_tensor": 0.0,
+              "B_mem": 188672.0,
+              "U_cuda": 0.463895,
+              "U_tensor": 0.013848,
+              "U_mem": 1.278094,
+              "T_us": 6.463999859988689
+            }
+          ],
+          "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+        }
+      },
+      "[32, 4, 2048, 1]": {
+        "torch.bfloat16": {
+          "config": {
+            "case_id": "n32_hc4_h2048",
+            "native_api": "vllm.models.qwen4_exp.nvidia.ops.hc.hc_combine_norm",
+            "native_version": "0.32.0",
+            "binding": {
+              "n": 32,
+              "has_logits": true,
+              "hc": 4,
+              "h": 2048,
+              "shared": false,
+              "layout": "dense",
+              "weight_rank": 1,
+              "eps": 1e-06,
+              "seed": 0,
+              "source_kind": "synthetic-coverage",
+              "scenario": "decode",
+              "source_url": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/transformers_utils/configs/qwen3_next.py#L189-L197",
+              "dtype": "bfloat16",
+              "block_dtype": "bfloat16",
+              "logits_dtype": "bfloat16",
+              "weight_dtype": "bfloat16"
+            },
+            "workload_source": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/transformers_utils/configs/qwen3_next.py#L189-L197",
+            "workload_source_kind": "synthetic-coverage",
+            "workload_scenario": "decode",
+            "model_config_reference": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/models/qwen4_exp/config.py#L28-L67",
+            "is_model_trace": false,
+            "inputs": {
+              "residual": {
+                "shape": [
+                  32,
+                  8192
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  8192,
+                  1
+                ]
+              },
+              "block_output": {
+                "shape": [
+                  32,
+                  2048
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  2048,
+                  1
+                ]
+              },
+              "injection_logits": {
+                "shape": [
+                  32,
+                  4
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  4,
+                  1
+                ]
+              },
+              "norm_weight": {
+                "shape": [
+                  8192
+                ],
+                "dtype": "torch.bfloat16"
+              },
+              "eps": {
+                "scalar": 1e-06
+              },
+              "hc_count": {
+                "scalar": 4
+              }
+            },
+            "outputs": {
+              "combined": {
+                "shape": [
+                  32,
+                  8192
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  8192,
+                  1
+                ]
+              },
+              "normalized": {
+                "shape": [
+                  32,
+                  8192
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  8192,
+                  1
+                ]
+              }
+            },
+            "graph": false,
+            "compute_dtype": "float32",
+            "rounding_boundary": "combine -> residual dtype -> float32 normalization",
+            "mutated_inputs": [],
+            "alias": "two fresh independent outputs; neither aliases an input"
+          },
+          "T_us": 6.688000168651342,
+          "latency_ms": 0.006688000168651342,
+          "F_cuda": 2244608.0,
+          "F_tensor": 0.0,
+          "B_mem": 680704.0,
+          "U_cuda": 1.8510840000000002,
+          "U_tensor": 0.055256,
+          "U_mem": 4.585748,
+          "U_bottle_neck": 4.585748,
+          "bottle_neck_unit": "mem",
+          "num_kernels": 1,
+          "per_kernel": [
+            {
+              "name": "_hc_combine_norm_kernel",
+              "F_cuda": 2244608.0,
+              "F_tensor": 0.0,
+              "B_mem": 680704.0,
+              "U_cuda": 1.851084,
+              "U_tensor": 0.055256,
+              "U_mem": 4.585748,
+              "T_us": 6.688000168651342
+            }
+          ],
+          "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+        }
+      },
+      "[128, 4, 2048, 1]": {
+        "torch.bfloat16": {
+          "config": {
+            "case_id": "n128_hc4_h2048",
+            "native_api": "vllm.models.qwen4_exp.nvidia.ops.hc.hc_combine_norm",
+            "native_version": "0.32.0",
+            "binding": {
+              "n": 128,
+              "has_logits": true,
+              "hc": 4,
+              "h": 2048,
+              "shared": false,
+              "layout": "dense",
+              "weight_rank": 1,
+              "eps": 1e-06,
+              "seed": 0,
+              "source_kind": "synthetic-coverage",
+              "scenario": "prefill",
+              "source_url": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/transformers_utils/configs/qwen3_next.py#L189-L197",
+              "dtype": "bfloat16",
+              "block_dtype": "bfloat16",
+              "logits_dtype": "bfloat16",
+              "weight_dtype": "bfloat16"
+            },
+            "workload_source": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/transformers_utils/configs/qwen3_next.py#L189-L197",
+            "workload_source_kind": "synthetic-coverage",
+            "workload_scenario": "prefill",
+            "model_config_reference": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/models/qwen4_exp/config.py#L28-L67",
+            "is_model_trace": false,
+            "inputs": {
+              "residual": {
+                "shape": [
+                  128,
+                  8192
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  8192,
+                  1
+                ]
+              },
+              "block_output": {
+                "shape": [
+                  128,
+                  2048
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  2048,
+                  1
+                ]
+              },
+              "injection_logits": {
+                "shape": [
+                  128,
+                  4
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  4,
+                  1
+                ]
+              },
+              "norm_weight": {
+                "shape": [
+                  8192
+                ],
+                "dtype": "torch.bfloat16"
+              },
+              "eps": {
+                "scalar": 1e-06
+              },
+              "hc_count": {
+                "scalar": 4
+              }
+            },
+            "outputs": {
+              "combined": {
+                "shape": [
+                  128,
+                  8192
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  8192,
+                  1
+                ]
+              },
+              "normalized": {
+                "shape": [
+                  128,
+                  8192
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  8192,
+                  1
+                ]
+              }
+            },
+            "graph": false,
+            "compute_dtype": "float32",
+            "rounding_boundary": "combine -> residual dtype -> float32 normalization",
+            "mutated_inputs": [],
+            "alias": "two fresh independent outputs; neither aliases an input"
+          },
+          "T_us": 8.128000423312187,
+          "latency_ms": 0.008128000423312187,
+          "F_cuda": 8978432.0,
+          "F_tensor": 0.0,
+          "B_mem": 2647808.0,
+          "U_cuda": 5.870575,
+          "U_tensor": 0.175241,
+          "U_mem": 14.052988999999998,
+          "U_bottle_neck": 14.052988999999998,
+          "bottle_neck_unit": "mem",
+          "num_kernels": 1,
+          "per_kernel": [
+            {
+              "name": "_hc_combine_norm_kernel",
+              "F_cuda": 8978432.0,
+              "F_tensor": 0.0,
+              "B_mem": 2647808.0,
+              "U_cuda": 5.870575,
+              "U_tensor": 0.175241,
+              "U_mem": 14.052989,
+              "T_us": 8.128000423312187
+            }
+          ],
+          "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+        }
+      },
+      "[512, 4, 2048, 1]": {
+        "torch.bfloat16": {
+          "config": {
+            "case_id": "n512_hc4_h2048",
+            "native_api": "vllm.models.qwen4_exp.nvidia.ops.hc.hc_combine_norm",
+            "native_version": "0.32.0",
+            "binding": {
+              "n": 512,
+              "has_logits": true,
+              "hc": 4,
+              "h": 2048,
+              "shared": false,
+              "layout": "dense",
+              "weight_rank": 1,
+              "eps": 1e-06,
+              "seed": 0,
+              "source_kind": "synthetic-coverage",
+              "scenario": "prefill",
+              "source_url": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/transformers_utils/configs/qwen3_next.py#L189-L197",
+              "dtype": "bfloat16",
+              "block_dtype": "bfloat16",
+              "logits_dtype": "bfloat16",
+              "weight_dtype": "bfloat16"
+            },
+            "workload_source": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/transformers_utils/configs/qwen3_next.py#L189-L197",
+            "workload_source_kind": "synthetic-coverage",
+            "workload_scenario": "prefill",
+            "model_config_reference": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/models/qwen4_exp/config.py#L28-L67",
+            "is_model_trace": false,
+            "inputs": {
+              "residual": {
+                "shape": [
+                  512,
+                  8192
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  8192,
+                  1
+                ]
+              },
+              "block_output": {
+                "shape": [
+                  512,
+                  2048
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  2048,
+                  1
+                ]
+              },
+              "injection_logits": {
+                "shape": [
+                  512,
+                  4
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  4,
+                  1
+                ]
+              },
+              "norm_weight": {
+                "shape": [
+                  8192
+                ],
+                "dtype": "torch.bfloat16"
+              },
+              "eps": {
+                "scalar": 1e-06
+              },
+              "hc_count": {
+                "scalar": 4
+              }
+            },
+            "outputs": {
+              "combined": {
+                "shape": [
+                  512,
+                  8192
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  8192,
+                  1
+                ]
+              },
+              "normalized": {
+                "shape": [
+                  512,
+                  8192
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  8192,
+                  1
+                ]
+              }
+            },
+            "graph": false,
+            "compute_dtype": "float32",
+            "rounding_boundary": "combine -> residual dtype -> float32 normalization",
+            "mutated_inputs": [],
+            "alias": "two fresh independent outputs; neither aliases an input"
+          },
+          "T_us": 15.32800029963255,
+          "latency_ms": 0.01532800029963255,
+          "F_cuda": 35913728.0,
+          "F_tensor": 0.0,
+          "B_mem": 10983168.0,
+          "U_cuda": 12.2716,
+          "U_tensor": 0.366316,
+          "U_mem": 30.401786,
+          "U_bottle_neck": 30.401786,
+          "bottle_neck_unit": "mem",
+          "num_kernels": 1,
+          "per_kernel": [
+            {
+              "name": "_hc_combine_norm_kernel",
+              "F_cuda": 35913728.0,
+              "F_tensor": 0.0,
+              "B_mem": 10983168.0,
+              "U_cuda": 12.2716,
+              "U_tensor": 0.366316,
+              "U_mem": 30.401786,
+              "T_us": 15.32800029963255
+            }
+          ],
+          "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+        }
+      },
+      "[2048, 4, 2048, 1]": {
+        "torch.bfloat16": {
+          "config": {
+            "case_id": "n2048_hc4_h2048",
+            "native_api": "vllm.models.qwen4_exp.nvidia.ops.hc.hc_combine_norm",
+            "native_version": "0.32.0",
+            "binding": {
+              "n": 2048,
+              "has_logits": true,
+              "hc": 4,
+              "h": 2048,
+              "shared": false,
+              "layout": "dense",
+              "weight_rank": 1,
+              "eps": 1e-06,
+              "seed": 0,
+              "source_kind": "synthetic-coverage",
+              "scenario": "prefill",
+              "source_url": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/transformers_utils/configs/qwen3_next.py#L189-L197",
+              "dtype": "bfloat16",
+              "block_dtype": "bfloat16",
+              "logits_dtype": "bfloat16",
+              "weight_dtype": "bfloat16"
+            },
+            "workload_source": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/transformers_utils/configs/qwen3_next.py#L189-L197",
+            "workload_source_kind": "synthetic-coverage",
+            "workload_scenario": "prefill",
+            "model_config_reference": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/models/qwen4_exp/config.py#L28-L67",
+            "is_model_trace": false,
+            "inputs": {
+              "residual": {
+                "shape": [
+                  2048,
+                  8192
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  8192,
+                  1
+                ]
+              },
+              "block_output": {
+                "shape": [
+                  2048,
+                  2048
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  2048,
+                  1
+                ]
+              },
+              "injection_logits": {
+                "shape": [
+                  2048,
+                  4
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  4,
+                  1
+                ]
+              },
+              "norm_weight": {
+                "shape": [
+                  8192
+                ],
+                "dtype": "torch.bfloat16"
+              },
+              "eps": {
+                "scalar": 1e-06
+              },
+              "hc_count": {
+                "scalar": 4
+              }
+            },
+            "outputs": {
+              "combined": {
+                "shape": [
+                  2048,
+                  8192
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  8192,
+                  1
+                ]
+              },
+              "normalized": {
+                "shape": [
+                  2048,
+                  8192
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  8192,
+                  1
+                ]
+              }
+            },
+            "graph": false,
+            "compute_dtype": "float32",
+            "rounding_boundary": "combine -> residual dtype -> float32 normalization",
+            "mutated_inputs": [],
+            "alias": "two fresh independent outputs; neither aliases an input"
+          },
+          "T_us": 42.01599955558777,
+          "latency_ms": 0.04201599955558777,
+          "F_cuda": 143654912.0,
+          "F_tensor": 0.0,
+          "B_mem": 87279360.0,
+          "U_cuda": 14.968258,
+          "U_tensor": 0.446814,
+          "U_mem": 73.520469,
+          "U_bottle_neck": 73.520469,
+          "bottle_neck_unit": "mem",
+          "num_kernels": 1,
+          "per_kernel": [
+            {
+              "name": "_hc_combine_norm_kernel",
+              "F_cuda": 143654912.0,
+              "F_tensor": 0.0,
+              "B_mem": 87279360.0,
+              "U_cuda": 14.968258,
+              "U_tensor": 0.446814,
+              "U_mem": 73.520469,
+              "T_us": 42.01599955558777
+            }
+          ],
+          "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+        }
+      },
+      "[1, 4, 2560, 1]": {
+        "torch.bfloat16": {
+          "config": {
+            "case_id": "n1_hc4_h2560",
+            "native_api": "vllm.models.qwen4_exp.nvidia.ops.hc.hc_combine_norm",
+            "native_version": "0.32.0",
+            "binding": {
+              "n": 1,
+              "has_logits": true,
+              "hc": 4,
+              "h": 2560,
+              "shared": false,
+              "layout": "dense",
+              "weight_rank": 1,
+              "eps": 1e-06,
+              "seed": 0,
+              "source_kind": "synthetic-coverage",
+              "scenario": "decode",
+              "source_url": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/tests/models/qwen4_exp/test_hc_ops.py#L71-L94",
+              "dtype": "bfloat16",
+              "block_dtype": "bfloat16",
+              "logits_dtype": "bfloat16",
+              "weight_dtype": "bfloat16"
+            },
+            "workload_source": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/tests/models/qwen4_exp/test_hc_ops.py#L71-L94",
+            "workload_source_kind": "synthetic-coverage",
+            "workload_scenario": "decode",
+            "model_config_reference": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/models/qwen4_exp/config.py#L28-L67",
+            "is_model_trace": false,
+            "inputs": {
+              "residual": {
+                "shape": [
+                  1,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              },
+              "block_output": {
+                "shape": [
+                  1,
+                  2560
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  2560,
+                  1
+                ]
+              },
+              "injection_logits": {
+                "shape": [
+                  1,
+                  4
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  4,
+                  1
+                ]
+              },
+              "norm_weight": {
+                "shape": [
+                  10240
+                ],
+                "dtype": "torch.bfloat16"
+              },
+              "eps": {
+                "scalar": 1e-06
+              },
+              "hc_count": {
+                "scalar": 4
+              }
+            },
+            "outputs": {
+              "combined": {
+                "shape": [
+                  1,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              },
+              "normalized": {
+                "shape": [
+                  1,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              }
+            },
+            "graph": false,
+            "compute_dtype": "float32",
+            "rounding_boundary": "combine -> residual dtype -> float32 normalization",
+            "mutated_inputs": [],
+            "alias": "two fresh independent outputs; neither aliases an input"
+          },
+          "T_us": 6.816000211983919,
+          "latency_ms": 0.006816000211983919,
+          "F_cuda": 113152.0,
+          "F_tensor": 0.0,
+          "B_mem": 57088.0,
+          "U_cuda": 0.087922,
+          "U_tensor": 0.0017070000000000002,
+          "U_mem": 0.381223,
+          "U_bottle_neck": 0.381223,
+          "bottle_neck_unit": "mem",
+          "num_kernels": 1,
+          "per_kernel": [
+            {
+              "name": "_hc_combine_norm_kernel",
+              "F_cuda": 113152.0,
+              "F_tensor": 0.0,
+              "B_mem": 57088.0,
+              "U_cuda": 0.087922,
+              "U_tensor": 0.001707,
+              "U_mem": 0.381223,
+              "T_us": 6.816000211983919
+            }
+          ],
+          "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+        }
+      },
+      "[8, 4, 2560, 1]": {
+        "torch.bfloat16": {
+          "config": {
+            "case_id": "n8_hc4_h2560",
+            "native_api": "vllm.models.qwen4_exp.nvidia.ops.hc.hc_combine_norm",
+            "native_version": "0.32.0",
+            "binding": {
+              "n": 8,
+              "has_logits": true,
+              "hc": 4,
+              "h": 2560,
+              "shared": false,
+              "layout": "dense",
+              "weight_rank": 1,
+              "eps": 1e-06,
+              "seed": 0,
+              "source_kind": "synthetic-coverage",
+              "scenario": "decode",
+              "source_url": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/tests/models/qwen4_exp/test_hc_ops.py#L71-L94",
+              "dtype": "bfloat16",
+              "block_dtype": "bfloat16",
+              "logits_dtype": "bfloat16",
+              "weight_dtype": "bfloat16"
+            },
+            "workload_source": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/tests/models/qwen4_exp/test_hc_ops.py#L71-L94",
+            "workload_source_kind": "synthetic-coverage",
+            "workload_scenario": "decode",
+            "model_config_reference": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/models/qwen4_exp/config.py#L28-L67",
+            "is_model_trace": false,
+            "inputs": {
+              "residual": {
+                "shape": [
+                  8,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              },
+              "block_output": {
+                "shape": [
+                  8,
+                  2560
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  2560,
+                  1
+                ]
+              },
+              "injection_logits": {
+                "shape": [
+                  8,
+                  4
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  4,
+                  1
+                ]
+              },
+              "norm_weight": {
+                "shape": [
+                  10240
+                ],
+                "dtype": "torch.bfloat16"
+              },
+              "eps": {
+                "scalar": 1e-06
+              },
+              "hc_count": {
+                "scalar": 4
+              }
+            },
+            "outputs": {
+              "combined": {
+                "shape": [
+                  8,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              },
+              "normalized": {
+                "shape": [
+                  8,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              }
+            },
+            "graph": false,
+            "compute_dtype": "float32",
+            "rounding_boundary": "combine -> residual dtype -> float32 normalization",
+            "mutated_inputs": [],
+            "alias": "two fresh independent outputs; neither aliases an input"
+          },
+          "T_us": 6.816000211983919,
+          "latency_ms": 0.006816000211983919,
+          "F_cuda": 905216.0,
+          "F_tensor": 0.0,
+          "B_mem": 236032.0,
+          "U_cuda": 0.704263,
+          "U_tensor": 0.013675,
+          "U_mem": 1.579633,
+          "U_bottle_neck": 1.579633,
+          "bottle_neck_unit": "mem",
+          "num_kernels": 1,
+          "per_kernel": [
+            {
+              "name": "_hc_combine_norm_kernel",
+              "F_cuda": 905216.0,
+              "F_tensor": 0.0,
+              "B_mem": 236032.0,
+              "U_cuda": 0.704263,
+              "U_tensor": 0.013675,
+              "U_mem": 1.579633,
+              "T_us": 6.816000211983919
+            }
+          ],
+          "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+        }
+      },
+      "[32, 4, 2560, 1]": {
+        "torch.bfloat16": {
+          "config": {
+            "case_id": "n32_hc4_h2560",
+            "native_api": "vllm.models.qwen4_exp.nvidia.ops.hc.hc_combine_norm",
+            "native_version": "0.32.0",
+            "binding": {
+              "n": 32,
+              "has_logits": true,
+              "hc": 4,
+              "h": 2560,
+              "shared": false,
+              "layout": "dense",
+              "weight_rank": 1,
+              "eps": 1e-06,
+              "seed": 0,
+              "source_kind": "synthetic-coverage",
+              "scenario": "decode",
+              "source_url": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/tests/models/qwen4_exp/test_hc_ops.py#L71-L94",
+              "dtype": "bfloat16",
+              "block_dtype": "bfloat16",
+              "logits_dtype": "bfloat16",
+              "weight_dtype": "bfloat16"
+            },
+            "workload_source": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/tests/models/qwen4_exp/test_hc_ops.py#L71-L94",
+            "workload_source_kind": "synthetic-coverage",
+            "workload_scenario": "decode",
+            "model_config_reference": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/models/qwen4_exp/config.py#L28-L67",
+            "is_model_trace": false,
+            "inputs": {
+              "residual": {
+                "shape": [
+                  32,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              },
+              "block_output": {
+                "shape": [
+                  32,
+                  2560
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  2560,
+                  1
+                ]
+              },
+              "injection_logits": {
+                "shape": [
+                  32,
+                  4
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  4,
+                  1
+                ]
+              },
+              "norm_weight": {
+                "shape": [
+                  10240
+                ],
+                "dtype": "torch.bfloat16"
+              },
+              "eps": {
+                "scalar": 1e-06
+              },
+              "hc_count": {
+                "scalar": 4
+              }
+            },
+            "outputs": {
+              "combined": {
+                "shape": [
+                  32,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              },
+              "normalized": {
+                "shape": [
+                  32,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              }
+            },
+            "graph": false,
+            "compute_dtype": "float32",
+            "rounding_boundary": "combine -> residual dtype -> float32 normalization",
+            "mutated_inputs": [],
+            "alias": "two fresh independent outputs; neither aliases an input"
+          },
+          "T_us": 6.87999976798892,
+          "latency_ms": 0.00687999976798892,
+          "F_cuda": 3620864.0,
+          "F_tensor": 0.0,
+          "B_mem": 851200.0,
+          "U_cuda": 2.665809,
+          "U_tensor": 0.051763,
+          "U_mem": 5.36152,
+          "U_bottle_neck": 5.36152,
+          "bottle_neck_unit": "mem",
+          "num_kernels": 1,
+          "per_kernel": [
+            {
+              "name": "_hc_combine_norm_kernel",
+              "F_cuda": 3620864.0,
+              "F_tensor": 0.0,
+              "B_mem": 851200.0,
+              "U_cuda": 2.665809,
+              "U_tensor": 0.051763,
+              "U_mem": 5.36152,
+              "T_us": 6.87999976798892
+            }
+          ],
+          "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+        }
+      },
+      "[128, 4, 2560, 1]": {
+        "torch.bfloat16": {
+          "config": {
+            "case_id": "n128_hc4_h2560",
+            "native_api": "vllm.models.qwen4_exp.nvidia.ops.hc.hc_combine_norm",
+            "native_version": "0.32.0",
+            "binding": {
+              "n": 128,
+              "has_logits": true,
+              "hc": 4,
+              "h": 2560,
+              "shared": false,
+              "layout": "dense",
+              "weight_rank": 1,
+              "eps": 1e-06,
+              "seed": 0,
+              "source_kind": "synthetic-coverage",
+              "scenario": "prefill",
+              "source_url": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/tests/models/qwen4_exp/test_hc_ops.py#L71-L94",
+              "dtype": "bfloat16",
+              "block_dtype": "bfloat16",
+              "logits_dtype": "bfloat16",
+              "weight_dtype": "bfloat16"
+            },
+            "workload_source": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/tests/models/qwen4_exp/test_hc_ops.py#L71-L94",
+            "workload_source_kind": "synthetic-coverage",
+            "workload_scenario": "prefill",
+            "model_config_reference": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/models/qwen4_exp/config.py#L28-L67",
+            "is_model_trace": false,
+            "inputs": {
+              "residual": {
+                "shape": [
+                  128,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              },
+              "block_output": {
+                "shape": [
+                  128,
+                  2560
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  2560,
+                  1
+                ]
+              },
+              "injection_logits": {
+                "shape": [
+                  128,
+                  4
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  4,
+                  1
+                ]
+              },
+              "norm_weight": {
+                "shape": [
+                  10240
+                ],
+                "dtype": "torch.bfloat16"
+              },
+              "eps": {
+                "scalar": 1e-06
+              },
+              "hc_count": {
+                "scalar": 4
+              }
+            },
+            "outputs": {
+              "combined": {
+                "shape": [
+                  128,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              },
+              "normalized": {
+                "shape": [
+                  128,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              }
+            },
+            "graph": false,
+            "compute_dtype": "float32",
+            "rounding_boundary": "combine -> residual dtype -> float32 normalization",
+            "mutated_inputs": [],
+            "alias": "two fresh independent outputs; neither aliases an input"
+          },
+          "T_us": 8.86400043964386,
+          "latency_ms": 0.00886400043964386,
+          "F_cuda": 14483456.0,
+          "F_tensor": 0.0,
+          "B_mem": 3309312.0,
+          "U_cuda": 7.751874,
+          "U_tensor": 0.150522,
+          "U_mem": 15.090353,
+          "U_bottle_neck": 15.090353,
+          "bottle_neck_unit": "mem",
+          "num_kernels": 1,
+          "per_kernel": [
+            {
+              "name": "_hc_combine_norm_kernel",
+              "F_cuda": 14483456.0,
+              "F_tensor": 0.0,
+              "B_mem": 3309312.0,
+              "U_cuda": 7.751874,
+              "U_tensor": 0.150522,
+              "U_mem": 15.090353,
+              "T_us": 8.86400043964386
+            }
+          ],
+          "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+        }
+      },
+      "[512, 4, 2560, 1]": {
+        "torch.bfloat16": {
+          "config": {
+            "case_id": "n512_hc4_h2560",
+            "native_api": "vllm.models.qwen4_exp.nvidia.ops.hc.hc_combine_norm",
+            "native_version": "0.32.0",
+            "binding": {
+              "n": 512,
+              "has_logits": true,
+              "hc": 4,
+              "h": 2560,
+              "shared": false,
+              "layout": "dense",
+              "weight_rank": 1,
+              "eps": 1e-06,
+              "seed": 0,
+              "source_kind": "synthetic-coverage",
+              "scenario": "prefill",
+              "source_url": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/tests/models/qwen4_exp/test_hc_ops.py#L71-L94",
+              "dtype": "bfloat16",
+              "block_dtype": "bfloat16",
+              "logits_dtype": "bfloat16",
+              "weight_dtype": "bfloat16"
+            },
+            "workload_source": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/tests/models/qwen4_exp/test_hc_ops.py#L71-L94",
+            "workload_source_kind": "synthetic-coverage",
+            "workload_scenario": "prefill",
+            "model_config_reference": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/models/qwen4_exp/config.py#L28-L67",
+            "is_model_trace": false,
+            "inputs": {
+              "residual": {
+                "shape": [
+                  512,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              },
+              "block_output": {
+                "shape": [
+                  512,
+                  2560
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  2560,
+                  1
+                ]
+              },
+              "injection_logits": {
+                "shape": [
+                  512,
+                  4
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  4,
+                  1
+                ]
+              },
+              "norm_weight": {
+                "shape": [
+                  10240
+                ],
+                "dtype": "torch.bfloat16"
+              },
+              "eps": {
+                "scalar": 1e-06
+              },
+              "hc_count": {
+                "scalar": 4
+              }
+            },
+            "outputs": {
+              "combined": {
+                "shape": [
+                  512,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              },
+              "normalized": {
+                "shape": [
+                  512,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              }
+            },
+            "graph": false,
+            "compute_dtype": "float32",
+            "rounding_boundary": "combine -> residual dtype -> float32 normalization",
+            "mutated_inputs": [],
+            "alias": "two fresh independent outputs; neither aliases an input"
+          },
+          "T_us": 17.75999926030636,
+          "latency_ms": 0.01775999926030636,
+          "F_cuda": 57933824.0,
+          "F_tensor": 0.0,
+          "B_mem": 14722816.0,
+          "U_cuda": 15.815240999999999,
+          "U_tensor": 0.307092,
+          "U_mem": 34.057585,
+          "U_bottle_neck": 34.057585,
+          "bottle_neck_unit": "mem",
+          "num_kernels": 1,
+          "per_kernel": [
+            {
+              "name": "_hc_combine_norm_kernel",
+              "F_cuda": 57933824.0,
+              "F_tensor": 0.0,
+              "B_mem": 14722816.0,
+              "U_cuda": 15.815241,
+              "U_tensor": 0.307092,
+              "U_mem": 34.057585,
+              "T_us": 17.75999926030636
+            }
+          ],
+          "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+        }
+      },
+      "[2048, 4, 2560, 1]": {
+        "torch.bfloat16": {
+          "config": {
+            "case_id": "n2048_hc4_h2560",
+            "native_api": "vllm.models.qwen4_exp.nvidia.ops.hc.hc_combine_norm",
+            "native_version": "0.32.0",
+            "binding": {
+              "n": 2048,
+              "has_logits": true,
+              "hc": 4,
+              "h": 2560,
+              "shared": false,
+              "layout": "dense",
+              "weight_rank": 1,
+              "eps": 1e-06,
+              "seed": 0,
+              "source_kind": "synthetic-coverage",
+              "scenario": "prefill",
+              "source_url": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/tests/models/qwen4_exp/test_hc_ops.py#L71-L94",
+              "dtype": "bfloat16",
+              "block_dtype": "bfloat16",
+              "logits_dtype": "bfloat16",
+              "weight_dtype": "bfloat16"
+            },
+            "workload_source": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/tests/models/qwen4_exp/test_hc_ops.py#L71-L94",
+            "workload_source_kind": "synthetic-coverage",
+            "workload_scenario": "prefill",
+            "model_config_reference": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/models/qwen4_exp/config.py#L28-L67",
+            "is_model_trace": false,
+            "inputs": {
+              "residual": {
+                "shape": [
+                  2048,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              },
+              "block_output": {
+                "shape": [
+                  2048,
+                  2560
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  2560,
+                  1
+                ]
+              },
+              "injection_logits": {
+                "shape": [
+                  2048,
+                  4
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  4,
+                  1
+                ]
+              },
+              "norm_weight": {
+                "shape": [
+                  10240
+                ],
+                "dtype": "torch.bfloat16"
+              },
+              "eps": {
+                "scalar": 1e-06
+              },
+              "hc_count": {
+                "scalar": 4
+              }
+            },
+            "outputs": {
+              "combined": {
+                "shape": [
+                  2048,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              },
+              "normalized": {
+                "shape": [
+                  2048,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              }
+            },
+            "graph": false,
+            "compute_dtype": "float32",
+            "rounding_boundary": "combine -> residual dtype -> float32 normalization",
+            "mutated_inputs": [],
+            "alias": "two fresh independent outputs; neither aliases an input"
+          },
+          "T_us": 51.32799968123436,
+          "latency_ms": 0.05132799968123436,
+          "F_cuda": 231735296.0,
+          "F_tensor": 0.0,
+          "B_mem": 114302464.0,
+          "U_cuda": 18.001473,
+          "U_tensor": 0.349543,
+          "U_mem": 75.748846,
+          "U_bottle_neck": 75.748846,
+          "bottle_neck_unit": "mem",
+          "num_kernels": 1,
+          "per_kernel": [
+            {
+              "name": "_hc_combine_norm_kernel",
+              "F_cuda": 231735296.0,
+              "F_tensor": 0.0,
+              "B_mem": 114302464.0,
+              "U_cuda": 18.001473,
+              "U_tensor": 0.349543,
+              "U_mem": 75.748846,
+              "T_us": 51.32799968123436
+            }
+          ],
+          "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+        }
+      },
+      "[1, 4, 2560, 0]": {
+        "torch.bfloat16": {
+          "config": {
+            "case_id": "n1_hc4_h2560_unit_injection",
+            "native_api": "vllm.models.qwen4_exp.nvidia.ops.hc.hc_combine_norm",
+            "native_version": "0.32.0",
+            "binding": {
+              "n": 1,
+              "has_logits": false,
+              "hc": 4,
+              "h": 2560,
+              "shared": false,
+              "layout": "dense",
+              "weight_rank": 1,
+              "eps": 1e-06,
+              "seed": 0,
+              "source_kind": "upstream-test",
+              "scenario": "unit-injection",
+              "source_url": "https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/tests/models/qwen4_exp/test_hc_ops.py#L118-L136",
+              "dtype": "bfloat16",
+              "block_dtype": "bfloat16",
+              "logits_dtype": "bfloat16",
+              "weight_dtype": "bfloat16"
+            },
+            "workload_source": "https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/tests/models/qwen4_exp/test_hc_ops.py#L118-L136",
+            "workload_source_kind": "upstream-test",
+            "workload_scenario": "unit-injection",
+            "model_config_reference": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/models/qwen4_exp/config.py#L28-L67",
+            "is_model_trace": false,
+            "inputs": {
+              "residual": {
+                "shape": [
+                  1,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              },
+              "block_output": {
+                "shape": [
+                  1,
+                  2560
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  2560,
+                  1
+                ]
+              },
+              "injection_logits": null,
+              "norm_weight": {
+                "shape": [
+                  10240
+                ],
+                "dtype": "torch.bfloat16"
+              },
+              "eps": {
+                "scalar": 1e-06
+              },
+              "hc_count": {
+                "scalar": 4
+              }
+            },
+            "outputs": {
+              "combined": {
+                "shape": [
+                  1,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              },
+              "normalized": {
+                "shape": [
+                  1,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              }
+            },
+            "graph": false,
+            "compute_dtype": "float32",
+            "rounding_boundary": "combine -> residual dtype -> float32 normalization",
+            "mutated_inputs": [],
+            "alias": "two fresh independent outputs; neither aliases an input"
+          },
+          "T_us": 6.271999794989824,
+          "latency_ms": 0.006271999794989824,
+          "F_cuda": 92672.0,
+          "F_tensor": 0.0,
+          "B_mem": 54784.0,
+          "U_cuda": 0.073961,
+          "U_tensor": 0.007396000000000001,
+          "U_mem": 0.396414,
+          "U_bottle_neck": 0.396414,
+          "bottle_neck_unit": "mem",
+          "num_kernels": 1,
+          "per_kernel": [
+            {
+              "name": "_hc_combine_norm_kernel",
+              "F_cuda": 92672.0,
+              "F_tensor": 0.0,
+              "B_mem": 54784.0,
+              "U_cuda": 0.073961,
+              "U_tensor": 0.007396,
+              "U_mem": 0.396414,
+              "T_us": 6.271999794989824
+            }
+          ],
+          "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+        }
+      },
+      "[17, 4, 2560, 0]": {
+        "torch.bfloat16": {
+          "config": {
+            "case_id": "n17_hc4_h2560_unit_injection",
+            "native_api": "vllm.models.qwen4_exp.nvidia.ops.hc.hc_combine_norm",
+            "native_version": "0.32.0",
+            "binding": {
+              "n": 17,
+              "has_logits": false,
+              "hc": 4,
+              "h": 2560,
+              "shared": false,
+              "layout": "dense",
+              "weight_rank": 1,
+              "eps": 1e-06,
+              "seed": 0,
+              "source_kind": "upstream-test",
+              "scenario": "unit-injection",
+              "source_url": "https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/tests/models/qwen4_exp/test_hc_ops.py#L118-L136",
+              "dtype": "bfloat16",
+              "block_dtype": "bfloat16",
+              "logits_dtype": "bfloat16",
+              "weight_dtype": "bfloat16"
+            },
+            "workload_source": "https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/tests/models/qwen4_exp/test_hc_ops.py#L118-L136",
+            "workload_source_kind": "upstream-test",
+            "workload_scenario": "unit-injection",
+            "model_config_reference": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/models/qwen4_exp/config.py#L28-L67",
+            "is_model_trace": false,
+            "inputs": {
+              "residual": {
+                "shape": [
+                  17,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              },
+              "block_output": {
+                "shape": [
+                  17,
+                  2560
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  2560,
+                  1
+                ]
+              },
+              "injection_logits": null,
+              "norm_weight": {
+                "shape": [
+                  10240
+                ],
+                "dtype": "torch.bfloat16"
+              },
+              "eps": {
+                "scalar": 1e-06
+              },
+              "hc_count": {
+                "scalar": 4
+              }
+            },
+            "outputs": {
+              "combined": {
+                "shape": [
+                  17,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              },
+              "normalized": {
+                "shape": [
+                  17,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              }
+            },
+            "graph": false,
+            "compute_dtype": "float32",
+            "rounding_boundary": "combine -> residual dtype -> float32 normalization",
+            "mutated_inputs": [],
+            "alias": "two fresh independent outputs; neither aliases an input"
+          },
+          "T_us": 6.3680000603199005,
+          "latency_ms": 0.0063680000603199005,
+          "F_cuda": 1575424.0,
+          "F_tensor": 0.0,
+          "B_mem": 464640.0,
+          "U_cuda": 1.220396,
+          "U_tensor": 0.12204,
+          "U_mem": 3.2615729999999994,
+          "U_bottle_neck": 3.2615729999999994,
+          "bottle_neck_unit": "mem",
+          "num_kernels": 1,
+          "per_kernel": [
+            {
+              "name": "_hc_combine_norm_kernel",
+              "F_cuda": 1575424.0,
+              "F_tensor": 0.0,
+              "B_mem": 464640.0,
+              "U_cuda": 1.220396,
+              "U_tensor": 0.12204,
+              "U_mem": 3.261573,
+              "T_us": 6.3680000603199005
+            }
+          ],
+          "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+        }
+      },
+      "[2048, 4, 2560, 0]": {
+        "torch.bfloat16": {
+          "config": {
+            "case_id": "n2048_hc4_h2560_unit_injection",
+            "native_api": "vllm.models.qwen4_exp.nvidia.ops.hc.hc_combine_norm",
+            "native_version": "0.32.0",
+            "binding": {
+              "n": 2048,
+              "has_logits": false,
+              "hc": 4,
+              "h": 2560,
+              "shared": false,
+              "layout": "dense",
+              "weight_rank": 1,
+              "eps": 1e-06,
+              "seed": 0,
+              "source_kind": "upstream-test",
+              "scenario": "unit-injection",
+              "source_url": "https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/tests/models/qwen4_exp/test_hc_ops.py#L118-L136",
+              "dtype": "bfloat16",
+              "block_dtype": "bfloat16",
+              "logits_dtype": "bfloat16",
+              "weight_dtype": "bfloat16"
+            },
+            "workload_source": "https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/tests/models/qwen4_exp/test_hc_ops.py#L118-L136",
+            "workload_source_kind": "upstream-test",
+            "workload_scenario": "unit-injection",
+            "model_config_reference": "https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/models/qwen4_exp/config.py#L28-L67",
+            "is_model_trace": false,
+            "inputs": {
+              "residual": {
+                "shape": [
+                  2048,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              },
+              "block_output": {
+                "shape": [
+                  2048,
+                  2560
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  2560,
+                  1
+                ]
+              },
+              "injection_logits": null,
+              "norm_weight": {
+                "shape": [
+                  10240
+                ],
+                "dtype": "torch.bfloat16"
+              },
+              "eps": {
+                "scalar": 1e-06
+              },
+              "hc_count": {
+                "scalar": 4
+              }
+            },
+            "outputs": {
+              "combined": {
+                "shape": [
+                  2048,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              },
+              "normalized": {
+                "shape": [
+                  2048,
+                  10240
+                ],
+                "dtype": "torch.bfloat16",
+                "stride": [
+                  10240,
+                  1
+                ]
+              }
+            },
+            "graph": false,
+            "compute_dtype": "float32",
+            "rounding_boundary": "combine -> residual dtype -> float32 normalization",
+            "mutated_inputs": [],
+            "alias": "two fresh independent outputs; neither aliases an input"
+          },
+          "T_us": 51.231998950242996,
+          "latency_ms": 0.051231998950242996,
+          "F_cuda": 189792256.0,
+          "F_tensor": 0.0,
+          "B_mem": 114227456.0,
+          "U_cuda": 13.681229,
+          "U_tensor": 1.368123,
+          "U_mem": 74.220372,
+          "U_bottle_neck": 74.220372,
+          "bottle_neck_unit": "mem",
+          "num_kernels": 1,
+          "per_kernel": [
+            {
+              "name": "_hc_combine_norm_kernel",
+              "F_cuda": 189792256.0,
+              "F_tensor": 0.0,
+              "B_mem": 114227456.0,
+              "U_cuda": 13.681229,
+              "U_tensor": 1.368123,
+              "U_mem": 74.220372,
+              "T_us": 51.231998950242996
+            }
+          ],
+          "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+        }
+      }
+    }
+  }
+}

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """GLM bounded KDA regressions against the unchanged vLLM FLA core."""
 
+import importlib
+
 import pytest
 import torch
 import triton
@@ -9,6 +11,21 @@ import triton.language as tl
 from flaggems_vllm.ops import kda_bounded as bounded
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
+_VLLM_FLA_PREFIXES = (
+    "vllm.third_party.flash_linear_attention.ops",
+    "vllm.model_executor.layers.fla.ops",
+)
+
+
+def _import_vllm_fla(submodule: str):
+    """Import a vLLM FLA submodule across vLLM 0.25 and 0.26+ layouts."""
+    for prefix in _VLLM_FLA_PREFIXES:
+        try:
+            return importlib.import_module(f"{prefix}.{submodule}")
+        except ImportError:
+            continue
+    raise ImportError(f"No vLLM FLA submodule {submodule!r} found")
 
 
 @triton.jit
@@ -78,8 +95,8 @@ def reference_cumsum(raw, a, bias, cu=None, indices=None):
 
 
 def metadata(lengths):
-    from vllm.model_executor.layers.fla.ops.chunk_delta_h import prepare_chunk_offsets
-    from vllm.model_executor.layers.fla.ops.kda import prepare_chunk_indices
+    prepare_chunk_offsets = _import_vllm_fla("chunk_delta_h").prepare_chunk_offsets
+    prepare_chunk_indices = _import_vllm_fla("kda").prepare_chunk_indices
 
     cu = torch.tensor(
         [0] + list(torch.tensor(lengths).cumsum(0).tolist()),
@@ -107,7 +124,7 @@ def test_gate_cumsum_preserves_original_dot_order(dtype, varlen):
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("tokens", [1, 63, 64, 65, 129])
 def test_prefill_matches_original_64_core(dtype, tokens, key_dim=64, value_dim=32):
-    from vllm.model_executor.layers.fla.ops import kda
+    kda = _import_vllm_fla("kda")
 
     torch.manual_seed(454 + tokens)
     q = torch.randn((1, tokens, 2, key_dim), dtype=dtype, device="cuda")
@@ -152,7 +169,7 @@ def test_prefill_matches_original_64_core(dtype, tokens, key_dim=64, value_dim=3
 
 @pytest.mark.parametrize("beta_value", [0.0, 1.0])
 def test_prefill_varlen_keeps_activated_beta_and_vk_state(beta_value):
-    from vllm.model_executor.layers.fla.ops import kda
+    kda = _import_vllm_fla("kda")
 
     torch.manual_seed(534)
     dtype = torch.bfloat16
@@ -198,7 +215,7 @@ def test_prefill_varlen_keeps_activated_beta_and_vk_state(beta_value):
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("inplace", [False, True])
 def test_decode_matches_vllm_vk_state_slots(dtype, inplace, dim=32):
-    from vllm.model_executor.layers.fla.ops import kda
+    kda = _import_vllm_fla("kda")
 
     torch.manual_seed(136)
     q = torch.randn((1, 3, 2, dim), dtype=dtype, device="cuda")
@@ -369,7 +386,7 @@ def test_multi_token_decode_rejects_1d_slots_before_core(monkeypatch):
 
 
 def test_model_decode_one_token_requests_preserve_1d_slots():
-    from vllm.model_executor.layers.fla.ops import kda
+    kda = _import_vllm_fla("kda")
 
     q = torch.randn((1, 2, 2, 128), device="cuda", dtype=torch.bfloat16)
     k, v = torch.randn_like(q), torch.randn_like(q)
@@ -405,7 +422,7 @@ def test_model_decode_one_token_requests_preserve_1d_slots():
 
 
 def test_decode_preserves_padded_mamba_cache_slot_stride():
-    from vllm.model_executor.layers.fla.ops import kda
+    kda = _import_vllm_fla("kda")
 
     torch.manual_seed(341)
     h, dim, slots, padding = 2, 128, 5, 256
@@ -454,7 +471,7 @@ def test_decode_preserves_padded_mamba_cache_slot_stride():
 
 
 def test_prefill_materializes_padded_initial_state_like_original():
-    from vllm.model_executor.layers.fla.ops import kda
+    kda = _import_vllm_fla("kda")
 
     torch.manual_seed(642)
     q = torch.randn((1, 66, 2, 64), device="cuda", dtype=torch.bfloat16)
