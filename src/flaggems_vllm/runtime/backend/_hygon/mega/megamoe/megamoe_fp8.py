@@ -38,8 +38,6 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 
-
-
 _WORLD = 8
 _IPC_LAYOUT_VERSION = 2
 _HIDDEN = 5120
@@ -254,6 +252,22 @@ _COMPILE_COUNTS: dict[str, int] = {"prep": 0, "main": 0}
 def get_compile_counts() -> dict[str, int]:
     """Return cumulative Triton kernel compilations performed in this process."""
     return dict(_COMPILE_COUNTS)
+
+
+def _select_combine_width(
+    tokens: int, ncta: int, compact: bool, block_m: int, ring_slots: int
+) -> int:
+    # Keep 512-wide single-wave combine for small T<=26 (e.g., T=24 -> 240 jobs),
+    # and widen compact M=16 high-ring regimes (T=27..42, ring_slots>=256) to 1024-wide
+    # single-wave dwordx2 combine without changing the 11-regime partition.
+    return (
+        1024
+        if (
+            tokens * ((_HIDDEN + 1023) // 1024) >= ncta
+            or (compact and block_m == 16 and ring_slots >= 256)
+        )
+        else 512
+    )
 
 
 def regime_representative_tokens(
@@ -768,7 +782,9 @@ def regime_signature(tokens: int, ncta: int = 256):
     mask_words = triton.cdiv(route_slots, 32) if compact else 0
     bitmap_stride = triton.next_power_of_2(max(1, mask_words))
     whole_token = tokens >= ncta
-    combine_width = 1024 if tokens * ((_HIDDEN + 1023) // 1024) >= ncta else 512
+    combine_width = _select_combine_width(
+        tokens, ncta, bool(mask_words), block_m, ring_slots
+    )
     return (
         bool(mask_words),
         bitmap_stride,
@@ -990,6 +1006,26 @@ def _disable_hcu_buffer_ops():
         return
     with hcu_knobs.scope():
         hcu_knobs.use_buffer_ops = False
+        yield
+
+
+@contextmanager
+def _enable_hcu_buffer_ops():
+    """Enable AMDGCN buffer-ops lowering locally for prep kernels.
+
+    The prep kernels only access strictly non-negative, within-2GB local
+    offsets (peer pointers are loaded via int_to_ptr and stay global), so
+    hardware bounds-checked buffer_load/buffer_store lowers VGPR pressure
+    and cuts instruction count by ~10% with 0 spills on gfx938.
+    """
+    from triton import knobs
+
+    hcu_knobs = getattr(knobs, "hcu", None)
+    if hcu_knobs is None or not hasattr(hcu_knobs, "use_buffer_ops"):
+        yield
+        return
+    with hcu_knobs.scope():
+        hcu_knobs.use_buffer_ops = True
         yield
 
 
@@ -1995,8 +2031,8 @@ class HygonFP8MegaMoEWorkspace:
 
             bitmap_stride = triton.next_power_of_2(max(1, self._mask_words))
             whole_token = self.tokens >= ncta
-            combine_width = (
-                1024 if self.tokens * ((_HIDDEN + 1023) // 1024) >= ncta else 512
+            combine_width = _select_combine_width(
+                self.tokens, ncta, bool(self._mask_words), self._block_m, self._ring_slots
             )
             main_params = dict(
                 PE=self.rank,
@@ -2059,33 +2095,42 @@ class HygonFP8MegaMoEWorkspace:
 
             prep = _COMPILED_PREP_CACHE.get(prep_cache_key)
             main = _COMPILED_MAIN_CACHE.get(main_cache_key)
-            if prep is None or main is None:
-                with _disable_hcu_buffer_ops():
-                    if prep is None:
+            if prep is None:
+                prep_warps = 8 if (bool(self._mask_words) or key[3]) else 4
+                try:
+                    with _enable_hcu_buffer_ops():
                         prep = prep_kernel.warmup(
-                            *args_prep, grid=prep_grid, num_warps=4, **prep_params
+                            *args_prep, grid=prep_grid, num_warps=prep_warps, **prep_params
                         )
                         if hasattr(prep, "result"):
                             prep = prep.result()
-                        _COMPILED_PREP_CACHE[prep_cache_key] = prep
-                        _COMPILE_COUNTS["prep"] += 1
-                    if main is None:
-                        main = _persistent_fp8_megamoe.warmup(
-                            *args_main,
-                            grid=main_grid,
-                            num_warps=4,
-                            waves_per_eu=2,
-                            num_stages=1,
-                            launch_cooperative_grid=False,
-                            kpack=2,
-                            sched_latency="mmac5-ds10",
-                            sanitize_overflow=False,
-                            **main_params,
+                except Exception:
+                    with _disable_hcu_buffer_ops():
+                        prep = prep_kernel.warmup(
+                            *args_prep, grid=prep_grid, num_warps=prep_warps, **prep_params
                         )
-                        if hasattr(main, "result"):
-                            main = main.result()
-                        _COMPILED_MAIN_CACHE[main_cache_key] = main
-                        _COMPILE_COUNTS["main"] += 1
+                        if hasattr(prep, "result"):
+                            prep = prep.result()
+                _COMPILED_PREP_CACHE[prep_cache_key] = prep
+                _COMPILE_COUNTS["prep"] += 1
+            if main is None:
+                with _disable_hcu_buffer_ops():
+                    main = _persistent_fp8_megamoe.warmup(
+                        *args_main,
+                        grid=main_grid,
+                        num_warps=4,
+                        waves_per_eu=2,
+                        num_stages=1,
+                        launch_cooperative_grid=False,
+                        kpack=2,
+                        sched_latency="mmac5-ds100" if self._block_m >= 32 else "mmac5-ds10",
+                        sanitize_overflow=False,
+                        **main_params,
+                    )
+                    if hasattr(main, "result"):
+                        main = main.result()
+                _COMPILED_MAIN_CACHE[main_cache_key] = main
+                _COMPILE_COUNTS["main"] += 1
 
             prep_param_tuple = tuple(
                 prep_params[name] for name in prep_kernel.arg_names[len(args_prep) :]
@@ -2409,40 +2454,76 @@ def _prepare_hidden(
     M: tl.constexpr,
     RING_SLOTS: tl.constexpr,
     HAS_SHARED: tl.constexpr,
+    WRITE_REMAPPED: tl.constexpr = True,
+    FAST_QUANT: tl.constexpr = False,
 ):
     hidden_size: tl.constexpr = 5120
     experts: tl.constexpr = 384
     top_k: tl.constexpr = 6
     row = tl.program_id(0)
-    columns = tl.arange(0, 8192)
-    x = tl.load(hidden + row * hidden_size + columns, columns < hidden_size, 0.0).to(
-        tl.float32
-    )
-    peak = tl.maximum(tl.max(tl.abs(x), 0), 1.0e-4)
-    scale = peak * (1.0 / 448.0)
-    # Preserve the reciprocal and rounding order of the measured gfx938 path.
-    inverse = tl.inline_asm_elementwise(
-        "v_rcp_f32 $0, $1",
-        constraints="=v,v",
-        args=[scale],
-        dtype=tl.float32,
-        is_pure=True,
-        pack=1,
-    )
-    q = tl.minimum(448.0, tl.maximum(-448.0, x * inverse)).to(tl.float8e4nv)
-    tl.store(quantized + row * hidden_size + columns, q, columns < hidden_size)
-    tl.store(scales + row, scale)
-    if HAS_SHARED:
-        sh_slot = RING_SLOTS + row // M
-        sh_local = row % M
-        a1_off = (
-            sh_slot * M * hidden_size
-            + (columns // 128) * (M * 128)
-            + sh_local * 128
-            + (columns % 128)
+    if FAST_QUANT:
+        h_row = hidden + row * hidden_size
+        c0 = tl.arange(0, 4096)
+        c1 = tl.arange(0, 1024)
+        x0 = tl.load(h_row + c0).to(tl.float32)
+        x1 = tl.load(h_row + 4096 + c1).to(tl.float32)
+        m0 = tl.max(tl.abs(tl.reshape(x0, (1024, 4))), 1)
+        peak = tl.maximum(tl.max(tl.maximum(m0, tl.abs(x1)), 0), 1.0e-4)
+        scale = peak * (1.0 / 448.0)
+        # Preserve the reciprocal and rounding order of the measured gfx938 path.
+        inverse = tl.inline_asm_elementwise(
+            "v_rcp_f32 $0, $1",
+            constraints="=v,v",
+            args=[scale],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
         )
-        tl.store(a1 + a1_off, q, columns < hidden_size)
-        tl.store(a1_scale + sh_slot * M + sh_local, scale)
+        q0 = tl.minimum(448.0, tl.maximum(-448.0, x0 * inverse)).to(tl.float8e4nv)
+        q1 = tl.minimum(448.0, tl.maximum(-448.0, x1 * inverse)).to(tl.float8e4nv)
+        q_row = quantized + row * hidden_size
+        tl.store(q_row + c0, q0)
+        tl.store(q_row + 4096 + c1, q1)
+        tl.store(scales + row, scale)
+        if HAS_SHARED:
+            sh_slot = RING_SLOTS + row // M
+            sh_local = row % M
+            a1_base = a1 + (sh_slot * M * hidden_size + sh_local * 128)
+            g0 = tl.arange(0, 32)[:, None] * (M * 128) + tl.arange(0, 128)[None, :]
+            g1 = tl.arange(0, 8)[:, None] * (M * 128) + tl.arange(0, 128)[None, :]
+            tl.store(a1_base + g0, tl.reshape(q0, (32, 128)))
+            tl.store(a1_base + 32 * (M * 128) + g1, tl.reshape(q1, (8, 128)))
+            tl.store(a1_scale + sh_slot * M + sh_local, scale)
+    else:
+        columns = tl.arange(0, 8192)
+        x = tl.load(hidden + row * hidden_size + columns, columns < hidden_size, 0.0).to(
+            tl.float32
+        )
+        peak = tl.maximum(tl.max(tl.abs(x), 0), 1.0e-4)
+        scale = peak * (1.0 / 448.0)
+        # Preserve the reciprocal and rounding order of the measured gfx938 path.
+        inverse = tl.inline_asm_elementwise(
+            "v_rcp_f32 $0, $1",
+            constraints="=v,v",
+            args=[scale],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+        q = tl.minimum(448.0, tl.maximum(-448.0, x * inverse)).to(tl.float8e4nv)
+        tl.store(quantized + row * hidden_size + columns, q, columns < hidden_size)
+        tl.store(scales + row, scale)
+        if HAS_SHARED:
+            sh_slot = RING_SLOTS + row // M
+            sh_local = row % M
+            a1_off = (
+                sh_slot * M * hidden_size
+                + (columns // 128) * (M * 128)
+                + sh_local * 128
+                + (columns % 128)
+            )
+            tl.store(a1 + a1_off, q, columns < hidden_size)
+            tl.store(a1_scale + sh_slot * M + sh_local, scale)
 
     slots = tl.arange(0, 8)
     offsets = row * top_k + slots
@@ -2452,7 +2533,8 @@ def _prepare_hidden(
         physical = tl.load(placement + tl.where(valid, expert, 0), valid, 0)
         expert = tl.where(valid, physical, expert)
     weight = tl.load(topk_weights + offsets, slots < top_k, 0.0).to(tl.float32)
-    tl.store(remapped_ids + offsets, expert, slots < top_k)
+    if WRITE_REMAPPED:
+        tl.store(remapped_ids + offsets, expert, slots < top_k)
     tl.store(active_ids + offsets, tl.where(weight != 0.0, expert, -1), slots < top_k)
     tl.store(route_weights + offsets, weight, slots < top_k)
 
@@ -2559,6 +2641,8 @@ def _prepare_routed_dispatch(
             M,
             RING_SLOTS,
             HAS_SHARED,
+            not HAS_SHARED,
+            HAS_SHARED,
         )
     else:
         if not (bad_epoch | sticky_bad):
@@ -2594,7 +2678,9 @@ def _prepare_routed_dispatch(
                 slot,
                 in_bounds,
             )
-    if pid == 0:
+    grid = tl.num_programs(0)
+    clr_pid = (grid - 1 - pid) if HAS_SHARED else pid
+    if clr_pid == 0:
         tl.store(tickets + tl.arange(0, 8), 0)
         slots = tl.arange(0, RING_SLOTS)
         tl.store(ring_ready + slots, 0)
@@ -2607,8 +2693,7 @@ def _prepare_routed_dispatch(
                 0,
                 sh_m_off < sh_blks_clr * GROUPS,
             )
-    grid = tl.num_programs(0)
-    for base in range(pid * 256, MAX_BLOCKS, grid * 256):
+    for base in range(clr_pid * 256, MAX_BLOCKS, grid * 256):
         off = base + tl.arange(0, 256)
         live = off < MAX_BLOCKS
         tl.store(w1_mask + off, 0, live)
@@ -2712,6 +2797,8 @@ def _prepare_bitmap_dispatch(
             M,
             RING_SLOTS,
             HAS_SHARED,
+            False,
+            True,
         )
     else:
         if not (bad_epoch | sticky_bad):
@@ -2738,13 +2825,14 @@ def _prepare_bitmap_dispatch(
                 packed.to(tl.int32, bitcast=True),
                 experts < 384,
             )
-    if pid == 0:
+    grid = tl.num_programs(0)
+    clr_pid = grid - 1 - pid
+    if clr_pid == 0:
         tl.store(tickets + tl.arange(0, 8), 0)
         slots = tl.arange(0, RING_SLOTS)
         tl.store(ring_ready + slots, 0)
         tl.store(ring_retired + slots, 0)
-    grid = tl.num_programs(0)
-    for base in range(pid * 256, MAX_BLOCKS, grid * 256):
+    for base in range(clr_pid * 256, MAX_BLOCKS, grid * 256):
         off = base + tl.arange(0, 256)
         live = off < MAX_BLOCKS
         tl.store(w1_mask + off, 0, live)
@@ -2793,6 +2881,9 @@ def _popc_u32(x):
         is_pure=True,
         pack=1,
     )
+
+
+_PREPARE_HIDDEN_BUFFER_OPS_MODE: dict[tuple, bool] = {}
 
 
 def prepare_hidden(
@@ -2848,9 +2939,41 @@ def prepare_hidden(
         HAS_SHARED=False,
         num_warps=4,
     )
-    with _disable_hcu_buffer_ops():
+    sig_key = (
+        hidden.device.type,
+        hidden.device.index,
+        rows,
+        tuple(t.dtype for t in args),
+        tuple(t.data_ptr() % 16 == 0 for t in args),
+        placement is not None,
+        device_epoch is not None,
+    )
+    if _compile_only or not torch.cuda.is_current_stream_capturing():
+        try:
+            with _enable_hcu_buffer_ops():
+                compiled = _prepare_hidden.warmup(*args, grid=(rows,), **options)
+                if hasattr(compiled, "result"):
+                    compiled = compiled.result()
+            _PREPARE_HIDDEN_BUFFER_OPS_MODE[sig_key] = True
+        except Exception:
+            with _disable_hcu_buffer_ops():
+                compiled = _prepare_hidden.warmup(*args, grid=(rows,), **options)
+                if hasattr(compiled, "result"):
+                    compiled = compiled.result()
+            _PREPARE_HIDDEN_BUFFER_OPS_MODE[sig_key] = False
         if _compile_only:
-            return _prepare_hidden.warmup(*args, grid=(rows,), **options)
+            return compiled
+    if sig_key not in _PREPARE_HIDDEN_BUFFER_OPS_MODE:
+        raise RuntimeError(
+            "prepare_hidden signature was not warmed up before HIP Graph capture"
+        )
+    # Launch once using the per-signature compiled buffer-ops mode; never retry after submission.
+    ctx = (
+        _enable_hcu_buffer_ops()
+        if _PREPARE_HIDDEN_BUFFER_OPS_MODE[sig_key]
+        else _disable_hcu_buffer_ops()
+    )
+    with ctx:
         _prepare_hidden[(rows,)](*args, **options)
 
 
@@ -2949,11 +3072,19 @@ def _arrival_combine_1d(
                     spins = 0
                     while (seen < expected) & (spins < LIMIT):
                         seen = _cta_atomic_load_sys(arr_ptr)
+                        if seen < expected:
+                            tl.inline_asm_elementwise(
+                                "s_sleep 1\ns_mov_b32 $0, 0",
+                                "=s",
+                                [],
+                                dtype=tl.int32,
+                                is_pure=False,
+                                pack=1,
+                            )
                         spins += 1
                     if seen < expected:
                         tl.atomic_or(status, 2, sem="release", scope="sys")
                         ok_row = False
-                tl.debug_barrier()
                 if ok_row:
                     w0 = tl.where(l0, tl.load(mixing + base_slot + 0), 0.0)
                     w1 = tl.where(l1, tl.load(mixing + base_slot + 1), 0.0)
@@ -2961,38 +3092,113 @@ def _arrival_combine_1d(
                     w3 = tl.where(l3, tl.load(mixing + base_slot + 3), 0.0)
                     w4 = tl.where(l4, tl.load(mixing + base_slot + 4), 0.0)
                     w5 = tl.where(l5, tl.load(mixing + base_slot + 5), 0.0)
-                    for tile in tl.static_range(tiles):
-                        cols = tile * N + tl.arange(0, N)
-                        v0 = tl.load(partials + (base_slot + 0) * H + cols, l0, 0.0)
-                        v1 = tl.load(partials + (base_slot + 1) * H + cols, l1, 0.0)
-                        v2 = tl.load(partials + (base_slot + 2) * H + cols, l2, 0.0)
-                        v3 = tl.load(partials + (base_slot + 3) * H + cols, l3, 0.0)
-                        v4 = tl.load(partials + (base_slot + 4) * H + cols, l4, 0.0)
-                        v5 = tl.load(partials + (base_slot + 5) * H + cols, l5, 0.0)
-                        acc = (
-                            v0.to(tl.float32) * w0
-                            + v1.to(tl.float32) * w1
-                            + v2.to(tl.float32) * w2
-                            + v3.to(tl.float32) * w3
-                            + v4.to(tl.float32) * w4
-                            + v5.to(tl.float32) * w5
-                        )
-                        if OUTPUT_SCALE != 1.0:
-                            acc = acc.to(tl.bfloat16).to(tl.float32) * OUTPUT_SCALE
+                    if H == 5120 and N == 1024:
+                        c0 = tl.arange(0, 2048)
+                        c1 = 2048 + tl.arange(0, 2048)
+                        c2 = 4096 + tl.arange(0, 1024)
+                        p0 = partials + (base_slot + 0) * H
+                        p1 = partials + (base_slot + 1) * H
+                        p2 = partials + (base_slot + 2) * H
+                        p3 = partials + (base_slot + 3) * H
+                        p4 = partials + (base_slot + 4) * H
+                        p5 = partials + (base_slot + 5) * H
+                        out_row = output + row * H
+                        # Software-pipeline the 3 tiles (2048 + 2048 + 1024) and use FMA
+                        # so tile k+1 global loads overlap tile k FMA + BF16 pack + store.
+                        a0 = tl.load(p0 + c0, l0, 0.0)
+                        a1_v = tl.load(p1 + c0, l1, 0.0)
+                        a2_v = tl.load(p2 + c0, l2, 0.0)
+                        a3 = tl.load(p3 + c0, l3, 0.0)
+                        a4 = tl.load(p4 + c0, l4, 0.0)
+                        a5 = tl.load(p5 + c0, l5, 0.0)
                         if HAS_SHARED:
-                            sh_v = tl.load(
-                                partials + (TOKENS * TOP + row) * H + cols,
-                                cols < H,
-                                0.0,
-                            )
-                            acc = acc.to(tl.bfloat16).to(tl.float32) + sh_v.to(
+                            sh_row = partials + (TOKENS * TOP + row) * H
+                            sh0 = tl.load(sh_row + c0)
+                        b0 = tl.load(p0 + c1, l0, 0.0)
+                        b1 = tl.load(p1 + c1, l1, 0.0)
+                        b2 = tl.load(p2 + c1, l2, 0.0)
+                        b3 = tl.load(p3 + c1, l3, 0.0)
+                        b4 = tl.load(p4 + c1, l4, 0.0)
+                        b5 = tl.load(p5 + c1, l5, 0.0)
+                        if HAS_SHARED:
+                            sh1 = tl.load(sh_row + c1)
+                        acc0 = a0.to(tl.float32) * w0
+                        acc0 = tl.fma(a1_v.to(tl.float32), w1, acc0)
+                        acc0 = tl.fma(a2_v.to(tl.float32), w2, acc0)
+                        acc0 = tl.fma(a3.to(tl.float32), w3, acc0)
+                        acc0 = tl.fma(a4.to(tl.float32), w4, acc0)
+                        acc0 = tl.fma(a5.to(tl.float32), w5, acc0)
+                        if OUTPUT_SCALE != 1.0:
+                            acc0 = acc0.to(tl.bfloat16).to(tl.float32) * OUTPUT_SCALE
+                        if HAS_SHARED:
+                            acc0 = acc0.to(tl.bfloat16).to(tl.float32) + sh0.to(
                                 tl.float32
                             )
-                        tl.store(output + row * H + cols, acc, cols < H)
+                        tl.store(out_row + c0, acc0)
+                        d0 = tl.load(p0 + c2, l0, 0.0)
+                        d1 = tl.load(p1 + c2, l1, 0.0)
+                        d2 = tl.load(p2 + c2, l2, 0.0)
+                        d3 = tl.load(p3 + c2, l3, 0.0)
+                        d4 = tl.load(p4 + c2, l4, 0.0)
+                        d5 = tl.load(p5 + c2, l5, 0.0)
+                        if HAS_SHARED:
+                            sh2 = tl.load(sh_row + c2)
+                        acc1 = b0.to(tl.float32) * w0
+                        acc1 = tl.fma(b1.to(tl.float32), w1, acc1)
+                        acc1 = tl.fma(b2.to(tl.float32), w2, acc1)
+                        acc1 = tl.fma(b3.to(tl.float32), w3, acc1)
+                        acc1 = tl.fma(b4.to(tl.float32), w4, acc1)
+                        acc1 = tl.fma(b5.to(tl.float32), w5, acc1)
+                        if OUTPUT_SCALE != 1.0:
+                            acc1 = acc1.to(tl.bfloat16).to(tl.float32) * OUTPUT_SCALE
+                        if HAS_SHARED:
+                            acc1 = acc1.to(tl.bfloat16).to(tl.float32) + sh1.to(
+                                tl.float32
+                            )
+                        tl.store(out_row + c1, acc1)
+                        acc2 = d0.to(tl.float32) * w0
+                        acc2 = tl.fma(d1.to(tl.float32), w1, acc2)
+                        acc2 = tl.fma(d2.to(tl.float32), w2, acc2)
+                        acc2 = tl.fma(d3.to(tl.float32), w3, acc2)
+                        acc2 = tl.fma(d4.to(tl.float32), w4, acc2)
+                        acc2 = tl.fma(d5.to(tl.float32), w5, acc2)
+                        if OUTPUT_SCALE != 1.0:
+                            acc2 = acc2.to(tl.bfloat16).to(tl.float32) * OUTPUT_SCALE
+                        if HAS_SHARED:
+                            acc2 = acc2.to(tl.bfloat16).to(tl.float32) + sh2.to(
+                                tl.float32
+                            )
+                        tl.store(out_row + c2, acc2)
+                    else:
+                        for tile in tl.static_range(tiles):
+                            cols = tile * N + tl.arange(0, N)
+                            v0 = tl.load(partials + (base_slot + 0) * H + cols, l0, 0.0)
+                            v1 = tl.load(partials + (base_slot + 1) * H + cols, l1, 0.0)
+                            v2 = tl.load(partials + (base_slot + 2) * H + cols, l2, 0.0)
+                            v3 = tl.load(partials + (base_slot + 3) * H + cols, l3, 0.0)
+                            v4 = tl.load(partials + (base_slot + 4) * H + cols, l4, 0.0)
+                            v5 = tl.load(partials + (base_slot + 5) * H + cols, l5, 0.0)
+                            if HAS_SHARED:
+                                sh_v = tl.load(
+                                    partials + (TOKENS * TOP + row) * H + cols
+                                )
+                            acc = v0.to(tl.float32) * w0
+                            acc = tl.fma(v1.to(tl.float32), w1, acc)
+                            acc = tl.fma(v2.to(tl.float32), w2, acc)
+                            acc = tl.fma(v3.to(tl.float32), w3, acc)
+                            acc = tl.fma(v4.to(tl.float32), w4, acc)
+                            acc = tl.fma(v5.to(tl.float32), w5, acc)
+                            if OUTPUT_SCALE != 1.0:
+                                acc = acc.to(tl.bfloat16).to(tl.float32) * OUTPUT_SCALE
+                            if HAS_SHARED:
+                                acc = acc.to(tl.bfloat16).to(tl.float32) + sh_v.to(
+                                    tl.float32
+                                )
+                            tl.store(output + row * H + cols, acc)
                 else:
                     for tile in tl.static_range(tiles):
                         cols = tile * N + tl.arange(0, N)
-                        tl.store(output + row * H + cols, float("nan"), cols < H)
+                        tl.store(output + row * H + cols, float("nan"))
     else:
         total_combine = TOKENS * tiles
         c_more = tl.full((), True, tl.int1)
@@ -3031,11 +3237,19 @@ def _arrival_combine_1d(
                     spins = 0
                     while (seen < expected) & (spins < LIMIT):
                         seen = _cta_atomic_load_sys(arr_ptr)
+                        if seen < expected:
+                            tl.inline_asm_elementwise(
+                                "s_sleep 1\ns_mov_b32 $0, 0",
+                                "=s",
+                                [],
+                                dtype=tl.int32,
+                                is_pure=False,
+                                pack=1,
+                            )
                         spins += 1
                     if seen < expected:
                         tl.atomic_or(status, 2, sem="release", scope="sys")
                         ok_row = False
-                tl.debug_barrier()
                 cols = tile * N + tl.arange(0, N)
                 if ok_row:
                     w0 = tl.load(mixing + base_slot + 0)
@@ -3044,32 +3258,30 @@ def _arrival_combine_1d(
                     w3 = tl.load(mixing + base_slot + 3)
                     w4 = tl.load(mixing + base_slot + 4)
                     w5 = tl.load(mixing + base_slot + 5)
-                    v0 = tl.load(partials + (base_slot + 0) * H + cols, l0, 0.0)
-                    v1 = tl.load(partials + (base_slot + 1) * H + cols, l1, 0.0)
-                    v2 = tl.load(partials + (base_slot + 2) * H + cols, l2, 0.0)
-                    v3 = tl.load(partials + (base_slot + 3) * H + cols, l3, 0.0)
-                    v4 = tl.load(partials + (base_slot + 4) * H + cols, l4, 0.0)
-                    v5 = tl.load(partials + (base_slot + 5) * H + cols, l5, 0.0)
-                    acc = (
-                        v0.to(tl.float32) * tl.where(l0, w0, 0.0)
-                        + v1.to(tl.float32) * tl.where(l1, w1, 0.0)
-                        + v2.to(tl.float32) * tl.where(l2, w2, 0.0)
-                        + v3.to(tl.float32) * tl.where(l3, w3, 0.0)
-                        + v4.to(tl.float32) * tl.where(l4, w4, 0.0)
-                        + v5.to(tl.float32) * tl.where(l5, w5, 0.0)
-                    )
+                    p_cols = partials + cols
+                    v0 = tl.load(p_cols + (base_slot + 0) * H, l0, 0.0)
+                    v1 = tl.load(p_cols + (base_slot + 1) * H, l1, 0.0)
+                    v2 = tl.load(p_cols + (base_slot + 2) * H, l2, 0.0)
+                    v3 = tl.load(p_cols + (base_slot + 3) * H, l3, 0.0)
+                    v4 = tl.load(p_cols + (base_slot + 4) * H, l4, 0.0)
+                    v5 = tl.load(p_cols + (base_slot + 5) * H, l5, 0.0)
+                    if HAS_SHARED:
+                        sh_v = tl.load(p_cols + (TOKENS * TOP + row) * H)
+                    acc = v0.to(tl.float32) * tl.where(l0, w0, 0.0)
+                    acc = tl.fma(v1.to(tl.float32), tl.where(l1, w1, 0.0), acc)
+                    acc = tl.fma(v2.to(tl.float32), tl.where(l2, w2, 0.0), acc)
+                    acc = tl.fma(v3.to(tl.float32), tl.where(l3, w3, 0.0), acc)
+                    acc = tl.fma(v4.to(tl.float32), tl.where(l4, w4, 0.0), acc)
+                    acc = tl.fma(v5.to(tl.float32), tl.where(l5, w5, 0.0), acc)
                     if OUTPUT_SCALE != 1.0:
                         # Bitwise equivalent to megamoe_fp8(..., output_scale=1.0).mul_(output_scale):
                         # round FP32 accumulation to BF16 before multiplying by output_scale.
                         acc = acc.to(tl.bfloat16).to(tl.float32) * OUTPUT_SCALE
                     if HAS_SHARED:
-                        sh_v = tl.load(
-                            partials + (TOKENS * TOP + row) * H + cols, cols < H, 0.0
-                        )
                         acc = acc.to(tl.bfloat16).to(tl.float32) + sh_v.to(tl.float32)
-                    tl.store(output + row * H + cols, acc, cols < H)
+                    tl.store(output + row * H + cols, acc)
                 else:
-                    tl.store(output + row * H + cols, float("nan"), cols < H)
+                    tl.store(output + row * H + cols, float("nan"))
 
 
 @triton.jit
@@ -3099,6 +3311,14 @@ def _acquire_route_groups(flags, block, epoch, status, LIMIT: tl.constexpr):
     )
     wait = 0
     while (not ok) & (wait < LIMIT):
+        tl.inline_asm_elementwise(
+            "s_sleep 1\ns_mov_b32 $0, 0",
+            "=s",
+            [],
+            dtype=tl.int32,
+            is_pure=False,
+            pack=1,
+        )
         seen = tl.atomic_add(ptr, 0, live, sem="acquire", scope="sys")
         ok = tl.min(tl.where(live, seen == epoch, 1).to(tl.int32), 0) != 0
         wait += 1
@@ -3127,8 +3347,88 @@ def _role_wait(ready, epoch, status, LIMIT: tl.constexpr):
     ok = observed == epoch
     if not ok:
         tl.atomic_or(status, 2, sem="acq_rel", scope="sys")
-    tl.debug_barrier()
     return ok
+
+
+@triton.jit
+def _role_gather_chunk_m32(
+    slot,
+    local_begin,
+    expert,
+    valid_rows,
+    recv_base,
+    c0,
+    inbox,
+    routes,
+    peer_a,
+    peer_s,
+    a1,
+    a1_scale,
+    WORLD: tl.constexpr,
+    SLOTS,
+    INBOX_SLOTS,
+    M: tl.constexpr,
+    H: tl.constexpr,
+    TOP: tl.constexpr,
+    ROWS: tl.constexpr,
+    START: tl.constexpr,
+):
+    """Gather one ROWS-chunk for M >= 32 (non-compact) without a depth-2 loop."""
+    WORDS: tl.constexpr = 128
+    tl.static_assert(WORDS % 16 == 0)
+    route_shift: tl.constexpr = _ROUTE_SLOT_SHIFT_TL
+    columns = tl.arange(0, WORDS)
+    rows = START + tl.arange(0, ROWS)
+    position = local_begin + rows
+    live = rows < valid_rows
+    acc = c0
+    ge = position >= acc
+    source = ge.to(tl.int32)
+    prefix = tl.where(ge, acc, 0)
+    for pe in range(1, 7):
+        acc += tl.load(recv_base + pe)
+        ge = position >= acc
+        source += ge.to(tl.int32)
+        prefix = tl.where(ge, acc, prefix)
+    ix = tl.load(
+        inbox + (expert * WORLD + source) * INBOX_SLOTS + position - prefix,
+        live,
+        0,
+    )
+    token = ix // TOP
+    storage = a1.to(tl.pointer_type(tl.uint64))
+    data_raw = tl.load(peer_a + source, live, 0).to(tl.int64)
+    row_off = tl.multiple_of(
+        ((data_raw - storage.to(tl.int64)) >> 3) + token.to(tl.int64) * (H // 8),
+        2,
+    )
+    scale_ptr = tl.load(peer_s + source, live, 0).to(tl.pointer_type(tl.float32))
+    dst = slot * M + rows
+    tl.store(a1_scale + dst, tl.load(scale_ptr + token, live, 0.0))
+    tl.store(
+        routes + expert * WORLD * SLOTS + position,
+        (source << route_shift) | ix,
+        live,
+    )
+    # Factor slot_base/col_off/row_off_dst so LLVM does not CSE (tid << 7) across
+    # Dispatch -> W1 -> W2 (+1 VGPR across peak W1/W2 blocks).
+    slot_base = storage + slot * M * (H // 8)
+    col_off = (columns // 16) * (M * 16) + (columns % 16)
+    row_off_dst = rows * 16
+    for panel in tl.static_range(H // (8 * WORDS)):
+        cols = panel * WORDS + columns
+        values = tl.load(
+            storage + row_off[:, None] + cols[None, :],
+            live[:, None],
+            0,
+        )
+        tl.store(
+            slot_base
+            + panel * (8 * M * 16)
+            + col_off[None, :]
+            + row_off_dst[:, None],
+            values,
+        )
 
 
 @triton.jit
@@ -3155,9 +3455,87 @@ def _role_gather_source_tile(
 ):
     WORDS: tl.constexpr = 128
     tl.static_assert(H % (8 * WORDS) == 0 and M % ROWS == 0)
-    sources = tl.arange(0, WORLD)
-    counts = tl.load(received + expert * WORLD + sources)
-    ends = tl.cumsum(counts, axis=0)
+    tl.static_assert(WORLD == 8 and (H // 8) % 2 == 0)
+    if (not COMPACT_ROUTES) and M == 64 and ROWS == 16:
+        # Nested early-exit ladder: skips empty 16-row chunks identically to a
+        # runtime valid_rows loop while staying at loop depth 1 (avoiding LLVM's
+        # depth-2 SGPR spill-weight explosion on HAS_SHARED=True).
+        recv_base = received + expert * WORLD
+        c0 = tl.load(recv_base)
+        _role_gather_chunk_m32(
+            slot, local_begin, expert, valid_rows, recv_base, c0,
+            inbox, routes, peer_a, peer_s, a1, a1_scale,
+            WORLD, SLOTS, INBOX_SLOTS, M, H, TOP, ROWS, 0,
+        )
+        if valid_rows > 16:
+            _role_gather_chunk_m32(
+                slot, local_begin, expert, valid_rows, recv_base, c0,
+                inbox, routes, peer_a, peer_s, a1, a1_scale,
+                WORLD, SLOTS, INBOX_SLOTS, M, H, TOP, ROWS, 16,
+            )
+            if valid_rows > 32:
+                _role_gather_chunk_m32(
+                    slot, local_begin, expert, valid_rows, recv_base, c0,
+                    inbox, routes, peer_a, peer_s, a1, a1_scale,
+                    WORLD, SLOTS, INBOX_SLOTS, M, H, TOP, ROWS, 32,
+                )
+                if valid_rows > 48:
+                    _role_gather_chunk_m32(
+                        slot, local_begin, expert, valid_rows, recv_base, c0,
+                        inbox, routes, peer_a, peer_s, a1, a1_scale,
+                        WORLD, SLOTS, INBOX_SLOTS, M, H, TOP, ROWS, 48,
+                    )
+        return
+    if (not COMPACT_ROUTES) and M == 32 and ROWS == 16:
+        recv_base = received + expert * WORLD
+        c0 = tl.load(recv_base)
+        _role_gather_chunk_m32(
+            slot, local_begin, expert, valid_rows, recv_base, c0,
+            inbox, routes, peer_a, peer_s, a1, a1_scale,
+            WORLD, SLOTS, INBOX_SLOTS, M, H, TOP, ROWS, 0,
+        )
+        if valid_rows > 16:
+            _role_gather_chunk_m32(
+                slot, local_begin, expert, valid_rows, recv_base, c0,
+                inbox, routes, peer_a, peer_s, a1, a1_scale,
+                WORLD, SLOTS, INBOX_SLOTS, M, H, TOP, ROWS, 16,
+            )
+        return
+    if (not COMPACT_ROUTES) and M == 32 and ROWS == 8:
+        recv_base = received + expert * WORLD
+        c0 = tl.load(recv_base)
+        _role_gather_chunk_m32(
+            slot, local_begin, expert, valid_rows, recv_base, c0,
+            inbox, routes, peer_a, peer_s, a1, a1_scale,
+            WORLD, SLOTS, INBOX_SLOTS, M, H, TOP, ROWS, 0,
+        )
+        if valid_rows > 8:
+            _role_gather_chunk_m32(
+                slot, local_begin, expert, valid_rows, recv_base, c0,
+                inbox, routes, peer_a, peer_s, a1, a1_scale,
+                WORLD, SLOTS, INBOX_SLOTS, M, H, TOP, ROWS, 8,
+            )
+            if valid_rows > 16:
+                _role_gather_chunk_m32(
+                    slot, local_begin, expert, valid_rows, recv_base, c0,
+                    inbox, routes, peer_a, peer_s, a1, a1_scale,
+                    WORLD, SLOTS, INBOX_SLOTS, M, H, TOP, ROWS, 16,
+                )
+                if valid_rows > 24:
+                    _role_gather_chunk_m32(
+                        slot, local_begin, expert, valid_rows, recv_base, c0,
+                        inbox, routes, peer_a, peer_s, a1, a1_scale,
+                        WORLD, SLOTS, INBOX_SLOTS, M, H, TOP, ROWS, 24,
+                    )
+        return
+    if not COMPACT_ROUTES:
+        if M >= 32:
+            recv_base = received + expert * WORLD
+            c0 = tl.load(recv_base)
+        else:
+            sources = tl.arange(0, WORLD)
+            counts = tl.load(received + expert * WORLD + sources)
+            ends = tl.cumsum(counts, axis=0)
     columns = tl.arange(0, WORDS)
     row_index = tl.arange(0, ROWS)
     storage = a1.to(tl.pointer_type(tl.uint64))
@@ -3171,6 +3549,21 @@ def _role_gather_source_tile(
             mapped = tl.load(routes + expert * WORLD * SLOTS + position, live, 0)
             source = mapped >> route_shift
             ix = mapped & route_mask
+        elif M >= 32:
+            acc = c0
+            ge = position >= acc
+            source = ge.to(tl.int32)
+            prefix = tl.where(ge, acc, 0)
+            for pe in range(1, 7):
+                acc += tl.load(recv_base + pe)
+                ge = position >= acc
+                source += ge.to(tl.int32)
+                prefix = tl.where(ge, acc, prefix)
+            ix = tl.load(
+                inbox + (expert * WORLD + source) * INBOX_SLOTS + position - prefix,
+                live,
+                0,
+            )
         else:
             before = position[:, None] >= ends[None, :]
             source = tl.sum(before.to(tl.int32), 1)
@@ -3181,7 +3574,14 @@ def _role_gather_source_tile(
                 0,
             )
         token = ix // TOP
-        data_ptr = tl.load(peer_a + source, live, 0).to(tl.pointer_type(tl.uint64))
+        # Express 256B-aligned peer_a base + token row offset relative to 16B-aligned
+        # storage (a1) in 1D so Triton proves 16-byte alignment (global_load_dwordx4)
+        # and avoids per-panel 64-bit row-offset re-addition.
+        data_raw = tl.load(peer_a + source, live, 0).to(tl.int64)
+        row_off = tl.multiple_of(
+            ((data_raw - storage.to(tl.int64)) >> 3) + token.to(tl.int64) * (H // 8),
+            2,
+        )
         scale_ptr = tl.load(peer_s + source, live, 0).to(tl.pointer_type(tl.float32))
         dst = slot * M + rows
         tl.store(a1_scale + dst, tl.load(scale_ptr + token, live, 0.0))
@@ -3194,7 +3594,7 @@ def _role_gather_source_tile(
         for panel in tl.static_range(H // (8 * WORDS)):
             cols = panel * WORDS + columns
             values = tl.load(
-                data_ptr[:, None] + token[:, None] * (H // 8) + cols[None, :],
+                storage + row_off[:, None] + cols[None, :],
                 live[:, None],
                 0,
             )
@@ -3273,10 +3673,18 @@ def _role_w1_panel(
     if HAS_SHARED:
         is_sh = expert == E_ROUTED
         r_off = (expert.to(tl.int64) * tiles + panel_id.to(tl.int64)) * width
-        sh_off = (
-            shared_base.to(tl.int64) - w.to(tl.int64) + panel_id.to(tl.int64) * width
-        )
-        panel = w + tl.multiple_of(tl.where(is_sh, sh_off, r_off), 16)
+        if M >= 32:
+            sh_panel = (shared_base + panel_id.to(tl.int64) * width).to(
+                tl.pointer_type(tl.float8e4nv)
+            )
+            panel = tl.where(is_sh, sh_panel, w + r_off)
+        else:
+            sh_off = (
+                shared_base.to(tl.int64)
+                - w.to(tl.int64)
+                + panel_id.to(tl.int64) * width
+            )
+            panel = w + tl.multiple_of(tl.where(is_sh, sh_off, r_off), 16)
     else:
         panel = w + (expert.to(tl.int64) * tiles + panel_id) * width
     gate = tl.full((M, N), 0.0, tl.float32)
@@ -3302,26 +3710,49 @@ def _role_w1_panel(
     xs = tl.load(a1_scale + input_rows)
     if HAS_SHARED:
         r_soff = expert.to(tl.int64) * (2 * I)
-        sh_soff = (shared_base.to(tl.int64) + 35389440 - scale.to(tl.int64)) >> 2
-        s_row = scale + tl.multiple_of(tl.where(is_sh, sh_soff, r_soff), 4)
+        sh_s = (shared_base + _SHARED_S1_OFF_TL).to(tl.pointer_type(tl.float32))
+        s_row = tl.where(is_sh, sh_s, scale + r_soff)
         ws_gate = tl.load(s_row + cols)
         ws_up = tl.load(s_row + I + cols)
     else:
         ws_gate = tl.load(scale + expert * (2 * I) + cols)
         ws_up = tl.load(scale + expert * (2 * I) + I + cols)
-    gate = tl.minimum(gate * xs[:, None] * ws_gate[None, :], 10.0)
-    up = tl.minimum(10.0, tl.maximum(-10.0, up * xs[:, None] * ws_up[None, :]))
-    # Fast-math SwiGLU epilogue: form numerator before reciprocal multiply.
-    denominator = 1.0 + tl.exp(-gate)
-    reciprocal = tl.inline_asm_elementwise(
-        "v_rcp_f32 $0, $1",
-        constraints="=v,v",
-        args=[denominator],
-        dtype=tl.float32,
-        is_pure=True,
-        pack=1,
-    )
-    z = (gate * up) * reciprocal
+    if M >= 32:
+        # Fold -log2(e) and -ln(2) into 1D xs (4 regs/thread) so (-log2e)*(-ln2) == 1.0,
+        # eliminating 32x 8-byte v_mul_f32_e64 inside exp(-gate) per W1 panel.
+        xs_g = xs * (-1.4426950408889634)
+        xs_u = xs * (-0.6931471805599453)
+        ng = tl.maximum(
+            gate * xs_g[:, None] * ws_gate[None, :], -14.426950408889634
+        )
+        nu = tl.minimum(
+            6.931471805599453,
+            tl.maximum(-6.931471805599453, up * xs_u[:, None] * ws_up[None, :]),
+        )
+        denominator = 1.0 + tl.math.exp2(ng)
+        reciprocal = tl.inline_asm_elementwise(
+            "v_rcp_f32 $0, $1",
+            constraints="=v,v",
+            args=[denominator],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+        z = (ng * nu) * reciprocal
+    else:
+        gate = tl.minimum(gate * xs[:, None] * ws_gate[None, :], 10.0)
+        up = tl.minimum(10.0, tl.maximum(-10.0, up * xs[:, None] * ws_up[None, :]))
+        # Fast-math SwiGLU epilogue: form numerator before reciprocal multiply.
+        denominator = 1.0 + tl.exp(-gate)
+        reciprocal = tl.inline_asm_elementwise(
+            "v_rcp_f32 $0, $1",
+            constraints="=v,v",
+            args=[denominator],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+        z = (gate * up) * reciprocal
     return z, tl.max(tl.abs(z), 1)
 
 
@@ -3410,7 +3841,11 @@ def _persistent_fp8_megamoe(
     HAS_SHARED: tl.constexpr = False,
 ):
     GATHER_ROWS: tl.constexpr = 8 if GROUP == 128 else 16
-    DISPATCH: tl.constexpr = 8
+    DISPATCH: tl.constexpr = (
+        32
+        if (M == 16 and COMPACT and RING_SLOTS >= 256)
+        else (16 if (M == 16 and COMPACT) else 8)
+    )
     tl.static_assert(RING_SLOTS >= DISPATCH and RING_SLOTS % DISPATCH == 0)
     tl.static_assert(NCTA > DISPATCH and NCTA >= WORLD and WORLD == 8)
     GROUPS: tl.constexpr = I // GROUP
@@ -3419,7 +3854,13 @@ def _persistent_fp8_megamoe(
     PIECES: tl.constexpr = PARTS if SHARE_PROJECTION else 1
     JOBS: tl.constexpr = GROUPS * PIECES
     EARLY_W2: tl.constexpr = (
-        (80 if GROUP == 384 else 64) if HAS_SHARED else (112 if GROUP == 384 else 64)
+        96
+        if (M == 16 and COMPACT and BITMAP_STRIDE >= 2)
+        else (
+            (80 if GROUP == 384 else 64)
+            if HAS_SHARED
+            else (112 if GROUP == 384 else 64)
+        )
     )
     tl.static_assert(2 * DISPATCH + EARLY_W2 <= NCTA)
     FULL: tl.constexpr = (1 << GROUPS) - 1
@@ -3485,14 +3926,7 @@ def _persistent_fp8_megamoe(
         peers_ready = (minimum >= epoch) & (aborted == 0)
         if peers_ready:
             # All 8 ranks have exited epoch-1 and published epoch's inputs;
-            # safely clear the opposite parity buffer for epoch+1.
-            for t_base in range(0, CAP_TOKENS, 256):
-                t_off = t_base + tl.arange(0, 256)
-                tl.store(
-                    local_token_arrived + prev_parity * CAP_TOKENS + t_off,
-                    0,
-                    t_off < CAP_TOKENS,
-                )
+            # in COMPACT mode defer prev_parity clear off the P0 wake-up path.
             if not COMPACT:
                 experts = tl.arange(0, EPAD)
                 sources = tl.arange(0, WORLD)
@@ -3516,7 +3950,7 @@ def _persistent_fp8_megamoe(
                 tl.store(counts + experts, count, experts < E)
                 prefix = tl.cumsum(tl.cdiv(count, M), 0)
                 tl.store(ends + experts, prefix, experts < E)
-            tl.debug_barrier()
+                tl.debug_barrier()
         else:
             tl.atomic_xchg(status, 1, sem="release", scope="sys")
             for peer in tl.static_range(0, WORLD):
@@ -3534,10 +3968,29 @@ def _persistent_fp8_megamoe(
                 remote_flags = _peer_i32_ptr(peer_flags, peer)
                 tl.atomic_xchg(remote_flags + PE, -epoch, sem="release", scope="sys")
     else:
+        if role_id == NCTA - 1:
+            # Free-ride local_token_arrived[prev_parity] clear on the last EARLY_W2 CTA
+            # before P0 spin: strictly consumed before this rank exited epoch-1.
+            for t_base in range(0, CAP_TOKENS, 256):
+                t_off = t_base + tl.arange(0, 256)
+                tl.store(
+                    local_token_arrived + prev_parity * CAP_TOKENS + t_off,
+                    0,
+                    t_off < CAP_TOKENS,
+                )
         decision = tl.full((), 0, tl.int32)
         spins = 0
         while (tl.abs(decision) < epoch) & (spins < 4 * LIMIT):
             decision = _cta_atomic_load_sys(rank_released)
+            if tl.abs(decision) < epoch:
+                tl.inline_asm_elementwise(
+                    "s_sleep 1\ns_mov_b32 $0, 0",
+                    "=s",
+                    [],
+                    dtype=tl.int32,
+                    is_pure=False,
+                    pack=1,
+                )
             spins += 1
         if tl.abs(decision) < epoch:
             decision = _publish_epoch(rank_released, epoch, -epoch)
@@ -3585,23 +4038,25 @@ def _persistent_fp8_megamoe(
                     0,
                 )
                 counts_word = _popc_u32(route_mask)
-                route_prefix = tl.cumsum(counts_word, 0) - counts_word
-                route_hit = (route_mask[:, None] & route_flag[None, :]) != 0
-                route_prior = _popc_u32(route_mask[:, None] & (route_flag[None, :] - 1))
-                route_pos = (src[:, None] << ROUTE_SHIFT) | (
-                    windex[:, None] * 32 + route_bit[None, :]
-                )
-                tl.store(
-                    routes
-                    + e_idx * (WORLD * RANK_SLOTS)
-                    + route_prefix[:, None]
-                    + route_prior,
-                    route_pos,
-                    route_hit,
-                )
-                per_src = tl.sum(tl.reshape(counts_word, (WORLD, stride)), 1)
-                tl.store(received + e_idx * WORLD + tl.arange(0, WORLD), per_src)
-                tl.store(counts + e_idx, tl.sum(counts_word, 0))
+                total_c = tl.sum(counts_word, 0)
+                tl.store(counts + e_idx, total_c)
+                if total_c > 0:
+                    route_prefix = tl.cumsum(counts_word, 0) - counts_word
+                    route_hit = (route_mask[:, None] & route_flag[None, :]) != 0
+                    route_prior = _popc_u32(
+                        route_mask[:, None] & (route_flag[None, :] - 1)
+                    )
+                    route_pos = (src[:, None] << ROUTE_SHIFT) | (
+                        windex[:, None] * 32 + route_bit[None, :]
+                    )
+                    tl.store(
+                        routes
+                        + e_idx * (WORLD * RANK_SLOTS)
+                        + route_prefix[:, None]
+                        + route_prior,
+                        route_pos,
+                        route_hit,
+                    )
                 tl.debug_barrier()
                 done_e = tl.atomic_add(tickets + 2, 1, sem="acq_rel", scope="gpu")
                 tl.debug_barrier()
@@ -3616,14 +4071,21 @@ def _persistent_fp8_megamoe(
         spins = 0
         while (tl.abs(decision) < epoch) & (spins < LIMIT):
             decision = _cta_atomic_load_sys(released + 3)
+            if tl.abs(decision) < epoch:
+                tl.inline_asm_elementwise(
+                    "s_sleep 1\ns_mov_b32 $0, 0",
+                    "=s",
+                    [],
+                    dtype=tl.int32,
+                    is_pure=False,
+                    pack=1,
+                )
             spins += 1
         if tl.abs(decision) < epoch:
             decision = _publish_epoch(released + 3, epoch, -epoch)
         ok = decision == epoch
         if not ok:
             tl.atomic_xchg(status, 1, sem="release", scope="sys")
-        tl.debug_barrier()
-        if not ok:
             _fill_output_nan(output, TOKENS, H, 512)
             return
 
@@ -3760,10 +4222,11 @@ def _persistent_fp8_megamoe(
             if w1_more:
                 is_sh_w1 = HAS_SHARED and (task < sh_w1_tasks)
                 if is_sh_w1:
-                    c_id = task // (4 * JOBS)
-                    c_base = c_id * 4
-                    c_len = tl.minimum(4, sh_blocks - c_base)
-                    c_off = task - c_id * (4 * JOBS)
+                    SH_CLEN: tl.constexpr = 8 if M >= 32 else 4
+                    c_id = task // (SH_CLEN * JOBS)
+                    c_base = c_id * SH_CLEN
+                    c_len = tl.minimum(SH_CLEN, sh_blocks - c_base)
+                    c_off = task - c_id * (SH_CLEN * JOBS)
                     sh_b = c_base + c_off % c_len
                     group = c_off // c_len
                     piece = group % PIECES
@@ -3879,56 +4342,87 @@ def _persistent_fp8_megamoe(
                                 tl.atomic_or(status, 4, sem="acq_rel", scope="sys")
                             group_ready = (old | (1 << piece)) == (1 << PIECES) - 1
                         if group_ready:
-                            peak = tl.where(valid, tl.maximum(p_self, 1.0e-4), 1.0e-4)
-                            for sub in tl.static_range(PARTS):
-                                if sub != piece:
-                                    p = tl.load(
-                                        w1_piece_peaks
-                                        + slot_rows * (I // 128)
-                                        + group * PARTS
-                                        + sub,
-                                        valid,
-                                        0.0,
-                                    )
-                                    peak = tl.maximum(peak, p)
-                            inv = _fast_rcp_f32(peak[:, None])
-                            self_cols = self_panel * 128 + tl.arange(0, 128)
-                            v_self = tl.where(
-                                valid[:, None],
-                                z_self.to(tl.bfloat16).to(tl.float32),
-                                0.0,
-                            )
-                            q_self = tl.minimum(
-                                448.0,
-                                tl.maximum(-448.0, (v_self * 448.0) * inv),
-                            )
-                            tl.store(
-                                a2 + rows[:, None] * I + self_cols[None, :],
-                                q_self.to(tl.float8e4nv),
-                            )
-                            for sub in tl.static_range(PARTS):
-                                if sub != piece:
-                                    cols = group * GROUP + sub * 128 + tl.arange(0, 128)
-                                    v = tl.load(
-                                        activation
-                                        + slot_rows[:, None] * I
-                                        + cols[None, :],
-                                        valid[:, None],
-                                        0.0,
-                                    )
-                                    q = tl.minimum(
-                                        448.0,
-                                        tl.maximum(
-                                            -448.0, (v.to(tl.float32) * 448.0) * inv
-                                        ),
-                                    )
-                                    tl.store(
-                                        a2 + rows[:, None] * I + cols[None, :],
-                                        q.to(tl.float8e4nv),
-                                    )
-                            tl.store(
-                                a2_scale + rows * GROUPS + group, peak * (1.0 / 448.0)
-                            )
+                            if M == 64 and PARTS == 3:
+                                o0 = tl.where(piece == 0, 1, 0)
+                                o1 = tl.where(piece == 2, 1, 2)
+                                pbase = w1_piece_peaks + slot_rows * (I // 128) + group * PARTS
+                                p0 = tl.load(pbase + o0, valid, 0.0)
+                                p1 = tl.load(pbase + o1, valid, 0.0)
+                                act_base = activation + slot_rows[:, None] * I
+                                a2_base = a2 + rows[:, None] * I
+                                c0 = group * GROUP + o0 * 128 + tl.arange(0, 128)
+                                v0 = tl.load(act_base + c0[None, :], valid[:, None], 0.0)
+                                peak = tl.where(
+                                    valid,
+                                    tl.maximum(tl.maximum(p_self, 1.0e-4), tl.maximum(p0, p1)),
+                                    1.0e-4,
+                                )
+                                inv448 = 448.0 * _fast_rcp_f32(peak[:, None])
+                                tl.store(
+                                    a2_scale + rows * GROUPS + group,
+                                    peak * (1.0 / 448.0),
+                                )
+                                self_cols = self_panel * 128 + tl.arange(0, 128)
+                                v_self = tl.where(valid[:, None], z_self.to(tl.bfloat16).to(tl.float32), 0.0)
+                                q_self = tl.minimum(448.0, tl.maximum(-448.0, v_self * inv448))
+                                tl.store(a2_base + self_cols[None, :], q_self.to(tl.float8e4nv))
+                                c1 = group * GROUP + o1 * 128 + tl.arange(0, 128)
+                                v1 = tl.load(act_base + c1[None, :], valid[:, None], 0.0)
+                                q0 = tl.minimum(448.0, tl.maximum(-448.0, v0.to(tl.float32) * inv448))
+                                tl.store(a2_base + c0[None, :], q0.to(tl.float8e4nv))
+                                q1 = tl.minimum(448.0, tl.maximum(-448.0, v1.to(tl.float32) * inv448))
+                                tl.store(a2_base + c1[None, :], q1.to(tl.float8e4nv))
+                            else:
+                                peak = tl.where(valid, tl.maximum(p_self, 1.0e-4), 1.0e-4)
+                                for sub in tl.static_range(PARTS):
+                                    if sub != piece:
+                                        p = tl.load(
+                                            w1_piece_peaks
+                                            + slot_rows * (I // 128)
+                                            + group * PARTS
+                                            + sub,
+                                            valid,
+                                            0.0,
+                                        )
+                                        peak = tl.maximum(peak, p)
+                                inv = _fast_rcp_f32(peak[:, None])
+                                self_cols = self_panel * 128 + tl.arange(0, 128)
+                                v_self = tl.where(
+                                    valid[:, None],
+                                    z_self.to(tl.bfloat16).to(tl.float32),
+                                    0.0,
+                                )
+                                q_self = tl.minimum(
+                                    448.0,
+                                    tl.maximum(-448.0, (v_self * 448.0) * inv),
+                                )
+                                tl.store(
+                                    a2 + rows[:, None] * I + self_cols[None, :],
+                                    q_self.to(tl.float8e4nv),
+                                )
+                                for sub in tl.static_range(PARTS):
+                                    if sub != piece:
+                                        cols = group * GROUP + sub * 128 + tl.arange(0, 128)
+                                        v = tl.load(
+                                            activation
+                                            + slot_rows[:, None] * I
+                                            + cols[None, :],
+                                            valid[:, None],
+                                            0.0,
+                                        )
+                                        q = tl.minimum(
+                                            448.0,
+                                            tl.maximum(
+                                                -448.0, (v.to(tl.float32) * 448.0) * inv
+                                            ),
+                                        )
+                                        tl.store(
+                                            a2 + rows[:, None] * I + cols[None, :],
+                                            q.to(tl.float8e4nv),
+                                        )
+                                tl.store(
+                                    a2_scale + rows * GROUPS + group, peak * (1.0 / 448.0)
+                                )
                     else:
                         tl.static_assert(PARTS == 1)
                         value, peak = _role_w1_panel(
@@ -3952,7 +4446,7 @@ def _persistent_fp8_megamoe(
                         rows = block * M + tl.arange(0, M)
                         cols = group * 128 + tl.arange(0, 128)
                         value = tl.where(valid[:, None], value, 0.0)
-                        quantized = (value * 448.0) * _fast_rcp_f32(peak[:, None])
+                        quantized = value * (448.0 * _fast_rcp_f32(peak[:, None]))
                         tl.store(
                             a2 + rows[:, None] * I + cols[None, :],
                             tl.minimum(448.0, tl.maximum(-448.0, quantized)).to(
@@ -4087,7 +4581,35 @@ def _persistent_fp8_megamoe(
             else:
                 running = _role_wait(q2_ready + block, epoch, status, LIMIT)
             if running:
-                if live_rows <= 32:
+                if M == 32:
+                    _w2_return_tile(
+                        expert,
+                        panel,
+                        local_begin,
+                        block * M,
+                        live_rows,
+                        routes,
+                        a2,
+                        a2_scale,
+                        peaks,
+                        w2,
+                        s2,
+                        shared_base,
+                        peer_partial,
+                        RANK_SLOTS,
+                        H,
+                        I,
+                        GROUP,
+                        32,
+                        W2N,
+                        W2K,
+                        8,
+                        PE=PE,
+                        E_ROUTED=E,
+                        HAS_SHARED=HAS_SHARED,
+                        M32_FAST=True,
+                    )
+                elif live_rows <= 32:
                     _w2_return_tile(
                         expert,
                         panel,
@@ -4109,7 +4631,7 @@ def _persistent_fp8_megamoe(
                         min(M, 32),
                         W2N,
                         W2K,
-                        8 if GROUP == 384 else 4,
+                        8,
                         PE=PE,
                         E_ROUTED=E,
                         HAS_SHARED=HAS_SHARED,
@@ -4136,7 +4658,7 @@ def _persistent_fp8_megamoe(
                         M,
                         W2N,
                         W2K,
-                        8 if GROUP == 384 else 4,
+                        8,
                         PE=PE,
                         E_ROUTED=E,
                         HAS_SHARED=HAS_SHARED,
@@ -4248,6 +4770,7 @@ def _w2_return_tile(
     PE: tl.constexpr = 0,
     E_ROUTED: tl.constexpr = 48,
     HAS_SHARED: tl.constexpr = False,
+    M32_FAST: tl.constexpr = False,
 ):
     groups: tl.constexpr = I // GROUP
     tiles: tl.constexpr = H // N
@@ -4265,13 +4788,10 @@ def _w2_return_tile(
     if HAS_SHARED:
         is_sh_w = expert == E_ROUTED
         r_off = (expert.to(tl.int64) * tiles + tile.to(tl.int64)) * (N * I)
-        sh_off = (
-            shared_base.to(tl.int64)
-            + 23592960
-            - w.to(tl.int64)
-            + tile.to(tl.int64) * (N * I)
+        sh_panel = (shared_base + _SHARED_W2_OFF_TL + tile.to(tl.int64) * (N * I)).to(
+            tl.pointer_type(tl.float8e4nv)
         )
-        panel = w + tl.multiple_of(tl.where(is_sh_w, sh_off, r_off), 16)
+        panel = tl.where(is_sh_w, sh_panel, w + r_off)
     else:
         panel = w + (expert.to(tl.int64) * tiles + tile) * (N * I)
     packed_k: tl.constexpr = 128
@@ -4279,131 +4799,167 @@ def _w2_return_tile(
     acc = tl.full((COMPUTE_M, N), 0.0, tl.float32)
     row_scales = scales + rows * groups
     rcol = tl.arange(0, 2)
-    for batch in range(groups // 2):
-        gcol = batch * 2 + rcol
-        if GROUP == 128 and COMPUTE_M == 16:
-            sf0 = tl.load(row_scales + batch * 2)
-            sf1 = tl.load(row_scales + batch * 2 + 1)
-            previous = tl.load(row_scales + tl.maximum(batch * 2 - 1, 0))
-            r0 = previous * _fast_rcp_f32(sf0)
-            r1 = sf0 * _fast_rcp_f32(sf1)
-        else:
-            if GROUP == 128:
-                rp = (
-                    ratios
-                    + storage_begin * groups
-                    + gcol[None, :] * COMPUTE_M
-                    + lane[:, None]
-                )
+    if M32_FAST and GROUP == 384:
+        tl.static_assert(GROUP // K == 3 and groups == 6)
+        for batch in tl.static_range(3):
+            gcol = batch * 2 + rcol
+            rp = ratios + rows[:, None] * groups + gcol[None, :]
+            if batch == 0:
+                packed_ratios = tl.load(rp, (rcol[None, :] < 2) & (gcol[None, :] > 0), 1.0)
             else:
-                rp = ratios + rows[:, None] * groups + gcol[None, :]
-            packed_ratios = tl.load(rp, (rcol[None, :] < 2) & (gcol[None, :] > 0), 1.0)
+                packed_ratios = tl.load(rp, rcol[None, :] < 2, 1.0)
             r0, r1 = tl.split(packed_ratios)
-        for sub in tl.static_range(2):
-            group = batch * 2 + sub
-            ratio = r0 if sub == 0 else r1
-            if group > 0:
-                acc = acc * ratio[:, None]
-            for piece in tl.static_range(GROUP // K):
-                k = group * GROUP + piece * K
-                weight = _load_mm16_weights(panel + (k // K) * stride, K, N)
-                acc = tl.dot(tl.load(a + k), weight, acc)
-    if GROUP == 128 and COMPUTE_M == 16:
-        final_scale = tl.load(row_scales + groups - 1)
-    elif GROUP == 128:
-        final_scale = tl.load(ratios + storage_begin * groups + lane)
+            for sub in tl.static_range(2):
+                group = batch * 2 + sub
+                ratio = r0 if sub == 0 else r1
+                if group > 0:
+                    acc = acc * ratio[:, None]
+                if batch < 2 or sub == 0:
+                    for piece in tl.static_range(3):
+                        k = group * GROUP + piece * K
+                        a_tile = tl.load(a + k)
+                        weight = _load_mm16_weights(panel + (k // K) * stride, K, N)
+                        acc = tl.dot(a_tile, weight, acc)
+        k15 = 5 * GROUP
+        a_tile = tl.load(a + k15)
+        weight = _load_mm16_weights(panel + (k15 // K) * stride, K, N)
+        acc = tl.dot(a_tile, weight, acc)
+        k16 = 5 * GROUP + K
+        a_tile = tl.load(a + k16)
+        weight = _load_mm16_weights(panel + (k16 // K) * stride, K, N)
+        if HAS_SHARED:
+            is_sh = expert == E_ROUTED
+            r_route = tl.load(routes + expert * capacity + local_row, valid & (not is_sh), 0)
+            route_h = tl.where(is_sh, (PE << route_shift) | (RANK_SLOTS + local_row), r_route)
+        else:
+            route_h = tl.load(routes + expert * capacity + local_row, valid, 0)
+        acc = tl.dot(a_tile, weight, acc)
+        k17 = 5 * GROUP + 2 * K
+        a_tile = tl.load(a + k17)
+        weight = _load_mm16_weights(panel + (k17 // K) * stride, K, N)
+        final_scale_h = tl.load(row_scales + groups - 1)
+        if HAS_SHARED:
+            r_wsoff = expert.to(tl.int64) * H
+            sh_ws = (shared_base + _SHARED_S2_OFF_TL).to(tl.pointer_type(tl.float32))
+            ws_h = tl.load(tl.where(is_sh_w, sh_ws, w_scale + r_wsoff) + cols)
+        else:
+            ws_h = tl.load(w_scale + expert * H + cols)
+        mapped_h = tl.load(peers + (route_h >> route_shift))
+        acc = tl.dot(a_tile, weight, acc)
     else:
-        final_scale = tl.load(row_scales + groups - 1)
-    total_acc = acc * final_scale[:, None]
-    if HAS_SHARED:
-        r_wsoff = expert.to(tl.int64) * H
-        sh_wsoff = (shared_base.to(tl.int64) + 35407872 - w_scale.to(tl.int64)) >> 2
-        ws_row = w_scale + tl.multiple_of(tl.where(is_sh_w, sh_wsoff, r_wsoff), 4)
-        ws = tl.load(ws_row + cols)
+        for batch in range(groups // 2):
+            gcol = batch * 2 + rcol
+            if GROUP == 128 and COMPUTE_M == 16:
+                sf0 = tl.load(row_scales + batch * 2)
+                sf1 = tl.load(row_scales + batch * 2 + 1)
+                previous = tl.load(row_scales + tl.maximum(batch * 2 - 1, 0))
+                r0 = previous * _fast_rcp_f32(sf0)
+                r1 = sf0 * _fast_rcp_f32(sf1)
+            else:
+                if GROUP == 128:
+                    rp = (
+                        ratios
+                        + storage_begin * groups
+                        + gcol[None, :] * COMPUTE_M
+                        + lane[:, None]
+                    )
+                else:
+                    rp = ratios + rows[:, None] * groups + gcol[None, :]
+                packed_ratios = tl.load(rp, (rcol[None, :] < 2) & (gcol[None, :] > 0), 1.0)
+                r0, r1 = tl.split(packed_ratios)
+            for sub in tl.static_range(2):
+                group = batch * 2 + sub
+                ratio = r0 if sub == 0 else r1
+                if group > 0:
+                    acc = acc * ratio[:, None]
+                for piece in tl.static_range(GROUP // K):
+                    k = group * GROUP + piece * K
+                    a_tile = tl.load(a + k)
+                    weight = _load_mm16_weights(panel + (k // K) * stride, K, N)
+                    acc = tl.dot(a_tile, weight, acc)
+    if M32_FAST and GROUP == 384:
+        total_acc = acc * final_scale_h[:, None]
+        ws = ws_h
+        route = route_h
+        mapped = mapped_h
+        slot = route & route_mask
+        launched = total_acc * ws[None, :]
     else:
-        ws = tl.load(w_scale + expert * H + cols)
-    if HAS_SHARED:
-        is_sh = expert == E_ROUTED
-        r_route = tl.load(
-            routes + expert * capacity + local_row, valid & (not is_sh), 0
-        )
-        route = tl.where(
-            is_sh,
-            (PE << route_shift) | (RANK_SLOTS + local_row),
-            r_route,
-        )
-    else:
-        route = tl.load(routes + expert * capacity + local_row, valid, 0)
-    mapped = tl.load(peers + (route >> route_shift))
-    slot = route & route_mask
-    launched = total_acc * ws[None, :]
-    if RETURN_WIDTH == 8:
-        bits = launched.to(tl.bfloat16).to(tl.uint16, bitcast=True)
-        even, odd = tl.split(tl.reshape(bits, (COMPUTE_M, N // 8, 2, 2, 2)))
-        p04, p26 = tl.split(even)
-        p15, p37 = tl.split(odd)
-        bf0, bf4 = tl.split(p04)
-        bf2, bf6 = tl.split(p26)
-        bf1, bf5 = tl.split(p15)
-        bf3, bf7 = tl.split(p37)
-        w0 = bf0.to(tl.uint32) | (bf1.to(tl.uint32) << 16)
-        w1 = bf2.to(tl.uint32) | (bf3.to(tl.uint32) << 16)
-        w2_u = bf4.to(tl.uint32) | (bf5.to(tl.uint32) << 16)
-        w3 = bf6.to(tl.uint32) | (bf7.to(tl.uint32) << 16)
-        subtiles = tile * (N // 8) + tl.arange(0, N // 8)
-        dest = (
-            mapped[:, None].to(tl.uint64)
-            + (slot[:, None] * H + subtiles[None, :] * 8).to(tl.uint64) * 2
-        )
-        active = tl.broadcast_to(valid[:, None], (COMPUTE_M, N // 8))
-        tl.inline_asm_elementwise(
-            """
-            v_cmp_ne_u32_e64 s[42:43], 0, $7
-            s_and_saveexec_b64 s[44:45], s[42:43]
-            v_mov_b32 v36, $1
-            v_mov_b32 v37, $2
-            v_mov_b32 v32, $3
-            v_mov_b32 v33, $4
-            v_mov_b32 v34, $5
-            v_mov_b32 v35, $6
-            global_store_dwordx4 v[36:37], v[32:35], off
-            s_mov_b64 exec, s[44:45]
-            v_mov_b32 $0, 0
-            """,
-            "=&v,v,v,v,v,v,v,v,~{s42},~{s43},~{s44},~{s45},~{exec},~{scc},"
-            "~{v32},~{v33},~{v34},~{v35},~{v36},~{v37},~{memory}",
-            [
-                dest.to(tl.uint32),
-                (dest >> 32).to(tl.uint32),
-                w0,
-                w1,
-                w2_u,
-                w3,
-                active.to(tl.uint32),
-            ],
-            dtype=tl.int32,
-            is_pure=False,
-            pack=1,
-        )
-    else:
-        # Maintain exactly the old BF16 conversion and original output row order.
-        bits = launched.to(tl.bfloat16).to(tl.uint16, bitcast=True)
-        even, odd = tl.split(tl.reshape(bits, (COMPUTE_M, N // 4, 2, 2)))
-        lo0, lo2 = tl.split(even)
-        hi1, hi3 = tl.split(odd)
-        data = (
-            lo0.to(tl.uint64)
-            | (hi1.to(tl.uint64) << 16)
-            | (lo2.to(tl.uint64) << 32)
-            | (hi3.to(tl.uint64) << 48)
-        )
-        remote = mapped.to(tl.pointer_type(tl.uint64))
-        words = tile * (N // 4) + tl.arange(0, N // 4)
-        tl.store(
-            remote[:, None] + slot[:, None] * (H // 4) + words[None, :],
-            data,
-            valid[:, None],
-        )
+        if GROUP == 128 and COMPUTE_M == 16:
+            final_scale = tl.load(row_scales + groups - 1)
+        elif GROUP == 128:
+            final_scale = tl.load(ratios + storage_begin * groups + lane)
+        else:
+            final_scale = tl.load(row_scales + groups - 1)
+        total_acc = acc * final_scale[:, None]
+        if HAS_SHARED:
+            r_wsoff = expert.to(tl.int64) * H
+            sh_ws = (shared_base + _SHARED_S2_OFF_TL).to(tl.pointer_type(tl.float32))
+            ws_row = tl.where(is_sh_w, sh_ws, w_scale + r_wsoff)
+            ws = tl.load(ws_row + cols)
+        else:
+            ws = tl.load(w_scale + expert * H + cols)
+        if HAS_SHARED:
+            is_sh = expert == E_ROUTED
+            r_route = tl.load(
+                routes + expert * capacity + local_row, valid & (not is_sh), 0
+            )
+            route = tl.where(
+                is_sh,
+                (PE << route_shift) | (RANK_SLOTS + local_row),
+                r_route,
+            )
+        else:
+            route = tl.load(routes + expert * capacity + local_row, valid, 0)
+        mapped = tl.load(peers + (route >> route_shift))
+        slot = route & route_mask
+        launched = total_acc * ws[None, :]
+    tl.static_assert(RETURN_WIDTH == 8)
+    bits = launched.to(tl.bfloat16).to(tl.uint16, bitcast=True)
+    lo16, hi16 = tl.split(tl.reshape(bits, (COMPUTE_M, N // 2, 2)))
+    u32 = lo16.to(tl.uint32) | (hi16.to(tl.uint32) << 16)
+    lo32, hi32 = tl.split(tl.reshape(u32, (COMPUTE_M, N // 4, 2)))
+    u64 = lo32.to(tl.uint64) | (hi32.to(tl.uint64) << 32)
+    q0, q1 = tl.split(tl.reshape(u64, (COMPUTE_M, N // 8, 2)))
+    w0 = q0.to(tl.uint32)
+    w1 = (q0 >> 32).to(tl.uint32)
+    w2_u = q1.to(tl.uint32)
+    w3 = (q1 >> 32).to(tl.uint32)
+    subtiles = tile * (N // 8) + tl.arange(0, N // 8)
+    dest = (
+        mapped[:, None].to(tl.uint64)
+        + (slot[:, None] * H + subtiles[None, :] * 8).to(tl.uint64) * 2
+    )
+    active = tl.broadcast_to(valid[:, None], (COMPUTE_M, N // 8))
+    tl.inline_asm_elementwise(
+        """
+        v_cmp_ne_u32_e64 s[42:43], 0, $7
+        s_and_saveexec_b64 s[44:45], s[42:43]
+        v_mov_b32 v36, $1
+        v_mov_b32 v37, $2
+        v_mov_b32 v32, $3
+        v_mov_b32 v33, $4
+        v_mov_b32 v34, $5
+        v_mov_b32 v35, $6
+        global_store_dwordx4 v[36:37], v[32:35], off
+        s_mov_b64 exec, s[44:45]
+        v_mov_b32 $0, 0
+        """,
+        "=&v,v,v,v,v,v,v,v,~{s42},~{s43},~{s44},~{s45},~{exec},~{scc},"
+        "~{v32},~{v33},~{v34},~{v35},~{v36},~{v37},~{memory}",
+        [
+            dest.to(tl.uint32),
+            (dest >> 32).to(tl.uint32),
+            w0,
+            w1,
+            w2_u,
+            w3,
+            active.to(tl.uint32),
+        ],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
 
 
 _MEGAMOE_JIT_ENTRIES = (
