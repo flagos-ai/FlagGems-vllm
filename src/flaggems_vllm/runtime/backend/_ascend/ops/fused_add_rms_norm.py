@@ -12,6 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Ascend 910B optimized in-place fused add + RMSNorm with TLE pipelining.
+
+Da Vinci (910B4: 40 Vector cores, 192 KiB UB, 168 MiB L2) design:
+1. Contiguous row-range partitioning across the physical Vector Cores (or 2x
+   cores for massive batches), keeping per-core HBM traffic sequential and
+   preloading weights once per core directly in FP32.
+2. Large UB-resident 2D row tiles (up to 16384 elements for FP16/FP32, 8192 for
+   BF16) with an unmasked main loop driven by ``tle.dsa.pipeline(..., num_stages=2)``
+   for MTE2/VEC/MTE3 software pipelining, plus a single masked tail tile.
+3. Exact 1..3 power-of-two column chunking for ``4096 < N <= 10240`` (e.g.
+   5120 = 4096+1024, 7168 = 4096+2048+1024, 8192 = 4096+4096) so wide LLM
+   hidden dimensions avoid power-of-two padding waste while staying single-pass
+   in UB.
+4. Persistent 40-core two-pass tiled kernel with ``BLOCK_N=8192`` and
+   ``tle.dsa.pipeline`` for ultra-wide rows (``N > 10240``, e.g. 65536).
+5. Defensive runtime TLE detection with automatic ``tl.range`` fallback when
+   ``triton.experimental.tle.language.dsa.pipeline`` is unavailable.
+"""
+
 import logging
 import math
 
@@ -19,86 +38,32 @@ import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm.ops.fused_add_rms_norm import (
-    fused_add_rms_norm as generic_fused_add_rms_norm,
-)
 from flaggems_vllm.runtime import torch_device_fn
-from flaggems_vllm.runtime.backend._ascend.tensorview import (
-    HAS_TENSORVIEW,
-    MIN_TILE_ROWS,
-    tensorview_call,
-    tile_rows_for_ub,
-)
 from flaggems_vllm.utils import libentry
+
+try:
+    import triton.experimental.tle.language as tle
+
+    _HAS_TLE_PIPELINE = hasattr(tle, "dsa") and hasattr(tle.dsa, "pipeline")
+except (AttributeError, ImportError, RuntimeError):
+    tle = None  # type: ignore[assignment]
+    _HAS_TLE_PIPELINE = False
 
 logger = logging.getLogger(__name__)
 
-if HAS_TENSORVIEW:
-    import triton.experimental.tle as tle_exp
-    from triton.experimental.tle import tile_load, tile_store
-
-
-# =============================================================================
-# Dispatch constants
-# =============================================================================
-
-_MULTIROW_MIN_M = 8192
-_DIRECT_MULTIROW_MAX_M = 32768
-_MULTIROW_MAX_N = 4096
-
+_DEFAULT_AIV_CORES = 40
 _N1_BLOCK_SIZE = 1024
-_WIDE_BLOCK_N = 4096
-
-# N == 100 specialized persistent batched-row path.
-# Keep this path only for small M, where benchmarking showed a large win.
-_N100 = 100
-_N100_SPECIAL_MAX_M = 1024
-_N100_BLOCK_M_CANDIDATES = (4, 8, 16, 32)
-
-# N == 100 medium-M masked persistent path.
-# Keep the efficient 128-wide vectorized layout and tune only launch
-# parallelism. BLOCK_M is fixed at 16; CORE_MULT controls the number of
-# persistent programs relative to the physical Vector Core count.
-_N100_MEDIUM_MIN_M = 1024
-_N100_MEDIUM_MAX_M = 32768
-_N100_MEDIUM_BLOCK_M = 16
-_N100_MEDIUM_CORE_MULT_CANDIDATES = (2, 4, 8, 16)
-
-# Exact benchmark target: shape [100, 256, 100] => M=25600, N=100.
-# Use a dedicated physical-core batched kernel so experiments on this shape do
-# not perturb other N=100 cases. All candidate BLOCK_M values divide 25600,
-# which lets the kernel remove the row-tail mask completely.
-_N100_TARGET_M = 25600
-_N100_TARGET_BLOCK_M_CANDIDATES = (8, 16, 32, 64)
-
-# N == 256 persistent batched-row path.
-_N256 = 256
-_N256_PERSISTENT_MIN_M = 8192
-_N256_BLOCK_M_CANDIDATES = (4, 8, 16, 32)
-
-# N == 1024 physical-core persistent batched-row path.
-_N1024 = 1024
-_N1024_PERSISTENT_MAX_M = 16384
-_N1024_BLOCK_M_CANDIDATES = (1, 2, 4, 8)
-
-# N == 4096 FP16/BF16 persistent single-row path.
-# Only the benchmarked M=4096 case is intercepted to avoid changing other
-# already-stable shapes while this experiment is being evaluated.
-_N4096 = 4096
-_N4096_HALF_M = 4096
-_N4096_HALF_CORE_MULT_CANDIDATES = (2, 4, 8, 16)
-
-
-# =============================================================================
-# Ascend Vector Core helper
-# =============================================================================
+_SINGLE_CHUNK_MAX_N = 4096
+_MULTI_CHUNK_MAX_N = 10240
+_WIDE_BLOCK_N = 8192
+_MAX_BLOCK_M = 64
+_LARGE_M_FINE_GRID = 65536
 
 _CACHED_CORE_NUM = None
 
 
-def _get_core_num():
+def _get_core_num() -> int:
     global _CACHED_CORE_NUM
-
     if _CACHED_CORE_NUM is None:
         try:
             import torch_npu  # noqa: F401
@@ -106,150 +71,83 @@ def _get_core_num():
             current_device = torch.npu.current_device()
             torch.npu.set_device(current_device)
             limits = torch.npu.get_device_limit(current_device)
-            _CACHED_CORE_NUM = limits["vector_core_num"]
-        except (ImportError, AttributeError, KeyError, TypeError):
-            _CACHED_CORE_NUM = None
-
+            _CACHED_CORE_NUM = int(limits["vector_core_num"])
+        except (ImportError, AttributeError, KeyError, TypeError, RuntimeError):
+            _CACHED_CORE_NUM = _DEFAULT_AIV_CORES
     return _CACHED_CORE_NUM
 
 
-# =============================================================================
-# Existing multi-row grid policy
-# =============================================================================
-
-_MULTIROW_GRID_SMALL = 16384
-_MULTIROW_GRID_LARGE = 32768
-_MULTIROW_LARGE_GRID_THRESHOLD = 131072
+def _next_pow2(n: int) -> int:
+    return 1 if n <= 1 else 1 << (n - 1).bit_length()
 
 
-# =============================================================================
-# Autotune helpers
-# =============================================================================
+def _prev_pow2(n: int) -> int:
+    return 1 if n <= 1 else 1 << (n.bit_length() - 1)
 
 
-def _get_n100_autotune_configs():
-    return [triton.Config({"BLOCK_M": block_m}) for block_m in _N100_BLOCK_M_CANDIDATES]
+def _chunk_params(n: int) -> tuple[int, int, int, bool]:
+    """Select 1..3 power-of-two column chunks for single-pass rows (N <= 10240).
+
+    For ``N <= 4096``, a single ``next_pow2(N)`` DMA tile minimizes transfer
+    overhead and fits large multi-row tiles in UB. For ``4096 < N <= 10240``,
+    splitting into chunks of at most 4096 (each >= 256) avoids both UB
+    overflow on multi-row tiles and next-power-of-two padding waste.
+    """
+    p2 = _next_pow2(n)
+    if n <= _SINGLE_CHUNK_MAX_N:
+        return p2, 1, 1, p2 == n
+
+    if n == 8192:
+        return 4096, 4096, 1, True
+
+    chunks: list[int] = []
+    rem = n
+    while rem > 0 and len(chunks) < 3:
+        c = min(4096, 1 << (rem.bit_length() - 1))
+        chunks.append(c)
+        rem -= c
+    if rem == 0 and chunks[-1] >= 256:
+        while len(chunks) < 3:
+            chunks.append(1)
+        return chunks[0], chunks[1], chunks[2], True
+
+    # Non-decomposable width in (4096, 10240]: fall back to wide 2-pass kernel.
+    return 0, 0, 0, False
 
 
-def _get_n100_medium_autotune_configs():
-    return [
-        triton.Config({"CORE_MULT": core_mult})
-        for core_mult in _N100_MEDIUM_CORE_MULT_CANDIDATES
-    ]
+def _select_block_m(
+    m: int,
+    n: int,
+    c0: int,
+    c1: int,
+    c2: int,
+    dtype: torch.dtype,
+    n_rows: int,
+) -> tuple[int, bool]:
+    """Choose (BLOCK_M, use_multibuffer) within the 192 KiB UB budget."""
+    if n_rows <= 1:
+        return 1, True
 
+    eff_width = c0 + (c1 if c1 > 1 else 0) + (c2 if c2 > 1 else 0)
+    if dtype == torch.bfloat16:
+        max_elems = 8192
+    else:
+        max_elems = 16384
 
-def _get_n100_target_autotune_configs():
-    return [
-        triton.Config({"BLOCK_M": block_m})
-        for block_m in _N100_TARGET_BLOCK_M_CANDIDATES
-    ]
+    bm = max_elems // eff_width
+    if bm < 1:
+        bm = 1
+    else:
+        bm = _prev_pow2(min(bm, _MAX_BLOCK_M))
 
+    # Avoid wasting work when each core handles fewer rows than bm.
+    if bm > n_rows:
+        bm = _prev_pow2(n_rows)
 
-def _get_n256_autotune_configs():
-    return [triton.Config({"BLOCK_M": block_m}) for block_m in _N256_BLOCK_M_CANDIDATES]
-
-
-_MULTIROW_BLOCK_M_CANDIDATES = (1, 2, 4, 8, 16, 32, 64)
-
-
-def _get_multirow_autotune_configs():
-    return [
-        triton.Config({"BLOCK_M": block_m}) for block_m in _MULTIROW_BLOCK_M_CANDIDATES
-    ]
-
-
-def _prune_multirow_configs(configs, named_args, **kwargs):
-    block_n = kwargs.get("BLOCK_N")
-    if block_n is None:
-        block_n = named_args.get("BLOCK_N", None)
-    if block_n is None:
-        return configs
-
-    block_n = int(block_n)
-    valid_configs = [
-        config for config in configs if config.kwargs["BLOCK_M"] * block_n <= 8192
-    ]
-    return valid_configs if valid_configs else [configs[0]]
-
-
-def _get_n1024_autotune_configs():
-    return [
-        triton.Config({"BLOCK_M": block_m}) for block_m in _N1024_BLOCK_M_CANDIDATES
-    ]
-
-
-def _get_n4096_half_autotune_configs():
-    return [
-        triton.Config({"CORE_MULT": core_mult})
-        for core_mult in _N4096_HALF_CORE_MULT_CANDIDATES
-    ]
-
-
-# =============================================================================
-# Grid helpers
-# =============================================================================
-
-
-def _n100_persistent_grid(M, cores):
-    def grid(meta):
-        total_tiles = triton.cdiv(M, meta["BLOCK_M"])
-        return (min(cores, total_tiles),)
-
-    return grid
-
-
-def _n100_medium_persistent_grid(M, cores):
-    def grid(meta):
-        total_tiles = triton.cdiv(M, _N100_MEDIUM_BLOCK_M)
-        program_count = cores * meta["CORE_MULT"]
-        return (min(total_tiles, program_count),)
-
-    return grid
-
-
-def _n100_target_physical_grid(cores):
-    def grid(meta):
-        total_tiles = triton.cdiv(_N100_TARGET_M, meta["BLOCK_M"])
-        return (min(cores, total_tiles),)
-
-    return grid
-
-
-def _n1024_persistent_grid(M, cores):
-    def grid(meta):
-        total_tiles = triton.cdiv(M, meta["BLOCK_M"])
-        return (min(cores, total_tiles),)
-
-    return grid
-
-
-def _n4096_half_persistent_grid(M, cores):
-    def grid(meta):
-        program_count = cores * meta["CORE_MULT"]
-        return (min(M, program_count),)
-
-    return grid
-
-
-def _direct_multirow_grid(M):
-    def grid(meta):
-        return (triton.cdiv(M, meta["BLOCK_M"]),)
-
-    return grid
-
-
-def _grid_stride_multirow_grid(M):
-    def grid(meta):
-        total_tiles = triton.cdiv(M, meta["BLOCK_M"])
-        if total_tiles <= _MULTIROW_GRID_SMALL:
-            program_count = total_tiles
-        elif total_tiles <= _MULTIROW_LARGE_GRID_THRESHOLD:
-            program_count = _MULTIROW_GRID_SMALL
-        else:
-            program_count = _MULTIROW_GRID_LARGE
-        return (program_count,)
-
-    return grid
+    # Multi-chunk wide tiles near the 16K element UB boundary fit cleanly with
+    # single buffering while keeping full 2-row vector utilization.
+    use_mb = not (c1 > 1 and bm * eff_width >= 14336)
+    return bm, use_mb
 
 
 # =============================================================================
@@ -259,7 +157,7 @@ def _grid_stride_multirow_grid(M):
 
 @libentry()
 @triton.jit(do_not_specialize=["eps"])
-def fused_add_rms_norm_n1_kernel(
+def _fused_add_rms_norm_n1_kernel(
     input_ptr,
     residual_ptr,
     weight_ptr,
@@ -274,792 +172,512 @@ def fused_add_rms_norm_n1_kernel(
     x = tl.load(input_ptr + offsets, mask=mask, other=0.0)
     residual = tl.load(residual_ptr + offsets, mask=mask, other=0.0)
     added_native = x + residual
-
     tl.store(residual_ptr + offsets, added_native, mask=mask)
 
-    if tl.constexpr(input_ptr.dtype.element_ty == tl.float16) or tl.constexpr(
-        input_ptr.dtype.element_ty == tl.bfloat16
-    ):
-        added = added_native.to(tl.float32)
-    else:
-        added = added_native
-
-    weight = tl.load(weight_ptr)
-    rrms = 1.0 / tl.sqrt(added * added + eps)
+    added = added_native.to(tl.float32)
+    weight = tl.load(weight_ptr).to(tl.float32)
+    rrms = tl.rsqrt(added * added + eps)
     output = (added * rrms * weight).to(input_ptr.dtype.element_ty)
     tl.store(input_ptr + offsets, output, mask=mask)
 
 
 # =============================================================================
-# N == 100 specialized physical-core persistent + batched rows
+# Single-chunk inlined 2D TLE kernel (N <= 4096, BLOCK_M > 1)
 # =============================================================================
 
 
 @libentry()
-@triton.autotune(
-    configs=_get_n100_autotune_configs(),
-    key=["M"],
-    restore_value=["input_ptr", "residual_ptr"],
-)
 @triton.jit(do_not_specialize=["eps"])
-def fused_add_rms_norm_n100_persistent_batched_kernel(
-    input_ptr,
-    residual_ptr,
-    weight_ptr,
-    M,
-    eps,
-    BLOCK_M: tl.constexpr,
-):
-    """N=100 specialized persistent kernel.
-
-    BLOCK_N is fixed at 128 because Triton reduction width is power-of-two.
-    Only the 28-column tail is masked. Each physical program preloads weight
-    once and processes multiple BLOCK_M x 128 tiles with a grid-stride loop.
-    """
-
-    pid = tl.program_id(0)
-    num_programs = tl.num_programs(0)
-
-    rows_lane = tl.arange(0, BLOCK_M)
-    cols = tl.arange(0, 128)
-    col_mask = cols < 100
-
-    weight = tl.load(
-        weight_ptr + cols,
-        mask=col_mask,
-        other=0.0,
-    )
-
-    total_tiles = tl.cdiv(M, BLOCK_M)
-
-    for tile_id in tl.range(pid, total_tiles, num_programs):
-        rows = tile_id * BLOCK_M + rows_lane
-        row_mask = rows < M
-
-        offsets = rows[:, None] * 100 + cols[None, :]
-        mask = row_mask[:, None] & col_mask[None, :]
-
-        x = tl.load(
-            input_ptr + offsets,
-            mask=mask,
-            other=0.0,
-        )
-        residual = tl.load(
-            residual_ptr + offsets,
-            mask=mask,
-            other=0.0,
-        )
-
-        added_native = x + residual
-        tl.store(
-            residual_ptr + offsets,
-            added_native,
-            mask=mask,
-        )
-
-        if tl.constexpr(input_ptr.dtype.element_ty == tl.float16) or tl.constexpr(
-            input_ptr.dtype.element_ty == tl.bfloat16
-        ):
-            added = added_native.to(tl.float32)
-        else:
-            added = added_native
-
-        # The 28 invalid lanes are zero because masked loads use other=0.0.
-        sum_sq = tl.sum(added * added, axis=1)
-        variance = sum_sq / 100
-        rrms = 1.0 / tl.sqrt(variance + eps)
-
-        output = (added * rrms[:, None] * weight[None, :]).to(
-            input_ptr.dtype.element_ty
-        )
-
-        tl.store(
-            input_ptr + offsets,
-            output,
-            mask=mask,
-        )
-
-
-# =============================================================================
-# N == 100, M == 25600 dedicated physical-core batched persistent path
-# =============================================================================
-
-
-@libentry()
-@triton.autotune(
-    configs=_get_n100_target_autotune_configs(),
-    # M is fixed for this specialized kernel. Use an explicit dtype id so
-    # FP16 / FP32 / BF16 tune independently instead of sharing a winner.
-    key=["DTYPE_ID"],
-    restore_value=["input_ptr", "residual_ptr"],
-)
-@triton.jit(do_not_specialize=["eps"])
-def fused_add_rms_norm_n100_m25600_kernel(
-    input_ptr,
-    residual_ptr,
-    weight_ptr,
-    eps,
-    DTYPE_ID,
-    BLOCK_M: tl.constexpr,
-):
-    """Exact fast path for shape [100, 256, 100].
-
-    M is exactly 25600 and every candidate BLOCK_M in {8, 16, 32, 64}
-    divides M, so there is no row-tail mask. The N dimension stays 128-wide
-    with only the 28-column tail masked, preserving efficient vectorization.
-
-    Launch exactly up to the physical Vector Core count. BLOCK_M controls how
-    many contiguous rows are packed into each runtime tile; increasing it cuts
-    the number of grid-stride loop iterations without multiplying the number
-    of launched programs.
-    """
-
-    pid = tl.program_id(0)
-    num_programs = tl.num_programs(0)
-
-    rows_lane = tl.arange(0, BLOCK_M)
-    cols = tl.arange(0, 128)
-    col_mask = cols < 100
-
-    # Weight is reused by every row tile handled by this persistent program.
-    weight = tl.load(weight_ptr + cols, mask=col_mask, other=0.0)
-
-    # 25600 is divisible by every BLOCK_M candidate, therefore every row in
-    # every generated tile is valid and row_mask can be eliminated entirely.
-    total_tiles = 25600 // BLOCK_M
-
-    for tile_id in tl.range(pid, total_tiles, num_programs):
-        rows = tile_id * BLOCK_M + rows_lane
-        offsets = rows[:, None] * 100 + cols[None, :]
-        mask = col_mask[None, :]
-
-        x = tl.load(input_ptr + offsets, mask=mask, other=0.0)
-        residual = tl.load(residual_ptr + offsets, mask=mask, other=0.0)
-
-        added_native = x + residual
-        tl.store(residual_ptr + offsets, added_native, mask=mask)
-
-        if tl.constexpr(input_ptr.dtype.element_ty == tl.float16) or tl.constexpr(
-            input_ptr.dtype.element_ty == tl.bfloat16
-        ):
-            added = added_native.to(tl.float32)
-        else:
-            added = added_native
-
-        sum_sq = tl.sum(added * added, axis=1)
-        rrms = 1.0 / tl.sqrt(sum_sq / 100 + eps)
-
-        output = (added * rrms[:, None] * weight[None, :]).to(
-            input_ptr.dtype.element_ty
-        )
-        tl.store(input_ptr + offsets, output, mask=mask)
-
-
-# =============================================================================
-# N == 100 medium-M 128-wide masked persistent + batched rows
-# =============================================================================
-
-
-@libentry()
-@triton.autotune(
-    configs=_get_n100_medium_autotune_configs(),
-    key=["M"],
-    restore_value=["input_ptr", "residual_ptr"],
-)
-@triton.jit(do_not_specialize=["eps"])
-def fused_add_rms_norm_n100_medium_masked_kernel(
-    input_ptr,
-    residual_ptr,
-    weight_ptr,
-    M,
-    eps,
-    CORE_MULT: tl.constexpr,
-):
-    """N=100 medium-M persistent kernel.
-
-    Keep the original 128-wide vectorized layout because the exact 64+32+4
-    segmentation was substantially slower on Ascend. BLOCK_M is fixed at 16
-    to keep each tile coarse enough, while CORE_MULT autotunes launch
-    parallelism over {2, 4, 8, 16} x physical Vector Core count.
-
-    Each persistent program preloads weight[128] once and processes multiple
-    16 x 128 tiles through a runtime grid-stride loop. Only the 28-column tail
-    and final row tile are masked.
-    """
-
-    pid = tl.program_id(0)
-    num_programs = tl.num_programs(0)
-
-    rows_lane = tl.arange(0, 16)
-    cols = tl.arange(0, 128)
-    col_mask = cols < 100
-
-    weight = tl.load(
-        weight_ptr + cols,
-        mask=col_mask,
-        other=0.0,
-    )
-
-    total_tiles = tl.cdiv(M, 16)
-
-    for tile_id in tl.range(pid, total_tiles, num_programs):
-        rows = tile_id * 16 + rows_lane
-        row_mask = rows < M
-
-        offsets = rows[:, None] * 100 + cols[None, :]
-        mask = row_mask[:, None] & col_mask[None, :]
-
-        x = tl.load(
-            input_ptr + offsets,
-            mask=mask,
-            other=0.0,
-        )
-        residual = tl.load(
-            residual_ptr + offsets,
-            mask=mask,
-            other=0.0,
-        )
-
-        added_native = x + residual
-        tl.store(
-            residual_ptr + offsets,
-            added_native,
-            mask=mask,
-        )
-
-        if tl.constexpr(input_ptr.dtype.element_ty == tl.float16) or tl.constexpr(
-            input_ptr.dtype.element_ty == tl.bfloat16
-        ):
-            added = added_native.to(tl.float32)
-        else:
-            added = added_native
-
-        sum_sq = tl.sum(added * added, axis=1)
-        variance = sum_sq / 100
-        rrms = 1.0 / tl.sqrt(variance + eps)
-
-        output = (added * rrms[:, None] * weight[None, :]).to(
-            input_ptr.dtype.element_ty
-        )
-
-        tl.store(
-            input_ptr + offsets,
-            output,
-            mask=mask,
-        )
-
-
-# =============================================================================
-# N == 256 physical-core persistent + batched rows
-# =============================================================================
-
-
-@libentry()
-@triton.autotune(
-    configs=_get_n256_autotune_configs(),
-    key=["M"],
-    restore_value=["input_ptr", "residual_ptr"],
-)
-@triton.jit(do_not_specialize=["eps"])
-def fused_add_rms_norm_n256_persistent_batched_kernel(
-    input_ptr,
-    residual_ptr,
-    weight_ptr,
-    M,
-    eps,
-    BLOCK_M: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    num_programs = tl.num_programs(0)
-
-    rows_lane = tl.arange(0, BLOCK_M)
-    cols = tl.arange(0, 256)
-    weight = tl.load(weight_ptr + cols)
-
-    total_tiles = tl.cdiv(M, BLOCK_M)
-
-    for tile_id in tl.range(pid, total_tiles, num_programs):
-        rows = tile_id * BLOCK_M + rows_lane
-        row_mask = rows < M
-        offsets = rows[:, None] * 256 + cols[None, :]
-        mask = row_mask[:, None]
-
-        x = tl.load(input_ptr + offsets, mask=mask, other=0.0)
-        residual = tl.load(residual_ptr + offsets, mask=mask, other=0.0)
-        added_native = x + residual
-        tl.store(residual_ptr + offsets, added_native, mask=mask)
-
-        if tl.constexpr(input_ptr.dtype.element_ty == tl.float16) or tl.constexpr(
-            input_ptr.dtype.element_ty == tl.bfloat16
-        ):
-            added = added_native.to(tl.float32)
-        else:
-            added = added_native
-
-        sum_sq = tl.sum(added * added, axis=1)
-        variance = sum_sq / 256
-        rrms = 1.0 / tl.sqrt(variance + eps)
-        output = (added * rrms[:, None] * weight[None, :]).to(
-            input_ptr.dtype.element_ty
-        )
-
-        tl.store(input_ptr + offsets, output, mask=mask)
-
-
-# =============================================================================
-# N == 1024 physical-core persistent + batched rows
-# =============================================================================
-
-
-@libentry()
-@triton.autotune(
-    configs=_get_n1024_autotune_configs(),
-    key=["M"],
-    restore_value=["input_ptr", "residual_ptr"],
-)
-@triton.jit(do_not_specialize=["eps"])
-def fused_add_rms_norm_n1024_persistent_batched_kernel(
-    input_ptr,
-    residual_ptr,
-    weight_ptr,
-    M,
-    eps,
-    BLOCK_M: tl.constexpr,
-):
-    """Dedicated N=1024 persistent batched-row kernel.
-
-    Each physical Vector Core preloads weight[1024] once and processes
-    multiple BLOCK_M x 1024 row tiles with a runtime grid-stride loop.
-    N=1024 exactly matches the tile width, so the column dimension is
-    completely mask-free; only the final row tile needs a row mask.
-    """
-
-    pid = tl.program_id(0)
-    num_programs = tl.num_programs(0)
-
-    rows_lane = tl.arange(0, BLOCK_M)
-    cols = tl.arange(0, 1024)
-
-    # N == 1024 exactly: preload weight once, with no column mask.
-    weight = tl.load(weight_ptr + cols)
-
-    total_tiles = tl.cdiv(M, BLOCK_M)
-
-    for tile_id in tl.range(pid, total_tiles, num_programs):
-        rows = tile_id * BLOCK_M + rows_lane
-        row_mask = rows < M
-
-        offsets = rows[:, None] * 1024 + cols[None, :]
-        mask = row_mask[:, None]
-
-        x = tl.load(
-            input_ptr + offsets,
-            mask=mask,
-            other=0.0,
-        )
-        residual = tl.load(
-            residual_ptr + offsets,
-            mask=mask,
-            other=0.0,
-        )
-
-        # Keep residual add in native dtype. Promote only the fused value
-        # for RMS accumulation to reduce FP32 temporary pressure.
-        added_native = x + residual
-        tl.store(
-            residual_ptr + offsets,
-            added_native,
-            mask=mask,
-        )
-
-        if tl.constexpr(input_ptr.dtype.element_ty == tl.float16) or tl.constexpr(
-            input_ptr.dtype.element_ty == tl.bfloat16
-        ):
-            added = added_native.to(tl.float32)
-        else:
-            added = added_native
-
-        # BLOCK_M independent 1024-element RMS reductions.
-        sum_sq = tl.sum(added * added, axis=1)
-        variance = sum_sq / 1024
-        rrms = 1.0 / tl.sqrt(variance + eps)
-
-        output = (added * rrms[:, None] * weight[None, :]).to(
-            input_ptr.dtype.element_ty
-        )
-
-        tl.store(
-            input_ptr + offsets,
-            output,
-            mask=mask,
-        )
-
-
-# =============================================================================
-# N == 4096 FP16/BF16 persistent single-row path
-# =============================================================================
-
-
-@libentry()
-@triton.autotune(
-    configs=_get_n4096_half_autotune_configs(),
-    key=["M"],
-    restore_value=["input_ptr", "residual_ptr"],
-)
-@triton.jit(do_not_specialize=["eps"])
-def fused_add_rms_norm_n4096_half_persistent_kernel(
-    input_ptr,
-    residual_ptr,
-    weight_ptr,
-    M,
-    eps,
-    CORE_MULT: tl.constexpr,
-):
-    """Dedicated N=4096 FP16/BF16 persistent single-row kernel.
-
-    CORE_MULT is an autotuned launch meta-parameter. The grid callback sweeps
-    {2, 4, 8, 16} x physical Vector Core count. Each launched program preloads
-    weight[4096] once, then processes rows with a runtime grid-stride loop.
-
-    N=4096 is exact and power-of-two, so the column dimension is fully
-    mask-free. Unlike the N=256 case, one FP16 row is already 8 KiB, making
-    single-row persistent work sufficiently coarse-grained for this experiment.
-    """
-
-    pid = tl.program_id(0)
-    num_programs = tl.num_programs(0)
-
-    cols = tl.arange(0, 4096)
-
-    # Reuse the same 4096-element weight vector across all rows handled by
-    # this persistent program.
-    weight = tl.load(weight_ptr + cols)
-
-    for row in tl.range(pid, M, num_programs):
-        offsets = row * 4096 + cols
-
-        # N == 4096 exactly: no column-tail mask.
-        x = tl.load(input_ptr + offsets)
-        residual = tl.load(residual_ptr + offsets)
-
-        # Keep the residual add in FP16/BF16 and promote only the fused value for
-        # RMS accumulation.
-        added_native = x + residual
-        tl.store(residual_ptr + offsets, added_native)
-
-        added = added_native.to(tl.float32)
-
-        sum_sq = tl.sum(added * added, axis=0)
-        variance = sum_sq / 4096
-        rrms = 1.0 / tl.sqrt(variance + eps)
-
-        output = (added * rrms * weight).to(input_ptr.dtype.element_ty)
-        tl.store(input_ptr + offsets, output)
-
-
-# =============================================================================
-# Existing direct multi-row path
-# =============================================================================
-
-
-@libentry()
-@triton.autotune(
-    configs=_get_multirow_autotune_configs(),
-    key=["M", "N"],
-    prune_configs_by={"early_config_prune": _prune_multirow_configs},
-    restore_value=["input_ptr", "residual_ptr"],
-)
-@triton.jit(do_not_specialize=["eps"])
-def fused_add_rms_norm_multirow_direct_kernel(
-    input_ptr,
-    residual_ptr,
-    weight_ptr,
+def _fused_add_rms_norm_single_2d_tle_kernel(
+    x_ptr,
+    r_ptr,
+    w_ptr,
     M,
     N,
     eps,
+    N_ROWS,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    EXACT: tl.constexpr,
 ):
-    tile_id = tl.program_id(0)
-    rows_lane = tl.arange(0, BLOCK_M)
+    pid = tl.program_id(0)
+    base_row = pid * N_ROWS
+    rows = tl.minimum(base_row + N_ROWS, M) - base_row
+    if rows <= 0:
+        return
+
+    x_base = x_ptr + base_row * N
+    r_base = r_ptr + base_row * N
+
     cols = tl.arange(0, BLOCK_N)
-
-    rows = tile_id * BLOCK_M + rows_lane
-    row_mask = rows < M
-    col_mask = cols < N
-    offsets = rows[:, None] * N + cols[None, :]
-    mask = row_mask[:, None] & col_mask[None, :]
-
-    x = tl.load(input_ptr + offsets, mask=mask, other=0.0)
-    residual = tl.load(residual_ptr + offsets, mask=mask, other=0.0)
-    added_native = x + residual
-    tl.store(residual_ptr + offsets, added_native, mask=mask)
-
-    if tl.constexpr(input_ptr.dtype.element_ty == tl.float16) or tl.constexpr(
-        input_ptr.dtype.element_ty == tl.bfloat16
-    ):
-        added = added_native.to(tl.float32)
+    cm = cols < N
+    if EXACT:
+        w = tl.load(w_ptr + cols).to(tl.float32)
     else:
-        added = added_native
+        w = tl.load(w_ptr + cols, mask=cm, other=0.0).to(tl.float32)
 
-    sum_sq = tl.sum(added * added, axis=1)
-    variance = sum_sq / N
-    rrms = 1.0 / tl.sqrt(variance + eps)
-    weight = tl.load(weight_ptr + cols, mask=col_mask, other=0.0)
+    inv_n = 1.0 / N
+    rm_lane = tl.arange(0, BLOCK_M)
+    full_tiles = rows // BLOCK_M
 
-    output = (added * rrms[:, None] * weight[None, :]).to(input_ptr.dtype.element_ty)
+    for ti in tle.dsa.pipeline(0, full_tiles, 1, num_stages=2):
+        r_idx = ti * BLOCK_M + rm_lane
+        off = r_idx[:, None] * N + cols[None, :]
+        if EXACT:
+            x = tl.load(x_base + off)
+            r = tl.load(r_base + off)
+            a_nat = x + r
+            tl.store(r_base + off, a_nat)
+        else:
+            cm2 = cm[None, :]
+            x = tl.load(x_base + off, mask=cm2, other=0.0)
+            r = tl.load(r_base + off, mask=cm2, other=0.0)
+            a_nat = x + r
+            tl.store(r_base + off, a_nat, mask=cm2)
+        a = a_nat.to(tl.float32)
+        ssq = tl.sum(a * a, axis=1)
+        rrms = tl.rsqrt(ssq * inv_n + eps)[:, None]
+        y = (a * rrms * w[None, :]).to(x_ptr.dtype.element_ty)
+        if EXACT:
+            tl.store(x_base + off, y)
+        else:
+            tl.store(x_base + off, y, mask=cm[None, :])
 
-    tl.store(input_ptr + offsets, output, mask=mask)
+    tail_start = full_tiles * BLOCK_M
+    if tail_start < rows:
+        r_idx = tail_start + rm_lane
+        rm = r_idx < rows
+        off = r_idx[:, None] * N + cols[None, :]
+        msk = rm[:, None] if EXACT else (rm[:, None] & cm[None, :])
+        x = tl.load(x_base + off, mask=msk, other=0.0)
+        r = tl.load(r_base + off, mask=msk, other=0.0)
+        a_nat = x + r
+        tl.store(r_base + off, a_nat, mask=msk)
+        a = a_nat.to(tl.float32)
+        ssq = tl.sum(a * a, axis=1)
+        rrms = tl.rsqrt(ssq * inv_n + eps)[:, None]
+        y = (a * rrms * w[None, :]).to(x_ptr.dtype.element_ty)
+        tl.store(x_base + off, y, mask=msk)
 
 
 # =============================================================================
-# Existing grid-stride multi-row path
+# Single-pass chunked contiguous-range kernel (N <= 10240)
 # =============================================================================
+
+
+@triton.jit
+def _row_1d_body(
+    x_base,
+    r_base,
+    w0,
+    w1,
+    w2,
+    row_i,
+    N,
+    inv_n,
+    eps,
+    o0,
+    o1,
+    o2,
+    m0,
+    C1: tl.constexpr,
+    C2: tl.constexpr,
+    EXACT0: tl.constexpr,
+):
+    rb = row_i * N
+    if EXACT0:
+        x0 = tl.load(x_base + rb + o0)
+        r0 = tl.load(r_base + rb + o0)
+        a0_nat = x0 + r0
+        tl.store(r_base + rb + o0, a0_nat)
+    else:
+        x0 = tl.load(x_base + rb + o0, mask=m0, other=0.0)
+        r0 = tl.load(r_base + rb + o0, mask=m0, other=0.0)
+        a0_nat = x0 + r0
+        tl.store(r_base + rb + o0, a0_nat, mask=m0)
+    a0 = a0_nat.to(tl.float32)
+    ssq = tl.sum(a0 * a0, axis=0)
+
+    if C1 > 1:
+        x1 = tl.load(x_base + rb + o1)
+        r1 = tl.load(r_base + rb + o1)
+        a1_nat = x1 + r1
+        tl.store(r_base + rb + o1, a1_nat)
+        a1 = a1_nat.to(tl.float32)
+        ssq += tl.sum(a1 * a1, axis=0)
+    if C2 > 1:
+        x2 = tl.load(x_base + rb + o2)
+        r2 = tl.load(r_base + rb + o2)
+        a2_nat = x2 + r2
+        tl.store(r_base + rb + o2, a2_nat)
+        a2 = a2_nat.to(tl.float32)
+        ssq += tl.sum(a2 * a2, axis=0)
+
+    rrms = tl.rsqrt(ssq * inv_n + eps)
+    y0 = (a0 * rrms * w0).to(x_base.dtype.element_ty)
+    if EXACT0:
+        tl.store(x_base + rb + o0, y0)
+    else:
+        tl.store(x_base + rb + o0, y0, mask=m0)
+    if C1 > 1:
+        tl.store(x_base + rb + o1, (a1 * rrms * w1).to(x_base.dtype.element_ty))
+    if C2 > 1:
+        tl.store(x_base + rb + o2, (a2 * rrms * w2).to(x_base.dtype.element_ty))
+
+
+@triton.jit
+def _tile_2d_full_body(
+    x_base,
+    r_base,
+    w0,
+    w1,
+    w2,
+    ti,
+    N,
+    inv_n,
+    eps,
+    rm_lane,
+    o0,
+    o1,
+    o2,
+    m0,
+    BLOCK_M: tl.constexpr,
+    C1: tl.constexpr,
+    C2: tl.constexpr,
+    EXACT0: tl.constexpr,
+):
+    r_idx = ti * BLOCK_M + rm_lane
+    off0 = r_idx[:, None] * N + o0[None, :]
+    if EXACT0:
+        x0 = tl.load(x_base + off0)
+        r0 = tl.load(r_base + off0)
+        a0_nat = x0 + r0
+        tl.store(r_base + off0, a0_nat)
+    else:
+        cm0 = m0[None, :]
+        x0 = tl.load(x_base + off0, mask=cm0, other=0.0)
+        r0 = tl.load(r_base + off0, mask=cm0, other=0.0)
+        a0_nat = x0 + r0
+        tl.store(r_base + off0, a0_nat, mask=cm0)
+    a0 = a0_nat.to(tl.float32)
+    ssq = tl.sum(a0 * a0, axis=1)
+
+    if C1 > 1:
+        off1 = r_idx[:, None] * N + o1[None, :]
+        x1 = tl.load(x_base + off1)
+        r1 = tl.load(r_base + off1)
+        a1_nat = x1 + r1
+        tl.store(r_base + off1, a1_nat)
+        a1 = a1_nat.to(tl.float32)
+        ssq += tl.sum(a1 * a1, axis=1)
+    if C2 > 1:
+        off2 = r_idx[:, None] * N + o2[None, :]
+        x2 = tl.load(x_base + off2)
+        r2 = tl.load(r_base + off2)
+        a2_nat = x2 + r2
+        tl.store(r_base + off2, a2_nat)
+        a2 = a2_nat.to(tl.float32)
+        ssq += tl.sum(a2 * a2, axis=1)
+
+    rrms = tl.rsqrt(ssq * inv_n + eps)[:, None]
+    y0 = (a0 * rrms * w0[None, :]).to(x_base.dtype.element_ty)
+    if EXACT0:
+        tl.store(x_base + off0, y0)
+    else:
+        tl.store(x_base + off0, y0, mask=m0[None, :])
+    if C1 > 1:
+        tl.store(x_base + off1, (a1 * rrms * w1[None, :]).to(x_base.dtype.element_ty))
+    if C2 > 1:
+        tl.store(x_base + off2, (a2 * rrms * w2[None, :]).to(x_base.dtype.element_ty))
+
+
+@triton.jit
+def _tile_2d_tail_body(
+    x_base,
+    r_base,
+    w0,
+    w1,
+    w2,
+    tail_start,
+    rows,
+    N,
+    inv_n,
+    eps,
+    rm_lane,
+    o0,
+    o1,
+    o2,
+    m0,
+    C1: tl.constexpr,
+    C2: tl.constexpr,
+    EXACT0: tl.constexpr,
+):
+    r_idx = tail_start + rm_lane
+    rm = r_idx < rows
+    off0 = r_idx[:, None] * N + o0[None, :]
+    msk0 = rm[:, None] if EXACT0 else (rm[:, None] & m0[None, :])
+    x0 = tl.load(x_base + off0, mask=msk0, other=0.0)
+    r0 = tl.load(r_base + off0, mask=msk0, other=0.0)
+    a0_nat = x0 + r0
+    tl.store(r_base + off0, a0_nat, mask=msk0)
+    a0 = a0_nat.to(tl.float32)
+    ssq = tl.sum(a0 * a0, axis=1)
+
+    if C1 > 1:
+        off1 = r_idx[:, None] * N + o1[None, :]
+        x1 = tl.load(x_base + off1, mask=rm[:, None], other=0.0)
+        r1 = tl.load(r_base + off1, mask=rm[:, None], other=0.0)
+        a1_nat = x1 + r1
+        tl.store(r_base + off1, a1_nat, mask=rm[:, None])
+        a1 = a1_nat.to(tl.float32)
+        ssq += tl.sum(a1 * a1, axis=1)
+    if C2 > 1:
+        off2 = r_idx[:, None] * N + o2[None, :]
+        x2 = tl.load(x_base + off2, mask=rm[:, None], other=0.0)
+        r2 = tl.load(r_base + off2, mask=rm[:, None], other=0.0)
+        a2_nat = x2 + r2
+        tl.store(r_base + off2, a2_nat, mask=rm[:, None])
+        a2 = a2_nat.to(tl.float32)
+        ssq += tl.sum(a2 * a2, axis=1)
+
+    rrms = tl.rsqrt(ssq * inv_n + eps)[:, None]
+    tl.store(
+        x_base + off0,
+        (a0 * rrms * w0[None, :]).to(x_base.dtype.element_ty),
+        mask=msk0,
+    )
+    if C1 > 1:
+        tl.store(
+            x_base + off1,
+            (a1 * rrms * w1[None, :]).to(x_base.dtype.element_ty),
+            mask=rm[:, None],
+        )
+    if C2 > 1:
+        tl.store(
+            x_base + off2,
+            (a2 * rrms * w2[None, :]).to(x_base.dtype.element_ty),
+            mask=rm[:, None],
+        )
 
 
 @libentry()
-@triton.autotune(
-    configs=_get_multirow_autotune_configs(),
-    key=["M", "N"],
-    prune_configs_by={"early_config_prune": _prune_multirow_configs},
-    restore_value=["input_ptr", "residual_ptr"],
-)
 @triton.jit(do_not_specialize=["eps"])
-def fused_add_rms_norm_multirow_grid_stride_kernel(
-    input_ptr,
-    residual_ptr,
-    weight_ptr,
+def _fused_add_rms_norm_chunked_kernel(
+    x_ptr,
+    r_ptr,
+    w_ptr,
     M,
     N,
     eps,
+    N_ROWS,
     BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
+    C0: tl.constexpr,
+    C1: tl.constexpr,
+    C2: tl.constexpr,
+    EXACT0: tl.constexpr,
+    USE_TLE_PIPELINE: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    num_programs = tl.num_programs(0)
-    total_tiles = tl.cdiv(M, BLOCK_M)
+    base_row = pid * N_ROWS
+    rows = tl.minimum(base_row + N_ROWS, M) - base_row
+    if rows <= 0:
+        return
 
-    rows_lane = tl.arange(0, BLOCK_M)
-    cols = tl.arange(0, BLOCK_N)
-    col_mask = cols < N
-    weight = tl.load(weight_ptr + cols, mask=col_mask, other=0.0)
+    row_off_base = base_row * N
+    x_base = x_ptr + row_off_base
+    r_base = r_ptr + row_off_base
 
-    for tile_id in tl.range(pid, total_tiles, num_programs):
-        rows = tile_id * BLOCK_M + rows_lane
-        row_mask = rows < M
-        offsets = rows[:, None] * N + cols[None, :]
-        mask = row_mask[:, None] & col_mask[None, :]
+    o0 = tl.arange(0, C0)
+    o1 = C0 + tl.arange(0, C1)
+    o2 = C0 + C1 + tl.arange(0, C2)
+    m0 = o0 < N
+    inv_n = 1.0 / N
 
-        x = tl.load(input_ptr + offsets, mask=mask, other=0.0)
-        residual = tl.load(residual_ptr + offsets, mask=mask, other=0.0)
-        added_native = x + residual
-        tl.store(residual_ptr + offsets, added_native, mask=mask)
-
-        if tl.constexpr(input_ptr.dtype.element_ty == tl.float16) or tl.constexpr(
-            input_ptr.dtype.element_ty == tl.bfloat16
-        ):
-            added = added_native.to(tl.float32)
-        else:
-            added = added_native
-
-        sum_sq = tl.sum(added * added, axis=1)
-        variance = sum_sq / N
-        rrms = 1.0 / tl.sqrt(variance + eps)
-        output = (added * rrms[:, None] * weight[None, :]).to(
-            input_ptr.dtype.element_ty
-        )
-
-        tl.store(input_ptr + offsets, output, mask=mask)
-
-
-# =============================================================================
-# Existing wide-N two-pass path
-# =============================================================================
-
-
-@libentry()
-@triton.jit(do_not_specialize=["eps"])
-def fused_add_rms_norm_wide_kernel(
-    input_ptr,
-    residual_ptr,
-    weight_ptr,
-    N,
-    eps,
-    BLOCK_N: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    row_base = pid * N
-    cols = tl.arange(0, BLOCK_N)
-
-    if tl.constexpr(input_ptr.dtype.element_ty == tl.float16) or tl.constexpr(
-        input_ptr.dtype.element_ty == tl.bfloat16
-    ):
-        compute_dtype = tl.float32
+    if EXACT0:
+        w0 = tl.load(w_ptr + o0).to(tl.float32)
     else:
-        compute_dtype = input_ptr.dtype.element_ty
+        w0 = tl.load(w_ptr + o0, mask=m0, other=0.0).to(tl.float32)
+    w1 = tl.load(w_ptr + o1).to(tl.float32) if C1 > 1 else w0
+    w2 = tl.load(w_ptr + o2).to(tl.float32) if C2 > 1 else w0
 
-    sum_sq = tl.zeros([1], dtype=compute_dtype)
-
-    for start in tl.range(0, N, BLOCK_N):
-        offsets = start + cols
-        mask = offsets < N
-
-        x = tl.load(
-            input_ptr + row_base + offsets,
-            mask=mask,
-            other=0.0,
-        )
-        residual = tl.load(
-            residual_ptr + row_base + offsets,
-            mask=mask,
-            other=0.0,
-        )
-        added_native = x + residual
-        tl.store(
-            residual_ptr + row_base + offsets,
-            added_native,
-            mask=mask,
-        )
-
-        if tl.constexpr(input_ptr.dtype.element_ty == tl.float16) or tl.constexpr(
-            input_ptr.dtype.element_ty == tl.bfloat16
-        ):
-            added = added_native.to(tl.float32)
+    if BLOCK_M == 1:
+        if USE_TLE_PIPELINE:
+            for row_i in tle.dsa.pipeline(0, rows, 1, num_stages=2):
+                _row_1d_body(
+                    x_base,
+                    r_base,
+                    w0,
+                    w1,
+                    w2,
+                    row_i,
+                    N,
+                    inv_n,
+                    eps,
+                    o0,
+                    o1,
+                    o2,
+                    m0,
+                    C1,
+                    C2,
+                    EXACT0,
+                )
         else:
-            added = added_native
-
-        sum_sq += tl.sum(added * added, axis=0)
-
-    variance = sum_sq / N
-    rrms = 1.0 / tl.sqrt(variance + eps)
-
-    for start in tl.range(0, N, BLOCK_N):
-        offsets = start + cols
-        mask = offsets < N
-
-        added_native = tl.load(
-            residual_ptr + row_base + offsets,
-            mask=mask,
-            other=0.0,
-        )
-
-        if tl.constexpr(input_ptr.dtype.element_ty == tl.float16) or tl.constexpr(
-            input_ptr.dtype.element_ty == tl.bfloat16
-        ):
-            added = added_native.to(tl.float32)
+            for row_i in tl.range(0, rows, 1):
+                _row_1d_body(
+                    x_base,
+                    r_base,
+                    w0,
+                    w1,
+                    w2,
+                    row_i,
+                    N,
+                    inv_n,
+                    eps,
+                    o0,
+                    o1,
+                    o2,
+                    m0,
+                    C1,
+                    C2,
+                    EXACT0,
+                )
+    else:
+        rm_lane = tl.arange(0, BLOCK_M)
+        full_tiles = rows // BLOCK_M
+        if USE_TLE_PIPELINE:
+            for ti in tle.dsa.pipeline(0, full_tiles, 1, num_stages=2):
+                _tile_2d_full_body(
+                    x_base,
+                    r_base,
+                    w0,
+                    w1,
+                    w2,
+                    ti,
+                    N,
+                    inv_n,
+                    eps,
+                    rm_lane,
+                    o0,
+                    o1,
+                    o2,
+                    m0,
+                    BLOCK_M,
+                    C1,
+                    C2,
+                    EXACT0,
+                )
         else:
-            added = added_native
+            for ti in tl.range(0, full_tiles, 1):
+                _tile_2d_full_body(
+                    x_base,
+                    r_base,
+                    w0,
+                    w1,
+                    w2,
+                    ti,
+                    N,
+                    inv_n,
+                    eps,
+                    rm_lane,
+                    o0,
+                    o1,
+                    o2,
+                    m0,
+                    BLOCK_M,
+                    C1,
+                    C2,
+                    EXACT0,
+                )
 
-        weight = tl.load(
-            weight_ptr + offsets,
-            mask=mask,
-            other=0.0,
-        )
-        output = (added * rrms * weight).to(input_ptr.dtype.element_ty)
-        tl.store(
-            input_ptr + row_base + offsets,
-            output,
-            mask=mask,
-        )
-
-
-# =============================================================================
-# TensorView multi-row path (opt-in for narrow, contiguous rows only)
-# =============================================================================
-
-_TV_BLOCK_M = 32
-
-if HAS_TENSORVIEW:
-
-    @triton.jit(do_not_specialize=["eps"])
-    def _fused_add_rms_norm_tv_kernel(
-        x,
-        residual,
-        weight,
-        rows,
-        eps,
-        WIDTH: tl.constexpr,
-        BLOCK_M: tl.constexpr,
-    ):
-        tile = tl.program_id(0)
-        x_view = tle_exp.make_partition_view(
-            x, shape=[rows, WIDTH], strides=[WIDTH, 1], tile=[BLOCK_M, WIDTH]
-        )
-        r_view = tle_exp.make_partition_view(
-            residual, shape=[rows, WIDTH], strides=[WIDTH, 1], tile=[BLOCK_M, WIDTH]
-        )
-        w_view = tle_exp.make_partition_view(
-            weight, shape=[WIDTH], strides=[1], tile=[WIDTH]
-        )
-        x_tile = tile_load(
-            x_view, index=(tile, 0), dst_space=tle_exp.language.dsa.ascend.UB
-        ).to(tl.float32)
-        r_tile = tile_load(
-            r_view, index=(tile, 0), dst_space=tle_exp.language.dsa.ascend.UB
-        ).to(tl.float32)
-        scale = tile_load(
-            w_view, index=(0,), dst_space=tle_exp.language.dsa.ascend.UB
-        ).to(tl.float32)
-        # The existing Ascend kernels round the addition to the input dtype
-        # before computing the variance and normalization.
-        summed = (x_tile + r_tile).to(residual.dtype.element_ty)
-        summed_f32 = summed.to(tl.float32)
-        rrms = tl.rsqrt(tl.sum(summed_f32 * summed_f32, axis=1) / WIDTH + eps)
-        output = summed_f32 * rrms[:, None] * scale[None, :]
-        tile_store(
-            r_view,
-            value=summed,
-            index=(tile, 0),
-            src_space=tle_exp.language.dsa.ascend.UB,
-        )
-        tile_store(
-            x_view,
-            value=output.to(x.dtype.element_ty),
-            index=(tile, 0),
-            src_space=tle_exp.language.dsa.ascend.UB,
-        )
-
-    def _fused_add_rms_norm_tensorview(x, residual, normalized_shape, weight, eps):
-        width = normalized_shape[0]
-        rows = x.numel() // width
-        block_m = tile_rows_for_ub(width * 4, 4, _TV_BLOCK_M)
-        with torch_device_fn.device(x.device):
-            _fused_add_rms_norm_tv_kernel[(triton.cdiv(rows, block_m),)](
-                x,
-                residual,
-                weight,
+        tail_start = full_tiles * BLOCK_M
+        if tail_start < rows:
+            _tile_2d_tail_body(
+                x_base,
+                r_base,
+                w0,
+                w1,
+                w2,
+                tail_start,
                 rows,
+                N,
+                inv_n,
                 eps,
-                WIDTH=width,
-                BLOCK_M=block_m,
+                rm_lane,
+                o0,
+                o1,
+                o2,
+                m0,
+                C1,
+                C2,
+                EXACT0,
             )
-        return x, residual
 
 
-def _tv_eligible(x, residual, normalized_shape, weight, M, N):
-    if not HAS_TENSORVIEW or len(normalized_shape) != 1:
-        return False
-    if (
-        N <= 1
-        or M < 2
-        or x.numel() == 0
-        or x.shape[-1] != N
-        or x.shape != residual.shape
-        or weight.numel() != N
-        or x.dtype != residual.dtype
-        or not x.is_contiguous()
-        or not residual.is_contiguous()
-        or not weight.is_contiguous()
-        or triton.next_power_of_2(N) != N
-    ):
-        return False
-    if x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        return False
-    # Keep established shape-specialized kernels until end-to-end measurements
-    # demonstrate an advantage for TensorView on those shapes.
-    if N in (_N100, _N256, _N1024, _N4096):
-        return False
-    return tile_rows_for_ub(N * 4, 4, _TV_BLOCK_M) >= MIN_TILE_ROWS
+# =============================================================================
+# Persistent two-pass wide-row kernel (N > 10240 or non-decomposable > 4096)
+# =============================================================================
+
+
+@triton.jit
+def _wide_pass1_body(x_ptr, r_ptr, row_base, start, cols, N):
+    offs = start + cols
+    mask = offs < N
+    x = tl.load(x_ptr + row_base + offs, mask=mask, other=0.0)
+    r = tl.load(r_ptr + row_base + offs, mask=mask, other=0.0)
+    added_native = x + r
+    tl.store(r_ptr + row_base + offs, added_native, mask=mask)
+    added = added_native.to(tl.float32)
+    return tl.sum(added * added, axis=0)
+
+
+@triton.jit
+def _wide_pass2_body(x_ptr, r_ptr, w_ptr, row_base, start, cols, N, rrms):
+    offs = start + cols
+    mask = offs < N
+    added_native = tl.load(r_ptr + row_base + offs, mask=mask, other=0.0)
+    weight = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    added = added_native.to(tl.float32)
+    output = (added * rrms * weight).to(x_ptr.dtype.element_ty)
+    tl.store(x_ptr + row_base + offs, output, mask=mask)
+
+
+@libentry()
+@triton.jit(do_not_specialize=["eps"])
+def _fused_add_rms_norm_wide_kernel(
+    x_ptr,
+    r_ptr,
+    w_ptr,
+    M,
+    N,
+    eps,
+    N_ROWS,
+    BLOCK_N: tl.constexpr,
+    USE_TLE_PIPELINE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    base_row = pid * N_ROWS
+    rows = tl.minimum(base_row + N_ROWS, M) - base_row
+    if rows <= 0:
+        return
+
+    cols = tl.arange(0, BLOCK_N)
+    inv_n = 1.0 / N
+
+    for row_i in tl.range(0, rows, 1):
+        row_base = (base_row + row_i) * N
+        sum_sq = tl.zeros([1], dtype=tl.float32)
+        if USE_TLE_PIPELINE:
+            for start in tle.dsa.pipeline(0, N, BLOCK_N, num_stages=2):
+                sum_sq += _wide_pass1_body(x_ptr, r_ptr, row_base, start, cols, N)
+            rrms = tl.rsqrt(sum_sq * inv_n + eps)
+            for start in tle.dsa.pipeline(0, N, BLOCK_N, num_stages=2):
+                _wide_pass2_body(x_ptr, r_ptr, w_ptr, row_base, start, cols, N, rrms)
+        else:
+            for start in tl.range(0, N, BLOCK_N):
+                sum_sq += _wide_pass1_body(x_ptr, r_ptr, row_base, start, cols, N)
+            rrms = tl.rsqrt(sum_sq * inv_n + eps)
+            for start in tl.range(0, N, BLOCK_N):
+                _wide_pass2_body(x_ptr, r_ptr, w_ptr, row_base, start, cols, N, rrms)
 
 
 # =============================================================================
@@ -1093,37 +711,18 @@ def fused_add_rms_norm(
     if M == 0 or N == 0:
         return x, residual
 
-    if _tv_eligible(x, residual, normalized_shape, weight, M, N):
-        return tensorview_call(
-            "FUSED_ADD_RMS_NORM",
-            _fused_add_rms_norm_tensorview,
-            _fused_add_rms_norm_tuned,
-            x,
-            residual,
-            normalized_shape,
-            weight,
-            eps,
-        )
-    return _fused_add_rms_norm_tuned(x, residual, normalized_shape, weight, eps)
-
-
-def _fused_add_rms_norm_tuned(x, residual, normalized_shape, weight, eps):
-    dim = x.ndim - len(normalized_shape)
-    M = math.prod(x.shape[:dim])
-    N = math.prod(normalized_shape)
-
-    # -------------------------------------------------------------------------
-    # N == 1
-    # -------------------------------------------------------------------------
-    if N == 1:
+    if not x.is_contiguous():
         x = x.contiguous()
+    if not residual.is_contiguous():
         residual = residual.contiguous()
+    if not weight.is_contiguous():
         weight = weight.contiguous()
 
-        grid = (triton.cdiv(M, _N1_BLOCK_SIZE),)
-
+    # N == 1 elementwise fast path.
+    if N == 1:
+        grid = ((M + _N1_BLOCK_SIZE - 1) // _N1_BLOCK_SIZE,)
         with torch_device_fn.device(x.device):
-            fused_add_rms_norm_n1_kernel[grid](
+            _fused_add_rms_norm_n1_kernel[grid](
                 x,
                 residual,
                 weight,
@@ -1131,264 +730,90 @@ def _fused_add_rms_norm_tuned(x, residual, normalized_shape, weight, eps):
                 eps,
                 BLOCK_SIZE=_N1_BLOCK_SIZE,
             )
-
         return x, residual
 
-    # -------------------------------------------------------------------------
-    # N == 100 specialized path for small M only.
-    #
-    # Benchmarking showed a large gain for M=100, while the same persistent
-    # path regressed the M=25600 and very-large-M N=100 cases. Keep the
-    # specialized kernel only where it is beneficial; larger M falls through
-    # to the existing generic / multi-row paths below.
-    # -------------------------------------------------------------------------
-    if N == _N100 and M <= _N100_SPECIAL_MAX_M:
-        x = x.contiguous()
-        residual = residual.contiguous()
-        weight = weight.contiguous()
+    cores = _get_core_num()
+    use_tle = _HAS_TLE_PIPELINE
 
-        cores = _get_core_num()
-        if cores is None:
-            cores = 24
+    if N <= _MULTI_CHUNK_MAX_N:
+        c0, c1, c2, exact = _chunk_params(N)
+    else:
+        c0 = 0
 
-        grid = _n100_persistent_grid(M, cores)
-
-        with torch_device_fn.device(x.device):
-            fused_add_rms_norm_n100_persistent_batched_kernel[grid](
-                x,
-                residual,
-                weight,
-                M=M,
-                eps=eps,
-                multibuffer=True,
-                limit_auto_multi_buffer_only_for_local_buffer=False,
-                limit_auto_multi_buffer_of_local_buffer="no-limit",
-            )
-
-        return x, residual
-
-    # -------------------------------------------------------------------------
-    # Exact target shape [100, 256, 100] => M=25600, N=100.
-    #
-    # Use physical-core persistent execution and tune only BLOCK_M. Because
-    # every candidate BLOCK_M divides 25600, this fast path removes row-tail
-    # masking completely while keeping the efficient 128-wide column layout.
-    # -------------------------------------------------------------------------
-    if N == _N100 and M == _N100_TARGET_M:
-        x = x.contiguous()
-        residual = residual.contiguous()
-        weight = weight.contiguous()
-
-        cores = _get_core_num()
-        if cores is None:
-            cores = 24
-
-        if x.dtype == torch.float16:
-            dtype_id = 0
-        elif x.dtype == torch.float32:
-            dtype_id = 1
-        elif x.dtype == torch.bfloat16:
-            dtype_id = 2
+    if c0 > 0:
+        if M <= cores:
+            n_rows = 1
+            grid = M
         else:
-            dtype_id = 3
+            target = (
+                2 * cores
+                if M >= _LARGE_M_FINE_GRID and x.dtype != torch.bfloat16
+                else cores
+            )
+            n_rows = (M + target - 1) // target
+            grid = (M + n_rows - 1) // n_rows
 
-        grid = _n100_target_physical_grid(cores)
+        block_m, use_mb = _select_block_m(M, N, c0, c1, c2, x.dtype, n_rows)
+        launch_kwargs = {"multibuffer": use_mb}
+        if use_mb:
+            launch_kwargs["limit_auto_multi_buffer_only_for_local_buffer"] = False
+            launch_kwargs["limit_auto_multi_buffer_of_local_buffer"] = "no-limit"
 
         with torch_device_fn.device(x.device):
-            fused_add_rms_norm_n100_m25600_kernel[grid](
-                x,
-                residual,
-                weight,
-                eps=eps,
-                DTYPE_ID=dtype_id,
-                multibuffer=True,
-                limit_auto_multi_buffer_only_for_local_buffer=False,
-                limit_auto_multi_buffer_of_local_buffer="no-limit",
-            )
-
-        return x, residual
-
-    # -------------------------------------------------------------------------
-    # N == 100 medium-M 128-wide masked persistent path.
-    #
-    # The exact 64+32+4 segmentation regressed badly, so keep the efficient
-    # 128-wide vectorized layout and tune only persistent launch parallelism.
-    # BLOCK_M is fixed at 16; CORE_MULT sweeps {2, 4, 8, 16}.
-    # -------------------------------------------------------------------------
-    if N == _N100 and M > _N100_MEDIUM_MIN_M and M <= _N100_MEDIUM_MAX_M:
-        x = x.contiguous()
-        residual = residual.contiguous()
-        weight = weight.contiguous()
-
-        cores = _get_core_num()
-        if cores is None:
-            cores = 24
-
-        grid = _n100_medium_persistent_grid(M, cores)
-
-        with torch_device_fn.device(x.device):
-            fused_add_rms_norm_n100_medium_masked_kernel[grid](
-                x,
-                residual,
-                weight,
-                M=M,
-                eps=eps,
-                multibuffer=True,
-                limit_auto_multi_buffer_only_for_local_buffer=False,
-                limit_auto_multi_buffer_of_local_buffer="no-limit",
-            )
-
-        return x, residual
-
-    # -------------------------------------------------------------------------
-    # N == 256 persistent batched-row path
-    # -------------------------------------------------------------------------
-    if N == _N256 and M >= _N256_PERSISTENT_MIN_M:
-        x = x.contiguous()
-        residual = residual.contiguous()
-        weight = weight.contiguous()
-
-        cores = _get_core_num()
-        if cores is None:
-            cores = 24
-
-        with torch_device_fn.device(x.device):
-            fused_add_rms_norm_n256_persistent_batched_kernel[(cores,)](
-                x,
-                residual,
-                weight,
-                M=M,
-                eps=eps,
-                multibuffer=True,
-                limit_auto_multi_buffer_only_for_local_buffer=False,
-                limit_auto_multi_buffer_of_local_buffer="no-limit",
-            )
-
-        return x, residual
-
-    # -------------------------------------------------------------------------
-    # N == 1024 physical-core persistent batched-row path
-    #
-    # Replaces the previous ROWS_PER_PROGRAM + tl.static_range row-group
-    # implementation. BLOCK_M is autotuned over {1, 2, 4, 8}; each program
-    # processes multiple row tiles and reuses a single preload of weight[1024].
-    # -------------------------------------------------------------------------
-    if N == _N1024 and M <= _N1024_PERSISTENT_MAX_M:
-        x = x.contiguous()
-        residual = residual.contiguous()
-        weight = weight.contiguous()
-
-        cores = _get_core_num()
-        if cores is None:
-            cores = 24
-
-        with torch_device_fn.device(x.device):
-            grid = _n1024_persistent_grid(M, cores)
-            fused_add_rms_norm_n1024_persistent_batched_kernel[grid](
-                x,
-                residual,
-                weight,
-                M=M,
-                eps=eps,
-                multibuffer=True,
-                limit_auto_multi_buffer_only_for_local_buffer=False,
-                limit_auto_multi_buffer_of_local_buffer="no-limit",
-            )
-
-        return x, residual
-
-    # -------------------------------------------------------------------------
-    # N == 4096, M == 4096, FP16/BF16 persistent single-row path
-    #
-    # FP32 already matches/exceeds the native baseline, while both FP16 and
-    # BF16 benefit from the specialized persistent path. Keep FP32 unchanged.
-    # CORE_MULT is autotuned over {2, 4, 8, 16}.
-    # -------------------------------------------------------------------------
-    if (
-        N == _N4096
-        and M == _N4096_HALF_M
-        and x.dtype in (torch.float16, torch.bfloat16)
-    ):
-        x = x.contiguous()
-        residual = residual.contiguous()
-        weight = weight.contiguous()
-
-        cores = _get_core_num()
-        if cores is None:
-            cores = 24
-
-        grid = _n4096_half_persistent_grid(M, cores)
-
-        with torch_device_fn.device(x.device):
-            fused_add_rms_norm_n4096_half_persistent_kernel[grid](
-                x,
-                residual,
-                weight,
-                M=M,
-                eps=eps,
-                multibuffer=True,
-                limit_auto_multi_buffer_only_for_local_buffer=False,
-                limit_auto_multi_buffer_of_local_buffer="no-limit",
-            )
-
-        return x, residual
-
-    # -------------------------------------------------------------------------
-    # Small-M generic fallback
-    # -------------------------------------------------------------------------
-    if M < _MULTIROW_MIN_M:
-        return generic_fused_add_rms_norm(
-            x,
-            residual,
-            normalized_shape,
-            weight,
-            eps,
-        )
-
-    x = x.contiguous()
-    residual = residual.contiguous()
-    weight = weight.contiguous()
-
-    with torch_device_fn.device(x.device):
-        if N <= _MULTIROW_MAX_N:
-            block_n = triton.next_power_of_2(N)
-
-            if M <= _DIRECT_MULTIROW_MAX_M:
-                grid = _direct_multirow_grid(M)
-                fused_add_rms_norm_multirow_direct_kernel[grid](
+            if use_tle and c1 == 1 and block_m > 1:
+                _fused_add_rms_norm_single_2d_tle_kernel[(grid,)](
                     x,
                     residual,
                     weight,
-                    M=M,
-                    N=N,
-                    eps=eps,
-                    BLOCK_N=block_n,
-                    multibuffer=True,
-                    limit_auto_multi_buffer_only_for_local_buffer=False,
-                    limit_auto_multi_buffer_of_local_buffer="no-limit",
+                    M,
+                    N,
+                    eps,
+                    n_rows,
+                    BLOCK_M=block_m,
+                    BLOCK_N=c0,
+                    EXACT=exact,
+                    **launch_kwargs,
                 )
             else:
-                grid = _grid_stride_multirow_grid(M)
-                fused_add_rms_norm_multirow_grid_stride_kernel[grid](
+                _fused_add_rms_norm_chunked_kernel[(grid,)](
                     x,
                     residual,
                     weight,
-                    M=M,
-                    N=N,
-                    eps=eps,
-                    BLOCK_N=block_n,
-                    multibuffer=True,
-                    limit_auto_multi_buffer_only_for_local_buffer=False,
-                    limit_auto_multi_buffer_of_local_buffer="no-limit",
+                    M,
+                    N,
+                    eps,
+                    n_rows,
+                    BLOCK_M=block_m,
+                    C0=c0,
+                    C1=c1,
+                    C2=c2,
+                    EXACT0=exact,
+                    USE_TLE_PIPELINE=use_tle,
+                    **launch_kwargs,
                 )
-        else:
-            fused_add_rms_norm_wide_kernel[(M,)](
-                x,
-                residual,
-                weight,
-                N,
-                eps,
-                BLOCK_N=_WIDE_BLOCK_N,
-            )
+        return x, residual
 
+    # Persistent two-pass wide-row kernel.
+    if M <= cores:
+        n_rows = 1
+        grid = M
+    else:
+        n_rows = (M + cores - 1) // cores
+        grid = (M + n_rows - 1) // n_rows
+
+    with torch_device_fn.device(x.device):
+        _fused_add_rms_norm_wide_kernel[(grid,)](
+            x,
+            residual,
+            weight,
+            M,
+            N,
+            eps,
+            n_rows,
+            BLOCK_N=_WIDE_BLOCK_N,
+            USE_TLE_PIPELINE=use_tle,
+            multibuffer=True,
+            limit_auto_multi_buffer_only_for_local_buffer=False,
+            limit_auto_multi_buffer_of_local_buffer="no-limit",
+        )
     return x, residual
