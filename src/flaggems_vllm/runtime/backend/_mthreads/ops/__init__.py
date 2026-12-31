@@ -24,6 +24,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.chunk_gla_fwd_o_gk import (
 from flaggems_vllm.runtime.backend._mthreads.ops.compress_norm_mrope import (
     qwen4_compress_norm_mrope_store_groups,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.convert_fp8 import convert_fp8
 from flaggems_vllm.runtime.backend._mthreads.ops.cooperative_topk import (
     cooperative_topk,
 )
@@ -228,6 +229,7 @@ __all__ = [
     "chunk_gla_fwd_o_gk",
     "chunk_kda_fwd_intra_token_parallel",
     "compute_topk_scores",
+    "convert_fp8",
     "cooperative_topk",
     "create_mega_mhc_context",
     "create_megagate_context",

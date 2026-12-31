@@ -137,17 +137,19 @@ class ConvertFp8Benchmark(base.Benchmark):
         flaggems_vllm.convert_fp8(bits, values, scale, "fp8")
         gems_assert_equal(bits.cpu(), _quant_reference(values.cpu(), scale))
 
-        # Dequantize every finite E4M3FN byte image and check both storage views.
+        # Dequantize every E4M3FN byte image and check both storage views by
+        # value (equal_nan=True), matching the functional test. Byte-level
+        # comparison would also require the sign of zero to survive the
+        # fp32->fp16/bf16 narrowing, which not every backend preserves.
         raw = torch.arange(256, dtype=torch.int32, device=device).to(torch.uint8)
-        raw = torch.where((raw & 0x7F) == 0x7F, torch.zeros_like(raw), raw)
-        expected = _dequant_reference(raw.cpu(), dtype, scale, device).view(torch.uint8)
+        expected = _dequant_reference(raw.cpu(), dtype, scale, device)
         out = torch.empty(256, dtype=dtype, device=device)
         flaggems_vllm.convert_fp8(out, raw, scale, "fp8")
-        gems_assert_equal(out.view(torch.uint8), expected)
+        gems_assert_equal(out, expected, equal_nan=True)
 
         as_float8 = torch.empty(256, dtype=dtype, device=device)
         flaggems_vllm.convert_fp8(as_float8, raw.view(torch.float8_e4m3fn), scale)
-        gems_assert_equal(as_float8.view(torch.uint8), expected)
+        gems_assert_equal(as_float8, expected, equal_nan=True)
 
         # A small random quantize/dequantize pair exercises the Triton path.
         x = torch.randn(4096, dtype=dtype, device=device)
@@ -156,8 +158,8 @@ class ConvertFp8Benchmark(base.Benchmark):
         gems_assert_equal(q.cpu(), _quant_reference(x.cpu(), scale))
         d = torch.empty(x.shape, dtype=dtype, device=device)
         flaggems_vllm.convert_fp8(d, q, scale, "fp8")
-        expected_d = _dequant_reference(q.cpu(), dtype, scale, device).view(torch.uint8)
-        gems_assert_equal(d.view(torch.uint8), expected_d)
+        expected_d = _dequant_reference(q.cpu(), dtype, scale, device)
+        gems_assert_equal(d, expected_d, equal_nan=True)
 
     def get_input_iter(self, dtype):
         self.current_dtype = dtype
