@@ -66,3 +66,17 @@ def test_silu_and_mul_out(shape, dtype):
 
     assert ret is out
     utils.gems_assert_close(out, ref_out, dtype)
+
+
+@pytest.mark.silu_and_mul
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_silu_and_mul_split_input(dtype):
+    packed = torch.randn((17, 512), dtype=dtype, device=flaggems_vllm.device)
+    # Splitting a fused gate/up projection leaves a gap between rows.
+    for x in (packed, -packed):
+        gate, up = x.chunk(2, dim=-1)
+        ref_gate = utils.to_reference(gate, True)
+        ref_up = utils.to_reference(up, True)
+        expected = torch.nn.functional.silu(ref_gate) * ref_up
+        actual = flaggems_vllm.silu_and_mul(gate, up)
+        utils.gems_assert_close(actual, expected, dtype)
