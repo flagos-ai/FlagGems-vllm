@@ -236,31 +236,20 @@ fused_sigmoid_gating_delta_rule_update:
 fused_recurrent_kda_fwd:
   shapes:
     - [kimik3_tp8_mtp1_bs1_fp32state]
-    - [kimik3_tp8_mtp1_bs8_fp32state]
     - [kimik3_tp8_mtp3_bs16_fp32state]
-    - [kimik3_tp4_mtp1_bs1_fp32state]
     - [kimik3_tp4_mtp2_bs16_fp32state]
     - [kimik3_tp4_mtp1_bs32_fp32state]
-    - [kimik3_tp2_mtp1_bs16_fp32state]
-    - [kimik3_tp1_mtp3_bs8_fp32state]
     - [kimilinear_48b_tp1_mtp2_bs16_fp32state]
     - [kimik3_tp4_preact_decode32_fp32state]
-    - [kimik3_tp8_preact_mtp3_bs16_fp32state]
     - [kimik3_tp4_mtp2_bs16_actstate]
   shape_desc: "case"
 
 fused_recurrent_kda_packed_decode:
   shapes:
-    - [kimik3_tp8_decode1_fp32state]
-    - [kimik3_tp8_decode8_fp32state]
     - [kimik3_tp8_decode32_fp32state]
     - [kimik3_tp8_decode128_fp32state]
     - [kimik3_tp4_decode1_fp32state]
     - [kimik3_tp4_decode16_fp32state]
-    - [kimik3_tp4_decode64_fp32state]
-    - [kimik3_tp2_decode32_fp32state]
-    - [kimik3_tp1_decode16_fp32state]
-    - [kimilinear_48b_tp4_decode32_fp32state]
     - [kimilinear_48b_tp1_decode32_fp32state]
     - [kimik3_tp4_postconv_strided_beta_decode32_fp32state]
     - [kimik3_tp4_decode64_actstate]
