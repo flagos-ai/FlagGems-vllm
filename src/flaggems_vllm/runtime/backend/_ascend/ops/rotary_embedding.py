@@ -223,25 +223,15 @@ def _pick_head_group(n_tokens: int, n_heads: int, block_t: int) -> int:
     return hg
 
 
-# ---------------------------------------------------------------------------
-# Unified hardware-adaptive TLE RoPE kernels
-# ---------------------------------------------------------------------------
-# Target input-tile size in bytes (~16 KiB per tile keeps live UB buffers and
-# multibuffer double-buffering comfortably inside on-chip SRAM across Ascend
-# generations without card-specific branches).
+# Hardware-adaptive TLE RoPE parameters (no card-specific constants):
+# 16 KiB input tile, 32-byte UB alignment, >=4 pipeline waves per core.
 _UB_TILE_BYTES = 16384
 _DECODE_CHUNK_BYTES = 2048
 _TARGET_WAVES_PER_CORE = 4
-# Ascend UB block alignment is 32 bytes; TLE extract_slice/insert_slice on
-# (ROWS, HALF) requires each half-row slice to be 32-byte aligned.
 _UB_ALIGN_BYTES = 32
 
-# Mode codes (tl.constexpr):
-#   0 = non-interleaved (half), full contiguous HEAD_DIM with TLE extract/insert
-#   1 = interleaved, 32-bit packed FP16 pairs (pure contiguous SIMD)
-#   2 = interleaved, 32-bit packed BF16 pairs (pure contiguous SIMD)
-#   3 = interleaved, unpacked contiguous HEAD_DIM via tl.split/tl.join (e.g. FP32)
-#   4 = non-interleaved (half), split-half masked loads (non-pow2 HEAD_DIM or no TLE)
+# Mode codes: 0=half+TLE slice, 1=int packed fp16, 2=int packed bf16,
+#             3=int unpacked (tl.split/join), 4=half split-load fallback.
 _MODE_HALF_SLICE = 0
 _MODE_INT_PACKED_FP16 = 1
 _MODE_INT_PACKED_BF16 = 2
@@ -250,15 +240,11 @@ _MODE_HALF_SPLIT = 4
 
 
 def _pow2_le(x: int) -> int:
-    if x <= 1:
-        return 1
-    return 1 << (x.bit_length() - 1)
+    return 1 if x <= 1 else 1 << (x.bit_length() - 1)
 
 
 def _pow2_ge(x: int) -> int:
-    if x <= 1:
-        return 1
-    return 1 << (x - 1).bit_length()
+    return 1 if x <= 1 else 1 << (x - 1).bit_length()
 
 
 def _is_pow2(x: int) -> bool:
@@ -266,31 +252,32 @@ def _is_pow2(x: int) -> bool:
 
 
 def _get_vector_cores(device: torch.device) -> int:
-    """Query physical vector-core count from the active Triton runtime driver."""
     try:
-        dev_idx = (
+        idx = (
             device.index
             if device.index is not None
             else torch_device_fn.current_device()
         )
-        props = triton.runtime.driver.active.utils.get_device_properties(dev_idx)
-        cores = int(props.get("num_vectorcore", 0) or props.get("num_aicore", 0) or 1)
-        return max(1, cores)
+        props = triton.runtime.driver.active.utils.get_device_properties(idx)
+        return max(
+            1, int(props.get("num_vectorcore", 0) or props.get("num_aicore", 0) or 1)
+        )
     except Exception:
         return 1
 
 
 def _can_pack_16bit_as_i32(t: torch.Tensor) -> bool:
-    """True when a 3D (T, H, D) 16-bit tensor can be viewed as (T, H, D//2) int32."""
-    if t.dtype not in (torch.float16, torch.bfloat16):
-        return False
-    if t.stride(2) != 1 or t.shape[2] % 2 != 0:
-        return False
-    return t.storage_offset() % 2 == 0 and t.stride(0) % 2 == 0 and t.stride(1) % 2 == 0
+    return (
+        t.dtype in (torch.float16, torch.bfloat16)
+        and t.stride(2) == 1
+        and t.shape[2] % 2 == 0
+        and t.storage_offset() % 2 == 0
+        and t.stride(0) % 2 == 0
+        and t.stride(1) % 2 == 0
+    )
 
 
 def _view_as_packed_i32(t: torch.Tensor) -> torch.Tensor:
-    """Zero-copy int32 pair view for contiguous or strided 16-bit 3D tensors."""
     out = torch.empty(0, dtype=torch.int32, device=t.device)
     out.set_(
         t.untyped_storage(),
@@ -302,352 +289,176 @@ def _view_as_packed_i32(t: torch.Tensor) -> torch.Tensor:
 
 
 @triton.jit
+def _load_2d(ptr, rm, km, MASK_R: tl.constexpr, MASK_K: tl.constexpr, other):
+    if MASK_R and MASK_K:
+        return tl.load(ptr, mask=rm[:, None] & km[None, :], other=other)
+    if MASK_R:
+        return tl.load(ptr, mask=rm[:, None], other=other)
+    if MASK_K:
+        return tl.load(ptr, mask=km[None, :], other=other)
+    return tl.load(ptr)
+
+
+@triton.jit
+def _store_2d(ptr, val, rm, km, MASK_R: tl.constexpr, MASK_K: tl.constexpr):
+    if MASK_R and MASK_K:
+        tl.store(ptr, val, mask=rm[:, None] & km[None, :])
+    elif MASK_R:
+        tl.store(ptr, val, mask=rm[:, None])
+    elif MASK_K:
+        tl.store(ptr, val, mask=km[None, :])
+    else:
+        tl.store(ptr, val)
+
+
+@triton.jit
 def _rotate_2d_tile(
     x_ptr,
     out_ptr,
     c_2d,
     s_2d,
-    row_offs_in,
-    row_offs_out,
-    row_mask,
+    in_offs,
+    out_offs,
+    rm,
     ROWS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
-    HALF: tl.constexpr,
     HALF_PAD: tl.constexpr,
     MODE: tl.constexpr,
     MASK_R: tl.constexpr,
-    MASK_K: tl.constexpr,
 ):
+    HALF: tl.constexpr = HEAD_DIM // 2
+    MASK_K: tl.constexpr = HALF_PAD != HALF
     otype = out_ptr.dtype.element_ty
 
-    if MODE == 0:
-        # Non-interleaved (half): single contiguous [ROWS, HEAD_DIM] burst +
-        # UB-resident TLE slice extraction/insertion.
+    if MODE == 0 or MODE == 3:
         d = tl.arange(0, HEAD_DIM)
-        xp = x_ptr + row_offs_in[:, None] + d[None, :]
-        op = out_ptr + row_offs_out[:, None] + d[None, :]
-        if MASK_R:
-            x = tl.load(xp, mask=row_mask[:, None], other=0.0)
+        xp = x_ptr + in_offs[:, None] + d[None, :]
+        op = out_ptr + out_offs[:, None] + d[None, :]
+        x = _load_2d(xp, rm, d >= 0, MASK_R, False, 0.0)
+        if MODE == 0:
+            a = _tle_lang.dsa.extract_slice(x, (0, 0), (ROWS, HALF), (1, 1)).to(
+                tl.float32
+            )
+            b = _tle_lang.dsa.extract_slice(x, (0, HALF), (ROWS, HALF), (1, 1)).to(
+                tl.float32
+            )
+            ya, yb = (a * c_2d - b * s_2d).to(otype), (b * c_2d + a * s_2d).to(otype)
+            y = _tle_lang.dsa.insert_slice(x, ya, (0, 0), (ROWS, HALF), (1, 1))
+            y = _tle_lang.dsa.insert_slice(y, yb, (0, HALF), (ROWS, HALF), (1, 1))
         else:
-            x = tl.load(xp)
-        a = _tle_lang.dsa.extract_slice(x, (0, 0), (ROWS, HALF), (1, 1)).to(tl.float32)
-        b = _tle_lang.dsa.extract_slice(x, (0, HALF), (ROWS, HALF), (1, 1)).to(
-            tl.float32
-        )
-        ya = (a * c_2d - b * s_2d).to(otype)
-        yb = (b * c_2d + a * s_2d).to(otype)
-        y = _tle_lang.dsa.insert_slice(x, ya, (0, 0), (ROWS, HALF), (1, 1))
-        y = _tle_lang.dsa.insert_slice(y, yb, (0, HALF), (ROWS, HALF), (1, 1))
-        if MASK_R:
-            tl.store(op, y, mask=row_mask[:, None])
-        else:
-            tl.store(op, y)
-
-    elif MODE == 1:
-        # Interleaved FP16 packed in int32: contiguous [ROWS, HALF] SIMD.
+            a, b = tl.split(tl.reshape(x, (ROWS, HALF, 2)))
+            a, b = a.to(tl.float32), b.to(tl.float32)
+            ya, yb = (a * c_2d - b * s_2d).to(otype), (b * c_2d + a * s_2d).to(otype)
+            y = tl.reshape(tl.join(ya, yb), (ROWS, HEAD_DIM))
+        _store_2d(op, y, rm, d >= 0, MASK_R, False)
+    elif MODE == 1 or MODE == 2:
         hd = tl.arange(0, HALF_PAD)
-        xp = x_ptr + row_offs_in[:, None] + hd[None, :]
-        op = out_ptr + row_offs_out[:, None] + hd[None, :]
-        if MASK_R and MASK_K:
-            m = row_mask[:, None] & (hd[None, :] < HALF)
-            w = tl.load(xp, mask=m, other=0)
-        elif MASK_R:
-            m = row_mask[:, None]
-            w = tl.load(xp, mask=m, other=0)
-        elif MASK_K:
-            m = hd[None, :] < HALF
-            w = tl.load(xp, mask=m, other=0)
+        km = hd < HALF
+        xp = x_ptr + in_offs[:, None] + hd[None, :]
+        op = out_ptr + out_offs[:, None] + hd[None, :]
+        w = _load_2d(xp, rm, km, MASK_R, MASK_K, 0)
+        if MODE == 1:
+            a = w.to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32)
+            b = (w >> 16).to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32)
+            ya = (
+                (a * c_2d - b * s_2d)
+                .to(tl.float16)
+                .to(tl.int16, bitcast=True)
+                .to(tl.int32)
+            )
+            yb = (
+                (b * c_2d + a * s_2d)
+                .to(tl.float16)
+                .to(tl.int16, bitcast=True)
+                .to(tl.int32)
+            )
+            out_w = (ya & 0xFFFF) | (yb << 16)
         else:
-            w = tl.load(xp)
-        a = w.to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32)
-        b = (w >> 16).to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32)
-        ya_i32 = (a * c_2d - b * s_2d).to(tl.float16).to(tl.int16, bitcast=True).to(
-            tl.int32
-        ) & 0xFFFF
-        yb_i32 = (b * c_2d + a * s_2d).to(tl.float16).to(tl.int16, bitcast=True).to(
-            tl.int32
-        ) << 16
-        out_w = ya_i32 | yb_i32
-        if MASK_R or MASK_K:
-            tl.store(op, out_w, mask=m)
-        else:
-            tl.store(op, out_w)
-
-    elif MODE == 2:
-        # Interleaved BF16 packed in int32: contiguous [ROWS, HALF] SIMD.
-        # In little-endian memory, low 16 bits << 16 is the exact FP32 bit
-        # pattern of the even BF16 value, and (w >> 16) << 16 is the exact
-        # FP32 bit pattern of the odd BF16 value.
-        hd = tl.arange(0, HALF_PAD)
-        xp = x_ptr + row_offs_in[:, None] + hd[None, :]
-        op = out_ptr + row_offs_out[:, None] + hd[None, :]
-        if MASK_R and MASK_K:
-            m = row_mask[:, None] & (hd[None, :] < HALF)
-            w = tl.load(xp, mask=m, other=0)
-        elif MASK_R:
-            m = row_mask[:, None]
-            w = tl.load(xp, mask=m, other=0)
-        elif MASK_K:
-            m = hd[None, :] < HALF
-            w = tl.load(xp, mask=m, other=0)
-        else:
-            w = tl.load(xp)
-        a = (w << 16).to(tl.float32, bitcast=True)
-        b = ((w >> 16) << 16).to(tl.float32, bitcast=True)
-        ya_i32 = (
-            (a * c_2d - b * s_2d)
-            .to(tl.bfloat16)
-            .to(tl.float32)
-            .to(tl.int32, bitcast=True)
-        )
-        yb_i32 = (
-            (b * c_2d + a * s_2d)
-            .to(tl.bfloat16)
-            .to(tl.float32)
-            .to(tl.int32, bitcast=True)
-        )
-        out_w = ((ya_i32 >> 16) & 0xFFFF) | yb_i32
-        if MASK_R or MASK_K:
-            tl.store(op, out_w, mask=m)
-        else:
-            tl.store(op, out_w)
-
-    elif MODE == 3:
-        # Interleaved unpacked (FP32 or unaligned 16-bit views): contiguous
-        # [ROWS, HEAD_DIM] DMA + UB split/join.
-        d = tl.arange(0, HEAD_DIM)
-        xp = x_ptr + row_offs_in[:, None] + d[None, :]
-        op = out_ptr + row_offs_out[:, None] + d[None, :]
-        if MASK_R:
-            x = tl.load(xp, mask=row_mask[:, None], other=0.0)
-        else:
-            x = tl.load(xp)
-        a, b = tl.split(tl.reshape(x, (ROWS, HALF, 2)))
-        a = a.to(tl.float32)
-        b = b.to(tl.float32)
-        ya = (a * c_2d - b * s_2d).to(otype)
-        yb = (b * c_2d + a * s_2d).to(otype)
-        y = tl.reshape(tl.join(ya, yb), (ROWS, HEAD_DIM))
-        if MASK_R:
-            tl.store(op, y, mask=row_mask[:, None])
-        else:
-            tl.store(op, y)
-
+            # Little-endian BF16 pair in int32: exact FP32 bit patterns.
+            a = (w << 16).to(tl.float32, bitcast=True)
+            b = ((w >> 16) << 16).to(tl.float32, bitcast=True)
+            ya = (
+                (a * c_2d - b * s_2d)
+                .to(tl.bfloat16)
+                .to(tl.float32)
+                .to(tl.int32, bitcast=True)
+            )
+            yb = (
+                (b * c_2d + a * s_2d)
+                .to(tl.bfloat16)
+                .to(tl.float32)
+                .to(tl.int32, bitcast=True)
+            )
+            out_w = ((ya >> 16) & 0xFFFF) | yb
+        _store_2d(op, out_w, rm, km, MASK_R, MASK_K)
     else:
-        # Non-interleaved fallback (non-pow2 HEAD_DIM or builds without TLE).
         hd = tl.arange(0, HALF_PAD)
-        xp0 = x_ptr + row_offs_in[:, None] + hd[None, :]
-        xp1 = x_ptr + row_offs_in[:, None] + (HALF + hd)[None, :]
-        op0 = out_ptr + row_offs_out[:, None] + hd[None, :]
-        op1 = out_ptr + row_offs_out[:, None] + (HALF + hd)[None, :]
-        if MASK_R and MASK_K:
-            m = row_mask[:, None] & (hd[None, :] < HALF)
-            a = tl.load(xp0, mask=m, other=0.0).to(tl.float32)
-            b = tl.load(xp1, mask=m, other=0.0).to(tl.float32)
-        elif MASK_R:
-            m = row_mask[:, None]
-            a = tl.load(xp0, mask=m, other=0.0).to(tl.float32)
-            b = tl.load(xp1, mask=m, other=0.0).to(tl.float32)
-        elif MASK_K:
-            m = hd[None, :] < HALF
-            a = tl.load(xp0, mask=m, other=0.0).to(tl.float32)
-            b = tl.load(xp1, mask=m, other=0.0).to(tl.float32)
-        else:
-            a = tl.load(xp0).to(tl.float32)
-            b = tl.load(xp1).to(tl.float32)
-        ya = (a * c_2d - b * s_2d).to(otype)
-        yb = (b * c_2d + a * s_2d).to(otype)
-        if MASK_R or MASK_K:
-            tl.store(op0, ya, mask=m)
-            tl.store(op1, yb, mask=m)
-        else:
-            tl.store(op0, ya)
-            tl.store(op1, yb)
+        km = hd < HALF
+        p0 = x_ptr + in_offs[:, None] + hd[None, :]
+        p1 = x_ptr + in_offs[:, None] + (HALF + hd)[None, :]
+        a = _load_2d(p0, rm, km, MASK_R, MASK_K, 0.0).to(tl.float32)
+        b = _load_2d(p1, rm, km, MASK_R, MASK_K, 0.0).to(tl.float32)
+        o0 = out_ptr + out_offs[:, None] + hd[None, :]
+        o1 = out_ptr + out_offs[:, None] + (HALF + hd)[None, :]
+        _store_2d(o0, (a * c_2d - b * s_2d).to(otype), rm, km, MASK_R, MASK_K)
+        _store_2d(o1, (b * c_2d + a * s_2d).to(otype), rm, km, MASK_R, MASK_K)
 
 
 @triton.jit
-def _process_token_tile(
-    oq_ptr,
-    ok_ptr,
-    q_ptr,
-    k_ptr,
-    cos_ptr,
-    sin_ptr,
-    pos_ptr,
+def _rotate_heads(
+    x_ptr,
+    o_ptr,
+    c,
+    s,
     t0,
     n_tokens,
-    q_sT,
-    q_sH,
-    k_sT,
-    k_sH,
-    oq_sT,
-    oq_sH,
-    ok_sT,
-    ok_sH,
-    p_s,
-    cos_sS,
-    sin_sS,
-    seq_len,
-    max_pos,
-    NUM_Q: tl.constexpr,
-    NUM_K: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
-    HALF: tl.constexpr,
-    HALF_PAD: tl.constexpr,
+    sT,
+    sH,
+    oT,
+    oH,
+    NUM_H: tl.constexpr,
+    H_TILE: tl.constexpr,
     BLOCK_T: tl.constexpr,
-    Q_H_TILE: tl.constexpr,
-    K_H_TILE: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HALF_PAD: tl.constexpr,
     MODE: tl.constexpr,
-    HAS_POS: tl.constexpr,
-    Q_LIN_IN: tl.constexpr,
-    Q_LIN_OUT: tl.constexpr,
-    K_LIN_IN: tl.constexpr,
-    K_LIN_OUT: tl.constexpr,
     MASK_T: tl.constexpr,
-    MASK_K: tl.constexpr,
 ):
-    hd = tl.arange(0, HALF_PAD)
-    tlane = tl.arange(0, BLOCK_T)
-    offs_t = t0 + tlane
-
-    if MASK_T:
-        mask_t = offs_t < n_tokens
-    else:
-        mask_t = tlane >= 0
-
-    if HAS_POS:
-        if MASK_T:
-            pos = tl.load(pos_ptr + offs_t * p_s, mask=mask_t, other=0)
-        else:
-            pos = tl.load(pos_ptr + offs_t * p_s)
-    else:
-        pos = offs_t % seq_len
-    pos = tl.minimum(tl.maximum(pos, 0), max_pos - 1)
-
-    if MASK_T and MASK_K:
-        cm = mask_t[:, None] & (hd[None, :] < HALF)
-        c = tl.load(
-            cos_ptr + pos[:, None] * cos_sS + hd[None, :], mask=cm, other=0.0
-        ).to(tl.float32)
-        s = tl.load(
-            sin_ptr + pos[:, None] * sin_sS + hd[None, :], mask=cm, other=0.0
-        ).to(tl.float32)
-    elif MASK_T:
-        cm = mask_t[:, None]
-        c = tl.load(
-            cos_ptr + pos[:, None] * cos_sS + hd[None, :], mask=cm, other=0.0
-        ).to(tl.float32)
-        s = tl.load(
-            sin_ptr + pos[:, None] * sin_sS + hd[None, :], mask=cm, other=0.0
-        ).to(tl.float32)
-    elif MASK_K:
-        cm = hd[None, :] < HALF
-        c = tl.load(
-            cos_ptr + pos[:, None] * cos_sS + hd[None, :], mask=cm, other=0.0
-        ).to(tl.float32)
-        s = tl.load(
-            sin_ptr + pos[:, None] * sin_sS + hd[None, :], mask=cm, other=0.0
-        ).to(tl.float32)
-    else:
-        c = tl.load(cos_ptr + pos[:, None] * cos_sS + hd[None, :]).to(tl.float32)
-        s = tl.load(sin_ptr + pos[:, None] * sin_sS + hd[None, :]).to(tl.float32)
-
-    Q_ROWS: tl.constexpr = BLOCK_T * Q_H_TILE
-    q_rlane = tl.arange(0, Q_ROWS)
-    q_t_sub = q_rlane // Q_H_TILE
-    q_h_sub = q_rlane % Q_H_TILE
-    qt = t0 + q_t_sub
-    cq = tl.reshape(
-        tl.broadcast_to(c[:, None, :], (BLOCK_T, Q_H_TILE, HALF_PAD)),
-        (Q_ROWS, HALF_PAD),
+    ROWS: tl.constexpr = BLOCK_T * H_TILE
+    MASK_H: tl.constexpr = (NUM_H % H_TILE) != 0
+    rlane = tl.arange(0, ROWS)
+    tt, h_sub = t0 + (rlane // H_TILE), rlane % H_TILE
+    c2 = tl.reshape(
+        tl.broadcast_to(c[:, None, :], (BLOCK_T, H_TILE, HALF_PAD)), (ROWS, HALF_PAD)
     )
-    sq = tl.reshape(
-        tl.broadcast_to(s[:, None, :], (BLOCK_T, Q_H_TILE, HALF_PAD)),
-        (Q_ROWS, HALF_PAD),
+    s2 = tl.reshape(
+        tl.broadcast_to(s[:, None, :], (BLOCK_T, H_TILE, HALF_PAD)), (ROWS, HALF_PAD)
     )
-    Q_MASK_H: tl.constexpr = (NUM_Q % Q_H_TILE) != 0
-    for h0 in tl.static_range(0, NUM_Q, Q_H_TILE):
-        qh = h0 + q_h_sub
-        if Q_LIN_IN:
-            in_offs = (qt * NUM_Q + qh) * q_sH
-        else:
-            in_offs = qt * q_sT + qh * q_sH
-        if Q_LIN_OUT:
-            out_offs = (qt * NUM_Q + qh) * oq_sH
-        else:
-            out_offs = qt * oq_sT + qh * oq_sH
-        if MASK_T and Q_MASK_H:
-            rm = (qt < n_tokens) & (qh < NUM_Q)
+    for h0 in tl.static_range(0, NUM_H, H_TILE):
+        hh = h0 + h_sub
+        in_o = tt * sT + hh * sH
+        out_o = tt * oT + hh * oH
+        if MASK_T and MASK_H:
+            rm = (tt < n_tokens) & (hh < NUM_H)
         elif MASK_T:
-            rm = qt < n_tokens
-        elif Q_MASK_H:
-            rm = qh < NUM_Q
+            rm = tt < n_tokens
+        elif MASK_H:
+            rm = hh < NUM_H
         else:
-            rm = q_rlane >= 0
+            rm = rlane >= 0
         _rotate_2d_tile(
-            q_ptr,
-            oq_ptr,
-            cq,
-            sq,
-            in_offs,
-            out_offs,
+            x_ptr,
+            o_ptr,
+            c2,
+            s2,
+            in_o,
+            out_o,
             rm,
-            Q_ROWS,
+            ROWS,
             HEAD_DIM,
-            HALF,
             HALF_PAD,
             MODE,
-            MASK_T or Q_MASK_H,
-            MASK_K,
-        )
-
-    K_ROWS: tl.constexpr = BLOCK_T * K_H_TILE
-    k_rlane = tl.arange(0, K_ROWS)
-    k_t_sub = k_rlane // K_H_TILE
-    k_h_sub = k_rlane % K_H_TILE
-    kt = t0 + k_t_sub
-    ck = tl.reshape(
-        tl.broadcast_to(c[:, None, :], (BLOCK_T, K_H_TILE, HALF_PAD)),
-        (K_ROWS, HALF_PAD),
-    )
-    sk = tl.reshape(
-        tl.broadcast_to(s[:, None, :], (BLOCK_T, K_H_TILE, HALF_PAD)),
-        (K_ROWS, HALF_PAD),
-    )
-    K_MASK_H: tl.constexpr = (NUM_K % K_H_TILE) != 0
-    for h0 in tl.static_range(0, NUM_K, K_H_TILE):
-        kh = h0 + k_h_sub
-        if K_LIN_IN:
-            in_offs = (kt * NUM_K + kh) * k_sH
-        else:
-            in_offs = kt * k_sT + kh * k_sH
-        if K_LIN_OUT:
-            out_offs = (kt * NUM_K + kh) * ok_sH
-        else:
-            out_offs = kt * ok_sT + kh * ok_sH
-        if MASK_T and K_MASK_H:
-            rm = (kt < n_tokens) & (kh < NUM_K)
-        elif MASK_T:
-            rm = kt < n_tokens
-        elif K_MASK_H:
-            rm = kh < NUM_K
-        else:
-            rm = k_rlane >= 0
-        _rotate_2d_tile(
-            k_ptr,
-            ok_ptr,
-            ck,
-            sk,
-            in_offs,
-            out_offs,
-            rm,
-            K_ROWS,
-            HEAD_DIM,
-            HALF,
-            HALF_PAD,
-            MODE,
-            MASK_T or K_MASK_H,
-            MASK_K,
+            MASK_T or MASK_H,
         )
 
 
@@ -680,249 +491,79 @@ def _rope_persistent_2d_kernel(
     NUM_Q: tl.constexpr,
     NUM_K: tl.constexpr,
     HEAD_DIM: tl.constexpr,
-    HALF: tl.constexpr,
     HALF_PAD: tl.constexpr,
     BLOCK_T: tl.constexpr,
     Q_H_TILE: tl.constexpr,
     K_H_TILE: tl.constexpr,
     MODE: tl.constexpr,
-    USE_PIPELINE: tl.constexpr,
     HAS_POS: tl.constexpr,
-    Q_LIN_IN: tl.constexpr,
-    Q_LIN_OUT: tl.constexpr,
-    K_LIN_IN: tl.constexpr,
-    K_LIN_OUT: tl.constexpr,
-    MASK_K: tl.constexpr,
+    HAS_TAIL: tl.constexpr,
 ):
     pid = tl.program_id(0)
     tile_start = pid * tiles_per_core
     tile_end = tl.minimum(tile_start + tiles_per_core, n_t_tiles)
     if tile_start >= tile_end:
         return
+    HALF: tl.constexpr = HEAD_DIM // 2
+    MASK_K: tl.constexpr = HALF_PAD != HALF
+    hd = tl.arange(0, HALF_PAD)
+    km = hd < HALF
+    tlane = tl.arange(0, BLOCK_T)
 
-    full_tiles = n_tokens // BLOCK_T
-    full_end = tl.minimum(tile_end, full_tiles)
-
-    if USE_PIPELINE:
-        for ti in _tle_lang.dsa.pipeline(tile_start, full_end, 1, num_stages=2):
-            _process_token_tile(
-                oq_ptr,
-                ok_ptr,
-                q_ptr,
-                k_ptr,
-                cos_ptr,
-                sin_ptr,
-                pos_ptr,
-                ti * BLOCK_T,
-                n_tokens,
-                q_sT,
-                q_sH,
-                k_sT,
-                k_sH,
-                oq_sT,
-                oq_sH,
-                ok_sT,
-                ok_sH,
-                p_s,
-                cos_sS,
-                sin_sS,
-                seq_len,
-                max_pos,
-                NUM_Q,
-                NUM_K,
-                HEAD_DIM,
-                HALF,
-                HALF_PAD,
-                BLOCK_T,
-                Q_H_TILE,
-                K_H_TILE,
-                MODE,
-                HAS_POS,
-                Q_LIN_IN,
-                Q_LIN_OUT,
-                K_LIN_IN,
-                K_LIN_OUT,
-                False,
-                MASK_K,
+    for ti in _tle_lang.dsa.pipeline(tile_start, tile_end, 1, num_stages=2):
+        t0 = ti * BLOCK_T
+        offs_t = t0 + tlane
+        mt = offs_t < n_tokens if HAS_TAIL else (tlane >= 0)
+        if HAS_POS:
+            pos = (
+                tl.load(pos_ptr + offs_t * p_s, mask=mt, other=0)
+                if HAS_TAIL
+                else tl.load(pos_ptr + offs_t * p_s)
             )
-    else:
-        for ti in tl.range(tile_start, full_end, 1):
-            _process_token_tile(
-                oq_ptr,
-                ok_ptr,
-                q_ptr,
-                k_ptr,
-                cos_ptr,
-                sin_ptr,
-                pos_ptr,
-                ti * BLOCK_T,
-                n_tokens,
-                q_sT,
-                q_sH,
-                k_sT,
-                k_sH,
-                oq_sT,
-                oq_sH,
-                ok_sT,
-                ok_sH,
-                p_s,
-                cos_sS,
-                sin_sS,
-                seq_len,
-                max_pos,
-                NUM_Q,
-                NUM_K,
-                HEAD_DIM,
-                HALF,
-                HALF_PAD,
-                BLOCK_T,
-                Q_H_TILE,
-                K_H_TILE,
-                MODE,
-                HAS_POS,
-                Q_LIN_IN,
-                Q_LIN_OUT,
-                K_LIN_IN,
-                K_LIN_OUT,
-                False,
-                MASK_K,
-            )
-
-    if tile_end > full_end:
-        _process_token_tile(
-            oq_ptr,
-            ok_ptr,
+        else:
+            pos = offs_t % seq_len
+        pos = tl.minimum(tl.maximum(pos, 0), max_pos - 1)
+        cp = cos_ptr + pos[:, None] * cos_sS + hd[None, :]
+        sp = sin_ptr + pos[:, None] * sin_sS + hd[None, :]
+        c = _load_2d(cp, mt, km, HAS_TAIL, MASK_K, 0.0).to(tl.float32)
+        s = _load_2d(sp, mt, km, HAS_TAIL, MASK_K, 0.0).to(tl.float32)
+        _rotate_heads(
             q_ptr,
-            k_ptr,
-            cos_ptr,
-            sin_ptr,
-            pos_ptr,
-            full_end * BLOCK_T,
+            oq_ptr,
+            c,
+            s,
+            t0,
             n_tokens,
             q_sT,
             q_sH,
-            k_sT,
-            k_sH,
             oq_sT,
             oq_sH,
-            ok_sT,
-            ok_sH,
-            p_s,
-            cos_sS,
-            sin_sS,
-            seq_len,
-            max_pos,
             NUM_Q,
-            NUM_K,
-            HEAD_DIM,
-            HALF,
-            HALF_PAD,
-            BLOCK_T,
             Q_H_TILE,
-            K_H_TILE,
-            MODE,
-            HAS_POS,
-            Q_LIN_IN,
-            Q_LIN_OUT,
-            K_LIN_IN,
-            K_LIN_OUT,
-            True,
-            MASK_K,
-        )
-
-
-@triton.jit
-def _process_decode_work(
-    oq_ptr,
-    ok_ptr,
-    q_ptr,
-    k_ptr,
-    cos_ptr,
-    sin_ptr,
-    pos_ptr,
-    w,
-    q_sT,
-    q_sH,
-    k_sT,
-    k_sH,
-    oq_sT,
-    oq_sH,
-    ok_sT,
-    ok_sH,
-    p_s,
-    cos_sS,
-    sin_sS,
-    seq_len,
-    max_pos,
-    NUM_Q: tl.constexpr,
-    NUM_K: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
-    HALF: tl.constexpr,
-    HALF_PAD: tl.constexpr,
-    H_TILE: tl.constexpr,
-    Q_CHUNKS: tl.constexpr,
-    CHUNKS_PER_TOK: tl.constexpr,
-    MODE: tl.constexpr,
-    HAS_POS: tl.constexpr,
-    MASK_K: tl.constexpr,
-):
-    t = w // CHUNKS_PER_TOK
-    c_idx = w % CHUNKS_PER_TOK
-
-    if HAS_POS:
-        pos = tl.load(pos_ptr + t * p_s)
-    else:
-        pos = t % seq_len
-    pos = tl.minimum(tl.maximum(pos, 0), max_pos - 1)
-
-    hd = tl.arange(0, HALF_PAD)
-    if MASK_K:
-        km = hd < HALF
-        c1 = tl.load(cos_ptr + pos * cos_sS + hd, mask=km, other=0.0).to(tl.float32)
-        s1 = tl.load(sin_ptr + pos * sin_sS + hd, mask=km, other=0.0).to(tl.float32)
-    else:
-        c1 = tl.load(cos_ptr + pos * cos_sS + hd).to(tl.float32)
-        s1 = tl.load(sin_ptr + pos * sin_sS + hd).to(tl.float32)
-
-    c_2d = tl.broadcast_to(c1[None, :], (H_TILE, HALF_PAD))
-    s_2d = tl.broadcast_to(s1[None, :], (H_TILE, HALF_PAD))
-    hlane = tl.arange(0, H_TILE)
-
-    if c_idx < Q_CHUNKS:
-        h = c_idx * H_TILE + hlane
-        _rotate_2d_tile(
-            q_ptr,
-            oq_ptr,
-            c_2d,
-            s_2d,
-            t * q_sT + h * q_sH,
-            t * oq_sT + h * oq_sH,
-            h < NUM_Q,
-            H_TILE,
+            BLOCK_T,
             HEAD_DIM,
-            HALF,
             HALF_PAD,
             MODE,
-            (NUM_Q % H_TILE) != 0,
-            MASK_K,
+            HAS_TAIL,
         )
-    else:
-        h = (c_idx - Q_CHUNKS) * H_TILE + hlane
-        _rotate_2d_tile(
+        _rotate_heads(
             k_ptr,
             ok_ptr,
-            c_2d,
-            s_2d,
-            t * k_sT + h * k_sH,
-            t * ok_sT + h * ok_sH,
-            h < NUM_K,
-            H_TILE,
+            c,
+            s,
+            t0,
+            n_tokens,
+            k_sT,
+            k_sH,
+            ok_sT,
+            ok_sH,
+            NUM_K,
+            K_H_TILE,
+            BLOCK_T,
             HEAD_DIM,
-            HALF,
             HALF_PAD,
             MODE,
-            (NUM_K % H_TILE) != 0,
-            MASK_K,
+            HAS_TAIL,
         )
 
 
@@ -954,102 +595,70 @@ def _rope_decode_2d_kernel(
     NUM_Q: tl.constexpr,
     NUM_K: tl.constexpr,
     HEAD_DIM: tl.constexpr,
-    HALF: tl.constexpr,
     HALF_PAD: tl.constexpr,
     H_TILE: tl.constexpr,
-    Q_CHUNKS: tl.constexpr,
-    CHUNKS_PER_TOK: tl.constexpr,
     MODE: tl.constexpr,
-    USE_PIPELINE: tl.constexpr,
     HAS_POS: tl.constexpr,
-    MASK_K: tl.constexpr,
 ):
     pid = tl.program_id(0)
     w_start = pid * work_per_core
     w_end = tl.minimum(w_start + work_per_core, total_work)
     if w_start >= w_end:
         return
+    HALF: tl.constexpr = HEAD_DIM // 2
+    Q_CHUNKS: tl.constexpr = (NUM_Q + H_TILE - 1) // H_TILE
+    CHUNKS: tl.constexpr = Q_CHUNKS + (NUM_K + H_TILE - 1) // H_TILE
+    hd = tl.arange(0, HALF_PAD)
+    hlane = tl.arange(0, H_TILE)
 
-    if USE_PIPELINE:
-        for w in _tle_lang.dsa.pipeline(w_start, w_end, 1, num_stages=2):
-            _process_decode_work(
-                oq_ptr,
-                ok_ptr,
+    for w in _tle_lang.dsa.pipeline(w_start, w_end, 1, num_stages=2):
+        t, c_idx = w // CHUNKS, w % CHUNKS
+        pos = tl.load(pos_ptr + t * p_s) if HAS_POS else (t % seq_len)
+        pos = tl.minimum(tl.maximum(pos, 0), max_pos - 1)
+        if HALF_PAD != HALF:
+            km = hd < HALF
+            c1 = tl.load(cos_ptr + pos * cos_sS + hd, mask=km, other=0.0).to(tl.float32)
+            s1 = tl.load(sin_ptr + pos * sin_sS + hd, mask=km, other=0.0).to(tl.float32)
+        else:
+            c1 = tl.load(cos_ptr + pos * cos_sS + hd).to(tl.float32)
+            s1 = tl.load(sin_ptr + pos * sin_sS + hd).to(tl.float32)
+        c2 = tl.broadcast_to(c1[None, :], (H_TILE, HALF_PAD))
+        s2 = tl.broadcast_to(s1[None, :], (H_TILE, HALF_PAD))
+        if c_idx < Q_CHUNKS:
+            h = c_idx * H_TILE + hlane
+            _rotate_2d_tile(
                 q_ptr,
-                k_ptr,
-                cos_ptr,
-                sin_ptr,
-                pos_ptr,
-                w,
-                q_sT,
-                q_sH,
-                k_sT,
-                k_sH,
-                oq_sT,
-                oq_sH,
-                ok_sT,
-                ok_sH,
-                p_s,
-                cos_sS,
-                sin_sS,
-                seq_len,
-                max_pos,
-                NUM_Q,
-                NUM_K,
-                HEAD_DIM,
-                HALF,
-                HALF_PAD,
+                oq_ptr,
+                c2,
+                s2,
+                t * q_sT + h * q_sH,
+                t * oq_sT + h * oq_sH,
+                h < NUM_Q,
                 H_TILE,
-                Q_CHUNKS,
-                CHUNKS_PER_TOK,
+                HEAD_DIM,
+                HALF_PAD,
                 MODE,
-                HAS_POS,
-                MASK_K,
+                (NUM_Q % H_TILE) != 0,
             )
-    else:
-        for w in tl.range(w_start, w_end, 1):
-            _process_decode_work(
-                oq_ptr,
-                ok_ptr,
-                q_ptr,
+        else:
+            h = (c_idx - Q_CHUNKS) * H_TILE + hlane
+            _rotate_2d_tile(
                 k_ptr,
-                cos_ptr,
-                sin_ptr,
-                pos_ptr,
-                w,
-                q_sT,
-                q_sH,
-                k_sT,
-                k_sH,
-                oq_sT,
-                oq_sH,
-                ok_sT,
-                ok_sH,
-                p_s,
-                cos_sS,
-                sin_sS,
-                seq_len,
-                max_pos,
-                NUM_Q,
-                NUM_K,
-                HEAD_DIM,
-                HALF,
-                HALF_PAD,
+                ok_ptr,
+                c2,
+                s2,
+                t * k_sT + h * k_sH,
+                t * ok_sT + h * ok_sH,
+                h < NUM_K,
                 H_TILE,
-                Q_CHUNKS,
-                CHUNKS_PER_TOK,
+                HEAD_DIM,
+                HALF_PAD,
                 MODE,
-                HAS_POS,
-                MASK_K,
+                (NUM_K % H_TILE) != 0,
             )
 
 
-def _flatten_3d(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    position_ids: Optional[torch.Tensor],
-):
-    """Return zero-copy 3D (T, H, D) views and 1D position_ids, or None."""
+def _flatten_3d(q: torch.Tensor, k: torch.Tensor, position_ids: Optional[torch.Tensor]):
     if q.ndim == 3:
         return q, k, position_ids
     if q.ndim == 4:
@@ -1069,44 +678,44 @@ def _flatten_3d(
 
 
 def _fast_eligible(q, k, cos, sin, position_ids, rotary_interleaved, inplace):
-    """Shapes handled by the unified Ascend TLE path."""
-    if q.numel() == 0 or k.numel() == 0:
+    if not _HAS_TLE_DSA or q.numel() == 0 or k.numel() == 0:
         return False
     if q.ndim not in (3, 4) or k.ndim != q.ndim:
         return False
     if q.shape[:-2] != k.shape[:-2] or q.shape[-1] != k.shape[-1]:
         return False
     head_dim = q.shape[-1]
-    if head_dim < 2 or head_dim % 2 != 0:
+    if head_dim < 2 or head_dim % 2 != 0 or q.stride(-1) != 1 or k.stride(-1) != 1:
         return False
-    if q.stride(-1) != 1 or k.stride(-1) != 1:
+    if (
+        cos.ndim != 2
+        or cos.shape != sin.shape
+        or cos.shape[1] * 2 != head_dim
+        or cos.shape[0] == 0
+        or cos.stride(1) != 1
+        or sin.stride(1) != 1
+    ):
         return False
-    if cos.ndim != 2 or cos.shape != sin.shape or cos.shape[1] * 2 != head_dim:
-        return False
-    if cos.shape[0] == 0 or cos.stride(1) != 1 or sin.stride(1) != 1:
-        return False
-    if q.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        return False
-    if k.dtype != q.dtype or cos.dtype != sin.dtype:
-        return False
-    if cos.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+    valid_dtypes = (torch.float16, torch.bfloat16, torch.float32)
+    if (
+        q.dtype not in valid_dtypes
+        or k.dtype != q.dtype
+        or cos.dtype not in valid_dtypes
+        or cos.dtype != sin.dtype
+    ):
         return False
     if position_ids is None:
         if q.ndim != 4:
             return False
-    else:
-        if position_ids.shape != q.shape[:-2]:
-            return False
-        if position_ids.dtype not in (torch.int32, torch.int64):
-            return False
-    # Check that the flattened 3D view is zero-copy.
+    elif position_ids.shape != q.shape[:-2] or position_ids.dtype not in (
+        torch.int32,
+        torch.int64,
+    ):
+        return False
     if _flatten_3d(q, k, position_ids) is None:
         return False
-    # If interleaved without 32-bit packing (e.g. FP32 or odd strides), the
-    # unpacked path requires power-of-2 HEAD_DIM for tl.split/tl.join.
     if rotary_interleaved and not _is_pow2(head_dim):
-        if not (_can_pack_16bit_as_i32(q) and _can_pack_16bit_as_i32(k)):
-            return False
+        return _can_pack_16bit_as_i32(q) and _can_pack_16bit_as_i32(k)
     return True
 
 
@@ -1118,83 +727,91 @@ def _run_unified_ascend(q, k, cos, sin, position_ids, rotary_interleaved, inplac
     n_tokens, num_q, head_dim = q3.shape
     num_k = k3.shape[1]
     half = head_dim // 2
-    pow2_d = _is_pow2(head_dim)
     half_pad = _pow2_ge(half)
-    mask_k = half_pad != half
 
-    if inplace:
-        oq3, ok3 = q3, k3
-    else:
-        oq3 = torch.empty((n_tokens, num_q, head_dim), dtype=q.dtype, device=q.device)
-        ok3 = torch.empty((n_tokens, num_k, head_dim), dtype=k.dtype, device=k.device)
-
-    use_tle = _HAS_TLE_DSA
+    oq3 = (
+        q3
+        if inplace
+        else torch.empty((n_tokens, num_q, head_dim), dtype=q.dtype, device=q.device)
+    )
+    ok3 = (
+        k3
+        if inplace
+        else torch.empty((n_tokens, num_k, head_dim), dtype=k.dtype, device=k.device)
+    )
     elem_bytes = q.element_size()
 
     if rotary_interleaved:
-        if (
-            _can_pack_16bit_as_i32(q3)
-            and _can_pack_16bit_as_i32(k3)
-            and _can_pack_16bit_as_i32(oq3)
-            and _can_pack_16bit_as_i32(ok3)
-        ):
+        if all(_can_pack_16bit_as_i32(t) for t in (q3, k3, oq3, ok3)):
             mode = (
                 _MODE_INT_PACKED_BF16
                 if q.dtype == torch.bfloat16
                 else _MODE_INT_PACKED_FP16
             )
-            q_arg = _view_as_packed_i32(q3)
-            k_arg = _view_as_packed_i32(k3)
-            oq_arg = _view_as_packed_i32(oq3)
-            ok_arg = _view_as_packed_i32(ok3)
+            q_arg, k_arg = _view_as_packed_i32(q3), _view_as_packed_i32(k3)
+            oq_arg, ok_arg = _view_as_packed_i32(oq3), _view_as_packed_i32(ok3)
             tile_bytes = _UB_TILE_BYTES
         else:
             mode = _MODE_INT_UNPACKED
             q_arg, k_arg, oq_arg, ok_arg = q3, k3, oq3, ok3
-            # tl.split/tl.join allocates additional UB temporaries.
             tile_bytes = _UB_TILE_BYTES // 2
     else:
         q_arg, k_arg, oq_arg, ok_arg = q3, k3, oq3, ok3
-        if use_tle and pow2_d and (half * elem_bytes) % _UB_ALIGN_BYTES == 0:
-            mode = _MODE_HALF_SLICE
-            tile_bytes = _UB_TILE_BYTES
-        else:
-            mode = _MODE_HALF_SPLIT
-            tile_bytes = _UB_TILE_BYTES
+        aligned_half = (half * elem_bytes) % _UB_ALIGN_BYTES == 0
+        mode = (
+            _MODE_HALF_SLICE
+            if (_is_pow2(head_dim) and aligned_half)
+            else _MODE_HALF_SPLIT
+        )
+        tile_bytes = _UB_TILE_BYTES
 
     cores = _get_vector_cores(q.device)
     tile_rows = max(1, tile_bytes // (head_dim * elem_bytes))
-
-    # Derive token-block size and head-tile size purely from UB row capacity
-    # and physical core parallelism.
     q_h_tile = min(_pow2_ge(num_q), max(1, tile_rows // 2))
     k_h_tile = min(_pow2_ge(num_k), max(1, tile_rows // 2))
-    max_h_tile = max(q_h_tile, k_h_tile)
-    bt_ub = max(1, tile_rows // max_h_tile)
-    bt_par = _pow2_le(max(1, n_tokens // (_TARGET_WAVES_PER_CORE * cores)))
-    block_t = min(bt_ub, bt_par)
+    bt_ub = max(1, tile_rows // max(q_h_tile, k_h_tile))
+    block_t = min(bt_ub, _pow2_le(max(1, n_tokens // (_TARGET_WAVES_PER_CORE * cores))))
+
+    strides = (
+        q_arg.stride(0),
+        q_arg.stride(1),
+        k_arg.stride(0),
+        k_arg.stride(1),
+        oq_arg.stride(0),
+        oq_arg.stride(1),
+        ok_arg.stride(0),
+        ok_arg.stride(1),
+        p1.stride(0) if p1 is not None else 0,
+        cos.stride(0),
+        sin.stride(0),
+        seq_len,
+        cos.shape[0],
+    )
+    common_kw = dict(
+        NUM_Q=num_q,
+        NUM_K=num_k,
+        HEAD_DIM=head_dim,
+        HALF_PAD=half_pad,
+        MODE=mode,
+        HAS_POS=(p1 is not None),
+        multibuffer=True,
+    )
 
     with torch_device_fn.device(q.device):
         if n_tokens < cores or block_t <= 1:
-            # Low-token / decode or very wide-row path: distribute
-            # (token, head_chunk) work items across vector cores.
             h_tile = min(
                 _pow2_ge(max(num_q, num_k)),
                 max(1, _DECODE_CHUNK_BYTES // (head_dim * elem_bytes)),
+                tile_rows,
             )
-            h_tile = min(h_tile, tile_rows)
-            # Keep tile height >= 2 when UB allows so 2D extract/split ops
-            # avoid degenerate 1-row reshapes on single-head inputs.
             if (
                 h_tile == 1
                 and tile_rows >= 2
-                and (mode == _MODE_HALF_SLICE or mode == _MODE_INT_UNPACKED)
+                and mode in (_MODE_HALF_SLICE, _MODE_INT_UNPACKED)
             ):
                 h_tile = 2
-            q_chunks = (num_q + h_tile - 1) // h_tile
-            k_chunks = (num_k + h_tile - 1) // h_tile
-            chunks_per_tok = q_chunks + k_chunks
-            total_work = n_tokens * chunks_per_tok
+            chunks = (num_q + h_tile - 1) // h_tile + (num_k + h_tile - 1) // h_tile
+            total_work = n_tokens * chunks
             grid_n = min(cores, total_work)
             work_per_core = (total_work + grid_n - 1) // grid_n
             _rope_decode_2d_kernel[(grid_n,)](
@@ -1205,34 +822,11 @@ def _run_unified_ascend(q, k, cos, sin, position_ids, rotary_interleaved, inplac
                 cos,
                 sin,
                 p1,
-                q_arg.stride(0),
-                q_arg.stride(1),
-                k_arg.stride(0),
-                k_arg.stride(1),
-                oq_arg.stride(0),
-                oq_arg.stride(1),
-                ok_arg.stride(0),
-                ok_arg.stride(1),
-                p1.stride(0) if p1 is not None else 0,
-                cos.stride(0),
-                sin.stride(0),
-                seq_len,
-                cos.shape[0],
+                *strides,
                 work_per_core,
                 total_work,
-                NUM_Q=num_q,
-                NUM_K=num_k,
-                HEAD_DIM=head_dim,
-                HALF=half,
-                HALF_PAD=half_pad,
                 H_TILE=h_tile,
-                Q_CHUNKS=q_chunks,
-                CHUNKS_PER_TOK=chunks_per_tok,
-                MODE=mode,
-                USE_PIPELINE=use_tle,
-                HAS_POS=(p1 is not None),
-                MASK_K=mask_k,
-                multibuffer=True,
+                **common_kw,
             )
         else:
             n_t_tiles = (n_tokens + block_t - 1) // block_t
@@ -1247,43 +841,17 @@ def _run_unified_ascend(q, k, cos, sin, position_ids, rotary_interleaved, inplac
                 sin,
                 p1,
                 n_tokens,
-                q_arg.stride(0),
-                q_arg.stride(1),
-                k_arg.stride(0),
-                k_arg.stride(1),
-                oq_arg.stride(0),
-                oq_arg.stride(1),
-                ok_arg.stride(0),
-                ok_arg.stride(1),
-                p1.stride(0) if p1 is not None else 0,
-                cos.stride(0),
-                sin.stride(0),
-                seq_len,
-                cos.shape[0],
+                *strides,
                 tiles_per_core,
                 n_t_tiles,
-                NUM_Q=num_q,
-                NUM_K=num_k,
-                HEAD_DIM=head_dim,
-                HALF=half,
-                HALF_PAD=half_pad,
                 BLOCK_T=block_t,
                 Q_H_TILE=q_h_tile,
                 K_H_TILE=k_h_tile,
-                MODE=mode,
-                USE_PIPELINE=use_tle,
-                HAS_POS=(p1 is not None),
-                Q_LIN_IN=(q_arg.stride(0) == num_q * q_arg.stride(1)),
-                Q_LIN_OUT=(oq_arg.stride(0) == num_q * oq_arg.stride(1)),
-                K_LIN_IN=(k_arg.stride(0) == num_k * k_arg.stride(1)),
-                K_LIN_OUT=(ok_arg.stride(0) == num_k * ok_arg.stride(1)),
-                MASK_K=mask_k,
-                multibuffer=True,
+                HAS_TAIL=(n_tokens % block_t != 0),
+                **common_kw,
             )
 
-    if inplace:
-        return q, k
-    return oq3.view(q_shape), ok3.view(k_shape)
+    return (q, k) if inplace else (oq3.view(q_shape), ok3.view(k_shape))
 
 
 def _eligible(q, k, cos, sin, position_ids, rotary_interleaved, inplace):
@@ -1326,6 +894,7 @@ def apply_rotary_pos_emb(
     rotary_interleaved: bool = False,
     inplace: bool = False,
 ):
+    logger.debug("GEMS_ASCEND APPLY_ROTARY_POS_EMB")
     if _eligible(q, k, cos, sin, position_ids, rotary_interleaved, inplace):
         return tensorview_call(
             "ROTARY_POS_EMBEDDING",
