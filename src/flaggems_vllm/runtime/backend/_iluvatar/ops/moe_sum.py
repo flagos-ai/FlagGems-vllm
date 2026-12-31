@@ -18,20 +18,27 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm import runtime
+from flaggems_vllm.ops.moe_sum import _check_moe_sum_inputs
+from flaggems_vllm.utils import libentry, libtuner
+from flaggems_vllm.utils.triton_version_utils import (
+    has_triton_tle,
+    supports_tle_primitives,
+)
+
 logger = logging.getLogger(__name__)
 
+_HAS_TLE = has_triton_tle(3, 6, 0) and supports_tle_primitives(("load",))
 
-@triton.autotune(
-    configs=[
-        triton.Config({"BLOCK_SIZE": 128}, num_warps=2, num_stages=3),
-        triton.Config({"BLOCK_SIZE": 256}, num_warps=4, num_stages=3),
-        triton.Config({"BLOCK_SIZE": 512}, num_warps=4, num_stages=2),
-        triton.Config({"BLOCK_SIZE": 512}, num_warps=8, num_stages=2),
-        triton.Config({"BLOCK_SIZE": 1024}, num_warps=8, num_stages=2),
-        triton.Config({"BLOCK_SIZE": 2048}, num_warps=8, num_stages=2),
-        triton.Config({"BLOCK_SIZE": 4096}, num_warps=8, num_stages=2),
-    ],
+if _HAS_TLE:
+    import triton.experimental.tle.language as tle
+
+
+@libentry()
+@libtuner(
+    configs=runtime.get_tuned_config("moe_sum_iluvatar_pair"),
     key=["hidden_size", "topk", "ELEM_SIZE"],
+    strategy=["default"] * 3,
 )
 @triton.jit
 def _iluvatar_moe_sum_pair_kernel(
@@ -85,18 +92,11 @@ def _iluvatar_moe_sum_pair_kernel(
     )
 
 
-@triton.autotune(
-    configs=[
-        triton.Config({"TOKENS": 8, "BLOCK_H": 128}, num_warps=4, num_stages=3),
-        triton.Config({"TOKENS": 4, "BLOCK_H": 256}, num_warps=4, num_stages=3),
-        triton.Config({"TOKENS": 8, "BLOCK_H": 256}, num_warps=8, num_stages=3),
-        triton.Config({"TOKENS": 2, "BLOCK_H": 256}, num_warps=8, num_stages=3),
-        triton.Config({"TOKENS": 2, "BLOCK_H": 512}, num_warps=8, num_stages=3),
-        triton.Config({"TOKENS": 1, "BLOCK_H": 1024}, num_warps=8, num_stages=3),
-        triton.Config({"TOKENS": 1, "BLOCK_H": 512}, num_warps=8, num_stages=3),
-        triton.Config({"TOKENS": 2, "BLOCK_H": 1024}, num_warps=16, num_stages=3),
-    ],
+@libentry()
+@libtuner(
+    configs=runtime.get_tuned_config("moe_sum_iluvatar_mt"),
     key=["hidden_size", "topk", "token_bucket", "ELEM_SIZE"],
+    strategy=["default"] * 4,
 )
 @triton.jit
 def _iluvatar_moe_sum_mt_kernel(
@@ -148,15 +148,204 @@ def _iluvatar_moe_sum_mt_kernel(
     tl.store(output_ptr_pos, acc.to(output_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.autotune(
-    configs=[
-        triton.Config({"BLOCK_SIZE": 128}, num_warps=2, num_stages=3),
-        triton.Config({"BLOCK_SIZE": 256}, num_warps=4, num_stages=3),
-        triton.Config({"BLOCK_SIZE": 512}, num_warps=8, num_stages=3),
-        triton.Config({"BLOCK_SIZE": 1024}, num_warps=8, num_stages=3),
-        triton.Config({"BLOCK_SIZE": 2048}, num_warps=8, num_stages=3),
-    ],
+if _HAS_TLE:
+
+    @libentry()
+    @libtuner(
+        configs=runtime.get_tuned_config("moe_sum_iluvatar_mt_tle"),
+        key=["hidden_size", "topk", "token_bucket", "ELEM_SIZE"],
+        strategy=["default"] * 4,
+    )
+    @triton.jit
+    def _iluvatar_moe_sum_mt_kernel_tle(
+        input_ptr,
+        output_ptr,
+        num_tokens,
+        hidden_size: tl.constexpr,
+        input_stride_token,
+        input_stride_topk,
+        output_stride_token,
+        token_bucket,
+        topk: tl.constexpr,
+        TOKENS: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+        ELEM_SIZE: tl.constexpr,
+    ):
+        block_idx = tl.program_id(0)
+        token_idx = tl.program_id(1)
+
+        token_offsets = (token_idx * TOKENS + tl.arange(0, TOKENS)).to(tl.int64)
+        hidden_offsets = block_idx * BLOCK_H + tl.arange(0, BLOCK_H)
+        hidden_offsets = tl.max_contiguous(
+            tl.multiple_of(hidden_offsets, BLOCK_H), BLOCK_H
+        )
+
+        token_mask = token_offsets < num_tokens
+        EVEN_H: tl.constexpr = hidden_size % BLOCK_H == 0
+        if EVEN_H:
+            mask = tl.broadcast_to(token_mask[:, None], (TOKENS, BLOCK_H))
+        else:
+            mask = token_mask[:, None] & (hidden_offsets[None, :] < hidden_size)
+
+        acc = tl.zeros((TOKENS, BLOCK_H), dtype=tl.float32)
+        input_base = (
+            input_ptr
+            + token_offsets[:, None] * input_stride_token
+            + hidden_offsets[None, :]
+        )
+
+        for expert_idx in tl.static_range(topk):
+            expert_data = tle.load(
+                input_base + expert_idx * input_stride_topk,
+                mask=mask,
+                other=0.0,
+                is_async=True,
+            )
+            acc += expert_data.to(tl.float32)
+
+        output_ptr_pos = (
+            output_ptr
+            + token_offsets[:, None] * output_stride_token
+            + hidden_offsets[None, :]
+        )
+        tl.store(output_ptr_pos, acc.to(output_ptr.dtype.element_ty), mask=mask)
+
+    @libentry()
+    @libtuner(
+        configs=runtime.get_tuned_config("moe_sum_iluvatar_pair_tle"),
+        key=["hidden_size", "topk", "ELEM_SIZE"],
+        strategy=["default"] * 3,
+    )
+    @triton.jit
+    def _iluvatar_moe_sum_pair_kernel_tle(
+        input_ptr,
+        output_ptr,
+        num_tokens,
+        topk: tl.constexpr,
+        hidden_size,
+        input_stride_token,
+        input_stride_topk,
+        output_stride_token,
+        BLOCK_SIZE: tl.constexpr,
+        ELEM_SIZE: tl.constexpr,
+    ):
+        token_idx = tl.program_id(0).to(tl.int64)
+        block_idx = tl.program_id(1)
+        hidden_start = block_idx * BLOCK_SIZE
+        hidden_offsets = hidden_start + tl.arange(0, BLOCK_SIZE)
+
+        hidden_offsets = tl.max_contiguous(
+            tl.multiple_of(hidden_offsets, BLOCK_SIZE), BLOCK_SIZE
+        )
+
+        hidden_mask = hidden_offsets < hidden_size
+        if token_idx >= num_tokens:
+            return
+        acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+        input_base = input_ptr + token_idx * input_stride_token
+
+        for expert_idx in tl.static_range(0, topk, 2):
+            expert_data0 = tle.load(
+                input_base + expert_idx * input_stride_topk + hidden_offsets,
+                mask=hidden_mask,
+                other=0.0,
+                is_async=True,
+            )
+            if expert_idx + 1 < topk:
+                expert_data1 = tle.load(
+                    input_base + (expert_idx + 1) * input_stride_topk + hidden_offsets,
+                    mask=hidden_mask,
+                    other=0.0,
+                    is_async=True,
+                )
+                acc += expert_data0.to(tl.float32) + expert_data1.to(tl.float32)
+            else:
+                acc += expert_data0.to(tl.float32)
+
+        output_ptr_pos = output_ptr + token_idx * output_stride_token + hidden_offsets
+        tl.store(
+            output_ptr_pos,
+            acc.to(output_ptr.dtype.element_ty),
+            mask=hidden_mask,
+        )
+
+    @libentry()
+    @libtuner(
+        configs=runtime.get_tuned_config("moe_sum_iluvatar_general_tle"),
+        key=["hidden_size", "topk", "ELEM_SIZE"],
+        strategy=["default"] * 3,
+    )
+    @triton.jit
+    def _iluvatar_moe_sum_general_kernel_tle(
+        input_ptr,
+        output_ptr,
+        num_tokens,
+        topk,
+        hidden_size,
+        input_stride_token,
+        input_stride_topk,
+        input_stride_hidden,
+        output_stride_token,
+        output_stride_hidden,
+        route_ids,
+        expert_map,
+        route_stride_token,
+        route_stride_topk,
+        NUM_EXPERTS: tl.constexpr,
+        MASKED: tl.constexpr,
+        HAS_EXPERT_MAP: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+        ELEM_SIZE: tl.constexpr,
+    ):
+        token_idx = tl.program_id(0).to(tl.int64)
+        block_idx = tl.program_id(1)
+        hidden_offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        hidden_mask = hidden_offsets < hidden_size
+        if token_idx >= num_tokens:
+            return
+        acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+        input_base = (
+            input_ptr
+            + token_idx * input_stride_token
+            + hidden_offsets * input_stride_hidden
+        )
+
+        for expert_idx in range(topk):
+            mask = hidden_mask
+            if MASKED:
+                route = tl.load(
+                    route_ids
+                    + token_idx * route_stride_token
+                    + expert_idx * route_stride_topk
+                )
+                valid = route >= 0
+                if HAS_EXPERT_MAP:
+                    valid &= route < NUM_EXPERTS
+                    local = tl.load(expert_map + route, mask=valid, other=-1)
+                    valid &= local >= 0
+                mask &= valid
+            expert_data = tle.load(
+                input_base + expert_idx * input_stride_topk,
+                mask=mask,
+                other=0.0,
+                is_async=True,
+            )
+            acc += expert_data.to(tl.float32)
+
+        tl.store(
+            output_ptr
+            + token_idx * output_stride_token
+            + hidden_offsets * output_stride_hidden,
+            acc.to(output_ptr.dtype.element_ty),
+            mask=hidden_mask,
+        )
+
+
+@libentry()
+@libtuner(
+    configs=runtime.get_tuned_config("moe_sum_iluvatar_general"),
     key=["hidden_size", "topk", "ELEM_SIZE"],
+    strategy=["default"] * 3,
 )
 @triton.jit
 def _iluvatar_moe_sum_general_kernel(
@@ -170,6 +359,13 @@ def _iluvatar_moe_sum_general_kernel(
     input_stride_hidden,
     output_stride_token,
     output_stride_hidden,
+    route_ids,
+    expert_map,
+    route_stride_token,
+    route_stride_topk,
+    NUM_EXPERTS: tl.constexpr,
+    MASKED: tl.constexpr,
+    HAS_EXPERT_MAP: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     ELEM_SIZE: tl.constexpr,
 ):
@@ -187,9 +383,22 @@ def _iluvatar_moe_sum_general_kernel(
     )
 
     for expert_idx in range(topk):
+        mask = hidden_mask
+        if MASKED:
+            route = tl.load(
+                route_ids
+                + token_idx * route_stride_token
+                + expert_idx * route_stride_topk
+            )
+            valid = route >= 0
+            if HAS_EXPERT_MAP:
+                valid &= route < NUM_EXPERTS
+                local = tl.load(expert_map + route, mask=valid, other=-1)
+                valid &= local >= 0
+            mask &= valid
         expert_data = tl.load(
             input_base + expert_idx * input_stride_topk,
-            mask=hidden_mask,
+            mask=mask,
             other=0.0,
         )
         acc += expert_data.to(tl.float32)
@@ -218,9 +427,29 @@ def _min_vec_elems(elem_size: int, vec_bytes: int = 16) -> int:
 def moe_sum(
     input: torch.Tensor,
     output: torch.Tensor,
+    topk_ids: torch.Tensor | None = None,
+    expert_map: torch.Tensor | None = None,
 ):
+    """Sum routed outputs, optionally excluding padding and nonlocal experts."""
     logger.debug("GEMS_ILUVATAR MOE SUM")
+    _check_moe_sum_inputs(input, output)
     num_tokens, topk, hidden_size = input.shape
+    if topk_ids is not None and (
+        topk_ids.shape != (num_tokens, topk)
+        or topk_ids.dtype not in (torch.int32, torch.int64)
+        or topk_ids.device != input.device
+    ):
+        raise ValueError("moe_sum requires one int32/int64 expert ID per routed slot")
+    if expert_map is not None and (
+        topk_ids is None
+        or expert_map.ndim != 1
+        or expert_map.dtype != torch.int32
+        or expert_map.device != input.device
+        or not expert_map.is_contiguous()
+    ):
+        raise ValueError("moe_sum requires a contiguous int32 expert map and topk_ids")
+    if num_tokens == 0 or hidden_size == 0:
+        return
 
     input_stride = input.stride()
     output_stride = output.stride()
@@ -229,12 +458,16 @@ def moe_sum(
     vec_ok = hidden_size % _min_vec_elems(elem_size, vec_bytes=16) == 0
     contiguous = input.is_contiguous() and output.is_contiguous()
 
-    if contiguous and topk <= 16 and num_tokens >= 128 and vec_ok:
+    if topk_ids is None and contiguous and topk <= 16 and num_tokens >= 128 and vec_ok:
         grid = lambda meta: (
             triton.cdiv(hidden_size, meta["BLOCK_H"]),
             triton.cdiv(num_tokens, meta["TOKENS"]),
         )
-        _iluvatar_moe_sum_mt_kernel[grid](
+        if _HAS_TLE:
+            mt_kernel = _iluvatar_moe_sum_mt_kernel_tle
+        else:
+            mt_kernel = _iluvatar_moe_sum_mt_kernel
+        mt_kernel[grid](
             input,
             output,
             num_tokens,
@@ -246,9 +479,13 @@ def moe_sum(
             topk,
             ELEM_SIZE=elem_size,
         )
-    elif contiguous and topk <= 16 and num_tokens < 128:
+    elif topk_ids is None and contiguous and topk <= 16 and num_tokens < 128:
         grid = lambda meta: (num_tokens, triton.cdiv(hidden_size, meta["BLOCK_SIZE"]))
-        _iluvatar_moe_sum_pair_kernel[grid](
+        if _HAS_TLE:
+            pair_kernel = _iluvatar_moe_sum_pair_kernel_tle
+        else:
+            pair_kernel = _iluvatar_moe_sum_pair_kernel
+        pair_kernel[grid](
             input,
             output,
             num_tokens,
@@ -260,8 +497,13 @@ def moe_sum(
             ELEM_SIZE=elem_size,
         )
     else:
+        # Masked routes or layouts outside the contiguous fast paths.
         grid = lambda meta: (num_tokens, triton.cdiv(hidden_size, meta["BLOCK_SIZE"]))
-        _iluvatar_moe_sum_general_kernel[grid](
+        if _HAS_TLE:
+            general_kernel = _iluvatar_moe_sum_general_kernel_tle
+        else:
+            general_kernel = _iluvatar_moe_sum_general_kernel
+        general_kernel[grid](
             input,
             output,
             num_tokens,
@@ -272,5 +514,12 @@ def moe_sum(
             input_stride[2],
             output_stride[0],
             output_stride[1],
+            topk_ids,
+            expert_map,
+            0 if topk_ids is None else topk_ids.stride(0),
+            0 if topk_ids is None else topk_ids.stride(1),
+            expert_map.numel() if expert_map is not None else 0,
+            topk_ids is not None,
+            expert_map is not None,
             ELEM_SIZE=elem_size,
         )
