@@ -262,13 +262,18 @@ def test_graph_updated_queries_lengths_and_output_storage(dtype):
         assert torch.isnan(storage[..., 128:]).all()
 
 
-def test_bad_arguments_rejected_before_vendor_call(monkeypatch):
-    module = importlib.import_module(
+@pytest.fixture
+def maca_adapter():
+    # Only instrument the native binding. Exercise all operations through public dispatch.
+    return importlib.import_module(  # noqa: flaggems_vllm_dispatch
         "flaggems_vllm.runtime.backend._metax.ops.paged_prefix_window_attention"
     )
+
+
+def test_bad_arguments_rejected_before_vendor_call(monkeypatch, maca_adapter):
     args, _, _, _ = make_case(prefixes=(273,))
     calls = []
-    monkeypatch.setattr(module, "_kv_api", lambda: calls.append(True))
+    monkeypatch.setattr(maca_adapter, "_kv_api", lambda: calls.append(True))
     with pytest.raises(ValueError, match="window_size"):
         flaggems_vllm.paged_prefix_window_attention(**{**args, "window_size": 0})
     with pytest.raises(ValueError, match="overlap"):
@@ -280,10 +285,7 @@ def test_bad_arguments_rejected_before_vendor_call(monkeypatch):
     assert not calls
 
 
-def test_execution_error_is_not_retried(monkeypatch):
-    module = importlib.import_module(
-        "flaggems_vllm.runtime.backend._metax.ops.paged_prefix_window_attention"
-    )
+def test_execution_error_is_not_retried(monkeypatch, maca_adapter):
     args, _, _, _ = make_case(prefixes=(273,))
     calls = []
 
@@ -291,21 +293,18 @@ def test_execution_error_is_not_retried(monkeypatch):
         calls.append(True)
         raise RuntimeError("vendor execution failed")
 
-    monkeypatch.setattr(module, "_kv_api", lambda: failing)
+    monkeypatch.setattr(maca_adapter, "_kv_api", lambda: failing)
     with pytest.raises(RuntimeError, match="vendor execution failed"):
         flaggems_vllm.paged_prefix_window_attention(**args)
     assert len(calls) == 1
 
 
-def test_empty_batch_does_not_call_vendor(monkeypatch):
-    module = importlib.import_module(
-        "flaggems_vllm.runtime.backend._metax.ops.paged_prefix_window_attention"
-    )
+def test_empty_batch_does_not_call_vendor(monkeypatch, maca_adapter):
 
     def forbidden():
         raise AssertionError("An empty batch must not load the vendor API")
 
-    monkeypatch.setattr(module, "_kv_api", forbidden)
+    monkeypatch.setattr(maca_adapter, "_kv_api", forbidden)
     q = torch.empty((0, 10, 128), device="cuda", dtype=torch.bfloat16)
     cache = torch.empty((0, 16, 10, 128), device="cuda", dtype=q.dtype)
     lengths = torch.empty((0,), device="cuda", dtype=torch.int32)
@@ -316,30 +315,24 @@ def test_empty_batch_does_not_call_vendor(monkeypatch):
     assert out.shape == q.shape
 
 
-def test_vendor_abi_checked_before_selection(monkeypatch):
-    module = importlib.import_module(
-        "flaggems_vllm.runtime.backend._metax.ops.paged_prefix_window_attention"
-    )
+def test_vendor_abi_checked_before_selection(monkeypatch, maca_adapter):
     interface = importlib.import_module("flash_attn.flash_attn_interface")
 
     def incompatible():
         raise AssertionError("An incompatible ABI must not execute")
 
-    module._kv_api.cache_clear()
+    maca_adapter._kv_api.cache_clear()
     with monkeypatch.context() as patch:
         patch.setattr(
             interface, "flash_attn_cuda", SimpleNamespace(fwd_kvcache=incompatible)
         )
-        assert not module.is_paged_prefix_window_attention_available()
+        assert not flaggems_vllm.is_paged_prefix_window_attention_available()
         with pytest.raises(RuntimeError, match="21 arguments"):
-            module._kv_api()
-    module._kv_api.cache_clear()
+            maca_adapter._kv_api()
+    maca_adapter._kv_api.cache_clear()
 
 
-def test_same_arity_wrong_slot_type_is_unavailable(monkeypatch):
-    module = importlib.import_module(
-        "flaggems_vllm.runtime.backend._metax.ops.paged_prefix_window_attention"
-    )
+def test_same_arity_wrong_slot_type_is_unavailable(monkeypatch, maca_adapter):
     interface = importlib.import_module("flash_attn.flash_attn_interface")
     original = interface.flash_attn_cuda.fwd_kvcache
 
@@ -350,11 +343,11 @@ def test_same_arity_wrong_slot_type_is_unavailable(monkeypatch):
         "arg12: torch.Tensor | None", "arg12: typing.SupportsFloat"
     )
     assert wrong_scale_slot.__doc__ != original.__doc__
-    module._kv_api.cache_clear()
+    maca_adapter._kv_api.cache_clear()
     with monkeypatch.context() as patch:
         patch.setattr(interface.flash_attn_cuda, "fwd_kvcache", wrong_scale_slot)
-        assert not module.is_paged_prefix_window_attention_available()
-    module._kv_api.cache_clear()
+        assert not flaggems_vllm.is_paged_prefix_window_attention_available()
+    maca_adapter._kv_api.cache_clear()
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -362,11 +355,8 @@ def test_same_arity_wrong_slot_type_is_unavailable(monkeypatch):
 @pytest.mark.parametrize("window", [1, 127, 128, 129, 257])
 @torch.inference_mode()
 def test_nondefault_scale_windows_empty_partitions_and_lse(
-    monkeypatch, dtype, scale, window
+    monkeypatch, maca_adapter, dtype, scale, window
 ):
-    module = importlib.import_module(
-        "flaggems_vllm.runtime.backend._metax.ops.paged_prefix_window_attention"
-    )
     args, logical, q_cpu, owner = make_case(
         dtype=dtype, prefixes=(0, 1, 73, 73), generated=128, holes=False
     )
@@ -379,7 +369,7 @@ def test_nondefault_scale_windows_empty_partitions_and_lse(
     # The merge supports an output whose last dimension is not contiguous.
     storage = torch.full((4, 10, 256), float("nan"), device="cuda", dtype=dtype)
     args["out"] = storage[..., ::2]
-    native = module._kv_api()
+    native = maca_adapter._kv_api()
     calls = []
 
     def capture(*values):
@@ -387,7 +377,7 @@ def test_nondefault_scale_windows_empty_partitions_and_lse(
         calls.append((values, result))
         return result
 
-    monkeypatch.setattr(module, "_kv_api", lambda: capture)
+    monkeypatch.setattr(maca_adapter, "_kv_api", lambda: capture)
     snapshots = {
         key: value.clone()
         for key, value in args.items()
@@ -452,10 +442,9 @@ def test_nondefault_scale_windows_empty_partitions_and_lse(
 
 
 def test_unsupported_vendor_rejected_before_optional_import(monkeypatch):
-    module = importlib.import_module("flaggems_vllm.ops.paged_prefix_window_attention")
-    monkeypatch.setattr(
-        module, "runtime", SimpleNamespace(device=SimpleNamespace(vendor_name="nvidia"))
-    )
-    assert not module.is_paged_prefix_window_attention_available()
+    monkeypatch.setattr(runtime, "device", SimpleNamespace(vendor_name="nvidia"))
+    assert not flaggems_vllm.is_paged_prefix_window_attention_available()
     with pytest.raises(NotImplementedError, match="MetaX"):
-        module.paged_prefix_window_attention(None, None, None, None, None, None, 128)
+        flaggems_vllm.paged_prefix_window_attention(
+            None, None, None, None, None, None, 128
+        )

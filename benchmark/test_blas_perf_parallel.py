@@ -1285,7 +1285,7 @@ def test_blas_benchmark(op_name, torch_op, input_fn, bench_cls):
 @pytest.mark.w8a8_block_matmul
 @pytest.mark.skipif(
     flaggems_vllm.vendor_name
-    not in ("thead", "metax", "hygon", "nvidia", "mthreads", "ascend"),
+    not in ("thead", "metax", "hygon", "nvidia", "mthreads", "ascend", "enflame"),
     reason="No W8A8 block matmul backend",
 )
 def test_perf_w8a8_block_matmul():
@@ -1296,7 +1296,7 @@ def test_perf_w8a8_block_matmul():
 
     torch_op = (
         torch_w8a8_block_matmul
-        if flaggems_vllm.vendor_name == "ascend"
+        if flaggems_vllm.vendor_name in ("ascend", "enflame")
         else vllm_w8a8_triton_block_scaled_mm
     )
     if torch_op is None:
@@ -1304,6 +1304,8 @@ def test_perf_w8a8_block_matmul():
 
     if flaggems_vllm.vendor_name in ("thead", "metax", "hygon", "ascend"):
         dtypes = [torch.int8]
+    elif flaggems_vllm.vendor_name == "enflame":
+        dtypes = [torch.float8_e4m3fn]
     else:
         if not consts.FP8_DTYPES:
             pytest.skip("W8A8 block matmul benchmark requires FP8 support")

@@ -14,7 +14,11 @@
 
 """Paged decode over a disjoint prefix and a causal sliding tail."""
 
+import logging
+
 from flaggems_vllm import runtime
+
+logger = logging.getLogger(__name__)
 
 
 def is_paged_prefix_window_attention_available():
@@ -59,6 +63,7 @@ def paged_prefix_window_attention(
     Two SDK attention passes allocate partition outputs/LSE before the merge;
     prefix_splits tunes only the prefix pass, while the window uses one split.
     """
+    logger.debug("GEMS PAGED_PREFIX_WINDOW_ATTENTION")
     if runtime.device.vendor_name != "metax":
         raise NotImplementedError("Paged prefix/window attention requires MetaX")
     from flaggems_vllm.runtime.backend._metax.ops.paged_prefix_window_attention import (

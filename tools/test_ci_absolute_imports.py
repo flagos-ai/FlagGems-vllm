@@ -32,6 +32,7 @@ CANONICAL_PACKAGE = "flaggems_vllm"
 def production_operator_files() -> list[Path]:
     """Return operator sources and the vendor packages that register them."""
     paths = set((PACKAGE_ROOT / "ops").rglob("*.py"))
+    paths.update((PACKAGE_ROOT / "models").rglob("*.py"))
     paths.add(PACKAGE_ROOT / "ops_moe_mxq.py")
     for vendor_root in BACKEND_ROOT.glob("_*"):
         if vendor_root.is_dir():

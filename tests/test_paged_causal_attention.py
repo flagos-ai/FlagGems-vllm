@@ -159,6 +159,14 @@ def test_graph_new_queries_lengths_and_pages(dtype):
         torch.testing.assert_close(args["out"].cpu(), expected, atol=0.003, rtol=0.02)
 
 
+@pytest.fixture
+def maca_adapter():
+    # Only instrument the native binding. Exercise all operations through public dispatch.
+    return importlib.import_module(  # noqa: flaggems_vllm_dispatch
+        "flaggems_vllm.runtime.backend._metax.ops.paged_causal_attention"
+    )
+
+
 @pytest.mark.parametrize(
     "bad",
     [
@@ -173,16 +181,13 @@ def test_graph_new_queries_lengths_and_pages(dtype):
         "grad",
     ],
 )
-def test_reject_before_native_call(monkeypatch, bad):
-    mod = importlib.import_module(
-        "flaggems_vllm.runtime.backend._metax.ops.paged_causal_attention"
-    )
+def test_reject_before_native_call(monkeypatch, maca_adapter, bad):
     args, _, _, _ = inputs()
 
     def forbidden():
         raise AssertionError("Native API was selected for invalid input")
 
-    monkeypatch.setattr(mod, "_varlen_api", forbidden)
+    monkeypatch.setattr(maca_adapter, "_varlen_api", forbidden)
     if bad == "dtype":
         for key in ["q", "k_cache", "v_cache"]:
             args[key] = args[key].float()
@@ -208,10 +213,7 @@ def test_reject_before_native_call(monkeypatch, bad):
         flaggems_vllm.paged_causal_attention(**args)
 
 
-def test_native_execution_failure_propagates(monkeypatch):
-    mod = importlib.import_module(
-        "flaggems_vllm.runtime.backend._metax.ops.paged_causal_attention"
-    )
+def test_native_execution_failure_propagates(monkeypatch, maca_adapter):
     args, _, _, _ = inputs()
     calls = []
 
@@ -219,18 +221,17 @@ def test_native_execution_failure_propagates(monkeypatch):
         calls.append(True)
         raise RuntimeError("test native failure")
 
-    monkeypatch.setattr(mod, "_varlen_api", lambda: fail)
+    monkeypatch.setattr(maca_adapter, "_varlen_api", lambda: fail)
     with pytest.raises(RuntimeError, match="test native failure"):
         flaggems_vllm.paged_causal_attention(**args)
     assert calls == [True]
 
 
-def test_empty_returns_output_without_native(monkeypatch):
-    mod = importlib.import_module(
-        "flaggems_vllm.runtime.backend._metax.ops.paged_causal_attention"
-    )
+def test_empty_returns_output_without_native(monkeypatch, maca_adapter):
     monkeypatch.setattr(
-        mod, "_varlen_api", lambda: pytest.fail("Empty batch called native API")
+        maca_adapter,
+        "_varlen_api",
+        lambda: pytest.fail("Empty batch called native API"),
     )
     q = torch.empty((0, 10, 128), device="cuda", dtype=torch.bfloat16)
     cache = torch.empty((0, 16, 10, 128), device="cuda", dtype=q.dtype)
@@ -256,24 +257,18 @@ def test_other_vendor_rejected_before_import(monkeypatch):
         flaggems_vllm.paged_causal_attention(None, None, None, None, None, None, 0, 0)
 
 
-def test_missing_native_abi_is_unavailable(monkeypatch):
+def test_missing_native_abi_is_unavailable(monkeypatch, maca_adapter):
     from flash_attn.flash_attn_interface import flash_attn_cuda
 
-    mod = importlib.import_module(
-        "flaggems_vllm.runtime.backend._metax.ops.paged_causal_attention"
-    )
-    mod._varlen_api.cache_clear()
+    maca_adapter._varlen_api.cache_clear()
     monkeypatch.setattr(flash_attn_cuda, "varlen_fwd", None)
-    assert not mod.is_paged_causal_attention_available()
-    mod._varlen_api.cache_clear()
+    assert not flaggems_vllm.is_paged_causal_attention_available()
+    maca_adapter._varlen_api.cache_clear()
 
 
-def test_same_arity_wrong_final_type_is_unavailable(monkeypatch):
+def test_same_arity_wrong_final_type_is_unavailable(monkeypatch, maca_adapter):
     from flash_attn.flash_attn_interface import flash_attn_cuda
 
-    mod = importlib.import_module(
-        "flaggems_vllm.runtime.backend._metax.ops.paged_causal_attention"
-    )
     original = flash_attn_cuda.varlen_fwd
 
     def wrong_rng_slot(*args):
@@ -283,20 +278,19 @@ def test_same_arity_wrong_final_type_is_unavailable(monkeypatch):
         "arg22: bool", "arg22: torch.Tensor | None"
     )
     assert wrong_rng_slot.__doc__ != original.__doc__
-    mod._varlen_api.cache_clear()
+    maca_adapter._varlen_api.cache_clear()
     with monkeypatch.context() as patch:
         patch.setattr(flash_attn_cuda, "varlen_fwd", wrong_rng_slot)
-        assert not mod.is_paged_causal_attention_available()
-    mod._varlen_api.cache_clear()
+        assert not flaggems_vllm.is_paged_causal_attention_available()
+    maca_adapter._varlen_api.cache_clear()
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("scale", [0.037, 0.31])
 @torch.inference_mode()
-def test_nondefault_scale_chunked_output_lse_and_readonly(monkeypatch, dtype, scale):
-    mod = importlib.import_module(
-        "flaggems_vllm.runtime.backend._metax.ops.paged_causal_attention"
-    )
+def test_nondefault_scale_chunked_output_lse_and_readonly(
+    monkeypatch, maca_adapter, dtype, scale
+):
     args, logical, q_cpu, queries = inputs(dtype)
     args["softmax_scale"] = scale
     before = {
@@ -305,7 +299,7 @@ def test_nondefault_scale_chunked_output_lse_and_readonly(monkeypatch, dtype, sc
     expected, expected_lse = reference(
         logical, q_cpu, queries, args["seq_lens"].cpu().tolist(), scale, return_lse=True
     )
-    native = mod._varlen_api()
+    native = maca_adapter._varlen_api()
     calls = []
 
     def capture(*values):
@@ -313,7 +307,7 @@ def test_nondefault_scale_chunked_output_lse_and_readonly(monkeypatch, dtype, sc
         calls.append((values, result[5].clone()))
         return result
 
-    monkeypatch.setattr(mod, "_varlen_api", lambda: capture)
+    monkeypatch.setattr(maca_adapter, "_varlen_api", lambda: capture)
     actual = flaggems_vllm.paged_causal_attention(**args)
     torch.testing.assert_close(actual.cpu(), expected, atol=0.003, rtol=0.02)
     assert len(calls) == 1

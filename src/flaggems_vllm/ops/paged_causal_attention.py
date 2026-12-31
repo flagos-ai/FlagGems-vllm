@@ -14,7 +14,11 @@
 
 """Variable-length causal attention over a read-only paged KV cache."""
 
+import logging
+
 from flaggems_vllm import runtime
+
+logger = logging.getLogger(__name__)
 
 
 def is_paged_causal_attention_available():
@@ -50,6 +54,7 @@ def paged_causal_attention(
     FP16/BF16, multiples-of-16 cache pages and unquantized attention without
     extra masks, biases, dropout or score caps.
     """
+    logger.debug("GEMS PAGED_CAUSAL_ATTENTION")
     if runtime.device.vendor_name != "metax":
         raise NotImplementedError("Paged causal attention requires MetaX")
     from flaggems_vllm.runtime.backend._metax.ops.paged_causal_attention import (

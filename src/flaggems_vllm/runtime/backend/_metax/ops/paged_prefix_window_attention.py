@@ -15,6 +15,7 @@
 """MACA KV-cache attention composition; metadata ownership stays with vLLM."""
 
 import functools
+import logging
 import math
 import re
 
@@ -24,6 +25,8 @@ import triton.language as tl
 
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import libentry
+
+logger = logging.getLogger(__name__)
 
 
 @functools.lru_cache(maxsize=1)
@@ -185,6 +188,7 @@ def paged_prefix_window_attention(
     out=None,
     prefix_splits=0,
 ):
+    logger.debug("GEMS_METAX PAGED_PREFIX_WINDOW_ATTENTION")
     _validate(
         q,
         k_cache,

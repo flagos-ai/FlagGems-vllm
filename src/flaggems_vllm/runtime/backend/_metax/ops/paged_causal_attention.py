@@ -15,12 +15,15 @@
 """Thin MACA variable-length paged causal attention adapter."""
 
 import functools
+import logging
 import math
 import re
 
 import torch
 
 from flaggems_vllm.runtime import torch_device_fn
+
+logger = logging.getLogger(__name__)
 
 
 @functools.lru_cache(maxsize=1)
@@ -136,6 +139,7 @@ def paged_causal_attention(
     *,
     out=None,
 ):
+    logger.debug("GEMS_METAX PAGED_CAUSAL_ATTENTION")
     _validate(
         q,
         k_cache,

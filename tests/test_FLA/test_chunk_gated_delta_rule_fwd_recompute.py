@@ -41,7 +41,12 @@ GDN_FUSED_FWD_TEST_SHAPES = [
 
 
 def _cuda_tle_available() -> bool:
-    return flaggems_vllm.device == "cuda" and has_triton_tle(3, 6, 0)
+    # Hygon exposes CUDA APIs but uses its own GDR implementation and tests.
+    return (
+        flaggems_vllm.vendor_name != "hygon"
+        and flaggems_vllm.device == "cuda"
+        and has_triton_tle(3, 6, 0)
+    )
 
 
 @contextmanager

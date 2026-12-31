@@ -44,7 +44,8 @@ def _language():
         (supports_sparse_mla_tle, "gpu.smem"),
     ],
 )
-def test_missing_used_api_rejects_tle_without_mutation(predicate, missing):
+def test_missing_used_api_rejects_tle_without_mutation(predicate, missing, monkeypatch):
+    _fake_tle(monkeypatch)
     language = _language()
     assert predicate(language)
     owner, _, attr = missing.rpartition(".")
@@ -61,11 +62,28 @@ def test_optional_language_absence(predicate):
 
 
 @pytest.mark.parametrize("attr", ["cumsum", "pipe"])
-def test_non_callable_api_rejects_only_its_consumer(attr):
+def test_non_callable_api_rejects_only_its_consumer(attr, monkeypatch):
+    _fake_tle(monkeypatch)
     language = _language()
     setattr(language, attr, object())
     assert supports_topk_tle(language) is (attr != "cumsum")
     assert supports_sparse_mla_tle(language) is (attr != "pipe")
+
+
+def test_sparse_mla_needs_backend_primitives(monkeypatch):
+    package = _fake_tle(monkeypatch)
+    primitives = {
+        "pipe",
+        "gpu.alloc",
+        "gpu.local_ptr",
+        "gpu.copy",
+        "gpu.warp_specialize",
+    }
+    package.is_tle_supported = primitives.issuperset
+    language = _language()
+    assert supports_sparse_mla_tle(language)
+    primitives.remove("gpu.warp_specialize")
+    assert not supports_sparse_mla_tle(language)
 
 
 @pytest.fixture(params=["prefill", "decode"])
@@ -205,6 +223,43 @@ def _fake_tle(monkeypatch, range_cls=None, supported=True):
     monkeypatch.setitem(sys.modules, package.__name__, package)
     monkeypatch.setitem(sys.modules, f"{package.__name__}.language", package.language)
     return package
+
+
+def test_lightning_tle_requires_support_query(monkeypatch):
+    utils = import_module("flaggems_vllm.utils.triton_version_utils")
+    monkeypatch.setattr(utils.triton, "__version__", "3.6.0")
+    package = _fake_tle(monkeypatch)
+    del package.is_tle_supported
+    package.language.gpu = _language().gpu
+    primitives = ("gpu.alloc", "gpu.local_ptr")
+    package.get_supported_primitives = lambda name: primitives
+    assert not utils.supports_tle_primitives(primitives, ("gpu.smem",))
+
+
+def test_lightning_tle_checks_primitives_and_layout_symbols(monkeypatch):
+    utils = import_module("flaggems_vllm.utils.triton_version_utils")
+    monkeypatch.setattr(utils.triton, "__version__", "3.6.0")
+    package = _fake_tle(monkeypatch)
+    package.language.gpu = _language().gpu
+    primitives = ("gpu.alloc", "gpu.local_ptr")
+
+    def supported():
+        return utils.supports_tle_primitives(primitives, ("gpu.smem",))
+
+    package.is_tle_supported = lambda names: names == primitives
+    assert supported()
+    package.is_tle_supported = lambda names: False
+    assert not supported()
+
+    def unavailable(names):
+        raise RuntimeError("TLE unavailable")
+
+    package.is_tle_supported = unavailable
+    assert not supported()
+
+    package.is_tle_supported = lambda names: True
+    del package.language.gpu.smem
+    assert not supported()
 
 
 class _RangeWithReorder:

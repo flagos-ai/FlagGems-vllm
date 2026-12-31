@@ -20,7 +20,8 @@ pytestmark = pytest.mark.cooperative_topk
 device = flaggems_vllm.device
 torch_device_fn = flaggems_vllm.runtime.torch_device_fn
 gpu = pytest.mark.skipif(
-    device not in ("cuda", "musa", "npu") or not torch_device_fn.is_available(),
+    (device not in ("cuda", "musa", "npu") and flaggems_vllm.vendor_name != "enflame")
+    or not torch_device_fn.is_available(),
     reason="CUDA, MUSA or NPU device required",
 )
 KS = [512, 1024, 2048]
@@ -683,9 +684,12 @@ def test_ascend_unsupported_width_preserves_output():
     + [(16384, 1024)],
 )
 def test_device_graph_replay_with_changed_values_and_lengths(width, k):
+    graph_names = {"cuda": "CUDAGraph", "musa": "MUSAGraph", "npu": "NPUGraph"}
+    if flaggems_vllm.vendor_name == "enflame":
+        graph_names["gcu"] = "GCUGraph"
     graph_type = getattr(
         torch_device_fn,
-        {"cuda": "CUDAGraph", "musa": "MUSAGraph", "npu": "NPUGraph"}[device],
+        graph_names[device],
         None,
     )
     if graph_type is None or not hasattr(torch_device_fn, "graph"):
@@ -777,7 +781,9 @@ def test_export_and_vendor_dispatch():
     assert callable(flaggems_vllm.ops.cooperative_topk)
     assert callable(flaggems_vllm.cooperative_topk)
     vendor = flaggems_vllm.vendor_name
-    if vendor in {"ascend", "hygon", "iluvatar", "metax", "mthreads", "thead"}:
+    if vendor in {"ascend", "hygon", "iluvatar", "metax", "mthreads", "thead"} or (
+        flaggems_vllm.vendor_name == "enflame"
+    ):
         vendor_ops = dict(flaggems_vllm.runtime.backend.get_ops(vendor))
         assert flaggems_vllm.cooperative_topk is vendor_ops["cooperative_topk"]
         assert flaggems_vllm.cooperative_topk is not flaggems_vllm.ops.cooperative_topk

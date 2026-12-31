@@ -58,9 +58,17 @@ class MegaMoETileConfig:
     block_r: int
     num_warps: int
 
+    def _input_tile_width(self, hidden_size: int) -> int:
+        """Keep 128-aligned model widths valid with the wider qA1 default."""
+        if self.block_q == 256 and hidden_size % 256 == 128:
+            return 128
+        if hidden_size % self.block_q:
+            raise ValueError("tile.block_q must divide hidden_size")
+        return self.block_q
+
 
 def default_tile_config(tokens_per_rank: int) -> MegaMoETileConfig:
-    """Return the measured four-bucket default for one rank's token count.
+    """Return the measured five-bucket default for one rank's token count.
 
     This helper is pure Python. It neither queries a device nor allocates a
     tensor, so callers may use it while constructing a reusable context.
@@ -71,8 +79,10 @@ def default_tile_config(tokens_per_rank: int) -> MegaMoETileConfig:
         return MegaMoETileConfig(32, 64, 128, 64, 32, 4)
     if tokens_per_rank <= 64:
         return MegaMoETileConfig(32, 128, 128, 64, 32, 4)
-    if tokens_per_rank <= 512:
+    if tokens_per_rank <= 256:
         return MegaMoETileConfig(32, 128, 128, 64, 32, 8)
+    if tokens_per_rank <= 512:
+        return MegaMoETileConfig(64, 128, 128, 256, 8, 8)
     if tokens_per_rank <= 16384:
         return MegaMoETileConfig(128, 128, 128, 64, 64, 8)
     raise ValueError("no measured default tile for tokens_per_rank > 16384")
@@ -86,7 +96,10 @@ class MegaMoEWeights:
     layouts are ``w1_*_t=[E_local,H,I]`` and ``w2_t=[E_local,I,H]``. The FP32
     per-output-channel scales are ``[E_local,I]``, ``[E_local,I]``, and
     ``[E_local,H]`` respectively. All tensors must be contiguous and already
-    reside on the input device.
+    reside on the input device. Alternatively, supply all three INT8 tensors
+    as [E_local, K // block_k, N, block_k]. Starting with [E_local,N,K],
+    split K into tiles, transpose the middle axes and materialize contiguous
+    storage once at model load. Scales are identical for both layouts.
     """
 
     w1_gate_t: torch.Tensor
@@ -176,6 +189,7 @@ class MegaMoEContext:
 
     epoch: int = 0
     lock: Any = field(default_factory=threading.Lock, repr=False, compare=False)
+    _launch_cache: Any = field(default=None, init=False, repr=False, compare=False)
     _poisoned: bool = field(default=False, init=False, repr=False, compare=False)
 
     def raise_if_sync_failed(self) -> None:
@@ -301,8 +315,6 @@ def _validate_static_contract(context: MegaMoEContext) -> None:
     intermediate = context.intermediate_size
     if hidden % 32 or intermediate % 32:
         raise ValueError("hidden_size and intermediate_size must be multiples of 32")
-    if hidden % context.tile.block_q:
-        raise ValueError("tile.block_q must divide hidden_size")
     if hidden % context.tile.block_k or intermediate % context.tile.block_k:
         raise ValueError("tile.block_k must divide both model dimensions")
     if intermediate % context.tile.block_n or hidden % context.tile.block_n:
@@ -315,21 +327,12 @@ def _validate_static_contract(context: MegaMoEContext) -> None:
         raise TypeError("context.lock must be a context-manager lock")
 
 
-def _validate_tensors(
-    input_int8: torch.Tensor,
-    input_scales: torch.Tensor,
-    topk_ids: torch.Tensor,
-    topk_weights: torch.Tensor,
-    weights: MegaMoEWeights,
-    context: MegaMoEContext,
-    output: torch.Tensor,
-) -> None:
-    if not isinstance(input_int8, torch.Tensor):
-        raise TypeError("input_int8 must be a torch.Tensor")
-    device = input_int8.device
+def _validate_buffers(weights, context, output):
+    if not isinstance(output, torch.Tensor):
+        raise TypeError("output must be a torch.Tensor")
+    device = output.device
     if device.type != "cuda":
         raise ValueError("all tensors must reside on a CUDA-alike Hygon device")
-
     tokens = context.tokens_per_rank
     hidden = context.hidden_size
     intermediate = context.intermediate_size
@@ -339,33 +342,35 @@ def _validate_tensors(
     total_routes = total_tokens * top_k
     n_intermediate_tiles = intermediate // context.tile.block_n
 
-    _require_tensor(input_int8, "input_int8", (tokens, hidden), torch.int8, device)
-    _require_tensor(input_scales, "input_scales", (tokens, 1), torch.float32, device)
-    _require_tensor(topk_ids, "topk_ids", (tokens, top_k), torch.int64, device)
-    _require_tensor(
-        topk_weights, "topk_weights", (tokens, top_k), torch.float32, device
-    )
     _require_tensor(output, "output", (tokens, hidden), torch.bfloat16, device)
 
     if not isinstance(weights, MegaMoEWeights):
         raise TypeError("weights must be MegaMoEWeights")
+    packed = isinstance(weights.w1_gate_t, torch.Tensor) and weights.w1_gate_t.ndim == 4
+
+    def weight_shape(k, n):
+        if packed:
+            bk = context.tile.block_k
+            return (experts_per_rank, k // bk, n, bk)
+        return (experts_per_rank, k, n)
+
     weight_specs = (
         (
             weights.w1_gate_t,
             "weights.w1_gate_t",
-            (experts_per_rank, hidden, intermediate),
+            weight_shape(hidden, intermediate),
             torch.int8,
         ),
         (
             weights.w1_up_t,
             "weights.w1_up_t",
-            (experts_per_rank, hidden, intermediate),
+            weight_shape(hidden, intermediate),
             torch.int8,
         ),
         (
             weights.w2_t,
             "weights.w2_t",
-            (experts_per_rank, intermediate, hidden),
+            weight_shape(intermediate, hidden),
             torch.int8,
         ),
         (
@@ -544,103 +549,139 @@ def megamoe_int8(
     timeout detection is required; all ranks should check at the same point.
     """
 
+    forward = prepare_megamoe_int8(weights, context, output)
+    return forward(input_int8, input_scales, topk_ids, topk_weights)
+
+
+def prepare_megamoe_int8(
+    weights: MegaMoEWeights, context: MegaMoEContext, output: torch.Tensor | None = None
+):
+    """Validate and bind model weights and caller-owned buffers once.
+
+    The returned callable takes (input_int8, input_scales, topk_ids, topk_weights).
+    It validates the four inputs on every call. Keep bound storage, tensor metadata,
+    peer mappings and tile configuration fixed for its lifetime. Rebind after any
+    change. Epoch advancement and failure state belong to the shared context.
+    As with megamoe_int8, all ranks must submit in lockstep on one stream.
+    """
     if not isinstance(context, MegaMoEContext):
         raise TypeError("context must be MegaMoEContext")
-    result = context.output if output is None else output
     _validate_static_contract(context)
-    _validate_tensors(
-        input_int8,
-        input_scales,
-        topk_ids,
-        topk_weights,
-        weights,
-        context,
+    result = context.output if output is None else output
+    _validate_buffers(weights, context, result)
+    device = result.device
+    tokens, hidden, top_k = context.tokens_per_rank, context.hidden_size, context.top_k
+    tile = context.tile
+    n_intermediate_tiles = context.intermediate_size // tile.block_n
+    n_hidden_tiles = context.hidden_size // tile.block_n
+    grid = (context.ncta, 1, 1)
+    fixed = (
+        weights.w1_gate_t,
+        weights.w1_up_t,
+        weights.w1_gate_scale,
+        weights.w1_up_scale,
+        weights.w2_t,
+        weights.w2_scale,
         result,
+        context.q_local,
+        context.qscale_local,
+        context.ids_local,
+        context.route_weights_local,
+        context.partials_local,
+        context.q_table,
+        context.qscale_table,
+        context.ids_table,
+        context.route_weights_table,
+        context.partials_table,
+        context.flag_table,
+        context.expert_counts,
+        context.expert_offsets,
+        context.expert_write,
+        context.expert_block_offsets,
+        context.route_queue,
+        context.gathered_q,
+        context.block_to_expert,
+        context.gathered_qscale,
+        context.queue_route_weight,
+        context.activation_tmp,
+        context.activation_amax,
+        context.q2,
+        context.q2_scale,
+        context.owner_accum,
+        context.phase_done,
+        context.phase_released,
+        context.rank_released,
+        context.sync_status,
     )
-    with context.lock:
-        if context._poisoned:
-            raise RuntimeError("MegaMoE context is poisoned and cannot be reused")
-        if context.epoch >= _MAX_SAFE_EPOCH:
-            raise RuntimeError("context epoch space is exhausted")
-        epoch = context.epoch + 1
-        context.epoch = epoch
+    constants = dict(
+        MY_PE=context.rank,
+        NPES=context.world_size,
+        NPES_POW2=_next_power_of_two(context.world_size),
+        NCTA=context.ncta,
+        NCTA_POW2=_next_power_of_two(context.ncta),
+        NTOK=context.tokens_per_rank,
+        TOPK=context.top_k,
+        TOPK_POW2=_next_power_of_two(context.top_k),
+        NEXP=context.num_experts,
+        EPR=context.num_experts // context.world_size,
+        HIDDEN=context.hidden_size,
+        INTER=context.intermediate_size,
+        BLOCK_Q=tile._input_tile_width(hidden),
+        BLOCK_R=tile.block_r,
+        BLOCK_M=tile.block_m,
+        BLOCK_N=tile.block_n,
+        BLOCK_K=tile.block_k,
+        NI=n_intermediate_tiles,
+        NH=n_hidden_tiles,
+        NI_POW2=_next_power_of_two(n_intermediate_tiles),
+        AGGREGATE_RETURN=False,
+        SYNC_MAX_SPINS=context.sync_max_spins,
+        PACKED_K=weights.w1_gate_t.ndim == 4,
+    )
+    # Triton 3.5's compiled launcher expects constexpr arguments in signature
+    # order too. Dtypes are fixed by validation. The JIT specializes by alignment
+    # but not by address, routing values or the runtime epoch.
+    meta = tuple(constants.values())
+    signature = (device, meta, tile.num_warps, tuple(t.data_ptr() % 16 for t in fixed))
 
-        tile = context.tile
-        n_intermediate_tiles = context.intermediate_size // tile.block_n
-        n_hidden_tiles = context.hidden_size // tile.block_n
-        try:
-            with torch.cuda.device(input_int8.device):
-                _kernel.hcu_megamoe[(context.ncta,)](
-                    input_int8,
-                    input_scales,
-                    topk_weights,
-                    topk_ids,
-                    weights.w1_gate_t,
-                    weights.w1_up_t,
-                    weights.w1_gate_scale,
-                    weights.w1_up_scale,
-                    weights.w2_t,
-                    weights.w2_scale,
-                    result,
-                    context.q_local,
-                    context.qscale_local,
-                    context.ids_local,
-                    context.route_weights_local,
-                    context.partials_local,
-                    context.q_table,
-                    context.qscale_table,
-                    context.ids_table,
-                    context.route_weights_table,
-                    context.partials_table,
-                    context.flag_table,
-                    context.expert_counts,
-                    context.expert_offsets,
-                    context.expert_write,
-                    context.expert_block_offsets,
-                    context.route_queue,
-                    context.gathered_q,
-                    context.block_to_expert,
-                    context.gathered_qscale,
-                    context.queue_route_weight,
-                    context.activation_tmp,
-                    context.activation_amax,
-                    context.q2,
-                    context.q2_scale,
-                    context.owner_accum,
-                    context.phase_done,
-                    context.phase_released,
-                    context.rank_released,
-                    context.sync_status,
-                    epoch,
-                    MY_PE=context.rank,
-                    NPES=context.world_size,
-                    NPES_POW2=_next_power_of_two(context.world_size),
-                    NCTA=context.ncta,
-                    NCTA_POW2=_next_power_of_two(context.ncta),
-                    NTOK=context.tokens_per_rank,
-                    TOPK=context.top_k,
-                    TOPK_POW2=_next_power_of_two(context.top_k),
-                    NEXP=context.num_experts,
-                    EPR=context.num_experts // context.world_size,
-                    HIDDEN=context.hidden_size,
-                    INTER=context.intermediate_size,
-                    BLOCK_Q=tile.block_q,
-                    BLOCK_R=tile.block_r,
-                    BLOCK_M=tile.block_m,
-                    BLOCK_N=tile.block_n,
-                    BLOCK_K=tile.block_k,
-                    NI=n_intermediate_tiles,
-                    NH=n_hidden_tiles,
-                    NI_POW2=_next_power_of_two(n_intermediate_tiles),
-                    AGGREGATE_RETURN=False,
-                    SYNC_MAX_SPINS=context.sync_max_spins,
-                    num_warps=tile.num_warps,
-                    launch_cooperative_grid=True,
-                )
-        except Exception:
-            context._poisoned = True
-            raise
-    return result
+    def forward(input_int8, input_scales, topk_ids, topk_weights):
+        _require_tensor(input_int8, "input_int8", (tokens, hidden), torch.int8, device)
+        _require_tensor(
+            input_scales, "input_scales", (tokens, 1), torch.float32, device
+        )
+        _require_tensor(topk_ids, "topk_ids", (tokens, top_k), torch.int64, device)
+        _require_tensor(
+            topk_weights, "topk_weights", (tokens, top_k), torch.float32, device
+        )
+        dynamic = (input_int8, input_scales, topk_weights, topk_ids)
+        key = (signature, tuple(t.data_ptr() % 16 for t in dynamic))
+        with context.lock:
+            if context._poisoned:
+                raise RuntimeError("MegaMoE context is poisoned and cannot be reused")
+            if context.epoch >= _MAX_SAFE_EPOCH:
+                raise RuntimeError("context epoch space is exhausted")
+            context.epoch += 1
+            try:
+                with torch.cuda.device(device):
+                    cached = context._launch_cache
+                    if cached is not None and cached[0] == key:
+                        cached[1](*dynamic, *fixed, context.epoch, *meta)
+                    else:
+                        compiled = _kernel.hcu_megamoe[grid](
+                            *dynamic,
+                            *fixed,
+                            context.epoch,
+                            **constants,
+                            num_warps=tile.num_warps,
+                            launch_cooperative_grid=True,
+                        )
+                        context._launch_cache = (key, compiled[grid])
+            except Exception:
+                context._poisoned = True
+                raise
+        return result
+
+    return forward
 
 
 __all__ = [
@@ -649,4 +690,5 @@ __all__ = [
     "MegaMoEWeights",
     "default_tile_config",
     "megamoe_int8",
+    "prepare_megamoe_int8",
 ]

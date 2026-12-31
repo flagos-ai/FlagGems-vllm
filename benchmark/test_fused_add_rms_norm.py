@@ -24,11 +24,10 @@ from . import base, consts
 
 VENDOR = flaggems_vllm.vendor_name
 
-# NVIDIA, Hygon, and T-Head expose fused_add_rms_norm through
-# vLLM custom ops.
+# NVIDIA exposes fused_add_rms_norm through vLLM custom ops.
+# Hygon uses the vLLM-HCU DAS custom op; T-Head uses vllm_sail's torch.ops._C op.
 VLLM_NATIVE_VENDORS = {
     "nvidia",
-    "thead",
 }
 
 
@@ -79,6 +78,11 @@ iluvatar_fused_add_rms_norm_perf = None
 try:
     if VENDOR in VLLM_NATIVE_VENDORS:
         from vllm import _custom_ops as vendor_ops
+
+    elif VENDOR == "thead":
+        # Importing vllm loads the vllm_sail PPU plugin, which registers
+        # torch.ops._C.fused_add_rms_norm.
+        import vllm._custom_ops  # noqa: F401
 
     elif VENDOR == "hygon":
         # Importing hcu_vllm_das.rms_norm registers
@@ -207,7 +211,7 @@ def _torch_reference_op(x, residual, layer_shape, weight, eps):
 def _vllm_native_op(x, residual, layer_shape, weight, eps):
     """vLLM native fused_add_rms_norm baseline.
 
-    Used by NVIDIA and T-Head.
+    Used by NVIDIA.
     """
     del layer_shape
 
@@ -296,6 +300,21 @@ def _iluvatar_vllm_op(x, residual, layer_shape, weight, eps):
     return x
 
 
+def _thead_native_usable():
+    """True only if vllm_sail registers torch.ops._C.fused_add_rms_norm."""
+    try:
+        import vllm._custom_ops  # noqa: F401
+
+        op = getattr(torch.ops._C, "fused_add_rms_norm", None)
+    except Exception as exc:
+        warnings.warn(
+            f"vLLM T-Head fused_add_rms_norm unavailable: "
+            f"{type(exc).__name__}: {exc}"
+        )
+        return False
+    return callable(op)
+
+
 def _hcu_native_usable():
     """True only if hcu_vllm_das registers its fused_add_rms_norm custom op."""
     try:
@@ -309,6 +328,20 @@ def _hcu_native_usable():
         )
         return False
     return callable(op)
+
+
+def _thead_vllm_op(x, residual, layer_shape, weight, eps):
+    """vLLM-Sail (T-Head PPU) fused_add_rms_norm baseline."""
+    del layer_shape
+
+    torch.ops._C.fused_add_rms_norm(
+        x,
+        residual,
+        weight,
+        eps,
+    )
+    # The PPU kernel updates x/residual in-place.
+    return x
 
 
 def _hygon_vllm_op(x, residual, layer_shape, weight, eps):
@@ -333,6 +366,11 @@ def _get_baseline_op():
     the benchmark runs FlagGems-only (`N/A` baseline columns) and the
     "vs Base" comparison still works via --base-data.
     """
+    if VENDOR == "thead":
+        if _thead_native_usable():
+            return _thead_vllm_op
+        return None
+
     if VENDOR == "hygon":
         if _hcu_native_usable():
             return _hygon_vllm_op
@@ -376,7 +414,7 @@ class FusedAddRmsNormBenchmark(base.GenericBenchmarkExcluse1D):
         vLLM-HCU (hcu_vllm_das) vs FlagGems-vllm
 
     T-Head:
-        vLLM native PPU kernel vs FlagGems-vllm
+        vLLM-Sail native PPU kernel vs FlagGems-vllm
 
     MThreads:
         vLLM-MUSA vs FlagGems-vllm

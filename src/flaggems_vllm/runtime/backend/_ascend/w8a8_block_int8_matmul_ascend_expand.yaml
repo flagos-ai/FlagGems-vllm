@@ -99,3 +99,61 @@ w8a8_block_int8_splitk:
       K: default
       GROUP_N: default
       GROUP_K: default
+
+w8a8_block_int8_pipeline:
+  - config: null
+    param_map:
+      META:
+        BM: bm
+        BN: bn
+        GG: gg
+        VR: vr
+      num_stages: stages
+      num_warps: warps
+    bm: [32, 64, 128]
+    bn: [32, 64, 128]
+    gg: [1, 2, 4, 8]
+    vr: [2, 4, 8, 16]
+    stages: [1]
+    warps: [4]
+  - strategy:
+      MR: default
+      NR: default
+      K: default
+      SCALE_MAJOR: default
+      DIRECT_A: default
+      DIRECT_B: default
+
+w8a8_block_int8_group_reduce:
+  - config: null
+    param_map:
+      META:
+        VR: vr
+        VC: vc
+        GROUP_CHUNK: group_chunk
+      num_stages: stages
+      num_warps: warps
+    vr: [1, 2, 4, 8, 16, 32]
+    vc: [16, 32, 64, 128]
+    group_chunk: [0, 4, 8, 16, 32]
+    stages: [1]
+    warps: [4]
+  - strategy:
+      M: default
+      N: default
+      G: default
+      BM: default
+      BN: default
+      RG: default
+
+w8a8_block_int8_stream:
+  - config: null
+    param_map:
+      META: {BM: bm, BN: bn, VR: vr}
+      num_stages: stages
+      num_warps: warps
+    bm: [32, 64, 128]
+    bn: [64, 128]
+    vr: [1, 2, 4, 8, 16, 32, 64]
+    stages: [1]
+    warps: [4]
