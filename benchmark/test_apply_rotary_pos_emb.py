@@ -12,128 +12,144 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Optional
+"""Compare in-place RoPE to a local native kernel or a collected NV baseline."""
+
+import math
+import statistics
+import time
 
 import pytest
 import torch
 
 import flaggems_vllm
+from baseline import apply_rotary_pos_emb as rope
 
 from . import base, consts
+from .conftest import Config, update_result
+from .utils import TIMED_CALLS, WARMUP_CALLS, event_samples
 
 
-class RopeBenchmark(base.GenericBenchmark):
-    def set_more_shapes(self):
-        # self.shapes is a list of tuples, each containing three elements:
-        # (batch, num_heads, seq_len, head_size).
-        return []
+class RopeBenchmark(base.Benchmark):
+    DEFAULT_SHAPE_FILES = str(rope.SHAPE_FILE)
+    DEFAULT_SHAPE_DESC = "seq_len"
+    is_neox = True
+
+    def __init__(self):
+        super().__init__(
+            rope.OP_NAME,
+            rope.native(flaggems_vllm.vendor_name, is_neox=self.is_neox),
+            dtypes=rope.dtypes_for({"is_neox": self.is_neox}),
+            gems_op=flaggems_vllm.apply_rotary_pos_emb,
+            is_inplace=True,
+        )
+        # Both the native and Gems kernels promote rotary pairs to float.
+        self.scaling_dtype = torch.float32
+        self._native = self.torch_op
+        if self.torch_op is None:
+            print(f"RoPE native baseline unavailable: {rope.NATIVE_UNAVAILABLE_REASON}")
+        else:
+            print(f"RoPE live baseline (Torch Latency column): {self.torch_op}")
+
+    def init_user_config(self):
+        super().init_user_config()
+        if self.mode == consts.BenchMode.CUDAGRAPH:
+            pytest.skip("RoPE needs a fresh Q/K reset outside every measured call")
+
+    def get_input_iter(self, dtype):
+        # A vendor rejection of one dtype must not disable later dtypes.
+        self.torch_op = self._native
+        for (n,) in self.shapes:
+            binding = {"length": n, "is_neox": self.is_neox}
+            args, _ = rope.build_inputs(binding, dtype, self.device)
+            yield args
+
+    def record_shapes(self, positions, q, k, head_size, cache, is_neox):
+        # The first tensor is the collector key. Positions alone are ambiguous.
+        return super().record_shapes(q, k, positions, head_size, cache, is_neox)
+
+    def get_baseline_scaling_factor(self, record, dtype):
+        if self.mode != consts.BenchMode.KERNEL:
+            raise ValueError("The collected RoPE baseline requires --mode kernel")
+        factor = super().get_baseline_scaling_factor(record, dtype)
+        if flaggems_vllm.vendor_name != "nvidia" and (
+            factor is None or not math.isfinite(factor) or factor <= 0
+        ):
+            raise ValueError(
+                "RoPE comparison requires a valid NVIDIA bottleneck scaling factor"
+            )
+        return factor
+
+    def record_result(self, data):
+        update_result(self.op_name, data, merge_by_dtype=True)
+
+    def get_latency(self, op, positions, q, k, head_size, cache, is_neox):
+        # Prepare metadata-only views before either timer starts.
+        if op is self.gems_op:
+            cos, sin = cache.chunk(2, dim=-1)
+            args = (q, k, cos, sin, positions, not is_neox, True)
+        elif flaggems_vllm.vendor_name == "ascend":
+            # The NPU op takes contiguous [tokens, hidden] inputs.
+            tokens = positions.numel()
+            args = (
+                positions.view(-1),
+                q.view(tokens, -1),
+                k.view(tokens, -1),
+                head_size,
+                cache,
+                is_neox,
+            )
+        else:
+            args = (positions, q, k, head_size, cache, is_neox)
+
+        # Restore the original views, never replace them with contiguous clones.
+        saved_q, saved_k = q.clone(), k.clone()
+
+        def reset():
+            q.copy_(saved_q)
+            k.copy_(saved_k)
+
+        device = base.torch_device_fn
+        if self.mode == consts.BenchMode.KERNEL:
+            return statistics.mean(event_samples(lambda: op(*args), device, reset))
+
+        # Keep live operator/wrapper measurements separate from kernel timing.
+        samples = []
+        try:
+            for i in range(WARMUP_CALLS + TIMED_CALLS):
+                reset()
+                device.synchronize()
+                start = time.perf_counter()
+                op(*args)
+                if self.mode == consts.BenchMode.OPERATOR:
+                    device.synchronize()
+                elapsed = time.perf_counter() - start
+                if i >= WARMUP_CALLS:
+                    samples.append(elapsed * 1000)
+        finally:
+            reset()
+            device.synchronize()
+        return statistics.mean(samples)
 
 
-def get_rope_cos_sin(max_seq_len, dim, dtype, base=10000, device=flaggems_vllm.device):
-    inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2).float().to(device) / dim))
-    t = torch.arange(max_seq_len, device=device, dtype=inv_freq.dtype)
-    freqs = torch.outer(t, inv_freq)
-    cos = freqs.cos().to(dtype)
-    sin = freqs.sin().to(dtype)
-    return cos, sin
+class InterleavedViewsBenchmark(RopeBenchmark):
+    DEFAULT_SHAPE_DESC = "tokens"
+    is_neox = False
 
+    def set_dtypes(self, user_desired_dtypes):
+        # A mixed --dtypes filter can also include the NeoX-only dtypes.
+        super().set_dtypes([torch.bfloat16])
 
-def rope_input_fn(shape, dtype, device):
-    batch_size = 4
-    q_heads = 8
-    k_heads = 1
-    head_dim = 64
-
-    seq_len = shape[0]
-    q = torch.randn(
-        (batch_size, seq_len, q_heads, head_dim), dtype=dtype, device=device
-    )
-    k = torch.randn(
-        (batch_size, seq_len, k_heads, head_dim), dtype=dtype, device=device
-    )
-    cos, sin = get_rope_cos_sin(seq_len, head_dim, dtype, device=device)
-    yield q, k, cos, sin
-
-
-# Copied from transformers.models.llama.modeling_llama.rotate_half
-# https://github.com/huggingface/transformers/blob/main/src/transformers/models/llama/modeling_llama.py
-def rotate_fn(x):
-    """Rotates half the hidden dims of the input."""
-    x1 = x[..., : x.shape[-1] // 2]
-    x2 = x[..., x.shape[-1] // 2 :]
-    return torch.cat((-x2, x1), dim=-1)
-
-
-def torch_apply_rotary_pos_emb(
-    q,
-    k,
-    cos,
-    sin,
-    position_ids: Optional[torch.Tensor] = None,
-    rotary_interleaved: bool = False,
-):
-    q = q.float()
-    k = k.float()
-    cos = cos[None, : q.size(-3), None, :]
-    sin = sin[None, : q.size(-3), None, :]
-    cos = torch.repeat_interleave(cos, 2, dim=-1)  # [bs, seq_len, 1, dim]
-    sin = torch.repeat_interleave(sin, 2, dim=-1)  # [bs, seq_len, 1, dim]
-
-    q_embed = (q * cos) + (rotate_fn(q) * sin)
-    k_embed = (k * cos) + (rotate_fn(k) * sin)
-
-    return q_embed, k_embed
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(n,) for n in rope.VIEW_TOKENS]
 
 
 @pytest.mark.apply_rotary_pos_emb
 def test_apply_rotary_pos_emb():
-    bench = RopeBenchmark(
-        input_fn=rope_input_fn,
-        op_name="apply_rotary_pos_emb",
-        torch_op=torch_apply_rotary_pos_emb,
-        gems_op=flaggems_vllm.apply_rotary_pos_emb,
-        dtypes=consts.FLOAT_DTYPES,
-    )
-    bench.run()
-
-
-class InterleavedViewsBenchmark(RopeBenchmark):
-    def set_shapes(self, shape_file_path=None):
-        self.shapes = [(n,) for n in (1, 8, 16, 32, 64, 128, 256, 257, 2048, 8192)]
-
-
-def interleaved_inputs(shape, dtype, device):
-    n = shape[0]
-    q = torch.randn((n, 16, 192), device=device, dtype=dtype)[..., 128:]
-    k = torch.randn((n, 1344), device=device, dtype=dtype)[:, -64:].unsqueeze(1)
-    table = torch.rand((8192, 64), device=device, dtype=dtype)
-    cos, sin = table.chunk(2, dim=1)
-    positions = torch.arange(n, device=device, dtype=torch.int64)
-    yield q, k, cos, sin, positions, True
-
-
-def torch_interleaved(q, k, cos, sin, position_ids, rotary_interleaved):
-    c = cos[position_ids].float().unsqueeze(1)
-    s = sin[position_ids].float().unsqueeze(1)
-
-    def rotate(x):
-        even, odd = x.float().unflatten(-1, (-1, 2)).unbind(-1)
-        return (
-            torch.stack((even * c - odd * s, odd * c + even * s), -1)
-            .flatten(-2)
-            .to(x.dtype)
-        )
-
-    return rotate(q), rotate(k)
+    RopeBenchmark().run()
 
 
 @pytest.mark.apply_rotary_pos_emb
 def test_apply_rotary_pos_emb_interleaved_views():
-    bench = InterleavedViewsBenchmark(
-        input_fn=interleaved_inputs,
-        op_name="apply_rotary_pos_emb",
-        torch_op=torch_interleaved,
-        gems_op=flaggems_vllm.apply_rotary_pos_emb,
-        dtypes=[torch.bfloat16],
-    )
-    bench.run()
+    if Config.user_desired_dtypes and torch.bfloat16 not in Config.user_desired_dtypes:
+        pytest.skip("The interleaved projection views use BF16 only")
+    InterleavedViewsBenchmark().run()
