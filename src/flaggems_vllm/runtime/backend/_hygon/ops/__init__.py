@@ -48,6 +48,14 @@ from flaggems_vllm.runtime.backend._hygon.ops.chunk_gla_fwd_o_gk import (
 from flaggems_vllm.runtime.backend._hygon.ops.compress_norm_mrope import (  # noqa: F401
     qwen4_compress_norm_mrope_store_groups,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.compressor import (
+    compress_norm_rope_store_bf16,
+    compress_norm_rope_store_triton,
+    compress_norm_rope_store_two_stage_triton,
+    deepseek_v4_compressor,
+    hcu_linear_bf16_fp32,
+    save_partial_states,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.compute_slot_mappings import (
     compute_slot_mappings,
 )
@@ -268,12 +276,16 @@ __all__ = [
     "chunk_gated_delta_rule_w8a16_int8",
     "chunk_gla_fwd_o_gk",
     "chunk_kda_fwd_intra_token_parallel",
+    "compress_norm_rope_store_bf16",
+    "compress_norm_rope_store_triton",
+    "compress_norm_rope_store_two_stage_triton",
     "compute_slot_mappings",
     "compute_topk_scores",
     "cooperative_topk",
     "create_mega_mhc_workspace",
     "create_megagate_context",
     "deep_gemm_fp8_o_proj",
+    "deepseek_v4_compressor",
     "dsv41_o_proj",
     "flash_mla",
     "flash_mla_sparse_fwd",
@@ -314,6 +326,7 @@ __all__ = [
     "hc_combine_norm",
     "hc_gate_mix",
     "hc_silu",
+    "hcu_linear_bf16_fp32",
     "ihc_pre",
     "indexer_epilogue",
     "indexer_gemm_score",
@@ -359,6 +372,7 @@ __all__ = [
     "qwen4_qsa_mqa_paged_dot",
     "qwen4_store_qsa_kv_rows",
     "run_kda_projection_overlap",
+    "save_partial_states",
     "scaled_int8_quant",
     "scatter_conv_state",
     "scatter_kda_state",

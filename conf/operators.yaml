@@ -553,22 +553,26 @@ ops:
   stages:
   - beta: '0.2'
 - id: compressor
-  description: 'Compressor operator of the Ascend sparse-attention indexer: projects
-    the
-
-    input with the kv/gate weights, writes kv/score states into the state
-
-    cache, then applies APE, softmax-weighted reduction, RMSNorm and RoPE
-
-    over complete compression groups through dedicated prefill and decode
-
-    paths.
+  description: 'Compressor operator for DeepSeek-V4 sparse/compressed attention:
+    on Ascend aligned with _C_ascend.compressor (AIC projection, AIV paged cache
+    update, AIV online softmax + RMSNorm + RoPE); on Hygon DCU aligned with
+    vLLM / vllm-plugin-das (hcu_linear_bf16_fp32, save_partial_states,
+    compress_norm_rope_store_triton, compress_norm_rope_store_two_stage_triton,
+    compress_norm_rope_store_bf16, and fused deepseek_v4_compressor across
+    Plain BF16, Sparse FP8 UE8M0, Indexer FP8, and Indexer MXFP4).
 
     '
   for:
   - _C_ascend.compressor
+  - vllm.models.deepseek_v4.compressor.DeepseekCompressor
+  - vllm.models.deepseek_v4.common.ops.save_partial_states.save_partial_states
+  - vllm.models.deepseek_v4.common.ops.fused_compress_quant_cache.compress_norm_rope_store_triton
+  - vllm.models.deepseek_v4.common.ops.fused_compress_quant_cache.compress_norm_rope_store_two_stage_triton
+  - vllm_hcu.v1.attention.ops.deepseek_v4_bf16_compressor.compress_norm_rope_store_bf16
+  - torch.ops.vllm.hcu_linear_bf16_fp32
   labels:
   - fused
+  - TLE
   - vLLM
   - Attention
   kind:
