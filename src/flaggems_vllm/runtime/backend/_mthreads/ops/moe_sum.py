@@ -20,8 +20,25 @@ import triton.language as tl
 
 from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry, libtuner
+from flaggems_vllm.utils.triton_version_utils import (
+    has_triton_tle,
+    supports_tle_primitives,
+)
 
 logger = logging.getLogger(__name__)
+
+_HAS_TLE = has_triton_tle(3, 6, 0) and supports_tle_primitives(("load",))
+
+if _HAS_TLE:
+    import triton.experimental.tle.language as tle
+
+
+@triton.jit
+def _moe_sum_load(ptrs, mask, USE_TLE: tl.constexpr):
+    if USE_TLE:
+        return tle.load(ptrs, mask=mask, other=0.0, is_async=True)
+    else:
+        return tl.load(ptrs, mask=mask, other=0.0)
 
 
 @libentry()
@@ -43,6 +60,7 @@ def _mthreads_moe_sum_pair_kernel(
     APPLY_ROUTER_WEIGHT: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     ELEM_SIZE: tl.constexpr,
+    USE_TLE: tl.constexpr,
 ):
     token_idx = tl.program_id(0).to(tl.int64)
     block_idx = tl.program_id(1)
@@ -60,19 +78,19 @@ def _mthreads_moe_sum_pair_kernel(
     input_base = input_ptr + token_idx * input_stride_token
 
     for i in tl.static_range(0, topk, 2):
-        x0 = tl.load(
+        x0 = _moe_sum_load(
             input_base + i * input_stride_topk + hidden_offsets,
-            mask=hidden_mask,
-            other=0.0,
+            hidden_mask,
+            USE_TLE,
         )
         if APPLY_ROUTER_WEIGHT:
             w0 = tl.load(router_weights_ptr + token_idx * topk + i)
             x0 = x0.to(tl.float32) * w0.to(tl.float32)
         if i + 1 < topk:
-            x1 = tl.load(
+            x1 = _moe_sum_load(
                 input_base + (i + 1) * input_stride_topk + hidden_offsets,
-                mask=hidden_mask,
-                other=0.0,
+                hidden_mask,
+                USE_TLE,
             )
             if APPLY_ROUTER_WEIGHT:
                 w1 = tl.load(router_weights_ptr + token_idx * topk + (i + 1))
@@ -110,6 +128,7 @@ def _mthreads_moe_sum_mt_kernel(
     TOKENS: tl.constexpr,
     BLOCK_H: tl.constexpr,
     ELEM_SIZE: tl.constexpr,
+    USE_TLE: tl.constexpr,
 ):
     block_idx = tl.program_id(0)
     token_idx = tl.program_id(1)
@@ -133,7 +152,11 @@ def _mthreads_moe_sum_mt_kernel(
     )
 
     for k in tl.static_range(topk):
-        x = tl.load(input_base + k * input_stride_topk, mask=mask, other=0.0)
+        x = _moe_sum_load(
+            input_base + k * input_stride_topk,
+            mask,
+            USE_TLE,
+        )
         if APPLY_ROUTER_WEIGHT:
             w = tl.load(
                 router_weights_ptr + token_offsets[:, None] * topk + k,
@@ -171,9 +194,17 @@ def _mthreads_moe_sum_general_kernel(
     input_stride_hidden,
     output_stride_token,
     output_stride_hidden,
+    route_ids,
+    expert_map,
+    route_stride_token,
+    route_stride_topk,
+    num_experts,
     APPLY_ROUTER_WEIGHT: tl.constexpr,
+    MASKED: tl.constexpr,
+    HAS_EXPERT_MAP: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     ELEM_SIZE: tl.constexpr,
+    USE_TLE: tl.constexpr,
 ):
     token_idx = tl.program_id(0).to(tl.int64)
     block_idx = tl.program_id(1)
@@ -189,17 +220,34 @@ def _mthreads_moe_sum_general_kernel(
     )
 
     for expert_idx in range(topk):
-        expert_data = tl.load(
+        valid = True
+        if MASKED:
+            route = tl.load(
+                route_ids
+                + token_idx * route_stride_token
+                + expert_idx * route_stride_topk
+            )
+            valid = route >= 0
+            if HAS_EXPERT_MAP:
+                valid &= route < num_experts
+                local = tl.load(expert_map + route, mask=valid, other=-1)
+                valid &= local >= 0
+        mask = hidden_mask & valid
+        expert_data = _moe_sum_load(
             input_base + expert_idx * input_stride_topk,
-            mask=hidden_mask,
-            other=0.0,
+            mask,
+            USE_TLE,
         )
         if APPLY_ROUTER_WEIGHT:
-            router_weight = tl.load(
+            weight_ptr = (
                 router_weights_ptr
                 + token_idx * router_weights_stride_token
                 + expert_idx * router_weights_stride_topk
             )
+            if MASKED:
+                router_weight = tl.load(weight_ptr, mask=valid, other=0.0)
+            else:
+                router_weight = tl.load(weight_ptr)
             expert_data = expert_data.to(tl.float32) * router_weight.to(tl.float32)
         acc += expert_data.to(tl.float32)
 
@@ -254,11 +302,32 @@ def _min_vec_elems(elem_size: int, vec_bytes: int = 16) -> int:
 def moe_sum(
     input: torch.Tensor,
     output: torch.Tensor,
+    topk_ids: torch.Tensor | None = None,
+    expert_map: torch.Tensor | None = None,
     router_weights: torch.Tensor | None = None,
 ):
-    logger.debug("GEMS_MTHREADS MOE SUM")
+    """Sum routed outputs, optionally excluding padding and nonlocal experts.
+
+    Aligned with vLLM 0.32 ``moe_sum(input, output, topk_ids=None, expert_map=None)``;
+    ``router_weights`` is a MThreads extension and must be passed by keyword.
+    """
+    logger.debug("GEMS_MTHREADS MOE_SUM")
     _check_moe_sum_inputs(input, output)
     num_tokens, topk, hidden_size = input.shape
+    if topk_ids is not None and (
+        topk_ids.shape != (num_tokens, topk)
+        or topk_ids.dtype not in (torch.int32, torch.int64)
+        or topk_ids.device != input.device
+    ):
+        raise ValueError("moe_sum requires one int32/int64 expert ID per routed slot")
+    if expert_map is not None and (
+        topk_ids is None
+        or expert_map.ndim != 1
+        or expert_map.dtype != torch.int32
+        or expert_map.device != input.device
+        or not expert_map.is_contiguous()
+    ):
+        raise ValueError("moe_sum requires a contiguous int32 expert map and topk_ids")
 
     if router_weights is not None:
         assert router_weights.shape == (num_tokens, topk), (
@@ -269,6 +338,9 @@ def moe_sum(
     else:
         router_weights_strides = (0, 0)
 
+    if num_tokens == 0 or hidden_size == 0:
+        return
+
     input_stride = input.stride()
     output_stride = output.stride()
     elem_size = input.element_size()
@@ -278,7 +350,8 @@ def moe_sum(
     weights_contiguous = router_weights is None or router_weights.is_contiguous()
 
     if (
-        contiguous
+        topk_ids is None
+        and contiguous
         and weights_contiguous
         and topk <= 16
         and num_tokens >= 128
@@ -301,8 +374,15 @@ def moe_sum(
             topk,
             APPLY_ROUTER_WEIGHT=router_weights is not None,
             ELEM_SIZE=elem_size,
+            USE_TLE=_HAS_TLE,
         )
-    elif contiguous and weights_contiguous and topk <= 16 and num_tokens < 128:
+    elif (
+        topk_ids is None
+        and contiguous
+        and weights_contiguous
+        and topk <= 16
+        and num_tokens < 128
+    ):
         grid = lambda meta: (num_tokens, triton.cdiv(hidden_size, meta["BLOCK_SIZE"]))
         _mthreads_moe_sum_pair_kernel[grid](
             input,
@@ -316,6 +396,7 @@ def moe_sum(
             output_stride[0],
             APPLY_ROUTER_WEIGHT=router_weights is not None,
             ELEM_SIZE=elem_size,
+            USE_TLE=_HAS_TLE,
         )
     else:
         grid = lambda meta: (num_tokens, triton.cdiv(hidden_size, meta["BLOCK_SIZE"]))
@@ -333,6 +414,14 @@ def moe_sum(
             input_stride[2],
             output_stride[0],
             output_stride[1],
+            input if topk_ids is None else topk_ids,
+            input if expert_map is None else expert_map,
+            0 if topk_ids is None else topk_ids.stride(0),
+            0 if topk_ids is None else topk_ids.stride(1),
+            0 if expert_map is None else expert_map.numel(),
             APPLY_ROUTER_WEIGHT=router_weights is not None,
+            MASKED=topk_ids is not None,
+            HAS_EXPERT_MAP=expert_map is not None,
             ELEM_SIZE=elem_size,
+            USE_TLE=_HAS_TLE,
         )
