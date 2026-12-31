@@ -38,6 +38,40 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 
+try:
+    import triton.experimental.tle.language as tle
+except ImportError:
+    tle = None
+
+_HAS_TLE_SET_LAYOUT_HOST = (
+    tle is not None
+    and hasattr(tle, "gpu")
+    and hasattr(tle.gpu, "set_layout")
+    and hasattr(tle.gpu, "BlockEncoding")
+    and hasattr(tle.gpu, "SlicedEncoding")
+)
+_HAS_TLE_SET_LAYOUT = tl.constexpr(_HAS_TLE_SET_LAYOUT_HOST)
+_WARNED_BAD_TLE_ENV: set[str] = set()
+
+
+def _tle_set_layout_enabled() -> bool:
+    if not _HAS_TLE_SET_LAYOUT_HOST:
+        return False
+    raw = os.environ.get("FLAGGEMS_MEGAMOE_ENABLE_TLE_SET_LAYOUT", "1").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw not in _WARNED_BAD_TLE_ENV:
+        _WARNED_BAD_TLE_ENV.add(raw)
+        warnings.warn(
+            f"Unrecognized FLAGGEMS_MEGAMOE_ENABLE_TLE_SET_LAYOUT={raw!r}; "
+            "expected 1/true/yes/on or 0/false/no/off, defaulting to enabled",
+            stacklevel=2,
+        )
+    return True
+
+
 _WORLD = 8
 _IPC_LAYOUT_VERSION = 2
 _HIDDEN = 5120
@@ -1220,6 +1254,7 @@ class HygonFP8MegaMoEWorkspace:
         self._route_slab = None
         self._persistent_launchers = _LauncherCache()
         self._dynamic_launchers = {}
+        self._warmed_tle_requests: dict[tuple, bool] = {}
         self._poisoned = False
         self._regime_sig = regime_signature(tokens, ncta or 256)
 
@@ -1729,6 +1764,18 @@ class HygonFP8MegaMoEWorkspace:
             group_identity=getattr(self, "_group_identity", None),
         )
 
+    def _tle_mode_matches(self, key) -> bool:
+        norm = _LauncherCache._normalize(key)
+        req_map = getattr(self, "_warmed_tle_requests", None)
+        if req_map is not None and norm in req_map:
+            return req_map[norm] == _tle_set_layout_enabled()
+        entry = self._persistent_launchers.get(norm)
+        if entry is not None and entry[1] is not None:
+            prep_params = entry[1][5]
+            if isinstance(prep_params, dict) and "USE_TLE_SET_LAYOUT" in prep_params:
+                return bool(prep_params["USE_TLE_SET_LAYOUT"]) == _tle_set_layout_enabled()
+        return True
+
     def is_warmed(
         self,
         ids_dtype,
@@ -1738,7 +1785,7 @@ class HygonFP8MegaMoEWorkspace:
     ) -> bool:
         """Return True if this workspace has a ready launcher for the signature."""
         key = (ids_dtype, bool(has_placement), float(output_scale), bool(has_shared))
-        return key in self._persistent_launchers
+        return key in self._persistent_launchers and self._tle_mode_matches(key)
 
     def warmup(
         self,
@@ -1898,7 +1945,7 @@ class HygonFP8MegaMoEWorkspace:
                 "FP8 MegaMoE requires 16-byte-aligned input and weight bases"
             )
         entry = self._persistent_launchers.get(key)
-        if entry is None:
+        if entry is None or not self._tle_mode_matches(key):
             raise RuntimeError("collectively warm up this signature before first use")
         stream = _current_raw_stream(self.device, self._device_index)
         actual_tokens = hidden.shape[0]
@@ -1995,6 +2042,7 @@ class HygonFP8MegaMoEWorkspace:
             # parameters specialize; compiled binaries are shared across all
             # token lengths in the same regime while each workspace binds its
             # own exact grid and runtime scalar values.
+            requested_tle = _tle_set_layout_enabled()
             prep_params = dict(
                 HAS_PLACEMENT=key[1],
                 ADVANCE_EPOCH=True,
@@ -2003,6 +2051,7 @@ class HygonFP8MegaMoEWorkspace:
                 MAX_BLOCKS=self._block_input_ready.numel(),
                 M=self._block_m,
                 HAS_SHARED=key[3],
+                USE_TLE_SET_LAYOUT=requested_tle,
             )
             if self._mask_words:
                 prep_kernel = _prepare_bitmap_dispatch
@@ -2062,7 +2111,7 @@ class HygonFP8MegaMoEWorkspace:
                 HAS_SHARED=key[3],
             )
 
-            prep_cache_key = (
+            prep_key_base = (
                 self._device_index,
                 self.rank,
                 bool(self._mask_words),
@@ -2077,6 +2126,7 @@ class HygonFP8MegaMoEWorkspace:
                 self._quant_group if (not self._mask_words and key[3]) else 0,
                 key[3],
             )
+            prep_cache_key = prep_key_base + (requested_tle,)
             main_cache_key = (
                 self._device_index,
                 self.rank,
@@ -2097,22 +2147,49 @@ class HygonFP8MegaMoEWorkspace:
             main = _COMPILED_MAIN_CACHE.get(main_cache_key)
             if prep is None:
                 prep_warps = 8 if (bool(self._mask_words) or key[3]) else 4
+
+                def _compile_prep_variant(tle_flag: bool):
+                    params_try = dict(prep_params, USE_TLE_SET_LAYOUT=tle_flag)
+                    try:
+                        with _enable_hcu_buffer_ops():
+                            compiled = prep_kernel.warmup(
+                                *args_prep,
+                                grid=prep_grid,
+                                num_warps=prep_warps,
+                                **params_try,
+                            )
+                            return compiled.result() if hasattr(compiled, "result") else compiled
+                    except Exception:
+                        with _disable_hcu_buffer_ops():
+                            compiled = prep_kernel.warmup(
+                                *args_prep,
+                                grid=prep_grid,
+                                num_warps=prep_warps,
+                                **params_try,
+                            )
+                            return compiled.result() if hasattr(compiled, "result") else compiled
+
+                actual_tle = requested_tle
                 try:
-                    with _enable_hcu_buffer_ops():
-                        prep = prep_kernel.warmup(
-                            *args_prep, grid=prep_grid, num_warps=prep_warps, **prep_params
-                        )
-                        if hasattr(prep, "result"):
-                            prep = prep.result()
-                except Exception:
-                    with _disable_hcu_buffer_ops():
-                        prep = prep_kernel.warmup(
-                            *args_prep, grid=prep_grid, num_warps=prep_warps, **prep_params
-                        )
-                        if hasattr(prep, "result"):
-                            prep = prep.result()
-                _COMPILED_PREP_CACHE[prep_cache_key] = prep
-                _COMPILE_COUNTS["prep"] += 1
+                    prep = _compile_prep_variant(actual_tle)
+                except Exception as tle_exc:
+                    if not actual_tle:
+                        raise
+                    warnings.warn(
+                        "MegaMoE prep TLE set_layout compilation failed "
+                        f"({type(tle_exc).__name__}: {tle_exc}); falling back to "
+                        "USE_TLE_SET_LAYOUT=False",
+                        stacklevel=2,
+                    )
+                    actual_tle = False
+                    prep_params["USE_TLE_SET_LAYOUT"] = False
+                    prep_cache_key = prep_key_base + (False,)
+                    prep = _COMPILED_PREP_CACHE.get(prep_cache_key)
+                    if prep is None:
+                        prep = _compile_prep_variant(False)
+                if prep_cache_key not in _COMPILED_PREP_CACHE:
+                    _COMPILED_PREP_CACHE[prep_cache_key] = prep
+                    _COMPILE_COUNTS["prep"] += 1
             if main is None:
                 with _disable_hcu_buffer_ops():
                     main = _persistent_fp8_megamoe.warmup(
@@ -2156,6 +2233,9 @@ class HygonFP8MegaMoEWorkspace:
         for cached in tuple(getattr(self, "_dynamic_launchers", {})):
             if isinstance(cached, tuple) and cached and cached[0] == key:
                 del self._dynamic_launchers[cached]
+        if not hasattr(self, '_warmed_tle_requests'):
+            self._warmed_tle_requests = {}
+        self._warmed_tle_requests[_LauncherCache._normalize(key)] = requested_tle
         self._persistent_launchers[key] = (
             launchers,
             (
@@ -2456,6 +2536,8 @@ def _prepare_hidden(
     HAS_SHARED: tl.constexpr,
     WRITE_REMAPPED: tl.constexpr = True,
     FAST_QUANT: tl.constexpr = False,
+    PREP_WARPS: tl.constexpr = 4,
+    USE_TLE_SET_LAYOUT: tl.constexpr = False,
 ):
     hidden_size: tl.constexpr = 5120
     experts: tl.constexpr = 384
@@ -2495,11 +2577,11 @@ def _prepare_hidden(
             tl.store(a1_base + 32 * (M * 128) + g1, tl.reshape(q1, (8, 128)))
             tl.store(a1_scale + sh_slot * M + sh_local, scale)
     else:
-        columns = tl.arange(0, 8192)
+        columns = tl.arange(0, 8192)[None, :]
         x = tl.load(hidden + row * hidden_size + columns, columns < hidden_size, 0.0).to(
             tl.float32
         )
-        peak = tl.maximum(tl.max(tl.abs(x), 0), 1.0e-4)
+        peak = tl.maximum(tl.max(tl.abs(x), 1), 1.0e-4)
         scale = peak * (1.0 / 448.0)
         # Preserve the reciprocal and rounding order of the measured gfx938 path.
         inverse = tl.inline_asm_elementwise(
@@ -2510,9 +2592,21 @@ def _prepare_hidden(
             is_pure=True,
             pack=1,
         )
-        q = tl.minimum(448.0, tl.maximum(-448.0, x * inverse)).to(tl.float8e4nv)
+        q = tl.minimum(448.0, tl.maximum(-448.0, x * inverse[:, None])).to(
+            tl.float8e4nv
+        )
+        if _HAS_TLE_SET_LAYOUT and USE_TLE_SET_LAYOUT:
+            q_layout = tle.gpu.BlockEncoding(
+                [1, 16 if PREP_WARPS == 4 else 8], [1, 64], [1, PREP_WARPS], [1, 0]
+            )
+            q = tle.gpu.set_layout(q, q_layout)
+            s_off = tle.gpu.set_layout(
+                tl.arange(0, 1), tle.gpu.SlicedEncoding(1, q_layout)
+            )
+        else:
+            s_off = tl.arange(0, 1)
         tl.store(quantized + row * hidden_size + columns, q, columns < hidden_size)
-        tl.store(scales + row, scale)
+        tl.store(scales + row + s_off, scale)
         if HAS_SHARED:
             sh_slot = RING_SLOTS + row // M
             sh_local = row % M
@@ -2523,7 +2617,7 @@ def _prepare_hidden(
                 + (columns % 128)
             )
             tl.store(a1 + a1_off, q, columns < hidden_size)
-            tl.store(a1_scale + sh_slot * M + sh_local, scale)
+            tl.store(a1_scale + sh_slot * M + sh_local + s_off, scale)
 
     slots = tl.arange(0, 8)
     offsets = row * top_k + slots
@@ -2533,6 +2627,10 @@ def _prepare_hidden(
         physical = tl.load(placement + tl.where(valid, expert, 0), valid, 0)
         expert = tl.where(valid, physical, expert)
     weight = tl.load(topk_weights + offsets, slots < top_k, 0.0).to(tl.float32)
+    if _HAS_TLE_SET_LAYOUT and USE_TLE_SET_LAYOUT:
+        weight = tle.gpu.set_layout(
+            weight, tle.gpu.BlockEncoding([1], [64], [PREP_WARPS], [0])
+        )
     if WRITE_REMAPPED:
         tl.store(remapped_ids + offsets, expert, slots < top_k)
     tl.store(active_ids + offsets, tl.where(weight != 0.0, expert, -1), slots < top_k)
@@ -2614,6 +2712,7 @@ def _prepare_routed_dispatch(
     SHARE_PROJECTION: tl.constexpr,
     GROUPS: tl.constexpr,
     SH_BASE_CLR,
+    USE_TLE_SET_LAYOUT: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     prev_epoch = tl.load(epoch)
@@ -2643,6 +2742,8 @@ def _prepare_routed_dispatch(
             HAS_SHARED,
             not HAS_SHARED,
             HAS_SHARED,
+            8 if HAS_SHARED else 4,
+            USE_TLE_SET_LAYOUT,
         )
     else:
         if not (bad_epoch | sticky_bad):
@@ -2770,6 +2871,7 @@ def _prepare_bitmap_dispatch(
     TILE_E: tl.constexpr,
     M: tl.constexpr,
     HAS_SHARED: tl.constexpr,
+    USE_TLE_SET_LAYOUT: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     prev_epoch = tl.load(epoch)
@@ -2799,6 +2901,8 @@ def _prepare_bitmap_dispatch(
             HAS_SHARED,
             False,
             True,
+            8,
+            USE_TLE_SET_LAYOUT,
         )
     else:
         if not (bad_epoch | sticky_bad):
@@ -2818,6 +2922,10 @@ def _prepare_bitmap_dispatch(
                 & live[None, :]
                 & (mix[None, :] != 0.0)
             )
+            if _HAS_TLE_SET_LAYOUT and USE_TLE_SET_LAYOUT:
+                hit = tle.gpu.set_layout(
+                    hit, tle.gpu.BlockEncoding([1, 1], [2, 32], [8, 1], [1, 0])
+                )
             packed = tl.sum(hit.to(tl.uint32) << bit[None, :], 1)
             cap_words = (CAP_TOKENS * 6 + 31) // 32
             tl.store(
