@@ -505,3 +505,73 @@ def test_causal_conv1d_fn_hygon_accuracy(case, version, monkeypatch):
             )
         pos += length
     torch.testing.assert_close(conv_states.cpu(), ref_states.cpu(), atol=0, rtol=0)
+
+
+@pytest.mark.causal_conv1d_fn
+@pytest.mark.skipif(
+    not _IS_ASCEND, reason="causal_conv1d_fn Ascend version test requires Ascend NPU"
+)
+@pytest.mark.parametrize("version", ("v0", "v1", "v2"))
+@pytest.mark.parametrize("case", PREFILL_CASES, ids=[case[0] for case in PREFILL_CASES])
+def test_causal_conv1d_fn_ascend_accuracy(case, version, monkeypatch):
+    if version != "v0":
+        pytest.importorskip("triton.experimental.tle.language")
+    monkeypatch.setenv("GET_FLAGGEMS_VERSION", version)
+    args, kwargs, lengths, slots, initial = make_prefill_case(
+        case, device, accuracy=True
+    )
+    x, weight, bias, conv_states, starts = args
+    ref_states = conv_states.clone()
+    x_ref = x.clone()
+
+    expected_chunks = []
+    pos = 0
+    for length, slot, use_init in zip(lengths, slots, initial):
+        if length == 0:
+            continue
+        seg = x_ref[:, pos : pos + length]
+        if slot < 0:
+            expected_chunks.append(torch.zeros_like(seg))
+        else:
+            out_seg, _ = causal_conv1d_ref(
+                seg.unsqueeze(0),
+                weight,
+                bias=bias,
+                initial_states=(
+                    ref_states[slot, :, : weight.shape[1] - 1].unsqueeze(0).clone()
+                    if use_init
+                    else None
+                ),
+                return_final_states=True,
+                final_states_out=ref_states[slot, :, : weight.shape[1] - 1].unsqueeze(
+                    0
+                ),
+                activation=kwargs["activation"],
+            )
+            expected_chunks.append(out_seg.squeeze(0))
+        pos += length
+    expected = (
+        torch.cat(expected_chunks, dim=1)
+        if expected_chunks
+        else torch.empty_like(x_ref)
+    )
+
+    actual = flaggems_vllm.causal_conv1d_fn(*args, **kwargs)
+    if actual.dtype == torch.float32:
+        atol, rtol = 1e-3, 3e-4
+    else:
+        atol, rtol = 5e-2, 1e-2
+    pos = 0
+    for length, slot in zip(lengths, slots):
+        if length == 0:
+            continue
+        if slot >= 0:
+            seg_actual = actual[:, pos : pos + length]
+            torch.testing.assert_close(
+                seg_actual.cpu(),
+                expected[:, pos : pos + length].cpu(),
+                atol=atol,
+                rtol=rtol,
+            )
+        pos += length
+    torch.testing.assert_close(conv_states.cpu(), ref_states.cpu(), atol=0, rtol=0)
