@@ -5,5 +5,4 @@
 - fused_recurrent_gated_delta_rule
 - gdn_950dt_triton_ascend
 - hc_split_sinkhorn_forward
-- megamoe_fp8_hygon
 - sparse_mla_fwd_interface

@@ -256,6 +256,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.w8a8_block_matmul import w8a8_bloc
 
 # Also expose the operator registry ID alongside the original public spelling.
 megamhc_shifted = mega_mhc_shifted
+megamoe_fp8_hygon = megamoe_fp8
 
 __all__ = [
     "apply_thinking_budget",
@@ -334,6 +335,7 @@ __all__ = [
     "megagate",
     "megamhc_shifted",
     "megamoe_fp8",
+    "megamoe_fp8_hygon",
     "megamoe_int8",
     "megapreattention",
     "mhc_pre_broadcast",
