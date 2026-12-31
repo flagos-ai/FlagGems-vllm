@@ -21,6 +21,9 @@ Uses fixed shape- and dtype-aware schedules (no runtime autotuning):
     `_MAX_GRID` fallback) for aligned medium/large batches (`H == 4096`,
     `4x1024` for high-`K` / `float32`, and `4x2048` / `8x2048` for large
     low-`K` batches), with compile-time mask pruning and alignment hints.
+  - Persistent multi-token loops on vector-core-sized grids (`mbuf` chunked
+    `multibuffer` loops, `chunked` TLE-pipeline loops, and `gs` grid-stride
+    loops) for small `float32` batches and selected FP16/BF16 regimes.
   - Persistent vector-core chunked 2D block reduction with greedy power-of-2
     `K` decomposition for small batches and remaining aligned shapes.
   - Dynamic strided persistent fallback for arbitrary layouts, large `topk`,
@@ -746,7 +749,7 @@ class _MultiTokenTile(NamedTuple):
     tokens: int
     block_h: int
     stages: int = 2
-    grid: Literal["2d", "chunked", "grid_stride"] = "2d"
+    grid: Literal["2d", "chunked", "mbuf", "gs", "grid_stride"] = "2d"
 
 
 def _all_blocks_parallel_enabled() -> bool:
@@ -769,6 +772,18 @@ def _select_multi_token_tile(
     # multibuffer on those 2D launches avoids UB aliasing on high-K tiles and
     # improves throughput across large shapes.
     stages_2d = 1 if all_blocks_parallel else 2
+    if fp32 and topk <= 6 and hidden % 2048 == 0 and 128 <= tokens < 2048:
+        return _MultiTokenTile(2, 1024, stages=2, grid="mbuf")
+    if not fp32 and topk == 6 and hidden == 4096 and 128 <= tokens <= 1024:
+        return _MultiTokenTile(2, 2048, stages=2, grid="mbuf")
+    if not fp32 and topk >= 8 and hidden == 6144 and tokens >= 8192:
+        return _MultiTokenTile(2, 1024, stages=2, grid="gs")
+    if not fp32 and topk <= 4 and hidden == 6144 and 1024 <= tokens <= 4096:
+        return _MultiTokenTile(2, 2048, stages=2, grid="mbuf")
+    if not fp32 and topk == 4 and hidden == 6144 and tokens >= 8192:
+        return _MultiTokenTile(1, 2048, stages=3, grid="mbuf")
+    if not fp32 and topk >= 16 and hidden % 1024 == 0 and 128 <= tokens <= 1024:
+        return _MultiTokenTile(2, 1024, stages=2, grid="mbuf")
     if hidden == 4096 and tokens >= 1024:
         return (
             _MultiTokenTile(1, 4096, stages=stages_2d)
@@ -930,9 +945,11 @@ def _launch_multi_token(
         )
         return
 
-    # Oversized 2D grids use the same tile and a capped grid-stride loop.
-    chunked = tile.grid == "chunked"
-    grid = config.core_grid(count) if chunked else (min(count, _MAX_GRID),)
+    # Persistent loops run on vector-core-sized grids; grid_stride caps the
+    # program count for oversized tile sets.
+    chunked = tile.grid in ("chunked", "mbuf")
+    core_persist = chunked or tile.grid == "gs"
+    grid = config.core_grid(count) if core_persist else (min(count, _MAX_GRID),)
     _mt_persistent_tle_kernel[grid](
         x,
         y,
@@ -945,7 +962,7 @@ def _launch_multi_token(
             x.device,
             stages=tile.stages,
             multibuffer=multibuffer,
-            allow_tle_pipeline=config.allow_tle_pipeline and chunked,
+            allow_tle_pipeline=config.allow_tle_pipeline and tile.grid == "chunked",
         ),
     )
 
