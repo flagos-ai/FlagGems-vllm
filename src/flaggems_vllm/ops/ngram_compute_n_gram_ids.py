@@ -206,14 +206,6 @@ def _validate_ngram_compute_inputs(
         shape=(ne_n - 1, ne_k, ne_n),
     )
     _check_tensor("ne_mods", ne_mods, torch.int32, device, 2, shape=(ne_n - 1, ne_k))
-    mods_min = 1
-    mods_max = 1
-    if ne_mods.numel():
-        mods_values = ne_mods.detach().cpu().reshape(-1).tolist()
-        mods_min = min(mods_values)
-        if mods_min <= 0:
-            raise ValueError("ne_mods must contain only positive values")
-        mods_max = max(mods_values)
     _check_tensor(
         "exclusive_ne_embedder_size_sums",
         exclusive_ne_embedder_size_sums,
@@ -256,7 +248,7 @@ def _validate_ngram_compute_inputs(
             f"n_gram_ids must have {num_configs} columns, got {n_gram_ids.shape[1]}"
         )
     token_num = n_gram_ids.shape[0]
-    return ne_n, ne_k, num_configs, batch_size, token_num, device, mods_min, mods_max
+    return ne_n, ne_k, num_configs, batch_size, token_num, device
 
 
 def ngram_compute_n_gram_ids(
@@ -296,7 +288,7 @@ def ngram_compute_n_gram_ids(
         None. ``n_gram_ids`` is modified in place.
     """
     logger.debug("GEMS NGRAM_COMPUTE_N_GRAM_IDS")
-    ne_n, ne_k, num_configs, batch_size, token_num, device, _mods_min, _mods_max = (
+    ne_n, ne_k, num_configs, batch_size, token_num, device = (
         _validate_ngram_compute_inputs(
             ne_n,
             ne_k,

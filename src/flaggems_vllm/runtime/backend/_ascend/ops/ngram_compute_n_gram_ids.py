@@ -76,7 +76,7 @@ def _mod_mul_int32(a, b, mod, inv_mod):
 
 
 @triton.jit
-def _mod_mul_fast_int32(a, b, b_scaled, mod, TWO: tl.constexpr):
+def _mod_mul_fast_int32(a, b, b_scaled, mod, two):
     # Non-negative fast path: a, b < mod. b_scaled = float32(b) / float32(mod)
     # is hoisted out of the token loop. Quotient estimation error stays below
     # one modulus step for mod <= 2**22, so one correction pair is exact;
@@ -85,7 +85,7 @@ def _mod_mul_fast_int32(a, b, b_scaled, mod, TWO: tl.constexpr):
     r = a * b - q * mod
     r = tl.where(r < 0, r + mod, r)
     r = tl.where(r >= mod, r - mod, r)
-    if TWO:
+    if two:
         r = tl.where(r < 0, r + mod, r)
         r = tl.where(r >= mod, r - mod, r)
     return r
@@ -105,8 +105,6 @@ def _pow2_64_mod_int32(mod):
         "table_numel",
         "num_configs",
         "batch_size",
-        "kernel_min_mod",
-        "kernel_max_mod",
     ]
 )
 def _ngram_compute_n_gram_ids_ascend_kernel(
@@ -123,8 +121,6 @@ def _ngram_compute_n_gram_ids_ascend_kernel(
     table_numel,
     num_configs,
     batch_size,
-    kernel_min_mod,
-    kernel_max_mod,
     NE_N: tl.constexpr,
     NE_K: tl.constexpr,
     INDEX64: tl.constexpr,
@@ -136,7 +132,6 @@ def _ngram_compute_n_gram_ids_ascend_kernel(
     TOKEN_TILE: tl.constexpr,
     CONFIG_BLOCK: tl.constexpr,
     WEIGHT_BLOCK: tl.constexpr,
-    TWO_CORRECTIONS: tl.constexpr,
 ):
     if REQUEST_CENTRIC:
         req_id = tl.program_id(1)
@@ -238,6 +233,9 @@ def _ngram_compute_n_gram_ids_ascend_kernel(
 
     mods = tl.load(ne_mods_ptr + cfg, mask=cfg_valid, other=1)
     safe_mods = tl.where(mods > 0, mods, 1)
+    kernel_min_mod = tl.min(tl.where(cfg_valid, safe_mods, 2147483647), axis=0)
+    kernel_max_mod = tl.max(tl.where(cfg_valid, safe_mods, 0), axis=0)
+    two_corrections = kernel_max_mod > (1 << 22)
     inv_mods = 1.0 / safe_mods.to(tl.float32)
     exclusive_offsets = tl.load(
         exclusive_ne_embedder_size_sums_ptr + cfg,
@@ -303,7 +301,7 @@ def _ngram_compute_n_gram_ids_ascend_kernel(
                 weight[None, :],
                 weight_scaled,
                 safe_mods[None, :],
-                TWO_CORRECTIONS,
+                two_corrections,
             )
         else:
             weight_neg = weight < 0
@@ -374,8 +372,6 @@ def _ngram_compute_n_gram_ids_ascend_kernel(
         "max_context_len",
         "table_numel",
         "num_configs",
-        "kernel_min_mod",
-        "kernel_max_mod",
     ]
 )
 def _ngram_compute_n_gram_ids_ascend_ct_kernel(
@@ -391,8 +387,6 @@ def _ngram_compute_n_gram_ids_ascend_ct_kernel(
     max_context_len,
     table_numel,
     num_configs,
-    kernel_min_mod,
-    kernel_max_mod,
     NE_N: tl.constexpr,
     NE_K: tl.constexpr,
     INDEX64: tl.constexpr,
@@ -403,7 +397,6 @@ def _ngram_compute_n_gram_ids_ascend_ct_kernel(
     USE_TV_MAX: tl.constexpr,
     USE_WIN: tl.constexpr,
     WIN: tl.constexpr,
-    TWO_CORRECTIONS: tl.constexpr,
 ):
     req_id = tl.program_id(1)
     tile_id = tl.program_id(0)
@@ -437,6 +430,9 @@ def _ngram_compute_n_gram_ids_ascend_ct_kernel(
     num_terms = cfg // NE_K + 2
     mods = tl.load(ne_mods_ptr + cfg, mask=cfg_valid, other=1)
     safe_mods = tl.where(mods > 0, mods, 1)
+    kernel_min_mod = tl.min(tl.where(cfg_valid, safe_mods, 2147483647), axis=0)
+    kernel_max_mod = tl.max(tl.where(cfg_valid, safe_mods, 0), axis=0)
+    two_corrections = kernel_max_mod > (1 << 22)
     inv_mods = 1.0 / safe_mods.to(tl.float32)
     exclusive_offsets = tl.load(
         exclusive_ne_embedder_size_sums_ptr + cfg,
@@ -545,7 +541,7 @@ def _ngram_compute_n_gram_ids_ascend_ct_kernel(
                 weight[:, None],
                 weight_scaled,
                 safe_mods[:, None],
-                TWO_CORRECTIONS,
+                two_corrections,
             )
         else:
             weight_neg = weight < 0
@@ -618,8 +614,6 @@ def _ngram_compute_n_gram_ids_ascend_ct_kernel(
         "max_context_len",
         "table_numel",
         "num_configs",
-        "kernel_min_mod",
-        "kernel_max_mod",
         "batch_size",
     ]
 )
@@ -637,8 +631,6 @@ def _ngram_compute_n_gram_ids_ascend_ct_persistent_kernel(
     table_numel,
     num_configs,
     batch_size,
-    kernel_min_mod,
-    kernel_max_mod,
     NE_N: tl.constexpr,
     NE_K: tl.constexpr,
     INDEX64: tl.constexpr,
@@ -649,7 +641,6 @@ def _ngram_compute_n_gram_ids_ascend_ct_persistent_kernel(
     USE_TV_MAX: tl.constexpr,
     USE_WIN: tl.constexpr,
     WIN: tl.constexpr,
-    TWO_CORRECTIONS: tl.constexpr,
     PERSISTENT: tl.constexpr,
     NUM_PROGRAMS: tl.constexpr,
 ):
@@ -673,6 +664,9 @@ def _ngram_compute_n_gram_ids_ascend_ct_persistent_kernel(
     num_terms = cfg // NE_K + 2
     mods = tl.load(ne_mods_ptr + cfg, mask=cfg_valid, other=1)
     safe_mods = tl.where(mods > 0, mods, 1)
+    kernel_min_mod = tl.min(tl.where(cfg_valid, safe_mods, 2147483647), axis=0)
+    kernel_max_mod = tl.max(tl.where(cfg_valid, safe_mods, 0), axis=0)
+    two_corrections = kernel_max_mod > (1 << 22)
     inv_mods = 1.0 / safe_mods.to(tl.float32)
     exclusive_offsets = tl.load(
         exclusive_ne_embedder_size_sums_ptr + cfg,
@@ -850,7 +844,7 @@ def _ngram_compute_n_gram_ids_ascend_ct_persistent_kernel(
                         weight[:, None],
                         weight_scaled,
                         safe_mods[:, None],
-                        TWO_CORRECTIONS,
+                        two_corrections,
                     )
                 else:
                     weight_neg = weight < 0
@@ -987,7 +981,7 @@ def ngram_compute_n_gram_ids(
 ) -> None:
     """Ascend implementation of ``ngram_compute_n_gram_ids``."""
     logger.debug("GEMS_ASCEND NGRAM_COMPUTE_N_GRAM_IDS")
-    ne_n, ne_k, num_configs, batch_size, token_num, device, mods_min, mods_max = (
+    ne_n, ne_k, num_configs, batch_size, token_num, device = (
         _validate_ngram_compute_inputs(
             ne_n,
             ne_k,
@@ -1057,7 +1051,6 @@ def ngram_compute_n_gram_ids(
         if max_tiles * batch_size > 4096:
             request_centric = False
 
-    two_corrections = mods_max > (1 << 22)
     win_size = 2
     use_tv = False
     use_win = False
@@ -1083,8 +1076,6 @@ def ngram_compute_n_gram_ids(
             max_context_len,
             table_numel,
             num_configs,
-            mods_min,
-            mods_max,
             NE_N=ne_n,
             NE_K=ne_k,
             INDEX64=index64,
@@ -1095,7 +1086,6 @@ def ngram_compute_n_gram_ids(
             USE_TV_MAX=use_tv_max if use_tv_kernel else False,
             USE_WIN=use_win_kernel,
             WIN=win_size,
-            TWO_CORRECTIONS=two_corrections,
         )
 
     def _launch_ct_persistent(use_tv_kernel, use_win_kernel):
@@ -1113,8 +1103,6 @@ def ngram_compute_n_gram_ids(
             table_numel,
             num_configs,
             batch_size,
-            mods_min,
-            mods_max,
             NE_N=ne_n,
             NE_K=ne_k,
             INDEX64=index64,
@@ -1125,7 +1113,6 @@ def ngram_compute_n_gram_ids(
             USE_TV_MAX=use_tv_max if use_tv_kernel else False,
             USE_WIN=use_win_kernel,
             WIN=win_size,
-            TWO_CORRECTIONS=two_corrections,
             PERSISTENT=True,
             NUM_PROGRAMS=num_programs,
         )
@@ -1172,8 +1159,6 @@ def ngram_compute_n_gram_ids(
                 table_numel,
                 num_configs,
                 batch_size,
-                mods_min,
-                mods_max,
                 NE_N=ne_n,
                 NE_K=ne_k,
                 INDEX64=index64,
@@ -1185,7 +1170,6 @@ def ngram_compute_n_gram_ids(
                 TOKEN_TILE=token_tile,
                 CONFIG_BLOCK=config_block,
                 WEIGHT_BLOCK=weight_block,
-                TWO_CORRECTIONS=two_corrections,
             )
 
 

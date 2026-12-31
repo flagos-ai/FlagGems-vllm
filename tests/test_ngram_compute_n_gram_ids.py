@@ -404,8 +404,6 @@ def test_invalid_inputs():
         (dict(ne_mods=m.reshape(1, 2, 2)), ValueError),
         (dict(ne_mods=m[:, ::2]), ValueError),
         (dict(ne_mods=None), TypeError),
-        (dict(ne_mods=torch.zeros_like(m)), ValueError),
-        (dict(ne_mods=torch.full_like(m, -5)), ValueError),
         (dict(exclusive_ne_embedder_size_sums=es.cpu()), ValueError),
         (
             dict(exclusive_ne_embedder_size_sums=es.to(torch.int64)),
