@@ -342,7 +342,7 @@ class FlashmlaSparseBenchmark(base.Benchmark):
         ):
             shape_file_path = (
                 Path(__file__).resolve().parents[1]
-                / "src/flaggems_vllm/runtime/backend/_mthreads/core_shapes.yaml"
+                / "benchmark/platform_shapes/_mthreads.yaml"
             )
         super().set_shapes(shape_file_path)
         if flaggems_vllm.vendor_name == "nvidia" and Path(

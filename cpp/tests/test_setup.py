@@ -212,3 +212,102 @@ class BuildTest(unittest.TestCase):
                         root,
                     )
                     self.assertIn(cann_rt, includes)
+
+    def test_hcu_uses_dtk_and_the_hip_torch_build(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            sdk = root / "dtk"
+            (root / "include").mkdir()
+            (root / "lib").mkdir()
+            (sdk / "include/hip").mkdir(parents=True)
+            (sdk / "lib").mkdir()
+            env = {"DTK_PATH": str(sdk), "FLAGGEMS_VLLM_CPP_BACKEND": "hcu"}
+            with patch.dict(os.environ, env, clear=True):
+                self.assertEqual(setup_cpp.selected_backend(), "HCU")
+                with self.assertRaisesRegex(RuntimeError, "HIP headers"):
+                    setup_cpp.resolve_build_paths("HCU", root)
+                (sdk / "include/hip/hip_runtime.h").touch()
+                with self.assertRaisesRegex(RuntimeError, "libamdhip64"):
+                    setup_cpp.resolve_build_paths("HCU", root)
+                (sdk / "lib/libamdhip64.so").touch()
+                with patch.object(setup_cpp, "find_spec") as find:
+                    actual = setup_cpp.resolve_build_paths("HCU", root)
+                    find.assert_not_called()
+                self.assertEqual(
+                    actual,
+                    (
+                        sdk,
+                        [root / "include", sdk / "include"],
+                        [root / "lib", sdk / "lib"],
+                        "$ORIGIN/../flag_gems/lib",
+                    ),
+                )
+                self.assertEqual(smoke._DEVICES["HCU"], ("cuda", "hygon"))
+            for name in ("ROCM_PATH", "HIP_PATH"):
+                with patch.dict(os.environ, {name: str(sdk)}, clear=True):
+                    self.assertEqual(setup_cpp.resolve_build_paths("HCU", root)[0], sdk)
+
+    def test_hcu_checks_native_jit_support(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "flag_gems"
+            _populate_jit_tree(root, "HCU")
+            (root / "include/flag_gems").mkdir()
+            (root / "include/flag_gems/backend_utils.h").touch()
+            with patch.object(metadata, "distribution") as lookup:
+                lookup.return_value.locate_file.return_value = root
+                lookup.return_value.version = "1.2.3"
+                for item in (
+                    "include/triton_jit/freeze.h",
+                    "share/triton_jit/scripts/gen_ssig.py",
+                ):
+                    with self.assertRaisesRegex(RuntimeError, Path(item).name):
+                        setup_cpp.native_package("HCU")
+                    (root / item).touch()
+                self.assertEqual(
+                    setup_cpp.native_package("HCU"), (root, "flag-gems-cpp-hcu==1.2.3")
+                )
+
+    def test_hcu_build_includes_megamhc_and_megamoe_sources(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            sdk = root / "dtk"
+            (root / "include").mkdir()
+            (root / "lib").mkdir()
+            (sdk / "include/hip").mkdir(parents=True)
+            (sdk / "lib").mkdir()
+            (sdk / "include/hip/hip_runtime.h").touch()
+            (sdk / "lib/libamdhip64.so").touch()
+
+            captured = {}
+
+            def fake_cpp_ext(name, **kwargs):
+                captured["name"] = name
+                captured.update(kwargs)
+                return captured
+
+            fake_torch = types.SimpleNamespace(
+                __version__="2.11.0+hip",
+                version=types.SimpleNamespace(hip="6.0", cuda=None),
+                _C=types.SimpleNamespace(_GLIBCXX_USE_CXX11_ABI=1),
+                utils=types.SimpleNamespace(
+                    cpp_extension=types.SimpleNamespace(CppExtension=fake_cpp_ext)
+                ),
+            )
+            fake_triton = types.SimpleNamespace(__version__="3.6.0")
+            with patch.dict(os.environ, {"DTK_PATH": str(sdk)}, clear=True):
+                with patch.dict(
+                    "sys.modules",
+                    {
+                        "torch": fake_torch,
+                        "torch.utils": fake_torch.utils,
+                        "torch.utils.cpp_extension": fake_torch.utils.cpp_extension,
+                        "triton": fake_triton,
+                    },
+                ):
+                    ext = setup_cpp.build_extension("HCU", root)
+
+            self.assertEqual(ext["name"], "flaggems_vllm._cpp_ops")
+            self.assertIn("csrc/hcu/mega/megamhc_shifted/host.cpp", ext["sources"])
+            self.assertIn("csrc/hcu/mega/megamoe/host.cpp", ext["sources"])
+            self.assertIn("triton_jit", ext["libraries"])
+            self.assertIn("amdhip64", ext["libraries"])

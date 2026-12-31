@@ -35,6 +35,11 @@ from pathlib import Path
 
 import yaml
 
+if __package__:
+    from .model_paths import MODELS_ROOT, model_operator_ids
+else:
+    from model_paths import MODELS_ROOT, model_operator_ids
+
 # Paths relative to repo root
 OPERATORS_YAML = "conf/operators.yaml"
 DEPRECATED_OPERATORS_YAML = "conf/deprecated_operators.yaml"
@@ -122,6 +127,13 @@ def derive_operators(changed_files: list[str], all_operators: dict) -> list[str]
             changed_ops.add("__operators_yaml_changed__")
             continue
 
+        path = Path(filepath)
+        if MODELS_ROOT in path.parents or filepath.startswith(
+            ("tests/test_models/", "benchmark/test_models/")
+        ):
+            changed_ops.update(model_operator_ids(path))
+            continue
+
         # Case 2: generic ops source file (src/flaggems_vllm/ops/<name>.py)
         m = OPS_FILE_RE.match(filepath)
         if m:
@@ -169,10 +181,11 @@ def derive_operators(changed_files: list[str], all_operators: dict) -> list[str]
             stem = m.group(1)
             if stem == "__init__":
                 continue
-            if stem in all_operators:
-                changed_ops.add(stem)
-            else:
-                changed_ops.add(stem)
+            # The MetaX module exports fused_experts_impl, matching the
+            # accuracy test selected for this path in tools/select_tests.py.
+            if filepath == "src/flaggems_vllm/runtime/backend/_metax/ops/fused_moe.py":
+                stem = "fused_experts_impl"
+            changed_ops.add(stem)
             continue
 
         # Case 6: test file changed (tests/test_<name>.py)

@@ -34,14 +34,22 @@ device = runtime.device.name
 vendor_name = runtime.device.vendor_name
 runtime.replace_customized_ops(globals())
 
+from flaggems_vllm import ops as _ops  # noqa: E402
+
+# Bind after backend replacement. As in vLLM, quant_type_id selects the
+# weight format for both Marlin families.
+fused_marlin_moe_w4a16 = _ops.fused_marlin_moe_w4a16 = fused_marlin_moe
+fused_marlin_moe_w8a16 = _ops.fused_marlin_moe_w8a16 = fused_marlin_moe
+for _name in ("fused_marlin_moe_w4a16", "fused_marlin_moe_w8a16"):
+    if _name not in _ops.__all__:
+        _ops.__all__.append(_name)
+
 # Enflame registers its combined implementation under the original decode name.
 if (
     vendor_name == "enflame"
     and "lightning_attention_decode" in globals()
     and "linear_decode_forward" not in globals()
 ):
-    from flaggems_vllm import ops as _ops
-
     linear_decode_forward = lightning_attention_decode
     _ops.linear_decode_forward = linear_decode_forward
     if "linear_decode_forward" not in _ops.__all__:
@@ -73,6 +81,8 @@ __all__ = [
     "flash_mla_sparse_spatial_prefill",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
+    "fused_marlin_moe_w4a16",
+    "fused_marlin_moe_w8a16",
     "fused_minimax_m3_qknorm_rope_kv_insert",
     "get_moe_permute_scratch",
     "gumbel_sample",
@@ -106,3 +116,18 @@ __all__ = [
     "use_symm_mem",
     "vocab_parallel_embedding",
 ]
+
+if "bmm_w8a8_int8" in globals():
+    bmm_w8a8 = _ops.bmm_w8a8 = bmm_w8a8_int8
+    if "bmm_w8a8" not in _ops.__all__:
+        _ops.__all__.append("bmm_w8a8")
+    __all__.append("bmm_w8a8")
+
+# Bind the registered ID to the implementation selected by backend dispatch.
+# Keep backend ops.megamhc modules available under their original names.
+if "mega_mhc" in globals():
+    megamhc = mega_mhc
+    __all__.append("megamhc")
+    _ops.megamhc = megamhc
+    if "megamhc" not in _ops.__all__:
+        _ops.__all__.append("megamhc")

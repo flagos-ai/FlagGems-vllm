@@ -996,6 +996,32 @@ def test_hygon_public_export_smoke():
     assert flaggems_vllm.megamoe_int8 is backend.megamoe_int8
 
 
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_public_export():
+    """Hygon must export megamoe_fp8_hygon bound to megamoe_fp8."""
+    import importlib
+
+    import flaggems_vllm
+
+    if flaggems_vllm.vendor_name != "hygon":
+        assert not hasattr(flaggems_vllm, "megamoe_fp8_hygon")
+        return
+
+    mod = importlib.import_module(  # noqa: flaggems_vllm_dispatch
+        "flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8"
+    )
+    hygon_ops = importlib.import_module(  # noqa: flaggems_vllm_dispatch
+        "flaggems_vllm.runtime.backend._hygon.ops"
+    )
+    assert callable(flaggems_vllm.megamoe_fp8_hygon)
+    assert flaggems_vllm.megamoe_fp8_hygon is mod.megamoe_fp8
+    assert hygon_ops.megamoe_fp8_hygon is mod.megamoe_fp8
+    assert flaggems_vllm.megamoe_fp8 is mod.megamoe_fp8
+    assert hygon_ops.__all__.count("megamoe_fp8_hygon") == 1
+    assert len(set(hygon_ops.__all__)) == len(hygon_ops.__all__)
+
+
 @pytest.mark.megamoe_int8
 def test_hygon_megamoe_input_tile_width():
     tile = default_tile_config(480)
@@ -1636,6 +1662,10 @@ def _run_hygon_fp8_worker(args):
         "adversarial",
         "multilayer_graph_and_guards",
         "determinism_pathological_lifecycle",
+        "dynamic_shared",
+        "independent_graphs",
+        "cpp_eager_capture_replay_resume",
+        "real_triton_hooks_and_exit_poison",
     ):
         _run_hygon_fp8_deep_worker(args)
         return
@@ -2781,6 +2811,460 @@ def _run_hygon_fp8_deep_worker(args):
                 {"case": "ipc_graph_lifecycle_6cyc_zero_leak", "ok": True}
             )
 
+        elif args.mode == "independent_graphs":
+            with (
+                _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(16) as ws_a,
+                _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(16) as ws_b,
+            ):
+                packed_a = packed
+                raw_b = tuple(_fp8_hygon_random_weights(device, 82900 + rank))
+                packed_b = ws_b.prepare_weights(*raw_b)
+                assert (
+                    packed_a._storage[0].data_ptr() != packed_b._storage[0].data_ptr()
+                )
+                inp_a = _fp8_hygon_inputs(16, 81000 + rank)
+                inp_b = _fp8_hygon_inputs(16, 82000 + rank)
+                ws_a.warmup(*inp_a, packed_a)
+                ws_b.warmup(*inp_b, packed_b)
+                ref_a = flaggems_vllm.megamoe_fp8(*inp_a, packed_a, ws_a).clone()
+                ref_b = flaggems_vllm.megamoe_fp8(*inp_b, packed_b, ws_b).clone()
+                assert not torch.equal(ref_a, ref_b)
+                torch.cuda.synchronize()
+                dist.barrier()
+
+                s_a = torch.cuda.Stream(device=device)
+                s_b = torch.cuda.Stream(device=device)
+                g_a, g_b = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+                out_a = torch.empty_like(ref_a)
+                out_b = torch.empty_like(ref_b)
+                with torch.cuda.graph(g_a, stream=s_a):
+                    out_a.copy_(flaggems_vllm.megamoe_fp8(*inp_a, packed_a, ws_a))
+                torch.cuda.synchronize()
+                dist.barrier()
+                with torch.cuda.graph(g_b, stream=s_b):
+                    out_b.copy_(flaggems_vllm.megamoe_fp8(*inp_b, packed_b, ws_b))
+                torch.cuda.synchronize()
+                dist.barrier()
+                ep_a0 = int(ws_a._epoch.item())
+                ep_b0 = int(ws_b._epoch.item())
+                for step in range(1, 3):
+                    g_a.replay()
+                    torch.cuda.synchronize()
+                    dist.barrier()
+                    assert torch.equal(out_a, ref_a)
+                    assert int(ws_a._epoch.item()) == ep_a0 + step
+                    assert int(ws_b._epoch.item()) == ep_b0 + step - 1
+                    g_b.replay()
+                    torch.cuda.synchronize()
+                    dist.barrier()
+                    assert torch.equal(out_b, ref_b)
+                    assert int(ws_b._epoch.item()) == ep_b0 + step
+                ws_a.raise_if_sync_failed()
+                ws_b.raise_if_sync_failed()
+                del g_a, g_b, packed_b, raw_b
+                out_summary["checks"].append(
+                    {"case": "independent_graphs_interleaved_replay", "ok": True}
+                )
+        elif args.mode == "cpp_eager_capture_replay_resume":
+            os.environ["FLAGGEMS_MEGAMOE_CPP_LAUNCH"] = "1"
+            with _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(16) as ws:
+                inp = _fp8_hygon_inputs(16, 83000 + rank)
+                ws.warmup(*inp, packed)
+                ws.reset_host_launch_stats()
+                side = torch.cuda.Stream(device=device)
+                default_stream = torch.cuda.current_stream(device)
+                init_ev = torch.cuda.Event()
+                done_ev = torch.cuda.Event()
+                orig_hidden = inp[0].clone()
+                inp[0].zero_()
+                init_ev.record(default_stream)
+                side.wait_event(init_ev)
+                with torch.cuda.stream(side):
+                    inp[0].copy_(orig_hidden)
+                    eager_before = flaggems_vllm.megamoe_fp8(*inp, packed, ws).clone()
+                    done_ev.record(side)
+                default_stream.wait_event(done_ev)
+                default_stream.synchronize()
+                assert done_ev.query()
+                assert eager_before.abs().sum().item() > 0
+                dist.barrier()
+                st_before = ws.host_launch_stats()
+                assert st_before["cpp_launches"] == 1
+                plan = ws._fast_host_plan
+                assert plan is not None
+                assert plan.last_launch_stream == side.cuda_stream
+                assert plan.last_launch_stream != default_stream.cuda_stream
+                g = torch.cuda.CUDAGraph()
+                captured = torch.empty_like(eager_before)
+                with torch.cuda.graph(g, stream=side):
+                    captured.copy_(flaggems_vllm.megamoe_fp8(*inp, packed, ws))
+                torch.cuda.synchronize()
+                dist.barrier()
+                st_cap = ws.host_launch_stats()
+                assert st_cap["cpp_launches"] == 1 and st_cap["triton_launches"] >= 1
+                g.replay()
+                torch.cuda.synchronize()
+                dist.barrier()
+                assert torch.equal(captured, eager_before)
+                with torch.cuda.stream(side):
+                    eager_after = flaggems_vllm.megamoe_fp8(*inp, packed, ws).clone()
+                torch.cuda.synchronize()
+                dist.barrier()
+                assert ws.host_launch_stats()["cpp_launches"] == 2
+                assert plan.last_launch_stream == side.cuda_stream
+                assert torch.equal(eager_after, eager_before)
+                ws.raise_if_sync_failed()
+                del g
+                out_summary["checks"].append(
+                    {"case": "cpp_eager_capture_replay_resume_side_stream", "ok": True}
+                )
+        elif args.mode == "real_triton_hooks_and_exit_poison":
+            import importlib
+
+            import triton
+
+            _mm = importlib.import_module(  # noqa: flaggems_vllm_dispatch
+                "flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8"
+            )
+            os.environ["FLAGGEMS_MEGAMOE_CPP_LAUNCH"] = "1"
+            with _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(16) as ws:
+                inp = _fp8_hygon_inputs(16, 84000 + rank)
+                ws.warmup(*inp, packed)
+                trace = []
+
+                def _on_enter(md):
+                    name = md.get().get("name", "")
+                    if "prepare" in name:
+                        trace.append("prep:enter")
+                    elif "persistent_fp8_megamoe" in name:
+                        trace.append("main:enter")
+
+                def _on_exit(md):
+                    name = md.get().get("name", "")
+                    if "prepare" in name:
+                        trace.append("prep:exit")
+                    elif "persistent_fp8_megamoe" in name:
+                        trace.append("main:exit")
+
+                def _prep_pre(*_a, **_kw):
+                    trace.append("prep:pre_run")
+
+                def _main_pre(*_a, **_kw):
+                    trace.append("main:pre_run")
+
+                orig_prep_pre = list(
+                    getattr(_mm._prepare_bitmap_dispatch, "pre_run_hooks", ())
+                )
+                orig_main_pre = list(
+                    getattr(_mm._persistent_fp8_megamoe, "pre_run_hooks", ())
+                )
+                try:
+                    _mm._prepare_bitmap_dispatch.pre_run_hooks = [
+                        *orig_prep_pre,
+                        _prep_pre,
+                    ]
+                    _mm._persistent_fp8_megamoe.pre_run_hooks = [
+                        *orig_main_pre,
+                        _main_pre,
+                    ]
+                    with triton.knobs.runtime.scope():
+                        triton.knobs.runtime.launch_enter_hook.add(_on_enter)
+                        triton.knobs.runtime.launch_exit_hook.add(_on_exit)
+                        out_h = flaggems_vllm.megamoe_fp8(*inp, packed, ws)
+                        torch.cuda.synchronize()
+                        dist.barrier()
+                        assert out_h.shape == (16, 5120)
+                        assert trace == [
+                            "prep:pre_run",
+                            "prep:enter",
+                            "prep:exit",
+                            "main:pre_run",
+                            "main:enter",
+                            "main:exit",
+                        ], f"Unexpected real HCU hook order: {trace}"
+
+                        def _boom_exit(md):
+                            if "persistent_fp8_megamoe" in md.get().get("name", ""):
+                                raise RuntimeError("injected real exit hook failure")
+
+                        triton.knobs.runtime.launch_exit_hook.add(_boom_exit)
+                        raised = False
+                        try:
+                            flaggems_vllm.megamoe_fp8(*inp, packed, ws)
+                        except RuntimeError as exc:
+                            raised = "injected real exit hook failure" in str(exc)
+                        assert raised and ws._poisoned is True
+                        reuse_blocked = False
+                        try:
+                            flaggems_vllm.megamoe_fp8(*inp, packed, ws)
+                        except RuntimeError as exc:
+                            reuse_blocked = "poisoned" in str(exc)
+                        assert reuse_blocked
+                finally:
+                    _mm._prepare_bitmap_dispatch.pre_run_hooks = orig_prep_pre
+                    _mm._persistent_fp8_megamoe.pre_run_hooks = orig_main_pre
+                out_summary["checks"].append(
+                    {"case": "real_triton_hooks_and_exit_poison", "ok": True}
+                )
+        elif args.mode == "dynamic_shared":
+            # 4-regime real EP8 dynamic CAP_TOKENS reuse + zero-concat shared_base
+            # + output_scale contract + multi-layer distinct shared_base HIP Graph.
+            import importlib
+
+            _hygon_fp8_impl = importlib.import_module(  # noqa: flaggems_vllm_dispatch
+                "flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8"
+            )
+
+            def _make_shared_weights(seed):
+                gg = torch.Generator(device=device).manual_seed(seed)
+                fp8 = torch.float8_e4m3fn
+                sw1 = (
+                    torch.randn(
+                        4608, 5120, generator=gg, device=device, dtype=torch.bfloat16
+                    )
+                    * 24
+                ).to(fp8)
+                ss1 = torch.rand(4608, generator=gg, device=device) * 0.0004 + 0.0003
+                sw2 = (
+                    torch.randn(
+                        5120, 2304, generator=gg, device=device, dtype=torch.bfloat16
+                    )
+                    * 24
+                ).to(fp8)
+                ss2 = torch.rand(5120, generator=gg, device=device) * 0.0004 + 0.0003
+                return sw1, ss1, sw2, ss2
+
+            def _shared_fp32_ref(hidden, sw1, ss1, sw2, ss2, *, dense):
+                fp8 = torch.float8_e4m3fn
+                x = hidden.to(torch.float32)
+                amax = x.abs().amax(dim=-1, keepdim=True).clamp(min=1e-4)
+                x_s = amax / 448.0
+                x_q = (x / x_s).clamp(-448.0, 448.0).to(fp8).to(torch.float32)
+                gu = (x_q @ sw1.to(torch.float32).T) * x_s * ss1[None, :]
+                gate = gu[:, :2304].clamp(max=10.0)
+                up = gu[:, 2304:].clamp(-10.0, 10.0)
+                z = (gate * up) * torch.reciprocal(1.0 + torch.exp(-gate))
+                group = 384 if dense else 128
+                z = z.reshape(-1, group)
+                peak = z.abs().amax(1, keepdim=True).clamp_min(1.0e-4)
+                unscaled = z.bfloat16().float() if dense else z
+                qz = (
+                    ((unscaled * 448.0) * torch.reciprocal(peak))
+                    .clamp(-448.0, 448.0)
+                    .to(fp8)
+                )
+                dequantized = (qz.float() * (peak / 448.0)).reshape(hidden.shape[0], -1)
+                return (
+                    ((dequantized @ sw2.to(torch.float32).T) * ss2[None, :])
+                    .bfloat16()
+                    .float()
+                    .cpu()
+                )
+
+            sw1_a, ss1_a, sw2_a, ss2_a = _make_shared_weights(71001 + rank)
+            sw1_b, ss1_b, sw2_b, ss2_b = _make_shared_weights(72001 + rank)
+
+            with _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(
+                1024, local_scratch_pool=pool
+            ) as ws_pack:
+                torch.cuda.synchronize()
+                torch.cuda.reset_peak_memory_stats(device)
+                base_alloc = torch.cuda.memory_allocated(device)
+                packed_sh_a = ws_pack.append_shared_expert_to_packed_weights(
+                    packed, sw1_a, ss1_a, sw2_a, ss2_a
+                )
+                torch.cuda.synchronize()
+                peak_delta_mib = (
+                    torch.cuda.max_memory_allocated(device) - base_alloc
+                ) / (1024**2)
+                assert peak_delta_mib <= 48.0, f"peak delta too high: {peak_delta_mib}"
+                for a_t, b_t in zip(packed._storage, packed_sh_a._storage):
+                    assert a_t.data_ptr() == b_t.data_ptr()
+                packed_sh_b = ws_pack.append_shared_expert_to_packed_weights(
+                    packed, sw1_b, ss1_b, sw2_b, ss2_b
+                )
+
+            regime_seqs = [
+                (42, (42, 27, 32, 42)),
+                (96, (96, 52, 73, 96)),
+                (200, (200, 104, 137, 200)),
+                (1024, (1024, 256, 365, 1024)),
+            ]
+            for cap, seq in regime_seqs:
+                with _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(
+                    cap, local_scratch_pool=pool
+                ) as ws:
+                    warm_inp = _fp8_hygon_inputs(cap, 73000 + cap + rank)
+                    ws.warmup(*warm_inp, packed_sh_a, output_scale=1.5)
+                    ws.warmup(*warm_inp, packed, output_scale=1.5)
+                    cc_before = _hygon_fp8_impl.get_compile_counts()
+                    dense = cap * 8 * 6 >= 13 * 384
+                    for step_idx, tok in enumerate(seq):
+                        inp = _fp8_hygon_inputs(tok, 74000 + cap * 10 + step_idx + rank)
+                        y_r = flaggems_vllm.megamoe_fp8(
+                            *inp, packed, ws, output_scale=1.5
+                        ).clone()
+                        y_sh = flaggems_vllm.megamoe_fp8(
+                            *inp, packed_sh_a, ws, output_scale=1.5
+                        ).clone()
+                        torch.cuda.synchronize()
+                        dist.barrier()
+                        assert int(ws.sync_status.item()) == 0
+                        ref_r = _fp8_hygon_reference(
+                            inp, weights, rank, output_scale=1.5
+                        )
+                        ref_sh = (
+                            (
+                                ref_r
+                                + _shared_fp32_ref(
+                                    inp[0], sw1_a, ss1_a, sw2_a, ss2_a, dense=dense
+                                )
+                            )
+                            .bfloat16()
+                            .float()
+                        )
+                        _fp8_hygon_assert_error(
+                            _fp8_hygon_measure_error(y_r, ref_r, 1.5), tok, 1.5
+                        )
+                        _fp8_hygon_assert_error(
+                            _fp8_hygon_measure_error(y_sh, ref_sh, 1.5), tok, 1.5
+                        )
+                    cc_after = _hygon_fp8_impl.get_compile_counts()
+                    assert (
+                        cc_after == cc_before
+                    ), f"online recompile: {cc_before} -> {cc_after}"
+                    out_summary["checks"].append(
+                        {"case": f"dyn_cap{cap}_shared_and_routed", "ok": True}
+                    )
+
+            with _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(
+                42, local_scratch_pool=pool
+            ) as ws:
+                h_m, ids_m, w_m = _fp8_hygon_inputs(32, 76001 + rank)
+                ids_masked = torch.full_like(ids_m, -1)
+                w_zero = torch.zeros_like(w_m)
+                scale_suite = (0.0, 0.125, 1.0, 1.5, -1.5)
+                warm_42 = _fp8_hygon_inputs(42, 76100 + rank)
+                ws.warmup(*warm_42, packed, output_scale=1.0)
+                for sc in scale_suite:
+                    ws.warmup(*warm_42, packed_sh_a, output_scale=sc)
+
+                # Boundary check: all-masked routing with output_scale=0.0 returns shared only.
+                y_masked_s0 = flaggems_vllm.megamoe_fp8(
+                    h_m, ids_masked, w_zero, packed_sh_a, ws, output_scale=0.0
+                ).clone()
+                torch.cuda.synchronize()
+                dist.barrier()
+                assert int(ws.sync_status.item()) == 0
+                ref_sh_only = _shared_fp32_ref(
+                    h_m, sw1_a, ss1_a, sw2_a, ss2_a, dense=False
+                )
+                assert torch.count_nonzero(y_masked_s0) > 0
+                _fp8_hygon_assert_error(
+                    _fp8_hygon_measure_error(y_masked_s0, ref_sh_only, 1.0), 32, 1.0
+                )
+
+                # Active valid-routing shared fusion output_scale contract (Eager + HIP Graph):
+                # verify routed experts are strictly active, output_scale=0 leaves only shared,
+                # positive/fractional/negative scales scale ONLY routed (not shared) with
+                # BF16(BF16(BF16(routed_fp32) * output_scale) + BF16(shared_fp32)) rounding.
+                assert bool((ids_m >= 0).all()) and int(torch.count_nonzero(w_m)) > 0
+                y_routed_1 = flaggems_vllm.megamoe_fp8(
+                    h_m, ids_m, w_m, packed, ws, output_scale=1.0
+                ).clone()
+                torch.cuda.synchronize()
+                dist.barrier()
+                assert int(torch.count_nonzero(y_routed_1)) > 0
+
+                eager_by_scale = {}
+                for sc in scale_suite:
+                    y_sc = flaggems_vllm.megamoe_fp8(
+                        h_m, ids_m, w_m, packed_sh_a, ws, output_scale=sc
+                    ).clone()
+                    torch.cuda.synchronize()
+                    dist.barrier()
+                    assert int(ws.sync_status.item()) == 0
+                    eager_by_scale[sc] = y_sc
+                    if sc == 0.0:
+                        assert torch.equal(y_sc, y_masked_s0)
+                        _fp8_hygon_assert_error(
+                            _fp8_hygon_measure_error(y_sc, ref_sh_only, 1.0), 32, 1.0
+                        )
+                    else:
+                        ref_r_sc = _fp8_hygon_reference(
+                            (h_m, ids_m, w_m), weights, rank, output_scale=sc
+                        )
+                        ref_sc = (ref_r_sc + ref_sh_only).bfloat16().float()
+                        err_scale = max(1.0, abs(sc))
+                        _fp8_hygon_assert_error(
+                            _fp8_hygon_measure_error(y_sc, ref_sc, err_scale),
+                            32,
+                            err_scale,
+                        )
+
+                # Confirm output_scale scales only routed experts (not shared):
+                # (y(+1.5) + y(-1.5)) / 2 cancels routed and recovers unscaled shared.
+                assert not torch.equal(eager_by_scale[0.0], eager_by_scale[1.0])
+                assert not torch.equal(eager_by_scale[1.5], eager_by_scale[-1.5])
+                shared_recovered = (
+                    (eager_by_scale[1.5].float() + eager_by_scale[-1.5].float()) * 0.5
+                ).bfloat16()
+                _fp8_hygon_assert_error(
+                    _fp8_hygon_measure_error(shared_recovered, ref_sh_only, 1.0),
+                    32,
+                    1.0,
+                )
+
+                ea = eager_by_scale[1.5]
+                eb = flaggems_vllm.megamoe_fp8(
+                    h_m, ids_m, w_m, packed_sh_b, ws, output_scale=1.5
+                ).clone()
+                assert not torch.equal(ea, eb)
+                cap_stream = torch.cuda.Stream(device=device)
+                cap_stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(cap_stream):
+                    for sc in scale_suite:
+                        flaggems_vllm.megamoe_fp8(
+                            h_m, ids_m, w_m, packed_sh_a, ws, output_scale=sc
+                        )
+                    flaggems_vllm.megamoe_fp8(
+                        h_m, ids_m, w_m, packed_sh_b, ws, output_scale=1.5
+                    )
+                torch.cuda.current_stream().wait_stream(cap_stream)
+                torch.cuda.synchronize()
+                dist.barrier()
+                gr = torch.cuda.CUDAGraph()
+                g_by_scale = {sc: torch.empty_like(ea) for sc in scale_suite}
+                gb = torch.empty_like(eb)
+                with torch.cuda.graph(gr, stream=cap_stream):
+                    for sc in scale_suite:
+                        g_by_scale[sc].copy_(
+                            flaggems_vllm.megamoe_fp8(
+                                h_m, ids_m, w_m, packed_sh_a, ws, output_scale=sc
+                            )
+                        )
+                    gb.copy_(
+                        flaggems_vllm.megamoe_fp8(
+                            h_m, ids_m, w_m, packed_sh_b, ws, output_scale=1.5
+                        )
+                    )
+                torch.cuda.synchronize()
+                dist.barrier()
+                gr.replay()
+                torch.cuda.synchronize()
+                dist.barrier()
+                for sc in scale_suite:
+                    assert torch.equal(g_by_scale[sc], eager_by_scale[sc])
+                assert torch.equal(gb, eb)
+                assert int(ws.sync_status.item()) == 0
+                del gr
+                out_summary["checks"].append(
+                    {
+                        "case": "shared_scale_suite_and_multilayer_graph_T32_cap42",
+                        "ok": True,
+                    }
+                )
+
         (args.output / f"{args.mode}-rank{rank}.json").write_text(
             json.dumps(out_summary, indent=2) + "\n"
         )
@@ -2927,9 +3411,12 @@ def test_megamoe_fp8_hygon_dynamic_token_parameters():
     )
 
     for kernel, lengths in (
-        (_prepare_bitmap_dispatch, ("ROWS", "MAX_BLOCKS")),
-        (_prepare_routed_dispatch, ("ROWS", "MAX_BLOCKS")),
-        (_persistent_fp8_megamoe, ("TOKENS",)),
+        (_prepare_bitmap_dispatch, ("ROWS", "CAP_TOKENS", "MAX_BLOCKS")),
+        (
+            _prepare_routed_dispatch,
+            ("ROWS", "CAP_TOKENS", "MAX_BLOCKS", "SH_BASE_CLR"),
+        ),
+        (_persistent_fp8_megamoe, ("TOKENS", "CAP_TOKENS")),
     ):
         params = {p.name: p for p in kernel.params}
         for name in lengths:
@@ -3006,6 +3493,1423 @@ def test_megamoe_fp8_hygon_raise_if_sync_failed(monkeypatch):
     ws._slab = None
     with pytest.raises(RuntimeError, match="closed"):
         ws.raise_if_sync_failed()
+
+
+def _load_hygon_fp8_mod():
+    import importlib
+
+    return importlib.import_module(  # noqa: flaggems_vllm_dispatch
+        "flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8"
+    )
+
+
+_CPU_PACKED_WEIGHT_TEMPLATE = None
+
+
+def _make_test_packed_weights(mod, *, has_shared=True):
+    """Create valid MM16 packed weights on CPU with minimal physical RSS."""
+    global _CPU_PACKED_WEIGHT_TEMPLATE
+    if _CPU_PACKED_WEIGHT_TEMPLATE is None:
+        _CPU_PACKED_WEIGHT_TEMPLATE = (
+            torch.empty(mod._PACKED_W1_SHAPE, dtype=torch.float8_e4m3fn),
+            torch.empty(mod._PACKED_S1_SHAPE, dtype=torch.float32),
+            torch.empty(mod._PACKED_W2_SHAPE, dtype=torch.float8_e4m3fn),
+            torch.empty(mod._PACKED_S2_SHAPE, dtype=torch.float32),
+            torch.empty(mod._SHARED_BASE_BYTES, dtype=torch.uint8),
+        )
+    w1, s1, w2, s2, sb_base = _CPU_PACKED_WEIGHT_TEMPLATE
+    return mod.HygonFP8MegaMoEWeights(
+        (w1, s1, w2, s2), _shared_base=(sb_base if has_shared else None)
+    )
+
+
+def _make_fake_ipc_slab(mod, base_addr, pg):
+    import ctypes as ct
+
+    slab = object.__new__(mod._HipIpcSlab)
+    slab.device = torch.device("cpu")
+    slab.group = pg
+    slab._group_identity = (pg, True)
+    slab.base = ct.c_void_p(base_addr)
+    slab._mapped = [ct.c_void_p(base_addr + 0x10)]
+    slab.peer_bases = [base_addr, base_addr + 0x10]
+    return slab
+
+
+def _require_native_cpp_ops(mod):
+    ext = mod._host.extension()
+    if ext is None:
+        pytest.skip(
+            f"flaggems_vllm._cpp_ops unavailable ({mod._host.last_load_error()})"
+        )
+    return ext
+
+
+def _make_fake_host_plan_workspace(
+    mod,
+    *,
+    cap_tokens=1024,
+    block_m=64,
+    is_bitmap=False,
+    has_placement=False,
+    has_shared=True,
+    ids_dtype=torch.int32,
+    output_scale=1.0,
+    host_launcher=None,
+    prep_fn_addr=0x11110000,
+    main_fn_addr=0x22220000,
+):
+    """Construct a pure-CPU fake workspace with realistic kernel metadata."""
+    import types
+
+    ws = mod.HygonFP8MegaMoEWorkspace.__new__(mod.HygonFP8MegaMoEWorkspace)
+    ws.tokens = cap_tokens
+    ws.rank = 0
+    ws.device = torch.device("cpu")
+    ws._device_index = 0
+    ws._device_is_gfx938 = True
+    ws._hidden_shape = (cap_tokens, 5120)
+    ws._route_shape = (cap_tokens, 6)
+    ws._slab = object()
+    ws._route_slab = None
+    ws._poisoned = False
+    ws._block_m = block_m
+    ws._quant_group = 128 if is_bitmap else 384
+    ws._ring_slots = 128 if is_bitmap else 256
+    ws._mask_words = ((cap_tokens * 6 + 31) // 32) if is_bitmap else 0
+    ws._regime_sig = mod.regime_signature(cap_tokens, 256)
+    ws._persistent_sync = types.SimpleNamespace(ncta=256)
+    ws._output = torch.empty((cap_tokens, 5120), dtype=torch.bfloat16)
+    ws._output_orig = ws._output
+    ws._output_data_ptr = int(ws._output.data_ptr())
+    ws._failed_host_plan_keys = set()
+    ws._prepared_weights_class = mod.HygonFP8MegaMoEWeights
+    ws._host_launcher = host_launcher
+    ws._host_plans = {}
+    ws._fast_host_plan = None
+    ws._fast_host_plan_tle = None
+    ws._valid_rows_mask_bytes = None
+    ws._dynamic_launchers = {}
+    ws._warmed_tle_requests = {}
+    ws._triton_launches = 0
+    ws._prewarm_weights_ok = 0
+    ws._prewarm_weights_failed = 0
+    ws.last_prewarm_error = None
+
+    class _FakeRun:
+        def __call__(self, *args, **kwargs):
+            return None
+
+    _FakeRun.__module__ = "triton.backends.hcu.driver"
+    fake_run = _FakeRun()
+
+    prep_kernel = (
+        mod._prepare_bitmap_dispatch if is_bitmap else mod._prepare_routed_dispatch
+    )
+    n_prep_ptrs = 21 if is_bitmap else 23
+    prep_arg_names = tuple(prep_kernel.arg_names)
+    prep_sig = {
+        name: (
+            "*i32"
+            if idx < n_prep_ptrs
+            else (
+                "i32"
+                if name in ("ROWS", "CAP_TOKENS", "MAX_BLOCKS", "SH_BASE_CLR")
+                else "constexpr"
+            )
+        )
+        for idx, name in enumerate(prep_arg_names)
+    }
+    main_arg_names = tuple(mod._persistent_fp8_megamoe.arg_names)
+    main_sig = {
+        name: (
+            "*i32"
+            if idx < 41
+            else ("i32" if name in ("TOKENS", "CAP_TOKENS") else "constexpr")
+        )
+        for idx, name in enumerate(main_arg_names)
+    }
+
+    dummy_t = torch.empty((16,), dtype=torch.int32)
+    prep_base_args = (dummy_t,) * (n_prep_ptrs - 4)
+    main_base_args = (dummy_t,) * 7 + (ws._output,) + (dummy_t,) * (41 - 5 - 8)
+
+    sh_base_cap = (8 * cap_tokens * 6) // block_m + 48
+    max_blocks_cap = sh_base_cap + (cap_tokens + block_m - 1) // block_m
+    tle_enabled = mod._tle_set_layout_enabled()
+    base_prep_params = {
+        "HAS_PLACEMENT": has_placement,
+        "ADVANCE_EPOCH": True,
+        "ROWS": cap_tokens,
+        "CAP_TOKENS": cap_tokens,
+        "MAX_BLOCKS": max_blocks_cap,
+        "M": block_m,
+        "HAS_SHARED": has_shared,
+        "USE_TLE_SET_LAYOUT": tle_enabled,
+        "PE": 0,
+        "RING_SLOTS": ws._ring_slots,
+    }
+    if is_bitmap:
+        base_prep_params.update(TILE_E=16, NCTA=256)
+        prep_grid_x = cap_tokens + (384 // 16) * ws._mask_words
+    else:
+        base_prep_params.update(
+            SHARE_PROJECTION=ws._quant_group == 384,
+            GROUPS=2304 // ws._quant_group,
+            SH_BASE_CLR=sh_base_cap,
+        )
+        prep_grid_x = cap_tokens + (cap_tokens * 6 + 255) // 256
+
+    base_main_params = {
+        "PE": 0,
+        "WORLD": 8,
+        "WORLD_POW2": 8,
+        "NCTA": 256,
+        "LIMIT": mod._MAX_SPINS,
+        "TOKENS": cap_tokens,
+        "CAP_TOKENS": cap_tokens,
+        "COMPACT": is_bitmap,
+        "BITMAP_STRIDE": triton.next_power_of_2(max(1, ws._mask_words)),
+        "WHOLE_TOKEN": cap_tokens >= 256,
+        "E": 48,
+        "EXPERTS": 384,
+        "EPAD": 64,
+        "H": 5120,
+        "I": 2304,
+        "TOP": 6,
+        "M": block_m,
+        "W1K": 128,
+        "W2K": 128,
+        "W2N": 128,
+        "GROUP": ws._quant_group,
+        "COMBINE_WIDTH": ws._regime_sig[5],
+        "OUTPUT_SCALE": float(output_scale),
+        "RING_SLOTS": ws._ring_slots,
+        "HAS_SHARED": has_shared,
+    }
+
+    prep_param_tuple = tuple(
+        base_prep_params[name] for name in prep_arg_names[n_prep_ptrs:]
+    )
+    main_param_tuple = tuple(base_main_params[name] for name in main_arg_names[41:])
+
+    class _FakeCompiled:
+        def __init__(self, sig, fn_addr, md):
+            self.run = fake_run
+            self.metadata = md
+            self.src = types.SimpleNamespace(signature=sig)
+            self.function = fn_addr
+            self.packed_metadata = md
+
+        def __getitem__(self, _grid):
+            return lambda *a, **kw: None
+
+    def _mk_compiled(sig, fn_addr, warps, shared_bytes):
+        md = types.SimpleNamespace(
+            warp_size=64,
+            num_ctas=1,
+            num_warps=warps,
+            shared=shared_bytes,
+            launch_cooperative_grid=False,
+            global_scratch_size=0,
+            profile_scratch_size=0,
+            tensordesc_meta=None,
+            debug_enabled=False,
+            debug_launch_hidden_arg=False,
+        )
+        return _FakeCompiled(sig, fn_addr, md)
+
+    prep_compiled = _mk_compiled(
+        prep_sig, prep_fn_addr, 8 if (is_bitmap or has_shared) else 4, 32
+    )
+    main_compiled = _mk_compiled(main_sig, main_fn_addr, 4, 8192)
+    prep_entry = mod._CompiledLauncher(
+        runner=lambda *a, **kw: None,
+        fast=mod._FastKernelHandle(
+            run=fake_run,
+            grid_x=prep_grid_x,
+            grid_y=1,
+            grid_z=1,
+            function=prep_fn_addr,
+            packed_metadata=prep_compiled.metadata,
+        ),
+        fixed_args=prep_base_args + prep_param_tuple,
+    )
+    main_entry = mod._CompiledLauncher(
+        runner=lambda *a, **kw: None,
+        fast=mod._FastKernelHandle(
+            run=fake_run,
+            grid_x=256,
+            grid_y=1,
+            grid_z=1,
+            function=main_fn_addr,
+            packed_metadata=main_compiled.metadata,
+        ),
+        fixed_args=main_base_args + main_param_tuple,
+    )
+    key = (ids_dtype, bool(has_placement), float(output_scale), bool(has_shared))
+    ws._persistent_launchers = mod._LauncherCache(
+        {
+            key: (
+                (prep_entry, main_entry),
+                (
+                    prep_compiled,
+                    main_compiled,
+                    prep_base_args,
+                    main_base_args,
+                    prep_kernel,
+                    base_prep_params,
+                    base_main_params,
+                ),
+            )
+        }
+    )
+    ws._warmed_tle_requests[key] = tle_enabled
+    return ws, key
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_dynamic_regimes_and_cache_reuse(monkeypatch):
+    """Regime reps cover 1..1024 and reuse binaries without stale length args."""
+    from types import SimpleNamespace
+
+    mod = _load_hygon_fp8_mod()
+    reps = mod.regime_representative_tokens()
+    assert len(reps) == 11
+    assert {mod.regime_signature(t) for t in reps} == {
+        mod.regime_signature(t) for t in range(1, 1025)
+    }
+
+    monkeypatch.setattr(mod, "_COMPILED_PREP_CACHE", {})
+    monkeypatch.setattr(mod, "_COMPILED_MAIN_CACHE", {})
+    monkeypatch.setattr(mod, "_COMPILE_COUNTS", {"prep": 0, "main": 0})
+    monkeypatch.setattr(
+        mod.dist,
+        "all_gather_object",
+        lambda out, obj, group=None: out.__setitem__(slice(None), [obj] * len(out)),
+    )
+
+    class _AlignedTensor:
+        def __init__(self, ptr, dtype=torch.bfloat16):
+            self._ptr = ptr
+            self.dtype = dtype
+
+        def data_ptr(self):
+            return self._ptr
+
+    class _FakeCompiled:
+        def __init__(self, tag):
+            self.tag = tag
+
+        def __getitem__(self, grid):
+            return lambda *args, stream=None: (self.tag, grid, stream, args)
+
+    class _FakeJit:
+        def __init__(self, tag, arg_names):
+            self.tag = tag
+            self.arg_names = arg_names
+            self.warmups = []
+
+        def warmup(self, *args, grid=None, **kwargs):
+            self.warmups.append((grid, dict(kwargs)))
+            return _FakeCompiled(f"{self.tag}-{len(self.warmups)}")
+
+    fake_prep = _FakeJit(
+        "prep",
+        [
+            "h",
+            "ids",
+            "w",
+            "p",
+            "tail",
+            "HAS_PLACEMENT",
+            "ADVANCE_EPOCH",
+            "ROWS",
+            "CAP_TOKENS",
+            "PE",
+            "MAX_BLOCKS",
+            "RING_SLOTS",
+            "M",
+            "HAS_SHARED",
+            "SHARE_PROJECTION",
+            "GROUPS",
+            "SH_BASE_CLR",
+        ],
+    )
+    fake_main = _FakeJit(
+        "main",
+        [
+            "w1",
+            "s1",
+            "w2",
+            "s2",
+            "shared_base",
+            "tail",
+            "PE",
+            "WORLD",
+            "WORLD_POW2",
+            "NCTA",
+            "LIMIT",
+            "TOKENS",
+            "CAP_TOKENS",
+            "COMPACT",
+            "BITMAP_STRIDE",
+            "WHOLE_TOKEN",
+            "E",
+            "EXPERTS",
+            "EPAD",
+            "H",
+            "I",
+            "TOP",
+            "M",
+            "W1K",
+            "W2K",
+            "W2N",
+            "GROUP",
+            "COMBINE_WIDTH",
+            "OUTPUT_SCALE",
+            "RING_SLOTS",
+            "HAS_SHARED",
+        ],
+    )
+    monkeypatch.setattr(mod, "_prepare_routed_dispatch", fake_prep)
+    monkeypatch.setattr(mod, "_persistent_fp8_megamoe", fake_main)
+
+    def _make_ws(tokens):
+        ws = mod.HygonFP8MegaMoEWorkspace.__new__(mod.HygonFP8MegaMoEWorkspace)
+        ws.tokens = tokens
+        ws.rank = 0
+        ws.device = torch.device("cpu")
+        ws._device_index = 0
+        ws._mask_words = 0
+        ws._block_m = 64
+        ws._quant_group = 384
+        ws._ring_slots = 128
+        ws._slab = SimpleNamespace(group="g")
+        ws._persistent_sync = SimpleNamespace(ncta=256)
+        ws._block_input_ready = SimpleNamespace(numel=lambda: (48 * tokens) // 64 + 48)
+        ws._persistent_launchers = {}
+        return ws
+
+    args_prep = (
+        _AlignedTensor(0x100, torch.bfloat16),
+        _AlignedTensor(0x200, torch.int32),
+        _AlignedTensor(0x300, torch.float32),
+        _AlignedTensor(0x400, torch.int32),
+        _AlignedTensor(0x500, torch.int32),
+    )
+    args_main = tuple(_AlignedTensor(0x1000 + 0x100 * i) for i in range(6))
+    key = (torch.int32, False, 1.0, True)
+
+    ws256, ws365 = _make_ws(256), _make_ws(365)
+    assert not ws256.is_warmed(torch.int32, False, 1.0, has_shared=True)
+    ws256._warmup_persistent(key, args_prep, args_main)
+    ws365._warmup_persistent(key, args_prep, args_main)
+    assert ws256.is_warmed(torch.int32, False, 1.0, has_shared=True)
+    assert ws365.is_warmed(torch.int32, False, 1.0, has_shared=True)
+    assert mod.get_compile_counts() == {"prep": 1, "main": 1}
+    assert fake_main.warmups[0][1]["waves_per_eu"] == 2
+    assert "sanitize_overflow" not in fake_main.warmups[0][1]
+
+    ((p256_run, _, p256_fix), (_, _, m256_fix)), meta256 = ws256._persistent_launchers[
+        key
+    ]
+    ((p365_run, _, p365_fix), (_, _, m365_fix)), meta365 = ws365._persistent_launchers[
+        key
+    ]
+    assert meta256[0] is meta365[0] and meta256[1] is meta365[1]
+    _, grid256, _, _ = p256_run(stream=0)
+    _, grid365, _, _ = p365_run(stream=0)
+    assert grid256 == (256 + triton.cdiv(256 * 6, 256), 1, 1)
+    assert grid365 == (365 + triton.cdiv(365 * 6, 256), 1, 1)
+    rows_idx = (len(args_prep) - 4) + fake_prep.arg_names.index("ROWS") - len(args_prep)
+    cap_p_idx = (
+        (len(args_prep) - 4) + fake_prep.arg_names.index("CAP_TOKENS") - len(args_prep)
+    )
+    tok_idx = (
+        (len(args_main) - 5) + fake_main.arg_names.index("TOKENS") - len(args_main)
+    )
+    cap_m_idx = (
+        (len(args_main) - 5) + fake_main.arg_names.index("CAP_TOKENS") - len(args_main)
+    )
+    assert p256_fix[rows_idx] == 256 and p256_fix[cap_p_idx] == 256
+    assert p365_fix[rows_idx] == 365 and p365_fix[cap_p_idx] == 365
+    assert m256_fix[tok_idx] == 256 and m256_fix[cap_m_idx] == 256
+    assert m365_fix[tok_idx] == 365 and m365_fix[cap_m_idx] == 365
+
+    (dyn_p_run, _, dyn_p_fix), (_, _, dyn_m_fix) = ws365._bind_dynamic_launchers(
+        key, ws365._persistent_launchers[key], 300
+    )
+    assert mod.get_compile_counts() == {"prep": 1, "main": 1}
+    assert dyn_p_run(stream=0)[1] == (300 + triton.cdiv(300 * 6, 256), 1, 1)
+    assert dyn_p_fix[rows_idx] == 300 and dyn_p_fix[cap_p_idx] == 365
+    assert dyn_m_fix[tok_idx] == 300 and dyn_m_fix[cap_m_idx] == 365
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_weights_and_shared_packing_contracts():
+    """Verify zero-concat shared_base append, immutability, and in-place alias guards."""
+    if not hasattr(torch, "float8_e4m3fn"):
+        pytest.skip("float8_e4m3fn not supported")
+    mod = _load_hygon_fp8_mod()
+    ws = mod.HygonFP8MegaMoEWorkspace.__new__(mod.HygonFP8MegaMoEWorkspace)
+    ws._slab = object()
+    ws.device = torch.device("cpu")
+    ws._prepared_weights_class = mod.HygonFP8MegaMoEWeights
+    ws._prepared_w1_k = 128
+
+    # 1. Zero-concat append_shared_expert_to_packed_weights preserves routed storage.
+    pw_routed = _make_test_packed_weights(mod, has_shared=False)
+    g = torch.Generator(device="cpu").manual_seed(2026)
+    h, i_dim = mod._HIDDEN, mod._INTERMEDIATE
+    sh_w1_u8 = torch.randint(0, 127, (2 * i_dim, h), dtype=torch.uint8, generator=g)
+    sh_s1 = torch.rand(2 * i_dim, generator=g) * 0.02 + 0.01
+    sh_w2_u8 = torch.randint(0, 127, (h, i_dim), dtype=torch.uint8, generator=g)
+    sh_s2 = torch.rand(h, generator=g) * 0.02 + 0.01
+
+    pw_appended = ws.append_shared_expert_to_packed_weights(
+        pw_routed,
+        sh_w1_u8.view(torch.float8_e4m3fn),
+        sh_s1,
+        sh_w2_u8.view(torch.float8_e4m3fn),
+        sh_s2,
+    )
+    assert pw_appended.has_shared and not pw_routed.has_shared
+    for a, b in zip(pw_routed._storage, pw_appended._storage):
+        assert a is b and a.data_ptr() == b.data_ptr()
+    sb = pw_appended._shared_base
+    assert sb.dtype is torch.uint8 and sb.numel() == mod._SHARED_BASE_BYTES
+    ref_w1 = (
+        sh_w1_u8.reshape(2, (2 * i_dim) // 256, 2, 4, 16, h // 128, 2, 2, 2, 2, 8)
+        .permute(1, 5, 0, 2, 6, 3, 7, 8, 4, 9, 10)
+        .contiguous()
+        .view(-1)
+    )
+    ref_w2 = (
+        sh_w2_u8.reshape(h // 128, 2, 4, 16, i_dim // 128, 2, 2, 2, 2, 8)
+        .permute(0, 4, 1, 5, 2, 6, 7, 3, 8, 9)
+        .contiguous()
+        .view(-1)
+    )
+    assert torch.equal(sb[: mod._SHARED_W1_BYTES], ref_w1)
+    assert torch.equal(sb[mod._SHARED_W2_OFF : mod._SHARED_S1_OFF], ref_w2)
+    assert torch.equal(
+        sb[mod._SHARED_S1_OFF : mod._SHARED_S2_OFF].view(torch.float32), sh_s1
+    )
+    assert torch.equal(
+        sb[mod._SHARED_S2_OFF : mod._SHARED_BASE_BYTES].view(torch.float32), sh_s2
+    )
+
+    # 2. Packed weights reject mutation.
+    with pytest.raises((AttributeError, TypeError)):
+        pw_appended._storage = ()
+
+    # 3. prepare_weights_in_place rejects double-packing (including view/detach aliases)
+    #    and rejects overlapping weight/scale storages before mutating memory.
+    ws._validate_raw_weights = lambda *_a, **_kw: None
+    w1_marked = torch.zeros(1, dtype=torch.float8_e4m3fn).expand(48, 4608, 5120)
+    w2_sep = torch.zeros(1, dtype=torch.float8_e4m3fn).expand(48, 5120, 2304)
+    s1_sep = torch.zeros(1, dtype=torch.float32).expand(48, 4608)
+    s2_sep = torch.zeros(1, dtype=torch.float32).expand(48, 5120)
+    mod._mark_storage_packed_in_place(w1_marked)
+    with pytest.raises(RuntimeError, match="already packed in place"):
+        ws.prepare_weights_in_place(w1_marked.detach(), s1_sep, w2_sep, s2_sep)
+
+    base = torch.zeros(1024, dtype=torch.uint8)
+    w1_alias = base[:1].view(torch.float8_e4m3fn).expand(48, 4608, 5120)
+    w2_alias = base[:1].view(torch.float8_e4m3fn).expand(48, 5120, 2304)
+    s1_alias = base[:4].view(torch.float32).expand(48, 4608)
+    with pytest.raises(ValueError, match="must not alias each other"):
+        ws.prepare_weights_in_place(w1_alias, s1_sep, w2_alias, s2_sep)
+    with pytest.raises(ValueError, match="must not alias each other"):
+        ws.prepare_weights_in_place(w1_alias, s1_alias, w2_sep, s2_sep)
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_tle_is_tle_supported_gate(monkeypatch):
+    """Verify TLE capability detection honors tle.is_tle_supported('gpu.set_layout')."""
+    import types
+
+    mod = _load_hygon_fp8_mod()
+    fake_lang = types.SimpleNamespace(
+        gpu=types.SimpleNamespace(
+            set_layout=object(),
+            BlockEncoding=object(),
+            SlicedEncoding=object(),
+        )
+    )
+    seen_queries = []
+
+    def _supported(name):
+        seen_queries.append(name)
+        return True
+
+    monkeypatch.setattr(mod, "tle", fake_lang)
+    monkeypatch.setattr(
+        mod, "tle_api", types.SimpleNamespace(is_tle_supported=_supported)
+    )
+    assert mod._detect_tle_set_layout_support() is True
+    assert seen_queries == ["gpu.set_layout"]
+
+    monkeypatch.setattr(
+        mod,
+        "tle_api",
+        types.SimpleNamespace(is_tle_supported=lambda _name: False),
+    )
+    assert mod._detect_tle_set_layout_support() is False
+
+    def _boom(_name):
+        raise RuntimeError("backend query failed")
+
+    monkeypatch.setattr(mod, "tle_api", types.SimpleNamespace(is_tle_supported=_boom))
+    assert mod._detect_tle_set_layout_support() is False
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_tle_set_layout_env_toggle_and_fallback(monkeypatch):
+    """Verify TLE env parsing, ON->OFF->ON workspace invalidation, and compile fallback."""
+    import types
+
+    mod = _load_hygon_fp8_mod()
+    monkeypatch.setattr(mod, "_HAS_TLE_SET_LAYOUT_HOST", True)
+    monkeypatch.delenv("FLAGGEMS_MEGAMOE_ENABLE_TLE_SET_LAYOUT", raising=False)
+    assert mod._tle_set_layout_enabled() is True
+    for val in ("0", "false", "no", "off"):
+        monkeypatch.setenv("FLAGGEMS_MEGAMOE_ENABLE_TLE_SET_LAYOUT", val)
+        assert mod._tle_set_layout_enabled() is False
+    for val in ("1", "true", "YES", "on"):
+        monkeypatch.setenv("FLAGGEMS_MEGAMOE_ENABLE_TLE_SET_LAYOUT", val)
+        assert mod._tle_set_layout_enabled() is True
+    mod._WARNED_BAD_TLE_ENV.clear()
+    monkeypatch.setenv("FLAGGEMS_MEGAMOE_ENABLE_TLE_SET_LAYOUT", "maybe")
+    with pytest.warns(UserWarning, match="Unrecognized"):
+        assert mod._tle_set_layout_enabled() is True
+    monkeypatch.setattr(mod, "_HAS_TLE_SET_LAYOUT_HOST", False)
+    assert mod._tle_set_layout_enabled() is False
+
+    monkeypatch.setattr(mod, "_HAS_TLE_SET_LAYOUT_HOST", True)
+    monkeypatch.setattr(mod, "_COMPILED_PREP_CACHE", {})
+    monkeypatch.setattr(mod, "_COMPILED_MAIN_CACHE", {})
+    monkeypatch.setattr(mod, "_COMPILE_COUNTS", {"prep": 0, "main": 0})
+    monkeypatch.setattr(
+        dist,
+        "all_gather_object",
+        lambda out, obj, group=None: out.__setitem__(slice(None), [obj] * len(out)),
+    )
+
+    class _FakeKernel:
+        def __init__(self, arg_names):
+            self.arg_names = arg_names
+            self.fail_when_tle = False
+
+        def warmup(self, *args, grid, **kw):
+            del args, grid
+            if self.fail_when_tle and kw.get("USE_TLE_SET_LAYOUT"):
+                raise RuntimeError("synthetic TLE lowering failure")
+            return types.SimpleNamespace(run=None, metadata=None)
+
+    fake_prep = _FakeKernel(mod._prepare_bitmap_dispatch.arg_names)
+    fake_main = _FakeKernel(mod._persistent_fp8_megamoe.arg_names)
+    monkeypatch.setattr(mod, "_prepare_bitmap_dispatch", fake_prep)
+    monkeypatch.setattr(mod, "_persistent_fp8_megamoe", fake_main)
+    monkeypatch.setattr(
+        mod,
+        "_pack_compiled_launcher",
+        lambda compiled, grid, base, params: (
+            lambda *a, **k: None,
+            None,
+            base + params,
+        ),
+    )
+
+    ws, key = _make_fake_host_plan_workspace(
+        mod, cap_tokens=16, block_m=16, is_bitmap=True, has_shared=False
+    )
+    ws._slab = types.SimpleNamespace(group=None)
+    ws._block_input_ready = torch.empty((128,), dtype=torch.int32)
+    ws._persistent_launchers = mod._LauncherCache()
+    ws._warmed_tle_requests = {}
+
+    dummy_t = torch.empty((16,), dtype=torch.int32)
+    args_prep, args_main = (dummy_t,) * 21, (dummy_t,) * 41
+
+    monkeypatch.setenv("FLAGGEMS_MEGAMOE_ENABLE_TLE_SET_LAYOUT", "1")
+    ws._warmup_persistent(key, args_prep, args_main)
+    assert ws.is_warmed(torch.int32, False, 1.0, False) is True
+    assert ws._persistent_launchers[key][1][5]["USE_TLE_SET_LAYOUT"] is True
+
+    monkeypatch.setenv("FLAGGEMS_MEGAMOE_ENABLE_TLE_SET_LAYOUT", "0")
+    assert ws.is_warmed(torch.int32, False, 1.0, False) is False
+    ws._warmup_persistent(key, args_prep, args_main)
+    assert ws._persistent_launchers[key][1][5]["USE_TLE_SET_LAYOUT"] is False
+
+    monkeypatch.setenv("FLAGGEMS_MEGAMOE_ENABLE_TLE_SET_LAYOUT", "1")
+    before = mod._COMPILE_COUNTS["prep"]
+    ws._warmup_persistent(key, args_prep, args_main)
+    assert mod._COMPILE_COUNTS["prep"] == before
+
+    monkeypatch.setattr(mod, "_COMPILED_PREP_CACHE", {})
+    fake_prep.fail_when_tle = True
+    with pytest.warns(UserWarning, match="falling back to USE_TLE_SET_LAYOUT=False"):
+        ws._warmup_persistent(key, args_prep, args_main)
+    assert ws._persistent_launchers[key][1][5]["USE_TLE_SET_LAYOUT"] is False
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+@pytest.mark.parametrize(
+    "mode,expected_substr",
+    [
+        ("import_error", "ImportError"),
+        ("os_error", "OSError"),
+        ("wrong_backend", "unexpected _cpp_ops.backend"),
+        ("missing_factory", "missing create_megamoe_host_plan"),
+        ("abi_mismatch", "HOST_PLAN_ABI_VERSION"),
+        ("factory_raises", "ValueError"),
+    ],
+)
+def test_megamoe_fp8_hygon_cpp_preload_failure(monkeypatch, mode, expected_substr):
+    """Preload failures must record diagnostics, warn once, and fall back safely to Triton."""
+    import builtins
+    import types
+
+    mod = _load_hygon_fp8_mod()
+    mod._host.clear_cache()
+    monkeypatch.setattr(mod, "_WARNED_NO_CPP_OPS", False)
+    monkeypatch.setenv("FLAGGEMS_MEGAMOE_CPP_LAUNCH", "1")
+
+    real_import = builtins.__import__
+    if mode in ("import_error", "os_error"):
+        monkeypatch.delitem(sys.modules, "flaggems_vllm._cpp_ops", raising=False)
+        monkeypatch.delattr(sys.modules["flaggems_vllm"], "_cpp_ops", raising=False)
+
+        def _failing_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "flaggems_vllm" and fromlist and "_cpp_ops" in fromlist:
+                if mode == "import_error":
+                    raise ImportError("no _cpp_ops")
+                raise OSError("libtriton_jit.so missing")
+            return real_import(name, globals, locals, fromlist, level)
+
+        monkeypatch.setattr(builtins, "__import__", _failing_import)
+        with pytest.warns(UserWarning, match=expected_substr):
+            assert mod._load_host_launcher() is None
+        assert expected_substr in (mod._host.last_load_error() or "")
+        assert mod._load_host_launcher() is None  # Warn only once.
+    elif mode in ("wrong_backend", "missing_factory", "abi_mismatch"):
+        if mode == "wrong_backend":
+            fake_mod = types.SimpleNamespace(
+                backend="CUDA", create_megamoe_host_plan=lambda *a: None
+            )
+        elif mode == "missing_factory":
+            fake_mod = types.SimpleNamespace(backend="HCU")
+        else:
+            fake_mod = types.SimpleNamespace(
+                backend="HCU",
+                HOST_PLAN_ABI_VERSION=1,
+                create_megamoe_host_plan=lambda *_a: None,
+            )
+        monkeypatch.setitem(sys.modules, "flaggems_vllm._cpp_ops", fake_mod)
+        monkeypatch.setattr(
+            sys.modules["flaggems_vllm"], "_cpp_ops", fake_mod, raising=False
+        )
+        with pytest.warns(UserWarning, match=expected_substr):
+            assert mod._load_host_launcher() is None
+        assert expected_substr in (mod._host.last_load_error() or "")
+    else:
+
+        def _boom(*_a):
+            raise ValueError("synthetic create_megamoe_host_plan error")
+
+        fake_mod = types.SimpleNamespace(
+            backend="HCU",
+            HOST_PLAN_ABI_VERSION=mod._host.HOST_PLAN_ABI_VERSION,
+            create_megamoe_host_plan=_boom,
+        )
+        ws, key = _make_fake_host_plan_workspace(
+            mod,
+            cap_tokens=16,
+            block_m=16,
+            is_bitmap=True,
+            has_shared=False,
+            host_launcher=fake_mod,
+        )
+        with pytest.warns(UserWarning, match=expected_substr):
+            assert ws._build_host_plan(key) is None
+        assert ws._fast_host_plan is None
+
+    mod._host.clear_cache()
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_cpp_launch_default_on_and_opt_out(monkeypatch):
+    """C++ Eager host launcher defaults to ON when installed and opts out via =0."""
+    mod = _load_hygon_fp8_mod()
+    monkeypatch.delenv("FLAGGEMS_MEGAMOE_CPP_LAUNCH", raising=False)
+    assert mod._host.is_enabled() is True
+    monkeypatch.setenv("FLAGGEMS_MEGAMOE_CPP_LAUNCH", "1")
+    assert mod._host.is_enabled() is True
+    monkeypatch.setenv("FLAGGEMS_MEGAMOE_CPP_LAUNCH", "0")
+    assert mod._host.is_enabled() is False
+
+    ws, _ = _make_fake_host_plan_workspace(
+        mod, cap_tokens=16, block_m=16, is_bitmap=True, has_shared=False
+    )
+    load_calls = []
+    monkeypatch.setattr(mod, "_load_host_launcher", lambda: load_calls.append(1))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    assert ws.prewarm_host_plans() == 0
+    assert load_calls == []
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_host_plan_exhaustive_1_to_1024_dynamic_t_parity():
+    """Every T in 1..1024 across all 11 regimes must match _bind_dynamic_launchers()."""
+    import struct
+
+    mod = _load_hygon_fp8_mod()
+    ext = _require_native_cpp_ops(mod)
+    by_regime: dict[tuple, list[int]] = {}
+    for t in range(1, 1025):
+        by_regime.setdefault(mod.regime_signature(t, 256), []).append(t)
+    assert len(by_regime) == len(mod.regime_representative_tokens(1024, 256)) == 11
+
+    w_sh = _make_test_packed_weights(mod, has_shared=True)
+    checked = 0
+    for sig, ts in by_regime.items():
+        cap = max(ts)
+        is_bitmap, _bstride, _whole, block_m, _qg, _cw, _rs = sig
+        ws, key = _make_fake_host_plan_workspace(
+            mod,
+            cap_tokens=cap,
+            block_m=block_m,
+            is_bitmap=is_bitmap,
+            has_shared=True,
+            ids_dtype=torch.int32,
+            output_scale=1.0,
+            host_launcher=ext,
+        )
+        plan = ws._build_host_plan(key)
+        assert plan is not None
+        entry = ws._persistent_launchers[key]
+        prep_kernel = entry[1][4]
+        n_prep_ptrs = 21 if is_bitmap else 23
+        prep_param_names = tuple(prep_kernel.arg_names[n_prep_ptrs:])
+        main_param_names = tuple(mod._persistent_fp8_megamoe.arg_names[41:])
+        prep_sig = entry[1][0].src.signature
+        main_sig = entry[1][1].src.signature
+
+        prep_word_idx = {}
+        w_idx = 6 + n_prep_ptrs
+        for name in prep_param_names:
+            if prep_sig[name] != "constexpr":
+                prep_word_idx[name] = w_idx
+                w_idx += 1
+        main_word_idx = {}
+        w_idx = 6 + 41
+        for name in main_param_names:
+            if main_sig[name] != "constexpr":
+                main_word_idx[name] = w_idx
+                w_idx += 1
+
+        for t in ts:
+            py_prep, py_main = ws._bind_dynamic_launchers(key, entry, t)
+            py_prep_scalars = dict(
+                zip(prep_param_names, py_prep.fixed_args[n_prep_ptrs - 4 :])
+            )
+            py_main_scalars = dict(zip(main_param_names, py_main.fixed_args[41 - 5 :]))
+
+            res = plan.pack_for_test(
+                torch.empty((t, 5120), dtype=torch.bfloat16),
+                torch.zeros((t, 6), dtype=torch.int32),
+                torch.ones((t, 6), dtype=torch.float32),
+                w_sh,
+                None,
+                1.0,
+            )
+            assert res is not None, f"HostPlan rejected valid T={t} in cap={cap}"
+            cpp_pgx, p_bytes, cpp_mgx, m_bytes, out = res
+            p_words = struct.unpack(f"<{len(p_bytes) // 8}Q", p_bytes)
+            m_words = struct.unpack(f"<{len(m_bytes) // 8}Q", m_bytes)
+
+            assert cpp_pgx == py_prep.fast.grid_x
+            assert cpp_mgx == py_main.fast.grid_x == 256
+            for name, idx in prep_word_idx.items():
+                assert p_words[idx] == py_prep_scalars[name]
+            for name, idx in main_word_idx.items():
+                assert m_words[idx] == py_main_scalars[name]
+            assert out.shape == (t, 5120)
+            checked += 1
+
+        for bad_t in (min(ts) - 1, cap + 1):
+            if 1 <= bad_t <= 1024:
+                assert (
+                    plan.pack_for_test(
+                        torch.empty((bad_t, 5120), dtype=torch.bfloat16),
+                        torch.zeros((bad_t, 6), dtype=torch.int32),
+                        torch.ones((bad_t, 6), dtype=torch.float32),
+                        w_sh,
+                        None,
+                        1.0,
+                    )
+                    is None
+                )
+    assert checked == 1024
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_host_plan_contracts_and_guards(monkeypatch):
+    """Verify FlagPrism debug rejection, capture/hook fallback, output guard, telemetry, and poison."""
+    import types
+
+    mod = _load_hygon_fp8_mod()
+    ws, key = _make_fake_host_plan_workspace(
+        mod, cap_tokens=16, block_m=16, is_bitmap=True, has_shared=False
+    )
+    w = _make_test_packed_weights(mod, has_shared=False)
+    h = torch.empty((16, 5120), dtype=torch.bfloat16)
+    ids = torch.zeros((16, 6), dtype=torch.int32)
+    mix = torch.ones((16, 6), dtype=torch.float32)
+
+    # 1. FlagPrism debug metadata must prevent _host_plan() construction.
+    entry = ws._persistent_launchers[key]
+    for flag_name in ("debug_enabled", "debug_launch_hidden_arg"):
+        setattr(entry[1][0].metadata, flag_name, True)
+        assert mod._host_plan(entry[1][0], entry[0][0], 4) is None
+        setattr(entry[1][0].metadata, flag_name, False)
+
+    # 2. Capture, opaque runtime hook, and kernel pre_run_hook bypass C++ plan cleanly.
+    plan_calls, triton_runs = [], []
+
+    class _FakePlan:
+        def __init__(self):
+            self.poisoned = False
+
+        def prewarm_weights(self, _w):
+            return True
+
+        def launch_live(self, *_a):
+            plan_calls.append(1)
+            return ws._output
+
+        def stats(self):
+            return (len(plan_calls), 0, 0, 0)
+
+        def reset_stats(self):
+            plan_calls.clear()
+
+    fake_plan = _FakePlan()
+    ws._host_launcher = types.SimpleNamespace(
+        create_megamoe_host_plan=lambda *_a: fake_plan
+    )
+    monkeypatch.setattr(mod._host, "is_enabled", lambda: True)
+    monkeypatch.setattr(ws, "_run", lambda *a, **kw: triton_runs.append(1))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    assert ws.prewarm_host_plans(w, ids_dtype=torch.int32) == 1
+    assert ws.host_launch_stats()["prewarm_weights_ok"] == 1
+    assert mod.megamoe_fp8(h, ids, mix, w, ws) is ws._output
+    assert len(plan_calls) == 1 and len(triton_runs) == 0
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert mod.megamoe_fp8(h, ids, mix, w, ws) is ws._output
+    assert len(plan_calls) == 1 and len(triton_runs) == 1
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    fake_rt = types.SimpleNamespace(
+        debug=False, launch_enter_hook=object(), launch_exit_hook=None
+    )
+    monkeypatch.setattr(
+        mod._host.triton,
+        "knobs",
+        types.SimpleNamespace(runtime=fake_rt, compilation=None),
+    )
+    assert mod.megamoe_fp8(h, ids, mix, w, ws) is ws._output
+    assert len(plan_calls) == 1 and len(triton_runs) == 2
+
+    fake_rt.launch_enter_hook = None
+    monkeypatch.setattr(
+        mod._prepare_bitmap_dispatch, "pre_run_hooks", [lambda *_a: None], raising=False
+    )
+    assert mod.megamoe_fp8(h, ids, mix, w, ws) is ws._output
+    assert len(plan_calls) == 1 and len(triton_runs) == 3
+    monkeypatch.setattr(
+        mod._prepare_bitmap_dispatch, "pre_run_hooks", [], raising=False
+    )
+
+    # 3. Tampered workspace._output must raise before any C++ build or Triton launch.
+    orig_out = ws._output
+    ws._output = torch.empty_like(orig_out)
+    with pytest.raises(RuntimeError, match="output buffer"):
+        ws.prewarm_host_plans(w, ids_dtype=torch.int32)
+    ws._fast_host_plan = None
+    with pytest.raises(RuntimeError, match="output buffer"):
+        mod.megamoe_fp8(h, ids, mix, w, ws)
+    assert len(plan_calls) == 1 and len(triton_runs) == 3
+    ws._output = orig_out
+    ws._fast_host_plan = fake_plan
+
+    # 4. C++ launch failure poisons workspace and blocks subsequent reuse.
+    def _fail_launch(*_a):
+        fake_plan.poisoned = True
+        raise RuntimeError("MegaMoE main launch failed; workspace is now poisoned")
+
+    fake_plan.launch_live = _fail_launch
+    with pytest.raises(RuntimeError, match="poisoned"):
+        mod.megamoe_fp8(h, ids, mix, w, ws)
+    assert ws._poisoned is True and len(triton_runs) == 3
+    with pytest.raises(RuntimeError, match="poisoned"):
+        mod.megamoe_fp8(h, ids, mix, w, ws)
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_real_hooks_contract_and_no_orig_globals(monkeypatch):
+    """Verify real Triton CompiledKernel.__getitem__, HookChain, and JIT pre_run_hooks."""
+    import types
+
+    import triton.compiler.compiler as tc
+
+    mod = _load_hygon_fp8_mod()
+    for dead_name in ("_ORIG_HAS_HOOKS", "_ORIG_GET_STREAM", "_ORIG_IS_CAPTURING"):
+        assert not hasattr(mod, dead_name)
+
+    ws, key = _make_fake_host_plan_workspace(
+        mod, cap_tokens=16, block_m=16, is_bitmap=True, has_shared=False
+    )
+    w = _make_test_packed_weights(mod, has_shared=False)
+    h = torch.empty((16, 5120), dtype=torch.bfloat16)
+    ids = torch.zeros((16, 6), dtype=torch.int32)
+    mix = torch.ones((16, 6), dtype=torch.float32)
+
+    trace = []
+
+    def _make_real_compiled_kernel(tag):
+        ck = object.__new__(tc.CompiledKernel)
+        ck.name = tag
+        ck.module = object()
+        ck.function = 0x1234
+        ck.packed_metadata = (4, 1, 0)
+        ck.metadata = types.SimpleNamespace(shared=0)
+        ck.src = types.SimpleNamespace(
+            fn=types.SimpleNamespace(launch_metadata=None, arg_names=())
+        )
+
+        def _launcher_abi(
+            gx, gy, gz, stream, fn, meta, launch_md, enter_hook, exit_hook, *args
+        ):
+            del gx, gy, gz, stream, fn, meta, args
+            if enter_hook is not None:
+                enter_hook(launch_md)
+            trace.append((tag, "run"))
+            if exit_hook is not None:
+                exit_hook(launch_md)
+
+        ck._run = _launcher_abi
+        return ck
+
+    prep_entry = mod._pack_compiled_launcher(
+        _make_real_compiled_kernel("prep"), (16, 1, 1), (), ()
+    )
+    main_entry = mod._pack_compiled_launcher(
+        _make_real_compiled_kernel("main"), (256, 1, 1), (), ()
+    )
+    ws._persistent_launchers[key] = ((prep_entry, main_entry), None)
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(mod, "_current_raw_stream", lambda _d, _i: 0x1000)
+
+    with triton.knobs.runtime.scope():
+        triton.knobs.runtime.launch_enter_hook.add(
+            lambda md: trace.append((md.get()["name"], "enter"))
+        )
+        triton.knobs.runtime.launch_exit_hook.add(
+            lambda md: trace.append((md.get()["name"], "exit"))
+        )
+        monkeypatch.setattr(
+            mod._prepare_bitmap_dispatch,
+            "pre_run_hooks",
+            [lambda *_a, **_kw: trace.append(("prep", "pre_run"))],
+            raising=False,
+        )
+        monkeypatch.setattr(
+            mod._persistent_fp8_megamoe,
+            "pre_run_hooks",
+            [lambda *_a, **_kw: trace.append(("main", "pre_run"))],
+            raising=False,
+        )
+        assert mod._host.hooks_clear(mod._MEGAMOE_JIT_ENTRIES) is False
+        assert mod.megamoe_fp8(h, ids, mix, w, ws) is ws._output
+        assert trace == [
+            ("prep", "pre_run"),
+            ("prep", "enter"),
+            ("prep", "run"),
+            ("prep", "exit"),
+            ("main", "pre_run"),
+            ("main", "enter"),
+            ("main", "run"),
+            ("main", "exit"),
+        ]
+
+        def _boom_exit(md):
+            if md.get()["name"] == "main":
+                raise ValueError("real exit hook failure")
+
+        triton.knobs.runtime.launch_exit_hook.add(_boom_exit)
+        with pytest.raises(ValueError, match="real exit hook failure"):
+            mod.megamoe_fp8(h, ids, mix, w, ws)
+        assert ws._poisoned is True
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_init_geometry_and_ipc_version(monkeypatch):
+    """EP8 workspace construction must fail collectively when rank capacities differ."""
+    import types
+
+    mod = _load_hygon_fp8_mod()
+    assert mod._IPC_LAYOUT_VERSION == 2
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda _g=None: 8)
+    monkeypatch.setattr(dist, "get_rank", lambda _g=None: 0)
+    monkeypatch.setattr(torch.version, "hip", "6.0", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _d: types.SimpleNamespace(gcnArchName="gfx938:sramecc+"),
+    )
+
+    def _fake_gather(out, local_obj, group=None):
+        del group
+        for i in range(len(out)):
+            out[i] = (
+                local_obj
+                if i != 3
+                else (None, (mod._IPC_LAYOUT_VERSION, 32, True, 16, 8, 256))
+            )
+
+    monkeypatch.setattr(dist, "all_gather_object", _fake_gather)
+    with pytest.raises(ValueError, match="identical geometry"):
+        mod.HygonFP8MegaMoEWorkspace(16)
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_close_sync_before_clear_ordering(monkeypatch):
+    """Verify 3-phase close() ordering, sync-before-clear, and safe abort paths."""
+    import contextlib
+    import types
+
+    mod = _load_hygon_fp8_mod()
+    pg = object()
+    active_pg = [pg]
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda _g=None: 8)
+    monkeypatch.setattr(
+        mod, "_resolve_ep8_group_identity", lambda _g: (active_pg[0], True)
+    )
+    monkeypatch.setattr(torch.cuda, "device", lambda _d: contextlib.nullcontext())
+
+    def _make_sync(base_addr, trace):
+        sync = object.__new__(mod._PersistentSyncState)
+        sync._slab = _make_fake_ipc_slab(mod, base_addr, pg)
+        sync.flags = torch.zeros(4, dtype=torch.int32)
+        sync.flag_peers = torch.zeros(8, dtype=torch.int64)
+        sync.token_arrived = torch.zeros(4, dtype=torch.int32)
+        sync.token_arrived_peers = torch.zeros(8, dtype=torch.int64)
+        sync.released = torch.zeros(4, dtype=torch.int32)
+        sync.rank_released = torch.zeros(1, dtype=torch.int32)
+        orig_clear = sync._clear_views
+
+        def _traced_clear():
+            trace.append("sync_clear_views")
+            orig_clear()
+
+        sync._clear_views = _traced_clear
+        return sync
+
+    def _make_ws(base_addr, trace):
+        ws, key = _make_fake_host_plan_workspace(
+            mod, cap_tokens=16, block_m=16, is_bitmap=True, has_shared=False
+        )
+        ws._group_identity = (pg, True)
+        ws._slab = _make_fake_ipc_slab(mod, base_addr, pg)
+        ws._route_slab = _make_fake_ipc_slab(mod, base_addr + 0x1000, pg)
+        ws._persistent_sync = _make_sync(base_addr + 0x2000, trace)
+        ws._partials = torch.zeros(4, dtype=torch.bfloat16)
+        ws._staging = (torch.zeros(4, dtype=torch.int64),)
+        ws._peers = (torch.zeros(8, dtype=torch.int64),)
+        ws._output_orig = ws._output
+        ws._host_plans[key] = types.SimpleNamespace(marker="live")
+        return ws, key
+
+    # 1. Normal close: synchronize -> Phase 1 consensus -> _clear_views -> unmap -> hipFree.
+    trace = []
+    ws, key = _make_ws(0x1000, trace)
+    phase = {"n": 0}
+
+    def _sync_ok(_d=None):
+        trace.append("cuda_synchronize")
+        assert (
+            ws._persistent_sync is not None
+            and ws._persistent_sync.flag_peers is not None
+        )
+        assert (
+            ws._slab is not None
+            and key in ws._host_plans
+            and ws._output_orig is not None
+        )
+
+    def _gather_ok(out, local_obj, group=None):
+        del group
+        phase["n"] += 1
+        trace.append(f"gather_p{phase['n']}")
+        if phase["n"] == 1:
+            assert ws._persistent_sync is not None and key in ws._host_plans
+        for i in range(len(out)):
+            out[i] = local_obj
+
+    monkeypatch.setattr(torch.cuda, "synchronize", _sync_ok)
+    monkeypatch.setattr(dist, "all_gather_object", _gather_ok)
+    monkeypatch.setattr(mod, "_hip_call", lambda name, *_a: trace.append(name))
+
+    ws.close()
+    assert ws._slab is None and ws._route_slab is None and ws._persistent_sync is None
+    assert len(ws._persistent_launchers) == 0 and len(ws._host_plans) == 0
+    assert trace.index("cuda_synchronize") < trace.index("gather_p1")
+    assert trace.index("gather_p1") < trace.index("sync_clear_views")
+    assert trace.index("sync_clear_views") < trace.index("hipIpcCloseMemHandle")
+    assert trace.index("hipIpcCloseMemHandle") < trace.index("hipFree")
+
+    # 2. Phase 1 synchronize failure: 0 unmap, 0 hipFree, poisoned, retains non-IPC refs.
+    trace_p1 = []
+    ws_p1, _ = _make_ws(0x4000, trace_p1)
+    flag_ref = ws_p1._persistent_sync.flag_peers
+    rel_ref = ws_p1._persistent_sync.released
+    out_ref = ws_p1._output
+    monkeypatch.setattr(
+        torch.cuda,
+        "synchronize",
+        lambda _d=None: (_ for _ in ()).throw(RuntimeError("synthetic sync fail")),
+    )
+    monkeypatch.setattr(
+        dist,
+        "all_gather_object",
+        lambda out, obj, group=None: out.__setitem__(slice(None), [obj] * len(out)),
+    )
+    monkeypatch.setattr(mod, "_hip_call", lambda name, *_a: trace_p1.append(name))
+    with pytest.warns(UserWarning, match="Phase 1 synchronize failed"):
+        with pytest.raises(RuntimeError, match="Phase 1 synchronize failed"):
+            ws_p1.close()
+    assert (
+        ws_p1._poisoned is True
+        and ws_p1._slab is None
+        and ws_p1._persistent_sync is None
+    )
+    assert all(ev not in ("hipIpcCloseMemHandle", "hipFree") for ev in trace_p1)
+    abandoned_ids = {id(t) for t in ws_p1._abandoned_device_refs}
+    assert {id(flag_ref), id(rel_ref), id(out_ref)} <= abandoned_ids
+
+    # 3. Phase 2 unmap failure -> 0 hipFree, poisoned.
+    trace_p2 = []
+    ws_p2, _ = _make_ws(0x8000, trace_p2)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _d=None: None)
+
+    def _fail_unmap(name, *_a):
+        trace_p2.append(name)
+        if name == "hipIpcCloseMemHandle":
+            raise RuntimeError("synthetic unmap fail")
+
+    monkeypatch.setattr(mod, "_hip_call", _fail_unmap)
+    with pytest.warns(UserWarning, match="Phase 2 hipIpcCloseMemHandle failed"):
+        with pytest.raises(RuntimeError, match="Phase 2 remote IPC unmap failed"):
+            ws_p2.close()
+    assert ws_p2._poisoned is True and ws_p2._slab is None
+    assert "hipFree" not in trace_p2
+
+    # 4. Replaced ProcessGroup and force_local_abort -> 0 IPC calls, 0 hipFree.
+    trace_pg = []
+    ws_pg, _ = _make_ws(0xC000, trace_pg)
+    monkeypatch.setattr(mod, "_hip_call", lambda name, *_a: trace_pg.append(name))
+    active_pg[0] = object()
+    with pytest.warns(UserWarning, match="no longer active or was replaced"):
+        with pytest.raises(RuntimeError, match="no longer active or was replaced"):
+            ws_pg.close()
+    assert ws_pg._poisoned is True and ws_pg._slab is None
+    assert all(ev not in ("hipIpcCloseMemHandle", "hipFree") for ev in trace_pg)
+    assert len(ws_pg._abandoned_device_refs) > 0
+    active_pg[0] = pg
+
+    trace_abort = []
+    ws_abort, _ = _make_ws(0x10000, trace_abort)
+    with pytest.warns(UserWarning, match="Force-aborting"):
+        ws_abort.close(force_local_abort=True)
+    assert ws_abort._poisoned is True and ws_abort._slab is None
+    assert all(ev not in ("hipIpcCloseMemHandle", "hipFree") for ev in trace_abort)
+
+    # 5. Standalone _PersistentSyncState.close() honors sync-before-clear ordering.
+    sync_trace = []
+    sync_only = _make_sync(0x14000, sync_trace)
+
+    def _sync_only_ok(_d=None):
+        sync_trace.append("cuda_synchronize")
+        assert sync_only.flag_peers is not None
+
+    monkeypatch.setattr(torch.cuda, "synchronize", _sync_only_ok)
+    monkeypatch.setattr(mod, "_hip_call", lambda name, *_a: sync_trace.append(name))
+    sync_only.close()
+    assert sync_only._slab is None and sync_only.flag_peers is None
+    assert sync_trace.index("cuda_synchronize") < sync_trace.index("sync_clear_views")
+    assert sync_trace.index("sync_clear_views") < sync_trace.index(
+        "hipIpcCloseMemHandle"
+    )
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+@pytest.mark.skipif(not _is_hygon_gfx938(), reason="requires one gfx938 device")
+def test_megamoe_fp8_hygon_prepare_routed_sticky_status_and_bounds_gpu():
+    """Sticky status!=0 must not increment send_counts or overflow inbox across calls."""
+    mod = _load_hygon_fp8_mod()
+    device = torch.device("cuda", torch.cuda.current_device())
+    rows = 8
+    cap_tokens = 8
+    max_inbox = cap_tokens * 6
+    hidden = torch.randn((rows, 5120), dtype=torch.bfloat16, device=device)
+    topk_ids = torch.zeros((rows, 6), dtype=torch.int32, device=device)
+    topk_weights = torch.ones((rows, 6), dtype=torch.float32, device=device)
+    quantized = torch.empty((rows, 5120), dtype=torch.float8_e4m3fn, device=device)
+    scales = torch.empty((rows, 40), dtype=torch.float32, device=device)
+    remapped_ids = torch.empty((rows, 6), dtype=torch.int32, device=device)
+    active_ids = torch.empty((rows, 6), dtype=torch.int32, device=device)
+    route_weights = torch.empty((rows, 6), dtype=torch.float32, device=device)
+    a1 = torch.empty((rows, 5120), dtype=torch.float8_e4m3fn, device=device)
+    a1_scale = torch.empty((rows, 40), dtype=torch.float32, device=device)
+
+    send_counts = torch.zeros((2, 384), dtype=torch.int32, device=device)
+    sentinel = 0x5A5A5A5A
+    inbox_slots = 2 * 48 * 8 * max_inbox
+    inbox_backing = torch.full(
+        (inbox_slots + 256,), sentinel, dtype=torch.int32, device=device
+    )
+    inbox_peers = torch.full(
+        (8,), inbox_backing.data_ptr(), dtype=torch.int64, device=device
+    )
+    completion = torch.zeros((64,), dtype=torch.int32, device=device)
+    flags = torch.zeros((8,), dtype=torch.int32, device=device)
+    flag_table = torch.full((8,), flags.data_ptr(), dtype=torch.int64, device=device)
+    tickets = torch.zeros((8,), dtype=torch.int32, device=device)
+    ring_ready = torch.zeros((16,), dtype=torch.int32, device=device)
+    ring_retired = torch.zeros((16,), dtype=torch.int32, device=device)
+    w1_mask = torch.zeros((64,), dtype=torch.int32, device=device)
+    w2_block_done = torch.zeros((64,), dtype=torch.int32, device=device)
+    w1_piece_mask = torch.zeros((64,), dtype=torch.int32, device=device)
+    epoch = torch.zeros((1,), dtype=torch.int32, device=device)
+    status = torch.ones((1,), dtype=torch.int32, device=device)
+
+    def _launch():
+        mod._prepare_routed_dispatch[(rows + 1,)](
+            hidden,
+            topk_ids,
+            topk_weights,
+            topk_ids,
+            quantized,
+            scales,
+            remapped_ids,
+            active_ids,
+            route_weights,
+            epoch,
+            status,
+            a1,
+            a1_scale,
+            send_counts,
+            inbox_peers,
+            completion,
+            flag_table,
+            tickets,
+            ring_ready,
+            ring_retired,
+            w1_mask,
+            w2_block_done,
+            w1_piece_mask,
+            HAS_PLACEMENT=False,
+            ADVANCE_EPOCH=True,
+            ROWS=rows,
+            CAP_TOKENS=cap_tokens,
+            PE=0,
+            MAX_BLOCKS=64,
+            RING_SLOTS=16,
+            M=32,
+            HAS_SHARED=False,
+            SHARE_PROJECTION=False,
+            GROUPS=6,
+            SH_BASE_CLR=0,
+            num_warps=4,
+        )
+        torch.cuda.synchronize(device)
+
+    for call_idx in range(1, 11):
+        _launch()
+        assert int(flags[0].item()) == -call_idx
+    assert int(send_counts.abs().sum().item()) == 0
+    assert torch.all(inbox_backing == sentinel)
+
+    epoch.zero_()
+    status.zero_()
+    send_counts.zero_()
+    flags.zero_()
+    inbox_backing.fill_(sentinel)
+    send_counts[1, 0] = max_inbox - 1
+    _launch()
+    assert int(status.item()) != 0
+    assert int(flags[0].item()) == -1
+    peer0_start = ((1 * 48 + 0) * 8 + 0) * max_inbox
+    assert torch.all(inbox_backing[peer0_start + max_inbox :] == sentinel)
+    assert torch.all(inbox_backing[: peer0_start + max_inbox - 1] == sentinel)
+
+
+@pytest.mark.skipif(not _is_hygon_gfx938(), reason="requires one gfx938 device")
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_ep8_dynamic_shared_and_multilayer_graph(tmp_path):
+    """EP8 4-regime dynamic CAP_TOKENS reuse, zero-concat shared_base, and Graph."""
+    _launch_hygon_fp8_deep(tmp_path, "dynamic_shared")
+
+
+@pytest.mark.skipif(not _is_hygon_gfx938(), reason="requires one gfx938 device")
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_ep8_independent_graphs(tmp_path):
+    """Two independent HIP Graphs with separate workspaces must replay without interference."""
+    _launch_hygon_fp8_deep(tmp_path, "independent_graphs")
+
+
+@pytest.mark.skipif(not _is_hygon_gfx938(), reason="requires one gfx938 device")
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_ep8_cpp_eager_capture_replay_resume(tmp_path):
+    """Verify live C++ HostPlan on non-default stream -> Graph capture/replay -> Eager resume."""
+    _launch_hygon_fp8_deep(tmp_path, "cpp_eager_capture_replay_resume")
+
+
+@pytest.mark.skipif(not _is_hygon_gfx938(), reason="requires one gfx938 device")
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_ep8_real_triton_hooks_and_exit_poison(tmp_path):
+    """Verify real warmed HCU kernels trigger pre_run/enter/exit hooks in order and poison on exit error."""
+    _launch_hygon_fp8_deep(tmp_path, "real_triton_hooks_and_exit_poison")
 
 
 if __name__ == "__main__":

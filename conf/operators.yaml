@@ -260,7 +260,7 @@ ops:
 - id: causal_conv1d_fn
   description: 'Causal depthwise conv1d prefill for vLLM continuous batching with
 
-    variable-length sequences across Ascend A5 and Hygon DCU. Reads a
+    variable-length sequences across Ascend 910B/A5 and Hygon DCU. Reads a
 
     [channels, tokens] input, [channels, width] weights, optional bias and
 
@@ -553,22 +553,26 @@ ops:
   stages:
   - beta: '0.2'
 - id: compressor
-  description: 'Compressor operator of the Ascend sparse-attention indexer: projects
-    the
-
-    input with the kv/gate weights, writes kv/score states into the state
-
-    cache, then applies APE, softmax-weighted reduction, RMSNorm and RoPE
-
-    over complete compression groups through dedicated prefill and decode
-
-    paths.
+  description: 'Compressor operator for DeepSeek-V4 sparse/compressed attention:
+    on Ascend aligned with _C_ascend.compressor (AIC projection, AIV paged cache
+    update, AIV online softmax + RMSNorm + RoPE); on Hygon DCU aligned with
+    vLLM / vllm-plugin-das (hcu_linear_bf16_fp32, save_partial_states,
+    compress_norm_rope_store_triton, compress_norm_rope_store_two_stage_triton,
+    compress_norm_rope_store_bf16, and fused deepseek_v4_compressor across
+    Plain BF16, Sparse FP8 UE8M0, Indexer FP8, and Indexer MXFP4).
 
     '
   for:
   - _C_ascend.compressor
+  - vllm.models.deepseek_v4.compressor.DeepseekCompressor
+  - vllm.models.deepseek_v4.common.ops.save_partial_states.save_partial_states
+  - vllm.models.deepseek_v4.common.ops.fused_compress_quant_cache.compress_norm_rope_store_triton
+  - vllm.models.deepseek_v4.common.ops.fused_compress_quant_cache.compress_norm_rope_store_two_stage_triton
+  - vllm_hcu.v1.attention.ops.deepseek_v4_bf16_compressor.compress_norm_rope_store_bf16
+  - torch.ops.vllm.hcu_linear_bf16_fp32
   labels:
   - fused
+  - TLE
   - vLLM
   - Attention
   kind:
@@ -1861,6 +1865,19 @@ ops:
     - Attention
   stages:
     - alpha: '0.3'
+- id: gather_nvfp4_index_k_fp8
+  description: |
+    Gathers MiniMax M3 index keys from paged NVFP4 cache storage and
+    dequantizes them directly into an FP8 E4M3FN output buffer.
+  for:
+  - vllm.models.minimax_m3.nvidia.ops.gather_nvfp4_index_k.minimax_m3_gather_nvfp4_index_k_fp8
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - beta: '0.4'
 - id: gather_sampler_output
   description: Pack and restore batch-sharded tokens, counts, and logprobs around
     vLLM all-gather.
@@ -2625,8 +2642,9 @@ ops:
     MP31 (TLE), and Hygon gfx936 (FlagTree Triton with CUDA Graph support).
     On MetaX, MegaGate supports eager execution and CUDA Graph replay
     with stable expert selection, normalization and scaling.
+    Ascend and T-Head PPU also support fused BF16 projection and routing.
   for:
-    - None
+    - vllm.utils.deep_gemm.bf16_mega_gate
   labels:
     - fused
     - TLE
@@ -2656,6 +2674,29 @@ ops:
     - NeuralNetwork
   stages:
     - alpha: '0.3'
+    - alpha: '0.4'
+- id: megamhc_shifted
+  description: >-
+    Hygon BW1101 MegaMHC Shifted for DeepSeek-V4.1-Flash. Dynamic row counts
+    share two- or three-kernel schedules. The carried pre-mix forms the current
+    RMSNorm input, and FP32 projection produces the next pre/post/comb coefficients.
+    On warm Eager calls, an optional C++ host adapter validates the tensors and
+    submits the same compiled kernels on the current stream. Graph capture uses Triton.
+    The deferred decode path produces FP32 partials and finishes the mixes
+    alongside RMSNorm with optional per-token FP8 output.
+  for:
+    - mega_mhc_shifted
+    - mega_mhc_shifted_partials
+    - mega_mhc_shifted_norm
+    - sglang.kernels.ops.layernorm.mhc.mhc_mega_boundary
+  labels:
+    - fused
+    - TLE
+    - SGLang
+    - DeepSeekV4
+  kind:
+    - NeuralNetwork
+  stages:
     - alpha: '0.4'
 - id: megamoe_fp8_hygon
   description: >-

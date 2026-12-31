@@ -81,11 +81,7 @@ _TOKEN_BYTES = tl.constexpr(1152)
 _PAGE_BYTES = tl.constexpr(64 * 1152)
 _ROPE_BYTE_OFF = tl.constexpr(1024)
 _LOG2E = 1.4426950408889634
-_LLC_OPTIONS = (
-    "-mtgpu-opt-level=2 -mtgpu-combine-instr-with-burst=0 "
-    "-mtgpu-combine-fop-instr=1 -misched=mtgpu-max-ilp"
-)
-_DENSE_TLE_OPTS = {**_BF16_VEC_OPTS, "llc_options": _LLC_OPTIONS}
+_DENSE_TLE_OPTS = {**_BF16_VEC_OPTS}
 
 
 @functools.cache

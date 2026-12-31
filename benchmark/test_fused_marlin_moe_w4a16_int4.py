@@ -724,7 +724,7 @@ def _gems_call(
     topk_ids,
 ):
     """FlagGems' Triton wna16 fused_marlin_moe (Phase 2)."""
-    return flaggems_vllm.fused_marlin_moe(
+    return flaggems_vllm.fused_marlin_moe_w4a16(
         hidden_states=hidden_states,
         w1=w1_q_wna16,
         w2=w2_q_wna16,
@@ -1019,9 +1019,12 @@ class AscendMarlinBenchmark(base.Benchmark):
     def gems_apply(
         self, x, w1, w2, s1, s2, native1, native2, ns1, ns2, probs, ids, *offsets
     ):
-        return flaggems_vllm.fused_marlin_moe(
-            x, w1, w2, None, None, s1, s2, probs, ids, self.quant_type_id
+        op = (
+            flaggems_vllm.fused_marlin_moe_w4a16
+            if self.bits == 4
+            else flaggems_vllm.fused_marlin_moe_w8a16
         )
+        return op(x, w1, w2, None, None, s1, s2, probs, ids, self.quant_type_id)
 
     def get_input_iter(self, dtype):
         from itertools import groupby

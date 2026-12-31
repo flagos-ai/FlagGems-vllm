@@ -31,6 +31,7 @@ Convention:
        GEMS_<VENDOR>           for src/flaggems_vllm/runtime/backend/_<vendor>/ops
        GEMS_<VENDOR>_<MODEL>   for _<vendor>/<model>/ops
 
+     Model defaults use GEMS and model overrides use GEMS_<VENDOR>.
      The message may be a string literal, an f-string, a module-level string
      constant, or built with ``+``, ``%`` or ``.format()``, as long as its
      statically known beginning is ``<PREFIX> <OP_ID>``.
@@ -58,6 +59,11 @@ import sys
 from pathlib import Path
 
 import yaml
+
+if __package__:
+    from .model_paths import MODELS_ROOT, model_backend
+else:
+    from model_paths import MODELS_ROOT, model_backend
 
 OPERATORS_YAML = Path("conf/operators.yaml")
 OPS_DIR = Path("src/flaggems_vllm/ops")
@@ -91,6 +97,8 @@ def is_op_source(path: Path) -> bool:
         return False
     if OPS_DIR in path.parents:
         return True
+    if BACKEND_DIR not in path.parents:
+        return model_backend(path) is not None
     parts = path.relative_to(BACKEND_DIR).parts
     subdirs = parts[1:-1]
     return parts[0].startswith("_") and any(
@@ -99,7 +107,7 @@ def is_op_source(path: Path) -> bool:
 
 
 def op_sources(base: str | None, head: str | None) -> list[Path]:
-    roots = (OPS_DIR, BACKEND_DIR)
+    roots = (OPS_DIR, BACKEND_DIR, MODELS_ROOT)
     if base:
         rev = f"{base}...{head}" if head else base
         out = subprocess.check_output(
@@ -201,6 +209,9 @@ def op_functions(
 
 def expected_log_prefix(path: Path) -> str:
     """Log prefix required for an operator source file."""
+    vendor = model_backend(path)
+    if vendor is not None:
+        return "GEMS" if vendor == "common" else f"GEMS_{vendor.upper()}"
     parts = path.parts
     for i, part in enumerate(parts[:-1]):
         if (

@@ -27,6 +27,7 @@ from flaggems_vllm.ops.fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl im
     _C4LaunchCache,
     _dispatch_c4,
 )
+from flaggems_vllm.runtime.backend._ascend import IS_ASCEND_910_TRITON_35
 
 try:
     from torch_npu._C import _npu_getCurrentRawStreamNoWait, _npu_getDevice
@@ -194,7 +195,10 @@ def _store(
 ):
     lane = tl.arange(0, 64)
     col = group * 64 + lane
-    values = al.extract_slice(x, (group * 64,), (64,), (1,)) * rrms
+    _vals_s = al.extract_slice(x, (group * 64,), (64,), (1,))
+    if IS_ASCEND_910_TRITON_35:
+        tl.compile_hint(_vals_s, "disable_bubble_up")
+    values = _vals_s * rrms
     values *= tl.load(Weight + col.to(tl.int64) * W_COL).to(tl.float32)
     if group == 7:
         pair = tl.arange(0, 32).to(tl.int64)
@@ -251,6 +255,8 @@ def _store_words(
     cosine = tl.load(rotary + pair * R_COL)
     sine = tl.load(rotary + (pair + 32) * R_COL)
     tail = al.extract_slice(values, (448,), (64,), (1,))
+    if IS_ASCEND_910_TRITON_35:
+        tl.compile_hint(tail, "disable_bubble_up")
     even, odd = tl.split(tl.reshape(tail, (32, 2)))
     tail = tl.interleave(even * cosine - odd * sine, even * sine + odd * cosine)
     rounded = al.insert_slice(
