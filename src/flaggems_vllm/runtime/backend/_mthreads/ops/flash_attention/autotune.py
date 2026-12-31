@@ -156,9 +156,15 @@ def candidates(problem, default, templates):
             if plan.block_m != 32 or plan.num_warps != 4:
                 continue
         elif route in ("warp", "warp_classified"):
+            if problem.dim == 128:
+                if values.get("BM", 32) != 32:
+                    continue
+                bm = 32
+            else:
+                bm = values.get("BM", 64)
             plan = replace(
                 plan,
-                block_m=values.get("BM", 64),
+                block_m=bm,
                 block_n=64,
                 num_warps=4,
                 num_stages=1,

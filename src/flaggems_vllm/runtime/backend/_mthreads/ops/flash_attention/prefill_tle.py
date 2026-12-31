@@ -308,6 +308,10 @@ def launch_prefill(
 ):
     """Descriptor prefill; paged gather is part of every call."""
     config = current_config()
+    if q.shape[-1] == 128:
+        return launch_warp_prefill(
+            q, k, v, out, lse, cuq, usedk, table, maxq, scale, causal, maxk
+        )
     if (
         q.dtype == torch.bfloat16
         and scale > 0
@@ -735,8 +739,12 @@ def launch_bounded_prefill(
 ):
     """Positive-scale BF16 cached route; all preparation is replayed in Graph."""
     config = current_config()
-    (bm, bn) = (128, 64)
     (batch, hk, dim) = (table.shape[0], k.shape[2], q.shape[2])
+    if dim == 128:
+        return launch_warp_prefill(
+            q, k, v, out, lse, cuq, usedk, table, maxq, scale, causal, maxk
+        )
+    (bm, bn) = (128, 64)
     nk = cache_extent(k, table, maxk, bn)
     # Small batches need more gather CTAs to fill the device.
     gn, gather_warps = (16, 8) if batch == 1 and nk <= 2048 else (32, 4)
@@ -805,29 +813,32 @@ def classify_tiles(
     CUQ,
     HQ: tl.constexpr,
     HK: tl.constexpr,
-    NK: tl.constexpr,
+    NK,
     GN: tl.constexpr,
     BM: tl.constexpr,
-    BATCH: tl.constexpr,
+    BATCH,
     SCALE: tl.constexpr,
+    D: tl.constexpr = 256,
 ):
     tile, batch, head = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     begin = tl.load(CUQ + batch)
     qlen = tl.load(CUQ + batch + 1) - begin
     row = tile * 3 * BM + tl.arange(0, triton.next_power_of_2(3 * BM))
-    dim = tl.arange(0, 256)
+    dim = tl.arange(0, D)
     valid = (row < qlen) & (row < tile * 3 * BM + 3 * BM)
     q = tl.load(
-        Q + ((begin + row[:, None]).to(tl.int64) * HQ + head) * 256 + dim[None, :],
+        Q + ((begin + row[:, None]).to(tl.int64) * HQ + head) * D + dim[None, :],
         valid[:, None],
         0,
     ).to(tl.float32)
     qnorm = tl.max(tl.sum(q * q, 1), 0)
     kh = batch * HK + head // (HQ // HK)
-    ni = tl.arange(0, triton.next_power_of_2(triton.cdiv(NK, GN)))
-    knorm = tl.max(
-        tl.load(NORM + kh * tl.cdiv(NK, GN) + ni, ni < tl.cdiv(NK, GN), 0), 0
-    )
+    norm_tiles = tl.cdiv(NK, GN)
+    knorm = 0.0
+    for norm_off in range(0, norm_tiles, 64):
+        ni = norm_off + tl.arange(0, 64)
+        vals = tl.load(NORM + kh * norm_tiles + ni, ni < norm_tiles, 0)
+        knorm = tl.maximum(knorm, tl.max(vals, 0))
     bound = norm_score_bound(qnorm, knorm, SCALE, False)
     eligible = (bound >= 0.0) & (bound <= 30.0)
     shift = tl.ceil(bound * 1.4426950408889634) + 2.0
@@ -861,22 +872,23 @@ def producer(
     kh,
     iterations,
     HQ: tl.constexpr,
-    NK: tl.constexpr,
+    NK,
     GN: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
     NG: tl.constexpr,
     SCALE: tl.constexpr,
-    BATCH: tl.constexpr,
+    BATCH,
     PRECLASSIFY: tl.constexpr,
     PACK: tl.constexpr,
+    D: tl.constexpr = 256,
 ):
     if PRECLASSIFY:
         offset = ((base // (NG * BM) * BATCH + tl.program_id(1)) * HQ + head) * 2
         eligible = tl.load(NORM + offset) > 0.0
         shift = tl.load(NORM + offset + 1)
     else:
-        dims = tl.arange(0, 256)
+        dims = tl.arange(0, D)
         maximum = 0.0
         for part in tl.static_range(triton.cdiv(NG * BM, 32)):
             rows = base + part * 32 + tl.arange(0, 32)
@@ -887,16 +899,18 @@ def producer(
                     + head * PACK
                     + rows[:, None] % PACK
                 )
-                * 256
+                * D
                 + dims[None, :],
                 rows[:, None] < qlen * PACK,
                 0,
             ).to(tl.float32)
             maximum = tl.maximum(maximum, tl.max(tl.sum(query * query, 1), 0))
-        ni = tl.arange(0, triton.next_power_of_2(triton.cdiv(NK, GN)))
-        knorm = tl.max(
-            tl.load(NORM + kh * tl.cdiv(NK, GN) + ni, ni < tl.cdiv(NK, GN), 0), 0
-        )
+        norm_tiles = tl.cdiv(NK, GN)
+        knorm = 0.0
+        for norm_off in range(0, norm_tiles, 64):
+            ni = norm_off + tl.arange(0, 64)
+            vals = tl.load(NORM + kh * norm_tiles + ni, ni < norm_tiles, 0)
+            knorm = tl.maximum(knorm, tl.max(vals, 0))
         bound = norm_score_bound(maximum, knorm, SCALE, False)
         eligible = (bound >= 0.0) & (bound <= 30.0)
         shift = tl.ceil(bound * 1.4426950408889634) + 2.0
@@ -905,23 +919,23 @@ def producer(
     tle.gpu.barrier_arrive(CONTROL, phaseIdx=0)
     if iterations > 0:
         for group in tl.static_range(NG):
-            if PACK == 1:
+            if D == 256 and PACK == 1:
                 tle.gpu.copy(
                     Q,
                     QS.slot(group),
-                    (BM, 256),
-                    (begin + base + group * BM, head * 256),
+                    (BM, D),
+                    (begin + base + group * BM, head * D),
                     barrier=QF[group],
                 )
             else:
                 packed = base + group * BM + tl.arange(0, BM)
                 query_rows = packed // PACK
                 heads = head * PACK + packed % PACK
-                dims = tl.arange(0, 256)
+                dims = tl.arange(0, D)
                 values = tl.load(
                     QRAW
                     + ((begin + query_rows[:, None]).to(tl.int64) * HQ + heads[:, None])
-                    * 256
+                    * D
                     + dims[None, :],
                     query_rows[:, None] < qlen,
                     0,
@@ -931,10 +945,10 @@ def producer(
     for i in range(iterations):
         if i > 0:
             tle.gpu.barrier_wait(KE[i % 2], phaseIdx=((i - 1) // 2) & 1)
-        tle.gpu.copy(K, KS, (256, BN), (kh * 256, i * BN), barrier=KF[i % 2])
+        tle.gpu.copy(K, KS, (D, BN), (kh * D, i * BN), barrier=KF[i % 2])
         if i > 0:
             tle.gpu.barrier_wait(VE[i % 2], phaseIdx=((i - 1) // 2) & 1)
-        tle.gpu.copy(V, VS, (BN, 256), (kh * NK + i * BN, 0), barrier=VF[i % 2])
+        tle.gpu.copy(V, VS, (BN, D), (kh * NK + i * BN, 0), barrier=VF[i % 2])
 
 
 @triton.jit
@@ -959,7 +973,7 @@ def consumer(
     base,
     head,
     iterations,
-    TQ: tl.constexpr,
+    TQ,
     HQ: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
@@ -967,6 +981,7 @@ def consumer(
     CAUSAL: tl.constexpr,
     GROUP: tl.constexpr,
     PACK: tl.constexpr,
+    D: tl.constexpr = 256,
     SCALAR_BOUND: tl.constexpr = False,
 ):
     tle.gpu.barrier_wait(CONTROL, phaseIdx=0)
@@ -981,7 +996,7 @@ def consumer(
             rowbase = (base + GROUP * BM) // PACK
             rows = packed // PACK
             heads = head * PACK + packed % PACK
-            dims = tl.arange(0, 256)
+            dims = tl.arange(0, D)
             if mode == 0 and SCALAR_BOUND:
                 maximum = shift / (SCALE * 1.4426950408889634)
             else:
@@ -991,7 +1006,7 @@ def consumer(
                         (BM,), shift / (SCALE * 1.4426950408889634), tl.float32
                     )
             denominator = tl.zeros((BM, 8), tl.float32)
-            acc = tl.zeros((BM, 256), tl.float32)
+            acc = tl.zeros((BM, D), tl.float32)
             if iterations > 0:
                 tle.gpu.barrier_wait(QF[GROUP], phaseIdx=0)
             for i in range(iterations):
@@ -1034,7 +1049,7 @@ def consumer(
             output = acc / tl.where(total > 0, total, 1.0)[:, None]
             tl.store(
                 OUT
-                + ((begin + rows[:, None]).to(tl.int64) * HQ + heads[:, None]) * 256
+                + ((begin + rows[:, None]).to(tl.int64) * HQ + heads[:, None]) * D
                 + dims[None, :],
                 output,
                 rows[:, None] < qlen,
@@ -1052,33 +1067,35 @@ def warp_attention(
     LSE,
     CUQ,
     USEDK,
-    TQ: tl.constexpr,
+    TQ,
     HQ: tl.constexpr,
     HK: tl.constexpr,
-    NK: tl.constexpr,
+    NK,
     BM: tl.constexpr,
     BN: tl.constexpr,
     GN: tl.constexpr,
     CW: tl.constexpr,
     SCALE: tl.constexpr,
     CAUSAL: tl.constexpr,
-    BATCH: tl.constexpr,
+    BATCH,
     PRECLASSIFY: tl.constexpr,
     REVERSE: tl.constexpr,
     PACK: tl.constexpr,
     COMPACT: tl.constexpr,
+    D: tl.constexpr = 256,
+    BB: tl.constexpr = 32,
     SCALAR_BOUND: tl.constexpr = False,
 ):
-    qs = tle.gpu.alloc((3, BM, 256), OUT.dtype.element_ty)
+    qs = tle.gpu.alloc((3, BM, D), OUT.dtype.element_ty)
     ps = tle.gpu.alloc((3, BM, BN), OUT.dtype.element_ty)
-    ks = tle.gpu.alloc((256, BN), OUT.dtype.element_ty)
-    vs = tle.gpu.alloc((BN, 256), OUT.dtype.element_ty)
-    if PACK == 1:
-        qf = tle.gpu.alloc_barriers(4, expect_bytes=BM * 256 * 2)
+    ks = tle.gpu.alloc((D, BN), OUT.dtype.element_ty)
+    vs = tle.gpu.alloc((BN, D), OUT.dtype.element_ty)
+    if D == 256 and PACK == 1:
+        qf = tle.gpu.alloc_barriers(4, expect_bytes=BM * D * 2)
     else:
         qf = tle.gpu.alloc_barriers(4, arrive_count=4)
-    kf = tle.gpu.alloc_barriers(2, expect_bytes=256 * BN * 2)
-    vf = tle.gpu.alloc_barriers(2, expect_bytes=BN * 256 * 2)
+    kf = tle.gpu.alloc_barriers(2, expect_bytes=D * BN * 2)
+    vf = tle.gpu.alloc_barriers(2, expect_bytes=BN * D * 2)
     ke = tle.gpu.alloc_barriers(2, arrive_count=3 * CW)
     ve = tle.gpu.alloc_barriers(2, arrive_count=3 * CW)
     control = tle.gpu.alloc_barrier(arrive_count=4)
@@ -1089,9 +1106,7 @@ def warp_attention(
         tile = tl.num_programs(0) - 1 - tile
     valid = True
     if COMPACT:
-        batch, tile, valid = compact_tile_coords(
-            tile, CUQ, BATCH, max(32, triton.next_power_of_2(BATCH)), 3 * BM, PACK
-        )
+        batch, tile, valid = compact_tile_coords(tile, CUQ, BATCH, BB, 3 * BM, PACK)
     begin = tl.load(CUQ + batch)
     qlen = tl.load(CUQ + batch + 1) - begin
     klen = tl.load(USEDK + batch)
@@ -1132,15 +1147,18 @@ def warp_attention(
         [
             (
                 consumer,
-                consumer_args + (TQ, HQ, BM, BN, SCALE, CAUSAL, 0, PACK, SCALAR_BOUND),
+                consumer_args
+                + (TQ, HQ, BM, BN, SCALE, CAUSAL, 0, PACK, D, SCALAR_BOUND),
             ),
             (
                 consumer,
-                consumer_args + (TQ, HQ, BM, BN, SCALE, CAUSAL, 1, PACK, SCALAR_BOUND),
+                consumer_args
+                + (TQ, HQ, BM, BN, SCALE, CAUSAL, 1, PACK, D, SCALAR_BOUND),
             ),
             (
                 consumer,
-                consumer_args + (TQ, HQ, BM, BN, SCALE, CAUSAL, 2, PACK, SCALAR_BOUND),
+                consumer_args
+                + (TQ, HQ, BM, BN, SCALE, CAUSAL, 2, PACK, D, SCALAR_BOUND),
             ),
             (
                 producer,
@@ -1177,6 +1195,7 @@ def warp_attention(
                     BATCH,
                     PRECLASSIFY,
                     PACK,
+                    D,
                 ),
             ),
         ],
@@ -1189,9 +1208,12 @@ def launch_warp_prefill(
     q, k, v, out, lse, cuq, usedk, table, maxq, scale, causal, maxk=None
 ):
     config = current_config()
-    bm = config.plan.block_m if config is not None else 64
     bn, cw = 64, 4
     batch, hk, dim = table.shape[0], k.shape[2], q.shape[2]
+    if dim == 128:
+        bm = 32
+    else:
+        bm = config.plan.block_m if config is not None else 64
     preclassify = config is not None and config.route == "warp_classified"
     groups = q.shape[1] // hk
     pack = 1
@@ -1234,6 +1256,7 @@ def launch_warp_prefill(
             bm,
             batch,
             scale,
+            dim,
             num_warps=8,
             num_stages=1,
         )
@@ -1266,10 +1289,12 @@ def launch_warp_prefill(
         scale,
         causal,
         BATCH=batch,
+        BB=max(32, triton.next_power_of_2(batch)),
         PRECLASSIFY=preclassify,
         REVERSE=config is not None and bool(config.task_order),
         PACK=pack,
         COMPACT=compact,
+        D=dim,
         SCALAR_BOUND=bool(config.scalar_bound) if config is not None else False,
         num_warps=cw,
         num_stages=1,
