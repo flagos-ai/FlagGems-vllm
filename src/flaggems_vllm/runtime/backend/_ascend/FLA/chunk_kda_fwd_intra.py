@@ -11,6 +11,7 @@ import triton.language as tl
 
 from flaggems_vllm.ops.FLA.index import prepare_chunk_indices
 from flaggems_vllm.ops.FLA.triton_ops_helper import exp2
+from flaggems_vllm.runtime.backend._ascend import IS_ASCEND_910_TRITON_35
 from flaggems_vllm.utils.kda_intra import portable_kda_intra, validate_kda_intra
 
 try:
@@ -260,6 +261,9 @@ def _solve32(raw, lane):
     for pivot_id in range(0, 31):
         coeff = al.extract_slice(raw_t, (pivot_id, 0), (1, 32), (1, 1))
         pivot = al.extract_slice(inv, (pivot_id, 0), (1, 32), (1, 1))
+        if IS_ASCEND_910_TRITON_35:
+            tl.compile_hint(coeff, "disable_bubble_up")
+            tl.compile_hint(pivot, "disable_bubble_up")
         inv = inv - tl.reshape(coeff, (32, 1)) * pivot
     return tl.where(row > col, inv, eye)
 
