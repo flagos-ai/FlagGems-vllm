@@ -22,6 +22,7 @@
 #if defined(BACKEND_HCU)
 namespace flaggems_vllm::hcu {
 void bind_mega_mhc_shifted(pybind11::module_& m);
+void bind_mega_moe_fp8(pybind11::module_& m);
 }
 #endif
 
@@ -72,6 +73,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #elif defined(BACKEND_HCU)
   m.attr("backend") = "HCU";
   flaggems_vllm::hcu::bind_mega_mhc_shifted(m);
+  flaggems_vllm::hcu::bind_mega_moe_fp8(m);
   pybind11::class_<triton_jit::ScopedFreeze>(m, "_ScopedFreeze", pybind11::module_local())
       .def(pybind11::init<>());
 #elif defined(BACKEND_IX)

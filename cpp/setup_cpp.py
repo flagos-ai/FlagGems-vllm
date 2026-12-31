@@ -226,6 +226,7 @@ def build_extension(backend, root):
         # Elide that formatting in this extension while retaining warnings.
         macros.extend([("__HIP_PLATFORM_AMD__", "1"), ("CAFFE2_LOG_THRESHOLD", "1")])
         sources.append("csrc/hcu/mega/megamhc_shifted/host.cpp")
+        sources.append("csrc/hcu/mega/megamoe/host.cpp")
     if triton_ge_3p5(triton.__version__):
         macros.append(("TRITON_GE_3P5", "1"))
     print(

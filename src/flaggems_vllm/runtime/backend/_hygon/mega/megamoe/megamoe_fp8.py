@@ -25,7 +25,6 @@ from __future__ import annotations
 import ctypes as ct
 import functools
 import os
-import sys
 import warnings
 import weakref
 from contextlib import contextmanager
@@ -37,6 +36,8 @@ import torch
 import torch.distributed as dist
 import triton
 import triton.language as tl
+
+from . import _host
 
 try:
     import triton.experimental.tle.language as tle
@@ -209,7 +210,6 @@ def _current_raw_stream(device, device_index: int) -> int:
     return torch.cuda.current_stream(device).cuda_stream
 
 
-
 # Route bitfield packing: (rank << _ROUTE_SLOT_SHIFT) | slot avoids runtime
 # 32-bit integer division when RANK_SLOTS = TOKENS * TOP is a runtime scalar.
 _ROUTE_SLOT_SHIFT = 13
@@ -318,46 +318,9 @@ def regime_representative_tokens(
     return tuple(reps)
 
 
-_TRITON_KNOBS = getattr(triton, "knobs", None)
-_TRITON_HOOK_CHAIN = getattr(_TRITON_KNOBS, "HookChain", None)
-
-
-def _hook_inactive(hook) -> bool:
-    if hook is None:
-        return True
-    if _TRITON_HOOK_CHAIN is not None and type(hook) is _TRITON_HOOK_CHAIN:
-        return not hook.calls
-    # Conservatively treat unknown non-None hook objects as active.
-    return False
-
-
 def _triton_hooks_clear(entries=()) -> bool:
     """Return True only when no Triton/FlagPrism debug or launch hooks are active."""
-    knobs = getattr(triton, "knobs", None)
-    runtime = getattr(knobs, "runtime", None) if knobs is not None else None
-    if runtime is not None:
-        if getattr(runtime, "debug", False):
-            return False
-        if not _hook_inactive(getattr(runtime, "launch_enter_hook", None)):
-            return False
-        if not _hook_inactive(getattr(runtime, "launch_exit_hook", None)):
-            return False
-    if knobs is not None:
-        compilation = getattr(knobs, "compilation", None)
-        if compilation is not None and getattr(
-            compilation, "instrumentation_mode", False
-        ):
-            return False
-    prism = sys.modules.get("flagtree._flagprism")
-    if prism is not None and getattr(prism, "_components", None):
-        return False
-    for entry in entries:
-        if getattr(entry, "pre_run_hooks", None):
-            return False
-        jit_fn = getattr(entry, "jit_function", None)
-        if jit_fn is not None and getattr(jit_fn, "pre_run_hooks", None):
-            return False
-    return True
+    return _host.hooks_clear(entries)
 
 
 class _FastKernelHandle(NamedTuple):
@@ -407,7 +370,9 @@ def _resolve_ep8_group_identity(group) -> tuple[object | None, bool]:
     if group is not None:
         return group, False
     c10d = getattr(dist, "distributed_c10d", None)
-    get_default = getattr(c10d, "_get_default_group", None) if c10d is not None else None
+    get_default = (
+        getattr(c10d, "_get_default_group", None) if c10d is not None else None
+    )
     if callable(get_default):
         try:
             pg = get_default()
@@ -637,9 +602,7 @@ def _close_ipc_slabs_collectively(
             "and hipFree to prevent cross-rank UAF",
             stacklevel=3,
         )
-        raise RuntimeError(
-            f"EP8 IPC close Phase 1 consensus failed: {exc!r}"
-        ) from exc
+        raise RuntimeError(f"EP8 IPC close Phase 1 consensus failed: {exc!r}") from exc
 
     if any(p_flag for p_flag, _ in peer_phase1) and on_poisoned is not None:
         on_poisoned()
@@ -656,9 +619,7 @@ def _close_ipc_slabs_collectively(
             "skipping hipIpcCloseMemHandle and hipFree to prevent cross-rank UAF",
             stacklevel=3,
         )
-        raise RuntimeError(
-            f"EP8 IPC close Phase 1 synchronize failed: {sync_failures}"
-        )
+        raise RuntimeError(f"EP8 IPC close Phase 1 synchronize failed: {sync_failures}")
 
     # Phase 2: Close all remote IPC mappings across all slabs + 8-rank consensus.
     # Wrap torch.cuda.device(device) itself so context entry/exit failures cannot
@@ -693,13 +654,9 @@ def _close_ipc_slabs_collectively(
             "cross-rank UAF",
             stacklevel=3,
         )
-        raise RuntimeError(
-            f"EP8 IPC close Phase 2 consensus failed: {exc!r}"
-        ) from exc
+        raise RuntimeError(f"EP8 IPC close Phase 2 consensus failed: {exc!r}") from exc
 
-    close_failures = [
-        (r, errs) for r, errs in enumerate(peer_close_errs) if errs
-    ]
+    close_failures = [(r, errs) for r, errs in enumerate(peer_close_errs) if errs]
     if close_failures:
         if on_poisoned is not None:
             on_poisoned()
@@ -749,9 +706,7 @@ def _close_ipc_slabs_collectively(
             f"must terminate and recreate the EP8 worker group): {exc!r}"
         ) from exc
 
-    free_failures = [
-        (r, errs) for r, errs in enumerate(peer_free_errs) if errs
-    ]
+    free_failures = [(r, errs) for r, errs in enumerate(peer_free_errs) if errs]
     if free_failures:
         if on_poisoned is not None:
             on_poisoned()
@@ -1063,6 +1018,103 @@ def _enable_hcu_buffer_ops():
         yield
 
 
+_WARNED_NO_CPP_OPS = False
+
+
+def _load_host_launcher():
+    """Return the optional prebuilt ``flaggems_vllm._cpp_ops`` HCU extension."""
+    global _WARNED_NO_CPP_OPS
+    ext = _host.extension()
+    if ext is None and not _WARNED_NO_CPP_OPS:
+        _WARNED_NO_CPP_OPS = True
+        reason = _host.last_load_error() or "unknown error"
+        warnings.warn(
+            f"MegaMoE C++ extension flaggems_vllm._cpp_ops unavailable ({reason}); "
+            "using Triton launcher",
+            stacklevel=2,
+        )
+    return ext
+
+
+load_host_launcher = _load_host_launcher
+
+
+def _host_plan(kernel, entry, dynamic, slot_names=None):
+    """Bind ordinary HCU launches with scalar and pointer arguments.
+
+    Returns ``None`` on unsupported metadata (such as FlagPrism debug hooks).
+    When ``slot_names`` is provided, returns ``(bytes, {name: word_index})``
+    for runtime dynamic-T scalar patching in ``MegaMoEHostPlan``.
+    """
+    import struct
+
+    fast = entry.fast
+    md = kernel.metadata
+    if (
+        fast is None
+        or type(kernel.run).__module__ != "triton.backends.hcu.driver"
+        or md.warp_size != 64
+        or md.num_ctas != 1
+        or md.launch_cooperative_grid
+        or getattr(md, "global_scratch_size", 0)
+        or md.profile_scratch_size
+        or getattr(md, "tensordesc_meta", None)
+        or getattr(md, "debug_enabled", False)
+        or getattr(md, "debug_launch_hidden_arg", False)
+    ):
+        return None
+    sig_items = tuple(kernel.src.signature.items())
+    if len(sig_items) != dynamic + len(entry.fixed_args) or not all(
+        ty.startswith("*") for _, ty in sig_items[:dynamic]
+    ):
+        return None
+    words = [
+        fast.function,
+        fast.grid_x,
+        fast.grid_y,
+        fast.grid_z,
+        md.num_warps * md.warp_size,
+        md.shared,
+    ] + [0] * dynamic
+    slots = {} if slot_names is not None else None
+    wanted = set(slot_names) if slot_names is not None else ()
+    for (name, ty), value in zip(sig_items[dynamic:], entry.fixed_args):
+        if ty == "constexpr":
+            continue
+        if ty.startswith("*") and isinstance(value, torch.Tensor):
+            if slots is not None and name in wanted:
+                slots[name] = len(words)
+            words.append(value.data_ptr())
+        elif ty in ("i32", "i64", "u32", "u64") and type(value) is int and value >= 0:
+            if (ty == "i32" and value >= 2**31) or (ty == "u32" and value >= 2**32):
+                return None
+            if slots is not None and name in wanted:
+                slots[name] = len(words)
+            words.append(value)
+        else:
+            return None
+    if slots is not None and len(slots) != len(wanted):
+        return None
+    # HCU launcher ABI appends global and profile scratch pointers, both null here.
+    words.extend((0, 0))
+    if len(words) > 96 or not all(type(v) is int and 0 <= v < 2**64 for v in words):
+        return None
+    packed = struct.pack(f"<{len(words)}Q", *words)
+    return (packed, slots) if slots is not None else packed
+
+
+def _build_valid_rows_mask(cap_tokens: int, ncta: int, regime_sig) -> bytes:
+    """Pack a 1024-bit mask where bit (r - 1) is set iff r fits regime_sig."""
+    import struct
+
+    words = [0] * 16
+    for r in range(1, min(cap_tokens, _MAX_TOKENS) + 1):
+        if regime_signature(r, ncta) == regime_sig:
+            bit = r - 1
+            words[bit >> 6] |= 1 << (bit & 63)
+    return struct.pack("<16Q", *words)
+
+
 class _LauncherCache(dict):
     """4-tuple launcher cache accepting legacy 3-tuple routed-only lookups.
 
@@ -1152,7 +1204,9 @@ class HygonFP8MegaMoEWorkspace:
             )
         rank = dist.get_rank(group)
         if not (0 <= rank < _WORLD):
-            raise ValueError(f"FP8 MegaMoE requires 0 <= rank < {_WORLD} (got rank={rank})")
+            raise ValueError(
+                f"FP8 MegaMoE requires 0 <= rank < {_WORLD} (got rank={rank})"
+            )
         self._group_identity = _resolve_ep8_group_identity(group)
 
         # Post-group local validation is aggregated collectively across all 8 ranks
@@ -1256,6 +1310,16 @@ class HygonFP8MegaMoEWorkspace:
         self._dynamic_launchers = {}
         self._warmed_tle_requests: dict[tuple, bool] = {}
         self._poisoned = False
+        self._host_launcher = None
+        self._host_plans = {}
+        self._failed_host_plan_keys: set[tuple] = set()
+        self._fast_host_plan = None
+        self._fast_host_plan_tle: bool | None = None
+        self._valid_rows_mask_bytes = None
+        self._triton_launches = 0
+        self._prewarm_weights_ok = 0
+        self._prewarm_weights_failed = 0
+        self.last_prewarm_error: str | None = None
         self._regime_sig = regime_signature(tokens, ncta or 256)
 
         (
@@ -1479,7 +1543,8 @@ class HygonFP8MegaMoEWorkspace:
         bucket ``1..1024`` on the same device.
         """
         if self._slab is None or (
-            getattr(getattr(self, "device", None), "type", None) == "cuda" and torch.cuda.is_current_stream_capturing()
+            getattr(getattr(self, "device", None), "type", None) == "cuda"
+            and torch.cuda.is_current_stream_capturing()
         ):
             raise RuntimeError(
                 "prepare_weights requires an open workspace outside capture"
@@ -1519,7 +1584,8 @@ class HygonFP8MegaMoEWorkspace:
     ):
         """Pack 48 routed experts plus 1 shared expert into zero-concat storage."""
         if self._slab is None or (
-            getattr(getattr(self, "device", None), "type", None) == "cuda" and torch.cuda.is_current_stream_capturing()
+            getattr(getattr(self, "device", None), "type", None) == "cuda"
+            and torch.cuda.is_current_stream_capturing()
         ):
             raise RuntimeError(
                 "prepare_weights_with_shared requires an open workspace outside capture"
@@ -1539,7 +1605,8 @@ class HygonFP8MegaMoEWorkspace:
     ):
         """Attach 1 packed FP8 shared expert (~33.8 MiB) without copying routed weights."""
         if self._slab is None or (
-            getattr(getattr(self, "device", None), "type", None) == "cuda" and torch.cuda.is_current_stream_capturing()
+            getattr(getattr(self, "device", None), "type", None) == "cuda"
+            and torch.cuda.is_current_stream_capturing()
         ):
             raise RuntimeError(
                 "append_shared_expert_to_packed_weights requires an open "
@@ -1610,7 +1677,8 @@ class HygonFP8MegaMoEWorkspace:
         twice silently corrupts the weights and every subsequent output.
         """
         if self._slab is None or (
-            getattr(getattr(self, "device", None), "type", None) == "cuda" and torch.cuda.is_current_stream_capturing()
+            getattr(getattr(self, "device", None), "type", None) == "cuda"
+            and torch.cuda.is_current_stream_capturing()
         ):
             raise RuntimeError(
                 "prepare_weights_in_place requires an open workspace outside capture"
@@ -1773,7 +1841,9 @@ class HygonFP8MegaMoEWorkspace:
         if entry is not None and entry[1] is not None:
             prep_params = entry[1][5]
             if isinstance(prep_params, dict) and "USE_TLE_SET_LAYOUT" in prep_params:
-                return bool(prep_params["USE_TLE_SET_LAYOUT"]) == _tle_set_layout_enabled()
+                return (
+                    bool(prep_params["USE_TLE_SET_LAYOUT"]) == _tle_set_layout_enabled()
+                )
         return True
 
     def is_warmed(
@@ -1810,8 +1880,300 @@ class HygonFP8MegaMoEWorkspace:
             output_scale,
             compile_only=True,
         )
+        if _host.is_enabled():
+            try:
+                self._host_launcher = _load_host_launcher()
+                if (
+                    self._host_launcher is not None
+                    and hasattr(self._host_launcher, "create_megamoe_host_plan")
+                    and getattr(self, "_device_is_gfx938", False)
+                ):
+                    key = (
+                        topk_ids.dtype,
+                        placement is not None,
+                        float(output_scale),
+                        getattr(packed, "_shared_base", None) is not None,
+                    )
+                    plan = self._build_host_plan(key)
+                    if plan is not None:
+                        self._fast_host_plan = plan
+                        self._fast_host_plan_tle = _tle_set_layout_enabled()
+            except Exception as exc:
+                warnings.warn(
+                    f"MegaMoE HostPlan warmup setup failed ({type(exc).__name__}: {exc}); "
+                    "continuing with Triton launcher",
+                    stacklevel=2,
+                )
         torch.cuda.synchronize(self.device)
         dist.barrier(group=self._slab.group)
+
+    def _iter_unique_host_plans(self):
+        seen = set()
+        candidates = list(getattr(self, "_host_plans", {}).values())
+        fast = getattr(self, "_fast_host_plan", None)
+        if fast is not None:
+            candidates.append(fast)
+        for plan in candidates:
+            if plan is None or id(plan) in seen:
+                continue
+            seen.add(id(plan))
+            yield plan
+
+    def _build_host_plan(self, key):
+        """Build and cache a single C++ MegaMoEHostPlan for all dynamic T in regime."""
+        # Validate workspace._output BEFORE building or caching any plan;
+        # output corruption is a hard error and must never be swallowed as fallback.
+        _validate_workspace_output(self)
+        norm_key = _LauncherCache._normalize(key)
+        cur_tle = _tle_set_layout_enabled()
+        persistent = getattr(self, "_persistent_launchers", None)
+        if persistent is None or not self._tle_mode_matches(norm_key):
+            return None
+        plan_key = (norm_key, cur_tle)
+        failed_keys = getattr(self, "_failed_host_plan_keys", None)
+        if failed_keys is None:
+            self._failed_host_plan_keys = failed_keys = set()
+        if plan_key in failed_keys:
+            return None
+        plans_cache = getattr(self, "_host_plans", None)
+        if plans_cache is None:
+            self._host_plans = plans_cache = {}
+        if plan_key in plans_cache:
+            return plans_cache[plan_key]
+        launcher = getattr(self, "_host_launcher", None)
+        create_fn = (
+            getattr(launcher, "create_megamoe_host_plan", None)
+            if launcher is not None
+            else None
+        )
+        if create_fn is None:
+            return None
+        entry = persistent.get(norm_key)
+        if entry is None:
+            return None
+        pair, meta = entry
+        if meta is None or norm_key[0] not in (torch.int32, torch.int64):
+            plans_cache[plan_key] = None
+            return None
+        is_bitmap = bool(getattr(self, "_mask_words", 0))
+        prep_slot_names = (
+            ("ROWS", "MAX_BLOCKS")
+            if is_bitmap
+            else ("ROWS", "MAX_BLOCKS", "SH_BASE_CLR")
+        )
+        try:
+            prep_res = _host_plan(meta[0], pair[0], 4, slot_names=prep_slot_names)
+            main_res = _host_plan(meta[1], pair[1], 5, slot_names=("TOKENS", "output"))
+        except Exception as exc:
+            failed_keys.add(plan_key)
+            plans_cache[plan_key] = None
+            warnings.warn(
+                f"MegaMoE HostPlan packing failed ({type(exc).__name__}: {exc}); "
+                "falling back to Triton launcher",
+                stacklevel=2,
+            )
+            return None
+        if prep_res is None or main_res is None:
+            plans_cache[plan_key] = None
+            return None
+        prep_bytes, prep_slots = prep_res
+        main_bytes, main_slots = main_res
+        mask_bytes = getattr(self, "_valid_rows_mask_bytes", None)
+        if mask_bytes is None:
+            mask_bytes = _build_valid_rows_mask(
+                self.tokens, self._persistent_sync.ncta, self._regime_sig
+            )
+            self._valid_rows_mask_bytes = mask_bytes
+        try:
+            plan = create_fn(
+                _host.HOST_PLAN_ABI_VERSION,
+                self._device_index,
+                self.tokens,
+                self._block_m,
+                is_bitmap,
+                bool(norm_key[1]),
+                bool(norm_key[3]),
+                norm_key[0] is torch.int64,
+                float(norm_key[2]),
+                mask_bytes,
+                prep_bytes,
+                prep_slots["ROWS"],
+                prep_slots["MAX_BLOCKS"],
+                prep_slots.get("SH_BASE_CLR", -1),
+                main_bytes,
+                main_slots["TOKENS"],
+                main_slots["output"],
+                self._prepared_weights_class,
+                self._output,
+            )
+        except Exception as exc:
+            failed_keys.add(plan_key)
+            plans_cache[plan_key] = None
+            warnings.warn(
+                f"MegaMoE HostPlan construction failed ({type(exc).__name__}: {exc}); "
+                "falling back to Triton launcher",
+                stacklevel=2,
+            )
+            return None
+        plans_cache[plan_key] = plan
+        return plan
+
+    def prewarm_host_plans(
+        self,
+        weights=None,
+        *,
+        ids_dtype=None,
+        output_scale: float = 1.0,
+        has_placement: bool = False,
+    ) -> int:
+        """Build cached C++ HostPlans (and optionally prime weight cache) outside capture."""
+        if getattr(self, "_poisoned", False):
+            raise RuntimeError(
+                "Hygon FP8 MegaMoE workspace is poisoned after a partial kernel "
+                "submission; close and recreate the EP8 workspace group"
+            )
+        if (
+            self._slab is None
+            or not getattr(self, "_device_is_gfx938", False)
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return 0
+        _validate_workspace_output(self)
+        if getattr(self, "_host_launcher", None) is None:
+            if not _host.is_enabled():
+                return 0
+            self._host_launcher = _load_host_launcher()
+        launcher = getattr(self, "_host_launcher", None)
+        if launcher is None or not hasattr(launcher, "create_megamoe_host_plan"):
+            return 0
+        if ids_dtype is not None:
+            has_shared = getattr(weights, "_shared_base", None) is not None
+            keys = [(ids_dtype, bool(has_placement), float(output_scale), has_shared)]
+        else:
+            keys = list(getattr(self, "_persistent_launchers", {}).keys())
+        built = 0
+        cur_tle = _tle_set_layout_enabled()
+        if getattr(self, "_fast_host_plan_tle", None) != cur_tle:
+            self._fast_host_plan = None
+            self._fast_host_plan_tle = None
+        for key in keys:
+            plan = self._build_host_plan(key)
+            if plan is not None:
+                built += 1
+                self._fast_host_plan = plan
+                self._fast_host_plan_tle = cur_tle
+                if weights is not None and hasattr(plan, "prewarm_weights"):
+                    try:
+                        ok = bool(plan.prewarm_weights(weights))
+                    except Exception as exc:
+                        self._prewarm_weights_failed = (
+                            getattr(self, "_prewarm_weights_failed", 0) + 1
+                        )
+                        self.last_prewarm_error = f"{type(exc).__name__}: {exc}"
+                        warnings.warn(
+                            "MegaMoE HostPlan weight prewarm failed: "
+                            f"{self.last_prewarm_error}",
+                            stacklevel=2,
+                        )
+                    else:
+                        if ok:
+                            self._prewarm_weights_ok = (
+                                getattr(self, "_prewarm_weights_ok", 0) + 1
+                            )
+                        else:
+                            self._prewarm_weights_failed = (
+                                getattr(self, "_prewarm_weights_failed", 0) + 1
+                            )
+                            self.last_prewarm_error = "prewarm_weights returned False"
+        return built
+
+    def host_launch_stats(self) -> dict[str, int]:
+        """Return C++ and Triton dispatch telemetry for this workspace."""
+        cpp_launches = 0
+        cpp_rejections = 0
+        wc_hits = 0
+        wc_misses = 0
+        active_plans = 0
+        for plan in self._iter_unique_host_plans():
+            if not hasattr(plan, "stats"):
+                continue
+            active_plans += 1
+            launches, rejects, wh, wm = plan.stats()
+            cpp_launches += int(launches)
+            cpp_rejections += int(rejects)
+            wc_hits += int(wh)
+            wc_misses += int(wm)
+        return {
+            "cpp_launches": cpp_launches,
+            "cpp_rejections": cpp_rejections,
+            "triton_launches": int(getattr(self, "_triton_launches", 0)),
+            "weight_cache_hits": wc_hits,
+            "weight_cache_misses": wc_misses,
+            "active_plans": active_plans,
+            "prewarm_weights_ok": int(getattr(self, "_prewarm_weights_ok", 0)),
+            "prewarm_weights_failed": int(getattr(self, "_prewarm_weights_failed", 0)),
+        }
+
+    def reset_host_launch_stats(self) -> None:
+        """Reset C++ and Triton launch telemetry counters on this workspace."""
+        self._triton_launches = 0
+        self._prewarm_weights_ok = 0
+        self._prewarm_weights_failed = 0
+        self.last_prewarm_error = None
+        for plan in self._iter_unique_host_plans():
+            if hasattr(plan, "reset_stats"):
+                plan.reset_stats()
+
+    def _try_host_launch(
+        self, hidden, ids, mix, weights, scale, placement=None, *, skip_plan=None
+    ):
+        # Accept warmed Eager calls across routed-only, fused shared expert,
+        # optional placement, and all 11 dynamic-T regimes. Any miss returns
+        # None before submitting either kernel so _validate_call preserves exact errors.
+        if (
+            self._slab is None
+            or getattr(self, "_poisoned", False)
+            or type(hidden) is not torch.Tensor
+            or type(ids) is not torch.Tensor
+            or type(mix) is not torch.Tensor
+            or type(weights) is not self._prepared_weights_class
+            or hidden.ndim != 2
+            or type(scale) not in (float, int)
+            or not isfinite(scale)
+            or not _host.hooks_clear(_MEGAMOE_JIT_ENTRIES)
+            or torch.cuda.is_current_stream_capturing()
+            or torch.cuda.current_device() != self._device_index
+        ):
+            return None
+        key = (
+            ids.dtype,
+            placement is not None,
+            float(scale),
+            weights._shared_base is not None,
+        )
+        if not self._tle_mode_matches(key):
+            return None
+        plan = self._build_host_plan(key)
+        if plan is None or plan is skip_plan:
+            return None
+        try:
+            out = plan.launch_live(
+                hidden,
+                ids,
+                mix,
+                weights,
+                placement,
+                scale,
+                getattr(self, "_output", None),
+            )
+        except BaseException:
+            if getattr(plan, "poisoned", False):
+                self._poisoned = True
+            raise
+        if out is not None:
+            self._fast_host_plan = plan
+            self._fast_host_plan_tle = _tle_set_layout_enabled()
+        return out
 
     def _run(
         self,
@@ -2026,6 +2388,7 @@ class HygonFP8MegaMoEWorkspace:
             except BaseException:
                 self._poisoned = True
                 raise
+        self._triton_launches = getattr(self, "_triton_launches", 0) + 1
 
     def _warmup_persistent(self, key, args_prep, args_main):
         group = self._slab.group
@@ -2081,7 +2444,11 @@ class HygonFP8MegaMoEWorkspace:
             bitmap_stride = triton.next_power_of_2(max(1, self._mask_words))
             whole_token = self.tokens >= ncta
             combine_width = _select_combine_width(
-                self.tokens, ncta, bool(self._mask_words), self._block_m, self._ring_slots
+                self.tokens,
+                ncta,
+                bool(self._mask_words),
+                self._block_m,
+                self._ring_slots,
             )
             main_params = dict(
                 PE=self.rank,
@@ -2158,7 +2525,11 @@ class HygonFP8MegaMoEWorkspace:
                                 num_warps=prep_warps,
                                 **params_try,
                             )
-                            return compiled.result() if hasattr(compiled, "result") else compiled
+                            return (
+                                compiled.result()
+                                if hasattr(compiled, "result")
+                                else compiled
+                            )
                     except Exception:
                         with _disable_hcu_buffer_ops():
                             compiled = prep_kernel.warmup(
@@ -2167,7 +2538,11 @@ class HygonFP8MegaMoEWorkspace:
                                 num_warps=prep_warps,
                                 **params_try,
                             )
-                            return compiled.result() if hasattr(compiled, "result") else compiled
+                            return (
+                                compiled.result()
+                                if hasattr(compiled, "result")
+                                else compiled
+                            )
 
                 actual_tle = requested_tle
                 try:
@@ -2200,7 +2575,9 @@ class HygonFP8MegaMoEWorkspace:
                         num_stages=1,
                         launch_cooperative_grid=False,
                         kpack=2,
-                        sched_latency="mmac5-ds100" if self._block_m >= 32 else "mmac5-ds10",
+                        sched_latency=(
+                            "mmac5-ds100" if self._block_m >= 32 else "mmac5-ds10"
+                        ),
                         sanitize_overflow=False,
                         **main_params,
                     )
@@ -2233,7 +2610,22 @@ class HygonFP8MegaMoEWorkspace:
         for cached in tuple(getattr(self, "_dynamic_launchers", {})):
             if isinstance(cached, tuple) and cached and cached[0] == key:
                 del self._dynamic_launchers[cached]
-        if not hasattr(self, '_warmed_tle_requests'):
+        self._fast_host_plan = None
+        self._fast_host_plan_tle = None
+        norm_key = _LauncherCache._normalize(key)
+        for cached in tuple(getattr(self, "_host_plans", {})):
+            if cached == norm_key or (
+                isinstance(cached, tuple) and cached and cached[0] == norm_key
+            ):
+                del self._host_plans[cached]
+        failed_keys = getattr(self, "_failed_host_plan_keys", None)
+        if failed_keys is not None:
+            for cached in tuple(failed_keys):
+                if cached == norm_key or (
+                    isinstance(cached, tuple) and cached and cached[0] == norm_key
+                ):
+                    failed_keys.discard(cached)
+        if not hasattr(self, "_warmed_tle_requests"):
             self._warmed_tle_requests = {}
         self._warmed_tle_requests[_LauncherCache._normalize(key)] = requested_tle
         self._persistent_launchers[key] = (
@@ -2419,7 +2811,9 @@ def _validate_call(
         raise NotImplementedError("gfx938 FP8 MegaMoE specializes SwiGLU clamp at 10")
     if not isfinite(output_scale):
         raise ValueError("output_scale must be finite")
-    packed = _validate_packed_weights(weights, workspace._prepared_weights_class, device)
+    packed = _validate_packed_weights(
+        weights, workspace._prepared_weights_class, device
+    )
     _validate_workspace_output(workspace)
     return packed
 
@@ -2469,6 +2863,15 @@ def megamoe_fp8(
     submission begins, the workspace is permanently poisoned and all 8
     ranks must collectively close and recreate the EP8 workspace group.
 
+    When the optional prebuilt ``flaggems_vllm._cpp_ops`` HCU extension is
+    installed, the C++ Eager launcher is enabled by default (set
+    ``FLAGGEMS_MEGAMOE_CPP_LAUNCH=0`` before workspace warmup to disable it;
+    no runtime compilation or Ninja required). It reuses warmed Triton
+    kernels across routed-only, fused shared expert, optional placement, and
+    all 11 dynamic token regimes. Missing/incompatible extensions, HIP Graph
+    capture, active launch hooks, FlagPrism debug metadata, and unsupported
+    signatures fall back cleanly to the Triton runner.
+
     Collective shape contract (EP8 equal-row requirement):
         Every rank in the EP8 group must pass the **exact same** ``hidden.shape[0]``
         (``1 <= T <= workspace.tokens``) on each call, even when reusing a larger
@@ -2491,11 +2894,58 @@ def megamoe_fp8(
         ``routed_scaling_factor`` into FP32 ``topk_weights`` and pass
         ``output_scale=1.0``.
     """
+    if getattr(workspace, "_poisoned", False):
+        raise RuntimeError(
+            "Hygon FP8 MegaMoE workspace is poisoned after a partial kernel "
+            "submission; close and recreate the EP8 workspace group"
+        )
+    tried_plan = None
+    fast_plan = getattr(workspace, "_fast_host_plan", None)
+    if (
+        fast_plan is not None
+        and activation_clamp == 10.0
+        and getattr(workspace, "_fast_host_plan_tle", None) == _tle_set_layout_enabled()
+        and _host.hooks_clear(_MEGAMOE_JIT_ENTRIES)
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        tried_plan = fast_plan
+        try:
+            out = fast_plan.launch_live(
+                hidden,
+                topk_ids,
+                topk_weights,
+                weights,
+                placement,
+                output_scale,
+                getattr(workspace, "_output", None),
+            )
+        except BaseException:
+            if getattr(fast_plan, "poisoned", False):
+                workspace._poisoned = True
+            raise
+        if out is not None:
+            return out
     if not (
         isinstance(workspace, HygonFP8MegaMoEWorkspace) and workspace._device_is_gfx938
     ):
         if not _is_gfx938(getattr(hidden, "device", None)):
             raise NotImplementedError("FP8 MegaMoE requires BW1101 gfx938")
+    if (
+        type(workspace) is HygonFP8MegaMoEWorkspace
+        and getattr(workspace, "_host_launcher", None) is not None
+        and activation_clamp == 10.0
+    ):
+        out = workspace._try_host_launch(
+            hidden,
+            topk_ids,
+            topk_weights,
+            weights,
+            output_scale,
+            placement,
+            skip_plan=tried_plan,
+        )
+        if out is not None:
+            return out
     packed = _validate_call(
         hidden,
         topk_ids,
@@ -2578,9 +3028,9 @@ def _prepare_hidden(
             tl.store(a1_scale + sh_slot * M + sh_local, scale)
     else:
         columns = tl.arange(0, 8192)[None, :]
-        x = tl.load(hidden + row * hidden_size + columns, columns < hidden_size, 0.0).to(
-            tl.float32
-        )
+        x = tl.load(
+            hidden + row * hidden_size + columns, columns < hidden_size, 0.0
+        ).to(tl.float32)
         peak = tl.maximum(tl.max(tl.abs(x), 1), 1.0e-4)
         scale = peak * (1.0 / 448.0)
         # Preserve the reciprocal and rounding order of the measured gfx938 path.
@@ -3531,10 +3981,7 @@ def _role_gather_chunk_m32(
             0,
         )
         tl.store(
-            slot_base
-            + panel * (8 * M * 16)
-            + col_off[None, :]
-            + row_off_dst[:, None],
+            slot_base + panel * (8 * M * 16) + col_off[None, :] + row_off_dst[:, None],
             values,
         )
 
@@ -3571,69 +4018,239 @@ def _role_gather_source_tile(
         recv_base = received + expert * WORLD
         c0 = tl.load(recv_base)
         _role_gather_chunk_m32(
-            slot, local_begin, expert, valid_rows, recv_base, c0,
-            inbox, routes, peer_a, peer_s, a1, a1_scale,
-            WORLD, SLOTS, INBOX_SLOTS, M, H, TOP, ROWS, 0,
+            slot,
+            local_begin,
+            expert,
+            valid_rows,
+            recv_base,
+            c0,
+            inbox,
+            routes,
+            peer_a,
+            peer_s,
+            a1,
+            a1_scale,
+            WORLD,
+            SLOTS,
+            INBOX_SLOTS,
+            M,
+            H,
+            TOP,
+            ROWS,
+            0,
         )
         if valid_rows > 16:
             _role_gather_chunk_m32(
-                slot, local_begin, expert, valid_rows, recv_base, c0,
-                inbox, routes, peer_a, peer_s, a1, a1_scale,
-                WORLD, SLOTS, INBOX_SLOTS, M, H, TOP, ROWS, 16,
+                slot,
+                local_begin,
+                expert,
+                valid_rows,
+                recv_base,
+                c0,
+                inbox,
+                routes,
+                peer_a,
+                peer_s,
+                a1,
+                a1_scale,
+                WORLD,
+                SLOTS,
+                INBOX_SLOTS,
+                M,
+                H,
+                TOP,
+                ROWS,
+                16,
             )
             if valid_rows > 32:
                 _role_gather_chunk_m32(
-                    slot, local_begin, expert, valid_rows, recv_base, c0,
-                    inbox, routes, peer_a, peer_s, a1, a1_scale,
-                    WORLD, SLOTS, INBOX_SLOTS, M, H, TOP, ROWS, 32,
+                    slot,
+                    local_begin,
+                    expert,
+                    valid_rows,
+                    recv_base,
+                    c0,
+                    inbox,
+                    routes,
+                    peer_a,
+                    peer_s,
+                    a1,
+                    a1_scale,
+                    WORLD,
+                    SLOTS,
+                    INBOX_SLOTS,
+                    M,
+                    H,
+                    TOP,
+                    ROWS,
+                    32,
                 )
                 if valid_rows > 48:
                     _role_gather_chunk_m32(
-                        slot, local_begin, expert, valid_rows, recv_base, c0,
-                        inbox, routes, peer_a, peer_s, a1, a1_scale,
-                        WORLD, SLOTS, INBOX_SLOTS, M, H, TOP, ROWS, 48,
+                        slot,
+                        local_begin,
+                        expert,
+                        valid_rows,
+                        recv_base,
+                        c0,
+                        inbox,
+                        routes,
+                        peer_a,
+                        peer_s,
+                        a1,
+                        a1_scale,
+                        WORLD,
+                        SLOTS,
+                        INBOX_SLOTS,
+                        M,
+                        H,
+                        TOP,
+                        ROWS,
+                        48,
                     )
         return
     if (not COMPACT_ROUTES) and M == 32 and ROWS == 16:
         recv_base = received + expert * WORLD
         c0 = tl.load(recv_base)
         _role_gather_chunk_m32(
-            slot, local_begin, expert, valid_rows, recv_base, c0,
-            inbox, routes, peer_a, peer_s, a1, a1_scale,
-            WORLD, SLOTS, INBOX_SLOTS, M, H, TOP, ROWS, 0,
+            slot,
+            local_begin,
+            expert,
+            valid_rows,
+            recv_base,
+            c0,
+            inbox,
+            routes,
+            peer_a,
+            peer_s,
+            a1,
+            a1_scale,
+            WORLD,
+            SLOTS,
+            INBOX_SLOTS,
+            M,
+            H,
+            TOP,
+            ROWS,
+            0,
         )
         if valid_rows > 16:
             _role_gather_chunk_m32(
-                slot, local_begin, expert, valid_rows, recv_base, c0,
-                inbox, routes, peer_a, peer_s, a1, a1_scale,
-                WORLD, SLOTS, INBOX_SLOTS, M, H, TOP, ROWS, 16,
+                slot,
+                local_begin,
+                expert,
+                valid_rows,
+                recv_base,
+                c0,
+                inbox,
+                routes,
+                peer_a,
+                peer_s,
+                a1,
+                a1_scale,
+                WORLD,
+                SLOTS,
+                INBOX_SLOTS,
+                M,
+                H,
+                TOP,
+                ROWS,
+                16,
             )
         return
     if (not COMPACT_ROUTES) and M == 32 and ROWS == 8:
         recv_base = received + expert * WORLD
         c0 = tl.load(recv_base)
         _role_gather_chunk_m32(
-            slot, local_begin, expert, valid_rows, recv_base, c0,
-            inbox, routes, peer_a, peer_s, a1, a1_scale,
-            WORLD, SLOTS, INBOX_SLOTS, M, H, TOP, ROWS, 0,
+            slot,
+            local_begin,
+            expert,
+            valid_rows,
+            recv_base,
+            c0,
+            inbox,
+            routes,
+            peer_a,
+            peer_s,
+            a1,
+            a1_scale,
+            WORLD,
+            SLOTS,
+            INBOX_SLOTS,
+            M,
+            H,
+            TOP,
+            ROWS,
+            0,
         )
         if valid_rows > 8:
             _role_gather_chunk_m32(
-                slot, local_begin, expert, valid_rows, recv_base, c0,
-                inbox, routes, peer_a, peer_s, a1, a1_scale,
-                WORLD, SLOTS, INBOX_SLOTS, M, H, TOP, ROWS, 8,
+                slot,
+                local_begin,
+                expert,
+                valid_rows,
+                recv_base,
+                c0,
+                inbox,
+                routes,
+                peer_a,
+                peer_s,
+                a1,
+                a1_scale,
+                WORLD,
+                SLOTS,
+                INBOX_SLOTS,
+                M,
+                H,
+                TOP,
+                ROWS,
+                8,
             )
             if valid_rows > 16:
                 _role_gather_chunk_m32(
-                    slot, local_begin, expert, valid_rows, recv_base, c0,
-                    inbox, routes, peer_a, peer_s, a1, a1_scale,
-                    WORLD, SLOTS, INBOX_SLOTS, M, H, TOP, ROWS, 16,
+                    slot,
+                    local_begin,
+                    expert,
+                    valid_rows,
+                    recv_base,
+                    c0,
+                    inbox,
+                    routes,
+                    peer_a,
+                    peer_s,
+                    a1,
+                    a1_scale,
+                    WORLD,
+                    SLOTS,
+                    INBOX_SLOTS,
+                    M,
+                    H,
+                    TOP,
+                    ROWS,
+                    16,
                 )
                 if valid_rows > 24:
                     _role_gather_chunk_m32(
-                        slot, local_begin, expert, valid_rows, recv_base, c0,
-                        inbox, routes, peer_a, peer_s, a1, a1_scale,
-                        WORLD, SLOTS, INBOX_SLOTS, M, H, TOP, ROWS, 24,
+                        slot,
+                        local_begin,
+                        expert,
+                        valid_rows,
+                        recv_base,
+                        c0,
+                        inbox,
+                        routes,
+                        peer_a,
+                        peer_s,
+                        a1,
+                        a1_scale,
+                        WORLD,
+                        SLOTS,
+                        INBOX_SLOTS,
+                        M,
+                        H,
+                        TOP,
+                        ROWS,
+                        24,
                     )
         return
     if not COMPACT_ROUTES:
@@ -3830,9 +4447,7 @@ def _role_w1_panel(
         # eliminating 32x 8-byte v_mul_f32_e64 inside exp(-gate) per W1 panel.
         xs_g = xs * (-1.4426950408889634)
         xs_u = xs * (-0.6931471805599453)
-        ng = tl.maximum(
-            gate * xs_g[:, None] * ws_gate[None, :], -14.426950408889634
-        )
+        ng = tl.maximum(gate * xs_g[:, None] * ws_gate[None, :], -14.426950408889634)
         nu = tl.minimum(
             6.931471805599453,
             tl.maximum(-6.931471805599453, up * xs_u[:, None] * ws_up[None, :]),
@@ -4453,16 +5068,24 @@ def _persistent_fp8_megamoe(
                             if M == 64 and PARTS == 3:
                                 o0 = tl.where(piece == 0, 1, 0)
                                 o1 = tl.where(piece == 2, 1, 2)
-                                pbase = w1_piece_peaks + slot_rows * (I // 128) + group * PARTS
+                                pbase = (
+                                    w1_piece_peaks
+                                    + slot_rows * (I // 128)
+                                    + group * PARTS
+                                )
                                 p0 = tl.load(pbase + o0, valid, 0.0)
                                 p1 = tl.load(pbase + o1, valid, 0.0)
                                 act_base = activation + slot_rows[:, None] * I
                                 a2_base = a2 + rows[:, None] * I
                                 c0 = group * GROUP + o0 * 128 + tl.arange(0, 128)
-                                v0 = tl.load(act_base + c0[None, :], valid[:, None], 0.0)
+                                v0 = tl.load(
+                                    act_base + c0[None, :], valid[:, None], 0.0
+                                )
                                 peak = tl.where(
                                     valid,
-                                    tl.maximum(tl.maximum(p_self, 1.0e-4), tl.maximum(p0, p1)),
+                                    tl.maximum(
+                                        tl.maximum(p_self, 1.0e-4), tl.maximum(p0, p1)
+                                    ),
                                     1.0e-4,
                                 )
                                 inv448 = 448.0 * _fast_rcp_f32(peak[:, None])
@@ -4471,17 +5094,36 @@ def _persistent_fp8_megamoe(
                                     peak * (1.0 / 448.0),
                                 )
                                 self_cols = self_panel * 128 + tl.arange(0, 128)
-                                v_self = tl.where(valid[:, None], z_self.to(tl.bfloat16).to(tl.float32), 0.0)
-                                q_self = tl.minimum(448.0, tl.maximum(-448.0, v_self * inv448))
-                                tl.store(a2_base + self_cols[None, :], q_self.to(tl.float8e4nv))
+                                v_self = tl.where(
+                                    valid[:, None],
+                                    z_self.to(tl.bfloat16).to(tl.float32),
+                                    0.0,
+                                )
+                                q_self = tl.minimum(
+                                    448.0, tl.maximum(-448.0, v_self * inv448)
+                                )
+                                tl.store(
+                                    a2_base + self_cols[None, :],
+                                    q_self.to(tl.float8e4nv),
+                                )
                                 c1 = group * GROUP + o1 * 128 + tl.arange(0, 128)
-                                v1 = tl.load(act_base + c1[None, :], valid[:, None], 0.0)
-                                q0 = tl.minimum(448.0, tl.maximum(-448.0, v0.to(tl.float32) * inv448))
+                                v1 = tl.load(
+                                    act_base + c1[None, :], valid[:, None], 0.0
+                                )
+                                q0 = tl.minimum(
+                                    448.0,
+                                    tl.maximum(-448.0, v0.to(tl.float32) * inv448),
+                                )
                                 tl.store(a2_base + c0[None, :], q0.to(tl.float8e4nv))
-                                q1 = tl.minimum(448.0, tl.maximum(-448.0, v1.to(tl.float32) * inv448))
+                                q1 = tl.minimum(
+                                    448.0,
+                                    tl.maximum(-448.0, v1.to(tl.float32) * inv448),
+                                )
                                 tl.store(a2_base + c1[None, :], q1.to(tl.float8e4nv))
                             else:
-                                peak = tl.where(valid, tl.maximum(p_self, 1.0e-4), 1.0e-4)
+                                peak = tl.where(
+                                    valid, tl.maximum(p_self, 1.0e-4), 1.0e-4
+                                )
                                 for sub in tl.static_range(PARTS):
                                     if sub != piece:
                                         p = tl.load(
@@ -4510,7 +5152,11 @@ def _persistent_fp8_megamoe(
                                 )
                                 for sub in tl.static_range(PARTS):
                                     if sub != piece:
-                                        cols = group * GROUP + sub * 128 + tl.arange(0, 128)
+                                        cols = (
+                                            group * GROUP
+                                            + sub * 128
+                                            + tl.arange(0, 128)
+                                        )
                                         v = tl.load(
                                             activation
                                             + slot_rows[:, None] * I
@@ -4529,7 +5175,8 @@ def _persistent_fp8_megamoe(
                                             q.to(tl.float8e4nv),
                                         )
                                 tl.store(
-                                    a2_scale + rows * GROUPS + group, peak * (1.0 / 448.0)
+                                    a2_scale + rows * GROUPS + group,
+                                    peak * (1.0 / 448.0),
                                 )
                     else:
                         tl.static_assert(PARTS == 1)
@@ -4913,7 +5560,9 @@ def _w2_return_tile(
             gcol = batch * 2 + rcol
             rp = ratios + rows[:, None] * groups + gcol[None, :]
             if batch == 0:
-                packed_ratios = tl.load(rp, (rcol[None, :] < 2) & (gcol[None, :] > 0), 1.0)
+                packed_ratios = tl.load(
+                    rp, (rcol[None, :] < 2) & (gcol[None, :] > 0), 1.0
+                )
             else:
                 packed_ratios = tl.load(rp, rcol[None, :] < 2, 1.0)
             r0, r1 = tl.split(packed_ratios)
@@ -4937,8 +5586,12 @@ def _w2_return_tile(
         weight = _load_mm16_weights(panel + (k16 // K) * stride, K, N)
         if HAS_SHARED:
             is_sh = expert == E_ROUTED
-            r_route = tl.load(routes + expert * capacity + local_row, valid & (not is_sh), 0)
-            route_h = tl.where(is_sh, (PE << route_shift) | (RANK_SLOTS + local_row), r_route)
+            r_route = tl.load(
+                routes + expert * capacity + local_row, valid & (not is_sh), 0
+            )
+            route_h = tl.where(
+                is_sh, (PE << route_shift) | (RANK_SLOTS + local_row), r_route
+            )
         else:
             route_h = tl.load(routes + expert * capacity + local_row, valid, 0)
         acc = tl.dot(a_tile, weight, acc)
@@ -4973,7 +5626,9 @@ def _w2_return_tile(
                     )
                 else:
                     rp = ratios + rows[:, None] * groups + gcol[None, :]
-                packed_ratios = tl.load(rp, (rcol[None, :] < 2) & (gcol[None, :] > 0), 1.0)
+                packed_ratios = tl.load(
+                    rp, (rcol[None, :] < 2) & (gcol[None, :] > 0), 1.0
+                )
                 r0, r1 = tl.split(packed_ratios)
             for sub in tl.static_range(2):
                 group = batch * 2 + sub

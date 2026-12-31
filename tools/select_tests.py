@@ -1043,6 +1043,12 @@ HCU_MHC_SHIFTED_DIRS = (
 )
 
 
+HCU_MEGAMOE_DIRS = (
+    "src/flaggems_vllm/runtime/backend/_hygon/mega/megamoe/",
+    "cpp/csrc/hcu/mega/megamoe/",
+)
+
+
 MEGAGATE_SOURCE_DIRS = (
     "src/flaggems_vllm/runtime/backend/_nvidia/hopper/mega/megagate/",
     "src/flaggems_vllm/runtime/backend/_metax/mega/megagate/",
@@ -1097,6 +1103,9 @@ def tests_for_source(path: str, tests: set[str]) -> list[str]:
             if "tests/test_megamhc_shifted.py" in tests
             else []
         )
+
+    if path.startswith(HCU_MEGAMOE_DIRS):
+        return ["tests/test_megamoe.py"] if "tests/test_megamoe.py" in tests else []
 
     if path.startswith(
         "src/flaggems_vllm/runtime/backend/_nvidia/hopper/mega/megamhc/"
@@ -1169,6 +1178,13 @@ def benchmarks_for_source(path: str, benchmarks: set[str]) -> list[str]:
         return (
             ["benchmark/test_megamhc_shifted.py"]
             if "benchmark/test_megamhc_shifted.py" in benchmarks
+            else []
+        )
+
+    if path.startswith(HCU_MEGAMOE_DIRS):
+        return (
+            ["benchmark/test_megamoe.py"]
+            if "benchmark/test_megamoe.py" in benchmarks
             else []
         )
 
