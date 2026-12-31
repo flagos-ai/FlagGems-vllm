@@ -1988,6 +1988,21 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '2.0'
+- id: gelu_tanh_and_mul
+  description: |
+    Fused tanh-approximate GELU and gated multiply for vLLM, matching
+    torch.ops._C.gelu_tanh_and_mul:
+    gelu_tanh(input[..., :d]) * input[..., d:].
+  for:
+  - _C.gelu_tanh_and_mul
+  labels:
+  - fused
+  - pointwise
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '5.5'
 - id: gemma4_fused_routing_kernel_triton
   description: Gemma 4 MoE top-k softmax routing with learned per-expert scales and padding.
   for:

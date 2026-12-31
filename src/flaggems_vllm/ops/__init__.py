@@ -186,6 +186,7 @@ from flaggems_vllm.ops.fused_moe import (
 from flaggems_vllm.ops.fused_moe_lora import fused_moe_lora
 from flaggems_vllm.ops.geglu import dgeglu, geglu
 from flaggems_vllm.ops.gelu_and_mul import gelu_and_mul
+from flaggems_vllm.ops.gelu_tanh_and_mul import gelu_tanh_and_mul
 from flaggems_vllm.ops.gemma4_fused_routing_kernel_triton import (
     gemma4_fused_routing_kernel_triton,
 )
@@ -548,6 +549,7 @@ __all__ = [
     "gdn_w8a16",
     "geglu",
     "gelu_and_mul",
+    "gelu_tanh_and_mul",
     "gemma4_fused_routing_kernel_triton",
     "gemma_rms_norm",
     "GemmReduceScatterConfig",
