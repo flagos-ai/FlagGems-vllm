@@ -107,3 +107,40 @@ def test_apply_bad_words_single_token_word_masks_every_position():
     expected = torch.zeros_like(out)
     expected[:, 70] = -float("inf")
     torch.testing.assert_close(out, expected)
+
+
+@pytest.mark.apply_bad_words
+def test_apply_bad_words_multiple_matches_in_same_row():
+    out = _apply([[11, 12, 40], [11, 12, 41], [11, 11, 42], [70]])
+    expected = torch.zeros_like(out)
+    expected[:, 70] = -float("inf")
+    expected[2, 40:42] = -float("inf")
+    torch.testing.assert_close(out, expected)
+
+
+@pytest.mark.apply_bad_words
+def test_apply_bad_words_multiple_requests_and_word_counts():
+    rows, capacity = 65, 8
+    logits = torch.zeros((rows, 128), device=device)
+    requests = torch.arange(rows, dtype=torch.int32, device=device)
+    counts = requests % (capacity + 1)
+    words = torch.arange(capacity, dtype=torch.int32, device=device) + 40
+    offsets = torch.arange(capacity + 1, dtype=torch.int32, device=device)
+    zeros = torch.zeros_like(requests)
+    flaggems_vllm.apply_bad_words(
+        logits,
+        requests,
+        words.repeat(rows, 1),
+        offsets.repeat(rows, 1),
+        counts,
+        zeros[:, None],
+        zeros,
+        zeros,
+        zeros,
+        zeros,
+        capacity,
+    )
+    expected = torch.zeros((rows, 128))
+    for row in range(rows):
+        expected[row, 40 : 40 + row % (capacity + 1)] = -float("inf")
+    torch.testing.assert_close(logits.cpu(), expected)

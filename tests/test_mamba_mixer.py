@@ -885,6 +885,12 @@ def test_mamba_mixer_export_and_vendor_dispatch():
         )
 
         assert flaggems_vllm.mamba_mixer is mthreads_mamba_mixer
+    elif flaggems_vllm.vendor_name == "thead":
+        from flaggems_vllm.runtime.backend._thead.ops.mamba_mixer import (
+            mamba_mixer as thead_mamba_mixer,
+        )
+
+        assert flaggems_vllm.mamba_mixer is thead_mamba_mixer
     elif flaggems_vllm.vendor_name == "nvidia":
         assert flaggems_vllm.mamba_mixer is flaggems_vllm.ops.mamba_mixer
 
@@ -1358,3 +1364,266 @@ def test_mamba_mixer_mthreads_extended_shapes(dtype, state_size):
     _assert_close(actual_p, expected_p, dtype, name="MThreads varlen prefill output")
     _assert_close(tri_p[0], ref_p[0], dtype, name="MThreads varlen prefill conv")
     _assert_close(tri_p[1], ref_p[1], dtype, name="MThreads varlen prefill ssm")
+
+
+@pytest.mark.mamba_mixer
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "thead", reason="T-Head FP32 Split-K and dispatch"
+)
+@pytest.mark.parametrize(
+    "case_name,is_decode,lengths",
+    [
+        pytest.param("fp32-decode-b8", True, (1,) * 8, id="fp32-decode-b8"),
+        pytest.param("fp32-prefill-128", False, (128,), id="fp32-prefill-128"),
+        pytest.param(
+            "fp32-prefill-512-packed",
+            False,
+            (130, 382),
+            id="fp32-prefill-512-packed",
+        ),
+    ],
+)
+def test_mamba_mixer_thead_fp32_splitk_and_dispatch_liveness(
+    caplog, case_name, is_decode, lengths
+):
+    """Exercise T-Head FP32 Split-K GEMV/GEMM paths and caplog dispatch liveness."""
+    from tests import accuracy_utils as utils
+
+    device = torch.device(flaggems_vllm.device, torch_device_fn.current_device())
+    dtype = torch.float32
+    torch.manual_seed(2031)
+    hidden_size = 512
+    intermediate_size = 512
+    state_size = 16
+    time_step_rank = 32
+    kernel_size = 4
+    total_tokens = sum(lengths)
+    num_seqs = len(lengths)
+    weights = _make_weights(
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        state_size=state_size,
+        time_step_rank=time_step_rank,
+        kernel_size=kernel_size,
+        dtype=dtype,
+        device=device,
+        use_rms_norm=True,
+    )
+    hidden_states = _randn(
+        (total_tokens, hidden_size), device=device, dtype=dtype, scale=0.15
+    )
+    cache_slots = num_seqs + 2
+    reference_cache, thead_cache = _make_cache_pair(
+        cache_slots=cache_slots,
+        intermediate_size=intermediate_size,
+        kernel_size=kernel_size,
+        state_size=state_size,
+        activation_dtype=dtype,
+        device=device,
+    )
+    slots = list(range(1, num_seqs + 1))
+    cache_indices = torch.tensor(slots, dtype=torch.int32, device=device)
+
+    with torch.inference_mode():
+        if is_decode:
+            expected = _vllm_decode_reference(
+                hidden_states,
+                weights,
+                reference_cache[0],
+                reference_cache[1],
+                cache_indices,
+                use_rms_norm=True,
+                rms_norm_eps=1e-5,
+                activation="silu",
+            )
+            extra_args = dict(is_decode=True)
+        else:
+            qsl = torch.tensor(
+                [0, *accumulate(lengths)], dtype=torch.int32, device=device
+            )
+            has_initial_state = torch.tensor(
+                [i % 2 == 0 for i in range(num_seqs)],
+                dtype=torch.bool,
+                device=device,
+            )
+            expected = _vllm_prefill_reference(
+                hidden_states,
+                weights,
+                reference_cache[0],
+                reference_cache[1],
+                qsl,
+                cache_indices,
+                has_initial_state,
+                use_rms_norm=True,
+                rms_norm_eps=1e-5,
+                activation="silu",
+            )
+            extra_args = dict(
+                is_decode=False,
+                query_start_loc=qsl,
+                has_initial_state=has_initial_state,
+            )
+
+        with caplog.at_level("DEBUG", logger=utils.gems_log_logger(triton_mamba_mixer)):
+            actual = triton_mamba_mixer(
+                hidden_states,
+                **weights,
+                conv_state=thead_cache[0],
+                ssm_state=thead_cache[1],
+                cache_indices=cache_indices,
+                use_rms_norm=True,
+                rms_norm_eps=1e-5,
+                activation="silu",
+                null_block_id=NULL_BLOCK_ID,
+                **extra_args,
+            )
+        torch_device_fn.synchronize()
+
+    assert f"{utils.gems_log_prefix(triton_mamba_mixer)} MAMBA_MIXER" in caplog.text
+    _assert_close(actual, expected, dtype, name=f"T-Head {case_name} output")
+    _assert_close(
+        thead_cache[0], reference_cache[0], dtype, name=f"T-Head {case_name} Conv State"
+    )
+    _assert_close(
+        thead_cache[1], reference_cache[1], dtype, name=f"T-Head {case_name} SSM State"
+    )
+
+
+@pytest.mark.mamba_mixer
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend",
+    reason="Ascend kernel coverage tests",
+)
+@pytest.mark.parametrize(
+    "dtype",
+    [torch.float16, torch.bfloat16, torch.float32],
+    ids=["fp16", "bf16", "fp32"],
+)
+def test_mamba_mixer_ascend_extended_shapes(caplog, dtype):
+    """Cover >40-block decode grids and 3-pass prefill + Conv1D UB budget on Ascend."""
+    from . import accuracy_utils as utils
+    from . import conftest as cfg
+
+    if cfg.QUICK_MODE and dtype == torch.float32:
+        pytest.skip("Skipped in --quick mode")
+
+    device = torch.device(flaggems_vllm.device, torch_device_fn.current_device())
+    torch.manual_seed(2033)
+
+    # 1. Batch-8 decode at hidden=768, intermediate=1536 (96 blocks > 40 Vector cores).
+    hidden_size, intermediate_size, state_size, rank, kernel_size = (
+        768,
+        1536,
+        16,
+        48,
+        4,
+    )
+    batch = 8
+    weights = _make_weights(
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        state_size=state_size,
+        time_step_rank=rank,
+        kernel_size=kernel_size,
+        dtype=dtype,
+        device=device,
+        use_rms_norm=True,
+    )
+    ref_cache, tri_cache = _make_cache_pair(
+        cache_slots=batch + 1,
+        intermediate_size=intermediate_size,
+        kernel_size=kernel_size,
+        state_size=state_size,
+        activation_dtype=dtype,
+        device=device,
+    )
+    hidden_states = _randn((batch, hidden_size), device=device, dtype=dtype, scale=0.2)
+    cache_indices = torch.arange(1, batch + 1, dtype=torch.int32, device=device)
+    with torch.inference_mode():
+        expected = _vllm_decode_reference(
+            hidden_states,
+            weights,
+            ref_cache[0],
+            ref_cache[1],
+            cache_indices,
+            use_rms_norm=True,
+            rms_norm_eps=1e-5,
+            activation="silu",
+        )
+        with caplog.at_level("DEBUG", logger=utils.gems_log_logger(triton_mamba_mixer)):
+            actual = triton_mamba_mixer(
+                hidden_states,
+                **weights,
+                conv_state=tri_cache[0],
+                ssm_state=tri_cache[1],
+                cache_indices=cache_indices,
+                is_decode=True,
+                use_rms_norm=True,
+                rms_norm_eps=1e-5,
+                activation="silu",
+                null_block_id=NULL_BLOCK_ID,
+            )
+        torch_device_fn.synchronize()
+    assert f"{utils.gems_log_prefix(triton_mamba_mixer)} MAMBA_MIXER" in caplog.text
+    _assert_close(actual, expected, dtype, name="Ascend B=8 decode output")
+    _assert_close(tri_cache[0], ref_cache[0], dtype, name="Ascend B=8 decode conv")
+    _assert_close(tri_cache[1], ref_cache[1], dtype, name="Ascend B=8 decode ssm")
+
+    # 2. Packed multi-sequence prefill >= 256 tokens (exercises varlen Conv1D + 3-pass scan).
+    hidden_p_sz, inter_p_sz, rank_p, state_p = 128, 256, 16, 16
+    seq_lens = (3, 131, 64, 257)
+    total_tokens = sum(seq_lens)
+    weights_p = _make_weights(
+        hidden_size=hidden_p_sz,
+        intermediate_size=inter_p_sz,
+        state_size=state_p,
+        time_step_rank=rank_p,
+        kernel_size=kernel_size,
+        dtype=dtype,
+        device=device,
+        use_rms_norm=False,
+    )
+    ref_p, tri_p = _make_cache_pair(
+        cache_slots=len(seq_lens) + 1,
+        intermediate_size=inter_p_sz,
+        kernel_size=kernel_size,
+        state_size=state_p,
+        activation_dtype=dtype,
+        device=device,
+    )
+    hidden_p = _randn(
+        (total_tokens, hidden_p_sz), device=device, dtype=dtype, scale=0.15
+    )
+    qsl = torch.tensor([0, *accumulate(seq_lens)], dtype=torch.int32, device=device)
+    cidx = torch.tensor([1, 2, NULL_BLOCK_ID, 3], dtype=torch.int32, device=device)
+    init_p = torch.tensor([True, False, True, False], dtype=torch.bool, device=device)
+    with torch.inference_mode():
+        expected_p = _vllm_prefill_reference(
+            hidden_p,
+            weights_p,
+            ref_p[0],
+            ref_p[1],
+            qsl,
+            cidx,
+            init_p,
+            use_rms_norm=False,
+            rms_norm_eps=1e-5,
+            activation="silu",
+        )
+        actual_p = triton_mamba_mixer(
+            hidden_p,
+            **weights_p,
+            conv_state=tri_p[0],
+            ssm_state=tri_p[1],
+            query_start_loc=qsl,
+            cache_indices=cidx,
+            has_initial_state=init_p,
+            use_rms_norm=False,
+            rms_norm_eps=1e-5,
+            activation="silu",
+            null_block_id=NULL_BLOCK_ID,
+        )
+        torch_device_fn.synchronize()
+    _assert_close(actual_p, expected_p, dtype, name="Ascend varlen prefill output")
+    _assert_close(tri_p[0], ref_p[0], dtype, name="Ascend varlen prefill conv")
+    _assert_close(tri_p[1], ref_p[1], dtype, name="Ascend varlen prefill ssm")

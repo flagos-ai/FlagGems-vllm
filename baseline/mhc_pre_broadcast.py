@@ -16,7 +16,21 @@ import importlib
 
 import torch
 
-from flaggems_vllm.ops.mhc.mhc_pre_broadcast import derive_fn_broadcast
+
+def derive_fn_broadcast(fn: torch.Tensor, hc_mult: int) -> torch.Tensor:
+    """Local copy of flaggems_vllm.ops.mhc.mhc_pre_broadcast.derive_fn_broadcast.
+
+    baseline/ files must not import flaggems_vllm: the NV collection
+    container only has the baseline/ directory on its path, not the
+    installed flaggems_vllm package, so this import fails there
+    (ModuleNotFoundError: No module named 'flaggems_vllm') and the whole
+    module gets skipped. Keep this identical to the flaggems_vllm version
+    so baseline inputs still match the benchmark.
+    """
+    hc_mult3, hc_hidden_size = fn.shape
+    hidden_size = hc_hidden_size // hc_mult
+    return fn.view(hc_mult3, hc_mult, hidden_size).sum(dim=1).contiguous()
+
 
 OP_NAME = "mhc_pre_broadcast"
 DTYPES = [torch.bfloat16]

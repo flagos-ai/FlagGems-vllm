@@ -16,10 +16,13 @@
 
 Functional tests use a local PyTorch reference matching vLLM's implementation.
 vLLM's NVIDIA Triton implementation is the performance baseline used by the
-benchmark suite.
+benchmark suite. When vLLM cannot be imported, a local copy of that Triton
+implementation is used instead.
 """
 
 import torch
+import triton
+import triton.language as tl
 
 OP_NAME = "hc_expand"
 DTYPES = [torch.bfloat16, torch.float32]
@@ -28,6 +31,7 @@ INPUT_LAYOUTS = (
     "contiguous",
     "strided",
 )
+NATIVE_UNAVAILABLE_REASON = None
 
 BENCHMARK_SHAPES = [
     (8192, 5120, 4),
@@ -64,15 +68,51 @@ FUNCTIONAL_SHAPES = [
 ]
 
 
+# Copied from vLLM's vllm/models/deepseek_v41/nvidia/ops/mhc.py.
+@triton.jit
+def _hc_expand_fallback_kernel(
+    x,
+    out,
+    numel,
+    H: tl.constexpr,
+    N: tl.constexpr,
+    STRIDE_M: tl.constexpr,
+    STRIDE_H: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = index < numel
+    row = index // H
+    col = index % H
+    value = tl.load(x + row * STRIDE_M + col * STRIDE_H, mask=mask, other=0)
+    for stream in tl.static_range(N):
+        tl.store(out + (row * N + stream) * H + col, value, mask=mask)
+
+
+def _hc_expand_fallback(x: torch.Tensor, hc_mult: int) -> torch.Tensor:
+    """``x.unsqueeze(1).expand(-1, hc_mult, -1).contiguous()``, reading
+    ``x`` once instead of once per copy."""
+    m, h = x.shape
+    out = x.new_empty(m, hc_mult, h)
+    if out.numel():
+        _hc_expand_fallback_kernel[(triton.cdiv(m * h, 1024),)](
+            x, out, m * h, h, hc_mult, *x.stride(), BLOCK=1024, num_warps=4
+        )
+    return out
+
+
 def native():
-    """Return vLLM's NVIDIA Triton implementation, or None if unavailable."""
+    """Return vLLM's NVIDIA Triton implementation, falling back to a local copy."""
     global NATIVE_UNAVAILABLE_REASON
     try:
         from vllm.models.deepseek_v41.nvidia.ops.mhc import hc_expand
     except (ImportError, AttributeError, OSError, RuntimeError) as exc:
         NATIVE_UNAVAILABLE_REASON = repr(exc)
-        return None
-    return hc_expand if callable(hc_expand) else None
+        return _hc_expand_fallback
+    if callable(hc_expand):
+        return hc_expand
+    NATIVE_UNAVAILABLE_REASON = "vLLM hc_expand is not callable"
+    return _hc_expand_fallback
 
 
 def torch_reference(x: torch.Tensor, hc_mult: int) -> torch.Tensor:

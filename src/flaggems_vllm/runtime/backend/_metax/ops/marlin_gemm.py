@@ -36,6 +36,7 @@ MetaX C550 (maca arch 80, 104 SMs, Wave64, 64 KB SMEM, 8 MB L2) optimizations:
    host-to-device launch overhead on small shapes.
 """
 
+import logging
 import threading
 from typing import Optional
 
@@ -46,18 +47,24 @@ import triton.language as tl
 from flaggems_vllm import runtime
 from flaggems_vllm.utils import has_triton_tle, libentry, libtuner
 
+logger = logging.getLogger(__name__)
+
+
 if has_triton_tle(3, 6, 0):
     try:
         import triton.experimental.tle as _tle_pkg
         import triton.experimental.tle.language as tle
 
-        _tle_prims = _tle_pkg.get_supported_primitives("metax")
+        try:
+            _tle_prims = _tle_pkg.get_supported_primitives()
+        except TypeError:
+            _tle_prims = _tle_pkg.get_supported_primitives("metax")
         _HAS_TLE_SMEM = (
             hasattr(tle, "gpu")
             and "gpu.alloc" in _tle_prims
             and "gpu.local_ptr" in _tle_prims
         )
-    except (AttributeError, ImportError, KeyError, ValueError):
+    except (AttributeError, ImportError, KeyError, TypeError, ValueError):
         tle = None  # type: ignore[assignment]
         _HAS_TLE_SMEM = False
 else:
@@ -694,6 +701,7 @@ def marlin_gemm(
     zero points for AWQ. The kernel preserves FP32 accumulation with either
     reduction flag. A supplied output buffer must have independent storage.
     """
+    logger.debug("GEMS_METAX MARLIN_GEMM")
     return _marlin_gemm(
         a,
         c,

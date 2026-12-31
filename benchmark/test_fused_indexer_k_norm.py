@@ -16,32 +16,31 @@ Run with::
 """
 
 import gc
+import math
 
 import pytest
 import torch
-import torch.nn.functional as F
 
 import flaggems_vllm
+from baseline import fused_indexer_k_norm as workload
 from benchmark import base, consts
 from benchmark.conftest import TEST_RESULTS, Config
+from tests.test_fused_indexer_k_norm import (
+    _assert_close,
+    _assert_fresh_contiguous,
+    cpu_fp64_oracle,
+)
 
-try:
-    from vllm.models.glm5next.common.attention import (
-        _fused_indexer_k_norm as _vllm_fused_indexer_k_norm,
-    )
 
-    _HAS_VLLM_INDEXER_K_NORM = True
-except ImportError:
-    _HAS_VLLM_INDEXER_K_NORM = False
+def _native_slot(*args, **kwargs):
+    raise RuntimeError("native slot must be resolved by get_latency")
 
 
 class FusedIndexerKNormBenchmark(base.Benchmark):
-    DEFAULT_SHAPE_FILES = "core_shapes.yaml"
-    DEFAULT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+    DEFAULT_SHAPE_FILES = str(workload.SHAPE_FILE)
+    DEFAULT_DTYPES = workload.DTYPES
     DEFAULT_METRICS = ["latency_base", "latency", "speedup"]
     DEFAULT_SHAPE_DESC = "M, D, row_gap"
-    EPS = 1e-6
-    SEED = 20261106
 
     def __init__(self, use_out_provided=False, **kwargs):
         self._use_out_provided = use_out_provided
@@ -65,8 +64,8 @@ class FusedIndexerKNormBenchmark(base.Benchmark):
 
             _gems = _gems_op
         super().__init__(
-            op_name="fused_indexer_k_norm",
-            torch_op=self._torch_op,
+            op_name=workload.OP_NAME,
+            torch_op=_native_slot,
             gems_op=_gems,
             **kwargs,
         )
@@ -79,6 +78,12 @@ class FusedIndexerKNormBenchmark(base.Benchmark):
                 "without CUDA Graph."
             )
         super().init_user_config()
+        self._native = None
+        self._native_error = None
+        self._misses = {}
+        if "latency_base" in self.to_bench_metrics:
+            self._native = workload.native()
+            self._native_error = workload.NATIVE_UNAVAILABLE_REASON
 
     def run(self):
         super().run()
@@ -96,33 +101,55 @@ class FusedIndexerKNormBenchmark(base.Benchmark):
             else:
                 merged[key] = record
         records[:] = merged.values()
+        for record in records:
+            misses = self._misses.get(record["dtype"])
+            if misses:
+                record.setdefault("native_baseline_misses", []).extend(misses)
+                record["native_baseline_skip_reason"] = "; ".join(
+                    dict.fromkeys(m["reason"] for m in record["native_baseline_misses"])
+                )
 
-    def _torch_op(self, x, weight, bias, dim, eps):
-        if _HAS_VLLM_INDEXER_K_NORM:
-            return _vllm_fused_indexer_k_norm(x, weight, bias, dim, eps)
-        return F.layer_norm(x.float(), (dim,), weight, bias, eps).type_as(x)
+    def get_latency(self, op, *args, **kwargs):
+        if op is not _native_slot:
+            return super().get_latency(op, *args, **kwargs)
+        x, weight, bias, dim, eps = args
+        reason = self._native_error
+        if self._native is not None:
+            expected = cpu_fp64_oracle(x, weight, bias, eps)
+            # Preserve the padded input stride and isolate candidate storage.
+            probe = torch.empty_strided(
+                x.shape, x.stride(), dtype=x.dtype, device=x.device
+            )
+            inputs = (probe.copy_(x), weight.clone(), bias.clone())
+            try:
+                result = self._native(*inputs, dim, eps)
+                _assert_fresh_contiguous(result, *inputs)
+                _assert_close(result, expected, x.dtype)
+                torch.testing.assert_close(inputs, args[:3], rtol=0, atol=0)
+                latency = super().get_latency(self._native, *inputs, dim, eps)
+                if not math.isfinite(latency) or latency <= 0:
+                    raise ValueError(f"invalid native latency: {latency}")
+                return latency
+            except Exception as exc:
+                reason = f"native qualification or timing: {exc!r}"
+        self._misses.setdefault(str(x.dtype), []).append(
+            {"shape": self.record_shapes(*args), "reason": reason}
+        )
+        return None
 
     def get_input_iter(self, dtype):
-        for shape in self.shapes:
-            m, d, gap = shape
-            gen = torch.Generator(device="cpu").manual_seed(self.SEED)
-            parent_cpu = (torch.rand((m, d + gap), generator=gen) * 6 - 3).to(dtype)
-            weight_cpu = torch.rand((d,), generator=gen) * 3 - 1.5
-            bias_cpu = torch.rand((d,), generator=gen) * 3 - 1.5
-            parent = parent_cpu.to(device=self.device)
-            weight = weight_cpu.to(device=self.device)
-            bias = bias_cpu.to(device=self.device)
-            del gen, parent_cpu, weight_cpu, bias_cpu
+        for binding in workload.grid(self.shapes):
+            args, _ = workload.build_inputs(binding, dtype, self.device)
             gc.collect()
-            yield parent[:, :d], weight, bias, d, self.EPS
+            yield args
 
     def record_shapes(self, *args, **kwargs):
-        x, weight, bias, dim, eps = args
+        x = args[0]
+        rows, dim = x.shape
+        binding = {"M": rows, "D": dim, "row_gap": x.stride(0) - dim}
         return {
-            "M": x.shape[0],
-            "D": dim,
-            # Inputs are column-contiguous slices of a padded parent tensor.
-            "row_gap": x.stride(0) - dim,
+            **binding,
+            "baseline_key": workload.key_shape(binding),
             "dtype": str(x.dtype),
             "x_stride": list(x.stride()),
             "out_mode": "out_provided" if self._use_out_provided else "default",

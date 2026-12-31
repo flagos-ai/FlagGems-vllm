@@ -20,7 +20,6 @@ import pytest
 import torch
 
 import flaggems_vllm
-from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size_no_tle
 
 from . import base
 
@@ -29,7 +28,7 @@ class MoeAlignAllocatingBenchmark(base.Benchmark):
     def __init__(self):
         super().__init__(
             "moe_align_block_size",
-            moe_align_block_size_no_tle,
+            flaggems_vllm.moe_align_block_size_no_tle,
             [torch.int32],
             gems_op=partial(flaggems_vllm.moe_align_block_size, compact=True),
         )

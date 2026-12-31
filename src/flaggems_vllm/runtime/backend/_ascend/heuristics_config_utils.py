@@ -12,4 +12,34 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-HEURISTICS_CONFIGS = {}
+
+def fused_save_compress_norm_launch_config_heur(args):
+    """Ascend launch configuration for state save, pooling, and RMSNorm."""
+    num_tokens = args["num_tokens"]
+    if args["COMPRESS_RATIO"] == 1:
+        if num_tokens <= 8:
+            return 1, 1, 1
+        return 16, 4, 1
+
+    if num_tokens <= 8:
+        return 2, 1, 1
+    if num_tokens <= 512:
+        return 4, 2, 1
+    if num_tokens <= 1024:
+        return 2, 2, 1
+    if num_tokens <= 2048:
+        return 4, 2, 1
+    if num_tokens <= 4096:
+        return 2, 1, 1
+    if num_tokens <= 8192:
+        return 2, 1, 1
+    if num_tokens <= 16384:
+        return 8, 4, 1
+    return 4, 2, 1
+
+
+HEURISTICS_CONFIGS = {
+    "fused_save_compress_norm": {
+        "LAUNCH_CONFIG": fused_save_compress_norm_launch_config_heur,
+    },
+}

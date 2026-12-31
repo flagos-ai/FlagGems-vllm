@@ -11,6 +11,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm import runtime
 from flaggems_vllm.ops.FLA.index import prepare_chunk_indices
 from flaggems_vllm.utils import libentry, libtuner
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
@@ -29,6 +30,9 @@ else:
 
 
 def _use_tle_recompute_w_u(cu_seqlens: torch.Tensor | None) -> bool:
+    # HCU exposes the TLE namespace but cannot lower its async load primitive.
+    if runtime.device.vendor_name == "hygon":
+        return False
     value = os.environ.get("FLAGGEMS_CHUNK_GDR_RECOMPUTE_TLE", "1").lower()
     return (
         HAS_TLE_RECOMPUTE_W_U

@@ -1,6 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 """MThreads FP8-state GDN with optional MP31 TLE kernels."""
+
 from __future__ import annotations
 
 import hashlib
@@ -626,6 +627,16 @@ def decode_half4(x, _semantic=None):
 
 
 @triton.jit
+def _unpack_fp8_values4(x):
+    d = decode_half4(x)
+    a = (d & 65535).to(tl.uint16).to(tl.float16, bitcast=True)
+    b = ((d >> 16) & 65535).to(tl.uint16).to(tl.float16, bitcast=True)
+    c = ((d >> 32) & 65535).to(tl.uint16).to(tl.float16, bitcast=True)
+    e = ((d >> 48) & 65535).to(tl.uint16).to(tl.float16, bitcast=True)
+    return tl.interleave(tl.interleave(a, c), tl.interleave(b, e)).to(tl.float32)
+
+
+@triton.jit
 def load_fp8_values4(
     S, slot, h, k, v4, SL0: tl.constexpr, SL1: tl.constexpr, SL2: tl.constexpr
 ):
@@ -634,12 +645,7 @@ def load_fp8_values4(
         + (slot * SL0 + h * SL1 + k[:, None] * SL2) // 4
         + v4[None, :]
     )
-    d = decode_half4(x)
-    a = (d & 65535).to(tl.uint16).to(tl.float16, bitcast=True)
-    b = ((d >> 16) & 65535).to(tl.uint16).to(tl.float16, bitcast=True)
-    c = ((d >> 32) & 65535).to(tl.uint16).to(tl.float16, bitcast=True)
-    e = ((d >> 48) & 65535).to(tl.uint16).to(tl.float16, bitcast=True)
-    return tl.interleave(tl.interleave(a, c), tl.interleave(b, e)).to(tl.float32)
+    return _unpack_fp8_values4(x)
 
 
 @triton.jit
@@ -735,7 +741,7 @@ def _window_output(
 ):
     if RAW and not WITH_INITIAL:
         ready = tle.gpu.alloc_barrier(expect_bytes=BLOCK * 128 * 2)
-    (c, h, tv) = (tl.program_id(0), tl.program_id(1), tl.program_id(2))
+    c, h, tv = (tl.program_id(0), tl.program_id(1), tl.program_id(2))
     if WITH_INITIAL:
         n = c
         if VAR:
@@ -1261,7 +1267,8 @@ def _short_factors(
     tri = i[:, None] >= i[None, :]
     d = tl.exp(tl.where(tri, pref[:, None] - pref[None, :], 0.0))
     ka = tle.gpu.alloc((BT, 128), tl.float16, init_value=kk, nv_mma_shared_layout=True)
-    kb = tle.gpu.alloc((BT, 128), tl.float16, init_value=kk, nv_mma_shared_layout=True)
+    # Both Gram products only read K, so they can share its staging buffer.
+    kb = ka
     qa = tle.gpu.alloc((BT, 128), tl.float16, init_value=qq, nv_mma_shared_layout=True)
     gram = tle.gpu.wgmma_wait(0, tle.gpu.wgmma(ka, kb, trans_b=True))
     qgram = tle.gpu.wgmma_wait(0, tle.gpu.wgmma(qa, kb, trans_b=True))
@@ -1287,22 +1294,14 @@ def _short_factors(
     if not valid:
         A = tl.full((BT, BT), float("nan"), tl.float32)
     xf = A * b[None, :]
-    off = (
-        F
-        + ((n * NC + bid) * HV + h) * (2 * BT * BT + 2 * BT)
-        + i[:, None] * BT
-        + i[None, :]
-    )
-    tl.store(off, xf)
-    tl.store(off + BT * BT, qk)
-    tl.store(
-        F + ((n * NC + bid) * HV + h) * (2 * BT * BT + 2 * BT) + 2 * BT * BT + i,
-        tl.exp(pref),
-    )
-    tl.store(
-        F + ((n * NC + bid) * HV + h) * (2 * BT * BT + 2 * BT) + 2 * BT * BT + BT + i,
-        tl.exp(tl.sum(g, 0) - pref),
-    )
+    # The two dot operands are consumed as FP16. Pack them back to back
+    # in the first BT*BT FP32 words, leaving both decay vectors in FP32.
+    base = F + ((n * NC + bid) * HV + h) * (BT * BT + 2 * BT)
+    off = base.to(tl.pointer_type(tl.float16)) + i[:, None] * BT + i[None, :]
+    tl.store(off, xf.to(tl.float16))
+    tl.store(off + BT * BT, qk.to(tl.float16))
+    tl.store(base + BT * BT + i, tl.exp(pref))
+    tl.store(base + BT * BT + BT + i, tl.exp(tl.sum(g, 0) - pref))
 
 
 @triton.jit
@@ -1384,15 +1383,34 @@ def _short_apply(
         and SL[2] % 4 == 0
     )
     v4 = tl.program_id(2) * (BV // 4) + tl.arange(0, BV // 4)
-    if packed_input:
-        st = (
-            load_fp8_values4(S, sidx, h, k, v4, SL[0], SL[1], SL[2])
-            * tl.load(co)[None, :]
+    if EXTENDED and packed_input and BV == 128:
+        # A fresh prefill slot often contains only signed zeros. Test every
+        # packed byte and every scale before eliding the four-way conversion.
+        words = tl.load(
+            S.to(tl.pointer_type(tl.uint32))
+            + (sidx * SL[0] + h * SL[1] + k[:, None] * SL[2]) // 4
+            + v4[None, :]
         )
+        scales = tl.load(co)
+        empty = (tl.max((words & 0x7F7F7F7F).to(tl.int32)) == 0) & (
+            tl.min((tl.abs(scales) < float("inf")).to(tl.int32), 0) != 0
+        )
+        if empty:
+            st = tl.full((128, BV), 0.0, tl.float32)
+            initial_mag = 0.0
+        else:
+            st = _unpack_fp8_values4(words) * scales[None, :]
+            initial_mag = tl.max(tl.abs(st))
     else:
-        st = tl.load(so).to(tl.float32) * tl.load(co)[None, :]
-    if EXTENDED:
-        initial_mag = tl.max(tl.abs(st))
+        if packed_input:
+            st = (
+                load_fp8_values4(S, sidx, h, k, v4, SL[0], SL[1], SL[2])
+                * tl.load(co)[None, :]
+            )
+        else:
+            st = tl.load(so).to(tl.float32) * tl.load(co)[None, :]
+        if EXTENDED:
+            initial_mag = tl.max(tl.abs(st))
     for z in tl.static_range(CHUNKS):
         t = beg + z * BT + i
         kk = tl.load(
@@ -1445,25 +1463,28 @@ def _short_apply(
             pre = tl.exp(pref)
             rev = tl.exp(tl.sum(g, 0) - pref)
         else:
-            f = F + ((n * CHUNKS + z) * HV + h) * (2 * BT * BT + 2 * BT)
-            pre = tl.load(f + 2 * BT * BT + i)
-            rev = tl.load(f + 2 * BT * BT + BT + i)
+            f = F + ((n * CHUNKS + z) * HV + h) * (BT * BT + 2 * BT)
+            coeff = f.to(tl.pointer_type(tl.float16))
+            pre = tl.load(f + BT * BT + i)
+            rev = tl.load(f + BT * BT + BT + i)
         if EXTENDED:
             if z == 0 and initial_mag == 0.0:
+                prior = tl.full((BT, BV), 0.0, tl.float32)
                 rhs = value
             else:
+                # The inter-chunk output is independent of the correction.
+                prior = tl.dot(qq, st.to(tl.float16))
                 rhs = value - pre[:, None] * _split_dot(kk, st)
         else:
             rhs = value - pre[:, None] * tl.dot(kk, st.to(tl.float16))
         if not FUSED:
-            c = tl.load(f + i[:, None] * BT + i[None, :])
+            c = tl.load(coeff + i[:, None] * BT + i[None, :])
         x = tl.dot(c.to(tl.float16), rhs.to(tl.float16))
         if not FUSED:
-            qmat = tl.load(f + BT * BT + i[:, None] * BT + i[None, :])
+            qmat = tl.load(coeff + BT * BT + i[:, None] * BT + i[None, :])
         if EXTENDED:
             o = tl.dot(qmat.to(tl.float16), x.to(tl.float16))
-            if z != 0 or initial_mag != 0.0:
-                o += pre[:, None] * tl.dot(qq, st.to(tl.float16))
+            o += pre[:, None] * prior
         else:
             o = pre[:, None] * tl.dot(qq, st.to(tl.float16)) + tl.dot(
                 qmat.to(tl.float16), x.to(tl.float16)
@@ -1472,9 +1493,12 @@ def _short_apply(
             O + (t[:, None] * HV + h) * 128 + vv[None, :], o * Scale, t[:, None] < end
         )
         w = x * (64.0 * rev)[:, None]
-        st = st * tl.sum(tl.where(i == BT - 1, pre, 0.0), 0) + _split_dot(
-            tl.trans(kk), w
-        ) * (1.0 / 64.0)
+        if FUSED:
+            decay = tl.sum(tl.where(i == BT - 1, pre, 0.0), 0)
+        else:
+            # The final prefix is already in the coefficient buffer.
+            decay = tl.load(f + BT * BT + BT - 1)
+        st = st * decay + _split_dot(tl.trans(kk), w) * (1.0 / 64.0)
     m = tl.max(tl.abs(st), 0)
     check_t = beg + tl.arange(0, triton.next_power_of_2(LENGTH))
     check_g = tl.load(G + check_t * HV + h, check_t < end, 0.0)
@@ -1554,14 +1578,22 @@ def chunk_prefill(
         bt = 64
         length = sequence_bound if bounded else tokens
         fused = not bounded and tokens <= 64
+        # With a full wave of sequence/head pairs, keep the whole state in
+        # one CTA. Shorter grids still split V to expose more work.
+        full_state = bounded and ns * hv >= 64 and 64 < length <= 128
+        split_state = bounded and ns * hv < 64 and 128 < length <= 192
         bv = (32 if ns * hv < 64 else 64) if bounded else (128 if fused else 64)
+        if full_state:
+            bv = 128
+        elif split_state:
+            bv = 64
         nc = triton.cdiv(length, bt)
         retry = torch.empty((ns, hv, 128 // bv), device=q.device, dtype=torch.int32)
         coeff = (
             None
             if fused
             else torch.empty(
-                (ns, nc, hv, 2 * bt * bt + 2 * bt), device=q.device, dtype=torch.float32
+                (ns, nc, hv, bt * bt + 2 * bt), device=q.device, dtype=torch.float32
             )
         )
         fm = (*final_state.stride(), *final_scale.stride())
@@ -1581,7 +1613,11 @@ def chunk_prefill(
                 nc,
                 length,
                 bounded,
-                num_warps=(8 if ns * hv < 64 else 16) if bounded else 16,
+                num_warps=(
+                    8
+                    if full_state or (bounded and ns * hv < 64 and not split_state)
+                    else 16
+                ),
                 num_stages=1,
                 enable_backend_opt=True,
             )
@@ -1617,13 +1653,14 @@ def chunk_prefill(
             length,
             idx.stride(0) if idx is not None else 1,
             bounded,
-            num_warps=16 if fused else 8,
+            num_warps=32 if full_state else (16 if fused or split_state else 8),
             num_stages=1,
             enable_backend_opt=True,
             extern_libs={"": vector_library()},
         )
         rfm = (*real_final.stride(), *real_scale.stride())
-        _finish[(ns, hv, 16)](
+        replay_bv = 16 if full_state else 8
+        _finish[(ns, hv, 128 // replay_bv)](
             k,
             v,
             g,
@@ -1645,7 +1682,7 @@ def chunk_prefill(
             heads,
             hv,
             ns,
-            8,
+            replay_bv,
             *state.stride(),
             *sc.stride(),
             cu is not None,

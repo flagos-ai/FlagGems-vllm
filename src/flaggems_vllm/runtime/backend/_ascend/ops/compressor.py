@@ -1148,7 +1148,9 @@ def _compress_projection_b1_kernel(
                 table_stride_1,
                 HAS_BLOCK_TABLE,
             )
-            left_base = left_token[:, None] * (2 * K)
+            # Keep even masked DMA addresses inside the projection buffer.
+            safe_left = tl.maximum(group_start - CMP_RATIO, 0) + rng
+            left_base = safe_left[:, None] * (2 * K)
             right_base = right_token[:, None] * (2 * K)
             left_channel = d[None, :]
             right_channel = (D + d)[None, :]
@@ -1399,6 +1401,10 @@ def _compress_projection_batched_kernel(
                     table_stride_1,
                     HAS_BLOCK_TABLE,
                 )
+                # The first group has no predecessor. Keep left_valid for
+                # masking, but never issue a DMA before the projection buffer.
+                if not OFFSET_GROUPS:
+                    left_token = tl.maximum(group_start - CMP_RATIO, 0) + rng
                 left_base = (token_base + left_token)[:, None] * (2 * K)
                 right_base = (token_base + right_token)[:, None] * (2 * K)
                 left_channel = d[None, :]

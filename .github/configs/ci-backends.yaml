@@ -14,29 +14,29 @@
 
 # PR-level container CI backends for FlagGems-vllm.
 #
-# Scope: this file drives ONLY the `vendor-container-tests` job in
-# `.github/workflows/unittest.yaml` (per-PR smoke tests on vendor-provided
-# vLLM base images). It is deliberately separate from:
+# Scope: this file drives the containerized vendor entries in `backend-tests`
+# (per-PR smoke tests on vendor-provided vLLM base images) plus the `nvidia`
+# A100 container config used exclusively by the separate `triton-test` job in
+# `.github/workflows/unittest.yaml`. It is deliberately separate from:
 #
 #   - `.github/configs/backends/*.yaml` — inputs to `ops-test.yaml`, the
 #     periodic full-suite run. Those use internal harbor images and
 #     `*-flaggems-weekly` runners. Do not merge the two: a PR-level smoke
 #     test and a 4h weekly sweep have different runners, images and blast
 #     radius, and sharing one file would couple both lanes.
-#   - `.github/backends.json` — the registry behind the
-#     `backend-tests` job, whose contract is "run tools/setup.sh on a
-#     bare runner". A backend that has a container platform below is
-#     deprecated on the bare-runner lane and must not also be listed there
-#     (`tools/test_ci_helpers.py` enforces this).
+#   - `.github/backends.json` — the registry behind bare-runner entries in
+#     `backend-tests` (including NVIDIA H20 `nvidia-cuda133`), whose contract
+#     is "run tools/setup.sh on a bare runner". A backend that has an enabled
+#     container platform below is deprecated on the bare-runner lane and must
+#     not also be listed there (`tools/test_ci_helpers.py` enforces this).
 #
-# Scheduling (tools/select_ci_backends.py), same rule as the bare-runner lane:
-# a platform runs when the change touches `runtime/backend/_<vendor>/`, or when
-# its `label` is added to the pull request by hand, or when `ci/all-vendors` /
-# a `run_non_nvidia` dispatch asks for every platform. NVIDIA is never chosen
-# by path or by "all".
-#
-# `run_by_default: true` makes a platform run whenever the change selects any
-# test (like `python-op` on the H20 host), without a label or a path match.
+# Scheduling (tools/select_ci_backends.py):
+# every enabled vendor platform below (`hygon`, `thead`, `ascend`, `iluvatar`,
+# `metax`, `mthreads`) sets `run_by_default: true`. Default platforms run under
+# `backend-tests` for shared/test/common changes (`include_defaults`), while
+# PRs that only touch vendor backend directories (`runtime/backend/_<vendor>/`)
+# or carry an explicit `vendor/*` label run only the targeted platform(s)
+# unless `ci/all-vendors` is also set.
 #
 # Schema: intentionally mirrors FlagOps' `flagos-user-tests/resource_map.yaml`
 # (`platforms.<name>` -> runner labels + container image + container options)
@@ -44,22 +44,23 @@
 # read path, not the workflow. See `.github/MULTI_BACKEND_CI.md` for the
 # reuse plan.
 #
-# The H20 host is intentionally absent: the `python-op` job runs on it
-# through `backend-test.yaml` (`tools/setup.sh`) and must not be forced into a
-# container. The `nvidia` platform below is a different machine (A100) that
-# runs the stock NGC vLLM image, to test against the torch/Triton/vLLM builds
-# shipped there.
+# The H20 host is intentionally absent: `nvidia-cuda133` runs on the bare H20
+# runner via `.github/backends.json` inside `backend-tests` (`tools/setup.sh`,
+# FlagTree) and must not be forced into a container. The `nvidia` platform
+# below is a different machine (A100) running the stock NGC vLLM image with
+# upstream Triton (`COMPILER=triton`); it is marked `enabled: false` so it is
+# never mixed into vendor `backend-tests` and is resolved only by the dedicated
+# `triton-test` job (matching FlagGems) and `random-test.yaml`.
 #
 # `install_with_setup_sh: true` runs `tools/setup.sh --no-venv <backend>` in the
 # image instead of only `pip install --no-deps -e .`. Use it for images that do
 # not already ship flag-gems (the vendor FlagOS images do).
 #
-# Keep `container_volumes` empty. These runners are ephemeral ARC pods driven
-# by the `k8s-novolume` container hook, which cannot bind-mount host paths: it
-# creates each mount point with mkdir, so a mount fails outright when the
-# target already exists as a file. Run 42145278734 showed every platform with
-# a volume failing and every platform without one passing. Anything a test
-# needs must be baked into the image.
+# Keep `container_volumes` empty on ARC runners using the `k8s-novolume`
+# container hook: it creates each mount point with mkdir, so a mount fails
+# when the target already exists as a file (run 42145278734). The Ascend
+# `flagcicd-910c` runner uses Docker and mounts its host driver and npu-smi;
+# run 49428839513 confirmed Docker container creation on that runner.
 
 platforms:
 
@@ -72,8 +73,7 @@ platforms:
     backend: hygon
     runner_labels: hygon-bw1000-1
     container_image: >-
-      harbor.sourcefind.cn:5443/hcu/admin/base/vllm:0.21.0-ubuntu22.04-dtk2604-py3.10
-    # Device flags follow the FlagOS `hygon-dtk2604` container profile.
+      harbor.sourcefind.cn:5443/hcu/admin/base/vllm:0.28.1-ubuntu22.04-dtk2610-py3.12
     container_options: >-
       --device /dev/kfd
       --device /dev/mkfd
@@ -84,7 +84,43 @@ platforms:
       --ulimit memlock=-1
       --ulimit stack=67108864
     container_volumes: []
+    # The vendor base vLLM image ships torch, Triton and vLLM without flag-gems.
+    install_with_setup_sh: true
+    run_by_default: true
+    # FlagTree HCU 3.6 emits invalid buffer resource intrinsics with the
+    # DTK container's clang-18. Use ordinary global memory ops in CI.
+    test_env:
+      AMDGCN_USE_BUFFER_OPS: "0"
     gpu_check_script: tools/gpu_check_hygon.sh
+
+  thead:
+    description: "T-Head PPU (ZW810E) on the vLLM-for-SAIL image"
+    # PR label that schedules this platform by hand.
+    label: vendor/THead
+    backend: thead
+    runner_labels: flagcicd-810e
+    container_image: >-
+      pkg.flytiger-eco.com/docker_release/llm:v2.1.1-pytorch2.11.0-ubuntu24.04-cuda13.0-vllm0.23.0-py312
+    # Device flags follow the vendor's recommended `docker run` arguments.
+    # NOTE: do not add --network=host. GitHub Actions attaches job containers
+    # to its own user-defined network, and Docker rejects combining it with
+    # host mode ("cannot attach both user-defined and non-user-defined
+    # network-modes").
+    container_options: >-
+      --privileged
+      --ipc=host
+      --device=/dev/alixpu_ctl
+      --device=/dev/alixpu
+      --ulimit memlock=-1
+      --ulimit stack=67108864
+      --init
+      --shm-size=8g
+    container_volumes: []
+    # setup.sh installs the backend's pinned FlagTree (COMPILER=flagtree, see
+    # unittest.yaml) and keeps the image's torch and vLLM.
+    install_with_setup_sh: true
+    run_by_default: true
+    gpu_check_script: tools/gpu_check_thead.sh
 
   ascend:
     description: "Huawei Ascend 910C on the official vllm-ascend image"
@@ -96,15 +132,43 @@ platforms:
     runner_labels: flagcicd-910c
     container_image: m.daocloud.io/quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
     container_options: >-
+      --hostname vllm-plugin-fl
       --ipc=host
       --privileged
+      --env VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800
+      --device=/dev/davinci0
+      --device=/dev/davinci1
+      --device=/dev/davinci2
+      --device=/dev/davinci3
+      --device=/dev/davinci4
+      --device=/dev/davinci5
+      --device=/dev/davinci6
+      --device=/dev/davinci7
+      --device=/dev/davinci8
+      --device=/dev/davinci9
+      --device=/dev/davinci10
+      --device=/dev/davinci11
+      --device=/dev/davinci12
+      --device=/dev/davinci13
+      --device=/dev/davinci14
+      --device=/dev/davinci15
       --device=/dev/davinci_manager
       --device=/dev/devmm_svm
       --device=/dev/hisi_hdc
-    # No volumes: see the mthreads note below. The ARC `k8s-novolume` hook
-    # cannot bind-mount host paths, so the CANN driver and add-ons have to
-    # come from the image.
-    container_volumes: []
+    # Host driver and management tools must be visible in the job container.
+    container_volumes:
+      - /usr/local/dcmi:/usr/local/dcmi
+      - /usr/local/bin/npu-smi:/usr/local/bin/npu-smi
+      - /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/
+      - /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info
+      - /usr/local/Ascend/driver:/usr/local/Ascend/driver
+      - /usr/local/sbin:/usr/local/sbin
+      - /etc/ascend_install.info:/etc/ascend_install.info
+      - /data:/data
+    # setup.sh installs the backend's pinned FlagTree (COMPILER=flagtree, see
+    # unittest.yaml) and keeps the image's torch and vLLM.
+    install_with_setup_sh: true
+    run_by_default: true
     gpu_check_script: tools/gpu_check_ascend.sh
 
   iluvatar:
@@ -123,6 +187,7 @@ platforms:
       --ulimit memlock=-1
       --ulimit stack=67108864
     container_volumes: []
+    run_by_default: true
     gpu_check_script: tools/gpu_check_iluvatar.sh
 
   metax:
@@ -140,6 +205,10 @@ platforms:
       --device /dev/dri
       --group-add video
     container_volumes: []
+    # setup.sh installs the backend's pinned FlagTree (COMPILER=flagtree, see
+    # unittest.yaml) and keeps the image's torch and vLLM.
+    install_with_setup_sh: true
+    run_by_default: true
     test_env:
       FLAGTREE_BACKEND: metax
     gpu_check_script: tools/gpu_check_metax.sh
@@ -150,7 +219,6 @@ platforms:
     label: vendor/MooreThreads
     backend: mthreads-musa520
     runner_labels: mthreads-s5000-1
-    # v0.32.0 is not pullable from this registry; stay on v0.28.0.
     container_image: registry.mthreads.com/mcconline/inference/vllm/vllm-openai:v0.28.0
     # Device flags follow the FlagOS `mthreads-musa520` container profile.
     container_options: >-
@@ -172,14 +240,21 @@ platforms:
     # exists"). gpu_check_mthreads.sh therefore needs `mthreads-gmi` to be
     # present in the image itself.
     container_volumes: []
+    # The image's Triton predates `triton.knobs`; setup.sh installs the
+    # backend's pinned FlagTree (COMPILER=flagtree, see unittest.yaml).
+    install_with_setup_sh: true
+    run_by_default: true
     test_env:
       FLAGTREE_BACKEND: mthreads
     gpu_check_script: tools/gpu_check_mthreads.sh
 
   nvidia:
-    description: "NVIDIA A100 on the NGC vLLM image"
-    # PR label that schedules this platform by hand.
-    label: vendor/NVIDIA
+    description: "NVIDIA A100 on the NGC vLLM image (triton-test only)"
+    # Disabled for vendor `backend-tests` (mirrors FlagGems' `nvidia-a100`
+    # entry): resolved explicitly via `--only nvidia` by the dedicated
+    # `triton-test` job and `random-test.yaml`. NVIDIA backend testing runs on
+    # H20 via `.github/backends.json` (`nvidia-cuda133`).
+    enabled: false
     backend: nvidia-cuda133
     runner_labels: nvidia-a100-1
     container_image: nvcr.io/nvidia/vllm:26.10-py3
@@ -193,5 +268,5 @@ platforms:
     container_volumes: []
     # The NGC image ships torch, Triton and vLLM but not flag-gems.
     install_with_setup_sh: true
-    run_by_default: true
+    run_by_default: false
     gpu_check_script: tools/gpu_check_nvidia.sh

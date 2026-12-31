@@ -102,7 +102,7 @@ bash tools/setup.sh --list
 | `nvidia-cuda128` | `nvidia-cuda128` | NVIDIA | PyPI `vllm==0.20.2` |
 | `ascend` | `ascend-cann900` | 华为昇腾 | `vllm-ascend==0.24.0rc1` |
 | `ascend-cann850` | `ascend-cann850` | 华为昇腾 | `vllm-ascend==0.24.0rc1` |
-| `hygon` | `hygon-dtk2604` | 海光 DCU | 厂商镜像（`--no-venv`） |
+| `hygon` | `hygon-dtk2610` | 海光 DCU | 厂商镜像（`--no-venv`） |
 | `metax` | `metax-maca3810` | 沐曦 MetaX | 厂商 `vllm-metax` wheel |
 | `iluvatar` | `iluvatar-corex450` | 天数智芯 | 厂商镜像（`--no-venv`） |
 | `mthreads` | `mthreads-musa520` | 摩尔线程 | 厂商镜像（`--no-venv`） |
@@ -145,8 +145,6 @@ source tools/setup.sh nvidia
 | `VENV_DIR` | 虚拟环境目录（默认 `.venv`）。 |
 | `PIP_INDEX_URL` | 主包索引（默认 PyPI；网络较慢时可改为国内镜像）。 |
 | `FLAG_GEMS_VERSION` | 覆盖 registry 中的 `flag-gems` 版本（默认 5.4.0）。 |
-| `FLAG_GEMS_INDEX` | 发布 `flag-gems` 的索引（默认 FlagOS hosted 索引）。 |
-| `FLAG_GEMS_FALLBACK_INDEX` | `FLAG_GEMS_INDEX` 中没有所需版本时的备用索引（默认 FlagOS daily 索引）。 |
 | `VLLM_VERSION` | 覆盖配置中 `vllm==...` 形式的版本（NVIDIA）。 |
 | `VLLM_PACKAGE` | 完整的 vLLM 依赖或 wheel URL，优先级高于 `VLLM_VERSION`。 |
 | `COMPILER` | `flagtree`、`triton` 或 `keep`。 |
@@ -187,15 +185,12 @@ SKIP_BACKEND_DEPS=0 VLLM_PACKAGE="vllm-ascend==0.24.0rc1" \
   pip 加上 `--break-system-packages`。
 - **只读的 site-packages**：自动加上 `--user`，包会装到 `~/.local`，无需 `sudo`。
   不要用 `sudo` 运行脚本：root 的 `HOME` 不同，会装进系统目录。
-- **FlagGems 版本**：已安装的 `flag-gems` 低于 `backends.yaml` 中的固定版本时会
-  自动升级（使用 `--no-deps`，不会改动厂商的 torch、numpy 和 vLLM）；版本相同或更
-  新则保留。固定版本先在 `FLAG_GEMS_INDEX` 中查找，找不到再查
-  `FLAG_GEMS_FALLBACK_INDEX`。
-- **FlagTree**：venv 模式下默认安装，新 venv 中已有 FlagTree 时跳过（`USE_FLAGTREE=0`
-  使用纯 Triton，`--skip-compiler` 保持编译器不变）。`--no-venv` 模式下脚本会比对环境中
-  FlagTree 版本与后端固定版本，自动升级旧版本；设置 `COMPILER=triton` 保留镜像的 Triton，
-  或 `COMPILER=keep` 跳过检查。安装 FlagTree 会替换现有的 `triton`，如果 vLLM 需要
-  镜像自带的 Triton，请跳过。
+- **FlagGems 版本**：环境搭建脚本和 CI 只从 FlagOS daily 索引安装固定版本的
+  wheel，并替换镜像预装的版本。`--no-deps` 不会改动厂商的 torch、NumPy 和 vLLM。
+  daily 索引无法提供该 wheel 时，安装直接失败，不会回退到公共镜像。
+- **FlagTree**：venv 模式下默认安装，新 venv 中已有 FlagTree 时跳过。`--no-venv` 模式下，
+  缺少 FlagTree 或已装版本低于后端固定版本时，脚本会安装该固定版本。
+  设置 `COMPILER=triton` 可安装后端的 Triton 包，设置 `--skip-compiler` 可保留镜像的编译器。
 
 新开的 shell 唯一仍需要的设置是在 CUDA 13 主机上执行 `export USE_FLAGCX=OFF`
 （见下文故障排查），脚本结束时会提示。
@@ -213,7 +208,7 @@ SKIP_BACKEND_DEPS=0 VLLM_PACKAGE="vllm-ascend==0.24.0rc1" \
 ```bash
 # 示例
 source /usr/local/Ascend/cann/set_env.sh          # 昇腾
-source /opt/dtk-26.04/env.sh                      # 海光
+source /opt/dtk/env.sh                            # 海光 DTK 26.10
 source /usr/local/PPU_SDK/envsetup.sh             # 平头哥
 # 或：conda activate <vendor-env>
 python -c "import torch; print(torch.__version__, torch.version.cuda)"

@@ -26,6 +26,7 @@ VENDOR = flaggems_vllm.vendor_name
 VLLM_NATIVE_VENDORS = {
     "nvidia",
     "metax",
+    "thead",
 }
 
 

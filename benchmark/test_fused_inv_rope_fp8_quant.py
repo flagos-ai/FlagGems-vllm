@@ -262,7 +262,8 @@ class FusedInvRopeFP8QuantBenchmark(base.GenericBenchmark):
             )
 
     def get_input_iter(self, dtype):
-        _validate_baseline(self.device)
+        if flaggems_vllm.vendor_name != "enflame":
+            _validate_baseline(self.device)
         yield from super().get_input_iter(dtype)
 
 
@@ -270,19 +271,21 @@ class FusedInvRopeFP8QuantBenchmark(base.GenericBenchmark):
     not HAS_FP8_QUANT, reason="requires float8_e4m3fn quantization support"
 )
 @pytest.mark.skipif(
-    vllm_fused_inv_rope_fp8_quant is None,
+    vllm_fused_inv_rope_fp8_quant is None and flaggems_vllm.vendor_name != "enflame",
     reason="vLLM fused_inv_rope_fp8_quant not installed",
-)
-@pytest.mark.skipif(
-    flaggems_vllm.vendor_name == "enflame",
-    reason="vLLM native ref is unsupported on enflame",
 )
 def test_fused_inv_rope_fp8_quant(monkeypatch):
     _prepare_vllm_baseline_pdl(monkeypatch)
+    # enflame has no vLLM fused_inv_rope_fp8_quant baseline; measure Gems latency only.
+    torch_op = (
+        None
+        if flaggems_vllm.vendor_name == "enflame"
+        else _vllm_fused_inv_rope_fp8_quant
+    )
     bench = FusedInvRopeFP8QuantBenchmark(
         op_name="fused_inv_rope_fp8_quant",
         input_fn=_input_fn,
-        torch_op=_vllm_fused_inv_rope_fp8_quant,
+        torch_op=torch_op,
         dtypes=[torch.bfloat16],
     )
     bench.set_gems(_gems_fused_inv_rope_fp8_quant)
