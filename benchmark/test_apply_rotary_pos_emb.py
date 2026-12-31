@@ -16,6 +16,7 @@ import pytest
 import torch
 
 import flaggems_vllm
+from tests.rope_reference import _torch_apply_rotary_pos_emb
 
 from . import base, consts
 
@@ -112,15 +113,41 @@ def _native_inputs(op, q, k, cos, sin, position_ids=None, rotary_interleaved=Fal
     return positions, query, key, dim, cache, not rotary_interleaved
 
 
+def _check_native(op, *args, **kwargs):
+    native = _native_inputs(op, *args, **kwargs)
+    expected = _torch_apply_rotary_pos_emb(*args, **kwargs)
+    result = op(*native)
+    vendor = flaggems_vllm.vendor_name
+    if vendor in ("hygon", "thead"):
+        oq, ok = result
+    else:
+        # The in-place APIs write into private Q/K buffers.
+        oq, ok = (
+            native[:2]
+            if op is getattr(torch.ops.torchada, "apply_rope_inplace", None)
+            else native[1:3]
+        )
+    for out, ref in zip((oq, ok), expected):
+        flaggems_vllm.testing.assert_close(out.view_as(ref), ref, ref.dtype)
+
+
 class RopeBenchmark(base.GenericBenchmark):
     def set_more_shapes(self):
         return []
 
+    def get_input_iter(self, dtype):
+        # Emit a single BF16 record so optest keeps both layouts for this dtype.
+        yield from super().get_input_iter(dtype)
+        if dtype == torch.bfloat16:
+            for tokens in (1, 8, 16, 32, 64, 128, 256, 257, 2048, 8192):
+                yield from interleaved_inputs((tokens,), dtype, self.device)
+
     def get_latency(self, op, *args, **kwargs):
         # Exclude cache packing, position generation and copies from kernel time.
         if op is self.torch_op:
-            args = _native_inputs(op, *args, **kwargs)
-            return super().get_latency(op, *args)
+            _check_native(op, *args, **kwargs)
+            # Start timing with fresh inputs after the untimed correctness check.
+            return super().get_latency(op, *_native_inputs(op, *args, **kwargs))
         return super().get_latency(op, *args, **kwargs)
 
 
@@ -162,11 +189,6 @@ def test_apply_rotary_pos_emb():
     bench.run()
 
 
-class InterleavedViewsBenchmark(RopeBenchmark):
-    def set_shapes(self, shape_file_path=None):
-        self.shapes = [(n,) for n in (1, 8, 16, 32, 64, 128, 256, 257, 2048, 8192)]
-
-
 def interleaved_inputs(shape, dtype, device):
     n = shape[0]
     q = torch.randn((n, 16, 192), device=device, dtype=dtype)[..., 128:]
@@ -175,15 +197,3 @@ def interleaved_inputs(shape, dtype, device):
     cos, sin = table.chunk(2, dim=1)
     positions = torch.arange(n, device=device, dtype=torch.int64)
     yield q, k, cos, sin, positions, True
-
-
-@pytest.mark.apply_rotary_pos_emb
-def test_apply_rotary_pos_emb_interleaved_views():
-    bench = InterleavedViewsBenchmark(
-        input_fn=interleaved_inputs,
-        op_name="apply_rotary_pos_emb",
-        torch_op=_native_op(),
-        gems_op=flaggems_vllm.apply_rotary_pos_emb,
-        dtypes=[torch.bfloat16],
-    )
-    bench.run()

@@ -23,43 +23,9 @@ import flaggems_vllm
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
+from .rope_reference import _torch_apply_rotary_pos_emb
 
 random.seed(time.time() // 100)
-
-
-def _torch_apply_rotary_pos_emb(
-    q, k, cos, sin, position_ids=None, rotary_interleaved=False
-):
-    # Adapted from vLLM's ApplyRotaryEmb.forward_static (Apache-2.0).
-    # Keep the accuracy reference usable without vLLM or a vendor extension.
-    if position_ids is None:
-        seq_len = q.size(-3)
-        cos, sin = cos[:seq_len], sin[:seq_len]
-    else:
-        cos, sin = cos[position_ids], sin[position_ids]
-
-    cos = cos.unsqueeze(-2).float()
-    sin = sin.unsqueeze(-2).float()
-
-    def rotate(x):
-        dtype = x.dtype
-        x = x.float()
-        if rotary_interleaved:
-            # MetaX can miscompute broadcast products on stride-2 single-head views.
-            x1 = x[..., ::2].contiguous()
-            x2 = x[..., 1::2].contiguous()
-        else:
-            x1, x2 = x.chunk(2, dim=-1)
-
-        out1 = x1 * cos - x2 * sin
-        out2 = x2 * cos + x1 * sin
-        if rotary_interleaved:
-            out = torch.stack((out1, out2), dim=-1).flatten(-2)
-        else:
-            out = torch.cat((out1, out2), dim=-1)
-        return out.to(dtype)
-
-    return rotate(q), rotate(k)
 
 
 def _get_rope_cos_sin(max_seq_len, dim, dtype, base=10000, device=flaggems_vllm.device):
@@ -152,6 +118,26 @@ def test_apply_rotary_pos_emb(
 
     utils.gems_assert_close(q_embed_out, q_embed_ref, dtype)
     utils.gems_assert_close(k_embed_out, k_embed_ref, dtype)
+
+
+@pytest.mark.apply_rotary_pos_emb
+@pytest.mark.parametrize("seq_len", [127, 128, 129])
+def test_apply_rotary_pos_emb_short_fp16(seq_len):
+    # Exercise both sides of Hygon's 512-token limit with implicit positions.
+    device = flaggems_vllm.device
+    dtype = torch.float16
+    q = torch.randn((4, seq_len, 8, 64), device=device, dtype=dtype)
+    k = torch.randn((4, seq_len, 1, 64), device=device, dtype=dtype)
+    cos, sin = _get_rope_cos_sin(seq_len, 64, dtype, device=device)
+    expected = _torch_apply_rotary_pos_emb(
+        *(utils.to_reference(t, True) for t in (q, k, cos, sin))
+    )
+    before = q.clone(), k.clone()
+    oq, ok = flaggems_vllm.apply_rotary_pos_emb(q, k, cos, sin)
+    for out, ref, original, saved in zip((oq, ok), expected, (q, k), before):
+        assert out.shape == original.shape and out.dtype == dtype
+        assert torch.equal(original, saved)
+        utils.gems_assert_close(out, ref, dtype)
 
 
 @pytest.mark.apply_rotary_pos_emb
