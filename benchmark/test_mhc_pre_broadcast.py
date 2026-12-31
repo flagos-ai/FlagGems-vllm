@@ -18,6 +18,8 @@ VENDOR = flaggems_vllm.vendor_name
 # nvidia ships a dedicated tilelang kernel for the broadcast fast path
 # (hc_mult == 4, all residual streams identical at model entry):
 # vllm.model_executor.kernels.mhc.tilelang.mhc_pre_broadcast_tilelang.
+# On mthreads import vllm-musa's own provider directly rather than relying on
+# vLLM's mhc_pre_broadcast_tilelang carrying a downstream MUSA branch.
 # Checked and confirmed absent: hygon's aiter module (only exposes
 # mhc_pre_aiter) and thead's vllm.model_executor.layers.mhc (only exposes
 # MHCPreOp/MHCPostOp/MHCFusedPostPreOp/HCHeadOp, no broadcast variant).
@@ -27,6 +29,10 @@ _NATIVE_MHC_PRE_BROADCAST = {
     "nvidia": (
         "vllm.model_executor.kernels.mhc.tilelang",
         "mhc_pre_broadcast_tilelang",
+    ),
+    "mthreads": (
+        "vllm_musa.deepseek_v4_mhc",
+        "mhc_pre_musa_with_norm",
     ),
 }
 
@@ -76,6 +82,57 @@ def _wrap_vllm_native(op):
     return _adapter
 
 
+def _wrap_musa_native(op):
+    """Adapt vllm-musa's mhc_pre_musa_with_norm to the benchmark's signature.
+
+    mhc_pre_musa_with_norm takes the expanded (T, hc_mult, H) residual and the
+    full (hc_mult3, hc_mult*H) fn, applies RMSNorm, and returns only
+    (post_mix, comb_mix, layer_input). Build residual_out here and return the
+    4-tuple FlagGems' mhc_pre_broadcast returns.
+    """
+
+    def _adapter(
+        residual,
+        fn_broadcast,
+        hc_scale,
+        hc_base,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        norm_weight,
+        fn=None,
+    ):
+        del fn_broadcast
+        if fn is None:
+            raise ValueError(
+                "mhc_pre_musa_with_norm baseline requires the full 'fn' "
+                "tensor (see get_input_iter's extra {'fn': fn} kwarg)."
+            )
+        num_tokens, hidden_size = residual.shape
+        hc_mult = fn.shape[1] // hidden_size
+        residual_out = (
+            residual.unsqueeze(1).expand(num_tokens, hc_mult, hidden_size).contiguous()
+        )
+        post_mix, comb_mix, layer_input = op(
+            residual_out,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            norm_weight=norm_weight,
+            norm_eps=1e-6,
+        )
+        return residual_out, post_mix, comb_mix, layer_input
+
+    return _adapter
+
+
 def _drop_fn_kwarg(op):
     """torch_op and gems_op are always invoked with the exact same
     args/kwargs (see base.Benchmark.run()). get_input_iter always yields an
@@ -102,9 +159,10 @@ def _get_baseline_mhc_pre_broadcast_op():
     if entry is not None:
         module_name, attr = entry
         try:
-            return _wrap_vllm_native(
-                getattr(importlib.import_module(module_name), attr)
-            )
+            native = getattr(importlib.import_module(module_name), attr)
+            if VENDOR == "mthreads":
+                return _wrap_musa_native(native)
+            return _wrap_vllm_native(native)
         except (ImportError, AttributeError) as exc:
             warnings.warn(
                 f"mhc_pre_broadcast benchmark: {VENDOR} declares a native "

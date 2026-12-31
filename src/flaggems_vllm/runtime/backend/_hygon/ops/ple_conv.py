@@ -21,6 +21,7 @@ dilation taps reuse them instead of re-gathering from global memory.
 
 from __future__ import annotations
 
+import logging
 from typing import Literal
 
 import torch
@@ -28,6 +29,9 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.utils import has_triton_tle
+
+logger = logging.getLogger(__name__)
+
 
 if has_triton_tle(3, 6, 0):
     try:
@@ -1303,6 +1307,7 @@ def ple_conv(
     """Update state and write activated convolution into residual.
     A non-None outer_residual enables both fused residual additions.
     """
+    logger.debug("GEMS_HYGON PLE_CONV")
     kernel_spec_query_len = spec_query_len if mode == "spec" else 1
     T, C = inputs.shape
     K = conv_weights.shape[1]

@@ -84,23 +84,6 @@ def get_device_capability() -> tuple[int, int]:
 # Verified per vendor: metax C550 / MACA 3.8.1 / triton 3.6.0+metax.
 _FP8_E4M3_KERNEL_VENDORS = frozenset({"metax"})
 
-# Vendors whose triton port lowers f32 MMA and f16 MMA with an f32
-# accumulator, but not ``tl.dot(..., out_dtype=float16)``.  On those backends
-# the explicit fp16 accumulator fails in ConvertTritonGPUToLLVM, so callers
-# fall back to an fp32 accumulation that is cast afterwards.
-# Verified per vendor: metax C550 / MACA 3.8.1 / triton 3.6.0+metax.
-_F16_ACC_DOT_UNSUPPORTED_VENDORS = frozenset({"metax"})
-
-
-@lru_cache(maxsize=1)
-def kernel_supports_f16_accum_dot() -> bool:
-    """Whether triton kernels can lower ``tl.dot(..., out_dtype=float16)``."""
-    if not torch_device_fn.is_available():
-        return True
-    from flaggems_vllm.runtime import device
-
-    return device.vendor_name not in _F16_ACC_DOT_UNSUPPORTED_VENDORS
-
 
 @lru_cache(maxsize=1)
 def kernel_supports_fp8_e4m3() -> bool:
@@ -112,6 +95,22 @@ def kernel_supports_fp8_e4m3() -> bool:
     if device.vendor_name != "nvidia":
         return device.vendor_name in _FP8_E4M3_KERNEL_VENDORS
     return get_device_capability() >= (9, 0)
+
+
+@lru_cache(maxsize=None)
+def _requires_bf16_fp8_dot(device_id: int) -> bool:
+    from triton.runtime.driver import driver
+
+    target = driver.active.get_current_target()
+    # MACA arch 80 supports E4M3FN loads and casts, but the compiler fails
+    # to lower FP8 dot operands. Other targets keep their existing path.
+    return target.backend == "maca" and target.arch == 80
+
+
+def requires_bf16_fp8_dot() -> bool:
+    """Whether the current Triton device needs BF16 operands for FP8 dot."""
+    # The compiler target is stable for each active device.
+    return _requires_bf16_fp8_dot(torch_device_fn.current_device())
 
 
 @lru_cache(maxsize=1)

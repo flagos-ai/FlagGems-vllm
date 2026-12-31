@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import ctypes
-import subprocess
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import lru_cache
 from math import prod
@@ -957,141 +956,33 @@ def _compressed_24_mm(sparse, rhs, out, transpose_result):
         )
 
 
-# C++ source for the JIT launcher.
-_KDA_HOPPER_CPP = r"""// SPDX-License-Identifier: Apache-2.0
-
-#include <ATen/autocast_mode.h>
-#include <ATen/core/Tensor.h>
-#include <ATen/cuda/CUDAContextLight.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <torch/csrc/utils/pybind.h>
-#include <cublas_v2.h>
-
-static at::Tensor project(const at::Tensor& x, const at::Tensor& w) {
-    const auto m = x.size(0), k = x.size(1), n = w.size(0);
-    TORCH_CHECK(x.is_cuda() && w.device() == x.device() && x.dim() == 2 && w.dim() == 2
-        && x.layout() == at::kStrided && w.layout() == at::kStrided
-        && x.scalar_type() == at::kBFloat16 && w.scalar_type() == at::kBFloat16
-        && w.size(1) == k && !x.is_neg() && !w.is_neg()
-        && x.stride(1) == 1 && x.stride(0) >= k && w.stride(1) == 1 && w.stride(0) >= k,
-        "expected BF16 matrices with packed rows");
-    const c10::cuda::CUDAGuard guard(x.device());
-    if (!m || !n || !k) return x.new_zeros({m,n});
-    auto y = x.new_empty({m,n});
-    float alpha = 1, beta = 0;
-    auto handle = at::cuda::getCurrentCUDABlasHandle();
-    auto status = cublasGemmEx_64(handle,CUBLAS_OP_T,CUBLAS_OP_N,n,m,k,&alpha,
-        w.data_ptr(),CUDA_R_16BF,w.stride(0),x.data_ptr(),CUDA_R_16BF,x.stride(0),
-        &beta,y.data_ptr(),CUDA_R_16BF,n,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    TORCH_CHECK(status == CUBLAS_STATUS_SUCCESS,"KDA BF16 cuBLAS status ",status);
-    return y;
-}
-// Allocate on the caller stream, then switch only for the two gate GEMMs.
-static std::tuple<at::Tensor,at::Tensor,at::Tensor> packed(
-        const at::Tensor& x,const at::Tensor& w,const at::Tensor& fb,uintptr_t aux_ptr) {
-    const auto device=x.device();
-    const c10::cuda::CUDAGuard guard(device);
-    TORCH_CHECK(x.dim()==2 && w.dim()==2 && fb.dim()==2 && x.size(1)==7168
-        && w.size(0)==6288 && w.size(1)==7168 && fb.size(0)==1536 && fb.size(1)==128);
-    for (const auto* t : {&x,&w,&fb})
-        TORCH_CHECK(t->device()==device && t->scalar_type()==at::kBFloat16
-            && t->layout()==at::kStrided && t->is_contiguous() && !t->is_neg());
-    auto m=x.size(0);
-    auto q=x.new_empty({m,6144}), fab=x.new_empty({m,144}), g=x.new_empty({m,1536});
-    auto gemm=[m](const at::Tensor& left,const at::Tensor& weight,const at::Tensor& out) {
-        float alpha=1,beta=0;
-        auto n=out.size(1),k=weight.size(1);
-        auto status=cublasGemmEx_64(at::cuda::getCurrentCUDABlasHandle(),
-            CUBLAS_OP_T,CUBLAS_OP_N,n,m,k,&alpha,weight.data_ptr(),CUDA_R_16BF,
-            weight.stride(0),left.data_ptr(),CUDA_R_16BF,left.stride(0),
-            &beta,out.data_ptr(),CUDA_R_16BF,n,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-        TORCH_CHECK(status==CUBLAS_STATUS_SUCCESS,"KDA BF16 cuBLAS status ",status);
-    };
-    gemm(x,w,q);
-    auto aux=c10::cuda::getStreamFromExternal(reinterpret_cast<cudaStream_t>(aux_ptr),x.get_device());
-    const c10::cuda::CUDAStreamGuard aux_guard(aux);
-    gemm(x,w.slice(0,6144),fab);
-    gemm(fab,fb,g);
-    return {q,g,fab.slice(1,128,140)};
-}
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
-    module.def("project", &project);
-    module.def("packed", &packed);
-    // A zero-element token follows the framework cache's clear/exit lifetime.
-    // No input data passes through cached_cast and no cast kernel is launched.
-    module.def("cache_token", [](const at::Tensor& token) {
-        TORCH_CHECK(token.numel() == 0 && token.is_cuda());
-        return at::autocast::cached_cast(at::autocast::get_autocast_dtype(at::kCUDA), token);
-    });
-}
-"""
+def _cuda_cache_token(token):
+    # The base of this empty identity view is owned by the native AMP cache.
+    # Redispatch also works inside the autocast-disabled region of a compiled op.
+    key = torch._C.DispatchKeySet(torch._C.DispatchKey.AutocastCUDA)
+    return torch.ops.aten.einsum.default.redispatch(  # allow-torch-compute
+        key, "i->i", [token]
+    )._base
 
 
 @lru_cache(maxsize=1)
-def _packed_blas():
-    if runtime.device.vendor_name == "hygon":
-        from flaggems_vllm.runtime.backend._hygon.ops.run_kda_projection_overlap import (
-            projection_host,
+def _cache_token_fn():
+    vendor = runtime.device.vendor_name
+    if vendor in ("nvidia", "metax", "hygon", "thead"):
+        return _cuda_cache_token
+    if vendor == "mthreads":
+        from flaggems_vllm.runtime.backend._mthreads.ops.run_kda_projection_overlap import (
+            cache_token,
         )
 
-        return projection_host()
-    if runtime.device.vendor_name == "metax":
-        from flaggems_vllm.runtime.backend._metax.ops.run_kda_projection_overlap import (
-            autocast_cache,
+        return cache_token
+    if vendor == "ascend":
+        from flaggems_vllm.runtime.backend._ascend.ops.run_kda_projection_overlap import (
+            _amp_cache_token,
         )
 
-        return autocast_cache()
-    if runtime.device.vendor_name == "thead":
-        from flaggems_vllm.runtime.backend._thead.ops.run_kda_projection_overlap import (
-            autocast_cache,
-        )
-
-        return autocast_cache()
-    if runtime.device.vendor_name == "mthreads":
-        from importlib import import_module
-
-        # MUSA exposes cache_token directly from its Python backend.
-        return import_module(
-            "flaggems_vllm.runtime.backend._mthreads.ops.run_kda_projection_overlap"
-        )
-    from pathlib import Path
-
-    try:
-        from flaggems_vllm import _kda_hopper
-
-        return _kda_hopper
-    except ImportError:
-        pass
-
-    import nvidia
-    from torch.utils.cpp_extension import CUDA_HOME, load_inline
-
-    roots = [
-        Path(base) / name
-        for base in nvidia.__path__
-        for name in ("cu13", "cublas", "cuda_runtime", "cuda_nvcc")
-    ]
-    if CUDA_HOME:
-        roots.insert(0, Path(CUDA_HOME))
-    # The fused host launcher is optional. cuBLAS itself has no build dependency.
-    try:
-        return load_inline(
-            name="_fg_kda_bf16",
-            cpp_sources=_KDA_HOPPER_CPP,
-            no_implicit_headers=True,
-            extra_cflags=[
-                f"-I{root}/include" for root in roots if (root / "include").is_dir()
-            ],
-            extra_ldflags=[
-                f"-L{root / sub}"
-                for root in roots
-                for sub in ("lib", "lib64")
-                if (root / sub).is_dir()
-            ]
-            + [f"-l:libcublas.so.{torch.version.cuda.split('.')[0]}"],
-        )
-    except (OSError, RuntimeError, subprocess.SubprocessError):
-        return None
+        return _amp_cache_token
+    return None
 
 
 def _semi_structured_projection(sparse, dense, *, transpose_result):
@@ -1259,19 +1150,8 @@ def _dense_cuda(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         raise ValueError(
             "Expected dense matrices or matching batches on one CUDA device"
         )
-    if (
-        x.dtype == weight.dtype == torch.bfloat16
-        and x.ndim == weight.ndim == 2
-        and x.stride(1) == weight.stride(1) == 1
-        and x.stride(0) >= x.size(1)
-        and weight.stride(0) >= weight.size(1)
-        and not x.is_neg()
-        and not weight.is_neg()
-    ):
-        launcher = _packed_blas()
-        if launcher is not None:
-            return launcher.project(x, weight)
-    return _general_projection(x, weight)
+    with torch.cuda.device(x.device):
+        return _general_projection(x, weight)
 
 
 if runtime.device.vendor_name == "mthreads":
@@ -1717,17 +1597,14 @@ def _amp_copy(t, dtype):
         and not torch._C._are_functorch_transforms_active()
         and not torch._C._is_cached_tensor(t)
     ):
-        launcher = _packed_blas()
-        if launcher is not None:
+        cache_token = _cache_token_fn()
+        if cache_token is not None:
             with _autocast_lock:
-                token = launcher.cache_token(_autocast_token(t.device))
+                token = cache_token(_autocast_token(t.device))
                 if not hasattr(token, "_kda_casts"):
                     token._kda_casts = {}
                 key = t._cdata
-                if t.device.type == "musa":
-                    stream = torch.musa.current_stream(t.device)
-                else:
-                    stream = torch.cuda.current_stream(t.device)
+                stream = getattr(torch, t.device.type).current_stream(t.device)
                 if key not in token._kda_casts:
                     with torch.set_grad_enabled(True):
                         converted = torch.empty_like(t, dtype=dtype).copy_(t)
@@ -1835,32 +1712,67 @@ def _gate_stream(aux, start, done):
         done.wait()
 
 
+_BF16_ONE = ctypes.pointer(ctypes.c_float(1))
+_BF16_ZERO = ctypes.pointer(ctypes.c_float(0))
+
+
+def _decode_gemm(handle, m, n, k, x_ptr, x_stride, w_ptr, out):
+    # cuBLAS sees out.T = weight @ x.T. The leading dimension of F_A
+    # is 144 because its first 128 columns feed the second gate GEMM.
+    status = _cublas_gemm(torch.bfloat16)(
+        handle,
+        1,
+        0,
+        n,
+        m,
+        k,
+        _BF16_ONE,
+        w_ptr,
+        14,  # CUDA_R_16BF
+        k,
+        x_ptr,
+        14,
+        x_stride,
+        _BF16_ZERO,
+        out.data_ptr(),
+        14,
+        n,
+        68,  # CUBLAS_COMPUTE_32F
+        99,  # CUBLAS_GEMM_DEFAULT_TENSOR_OP
+    )
+    if status:
+        raise RuntimeError(f"KDA BF16 cuBLAS GEMM failed with status {status}")
+
+
 def _packed_decode(x, w, fb, aux, start, done):
-    # All outputs are allocated on the caller stream. Joining before return
-    # also orders the allocator's next use of those buffers.
     m = x.size(0)
-    blas = _packed_blas() if m > 2 else None
-    if m > 14 and blas is None:
-        if aux is not None:
-            start.record()
-        q = _general_projection(x, w[:6144])
-        with _gate_stream(aux, start, done):
-            fab = _general_projection(x, w[6144:])
-            g = _general_projection(fab[:, :128], fb)
-        if aux is not None:
-            for tensor in (fab, g):
-                tensor.record_stream(torch.cuda.current_stream())
-        return q, g, fab[:, 128:140]
     if m > 14:
-        if aux is None:
-            return blas.packed(x, w, fb, torch.cuda.current_stream().cuda_stream)
-        start.record()
-        start.wait(aux)
+        # Allocate before the fork so even stream-ordered allocations are ready
+        # on aux. Join before returning the caller-owned buffers.
+        x_ptr, w_ptr = x.data_ptr(), w.data_ptr()
+        q = x.new_empty((m, 6144))
+        fab, g = x.new_empty((m, 144)), x.new_empty((m, 1536))
+        if aux is not None:
+            caller = torch.cuda.current_stream(x.device.index)
+            start.record(caller)
+        handle = torch.cuda.current_blas_handle()
+        _decode_gemm(handle, m, 6144, 7168, x_ptr, 7168, w_ptr, q)
+        if aux is not None:
+            start.wait(aux)
+            torch.cuda.set_stream(aux)
         try:
-            return blas.packed(x, w, fb, aux.cuda_stream)
+            if aux is not None:
+                handle = torch.cuda.current_blas_handle()
+            _decode_gemm(
+                handle, m, 144, 7168, x_ptr, 7168, w_ptr + 6144 * 7168 * 2, fab
+            )
+            _decode_gemm(handle, m, 1536, 128, fab.data_ptr(), 144, fb.data_ptr(), g)
         finally:
-            done.record(aux)
-            done.wait()
+            if aux is not None:
+                torch.cuda.set_stream(caller)
+                done.record(aux)
+                done.wait(caller)
+        return q, g, fab[:, 128:140]
 
     if m <= 2:
         from cuda.bindings.driver import CUstream
@@ -1880,7 +1792,17 @@ def _packed_decode(x, w, fb, aux, start, done):
         q = x.new_empty((m, 6144))
         run_q(x, w[:6144], q, q, CUstream(caller.cuda_stream))
     else:
-        q = (blas.project if blas is not None else _general_projection)(x, w[:6144])
+        q = x.new_empty((m, 6144))
+        _decode_gemm(
+            torch.cuda.current_blas_handle(),
+            m,
+            6144,
+            7168,
+            x.data_ptr(),
+            7168,
+            w.data_ptr(),
+            q,
+        )
     with _gate_stream(aux, start, done):
         if m == 1:
             stream = caller if aux is None else aux
@@ -1892,6 +1814,11 @@ def _packed_decode(x, w, fb, aux, start, done):
             run_k(fab[:, :128], fb, g)
             beta = fab[:, 128:140]
     return q, g, beta
+
+
+@lru_cache(maxsize=None)
+def _sm90(device):
+    return torch.cuda.get_device_capability(device) == (9, 0)
 
 
 def run_kda_projection_overlap(
@@ -1942,7 +1869,7 @@ def run_kda_projection_overlap(
     if (
         runtime.device.vendor_name != "nvidia"
         or device.type != "cuda"
-        or torch.cuda.get_device_capability(device) != (9, 0)
+        or not _sm90(device)
     ):
         raise NotImplementedError("KDA projection overlap requires NVIDIA SM90")
     if hidden_states.ndim != 2 or packed_weight.ndim != 2 or f_b_weight.ndim != 2:

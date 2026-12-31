@@ -43,6 +43,9 @@ def build_compact_worklist_kernel(
     worklist_ptr,
     batch_size,
     BLOCK_M: tl.constexpr,
+    PRIORITIZE_LEADING_DECODE: tl.constexpr = False,
+    seqused_k_ptr=None,
+    COST_ORDER: tl.constexpr = False,
 ):
     """Materialize one AoS ``(bid, m_block)`` descriptor per Q tile."""
 
@@ -53,6 +56,38 @@ def build_compact_worklist_kernel(
         batch_size,
         BLOCK_M,
     )
+    if COST_ORDER and work_valid:
+        requests = tl.arange(0, 64)
+        valid = requests < batch_size
+        start = tl.load(cu_seqlens_q_ptr + requests, valid, other=0)
+        end = tl.load(cu_seqlens_q_ptr + requests + 1, valid, other=0)
+        q_len = end - start
+        k_len = tl.load(seqused_k_ptr + requests, valid, other=0)
+        own_q_len = tl.load(cu_seqlens_q_ptr + bid + 1) - tl.load(
+            cu_seqlens_q_ptr + bid
+        )
+        own_k_len = tl.load(seqused_k_ptr + bid)
+        visible = own_k_len - own_q_len + tl.minimum((m_block + 1) * BLOCK_M, own_q_len)
+        limit = visible - (requests >= bid).to(tl.int32)
+        earlier_tiles = tl.where(
+            limit >= k_len,
+            tl.cdiv(q_len, BLOCK_M),
+            tl.maximum((limit - (k_len - q_len)) // BLOCK_M, 0),
+        )
+        task_pid = tl.sum(tl.where(valid, earlier_tiles, 0), 0)
+    elif PRIORITIZE_LEADING_DECODE:
+        requests = tl.arange(0, 64)
+        valid = requests < batch_size
+        start = tl.load(cu_seqlens_q_ptr + requests, valid, other=0)
+        end = tl.load(cu_seqlens_q_ptr + requests + 1, valid, other=0)
+        q_len = end - start
+        first_prefill = tl.min(tl.where(valid & (q_len > 4), requests, batch_size), 0)
+        leading = tl.sum(((requests < first_prefill) & (q_len > 0)).to(tl.int32), 0)
+        tile_count = tl.num_programs(0)
+        offset = tl.minimum(tl.cdiv(leading, 32) * 32, tile_count)
+        task_pid = tl.where(
+            task_pid >= offset, task_pid - offset, task_pid + tile_count - offset
+        )
     descriptor_offset = task_pid * 2
     tl.store(worklist_ptr + descriptor_offset, tl.where(work_valid, bid, -1))
     tl.store(worklist_ptr + descriptor_offset + 1, tl.where(work_valid, m_block, 0))
@@ -320,7 +355,7 @@ def maybe_repack(
         params.block_size == 16
         and params.h_hk_ratio == 4
         and params.d == 256
-        and params.q_ptr.dtype == torch.bfloat16
+        and params.q_ptr.dtype in (torch.bfloat16, torch.float16)
         and max_seqlen_q >= 1024
         and total_q >= 8192
     ):

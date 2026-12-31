@@ -1957,9 +1957,10 @@ def _install() -> None:
 try:
     _install()
 except Exception:
-    # Under pytest assertion-rewrite, locating @triton.jit sources may fail
-    # (triggered by dynamically touching generic modules during collection); skipping wiring does not affect op routing
-    # (guaranteed by SpecOpRegistrar); direct-import wiring is covered by the runtime retry fallback.
+    # @triton.jit source lookup may fail in pytest assertion-rewrite mode
+    # (triggered by touching generic modules during collection); skipping the
+    # wiring does not affect op routing (SpecOpRegistrar), and direct-import
+    # wiring falls back to a runtime retry.
     pass
 __all__ = [
     "QWEN4_VENDOR_QSA_SOURCE",

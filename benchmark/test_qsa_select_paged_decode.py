@@ -98,6 +98,14 @@ except Exception as exc:
     _HAS_VLLM_QSA = False
     _VLLM_QSA_ERROR = f"{type(exc).__name__}: {exc}"
 
+if flaggems_vllm.vendor_name == "enflame":
+    vllm_qsa_select_paged_decode = None
+    _HAS_VLLM_QSA = False
+    _VLLM_QSA_ERROR = (
+        "the NVIDIA vLLM QSA baseline needs CUDA-only grid shapes and "
+        "native torch.ops._C.persistent_topk, unavailable on enflame GCU"
+    )
+
 
 @pytest.fixture
 def _scoped_ppu_device_capability():
@@ -209,7 +217,12 @@ class QsaSelectPagedDecodeBenchmark(base.Benchmark):
             q = _to_dtype(q, dtype)
             k_cache = _to_dtype(k_cache, dtype)
 
-        flat = torch.randperm(num_blocks, generator=g, device=device)
+        if flaggems_vllm.vendor_name == "enflame":
+            flat = torch.randperm(
+                num_blocks, generator=g, device=device, dtype=torch.int32
+            )
+        else:
+            flat = torch.randperm(num_blocks, generator=g, device=device)
         entry_ids = torch.arange(num_requests * MAX_PAGES, device=device)
         page_table = (
             flat[entry_ids % num_blocks].view(num_requests, MAX_PAGES).to(torch.int32)
@@ -240,7 +253,7 @@ class QsaSelectPagedDecodeBenchmark(base.Benchmark):
 
 @pytest.mark.qsa_select_paged_decode
 @pytest.mark.skipif(
-    not _HAS_VLLM_QSA,
+    not _HAS_VLLM_QSA and flaggems_vllm.vendor_name != "enflame",
     reason=f"requires the vendor vLLM baseline: {_VLLM_QSA_ERROR}".rstrip(": "),
 )
 @pytest.mark.skipif(
@@ -259,7 +272,7 @@ def test_qsa_select_paged_decode_perf_bf16(_scoped_ppu_device_capability):
 
 @pytest.mark.qsa_select_paged_decode
 @pytest.mark.skipif(
-    not _HAS_VLLM_QSA,
+    not _HAS_VLLM_QSA and flaggems_vllm.vendor_name != "enflame",
     reason=f"requires the vendor vLLM baseline: {_VLLM_QSA_ERROR}".rstrip(": "),
 )
 @pytest.mark.skipif(

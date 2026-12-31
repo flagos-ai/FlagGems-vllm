@@ -20,7 +20,10 @@ import triton.language as tl
 from flag_gems.runtime.backend._evas.ops.index_select import (
     index_select as _evas_index_select,
 )
-from flag_gems.runtime.backend._evas.utils.double_die import is_double_die_enabled
+from flag_gems.runtime.backend._evas.utils.double_die import (
+    is_double_die_enabled,
+    is_stream_capturing,
+)
 from flag_gems.runtime.backend._evas.utils.entry import libentry
 
 from flaggems_vllm.ops.FLA import chunk_gated_delta_rule_fwd as _generic_chunk_fwd
@@ -50,11 +53,26 @@ def _align_evas_qk_heads(q, k, v, dual):
 
 
 def chunk_gated_delta_rule_fwd(
-    q, k, v, g, beta, scale, initial_state, output_final_state, cu_seqlens=None
+    q,
+    k,
+    v,
+    g,
+    beta,
+    scale,
+    initial_state,
+    output_final_state,
+    cu_seqlens=None,
+    chunk_indices=None,
+    chunk_offsets=None,
 ):
     logger.debug("GEMS_EVAS CHUNK_GATED_DELTA_RULE_FWD")
     dual = bool(torch_device_fn.is_double_die_enabled())
     if dual and v.shape[2] < 2:
+        # The generic single-head path cannot accept precomputed metadata.
+        if cu_seqlens is not None and is_stream_capturing(q.device):
+            raise NotImplementedError(
+                "EVAS dual-die single-head varlen GDN cannot capture chunk metadata"
+            )
         # Retain the original public fallback for the private pipeline's
         # pre-existing single-head restriction, without changing die mode.
         return _generic_chunk_fwd(
@@ -62,7 +80,17 @@ def chunk_gated_delta_rule_fwd(
         )
     q, k = _align_evas_qk_heads(q, k, v, dual)
     return _evas_chunk_fwd(
-        q, k, v, g, beta, scale, initial_state, output_final_state, cu_seqlens
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale,
+        initial_state,
+        output_final_state,
+        cu_seqlens,
+        chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
     )
 
 
@@ -123,12 +151,19 @@ def _validate_inputs(
     Bk, Tk, Hk, Kk = k.shape
     Bv, Tv, H, V = v.shape
 
+    float_dtypes = (torch.float16, torch.bfloat16, torch.float32)
     tensors = {"k": k, "v": v, "beta": beta, "g": g}
     for name, tensor in tensors.items():
         if tensor.device != q.device:
             raise ValueError(f"{name} must be on the same device as q")
-        if tensor.dtype != q.dtype:
-            raise ValueError(f"{name} must have the same dtype as q")
+    if k.dtype != q.dtype:
+        raise ValueError("k must have the same dtype as q")
+    if v.dtype != q.dtype:
+        raise ValueError("v must have the same dtype as q")
+    if beta.dtype not in float_dtypes:
+        raise ValueError("beta must have a floating-point dtype")
+    if g.dtype not in float_dtypes:
+        raise ValueError("g must have a floating-point dtype")
 
     if (Bk, Tk, Hk, Kk) != (B, T, Hg, K):
         raise ValueError(
@@ -151,8 +186,8 @@ def _validate_inputs(
             raise TypeError("cu_seqlens must be a torch.Tensor")
         if cu_seqlens.ndim != 1:
             raise ValueError("cu_seqlens must be a 1D tensor")
-        if cu_seqlens.dtype != torch.long:
-            raise ValueError("cu_seqlens must have dtype torch.long")
+        if cu_seqlens.dtype not in (torch.int32, torch.long):
+            raise ValueError("cu_seqlens must have dtype torch.int32 or torch.long")
         if cu_seqlens.device != q.device:
             raise ValueError("cu_seqlens must be on the same device as q")
         if B != 1:
@@ -161,14 +196,38 @@ def _validate_inputs(
     if initial_state is not None:
         if initial_state.device != q.device:
             raise ValueError("initial_state must be on the same device as q")
-        if initial_state.dtype != q.dtype:
-            raise ValueError("initial_state must have the same dtype as q")
+        if initial_state.dtype not in (q.dtype, torch.float32):
+            raise ValueError(
+                "initial_state must have the same dtype as q or torch.float32"
+            )
         expected_n = B if cu_seqlens is None else cu_seqlens.numel() - 1
         expected_shape = (expected_n, H, K, V)
         if initial_state.shape != expected_shape:
             raise ValueError(
                 f"initial_state must have shape {expected_shape}, got {tuple(initial_state.shape)}"
             )
+
+
+def _write_core_attn_out(o: torch.Tensor, core_attn_out: torch.Tensor) -> torch.Tensor:
+    if core_attn_out.numel() < o.numel():
+        raise ValueError(
+            f"core_attn_out has {core_attn_out.numel()} elements, need at least {o.numel()}"
+        )
+    if core_attn_out.shape == o.shape:
+        core_attn_out.copy_(o)
+        return core_attn_out
+    if (
+        core_attn_out.ndim == 3
+        and o.ndim == 4
+        and o.shape[0] == 1
+        and core_attn_out.shape[1:] == o.shape[2:]
+    ):
+        dest = core_attn_out[: o.shape[1]]
+        dest.copy_(o[0])
+        return dest.unsqueeze(0)
+    destination = core_attn_out.reshape(-1)[: o.numel()].view_as(o)
+    destination.copy_(o)
+    return destination
 
 
 def _direct_contiguous(x: torch.Tensor) -> torch.Tensor:
@@ -223,6 +282,9 @@ def chunk_gated_delta_rule(
     head_first: bool = True,
     scale: float | None = None,
     use_qk_l2norm_in_kernel: bool = False,
+    chunk_indices: torch.Tensor | None = None,
+    chunk_offsets: torch.Tensor | None = None,
+    core_attn_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Public wrapper for the chunk gated delta rule forward operator.
 
@@ -231,6 +293,9 @@ def chunk_gated_delta_rule(
     - ``head_first=False``: q/k/v are ``[B, T, H, D]`` and beta/g are ``[B, T, H]``.
 
     q/k may use fewer heads than v when the q/k head count divides the v head count.
+    For varlen graph capture, supply both chunk_indices and chunk_offsets.
+    Refresh their contents when cu_seqlens changes before replay. The dual-die
+    single-head fallback supports varlen only outside graph capture.
     """
     logger.debug("GEMS_EVAS CHUNK_GATED_DELTA_RULE")
     if BT != 64:
@@ -252,6 +317,8 @@ def chunk_gated_delta_rule(
     if (
         initial_state is None
         and cu_seqlens is None
+        and g_seq.dtype == q_seq.dtype
+        and beta_seq.dtype == q_seq.dtype
         and T <= 128
         and K <= 128
         and V <= 128
@@ -284,6 +351,8 @@ def chunk_gated_delta_rule(
             )
             if head_first:
                 o = o.transpose(1, 2)
+            if core_attn_out is not None:
+                o = _write_core_attn_out(o, core_attn_out)
             return o, final_state
 
     if use_qk_l2norm_in_kernel:
@@ -300,8 +369,12 @@ def chunk_gated_delta_rule(
         initial_state=initial_state,
         output_final_state=output_final_state,
         cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
     )
 
     if head_first:
         o = o.transpose(1, 2)
+    if core_attn_out is not None:
+        o = _write_core_attn_out(o, core_attn_out)
     return o, final_state

@@ -5,7 +5,10 @@
 import math
 import sys
 from collections import Counter
+from importlib import metadata
+from importlib.util import find_spec
 from itertools import accumulate
+from pathlib import Path
 
 import torch
 
@@ -71,6 +74,9 @@ def case(
 
 def grid():
     return [
+        # The NVIDIA collector executes grid()[0] before checking row eligibility.
+        # This aligned, active projection also runs on the older Hopper compiler.
+        case("decode_qkv", 16, 32, [1024] * 3, 4),
         case("decode_one", 1, 8, [4096], 4),
         case("decode_one_add", 1, 8, [4096], 4, add=True),
         case(
@@ -85,7 +91,6 @@ def grid():
             x_fp32=True,
             padded=True,
         ),
-        case("decode_qkv", 16, 32, [1024] * 3, 4),
         case(
             "strided_tail",
             17,
@@ -159,12 +164,50 @@ def key_shape(binding):
     ]
 
 
-def unsupported_reason(binding, dtype):
+def _legacy_hopper_compiler():
+    # Some installations expose upstream Triton and FlagTree side by side.
+    # Check which distribution actually supplied the imported triton module.
+    if not torch.version.cuda:
+        return False
+    try:
+        dist = metadata.distribution("flagtree")
+        triton_spec = find_spec("triton")
+        return (
+            dist.version == "0.7.0"
+            and triton_spec is not None
+            and triton_spec.origin is not None
+            and Path(triton_spec.origin).resolve()
+            == dist.locate_file("triton/__init__.py").resolve()
+            and metadata.version("vllm").split("+")[0] == "0.32.0"
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() == (9, 0)
+        )
+    except metadata.PackageNotFoundError:
+        return False
+
+
+def unsupported_reason(binding, dtype, *, device_timing=True):
     if len(binding["widths"]) > 1 and binding["out_fp32"]:
         return (
             "Multi-slice vLLM do_expand_kernel casts each B pointer to the "
             "output pointer type. An FP32 output would read 16-bit weights "
             "with 32-bit addressing, beyond the allocation."
+        )
+    if device_timing and binding["distribution"] == "disabled":
+        return (
+            "no_lora_flag_cpu returns before device launch; use the host no-op timer."
+        )
+    # These grid rows take the partial K tile (BLOCK_K=32) in the stock
+    # vLLM expand kernel. Later FlagTree builds qualify the same inputs.
+    if (
+        binding["distribution"] != "disabled"
+        and binding["rank"] < 32
+        and _legacy_hopper_compiler()
+    ):
+        return (
+            "The vLLM 0.32 expand kernel with FlagTree 0.7.0 on Hopper failed "
+            "native qualification for these short-rank workloads (illegal access "
+            "or incorrect writeback)."
         )
     return None
 

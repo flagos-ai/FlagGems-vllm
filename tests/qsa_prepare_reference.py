@@ -28,6 +28,7 @@ reference and the performance denominator stay identical.
 
 from __future__ import annotations
 
+import importlib
 import os
 
 import torch
@@ -356,21 +357,85 @@ def build_ascend_baseline(vendor_io: bool = True):
     return qsa_prepare_ascend_composed
 
 
+# vLLM ships one copy of the fused kernel per compute backend: ROCm (Hygon)
+# builds carry theirs under ``qwen4_exp.amd``; every other build (NVIDIA,
+# MetaX, MThreads, T-Head) dispatches to the ``qwen4_exp.nvidia`` one.
+_VLLM_QSA_PREPARE_MODULES = {
+    "hygon": "vllm.models.qwen4_exp.amd.ops.qsa_prepare",
+}
+_VLLM_QSA_PREPARE_MODULE = "vllm.models.qwen4_exp.nvidia.ops.qsa_prepare"
+
+
+def vllm_qsa_prepare_module_name() -> str:
+    """The vLLM module that ships this backend's fused qsa_prepare kernel."""
+
+    return _VLLM_QSA_PREPARE_MODULES.get(
+        flaggems_vllm.vendor_name, _VLLM_QSA_PREPARE_MODULE
+    )
+
+
+def native_fp8_supported() -> bool:
+    """Whether this backend has native float8_e4m3fn support for the operator.
+
+    ``flaggems_vllm.SUPPORTED_FP8_DTYPE`` only says the Triton kernels can
+    cast and store the type (the MetaX port can), not that the chip supports
+    FP8 in hardware: MetaX C550 reports capability 8.0 while the MetaX vLLM
+    platform requires 8.9, so ``supports_fp8()`` is False there.  Ask vLLM's
+    platform for the hardware answer and let the float8 cases skip on chips
+    without it.
+    """
+
+    if not hasattr(torch, "float8_e4m3fn"):
+        return False
+    if flaggems_vllm.SUPPORTED_FP8_DTYPE != torch.float8_e4m3fn:
+        return False
+    try:
+        from vllm.platforms import current_platform
+    except Exception:  # noqa: BLE001 - no vLLM: keep the flaggems_vllm answer
+        return True
+    return bool(current_platform.supports_fp8())
+
+
+# Ascend 910B and older cannot run the vLLM-side baseline: at 16384 tokens the
+# composed pipeline's fused indexer norm+RoPE (``triton_qsa_rmsnorm_mrope``)
+# launches a 2-D grid (num_tokens, num_heads) = (16384, 4) = 65536, above the
+# 65535 ``coreDim`` limit of the Ascend runtime (Invalid_Argument EE1003). The
+# rest of the composition runs on the 910B once that call is replaced. Ascend
+# 910C (``Ascend910_93xx``) and newer (``Ascend950``) run the composition, so
+# only those keep the composed reference.
+_ASCEND_VLLM_BASELINE_PREFIXES = ("Ascend910_93", "Ascend910C", "Ascend950")
+
+
+def ascend_vllm_baseline_available() -> bool:
+    """Whether the Ascend vLLM-side composed baseline can run on this chip."""
+
+    try:
+        name = flaggems_vllm.runtime.torch_device_fn.get_device_name()
+    except Exception:  # noqa: BLE001 - unknown device: treat as unavailable
+        return False
+    return str(name or "").startswith(_ASCEND_VLLM_BASELINE_PREFIXES)
+
+
 def vendor_reference():
     """Platform-appropriate vendor reference, or ``None`` when unavailable.
 
-    CUDA builds compare against vLLM's native fused operator. Ascend builds
-    compare against the composed vendor pipeline. Other backends return ``None``
-    so the cross-check test can skip.
+    CUDA builds compare against vLLM's native fused operator -- the ``nvidia``
+    module elsewhere, the ``amd`` one on Hygon, matching the module vLLM
+    dispatches to on each backend. Ascend builds compare against the composed
+    vendor pipeline on 910C and newer; on Ascend 910B and older that pipeline
+    cannot run (``triton_qsa_rmsnorm_mrope`` launches a (16384, 4) grid that
+    exceeds the 65535 ``coreDim`` limit on the 16384-token case), so the
+    vLLM-side baseline counts as unavailable and the cross-check test skips.
+    Other backends return ``None`` so the cross-check test can skip.
     """
 
     if flaggems_vllm.vendor_name == "ascend":
+        if not ascend_vllm_baseline_available():
+            return None
         io = os.environ.get("QSA_ASCEND_BASELINE_IO", "vendor").strip().lower()
         return build_ascend_baseline(io != "torch")
     try:
-        from vllm.models.qwen4_exp.nvidia.ops.qsa_prepare import (
-            qsa_prepare as vllm_qsa_prepare,
-        )
+        module = importlib.import_module(vllm_qsa_prepare_module_name())
     except Exception:  # noqa: BLE001 - any import failure means "not available"
         return None
-    return vllm_qsa_prepare
+    return getattr(module, "qsa_prepare", None)

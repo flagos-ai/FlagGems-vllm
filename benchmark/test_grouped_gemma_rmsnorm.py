@@ -121,7 +121,7 @@ class GroupedGemmaRmsnormBenchmark(base.Benchmark):
         self.init_user_config()
         for dtype in self.to_bench_dtypes:
             metrics = []
-            native_skip_reason = None
+            native_misses = []
             for inputs in self.get_input_iter(dtype):
                 args, kwargs = self.unpack_to_args_kwargs(inputs)
                 metric = consts.BenchmarkMetrics(
@@ -145,10 +145,12 @@ class GroupedGemmaRmsnormBenchmark(base.Benchmark):
                 ):
                     metric.speedup = metric.latency_base / metric.latency
                 else:
-                    native_skip_reason = (
-                        native_skip_reason
-                        or self._native_error
-                        or "native speedup not requested"
+                    native_misses.append(
+                        {
+                            "shape": metric.shape_detail,
+                            "reason": self._native_error
+                            or "native speedup not requested",
+                        }
                     )
                 metrics.append(metric)
                 gc.collect()
@@ -163,8 +165,11 @@ class GroupedGemmaRmsnormBenchmark(base.Benchmark):
             print(result)
             data = asdict(result)
             # The weekly optest parser uses this field to exclude null ratios.
-            if native_skip_reason:
-                data["native_baseline_skip_reason"] = native_skip_reason
+            if native_misses:
+                data["native_baseline_misses"] = native_misses
+                data["native_baseline_skip_reason"] = "; ".join(
+                    dict.fromkeys(m["reason"] for m in native_misses)
+                )
             conftest.update_result(self.op_name, data)
             conftest.emit_record_logger(json.dumps(data))
 
@@ -246,9 +251,13 @@ class GroupedGemmaRmsnormBenchmark(base.Benchmark):
             "dtypes": len(self.to_bench_dtypes),
             "candidate_rows": len(bindings) * len(self.to_bench_dtypes),
         }
-        native = baseline.native(backend=flaggems_vllm.vendor_name)
-        unavailable = baseline.NATIVE_UNAVAILABLE_REASON
-        self._native_provenance = dict(baseline.NATIVE_PROVENANCE)
+        native = None
+        unavailable = "native timing disabled by --metrics"
+        self._native_provenance = {}
+        if "latency_base" in self.to_bench_metrics:
+            native = baseline.native(backend=flaggems_vllm.vendor_name)
+            unavailable = baseline.NATIVE_UNAVAILABLE_REASON
+            self._native_provenance = dict(baseline.NATIVE_PROVENANCE)
         if native is self.gems_op:
             native, unavailable = None, "native aliases the candidate callable"
         for binding in bindings:

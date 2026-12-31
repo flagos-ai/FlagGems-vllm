@@ -262,6 +262,32 @@ def _pack_lp_tile(
     SCORE64: tl.constexpr,
     SCORE16: tl.constexpr,
 ):
+    if ID_WORDS and SCORE16 and B >= 16:
+        # Keep wide 16-bit rows vectorized, including a partially valid tile.
+        # Source IDs use two int32 words per column.
+        if active:
+            if FULL_SRC:
+                ids = _lp_read_block(src_ids + 2 * offset, 2 * B)
+                raw = _lp_read_block(src_scores + offset, B)
+            else:
+                words = 2 * offset + tl.arange(0, 2 * B)
+                cols = offset + tl.arange(0, B)
+                ids = tl.load(src_ids + words, mask=words < 2 * S, other=0)
+                raw = tl.load(src_scores + cols, mask=cols < S, other=0)
+            if SCORE16 == 2:
+                # BF16 occupies the high half of an FP32 word, including -0.
+                score_bits = raw.to(tl.int32) << 16
+            else:
+                half = raw.to(tl.float16, bitcast=True)
+                score_bits = half.to(tl.float32).to(tl.int32, bitcast=True)
+            if not FULL_SRC:
+                score_bits = tl.where(cols < S, score_bits, -8388608)  # FP32 -inf
+        else:
+            ids = tl.full((2 * B,), 0, tl.int32)
+            score_bits = tl.full((B,), -8388608, tl.int32)
+        _lp_write_block(id_out, ids, 2 * B)
+        _lp_write_block(score_out, score_bits, B)
+        return
     copied = 0
     if S:
         if active:
@@ -953,10 +979,10 @@ def _pack_small_ragged(
 ):
     req = tl.program_id(0)
     count = 0
-    start = 0
+    start = tl.full((), 0, cu.dtype.element_ty)
     if req < local_reqs:
         start = tl.load(cu + req)
-        count = tl.minimum(K, tl.load(cu + req + 1) - start)
+        count = tl.minimum(K, tl.load(cu + req + 1) - start).to(tl.int32)
     for pos in range(count):
         src = start + pos
         row = req * K + pos
@@ -1000,6 +1026,7 @@ def _pack_logprobs_ascend(
     half_source_count=0,
     WHOLE_REQUEST: tl.constexpr = False,
     DENSE_ROWS: tl.constexpr = False,
+    FILL_UNUSED: tl.constexpr = True,
 ):
     if WHOLE_REQUEST:
         _pack_small_ragged(
@@ -1021,7 +1048,7 @@ def _pack_logprobs_ascend(
     req, pos, tile = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     row = req * K + pos
     active = False
-    src = 0
+    src = tl.full((), 0, cu.dtype.element_ty) if cu is not None else 0
     complete = False
     GROUP_HALF: tl.constexpr = (
         (SCORE16 == 1 or SCORE16 == 2) and C == 65 and S == 65 and K % 4 == 0
@@ -1040,6 +1067,11 @@ def _pack_logprobs_ascend(
                 complete = start % 4 == 0 and count == K
             else:
                 active = src < end
+    # Collective payloads require initialized padding. Preallocated kernel
+    # callers may instead own the unused rows and require them untouched.
+    if not FILL_UNUSED:
+        if not active:
+            return
     id_out = send_words + row * (2 * ids_pitch)
     score_out = send_scores + row * scores_pitch
     if S:
@@ -1167,11 +1199,11 @@ def _pack_logprobs_ascend(
                 tl.store(row_ids + C, rank)
             if S < C:
                 _fill_scores_packed64(send_scores, score_pairs, row * C + S, C - S)
-        if pos == 0:
+        if FILL_UNUSED and pos == 0:
             num_rows = 0
             if req < local_reqs:
                 begin = tl.load(cu + req)
-                num_rows = tl.minimum(K, tl.load(cu + req + 1) - begin)
+                num_rows = tl.minimum(K, tl.load(cu + req + 1) - begin).to(tl.int32)
             if num_rows < K:
                 holes = K - num_rows
                 first = req * K + num_rows
@@ -1230,13 +1262,13 @@ def _pack_logprobs_ascend(
                     _fill_lp_seeded(score_out + S, C - S, -8388608)
                     rank = tl.load(ranks + src).to(tl.int64)
                     tl.store(send_ids + row * ids_pitch + C, rank)
-                if pos == 0:
+                if FILL_UNUSED and pos == 0:
                     num_rows = 0
                     if ranks is not None:
                         if req < local_reqs:
                             begin = tl.load(cu + req)
                             end = tl.load(cu + req + 1)
-                            num_rows = tl.minimum(K, end - begin)
+                            num_rows = tl.minimum(K, end - begin).to(tl.int32)
                     holes = K - num_rows
                     if holes:
                         first = req * K + num_rows
@@ -1442,6 +1474,90 @@ def _dense_wide_rows(offsets, cap, local_reqs, k):
     )
 
 
+def _launch_pack_logprobs(
+    send_ids,
+    send_scores,
+    ids,
+    scores,
+    ranks,
+    cu,
+    local_reqs,
+    k,
+    c,
+    *,
+    offsets=None,
+    fill_unused=True,
+):
+    """Pack into existing buffers with their actual row strides."""
+    cap = send_ids.shape[0] // k if fill_unused else local_reqs
+    src_cols = min(ids.shape[1], c) if ids is not None else 0
+    # Omit the source operands so Triton specializes the zero-width fill.
+    if not src_cols:
+        ids = scores = None
+    id_words = ids is not None and ids.dtype == torch.int64
+    if id_words:
+        ids = ids.view(torch.int32)
+    score64 = scores is not None and scores.dtype == torch.float64
+    score16 = 0
+    score32 = scores is not None and scores.dtype == torch.float32
+    if scores is not None:
+        if score64 or score32:
+            scores = scores.view(torch.int32)
+        elif scores.dtype in (torch.float16, torch.bfloat16):
+            score16 = 1 if scores.dtype == torch.float16 else 2
+            scores = scores.view(torch.int16)
+    tile = min(1024, 1 << (c.bit_length() - 1))
+    score_words = send_scores.view(torch.int32)
+    score_pairs, half_words, half_count = None, None, 0
+    if ranks is not None and id_words and (score32 or score16):
+        score_pairs, half_words, half_count = _packed_lp_views(
+            score_words, send_ids.stride(0), scores, c, src_cols, k, score16
+        )
+    whole_request = (
+        fill_unused
+        and not score16
+        and _lp_pack_whole_request(ids, score_pairs, c, src_cols, k)
+    )
+    grid = (cap,) if whole_request else (cap, k, max(1, c // tile))
+    _pack_logprobs_ascend[grid](
+        send_ids,
+        send_ids.view(torch.int32),
+        send_ids.stride(0),
+        score_words,
+        send_scores.stride(0),
+        ids,
+        ids.stride(0) if ids is not None else 0,
+        scores,
+        scores.stride(0) if scores is not None else 0,
+        ranks,
+        cu,
+        local_reqs,
+        K=k,
+        C=c,
+        S=src_cols,
+        TILE=tile,
+        ID_WORDS=id_words,
+        SCORE64=score64,
+        SCORE16=score16,
+        score_pairs=score_pairs,
+        half_source_words=half_words,
+        half_source_count=half_count,
+        WHOLE_REQUEST=whole_request,
+        FILL_UNUSED=fill_unused,
+        DENSE_ROWS=(
+            ranks is not None
+            and c == src_cols == tile + 1
+            and 64 <= tile <= 256
+            and id_words
+            and score32
+            and offsets is not None
+            and _dense_wide_rows(offsets, cap, local_reqs, k)
+        ),
+        num_warps=1,
+        num_stages=2 if c == src_cols == 1025 and id_words and score32 else 1,
+    )
+
+
 def _gather_logprobs(
     lp, metadata, global_batch, local_batch, logprobs_dims, device, all_gather
 ) -> LogprobsTensors:
@@ -1460,69 +1576,17 @@ def _gather_logprobs(
                 lp.logprobs,
                 lp.selected_token_ranks,
             )
-        src_cols = min(ids.shape[1], c) if ids is not None else 0
-        # Omit the source operands so Triton specializes the zero-width fill.
-        if not src_cols:
-            ids = scores = None
-        id_words = ids is not None and ids.dtype == torch.int64
-        if id_words:
-            ids = ids.view(torch.int32)
-        score64 = scores is not None and scores.dtype == torch.float64
-        score16 = 0
-        score32 = scores is not None and scores.dtype == torch.float32
-        if scores is not None:
-            if score64 or score32:
-                scores = scores.view(torch.int32)
-            elif scores.dtype in (torch.float16, torch.bfloat16):
-                score16 = 1 if scores.dtype == torch.float16 else 2
-                scores = scores.view(torch.int16)
-        tile = min(1024, 1 << (c.bit_length() - 1))
-        score_words = send_scores.view(torch.int32)
-        score_pairs, half_words, half_count = None, None, 0
-        if ranks is not None and id_words and (score32 or score16):
-            score_pairs, half_words, half_count = _packed_lp_views(
-                score_words, send_ids.stride(0), scores, c, src_cols, k, score16
-            )
-        whole_request = not score16 and _lp_pack_whole_request(
-            ids, score_pairs, c, src_cols, k
-        )
-        grid = (cap,) if whole_request else (cap, k, max(1, c // tile))
-        _pack_logprobs_ascend[grid](
+        _launch_pack_logprobs(
             send_ids,
-            send_ids.view(torch.int32),
-            send_ids.stride(0),
-            score_words,
-            send_scores.stride(0),
+            send_scores,
             ids,
-            ids.stride(0) if ids is not None else 0,
             scores,
-            scores.stride(0) if scores is not None else 0,
             ranks,
             local_batch.cu_num_logits if lp is not None else None,
             metadata.num_local_reqs,
-            K=k,
-            C=c,
-            S=src_cols,
-            TILE=tile,
-            ID_WORDS=id_words,
-            SCORE64=score64,
-            SCORE16=score16,
-            score_pairs=score_pairs,
-            half_source_words=half_words,
-            half_source_count=half_count,
-            WHOLE_REQUEST=whole_request,
-            DENSE_ROWS=(
-                ranks is not None
-                and c == src_cols == tile + 1
-                and 64 <= tile <= 256
-                and id_words
-                and score32
-                and _dense_wide_rows(
-                    local_batch.cu_num_logits_np, cap, metadata.num_local_reqs, k
-                )
-            ),
-            num_warps=1,
-            num_stages=2 if c == src_cols == 1025 and id_words and score32 else 1,
+            k,
+            c,
+            offsets=getattr(local_batch, "cu_num_logits_np", None),
         )
     gathered_ids = all_gather(send_ids, dim=0)
     gathered_scores = all_gather(send_scores, dim=0)
@@ -1608,6 +1672,214 @@ def _sampler_pairs(tokens, source_cols):
         return None
     flat = tokens.view(-1)
     return flat.narrow(0, 0, flat.numel() // 2 * 2).view(torch.int64)
+
+
+_HAS_LAYOUT = False
+
+
+class _ShardKernel(triton.KernelInterface):
+    """Map the common logical grid to Ascend's per-request launchers."""
+
+    def __init__(self, launch):
+        self.fn = launch
+
+    @property
+    def jit_function(self):
+        return self
+
+    def run(self, *args, grid, warmup=False, num_warps=1, num_stages=1, **kwargs):
+        # Let Python bind arguments and defaults on the launcher.
+        return self.fn(*args, _grid=grid, **kwargs)
+
+
+def _has_shard_work(meta):
+    """Validate the logical grid before Ascend chooses its physical tiles."""
+    grid = meta.pop("_grid")
+    n = meta["NUM_REQS"]
+    if not n:
+        return False
+    if meta["USE_LAYOUT"]:
+        raise ValueError("Ascend does not support the CUDA layout path")
+    dims = (triton.cdiv(n, meta["BLOCK_ROWS"]),)
+    if "num_logprob_cols" in meta:
+        dims += (meta["max_num_logits_per_req"],)
+    if tuple(grid(meta) if callable(grid) else grid) != dims:
+        raise ValueError(f"Expected a full batch shard grid of {dims}")
+    return True
+
+
+def _row_view(tensor, stride, cols):
+    if tensor.stride(0) == stride and tensor.shape[1] == cols:
+        return tensor
+    return tensor.as_strided((tensor.shape[0], cols), (stride, 1))
+
+
+@_ShardKernel
+def _pack_sampler_output_kernel(
+    packed_ptr,
+    packed_stride,
+    sampled_token_ids_ptr,
+    sampled_token_ids_stride,
+    num_sampled_ptr,
+    num_rejected_ptr,
+    num_nans_ptr,
+    local_cu_num_logits_ptr,
+    max_num_logits_per_req,
+    num_src_cols,
+    BLOCK_SIZE,
+    NUM_REQS,
+    BLOCK_ROWS=1,
+    WARPS=1,
+    USE_LAYOUT=False,
+    *,
+    _grid,
+):
+    if not _has_shard_work(locals()):
+        return
+    width = min(num_src_cols, max_num_logits_per_req)
+    tokens = sampled_token_ids_ptr if width else None
+    words = tokens is not None and tokens.dtype == torch.int64
+    pairs = None
+    if words:
+        tokens = tokens.view(torch.int32)
+    elif num_nans_ptr is None and sampled_token_ids_stride == width:
+        pairs = _sampler_pairs(tokens, width)
+    _pack_sampler_output_ascend[(NUM_REQS,)](
+        packed_ptr,
+        packed_ptr.view(torch.int32),
+        tokens,
+        sampled_token_ids_stride * (2 if words else 1),
+        num_sampled_ptr,
+        num_rejected_ptr,
+        num_nans_ptr,
+        local_cu_num_logits_ptr,
+        NUM_REQS,
+        width,
+        WORD_COPY=words,
+        K=max_num_logits_per_req,
+        WIDTH=packed_stride,
+        token_pairs=pairs,
+        num_warps=1,
+        num_stages=1,
+    )
+
+
+@_ShardKernel
+def _unpack_gathered_output_kernel(
+    gathered_ptr,
+    gathered_stride,
+    gathered_src_indices_ptr,
+    sampled_token_ids_ptr,
+    num_sampled_ptr,
+    num_rejected_ptr,
+    num_nans_ptr,
+    max_num_logits_per_req,
+    BLOCK_SIZE,
+    NUM_REQS,
+    BLOCK_ROWS=1,
+    WARPS=1,
+    USE_LAYOUT=False,
+    *,
+    _grid,
+):
+    if not _has_shard_work(locals()):
+        return
+    _unpack_sampler_ascend[(NUM_REQS,)](
+        gathered_ptr,
+        gathered_ptr.view(torch.int32),
+        gathered_stride,
+        gathered_src_indices_ptr,
+        sampled_token_ids_ptr.view(torch.int32),
+        num_sampled_ptr,
+        num_rejected_ptr,
+        num_nans_ptr,
+        K=max_num_logits_per_req,
+        num_warps=1,
+        num_stages=1,
+    )
+
+
+@_ShardKernel
+def _pack_logprobs_kernel(
+    send_ids_ptr,
+    send_ids_stride,
+    send_logprobs_ptr,
+    send_logprobs_stride,
+    src_ids_ptr,
+    src_ids_stride,
+    src_logprobs_ptr,
+    src_logprobs_stride,
+    selected_token_ranks_ptr,
+    local_cu_num_logits_ptr,
+    max_num_logits_per_req,
+    num_logprob_cols,
+    num_src_cols,
+    BLOCK_SIZE,
+    NUM_REQS,
+    BLOCK_ROWS=1,
+    WARPS=1,
+    USE_LAYOUT=False,
+    PACK_RANK=False,
+    *,
+    _grid,
+):
+    if not _has_shard_work(locals()):
+        return
+    _launch_pack_logprobs(
+        _row_view(send_ids_ptr, send_ids_stride, num_logprob_cols + 1),
+        _row_view(send_logprobs_ptr, send_logprobs_stride, num_logprob_cols),
+        _row_view(src_ids_ptr, src_ids_stride, num_src_cols),
+        _row_view(src_logprobs_ptr, src_logprobs_stride, num_src_cols),
+        selected_token_ranks_ptr,
+        local_cu_num_logits_ptr,
+        NUM_REQS,
+        max_num_logits_per_req,
+        num_logprob_cols,
+        fill_unused=False,
+    )
+
+
+@_ShardKernel
+def _unpack_logprobs_kernel(
+    gathered_ids_ptr,
+    gathered_ids_stride,
+    gathered_logprobs_ptr,
+    gathered_logprobs_stride,
+    gathered_src_indices_ptr,
+    cu_num_logits_ptr,
+    logprob_token_ids_ptr,
+    logprobs_ptr,
+    selected_token_ranks_ptr,
+    max_num_logits_per_req,
+    num_logprob_cols,
+    BLOCK_SIZE,
+    NUM_REQS,
+    BLOCK_ROWS=1,
+    WARPS=1,
+    USE_LAYOUT=False,
+    *,
+    _grid,
+):
+    if not _has_shard_work(locals()):
+        return
+    if not logprob_token_ids_ptr.numel():
+        return
+    _unpack_logprobs_ascend[(NUM_REQS, max_num_logits_per_req)](
+        gathered_ids_ptr,
+        gathered_ids_ptr.view(torch.int32),
+        gathered_ids_stride,
+        gathered_logprobs_ptr.view(torch.int32),
+        gathered_logprobs_stride,
+        gathered_src_indices_ptr,
+        cu_num_logits_ptr,
+        logprob_token_ids_ptr.view(torch.int32),
+        logprobs_ptr.view(torch.int32),
+        selected_token_ranks_ptr,
+        max_num_logits_per_req,
+        num_logprob_cols,
+        num_warps=1,
+        num_stages=1,
+    )
 
 
 def gather_sampler_output(

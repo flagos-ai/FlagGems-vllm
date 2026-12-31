@@ -264,6 +264,8 @@ def test_metax_fp32_document_isolation():
     assert not torch.equal(first[17:], second[17:])
 
 
+# Only the routing tests below inspect the MetaX policy and launcher directly.
+# Numerical checks exercise the public flash_attn_varlen_func entry point.
 @pytest.mark.parametrize(
     "head_size,length,self_attention,expected",
     [
@@ -280,7 +282,7 @@ def test_metax_fp32_document_isolation():
     ],
 )
 def test_metax_fp32_context_policy(head_size, length, self_attention, expected):
-    from flaggems_vllm.runtime.backend._metax.heuristics_config_utils import (
+    from flaggems_vllm.runtime.backend._metax.heuristics_config_utils import (  # noqa: flaggems_vllm_dispatch
         select_fp32_varlen_config,
     )
 
@@ -300,7 +302,9 @@ def test_metax_fp32_context_policy(head_size, length, self_attention, expected):
 @pytest.mark.parametrize("lengths", [[127], [128], [129], [1024], [4096], [2, 17, 129]])
 @pytest.mark.parametrize("heads", [1, 16])
 def test_metax_fp32_selected_context_path(monkeypatch, lengths, heads):
-    from flaggems_vllm.runtime.backend._metax.ops.flash_attention import direct
+    from flaggems_vllm.runtime.backend._metax.ops.flash_attention import (  # noqa: flaggems_vllm_dispatch
+        direct,
+    )
 
     seen = []
     original = direct.flash_varlen_fwd_kernel
@@ -337,7 +341,7 @@ def test_metax_fp32_selected_context_path(monkeypatch, lengths, heads):
 
 @pytest.mark.parametrize("default", ["mha_block_16", "mha_block_32", "mha_block_64"])
 def test_metax_fp32_long_preserves_other_native_profiles(default):
-    from flaggems_vllm.runtime.backend._metax.heuristics_config_utils import (
+    from flaggems_vllm.runtime.backend._metax.heuristics_config_utils import (  # noqa: flaggems_vllm_dispatch
         select_fp32_varlen_config,
     )
 
@@ -355,7 +359,9 @@ def test_metax_fp32_long_preserves_other_native_profiles(default):
 def test_metax_fp32_launcher_rejects_paged(monkeypatch, total_q):
     from types import SimpleNamespace
 
-    from flaggems_vllm.runtime.backend._metax.ops.flash_attention import launcher
+    from flaggems_vllm.runtime.backend._metax.ops.flash_attention import (  # noqa: flaggems_vllm_dispatch
+        launcher,
+    )
 
     params = SimpleNamespace(
         q_ptr=torch.empty(0, dtype=torch.float32),
@@ -378,7 +384,7 @@ def test_metax_fp32_launcher_rejects_paged(monkeypatch, total_q):
 def test_metax_fp32_merge_preserves_half_dispatch(monkeypatch, route):
     from types import SimpleNamespace
 
-    from flaggems_vllm.runtime.backend._metax.ops.flash_attention import (
+    from flaggems_vllm.runtime.backend._metax.ops.flash_attention import (  # noqa: flaggems_vllm_dispatch
         contiguous_splitkv,
         launcher,
         single_prefill,

@@ -12,17 +12,14 @@
 
 Two implementations share this module:
 
-1. **Hardware-sort path (default on 910B, needs TLE)** — ``_softplus_sqrt_score_kernel``
-   materialises ``sqrt(softplus(x)) [+ bias]`` into an fp32 scratch buffer with
-   one wide vector pass, then ``_tle_sort_topk_kernel`` hands each row to the
-   Ascend sort engine (``tle.dsa`` ``sort_1d_pack``/``unpack_sort``).  The sort
-   engine returns the exact top-k values and indices, so the baseline's
-   per-rank max/mask/index-recovery reductions disappear entirely.  On 910B
-   (bf16, 256 experts, topk=6) this is ~4-6x faster than the reduction kernel
-   for 1024-4096 tokens and 1.1-1.3x faster than vllm-ascend's CANN
-   ``moe_gating_top_k_hash`` kernel for 128-4096 tokens.  It is also the only
-   path that compiles for the common shapes on the current BiShengHIR
-   toolchain.
+1. **Hardware-sort path (default on 910B, needs TLE)** — ``_tle_sort_topk_kernel``
+   computes ``sqrt(softplus(x)) [+ bias]`` in UB and hands each row directly to
+   the Ascend sort engine (``tle.dsa`` ``sort_1d_pack``/``unpack_sort``) without
+   materialising an intermediate HBM score buffer.  Per-block results are
+   collected into ``[BLOCK_M, BLOCK_K]`` tiles so renormalization and the three
+   output stores run as batched vector ops instead of per-row scalar reductions
+   and tiny stores.  ``_tle_sort_path`` sizes ``BLOCK_M`` to keep small token
+   batches spread across vector cores.
 
 2. **Reduction fallback** — the original fused persistent-tiled kernel.  Each
    program owns ``BLOCK_M`` rows: one wide ``tl.load`` plus vector softplus/
@@ -331,52 +328,12 @@ def _hash_kernel(
     tl.store(token_expert_indices_ptr + out_base + k_offsets, tei, mask=kmask)
 
 
-@triton.jit
-def _softplus_sqrt_score_kernel(
-    gating_ptr,
-    e_score_correction_bias_ptr,
-    score_ptr,
-    num_tokens,
-    num_experts: tl.constexpr,
-    BLOCK_E: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
-):
-    """Materialise ``sqrt(softplus(x)) [+ bias]`` as fp32 scores.
-
-    The score buffer is row-padded to ``BLOCK_E`` experts so that the sort
-    kernel can treat every row as a contiguous power-of-two segment.  Padding
-    experts are filled with ``-inf`` so they can never win a rank.
-    """
-    pid = tl.program_id(0)
-    rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
-    eo = tl.arange(0, BLOCK_E)
-    rm = rows < num_tokens
-    em = eo < num_experts
-    mask = rm[:, None] & em[None, :]
-
-    x = tl.load(
-        gating_ptr + rows[:, None] * num_experts + eo[None, :],
-        mask=mask,
-        other=0.0,
-    ).to(tl.float32)
-    x = tl.where(x > 20.0, x, tl.log(1.0 + tl.exp(x)))
-    s = tl.sqrt(x)
-    if HAS_BIAS:
-        bias = tl.load(eo + e_score_correction_bias_ptr, mask=em, other=0.0).to(
-            tl.float32
-        )
-        s = s + bias[None, :]
-    s = tl.where(em[None, :], s, -float("inf"))
-    tl.store(score_ptr + rows[:, None] * BLOCK_E + eo[None, :], s, mask=rm[:, None])
-
-
 if HAS_TLE:
 
     @triton.jit
     def _tle_sort_topk_kernel(
+        gating_ptr,
         e_score_correction_bias_ptr,
-        score_ptr,
         topk_weights_ptr,
         topk_indices_ptr,
         token_expert_indices_ptr,
@@ -391,26 +348,18 @@ if HAS_TLE:
         HAS_BIAS: tl.constexpr,
         renormalize: tl.constexpr,
     ):
-        """Per-row hardware sort (``tle.dsa`` sort engine) + weight assembly.
+        """Fused softplus/sqrt score + per-row hardware sort + batched store.
 
-        Each program owns ``BLOCK_M`` rows: one contiguous DMA copy brings the
-        tile from HBM into UB, then every row is sorted by ``sort_1d_pack`` and
-        decoded by ``unpack_sort``.  ``tl.static_range`` keeps the per-row
-        sub-view offsets constexpr while still sharing the tile copy.
-
-        The bias only shifts the ranking, so the routed weight is recovered
-        from the *unbiased* logit as ``value - bias[winner]``.  ``value`` is
-        the exact fp32 score carried by the proposal and the bias of the
-        selected experts is gathered from the UB-resident bias vector, so the
-        packed proposal layout stays intact and no second score buffer is
-        needed.
+        Scores are materialised directly in UB (no HBM scratch round-trip).
+        Winner weights/indices are collected into ``[BLOCK_M, BLOCK_K]`` tiles
+        so the sum, scale and three output stores run once per row block.
         """
         pid = tl.program_id(0)
         kk = tl.arange(0, BLOCK_K)
         kmask = kk < topk
-        tile = tl.arange(0, BLOCK_M * BLOCK_E)
+        eo = tl.arange(0, BLOCK_E)
+        emask = eo < num_experts
 
-        # BASE sort path scratch: 4 * segment length floats.
         tmp = tl.zeros([BLOCK_E * 4], dtype=tl.float32)
         buf_ub = tle.dsa.alloc(
             [BLOCK_M * BLOCK_E], dtype=tl.float32, mem_addr_space=tle.dsa.ascend.UB
@@ -421,22 +370,34 @@ if HAS_TLE:
         dval = tl.zeros([BLOCK_K], dtype=tl.float32)
         didx = tl.zeros([BLOCK_K], dtype=tl.int32)
         if HAS_BIAS:
-            # Bias is tiny ([E]) and reused by every row: keep it in UB and
-            # gather from there instead of issuing a scattered HBM load per
-            # selected expert.
             bias_vec = tl.load(
-                e_score_correction_bias_ptr + tl.arange(0, BLOCK_E),
-                mask=tl.arange(0, BLOCK_E) < num_experts,
-                other=0.0,
+                e_score_correction_bias_ptr + eo, mask=emask, other=0.0
             ).to(tl.float32)
 
         num_blocks = tl.cdiv(num_tokens, BLOCK_M)
         for blk in range(pid, num_blocks, NUM_CORES):
             row0 = blk * BLOCK_M
-            tle.dsa.copy(score_ptr + row0 * BLOCK_E + tile, buf_ub, [BLOCK_M * BLOCK_E])
-            # static_range keeps the sub-view offsets constexpr (required by
-            # tle.dsa.subview) while the single tile copy above is amortised
-            # over all BLOCK_M rows.
+            rows = row0 + tl.arange(0, BLOCK_M)
+            rm = rows < num_tokens
+            mask = rm[:, None] & emask[None, :]
+            x = tl.load(
+                gating_ptr + rows[:, None] * num_experts + eo[None, :],
+                mask=mask,
+                other=0.0,
+            ).to(tl.float32)
+            x = tl.where(x > 20.0, x, tl.log(1.0 + tl.exp(x)))
+            s = tl.sqrt(x)
+            if HAS_BIAS:
+                s = s + bias_vec[None, :]
+            s = tl.where(emask[None, :], s, -float("inf"))
+            tle.dsa.to_buffer(
+                tl.reshape(s, [BLOCK_M * BLOCK_E]), tle.dsa.ascend.UB, buf_ub
+            )
+            dval = tl.zeros([BLOCK_K], dtype=tl.float32)
+            didx = tl.zeros([BLOCK_K], dtype=tl.int32)
+            w_all = tl.zeros([BLOCK_M, BLOCK_K], dtype=tl.float32)
+            i_all = tl.zeros([BLOCK_M, BLOCK_K], dtype=tl.int32)
+            m_offsets = tl.arange(0, BLOCK_M)
             for r in tl.static_range(BLOCK_M):
                 row = row0 + r
                 if row < num_tokens:
@@ -459,29 +420,30 @@ if HAS_TLE:
                     )
 
                     if HAS_BIAS:
-                        # The proposal value is the exact biased score and the
-                        # bias only shifted the ranking, so the routed weight
-                        # is the unbiased score: value - bias[winner].  This
-                        # avoids re-running softplus/sqrt per selected expert.
                         bg = tl.gather(bias_vec, didx, 0)
                         w = dval - bg
                     else:
                         w = dval
 
-                    if renormalize:
-                        wsum = tl.sum(tl.where(kmask, w, 0.0))
-                        scale = routed_scaling_factor / tl.where(wsum > 0.0, wsum, 1.0)
-                    else:
-                        scale = routed_scaling_factor
+                    sel = m_offsets == r
+                    w_all = tl.where(sel[:, None], w[None, :], w_all)
+                    i_all = tl.where(sel[:, None], didx[None, :], i_all)
 
-                    out = row * topk + kk
-                    tl.store(topk_weights_ptr + out, w * scale, mask=kmask)
-                    tl.store(topk_indices_ptr + out, didx, mask=kmask)
-                    tl.store(
-                        token_expert_indices_ptr + out,
-                        (row * topk + kk).to(tl.int32),
-                        mask=kmask,
-                    )
+            row_mask = row0 + m_offsets < num_tokens
+            km2 = kmask[None, :]
+            w_all = tl.where(km2, w_all, 0.0)
+            if renormalize:
+                wsum = tl.sum(w_all, axis=1)
+                scale = routed_scaling_factor / tl.where(wsum > 0.0, wsum, 1.0)
+            else:
+                scale = tl.full([BLOCK_M], routed_scaling_factor, tl.float32)
+            w_all = w_all * scale[:, None]
+
+            out2 = (row0 + m_offsets)[:, None] * topk + kk[None, :]
+            omask = row_mask[:, None] & km2
+            tl.store(topk_weights_ptr + out2, w_all, mask=omask)
+            tl.store(topk_indices_ptr + out2, i_all, mask=omask)
+            tl.store(token_expert_indices_ptr + out2, out2.to(tl.int32), mask=omask)
 
 else:
     _tle_sort_topk_kernel = None
@@ -607,45 +569,30 @@ def _tle_sort_path(
     routed_scaling_factor,
     correction_bias,
 ):
-    """Two-stage softplus/sqrt + hardware-sort path (see the kernel docs)."""
+    """Fused softplus/sqrt + hardware-sort single-kernel path."""
     num_tokens, num_experts = gating_output.shape
     topk = topk_weights.shape[1]
 
     block_e = _next_pow2(num_experts) if num_experts > 1 else 1
     block_k = _next_pow2(topk) if topk > 1 else 1
     max_rows = max(1, _TLE_SORT_TILE_ELEMS // block_e)
-    sort_rows = min(_TLE_SORT_ROWS, max_rows)
-    score_rows = min(32, max_rows)
     num_cores = _get_vector_core_num()
-
-    # Row-pad the score buffer so the sort kernel's tile DMA never reads past
-    # the last token.  Padding rows are written by the score kernel with
-    # ``-inf`` and skipped by the sort kernel.
-    n_pad = _cdiv(num_tokens, sort_rows) * sort_rows
-    scores = torch.empty(
-        (n_pad, block_e), dtype=torch.float32, device=gating_output.device
+    # Small batches need narrow tiles so each row gets its own vector core
+    # instead of being serially sorted inside one program.
+    sort_rows = min(
+        _TLE_SORT_ROWS,
+        max_rows,
+        max(1, _next_pow2(_cdiv(num_tokens, num_cores))),
     )
+
     has_bias = correction_bias is not None
     bias_arg = correction_bias if has_bias else gating_output
-
-    _softplus_sqrt_score_kernel[(_cdiv(num_tokens, score_rows),)](
-        gating_output,
-        bias_arg,
-        scores,
-        num_tokens,
-        num_experts=num_experts,
-        BLOCK_E=block_e,
-        BLOCK_M=score_rows,
-        HAS_BIAS=has_bias,
-        num_warps=1,
-        num_stages=1,
-    )
 
     num_blocks = _cdiv(num_tokens, sort_rows)
     grid = (min(num_cores, num_blocks),)
     _tle_sort_topk_kernel[grid](
+        gating_output,
         bias_arg,
-        scores,
         topk_weights,
         topk_indices,
         token_expert_indices,
@@ -698,13 +645,13 @@ def topk_softplus_sqrt(
         tid2eid: Hash table mapping tokens to expert indices
         use_ascend_tle: If True (and the Ascend TLE kernel is available),
             force the original per-token TLE kernel for the non-hash path.
-            The default path is the faster two-stage hardware-sort
-            implementation, which shares the same TLE dependency. Ignored for
+            The default path is the fused hardware-sort implementation,
+            which shares the same TLE dependency. Ignored for
             the hash-mode path, which always uses `_hash_kernel`. Has no
             effect if `triton.experimental.tle` is not importable (falls back
             to the tiled kernel, e.g. on non-Ascend backends).
     """
-    logger.debug("GEMS TOPK_SOFTPLUS_SQRT")
+    logger.debug("GEMS_ASCEND TOPK_SOFTPLUS_SQRT")
     num_tokens, num_experts = gating_output.shape
     topk = topk_weights.shape[1]
 

@@ -83,6 +83,7 @@ def _fused_deepseek_v4_kv_rope_insert_kernel(
         PRESERVE_ZERO=False,
         FUSE_ODD_SINE=True,
         DIVIDE_ABSMAX=False,
+        INLINE_MXFP8_SCALE=False,
     )
 
 
@@ -100,6 +101,7 @@ def fused_deepseek_v4_kv_rope_insert(
 
     The MUSA backend tunes tokens per program and warp count together.
     All four cache formats share the vendor writer's explicit RoPE order.
+    MXFP8 stores scales at the end of each page.
     Live slots must be unique and in range; their positions must be valid.
     """
     logger.debug("GEMS_MTHREADS FUSED_DEEPSEEK_V4_KV_ROPE_INSERT")

@@ -9,7 +9,6 @@ from flaggems_vllm.runtime.backend._metax.ops.flash_attention.common import (
     tn_compile_scenario,
 )
 from flaggems_vllm.runtime.backend._metax.ops.flash_attention.single_prefill import (
-    _pv_layout_jit,
     _scaled_online_softmax_t,
     _scatter_decode,
     _single_prefill_gather,
@@ -19,7 +18,7 @@ from flaggems_vllm.utils import libentry
 
 
 @libentry()
-@_pv_layout_jit(do_not_specialize=["total_q", "host_q_len", "host_k_len"])
+@triton.jit(do_not_specialize=["total_q", "host_q_len", "host_k_len"])
 def flash_varlen_fwd_d256_tn_contiguous_splitkv_kernel(
     DESC,
     q_ptr,
@@ -311,14 +310,16 @@ def _select_contiguous_splitkv(
 
 
 @triton.jit
-def _copy_selected_decode_q(Q, DQ, CU, DESC, QR: tl.constexpr, QH: tl.constexpr):
+def _copy_selected_decode_q(
+    Q, DQ, CU, DESC, QR: tl.constexpr, QH: tl.constexpr, HEADS: tl.constexpr = 8
+):
     b = tl.program_id(0)
     start = tl.load(CU + b)
     end = tl.load(CU + b + 1)
-    x = tl.arange(0, 2048)
+    x = tl.arange(0, HEADS * 256)
     valid = (tl.load(DESC) >= 0) & (end - start == 1)
     values = tl.load(Q + start * QR + x // 256 * QH + x % 256, valid, other=0.0)
-    tl.store(DQ + b * 2048 + x, values)
+    tl.store(DQ + b * HEADS * 256 + x, values)
 
 
 @triton.jit
@@ -335,6 +336,7 @@ def _merge_selected_splitkv(
     TOTAL,
     OR,
     OH,
+    HEADS: tl.constexpr = 8,
 ):
     r = tl.program_id(0)
     h = tl.program_id(1)
@@ -347,14 +349,18 @@ def _merge_selected_splitkv(
         return
     ss = tl.arange(0, SS)
     dd = tl.arange(0, 256)
-    ls = tl.load(LP + ss * 8 * QR + h * QR + r, ss < S, other=float("-inf"))
+    ls = tl.load(LP + ss * HEADS * QR + h * QR + r, ss < S, other=float("-inf"))
     valid = (ss < S) & (ls > float("-inf")) & (ls < float("inf"))
     maximum = tl.max(tl.where(valid, ls, float("-inf")), 0)
     maximum = tl.where(maximum == float("-inf"), 0.0, maximum)
     weight = tl.where(valid, tl.exp(ls - maximum), 0.0)
     den = tl.sum(weight, 0)
     values = tl.load(
-        OP + ss[:, None] * QR * 2048 + r * 2048 + h * 256 + dd[None, :],
+        OP
+        + ss[:, None] * QR * (HEADS * 256)
+        + r * (HEADS * 256)
+        + h * 256
+        + dd[None, :],
         ss[:, None] < S,
         other=0.0,
     )
@@ -370,8 +376,8 @@ def can_use_contiguous_splitkv(p, num_splits):
     return (
         num_splits == 0
         and 2 <= p.b <= 8
-        and p.h == 8
-        and p.hk == 1
+        and p.h in (8, 16)
+        and p.h == p.hk * 8
         and p.d == 256
         and p.block_size == 32
         and p.is_paged
@@ -399,17 +405,18 @@ def launch_contiguous_splitkv(p, *, fallback):
     b, total, maxq, maxk = p.b, p.total_q, p.seqlen_q, p.seqlen_k
     pad = triton.cdiv(maxk, 128) * 128
     padq = triton.cdiv(maxq, 128) * 128
+    heads, kv_heads = p.h, p.hk
     splits = 12
     desc = torch.empty((1,), dtype=torch.int32, device=q.device)
     dcu = torch.empty((b + 1,), dtype=torch.int32, device=q.device)
     du = torch.empty((b,), dtype=torch.int32, device=q.device)
-    dq = torch.empty((b, 8, 256), dtype=q.dtype, device=q.device)
+    dq = torch.empty((b, heads, 256), dtype=q.dtype, device=q.device)
     do = torch.empty_like(dq)
-    kc = torch.empty((pad, 1, 256), dtype=k.dtype, device=k.device)
+    kc = torch.empty((kv_heads, pad, 256), dtype=k.dtype, device=k.device)
     vc = torch.empty_like(kc)
-    qc = torch.empty((4, padq * 8, 64), dtype=q.dtype, device=q.device)
-    op = torch.empty((splits, maxq, 8, 256), dtype=torch.float32, device=q.device)
-    lp = torch.empty((splits, 8, maxq), dtype=torch.float32, device=q.device)
+    qc = torch.empty((4, padq * heads, 64), dtype=q.dtype, device=q.device)
+    op = torch.empty((splits, maxq, heads, 256), dtype=torch.float32, device=q.device)
+    lp = torch.empty((splits, heads, maxq), dtype=torch.float32, device=q.device)
     _select_contiguous_splitkv[1,](
         cu,
         used,
@@ -423,7 +430,7 @@ def launch_contiguous_splitkv(p, *, fallback):
         total,
         num_warps=1,
     )
-    _single_prefill_gather[triton.cdiv(pad * 256, 1024),](
+    _single_prefill_gather[triton.cdiv(pad * 256, 1024), kv_heads](
         k,
         v,
         kc,
@@ -441,8 +448,10 @@ def launch_contiguous_splitkv(p, *, fallback):
         num_warps=4,
         num_stages=1,
         PAGE_SIZE=32,
+        K_HEAD_STRIDE=k.stride(2) if kv_heads > 1 else 0,
+        V_HEAD_STRIDE=v.stride(2) if kv_heads > 1 else 0,
     )
-    _single_prefill_gather_q[triton.cdiv(padq * 8 * 256, 1024),](
+    _single_prefill_gather_q[triton.cdiv(padq * heads * 256, 1024),](
         q,
         qc,
         cu,
@@ -453,9 +462,11 @@ def launch_contiguous_splitkv(p, *, fallback):
         1024,
         num_warps=4,
         num_stages=1,
-        HEADS=8,
+        HEADS=heads,
     )
-    _copy_selected_decode_q[b,](q, dq, cu, desc, q.stride(0), q.stride(1), num_warps=4)
+    _copy_selected_decode_q[b,](
+        q, dq, cu, desc, q.stride(0), q.stride(1), HEADS=heads, num_warps=4
+    )
     _, dl = flash_attn_varlen_func(
         q=dq,
         k=k,
@@ -485,11 +496,11 @@ def launch_contiguous_splitkv(p, *, fallback):
         dl.stride(0),
         dl.stride(1),
         num_warps=4,
-        HEADS=8,
+        HEADS=heads,
     )
     scenario = tn_compile_scenario(qc, kc, vc, op, lp, cu, used, table, desc)
     result = flash_varlen_fwd_d256_tn_contiguous_splitkv_kernel[
-        triton.cdiv(maxq * 8, 64), 1, splits
+        triton.cdiv(maxq * 8, 64), 1, splits * kv_heads
     ](
         desc,
         qc,
@@ -501,9 +512,9 @@ def launch_contiguous_splitkv(p, *, fallback):
         256,
         256,
         q.stride(1),
-        256,
-        256,
-        2048,
+        pad * 256 if kv_heads > 1 else 256,
+        pad * 256 if kv_heads > 1 else 256,
+        heads * 256,
         256,
         p.scale_softmax,
         p.scale_softmax_log2,
@@ -512,7 +523,7 @@ def launch_contiguous_splitkv(p, *, fallback):
         used,
         False,
         True,
-        8,
+        heads,
         8,
         maxq,
         maxq,
@@ -545,7 +556,7 @@ def launch_contiguous_splitkv(p, *, fallback):
         inner_stages=(0, 0),
         pipeline_load_num=-1,
     )
-    _merge_selected_splitkv[maxq, 8](
+    _merge_selected_splitkv[maxq, heads](
         op,
         lp,
         out,
@@ -558,6 +569,7 @@ def launch_contiguous_splitkv(p, *, fallback):
         total,
         out.stride(0),
         out.stride(1),
+        HEADS=heads,
         num_warps=4,
     )
     fallback(p, num_splits=0, _skip_single_prefill=True, _skip_selection_desc=desc)

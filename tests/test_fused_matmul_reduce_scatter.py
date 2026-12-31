@@ -407,6 +407,11 @@ def test_rank_metadata_mismatch(gemm_rs_context):
 def dispatch_probe(monkeypatch):
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA to exercise the CUDA dispatcher")
+    if flaggems_vllm.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU tensors dispatch on PrivateUse1, not the CUDA "
+            "dispatch key that the symm_mem override registers"
+        )
     implementation = importlib.import_module(
         "flaggems_vllm.ops.fused_matmul_reduce_scatter"
     )
@@ -503,7 +508,10 @@ def test_persistent_activation_outlives_scope(dispatch_probe):
     assert op(*args) is original
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or flaggems_vllm.vendor_name == "enflame",
+    reason="requires CUDA dispatch-key tensors; enflame GCU dispatches on PrivateUse1",
+)
 def test_actual_operator_reached_and_unsupported_inputs_raise():
     a = torch.empty((512, 64), device="cuda", dtype=torch.float32)
     b = torch.empty((64, 128), device="cuda", dtype=torch.float32)

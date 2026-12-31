@@ -86,17 +86,18 @@ def _device_is_gcu(device) -> bool:
 
 
 def _install_randperm_guard() -> None:
-    """Route int64 ``torch.randperm`` on GCU through CPU while the env is on.
+    """Route int64 ``torch.randperm`` on GCU around the int64 abort.
 
     torch_gcu's topsatenRandperm aborts the whole process when
     ``TORCH_GCU_ENABLE_INT64_AND_UINT64`` is set (true 8-byte slots, see P21);
     the crash fires in callers outside this operator (test input construction,
     data loaders). torch_gcu wraps ``torch.randperm`` at the Python level, so
     the guard wraps the current callable the same way: an env-on int64
-    permutation for a GCU device is computed on the CPU and transferred back
-    (value-equivalent, construction-time only); every other call - other
-    dtypes, explicit generators, ``out=`` and every non-GCU device - keeps the
-    native path unchanged.
+    permutation for a GCU device without a generator is computed on the CPU
+    and transferred back; with an explicit GCU generator the same permutation
+    is drawn as int32 on the device and cast to int64 (advances the generator
+    stream, construction-time only). Other dtypes, ``out=``, non-GCU devices
+    and permutations beyond the int32 range keep the native path unchanged.
     """
     current = torch.randperm
     if getattr(current, "__module__", None) == __name__:
@@ -105,16 +106,26 @@ def _install_randperm_guard() -> None:
     def _randperm_guarded(n, *args, **kwargs):
         dtype = kwargs.get("dtype")
         device = kwargs.get("device")
+        generator = kwargs.get("generator")
         if (
             _int64_env_on()
-            and kwargs.get("generator") is None
             and kwargs.get("out") is None
             and _device_is_gcu(device)
             and (dtype is None or dtype == torch.int64)
         ):
-            cpu_kwargs = dict(kwargs)
-            cpu_kwargs["device"] = "cpu"
-            return current(n, *args, **cpu_kwargs).to(device)
+            if generator is None:
+                cpu_kwargs = dict(kwargs)
+                cpu_kwargs["device"] = "cpu"
+                return current(n, *args, **cpu_kwargs).to(device)
+            if (
+                _device_is_gcu(getattr(generator, "device", None))
+                and isinstance(n, int)
+                and 0 <= n <= 0x7FFFFFFF
+            ):
+                gcu_kwargs = dict(kwargs)
+                gcu_kwargs["dtype"] = torch.int32
+                target_dtype = torch.int64 if dtype is None else dtype
+                return current(n, *args, **gcu_kwargs).to(target_dtype)
         return current(n, *args, **kwargs)
 
     torch.randperm = _randperm_guarded

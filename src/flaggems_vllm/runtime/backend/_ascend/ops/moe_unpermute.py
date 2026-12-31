@@ -2,19 +2,19 @@
 # Copyright 2026 FlagOS Contributors
 """Ascend 910B launch path for the shared vLLM MoE unpermute contract."""
 
-import logging
-import os
 import threading
 from functools import lru_cache
-from pathlib import Path
 
 import torch
-import torch_npu
 import triton
 import triton.language as tl
 from triton.language.extra.cann import extension as al
 
-from flaggems_vllm.ops.moe_unpermute import _moe_unpermute, _unpermute
+from flaggems_vllm.ops.moe_unpermute import (
+    _make_guarded_addresses,
+    _moe_unpermute,
+    _unpermute,
+)
 
 
 @triton.jit
@@ -395,6 +395,36 @@ def _rows(
 
 
 @triton.jit
+def _single_route_rows(
+    Y,
+    W,
+    INV,
+    OFF,
+    OUT,
+    N: tl.constexpr,
+    H: tl.constexpr,
+    ROWS: tl.constexpr,
+    T: tl.constexpr,
+    B: tl.constexpr,
+):
+    # Full tiles only. Each index selects a contiguous stripe of one expert row.
+    tiles: tl.constexpr = H // B
+    for job in range(tl.program_id(0), N // T * tiles, tl.num_programs(0)):
+        tokens = job // tiles * T + tl.arange(0, T)
+        start = job % tiles * B
+        rows = tl.load(INV + tokens)
+        live = (rows >= 0) & (rows < ROWS)
+        data = al.index_select_simd(
+            Y, 0, tl.where(live, rows, 0), [ROWS, H], [-1, start], [-1, B]
+        )
+        weights = tl.load(W + tokens)
+        value = tl.fma(data, weights[:, None], 0.0)
+        cols = start + tl.arange(0, B)
+        dest = OUT + tokens[:, None] * H + cols[None, :]
+        tl.store(dest, tl.where(live[:, None], value, 0.0))
+
+
+@triton.jit
 def _store_split_row(dest, row, B: tl.constexpr):
     # B = 7 * 2**p. Store three aligned vectors without padding the row.
     unit: tl.constexpr = B // 7
@@ -409,6 +439,60 @@ def _store_split_row(dest, row, B: tl.constexpr):
         dest + 6 * unit + tl.arange(0, unit),
         al.extract_slice(row, (6 * unit,), (unit,), (1,)),
     )
+
+
+@triton.jit
+def _gather_bf16_pairs(
+    Y,
+    W,
+    INV,
+    OFF,
+    OUT,
+    N: tl.constexpr,
+    H: tl.constexpr,
+    ROWS: tl.constexpr,
+    L: tl.constexpr,
+):
+    limit = tl.maximum(0, tl.minimum(tl.load(OFF + L), ROWS)).to(tl.int32)
+    for job in range(tl.program_id(0), N // 2, tl.num_programs(0)):
+        routes = 4 * job + tl.arange(0, 4)
+        ids = tl.load(INV + routes)
+        lanes = tl.arange(0, 8)
+        weights = tl.load(W + 4 * job + lanes, lanes < 4, other=0.0)
+        zero = al.get_element(weights, (4,))
+        live = ((ids >= 0) & (ids < limit)).to(tl.int32)
+        all_local = tl.min(live, 0)
+        # Four BF16 rows fit in UB. Clamp skipped routes before the gather
+        # and skip their FMA to preserve NaNs and signed zeros on valid routes.
+        data = al.index_select_simd(
+            Y, 0, tl.where(live != 0, ids, 0), [ROWS, H], [-1, 0], [-1, H]
+        )
+        for t in range(2):
+            acc = tl.full((H,), 0.0, tl.float32)
+            for slot in tl.static_range(2):
+                route = 2 * t + slot
+                if all_local or al.get_element(live, (route,)):
+                    row = al.extract_slice(data, (route, 0), (1, H), (1, 1))
+                    weight = al.get_element(weights, (route,))
+                    value = tl.reshape(row, (H,)).to(tl.float32)
+                    if slot == 0:
+                        # A runtime +0 preserves the signed-zero FMA semantics.
+                        acc = tl.fma(value, weight, zero)
+                    else:
+                        acc = tl.fma(value, weight, acc)
+            dest = OUT + (2 * job + t) * H
+            if H == 7168:
+                _store_split_row(dest, acc, H)
+            else:
+                tail: tl.constexpr = H - 4096
+                tl.store(
+                    dest + tl.arange(0, 4096),
+                    al.extract_slice(acc, (0,), (4096,), (1,)),
+                )
+                tl.store(
+                    dest + 4096 + tl.arange(0, tail),
+                    al.extract_slice(acc, (4096,), (tail,), (1,)),
+                )
 
 
 @triton.jit
@@ -1195,12 +1279,14 @@ def _gather_rows(
     FMT: tl.constexpr,
     B: tl.constexpr,
     T: tl.constexpr,
+    ROUTES_PER_READ: tl.constexpr,
 ):
     # Gather a group of independent expert rows into UB before starting the
     # ordered reduction. Split the hidden dimension into equal, aligned stripes.
     tiles: tl.constexpr = triton.cdiv(H, B)
     split_store: tl.constexpr = (B & (B - 1)) != 0
-    pos = tl.arange(0, triton.next_power_of_2(T * K))
+    paired: tl.constexpr = ROUTES_PER_READ < K
+    pos = tl.arange(0, triton.next_power_of_2(T * K + paired))
     lane = tl.arange(0, triton.next_power_of_2(B))
     limit = ROWS
     if EP:
@@ -1208,36 +1294,43 @@ def _gather_rows(
     for job in range(tl.program_id(0), triton.cdiv(N, T) * tiles, tl.num_programs(0)):
         base = (job // tiles) * T
         tile_start = (job % tiles) * B
-        start = tl.minimum(tile_start, H - B)
+        start = tile_start if H % B == 0 else tl.minimum(tile_start, H - B)
         idx = base * K + pos
         live = (pos < T * K) & (idx < N * K)
         ids = tl.load(INV + idx, live, other=0)
         weights = tl.load(W + idx, live, other=0.0)
+        if paired:
+            # Preserve +0 in the first FMA even for negative zero route values.
+            zero = al.get_element(weights, (T * K,))
         all_local = tl.min(((ids >= 0) & (ids < limit)).to(tl.int32), 0)
         for t in range(T if N % T == 0 else tl.minimum(T, N - base)):
             r = al.extract_slice(ids, (t * K,), (K,), (1,))
             acc = tl.full((B,), 0.0, tl.float32)
             if all_local:
-                if B != 7168:
-                    data = al.index_select_simd(
-                        Y, 0, r, [ROWS, H], [-1, start], [-1, B]
-                    )
-                for j in tl.static_range(K):
-                    if B == 7168:
-                        route = al.extract_slice(r, (j,), (1,), (1,))
-                        row_data = al.index_select_simd(
-                            Y, 0, route, [ROWS, H], [-1, start], [-1, B]
+                for chunk in tl.static_range(K // ROUTES_PER_READ):
+                    if paired:
+                        routes = al.extract_slice(
+                            ids,
+                            (t * K + chunk * ROUTES_PER_READ,),
+                            (ROUTES_PER_READ,),
+                            (1,),
                         )
-                        value = tl.reshape(row_data, (B,)).to(tl.float32)
                     else:
+                        routes = r
+                    data = al.index_select_simd(
+                        Y, 0, routes, [ROWS, H], [-1, start], [-1, B]
+                    )
+                    for j in tl.static_range(ROUTES_PER_READ):
                         value = tl.reshape(
                             al.extract_slice(data, (j, 0), (1, B), (1, 1)), (B,)
                         ).to(tl.float32)
-                    weight = al.get_element(weights, (t * K + j,))
-                    if j == 0:
-                        acc = value * weight
-                    else:
-                        acc = tl.fma(value, weight, acc)
+                        weight = al.get_element(
+                            weights, (t * K + chunk * ROUTES_PER_READ + j,)
+                        )
+                        if paired and chunk == 0 and j == 0:
+                            acc = tl.fma(value, weight, zero)
+                        else:
+                            acc = tl.fma(value, weight, acc)
             else:
                 for slot in range(K):
                     row = al.get_element(r, (slot,))
@@ -1260,68 +1353,6 @@ def _gather_rows(
                 tl.store(dest + lane, acc, start + lane >= tile_start)
 
 
-@triton.jit
-def _wide_gather_rows(
-    Y,
-    W,
-    INV,
-    OFF,
-    OUT,
-    N: tl.constexpr,
-    H: tl.constexpr,
-    K: tl.constexpr,
-    L: tl.constexpr,
-    EP: tl.constexpr,
-    ROWS: tl.constexpr,
-    FMT: tl.constexpr,
-    B: tl.constexpr,
-    T: tl.constexpr,
-):
-    pos = tl.arange(0, triton.next_power_of_2(T * K))
-    lane = tl.arange(0, triton.next_power_of_2(B))
-    for job in range(tl.program_id(0), triton.cdiv(N, T), tl.num_programs(0)):
-        base = job * T
-        index = base * K + pos
-        live = (pos < T * K) & (index < N * K)
-        ids = tl.load(INV + index, live, other=0)
-        weights = tl.load(W + index, live, other=0.0)
-        # A masked metadata lane supplies a runtime +0 for the first FMA.
-        # A literal zero lets the compiler fold it to a signed multiplication.
-        tl.static_assert(T * K < triton.next_power_of_2(T * K))
-        zero = al.get_element(weights, (T * K,))
-        all_local = tl.min(((ids >= 0) & (ids < ROWS)).to(tl.int32), 0)
-        for t in range(T if N % T == 0 else tl.minimum(T, N - base)):
-            routes = al.extract_slice(ids, (t * K,), (K,), (1,))
-            acc = tl.full((B,), 0.0, tl.float32)
-            if all_local:
-                # Keep four independent row reads in flight before consuming
-                # them in route order. All eight rows together exceed the UB.
-                for chunk in tl.static_range(K // 4):
-                    values = ()
-                    for j in tl.static_range(4):
-                        route = al.extract_slice(routes, (chunk * 4 + j,), (1,), (1,))
-                        data = al.index_select_simd(
-                            Y, 0, route, [ROWS, H], [-1, 0], [-1, B]
-                        )
-                        values += (tl.reshape(data, (B,)),)
-                    for j in tl.static_range(4):
-                        value = values[j].to(tl.float32)
-                        weight = al.get_element(weights, (t * K + chunk * 4 + j,))
-                        if chunk == 0 and j == 0:
-                            acc = tl.fma(value, weight, zero)
-                        else:
-                            acc = tl.fma(value, weight, acc)
-            else:
-                for slot in range(K):
-                    row = al.get_element(routes, (slot,))
-                    if row >= 0 and row < ROWS:
-                        wide = tl.load(Y + row * H + lane, lane < B, other=0)
-                        value = al.extract_slice(wide, (0,), (B,), (1,)).to(tl.float32)
-                        weight = al.get_element(weights, (t * K + slot,))
-                        acc = tl.fma(value, weight, acc)
-            _store_split_row(OUT + (base + t) * H, acc, B)
-
-
 @lru_cache(None)
 def _is_910b(device):
     return torch.npu.get_device_name(device).startswith("Ascend910B")
@@ -1329,12 +1360,42 @@ def _is_910b(device):
 
 @lru_cache(512)
 def _tiling(device, dtype, n, h, k, local, ep, rows):
+    size = dtype.itemsize
+    if not (
+        0 < k <= 8
+        and 512 <= h <= 16384
+        and h * size % 16 == 0
+        and rows > 0
+        and max(n * h * size, rows * h * size, n * k * 4) <= 2**31 - 1
+        and _is_910b(device)
+    ):
+        return None
     cores = torch.npu.get_device_properties(device).vector_core_num
+    if (
+        dtype == torch.bfloat16
+        and k == 2
+        and ep
+        and n >= 2048
+        and n % 2 == 0
+        and h in (5120, 6144, 7168)
+    ):
+        return _gather_bf16_pairs, (cores, 1, 1), (n, h, rows, local)
     fmt = {
         torch.float8_e4m3fn: 1,
         torch.float8_e5m2: 2,
         torch.uint8: 3,
     }.get(dtype, 0)
+    if (
+        dtype == torch.float32
+        and k == 1
+        and not ep
+        and n >= cores
+        and n % 8 == 0
+        and h % 1024 == 0
+    ):
+        # Eight FP32 rows by 1024 columns use 32 KiB per data tile.
+        jobs = (n // 8) * (h // 1024)
+        return _single_route_rows, (min(cores, jobs), 1, 1), (n, h, rows, 8, 1024)
     block = min(triton.next_power_of_2(h), 2048 if fmt else 4096)
     if fmt and k == 1 and not ep and n >= cores and h >= 2048:
         block = min(triton.next_power_of_2(h), 4096)
@@ -1375,17 +1436,19 @@ def _tiling(device, dtype, n, h, k, local, ep, rows):
             kernel = _fp8_ep_e4_rows if fmt == 1 else _fp8_ep_rows
         elif fmt == 3 and block == 2048:
             kernel = _uint8_ep_rows
-    if n >= 512 and k == 8 and h >= 2048 and not ep and not fmt:
+    routes_per_read = k
+    if n < cores and k == 8 and h == 7168 and not ep and not fmt:
+        # One token per job, split over two stripes. Gather its eight expert
+        # rows together rather than issuing a conditional load for each route.
+        kernel, block, group = _gather_rows, h // 2, 1
+    elif n >= 512 and k == 8 and h >= 2048 and not ep and not fmt:
         # A group of eight int32 routes fits an aligned 32-byte UB vector.
         kernel, block, group = _gather_rows, 4096 if h >= 4096 else 2048, 16
-        if h == 7168 and dtype in (torch.float16, torch.bfloat16):
-            if n >= cores * 42:
-                block, group = h, 42
-                if n % (cores * 25) == 0:
-                    # Full 25-token groups balance the reads across all cores.
-                    kernel, group = _wide_gather_rows, 25
-            else:
-                block = h // 2
+        if h == 7168:
+            block = h // 2
+            if dtype in (torch.float16, torch.bfloat16) and n >= cores * 42:
+                # Fetch two 16-bit route stripes together, then consume them in order.
+                routes_per_read = 2
     if n >= 512 and k in (2, 8) and h >= 2048 and not ep and fmt == 3:
         kernel = _split_uint8_rows
         if k == 8 and h == 7168:
@@ -1397,7 +1460,9 @@ def _tiling(device, dtype, n, h, k, local, ep, rows):
         elif k == 8:
             block, group = (3584 if h % 3584 == 0 else 1024), 16
     constants = (n, h, k, local, ep, rows, fmt, block, group)
-    if kernel not in (_gather_rows, _wide_gather_rows):
+    if kernel is _gather_rows:
+        constants += (routes_per_read,)
+    else:
         constants += (triton.next_power_of_2(group * k),)
     jobs = triton.cdiv(n, group) * triton.cdiv(h, block)
     return kernel, (min(cores, jobs), 1, 1), constants
@@ -1406,6 +1471,69 @@ def _tiling(device, dtype, n, h, k, local, ep, rows):
 _SIMD_OPTIONS = dict(
     enable_auto_blockify=False, enable_fp_fusion=True, multibuffer=False
 )
+_compiled_launchers = {}
+_last_guarded_launch = [None, None]
+
+
+class _TensorPointer(int):
+    """Live-validated address with the shape used by the Triton profiler."""
+
+    def __new__(cls, address, shape):
+        pointer = super().__new__(cls, address)
+        pointer.shape = shape
+        return pointer
+
+    def size(self, dim=None):
+        return self.shape if dim is None else self.shape[dim]
+
+
+@lru_cache(512)
+def _regular_input_guard(device, dtype, n, h, k, local, rows, y_shape, inv_shape):
+    out_shape = (n, h)
+    weight_shape = (n, k)
+    offset_shape = (local + 1,)
+    row_bytes = h * dtype.itemsize
+    bounds = (rows, row_bytes, n * row_bytes, n * k * 4, (local + 1) * 8)
+
+    def check(out, y, w, inv, off=None):
+        # Only real, ordinary tensors have these native interpretations. Strides
+        # are deliberately ignored by the operator's linear storage contract.
+        return (
+            type(out) is torch.Tensor
+            and type(y) is torch.Tensor
+            and type(w) is torch.Tensor
+            and type(inv) is torch.Tensor
+            and out.device == device
+            and y.device == device
+            and w.device == device
+            and inv.device == device
+            and out.dtype == dtype
+            and y.dtype == dtype
+            and w.dtype == torch.float32
+            and inv.dtype == torch.int32
+            and out.layout == torch.strided
+            and y.layout == torch.strided
+            and w.layout == torch.strided
+            and inv.layout == torch.strided
+            and out.shape == out_shape
+            and y.shape == y_shape
+            and w.shape == weight_shape
+            and inv.shape == inv_shape
+            and (
+                off is None
+                or (
+                    type(off) is torch.Tensor
+                    and off.device == device
+                    and off.dtype == torch.int64
+                    and off.layout == torch.strided
+                    and off.shape == offset_shape
+                )
+            )
+        )
+
+    return _make_guarded_addresses(
+        check, bounds, device.index, torch.npu.current_device
+    )
 
 
 def _scale_args(device, dtype, kernel, constants):
@@ -1418,352 +1546,6 @@ def _scale_args(device, dtype, kernel, constants):
     return constants, None
 
 
-@lru_cache(512)
-def _schedule(device, dtype, n, h, k, local, ep, rows):
-    from triton.backends.ascend import utils
-
-    if not _is_910b(device):
-        return None
-    tiling = _tiling(device, dtype, n, h, k, local, ep, rows)
-    if tiling is None:
-        return None
-    kernel, grid, constants = tiling
-    constants, table = _scale_args(device, dtype, kernel, constants)
-    ptr = torch.uint8 if dtype in (torch.float8_e5m2, torch.float8_e4m3fn) else dtype
-    compiled = kernel.warmup(
-        ptr,
-        torch.float32,
-        torch.int32,
-        torch.int64 if table is None else torch.int32,
-        ptr,
-        *constants,
-        grid=grid,
-        **_SIMD_OPTIONS,
-    )
-    # Verify the installed FlagTree SIMD launch ABI before using the CANN queue.
-    launcher = compiled.run
-    md = compiled.metadata
-    ptrs = [name for name, ty in compiled.src.signature.items() if ty != "constexpr"]
-    if (
-        type(launcher).__module__ != "triton.backends.ascend.driver"
-        or not utils.triton_support_ffts()
-        or not md.arch.startswith("Ascend910B")
-        or md.mix_mode != "aiv"
-        or md.force_simt_only
-        or md.debug
-        or md.enable_auto_blockify is not False
-        or getattr(md, "lock_num", 0) > 0
-        or getattr(md, "workspace_size", 0) > 0
-        or getattr(md, "debug_enabled", False)
-        or getattr(md, "instrumentation_mode", "")
-        or launcher.compile_only
-        or launcher.enable_msprof_register_tensor
-        or ptrs != ["Y", "W", "INV", "OFF", "OUT"]
-    ):
-        return None
-    return compiled, compiled.function, grid[0], table
-
-
-# The optional bridge validates tensor metadata and queues the compiled Triton kernel.
-_HOST_SOURCE = r"""
-// SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 FlagOS Contributors
-// Submit a compiled Triton SIMD kernel on the current torch-npu stream.
-#include <pybind11/pybind11.h>
-#include <runtime/runtime/rt.h>
-#include <torch/csrc/autograd/python_variable.h>
-#include <torch/csrc/profiler/api.h>
-#include <torch_npu/csrc/core/npu/NPUFunctions.h>
-#include <torch_npu/csrc/core/npu/NPUStream.h>
-#include <torch_npu/csrc/framework/OpCommand.h>
-#include <array>
-#include <cstdint>
-#include <exception>
-#include <functional>
-#include <limits>
-#include <utility>
-
-namespace py = pybind11;
-using Key = std::array<int64_t, 8>;
-
-struct Plan {
-    Key key{};
-    py::object owner;
-    uintptr_t function{};
-    uint32_t grid{};
-    const void* scale_table{};
-    bool reuse_submission{};
-    std::array<uintptr_t, 5> argument_ptrs{};
-    aclrtStream submit_stream{};
-    std::function<int()> submit;
-};
-
-// FlagTree's FFTS SIMD ABI. The scheduler checks both metadata and signature.
-struct Args {
-    uint64_t control{};
-    void *lock{}, *workspace{};
-    const void *y{}, *w{}, *inv{}, *off{}, *out{};
-    uint32_t grid_x{}, grid_y{1}, grid_z{1};
-};
-
-static inline int launch_packet(Args& args, const void* function, aclrtStream stream) {
-    uint32_t size = 0;
-    auto status = rtGetC2cCtrlAddr(&args.control, &size);
-    if (status != RT_ERROR_NONE) return status;
-    return rtKernelLaunch(function, args.grid_x, &args, sizeof(args), nullptr, stream);
-}
-
-static bool forward(Plan& last, py::handle out, py::handle y, py::handle w,
-                    py::handle inv, py::handle off, py::handle schedule) {
-    const bool ep = !off.is_none();
-    std::array<py::handle, 5> objects{out, y, w, inv, off};
-    std::array<const at::Tensor*, 5> t{};
-    std::array<uintptr_t, 5> ptr{};
-    std::array<int64_t, 5> bytes{};
-    const int count = ep ? 5 : 4;
-    constexpr int64_t max_offset = std::numeric_limits<int32_t>::max();
-    for (int i = 0; i < count; ++i) {
-        if (!THPVariable_CheckExact(objects[i].ptr())) {
-            return false;
-        }
-        const auto& a = THPVariable_Unpack(objects[i].ptr());
-        t[i] = &a;
-        if (a.device().type() != c10::DeviceType::PrivateUse1 ||
-            a.device() != t[0]->device() || a.layout() != c10::kStrided ||
-            !a.is_contiguous() || a.storage_offset() || a.is_neg() || a.is_conj()) {
-            return false;
-        }
-        const auto available = a.storage().nbytes();
-        if (available > max_offset) {
-            return false;
-        }
-        bytes[i] = static_cast<int64_t>(available);
-        ptr[i] = reinterpret_cast<uintptr_t>(a.const_data_ptr());
-        if (ptr[i] % 16) {
-            return false;
-        }
-    }
-    const auto dtype = t[0]->scalar_type();
-    if (dtype != t[1]->scalar_type() || t[2]->scalar_type() != at::kFloat ||
-        t[3]->scalar_type() != at::kInt || t[0]->dim() != 2 || t[1]->dim() != 2 ||
-        t[2]->dim() != 2 ||
-        (ep && (t[4]->dim() != 1 || t[4]->scalar_type() != at::kLong))) {
-        return false;
-    }
-    switch (dtype) {
-        case at::kHalf:
-        case at::kBFloat16:
-        case at::kFloat:
-        case at::kByte:
-        case at::ScalarType::Float8_e4m3fn:
-        case at::ScalarType::Float8_e5m2:
-            break;
-        default:
-            return false;
-    }
-    const int64_t n = t[0]->size(0), h = t[0]->size(1), k = t[2]->size(1);
-    const int64_t local = ep ? t[4]->size(0) - 1 : 0;
-    if (n < 1 || h < 512 || h > 16384 || k < 1 || k > 8 || local < 0 ||
-        t[1]->size(1) != h || t[2]->size(0) != n) {
-        return false;
-    }
-    const int64_t row = h * t[0]->element_size();
-    if (row % 16 || n > bytes[0] / row || n > bytes[2] / (4 * k) ||
-        n > bytes[3] / (4 * k) || (ep && local >= bytes[4] / 8)) {
-        return false;
-    }
-    const int64_t rows = bytes[1] / row;
-    if (!rows) {
-        return false;
-    }
-    // Read extents are physical. Input-input aliasing is legal. An overlapping
-    // output is handled by the general entry so it can snapshot the reads.
-    const std::array<int64_t, 5> span{
-        n * row, bytes[1], n * k * 4, n * k * 4, (local + 1) * 8};
-    for (int i = 1; i < count; ++i) {
-        if (ptr[i] < ptr[0] + span[0] && ptr[0] < ptr[i] + span[i]) {
-            return false;
-        }
-    }
-    auto task_stream = c10_npu::getCurrentNPUStream();
-    const auto current = task_stream.device_index();
-    if (current != t[0]->get_device()) {
-        return false;
-    }
-    Key key{current, static_cast<int64_t>(dtype), n, h, k, local, ep, rows};
-    if (!last.owner || key != last.key) {
-        auto plan = schedule(current, out.attr("dtype"), n, h, k, local, ep, rows);
-        if (plan.is_none()) {
-            return false;
-        }
-        auto desc = plan.cast<py::tuple>();
-        last.owner = desc;
-        last.function = desc[1].cast<uintptr_t>();
-        last.grid = desc[2].cast<uint32_t>();
-        last.scale_table = !ep && desc.size() > 3 && !desc[3].is_none()
-            ? THPVariable_Unpack(desc[3].ptr()).const_data_ptr() : nullptr;
-        last.key = key;
-        last.reuse_submission = ep && dtype == at::kBFloat16 && h == 4096 && k == 2 &&
-                                local == 8 && n > 8 && n <= 48;
-        last.submit = {};
-    }
-    auto stream = task_stream.stream(false);
-    static const std::string op_name("flaggems_moe_unpermute");
-    // Reusing a submission only saves host argument construction. Tensor
-    // storage, physical extents, aliasing, hooks and stream are checked live.
-    if (last.reuse_submission && last.submit && last.argument_ptrs == ptr &&
-        last.submit_stream == stream) {
-        at_npu::native::OpCommand::RunOpApiV3(op_name, last.submit, false, &task_stream);
-        return true;
-    }
-    Args args;
-    args.y = reinterpret_cast<const void*>(ptr[1]);
-    args.w = reinterpret_cast<const void*>(ptr[2]);
-    args.inv = reinterpret_cast<const void*>(ptr[3]);
-    args.off = ep ? reinterpret_cast<const void*>(ptr[4]) : last.scale_table;
-    args.out = reinterpret_cast<const void*>(ptr[0]);
-    args.grid_x = last.grid;
-    auto function = reinterpret_cast<const void*>(last.function);
-    if (last.reuse_submission) {
-        last.argument_ptrs = ptr;
-        last.submit_stream = stream;
-        last.submit = [args, function, stream]() -> int {
-            Args packet = args;
-            return launch_packet(packet, function, stream);
-        };
-        at_npu::native::OpCommand::RunOpApiV3(op_name, last.submit, false, &task_stream);
-    } else {
-        at_npu::native::OpCommand::RunOpApiV3(
-            op_name, [args, function, stream]() mutable -> int {
-                return launch_packet(args, function, stream);
-            }, false, &task_stream);
-    }
-    return true;
-}
-
-struct LaunchState {
-    Plan plan;
-    py::object knobs, schedule;
-    py::str runtime{"runtime"}, enter{"launch_enter_hook"}, leave{"launch_exit_hook"};
-    py::str calls{"calls"};
-};
-
-static bool hook_active(py::handle runtime, py::handle key, py::handle calls) {
-    py::object hook = runtime.attr(key);
-    if (hook.is_none()) return false;
-    auto callbacks = py::getattr(hook, calls, hook);
-    int active = PyObject_IsTrue(callbacks.ptr());
-    if (active < 0) throw py::error_already_set();
-    return active != 0;
-}
-
-// Python has already bound the public arguments. Check live hooks, tensor
-// metadata and the current stream on every call without repacking them.
-static PyObject* launch_fast(PyObject* self, PyObject* const* args, Py_ssize_t n) {
-    if (n != 5 && n != 6) {
-        PyErr_SetString(PyExc_TypeError,
-                        "launch expects five arguments and an optional schedule");
-        return nullptr;
-    }
-    auto* state = static_cast<LaunchState*>(
-        PyCapsule_GetPointer(self, "fg.unpermute.plan"));
-    if (!state) return nullptr;
-    try {
-        if (torch::profiler::impl::profilerEnabled()) Py_RETURN_FALSE;
-        auto runtime = state->knobs.attr(state->runtime);
-        if (hook_active(runtime, state->enter, state->calls) ||
-            hook_active(runtime, state->leave, state->calls)) Py_RETURN_FALSE;
-        auto schedule = n == 5 ? state->schedule.ptr() : args[5];
-        return PyBool_FromLong(forward(state->plan, args[0], args[1], args[2],
-                                      args[3], args[4], schedule));
-    } catch (py::error_already_set& e) {
-        e.restore();
-    } catch (const py::builtin_exception& e) {
-        e.set_error();
-    } catch (const std::exception& e) {
-        PyErr_SetString(PyExc_RuntimeError, e.what());
-    } catch (...) {
-        PyErr_SetString(PyExc_RuntimeError, "unknown Ascend kernel launch error");
-    }
-    return nullptr;
-}
-
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    static PyMethodDef method = {
-        "launch", reinterpret_cast<PyCFunction>(launch_fast), METH_FASTCALL, nullptr
-    };
-    m.def("bind", [](py::object knobs, py::object schedule) {
-        auto* state = new LaunchState{{}, std::move(knobs), std::move(schedule)};
-        py::capsule owner(state, "fg.unpermute.plan",
-                          [](void* p) { delete static_cast<LaunchState*>(p); });
-        auto* launch = PyCFunction_NewEx(&method, owner.ptr(), nullptr);
-        if (!launch) throw py::error_already_set();
-        return py::reinterpret_steal<py::object>(launch);
-    });
-}
-"""
-
-
-@lru_cache(1)
-def _host_launch():
-    if (
-        triton.__version__ != "3.5.1"
-        or os.getenv("TRITON_ENABLE_TASKQUEUE", "true").lower() not in ("true", "1")
-        or any(
-            os.getenv(key, "").lower() in ("true", "1")
-            for key in (
-                "TRITON_DEVICE_PRINT",
-                "TRITON_ENABLE_SANITIZER",
-                "TRITON_INTERPRET",
-            )
-        )
-    ):
-        return None
-    from torch.utils.cpp_extension import load_inline
-
-    cann = Path(
-        os.getenv("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest")
-    )
-    npu = Path(torch_npu.__file__).parent
-    try:
-        return load_inline(
-            name="_fg_ascend_moe_unpermute_launch",
-            cpp_sources=_HOST_SOURCE,
-            extra_cflags=["-O2"],
-            extra_include_paths=[
-                str(cann / "include"),
-                str(cann / "pkg_inc"),
-                str(cann / "pkg_inc/profiling"),
-                str(npu / "include"),
-            ],
-            extra_ldflags=[
-                f"-L{npu}/lib",
-                f"-L{cann}/lib64",
-                "-ltorch_npu",
-                "-lruntime",
-            ],
-            with_cuda=False,
-            no_implicit_headers=True,
-        ).bind(triton.knobs, _schedule)
-    except (OSError, RuntimeError, ImportError, TypeError) as exc:
-        logging.getLogger(__name__).warning(
-            "Using general Ascend unpermute launch: %s", exc
-        )
-        return None
-
-
-def _first_launch(out, y, weights, inverse, offsets):
-    global _try_launch
-    launcher = _host_launch()
-    if launcher is None:
-        return False
-    _try_launch = launcher
-    return launcher(out, y, weights, inverse, offsets)
-
-
-_try_launch = _first_launch
-
-
 def moe_unpermute(
     out: torch.Tensor,
     permuted_hidden_states: torch.Tensor,
@@ -1772,14 +1554,40 @@ def moe_unpermute(
     expert_first_token_offset: torch.Tensor | None = None,
 ) -> None:
     """Gather and reduce routed expert outputs into out on the current NPU stream."""
-    if _try_launch(
-        out,
-        permuted_hidden_states,
-        topk_weights,
-        inv_permuted_idx,
-        expert_first_token_offset,
-    ):
-        return
+    entry = _last_guarded_launch[expert_first_token_offset is not None]
+    if entry is not None:
+        guard, runner, constants, device, shapes, pointer_cache = entry
+        y, w, inv, off = (
+            permuted_hidden_states,
+            topk_weights,
+            inv_permuted_idx,
+            expert_first_token_offset,
+        )
+        addresses = guard(out, y, w, inv, off)
+        if addresses is not None:
+            args = (y, w, inv, off, out)
+            hooks = triton.knobs.runtime
+            if (
+                shapes is not None
+                and not getattr(
+                    hooks.launch_enter_hook, "calls", hooks.launch_enter_hook
+                )
+                and not getattr(hooks.launch_exit_hook, "calls", hooks.launch_exit_hook)
+                and not torch.autograd._profiler_enabled()  # allow-torch-compute: profiler state query
+            ):
+                cached_addresses, pointers = pointer_cache
+                if addresses != cached_addresses:
+                    pointers = tuple(
+                        None if address is None else _TensorPointer(address, shape)
+                        for address, shape in zip(addresses, shapes)
+                    )
+                    pointer_cache[:] = addresses, pointers
+                # Current storage and addresses were checked above. Retain size()
+                # for an external msprof session, which can start after warmup.
+                args = pointers
+            stream = triton.runtime.driver.active.get_current_stream(device)
+            runner(*args, *constants, stream=stream)
+            return
     _moe_unpermute(
         out,
         permuted_hidden_states,
@@ -1789,29 +1597,61 @@ def moe_unpermute(
     )
 
 
-def launch(y, w, inv, off, out, n, h, k, local, rows):
+def launch(y, w, inv, off, out, n, h, k, local, rows, addresses):
     """Launch only Ascend kernels; caller has checked raw storage and aliasing."""
-    size = out.element_size()
-    tiling = None
-    if (
-        0 < k <= 8
-        and 512 <= h <= 16384
-        and h * size % 16 == 0
-        and rows > 0
-        and max(n * h * size, rows * h * size, n * k * 4) <= 2**31 - 1
-        and _is_910b(out.device.index)
-    ):
-        tiling = _tiling(
-            out.device.index, out.dtype, n, h, k, local, off is not None, rows
-        )
+    device = out.device.index
+    dtype = out.dtype
+    tiling = _tiling(device, dtype, n, h, k, local, off is not None, rows)
     if tiling is not None:
         kernel, grid, constants = tiling
-        constants, table = _scale_args(out.device.index, out.dtype, kernel, constants)
-        if out.dtype in (torch.float8_e5m2, torch.float8_e4m3fn):
+        constants, table = _scale_args(device, dtype, kernel, constants)
+        if dtype in (torch.float8_e5m2, torch.float8_e4m3fn):
             y, out = triton.reinterpret(y, tl.uint8), triton.reinterpret(out, tl.uint8)
-        kernel[grid](
-            y, w, inv, off if table is None else table, out, *constants, **_SIMD_OPTIONS
-        )
+        args = (y, w, inv, off if table is None else table, out, *constants)
+        # The caller resolved these addresses after snapshotting overlapping reads.
+        yp, wp, ip, op, target = addresses
+        if table is not None:
+            op = table.data_ptr()
+        alignment = (yp % 16, wp % 16, ip % 16, op % 16, target % 16)
+        key = (device, dtype, kernel, grid, constants, alignment)
+        entry = _compiled_launchers.get(key)
+        if entry is None:
+            compiled = kernel.run(*args, grid=grid, warmup=False, **_SIMD_OPTIONS)
+            runner = compiled[grid]
+            regular = (
+                dtype in (torch.float16, torch.bfloat16, torch.float32)
+                and table is None
+                and not any(alignment)
+                and h * dtype.itemsize % 16 == 0
+                and not getattr(compiled.run, "compile_only", False)
+                and not getattr(compiled.run, "enable_msprof_register_tensor", False)
+                and not getattr(compiled.metadata, "debug_enabled", False)
+            )
+            if len(_compiled_launchers) >= 512:
+                _compiled_launchers.clear()
+            _compiled_launchers[key] = runner, regular
+        else:
+            runner, regular = entry
+            stream = triton.runtime.driver.active.get_current_stream(device)
+            runner(*args, stream=stream)
+        if regular:
+            guard = _regular_input_guard(
+                out.device, dtype, n, h, k, local, rows, y.shape, inv.shape
+            )
+            shapes = None
+            if triton.__version__ == "3.5.1":
+                shapes = tuple(
+                    tensor.shape if tensor is not None else None
+                    for tensor in (y, w, inv, off, out)
+                )
+            _last_guarded_launch[off is not None] = (
+                guard,
+                runner,
+                constants,
+                device,
+                shapes,
+                [None, None],
+            )
         return
     tiles = triton.cdiv(h, 256)
     max_tokens = max(1, 65535 // tiles)

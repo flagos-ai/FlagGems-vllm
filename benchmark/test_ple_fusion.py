@@ -2,11 +2,9 @@
 import pytest
 import torch
 
-from baseline import ple_gate_norm as native_workload
-from flaggems_vllm import ple_gate_norm, ple_prefill_short_conv_, vendor_name
+from flaggems_vllm import ple_prefill_short_conv_
 
 from . import base
-from .ple_gate_reference import ple_gate_original, vendor_native
 from .qwen4_references import prefill_conv_reference
 
 
@@ -14,15 +12,6 @@ class PLEBenchmark(base.GenericBenchmark):
     def set_shapes(self, shape_file_path=None):
         self.shapes = [(t, h) for t in (33, 1024, 4096) for h in (129, 2560)]
         self.shape_desc = "tokens,hidden"
-
-
-def gate_inputs(shape, dtype, device):
-    args, _ = native_workload.build_inputs({"shape": shape}, dtype, device)
-    yield args
-
-
-def vendor_gate_reference(key, query, value, kw, qw, cw, hc, eps):
-    return ple_gate_original(key.flatten(1), value, query.flatten(1), kw, qw, cw, eps)
 
 
 def conv_inputs(shape, dtype, device):
@@ -44,23 +33,6 @@ def conv_inputs(shape, dtype, device):
         "dilation": 3,
         "null_block_id": -1,
     }
-
-
-@pytest.mark.ple_gate_norm
-def test_ple_gate_norm_perf():
-    if vendor_name in ("ascend", "metax"):
-        baseline_op = vendor_native(vendor_name) or vendor_gate_reference
-    elif vendor_name == "nvidia":
-        baseline_op = native_workload.native()
-    else:
-        baseline_op = None
-    base.GenericBenchmark(
-        input_fn=gate_inputs,
-        op_name="ple_gate_norm",
-        torch_op=baseline_op,
-        gems_op=ple_gate_norm,
-        dtypes=native_workload.DTYPES,
-    ).run()
 
 
 @pytest.mark.ple_fusion
