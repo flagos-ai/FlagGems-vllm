@@ -22,6 +22,13 @@ from . import base, consts
 
 def _native_op():
     """Resolve a native kernel without loading an inference framework."""
+    if flaggems_vllm.vendor_name == "hygon":
+        try:
+            from aiter.ops.triton.rope import rope_cached_thd_positions_2c_fwd
+        except (ImportError, OSError, RuntimeError, AttributeError):
+            return None
+        return rope_cached_thd_positions_2c_fwd
+
     if flaggems_vllm.vendor_name == "iluvatar":
         # ixformer exposes the same in-place Q/K interface without importing vLLM.
         try:
@@ -79,12 +86,21 @@ def _native_inputs(op, q, k, cos, sin, position_ids=None, rotary_interleaved=Fal
             k = k.reshape(1, -1, *k.shape[-2:])
         return q, k, cos.contiguous(), sin.contiguous(), rotary_interleaved
 
-    # The remaining kernels rotate Q/K in place. Give them private buffers so the
-    # FlagGems measurement still sees the original inputs and their strides.
     if position_ids is None:
         batch, seq_len = q.shape[:2]
         position_ids = torch.arange(seq_len, device=q.device).repeat(batch)
     positions = position_ids.flatten()
+    if flaggems_vllm.vendor_name == "hygon":
+        # AITER rotates both tensors out of place in [tokens, heads, dim].
+        # Style 0 is NeoX, 1 is GPT-J. Reuse the half-width table for each pair.
+        query = q.view(-1, *q.shape[-2:])
+        key = k.view(-1, *k.shape[-2:])
+        # AITER computes in the promoted dtype. Match the reference's FP32
+        # rotation without changing the Q/K storage or the output dtype.
+        cos, sin = cos.float().contiguous(), sin.float().contiguous()
+        return query, key, cos, sin, positions, int(rotary_interleaved), True, False
+
+    # In-place kernels need private buffers to preserve the FlagGems inputs.
     cache = torch.cat((cos, sin), dim=-1)
     query = q.clone(memory_format=torch.contiguous_format).view(positions.numel(), -1)
     key = k.clone(memory_format=torch.contiguous_format).view(positions.numel(), -1)
