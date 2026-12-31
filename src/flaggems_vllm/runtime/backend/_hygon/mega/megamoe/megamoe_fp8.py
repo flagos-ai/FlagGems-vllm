@@ -25,6 +25,8 @@ from __future__ import annotations
 import ctypes as ct
 import functools
 import os
+import sys
+import warnings
 import weakref
 from contextlib import contextmanager
 from dataclasses import FrozenInstanceError, dataclass
@@ -39,6 +41,7 @@ import triton.language as tl
 
 
 _WORLD = 8
+_IPC_LAYOUT_VERSION = 2
 _HIDDEN = 5120
 _INTERMEDIATE = 2304
 _EXPERTS = 384
@@ -174,7 +177,6 @@ def _current_raw_stream(device, device_index: int) -> int:
     return torch.cuda.current_stream(device).cuda_stream
 
 
-_TRITON_RUNTIME_KNOBS = getattr(getattr(triton, "knobs", None), "runtime", None)
 
 # Route bitfield packing: (rank << _ROUTE_SLOT_SHIFT) | slot avoids runtime
 # 32-bit integer division when RANK_SLOTS = TOKENS * TOP is a runtime scalar.
@@ -268,20 +270,46 @@ def regime_representative_tokens(
     return tuple(reps)
 
 
-def _hook_active(hook) -> bool:
+_TRITON_KNOBS = getattr(triton, "knobs", None)
+_TRITON_HOOK_CHAIN = getattr(_TRITON_KNOBS, "HookChain", None)
+
+
+def _hook_inactive(hook) -> bool:
     if hook is None:
-        return False
-    calls = getattr(hook, "calls", None)
-    return bool(calls) if calls is not None else True
+        return True
+    if _TRITON_HOOK_CHAIN is not None and type(hook) is _TRITON_HOOK_CHAIN:
+        return not hook.calls
+    # Conservatively treat unknown non-None hook objects as active.
+    return False
 
 
-def _has_triton_launch_hooks() -> bool:
-    runtime_knobs = _TRITON_RUNTIME_KNOBS
-    if runtime_knobs is None:
+def _triton_hooks_clear(entries=()) -> bool:
+    """Return True only when no Triton/FlagPrism debug or launch hooks are active."""
+    knobs = getattr(triton, "knobs", None)
+    runtime = getattr(knobs, "runtime", None) if knobs is not None else None
+    if runtime is not None:
+        if getattr(runtime, "debug", False):
+            return False
+        if not _hook_inactive(getattr(runtime, "launch_enter_hook", None)):
+            return False
+        if not _hook_inactive(getattr(runtime, "launch_exit_hook", None)):
+            return False
+    if knobs is not None:
+        compilation = getattr(knobs, "compilation", None)
+        if compilation is not None and getattr(
+            compilation, "instrumentation_mode", False
+        ):
+            return False
+    prism = sys.modules.get("flagtree._flagprism")
+    if prism is not None and getattr(prism, "_components", None):
         return False
-    return _hook_active(runtime_knobs.launch_enter_hook) or _hook_active(
-        runtime_knobs.launch_exit_hook
-    )
+    for entry in entries:
+        if getattr(entry, "pre_run_hooks", None):
+            return False
+        jit_fn = getattr(entry, "jit_function", None)
+        if jit_fn is not None and getattr(jit_fn, "pre_run_hooks", None):
+            return False
+    return True
 
 
 class _FastKernelHandle(NamedTuple):
@@ -326,10 +354,30 @@ def _pack_compiled_launcher(compiled, grid, tail_args, constants) -> _CompiledLa
     return _CompiledLauncher(runner=runner, fast=fast, fixed_args=fixed_args)
 
 
+def _resolve_ep8_group_identity(group) -> tuple[object | None, bool]:
+    """Pin the concrete ProcessGroup object used to authorize EP8 IPC teardown."""
+    if group is not None:
+        return group, False
+    c10d = getattr(dist, "distributed_c10d", None)
+    get_default = getattr(c10d, "_get_default_group", None) if c10d is not None else None
+    if callable(get_default):
+        try:
+            pg = get_default()
+            if pg is not None:
+                return pg, True
+        except Exception:
+            pass
+    world_pg = getattr(getattr(dist, "group", None), "WORLD", None)
+    if world_pg is not None:
+        return world_pg, True
+    return None, True
+
+
 class _HipIpcSlab:
     def __init__(self, size, device, group):
         self.device = device
         self.group = group
+        self._group_identity = _resolve_ep8_group_identity(group)
         self.base = ct.c_void_p()
         self.peer_bases = []
         self._mapped = []
@@ -394,21 +442,274 @@ class _HipIpcSlab:
             device=self.device,
         )
 
+    def _abandon_local(self):
+        # Drop local references without hipFree so surviving peers cannot UAF
+        # before driver cleanup on process exit.
+        self._mapped.clear()
+        self.peer_bases.clear()
+        self.base = ct.c_void_p()
+
     def _free(self):
         if self.base.value is not None:
             _hip_call("hipFree", self.base)
             self.base = ct.c_void_p()
 
-    def close(self):
-        with torch.cuda.device(self.device):
-            torch.cuda.synchronize(self.device)
-            dist.barrier(group=self.group)
-            for pointer in self._mapped:
-                _hip_call("hipIpcCloseMemHandle", pointer)
-            self._mapped.clear()
-            self.peer_bases.clear()
-            dist.barrier(group=self.group)
-            self._free()
+    def close(self, *, force_local_abort: bool = False):
+        _close_ipc_slabs_collectively([self], force_local_abort=force_local_abort)
+
+
+def _close_ipc_slabs_collectively(
+    slabs: list[_HipIpcSlab],
+    *,
+    force_local_abort: bool = False,
+    poisoned: bool = False,
+    on_poisoned: Callable[[], None] | None = None,
+    group_identity: tuple[object | None, bool] | None = None,
+) -> None:
+    """Three-phase collective IPC teardown preventing deadlock and cross-rank UAF.
+
+    Phase 1: Synchronize each rank's device and exchange ``(poisoned, sync_err)``
+             via ``all_gather_object``. If any rank fails synchronization or
+             consensus fails, all 8 ranks mark poisoned, skip all
+             ``hipIpcCloseMemHandle`` and ``hipFree`` calls, and raise.
+    Phase 2: Close all remote IPC handles across all slabs (collecting errors
+             without raising mid-loop) and exchange errors via ``all_gather_object``.
+             If any rank fails unmapping or consensus fails, all 8 ranks mark
+             poisoned, skip all ``hipFree`` calls, and raise.
+    Phase 3: Only after Phase 1 and Phase 2 succeed on all 8 ranks, free all
+             local IPC allocations and exchange local ``hipFree`` errors across
+             all 8 ranks. Local frees cannot be rolled back; if Phase 3
+             ``all_gather_object`` fails asymmetrically on a degraded transport
+             link, the failing rank marks poisoned, warns, and raises while the
+             outer worker supervisor (e.g., SGLang / torchrun) must terminate
+             and recreate the EP8 worker group.
+    """
+    live_slabs = [
+        s
+        for s in slabs
+        if s is not None and (s.base.value is not None or bool(s._mapped))
+    ]
+    if not live_slabs:
+        return
+    if force_local_abort:
+        if on_poisoned is not None:
+            on_poisoned()
+        for slab in live_slabs:
+            slab._abandon_local()
+        return
+
+    first = live_slabs[0]
+    device = first.device
+    group = first.group
+
+    # Refuse single-rank fallback or teardown across a destroyed/recreated
+    # ProcessGroup: every live slab must carry an explicit _group_identity
+    # matching the exact original 8-rank ProcessGroup before any IPC call.
+    expected_identity = (
+        group_identity
+        if group_identity is not None
+        else getattr(first, "_group_identity", None)
+    )
+    if (
+        not isinstance(expected_identity, tuple)
+        or len(expected_identity) != 2
+        or expected_identity[0] is None
+    ):
+        expected_identity = None
+    else:
+        exp_pg, exp_used_default = expected_identity
+        for slab in live_slabs:
+            slab_ident = getattr(slab, "_group_identity", None)
+            if (
+                not isinstance(slab_ident, tuple)
+                or len(slab_ident) != 2
+                or slab_ident[0] is not exp_pg
+                or bool(slab_ident[1]) != bool(exp_used_default)
+            ):
+                expected_identity = None
+                break
+
+    dist_active = dist.is_available() and dist.is_initialized()
+    group_ok = False
+    orig_pg = None
+    if dist_active and expected_identity is not None:
+        orig_pg, used_default_group = expected_identity
+        try:
+            if used_default_group:
+                cur_pg, _ = _resolve_ep8_group_identity(None)
+                if cur_pg is orig_pg:
+                    group_ok = dist.get_world_size(orig_pg) == _WORLD
+            else:
+                group_ok = dist.get_world_size(orig_pg) == _WORLD
+        except Exception:
+            group_ok = False
+    if not group_ok:
+        if on_poisoned is not None:
+            on_poisoned()
+        for slab in live_slabs:
+            slab._abandon_local()
+        if not dist_active:
+            msg = (
+                "Cannot close EP8 IPC workspace without an active distributed process "
+                "group; aborting IPC free to prevent cross-rank UAF"
+            )
+        else:
+            msg = (
+                "Cannot close EP8 IPC workspace: original EP8 ProcessGroup is no "
+                "longer active or was replaced; aborting IPC free to prevent "
+                "cross-rank UAF"
+            )
+        warnings.warn(msg, stacklevel=3)
+        raise RuntimeError(msg)
+
+    # Pin all three collective phases strictly to the verified original
+    # ProcessGroup object (never None) to close any default-group swap window.
+    group = orig_pg
+
+    # Phase 1: Device synchronize + 8-rank consensus.
+    local_sync_err: str | None = None
+    try:
+        with torch.cuda.device(device):
+            torch.cuda.synchronize(device)
+    except Exception as exc:
+        local_sync_err = repr(exc)
+
+    try:
+        peer_phase1 = [None] * _WORLD
+        dist.all_gather_object(
+            peer_phase1, (bool(poisoned), local_sync_err), group=group
+        )
+    except Exception as exc:
+        if on_poisoned is not None:
+            on_poisoned()
+        for slab in live_slabs:
+            slab._abandon_local()
+        warnings.warn(
+            "EP8 IPC close Phase 1 consensus failed; skipping hipIpcCloseMemHandle "
+            "and hipFree to prevent cross-rank UAF",
+            stacklevel=3,
+        )
+        raise RuntimeError(
+            f"EP8 IPC close Phase 1 consensus failed: {exc!r}"
+        ) from exc
+
+    if any(p_flag for p_flag, _ in peer_phase1) and on_poisoned is not None:
+        on_poisoned()
+    sync_failures = [
+        (r, err) for r, (_, err) in enumerate(peer_phase1) if err is not None
+    ]
+    if sync_failures:
+        if on_poisoned is not None:
+            on_poisoned()
+        for slab in live_slabs:
+            slab._abandon_local()
+        warnings.warn(
+            "EP8 IPC close Phase 1 synchronize failed on one or more ranks; "
+            "skipping hipIpcCloseMemHandle and hipFree to prevent cross-rank UAF",
+            stacklevel=3,
+        )
+        raise RuntimeError(
+            f"EP8 IPC close Phase 1 synchronize failed: {sync_failures}"
+        )
+
+    # Phase 2: Close all remote IPC mappings across all slabs + 8-rank consensus.
+    # Wrap torch.cuda.device(device) itself so context entry/exit failures cannot
+    # skip the Phase 2 collective exchange.
+    local_close_errs: list[str] = []
+    try:
+        with torch.cuda.device(device):
+            for slab in live_slabs:
+                for pointer in slab._mapped:
+                    try:
+                        _hip_call("hipIpcCloseMemHandle", pointer)
+                    except Exception as exc:
+                        local_close_errs.append(repr(exc))
+                slab._mapped.clear()
+                slab.peer_bases.clear()
+    except Exception as exc:
+        local_close_errs.append(repr(exc))
+        for slab in live_slabs:
+            slab._mapped.clear()
+            slab.peer_bases.clear()
+
+    try:
+        peer_close_errs = [None] * _WORLD
+        dist.all_gather_object(peer_close_errs, local_close_errs, group=group)
+    except Exception as exc:
+        if on_poisoned is not None:
+            on_poisoned()
+        for slab in live_slabs:
+            slab._abandon_local()
+        warnings.warn(
+            "EP8 IPC close Phase 2 consensus failed; skipping hipFree to prevent "
+            "cross-rank UAF",
+            stacklevel=3,
+        )
+        raise RuntimeError(
+            f"EP8 IPC close Phase 2 consensus failed: {exc!r}"
+        ) from exc
+
+    close_failures = [
+        (r, errs) for r, errs in enumerate(peer_close_errs) if errs
+    ]
+    if close_failures:
+        if on_poisoned is not None:
+            on_poisoned()
+        for slab in live_slabs:
+            slab._abandon_local()
+        warnings.warn(
+            "EP8 IPC close Phase 2 hipIpcCloseMemHandle failed on one or more ranks; "
+            "skipping hipFree to prevent cross-rank UAF",
+            stacklevel=3,
+        )
+        raise RuntimeError(
+            f"EP8 IPC close Phase 2 remote IPC unmap failed: {close_failures}"
+        )
+
+    # Phase 3: All 8 ranks confirmed stopped and unmapped; free local slabs and
+    # exchange any local hipFree errors across all 8 ranks so every rank marks
+    # poisoned and raises consistently.
+    local_free_errs: list[str] = []
+    try:
+        with torch.cuda.device(device):
+            for slab in live_slabs:
+                try:
+                    slab._free()
+                except Exception as exc:
+                    local_free_errs.append(repr(exc))
+                    slab._abandon_local()
+    except Exception as exc:
+        local_free_errs.append(repr(exc))
+        for slab in live_slabs:
+            slab._abandon_local()
+
+    try:
+        peer_free_errs = [None] * _WORLD
+        dist.all_gather_object(peer_free_errs, local_free_errs, group=group)
+    except Exception as exc:
+        if on_poisoned is not None:
+            on_poisoned()
+        warnings.warn(
+            "EP8 IPC close Phase 3 consensus failed after local hipFree; "
+            "asymmetric transport failure cannot be synchronized on a degraded "
+            "process group—the outer worker supervisor must terminate and "
+            "recreate the EP8 worker group",
+            stacklevel=3,
+        )
+        raise RuntimeError(
+            "EP8 IPC close Phase 3 consensus failed (outer worker supervisor "
+            f"must terminate and recreate the EP8 worker group): {exc!r}"
+        ) from exc
+
+    free_failures = [
+        (r, errs) for r, errs in enumerate(peer_free_errs) if errs
+    ]
+    if free_failures:
+        if on_poisoned is not None:
+            on_poisoned()
+        raise RuntimeError(
+            f"EP8 IPC close Phase 3 local hipFree failed: {free_failures}"
+        )
 
 
 def _require_tensor(tensor, name, shape, dtype, device):
@@ -657,13 +958,17 @@ class _PersistentSyncState:
             self._slab = None
             raise RuntimeError(f"persistent state allocation failed: {errors}")
 
-    def close(self):
-        if self._slab is not None:
-            self._slab.close()
-            self._slab = None
-            self.flags = self.flag_peers = None
-            self.token_arrived = self.token_arrived_peers = None
-            self.released = self.rank_released = None
+    def _clear_views(self):
+        self._slab = None
+        self.flags = self.flag_peers = None
+        self.token_arrived = self.token_arrived_peers = None
+        self.released = self.rank_released = None
+
+    def close(self, *, force_local_abort: bool = False):
+        slab = self._slab
+        self._clear_views()
+        if slab is not None:
+            slab.close(force_local_abort=force_local_abort)
 
 
 @contextmanager
@@ -744,6 +1049,12 @@ class HygonFP8MegaMoEWorkspace:
     have overlapping launches; workspaces sharing one
     ``HygonFP8MegaMoELocalScratchPool`` must likewise execute mutually
     exclusively.
+
+    Failure-poisoning contract: if any rank fails after kernel submission
+    begins (``prep`` or ``main``), that workspace is permanently marked
+    poisoned because the EP8 epoch may have diverged. All 8 ranks must
+    collectively close/destroy and recreate the EP8 workspace group before
+    resuming execution.
     """
 
     _prepared_weights_class = HygonFP8MegaMoEWeights
@@ -759,39 +1070,114 @@ class HygonFP8MegaMoEWorkspace:
         ncta=None,
         local_scratch_pool=None,
     ):
+        # Pre-group uncommunicable preconditions fail locally before collectives.
+        if not dist.is_available() or not dist.is_initialized():
+            raise NotImplementedError(
+                "FP8 MegaMoE requires an initialized EP8 process group"
+            )
+        world = dist.get_world_size(group)
+        if world != _WORLD:
+            raise NotImplementedError(
+                f"FP8 MegaMoE requires a local EP8 process group (got world_size={world})"
+            )
+        rank = dist.get_rank(group)
+        if not (0 <= rank < _WORLD):
+            raise ValueError(f"FP8 MegaMoE requires 0 <= rank < {_WORLD} (got rank={rank})")
+        self._group_identity = _resolve_ep8_group_identity(group)
+
+        # Post-group local validation is aggregated collectively across all 8 ranks
+        # so a single failing rank never strands healthy peers at the first collective.
+        local_err: tuple[str, str] | None = None
+        expected_ctas = 256
+        resolved_ncta = expected_ctas if ncta is None else ncta
+        resolved_device = None
         if (
             not isinstance(tokens, int)
             or isinstance(tokens, bool)
             or not 1 <= tokens <= _MAX_TOKENS
         ):
-            raise ValueError(f"FP8 MegaMoE supports 1..{_MAX_TOKENS} rows per rank")
-        if not dist.is_initialized() or dist.get_world_size(group) != _WORLD:
-            raise NotImplementedError("FP8 MegaMoE requires a local EP8 process group")
-        if not torch.version.hip or not torch.cuda.is_available():
-            raise NotImplementedError("FP8 MegaMoE requires BW1101 gfx938")
-        current = torch.device("cuda", torch.cuda.current_device())
-        if device is None or device == "cuda" or device == torch.device("cuda"):
-            device = current
-        elif isinstance(device, int):
-            device = torch.device("cuda", device)
-        else:
-            device = torch.device(device)
-        if (
-            device != current
-            or torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
-            != "gfx938"
+            local_err = (
+                "ValueError",
+                f"FP8 MegaMoE supports 1..{_MAX_TOKENS} rows per rank",
+            )
+        elif (
+            isinstance(resolved_ncta, bool)
+            or not isinstance(resolved_ncta, int)
+            or resolved_ncta < 1
         ):
-            raise NotImplementedError(
-                "FP8 MegaMoE requires the current device to be gfx938"
+            local_err = ("ValueError", "ncta must be a positive integer")
+        elif not torch.version.hip or not torch.cuda.is_available():
+            local_err = ("NotImplementedError", "FP8 MegaMoE requires BW1101 gfx938")
+        else:
+            try:
+                current = torch.device("cuda", torch.cuda.current_device())
+                if device is None or device == "cuda" or device == torch.device("cuda"):
+                    resolved_device = current
+                elif isinstance(device, int):
+                    resolved_device = torch.device("cuda", device)
+                else:
+                    resolved_device = torch.device(device)
+                if (
+                    resolved_device != current
+                    or torch.cuda.get_device_properties(
+                        resolved_device
+                    ).gcnArchName.split(":")[0]
+                    != "gfx938"
+                ):
+                    local_err = (
+                        "NotImplementedError",
+                        "FP8 MegaMoE requires the current device to be gfx938",
+                    )
+            except Exception as exc:
+                local_err = (type(exc).__name__, str(exc))
+
+        local_geom = None
+        geom_tuple = None
+        if local_err is None:
+            geom_tuple = _bucket_geometry(tokens)
+            route_slots_i, _, _, block_m_i, _, _, compact_i, _, _, _, _ = geom_tuple
+            mask_words_init = triton.cdiv(route_slots_i, 32) if compact_i else 0
+            bitmap_stride_init = triton.next_power_of_2(max(1, mask_words_init))
+            local_geom = (
+                _IPC_LAYOUT_VERSION,
+                tokens,
+                bool(compact_i),
+                block_m_i,
+                bitmap_stride_init,
+                resolved_ncta,
             )
 
+        peer_states = [None] * _WORLD
+        dist.all_gather_object(peer_states, (local_err, local_geom), group=group)
+        peer_errs = [err for err, _ in peer_states if err is not None]
+        if peer_errs:
+            if local_err is not None:
+                err_cls_name, err_msg = local_err
+                if err_cls_name == "ValueError":
+                    raise ValueError(err_msg)
+                if err_cls_name == "NotImplementedError":
+                    raise NotImplementedError(err_msg)
+                raise RuntimeError(f"{err_cls_name}: {err_msg}")
+            raise RuntimeError(
+                f"EP8 workspace initialization failed on peer rank(s): {peer_errs}"
+            )
+        peer_geoms = [geom for _, geom in peer_states]
+        if any(geom != local_geom for geom in peer_geoms):
+            raise ValueError(
+                "all EP8 ranks must construct HygonFP8MegaMoEWorkspace with "
+                "identical geometry (ipc_layout_version, cap_tokens, compact, "
+                f"block_m, bitmap_stride, ncta): {peer_geoms}"
+            )
+
+        device = resolved_device
+        ncta = resolved_ncta
         self.tokens = tokens
         self.device = device
         self._device_index = device.index
         self._device_is_gfx938 = _is_gfx938(device)
         self._hidden_shape = (tokens, _HIDDEN)
         self._route_shape = (tokens, _TOP_K)
-        self.rank = dist.get_rank(group)
+        self.rank = rank
         self._local_scratch_pool = local_scratch_pool
         self._slab = None
         self._persistent_sync = None
@@ -813,24 +1199,10 @@ class HygonFP8MegaMoEWorkspace:
             ring_rows,
             needs_activation,
             needs_ratios,
-        ) = _bucket_geometry(tokens)
+        ) = geom_tuple
         self._quant_group = quant_group
         self._block_m = block_m
         self._ring_slots = ring_slots
-        expected_ctas = 256
-        if ncta is None:
-            ncta = expected_ctas
-        mask_words_init = triton.cdiv(route_slots, 32) if compact else 0
-        bitmap_stride_init = triton.next_power_of_2(max(1, mask_words_init))
-        local_geom = (tokens, bool(compact), block_m, bitmap_stride_init, ncta)
-        peer_geoms = [None] * _WORLD
-        dist.all_gather_object(peer_geoms, local_geom, group=group)
-        if any(geom != local_geom for geom in peer_geoms):
-            raise ValueError(
-                "all EP8 ranks must construct HygonFP8MegaMoEWorkspace with "
-                "identical geometry (cap_tokens, compact, block_m, bitmap_stride, ncta): "
-                f"{peer_geoms}"
-            )
 
         i32, f32, bf16, fp8 = (
             torch.int32,
@@ -862,9 +1234,12 @@ class HygonFP8MegaMoEWorkspace:
             offsets.append(size)
             size += prod(shape) * dtype.itemsize
 
-        remapped_ids = torch.empty((tokens, _TOP_K), dtype=torch.int64, device=device)
         slab = _HipIpcSlab(size, device, group)
+        view_error = None
         try:
+            remapped_ids = torch.empty(
+                (tokens, _TOP_K), dtype=torch.int64, device=device
+            )
             quantized, scales, ids, mixing, partials = (
                 slab.view(offset, shape, dtype)
                 for offset, (shape, dtype) in zip(offsets, definitions)
@@ -872,9 +1247,13 @@ class HygonFP8MegaMoEWorkspace:
             qa_peers = slab.pointers(offsets[0])
             scale_peers = slab.pointers(offsets[1])
             partial_peers = slab.pointers(offsets[4])
-        except Exception:
+        except Exception as exc:
+            view_error = f"{type(exc).__name__}: {exc}"
+        view_errors = [None] * _WORLD
+        dist.all_gather_object(view_errors, view_error, group=group)
+        if any(err is not None for err in view_errors):
             slab.close()
-            raise
+            raise RuntimeError(f"HIP IPC slab view setup failed: {view_errors}")
         self._slab = slab
         self._staging = (quantized, scales, remapped_ids, ids, mixing)
         self._peers = (qa_peers, scale_peers, partial_peers)
@@ -1173,6 +1552,16 @@ class HygonFP8MegaMoEWorkspace:
                 "must be called only once per weight tensor"
             )
         self._validate_raw_weights(w1, w1_scale, w2, w2_scale)
+        if (
+            _storages_overlap(w1, w2)
+            or _storages_overlap(w1, w1_scale)
+            or _storages_overlap(w1, w2_scale)
+            or _storages_overlap(w2, w1_scale)
+            or _storages_overlap(w2, w2_scale)
+        ):
+            raise ValueError(
+                "in-place weight tensors (w1, w2, w1_scale, w2_scale) must not alias each other"
+            )
         e, output_channels, hidden = w1.shape
         k, n = self._prepared_w1_k, 128
         assert k == n == 128
@@ -1243,20 +1632,66 @@ class HygonFP8MegaMoEWorkspace:
         _mark_storage_packed_in_place(w2)
         return self._prepared_weights_class((packed_w1, w1_scale, packed_w2, w2_scale))
 
-    def close(self):
-        """Collectively release HIP IPC mappings after all captured graphs are destroyed."""
+    def close(self, *, force_local_abort: bool = False):
+        """Collectively release HIP IPC mappings via three-phase 8-rank consensus.
+
+        Default ``force_local_abort=False`` runs one workspace-wide three-phase
+        consensus across all IPC slabs (Phase 1 device sync consensus -> Phase 2
+        remote IPC unmap consensus -> Phase 3 local ``hipFree`` + error exchange)
+        verified against the exact original EP8 ``ProcessGroup`` identity. Any
+        sync or unmap failure—or a destroyed/replaced ``ProcessGroup``—poisons
+        all 8 ranks and skips ``hipFree`` to prevent cross-rank UAF. If Phase 3
+        ``all_gather_object`` fails asymmetrically after local ``hipFree`` on a
+        degraded transport link, the failing rank poisons and raises while the
+        outer worker supervisor must terminate and recreate the EP8 worker group.
+
+        Pass ``force_local_abort=True`` only during emergency worker-group exit
+        when a peer process crashed and cannot reach a collective: it marks the
+        workspace poisoned, warns, skips all collectives, and omits ``hipFree``.
+        """
+        if force_local_abort:
+            self._poisoned = True
+            warnings.warn(
+                "Force-aborting HygonFP8MegaMoEWorkspace locally without collective "
+                "barriers or hipFree; terminate and recreate the entire EP8 worker group",
+                stacklevel=2,
+            )
+        slabs: list[_HipIpcSlab] = []
         if self._route_slab is not None:
-            self._route_slab.close()
+            slabs.append(self._route_slab)
             self._route_slab = None
         if self._persistent_sync is not None:
-            self._persistent_sync.close()
+            sync_slab = getattr(self._persistent_sync, "_slab", None)
+            if sync_slab is not None:
+                slabs.append(sync_slab)
+            if hasattr(self._persistent_sync, "_clear_views"):
+                self._persistent_sync._clear_views()
+            else:
+                self._persistent_sync.close()
             self._persistent_sync = None
-        self._persistent_launchers.clear()
-        self._dynamic_launchers.clear()
         if self._slab is not None:
-            self._slab.close()
+            slabs.append(self._slab)
             self._slab = self._partials = None
             self._staging = self._peers = ()
+        self._persistent_launchers.clear()
+        self._dynamic_launchers.clear()
+        getattr(self, "_warmed_tle_requests", {}).clear()
+        getattr(self, "_host_plans", {}).clear()
+        getattr(self, "_failed_host_plan_keys", set()).clear()
+        self._fast_host_plan = None
+        self._fast_host_plan_tle = None
+        self._output_orig = None
+
+        def _mark_poisoned():
+            self._poisoned = True
+
+        _close_ipc_slabs_collectively(
+            slabs,
+            force_local_abort=force_local_abort,
+            poisoned=bool(getattr(self, "_poisoned", False)),
+            on_poisoned=_mark_poisoned,
+            group_identity=getattr(self, "_group_identity", None),
+        )
 
     def is_warmed(
         self,
@@ -1410,6 +1845,7 @@ class HygonFP8MegaMoEWorkspace:
             )
             self._warmup_persistent(key, args_prep, args_main)
             return
+        _validate_workspace_output(self)
         place = placement if placement is not None else topk_ids
         if (
             hidden.data_ptr()
@@ -1444,31 +1880,31 @@ class HygonFP8MegaMoEWorkspace:
         if (
             prep_fast is not None
             and main_fast is not None
-            and not _has_triton_launch_hooks()
+            and _triton_hooks_clear(_MEGAMOE_JIT_ENTRIES)
         ):
             prep_run, pgx, pgy, pgz, prep_fn, prep_meta = prep_fast
             main_run, mgx, mgy, mgz, main_fn, main_meta = main_fast
             # Direct Triton CompiledKernel.run(gx, gy, gz, stream, fn, meta,
             # launch_metadata, launch_enter_hook, launch_exit_hook, *args).
             # Passing None for the three hook/metadata slots is safe because
-            # _has_triton_launch_hooks() was checked above.
-            prep_run(
-                pgx,
-                pgy,
-                pgz,
-                stream,
-                prep_fn,
-                prep_meta,
-                None,  # launch_metadata
-                None,  # launch_enter_hook
-                None,  # launch_exit_hook
-                hidden,
-                topk_ids,
-                topk_weights,
-                place,
-                *prep_fixed,
-            )
+            # _triton_hooks_clear() was checked above.
             try:
+                prep_run(
+                    pgx,
+                    pgy,
+                    pgz,
+                    stream,
+                    prep_fn,
+                    prep_meta,
+                    None,  # launch_metadata
+                    None,  # launch_enter_hook
+                    None,  # launch_exit_hook
+                    hidden,
+                    topk_ids,
+                    topk_weights,
+                    place,
+                    *prep_fixed,
+                )
                 main_run(
                     mgx,
                     mgy,
@@ -1486,16 +1922,25 @@ class HygonFP8MegaMoEWorkspace:
                     shared_arg,
                     *main_fixed,
                 )
-            except Exception:
+            except BaseException:
                 self._poisoned = True
                 raise
         else:
-            prep_runner(
-                hidden, topk_ids, topk_weights, place, *prep_fixed, stream=stream
+            prep_jit = (
+                _prepare_bitmap_dispatch
+                if getattr(self, "_mask_words", 0)
+                else _prepare_routed_dispatch
             )
+            for hook in getattr(prep_jit, "pre_run_hooks", ()):
+                hook(hidden, topk_ids, topk_weights, place, *prep_fixed)
             try:
+                prep_runner(
+                    hidden, topk_ids, topk_weights, place, *prep_fixed, stream=stream
+                )
+                for hook in getattr(_persistent_fp8_megamoe, "pre_run_hooks", ()):
+                    hook(w1, s1, w2, s2, shared_arg, *main_fixed)
                 main_runner(w1, s1, w2, s2, shared_arg, *main_fixed, stream=stream)
-            except Exception:
+            except BaseException:
                 self._poisoned = True
                 raise
 
@@ -1663,6 +2108,9 @@ class HygonFP8MegaMoEWorkspace:
         dist.all_gather_object(errors, local_error, group=group)
         if any(error is not None for error in errors):
             raise RuntimeError(f"persistent warmup failed: {errors}")
+        for cached in tuple(getattr(self, "_dynamic_launchers", {})):
+            if isinstance(cached, tuple) and cached and cached[0] == key:
+                del self._dynamic_launchers[cached]
         self._persistent_launchers[key] = (
             launchers,
             (
@@ -1727,9 +2175,14 @@ class HygonFP8MegaMoEWorkspace:
         """
         if self._slab is None or self.sync_status is None:
             raise RuntimeError("HygonFP8MegaMoEWorkspace is closed")
-        torch.cuda.synchronize(self.device)
-        status = int(self.sync_status.item())
+        try:
+            torch.cuda.synchronize(self.device)
+            status = int(self.sync_status.item())
+        except BaseException:
+            self._poisoned = True
+            raise
         if status != 0:
+            self._poisoned = True
             epoch = int(self._epoch.item()) if self._epoch is not None else -1
             raise RuntimeError(
                 "Hygon FP8 MegaMoE reported an internal synchronization timeout; "
@@ -1741,6 +2194,38 @@ class HygonFP8MegaMoEWorkspace:
 
     def __exit__(self, *exc):
         self.close()
+
+
+def _validate_workspace_output(workspace) -> torch.Tensor:
+    """Verify workspace._output integrity before submitting any kernel."""
+    out = getattr(workspace, "_output", None)
+    expected_shape = (workspace.tokens, _HIDDEN)
+    if (
+        type(out) is not torch.Tensor
+        or out.device != workspace.device
+        or out.dtype is not torch.bfloat16
+        or out.shape != expected_shape
+        or not out.is_contiguous()
+        or out.requires_grad
+        or out.data_ptr() == 0
+        or (out.data_ptr() & 15) != 0
+    ):
+        raise RuntimeError(
+            "Hygon FP8 MegaMoE workspace output buffer is invalid or mutated"
+        )
+    orig = getattr(workspace, "_output_orig", None)
+    if orig is not None and out is not orig:
+        raise RuntimeError(
+            "Hygon FP8 MegaMoE workspace output buffer was replaced; "
+            "close and recreate the EP8 workspace group"
+        )
+    expected_ptr = getattr(workspace, "_output_data_ptr", None)
+    if expected_ptr is not None and out.data_ptr() != expected_ptr:
+        raise RuntimeError(
+            "Hygon FP8 MegaMoE workspace output buffer storage was rebound; "
+            "close and recreate the EP8 workspace group"
+        )
+    return out
 
 
 def _validate_call(
@@ -1809,7 +2294,9 @@ def _validate_call(
         raise NotImplementedError("gfx938 FP8 MegaMoE specializes SwiGLU clamp at 10")
     if not isfinite(output_scale):
         raise ValueError("output_scale must be finite")
-    return _validate_packed_weights(weights, workspace._prepared_weights_class, device)
+    packed = _validate_packed_weights(weights, workspace._prepared_weights_class, device)
+    _validate_workspace_output(workspace)
+    return packed
 
 
 def _is_gfx938(device=None) -> bool:
@@ -1853,7 +2340,9 @@ def megamoe_fp8(
     ``workspace.sync_status`` after synchronizing the stream. Safe alongside
     unrelated concurrent streams, but a single ``workspace`` (or multiple
     workspaces sharing one ``HygonFP8MegaMoELocalScratchPool``) must not be
-    invoked concurrently across streams.
+    invoked concurrently across streams. If a launch fails after kernel
+    submission begins, the workspace is permanently poisoned and all 8
+    ranks must collectively close and recreate the EP8 workspace group.
 
     Collective shape contract (EP8 equal-row requirement):
         Every rank in the EP8 group must pass the **exact same** ``hidden.shape[0]``
@@ -2047,6 +2536,7 @@ def _prepare_routed_dispatch(
     pid = tl.program_id(0)
     prev_epoch = tl.load(epoch)
     bad_epoch = (prev_epoch < 0) | (prev_epoch >= 0x3FFFFFFE)
+    sticky_bad = tl.load(status) != 0
     era = tl.where(bad_epoch, tl.maximum(prev_epoch, 1), prev_epoch + 1)
     cur_parity = era & 1
     if pid < ROWS:
@@ -2071,7 +2561,7 @@ def _prepare_routed_dispatch(
             HAS_SHARED,
         )
     else:
-        if not bad_epoch:
+        if not (bad_epoch | sticky_bad):
             slot = (pid - ROWS) * 256 + tl.arange(0, 256)
             active = slot < ROWS * 6
             expert = tl.load(topk_ids + slot, active, -1)
@@ -2088,13 +2578,21 @@ def _prepare_routed_dispatch(
                 sem="relaxed",
                 scope="gpu",
             )
+            max_inbox = CAP_TOKENS * 6
+            in_bounds = valid & (ordinal >= 0) & (ordinal < max_inbox)
+            # status is a sticky non-zero failure flag: prep OOB uses atomic_or(..., 1)
+            # to avoid clobbering prior bits, while legacy main-kernel timeout paths still
+            # write atomic_xchg(..., 1); treat any status != 0 as fatal without assuming
+            # lossless bitmask preservation across all historical paths.
+            if tl.sum((valid & (~in_bounds)).to(tl.int32), 0) > 0:
+                tl.atomic_or(status, 1, sem="release", scope="sys")
             dest = tl.load(inbox_peers + safe // 48).to(tl.pointer_type(tl.int32))
             tl.store(
                 dest
-                + ((cur_parity * 48 + (safe % 48)) * 8 + PE) * (CAP_TOKENS * 6)
-                + tl.where(valid, ordinal, 0),
+                + ((cur_parity * 48 + (safe % 48)) * 8 + PE) * max_inbox
+                + tl.where(in_bounds, ordinal, 0),
                 slot,
-                valid,
+                in_bounds,
             )
     if pid == 0:
         tl.store(tickets + tl.arange(0, 8), 0)
@@ -2191,6 +2689,7 @@ def _prepare_bitmap_dispatch(
     pid = tl.program_id(0)
     prev_epoch = tl.load(epoch)
     bad_epoch = (prev_epoch < 0) | (prev_epoch >= 0x3FFFFFFE)
+    sticky_bad = tl.load(status) != 0
     era = tl.where(bad_epoch, tl.maximum(prev_epoch, 1), prev_epoch + 1)
     cur_parity = era & 1
     if pid < ROWS:
@@ -2215,7 +2714,7 @@ def _prepare_bitmap_dispatch(
             HAS_SHARED,
         )
     else:
-        if not bad_epoch:
+        if not (bad_epoch | sticky_bad):
             words = (ROWS * 6 + 31) // 32
             job = pid - ROWS
             experts = (job // words) * TILE_E + tl.arange(0, TILE_E)
@@ -2922,6 +3421,7 @@ def _persistent_fp8_megamoe(
     EARLY_W2: tl.constexpr = (
         (80 if GROUP == 384 else 64) if HAS_SHARED else (112 if GROUP == 384 else 64)
     )
+    tl.static_assert(2 * DISPATCH + EARLY_W2 <= NCTA)
     FULL: tl.constexpr = (1 << GROUPS) - 1
     ROUTE_SHIFT: tl.constexpr = _ROUTE_SLOT_SHIFT_TL
     ROUTE_MASK: tl.constexpr = _ROUTE_SLOT_MASK_TL
@@ -2941,6 +3441,7 @@ def _persistent_fp8_megamoe(
     prev_parity = cur_parity ^ 1
     local_token_arrived = _peer_i32_ptr(token_arrived_peers, PE)
     pre_p0_sh: tl.constexpr = HAS_SHARED
+    tl.static_assert((not pre_p0_sh) or (EARLY_W2 > 0))
     if pre_p0_sh:
         _pre_disp = (role_id < 2 * DISPATCH) & ((role_id & 1) == 0)
         _pre_ew2 = (EARLY_W2 > 0) & (role_id >= NCTA - EARLY_W2)
@@ -2993,12 +3494,6 @@ def _persistent_fp8_megamoe(
                     t_off < CAP_TOKENS,
                 )
             if not COMPACT:
-                ex_clr = tl.arange(0, triton.next_power_of_2(EXPERTS))
-                tl.store(
-                    send_counts + prev_parity * EXPERTS + ex_clr,
-                    0,
-                    ex_clr < EXPERTS,
-                )
                 experts = tl.arange(0, EPAD)
                 sources = tl.arange(0, WORLD)
                 source_base = tl.load(count_peers + sources).to(
@@ -3047,7 +3542,17 @@ def _persistent_fp8_megamoe(
         if tl.abs(decision) < epoch:
             decision = _publish_epoch(rank_released, epoch, -epoch)
         ok = decision == epoch
-        if not ok:
+        if ok:
+            if (role_id == NCTA - 1) and (not COMPACT):
+                # All 8 ranks have passed epoch P0 (rank_released == epoch), so no peer
+                # can still read prev_parity send_counts (including 0-route experts).
+                ex_clr = tl.arange(0, triton.next_power_of_2(EXPERTS))
+                tl.store(
+                    send_counts + prev_parity * EXPERTS + ex_clr,
+                    0,
+                    ex_clr < EXPERTS,
+                )
+        else:
             tl.atomic_xchg(status, 1, sem="release", scope="sys")
     if (not pre_p0_sh) or p1_synced:
         tl.debug_barrier()
@@ -3899,3 +4404,10 @@ def _w2_return_tile(
             data,
             valid[:, None],
         )
+
+
+_MEGAMOE_JIT_ENTRIES = (
+    _prepare_routed_dispatch,
+    _prepare_bitmap_dispatch,
+    _persistent_fp8_megamoe,
+)
