@@ -36,6 +36,11 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.runtime.backend._enflame.ops.topk_softmax import (
+    _gcu_int64_enabled,
+    _int32_slot_view,
+)
+
 logger = logging.getLogger(__name__)
 
 # GCU launch limits (triton.backends.enflame.backend.GcuLauncher):
@@ -404,6 +409,15 @@ def topk_softplus_sqrt(
     if num_tokens == 0:
         return
 
+    if topk_indices.dtype not in (torch.int32, torch.int64):
+        raise TypeError("topk_indices must be int32 or int64")
+    kernel_indices = topk_indices
+    if topk_indices.dtype == torch.int64 and not _gcu_int64_enabled():
+        # GCU stores int64 tensors in compact 4-byte slots when true int64 is
+        # disabled; writing through the reported int64 stride would corrupt
+        # the buffer. Reuse the zero-copy int32 slot view from topk_softmax.
+        kernel_indices = _int32_slot_view(topk_indices)
+
     BLOCK_E = triton.next_power_of_2(num_experts)
 
     if input_ids is not None and tid2eid is not None:
@@ -412,7 +426,7 @@ def topk_softplus_sqrt(
         _hash_kernel[grid](
             gating_output,
             topk_weights,
-            topk_indices,
+            kernel_indices,
             token_expert_indices,
             correction_bias if correction_bias is not None else gating_output,
             input_ids,
@@ -439,7 +453,7 @@ def topk_softplus_sqrt(
         _fused_topk_rowbatch_kernel[_token_grid(num_blocks)](
             gating_output,
             topk_weights,
-            topk_indices,
+            kernel_indices,
             token_expert_indices,
             correction_bias if correction_bias is not None else gating_output,
             num_tokens=num_tokens,
@@ -462,7 +476,7 @@ def topk_softplus_sqrt(
     _fused_topk_kernel[grid](
         gating_output,
         topk_weights,
-        topk_indices,
+        kernel_indices,
         token_expert_indices,
         correction_bias if correction_bias is not None else gating_output,
         num_tokens=num_tokens,
@@ -475,26 +489,3 @@ def topk_softplus_sqrt(
         num_warps=1,
         num_stages=1,
     )
-
-
-# ---------------------------------------------------------------------------
-# vLLM torch.ops registration.
-#
-# On the GCU there is no CUDA driver, so vLLM's `_moe_C` extension never loads
-# and `torch.ops._moe_C.topk_softplus_sqrt` stays unregistered: vLLM's
-# `topk_hash_softplus_sqrt` wrapper (used by every DeepSeek-V3/V4-style router
-# path and by this repo's vs-vLLM tests/benchmarks) then fails with
-# `AttributeError: '_OpNamespace' '_moe_C' object has no attribute
-# 'topk_softplus_sqrt'`. Register this backend's Triton implementation under
-# the same qualified name so the wrapper resolves on GCU. Hosts where the
-# native CUDA op is already registered (real CUDA boxes) skip the override.
-# ---------------------------------------------------------------------------
-if not hasattr(torch.ops._moe_C, "topk_softplus_sqrt"):
-    _moe_c_lib = torch.library.Library("_moe_C", "FRAGMENT")
-    _moe_c_lib.define(
-        "topk_softplus_sqrt(Tensor(a!) topk_weights, Tensor(b!) topk_indices, "
-        "Tensor(c!) token_expert_indices, Tensor gating_output, bool renormalize, "
-        "float routed_scaling_factor, Tensor? correction_bias, Tensor? input_ids, "
-        "Tensor? tid2eid) -> ()"
-    )
-    _moe_c_lib.impl("topk_softplus_sqrt", topk_softplus_sqrt)

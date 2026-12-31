@@ -69,8 +69,36 @@ def _is_thead_fp32_missing_native_kernel(exc: RuntimeError, kwargs: dict) -> boo
     )
 
 
+def _is_enflame_native_grid_z_limit(exc: Exception) -> bool:
+    return (
+        _current_vendor() == "enflame"
+        and type(exc).__name__ == "OutOfResources"
+        and getattr(exc, "name", None) == "grid.z"
+    )
+
+
+def _is_enflame_multitoken_sequence(kwargs: dict) -> bool:
+    if _current_vendor() != "enflame":
+        return False
+    q = kwargs.get("q")
+    if not isinstance(q, torch.Tensor) or q.ndim < 2:
+        return False
+    cu_seqlens = kwargs.get("cu_seqlens")
+    if isinstance(cu_seqlens, torch.Tensor):
+        num_seqs = cu_seqlens.shape[0] - 1
+    else:
+        num_seqs = q.shape[0]
+    return q.shape[1] > num_seqs
+
+
 def _run_native_or_bypass(native_op, **kwargs):
     assert native_op is not flaggems_vllm.fused_sigmoid_gating_delta_rule_update
+    if _is_enflame_multitoken_sequence(kwargs):
+        logging.getLogger(__name__).info(
+            "Bypassing secondary native_op check on enflame: vLLM native "
+            "kernel miscomputes tokens after the first on GCU"
+        )
+        return _NATIVE_BYPASSED
     try:
         native_out = native_op(**kwargs)
     except RuntimeError as exc:
@@ -78,6 +106,15 @@ def _run_native_or_bypass(native_op, **kwargs):
             raise
         logging.getLogger(__name__).info(
             "Bypassing secondary native_op check on thead FP32: %s: %s",
+            type(exc).__name__,
+            exc,
+        )
+        return _NATIVE_BYPASSED
+    except Exception as exc:
+        if not _is_enflame_native_grid_z_limit(exc):
+            raise
+        logging.getLogger(__name__).info(
+            "Bypassing secondary native_op check on enflame: %s: %s",
             type(exc).__name__,
             exc,
         )

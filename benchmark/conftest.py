@@ -24,6 +24,18 @@ import pytest
 import torch
 import yaml
 
+# Enable vllm-ascend custom ops BEFORE importing flaggems_vllm below: that
+# import probes the NPU device/backend, and CANN nnopbase snapshots
+# ASCEND_CUSTOM_OPP_PATH at that moment. The lazy enable_custom_op() inside
+# individual baselines comes after it, i.e. too late, and custom ops then
+# fail with "The tiling function does not exist" (EZ1008).
+try:
+    from vllm_ascend.utils import enable_custom_op
+
+    enable_custom_op()
+except ImportError:
+    pass
+
 import flaggems_vllm
 from flaggems_vllm.runtime import torch_device_fn
 
@@ -732,6 +744,7 @@ def _configure_baseline(config, item_path):
     # Live same-device comparisons must not load or inherit an NVIDIA file.
     if is_benchmark and (vendor_name, op) in (
         ("nvidia", "moe_unpermute"),
+        ("nvidia", "run_kda_projection_overlap"),
         ("hygon", "quantize_and_insert_k_cache"),
         ("mthreads", "mamba_mixer2"),
         ("mthreads", "quantize_and_insert_k_cache"),

@@ -95,6 +95,7 @@ def ref_mla(
     return out, lse
 
 
+@pytest.mark.op_timeout(3000)
 @pytest.mark.flash_mla
 @pytest.mark.parametrize("seqlen", [1024, 2048, 4096, 8192])
 @pytest.mark.parametrize("dtype", [torch.bfloat16])

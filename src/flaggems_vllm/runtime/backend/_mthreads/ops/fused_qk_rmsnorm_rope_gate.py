@@ -16,12 +16,12 @@ split for MThreads (MUSA / MTT S5000).
 
 MUSA needs its own copy because the platform's standard stack is FlagTree
 0.7.0 / Triton 3.6.0 and the launch geometry is selected for that backend: one
-program per (token, q-or-k head) and ``num_warps = max(1, head_block // 64)``
-for the 256-wide head block.  The portable module under
-``flaggems_vllm/ops/`` also carries the Ascend/thead overrides and the
-``_num_warps_override`` hook threaded through ``_prepare``; this copy owns the
-merged single-launch kernel and the platform's warp choice instead, so no
-vendor branch is evaluated at runtime.
+program per (token, q-or-k head), every load issued before the math, and a
+warp count chosen from the grid (``_musa_warps``).  The
+portable module under ``flaggems_vllm/ops/`` also carries the Ascend/thead
+overrides and the ``_num_warps_override`` hook threaded through ``_prepare``;
+this copy owns the merged single-launch kernel and the platform's warp choice
+instead, so no vendor branch is evaluated at runtime.
 
 vLLM counterpart: ``vllm.model_executor.layers.fused_qk_norm_rope``
 (``fused_qk_rmsnorm_rope_gate``), used by the Qwen3.5 attention path with
@@ -41,6 +41,7 @@ with ``torch.empty`` and every element of the result comes from the Triton
 kernel.
 """
 
+import logging
 from typing import NamedTuple, Optional, Sequence, Tuple
 
 import torch
@@ -50,107 +51,67 @@ import triton.language as tl
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import tunables
 
+logger = logging.getLogger(__name__)
+
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
 _CACHE_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
 @triton.jit
 def _qk_rmsnorm_rope_head(
-    in_base,
-    w_ptr,
+    x,
+    w,
+    x_rot1,
+    x_rot2,
+    w_rot1,
+    w_rot2,
+    cos,
+    sin,
     out_base,
-    cos_sin_cache_ptr,
-    positions_ptr,
-    token,
-    positions_stride_m,
-    positions_stride_t,
-    cache_stride_p,
+    head_offs,
+    head_mask,
+    rot_offs,
+    rot_mask,
     eps,
     norm_beta,
     head_dim: tl.constexpr,
     rotary_dim: tl.constexpr,
     half_rotary: tl.constexpr,
     INPUT_DTYPE: tl.constexpr,
-    HEAD_BLOCK: tl.constexpr,
-    ROT_HALF_BLOCK: tl.constexpr,
     HAS_PASS: tl.constexpr,
-    HAS_MROPE: tl.constexpr,
-    MROPE_SECTION_H: tl.constexpr,
-    MROPE_SECTION_W: tl.constexpr,
 ):
-    """RMSNorm over the full head + partial NeoX RoPE for one (token, head).
+    """RMSNorm over the full head + partial NeoX RoPE on pre-loaded values.
 
-    ``in_base``/``w_ptr``/``out_base`` are passed fully resolved by the caller,
-    which selects them branch-free (``tl.where`` over offsets): this helper is
-    the single copy of the body, shared by the q and k head sets.
+    The caller issues every load (x/w, the rotary halves of both, cos/sin and
+    the gate copy) before any arithmetic, so their memory latency overlaps
+    instead of serialising behind the reduction; this helper is the single
+    copy of the math and the stores, shared by the q and k head sets.
     """
-    # --- RMSNorm: variance over the full head_dim ---
-    head_offs = tl.max_contiguous(
-        tl.multiple_of(tl.arange(0, HEAD_BLOCK), HEAD_BLOCK), HEAD_BLOCK
-    )
-    head_mask = head_offs < head_dim
-    x = tl.load(in_base + head_offs, mask=head_mask, other=0.0).to(tl.float32)
     var = tl.sum(x * x, axis=0) / head_dim
     inv_rms = tl.rsqrt(var + eps)
-    w = tl.load(w_ptr + head_offs, mask=head_mask, other=0.0).to(tl.float32) + norm_beta
+    wf = w.to(tl.float32) + norm_beta
     # Round-trip through INPUT_DTYPE so the RoPE input matches the storage
     # precision of the unfused (norm -> memory -> rope) reference.
-    x_norm = (x * inv_rms * w).to(INPUT_DTYPE).to(tl.float32)
-
+    x_norm = (x * inv_rms * wf).to(INPUT_DTYPE).to(tl.float32)
     # --- Pass-through tail [rotary_dim, head_dim): norm only, no rotation ---
     if HAS_PASS:
         pass_mask = head_mask & (head_offs >= rotary_dim)
         tl.store(out_base + head_offs, x_norm, mask=pass_mask)
-
     # --- Partial NeoX RoPE on the first rotary_dim elements ---
-    # Triton cannot slice a sub-vector of x_norm, so the normalized rotary
-    # halves are recomputed on a smaller block (the reload hits L1).
-    rot_offs = tl.max_contiguous(
-        tl.multiple_of(tl.arange(0, ROT_HALF_BLOCK), ROT_HALF_BLOCK), ROT_HALF_BLOCK
+    xr1 = (
+        (x_rot1.to(tl.float32) * inv_rms * (w_rot1.to(tl.float32) + norm_beta))
+        .to(INPUT_DTYPE)
+        .to(tl.float32)
     )
-    rot_mask = rot_offs < half_rotary
-    x_rot1 = tl.load(in_base + rot_offs, mask=rot_mask, other=0.0).to(tl.float32)
-    x_rot2 = tl.load(in_base + half_rotary + rot_offs, mask=rot_mask, other=0.0).to(
-        tl.float32
+    xr2 = (
+        (x_rot2.to(tl.float32) * inv_rms * (w_rot2.to(tl.float32) + norm_beta))
+        .to(INPUT_DTYPE)
+        .to(tl.float32)
     )
-    w_rot1 = (
-        tl.load(w_ptr + rot_offs, mask=rot_mask, other=0.0).to(tl.float32) + norm_beta
-    )
-    w_rot2 = (
-        tl.load(w_ptr + half_rotary + rot_offs, mask=rot_mask, other=0.0).to(tl.float32)
-        + norm_beta
-    )
-    x_rot1 = (x_rot1 * inv_rms * w_rot1).to(INPUT_DTYPE).to(tl.float32)
-    x_rot2 = (x_rot2 * inv_rms * w_rot2).to(INPUT_DTYPE).to(tl.float32)
-
-    # int64 position keeps the cache address away from int32 overflow.
-    pos_t = tl.load(positions_ptr + token * positions_stride_t).to(tl.int64)
-    if HAS_MROPE:
-        # 2-D MRoPE on the *frequency* index (vLLM layout): every third
-        # frequency belongs to the H/W position, the rest to the text one.
-        pos_h = tl.load(
-            positions_ptr + positions_stride_m + token * positions_stride_t
-        ).to(tl.int64)
-        pos_w = tl.load(
-            positions_ptr + 2 * positions_stride_m + token * positions_stride_t
-        ).to(tl.int64)
-        is_h = (rot_offs % 3 == 1) & (rot_offs < 3 * MROPE_SECTION_H)
-        is_w = (rot_offs % 3 == 2) & (rot_offs < 3 * MROPE_SECTION_W)
-        pos = tl.where(is_h, pos_h, tl.where(is_w, pos_w, pos_t))
-    else:
-        pos = pos_t
-    cache_offset = pos * cache_stride_p
-    cos = tl.load(
-        cos_sin_cache_ptr + cache_offset + rot_offs, mask=rot_mask, other=0.0
-    ).to(tl.float32)
-    sin = tl.load(
-        cos_sin_cache_ptr + cache_offset + half_rotary + rot_offs,
-        mask=rot_mask,
-        other=0.0,
-    ).to(tl.float32)
-
-    o1 = x_rot1 * cos - x_rot2 * sin
-    o2 = x_rot2 * cos + x_rot1 * sin
+    cosf = cos.to(tl.float32)
+    sinf = sin.to(tl.float32)
+    o1 = xr1 * cosf - xr2 * sinf
+    o2 = xr2 * cosf + xr1 * sinf
     tl.store(out_base + rot_offs, o1, mask=rot_mask)
     tl.store(out_base + half_rotary + rot_offs, o2, mask=rot_mask)
 
@@ -188,9 +149,15 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
     HAS_MROPE: tl.constexpr,
     MROPE_SECTION_H: tl.constexpr,
     MROPE_SECTION_W: tl.constexpr,
+    TOKEN_I64: tl.constexpr,
 ):
-    # int64 so that token * stride does not overflow int32 for large batches.
-    token = tl.program_id(0).to(tl.int64)
+    # int64 only when the host checked that ``token * stride`` can overflow
+    # int32; the 32-bit address path avoids the extra int64 multiply per
+    # head on MUSA (~1-3% of the kernel at tokens >= 16).
+    if TOKEN_I64:
+        token = tl.program_id(0).to(tl.int64)
+    else:
+        token = tl.program_id(0)
     head = tl.program_id(1)
     is_k = head >= num_q_heads
     local_head = tl.where(is_k, head - num_q_heads, head)
@@ -220,36 +187,73 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
     head_offs = tl.max_contiguous(
         tl.multiple_of(tl.arange(0, HEAD_BLOCK), HEAD_BLOCK), HEAD_BLOCK
     )
-    # Only q heads own a gate chunk.  The predicate (not a branch) keeps the
-    # copy off the k path, and issuing the load here -- before the norm/RoPE
-    # math below -- overlaps its HBM round trip with that work.  Loaded after
-    # the body it exposes a full memory latency (~12% of the kernel at
-    # tokens <= 4 on PPU/Hygon).
-    gate_mask = (head_offs < head_dim) & (is_k == 0)
+    head_mask = head_offs < head_dim
+    rot_offs = tl.max_contiguous(
+        tl.multiple_of(tl.arange(0, ROT_HALF_BLOCK), ROT_HALF_BLOCK), ROT_HALF_BLOCK
+    )
+    rot_mask = rot_offs < half_rotary
+
+    # Issue every load up front so their latencies overlap instead of
+    # serialising behind the RMSNorm reduction (worth 6-16% on MUSA):
+    # the gate copy (q heads only, predicated), the full head values and
+    # weights, the rotary halves of both, and the positions -> cos/sin chain
+    # (the longest dependency in the kernel).  For MRoPE the three position
+    # loads go first -- they head that chain; plain positions ride with the
+    # rest, which measured ~2-3% faster than putting the single load first.
+    gate_mask = head_mask & (is_k == 0)
+    if HAS_MROPE:
+        # int64 position keeps the cache address away from int32 overflow.
+        pos_t = tl.load(positions_ptr + token * positions_stride_t).to(tl.int64)
+        pos_h = tl.load(
+            positions_ptr + positions_stride_m + token * positions_stride_t
+        ).to(tl.int64)
+        pos_w = tl.load(
+            positions_ptr + 2 * positions_stride_m + token * positions_stride_t
+        ).to(tl.int64)
     g = tl.load(in_base + head_dim + head_offs, mask=gate_mask, other=0.0)
+    x = tl.load(in_base + head_offs, mask=head_mask, other=0.0).to(tl.float32)
+    w = tl.load(w_ptr + head_offs, mask=head_mask, other=0.0)
+    x_rot1 = tl.load(in_base + rot_offs, mask=rot_mask, other=0.0)
+    x_rot2 = tl.load(in_base + half_rotary + rot_offs, mask=rot_mask, other=0.0)
+    w_rot1 = tl.load(w_ptr + rot_offs, mask=rot_mask, other=0.0)
+    w_rot2 = tl.load(w_ptr + half_rotary + rot_offs, mask=rot_mask, other=0.0)
+    if HAS_MROPE:
+        # 2-D MRoPE on the *frequency* index (vLLM layout): every third
+        # frequency belongs to the H/W position, the rest to the text one.
+        is_h = (rot_offs % 3 == 1) & (rot_offs < 3 * MROPE_SECTION_H)
+        is_w = (rot_offs % 3 == 2) & (rot_offs < 3 * MROPE_SECTION_W)
+        pos = tl.where(is_h, pos_h, tl.where(is_w, pos_w, pos_t))
+    else:
+        pos = tl.load(positions_ptr + token * positions_stride_t).to(tl.int64)
+    cache_offset = pos * cache_stride_p
+    cos = tl.load(cos_sin_cache_ptr + cache_offset + rot_offs, mask=rot_mask, other=0.0)
+    sin = tl.load(
+        cos_sin_cache_ptr + cache_offset + half_rotary + rot_offs,
+        mask=rot_mask,
+        other=0.0,
+    )
 
     _qk_rmsnorm_rope_head(
-        in_base,
-        w_ptr,
+        x,
+        w,
+        x_rot1,
+        x_rot2,
+        w_rot1,
+        w_rot2,
+        cos,
+        sin,
         out_base,
-        cos_sin_cache_ptr,
-        positions_ptr,
-        token,
-        positions_stride_m,
-        positions_stride_t,
-        cache_stride_p,
+        head_offs,
+        head_mask,
+        rot_offs,
+        rot_mask,
         eps,
         norm_beta,
         head_dim,
         rotary_dim,
         half_rotary,
         INPUT_DTYPE,
-        HEAD_BLOCK,
-        ROT_HALF_BLOCK,
         HAS_PASS,
-        HAS_MROPE,
-        MROPE_SECTION_H,
-        MROPE_SECTION_W,
     )
 
     tl.store(gate_out_base + head_offs, g, mask=gate_mask)
@@ -276,6 +280,47 @@ class _LaunchPlan(NamedTuple):
     mrope_section_w: int
     eps: float
     norm_beta: float
+    token_i64: bool
+
+
+def _musa_warps(
+    n_tokens: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_block: int,
+    has_mrope: bool,
+) -> int:
+    """MUSA (MTT S5000) warp count for the per-head gate kernel.
+
+    The launch is one program per (token, head) and, after the load hoist,
+    almost every shape is fastest with **one warp**: one warp covers the
+    256-lane head block with 8 elements per thread and does the RMSNorm sum
+    with a warp shuffle instead of a cross-warp shared-memory reduction.
+    The one exception is a small MRoPE grid (fewer programs than S5000's 60
+    SMs): its per-program latency dominates, and 8 warps (one lane per thread)
+    shorten it.  Measured on S5000, official cases, 3-round medians, 96-112
+    different kernels per point (bf16/fp16):
+
+    * MRoPE, ``programs < 60`` (e.g. tokens=1, 18 programs): 8 warps,
+      5.4-5.6 us vs 5.7-5.8 us at 1 warp
+    * every other shape (tokens 1/4/37 plain, tokens 4/37 MRoPE): 1 warp,
+      e.g. tokens=37 plain 5.2 us vs 6.1 us at 2 warps and 7.1 us at 4;
+      tokens=4 plain 3.9-4.1 us vs 4.2-4.3 us at 4 warps
+
+    ``gate_warps`` still lets ``FGV_GATE_NUM_WARPS`` override the result, and
+    ``_num_warps_override`` overrides this function.
+    """
+    programs = n_tokens * (num_q_heads + num_kv_heads)
+    if has_mrope and programs < 60:
+        warps = 8
+    else:
+        warps = 1
+    # One lane per thread is the natural ceiling; never drop below the
+    # head-block floor that keeps a wide head from exceeding the register
+    # file.
+    max_useful = max(1, head_block // 32)
+    min_useful = max(1, head_block // 256)
+    return max(min_useful, min(warps, max_useful))
 
 
 def _prepare(
@@ -292,6 +337,8 @@ def _prepare(
     rotary_dim: int,
     mrope_section: Optional[Sequence[int]] = None,
     norm_beta: float = 0.0,
+    *,
+    _num_warps_override: Optional[int] = None,
 ) -> _LaunchPlan:
     """Validate arguments, allocate outputs, and derive launch metadata.
 
@@ -397,9 +444,40 @@ def _prepare(
     rot_half_block = tunables.gate_rot_half_block(triton.next_power_of_2(half_rotary))
     # No autotuner: this is a bandwidth/latency-bound kernel whose launch
     # parameters follow directly from the shape, so autotune is intentionally
-    # exempted per AGENTS.md rule 3.  MUSA geometry: one warp per 64 lanes of
-    # the head block, never zero -- a 256-wide HEAD_BLOCK needs four warps.
-    num_warps = max(1, head_block // 64)
+    # exempted per AGENTS.md rule 3.  ``_musa_warps`` owns the MUSA warp count
+    # (1 warp, or 8 for a tiny MRoPE grid); the private override wins, then
+    # the env switch.
+    num_warps = tunables.gate_warps(
+        _num_warps_override
+        if _num_warps_override is not None
+        else _musa_warps(
+            n_tokens,
+            num_q_heads,
+            num_kv_heads,
+            head_block,
+            mrope_section is not None,
+        )
+    )
+    # 32-bit token arithmetic unless ``token * stride`` could exceed int32.
+    # The check covers every tensor/position offset the kernel computes from
+    # ``token`` (the cos/sin cache offset already uses int64 positions).
+    max_stride = max(
+        q_gate.stride(0),
+        k.stride(0),
+        q_out.stride(0),
+        k_out.stride(0),
+        gate_out.stride(0),
+        positions_stride_t,
+        2 * positions_stride_m,
+    )
+    max_row = max(
+        q_gate.shape[-1],
+        k.shape[-1],
+        q_out.shape[-1],
+        k_out.shape[-1],
+        gate_out.shape[-1],
+    )
+    token_i64 = (n_tokens * max_stride + max_row) >= 2**31 - 1
 
     return _LaunchPlan(
         n_tokens=n_tokens,
@@ -420,6 +498,7 @@ def _prepare(
         mrope_section_w=(int(mrope_section[2]) if mrope_section is not None else 0),
         eps=float(eps),
         norm_beta=float(norm_beta),
+        token_i64=token_i64,
     )
 
 
@@ -464,10 +543,11 @@ def fused_qk_rmsnorm_rope_gate(
         ``(q_out, k_out, gate_out)``, the first two rotated/normalized and the
         last the raw (pre-sigmoid) gate; all contiguous, same dtype as input.
 
-    The keyword-only ``_num_warps_override`` is kept only so this entry point
-    has exactly the portable signature; MUSA has no per-vendor warp override
-    and always launches with ``max(1, head_block // 64)`` warps.
+    The keyword-only ``_num_warps_override`` is a private hook kept for parity
+    with the portable signature; it overrides the shape-derived MUSA warp
+    count (``FGV_GATE_NUM_WARPS`` still wins, as in the other backends).
     """
+    logger.debug("GEMS_MTHREADS FUSED_QK_RMSNORM_ROPE_GATE")
     plan = _prepare(
         q_gate,
         k,
@@ -482,6 +562,7 @@ def fused_qk_rmsnorm_rope_gate(
         rotary_dim,
         mrope_section,
         norm_beta,
+        _num_warps_override=_num_warps_override,
     )
     if plan.n_tokens == 0:
         return plan.q_out, plan.k_out, plan.gate_out
@@ -520,6 +601,7 @@ def fused_qk_rmsnorm_rope_gate(
         HAS_MROPE=plan.has_mrope,
         MROPE_SECTION_H=plan.mrope_section_h,
         MROPE_SECTION_W=plan.mrope_section_w,
+        TOKEN_I64=plan.token_i64,
         num_warps=plan.num_warps,
         num_stages=plan.num_stages,
     )

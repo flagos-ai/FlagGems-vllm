@@ -12,9 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
+
 
 # Autotune candidates: BLOCK_N x num_warps (row) / BLOCK_M x num_warps (multirow).
 # BLOCK_N only applies to the masked (non-exact decomposition) path. Kept small:
@@ -176,6 +181,7 @@ def _gemma_rms_norm_loop_kernel(
 
 
 def gemma_rms_norm(x: torch.Tensor, w: torch.Tensor, eps=1e-6) -> torch.Tensor:
+    logger.debug("GEMS_HYGON GEMMA_RMS_NORM")
     assert x.is_contiguous()
     assert w.is_contiguous()
     n = x.shape[-1]

@@ -57,7 +57,7 @@ def _gcu_block_cap(itemsize, n_tiles):
     return capped
 
 
-def _gcu_local_configs(n_tiles, unmasked=False):
+def _gcu_local_configs(n_tiles, unmasked=False, max_single_warp_block=None):
     # Configs must be generated per-tile-count because the DSM cap depends on
     # how many live tiles a kernel keeps; the GCU backend has no entry for
     # this op in tune_configs.yaml, so the ladder lives here.
@@ -65,6 +65,14 @@ def _gcu_local_configs(n_tiles, unmasked=False):
     for block in _GCU_BLOCK_LADDER:
         for num_warps in _GCU_NUM_WARPS:
             if block < 32 * num_warps:
+                continue
+            # Single-warp programs wider than 512 lanes repeat the first 128
+            # lanes' addresses for div/mod-derived strided loads on GCU.
+            if (
+                max_single_warp_block is not None
+                and num_warps == 1
+                and block > max_single_warp_block
+            ):
                 continue
             meta = {"BLOCK_SIZE": block}
             if unmasked:
@@ -146,14 +154,31 @@ def _silu_clamp_gcu_prune(n_tiles, require_even=False):
 
 
 @triton.jit
-def _strided_offset(linear, SHAPE: tl.constexpr, STRIDES: tl.constexpr):
+def _strided_offset(
+    linear,
+    NDIM: tl.constexpr,
+    D1,
+    D2,
+    D3,
+    D4,
+    D5,
+    STRIDES: tl.constexpr,
+):
     offset = tl.full(linear.shape, 0, tl.int64)
-    for dim in tl.static_range(len(SHAPE) - 1, 0, -1):
-        index = linear % SHAPE[dim]
-        linear = linear // SHAPE[dim]
+    for dim in tl.static_range(NDIM - 1, 0, -1):
+        size = D1
+        if dim == 2:
+            size = D2
+        if dim == 3:
+            size = D3
+        if dim == 4:
+            size = D4
+        if dim == 5:
+            size = D5
+        index = linear % size
+        linear = linear // size
         offset += index.to(tl.int64) * STRIDES[dim]
-    if len(SHAPE) > 0:
-        offset += linear.to(tl.int64) * STRIDES[0]
+    offset += linear.to(tl.int64) * STRIDES[0]
     return offset
 
 
@@ -341,7 +366,7 @@ def silu_and_mul_with_clamp_2d_kernel(
     limit,
     n_elements,
     dtype: tl.constexpr,
-    n_cols: tl.constexpr,
+    n_cols,
     X_STRIDES: tl.constexpr,
     Y_STRIDES: tl.constexpr,
     OUT_STRIDES: tl.constexpr,
@@ -349,15 +374,17 @@ def silu_and_mul_with_clamp_2d_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     pid = _flat_program_id()
-    if pid * BLOCK_SIZE >= n_elements:
+    blocks_per_row = (n_cols + BLOCK_SIZE - 1) // BLOCK_SIZE
+    row = pid // blocks_per_row
+    if row >= n_elements // n_cols:
         return
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-    row = (offsets // n_cols).to(tl.int64)
-    col = offsets % n_cols
-    xo = row * X_STRIDES[0] + col * X_STRIDES[1]
-    yo = row * Y_STRIDES[0] + col * Y_STRIDES[1]
-    oo = row * OUT_STRIDES[0] + col * OUT_STRIDES[1]
+    col = (pid % blocks_per_row) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = col < n_cols
+    row64 = row.to(tl.int64)
+    col64 = col.to(tl.int64)
+    xo = row64 * X_STRIDES[0] + col64 * X_STRIDES[1]
+    yo = row64 * Y_STRIDES[0] + col64 * Y_STRIDES[1]
+    oo = row64 * OUT_STRIDES[0] + col64 * OUT_STRIDES[1]
     x = tl.load(x_ptr + xo, mask=mask, other=0).to(tl.float32)
     y = tl.load(y_ptr + yo, mask=mask, other=0).to(tl.float32)
     result = _silu_clamp_value(x, y, limit, LIMIT_IS_NAN)
@@ -366,12 +393,17 @@ def silu_and_mul_with_clamp_2d_kernel(
 
 @libentry()
 @libtuner(
-    configs=_gcu_local_configs(3),
+    configs=_gcu_local_configs(3, max_single_warp_block=512),
     prune_configs_by={"early_config_prune": _silu_clamp_gcu_prune(3)},
     key=[
         "n_elements",
         "dtype",
-        "SHAPE",
+        "NDIM",
+        "D1",
+        "D2",
+        "D3",
+        "D4",
+        "D5",
         "X_STRIDES",
         "Y_STRIDES",
         "OUT_STRIDES",
@@ -390,7 +422,12 @@ def silu_and_mul_with_clamp_nd_kernel(
     limit,
     n_elements,
     dtype: tl.constexpr,
-    SHAPE: tl.constexpr,
+    NDIM: tl.constexpr,
+    D1,
+    D2,
+    D3,
+    D4,
+    D5,
     X_STRIDES: tl.constexpr,
     Y_STRIDES: tl.constexpr,
     OUT_STRIDES: tl.constexpr,
@@ -402,9 +439,9 @@ def silu_and_mul_with_clamp_nd_kernel(
         return
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
-    xo = _strided_offset(offsets, SHAPE, X_STRIDES)
-    yo = _strided_offset(offsets, SHAPE, Y_STRIDES)
-    oo = _strided_offset(offsets, SHAPE, OUT_STRIDES)
+    xo = _strided_offset(offsets, NDIM, D1, D2, D3, D4, D5, X_STRIDES)
+    yo = _strided_offset(offsets, NDIM, D1, D2, D3, D4, D5, Y_STRIDES)
+    oo = _strided_offset(offsets, NDIM, D1, D2, D3, D4, D5, OUT_STRIDES)
     x = tl.load(x_ptr + xo, mask=mask, other=0).to(tl.float32)
     y = tl.load(y_ptr + yo, mask=mask, other=0).to(tl.float32)
     result = _silu_clamp_value(x, y, limit, LIMIT_IS_NAN)
@@ -488,7 +525,7 @@ def silu_and_mul_with_clamp_backward_2d_kernel(
     limit,
     n_elements,
     dtype: tl.constexpr,
-    n_cols: tl.constexpr,
+    n_cols,
     X_STRIDES: tl.constexpr,
     Y_STRIDES: tl.constexpr,
     G_STRIDES: tl.constexpr,
@@ -498,33 +535,41 @@ def silu_and_mul_with_clamp_backward_2d_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     pid = _flat_program_id()
-    if pid * BLOCK_SIZE >= n_elements:
+    blocks_per_row = (n_cols + BLOCK_SIZE - 1) // BLOCK_SIZE
+    row = pid // blocks_per_row
+    if row >= n_elements // n_cols:
         return
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-    row = (offsets // n_cols).to(tl.int64)
-    col = offsets % n_cols
-    xo = row * X_STRIDES[0] + col * X_STRIDES[1]
-    yo = row * Y_STRIDES[0] + col * Y_STRIDES[1]
-    go = row * G_STRIDES[0] + col * G_STRIDES[1]
+    col = (pid % blocks_per_row) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = col < n_cols
+    row64 = row.to(tl.int64)
+    col64 = col.to(tl.int64)
+    xo = row64 * X_STRIDES[0] + col64 * X_STRIDES[1]
+    yo = row64 * Y_STRIDES[0] + col64 * Y_STRIDES[1]
+    go = row64 * G_STRIDES[0] + col64 * G_STRIDES[1]
     x = tl.load(x_ptr + xo, mask=mask, other=0).to(tl.float32)
     y = tl.load(y_ptr + yo, mask=mask, other=0).to(tl.float32)
     grad = tl.load(grad_ptr + go, mask=mask, other=0).to(tl.float32)
     dx, dy = _silu_clamp_grad_values(x, y, grad, limit, NEED_DX, NEED_DY, LIMIT_IS_NAN)
+    out_offset = row64 * n_cols + col64
     if NEED_DX:
-        tl.store(dx_ptr + offsets, dx, mask=mask)
+        tl.store(dx_ptr + out_offset, dx, mask=mask)
     if NEED_DY:
-        tl.store(dy_ptr + offsets, dy, mask=mask)
+        tl.store(dy_ptr + out_offset, dy, mask=mask)
 
 
 @libentry()
 @libtuner(
-    configs=_gcu_local_configs(5),
+    configs=_gcu_local_configs(5, max_single_warp_block=512),
     prune_configs_by={"early_config_prune": _silu_clamp_gcu_prune(5)},
     key=[
         "n_elements",
         "dtype",
-        "SHAPE",
+        "NDIM",
+        "D1",
+        "D2",
+        "D3",
+        "D4",
+        "D5",
         "X_STRIDES",
         "Y_STRIDES",
         "G_STRIDES",
@@ -547,7 +592,12 @@ def silu_and_mul_with_clamp_backward_nd_kernel(
     limit,
     n_elements,
     dtype: tl.constexpr,
-    SHAPE: tl.constexpr,
+    NDIM: tl.constexpr,
+    D1,
+    D2,
+    D3,
+    D4,
+    D5,
     X_STRIDES: tl.constexpr,
     Y_STRIDES: tl.constexpr,
     G_STRIDES: tl.constexpr,
@@ -561,9 +611,9 @@ def silu_and_mul_with_clamp_backward_nd_kernel(
         return
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
-    xo = _strided_offset(offsets, SHAPE, X_STRIDES)
-    yo = _strided_offset(offsets, SHAPE, Y_STRIDES)
-    go = _strided_offset(offsets, SHAPE, G_STRIDES)
+    xo = _strided_offset(offsets, NDIM, D1, D2, D3, D4, D5, X_STRIDES)
+    yo = _strided_offset(offsets, NDIM, D1, D2, D3, D4, D5, Y_STRIDES)
+    go = _strided_offset(offsets, NDIM, D1, D2, D3, D4, D5, G_STRIDES)
     x = tl.load(x_ptr + xo, mask=mask, other=0).to(tl.float32)
     y = tl.load(y_ptr + yo, mask=mask, other=0).to(tl.float32)
     grad = tl.load(grad_ptr + go, mask=mask, other=0).to(tl.float32)
@@ -584,6 +634,18 @@ def _is_nan_limit(limit):
         return False
 
 
+_MAX_NDIM = 6
+
+
+def _nd_shape_args(shape):
+    if len(shape) > _MAX_NDIM:
+        raise NotImplementedError(
+            f"silu_and_mul_with_clamp supports at most {_MAX_NDIM} coalesced dims"
+        )
+    dims = tuple(shape) + (1,) * (_MAX_NDIM - len(shape))
+    return (len(shape),) + dims[1:]
+
+
 def _launch_forward(x, y, out, limit, shape, strides, linear):
     n = out.numel()
     args = (x, y, out, limit, n, (x.dtype, y.dtype, out.dtype))
@@ -593,15 +655,25 @@ def _launch_forward(x, y, out, limit, shape, strides, linear):
             if _use_full_linear_kernel(n)
             else silu_and_mul_with_clamp_linear_kernel
         )
+        total_blocks = None
     elif len(shape) == 2:
         kernel = silu_and_mul_with_clamp_2d_kernel
         args += (shape[1], *strides)
+        total_blocks = (shape[0], shape[1])
     else:
         kernel = silu_and_mul_with_clamp_nd_kernel
-        args += (shape, *strides)
+        args += _nd_shape_args(shape) + strides
+        total_blocks = None
     args += (_is_nan_limit(limit),)
+    if total_blocks is not None:
+        rows, cols = total_blocks
+        grid = lambda meta: _flat_block_grid(
+            rows * triton.cdiv(cols, meta["BLOCK_SIZE"])
+        )
+    else:
+        grid = lambda meta: _flat_block_grid(triton.cdiv(n, meta["BLOCK_SIZE"]))
     with torch_device_fn.device(x.device):
-        kernel[lambda meta: _flat_block_grid(triton.cdiv(n, meta["BLOCK_SIZE"]))](*args)
+        kernel[grid](*args)
 
 
 def _launch_backward(x, y, grad, dx, dy, limit, shape, strides, linear):
@@ -610,15 +682,25 @@ def _launch_backward(x, y, grad, dx, dy, limit, shape, strides, linear):
     args = (x, y, grad, dx, dy, limit, n, (x.dtype, y.dtype, grad.dtype, dtype))
     if linear:
         kernel = silu_and_mul_with_clamp_backward_linear_kernel
+        total_blocks = None
     elif len(shape) == 2:
         kernel = silu_and_mul_with_clamp_backward_2d_kernel
         args += (shape[1], *strides)
+        total_blocks = (shape[0], shape[1])
     else:
         kernel = silu_and_mul_with_clamp_backward_nd_kernel
-        args += (shape, *strides)
+        args += _nd_shape_args(shape) + strides
+        total_blocks = None
     args += (dx is not None, dy is not None, _is_nan_limit(limit))
+    if total_blocks is not None:
+        rows, cols = total_blocks
+        grid = lambda meta: _flat_block_grid(
+            rows * triton.cdiv(cols, meta["BLOCK_SIZE"])
+        )
+    else:
+        grid = lambda meta: _flat_block_grid(triton.cdiv(n, meta["BLOCK_SIZE"]))
     with torch_device_fn.device(x.device):
-        kernel[lambda meta: _flat_block_grid(triton.cdiv(n, meta["BLOCK_SIZE"]))](*args)
+        kernel[grid](*args)
 
 
 @lru_cache(maxsize=128)

@@ -18,12 +18,17 @@ cache tensors, and metadata explicitly.
 
 from __future__ import annotations
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 
 from flaggems_vllm.runtime import device, torch_device_fn
 from flaggems_vllm.utils import libentry, libtuner
+
+logger = logging.getLogger(__name__)
+
 
 _LINEAR_CONFIGS = [
     triton.Config(
@@ -758,6 +763,7 @@ def mamba_mixer(
         This is a forward-only inference operator. It deliberately raises on
         unsupported layouts/dtypes rather than using a PyTorch compute fallback.
     """
+    logger.debug("GEMS MAMBA_MIXER")
     if hidden_states.ndim != 2:
         raise ValueError("hidden_states must have shape [total_tokens, hidden_size]")
     if hidden_states.dtype not in (torch.float16, torch.bfloat16, torch.float32):

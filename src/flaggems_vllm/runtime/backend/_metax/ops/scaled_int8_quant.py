@@ -19,6 +19,18 @@ from triton.language.extra import libdevice
 
 
 @triton.jit
+def _dynamic_symmetric_codes(x, inverse_scale):
+    # The FP32 reciprocal scale can overflow even though x and its scale
+    # are finite. Keep zeros at zero and use vLLM's symmetric endpoints.
+    if inverse_scale == float("inf"):
+        q = tl.where(x > 0.0, 127.0, tl.where(x < 0.0, -127.0, 0.0))
+    else:
+        q = libdevice.rint(x * inverse_scale)
+        q = tl.minimum(tl.maximum(q, -128.0), 127.0)
+    return q
+
+
+@triton.jit
 def _scaled_int8_quant_kernel(
     in_ptr,
     out_ptr,
@@ -49,8 +61,7 @@ def _scaled_int8_quant_kernel(
                 absmax = tl.max(tl.abs(x), axis=0)
                 inv = tl.where(absmax > 0.0, 127.0 / absmax, 0.0)
                 tl.store(meta_ptr + row, absmax / 127.0)
-                q = libdevice.rint(x * inv)
-                q = tl.minimum(tl.maximum(q, -128.0), 127.0)
+                q = _dynamic_symmetric_codes(x, inv)
                 if MASKED:
                     tl.store(out_ptr + base + idx, q.to(tl.int8), mask=m)
                 else:
@@ -95,8 +106,7 @@ def _scaled_int8_quant_kernel(
                     x = tl.load(in_ptr + base + idx, mask=m, other=0.0).to(tl.float32)
                 else:
                     x = tl.load(in_ptr + base + idx).to(tl.float32)
-                q = libdevice.rint(x * inv)
-                q = tl.minimum(tl.maximum(q, -128.0), 127.0)
+                q = _dynamic_symmetric_codes(x, inv)
                 if MASKED:
                     tl.store(out_ptr + base + idx, q.to(tl.int8), mask=m)
                 else:

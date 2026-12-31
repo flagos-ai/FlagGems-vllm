@@ -5,15 +5,16 @@
 from __future__ import annotations
 
 import ctypes
-import hashlib
 import inspect
 import logging
 import os
+import re
 import subprocess
 import sys
 import sysconfig
 from functools import lru_cache, partial, reduce
 from operator import or_
+from pathlib import Path
 from threading import RLock
 from types import FunctionType, SimpleNamespace
 
@@ -589,10 +590,8 @@ static bool matches(const Layout &layout, const at::Tensor &tensor) {
 }
 
 struct Plan {
-    const py::str compile_only{"compile_only"}, register_tensor{"enable_msprof_register_tensor"},
-        metadata_key{"metadata"}, debug_enabled{"debug_enabled"},
-        registered{"TRITON_PROFILER_REGISTERED"};
-    py::object owner, runner, metadata, options, profiler_state;
+    const py::str registered{"TRITON_PROFILER_REGISTERED"};
+    py::object owner, options, profiler_state;
     Layouts layouts;
     bool typed_cache = false;
     const void *function = nullptr;
@@ -634,14 +633,6 @@ static PyObject *attempt(PyObject *capsule, PyObject *const *args, Py_ssize_t ar
             tls.included_ != layouts.tls.included_ || tls.excluded_ != layouts.tls.excluded_ ||
             at::GradMode::is_enabled() != layouts.grad_mode)
             Py_RETURN_FALSE;
-        if (plan->runner.attr(plan->compile_only).ptr() != Py_False ||
-            plan->runner.attr(plan->register_tensor).ptr() != Py_False ||
-            plan->runner.attr(plan->metadata_key).ptr() != plan->metadata.ptr())
-            Py_RETURN_FALSE;
-        py::object debug = py::getattr(plan->metadata, plan->debug_enabled, py::handle(Py_False));
-        const int debugging = PyObject_IsTrue(debug.ptr());
-        if (debugging < 0) return nullptr;
-        if (debugging) Py_RETURN_FALSE;
         auto registered =
             PyDict_GetItemWithError(plan->profiler_state.ptr(), plan->registered.ptr());
         if (!registered && PyErr_Occurred()) return nullptr;
@@ -731,8 +722,6 @@ static PyObject *bind(PyObject *module, PyObject *args) {
         if (!name || !PyUnicode_CheckExact(name)) Py_RETURN_NONE;
         auto p = std::make_unique<Plan>();
         p->owner = owner;
-        p->runner = runner;
-        p->metadata = runner.attr("metadata");
         p->options = options;
         p->profiler_state = prof;
         p->typed_cache = (typed.ptr() == Py_True);
@@ -787,6 +776,16 @@ static PyObject *bind(PyObject *module, PyObject *args) {
 """
 
 
+_C4_QUEUE_ABI = r"""
+#include <functional>
+#include <type_traits>
+using C4Submit = void (*)(const std::string&, const std::function<int()>&,
+                          bool, c10_npu::NPUStream*);
+static_assert(std::is_same_v<decltype(&at_npu::native::OpCommand::RunOpApiV3), C4Submit>);
+static_assert(std::is_same_v<decltype(c10_npu::getCurrentNPUStream().stream(false)), rtStream_t>);
+"""
+
+
 def _queue_source(source):
     """Extend only the known C4 stub, preserving its launch closure and regular entry."""
     pointers = ", ".join(f"void* arg{i}" for i in range(10))
@@ -800,7 +799,11 @@ def _queue_source(source):
     header = '#include "precompiled.h"'
     methods = "static PyMethodDef ModuleMethods[] = {"
     py_entry = "static PyObject* launch(PyObject* self, PyObject* args) {"
-    py_submit = "  _launch(kernelName, function, stream, gridX, gridY, gridZ,"
+    forwarded = ", ".join(f"ptr_info{i}.dev_ptr" for i in range(10))
+    py_submit = (
+        "  _launch(kernelName, function, stream, gridX, gridY, gridZ, "
+        f"tensorShapes, tensorKinds, {forwarded}, _arg10);"
+    )
     cmd = "at_npu::native::OpCommand cmd;\n    cmd.Name(name.c_str()).SetCustomHandler(launch_call).Run();"
     required = (
         sig,
@@ -808,6 +811,7 @@ def _queue_source(source):
         methods,
         py_entry,
         py_submit,
+        "Py_RETURN_NONE;",
         cmd,
         "MsprofRegisterCallback(8, ProfCtrlHandle);",
         "auto launch_call = [=]() -> rtError_t",
@@ -854,13 +858,44 @@ def _queue_source(source):
 
 
 def _scoped_function(fn, **bindings):
-    return FunctionType(
+    scoped = FunctionType(
         fn.__code__,
         dict(fn.__globals__, **bindings),
         fn.__name__,
         fn.__defaults__,
         fn.__closure__,
     )
+    scoped.__kwdefaults__ = fn.__kwdefaults__
+    return scoped
+
+
+@lru_cache(maxsize=1)
+def _forwards_launch(call):
+    """Probe the ordinary launcher branch without submitting work or setting profiler state."""
+
+    class Forwarded(Exception):
+        pass
+
+    def stop(*args):
+        raise Forwarded(*args)
+
+    # Grid, stream, function, metadata, launch metadata and two hooks precede
+    # the C4 arguments. A different calling convention must use Triton.
+    args = tuple(object() for _ in range(9 + len(_c4_kernel.arg_names)))
+    probe = SimpleNamespace(
+        compile_only=False,
+        enable_msprof_register_tensor=False,
+        metadata=SimpleNamespace(debug_enabled=False),
+        launch=stop,
+    )
+    try:
+        call(probe, *args)
+    except Forwarded as forwarded:
+        actual = forwarded.args
+        return len(actual) == len(args) and all(a is b for a, b in zip(actual, args))
+    except Exception:
+        return False
+    return False
 
 
 @lru_cache(maxsize=1)
@@ -881,57 +916,86 @@ def _owned_initializer():
         ):
             return None
         import torch_npu
-
-        if torch_npu.__version__.split("+")[0] != "2.10.0":
-            return None
         from triton.backends.ascend import driver as npu_driver
         from triton.compiler.compiler import CompiledKernel
         from triton.runtime import driver
         from triton.runtime.jit import JITFunction
 
-        known = (
-            (
-                CompiledKernel._init_handles,
-                "0f796a3983ae7816f1ac42ce7eb79af9d6cdad2ff15f47b1d8c8a04ae2df7c58",
-            ),
-            (
-                npu_driver.NPULauncher.__init__,
-                "349afd8369d0f899a341bdaa7f48035d117d4dbde98d9392e3fda323b24c1a37",
-            ),
-            (
-                JITFunction._do_compile,
-                "152027ef45acc9fe4aedbf072a5623cfc760707c07459144cdd272d2723ab616",
-            ),
-        )
+        launcher_cls = npu_driver.NPULauncher
         if (
-            driver.active.launcher_cls is not npu_driver.NPULauncher
+            driver.active.launcher_cls is not launcher_cls
             or type(_c4_kernel) is not JITFunction
-            or any(
-                hashlib.sha256(inspect.getsource(f).encode()).hexdigest() != digest
-                for f, digest in known
-            )
+            or not callable(_c4_kernel._do_compile)
+            or launcher_cls.__new__ is not object.__new__
         ):
             return None
-    except (AttributeError, ImportError, OSError, ValueError, TypeError):
+
+        # Only substitute dependencies actually resolved by these functions.
+        # Keep the compiler and launcher in charge of their own initialization.
+        canonical = npu_driver.make_npu_launcher_stub
+        native_build = npu_driver._build_npu_ext
+        get_backend = npu_driver.get_backend_func
+        dependencies = (
+            (CompiledKernel._init_handles, "driver", driver),
+            (launcher_cls.__init__, "make_npu_launcher_stub", canonical),
+            (canonical, "_build_npu_ext", native_build),
+            (native_build, "get_backend_func", get_backend),
+        )
+        for fn, name, value in dependencies:
+            if (
+                name not in fn.__code__.co_names
+                or fn.__globals__.get(name) is not value
+            ):
+                return None
+
+        inspect.signature(CompiledKernel._init_handles).bind(None)
+        inspect.signature(launcher_cls.__init__).bind(None, None, None)
+        inspect.signature(canonical).bind(None, None, False)
+        inspect.signature(native_build).bind(
+            None, None, None, kernel_launcher="torch", precompile=False
+        )
+        call = launcher_cls.__call__
+        if not _forwards_launch(call):
+            return None
+
+        # FlagTree keys the extension by wrapper text. Versions namespace the
+        # binary cache only. The installed headers determine ABI compatibility.
+        stack = tuple(
+            getattr(pkg, "__version__", None) for pkg in (torch, torch_npu, triton)
+        )
+        # The plugin header also pulls in unrelated ATen APIs that may be
+        # absent. Verify the one forward declaration used by the wrapper.
+        include = Path(torch_npu.__file__).parent / "include"
+        header = include / "third_party/op-plugin/op_plugin/utils/op_api_common_base.h"
+        if not re.search(
+            r"^\s*TORCH_NPU_API\s+uint32_t\s+OpApiGetTaskQueueEnable\s*\(\s*\)\s*;",
+            header.read_text(encoding="utf-8"),
+            re.MULTILINE,
+        ):
+            return None
+    except (AttributeError, ImportError, KeyError, OSError, ValueError, TypeError):
         return None
 
-    def make_launcher(src, metadata):
-        canonical = npu_driver.make_npu_launcher_stub
+    def make_launcher(*args, **kwargs):
+        if len(args) != 2 or kwargs or launcher_cls.__call__ is not call:
+            return launcher_cls(*args, **kwargs)
+        src, metadata = args
         probe_handles = []
 
-        def choose_stub(header, source, debug):
+        def choose_stub(*args, **kwargs):
+            if len(args) != 3 or kwargs:
+                return canonical(*args, **kwargs)
+            header, source, debug = args
             modified = (
                 _queue_source(source)
-                if not (debug or getattr(metadata, "debug_enabled", False))
+                if isinstance(source, str)
+                and not (debug or getattr(metadata, "debug_enabled", False))
                 else None
             )
             if modified is not None:
+                modified += _C4_QUEUE_ABI + f"\n// C4 dependencies {stack!a}\n"
                 try:
-                    # Use an independent host stub cache key; leave the device IR,
-                    # global toolchain, runtime, and all other operators alone.
-                    native_build = npu_driver._build_npu_ext
-                    get_backend = native_build.__globals__["get_backend_func"]
-
+                    # Keep compiler options local to the C4 host wrapper.
                     def backend(key, *a, **kw):
                         result = get_backend(key, *a, **kw)
                         if key == "get_cc_cmd" and not kw.get("build_pch", True):
@@ -966,9 +1030,9 @@ def _owned_initializer():
                     logger.debug("Optional C4 queue launcher unavailable: %s", exc)
             return canonical(header, source, debug)
 
-        launcher = npu_driver.NPULauncher.__new__(npu_driver.NPULauncher)
+        launcher = launcher_cls.__new__(launcher_cls)
         init = _scoped_function(
-            npu_driver.NPULauncher.__init__, make_npu_launcher_stub=choose_stub
+            launcher_cls.__init__, make_npu_launcher_stub=choose_stub
         )
         init(launcher, src, metadata)
         return launcher
@@ -986,9 +1050,9 @@ def _owned_initializer():
     def attach(kernel):
         if (
             type(kernel) is CompiledKernel
-            and kernel.module is None
-            and kernel._run is None
-            and kernel.src.fn is _c4_kernel
+            and getattr(kernel, "module", True) is None
+            and getattr(kernel, "_run", True) is None
+            and getattr(getattr(kernel, "src", None), "fn", None) is _c4_kernel
             and "_init_handles" not in vars(kernel)
             and _cache.enabled()
         ):
@@ -1128,11 +1192,16 @@ def _bind_owned_plan(compiled, tensors, grid, options, spec, device):
     runner = compiled.run
     module = getattr(runner.launch, "__self__", None)
     binder = getattr(module, "c4_bind", None)
-    if binder is None or bool(getattr(runner.metadata, "debug_enabled", False)):
+    if (
+        binder is None
+        or not _forwards_launch(type(runner).__call__)
+        or runner.metadata is not compiled.metadata
+        or getattr(runner.metadata, "debug_enabled", False)
+    ):
         return None
     from triton.backends.ascend import utils
 
-    return binder(
+    submit = binder(
         compiled,
         grid,
         spec[0],
@@ -1141,6 +1210,16 @@ def _bind_owned_plan(compiled, tensors, grid, options, spec, device):
         options,
         vars(utils),
         src.signature["Cache"] == "*bf16",
+    )
+    if submit is None:
+        return None
+    return (
+        submit,
+        compiled,
+        runner,
+        runner.launch,
+        runner.metadata,
+        type(runner).__call__,
     )
 
 
@@ -1259,33 +1338,45 @@ def fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl(
 
     plan = _cache.plan
     if plan is not None and _cache.enabled():
-        host = _cache.host_plan
-        if host is not None:
-            if host(
-                state_cache,
-                token_to_req_indices,
-                positions,
-                slot_mapping,
-                block_table,
-                rms_norm_weight,
-                cos_sin_cache,
-                k_cache,
-                kv_slot_mapping,
-                fp8_scale,
-                block_size,
-                rms_norm_eps,
-                kv_cache_block_size,
-                head_size,
-                state_width,
-                rope_head_dim,
-                fp8_max,
-                quant_block,
-                token_stride,
-                scale_dim,
-                compress_ratio,
-                overlap,
-                store_full_kv,
-                store_full_fp8,
+        bound = _cache.host_plan
+        if bound is not None:
+            # Check live launcher attributes in Python, where attribute loads
+            # specialize. The capsule owns the kernel and validates each tensor.
+            host, compiled, runner, launcher, metadata, forward = bound
+            if (
+                compiled.run is runner
+                and type(runner).__call__ is forward
+                and runner.launch is launcher
+                and runner.compile_only is False
+                and runner.enable_msprof_register_tensor is False
+                and runner.metadata is metadata
+                and not getattr(metadata, "debug_enabled", False)
+                and host(
+                    state_cache,
+                    token_to_req_indices,
+                    positions,
+                    slot_mapping,
+                    block_table,
+                    rms_norm_weight,
+                    cos_sin_cache,
+                    k_cache,
+                    kv_slot_mapping,
+                    fp8_scale,
+                    block_size,
+                    rms_norm_eps,
+                    kv_cache_block_size,
+                    head_size,
+                    state_width,
+                    rope_head_dim,
+                    fp8_max,
+                    quant_block,
+                    token_stride,
+                    scale_dim,
+                    compress_ratio,
+                    overlap,
+                    store_full_kv,
+                    store_full_fp8,
+                )
             ):
                 return
         else:

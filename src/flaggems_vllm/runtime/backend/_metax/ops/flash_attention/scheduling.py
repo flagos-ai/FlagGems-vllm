@@ -57,6 +57,7 @@ class MetaXAttentionPlan:
     workspace_bytes: int = 0
     allow_split_kv: bool = True
     tn_packed_decode: bool = False
+    tn_single_short_q: bool = False
 
 
 D256_TN_BLOCK_M = 32
@@ -296,8 +297,18 @@ class MetaXAttentionScheduler:
             and num_heads == num_heads_k
             and max_seqlen_k > 16
         )
+        page16_fp16_decode = (
+            is_float16
+            and block_size == 16
+            and head_size == 256
+            and seqlenq_ngroups_swapped
+            and num_heads == num_heads_k == 1
+            and max_seqlen_q == 4
+            and 0 < max_seqlen_k <= 32
+            and num_splits <= 1
+        )
         split_kv_capable = (
-            (is_bfloat16 or d256_fp16)
+            (is_bfloat16 or d256_fp16 or page16_fp16_decode)
             and is_paged
             and (is_cu_seqlens_q or seqlenq_ngroups_swapped)
             and (
@@ -338,6 +349,17 @@ class MetaXAttentionScheduler:
         split_kv_k_blocks = MetaXAttentionScheduler._ceildiv(
             max_seqlen_k, split_kv_block_n
         )
+        tn_single_short_q = (
+            split_kv_capable
+            and short_q_long_kv
+            and num_splits == 0
+            and block_size == 16
+            and num_heads == 4
+            and num_heads_k == 1
+            and is_seqused_k
+            and batch_size == 1
+            and total_q == max_seqlen_q <= 32
+        )
         selected_splits = 0
         tn_packed_decode = (
             split_kv_capable
@@ -373,7 +395,9 @@ class MetaXAttentionScheduler:
                     "32 MiB workspace limit"
                 )
         elif num_splits == 0 and split_kv_capable and head_size == 256:
-            if tn_packed_decode:
+            if tn_single_short_q:
+                selected_splits = min(96, workspace_split_cap)
+            elif tn_packed_decode:
                 # Packed decode has one Q tile per request. Larger batches
                 # already provide parallelism and need fewer KV partitions.
                 # This is an internal auto policy; explicit num_splits keeps
@@ -517,6 +541,7 @@ class MetaXAttentionScheduler:
             ),
             allow_split_kv=num_splits != 1,
             tn_packed_decode=tn_packed_decode and split_kv_enabled,
+            tn_single_short_q=tn_single_short_q and split_kv_enabled,
         )
 
 
@@ -545,7 +570,9 @@ def validate_metax_attention_plan(plan: MetaXAttentionPlan) -> None:
     if split:
         if not plan.allow_split_kv:
             raise RuntimeError("Split-KV is disabled by the attention plan")
-        split_limit = 128 if plan.tn_packed_decode else 32
+        split_limit = (
+            128 if plan.tn_packed_decode else 96 if plan.tn_single_short_q else 32
+        )
         if not 2 <= plan.max_splits <= split_limit:
             raise RuntimeError(f"Split-KV split count must be in [2, {split_limit}]")
         valid_tiles = (

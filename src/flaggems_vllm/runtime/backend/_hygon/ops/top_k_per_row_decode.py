@@ -23,6 +23,7 @@ bottom of this file.
 """
 
 import functools
+import logging
 import threading
 
 import torch
@@ -36,6 +37,8 @@ from flaggems_vllm.ops.top_k_per_row_decode import (
     top_k_per_row_decode as _generic_decode,
 )
 from flaggems_vllm.utils.topk import normalize_decode_seq_lens
+
+logger = logging.getLogger(__name__)
 
 # The key is the operator's own STEP-0 key, imported rather than copied so the
 # two cannot drift apart: fp16 bits mapped so ascending uint16 means descending
@@ -515,6 +518,7 @@ def top_k_per_row_decode(
     on data_ptr % 16; at most _PLANS_MAX are kept. A Triton version whose `run`
     returns no CompiledKernel falls back to ordinary JIT launches.
     """
+    logger.debug("GEMS_HYGON TOP_K_PER_ROW_DECODE")
     vocab_size = logits.shape[1]
     if (
         next_n != 1

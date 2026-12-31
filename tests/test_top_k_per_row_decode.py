@@ -86,10 +86,10 @@ def _torch_topk_ref(
     logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
 ):
     """Pure-PyTorch fallback reference using torch.topk."""
+    lengths = seq_lens.reshape(-1)
     for i in range(num_rows):
         batch_id = i // next_n
         batch_offset = i % next_n
-        lengths = seq_lens.reshape(-1)
         if lengths.numel() == num_rows:
             row_len = int(lengths[i])
         else:
@@ -181,6 +181,78 @@ def test_topk_greater_than_row_len():
     ref_fn(logits_ref, next_n, seq_lens, indices_ref, num_rows, s0, s1, k)
 
     assert check_topk_values_match(logits, indices, indices_ref, top_k)
+
+
+_SKIP_NEGATIVE_INFINITY_MASK_TESTS = pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("enflame", "metax"),
+    reason="requires Enflame or MetaX",
+)
+
+
+@pytest.mark.top_k_per_row_decode
+@_SKIP_NEGATIVE_INFINITY_MASK_TESTS
+@pytest.mark.parametrize("column_stride", [1, 2])
+@pytest.mark.parametrize("per_row", [False, True])
+def test_decode_masks_selected_negative_infinity(column_stride, per_row):
+    decode = flaggems_vllm.top_k_per_row_decode
+    next_n, vocab_size, top_k = 2, 4096, 2048
+    causal_lengths = (0, 0, 3, 4, 2051, 2051) if per_row else (-1, 0, 3, 4, 2050, 2051)
+    num_rows = len(causal_lengths)
+    logits = torch.empty((num_rows, vocab_size * column_stride), device=device)
+    logits = logits[:, ::column_stride]
+    logits.copy_(torch.arange(vocab_size, device=device, dtype=torch.float32))
+    logits[2, :3] = -torch.inf
+    logits[3, :4] = torch.tensor([torch.nan, -torch.inf, torch.inf, 2.0], device=device)
+    logits[4:, :4] = -torch.inf
+    if per_row:
+        seq_lens = torch.tensor(causal_lengths, device=device, dtype=torch.int32).view(
+            -1, next_n
+        )
+    else:
+        seq_lens = torch.tensor([0, 4, 2051], device=device, dtype=torch.int32)
+    indices = torch.full((num_rows, top_k), -7, device=device, dtype=torch.int32)
+    args = (logits, next_n, seq_lens, indices, num_rows, *logits.stride(), top_k)
+
+    decode(*args)
+    # The vLLM-compatible default still returns positions even for -inf.
+    assert indices[3, :4].tolist() == [0, 1, 2, 3]
+    indices.fill_(-7)
+    decode(*args, mask_negative_infinity=True)
+    assert indices[3, :4].tolist() == [0, -1, 2, 3]
+
+    reference_logits = logits.cpu()
+    expected = torch.full_like(indices, -1, device="cpu")
+    for row, length in enumerate(causal_lengths):
+        valid_logits = reference_logits[row, : max(0, length)]
+        values, selected = valid_logits.topk(min(top_k, valid_logits.numel()))
+        expected[row, : values.numel()] = selected.masked_fill(values == -torch.inf, -1)
+    torch.testing.assert_close(indices.cpu().sort().values, expected.sort().values)
+
+
+@pytest.mark.top_k_per_row_decode
+@_SKIP_NEGATIVE_INFINITY_MASK_TESTS
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph required")
+def test_decode_negative_infinity_mask_graph_replay():
+    decode = flaggems_vllm.top_k_per_row_decode
+    logits = torch.tensor([[-torch.inf, 1.0, torch.inf, 2.0]], device=device)
+    seq_lens = torch.tensor([4], device=device, dtype=torch.int32)
+    indices = torch.empty((1, 4), device=device, dtype=torch.int32)
+    args = (logits, 1, seq_lens, indices, 1, *logits.stride(), 4)
+    decode(*args, mask_negative_infinity=True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        decode(*args, mask_negative_infinity=True)
+
+    for length, values, expected in (
+        (4, [-torch.inf, 1.0, torch.inf, 2.0], [-1, 1, 2, 3]),
+        (3, [1.0, -torch.inf, torch.inf, 2.0], [0, -1, 2, -1]),
+        (0, [1.0, 2.0, 3.0, 4.0], [-1, -1, -1, -1]),
+    ):
+        logits.copy_(torch.tensor([values], device=device))
+        seq_lens.fill_(length)
+        indices.fill_(-7)
+        graph.replay()
+        assert indices[0].tolist() == expected
 
 
 @pytest.mark.top_k_per_row_decode
@@ -463,6 +535,29 @@ def test_decode_per_row_batched_widths(rows, width):
 
 
 @pytest.mark.top_k_per_row_decode
+def test_decode_split_strided_logits():
+    """Split offsets are logical columns, including blocks shorter than K."""
+    rows, width, k = 8, 262144, 512
+    ends = [0, 1, 511, 512, 513, 513, 8192, width - 53]
+    lengths = torch.tensor(ends, device=device, dtype=torch.int32).view(-1, 2)
+    # Unique peaks force selection across block boundaries. The gaps do not
+    # belong to any query and must not affect either the histogram or scores.
+    scores = ((torch.arange(width) * 65537) % width).float()
+    storage = torch.full((rows, width * 2), -torch.inf, device=device)
+    logits = storage[:, ::2]
+    logits.copy_(scores.expand(rows, -1))
+    output = torch.empty((rows, k), dtype=torch.int32, device=device)
+    flaggems_vllm.top_k_per_row_decode(
+        logits, 2, lengths, output, rows, *logits.stride(), k
+    )
+    for end, selected in zip(ends, output.cpu().tolist()):
+        count = min(k, end)
+        expected = scores[:end].topk(count).indices.tolist()
+        assert sorted(selected[:count]) == sorted(expected)
+        assert selected[count:] == [-1] * (k - count)
+
+
+@pytest.mark.top_k_per_row_decode
 def test_decode_mixed_mtp_compressed_pools():
     """A padded step mixes single-token, verify and inactive requests."""
     next_n, width, k = 2, 1536, 512
@@ -488,32 +583,22 @@ def test_decode_mixed_mtp_compressed_pools():
 @pytest.mark.top_k_per_row_decode
 @pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX dispatch")
 @pytest.mark.parametrize("per_row", [True, False])
-def test_metax_sampled_decode_lengths(monkeypatch, per_row):
-    """Check the sampled launch arguments even on builds without TLE."""
-    from importlib import import_module
-
-    metax = import_module(
-        "flaggems_vllm.runtime.backend._metax.ops.top_k_per_row_decode"
-    )
+def test_metax_sampled_decode_lengths(per_row):
+    """Exercise the public entry at the C550 sampled-path threshold."""
     rows, width, k = 96, 131072, 512
-    logits = torch.empty(rows, width, device=device)
-    output = torch.empty(rows, k, dtype=torch.int32, device=device)
     count = rows if per_row else rows // 2
-    ends = torch.arange(count * 2, device=device, dtype=torch.int32)[::2]
-    lengths = ends.view(rows // 2, -1)
-    calls = []
-
-    def sampled(scores, indices, top_k, **kwargs):
-        assert scores is logits and indices is output and top_k == k
-        assert kwargs["policy"] is metax.METAX_DECODE_POLICY
-        assert kwargs["next_n"] == (1 if per_row else 2)
-        assert kwargs["seq_lens"].is_contiguous()
-        assert torch.equal(kwargs["seq_lens"], ends)
-        calls.append(True)
-
-    monkeypatch.setattr(metax, "ensure_tle", lambda: True)
-    monkeypatch.setattr(metax._prefill_generic, "top_k_per_row_sampled", sampled)
+    ends = [0, 511, 512, 513, 513, 4096, width - 1, width] * (count // 8)
+    storage = torch.full((count, 2), -1, device=device, dtype=torch.int32)
+    storage[:, 0] = torch.tensor(ends, dtype=torch.int32, device=device)
+    lengths = storage[:, 0].view(rows // 2, -1)
+    logits = torch.arange(width, device=device, dtype=torch.float32)
+    logits = logits.expand(rows, -1).contiguous()
+    output = torch.full((rows, k), -99, device=device, dtype=torch.int32)
     flaggems_vllm.top_k_per_row_decode(
         logits, 2, lengths, output, rows, *logits.stride(), k
     )
-    assert calls == [True]
+    if not per_row:
+        ends = [n for end in ends for n in (max(0, end - 1), end)]
+    for end, selected in zip(ends, output.cpu().tolist()):
+        assert sorted(selected[: min(k, end)]) == list(range(max(0, end - k), end))
+        assert selected[min(k, end) :] == [-1] * max(0, k - end)

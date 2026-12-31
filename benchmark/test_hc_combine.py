@@ -15,6 +15,7 @@ import flaggems_vllm as gems
 from baseline import hc_combine as workload
 from benchmark.base import Benchmark
 from benchmark.conftest import Config, update_result
+from benchmark.consts import BenchLevel
 from tests.test_hc_combine import assert_result, reference
 
 
@@ -49,15 +50,17 @@ def _native_slot(*args, **kwargs):
 
 class HCCombineBenchmark(Benchmark):
     def set_shapes(self, shape_file):
-        # The workload module is the sole default matrix. Explicit shape files
-        # retain the base loader and must contain [N, HC, D, layout, injection].
+        # Explicit shape files take precedence over the default workload.
         if shape_file and Path(shape_file).resolve() not in (
             Path(self.DEFAULT_SHAPE_FILES).resolve(),
             Path(__file__).with_name("core_shapes.yaml").resolve(),
         ):
             super().set_shapes(shape_file)
         else:
-            self.shapes = [tuple(workload.key_shape(b)) for b in workload.grid()]
+            bindings = workload.grid(
+                comprehensive=Config.bench_level == BenchLevel.COMPREHENSIVE
+            )
+            self.shapes = [tuple(workload.key_shape(b)) for b in bindings]
         self.shape_desc = "N, HC, D, layout, injection (none/same/fp32)"
 
     def run(self):

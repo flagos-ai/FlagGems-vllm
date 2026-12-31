@@ -195,9 +195,14 @@ class CutlassScaledMMBenchmark(base.Benchmark):
             "scalar_and_vector",
             "block",
         ]
+        if flaggems_vllm.vendor_name == "enflame":
+            # vLLM's CUDA _C extension is unavailable on GCU; measure gems latency only.
+            cutlass_scaled_mm_op = getattr(torch.ops._C, "cutlass_scaled_mm", None)
+        else:
+            cutlass_scaled_mm_op = torch.ops._C.cutlass_scaled_mm
         super().__init__(
             "cutlass_scaled_mm",
-            torch.ops._C.cutlass_scaled_mm,
+            cutlass_scaled_mm_op,
             extended_dtypes,
         )
         self.set_gems(flaggems_vllm.cutlass_scaled_mm)
@@ -260,7 +265,7 @@ class CutlassScaledMMBenchmark(base.Benchmark):
 
 
 @pytest.mark.skipif(
-    not (VLLM_AVAILABLE and CUDA_AVAILABLE),
+    not (VLLM_AVAILABLE and CUDA_AVAILABLE) and flaggems_vllm.vendor_name != "enflame",
     reason="requires vLLM and NVIDIA Hopper architecture",
 )
 @pytest.mark.cutlass_scaled_mm

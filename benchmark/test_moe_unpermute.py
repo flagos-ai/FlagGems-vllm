@@ -705,6 +705,11 @@ def _record_summary(bench):
 @pytest.mark.op_timeout(12600)
 @pytest.mark.moe_unpermute
 def test_moe_unpermute():
+    if vendor_name == "enflame":
+        pytest.skip(
+            "enflame: vLLM 0.32.0 native moe_unpermute baseline is "
+            "unavailable; benchmark cannot be timed"
+        )
     MoEUnpermuteBenchmark().run()
 
 
@@ -768,6 +773,11 @@ class VLLM032MoEUnpermuteBenchmark(MoEUnpermuteSweepBenchmark):
 
 @pytest.mark.parametrize("profile", workload.UPSTREAM_MODES)
 def test_moe_unpermute_vllm032(profile, request):
+    if vendor_name == "enflame":
+        pytest.skip(
+            "enflame: vLLM 0.32.0 native moe_unpermute baseline is "
+            "unavailable; benchmark cannot be timed"
+        )
     VLLM032MoEUnpermuteBenchmark(
         profile, request.config.getoption("--moe-model-config")
     ).run()

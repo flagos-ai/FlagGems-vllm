@@ -12,11 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import os
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
+
 
 _DEFAULT_SPLIT_MIN_Q_ROWS = 8192
 
@@ -411,6 +415,9 @@ def fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert(
     cache_block_size,
     apply_q_norm=True,
 ):
+    logger.debug(
+        "GEMS_THEAD FUSED_DEEPSEEK_V4_QNORM_ROPE_KV_ROPE_FULL_CACHE_FP8_INSERT"
+    )
     head_dim = 512
     rope_dim = 64
 

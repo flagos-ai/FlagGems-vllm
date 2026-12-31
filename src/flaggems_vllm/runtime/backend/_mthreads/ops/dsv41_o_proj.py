@@ -14,6 +14,7 @@
 
 """DeepSeek-V4.1 grouped output projection on MUSA."""
 
+import logging
 from contextlib import nullcontext
 from functools import lru_cache
 
@@ -35,6 +36,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.deep_gemm_fp8_o_proj import (
     _tile_config,
 )
 from flaggems_vllm.utils import libentry
+
+logger = logging.getLogger(__name__)
+
 
 _grouped_gemm = libentry()(_o_proj_bmm_kernel)
 
@@ -364,6 +368,7 @@ def dsv41_o_proj(
     out=None,
     wo_b_proj=None,
 ):
+    logger.debug("GEMS_MTHREADS DSV41_O_PROJ")
     if attn_out.device.type != "musa":
         raise NotImplementedError("the MThreads projection requires a MUSA tensor")
     o, w, ws, out = _prepare_o_proj_inputs(

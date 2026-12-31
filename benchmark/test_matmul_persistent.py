@@ -41,7 +41,12 @@ import torch
 
 import flaggems_vllm as gems
 from baseline import matmul_persistent as workload
-from tests.test_matmul_persistent import assert_case
+from tests.test_matmul_persistent import (
+    TORCH_REF_RATIO,
+    assert_case,
+    rms_ratio,
+    torch_reference,
+)
 from tests.test_matmul_persistent_ascend import (
     assert_ascend_output,
     build_ascend_inputs,
@@ -184,6 +189,24 @@ class MatmulPersistentBenchmark(base.Benchmark):
             a, b = args
             expected = a.cpu().double() @ b.cpu().double()
             assert_ascend_output(self.gems_op(*args, **kwargs), expected, a)
+        elif gems.vendor_name == "enflame":
+            # enflame: vendored baseline cannot compile and this backend is latency-only.
+            a, b = args
+            before = (a.clone(), b.clone())
+            actual = self.gems_op(*args, **kwargs)
+            assert actual.shape == torch.broadcast_shapes(
+                a.shape[:-2], b.shape[:-2]
+            ) + (a.shape[-2], b.shape[-1])
+            assert actual.dtype == a.dtype and actual.device == a.device
+            for x, saved in zip((a, b), before):
+                torch.testing.assert_close(x, saved, rtol=0, atol=0, equal_nan=True)
+            reference = torch_reference(*before)
+            if torch.isfinite(reference).all():
+                ratio = rms_ratio(reference, actual)
+                limit = TORCH_REF_RATIO[actual.dtype]
+                assert (
+                    ratio < limit
+                ), f"torch reference mismatch: rms ratio {ratio:.3e} (limit {limit})"
         else:
             assert_case(*args, **kwargs)
 
@@ -202,7 +225,7 @@ def test_matmul_persistent_benchmark():
         assert torch.npu.is_available(), "Ascend NPU is unavailable"
     elif gems.vendor_name == "mthreads":
         assert torch.musa.is_available(), "MUSA GPU is unavailable"
-    elif gems.vendor_name in ("nvidia", "hygon", "metax"):
+    elif gems.vendor_name in ("nvidia", "hygon", "metax", "enflame", "thead"):
         assert torch.cuda.is_available(), gems.vendor_name + " GPU is unavailable"
     else:
         pytest.skip("Unsupported matmul_persistent benchmark backend")

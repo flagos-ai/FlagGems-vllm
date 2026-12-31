@@ -835,6 +835,144 @@ def test_chunk_kda_matches_torch_reference(case, ref_source):
         assert expected_final is None
 
 
+def _use_ascend_raw_gate(monkeypatch):
+    from flaggems_vllm.runtime.backend import BackendArchEvent
+    from flaggems_vllm.runtime.backend._ascend.FLA.chunk_kda import HAS_TLE_KDA
+
+    if BackendArchEvent().arch == "a5" or not HAS_TLE_KDA:
+        pytest.skip("Requires the 910 Ascend KDA slice primitives")
+    monkeypatch.setenv("FLAGGEMS_CHUNK_KDA_BACKEND", "tle")
+    for name in ("BT", "NEUMANN_STAGES", "FUSED_STATE", "H_BUDGET_MB"):
+        monkeypatch.delenv(f"FLAGGEMS_ASCEND_KDA_{name}", raising=False)
+
+
+@pytest.mark.chunk_kda
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend dispatch")
+def test_chunk_kda_ascend_public_dispatch():
+    from flaggems_vllm.runtime.backend import BackendArchEvent
+
+    if BackendArchEvent().arch == "a5":
+        from flaggems_vllm.runtime.backend._ascend.a5.FLA import (
+            chunk_kda as ascend_chunk_kda,
+        )
+    else:
+        from flaggems_vllm.runtime.backend._ascend.FLA import (
+            chunk_kda as ascend_chunk_kda,
+        )
+
+    assert flaggems_vllm.chunk_kda is ascend_chunk_kda
+    assert flaggems_vllm.ops.chunk_kda is ascend_chunk_kda
+
+
+@pytest.mark.chunk_kda
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend KDA prefill")
+@torch.inference_mode()
+@pytest.mark.parametrize("packed", [False, True])
+def test_chunk_kda_ascend_wide_prefill(packed, monkeypatch):
+    _use_ascend_raw_gate(monkeypatch)
+    # Include tails around both the public and internal chunk boundaries.
+    torch.manual_seed(47)
+    lengths = [0, 1, 15, 16, 17, 31, 32, 33, 1903, 0] if packed else [257]
+    args, kwargs = _make_inputs(
+        seq_lens=lengths,
+        H=2,
+        HV=2,
+        D=128,
+        scale=128**-0.5,
+        dtype=torch.bfloat16,
+        state_v_first=True,
+        normal_inputs=True,
+        use_initial_state=True,
+        output_final_state=True,
+    )
+    if not packed:
+        # Exercise a non-contiguous projection and saturated gates. An
+        # unshifted BF16 inverse decay would overflow in a 32-token chunk.
+        q, k, v, g, beta = args
+        q = torch.cat([q, k], dim=2)[:, :, :2]
+        assert not q.is_contiguous()
+        g[:, :, 0].fill_(32.0)
+        args = q, k, v, g, beta
+    cu = kwargs["cu_seqlens"]
+    # Avoid launching thousands of per-token reference kernels on the NPU.
+    expected, ref_ht = _reference_chunk_kda(
+        *(x.cpu() for x in args),
+        scale=kwargs["scale"],
+        initial_state=kwargs["initial_state"].cpu(),
+        output_final_state=True,
+        A_log=kwargs["A_log"].cpu(),
+        dt_bias=kwargs["dt_bias"].cpu(),
+        state_v_first=True,
+        cu_seqlens=cu.cpu() if packed else None,
+    )
+    tables = [None]
+    if packed:
+        # The external table still numbers 16-token chunks.
+        tables.append(
+            torch.tensor(
+                [(n, i) for n, t in enumerate(lengths) for i in range((t + 15) // 16)],
+                device=cu.device,
+                dtype=torch.long,
+            )
+        )
+    for table in tables:
+        actual, ht = flaggems_vllm.chunk_kda(*args, chunk_indices=table, **kwargs)
+        assert _err_ratio(expected.float(), actual.cpu().float()) < ASSERT_RATIO
+        assert _err_ratio(ref_ht, ht.cpu()) < ASSERT_RATIO
+
+
+@pytest.mark.chunk_kda
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend KDA prefill")
+@torch.inference_mode()
+def test_chunk_kda_ascend_packed_indices(monkeypatch):
+    _use_ascend_raw_gate(monkeypatch)
+    # Includes empty sequences and a partial V tile. Externally supplied
+    # indices are compact, while internally generated ones can have gaps.
+    torch.manual_seed(13)
+    lengths = [0, 1, 15, 16, 0, 17, 31, 32, 33, 0]
+    args, kwargs = _make_inputs(
+        seq_lens=lengths,
+        H=1,
+        HV=2,
+        D=64,
+        scale=0.125,
+        dtype=torch.bfloat16,
+        state_v_first=False,
+        normal_inputs=True,
+        use_initial_state=True,
+        output_final_state=True,
+    )
+    q, k, _, g, beta = args
+    v = torch.randn((1, sum(lengths), 2, 80), device=q.device, dtype=q.dtype)
+    kwargs["initial_state"] = torch.randn(len(lengths), 2, 64, 80, device=q.device)
+    expected, ref_ht = _reference_chunk_kda(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale=kwargs["scale"],
+        initial_state=kwargs["initial_state"],
+        output_final_state=True,
+        A_log=kwargs["A_log"],
+        dt_bias=kwargs["dt_bias"],
+        state_v_first=False,
+        cu_seqlens=kwargs["cu_seqlens"],
+    )
+    indices = torch.tensor(
+        [(n, i) for n, t in enumerate(lengths) for i in range((t + 15) // 16)],
+        device=q.device,
+        dtype=torch.long,
+    )
+    for table in (None, indices):
+        out, ht = chunk_kda(q, k, v, g, beta, chunk_indices=table, **kwargs)
+        assert _err_ratio(expected.float(), out.float()) < ASSERT_RATIO
+        assert _err_ratio(ref_ht, ht) < ASSERT_RATIO
+        for n, t in enumerate(lengths):
+            if t == 0:
+                assert torch.equal(ht[n], kwargs["initial_state"][n])
+
+
 @torch.inference_mode()
 def test_chunk_kda_batch_items_are_independent(monkeypatch):
     """Batch item ``b`` must read its own rows, not item 0's.

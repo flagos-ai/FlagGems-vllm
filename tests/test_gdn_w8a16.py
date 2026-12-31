@@ -24,6 +24,7 @@ requires_fp8 = pytest.mark.skipif(
             and torch.cuda.get_device_capability()[0] >= 9
         )
         or (flaggems_vllm.vendor_name == "mthreads" and torch.musa.is_available())
+        or flaggems_vllm.vendor_name == "enflame"
     ),
     reason="FP8 GDN backend unavailable",
 )
@@ -194,7 +195,9 @@ def test_gdn_w8a16_nonzero_state(dtype, packed, n, t):
     torch.testing.assert_close(restored, expected_state, atol=2e-2, rtol=0.25)
 
 
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MP31 prefill")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("mthreads", "enflame"), reason="MP31 prefill"
+)
 @pytest.mark.parametrize(
     "n,t,hv", [(2, 192, 6), (16, 128, 4), (16, 97, 4), (2, 135, 6)]
 )
@@ -359,7 +362,11 @@ def test_gdn_w8a16_variable_lengths_and_padding():
 @requires_fp8
 def test_gdn_w8a16_dynamic_scale_range():
     torch.manual_seed(46)
-    amplitude = torch.logspace(-2, 3, 128, device=flaggems_vllm.device)
+    if flaggems_vllm.vendor_name == "enflame":
+        # GCU aten logspace returns NaN, so build the same ramp on the host.
+        amplitude = torch.logspace(-2, 3, 128, device="cpu").to(flaggems_vllm.device)
+    else:
+        amplitude = torch.logspace(-2, 3, 128, device=flaggems_vllm.device)
     state = (
         torch.randn(2, 4, 128, 128, device=amplitude.device) * amplitude
     ).bfloat16()

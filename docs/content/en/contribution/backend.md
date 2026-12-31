@@ -194,6 +194,79 @@ Create `src/flaggems_vllm/runtime/backend/_myvendor/README.md`:
 See benchmark results in `benchmark_results.json`.
 ```
 
+## Backend Operator Overrides Behind a Shared `torch.library.custom_op`
+
+Some fused vLLM operators need a PyTorch custom-op boundary so `torch.compile`
+can trace them with a fake implementation and track in-place mutations via
+`mutates_args`. Because `torch.library.custom_op` registers each fully qualified
+`namespace::operator` in PyTorch's process-global dispatcher, registering the
+same name in both the shared module and a backend module fails or conflicts when
+both are imported. Conversely, replacing the top-level Python symbol directly
+would bypass the `custom_op` boundary and leave `flaggems_vllm.ops.<op>`
+pointing to the generic wrapper.
+
+Keep the schema, `mutates_args` declaration, `@_custom_op.register_fake`
+implementation, and public wrapper in the shared operator module
+(`src/flaggems_vllm/ops/<op>.py`), and use `register_op_wrapper` to attach a
+mutable implementation slot to the public wrapper. Call `register_op_wrapper`
+once after defining the wrapper, before package initialization applies backend
+overrides (calling it twice on the same wrapper raises `ValueError`):
+
+```python
+import torch
+
+from flaggems_vllm.runtime.backend import register_op_wrapper
+
+# launch_generic implements the operator without calling the public wrapper.
+
+@torch.library.custom_op("flaggems_vllm::my_fused_op", mutates_args=("x",))
+def _custom_op(x: torch.Tensor) -> None:
+    _implementation.implementation(x)
+
+@_custom_op.register_fake
+def _fake(x):
+    return None
+
+def my_fused_op(x):
+    # Pass all schema arguments explicitly when optional mutable tensors have
+    # defaults, avoiding dispatcher canonicalization issues.
+    return _custom_op(x)
+
+_implementation = register_op_wrapper(my_fused_op, launch_generic)
+```
+
+Backend modules follow these rules:
+
+- **Export the normal operator name**: Export `my_fused_op` through
+  `src/flaggems_vllm/runtime/backend/_<vendor>/ops/__init__.py` and `__all__`
+  (or the corresponding `<arch>/ops` / `triton_<ver>` module), just like any
+  other operator. No private `_launch_*` export is needed.
+- **Match the shared schema contract**: `_custom_op` invokes
+  `_implementation.implementation(...)` directly, so the backend function must
+  accept the same parameters and return the type expected by `_fake`.
+- **Do not re-register or recurse**: Perform the computation directly without
+  calling `torch.library.custom_op` for the same `namespace::operator`, calling
+  `register_op_wrapper`, or calling/re-exporting the shared `my_fused_op`
+  wrapper (`SpecOpRegistrar` also guards against binding the wrapper to itself).
+- **Raise `NotImplementedError` when unsupported**: Follow
+  `NO_TORCH_COMPUTE_FALLBACK`; `SpecOpRegistrar` does not fall back to
+  `launch_generic` if a backend implementation raises.
+
+During package initialization, `SpecOpRegistrar` detects the registered slot and
+updates `_implementation.implementation` in-place while preserving the public
+wrapper object identity (so both `flaggems_vllm.my_fused_op` and
+`flaggems_vllm.ops.my_fused_op` dispatch through the `custom_op` boundary).
+Overrides follow the standard precedence: vendor (`_state`), then architecture
+(`BackendArchEvent`), then compiler (`TritonVersionEvent`). Without an
+override, `launch_generic` stays selected. Other operators without
+`register_op_wrapper` retain the normal Python function replacement behavior.
+
+Callers continue using `flaggems_vllm.my_fused_op(...)` with no extra backend
+scan per call. Tests should cover single process-global `custom_op`
+registration, wrapper preservation, backend selection, override precedence,
+`NotImplementedError` propagation, `register_fake` / `torch.compile`
+(`fullgraph=True`) behavior, and `mutates_args` declarations.
+
 ## Compiler Support
 
 ### OpenAI Triton
