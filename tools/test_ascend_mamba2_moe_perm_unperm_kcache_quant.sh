@@ -161,6 +161,7 @@ import sys
 import torch
 import torch_npu
 import triton
+from triton.backends.ascend.testing import do_bench_npu
 import flaggems_vllm as gems
 from benchmark.conftest import H100_OPERATORS, check_h100_baseline
 from benchmark.test_mamba_mixer2 import _equivalent_chip
@@ -170,7 +171,7 @@ assert (gems.vendor_name, gems.device) == ("ascend", "npu"), (
 )
 device = gems.runtime.torch_device_fn
 assert device.is_available(), "No usable Ascend NPU is available"
-assert device.Event is torch.npu.Event, "Benchmark requires torch.npu.Event"
+assert callable(do_bench_npu), "Benchmark requires do_bench_npu"
 name = device.get_device_name()
 assert "910B" in name.upper(), f"Expected Ascend 910B, found {name}"
 ops = H100_OPERATORS if sys.argv[2] == "all" else (sys.argv[2],)
@@ -209,7 +210,7 @@ run_all() {
     local result=0 op
     printf 'Repository: %s\nResults: %s\nPerformance level: %s\n' \
         "$repo_dir" "$run_dir" "$level"
-    printf 'Correctness: full CPU-reference matrix; performance: no Graph, 10 warmups, mean of 50 Events.\n'
+    printf 'Correctness: full CPU-reference matrix; performance: no Graph, do_bench_npu with 5 warmups and 30 active calls.\n'
     if ! run_step environment check_environment; then
         printf 'Environment check failed; activate the Ascend 910B environment/container and retry.\n'
         return 1
@@ -228,7 +229,7 @@ run_all() {
 
         if run_step "performance_$op" run_ascend_pytest \
             -o addopts= -q "benchmark/test_$op.py" \
-            --mode kernel --level "$level" --warmup 10 --iter 50 \
+            --mode kernel --level "$level" \
             --base-data "$base_data" --record json \
             --output "$run_dir/performance_$op.json" \
             "--junitxml=$run_dir/performance_$op.xml"; then

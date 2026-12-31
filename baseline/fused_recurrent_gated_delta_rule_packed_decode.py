@@ -3,6 +3,7 @@
 """Packed GDN decode: native updates both the full state pool and out buffer."""
 
 import math
+from importlib import import_module
 
 import torch
 
@@ -26,18 +27,47 @@ SHAPES = [
 
 def native():
     global NATIVE_UNAVAILABLE_REASON
-    try:
-        from vllm.model_executor.layers.fla.ops.fused_recurrent import (
-            fused_recurrent_gated_delta_rule_packed_decode,
-        )
-    except (ImportError, AttributeError) as exc:
-        NATIVE_UNAVAILABLE_REASON = repr(exc)
+    reasons = []
+    for module in (
+        "vllm.model_executor.layers.fla.ops.fused_recurrent",
+        "vllm.third_party.flash_linear_attention.ops.fused_recurrent",
+    ):
+        try:
+            op = getattr(import_module(module), OP_NAME)
+        except Exception as exc:
+            reasons.append(f"{module}: {exc!r}")
+            continue
+        if callable(op) and not getattr(op, "__module__", "").startswith(
+            "flaggems_vllm"
+        ):
+            NATIVE_UNAVAILABLE_REASON = None
+            return op
+        reasons.append(f"{module}.{OP_NAME} is not an independent native callable")
+    NATIVE_UNAVAILABLE_REASON = "; ".join(reasons)
+    return None
+
+
+def unsupported_reason(binding, dtype, device="cuda"):
+    # Some packed kernels keep sigmoid(b) in FP32. With zero state and unit
+    # k/v, the written FP32 state exposes the beta rounding directly.
+    if dtype == torch.float32:
         return None
-    op = fused_recurrent_gated_delta_rule_packed_decode
-    NATIVE_UNAVAILABLE_REASON = (
-        None if callable(op) else "Native packed GDN entry is not callable"
-    )
-    return op if callable(op) else None
+    op = native()
+    if op is None:
+        return NATIVE_UNAVAILABLE_REASON
+    data = make_inputs((1, 1, 1, 1, 1), dtype, torch.float32, device)
+    data["initial_state"].zero_()
+    data["mixed_qkv"].fill_(1)
+    data["b"].fill_(0.5)
+    expected = torch.sigmoid(torch.tensor(0.5)).to(dtype).float().item()
+    try:
+        op(**data)
+        actual = data["initial_state"][1, 0, 0, 0].item()
+    except Exception as exc:
+        return f"Native beta rounding check failed: {exc!r}"
+    if not math.isclose(actual, expected, abs_tol=1e-6, rel_tol=1e-6):
+        return f"Native state has beta={actual}, expected {expected} via {dtype}"
+    return None
 
 
 def grid():

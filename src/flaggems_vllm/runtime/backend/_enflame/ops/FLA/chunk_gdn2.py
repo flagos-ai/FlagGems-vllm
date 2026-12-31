@@ -28,19 +28,55 @@ otherwise Triton.
 from __future__ import annotations
 
 import torch
-import torch.nn.functional as F
 import triton
 import triton.language as tl
 
 from flaggems_vllm.ops.FLA.gdn2_native.chunk_fwd import chunk_gdn2_fwd
 
-# The pre-index entry point in this repo has no BT argument and does not support varlen
+# The pre-index entry here has no BT parameter, so varlen is unsupported
 from flaggems_vllm.ops.FLA.index import prepare_chunk_indices, prepare_chunk_offsets
 from flaggems_vllm.ops.FLA.triton_ops_helper import autotune_cache_kwargs, exp2
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
 LN2 = 0.6931471805599453
 RCP_LN2 = 1.4426950408889634
+
+
+@triton.jit
+def _l2_normalize_kernel(
+    x_ptr,
+    out_ptr,
+    dim,
+    row_stride,
+    BLOCK: tl.constexpr,
+    EPS: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < dim
+    x = tl.load(x_ptr + row * row_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    norm = tl.sqrt(tl.sum(x * x, axis=0))
+    inv = 1.0 / tl.maximum(norm, EPS)
+    tl.store(out_ptr + row * row_stride + cols, x * inv, mask=mask)
+
+
+def _l2_normalize_last_dim(x):
+    x = x.contiguous()
+    dim = x.shape[-1]
+    out = torch.empty_like(x)
+    rows = x.numel() // dim if dim else 0
+    if rows:
+        _l2_normalize_kernel[(rows,)](
+            x,
+            out,
+            dim,
+            dim,
+            BLOCK=triton.next_power_of_2(dim),
+            EPS=1e-6,
+            num_warps=1,
+        )
+    return out
+
 
 if has_triton_tle(3, 6, 0):
     try:
@@ -1210,7 +1246,7 @@ if HAS_TLE_GDN2:
         )
 
 
-# 4. The only public entry point
+# 4. Sole public entry point
 def chunk_gdn2(
     q,
     k,
@@ -1239,8 +1275,8 @@ def chunk_gdn2(
         if scale is None:
             scale = q.shape[-1] ** -0.5
         if use_qk_l2norm_in_kernel:
-            q = F.normalize(q.float(), p=2, dim=-1, eps=1e-6).to(q.dtype)
-            k = F.normalize(k.float(), p=2, dim=-1, eps=1e-6).to(k.dtype)
+            q = _l2_normalize_last_dim(q)
+            k = _l2_normalize_last_dim(k)
         (
             o,
             final_state,

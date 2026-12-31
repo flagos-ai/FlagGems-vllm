@@ -33,23 +33,12 @@ logger = logging.getLogger(__name__)
 def _thead_moe_sum_pair_kernel(
     input_ptr,
     output_ptr,
-    router_weights_ptr,
-    skip_ptr,
-    bias_ptr,
-    src2dst_ptr,
-    expert_ptr,
     num_tokens,
     topk: tl.constexpr,
     hidden_size,
     input_stride_token,
     input_stride_topk,
     output_stride_token,
-    skip_stride_token,
-    bias_stride_expert,
-    APPLY_ROUTER_WEIGHT: tl.constexpr,
-    HAS_SKIP: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
-    IDENTITY_MAP: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     ELEM_SIZE: tl.constexpr,
 ):
@@ -66,69 +55,23 @@ def _thead_moe_sum_pair_kernel(
     if token_idx >= num_tokens:
         return
     acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
-    input_base = input_ptr + token_idx * input_stride_token
+    input_base = input_ptr + token_idx * input_stride_token + hidden_offsets
 
     for expert_idx in tl.static_range(0, topk, 2):
-        if IDENTITY_MAP:
-            input_ptrs0 = input_base + expert_idx * input_stride_topk + hidden_offsets
-        else:
-            source_row0 = tl.load(src2dst_ptr + expert_idx * num_tokens + token_idx)
-            input_ptrs0 = (
-                input_ptr
-                + source_row0.to(tl.int64) * input_stride_topk
-                + hidden_offsets
-            )
-        expert_data0 = tl.load(input_ptrs0, mask=hidden_mask, other=0.0).to(tl.float32)
-        if HAS_BIAS:
-            expert_id0 = tl.load(expert_ptr + token_idx * topk + expert_idx)
-            expert_data0 += tl.load(
-                bias_ptr + expert_id0 * bias_stride_expert + hidden_offsets,
-                mask=hidden_mask,
-                other=0.0,
-            ).to(tl.float32)
-        if APPLY_ROUTER_WEIGHT:
-            router_weight0 = tl.load(router_weights_ptr + token_idx * topk + expert_idx)
-            expert_data0 = expert_data0 * router_weight0.to(tl.float32)
-
-        if expert_idx + 1 < topk:
-            if IDENTITY_MAP:
-                input_ptrs1 = (
-                    input_base + (expert_idx + 1) * input_stride_topk + hidden_offsets
-                )
-            else:
-                source_row1 = tl.load(
-                    src2dst_ptr + (expert_idx + 1) * num_tokens + token_idx
-                )
-                input_ptrs1 = (
-                    input_ptr
-                    + source_row1.to(tl.int64) * input_stride_topk
-                    + hidden_offsets
-                )
-            expert_data1 = tl.load(input_ptrs1, mask=hidden_mask, other=0.0).to(
-                tl.float32
-            )
-            if HAS_BIAS:
-                expert_id1 = tl.load(expert_ptr + token_idx * topk + (expert_idx + 1))
-                expert_data1 += tl.load(
-                    bias_ptr + expert_id1 * bias_stride_expert + hidden_offsets,
-                    mask=hidden_mask,
-                    other=0.0,
-                ).to(tl.float32)
-            if APPLY_ROUTER_WEIGHT:
-                router_weight1 = tl.load(
-                    router_weights_ptr + token_idx * topk + (expert_idx + 1)
-                )
-                expert_data1 = expert_data1 * router_weight1.to(tl.float32)
-            acc += expert_data0 + expert_data1
-        else:
-            acc += expert_data0
-
-    if HAS_SKIP:
-        acc += tl.load(
-            skip_ptr + token_idx * skip_stride_token + hidden_offsets,
+        expert_data0 = tl.load(
+            input_base + expert_idx * input_stride_topk,
             mask=hidden_mask,
             other=0.0,
-        ).to(tl.float32)
+        )
+        if expert_idx + 1 < topk:
+            expert_data1 = tl.load(
+                input_base + (expert_idx + 1) * input_stride_topk,
+                mask=hidden_mask,
+                other=0.0,
+            )
+            acc += expert_data0.to(tl.float32) + expert_data1.to(tl.float32)
+        else:
+            acc += expert_data0.to(tl.float32)
 
     output_ptr_pos = output_ptr + token_idx * output_stride_token + hidden_offsets
     tl.store(
@@ -147,32 +90,21 @@ def _thead_moe_sum_pair_kernel(
 def _thead_moe_sum_mt_kernel(
     input_ptr,
     output_ptr,
-    router_weights_ptr,
-    skip_ptr,
-    bias_ptr,
-    src2dst_ptr,
-    expert_ptr,
     num_tokens,
     hidden_size: tl.constexpr,
     input_stride_token,
     input_stride_topk,
     output_stride_token,
-    skip_stride_token,
-    bias_stride_expert,
     token_bucket,
     topk: tl.constexpr,
-    APPLY_ROUTER_WEIGHT: tl.constexpr,
-    HAS_SKIP: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
-    IDENTITY_MAP: tl.constexpr,
     TOKENS: tl.constexpr,
     BLOCK_H: tl.constexpr,
     ELEM_SIZE: tl.constexpr,
 ):
     block_idx = tl.program_id(0)
-    token_pid = tl.program_id(1)
+    token_idx = tl.program_id(1)
 
-    token_offsets = (token_pid * TOKENS + tl.arange(0, TOKENS)).to(tl.int64)
+    token_offsets = (token_idx * TOKENS + tl.arange(0, TOKENS)).to(tl.int64)
     hidden_offsets = block_idx * BLOCK_H + tl.arange(0, BLOCK_H)
     hidden_offsets = tl.max_contiguous(tl.multiple_of(hidden_offsets, BLOCK_H), BLOCK_H)
 
@@ -189,61 +121,22 @@ def _thead_moe_sum_mt_kernel(
         + token_offsets[:, None] * input_stride_token
         + hidden_offsets[None, :]
     )
-
     for expert_idx in tl.static_range(topk):
-        if IDENTITY_MAP:
-            input_ptrs = input_base + expert_idx * input_stride_topk
-        else:
-            source_row = tl.load(
-                src2dst_ptr + expert_idx * num_tokens + token_offsets,
-                mask=token_mask,
-                other=0,
-            )
-            input_ptrs = (
-                input_ptr
-                + source_row[:, None].to(tl.int64) * input_stride_topk
-                + hidden_offsets[None, :]
-            )
-        expert_data = tl.load(input_ptrs, mask=mask, other=0.0).to(tl.float32)
-
-        if HAS_BIAS:
-            expert_id = tl.load(
-                expert_ptr + token_offsets * topk + expert_idx,
-                mask=token_mask,
-                other=0,
-            )
-            expert_data += tl.load(
-                bias_ptr
-                + expert_id[:, None] * bias_stride_expert
-                + hidden_offsets[None, :],
-                mask=mask,
-                other=0.0,
-            ).to(tl.float32)
-
-        if APPLY_ROUTER_WEIGHT:
-            router_weight = tl.load(
-                router_weights_ptr + token_offsets[:, None] * topk + expert_idx,
-                mask=token_mask[:, None],
-                other=0.0,
-            )
-            expert_data = expert_data * router_weight.to(tl.float32)
-        acc += expert_data
-
-    if HAS_SKIP:
-        acc += tl.load(
-            skip_ptr
-            + token_offsets[:, None] * skip_stride_token
-            + hidden_offsets[None, :],
-            mask=mask,
-            other=0.0,
-        ).to(tl.float32)
+        expert_data = tl.load(
+            input_base + expert_idx * input_stride_topk, mask=mask, other=0.0
+        )
+        acc += expert_data.to(tl.float32)
 
     output_ptr_pos = (
         output_ptr
         + token_offsets[:, None] * output_stride_token
         + hidden_offsets[None, :]
     )
-    tl.store(output_ptr_pos, acc.to(output_ptr.dtype.element_ty), mask=mask)
+    tl.store(
+        output_ptr_pos,
+        acc.to(output_ptr.dtype.element_ty),
+        mask=mask,
+    )
 
 
 @libentry()
@@ -255,13 +148,6 @@ def _thead_moe_sum_mt_kernel(
 def _thead_moe_sum_general_kernel(
     input_ptr,
     output_ptr,
-    router_weights_ptr,
-    skip_ptr,
-    bias_ptr,
-    src2dst_ptr,
-    expert_ptr,
-    router_weights_stride_token,
-    router_weights_stride_topk,
     num_tokens,
     topk,
     hidden_size,
@@ -270,12 +156,13 @@ def _thead_moe_sum_general_kernel(
     input_stride_hidden,
     output_stride_token,
     output_stride_hidden,
-    skip_stride_token,
-    bias_stride_expert,
-    APPLY_ROUTER_WEIGHT: tl.constexpr,
-    HAS_SKIP: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
-    IDENTITY_MAP: tl.constexpr,
+    route_ids,
+    expert_map,
+    route_stride_token,
+    route_stride_topk,
+    NUM_EXPERTS: tl.constexpr,
+    MASKED: tl.constexpr,
+    HAS_EXPERT_MAP: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     ELEM_SIZE: tl.constexpr,
 ):
@@ -291,42 +178,26 @@ def _thead_moe_sum_general_kernel(
         + token_idx * input_stride_token
         + hidden_offsets * input_stride_hidden
     )
-
     for expert_idx in range(topk):
-        if IDENTITY_MAP:
-            input_ptrs = input_base + expert_idx * input_stride_topk
-        else:
-            source_row = tl.load(src2dst_ptr + expert_idx * num_tokens + token_idx)
-            input_ptrs = (
-                input_ptr
-                + source_row.to(tl.int64) * input_stride_topk
-                + hidden_offsets * input_stride_hidden
+        mask = hidden_mask
+        if MASKED:
+            route = tl.load(
+                route_ids
+                + token_idx * route_stride_token
+                + expert_idx * route_stride_topk
             )
-        expert_data = tl.load(input_ptrs, mask=hidden_mask, other=0.0).to(tl.float32)
-
-        if HAS_BIAS:
-            expert_id = tl.load(expert_ptr + token_idx * topk + expert_idx)
-            expert_data += tl.load(
-                bias_ptr + expert_id * bias_stride_expert + hidden_offsets,
-                mask=hidden_mask,
-                other=0.0,
-            ).to(tl.float32)
-
-        if APPLY_ROUTER_WEIGHT:
-            router_weight = tl.load(
-                router_weights_ptr
-                + token_idx * router_weights_stride_token
-                + expert_idx * router_weights_stride_topk
-            )
-            expert_data = expert_data * router_weight.to(tl.float32)
-        acc += expert_data
-
-    if HAS_SKIP:
-        acc += tl.load(
-            skip_ptr + token_idx * skip_stride_token + hidden_offsets,
-            mask=hidden_mask,
+            valid = route >= 0
+            if HAS_EXPERT_MAP:
+                valid &= route < NUM_EXPERTS
+                local = tl.load(expert_map + route, mask=valid, other=-1)
+                valid &= local >= 0
+            mask &= valid
+        expert_data = tl.load(
+            input_base + expert_idx * input_stride_topk,
+            mask=mask,
             other=0.0,
-        ).to(tl.float32)
+        )
+        acc += expert_data.to(tl.float32)
 
     output_ptr_pos = (
         output_ptr
@@ -348,6 +219,33 @@ def _token_bucket(num_tokens: int) -> int:
     return 2
 
 
+def _check_moe_sum_inputs(input: torch.Tensor, output: torch.Tensor):
+    assert input.dim() == 3, (
+        f"moe_sum: input must be 3D [num_tokens, topk, hidden], "
+        f"got {input.dim()}D shape {tuple(input.shape)}"
+    )
+    assert output.dim() == 2, (
+        f"moe_sum: output must be 2D [num_tokens, hidden], "
+        f"got {output.dim()}D shape {tuple(output.shape)}"
+    )
+    num_tokens, topk, hidden_size = input.shape
+    assert topk >= 1, f"moe_sum: topk must be >= 1, got {topk}"
+    assert output.shape == (num_tokens, hidden_size), (
+        f"moe_sum: output shape {tuple(output.shape)} mismatch, "
+        f"expected ({num_tokens}, {hidden_size}) from input shape"
+    )
+    assert (
+        input.dtype == output.dtype
+    ), f"moe_sum: dtype mismatch, input {input.dtype} vs output {output.dtype}"
+    assert input.dtype in (torch.float16, torch.bfloat16, torch.float32), (
+        f"moe_sum: unsupported dtype {input.dtype}, "
+        f"expected float16 / bfloat16 / float32"
+    )
+    assert (
+        input.device == output.device
+    ), f"moe_sum: device mismatch, input {input.device} vs output {output.device}"
+
+
 def _min_vec_elems(elem_size: int, vec_bytes: int = 16) -> int:
     return max(1, vec_bytes // elem_size)
 
@@ -355,122 +253,75 @@ def _min_vec_elems(elem_size: int, vec_bytes: int = 16) -> int:
 def moe_sum(
     input: torch.Tensor,
     output: torch.Tensor,
-    router_weights: torch.Tensor | None = None,
-    skip: torch.Tensor | None = None,
-    bias: torch.Tensor | None = None,
-    expanded_source_row_to_expanded_dest_row: torch.Tensor | None = None,
-    expert_for_source_row: torch.Tensor | None = None,
+    topk_ids: torch.Tensor | None = None,
+    expert_map: torch.Tensor | None = None,
 ):
-    """moe_sum with optional T-Head-native-aligned parameters.
+    """Sum routed outputs, optionally excluding padding and nonlocal experts.
 
-        output[i] = skip[i]
-                  + sum_j router_weights[i, j]
-                           * (input_flat[src2dst[j*num_tokens + i]]
-                              + bias[expert[i*topk + j]])
-
-    where input_flat is input viewed as [num_tokens*topk, hidden_size].
-
-    Args:
-        router_weights: [num_tokens, topk] routing weights, read
-            row-major at [i*topk + j]; None means a plain sum.
-        skip: [num_tokens, hidden_size] residual added to the output;
-            the hidden dim must be contiguous. None means no residual.
-        bias: [num_experts, hidden_size] per-expert bias table, added
-            to each route before weighting; the hidden dim must be
-            contiguous. Requires expert_for_source_row when given.
-            None means no bias.
-        expanded_source_row_to_expanded_dest_row: contiguous int32
-            table in column-major order: flat[j*num_tokens + i] holds
-            the source row of token i's j-th route in the flattened
-            input. None means the identity map (generic mode, the table
-            is never read).
-        expert_for_source_row: contiguous int32 [num_tokens, topk]
-            expert ids, read row-major at [i*topk + j].
+    Aligned with vLLM / vllm-sail ``moe_sum(input, output, topk_ids=None, expert_map=None)``.
     """
-    logger.debug("GEMS_THEAD MOE SUM")
-    src2dst = expanded_source_row_to_expanded_dest_row
-    expert = expert_for_source_row
-
+    logger.debug("GEMS_THEAD MOE_SUM")
+    _check_moe_sum_inputs(input, output)
     num_tokens, topk, hidden_size = input.shape
-
-    if router_weights is not None:
-        router_weights_strides = router_weights.stride()
-    else:
-        router_weights_strides = (0, 0)
+    if topk_ids is not None and (
+        topk_ids.shape != (num_tokens, topk)
+        or topk_ids.dtype not in (torch.int32, torch.int64)
+        or topk_ids.device != input.device
+    ):
+        raise ValueError("moe_sum requires one int32/int64 expert ID per routed slot")
+    if expert_map is not None and (
+        topk_ids is None
+        or expert_map.ndim != 1
+        or expert_map.dtype != torch.int32
+        or expert_map.device != input.device
+        or not expert_map.is_contiguous()
+    ):
+        raise ValueError("moe_sum requires a contiguous int32 expert map and topk_ids")
+    if num_tokens == 0 or hidden_size == 0:
+        return
 
     input_stride = input.stride()
     output_stride = output.stride()
     elem_size = input.element_size()
 
-    vec_ok = hidden_size % _min_vec_elems(elem_size, vec_bytes=16) == 0
+    vec_ok = hidden_size % _min_vec_elems(elem_size) == 0
     contiguous = input.is_contiguous() and output.is_contiguous()
-    weights_contiguous = router_weights is None or router_weights.is_contiguous()
 
-    # Shared launch arguments for the three kernels. Optional parameters
-    # that are None are replaced by `input` as a dummy pointer.
-    ptr_args = (
-        input,
-        output,
-        router_weights if router_weights is not None else input,
-        skip if skip is not None else input,
-        bias if bias is not None else input,
-        src2dst if src2dst is not None else input,
-        expert if expert is not None else input,
-    )
-    skip_stride = skip.stride(0) if skip is not None else 0
-    bias_stride = bias.stride(0) if bias is not None else 0
-    flags = dict(
-        APPLY_ROUTER_WEIGHT=router_weights is not None,
-        HAS_SKIP=skip is not None,
-        HAS_BIAS=bias is not None,
-        IDENTITY_MAP=src2dst is None,
-        ELEM_SIZE=elem_size,
-    )
-
-    if (
-        contiguous
-        and weights_contiguous
-        and topk <= 16
-        and num_tokens >= 128
-        and vec_ok
-    ):
+    if topk_ids is None and contiguous and topk <= 16 and num_tokens >= 128 and vec_ok:
         grid = lambda meta: (
             triton.cdiv(hidden_size, meta["BLOCK_H"]),
             triton.cdiv(num_tokens, meta["TOKENS"]),
         )
         _thead_moe_sum_mt_kernel[grid](
-            *ptr_args,
+            input,
+            output,
             num_tokens,
             hidden_size,
             input_stride[0],
             input_stride[1],
             output_stride[0],
-            skip_stride,
-            bias_stride,
             _token_bucket(num_tokens),
             topk,
-            **flags,
+            ELEM_SIZE=elem_size,
         )
-    elif contiguous and weights_contiguous and topk <= 16 and num_tokens < 128:
+    elif topk_ids is None and contiguous and topk <= 16 and num_tokens < 128:
         grid = lambda meta: (num_tokens, triton.cdiv(hidden_size, meta["BLOCK_SIZE"]))
         _thead_moe_sum_pair_kernel[grid](
-            *ptr_args,
+            input,
+            output,
             num_tokens,
             topk,
             hidden_size,
             input_stride[0],
             input_stride[1],
             output_stride[0],
-            skip_stride,
-            bias_stride,
-            **flags,
+            ELEM_SIZE=elem_size,
         )
     else:
         grid = lambda meta: (num_tokens, triton.cdiv(hidden_size, meta["BLOCK_SIZE"]))
         _thead_moe_sum_general_kernel[grid](
-            *ptr_args,
-            router_weights_strides[0],
-            router_weights_strides[1],
+            input,
+            output,
             num_tokens,
             topk,
             hidden_size,
@@ -479,7 +330,12 @@ def moe_sum(
             input_stride[2],
             output_stride[0],
             output_stride[1],
-            skip_stride,
-            bias_stride,
-            **flags,
+            topk_ids,
+            expert_map,
+            0 if topk_ids is None else topk_ids.stride(0),
+            0 if topk_ids is None else topk_ids.stride(1),
+            expert_map.numel() if expert_map is not None else 0,
+            topk_ids is not None,
+            expert_map is not None,
+            ELEM_SIZE=elem_size,
         )

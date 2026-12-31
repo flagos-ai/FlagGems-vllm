@@ -93,6 +93,10 @@ jobs:
         if: github.event_name != 'pull_request'
         run: pre-commit run --all-files --show-diff-on-failure --color=always
 
+      - name: Test optional C++ wheel configuration
+        working-directory: cpp
+        run: python -m unittest discover -s tests -v
+
       - name: Test ci selection helpers
         run: python -m unittest discover -s tools -p 'test_ci_*.py'
 
@@ -135,6 +139,46 @@ jobs:
           fi
           python tools/ci_checks/check_no_torch_fallback.py "${files[@]}"
 
+      # Operators and runtime code under src/ must not import or call vllm.
+      # Check only diff-added lines so legacy backlog does not block unrelated PRs.
+      - name: Check no vllm imports or calls in src diff
+        id: check-no-vllm-import
+        continue-on-error: ${{ github.event_name == 'pull_request' }}
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_TARGET_BASE: ${{ steps.pr-range.outputs.target_base }}
+          PR_HEAD_SHA: ${{ steps.pr-range.outputs.head }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            diff_base="${PR_TARGET_BASE}"
+            git diff --name-only --diff-filter=d -z "${PR_TARGET_BASE}...${PR_HEAD_SHA}" -- 'src/' > changed_src_py.bin
+          elif [[ -n "${BEFORE_SHA}" && "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]]; then
+            diff_base="${BEFORE_SHA}"
+            git diff --name-only --diff-filter=d -z "${BEFORE_SHA}" "${GITHUB_SHA}" -- 'src/' > changed_src_py.bin
+          else
+            diff_base=""
+            git diff-tree --no-commit-id --name-only --diff-filter=d -r -z "${GITHUB_SHA}" -- 'src/' > changed_src_py.bin
+          fi
+          files=()
+          while IFS= read -r -d '' path; do
+            if [[ "${path}" == *.py ]]; then
+              files+=("${path}")
+            fi
+          done < changed_src_py.bin
+          rm -f changed_src_py.bin
+          if [[ "${#files[@]}" -eq 0 ]]; then
+            echo "No changed Python files under src/."
+            exit 0
+          fi
+          if [[ -n "${diff_base}" ]]; then
+            python tools/ci_checks/check_no_vllm_import.py --base "${diff_base}" "${files[@]}"
+          else
+            python tools/ci_checks/check_no_vllm_import.py "${files[@]}"
+          fi
+
       # rule-check steps need a base SHA, so they only run on pull_request.
       - name: Derive changed operators
         id: derive
@@ -151,9 +195,12 @@ jobs:
         id: check-operators-yaml
         if: github.event_name == 'pull_request' && steps.derive.outputs.has_changes == 'true'
         continue-on-error: true
+        env:
+          PR_TARGET_BASE: ${{ steps.pr-range.outputs.target_base }}
         run: |
           python3 tools/ci_checks/check_operators_yaml.py \
-            --operators '${{ steps.derive.outputs.changed_operators }}'
+            --operators '${{ steps.derive.outputs.changed_operators }}' \
+            --base "${PR_TARGET_BASE}"
 
       - name: Check __init__.py exports
         id: check-init-exports
@@ -169,6 +216,67 @@ jobs:
         if: github.event_name == 'pull_request'
         continue-on-error: true
         run: python3 tools/ci_checks/check_exported_ops_registered.py
+
+      # Ported from FlagGems: checks __all__ (including +=, extend, append)
+      # across top-level, ops/, deprecated/, and all runtime/backend/**/ops|deprecated/__init__.py,
+      # and verifies every conf/operators.yaml id has a same-named export.
+      - name: Check exported symbols are declared in operator yaml
+        id: check-exported-symbols
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          PR_TARGET_BASE: ${{ steps.pr-range.outputs.target_base }}
+          CHANGED_OPERATORS: ${{ steps.derive.outputs.changed_operators }}
+        run: |
+          python3 -m unittest discover -s tools/ci_checks -p 'test_check_exported_symbols.py'
+          python3 tools/ci_checks/check_exported_symbols.py \
+            --base "${PR_TARGET_BASE}" \
+            --operators "$CHANGED_OPERATORS"
+
+      # Ported from FlagGems: tests and benchmarks must reach ops via
+      # flaggems_vllm.<name> so backend overrides are not bypassed.
+      # Checked incrementally against PR added lines (no default allowlist).
+      # Opt out per line with '# noqa: flaggems_vllm_dispatch'.
+      - name: Check tests and benchmarks for direct ops imports
+        id: check-direct-ops-imports
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          PR_TARGET_BASE: ${{ steps.pr-range.outputs.target_base }}
+          PR_HEAD_SHA: ${{ steps.pr-range.outputs.head }}
+        run: |
+          python3 tools/ci_checks/check_direct_ops_imports.py \
+            --benchmark-dir benchmark \
+            --base "${PR_TARGET_BASE}" \
+            --head "${PR_HEAD_SHA}"
+
+      # Ported from FlagGems: only operator functions touched by the PR must
+      # have logger.debug("GEMS[_VENDOR[_MODEL]] <OP_ID>"); legacy ops without
+      # logs are not flagged.
+      - name: Check API logging convention
+        id: check-api-logs
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          PR_TARGET_BASE: ${{ steps.pr-range.outputs.target_base }}
+          PR_HEAD_SHA: ${{ steps.pr-range.outputs.head }}
+        run: |
+          python3 tools/ci_checks/check_api_logs.py \
+            --base "${PR_TARGET_BASE}" \
+            --head "${PR_HEAD_SHA}"
+
+      - name: Check operator source paths
+        id: check-operator-paths
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          PR_TARGET_BASE: ${{ steps.pr-range.outputs.target_base }}
+          PR_HEAD_SHA: ${{ steps.pr-range.outputs.head }}
+        run: |
+          python3 -m unittest discover -s tools/ci_checks -p 'test_check_operator_paths.py'
+          python3 tools/ci_checks/check_operator_paths.py \
+            --base "${PR_TARGET_BASE}" \
+            --head "${PR_HEAD_SHA}"
 
       - name: Check operator test files and markers
         id: check-operator-markers
@@ -186,6 +294,12 @@ jobs:
           python3 tools/ci_checks/check_aten_operators.py \
             --operators '${{ steps.derive.outputs.changed_operators }}'
 
+      - name: Check custom_op registrations
+        id: check-custom-op-registration
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: python3 tools/ci_checks/check_custom_op_registration.py
+
       # --- Warning-only checks ---
       # These emit ::warning annotations but always exit 0, so they don't
       # need continue-on-error.
@@ -202,7 +316,7 @@ jobs:
           STEPS_JSON: ${{ toJSON(steps) }}
         run: |
           failed=0
-          for step_id in check-operators-yaml check-init-exports check-exported-ops-registered check-operator-markers check-aten-operators; do
+          for step_id in check-operators-yaml check-init-exports check-exported-ops-registered check-exported-symbols check-direct-ops-imports check-api-logs check-operator-paths check-operator-markers check-aten-operators check-custom-op-registration check-no-vllm-import; do
             result=$(echo "$STEPS_JSON" | jq -r --arg id "$step_id" '.[$id].outcome // "skipped"')
             echo "$step_id: $result"
             if [ "$result" = "failure" ]; then

@@ -12,11 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import os
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
+
 
 _DEFAULT_SPLIT_MIN_Q_ROWS = 8192
 
@@ -33,6 +37,17 @@ def _f32_to_fp8_e4m3fn(x):
     ) - 0x4B000000
     r = tl.where(a >= 0x3C800000, r_norm, r_sub)
     return (r | ((b >> 24) & 0x80)).to(tl.uint8)
+
+
+@triton.jit
+def _scale_keep_signed_zero(x, scale):
+    # Packed fp32 `x * scale` can be lowered to `fma(x, scale, +0.0)` (as on
+    # MetaX), which flushes `-0.0 * scale` to `+0.0` (`-0.0 + +0.0 == +0.0` in
+    # RNE) before the software E4M3 encoder reads the sign bit. Using `-0.0` as
+    # the FMA addend (via bitcast so Triton cannot fold it to `+0.0`) is
+    # bit-identical to `x * scale` for every input while preserving `-0.0`.
+    neg_zero = tl.full((), -2147483647 - 1, tl.int32).to(tl.float32, bitcast=True)
+    return tl.fma(x, scale, neg_zero)
 
 
 @triton.jit
@@ -144,7 +159,7 @@ def _metax_fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert_kernel(
     row_scale = tl.where(is_q, q_scale, kv_scale)
     combined = scale * row_scale
 
-    xq_f32 = x * combined[:, None]
+    xq_f32 = _scale_keep_signed_zero(x, combined[:, None])
     xq_f32 = tl.minimum(tl.maximum(xq_f32, -QUANT_MAX), QUANT_MAX)
     out_nope = _f32_to_fp8_e4m3fn(xq_f32)
 
@@ -182,7 +197,7 @@ def _metax_fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert_kernel(
     rot_o = even * sin_v + odd * cos_v
     x_rope_rot = tl.reshape(tl.join(rot_e, rot_o), (ROWS_PER_BLOCK, ROPE_DIM))
 
-    xr_f32 = x_rope_rot * combined[:, None]
+    xr_f32 = _scale_keep_signed_zero(x_rope_rot, combined[:, None])
     xr_f32 = tl.minimum(tl.maximum(xr_f32, -QUANT_MAX), QUANT_MAX)
     out_rope = _f32_to_fp8_e4m3fn(xr_f32)
 
@@ -270,7 +285,7 @@ def _metax_fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert_kernel_q(
         scale = tl.rsqrt(mean_sq + eps)
     combined = scale * q_scale
 
-    xq_f32 = x * combined[:, None]
+    xq_f32 = _scale_keep_signed_zero(x, combined[:, None])
     xq_f32 = tl.minimum(tl.maximum(xq_f32, -QUANT_MAX), QUANT_MAX)
     out_nope = _f32_to_fp8_e4m3fn(xq_f32)
     tl.store(
@@ -293,7 +308,7 @@ def _metax_fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert_kernel_q(
     rot_o = even * sin_v + odd * cos_v
     x_rope_rot = tl.reshape(tl.join(rot_e, rot_o), (ROWS_PER_BLOCK, ROPE_DIM))
 
-    xr_f32 = x_rope_rot * combined[:, None]
+    xr_f32 = _scale_keep_signed_zero(x_rope_rot, combined[:, None])
     xr_f32 = tl.minimum(tl.maximum(xr_f32, -QUANT_MAX), QUANT_MAX)
     out_rope = _f32_to_fp8_e4m3fn(xr_f32)
     tl.store(
@@ -363,7 +378,7 @@ def _metax_fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert_kernel_kv(
         other=0.0,
     ).to(tl.float32)
 
-    xq_f32 = x * kv_scale
+    xq_f32 = _scale_keep_signed_zero(x, kv_scale)
     xq_f32 = tl.minimum(tl.maximum(xq_f32, -QUANT_MAX), QUANT_MAX)
     out_nope = _f32_to_fp8_e4m3fn(xq_f32)
     kv_store_mask = (valid & sm_ok)[:, None]
@@ -387,7 +402,7 @@ def _metax_fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert_kernel_kv(
     rot_o = even * sin_v + odd * cos_v
     x_rope_rot = tl.reshape(tl.join(rot_e, rot_o), (ROWS_PER_BLOCK, ROPE_DIM))
 
-    xr_f32 = x_rope_rot * kv_scale
+    xr_f32 = _scale_keep_signed_zero(x_rope_rot, kv_scale)
     xr_f32 = tl.minimum(tl.maximum(xr_f32, -QUANT_MAX), QUANT_MAX)
     out_rope = _f32_to_fp8_e4m3fn(xr_f32)
     tl.store(
@@ -411,6 +426,9 @@ def fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert(
     cache_block_size,
     apply_q_norm=True,
 ):
+    logger.debug(
+        "GEMS_METAX FUSED_DEEPSEEK_V4_QNORM_ROPE_KV_ROPE_FULL_CACHE_FP8_INSERT"
+    )
     head_dim = 512
     rope_dim = 64
 

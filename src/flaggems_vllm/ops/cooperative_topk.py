@@ -7,12 +7,17 @@ csrc/cooperative_topk.cu. Kernel boundaries synchronize the wide-row radix
 passes, so this implementation does not require CUDA thread-block clusters.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry, libtuner
+
+logger = logging.getLogger(__name__)
+
 
 # The 8-partition path stores int32 histograms and independent per-pass
 # states in the supplied 16 KiB/row workspace. The 64-partition path fills that
@@ -388,6 +393,8 @@ def _cooperative_topk_impl(
                 raise ValueError(f"{name} must not overlap {other}")
     if rows == 0:
         return
+    if logits.device.type == "npu" and width > 1048577:
+        raise NotImplementedError("Ascend cooperative_topk supports width <= 1048577")
 
     with runtime.torch_device_fn.device(logits.device):
         # Keep the default tile bound at 8192; vendor limits can extend the
@@ -474,4 +481,5 @@ def cooperative_topk(logits, lengths, output, workspace, k, max_seq_len):
     this wrapper intentionally keeps the vLLM-compatible six-argument
     signature used by dispatch and CUDA graph capture.
     """
+    logger.debug("GEMS COOPERATIVE_TOPK")
     return _cooperative_topk_impl(logits, lengths, output, workspace, k, max_seq_len)

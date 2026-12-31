@@ -19,6 +19,7 @@ Kernels and tuned BF16 tables originate from the frozen vLLM port. This module
 exports only matmul, never global ATen overrides or unrelated reductions.
 """
 
+import logging
 import math
 from collections.abc import Callable
 from functools import cache
@@ -27,6 +28,9 @@ from typing import Any, NamedTuple
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
+
 
 __all__ = ["matmul_persistent"]
 
@@ -1579,8 +1583,10 @@ def _device_policy(index):
     family = {9: "hopper", 10: "blackwell", 12: "sm120"}.get(props.major)
     if (props.major, props.minor) == (8, 9):
         family = "ada"
+    h20 = (props.major, props.minor) == (9, 0) and "H20" in props.name.split()
     return dict(
-        h20=(props.major, props.minor) == (9, 0) and "H20" in props.name.split(),
+        h20=h20,
+        small_matrix=h20,
         sms=props.multi_processor_count,
         supported=props.major >= 8,
         fp16_n=256 if shared > 106496 else 128,
@@ -1829,6 +1835,7 @@ def matmul_persistent(a, b, *, out=None):
     Only the bounded H20 FP16/BF16 small-matrix domain enables the new batch
     preparation and broadcast kernel. No ATen dispatch registration is performed.
     """
+    logger.debug("GEMS MATMUL_PERSISTENT")
     shape = _validate(a, b, out)
     if torch.cuda.current_device() != a.device.index:
         with torch.cuda.device(a.device):

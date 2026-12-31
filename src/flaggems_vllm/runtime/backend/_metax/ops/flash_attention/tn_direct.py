@@ -93,7 +93,12 @@ def flash_varlen_fwd_d256_tn_kernel(
     fast_k_len=0,
     PAGE16_ADAPTIVE_DECODE: tl.constexpr = False,
     SKIP_SELECTED: tl.constexpr = False,
+    mixed_prefill_desc=None,
+    source_cu_q=None,
+    MIXED_RESIDUAL: tl.constexpr = False,
 ):
+    if MIXED_RESIDUAL and tl.load(mixed_prefill_desc) < 0:
+        return
     if SKIP_SELECTED:
         if tl.load(worklist_ptr) >= 0:
             return
@@ -264,7 +269,8 @@ def flash_varlen_fwd_d256_tn_kernel(
     if SPLIT_KV:
         o_ptr += split_id * output_total_q * NUM_HEADS * 256
         softmax_lse_ptr += split_id * NUM_HEADS * output_total_q
-    q_base = q_ptr + q_bos * q_row_stride
+    input_q_bos = tl.load(source_cu_q + bid) if MIXED_RESIDUAL else q_bos
+    q_base = q_ptr + input_q_bos * q_row_stride
     o_base = o_ptr + output_q_bos * o_row_stride
     k_base = k_ptr + kv_head * k_head_stride
     v_base = v_ptr + kv_head * v_head_stride
@@ -578,8 +584,16 @@ def _d256_tn_bulk_policy(params, *, max_seqlen_q, max_seqlen_k, batch_size, tota
         and (max_seqlen_k > 2048)
         and (tp4_bulk_tiles >= bulk_wave_floor)
     )
+    tp1_dense_prefill = (
+        params.block_size == 32
+        and params.h == 16
+        and params.hk == 2
+        and 1024 < max_seqlen_q <= 4108
+        and max_seqlen_k <= 8192
+        and total_q >= 8192
+    )
     sparse_bulk = rectangular_tiles > 4 * compact_tiles and (
-        max_seqlen_q > 4108 or tp4_bulk_waves
+        max_seqlen_q > 4108 or tp4_bulk_waves or tp1_dense_prefill
     )
     supports_bulk = params.h_hk_ratio == 8 or (
         params.block_size == 16 and params.h_hk_ratio == 4
@@ -734,6 +748,13 @@ def launch_d256_tn_direct(
             tail=tail,
             prefix=prefix,
         )
+    tp1_small_kv = (
+        params.block_size == 32
+        and params.h == 16
+        and params.hk == 2
+        and max_seqlen_k <= 1152
+        and total_q >= 8192
+    )
     launch_tail_split(
         bulk_params,
         max_seqlen_q=max_seqlen_q,
@@ -745,7 +766,7 @@ def launch_d256_tn_direct(
             if params.block_size == 16
             and params.h_hk_ratio == 4
             and (max_seqlen_k >= 32768)
-            else 4
+            else 2 if tp1_small_kv else 4
         ),
         peel_q=True,
         aligned_single_mask=(
@@ -762,7 +783,7 @@ def launch_d256_tn_direct(
         batch_size=batch_size,
         num_heads=num_heads,
         total_q=total_q,
-        num_splits=32 if max_seqlen_k >= 32768 else 16,
+        num_splits=(32 if max_seqlen_k >= 32768 else 9 if tp1_small_kv else 16),
         prefix_only=True,
     )
 

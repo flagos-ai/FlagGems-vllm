@@ -38,6 +38,7 @@ the kernel-level passes directly.
 
 from __future__ import annotations
 
+import logging
 import os
 
 import torch
@@ -56,6 +57,8 @@ from flaggems_vllm.ops.FLA.chunk_kda import (
 )
 from flaggems_vllm.ops.FLA.index import prepare_chunk_indices, prepare_chunk_offsets
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
+
+logger = logging.getLogger(__name__)
 
 
 def _config_key(config):
@@ -2858,6 +2861,7 @@ def chunk_kda(
     computed inside the kernels. Backend selection defaults to automatic and
     can be forced with ``FLAGGEMS_CHUNK_KDA_BACKEND``.
     """
+    logger.debug("GEMS_MTHREADS CHUNK_KDA")
     A_log = kwargs.get("A_log")
     dt_bias = kwargs.get("dt_bias")
 

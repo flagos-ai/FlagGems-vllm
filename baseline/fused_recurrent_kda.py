@@ -3,11 +3,10 @@
 """Native vLLM KDA decode workloads and full state/reset signatures."""
 
 import math
+from importlib import import_module
 from typing import NamedTuple
 
 import torch
-
-from baseline import native_api
 
 OP_NAME = "fused_recurrent_kda"
 DTYPES = [torch.float16, torch.bfloat16, torch.float32]
@@ -50,9 +49,31 @@ _NATIVE_KIND = None
 _ASCENDC_DTYPES = (torch.bfloat16,)
 
 
+def _resolve_native():
+    if __package__:
+        from . import native_api
+
+        return native_api.fused_recurrent_kda()
+
+    # The NVIDIA collector imports this file by stem without the Gems package.
+    for module in (
+        "vllm.model_executor.layers.fla.ops.kda",
+        "vllm.third_party.flash_linear_attention.ops.kda",
+    ):
+        try:
+            fn = getattr(import_module(module), OP_NAME)
+        except (ImportError, AttributeError):
+            continue
+        if callable(fn) and not getattr(fn, "__module__", "").startswith(
+            "flaggems_vllm"
+        ):
+            return fn, module
+    return None, None
+
+
 def native():
     global NATIVE_UNAVAILABLE_REASON, _NATIVE_KIND
-    fn, source = native_api.fused_recurrent_kda()
+    fn, source = _resolve_native()
     if fn is None:
         NATIVE_UNAVAILABLE_REASON = "no native fused_recurrent_kda for this platform"
         _NATIVE_KIND = None
@@ -72,7 +93,8 @@ def native():
 
 
 def grid():
-    return [{"case": case} for case in PERF_CASES]
+    # The collector embeds repr(binding) in a fresh script without a Case import.
+    return [{"case": tuple(case)} for case in PERF_CASES]
 
 
 def key_shape(binding):

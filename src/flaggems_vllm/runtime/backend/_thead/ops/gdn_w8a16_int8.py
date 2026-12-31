@@ -101,7 +101,9 @@ def quantize_gdn_state_int8(state: torch.Tensor) -> tuple[torch.Tensor, torch.Te
 @libentry()
 @triton.jit
 def gdn_decode_int8_kernel(
-    mixed_qkv,
+    query_ptr,
+    key_ptr,
+    value_ptr,
     a,
     b,
     A_log,
@@ -114,7 +116,11 @@ def gdn_decode_int8_kernel(
     HV: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
-    STRIDE_QKV: tl.constexpr,
+    STRIDE_Q: tl.constexpr,
+    STRIDE_K: tl.constexpr,
+    STRIDE_V: tl.constexpr,
+    OFFSET_K: tl.constexpr,
+    OFFSET_V: tl.constexpr,
     STRIDE_A: tl.constexpr,
     STRIDE_B: tl.constexpr,
     SCALE: tl.constexpr,
@@ -140,12 +146,17 @@ def gdn_decode_int8_kernel(
     scale_offsets = group * V + column
     state_values = tl.load(state + offsets, mask, 0).to(tl.float32)
     state_values *= tl.load(scales + scale_offsets, column < V, 0)[:, None]
-    base = mixed_qkv + sequence * STRIDE_QKV
-    query = tl.load(base + query_head * K + reduction, reduction < K, 0).to(tl.float32)
-    key = tl.load(base + H * K + query_head * K + reduction, reduction < K, 0).to(
-        tl.float32
-    )
-    value = tl.load(base + 2 * H * K + head * V + column, column < V, 0).to(tl.float32)
+    query = tl.load(
+        query_ptr + sequence * STRIDE_Q + query_head * K + reduction, reduction < K, 0
+    ).to(tl.float32)
+    key = tl.load(
+        key_ptr + sequence * STRIDE_K + OFFSET_K + query_head * K + reduction,
+        reduction < K,
+        0,
+    ).to(tl.float32)
+    value = tl.load(
+        value_ptr + sequence * STRIDE_V + OFFSET_V + head * V + column, column < V, 0
+    ).to(tl.float32)
     if NORMALIZE:
         query *= tl.rsqrt(tl.sum(query * query, 0) + 1e-6)
         key *= tl.rsqrt(tl.sum(key * key, 0) + 1e-6)
@@ -166,7 +177,7 @@ def gdn_decode_int8_kernel(
 
 
 def gdn_w8a16_int8(
-    mixed_qkv: torch.Tensor,
+    mixed_qkv: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     a: torch.Tensor,
     b: torch.Tensor,
     A_log: torch.Tensor,
@@ -178,40 +189,63 @@ def gdn_w8a16_int8(
     ssm_state_indices: torch.Tensor,
     use_qk_l2norm_in_kernel: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Packed one-token-per-sequence GDN with in-place INT8 state.
+    """One-token-per-sequence GDN with in-place INT8 state.
 
     State layout follows vLLM: [slots, HV, V, K]. Scales are [slots, HV, V].
     Positive indices must be distinct and within the state allocation; nonpositive
     indices are null slots. Callers retain ownership of state and scale buffers.
+    QKV can be packed [T, 2*H*K+HV*V] or a tuple of contiguous Q/K [1,T,H,K]
+    and V [1,T,HV,V] tensors. Both layouts use the same kernel without packing.
     """
     logger.debug("GEMS_THEAD GDN_W8A16_INT8")
-    if mixed_qkv.ndim != 2 or state_int8.ndim != 4:
-        raise ValueError("expected packed QKV and four-dimensional state")
-    tokens, packed = mixed_qkv.shape
+    if state_int8.ndim != 4:
+        raise ValueError("expected four-dimensional state")
     slots, heads, columns, reduction = state_int8.shape
     if columns < 1 or reduction < 1 or heads < 1 or slots < 1:
         raise ValueError("state dimensions must be positive")
-    query_dim = packed - heads * columns
-    if query_dim <= 0 or query_dim % (2 * reduction):
-        raise ValueError("packed QKV dimensions do not match the state")
-    query_heads = query_dim // (2 * reduction)
-    if heads % query_heads:
+    if isinstance(mixed_qkv, tuple):
+        if len(mixed_qkv) != 3:
+            raise ValueError("separate QKV must contain three tensors")
+        query, key, value = mixed_qkv
+        activation_tensors = mixed_qkv
+        if query.ndim != 4 or query.shape != key.shape or query.shape[0] != 1:
+            raise ValueError("separate Q/K must have matching [1,T,H,K] shapes")
+        tokens, query_heads = query.shape[1:3]
+        if query.shape[3] != reduction or value.shape != (1, tokens, heads, columns):
+            raise ValueError("separate QKV dimensions do not match the state")
+        stride_q, stride_k, stride_v = query.stride(1), key.stride(1), value.stride(1)
+        offset_k, offset_v = 0, 0
+    else:
+        if mixed_qkv.ndim != 2:
+            raise ValueError("packed QKV must be two-dimensional")
+        tokens, packed = mixed_qkv.shape
+        query_dim = packed - heads * columns
+        if query_dim <= 0 or query_dim % (2 * reduction):
+            raise ValueError("packed QKV dimensions do not match the state")
+        query_heads = query_dim // (2 * reduction)
+        query = key = value = mixed_qkv
+        activation_tensors = (mixed_qkv,)
+        stride_q = stride_k = stride_v = mixed_qkv.stride(0)
+        offset_k, offset_v = query_heads * reduction, 2 * query_heads * reduction
+    if query_heads < 1 or heads % query_heads:
         raise ValueError("value heads must be divisible by query heads")
-    if mixed_qkv.dtype not in (torch.bfloat16, torch.float16):
-        raise TypeError("QKV must be BF16 or FP16")
+    if query.dtype not in (torch.bfloat16, torch.float16) or any(
+        tensor.dtype != query.dtype for tensor in activation_tensors
+    ):
+        raise TypeError("QKV must share a BF16 or FP16 dtype")
     if state_int8.dtype != torch.int8 or state_scale.dtype != torch.float32:
         raise TypeError("state and scales must be INT8 and FP32")
     if state_scale.shape != (slots, heads, columns):
         raise ValueError("state scales must have shape [slots, HV, V]")
     if a.shape != (tokens, heads) or b.shape != a.shape:
         raise ValueError("a and b must have shape [tokens, HV]")
-    if a.dtype != mixed_qkv.dtype or b.dtype != mixed_qkv.dtype:
+    if a.dtype != query.dtype or b.dtype != query.dtype:
         raise TypeError("gate activations must match QKV dtype")
     if A_log.shape != (heads,) or dt_bias.shape != (heads,):
         raise ValueError("A_log and dt_bias must have shape [HV]")
     if A_log.dtype != torch.float32 or dt_bias.dtype != torch.float32:
         raise TypeError("A_log and dt_bias must be FP32")
-    if out.shape != (tokens, 1, heads, columns) or out.dtype != mixed_qkv.dtype:
+    if out.shape != (tokens, 1, heads, columns) or out.dtype != query.dtype:
         raise ValueError("out must match activation dtype and shape [tokens, 1, HV, V]")
     if ssm_state_indices.shape != (tokens,) or ssm_state_indices.dtype not in (
         torch.int32,
@@ -219,7 +253,7 @@ def gdn_w8a16_int8(
     ):
         raise ValueError("state indices must be an integer vector of length tokens")
     tensors = (
-        mixed_qkv,
+        *activation_tensors,
         a,
         b,
         A_log,
@@ -229,8 +263,8 @@ def gdn_w8a16_int8(
         out,
         ssm_state_indices,
     )
-    if mixed_qkv.device.type != "cuda" or any(
-        tensor.device != mixed_qkv.device for tensor in tensors
+    if query.device.type != "cuda" or any(
+        tensor.device != query.device for tensor in tensors
     ):
         raise ValueError("all tensors must be on the same accelerator")
     if any(tensor.requires_grad for tensor in tensors):
@@ -246,9 +280,11 @@ def gdn_w8a16_int8(
         block_v, warps = 8, 1
     else:
         block_v, warps = 32, 2
-    with torch_device_fn.device(mixed_qkv.device):
+    with torch_device_fn.device(query.device):
         gdn_decode_int8_kernel[(triton.cdiv(columns, block_v), tokens * heads)](
-            mixed_qkv,
+            query,
+            key,
+            value,
             a,
             b,
             A_log,
@@ -261,7 +297,11 @@ def gdn_w8a16_int8(
             heads,
             reduction,
             columns,
-            mixed_qkv.stride(0),
+            stride_q,
+            stride_k,
+            stride_v,
+            offset_k,
+            offset_v,
             a.stride(0),
             b.stride(0),
             scale,

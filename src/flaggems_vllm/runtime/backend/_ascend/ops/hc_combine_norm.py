@@ -89,9 +89,17 @@ def _hc_combine_norm_ascend_kernel(
         _store_f32(Y, offsets, normalized, mask, DTYPES[5])
 
 
+def _prune_hc_combine_norm_bf16_configs(configs, named_args, **kwargs):
+    n = {**named_args, **kwargs}["SPEC"][0]
+    block_m = 1 if n <= 2 else 2 if n <= 8 else 4
+    return [config for config in configs if config.kwargs["BLOCK_M"] == block_m]
+
+
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("hc_combine_norm_bf16_ascend"),
+    prune_configs_by={"early_config_prune": _prune_hc_combine_norm_bf16_configs},
+    cache_version=1,
     key=["SPEC"],
     strategy=[repr],
     rep=20,
@@ -422,7 +430,7 @@ def hc_combine_norm(
                 min(cores, triton.cdiv(spec[0] * spec[2], meta["BLOCK_M"])),
             )
             if (
-                spec[0] >= 128
+                (spec[0] <= 8 or spec[0] >= 128)
                 and spec[1] in (2048, 2560)
                 and spec[2] == 4
                 and all(

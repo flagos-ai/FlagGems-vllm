@@ -154,7 +154,10 @@ class FusedIndexerQRopeQuantBenchmark(base.GenericBenchmark):
 
 
 @pytest.mark.fused_indexer_q_rope_quant
-@pytest.mark.skipif(flaggems_vllm.device != "cuda", reason="requires CUDA")
+@pytest.mark.skipif(
+    flaggems_vllm.device != "cuda" and flaggems_vllm.vendor_name != "enflame",
+    reason="requires CUDA",
+)
 @pytest.mark.skipif(not HAS_NATIVE_FP8, reason="requires native float8_e4m3fn support")
 def test_fused_indexer_q_rope_quant():
     bench = FusedIndexerQRopeQuantBenchmark(

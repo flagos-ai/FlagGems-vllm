@@ -30,6 +30,8 @@ vendor_name = flaggems_vllm.vendor_name
 def _supports_fp8_backend() -> bool:
     if not torch_device_fn.is_available():
         return False
+    if vendor_name == "enflame":
+        return True
     if vendor_name == "mthreads":
         return torch_device_fn.get_device_capability()[0] >= 3
     return vendor_name == "nvidia" and torch_device_fn.get_device_capability()[0] >= 9
@@ -145,7 +147,7 @@ def baseline_flash_attn_varlen_func_w8a8_fp8(
     seqused_k=None,
     block_table=None,
 ):
-    if vendor_name == "mthreads":
+    if vendor_name in ("mthreads", "enflame"):
         # vLLM has no MUSA FA2 backend; compare with the repository BF16 FA2.
         from flaggems_vllm import flash_attn_varlen_func
 
@@ -546,7 +548,8 @@ def _paged_w8a8_input_fn(config, dtype, device):
 )
 @pytest.mark.skipif(flaggems_vllm.device == "cpu", reason="Unsupported in CPU mode")
 @pytest.mark.skipif(
-    vendor_name not in ("nvidia", "mthreads"), reason="Requires NVIDIA or Moore Threads"
+    vendor_name not in ("nvidia", "mthreads", "enflame"),
+    reason="Requires NVIDIA or Moore Threads",
 )
 @pytest.mark.skipif(
     not _supports_fp8_backend(),

@@ -14,6 +14,7 @@ from flaggems_vllm.utils import libentry, libtuner
 
 logger = logging.getLogger(__name__)
 
+_IS_MTHREADS = tl.constexpr(runtime.device.vendor_name == "mthreads")
 _SUPPORTED_DTYPES = frozenset(
     getattr(torch, name)
     for name in (
@@ -75,34 +76,44 @@ def _prepare_hc_gate_mix(x, gate, hc_count):
     use_cuda_graph=False,
 )
 @triton.jit
-def _hc_gate_mix_kernel(X, G, Y, SPEC: tl.constexpr, BLOCK_H: tl.constexpr):
+def _hc_gate_mix_kernel(X, G, Y, SPEC: tl.constexpr, SX, SG, SY, BLOCK_H: tl.constexpr):
     H: tl.constexpr = SPEC[1]
     HC: tl.constexpr = SPEC[2]
-    SX: tl.constexpr = SPEC[3]
-    SG: tl.constexpr = SPEC[4]
+    sx = SX if _IS_MTHREADS else SPEC[3]
+    sg = SG if _IS_MTHREADS else SPEC[4]
+    sy = SY if _IS_MTHREADS else H
     row = tl.program_id(0).to(tl.int64)
     columns = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
     mask = columns < H
     acc = tl.zeros((BLOCK_H,), tl.float32)
     for stream in tl.static_range(HC):
         offsets = stream * H + columns
-        gate = tl.load(G + row * SG + offsets, mask, other=0.0).to(tl.float32)
-        x = tl.load(X + row * SX + offsets, mask, other=0.0).to(tl.float32)
-        acc = tl.fma(tl.sigmoid(gate), x, acc)
+        gate = tl.load(G + row * sg + offsets, mask, other=0.0)
+        x = tl.load(X + row * sx + offsets, mask, other=0.0)
+        if _IS_MTHREADS:
+            acc += tl.sigmoid(gate.to(tl.float32)) * x.to(tl.float32)
+        else:
+            acc = tl.fma(tl.sigmoid(gate.to(tl.float32)), x.to(tl.float32), acc)
     acc /= HC
-    tl.store(Y + row * H + columns, acc, mask)
+    tl.store(Y + row * sy + columns, acc, mask)
 
 
 def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Tensor:
     """Return the FP32 gated HC mean cast to x.dtype, as a fresh (N, H) tensor."""
     logger.debug("GEMS HC_GATE_MIX")
     output, spec = _prepare_hc_gate_mix(x, gate, hc_count)
+    return _launch_hc_gate_mix(x, gate, output, spec)
+
+
+def _launch_hc_gate_mix(x, gate, output, spec):
     if output.numel() == 0:
         return output
     with runtime.torch_device_fn.device(x.device):
+        # Match vLLM's runtime strides on MUSA. Vectorization affects signed zeros.
+        strides = (spec[3], spec[4], spec[1]) if _IS_MTHREADS else (None, None, None)
         _hc_gate_mix_kernel[
             lambda meta: (spec[0], triton.cdiv(spec[1], meta["BLOCK_H"]))
-        ](x, gate, output, spec)
+        ](x, gate, output, spec, *strides)
     return output
 
 

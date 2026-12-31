@@ -16,6 +16,16 @@ from flaggems_vllm.utils import libentry, libtuner
 logger = logging.getLogger(__name__)
 
 _FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+_IS_MTHREADS = tl.constexpr(runtime.device.vendor_name == "mthreads")
+
+
+@triton.jit
+def _gated_add(res, block, gate):
+    # MUSA can contract a vector multiply and add into a round-toward-zero
+    # FMA, leaving FP32 overflow at the largest finite value instead of +/-inf.
+    if _IS_MTHREADS and res.dtype == tl.float32:
+        return tl.fma(block, gate, res)
+    return res.to(tl.float32) + block * gate
 
 
 @libentry()
@@ -50,13 +60,13 @@ def _hc_combine_kernel(
     block = tl.load(B + row * SB + d, d < D, other=0).to(tl.float32)
     if LOOP:
         for h in tl.static_range(HC):
-            res = tl.load(R + row * SR + h * D + d, d < D, other=0).to(tl.float32)
+            res = tl.load(R + row * SR + h * D + d, d < D, other=0)
             if HAS_INJECTION:
                 inj = tl.load(I + row * SI + h).to(tl.float32)
-                value = block * (2.0 * tl.sigmoid(inj / HC))
+                value = _gated_add(res, block, 2.0 * tl.sigmoid(inj / HC))
             else:
-                value = block
-            tl.store(O + row * HC * D + h * D + d, res + value, d < D)
+                value = res.to(tl.float32) + block
+            tl.store(O + row * HC * D + h * D + d, value, d < D)
     else:
         _hc_combine_vectorized(R, I, O, block, row, d, D, SR, SI, HC, HAS_INJECTION)
 
@@ -78,13 +88,14 @@ def _hc_combine_vectorized(
     h = tl.arange(0, triton.next_power_of_2(HC))
     offsets = h[:, None] * D + d[None, :]
     mask = (h[:, None] < HC) & (d[None, :] < D)
-    res = tl.load(residual + row * SR + offsets, mask, other=0).to(tl.float32)
+    res = tl.load(residual + row * SR + offsets, mask, other=0)
     if HAS_INJECTION:
         inj = tl.load(injection + row * SI + h, h < HC, other=0).to(tl.float32)
-        value = block[None, :] * (2.0 * tl.sigmoid(inj / HC))[:, None]
+        gate = 2.0 * tl.sigmoid(inj / HC)
+        value = _gated_add(res, block[None, :], gate[:, None])
     else:
-        value = block[None, :]
-    tl.store(output + row * HC * D + offsets, res + value, mask)
+        value = res.to(tl.float32) + block[None, :]
+    tl.store(output + row * HC * D + offsets, value, mask)
 
 
 def _combine(residual, block_output, injection_logits, hc_count, *, legacy=False):
