@@ -484,6 +484,8 @@ class MHCPostBenchmark(base.Benchmark):
             (4096, 2560),
             (4096, 7168),
         ]
+        if VENDOR == "metax":
+            self.shapes.extend((n, 3584) for n in (1, 4, 16, 64, 128, 512, 1024))
 
     def get_input_iter(self, dtype):
         for n, h in self.shapes:
