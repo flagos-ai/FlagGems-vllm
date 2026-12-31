@@ -11,13 +11,29 @@ import triton.language as tl
 
 from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry, libtuner
+from flaggems_vllm.utils.triton_version_utils import has_tle_range_reorder
+
+# Ascend FlagTree 3.5.1 already provides the reorder-loop-loads extension while
+# other vendors require 3.6. The helper still checks the range signature and
+# backend TLE whitelist; other vendors keep their existing version gate.
+if runtime.device.vendor_name == "ascend":
+    _HAS_RANGE_REORDER = has_tle_range_reorder(3, 5, 1)
+else:
+    _HAS_RANGE_REORDER = has_tle_range_reorder(3, 6, 0)
+_USE_TLE_RANGE = (
+    runtime.device.vendor_name in ("ascend", "hygon", "thead", "metax")
+    and _HAS_RANGE_REORDER
+)
 
 tle_api = None
 tle = None
+tle_range = None
 if runtime.device.vendor_name == "nvidia":
     try:
         import triton.experimental.tle as tle_api
         import triton.experimental.tle.language as tle
+
+        tle_range = tle
     except ModuleNotFoundError as exc:
         if exc.name not in (
             "triton.experimental",
@@ -27,6 +43,29 @@ if runtime.device.vendor_name == "nvidia":
             raise
         tle_api = None
         tle = None
+elif _HAS_RANGE_REORDER:
+    import triton.experimental.tle.language as _tle_language
+
+    tle_range = _tle_language
+    # Ascend's TLE language does not expose gpu.set_layout. Keep ``tle``
+    # unset so Triton's dependency walker skips the disabled USE_TLE branch.
+    if runtime.device.vendor_name != "ascend":
+        tle = _tle_language
+
+
+def _get_tle_range_params(vocab_size: int) -> tuple[int, int | bool]:
+    vendor = runtime.device.vendor_name
+    if vendor == "ascend":
+        return 4, True
+    if vendor == "hygon":
+        return 4, 1
+    if vendor == "metax":
+        return 4, 2
+    if vendor == "thead":
+        if _HAS_RANGE_REORDER and vocab_size > 8192:
+            return 16, 4
+        return 1, 0
+    return 1, 0
 
 
 @lru_cache(maxsize=None)
@@ -49,6 +88,9 @@ def _min_p_kernel(
     BLOCK_SIZE: tl.constexpr,
     SINGLE_TILE: tl.constexpr,
     USE_TLE: tl.constexpr,
+    TLE_RANGE: tl.constexpr,
+    LOOP_UNROLL: tl.constexpr,
+    REORDER: tl.constexpr,
     WARPS: tl.constexpr,
     ELEMENTS: tl.constexpr,
 ):
@@ -74,10 +116,26 @@ def _min_p_kernel(
     else:
         # Accumulate per-lane maxima and perform one cross-lane reduction.
         maxima = tl.full(offsets.shape, -float("inf"), tl.float32)
-        for i in range(0, vocab_size, BLOCK_SIZE):
-            block = i + offsets
-            logits = tl.load(row_ptr + block, block < vocab_size, other=-float("inf"))
-            maxima = tl.maximum(maxima, logits.to(tl.float32))
+        if TLE_RANGE:
+            for i in tle_range.range(
+                0,
+                vocab_size,
+                BLOCK_SIZE,
+                loop_unroll_factor=LOOP_UNROLL,
+                reorder=REORDER,
+            ):
+                block = i + offsets
+                logits = tl.load(
+                    row_ptr + block, block < vocab_size, other=-float("inf")
+                )
+                maxima = tl.maximum(maxima, logits.to(tl.float32))
+        else:
+            for i in range(0, vocab_size, BLOCK_SIZE):
+                block = i + offsets
+                logits = tl.load(
+                    row_ptr + block, block < vocab_size, other=-float("inf")
+                )
+                maxima = tl.maximum(maxima, logits.to(tl.float32))
         max_val = tl.max(maxima, 1 if USE_TLE else 0, keep_dims=USE_TLE)
 
     threshold = max_val + tl.log(min_p)
@@ -88,14 +146,34 @@ def _min_p_kernel(
             (offsets < vocab_size) & (logits < threshold),
         )
     else:
-        for i in range(0, vocab_size, BLOCK_SIZE):
-            block = i + offsets
-            logits = tl.load(row_ptr + block, block < vocab_size, other=-float("inf"))
-            tl.store(
-                row_ptr + block,
-                -float("inf"),
-                (block < vocab_size) & (logits < threshold),
-            )
+        if TLE_RANGE:
+            for i in tle_range.range(
+                0,
+                vocab_size,
+                BLOCK_SIZE,
+                loop_unroll_factor=LOOP_UNROLL,
+                reorder=REORDER,
+            ):
+                block = i + offsets
+                logits = tl.load(
+                    row_ptr + block, block < vocab_size, other=-float("inf")
+                )
+                tl.store(
+                    row_ptr + block,
+                    -float("inf"),
+                    (block < vocab_size) & (logits < threshold),
+                )
+        else:
+            for i in range(0, vocab_size, BLOCK_SIZE):
+                block = i + offsets
+                logits = tl.load(
+                    row_ptr + block, block < vocab_size, other=-float("inf")
+                )
+                tl.store(
+                    row_ptr + block,
+                    -float("inf"),
+                    (block < vocab_size) & (logits < threshold),
+                )
 
 
 def _prune_min_p_configs(configs, named_args, **kwargs):
@@ -143,6 +221,8 @@ def apply_min_p(
     if runtime.device.vendor_name != "nvidia":
         launch_args.setdefault("BLOCK_SIZE", 1024)
         launch_args.update(WARPS=4, ELEMENTS=1, num_warps=4, num_stages=1)
+    tle_unroll, tle_reorder = _get_tle_range_params(vocab_size)
+    use_tle_range = _USE_TLE_RANGE and tle_reorder > 0
     with runtime.torch_device_fn.device(logits.device):
         entry[(num_tokens,)](
             logits,
@@ -152,5 +232,8 @@ def apply_min_p(
             vocab_size,
             SINGLE_TILE=single_tile,
             USE_TLE=_use_tle(logits.device),
+            TLE_RANGE=use_tle_range,
+            LOOP_UNROLL=tle_unroll,
+            REORDER=tle_reorder,
             **launch_args,
         )

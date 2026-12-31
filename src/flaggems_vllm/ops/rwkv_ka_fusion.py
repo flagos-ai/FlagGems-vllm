@@ -18,7 +18,69 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm import runtime
+from flaggems_vllm.utils.triton_version_utils import has_tle_range_reorder
+
+_HAS_REORDER_LOOP_LOADS = has_tle_range_reorder(3, 6, 0)
+_USE_TLE_RANGE = (
+    runtime.device.vendor_name in ("hygon", "metax", "thead")
+    and _HAS_REORDER_LOOP_LOADS
+)
+if _HAS_REORDER_LOOP_LOADS:
+    import triton.experimental.tle.language as tle
+else:
+    tle = None
+
 logger = logging.getLogger(__name__)
+
+
+def _select_loop_config(H: int) -> tuple[int, int]:
+    if not _HAS_REORDER_LOOP_LOADS:
+        return 1, 0
+    if runtime.device.vendor_name == "hygon":
+        return 4, 3
+    if runtime.device.vendor_name == "metax":
+        return 4, 2
+    if runtime.device.vendor_name == "thead" and H >= 4:
+        return 4, 2
+    return 1, 0
+
+
+@triton.jit
+def _rwkv_ka_fusion_step(
+    k_ptr,
+    kk_ptr,
+    a_ptr,
+    ka_ptr,
+    o_k_ptr,
+    o_kk_ptr,
+    o_kka_ptr,
+    i,
+    k_start,
+    T,
+    C,
+    N,
+    N_size: tl.constexpr,
+):
+    offs = k_start + i * N + tl.arange(0, N_size)
+    k = tl.load(k_ptr + offs, mask=offs < T * C, other=0.0)
+    a = tl.load(a_ptr + offs, mask=offs < T * C, other=0.0)
+
+    c_offs = i * N + tl.arange(0, N_size)
+    ka = tl.load(ka_ptr + c_offs, mask=c_offs < C, other=0.0)
+    kk = tl.load(kk_ptr + c_offs, mask=c_offs < C, other=0.0)
+
+    kt = k * kk
+    kt2 = kt * kt
+    norm_kt2 = tl.sum(kt2.to(tl.float32))
+    norm_kt = tl.sqrt(norm_kt2 + 1e-12)
+    okk = kt / norm_kt
+    tl.store(o_kk_ptr + offs, okk, mask=offs < T * C)
+
+    ok = k * (1 + (a.to(tl.float32) - 1) * ka)
+    okka = okk * a
+    tl.store(o_k_ptr + offs, ok, mask=offs < T * C)
+    tl.store(o_kka_ptr + offs, okka, mask=offs < T * C)
 
 
 @triton.jit
@@ -36,30 +98,52 @@ def rwkv_ka_fusion_kernel(
     N,
     N_size: tl.constexpr,
     block_size: tl.constexpr,
+    TLE_RANGE: tl.constexpr,
+    LOOP_UNROLL: tl.constexpr,
+    REORDER: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
     k_start = pid * block_size
 
-    for i in range(0, H):
-        offs = k_start + i * N + tl.arange(0, N_size)
-        k = tl.load(k_ptr + offs, mask=offs < T * C, other=0.0)
-        a = tl.load(a_ptr + offs, mask=offs < T * C, other=0.0)
-
-        c_offs = i * N + tl.arange(0, N_size)
-        ka = tl.load(ka_ptr + c_offs, mask=c_offs < C, other=0.0)
-        kk = tl.load(kk_ptr + c_offs, mask=c_offs < C, other=0.0)
-
-        kt = k * kk
-        kt2 = kt * kt
-        norm_kt2 = tl.sum(kt2.to(tl.float32))
-        norm_kt = tl.sqrt(norm_kt2 + 1e-12)
-        okk = kt / norm_kt
-        tl.store(o_kk_ptr + offs, okk, mask=offs < T * C)
-
-        ok = k * (1 + (a.to(tl.float32) - 1) * ka)
-        okka = okk * a
-        tl.store(o_k_ptr + offs, ok, mask=offs < T * C)
-        tl.store(o_kka_ptr + offs, okka, mask=offs < T * C)
+    if TLE_RANGE:
+        for i in tle.range(
+            0,
+            H,
+            loop_unroll_factor=LOOP_UNROLL,
+            reorder=REORDER,
+        ):
+            _rwkv_ka_fusion_step(
+                k_ptr,
+                kk_ptr,
+                a_ptr,
+                ka_ptr,
+                o_k_ptr,
+                o_kk_ptr,
+                o_kka_ptr,
+                i,
+                k_start,
+                T,
+                C,
+                N,
+                N_size,
+            )
+    else:
+        for i in range(0, H):
+            _rwkv_ka_fusion_step(
+                k_ptr,
+                kk_ptr,
+                a_ptr,
+                ka_ptr,
+                o_k_ptr,
+                o_kk_ptr,
+                o_kka_ptr,
+                i,
+                k_start,
+                T,
+                C,
+                N,
+                N_size,
+            )
 
 
 def rwkv_ka_fusion(
@@ -79,8 +163,25 @@ def rwkv_ka_fusion(
     BLOCK_SIZE = 1 * C
     grid = lambda meta: (triton.cdiv(T * C, BLOCK_SIZE),)
     N_size = triton.next_power_of_2(N)
+    loop_unroll, reorder = _select_loop_config(H)
+    use_tle_range = _USE_TLE_RANGE and reorder > 0
     rwkv_ka_fusion_kernel[grid](
-        k, kk, a, ka, o_k, o_kk, o_kka, T, C, H, N, N_size, BLOCK_SIZE
+        k,
+        kk,
+        a,
+        ka,
+        o_k,
+        o_kk,
+        o_kka,
+        T,
+        C,
+        H,
+        N,
+        N_size,
+        BLOCK_SIZE,
+        TLE_RANGE=use_tle_range,
+        LOOP_UNROLL=loop_unroll,
+        REORDER=reorder,
     )
 
     return o_k, o_kk, o_kka

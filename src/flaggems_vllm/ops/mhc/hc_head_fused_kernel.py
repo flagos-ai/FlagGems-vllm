@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry, libtuner
 from flaggems_vllm.utils.triton_version_utils import has_tle_range_reorder
 
@@ -35,13 +36,18 @@ logger = logging.getLogger(__name__)
 # a large T is bandwidth bound and the plain loop wins. The tuner therefore
 # also keys on T, bucketed to powers of two; keyed on (H, HC) alone, whichever
 # T called first would decide the config for every T after it.
-if has_tle_range_reorder(3, 6, 0):
-    import triton.experimental.tle.language as tle
+# Ascend FlagTree 3.5.1 already provides the reorder-loop-loads extension while
+# other vendors require 3.6. The helper still checks the range signature and
+# backend TLE whitelist; other vendors keep their existing version gate.
+if runtime.device.vendor_name == "ascend":
+    _HAS_REORDER_LOOP_LOADS = has_tle_range_reorder(3, 5, 1)
+else:
+    _HAS_REORDER_LOOP_LOADS = has_tle_range_reorder(3, 6, 0)
 
-    _HAS_REORDER_LOOP_LOADS = True
+if _HAS_REORDER_LOOP_LOADS:
+    import triton.experimental.tle.language as tle
 else:
     tle = None
-    _HAS_REORDER_LOOP_LOADS = False
 
 
 def _hc_configs():
@@ -178,6 +184,7 @@ def _hc_weighted_store(
     configs=_hc_configs(),
     key=["T", "H", "HC"],
     strategy=["log", "default", "default"],
+    use_cuda_graph=runtime.device.vendor_name != "ascend",
 )
 @triton.jit
 def _hc_head_fused_kernel(

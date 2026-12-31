@@ -24,6 +24,7 @@ import triton.language as tl
 
 from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry, libtuner
+from flaggems_vllm.utils.triton_version_utils import has_tle_range_reorder
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,61 @@ _CONFIGS = (
     else [triton.Config({}, num_warps=4, num_stages=1)]
 )
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+_LOOP_UNROLL = tl.constexpr(4)
+_LOOP_REORDER = tl.constexpr(True)
+
+if runtime.device.vendor_name == "mthreads" and has_tle_range_reorder(3, 6, 0):
+    import triton.experimental.tle.language as tle
+
+    _HAS_REORDER_LOOP_LOADS = True
+else:
+    tle = None
+    _HAS_REORDER_LOOP_LOADS = False
+
+
+@triton.jit
+def _grouped_gemma_rmsnorm_sum_sq_step(
+    X,
+    row,
+    stride_x,
+    group_offset,
+    start,
+    offsets,
+    GROUP_DIM: tl.constexpr,
+):
+    columns = start + offsets
+    values = tl.load(
+        X + row * stride_x + group_offset + columns,
+        columns < GROUP_DIM,
+        other=0.0,
+    ).to(tl.float32)
+    return tl.sum(values * values, axis=0)
+
+
+@triton.jit
+def _grouped_gemma_rmsnorm_apply_step(
+    X,
+    W,
+    Y,
+    row,
+    stride_x,
+    group_offset,
+    weight_offset,
+    DIM: tl.constexpr,
+    start,
+    offsets,
+    rrms,
+    GROUP_DIM: tl.constexpr,
+):
+    columns = start + offsets
+    mask = columns < GROUP_DIM
+    values = tl.load(X + row * stride_x + group_offset + columns, mask, other=0.0).to(
+        tl.float32
+    )
+    weight = tl.load(W + weight_offset + columns, mask, other=0.0).to(tl.float32)
+    normalized = values * rrms
+    result = tl.fma(normalized, weight, normalized)
+    tl.store(Y + row * DIM + group_offset + columns, result, mask)
 
 
 # SPEC contains (DIM, NUM_GROUPS, W_SHARED, ROW_GAPPED, EPS, BLOCK_SIZE,
@@ -60,7 +116,14 @@ _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
     use_cuda_graph=False,
 )
 @triton.jit(do_not_specialize=["N"])
-def _grouped_gemma_rmsnorm_kernel(X, W, Y, N, SPEC: tl.constexpr):
+def _grouped_gemma_rmsnorm_kernel(
+    X,
+    W,
+    Y,
+    N,
+    SPEC: tl.constexpr,
+    USE_TLE_RANGE: tl.constexpr,
+):
     stride_x: tl.constexpr = SPEC[6]
     DIM: tl.constexpr = SPEC[0]
     NUM_GROUPS: tl.constexpr = SPEC[1]
@@ -90,27 +153,83 @@ def _grouped_gemma_rmsnorm_kernel(X, W, Y, N, SPEC: tl.constexpr):
         # Two passes keep register/shared-memory use independent of GROUP_DIM.
         # Each chunk contributes an FP32 sum, with the true group-size divisor.
         sum_sq = tl.full((), 0.0, tl.float32)
-        for start in range(0, GROUP_DIM, BLOCK_SIZE):
-            columns = start + offsets
-            values = tl.load(
-                X + row * stride_x + group_offset + columns,
-                columns < GROUP_DIM,
-                other=0.0,
-            ).to(tl.float32)
-            sum_sq += tl.sum(values * values, axis=0)
+        if USE_TLE_RANGE:
+            for start in tle.range(
+                0,
+                GROUP_DIM,
+                BLOCK_SIZE,
+                loop_unroll_factor=_LOOP_UNROLL,
+                reorder=_LOOP_REORDER,
+            ):
+                sum_sq += _grouped_gemma_rmsnorm_sum_sq_step(
+                    X,
+                    row,
+                    stride_x,
+                    group_offset,
+                    start,
+                    offsets,
+                    GROUP_DIM,
+                )
+        else:
+            for start in tl.range(
+                0,
+                GROUP_DIM,
+                BLOCK_SIZE,
+                loop_unroll_factor=_LOOP_UNROLL,
+            ):
+                sum_sq += _grouped_gemma_rmsnorm_sum_sq_step(
+                    X,
+                    row,
+                    stride_x,
+                    group_offset,
+                    start,
+                    offsets,
+                    GROUP_DIM,
+                )
         rrms = tl.rsqrt(sum_sq / GROUP_DIM + EPS)
-        for start in range(0, GROUP_DIM, BLOCK_SIZE):
-            columns = start + offsets
-            mask = columns < GROUP_DIM
-            values = tl.load(
-                X + row * stride_x + group_offset + columns, mask, other=0.0
-            ).to(tl.float32)
-            weight = tl.load(W + weight_offset + columns, mask, other=0.0).to(
-                tl.float32
-            )
-            normalized = values * rrms
-            result = tl.fma(normalized, weight, normalized)
-            tl.store(Y + row * DIM + group_offset + columns, result, mask)
+        if USE_TLE_RANGE:
+            for start in tle.range(
+                0,
+                GROUP_DIM,
+                BLOCK_SIZE,
+                loop_unroll_factor=_LOOP_UNROLL,
+                reorder=_LOOP_REORDER,
+            ):
+                _grouped_gemma_rmsnorm_apply_step(
+                    X,
+                    W,
+                    Y,
+                    row,
+                    stride_x,
+                    group_offset,
+                    weight_offset,
+                    DIM,
+                    start,
+                    offsets,
+                    rrms,
+                    GROUP_DIM,
+                )
+        else:
+            for start in tl.range(
+                0,
+                GROUP_DIM,
+                BLOCK_SIZE,
+                loop_unroll_factor=_LOOP_UNROLL,
+            ):
+                _grouped_gemma_rmsnorm_apply_step(
+                    X,
+                    W,
+                    Y,
+                    row,
+                    stride_x,
+                    group_offset,
+                    weight_offset,
+                    DIM,
+                    start,
+                    offsets,
+                    rrms,
+                    GROUP_DIM,
+                )
 
 
 def _validate_grouped_gemma_rmsnorm_inputs(
@@ -204,6 +323,7 @@ def grouped_gemma_rmsnorm(
                 block_size,
                 row_stride,
             ),
+            USE_TLE_RANGE=_HAS_REORDER_LOOP_LOADS,
             grid=(n * num_groups,),
             warmup=False,
         )
@@ -223,6 +343,7 @@ def grouped_gemma_rmsnorm(
                     block_size,
                     row_stride,
                 ),
+                USE_TLE_RANGE=_HAS_REORDER_LOOP_LOADS,
                 grid=(n * num_groups,),
                 warmup=False,
             )

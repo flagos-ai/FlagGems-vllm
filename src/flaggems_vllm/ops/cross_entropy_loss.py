@@ -23,8 +23,17 @@ from flaggems_vllm import runtime
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import libentry
 from flaggems_vllm.utils import triton_lang_extension as ext
+from flaggems_vllm.utils.triton_version_utils import has_tle_range_reorder
 
 logger = logging.getLogger(__name__)
+
+_USE_TLE_RANGE = runtime.device.vendor_name == "hygon" and has_tle_range_reorder(
+    3, 6, 0
+)
+if _USE_TLE_RANGE:
+    import triton.experimental.tle.language as tle
+else:
+    tle = None
 
 
 @libentry()
@@ -44,6 +53,7 @@ def celoss_indices_kernel(
     D,
     BLOCK_C: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    TLE_RANGE: tl.constexpr,
 ):
     pid_d = ext.program_id(0)
     pid_n = ext.program_id(1)
@@ -58,15 +68,36 @@ def celoss_indices_kernel(
     tmp_max = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
     tmp_sum = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
 
-    for off in range(0, C, BLOCK_C):
-        offset_c = off + tl.arange(0, BLOCK_C)
-        inp_ptrs = inp_ptr + pid_n * C * D + offset_c[:, None] * D + offset_d[None, :]
-        inp_mask = offset_c[:, None] < C and offset_d[None, :] < D
-        inp = tl.load(inp_ptrs, inp_mask, other=-float("inf")).to(tl.float32)
-        cur_max = tl.maximum(tmp_max, inp)
-        cur_exp = tl.exp(inp - cur_max)
-        tmp_sum = tmp_sum * tl.exp(tmp_max - cur_max) + cur_exp
-        tmp_max = cur_max
+    if TLE_RANGE:
+        for off in tle.range(
+            0,
+            C,
+            BLOCK_C,
+            loop_unroll_factor=4,
+            reorder=1,
+        ):
+            offset_c = off + tl.arange(0, BLOCK_C)
+            inp_ptrs = (
+                inp_ptr + pid_n * C * D + offset_c[:, None] * D + offset_d[None, :]
+            )
+            inp_mask = offset_c[:, None] < C and offset_d[None, :] < D
+            inp = tl.load(inp_ptrs, inp_mask, other=-float("inf")).to(tl.float32)
+            cur_max = tl.maximum(tmp_max, inp)
+            cur_exp = tl.exp(inp - cur_max)
+            tmp_sum = tmp_sum * tl.exp(tmp_max - cur_max) + cur_exp
+            tmp_max = cur_max
+    else:
+        for off in range(0, C, BLOCK_C):
+            offset_c = off + tl.arange(0, BLOCK_C)
+            inp_ptrs = (
+                inp_ptr + pid_n * C * D + offset_c[:, None] * D + offset_d[None, :]
+            )
+            inp_mask = offset_c[:, None] < C and offset_d[None, :] < D
+            inp = tl.load(inp_ptrs, inp_mask, other=-float("inf")).to(tl.float32)
+            cur_max = tl.maximum(tmp_max, inp)
+            cur_exp = tl.exp(inp - cur_max)
+            tmp_sum = tmp_sum * tl.exp(tmp_max - cur_max) + cur_exp
+            tmp_max = cur_max
     final_max = tl.max(tmp_max, axis=0)
     tmp_sum = tmp_sum * tl.exp(tmp_max - final_max[None, :])
     final_sum = tl.log(tl.sum(tmp_sum, axis=0))
@@ -488,6 +519,7 @@ def sum_and_scale(
     BLOCK_N: tl.constexpr = 128,
     scale=1.0,
     mean_num=None,
+    TLE_RANGE: tl.constexpr = False,
 ):
     mid_sum = tl.zeros(
         [
@@ -502,25 +534,56 @@ def sum_and_scale(
             ],
             dtype=tl.float32,
         )
-        for off in range(0, N, BLOCK_N):
-            offset = off + tl.arange(0, BLOCK_N)
-            inp_ptrs = inp_ptr + offset
-            mask = offset < N
-            inp_vals = tl.load(inp_ptrs, mask=mask, other=0.0)
-            mid_sum += inp_vals
-            wgt_ptrs = scale + offset
-            wgt_vals = tl.load(wgt_ptrs, mask=mask, other=0.0)
-            mid_wgt += wgt_vals
+        if TLE_RANGE:
+            for off in tle.range(
+                0,
+                N,
+                BLOCK_N,
+                loop_unroll_factor=4,
+                reorder=1,
+            ):
+                offset = off + tl.arange(0, BLOCK_N)
+                inp_ptrs = inp_ptr + offset
+                mask = offset < N
+                inp_vals = tl.load(inp_ptrs, mask=mask, other=0.0)
+                mid_sum += inp_vals
+                wgt_ptrs = scale + offset
+                wgt_vals = tl.load(wgt_ptrs, mask=mask, other=0.0)
+                mid_wgt += wgt_vals
+        else:
+            for off in range(0, N, BLOCK_N):
+                offset = off + tl.arange(0, BLOCK_N)
+                inp_ptrs = inp_ptr + offset
+                mask = offset < N
+                inp_vals = tl.load(inp_ptrs, mask=mask, other=0.0)
+                mid_sum += inp_vals
+                wgt_ptrs = scale + offset
+                wgt_vals = tl.load(wgt_ptrs, mask=mask, other=0.0)
+                mid_wgt += wgt_vals
         out_val = tl.sum(mid_sum)
         scale_val = tl.sum(mid_wgt)
         tl.store(mean_num, scale_val)
     else:
-        for off in range(0, N, BLOCK_N):
-            offset = off + tl.arange(0, BLOCK_N)
-            inp_ptrs = inp_ptr + offset
-            mask = offset < N
-            inp_vals = tl.load(inp_ptrs, mask=mask, other=0.0)
-            mid_sum += inp_vals
+        if TLE_RANGE:
+            for off in tle.range(
+                0,
+                N,
+                BLOCK_N,
+                loop_unroll_factor=4,
+                reorder=1,
+            ):
+                offset = off + tl.arange(0, BLOCK_N)
+                inp_ptrs = inp_ptr + offset
+                mask = offset < N
+                inp_vals = tl.load(inp_ptrs, mask=mask, other=0.0)
+                mid_sum += inp_vals
+        else:
+            for off in range(0, N, BLOCK_N):
+                offset = off + tl.arange(0, BLOCK_N)
+                inp_ptrs = inp_ptr + offset
+                mask = offset < N
+                inp_vals = tl.load(inp_ptrs, mask=mask, other=0.0)
+                mid_sum += inp_vals
         out_val = tl.sum(mid_sum)
         scale_val = scale
     out_val /= scale_val
@@ -571,6 +634,7 @@ class CrossEntropyLoss(torch.autograd.Function):
                     ignore_index,
                     C,
                     D,
+                    TLE_RANGE=_USE_TLE_RANGE and C > 256,
                 )
         else:
             w_tgt = torch.empty(shape, dtype=torch.float32, device=inp.device)
@@ -590,16 +654,35 @@ class CrossEntropyLoss(torch.autograd.Function):
         if reduction == 1:  # MEAN
             out_reduce = torch.empty([], dtype=inp.dtype, device=inp.device)
             if tgt.ndim == dim:
-                sum_and_scale[(1,)](out, out_reduce, N * D, False, scale=N * D)
+                sum_and_scale[(1,)](
+                    out,
+                    out_reduce,
+                    N * D,
+                    False,
+                    scale=N * D,
+                    TLE_RANGE=_USE_TLE_RANGE and N * D > 256,
+                )
             else:
                 wgt_sum = torch.empty([], dtype=torch.float32, device=inp.device)
                 sum_and_scale[(1,)](
-                    out, out_reduce, N * D, True, scale=w_tgt, mean_num=wgt_sum
+                    out,
+                    out_reduce,
+                    N * D,
+                    True,
+                    scale=w_tgt,
+                    mean_num=wgt_sum,
+                    TLE_RANGE=_USE_TLE_RANGE and N * D > 256,
                 )
             out = out_reduce
         elif reduction == 2:  # SUM
             out_reduce = torch.empty([], dtype=inp.dtype, device=inp.device)
-            sum_and_scale[(1,)](out, out_reduce, N * D, False)
+            sum_and_scale[(1,)](
+                out,
+                out_reduce,
+                N * D,
+                False,
+                TLE_RANGE=_USE_TLE_RANGE and N * D > 256,
+            )
             out = out_reduce
 
         if inp.requires_grad:
