@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import ctypes as ct
 import functools
+import os
+import weakref
 from contextlib import contextmanager
 from dataclasses import FrozenInstanceError, dataclass
 from math import isfinite, prod
@@ -34,6 +36,8 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 
+
+
 _WORLD = 8
 _HIDDEN = 5120
 _INTERMEDIATE = 2304
@@ -41,42 +45,17 @@ _EXPERTS = 384
 _LOCAL_EXPERTS = _EXPERTS // _WORLD
 _TOP_K = 6
 _MAX_TOKENS = 1024
-
-# Route bitfield packing: (rank << _ROUTE_SLOT_SHIFT) | slot avoids runtime
-# 32-bit integer division when RANK_SLOTS = TOKENS * TOP is a runtime scalar.
-_ROUTE_SLOT_SHIFT = 13
-_ROUTE_SLOT_MASK = (1 << _ROUTE_SLOT_SHIFT) - 1
-_ROUTE_SLOT_SHIFT_TL = tl.constexpr(_ROUTE_SLOT_SHIFT)
-_ROUTE_SLOT_MASK_TL = tl.constexpr(_ROUTE_SLOT_MASK)
-assert _MAX_TOKENS * _TOP_K <= (1 << _ROUTE_SLOT_SHIFT)
-
-# In-process compiled kernel cache keyed strictly by compile-time specialization
-# (device, rank, dtypes, schedule/tile constexprs). Runtime lengths (ROWS,
-# MAX_BLOCKS, TOKENS) are bound per workspace/launch and never reused stale.
-_COMPILED_PREP_CACHE: dict[tuple, object] = {}
-_COMPILED_MAIN_CACHE: dict[tuple, object] = {}
-_COMPILE_COUNTS: dict[str, int] = {"prep": 0, "main": 0}
-
-
-def get_compile_counts() -> dict[str, int]:
-    """Return cumulative Triton kernel compilations performed in this process."""
-    return dict(_COMPILE_COUNTS)
-
-
-def regime_representative_tokens(
-    max_tokens: int = _MAX_TOKENS, ncta: int = 256
-) -> tuple[int, ...]:
-    """Return minimal token counts covering every compile regime in 1..max_tokens."""
-    seen = set()
-    reps = []
-    for t in range(1, min(int(max_tokens), _MAX_TOKENS) + 1):
-        sig = regime_signature(t, ncta=ncta)
-        if sig not in seen:
-            seen.add(sig)
-            reps.append(t)
-    return tuple(reps)
-
-
+_SHARED_W1_BYTES = 2 * _INTERMEDIATE * _HIDDEN  # 23,592,960 B (22.50 MiB)
+_SHARED_W2_BYTES = _HIDDEN * _INTERMEDIATE  # 11,796,480 B (11.25 MiB)
+_SHARED_S1_BYTES = 2 * _INTERMEDIATE * 4  # 18,432 B
+_SHARED_S2_BYTES = _HIDDEN * 4  # 20,480 B
+_SHARED_W2_OFF = _SHARED_W1_BYTES  # 23,592,960
+_SHARED_S1_OFF = _SHARED_W2_OFF + _SHARED_W2_BYTES  # 35,389,440
+_SHARED_S2_OFF = _SHARED_S1_OFF + _SHARED_S1_BYTES  # 35,407,872
+_SHARED_BASE_BYTES = _SHARED_S2_OFF + _SHARED_S2_BYTES  # 35,428,352 (33.79 MiB)
+_SHARED_W2_OFF_TL = tl.constexpr(_SHARED_W2_OFF)
+_SHARED_S1_OFF_TL = tl.constexpr(_SHARED_S1_OFF)
+_SHARED_S2_OFF_TL = tl.constexpr(_SHARED_S2_OFF)
 _PACKED_W1_SHAPE = (
     _LOCAL_EXPERTS,
     (2 * _INTERMEDIATE) // 256,
@@ -109,7 +88,7 @@ _PACKED_S2_SHAPE = (_LOCAL_EXPERTS, _HIDDEN)
 
 
 def _validate_packed_weights(weights, weights_cls, device):
-    """Validate prepared FP8 routed weight layout, dtype, contiguity, and device."""
+    """Validate prepared FP8 routed and optional shared_base weight layouts."""
     if not isinstance(weights, weights_cls):
         raise ValueError("prepared FP8 weights must match the workspace weight type")
     storage = getattr(weights, "_storage", None)
@@ -132,6 +111,19 @@ def _validate_packed_weights(weights, weights_cls, device):
             raise ValueError(
                 f"prepared {name} must be contiguous {dtype} {shape} on {device}"
             )
+    sb = getattr(weights, "_shared_base", None)
+    if sb is not None and (
+        not isinstance(sb, torch.Tensor)
+        or sb.dtype is not torch.uint8
+        or sb.ndim != 1
+        or not sb.is_contiguous()
+        or sb.device != device
+        or sb.numel() < _SHARED_BASE_BYTES
+    ):
+        raise ValueError(
+            f"prepared shared_base must be contiguous 1-D uint8 with at least "
+            f"{_SHARED_BASE_BYTES} bytes on {device}"
+        )
     return weights
 
 
@@ -183,6 +175,97 @@ def _current_raw_stream(device, device_index: int) -> int:
 
 
 _TRITON_RUNTIME_KNOBS = getattr(getattr(triton, "knobs", None), "runtime", None)
+
+# Route bitfield packing: (rank << _ROUTE_SLOT_SHIFT) | slot avoids runtime
+# 32-bit integer division when RANK_SLOTS = TOKENS * TOP is a runtime scalar.
+_ROUTE_SLOT_SHIFT = 13
+_ROUTE_SLOT_MASK = (1 << _ROUTE_SLOT_SHIFT) - 1
+_ROUTE_SLOT_SHIFT_TL = tl.constexpr(_ROUTE_SLOT_SHIFT)
+_ROUTE_SLOT_MASK_TL = tl.constexpr(_ROUTE_SLOT_MASK)
+assert _MAX_TOKENS * (_TOP_K + 1) <= (1 << _ROUTE_SLOT_SHIFT)
+
+# Track underlying storage ranges packed in-place so view()/detach() aliases
+# cannot bypass the double-packing guard. Entries are automatically removed
+# when the backing storage is garbage-collected.
+_PACKED_IN_PLACE_RANGES: dict[tuple[int, int, int], list[tuple[int, int]]] = {}
+
+
+def _tensor_storage_key(tensor: torch.Tensor) -> tuple[int, int, int]:
+    st = tensor.untyped_storage()
+    dev_idx = -1 if tensor.device.index is None else int(tensor.device.index)
+    return (int(st.data_ptr()), int(st.nbytes()), dev_idx)
+
+
+def _tensor_byte_range(tensor: torch.Tensor) -> tuple[int, int]:
+    base = int(tensor.data_ptr())
+    if tensor.numel() == 0:
+        return (base, base)
+    max_elem = sum(
+        (size - 1) * stride
+        for size, stride in zip(tensor.shape, tensor.stride())
+        if size > 1 and stride > 0
+    )
+    min_elem = sum(
+        (size - 1) * stride
+        for size, stride in zip(tensor.shape, tensor.stride())
+        if size > 1 and stride < 0
+    )
+    elem = tensor.element_size()
+    return (base + min_elem * elem, base + (max_elem + 1) * elem)
+
+
+def _storages_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.device != b.device:
+        return False
+    a0, a1 = _tensor_byte_range(a)
+    b0, b1 = _tensor_byte_range(b)
+    return a0 < b1 and b0 < a1
+
+
+def _mark_storage_packed_in_place(tensor: torch.Tensor) -> None:
+    st = tensor.untyped_storage()
+    key = _tensor_storage_key(tensor)
+    rng = _tensor_byte_range(tensor)
+    ranges = _PACKED_IN_PLACE_RANGES.get(key)
+    if ranges is None:
+        _PACKED_IN_PLACE_RANGES[key] = [rng]
+        weakref.finalize(st, _PACKED_IN_PLACE_RANGES.pop, key, None)
+    elif rng not in ranges:
+        ranges.append(rng)
+
+
+def _is_packed_in_place(tensor: torch.Tensor, attr: str) -> bool:
+    if bool(getattr(tensor, attr, False)):
+        return True
+    ranges = _PACKED_IN_PLACE_RANGES.get(_tensor_storage_key(tensor))
+    if not ranges:
+        return False
+    t0, t1 = _tensor_byte_range(tensor)
+    return any(t0 < r1 and r0 < t1 for r0, r1 in ranges)
+
+
+_COMPILED_PREP_CACHE: dict[tuple, Any] = {}
+_COMPILED_MAIN_CACHE: dict[tuple, Any] = {}
+_COMPILE_COUNTS: dict[str, int] = {"prep": 0, "main": 0}
+
+
+def get_compile_counts() -> dict[str, int]:
+    """Return cumulative Triton kernel compilations performed in this process."""
+    return dict(_COMPILE_COUNTS)
+
+
+def regime_representative_tokens(
+    max_tokens: int = _MAX_TOKENS, ncta: int = 256
+) -> tuple[int, ...]:
+    """Return minimal token counts covering every compile regime in 1..max_tokens."""
+    seen = set()
+    reps = []
+    for t in range(1, min(int(max_tokens), _MAX_TOKENS) + 1):
+        sig = regime_signature(t, ncta=ncta)
+        if sig not in seen:
+            seen.add(sig)
+            reps.append(t)
+    return tuple(reps)
 
 
 def _hook_active(hook) -> bool:
@@ -340,24 +423,6 @@ def _require_tensor(tensor, name, shape, dtype, device):
         raise ValueError(f"{name} must be contiguous {dtype} {shape} on {device}")
 
 
-def regime_signature(tokens: int, ncta: int = 256):
-    route_slots, _, quant_group, block_m, _, _, compact, ring_slots, _, _, _ = (
-        _bucket_geometry(tokens)
-    )
-    mask_words = triton.cdiv(route_slots, 32) if compact else 0
-    bitmap_stride = triton.next_power_of_2(max(1, mask_words))
-    combine_width = 1024 if tokens * ((_HIDDEN + 1023) // 1024) >= ncta else 512
-    return (
-        bool(mask_words),
-        block_m,
-        quant_group,
-        bitmap_stride,
-        tokens >= ncta,
-        combine_width,
-        ring_slots,
-    )
-
-
 def _bucket_geometry(tokens: int):
     route_slots = tokens * _TOP_K
     route_capacity = _WORLD * route_slots
@@ -367,15 +432,17 @@ def _bucket_geometry(tokens: int):
         if route_capacity <= 12 * _EXPERTS
         else 32 if route_capacity <= 25 * _EXPERTS else 64
     )
-    max_blocks = route_capacity // block_m + _LOCAL_EXPERTS
+    routed_max_blocks = route_capacity // block_m + _LOCAL_EXPERTS
+    sh_blocks = triton.cdiv(tokens, block_m)
+    max_blocks = routed_max_blocks + sh_blocks
     padded_rows = max_blocks * block_m
     compact = quant_group == 128 and route_slots <= 256
     ring_slots = (
-        max(128, triton.next_power_of_2(max_blocks))
+        max(128, triton.next_power_of_2(routed_max_blocks))
         if (compact and block_m == 16)
         else 128
     )
-    ring_rows = ring_slots * block_m
+    ring_rows = (ring_slots + sh_blocks) * block_m
     needs_activation = quant_group == 384
     needs_ratios = not (quant_group == 128 and block_m == 16)
     return (
@@ -390,6 +457,25 @@ def _bucket_geometry(tokens: int):
         ring_rows,
         needs_activation,
         needs_ratios,
+    )
+
+
+def regime_signature(tokens: int, ncta: int = 256):
+    route_slots, _, quant_group, block_m, _, _, compact, ring_slots, _, _, _ = (
+        _bucket_geometry(tokens)
+    )
+    mask_words = triton.cdiv(route_slots, 32) if compact else 0
+    bitmap_stride = triton.next_power_of_2(max(1, mask_words))
+    whole_token = tokens >= ncta
+    combine_width = 1024 if tokens * ((_HIDDEN + 1023) // 1024) >= ncta else 512
+    return (
+        bool(mask_words),
+        bitmap_stride,
+        whole_token,
+        block_m,
+        quant_group,
+        combine_width,
+        ring_slots,
     )
 
 
@@ -494,6 +580,7 @@ class HygonFP8MegaMoEWeights:
     """Immutable prepared FP8 expert weights with single zero-pitch MM16 W1 and 11-D MM16 W2."""
 
     _storage: tuple
+    _shared_base: Any = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "_frozen", True)
@@ -505,6 +592,10 @@ class HygonFP8MegaMoEWeights:
 
     def __delattr__(self, name: str) -> None:
         raise FrozenInstanceError("HygonFP8MegaMoEWeights is immutable")
+
+    @property
+    def has_shared(self) -> bool:
+        return self._shared_base is not None
 
 
 def _pack_w2_mm16(w2):
@@ -657,6 +748,7 @@ class HygonFP8MegaMoEWorkspace:
 
     _prepared_weights_class = HygonFP8MegaMoEWeights
     _prepared_w1_k = 128
+    _in_place_packed_attr = "_megamoe_fp8_in_place_packed"
 
     def __init__(
         self,
@@ -761,7 +853,7 @@ class HygonFP8MegaMoEWorkspace:
             ((tokens,), f32),
             ((tokens, _TOP_K), i32),
             ((tokens, _TOP_K), f32),
-            ((route_slots, _HIDDEN), bf16),
+            ((tokens * (_TOP_K + 1), _HIDDEN), bf16),
         )
         offsets = []
         size = 0
@@ -890,7 +982,7 @@ class HygonFP8MegaMoEWorkspace:
                 if self._mask_words:
                     prep_grid = tokens + triton.cdiv(_EXPERTS, 16) * self._mask_words
                 else:
-                    prep_grid = tokens + triton.cdiv(route_slots, 128)
+                    prep_grid = tokens + triton.cdiv(route_slots, 256)
                 self._prep_completion = torch.zeros(
                     1 + triton.cdiv(prep_grid, 16),
                     dtype=torch.int32,
@@ -942,6 +1034,12 @@ class HygonFP8MegaMoEWorkspace:
             raise RuntimeError(
                 "prepare_weights requires an open workspace outside capture"
             )
+        if _is_packed_in_place(w1, self._in_place_packed_attr) or _is_packed_in_place(
+            w2, self._in_place_packed_attr
+        ):
+            raise RuntimeError(
+                "weights were already packed in place and cannot be repacked"
+            )
         self._validate_raw_weights(w1, w1_scale, w2, w2_scale)
         e, output_channels, hidden = w1.shape
         k, n = self._prepared_w1_k, 128
@@ -958,7 +1056,97 @@ class HygonFP8MegaMoEWorkspace:
         packed_w2 = _pack_w2_mm16(w2)
         return self._prepared_weights_class((packed_w1, w1_scale, packed_w2, w2_scale))
 
-    _in_place_packed_attr = "_flaggems_megamoe_packed_in_place"
+    def prepare_weights_with_shared(
+        self,
+        w1,
+        w1_scale,
+        w2,
+        w2_scale,
+        shared_w1,
+        shared_w1_scale,
+        shared_w2,
+        shared_w2_scale,
+    ):
+        """Pack 48 routed experts plus 1 shared expert into zero-concat storage."""
+        if self._slab is None or (
+            getattr(getattr(self, "device", None), "type", None) == "cuda" and torch.cuda.is_current_stream_capturing()
+        ):
+            raise RuntimeError(
+                "prepare_weights_with_shared requires an open workspace outside capture"
+            )
+        routed = self.prepare_weights(w1, w1_scale, w2, w2_scale)
+        return self.append_shared_expert_to_packed_weights(
+            routed, shared_w1, shared_w1_scale, shared_w2, shared_w2_scale
+        )
+
+    def append_shared_expert_to_packed_weights(
+        self,
+        packed_routed,
+        shared_w1,
+        shared_w1_scale,
+        shared_w2,
+        shared_w2_scale,
+    ):
+        """Attach 1 packed FP8 shared expert (~33.8 MiB) without copying routed weights."""
+        if self._slab is None or (
+            getattr(getattr(self, "device", None), "type", None) == "cuda" and torch.cuda.is_current_stream_capturing()
+        ):
+            raise RuntimeError(
+                "append_shared_expert_to_packed_weights requires an open "
+                "workspace outside capture"
+            )
+        if not isinstance(packed_routed, self._prepared_weights_class):
+            raise TypeError("packed_routed must be prepared by this workspace")
+        pw1, ps1, pw2, ps2 = packed_routed._storage
+        if any(t.device != self.device for t in packed_routed._storage):
+            raise ValueError(f"packed_routed tensors must all reside on {self.device}")
+        if pw1.ndim != 12 or pw1.shape[0] != _LOCAL_EXPERTS:
+            raise ValueError("packed_routed must hold 48 packed routed experts")
+        if pw2.ndim != 11 or pw2.shape[0] != _LOCAL_EXPERTS:
+            raise ValueError("packed_routed W2 must hold 48 packed routed experts")
+        fp8 = torch.float8_e4m3fn
+        expected_sh = (
+            ("shared_w1", shared_w1, (2 * _INTERMEDIATE, _HIDDEN), fp8),
+            ("shared_w1_scale", shared_w1_scale, (2 * _INTERMEDIATE,), torch.float32),
+            ("shared_w2", shared_w2, (_HIDDEN, _INTERMEDIATE), fp8),
+            ("shared_w2_scale", shared_w2_scale, (_HIDDEN,), torch.float32),
+        )
+        for name, tensor, shape, dtype in expected_sh:
+            if (
+                not isinstance(tensor, torch.Tensor)
+                or tuple(tensor.shape) != shape
+                or tensor.dtype != dtype
+                or not tensor.is_contiguous()
+                or tensor.device != self.device
+            ):
+                raise ValueError(
+                    f"{name} must be contiguous {dtype} {shape} on {self.device}"
+                )
+        n, k = 128, 128
+        shared_base = torch.empty(
+            _SHARED_BASE_BYTES, dtype=torch.uint8, device=self.device
+        )
+        sh_frag = shared_w1.view(torch.uint8).reshape(
+            2, (2 * _INTERMEDIATE) // (2 * n), 2, 4, 16, _HIDDEN // k, 2, 2, 2, 2, 8
+        )
+        shared_base[:_SHARED_W1_BYTES].view(
+            (2 * _INTERMEDIATE) // (2 * n), _HIDDEN // k, 2, 2, 2, 4, 2, 2, 16, 2, 8
+        ).copy_(sh_frag.permute(1, 5, 0, 2, 6, 3, 7, 8, 4, 9, 10))
+        sh_w2_frag = shared_w2.view(torch.uint8).reshape(
+            _HIDDEN // n, 2, 4, 16, _INTERMEDIATE // k, 2, 2, 2, 2, 8
+        )
+        shared_base[_SHARED_W2_OFF:_SHARED_S1_OFF].view(
+            _HIDDEN // n, _INTERMEDIATE // k, 2, 2, 4, 2, 2, 16, 2, 8
+        ).copy_(sh_w2_frag.permute(0, 4, 1, 5, 2, 6, 7, 3, 8, 9))
+        shared_base[_SHARED_S1_OFF:_SHARED_S2_OFF].view(torch.float32).copy_(
+            shared_w1_scale
+        )
+        shared_base[_SHARED_S2_OFF:_SHARED_BASE_BYTES].view(torch.float32).copy_(
+            shared_w2_scale
+        )
+        return self._prepared_weights_class(
+            (pw1, ps1, pw2, ps2), _shared_base=shared_base
+        )
 
     def prepare_weights_in_place(self, w1, w1_scale, w2, w2_scale, *, scratch=None):
         """Permute FP8 weights in-place one expert at a time using bounded temporary storage.
@@ -977,8 +1165,8 @@ class HygonFP8MegaMoEWorkspace:
             raise RuntimeError(
                 "prepare_weights_in_place requires an open workspace outside capture"
             )
-        if getattr(w1, self._in_place_packed_attr, False) or getattr(
-            w2, self._in_place_packed_attr, False
+        if _is_packed_in_place(w1, self._in_place_packed_attr) or _is_packed_in_place(
+            w2, self._in_place_packed_attr
         ):
             raise RuntimeError(
                 "weights were already packed in place; prepare_weights_in_place "
@@ -991,11 +1179,27 @@ class HygonFP8MegaMoEWorkspace:
         w1_expert_bytes = output_channels * hidden
         w2_expert_bytes = w2.shape[1] * w2.shape[2]
         need_bytes = max(w1_expert_bytes, w2_expert_bytes)
-        if (
-            scratch is None
-            or scratch.numel() < need_bytes
-            or scratch.device != w1.device
-        ):
+        if scratch is not None:
+            if (
+                not isinstance(scratch, torch.Tensor)
+                or scratch.dtype != torch.uint8
+                or scratch.ndim != 1
+                or not scratch.is_contiguous()
+                or scratch.device != w1.device
+                or scratch.numel() < need_bytes
+            ):
+                raise ValueError(
+                    f"scratch must be a contiguous 1-D uint8 tensor on {w1.device} "
+                    f"with at least {need_bytes} bytes"
+                )
+            scratch_used = scratch[:need_bytes]
+            if any(
+                _storages_overlap(scratch_used, t) for t in (w1, w1_scale, w2, w2_scale)
+            ):
+                raise ValueError(
+                    "scratch buffer must not alias w1, w1_scale, w2, or w2_scale storage"
+                )
+        else:
             scratch = torch.empty(need_bytes, dtype=torch.uint8, device=w1.device)
 
         w1_u8 = w1.view(torch.uint8)
@@ -1035,6 +1239,8 @@ class HygonFP8MegaMoEWorkspace:
 
         setattr(w1, self._in_place_packed_attr, True)
         setattr(w2, self._in_place_packed_attr, True)
+        _mark_storage_packed_in_place(w1)
+        _mark_storage_packed_in_place(w2)
         return self._prepared_weights_class((packed_w1, w1_scale, packed_w2, w2_scale))
 
     def close(self):
@@ -1105,12 +1311,19 @@ class HygonFP8MegaMoEWorkspace:
                 "Hygon FP8 MegaMoE workspace is poisoned after a partial kernel "
                 "submission; close and recreate the EP8 workspace group"
             )
-        w1, s1, w2, s2 = packed
+        if isinstance(packed, HygonFP8MegaMoEWeights):
+            w1, s1, w2, s2 = packed._storage
+            shared_base = packed._shared_base
+        else:
+            w1, s1, w2, s2 = packed
+            shared_base = None
         if w1.ndim != 12:
             raise ValueError("unrecognized W1 weight layout; expected 12-D MM16 tensor")
         if w2.ndim != 11:
             raise ValueError("unrecognized W2 weight layout; expected 11-D MM16 tensor")
-        key = (topk_ids.dtype, placement is not None, float(output_scale), False)
+        has_shared = shared_base is not None
+        shared_arg = shared_base if has_shared else w1
+        key = (topk_ids.dtype, placement is not None, float(output_scale), has_shared)
         if compile_only:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("warm up the workspace before Graph capture")
@@ -1122,6 +1335,8 @@ class HygonFP8MegaMoEWorkspace:
                 *self._staging,
                 self._epoch,
                 self.sync_status,
+                self._a1,
+                self._a1_scale,
             )
             if self._mask_words:
                 args_prep += (
@@ -1145,6 +1360,7 @@ class HygonFP8MegaMoEWorkspace:
                     self._ring_retired,
                     self._w1_mask,
                     self._w2_block_done,
+                    self._w1_piece_mask,
                 )
             _, _, _, ids, mixing = self._staging
             peer_a, peer_s, peer_partial = self._peers
@@ -1154,6 +1370,7 @@ class HygonFP8MegaMoEWorkspace:
                 s1,
                 w2,
                 s2,
+                shared_arg,
                 peer_a,
                 peer_s,
                 peer_partial,
@@ -1180,7 +1397,6 @@ class HygonFP8MegaMoEWorkspace:
                 self._count_peers,
                 self._received,
                 self._route_inbox,
-                self._inbox_peers,
                 self._block_input_ready,
                 self._block_q2_ready,
                 self._ring_ready,
@@ -1204,6 +1420,7 @@ class HygonFP8MegaMoEWorkspace:
             | s1.data_ptr()
             | w2.data_ptr()
             | s2.data_ptr()
+            | shared_arg.data_ptr()
         ) & 15:
             raise ValueError(
                 "FP8 MegaMoE requires 16-byte-aligned input and weight bases"
@@ -1214,7 +1431,7 @@ class HygonFP8MegaMoEWorkspace:
         stream = _current_raw_stream(self.device, self._device_index)
         actual_tokens = hidden.shape[0]
         if actual_tokens == self.tokens:
-            prep_entry, main_entry = entry[0]
+            (prep_entry, main_entry), _ = entry
         else:
             dyn_key = (key, actual_tokens)
             dyn_entry = self._dynamic_launchers.get(dyn_key)
@@ -1266,6 +1483,7 @@ class HygonFP8MegaMoEWorkspace:
                     s1,
                     w2,
                     s2,
+                    shared_arg,
                     *main_fixed,
                 )
             except Exception:
@@ -1276,7 +1494,7 @@ class HygonFP8MegaMoEWorkspace:
                 hidden, topk_ids, topk_weights, place, *prep_fixed, stream=stream
             )
             try:
-                main_runner(w1, s1, w2, s2, *main_fixed, stream=stream)
+                main_runner(w1, s1, w2, s2, shared_arg, *main_fixed, stream=stream)
             except Exception:
                 self._poisoned = True
                 raise
@@ -1291,14 +1509,19 @@ class HygonFP8MegaMoEWorkspace:
         try:
             if any(tensor.data_ptr() % 16 for tensor in (*args_prep, *args_main)):
                 raise ValueError("FP8 MegaMoE requires 16-byte-aligned bases")
-            # The bound launcher takes both runtime scalars and constexprs
-            # in signature order. Only the tile/layout choices specialize.
+            # Bound launchers take both runtime scalars (ROWS, MAX_BLOCKS, TOKENS)
+            # and compile-time constexprs in signature order. Only tile/layout
+            # parameters specialize; compiled binaries are shared across all
+            # token lengths in the same regime while each workspace binds its
+            # own exact grid and runtime scalar values.
             prep_params = dict(
                 HAS_PLACEMENT=key[1],
                 ADVANCE_EPOCH=True,
                 ROWS=self.tokens,
                 CAP_TOKENS=self.tokens,
                 MAX_BLOCKS=self._block_input_ready.numel(),
+                M=self._block_m,
+                HAS_SHARED=key[3],
             )
             if self._mask_words:
                 prep_kernel = _prepare_bitmap_dispatch
@@ -1318,8 +1541,13 @@ class HygonFP8MegaMoEWorkspace:
                 prep_params.update(
                     PE=self.rank,
                     RING_SLOTS=self._ring_slots,
+                    SHARE_PROJECTION=self._quant_group == 384,
+                    GROUPS=_INTERMEDIATE // self._quant_group,
+                    SH_BASE_CLR=(_WORLD * self.tokens * _TOP_K) // self._block_m
+                    + _LOCAL_EXPERTS,
                 )
-                prep_grid = (self.tokens + triton.cdiv(self.tokens * _TOP_K, 128), 1, 1)
+                prep_grid = (self.tokens + triton.cdiv(self.tokens * _TOP_K, 256), 1, 1)
+
             bitmap_stride = triton.next_power_of_2(max(1, self._mask_words))
             whole_token = self.tokens >= ncta
             combine_width = (
@@ -1350,6 +1578,7 @@ class HygonFP8MegaMoEWorkspace:
                 COMBINE_WIDTH=combine_width,
                 OUTPUT_SCALE=key[2],
                 RING_SLOTS=self._ring_slots,
+                HAS_SHARED=key[3],
             )
 
             prep_cache_key = (
@@ -1363,6 +1592,9 @@ class HygonFP8MegaMoEWorkspace:
                 key[1],
                 self._ring_slots,
                 ncta if self._mask_words else 0,
+                self._block_m if key[3] else 0,
+                self._quant_group if (not self._mask_words and key[3]) else 0,
+                key[3],
             )
             main_cache_key = (
                 self._device_index,
@@ -1377,6 +1609,7 @@ class HygonFP8MegaMoEWorkspace:
                 combine_width,
                 key[2],
                 self._ring_slots,
+                key[3],
             )
 
             prep = _COMPILED_PREP_CACHE.get(prep_cache_key)
@@ -1396,16 +1629,19 @@ class HygonFP8MegaMoEWorkspace:
                             *args_main,
                             grid=main_grid,
                             num_warps=4,
+                            waves_per_eu=2,
                             num_stages=1,
                             launch_cooperative_grid=False,
                             kpack=2,
                             sched_latency="mmac5-ds10",
+                            sanitize_overflow=False,
                             **main_params,
                         )
                         if hasattr(main, "result"):
                             main = main.result()
                         _COMPILED_MAIN_CACHE[main_cache_key] = main
                         _COMPILE_COUNTS["main"] += 1
+
             prep_param_tuple = tuple(
                 prep_params[name] for name in prep_kernel.arg_names[len(args_prep) :]
             )
@@ -1418,7 +1654,7 @@ class HygonFP8MegaMoEWorkspace:
                     prep, prep_grid, args_prep[4:], prep_param_tuple
                 ),
                 _pack_compiled_launcher(
-                    main, main_grid, args_main[4:], main_param_tuple
+                    main, main_grid, args_main[5:], main_param_tuple
                 ),
             )
         except Exception as exc:
@@ -1427,16 +1663,13 @@ class HygonFP8MegaMoEWorkspace:
         dist.all_gather_object(errors, local_error, group=group)
         if any(error is not None for error in errors):
             raise RuntimeError(f"persistent warmup failed: {errors}")
-        for cached in tuple(getattr(self, "_dynamic_launchers", {})):
-            if isinstance(cached, tuple) and cached and cached[0] == key:
-                del self._dynamic_launchers[cached]
         self._persistent_launchers[key] = (
             launchers,
             (
                 prep,
                 main,
                 args_prep[4:],
-                args_main[4:],
+                args_main[5:],
                 prep_kernel,
                 prep_params,
                 main_params,
@@ -1455,7 +1688,9 @@ class HygonFP8MegaMoEWorkspace:
             base_main_p,
         ) = meta
         max_blocks_cur = (
-            (_WORLD * actual_tokens * _TOP_K) // self._block_m + _LOCAL_EXPERTS
+            (_WORLD * actual_tokens * _TOP_K) // self._block_m
+            + _LOCAL_EXPERTS
+            + triton.cdiv(actual_tokens, self._block_m)
         )
         p_params = dict(base_prep_p)
         p_params["ROWS"] = actual_tokens
@@ -1464,7 +1699,10 @@ class HygonFP8MegaMoEWorkspace:
             words_cur = triton.cdiv(actual_tokens * _TOP_K, 32)
             prep_grid = (actual_tokens + triton.cdiv(_EXPERTS, 16) * words_cur, 1, 1)
         else:
-            prep_grid = (actual_tokens + triton.cdiv(actual_tokens * _TOP_K, 128), 1, 1)
+            p_params["SH_BASE_CLR"] = (
+                _WORLD * actual_tokens * _TOP_K
+            ) // self._block_m + _LOCAL_EXPERTS
+            prep_grid = (actual_tokens + triton.cdiv(actual_tokens * _TOP_K, 256), 1, 1)
         m_params = dict(base_main_p)
         m_params["TOKENS"] = actual_tokens
         prep_param_tuple = tuple(
@@ -1472,7 +1710,7 @@ class HygonFP8MegaMoEWorkspace:
         )
         main_param_tuple = tuple(
             m_params[name]
-            for name in _persistent_fp8_megamoe.arg_names[len(main_base_args) + 4 :]
+            for name in _persistent_fp8_megamoe.arg_names[len(main_base_args) + 5 :]
         )
         main_grid = (self._persistent_sync.ncta, 1, 1)
         return (
@@ -1571,9 +1809,7 @@ def _validate_call(
         raise NotImplementedError("gfx938 FP8 MegaMoE specializes SwiGLU clamp at 10")
     if not isfinite(output_scale):
         raise ValueError("output_scale must be finite")
-    return _validate_packed_weights(
-        weights, workspace._prepared_weights_class, device
-    )._storage
+    return _validate_packed_weights(weights, workspace._prepared_weights_class, device)
 
 
 def _is_gfx938(device=None) -> bool:
@@ -1619,15 +1855,27 @@ def megamoe_fp8(
     workspaces sharing one ``HygonFP8MegaMoELocalScratchPool``) must not be
     invoked concurrently across streams.
 
+    Collective shape contract (EP8 equal-row requirement):
+        Every rank in the EP8 group must pass the **exact same** ``hidden.shape[0]``
+        (``1 <= T <= workspace.tokens``) on each call, even when reusing a larger
+        regime-capacity ``workspace`` (``CAP_TOKENS``). Serving adapters with uneven
+        or empty DP ranks must pad to the collective ``max_tokens`` with
+        ``topk_ids = -1`` before invoking ``megamoe_fp8`` (matching native
+        ``deepgemm.mega.fp8_mega_moe``).
+
     Numerical contract for ``output_scale``:
-        ``megamoe_fp8(..., output_scale=s)`` fuses post-combine scaling to avoid an
-        extra ``y.mul_(s)`` kernel launch and is bitwise equivalent to
-        ``megamoe_fp8(..., output_scale=1.0).mul_(s)`` (the FP32 route accumulation
-        is rounded to BF16 before multiplying by ``output_scale`` and writing BF16,
-        matching installed ``deepgemm.mega.fp8_mega_moe`` + ``y.mul_(routed_scaling_factor)``).
-        Callers that require SM90/SM100-style single FP32 rounding
-        (``bf16(acc_fp32 * s)``) should pre-multiply ``routed_scaling_factor`` into
-        FP32 ``topk_weights`` and pass ``output_scale=1.0``.
+        - Routed-only (``weights.has_shared == False``): ``megamoe_fp8(..., output_scale=s)``
+          is bitwise equivalent to ``megamoe_fp8(..., output_scale=1.0).mul_(s)``
+          (FP32 route accumulation rounded to BF16 before multiplying by ``s``).
+        - Fused shared expert (``weights.has_shared == True``): ``output_scale``
+          scales **only the routed experts**, matching DeepSeek-V4.1-Flash / SGLang
+          ``routed_scaling_factor`` semantics:
+          ``BF16(BF16(BF16(routed_fp32) * output_scale) + BF16(shared_fp32))`` (with ``shared``
+          added unscaled, so all-masked ``topk_ids=-1`` with ``output_scale=0`` still
+          returns the shared-expert output).
+        Callers that require single FP32 rounding before BF16 should pre-multiply
+        ``routed_scaling_factor`` into FP32 ``topk_weights`` and pass
+        ``output_scale=1.0``.
     """
     if not (
         isinstance(workspace, HygonFP8MegaMoEWorkspace) and workspace._device_is_gfx938
@@ -1665,8 +1913,13 @@ def _prepare_hidden(
     route_weights,
     epoch,
     status,
+    a1,
+    a1_scale,
     HAS_PLACEMENT: tl.constexpr,
     ADVANCE_EPOCH: tl.constexpr,
+    M: tl.constexpr,
+    RING_SLOTS: tl.constexpr,
+    HAS_SHARED: tl.constexpr,
 ):
     hidden_size: tl.constexpr = 5120
     experts: tl.constexpr = 384
@@ -1690,6 +1943,17 @@ def _prepare_hidden(
     q = tl.minimum(448.0, tl.maximum(-448.0, x * inverse)).to(tl.float8e4nv)
     tl.store(quantized + row * hidden_size + columns, q, columns < hidden_size)
     tl.store(scales + row, scale)
+    if HAS_SHARED:
+        sh_slot = RING_SLOTS + row // M
+        sh_local = row % M
+        a1_off = (
+            sh_slot * M * hidden_size
+            + (columns // 128) * (M * 128)
+            + sh_local * 128
+            + (columns % 128)
+        )
+        tl.store(a1 + a1_off, q, columns < hidden_size)
+        tl.store(a1_scale + sh_slot * M + sh_local, scale)
 
     slots = tl.arange(0, 8)
     offsets = row * top_k + slots
@@ -1740,8 +2004,8 @@ def _cta_atomic_load_gpu(ptr):
 
 
 @triton.jit(
-    do_not_specialize=["ROWS", "CAP_TOKENS", "MAX_BLOCKS"],
-    do_not_specialize_on_alignment=["ROWS", "CAP_TOKENS", "MAX_BLOCKS"],
+    do_not_specialize=["ROWS", "CAP_TOKENS", "MAX_BLOCKS", "SH_BASE_CLR"],
+    do_not_specialize_on_alignment=["ROWS", "CAP_TOKENS", "MAX_BLOCKS", "SH_BASE_CLR"],
 )
 def _prepare_routed_dispatch(
     hidden,
@@ -1755,6 +2019,8 @@ def _prepare_routed_dispatch(
     route_weights,
     epoch,
     status,
+    a1,
+    a1_scale,
     send_counts,
     inbox_peers,
     completion,
@@ -1764,6 +2030,7 @@ def _prepare_routed_dispatch(
     ring_retired,
     w1_mask,
     w2_block_done,
+    w1_piece_mask,
     HAS_PLACEMENT: tl.constexpr,
     ADVANCE_EPOCH: tl.constexpr,
     ROWS,
@@ -1771,6 +2038,11 @@ def _prepare_routed_dispatch(
     PE: tl.constexpr,
     MAX_BLOCKS,
     RING_SLOTS: tl.constexpr,
+    M: tl.constexpr,
+    HAS_SHARED: tl.constexpr,
+    SHARE_PROJECTION: tl.constexpr,
+    GROUPS: tl.constexpr,
+    SH_BASE_CLR,
 ):
     pid = tl.program_id(0)
     prev_epoch = tl.load(epoch)
@@ -1790,12 +2062,17 @@ def _prepare_routed_dispatch(
             route_weights,
             epoch,
             status,
+            a1,
+            a1_scale,
             HAS_PLACEMENT,
             False,
+            M,
+            RING_SLOTS,
+            HAS_SHARED,
         )
     else:
         if not bad_epoch:
-            slot = (pid - ROWS) * 128 + tl.arange(0, 128)
+            slot = (pid - ROWS) * 256 + tl.arange(0, 256)
             active = slot < ROWS * 6
             expert = tl.load(topk_ids + slot, active, -1)
             mix = tl.load(topk_weights + slot, active, 0.0)
@@ -1824,6 +2101,14 @@ def _prepare_routed_dispatch(
         slots = tl.arange(0, RING_SLOTS)
         tl.store(ring_ready + slots, 0)
         tl.store(ring_retired + slots, 0)
+        if HAS_SHARED and SHARE_PROJECTION:
+            sh_blks_clr = (ROWS + M - 1) // M
+            sh_m_off = tl.arange(0, 128)
+            tl.store(
+                w1_piece_mask + SH_BASE_CLR * GROUPS + sh_m_off,
+                0,
+                sh_m_off < sh_blks_clr * GROUPS,
+            )
     grid = tl.num_programs(0)
     for base in range(pid * 256, MAX_BLOCKS, grid * 256):
         off = base + tl.arange(0, 256)
@@ -1835,6 +2120,9 @@ def _prepare_routed_dispatch(
     tl.debug_barrier()
     chunk = pid // 16
     size = tl.minimum(16, grid - chunk * 16)
+    # Keep scope="sys" on the completion tree: on gfx938 FlagTree lowers gpu and
+    # sys acq_rel atomics to identical AMDGCN ISA (0 instruction cost), while sys
+    # conservatively preserves cross-device release ordering before flags + PE.
     arrived = tl.atomic_add(completion + 1 + chunk, 1, sem="acq_rel", scope="sys")
     tl.debug_barrier()
     final_in_chunk = arrived == size - 1
@@ -1878,6 +2166,8 @@ def _prepare_bitmap_dispatch(
     route_weights,
     epoch,
     status,
+    a1,
+    a1_scale,
     masks,
     completion,
     flag_table,
@@ -1895,6 +2185,8 @@ def _prepare_bitmap_dispatch(
     ROWS,
     CAP_TOKENS,
     TILE_E: tl.constexpr,
+    M: tl.constexpr,
+    HAS_SHARED: tl.constexpr,
 ):
     pid = tl.program_id(0)
     prev_epoch = tl.load(epoch)
@@ -1914,8 +2206,13 @@ def _prepare_bitmap_dispatch(
             route_weights,
             epoch,
             status,
+            a1,
+            a1_scale,
             HAS_PLACEMENT,
             False,
+            M,
+            RING_SLOTS,
+            HAS_SHARED,
         )
     else:
         if not bad_epoch:
@@ -1957,6 +2254,9 @@ def _prepare_bitmap_dispatch(
     tl.debug_barrier()
     chunk = pid // 16
     size = tl.minimum(16, grid - chunk * 16)
+    # Keep scope="sys" on the completion tree: on gfx938 FlagTree lowers gpu and
+    # sys acq_rel atomics to identical AMDGCN ISA (0 instruction cost), while sys
+    # conservatively preserves cross-device release ordering before flags + PE.
     arrived = tl.atomic_add(completion + 1 + chunk, 1, sem="acq_rel", scope="sys")
     tl.debug_barrier()
     final_in_chunk = arrived == size - 1
@@ -2038,10 +2338,15 @@ def prepare_hidden(
         route_weights,
         device_epoch if device_epoch is not None else topk_ids,
         sync_status if sync_status is not None else topk_ids,
+        quantized,
+        scales,
     )
     options = dict(
         HAS_PLACEMENT=placement is not None,
         ADVANCE_EPOCH=device_epoch is not None,
+        M=16,
+        RING_SLOTS=128,
+        HAS_SHARED=False,
         num_warps=4,
     )
     with _disable_hcu_buffer_ops():
@@ -2099,13 +2404,14 @@ def _arrival_combine_1d(
     mixing,
     output,
     TOKENS,
-    CAP_TOKENS,
+    ARRIVED_STRIDE,
     H: tl.constexpr,
     TOP: tl.constexpr,
     EXPERTS: tl.constexpr,
     N: tl.constexpr,
     OUTPUT_SCALE: tl.constexpr,
     WHOLE_TOKEN: tl.constexpr = False,
+    HAS_SHARED: tl.constexpr = False,
 ):
     tl.static_assert(TOP == 6 and H % N == 0)
     tiles: tl.constexpr = H // N
@@ -2135,10 +2441,11 @@ def _arrival_combine_1d(
                     + l3.to(tl.int32)
                     + l4.to(tl.int32)
                     + l5.to(tl.int32)
+                    + (1 if HAS_SHARED else 0)
                 )
                 ok_row = tl.full((), True, tl.int1)
                 if expected > 0:
-                    arr_ptr = local_token_arrived + cur_parity * CAP_TOKENS + row
+                    arr_ptr = local_token_arrived + cur_parity * ARRIVED_STRIDE + row
                     seen = tl.full((), 0, tl.int32)
                     spins = 0
                     while (seen < expected) & (spins < LIMIT):
@@ -2173,6 +2480,15 @@ def _arrival_combine_1d(
                         )
                         if OUTPUT_SCALE != 1.0:
                             acc = acc.to(tl.bfloat16).to(tl.float32) * OUTPUT_SCALE
+                        if HAS_SHARED:
+                            sh_v = tl.load(
+                                partials + (TOKENS * TOP + row) * H + cols,
+                                cols < H,
+                                0.0,
+                            )
+                            acc = acc.to(tl.bfloat16).to(tl.float32) + sh_v.to(
+                                tl.float32
+                            )
                         tl.store(output + row * H + cols, acc, cols < H)
                 else:
                     for tile in tl.static_range(tiles):
@@ -2207,10 +2523,11 @@ def _arrival_combine_1d(
                     + l3.to(tl.int32)
                     + l4.to(tl.int32)
                     + l5.to(tl.int32)
+                    + (1 if HAS_SHARED else 0)
                 )
                 ok_row = tl.full((), True, tl.int1)
                 if expected > 0:
-                    arr_ptr = local_token_arrived + cur_parity * CAP_TOKENS + row
+                    arr_ptr = local_token_arrived + cur_parity * ARRIVED_STRIDE + row
                     seen = tl.full((), 0, tl.int32)
                     spins = 0
                     while (seen < expected) & (spins < LIMIT):
@@ -2246,6 +2563,11 @@ def _arrival_combine_1d(
                         # Bitwise equivalent to megamoe_fp8(..., output_scale=1.0).mul_(output_scale):
                         # round FP32 accumulation to BF16 before multiplying by output_scale.
                         acc = acc.to(tl.bfloat16).to(tl.float32) * OUTPUT_SCALE
+                    if HAS_SHARED:
+                        sh_v = tl.load(
+                            partials + (TOKENS * TOP + row) * H + cols, cols < H, 0.0
+                        )
+                        acc = acc.to(tl.bfloat16).to(tl.float32) + sh_v.to(tl.float32)
                     tl.store(output + row * H + cols, acc, cols < H)
                 else:
                     tl.store(output + row * H + cols, float("nan"), cols < H)
@@ -2293,6 +2615,15 @@ def _role_wait(ready, epoch, status, LIMIT: tl.constexpr):
     spins = 0
     while (observed < epoch) & (spins < LIMIT):
         observed = _cta_atomic_load_gpu(ready)
+        if observed < epoch:
+            tl.inline_asm_elementwise(
+                "s_sleep 2\ns_mov_b32 $0, 0",
+                "=s",
+                [],
+                dtype=tl.int32,
+                is_pure=False,
+                pack=1,
+            )
         spins += 1
     ok = observed == epoch
     if not ok:
@@ -2425,11 +2756,14 @@ def _role_w1_panel(
     a1_scale,
     w,
     scale,
+    shared_base,
     H: tl.constexpr,
     I: tl.constexpr,
     M: tl.constexpr,
     N: tl.constexpr,
     K: tl.constexpr,
+    E_ROUTED: tl.constexpr = 48,
+    HAS_SHARED: tl.constexpr = False,
 ):
     tiles: tl.constexpr = I // N
     row_offsets = tl.arange(0, M)
@@ -2437,7 +2771,15 @@ def _role_w1_panel(
     cols = panel_id * N + tl.arange(0, N)
     kk = tl.arange(0, K)
     width: tl.constexpr = 2 * N * H
-    panel = w + (expert.to(tl.int64) * tiles + panel_id) * width
+    if HAS_SHARED:
+        is_sh = expert == E_ROUTED
+        r_off = (expert.to(tl.int64) * tiles + panel_id.to(tl.int64)) * width
+        sh_off = (
+            shared_base.to(tl.int64) - w.to(tl.int64) + panel_id.to(tl.int64) * width
+        )
+        panel = w + tl.multiple_of(tl.where(is_sh, sh_off, r_off), 16)
+    else:
+        panel = w + (expert.to(tl.int64) * tiles + panel_id) * width
     gate = tl.full((M, N), 0.0, tl.float32)
     up = tl.full((M, N), 0.0, tl.float32)
     SLAB: tl.constexpr = 128
@@ -2459,8 +2801,15 @@ def _role_w1_panel(
             gate = tl.dot(x, gate_weight, gate)
             up = tl.dot(x, up_weight, up)
     xs = tl.load(a1_scale + input_rows)
-    ws_gate = tl.load(scale + expert * (2 * I) + cols)
-    ws_up = tl.load(scale + expert * (2 * I) + I + cols)
+    if HAS_SHARED:
+        r_soff = expert.to(tl.int64) * (2 * I)
+        sh_soff = (shared_base.to(tl.int64) + 35389440 - scale.to(tl.int64)) >> 2
+        s_row = scale + tl.multiple_of(tl.where(is_sh, sh_soff, r_soff), 4)
+        ws_gate = tl.load(s_row + cols)
+        ws_up = tl.load(s_row + I + cols)
+    else:
+        ws_gate = tl.load(scale + expert * (2 * I) + cols)
+        ws_up = tl.load(scale + expert * (2 * I) + I + cols)
     gate = tl.minimum(gate * xs[:, None] * ws_gate[None, :], 10.0)
     up = tl.minimum(10.0, tl.maximum(-10.0, up * xs[:, None] * ws_up[None, :]))
     # Fast-math SwiGLU epilogue: form numerator before reciprocal multiply.
@@ -2498,6 +2847,7 @@ def _persistent_fp8_megamoe(
     s1,
     w2,
     s2,
+    shared_base,
     peer_a,
     peer_s,
     peer_partial,
@@ -2524,7 +2874,6 @@ def _persistent_fp8_megamoe(
     count_peers,
     received,
     inbox,
-    inbox_peers,
     input_ready,
     q2_ready,
     ring_ready,
@@ -2559,6 +2908,7 @@ def _persistent_fp8_megamoe(
     OUTPUT_SCALE: tl.constexpr,
     RING_SLOTS: tl.constexpr,
     COMBINE_WIDTH: tl.constexpr = 512,
+    HAS_SHARED: tl.constexpr = False,
 ):
     GATHER_ROWS: tl.constexpr = 8 if GROUP == 128 else 16
     DISPATCH: tl.constexpr = 8
@@ -2569,7 +2919,9 @@ def _persistent_fp8_megamoe(
     SHARE_PROJECTION: tl.constexpr = GROUP == 384
     PIECES: tl.constexpr = PARTS if SHARE_PROJECTION else 1
     JOBS: tl.constexpr = GROUPS * PIECES
-    EARLY_W2: tl.constexpr = 112 if GROUP == 384 else 64
+    EARLY_W2: tl.constexpr = (
+        (80 if GROUP == 384 else 64) if HAS_SHARED else (112 if GROUP == 384 else 64)
+    )
     FULL: tl.constexpr = (1 << GROUPS) - 1
     ROUTE_SHIFT: tl.constexpr = _ROUTE_SLOT_SHIFT_TL
     ROUTE_MASK: tl.constexpr = _ROUTE_SLOT_MASK_TL
@@ -2588,7 +2940,17 @@ def _persistent_fp8_megamoe(
     cur_parity = epoch & 1
     prev_parity = cur_parity ^ 1
     local_token_arrived = _peer_i32_ptr(token_arrived_peers, PE)
-    if role_id == 0:
+    pre_p0_sh: tl.constexpr = HAS_SHARED
+    if pre_p0_sh:
+        _pre_disp = (role_id < 2 * DISPATCH) & ((role_id & 1) == 0)
+        _pre_ew2 = (EARLY_W2 > 0) & (role_id >= NCTA - EARLY_W2)
+        p1_synced = _pre_disp | _pre_ew2
+        ok = tl.full((), True, tl.int1)
+    else:
+        p1_synced = True
+    if pre_p0_sh and (not p1_synced):
+        pass
+    elif role_id == 0:
         local_flags = _peer_i32_ptr(peer_flags, PE)
         peers = tl.arange(0, WORLD_POW2)
         live = peers < WORLD
@@ -2687,12 +3049,13 @@ def _persistent_fp8_megamoe(
         ok = decision == epoch
         if not ok:
             tl.atomic_xchg(status, 1, sem="release", scope="sys")
-    tl.debug_barrier()
-    if not ok:
-        _fill_output_nan(output, TOKENS, H, 512)
-        return
+    if (not pre_p0_sh) or p1_synced:
+        tl.debug_barrier()
+        if not ok:
+            _fill_output_nan(output, TOKENS, H, 512)
+            return
 
-    if COMPACT:
+    if COMPACT and ((not pre_p0_sh) or p1_synced):
         # Dynamic work-stealing route bitmap unpack: even 1 resident CTA finishes all E experts.
         words = (RANK_SLOTS + 31) // 32
         cap_words = (CAP_TOKENS * TOP + 31) // 32
@@ -2759,7 +3122,10 @@ def _persistent_fp8_megamoe(
             _fill_output_nan(output, TOKENS, H, 512)
             return
 
-    blocks = tl.load(ends + E - 1)
+    if pre_p0_sh:
+        blocks = tl.load(ends + E - 1, mask=p1_synced, other=0)
+    else:
+        blocks = tl.load(ends + E - 1)
     running = tl.full((), True, tl.int1)
     # Interleave Dispatch Producers (even role_ids < 2*DISPATCH) with W1 Consumers
     # so any >=2 resident CTAs guarantee simultaneous Producer + Consumer progress.
@@ -2822,51 +3188,123 @@ def _persistent_fp8_megamoe(
                         ring_ready + slot, generation, sem="release", scope="gpu"
                     )
 
+    sh_base = (WORLD * RANK_SLOTS) // M + E
+    sh_blocks = (TOKENS + M - 1) // M if HAS_SHARED else 0
+
     if not is_early_w2:
         # Producers join the W1 work-stealing queue after publishing their last input block.
-        # Single atomic inside the loop avoids LLVM TailMerging irreducible CFG (%irr.guard).
+        # Expert #48 (shared) runs FIRST with zero ring_ready wait using a1[RING_SLOTS + sh_b],
+        # sharing the exact unmodified _role_w1_panel / _gate_up_dot MFMA loop (zero spill).
         w1_experts = tl.arange(0, EPAD)
-        w1_ends = tl.load(ends + w1_experts, w1_experts < E, 0)
+        if pre_p0_sh:
+            w1_ends = tl.load(ends + w1_experts, (w1_experts < E) & p1_synced, 0)
+        else:
+            w1_ends = tl.load(ends + w1_experts, w1_experts < E, 0)
+        sh_w1_tasks = sh_blocks * JOBS
+        total_w1_tasks = sh_w1_tasks + blocks * JOBS
         task = tl.full((), 0, tl.int32)
         w1_more = tl.full((), True, tl.int1)
         while w1_more & running:
             task = _cta_atomic_add(tickets + 1, 1)
-            w1_more = task < blocks * JOBS
+            if pre_p0_sh:
+                if (not p1_synced) and (task >= sh_w1_tasks):
+                    d0 = _cta_atomic_load_sys(rank_released)
+                    sp0 = 0
+                    while (tl.abs(d0) < epoch) & (sp0 < 4 * LIMIT):
+                        tl.inline_asm_elementwise(
+                            "s_sleep 2\ns_mov_b32 $0, 0",
+                            "=s",
+                            [],
+                            dtype=tl.int32,
+                            is_pure=False,
+                            pack=1,
+                        )
+                        d0 = _cta_atomic_load_sys(rank_released)
+                        sp0 += 1
+                    if tl.abs(d0) < epoch:
+                        d0 = _publish_epoch(rank_released, epoch, -epoch)
+                    if d0 != epoch:
+                        tl.atomic_xchg(status, 1, sem="release", scope="sys")
+                        running = tl.full((), False, tl.int1)
+                    if COMPACT and running:
+                        d1 = _cta_atomic_load_sys(released + 3)
+                        sp1 = 0
+                        while (tl.abs(d1) < epoch) & (sp1 < LIMIT):
+                            tl.inline_asm_elementwise(
+                                "s_sleep 2\ns_mov_b32 $0, 0",
+                                "=s",
+                                [],
+                                dtype=tl.int32,
+                                is_pure=False,
+                                pack=1,
+                            )
+                            d1 = _cta_atomic_load_sys(released + 3)
+                            sp1 += 1
+                        if tl.abs(d1) < epoch:
+                            d1 = _publish_epoch(released + 3, epoch, -epoch)
+                        if d1 != epoch:
+                            tl.atomic_xchg(status, 1, sem="release", scope="sys")
+                            running = tl.full((), False, tl.int1)
+                    tl.debug_barrier()
+                    if running:
+                        blocks = tl.load(ends + E - 1)
+                        w1_ends = tl.load(ends + w1_experts, w1_experts < E, 0)
+                        total_w1_tasks = sh_w1_tasks + blocks * JOBS
+                        p1_synced = tl.full((), True, tl.int1)
+            w1_more = running & (task < total_w1_tasks)
             if w1_more:
-                block, group = task // JOBS, task % JOBS
-                # Pair only adjacent blocks of one expert in the same ring generation.
-                # The two CTAs reading a group's weights consume different M tiles.
-                tl.static_assert(RING_SLOTS % 2 == 0)
-                expert = tl.sum(((block >= w1_ends) & (w1_experts < E)).to(tl.int32), 0)
-                first = tl.load(ends + expert - 1, expert > 0, 0)
-                end = tl.load(ends + expert)
-                window = block // RING_SLOTS * RING_SLOTS
-                start = tl.maximum(first, window)
-                stop = tl.minimum(end, window + RING_SLOTS)
-                offset = task - start * JOBS
-                extent = stop - start
-                if extent == 2:
-                    block = start + (offset & 1)
-                    group = offset >> 1
-                elif extent > 2:
-                    c_id = offset // (8 * JOBS)
-                    c_base = start + c_id * 8
-                    c_len = tl.minimum(8, stop - c_base)
-                    c_off = offset - c_id * (8 * JOBS)
-                    block = c_base + c_off % c_len
+                is_sh_w1 = HAS_SHARED and (task < sh_w1_tasks)
+                if is_sh_w1:
+                    c_id = task // (4 * JOBS)
+                    c_base = c_id * 4
+                    c_len = tl.minimum(4, sh_blocks - c_base)
+                    c_off = task - c_id * (4 * JOBS)
+                    sh_b = c_base + c_off % c_len
                     group = c_off // c_len
-                piece = group % PIECES
-                group = group // PIECES
-                slot = block % RING_SLOTS
-                generation = block // RING_SLOTS + 1
-                if M == 16 and COMPACT:
-                    running = _role_wait(input_ready + block, epoch, status, LIMIT)
+                    piece = group % PIECES
+                    group = group // PIECES
+                    block = sh_base + sh_b
+                    slot = RING_SLOTS + sh_b
+                    generation = tl.full((), 0, tl.int32)
+                    expert = tl.full((), E, tl.int32)
+                    valid_limit = TOKENS - sh_b * M
                 else:
-                    running = _role_wait(ring_ready + slot, generation, status, LIMIT)
-                if running:
-                    valid = (block - first) * M + tl.arange(0, M) < tl.load(
-                        counts + expert
+                    r_task = task - sh_w1_tasks
+                    block, group = r_task // JOBS, r_task % JOBS
+                    tl.static_assert(RING_SLOTS % 2 == 0)
+                    expert = tl.sum(
+                        ((block >= w1_ends) & (w1_experts < E)).to(tl.int32), 0
                     )
+                    first = tl.load(ends + expert - 1, expert > 0, 0)
+                    end = tl.load(ends + expert)
+                    window = block // RING_SLOTS * RING_SLOTS
+                    start = tl.maximum(first, window)
+                    stop = tl.minimum(end, window + RING_SLOTS)
+                    offset = r_task - start * JOBS
+                    extent = stop - start
+                    if extent == 2:
+                        block = start + (offset & 1)
+                        group = offset >> 1
+                    elif extent > 2:
+                        c_id = offset // (8 * JOBS)
+                        c_base = start + c_id * 8
+                        c_len = tl.minimum(8, stop - c_base)
+                        c_off = offset - c_id * (8 * JOBS)
+                        block = c_base + c_off % c_len
+                        group = c_off // c_len
+                    piece = group % PIECES
+                    group = group // PIECES
+                    slot = block % RING_SLOTS
+                    generation = block // RING_SLOTS + 1
+                    if M == 16 and COMPACT:
+                        running = _role_wait(input_ready + block, epoch, status, LIMIT)
+                    else:
+                        running = _role_wait(
+                            ring_ready + slot, generation, status, LIMIT
+                        )
+                    valid_limit = tl.load(counts + expert) - (block - first) * M
+                if running:
+                    valid = tl.arange(0, M) < valid_limit
                     group_ready = tl.full((), True, tl.int1)
                     if SHARE_PROJECTION:
                         tl.static_assert(PIECES == PARTS)
@@ -2879,11 +3317,14 @@ def _persistent_fp8_megamoe(
                             a1_scale,
                             w1,
                             s1,
+                            shared_base,
                             H,
                             I,
                             M,
                             128,
                             W1K,
+                            E_ROUTED=E,
+                            HAS_SHARED=HAS_SHARED,
                         )
                         rows = block * M + tl.arange(0, M)
                         slot_rows = slot * M + tl.arange(0, M)
@@ -2993,11 +3434,14 @@ def _persistent_fp8_megamoe(
                             a1_scale,
                             w1,
                             s1,
+                            shared_base,
                             H,
                             I,
                             M,
                             128,
                             W1K,
+                            E_ROUTED=E,
+                            HAS_SHARED=HAS_SHARED,
                         )
                         peak = tl.where(valid, tl.maximum(peak, 1.0e-4), 1.0e-4)
                         rows = block * M + tl.arange(0, M)
@@ -3028,19 +3472,20 @@ def _persistent_fp8_megamoe(
                         if consumed & bit:
                             tl.atomic_or(status, 4, sem="acq_rel", scope="sys")
                         if ((consumed | bit) == FULL) & ((consumed & bit) == 0):
-                            if M == 16 and COMPACT:
+                            if not is_sh_w1:
+                                if M == 16 and COMPACT:
+                                    tl.atomic_xchg(
+                                        block_retired + block,
+                                        epoch,
+                                        sem="release",
+                                        scope="gpu",
+                                    )
                                 tl.atomic_xchg(
-                                    block_retired + block,
-                                    epoch,
+                                    ring_retired + slot,
+                                    generation,
                                     sem="release",
                                     scope="gpu",
                                 )
-                            tl.atomic_xchg(
-                                ring_retired + slot,
-                                generation,
-                                sem="release",
-                                scope="gpu",
-                            )
                             if not (GROUP == 128 and M == 16):
                                 rr = block * M + tl.arange(0, M)
                                 gg = tl.arange(0, triton.next_power_of_2(GROUPS))
@@ -3081,32 +3526,55 @@ def _persistent_fp8_megamoe(
     panels: tl.constexpr = H // W2N
     expert_lanes = tl.arange(0, EPAD)
     expert_ends = tl.load(ends + expert_lanes, expert_lanes < E, 0)
+    sh_w2_jobs = sh_blocks * panels
+    total_w2_jobs = sh_w2_jobs + blocks * panels
     job = tl.full((), 0, tl.int32)
     w2_more = tl.full((), True, tl.int1)
     while w2_more & running:
         job = _cta_atomic_add(tickets, 1)
-        w2_more = job < blocks * panels
+        w2_more = job < total_w2_jobs
         if w2_more:
-            block, panel = job // panels, job % panels
-            # Adjacent tickets reuse the same weight panel on consecutive M blocks.
-            expert = tl.sum(
-                ((block >= expert_ends) & (expert_lanes < E)).to(tl.int32), 0
-            )
-            first = tl.load(ends + expert - 1, expert > 0, 0)
-            block_count = tl.load(ends + expert) - first
-            ticket_in_expert = job - first * panels
-            if block_count == 1:
-                block, panel = first, ticket_in_expert
-            elif block_count == 2:
-                block = first + (ticket_in_expert & 1)
-                panel = ticket_in_expert >> 1
+            is_sh_w2 = HAS_SHARED and (job < sh_w2_jobs)
+            if is_sh_w2:
+                if sh_blocks == 1:
+                    sh_b, panel = tl.full((), 0, tl.int32), job
+                elif sh_blocks == 2:
+                    sh_b = job & 1
+                    panel = job >> 1
+                else:
+                    c_id = job // (8 * panels)
+                    c_base = c_id * 8
+                    c_len = tl.minimum(8, sh_blocks - c_base)
+                    c_off = job - c_id * (8 * panels)
+                    sh_b = c_base + c_off % c_len
+                    panel = c_off // c_len
+                block = sh_base + sh_b
+                expert = tl.full((), E, tl.int32)
+                local_begin = sh_b * M
+                live_rows = TOKENS - local_begin
             else:
-                c_id = ticket_in_expert // (8 * panels)
-                c_base = first + c_id * 8
-                c_len = tl.minimum(8, first + block_count - c_base)
-                c_off = ticket_in_expert - c_id * (8 * panels)
-                block = c_base + c_off % c_len
-                panel = c_off // c_len
+                r_job = job - sh_w2_jobs
+                block, panel = r_job // panels, r_job % panels
+                expert = tl.sum(
+                    ((block >= expert_ends) & (expert_lanes < E)).to(tl.int32), 0
+                )
+                first = tl.load(ends + expert - 1, expert > 0, 0)
+                block_count = tl.load(ends + expert) - first
+                ticket_in_expert = r_job - first * panels
+                if block_count == 1:
+                    block, panel = first, ticket_in_expert
+                elif block_count == 2:
+                    block = first + (ticket_in_expert & 1)
+                    panel = ticket_in_expert >> 1
+                else:
+                    c_id = ticket_in_expert // (8 * panels)
+                    c_base = first + c_id * 8
+                    c_len = tl.minimum(8, first + block_count - c_base)
+                    c_off = ticket_in_expert - c_id * (8 * panels)
+                    block = c_base + c_off % c_len
+                    panel = c_off // c_len
+                local_begin = (block - first) * M
+                live_rows = tl.load(counts + expert) - local_begin
             if M == 16 and COMPACT:
                 running = _acquire_route_groups(
                     w1_piece_mask, block, epoch, status, LIMIT
@@ -3114,8 +3582,6 @@ def _persistent_fp8_megamoe(
             else:
                 running = _role_wait(q2_ready + block, epoch, status, LIMIT)
             if running:
-                local_begin = (block - first) * M
-                live_rows = tl.load(counts + expert) - local_begin
                 if live_rows <= 32:
                     _w2_return_tile(
                         expert,
@@ -3129,6 +3595,7 @@ def _persistent_fp8_megamoe(
                         peaks,
                         w2,
                         s2,
+                        shared_base,
                         peer_partial,
                         RANK_SLOTS,
                         H,
@@ -3138,6 +3605,9 @@ def _persistent_fp8_megamoe(
                         W2N,
                         W2K,
                         8 if GROUP == 384 else 4,
+                        PE=PE,
+                        E_ROUTED=E,
+                        HAS_SHARED=HAS_SHARED,
                     )
                 else:
                     _w2_return_tile(
@@ -3152,6 +3622,7 @@ def _persistent_fp8_megamoe(
                         peaks,
                         w2,
                         s2,
+                        shared_base,
                         peer_partial,
                         RANK_SLOTS,
                         H,
@@ -3161,44 +3632,63 @@ def _persistent_fp8_megamoe(
                         W2N,
                         W2K,
                         8 if GROUP == 384 else 4,
+                        PE=PE,
+                        E_ROUTED=E,
+                        HAS_SHARED=HAS_SHARED,
                     )
-                # Drain any pending inline-ASM global_store_dwordx4 remote partial writes
-                # on every warp BEFORE the CTA barrier and block completion counter.
                 tl.inline_asm_elementwise(
-                    "s_waitcnt vmcnt(0)\nv_mov_b32 $0, 0",
-                    "=v,~{memory}",
+                    "s_waitcnt vmcnt(0)\ns_mov_b32 $0, 0",
+                    "=s,~{memory}",
                     [],
                     dtype=tl.int32,
                     is_pure=False,
                     pack=1,
                 )
                 tl.debug_barrier()
+                # Keep scope="sys" on w2_block_done and local_token_arrived:
+                # gfx938 emits identical ISA for gpu vs sys here (0 cost), while
+                # w2_block_done bridges cross-CTA remote partial stores and
+                # local_token_arrived is concurrently incremented by remote
+                # scope="sys" routed arrivals on the exact same memory address.
                 done_panels = tl.atomic_add(
                     w2_block_done + block, 1, sem="acq_rel", scope="sys"
                 )
                 tl.debug_barrier()
                 if done_panels == panels - 1:
-                    # Last panel for this M-block has acquired all panels' remote partial
-                    # writes. Atomically increment per-token arrival count on each source rank.
                     sig_lane = tl.arange(0, M)
                     sig_valid = sig_lane < live_rows
-                    sig_route = tl.load(
-                        routes + expert * (WORLD * RANK_SLOTS) + local_begin + sig_lane,
-                        sig_valid,
-                        0,
-                    )
-                    sig_rank = sig_route >> ROUTE_SHIFT
-                    sig_tok = (sig_route & ROUTE_MASK) // TOP
-                    sig_arr = tl.load(token_arrived_peers + sig_rank).to(
-                        tl.pointer_type(tl.int32)
-                    )
-                    tl.atomic_add(
-                        sig_arr + cur_parity * CAP_TOKENS + sig_tok,
-                        1,
-                        mask=sig_valid,
-                        sem="release",
-                        scope="sys",
-                    )
+                    if is_sh_w2:
+                        tl.atomic_add(
+                            local_token_arrived
+                            + cur_parity * CAP_TOKENS
+                            + local_begin
+                            + sig_lane,
+                            1,
+                            mask=sig_valid,
+                            sem="release",
+                            scope="sys",
+                        )
+                    else:
+                        sig_route = tl.load(
+                            routes
+                            + expert * (WORLD * RANK_SLOTS)
+                            + local_begin
+                            + sig_lane,
+                            sig_valid,
+                            0,
+                        )
+                        sig_rank = sig_route >> ROUTE_SHIFT
+                        sig_tok = (sig_route & ROUTE_MASK) // TOP
+                        sig_arr = tl.load(token_arrived_peers + sig_rank).to(
+                            tl.pointer_type(tl.int32)
+                        )
+                        tl.atomic_add(
+                            sig_arr + cur_parity * CAP_TOKENS + sig_tok,
+                            1,
+                            mask=sig_valid,
+                            sem="release",
+                            scope="sys",
+                        )
 
     if not running:
         _fill_output_nan(output, TOKENS, H, 512)
@@ -3223,6 +3713,7 @@ def _persistent_fp8_megamoe(
         COMBINE_WIDTH,
         OUTPUT_SCALE,
         WHOLE_TOKEN=WHOLE_TOKEN,
+        HAS_SHARED=HAS_SHARED,
     )
 
 
@@ -3239,6 +3730,7 @@ def _w2_return_tile(
     ratios,
     w,
     w_scale,
+    shared_base,
     peers,
     RANK_SLOTS,
     H: tl.constexpr,
@@ -3248,6 +3740,9 @@ def _w2_return_tile(
     N: tl.constexpr,
     K: tl.constexpr,
     RETURN_WIDTH: tl.constexpr,
+    PE: tl.constexpr = 0,
+    E_ROUTED: tl.constexpr = 48,
+    HAS_SHARED: tl.constexpr = False,
 ):
     groups: tl.constexpr = I // GROUP
     tiles: tl.constexpr = H // N
@@ -3262,7 +3757,18 @@ def _w2_return_tile(
     cols = tile * N + tl.arange(0, N)
     kk = tl.arange(0, K)
     a = a2 + rows[:, None] * I + kk[None, :]
-    panel = w + (expert.to(tl.int64) * tiles + tile) * (N * I)
+    if HAS_SHARED:
+        is_sh_w = expert == E_ROUTED
+        r_off = (expert.to(tl.int64) * tiles + tile.to(tl.int64)) * (N * I)
+        sh_off = (
+            shared_base.to(tl.int64)
+            + 23592960
+            - w.to(tl.int64)
+            + tile.to(tl.int64) * (N * I)
+        )
+        panel = w + tl.multiple_of(tl.where(is_sh_w, sh_off, r_off), 16)
+    else:
+        panel = w + (expert.to(tl.int64) * tiles + tile) * (N * I)
     packed_k: tl.constexpr = 128
     stride: tl.constexpr = N * packed_k
     acc = tl.full((COMPUTE_M, N), 0.0, tl.float32)
@@ -3304,8 +3810,25 @@ def _w2_return_tile(
     else:
         final_scale = tl.load(row_scales + groups - 1)
     total_acc = acc * final_scale[:, None]
-    ws = tl.load(w_scale + expert * H + cols)
-    route = tl.load(routes + expert * capacity + local_row, valid, 0)
+    if HAS_SHARED:
+        r_wsoff = expert.to(tl.int64) * H
+        sh_wsoff = (shared_base.to(tl.int64) + 35407872 - w_scale.to(tl.int64)) >> 2
+        ws_row = w_scale + tl.multiple_of(tl.where(is_sh_w, sh_wsoff, r_wsoff), 4)
+        ws = tl.load(ws_row + cols)
+    else:
+        ws = tl.load(w_scale + expert * H + cols)
+    if HAS_SHARED:
+        is_sh = expert == E_ROUTED
+        r_route = tl.load(
+            routes + expert * capacity + local_row, valid & (not is_sh), 0
+        )
+        route = tl.where(
+            is_sh,
+            (PE << route_shift) | (RANK_SLOTS + local_row),
+            r_route,
+        )
+    else:
+        route = tl.load(routes + expert * capacity + local_row, valid, 0)
     mapped = tl.load(peers + (route >> route_shift))
     slot = route & route_mask
     launched = total_acc * ws[None, :]
