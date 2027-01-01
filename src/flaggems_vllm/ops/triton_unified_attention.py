@@ -239,6 +239,15 @@ def _is_ppu() -> bool:
     return runtime.device.vendor_name == "thead"
 
 
+def _is_hygon() -> bool:
+    """Whether the active backend is Hygon (64 KiB LDS, 256 VGPRs/thread).
+
+    On BW1000, decode keeps num_stages=2 (spill-free and 7-12% faster than 3
+    stages) and skips the H20 5-stage bump (67.6 KiB > 64 KiB LDS OOM).
+    """
+    return runtime.device.vendor_name == "hygon"
+
+
 def _decode_num_stages(num_stages, num_ctas, max_seqlen_k, device):
     """Prefetch depth of the decode K/V loop (head_dim <= 128) with FlagTree.
 
@@ -275,6 +284,7 @@ def triton_unified_attention(
 ):
     """Paged attention with GQA, causal mask, and optional softcap."""
     is_ppu = _is_ppu()
+    is_hygon = _is_hygon()
     num_seqs = len(seqused_k)
     num_query_heads = q.shape[1]
     head_size = q.shape[2]
@@ -297,8 +307,12 @@ def triton_unified_attention(
         if HEAD_SIZE_PADDED <= 128:
             TILE_KV = 64
             num_warps = 4
-            num_stages = 3
-            if pipeline_options(pipeline_merge_loads="all") and not is_ppu:
+            num_stages = 2 if is_hygon else 3
+            if (
+                pipeline_options(pipeline_merge_loads="all")
+                and not is_ppu
+                and not is_hygon
+            ):
                 num_stages = _decode_num_stages(
                     num_stages, num_kv_heads * num_seqs, max_seqlen_k, q.device
                 )
@@ -332,6 +346,11 @@ def triton_unified_attention(
             TILE_KV = 32
             num_warps = 4
             num_stages = 2
+
+    if is_hygon and num_stages > 1:
+        elem_bytes = max(k.element_size(), v.element_size())
+        if 2 * TILE_KV * HEAD_SIZE_PADDED * elem_bytes >= 65536:
+            num_stages = 1
 
     # Softcap
     USE_SOFTCAP = softcap is not None and softcap > 0.0

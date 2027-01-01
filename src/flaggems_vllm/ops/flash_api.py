@@ -111,6 +111,21 @@ def _paged_kv_pipeline_thead(num_stages, block_m, block_k, num_ctas, num_sms):
     return {"num_stages": 2}
 
 
+def _paged_kv_pipeline_hygon(num_stages, block_m, block_k, num_ctas, num_sms, kv_iters):
+    """Cap paged K/V pipelining to fit Hygon's 64 KiB LDS (BW1000 / gfx936).
+
+    Bumping to 5 stages overflows 64 KiB LDS (67.6-73.7 KiB) on decode and
+    chunked-prefill and regresses prefill; wide 256-dim heads also need
+    BLOCK_N<=32 and num_stages<=2 so K+V staging fits in 64 KiB.
+    """
+    if block_k >= 256:
+        return {"BLOCK_N": 32, "num_stages": min(num_stages, 2)}
+    stages = paged_kv_num_stages(
+        num_stages, block_m, block_k, num_ctas, num_sms, kv_iters
+    )
+    return {"num_stages": min(stages, 3)}
+
+
 def paged_kv_pipeline_config(num_stages, block_m, block_k, num_ctas, num_sms, kv_iters):
     """Pipelining of the paged K/V loop as launch keywords, per backend.
 
@@ -119,6 +134,10 @@ def paged_kv_pipeline_config(num_stages, block_m, block_k, num_ctas, num_sms, kv
     """
     if flaggems_vllm.vendor_name == "thead":
         return _paged_kv_pipeline_thead(num_stages, block_m, block_k, num_ctas, num_sms)
+    if flaggems_vllm.vendor_name == "hygon":
+        return _paged_kv_pipeline_hygon(
+            num_stages, block_m, block_k, num_ctas, num_sms, kv_iters
+        )
     return {
         "num_stages": paged_kv_num_stages(
             num_stages, block_m, block_k, num_ctas, num_sms, kv_iters
@@ -790,6 +809,13 @@ def mha_varlan_fwd(
                         triton.cdiv(max_seqlen_k, cfg_params["BLOCK_N"]),
                     )
                 )
+            if (
+                flaggems_vllm.vendor_name == "hygon"
+                and is_paged
+                and cfg_params["BLOCK_K"] >= 256
+            ):
+                cfg_params["BLOCK_N"] = min(cfg_params["BLOCK_N"], 32)
+                cfg_params["num_stages"] = min(cfg_params["num_stages"], 2)
             cfg_params.update(heuristic_pipeline_options(cfg, args))
 
             logger.debug("Running flash_varlen_fwd_kernel with config: %s", cfg_params)
@@ -1187,6 +1213,13 @@ def mha_varlan_fwd_opt(
             and head_size in (192, 256)
         ):
             cfg_params["BLOCK_M"] = min(cfg_params["BLOCK_M"], 32)
+        if (
+            flaggems_vllm.vendor_name == "hygon"
+            and is_paged
+            and cfg_params["BLOCK_K"] >= 256
+        ):
+            cfg_params["BLOCK_N"] = min(cfg_params["BLOCK_N"], 32)
+            cfg_params["num_stages"] = min(cfg_params["num_stages"], 2)
         cfg_params.update(heuristic_pipeline_options(cfg, args))
 
         logger.debug("Running flash_varlen_fwd_kernel with config: %s", cfg_params)
