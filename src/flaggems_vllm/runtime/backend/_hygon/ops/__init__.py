@@ -221,6 +221,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.quant_lightning_indexer import (
 from flaggems_vllm.runtime.backend._hygon.ops.quantize_and_insert_k_cache import (
     quantize_and_insert_k_cache,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.rotary_embedding import (
+    apply_rotary_pos_emb,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.run_kda_projection_overlap import (
     run_kda_projection_overlap,
 )
@@ -267,6 +270,7 @@ megamhc_shifted = mega_mhc_shifted
 megamoe_fp8_hygon = megamoe_fp8
 
 __all__ = [
+    "apply_rotary_pos_emb",
     "apply_thinking_budget",
     "build_flashinfer_mixed_sparse_indices",
     "causal_conv1d_fn",

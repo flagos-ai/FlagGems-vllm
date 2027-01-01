@@ -32,6 +32,9 @@ from flaggems_vllm.runtime.backend._iluvatar.ops.hyperconnection import (
 from flaggems_vllm.runtime.backend._iluvatar.ops.ple_state import ple_state_scatter_
 from flaggems_vllm.runtime.backend._iluvatar.ops.qsa import qwen4_store_qsa_kv_rows
 from flaggems_vllm.runtime.backend._iluvatar.ops.qsa_mqa import qwen4_qsa_mqa_paged_dot
+from flaggems_vllm.runtime.backend._iluvatar.ops.rotary_embedding import (
+    apply_rotary_pos_emb,
+)
 from flaggems_vllm.runtime.backend._iluvatar.ops.scaled_int8_quant import (
     scaled_int8_quant,
 )
@@ -40,6 +43,7 @@ from flaggems_vllm.runtime.backend._iluvatar.ops.topk_softplus_sqrt import (
 )
 
 __all__ = [
+    "apply_rotary_pos_emb",
     "cooperative_topk",
     "flash_mla",
     "fused_add_rms_norm",

@@ -15,7 +15,6 @@
 import importlib
 import random
 import time
-from typing import Optional
 
 import pytest
 import torch
@@ -24,57 +23,9 @@ import flaggems_vllm
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
+from .rope_reference import _torch_apply_rotary_pos_emb
 
 random.seed(time.time() // 100)
-
-
-# Copied from transformers.models.llama.modeling_llama.rotate_half
-# https://github.com/huggingface/transformers/blob/main/src/transformers/models/llama/modeling_llama.py
-def rotate_half(x):
-    """Rotates half the hidden dims of the input."""
-    x1 = x[..., : x.shape[-1] // 2]
-    x2 = x[..., x.shape[-1] // 2 :]
-    return torch.cat((-x2, x1), dim=-1)
-
-
-# Copied from transformers.models.cohere.modeling_cohere.rotate_half
-# https://github.com/huggingface/transformers/blob/main/src/transformers/models/cohere/modeling_cohere.py
-def rotate_interleave(x):
-    """Rotates interleave the hidden dims of the input."""
-    x1 = x[..., ::2]
-    x2 = x[..., 1::2]
-    return torch.stack((-x2, x1), dim=-1).flatten(-2)
-
-
-def _torch_apply_rotary_pos_emb(
-    q,
-    k,
-    cos,
-    sin,
-    position_ids: Optional[torch.Tensor] = None,
-    rotary_interleaved: bool = False,
-):
-    q = q.float()
-    k = k.float()
-    if position_ids is None:
-        cos = cos[None, : q.size(-3), None, :]
-        sin = sin[None, : q.size(-3), None, :]
-    else:
-        cos = cos[position_ids].unsqueeze(-2)  # [bs, seq_len, 1, dim/2]
-        sin = sin[position_ids].unsqueeze(-2)  # [bs, seq_len, 1, dim/2]
-    if rotary_interleaved:
-        cos = torch.repeat_interleave(cos, 2, dim=-1)  # [bs, seq_len, 1, dim]
-        sin = torch.repeat_interleave(sin, 2, dim=-1)  # [bs, seq_len, 1, dim]
-        rotate_fn = rotate_interleave
-    else:
-        cos = torch.cat([cos, cos], dim=-1)  # [bs, seq_len, 1, dim]
-        sin = torch.cat([sin, sin], dim=-1)  # [bs, seq_len, 1, dim]
-        rotate_fn = rotate_half
-
-    q_embed = (q * cos) + (rotate_fn(q) * sin)
-    k_embed = (k * cos) + (rotate_fn(k) * sin)
-
-    return q_embed, k_embed
 
 
 def _get_rope_cos_sin(max_seq_len, dim, dtype, base=10000, device=flaggems_vllm.device):
@@ -85,6 +36,24 @@ def _get_rope_cos_sin(max_seq_len, dim, dtype, base=10000, device=flaggems_vllm.
     sin = freqs.sin().to(dtype)
 
     return cos, sin
+
+
+@pytest.mark.apply_rotary_pos_emb
+@pytest.mark.parametrize(
+    "interleaved, expected",
+    [(False, [1, -4, 3, 2]), (True, [1, 2, -4, 3])],
+)
+def test_rope_reference_pairing(interleaved, expected):
+    # Identity for the first pair and a quarter turn for the second.
+    q = torch.tensor([[[[1, 2, 3, 4]]]], dtype=torch.float16)
+    cos = torch.tensor([[1, 0]], dtype=q.dtype)
+    sin = torch.tensor([[0, 1]], dtype=q.dtype)
+    q_out, k_out = _torch_apply_rotary_pos_emb(
+        q, -q, cos, sin, rotary_interleaved=interleaved
+    )
+    ref = torch.tensor(expected, dtype=q.dtype).reshape_as(q)
+    torch.testing.assert_close(q_out, ref, rtol=0, atol=0)
+    torch.testing.assert_close(k_out, -ref, rtol=0, atol=0)
 
 
 @pytest.mark.apply_rotary_pos_emb
@@ -149,6 +118,44 @@ def test_apply_rotary_pos_emb(
 
     utils.gems_assert_close(q_embed_out, q_embed_ref, dtype)
     utils.gems_assert_close(k_embed_out, k_embed_ref, dtype)
+
+
+@pytest.mark.apply_rotary_pos_emb
+@pytest.mark.parametrize("seq_len", [127, 128, 129])
+def test_apply_rotary_pos_emb_short_fp16(seq_len):
+    # Exercise both sides of Hygon's 512-token limit with implicit positions.
+    device = flaggems_vllm.device
+    dtype = torch.float16
+    q = torch.randn((4, seq_len, 8, 64), device=device, dtype=dtype)
+    k = torch.randn((4, seq_len, 1, 64), device=device, dtype=dtype)
+    cos, sin = _get_rope_cos_sin(seq_len, 64, dtype, device=device)
+    expected = _torch_apply_rotary_pos_emb(
+        *(utils.to_reference(t, True) for t in (q, k, cos, sin))
+    )
+    before = q.clone(), k.clone()
+    oq, ok = flaggems_vllm.apply_rotary_pos_emb(q, k, cos, sin)
+    for out, ref, original, saved in zip((oq, ok), expected, (q, k), before):
+        assert out.shape == original.shape and out.dtype == dtype
+        assert torch.equal(original, saved)
+        utils.gems_assert_close(out, ref, dtype)
+
+
+@pytest.mark.apply_rotary_pos_emb
+def test_apply_rotary_pos_emb_noninterleaved_views():
+    # Padded head tiles must respect distinct Q/K input and output strides.
+    device = flaggems_vllm.device
+    dtype = torch.float32
+    q = torch.randn((17, 6, 96), device=device, dtype=dtype)[..., 32:]
+    k = torch.randn((17, 3, 128), device=device, dtype=dtype)[..., :64]
+    cache = torch.randn((23, 64), device=device, dtype=dtype)
+    cos, sin = cache.chunk(2, dim=-1)
+    positions = torch.arange(34, device=device)[::2] % 23
+    expected = _torch_apply_rotary_pos_emb(
+        *(utils.to_reference(t) for t in (q, k, cos, sin, positions))
+    )
+    actual = flaggems_vllm.apply_rotary_pos_emb(q, k, cos, sin, positions)
+    for out, ref in zip(actual, expected):
+        utils.gems_assert_close(out, ref, dtype)
 
 
 def _rope_inputs(n_tokens, q_heads, k_heads, head_dim, dtype, max_position=4096):

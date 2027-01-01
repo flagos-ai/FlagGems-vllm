@@ -154,6 +154,31 @@ class SelectTestsTest(TemporaryRepositoryTestCase):
             for backend in ("_ascend", "_nvidia/hopper", "_thead"):
                 check(f"{root}/{backend}/ops/{op}.py", *affected)
 
+    def test_rotary_embedding_backend_targets(self):
+        test = "tests/test_apply_rotary_pos_emb.py"
+        benchmark = "benchmark/test_apply_rotary_pos_emb.py"
+        for path in (test, benchmark, "tests/test_other.py", "benchmark/test_other.py"):
+            self.make_file(path)
+
+        root = "src/flaggems_vllm/runtime/backend"
+        sources = [
+            f"{root}/_{vendor}/ops/rotary_embedding.py"
+            for vendor in ("hygon", "iluvatar", "mthreads", "thead")
+        ]
+        sources.append(f"{root}/rope_half_heads.py")
+        for source in sources:
+            with self.subTest(source=source):
+                _, tests, benchmarks = select_tests.select_targets(
+                    self.repo_root, [source]
+                )
+                self.assertEqual(tests, [test])
+                self.assertEqual(benchmarks, [benchmark])
+
+        _, tests, _ = select_tests.select_targets(
+            self.repo_root, [*sources, f"{root}/_thead/ops/unmapped.py"]
+        )
+        self.assertEqual(tests, [test, "tests/test_other.py"])
+
     def test_megamhc_helpers_select_operator_tests_and_benchmarks(self):
         self.make_file("tests/test_megamhc.py")
         self.make_file("benchmark/test_megamhc.py")
