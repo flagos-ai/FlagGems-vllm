@@ -67,6 +67,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.deepseek_v4_attention_fused_q_kv_r
     fused_q_kv_rmsnorm,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.dsv41_o_proj import dsv41_o_proj
+from flaggems_vllm.runtime.backend._hygon.ops.FLA.chunk_kda_fwd_intra import (
+    chunk_kda_fwd_intra,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.flash_mla import flash_mla
 from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_sparse_fwd_w8a8_int8 import (
     flash_mla_sparse_fwd_w8a8_int8,
@@ -275,6 +278,7 @@ __all__ = [
     "chunk_gated_delta_rule_w8a16",
     "chunk_gated_delta_rule_w8a16_int8",
     "chunk_gla_fwd_o_gk",
+    "chunk_kda_fwd_intra",
     "chunk_kda_fwd_intra_token_parallel",
     "compress_norm_rope_store_bf16",
     "compress_norm_rope_store_triton",

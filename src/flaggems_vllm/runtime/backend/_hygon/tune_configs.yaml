@@ -1759,3 +1759,13 @@ hygon_fused_moe_qwen_int8_large_i128:
       GROUP_SIZE_M: 2
     num_warps: 8
     num_stages: 2
+
+# KDA intra score: fixed, offline-selected launch profiles.
+chunk_kda_intra_score_default:
+  - META: {BK: 64}
+    num_warps: 4
+    num_stages: 1
+chunk_kda_intra_score_wide:
+  - META: {BK: 128}
+    num_warps: 4
+    num_stages: 1

@@ -37,6 +37,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.dequantize_and_gather_k_cache i
     dequantize_and_gather_k_cache,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.dsv41_o_proj import dsv41_o_proj
+from flaggems_vllm.runtime.backend._mthreads.ops.FLA.chunk_kda_fwd_intra import (
+    chunk_kda_fwd_intra,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.flash_attn_varlen_func_w8a8_fp8 import (
     flash_attn_varlen_func_w8a8_fp8,
 )
@@ -226,6 +229,7 @@ __all__ = [
     "build_flashinfer_mixed_sparse_indices",
     "chunk_gated_delta_rule_w8a16_fp8",
     "chunk_gla_fwd_o_gk",
+    "chunk_kda_fwd_intra",
     "chunk_kda_fwd_intra_token_parallel",
     "compute_topk_scores",
     "cooperative_topk",

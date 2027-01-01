@@ -1954,3 +1954,9 @@ silu_mul_per_token_group_quant_fp8_tile_mthreads_default:
   - META: {BR: 2, BG: 8}
     num_warps: 8
     num_stages: 1
+
+# KDA intra score: fixed, offline-selected launch profiles.
+chunk_kda_intra_score_default:
+  - META: {BK: 64}
+    num_warps: 8
+    num_stages: 1

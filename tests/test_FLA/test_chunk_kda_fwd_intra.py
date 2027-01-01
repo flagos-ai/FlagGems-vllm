@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 
 import flaggems_vllm as gems
+from flaggems_vllm import runtime
 
 
 def make_inputs(b, t, h, hv, k, dtype, chunk_size, lengths=None, seed=42):
@@ -154,10 +155,12 @@ def test_intra_builds_packed_indices(lengths):
 @pytest.mark.chunk_kda_fwd_intra
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.bfloat16])
 @torch.inference_mode()
-def test_intra_large_gate(dtype):
+def test_intra_large_gate(dtype, score_profiles):
     args, kwargs = make_inputs(1, 64, 1, 1, 64, dtype, 64)
     args[2].mul_(50)
     actual = gems.chunk_kda_fwd_intra(*args, **kwargs)
+    if dtype != torch.bfloat16:
+        assert not score_profiles  # Non-BF16 uses the portable path.
     for out in actual:
         assert torch.isfinite(out).all()
     reference_tiles(args, kwargs, actual)
@@ -173,32 +176,83 @@ def test_intra_invalid_shape():
         gems.chunk_kda_fwd_intra(*(x[..., ::2] for x in args[:3]), args[3], **kwargs)
 
 
+@pytest.fixture
+def score_profiles(monkeypatch):
+    """Capture the selected YAML profile through the public runtime accessor."""
+    profiles = []
+    get_tuned_config = runtime.get_tuned_config
+
+    def capture(op_name):
+        configs = get_tuned_config(op_name)
+        if op_name.startswith("chunk_kda_intra_score_"):
+            config = configs[0]
+            profiles.append((config.kwargs["BK"], config.num_warps, config.num_stages))
+        return configs
+
+    monkeypatch.setattr(runtime, "get_tuned_config", capture)
+    return profiles
+
+
 @pytest.mark.chunk_kda_fwd_intra
-@pytest.mark.skipif(gems.vendor_name != "metax", reason="MetaX specialized path")
+@pytest.mark.skipif(
+    gems.vendor_name not in ("metax", "hygon", "mthreads", "thead"),
+    reason="GPU specialized path",
+)
 @pytest.mark.parametrize(
-    "chunk_size,k,lengths", [(64, 128, [31, 65, 53]), (32, 60, [31, 65, 64])]
+    "chunk_size,k,lengths,beta",
+    [
+        (64, 128, [31, 65, 53], 1.0),
+        (32, 60, [31, 65, 64], 1.0),
+        (32, 60, [1, 32, 33], 0.01),
+        (64, 256, [63, 1, 65], 0.01),
+    ],
 )
 @torch.inference_mode()
-def test_metax_grouped_packed_fast_path(monkeypatch, chunk_size, k, lengths):
-    import importlib
+def test_gpu_grouped_packed_fast_path(
+    score_profiles, caplog, chunk_size, k, lengths, beta
+):
+    from tests import accuracy_utils as utils
 
-    backend = importlib.import_module(  # noqa: flaggems_vllm_dispatch
-        "flaggems_vllm.runtime.backend._metax.ops.FLA.chunk_kda_fwd_intra"
-    )
-    assert gems.chunk_kda_fwd_intra is backend.chunk_kda_fwd_intra
-
-    def unexpected_fallback(*args, **kwargs):
-        pytest.fail("supported MetaX workload reached the portable path")
-
-    monkeypatch.setattr(backend, "portable_kda_intra", unexpected_fallback)
     args, kwargs = make_inputs(
         1, sum(lengths), 2, 4, k, torch.bfloat16, chunk_size, lengths
     )
-    # Exercise automatic packed metadata construction and high-row-norm solve.
+    # Exercise automatic metadata construction and both inverse norm branches.
     kwargs.pop("chunk_indices")
-    args[3].fill_(1.0)
-    actual = gems.chunk_kda_fwd_intra(*args, **kwargs)
+    args[3].fill_(beta)
+    entry = gems.chunk_kda_fwd_intra
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(entry)):
+        actual = entry(*args, **kwargs)
+    assert f"{utils.gems_log_prefix(entry)} CHUNK_KDA_FWD_INTRA" in caplog.messages
+    # Only the GPU score path reads these profiles; the portable path does not.
+    assert len(score_profiles) == 1
     for out in actual:
         assert out.dtype == torch.bfloat16
         assert torch.isfinite(out).all()
     reference_tiles(args, kwargs, actual)
+
+
+@pytest.mark.chunk_kda_fwd_intra
+@pytest.mark.skipif(
+    gems.vendor_name not in ("hygon", "mthreads", "thead"),
+    reason="GPU backend score profiles",
+)
+@pytest.mark.parametrize(
+    "dk,chunk,work,expected",
+    [
+        (60, 32, 128, ((64, 4), (64, 8), (64, 8))),
+        (64, 64, 128, ((64, 4), (64, 8), (64, 4))),
+        (128, 32, 128, ((128, 4), (64, 8), (64, 8))),
+        (128, 64, 4096, ((128, 4), (64, 8), (128, 8))),
+        (128, 64, 4097, ((128, 4), (64, 8), (128, 4))),
+        (256, 64, 128, ((128, 4), (64, 8), (64, 4))),
+    ],
+)
+@torch.inference_mode()
+def test_gpu_score_launch_profiles(score_profiles, dk, chunk, work, expected):
+    # B=HV=1 makes T equal to the launch policy's work parameter (B*T*HV).
+    # Use non-fallback workloads and test both sides of the T-Head threshold.
+    args, kwargs = make_inputs(1, work, 1, 1, dk, torch.bfloat16, chunk)
+    actual = gems.chunk_kda_fwd_intra(*args, **kwargs)
+    vendor_index = ("hygon", "mthreads", "thead").index(gems.vendor_name)
+    assert score_profiles == [(*expected[vendor_index], 1)]
+    reference_tiles(args, kwargs, actual, sampled=True)
