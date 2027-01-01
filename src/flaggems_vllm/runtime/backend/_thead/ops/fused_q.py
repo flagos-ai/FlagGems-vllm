@@ -13,21 +13,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""PPU fused_q using the measured E4M3FN paths.
+"""PPU fused_q with selective asynchronous TLE loads for NoPE and Indexer.
 
 Explicit no-autotune exemption: retain the measured one-warp launch and
-deterministic grid. The path selection below consolidates the tested variants.
+deterministic grid. FLAG_GEMS_PPU_FUSED_Q_TLE selects automatic detection
+(auto), required TLE loads (1), or plain Triton (0) on the measured shapes.
 """
 
+import inspect
 import logging
+import os
 from functools import cache
 
 import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
+
 logger = logging.getLogger(__name__)
 
+if has_triton_tle_attrs(("load",)):
+    import triton.experimental.tle.language as tle
+else:
+    tle = None
 
 __all__ = ["fused_q"]
 
@@ -35,6 +44,81 @@ _FP8_DTYPE = torch.float8_e4m3fn
 _USE_FNUZ = False
 _FP8_MAX = 448.0
 _DUMMY_CACHE: dict[tuple, torch.Tensor] = {}
+
+# (tokens, MQA heads) measured on PPU-ZW810E. Only (96, 64) uses both.
+_NOPE_TLE_SHAPES = frozenset(
+    {
+        (96, 64),
+        (384, 16),
+        (384, 32),
+        (384, 64),
+        (1536, 16),
+        (1536, 32),
+        (4096, 16),
+        (4096, 32),
+        (4096, 64),
+    }
+)
+_INDEXER_TLE_SHAPES = frozenset(
+    {
+        (1, 16),  # Matched the baseline latency.
+        (1, 32),
+        (6, 16),
+        (6, 32),
+        (6, 64),
+        (24, 64),
+        (96, 64),
+    }
+)
+
+
+def _supports_tle_load():
+    tle_load = getattr(tle, "load", None)
+    if not callable(tle_load):
+        return False
+    try:
+        params = inspect.signature(tle_load).parameters
+    except (TypeError, ValueError):
+        return False
+    is_async_param = params.get("is_async")
+    accepts_is_async = (
+        is_async_param is not None
+        and is_async_param.kind is not inspect.Parameter.POSITIONAL_ONLY
+    ) or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if not accepts_is_async:
+        return False
+
+    capability_errors = (
+        AttributeError,
+        ImportError,
+        OSError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+    )
+    tle_api = getattr(getattr(triton, "experimental", None), "tle", None)
+    supported = getattr(tle_api, "is_tle_supported", None)
+    if supported is not None:
+        try:
+            return bool(supported("load"))
+        except capability_errors:
+            return False
+
+    legacy_supported = getattr(tle_api, "is_primitive_supported", None)
+    if legacy_supported is not None:
+        try:
+            return bool(legacy_supported("ppu", "load"))
+        except capability_errors:
+            return False
+
+    # Older FlagTree wheels expose tle.load(..., is_async=...) without query APIs.
+    return True
+
+
+_TLE_MODE = os.getenv("FLAG_GEMS_PPU_FUSED_Q_TLE", "auto").strip().lower()
+if _TLE_MODE not in ("auto", "0", "1"):
+    raise ValueError("FLAG_GEMS_PPU_FUSED_Q_TLE must be auto, 0, or 1")
+_USE_TLE_LOAD = _TLE_MODE != "0" and _supports_tle_load()
 
 
 @cache
@@ -60,6 +144,13 @@ def _dummy(shape: tuple, dtype: torch.dtype, device: torch.device) -> torch.Tens
         t = torch.empty(shape, dtype=dtype, device=device)
         _DUMMY_CACHE[key] = t
     return t
+
+
+@triton.jit
+def _gm_load(ptr, USE_TLE_LOAD: tl.constexpr, mask=None):
+    if USE_TLE_LOAD:
+        return tle.load(ptr, mask=mask, is_async=True)
+    return tl.load(ptr, mask=mask)
 
 
 @triton.jit
@@ -200,6 +291,8 @@ def _fused_q_kernel(
     SOFTWARE_FP8: tl.constexpr,
     NOPE_RECIPROCAL: tl.constexpr,
     MQA_FIXED_BIAS: tl.constexpr,
+    USE_TLE_NOPE: tl.constexpr,
+    USE_TLE_INDEXER: tl.constexpr,
 ):
     tok_idx = tl.program_id(0).to(tl.int64)
     pid = tl.program_id(1)
@@ -224,11 +317,12 @@ def _fused_q_kernel(
             if q_head_idx < NUM_Q_HEADS:
                 ql_nope_off = tl.arange(0, QL_NOPE_BLOCK)
                 ql_nope_mask = ql_nope_off < QL_NOPE_DIM
-                ql_nope = tl.load(
+                ql_nope = _gm_load(
                     ql_nope_ptr
                     + tok_idx * ql_nope_stride0
                     + q_head_idx * ql_nope_stride1
                     + ql_nope_off,
+                    USE_TLE_NOPE,
                     mask=ql_nope_mask,
                 ).to(tl.float32)
                 if NOPE_RECIPROCAL:
@@ -319,7 +413,7 @@ def _fused_q_kernel(
         pos = tl.load(pos_ptr + tok_idx)
         index_q_block = tl.arange(0, INDEX_Q_HEAD_DIM)
         iq_base = index_q_ptr + tok_idx * index_q_stride0 + head_idx * index_q_stride1
-        index_q = tl.load(iq_base + index_q_block).to(tl.float32)
+        index_q = _gm_load(iq_base + index_q_block, USE_TLE_INDEXER).to(tl.float32)
 
         # RoPE in registers (interleaved for GLM-5.2, NeoX for DeepSeek-V3.2),
         # gathering the rotation partner from the read-only input.
@@ -427,11 +521,13 @@ def fused_q(
     index_q_head_dim = index_q.shape[2]
     grid_heads = max(mqa_grid_heads, num_index_q_heads)
     software_fp8 = _uses_software_fp8(q_pe.device)
-    # Select the measured variants for the fully quantized H=64 BF16 workload.
-    measured_shape = (
-        software_fp8
-        and num_tokens in (24, 96, 4096)
-        and num_q_heads == 64
+    # Share the workload checks with the original H=64 FP8 specializations.
+    shape = (num_tokens, num_q_heads)
+    tle_nope = shape in _NOPE_TLE_SHAPES
+    tle_indexer = shape in _INDEXER_TLE_SHAPES
+    fp8_shape = num_q_heads == 64 and num_tokens in (24, 96, 4096)
+    standard_workload = (
+        (tle_nope or tle_indexer or fp8_shape)
         and has_indexer
         and quantize_mqa
         and not index_rope_interleave
@@ -448,6 +544,11 @@ def fused_q(
         == index_q_cos_sin_cache.dtype
         == torch.bfloat16
     )
+    measured_shape = software_fp8 and standard_workload and fp8_shape
+    selected = standard_workload and (tle_nope or tle_indexer)
+    use_tle_load = selected and software_fp8 and _USE_TLE_LOAD
+    if selected and _TLE_MODE == "1" and not use_tle_load:
+        raise RuntimeError("PPU fused_q requires a PPU device and FlagTree tle.load")
     if quantize_mqa:
         # fp8 path: pack [ql_nope; q_pe] into a single fp8 tensor.
         mqa_q = torch.empty(
@@ -520,6 +621,8 @@ def fused_q(
         SOFTWARE_FP8=software_fp8,
         NOPE_RECIPROCAL=measured_shape and num_tokens in (96, 4096),
         MQA_FIXED_BIAS=measured_shape and num_tokens == 24,
+        USE_TLE_NOPE=use_tle_load and tle_nope,
+        USE_TLE_INDEXER=use_tle_load and tle_indexer,
         **pdl_kwargs,
         # num_warps=1 is optimal here: each program is a single 128-element
         # rope+quant, so the kernel is program-count/occupancy bound, not
