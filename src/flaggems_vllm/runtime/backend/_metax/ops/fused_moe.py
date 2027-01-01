@@ -52,11 +52,11 @@ from flaggems_vllm.ops.fused_moe import (
     get_moe_wna16_block_config,
     write_zeros_to_output,
 )
-from flaggems_vllm.ops.moe_align_block_size import (
-    moe_align_block_size_no_tle,
-    moe_align_block_size_small_grouped,
-)
+from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size_small_grouped
 from flaggems_vllm.runtime import device, torch_device_fn
+from flaggems_vllm.runtime.backend._metax.ops.moe_align_block_size import (
+    moe_align_block_size,
+)
 from flaggems_vllm.runtime.backend._metax.ops.moe_sum import moe_sum
 
 logger = logging.getLogger(__name__)
@@ -5114,14 +5114,12 @@ def _fused_experts_impl(
                 )
             )
         elif not naive_block_assignment:
-            sorted_token_ids, expert_ids, num_tokens_post_padded = (
-                moe_align_block_size_no_tle(
-                    curr_topk_ids,
-                    base_config["BLOCK_SIZE_M"],
-                    global_num_experts,
-                    expert_map,
-                    # ignore_invalid_experts=True,
-                )
+            sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+                curr_topk_ids,
+                base_config["BLOCK_SIZE_M"],
+                global_num_experts,
+                expert_map,
+                compact=True,
             )
         else:
             max_num_tokens_padded = topk_ids.numel() * base_config["BLOCK_SIZE_M"]
@@ -5337,11 +5335,12 @@ def _fused_experts_impl(
                 gemm2_sorted_token_ids,
                 gemm2_expert_ids,
                 gemm2_num_tokens_post_padded,
-            ) = moe_align_block_size_no_tle(
+            ) = moe_align_block_size(
                 curr_topk_ids,
                 gemm2_config["BLOCK_SIZE_M"],
                 global_num_experts,
                 expert_map,
+                compact=True,
             )
 
         # 7. Dispatch GEMM2. The contiguous local K=128 down projection
