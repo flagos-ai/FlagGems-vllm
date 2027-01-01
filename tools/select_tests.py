@@ -379,11 +379,22 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_thead/ops/bmm_w8a8_int8.py": [
         "tests/test_bmm_w8a8.py",
     ],
+    "src/flaggems_vllm/ops/flash_api.py": [
+        "tests/test_flash_attn_varlen_func_metax_fp32.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_metax/heuristics_config_utils.py": [
+        "tests/test_flash_attn_varlen_func_metax_fp32.py",
+    ],
     **{
         f"src/flaggems_vllm/runtime/backend/_metax/ops/flash_attention/{name}.py": [
             "tests/test_flash_attn_varlen_func_w8a8_int8.py",
             "tests/test_flash_attn_varlen_func.py",
         ]
+        + (
+            ["tests/test_flash_attn_varlen_func_metax_fp32.py"]
+            if name != "splitkv"
+            else []
+        )
         for name in ("common", "direct", "launcher", "splitkv")
     },
     "src/flaggems_vllm/ops/qwen4/ple_conv.py": [
@@ -495,6 +506,7 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_flash_attn_varlen_func_w8a8_int8.py",
     ],
     "src/flaggems_vllm/ops/attention.py": [
+        "tests/test_flash_attn_varlen_func_metax_fp32.py",
         "tests/test_flash_attn_varlen_func.py",
         "tests/test_flash_attn_varlen_func_w8a8_int8.py",
         "tests/test_scaled_dot_product_attention.py",
