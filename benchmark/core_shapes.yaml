@@ -1721,3 +1721,11 @@ rms_norm_dynamic_per_token_quant:
     - [4096, 2048]
     - [8192, 4096]
   shape_desc: "num_tokens, hidden_size"
+
+moe_weighted_sum_out:
+  shapes:
+    - [1, 16, 3584, 0, 3584]
+    - [64, 16, 3584, 0, 3584]
+    - [2048, 16, 1024, 1024, 3584]
+    - [4096, 16, 512, 3072, 3584]
+  shape_desc: "tokens, topk, route_width, column_start, output_width"
