@@ -191,11 +191,13 @@ def _prefill_launch_config(
 
 @triton.jit
 def _convert_to_uint32(x):
+    # Smaller keys rank first: all NaNs precede +inf, and signed zeros tie.
     bits = x.to(tl.uint32, bitcast=True)
+    bits = tl.where(x == 0, 0, bits).to(tl.uint32)
     sign_mask = tl.full(bits.shape, 0x80000000, tl.uint32)
     sign_set = (bits & sign_mask) != 0
     inv = (~bits) & tl.full(bits.shape, 0x7FFFFFFF, tl.uint32)
-    return tl.where(sign_set, bits, inv)
+    return tl.where(x != x, 0, tl.where(sign_set, bits, inv)).to(tl.uint32)
 
 
 @triton.jit
@@ -208,13 +210,7 @@ def _extract_bin_idx(
 ):
     is_partial_match = in_range
     if STEP == 0:
-        h = x.to(tl.float16)
-        bits = h.to(tl.uint16, bitcast=True)
-        sign_mask = tl.full(bits.shape, 0x8000, tl.uint16)
-        sign_set = (bits & sign_mask) != 0
-        inv = (~bits) & tl.full(bits.shape, 0x7FFF, tl.uint16)
-        mapped = tl.where(sign_set, bits, inv)
-        bin_idx = (mapped >> FIRST_STEP_DROP_BITS).to(tl.uint32)
+        bin_idx = _ordered_key_fp16_prefix(x, FIRST_STEP_DROP_BITS).to(tl.uint32)
     else:
         bits = _convert_to_uint32(x)
         if STEP == 1:
@@ -230,13 +226,7 @@ def _extract_bin_idx(
 
 @triton.jit
 def _convert_to_trt_uint16_hi11(x):
-    h = x.to(tl.float16)
-    bits = h.to(tl.uint16, bitcast=True)
-    sign_mask = tl.full(bits.shape, 0x8000, tl.uint16)
-    sign_set = (bits & sign_mask) != 0
-    inv = (~bits) & tl.full(bits.shape, 0x7FFF, tl.uint16)
-    mapped = tl.where(sign_set, bits, inv)
-    return (mapped >> 5).to(tl.int32)
+    return _ordered_key_fp16_prefix(x, 5)
 
 
 @triton.jit
@@ -1047,10 +1037,12 @@ def _final_select_rank(
         pos = sort_chunk * BLOCK_SIZE + lane
         valid = pos < final_cnt
         logit_i = tl.load(s_final_logits_ptr + pos, mask=valid, other=0)
+        key_i = _convert_to_uint32(logit_i)
         out_rank = tl.zeros([BLOCK_SIZE], dtype=tl.int32)
         for j in tl.range(0, final_cnt):
             logit_j = tl.load(s_final_logits_ptr + j)
-            better = (logit_i < logit_j) | ((logit_i == logit_j) & (pos < j))
+            key_j = _convert_to_uint32(logit_j)
+            better = (key_i > key_j) | ((key_i == key_j) & (pos < j))
             out_rank = out_rank + (valid & better).to(tl.int32)
         dst_pos = base_idx + out_rank
         take = valid & (dst_pos < TOPK)
@@ -1120,7 +1112,9 @@ def _top_k_per_row_job(
                     (pos + row_start).to(tl.int32),
                     mask=take_row,
                 )
-                logits = tl.load(logits_ptr + pos + row_start, mask=take_row)
+                logits = tl.load(
+                    logits_ptr + (pos + row_start) * stride1, mask=take_row
+                )
                 tl.store(out_logits_ptr + pos, logits, mask=take_row)
             else:
                 tl.store(
@@ -1221,10 +1215,12 @@ def _top_k_per_row_job(
                     mask=valid,
                     other=0,
                 )
+                key_i = _convert_to_uint32(logit_i)
                 out_rank = tl.zeros([BLOCK_SIZE], dtype=tl.int32)
                 for j in tl.range(0, final_cnt):
                     logit_j = tl.load(s_final_logits_ptr + j)
-                    better = (logit_i < logit_j) | ((logit_i == logit_j) & (pos < j))
+                    key_j = _convert_to_uint32(logit_j)
+                    better = (key_i > key_j) | ((key_i == key_j) & (pos < j))
                     out_rank = out_rank + (valid & better).to(tl.int32)
                 dst_pos = base_idx + out_rank
                 take = valid & (dst_pos < TOPK)
@@ -1474,11 +1470,15 @@ def non_tle_top_k_per_row_prefill(
 
 @triton.jit
 def _ordered_key_fp16_prefix(x, DROP_BITS: tl.constexpr):
-    bits = x.to(tl.float16).to(tl.uint16, bitcast=True)
-    sign_set = (bits & 0x8000) != 0
-    inv = (~bits) & 0x7FFF
+    h = x.to(tl.float16)
+    bits = h.to(tl.uint16, bitcast=True)
+    bits = tl.where(x == 0, 0, bits).to(tl.uint16)
+    sign_mask = tl.full(bits.shape, 0x8000, tl.uint16)
+    sign_set = (bits & sign_mask) != 0
+    inv = (~bits) & tl.full(bits.shape, 0x7FFF, tl.uint16)
     mapped = tl.where(sign_set, bits, inv)
-    return (mapped >> DROP_BITS).to(tl.int32)
+    # Use the same NaN-first order as the full-precision refinement keys.
+    return tl.where(x != x, 0, mapped >> DROP_BITS).to(tl.int32)
 
 
 @triton.jit
