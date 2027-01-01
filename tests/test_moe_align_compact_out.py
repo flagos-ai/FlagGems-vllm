@@ -3,8 +3,11 @@
 import pytest
 import torch
 
-from flaggems_vllm import moe_align_block_size_compact, runtime
-from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size_no_tle
+from flaggems_vllm import (
+    moe_align_block_size_compact,
+    moe_align_block_size_no_tle,
+    runtime,
+)
 
 from . import accuracy_utils as utils
 

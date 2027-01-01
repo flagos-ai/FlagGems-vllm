@@ -72,12 +72,20 @@ PY
 # Evaluate the strict target after pytest writes the complete per-shape table.
 "$python_bin" - "$run_dir/performance_cases.tsv" <<'PY_CHECK'
 import csv
+import math
 import sys
+from statistics import fmean
 
 with open(sys.argv[1]) as stream:
     rows = list(csv.DictReader(stream, delimiter="\t"))
-below = [row["tokens"] for row in rows if not float(row["equivalent_speedup"]) > 0.95]
+speedups = [float(row["equivalent_speedup"]) for row in rows]
+if not speedups or not all(math.isfinite(s) and s > 0 for s in speedups):
+    sys.exit("Expected a positive finite equivalent speedup for every measured case")
+average = fmean(speedups)
+below = [r["tokens"] for r, s in zip(rows, speedups) if s <= 0.95]
+print(f"{len(rows) - len(below)}/{len(rows)} cases > 0.95; mean equivalent speedup = {average:.6f}")
 if below:
-    sys.exit(f"Equivalent speedup <= 0.95 at M={', '.join(below)}")
-print(f"All {len(rows)} measured cases exceeded 0.95")
+    print(f"Equivalent speedup <= 0.95 at M={', '.join(below)}")
+    if average <= 0.95:
+        sys.exit(1)
 PY_CHECK

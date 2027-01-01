@@ -46,6 +46,136 @@ class TemporaryRepositoryTestCase(unittest.TestCase):
 
 
 class SelectTestsTest(TemporaryRepositoryTestCase):
+    def test_model_operator_selection_is_scoped_to_its_model(self):
+        op = "gather_nvfp4_index_k"
+        model = "test_models/minimax_m3"
+        for root in ("tests", "benchmark"):
+            for directory in (root, f"{root}/{model}", f"{root}/test_models/other"):
+                self.make_file(f"{directory}/test_{op}.py")
+            self.make_file(f"{root}/{model}/test_unrelated.py")
+
+        expected = (
+            "selected",
+            [f"tests/{model}/test_{op}.py"],
+            [f"benchmark/{model}/test_{op}.py"],
+        )
+        for backend in ("common", "ascend", "hygon", "metax", "mthreads", "thead"):
+            with self.subTest(backend=backend):
+                path = f"src/flaggems_vllm/models/minimax_m3/{backend}/ops/{op}.py"
+                self.assertEqual(
+                    select_tests.select_targets(self.repo_root, [path]), expected
+                )
+        self.assertEqual(
+            select_tests.select_targets(self.repo_root, expected[2]), expected
+        )
+        for path in (f"src/flaggems_vllm/ops/{op}.py", f"benchmark/test_{op}.py"):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    select_tests.select_targets(self.repo_root, [path]),
+                    ("selected", [f"tests/test_{op}.py"], [f"benchmark/test_{op}.py"]),
+                )
+
+    def test_model_exports_and_shared_code_select_affected_suites(self):
+        files = ["m1/test_x.py", "m1/test_y.py", "m2/test_x.py"]
+        for root in ("tests", "benchmark"):
+            self.make_file(f"{root}/test_legacy.py")
+            for name in files:
+                self.make_file(f"{root}/test_models/{name}")
+
+        for path, affected in (
+            ("m1/__init__.py", files[:2]),
+            ("m1/common/ops/__init__.py", files[:2]),
+            ("m1/ascend/ops/helpers.py", files[:2]),
+            ("common/ops/shared.py", files),
+            ("__init__.py", files),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    select_tests.select_targets(
+                        self.repo_root, [f"src/flaggems_vllm/models/{path}"]
+                    ),
+                    (
+                        "selected",
+                        [f"tests/test_models/{name}" for name in affected],
+                        [f"benchmark/test_models/{name}" for name in affected],
+                    ),
+                )
+
+    def test_model_tuning_key_uses_source_model_scope(self):
+        path = "src/flaggems_vllm/models/m1/common/ops/x.py"
+        self.make_file(path)
+        (self.repo_root / path).write_text(
+            'get_tuned_config("x_key")', encoding="utf-8"
+        )
+        for root in ("tests", "benchmark"):
+            self.make_file(f"{root}/test_x.py")
+            self.make_file(f"{root}/test_models/m1/test_x.py")
+        self.assertEqual(
+            select_tests._targets_for_tuning_keys(
+                self.repo_root,
+                {"x_key"},
+                set(select_tests.existing_tests(self.repo_root)),
+                set(select_tests.existing_benchmarks(self.repo_root)),
+            ),
+            (
+                {"tests/test_models/m1/test_x.py"},
+                {"benchmark/test_models/m1/test_x.py"},
+                set(),
+            ),
+        )
+
+    def test_lightning_attention_and_linear_decode_select_separate_suites(self):
+        prefill, decode = "lightning_attention", "linear_decode_forward"
+        for op in (prefill, decode):
+            self.make_file(f"tests/test_{op}.py")
+            self.make_file(f"benchmark/test_{op}.py")
+
+        def check(source, *expected):
+            with self.subTest(source=source):
+                _, tests, benchmarks = select_tests.select_targets(
+                    self.repo_root, [source]
+                )
+                self.assertEqual(tests, [f"tests/test_{op}.py" for op in expected])
+                self.assertEqual(
+                    benchmarks, [f"benchmark/test_{op}.py" for op in expected]
+                )
+
+        root = "src/flaggems_vllm/runtime/backend"
+        check(f"{root}/_enflame/ops/{prefill}.py", prefill, decode)
+        for op in (prefill, decode):
+            check(f"src/flaggems_vllm/ops/{op}.py", op)
+            for backend in ("_hygon", "_metax", "_mthreads"):
+                check(f"{root}/{backend}/ops/{op}.py", op)
+
+            # These prefill files also define helpers used by decode.
+            affected = (prefill, decode) if op == prefill else (decode,)
+            check(f"tests/test_{op}.py", *affected)
+            check(f"benchmark/test_{op}.py", *affected)
+            for backend in ("_ascend", "_nvidia/hopper", "_thead"):
+                check(f"{root}/{backend}/ops/{op}.py", *affected)
+
+    def test_megamhc_helpers_select_operator_tests_and_benchmarks(self):
+        self.make_file("tests/test_megamhc.py")
+        self.make_file("benchmark/test_megamhc.py")
+        for source in (
+            "megamhc.py",
+            "megamhc_kernel.py",
+            "megamhc_post_async.py",
+            "megamhc_tle.py",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(
+                    select_tests.select_targets(
+                        self.repo_root,
+                        [f"src/flaggems_vllm/runtime/backend/_thead/ops/{source}"],
+                    ),
+                    (
+                        "smoke",
+                        ["tests/test_megamhc.py"],
+                        ["benchmark/test_megamhc.py"],
+                    ),
+                )
+
     def test_environment_and_operator_changes_are_combined(self):
         self.make_file("tests/test_mul.py")
 
@@ -59,12 +189,12 @@ class SelectTestsTest(TemporaryRepositoryTestCase):
         self.assertEqual(benchmarks, [])
 
     def test_flaggems_environment_helper_triggers_preflight(self):
-        self.assertEqual(
-            select_tests.select_targets(
-                self.repo_root, ["tools/prepare-flaggems-ci-env.sh"]
-            ),
-            ("smoke", [], []),
-        )
+        for path in ("tools/install_flag_gems.sh", "tools/prepare-flaggems-ci-env.sh"):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    select_tests.select_targets(self.repo_root, [path]),
+                    ("smoke", [], []),
+                )
 
     def test_unknown_operator_change_selects_all_tests(self):
         self.make_file("tests/test_first.py")
@@ -101,6 +231,121 @@ class SelectTestsTest(TemporaryRepositoryTestCase):
                 )
                 self.assertEqual(benchmarks, [])
 
+    def test_new_operator_with_init_and_tuning_selects_only_target_test(self):
+        def git(*args: str) -> str:
+            return subprocess.check_output(
+                ["git", *args], cwd=self.repo_root, text=True
+            ).strip()
+
+        def write(rel: str, content: str) -> None:
+            target = self.repo_root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+
+        git("init")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@example.invalid")
+        write("tests/test_unrelated.py", "def test_ok(): pass\n")
+        write("tests/test_min_p.py", "def test_min_p(): pass\n")
+        write(
+            "src/flaggems_vllm/ops/min_p.py",
+            'def f(): return get_tuned_config("min_p_single_tile")\n',
+        )
+        write(
+            "src/flaggems_vllm/ops/__init__.py",
+            'from flaggems_vllm.ops.min_p import min_p\n__all__ = ["min_p"]\n',
+        )
+        write(
+            "src/flaggems_vllm/__init__.py",
+            '_COMPAT_OP_ALIASES = {}\n__all__ = [\n    "min_p",\n]\n',
+        )
+        write(
+            "src/flaggems_vllm/runtime/backend/_nvidia/tune_configs.yaml",
+            "min_p_single_tile:\n  - META: {WARPS: 2}\n",
+        )
+        git("add", ".")
+        git("commit", "-m", "base")
+        base_sha = git("rev-parse", "HEAD")
+
+        # Simulate adding a brand-new operator (like PR #1808).
+        write(
+            "src/flaggems_vllm/ops/apply_grammar_bitmask.py",
+            'def op(): return get_tuned_config("apply_grammar_bitmask")\n',
+        )
+        write("tests/test_apply_grammar_bitmask.py", "def test_new(): pass\n")
+        write(
+            "src/flaggems_vllm/ops/__init__.py",
+            "from flaggems_vllm.ops.apply_grammar_bitmask import apply_grammar_bitmask\n"
+            "from flaggems_vllm.ops.min_p import min_p\n"
+            '__all__ = ["apply_grammar_bitmask", "min_p"]\n',
+        )
+        write(
+            "src/flaggems_vllm/__init__.py",
+            '_COMPAT_OP_ALIASES = {}\n__all__ = [\n    "apply_grammar_bitmask",\n    "min_p",\n]\n',
+        )
+        write(
+            "src/flaggems_vllm/runtime/backend/_nvidia/tune_configs.yaml",
+            "min_p_single_tile:\n  - META: {WARPS: 2}\n"
+            "apply_grammar_bitmask:\n  - META: {BLOCK_SIZE: 128}\n",
+        )
+        git("add", ".")
+        git("commit", "-m", "add op")
+        head_sha = git("rev-parse", "HEAD")
+
+        mode, tests, _ = select_tests.select_targets(
+            self.repo_root,
+            [
+                "src/flaggems_vllm/__init__.py",
+                "src/flaggems_vllm/ops/__init__.py",
+                "src/flaggems_vllm/ops/apply_grammar_bitmask.py",
+                "src/flaggems_vllm/runtime/backend/_nvidia/tune_configs.yaml",
+                "tests/test_apply_grammar_bitmask.py",
+            ],
+            diff_range=f"{base_sha}...{head_sha}",
+        )
+        self.assertEqual(mode, "smoke")
+        self.assertEqual(tests, ["tests/test_apply_grammar_bitmask.py"])
+
+        # Tuning-only edit selects only the op using that tuning key.
+        write(
+            "src/flaggems_vllm/runtime/backend/_nvidia/tune_configs.yaml",
+            "min_p_single_tile:\n  - META: {WARPS: 4}\n"
+            "apply_grammar_bitmask:\n  - META: {BLOCK_SIZE: 128}\n",
+        )
+        git("add", ".")
+        git("commit", "-m", "tune min_p")
+        tune_sha = git("rev-parse", "HEAD")
+        mode, tests, _ = select_tests.select_targets(
+            self.repo_root,
+            ["src/flaggems_vllm/runtime/backend/_nvidia/tune_configs.yaml"],
+            diff_range=f"{head_sha}...{tune_sha}",
+        )
+        self.assertEqual(mode, "smoke")
+        self.assertEqual(tests, ["tests/test_min_p.py"])
+
+        # Core init logic change outside __all__ still fails closed.
+        write(
+            "src/flaggems_vllm/__init__.py",
+            '_COMPAT_OP_ALIASES = {"x": "y"}\n__all__ = [\n    "apply_grammar_bitmask",\n    "min_p",\n]\n',
+        )
+        git("add", ".")
+        git("commit", "-m", "edit init alias")
+        alias_sha = git("rev-parse", "HEAD")
+        mode, tests, _ = select_tests.select_targets(
+            self.repo_root,
+            ["src/flaggems_vllm/__init__.py"],
+            diff_range=f"{tune_sha}...{alias_sha}",
+        )
+        self.assertEqual(mode, "smoke")
+        self.assertEqual(
+            tests,
+            [
+                "tests/test_apply_grammar_bitmask.py",
+                "tests/test_min_p.py",
+                "tests/test_unrelated.py",
+            ],
+        )
+
     def test_marlin_kernels_select_their_backend_entry_targets(self):
         self.make_file("tests/test_fused_marlin_moe.py")
         self.make_file("tests/test_unrelated.py")
@@ -128,6 +373,7 @@ class SelectTestsTest(TemporaryRepositoryTestCase):
     def test_benchmark_changes_keep_functional_tests_without_benchmarks(self):
         cases = (
             ("deep/nested/test_mul.py", "tests/deep/nested/test_mul.py"),
+            ("test_models/m1/test_mul.py", "tests/test_models/m1/test_mul.py"),
             ("test_fused_marlin_moe_w8a16_fp8.py", "tests/test_fused_marlin_moe.py"),
             ("test_fused_marlin_moe_w8a16_int8.py", "tests/test_fused_marlin_moe.py"),
         )
@@ -352,6 +598,9 @@ class SelectBackendsTest(unittest.TestCase):
             "label": "vendor/NVIDIA",
             "gpu_check": "tools/gpu_check_nvidia.sh",
             "enabled": True,
+            "run_by_default": True,
+            "timeout_minutes": 60,
+            "uv_refresh": "1",
         },
     ]
 
@@ -364,7 +613,7 @@ class SelectBackendsTest(unittest.TestCase):
         )
         self.assertEqual([entry["backend"] for entry in selected], ["ascend-cann900"])
 
-    def test_all_enabled_still_excludes_nvidia(self):
+    def test_all_enabled_includes_nvidia_h20(self):
         selected = select_backends.select_backends(
             self.registry,
             set(),
@@ -373,7 +622,37 @@ class SelectBackendsTest(unittest.TestCase):
         )
         self.assertEqual(
             [entry["backend"] for entry in selected],
-            ["ascend-cann900", "kunlunxin"],
+            ["ascend-cann900", "kunlunxin", "nvidia-cuda133"],
+        )
+
+    def test_include_defaults_selects_run_by_default_backends(self):
+        selected_without_defaults = select_backends.select_backends(
+            self.registry,
+            set(),
+            all_enabled=False,
+            auto_selected_backends=set(),
+            include_defaults=False,
+        )
+        self.assertEqual(selected_without_defaults, [])
+
+        selected = select_backends.select_backends(
+            self.registry,
+            set(),
+            all_enabled=False,
+            auto_selected_backends=set(),
+            include_defaults=True,
+        )
+        self.assertEqual(
+            selected,
+            [
+                {
+                    "backend": "nvidia-cuda133",
+                    "runner_label": "h20",
+                    "gpu_check": "tools/gpu_check_nvidia.sh",
+                    "timeout_minutes": 60,
+                    "uv_refresh": "1",
+                }
+            ],
         )
 
     def test_backend_source_change_selects_vendor_without_a_label(self):
@@ -426,7 +705,7 @@ class SelectBackendsTest(unittest.TestCase):
         )
         self.assertEqual(
             [entry["backend"] for entry in selected],
-            ["ascend-cann900", "kunlunxin"],
+            ["ascend-cann900", "kunlunxin", "nvidia-cuda133"],
         )
 
     def test_loads_auto_selected_backends_from_capabilities(self):
@@ -491,7 +770,7 @@ class SelectBackendsTest(unittest.TestCase):
                 auto_selected_backends={"misspelled-backend"},
             )
 
-    def test_explicit_selection_cannot_enable_disabled_or_nvidia_backends(self):
+    def test_explicit_selection_cannot_enable_disabled_backends(self):
         registry = [
             {
                 "backend": "disabled-vendor",
@@ -499,6 +778,7 @@ class SelectBackendsTest(unittest.TestCase):
                 "label": "vendor/Disabled",
                 "gpu_check": "",
                 "enabled": False,
+                "run_by_default": True,
             },
             self.registry[2],
         ]
@@ -507,8 +787,35 @@ class SelectBackendsTest(unittest.TestCase):
             {"vendor/Disabled", "vendor/NVIDIA"},
             all_enabled=True,
             auto_selected_backends=set(),
+            include_defaults=True,
         )
-        self.assertEqual(selected, [])
+        self.assertEqual([entry["backend"] for entry in selected], ["nvidia-cuda133"])
+
+    def test_repository_registry_selects_h20_by_default(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        registry = select_backends.load_registry(repo_root / ".github/backends.json")
+        capabilities = select_backends.load_auto_selected_backends(
+            repo_root / ".github/backend-capabilities.json"
+        )
+        selected = select_backends.select_backends(
+            registry,
+            set(),
+            all_enabled=False,
+            auto_selected_backends=capabilities,
+            include_defaults=True,
+        )
+        self.assertEqual(
+            selected,
+            [
+                {
+                    "backend": "nvidia-cuda133",
+                    "runner_label": "h20",
+                    "gpu_check": "tools/gpu_check_nvidia.sh",
+                    "timeout_minutes": 60,
+                    "uv_refresh": "1",
+                }
+            ],
+        )
 
     def test_unrelated_source_change_does_not_select_a_vendor(self):
         selected = select_backends.select_backends(
@@ -560,19 +867,55 @@ class RunCiTargetsTest(TemporaryRepositoryTestCase):
             {"tests": [], "benchmarks": []},
         )
 
-    def test_iluvatar_policy_approves_only_mul_correctness(self):
+    def test_primary_backends_allow_all_selected_tests_and_allowlist_smoke(self):
         repo_root = Path(__file__).resolve().parents[1]
-        policy = run_ci_targets.load_policy(
-            repo_root / ".github/backend-capabilities.json", "iluvatar"
-        )
         targets = {
-            "tests": ["tests/test_mul.py", "tests/test_flash_mla.py"],
-            "benchmarks": ["benchmark/test_mul.py"],
+            "mode": "smoke",
+            "tests": ["tests/test_apply_grammar_bitmask.py", "tests/test_flash_mla.py"],
+            "benchmarks": ["benchmark/test_apply_grammar_bitmask.py"],
         }
+        for backend in (
+            "ascend-cann900",
+            "hygon",
+            "iluvatar",
+            "metax-maca3810",
+            "mthreads-musa520",
+            "thead",
+        ):
+            with self.subTest(backend=backend):
+                policy = run_ci_targets.load_policy(
+                    repo_root / ".github/backend-capabilities.json", backend
+                )
+                self.assertEqual(
+                    run_ci_targets.apply_policy(targets, policy)["tests"],
+                    targets["tests"],
+                )
+                smoke_only = run_ci_targets.apply_policy(
+                    {"mode": "smoke", "tests": [], "benchmarks": []}, policy
+                )
+                self.assertEqual(smoke_only["tests"], policy["smoke_tests"])
+                self.assertTrue(len(smoke_only["tests"]) > 0)
 
+    def test_smoke_whitelist_ignored_outside_smoke_mode(self):
+        policy = {
+            "allow_all_tests": True,
+            "tests_allow": [],
+            "smoke_tests": ["tests/test_smoke.py"],
+            "benchmarks_enabled": False,
+            "allow_all_benchmarks": False,
+            "benchmarks_allow": [],
+        }
         self.assertEqual(
-            run_ci_targets.apply_policy(targets, policy),
-            {"tests": ["tests/test_mul.py"], "benchmarks": []},
+            run_ci_targets.apply_policy(
+                {"mode": "skip", "tests": [], "benchmarks": []}, policy
+            ),
+            {"tests": [], "benchmarks": []},
+        )
+        self.assertEqual(
+            run_ci_targets.apply_policy(
+                {"mode": "smoke", "tests": [], "benchmarks": []}, policy
+            ),
+            {"tests": ["tests/test_smoke.py"], "benchmarks": []},
         )
 
     def test_benchmark_command_uses_bounded_iterations(self):
@@ -583,6 +926,20 @@ class RunCiTargetsTest(TemporaryRepositoryTestCase):
         self.assertEqual(commands[0][commands[0].index("--warmup") + 1], "1")
         self.assertIn("--iter", commands[0])
         self.assertEqual(commands[0][commands[0].index("--iter") + 1], "1")
+
+    def test_benchmark_command_places_targets_before_conftest_options(self):
+        commands = run_ci_targets.build_commands(
+            {
+                "tests": [],
+                "benchmarks": [
+                    "benchmark/test_a.py",
+                    "benchmark/test_b.py",
+                ],
+            }
+        )
+        cmd = commands[0]
+        self.assertLess(cmd.index("benchmark/test_a.py"), cmd.index("--level"))
+        self.assertLess(cmd.index("benchmark/test_b.py"), cmd.index("--level"))
 
     def test_rejects_unsafe_or_malformed_targets(self):
         with self.assertRaises(ValueError):
@@ -634,7 +991,7 @@ class IluvatarForkSelectionIntegrationTest(TemporaryRepositoryTestCase):
         )
         approved = run_ci_targets.apply_policy(
             # Normal pull requests pass --no-benchmarks in unittest.yaml.
-            {"tests": selected_tests, "benchmarks": []},
+            {"mode": "smoke", "tests": selected_tests, "benchmarks": []},
             policy,
         )
 
@@ -706,12 +1063,14 @@ class NoFlagGemsSourceDependencyTest(unittest.TestCase):
         platforms = yaml.safe_load(
             (repo_root / ".github/configs/ci-backends.yaml").read_text(encoding="utf-8")
         )["platforms"]
-        # The H20 bare host (nvidia-cuda133) is recorded for reference only;
-        # select_backends never routes NVIDIA entries.
+        # Enabled container platforms must not overlap with bare-runner
+        # backends. `platforms.nvidia` (A100 NGC image) is `enabled: false` and
+        # used only by `triton-test`, while H20 (`nvidia-cuda133`) runs on the
+        # bare runner lane in `backends.json`.
         containerized = {
             entry["backend"]
             for entry in platforms.values()
-            if not entry["backend"].startswith("nvidia")
+            if entry.get("enabled", True)
         }
         bare = {entry["backend"] for entry in registry}
         self.assertEqual(containerized & bare, set())
@@ -1027,41 +1386,48 @@ class CiWorkflowPolicyTest(unittest.TestCase):
         self.assertIn("inputs.run_non_nvidia == true", all_enabled)
         self.assertIn("'ci/all-vendors'", all_enabled)
 
-    def test_forks_are_allowed_only_on_the_non_nvidia_lane(self):
+    def test_triton_test_on_a100_and_h20_backend_allow_forks(self):
         repo_root = Path(__file__).resolve().parents[1]
         workflow = (repo_root / ".github/workflows/unittest.yaml").read_text(
             encoding="utf-8"
         )
+        matrix_workflow = (
+            repo_root / ".github/workflows/backend-test-matrix.yaml"
+        ).read_text(encoding="utf-8")
         author_guard = "github.event.pull_request.user.login != 'dependabot[bot]'"
         repository_guard = (
             "github.event.pull_request.head.repo.full_name == github.repository"
         )
-        nvidia_label_opt_in = (
-            "contains(fromJSON(needs.preprocess.outputs.labels), 'ci/nvidia')"
-        )
-        nvidia_job = workflow.split("  python-op:", maxsplit=1)[1].split(
+
+        # H20 must not live under `python-op` or skip fork PRs without `ci/nvidia`.
+        self.assertNotIn("  python-op:", workflow)
+        self.assertNotIn(repository_guard, workflow)
+        self.assertNotIn("ci/nvidia", workflow)
+
+        triton_job = workflow.split("  triton-test:", maxsplit=1)[1].split(
             "  backend-tests:", maxsplit=1
         )[0]
-        non_nvidia_job = workflow.split("  backend-tests:", maxsplit=1)[1].split(
-            "  vendor-container-tests:", maxsplit=1
+        backend_job = workflow.split("  backend-tests:", maxsplit=1)[1].split(
+            "  unittest-required:", maxsplit=1
         )[0]
 
-        self.assertIn(repository_guard, nvidia_job)
-        self.assertIn(nvidia_label_opt_in, nvidia_job)
-        self.assertNotIn(repository_guard, non_nvidia_job)
-        self.assertNotIn("ci/nvidia", non_nvidia_job)
-        self.assertIn(author_guard, nvidia_job)
-        self.assertIn(author_guard, non_nvidia_job)
+        self.assertIn(author_guard, triton_job)
+        self.assertIn(author_guard, backend_job)
+        self.assertIn("triton_runner_labels_json", triton_job)
+        self.assertIn("triton_container_json", triton_job)
+        self.assertIn("uses: ./.github/workflows/backend-test.yaml", triton_job)
+        self.assertIn("uses: ./.github/workflows/backend-test-matrix.yaml", backend_job)
+        self.assertIn("uv_refresh: ${{ matrix.uv_refresh }}", matrix_workflow)
         self.assertNotIn("github.actor != 'dependabot[bot]'", workflow)
 
-    def test_labels_come_from_the_api_after_triage(self):
+    def test_labels_are_computed_from_base_and_api_without_waiting(self):
         repo_root = Path(__file__).resolve().parents[1]
         workflow = (repo_root / ".github/workflows/unittest.yaml").read_text(
             encoding="utf-8"
         )
-        self.assertLess(
-            workflow.index("id: wait-for-triage"), workflow.index("id: get-labels")
-        )
+        self.assertNotIn("id: wait-for-triage", workflow)
+        self.assertIn("baseSha = context.payload.pull_request.base.sha", workflow)
+        self.assertIn("ref: baseSha", workflow)
         self.assertLess(
             workflow.index("id: get-labels"), workflow.index("id: select-backends")
         )
@@ -1083,13 +1449,13 @@ class CiSummaryTest(unittest.TestCase):
     def run_summary(self, **overrides):
         values = {
             "PREPROCESS_RESULT": "success",
-            "NVIDIA_RESULT": "skipped",
-            "NON_NVIDIA_RESULT": "skipped",
+            "TRITON_RESULT": "skipped",
+            "BACKEND_RESULT": "skipped",
             "SHOULD_RUN": "false",
-            "HAS_NON_NVIDIA_BACKENDS": "false",
+            "HAS_BACKENDS": "false",
+            "TRITON_LABELED": "false",
             "EVENT_NAME": "push",
-            "NVIDIA_RUN_ALLOWED": "true",
-            "NON_NVIDIA_RUN_ALLOWED": "true",
+            "RUN_ALLOWED": "true",
         }
         values.update(overrides)
         return subprocess.run(
@@ -1102,34 +1468,34 @@ class CiSummaryTest(unittest.TestCase):
 
     def test_expected_results_succeed(self):
         cases = {
-            "trusted_nvidia_only": {
-                "SHOULD_RUN": "true",
-                "NVIDIA_RESULT": "success",
+            "triton_only_by_label": {
+                "EVENT_NAME": "pull_request",
+                "TRITON_LABELED": "true",
+                "TRITON_RESULT": "success",
             },
-            "trusted_full_matrix": {
+            "full_matrix_including_h20": {
                 "SHOULD_RUN": "true",
-                "HAS_NON_NVIDIA_BACKENDS": "true",
-                "NVIDIA_RESULT": "success",
-                "NON_NVIDIA_RESULT": "success",
+                "HAS_BACKENDS": "true",
+                "TRITON_RESULT": "success",
+                "BACKEND_RESULT": "success",
+            },
+            "fork_pr_runs_triton_and_h20_backends": {
+                "SHOULD_RUN": "true",
+                "HAS_BACKENDS": "true",
+                "EVENT_NAME": "pull_request",
+                "TRITON_RESULT": "success",
+                "BACKEND_RESULT": "success",
             },
             "pr_backend_preflight_only": {
-                "HAS_NON_NVIDIA_BACKENDS": "true",
+                "HAS_BACKENDS": "true",
                 "EVENT_NAME": "pull_request",
-                "NON_NVIDIA_RESULT": "success",
-            },
-            "untrusted_fork": {
-                "SHOULD_RUN": "true",
-                "HAS_NON_NVIDIA_BACKENDS": "true",
-                "EVENT_NAME": "pull_request",
-                "NVIDIA_RUN_ALLOWED": "false",
-                "NON_NVIDIA_RESULT": "success",
+                "BACKEND_RESULT": "success",
             },
             "dependabot_fork": {
                 "SHOULD_RUN": "true",
-                "HAS_NON_NVIDIA_BACKENDS": "true",
+                "HAS_BACKENDS": "true",
                 "EVENT_NAME": "pull_request",
-                "NVIDIA_RUN_ALLOWED": "false",
-                "NON_NVIDIA_RUN_ALLOWED": "false",
+                "RUN_ALLOWED": "false",
             },
             "no_targets": {},
         }
@@ -1142,18 +1508,24 @@ class CiSummaryTest(unittest.TestCase):
     def test_missing_or_unexpected_results_fail(self):
         cases = {
             "preparation_failed": {"PREPROCESS_RESULT": "failure"},
-            "expected_nvidia_skipped": {
+            "expected_triton_skipped": {
                 "SHOULD_RUN": "true",
-                "NVIDIA_RESULT": "skipped",
+                "TRITON_RESULT": "skipped",
+            },
+            "expected_backend_skipped": {
+                "SHOULD_RUN": "true",
+                "HAS_BACKENDS": "true",
+                "TRITON_RESULT": "success",
+                "BACKEND_RESULT": "skipped",
             },
             "expected_backend_failed": {
                 "SHOULD_RUN": "true",
-                "HAS_NON_NVIDIA_BACKENDS": "true",
-                "NVIDIA_RESULT": "success",
-                "NON_NVIDIA_RESULT": "failure",
+                "HAS_BACKENDS": "true",
+                "TRITON_RESULT": "success",
+                "BACKEND_RESULT": "failure",
             },
-            "unexpected_backend_run": {"NON_NVIDIA_RESULT": "success"},
-            "unexpected_nvidia_run": {"NVIDIA_RESULT": "success"},
+            "unexpected_backend_run": {"BACKEND_RESULT": "success"},
+            "unexpected_triton_run": {"TRITON_RESULT": "success"},
         }
 
         for name, values in cases.items():
@@ -1363,71 +1735,486 @@ class ConftestDeviceProbeTest(unittest.TestCase):
             self.assertIn("2 passed", proc.stdout)
 
 
-class FlagGemsIndexProbeTest(unittest.TestCase):
-    def test_backends_yaml_flag_gems_indexes_end_with_slash(self):
+class InstallFlagGemsTest(TemporaryRepositoryTestCase):
+    def test_installers_use_only_daily_and_propagate_failure(self):
         import yaml
 
-        repo_root = Path(__file__).resolve().parents[1]
-        data = yaml.safe_load(
-            (repo_root / "src/flaggems_vllm/backends.yaml").read_text(encoding="utf-8")
+        root = Path(__file__).resolve().parents[1]
+        registry = yaml.safe_load(
+            (root / "src/flaggems_vllm/backends.yaml").read_text(encoding="utf-8")
         )
-        for key in ("flag_gems_index", "flag_gems_fallback_index"):
-            url = data[key]
-            self.assertTrue(url.endswith("/"), f"{key} must end with '/': {url!r}")
+        daily = "https://resource.flagos.net/repository/flagos-pypi-daily/simple/"
+        for mode, index_arg, env_vars in (
+            (
+                "pip",
+                "--index-url",
+                ("PIP_EXTRA_INDEX_URL", "PIP_FIND_LINKS", "PIP_NO_INDEX"),
+            ),
+            ("uv", "--default-index", ("UV_INDEX", "UV_FIND_LINKS", "UV_NO_INDEX")),
+        ):
+            with self.subTest(mode=mode):
+                fake_installer = self.repo_root / mode
+                fake_installer.write_text(
+                    '#!/bin/bash\nprintf "%s\\n" "$@"\n'
+                    + "env | grep -E '^({})=' || true\n".format("|".join(env_vars))
+                    + "exit 42\n",
+                    encoding="utf-8",
+                )
+                fake_installer.chmod(0o755)
+                env = {
+                    **os.environ,
+                    **dict.fromkeys(env_vars, "https://mirror.invalid/simple"),
+                    "BASH_ENV": os.devnull,
+                    "PATH": str(self.repo_root) + os.pathsep + os.environ["PATH"],
+                    "DRY_RUN": "0",
+                    "FLAG_GEMS_VERSION": "",
+                }
+                proc = subprocess.run(
+                    [
+                        "bash",
+                        str(root / "tools/install_flag_gems.sh"),
+                        mode,
+                        str(fake_installer),
+                    ],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 42, proc.stderr)
+                args = proc.stdout.splitlines()
+                self.assertEqual(args.count("install"), 1)
+                self.assertEqual(args[args.index(index_arg) + 1], daily)
+                self.assertIn("--no-deps", args)
+                self.assertIn(f"flag-gems=={registry['flag_gems_version']}", args)
+                self.assertNotIn("mirror.invalid", proc.stdout)
+                if mode == "pip":
+                    self.assertIn("--timeout", args)
+                    self.assertIn("--retries", args)
 
-    def test_setup_sh_index_probe_handles_404_without_trailing_slash(self):
-        import http.server
+
+class VendorContainerSetupContractTest(unittest.TestCase):
+    def test_no_venv_compiler_selection(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "sitecustomize.py").write_text(
+                textwrap.dedent(
+                    """\
+                    import importlib.metadata as metadata
+                    import os
+
+                    original_version = metadata.version
+
+                    def version(name):
+                        if name != "flagtree":
+                            return original_version(name)
+                        installed = os.environ["TEST_FLAGTREE_VERSION"]
+                        if not installed:
+                            raise metadata.PackageNotFoundError(name)
+                        return installed
+
+                    metadata.version = version
+                    """
+                ),
+                encoding="utf-8",
+            )
+            for backend, version, compiler, expected in (
+                ("hygon", "", "", "FlagTree"),
+                ("hygon", "0.6.0", "", "FlagTree"),
+                ("hygon", "0.7.1a1+hcu3.6", "", "keep"),
+                ("amd-rocm", "", "", "keep"),
+                ("nvidia-cuda133", "", "triton", "Triton"),
+                ("nvidia-cuda133", "", "keep", "keep"),
+            ):
+                with self.subTest(backend=backend, version=version, compiler=compiler):
+                    proc = subprocess.run(
+                        [
+                            "bash",
+                            str(root / "tools/setup.sh"),
+                            backend,
+                            "--no-venv",
+                            "--dry-run",
+                            "--skip-smoke",
+                        ],
+                        env={
+                            **os.environ,
+                            "BASH_ENV": os.devnull,
+                            "PYTHON": sys.executable,
+                            "PYTHONPATH": tmp,
+                            "TEST_FLAGTREE_VERSION": version,
+                            "SKIP_BACKEND_DEPS": "1",
+                            "SKIP_FLAGGEMS": "1",
+                            "SKIP_PROJECT": "1",
+                            "SKIP_VLLM": "1",
+                            "SKIP_COMPILER": "0",
+                            "STRICT_TRITON_IMPORT": "0",
+                            "USE_FLAGTREE": "",
+                            "COMPILER": compiler,
+                        },
+                        text=True,
+                        capture_output=True,
+                        timeout=30,
+                        check=True,
+                    )
+                    self.assertEqual(
+                        "Installing FlagTree" in proc.stdout, expected == "FlagTree"
+                    )
+                    self.assertEqual(
+                        "Installing Triton" in proc.stdout, expected == "Triton"
+                    )
+                    self.assertEqual("COMPILER=keep" in proc.stdout, expected == "keep")
+
+    def test_setup_installs_ascend_shmem_before_compiler_in_both_modes(self):
+        root = Path(__file__).resolve().parents[1]
+        for backend, no_venv, skip_backend_deps in (
+            ("ascend-cann900", "1", ""),
+            ("ascend-cann900", "0", "0"),
+            ("ascend-cann900", "0", "1"),
+            ("ascend-cann850", "1", ""),
+            ("nvidia-cuda128", "1", ""),
+        ):
+            with self.subTest(
+                backend=backend, no_venv=no_venv, skip_backend_deps=skip_backend_deps
+            ):
+                proc = subprocess.run(
+                    ["bash", str(root / "tools/setup.sh"), backend, "--dry-run"],
+                    env={
+                        **os.environ,
+                        "BASH_ENV": os.devnull,
+                        "PYTHON": sys.executable,
+                        "NO_VENV": no_venv,
+                        "SKIP_BACKEND_DEPS": skip_backend_deps,
+                        "SKIP_FLAGGEMS": "1",
+                        "SKIP_PROJECT": "1",
+                        "SKIP_VLLM": "1",
+                        "SKIP_SMOKE": "1",
+                        "SKIP_COMPILER": "0",
+                        "COMPILER": "flagtree",
+                        "STRICT_TRITON_IMPORT": "0",
+                    },
+                    text=True,
+                    capture_output=True,
+                    timeout=30,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                installs = [
+                    line for line in proc.stdout.splitlines() if "cann-shmem" in line
+                ]
+                if backend != "ascend-cann900":
+                    self.assertEqual(installs, [])
+                    continue
+                self.assertEqual(len(installs), 1)
+                self.assertIn("install (flagos index)", installs[0])
+                self.assertIn("cann-shmem==1.6.0", installs[0])
+                self.assertEqual("--no-deps" in installs[0], no_venv == "1")
+                self.assertNotIn("torch", installs[0])
+                self.assertLess(
+                    proc.stdout.index("cann-shmem==1.6.0"),
+                    proc.stdout.index("Installing FlagTree"),
+                )
+
+    def test_runtime_deps_keep_sqlalchemy_compatible_with_flag_gems(self):
+        import yaml
+
+        root = Path(__file__).resolve().parents[1]
+        registry = yaml.safe_load(
+            (root / "src/flaggems_vllm/backends.yaml").read_text(encoding="utf-8")
+        )
+        runtime_deps = registry["runtime_deps"]
+        self.assertIn("sqlalchemy>=1.4.31,<2.1", runtime_deps)
+
+    def test_setup_sh_no_venv_compiler_install_uninstalls_vendor_packages_and_uses_no_deps(
+        self,
+    ):
+        root = Path(__file__).resolve().parents[1]
+        setup_sh = (root / "tools/setup.sh").read_text(encoding="utf-8")
+        self.assertIn(
+            "uninstall_packages flagtree triton triton-ascend triton-gcu", setup_sh
+        )
+        self.assertIn("--no-deps --only-binary=:all:", setup_sh)
+        self.assertIn("probe_flagos_index", setup_sh)
+
+    def test_filter_missing_no_venv_deps_skips_preinstalled_modules(self):
         import re
-        import threading
 
-        repo_root = Path(__file__).resolve().parents[1]
-        setup_sh = (repo_root / "tools/setup.sh").read_text(encoding="utf-8")
+        root = Path(__file__).resolve().parents[1]
+        setup_sh = (root / "tools/setup.sh").read_text(encoding="utf-8")
         match = re.search(
-            r"flag_gems_indexes_reachable\(\)\s*\{.*?<<'PY'.*?\n(.*?)\nPY\n\}",
+            r"filter_missing_no_venv_deps\(\)\s*\{.*?<<'PY'.*?\n(.*?)\nPY\n\}",
             setup_sh,
             re.DOTALL,
         )
-        self.assertIsNotNone(
-            match,
-            "flag_gems_indexes_reachable() Python probe not found in tools/setup.sh",
-        )
-        probe_script = match.group(1)
-
-        class NexusLikeHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                status = 200 if self.path == "/simple/" else 404
-                self.send_response(status)
-                self.end_headers()
-
-            def log_message(self, format, *args):
-                return
-
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), NexusLikeHandler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            proc = subprocess.run(
-                [sys.executable, "-", f"http://127.0.0.1:{port}/simple"],
-                input=probe_script,
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=2)
-
-        unreachable = subprocess.run(
-            [sys.executable, "-", f"http://127.0.0.1:{port}/simple"],
-            input=probe_script,
+        self.assertIsNotNone(match)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-",
+                "PyYAML>=6.0",
+                "definitely-missing-pkg-xyz>=1.0",
+            ],
+            input=match.group(1),
             text=True,
             capture_output=True,
-            check=False,
+            check=True,
         )
-        self.assertNotEqual(unreachable.returncode, 0)
+        self.assertEqual(proc.stdout.splitlines(), ["definitely-missing-pkg-xyz>=1.0"])
+
+    def test_setup_sh_probes_flagos_index_before_backend_runtime_deps(self):
+        root = Path(__file__).resolve().parents[1]
+        setup_sh = (root / "tools/setup.sh").read_text(encoding="utf-8")
+        probe_idx = setup_sh.index('probe_flagos_index "${FLAGOS_PYPI%/}/"')
+        install_idx = setup_sh.index(
+            'install_packages "${backend_runtime_args[@]}" "${BACKEND_RUNTIME_DEPS[@]}"'
+        )
+        self.assertLess(probe_idx, install_idx)
+
+    def test_ascend_cann850_disabled_in_bare_runner_registry(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        registry = select_backends.load_registry(repo_root / ".github/backends.json")
+        entries = {entry["backend"]: entry for entry in registry}
+        self.assertIn("ascend-cann850", entries)
+        self.assertFalse(entries["ascend-cann850"]["enabled"])
+        selected = select_backends.select_backends(
+            registry,
+            labels={"vendor/Ascend"},
+            all_enabled=True,
+            changed_files={"src/flaggems_vllm/runtime/backend/_ascend/ops/add.py"},
+            auto_selected_backends=select_backends.load_auto_selected_backends(
+                repo_root / ".github/backend-capabilities.json"
+            ),
+        )
+        self.assertNotIn("ascend-cann850", {entry["backend"] for entry in selected})
+
+    def test_verify_triton_install_verifies_flagtree_without_tle(self):
+        import re
+
+        root = Path(__file__).resolve().parents[1]
+        setup_sh = (root / "tools/setup.sh").read_text(encoding="utf-8")
+        match = re.search(
+            r"verify_triton_install\(\)\s*\{.*?<<'PY'\n(.*?)\nPY\n\}",
+            setup_sh,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        py_body = match.group(1)
+        self.assertNotIn("triton.experimental.tle", py_body)
+        self.assertNotIn("verify_ascend_tle_install", setup_sh)
+
+        def _write_dist(
+            site_dir: Path, name: str, version: str, files: dict[str, str | None]
+        ):
+            dist_dir = site_dir / f"{name}-{version}.dist-info"
+            dist_dir.mkdir(parents=True, exist_ok=True)
+            (dist_dir / "METADATA").write_text(
+                f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n",
+                encoding="utf-8",
+            )
+            records = []
+            for rel, content in files.items():
+                records.append(f"{rel},,")
+                if content is not None:
+                    target = site_dir / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(content, encoding="utf-8")
+            (dist_dir / "RECORD").write_text(
+                "\n".join(records) + "\n", encoding="utf-8"
+            )
+
+        def _run_verify(site_dir: Path, compiler: str):
+            runner = textwrap.dedent(
+                """\
+                import site, sys
+                _site_dir = sys.argv[1]
+                site.getsitepackages = lambda: [_site_dir]
+                sys.path.insert(0, _site_dir)
+                sys.argv = ["verify_triton_install", sys.argv[2]]
+                exec(compile(sys.stdin.read(), "verify_triton_install", "exec"))
+                """
+            )
+            return subprocess.run(
+                [sys.executable, "-c", runner, str(site_dir), compiler],
+                input=py_body,
+                text=True,
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            site_dir = Path(tmpdir)
+            (site_dir / "torch.py").write_text("", encoding="utf-8")
+            _write_dist(
+                site_dir,
+                "triton",
+                "3.5.0",
+                {"triton/__init__.py": "class Config: pass\n"},
+            )
+            # COMPILER=triton accepts plain triton distribution.
+            triton_ok = _run_verify(site_dir, "triton")
+            self.assertEqual(
+                triton_ok.returncode, 0, triton_ok.stdout + triton_ok.stderr
+            )
+            self.assertIn("triton install verified OK", triton_ok.stdout)
+
+            # COMPILER=flagtree must fail when only stock triton is present.
+            missing_ft = _run_verify(site_dir, "flagtree")
+            self.assertNotEqual(missing_ft.returncode, 0)
+            self.assertIn("flagtree distribution not found", missing_ft.stdout)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            site_dir = Path(tmpdir)
+            (site_dir / "torch.py").write_text("", encoding="utf-8")
+            _write_dist(
+                site_dir,
+                "flagtree",
+                "0.7.0",
+                {
+                    "flagtree/__init__.py": "__version__ = '0.7.0'\n",
+                    "triton/__init__.py": None,  # recorded but missing on disk
+                },
+            )
+            broken_ft = _run_verify(site_dir, "flagtree")
+            self.assertNotEqual(broken_ft.returncode, 0)
+            self.assertIn("recorded file(s) missing", broken_ft.stdout)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            site_dir = Path(tmpdir)
+            (site_dir / "torch.py").write_text("", encoding="utf-8")
+            _write_dist(
+                site_dir,
+                "flagtree",
+                "0.7.0",
+                {
+                    "flagtree/__init__.py": "__version__ = '0.7.0'\n",
+                    "triton/__init__.py": "class Config: pass\n",
+                },
+            )
+            # COMPILER=flagtree passes with intact flagtree+triton, without tle.
+            ft_ok = _run_verify(site_dir, "flagtree")
+            self.assertEqual(ft_ok.returncode, 0, ft_ok.stdout + ft_ok.stderr)
+            self.assertIn("flagtree install verified OK", ft_ok.stdout)
+
+
+class RandomTestWorkflowTest(unittest.TestCase):
+    def test_resolve_random_test_targets_container_and_bare_runners(self):
+        import resolve_random_test
+
+        root = Path(__file__).resolve().parents[1]
+        ci_backends = root / ".github/configs/ci-backends.yaml"
+        bare_registry = root / ".github/backends.json"
+
+        cases = [
+            ("h20", "bare", "h20", "nvidia-cuda133"),
+            ("a100", "container", "nvidia-a100-1", "nvidia-cuda133"),
+            ("ascend", "container", "flagcicd-910c", "ascend-cann900"),
+            ("cann9", "container", "flagcicd-910c", "ascend-cann900"),
+            ("metax", "container", "metax-mxc550-1", "metax-maca3810"),
+            ("hygon", "container", "hygon-bw1000-1", "hygon"),
+            ("mthreads", "container", "mthreads-s5000-1", "mthreads-musa520"),
+            ("thead", "container", "flagcicd-810e", "thead"),
+            ("iluvatar", "container", "iluvatar-bi-v150-1", "iluvatar"),
+            ("kunlunxin", "bare", "kunlunxin", "kunlunxin"),
+            ("custom-gpu-box", "bare", "custom-gpu-box", "custom-gpu-box"),
+        ]
+        for runner, mode, expected_label, expected_backend in cases:
+            with self.subTest(runner=runner):
+                resolved = resolve_random_test.resolve_target(
+                    runner,
+                    ci_backends_path=ci_backends,
+                    bare_registry_path=bare_registry,
+                )
+                self.assertEqual(resolved["mode"], mode)
+                self.assertEqual(resolved["runner_label"], expected_label)
+                self.assertEqual(resolved["backend"], expected_backend)
+                if mode == "container":
+                    self.assertTrue(resolved["container_image"])
+
+    def test_resolve_random_test_normalizes_csv_and_base_ref(self):
+        root = Path(__file__).resolve().parents[1]
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(root / "tools/resolve_random_test.py"),
+                "--runner",
+                "h20",
+                "--operators",
+                " grouped_topk , moe_align_block_size ",
+                "--gpus",
+                " 0, 1 ",
+                "--base-ref",
+                " main ",
+                "--format",
+                "json",
+            ],
+            cwd=root,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["ops"], "grouped_topk,moe_align_block_size")
+        self.assertEqual(payload["gpus"], "0,1")
+        self.assertEqual(payload["base_ref"], "main")
+        self.assertEqual(payload["fetch_depth"], "0")
+
+    def test_generate_summary_supports_single_compare_and_multi_op(self):
+        import run_random_test
+
+        root = Path(__file__).resolve().parents[1]
+        sample = {
+            "timestamp": "2026-12-17 13:00:00",
+            "env": {"architecture": "x86_64", "python": "3.12"},
+            "result": {
+                "grouped_topk": {
+                    "accuracy": {
+                        "status": "Passed",
+                        "duration": 1.0,
+                        "total": 2,
+                        "passed": 2,
+                        "skipped": 0,
+                        "failed": 0,
+                    },
+                    "performance": {
+                        "status": "OK",
+                        "duration": 2.0,
+                        "data": {
+                            "fp16": {
+                                "speedup": 1.25,
+                                "details": {
+                                    "(4,8)": {
+                                        "speedup": 1.25,
+                                        "base": 10.0,
+                                        "gems": 8.0,
+                                    }
+                                },
+                            }
+                        },
+                    },
+                }
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            results_dir = Path(tmpdir)
+            for sub in ("before", "after"):
+                (results_dir / sub).mkdir()
+                (results_dir / sub / "summary.json").write_text(
+                    json.dumps(sample), encoding="utf-8"
+                )
+            single_cmp = run_random_test.generate_summary(
+                root, results_dir=results_dir, ops="grouped_topk", compare=True
+            )
+            self.assertIn("Before", single_cmp)
+            self.assertIn("After", single_cmp)
+
+            multi_cmp = run_random_test.generate_summary(
+                root,
+                results_dir=results_dir,
+                ops="grouped_topk,moe_align_block_size",
+                compare=True,
+            )
+            self.assertIn("### Before", multi_cmp)
+            self.assertIn("### After", multi_cmp)
 
 
 if __name__ == "__main__":

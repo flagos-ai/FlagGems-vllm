@@ -2,13 +2,9 @@
 # Copyright 2026 FlagOS Contributors
 """Stable expert routing and activation permutation for Ascend NPUs."""
 
-import os
-import struct
 from functools import lru_cache
-from pathlib import Path
 
 import torch
-import torch_npu
 import triton
 import triton.language as tl
 from triton.language.extra.cann import extension as al
@@ -305,133 +301,28 @@ def cast_fp8_ids(ids, scratch):
     return out
 
 
-# A compiled launch accepts new tensor pointers on the caller's current stream.
-# Only code and launch geometry are cached. Route, activation and output storage
-# always belong to this invocation or its explicitly supplied vLLM scratch.
-_raw_stream = getattr(torch_npu._C, "_npu_getCurrentRawStreamNoWait", None)
-if _raw_stream is None:
-    _raw_stream = torch_npu._C._npu_getCurrentRawStream
+def _launch(kernel, grid, parameters, word_args=()):
+    grid = (grid, 1, 1)
+    runner = None
 
-
-def _native_call(compiled, args, parameters, grid, positions):
-    # The FlagTree 3.5 Ascend SIMD launcher uses an FFTS control address, two
-    # optional workspaces, signature arguments and three logical grid sizes.
-    # Other compiler ABIs and instrumented kernels use their own launcher.
-    if triton.__version__ != "3.5.1":
-        return None
-    try:
-        from triton.backends.ascend import utils
-    except ImportError:
-        return None
-
-    m = compiled.metadata
-    if (
-        not getattr(m, "arch", "").startswith("Ascend910B")
-        or getattr(m, "mix_mode", None) != "aiv"
-        or getattr(m, "force_simt_only", False)
-        or getattr(m, "debug", False)
-        or getattr(m, "debug_enabled", False)
-        or getattr(m, "instrumentation_mode", "")
-        or getattr(m, "lock_num", 0) > 0
-        or getattr(m, "workspace_size", 0) > 0
-        or getattr(compiled.run, "compile_only", False)
-        or getattr(compiled.run, "enable_msprof_register_tensor", False)
-        or any(
-            os.getenv(k, "").lower() in ("1", "true")
-            for k in ("TRITON_DEVICE_PRINT", "TRITON_ENABLE_SANITIZER")
-        )
-        or os.getenv("TRITON_ENABLE_TASKQUEUE", "true").lower() not in ("true", "1")
-    ):
-        return None
-    mod = _host_module()
-    if mod is None or not hasattr(mod, "call_plan"):
-        return None
-    ffts = utils.triton_support_ffts()
-    packed = bytearray(24 if ffts else 16)
-    fields = []
-    for name, ty in compiled.src.signature.items():
-        i = compiled.src.fn.arg_names.index(name)
-        if (
-            ty == "constexpr"
-            or i in compiled.src.constants
-            or name in compiled.src.constants
-        ):
-            continue
-        if ty.startswith("*") and i < len(args):
-            packed.extend(bytes(-len(packed) % 8))
-            fields.append((len(packed), positions[i]))
-            packed.extend(bytes(8))
-        elif ty in ("i32", "u32") and i >= len(args):
-            packed.extend(struct.pack("=I", parameters[i - len(args)]))
+    def launch_kernel(stream, *tensors):
+        nonlocal runner
+        if runner is None:
+            # Copy activations as 32-bit words, preserving FP8 payloads.
+            args = list(tensors)
+            for index in word_args:
+                args[index] = triton.reinterpret(args[index], tl.uint32)
+            # These kernels distribute tiles explicitly over vector cores.
+            options = (
+                {"enable_auto_blockify": False} if triton.__version__ == "3.5.1" else {}
+            )
+            compiled = kernel[grid](*args, *parameters, **options)
+            runner = compiled[grid]
         else:
-            return None
-    packed.extend(struct.pack("=III", *grid))
-    packed.extend(bytes(-len(packed) % 8))
-    if getattr(m, "enable_auto_blockify", None) is not False:
-        return None
-    return mod.call_plan(compiled.function, grid[0], ffts, bytes(packed), fields)
+            # The Triton runner binds fresh pointers on the current stream.
+            runner(*tensors, *parameters, stream=stream)
 
-
-class _Launch:
-    def __init__(self, kernel, grid, parameters, word_args=()):
-        self.kernel = kernel
-        self.grid = (grid, 1, 1)
-        self.parameters = parameters
-        self.word_args = word_args
-        self.runner = None
-        self.direct = None
-        self.native = None
-
-    def __call__(self, stream, *args):
-        if self.runner is not None:
-            self.runner(*args, *self.parameters, stream=stream)
-        else:
-            typed = list(args)
-            for i in self.word_args:
-                typed[i] = triton.reinterpret(typed[i], tl.uint32)
-            options = {}
-            if triton.__version__ == "3.5.1":
-                # The kernels distribute tiles explicitly over vector cores.
-                # vLLM can enable a second mapping pass globally on import.
-                options["enable_auto_blockify"] = False
-            compiled = self.kernel[self.grid](*typed, *self.parameters, **options)
-            self.runner = compiled[self.grid]
-            # Preserve the installed launcher's queue, workspace and profiler
-            # handling. Its standard ABI accepts aligned, validated NPU addresses.
-            callback = getattr(compiled, "run", None)
-            if (
-                triton.__version__ == "3.5.1"
-                and callback is not None
-                and getattr(callback, "launch", None) is not None
-                and not getattr(callback, "compile_only", False)
-                and not getattr(callback, "enable_msprof_register_tensor", False)
-                and not getattr(compiled.metadata, "debug_enabled", False)
-            ):
-                header = (
-                    *self.grid,
-                    None,
-                    compiled.function,
-                    compiled.packed_metadata,
-                    None,
-                    None,
-                    None,
-                )
-                self.direct = (
-                    callback.launch,
-                    header + (None,) * len(args) + self.parameters,
-                )
-                positions = (
-                    (2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14)
-                    if self.kernel is _sort_plan
-                    else (
-                        (0, 1, 4, 5, 13, 14, 6, 7, 8, 9, 10, 2, 3)
-                        if self.kernel in (_expert_merge, _merge_input_blocks)
-                        else tuple(range(len(args)))
-                    )
-                )
-                self.native = _native_call(
-                    compiled, args, self.parameters, self.grid, positions
-                )
+    return launch_kernel
 
 
 @triton.jit
@@ -1159,7 +1050,7 @@ def _schedule(device, rows, width, topk, experts, local, ep, sw, reuse, ids_dtyp
         # only one CTA writes the offsets, even for a one-token decode.
         tile = max(8, power(rows))
         q = min(tile, max(8, power(triton.cdiv(rows, 40))))
-        plan = _Launch(
+        plan = _launch(
             _compact,
             triton.cdiv(rows, q),
             (
@@ -1205,13 +1096,13 @@ def _schedule(device, rows, width, topk, experts, local, ep, sw, reuse, ids_dtyp
             )
         )
     )
-    plan = _Launch(
+    plan = _launch(
         _sort_plan,
         min(40, blocks),
         (rows, experts, local, block, power(experts), bins, by_block),
     )
     if by_block:
-        merge = _Launch(
+        merge = _launch(
             _merge_input_blocks,
             min(40, blocks),
             (
@@ -1235,7 +1126,7 @@ def _schedule(device, rows, width, topk, experts, local, ep, sw, reuse, ids_dtyp
     stripes = max(1, min(8, triton.cdiv(40, local)))
     used_bins = 2 * experts if ep else experts
     q = 64
-    merge = _Launch(
+    merge = _launch(
         _expert_merge,
         min(40, blocks + local * stripes + used_bins - local),
         (
@@ -1261,7 +1152,17 @@ def _schedule(device, rows, width, topk, experts, local, ep, sw, reuse, ids_dtyp
     return plan, merge, 2 * blocks * bins + blocks
 
 
-def _python_permute(
+_ACTIVATION_BYTES = {
+    torch.float16: 2,
+    torch.bfloat16: 2,
+    torch.float32: 4,
+    torch.uint8: 1,
+    torch.float8_e4m3fn: 1,
+    torch.float8_e5m2: 1,
+}
+
+
+def moe_permute(
     hidden_states,
     a1q_scale,
     topk_ids,
@@ -1273,36 +1174,29 @@ def _python_permute(
 ):
     x, ids, scale, mapping = hidden_states, topk_ids, a1q_scale, expert_map
     t, h = x.shape
-    k = ids.size(1)
+    ids_shape = ids.shape
+    ids_dtype = ids.dtype
+    k = ids_shape[1]
     r = t * k
     local = n_expert if n_local_expert == -1 else n_local_expert
     device = x.device
-    size = x.element_size()
-    w = h * size // 4
+    row_bytes = h * _ACTIVATION_BYTES.get(x.dtype, 0)
+    w = row_bytes // 4
+    scale_shape = scale.shape if scale is not None else ()
     if (
         device.type != "npu"
         or device.index != torch.npu.current_device()
         or not (0 < r <= 131072 and 0 < local <= n_expert <= 512 and 0 < w <= 8192)
-        or h * size % 16
-        or x.is_conj()
+        or row_bytes % 16
         or x.is_neg()
         or x.storage_offset()
         or not x.is_contiguous()
-        or x.dtype
-        not in (
-            torch.float16,
-            torch.bfloat16,
-            torch.float32,
-            torch.uint8,
-            torch.float8_e4m3fn,
-            torch.float8_e5m2,
-        )
         or not ids.is_contiguous()
         or ids.is_neg()
         or ids.storage_offset()
         or ids.device != device
-        or ids.dtype not in (torch.int32, torch.int64)
-        or ids.shape != (t, k)
+        or ids_dtype not in (torch.int32, torch.int64)
+        or ids_shape != (t, k)
         or permuted_hidden_states is not None
         or (
             mapping is not None
@@ -1318,14 +1212,14 @@ def _python_permute(
         or (
             scale is not None
             and (
-                scale.ndim != 2
-                or scale.shape[0] != t
+                len(scale_shape) != 2
+                or scale_shape[0] != t
                 or not scale.is_contiguous()
                 or scale.is_neg()
                 or scale.storage_offset()
                 or scale.device != device
                 or scale.dtype != torch.float32
-                or not 0 < scale.shape[1] <= 128
+                or not 0 < scale_shape[1] <= 128
             )
         )
     ):
@@ -1339,9 +1233,9 @@ def _python_permute(
             permuted_hidden_states,
             scratch,
         )
-    sw = 0 if scale is None else scale.shape[1]
-    sched = _schedule(
-        device.index,
+    sw = 0 if scale is None else scale_shape[1]
+    plan, merge, count_size = _schedule(
+        device,
         r,
         w,
         k,
@@ -1350,15 +1244,15 @@ def _python_permute(
         mapping is not None,
         sw,
         scratch is not None,
-        ids.dtype == torch.int32,
+        ids_dtype,
     )
-    out = x.new_empty((r, h))
-    scale_out = scale.new_empty((r, sw)) if sw else None
+    out = x.new_empty_strided((r, h), (h, 1))
+    scale_out = scale.new_empty_strided((r, sw), (sw, 1)) if sw else None
     keys = order = mapped = cast = None
     if scratch is None:
-        inv = ids.new_empty((r,), dtype=torch.int32)
+        inv = ids.new_empty_strided((r,), (1,), dtype=torch.int32)
         perm = torch.empty_like(inv)
-        off = ids.new_empty((local + 1,), dtype=torch.int64)
+        off = ids.new_empty_strided((local + 1,), (1,), dtype=torch.int64)
     else:
         assert scratch.device == device
         assert scratch.num_experts == n_expert and scratch.num_local_experts == local
@@ -1371,16 +1265,12 @@ def _python_permute(
         keys, order = scratch.permuted_experts_id, scratch.sorted_row_idx
         if mapping is not None:
             mapped = scratch.topk_ids_for_sort
-        if ids.dtype != torch.int32:
+        if ids_dtype != torch.int32:
             cast = scratch.topk_ids_int32
-    packed = counts = None
-    if sched[1] is not None:
-        packed = inv.new_empty((triton.cdiv(r, 8) * 8 + r,))
-        counts = inv.new_empty((sched[2],))
-    _execute(
-        sched,
-        device.index,
-        (
+    stream = triton.runtime.driver.active.get_current_stream(device.index)
+    if merge is None:
+        plan(
+            stream,
             x,
             scale,
             ids,
@@ -1394,378 +1284,10 @@ def _python_permute(
             order,
             mapped,
             cast,
-            packed,
-            counts,
-        ),
-    )
-    return out, scale_out, off, inv, perm
-
-
-# As for the other vendor MoE entries, this optional C++ bridge only handles
-# tensor metadata, allocating buffers and submitting Triton's stream-aware
-# runners. It never reads routes on the host or computes tensor values.
-_HOST_SOURCE = r"""
-#include <ATen/ops/empty.h>
-#include <torch/csrc/autograd/python_variable.h>
-#include <pybind11/pybind11.h>
-#include <array>
-#include <cstdint>
-#include <memory>
-#include <c10/core/DeviceGuard.h>
-#include <cstring>
-#ifdef MOE_NPU_QUEUE
-#include <runtime/runtime/rt.h>
-#include <torch_npu/csrc/framework/OpCommand.h>
-#include <torch_npu/csrc/core/npu/NPUStream.h>
-#include <torch_npu/csrc/framework/utils/OpPreparation.h>
-#endif
-
-namespace py = pybind11;
-using at::Tensor;
-
-static Tensor allocate(at::IntArrayRef shape, const at::TensorOptions& options) {
-#ifdef MOE_NPU_QUEUE
-    return at_npu::native::OpPreparation::apply_tensor_without_format(shape, options);
-#else
-    return at::empty(shape, options);
-#endif
-}
-
-static bool plain(py::handle o) { return THPVariable_CheckExact(o.ptr()); }
-static const Tensor& unwrap(py::handle o) { return THPVariable_Unpack(o.ptr()); }
-static bool dense(const Tensor& t, c10::Device d) {
-    return t.device() == d && t.layout() == c10::kStrided && t.is_contiguous()
-        && !t.is_conj() && !t.is_neg() && t.storage_offset() == 0
-        && t.storage().nbytes() >= static_cast<size_t>(t.nbytes())
-        && reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0;
-}
-
-#ifdef MOE_NPU_QUEUE
-struct CallPlan {
-    uintptr_t function;
-    uint32_t grid, size, nfields;
-    bool ffts;
-    alignas(8) std::array<uint8_t,256> args{};
-    std::array<std::pair<uint8_t,uint8_t>,15> fields{};
-};
-
-static CallPlan call_plan(uintptr_t fn, uint32_t grid, bool ffts, py::bytes data, py::list fields) {
-    std::string raw = data;
-    TORCH_CHECK(raw.size() <= 256 && raw.size() >= 16 && fields.size() <= 15);
-    CallPlan out{fn, grid, static_cast<uint32_t>(raw.size()), static_cast<uint32_t>(fields.size()), ffts};
-    memcpy(out.args.data(), raw.data(), raw.size());
-    for (size_t i = 0; i < fields.size(); ++i) {
-        auto f = fields[i].cast<py::tuple>();
-        auto pos = f[0].cast<size_t>(), index = f[1].cast<size_t>();
-        TORCH_CHECK(pos+sizeof(void*) <= raw.size() && index < 15);
-        out.fields[i] = {static_cast<uint8_t>(pos), static_cast<uint8_t>(index)};
-    }
-    return out;
-}
-
-static void bind(CallPlan& plan, const std::array<Tensor,15>& tensors) {
-    for (uint32_t i = 0; i < plan.nfields; ++i) {
-        const auto [pos, index] = plan.fields[i];
-        void* ptr = tensors[index].data_ptr();
-        memcpy(plan.args.data()+pos, &ptr, sizeof(ptr));
-    }
-}
-
-static void enqueue(const CallPlan& first, const CallPlan* second,
-                    const std::array<Tensor,15>& tensors, rtStream_t stream) {
-    std::array<CallPlan,2> calls;
-    const int count = second ? 2 : 1;
-    calls[0] = first;
-    if (second) calls[1] = *second;
-    for (int i = 0; i < count; ++i) bind(calls[i], tensors);
-    at_npu::native::OpCommand::RunOpApiV2("flaggems_moe_permute", [calls, count, stream]() mutable -> int {
-        uint64_t control = 0;
-        if (calls[0].ffts) {
-            uint32_t size = 0;
-            auto status = rtGetC2cCtrlAddr(&control, &size);
-            if (status != RT_ERROR_NONE) return status;
-        }
-        for (int i = 0; i < count; ++i) {
-            auto& c = calls[i];
-            if (c.ffts) memcpy(c.args.data(), &control, sizeof(control));
-            auto status = rtKernelLaunch(reinterpret_cast<const void*>(c.function),
-                c.grid, c.args.data(), c.size, nullptr, stream);
-            if (status != RT_ERROR_NONE) return status;
-        }
-        return RT_ERROR_NONE;
-    });
-}
-#endif
-
-struct ScheduleState {
-    py::object schedule;
-    int64_t counts = 0;
-#ifdef MOE_NPU_QUEUE
-    bool fused_ready = false, has_second = false;
-    CallPlan first{}, second{};
-#endif
-};
-
-struct ScheduleCache {
-    std::array<int64_t,10> shape{};
-    std::shared_ptr<ScheduleState> state;
-};
-
-static bool submit(py::handle launcher, const std::array<Tensor,15>& a,
-                   py::handle stream, std::initializer_list<int> indices) {
-    auto direct = launcher.attr("direct");
-    if (direct.is_none()) return false;
-    const auto d = direct.cast<py::tuple>();
-    PyObject* source = PyTuple_GET_ITEM(d.ptr(), 1);
-    const auto size = PyTuple_GET_SIZE(source);
-    py::tuple args(size);
-    auto put = [&](size_t i, PyObject* value) {
-        Py_INCREF(value);
-        PyTuple_SET_ITEM(args.ptr(),i,value);
-    };
-    size_t pos = 0;
-    for (; pos < 9; ++pos) put(pos, pos == 3 ? stream.ptr() : PyTuple_GET_ITEM(source,pos));
-    for (int i : indices) {
-        if (a[i].defined()) {
-            PyObject* addr = PyLong_FromVoidPtr(a[i].data_ptr());
-            if (!addr) throw py::error_already_set();
-            PyTuple_SET_ITEM(args.ptr(),pos,addr);
-        } else put(pos, Py_None);
-        ++pos;
-    }
-    for (; pos < static_cast<size_t>(size); ++pos) put(pos, PyTuple_GET_ITEM(source,pos));
-    if (PyObject* result = PyObject_CallObject(PyTuple_GET_ITEM(d.ptr(),0), args.ptr())) Py_DECREF(result);
-    else throw py::error_already_set();
-    return true;
-}
-
-static py::object forward(py::object xobj, py::object sobj, py::object iobj,
-                          int64_t e, int64_t local, py::object mapobj,
-                          py::object scratch, py::object schedule,
-                          py::object execute, py::object reserve, py::object get_stream, py::capsule cache_obj) {
-    if (!plain(xobj) || !plain(iobj)) return py::none();
-    const Tensor &x = unwrap(xobj), &ids = unwrap(iobj);
-    auto device = x.device();
-    const bool ep = !mapobj.is_none(), reuse = !scratch.is_none();
-    if (device.type() != c10::DeviceType::PrivateUse1 || !dense(x, device)
-        || !dense(ids, device) || x.dim() != 2 || ids.dim() != 2
-        || x.size(0) != ids.size(0) || (ids.scalar_type() != at::kInt
-        && ids.scalar_type() != at::kLong)) return py::none();
-    switch (x.scalar_type()) {
-        case at::kHalf: case at::kBFloat16: case at::kFloat: case at::kByte:
-        case at::ScalarType::Float8_e4m3fn: case at::ScalarType::Float8_e5m2: break;
-        default: return py::none();
-    }
-    const int64_t t = x.size(0), h = x.size(1), r = ids.numel(), k = ids.size(1);
-    const auto bytes = h * x.element_size();
-    if (local == -1) local = e;
-    if (r <= 0 || r > 131072 || local < 1 || local > e || e > 512
-        || bytes <= 0 || bytes > 32768 || bytes % 16) return py::none();
-    if (ep && (!plain(mapobj) || !dense(unwrap(mapobj), device)
-        || unwrap(mapobj).scalar_type() != at::kInt || unwrap(mapobj).numel() < e))
-        return py::none();
-    int64_t sw = 0;
-    if (!sobj.is_none()) {
-        if (!plain(sobj)) return py::none();
-        const auto& s = unwrap(sobj);
-        if (!dense(s, device) || s.dim() != 2 || s.size(0) != t ||
-            s.scalar_type() != at::kFloat || s.size(1) < 1 || s.size(1) > 128)
-            return py::none();
-        sw = s.size(1);
-    }
-    c10::OptionalDeviceGuard guard(device);
-    std::array<Tensor, 15> a;
-    a[0] = x; a[2] = ids;
-    if (ep) a[3] = unwrap(mapobj);
-    if (sw) a[1] = unwrap(sobj);
-    auto ints = ids.options().dtype(at::kInt);
-    if (reuse) {
-        if (scratch.attr("num_experts").cast<int64_t>() != e ||
-            scratch.attr("num_local_experts").cast<int64_t>() != local ||
-            !scratch.attr("device").equal(xobj.attr("device"))) return py::none();
-        if (scratch.attr("max_expanded_rows").cast<int64_t>() < r) reserve(scratch, r);
-        const char* names[] = {"inv_permuted_idx", "permuted_idx", "expert_first_token_offset",
-                               "permuted_experts_id", "sorted_row_idx", "topk_ids_for_sort", "topk_ids_int32"};
-        for (int i = 0; i < 7; ++i) {
-            if ((i == 5 && !ep) || (i == 6 && ids.scalar_type() == at::kInt)) continue;
-            auto obj = scratch.attr(names[i]);
-            if (!plain(obj)) return py::none();
-            const auto& buf = unwrap(obj);
-            if (!dense(buf, device) || buf.dim() != 1 ||
-                buf.scalar_type() != (i == 2 ? at::kLong : at::kInt) ||
-                (i == 2 ? buf.numel() != local+1 : buf.numel() < r)) return py::none();
-            a[6+i] = i < 2 && buf.numel() != r ? buf.narrow(0, 0, r) : buf;
-        }
-    } else {
-        a[6] = allocate({r}, ints);
-        a[7] = allocate({r}, ints);
-        a[8] = allocate({local+1}, ints.dtype(at::kLong));
-    }
-    a[4] = allocate({r,h}, x.options());
-    if (sw) a[5] = allocate({r,sw}, a[1].options());
-    auto& cache = *static_cast<ScheduleCache*>(cache_obj.get_pointer());
-    std::array<int64_t,10> key{device.index(), r, static_cast<int64_t>(bytes/4), k, e, local,
-                                ep, sw, reuse, ids.scalar_type()==at::kInt};
-    auto state = cache.state;
-    if (!state || cache.shape != key) {
-        auto s = schedule(device.index(), r, bytes/4, k, e, local, ep, sw,
-                          reuse, ids.scalar_type()==at::kInt).cast<py::tuple>();
-        state = std::make_shared<ScheduleState>();
-        state->counts = s[2].cast<int64_t>();
-        state->schedule = s;
-        cache.state = state;
-        cache.shape = key;
-    }
-    auto sched = py::reinterpret_borrow<py::tuple>(state->schedule);
-    if (state->counts) {
-        a[13] = allocate({2*((r+7)/8)*8}, ints);
-        a[14] = allocate({state->counts}, ints);
-    }
-    // Wrapping a tensor is only necessary on first specialization or for a
-    // returned output. The allocator keeps temporaries live through submission.
-    auto stream = get_stream(device.index());
-#ifdef MOE_NPU_QUEUE
-    if (!state->fused_ready) {
-        auto first = sched[0].attr("native");
-        state->has_second = !sched[1].is_none();
-        auto second = !state->has_second ? py::none() : py::object(sched[1].attr("native"));
-        if (!first.is_none() && (!state->has_second || !second.is_none())) {
-            state->first = first.cast<const CallPlan&>();
-            if (state->has_second) state->second = second.cast<const CallPlan&>();
-            state->fused_ready = true;
-        }
-    }
-    if (state->fused_ready && !stream.is_none()) {
-        enqueue(state->first, state->has_second ? &state->second : nullptr,
-                a, reinterpret_cast<rtStream_t>(stream.cast<uintptr_t>()));
-    } else {
-#endif
-    bool ready = !stream.is_none() && !sched[0].attr("direct").is_none()
-        && (sched[1].is_none() || !sched[1].attr("direct").is_none());
-    if (ready && sched[1].is_none()) {
-        submit(sched[0], a, stream, {0,1,2,3,4,5,6,7,8,9,10,11,12});
-    } else if (ready) {
-        submit(sched[0], a, stream, {2,3,6,7,8,9,10,11,12,13,14});
-        submit(sched[1], a, stream, {0,1,4,5,13,14,6,7,8,9,10,2,3});
-    } else {
-        py::tuple tensors(a.size());
-        for (size_t i = 0; i < a.size(); ++i)
-            tensors[i] = a[i].defined() ? py::reinterpret_steal<py::object>(
-                THPVariable_Wrap(a[i])) : py::none();
-        execute(sched, device.index(), tensors);
-    }
-#ifdef MOE_NPU_QUEUE
-    }
-#endif
-    auto wrap = [&](int i) -> py::object { return a[i].defined()
-        ? py::reinterpret_steal<py::object>(THPVariable_Wrap(a[i])) : py::none(); };
-    return py::make_tuple(wrap(4), wrap(5), wrap(8), wrap(6), wrap(7));
-}
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("forward", &forward);
-    m.attr("schedule_cache") = py::capsule(new ScheduleCache(), [](void* p) { delete static_cast<ScheduleCache*>(p); });
-#ifdef MOE_NPU_QUEUE
-    py::class_<CallPlan>(m,"CallPlan");
-    m.def("call_plan",&call_plan);
-#endif
-}
-"""
-
-
-@lru_cache(1)
-def _host_module():
-    import logging
-
-    try:
-        from torch.utils.cpp_extension import load_inline
-
-        cann = Path(
-            os.environ.get(
-                "ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"
-            )
-        )
-        npu = Path(torch_npu.__file__).parent
-        use_queue = (cann / "pkg_inc/runtime/runtime/rt.h").exists() and (
-            npu / "include/torch_npu/csrc/framework/OpCommand.h"
-        ).exists()
-        return load_inline(
-            name="_fg_ascend_moe_permute_host",
-            cpp_sources=_HOST_SOURCE,
-            extra_cflags=["-O2"] + (["-DMOE_NPU_QUEUE"] if use_queue else []),
-            extra_include_paths=(
-                [
-                    str(cann / "include"),
-                    str(cann / "pkg_inc"),
-                    str(cann / "pkg_inc/profiling"),
-                    str(npu / "include"),
-                ]
-                if use_queue
-                else []
-            ),
-            extra_ldflags=(
-                [
-                    f"-L{npu}/lib",
-                    f"-L{cann}/lib64",
-                    "-ltorch_npu",
-                    "-lruntime",
-                ]
-                if use_queue
-                else []
-            ),
-            with_cuda=False,
-            no_implicit_headers=True,
-        )
-    except (ImportError, OSError, RuntimeError, TypeError) as exc:
-        logging.getLogger(__name__).warning("Using Python MoE host dispatch: %s", exc)
-        return None
-
-
-def _current_stream(device):
-    try:
-        from triton import knobs
-    except ImportError:
-        return None
-
-    enter = knobs.runtime.launch_enter_hook
-    leave = knobs.runtime.launch_exit_hook
-    if (
-        getattr(enter, "calls", enter)
-        or getattr(leave, "calls", leave)
-        or torch_npu._C._npu_getDevice() != device
-        or torch.autograd._profiler_enabled()  # allow-torch-compute: profiler state query
-    ):
-        return None
-    return _raw_stream(device)
-
-
-def _execute(sched, device, tensors):
-    if torch_npu._C._npu_getDevice() != device:
-        with torch.npu.device(device):
-            return _execute(sched, device, tensors)
-    stream = _raw_stream(device)
-    plan, merge, _ = sched
-    (
-        x,
-        s,
-        ids,
-        mapping,
-        y,
-        ds,
-        inv,
-        perm,
-        off,
-        keys,
-        order,
-        mapped,
-        cast,
-        packed,
-        counts,
-    ) = tensors
-    if merge is None:
-        plan(
-            stream, x, s, ids, mapping, y, ds, inv, perm, off, keys, order, mapped, cast
         )
     else:
+        packed = inv.new_empty((triton.cdiv(r, 8) * 8 + r,))
+        counts = inv.new_empty((count_size,))
         plan(
             stream,
             ids,
@@ -1783,9 +1305,9 @@ def _execute(sched, device, tensors):
         merge(
             stream,
             x,
-            s,
-            y,
-            ds,
+            scale,
+            out,
+            scale_out,
             packed,
             counts,
             inv,
@@ -1796,54 +1318,4 @@ def _execute(sched, device, tensors):
             ids,
             mapping,
         )
-
-
-def moe_permute(
-    hidden_states,
-    a1q_scale,
-    topk_ids,
-    n_expert,
-    n_local_expert=-1,
-    expert_map=None,
-    permuted_hidden_states=None,
-    scratch=None,
-):
-    if permuted_hidden_states is None:
-        host = _host_module()
-        if host is None:
-            return _python_permute(
-                hidden_states,
-                a1q_scale,
-                topk_ids,
-                n_expert,
-                n_local_expert,
-                expert_map,
-                permuted_hidden_states,
-                scratch,
-            )
-        result = host.forward(
-            hidden_states,
-            a1q_scale,
-            topk_ids,
-            n_expert,
-            n_local_expert,
-            expert_map,
-            scratch,
-            _schedule,
-            _execute,
-            _reserve_native_fields,
-            _current_stream,
-            host.schedule_cache,
-        )
-        if result is not None:
-            return result
-    return _moe_permute(
-        hidden_states,
-        a1q_scale,
-        topk_ids,
-        n_expert,
-        n_local_expert,
-        expert_map,
-        permuted_hidden_states,
-        scratch,
-    )
+    return out, scale_out, off, inv, perm

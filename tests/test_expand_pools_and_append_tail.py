@@ -198,6 +198,8 @@ def test_empty_max_pool_size():
 
 def test_output_guard_canaries(monkeypatch):
     module = importlib.import_module("flaggems_vllm.ops.expand_pools_and_append_tail")
+    if flaggems_vllm.vendor_name == "enflame":
+        module = importlib.import_module(expand_pools_and_append_tail.__module__)
     rows, groups, pool_size = 7, 3, 8
     out_cols = groups * pool_size + pool_size - 1
     original_torch = module.torch

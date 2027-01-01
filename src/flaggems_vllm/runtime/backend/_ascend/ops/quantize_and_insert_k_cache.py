@@ -2,13 +2,8 @@
 # Copyright 2026 FlagOS Contributors
 """DeepSeek V4 K-cache insertion with OCP E4M3 byte encoding on Ascend."""
 
-import logging
-import os
-from functools import lru_cache
-from pathlib import Path
-
 import torch
-import torch_npu
+import torch_npu  # noqa: F401 - register torch.npu before stream handling
 import triton
 import triton.language as tl
 
@@ -90,197 +85,6 @@ def _insert_decode(K, CACHE, SLOTS, BLOCK: tl.constexpr, STRIDE: tl.constexpr):
     _insert_one(K, CACHE, SLOTS, tl.program_id(0), BLOCK, STRIDE)
 
 
-def _decode_schedule(device, n, block, stride):
-    if torch.npu.is_current_stream_capturing():
-        return None
-    return _compile_decode(device, n, block, stride)
-
-
-@lru_cache(64)
-def _compile_decode(device, n, block, stride):
-    from triton.backends.ascend import utils
-
-    compiled = _insert_decode.warmup(
-        torch.bfloat16,
-        torch.uint8,
-        torch.int64,
-        block,
-        stride,
-        grid=(n,),
-        enable_auto_blockify=False,
-    )
-    md, launcher = compiled.metadata, compiled.run
-    pointers = [t for t in compiled.src.signature.values() if t != "constexpr"]
-    # Only this FlagTree SIMD ABI accepts the queue arguments in the C++ bridge.
-    if (
-        not md.arch.startswith("Ascend910B")
-        or type(launcher).__module__ != "triton.backends.ascend.driver"
-        or not utils.triton_support_ffts()
-        or md.mix_mode != "aiv"
-        or md.force_simt_only
-        or md.enable_auto_blockify is not False
-        or md.debug
-        or launcher.compile_only
-        or launcher.enable_msprof_register_tensor
-        or getattr(md, "debug_enabled", False)
-        or getattr(md, "instrumentation_mode", "")
-        or getattr(md, "workspace_size", 0)
-        or getattr(md, "lock_num", 0)
-        or pointers != ["*bf16", "*u8", "*i64"]
-    ):
-        return None
-    return compiled, compiled.function
-
-
-_DECODE_LAUNCH_SOURCE = r"""// SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 FlagOS Contributors
-#include <array>
-#include <cstddef>
-#include <cstdint>
-#include <memory>
-#include <pybind11/pybind11.h>
-#include <runtime/runtime/rt.h>
-#include <torch/csrc/autograd/python_variable.h>
-#include <torch_npu/csrc/core/npu/NPUStream.h>
-#include <torch_npu/csrc/framework/OpCommand.h>
-
-namespace py = pybind11;
-
-// The compiled kernel has three tensor pointers. Page size and stride are
-// constexpr. The Python scheduler verifies the FFTS SIMD ABI before use.
-struct Args {
-    uint64_t control{};
-    void *lock{}, *workspace{};
-    const void *k{}, *cache{}, *slots{};
-    uint32_t grid_x{}, grid_y{1}, grid_z{1};
-};
-static_assert(offsetof(Args, grid_x) == 6 * sizeof(uint64_t));
-static_assert(sizeof(Args) == 64);
-
-struct Plan {
-    std::array<int64_t, 4> key{};
-    py::object owner;
-    const void* function{};
-};
-
-static bool launch(Plan& plan, py::handle k, py::handle cache, py::handle slots,
-                   int64_t block, py::handle schedule) {
-    if (!THPVariable_CheckExact(k.ptr()) || !THPVariable_CheckExact(cache.ptr()) ||
-        !THPVariable_CheckExact(slots.ptr())) return false;
-    const auto& x = THPVariable_Unpack(k.ptr());
-    const auto& dst = THPVariable_Unpack(cache.ptr());
-    const auto& idx = THPVariable_Unpack(slots.ptr());
-    if (x.device().type() != c10::DeviceType::PrivateUse1 ||
-        dst.device() != x.device() || idx.device() != x.device() ||
-        x.scalar_type() != at::kBFloat16 || dst.scalar_type() != at::kByte ||
-        idx.scalar_type() != at::kLong || x.dim() != 2 || x.size(1) != 512 ||
-        dst.dim() != 2 || idx.dim() != 1 || !x.is_contiguous() ||
-        !dst.is_contiguous() || !idx.is_contiguous()) return false;
-    const int64_t n = idx.size(0), stride = dst.stride(0);
-    if (n < 1 || n > 8 || n > x.size(0) || block <= 0 ||
-        block > stride / 584 || stride != dst.size(1)) return false;
-
-    const auto input = reinterpret_cast<uintptr_t>(x.const_data_ptr());
-    const auto output = reinterpret_cast<uintptr_t>(dst.const_data_ptr());
-    const auto mapping = reinterpret_cast<uintptr_t>(idx.const_data_ptr());
-    const auto end = output + dst.nbytes();
-    if (((input | output | mapping) & 15) ||
-        (input < end && output < input + n * 1024) ||
-        (mapping < end && output < mapping + n * sizeof(int64_t))) return false;
-
-    auto stream = c10_npu::getCurrentNPUStream();
-    if (stream.device_index() != x.get_device()) return false;
-    std::array<int64_t, 4> key{x.get_device(), n, block, stride};
-    if (!plan.owner || plan.key != key) {
-        auto compiled = schedule(key[0], n, block, stride);
-        if (compiled.is_none()) return false;
-        auto desc = compiled.cast<py::tuple>();
-        plan.function = reinterpret_cast<const void*>(desc[1].cast<uintptr_t>());
-        plan.owner = desc[0];
-        plan.key = key;
-    }
-    Args args;
-    args.k = reinterpret_cast<const void*>(input);
-    args.cache = reinterpret_cast<const void*>(output);
-    args.slots = reinterpret_cast<const void*>(mapping);
-    args.grid_x = static_cast<uint32_t>(n);
-    const auto function = plan.function;
-    const auto raw_stream = stream.stream(false);
-    static const std::string op_name("flaggems_quantize_and_insert_k_cache");
-    at_npu::native::OpCommand::RunOpApiV3(
-        op_name, [args, function, raw_stream]() mutable -> int {
-            uint32_t length = 0;
-            auto status = rtGetC2cCtrlAddr(&args.control, &length);
-            if (status != RT_ERROR_NONE) return status;
-            return rtKernelLaunch(function, args.grid_x, &args, sizeof(args), nullptr, raw_stream);
-        }, false, &stream);
-    return true;
-}
-
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    auto plan = std::make_shared<Plan>();
-    m.def("launch", [plan](py::handle k, py::handle cache, py::handle slots,
-                           int64_t block, py::handle schedule) {
-        return launch(*plan, k, cache, slots, block, schedule);
-    });
-}
-"""
-
-
-@lru_cache(1)
-def _decode_launcher():
-    if (
-        triton.__version__ != "3.5.1"
-        or os.getenv("TRITON_ENABLE_TASKQUEUE", "true").lower() not in {"true", "1"}
-        or any(
-            os.getenv(k, "").lower() in {"1", "true"}
-            for k in (
-                "TRITON_DEVICE_PRINT",
-                "TRITON_ENABLE_SANITIZER",
-                "TRITON_INTERPRET",
-            )
-        )
-    ):
-        return None
-    from inspect import signature
-
-    from torch.utils.cpp_extension import load_inline
-
-    cann = Path(
-        os.getenv("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest")
-    )
-    npu = Path(torch_npu.__file__).parent
-    # Older torch versions always prepend torch/extension.h.
-    header_options = (
-        {"no_implicit_headers": True}
-        if "no_implicit_headers" in signature(load_inline).parameters
-        else {}
-    )
-    try:
-        return load_inline(
-            name="_fg_ascend_k_cache_launch",
-            cpp_sources=_DECODE_LAUNCH_SOURCE,
-            extra_cflags=["-O2"],
-            extra_include_paths=[
-                str(cann / "include"),
-                str(cann / "pkg_inc"),
-                str(cann / "pkg_inc/profiling"),
-                str(npu / "include"),
-            ],
-            extra_ldflags=[
-                f"-L{npu}/lib",
-                f"-L{cann}/lib64",
-                "-ltorch_npu",
-                "-lruntime",
-            ],
-            with_cuda=False,
-            **header_options,
-        ).launch
-    except (OSError, RuntimeError, ImportError) as exc:
-        logging.getLogger(__name__).warning("Using standard Triton launch: %s", exc)
-        return None
-
-
 # The FlagTree 3.5 launcher accepts constexpr slots and an explicit stream.
 # Cache compiled code only. Every launch uses this call's pointers and stream.
 _launchers = {}
@@ -337,20 +141,6 @@ def _launch(kernel, k, cache, slots, n, block):
 def quantize_and_insert_k_cache(
     k, k_cache, slot_mapping, block_size=64, is_ue8m0=True, use_fnuz=False
 ):
-    if is_ue8m0 and not use_fnuz and triton.__version__ == "3.5.1":
-        # The bridge validates shape, layout, device and aliasing in one call.
-        # Avoid querying the NPU and tensor metadata twice for decode.
-        hooks = triton.knobs.runtime
-        enter, leave = hooks.launch_enter_hook, hooks.launch_exit_hook
-        launch = _decode_launcher()
-        if (
-            launch is not None
-            and not getattr(enter, "calls", enter)
-            and not getattr(leave, "calls", leave)
-            and not torch.autograd._profiler_enabled()  # allow-torch-compute: profiler state query
-            and launch(k, k_cache, slot_mapping, block_size, _decode_schedule)
-        ):
-            return
     assert (
         k.dim() == 2 and k.shape[1] == 512
     ), f"K must be [num_tokens, 512], got {k.shape}"
@@ -366,6 +156,28 @@ def quantize_and_insert_k_cache(
             return quantize_and_insert_k_cache(
                 k, k_cache, slot_mapping, block_size, is_ue8m0, use_fnuz
             )
+    # Small decode batches use the same Triton kernel as the former C++ bridge.
+    # Keep overlapping inputs on the ordered group-by-group path below.
+    stride = k_cache.stride(0)
+    if (
+        triton.__version__ == "3.5.1"
+        and n <= 8
+        and k.shape[0] >= n
+        and k.is_contiguous()
+        and k_cache.is_contiguous()
+        and slot_mapping.is_contiguous()
+        and k_cache.dtype == torch.uint8
+        and slot_mapping.dtype == torch.int64
+        and k.device == k_cache.device == slot_mapping.device
+        and block_size > 0
+        and block_size <= stride // 584
+        and not _storage_may_alias(k, k_cache)
+        and not _storage_may_alias(slot_mapping, k_cache)
+    ):
+        _insert_decode[(n,)](
+            k, k_cache, slot_mapping, block_size, stride, enable_auto_blockify=False
+        )
+        return
     kernel = _insert
     if n >= 64 and not (
         _storage_may_alias(k, k_cache) or _storage_may_alias(slot_mapping, k_cache)

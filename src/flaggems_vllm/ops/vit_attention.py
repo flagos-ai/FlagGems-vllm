@@ -14,6 +14,7 @@ import triton.language as tl
 
 from flaggems_vllm.ops.attention import flash_attn_varlen_func
 from flaggems_vllm.runtime import torch_device_fn
+from flaggems_vllm.runtime.backend import register_op_wrapper
 from flaggems_vllm.utils import libentry
 
 
@@ -174,7 +175,9 @@ def _vision_flash_attn_varlen_op(
     cu_seqlens_k: torch.Tensor,
     scale: float | None,
 ) -> torch.Tensor:
-    return _varlen_impl(q, k, v, cu_seqlens_q, cu_seqlens_k, scale)
+    return _vision_flash_attn_varlen_impl.implementation(
+        q, k, v, cu_seqlens_q, cu_seqlens_k, scale
+    )
 
 
 @_vision_flash_attn_varlen_op.register_fake
@@ -187,8 +190,12 @@ def vision_flash_attn_varlen(q, k, v, cu_seqlens_q, cu_seqlens_k, scale=None):
     return _vision_flash_attn_varlen_op(q, k, v, cu_seqlens_q, cu_seqlens_k, scale)
 
 
-@torch.library.custom_op("flaggems_vllm::vit_flash_attn_wrapper", mutates_args=())
-def _vit_flash_attn_op(
+_vision_flash_attn_varlen_impl = register_op_wrapper(
+    vision_flash_attn_varlen, _varlen_impl
+)
+
+
+def _vit_flash_attn_impl(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -236,6 +243,31 @@ def _vit_flash_attn_op(
     return output.view(q.shape)
 
 
+@torch.library.custom_op("flaggems_vllm::vit_flash_attn_wrapper", mutates_args=())
+def _vit_flash_attn_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    batch_size: int,
+    is_rocm_aiter: bool,
+    fa_version: int | None,
+    scale: float | None,
+    cu_seqlens: torch.Tensor | None,
+    max_seqlen: torch.Tensor | None,
+) -> torch.Tensor:
+    return _vit_flash_attn_wrapper_impl.implementation(
+        q,
+        k,
+        v,
+        batch_size,
+        is_rocm_aiter,
+        fa_version,
+        scale,
+        cu_seqlens,
+        max_seqlen,
+    )
+
+
 @_vit_flash_attn_op.register_fake
 def _vit_flash_attn_fake(
     q, k, v, batch_size, is_rocm_aiter, fa_version, scale, cu_seqlens, max_seqlen
@@ -272,3 +304,8 @@ def vit_flash_attn_wrapper(
         cu_seqlens,
         max_seqlen,
     )
+
+
+_vit_flash_attn_wrapper_impl = register_op_wrapper(
+    vit_flash_attn_wrapper, _vit_flash_attn_impl
+)

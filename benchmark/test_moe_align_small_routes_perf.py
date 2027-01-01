@@ -5,10 +5,11 @@ import pytest
 import torch
 import triton
 
-from flaggems_vllm import moe_align_block_size_compact, runtime
-from flaggems_vllm.ops.moe_align_block_size import (
-    _moe_align_block_size_triton_4stage,
+from flaggems_vllm import (
+    moe_align_block_size_compact,
     moe_align_block_size_no_tle,
+    moe_align_block_size_triton,
+    runtime,
 )
 
 from . import base, consts
@@ -24,9 +25,7 @@ def native_four_stage(ids, experts):
         triton.cdiv(capacity, 16), dtype=torch.int32, device=ids.device
     )
     total = torch.empty(1, dtype=torch.int32, device=ids.device)
-    _moe_align_block_size_triton_4stage(
-        ids, experts, 16, sorted_ids, block_experts, total
-    )
+    moe_align_block_size_triton(ids, experts, 16, sorted_ids, block_experts, total)
     return sorted_ids, block_experts, total
 
 

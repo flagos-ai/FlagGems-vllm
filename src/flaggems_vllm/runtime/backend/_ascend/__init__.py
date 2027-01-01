@@ -48,6 +48,28 @@ def get_triton_extra_name():
         return "ascend"
 
 
+def is_ascend_910_triton_35() -> bool:
+    """Return whether running on Ascend 910 (A2/A3) with Triton 3.5.x."""
+    try:
+        import acl
+        import triton
+
+        soc_name = acl.get_soc_name() or ""
+        return triton.__version__.startswith("3.5.") and soc_name.startswith(
+            ("Ascend910B", "Ascend910_93")
+        )
+    except Exception:
+        return False
+
+
+try:
+    import triton.language as _tl
+
+    IS_ASCEND_910_TRITON_35 = _tl.constexpr(is_ascend_910_triton_35())
+except Exception:
+    IS_ASCEND_910_TRITON_35 = False
+
+
 vendor_info = VendorDescriptor(
     vendor_name="ascend",
     device_name="npu",

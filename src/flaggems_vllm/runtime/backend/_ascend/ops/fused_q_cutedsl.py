@@ -225,6 +225,8 @@ class _FusedQPlan(NamedTuple):
     index_rope_interleave: bool
     quantize_mqa: bool
     sw_fp8: bool
+    use_u16: bool
+    idx_u16: bool
     use_fnuz: bool
     fp8_max: float
     num_warps: int
@@ -523,6 +525,34 @@ def _prepare(
     mqa_q_fp8_arg = mqa_output
     if sw_fp8 and quantize_mqa:
         mqa_q_fp8_arg = mqa_output.view(torch.uint8)
+    index_q_fp8_u16_arg = idx_q_fp8_arg
+    idx_u16 = False
+    if sw_fp8:
+        if (
+            idx_q_fp8_arg.stride(-1) == 1
+            and idx_q_fp8_arg.shape[-1] % 2 == 0
+            and idx_q_fp8_arg.stride(0) % 2 == 0
+            and idx_q_fp8_arg.stride(1) % 2 == 0
+        ):
+            index_q_fp8_u16_arg = idx_q_fp8_arg.view(torch.int16)
+            idx_u16 = True
+    # ``use_u16`` (the MQA q_pe store) and ``idx_u16`` (the indexer store) are
+    # independent: a shared layer without an indexer still quantizes q_pe, and
+    # it hands in a 1x1 dummy indexer tensor whose strides are odd.
+    use_u16 = False
+    mqa_q_fp8_u16_arg = mqa_q_fp8_arg
+    if sw_fp8 and quantize_mqa:
+        if (
+            mqa_q_fp8_arg.stride(-1) == 1
+            and mqa_q_fp8_arg.shape[-1] % 2 == 0
+            and mqa_q_fp8_arg.stride(0) % 2 == 0
+            and mqa_q_fp8_arg.stride(1) % 2 == 0
+            and nope_dim % 2 == 0
+            and idx_half_rope % 2 == 0
+            and idx_head_dim % 2 == 0
+        ):
+            mqa_q_fp8_u16_arg = mqa_q_fp8_arg.view(torch.int16)
+            use_u16 = True
 
     # Row scales of the indexer query stage, read by the split weights stage.
     qscale_shape = (num_tokens, max(1, num_idx_heads)) if has_indexer else (1,)
@@ -539,6 +569,8 @@ def _prepare(
         index_rope_interleave=index_rope_interleave,
         quantize_mqa=quantize_mqa,
         sw_fp8=sw_fp8,
+        use_u16=use_u16,
+        idx_u16=idx_u16,
         use_fnuz=use_fnuz,
         fp8_max=fp8_max,
         # one 128-lane rope+quant program: occupancy bound -> 1 warp by default
@@ -594,6 +626,12 @@ def _prepare(
             idx_weights_out.stride(0) if has_indexer else 0,
             idx_qscale_arg,
             num_idx_heads if has_indexer else 0,
+            mqa_q_fp8_u16_arg,
+            index_q_fp8_u16_arg,
+            mqa_q_fp8_arg.stride(0) // 2 if use_u16 else 0,
+            mqa_q_fp8_arg.stride(1) // 2 if use_u16 else 0,
+            idx_q_fp8_arg.stride(0) // 2 if idx_u16 else 0,
+            idx_q_fp8_arg.stride(1) // 2 if idx_u16 else 0,
         ),
     )
 
@@ -631,11 +669,13 @@ _ASCEND_AUX_TOKEN_BLOCK = 4
 # does the merged tile win (0.303 -> 0.236 ms at T=512).
 _ASCEND_AUX_TOKEN_BLOCK_MIN = 1
 _ASCEND_AUX_TOKEN_BLOCK_TOKENS = 128
-# float32 elements a RoPE tile may hold; see the launch site.  The non-whole-row
-# indexer form loads its rope and tail as separate tiles, so it fits half of it
-# (TB=4 overflows: 213 KB of the 192 KB buffer).
+# float32 elements a RoPE tile may hold; see the launch site.  The store
+# packs two fp8 bytes per uint16 word, which keeps the encoder temporaries and
+# the store out of the 32x-bigger i8 truncation buffer the compiler used to
+# materialise (that overflowed even at 2048 elements), so both indexer forms
+# now reach the full tile.
 _ASCEND_TILE_ELEMS = 4096
-_ASCEND_TILE_ELEMS_SPLIT = 2048
+_ASCEND_TILE_ELEMS_SPLIT = 4096
 
 
 # ---------------------------------------------- round-5 A/B switches (env only)
@@ -744,6 +784,14 @@ def _fused_q_tiled_kernel(
     index_weights_out_stride,
     idx_qscale_ptr,
     idx_qscale_stride,
+    mqa_q_fp8_u16_ptr,
+    index_q_fp8_u16_ptr,
+    mqa_q_fp8_u16_stride0,
+    mqa_q_fp8_u16_stride1,
+    index_q_fp8_u16_stride0,
+    index_q_fp8_u16_stride1,
+    USE_U16: tl.constexpr,
+    IDX_U16: tl.constexpr,
     HAS_INDEXER: tl.constexpr,
     INDEX_ROPE_INTERLEAVE: tl.constexpr,
     QUANTIZE_MQA: tl.constexpr,
@@ -938,24 +986,49 @@ def _fused_q_tiled_kernel(
         r2 = x2 * cos + x1 * sin
         if QUANTIZE_MQA:
             if SW_FP8:
-                e1 = _fp8_e4m3fn_bits_ascend(r1 * inv_scale).to(tl.uint8)
-                e2 = _fp8_e4m3fn_bits_ascend(r2 * inv_scale).to(tl.uint8)
+                b1 = _fp8_e4m3fn_bits_ascend(r1 * inv_scale)
+                b2 = _fp8_e4m3fn_bits_ascend(r2 * inv_scale)
+                if USE_U16:
+                    hlane = tl.arange(0, Q_PE_HALF_ROT_DIM)
+                    pair = b1 | (b2 << 8)
+                    tl.store(
+                        mqa_q_fp8_u16_ptr
+                        + toks[:, None, None] * mqa_q_fp8_u16_stride0
+                        + heads[None, :, None] * mqa_q_fp8_u16_stride1
+                        + QL_NOPE_DIM // 2
+                        + hlane[None, None, :],
+                        pair.to(tl.int16),
+                        mask=tile_mask,
+                    )
+                else:
+                    tl.store(
+                        mqa_q_fp8_ptr
+                        + toks[:, None, None] * mqa_q_fp8_stride0
+                        + heads[None, :, None] * mqa_q_fp8_stride1
+                        + QL_NOPE_DIM
+                        + lane[None, None, :],
+                        tl.reshape(
+                            tl.join(b1.to(tl.uint8), b2.to(tl.uint8)),
+                            (TOKEN_BLOCK, HEAD_BLOCK, 2 * Q_PE_HALF_ROT_DIM),
+                        ),
+                        mask=tile_mask,
+                    )
             else:
                 out_ty = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
                 e1 = (r1 * inv_scale).to(out_ty)
                 e2 = (r2 * inv_scale).to(out_ty)
-            tl.store(
-                mqa_q_fp8_ptr
-                + toks[:, None, None] * mqa_q_fp8_stride0
-                + heads[None, :, None] * mqa_q_fp8_stride1
-                + QL_NOPE_DIM
-                + lane[None, None, :],
-                tl.reshape(
-                    tl.join(e1, e2),
-                    (TOKEN_BLOCK, HEAD_BLOCK, 2 * Q_PE_HALF_ROT_DIM),
-                ),
-                mask=tile_mask,
-            )
+                tl.store(
+                    mqa_q_fp8_ptr
+                    + toks[:, None, None] * mqa_q_fp8_stride0
+                    + heads[None, :, None] * mqa_q_fp8_stride1
+                    + QL_NOPE_DIM
+                    + lane[None, None, :],
+                    tl.reshape(
+                        tl.join(e1, e2),
+                        (TOKEN_BLOCK, HEAD_BLOCK, 2 * Q_PE_HALF_ROT_DIM),
+                    ),
+                    mask=tile_mask,
+                )
         else:
             out_ty = q_pe_out_ptr.dtype.element_ty
             tl.store(
@@ -1027,6 +1100,111 @@ def _fused_q_tiled_kernel(
                 x1, x2 = tl.split(
                     tl.reshape(row, (TOKEN_BLOCK, HEAD_BLOCK, INDEX_Q_HALF_ROT_DIM, 2))
                 )
+            elif SW_FP8 and IDX_U16:
+                # Non-interleaved layout: lanes [0, HALF) and [HALF, 2*HALF)
+                # are two contiguous halves, so the two bytes of a 16-bit word
+                # are adjacent lanes of the same half.  Split the *loaded*
+                # tiles into even/odd lanes before the rotation instead of
+                # reshaping the encoder output afterwards: a reshape+split on a
+                # computed tile makes Triton-Ascend materialise a buffer per
+                # layout conversion (81 buffers, 4.2 Mbit) whereas on a load
+                # result it is free.
+                h16q: tl.constexpr = INDEX_Q_HALF_ROT_DIM // 2
+                j16q = tl.arange(0, h16q)
+                x1 = tl.load(iq_base + half_off[None, None, :], mask=tile_mask).to(
+                    tl.float32
+                )
+                x2 = tl.load(
+                    iq_base + INDEX_Q_HALF_ROT_DIM + half_off[None, None, :],
+                    mask=tile_mask,
+                ).to(tl.float32)
+                x1e, x1o = tl.split(tl.reshape(x1, (TOKEN_BLOCK, HEAD_BLOCK, h16q, 2)))
+                x2e, x2o = tl.split(tl.reshape(x2, (TOKEN_BLOCK, HEAD_BLOCK, h16q, 2)))
+                ce, co = tl.split(tl.reshape(cos, (TOKEN_BLOCK, h16q, 2)))
+                se, so = tl.split(tl.reshape(sin, (TOKEN_BLOCK, h16q, 2)))
+                ce = ce[:, None, :]
+                co = co[:, None, :]
+                se = se[:, None, :]
+                so = so[:, None, :]
+                r1e = x1e * ce - x2e * se
+                r1o = x1o * co - x2o * so
+                r2e = x2e * ce + x1e * se
+                r2o = x2o * co + x1o * so
+                amax = tl.max(tl.abs(r1e), axis=2)
+                amax = tl.maximum(amax, tl.max(tl.abs(r1o), axis=2))
+                amax = tl.maximum(amax, tl.max(tl.abs(r2e), axis=2))
+                amax = tl.maximum(amax, tl.max(tl.abs(r2o), axis=2))
+                if IDX_TAIL_DIM > 0:
+                    tail_off = tl.arange(0, IDX_TAIL_DIM)
+                    tail = tl.load(
+                        iq_base + IDX_ROPE_DIM + tail_off[None, None, :],
+                        mask=tile_mask,
+                    ).to(tl.float32)
+                    t16q: tl.constexpr = IDX_TAIL_DIM // 2
+                    te, to = tl.split(
+                        tl.reshape(tail, (TOKEN_BLOCK, HEAD_BLOCK, t16q, 2))
+                    )
+                    amax = tl.maximum(amax, tl.max(tl.abs(te), axis=2))
+                    amax = tl.maximum(amax, tl.max(tl.abs(to), axis=2))
+                qscale = _fp8_ue8m0_scale(amax, FP8_MAX)
+                scale = 1.0 / qscale[:, :, None]
+                b1e = _fp8_e4m3fn_bits_ascend(r1e * scale)
+                b1o = _fp8_e4m3fn_bits_ascend(r1o * scale)
+                b2e = _fp8_e4m3fn_bits_ascend(r2e * scale)
+                b2o = _fp8_e4m3fn_bits_ascend(r2o * scale)
+                out_u16_base = (
+                    index_q_fp8_u16_ptr
+                    + toks[:, None, None] * index_q_fp8_u16_stride0
+                    + heads[None, :, None] * index_q_fp8_u16_stride1
+                )
+                tl.store(
+                    out_u16_base + j16q[None, None, :],
+                    (b1e | (b1o << 8)).to(tl.int16),
+                    mask=tile_mask,
+                )
+                tl.store(
+                    out_u16_base + h16q + j16q[None, None, :],
+                    (b2e | (b2o << 8)).to(tl.int16),
+                    mask=tile_mask,
+                )
+                if IDX_TAIL_DIM > 0:
+                    b3e = _fp8_e4m3fn_bits_ascend(te * scale)
+                    b3o = _fp8_e4m3fn_bits_ascend(to * scale)
+                    t16bq: tl.constexpr = IDX_TAIL_DIM // 2
+                    tl.store(
+                        out_u16_base
+                        + (IDX_ROPE_DIM // 2)
+                        + tl.arange(0, t16bq)[None, None, :],
+                        (b3e | (b3o << 8)).to(tl.int16),
+                        mask=tile_mask,
+                    )
+                weight_mask = tok_ok[:, None] & h_ok[None, :]
+                if IDX_SPLIT:
+                    tl.store(
+                        idx_qscale_ptr
+                        + toks[:, None] * idx_qscale_stride
+                        + heads[None, :],
+                        qscale,
+                        mask=weight_mask,
+                    )
+                    return
+                index_weights = tl.load(
+                    index_weights_ptr
+                    + toks[:, None] * index_weights_stride
+                    + heads[None, :],
+                    mask=weight_mask,
+                ).to(tl.float32)
+                index_weights *= qscale
+                index_weights *= index_weights_softmax_scale
+                index_weights *= index_weights_head_scale
+                tl.store(
+                    index_weights_out_ptr
+                    + toks[:, None] * index_weights_out_stride
+                    + heads[None, :],
+                    index_weights,
+                    mask=weight_mask,
+                )
+                return
             else:
                 x1 = tl.load(iq_base + half_off[None, None, :], mask=tile_mask).to(
                     tl.float32
@@ -1051,50 +1229,103 @@ def _fused_q_tiled_kernel(
         # Power of two, so the reciprocal is exact; one divide over the
         # scale tile replaces one divide per encoded element.
         scale = 1.0 / qscale[:, :, None]
-        if SW_FP8:
-            e1 = _fp8_e4m3fn_bits_ascend(r1 * scale).to(tl.uint8)
-            e2 = _fp8_e4m3fn_bits_ascend(r2 * scale).to(tl.uint8)
+        if SW_FP8 and IDX_U16:
+            b1 = _fp8_e4m3fn_bits_ascend(r1 * scale)
+            b2 = _fp8_e4m3fn_bits_ascend(r2 * scale)
+            out_u16_base = (
+                index_q_fp8_u16_ptr
+                + toks[:, None, None] * index_q_fp8_u16_stride0
+                + heads[None, :, None] * index_q_fp8_u16_stride1
+            )
+            if whole_row:
+                lane_u16 = tl.arange(0, IDX_ROPE_DIM)
+                tl.store(
+                    out_u16_base + lane_u16[None, None, :],
+                    (b1 | (b2 << 8)).to(tl.int16),
+                    mask=tile_mask,
+                )
+            elif INDEX_ROPE_INTERLEAVE:
+                tl.store(
+                    out_u16_base + half_off[None, None, :],
+                    (b1 | (b2 << 8)).to(tl.int16),
+                    mask=tile_mask,
+                )
+            else:
+                h16: tl.constexpr = INDEX_Q_HALF_ROT_DIM // 2
+                l1, h1 = tl.split(tl.reshape(b1, (TOKEN_BLOCK, HEAD_BLOCK, h16, 2)))
+                l2, h2 = tl.split(tl.reshape(b2, (TOKEN_BLOCK, HEAD_BLOCK, h16, 2)))
+                j16 = tl.arange(0, h16)
+                tl.store(
+                    out_u16_base + j16[None, None, :],
+                    (l1 | (h1 << 8)).to(tl.int16),
+                    mask=tile_mask,
+                )
+                tl.store(
+                    out_u16_base + (INDEX_Q_HALF_ROT_DIM // 2) + j16[None, None, :],
+                    (l2 | (h2 << 8)).to(tl.int16),
+                    mask=tile_mask,
+                )
         else:
-            out_ty = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
-            e1 = (r1 * scale).to(out_ty)
-            e2 = (r2 * scale).to(out_ty)
-        out_base = (
-            index_q_fp8_ptr
-            + toks[:, None, None] * index_q_fp8_stride0
-            + heads[None, :, None] * index_q_fp8_stride1
-        )
-        if whole_row:
-            tl.store(
-                out_base + lane[None, None, :],
-                tl.reshape(
-                    tl.join(e1, e2), (TOKEN_BLOCK, HEAD_BLOCK, INDEX_Q_HEAD_DIM)
-                ),
-                mask=tile_mask,
-            )
-        elif INDEX_ROPE_INTERLEAVE:
-            tl.store(
-                out_base + rope_off[None, None, :],
-                tl.reshape(tl.join(e1, e2), (TOKEN_BLOCK, HEAD_BLOCK, IDX_ROPE_DIM)),
-                mask=tile_mask,
-            )
-        else:
-            tl.store(out_base + half_off[None, None, :], e1, mask=tile_mask)
-            tl.store(
-                out_base + INDEX_Q_HALF_ROT_DIM + half_off[None, None, :],
-                e2,
-                mask=tile_mask,
-            )
-        if IDX_TAIL_DIM > 0 and not whole_row:
             if SW_FP8:
-                e3 = _fp8_e4m3fn_bits_ascend(tail * scale).to(tl.uint8)
+                e1 = _fp8_e4m3fn_bits_ascend(r1 * scale).to(tl.uint8)
+                e2 = _fp8_e4m3fn_bits_ascend(r2 * scale).to(tl.uint8)
             else:
                 out_ty = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
-                e3 = (tail * scale).to(out_ty)
-            tl.store(
-                out_base + IDX_ROPE_DIM + tail_off[None, None, :],
-                e3,
-                mask=tile_mask,
+                e1 = (r1 * scale).to(out_ty)
+                e2 = (r2 * scale).to(out_ty)
+            out_base = (
+                index_q_fp8_ptr
+                + toks[:, None, None] * index_q_fp8_stride0
+                + heads[None, :, None] * index_q_fp8_stride1
             )
+            if whole_row:
+                tl.store(
+                    out_base + lane[None, None, :],
+                    tl.reshape(
+                        tl.join(e1, e2), (TOKEN_BLOCK, HEAD_BLOCK, INDEX_Q_HEAD_DIM)
+                    ),
+                    mask=tile_mask,
+                )
+            elif INDEX_ROPE_INTERLEAVE:
+                tl.store(
+                    out_base + rope_off[None, None, :],
+                    tl.reshape(
+                        tl.join(e1, e2), (TOKEN_BLOCK, HEAD_BLOCK, IDX_ROPE_DIM)
+                    ),
+                    mask=tile_mask,
+                )
+            else:
+                tl.store(out_base + half_off[None, None, :], e1, mask=tile_mask)
+                tl.store(
+                    out_base + INDEX_Q_HALF_ROT_DIM + half_off[None, None, :],
+                    e2,
+                    mask=tile_mask,
+                )
+        if IDX_TAIL_DIM > 0 and not whole_row:
+            if SW_FP8 and IDX_U16:
+                b3 = _fp8_e4m3fn_bits_ascend(tail * scale)
+                t16: tl.constexpr = IDX_TAIL_DIM // 2
+                l3, h3 = tl.split(tl.reshape(b3, (TOKEN_BLOCK, HEAD_BLOCK, t16, 2)))
+                tl.store(
+                    index_q_fp8_u16_ptr
+                    + toks[:, None, None] * index_q_fp8_u16_stride0
+                    + heads[None, :, None] * index_q_fp8_u16_stride1
+                    + (IDX_ROPE_DIM // 2)
+                    + tl.arange(0, t16)[None, None, :],
+                    (l3 | (h3 << 8)).to(tl.int16),
+                    mask=tile_mask,
+                )
+            else:
+                if SW_FP8:
+                    e3 = _fp8_e4m3fn_bits_ascend(tail * scale).to(tl.uint8)
+                else:
+                    out_ty = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
+                    e3 = (tail * scale).to(out_ty)
+                tl.store(
+                    out_base + IDX_ROPE_DIM + tail_off[None, None, :],
+                    e3,
+                    mask=tile_mask,
+                )
 
         weight_mask = tok_ok[:, None] & h_ok[None, :]
         if IDX_SPLIT:
@@ -1276,6 +1507,8 @@ def fused_q_cutedsl(
         FP8_MAX=plan.fp8_max,
         USE_FNUZ=plan.use_fnuz,
         SW_FP8=plan.sw_fp8,
+        USE_U16=plan.use_u16,
+        IDX_U16=plan.idx_u16,
         TOKEN_BLOCK=token_block,
         HEAD_BLOCK=head_block,
         IN16=in16,
@@ -1303,9 +1536,7 @@ def fused_q_cutedsl(
     # buffer, and ~10 temporaries of it stay live through the FP8 encode,
     # so a tile of more than _ASCEND_TILE_ELEMS elements overflows the
     # 192 KB buffer (measured: 8192 elements needs 313 KB, 4096 fits).
-    # The indexer's whole-row form is 2*HALF lanes wide and therefore
-    # reaches that limit at half the token block of the q_pe branch; its
-    # split form loads one region at a time and fits half again.
+    # Both indexer forms load and store in the same tile bound now.
     idx_token_block = aux_token_block
     if plan.has_indexer:
         idx_whole_row = (

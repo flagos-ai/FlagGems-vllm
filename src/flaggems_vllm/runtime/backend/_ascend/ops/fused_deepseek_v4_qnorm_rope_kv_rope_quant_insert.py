@@ -553,7 +553,14 @@ def fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
     assert cos_sin_cache.dim() == 2 and cos_sin_cache.shape[1] == 64
     assert cos_sin_cache.dtype == torch.float32
 
-    assert k_cache.is_contiguous()
+    # Pages may carry alignment padding between them (vLLM's V4 cache keeps the
+    # logical page width and pads stride(0) to a 576-byte boundary), so accept
+    # strided pages as long as each page is contiguous and roomy enough.
+    assert k_cache.dim() == 2 and k_cache.stride(1) == 1
+    assert k_cache.stride(0) >= k_cache.shape[1]
+    assert k_cache.shape[1] >= cache_block_size * 584
+    assert k_cache.shape[1] % 2 == 0 and k_cache.stride(0) % 2 == 0
+    assert k_cache.storage_offset() % 2 == 0
     k_cache_bf16 = k_cache.view(torch.bfloat16)
 
     # One grid: Q tiles first, then one program per inserted token. It is issued in
@@ -640,7 +647,15 @@ def fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_v2(
     else:
         q_out = q.new_empty([num_tokens, q_head_padded, 512])
 
-    assert k_cache.is_contiguous()
+    # Pages may carry alignment padding between them (vLLM's V4 cache keeps the
+    # logical page width and pads stride(0) to a 576-byte boundary), so accept
+    # strided pages as long as each page is contiguous and roomy enough.
+    row_bytes = cache_block_size * (528 if kv_mxfp8 else 584)
+    assert k_cache.dim() == 2 and k_cache.stride(1) == 1
+    assert k_cache.stride(0) >= k_cache.shape[1]
+    assert k_cache.shape[1] >= row_bytes
+    assert k_cache.shape[1] % 2 == 0 and k_cache.stride(0) % 2 == 0
+    assert k_cache.storage_offset() % 2 == 0
     k_cache_bf16 = k_cache.view(torch.bfloat16)
 
     # One grid: Q tiles first, then one program per inserted token. It is issued in

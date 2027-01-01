@@ -93,7 +93,12 @@ def flash_varlen_fwd_d256_tn_kernel(
     fast_k_len=0,
     PAGE16_ADAPTIVE_DECODE: tl.constexpr = False,
     SKIP_SELECTED: tl.constexpr = False,
+    mixed_prefill_desc=None,
+    source_cu_q=None,
+    MIXED_RESIDUAL: tl.constexpr = False,
 ):
+    if MIXED_RESIDUAL and tl.load(mixed_prefill_desc) < 0:
+        return
     if SKIP_SELECTED:
         if tl.load(worklist_ptr) >= 0:
             return
@@ -264,7 +269,8 @@ def flash_varlen_fwd_d256_tn_kernel(
     if SPLIT_KV:
         o_ptr += split_id * output_total_q * NUM_HEADS * 256
         softmax_lse_ptr += split_id * NUM_HEADS * output_total_q
-    q_base = q_ptr + q_bos * q_row_stride
+    input_q_bos = tl.load(source_cu_q + bid) if MIXED_RESIDUAL else q_bos
+    q_base = q_ptr + input_q_bos * q_row_stride
     o_base = o_ptr + output_q_bos * o_row_stride
     k_base = k_ptr + kv_head * k_head_stride
     v_base = v_ptr + kv_head * v_head_stride

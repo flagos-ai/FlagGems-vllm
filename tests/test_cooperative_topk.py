@@ -2,7 +2,11 @@
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
 """Contract tests for vLLM's in-place cooperative top-k interface."""
 
+import sys
+from importlib import util
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -16,7 +20,8 @@ pytestmark = pytest.mark.cooperative_topk
 device = flaggems_vllm.device
 torch_device_fn = flaggems_vllm.runtime.torch_device_fn
 gpu = pytest.mark.skipif(
-    device not in ("cuda", "musa", "npu") or not torch_device_fn.is_available(),
+    (device not in ("cuda", "musa", "npu") and flaggems_vllm.vendor_name != "enflame")
+    or not torch_device_fn.is_available(),
     reason="CUDA, MUSA or NPU device required",
 )
 KS = [512, 1024, 2048]
@@ -87,6 +92,7 @@ def _check(logits, lengths, output, k, reference_on_cpu=False):
 
 
 @gpu
+@pytest.mark.op_timeout(4000)
 @pytest.mark.cooperative_topk
 @pytest.mark.parametrize("k", KS)
 @pytest.mark.parametrize("shape", SHAPES)
@@ -678,9 +684,12 @@ def test_ascend_unsupported_width_preserves_output():
     + [(16384, 1024)],
 )
 def test_device_graph_replay_with_changed_values_and_lengths(width, k):
+    graph_names = {"cuda": "CUDAGraph", "musa": "MUSAGraph", "npu": "NPUGraph"}
+    if flaggems_vllm.vendor_name == "enflame":
+        graph_names["gcu"] = "GCUGraph"
     graph_type = getattr(
         torch_device_fn,
-        {"cuda": "CUDAGraph", "musa": "MUSAGraph", "npu": "NPUGraph"}[device],
+        graph_names[device],
         None,
     )
     if graph_type is None or not hasattr(torch_device_fn, "graph"):
@@ -745,12 +754,36 @@ def test_vllm_cross_agreement_when_available(k, width):
     _check(logits, lengths, output, k)
 
 
+def test_ascend_import_and_dispatch_without_tle(monkeypatch):
+    # Load the real top-k modules without importing unrelated NPU dependencies.
+    monkeypatch.setitem(sys.modules, "triton.experimental.tle", None)
+    ops = Path(flaggems_vllm.__file__).parent / "runtime/backend/_ascend/ops"
+
+    def load(name):
+        spec = util.spec_from_file_location(
+            f"flaggems_vllm.runtime.backend._ascend.ops.{name}", ops / f"{name}.py"
+        )
+        module = util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, spec.name, module)
+        spec.loader.exec_module(module)
+        return module
+
+    load("topk")
+    module = load("cooperative_topk")
+    args = (None, None, None, None, 512, 16384)
+    with patch.object(module, "_cooperative_topk_impl") as impl:
+        module.cooperative_topk(*args)
+        impl.assert_called_once_with(*args, small_kernel=None, wide_kernel=None)
+
+
 def test_export_and_vendor_dispatch():
     assert "cooperative_topk" in flaggems_vllm.ops.__all__
     assert callable(flaggems_vllm.ops.cooperative_topk)
     assert callable(flaggems_vllm.cooperative_topk)
     vendor = flaggems_vllm.vendor_name
-    if vendor in {"ascend", "hygon", "iluvatar", "metax", "mthreads", "thead"}:
+    if vendor in {"ascend", "hygon", "iluvatar", "metax", "mthreads", "thead"} or (
+        flaggems_vllm.vendor_name == "enflame"
+    ):
         vendor_ops = dict(flaggems_vllm.runtime.backend.get_ops(vendor))
         assert flaggems_vllm.cooperative_topk is vendor_ops["cooperative_topk"]
         assert flaggems_vllm.cooperative_topk is not flaggems_vllm.ops.cooperative_topk

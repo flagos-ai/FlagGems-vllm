@@ -1848,68 +1848,6 @@ def _try_flash_mla_tle(
     )
 
 
-# @triton.autotune(
-#     configs=[
-#         triton.Config({"BLOCK_H": h, "BLOCK_N": n}, num_warps=w, num_stages=s)
-#         for h in [32, 64, 128]
-#         for n in [32, 64, 128]
-#         for w in [4, 8]
-#         for s in [1, 2]
-#     ],
-#     key=["head_num"]
-# )
-
-# Platform-specialized KV-tile load sub-kernels:
-# the vendor picks the sub-kernel with a module-level assignment, so the main
-# kernel has no in-kernel load branch and no load-config parameter.
-
-
-@triton.jit
-def _load_kv_tile_contig(
-    Kv_cache,
-    Req_to_tokens,
-    offs_n,
-    win_idx,
-    offs_d_ckv,
-    offs_d_kpe,
-    stride_kv_bs,
-    BLOCK_N: tl.constexpr,
-    PAGE_SIZE: tl.constexpr,
-    HEAD_DIM_V: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
-):
-    """Ascend: per-row unit-stride vector loads replace the per-element 2-D
-    gathered addresses (which BiShengHIR lowers to scalar 1-elem loads).
-    Each row resolves its own page id with scalar arithmetic, so a window may
-    cross page boundaries: no constraint between PAGE_SIZE and BLOCK_N.
-    Accumulation stays fixed-shape because scf.for loop-carried tensors must
-    not change shape between iterations. Returns (v_c, k_pe)."""
-    kv_dtype = Kv_cache.dtype.element_ty
-    v_c = tl.zeros([BLOCK_N, HEAD_DIM_V], dtype=kv_dtype)
-    k_pe_t = tl.zeros([BLOCK_N, HEAD_DIM - HEAD_DIM_V], dtype=kv_dtype)
-    row_id = tl.arange(0, BLOCK_N)
-    win_off = win_idx * BLOCK_N
-    for r in range(BLOCK_N):
-        tok = win_off + r
-        page = tl.load(Req_to_tokens + tok // PAGE_SIZE)
-        rb = (page.to(tl.int64) * PAGE_SIZE + tok % PAGE_SIZE) * stride_kv_bs
-        sel = tl.broadcast_to((row_id == r)[:, None], [BLOCK_N, HEAD_DIM_V])
-        sel_pe = tl.broadcast_to(
-            (row_id == r)[:, None], [BLOCK_N, HEAD_DIM - HEAD_DIM_V]
-        )
-        v_row = tl.broadcast_to(
-            tl.load(Kv_cache + rb + offs_d_ckv)[None, :],
-            [BLOCK_N, HEAD_DIM_V],
-        )
-        pe_row = tl.broadcast_to(
-            tl.load(Kv_cache + rb + offs_d_kpe)[None, :],
-            [BLOCK_N, HEAD_DIM - HEAD_DIM_V],
-        )
-        v_c = tl.where(sel, v_row, v_c)
-        k_pe_t = tl.where(sel_pe, pe_row, k_pe_t)
-    return v_c, tl.trans(k_pe_t)
-
-
 @triton.jit
 def _load_kv_tile_gathered(
     Kv_cache,
@@ -1924,8 +1862,7 @@ def _load_kv_tile_gathered(
     HEAD_DIM_V: tl.constexpr,
     HEAD_DIM: tl.constexpr,
 ):
-    """Generic: per-element 2-D gathered addresses from the block_table
-    page ids. Returns (v_c, k_pe)."""
+    """Gather K/V tile rows via block_table page ids."""
     kv_page_number = tl.load(Req_to_tokens + offs_n // PAGE_SIZE)
     kv_loc = kv_page_number.to(tl.int64) * PAGE_SIZE + (offs_n % PAGE_SIZE).to(tl.int64)
     offs_v_c = kv_loc[:, None] * stride_kv_bs + offs_d_ckv[None, :]
@@ -1933,11 +1870,6 @@ def _load_kv_tile_gathered(
     offs_k_pe = kv_loc[None, :] * stride_kv_bs + offs_d_kpe[:, None]
     k_pe = tl.load(Kv_cache + offs_k_pe)
     return v_c, k_pe
-
-
-_load_kv_tile = (
-    _load_kv_tile_contig if vendor_name == "ascend" else _load_kv_tile_gathered
-)
 
 
 @triton.heuristics(
@@ -2005,7 +1937,7 @@ def flash_mla_attn_kernel(
     remainder = cur_batch_seq_len % BLOCK_N
     offs_n = tl.arange(0, BLOCK_N)
     for i in range(0, loop_time):
-        v_c, k_pe = _load_kv_tile(
+        v_c, k_pe = _load_kv_tile_gathered(
             Kv_cache,
             Req_to_tokens,
             offs_n,
@@ -2079,6 +2011,50 @@ def flash_mla_attn_kernel(
         tl.store(O + offs_o, acc / e_sum[:, None], mask=mask_head[:, None])
 
 
+def prepare_flash_mla_decode(
+    q,
+    block_table,
+    blocked_k,
+    b,
+    s_q,
+    cache_seqlens,
+    h_q,
+    h_kv,
+    d,
+    dv,
+    causal,
+    *,
+    require_single_token: bool = False,
+    backend_tag: str = "flash_mla",
+):
+    """Validate MLA decode args, materialize contiguous inputs, and allocate ``o``."""
+    assert causal, "causal False not supported"
+    assert d > dv, "mla with rope dim should be larger than no rope dim"
+    if require_single_token:
+        assert s_q == 1, f"flash_mla({backend_tag}): s_q != 1 is not supported"
+        assert h_kv == 1, f"flash_mla({backend_tag}): h_kv != 1 is not supported"
+
+    batch_size, q_sq, head_num, head_dim = list(q.shape)
+    q_c = q.view([-1, head_num, head_dim]).contiguous()
+    blocked_k_c = blocked_k.view([-1, head_dim]).contiguous()
+    block_table_c = block_table.contiguous()
+    cache_seqlens_c = cache_seqlens.contiguous()
+    sm_scale = 1 / math.sqrt(head_dim)
+    o = torch.empty([b * q_sq, h_q, dv], dtype=q.dtype, device=q.device)
+    return (
+        batch_size,
+        q_sq,
+        head_num,
+        head_dim,
+        q_c,
+        blocked_k_c,
+        block_table_c,
+        cache_seqlens_c,
+        sm_scale,
+        o,
+    )
+
+
 def flash_mla(
     q,
     block_table,
@@ -2115,15 +2091,30 @@ def flash_mla(
     if tle_out is not None:
         return tle_out
 
-    batch_size, s_q, head_num, d = list(q.shape)
-    q = q.view([-1, head_num, d]).contiguous()
-    blocked_k = blocked_k.view([-1, d]).contiguous()
-    block_table = block_table.contiguous()
-    cache_seqlens = cache_seqlens.contiguous()
-
-    sm_scale = 1 / math.sqrt(d)
-
-    o = torch.empty([b * s_q, h_q, dv], dtype=q.dtype, device=device)
+    (
+        batch_size,
+        s_q,
+        head_num,
+        d,
+        q,
+        blocked_k,
+        block_table,
+        cache_seqlens,
+        sm_scale,
+        o,
+    ) = prepare_flash_mla_decode(
+        q,
+        block_table,
+        blocked_k,
+        b,
+        s_q,
+        cache_seqlens,
+        h_q,
+        h_kv,
+        d,
+        dv,
+        causal,
+    )
 
     BLOCK_N = 64
     num_warps = 8
@@ -2143,18 +2134,13 @@ def flash_mla(
     elif major == 3 and vendor_name == "mthreads":
         BLOCK_H = 32
         num_stages = 1
-    elif vendor_name == "ascend":
-        BLOCK_N = 32
-        num_warps = 4
-        BLOCK_H = 16
-        num_stages = 1
     else:
         error.backend_not_support(device)
     grid = (
         triton.cdiv(head_num, BLOCK_H),
         batch_size,
     )
-    with torch_device_fn.device(device):
+    with torch_device_fn.device(q.device):
         flash_mla_attn_kernel[grid](
             q,
             blocked_k,
