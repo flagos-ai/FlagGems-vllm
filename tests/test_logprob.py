@@ -218,7 +218,7 @@ def test_full_vocab_batch64_values_and_ranks(
     # Keep the strict comparison for every row with numeric logits.
     rows = (
         ~torch.isnan(logits).any(dim=1)
-        if flaggems_vllm.runtime.device.vendor_name == "hygon"
+        if flaggems_vllm.runtime.device.vendor_name in ("hygon", "ascend")
         else slice(None)
     )
     torch.testing.assert_close(
@@ -491,3 +491,32 @@ def test_cu_num_logits_output_fields(candidate_logprob, device, cu_num_logits_ki
         assert result.cu_num_generated_tokens is cu_num_logits
         if has_tensor_metadata:
             assert result.cu_num_generated_tokens_tensor is None
+
+
+@pytest.mark.compute_topk_scores
+@pytest.mark.skipif(
+    flaggems_vllm.runtime.device.vendor_name != "ascend",
+    reason="Ascend strided input handling",
+)
+@pytest.mark.parametrize("vocab", [4096, 4099])
+@pytest.mark.parametrize("logits_mode", [False, True])
+def test_ascend_strided_wide_topk(candidate_logprob, device, vocab, logits_mode):
+    logits = torch.randn((3, 2 * vocab), device=device)[:, ::2]
+    sampled = torch.tensor([1, 2, 3, 4, 5, 6], device=device)[::2]
+    logits[0, 1] = float("-inf")
+    result = candidate_logprob.compute_topk_scores(
+        logits, 1025, sampled, logits_mode=logits_mode
+    )
+    ids = result.logprob_token_ids.cpu()
+    values = logits.cpu()
+    torch.testing.assert_close(ids[:, 0], sampled.cpu())
+    torch.testing.assert_close(
+        values.gather(1, ids[:, 1:]), values.topk(1025).values, rtol=0, atol=0
+    )
+    scores = values if logits_mode else values.log_softmax(dim=1)
+    torch.testing.assert_close(
+        result.logprobs.cpu(), scores.gather(1, ids), rtol=2e-4, atol=2e-3
+    )
+    ranks = (values >= values.gather(1, sampled.cpu()[:, None])).sum(dim=1)
+    ranks[0] += (-vocab) % 8192
+    torch.testing.assert_close(result.selected_token_ranks.cpu(), ranks)

@@ -354,8 +354,14 @@ def test_export_and_library_only_contract():
     module = importlib.import_module("flaggems_vllm.ops.fused_indexer_k_norm")
     public_op = flaggems_vllm.fused_indexer_k_norm
 
-    assert public_op is ops.fused_indexer_k_norm
-    assert public_op is module.fused_indexer_k_norm
+    if flaggems_vllm.vendor_name == "enflame":
+        assert (
+            public_op.__module__
+            == "flaggems_vllm.runtime.backend._enflame.ops.fused_indexer_k_norm"
+        )
+    else:
+        assert public_op is ops.fused_indexer_k_norm
+        assert public_op is module.fused_indexer_k_norm
     assert OP_NAME in ops.__all__
     assert tuple(inspect.signature(public_op).parameters) == (
         "x",
@@ -532,7 +538,13 @@ def test_fp32_edge_eps_constant_and_d1_source_parity(dtype, eps):
     for d in (1, 128):
         x, weight, bias = _constant_row(dtype, d=d)
         out = flaggems_vllm.fused_indexer_k_norm(x, weight, bias, d, eps)
-        shadow = source_shadow_reference(x, weight, bias, eps)
+        if flaggems_vllm.vendor_name == "enflame" and eps == FP32_EDGE_EPS_VALUES[0]:
+            # GCU aten layer_norm flushes FP32 subnormal eps; evaluate the same expression on CPU.
+            shadow = source_shadow_reference(x.cpu(), weight.cpu(), bias.cpu(), eps).to(
+                x.device
+            )
+        else:
+            shadow = source_shadow_reference(x, weight, bias, eps)
         _assert_source_parity(out, shadow, dtype)
         _assert_close(out, bias.to(dtype).expand_as(out), dtype)
 

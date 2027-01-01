@@ -133,6 +133,7 @@ def _gcu_topk_row_resident(
     BLOCK: tl.constexpr,
     SHIFT: tl.constexpr,
     MAX_ITERS: tl.constexpr,
+    MASK_NEG_INF: tl.constexpr,
 ):
     SCALE: tl.constexpr = 1 << SHIFT
     MASK: tl.constexpr = SCALE - 1
@@ -141,7 +142,7 @@ def _gcu_topk_row_resident(
         row_start = tl.load(row_starts_ptr + row)
         row_end = tl.load(row_ends_ptr + row)
         row_len = row_end - row_start
-        row_base = logits_ptr + row.to(tl.int64) * stride0 + row_start
+        row_base = logits_ptr + row.to(tl.int64) * stride0 + row_start * stride1
         out_base = out_ptr + row.to(tl.int64) * top_k
         lane = tl.arange(0, BLOCK)
 
@@ -150,7 +151,16 @@ def _gcu_topk_row_resident(
             n_chunks = tl.cdiv(top_k, BLOCK)
             for chunk in tl.range(0, n_chunks):
                 pos = chunk * BLOCK + lane
-                tl.store(out_base + pos, pos, mask=pos < row_len)
+                in_row = pos < row_len
+                if MASK_NEG_INF:
+                    x = tl.load(row_base + pos * stride1, mask=in_row, other=0.0)
+                    tl.store(
+                        out_base + pos,
+                        tl.where(x == float("-inf"), -1, pos),
+                        mask=in_row,
+                    )
+                else:
+                    tl.store(out_base + pos, pos, mask=in_row)
                 tl.store(out_base + pos, -1, mask=(pos >= row_len) & (pos < top_k))
         else:
             # Load + neutralise once: the key tile stays resident across the
@@ -220,7 +230,11 @@ def _gcu_topk_row_resident(
             take_eq = (eq > 0) & (eq_ex < need)
             take = take_lt | take_eq
             slot = tl.where(take_lt, lt_ex, n_gt + eq_ex)
-            tl.store(out_base + slot, lane, mask=take)
+            if MASK_NEG_INF:
+                val = tl.where(x == float("-inf"), -1, lane)
+                tl.store(out_base + slot, val, mask=take)
+            else:
+                tl.store(out_base + slot, lane, mask=take)
 
 
 @triton.jit
@@ -238,6 +252,7 @@ def _gcu_topk_row_tiled(
     BLOCK: tl.constexpr,
     SHIFT: tl.constexpr,
     MAX_ITERS: tl.constexpr,
+    MASK_NEG_INF: tl.constexpr,
 ):
     SCALE: tl.constexpr = 1 << SHIFT
     MASK: tl.constexpr = SCALE - 1
@@ -246,7 +261,7 @@ def _gcu_topk_row_tiled(
         row_start = tl.load(row_starts_ptr + row)
         row_end = tl.load(row_ends_ptr + row)
         row_len = row_end - row_start
-        row_base = logits_ptr + row.to(tl.int64) * stride0 + row_start
+        row_base = logits_ptr + row.to(tl.int64) * stride0 + row_start * stride1
         out_base = out_ptr + row.to(tl.int64) * top_k
         lane = tl.arange(0, BLOCK)
 
@@ -255,7 +270,16 @@ def _gcu_topk_row_tiled(
             n_chunks = tl.cdiv(top_k, BLOCK)
             for chunk in tl.range(0, n_chunks):
                 pos = chunk * BLOCK + lane
-                tl.store(out_base + pos, pos, mask=pos < row_len)
+                in_row = pos < row_len
+                if MASK_NEG_INF:
+                    x = tl.load(row_base + pos * stride1, mask=in_row, other=0.0)
+                    tl.store(
+                        out_base + pos,
+                        tl.where(x == float("-inf"), -1, pos),
+                        mask=in_row,
+                    )
+                else:
+                    tl.store(out_base + pos, pos, mask=in_row)
                 tl.store(out_base + pos, -1, mask=(pos >= row_len) & (pos < top_k))
         else:
             n_tiles = tl.cdiv(row_len, BLOCK)
@@ -348,14 +372,31 @@ def _gcu_topk_row_tiled(
                 take_eq = (eq > 0) & ((ties + eq_ex) < need)
                 take = take_lt | take_eq
                 slot = tl.where(take_lt, found + lt_ex, n_gt + ties + eq_ex)
-                tl.store(out_base + slot, offs, mask=take)
+                if MASK_NEG_INF:
+                    val = tl.where(x == float("-inf"), -1, offs)
+                    tl.store(out_base + slot, val, mask=take)
+                else:
+                    tl.store(out_base + slot, offs, mask=take)
                 v = tl.sum(lt * SCALE + eq, axis=0)
                 found += (v >> SHIFT) & MASK
                 ties += v & MASK
 
 
 def top_k_per_row_prefill(
-    logits, row_starts, row_ends, indices, num_rows, stride0, stride1, top_k
+    logits,
+    row_starts,
+    row_ends,
+    indices,
+    num_rows,
+    stride0,
+    stride1,
+    top_k,
+    *,
+    block_size=None,
+    many_rows_block_size=None,
+    num_final_items=None,
+    final_select_mode=None,
+    mask_negative_infinity=False,
 ):
     """Top-K per row for prefill phase of DeepSeek V4 sparse attention.
 
@@ -364,14 +405,17 @@ def top_k_per_row_prefill(
 
     Args:
         logits: [num_rows, vocab_size] float32 tensor.
-        row_starts: [num_rows] int32 — start of valid range per row (inclusive).
-        row_ends: [num_rows] int32 — end of valid range per row (exclusive).
-        indices: [num_rows, top_k] int32 — output buffer, filled with 0-based
+        row_starts: [num_rows] int32 -- start of valid range per row (inclusive).
+        row_ends: [num_rows] int32 -- end of valid range per row (exclusive).
+        indices: [num_rows, top_k] int32 -- output buffer, filled with 0-based
                  indices relative to row_starts[i]. Caller pre-allocates this.
         num_rows: number of rows.
         stride0: logits.stride(0), typically == vocab_size for contiguous tensor.
         stride1: logits.stride(1), typically == 1 for contiguous tensor.
         top_k: number of top elements per row.
+        block_size, many_rows_block_size, num_final_items, final_select_mode:
+            generic launch-tuning hints, unused by the GCU kernels.
+        mask_negative_infinity: replace selected -inf indices with -1.
     """
     logger.debug("GEMS_ENFLAME TOP_K_PER_ROW_PREFILL (GCU)")
 
@@ -409,6 +453,7 @@ def top_k_per_row_prefill(
             BLOCK=block,
             SHIFT=(2 * block).bit_length() - 1,
             MAX_ITERS=_MAX_ITERS,
+            MASK_NEG_INF=mask_negative_infinity,
             num_warps=num_warps,
         )
     else:
@@ -426,5 +471,6 @@ def top_k_per_row_prefill(
             BLOCK=_TILED_BLOCK,
             SHIFT=(2 * _TILED_BLOCK).bit_length() - 1,
             MAX_ITERS=_MAX_ITERS,
+            MASK_NEG_INF=mask_negative_infinity,
             num_warps=_NUM_WARPS,
         )

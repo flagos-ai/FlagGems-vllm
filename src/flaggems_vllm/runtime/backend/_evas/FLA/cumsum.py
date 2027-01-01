@@ -25,6 +25,7 @@ import triton
 import triton.language as tl
 from flag_gems.runtime.backend._evas.utils.entry import libentry
 
+from ._offsets import check_offsets
 from .index import prepare_chunk_indices
 from .utils import input_guard
 
@@ -37,8 +38,8 @@ def _chunk_local_cumsum_scalar_local(
     o,
     cu_seqlens,
     chunk_indices,
-    T: tl.constexpr,
-    B: tl.constexpr,
+    T,
+    B,
     H: tl.constexpr,
     BT: tl.constexpr,
     REVERSE: tl.constexpr,
@@ -62,40 +63,41 @@ def _chunk_local_cumsum_scalar_local(
         eos = tl.minimum(tl.maximum(eos, bos), T)
         seq_len = eos - bos
     else:
-        bos = i_b.to(tl.int64) * T
+        bos = i_b * T
         seq_len = T
 
-    offs_t = i_t * BT + tl.arange(0, BT)
-    valid_t = (offs_t >= 0) & (offs_t < seq_len)
-    # Padded lanes use an in-range component index and remain masked. Keep
-    # batch/head products in the scalar INT64 pointer base.
-    safe_t = tl.minimum(tl.maximum(offs_t, 0), tl.maximum(seq_len - 1, 0)).to(tl.int64)
-    if HEAD_FIRST:
-        base = bos.to(tl.int64) * H + i_h.to(tl.int64) * seq_len
-        offsets = safe_t
-    else:
-        base = bos.to(tl.int64) * H + i_h.to(tl.int64)
-        offsets = safe_t * H
-    p_s = s + base + offsets
-    p_o = o + base + offsets
-    # [BT]
-    b_s = tl.load(p_s, mask=valid_t, other=0.0).to(tl.float32)
-    b_o = tl.cumsum(b_s, axis=0)
-    if REVERSE:
-        b_z = tl.sum(b_s, axis=0)
-        b_o = -b_o + b_z[None] + b_s
-    tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=valid_t)
+    if seq_len > 0:
+        t0 = i_t * BT
+        offs_t = t0 + tl.arange(0, BT)
+        valid_t = offs_t < seq_len
+        # Keep pointer arithmetic in pure affine INT32 so EVAS PtrAnalysis lowers
+        # the load/store to structured line_copy and avoids vector INT64 select bugs.
+        if HEAD_FIRST:
+            base = bos * H + i_h * seq_len + t0
+            offsets = tl.arange(0, BT)
+        else:
+            base = (bos + t0) * H + i_h
+            offsets = tl.arange(0, BT) * H
+        p_s = s + base + offsets
+        p_o = o + base + offsets
+        # [BT]
+        b_s = tl.load(p_s, mask=valid_t, other=0.0).to(tl.float32)
+        b_o = tl.cumsum(b_s, axis=0)
+        if REVERSE:
+            b_z = tl.sum(b_s, axis=0)
+            b_o = -b_o + b_z[None] + b_s
+        tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=valid_t)
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["T", "B"])
 def chunk_local_cumsum_scalar_kernel(
     s,
     o,
     cu_seqlens,
     chunk_indices,
-    T: tl.constexpr,
-    B: tl.constexpr,
+    T,
+    B,
     H: tl.constexpr,
     BT: tl.constexpr,
     REVERSE: tl.constexpr,
@@ -121,14 +123,14 @@ def chunk_local_cumsum_scalar_kernel(
 
 
 @libentry()
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "B"])
 def chunk_local_cumsum_vector_kernel(
     s,
     o,
     cu_seqlens,
     chunk_indices,
     T,
-    B: tl.constexpr,
+    B,
     H: tl.constexpr,
     S: tl.constexpr,
     BT: tl.constexpr,
@@ -205,6 +207,7 @@ def chunk_local_cumsum_scalar(
     cu_seqlens: torch.Tensor | None = None,
     head_first: bool = False,
     output_dtype: torch.dtype | None = torch.float,
+    chunk_indices: torch.Tensor | None = None,
 ) -> torch.Tensor:
     logger.debug("GEMS_EVAS CHUNK_LOCAL_CUMSUM_SCALAR")
     if head_first:
@@ -215,11 +218,11 @@ def chunk_local_cumsum_scalar(
         chunk_size.bit_length() - 1
     ), "chunk_size must be a power of 2"
     BT = chunk_size
-    chunk_indices = (
-        prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
-    )
+    if cu_seqlens is not None and chunk_indices is None:
+        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
+    check_offsets(g, chunk_indices)
     g_org, g = g, torch.empty_like(g, dtype=output_dtype or g.dtype)
     grid = (NT, B * H)
     chunk_local_cumsum_scalar_kernel[grid](
@@ -247,6 +250,7 @@ def chunk_local_cumsum_vector(
     cu_seqlens: torch.Tensor | None = None,
     head_first: bool = False,
     output_dtype: torch.dtype | None = torch.float,
+    chunk_indices: torch.Tensor | None = None,
 ) -> torch.Tensor:
     logger.debug("GEMS_EVAS CHUNK_LOCAL_CUMSUM_VECTOR")
     if head_first:
@@ -254,16 +258,14 @@ def chunk_local_cumsum_vector(
     else:
         B, T, H, S = g.shape
     BT = chunk_size
-    chunk_indices = (
-        prepare_chunk_indices(cu_seqlens, chunk_size)
-        if cu_seqlens is not None
-        else None
-    )
+    if cu_seqlens is not None and chunk_indices is None:
+        chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     assert chunk_size == 2 ** (
         chunk_size.bit_length() - 1
     ), "chunk_size must be a power of 2"
 
+    check_offsets(g, chunk_indices)
     g_org, g = g, torch.empty_like(g, dtype=output_dtype or g.dtype)
     BS = 32
     grid = (triton.cdiv(S, BS), NT, B * H)
@@ -299,6 +301,7 @@ def chunk_local_cumsum(
     cu_seqlens: torch.Tensor | None = None,
     head_first: bool = False,
     output_dtype: torch.dtype | None = torch.float,
+    chunk_indices: torch.Tensor | None = None,
     **kwargs,
 ) -> torch.Tensor:
     logger.debug("GEMS_EVAS CHUNK_LOCAL_CUMSUM")
@@ -317,11 +320,23 @@ def chunk_local_cumsum(
         ), "Only batch size 1 is supported when cu_seqlens are provided"
     if len(g.shape) == 3:
         return chunk_local_cumsum_scalar(
-            g, chunk_size, reverse, cu_seqlens, head_first, output_dtype
+            g,
+            chunk_size,
+            reverse,
+            cu_seqlens,
+            head_first,
+            output_dtype,
+            chunk_indices=chunk_indices,
         )
     elif len(g.shape) == 4:
         return chunk_local_cumsum_vector(
-            g, chunk_size, reverse, cu_seqlens, head_first, output_dtype
+            g,
+            chunk_size,
+            reverse,
+            cu_seqlens,
+            head_first,
+            output_dtype,
+            chunk_indices=chunk_indices,
         )
     else:
         raise ValueError(

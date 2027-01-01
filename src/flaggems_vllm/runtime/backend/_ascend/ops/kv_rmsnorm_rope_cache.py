@@ -47,6 +47,8 @@ except ModuleNotFoundError:
     tle = _MissingTLE()
 import triton.language as tl
 
+from flaggems_vllm.runtime.backend._ascend import IS_ASCEND_910_TRITON_35
+
 logger = logging.getLogger(__name__)
 
 RMS_SIZE = 512
@@ -288,7 +290,8 @@ def _rms_norm_kernel(
                     value_reload = tle.dsa.extract_slice(
                         y, (i, 0), (1, BLOCK_SIZE), (1, 1)
                     )
-                    tl.compile_hint(value_reload, "disable_bubble_up")
+                    if IS_ASCEND_910_TRITON_35:
+                        tl.compile_hint(value_reload, "disable_bubble_up")
                     value_reload = tl.reshape(value_reload, (BLOCK_SIZE))
 
                     offset_kv_cache = tle.dsa.extract_element(index_value, (i,))
@@ -300,7 +303,8 @@ def _rms_norm_kernel(
                         value_reload = tle.dsa.extract_slice(
                             y, (i, 0), (1, BLOCK_SIZE), (1, 1)
                         )
-                        tl.compile_hint(value_reload, "disable_bubble_up")
+                        if IS_ASCEND_910_TRITON_35:
+                            tl.compile_hint(value_reload, "disable_bubble_up")
                         value_reload = tl.reshape(value_reload, (BLOCK_SIZE))
 
                         offset_kv_cache = tle.dsa.extract_element(index_value, (i,))

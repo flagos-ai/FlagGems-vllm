@@ -5,7 +5,6 @@ import pytest
 import torch
 
 import flaggems_vllm
-from flaggems_vllm.ops.moe_sum import moe_sum
 
 from . import base
 
@@ -15,7 +14,7 @@ def weighted_moe_sum_reference(route_output, weights, out, *, column_start):
     width = route_output.shape[1]
     weighted = route_output.view(tokens, topk, width).float() * weights[:, :, None]
     reduced = torch.empty((tokens, width), device=out.device, dtype=torch.float32)
-    moe_sum(weighted, reduced)
+    flaggems_vllm.moe_sum(weighted, reduced)
     out[:, column_start : column_start + width].copy_(reduced)
 
 

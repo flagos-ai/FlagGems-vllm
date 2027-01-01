@@ -95,3 +95,45 @@ def test_apply_rotary_pos_emb():
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
+
+
+class InterleavedViewsBenchmark(RopeBenchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(n,) for n in (1, 8, 16, 32, 64, 128, 256, 257, 2048, 8192)]
+
+
+def interleaved_inputs(shape, dtype, device):
+    n = shape[0]
+    q = torch.randn((n, 16, 192), device=device, dtype=dtype)[..., 128:]
+    k = torch.randn((n, 1344), device=device, dtype=dtype)[:, -64:].unsqueeze(1)
+    table = torch.rand((8192, 64), device=device, dtype=dtype)
+    cos, sin = table.chunk(2, dim=1)
+    positions = torch.arange(n, device=device, dtype=torch.int64)
+    yield q, k, cos, sin, positions, True
+
+
+def torch_interleaved(q, k, cos, sin, position_ids, rotary_interleaved):
+    c = cos[position_ids].float().unsqueeze(1)
+    s = sin[position_ids].float().unsqueeze(1)
+
+    def rotate(x):
+        even, odd = x.float().unflatten(-1, (-1, 2)).unbind(-1)
+        return (
+            torch.stack((even * c - odd * s, odd * c + even * s), -1)
+            .flatten(-2)
+            .to(x.dtype)
+        )
+
+    return rotate(q), rotate(k)
+
+
+@pytest.mark.apply_rotary_pos_emb
+def test_apply_rotary_pos_emb_interleaved_views():
+    bench = InterleavedViewsBenchmark(
+        input_fn=interleaved_inputs,
+        op_name="apply_rotary_pos_emb",
+        torch_op=torch_interleaved,
+        gems_op=flaggems_vllm.apply_rotary_pos_emb,
+        dtypes=[torch.bfloat16],
+    )
+    bench.run()

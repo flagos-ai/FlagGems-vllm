@@ -94,7 +94,9 @@ def check(inputs, window, include_prompt):
     assert inputs[4].data_ptr() == pointer
     assert torch.equal(actual.cpu(), expected)
     assert torch.equal(inputs[4].cpu(), expected_prior)
-    if vllm_reference is not None:
+    # Upstream launches a zero-sized grid for empty input, which aborts
+    # the Ascend process. The exact mask and history checks above cover it.
+    if vllm_reference is not None and (DEVICE.type != "npu" or actual.numel()):
         original_inputs = (*inputs[:4], before, *inputs[5:])
         original = vllm_reference(*original_inputs, window, include_prompt)
         assert torch.equal(actual, original)

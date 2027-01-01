@@ -43,8 +43,8 @@ else:
 
     @triton.jit
     def gather(src, index, axis, _builder=None):
-        # Only needed so Triton can parse the inactive branch;
-        # At runtime USE_GATHER=False, so this path is never taken.
+        # Only used so Triton can resolve the inactive branch;
+        # At runtime USE_GATHER=False, so this is not executed.
         return None
 
 
