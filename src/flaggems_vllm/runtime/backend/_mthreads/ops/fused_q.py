@@ -13,15 +13,204 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MUSA specialization of the vLLM fused_q operator."""
+"""MUSA specialization of the vLLM fused_q operator with FlagTree TLE.
 
+Uses compile-time TLE capability gating with safe pure-Triton fallback,
+combining FlagTree MUSA TLE primitives for contiguous BF16 workloads:
+- Inlined ``tle.gpu.set_layout`` + ``tle.gpu.BlockEncoding`` on NoPE paths
+  (``width=8`` on ``N >= 384`` merged MQA paths, ``width=16`` on ``N <= 96``).
+- ``tle.extract_tile`` + ``tle.insert_tile`` register-only Indexer sub-tile
+  RoPE/quantization (2-head fused Indexer for ``N=384, H=16``; 1-head 128-elem
+  coalesced Indexer for ``N=96/384, H=64``).
+- Generalized ``MERGED_MQA`` + compact grid for ``H=16/32, N >= 384`` and
+  32-lane paired Indexer RoPE for ``N >= 1536`` / ``N=384, H=32``.
+
+Keeps synchronous ``tl.load`` since single-warp fused_q has no multi-stage
+pipeline to hide async copy wait latency. Set ``FLAG_GEMS_MTHREADS_FUSED_Q_TLE``
+before import to ``auto`` (default), ``off``/``0``, ``layout``/``1``,
+``layout8``/``8``, or ``layout16``/``16``.
+"""
+
+import inspect
 import logging
+import os
+import types
+from functools import lru_cache
 
 import torch
 import triton
 import triton.language as tl
 
 logger = logging.getLogger(__name__)
+
+_TLE_MODE_ENV = "FLAG_GEMS_MTHREADS_FUSED_Q_TLE"
+_TLE_MODE = os.getenv(_TLE_MODE_ENV, "auto").strip().lower()
+if _TLE_MODE not in (
+    "auto",
+    "off",
+    "0",
+    "layout",
+    "1",
+    "layout8",
+    "8",
+    "layout16",
+    "16",
+):
+    raise ValueError(
+        f"{_TLE_MODE_ENV} must be auto, off/0, layout/1, layout8/8, or layout16/16"
+    )
+
+_TLE_DIAGNOSTICS: dict[str, str] = {}
+tle_api = tle = None
+if _TLE_MODE not in ("off", "0"):
+    try:
+        import triton.experimental.tle as tle_api
+
+        try:
+            import triton.experimental.tle.language as tle
+        except ImportError:
+            tle = tle_api
+    except (ImportError, OSError, RuntimeError) as exc:
+        _TLE_DIAGNOSTICS["import"] = f"{type(exc).__name__}: {exc}"
+        if _TLE_MODE != "auto":
+            raise RuntimeError(
+                f"Cannot import FlagTree TLE for {_TLE_MODE_ENV}={_TLE_MODE}"
+            ) from exc
+
+
+def _mthreads_primitives(available):
+    """FlagTree's legacy API takes the backend package name, not the MUSA target."""
+    backend = inspect.signature(available).parameters.get("backend_name")
+    if backend is None:
+        return available()
+    if backend.kind == inspect.Parameter.KEYWORD_ONLY:
+        return available(backend_name="mthreads")
+    return available("mthreads")
+
+
+def _tle_primitive_unavailable_reason(name: str) -> str | None:
+    """Return None when FlagTree exposes the requested MUSA TLE primitive."""
+    if tle is None:
+        return _TLE_DIAGNOSTICS.get("import", "TLE module unavailable")
+    try:
+        obj = tle
+        for part in name.split("."):
+            obj = getattr(obj, part, None)
+        if not callable(obj):
+            return f"{tle.__name__}.{name} is missing or not callable"
+        if name == "gpu.set_layout" and not callable(
+            getattr(tle.gpu, "BlockEncoding", None)
+        ):
+            return f"{tle.__name__}.gpu.BlockEncoding is missing or not callable"
+        check = getattr(tle_api, "is_tle_supported", None)
+        available = getattr(tle_api, "get_supported_primitives", None)
+        if callable(check):
+            if not check(name):
+                return f"is_tle_supported({name!r}) returned False"
+        elif callable(available):
+            supported = _mthreads_primitives(available)
+            if name not in supported and f"tle.{name}" not in supported:
+                return f"{name} absent from get_supported_primitives()"
+    except (
+        AttributeError,
+        ImportError,
+        OSError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+    ) as exc:
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
+def _init_tle_layout() -> bool:
+    if _TLE_MODE in ("off", "0"):
+        _TLE_DIAGNOSTICS["gpu.set_layout"] = "disabled by mode"
+        return False
+    reason = _tle_primitive_unavailable_reason("gpu.set_layout")
+    _TLE_DIAGNOSTICS["gpu.set_layout"] = reason or "available"
+    if reason is None:
+        return True
+    if _TLE_MODE != "auto":
+        raise RuntimeError(
+            f"Requested MUSA TLE mode {_TLE_MODE} requires tle.gpu.set_layout: "
+            f"{reason}. Use auto to fall back when unavailable."
+        )
+    return False
+
+
+def _init_tle_tile() -> bool:
+    if _TLE_MODE in ("off", "0"):
+        _TLE_DIAGNOSTICS["extract_tile"] = "disabled by mode"
+        _TLE_DIAGNOSTICS["insert_tile"] = "disabled by mode"
+        return False
+    reasons = {}
+    for prim in ("extract_tile", "insert_tile"):
+        reason = _tle_primitive_unavailable_reason(prim)
+        _TLE_DIAGNOSTICS[prim] = reason or "available"
+        if reason is not None:
+            reasons[prim] = reason
+    return not reasons
+
+
+def _make_unavailable_tle_gpu():
+    """ModuleType stub so Triton's AST scanners can resolve attributes when TLE is off."""
+    stub = types.ModuleType("_unavailable_tle_gpu")
+    stub.BlockEncoding = None
+    stub.set_layout = None
+    return stub
+
+
+def _make_unavailable_tle_tile():
+    """ModuleType stub so Triton's AST scanners can resolve tile ops when disabled."""
+    stub = types.ModuleType("_unavailable_tle_tile")
+    stub.extract_tile = None
+    stub.insert_tile = None
+    return stub
+
+
+_USE_TLE_LAYOUT = _init_tle_layout()
+_USE_TLE_TILE = _init_tle_tile()
+# Keep attribute resolution safe for Triton's ContainsReturnChecker and
+# DependenciesFinder, which walk untaken constexpr branches inside runtime ifs.
+tle_gpu = tle.gpu if _USE_TLE_LAYOUT else _make_unavailable_tle_gpu()
+tle_tile = tle if _USE_TLE_TILE else _make_unavailable_tle_tile()
+
+
+@lru_cache(maxsize=None)
+def _layout_supported(device: torch.device) -> bool:
+    """Single-warp BlockEncoding([W], [32], [1], [0]) requires a 32-lane MUSA warp."""
+    target = triton.runtime.driver.active.get_current_target()
+    if target.warp_size == 32:
+        return True
+    if _TLE_MODE != "auto":
+        raise RuntimeError(
+            f"Expected a 32-lane warp on {device}, got {target.warp_size}"
+        )
+    return False
+
+
+def _nope_layout_width(
+    n: int, h: int, dtype: torch.dtype, device: torch.device, use_fixed: bool
+) -> int:
+    """Select compile-time NoPE BlockEncoding width (0=pure Triton, 8, or 16).
+
+    - width=8 is used on merged MQA large-token workloads (N >= 384) to match
+      128-bit per-thread BF16 load waves and 8-byte FP8 vector stores.
+    - width=16 matches the default 16-element NoPE vector layout with zero
+      spills on small/medium shapes (N <= 96).
+    """
+    if not (use_fixed and dtype == torch.bfloat16):
+        return 0
+    if not _USE_TLE_LAYOUT or not _layout_supported(device):
+        return 0
+    if _TLE_MODE in ("layout8", "8"):
+        return 8
+    if _TLE_MODE in ("layout16", "16"):
+        return 16
+    if n >= 384:
+        return 8
+    return 16
 
 
 _FP8_DTYPE = torch.float8_e4m3fn
@@ -140,6 +329,7 @@ def _full_kernel(
     USE_FNUZ: tl.constexpr,
     COMPACT_GRID: tl.constexpr,
     NOPE_RECIPROCAL: tl.constexpr,
+    NOPE_LAYOUT_WIDTH: tl.constexpr = 0,
 ):
     tok_idx = tl.program_id(0).to(tl.int64)
     if COMPACT_GRID:
@@ -182,7 +372,15 @@ def _full_kernel(
         for local_head in range(2):
             q_head_idx = head_idx * 2 + local_head
             if q_head_idx < NUM_Q_HEADS:
-                ql_nope_off = tl.arange(0, QL_NOPE_BLOCK)
+                if NOPE_LAYOUT_WIDTH > 0:
+                    nope_layout: tl.constexpr = tle_gpu.BlockEncoding(
+                        [NOPE_LAYOUT_WIDTH], [32], [1], [0]
+                    )
+                    ql_nope_off = tle_gpu.set_layout(
+                        tl.arange(0, QL_NOPE_BLOCK), nope_layout
+                    )
+                else:
+                    ql_nope_off = tl.arange(0, QL_NOPE_BLOCK)
                 ql_nope_mask = ql_nope_off < QL_NOPE_DIM
                 ql_nope = tl.load(
                     ql_nope_ptr
@@ -352,6 +550,7 @@ def _generic_fused_q(
     quantize_mqa: bool = True,
     *,
     variant: str = "baseline",
+    nope_layout_width: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     num_tokens = positions.shape[0]
     num_q_heads = q_pe.shape[1]
@@ -445,15 +644,16 @@ def _generic_fused_q(
         USE_FNUZ=_USE_FNUZ,
         COMPACT_GRID=compact_grid,
         NOPE_RECIPROCAL=variant in ("nope_reciprocal", "combined"),
+        NOPE_LAYOUT_WIDTH=nope_layout_width,
         num_warps=1,
     )
     return index_q_fp8, index_weights_out, mqa_q
 
 
 @triton.jit
-def _head_first(token, head, N: tl.constexpr):
+def _head_first(token, head, N: tl.constexpr, GROUPS: tl.constexpr = 32):
     slot = head * N + token
-    return slot // 32, slot % 32
+    return slot // GROUPS, slot % GROUPS
 
 
 @triton.jit
@@ -525,19 +725,22 @@ def _fixed_kernel(
     NOPE_RECIPROCAL: tl.constexpr,
     ROPE_RECIPROCAL: tl.constexpr,
     MASKED_PARTNER: tl.constexpr,
+    NOPE_LAYOUT_WIDTH: tl.constexpr = 0,
+    INDEXER_MODE: tl.constexpr = 0,
 ):
+    groups: tl.constexpr = H // 2
+    index_ctas: tl.constexpr = 16 if INDEXER_MODE == 3 else 32
     token = tl.program_id(0).to(tl.int64)
     if INTERLEAVE_W2:
         task = tl.program_id(1)
         part = (task & 2) >> 1
         head = (task.to(tl.uint32) // 4).to(tl.int32) * 2 + (task & 1)
     elif COMPACT_GRID:
-        groups: tl.constexpr = H // 2
         task = tl.program_id(1)
         part = tl.where(task < groups, 0, 1)
         head = tl.where(task < groups, task, task - groups)
         if not MERGED_MQA:
-            index_end: tl.constexpr = groups + 32
+            index_end: tl.constexpr = groups + index_ctas
             part = tl.where(task < index_end, part, 2)
             head = tl.where(task < index_end, head, task - index_end)
     else:
@@ -556,7 +759,13 @@ def _fixed_kernel(
             nope_head = 2 * head + local_head
             if nope_head < H:
                 row = token * H + nope_head
-                cols = tl.arange(0, 512)
+                if NOPE_LAYOUT_WIDTH > 0:
+                    nope_layout: tl.constexpr = tle_gpu.BlockEncoding(
+                        [NOPE_LAYOUT_WIDTH], [32], [1], [0]
+                    )
+                    cols = tle_gpu.set_layout(tl.arange(0, 512), nope_layout)
+                else:
+                    cols = tl.arange(0, 512)
                 value = tl.load(ql_nope_ptr + row * 512 + cols).to(tl.float32)
                 if nope_can_multiply:
                     scaled = value * nope_inverse
@@ -567,21 +776,61 @@ def _fixed_kernel(
 
     elif part == 0:
         if MERGED_MQA:
-            token, head = _head_first(token.to(tl.int32), head, N)
+            token, head = _head_first(token.to(tl.int32), head, N, groups)
             token = token.to(tl.int64)
         if 2 * head >= H:
             return
         if MERGED_MQA:
-            _write_mqa_same_cta(
-                pos_ptr,
-                q_pe_ptr,
-                q_pe_cos_sin_ptr,
-                ql_nope_ptr,
-                mqa_q_fp8_ptr,
-                q_scale_ptr,
-                token,
-                head,
-            )
+            if NOPE_LAYOUT_WIDTH > 0:
+                # Keep tle.gpu.set_layout directly in the top-level kernel so
+                # FlagTree/MUSA preserves vector stores and avoids helper spills.
+                scale = tl.load(q_scale_ptr)
+                can_multiply, inverse = _guarded_reciprocal(scale)
+                pos = tl.load(pos_ptr + token)
+                cos, sin = _get_cos_sin(q_pe_cos_sin_ptr, 64, pos, 32)
+                nope_layout: tl.constexpr = tle_gpu.BlockEncoding(
+                    [NOPE_LAYOUT_WIDTH], [32], [1], [0]
+                )
+                nope_cols = tle_gpu.set_layout(tl.arange(0, 512), nope_layout)
+                rope_cols = tl.arange(0, 32)
+                for local_head in range(2):
+                    row = token * H + 2 * head + local_head
+                    dst = mqa_q_fp8_ptr + row * 576
+
+                    value = tl.load(ql_nope_ptr + row * 512 + nope_cols).to(tl.float32)
+                    if can_multiply:
+                        scaled = value * inverse
+                    else:
+                        scaled = value / scale
+                    tl.store(dst + nope_cols, scaled.to(tl.float8e4nv))
+
+                    pe = q_pe_ptr + row * 64 + rope_cols * 2
+                    x = tl.load(pe).to(tl.float32)
+                    y = tl.load(pe + 1).to(tl.float32)
+                    first = x * cos - y * sin
+                    second = y * cos + x * sin
+                    if can_multiply:
+                        first = first * inverse
+                        second = second * inverse
+                    else:
+                        first = first / scale
+                        second = second / scale
+                    first_fp8 = first.to(tl.float8e4nv)
+                    second_fp8 = second.to(tl.float8e4nv)
+                    rope_dst = dst + 512
+                    tl.store(rope_dst + 2 * rope_cols, first_fp8)
+                    tl.store(rope_dst + 2 * rope_cols + 1, second_fp8)
+            else:
+                _write_mqa_same_cta(
+                    pos_ptr,
+                    q_pe_ptr,
+                    q_pe_cos_sin_ptr,
+                    ql_nope_ptr,
+                    mqa_q_fp8_ptr,
+                    q_scale_ptr,
+                    token,
+                    head,
+                )
         else:
             pos = tl.load(pos_ptr + token)
             cos, sin = _get_cos_sin(q_pe_cos_sin_ptr, 64, pos, 32)
@@ -612,30 +861,196 @@ def _fixed_kernel(
         return
 
     elif part == 1:
+        if head >= index_ctas:
+            return
         pos = tl.load(pos_ptr + token)
-        cols = tl.arange(0, 128)
-        base = (token * 32 + head) * 128
-        value = tl.load(index_q_ptr + base + cols).to(tl.float32)
-        in_rope = cols < 64
-        sign = tl.where(cols < 32, -1.0, 1.0)
-        cache = index_q_cos_sin_ptr + pos * 64 + cols % 32
-        cos = tl.load(cache, mask=in_rope, other=1.0).to(tl.float32)
-        sin = tl.load(cache + 32, mask=in_rope, other=0.0).to(tl.float32)
-        if MASKED_PARTNER:
-            partner = tl.load(index_q_ptr + base + (cols ^ 32), mask=in_rope, other=0)
+        if INDEXER_MODE == 3:
+            # 2-head fused Indexer using FlagTree TLE extract_tile/insert_tile.
+            cols32 = tl.arange(0, 32)
+            cos = tl.load(index_q_cos_sin_ptr + pos * 64 + cols32).to(tl.float32)
+            sin = tl.load(index_q_cos_sin_ptr + pos * 64 + 32 + cols32).to(tl.float32)
+            base2 = (token * 32 + 2 * head) * 128
+            wide_offs = tl.arange(0, 256)
+            wide_iq = tl.load(index_q_ptr + base2 + wide_offs).to(tl.float32)
+            out_i8 = tl.full((256,), 0, tl.int8)
+
+            x0 = tle_tile.extract_tile(wide_iq, 0, (32,))
+            y0 = tle_tile.extract_tile(wide_iq, 1, (32,))
+            ta0 = tle_tile.extract_tile(wide_iq, 2, (32,))
+            tb0 = tle_tile.extract_tile(wide_iq, 3, (32,))
+            f0 = x0 * cos - y0 * sin
+            s0 = y0 * cos + x0 * sin
+            m0 = tl.maximum(
+                tl.maximum(tl.abs(f0), tl.abs(s0)),
+                tl.maximum(tl.abs(ta0), tl.abs(tb0)),
+            )
+            sc0 = _index_scale(tl.max(m0))
+            out_i8 = tle_tile.insert_tile(
+                out_i8,
+                tl.div_rn(f0, sc0).to(tl.float8e4nv).to(tl.int8, bitcast=True),
+                0,
+            )
+            out_i8 = tle_tile.insert_tile(
+                out_i8,
+                tl.div_rn(s0, sc0).to(tl.float8e4nv).to(tl.int8, bitcast=True),
+                1,
+            )
+            out_i8 = tle_tile.insert_tile(
+                out_i8,
+                tl.div_rn(ta0, sc0).to(tl.float8e4nv).to(tl.int8, bitcast=True),
+                2,
+            )
+            out_i8 = tle_tile.insert_tile(
+                out_i8,
+                tl.div_rn(tb0, sc0).to(tl.float8e4nv).to(tl.int8, bitcast=True),
+                3,
+            )
+            w0_off = token * 32 + 2 * head
+            w0 = tl.load(index_weights_ptr + w0_off)
+            w0 = w0 * sc0 * index_weights_softmax_scale * index_weights_head_scale
+            tl.store(index_weights_out_ptr + w0_off, w0)
+
+            x1 = tle_tile.extract_tile(wide_iq, 4, (32,))
+            y1 = tle_tile.extract_tile(wide_iq, 5, (32,))
+            ta1 = tle_tile.extract_tile(wide_iq, 6, (32,))
+            tb1 = tle_tile.extract_tile(wide_iq, 7, (32,))
+            f1 = x1 * cos - y1 * sin
+            s1 = y1 * cos + x1 * sin
+            m1 = tl.maximum(
+                tl.maximum(tl.abs(f1), tl.abs(s1)),
+                tl.maximum(tl.abs(ta1), tl.abs(tb1)),
+            )
+            sc1 = _index_scale(tl.max(m1))
+            out_i8 = tle_tile.insert_tile(
+                out_i8,
+                tl.div_rn(f1, sc1).to(tl.float8e4nv).to(tl.int8, bitcast=True),
+                4,
+            )
+            out_i8 = tle_tile.insert_tile(
+                out_i8,
+                tl.div_rn(s1, sc1).to(tl.float8e4nv).to(tl.int8, bitcast=True),
+                5,
+            )
+            out_i8 = tle_tile.insert_tile(
+                out_i8,
+                tl.div_rn(ta1, sc1).to(tl.float8e4nv).to(tl.int8, bitcast=True),
+                6,
+            )
+            out_i8 = tle_tile.insert_tile(
+                out_i8,
+                tl.div_rn(tb1, sc1).to(tl.float8e4nv).to(tl.int8, bitcast=True),
+                7,
+            )
+            w1_off = token * 32 + 2 * head + 1
+            w1 = tl.load(index_weights_ptr + w1_off)
+            w1 = w1 * sc1 * index_weights_softmax_scale * index_weights_head_scale
+            tl.store(index_weights_out_ptr + w1_off, w1)
+
+            tl.store(
+                index_q_fp8_ptr + base2 + wide_offs,
+                out_i8.to(tl.float8e4nv, bitcast=True),
+            )
+        elif INDEXER_MODE == 2:
+            # 1-head 128-element Indexer using FlagTree TLE extract_tile/insert_tile.
+            cols32 = tl.arange(0, 32)
+            cos = tl.load(index_q_cos_sin_ptr + pos * 64 + cols32).to(tl.float32)
+            sin = tl.load(index_q_cos_sin_ptr + pos * 64 + 32 + cols32).to(tl.float32)
+            base = (token * 32 + head) * 128
+            offs128 = tl.arange(0, 128)
+            iq128 = tl.load(index_q_ptr + base + offs128).to(tl.float32)
+            x0 = tle_tile.extract_tile(iq128, 0, (32,))
+            y0 = tle_tile.extract_tile(iq128, 1, (32,))
+            ta0 = tle_tile.extract_tile(iq128, 2, (32,))
+            tb0 = tle_tile.extract_tile(iq128, 3, (32,))
+            f0 = x0 * cos - y0 * sin
+            s0 = y0 * cos + x0 * sin
+            m0 = tl.maximum(
+                tl.maximum(tl.abs(f0), tl.abs(s0)),
+                tl.maximum(tl.abs(ta0), tl.abs(tb0)),
+            )
+            sc0 = _index_scale(tl.max(m0))
+            out_i8 = tl.full((128,), 0, tl.int8)
+            out_i8 = tle_tile.insert_tile(
+                out_i8,
+                tl.div_rn(f0, sc0).to(tl.float8e4nv).to(tl.int8, bitcast=True),
+                0,
+            )
+            out_i8 = tle_tile.insert_tile(
+                out_i8,
+                tl.div_rn(s0, sc0).to(tl.float8e4nv).to(tl.int8, bitcast=True),
+                1,
+            )
+            out_i8 = tle_tile.insert_tile(
+                out_i8,
+                tl.div_rn(ta0, sc0).to(tl.float8e4nv).to(tl.int8, bitcast=True),
+                2,
+            )
+            out_i8 = tle_tile.insert_tile(
+                out_i8,
+                tl.div_rn(tb0, sc0).to(tl.float8e4nv).to(tl.int8, bitcast=True),
+                3,
+            )
+            tl.store(
+                index_q_fp8_ptr + base + offs128,
+                out_i8.to(tl.float8e4nv, bitcast=True),
+            )
+            weight_offset = token * 32 + head
+            weight = tl.load(index_weights_ptr + weight_offset)
+            weight *= sc0
+            weight *= index_weights_softmax_scale
+            weight *= index_weights_head_scale
+            tl.store(index_weights_out_ptr + weight_offset, weight)
+        elif INDEXER_MODE == 1:
+            # 32-lane paired Indexer RoPE without redundant partner reloads.
+            base = (token * 32 + head) * 128
+            cols = tl.arange(0, 32)
+            x = tl.load(index_q_ptr + base + cols).to(tl.float32)
+            y = tl.load(index_q_ptr + base + 32 + cols).to(tl.float32)
+            cos = tl.load(index_q_cos_sin_ptr + pos * 64 + cols).to(tl.float32)
+            sin = tl.load(index_q_cos_sin_ptr + pos * 64 + 32 + cols).to(tl.float32)
+            first = x * cos - y * sin
+            second = y * cos + x * sin
+            tail_a = tl.load(index_q_ptr + base + 64 + cols).to(tl.float32)
+            tail_b = tl.load(index_q_ptr + base + 96 + cols).to(tl.float32)
+            rope_max = tl.maximum(tl.abs(first), tl.abs(second))
+            tail_max = tl.maximum(tl.abs(tail_a), tl.abs(tail_b))
+            index_scale = _index_scale(tl.max(tl.maximum(rope_max, tail_max)))
+            _index_store(index_q_fp8_ptr + base + cols, first, index_scale)
+            _index_store(index_q_fp8_ptr + base + 32 + cols, second, index_scale)
+            _index_store(index_q_fp8_ptr + base + 64 + cols, tail_a, index_scale)
+            _index_store(index_q_fp8_ptr + base + 96 + cols, tail_b, index_scale)
+            weight_offset = token * 32 + head
+            weight = tl.load(index_weights_ptr + weight_offset)
+            weight *= index_scale
+            weight *= index_weights_softmax_scale
+            weight *= index_weights_head_scale
+            tl.store(index_weights_out_ptr + weight_offset, weight)
         else:
-            partner_cols = tl.where(in_rope, cols ^ 32, cols)
-            partner = tl.load(index_q_ptr + base + partner_cols)
-        roped = value * cos + sign * partner.to(tl.float32) * sin
-        values = tl.where(in_rope, roped, value)
-        fp8, index_scale = _fp8_ue8m0_quantize(values, 448.0, False)
-        tl.store(index_q_fp8_ptr + base + cols, fp8)
-        weight_offset = token * 32 + head
-        weight = tl.load(index_weights_ptr + weight_offset)
-        weight *= index_scale
-        weight *= index_weights_softmax_scale
-        weight *= index_weights_head_scale
-        tl.store(index_weights_out_ptr + weight_offset, weight)
+            cols = tl.arange(0, 128)
+            base = (token * 32 + head) * 128
+            value = tl.load(index_q_ptr + base + cols).to(tl.float32)
+            in_rope = cols < 64
+            sign = tl.where(cols < 32, -1.0, 1.0)
+            cache = index_q_cos_sin_ptr + pos * 64 + cols % 32
+            cos = tl.load(cache, mask=in_rope, other=1.0).to(tl.float32)
+            sin = tl.load(cache + 32, mask=in_rope, other=0.0).to(tl.float32)
+            if MASKED_PARTNER:
+                partner = tl.load(
+                    index_q_ptr + base + (cols ^ 32), mask=in_rope, other=0
+                )
+            else:
+                partner_cols = tl.where(in_rope, cols ^ 32, cols)
+                partner = tl.load(index_q_ptr + base + partner_cols)
+            roped = value * cos + sign * partner.to(tl.float32) * sin
+            values = tl.where(in_rope, roped, value)
+            fp8, index_scale = _fp8_ue8m0_quantize(values, 448.0, False)
+            tl.store(index_q_fp8_ptr + base + cols, fp8)
+            weight_offset = token * 32 + head
+            weight = tl.load(index_weights_ptr + weight_offset)
+            weight *= index_scale
+            weight *= index_weights_softmax_scale
+            weight *= index_weights_head_scale
+            tl.store(index_weights_out_ptr + weight_offset, weight)
 
 
 @triton.jit
@@ -694,6 +1109,7 @@ def _n1_h16_kernel(
     softmax_scale,
     head_scale,
     weights_out,
+    NOPE_LAYOUT_WIDTH: tl.constexpr = 0,
 ):
     # 8 MQA RoPE tasks, 32 Indexer tasks, and 8 MQA NoPE tasks.
     task = tl.program_id(1)
@@ -737,8 +1153,18 @@ def _n1_h16_kernel(
     else:
         group = task - 40
         scale = tl.load(q_scale)
-        lane = tl.arange(0, 1024)
-        _mqanope(nope, mqa_out, group * 2 + lane // 512, lane % 512, scale)
+        if NOPE_LAYOUT_WIDTH > 0:
+            nope_layout: tl.constexpr = tle_gpu.BlockEncoding(
+                [NOPE_LAYOUT_WIDTH], [32], [1], [0]
+            )
+            lane = tle_gpu.set_layout(tl.arange(0, 1024), nope_layout)
+            # Two contiguous input heads, with a 64-element RoPE gap in the output.
+            values = tl.load(nope + group * 1024 + lane).to(tl.float32)
+            dst = mqa_out + group * 1152 + lane + (lane // 512) * 64
+            tl.store(dst, _scale_mqa(values, scale).to(tl.float8e4nv))
+        else:
+            lane = tl.arange(0, 1024)
+            _mqanope(nope, mqa_out, group * 2 + lane // 512, lane % 512, scale)
 
 
 def _use_fixed_layout(
@@ -848,7 +1274,14 @@ def fused_q(
         )
     )
     dtype = q_pe.dtype
-    merged = use_fixed and dtype == torch.bfloat16 and h == 64 and n >= 384
+    nope_layout_width = _nope_layout_width(n, h, dtype, q_pe.device, use_fixed)
+    tle_active = nope_layout_width > 0
+    merged = (
+        use_fixed
+        and dtype == torch.bfloat16
+        and n >= 384
+        and (h == 64 or (tle_active and h in (16, 32)))
+    )
     use_n1_h16 = use_fixed and dtype == torch.bfloat16 and (n, h) == (1, 16)
     narrow = use_fixed and (
         merged
@@ -880,6 +1313,7 @@ def fused_q(
             index_rope_interleave,
             quantize_mqa,
             variant=variant,
+            nope_layout_width=nope_layout_width,
         )
 
     index_out = torch.empty_like(index_q, dtype=_FP8_DTYPE)
@@ -901,19 +1335,39 @@ def fused_q(
         weights_out,
     )
     if use_n1_h16:
-        _n1_h16_kernel[(1, 48)](*operands, num_warps=1)
+        _n1_h16_kernel[(1, 48)](
+            *operands,
+            NOPE_LAYOUT_WIDTH=nope_layout_width,
+            num_warps=1,
+        )
         return index_out, weights_out, mqa
 
-    interleave_w2 = merged and n == 384
+    # Indexer strategy: 0=default 128-lane, 1=paired 32-lane,
+    # 2=TLE extract/insert_tile 1-head, 3=TLE extract/insert_tile 2-head.
+    indexer_mode = 0
+    if tle_active:
+        if n >= 1536 or (n == 384 and h == 32):
+            indexer_mode = 1
+        elif n == 384 and h == 16:
+            indexer_mode = 3 if _USE_TLE_TILE else 1
+        elif h == 64 and n in (96, 384) and _USE_TLE_TILE:
+            indexer_mode = 2
+
+    interleave_w2 = merged and h == 64 and n == 384
     # Keep the measured reciprocal policy for small H=64 workloads.
     bf16_short_reciprocal = dtype == torch.bfloat16 and h == 64 and n in (24, 96)
-    compact = not bf16_short_reciprocal and (n, h) in _SMALL_COMPACT[dtype]
+    compact = (merged and h in (16, 32)) or (
+        not merged and not bf16_short_reciprocal and (n, h) in _SMALL_COMPACT[dtype]
+    )
+    index_ctas = 16 if indexer_mode == 3 else 32
     if interleave_w2:
         grid = (n, 64)
+    elif merged and compact:
+        grid = (n, h // 2 + index_ctas)
     elif merged:
         grid = (n, 2, 32)
     elif compact:
-        grid = (n, h + 32)
+        grid = (n, h + index_ctas)
     else:
         grid = (n, 3, 32)
 
@@ -927,6 +1381,8 @@ def fused_q(
         bf16_short_reciprocal or (h == 64 and n >= 384),
         False,
         merged,
+        NOPE_LAYOUT_WIDTH=nope_layout_width,
+        INDEXER_MODE=indexer_mode,
         num_warps=1,
     )
     return index_out, weights_out, mqa
