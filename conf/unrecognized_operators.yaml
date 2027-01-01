@@ -129,6 +129,10 @@ ops:
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: is_fused_q_cutedsl_supported
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
+- id: is_paged_causal_attention_available
+  description: Capability probe for the optional paged causal attention backend.
+- id: is_paged_prefix_window_attention_available
+  description: Capability probe for the optional paged prefix-window attention backend.
 - id: kpool_compress_and_write_cache
   description: Exported from flaggems_vllm.__all__, pending registration in conf/operators.yaml.
 - id: kpool_decode_update_and_maybe_write_cache_batched

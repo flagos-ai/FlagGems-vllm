@@ -91,6 +91,8 @@ __all__ = [
     "hc_gate_mix",
     "hc_silu",
     "insert_context_kv",
+    "is_paged_causal_attention_available",
+    "is_paged_prefix_window_attention_available",
     *(("lightning_attention",) if "lightning_attention" in globals() else ()),
     *(
         ("lightning_attention_decode",)
@@ -105,7 +107,9 @@ __all__ = [
     "moe_permute",
     "moe_unpermute",
     "MoEPermuteScratch",
+    "paged_causal_attention",
     "paged_kv_block_gather_packed",
+    "paged_prefix_window_attention",
     "ple_gate",
     "quantize_and_insert_k_cache",
     "run_kda_projection_overlap",
