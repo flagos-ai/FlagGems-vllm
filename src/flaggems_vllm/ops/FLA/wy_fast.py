@@ -5,6 +5,7 @@
 
 # ruff: noqa: E501
 
+import logging
 import os
 
 import torch
@@ -15,6 +16,8 @@ from flaggems_vllm import runtime
 from flaggems_vllm.ops.FLA.index import prepare_chunk_indices
 from flaggems_vllm.utils import libentry, libtuner
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
+
+logger = logging.getLogger(__name__)
 
 if has_triton_tle_attrs(("load",), 3, 6, 0):
     try:
@@ -265,14 +268,22 @@ def recompute_w_u_fwd(
     cu_seqlens: torch.LongTensor | None,
     block_v: int | None = None,
     pipe_stages: int = 2,
+    chunk_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Use caller indices prepared for this cu_seqlens and A.shape[-1].
+
+    The MetaX GDN entry validates the supplied packed chunk mapping before
+    any of the forward kernels consume it.
+    """
+    logger.debug("GEMS RECOMPUTE_W_U_FWD")
     B, T, Hg, K, V = *k.shape, v.shape[-1]
     H = v.shape[-2]
     BT = A.shape[-1]
 
-    chunk_indices = (
-        prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
-    )
+    if cu_seqlens is None:
+        chunk_indices = None
+    elif chunk_indices is None:
+        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     BK = 64
     BV = block_v or 64
