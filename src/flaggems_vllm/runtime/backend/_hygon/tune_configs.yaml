@@ -1759,3 +1759,12 @@ hygon_fused_moe_qwen_int8_large_i128:
       GROUP_SIZE_M: 2
     num_warps: 8
     num_stages: 2
+
+# 16 heads per program. Tune wave count independently for software FP8.
+fused_indexer_q_rope_quant_hygon:
+  - META: {}
+    num_warps: 1
+    num_stages: 1
+  - META: {}
+    num_warps: 2
+    num_stages: 1
