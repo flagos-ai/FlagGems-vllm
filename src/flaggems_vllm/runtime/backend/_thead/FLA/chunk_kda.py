@@ -52,8 +52,17 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.ops.FLA.index import prepare_chunk_indices, prepare_chunk_offsets
+from flaggems_vllm.utils.triton_version_utils import (
+    has_triton_tle,
+    supports_tle_primitives,
+)
 
 logger = logging.getLogger(__name__)
+
+_HAS_TLE = has_triton_tle(3, 6, 0) and supports_tle_primitives(("load",))
+
+if _HAS_TLE:
+    import triton.experimental.tle.language as tle
 
 
 # ``from flaggems_vllm.ops.FLA import chunk_kda`` resolves to the function that
@@ -774,6 +783,7 @@ def _thead_kda_fwd_h_o_kernel(
     USE_INITIAL_STATE: tl.constexpr,
     STORE_FINAL_STATE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    USE_TLE: tl.constexpr,
 ):
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
 
@@ -928,9 +938,19 @@ def _thead_kda_fwd_h_o_kernel(
                 ).to(tl.float32)
 
         # v_new = u - w @ h
-        b_w = tl.load(
-            w + o_t[:, None] * (HV * K) + o_k1[None, :], mask=m_t[:, None], other=0.0
-        )
+        if USE_TLE:
+            b_w = tle.load(
+                w + o_t[:, None] * (HV * K) + o_k1[None, :],
+                mask=m_t[:, None],
+                other=0.0,
+                is_async=True,
+            )
+        else:
+            b_w = tl.load(
+                w + o_t[:, None] * (HV * K) + o_k1[None, :],
+                mask=m_t[:, None],
+                other=0.0,
+            )
         if H_VFIRST:
             b_v = tl.dot(b_w, tl.trans(b_h1).to(b_w.dtype))
         else:
@@ -965,17 +985,35 @@ def _thead_kda_fwd_h_o_kernel(
                 b_v += tl.dot(b_w, tl.trans(b_h4).to(b_w.dtype))
             else:
                 b_v += tl.dot(b_w, b_h4.to(b_w.dtype))
-        b_v = (
-            tl.load(
-                u + o_t[:, None] * (HV * V) + o_v[None, :], mask=m_t[:, None], other=0.0
+        if USE_TLE:
+            b_u = tle.load(
+                u + o_t[:, None] * (HV * V) + o_v[None, :],
+                mask=m_t[:, None],
+                other=0.0,
+                is_async=True,
             )
-            - b_v
-        )
+        else:
+            b_u = tl.load(
+                u + o_t[:, None] * (HV * V) + o_v[None, :],
+                mask=m_t[:, None],
+                other=0.0,
+            )
+        b_v = b_u - b_v
 
         # output = scale * qg @ h + Aqk @ v_new
-        b_qg = tl.load(
-            qg + o_t[:, None] * (HV * K) + o_k1[None, :], mask=m_t[:, None], other=0.0
-        )
+        if USE_TLE:
+            b_qg = tle.load(
+                qg + o_t[:, None] * (HV * K) + o_k1[None, :],
+                mask=m_t[:, None],
+                other=0.0,
+                is_async=True,
+            )
+        else:
+            b_qg = tl.load(
+                qg + o_t[:, None] * (HV * K) + o_k1[None, :],
+                mask=m_t[:, None],
+                other=0.0,
+            )
         if H_VFIRST:
             b_o = tl.dot(b_qg, tl.trans(b_h1).to(b_qg.dtype))
         else:
@@ -1012,9 +1050,19 @@ def _thead_kda_fwd_h_o_kernel(
                 b_o += tl.dot(b_qg, b_h4.to(b_qg.dtype))
         b_o *= scale
 
-        b_Aqk = tl.load(
-            Aqk + o_t[:, None] * (HV * BT) + o_t0[None, :], mask=m_t[:, None], other=0.0
-        )
+        if USE_TLE:
+            b_Aqk = tle.load(
+                Aqk + o_t[:, None] * (HV * BT) + o_t0[None, :],
+                mask=m_t[:, None],
+                other=0.0,
+                is_async=True,
+            )
+        else:
+            b_Aqk = tl.load(
+                Aqk + o_t[:, None] * (HV * BT) + o_t0[None, :],
+                mask=m_t[:, None],
+                other=0.0,
+            )
         # b_o += tl.dot(b_Aqk.to(b_v.dtype), b_v)
         b_v = b_v.to(Aqk.dtype.element_ty)
         b_o += tl.dot(b_Aqk, b_v)
@@ -1234,6 +1282,7 @@ def _thead_kda_fwd_h_o(
         STATE_V_FIRST=state_v_first,
         H_VFIRST=state_v_first and not KFIRST_INTERNAL,
         GLAST_PREFETCH=GLAST_PREFETCH,
+        USE_TLE=_HAS_TLE,
     )
     return o, final_state
 
