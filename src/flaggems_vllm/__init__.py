@@ -102,6 +102,7 @@ __all__ = [
     "mamba_mixer2",
     "mamba_mixer2_forward",
     "minimax_qknorm_rope_cache",
+    "moe_align_block_size_compact",
     "moe_permute",
     "moe_unpermute",
     "MoEPermuteScratch",

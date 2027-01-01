@@ -2893,6 +2893,17 @@ ops:
   - MoE
   stages:
   - beta: '0.4'
+- id: moe_align_block_size_compact
+  description: Align MetaX top16 routes into compact caller-owned or allocated block16 buffers.
+  for:
+  - moe_align_block_size_compact
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Sorting
+  stages:
+  - alpha: "0.4.0"
 - id: moe_align_block_size_small_fused
   description: Aligns small MoE routing tables into block-sized expert slots in one kernel.
   for:

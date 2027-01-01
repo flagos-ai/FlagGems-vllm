@@ -259,6 +259,7 @@ from flaggems_vllm.ops.minimax_qknorm_rope_cache import minimax_qknorm_rope_cach
 from flaggems_vllm.ops.moe_align_block_size import (
     moe_align_block_size,
     moe_align_block_size_no_tle,
+    moe_align_block_size_compact,
     moe_align_block_size_triton,
 )
 from flaggems_vllm.ops.moe_sum import moe_sum
@@ -601,6 +602,7 @@ __all__ = [
     "MixLayout",
     "mla_prefill",
     "moe_align_block_size",
+    "moe_align_block_size_compact",
     "moe_align_block_size_no_tle",
     "moe_align_block_size_triton",
     "moe_permute",
