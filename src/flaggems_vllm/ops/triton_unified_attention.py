@@ -239,6 +239,17 @@ def _is_ppu() -> bool:
     return runtime.device.vendor_name == "thead"
 
 
+def _is_mthreads() -> bool:
+    """Whether the active backend is Moore Threads MUSA.
+
+    On MTT S5000 (192 KiB SMEM/MP), the H20 3 -> 5 stage decode bump hits a
+    shared-memory/register occupancy cliff (0.43-0.76x across B=4..16,
+    kv=4096..8192), while keeping 3 stages with default duplicate-load merging
+    gives 1.01-1.04x.
+    """
+    return runtime.device.vendor_name == "mthreads"
+
+
 def _decode_num_stages(num_stages, num_ctas, max_seqlen_k, device):
     """Prefetch depth of the decode K/V loop (head_dim <= 128) with FlagTree.
 
@@ -275,6 +286,7 @@ def triton_unified_attention(
 ):
     """Paged attention with GQA, causal mask, and optional softcap."""
     is_ppu = _is_ppu()
+    is_mthreads = _is_mthreads()
     num_seqs = len(seqused_k)
     num_query_heads = q.shape[1]
     head_size = q.shape[2]
@@ -298,7 +310,11 @@ def triton_unified_attention(
             TILE_KV = 64
             num_warps = 4
             num_stages = 3
-            if pipeline_options(pipeline_merge_loads="all") and not is_ppu:
+            if (
+                pipeline_options(pipeline_merge_loads="all")
+                and not is_ppu
+                and not is_mthreads
+            ):
                 num_stages = _decode_num_stages(
                     num_stages, num_kv_heads * num_seqs, max_seqlen_k, q.device
                 )

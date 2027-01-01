@@ -285,3 +285,66 @@ def test_triton_unified_attention(config, dtype):
 
     atol = 2e-2 if dtype == torch.bfloat16 else 1e-2
     torch.testing.assert_close(test_out, ref_out_tensor, atol=atol, rtol=1e-2)
+
+
+def test_mthreads_pipeline_option_guards(monkeypatch):
+    """MThreads skips H20's decode 5-stage bump and launches decode at 3 stages."""
+    import importlib
+    from types import SimpleNamespace
+
+    tua = importlib.import_module(  # noqa: flaggems_vllm_dispatch
+        "flaggems_vllm.ops.triton_unified_attention"
+    )
+
+    monkeypatch.setattr(tua.runtime.device, "vendor_name", "mthreads")
+    monkeypatch.setattr(tua, "pipeline_options", lambda **options: dict(options))
+    monkeypatch.setattr(
+        tua.torch_device_fn,
+        "get_device_properties",
+        lambda _dev: SimpleNamespace(multi_processor_count=60),
+        raising=False,
+    )
+
+    captured = {}
+
+    class _CaptureKernel:
+        def __getitem__(self, grid):
+            def _run(*args, **kwargs):
+                captured["num_stages"] = kwargs.get("num_stages")
+                captured["num_warps"] = kwargs.get("num_warps")
+
+            return _run
+
+    monkeypatch.setattr(tua, "_paged_attn_fwd", _CaptureKernel())
+
+    B, hq, hkv, d, blk, skv = 8, 32, 8, 128, 16, 4096
+    n_blocks = B * (skv // blk)
+    q = torch.empty((B, hq, d), dtype=torch.bfloat16)
+    kc = torch.empty((n_blocks, blk, hkv, d), dtype=torch.bfloat16)
+    vc = torch.empty((n_blocks, blk, hkv, d), dtype=torch.bfloat16)
+    out = torch.empty_like(q)
+    cu_q = torch.arange(0, B + 1, dtype=torch.int32)
+    seqused_k = torch.full((B,), skv, dtype=torch.int32)
+    bt = torch.arange(n_blocks, dtype=torch.int32).view(B, skv // blk)
+
+    tua.triton_unified_attention(
+        q,
+        kc,
+        vc,
+        out,
+        cu_q,
+        1,
+        seqused_k,
+        skv,
+        d**-0.5,
+        True,
+        (-1, -1),
+        bt,
+        None,
+        0.0,
+        None,
+        None,
+    )
+    assert tua._is_mthreads() is True
+    assert tua._is_ppu() is False
+    assert captured["num_stages"] == 3

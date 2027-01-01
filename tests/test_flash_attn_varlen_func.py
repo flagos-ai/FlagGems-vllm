@@ -819,6 +819,29 @@ def test_paged_kv_pipeline_thead_prefill_head_dim_rule(monkeypatch):
     assert flash_api._paged_kv_pipeline_thead(3, 128, 256, 1, 64) == {}
 
 
+@pytest.mark.flash_attn_varlen_func
+def test_paged_kv_pipeline_mthreads_rule(monkeypatch):
+    """MThreads caps small-tile paged K/V stages (<=2 for D>=128, <=3 for D<128)."""
+    from flaggems_vllm.ops import flash_api  # noqa: flaggems_vllm_dispatch
+
+    monkeypatch.setattr(flash_api.flaggems_vllm, "vendor_name", "mthreads")
+    assert flash_api.paged_kv_pipeline_config(3, 32, 64, 8, 60, 64) == {"num_stages": 3}
+    assert flash_api.paged_kv_pipeline_config(5, 32, 64, 8, 60, 64) == {"num_stages": 3}
+    assert flash_api.paged_kv_pipeline_config(3, 16, 128, 8, 60, 64) == {
+        "num_stages": 2
+    }
+    assert flash_api.paged_kv_pipeline_config(5, 32, 128, 8, 60, 64) == {
+        "num_stages": 2
+    }
+    assert flash_api.paged_kv_pipeline_config(3, 32, 256, 64, 60, 64) == {
+        "num_stages": 2
+    }
+    assert flash_api.paged_kv_pipeline_config(1, 32, 128, 8, 60, 64) == {
+        "num_stages": 1
+    }
+    assert flash_api.paged_kv_pipeline_config(3, 64, 128, 64, 60, 32) == {}
+
+
 @pytest.mark.skipif(not IS_HOPPER, reason="FA3 requires Hopper")
 @pytest.mark.parametrize(
     "query_length,capacity,kv_lengths",
