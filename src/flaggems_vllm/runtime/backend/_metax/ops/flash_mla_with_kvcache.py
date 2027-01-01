@@ -14,6 +14,8 @@
 
 """MODEL1 and V32 sparse FP8 decode for MetaX C550 using FlagTree#1834 CommonIR TLE."""
 
+import logging
+
 import torch
 import triton
 
@@ -42,6 +44,8 @@ from flaggems_vllm.runtime.backend._metax.ops.flash_mla_fp8_v32 import (
     v32_split_tle_kernel,
     v32_uni_tle_kernel,
 )
+
+logger = logging.getLogger(__name__)
 
 BLOCK_N = 32
 USE_ASM_DQ = True
@@ -574,8 +578,11 @@ def flash_mla_with_kvcache(
     extra_topk_length=None,
     out=None,
     scale_fmt=None,
+    *,
+    dense_decode_backend=None,
 ):
     """Sparse FP8 MLA decode on MetaX C550; falls back to generic otherwise."""
+    logger.debug("GEMS_METAX FLASH_MLA_WITH_KVCACHE")
     return dispatch_vendor_sparse(
         q,
         k_cache,
@@ -595,6 +602,7 @@ def flash_mla_with_kvcache(
         extra_topk_length,
         out,
         scale_fmt,
+        dense_decode_backend=dense_decode_backend,
         usable=_usable(),
         can_use_model1=can_use_model1,
         run_model1=sparse_decode_model1,

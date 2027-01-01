@@ -19,8 +19,9 @@ Only supports sm90 (Hopper) architecture.
 """
 
 import dataclasses
+import logging
 import os
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 import torch
 import triton
@@ -29,6 +30,8 @@ import triton.language as tl
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.flash_mla_with_kvcache_v32 import sparse_decode_v32
 from flaggems_vllm.utils.triton_version_utils import pipeline_options
+
+logger = logging.getLogger(__name__)
 
 try:
     import triton.experimental.tle as tle_api
@@ -976,6 +979,8 @@ def flash_mla_with_kvcache(
     extra_topk_length: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
     scale_fmt: Optional[str] = None,
+    *,
+    dense_decode_backend: Optional[Callable[..., bool]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Triton implementation of flash_mla_with_kvcache.
@@ -987,10 +992,15 @@ def flash_mla_with_kvcache(
     they are and ignores it; a backend may use it to select a cheaper
     dequantization.
 
+    dense_decode_backend may handle dense decode in the supplied out and
+    LSE buffers. Return True after writing both, or False to use the native
+    dispatcher. Exceptions propagate to the caller.
+
     Returns:
         out: (batch_size, seq_len_q, num_heads_q, head_dim_v)
         softmax_lse: (batch_size, num_heads_q, seq_len_q), torch.float32
     """
+    logger.debug("GEMS FLASH_MLA_WITH_KVCACHE")
     sched_meta = tile_scheduler_metadata
     out, lse, softmax_scale, topk = prepare_call(
         q,
@@ -1082,6 +1092,7 @@ def flash_mla_with_kvcache(
             k_cache.shape[1],
             softmax_scale,
             causal,
+            dense_decode_backend=dense_decode_backend,
         )
 
     return out, lse
@@ -1205,8 +1216,20 @@ def _dense_decode_dispatch(
     page_block_size,
     softmax_scale,
     causal,
+    dense_decode_backend=None,
 ):
     """Launch dense decode kernel."""
+    if dense_decode_backend is not None and dense_decode_backend(
+        q,
+        kv_cache,
+        block_table,
+        cache_seqlens,
+        out,
+        lse,
+        softmax_scale=softmax_scale,
+        causal=causal,
+    ):
+        return
 
     # KV cache: [num_blocks, page_block_size, num_heads_k, head_dim_k]
     # Flatten to [num_tokens_total, head_dim_k] for paged access

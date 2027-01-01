@@ -204,6 +204,7 @@ def dispatch_vendor_sparse(
     out,
     scale_fmt,
     *,
+    dense_decode_backend=None,
     usable=True,
     can_use_model1=None,
     run_model1=None,
@@ -345,6 +346,7 @@ def dispatch_vendor_sparse(
             extra_topk_length,
             out,
             scale_fmt,
+            dense_decode_backend=dense_decode_backend,
         )
 
     out, lse, softmax_scale, topk = prepare_call(
