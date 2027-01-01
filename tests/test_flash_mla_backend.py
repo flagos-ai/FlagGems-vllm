@@ -9,7 +9,10 @@ import torch
 
 import flaggems_vllm
 
-mla = importlib.import_module("flaggems_vllm.ops.flash_mla_with_kvcache")
+# Inspect the generic launch grid as well as the registered public entry.
+mla = importlib.import_module(  # noqa: flaggems_vllm_dispatch
+    "flaggems_vllm.ops.flash_mla_with_kvcache"
+)
 
 
 def inputs(interleaved=False, heads=12):
@@ -63,7 +66,10 @@ def test_declined_or_missing_callback_uses_native_launch(monkeypatch, backend):
     assert grid({"BLOCK_H": 64}) == (1, 2)
     assert values[0] is args[0]
     assert values[4].data_ptr() == args[1].data_ptr()
-    assert keywords == {}
+    if flaggems_vllm.vendor_name == "thead":
+        assert keywords == mla.pipeline_options(pipeline_index_prefetch=False)
+    else:
+        assert keywords == {}
 
 
 def test_dense_callback_error_is_not_silently_retried():

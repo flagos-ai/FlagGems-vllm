@@ -377,9 +377,10 @@ def _decode_launchers(device, m):
         launch = program[grid]
         hip = program.run
         # Keep Triton's hooks and scratch allocator for instrumented launches.
-        # The common HCU kernel has only pointer operands and no profile scratch.
+        # Newer HCU launchers require a global scratch argument even at size zero.
         if (
             not hasattr(hip, "launch")
+            or hasattr(hip, "global_scratch_size")
             or getattr(hip, "profile_scratch_size", None) != 0
             or getattr(hip, "launch_cooperative_grid", True)
         ):

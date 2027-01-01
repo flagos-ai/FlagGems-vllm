@@ -19,6 +19,7 @@ Only supports sm90 (Hopper) architecture.
 """
 
 import dataclasses
+import logging
 import os
 from typing import Callable, Optional, Tuple
 
@@ -26,7 +27,11 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm import runtime
 from flaggems_vllm.ops.flash_mla_with_kvcache_v32 import sparse_decode_v32
+from flaggems_vllm.utils.triton_version_utils import pipeline_options
+
+logger = logging.getLogger(__name__)
 
 try:
     import triton.experimental.tle as tle_api
@@ -995,6 +1000,7 @@ def flash_mla_with_kvcache(
         out: (batch_size, seq_len_q, num_heads_q, head_dim_v)
         softmax_lse: (batch_size, num_heads_q, seq_len_q), torch.float32
     """
+    logger.debug("GEMS FLASH_MLA_WITH_KVCACHE")
     sched_meta = tile_scheduler_metadata
     out, lse, softmax_scale, topk = prepare_call(
         q,
@@ -1252,6 +1258,15 @@ def _dense_decode_dispatch(
 
     grid = lambda meta: (triton.cdiv(num_heads_q, meta["BLOCK_H"]), batch_size * seq_q)
 
+    # On a T-Head PPU the page ids of this loop are small and the K/V rows
+    # large, so reading the ids synchronously gives the rows the whole
+    # prefetch depth (measured on PPU-ZW810E: +12.8-16.6% on the dense decode
+    # shapes, unchanged on the rest).
+    launch_options = (
+        pipeline_options(pipeline_index_prefetch=False)
+        if runtime.device.vendor_name == "thead"
+        else {}
+    )
     _dense_decode_kernel[grid](
         q,
         q.stride(0),
@@ -1276,6 +1291,7 @@ def _dense_decode_dispatch(
         head_dim_v,
         page_block_size,
         causal,
+        **launch_options,
     )
 
 

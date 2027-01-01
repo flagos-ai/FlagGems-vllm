@@ -462,26 +462,10 @@ def _varlen_impl(q, k, v, cu_q, cu_k, scale, uniform_q_len=0, uniform_k_len=0):
     return _flash_attn(q, k, v, cu_q, cu_k, scale, uniform_q_len, uniform_k_len)
 
 
-@torch.library.custom_op("flaggems_vllm::vision_flash_attn_varlen", mutates_args=())
-def _vision_flash_attn_varlen_op(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    cu_seqlens_q: torch.Tensor,
-    cu_seqlens_k: torch.Tensor,
-    scale: float | None,
-) -> torch.Tensor:
-    return _varlen_impl(q, k, v, cu_seqlens_q, cu_seqlens_k, scale)
-
-
-@_vision_flash_attn_varlen_op.register_fake
-def _vision_flash_attn_varlen_fake(q, k, v, cu_seqlens_q, cu_seqlens_k, scale):
-    return torch.empty(q.shape, dtype=q.dtype, device=q.device)
-
-
 def vision_flash_attn_varlen(q, k, v, cu_seqlens_q, cu_seqlens_k, scale=None):
     """Packed [tokens, heads, dim] attention with distinct Q/K boundaries."""
-    return _vision_flash_attn_varlen_op(q, k, v, cu_seqlens_q, cu_seqlens_k, scale)
+    logger.debug("GEMS_ENFLAME VISION_FLASH_ATTN_VARLEN")
+    return _varlen_impl(q, k, v, cu_seqlens_q, cu_seqlens_k, scale)
 
 
 def _vit_flash_attn_impl(
@@ -528,30 +512,6 @@ def _vit_flash_attn_impl(
     return output.view(q.shape)
 
 
-@torch.library.custom_op("flaggems_vllm::vit_flash_attn_wrapper", mutates_args=())
-def _vit_flash_attn_op(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    batch_size: int,
-    is_rocm_aiter: bool,
-    fa_version: int | None,
-    scale: float | None,
-    cu_seqlens: torch.Tensor | None,
-    max_seqlen: torch.Tensor | None,
-) -> torch.Tensor:
-    return _vit_flash_attn_impl(
-        q, k, v, batch_size, is_rocm_aiter, fa_version, scale, cu_seqlens, max_seqlen
-    )
-
-
-@_vit_flash_attn_op.register_fake
-def _vit_flash_attn_fake(
-    q, k, v, batch_size, is_rocm_aiter, fa_version, scale, cu_seqlens, max_seqlen
-):
-    return torch.empty(q.shape, dtype=q.dtype, device=q.device)
-
-
 def vit_flash_attn_wrapper(
     q,
     k,
@@ -570,24 +530,7 @@ def vit_flash_attn_wrapper(
     sequence lengths. max_seqlen is accepted for API compatibility; the launch
     uses safe shape upper bounds, so it never reads a tensor scalar on the host.
     """
-    # Compiling/exporting/tracing callers keep the registered custom op so
-    # Dynamo, export, and fake-tensor tracing see an opaque op boundary with
-    # the registered fake kernel (unchanged behavior). Eager calls skip the
-    # torch.library dispatcher hop, which costs ~48us per call on this
-    # torch_gcu build — pure Python overhead that would stall the device
-    # pipeline whenever the caller cannot hide it behind other work.
-    if torch.compiler.is_compiling():
-        return _vit_flash_attn_op(
-            q,
-            k,
-            v,
-            batch_size,
-            is_rocm_aiter,
-            fa_version,
-            scale,
-            cu_seqlens,
-            max_seqlen,
-        )
+    logger.debug("GEMS_ENFLAME VIT_FLASH_ATTN_WRAPPER")
     return _vit_flash_attn_impl(
         q,
         k,

@@ -177,40 +177,35 @@ def _scale_weight_codes(
 ):
     # Leave products visible so gfx936 retains paired FP32 multiplies.
     if Q == 2 and DTYPE == tl.bfloat16 and SCALE_CANONICAL and FP8X4:
-        # The second result reserves scratch registers for the byte decode.
-        decoded, _ = tl.inline_asm_elementwise(
+        # Sign-extend each E4M3 byte while shifting it into the FP32 mantissa
+        # and exponent. Mask off the extra sign bits, then map both NaNs.
+        decoded = tl.inline_asm_elementwise(
             """
-            v_bfe_u32 $0, $6, 0, 7;
-            v_cmp_eq_u32_e32 vcc, 127, $0;
-            v_lshlrev_b32_e32 $0, 20, $0;
-            v_lshlrev_b32_e32 $4, 24, $6;
-            v_and_or_b32 $0, $4, $11, $0;
-            v_cndmask_b32_e32 $0, $0, $7, vcc;
-            v_bfe_u32 $1, $6, 8, 7;
-            v_cmp_eq_u32_e32 vcc, 127, $1;
-            v_lshlrev_b32_e32 $1, 20, $1;
-            v_lshlrev_b32_e32 $4, 16, $6;
-            v_and_or_b32 $1, $4, $11, $1;
-            v_cndmask_b32_e32 $1, $1, $8, vcc;
-            v_bfe_u32 $2, $6, 16, 7;
-            v_cmp_eq_u32_e32 vcc, 127, $2;
-            v_lshlrev_b32_e32 $2, 20, $2;
-            v_lshlrev_b32_e32 $4, 8, $6;
-            v_and_or_b32 $2, $4, $11, $2;
-            v_cndmask_b32_e32 $2, $2, $9, vcc;
-            v_bfe_u32 $3, $6, 24, 7;
-            v_cmp_eq_u32_e32 vcc, 127, $3;
-            v_lshlrev_b32_e32 $3, 20, $3;
-            v_and_or_b32 $3, $6, $11, $3;
-            v_cndmask_b32_e32 $3, $3, $10, vcc;
+            v_lshlrev_b32_sdwa $0, 20, sext($4) src1_sel:BYTE_0;
+            v_and_b32_e32 $0, $9, $0;
+            v_cmp_eq_f32_e64 vcc, |$0|, $13;
+            v_cndmask_b32_e32 $0, $0, $5, vcc;
+            v_lshlrev_b32_sdwa $1, 20, sext($4) src1_sel:BYTE_1;
+            v_and_b32_e32 $1, $9, $1;
+            v_cmp_eq_f32_e64 vcc, |$1|, $13;
+            v_cndmask_b32_e32 $1, $1, $6, vcc;
+            v_lshlrev_b32_sdwa $2, 20, sext($4) src1_sel:BYTE_2;
+            v_and_b32_e32 $2, $9, $2;
+            v_cmp_eq_f32_e64 vcc, |$2|, $13;
+            v_cndmask_b32_e32 $2, $2, $7, vcc;
+            v_lshlrev_b32_sdwa $3, 20, sext($4) src1_sel:BYTE_3;
+            v_and_b32_e32 $3, $9, $3;
+            v_cmp_eq_f32_e64 vcc, |$3|, $13;
+            v_cndmask_b32_e32 $3, $3, $8, vcc;
             """,
-            constraints="=&v,=&v,=&v,=&v,=&v,=&v,v,v,v,v,v,s,s,s,s,~{vcc}",
+            constraints="=&v,=&v,=&v,=&v,v,v,v,v,v,s,s,s,s,s,s,s,s,~{vcc}",
             args=[
                 q.to(tl.uint8),
                 tl.full((), 0x7FC00000, tl.uint32).to(tl.float32, bitcast=True),
-                tl.full((), 0x80000000, tl.uint32),
+                tl.full((), 0x87F00000, tl.uint32),
+                tl.full((), 0x07F00000, tl.uint32),
             ],
-            dtype=(tl.float32, tl.bfloat16),
+            dtype=tl.float32,
             is_pure=True,
             pack=4,
         )

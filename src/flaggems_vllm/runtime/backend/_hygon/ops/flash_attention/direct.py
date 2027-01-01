@@ -20,12 +20,14 @@ from flaggems_vllm.runtime.backend._hygon.ops.flash_attention.tuning import (
 from flaggems_vllm.runtime.flash_attention import online_softmax_step
 from flaggems_vllm.utils import libtuner
 
+_DIRECT_TUNING_KEY = [name for name in ATTENTION_TUNING_KEY if name != "BD"]
+
 
 @AttentionEntry
 @libtuner(
     configs=runtime.get_tuned_config("hygon_attention_direct"),
-    key=ATTENTION_TUNING_KEY,
-    strategy=tuning_strategy(ATTENTION_TUNING_KEY),
+    key=_DIRECT_TUNING_KEY,
+    strategy=tuning_strategy(_DIRECT_TUNING_KEY),
     prune_configs_by={"early_config_prune": prune_configs},
     cache_version=source_version(),
     use_cuda_graph=True,
@@ -71,11 +73,11 @@ def attention_kernel(
     PACKED: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
-    BD: tl.constexpr,
     MAX_Q=0,
     MAX_K=0,
     BATCHES: tl.constexpr = 1,
 ):
+    BD: tl.constexpr = max(64, triton.next_power_of_2(D))
     tile, batch, head = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     qstart = tl.load(CUQ + batch)
     qlen = tl.load(CUQ + batch + 1) - qstart
@@ -193,6 +195,8 @@ def launch_direct(
     )
     if kernel is None:
         kernel = attention_kernel
+    else:
+        options["BD"] = max(64, triton.next_power_of_2(q.shape[2]))
     return kernel[grid](
         *kernel_arguments(
             q,
@@ -211,7 +215,6 @@ def launch_direct(
             softcap,
             packed,
         ),
-        BD=max(64, triton.next_power_of_2(q.shape[2])),
         MAX_Q=maxq,
         MAX_K=maxk,
         BATCHES=cuq.numel() - 1,

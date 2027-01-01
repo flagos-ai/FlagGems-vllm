@@ -24,11 +24,35 @@ from . import base
 from .conftest import Config
 
 try:
-    from vllm.v1.worker.gpu.sample.bad_words import (
-        apply_bad_words as apply_bad_words_reference,
-    )
+    if flaggems_vllm.vendor_name == "ascend":
+        from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
+        from vllm_ascend.worker.v2.sample.bad_words import (
+            apply_bad_words as apply_bad_words_reference,
+        )
+    else:
+        from vllm.v1.worker.gpu.sample.bad_words import (
+            apply_bad_words as apply_bad_words_reference,
+        )
 except (ImportError, OSError):
     apply_bad_words_reference = None
+    if flaggems_vllm.vendor_name == "enflame":
+        import sys
+        import types
+
+        stubbed = "vllm.sampling_params" not in sys.modules
+        if stubbed:
+            sampling_params = types.ModuleType("vllm.sampling_params")
+            sampling_params.SamplingParams = type("SamplingParams", (), {})
+            sys.modules["vllm.sampling_params"] = sampling_params
+        try:
+            from vllm.v1.worker.gpu.sample.bad_words import (
+                apply_bad_words as apply_bad_words_reference,
+            )
+        except (ImportError, OSError):
+            apply_bad_words_reference = None
+        finally:
+            if stubbed:
+                sys.modules.pop("vllm.sampling_params", None)
 
 
 DEVICE = torch.device(flaggems_vllm.device)
@@ -259,6 +283,11 @@ class ApplyBadWordsBenchmark(base.Benchmark):
         self.shapes = list(self.DEFAULT_SHAPES)
 
     def get_input_iter(self, dtype):
+        if (
+            flaggems_vllm.vendor_name == "ascend"
+            and apply_bad_words_reference is not None
+        ):
+            init_device_properties_triton()
         workloads = {workload.name: workload for workload in WORKLOADS}
         for workload_name, match_pattern in self.shapes:
             workload = workloads[workload_name]

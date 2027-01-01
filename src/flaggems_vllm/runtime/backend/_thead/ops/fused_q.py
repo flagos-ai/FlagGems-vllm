@@ -19,11 +19,15 @@ Explicit no-autotune exemption: retain the measured one-warp launch and
 deterministic grid. The path selection below consolidates the tested variants.
 """
 
+import logging
 from functools import cache
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
+
 
 __all__ = ["fused_q"]
 
@@ -397,6 +401,7 @@ def fused_q(
     the RoPE'd ``q_pe`` in bf16; the caller pairs it with ``ql_nope`` as the
     ``(ql_nope, q_pe)`` tuple the backend expects.
     """
+    logger.debug("GEMS_THEAD FUSED_Q")
     assert positions.ndim == 1
     assert positions.dtype == torch.int64
     assert q_pe.ndim == 3

@@ -13,11 +13,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 
 from flaggems_vllm.runtime import torch_device_fn
+
+logger = logging.getLogger(__name__)
+
 
 _TILE_M = 8
 _NUM_WARPS = 4
@@ -307,6 +312,7 @@ def _is_musa_medium_n(size: int) -> bool:
 
 
 def fused_q_kv_rmsnorm(qr, kv, q_weight, kv_weight, eps):
+    logger.debug("GEMS_MTHREADS FUSED_Q_KV_RMSNORM")
     _check_inputs(qr, kv, q_weight, kv_weight)
     q_size, kv_size = qr.shape[1], kv.shape[1]
     has_large = q_size >= _LARGE_N_THRESHOLD or kv_size >= _LARGE_N_THRESHOLD

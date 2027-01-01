@@ -57,7 +57,14 @@ class HCCombineNormBenchmark(base.Benchmark):
 
 @pytest.mark.hc_combine_norm
 def test_hc_combine_norm():
-    native = baseline.native()
+    if gems.vendor_name == "enflame":
+        if conftest.Config.base_data is None:
+            conftest.Config.base_data = conftest.read_baseline(
+                conftest.baseline_path(baseline.OP_NAME)
+            )
+        native = None
+    else:
+        native = baseline.native()
     if native is None and conftest.Config.base_data is None:
         pytest.skip(f"{baseline.NATIVE_UNAVAILABLE_REASON}; supply --base-data")
     assert native is not gems.hc_combine_norm

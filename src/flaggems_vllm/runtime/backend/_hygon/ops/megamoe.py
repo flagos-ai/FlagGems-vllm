@@ -20,6 +20,7 @@ from flaggems_vllm.runtime.backend._hygon.mega.megamoe.api import (
     MegaMoEWeights,
     default_tile_config,
     megamoe_int8,
+    prepare_megamoe_int8,
 )
 
 __all__ = [
@@ -28,4 +29,5 @@ __all__ = [
     "MegaMoEWeights",
     "default_tile_config",
     "megamoe_int8",
+    "prepare_megamoe_int8",
 ]

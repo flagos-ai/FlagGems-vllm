@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import csv
 import gc
 import importlib
 import math
@@ -146,12 +147,18 @@ def do_bench_cudagraph(
     replay_count=None,
     warmup_replay_count=0,
     rank_barrier=None,
+    before_replay=None,
 ):
-    """Time CUDA Graphs, or ACL Graphs on Ascend with a fixed replay count.
+    """Time CUDA Graphs, MUSA Graphs or ACL Graphs.
+
+    With fixed replays, return_mode="all" reports individual latencies in ms
+    and allows a state reset before every replay, outside the timed interval.
 
     ``replay_count`` gives distributed collectives an identical replay count
     on every rank. The default keeps Triton's duration-based behavior.
     """
+    if before_replay is not None and (replay_count is None or return_mode != "all"):
+        raise ValueError("before_replay requires fixed replays with return_mode='all'")
     if replay_count is None:
         return triton.testing.do_bench_cudagraph(
             fn,
@@ -165,18 +172,25 @@ def do_bench_cudagraph(
         )
     if grad_to_none is not None:
         raise ValueError("fixed Graph replay does not support gradients")
-    if return_mode != "mean":
-        raise ValueError("fixed Graph replay reports mean latency")
+    if return_mode not in ("mean", "all"):
+        raise ValueError("fixed Graph replay supports mean or all latencies")
 
     fn()
     torch_device_fn.synchronize()
     if rank_barrier is not None:
         rank_barrier()
-    backend = torch.npu if device == "npu" else torch.cuda
-    graph = backend.NPUGraph() if device == "npu" else backend.CUDAGraph()
+    if device == "musa":
+        backend = torch_device_fn
+        graph = backend.MUSAGraph()
+    else:
+        backend = torch.npu if device == "npu" else torch.cuda
+        graph = backend.NPUGraph() if device == "npu" else backend.CUDAGraph()
     stream = None
-    if device == "npu" and backend.current_stream() != backend.default_stream():
-        # Prepared NPU operators must capture on the stream that owns their workspace.
+    if (
+        device in ("npu", "musa")
+        and backend.current_stream() != backend.default_stream()
+    ):
+        # Prepared operators must capture on the stream that owns their workspace.
         stream = backend.current_stream()
     with backend.graph(graph, stream=stream):
         outputs = fn()  # Keep captured outputs alive through replay.
@@ -185,6 +199,8 @@ def do_bench_cudagraph(
         rank_barrier()
 
     for _ in range(warmup_replay_count):
+        if before_replay is not None:
+            before_replay()
         graph.replay()
     torch_device_fn.synchronize()
     if rank_barrier is not None:
@@ -192,12 +208,23 @@ def do_bench_cudagraph(
 
     start = backend.Event(enable_timing=True)
     end = backend.Event(enable_timing=True)
-    start.record()
-    for _ in range(replay_count):
-        graph.replay()
-    end.record()
-    end.synchronize()
-    latency = start.elapsed_time(end) / replay_count
+    if return_mode == "all":
+        latency = []
+        for _ in range(replay_count):
+            if before_replay is not None:
+                before_replay()
+            start.record()
+            graph.replay()
+            end.record()
+            end.synchronize()
+            latency.append(start.elapsed_time(end))
+    else:
+        start.record()
+        for _ in range(replay_count):
+            graph.replay()
+        end.record()
+        end.synchronize()
+        latency = start.elapsed_time(end) / replay_count
     if rank_barrier is not None:
         rank_barrier()
     graph.reset()
@@ -206,6 +233,30 @@ def do_bench_cudagraph(
 
 
 _ascend_timing_source_reported = False
+_ASCEND_NATIVE_TIMING_PER_CALL = None
+
+
+def _ascend_native_timing_is_per_call():
+    """Whether the installed Ascend do_bench_npu already sums kernel rows.
+
+    Builds with the actual_rows // expected_rows row-count correction
+    (triton 3.5.1 / flagtree 0.7.x) return per-call device time directly, so a
+    per-point torch_npu.profiler session is not needed.  Older flagtree 0.6.0
+    builds return the mean over kernel rows and still use the profiler.
+    """
+    global _ASCEND_NATIVE_TIMING_PER_CALL
+    if _ASCEND_NATIVE_TIMING_PER_CALL is not None:
+        return _ASCEND_NATIVE_TIMING_PER_CALL
+    try:
+        module = triton.backends.ascend.testing
+        # The row-count correction lives in the module-level collector, so the
+        # whole file has to be inspected - getsource(do_bench_npu) alone misses it.
+        with open(module.__file__, "r", encoding="utf-8") as fp:
+            source = fp.read()
+        _ASCEND_NATIVE_TIMING_PER_CALL = "actual_rows // expected_rows" in source
+    except Exception:  # noqa: BLE001
+        _ASCEND_NATIVE_TIMING_PER_CALL = False
+    return _ASCEND_NATIVE_TIMING_PER_CALL
 
 
 def report_ascend_timing_source():
@@ -264,7 +315,6 @@ def do_bench_npu_per_call(fn, warmup=5, active=30):
     import shutil
     import tempfile
 
-    import pandas as pd
     import torch_npu
 
     prof_dir = tempfile.mkdtemp(prefix="flaggems_ascend_bench_")
@@ -299,16 +349,24 @@ def do_bench_npu_per_call(fn, warmup=5, active=30):
                     break
         if details is None:
             raise RuntimeError("profiler produced no kernel_details.csv")
-        rows = pd.read_csv(details)
-        if "Type" in rows.columns:
-            # L2-clearing ReduceSum rows only appear with clear_l2_cache=True.
-            rows = rows[
-                ~rows["Type"]
-                .astype(str)
-                .str.contains(r"^ReduceSum$", case=False, na=False)
-            ]
-        duration = pd.to_numeric(rows["Duration(us)"], errors="coerce").fillna(0.0)
-        return float(duration.sum()) / active / 1e3
+        total_us = 0.0
+        with open(details, newline="", encoding="utf-8") as fp:
+            reader = csv.DictReader(fp)
+            fields = reader.fieldnames or []
+            if "Duration(us)" not in fields:
+                raise KeyError("Duration(us)")
+            has_type = "Type" in fields
+            for row in reader:
+                if has_type and (row.get("Type") or "").strip().lower() == "reducesum":
+                    # L2-clearing ReduceSum rows only appear with clear_l2_cache=True.
+                    continue
+                try:
+                    value = float(row.get("Duration(us)") or 0.0)
+                except ValueError:
+                    continue
+                if math.isfinite(value):
+                    total_us += value
+        return total_us / active / 1e3
     finally:
         shutil.rmtree(prof_dir, ignore_errors=True)
 
@@ -370,6 +428,7 @@ def _vendor_native_unavailable(exc: BaseException) -> bool:
 
 class Benchmark:
     device: str = device
+    fixed_graph_replay = False
     DEFAULT_METRICS = consts.DEFAULT_METRICS
     DEFAULT_DTYPES = consts.FLOAT_DTYPES
     DEFAULT_SHAPES = consts.DEFAULT_SHAPES
@@ -492,6 +551,11 @@ class Benchmark:
                     for cls in type(self).__mro__:
                         class_name = cls.__name__
                         if class_name in yaml_config:
+                            if cls is Benchmark and "DEFAULT_SHAPES" in vars(self):
+                                # Preserve shapes computed for this benchmark instance.
+                                self.shapes = self.DEFAULT_SHAPES
+                                self.shape_desc = self.DEFAULT_SHAPE_DESC
+                                break
                             self.shapes = yaml_config[class_name].get(
                                 "shapes", self.DEFAULT_SHAPES
                             )
@@ -572,12 +636,12 @@ class Benchmark:
         if vendor_name == "kunlunxin":
             Config.shape_file = os.path.join(
                 os.path.dirname(__file__),
-                "../src/flaggems_vllm/runtime/backend/_kunlunxin/core_shapes.yaml",
+                "platform_shapes/_kunlunxin.yaml",
             )  # Speed Up Benchmark Test, Big Shape Will Cause Timeout
         elif vendor_name == "enflame":
             Config.shape_file = os.path.join(
                 os.path.dirname(__file__),
-                "../src/flaggems_vllm/runtime/backend/_enflame/core_shapes.yaml",
+                "platform_shapes/_enflame.yaml",
             )
         self.set_shapes(Config.shape_file)
 
@@ -626,7 +690,12 @@ class Benchmark:
                 # legacy reproduces the old, install-dependent number for A/B
                 # comparisons.
                 report_ascend_timing_source()
-                if os.getenv("FLAGGEMS_ASCEND_TIMING", "per_call").lower() == "legacy":
+                if (
+                    os.getenv("FLAGGEMS_ASCEND_TIMING", "per_call").lower() == "legacy"
+                    or _ascend_native_timing_is_per_call()
+                ):
+                    # Builds with the row-count correction already report
+                    # per-call device time; skip the per-point profiler session.
                     latency = triton.backends.ascend.testing.do_bench_npu(fn)
                 else:
                     try:
@@ -662,13 +731,13 @@ class Benchmark:
             end = time.time()
             latency = (end - start) / n_rep * 1000
         elif Config.mode == consts.BenchMode.CUDAGRAPH:
-            acl_graph = device == "npu"
+            fixed_replay = device == "npu" or self.fixed_graph_replay
             latency = do_bench_cudagraph(
                 fn,
                 rep=Config.repetition,
-                replay_count=Config.repetition if acl_graph else None,
-                warmup_replay_count=Config.warm_up if acl_graph else 0,
-                return_mode="mean" if acl_graph else "median",
+                replay_count=Config.repetition if fixed_replay else None,
+                warmup_replay_count=Config.warm_up if fixed_replay else 0,
+                return_mode="mean" if fixed_replay else "median",
                 grad_to_none=xs if self.is_backward else None,
             )
         else:
@@ -740,6 +809,9 @@ class Benchmark:
             self.scaling_dtype or dtype,
         )
 
+    def record_result(self, data):
+        update_result(self.op_name, data)
+
     def run(self):
         if Config.query:
             self.init_default_config()
@@ -791,6 +863,8 @@ class Benchmark:
                                 self.torch_op, *args, **kwargs
                             )
                         except Exception as exc:
+                            if getattr(self, "strict_vendor_baseline", False):
+                                raise
                             # The vendor wrapper can be importable and still be
                             # unusable on this backend: vLLM without ``_C``
                             # (NotImplementedError), a Triton kernel that asks
@@ -950,6 +1024,9 @@ class Benchmark:
                     pytest.fail(str(e))  # raise exception again
                 finally:
                     metrics.append(metric)
+                    # Do not retain the preceding case while next() allocates
+                    # its successor (MoE weights alone can exceed 20 GiB).
+                    input = args = kwargs = None
                     gc.collect()
 
             result = BenchmarkResult(
@@ -960,7 +1037,7 @@ class Benchmark:
                 result=metrics,
             )
             print(result)
-            update_result(self.op_name, asdict(result))
+            self.record_result(asdict(result))
             emit_record_logger(result.to_json())
 
 

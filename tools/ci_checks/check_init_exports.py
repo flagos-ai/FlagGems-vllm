@@ -38,6 +38,7 @@ def discover_init_files() -> list[Path]:
 
     Returns __init__.py files from:
       - Generic ops: src/flaggems_vllm/ops/__init__.py
+      - Model packages: src/flaggems_vllm/models/**/__init__.py
       - Backend ops: src/flaggems_vllm/runtime/backend/_<vendor>/ops/__init__.py
     """
     root = Path("src/flaggems_vllm")
@@ -46,33 +47,34 @@ def discover_init_files() -> list[Path]:
 
     files = []
 
-    # 1. Generic ops init (exports every device-agnostic operator; this is the
-    # file new operators are added to, so it must be kept sorted).
-    ops_init = root / "ops" / "__init__.py"
-    if ops_init.exists():
-        files.append(ops_init)
+    # 1. Generic ops and deprecated inits
+    for pkg in ("ops", "deprecated"):
+        init_file = root / pkg / "__init__.py"
+        if init_file.exists():
+            files.append(init_file)
 
-    # 2. All backend ops __init__.py files
-    # Pattern: src/flaggems_vllm/runtime/backend/_<vendor>/ops/__init__.py
+    # 2. All backend ops/ and deprecated/ __init__.py files
     backend_root = root / "runtime" / "backend"
     if backend_root.exists():
         for vendor_dir in sorted(backend_root.iterdir()):
             if not vendor_dir.is_dir() or not vendor_dir.name.startswith("_"):
                 continue
 
-            # Check vendor-level ops/
-            vendor_ops_init = vendor_dir / "ops" / "__init__.py"
-            if vendor_ops_init.exists():
-                files.append(vendor_ops_init)
+            for pkg in ("ops", "deprecated"):
+                vendor_pkg_init = vendor_dir / pkg / "__init__.py"
+                if vendor_pkg_init.exists():
+                    files.append(vendor_pkg_init)
 
-            # Check architecture-level ops/ (e.g., _nvidia/hopper/ops/)
+            # Check architecture-level ops/ and deprecated/ (e.g., _nvidia/hopper/ops/)
             for arch_dir in sorted(vendor_dir.iterdir()):
                 if not arch_dir.is_dir():
                     continue
-                arch_ops_init = arch_dir / "ops" / "__init__.py"
-                if arch_ops_init.exists():
-                    files.append(arch_ops_init)
+                for pkg in ("ops", "deprecated"):
+                    arch_pkg_init = arch_dir / pkg / "__init__.py"
+                    if arch_pkg_init.exists():
+                        files.append(arch_pkg_init)
 
+    files.extend((root / "models").rglob("__init__.py"))
     return sorted(files)
 
 
