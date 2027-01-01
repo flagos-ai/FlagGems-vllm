@@ -23,6 +23,9 @@ from flaggems_vllm.utils.libentry import major_version, minor_version
 
 logger = logging.getLogger(__name__)
 
+# Short contiguous batches benefit from one program per head and token.
+_ASCEND_SINGLE_ROW_MAX_TOKENS = 64
+
 
 @triton.jit
 def _native_warp_sumsq(x):
@@ -346,7 +349,14 @@ def _launch_minimax_m3(
         )
     assert num_heads > 0 and num_kv_heads > 0 and num_index_heads >= 0
     assert eps >= 0
-    assert qkv.is_contiguous()
+    ascend_main = qkv.device.type == "npu" and num_index_heads == 0 and kv_cache is None
+    if ascend_main:
+        if qkv.ndim != 2 or qkv.stride(1) != 1 or qkv.stride(0) < qkv.shape[1]:
+            raise ValueError(
+                "Expected disjoint packed QKV rows with unit feature stride"
+            )
+    else:
+        assert qkv.is_contiguous()
     assert positions.dtype == torch.int64 and positions.device == qkv.device
     assert positions.is_contiguous()
     assert positions.numel() >= qkv.shape[0]
@@ -424,6 +434,12 @@ def _launch_minimax_m3(
                 output.device == qkv.device
                 and output.numel() == qkv.shape[0] * heads * 128
             )
+    if ascend_main and q_out is not None and q_out.numel():
+        if any(
+            torch._C._overlaps(q_out, tensor)
+            for tensor in (qkv, q_norm_weight, k_norm_weight, cos_sin_cache, positions)
+        ):
+            raise ValueError("Ascend q_out must not share storage with inputs")
     if index_q_out is not None:
         assert has_index
     if qkv.shape[0] == 0:
@@ -516,6 +532,26 @@ def _launch_minimax_m3(
         *extra_meta,
     )
     with torch_device_fn.device(qkv.device):
+        if ascend_main and (
+            not qkv.is_contiguous() or qkv.shape[0] > _ASCEND_SINGLE_ROW_MAX_TOKENS
+        ):
+            from flaggems_vllm.models.minimax_m3.ascend.ops.fused_minimax_m3_qknorm_rope_kv_insert import (
+                _main_qk_norm_rope,
+            )
+
+            _main_qk_norm_rope(
+                qkv,
+                q_norm_weight,
+                k_norm_weight,
+                cos_sin_cache,
+                positions,
+                num_heads,
+                num_kv_heads,
+                rotary_dim,
+                eps,
+                q_out,
+            )
+            return
         if kernel is _fused_minimax_m3_grouped_kernel:
             return _launch_grouped(grid, tensors, meta, num_warps)
         kernel[grid](*tensors, *meta, num_warps=num_warps, enable_fp_fusion=False)
