@@ -61,6 +61,8 @@ except PackageNotFoundError:
     __version__ = "0.0.0"
 
 _COMPAT_OP_ALIASES = {
+    # Both registered IDs refer to vLLM fused_experts_impl. Preserve the selected backend.
+    "fused_moe": "fused_experts_impl",
     "ops_add_rms_norm": "fused_add_rms_norm",
     "ops_deepseek_v4_qnorm_rope_kv_rope_quant_insert": "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert",
     "ops_experts_impl": "fused_experts_impl",
@@ -84,6 +86,7 @@ __all__ = [
     "fused_marlin_moe_w4a16",
     "fused_marlin_moe_w8a16",
     "fused_minimax_m3_qknorm_rope_kv_insert",
+    "fused_moe",
     "get_moe_permute_scratch",
     "gumbel_sample",
     "hc_collapse",

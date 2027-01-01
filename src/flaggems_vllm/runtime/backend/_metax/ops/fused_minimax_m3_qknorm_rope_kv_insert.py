@@ -16,7 +16,14 @@ def use_dual_q(num_heads, fp8_kv):
 
 @triton.jit
 def _apply_neox_rope(
-    normalized, partner, cos_sin, positions, token, d, ROT: tl.constexpr
+    normalized,
+    partner,
+    cos_sin,
+    positions,
+    token,
+    d,
+    ROT: tl.constexpr,
+    STAGED: tl.constexpr = False,
 ):
     pos = tl.load(positions + token)
     phase_d = d % (ROT // 2)
@@ -24,6 +31,9 @@ def _apply_neox_rope(
     s = tl.load(cos_sin + pos * ROT + ROT // 2 + phase_d, mask=d < ROT, other=0).to(
         tl.float32
     )
+    if STAGED:
+        rotated = normalized * c + tl.where(d < ROT // 2, -partner, partner) * s
+        return tl.where(d < ROT, rotated, normalized)
     # Explicit FMA preserves the native fused-RoPE rounding order.
     first = tl.fma(normalized, c, -partner * s)
     second = tl.fma(normalized, c, partner * s)
@@ -99,6 +109,11 @@ def _fused_minimax_m3_kernel(
     HAS_IQ_OUT: tl.constexpr,
     FP8_KV: tl.constexpr,
     GROUP_Q: tl.constexpr,
+    STAGED: tl.constexpr = False,
+    HEAD_CLASS: tl.constexpr = 0,
+    INDEX_BLOCK_STRIDE: tl.constexpr = 0,
+    INDEX_TOKEN_STRIDE: tl.constexpr = 0,
+    INDEX_BLOCK_SIZE: tl.constexpr = 1,
 ):
     token = tl.program_id(0)
     head = tl.program_id(1)
@@ -123,16 +138,30 @@ def _fused_minimax_m3_kernel(
         if GROUP_Q:
             # Skip the heads already handled by the paired programs.
             head += NQ // 2
+        if HEAD_CLASS == 2:
+            head += NQ
+        elif HEAD_CLASS == 3:
+            head += NQ + 2 * NKV
+        elif HEAD_CLASS == 4:
+            head += NQ + 2 * NKV + NIQ
         d = tl.arange(0, 128)
         src_base = qkv + token.to(tl.int64) * packed_heads * 128 + head * 128
         src = src_base + d
         x = tl.load(src).to(tl.float32)
-        is_v = (head >= NQ + NKV) & (head < NQ + 2 * NKV)
+        is_v = False if HEAD_CLASS else (head >= NQ + NKV) & (head < NQ + 2 * NKV)
 
         if is_v:
             result = x
         else:
-            if head < NQ:
+            if HEAD_CLASS == 1:
+                weight_ptr = q_weight
+            elif HEAD_CLASS == 2:
+                weight_ptr = k_weight
+            elif HEAD_CLASS == 3:
+                weight_ptr = iq_weight
+            elif HEAD_CLASS == 4:
+                weight_ptr = ik_weight
+            elif head < NQ:
                 weight_ptr = q_weight
             elif head < NQ + NKV:
                 weight_ptr = k_weight
@@ -148,26 +177,53 @@ def _fused_minimax_m3_kernel(
             # NeoX pairs the two halves of the rotary prefix. The remaining
             # dimensions retain their RMSNorm values.
             partner_d = tl.where(d < ROT, d ^ (ROT // 2), d)
-            # Use loads for the rotary partner on MACA, where indexed
-            # gather can lower to a shuffle rejected by some SDK versions.
-            partner_x = tl.load(src_base + partner_d, d < ROT, other=0).to(tl.float32)
-            partner_w = tl.load(weight_ptr + partner_d, d < ROT, other=0).to(tl.float32)
-            partner = (partner_x * rms) * (1.0 + partner_w)
+            if STAGED:
+                normalized = normalized.to(qkv.dtype.element_ty).to(tl.float32)
+                partner = tl.gather(normalized, partner_d, 0)
+            else:
+                # Use loads for the rotary partner on MACA, where indexed
+                # gather can lower to a shuffle rejected by some SDK versions.
+                partner_x = tl.load(src_base + partner_d, d < ROT, other=0).to(
+                    tl.float32
+                )
+                partner_w = tl.load(weight_ptr + partner_d, d < ROT, other=0).to(
+                    tl.float32
+                )
+                partner = (partner_x * rms) * (1.0 + partner_w)
             result = _apply_neox_rope(
-                normalized, partner, cos_sin, positions, token, d, ROT
+                normalized, partner, cos_sin, positions, token, d, ROT, STAGED
             )
 
-            output = src
-            if HAS_Q_OUT:
-                if head < NQ:
-                    output = q_out + token.to(tl.int64) * NQ * 128 + head * 128 + d
-            if HAS_IQ_OUT:
-                if head >= NQ + 2 * NKV and head < NQ + 2 * NKV + NIQ:
-                    index_head = head - NQ - 2 * NKV
-                    output = (
-                        iq_out + token.to(tl.int64) * NIQ * 128 + index_head * 128 + d
+            # In staged mode, store directly to avoid merging the Q, IQ and
+            # in-place output pointers across branches on the four-warp path.
+            if STAGED:
+                if HAS_Q_OUT and head < NQ:
+                    tl.store(
+                        q_out + token.to(tl.int64) * NQ * 128 + head * 128 + d, result
                     )
-            tl.store(output, result)
+                elif HAS_IQ_OUT and head >= NQ + 2 * NKV and head < NQ + 2 * NKV + NIQ:
+                    index_head = head - NQ - 2 * NKV
+                    tl.store(
+                        iq_out + token.to(tl.int64) * NIQ * 128 + index_head * 128 + d,
+                        result,
+                    )
+                else:
+                    tl.store(src, result)
+            else:
+                output = src
+                if HAS_Q_OUT:
+                    if head < NQ:
+                        output = q_out + token.to(tl.int64) * NQ * 128 + head * 128 + d
+                if HAS_IQ_OUT:
+                    if head >= NQ + 2 * NKV and head < NQ + 2 * NKV + NIQ:
+                        index_head = head - NQ - 2 * NKV
+                        output = (
+                            iq_out
+                            + token.to(tl.int64) * NIQ * 128
+                            + index_head * 128
+                            + d
+                        )
+                tl.store(output, result)
 
         if INSERT_KV:
             if head >= NQ and head < NQ + 2 * NKV:
@@ -191,4 +247,33 @@ def _fused_minimax_m3_kernel(
             elif HAS_INDEX and head == NQ + 2 * NKV + NIQ:
                 index_slot = tl.load(index_slot_mapping + token).to(tl.int64)
                 if index_slot >= 0:
-                    tl.store(index_cache + index_slot * 128 + d, result)
+                    if STAGED:
+                        offset = (
+                            index_slot // INDEX_BLOCK_SIZE * INDEX_BLOCK_STRIDE
+                            + index_slot % INDEX_BLOCK_SIZE * INDEX_TOKEN_STRIDE
+                        )
+                    else:
+                        offset = index_slot * 128
+                    tl.store(index_cache + offset + d, result)
+
+
+def launch_staged_qkv(tensors, meta, grid, nq, nkv, niq, index_cache):
+    """Keep the four-warp reduction and separate norm-only head groups."""
+    if index_cache is None:
+        launches = [(nq, 1), (nkv, 2)]
+        if niq:
+            launches += [(niq, 3), (1, 4)]
+    else:
+        launches = [(grid[1], 0)]
+    for count, head_class in launches:
+        _fused_minimax_m3_kernel[(grid[0], count)](
+            *tensors,
+            *meta,
+            STAGED=True,
+            HEAD_CLASS=head_class,
+            INDEX_BLOCK_STRIDE=index_cache.stride(0) if index_cache is not None else 0,
+            INDEX_TOKEN_STRIDE=index_cache.stride(1) if index_cache is not None else 0,
+            INDEX_BLOCK_SIZE=index_cache.shape[1] if index_cache is not None else 1,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )

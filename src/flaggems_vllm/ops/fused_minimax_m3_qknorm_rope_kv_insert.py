@@ -3,7 +3,8 @@
 """FlagGems/Triton MiniMax M3 preprocessing and paged KV insertion.
 
 The main FP8 cache has identity scale, matching MiniMax M3 sparse attention's
-reader. Norm and RoPE remain FP32 until the final BF16/FP8 store. This module
+reader. Native mode keeps Norm and RoPE in FP32 until the final store.
+MetaX bf16_staged rounds the norm to BF16 before rotation. This module
 uses no vLLM compiled extension and does not quantize query tensors.
 """
 
@@ -338,8 +339,12 @@ def _launch_minimax_m3(
     q_out: torch.Tensor | None,
     index_q_out: torch.Tensor | None,
     kv_cache_dtype: str,
+    numerics: str = "native",
 ) -> None:
     """Same mutation/gather contract as vLLM's MiniMax M3 fused wrapper."""
+    staged = numerics == "bf16_staged"
+    if staged and (rotary_dim != 64 or kv_cache_dtype not in ("auto", "bfloat16")):
+        raise NotImplementedError("Staged BF16 mode requires rotary64 and BF16 cache")
     if qkv.device.type not in ("cuda", "npu", "musa") or qkv.dtype != torch.bfloat16:
         raise NotImplementedError(
             "M3 cache writer requires CUDA, Ascend or MUSA BF16 QKV"
@@ -402,7 +407,11 @@ def _launch_minimax_m3(
         )
         assert kv_cache.dtype == (torch.uint8 if fp8_kv else qkv.dtype)
         assert kv_cache.device == index_cache.device == qkv.device
-        assert index_cache.dtype == qkv.dtype and index_cache.is_contiguous()
+        assert index_cache.dtype == qkv.dtype
+        if staged:
+            assert index_cache.ndim == 3 and index_cache.stride(-1) == 1
+        else:
+            assert index_cache.is_contiguous()
         assert index_cache.ndim >= 2 and index_cache.shape[-1] == 128
         if index_slot_mapping is None:
             index_slot_mapping = slot_mapping
@@ -461,16 +470,13 @@ def _launch_minimax_m3(
     elif device.vendor_name == "metax":
         # Reuse the public mutation schema and validation; only the kernel
         # launch is vendor-specific. Avoid registering a second custom op.
-        from flaggems_vllm.runtime.backend._metax.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E501
-            _fused_minimax_m3_kernel as metax_kernel,
-        )
-        from flaggems_vllm.runtime.backend._metax.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E501
-            use_dual_q,
+        from flaggems_vllm.runtime.backend._metax.ops import (
+            fused_minimax_m3_qknorm_rope_kv_insert as metax,
         )
 
-        group_q = use_dual_q(num_heads, fp8_kv)
+        group_q = not staged and metax.use_dual_q(num_heads, fp8_kv)
         logger.debug("GEMS_METAX MINIMAX_M3 %s", "DUAL_Q" if group_q else "SINGLE_Q")
-        kernel = metax_kernel
+        kernel = metax._fused_minimax_m3_kernel
         head_programs -= num_heads // 2 if group_q else 0
         extra_meta = (group_q,)
     elif qkv.device.type == "npu":
@@ -516,6 +522,16 @@ def _launch_minimax_m3(
         *extra_meta,
     )
     with torch_device_fn.device(qkv.device):
+        if staged:
+            return metax.launch_staged_qkv(
+                tensors,
+                meta,
+                grid,
+                num_heads,
+                num_kv_heads,
+                num_index_heads,
+                index_cache if insert_kv else None,
+            )
         if kernel is _fused_minimax_m3_grouped_kernel:
             return _launch_grouped(grid, tensors, meta, num_warps)
         kernel[grid](*tensors, *meta, num_warps=num_warps, enable_fp_fusion=False)
@@ -580,7 +596,16 @@ def _fused_minimax_m3_op(
     q_out: torch.Tensor | None,
     index_q_out: torch.Tensor | None,
     kv_cache_dtype: str,
+    numerics: str = "native",
 ) -> None:
+    if numerics not in ("native", "bf16_staged"):
+        raise ValueError("Unknown MiniMax numerical mode")
+    if numerics == "bf16_staged" and device.vendor_name != "metax":
+        raise NotImplementedError(
+            "Staged BF16 numerical mode is supported on MetaX only"
+        )
+    # Existing vendor overrides take the original positional arguments.
+    options = {} if numerics == "native" else {"numerics": numerics}
     return _minimax_m3_impl.implementation(
         qkv,
         q_norm_weight,
@@ -602,6 +627,7 @@ def _fused_minimax_m3_op(
         q_out,
         index_q_out,
         kv_cache_dtype,
+        **options,
     )
 
 
@@ -633,7 +659,11 @@ def fused_minimax_m3_qknorm_rope_kv_insert(
     q_out=None,
     index_q_out=None,
     kv_cache_dtype="auto",
+    *,
+    numerics="native",
 ):
+    if not torch.compiler.is_compiling():
+        logger.debug("GEMS FUSED_MINIMAX_M3_QKNORM_ROPE_KV_INSERT")
     # Supply all arguments to the internal op. Optional mutable tensors with
     # schema defaults otherwise hit a PyTorch 2.11 version-counter bug when
     # trailing None/default arguments are omitted by dispatcher canonicalization.
@@ -658,6 +688,7 @@ def fused_minimax_m3_qknorm_rope_kv_insert(
         q_out,
         index_q_out,
         kv_cache_dtype,
+        numerics,
     )
 
 
