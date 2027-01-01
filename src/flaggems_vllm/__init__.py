@@ -111,6 +111,7 @@ __all__ = [
     "run_kda_projection_overlap",
     "scaled_int8_quant_dynamic_bf16",
     "silu_and_mul_dynamic_int8_quant",
+    "situ_and_mul",
     "SUPPORTED_FP8_DTYPE",
     "triton_reshape_and_cache_flash_per_token_head_quant",
     "use_symm_mem",
