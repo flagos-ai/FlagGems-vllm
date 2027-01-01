@@ -30,6 +30,7 @@ from flaggems_vllm.ops.top_k_per_row_prefill import (
     FINAL_SELECT_RADIX,
     _final_select_rank,
 )
+from flaggems_vllm.utils.topk import normalize_decode_seq_lens
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
 _LAUNCH_GEOMETRY = None
@@ -493,7 +494,7 @@ def _process_histogram_step(
             offs = t * BLOCK_SIZE + lane
             in_range = offs < row_len
             x = tl.load(
-                logits_ptr + row_start + offs * stride1,
+                logits_ptr + (row_start + offs) * stride1,
                 mask=in_range,
                 other=float("-inf"),
             )
@@ -729,7 +730,7 @@ def _process_histogram_step(
             offs = t * BLOCK_SIZE + lane
             in_range = offs < row_len
             x = tl.load(
-                logits_ptr + row_start + offs * stride1,
+                logits_ptr + (row_start + offs) * stride1,
                 mask=in_range,
                 other=float("-inf"),
             )
@@ -980,7 +981,9 @@ def _top_k_per_row_job(
                     (pos + row_start).to(tl.int32),
                     mask=take_row,
                 )
-                logits = tl.load(logits_ptr + pos + row_start, mask=take_row)
+                logits = tl.load(
+                    logits_ptr + (row_start + pos) * stride1, mask=take_row
+                )
                 tl.store(out_logits_ptr + pos, logits, mask=take_row)
             else:
                 tl.store(
@@ -1380,10 +1383,13 @@ def top_k_per_row_decode(
 
     Args:
         logits: [num_rows, vocab_size] float32 tensor.
-        next_n: number of consecutive query rows per sequence.
-        seq_lens: [B,] int32 — valid prefix length for each sequence's last query.
+        next_n: number of consecutive query rows per request.
+        seq_lens: int32 lengths, either one exclusive end per query row
+            ([num_rows] or [B, next_n]), or one last-query end per request
+            ([B] or [B, 1]). The latter derives row i's end as
+            seq_lens[i // next_n] - next_n + i % next_n + 1.
         indices: [num_rows, top_k] int32 — output buffer, filled with selected indices.
-        num_rows: number of query rows.
+        num_rows: number of query rows, equal to logits.shape[0].
         stride0: logits.stride(0).
         stride1: logits.stride(1).
         top_k: number of top elements to select.
@@ -1393,6 +1399,9 @@ def top_k_per_row_decode(
     logger.debug("GEMS TOP_K_PER_ROW_DECODE")
 
     assert num_rows == logits.shape[0]
+    seq_lens, next_n = normalize_decode_seq_lens(seq_lens, next_n, num_rows)
+    if num_rows == 0:
+        return
     vocab_size = logits.shape[1]
     block_size = NUM_THREADS_PER_BLOCK if block_size is None else block_size
     merge_block_size = (
