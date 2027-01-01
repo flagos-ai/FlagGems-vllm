@@ -383,6 +383,7 @@ def hcu_megamoe(
     NI_POW2: tl.constexpr,
     AGGREGATE_RETURN: tl.constexpr,
     SYNC_MAX_SPINS: tl.constexpr,
+    PACKED_K: tl.constexpr = False,
 ):
     """Complete dynamic W8A8 MegaMoE forward in one per-rank launch."""
 
@@ -513,6 +514,16 @@ def hcu_megamoe(
         )
         token0 += token_stride
 
+    # Phase 0 already fences the whole grid before any histogram updates.
+    # Clearing counters here avoids an extra grid rendezvous after the gather.
+    eidx = pid
+    while eidx < EPR:
+        tl.store(expert_counts + eidx, 0)
+        tl.store(expert_write + eidx, 0)
+        eidx += NCTA
+    if pid == 0:
+        tl.store(route_queue, 0)
+
     rank_ready = _rank_epoch_barrier(
         flag_table,
         phase_done,
@@ -565,30 +576,14 @@ def hcu_megamoe(
             )
         global_token0 += global_token_stride
 
-    eidx = pid
-    while eidx < EPR:
-        tl.store(expert_counts + eidx, 0)
-        tl.store(expert_write + eidx, 0)
-        eidx += NCTA
-    if pid == 0:
-        tl.store(route_queue, 0)
-    local_ready = _local_epoch_barrier(
-        phase_done,
-        phase_released,
-        sync_status,
-        epoch,
-        1,
-        NCTA,
-        NCTA_POW2,
-        SYNC_MAX_SPINS,
-    )
-    if not local_ready:
-        return
-
-    route0 = pid * BLOCK_R
-    route_stride = NCTA * BLOCK_R
+    # Route descriptors are small. Process a wave group at a time independent
+    # of the much wider qA1 tile.
+    ROUTE_TILE: tl.constexpr = 256
+    route_lanes = tl.arange(0, ROUTE_TILE)
+    route0 = pid * ROUTE_TILE
+    route_stride = NCTA * ROUTE_TILE
     while route0 < total_routes:
-        gid = route0 + rlane
+        gid = route0 + route_lanes
         live = gid < total_routes
         src = gid // routes_per_rank
         local_route = gid - src * routes_per_rank
@@ -623,16 +618,25 @@ def hcu_megamoe(
     if not local_ready:
         return
     if pid == 0:
-        route_prefix = tl.full((), 0, tl.int32)
-        block_prefix = tl.full((), 0, tl.int32)
-        for expert in tl.range(0, EPR):
-            count = tl.load(expert_counts + expert)
-            tl.store(expert_offsets + expert, route_prefix)
-            tl.store(expert_block_offsets + expert, block_prefix)
-            route_prefix += count
-            block_prefix += (count + BLOCK_M - 1) // BLOCK_M
-        tl.store(expert_offsets + EPR, route_prefix)
-        tl.store(expert_block_offsets + EPR, block_prefix)
+        if (EPR & (EPR - 1)) == 0 and EPR <= 128:
+            experts = tl.arange(0, EPR)
+            counts = tl.load(expert_counts + experts)
+            blocks = (counts + BLOCK_M - 1) // BLOCK_M
+            tl.store(expert_offsets, 0)
+            tl.store(expert_block_offsets, 0)
+            tl.store(expert_offsets + experts + 1, tl.cumsum(counts, axis=0))
+            tl.store(expert_block_offsets + experts + 1, tl.cumsum(blocks, axis=0))
+        else:
+            route_prefix = tl.full((), 0, tl.int32)
+            block_prefix = tl.full((), 0, tl.int32)
+            for expert in tl.range(0, EPR):
+                count = tl.load(expert_counts + expert)
+                tl.store(expert_offsets + expert, route_prefix)
+                tl.store(expert_block_offsets + expert, block_prefix)
+                route_prefix += count
+                block_prefix += (count + BLOCK_M - 1) // BLOCK_M
+            tl.store(expert_offsets + EPR, route_prefix)
+            tl.store(expert_block_offsets + EPR, block_prefix)
     local_ready = _local_epoch_barrier(
         phase_done,
         phase_released,
@@ -646,9 +650,9 @@ def hcu_megamoe(
     if not local_ready:
         return
 
-    route0 = pid * BLOCK_R
+    route0 = pid * ROUTE_TILE
     while route0 < total_routes:
-        gid = route0 + rlane
+        gid = route0 + route_lanes
         live = gid < total_routes
         src = gid // routes_per_rank
         local_route = gid - src * routes_per_rank
@@ -734,14 +738,19 @@ def hcu_megamoe(
         for k0 in tl.range(0, HIDDEN, BLOCK_K):
             aptrs = gathered_q + gathered_token[:, None] * HIDDEN + k0 + ki[None, :]
             atile = tl.load(aptrs, mask=row_live[:, None], other=0)
-            gate_ptrs = (
-                w1_gate_t
-                + (expert * HIDDEN + k0 + ki[:, None]) * INTER
-                + ncols[None, :]
-            )
-            up_ptrs = (
-                w1_up_t + (expert * HIDDEN + k0 + ki[:, None]) * INTER + ncols[None, :]
-            )
+            if PACKED_K:
+                # Both INT8 panels are contiguous [BLOCK_N, BLOCK_K].
+                weight_offsets = (
+                    (expert * HIDDEN + k0) * INTER
+                    + ncols[None, :] * BLOCK_K
+                    + ki[:, None]
+                )
+            else:
+                weight_offsets = (expert * HIDDEN + k0 + ki[:, None]) * INTER + ncols[
+                    None, :
+                ]
+            gate_ptrs = w1_gate_t + weight_offsets
+            up_ptrs = w1_up_t + weight_offsets
             gate_acc = tl.dot(
                 atile, tl.load(gate_ptrs), acc=gate_acc, out_dtype=tl.int32
             )
@@ -850,7 +859,17 @@ def hcu_megamoe(
         for k0 in tl.range(0, INTER, BLOCK_K):
             aptrs = q2 + rows[:, None] * INTER + k0 + ki[None, :]
             atile = tl.load(aptrs, mask=row_live[:, None], other=0)
-            bptrs = w2_t + (expert * INTER + k0 + ki[:, None]) * HIDDEN + ncols[None, :]
+            if PACKED_K:
+                bptrs = (
+                    w2_t
+                    + (expert * INTER + k0) * HIDDEN
+                    + ncols[None, :] * BLOCK_K
+                    + ki[:, None]
+                )
+            else:
+                bptrs = (
+                    w2_t + (expert * INTER + k0 + ki[:, None]) * HIDDEN + ncols[None, :]
+                )
             acc = tl.dot(
                 atile,
                 tl.load(bptrs),

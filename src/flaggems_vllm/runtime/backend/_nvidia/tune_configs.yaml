@@ -1541,6 +1541,39 @@ fused_kimi_k3_mla_key_concat_kv_cache_insert:
     num_warps: 4
     num_stages: 1
 
+apply_grammar_bitmask:
+  # BLOCK_SIZE is the logits tile per program and must stay a multiple of 32:
+  # the kernel unpacks one int32 bitmask word per 32 tokens. Large tiles win
+  # when a few masks cover a wide vocabulary; small tiles win when the mask
+  # count already provides parallelism.
+  - META: {BLOCK_SIZE: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 512}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 16
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 4096}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 8192}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 16384}
+    num_warps: 4
+    num_stages: 1
+
 # Bad-words keeps semantic tile selection in its host dispatch.  These
 # candidates are reserved for the libtuner integration and only vary launch
 # resources, so autotuning cannot select a tile that changes the dispatch
@@ -1567,6 +1600,167 @@ triton_reshape_and_cache_flash:
     num_warps: 8
     num_stages: 1
 
+qsa_select_paged_prefill_score:
+  - META: {TILE_R: 4, BLOCK_N: 64, K_TILES: 1}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 8, BLOCK_N: 64, K_TILES: 4}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 16, BLOCK_N: 64, K_TILES: 4}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 128, K_TILES: 4}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16}
+    num_warps: 4
+    num_stages: 2
+
+qsa_select_paged_prefill_head_group_score:
+  - META: {TILE_R: 4, BLOCK_N: 64, K_TILES: 1, HEAD_GROUP: false}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 8, BLOCK_N: 64, K_TILES: 4, HEAD_GROUP: false}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 16, BLOCK_N: 64, K_TILES: 4, HEAD_GROUP: false}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4, HEAD_GROUP: false}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 128, K_TILES: 4, HEAD_GROUP: false}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16, HEAD_GROUP: false}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 4, HEAD_GROUP: false}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16, HEAD_GROUP: false}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 16, HEAD_GROUP: false}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4, HEAD_GROUP: false}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16, HEAD_GROUP: true}
+    num_warps: 4
+    num_stages: 2
+
+qsa_select_paged_prefill_fp8_store_score:
+  - META: {TILE_R: 4, BLOCK_N: 64, K_TILES: 1, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 8, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 16, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 2}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 128, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 128, K_TILES: 4, QUERY_PARTS: 2}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 2}
+    num_warps: 4
+    num_stages: 2
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 2}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 1}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 2}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 1}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 2}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 2}
+    num_warps: 8
+    num_stages: 2
+  - META: {TILE_R: 4, BLOCK_N: 64, K_TILES: 1, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {TILE_R: 8, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {TILE_R: 16, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 2}
+    num_warps: 4
+    num_stages: 1
+  - META: {TILE_R: 32, BLOCK_N: 128, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 8
+    num_stages: 1
+  - META: {TILE_R: 32, BLOCK_N: 128, K_TILES: 4, QUERY_PARTS: 2}
+    num_warps: 8
+    num_stages: 1
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 2}
+    num_warps: 4
+    num_stages: 1
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 8
+    num_stages: 1
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 2}
+    num_warps: 8
+    num_stages: 1
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 1}
+    num_warps: 8
+    num_stages: 1
+  - META: {TILE_R: 64, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 2}
+    num_warps: 8
+    num_stages: 1
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 1}
+    num_warps: 8
+    num_stages: 1
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 2}
+    num_warps: 8
+    num_stages: 1
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 1}
+    num_warps: 8
+    num_stages: 1
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 4, QUERY_PARTS: 2}
+    num_warps: 8
+    num_stages: 1
+  - META: {TILE_R: 32, BLOCK_N: 64, K_TILES: 16, QUERY_PARTS: 2}
+    num_warps: 4
+    num_stages: 2
 rejection_sample:
   - META: {BLOCK_SIZE: 1024}
     num_warps: 4
@@ -1820,6 +2014,14 @@ chunk_kda_fwd_intra_token_parallel:
     stages:
       - 1
 
+chunk_kda_fwd_intra_token_parallel_aligned:
+  - META: {BH: 2}
+    num_warps: 1
+    num_stages: 1
+  - META: {BH: 4}
+    num_warps: 2
+    num_stages: 1
+
 hc_down_silu_gemv:
   - META: {BLOCK_N: 1, BLOCK_K: 1024}
     num_warps: 4
@@ -1847,6 +2049,17 @@ hc_down_silu_gemm:
   - META: {BLOCK_M: 32, BLOCK_N: 32, BLOCK_K: 64}
     num_warps: 4
     num_stages: 2
+
+hc_collapse:
+  - META: {BLOCK_H: 128}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_H: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_H: 1024}
+    num_warps: 4
+    num_stages: 1
 
 hc_combine:
   - META: {BLOCK_D: 128, LOOP: false}
@@ -2145,6 +2358,23 @@ cast_sigmoid:
     num_stages: 1
   - META: {BLOCK_SIZE: 4096}
     num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 8192}
+    num_warps: 8
+    num_stages: 1
+
+convert_fp8:
+  - META: {BLOCK_SIZE: 128}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 4
     num_stages: 1
   - META: {BLOCK_SIZE: 8192}
     num_warps: 8
@@ -2871,3 +3101,299 @@ hc_silu:
   - META: {BLOCK_SIZE: 2048}
     num_warps: 8
     num_stages: 1
+
+silu_mul_per_token_group_quant_fp8_colmajor:
+  - META: {BLOCK_M: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 4}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 8}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 16}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 16}
+    num_warps: 8
+    num_stages: 1
+
+# Default schedules; the larger expand space requires explicit FlagTune opt-in.
+silu_mul_per_token_group_quant_fp8_tile_default:
+  - META: {BR: 1, BG: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {BR: 4, BG: 1}
+    num_warps: 2
+    num_stages: 1
+  - META: {BR: 8, BG: 1}
+    num_warps: 2
+    num_stages: 1
+  - META: {BR: 8, BG: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {BR: 16, BG: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {BR: 32, BG: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {BR: 64, BG: 1}
+    num_warps: 8
+    num_stages: 1
+  - META: {BR: 4, BG: 2}
+    num_warps: 2
+    num_stages: 1
+  - META: {BR: 8, BG: 2}
+    num_warps: 2
+    num_stages: 1
+  - META: {BR: 8, BG: 2}
+    num_warps: 4
+    num_stages: 1
+  - META: {BR: 4, BG: 8}
+    num_warps: 4
+    num_stages: 1
+  - META: {BR: 8, BG: 8}
+    num_warps: 8
+    num_stages: 1
+  - META: {BR: 1, BG: 8}
+    num_warps: 1
+    num_stages: 1
+
+from_logits:
+  # One program scans one output row; BLOCK_SIZE is the vocabulary tile.
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 4096}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 4096}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 8192}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 8192}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 16384}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 16384}
+    num_warps: 16
+    num_stages: 1
+
+gather_block_tables:
+  # One program copies one (kv-cache group, batch row) block-table row.
+  - META: {BLOCK_SIZE: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 4096}
+    num_warps: 8
+    num_stages: 1
+
+gemma4_routing_select:
+  - META: {BLOCK_T: 1}
+    num_warps: 1
+    num_stages: 1
+  - META: {BLOCK_T: 4}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_T: 8}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_T: 16}
+    num_warps: 4
+    num_stages: 1
+
+gather_and_maybe_dequant_cache:
+  # One program copies a [BLOCK_T, BLOCK_D] tile of output tokens.
+  - META: {BLOCK_T: 8, BLOCK_D: 128}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_T: 8, BLOCK_D: 256}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_T: 8, BLOCK_D: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_T: 16, BLOCK_D: 64}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_T: 16, BLOCK_D: 128}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_T: 16, BLOCK_D: 128}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_T: 16, BLOCK_D: 256}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_T: 16, BLOCK_D: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_T: 32, BLOCK_D: 64}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_T: 32, BLOCK_D: 128}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_T: 32, BLOCK_D: 256}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_T: 64, BLOCK_D: 256}
+    num_warps: 8
+    num_stages: 1
+
+gemma4_routing_partial:
+  - META: {}
+    num_warps: 1
+    num_stages: 1
+  - META: {}
+    num_warps: 4
+    num_stages: 1
+
+ngram_compute_n_gram_ids:
+  # BLOCK_SIZE is the flattened (token, config) tile per program.
+  - META: {BLOCK_SIZE: 64}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 128}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 256}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 512}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 8
+    num_stages: 1
+
+vocab_parallel_embedding:
+  # BLOCK_SIZE is the embedding-row tile copied by one program.
+  - META: {BLOCK_SIZE: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 4096}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 8192}
+    num_warps: 8
+    num_stages: 1
+
+gptq_shuffle:
+  # BLOCK_SIZE is the int32-word tile per program.
+  - META: {BLOCK_SIZE: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 4096}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 4096}
+    num_warps: 8
+    num_stages: 1
+
+muse_spark_mul_tanh_soft_cap:
+  # BLOCK_SIZE is the fp32 element tile per program.
+  - META: {BLOCK_SIZE: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 4096}
+    num_warps: 8
+    num_stages: 1
+
+rms_norm_dynamic_per_token_quant_whole_row:
+  - gen: true
+    param_map:
+      META:
+        PLACEHOLDER_UNUSED: placeholder
+      num_warps: warps
+      num_stages: stages
+    placeholder:
+      - 1
+    warps:
+      - 4
+      - 8
+      - 16
+    stages:
+      - 1
+
+rms_norm_dynamic_per_token_quant_tiled:
+  - gen: true
+    param_map:
+      META:
+        BLOCK_N: block_n
+      num_warps: warps
+      num_stages: stages
+    block_n:
+      - 2048
+      - 4096
+      - 8192
+    warps:
+      - 4
+      - 8
+      - 16
+    stages:
+      - 1
+      - 2

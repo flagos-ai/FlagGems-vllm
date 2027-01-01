@@ -8,6 +8,7 @@ Core permutation kernels use Triton; PyTorch allocations/copies are permitted.
 Returned metadata aliases scratch and is overwritten by its next invocation.
 """
 
+import sys
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -21,8 +22,9 @@ import triton.language as tl
 from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry, libtuner
 
-_TRITON_SCRATCH_VENDORS = ("mthreads", "thead", "metax", "hygon", "ascend")
+_TRITON_SCRATCH_VENDORS = ("nvidia", "mthreads", "thead", "metax", "hygon", "ascend")
 _IS_ASCEND = runtime.device.vendor_name == "ascend"
+_IS_MTHREADS = runtime.device.vendor_name == "mthreads"
 _THEAD = tl.constexpr(runtime.device.vendor_name == "thead")
 _DEVICE_TYPES = ("npu",) if _IS_ASCEND else ("cuda", "musa")
 
@@ -448,30 +450,25 @@ def _init_rows(OUT, N: tl.constexpr):
 
 
 def _manager():
-    try:
-        from vllm.v1.worker import workspace
-    except ModuleNotFoundError as exc:
-        if runtime.device.vendor_name in _TRITON_SCRATCH_VENDORS and exc.name in (
-            "vllm",
-            "vllm.v1",
-            "vllm.v1.worker",
-            "vllm.v1.worker.workspace",
-        ):
-            # Standalone calls can allocate their own workspace.
-            return None
-        raise
-
-    return workspace
+    # A manager can only be initialized after its workspace module is loaded.
+    # Standalone scratch must not import the worker and its serving dependencies.
+    return sys.modules.get("vllm.v1.worker.workspace")
 
 
-@lru_cache(None)
-def _sort_workspace_size(rows, experts, device_index):
-    # Host-only CUB size query, not a native compute/fallback invocation.
-    # The opaque buffer must also be usable if the caller switches to vLLM.
-    from vllm import _custom_ops  # noqa: F401
-
-    with torch.cuda.device(device_index):
-        return torch.ops._moe_C.moe_permute_sort_workspace_size(rows, experts)
+def _sort_workspace_capacity(rows):
+    """Byte bound for vLLM 0.32's int32 key/value SortPairs on NVIDIA."""
+    # The single-tile path only needs a non-null pointer.
+    if rows <= 256:
+        return 1
+    # CUB's NVIDIA int32 Onesweep policies use 8-bit digits and tiles of
+    # at least 1024 rows. Allow a temporary int32 key/value pair per row
+    # and a 256-bin int32 lookback table for each tile.
+    pairs = 8 * rows
+    lookback = 256 * 4 * triton.cdiv(rows, 1024)
+    # Each portion covers at least 2**27 rows (except the last). 16 KiB
+    # covers four passes of 256 64-bit bins, counters and 256-byte alignment.
+    bins_and_padding = 16384 * triton.cdiv(rows, 1 << 27)
+    return pairs + lookback + bins_and_padding
 
 
 def _reserve_native_fields(scratch, rows):
@@ -504,12 +501,9 @@ def _reserve_native_fields(scratch, rows):
         "topk_ids_for_sort",
     ):
         setattr(scratch, name, empty_rows())
-    # Triton never consumes CUB's opaque storage. Preserve native-compatible
-    # capacity on NVIDIA and expose the empty workspace field on Triton backends.
+    # Only a native NVIDIA caller sharing this scratch consumes the buffer.
     size = (
-        0
-        if runtime.device.vendor_name in _TRITON_SCRATCH_VENDORS
-        else _sort_workspace_size(rows, scratch.num_experts, scratch.device.index)
+        _sort_workspace_capacity(rows) if runtime.device.vendor_name == "nvidia" else 0
     )
     scratch.sort_workspace = torch.empty(size, dtype=torch.int8, device=scratch.device)
     scratch.max_expanded_rows = rows
@@ -520,9 +514,8 @@ class MoEPermuteScratch:
     """vLLM 0.32 scratch protocol, with Triton row-index initialization.
 
     Public capacity, buffers, casting and workspace-lock behavior follow vLLM.
-    NVIDIA sort_workspace has native-compatible capacity, allowing calls to
-    alternate between native and Triton implementations. MUSA, PPU, MetaX and
-    Hygon use an empty opaque field because their kernels do not consume CUB storage.
+    On NVIDIA, sort_workspace reserves a conservative byte capacity in Python
+    so native vLLM can reuse it. The other Triton backends use an empty buffer.
     """
 
     num_experts: int
@@ -560,6 +553,18 @@ class MoEPermuteScratch:
         return out
 
 
+def _use_triton_reserve(result):
+    # A native caller may already have created this lane's resource. Keep
+    # its identity and buffers and leave custom reserve methods intact.
+    if (
+        runtime.device.vendor_name in _TRITON_SCRATCH_VENDORS
+        and type(result) is not MoEPermuteScratch
+        and getattr(result.reserve, "__func__", None) is type(result).reserve
+    ):
+        result.reserve = MethodType(MoEPermuteScratch.reserve, result)
+    return result
+
+
 def get_moe_permute_scratch(*, num_experts, num_local_experts, device):
     """Use vLLM's exact persistent-resource key and ubatch/lane lifecycle."""
     try:
@@ -581,18 +586,11 @@ def get_moe_permute_scratch(*, num_experts, num_local_experts, device):
         # The native constructor only allocates the offset buffer. Returning
         # its exact type also preserves callers' isinstance checks.
         result = NativeScratch(num_experts, num_local_experts, device)
-        if (
-            runtime.device.vendor_name in _TRITON_SCRATCH_VENDORS
-            and NativeScratch is not MoEPermuteScratch
-        ):
-            # Retain the installed vLLM scratch type/resource key but reserve
-            # with Triton rather than invoking a CUDA CUB capacity query.
-            result.reserve = MethodType(MoEPermuteScratch.reserve, result)
         return result
 
     workspace = _manager()
     if workspace is None or not workspace.is_workspace_manager_initialized():
-        return create()
+        return _use_triton_reserve(create())
     manager = workspace.current_workspace_manager()
     key = (NativeScratch, num_experts, num_local_experts, device)
     if _IS_ASCEND and not hasattr(manager, "get_persistent_resource"):
@@ -604,8 +602,8 @@ def get_moe_permute_scratch(*, num_experts, num_local_experts, device):
                 not manager.is_locked()
             ), "Workspace is locked; resource was not allocated"
             resources[slot] = create()
-        return resources[slot]
-    return manager.get_persistent_resource(key, create)
+        return _use_triton_reserve(resources[slot])
+    return _use_triton_reserve(manager.get_persistent_resource(key, create))
 
 
 class _PlanWorkspace:
@@ -1109,6 +1107,12 @@ def _moe_permute(
                 k,
                 local,
             )
+        elif _IS_MTHREADS and a1q_scale is None and h > 0:
+            from flaggems_vllm.runtime.backend._mthreads.ops.moe_permute import (
+                _copy_no_scale,
+            )
+
+            _copy_no_scale(xp, perm, yp, r, h, k)
         else:
             _copy[lambda meta: (r, max(1, triton.cdiv(h, meta["B"])))](
                 xp,

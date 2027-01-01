@@ -125,6 +125,7 @@ def _int32_slot_view(tensor):
 def topk_gating_softmax_kernel(
     input_ptr,
     bias_ptr,
+    padding_ptr,
     output_ptr,
     indices_ptr,
     source_rows_ptr,
@@ -134,6 +135,7 @@ def topk_gating_softmax_kernel(
     RENORMALIZE: tl.constexpr,
     INDEX_TY: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    HAS_PADDING: tl.constexpr,
     BLOCK_R: tl.constexpr,
     BLOCK_E: tl.constexpr,
     MASK_COLS: tl.constexpr,
@@ -173,6 +175,7 @@ def topk_gating_softmax_kernel(
         row_max = tl.max(logits, axis=1)
         exp_vals = tl.exp(logits - row_max[:, None])
         probs = exp_vals / tl.sum(exp_vals, axis=1)[:, None]
+        probs = tl.where(probs == probs, probs, 0.0)
 
         # Selection scores: softmax probs, optionally biased. Weights stored
         # below are always the *unbiased* probs (vLLM CUDA semantics); the
@@ -190,6 +193,8 @@ def topk_gating_softmax_kernel(
         else:
             choice = probs
         choice = tl.where(lmask, choice, -float("inf"))
+        if HAS_PADDING:
+            padded = tl.load(padding_ptr + rows, mask=rmask, other=False)
 
         selected_sum = tl.zeros((BLOCK_R,), dtype=tl.float32)
         for ki in tl.static_range(K):
@@ -203,8 +208,17 @@ def topk_gating_softmax_kernel(
                 )
             else:
                 weight = curr_max
+            if HAS_PADDING:
+                weight = tl.where(padded, 0.0, weight)
             tl.store(output_ptr + rows * K + ki, weight, mask=rmask)
-            tl.store(indices_ptr + rows * K + ki, curr_arg.to(INDEX_TY), mask=rmask)
+            if HAS_PADDING:
+                tl.store(
+                    indices_ptr + rows * K + ki,
+                    tl.where(padded, -1, curr_arg).to(INDEX_TY),
+                    mask=rmask,
+                )
+            else:
+                tl.store(indices_ptr + rows * K + ki, curr_arg.to(INDEX_TY), mask=rmask)
             tl.store(
                 source_rows_ptr + rows * K + ki,
                 (ki * num_rows + rows).to(tl.int32),
@@ -226,6 +240,7 @@ def topk_gating_softmax_kernel(
 def _topk_gating_softmax_row_kernel(
     input_ptr,
     bias_ptr,
+    padding_ptr,
     output_ptr,
     indices_ptr,
     source_rows_ptr,
@@ -235,6 +250,7 @@ def _topk_gating_softmax_row_kernel(
     RENORMALIZE: tl.constexpr,
     INDEX_TY: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    HAS_PADDING: tl.constexpr,
     BLOCK_E: tl.constexpr,
 ):
     """1D row-streaming fallback (num_experts > 512): one program per row."""
@@ -256,6 +272,7 @@ def _topk_gating_softmax_row_kernel(
     row_max = tl.max(logits, axis=0)
     exp_vals = tl.exp(logits - row_max)
     probs = exp_vals / tl.sum(exp_vals, axis=0)
+    probs = tl.where(probs == probs, probs, 0.0)
 
     if HAS_BIAS:
         bias = tl.load(bias_ptr + cols, mask=valid_cols, other=0.0).to(tl.float32)
@@ -263,6 +280,8 @@ def _topk_gating_softmax_row_kernel(
     else:
         choice = probs
     choice = tl.where(valid_cols, choice, -float("inf"))
+    if HAS_PADDING:
+        padded = tl.load(padding_ptr + row)
 
     selected_sum = 0.0
     for ki in tl.static_range(K):
@@ -271,8 +290,16 @@ def _topk_gating_softmax_row_kernel(
             weight = tl.sum(tl.where(cols == curr_arg, probs, 0.0), axis=0)
         else:
             weight = curr_max
+        if HAS_PADDING:
+            weight = tl.where(padded, 0.0, weight)
         tl.store(output_ptr + row * K + ki, weight)
-        tl.store(indices_ptr + row * K + ki, curr_arg.to(INDEX_TY))
+        if HAS_PADDING:
+            tl.store(
+                indices_ptr + row * K + ki,
+                tl.where(padded, -1, curr_arg).to(INDEX_TY),
+            )
+        else:
+            tl.store(indices_ptr + row * K + ki, curr_arg.to(INDEX_TY))
         tl.store(source_rows_ptr + row * K + ki, (ki * num_rows + row).to(tl.int32))
         if RENORMALIZE:
             selected_sum += weight
@@ -292,7 +319,8 @@ def topk_softmax(
     token_expert_indices: torch.Tensor,
     gating_output: torch.Tensor,
     renormalize: bool = False,
-    bias: torch.Tensor | None = None,
+    e_score_correction_bias: torch.Tensor | None = None,
+    is_padding: torch.Tensor | None = None,
 ) -> None:
     """Fused softmax + top-k gating kernel for MoE routers.
 
@@ -301,7 +329,7 @@ def topk_softmax(
 
         topk_softmax(Tensor! topk_weights, Tensor! topk_indices,
                      Tensor! token_expert_indices, Tensor gating_output,
-                     bool renormalize, Tensor? bias) -> ()
+                     bool renormalize, Tensor? bias, Tensor? is_padding) -> ()
 
     Args:
         topk_weights: Output [num_tokens, topk], float32.
@@ -309,10 +337,13 @@ def topk_softmax(
         token_expert_indices: Output [num_tokens, topk], int32.
         gating_output: Logits [num_tokens, num_experts], fp32/fp16/bf16.
         renormalize: Divide the k selected weights by their sum.
-        bias: Optional float32 [num_experts] e_score_correction_bias; only
-            affects expert selection, never the stored weights.
+        e_score_correction_bias: Optional float32 [num_experts]; only affects
+            expert selection, never the stored weights.
+        is_padding: Optional bool [num_tokens]; padded rows get zero weights
+            and expert id -1 with valid source row indices.
     """
     logger.debug("GEMS_ENFLAME TOPK SOFTMAX")
+    bias = e_score_correction_bias
     num_tokens, num_experts = gating_output.shape
     topk = topk_weights.size(-1)
     assert 0 < topk <= min(32, num_experts)
@@ -355,6 +386,11 @@ def topk_softmax(
         assert bias.size(0) == num_experts
         assert bias.is_contiguous()
         assert bias.device == gating_output.device
+    if is_padding is not None:
+        assert is_padding.shape == (num_tokens,)
+        assert is_padding.dtype == torch.bool
+        assert is_padding.is_contiguous()
+        assert is_padding.device == gating_output.device
 
     if num_tokens == 0:
         return
@@ -376,10 +412,11 @@ def topk_softmax(
         # nw=1 for correctness; see compiler_issues/ for the filed bug.
         # nw=8 for BLOCK_E >= 256 measured WITHIN-NOISE vs nw=4 (framework
         # bench 2026-11-12, total +0.0%); keep nw=4.
-        launch_warps = 1 if bias is not None else 4
+        launch_warps = 1 if (bias is not None or is_padding is not None) else 4
         topk_gating_softmax_kernel[grid](
             gating_output,
             bias if bias is not None else gating_output,
+            is_padding if is_padding is not None else gating_output,
             topk_weights,
             kernel_indices,
             token_expert_indices,
@@ -389,6 +426,7 @@ def topk_softmax(
             RENORMALIZE=renormalize,
             INDEX_TY=index_ty,
             HAS_BIAS=bias is not None,
+            HAS_PADDING=is_padding is not None,
             BLOCK_R=block_r,
             BLOCK_E=block_e,
             MASK_COLS=(block_e != num_experts),
@@ -402,6 +440,7 @@ def topk_softmax(
         _topk_gating_softmax_row_kernel[grid](
             gating_output,
             bias if bias is not None else gating_output,
+            is_padding if is_padding is not None else gating_output,
             topk_weights,
             kernel_indices,
             token_expert_indices,
@@ -411,6 +450,7 @@ def topk_softmax(
             RENORMALIZE=renormalize,
             INDEX_TY=index_ty,
             HAS_BIAS=bias is not None,
+            HAS_PADDING=is_padding is not None,
             BLOCK_E=block_e,
             num_warps=num_warps,
             num_stages=1,
@@ -434,7 +474,7 @@ if not hasattr(torch.ops._moe_C, "topk_softmax"):
     _moe_c_lib.define(
         "topk_softmax(Tensor! topk_weights, Tensor! topk_indices, Tensor! "
         "token_expert_indices, Tensor gating_output, bool renormalize, Tensor? "
-        "bias) -> ()"
+        "bias, Tensor? is_padding) -> ()"
     )
     _moe_c_lib.impl("topk_softmax", topk_softmax)
 
@@ -471,7 +511,8 @@ def _install():
 try:
     _install()
 except Exception:
-    # Under pytest assertion-rewrite, locating @triton.jit sources may fail
-    # (triggered by dynamically touching generic modules during collection); skipping wiring does not affect op routing
-    # (guaranteed by SpecOpRegistrar); direct-import wiring is covered by the runtime retry fallback.
+    # @triton.jit source lookup may fail in pytest assertion-rewrite mode
+    # (triggered by touching generic modules during collection); skipping the
+    # wiring does not affect op routing (SpecOpRegistrar), and direct-import
+    # wiring falls back to a runtime retry.
     pass

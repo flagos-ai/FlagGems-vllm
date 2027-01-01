@@ -85,6 +85,7 @@ _BF16_VEC_OPTS = {
     "local_max_vector_width": 4,
     "canonicalize_lane_shuffles": True,
     "mp31_vector_arithmetic": True,
+    "enable_llc_opt": True,
 }
 
 _V32_FP8_OPTS = {

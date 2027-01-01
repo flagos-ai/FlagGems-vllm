@@ -49,6 +49,7 @@ rounding).
 import contextlib
 import logging
 import os
+from functools import lru_cache
 from typing import Callable, Optional, Sequence, Tuple, Union
 
 import torch
@@ -71,8 +72,11 @@ try:  # Only the SQMMA path needs experimental TLE and tensor descriptors.
 
     from flaggems_vllm.runtime.backend._mthreads.ops.w8a8_block_fp8_bmm import (
         LLC_OPTIONS,
+        SHARED_BYTES_PER_MP,
         _derived_values,
+        _num_sms,
         extern_libs_thread_index,
+        sqmma_layout,
         ws_gemm_fp8,
     )
 except (ImportError, OSError):  # pragma: no cover - older FlagTree builds
@@ -115,7 +119,7 @@ class _CachedLaunch:
 
     __slots__ = ("kernel", "grid", "tail")
 
-    def __init__(self, kernel, arg_names, grid, num_args, kwargs):
+    def __init__(self, kernel, arg_names, grid, num_args, kwargs, defaults=None):
         self.kernel = kernel
         size = len(grid)
         self.grid = (
@@ -123,7 +127,11 @@ class _CachedLaunch:
             grid[1] if size > 1 else 1,
             grid[2] if size > 2 else 1,
         )
-        self.tail = [kwargs[name] for name in arg_names[num_args:]]
+        defaults = defaults or {}
+        self.tail = [
+            kwargs[name] if name in kwargs else defaults.get(name)
+            for name in arg_names[num_args:]
+        ]
 
     def __call__(self, args, stream):
         kernel = self.kernel
@@ -173,8 +181,17 @@ def _dispatch(jit_fn, grid, args, kwargs, record, slot, stream):
     # means this shape keeps the regular dispatch.
     if not _LAUNCH_DISABLED and _launch_hooks_absent():
         try:
+            import inspect
+
+            defaults = {
+                pname: param.default
+                for pname, param in inspect.signature(
+                    getattr(jit_fn, "fn", jit_fn)
+                ).parameters.items()
+                if param.default is not inspect.Parameter.empty
+            }
             record[slot] = _CachedLaunch(
-                kernel, jit_fn.arg_names, grid, len(args), kwargs
+                kernel, jit_fn.arg_names, grid, len(args), kwargs, defaults
             )
         except Exception:  # pragma: no cover - defensive
             logger.warning("cannot cache the launch of %s", jit_fn.arg_names[0])
@@ -656,6 +673,505 @@ def _extern_libs():
     return _EXTERN_LIBS
 
 
+@lru_cache(maxsize=None)
+def _mt_capability(device_index):
+    try:
+        return torch.musa.get_device_capability(device_index)
+    except Exception:  # pragma: no cover - older drivers
+        return None
+
+
+@lru_cache(maxsize=None)
+def _fast_mthreads_modules(device_index):
+    """Sibling modules holding the tuned group-major quant and SQMMA prefill
+    kernels. Imported lazily: they import this module for ``_extern_libs``."""
+    if _mt_capability(device_index) != (3, 1):
+        return None, None
+    import importlib
+
+    dsv = importlib.import_module(
+        "flaggems_vllm.runtime.backend._mthreads.ops.dsv41_o_proj"
+    )
+    pf = importlib.import_module(
+        "flaggems_vllm.runtime.backend._mthreads.ops._dsv41_o_proj_prefill"
+    )
+    return dsv, pf
+
+
+def _quantize_group_major_mt(
+    o,
+    positions,
+    cos_sin_cache,
+    n_groups,
+    heads_per_group,
+    dsv,
+    record,
+    stream,
+):
+    """Inverse RoPE + FP8 quant emitting group-major ``[G, T, K]`` payload and
+    dense ``[G, T, H * 4]`` scales, the layout both GEMM paths consume.
+
+    Reuses the tuned MThreads quant kernel, which reads a whole 512-column
+    head per tile (one cosine/sine vector load) and writes the scales as one
+    contiguous run per token/group. Two-head tiles win below 2048 tokens and
+    eight-head tiles from 2048 up, where the max-ILP scheduler is only a win
+    for the narrow tiles (measured 354 vs 368 us at 4096 tokens).
+    """
+    tokens = o.shape[0]
+    key = (stream, tokens, n_groups, heads_per_group, o.device.index)
+    cached = record.get("gm_ws")
+    if cached is None or cached[0] != key:
+        quantized = torch.empty(
+            (n_groups, tokens, heads_per_group * 512),
+            device=o.device,
+            dtype=torch.float8_e4m3fn,
+        )
+        scales = torch.empty(
+            (n_groups, tokens, heads_per_group * 4),
+            device=o.device,
+            dtype=torch.float32,
+        )
+        cached = (key, quantized, scales)
+        record["gm_ws"] = cached
+    _, quantized, scales = cached
+    max_heads = 8 if tokens >= 2048 else 2
+    tile_heads = min(max_heads, heads_per_group & -heads_per_group)
+    grid = (tokens * n_groups * heads_per_group // tile_heads,)
+    options = {"num_warps": min(4, tile_heads), "num_stages": 1}
+    if tile_heads < 8 and _mt_capability(o.device.index) == (3, 1):
+        options["llc_options"] = "-misched=mtgpu-max-ilp"
+    _dispatch(
+        dsv._quantize_heads.fn,
+        grid,
+        (
+            o,
+            positions,
+            cos_sin_cache,
+            quantized,
+            scales,
+            tokens,
+            n_groups,
+            heads_per_group,
+            o.stride(0),
+            o.stride(1),
+            cos_sin_cache.stride(0),
+            tile_heads,
+        ),
+        options,
+        record,
+        "gm_quant",
+        stream,
+    )
+    return quantized, scales
+
+
+def _plain_bmm_mt(
+    act_g,
+    act_scale_g,
+    weight,
+    weight_scale,
+    out_g,
+    num_tokens,
+    n_groups,
+    n,
+    k,
+    record,
+    stream,
+):
+    block_m, block_n, group_m, num_warps, num_stages = _tile_config(num_tokens, n)
+    grid = (triton.cdiv(num_tokens, block_m) * (n // block_n), n_groups)
+    act_strides = act_g.stride()
+    act_scale_strides = act_scale_g.stride()
+    weight_strides = weight.stride()
+    weight_scale_strides = weight_scale.stride()
+    out_strides = out_g.stride()
+    _dispatch(
+        _o_proj_bmm_kernel,
+        grid,
+        (
+            act_g,
+            act_scale_g,
+            weight,
+            weight_scale,
+            out_g,
+            num_tokens,
+            act_strides[0],
+            act_strides[1],
+            act_strides[2],
+            act_scale_strides[0],
+            act_scale_strides[1],
+            act_scale_strides[2],
+            weight_strides[0],
+            weight_strides[1],
+            weight_strides[2],
+            weight_scale_strides[0],
+            weight_scale_strides[1],
+            weight_scale_strides[2],
+            out_strides[0],
+            out_strides[1],
+            out_strides[2],
+        ),
+        {
+            "N": n,
+            "K": k,
+            "BLOCK_M": block_m,
+            "BLOCK_N": block_n,
+            "BLOCK_K": _QUANT_BLOCK,
+            "GROUP_M": group_m,
+            "num_warps": num_warps,
+            "num_stages": num_stages,
+        },
+        record,
+        "gemm_mt",
+        stream,
+    )
+
+
+def _prefill_small_mt(
+    quantized,
+    scales,
+    weight,
+    weight_scale,
+    out,
+    tokens,
+    groups,
+    pf,
+    record,
+    stream,
+):
+    """Short-batch launch of the TLE copy/MMA prefill kernel.
+
+    ``prepare_prefill_bmm`` fixes one tile for the short branch; the S5000
+    prefers a different width per group count: eight groups use 128-column
+    tiles, sixteen groups measured faster with 64-column tiles (106 vs 111 us
+    at 128 tokens). Both read the weight exactly once.
+    """
+    import triton.experimental.tle.language as tle
+
+    _, rank, k = weight.shape
+    plan_key = (
+        quantized.data_ptr(),
+        scales.data_ptr(),
+        weight.data_ptr(),
+        weight_scale.data_ptr(),
+        out.device.index,
+        tokens,
+        groups,
+        k,
+    )
+    plan = record.get("mt_prefill_small_plan")
+    if plan is None or plan[0] != plan_key:
+        if groups <= 8:
+            width, slices, warps = 128, 2, 16
+        else:
+            width, slices, warps = 64, 1, 8
+        x_desc = TensorDescriptor.from_tensor(
+            quantized.view(groups * tokens, k), block_shape=[128, 128]
+        )
+        w_desc = TensorDescriptor.from_tensor(
+            weight.view(groups * rank, k), block_shape=[width, 128]
+        )
+        tiles = groups * triton.cdiv(tokens, 128) * triton.cdiv(rank, width * slices)
+        layout = sqmma_layout(128, width, 128, warps)
+        row_layout = tle.gpu.SlicedEncoding(1, layout)
+        options = {
+            "T": tokens,
+            "G": groups,
+            "N": rank,
+            "K_BLOCKS": k // 128,
+            "GROUP_M": 8,
+            "MMA_LAYOUT": layout,
+            "ROW_LAYOUT": row_layout,
+            "WIDTH": width,
+            "SLICES": slices,
+            "SQUADS": warps // 4,
+            "INTERLEAVED": False,
+            "num_warps": warps,
+            "llc_options": LLC_OPTIONS,
+            "extern_libs": _extern_libs(),
+        }
+        plan = (plan_key, x_desc, w_desc, options, tiles)
+        record["mt_prefill_small_plan"] = plan
+    _, x_desc, w_desc, options, tiles = plan
+    _dispatch(
+        pf._prefill_kernel,
+        (tiles,),
+        (x_desc, w_desc, scales, weight_scale, out),
+        options,
+        record,
+        "mt_prefill_small",
+        stream,
+    )
+
+
+def _small_tle_bmm_mt(
+    act_g,
+    act_scale_g,
+    weight,
+    weight_scale,
+    out_g,
+    tokens,
+    groups,
+    record,
+    stream,
+):
+    """16-row warp-specialized TMA GEMM for decode-sized batches.
+
+    Reads the weight once (m_tiles == 1 covers the whole batch) with the TMA
+    pipeline; the plain kernel's per-row loads measured 20-25% slower here.
+    """
+    block_m, block_n, warps, split_k, promote = 16, 64, 4, 1, 0
+    plan_key = (
+        act_g.data_ptr(),
+        act_scale_g.data_ptr(),
+        weight.data_ptr(),
+        weight_scale.data_ptr(),
+        out_g.device.index,
+        tokens,
+        groups,
+    )
+    plan = record.get("mt_small_tle_plan")
+    if plan is None or plan[0] != plan_key:
+        n = weight.shape[1]
+        k = weight.shape[2]
+        k_blocks = k // _QUANT_BLOCK
+        stages = 2 if groups > 8 else 4
+        derived = _derived_values(
+            block_m,
+            block_n,
+            warps,
+            split_k,
+            tokens,
+            n,
+            k_blocks,
+            groups,
+            out_g.device.index,
+            out_g.stride(),
+        )
+        shared = stages * (block_m + block_n) * _QUANT_BLOCK
+        ctas_per_mp = SHARED_BYTES_PER_MP // shared
+        num_ctas = min(_num_sms(out_g.device.index) * ctas_per_mp, derived["num_units"])
+        row_scale_pad = derived["ROW_SCALE_PAD"]
+        scale_desc = TensorDescriptor.from_tensor(
+            act_scale_g.view(groups * tokens, k_blocks),
+            block_shape=[block_m, row_scale_pad],
+        )
+        x_desc = TensorDescriptor.from_tensor(
+            act_g.view(groups * tokens, k), block_shape=[block_m, _QUANT_BLOCK]
+        )
+        y_desc = _weight_desc(weight, groups * n, k, block_n)
+        jit_fn = getattr(ws_gemm_fp8.fn, "fn", ws_gemm_fp8.fn)
+        kwargs = {
+            "BATCH": groups,
+            "BLOCK_M": block_m,
+            "BLOCK_N": block_n,
+            "CONSUMER_WARPS": warps,
+            "SPLIT_K": split_k,
+            "PROMOTE": promote,
+            "NUM_N_TILES": derived["NUM_N_TILES"],
+            "UNIT_K_BLOCKS": derived["UNIT_K_BLOCKS"],
+            "GROUP_M": derived["GROUP_M"],
+            "NUM_CTAS": num_ctas,
+            "STAGES": stages,
+            "MMA_LAYOUT": derived["MMA_LAYOUT"],
+            "ROW_LAYOUT": derived["ROW_LAYOUT"],
+            "N_SLICES": derived["N_SLICES"],
+            "STAGE_ROW_SCALES": derived["STAGE_ROW_SCALES"],
+            "ROW_SCALE_PAD": row_scale_pad,
+            "Z_STRIDE_M": derived["Z_STRIDE_M"],
+            "Z_STRIDE_B": derived["Z_STRIDE_B"],
+            "X_BATCH_MAJOR": 1,
+            "BLOCK_SCALE_FMA": False,
+            "llc_options": LLC_OPTIONS,
+            "extern_libs": _extern_libs(),
+            "num_warps": warps,
+        }
+        plan = (
+            plan_key,
+            jit_fn,
+            num_ctas,
+            x_desc,
+            y_desc,
+            scale_desc,
+            n,
+            k_blocks,
+            derived["num_units"],
+            derived["num_m_tiles"],
+            derived["partial_plane"],
+            kwargs,
+        )
+        record["mt_small_tle_plan"] = plan
+    (
+        _,
+        jit_fn,
+        num_ctas,
+        x_desc,
+        y_desc,
+        scale_desc,
+        n,
+        k_blocks,
+        num_units,
+        num_m_tiles,
+        partial_plane,
+        kwargs,
+    ) = plan
+    args = (
+        x_desc,
+        y_desc,
+        scale_desc,
+        act_scale_g,
+        weight_scale,
+        out_g,
+        out_g,
+        tokens,
+        n,
+        k_blocks,
+        act_scale_g.stride(1),
+        act_scale_g.stride(0),
+        act_scale_g.stride(2),
+        weight_scale.stride(0),
+        weight_scale.stride(1),
+        weight_scale.stride(2),
+        out_g.stride(1),
+        out_g.stride(0),
+        out_g.stride(2),
+        num_units,
+        num_m_tiles,
+        partial_plane,
+    )
+    launcher = record.get("mt_small_tle")
+    if launcher is not None:
+        launcher(args, stream)
+    else:
+        _dispatch(
+            jit_fn,
+            (num_ctas,),
+            args,
+            kwargs,
+            record,
+            "mt_small_tle",
+            stream,
+        )
+
+
+def _fast_o_proj_mt(
+    o,
+    positions,
+    cos_sin_cache,
+    weight,
+    weight_scale,
+    num_tokens,
+    n_groups,
+    heads_per_group,
+    o_lora_rank,
+    reduction,
+    dsv,
+    pf,
+    record,
+    stream,
+    device,
+):
+    out = torch.empty(
+        (num_tokens, n_groups, o_lora_rank), dtype=torch.bfloat16, device=device
+    )
+    if (
+        num_tokens == 1
+        and heads_per_group == 8
+        and n_groups <= 8
+        and reduction == 4096
+        and o_lora_rank % 8 == 0
+        and weight.is_contiguous()
+        and weight_scale.is_contiguous()
+    ):
+        dsv._decode_gemv[(o_lora_rank // 8, n_groups)](
+            o,
+            positions,
+            cos_sin_cache,
+            weight,
+            weight_scale,
+            out,
+            o_lora_rank,
+            o.stride(1),
+            cos_sin_cache.stride(0),
+            num_warps=8,
+            num_stages=1,
+        )
+        return out
+
+    quantized, scales = _quantize_group_major_mt(
+        o, positions, cos_sin_cache, n_groups, heads_per_group, dsv, record, stream
+    )
+    wide = (
+        n_groups
+        * max(num_tokens * reduction, o_lora_rank * reduction, num_tokens * o_lora_rank)
+        >= 2**31
+    )
+    contiguous_weight = weight.is_contiguous() and weight_scale.is_contiguous()
+    use_prefill = (
+        not wide
+        and contiguous_weight
+        and num_tokens > 1
+        and (
+            num_tokens >= 192
+            or (num_tokens >= 96 and n_groups >= 16)
+            or num_tokens == 128
+        )
+        and o_lora_rank % 256 == 0
+        and weight.data_ptr() % 16 == 0
+    )
+    if use_prefill:
+        if num_tokens <= 128:
+            _prefill_small_mt(
+                quantized,
+                scales,
+                weight,
+                weight_scale,
+                out,
+                num_tokens,
+                n_groups,
+                pf,
+                record,
+                stream,
+            )
+        else:
+            kernel, grid, args, options = pf.prepare_prefill_bmm(
+                quantized, weight, scales, weight_scale, out
+            )
+            _dispatch(kernel, grid, args, options, record, "mt_prefill", stream)
+    elif (
+        num_tokens <= 16
+        and n_groups <= 8
+        and contiguous_weight
+        and weight.data_ptr() % 16 == 0
+    ):
+        _small_tle_bmm_mt(
+            quantized,
+            scales,
+            weight,
+            weight_scale,
+            out.permute(1, 0, 2),
+            num_tokens,
+            n_groups,
+            record,
+            stream,
+        )
+    else:
+        _plain_bmm_mt(
+            quantized,
+            scales,
+            weight,
+            weight_scale,
+            out.permute(1, 0, 2),
+            num_tokens,
+            n_groups,
+            o_lora_rank,
+            reduction,
+            record,
+            stream,
+        )
+    return out
+
+
 def deep_gemm_fp8_o_proj(
     o,
     positions: torch.Tensor,
@@ -786,6 +1302,29 @@ def deep_gemm_fp8_o_proj(
             )
             return wo_b(empty)
         stream = _current_stream()
+
+        if not prequantized and TensorDescriptor is not None:
+            dsv, pf = _fast_mthreads_modules(target)
+            if dsv is not None:
+                out = _fast_o_proj_mt(
+                    o,
+                    positions,
+                    cos_sin_cache,
+                    weight,
+                    weight_scale,
+                    num_tokens,
+                    n_groups,
+                    heads_per_group,
+                    o_lora_rank,
+                    reduction,
+                    dsv,
+                    pf,
+                    record,
+                    stream,
+                    device,
+                )
+                assert callable(wo_b), "`wo_b` must be a callable linear layer"
+                return wo_b(out.flatten(1))
 
         # Everything the GEMM needs that does not depend on the quant result is
         # prepared before the quant launch: the two kernels are only ~6 us and

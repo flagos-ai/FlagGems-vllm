@@ -280,11 +280,7 @@ def _int32_index_view(tensor):
     return view
 
 
-@torch.library.custom_op(
-    "flaggems_vllm::fused_minimax_m3_qknorm_rope_kv_insert",
-    mutates_args=("qkv", "kv_cache", "index_cache", "q_out", "index_q_out"),
-)
-def _fused_minimax_m3_op(
+def fused_minimax_m3_qknorm_rope_kv_insert(
     qkv: torch.Tensor,
     q_norm_weight: torch.Tensor,
     k_norm_weight: torch.Tensor,
@@ -294,19 +290,20 @@ def _fused_minimax_m3_op(
     num_kv_heads: int,
     rotary_dim: int,
     eps: float,
-    index_q_norm_weight: torch.Tensor | None,
-    index_k_norm_weight: torch.Tensor | None,
-    num_index_heads: int,
-    slot_mapping: torch.Tensor | None,
-    index_slot_mapping: torch.Tensor | None,
-    kv_cache: torch.Tensor | None,
-    index_cache: torch.Tensor | None,
-    block_size: int,
-    q_out: torch.Tensor | None,
-    index_q_out: torch.Tensor | None,
-    kv_cache_dtype: str,
+    index_q_norm_weight: torch.Tensor | None = None,
+    index_k_norm_weight: torch.Tensor | None = None,
+    num_index_heads: int = 0,
+    slot_mapping: torch.Tensor | None = None,
+    index_slot_mapping: torch.Tensor | None = None,
+    kv_cache: torch.Tensor | None = None,
+    index_cache: torch.Tensor | None = None,
+    block_size: int = 0,
+    q_out: torch.Tensor | None = None,
+    index_q_out: torch.Tensor | None = None,
+    kv_cache_dtype: str = "auto",
 ) -> None:
     """Same mutation/gather contract as vLLM's MiniMax M3 fused wrapper."""
+    logger.debug("GEMS_ENFLAME FUSED_MINIMAX_M3_QKNORM_ROPE_KV_INSERT")
     # GCU: torch_gcu remaps device="cuda" to the "gcu" device type.
     if qkv.device.type not in ("cuda", "gcu") or qkv.dtype != torch.bfloat16:
         raise NotImplementedError("M3 cache writer requires CUDA BF16 QKV")
@@ -497,63 +494,7 @@ def _fused_minimax_m3_op(
         )
 
 
-def fused_minimax_m3_qknorm_rope_kv_insert(
-    qkv,
-    q_norm_weight,
-    k_norm_weight,
-    cos_sin_cache,
-    positions,
-    num_heads,
-    num_kv_heads,
-    rotary_dim,
-    eps,
-    index_q_norm_weight=None,
-    index_k_norm_weight=None,
-    num_index_heads=0,
-    slot_mapping=None,
-    index_slot_mapping=None,
-    kv_cache=None,
-    index_cache=None,
-    block_size=0,
-    q_out=None,
-    index_q_out=None,
-    kv_cache_dtype="auto",
-):
-    # Supply all arguments to the internal op. Optional mutable tensors with
-    # schema defaults otherwise hit a PyTorch 2.11 version-counter bug when
-    # trailing None/default arguments are omitted by dispatcher canonicalization.
-    return _fused_minimax_m3_op(
-        qkv,
-        q_norm_weight,
-        k_norm_weight,
-        cos_sin_cache,
-        positions,
-        num_heads,
-        num_kv_heads,
-        rotary_dim,
-        eps,
-        index_q_norm_weight,
-        index_k_norm_weight,
-        num_index_heads,
-        slot_mapping,
-        index_slot_mapping,
-        kv_cache,
-        index_cache,
-        block_size,
-        q_out,
-        index_q_out,
-        kv_cache_dtype,
-    )
-
-
 __all__ = ["fused_minimax_m3_qknorm_rope_kv_insert"]
-
-
-@_fused_minimax_m3_op.register_fake
-def _fake_fused_minimax_m3(*args, **kwargs):
-    # All results are mutations of existing buffers, including optional
-    # gathered Q/index-Q. This keeps the same compile boundary as native.
-    return None
 
 
 # ----------------------------------------------------------------------------

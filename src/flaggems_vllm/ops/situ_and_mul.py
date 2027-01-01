@@ -1,6 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 """BF16 SiTU: FP32 bounded gate/sigmoid and optional bounded up projection."""
+import logging
 import math
 
 import torch
@@ -9,6 +10,8 @@ import triton.language as tl
 
 from flaggems_vllm import runtime
 from flaggems_vllm.utils import tl_extra_shim
+
+logger = logging.getLogger(__name__)
 
 _tanh = tl_extra_shim.tanh
 _exp2 = tl_extra_shim.exp2
@@ -60,6 +63,7 @@ def situ_and_mul(
     has no autotune search or NVIDIA dispatch. ELEMENTS is a non-specialized
     runtime length; width and activation parameters remain compile-time.
     """
+    logger.debug("GEMS SITU_AND_MUL")
     if runtime.device.vendor_name != "metax":
         raise NotImplementedError("This SiTU implementation is qualified on MetaX")
     if input.ndim != 2 or input.shape[1] == 0 or input.shape[1] % 2:

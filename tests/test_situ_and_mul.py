@@ -1,6 +1,8 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 """BF16 SiTU, using the existing capped/non-inferior FP32 reference gate."""
+import inspect
+
 import flag_gems
 import pytest
 import torch
@@ -82,6 +84,7 @@ def test_situ_changing_graph_and_positive_zero():
         situ_and_mul(out, x, 4.0, 25.0)
     for _ in range(3):
         x.normal_()
+        out.fill_(float("nan"))
         graph.replay()
         eager = torch.empty_like(out)
         situ_and_mul(eager, x, 4.0, 25.0)
@@ -89,6 +92,7 @@ def test_situ_changing_graph_and_positive_zero():
             eager.cpu().view(torch.int16), out.cpu().view(torch.int16)
         )
     x.fill_(-0.0)
+    out.fill_(float("nan"))
     graph.replay()
     utils.gems_assert_equal(
         out.cpu().view(torch.int16), torch.zeros_like(out.cpu(), dtype=torch.int16)
@@ -122,9 +126,9 @@ def test_situ_rejects_bool(beta, linear_beta):
 
 @pytest.mark.situ_and_mul
 def test_out_contract_and_runtime_element_count():
-    from flaggems_vllm.ops.situ_and_mul import _situ_and_mul_kernel
-
-    assert 2 not in _situ_and_mul_kernel.constexprs
+    # Inspect specialization metadata only. Invoke the public API below.
+    kernel = inspect.getmodule(situ_and_mul)._situ_and_mul_kernel
+    assert kernel.arg_names.index("ELEMENTS") not in kernel.constexprs
     x = torch.zeros((1, 16), dtype=torch.bfloat16, device="cuda")
     out = torch.empty((1, 8), dtype=x.dtype, device=x.device)
     ptr = out.data_ptr()

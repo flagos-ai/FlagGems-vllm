@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import pytest
+import torch
 
 import flaggems_vllm
 
@@ -32,6 +33,20 @@ except ImportError:
     TE_AVAILABLE = False
     TE_OP = None
     GEMS_OP = None
+
+
+def _torch_dreglu_backward(grad_output, input_tensor, quantizer=None):
+    x1, x2 = input_tensor.chunk(2, dim=-1)
+    grad_x1 = grad_output * (x1 > 0).to(x1.dtype) * x2
+    grad_x2 = grad_output * torch.relu(x1)
+    return torch.cat((grad_x1, grad_x2), dim=-1)
+
+
+if flaggems_vllm.vendor_name == "enflame" and not TE_AVAILABLE:
+    # TransformerEngine is absent on GCU; fall back to the eager torch reference.
+    TE_OP = _torch_dreglu_backward
+    TE_AVAILABLE = True
+    GEMS_OP = getattr(flaggems_vllm, "dreglu", None)
 
 
 @pytest.mark.dreglu

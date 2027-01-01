@@ -49,6 +49,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.runtime import device as _runtime_device
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import libentry
 
@@ -221,13 +222,7 @@ def _recurrent_kda_kernel(
                 beta = tl.load(bp).to(tl.float32)
             delta = (value - tl.sum(acc * k, 0)) * beta
             acc += delta * k
-            output = tl.sum(acc * q, 0)
             token = batch * T + t
-            tl.store(
-                Out + ((token * H + h) * V + rv) + lane,
-                tl.where(valid, output + zero, zero),
-                rvm,
-            )
             if INPLACE:
                 dest, store = slot, valid
                 if TABLE:
@@ -241,12 +236,32 @@ def _recurrent_kda_kernel(
                     acc,
                     rkm & rv_in & store,
                 )
+                if BK >= 128:
+                    # GCU: the BK >= 128 loop carry is miscompiled when two
+                    # stores consume it, so reload the stored row.
+                    acc = tl.load(
+                        Final + (dest * SS[0] + h * SS[1] + rv * SS[2]) + rk * SS[3],
+                        rkm & rv_in & store,
+                        acc,
+                    )
             else:
                 tl.store(
                     Final + ((token * H + h) * V + rv) * K + rk,
                     tl.where(valid, acc, 0.0),
                     rkm & rv_in,
                 )
+                if BK >= 128:
+                    acc = tl.load(
+                        Final + ((token * H + h) * V + rv) * K + rk,
+                        rkm & rv_in,
+                        acc,
+                    )
+            output = tl.sum(acc * q, 0)
+            tl.store(
+                Out + ((token * H + h) * V + rv) + lane,
+                tl.where(valid, output + zero, zero),
+                rvm,
+            )
     tl.store(
         Out + ((batch * T + start) * H + h) * V + o_v,
         b_o.to(Out.dtype.element_ty),
@@ -576,7 +591,17 @@ def _install_vllm_kda_overlay():
 
 
 # Patch vLLM's kda module now if it was imported before this package.
-# _install_vllm_kda_overlay()  # DISABLED 2026-11-09: private GCUIR shim regressed; see commit b333be6
+# _install_vllm_kda_overlay()  # DISABLED 2026-11-09: private GCUIR shim regressed in testing, see commit b333be6
+
+
+if _runtime_device.vendor_name == "enflame":
+    # Tests and benchmarks import this op through flaggems_vllm.ops.FLA when
+    # the vendor FLA package path is absent, so alias the generic name.
+    import flaggems_vllm.ops as _generic_ops_pkg
+    import flaggems_vllm.ops.FLA as _generic_fla_pkg
+
+    _generic_ops_pkg.fused_recurrent_kda = fused_recurrent_kda
+    _generic_fla_pkg.fused_recurrent_kda = fused_recurrent_kda
 
 
 __all__ = ["fused_recurrent_kda"]

@@ -107,6 +107,8 @@ print(topk_weights.shape, topk_ids.shape)
 
 ## 文档指引
 
+各硬件平台的算子性能数据见仓库根目录的[`FlagGems-vllm-performance.md`](./FlagGems-vllm-performance.md)（英文）。
+
 更多详细内容与操作指引已整理至 [docs](docs/) 目录：
 
 - 📖 **起步与安装**: [安装指南](docs/content/zh-cn/getting-started/install.md)
