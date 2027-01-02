@@ -167,6 +167,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.kda_gate_cumsum_triton import (
 from flaggems_vllm.runtime.backend._hygon.ops.kpool_state_compress import (
     kpool_state_compress,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.kv_rmsnorm_rope_cache import (
+    kv_rmsnorm_rope_cache,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.lightning_attention import (
     lightning_attention,
 )
@@ -334,6 +337,7 @@ __all__ = [
     "int8_einsum",
     "kda_gate_cumsum_triton",
     "kpool_state_compress",
+    "kv_rmsnorm_rope_cache",
     "lightning_attention",
     "lightning_indexer",
     "linear_decode_forward",

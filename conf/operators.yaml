@@ -2432,18 +2432,13 @@ ops:
   stages:
   - alpha: '0.3'
 - id: kv_rmsnorm_rope_cache
-  description: 'Fused KV RMSNorm + RoPE + paged-KV cache writeback: splits a fused
-    KV
-
-    projection, applies RMSNorm to the RMS half and rotary position
-
-    embedding to the RoPE half, and scatters both into the paged k/ckv
-
-    caches through the per-token slot index.
-
+  description: 'Fused KV RMSNorm + RoPE + paged-KV cache writeback for Ascend and
+    Hygon backends: splits a fused KV projection, applies RMSNorm to the RMS part
+    and interleaved RoPE to the RoPE part, and scatters both into paged k_cache /
+    ckv_cache via per-token int64 slot index.
     '
   for:
-  - None
+  - npu_kv_rmsnorm_rope_cache
   labels:
   - fused
   - TLE
