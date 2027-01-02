@@ -1,6 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 import inspect
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -417,9 +418,19 @@ def test_perf_native_minimax_m3_cache():
         na[0].copy_(src)
         native_op(*na)
 
-    _benchmark(
+    bench = _benchmark(
         NativeCacheWorkload, run_native, _run_cache_candidate, native_op=native_op
-    ).run()
+    )
+    # Enter before the lazy input iterator allocates weights and mutable caches.
+    # Wrapping only the timed calls would leave ordinary tensors on the in-place
+    # dispatch path. Keep reset, validation and timing symmetric for both ops.
+    use_inference = not Config.query and flaggems_vllm.vendor_name in (
+        "hygon",
+        "thead",
+        "nvidia",
+    )
+    with torch.inference_mode() if use_inference else nullcontext():
+        bench.run()
 
 
 class MthreadsComponentsWorkload(NativeCacheWorkload):
