@@ -14,6 +14,7 @@ import triton.language as tl
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.fp8_storage import encode_e4m3fn
 from flaggems_vllm.runtime import torch_device_fn
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
 from flaggems_vllm.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -351,7 +352,7 @@ def _prefill_kernel(
 # A tuning trial would write mapped slots repeatedly, and rotate Q on every
 # replay. Select the measured launch configuration once, including cold calls.
 _fixed_kernel = libentry()(_prefill_kernel)
-_launch_options = {}
+_launch_options = DISABLE_AUTO_BLOCKIFY
 if runtime.device.vendor_name == "nvidia":
     (_config,) = runtime.get_tuned_config("fused_kimi_k3_mla_key_concat_ds_mla_insert")
     _launch_options = {"num_warps": _config.num_warps, "num_stages": _config.num_stages}

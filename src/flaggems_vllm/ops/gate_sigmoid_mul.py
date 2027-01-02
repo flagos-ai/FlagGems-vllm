@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
 from flaggems_vllm.utils import libentry, libtuner
 
 logger = logging.getLogger(__name__)
@@ -161,6 +162,7 @@ def gate_sigmoid_mul(attn_out: torch.Tensor, gate: torch.Tensor) -> torch.Tensor
                 block_size,
                 num_warps=4,
                 num_stages=1,
+                **DISABLE_AUTO_BLOCKIFY,
             )
             return output
         if _IS_ASCEND and flat:

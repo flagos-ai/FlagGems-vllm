@@ -38,6 +38,7 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.ops.data_movement import contiguous_copy
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
 from flaggems_vllm.runtime.backend._ascend.tensorview import (
     HAS_TENSORVIEW,
     next_pow2,
@@ -214,6 +215,7 @@ def _pack_seq_generic(
         LAST_CORE_ROWS=last_core,
         GRID_T=grid_t,
         GRID_D=grid_d,
+        **DISABLE_AUTO_BLOCKIFY,
     )
     return out
 
@@ -480,6 +482,7 @@ if HAS_TENSORVIEW:
                 PAD_VALUE=pad_constexpr,
                 BLOCK_T=tile_t,
                 BLOCK_D=tile_d,
+                **DISABLE_AUTO_BLOCKIFY,
             )
             _pack_seq_tv_bytes_kernel[(programs,)](
                 x,
@@ -495,6 +498,7 @@ if HAS_TENSORVIEW:
                 PER_CORE_TILES=per_core,
                 LAST_CORE_TILES=last_core,
                 SERIAL_PREFIX=serial_prefix,
+                **DISABLE_AUTO_BLOCKIFY,
             )
             return out
         _pack_seq_tv_kernel[(programs,)](
@@ -512,6 +516,7 @@ if HAS_TENSORVIEW:
             PER_CORE_TILES=per_core,
             LAST_CORE_TILES=last_core,
             SERIAL_PREFIX=serial_prefix,
+            **DISABLE_AUTO_BLOCKIFY,
         )
         return out
 

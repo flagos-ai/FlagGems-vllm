@@ -22,6 +22,7 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
 from flaggems_vllm.utils import libentry, libtuner
 
 logger = logging.getLogger(__name__)
@@ -254,7 +255,7 @@ _packed_plans = {}
 
 def _launch(entry, args, grid, key):
     if key is None:
-        entry[grid](*args)
+        entry[grid](*args, **DISABLE_AUTO_BLOCKIFY)
         return
     # LibEntry's generic argument key retains a tuple of tensor objects.
     # Cache only the selected tile and grid here. Every launch still passes
@@ -292,7 +293,9 @@ def _project(inputs, weights, output, grouped, scale, geometry, invariant):
         output.zero_()
     else:
         size = slices * tokens * rank
-        _zero_kernel[lambda meta: (triton.cdiv(size, meta["BLOCK"]),)](output, size)
+        _zero_kernel[lambda meta: (triton.cdiv(size, meta["BLOCK"]),)](
+            output, size, **DISABLE_AUTO_BLOCKIFY
+        )
     if not active or not slots:
         return
 
@@ -354,7 +357,12 @@ def _project(inputs, weights, output, grouped, scale, geometry, invariant):
             # Do not vary the MMA tile with T. Each token must retain exactly
             # the same K partition and reduction order when regrouped.
             options = dict(
-                BLOCK_M=16, BLOCK_R=16, BLOCK_K=64, num_warps=4, num_stages=1
+                BLOCK_M=16,
+                BLOCK_R=16,
+                BLOCK_K=64,
+                num_warps=4,
+                num_stages=1,
+                **DISABLE_AUTO_BLOCKIFY,
             )
             _grouped_kernel[group_grid(options)](*args, PACKED=packed, **options)
         else:

@@ -11,6 +11,7 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
 from flaggems_vllm.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -155,7 +156,15 @@ def _launch_grouped_gemma_rmsnorm(x, weight, output, eps, groups):
     # A wide isolated reduction can stay in the unified buffer in one pass.
     if n * groups == 1 and _BLOCK_SIZE < group_dim <= 2 * _BLOCK_SIZE:
         _single_group_kernel[(1,)](
-            x, weight, output, eps, group_dim, block, num_warps=4, num_stages=1
+            x,
+            weight,
+            output,
+            eps,
+            group_dim,
+            block,
+            num_warps=4,
+            num_stages=1,
+            **DISABLE_AUTO_BLOCKIFY,
         )
         return
 
@@ -185,6 +194,7 @@ def _launch_grouped_gemma_rmsnorm(x, weight, output, eps, groups):
                 rows,
                 num_warps=4,
                 num_stages=1,
+                **DISABLE_AUTO_BLOCKIFY,
             )
             return
 
@@ -208,6 +218,7 @@ def _launch_grouped_gemma_rmsnorm(x, weight, output, eps, groups):
         WEIGHT_ALIGNMENT=min(16, group_dim & -group_dim),
         num_warps=4,
         num_stages=1,
+        **DISABLE_AUTO_BLOCKIFY,
     )
 
 

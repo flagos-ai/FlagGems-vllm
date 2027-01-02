@@ -14,6 +14,7 @@ import triton.language as tl
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.fp8_storage import encode_e4m3fn
 from flaggems_vllm.runtime import torch_device_fn
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
 from flaggems_vllm.utils import libentry, libtuner
 
 logger = logging.getLogger(__name__)
@@ -715,7 +716,7 @@ def _launch_decode(tensors, pointers, metadata):
     for base in range(0, total, limit):
         programs = min(total - base, limit)
         scalars = (*metadata, head_tile, base)
-        kernel, _ = launch[(programs,)](*pointers, *scalars)
+        kernel, _ = launch[(programs,)](*pointers, *scalars, **DISABLE_AUTO_BLOCKIFY)
         if _tensor_guards and total <= limit:
             _remember_launch(kernel, programs, tensors, scalars, cache_block_size, rope)
 

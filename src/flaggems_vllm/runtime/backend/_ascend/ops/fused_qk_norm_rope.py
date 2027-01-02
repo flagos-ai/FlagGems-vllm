@@ -34,7 +34,6 @@ The public signature is identical to the generic function.
 """
 
 import logging
-import os
 from typing import NamedTuple, Optional
 
 import torch
@@ -42,16 +41,17 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.runtime import torch_device_fn
+from flaggems_vllm.runtime.backend._ascend import (
+    DISABLE_AUTO_BLOCKIFY,
+    is_auto_blockify_env_enabled,
+)
 from flaggems_vllm.utils import tunables
 
 logger = logging.getLogger(__name__)
 
-
-# Reused scratch buffers for the Ascend + TRITON_ALL_BLOCKS_PARALLEL=1 path.
-# The buffer only ever backs one launch at a time (same stream, launch then
-# copy back), so reusing it avoids paying an allocation + first-touch page
-# fault on every call.  Keyed by (shape, dtype, device index); a differently
-# shaped call gets its own buffer.
+# Reused scratch buffers for the fallback path when per-kernel
+# ``enable_auto_blockify=False`` is unavailable and TRITON_ALL_BLOCKS_PARALLEL
+# is active at runtime. Keyed by (shape, dtype, device index).
 _SCRATCH_CACHE = {}
 
 
@@ -522,6 +522,7 @@ def _launch_paired(
             STRIDE_ALIGN=plan.stride_align,
             num_warps=plan.num_warps,
             num_stages=plan.num_stages,
+            **DISABLE_AUTO_BLOCKIFY,
         )
 
 
@@ -560,6 +561,7 @@ def _launch_generic(
             STRIDE_ALIGN=plan.stride_align,
             num_warps=plan.num_warps,
             num_stages=plan.num_stages,
+            **DISABLE_AUTO_BLOCKIFY,
         )
 
 
@@ -576,36 +578,19 @@ def _launch(
 ) -> None:
     """Launch the portable path: NeoX paired kernel, else the generic kernel.
 
-    Ascend / TRITON_ALL_BLOCKS_PARALLEL note
-    ----------------------------------------
-    ``flag_gems`` exports ``TRITON_ALL_BLOCKS_PARALLEL=1`` when it is imported
-    (``flag_gems.runtime.backend._ascend.ops.sparse_attention``), and the
-    production ``vllm-plugin-fl`` path always imports it, so Ascend runs keep
-    that variable set.  Under it, an in-place kernel that reads and writes the
-    same buffer across a large grid (96+ programs) leaves token 0's q rows
-    unwritten on Ascend -- deterministically, and ``tl.debug_barrier()`` does
-    not help; writing to a separate output buffer does.  We therefore launch
-    the NeoX kernel into a scratch buffer on Ascend and copy back only the
-    q/k region.  The gate is deliberately narrow (npu + the variable set):
-    NVIDIA/MUSA/Hygon are correct in-place, and this module must not change
-    global env state.  Cost: one ``empty_like(qkv)`` allocation and a q/k-sized
-    copy per call, Ascend + ABP=1 only.
+    When per-kernel ``enable_auto_blockify=False`` is supported on Ascend,
+    in-place updates remain safe without scratch-copy overhead. If per-kernel
+    opt-out is unavailable while ``TRITON_ALL_BLOCKS_PARALLEL`` is active at
+    runtime, fall back to a reusable scratch buffer and copy back only q/k so
+    token 0's q rows are not left unwritten.
     """
     needs_scratch = (
         qkv.device.type == "npu"
-        and os.environ.get("TRITON_ALL_BLOCKS_PARALLEL", "0") == "1"
-    )
-    logger.debug(
-        "fused_qk_norm_rope: device=%s abp=%r scratch=%s",
-        qkv.device.type,
-        os.environ.get("TRITON_ALL_BLOCKS_PARALLEL"),
-        needs_scratch,
+        and not DISABLE_AUTO_BLOCKIFY
+        and is_auto_blockify_env_enabled()
     )
     scratch = None
     if needs_scratch and plan.is_neox and plan.rotary_dim > 0:
-        # Reused buffer: the kernel writes every q/k element it loads (masks
-        # only trim rows beyond nq+nk), and only that region is copied back,
-        # so stale bytes from a previous call cannot reach the result.
         scratch = _scratch_for(qkv)
     if plan.is_neox and plan.rotary_dim > 0:
         _launch_paired(
@@ -622,8 +607,6 @@ def _launch(
             out_qkv=scratch,
         )
         if scratch is not None:
-            # v is not written by this kernel; copying the whole qkv would
-            # publish uninitialised rows.
             qkv[:, : (num_heads_q + num_heads_k) * head_dim].copy_(
                 scratch[:, : (num_heads_q + num_heads_k) * head_dim]
             )
@@ -764,6 +747,7 @@ def fused_qk_norm_rope(
     Same contract as the portable ``fused_qk_norm_rope``; only the interleaved
     (GPT-J) route differs -- see the module docstring.
     """
+    logger.debug("GEMS_ASCEND FUSED_QK_NORM_ROPE")
     plan = _validate_and_plan(
         qkv,
         num_heads_q,
@@ -785,28 +769,13 @@ def fused_qk_norm_rope(
         and plan.rotary_dim > 0
         and (plan.half_rotary & (plan.half_rotary - 1)) == 0
     ):
-        import os as _os
-
-        # Ascend + TRITON_ALL_BLOCKS_PARALLEL=1 miscompiles an in-place kernel
-        # that reads and writes one buffer across a large grid: token 0's q
-        # rows stay unwritten, deterministically.  tl.debug_barrier() does not
-        # help; a separate output buffer does.  flag_gems exports that variable
-        # on import, so production Ascend runs always have it.  Write through a
-        # scratch buffer and copy back only q/k -- v is not written here, so a
-        # whole-tensor copy would publish uninitialised rows.  Cost: one
-        # empty_like(qkv) + a q/k-sized copy, npu + ABP=1 only.
+        # Fall back to a reusable scratch buffer if per-kernel opt-out is
+        # unavailable while TRITON_ALL_BLOCKS_PARALLEL is active at runtime.
         needs_scratch = (
             qkv.device.type == "npu"
-            and _os.environ.get("TRITON_ALL_BLOCKS_PARALLEL", "0") == "1"
+            and not DISABLE_AUTO_BLOCKIFY
+            and is_auto_blockify_env_enabled()
         )
-        logger.debug(
-            "fused_qk_norm_rope(intl): device=%s abp=%r scratch=%s",
-            qkv.device.type,
-            _os.environ.get("TRITON_ALL_BLOCKS_PARALLEL"),
-            needs_scratch,
-        )
-        # Reused buffer; only the q/k region is copied back, and the kernel
-        # writes that whole region (masks trim rows beyond nq+nk).
         scratch = _scratch_for(qkv) if needs_scratch else None
         _launch_paired(
             plan,

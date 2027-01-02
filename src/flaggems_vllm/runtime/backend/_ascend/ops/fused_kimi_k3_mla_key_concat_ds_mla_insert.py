@@ -20,6 +20,7 @@ from flaggems_vllm.ops.fused_kimi_k3_mla_key_concat_ds_mla_insert import (
     _prefill,
     _prefill_kernel,
 )
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
 from flaggems_vllm.runtime.backend._ascend.device import get_device_core_counts
 from flaggems_vllm.utils import libentry
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
@@ -465,7 +466,7 @@ class _PackedPrefill:
             or heads * max(q.stride(1), self.tensors[1].stride(1)) >= 2**31
             or not all(_word_aligned(self.tensors[i]) for i in (0, 1, 2, 4, 5))
         ):
-            return default, {}
+            return default, dict(DISABLE_AUTO_BLOCKIFY)
         # Use complete tiles. A larger tile reuses one phase lookup
         # across more heads. Limit the tile to 32 queries plus a key
         # to bound local storage for the software FMA. Keep whole
@@ -479,7 +480,7 @@ class _PackedPrefill:
         # The generic dispatcher counts one extra cache task per token and
         # splits large grids. Leave split launches to the original kernel.
         if work + tokens > 65535:
-            return default, {}
+            return default, dict(DISABLE_AUTO_BLOCKIFY)
         # Batch adjacent tokens only when the projection rows can
         # be traversed as one longer sequence of heads.
         nope = self.tensors[1]
@@ -501,6 +502,7 @@ class _PackedPrefill:
             "enable_fp_fusion": False,
             "num_stages": 1,
             "multibuffer": False,
+            **DISABLE_AUTO_BLOCKIFY,
         }
 
     def __getitem__(self, grid):

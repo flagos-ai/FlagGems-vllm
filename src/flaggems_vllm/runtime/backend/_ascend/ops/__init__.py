@@ -301,6 +301,10 @@ from flaggems_vllm.runtime.backend._ascend.ops.scatter_kda_state import (
 from flaggems_vllm.runtime.backend._ascend.ops.select_candidate_blocks_cooperative import (
     select_candidate_blocks_cooperative,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.silu_and_mul import (
+    silu_and_mul,
+    silu_and_mul_out,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.silu_and_mul_quant import (
     silu_and_mul_quant,
     silu_and_mul_quant_out,
@@ -496,6 +500,8 @@ __all__ = [
     "scatter_conv_state",
     "scatter_kda_state",
     "select_candidate_blocks_cooperative",
+    "silu_and_mul",
+    "silu_and_mul_out",
     "silu_and_mul_quant",
     "silu_and_mul_quant_out",
     "silu_and_mul_with_clamp",

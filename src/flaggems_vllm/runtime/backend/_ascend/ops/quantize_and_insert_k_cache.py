@@ -2,18 +2,26 @@
 # Copyright 2026 FlagOS Contributors
 """DeepSeek V4 K-cache insertion with OCP E4M3 byte encoding on Ascend."""
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401 - register torch.npu before stream handling
 import triton
 import triton.language as tl
 
 from flaggems_vllm.ops.quantize_and_insert_k_cache import _storage_may_alias
+from flaggems_vllm.runtime.backend._ascend import (
+    DISABLE_AUTO_BLOCKIFY,
+    disable_all_blocks_parallel_env,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert import (
     _ue8m0_scale,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.per_token_group_quant_fp8 import (
     _f32_to_fp8_e4m3fn,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -94,7 +102,8 @@ def _launch(kernel, k, cache, slots, n, block):
     stride = cache.stride(0)
     grid = (min(n, 32), 1, 1)
     if triton.__version__ != "3.5.1":
-        kernel[grid](k, cache, slots, n, block, stride)
+        with disable_all_blocks_parallel_env():
+            kernel[grid](k, cache, slots, n, block, stride, **DISABLE_AUTO_BLOCKIFY)
         return
     device = k.device
     addresses = (k.data_ptr(), cache.data_ptr(), slots.data_ptr())
@@ -110,7 +119,10 @@ def _launch(kernel, k, cache, slots, n, block):
     )
     entry = _launchers.get(key)
     if entry is None:
-        compiled = kernel[grid](k, cache, slots, n, block, stride)
+        with disable_all_blocks_parallel_env():
+            compiled = kernel[grid](
+                k, cache, slots, n, block, stride, **DISABLE_AUTO_BLOCKIFY
+            )
         if compiled is not None:
             if len(_launchers) >= 256:
                 _launchers.clear()
@@ -141,6 +153,7 @@ def _launch(kernel, k, cache, slots, n, block):
 def quantize_and_insert_k_cache(
     k, k_cache, slot_mapping, block_size=64, is_ue8m0=True, use_fnuz=False
 ):
+    logger.debug("GEMS_ASCEND QUANTIZE_AND_INSERT_K_CACHE")
     assert (
         k.dim() == 2 and k.shape[1] == 512
     ), f"K must be [num_tokens, 512], got {k.shape}"
@@ -174,9 +187,10 @@ def quantize_and_insert_k_cache(
         and not _storage_may_alias(k, k_cache)
         and not _storage_may_alias(slot_mapping, k_cache)
     ):
-        _insert_decode[(n,)](
-            k, k_cache, slot_mapping, block_size, stride, enable_auto_blockify=False
-        )
+        with disable_all_blocks_parallel_env():
+            _insert_decode[(n,)](
+                k, k_cache, slot_mapping, block_size, stride, **DISABLE_AUTO_BLOCKIFY
+            )
         return
     kernel = _insert
     if n >= 64 and not (

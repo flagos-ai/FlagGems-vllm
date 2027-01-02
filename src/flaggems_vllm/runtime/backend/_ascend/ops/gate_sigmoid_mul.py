@@ -13,6 +13,7 @@ from flaggems_vllm.ops.gate_sigmoid_mul import _SUPPORTED_DTYPES
 from flaggems_vllm.ops.gate_sigmoid_mul import (
     gate_sigmoid_mul as _generic_gate_sigmoid_mul,
 )
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
 from flaggems_vllm.runtime.backend._ascend.device import get_device_core_counts
 
 logger = logging.getLogger(__name__)
@@ -99,5 +100,6 @@ def gate_sigmoid_mul(attn_out: torch.Tensor, gate: torch.Tensor) -> torch.Tensor
             column_gate,
             width // per_row,
             num_stages=1,
+            **DISABLE_AUTO_BLOCKIFY,
         )
     return output

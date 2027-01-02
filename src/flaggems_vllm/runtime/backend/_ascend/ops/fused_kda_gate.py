@@ -21,6 +21,7 @@ import triton.language as tl
 
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.fused_kda_gate import _normalize_gate_args
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
 
 logger = logging.getLogger(__name__)
 
@@ -224,6 +225,7 @@ def fused_kda_gate(
                 BT=4,
                 STEPS=steps,
                 multibuffer=False,
+                **DISABLE_AUTO_BLOCKIFY,
             )
             return output
         aligned_head = head_k_dim <= 256 and head_k_dim % 16 == 0
@@ -247,7 +249,16 @@ def fused_kda_gate(
         )
         grid = (blocks,)
         _fused_kda_gate_ascend_kernel[grid](
-            g, A, g_bias, output, *constants, BT=bt, BH=bh, BD=bd, BLOCK=block
+            g,
+            A,
+            g_bias,
+            output,
+            *constants,
+            BT=bt,
+            BH=bh,
+            BD=bd,
+            BLOCK=block,
+            **DISABLE_AUTO_BLOCKIFY,
         )
     return output
 

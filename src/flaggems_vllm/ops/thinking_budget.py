@@ -3,6 +3,7 @@
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
 """Thinking-budget filtering aligned with vLLM Model Runner V2."""
 
+import logging
 from functools import lru_cache
 
 import torch
@@ -10,7 +11,10 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
 from flaggems_vllm.utils import libentry, libtuner
+
+logger = logging.getLogger(__name__)
 
 tle_api = None
 tle = None
@@ -438,6 +442,7 @@ def apply_thinking_budget(
     reasoning_end_token_ids: torch.Tensor,
 ) -> None:
     """Update committed marker caches and force the next reasoning-end token."""
+    logger.debug("GEMS APPLY_THINKING_BUDGET")
     if logits.device.type == "cpu":
         raise NotImplementedError("apply_thinking_budget requires an accelerator")
     if logits.stride(1) != 1 or all_token_ids.stride(1) != 1:
@@ -452,6 +457,8 @@ def apply_thinking_budget(
     if runtime.device.vendor_name != "nvidia":
         cache_options.update(WARPS=4, ELEMENTS=1, num_warps=4, num_stages=1)
         thinking_options.update(num_warps=4, num_stages=1)
+    cache_options.update(DISABLE_AUTO_BLOCKIFY)
+    thinking_options.update(DISABLE_AUTO_BLOCKIFY)
     with runtime.torch_device_fn.device(logits.device):
         # vLLM's common no-draft path reuses idx_mapping directly. Identity
         # plus matching row counts preserves the one-CTA-per-request contract.

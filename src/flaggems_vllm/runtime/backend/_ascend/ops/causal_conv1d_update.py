@@ -1,8 +1,14 @@
 # Copyright 2026- Xcoresigma Technology Co., Ltd
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
+
+logger = logging.getLogger(__name__)
 
 # Ascend-native slice extraction. It ships with the triton-ascend backend in
 # stock Triton, unlike the equivalent ``tle.dsa.extract_slice``, which needs a
@@ -449,6 +455,7 @@ def causal_conv1d_update(
             indices 0 and 3
     out: (batch, dim) or (batch, dim, seqlen) or (num_tokens, dim), same shape as `x`
     """
+    logger.debug("GEMS_ASCEND CAUSAL_CONV1D_UPDATE")
     if validate_data:
         assert pad_slot_id is not None
         assert x.stride(1) == 1
@@ -584,6 +591,7 @@ def causal_conv1d_update(
         BLOCK_N=block_n,
         B_TILE=b_tile,
         T_CHUNK=t_chunk,
+        **DISABLE_AUTO_BLOCKIFY,
     )
 
     if unsqueeze:

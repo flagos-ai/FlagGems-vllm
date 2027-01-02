@@ -14,6 +14,7 @@
 
 """Paged QSA selection for Ascend: BF16/INT8 scores, group indices."""
 
+import logging
 import os
 import threading
 import warnings
@@ -25,6 +26,7 @@ import triton
 import triton.language as tl
 import triton.language.extra.cann.libdevice as libdevice
 
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
 from flaggems_vllm.runtime.backend._ascend.ops.persistent_topk import persistent_topk
 from flaggems_vllm.runtime.backend._ascend.ops.top_k_per_row_prefill import (
     _PROPS_BUDGET,
@@ -39,6 +41,8 @@ from flaggems_vllm.runtime.backend._ascend.ops.top_k_per_row_prefill import (
     _top_k_per_row_prefill as _tle_top_k_with_ranges,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.top_k_per_row_prefill import segsort_plan
+
+logger = logging.getLogger(__name__)
 
 _FILL_BLOCK = 1024
 # Ascend caps coreDim at 65535; row-parallel launches must cap their grid and
@@ -649,6 +653,7 @@ def _build_owners(q, table, starts):
         table.shape[0],
         128,
         num_warps=4,
+        **DISABLE_AUTO_BLOCKIFY,
     )
     return owners
 
@@ -1164,6 +1169,7 @@ def _score(
             STAGES=_PACKED_STAGES if q.dtype == torch.int8 else _SCORE_STAGES,
             UNROLL=_PACKED_UNROLL if q.dtype == torch.int8 else _SCORE_UNROLL,
             num_warps=_SCORE_NUM_WARPS,
+            **DISABLE_AUTO_BLOCKIFY,
         )
         return output
     # Row-parallel grid plus a split of the page loop when rows < programs.
@@ -1204,6 +1210,7 @@ def _score(
         UNROLL=(_ROW_UNROLL_WIDE if with_scale and width >= 8192 else _SCORE_UNROLL),
         IDENTITY_OWNERS=identity_owners,
         num_warps=_SCORE_NUM_WARPS,
+        **DISABLE_AUTO_BLOCKIFY,
     )
     return output
 
@@ -1246,6 +1253,7 @@ def qsa_select_paged_prefill(
     and the indices are written directly.
     """
     global _DECODE_OP, _DECODE_IMPORT_TRIED, _QSA_REUSE_DECODE
+    logger.debug("GEMS_ASCEND QSA_SELECT_PAGED_PREFILL")
     for name, value in (
         ("token_topk", token_topk),
         ("compress_ratio", compress_ratio),
@@ -1341,7 +1349,12 @@ def qsa_select_paged_prefill(
         # Select-all: every visible column fits, so the scores cannot affect
         # the result.  Same fast path as decode; one tiny kernel, no score/TopK.
         _fill_visible_indices[(min(rows, _MAX_KERNEL_GRID),)](
-            visible_blocks, block_indices, rows, k, _FILL_BLOCK
+            visible_blocks,
+            block_indices,
+            rows,
+            k,
+            _FILL_BLOCK,
+            **DISABLE_AUTO_BLOCKIFY,
         )
         return
     # One chunk unless the FP32 logits would exceed the workspace budget; the

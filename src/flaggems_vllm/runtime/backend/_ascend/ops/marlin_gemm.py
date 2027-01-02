@@ -42,7 +42,6 @@ Ascend 910B4 (Da Vinci architecture: 20 Cube / 40 Vector cores, 192 KB UB,
 """
 
 import logging
-import os
 import threading
 from typing import Optional
 
@@ -51,6 +50,10 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
+from flaggems_vllm.runtime.backend._ascend import (
+    DISABLE_AUTO_BLOCKIFY,
+    disable_all_blocks_parallel_env,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -87,14 +90,6 @@ _DEQ_SCRATCH: dict[tuple[int, int, torch.dtype], tuple[torch.Tensor, torch.Tenso
 _PARTIAL_SCRATCH: dict[tuple[int, int], torch.Tensor] = {}
 _LAUNCH_CACHE: dict[tuple, tuple] = {}
 _LAUNCH_CACHE_LOCK = threading.Lock()
-
-
-def _disable_all_blocks_parallel() -> None:
-    """Clear ``TRITON_ALL_BLOCKS_PARALLEL`` before compiling Ascend kernels."""
-    os.environ.pop("TRITON_ALL_BLOCKS_PARALLEL", None)
-
-
-_disable_all_blocks_parallel()
 
 
 def _current_device_and_stream(device: torch.device) -> tuple[int, int]:
@@ -1058,10 +1053,17 @@ def _marlin_gemm(
             runner, tail = cached
             runner(a, b_q_weight, b_scales, bias_ptr, zp_ptr, out_ptr, *tail)
         else:
-            _disable_all_blocks_parallel()
-            compiled = _marlin_gemm_group128_gemv_tle[gemv_grid](
-                a, b_q_weight, b_scales, bias_ptr, zp_ptr, out_ptr, *gemv_tail
-            )
+            with disable_all_blocks_parallel_env():
+                compiled = _marlin_gemm_group128_gemv_tle[gemv_grid](
+                    a,
+                    b_q_weight,
+                    b_scales,
+                    bias_ptr,
+                    zp_ptr,
+                    out_ptr,
+                    *gemv_tail,
+                    **DISABLE_AUTO_BLOCKIFY,
+                )
             try:
                 _store_launch_cache(cache_key, (compiled[gemv_grid], gemv_tail))
             except Exception:
@@ -1088,10 +1090,14 @@ def _marlin_gemm(
                 runner, tail = red_cached
                 runner(out_ptr, bias_ptr, c, *tail)
             else:
-                _disable_all_blocks_parallel()
-                compiled = _marlin_gemm_gemv_reduce_kernel[red_grid](
-                    out_ptr, bias_ptr, c, *red_tail
-                )
+                with disable_all_blocks_parallel_env():
+                    compiled = _marlin_gemm_gemv_reduce_kernel[red_grid](
+                        out_ptr,
+                        bias_ptr,
+                        c,
+                        *red_tail,
+                        **DISABLE_AUTO_BLOCKIFY,
+                    )
                 try:
                     _store_launch_cache(red_key, (compiled[red_grid], red_tail))
                 except Exception:
@@ -1166,22 +1172,23 @@ def _marlin_gemm(
                 *const_tail,
             )
         else:
-            _disable_all_blocks_parallel()
             const_tail = vec_tail[3:]
-            compiled = _marlin_gemm_dequant_pack_a_tle[vec_grid](
-                a,
-                a_perm,
-                b_q_weight,
-                b_scales,
-                zp_ptr,
-                perm_ptr,
-                b_deq,
-                size_m,
-                size_n,
-                size_k,
-                stride_am,
-                *const_tail,
-            )
+            with disable_all_blocks_parallel_env():
+                compiled = _marlin_gemm_dequant_pack_a_tle[vec_grid](
+                    a,
+                    a_perm,
+                    b_q_weight,
+                    b_scales,
+                    zp_ptr,
+                    perm_ptr,
+                    b_deq,
+                    size_m,
+                    size_n,
+                    size_k,
+                    stride_am,
+                    *const_tail,
+                    **DISABLE_AUTO_BLOCKIFY,
+                )
             try:
                 _store_launch_cache(vec_key, (compiled[vec_grid], const_tail))
             except Exception:
@@ -1214,10 +1221,18 @@ def _marlin_gemm(
             runner, const_tail = cube_cached
             runner(a_perm, b_deq, bias_ptr, c, size_m, size_n, size_k, *const_tail)
         else:
-            _disable_all_blocks_parallel()
-            compiled = _marlin_gemm_cube_tle[cube_grid](
-                a_perm, b_deq, bias_ptr, c, size_m, size_n, size_k, *cube_const
-            )
+            with disable_all_blocks_parallel_env():
+                compiled = _marlin_gemm_cube_tle[cube_grid](
+                    a_perm,
+                    b_deq,
+                    bias_ptr,
+                    c,
+                    size_m,
+                    size_n,
+                    size_k,
+                    *cube_const,
+                    **DISABLE_AUTO_BLOCKIFY,
+                )
             try:
                 _store_launch_cache(cube_key, (compiled[cube_grid], cube_const))
             except Exception:
@@ -1226,7 +1241,6 @@ def _marlin_gemm(
 
     # Path 3: General decoupled pure-Triton fallback (non-128 group sizes,
     # partial groups, gigantic matrices, or environments without TLE).
-    _disable_all_blocks_parallel()
     b_elems = size_k * size_n
     a_elems = size_m * size_k if act_order else 1
     if b_elems <= _MAX_L2_DEQ_ELEMS:
@@ -1239,59 +1253,63 @@ def _marlin_gemm(
 
     deq_tasks = (size_k // _K_TILE) * (size_n // _N_TILE)
     deq_progs = min(_AIV_CORES, deq_tasks)
-    _marlin_gemm_dequant_general_kernel[(deq_progs,)](
-        b_q_weight,
-        b_scales,
-        zp_ptr,
-        g_idx_ptr,
-        b_deq,
-        size_n,
-        size_k,
-        size_g,
-        num_groups,
-        NATIVE_LAYOUT=native_layout,
-        SINGLE_SCALE=single_scale,
-        HAS_ZP=has_zp,
-        INDEXED_GROUPS=indexed_groups,
-        NUM_PROGS=deq_progs,
-    )
-
-    if act_order:
-        if a_ord_buf is not None:
-            a_in = a_ord_buf[:a_elems].view(size_m, size_k)
-        else:
-            a_in = torch.empty((size_m, size_k), dtype=dtype, device=device)
-        reorder_grid = (triton.cdiv(size_m, 16), triton.cdiv(size_k, 64))
-        _marlin_gemm_reorder_a_kernel[reorder_grid](
-            a,
-            perm_ptr,
-            a_in,
-            size_m,
+    with disable_all_blocks_parallel_env():
+        _marlin_gemm_dequant_general_kernel[(deq_progs,)](
+            b_q_weight,
+            b_scales,
+            zp_ptr,
+            g_idx_ptr,
+            b_deq,
+            size_n,
             size_k,
-            a.stride(0),
-            BLOCK_M=16,
-            BLOCK_K=64,
+            size_g,
+            num_groups,
+            NATIVE_LAYOUT=native_layout,
+            SINGLE_SCALE=single_scale,
+            HAS_ZP=has_zp,
+            INDEXED_GROUPS=indexed_groups,
+            NUM_PROGS=deq_progs,
+            **DISABLE_AUTO_BLOCKIFY,
         )
-    else:
-        a_in = a
 
-    bm, bn, _ = _select_cube_tile(size_m, size_n, size_k)
-    bk = 128 if size_k % 128 == 0 else (64 if size_k % 64 == 0 else _K_TILE)
-    cube_tiles = triton.cdiv(size_m, bm) * (size_n // bn)
-    cube_progs = min(_AIC_CORES, cube_tiles)
-    _marlin_gemm_cube_general_kernel[(cube_progs,)](
-        a_in,
-        b_deq,
-        bias_ptr,
-        c,
-        size_m,
-        size_n,
-        size_k,
-        a_in.stride(0),
-        NATIVE_LAYOUT=native_layout,
-        HAS_BIAS=has_bias,
-        BM=bm,
-        BN=bn,
-        BK=bk,
-    )
+        if act_order:
+            if a_ord_buf is not None:
+                a_in = a_ord_buf[:a_elems].view(size_m, size_k)
+            else:
+                a_in = torch.empty((size_m, size_k), dtype=dtype, device=device)
+            reorder_grid = (triton.cdiv(size_m, 16), triton.cdiv(size_k, 64))
+            _marlin_gemm_reorder_a_kernel[reorder_grid](
+                a,
+                perm_ptr,
+                a_in,
+                size_m,
+                size_k,
+                a.stride(0),
+                BLOCK_M=16,
+                BLOCK_K=64,
+                **DISABLE_AUTO_BLOCKIFY,
+            )
+        else:
+            a_in = a
+
+        bm, bn, _ = _select_cube_tile(size_m, size_n, size_k)
+        bk = 128 if size_k % 128 == 0 else (64 if size_k % 64 == 0 else _K_TILE)
+        cube_tiles = triton.cdiv(size_m, bm) * (size_n // bn)
+        cube_progs = min(_AIC_CORES, cube_tiles)
+        _marlin_gemm_cube_general_kernel[(cube_progs,)](
+            a_in,
+            b_deq,
+            bias_ptr,
+            c,
+            size_m,
+            size_n,
+            size_k,
+            a_in.stride(0),
+            NATIVE_LAYOUT=native_layout,
+            HAS_BIAS=has_bias,
+            BM=bm,
+            BN=bn,
+            BK=bk,
+            **DISABLE_AUTO_BLOCKIFY,
+        )
     return c

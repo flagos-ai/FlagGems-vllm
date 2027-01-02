@@ -27,6 +27,7 @@ from flaggems_vllm.ops.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_inse
     _check_args,
 )
 from flaggems_vllm.runtime import torch_device_fn
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
 from flaggems_vllm.runtime.backend._ascend.ops.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert import (
     launch_group_size,
 )
@@ -531,7 +532,9 @@ def _first_launch(grid, tensors, scalars):
         except RuntimeError as exc:
             logger.warning("Building BF16 cache launcher synchronously: %s", exc)
             pending = None
-        compiled, _ = _full_cache_kernel[grid](*tensors, *scalars, multibuffer=False)
+        compiled, _ = _full_cache_kernel[grid](
+            *tensors, *scalars, multibuffer=False, **DISABLE_AUTO_BLOCKIFY
+        )
         if pending is not None:
             pending.result()
     return compiled
@@ -668,7 +671,9 @@ def _launch(query, kv, cache, slots, positions, table, eps, block_size, norm):
     ):
         compiled = _first_launch(grid, tensors, scalars)
     else:
-        compiled, _ = _full_cache_kernel[grid](*tensors, *scalars, multibuffer=False)
+        compiled, _ = _full_cache_kernel[grid](
+            *tensors, *scalars, multibuffer=False, **DISABLE_AUTO_BLOCKIFY
+        )
     # A hook or graph capture must not replace a working plan with a
     # permanently disabled submitter after tracing ends.
     if reusable and _plain_launch():

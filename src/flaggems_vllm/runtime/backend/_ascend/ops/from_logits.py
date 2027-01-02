@@ -35,6 +35,7 @@ import triton.language as tl
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.from_logits import _finite_logits_mask, _validate_from_logits
 from flaggems_vllm.ops.from_logits import from_logits as _generic_from_logits
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
 
 logger = logging.getLogger(__name__)
 
@@ -321,6 +322,7 @@ def from_logits(
             vocab_size,
             ROWS_PER_REQUEST=rows_per_request,
             BLOCK_SIZE=MASK_BLOCK,
+            **DISABLE_AUTO_BLOCKIFY,
         )
         num_chunks = (vocab_size + COMPACT_BLOCK - 1) // COMPACT_BLOCK
         _from_logits_compact_kernel[(num_output_rows,)](
@@ -333,6 +335,7 @@ def from_logits(
             max_num_kept,
             num_chunks,
             BLOCK_SIZE=COMPACT_BLOCK,
+            **DISABLE_AUTO_BLOCKIFY,
         )
 
 

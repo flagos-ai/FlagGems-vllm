@@ -18,6 +18,7 @@ from flaggems_vllm.ops.fused_kimi_k3_mla_decode_q_concat_ds_mla_insert import (
 from flaggems_vllm.ops.fused_kimi_k3_mla_key_concat_ds_mla_insert import (
     _write_cache_prefix,
 )
+from flaggems_vllm.runtime.backend._ascend import DISABLE_AUTO_BLOCKIFY
 from flaggems_vllm.runtime.backend._ascend.ops.fused_kimi_k3_mla_key_concat_ds_mla_insert import (
     _bounded_fma,
     _outside,
@@ -477,7 +478,7 @@ def _dispatch(tensors, pointers, metadata):
     scalars = (*metadata, tile)
     # _bounded_fma requires separate RN32 operations.
     compiled, _ = _ascend_decode_kernel[(batch, width, 1)](
-        *pointers, *scalars, enable_fp_fusion=False
+        *pointers, *scalars, enable_fp_fusion=False, **DISABLE_AUTO_BLOCKIFY
     )
     if not _can_plan(compiled, tensors):
         return
