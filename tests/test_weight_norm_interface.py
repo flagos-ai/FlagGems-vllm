@@ -50,11 +50,7 @@ def test_weight_norm_interface(shape, dtype, dim):
     ref_g = utils.to_reference(g, True)
 
     ref_w_out, ref_norm_out = torch._weight_norm_interface(ref_v, ref_g, dim)
-    if flaggems_vllm.vendor_name == "enflame":
-        # torch aten dispatch registration was removed, so invoke the op symbol directly.
-        res_w_out, res_norm_out = flaggems_vllm.weight_norm_interface(v, g, dim)
-    else:
-        res_w_out, res_norm_out = torch._weight_norm_interface(v, g, dim)
+    res_w_out, res_norm_out = flaggems_vllm.weight_norm_interface(v, g, dim)
     utils.gems_assert_close(res_w_out, ref_w_out, dtype, reduce_dim=reduce_size)
     utils.gems_assert_close(res_norm_out, ref_norm_out, dtype, reduce_dim=reduce_size)
 

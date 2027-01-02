@@ -27,6 +27,22 @@ from . import accuracy_utils as utils
 random.seed(time.time() // 100)
 
 
+def _torch_topk_softmax(weights, indices, source, logits, renormalize):
+    # Independent reference for vLLM builds without the native MoE extension.
+    # Stable ordering breaks ties by lower expert ID, as in vLLM.
+    num_tokens, topk = weights.shape
+    probs = torch.softmax(logits.float().cpu(), dim=-1)
+    experts = probs.argsort(dim=-1, descending=True, stable=True)[:, :topk]
+    selected = probs.gather(1, experts)
+    if renormalize:
+        selected /= selected.sum(dim=-1, keepdim=True)
+    weights.copy_(selected)
+    indices.copy_(experts.to(indices.dtype).contiguous())
+    # The expanded row index is rank * num_tokens + token.
+    rows = torch.arange(topk * num_tokens, dtype=torch.int32)
+    source.copy_(rows.view(topk, num_tokens).t().contiguous())
+
+
 def generate_test_params():
     params = [torch.int32, torch.int64]
     if utils.SkipVersion("torch", ">2.2"):
@@ -65,7 +81,11 @@ def test_topk_softmax(
     try:
         from vllm._custom_ops import topk_softmax as vllm_topk_softmax
     except (ImportError, AttributeError):
-        pytest.skip("vLLM topk_softmax not available")
+        vllm_topk_softmax = None
+
+    # Importing the Python wrapper can succeed even when its op is absent.
+    if vllm_topk_softmax is None or not hasattr(torch.ops._moe_C, "topk_softmax"):
+        vllm_topk_softmax = _torch_topk_softmax
 
     torch.manual_seed(42)
     device = flaggems_vllm.device
