@@ -1685,6 +1685,56 @@ def test_fused_moe_int8_vs_vllm(config, int8_production_baseline):
 
 
 @pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "metax", reason="MetaX per-channel INT8")
+def test_metax_int8_staggered_w2(monkeypatch):
+    from inspect import getmodule
+
+    if torch.cuda.get_device_name(flaggems_vllm.device) != "MetaX C550":
+        pytest.skip("Requires C550")
+    x, w1, w2, weights, ids, s1, s2 = _make_int8_benchmark_inputs(
+        (16, 384, 7168, 384, 6)
+    )
+
+    def run():
+        return fused_experts_impl(
+            x,
+            w1,
+            w2,
+            weights,
+            ids,
+            use_int8_w8a8=True,
+            per_channel_quant=True,
+            w1_scale=s1,
+            w2_scale=s2,
+        )
+
+    # Observe the provider selected by the public operator.
+    moe = getmodule(fused_experts_impl)
+    select = moe._use_staggered_w2
+    used = []
+
+    def track(*args):
+        selected = select(*args)
+        used.append(selected)
+        return selected
+
+    for clustered in (False, True):
+        if clustered:
+            # Leave partial expert blocks and cross a routing boundary.
+            ids[:-3] = torch.arange(6, device=x.device, dtype=ids.dtype)
+            ids[-3:] = torch.arange(6, 12, device=x.device, dtype=ids.dtype)
+            # Padded and out-of-range routes must produce zero contributions.
+            ids[0, 0] = -1
+            ids[1, 1] = 384
+        used.clear()
+        monkeypatch.setattr(moe, "_use_staggered_w2", track)
+        result = run()
+        assert any(used)
+        monkeypatch.setattr(moe, "_use_staggered_w2", lambda *args: False)
+        torch.testing.assert_close(result, run(), rtol=0, atol=0)
+
+
+@pytest.mark.fused_experts_impl
 @pytest.mark.skipif(vendor_name != "metax", reason="MetaX INT8 decode")
 @pytest.mark.parametrize("topk", [2, 8])
 def test_metax_int8_decode(topk, monkeypatch):
