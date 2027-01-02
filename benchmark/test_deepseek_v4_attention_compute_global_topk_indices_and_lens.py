@@ -126,3 +126,31 @@ def test_compute_global_topk_indices_and_lens_benchmark():
     )
 
     bench.run()
+
+
+class MetaxCompactIndicesBenchmark(ComputeGlobalTopkIndicesAndLensBenchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [
+            (16, 1024, 16, 256, 64),
+            (1024, 1024, 16, 256, 64),
+            (1008, 1152, 16, 256, 64),
+        ]
+
+
+def _compact_inputs(shape, dtype, device):
+    for args in _input_fn(shape, dtype, device):
+        args[0][:, 1::8] = -1
+        yield (*args, {"compact": True})
+
+
+@pytest.mark.compute_global_topk_indices_and_lens
+@pytest.mark.skipif(VENDOR != "metax", reason="MetaX compact mode")
+def test_metax_compact_indices_benchmark():
+    # The positional vendor interface has different output semantics.
+    MetaxCompactIndicesBenchmark(
+        input_fn=_compact_inputs,
+        op_name="compute_global_topk_indices_and_lens",
+        torch_op=None,
+        gems_op=flaggems_vllm.compute_global_topk_indices_and_lens,
+        dtypes=_get_supported_dtypes(),
+    ).run()

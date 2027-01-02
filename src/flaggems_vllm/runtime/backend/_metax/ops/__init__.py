@@ -31,6 +31,9 @@ from flaggems_vllm.runtime.backend._metax.ops.cp_gather_indexer_k_quant_cache im
 from flaggems_vllm.runtime.backend._metax.ops.deep_gemm_fp8_o_proj import (
     deep_gemm_fp8_o_proj,
 )
+from flaggems_vllm.runtime.backend._metax.ops.deepseek_v4_attention_compute_global_topk_indices_and_lens import (
+    compute_global_topk_indices_and_lens,
+)
 from flaggems_vllm.runtime.backend._metax.ops.dsv41_o_proj import dsv41_o_proj
 from flaggems_vllm.runtime.backend._metax.ops.FLA.chunk_kda_fwd_intra import (
     chunk_kda_fwd_intra,
@@ -186,6 +189,7 @@ __all__ = [
     "build_flashinfer_mixed_sparse_indices",
     "chunk_gla_fwd_o_gk",
     "chunk_kda_fwd_intra",
+    "compute_global_topk_indices_and_lens",
     "compute_topk_scores",
     "cooperative_topk",
     "cp_gather_indexer_k_quant_cache",

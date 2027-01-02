@@ -132,3 +132,63 @@ def test_compute_global_topk_indices_and_lens_vllm_accuracy():
 
     fg_testing.assert_equal(actual_indices, expected_indices)
     fg_testing.assert_equal(actual_lens, expected_lens)
+
+
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX compact mode")
+@pytest.mark.parametrize("width", [0, 7, 1024, 1031])
+@pytest.mark.parametrize("with_mask", [False, True])
+def test_metax_compact_indices(width, with_mask):
+    table = torch.tensor([[5, -1, 6, 7], [4, 9, 3, 12]], dtype=torch.int32)
+    requests = torch.tensor([0, 1, -1, 2, 0], dtype=torch.int32)
+    flags = torch.tensor([True, True, True, True, False]) if with_mask else None
+    pattern = torch.tensor([3, -1, 7, 8, 8, 16, 15], dtype=torch.int32)
+    local = pattern.repeat(5, (width + 6) // 7)[:, :width]
+    expected = torch.full((5, width), -1, dtype=torch.int32)
+    counts = torch.zeros(5, dtype=torch.int32)
+    for row, request in enumerate(requests.tolist()):
+        if not (0 <= request < table.shape[0]) or (with_mask and not flags[row]):
+            continue
+        mapped = []
+        for index in local[row].tolist():
+            if not 0 <= index < table.shape[1] * 4:
+                continue
+            page = int(table[request, index // 4])
+            if page >= 0:
+                mapped.append(page * 4 + index % 4)
+        expected[row, : len(mapped)] = torch.tensor(mapped, dtype=torch.int32)
+        counts[row] = len(mapped)
+
+    # Include row padding and sliced token metadata.
+    x = torch.empty((5, width + 3), device=device, dtype=torch.int32)[:, :width]
+    x.copy_(local)
+    req = requests.to(device).repeat_interleave(2)[::2]
+    actual, lens = flaggems_vllm.compute_global_topk_indices_and_lens(
+        x,
+        req,
+        table.to(device),
+        4,
+        None if flags is None else flags.to(device),
+        compact=True,
+    )
+    torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+    torch.testing.assert_close(lens.cpu(), counts, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX compact mode")
+def test_metax_compact_is_optional():
+    op = flaggems_vllm.compute_global_topk_indices_and_lens
+    x = torch.full((2, 128), -1, device=device, dtype=torch.int32)
+    x[:, :3] = torch.tensor([0, -1, 5], device=device, dtype=x.dtype)
+    table = torch.tensor([[2, 5]], device=device, dtype=x.dtype)
+    req = torch.zeros(2, device=device, dtype=x.dtype)
+    flags = torch.tensor([1, 0], device=device, dtype=x.dtype)
+    regular, lens = op(x, req, table, 4, flags)
+    assert regular[:, :3].cpu().tolist() == [[8, -1, 21], [8, -1, 21]]
+    assert lens.cpu().tolist() == [2, 0]
+    packed, lens = op(x, req, table, 4, flags, compact=True)
+    assert packed[:, :3].cpu().tolist() == [[8, 21, -1], [-1, -1, -1]]
+    assert lens.cpu().tolist() == [2, 0]
+    with pytest.raises(ValueError, match="block size"):
+        op(x, req, table, 0, compact=True)
+    with pytest.raises(TypeError, match="INT32"):
+        op(x.long(), req, table, 4, compact=True)
