@@ -18,7 +18,11 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm import runtime
 from flaggems_vllm.config import use_c_extension
+from flaggems_vllm.ops.triton_reshape_and_cache_flash import (
+    triton_reshape_and_cache_flash,
+)
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import libentry
 
@@ -100,6 +104,40 @@ def reshape_and_cache_flash(
         num_heads = key.size(1)
         head_size = key.size(2)
         block_size = key_cache.size(1)
+
+        # MetaX packs each BF16 K/V head into one [K | V] allocation.
+        # The dense kernel below assumes adjacent heads are head_size apart
+        # and would overwrite V with the following K. Keep the original views.
+        if (
+            runtime.device.vendor_name == "metax"
+            and kv_cache_dtype == "auto"
+            and key_cache.ndim == 4
+            and key_cache.stride()[1:] == (2 * num_heads * head_size, 2 * head_size, 1)
+            and all(
+                t.dtype == torch.bfloat16 for t in (key, value, key_cache, value_cache)
+            )
+        ):
+            stores = {t.untyped_storage().data_ptr() for t in (key_cache, value_cache)}
+            if any(
+                t.untyped_storage().data_ptr() in stores
+                for t in (key, value, slot_mapping)
+            ):
+                raise ValueError("Cache storage must be separate from input storage")
+            if len(stores) == 1 and (
+                abs(value_cache.storage_offset() - key_cache.storage_offset())
+                != head_size
+            ):
+                raise ValueError("Expected disjoint interleaved key and value views")
+            return triton_reshape_and_cache_flash(
+                key,
+                value,
+                key_cache,
+                value_cache,
+                slot_mapping,
+                kv_cache_dtype,
+                k_scale,
+                v_scale,
+            )
 
         key_stride = key.stride(0)
         value_stride = value.stride(0)

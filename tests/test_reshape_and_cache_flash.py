@@ -143,3 +143,79 @@ def test_reshape_and_cache_flash(
 
         torch.testing.assert_close(key_cache.cpu(), cloned_key_cache.cpu())
         torch.testing.assert_close(value_cache.cpu(), cloned_value_cache.cpu())
+
+
+@pytest.mark.reshape_and_cache_flash
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX BF16 KV layout")
+@pytest.mark.parametrize("tokens, active", [(1, 1), (17, 0), (304, 297), (2048, 2048)])
+@torch.inference_mode()
+def test_interleaved_bf16_cache(tokens, active):
+    # V is a slice of the QKV projection. K and V cache views share a
+    # backing allocation with guard pages on both ends.
+    opts = dict(device=device, dtype=torch.bfloat16)
+    key = torch.randn(tokens, 8, 128, **opts)
+    value = torch.randn(tokens, 6144, **opts)[:, 5120:].view(tokens, 8, 128)
+    pages = (tokens + 15) // 16
+    cache = torch.full((pages + 2, 16, 8, 256), -41, **opts)
+    kc, vc = cache[1:-1].split(128, dim=-1)
+    slots = torch.arange(active, device=device, dtype=torch.long)
+    scale = torch.ones((), device=device, dtype=torch.float32)
+
+    def write():
+        return flaggems_vllm.reshape_and_cache_flash(
+            key, value, kc, vc, slots, "auto", scale, scale
+        )
+
+    def check():
+        expected = torch.full_like(cache, -41)
+        live = slots >= 0
+        expected[1:-1].view(-1, 8, 256)[slots[live]] = torch.cat(
+            (key[:active][live], value[:active][live]), dim=-1
+        )
+        torch.testing.assert_close(cache, expected, rtol=0, atol=0)
+
+    assert write() is None
+    check()
+    if not active:
+        return
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        write()
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        write()
+    cache.fill_(-41)
+    slots.copy_(pages * 16 - 1 - slots)
+    slots[4::7] = -1
+    key.neg_()
+    value.add_(1)
+    graph.replay()
+    check()
+
+
+@pytest.mark.reshape_and_cache_flash
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX BF16 KV layout")
+def test_interleaved_cache_rejects_overlapping_views():
+    key = torch.ones(1, 8, 128, dtype=torch.bfloat16, device=device)
+    cache = torch.zeros(1, 16, 8, 256, dtype=key.dtype, device=device)
+    slots = torch.zeros(1, dtype=torch.long, device=device)
+    scale = torch.ones((), dtype=torch.float32, device=device)
+    with pytest.raises(ValueError, match="disjoint"):
+        flaggems_vllm.reshape_and_cache_flash(
+            key, key, cache[..., :128], cache[..., 1:129], slots, "auto", scale, scale
+        )
+    with pytest.raises(ValueError, match="separate"):
+        flaggems_vllm.reshape_and_cache_flash(
+            cache[0, :1, :, :128],
+            key,
+            cache[..., :128],
+            cache[..., 128:],
+            slots,
+            "auto",
+            scale,
+            scale,
+        )
+    assert not torch.count_nonzero(cache)

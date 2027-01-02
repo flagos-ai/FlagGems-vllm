@@ -113,3 +113,43 @@ def test_reshape_and_cache_flash():
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
+
+
+class InterleavedCacheBenchmark(base.Benchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(1,), (304,), (1043,), (2048,)]
+        self.shape_desc = "tokens"
+
+    def get_input_iter(self, dtype):
+        opts = dict(device=self.device, dtype=dtype)
+        for (tokens,) in self.shapes:
+            key = torch.randn(tokens, 8, 128, **opts)
+            value = torch.randn(tokens, 6144, **opts)[:, 5120:].view(tokens, 8, 128)
+            cache = torch.empty(19285, 16, 8, 256, **opts)
+            kc, vc = cache.split(128, dim=-1)
+            slots = torch.arange(tokens, dtype=torch.int64, device=self.device)
+            scale = torch.ones((), dtype=torch.float32, device=self.device)
+            yield key, value, kc, vc, slots, {
+                "kv_cache_dtype": "auto",
+                "k_scale": scale,
+                "v_scale": scale,
+            }
+
+
+@pytest.mark.reshape_and_cache_flash
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX BF16 KV layout")
+def test_interleaved_bf16_cache():
+    pytest.importorskip("mcoplib._C")
+
+    def native(key, value, kc, vc, slots, kv_cache_dtype, k_scale, v_scale):
+        torch.ops._C_cache_ops.reshape_and_cache_flash.default(
+            key, value, kc, vc, slots, kv_cache_dtype, k_scale, v_scale
+        )
+
+    InterleavedCacheBenchmark(
+        op_name="reshape_and_cache_flash",
+        torch_op=native,
+        gems_op=flaggems_vllm.reshape_and_cache_flash,
+        dtypes=[torch.bfloat16],
+        is_inplace=True,
+    ).run()
